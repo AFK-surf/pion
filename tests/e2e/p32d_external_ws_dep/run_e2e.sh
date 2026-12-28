@@ -1661,4 +1661,937 @@ assert got_b == exp_b, f"9d pkg_b canon_ids mismatch: got={got_b} exp={exp_b}"
 print(f"  [cas_git_rev] 9a single-rev HIT ({b1[0][1]}) + prov rev2, 9b diamond fallback + W_DUPLICATE_PACKAGE, 9c prod/dev isolation, 9d fetch 3-rev exact canon_ids: OK")
 PY
 
-echo "p32d_external_ws_dep: ALL PASSED (nested, sibling, single, orphan x2, git, symlinked member, check --server reload, cas_anchor, cas_git_rev)"
+# 10. Issue #1459: [workspace.overrides] root-only transitive git overrides,
+#     subdir preservation, external override ignore, lockfile/--locked consistency,
+#     canonical drv_git_repo_key conflict error, W_UNUSED_OVERRIDE, and fix-it text.
+OV_DIR="$TMP_DIR/ws_overrides_1459"
+OV_CACHE="$TMP_DIR/ws_overrides_cache"
+mkdir -p "$OV_DIR" "$OV_CACHE"
+KIT_REPO="$OV_DIR/kit_repo"
+mkdir -p "$KIT_REPO/kit/src" "$KIT_REPO/kit_extra/src" "$KIT_REPO/unrelated/src"
+cat > "$KIT_REPO/kit/pion.toml" <<'EOF'
+[package]
+name = "kit"
+version = "0.1.0"
+EOF
+cat > "$KIT_REPO/kit/src/lib.pion" <<'EOF'
+pub struct Token { n : Int }
+pub fn make_token() -> Token { Token::{ n: 11 } }
+pub fn token_val(t : Token) -> Int { t.n }
+EOF
+cat > "$KIT_REPO/kit_extra/pion.toml" <<'EOF'
+[package]
+name = "kit_extra"
+version = "0.1.0"
+EOF
+cat > "$KIT_REPO/kit_extra/src/lib.pion" <<'EOF'
+pub fn extra_val() -> Int { 100 }
+EOF
+cat > "$KIT_REPO/unrelated/pion.toml" <<'EOF'
+[package]
+name = "unrelated"
+version = "0.1.0"
+EOF
+cat > "$KIT_REPO/unrelated/src/lib.pion" <<'EOF'
+pub fn u() -> Int { 0 }
+EOF
+git -C "$KIT_REPO" init -q
+git -C "$KIT_REPO" config user.email test@example.com
+git -C "$KIT_REPO" config user.name test
+git -C "$KIT_REPO" add .
+git -C "$KIT_REPO" commit -q -m "rev A"
+git -C "$KIT_REPO" tag v1
+KIT_REV_A="$(git -C "$KIT_REPO" rev-parse HEAD)"
+
+cat > "$KIT_REPO/kit/src/lib.pion" <<'EOF'
+pub struct Token { n : Int }
+pub fn make_token() -> Token { Token::{ n: 22 } }
+pub fn token_val(t : Token) -> Int { t.n }
+EOF
+cat > "$KIT_REPO/kit_extra/src/lib.pion" <<'EOF'
+pub fn extra_val() -> Int { 200 }
+EOF
+git -C "$KIT_REPO" add .
+git -C "$KIT_REPO" commit -q -m "rev B"
+git -C "$KIT_REPO" tag v2
+KIT_REV_B="$(git -C "$KIT_REPO" rev-parse HEAD)"
+
+# Unused repo for W_UNUSED_OVERRIDE
+UNUSED_REPO="$OV_DIR/unused_repo"
+mkdir -p "$UNUSED_REPO/src"
+cat > "$UNUSED_REPO/pion.toml" <<'EOF'
+[package]
+name = "unused_dep"
+version = "0.1.0"
+EOF
+cat > "$UNUSED_REPO/src/lib.pion" <<'EOF'
+pub fn x() -> Int { 0 }
+EOF
+git -C "$UNUSED_REPO" init -q
+git -C "$UNUSED_REPO" config user.email test@example.com
+git -C "$UNUSED_REPO" config user.name test
+git -C "$UNUSED_REPO" add .
+git -C "$UNUSED_REPO" commit -q -m "init"
+UNUSED_REV="$(git -C "$UNUSED_REPO" rev-parse HEAD)"
+
+# External repo widget_ws: inherits kit via { workspace = true }, also declares
+# kit_extra in another subdir AND has its own [workspace.overrides] pinning REV_A
+# (must be ignored by consumer, and must not force full checkout).
+WIDGET_WS_REPO="$OV_DIR/widget_ws_repo"
+mkdir -p "$WIDGET_WS_REPO/widget/src"
+cat > "$WIDGET_WS_REPO/pion.toml" <<EOF
+[workspace]
+members = ["widget"]
+
+[workspace.dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_A", subdir = "kit" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_A" }
+EOF
+cat > "$WIDGET_WS_REPO/widget/pion.toml" <<EOF
+[package]
+name = "widget"
+version = "0.1.0"
+
+[dependencies]
+kit = { workspace = true }
+kit_extra = { git = "file://$KIT_REPO", rev = "$KIT_REV_A", subdir = "kit_extra" }
+EOF
+cat > "$WIDGET_WS_REPO/widget/src/lib.pion" <<'EOF'
+import "kit"
+import "kit_extra"
+pub fn use_tok(t : kit::Token) -> Int { kit::token_val(t) + kit_extra::extra_val() }
+EOF
+git -C "$WIDGET_WS_REPO" init -q
+git -C "$WIDGET_WS_REPO" config user.email test@example.com
+git -C "$WIDGET_WS_REPO" config user.name test
+git -C "$WIDGET_WS_REPO" add .
+git -C "$WIDGET_WS_REPO" commit -q -m "widget ws"
+WIDGET_WS_REV="$(git -C "$WIDGET_WS_REPO" rev-parse HEAD)"
+
+# External repo widget_direct: direct [dependencies] git URL with `.git` suffix.
+ln -s "$KIT_REPO" "$KIT_REPO.git"
+WIDGET_DIR_REPO="$OV_DIR/widget_dir_repo"
+mkdir -p "$WIDGET_DIR_REPO/src"
+cat > "$WIDGET_DIR_REPO/pion.toml" <<EOF
+[package]
+name = "widget"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO.git", rev = "$KIT_REV_A", subdir = "kit" }
+EOF
+cat > "$WIDGET_DIR_REPO/src/lib.pion" <<'EOF'
+import "kit"
+pub fn use_tok(t : kit::Token) -> Int { kit::token_val(t) }
+EOF
+git -C "$WIDGET_DIR_REPO" init -q
+git -C "$WIDGET_DIR_REPO" config user.email test@example.com
+git -C "$WIDGET_DIR_REPO" config user.name test
+git -C "$WIDGET_DIR_REPO" add .
+git -C "$WIDGET_DIR_REPO" commit -q -m "widget direct"
+WIDGET_DIR_REV="$(git -C "$WIDGET_DIR_REPO" rev-parse HEAD)"
+
+# 10a: Without override (widget_ws with { workspace = true }) -> E_TYPE_MISMATCH + W_DUPLICATE_PACKAGE + override fix-it
+APP_NO_OV="$OV_DIR/app_no_ov"
+mkdir -p "$APP_NO_OV/src"
+cat > "$APP_NO_OV/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_B", subdir = "kit" }
+widget = { git = "file://$WIDGET_WS_REPO", rev = "$WIDGET_WS_REV", subdir = "widget" }
+EOF
+cat > "$APP_NO_OV/src/main.pion" <<'EOF'
+import "kit"
+import "widget"
+pub fn main(world : World) -> Int {
+  let t = kit::make_token()
+  io_println(world, widget::use_tok(t).to_string())
+  0
+}
+EOF
+set +e
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$APP_NO_OV" > "$OV_DIR/no_ov.json" 2> "$OV_DIR/no_ov.err"
+NO_OV_RC=$?
+set -e
+[ "$NO_OV_RC" -ne 0 ] || { echo "FAIL 10a: expected type mismatch without override"; exit 1; }
+
+# 10b: Without override (widget_direct) -> E_TYPE_MISMATCH + W_DUPLICATE_PACKAGE + override fix-it
+APP_NO_OV_DIR="$OV_DIR/app_no_ov_dir"
+mkdir -p "$APP_NO_OV_DIR/src"
+cat > "$APP_NO_OV_DIR/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_B", subdir = "kit" }
+widget = { git = "file://$WIDGET_DIR_REPO", rev = "$WIDGET_DIR_REV" }
+EOF
+cp "$APP_NO_OV/src/main.pion" "$APP_NO_OV_DIR/src/main.pion"
+set +e
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$APP_NO_OV_DIR" > "$OV_DIR/no_ov_dir.json" 2> "$OV_DIR/no_ov_dir.err"
+NO_OV_DIR_RC=$?
+set -e
+[ "$NO_OV_DIR_RC" -ne 0 ] || { echo "FAIL 10b: expected type mismatch without override"; exit 1; }
+
+# 10c: With [workspace.overrides] on widget_ws (checks { workspace = true }, subdir kept, external override ignored, sparse kept, lockfile, --locked)
+APP_OV="$OV_DIR/app_ov"
+mkdir -p "$APP_OV/src"
+cat > "$APP_OV/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_B", subdir = "kit" }
+widget = { git = "file://$WIDGET_WS_REPO", rev = "$WIDGET_WS_REV", subdir = "widget" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_B" }
+EOF
+cp "$APP_NO_OV/src/main.pion" "$APP_OV/src/main.pion"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$APP_OV" > "$OV_DIR/ov_ws.json" 2> "$OV_DIR/ov_ws.err"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" fetch --json "$APP_OV" > "$OV_DIR/ov_ws_fetch.json" 2> "$OV_DIR/ov_ws_fetch.err"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" run "$APP_OV" > "$OV_DIR/ov_ws.out" 2> "$OV_DIR/ov_ws_run.err"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --locked --json "$APP_OV" > "$OV_DIR/ov_ws_locked.json" 2> "$OV_DIR/ov_ws_locked.err"
+
+# Changing override rev without updating pion.lock must fail --locked
+cp "$APP_OV/pion.toml" "$OV_DIR/app_ov.toml.bak"
+cat > "$APP_OV/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_B", subdir = "kit" }
+widget = { git = "file://$WIDGET_WS_REPO", rev = "$WIDGET_WS_REV", subdir = "widget" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_A" }
+EOF
+set +e
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --locked --json "$APP_OV" > "$OV_DIR/ov_locked_fail.json" 2> "$OV_DIR/ov_locked_fail.err"
+OV_LOCK_FAIL_RC=$?
+set -e
+[ "$OV_LOCK_FAIL_RC" -ne 0 ] || { echo "FAIL 10c: changed override must fail --locked"; exit 1; }
+mv "$OV_DIR/app_ov.toml.bak" "$APP_OV/pion.toml"
+
+# Tampered pion.lock (same ref = rev:REV_B, wrong rev = REV_A) must fail --locked
+sed "s/^rev = \"$KIT_REV_B\"/rev = \"$KIT_REV_A\"/" "$APP_OV/pion.lock" > "$OV_DIR/tampered.lock"
+cp "$APP_OV/pion.lock" "$OV_DIR/orig.lock"
+cp "$OV_DIR/tampered.lock" "$APP_OV/pion.lock"
+set +e
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --locked --json "$APP_OV" > "$OV_DIR/ov_tamper_fail.json" 2> "$OV_DIR/ov_tamper_fail.err"
+OV_TAMPER_RC=$?
+set -e
+[ "$OV_TAMPER_RC" -ne 0 ] || { echo "FAIL 10c: tampered lock rev must fail --locked"; exit 1; }
+mv "$OV_DIR/orig.lock" "$APP_OV/pion.lock"
+
+# 10d: With [workspace.overrides] on widget_direct (.git suffix normalized via drv_git_repo_key)
+APP_OV_DIR="$OV_DIR/app_ov_dir"
+mkdir -p "$APP_OV_DIR/src"
+cat > "$APP_OV_DIR/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_B", subdir = "kit" }
+widget = { git = "file://$WIDGET_DIR_REPO", rev = "$WIDGET_DIR_REV" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_B" }
+EOF
+cp "$APP_NO_OV/src/main.pion" "$APP_OV_DIR/src/main.pion"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$APP_OV_DIR" > "$OV_DIR/ov_dir.json" 2> "$OV_DIR/ov_dir.err"
+
+# 10e: Override using tag = "v2"
+APP_OV_TAG="$OV_DIR/app_ov_tag"
+mkdir -p "$APP_OV_TAG/src"
+cat > "$APP_OV_TAG/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_B", subdir = "kit" }
+widget = { git = "file://$WIDGET_DIR_REPO", rev = "$WIDGET_DIR_REV" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { tag = "v2" }
+EOF
+cp "$APP_NO_OV/src/main.pion" "$APP_OV_TAG/src/main.pion"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$APP_OV_TAG" > "$OV_DIR/ov_tag.json" 2> "$OV_DIR/ov_tag.err"
+# Also confirm changing tag override fails --locked.
+cat > "$APP_OV_TAG/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_B", subdir = "kit" }
+widget = { git = "file://$WIDGET_DIR_REPO", rev = "$WIDGET_DIR_REV" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { tag = "v1" }
+EOF
+set +e
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --locked --json "$APP_OV_TAG" > "$OV_DIR/ov_tag_fail.json" 2> "$OV_DIR/ov_tag_fail.err"
+OV_TAG_FAIL_RC=$?
+set -e
+[ "$OV_TAG_FAIL_RC" -ne 0 ] || { echo "FAIL 10e: changed tag override must fail --locked"; exit 1; }
+
+# 10f: Symlink duplicate drv_git_repo_key conflict error
+KIT_LINK="$OV_DIR/kit_link"
+ln -s "$KIT_REPO" "$KIT_LINK"
+APP_DUP_KEY="$OV_DIR/app_dup_key"
+mkdir -p "$APP_DUP_KEY/src"
+cat > "$APP_DUP_KEY/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_B", subdir = "kit" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_B" }
+"file://$KIT_LINK" = { rev = "$KIT_REV_A" }
+EOF
+echo 'pub fn main() -> Int { 0 }' > "$APP_DUP_KEY/src/main.pion"
+set +e
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$APP_DUP_KEY" > "$OV_DIR/ov_dup.json" 2> "$OV_DIR/ov_dup.err"
+OV_DUP_RC=$?
+set -e
+[ "$OV_DUP_RC" -ne 0 ] || { echo "FAIL 10f: duplicate repo key via symlink must fail"; exit 1; }
+
+# 10g: Multi-member workspace W_UNUSED_OVERRIDE (JSON warnings + stderr, exit 0)
+OV_WS="$OV_DIR/multi_ws"
+mkdir -p "$OV_WS/uses_kit/src" "$OV_WS/plain_foo/src"
+cat > "$OV_WS/pion.toml" <<EOF
+[workspace]
+members = ["uses_kit", "plain_foo"]
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_B" }
+"file://$UNUSED_REPO" = { rev = "$UNUSED_REV" }
+EOF
+cat > "$OV_WS/uses_kit/pion.toml" <<EOF
+[package]
+name = "uses_kit"
+version = "0.1.0"
+[dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_A", subdir = "kit" }
+EOF
+cat > "$OV_WS/uses_kit/src/lib.pion" <<'EOF'
+import "kit"
+pub fn v() -> Int { kit::token_val(kit::make_token()) }
+EOF
+cat > "$OV_WS/plain_foo/pion.toml" <<'EOF'
+[package]
+name = "plain_foo"
+version = "0.1.0"
+EOF
+cat > "$OV_WS/plain_foo/src/lib.pion" <<'EOF'
+pub fn v() -> Int { 1 }
+EOF
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$OV_WS" > "$OV_DIR/multi_root.json" 2> "$OV_DIR/multi_root.err"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$OV_WS/plain_foo" > "$OV_DIR/multi_foo.json" 2> "$OV_DIR/multi_foo.err"
+
+python3 - "$OV_DIR" "$KIT_REPO" "$KIT_REV_A" "$KIT_REV_B" "$UNUSED_REPO" <<'PY'
+import json, os, sys
+ov, kit_repo, rev_a, rev_b, unused_repo = sys.argv[1:6]
+
+def load_j(name):
+    return json.load(open(os.path.join(ov, name)))
+
+def load_t(name):
+    return open(os.path.join(ov, name)).read()
+
+# 10a & 10b: E_TYPE_MISMATCH + W_DUPLICATE_PACKAGE + [workspace.overrides] fix-it (no [workspace.dependencies])
+for lbl, jf in [("10a", "no_ov.json"), ("10b", "no_ov_dir.json")]:
+    d = load_j(jf)
+    assert d["ok"] is False, (lbl, d)
+    tm = [x for x in d["diagnostics"] if x.get("code") == "E_TYPE_MISMATCH"]
+    assert tm, (lbl, d)
+    tm_txt = json.dumps(tm)
+    assert "[workspace.overrides]" in tm_txt, (lbl, tm_txt)
+    assert "[workspace.dependencies]" not in tm_txt, (lbl, tm_txt)
+    dups = [w for w in d.get("warnings", []) if w.get("code") == "W_DUPLICATE_PACKAGE" and w.get("package") == "kit"]
+    assert len(dups) == 1, (lbl, d.get("warnings"))
+    assert "[workspace.overrides]" in dups[0]["fixit"], (lbl, dups[0])
+    assert "[workspace.dependencies]" not in dups[0]["fixit"], (lbl, dups[0])
+
+# 10c: override on widget_ws
+d = load_j("ov_ws.json")
+assert d["ok"] is True and not d.get("warnings"), d
+assert load_t("ov_ws.out").strip() == "222", repr(load_t("ov_ws.out"))
+fetch_d = load_j("ov_ws_fetch.json")
+assert fetch_d["ok"] is True, fetch_d
+widget_entries = [g for g in fetch_d["git"] if g["name"] == "widget"]
+assert len(widget_entries) == 1 and "full_checkout" not in widget_entries[0], widget_entries
+lock_txt = load_t(os.path.join("app_ov", "pion.lock"))
+assert rev_a not in lock_txt and rev_b in lock_txt, lock_txt
+assert 'subdir = "kit"' in lock_txt and 'subdir = "kit_extra"' in lock_txt, lock_txt
+assert load_j("ov_ws_locked.json")["ok"] is True
+assert load_j("ov_locked_fail.json")["ok"] is False
+assert load_j("ov_tamper_fail.json")["ok"] is False
+
+# 10d: .git suffix unified
+d = load_j("ov_dir.json")
+assert d["ok"] is True and not d.get("warnings"), d
+
+# 10e: tag override
+d = load_j("ov_tag.json")
+assert d["ok"] is True and not d.get("warnings"), d
+tag_lock = load_t(os.path.join("app_ov_tag", "pion.lock"))
+assert 'ref = "tag:v2"' in tag_lock and rev_b in tag_lock, tag_lock
+assert load_j("ov_tag_fail.json")["ok"] is False
+
+# 10f: symlink duplicate repo key error
+dup_d = load_j("ov_dup.json")
+assert dup_d["ok"] is False and "duplicate [workspace.overrides]" in dup_d["error"] and "line " in dup_d["error"], dup_d
+
+# 10g: W_UNUSED_OVERRIDE JSON + stderr, exit 0
+mr = load_j("multi_root.json")
+assert mr["ok"] is True, mr
+mw = [w for w in mr.get("warnings", []) if w.get("code") == "W_UNUSED_OVERRIDE"]
+assert len(mw) == 1 and unused_repo in mw[0]["git"], mw
+assert "W_UNUSED_OVERRIDE" in load_t("multi_root.err") and unused_repo in load_t("multi_root.err"), load_t("multi_root.err")
+
+mf = load_j("multi_foo.json")
+assert mf["ok"] is True, mf
+fw = [w for w in mf.get("warnings", []) if w.get("code") == "W_UNUSED_OVERRIDE"]
+assert len(fw) == 2, fw
+assert "W_UNUSED_OVERRIDE" in load_t("multi_foo.err"), load_t("multi_foo.err")
+print("  [workspace.overrides #1459] 10a-10g: OK")
+PY
+
+# 10h (R2 P1-1): local workspace member with [workspace.overrides] (including branch)
+# must NOT hijack workspace root, lockfile, { workspace = true }, or check --workspace.
+MEM_WS="$OV_DIR/mem_ov_ws"
+mkdir -p "$MEM_WS/shared/src" "$MEM_WS/mem_a/src" "$MEM_WS/mem_b/src"
+cat > "$MEM_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["shared", "mem_a", "mem_b"]
+
+[workspace.dependencies]
+shared = { path = "shared" }
+EOF
+cat > "$MEM_WS/shared/pion.toml" <<'EOF'
+[package]
+name = "shared"
+version = "0.1.0"
+EOF
+cat > "$MEM_WS/shared/src/lib.pion" <<'EOF'
+pub fn num() -> Int { 7 }
+EOF
+cat > "$MEM_WS/mem_a/pion.toml" <<EOF
+[package]
+name = "mem_a"
+version = "0.1.0"
+
+[dependencies]
+shared = { workspace = true }
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_A", subdir = "kit" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { branch = "main" }
+EOF
+cat > "$MEM_WS/mem_a/src/lib.pion" <<'EOF'
+import "shared"
+import "kit"
+pub fn a() -> Int { shared::num() + kit::token_val(kit::make_token()) }
+EOF
+cat > "$MEM_WS/mem_b/pion.toml" <<'EOF'
+[package]
+name = "mem_b"
+version = "0.1.0"
+EOF
+cat > "$MEM_WS/mem_b/src/lib.pion" <<'EOF'
+pub fn bad() -> Int { "not-an-int" }
+EOF
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$MEM_WS/mem_a" > "$OV_DIR/mem_a.json" 2> "$OV_DIR/mem_a.err"
+[ ! -e "$MEM_WS/mem_a/pion.lock" ] || { echo "FAIL 10h: member hijacked pion.lock"; exit 1; }
+[ -f "$MEM_WS/pion.lock" ] || { echo "FAIL 10h: workspace pion.lock missing"; exit 1; }
+set +e
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --workspace --json "$MEM_WS/mem_a" > "$OV_DIR/mem_ws.json" 2> "$OV_DIR/mem_ws.err"
+MEM_WS_RC=$?
+set -e
+[ "$MEM_WS_RC" -ne 0 ] || { echo "FAIL 10h: check --workspace missed sibling mem_b error"; exit 1; }
+
+# 10i (R2 P1-1): standalone package with only [workspace.overrides] is NOT a workspace.
+SOLO_OV="$OV_DIR/solo_ov"
+mkdir -p "$SOLO_OV/src"
+cat > "$SOLO_OV/pion.toml" <<EOF
+[package]
+name = "solo_ov"
+version = "0.1.0"
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_B" }
+EOF
+cat > "$SOLO_OV/src/main.pion" <<'EOF'
+pub fn main() -> Int { 0 }
+EOF
+set +e
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --workspace --json "$SOLO_OV" > "$OV_DIR/solo_ws.json" 2> "$OV_DIR/solo_ws.err"
+SOLO_WS_RC=$?
+set -e
+[ "$SOLO_WS_RC" -ne 0 ] || { echo "FAIL 10i: standalone package accepted --workspace"; exit 1; }
+printf '%s\n' '{"id":1}' | PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --server "$SOLO_OV" > "$OV_DIR/solo_srv.json" 2> "$OV_DIR/solo_srv.err"
+
+# 10j (R2 P1-1): external git workspace root with branch override + member with override
+# must both be ignored, preserve { workspace = true }, and stay sparse.
+EXT_BR_REPO="$OV_DIR/ext_br_repo"
+mkdir -p "$EXT_BR_REPO/ext_w/src" "$EXT_BR_REPO/extra_pkg/src"
+cat > "$EXT_BR_REPO/pion.toml" <<EOF
+[workspace]
+members = ["ext_w"]
+
+[workspace.dependencies]
+kit = { git = "file://$KIT_REPO", rev = "$KIT_REV_A", subdir = "kit" }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { branch = "main" }
+EOF
+cat > "$EXT_BR_REPO/ext_w/pion.toml" <<EOF
+[package]
+name = "ext_w"
+version = "0.1.0"
+
+[dependencies]
+kit = { workspace = true }
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_A" }
+EOF
+cat > "$EXT_BR_REPO/ext_w/src/lib.pion" <<'EOF'
+import "kit"
+pub fn ext_val() -> Int { kit::token_val(kit::make_token()) }
+EOF
+cat > "$EXT_BR_REPO/extra_pkg/pion.toml" <<'EOF'
+[package]
+name = "extra_pkg"
+version = "0.1.0"
+EOF
+cat > "$EXT_BR_REPO/extra_pkg/src/lib.pion" <<'EOF'
+pub fn unused() -> Int { 0 }
+EOF
+git -C "$EXT_BR_REPO" init -q
+git -C "$EXT_BR_REPO" config user.email test@example.com
+git -C "$EXT_BR_REPO" config user.name test
+git -C "$EXT_BR_REPO" add .
+git -C "$EXT_BR_REPO" commit -q -m "ext branch override"
+EXT_BR_REV="$(git -C "$EXT_BR_REPO" rev-parse HEAD)"
+
+APP_EXT_BR="$OV_DIR/app_ext_br"
+mkdir -p "$APP_EXT_BR/src"
+cat > "$APP_EXT_BR/pion.toml" <<EOF
+[package]
+name = "app_ext_br"
+version = "0.1.0"
+
+[dependencies]
+ext_w = { git = "file://$EXT_BR_REPO", rev = "$EXT_BR_REV", subdir = "ext_w" }
+EOF
+cat > "$APP_EXT_BR/src/main.pion" <<'EOF'
+import "ext_w"
+pub fn main(world : World) -> Int {
+  io_println(world, ext_w::ext_val().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$APP_EXT_BR" > "$OV_DIR/ext_br.json" 2> "$OV_DIR/ext_br.err"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" fetch --json "$APP_EXT_BR" > "$OV_DIR/ext_br_fetch.json" 2> "$OV_DIR/ext_br_fetch.err"
+
+# 10k (R2 P1-2 + P2-1): pack-ci --locks <pion.toml> without pion.lock keeps
+# transitive dep added inside overridden rev's subdir; short-hex rev rejects tampered lock.
+LEAF_REPO="$OV_DIR/leaf_repo"
+mkdir -p "$LEAF_REPO/src"
+cat > "$LEAF_REPO/pion.toml" <<'EOF'
+[package]
+name = "leaf"
+version = "0.1.0"
+EOF
+cat > "$LEAF_REPO/src/lib.pion" <<'EOF'
+pub fn leaf_val() -> Int { 300 }
+EOF
+git -C "$LEAF_REPO" init -q
+git -C "$LEAF_REPO" config user.email test@example.com
+git -C "$LEAF_REPO" config user.name test
+git -C "$LEAF_REPO" add .
+git -C "$LEAF_REPO" commit -q -m "leaf init"
+LEAF_REV="$(git -C "$LEAF_REPO" rev-parse HEAD)"
+
+PACK_KIT_REPO="$OV_DIR/pack_kit_repo"
+mkdir -p "$PACK_KIT_REPO/pkg/src"
+cat > "$PACK_KIT_REPO/pkg/pion.toml" <<'EOF'
+[package]
+name = "pkg"
+version = "0.1.0"
+EOF
+cat > "$PACK_KIT_REPO/pkg/src/lib.pion" <<'EOF'
+pub fn p() -> Int { 10 }
+EOF
+git -C "$PACK_KIT_REPO" init -q
+git -C "$PACK_KIT_REPO" config user.email test@example.com
+git -C "$PACK_KIT_REPO" config user.name test
+git -C "$PACK_KIT_REPO" add .
+git -C "$PACK_KIT_REPO" commit -q -m "pkg A"
+PACK_REV_A="$(git -C "$PACK_KIT_REPO" rev-parse HEAD)"
+
+cat > "$PACK_KIT_REPO/pkg/pion.toml" <<EOF
+[package]
+name = "pkg"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$LEAF_REPO", rev = "$LEAF_REV" }
+EOF
+cat > "$PACK_KIT_REPO/pkg/src/lib.pion" <<'EOF'
+import "leaf"
+pub fn p() -> Int { 20 + leaf::leaf_val() }
+EOF
+git -C "$PACK_KIT_REPO" add .
+git -C "$PACK_KIT_REPO" commit -q -m "pkg B with leaf"
+PACK_REV_B="$(git -C "$PACK_KIT_REPO" rev-parse HEAD)"
+
+OV_PACK_CACHE="$TMP_DIR/ws_ov_pack_cache"
+mkdir -p "$OV_PACK_CACHE"
+APP_PACK="$OV_DIR/app_pack"
+mkdir -p "$APP_PACK/src"
+cat > "$APP_PACK/pion.toml" <<EOF
+[package]
+name = "app_pack"
+version = "0.1.0"
+
+[dependencies]
+pkg = { git = "file://$PACK_KIT_REPO", rev = "$PACK_REV_A", subdir = "pkg" }
+
+[workspace.overrides]
+"file://$PACK_KIT_REPO" = { rev = "$PACK_REV_B" }
+EOF
+cat > "$APP_PACK/src/main.pion" <<'EOF'
+import "pkg"
+pub fn main(world : World) -> Int {
+  io_println(world, pkg::p().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$OV_PACK_CACHE" "$PIONC" check --json "$APP_PACK" > "$OV_DIR/pack_chk.json" 2> "$OV_DIR/pack_chk.err"
+mv "$APP_PACK/pion.lock" "$OV_DIR/app_pack.lock.bak"
+PION_CACHE_DIR="$OV_PACK_CACHE" "$PIONC" cache pack-ci --cache-dir "$OV_PACK_CACHE" --max-mb 0 --locks "$APP_PACK/pion.toml" --json > "$OV_DIR/pack_ci.json" 2> "$OV_DIR/pack_ci.err"
+mv "$OV_DIR/app_pack.lock.bak" "$APP_PACK/pion.lock"
+PION_CACHE_DIR="$OV_PACK_CACHE" "$PIONC" run --locked --offline "$APP_PACK" > "$OV_DIR/pack_run.out" 2> "$OV_DIR/pack_run.err"
+
+# Short-hex rev prefix mismatch under --locked must fail.
+SHORT_B="$(printf '%s' "$PACK_REV_B" | cut -c1-12)"
+APP_SHORT="$OV_DIR/app_short"
+mkdir -p "$APP_SHORT/src"
+cat > "$APP_SHORT/pion.toml" <<EOF
+[package]
+name = "app_short"
+version = "0.1.0"
+
+[dependencies]
+pkg = { git = "file://$PACK_KIT_REPO", rev = "$PACK_REV_A", subdir = "pkg" }
+
+[workspace.overrides]
+"file://$PACK_KIT_REPO" = { rev = "$SHORT_B" }
+EOF
+cp "$APP_PACK/src/main.pion" "$APP_SHORT/src/main.pion"
+PION_CACHE_DIR="$OV_PACK_CACHE" "$PIONC" check --json "$APP_SHORT" > "$OV_DIR/short_ok.json" 2> "$OV_DIR/short_ok.err"
+sed "s/^rev = \"$PACK_REV_B\"/rev = \"$PACK_REV_A\"/" "$APP_SHORT/pion.lock" > "$OV_DIR/short_tampered.lock"
+cp "$OV_DIR/short_tampered.lock" "$APP_SHORT/pion.lock"
+set +e
+PION_CACHE_DIR="$OV_PACK_CACHE" "$PIONC" check --locked --json "$APP_SHORT" > "$OV_DIR/short_fail.json" 2> "$OV_DIR/short_fail.err"
+SHORT_FAIL_RC=$?
+set -e
+[ "$SHORT_FAIL_RC" -ne 0 ] || { echo "FAIL 10k: tampered short-hex override lock must fail --locked"; exit 1; }
+
+python3 - "$OV_DIR" <<'PY'
+import json, os, sys
+ov = sys.argv[1]
+def load_j(name):
+    return json.load(open(os.path.join(ov, name)))
+def load_t(name):
+    return open(os.path.join(ov, name)).read()
+
+# 10h
+assert load_j("mem_a.json")["ok"] is True, load_j("mem_a.json")
+mw = load_j("mem_ws.json")
+assert mw["ok"] is False and ("mem_b" in json.dumps(mw) or "String" in json.dumps(mw)), mw
+
+# 10i
+assert load_j("solo_ws.json")["ok"] is False, load_j("solo_ws.json")
+srv_lines = [json.loads(line) for line in load_t("solo_srv.json").splitlines() if line.strip()]
+srv_resp = [obj for obj in srv_lines if obj.get("id") == 1]
+assert len(srv_resp) == 1 and srv_resp[0].get("ok") is True and "virtual workspace" not in json.dumps(srv_lines), srv_lines
+
+# 10j
+assert load_j("ext_br.json")["ok"] is True, load_j("ext_br.json")
+ef = load_j("ext_br_fetch.json")
+ext_e = [g for g in ef["git"] if g["name"] == "ext_w"]
+assert len(ext_e) == 1 and "full_checkout" not in ext_e[0], ext_e
+
+# 10k
+assert load_j("pack_chk.json")["ok"] is True, load_j("pack_chk.json")
+assert load_j("pack_ci.json")["ok"] is True, load_j("pack_ci.json")
+assert load_t("pack_run.out").strip() == "320", repr(load_t("pack_run.out"))
+assert load_j("short_ok.json")["ok"] is True, load_j("short_ok.json")
+sf = load_j("short_fail.json")
+assert sf["ok"] is False and "does not match [workspace.overrides]" in sf["error"], sf
+print("  [workspace.overrides #1459 R2] 10h-10k: OK")
+PY
+
+# 10l (R3 P1): pack-ci --locks with two independent root manifests isolates
+# override_revs per manifest (both argument orders keep both leaf_a and leaf_b).
+LEAF_A_REPO="$OV_DIR/leaf_a_repo"
+mkdir -p "$LEAF_A_REPO/src"
+cat > "$LEAF_A_REPO/pion.toml" <<'EOF'
+[package]
+name = "leaf_a"
+version = "0.1.0"
+EOF
+cat > "$LEAF_A_REPO/src/lib.pion" <<'EOF'
+pub fn v() -> Int { 111 }
+EOF
+git -C "$LEAF_A_REPO" init -q
+git -C "$LEAF_A_REPO" config user.email test@example.com
+git -C "$LEAF_A_REPO" config user.name test
+git -C "$LEAF_A_REPO" add .
+git -C "$LEAF_A_REPO" commit -q -m "leaf_a"
+LEAF_A_REV="$(git -C "$LEAF_A_REPO" rev-parse HEAD)"
+
+ISOL_REPO="$OV_DIR/isol_repo"
+mkdir -p "$ISOL_REPO/pkg/src"
+cat > "$ISOL_REPO/pkg/pion.toml" <<EOF
+[package]
+name = "pkg"
+version = "0.1.0"
+
+[dependencies]
+leaf_a = { git = "file://$LEAF_A_REPO", rev = "$LEAF_A_REV" }
+EOF
+cat > "$ISOL_REPO/pkg/src/lib.pion" <<'EOF'
+import "leaf_a"
+pub fn p() -> Int { leaf_a::v() }
+EOF
+git -C "$ISOL_REPO" init -q
+git -C "$ISOL_REPO" config user.email test@example.com
+git -C "$ISOL_REPO" config user.name test
+git -C "$ISOL_REPO" add .
+git -C "$ISOL_REPO" commit -q -m "isol A with leaf_a"
+ISOL_REV_A="$(git -C "$ISOL_REPO" rev-parse HEAD)"
+
+cat > "$ISOL_REPO/pkg/pion.toml" <<EOF
+[package]
+name = "pkg"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$LEAF_REPO", rev = "$LEAF_REV" }
+EOF
+cat > "$ISOL_REPO/pkg/src/lib.pion" <<'EOF'
+import "leaf"
+pub fn p() -> Int { leaf::leaf_val() }
+EOF
+git -C "$ISOL_REPO" add .
+git -C "$ISOL_REPO" commit -q -m "isol B with leaf"
+ISOL_REV_B="$(git -C "$ISOL_REPO" rev-parse HEAD)"
+
+APP_LEFT="$OV_DIR/app_left"
+APP_RIGHT="$OV_DIR/app_right"
+mkdir -p "$APP_LEFT/src" "$APP_RIGHT/src"
+cat > "$APP_LEFT/pion.toml" <<EOF
+[package]
+name = "app_left"
+version = "0.1.0"
+
+[dependencies]
+pkg = { git = "file://$ISOL_REPO", rev = "$ISOL_REV_A", subdir = "pkg" }
+
+[workspace.overrides]
+"file://$ISOL_REPO" = { rev = "$ISOL_REV_B" }
+EOF
+cat > "$APP_LEFT/src/main.pion" <<'EOF'
+import "pkg"
+pub fn main(world : World) -> Int {
+  io_println(world, pkg::p().to_string())
+  0
+}
+EOF
+cat > "$APP_RIGHT/pion.toml" <<EOF
+[package]
+name = "app_right"
+version = "0.1.0"
+
+[dependencies]
+pkg = { git = "file://$ISOL_REPO", rev = "$ISOL_REV_A", subdir = "pkg" }
+EOF
+cp "$APP_LEFT/src/main.pion" "$APP_RIGHT/src/main.pion"
+
+for ord in fwd rev; do
+  ISOL_CACHE="$TMP_DIR/ws_ov_isol_$ord"
+  mkdir -p "$ISOL_CACHE"
+  rm -f "$APP_LEFT/pion.lock" "$APP_RIGHT/pion.lock"
+  PION_CACHE_DIR="$ISOL_CACHE" "$PIONC" check --json "$APP_LEFT" > "$OV_DIR/isol_l_chk_$ord.json"
+  PION_CACHE_DIR="$ISOL_CACHE" "$PIONC" check --json "$APP_RIGHT" > "$OV_DIR/isol_r_chk_$ord.json"
+  mv "$APP_LEFT/pion.lock" "$OV_DIR/isol_l_$ord.lock"
+  mv "$APP_RIGHT/pion.lock" "$OV_DIR/isol_r_$ord.lock"
+  if [ "$ord" = "fwd" ]; then
+    LOCKS_ARG="$APP_LEFT/pion.toml,$APP_RIGHT/pion.toml"
+  else
+    LOCKS_ARG="$APP_RIGHT/pion.toml,$APP_LEFT/pion.toml"
+  fi
+  PION_CACHE_DIR="$ISOL_CACHE" "$PIONC" cache pack-ci --cache-dir "$ISOL_CACHE" --max-mb 0 --locks "$LOCKS_ARG" --json > "$OV_DIR/isol_pack_$ord.json"
+  mv "$OV_DIR/isol_l_$ord.lock" "$APP_LEFT/pion.lock"
+  mv "$OV_DIR/isol_r_$ord.lock" "$APP_RIGHT/pion.lock"
+  PION_CACHE_DIR="$ISOL_CACHE" "$PIONC" run --locked --offline "$APP_LEFT" > "$OV_DIR/isol_l_$ord.out"
+  PION_CACHE_DIR="$ISOL_CACHE" "$PIONC" run --locked --offline "$APP_RIGHT" > "$OV_DIR/isol_r_$ord.out"
+done
+
+# 10m (R3 P1): pack-ci --locks with workspace root + member carrying branch override must succeed.
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" cache pack-ci --cache-dir "$OV_CACHE" --max-mb 0 --locks "$MEM_WS/pion.toml,$MEM_WS/mem_a/pion.toml" --json > "$OV_DIR/mem_pack.json"
+
+# 10n (R3 P2): uppercase 10-char and 40-char hex rev overrides survive fetch + check --locked --offline.
+UPPER40="$(printf '%s' "$PACK_REV_B" | tr 'a-f' 'A-F')"
+UPPER10="$(printf '%s' "$UPPER40" | cut -c1-10)"
+for tag in u40 u10; do
+  if [ "$tag" = "u40" ]; then UREV="$UPPER40"; else UREV="$UPPER10"; fi
+  UDIR="$OV_DIR/app_$tag"
+  mkdir -p "$UDIR/src"
+  cat > "$UDIR/pion.toml" <<EOF
+[package]
+name = "app_$tag"
+version = "0.1.0"
+
+[dependencies]
+pkg = { git = "file://$PACK_KIT_REPO", rev = "$PACK_REV_A", subdir = "pkg" }
+
+[workspace.overrides]
+"file://$PACK_KIT_REPO" = { rev = "$UREV" }
+EOF
+  cp "$APP_PACK/src/main.pion" "$UDIR/src/main.pion"
+  PION_CACHE_DIR="$OV_PACK_CACHE" "$PIONC" fetch --json "$UDIR" > "$OV_DIR/${tag}_fetch.json"
+  PION_CACHE_DIR="$OV_PACK_CACHE" "$PIONC" check --locked --offline --json "$UDIR" > "$OV_DIR/${tag}_chk.json"
+done
+
+python3 - "$OV_DIR" <<'PY'
+import json, os, sys
+ov = sys.argv[1]
+def load_j(name):
+    return json.load(open(os.path.join(ov, name)))
+def load_t(name):
+    return open(os.path.join(ov, name)).read()
+
+for ord in ("fwd", "rev"):
+    assert load_j(f"isol_pack_{ord}.json")["ok"] is True, ord
+    assert load_t(f"isol_l_{ord}.out").strip() == "300", (ord, load_t(f"isol_l_{ord}.out"))
+    assert load_t(f"isol_r_{ord}.out").strip() == "111", (ord, load_t(f"isol_r_{ord}.out"))
+assert load_j("mem_pack.json")["ok"] is True, load_j("mem_pack.json")
+for tag in ("u40", "u10"):
+    assert load_j(f"{tag}_fetch.json")["ok"] is True, load_j(f"{tag}_fetch.json")
+    assert load_j(f"{tag}_chk.json")["ok"] is True, load_j(f"{tag}_chk.json")
+print("  [workspace.overrides #1459 R3] 10l-10n: OK")
+PY
+
+# 10o (R4 P1): pack-ci --locks <member>/pion.toml alone expands { workspace = true }
+# git deps with subdir (with root pion.lock, without root pion.lock, and paired in
+# both orders with an independent app that has no override).
+WS_MEM_OV="$OV_DIR/ws_mem_ov"
+mkdir -p "$WS_MEM_OV/member/src"
+cat > "$WS_MEM_OV/pion.toml" <<EOF
+[workspace]
+members = ["member"]
+
+[workspace.dependencies]
+pkg = { git = "file://$ISOL_REPO", rev = "$ISOL_REV_A", subdir = "pkg" }
+
+[workspace.overrides]
+"file://$ISOL_REPO" = { rev = "$ISOL_REV_B" }
+EOF
+cat > "$WS_MEM_OV/member/pion.toml" <<'EOF'
+[package]
+name = "member"
+version = "0.1.0"
+
+[dependencies]
+pkg = { workspace = true }
+EOF
+cat > "$WS_MEM_OV/member/src/main.pion" <<'EOF'
+import "pkg"
+pub fn main(world : World) -> Int {
+  io_println(world, pkg::p().to_string())
+  0
+}
+EOF
+
+# 10o(a): member/pion.toml alone with root pion.lock present.
+WSM_CACHE_A="$TMP_DIR/ws_ov_wsm_a"
+mkdir -p "$WSM_CACHE_A"
+rm -f "$WS_MEM_OV/pion.lock" "$WS_MEM_OV/member/pion.lock"
+PION_CACHE_DIR="$WSM_CACHE_A" "$PIONC" check --json "$WS_MEM_OV/member" > "$OV_DIR/wsm_a_chk.json"
+PION_CACHE_DIR="$WSM_CACHE_A" "$PIONC" cache pack-ci --cache-dir "$WSM_CACHE_A" --max-mb 0 --locks "$WS_MEM_OV/member/pion.toml" --json > "$OV_DIR/wsm_a_pack.json"
+PION_CACHE_DIR="$WSM_CACHE_A" "$PIONC" run --locked --offline "$WS_MEM_OV/member" > "$OV_DIR/wsm_a.out"
+
+# 10o(b): member/pion.toml alone with root pion.lock temporarily moved away.
+WSM_CACHE_B="$TMP_DIR/ws_ov_wsm_b"
+mkdir -p "$WSM_CACHE_B"
+rm -f "$WS_MEM_OV/pion.lock" "$WS_MEM_OV/member/pion.lock"
+PION_CACHE_DIR="$WSM_CACHE_B" "$PIONC" check --json "$WS_MEM_OV/member" > "$OV_DIR/wsm_b_chk.json"
+mv "$WS_MEM_OV/pion.lock" "$OV_DIR/wsm_b.lock"
+PION_CACHE_DIR="$WSM_CACHE_B" "$PIONC" cache pack-ci --cache-dir "$WSM_CACHE_B" --max-mb 0 --locks "$WS_MEM_OV/member/pion.toml" --json > "$OV_DIR/wsm_b_pack.json"
+mv "$OV_DIR/wsm_b.lock" "$WS_MEM_OV/pion.lock"
+PION_CACHE_DIR="$WSM_CACHE_B" "$PIONC" run --locked --offline "$WS_MEM_OV/member" > "$OV_DIR/wsm_b.out"
+
+# 10o(c): member/pion.toml paired with independent non-overridden app in both orders (no lockfiles during pack-ci).
+for ord in fwd rev; do
+  WSM_CACHE_C="$TMP_DIR/ws_ov_wsm_c_$ord"
+  mkdir -p "$WSM_CACHE_C"
+  rm -f "$WS_MEM_OV/pion.lock" "$WS_MEM_OV/member/pion.lock" "$APP_RIGHT/pion.lock"
+  PION_CACHE_DIR="$WSM_CACHE_C" "$PIONC" check --json "$WS_MEM_OV/member" > "$OV_DIR/wsm_c_m_chk_$ord.json"
+  PION_CACHE_DIR="$WSM_CACHE_C" "$PIONC" check --json "$APP_RIGHT" > "$OV_DIR/wsm_c_o_chk_$ord.json"
+  mv "$WS_MEM_OV/pion.lock" "$OV_DIR/wsm_c_m_$ord.lock"
+  mv "$APP_RIGHT/pion.lock" "$OV_DIR/wsm_c_o_$ord.lock"
+  if [ "$ord" = "fwd" ]; then
+    LOCKS_ARG="$WS_MEM_OV/member/pion.toml,$APP_RIGHT/pion.toml"
+  else
+    LOCKS_ARG="$APP_RIGHT/pion.toml,$WS_MEM_OV/member/pion.toml"
+  fi
+  PION_CACHE_DIR="$WSM_CACHE_C" "$PIONC" cache pack-ci --cache-dir "$WSM_CACHE_C" --max-mb 0 --locks "$LOCKS_ARG" --json > "$OV_DIR/wsm_c_pack_$ord.json"
+  mv "$OV_DIR/wsm_c_m_$ord.lock" "$WS_MEM_OV/pion.lock"
+  mv "$OV_DIR/wsm_c_o_$ord.lock" "$APP_RIGHT/pion.lock"
+  PION_CACHE_DIR="$WSM_CACHE_C" "$PIONC" run --locked --offline "$WS_MEM_OV/member" > "$OV_DIR/wsm_c_m_$ord.out"
+  PION_CACHE_DIR="$WSM_CACHE_C" "$PIONC" run --locked --offline "$APP_RIGHT" > "$OV_DIR/wsm_c_o_$ord.out"
+done
+
+python3 - "$OV_DIR" "$WS_MEM_OV" <<'PY'
+import json, os, sys
+ov, wsm = sys.argv[1], sys.argv[2]
+def load_j(name):
+    return json.load(open(os.path.join(ov, name)))
+def load_t(name):
+    return open(os.path.join(ov, name)).read()
+
+assert not os.path.exists(os.path.join(wsm, "member", "pion.lock"))
+for tag in ("a", "b"):
+    assert load_j(f"wsm_{tag}_chk.json")["ok"] is True, tag
+    assert load_j(f"wsm_{tag}_pack.json")["ok"] is True, tag
+    assert load_t(f"wsm_{tag}.out").strip() == "300", (tag, load_t(f"wsm_{tag}.out"))
+for ord in ("fwd", "rev"):
+    assert load_j(f"wsm_c_m_chk_{ord}.json")["ok"] is True, ord
+    assert load_j(f"wsm_c_o_chk_{ord}.json")["ok"] is True, ord
+    assert load_j(f"wsm_c_pack_{ord}.json")["ok"] is True, ord
+    assert load_t(f"wsm_c_m_{ord}.out").strip() == "300", (ord, load_t(f"wsm_c_m_{ord}.out"))
+    assert load_t(f"wsm_c_o_{ord}.out").strip() == "111", (ord, load_t(f"wsm_c_o_{ord}.out"))
+print("  [workspace.overrides #1459 R4] 10o: OK")
+PY
+
+echo "p32d_external_ws_dep: ALL PASSED (nested, sibling, single, orphan x2, git, symlinked member, check --server reload, cas_anchor, cas_git_rev, workspace.overrides)"

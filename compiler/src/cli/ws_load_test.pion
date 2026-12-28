@@ -36,6 +36,9 @@ fn ws_load_test_git_ctx(git_root_canon : String, anchor_root : String) -> DrvGit
     git_memo: Map([]),
     std_root: "",
     std_root_probed: false,
+    overrides: [],
+    override_keys: [],
+    override_used: [],
     src_test_counts: Map([]),
   }
 }
@@ -1398,4 +1401,87 @@ test "drv_list_dir_kinds handles symlinks, dangling links, hidden files, and pre
     assert_eq(x_got, x_want)
   }
   drv_rm_rf(w, tmp)
+}
+
+///|
+test "workspace.overrides native whitelist, apply semantics, unused warning and ext hint" (w : World) {
+  let ov_txt = "[workspace]\nmembers = [\"a\"]\n[workspace.overrides]\n\"file:///tmp/kit\" = { rev = \"1111111111111111111111111111111111111111\" }\n"
+  let ov_mf = match parse_pion_toml(ov_txt) {
+    Ok(m) => m
+    Err(e) => panic("parse failed: " + e)
+  }
+  assert_eq(drv_git_reads_native_files(ov_mf, ov_txt), false)
+  let ctx = ws_load_test_git_ctx("/virtual/git", "/virtual/app")
+  ctx.overrides.push(WorkspaceOverride::{
+    url: "https://github.com/AFK-surf/kit.git",
+    rev: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    tag: "",
+    line: 4,
+  })
+  ctx.override_keys.push(drv_git_repo_key(w, ctx, "https://github.com/AFK-surf/kit.git"))
+  ctx.override_used.push(false)
+  let orig = ManifestDep::{
+    name: "my_kit",
+    package: "kit",
+    path: "",
+    git: "git@github.com:AFK-surf/kit",
+    tag: "v1",
+    rev: "",
+    branch: "",
+    subdir: "packages/kit",
+    registry: "",
+    version: "0.1.0",
+    workspace: false,
+    std: false,
+  }
+  let (eff, matched) = drv_apply_workspace_override(w, ctx, orig)
+  assert_eq(matched, true)
+  assert_eq(ctx.override_used[0], true)
+  assert_eq(eff.git, "https://github.com/AFK-surf/kit.git")
+  assert_eq(eff.rev, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+  assert_eq(eff.tag, "")
+  assert_eq(eff.branch, "")
+  assert_eq(eff.subdir, "packages/kit")
+  assert_eq(eff.name, "my_kit")
+  assert_eq(eff.package, "kit")
+  let warn_json = drv_unused_override_warning_json(ctx.overrides[0], "/app/pion.toml")
+  assert_true(warn_json.contains("\"code\":\"W_UNUSED_OVERRIDE\""), warn_json)
+  assert_true(warn_json.contains("\"line\":4"), warn_json)
+  // Duplicate-package override hint triggers only for external git deps at differing revs.
+  let rev_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let rev_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let n_app = ws_load_test_git_node("app", pkg_source_id_path(".", "app"), ["kit_b", "widget"], [], false)
+  let n_w = ws_load_test_git_node("widget", pkg_source_id_git("file:///w", rev_a, "", "widget"), ["kit_a"], [], false)
+  let n_ka = ws_load_test_git_node("kit", pkg_source_id_git("file:///kit.git", rev_a, "kit", "kit"), [], [], false)
+  let n_kb = ws_load_test_git_node("kit", pkg_source_id_git("file:///kit", rev_b, "kit", "kit"), [], [], false)
+  let n_ka_id = PkgNodeInput::{ ..n_ka, name: "kit_a" }
+  let n_kb_id = PkgNodeInput::{ ..n_kb, name: "kit_b" }
+  let nodes = [n_app, n_w, n_ka_id, n_kb_id]
+  let dlists = [["kit_b", "widget"], ["kit_a"], [], []]
+  let hint = drv_ext_git_override_hint(nodes, dlists, "kit", [])
+  assert_true(hint.contains("[workspace.overrides]"), hint)
+  assert_true(hint.contains(rev_b), hint)
+  // Same-rev copies from a local path dep must not trigger the override hint.
+  let n_mid = ws_load_test_git_node("mid", pkg_source_id_path("../mid", "mid"), ["kit_a"], [], false)
+  let n_ka_same = PkgNodeInput::{ ..n_ka, name: "kit_a", source_id: pkg_source_id_git("file:///kit.git", rev_b, "kit", "kit") }
+  let hint_same = drv_ext_git_override_hint([n_app, n_mid, n_ka_same, n_kb_id], [["kit_b", "mid"], ["kit_a"], [], []], "kit", [])
+  assert_eq(hint_same, "")
+  // Masked-out external git parent must not trigger the override hint.
+  let hint_masked = drv_ext_git_override_hint(nodes, dlists, "kit", [true, false, true, true])
+  assert_eq(hint_masked, "")
+  // Mixed local path + git conflict must fall back to generic message.
+  let n_kp = PkgNodeInput::{ ..n_ka, name: "kit_p", source_id: pkg_source_id_path("../kit", "kit") }
+  let hint_path = drv_ext_git_override_hint([n_app, n_w, n_ka_id, n_kb_id, n_kp], [["kit_b", "widget", "kit_p"], ["kit_a"], [], [], []], "kit", [])
+  assert_eq(hint_path, "")
+  // Multiple distinct conflicting repos must not suggest a single arbitrary repo.
+  let n_w2 = ws_load_test_git_node("widget2", pkg_source_id_git("file:///w2", rev_a, "", "widget2"), ["kit2_a"], [], false)
+  let n_k2a = PkgNodeInput::{ ..n_ka, name: "kit2_a", source_id: pkg_source_id_git("file:///kit2", rev_a, "kit", "kit") }
+  let n_k2b = PkgNodeInput::{ ..n_kb, name: "kit2_b", source_id: pkg_source_id_git("file:///kit2", rev_b, "kit", "kit") }
+  let hint_multi = drv_ext_git_override_hint(
+    [n_app, n_w, n_ka_id, n_kb_id, n_w2, n_k2a, n_k2b],
+    [["kit_b", "widget", "kit2_b", "widget2"], ["kit_a"], [], [], ["kit2_a"], [], []],
+    "kit",
+    [],
+  )
+  assert_eq(hint_multi, "")
 }

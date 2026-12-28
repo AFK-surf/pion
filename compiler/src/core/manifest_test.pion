@@ -2465,3 +2465,121 @@ test "manifest unsafe policy validates modes and applies to source views" {
     Err(msg) => assert_true(msg.contains("`check`"), msg)
   }
 }
+
+///|
+test "workspace.overrides parses quoted URLs and validates rev/tag/branch/duplicates" {
+  let ok_toml =
+    "[workspace]\n" +
+    "members = [\"a\"]\n" +
+    "[workspace.overrides]\n" +
+    "\"https://github.com/AFK-surf/invar.git\" = { rev = \"0123456789abcdef0123456789abcdef01234567\" } # pin\n" +
+    "\"file:///tmp/my-repo.git\" = { tag = \"v2\" }\n" +
+    "'file:///tmp/other' = { rev = \"abcdef0123456789abcdef0123456789abcdef01\" }\n" +
+    "\"https://example.com/a#b=c.git\" = { tag = \"v1\" }\n" +
+    "'file:///sample/a=b' = { rev = \"1111111111111111111111111111111111111111\" } # eq\n" +
+    "'file:///sample/a#b' = { tag = \"v3\" } # hash\n"
+  match parse_pion_toml(ok_toml) {
+    Err(e) => abort("expected valid [workspace.overrides]: " + e)
+    Ok(m) => {
+      assert_true(m.is_workspace, "is_workspace")
+      assert_true(manifest_validate_workspace_overrides(m) is Ok(_), "valid overrides")
+      assert_eq(m.workspace_overrides.length(), 6)
+      let o0 = m.workspace_overrides[0]
+      assert_eq(o0.url, "https://github.com/AFK-surf/invar.git")
+      assert_eq(o0.rev, "0123456789abcdef0123456789abcdef01234567")
+      assert_eq(o0.tag, "")
+      assert_eq(o0.line, 4)
+      let o1 = m.workspace_overrides[1]
+      assert_eq(o1.url, "file:///tmp/my-repo.git")
+      assert_eq(o1.rev, "")
+      assert_eq(o1.tag, "v2")
+      assert_eq(o1.line, 5)
+      let o2 = m.workspace_overrides[2]
+      assert_eq(o2.url, "file:///tmp/other")
+      assert_eq(o2.line, 6)
+      let o3 = m.workspace_overrides[3]
+      assert_eq(o3.url, "https://example.com/a#b=c.git")
+      assert_eq(o3.tag, "v1")
+      assert_eq(o3.line, 7)
+      let o4 = m.workspace_overrides[4]
+      assert_eq(o4.url, "file:///sample/a=b")
+      assert_eq(o4.rev, "1111111111111111111111111111111111111111")
+      assert_eq(o4.line, 8)
+      let o5 = m.workspace_overrides[5]
+      assert_eq(o5.url, "file:///sample/a#b")
+      assert_eq(o5.tag, "v3")
+      assert_eq(o5.line, 9)
+    }
+  }
+  // Standalone package declaring only [workspace.overrides] stays non-workspace.
+  match parse_pion_toml("[package]\nname = \"app\"\n[workspace.overrides]\n\"file:///tmp/k\" = { rev = \"deadbeef\" }\n") {
+    Err(e) => abort("expected standalone overrides to parse: " + e)
+    Ok(m) => {
+      assert_eq(m.is_workspace, false)
+      assert_true(manifest_validate_workspace_overrides(m) is Ok(_), "valid standalone overrides")
+      assert_eq(m.workspace_overrides.length(), 1)
+    }
+  }
+  let bad_cases : Array[(String, String)] = [
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://x.test/r.git\" = { branch = \"main\" }\n",
+      "branch",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://x.test/r.git\" = { }\n",
+      "must specify",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://x.test/r.git\" = { rev = \"abc\", tag = \"v1\" }\n",
+      "both `rev` and `tag`",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://x.test/r.git\" = { rev = \"abc\", subdir = \"s\" }\n",
+      "unknown key",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://x.test/r.git\" = { rev = \"a\", rev = \"b\" }\n",
+      "duplicate key",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://x.test/r.git\" = \"abc\"\n",
+      "expected `{ rev =",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://x.test/r.git\" = { rev = \"\" }\n",
+      "must not be empty",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://x.test/r.git\" = { rev = \"-bad\" }\n",
+      "must not start with `-`",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\nrepo = { rev = \"abc\" }\n",
+      "quoted git repository URL",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"-bad\" = { rev = \"abc\" }\n",
+      "must not start with `-`",
+    ),
+    (
+      "[package]\nname = \"a\"\n[workspace.overrides]\n\"https://github.com/AFK-surf/invar.git\" = { rev = \"a\" }\n\"git@github.com:AFK-surf/invar\" = { rev = \"b\" }\n",
+      "duplicate [workspace.overrides]",
+    ),
+  ]
+  for bc in bad_cases {
+    let (toml, want) = bc
+    match parse_pion_toml(toml) {
+      Err(e) => abort("invalid [workspace.overrides] must defer error for non-root manifests: " + e)
+      Ok(m) => {
+        assert_eq(m.is_workspace, false)
+        match manifest_validate_workspace_overrides(m) {
+          Ok(_) => abort("expected validation failure for: " + want)
+          Err(e) => {
+            assert_true(e.contains("pion.toml line "), "missing line number: " + e)
+            assert_true(e.contains(want), "expected `" + want + "` in: " + e)
+          }
+        }
+      }
+    }
+  }
+}

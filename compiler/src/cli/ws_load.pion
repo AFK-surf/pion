@@ -1646,6 +1646,11 @@ struct DrvGitCtx {
   /// `{ std = true }` edge of this load so graphs without one pay no I/O.
   mut std_root : String
   mut std_root_probed : Bool
+  /// Root-only `[workspace.overrides]` entries, their canonical
+  /// `drv_git_repo_key` keys, and whether each matched at least one git dep.
+  overrides : Array[WorkspaceOverride]
+  override_keys : Array[String]
+  override_used : Array[Bool]
   src_test_counts : Map[String, Int]
 }
 
@@ -1693,12 +1698,169 @@ fn drv_add_pin_candidate(
 }
 
 ///|
-/// Computes a canonical repository-identity key for same-repo `root_pins`
-/// matching. Network URLs use `pkg_git_repo_key` (zero I/O); local `file://`
-/// URLs and filesystem paths also canonicalize via `drv_canon_dir_cached` so
-/// symlinks, `.git` vs bare names, and case-insensitive filesystems (macOS APFS,
-/// Windows NTFS) converge while case-sensitive Linux directories stay distinct.
-fn drv_git_repo_key(world : World, ctx : DrvGitCtx, url : String) -> String {
+/// Applies a matching root `[workspace.overrides]` entry to a git dependency,
+/// replacing its `git` URL (so alternate spellings unify to one `source_id`
+/// and `pion.lock` entry) and pin (`rev` or `tag`) while keeping `subdir`,
+/// `name` and `package`. Returns `(effective_dep, matched)`.
+fn drv_apply_workspace_override(
+  world : World,
+  ctx : DrvGitCtx,
+  dep : ManifestDep,
+) -> (ManifestDep, Bool) {
+  if ctx.overrides.length() == 0 || !manifest_dep_is_git(dep) {
+    return (dep, false)
+  }
+  let rk = drv_git_repo_key(world, ctx, dep.git)
+  let mut i = 0
+  while i < ctx.override_keys.length() {
+    if ctx.override_keys[i] == rk {
+      ctx.override_used[i] = true
+      let ov = ctx.overrides[i]
+      return (
+        ManifestDep::{
+          ..dep,
+          git: ov.url,
+          tag: ov.tag,
+          rev: ov.rev,
+          branch: "",
+        },
+        true,
+      )
+    }
+    i = i + 1
+  }
+  (dep, false)
+}
+
+///|
+fn drv_unused_override_warning_json(ov : WorkspaceOverride, mf_path : String) -> String {
+  "{\"code\":\"W_UNUSED_OVERRIDE\",\"git\":" +
+  json_quote(ov.url) +
+  ",\"line\":" +
+  ov.line.to_string() +
+  ",\"message\":" +
+  json_quote(
+    "unused [workspace.overrides] entry `" +
+    ov.url +
+    "` matched no git dependency in this load",
+  ) +
+  ",\"fixit\":" +
+  json_quote(
+    "remove `" +
+    ov.url +
+    "` from [workspace.overrides] in " +
+    mf_path +
+    ", or ignore if only used by another workspace member",
+  ) +
+  "}"
+}
+
+///|
+/// Returns a `[workspace.overrides]` fix-it snippet when `dk` has copies from
+/// exactly one canonical git repository at different revisions, no local `path`
+/// copy in the active set, and at least one copy is depended on by an active
+/// external git package. Empty string otherwise.
+fn drv_ext_git_override_hint(
+  nodes : Array[PkgNodeInput],
+  dep_lists : Array[Array[String]],
+  dk : String,
+  mask : Array[Bool],
+) -> String {
+  let n = nodes.length()
+  let repo_url : Map[String, String] = Map([])
+  let repo_rev : Map[String, String] = Map([])
+  let repo_diff : Map[String, Bool] = Map([])
+  let repo_pref_rev : Map[String, String] = Map([])
+  let cid_repo : Map[String, String] = Map([])
+  let mut i = 0
+  while i < n {
+    let nd = nodes[i]
+    if nd.declared_name == dk && (mask.length() == 0 || mask[i]) {
+      let parts = drv_split_char(nd.source_id, 124)
+      if parts.length() >= 3 && parts[0] == "path" {
+        return ""
+      }
+      if parts.length() >= 5 && parts[0] == "git" {
+        let rk = pkg_split_repo_identity(parts[1])
+        let rev = parts[2]
+        cid_repo.set(nd.name, rk)
+        match repo_rev.get(rk) {
+          None => {
+            repo_url.set(rk, parts[1])
+            repo_rev.set(rk, rev)
+          }
+          Some(prev_rev) =>
+            if prev_rev != rev {
+              repo_diff.set(rk, true)
+            }
+        }
+      }
+    }
+    i = i + 1
+  }
+  if repo_diff.length() == 0 {
+    return ""
+  }
+  let diff_with_git_parent : Map[String, Bool] = Map([])
+  i = 0
+  while i < n {
+    if mask.length() > 0 && !mask[i] {
+      i = i + 1
+      continue
+    }
+    let p_is_git = drv_starts_with(nodes[i].source_id, "git|")
+    if i < dep_lists.length() {
+      let ds = dep_lists[i]
+      let mut di = 0
+      while di < ds.length() {
+        let cid = ds[di]
+        match cid_repo.get(cid) {
+          Some(rk) =>
+            if repo_diff.contains(rk) {
+              if p_is_git {
+                diff_with_git_parent.set(rk, true)
+              } else if !repo_pref_rev.contains(rk) {
+                let mut ni = 0
+                while ni < n {
+                  if nodes[ni].name == cid {
+                    let parts = drv_split_char(nodes[ni].source_id, 124)
+                    if parts.length() >= 5 && parts[0] == "git" {
+                      repo_pref_rev.set(rk, parts[2])
+                    }
+                    break
+                  }
+                  ni = ni + 1
+                }
+              }
+            }
+          None => ()
+        }
+        di = di + 1
+      }
+    }
+    i = i + 1
+  }
+  if diff_with_git_parent.length() != 1 {
+    return ""
+  }
+  let keys = diff_with_git_parent.keys()
+  let rk = keys[0]
+  let url = repo_url.get(rk).unwrap_or("")
+  let rev = match repo_pref_rev.get(rk) {
+    Some(r) => r
+    None => repo_rev.get(rk).unwrap_or("")
+  }
+  "override \"" + url + "\" in root [workspace.overrides] (e.g. \"" + url + "\" = { rev = \"" + rev + "\" })"
+}
+
+///|
+/// Computes a canonical repository-identity key for a git URL, canonicalizing
+/// local `file://` URLs and filesystem paths via `drv_canon_dir_cached`.
+fn drv_repo_key_for_url(
+  world : World,
+  canon_memo : Map[String, String],
+  url : String,
+) -> String {
   let key = pkg_git_repo_key(url)
   if !drv_starts_with(key, "file:") {
     return key
@@ -1723,13 +1885,23 @@ fn drv_git_repo_key(world : World, ctx : DrvGitCtx, url : String) -> String {
   }
   let orig_p = slice_str(raw_p, 0, end)
   let canon = if fs_exists(world, orig_p) {
-    drv_canon_dir_cached(world, ctx.canon_memo, orig_p)
+    drv_canon_dir_cached(world, canon_memo, orig_p)
   } else if pkg_strip_git_suffix(orig_p) == orig_p && fs_exists(world, orig_p + ".git") {
-    drv_canon_dir_cached(world, ctx.canon_memo, orig_p + ".git")
+    drv_canon_dir_cached(world, canon_memo, orig_p + ".git")
   } else {
     drv_normalize_path(orig_p)
   }
   "file:" + pkg_strip_git_suffix(canon)
+}
+
+///|
+/// Computes a canonical repository-identity key for same-repo `root_pins`
+/// matching. Network URLs use `pkg_git_repo_key` (zero I/O); local `file://`
+/// URLs and filesystem paths also canonicalize via `drv_canon_dir_cached` so
+/// symlinks, `.git` vs bare names, and case-insensitive filesystems (macOS APFS,
+/// Windows NTFS) converge while case-sensitive Linux directories stay distinct.
+fn drv_git_repo_key(world : World, ctx : DrvGitCtx, url : String) -> String {
+  drv_repo_key_for_url(world, ctx.canon_memo, url)
 }
 
 ///|
@@ -4223,7 +4395,7 @@ fn drv_git_reads_native_files(mf : PackageManifest, text : String) -> Bool {
       let close = drv_find_substr(line, "]", 0)
       let table = drv_trim_ws(slice_str(line, 1, if close < 0 { line.length() } else { close }))
       match table {
-        "package" | "dependencies" | "dev-dependencies" | "workspace" | "workspace.dependencies" | "registry" |
+        "package" | "dependencies" | "dev-dependencies" | "workspace" | "workspace.dependencies" | "workspace.overrides" | "registry" |
         "targets" | "test" | "native" | "unsafe" | "verify" | "no_io" | "render_thread" | "link" => ()
         _ => if !drv_starts_with(table, "link.") { return true }
       }
@@ -6345,8 +6517,9 @@ fn drv_git_materialize_locked(
 fn drv_git_dep_dir(
   world : World,
   ctx : DrvGitCtx,
-  dep : ManifestDep,
+  raw_dep : ManifestDep,
 ) -> Result[DrvGitResolved, String] {
+  let (dep, overridden) = drv_apply_workspace_override(world, ctx, raw_dep)
   let url = dep.git
   let pkg_name = manifest_dep_pkg_name(dep)
   if drv_starts_with(url, "-") {
@@ -6354,7 +6527,7 @@ fn drv_git_dep_dir(
       "git dependency `" + dep.name + "`: refusing git URL `" + url + "`: it must not start with `-`",
     )
   }
-  let rev = match lock_find_checked(ctx.new_lock, dep) {
+  let mut rev = match lock_find_checked(ctx.new_lock, dep) {
     Err(e) => return Err(e)
     Ok(Some(e)) => e.rev
     Ok(None) =>
@@ -6363,6 +6536,28 @@ fn drv_git_dep_dir(
         Ok(Some(e)) => e.rev
         Ok(None) => ""
       }
+  }
+  let rev_lo = drv_ascii_lower(rev)
+  let want_lo = drv_ascii_lower(dep.rev)
+  let rev_mismatch = overridden &&
+    want_lo.length() > 0 &&
+    rev_lo.length() > 0 &&
+    (if lock_is_hex_oid(want_lo) {
+      rev_lo != want_lo
+    } else {
+      !drv_starts_with(rev_lo, want_lo)
+    })
+  if rev_mismatch {
+    if ctx.locked {
+      let path = if ctx.lock_path.length() == 0 { "pion.lock" } else { ctx.lock_path }
+      return Err(
+        "git dependency `" + dep.name + "` locked rev `" + rev +
+        "` in pion.lock does not match [workspace.overrides] rev `" + dep.rev +
+        "` (re-run without --locked to update " + path + ")" +
+        drv_lock_bucket("changed", [pkg_name]),
+      )
+    }
+    rev = ""
   }
   if rev.length() == 0 && (ctx.locked || ctx.offline) {
     let path = if ctx.lock_path.length() == 0 { "pion.lock" } else { ctx.lock_path }
@@ -7194,6 +7389,8 @@ struct DrvWsLoad {
   rec_scanned_dirs : Array[String]
   rec_dir_snapshots : Map[String, String]
   native_deps_requiring_approval : Array[DrvNativeDepFinding]
+  /// Load-time warnings (currently `W_UNUSED_OVERRIDE` JSON objects).
+  warnings : Array[String]
   src_test_counts : Map[String, Int]
 }
 
@@ -8086,6 +8283,12 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
   let split_keys = split_decls.keys()
   drv_sort_strings_in_place(split_keys)
   let mut ski = 0
+  let all_dep_lists : Array[Array[String]] = []
+  let mut dni = 0
+  while dni < nodes.length() {
+    all_dep_lists.push(nodes[dni].deps)
+    dni = dni + 1
+  }
   while ski < split_keys.length() {
     let dk = split_keys[ski]
     let srcs : Array[String] = []
@@ -8155,7 +8358,16 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
       si = si + 1
     }
     let has_diff_git_repos = git_repo_counts.length() >= 2
-    let align_msg = "align their git rev/tag or pin one version in [workspace.dependencies]"
+    let ov_hint = if has_same_repo_multi {
+      drv_ext_git_override_hint(nodes, all_dep_lists, dk, [])
+    } else {
+      ""
+    }
+    let align_msg = if ov_hint.length() > 0 {
+      "align their git rev/tag or " + ov_hint
+    } else {
+      "align their git rev/tag or pin one version in [workspace.dependencies]"
+    }
     let local_msg = if has_path_src {
       " (to develop an external git repo locally, switch all consumed packages from that repo to local path dependencies)"
     } else {
@@ -8936,7 +9148,56 @@ fn drv_load_workspace_core_ex(
     git_memo: Map([]),
     std_root: "",
     std_root_probed: false,
+    overrides: [],
+    override_keys: [],
+    override_used: [],
     src_test_counts: Map([]),
+  }
+  let (override_mf, override_mf_path) = match enclosing_ws {
+    Some(ws) => (ws.manifest, drv_join_path(ws.root_dir, "pion.toml"))
+    None => (root_mf, root_mf_path)
+  }
+  match manifest_validate_workspace_overrides(override_mf) {
+    Err(e) =>
+      return Err(
+        if drv_starts_with(e, "pion.toml ") {
+          override_mf_path + slice_str(e, 9, e.length())
+        } else {
+          override_mf_path + ": " + e
+        },
+      )
+    Ok(_) => ()
+  }
+  let root_overrides = override_mf.workspace_overrides
+  if root_overrides.length() > 0 {
+    ctx.overrides.extend(root_overrides)
+    let mut oi = 0
+    while oi < root_overrides.length() {
+      let ov = root_overrides[oi]
+      let rk = drv_git_repo_key(world, ctx, ov.url)
+      let mut dup_j = 0
+      while dup_j < ctx.override_keys.length() {
+        if ctx.override_keys[dup_j] == rk {
+          let prev = root_overrides[dup_j]
+          return Err(
+            override_mf_path +
+            " line " +
+            ov.line.to_string() +
+            ": duplicate [workspace.overrides] entry for repository `" +
+            ov.url +
+            "` (conflicts with `" +
+            prev.url +
+            "` at line " +
+            prev.line.to_string() +
+            ")",
+          )
+        }
+        dup_j = dup_j + 1
+      }
+      ctx.override_keys.push(rk)
+      ctx.override_used.push(false)
+      oi = oi + 1
+    }
   }
   // Collect tiered unaliased root/workspace pin candidates lazily before DFS so
   // external git-cached packages unify unaliased relative `../<dep>` paths with
@@ -9360,6 +9621,25 @@ fn drv_load_workspace_core_ex(
       }
     }
   }
+  let ws_warnings : Array[String] = []
+  let mut ovi = 0
+  while ovi < ctx.overrides.length() {
+    if !ctx.override_used[ovi] {
+      let ov = ctx.overrides[ovi]
+      ws_warnings.push(drv_unused_override_warning_json(ov, override_mf_path))
+      io_eprintln(
+        world,
+        "warning[W_UNUSED_OVERRIDE]: unused [workspace.overrides] entry `" +
+        ov.url +
+        "` at " +
+        override_mf_path +
+        ":" +
+        ov.line.to_string() +
+        " matched no git dependency in this load",
+      )
+    }
+    ovi = ovi + 1
+  }
   Ok(DrvWsLoad::{
     nodes: out,
     lock: final_lock,
@@ -9375,6 +9655,7 @@ fn drv_load_workspace_core_ex(
     rec_scanned_dirs: rec_scanned_dirs,
     rec_dir_snapshots: rec_dir_snapshots,
     native_deps_requiring_approval: native_deps_requiring_approval,
+    warnings: ws_warnings,
     src_test_counts: ctx.src_test_counts,
   })
 }

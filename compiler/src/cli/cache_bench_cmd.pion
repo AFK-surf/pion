@@ -1477,6 +1477,8 @@ struct DrvPackCiKeep {
   queued : Map[String, Bool]
   work_rev : Array[String]
   work_dir : Array[String]
+  override_revs : Map[String, String]
+  canon_memo : Map[String, String]
 }
 
 ///|
@@ -1521,6 +1523,7 @@ fn drv_pack_ci_add_lock_revs(st : DrvPackCiKeep, entries : Array[LockEntry]) -> 
 /// (`at_rev` non-empty) relative `path` deps stay in the same commit and queue
 /// their directory `at_dir/<path>` for scanning too.
 fn drv_pack_ci_add_dep_revs(
+  world : World,
   st : DrvPackCiKeep,
   deps : Array[ManifestDep],
   at_rev : String,
@@ -1530,7 +1533,15 @@ fn drv_pack_ci_add_dep_revs(
   while i < deps.length() {
     let d = deps[i]
     if d.git.length() > 0 {
-      drv_pack_ci_keep_rev(st, d.rev, d.subdir)
+      if st.override_revs.length() > 0 {
+        let rk = drv_repo_key_for_url(world, st.canon_memo, d.git)
+        match st.override_revs.get(rk) {
+          Some(ov_rev) => drv_pack_ci_keep_rev(st, ov_rev, d.subdir)
+          None => drv_pack_ci_keep_rev(st, d.rev, d.subdir)
+        }
+      } else {
+        drv_pack_ci_keep_rev(st, d.rev, d.subdir)
+      }
     } else if at_rev.length() > 0 && d.path.length() > 0 && !d.std {
       match drv_git_resolve_in_repo(at_dir, d.path) {
         Some(r) => drv_pack_ci_keep_rev(st, at_rev, r)
@@ -1543,77 +1554,56 @@ fn drv_pack_ci_add_dep_revs(
 
 ///|
 fn drv_pack_ci_add_manifest(
+  world : World,
   st : DrvPackCiKeep,
   mf : PackageManifest,
   at_rev : String,
   at_dir : String,
 ) -> Unit {
-  drv_pack_ci_add_dep_revs(st, mf.deps, at_rev, at_dir)
-  drv_pack_ci_add_dep_revs(st, mf.dev_deps, at_rev, at_dir)
-  drv_pack_ci_add_dep_revs(st, mf.workspace_deps, at_rev, at_dir)
+  drv_pack_ci_add_dep_revs(world, st, mf.deps, at_rev, at_dir)
+  drv_pack_ci_add_dep_revs(world, st, mf.dev_deps, at_rev, at_dir)
+  drv_pack_ci_add_dep_revs(world, st, mf.workspace_deps, at_rev, at_dir)
 }
 
 ///|
-/// The git revs `pionc cache pack-ci --locks` keeps: every full hex `rev` of
-/// the given `pion.lock` files (a `pion.toml` contributes its explicit git
-/// `rev`s and the `pion.lock` beside it), closed over the manifests found in
-/// the cached checkouts of kept revs: for every `(rev, dir)` reached — the
-/// repo root, each locked `subdir`, and in-repo relative `path` deps —
-/// `checkouts/<rev>/<dir>` and `sparse/<rev>/<dir>` contribute their
-/// `pion.toml` and `pion.lock`. A listed file that is missing or does not
-/// parse is an error (fail-closed: nothing is pruned).
-fn drv_pack_ci_collect_keep_revs(
-  world : World,
-  locks : Array[String],
-  git_root : String,
-) -> Result[Map[String, Bool], String] {
-  let st = DrvPackCiKeep::{
-    keep: Map([]),
-    queued: Map([]),
-    work_rev: [],
-    work_dir: [],
-  }
+/// Expands `{ workspace = true }` entries in `deps` against the enclosing
+/// workspace's `[workspace.dependencies]`. Non-workspace entries pass through.
+fn drv_pack_ci_resolve_ws_deps(
+  deps : Array[ManifestDep],
+  ws_root_dir : String,
+  pkg_dir : String,
+  ws_deps : Array[ManifestDep],
+  manifest_path : String,
+) -> Result[Array[ManifestDep], String] {
+  let out : Array[ManifestDep] = []
   let mut i = 0
-  while i < locks.length() {
-    let p = locks[i]
-    if !fs_exists(world, p) || fs_is_dir(world, p) {
-      return Err("lockfile `" + p + "` does not exist or is not a file")
-    }
-    let txt = match fs_read(world, p) {
-      Ok(t) => t
-      Err(e) => return Err("cannot read lockfile `" + p + "`: " + e)
-    }
-    if drv_ends_with(p, ".toml") {
-      match parse_pion_toml(txt) {
-        Ok(mf) => drv_pack_ci_add_manifest(st, mf, "", "")
-        Err(e) => return Err("cannot parse `" + p + "`: " + e)
-      }
-      let pdir = drv_path_dirname(p)
-      let sib_path = if pdir.length() == 0 {
-        "pion.lock"
-      } else {
-        drv_join_path(pdir, "pion.lock")
-      }
-      if drv_lstat_kind(sib_path) == 1 {
-        match fs_read(world, sib_path) {
-          Ok(lt) =>
-            match parse_pion_lock(lt) {
-              Ok(ents) => drv_pack_ci_add_lock_revs(st, ents)
-              Err(e) => return Err("cannot parse `" + sib_path + "`: " + e)
-            }
-          Err(e) => return Err("cannot read `" + sib_path + "`: " + e)
-        }
+  while i < deps.length() {
+    let d = deps[i]
+    if d.workspace {
+      match manifest_resolve_ws_dep(d, ws_root_dir, pkg_dir, ws_deps) {
+        Ok(rd) => out.push(rd)
+        Err(e) =>
+          return Err(
+            "cannot resolve workspace dep in `" + manifest_path + "`: " + e,
+          )
       }
     } else {
-      match parse_pion_lock(txt) {
-        Ok(ents) => drv_pack_ci_add_lock_revs(st, ents)
-        Err(e) => return Err("cannot parse lockfile `" + p + "`: " + e)
-      }
+      out.push(d)
     }
     i = i + 1
   }
-  // Transitive closure over manifests inside cached checkouts (best-effort:
-  // it can only add revs to keep, never drop one).
+  Ok(out)
+}
+
+///|
+/// Closes `st`'s kept revisions over manifests and lockfiles inside cached
+/// checkouts, then merges `st.keep` into `keep_union`.
+fn drv_pack_ci_run_bfs(
+  world : World,
+  st : DrvPackCiKeep,
+  git_root : String,
+  keep_union : Map[String, Bool],
+) -> Unit {
   let mut wi = 0
   while wi < st.work_rev.length() && wi < 100000 {
     let rev = st.work_rev[wi]
@@ -1628,7 +1618,7 @@ fn drv_pack_ci_collect_keep_revs(
           match fs_read(world, mp) {
             Ok(t) =>
               match parse_pion_toml(t) {
-                Ok(mf) => drv_pack_ci_add_manifest(st, mf, rev, rel)
+                Ok(mf) => drv_pack_ci_add_manifest(world, st, mf, rev, rel)
                 Err(_) => ()
               }
             Err(_) => ()
@@ -1650,7 +1640,170 @@ fn drv_pack_ci_collect_keep_revs(
     }
     wi = wi + 1
   }
-  Ok(st.keep)
+  for rev in st.keep.keys() {
+    keep_union.set(rev, true)
+  }
+}
+
+///|
+/// The git revs `pionc cache pack-ci --locks` keeps: every full hex `rev` of
+/// the given `pion.lock` / `pion.toml` files, evaluated in isolation per listed
+/// file and unioned together so one root's `[workspace.overrides]` never leaks
+/// into another root (and a workspace member's own ignored overrides are never
+/// validated). A member `.toml` applies its enclosing workspace's overrides.
+/// A listed file that is missing or does not parse is an error (fail-closed:
+/// nothing is pruned).
+fn drv_pack_ci_collect_keep_revs(
+  world : World,
+  locks : Array[String],
+  git_root : String,
+) -> Result[Map[String, Bool], String] {
+  let keep_union : Map[String, Bool] = Map([])
+  let canon_memo : Map[String, String] = Map([])
+  let mut i = 0
+  while i < locks.length() {
+    let p = locks[i]
+    if !fs_exists(world, p) || fs_is_dir(world, p) {
+      return Err("lockfile `" + p + "` does not exist or is not a file")
+    }
+    let txt = match fs_read(world, p) {
+      Ok(t) => t
+      Err(e) => return Err("cannot read lockfile `" + p + "`: " + e)
+    }
+    let st = DrvPackCiKeep::{
+      keep: Map([]),
+      queued: Map([]),
+      work_rev: [],
+      work_dir: [],
+      override_revs: Map([]),
+      canon_memo: canon_memo,
+    }
+    if drv_ends_with(p, ".toml") {
+      let mf = match parse_pion_toml(txt) {
+        Ok(m) => m
+        Err(e) => return Err("cannot parse `" + p + "`: " + e)
+      }
+      let pdir = drv_path_dirname(p)
+      let pdir_or_dot = if pdir.length() == 0 { "." } else { pdir }
+      let enclosing_ws : Option[DrvEnclosingWs] = if mf.is_workspace {
+        None
+      } else {
+        match drv_find_enclosing_workspace(world, pdir_or_dot) {
+          Some(ws) =>
+            if drv_canon_dir_cached(world, canon_memo, ws.root_dir) !=
+              drv_canon_dir_cached(world, canon_memo, pdir_or_dot) {
+              Some(ws)
+            } else {
+              None
+            }
+          None => None
+        }
+      }
+      let (ov_path, ov_mf) = match enclosing_ws {
+        Some(ws) => (drv_join_path(ws.root_dir, "pion.toml"), ws.manifest)
+        None => (p, mf)
+      }
+      match manifest_validate_workspace_overrides(ov_mf) {
+        Err(e) => return Err("cannot parse `" + ov_path + "`: " + e)
+        Ok(_) => ()
+      }
+      let seen_keys : Array[String] = []
+      let mut oi = 0
+      while oi < ov_mf.workspace_overrides.length() {
+        let ov = ov_mf.workspace_overrides[oi]
+        let rk = drv_repo_key_for_url(world, canon_memo, ov.url)
+        let mut dj = 0
+        while dj < seen_keys.length() {
+          if seen_keys[dj] == rk {
+            let prev = ov_mf.workspace_overrides[dj]
+            return Err(
+              "cannot parse `" +
+              ov_path +
+              "`: line " +
+              ov.line.to_string() +
+              ": duplicate [workspace.overrides] entry for repository `" +
+              ov.url +
+              "` (conflicts with `" +
+              prev.url +
+              "` at line " +
+              prev.line.to_string() +
+              ")",
+            )
+          }
+          dj = dj + 1
+        }
+        seen_keys.push(rk)
+        let ov_rev = drv_ascii_lower(ov.rev)
+        drv_pack_ci_keep_rev(st, ov_rev, "")
+        if lock_is_hex_oid(ov_rev) {
+          st.override_revs.set(rk, ov_rev)
+        }
+        oi = oi + 1
+      }
+      match enclosing_ws {
+        Some(ws) => {
+          let res_deps = match drv_pack_ci_resolve_ws_deps(
+            mf.deps,
+            ws.root_dir,
+            pdir_or_dot,
+            ws.manifest.workspace_deps,
+            p,
+          ) {
+            Ok(ds) => ds
+            Err(e) => return Err(e)
+          }
+          let res_dev_deps = match drv_pack_ci_resolve_ws_deps(
+            mf.dev_deps,
+            ws.root_dir,
+            pdir_or_dot,
+            ws.manifest.workspace_deps,
+            p,
+          ) {
+            Ok(ds) => ds
+            Err(e) => return Err(e)
+          }
+          drv_pack_ci_add_dep_revs(world, st, res_deps, "", "")
+          drv_pack_ci_add_dep_revs(world, st, res_dev_deps, "", "")
+          drv_pack_ci_add_dep_revs(world, st, mf.workspace_deps, "", "")
+          let ws_lock = drv_join_path(ws.root_dir, "pion.lock")
+          if drv_lstat_kind(ws_lock) == 1 {
+            match fs_read(world, ws_lock) {
+              Ok(lt) =>
+                match parse_pion_lock(lt) {
+                  Ok(ents) => drv_pack_ci_add_lock_revs(st, ents)
+                  Err(e) => return Err("cannot parse `" + ws_lock + "`: " + e)
+                }
+              Err(e) => return Err("cannot read `" + ws_lock + "`: " + e)
+            }
+          }
+        }
+        None => drv_pack_ci_add_manifest(world, st, mf, "", "")
+      }
+      let sib_path = if pdir.length() == 0 {
+        "pion.lock"
+      } else {
+        drv_join_path(pdir, "pion.lock")
+      }
+      if drv_lstat_kind(sib_path) == 1 {
+        match fs_read(world, sib_path) {
+          Ok(lt) =>
+            match parse_pion_lock(lt) {
+              Ok(ents) => drv_pack_ci_add_lock_revs(st, ents)
+              Err(e) => return Err("cannot parse `" + sib_path + "`: " + e)
+            }
+          Err(e) => return Err("cannot read `" + sib_path + "`: " + e)
+        }
+      }
+    } else {
+      match parse_pion_lock(txt) {
+        Ok(ents) => drv_pack_ci_add_lock_revs(st, ents)
+        Err(e) => return Err("cannot parse lockfile `" + p + "`: " + e)
+      }
+    }
+    drv_pack_ci_run_bfs(world, st, git_root, keep_union)
+    i = i + 1
+  }
+  Ok(keep_union)
 }
 
 ///|
@@ -4651,6 +4804,9 @@ fn drv_load_server_snapshot(
       let graph_dup : Array[String] = []
       drv_pkg_graph_warnings(nodes, w_deps, [], [root_idx], graph_warnings, graph_dup)
       for w in graph_dup {
+        graph_warnings.push(w)
+      }
+      for w in ws.warnings {
         graph_warnings.push(w)
       }
       let base_rels : Array[String] = []
