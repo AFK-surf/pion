@@ -2193,7 +2193,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   `PION_HEAP_MAX_MB` sets the limit in MiB at first use, with `0` lifting it.
   Embedders can set the default at compile time with `PION_RT_HEAP_MAX_BYTES` (`0` means unlimited).
 - `void  pion_rc_inc(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
-  non-atomic `local_rc` when `owner_tid == pion_cur_tid()`, non-atomic `shared_rc` on frozen objects while the runtime is in single-threaded mode `g_pion_mt == 0` (atomic on Apple ARM64), else atomic `shared_rc`;
+  non-atomic `local_rc` when `owner_tid == pion_cur_tid()`, non-atomic `shared_rc` on frozen objects while the runtime is in single-threaded mode `g_pion_mt == 0` (atomic on Apple ARM64 and Linux x86_64), else atomic `shared_rc`;
   an unfrozen object of another thread (`owner_tid != 0`, not the caller's tid, including a foreign thread whose tid is still lazily `0`) aborts with `rc on non-owning thread` and never touches `shared_rc`, whose `1 -> 0` drop would otherwise free an object its owner still holds.
   The runtime checks all reference count increments and the sum moved by `pion_rc_freeze`, aborting with `rc overflow` at `0x80000000`.
   On 64-bit native targets only a confirmed heap limit of at most 16 GiB enables unchecked inline `local_rc` updates.
@@ -2202,7 +2202,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   For a balanced count with fewer than `2^31` additional stack and temporary references, `local_rc + 1` stays below `2^32` and cannot wrap.
   `pion_rc_freeze` rejects the combined count at or above `2^31`)
 - `void  pion_rc_dec(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
-  non-atomic `local_rc` / single-threaded frozen `shared_rc` (atomic on Apple ARM64), atomic in multi-threaded mode;
+  non-atomic `local_rc` / single-threaded frozen `shared_rc` (atomic on Apple ARM64 and Linux x86_64), atomic in multi-threaded mode;
   frees + calls `drop_fn` when total RC hits 0;
   aborts with `rc on non-owning thread` on another thread's unfrozen object, as `pion_rc_inc` does)
 - `pion_rc_dec_xN` / `pion_rc_inc_xN` for `N` in 1–15 and 19–28 (ARM64 outside Windows only — compiler-called entry stubs, never declared in `pion_rt.h`): `mov x0, xN` then a branch to `pion_rc_dec` / `pion_rc_inc`, each in its own section (ELF) or atom (Mach-O), so a program links only the stubs it calls.
@@ -2265,7 +2265,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   Each expanded `pion_rc_inc` / `pion_rc_dec` site updates `local_rc` non-atomically iff `owner_tid == %_rc_tid` (thread-owned objects, single- and multi-threaded alike);
   the hit block addresses `local_rc` at a fixed offset from the object (no `phi` between counters), so the backend folds it into the load and store.
   Otherwise it first tests `PION_FLAG_IMMORTAL` (`flags`, in the same header as `owner_tid`) and skips immortal objects — string literals, `None`, unit enum variants, immortalized globals — with no call in single- and multi-threaded mode alike (the bit is monotonic, and this is the same plain read `pion_rc_inc` / `pion_rc_dec` make right after the same `owner_tid` miss);
-  a non-immortal object calls `pion_rc_inc` / `pion_rc_dec`, which own the frozen `shared_rc` update (plain single-threaded, atomic multi-threaded and always on Apple ARM64), so no site loads `pion_rc_key`.
+  a non-immortal object calls `pion_rc_inc` / `pion_rc_dec`, which own the frozen `shared_rc` update (plain single-threaded, atomic multi-threaded and always on Apple ARM64 and Linux x86_64), so no site loads `pion_rc_key`.
   A decrement that would reach zero stores nothing and calls `pion_rc_dec` on the untouched header, which owns the drop and its multi-threaded `shared_rc == 0` guard.
   `--profile=rc` (`NO_INLINE_RC`) and Wasm32 never expand.)
 - `uint64_t pion_rc_new_tid(void);` and `void pion_rc_set_tid(uint64_t tid);` (native only, for a native library that lets a task, a stack of its own, stop on one thread and go on at another.
