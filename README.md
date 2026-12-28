@@ -15,7 +15,7 @@
 - **Extreme compile speed, zero worktree pollution**: zero LLVM. A typed PIR mid-end lowers to embedded QBE 1.3 and emits native object files directly (`qbe --obj`, no `as`) on 9/11 native targets. Artifacts live in a shared global LRU CAS (`$PION_CACHE_DIR`), leaving `0 B` of `target/` or `_build/` in source trees.
 - **Tiny binaries & native multithreading**: small C11 core runtime linked per function (`hello`, the runtime and services under per-platform ceilings in `benchmarks/example-size.tsv`), Biased Reference Counting, compile-time `Send` race freedom (`scope`/`spawn`, `Channel`, `Mutex`, `AtomicInt`), and explicit `World` capabilities for IO.
 - **Agent-first CLI**: explicit top-level signatures, compact JSON diagnostics with machine-applicable `edits` (`pionc check --fix --json`), 13 mandatory lint rules (`pionc lint`), offline language docs (`pionc docs`), structured queries (`pionc query`), and built-in benchmarking/profiling (`pionc bench`, `--profile`).
-- **Built-in Lean 4 verification & WebAssembly**: `#verify` + `pionc extract-lean` extracts pure Pion kernels directly to Lean 4 (`Aeneas.Std` + `lean/PionLean`); `--target wasm32` emits `.wasm` directly with zero external Wasm toolchain (including zero-JS-glue `--wasm-plugin`).
+- **Built-in Lean 4 verification & WebAssembly**: `pionc extract-lean` translates any Pion program to Lean 4, closures, threads and IO included, over a heap semantics to prove theorems in (`lean/PionLean`); `--target wasm32` emits `.wasm` directly with zero external Wasm toolchain (including zero-JS-glue `--wasm-plugin`).
 - **100% self-hosted**: pure Pion compiler (`compiler/src/`) bootstrapped from `bootstrap/pionc-seed.ssa.gz` to a bit-for-bit fixed point with a C11 toolchain and Python 3.
 
 ## Quick Start
@@ -86,7 +86,7 @@ test "pair_swap works" {
 }
 ```
 
-See [`SPEC.md`](SPEC.md) for the full language (`val struct`, `ImmArray`/`ImmBytes`, `StrView`/`BytesView`, `Strong`/`Weak`, `trait`/`dyn Trait`, `pub use`, `#into`, `#no_io`/`#render_thread`, `#verify`, `simd_*`) and [`examples/text_stats/`](examples/text_stats/) for a multi-package workspace.
+See [`SPEC.md`](SPEC.md) for the full language (`val struct`, `ImmArray`/`ImmBytes`, `StrView`/`BytesView`, `Strong`/`Weak`, `trait`/`dyn Trait`, `pub use`, `#into`, `#no_io`/`#render_thread`, `simd_*`) and [`examples/text_stats/`](examples/text_stats/) for a multi-package workspace.
 
 ---
 
@@ -232,14 +232,14 @@ Run `pionc --help` or `pionc docs cli` for every flag.
 
 | Command | Purpose |
 |---|---|
-| `pionc check [--fix] [--json]` | Type, exhaustiveness, `Result`, `Send`, `World`, `#no_io`, and `#verify` checks with machine-applicable `edits` |
+| `pionc check [--fix] [--json]` | Type, exhaustiveness, `Result`, `Send`, `World`, and `#no_io` checks with machine-applicable `edits` |
 | `pionc lint [--fix] [--json]` | 17 mandatory anti-footgun lint rules (`L_*`, no suppression; [`docs/diagnostics.md`](docs/diagnostics.md)) |
 | `pionc build [--release] [--target <t>]` | Build native binaries, `.o`, `.a`, `.dylib`/`.so`/`.dll`, `.wasm`, or zero-JS-glue `--wasm-plugin` / `--emit-web-rt` |
 | `pionc run [--release] [-e <code> \| - \| path]` | Build and run a package, workspace member, file, or AOT script (`-e`, stdin `-`, shebang) |
 | `pionc test [--release] [--json] [--filter <s>]` | Parallel CAS-cached workspace/package test runner (`--no-deps`, `--only-pkg`, `--isolate`) |
 | `pionc bench [--save \| --compare] [--profile]` / `pionc profile` | Clean `--release` benchmarks (`±3%` noise band) and CPU/alloc/RC profiling with `hints[]` |
 | `pionc query defs\|sig\|callers\|deps\|analyze` / `doc` / `docs` | Workspace symbol/call-graph/type queries, public API JSON, and built-in offline reference |
-| `pionc extract-lean --out <dir>` | Extract `#verify` functions to Lean 4 (`Aeneas.Std` + `lean/PionLean`) |
+| `pionc extract-lean --out <dir>` | Translate a program to Lean 4 (`lean/PionLean`) |
 | `pionc diag wasm-size <file.wasm>` / `native-size <bin>` | Inspect and diff `.wasm` or native ELF64/Mach-O64 section, package, and symbol sizes |
 | `pionc fmt` / `init` / `search` / `add` / `remove` / `update` / `fetch` / `doctor` / `cache` | Formatter, templates (`cli`, `service`, `invar-app`), registry package management, and CAS maintenance |
 

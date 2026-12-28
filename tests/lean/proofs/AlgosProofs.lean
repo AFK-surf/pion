@@ -2,7 +2,7 @@
 Functional correctness of the extracted `algos.binary_search` and
 `algos.insertion_sort`: real loop invariants and termination measures.
 -/
-import Algos.Funs
+import Models.Algos
 import PionProofs.Common
 open Aeneas Aeneas.Std Result Pion WP
 

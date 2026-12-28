@@ -14,7 +14,7 @@ named edit sites. Every site belongs to one of eight edit classes:
   effect   the inferred effect summary of a function (a mutable global write,
            reached or not from `spawn`)
   generic  a generic function body or one of its instantiation points
-  verify   `#verify` / `#no_io` / `#derive` attributes and verified bodies
+  attr     `#no_io` / `#derive` attributes
   data     an include_str data file, its path, or a constant dependency chain
   trivia   comments and blank lines only
 
@@ -71,7 +71,7 @@ SHRINK = os.environ.get("PION_ORACLE_SHRINK", "1") != "0"
 SHRINK_MAX_STEPS = int(os.environ.get("PION_ORACLE_SHRINK_MAX_STEPS", "48"))
 WITNESS_FILE = os.environ.get("PION_ORACLE_WITNESS_FILE", DEFAULT_WITNESS_FILE)
 SAVE_WITNESS = os.environ.get("PION_ORACLE_SAVE_WITNESS", "")
-CLASSES = ("body", "sig", "decl", "effect", "generic", "verify", "data", "trivia")
+CLASSES = ("body", "sig", "decl", "effect", "generic", "attr", "data", "trivia")
 NODE = shutil.which("node")
 JOBS = max(1, min(os.cpu_count() or 1, 8))
 # Self-test of the oracle itself (run_e2e.sh): a known-bad warm side must be caught.
@@ -157,7 +157,7 @@ pub fn main(world : World) -> Int {
 
 let K : Int = @@app_k@@
 @@app_extra@@""",
-    "app/src/kernel.pion": """@@app_verify@@
+    "app/src/kernel.pion": """@@app_attr@@
 pub fn clamp(x : Int, lo : Int, hi : Int) -> Int {
   @@app_clamp@@
 }
@@ -217,13 +217,13 @@ SITES = {
                              ('l::pick(["a", "b"], 1, "z")', True),
                              ("l::pick([true, false], 0, false).to_string()", True),
                              ('l::pick([1], "x", 0).to_string()', False)]),
-    # verify
-    "app_verify": ("verify", [("#verify", True), ("", True), ("#no_io", True), ("#verify\n#no_io", True)]),
-    "app_clamp": ("verify", [("if x < lo { lo } else if x > hi { hi } else { x }", True),
+    # attr
+    "app_attr": ("attr", [("#no_io", True), ("", True)]),
+    "app_clamp": ("attr", [("if x < lo { lo } else if x > hi { hi } else { x }", True),
                              ("if x > hi { hi } else if x < lo { lo } else { x }", True),
-                             ("plain(if x < lo { lo } else if x > hi { hi } else { x }) - 1", False),
-                             ("let f = 1.5 * 2.0\n  if f > 0.0 { x } else { lo }", False)]),
-    "lib_derive": ("verify", [("#derive(Eq)", True), ("", False)]),
+                             ("plain(if x < lo { lo } else if x > hi { hi } else { x }) - 1", True),
+                             ("let f = 1.5 * 2.0\n  if f > 0.0 { x } else { lo }", True)]),
+    "lib_derive": ("attr", [("#derive(Eq)", True), ("", False)]),
     # data
     "lib_table": ("data", [("alpha\nbeta\n", True), ("alpha\nbeta\ngamma\n", True), ("x", True)]),
     "lib_embed": ("data", [("table.txt", True), ("missing.txt", False)]),

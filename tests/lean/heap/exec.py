@@ -2,7 +2,7 @@
 """exec.py <repo> <extracted> <out> <package>..: the heap semantics and extracted packages as
 Lean files that can be run.
 
-<extracted> holds the `Pt` and `Px` that `pionc extract-lean --heap` wrote. <out> gets the same
+<extracted> holds the `Pt` and `Px` that `pionc extract-lean` wrote. <out> gets the same
 code as modules `HeapExec.*`, compiled against `Tree.lean`, and `HeapCases.lean`, which prints the
 result of every `pub fn c_*()` of the packages; `runner.py` compares it with the native one. What
 has no value to compute is replaced below; each replacement must match once, so that a change of the

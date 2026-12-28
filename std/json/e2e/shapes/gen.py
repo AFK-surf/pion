@@ -198,7 +198,7 @@ ATTR_CASES = [
     ("bare", 'struct S {\n  #json\n  a : Int\n}', "E_DERIVE_ATTR"),
     ("unknown_key", 'struct S {\n  #json(renam = "x")\n  a : Int\n}', "E_DERIVE_ATTR"),
     ("two_attrs", 'struct S {\n  #json(rename = "x")\n  #json(skip, default = 1)\n  a : Int\n}', "E_DERIVE_ATTR"),
-    ("other_attr", 'struct S {\n  #verify\n  a : Int\n}', "E_DERIVE_ATTR"),
+    ("other_attr", 'struct S {\n  #no_io\n  a : Int\n}', "E_DERIVE_ATTR"),
     ("unsupported_field", 'struct S {\n  f : Float\n}', "E_DERIVE_UNSUPPORTED"),
     ("unsupported_fixed", 'struct S {\n  f : FixedArray[Int]\n}', "E_DERIVE_UNSUPPORTED"),
     ("map_int_key", 'struct S {\n  m : Map[Int, Int]\n}', "E_DERIVE_UNSUPPORTED"),

@@ -38,10 +38,9 @@ test "attrs: unknown, empty and argument-bearing attributes are E_PARSE" {
   attr_expect("empty inner", "\n#!\n" + f, "E_PARSE", "expected an attribute name after `#!`")
   attr_expect("empty parens", "#(x)\n" + f, "E_PARSE", "expected an attribute name after `#`")
   attr_expect("eof", f + "#foo\n", "E_PARSE", "unknown attribute `#foo`")
-  attr_expect("verify args", "#verify(x)\n" + f, "E_PARSE", "`#verify` does not take arguments")
   attr_expect("no_io args", "#no_io()\n" + f, "E_PARSE", "`#no_io` does not take arguments")
-  attr_expect("bracket args", "#[verify_opaque(1)]\n" + f, "E_PARSE", "`#verify_opaque` does not take arguments")
-  attr_expect("inner verify args", "\n#!verify(1)\n" + f, "E_PARSE", "`#!verify` does not take arguments")
+  attr_expect("bracket args", "#[render_thread(1)]\n" + f, "E_PARSE", "`#render_thread` does not take arguments")
+  attr_expect("inner no_io args", "\n#!no_io(1)\n" + f, "E_PARSE", "`#!no_io` does not take arguments")
   attr_expect("bare derive", "#derive\nstruct S { x : Int }\n", "E_PARSE", "`#derive` requires a parenthesized trait list")
   // Methods of an `impl` block and attributes in front of `impl` go through the same path.
   let tr = "struct S { x : Int }\ntrait T {\n  f(self : Self) -> Int\n}\n"
@@ -53,9 +52,9 @@ test "attrs: unknown, empty and argument-bearing attributes are E_PARSE" {
   )
   attr_expect(
     "impl",
-    tr + "#verif\nimpl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n",
+    tr + "#no_oi\nimpl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n",
     "E_PARSE",
-    "did you mean `#verify`?",
+    "did you mean `#no_io`?",
   )
 }
 
@@ -64,9 +63,51 @@ test "attrs: declaration-only attributes reject the inner form" {
   let f = "pub fn f() -> Int { 1 }\n"
   attr_expect("into", "\n#!into\n" + f, "E_PARSE", "inner attribute `#!into` is not supported")
   attr_expect("derive", "\n#!derive(Eq)\nstruct S { x : Int }\n", "E_PARSE", "inner attribute `#!derive` is not supported")
-  attr_expect("verify_opaque", "\n#!verify_opaque\n" + f, "E_PARSE", "inner attribute `#!verify_opaque` is not supported")
   attr_expect("bracket into", "#![into]\n" + f, "E_PARSE", "inner attribute `#!into` is not supported")
   attr_expect("bracket derive", "#![derive(Eq)]\nstruct S { x : Int }\n", "E_PARSE", "inner attribute `#!derive` is not supported")
+}
+
+///|
+/// Every function is translated to Lean, so the attribute that asked for it is an error with a
+/// machine edit that takes it out.
+test "attrs: `#verify` and its variants are E_VERIFY_REMOVED, and the edit removes them" {
+  let g = "pub fn g(x : Int) -> Int { x }\n"
+  for case in [
+    ("#verify\n" + g, g),
+    ("#verify_opaque\n" + g, g),
+    ("#[verify]\n" + g, g),
+    ("#[verify_opaque]\n" + g, g),
+    ("#verify pub fn g(x : Int) -> Int { x }\n", g),
+    ("#![verify]\n" + g, g),
+    ("// About the file.\n#!verify\n" + g, "// About the file.\n" + g),
+    ("#no_io\n#verify\n" + g, "#no_io\n" + g),
+    ("# verify\n" + g, g),
+    ("# [ verify ]\n" + g, g),
+    ("# ! [ verify ]\n" + g, g),
+    ("struct S { x : Int }\ntrait T { fn f(self) -> Int }\nimpl T for S {\n  #verify\n  fn f(self : S) -> Int { self.x }\n}\n", "struct S { x : Int }\ntrait T { fn f(self) -> Int }\nimpl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n"),
+  ] {
+    let ds = attr_diags(case.0)
+    assert_true(ds.length() == 1 && ds[0].code == "E_VERIFY_REMOVED", case.0 + check_result_to_json(ds))
+    assert_eq(lt_apply_machine_edits(case.0, "attr.pion", ds), case.1)
+  }
+  attr_expect("arguments", "#verify(strict)\n" + g, "E_VERIFY_REMOVED", "translates every function")
+  // It never took arguments, and in parentheses there may be anything; without the `]` it is not
+  // known where the attribute ends. The file stays as it is.
+  for src in [
+    "#verify(strict)\n" + g,
+    "#[verify(strict)] pub fn keep() -> Int { 7 }\n",
+    "#[verify(] pub fn keep() -> Int { 7 }; )]\n",
+    "#verify( pub fn keep() -> Int { 7 }; )\n",
+    "struct S { x : Int }\ntrait T { fn keep(self) -> Int }\nimpl T for S {\n  #[verify(\n  fn keep(self : S) -> Int { self.x }\n}\n",
+    "#verify(strict pub fn keep() -> Int { 7 };",
+    "#verify(strict pub fn keep() -> Int { (7) }",
+    "#[verify(strict] pub fn keep() -> Int { 7 }",
+    "#[verify pub fn keep() -> Int { 7 }",
+  ] {
+    let ds = attr_diags(src)
+    assert_true(ds.length() > 0 && ds[0].code == "E_VERIFY_REMOVED", src + check_result_to_json(ds))
+    assert_eq(lt_apply_machine_edits(src, "attr.pion", ds), src)
+  }
 }
 
 ///|
@@ -81,13 +122,10 @@ test "attrs: Rust-style #[unknown] keeps E_HABIT_RUST_ATTR; supported forms stay
     "#derive(Eq)\nstruct S { x : Int }\n" +
     "#[derive(Eq)]\nstruct T { x : Int }\n" +
     "#derive(Eq)\nstruct U { x : Int }\n" +
-    "#verify\npub fn a() -> Int { 1 }\n" +
-    "#[verify]\npub fn b() -> Int { 1 }\n" +
-    "#verify_opaque\npub fn c() -> Int { 1 }\n" +
     "#no_io\npub fn d() -> Int { 1 }\n" +
     "#[render_thread]\npub fn e() -> Int { 1 }\n" +
     "#thread_local\nlet A : Int = 1\n" +
-    "#![verify]\n#![no_io]\n#!render_thread\n#!verify\n",
+    "#![no_io]\n#!render_thread\n",
   )
   attr_ok("shebang", "#!/usr/bin/env pionc run\n" + f)
 }

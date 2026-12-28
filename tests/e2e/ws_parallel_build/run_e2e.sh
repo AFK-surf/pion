@@ -1636,18 +1636,6 @@ pub fn generic_check[T](opt : Option[T], arr : Array[Boxed], k : Int) -> T {
 }
 pub fn one_line_int[T](t : T) -> Int { let f = 3; let b = []; b.push(f); b[0] }
 pub fn one_line_dbl[T](t : T) -> Double { let a = []; a.push(5.5); a[0] }
-#verify
-pub fn verify_cdiv[T](t : T, d : Int) -> Int {
-  let mut n = 55
-
-
-
-  n /= d
-  for let mut k = 10; k > 0; k /= d {
-    n = n + k
-  }
-  n
-}
 EOF
 wf > "$HERM_WS/extra/pion.toml" <<'EOF'
 [package]
@@ -1676,14 +1664,10 @@ pub fn main(world : World) -> Int {
     let none_opt : Option[Int] = None
     let _ = ulib::generic_check(none_opt, items, 2)
   }
-  if args.length() > 1 && args[1] == "cdiv" {
-    let _ = ulib::verify_cdiv(total, 0)
-  }
   let res = ulib::generic_check(Some(total), items, 2)
   let oi = ulib::one_line_int(res)
   let od = ulib::one_line_dbl(res)
-  let cv = ulib::verify_cdiv(res, 2)
-  io_println(world, (res + oi + (od as Int) + cv).to_string())
+  io_println(world, (res + oi + (od as Int)).to_string())
   0
 }
 EOF
@@ -1749,22 +1733,15 @@ if ! cmp -s "$TMP_DIR/d5_cold/app" "$TMP_DIR/d5_warm/app"; then
   ls -l "$TMP_DIR/d5_cold/app" "$TMP_DIR/d5_warm/app" >&2
   exit 1
 fi
-# Verify cross-package generic panic & `#verify` compound-assign preserve exact sanitized file:line (`SPEC.md:46`) on BOTH cold & warm
+# Verify cross-package generic panics preserve exact sanitized file:line (`SPEC.md:46`) on BOTH cold & warm
 WANT_PANIC_LINE=$(grep -n 'panic("missing")' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
-WANT_CDIV_LINE=$(grep -n 'n /= d' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
 WANT_DECL_LINE=$(grep -n 'pub fn generic_check' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
 set +e
 D5_COLD_PANIC=$("$TMP_DIR/d5_cold/app" panic 2>&1)
 D5_WARM_PANIC=$("$TMP_DIR/d5_warm/app" panic 2>&1)
-D5_COLD_CDIV=$("$TMP_DIR/d5_cold/app" cdiv 2>&1)
-D5_WARM_CDIV=$("$TMP_DIR/d5_warm/app" cdiv 2>&1)
 set -e
 if [ "$D5_COLD_PANIC" != "$D5_WARM_PANIC" ] || ! printf '%s' "$D5_WARM_PANIC" | grep -q "ulib/src/lib.pion:${WANT_PANIC_LINE}:"; then
   echo "FAIL [D.5-xpkg-panic-loc]: expected ulib/src/lib.pion:${WANT_PANIC_LINE}: cold='$D5_COLD_PANIC' warm='$D5_WARM_PANIC'" >&2
-  exit 1
-fi
-if [ "$D5_COLD_CDIV" != "$D5_WARM_CDIV" ] || ! printf '%s' "$D5_WARM_CDIV" | grep -q "ulib/src/lib.pion:${WANT_CDIV_LINE}:"; then
-  echo "FAIL [D.5-xpkg-cdiv-loc]: expected ulib/src/lib.pion:${WANT_CDIV_LINE}: cold='$D5_COLD_CDIV' warm='$D5_WARM_CDIV'" >&2
   exit 1
 fi
 D5_COLD_RUN=$("$TMP_DIR/d5_cold/app")

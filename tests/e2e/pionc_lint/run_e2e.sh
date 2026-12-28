@@ -1,7 +1,7 @@
 #!/bin/sh
 # E2E gate for `pionc lint` (single file, 2-round multi-file --fix + idempotency,
 # E_* fail-fast, workspace + external ../path dep isolation, *_test.pion,
-# [targets] inactive-file import protection, [verify] raw line count,
+# [targets] inactive-file import protection, raw line count,
 # symlink escape guard, zero-customization rejection, and real examples/).
 set -eu
 . "$(dirname -- "$0")/../lib.sh"
@@ -284,18 +284,15 @@ set -e
 [ "$TGT_BAD_RC" -ne 0 ] || { echo "FAIL: expected L_UNUSED_IMPORT to remain on tgt_bad: $TGT_BAD_FIX" >&2; exit 1; }
 grep -q 'import "ext_dep"' "$TGT_BAD/src/lib.pion" || { echo "FAIL: incomplete inactive target file failed to protect import!" >&2; exit 1; }
 
-# 6. [verify] enabled = true: exact 10000-line file must NOT trigger L_FILE_TOO_LONG.
-VER_PKG="$TMP_DIR/ver_pkg"
-mkdir -p "$VER_PKG/src"
-wf > "$VER_PKG/pion.toml" <<'EOF'
+# 6. An exact 10000-line file must NOT trigger L_FILE_TOO_LONG.
+LONG_PKG="$TMP_DIR/long_pkg"
+mkdir -p "$LONG_PKG/src"
+wf > "$LONG_PKG/pion.toml" <<'EOF'
 [package]
-name = "ver_pkg"
+name = "long_pkg"
 version = "0.1.0"
-
-[verify]
-enabled = true
 EOF
-python3 -S - "$VER_PKG/src/lib.pion" <<'PYEOF'
+python3 -S - "$LONG_PKG/src/lib.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     f.write("pub fn ok() -> Int {\n")
@@ -303,8 +300,8 @@ with open(sys.argv[1], "w") as f:
         f.write("// pad\n")
     f.write("  1\n}\n")
 PYEOF
-VER_OUT="$("$PIONC" lint --json "$VER_PKG")"
-[ "$VER_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: [verify] 10000-line package failed: $VER_OUT" >&2; exit 1; }
+LONG_OUT="$("$PIONC" lint --json "$LONG_PKG")"
+[ "$LONG_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: 10000-line package failed: $LONG_OUT" >&2; exit 1; }
 
 # 7. Symlink guards:
 #    7a) Symlink pointing outside selected package must NOT be rewritten.
@@ -2317,4 +2314,4 @@ printf '%s' "$R6B_OUT" | grep -q '"files":\[\]' || { echo "FAIL: R6 Repro B file
 printf '%s' "$R6B_OUT" | grep -q '"code":"E_UNSAFE_REQUIRED"' || { echo "FAIL: R6 Repro B diag: $R6B_OUT" >&2; exit 1; }
 cmp -s "$R6B_ROOT/shared/sub/t_test.pion" "$TMP_DIR/r6b_orig.pion" || { echo "FAIL: R6 Repro B modified shared/sub/t_test.pion! out=$R6B_OUT" >&2; exit 1; }
 
-echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"
+echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

@@ -570,7 +570,7 @@ print("  [str_chain] 16,000 parts built and ran; mutable reads left of a writing
 
 # ---------------------------------------------------------------------------
 # Gate 7: facts about function bodies, one function calling N others
-#   `E_VERIFY_ALIASING` asks whether `hub` keeps its parameter, which rests on
+#   `Mutex::new` asks whether `hub` keeps its parameter, which rests on
 #   the same question about N functions. Counted in instructions, 4N/N of the
 #   whole check, where `time -l` gives them: on macOS, but not in a virtual
 #   machine such as the CI runners. `core/fn_facts_test` counts evaluations and
@@ -584,8 +584,7 @@ if platform.system() == "Darwin":
         write_file(
             os.path.join(g7, "a.pion"),
             "fn hub(b : Bytes) -> Int {\n  let mut t = 0\n" + "".join(f"  t = t + s{i}(b)\n" for i in range(n)) + "  t\n}\n"
-            "#verify\nfn touch(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }\n"
-            "fn app(x : Bytes) -> Int { let mut b = Bytes::new(1); ignore(hub(b)); touch(mut b, x); x.length() }\n"
+            "fn app(x : Bytes) -> Int { let mut b = Bytes::new(1); ignore(hub(b)); let _ = Mutex::new(move b); x.length() }\n"
             "pub fn main(w : World) -> Unit { io_println(w, app(Bytes::new(2)).to_string()) }\n",
         )
         write_file(os.path.join(g7, "b.pion"), "".join(f"fn s{i}(b : Bytes) -> Int {{ b.length() }}\n" for i in range(n)))

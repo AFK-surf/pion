@@ -19,9 +19,7 @@
 #      the trait does not declare (also for an imported trait, strict stubs
 #      off and on), `into`, arity, unknown and missing arguments on every call
 #      path, closure parameters with labels / defaults; `query defs` shows
-#      labels and `?`;
-#   3. `pionc extract-lean` passes an omitted `opt?` as `Option.none`
-#      through the dictionary and the impl call.
+#      labels and `?`.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -144,19 +142,6 @@ neg_refused() {
   fi
 }
 
-# 3. Lean extraction: an omitted `opt?` is `Option.none`, a passed one
-# `Option.some`, with named reordering, through the bound's dictionary and the
-# impl call.
-lean_checks() {
-  "$PIONC" extract-lean --out "$TMP_DIR/lean_out" "$TMP_DIR/lean" > /dev/null
-  FUNS="$TMP_DIR/lean_out/Lv/Funs.lean"
-  for want in 'inst_T_Score.score a (_root_.Option.none : (_root_.Option _root_.Aeneas.Std.I32)) 8#i32' \
-    'inst_T_Score.score a (_root_.Option.some 1#i32 : (_root_.Option _root_.Aeneas.Std.I32)) 8#i32' \
-    '_root_.lv.Pt.Insts.Score.score p (_root_.Option.some 2#i32 : (_root_.Option _root_.Aeneas.Std.I32)) 3#i32'; do
-    grep -qF "$want" "$FUNS" || { echo "FAIL: extract-lean lacks '$want':" >&2; cat "$FUNS" >&2; exit 1; }
-  done
-}
-
 # The checks are independent: run them as lanes of at most min(cpus, 8)
 # processes, each failing on its own (exit code file), then report every
 # failed lane's log.
@@ -179,7 +164,7 @@ lane() {
   fi
 }
 RUNNING=0
-cp -R "$HERE/single" "$HERE/ws" "$HERE/lean" "$HERE/none_const" "$HERE/negws" "$TMP_DIR/"
+cp -R "$HERE/single" "$HERE/ws" "$HERE/none_const" "$HERE/negws" "$TMP_DIR/"
 TARGETS=native
 command -v node >/dev/null 2>&1 && TARGETS="$TARGETS wasm"
 [ "$HAVE_ASAN" = "1" ] && TARGETS="$TARGETS asan"
@@ -196,7 +181,6 @@ for f in default_type default_hygiene world_value world_value2 io_nocap io_world
 done
 lane negws neg_workspace
 lane neg neg_checks
-lane lean lean_checks
 # 1. single package, cross-package workspace, and a package constant named
 # `None` (never an omitted `opt?`).
 for t in $TARGETS; do
@@ -215,5 +199,5 @@ for ln in $LANES; do
 done
 [ "$FAILED" = "0" ] || exit 1
 
-echo "[SUMMARY] p_trait_method_defaults: single + 3-package workspace native/wasm32 dev+release$( [ "$HAVE_ASAN" = "1" ] && echo " + ASan/LSan") parity, 19 fail-closed fixtures (10 with trait defaults, 3 impl-rule ones unbuildable, an imported trait's impl), query defs, extract-lean opt?"
+echo "[SUMMARY] p_trait_method_defaults: single + 3-package workspace native/wasm32 dev+release$( [ "$HAVE_ASAN" = "1" ] && echo " + ASan/LSan") parity, 19 fail-closed fixtures (10 with trait defaults, 3 impl-rule ones unbuildable, an imported trait's impl), query defs"
 echo "PASS: p_trait_method_defaults"

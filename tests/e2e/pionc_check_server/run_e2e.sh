@@ -289,8 +289,7 @@ C = """pub fn pick[T](xs : Array[T], i : Int, d : T) -> T {
   @@pick@@
 }
 """
-V = """#verify
-pub fn clamp(x : Int, lo : Int, hi : Int) -> Int {
+V = """pub fn clamp(x : Int, lo : Int, hi : Int) -> Int {
   @@clamp@@
 }
 
@@ -433,10 +432,6 @@ assert ask({"files": sig_files}, "full", sig_files, reason="interface")["ok"] is
 st = edit(bump="LOG.push(1)\n  x + LOG.length()")
 r = ask(overlay(st), "full", render(st))
 assert r["ok"] is False and any(d["code"] == "E_NOT_SEND" or "Send" in d["message"] for d in r["diagnostics"]), r
-# `#verify` body calling an unverified function.
-st = edit(clamp="plain(x) - 1")
-r = ask(overlay(st), "full", render(st))
-assert [d["code"] for d in r["diagnostics"]] == ["E_VERIFY_UNVERIFIED_CALLEE"], r
 # A generic body another file instantiates: the error is in the other file.
 st = edit(pick="xs[i] + d")
 r = ask(overlay(st), "full", render(st))

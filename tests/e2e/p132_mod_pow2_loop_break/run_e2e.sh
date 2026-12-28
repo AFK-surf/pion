@@ -20,8 +20,7 @@
 #   PION_CACHE_DIR): exact stdout, exit 0 and empty stderr natively, with an
 #   AddressSanitizer runtime (LeakSanitizer on Linux) and on Wasm32.
 #   divzero.pion: a zero divisor (Int8 `% 0`, UInt `% 0U`; once the narrowed
-#   `% 256` / `% 4294967296U`, now E_INT_LITERAL_RANGE) is not folded:
-#   `#verify` panics with "division by zero" (native and Wasm32); plain code
+#   `% 256` / `% 4294967296U`, now E_INT_LITERAL_RANGE) is not folded: it
 #   behaves exactly like the same `%` through a variable divisor on the same
 #   target (ARM64 does not trap).
 #   3. `pionc check --json` rejects `break` / `continue` outside a loop body:
@@ -158,8 +157,8 @@ PYEOF
 fi
 [ "$N" -eq 3 ]
 
-# Divisors narrowed to 0 are a division by zero, never folded: `#verify`
-# panics; plain code matches a variable divisor on the same target.
+# Divisors narrowed to 0 are a division by zero, never folded: the
+# test matches a variable divisor on the same target.
 run_mode() {
   set +e
   ( exec "$1" "$2" > "$3.out" 2> "$3.err" ) 2> /dev/null
@@ -186,14 +185,14 @@ for MODE in dev release; do
   fi
   for LEG in $LEGS; do
     if [ "$LEG" = "native" ]; then
-      for V in verify8 verify32 folded unfolded; do
+      for V in folded unfolded; do
         run_mode "$BASE" "$V" "$BASE.$LEG.$V"
       done
     else
       python3 -S - "$WASM_RT" "$BASE.wasm" "$BASE.$LEG" <<'PYEOF'
 import json, subprocess, sys
 rt, wasm, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
-modes = ["verify8", "verify32", "folded", "unfolded"]
+modes = ["folded", "unfolded"]
 tok = "P132_DIVZERO_BATCH"
 stdin = "".join(json.dumps({"wasm": wasm, "args": [m]}) + "\n" for m in modes)
 r = subprocess.run(["node", rt, "--pion-run-batch", tok], input=stdin, capture_output=True, text=True)
@@ -219,16 +218,6 @@ for i, m in enumerate(modes):
     open(f"{prefix}.{m}.err", "w").write("\n".join(err_lines) + ("\n" if err_lines else ""))
 PYEOF
     fi
-    for V in verify8 verify32; do
-      R="$BASE.$LEG.$V"
-      LINE=10
-      [ "$V" = "verify32" ] && LINE=15
-      if [ "$(cat "$R.rc")" -eq 0 ] || [ -s "$R.out" ] || ! grep -q "pion panic at divzero.pion:$LINE: division by zero" "$R.err"; then
-        cat "$R.out" "$R.err" >&2
-        echo "FAIL: p132 divzero $MODE $LEG $V: exit $(cat "$R.rc"), want the division-by-zero panic" >&2
-        exit 1
-      fi
-    done
     F="$BASE.$LEG.folded"
     U="$BASE.$LEG.unfolded"
     if [ "$(cat "$F.rc")" != "$(cat "$U.rc")" ] || ! cmp -s "$F.out" "$U.out"; then
@@ -236,7 +225,7 @@ PYEOF
       echo "FAIL: p132 divzero $MODE $LEG: folded Int8 % 0 == 0 differs from a variable divisor" >&2
       exit 1
     fi
-    echo "p132 divzero $MODE $LEG: #verify Int8 % 0 / UInt % 0U panic; plain == variable divisor (exit $(cat "$F.rc"))"
+    echo "p132 divzero $MODE $LEG: Int8 % 0 == 0 behaves like a variable divisor (exit $(cat "$F.rc"))"
   done
 done
 

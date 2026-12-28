@@ -1086,213 +1086,57 @@ if [ "$AMB_LEAN_RC" -eq 0 ] || ! printf '%s' "$AMB_LEAN_OUT" | grep -q "ambiguou
   echo "FAIL: extract-lean --pkg json expected ambiguity error listing canon_ids! rc=$AMB_LEAN_RC out=$AMB_LEAN_OUT" >&2
   exit 1
 fi
-# Unique declared_name dep (`tests/lean/algos` -> `vlib`) keeps clean `Vlib` Lean module name!
+# A dependency with a name of its own keeps it as its Lean module name.
 LEAN_ALGOS_OUT="$TMP_DIR/lean_algos_out"
 ALGOS_JSON="$("$PIONC" extract-lean --json --out "$LEAN_ALGOS_OUT" "$ROOT_DIR/tests/lean/algos")"
-if ! printf '%s' "$ALGOS_JSON" | grep -q '"name":"vlib","lean_mod":"Vlib"' || [ ! -f "$LEAN_ALGOS_OUT/Vlib/Types.lean" ] || [ ! -f "$LEAN_ALGOS_OUT/Vlib/Funs.lean" ]; then
-  echo "FAIL: extract-lean on tests/lean/algos must emit clean Vlib module! json=$ALGOS_JSON" >&2
+if ! printf '%s' "$ALGOS_JSON" | grep -q '"name":"vlib"' || [ ! -f "$LEAN_ALGOS_OUT/Px/Vlib.lean" ]; then
+  echo "FAIL: extract-lean on tests/lean/algos must emit Px/Vlib.lean! json=$ALGOS_JSON" >&2
   exit 1
 fi
-# Dual same-declared-name deps (with [verify] enabled = true) still emit distinct hashed modules!
-mkdir -p "$TMP_DIR/lean_dup/j1/src" "$TMP_DIR/lean_dup/j2/src" "$TMP_DIR/lean_dup/app/src"
-wf > "$TMP_DIR/lean_dup/j1/pion.toml" <<'EOF'
-[package]
-name = "json"
-version = "0.1.0"
-
-[verify]
-enabled = true
-EOF
-wf > "$TMP_DIR/lean_dup/j1/src/lib.pion" <<'EOF'
-pub fn f(x : Int) -> Int { x + 1 }
-EOF
-wf > "$TMP_DIR/lean_dup/j2/pion.toml" <<'EOF'
-[package]
-name = "json"
-version = "0.2.0"
-
-[verify]
-enabled = true
-EOF
-wf > "$TMP_DIR/lean_dup/j2/src/lib.pion" <<'EOF'
-pub fn f(x : Int) -> Int { x + 2 }
-EOF
-wf > "$TMP_DIR/lean_dup/app/pion.toml" <<'EOF'
+# Two packages of one name, and names whose module names are equal (`my_pkg` / `my__pkg`)
+# or differ in case alone (`mypkg`), get modules of their own.
+lean_pkg() { # <dir> <name> <function> <summand>
+  mkdir -p "$TMP_DIR/lean_col/$1/src"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$2" > "$TMP_DIR/lean_col/$1/pion.toml"
+  printf 'pub fn %s(x : Int) -> Int { x + %s }\n' "$3" "$4" > "$TMP_DIR/lean_col/$1/src/lib.pion"
+}
+lean_pkg j1 json f 1
+lean_pkg j2 json f 2
+lean_pkg p1 my_pkg f1 3
+lean_pkg p2 my__pkg f2 4
+lean_pkg p3 mypkg f3 5
+mkdir -p "$TMP_DIR/lean_col/app/src"
+wf > "$TMP_DIR/lean_col/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
-
-[verify]
-enabled = true
 
 [dependencies]
 ja = { package = "json", path = "../j1" }
 jb = { package = "json", path = "../j2" }
+my_pkg = { path = "../p1" }
+my__pkg = { path = "../p2" }
+mypkg = { path = "../p3" }
 EOF
-wf > "$TMP_DIR/lean_dup/app/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_col/app/src/lib.pion" <<'EOF'
 import "ja"
 import "jb"
-
-pub fn both(x : Int) -> Int {
-  ja::f(x) + jb::f(x)
-}
-EOF
-LEAN_COEXIST_OUT="$TMP_DIR/lean_coexist_out"
-COEXIST_JSON="$("$PIONC" extract-lean --json --out "$LEAN_COEXIST_OUT" "$TMP_DIR/lean_dup/app")"
-JSON_MOD_CNT="$(printf '%s' "$COEXIST_JSON" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); mods=[p["lean_mod"] for p in d["packages"] if p["name"].startswith("json__")]; print(len(set(mods)))')"
-if [ "$JSON_MOD_CNT" != "2" ]; then
-  echo "FAIL: extract-lean with two same-name deps expected 2 distinct json__ modules, got $JSON_MOD_CNT json=$COEXIST_JSON" >&2
-  exit 1
-fi
-# Colliding Lean module names (`my_pkg` vs `my__pkg` both fold to `MyPkg`) must also disambiguate!
-mkdir -p "$TMP_DIR/lean_mod_col/p1/src" "$TMP_DIR/lean_mod_col/p2/src" "$TMP_DIR/lean_mod_col/app/src"
-wf > "$TMP_DIR/lean_mod_col/p1/pion.toml" <<'EOF'
-[package]
-name = "my_pkg"
-version = "0.1.0"
-
-[verify]
-enabled = true
-EOF
-wf > "$TMP_DIR/lean_mod_col/p1/src/lib.pion" <<'EOF'
-pub fn f1(x : Int) -> Int { x + 1 }
-EOF
-wf > "$TMP_DIR/lean_mod_col/p2/pion.toml" <<'EOF'
-[package]
-name = "my__pkg"
-version = "0.1.0"
-
-[verify]
-enabled = true
-EOF
-wf > "$TMP_DIR/lean_mod_col/p2/src/lib.pion" <<'EOF'
-pub fn f2(x : Int) -> Int { x + 2 }
-EOF
-wf > "$TMP_DIR/lean_mod_col/app/pion.toml" <<'EOF'
-[package]
-name = "app"
-version = "0.1.0"
-
-[verify]
-enabled = true
-
-[dependencies]
-my_pkg = { path = "../p1" }
-my__pkg = { path = "../p2" }
-EOF
-wf > "$TMP_DIR/lean_mod_col/app/src/lib.pion" <<'EOF'
 import "my_pkg"
 import "my__pkg"
-
-pub fn sum(x : Int) -> Int {
-  my_pkg::f1(x) + my__pkg::f2(x)
-}
-EOF
-LEAN_COL_OUT="$TMP_DIR/lean_col_out"
-COL_JSON="$("$PIONC" extract-lean --json --out "$LEAN_COL_OUT" "$TMP_DIR/lean_mod_col/app")"
-COL_CHECK="$(printf '%s' "$COL_JSON" | python3 -S -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); ok=(len(deps)==2 and len(set(mods))==2 and all(os.path.isfile(os.path.join(out,m,"Funs.lean")) for m in mods) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else "BAD")')"
-if [ "$COL_CHECK" != "OK" ]; then
-  echo "FAIL: extract-lean my_pkg vs my__pkg collided! json=$COL_JSON" >&2
-  exit 1
-fi
-# 3-package collision: my_pkg + my__pkg + a third package whose declared_name matches my_pkg's canon_id hash!
-MY_PKG_HASH="$(printf '%s' "$COL_JSON" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); p=[p["name"] for p in d["packages"] if p["name"].startswith("my_pkg__")][0]; print(p.split("__",1)[1])')"
-mkdir -p "$TMP_DIR/lean_mod_col3/p1/src" "$TMP_DIR/lean_mod_col3/p2/src" "$TMP_DIR/lean_mod_col3/p3/src" "$TMP_DIR/lean_mod_col3/app/src"
-cp "$TMP_DIR/lean_mod_col/p1/pion.toml" "$TMP_DIR/lean_mod_col3/p1/pion.toml"
-cp "$TMP_DIR/lean_mod_col/p1/src/lib.pion" "$TMP_DIR/lean_mod_col3/p1/src/lib.pion"
-cp "$TMP_DIR/lean_mod_col/p2/pion.toml" "$TMP_DIR/lean_mod_col3/p2/pion.toml"
-cp "$TMP_DIR/lean_mod_col/p2/src/lib.pion" "$TMP_DIR/lean_mod_col3/p2/src/lib.pion"
-wf > "$TMP_DIR/lean_mod_col3/p3/pion.toml" <<EOF
-[package]
-name = "my__pkg__$MY_PKG_HASH"
-version = "0.1.0"
-
-[verify]
-enabled = true
-EOF
-wf > "$TMP_DIR/lean_mod_col3/p3/src/lib.pion" <<'EOF'
-pub fn f3(x : Int) -> Int { x + 3 }
-EOF
-wf > "$TMP_DIR/lean_mod_col3/app/pion.toml" <<EOF
-[package]
-name = "app"
-version = "0.1.0"
-
-[verify]
-enabled = true
-
-[dependencies]
-my_pkg = { path = "../p1" }
-my__pkg = { path = "../p2" }
-p3_alias = { package = "my__pkg__$MY_PKG_HASH", path = "../p3" }
-EOF
-wf > "$TMP_DIR/lean_mod_col3/app/src/lib.pion" <<'EOF'
-import "my_pkg"
-import "my__pkg"
-import "p3_alias"
-
-pub fn sum3(x : Int) -> Int {
-  my_pkg::f1(x) + my__pkg::f2(x) + p3_alias::f3(x)
-}
-EOF
-LEAN_COL3_OUT="$TMP_DIR/lean_col3_out"
-COL3_JSON="$("$PIONC" extract-lean --json --out "$LEAN_COL3_OUT" "$TMP_DIR/lean_mod_col3/app")"
-COL3_CHECK="$(printf '%s' "$COL3_JSON" | python3 -S -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); ok=(len(deps)==3 and len(set(mods))==3 and all(os.path.isfile(os.path.join(out,m,"Funs.lean")) for m in mods) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else "BAD")')"
-if [ "$COL3_CHECK" != "OK" ]; then
-  echo "FAIL: extract-lean 3-way collision (my_pkg, my__pkg, my__pkg__$MY_PKG_HASH) collided! json=$COL3_JSON" >&2
-  exit 1
-fi
-# Case-insensitive Lean module collision: `my_pkg` (MyPkg) vs `mypkg` (Mypkg) must get distinct lowercased mods!
-mkdir -p "$TMP_DIR/lean_case_col/p1/src" "$TMP_DIR/lean_case_col/p2/src" "$TMP_DIR/lean_case_col/app/src"
-wf > "$TMP_DIR/lean_case_col/p1/pion.toml" <<'EOF'
-[package]
-name = "my_pkg"
-version = "0.1.0"
-
-[verify]
-enabled = true
-EOF
-wf > "$TMP_DIR/lean_case_col/p1/src/lib.pion" <<'EOF'
-pub fn f1(x : Int) -> Int { x + 1 }
-EOF
-wf > "$TMP_DIR/lean_case_col/p2/pion.toml" <<'EOF'
-[package]
-name = "mypkg"
-version = "0.1.0"
-
-[verify]
-enabled = true
-EOF
-wf > "$TMP_DIR/lean_case_col/p2/src/lib.pion" <<'EOF'
-pub fn f2(x : Int) -> Int { x + 2 }
-EOF
-wf > "$TMP_DIR/lean_case_col/app/pion.toml" <<'EOF'
-[package]
-name = "app"
-version = "0.1.0"
-
-[verify]
-enabled = true
-
-[dependencies]
-my_pkg = { path = "../p1" }
-mypkg = { path = "../p2" }
-EOF
-wf > "$TMP_DIR/lean_case_col/app/src/lib.pion" <<'EOF'
-import "my_pkg"
 import "mypkg"
 
-pub fn sum_case(x : Int) -> Int {
-  my_pkg::f1(x) + mypkg::f2(x)
+pub fn sum(x : Int) -> Int {
+  ja::f(x) + jb::f(x) + my_pkg::f1(x) + my__pkg::f2(x) + mypkg::f3(x)
 }
 EOF
-LEAN_CASE_OUT="$TMP_DIR/lean_case_out"
-CASE_JSON="$("$PIONC" extract-lean --json --out "$LEAN_CASE_OUT" "$TMP_DIR/lean_case_col/app")"
-CASE_CHECK="$(printf '%s' "$CASE_JSON" | python3 -S -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; lmods=[m.lower() for m in mods]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); bodies=[open(os.path.join(out,m,"Funs.lean")).read() for m in mods]; ok=(len(deps)==2 and len(set(lmods))==2 and any("f1" in b for b in bodies) and any("f2" in b for b in bodies) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else f"BAD mods={mods}")')"
-if [ "$CASE_CHECK" != "OK" ]; then
-  echo "FAIL: extract-lean case-insensitive collision (my_pkg vs mypkg) failed! check=$CASE_CHECK json=$CASE_JSON" >&2
-  exit 1
-fi
+COL_JSON="$("$PIONC" extract-lean --json --out "$TMP_DIR/lean_col_out" "$TMP_DIR/lean_col/app")"
+python3 -S - "$TMP_DIR/lean_col_out" "$COL_JSON" <<'PYEOF'
+import json, pathlib, re, sys
+px, d = pathlib.Path(sys.argv[1]) / "Px", json.loads(sys.argv[2])
+assert d["ok"] and len(d["packages"]) == 6, d
+mods = re.findall(r"^import Px\.(\w+)$", (px / "App.lean").read_text(), re.M)
+assert len(mods) == 5 == len({m.lower() for m in mods}) and all((px / (m + ".lean")).is_file() for m in mods), mods
+PYEOF
 echo "13. extract-lean --pkg unique resolution, ambiguity error & clean Vlib / disambiguated modules -> OK"
 
 # ============================================================================

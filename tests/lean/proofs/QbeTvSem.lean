@@ -16,7 +16,7 @@ Value model (`ir.pion`): every value is a 64-bit word; a `W` value is kept
 zero-extended (`maskC .W`). An `L` read of a `W` value reads that
 zero-extended word (amd64 / arm64), a `W` read of an `L` value its low half.
 -/
-import QbeTv.Funs
+import Models.QbeTv
 import PionProofs.Common
 open Aeneas Aeneas.Std Result Pion
 
@@ -422,31 +422,28 @@ theorem saI_val (c : Cls) (b : Std.U64) : (saI c b).val = (shAmt c b.bv : Int) :
 theorem shl_sa (c : Cls) (a b : Std.U64) :
     Pion.U64.shl_i32 a (saI c b) = ok ⟨a.bv <<< shAmt c b.bv⟩ := by
   have := shAmt_lt c b.bv
-  simp only [Pion.U64.shl_i32, saI_val]
-  have hc : (0 : Int) ≤ (shAmt c b.bv : Int) ∧ (shAmt c b.bv : Int) < 64 := by omega
-  simp only [hc.1, hc.2, and_self, ↓reduceIte]
+  unfold Pion.U64.shl_i32
+  rw [Pion.i32_count (by rw [saI_val]; omega) (by rw [saI_val]; omega), saI_val]
   rfl
 
 theorem shr_sa (c : Cls) (a b : Std.U64) :
     Pion.U64.shr_i32 a (saI c b) = ok ⟨a.bv >>> shAmt c b.bv⟩ := by
   have := shAmt_lt c b.bv
-  simp only [Pion.U64.shr_i32, saI_val]
-  have hc : (0 : Int) ≤ (shAmt c b.bv : Int) ∧ (shAmt c b.bv : Int) < 64 := by omega
-  simp only [hc.1, hc.2, and_self, ↓reduceIte]
+  unfold Pion.U64.shr_i32
+  rw [Pion.i32_count (by rw [saI_val]; omega) (by rw [saI_val]; omega), saI_val]
   rfl
 
 theorem sar_sa (c : Cls) (a : Std.I64) (b : Std.U64) :
     Pion.I64.shr_i32 a (saI c b) = ok ⟨a.bv.sshiftRight (shAmt c b.bv)⟩ := by
   have := shAmt_lt c b.bv
-  simp only [Pion.I64.shr_i32, saI_val]
-  have hc : (0 : Int) ≤ (shAmt c b.bv : Int) ∧ (shAmt c b.bv : Int) < 64 := by omega
-  simp only [hc.1, hc.2, and_self, ↓reduceIte]
+  unfold Pion.I64.shr_i32
+  rw [Pion.i32_count (by rw [saI_val]; omega) (by rw [saI_val]; omega), saI_val]
   rfl
 
 /-! ## The constant evaluator is exact -/
 
 theorem u64_shr_lit (a n : Std.U64) (h : n.val < 64) : Pion.U64.shr a n = ok ⟨a.bv >>> n.val⟩ := by
-  simp only [Pion.U64.shr, h, ↓reduceIte]
+  simp only [Pion.U64.shr, Pion.u64_count h]
 
 theorem popcnt64_spec (v : Std.U64) : popcnt64 v = ok ⟨popcntBV v.bv⟩ := by
   simp only [popcnt64, u64_shr_lit _ 1#u64 (by decide), u64_shr_lit _ 2#u64 (by decide),
@@ -466,7 +463,7 @@ theorem clz_cls_spec (c : Cls) (v : Std.U64) : clz_cls c v = ok ⟨clzC c v.bv�
     rfl
 
 theorem u64_shl_lit (a n : Std.U64) (h : n.val < 64) : Pion.U64.shl a n = ok ⟨a.bv <<< n.val⟩ := by
-  simp only [Pion.U64.shl, h, ↓reduceIte]
+  simp only [Pion.U64.shl, Pion.u64_count h]
 
 theorem bswap32_spec (v : Std.U64) : bswap32 v = ok ⟨bswap32BV v.bv⟩ := by
   simp only [bswap32, u64_shr_lit _ 24#u64 (by decide), u64_shr_lit _ 8#u64 (by decide),
@@ -682,6 +679,7 @@ private theorem shl_wsub_sa (c : Cls) (a b : Std.U64) (hs : shAmt c b.bv ≠ 0) 
       have h32 : (32#i32 : Std.I32).bv.toInt = 32 := rfl
       have hsb : (saI .W b).bv.toInt = (shAmt .W b.bv : Int) := hv
       rw [h32, hsb, Int.bmod_eq_of_le (by simp [IScalarTy.numBits]; omega) (by simp [IScalarTy.numBits]; omega)]
+      try dsimp only [qbe_tv.Cls.W] at *
       omega
     · have hlt : shAmt .L b.bv < 64 := Nat.mod_lt _ (by norm_num)
       have hv := saI_val .L b
@@ -690,13 +688,12 @@ private theorem shl_wsub_sa (c : Cls) (a b : Std.U64) (hs : shAmt c b.bv ≠ 0) 
       have h64 : (64#i32 : Std.I32).bv.toInt = 64 := rfl
       have hsb : (saI .L b).bv.toInt = (shAmt .L b.bv : Int) := hv
       rw [h64, hsb, Int.bmod_eq_of_le (by simp [IScalarTy.numBits]; omega) (by simp [IScalarTy.numBits]; omega)]
+      try dsimp only [qbe_tv.Cls.L] at *
       omega
-  simp only [Pion.U64.shl_i32, hval]
   have hlt : clsBitsN c - shAmt c b.bv < 64 := by
     cases c <;> simp only [clsBitsN, shAmt] at hs ⊢ <;> omega
-  have hc : (0 : Int) ≤ ((clsBitsN c - shAmt c b.bv : Nat) : Int) ∧
-      ((clsBitsN c - shAmt c b.bv : Nat) : Int) < 64 := by omega
-  simp only [hc.1, hc.2, and_self, ↓reduceIte, Int.toNat_natCast]
+  unfold Pion.U64.shl_i32
+  rw [Pion.i32_count (by rw [hval]; omega) (by rw [hval]; omega), hval, Int.toNat_natCast]
 
 /-- `eval_bin_const` computes `evalBin` (`none` exactly on a trapping division). -/
 theorem eval_bin_const_sound (cls : Cls) (op : BinOp) (a b : Std.U64) :

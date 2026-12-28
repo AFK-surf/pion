@@ -755,9 +755,8 @@ theorem src_atom_byte_spec {W : Type} {o : WorldOracle W} {sr : Nat → BitVec 6
       obtain ⟨sh, hsh, h⟩ := bind_eq_ok h
       cases ok_inj' h
       have h8j : (Pion.I32.mul 8#i32 j).val = 8 * j.val := i32_mul8_val j hj0 hj8
-      simp only [Pion.U64.shr_i32, h8j] at hsh
-      have hrange : (0 : Int) ≤ 8 * j.val ∧ 8 * j.val < 64 := by omega
-      simp only [hrange.1, hrange.2, and_self, ↓reduceIte] at hsh
+      unfold Pion.U64.shr_i32 at hsh
+      rw [Pion.i32_count (by rw [h8j]; omega) (by rw [h8j]; omega), h8j] at hsh
       cases ok_inj' hsh
       refine ⟨trivial, fun bv hbv => ?_⟩
       simp only [evalSByte, Option.some.injEq] at hbv
@@ -846,9 +845,8 @@ theorem atom_byte_spec {W : Type} {o : WorldOracle W} {rb : W → BitVec 64 → 
         obtain ⟨sh, hsh, h⟩ := bind_eq_ok h
         cases ok_inj' h
         have h8j : (Pion.I32.mul 8#i32 j).val = 8 * j.val := i32_mul8_val j hj0 hj8
-        simp only [Pion.U64.shr_i32, h8j] at hsh
-        have hrange : (0 : Int) ≤ 8 * j.val ∧ 8 * j.val < 64 := by omega
-        simp only [hrange.1, hrange.2, and_self, ↓reduceIte] at hsh
+        unfold Pion.U64.shr_i32 at hsh
+        rw [Pion.i32_count (by rw [h8j]; omega) (by rw [h8j]; omega), h8j] at hsh
         cases ok_inj' hsh
         simp only [evalSByte, Option.some.injEq] at hbv
         rw [← hbv, atomVal, byteAt_maskC, if_pos hlt, atomRaw, byteAt]
@@ -3810,4 +3808,3 @@ theorem validate_load_fn_sound {W : Type} (src tgt : Func) (oracle : WorldOracle
     rfl (fun _ _ => rfl) (Or.inl ⟨rfl, rfl⟩) hsrc⟩
 
 end PionProofs.QbeTvLoad
-

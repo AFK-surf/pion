@@ -23,7 +23,7 @@
 #       packages sharing a name across roots included);
 #   (e) std/cmdtest snapshots: a mismatch fails `pionc test` with a line
 #       diff; PION_UPDATE_SNAPSHOTS=1 rewrites the file (redactions applied);
-#   (f) a `[verify]` package with a World test extracts to Lean unchanged.
+#   (f) a package with a World test extracts to Lean unchanged.
 set -eu
 . "$(dirname -- "$0")/../lib.sh"
 
@@ -456,18 +456,17 @@ PION_UPDATE_SNAPSHOTS=1 "$PIONC" test snap >/dev/null || fail "update mode"
 OUT="$("$PIONC" test snap)" || fail "snapshot after update: $OUT"
 
 # ---------------------------------------------------------------------------
-# (f) a `[verify]` package with World tests still extracts to Lean (tests are
-#     never `#verify`, never extracted) and its tests run.
+# (f) a package with World tests extracts to Lean (tests are not extracted) and its tests run.
 # ---------------------------------------------------------------------------
-mkdir vpkg
-printf '[package]\nname = "vpkg"\n\n[verify]\nenabled = true\n' > vpkg/pion.toml
-printf 'pub fn inc(x : Int) -> Int {\n  x + 1\n}\n\ntest "inline" (w : World) {\n  io_println(w, "inline=" + inc(1).to_string())\n}\n' > vpkg/lib.pion
-JSON="$("$PIONC" extract-lean --json --out "$TMP_DIR/vpkg_lean" vpkg)" || fail "extract-lean: $JSON"
-has "$JSON" '"funs":1' || fail "extract-lean funs: $JSON"
-OUT="$("$PIONC" test vpkg)" || fail "[verify] World test: $OUT"
-has "$OUT" "inline=2" || fail "[verify] World test output: $OUT"
+mkdir lpkg
+printf '[package]\nname = "lpkg"\n' > lpkg/pion.toml
+printf 'pub fn inc(x : Int) -> Int {\n  x + 1\n}\n\ntest "inline" (w : World) {\n  io_println(w, "inline=" + inc(1).to_string())\n}\n' > lpkg/lib.pion
+JSON="$("$PIONC" extract-lean --json --out "$TMP_DIR/lpkg_lean" lpkg)" || fail "extract-lean: $JSON"
+has "$JSON" '"items":1' || fail "extract-lean items: $JSON"
+OUT="$("$PIONC" test lpkg)" || fail "extracted World test: $OUT"
+has "$OUT" "inline=2" || fail "extracted World test output: $OUT"
 
 }
 
 e2e_pair world_cases build_bin_cases
-echo "[PASS] test_world e2e (World tests native+wasm32 dev/release, batch/--jobs 1/--filter/--isolate/--no-run -o, World bench, E_TEST_PARAMS + no_io, [test] build_bin env/json/rebuild/release/workspace/no-main/manifest, cmdtest snapshots diff + update, [verify] + World test extract-lean)"
+echo "[PASS] test_world e2e (World tests native+wasm32 dev/release, batch/--jobs 1/--filter/--isolate/--no-run -o, World bench, E_TEST_PARAMS + no_io, [test] build_bin env/json/rebuild/release/workspace/no-main/manifest, cmdtest snapshots diff + update, World test extract-lean)"

@@ -1,16 +1,16 @@
 /-
-`PionLean`: the thin Lean 4 model of Pion's runtime used by code that
-`pionc extract-lean` generates (SPEC §3.5). Everything here sits on top of
-`Aeneas.Std` (`Result`, `ok`/`fail`, `loop`, scalars `Std.I32` ...): the
-generated `Funs.lean` files `open Aeneas Aeneas.Std Result ControlFlow Error Pion`.
+`PionLean`: pure models of Pion's operations, for models of a program written as functions into
+`Result` over plain values (arrays are lists). `PionLean.Refine` proves that what
+`pionc extract-lean` gives for the program, which runs on a heap (`PionLean.Sem`), refines such a
+model. Everything here sits on top of `Aeneas.Std` (`Result`, `ok`/`fail`, `loop`, scalars `Std.I32` ...).
 
-Semantics follow the native backend (`qbe.pion`) of `#verify` code exactly:
+The operations do what the native backend (`qbe.pion`) does:
 - `+ - *`, unary `-` and bitwise operators wrap (two's complement), pure;
 - `/ %` fail with `divisionByZero` on a zero divisor and, for signed types,
   with `integerOverflow` on `MIN / -1` and `MIN % -1`;
-- `<< >>` fail with `integerOverflow` unless `0 <= rhs < bits`; signed `>>` is
-  arithmetic, unsigned `>>` is logical; `shl_i32` / `shr_i32` are the mixed
-  `T << Int` forms (the count is compared at its own width, never truncated);
+- `<< >>` take the count modulo the width of the shifted register (32 for `Int` and `UInt`, else 64);
+  signed `>>` is arithmetic, unsigned `>>` is logical; `shl_i32` / `shr_i32` are the mixed
+  `T << Int` forms;
 - conversions are the backend's bit casts / truncations / extensions;
 - arrays index with `Std.I32` and fail with `arrayOutOfBounds` outside
   `[0, length)`.
@@ -110,9 +110,9 @@ def div (x y : Std.I32) : Result Std.I32 := x / y
 def rem (x y : Std.I32) : Result Std.I32 :=
   if x.val = -2147483648 ∧ y.val = -1 then fail integerOverflow else x % y
 def shl (x y : Std.I32) : Result Std.I32 :=
-  if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv <<< y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 32)⟩
 def shr (x y : Std.I32) : Result Std.I32 :=
-  if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv.sshiftRight (y.bv.toNat % 32)⟩
 @[simp] def abs (x : Std.I32) : Std.I32 := if x.val < 0 then neg x else x
 @[simp] def lnot (x : Std.I32) : Std.I32 := ⟨~~~x.bv⟩
 @[simp] def rotate_left (x : Std.I32) (n : Std.I32) : Std.I32 := ⟨x.bv.rotateLeft (n.bv.toNat % 32)⟩
@@ -136,13 +136,13 @@ def div (x y : Std.I64) : Result Std.I64 := x / y
 def rem (x y : Std.I64) : Result Std.I64 :=
   if x.val = -9223372036854775808 ∧ y.val = -1 then fail integerOverflow else x % y
 def shl (x y : Std.I64) : Result Std.I64 :=
-  if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv <<< y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 64)⟩
 def shr (x y : Std.I64) : Result Std.I64 :=
-  if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv.sshiftRight (y.bv.toNat % 64)⟩
 def shl_i32 (x : Std.I64) (y : Std.I32) : Result Std.I64 :=
-  if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv <<< y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 64)⟩
 def shr_i32 (x : Std.I64) (y : Std.I32) : Result Std.I64 :=
-  if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv.sshiftRight (y.bv.toNat % 64)⟩
 @[simp] def abs (x : Std.I64) : Std.I64 := if x.val < 0 then neg x else x
 @[simp] def lnot (x : Std.I64) : Std.I64 := ⟨~~~x.bv⟩
 @[simp] def rotate_left (x : Std.I64) (n : Std.I32) : Std.I64 := ⟨x.bv.rotateLeft (n.bv.toNat % 64)⟩
@@ -164,13 +164,13 @@ namespace U32
 def div (x y : Std.U32) : Result Std.U32 := x / y
 def rem (x y : Std.U32) : Result Std.U32 := x % y
 def shl (x y : Std.U32) : Result Std.U32 :=
-  if y.val < 32 then ok ⟨x.bv <<< y.val⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 32)⟩
 def shr (x y : Std.U32) : Result Std.U32 :=
-  if y.val < 32 then ok ⟨x.bv >>> y.val⟩ else fail integerOverflow
+  ok ⟨x.bv >>> (y.bv.toNat % 32)⟩
 def shl_i32 (x : Std.U32) (y : Std.I32) : Result Std.U32 :=
-  if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv <<< y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 32)⟩
 def shr_i32 (x : Std.U32) (y : Std.I32) : Result Std.U32 :=
-  if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv >>> y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv >>> (y.bv.toNat % 32)⟩
 @[simp] def to_int (x : Std.U32) : Std.I32 := UScalar.hcast .I32 x
 @[simp] def reinterpret_as_int (x : Std.U32) : Std.I32 := UScalar.hcast .I32 x
 @[simp] def to_uint (x : Std.U32) : Std.U32 := x
@@ -192,13 +192,13 @@ namespace U64
 def div (x y : Std.U64) : Result Std.U64 := x / y
 def rem (x y : Std.U64) : Result Std.U64 := x % y
 def shl (x y : Std.U64) : Result Std.U64 :=
-  if y.val < 64 then ok ⟨x.bv <<< y.val⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 64)⟩
 def shr (x y : Std.U64) : Result Std.U64 :=
-  if y.val < 64 then ok ⟨x.bv >>> y.val⟩ else fail integerOverflow
+  ok ⟨x.bv >>> (y.bv.toNat % 64)⟩
 def shl_i32 (x : Std.U64) (y : Std.I32) : Result Std.U64 :=
-  if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv <<< y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 64)⟩
 def shr_i32 (x : Std.U64) (y : Std.I32) : Result Std.U64 :=
-  if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv >>> y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv >>> (y.bv.toNat % 64)⟩
 @[simp] def to_int (x : Std.U64) : Std.I32 := UScalar.hcast .I32 x
 @[simp] def to_uint (x : Std.U64) : Std.U32 := UScalar.cast .U32 x
 @[simp] def to_int64 (x : Std.U64) : Std.I64 := UScalar.hcast .I64 x
@@ -235,13 +235,13 @@ def div (x y : Std.I8) : Result Std.I8 := x / y
 def rem (x y : Std.I8) : Result Std.I8 :=
   if x.val = -128 ∧ y.val = -1 then fail integerOverflow else x % y
 def shl (x y : Std.I8) : Result Std.I8 :=
-  if 0 ≤ y.val ∧ y.val < 8 then ok ⟨x.bv <<< y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 64)⟩
 def shr (x y : Std.I8) : Result Std.I8 :=
-  if 0 ≤ y.val ∧ y.val < 8 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv.sshiftRight (y.bv.toNat % 64)⟩
 def shl_i32 (x : Std.I8) (y : Std.I32) : Result Std.I8 :=
-  if 0 ≤ y.val ∧ y.val < 8 then ok ⟨x.bv <<< y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv <<< (y.bv.toNat % 64)⟩
 def shr_i32 (x : Std.I8) (y : Std.I32) : Result Std.I8 :=
-  if 0 ≤ y.val ∧ y.val < 8 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else fail integerOverflow
+  ok ⟨x.bv.sshiftRight (y.bv.toNat % 64)⟩
 @[simp] def abs (x : Std.I8) : Std.I8 := if x.val < 0 then neg x else x
 @[simp] def to_int8 (x : Std.I8) : Std.I8 := x
 @[simp] def to_int (x : Std.I8) : Std.I32 := IScalar.cast .I32 x
@@ -253,9 +253,8 @@ end I8
 
 /-! ## Arrays
 
-`Array[T]`, `FixedArray[T]` and `Bytes` are values (Pion's `#verify` move /
-borrow rules make every array uniquely owned), modelled as thin wrappers over
-`List` indexed by `Std.I32`. -/
+`Array[T]`, `FixedArray[T]` and `Bytes` are values here, thin wrappers over `List` indexed by
+`Std.I32`; that no two of them are one array of the program is what a refinement proof shows. -/
 
 structure Array (α : Type u) where
   val : List α

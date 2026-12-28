@@ -231,7 +231,6 @@ def partial_wrap(pionc):
             "fn value() -> (Int) -> Int { c_abs }\n"
             "fn both() -> Int { up::raw(1) + ext::ext_raw(2) }\n"
             "fn send(c : Channel[Array[Int]], xs : Array[Int]) -> Unit { let _ = c.send(xs); c_abs(1); () }\n"
-            "#verify\n"
             "fn swap(mut a : Int, mut b : Int) -> Unit { let t = a; a = b; b = t }\n"
             "fn alias() -> Int { let mut x = c_abs(1); swap(mut x, mut x); x }\n"
             "fn none[T](x : Int) -> Option[T] { None }\n"
@@ -251,9 +250,9 @@ def partial_wrap(pionc):
             ("ext/src/lib.pion", 2, "E_UNSAFE_REQUIRED"),
             ("ws/down/src/lib.pion", 4, "E_UNSAFE_FN_VALUE"),
             ("ws/down/src/lib.pion", 6, "E_NOT_SEND"),
-            ("ws/down/src/lib.pion", 9, "E_VERIFY_ALIASING"),
-            # Hidden behind the missing `unsafe` until line 11 was wrapped.
-            ("ws/down/src/lib.pion", 11, "E_MISSING_TYPE"),
+            ("ws/down/src/lib.pion", 8, "E_MUT_ALIASING"),
+            # Hidden behind the missing `unsafe` until line 10 was wrapped.
+            ("ws/down/src/lib.pion", 10, "E_MISSING_TYPE"),
             ("ws/up/src/lib.pion", 2, "E_UNSAFE_REQUIRED"),
             ("ws/up/src/lib.pion", 4, "E_TYPE_MISMATCH"),
         ], left
@@ -265,9 +264,9 @@ def partial_wrap(pionc):
             ("ws/down/src/lib.pion", 6): (
                 "fn send(c : Channel[Array[Int]], xs : Array[Int]) -> Unit "
                 "{ let _ = c.send(xs); unsafe { c_abs(1) }; () }"),
-            ("ws/down/src/lib.pion", 9): (
+            ("ws/down/src/lib.pion", 8): (
                 "fn alias() -> Int { let mut x = unsafe { c_abs(1) }; swap(mut x, mut x); x }"),
-            ("ws/down/src/lib.pion", 11): "fn hidden() -> Int { let r = none(unsafe { c_abs(1) }); 0 }",
+            ("ws/down/src/lib.pion", 10): "fn hidden() -> Int { let r = none(unsafe { c_abs(1) }); 0 }",
             ("ws/clean/src/lib.pion", 1): "fn f() -> Int { unsafe { ptr_read_i32(ptr_null(), 0L) } }",
         })
         done = sources(root)
@@ -314,35 +313,29 @@ def partial_wrap(pionc):
     # not hold back the rest; the same without a manifest.
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        verify = (
+        source = (
             "unsafe fn raw(x : Int) -> Int { x }\n"
-            "#verify\n"
-            "fn pure(x : Int) -> Int { raw(x) }\n"
             "fn ok(x : Int) -> Int { raw(x) }\n")
         package(root, "p", {
-            "main.pion": verify,
+            "main.pion": source,
             "forbid.pion": "#![forbid_unsafe]\nfn g() -> Int { ptr_read_i32(ptr_null(), 0L) }\n",
         })
         (root / "bare").mkdir()
-        (root / "bare/main.pion").write_text(verify)
+        (root / "bare/main.pion").write_text(source)
         (root / "bare/a_test.pion").write_text('test "t" { let _ = raw("s"); let _ = raw(1) }\n')
         before = sources(root)
         rc, report, _ = wrap(root / "p")
         assert rc != 0 and report["fixed"] == 1, report
         assert codes(report, root) == [
-            ("p/src/forbid.pion", 2, "E_UNSAFE_FORBIDDEN"),
-            ("p/src/main.pion", 3, "E_UNSAFE_REQUIRED"),
-            ("p/src/main.pion", 3, "E_VERIFY_UNSUPPORTED")], report
+            ("p/src/forbid.pion", 2, "E_UNSAFE_FORBIDDEN")], report
         rc, report, _ = wrap(root / "bare")
         assert rc != 0 and report["fixed"] == 3, report
         assert codes(report, root) == [
-            ("bare/a_test.pion", 1, "E_TYPE_MISMATCH"),
-            ("bare/main.pion", 3, "E_UNSAFE_REQUIRED"),
-            ("bare/main.pion", 3, "E_VERIFY_UNSUPPORTED")], report
+            ("bare/a_test.pion", 1, "E_TYPE_MISMATCH")], report
         ok = "fn ok(x : Int) -> Int { unsafe { raw(x) } }"
         expect(root, before, {
-            ("p/src/main.pion", 4): ok,
-            ("bare/main.pion", 4): ok,
+            ("p/src/main.pion", 2): ok,
+            ("bare/main.pion", 2): ok,
             ("bare/a_test.pion", 1): 'test "t" { let _ = unsafe { raw("s") }; let _ = unsafe { raw(1) } }',
         })
         # Each closure argument of an unsafe call takes a round, however many.
@@ -359,7 +352,7 @@ def partial_wrap(pionc):
             assert report["fixed"] == fixed and report["ok"] and report["diagnostics"] == [], report
             assert text.stderr == (
                 f"wrapped {fixed} operation(s) in {files} file(s); 0 error(s) left to fix by hand\n"), text.stderr
-        (root / "bare/main.pion").write_text(verify + "fn broken( -> Int { 0 }\n")
+        (root / "bare/main.pion").write_text(source + "fn broken( -> Int { 0 }\n")
         broken = sources(root)
         rc, report, _ = wrap(root / "bare")
         assert rc != 0 and report["fixed"] == 0 and report["files"] == [] and sources(root) == broken, report
@@ -507,23 +500,6 @@ def safe_writes(pionc):
     report, out = wrap({"src/a.pion": lines.format("x\n    .as_cstr()")})
     assert report["fixed"] == 1 and codes(report) == [(3, "E_TYPE_MISMATCH")], report
     assert out["src/a.pion"] == lines.format("unsafe { x\n    .as_cstr() }"), out
-
-    # `#verify` is a property of the body, not of its name.
-    report, out = wrap({"src/a.pion": raw + (
-        "struct S { x : Int }\n"
-        "trait T1 { fn run(self) -> Int }\n"
-        "trait T2 { fn run(self) -> Int }\n"
-        "impl T1 for S {\n"
-        "  #verify\n"
-        "  fn run(self) -> Int { raw(self.x) }\n"
-        "}\n"
-        "impl T2 for S {\n"
-        "  fn run(self) -> Int { raw(self.x) }\n"
-        "}\n"
-        "fn S::run(self : S) -> Int { raw(self.x) }\n")})
-    assert report["fixed"] == 2, report
-    assert codes(report) == [(7, "E_UNSAFE_REQUIRED"), (7, "E_VERIFY_UNSUPPORTED")], report
-    assert out["src/a.pion"].count("unsafe { raw(self.x) }") == 2, out
 
     # A file of another target is read too: in the package and in a dependency.
     here = {"src/a.pion": raw + use}

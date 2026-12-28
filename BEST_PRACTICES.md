@@ -69,17 +69,19 @@ pionc query defs --json <path>   # inspect symbols/signatures across a package o
 pionc query callers --json <path># inspect call graph before refactoring
 pionc fmt --check <path>         # verify canonical formatting
 pionc test --json <path>         # run all tests in isolated parallel processes
-pionc extract-lean --out <dir> --json <path> # extract `#verify` closure to Lean 4
+pionc extract-lean --out <dir> --json <path> # translate a package to Lean 4
 ```
 
-## 5. Formal Verification with Lean 4 (`#verify` + `pionc extract-lean`)
+## 5. Formal Verification with Lean 4 (`pionc extract-lean`)
 
-Pion includes a built-in Aeneas-style Lean 4 extractor (`SPEC.md` §3.4–§3.5 & §5.5), so critical state machines, schedulers, codecs, and protocol parsers can be proven directly on production Pion code without maintaining a separate handwritten model:
+`pionc extract-lean` translates any Pion program to Lean 4 (`SPEC.md` §3.5 & §5.5): nothing is marked in the source and no construct is off limits, so critical state machines, schedulers, codecs and protocol parsers are proved on the production code itself.
+What makes a proof cheap is still the shape of the code:
 
-- **Annotate pure kernels with `#verify`** (and mark any trusted leaf boundary `#verify_opaque`). The type checker enforces ownership/aliasing rules (`E_VERIFY_MOVE`, `E_VERIFY_BORROW_ESCAPE`, `E_VERIFY_ALIASING`), checked division/shift bounds, and verified-callee closure (`E_VERIFY_UNVERIFIED_CALLEE`).
-- **Keep `#verify` APIs data-driven (no closures)**: closures and callback parameters are rejected by extraction (`E_EXTRACT_UNSUPPORTED`). Instead of taking `inspect: (K) -> Item` callbacks, pass plain data arrays (`Array[Input]`) and return explicit effect lists `(State, Array[Effect])` that the outer shell executes.
-- **Use `Int64` for logical clocks and counters**: `#verify` forbids `Float` and `Double` arithmetic/comparisons (only `Double` bit-pattern primitives are allowed). Integer millisecond timestamps (`Int64` → `Std.I64`) make ordering, monotonicity, and liveness proofs straightforward in Lean 4.
-- **Supported containers & control flow**: `mut` parameters (threaded functionally), `for`/`while` loops (`Aeneas.Std.loop`), recursion (`partial_fixpoint`), `struct`/`enum`/`trait`/`impl`, `Array`, `FixedArray`, `Bytes`, `StringBuilder`, and `Map[K, V]`. Avoid unmodeled builtins (`Array::sort`, string interpolation, `physical_equal`, most `String` methods beyond `.length()`).
+- **Prove a pure core, run it from a thin shell.** A function that takes data and returns data plus an explicit list of effects (`(State, Array[Effect])`) has a short proof; one that calls back into its caller or does IO in the middle needs a statement about all of that.
+- **Go through a model.** Write what the function computes as a Lean function in `Result` over plain values (as in `tests/lean/models`), prove the interesting theorems about it, and let the tactic `prefine` prove that the program refines it.
+- **Use `Int64` for logical clocks and counters.** Integer arithmetic is exact in Lean; `Double` and `Float` arithmetic is an unspecified function of its operands, so little can be proved about its results.
+- **Exclude undefined arithmetic in the code.** Division by zero and `MIN / -1` have no defined result: a proof has to show that they cannot happen, which an explicit check makes trivial.
+- **Know what the theorem says.** A refinement is partial correctness: the program does nothing undefined, and what it returns is right. That it neither panics nor runs forever is a theorem of its own.
 - **Close the proof loop**: extract with `pionc extract-lean --out <dir> --json <path>`, prove theorems with zero `sorry`/`admit` and standard axioms only (`#print axioms`), and run `sh scripts/test-lean.sh <pionc>` (which also checks native-vs-Lean differential equivalence).
 
 
@@ -107,7 +109,7 @@ bench "checksum_simple" {
 
 - Put fixtures in setup **inside the `bench` block**, not in top-level `let` constants: `Send`, closure, and read-only lookup top-level constants are immortalized (so RC traffic on them is skipped and the profile no longer reflects real code), while mutable `!Send` top-level globals initialized single-threaded keep thread-owned RC but persist across iterations.
 - Keep the timed body free of setup work; use one `bench_loop` per `bench` (`E_BENCH_LOOP_DUPLICATE`), directly at the top level of the block (`E_BENCH_LOOP_CONTEXT`), with no `return` or `break`/`continue` that leaves it (`E_BENCH_LOOP_CONTROL_FLOW`).
-- Wrap loop-invariant inputs in `black_box(x)` so they are not constant-folded; `black_box` costs one call, adds no RC operations, and is rejected in `#verify` code.
+- Wrap loop-invariant inputs in `black_box(x)` so they are not constant-folded; `black_box` costs one call and adds no RC operations.
 - `bench` blocks cost 0 bytes in `pionc build`/`run`/`test` output; they are compiled only by `pionc bench`.
 - Never put `bench` blocks in `*_test.pion`: those files belong only to `pionc test`, so `pionc bench` skips them (it notes how many it skipped when it finds no benchmark). Use a regular package file such as `*_bench.pion`.
 

@@ -1,8 +1,9 @@
 /-
-Smoke proofs over extracted code with Aeneas' `step` (the successor of
+Smoke proofs over models with Aeneas' `step` (the successor of
 `progress`) and `scalar_tac`; every goal is closed.
 -/
-import Algos.Funs
+import Models.Algos
+import Models.Vlib
 open Aeneas Aeneas.Std Result Pion WP
 
 namespace PionProofs

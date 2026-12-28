@@ -807,115 +807,22 @@ pub fn main() -> Int {
 }
 ```
 
-### E_VERIFY_UNSUPPORTED
+### E_MUT_ALIASING
 
-A `#verify` function uses a type or construct outside the verified subset (such as `World`, `Ptr`, `AtomicInt`, `Float`, or `dyn Trait`). Restrict `#verify` functions to verified value types (`Int`, `Bool`, `String`, structs, enums, arrays).
+A `mut` argument names the same place as another argument of the call, or a part of it. Pass distinct places, such as disjoint fields, or take a separate copy before the call where that keeps the intended behavior.
 
-```pion before
-#verify
-pub fn bad(p : Ptr) -> Int {
-  0
-}
-```
-
-```pion after
-#verify
-pub fn ok(x : Int) -> Int {
-  x + 1
-}
-```
-
-### E_VERIFY_MOVE
-
-A `#verify` function reads a `Unique` binding (such as an `Array`) after ownership was moved to another binding. Use `copy()` or avoid reading the moved binding.
+A `mut` argument is copied in and written back when the call returns, so two that overlap would each undo what the other wrote.
+The check compares places (`x`, `x.f`, `a[i]`), not the objects behind them: two names of one array pass.
+An argument of a plain value type (`Int`, `String`, a struct of such fields) that is not `mut` receives its value before the call and may overlap.
+In `f(mut a[k], mut k)` the first place depends on the second: copy the index into a local first.
 
 ```pion before
-#verify
-pub fn bad() -> Int {
-  let a = [1, 2]
-  let b = a
-  let _ = b
-  a.length()
-}
-```
-
-```pion after
-#verify
-pub fn ok() -> Int {
-  let a = [1, 2]
-  let b = a
-  b.length()
-}
-```
-
-### E_VERIFY_BORROW_ESCAPE
-
-A `#verify` function returns or stores a read-only borrowed `Unique` parameter (such as `Array[Int]`), letting the borrow escape. Return a scalar/copy value or construct a fresh owned value instead.
-
-In the guard of a `match` arm the names of its pattern are read-only as well: when the guard fails, the arms below take the same value apart again. Move or change it in the body of the arm (`Some(c) => if c.length() > 3 { c.push(1); .. } else { .. }`), or let the guard work on a copy (`c.copy()`).
-
-```pion before
-#verify
-pub fn bad(a : Array[Int]) -> Array[Int] {
-  a
-}
-```
-
-```pion after
-#verify
-pub fn ok(a : Array[Int]) -> Int {
-  a.length()
-}
-```
-
-### E_VERIFY_MUT_ESCAPE
-
-A `#verify` function returns or stores a `mut` parameter of a `Unique` type, letting a second-class mutable borrow escape. Mutate the parameter in place and return `Unit` or a copied value.
-
-```pion before
-#verify
-pub fn bad(mut a : Array[Int]) -> Array[Int] {
-  a
-}
-```
-
-```pion after
-#verify
-pub fn ok(mut a : Array[Int]) -> Unit {
-  a.push(1)
-}
-```
-
-### E_VERIFY_ALIASING
-
-A `mut` argument overlaps another argument in the same call, or a write
-targets a binding pinned by a live borrowed view. Pass distinct places, such as
-disjoint fields, or take a separate copy before the call where that preserves
-the intended behavior. This check also applies to ordinary callers of
-`#verify` functions. Copy parameters of those functions receive a value and may
-overlap a `mut` argument.
-
-Values built in the call, or by a function that builds everything it returns,
-are distinct. A static method of an enum is a function like any other: when it
-returns a stored value, the call is reported although it reads like a
-constructor. The same holds for a function that passes a value to a closure
-named like a package function (`let size = size(b)` calls the function and is
-fine), for `T::make()` where `T` is a type parameter named like a type of the
-package, for a call of a top-level `let` named like an enum variant, and for a
-trait method you gave the name of a built-in copy (`copy` of `Bytes`,
-`to_bytes` of `StrView`). Return a copy (`b.slice(0, b.length())`), rename the
-closure or the type parameter, build the variant with its enum's name
-(`E::V(..)`), or call the built-in method the type has.
-
-```pion before
-#verify
 pub fn swap(mut a : Int, mut b : Int) -> Unit {
   let t = a
   a = b
   b = t
 }
 
-#verify
 pub fn bad() -> Int {
   let mut x = 1
   swap(mut x, mut x)
@@ -924,14 +831,12 @@ pub fn bad() -> Int {
 ```
 
 ```pion after
-#verify
 pub fn swap(mut a : Int, mut b : Int) -> Unit {
   let t = a
   a = b
   b = t
 }
 
-#verify
 pub fn ok() -> Int {
   let mut x = 1
   let mut y = 2
@@ -940,52 +845,25 @@ pub fn ok() -> Int {
 }
 ```
 
-### E_VERIFY_CLOSURE_CAPTURE
+### E_VERIFY_REMOVED
 
-A closure inside a `#verify` function captures a `let mut`, `mut` parameter, or `Unique` binding. Capture only immutable `Copy` values.
+`#verify`, `#verify_opaque`, `#verify impl` and `#![verify]` were removed. `pionc extract-lean` translates every function, marked or not, so delete the attribute; the `"machine"` edit does that.
+The attribute never took arguments, so for one followed by `(` there is no edit: read what the parentheses hold before you delete it.
+
+The program behaves as before with one exception: in a `#verify` function a division by zero, `MIN / -1` and a shift count outside the width of the type panicked, and now they do what they do in any other function.
+A function that relied on that panic checks its operands itself.
+In `pion.toml` delete the `[verify]` section.
 
 ```pion before
 #verify
-pub fn bad() -> Int {
-  let mut x = 1
-  let f = fn() -> Int { x }
-  f()
+pub fn add(x : Int, y : Int) -> Int {
+  x + y
 }
 ```
 
 ```pion after
-#verify
-pub fn ok() -> Int {
-  let x = 1
-  let f = fn() -> Int { x }
-  f()
-}
-```
-
-### E_VERIFY_UNVERIFIED_CALLEE
-
-A `#verify` function calls a function that is neither `#verify` nor `#verify_opaque`. Mark the callee `#verify` (or `#verify_opaque` if it is a trusted boundary).
-
-```pion before
-fn plain(x : Int) -> Int {
-  x + 1
-}
-
-#verify
-pub fn bad(x : Int) -> Int {
-  plain(x)
-}
-```
-
-```pion after
-#verify
-fn verified(x : Int) -> Int {
-  x + 1
-}
-
-#verify
-pub fn ok(x : Int) -> Int {
-  verified(x)
+pub fn add(x : Int, y : Int) -> Int {
+  x + y
 }
 ```
 
@@ -1249,7 +1127,7 @@ pub fn main() -> Int {
 
 Unsupported Rust-style `#[...]` attribute; use Pion's `#...` / `#![...]` attributes or `test "name" { ... }`.
 
-Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]`, `#![verify]` and `#![renamed("old", "new")]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
+Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]` and `#![renamed("old", "new")]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
 
 ```pion before
 #[inline]
@@ -1610,7 +1488,7 @@ pub fn compute(x : Int) -> Int {
 
 With `pionc lint --fix --wrap-unsafe`, the machine edit wraps an unguarded call or expression in a lexical unsafe block.
 That command applies only these edits, wraps what it can when other errors remain, and lists those errors in `diagnostics` with exit code `1`.
-Left to fix by hand: `Ptr` parameters of safe functions, functions used as values, `#![forbid_unsafe]` files and `#verify` bodies.
+Left to fix by hand: `Ptr` parameters of safe functions, functions used as values and `#![forbid_unsafe]` files.
 
 ### L_UNUSED_UNSAFE
 

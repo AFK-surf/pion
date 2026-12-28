@@ -340,7 +340,7 @@ fn int_arith_probe(a : Int, b : Int, c : Int64, d : Int64) -> Int64 {
   (q1 + r1 + s1).to_int64() + q2 + r2 + s2 + u1.to_int64() + u2.to_int64()
 }
 
-// 9. P2-2A: `mut` params, `AMut`, packed `Option`/`Result`/`?`, `#verify`, `debug_assert`, `panic`.
+// 9. P2-2A: `mut` params, `AMut`, packed `Option`/`Result`/`?`, `debug_assert`, `panic`.
 fn mut_swap(mut a : Int, mut b : Int) -> Unit {
   let t = a
   a = b
@@ -438,8 +438,7 @@ fn opt_res_probe() -> Int {
   o1.unwrap_or(-1) + o2.unwrap_or(7) + r1.unwrap_or(-2) + r2.unwrap_or(9) + m + eq_bits * 10 + r_bits * 1000
 }
 
-#verify
-fn verify_kernel(a : Int, b : Int, sh : Int) -> Int {
+fn div_kernel(a : Int, b : Int, sh : Int) -> Int {
   debug_assert(b != 0, "b nonzero")
   let q = a / b
   let r = a % b
@@ -1426,7 +1425,7 @@ pub fn main(world : World) -> Int {
   io_println(world, "arith:" + int_arith_probe(-12345, 7, -987654321L, 19L).to_string())
   io_println(world, "mut:" + mut_probe(3, 8).to_string())
   io_println(world, "optres:" + opt_res_probe().to_string())
-  io_println(world, "verify:" + verify_kernel(29, 6, 3).to_string() + "," + release_debug_assert_noop(5).to_string())
+  io_println(world, "div:" + div_kernel(29, 6, 3).to_string() + "," + release_debug_assert_noop(5).to_string())
   io_println(world, "rc_sb:" + rc_str_bytes("hi", "abcd", 5))
   io_println(world, "rc_sret:" + rc_sret_driver("pion"))
   io_println(world, "rc_flat:" + rc_flat_arr_ops(6).to_string())
@@ -1508,18 +1507,8 @@ if [ "$RUN_WASM" = 1 ]; then
   fi
 fi
 
-# Trap / panic / debug_assert / #verify checked-arith line-number parity (PIR=0 vs PIR=1).
+# Trap / panic / debug_assert line-number parity (PIR=0 vs PIR=1).
 cat > "$TMP_DIR/pir_traps.pion" <<'PION'
-#verify
-fn v_div(a : Int, b : Int) -> Int {
-  a / b
-}
-
-#verify
-fn v_shl(a : Int, s : Int) -> Int {
-  a << s
-}
-
 fn do_panic(x : Int) -> Int {
   if x < 0 {
     panic("neg_val")
@@ -1590,13 +1579,7 @@ fn do_pair_oob(ops : Array[Int], args : Array[Int], start : Int) -> Int {
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   let mode = if args.length() > 1 { args[1] } else { "" }
-  if mode == "div0" {
-    io_println(world, v_div(10, 0).to_string())
-  } else if mode == "divovf" {
-    io_println(world, v_div(-2147483648, -1).to_string())
-  } else if mode == "shl" {
-    io_println(world, v_shl(1, 32).to_string())
-  } else if mode == "panic" {
+  if mode == "panic" {
     io_println(world, do_panic(-1).to_string())
   } else if mode == "assert" {
     io_println(world, do_assert(0).to_string())
@@ -1637,7 +1620,7 @@ fi
 PION_CACHE_DIR="$TMP_DIR/cas_trap_rel_1" \
   "$PIONC" build --release -o "$TMP_DIR/trap_rel_1" "$TMP_DIR/pir_traps.pion"
 
-for CASE in div0 divovf shl panic assert bce_misalign bce_neg_iv0 bce_nested_oob pair_neg pair_a0_oob pair_a1_shorter; do
+for CASE in panic assert bce_misalign bce_neg_iv0 bce_nested_oob pair_neg pair_a0_oob pair_a1_shorter; do
   set +e
   "$TMP_DIR/trap_dev_1" "$CASE" > "$TMP_DIR/t_${CASE}_1.out" 2> "$TMP_DIR/t_${CASE}_1.err"
   RC1=$?

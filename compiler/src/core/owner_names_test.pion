@@ -15,10 +15,23 @@ let MN_DEP : String =
 #|}
 
 ///|
+/// Checks `source` as a build does and with ownership tracked everywhere.
+fn mn_compare(name : String, source : String, imports~ : Array[ImportedPkg] = []) -> CheckedPackage {
+  let check = fn(track_all : Bool) -> CheckedPackage {
+    let (pkg, parse_diags) = parse_package_sources(name, [name + ".pion"], [source])
+    assert_true(parse_diags.length() == 0, check_result_to_json(parse_diags))
+    check_package_with_imports_mapped_plan_qt(pkg, [], imports, [], [], true, false, None, false, 0, Map([]), false, track_all~)
+  }
+  let cr = check(false)
+  assert_eq(check_result_to_json(cr.diagnostics), check_result_to_json(check(true).diagnostics))
+  cr
+}
+
+///|
 fn mn_check(source : String) -> CheckedPackage {
-  let dep = alias_gate_test_compare("dep", MN_DEP)
+  let dep = mn_compare("dep", MN_DEP)
   assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
-  alias_gate_test_compare("mn", "import \"dep\"\n" + source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
+  mn_compare("mn", "import \"dep\"\n" + source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
 }
 
 ///|
@@ -173,13 +186,13 @@ test "owner names: every store name and every capture keeps a closure's proof" {
 
 ///|
 test "owner names: `move` parameters of dependencies are seen where no file writes `Mutex`" {
-  let job = alias_gate_test_compare("job",
+  let job = mn_compare("job",
     "pub struct Crew { pub n : Int }\npub fn begin(move f : () -> Unit) -> Unit { f() }\npub fn Crew::launch(self : Crew, move f : () -> Unit) -> Unit { f() }\n")
   let imports = [ImportedPkg::{ name: "job", tc: job.tc }]
-  let bridge = alias_gate_test_compare("bridge", "import \"job\"\npub use job::begin as go\npub fn crew() -> job::Crew { job::Crew::{ n: 1 } }\n", imports~)
+  let bridge = mn_compare("bridge", "import \"job\"\npub use job::begin as go\npub fn crew() -> job::Crew { job::Crew::{ n: 1 } }\n", imports~)
   assert_true(job.diagnostics.length() == 0 && bridge.diagnostics.length() == 0, check_result_to_json(bridge.diagnostics))
   imports.push(ImportedPkg::{ name: "bridge", tc: bridge.tc })
-  mn_check_move_calls(fn(source) { alias_gate_test_compare("mn", "import \"job\"\nimport \"bridge\"\n" + source, imports~) }, "", [
+  mn_check_move_calls(fn(source) { mn_compare("mn", "import \"job\"\nimport \"bridge\"\n" + source, imports~) }, "", [
     ("(c : Cell)", "job::begin(g)"),
     ("(c : Cell)", "job::begin(fn() { g() })"),
     ("(c : Cell, p : job::Crew)", "p.launch(g)"),
@@ -222,16 +235,16 @@ test "owner names: only bodies a Mutex can reach are tracked" {
 test "owner names: a dependency's new Mutex field and a renamed export are seen" {
   let source = "import \"dep\"\nfn f(h : dep::Hold) -> Unit { h.cell.set([1]) }"
   let of = fn(field : String) -> CheckedPackage {
-    let dep = alias_gate_test_compare("dep",
+    let dep = mn_compare("dep",
       "pub struct Cell { pub mut v : Array[Int] }\npub fn Cell::set(self : Cell, v : Array[Int]) -> Unit { self.v = v }\npub struct Hold { pub cell : " + field + " }")
-    alias_gate_test_compare("mn", source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
+    mn_compare("mn", source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
   }
   let before = of("Cell")
   let after = of("Mutex[Array[Int]]")
   assert_true(before.diagnostics.length() == 0 && after.diagnostics.length() == 0, check_result_to_json(after.diagnostics))
   assert_true(!mn_tracked(before, "f") && mn_tracked(after, "f"), "the field's type decides")
-  let dep = alias_gate_test_compare("dep", MN_DEP)
-  let bridge = alias_gate_test_compare("bridge", "import \"dep\"\npub use dep::make as fresh\n", imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
+  let dep = mn_compare("dep", MN_DEP)
+  let bridge = mn_compare("bridge", "import \"dep\"\npub use dep::make as fresh\n", imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
   assert_true(bridge.tc.owner_names.contains("fresh"), "a renamed export must be listed")
 }
 
@@ -248,13 +261,13 @@ test "owner names: an untracked body vouches for no parameter" {
 ///|
 test "owner names: calling a move-param fn tracks closure Send proof without move/spawn in caller" {
   // Exact P2 minimal repro: caller file has neither `move` nor `spawn` nor `Mutex`.
-  let runner = alias_gate_test_compare("runner",
+  let runner = mn_compare("runner",
     "pub fn run(world : World, move f : () -> Unit) -> Unit { scope(world, fn(s) { spawn(s, f) }) }\n" +
     "pub fn run_wrapped(world : World, move f : () -> Unit) -> Unit { scope(world, fn(s) { spawn(s, fn() { f() }) }) }\n")
   assert_true(runner.diagnostics.length() == 0, check_result_to_json(runner.diagnostics))
   let imports = [ImportedPkg::{ name: "runner", tc: runner.tc }]
   // Caller has NO `move`, NO `spawn`, NO `.set`.
-  let ok = alias_gate_test_compare("caller",
+  let ok = mn_compare("caller",
     "import \"runner\"\n" +
     "fn ok(world : World) -> Unit {\n" +
     "  let n = AtomicInt::new(0)\n" +
@@ -269,7 +282,7 @@ test "owner names: calling a move-param fn tracks closure Send proof without mov
   assert_true(mn_tracked(ok, "ok"), "caller of move-param fn must be tracked")
   assert_true(!mn_tracked(ok, "plain"), "plain fn not calling move-param fn must not be tracked")
   // Same-file `spawn` capturing Send-only local closure and `move f` param without `move`.
-  let sp_ok = alias_gate_test_compare("sp",
+  let sp_ok = mn_compare("sp",
     "fn go(world : World, move f : () -> Unit) -> Unit {\n" +
     "  let n = AtomicInt::new(0)\n" +
     "  let g = fn() { let _ = n.fetch_add(1) }\n" +
@@ -277,32 +290,32 @@ test "owner names: calling a move-param fn tracks closure Send proof without mov
     "}\n")
   assert_true(sp_ok.diagnostics.length() == 0, check_result_to_json(sp_ok.diagnostics))
   // `check_move_arg` diagnostics name the specific offending variable and suggest a fix.
-  let bad_cap = alias_gate_test_compare("bad1",
+  let bad_cap = mn_compare("bad1",
     "import \"runner\"\nfn f(world : World) -> Unit { let xs = [1]; runner::run(world, fn() { xs.push(2) }) }\n",
     imports~)
   let j1 = check_result_to_json(bad_cap.diagnostics)
   assert_true(j1.contains("E_NOT_SEND") && j1.contains("`xs`") && j1.contains("Mutex::new"), j1)
-  let bad_mut = alias_gate_test_compare("bad2",
+  let bad_mut = mn_compare("bad2",
     "import \"runner\"\nfn f(world : World) -> Unit { let mut cnt = 0; runner::run(world, fn() { cnt = cnt + 1 }); ignore(cnt) }\n",
     imports~)
   let j2 = check_result_to_json(bad_mut.diagnostics)
   assert_true(j2.contains("E_NOT_SEND") && j2.contains("`cnt`") && j2.contains("AtomicInt::new"), j2)
-  let bad_var = alias_gate_test_compare("bad3",
+  let bad_var = mn_compare("bad3",
     "import \"runner\"\nfn f(world : World) -> Unit { let xs = [1]; let cb = fn() { xs.push(2) }; runner::run(world, cb) }\n",
     imports~)
   let j3 = check_result_to_json(bad_var.diagnostics)
   assert_true(j3.contains("E_NOT_SEND") && j3.contains("`cb`"), j3)
   // P2-5: Scope-only capture emits only E_SCOPE_ESCAPE, no stray E_NOT_SEND.
-  let bad_scope = alias_gate_test_compare("bad4",
+  let bad_scope = mn_compare("bad4",
     "import \"runner\"\nfn f(world : World) -> Unit { scope(world, fn(s : Scope) -> Unit { runner::run(world, fn() { ignore(s) }) }) }\n",
     imports~)
   let j4 = check_result_to_json(bad_scope.diagnostics)
   assert_true(j4.contains("E_SCOPE_ESCAPE") && !j4.contains("E_NOT_SEND"), j4)
   // P1-4: Cross-package static method `dep::Worker::work` accepted even when Strong/Weak is present.
-  let xdep = alias_gate_test_compare("xdep",
+  let xdep = mn_compare("xdep",
     "pub struct Worker {}\npub fn Worker::work() -> Unit { () }\npub fn hold(_ : Strong[Int]) -> Unit { () }\n")
   assert_true(xdep.diagnostics.length() == 0, check_result_to_json(xdep.diagnostics))
-  let xcall = alias_gate_test_compare("xcall",
+  let xcall = mn_compare("xcall",
     "import \"runner\"\nimport \"xdep\"\nfn ok(w : World) -> Unit { runner::run(w, xdep::Worker::work); scope(w, fn(s) { spawn(s, xdep::Worker::work) }) }\n",
     imports=[ImportedPkg::{ name: "runner", tc: runner.tc }, ImportedPkg::{ name: "xdep", tc: xdep.tc }])
   assert_true(xcall.diagnostics.length() == 0, check_result_to_json(xcall.diagnostics))

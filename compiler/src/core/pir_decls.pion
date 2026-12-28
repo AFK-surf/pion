@@ -45,11 +45,7 @@ fn pir_lg_new(tc : TypeChecker, pir_release : Bool) -> LG {
   LG::{
     inputs: inputs,
     pkg_idx: pkg_idx,
-    queued: Map([]),
-    work: [],
-    pkgs: [],
     diags: [],
-    pir_mode: true,
     pir_release: pir_release,
     for_lean: false,
     enum_by_global_name: if tc.stub_enum_by_global.length() > 0 { tc.stub_enum_by_global.copy() } else { Map([]) },
@@ -190,7 +186,6 @@ fn pir_new_emit(
 fn pir_mk_lfn(
   key : String,
   pkg : String,
-  name : String,
   params : Array[LParam],
   ret : Ty,
   b : LB,
@@ -201,9 +196,9 @@ fn pir_mk_lfn(
   }
   let body = lb_close(b, tail)
   Some(LFnDef::{
-    key: key, pkg: pkg, lean_name: name, type_params: [], bounds: [], eq_tparams: [],
+    key: key, pkg: pkg,
     params: params, ret_ty: ret, body: body,
-    var_tys: b.var_tys, var_spans: b.var_spans, callees: b.callees,
+    var_tys: b.var_tys, var_spans: b.var_spans,
     has_debug_assert: b.has_debug_assert,
   })
 }
@@ -223,9 +218,7 @@ fn pir_lower_fn_subst(
   let b = lb_new(g, tc, fd.name, if type_subst.length() > 0 { [] } else { fd.type_params })
   b.type_subst = type_subst
   b.eq_slots = eq_slots
-  if fd.type_bounds.length() > 0 {
-    let _ = lg_bounds(g, tc, fd, b.bounds)
-  }
+  lb_add_bounds(b, fd)
   // The bounds of the `impl` that the method is in.
   for bd in outer {
     let trs = b.bounds.get(bd.tparam).unwrap_or([])
@@ -254,7 +247,7 @@ fn pir_lower_fn_subst(
   } else {
     "fn:" + l_gq(tc.pkg_name, fd.name)
   }
-  pir_mk_lfn(key, tc.pkg_name, fd.name, params, ret, b, tail)
+  pir_mk_lfn(key, tc.pkg_name, params, ret, b, tail)
 }
 
 ///|
@@ -263,7 +256,7 @@ fn pir_lower_expr_fn(g : LG, tc : TypeChecker, name : String, expr : Expr, ret_t
   let ret = lb_ty_of(b, ret_ty)
   b.ret_ty = ret
   let v = lb_refine_empty_init(lb_expr(b, expr), ret)
-  pir_mk_lfn("const:" + l_gq(tc.pkg_name, name), tc.pkg_name, name, [], ret, b, Some(v))
+  pir_mk_lfn("const:" + l_gq(tc.pkg_name, name), tc.pkg_name, [], ret, b, Some(v))
 }
 
 ///|
@@ -293,7 +286,7 @@ fn pir_lower_stmts_fn(
     None => None
   }
   lb_pop_scope(b)
-  pir_mk_lfn("body:" + l_gq(tc.pkg_name, name), tc.pkg_name, name, params, ret, b, tail)
+  pir_mk_lfn("body:" + l_gq(tc.pkg_name, name), tc.pkg_name, params, ret, b, tail)
 }
 
 ///|
@@ -347,7 +340,6 @@ fn pir_emit_lfn_into_buffers(
   self_key : String,
   sym : String,
   fn_span : Span,
-  is_verify : Bool,
   is_sret : Bool,
   is_void_ret : Bool,
   ret_ty : Ty,
@@ -377,7 +369,6 @@ fn pir_emit_lfn_into_buffers(
   g.cur_ret_ty = ret_ty
   g.cur_ret_abi_ty = ret_abi_ty
   g.cur_fn_void = (is_sret && !is_sret_val) || is_void_ret
-  g.in_verify = is_verify
   g.block_term = false
   g.cur_lbl = "@start"
 
@@ -429,12 +420,12 @@ fn pir_emit_lfn_into_buffers(
   } else {
     pre_mut_vars
   }
-  let rot_body = if !is_verify && (body_flags[1] || did_inline_any) {
+  let rot_body = if (body_flags[1] || did_inline_any) {
     pir_opt_rotate_block(inlined_body, mut_vars)
   } else {
     inlined_body
   }
-  let tup_body = if !is_verify && (did_inline_any || body_flags[2]) {
+  let tup_body = if (did_inline_any || body_flags[2]) {
     let def_counts : Map[String, Int] = Map([])
     for p in lfn.params { pir_bump_def_count(def_counts, g.empty_str_bool, p.name) }
     pir_count_defs_block(rot_body, def_counts, g.empty_str_bool, false)
@@ -445,7 +436,7 @@ fn pir_emit_lfn_into_buffers(
   g.boxed_mut_vars = ca_build_boxed_mut_vars(g, lg, tup_body, g.empty_str_bool, mut_vars, clo_caps)
   let tup_body = if pir_block_any_stmt(tup_body, PIR_BLK_HAS_DISPATCH, "") { pir_share_elses(tup_body, Map([])) } else { tup_body }
   let mut borrowed_mut_vars = g.empty_str_bool
-  let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_params.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(tup_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
+  let opt_body = if g.live_tparams.length() == 0 && self_key.length() > 0 && mut_params.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(tup_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
     let bmv : Map[String, Bool] = Map([])
     let tb = pir_opt_tco_block(g, lfn, self_key, tup_body, mut_vars, bmv).unwrap_or(tup_body)
     if bmv.length() > 0 { borrowed_mut_vars = bmv }
@@ -507,7 +498,6 @@ fn pir_emit_lfn_into_buffers(
   pir_emit_ret_epis(pe, (is_sret && !is_sret_val) || is_void_ret, ret_abi_ty)
   let _ = pe.rc_scopes.pop()
   g.boxed_mut_vars = g.empty_str_bool
-  g.in_verify = false
   g.cur_fn_void = false
   pe.rc_slot_zeros
 }
@@ -638,7 +628,7 @@ fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, o
   let lfn = match pir_lowered(lg, lfn_opt, "", sym) { Some(f) => f; None => return true }
   let is_sret = qbe_fn_uses_sret_ret(g, finfo)
   let rc_zeros = pir_emit_lfn_into_buffers(
-    g, lg, lfn, self_key, sym, fd.span, fd.is_verify, is_sret, false,
+    g, lg, lfn, self_key, sym, fd.span, is_sret, false,
     finfo.ret_ty, finfo.ret_ty, is_poly, false, "", "", [], "", 0, sret_nullable=is_sret && fn_ret_may_pass(fd),
   )
   if is_poly { g.cur_tparams = []; g.live_tparams = [] }
@@ -677,7 +667,7 @@ fn pir_try_emit_impl_method(
   let lfn = match pir_lowered(lg, pir_lower_fn_subst(lg, g.tc, md, finfo, Map([]), self_key), "impl ", sym) { Some(f) => f; None => return true }
   let is_sret = qbe_impl_method_uses_sret(g, iinfo, finfo)
   let rc_zeros = pir_emit_lfn_into_buffers(
-    g, lg, lfn, self_key, sym, md.span, md.is_verify, is_sret, false,
+    g, lg, lfn, self_key, sym, md.span, is_sret, false,
     finfo.ret_ty, finfo.ret_ty, false, false, "", "", [], "", 0, sret_nullable=is_sret && fn_ret_may_pass(md),
   )
   qbe_record_sym(g, sym, c_target + "::" + md.name, "impl", md.span.file, md.span.line)
@@ -723,7 +713,7 @@ fn pir_try_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Bo
   let saved_mono_body = g.in_mono_body
   g.in_mono_body = true
   let rc_zeros = pir_emit_lfn_into_buffers(
-    g, lg, lfn, req.sym, req.sym, fd.span, fd.is_verify, is_sret, false,
+    g, lg, lfn, req.sym, req.sym, fd.span, is_sret, false,
     concrete_ret, concrete_ret, true, false, "", "", [], "", 0, sret_nullable=is_sret && fn_ret_may_pass(fd),
   )
   g.in_mono_body = saved_mono_body
@@ -773,7 +763,7 @@ fn pir_try_emit_extern_fn_decl(
   let ret_abi_ty = if c_ret_abi == "w" { TInt } else { einfo.ret_ty }
   let sym = "$" + ed.c_symbol
   let rc_zeros = pir_emit_lfn_into_buffers(
-    g, lg, lfn, "", sym, ed.span, false, false, is_unit,
+    g, lg, lfn, "", sym, ed.span, false, is_unit,
     einfo.ret_ty, ret_abi_ty, false, true,
     eff_init_sym, eff_init_guard, eff_init_units, eff_init_unit_guard, 0,
     enter_mt=ed.any_thread && !g.target_wasm,
@@ -852,7 +842,7 @@ fn pir_try_emit_test_fn(g : QbeGen, td : TestDecl, tsym : String, world_sig : Bo
   let wn = test_decl_world_name(td)
   let lfn = match pir_lowered(lg, pir_lower_stmts_fn(lg, g.tc, td.name, td.body, if wn != "" { [wn] } else { [] }, [TWorld], TUnit), "test ", td.name) { Some(f) => f; None => return true }
   let rc_zeros = pir_emit_lfn_into_buffers(
-    g, lg, lfn, "", "$pion_test_fn:" + td.name, td.span, false, false, true,
+    g, lg, lfn, "", "$pion_test_fn:" + td.name, td.span, false, true,
     TUnit, TUnit, false, false, "", "", [], "", 0,
   )
   pir_write_qbe_fn(g, out, false, "", "$" + tsym, if world_sig { "l %p0" } else { "" }, rc_zeros)
@@ -877,7 +867,7 @@ fn pir_try_emit_bench_fn(g : QbeGen, td : TestDecl, bsym : String, prof_enabled 
   let wn = test_decl_world_name(td)
   let lfn = match pir_lowered(lg, pir_lower_stmts_fn(lg, g.tc, td.name, body_with_ret, if wn != "" { ["$bench_iters", "$bench_prof_win", wn] } else { ["$bench_iters", "$bench_prof_win"] }, [TInt64, TInt, TWorld], TInt), "bench ", td.name) { Some(f) => f; None => return true }
   let rc_zeros = pir_emit_lfn_into_buffers(
-    g, lg, lfn, "", bsym, td.span, false, false, false,
+    g, lg, lfn, "", bsym, td.span, false, false,
     TInt, TInt, false, false, "", "", [], "", if prof_enabled { 2 } else { 1 },
   )
   pir_write_qbe_fn(g, out, false, "w", bsym, if wn != "" { "l %iters, w %prof_win, l %p2" } else { "l %iters, w %prof_win" }, rc_zeros)

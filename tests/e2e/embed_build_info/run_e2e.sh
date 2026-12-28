@@ -409,7 +409,7 @@ def refused_source(call, ty, jexpr, jty):
         ("#json(default = ...)", "#derive(Json)\npub struct Cj {\n  #json(default = %%J%%)\n  pub v : %s\n}\n" % jty),
         ("larger expression", "let BIG : (%s, %s) = (@, @)\n" % (ty, ty)),
         ("#thread_local let", "#thread_local\nlet TL : %s = @\n" % ty),
-        ("#verify fn", "#verify\nfn pv(x : Int) -> Int {\n  let _ = @\n  x\n}\n"),
+        ("#no_io fn", "#no_io\nfn pv(x : Int) -> Int {\n  let _ = @\n  x\n}\n"),
     ]
     src = 'import "json"\n\n'
     want = []

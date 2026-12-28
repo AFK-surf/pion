@@ -53,7 +53,7 @@ OUT = "compiler/src/cli/docs_index.pion"
 MAX_BYTES = 45_000      # everything but the `std` topic
 MAX_STD_BYTES = 12_000  # the generated `std` topic
 MIN_BYTES = 8_000   # guards against a parser bug silently dropping most entries
-TOPIC_ORDER = ["syntax", "types", "verify", "builtins", "errors", "cli", "world", "std"]
+TOPIC_ORDER = ["syntax", "types", "lean", "builtins", "errors", "cli", "world", "std"]
 STD_SECTION = "7"  # SPEC.md `## 7. Standard Library (`std/`)`
 
 # Type-checker receiver arms -> the name agents write.

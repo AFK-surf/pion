@@ -2873,8 +2873,6 @@ fn p_parse_fn_decl(
     is_pub: is_pub,
     no_io: attrs.no_io,
     is_into: attrs.into_attr,
-    is_verify: attrs.verify && !attrs.verify_opaque,
-    is_verify_opaque: attrs.verify_opaque,
     receiver_type: recv_ty,
     name: fname,
     type_params: tp.names,
@@ -3238,7 +3236,6 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
 fn p_parse_impl_decl(
   p : Parser,
   is_pub : Bool,
-  impl_verify : Bool,
   start_span : Span,
 ) -> Decl {
   p_skip(p) // consume 'impl'
@@ -3323,14 +3320,14 @@ fn p_parse_impl_decl(
             "remove `#json(...)`",
           )
         }
-        if m_attrs.file_no_io || m_attrs.file_verify || m_attrs.file_renamed || m_attrs.forbid_unsafe || m_attrs.has_unsafe_attr {
+        if m_attrs.file_no_io || m_attrs.file_renamed || m_attrs.forbid_unsafe || m_attrs.has_unsafe_attr {
           p_err(
             p,
             m_attrs.file_attr_span,
             "file-level inner attribute `#![...]` is not allowed inside an `impl` block",
-            "`#no_io` / `#render_thread` / `#verify` on the method, or `#![...]` at the top level of the file",
+            "`#no_io` / `#render_thread` on the method, or `#![...]` at the top level of the file",
             "`#![...]` inside `impl`",
-            "mark the method with `#no_io` / `#render_thread` / `#verify` (or `#verify impl`), or move `#![...]` to the top level of the file",
+            "mark the method with `#no_io` / `#render_thread`, or move `#![...]` to the top level of the file",
           )
         }
         if m_attrs.thread_local {
@@ -3393,8 +3390,6 @@ fn p_parse_impl_decl(
           is_pub: true,
           no_io: m_attrs.no_io,
           is_into: m_attrs.into_attr,
-          is_verify: (impl_verify || m_attrs.verify) && !m_attrs.verify_opaque,
-          is_verify_opaque: m_attrs.verify_opaque,
           receiver_type: target_type,
           name: mname,
           type_params: mtp.names,
@@ -3414,7 +3409,6 @@ fn p_parse_impl_decl(
   }
   DImpl(ImplDecl::{
     is_pub: is_pub,
-    is_verify: impl_verify,
     type_params: tp.names,
     type_bounds: tp.bounds,
     trait_name: trait_name,
@@ -6333,17 +6327,13 @@ pub struct DeclAttrs {
   json_span : Span
   no_io : Bool
   into_attr : Bool
-  verify : Bool
-  verify_opaque : Bool
-  /// File-level inner attribute `#![verify]`.
-  file_verify : Bool
   /// File-level inner attribute `#![no_io]` / `#![render_thread]`.
   file_no_io : Bool
   forbid_unsafe : Bool
   file_renamed : Bool
   unsafe_check : UnsafeCheck
   has_unsafe_attr : Bool
-  /// Span of the last file-level inner attribute (`#![verify]` / `#![no_io]`).
+  /// Span of the last file-level inner attribute (`#![no_io]`).
   file_attr_span : Span
   /// Index of the last token of the last inner attribute `#![...]` before
   /// any outer one (`-1`: none).
@@ -6361,12 +6351,54 @@ pub struct DeclAttrs {
 ///|
 /// Names accepted by `p_parse_decl_attrs` (did-you-mean candidates).
 fn p_supported_attr_names() -> Array[String] {
-  ["derive", "json", "no_io", "render_thread", "any_thread", "into", "verify", "verify_opaque", "wasm_import", "thread_local"]
+  ["derive", "json", "no_io", "render_thread", "any_thread", "into", "wasm_import", "thread_local"]
 }
 
 ///|
 fn p_supported_attrs_msg() -> String {
-  "Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`"
+  "Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]` and `#![render_thread]`"
+}
+
+///|
+/// `#verify` / `#verify_opaque` / `#![verify]`, `shown` as written: all are
+/// gone, and removing one changes nothing about the program. The parser is at
+/// the token after the attribute's name.
+fn p_err_verify_removed(p : Parser, hash_sp : Span, shown : String, has_bracket : Bool) -> Unit {
+  p_err_code(
+    p,
+    hash_sp,
+    "E_VERIFY_REMOVED",
+    "`" + shown + "` was removed: `pionc extract-lean` translates every function",
+    "no attribute",
+    "`" + shown + "`",
+    "remove `" + shown + "`",
+  )
+  // It never took arguments: what is in parentheses may be anything, a declaration too, and
+  // without its `]` nothing says where the attribute ends. No edit in either case.
+  let args = p_match_kind_lparen(p)
+  if args { p_skip_paren_args(p) }
+  let closed = (!has_bracket || p_match_kind_rbracket(p)) && !args
+  // What is written, blanks between the tokens included.
+  let last = p.tokens[p.pos - 1]
+  let last_len = if last.tag is TRBracket { 1 } else { last.val_str.length() }
+  let src = p.source
+  let from = p_src_offset(p, hash_sp.line, hash_sp.col)
+  let end = p_src_offset(p, hash_sp.line, raw_tok_col(last.pos_nl)) + last_len
+  if closed && raw_tok_line(last.pos_nl) == hash_sp.line && from >= 0 && end > from && end <= src.length() {
+    let mut to = end
+    while to < src.length() && (src.code_unit_at(to) == 32 || src.code_unit_at(to) == 9) { to = to + 1 }
+    let mut bol = from
+    while bol > 0 && (src.code_unit_at(bol - 1) == 32 || src.code_unit_at(bol - 1) == 9) { bol = bol - 1 }
+    // Alone on its line: the line goes too.
+    let alone = (bol == 0 || src.code_unit_at(bol - 1) == 10) && to < src.length() && src.code_unit_at(to) == 10
+    let edit = if alone {
+      text_edit_replace(p.file, hash_sp.line, 1, hash_sp.line + 1, 1, "", "machine")
+    } else {
+      text_edit_replace(p.file, hash_sp.line, hash_sp.col, hash_sp.line, hash_sp.col + (to - from), "", "machine")
+    }
+    p_add_edit(p, edit)
+  }
+  p_skip_semis(p)
 }
 
 ///|
@@ -6380,9 +6412,6 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut json_span = EMPTY_SPAN
   let mut no_io = false
   let mut into_attr = false
-  let mut verify = false
-  let mut verify_opaque = false
-  let mut file_verify = false
   let mut file_no_io = false
   let mut forbid_unsafe = false
   let mut file_renamed = false
@@ -6425,8 +6454,6 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           attr_name == "render_thread" ||
           attr_name == "any_thread" ||
           attr_name == "into" ||
-          attr_name == "verify" ||
-          attr_name == "verify_opaque" ||
           attr_name == "wasm_import" ||
           attr_name == "thread_local" ||
           attr_name == "forbid_unsafe" ||
@@ -6443,7 +6470,10 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
         // The names of a `#derive(...)` list (each once read), for
         // `p_derive_unknown_errs` once the attribute is closed.
         let derive_items : Array[(String, Span)] = []
-        if attr_name == "" && !has_bracket {
+        if attr_name == "verify" || attr_name == "verify_opaque" {
+          p_err_verify_removed(p, hash_sp, hash_txt + (if has_bracket { "[" + attr_name + "]" } else { attr_name }), has_bracket)
+          continue
+        } else if attr_name == "" && !has_bracket {
           attr_bad = true
           let t = p_peek(p)
           p_err(
@@ -6452,7 +6482,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             "expected an attribute name after `" + hash_txt + "`; " + p_supported_attrs_msg(),
             "attribute name",
             if p_is_eof(p) { "end of file" } else { t.raw },
-            "remove the stray `" + hash_txt + "` or write a supported Pion attribute such as `#verify`",
+            "remove the stray `" + hash_txt + "` or write a supported Pion attribute such as `#no_io`",
           )
         } else if !is_known_attr && !has_bracket {
           attr_bad = true
@@ -6471,14 +6501,14 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             hint,
           )
         } else if is_inner &&
-        (attr_name == "derive" || attr_name == "json" || attr_name == "into" || attr_name == "verify_opaque" || attr_name == "any_thread") {
+        (attr_name == "derive" || attr_name == "json" || attr_name == "into" || attr_name == "any_thread") {
           attr_bad = true
           p_err(
             p,
             hash_sp,
             "inner attribute `#!" +
             attr_name +
-            "` is not supported; only `#![no_io]`, `#![render_thread]` and `#![verify]` apply to a whole file",
+            "` is not supported; only `#![no_io]` and `#![render_thread]` apply to a whole file",
             "`#" + attr_name + "` on a declaration",
             "`#!" + attr_name + "`",
             "replace `#!" + attr_name + "` with `#" + attr_name + "` directly above the declaration it applies to",
@@ -6717,7 +6747,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           }
         } else if p_match_kind_lparen(p) {
           if !attr_bad && is_known_attr && attr_name != "derive" {
-            // `#no_io(...)`, `#verify(...)`, ...: the attribute would be dropped.
+            // `#no_io(...)`, `#into(...)`, ...: the attribute would be dropped.
             attr_bad = true
             p_err(
               p,
@@ -6795,15 +6825,6 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           }
         } else if attr_name == "into" {
           into_attr = true
-        } else if attr_name == "verify" {
-          if is_inner {
-            file_verify = true
-            file_attr_span = hash_sp
-          } else {
-            verify = true
-          }
-        } else if attr_name == "verify_opaque" {
-          verify_opaque = true
         } else if attr_name == "any_thread" {
           any_thread = true
           if any_thread_span.line == 0 {
@@ -6818,7 +6839,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "E_HABIT_RUST_ATTR",
               "unsupported Rust-style attribute `#[" +
               attr_name +
-              "]`; Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`",
+              "]`; Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import`, `#thread_local`, and the file-level `#![no_io]` and `#![render_thread]`",
               "supported Pion `#attr`",
               "`#[" + attr_name + "]`",
               if attr_name == "test" {
@@ -6877,9 +6898,6 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     json_span: json_span,
     no_io: no_io,
     into_attr: into_attr,
-    verify: verify,
-    verify_opaque: verify_opaque,
-    file_verify: file_verify,
     file_no_io: file_no_io,
     forbid_unsafe: forbid_unsafe,
     file_renamed: file_renamed,
@@ -6895,31 +6913,6 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     thread_local_span: thread_local_span,
     any_thread: any_thread,
     any_thread_span: any_thread_span,
-  }
-}
-
-///|
-/// `#![verify]` (the lowering of `[verify] enabled = true`): every top-level
-/// `fn`, method and `impl` method of the file is `#verify` unless it is
-/// `#verify_opaque`.
-fn p_apply_file_verify(decls : Array[Decl]) -> Unit {
-  let mut i = 0
-  while i < decls.length() {
-    match decls[i] {
-      DFn(fd) => if !fd.is_verify_opaque { fd.is_verify = true }
-      DImpl(id) => {
-        let mut j = 0
-        while j < id.methods.length() {
-          let md = id.methods[j]
-          if !md.is_verify_opaque {
-            md.is_verify = true
-          }
-          j = j + 1
-        }
-      }
-      _ => ()
-    }
-    i = i + 1
   }
 }
 
@@ -7222,7 +7215,6 @@ fn parse_source_nest_limit(
   let imports : Array[ImportDecl] = []
   let uses : Array[UseDecl] = []
   let decls : Array[Decl] = []
-  let mut file_verify = false
   let mut file_no_io = false
   let mut forbid_unsafe = false
   let mut unsafe_check = UnsafeAllow
@@ -7274,9 +7266,6 @@ fn parse_source_nest_limit(
         "`#json` above `" + p_peek_raw(p) + "`",
         "add `#derive(Json)` to the type, or remove `#json(...)`",
       )
-    }
-    if attrs.file_verify {
-      file_verify = true
     }
     if attrs.file_no_io {
       file_no_io = true
@@ -7369,7 +7358,7 @@ fn parse_source_nest_limit(
       _ => ()
     }
     if p_peek_is_use_decl(p) {
-      if attrs.derive_eq || attrs.no_io || attrs.into_attr || attrs.verify || attrs.verify_opaque || attrs.has_wasm_import || attrs.thread_local || attrs.any_thread {
+      if attrs.derive_eq || attrs.no_io || attrs.into_attr || attrs.has_wasm_import || attrs.thread_local || attrs.any_thread {
         p_err(
           p,
           start_span,
@@ -7467,14 +7456,14 @@ fn parse_source_nest_limit(
           "`" + (if is_val { "val" } else { p_peek(p).raw }) + "`",
           "move `#thread_local` directly above a top-level `let` declaration",
         )
-      } else if attrs.verify || attrs.verify_opaque || attrs.no_io || attrs.derive_eq || attrs.into_attr || attrs.has_wasm_import || attrs.any_thread {
+      } else if attrs.no_io || attrs.derive_eq || attrs.into_attr || attrs.has_wasm_import || attrs.any_thread {
         p_err(
           p,
           attrs.thread_local_span,
           "`#thread_local` cannot be combined with other declaration attributes",
           "`#thread_local` alone",
           "another attribute on `#thread_local let`",
-          "remove the other attribute (`#verify`, `#verify_opaque`, `#no_io`, `#render_thread`, `#any_thread`, `#derive`, `#into`, `#wasm_import`) from the `#thread_local let` declaration",
+          "remove the other attribute (`#no_io`, `#render_thread`, `#any_thread`, `#derive`, `#into`, `#wasm_import`) from the `#thread_local let` declaration",
         )
       }
     }
@@ -7497,7 +7486,7 @@ fn parse_source_nest_limit(
       TKwFn => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
       TKwExtern => decls.push(p_parse_extern_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
       TKwTrait => decls.push(p_parse_trait_decl(p, is_pub, start_span))
-      TKwImpl => decls.push(p_parse_impl_decl(p, is_pub, attrs.verify, start_span))
+      TKwImpl => decls.push(p_parse_impl_decl(p, is_pub, start_span))
       TKwLet => decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, start_span))
       TIdent => {
         let kw = p_peek_val(p)
@@ -7599,9 +7588,6 @@ fn parse_source_nest_limit(
   }
 
   if skip is Some(s) { skip_file_end(s, p) }
-  if file_verify {
-    p_apply_file_verify(decls)
-  }
   if file_no_io {
     p_apply_file_no_io(decls)
   }

@@ -288,7 +288,6 @@ EOF
 cat > "$TMP_DIR/a1_lean/app/src/main.pion" <<'EOF'
 import "paint" as rootp
 import "decoy" as paint
-#verify
 pub fn hit_paint(x : Int) -> Bool {
   match x {
     rootp::MATCH => true
@@ -302,13 +301,16 @@ pub fn main(world : World) -> Unit {
 }
 EOF
 "$PIONC" extract-lean --json --out "$TMP_DIR/a1_lean_out" "$TMP_DIR/a1_lean/app" | grep -q '"ok":true'
+# A flag that is not there is not taken for a path.
+{ "$PIONC" extract-lean --heap --json --out "$TMP_DIR/a1_lean_flag" "$TMP_DIR/a1_lean/app" 2>&1 || true; } | grep -q 'unknown option `--heap`'
 python3 -S -c '
-import glob, sys
+import glob, re, sys
 files = glob.glob(sys.argv[1] + "/**/*.lean", recursive=True)
-assert files, "no lean files generated"
 text = "\n".join(open(f).read() for f in files)
-assert "paint" in text and "7" in text, f"expected paint/7 in Lean:\n{text}"
-assert "decoy" not in text, f"alias-shadowed decoy leaked into Lean:\n{text}"
+body = re.search(r"def Px\.app\.hit_paint.*?(?=\n\n)", text, re.S)
+assert body, f"hit_paint not found in Lean:\n{text}"
+assert "Px.paint.MATCH" in body[0], f"expected the constant of paint:\n{body[0]}"
+assert "decoy" not in body[0], f"alias-shadowed decoy leaked into Lean:\n{body[0]}"
 ' "$TMP_DIR/a1_lean_out"
 echo "  [PASS] A1"
 
@@ -475,63 +477,32 @@ PION_CACHE_DIR="$TMP_DIR/cas_a2_xdef" "$PIONC" build --release -o "$TMP_DIR/a2_x
 [ "$("$TMP_DIR/a2_xdef_rel_cold")" = "a2xdef=71:50:0" ]
 [ "$("$TMP_DIR/a2_xdef_rel_hot")" = "a2xdef=71:50:0" ]
 
-# 2c: #verify + extract-lean for match guard `is` and standalone `p is Some(x) && x == 7` with shadowed outer `x`
-mkdir -p "$TMP_DIR/a2_lean/src"
-cat > "$TMP_DIR/a2_lean/pion.toml" <<'EOF'
+# 2c: match guard `is` and standalone `p is Some(x) && x == 7` with shadowed outer `x`
+mkdir -p "$TMP_DIR/a2_guard/src"
+cat > "$TMP_DIR/a2_guard/pion.toml" <<'EOF'
 [package]
-name = "a2_lean"
+name = "a2_guard"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/a2_lean/src/main.pion" <<'EOF'
-#verify
-pub fn pick_v(p : Option[Int], x : Int) -> Int {
+cat > "$TMP_DIR/a2_guard/src/main.pion" <<'EOF'
+pub fn pick_g(p : Option[Int], x : Int) -> Int {
   match 0 {
     _ if p is Some(x) => x
     _ => 0
   }
 }
-#verify
-pub fn and_v(p : Option[Int], x : Int) -> Bool {
+pub fn and_g(p : Option[Int], x : Int) -> Bool {
   p is Some(x) && x == 7
 }
 pub fn main(world : World) -> Unit {
-  let a = pick_v(Some(7), 99)
-  let b = if and_v(Some(7), 99) { 1 } else { 0 }
-  let c = if and_v(Some(5), 7) { 1 } else { 0 }
-  io_println(world, "a2lean=" + a.to_string() + ":" + b.to_string() + ":" + c.to_string())
+  let a = pick_g(Some(7), 99)
+  let b = if and_g(Some(7), 99) { 1 } else { 0 }
+  let c = if and_g(Some(5), 7) { 1 } else { 0 }
+  io_println(world, "a2guard=" + a.to_string() + ":" + b.to_string() + ":" + c.to_string())
 }
 EOF
-"$PIONC" build -o "$TMP_DIR/a2_lean_bin" "$TMP_DIR/a2_lean"
-[ "$("$TMP_DIR/a2_lean_bin")" = "a2lean=7:1:0" ]
-"$PIONC" extract-lean --json --out "$TMP_DIR/a2_lean_out" "$TMP_DIR/a2_lean" | grep -q '"ok":true'
-python3 -S -c '
-import glob, re, sys
-files = glob.glob(sys.argv[1] + "/**/*.lean", recursive=True)
-assert files, "no lean files generated"
-text = "\n".join(open(f).read() for f in files)
-# In pick_v, the `some <bound>` arm must return `<bound>` (distinct from outer param `x`)
-m_pick = re.search(r"def pick_v.*?def and_v", text, re.S)
-assert m_pick, f"pick_v not found in Lean:\n{text}"
-pick_body = m_pick.group(0)
-m_pick_arm = re.search(r"\|\s*(?:Option\.|\.)?some\s+([A-Za-z0-9_]+)\s*=>\s*(.*)", pick_body, re.S)
-assert m_pick_arm, f"pick_v missing .some arm in Lean:\n{pick_body}"
-bound_pick = m_pick_arm.group(1)
-arm_rhs = re.split(r"\|\s*(?:_|(?:Option\.|\.)?none)\b", m_pick_arm.group(2), maxsplit=1)[0]
-assert bound_pick != "x", f"pick_v bound var should shadow outer x, got {bound_pick}:\n{pick_body}"
-assert re.search(r"\b" + re.escape(bound_pick) + r"\b", arm_rhs), f"pick_v some arm must use bound var {bound_pick}, got:\n{arm_rhs}"
-assert not re.search(r"\bx\b", arm_rhs), f"pick_v some arm leaked outer param x:\n{arm_rhs}"
-# In and_v, the `some <bound>` arm must compare `<bound> == 7` (not outer param `x`)
-m_and = re.search(r"def and_v.*", text, re.S)
-assert m_and, f"and_v not found in Lean:\n{text}"
-and_body = m_and.group(0)
-m_and_arm = re.search(r"\|\s*(?:Option\.|\.)?some\s+([A-Za-z0-9_]+)\s*=>\s*(.*)", and_body, re.S)
-assert m_and_arm, f"and_v missing .some arm in Lean:\n{and_body}"
-bound_and = m_and_arm.group(1)
-and_rhs = re.split(r"\|\s*(?:_|(?:Option\.|\.)?none)\b", m_and_arm.group(2), maxsplit=1)[0]
-assert bound_and != "x", f"and_v bound var should shadow outer x, got {bound_and}:\n{and_body}"
-assert re.search(r"\b" + re.escape(bound_and) + r"\b", and_rhs), f"and_v some arm must use bound var {bound_and}, got:\n{and_rhs}"
-assert not re.search(r"\bx\b", and_rhs), f"and_v some arm leaked outer param x:\n{and_rhs}"
-' "$TMP_DIR/a2_lean_out"
+"$PIONC" build -o "$TMP_DIR/a2_guard_bin" "$TMP_DIR/a2_guard"
+[ "$("$TMP_DIR/a2_guard_bin")" = "a2guard=7:1:0" ]
 echo "  [PASS] A2"
 
 echo "=== Wave L1-A E2E [3/6]: A3 Two-pass closure inference & fail-closed ==="

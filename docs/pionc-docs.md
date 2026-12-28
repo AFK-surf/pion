@@ -54,7 +54,7 @@ Explicit param/return types:
 ### mut_params | mut,inout,mut_self | §3.4 | `mut` (in-out) parameters
   fn bump(mut c : Counter, by : Int) -> Unit { c.n = c.n + by }
   bump(mut c, 2) // place at `let mut`: x, x.f, a[i]
-Written fields need `mut`. Overlap: `E_VERIFY_ALIASING`. `mut self`: `recv.m()`.
+Written fields need `mut`. Overlap: `E_MUT_ALIASING`. `mut self`: `recv.m()`.
 
 ### move_params | move,transfer | §3.4 | `move` parameters
   fn commit(m : Mutex[Array[Int]], move v : Array[Int]) -> Unit { m.set(move v) }
@@ -117,22 +117,16 @@ Trait objects; `x as dyn T`; object-safe only; `!Send`.
 ### Send | send,not_send | §1 | Send
 `!Send`: `mut`-field structs, `Array`, `FixedArray`, `Map`, `Bytes`, `dyn Trait`, `Strong`/`Weak`/`Scope` (even with `move`); immutable types, `Mutex[T]`, `Channel`, `AtomicInt` are `Send`. `!Send` in `spawn`: `E_NOT_SEND` (use `Mutex::new`, `AtomicInt`, or `move`).
 
-## verify — `#verify` and Lean 4 extraction
+## lean — Lean 4 extraction and proofs
 
-### #verify | verify,verify_opaque,formal | §3.4 | `#verify` functions
-`#verify pub fn f(x : Int) -> Int { x + 1 }`; methods, `#verify impl`, `#![verify]` (file); `#verify_opaque` emits Lean axiom.
+### extract-lean | extract,lean4,aeneas,formal,verify | §3.5 | Translate a package to Lean 4
+`pionc extract-lean --out lean_out .` writes every function, method and constant of the package and all it reaches, no marks needed: types `Pt/<Pkg>.lean`, functions `Px/<Pkg>.lean`. Ordinary builds do not change. Gate: `sh scripts/test-lean.sh <pionc>`.
 
-### allowed | subset,supported | §3.5 | Allowed in `#verify`
-`mut` params, loops, recursion, structs/enums/traits/generics, ints, `String`, `Option`/`Result`, containers, tuples; `Double` bits only (`Double::from_bits`, `to_bits`).
+### model | heap,semantics,world,float,threads | §3.5 | What the translation means
+Functions run in `PionM` over a heap (`lean/PionLean/Sem`): objects, closures, `World`, `extern "C"`, panics and threads included. Left open, as parameters of the model: `Double`/`Float` arithmetic, `physical_equal`, what the outside world and C answer.
 
-### forbidden | unsupported,float,closures,world | §3.4 | Banned in `#verify`
-`E_VERIFY_UNSUPPORTED`: `World`, `Ptr`, `Scope`, `Channel`, `Mutex`, `AtomicInt`, `Strong`, `Weak`, `Float`, `dyn Trait`; `Double` literals/arith/cmp; `physical_equal`, `black_box`. Unmarked callees: `E_VERIFY_UNVERIFIED_CALLEE`. Closures: immutable Copy captures only (`E_VERIFY_CLOSURE_CAPTURE`). Prefer data in/out and `Int64` ms over callbacks/`Double`.
-
-### ownership | move,borrow,unique | §3.4 | Unique moves and borrows
-Containers/`mut`-field structs are Unique: no use-after-move (`E_VERIFY_MOVE`); non-`mut` params are read-only, use `.copy()` (`E_VERIFY_BORROW_ESCAPE`, `E_VERIFY_MUT_ESCAPE`).
-
-### extract-lean | extract,lean4,aeneas | §3.5 | Lean 4 extraction
-`pionc extract-lean --out lean_out .` emits Lean 4 (`Aeneas.Std` + `PionLean`). Rejected (`E_EXTRACT_UNSUPPORTED`): closures, interpolation, `as`, unmodelled builtins (`Array::sort`), `Byte`/`Int8` shifts. `--heap`: every function, marked or not, over `PionLean.Sem`. Gate: `sh scripts/test-lean.sh <pionc>`.
+### proofs | theorem,refines,refinement,prefine | §3.5 | Prove a function
+State a pure Lean function, prove `Refines Γ H (model a) (Px.pkg.f a') (Ok W S H)` by `prefine` (`PionLean.Refine`), then prove theorems about the model.
 
 ## builtins — Built-in type methods
 
@@ -140,7 +134,7 @@ Containers/`mut`-field structs are Unique: no use-after-move (`E_VERIFY_MOVE`); 
 Explicit casts (`to_int64()`, `to_double()`); `to_string(radix=16)`; `Int::unsafe_to_char()`. `Bool::to_int()` / `to_uint64()` branchless.
 
 ### Double | Float,math | §3.3 | Double / Float methods
-`to_int()` saturates (NaN->0); `Double::from_bits(Int64)` / `to_bits()` `#verify`-safe.
+`to_int()` saturates (NaN->0); `Double::from_bits(Int64)` / `to_bits()` keep every bit.
 
 ### String | str | §4.2 | String (UTF-8, immutable)
 `length()` in bytes; `index_of(s)` -1 if absent; `to_int() -> Option[Int]`.
@@ -149,7 +143,7 @@ Explicit casts (`to_int64()`, `to_double()`); `to_string(radix=16)`; `Int::unsaf
 `StringBuilder()`, `StringBuilder::with_capacity(n)`.
 
 ### Array | vec,list | §4.2 | Array[T]
-`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`, `remove(i) -> T`, `insert(i, v)`, `index_of(v) -> Option[Int]`. No `map`, `filter`: write a `for` loop. `sort()` (`Int`/`Int64`/`String`; int introsort, worst `O(n log n)`) not `#verify`-able.
+`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`, `remove(i) -> T`, `insert(i, v)`, `index_of(v) -> Option[Int]`. No `map`, `filter`: write a `for` loop. `sort()` (`Int`/`Int64`/`String`; int introsort, worst `O(n log n)`).
 
 ### FixedArray | fixed_array | §3.3 | FixedArray[T]
 `FixedArray::make(n, v)`, `FixedArray::makei(n, f)`, `FixedArray::from_array(a)`.
@@ -269,7 +263,7 @@ Bad ranges panic; `_bytes` takes ImmBytes.
 ### E_UNSUPPORTED_TARGET | - | §4.2 | Feature only supported on native targets
 ### E_DOCS_NOT_FOUND | - | §5.11 | No doc hit; try `pionc docs search <word>`
 ### E_WASM_IMPORT_CONFLICT | - | §4.4 | Conflicting `#wasm_import` for symbol
-### E_EXTRACT_UNSUPPORTED | - | §3.5 | Not Lean-extractable (closures, interp, `as`, unmodelled builtins)
+### E_EXTRACT_UNSUPPORTED | - | §3.5 | No translation to Lean (a trait implemented twice for one type)
 
 ## cli — `pionc` commands
 

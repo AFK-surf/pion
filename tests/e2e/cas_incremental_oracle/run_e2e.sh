@@ -4,7 +4,7 @@
 #          with an empty CAS, round after round (ok + diagnostics byte-identical);
 #   build  a warm CAS vs an empty CAS, round after round (native image, wasm32
 #          module, run output and exit code, every cold CAS entry byte-identical).
-# Eight edit classes: body, sig, decl, effect, generic, verify, data, trivia.
+# Eight edit classes: body, sig, decl, effect, generic, attr, data, trivia.
 # PION_ORACLE_SEED (default 20261218) replays another sequence; a failure prints
 # the seed, the round and the edits that led to it.
 # Usage: sh tests/e2e/cas_incremental_oracle/run_e2e.sh <pionc>

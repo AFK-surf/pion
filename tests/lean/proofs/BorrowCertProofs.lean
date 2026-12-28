@@ -34,7 +34,7 @@ Trusted boundary (external assumptions; not proved here):
    `watched_fields` / `watched_roots` list every field and root the borrow reads through.
 Nothing here is a statement about the whole compiler or the whole heap.
 -/
-import BorrowCertCore.Funs
+import Models.BorrowCertCore
 import PionProofs.Common
 open Aeneas Aeneas.Std Result Pion
 

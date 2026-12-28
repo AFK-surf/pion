@@ -353,7 +353,7 @@ test "p2_1: nested partial early-return inlining and Float::abs bit parity" {
   assert_eq(pir_t_float_abs_bits(-8388607), 2139095041)
 }
 
-///| P2-2A: `mut` params, `AMut`, packed `Option`/`Result`/`?`, `#verify`, `debug_assert`, `panic`.
+///| P2-2A: `mut` params, `AMut`, packed `Option`/`Result`/`?`, `debug_assert`, `panic`.
 fn pir_t_swap_i32(mut x : Int, mut y : Int) -> Unit {
   let tmp = x
   x = y
@@ -426,16 +426,13 @@ fn pir_t_res_chain(a : Int, b : Int, c : Int) -> Result[Int, PirDir] {
 }
 
 ///|
-#verify
-fn pir_t_verify_kernel(a : Int, b : Int, sh : Int) -> Int {
-  assert(b != 0, "nonzero divisor")
-  let q = a / b
-  let r = a % b
-  (q << sh) + r
+/// The lowered body of a function that is not generic.
+fn pir_t_lower(lg : LG, tc : TypeChecker, fi : FnInfo) -> LFnDef {
+  match pir_lower_fn(lg, tc, fi.decl, fi) { Some(f) => f; None => panic("not lowered: " + fi.decl.name) }
 }
 
 ///|
-test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
+test "p2_2: PIR mut params, and packed Option/Result/?" {
   // a=5, b=2 -> p=(15,5) -> c=12, opt=Some(12), flag=1 -> 15000+500+120+12+1 = 15633
   assert_eq(pir_t_mut_struct_ops(2, 5), 15633)
   assert_true(pir_t_opt_chain(20, 4, 3) == Some(15), "opt chain Some")
@@ -448,9 +445,8 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
   assert_true(pir_t_res_chain(-1, 2, 2) == Err(South), "res chain Err(South)")
   assert_eq(pir_t_res_chain(12, 3, 2).unwrap_or(-9), 6)
   assert_eq(pir_t_res_chain(12, 0, 2).unwrap_or(-9), -9)
-  assert_eq(pir_t_verify_kernel(17, 5, 2), 14)
 
-  // Verify PIR actually compiles `mut` params, packed Option/Result/?, `#verify`, `debug_assert`, and `panic`.
+  // Verify PIR actually compiles `mut` params, packed Option/Result/?, `debug_assert`, and `panic`.
   let src =
     #|#derive(Eq)
     #|enum Tag { A; B; C }
@@ -475,17 +471,14 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
     #|  let o : Option[Int] = if a < 0 { None } else { Some(a / b) }
     #|  match o { Some(v) => Ok(v); None => Err(B) }
     #|}
-    #|#verify
     #|pub fn v_div(a : Int, b : Int) -> Int {
     #|  debug_assert(b != 0, "div0")
     #|  if b == 0 { panic("zero") }
     #|  a / b
     #|}
-    #|#verify
     #|pub fn mut_even(n : Int) -> Bool {
     #|  if n == 0 { true } else { mut_odd(n - 1) }
     #|}
-    #|#verify
     #|pub fn mut_odd(n : Int) -> Bool {
     #|  if n == 0 { false } else { mut_even(n - 1) }
     #|}
@@ -505,7 +498,6 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
   assert_eq(hits_dev, 7)
   assert_eq(falls_dev, 0)
   assert_true(res_rel.ssa.contains("$pion_panic("), "v_div must emit pion_panic via PIR")
-  assert_true(res_rel.ssa.contains("division by zero"), "v_div must emit #verify arith check via PIR")
   assert_true(!res_rel.ssa.contains("$pion_debug_assert("), "release PIR must elide debug_assert")
   assert_true(res_dev.ssa.contains("$pion_debug_assert("), "dev PIR must emit debug_assert")
 
@@ -3146,50 +3138,6 @@ test "an else that the parts of its condition share is compiled once, unless it 
     assert_eq(lasts, [lasts[0], lasts[0], lasts[0], lasts[0]])
     assert_true(sizes[3] - sizes[2] <= (sizes[1] - sizes[0]) * 11 / 10, "\{sizes[0]} \{sizes[1]} \{sizes[2]} \{sizes[3]}")
   }
-  // In a `#verify` function too, a call that ends either part stays a tail call.
-  let vsrc =
-    #|#verify
-    #|pub fn vopt(n : Int, i : Int) -> Option[Int] {
-    #|  if (n + i) % 7 == 0 { None } else { Some((n % 1000 * 31 + i) % 11) }
-    #|}
-    #|#verify
-    #|pub fn vcount(n : Int, acc : Int) -> Int {
-    #|  if vopt(n, 1) is Some(a) && a > 1 && n > 0 {
-    #|    vcount(n - 1, acc + 1)
-    #|  } else {
-    #|    let mut t = acc
-    #|    for i in 0..3 { t = t + i }
-    #|    for i in 0..3 { t = t - i }
-    #|    if n <= 0 { t } else { vcount(n - 1, t + 1) }
-    #|  }
-    #|}
-    #|#verify
-    #|pub fn vguard(n : Int, acc : Int) -> Int {
-    #|  guard vopt(n, 3) is Some(a) && a > 1 && n > 0 else {
-    #|    let mut t = acc
-    #|    for i in 0..3 { t = t + i }
-    #|    if n <= 0 { return acc }
-    #|    return vguard(n - 1, t - 2)
-    #|  }
-    #|  let z = acc + a
-    #|  vguard(n - 1, z - a + 1)
-    #|}
-  let vcr = check_source_files_full("verify_else_once", ["verify_else_once.pion"], [vsrc])
-  assert_true(vcr.diagnostics.length() == 0, check_result_to_json(vcr.diagnostics))
-  let vssa = emit_qbe_package_with_tc_target(vcr.pkg, vcr.tc, true, "").ssa
-  // Only `vopt`'s own `Some(...)` remains; `vcount` and `vguard` do not wrap in `Option`.
-  assert_eq(p58_count_substr(vssa, ", 4294967296"), 1)
-  // Every self-call in `vcount` and `vguard` stays a direct tail call (`call` followed by `ret`).
-  let vlines = vssa.split("\n")
-  let mut tail_calls = 0
-  for i in 0..<vlines.length() {
-    let line = vlines[i]
-    if line.contains("call $pion_fn_vcount(") || line.contains("call $pion_fn_vguard(") {
-      assert_true(i + 1 < vlines.length() && vlines[i + 1].trim().starts_with("ret %"), line)
-      tail_calls = tail_calls + 1
-    }
-  }
-  assert_eq(tail_calls, 4)
   // And in a function that was inlined.
   let isrc =
     #|pub fn opt(n : Int, i : Int) -> Option[Int] {
@@ -4722,7 +4670,7 @@ test "pir_step2_lb_fresh_matrix_and_noescape_parity" {
 
   // 3. Direct unit assertions on `lb_fresh` suffix cursor parity (incl. pre-occupied
   //    `__t`, `__t_1`, `x`, `x_1`, and shared `used`/`next_k`/`next_t` across closure `sub`).
-  let lg = lg_new([])
+  let lg = pir_lg_new(cr.tc, false)
   let b = lb_new(lg, cr.tc, "test_fresh", [])
   assert_eq(lb_fresh(b, "__t"), "__t")
   assert_eq(lb_fresh(b, "__t_1"), "__t_1")
@@ -4759,16 +4707,11 @@ test "pir_step2_lb_fresh_matrix_and_noescape_parity" {
   let dummy_lfn = LFnDef::{
     key: "loop_scan_test",
     pkg: "step2_w1_pkg",
-    lean_name: "loop_scan_test",
-    type_params: [],
-    bounds: [],
-    eq_tparams: [],
     params: [],
     ret_ty: TUnit,
     body: LBlock::{ stmts: [], tail: None },
     var_tys: Map([]),
     var_spans: Map([]),
-    callees: [],
     has_debug_assert: false,
   }
   let pe = pir_new_emit(
@@ -4810,7 +4753,7 @@ test "pir_step2_w2_qbe_pools_lazy_inline_ctx_and_sd_rewrite" {
   assert_eq(qbe_lbl(g, "loop"), "@loop_0")
   // 2. `PirInlineCtx` stays uninitialized until `pir_alloc_fresh_prefix` is called,
   //    then seeds all root params + body names to prevent alpha-renaming collisions.
-  let lg = lg_new([])
+  let lg = pir_lg_new(cr.tc, false)
   let root_body = LBlock::{
     stmts: [LSLet("__inl0_x", TInt, LLit("int", "1", TInt))],
     tail: None,
@@ -4818,16 +4761,11 @@ test "pir_step2_w2_qbe_pools_lazy_inline_ctx_and_sd_rewrite" {
   let root_fn = LFnDef::{
     key: "caller",
     pkg: "step2_w2_pkg",
-    lean_name: "caller",
-    type_params: [],
-    bounds: [],
-    eq_tparams: [],
     params: [LParam::{ name: "__inl1_x", ty: TInt, is_mut: false }],
     ret_ty: TInt,
     body: root_body,
     var_tys: Map([]),
     var_spans: Map([]),
-    callees: [],
     has_debug_assert: false,
   }
   let ctx = pir_new_inline_ctx_for_fn(g, lg, root_fn, "caller")
@@ -6203,7 +6141,7 @@ test "ptr_read_float / ptr_write_float: exact Float signature, bare loads/stores
     ti = ti + 1
   }
 
-  // Fail-closed checks: arity, operand types, named arguments, `#verify`.
+  // Fail-closed checks: arity, operand types, named arguments.
   let bad = [
     ("fn f(p : Ptr) -> Float { ptr_read_float(p) }", "E_ARITY_MISMATCH"),
     ("fn f(p : Ptr) -> Float { ptr_read_float(p, 0L, 1L) }", "E_ARITY_MISMATCH"),
@@ -6218,7 +6156,6 @@ test "ptr_read_float / ptr_write_float: exact Float signature, bare loads/stores
     ("fn f(p : Ptr) -> Float { ptr_read_float(p, byte_off=0L) }", "E_TYPE_MISMATCH"),
     ("fn f(p : Ptr) -> Double { ptr_read_f32(p) }", "E_ARITY_MISMATCH"),
     ("fn f(p : Ptr) -> Unit { ptr_write_f64(p, 0L) }", "E_ARITY_MISMATCH"),
-    ("#verify\nfn f(b : Bytes) -> Int { ptr_read_float(bytes_data_ptr(b), 0L).to_bits() }", "type `Float` is not supported in `#verify`"),
   ]
   let mut bi = 0
   while bi < bad.length() {
@@ -7732,7 +7669,7 @@ fn pqt_has_box(s : String) -> Bool {
 test "E204: pooled emitters isolate nested sret slots and release generator references" {
   let cr = check_source_files_full("pool", ["pool.pion"], ["pub fn id(x : Int) -> Int { x }"])
   let g = qbe_new(cr.tc, false, false)
-  let lg = lg_new([])
+  let lg = pir_lg_new(cr.tc, false)
   let body = LBlock::{ stmts: [], tail: None }
   let clos = pir_collect_local_clos(g, lg, body, Map([]), [])
   let aggs = pir_collect_noescape_local_aggs(g, lg, body, Map([]), false)
@@ -7740,8 +7677,8 @@ test "E204: pooled emitters isolate nested sret slots and release generator refe
   assert_true(physical_equal(aggs, g.empty_str_bool), "share empty aggregate masks")
   let start = fn(name : String) -> PirEmit {
     let f = LFnDef::{
-      key: name, pkg: "pool", lean_name: name, type_params: [], bounds: [], eq_tparams: [],
-      params: [], ret_ty: TUnit, body: body, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+      key: name, pkg: "pool",
+      params: [], ret_ty: TUnit, body: body, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false,
     }
     pir_new_emit(g, lg, f, false, false, clos, aggs, Map([]), Map([]), Map([]), EMPTY_SPAN, [])
   }
@@ -7856,10 +7793,10 @@ test "pir callbacks invalidate mutable loop loads and block preloads respect lex
   let g = qbe_new(cr.tc, false, false)
   let empty = LBlock::{ stmts: [], tail: None }
   let f = LFnDef::{
-    key: "foo", pkg: "fields", lean_name: "foo", type_params: ["A"], bounds: [], eq_tparams: [],
-    params: [], ret_ty: TInt, body: empty, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+    key: "foo", pkg: "fields",
+    params: [], ret_ty: TInt, body: empty, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false,
   }
-  let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  let pe = pir_new_emit(g, pir_lg_new(g.tc, false), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
   let bt = TStruct("Body", [])
   let kt = TStruct("Key", [])
   let k = LVar("key", kt)
@@ -7914,90 +7851,6 @@ test "pir callbacks invalidate mutable loop loads and block preloads respect lex
     pir_preload_imm_scalar_flds(pe, "p", pt, [store, store, branch], 0, None, cleanup)
     assert_true(!pe.flat_field_vals.contains("p.second"), "shadowed root")
   }
-}
-
-///|
-test "pir_verify_boundary arithmetic and reverse calls" {
-  for row in [
-    ("Int", "Int", "x + y", true),
-    ("UInt", "UInt", "x >> 16U", true),
-    ("UInt", "UInt", "x >> SHIFT", true),
-    ("Int", "Int", "x / 10", true),
-    ("Int", "Int", "x / -2", true),
-    ("Double", "Double", "x / 2.0", true),
-    ("Int", "Int", "x / y", false),
-    ("Int", "Int", "x % y", false),
-    ("Int", "Int", "x << y", false),
-    ("Int", "Int", "x >> y", false),
-    ("UInt", "Int", "x >> y", false),
-    ("UInt", "UInt", "x >> 32U", false),
-    ("Byte", "Int", "x << 8", false),
-    ("Int", "Int", "x / 0", false),
-    ("Int", "Int", "x / -1", false),
-  ] {
-    let (ty, rhs, expr, safe) = row
-    let sig = "(x : " + ty + ", y : " + rhs + ") -> " + ty
-    let src = "let SHIFT : UInt = 16U\n" + (if ty == "Double" { "" } else { "#verify\n" }) +
-      "pub fn leaf" + sig + " { " + expr + " }\npub fn caller" + sig + " { leaf(x, y) }\n"
-    let cr = check_source_files_full("boundary", ["boundary.pion"], [src])
-    assert_true(cr.diagnostics.length() == 0, src + check_result_to_json(cr.diagnostics))
-    // The frontend forbids verified floating arithmetic. Exercise the backend
-    // independently by marking the checked declaration after type checking.
-    if ty == "Double" {
-      match cr.tc.fns.get("leaf") { Some(fi) => fi.decl.is_verify = true; None => panic() }
-    }
-    let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
-    let w = if ty == "Byte" { "l" } else if ty == "Double" { "d" } else { "w" }
-    let caller = j2_extract_fn(ssa, "function " + w + " $pion_fn_caller(")
-    assert_true(caller != "", src + ssa)
-    if safe {
-      assert_true(!caller.contains("call $"), src + caller)
-    } else {
-      assert_true(caller.contains("call $pion_fn_leaf("), src + caller)
-      assert_true(j2_extract_fn(ssa, "function " + w + " $pion_fn_leaf(").contains("call $pion_panic("), src + ssa)
-    }
-  }
-  let src =
-    #|pub fn plain(x : Int) -> Int { x + 1 }
-    #|pub fn reverse(x : Int) -> Int { plain(x) }
-  let cr = check_source_files_full("reverse", ["reverse.pion"], [src])
-  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  match cr.tc.fns.get("reverse") { Some(fi) => fi.decl.is_verify = true; None => panic() }
-  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
-  assert_true(j2_extract_fn(ssa, "function w $pion_fn_reverse(").contains("call $pion_fn_plain("), ssa)
-}
-
-///|
-test "pir_verify_boundary generic cache and read-only loop" {
-  let src =
-    #|#verify
-    #|fn quotient[T](_tag : T, x : Int, d : Int) -> Int { x / d }
-    #|#verify
-    #|pub fn first(x : Int, d : Int) -> Int { quotient(x, x, d) }
-    #|pub fn second(x : Int, d : Int) -> Int { quotient(x, x, d) }
-    #|#verify
-    #|pub fn count(xs : Array[Int]) -> Int {
-    #|  let mut n = 0
-    #|  while n < xs.length() { n = n + 1 }
-    #|  n
-    #|}
-  let cr = check_source_files_full("boundary", ["boundary.pion"], [src])
-  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  let g = qbe_new(cr.tc, true, false)
-  let lg = pir_get_lg(g)
-  let ctx = PirInlineCtx::{
-    g: g, lg: lg, caller_cost: 0, next_id: 0, budget_used: 0, stack: [], self_fn_key: "", used_init: false,
-    root_body: LBlock::{ stmts: [], tail: None }, root_params: [], root_extra: [], used_names: Map([]),
-  }
-  let key = "fn:boundary::quotient"
-  g.in_verify = true
-  assert_true(pir_get_inline_cand_in(ctx, key, [TInt], Map([])) is Some(_), "warm verified cache")
-  g.in_verify = false
-  assert_true(pir_get_inline_cand_in(ctx, key, [TInt], Map([])) is None, "verified candidate escaped")
-  assert_true(pir_fn_no_arr_mut_vis(g, lg, "fn:boundary::count", 1, "", [], [0, 256, 0], 1, TInt), "read-only loop")
-  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
-  assert_true(j2_extract_fn(ssa, "function w $pion_fn_first(").contains("call $pion_panic("), ssa)
-  assert_true(j2_extract_fn(ssa, "function w $pion_fn_second(").contains("call $pion_fn_quotient"), ssa)
 }
 
 ///|
@@ -9323,10 +9176,10 @@ test "pir deferred RC joins and retained flat snapshots" {
   for mode in ["two", "three", "match", "mutable", "literal", "none", "fresh", "local", "flat", "escape", "inline", "or", "arm_if"] {
     let g = qbe_new(cr.tc, false, false)
     let f = LFnDef::{
-      key: "pick", pkg: "join", lean_name: "pick", type_params: [], bounds: [], eq_tparams: [],
-      params: [], ret_ty: TInt, body: leaf(a), var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+      key: "pick", pkg: "join",
+      params: [], ret_ty: TInt, body: leaf(a), var_tys: Map([]), var_spans: Map([]), has_debug_assert: false,
     }
-    let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+    let pe = pir_new_emit(g, pir_lg_new(g.tc, false), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
     for n in ["flag", "a", "b", "cell", "o"] { pe.ssa_vals.set(n, "%" + n) }
     pir_push_rc_scope(pe)
     qbe_emit_lbl(g, "@start")
@@ -9498,10 +9351,10 @@ test "waveg LIte anchors and last-use stores before inline_rc" {
     "store", "push", "wrap", "store_live", "push_live", "store_anchor", "push_anchor", "self", "cycle"] {
     let g = qbe_new(cr.tc, false, false)
     let f = LFnDef::{
-      key: "pick", pkg: "waveg", lean_name: "pick", type_params: [], bounds: [], eq_tparams: [],
-      params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+      key: "pick", pkg: "waveg",
+      params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false,
     }
-    let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+    let pe = pir_new_emit(g, pir_lg_new(g.tc, false), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
     for n in ["flag", "a", "b", "box", "xs", "s"] { pe.ssa_vals.set(n, "%" + n) }
     pir_push_rc_scope(pe)
     qbe_emit_lbl(g, "@start")
@@ -10387,10 +10240,10 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
   ] {
     let g = qbe_new(cr.tc, false, false)
     let f = LFnDef::{
-      key: "mp", pkg: "move_plan_pr7", lean_name: "mp", type_params: [], bounds: [], eq_tparams: [],
-      params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+      key: "mp", pkg: "move_plan_pr7",
+      params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false,
     }
-    let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+    let pe = pir_new_emit(g, pir_lg_new(g.tc, false), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
     for n in ["s", "live", "arr", "farr", "vdarr", "vdfarr", "voarr", "tarr", "tfarr", "idx"] { pe.ssa_vals.set(n, "%" + n) }
     pe.mut_vars.set("x", true)
     pe.slot_tys.set("x", if mode == "assign_direct" || mode == "assign_self_neg" || mode == "pin_assign_neg" { TString } else { pair })
@@ -12393,7 +12246,7 @@ test "pir_inline_mut_params_ssa_wasm_and_negatives" {
   assert_true(pir_test_extract_fn_ssa(dev, "$pion_fn_call_multi_gen(").contains("$pion_fn_two_mut("), "dev must not inline mut fns")
   assert_true(pir_test_extract_fn_ssa(dev, "$pion_fn_call_structs_rc(").contains("$pion_fn_append_s("), "dev must not inline mut fns")
   assert_true(pir_test_extract_fn_ssa(dev, "$pion_fn_call_iret_probe(").contains("$pion_fn_iret_step("), "dev must not inline mut fns")
-  // Direct PIR duplicate mut_outs negative check (source-level is also rejected by E_VERIFY_ALIASING).
+  // Direct PIR duplicate mut_outs negative check (source-level is also rejected by E_MUT_ALIASING).
   let dup_src = "pub fn two_mut(mut a : Int, mut b : Int) -> Int {\n  let t = a\n  a = b\n  b = t\n  a + b\n}\n"
   let dup_cr = check_source_files_full("inmut_dup", ["main.pion"], [dup_src])
   assert_true(dup_cr.diagnostics.length() == 0, check_result_to_json(dup_cr.diagnostics))
@@ -12403,9 +12256,9 @@ test "pir_inline_mut_params_ssa_wasm_and_negatives" {
   let dup_call = LSCall("r", TInt, CItem(dup_key, [], []), [AMut(LVar("x", TInt)), AMut(LVar("x", TInt))], ["x", "x"], false, EMPTY_SPAN)
   let dup_blk = LBlock::{ stmts: [dup_call], tail: Some(LVar("r", TInt)) }
   let dup_lfn = LFnDef::{
-    key: "fn:inmut_dup::caller", pkg: "inmut_dup", lean_name: "caller", type_params: [], bounds: [], eq_tparams: [],
+    key: "fn:inmut_dup::caller", pkg: "inmut_dup",
     params: [LParam::{ name: "x", ty: TInt, is_mut: true }, LParam::{ name: "y", ty: TInt, is_mut: true }], ret_ty: TInt, body: dup_blk,
-    var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+    var_tys: Map([]), var_spans: Map([]), has_debug_assert: false,
   }
   let dup_mv : Map[String, Bool] = Map([])
   dup_mv.set("x", true)
@@ -12425,7 +12278,7 @@ test "pir_inline_mut_params_ssa_wasm_and_negatives" {
   assert_true(pir_test_extract_fn_ssa(xssa, "$pion_pkg_mapp_fn_use_xp(").contains("$pion_pkg_mlib_fn_xp_bump("), "xpkg mut fn must not inline")
   // Source-level duplicate mut arg & closure capturing a mut parameter are rejected by the checker.
   let dneg = check_source_files_full("inmut_dneg", ["main.pion"], [dup_src + "pub fn bad(n : Int) -> Int {\n  let mut x = n\n  two_mut(mut x, mut x)\n}\n"])
-  assert_true(dneg.diagnostics.length() > 0 && check_result_to_json(dneg.diagnostics).contains("E_VERIFY_ALIASING"), "duplicate mut arg must fail E_VERIFY_ALIASING")
+  assert_true(dneg.diagnostics.length() > 0 && check_result_to_json(dneg.diagnostics).contains("E_MUT_ALIASING"), "duplicate mut arg must fail E_MUT_ALIASING")
   let cneg = check_source_files_full("inmut_cap", ["main.pion"], ["pub fn bad(mut x : Int) -> Int {\n  let f = fn() -> Int { x }\n  f()\n}\n"])
   assert_true(cneg.diagnostics.length() > 0, "closure capturing mut param must fail typecheck")
   // Boxed closure-captured caller `mut` vars (direct, nested, let-bound, and inside an inlined helper)
@@ -12749,7 +12602,7 @@ test "W2-1b: concrete trait calls fold on native and wasm32" {
   let d = LDParam("T", "@builtin:Eq")
   let call = LSCall("r", TInt, CDictMethod(d, "cmp"), [], [], false, EMPTY_SPAN)
   let inner = LBlock::{ stmts: [call], tail: None }
-  assert_true(pir_block_scan_flag(g, lg, LBlock::{ stmts: [LSLoop(inner)], tail: None }, false), "W2-1b: residual method")
+  assert_true(pir_block_scan_flag(g, lg, LBlock::{ stmts: [LSLoop(inner)], tail: None }), "W2-1b: residual method")
   let key = "fn:bounded::eq_pair"
   let ctx = PirInlineCtx::{
     g: g, lg: lg, caller_cost: 0, next_id: 0, budget_used: 0, stack: [], self_fn_key: "", used_init: false,
@@ -18127,7 +17980,7 @@ test "l_ret_pair_at boundary cases and returning-dest sentinel" {
     for k in cr.tc.fns.keys() {
       if k == nm || k.ends_with("::" + nm) {
         match cr.tc.fns.get(k) {
-          Some(fi) => return lg_lower_fn(lg, cr.tc, "fn:" + k, nm, fi)
+          Some(fi) => return pir_t_lower(lg, cr.tc, fi)
           None => ()
         }
       }
@@ -18245,10 +18098,10 @@ test "returning-dest sentinel skipped inside inlined closure body" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let g = qbe_new(cr.tc, false, false)
   let f = LFnDef::{
-    key: "inl", pkg: "ret_pair_inl", lean_name: "inl", type_params: [], bounds: [], eq_tparams: [],
-    params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+    key: "inl", pkg: "ret_pair_inl",
+    params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false,
   }
-  let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  let pe = pir_new_emit(g, pir_lg_new(g.tc, false), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
   pe.noescape_local_aggs = Map([("!r", true)])
   pe.ssa_vals.set("c", "%c")
   g.inline_ret_lbl = "@inline_end"
@@ -18451,10 +18304,10 @@ test "as_cstr pins owning slot, survives unpin/restore, blocks moves, and tracks
   let w = LVar("w", wrap_ty)
   let g = qbe_new(cr.tc, false, false)
   let f = LFnDef::{
-    key: "ac", pkg: "as_cstr_pin", lean_name: "ac", type_params: [], bounds: [], eq_tparams: [],
-    params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+    key: "ac", pkg: "as_cstr_pin", params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None },
+    var_tys: Map([]), var_spans: Map([]), has_debug_assert: false,
   }
-  let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  let pe = pir_new_emit(g, pir_lg_new(cr.tc, false), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
   pe.ssa_vals.set("s", "%s")
   pe.ssa_vals.set("w", "%w")
   pe.mut_vars.set("x", true)

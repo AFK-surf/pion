@@ -355,8 +355,8 @@ test "lint: adversarial regressions (alternating alias, multiline import, fmt bl
   assert_eq(d_sl[0].code, "L_IMPLICIT_IMPORT")
   assert_eq(d_sl[0].edits.length(), 0)
 
-  // Preceding attribute `#verify\nimport ...` suppresses L_UNUSED_IMPORT delete edit.
-  let attr_src = "#verify\nimport \"dep_a\" as d\npub fn f() -> Int { 1 }\n"
+  // Preceding attribute `#no_io\nimport ...` suppresses L_UNUSED_IMPORT delete edit.
+  let attr_src = "#no_io\nimport \"dep_a\" as d\npub fn f() -> Int { 1 }\n"
   let d_attr = lint_source_files_with_imports("app", ["a.pion"], [attr_src], [dep_a], true)
   assert_eq(d_attr.length(), 1)
   assert_eq(d_attr[0].code, "L_UNUSED_IMPORT")
@@ -507,7 +507,7 @@ test "lint: L_UNUSED_LOCAL positives, capture-guard, exemptions, shorthands, and
 }
 
 ///|
-test "lint: L_UNUSED_MUT positives, #verify push, mut self, EMutArg, and closure capture" {
+test "lint: L_UNUSED_MUT positives, container push, mut self, EMutArg, and closure capture" {
   // Unused mut -> diagnostic + machine edit removing `"mut "`.
   let s1 = "pub fn f() -> Int {\n  let mut x = 10\n  x + 1\n}\n"
   let d1 = lt_lint_one(s1)
@@ -518,9 +518,8 @@ test "lint: L_UNUSED_MUT positives, #verify push, mut self, EMutArg, and closure
   assert_eq(s1_fixed, "pub fn f() -> Int {\n  let x = 10\n  x + 1\n}\n")
   assert_eq(lt_lint_one(s1_fixed).length(), 0)
 
-  // #verify container push does NOT require `let mut` -> L_UNUSED_MUT.
+  // A container push does NOT require `let mut` -> L_UNUSED_MUT.
   let sv =
-    "#verify\n" +
     "pub fn push_v() -> Int {\n" +
     "  let mut arr : Array[Int] = [1]\n" +
     "  arr.push(2)\n" +
@@ -670,7 +669,7 @@ test "lint: L_SELF_ASSIGN positives and exclusions" {
 }
 
 ///|
-test "lint: L_FILE_TOO_LONG 10000 vs 10001 boundary, CRLF, UTF-8, and [verify] raw count" {
+test "lint: L_FILE_TOO_LONG 10000 vs 10001 boundary, CRLF, and UTF-8" {
   // Build a 10000-line file (2 lines of fn + 9998 blank/comment lines).
   let sb = StringBuilder()
   sb.write_string("pub fn f() -> Int {\n")
@@ -689,7 +688,7 @@ test "lint: L_FILE_TOO_LONG 10000 vs 10001 boundary, CRLF, UTF-8, and [verify] r
   assert_eq(d_over[0].col, 1)
   assert_eq(d_over[0].edits.length(), 0)
 
-  // Exactly 10000 lines: clean even when `[verify] enabled = true` appends `#![verify]`.
+  // Exactly 10000 lines: clean.
   let sb2 = StringBuilder()
   sb2.write_string("pub fn f() -> Int {\n")
   i = 0
@@ -700,11 +699,10 @@ test "lint: L_FILE_TOO_LONG 10000 vs 10001 boundary, CRLF, UTF-8, and [verify] r
   sb2.write_string("  1\r\n}\r\n")
   let raw_10000 = sb2.to_string()
   assert_eq(lint_count_lines(raw_10000), 10000)
-  let ver_sources = manifest_apply_verify([raw_10000], true)
   let cr = check_source_files_with_imports_mapped(
     "vpkg",
     ["v.pion"],
-    ver_sources,
+    [raw_10000],
     [],
     [],
     [],
@@ -889,7 +887,6 @@ test "lint: dogfood self-check on compiler/src/core yields 0 L_* diagnostics on 
     "types_p2.pion",
     "types_p3.pion",
     "types_p4.pion",
-    "verify.pion",
     "wasm.pion",
     "wasm_compact.pion",
     "wasm_p2.pion",
@@ -2112,7 +2109,7 @@ test "lint wrap unsafe merges nested sites and parenthesizes brace heads" {
 }
 
 ///|
-test "lint wrap unsafe skips verify bodies by site and names the operation" {
+test "lint wrap unsafe names the operation at each site" {
   let path = "sites.pion"
   let src =
     #|unsafe fn raw(x : Int) -> Int { x }
@@ -2120,7 +2117,6 @@ test "lint wrap unsafe skips verify bodies by site and names the operation" {
     #|trait A { run(self : Self) -> Int }
     #|trait B { run(self : Self) -> Int }
     #|impl A for S {
-    #|  #verify
     #|  fn run(self : S) -> Int { raw(self.x) }
     #|}
     #|impl B for S {
@@ -2132,11 +2128,12 @@ test "lint wrap unsafe skips verify bodies by site and names the operation" {
     #|}
   let checked = check_source_files_with_imports_mapped("sites", [path], [src], [], [], [], false, false, collect_unsafe_sites=true)
   let (edits, sites) = lint_wrap_unsafe(checked.pkg, checked.tc, Map([(path, src)]))
-  lt_assert(sites == 2 && edits.length() == 2, sites.to_string() + check_result_to_json(edits) + check_result_to_json(checked.diagnostics))
-  assert_eq(edits[0].line, 10)
+  lt_assert(sites == 3 && edits.length() == 3, sites.to_string() + check_result_to_json(edits) + check_result_to_json(checked.diagnostics))
+  assert_eq(edits[0].line, 6)
+  assert_eq(edits[1].line, 9)
   // The checker's position of the operation, not the start of its edit.
-  assert_eq(edits[1].line, 14)
-  assert_eq(edits[1].edits[0].line, 13)
+  assert_eq(edits[2].line, 13)
+  assert_eq(edits[2].edits[0].line, 12)
   // Taken as wrapped, only what an unsafe block can guard stops being an error.
   let codes = fn(assume_wrapped : Bool) -> Array[String] {
     let cr = check_source_files_with_imports_mapped("sites", [path], [
@@ -2147,6 +2144,6 @@ test "lint wrap unsafe skips verify bodies by site and names the operation" {
     out.sort()
     out
   }
-  lt_assert(codes(false).join(",").contains("10 E_UNSAFE_REQUIRED"), codes(false).join(","))
-  lt_assert(codes(true).join(",") == "16 E_UNSAFE_REQUIRED,18 E_UNSAFE_FN_VALUE,7 E_UNSAFE_REQUIRED,7 E_VERIFY_UNSUPPORTED", codes(true).join(","))
+  lt_assert(codes(false).join(",").contains("9 E_UNSAFE_REQUIRED"), codes(false).join(","))
+  lt_assert(codes(true).join(",") == "15 E_UNSAFE_REQUIRED,17 E_UNSAFE_FN_VALUE", codes(true).join(","))
 }

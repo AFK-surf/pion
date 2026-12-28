@@ -5,7 +5,7 @@
 #    `--release`, `--target wasm32`, clean error diagnostics without wrapper leaks)
 # 2. `pionc run -` (stdin: bare expr, multi-line statements, full program with shebang)
 # 3. Line-1 Unix shebang (`#!/usr/bin/env -S ...`, `chmod +x` direct execution,
-#    1-based line alignment, `pionc fmt --check` preservation/idempotency, `#![verify]` non-conflict)
+#    1-based line alignment, `pionc fmt --check` preservation/idempotency, `#![forbid_unsafe]` non-conflict)
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -186,17 +186,17 @@ if "$PIONC" check --json "$TMP_DIR/bad_line.pion" > "$TMP_DIR/bl.json" 2>&1; the
 fi
 grep -q '"line":3' "$TMP_DIR/bl.json" || { echo "FAIL: expected line 3 with shebang on line 1: $(cat "$TMP_DIR/bl.json")" >&2; exit 1; }
 
-# `#![verify]` on line 1 is NOT skipped as a shebang
-cat > "$TMP_DIR/verify_attr.pion" <<'EOF'
-#![verify]
-fn bad_float(x : Float) -> Int {
-  0
+# `#![forbid_unsafe]` on line 1 is NOT skipped as a shebang
+cat > "$TMP_DIR/inner_attr.pion" <<'EOF'
+#![forbid_unsafe]
+fn bad() -> Int {
+  ptr_read_i32(ptr_null(), 0L)
 }
 EOF
-if "$PIONC" check --json "$TMP_DIR/verify_attr.pion" > "$TMP_DIR/va.json" 2>&1; then
-  echo "FAIL: #![verify] on line 1 was skipped as a shebang" >&2
+if "$PIONC" check --json "$TMP_DIR/inner_attr.pion" > "$TMP_DIR/va.json" 2>&1; then
+  echo "FAIL: #![forbid_unsafe] on line 1 was skipped as a shebang" >&2
   exit 1
 fi
-grep -q 'E_VERIFY_UNSUPPORTED' "$TMP_DIR/va.json" || { echo "FAIL: expected E_VERIFY_UNSUPPORTED: $(cat "$TMP_DIR/va.json")" >&2; exit 1; }
+grep -q 'E_UNSAFE_FORBIDDEN' "$TMP_DIR/va.json" || { echo "FAIL: expected E_UNSAFE_FORBIDDEN: $(cat "$TMP_DIR/va.json")" >&2; exit 1; }
 
 echo "PASS: aot_script_mode"

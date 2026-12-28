@@ -2,10 +2,6 @@
 // What a callback of a lock on a non-`Send` value may store, where, and what may leave it
 // (`RegionState` in weak.pion). Each program is checked on its own.
 
-/// Turns on the ownership rules of `#verify` in the rest of the program: they are stricter
-/// about what a call returns, and must not decide what a lock accepts.
-let VERIFY_MUT : String = "#verify\nfn vf(mut xs : Array[Int]) -> Unit { xs.push(1) }\n"
-
 ///|
 test "lock regions: programs that keep guarded values inside and foreign ones outside" {
   let allowed = [
@@ -157,10 +153,8 @@ test "lock regions: programs that keep guarded values inside and foreign ones ou
     ,
   ]
   for src in allowed {
-    for head in ["", VERIFY_MUT] {
-      let (ok, json, _) = check_one(head + src)
-      assert(ok, head + src + "\n" + json)
-    }
+    let (ok, json, _) = check_one(src)
+    assert(ok, src + "\n" + json)
   }
 }
 
@@ -348,7 +342,6 @@ test "lock regions: E_NOT_SEND for values that cross the lock in either directio
   for src in rejected {
     let (ok, json, ds) = check_one(src)
     assert(!ok, src)
-    assert(!check_one(VERIFY_MUT + src).0, VERIFY_MUT + src)
     for d in ds { assert(d.code == "E_NOT_SEND" && d.fixit.length() > 0, src + "\n" + json) }
   }
 }
@@ -373,35 +366,6 @@ test "lock regions: a value moved into the guarded one is gone, and moves once" 
   ] {
     let (ok, json, _) = check_one("pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { let b = [1]; " + body + " }")
     assert(!ok, body + "\n" + json)
-  }
-}
-
-///|
-test "lock regions: what a call returns still proves nothing to a `mut` argument of #verify" {
-  let head =
-    #|#verify
-    #|fn two(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b.length()) }
-    #|let SHARED : Array[Int] = [1]
-    #|fn make() -> Array[Int] { SHARED }
-    #|struct H { mut a : Array[Int] }
-    #|
-  for case in [
-    ("let mut xs = [1]; two(mut xs, make())", true),
-    ("let mut xs = [1]; for i in 0..<2 { xs.push(i) }; two(mut xs, make())", true),
-    ("let mut xs = make(); two(mut xs, make())", false),
-    ("let mut xs = [1]; xs = make(); two(mut xs, make())", false),
-    ("let mut xs = if c { [2] } else { make() }; two(mut xs, make())", false),
-    ("let mut xs = match c { true => make(); false => [2] }; two(mut xs, make())", false),
-    ("let (n, b) = (1, make()); let mut xs = move b; two(mut xs, make())", false),
-    ("let ys = make(); let mut xs = move ys; two(mut xs, make())", false),
-    ("let mut h = H::{ a: [1] }; h.a = make(); two(mut h.a, make())", false),
-    ("let mut h = H::{ a: { let t = make(); t } }; two(mut h.a, make())", false),
-    ("let hs = [[1]]; hs.push(make()); let mut h = move hs; two(mut h[0], make())", false),
-    ("let mut h = H::{ a: [1] }; for i in 0..<2 { two(mut h.a, make()) }", false),
-  ] {
-    let (body, want) = case
-    let (ok, json, _) = check_one(head + "pub fn f(c : Bool) -> Unit { " + body + " }")
-    assert(ok == want, body + "\n" + json)
   }
 }
 
@@ -639,24 +603,6 @@ test "lock regions: a function value is no callback for a non-Send payload, and 
     let (ok, json, ds) = check_one(src)
     assert(ok == want, src + "\n" + json)
     for d in ds { assert(d.code == "E_NOT_SEND" && d.fixit.length() > 0, src + "\n" + json) }
-  }
-}
-
-///|
-test "mutex: what `replace` and `replace_with` take out may alias inside, so #verify rejects two parts of it" {
-  let head =
-    #|#verify
-    #|fn step(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b.length()) }
-    #|struct S { mut x : Array[Int], mut y : Array[Int] }
-    #|fn aliased() -> S { let q = [1]; S::{ x: q, y: q } }
-    #|fn one(mut s : S) -> Unit { s.x = [] }
-    #|
-  let body = "pub fn f() -> Unit { let m : Mutex[S] = Mutex::new(aliased()); let mut s = "
-  for take in ["m.replace(S::{ x: [], y: [] })", "m.replace_with(fn(o) { (S::{ x: [], y: [] }, o) })"] {
-    let (ok, json, _) = check_one(head + body + take + "; step(mut s.x, s.y) }")
-    assert(!ok, take + "\n" + json)
-    let (ok1, json1, _) = check_one(head + body + take + "; one(mut s) }")
-    assert(ok1, take + "\n" + json1)
   }
 }
 

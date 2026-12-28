@@ -31,7 +31,7 @@ examples/pion_station examples/pion_station/packages/router examples/pion_statio
 examples/sqlite_indexer examples/text_stats site tools/qbe_tv_cli benchmarks/cli_rosetta/pion_noargs
 benchmarks/derive_json/pion benchmarks/related_post_gen/bitset_con tests/lean/algos
 tests/e2e/p_pub_use/app_lib tests/e2e/p_pub_use/app tests/e2e/p_pub_use/facade tests/e2e/p_weak_ref/app
-tests/e2e/p_trait_method_defaults/ws/app tests/e2e/p35a_verify_mut/app
+tests/e2e/p_trait_method_defaults/ws/app tests/e2e/p35a_mut_params/app
 tests/e2e/p_static_trait_methods/ws/app tests/e2e/p115_cross_pkg_struct_lit_probe/app""".split()
 
 DECL = re.compile(r'^(?P<pub>pub )?(?:val )?(?:unsafe )?(?P<kind>struct|enum|trait|let|fn|extern "C" fn|unsafe extern "C" fn) (?P<name>[A-Za-z_][\w]*(?:::[\w]+)?)', re.M)
@@ -134,8 +134,6 @@ def consumer_variants(alias, ddir):
                     T["labeltypo"] = f"let _ = {q}({labels[0]}z=1)"
                 for k, b in T.items():
                     yield f"fn/{v}/{k}", q, wrap(b)
-                yield f"fn/{v}/verify", q, head + f"\n#verify\npub fn zz_probe(a : Int) -> Int {{\n  let _ = {q}({', '.join(['a'] * n)})\n  a\n}}\n"
-                yield f"fn/{v}/verifydflt", q, head + f"\n#verify\npub fn zz_probe(a : Int) -> Int {{\n  let _ = {q}({pos.replace('1', 'a')})\n  a\n}}\n"
                 yield f"fn/{v}/noiodflt", q, head + f"\n#no_io\npub fn zz_probe(a : Int) -> Int {{\n  let _ = {q}({pos.replace('1', 'a')})\n  a\n}}\n"
                 yield f"fn/{v}/noio", q, head + f"\n#no_io\npub fn zz_probe(a : Int) -> Int {{\n  let _ = {q}({', '.join(['a'] * n)})\n  a\n}}\n"
                 yield f"fn/{v}/dup", q, head + f"\npub fn {name.replace('::', '_')}() -> Int {{ {q}(1, 2, 3, 4, 5, 6, 7, 8, 9) }}\npub fn {name.replace('::', '_')}() -> Int {{ 1 }}\n"
@@ -208,7 +206,6 @@ def consumer_variants(alias, ddir):
                 yield f"{kind}/{v}/use", q, head + f"\npub use {q}\n"
                 yield f"{kind}/{v}/extern", q, head + f'\nextern "C" fn zz_c(x : {X}) -> {X} = "zz_c"\n'
                 yield f"{kind}/{v}/let", q, head + f"\npub let ZZ : {X} = 1\n"
-                yield f"{kind}/{v}/verify", q, head + f"\n#verify\npub fn zz_probe(x : {X}, y : {X}) -> Bool {{\n  let z = x\n  x == y\n}}\n"
                 yield f"{kind}/{v}/inherent", q, head + f"\npub fn {q}::zz(self : {X}) -> Int {{ 1 }}\nstruct {name} {{ a : Int }}\nstruct {name} {{ a : Int }}\n"
                 yield f"{kind}/{v}/into", q, head + f"\n#into\npub fn zz_into(v : {X}) -> Int {{ 1 }}\n\nfn zz_i(a~ : {X}) -> Int {{ 1 }}\npub fn zz_j() -> Int {{ zz_i(a=1) }}\n"
             elif kind == "trait":

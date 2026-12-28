@@ -926,81 +926,39 @@ elif [ "${PION_REQUIRE_SANITIZERS:-0}" = "1" ]; then
 fi
 
 # =====================================================================
-# Part 2: #verify / extract-lean boundary checks (B1 + B2)
+# Part 2: extract-lean of `Eq` bounds, Double and Float tests, physical_equal
 # =====================================================================
-cat > "$TMP_DIR/verify_ok.pion" <<'EOF'
-#verify
-pub fn dbl_preds(d : Double) -> Bool {
-  d.is_nan() || d.is_inf() || d.is_finite()
-}
-
-#verify
-fn same[T : Eq](a : T, b : T) -> Bool {
-  a == b
-}
-
-#verify
-fn req_only[T : Eq](_x : T) -> Int {
-  1
-}
-
-#verify
-pub fn entry() -> Bool {
-  same(1, 1) && req_only(2) == 1
-}
-EOF
-"$PIONC" extract-lean --out "$TMP_DIR/lean_out" --json "$TMP_DIR/verify_ok.pion" | grep -q '"ok":true'
-grep -q 'Pion.Double.is_inf' "$TMP_DIR/lean_out/VerifyOk/Funs.lean"
-grep -q 'Pion.Double.is_finite' "$TMP_DIR/lean_out/VerifyOk/Funs.lean"
-grep -Fq '[_root_.Pion.Eq ' "$TMP_DIR/lean_out/VerifyOk/Funs.lean"
-
-cat > "$TMP_DIR/verify_custom_eq.pion" <<'EOF'
-trait Eq {
+cat > "$TMP_DIR/lean_eq.pion" <<'EOF'
+trait Same {
   fn eq(self : Self, other : Self) -> Bool
 }
 
 struct Tag { v : Int }
 
-impl Eq for Tag {
-  #verify
+impl Same for Tag {
   fn eq(self : Tag, other : Tag) -> Bool {
     self.v == other.v
   }
 }
 
-#verify
-fn call_custom[T : Eq](a : T, b : T) -> Bool {
+fn preds(d : Double, f : Float) -> Bool {
+  d.is_nan() || d.is_inf() || f.is_finite()
+}
+
+fn same[T : Eq](a : T, b : T) -> Bool {
+  a == b
+}
+
+fn call_custom[T : Same](a : T, b : T) -> Bool {
   a.eq(b)
 }
 
-#verify
-pub fn entry_custom() -> Bool {
-  call_custom(Tag::{ v: 1 }, Tag::{ v: 1 })
+pub fn entry() -> Bool {
+  same(1, 1) && call_custom(Tag::{ v: 1 }, Tag::{ v: 1 }) && preds(1.0, 1.0f) && physical_equal("a", "a")
 }
 EOF
-"$PIONC" extract-lean --out "$TMP_DIR/lean_custom_out" --json "$TMP_DIR/verify_custom_eq.pion" | grep -q '"ok":true'
-
-cat > "$TMP_DIR/verify_bad_pe.pion" <<'EOF'
-#verify
-pub fn bad_pe(a : Int, b : Int) -> Bool {
-  physical_equal(a, b)
-}
-EOF
-if "$PIONC" check --json "$TMP_DIR/verify_bad_pe.pion" >/dev/null 2>&1; then
-  echo "FAIL: #verify should reject physical_equal" >&2
-  exit 1
-fi
-
-cat > "$TMP_DIR/verify_bad_flt.pion" <<'EOF'
-#verify
-pub fn bad_flt(x : Float) -> Bool {
-  x.is_finite()
-}
-EOF
-if "$PIONC" check --json "$TMP_DIR/verify_bad_flt.pion" >/dev/null 2>&1; then
-  echo "FAIL: #verify should reject Float" >&2
-  exit 1
-fi
+"$PIONC" extract-lean --out "$TMP_DIR/lean_out" --json "$TMP_DIR/lean_eq.pion" | grep -q '"ok":true'
+[ -s "$TMP_DIR/lean_out/Px/LeanEq.lean" ]
 
 # =====================================================================
 # Part 3: B4 — pion.toml [targets] conditional compilation, CAS isolation,

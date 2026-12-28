@@ -2820,6 +2820,217 @@ fn prefer_src_join(
   }
 }
 
+///| `next_step` where neither block has an effect left: how the terminators of
+///| `sc` and `tc` go together.
+fn next_jump(
+  mut vg : ValGraph,
+  mut ts : TgtState,
+  src : Func,
+  si : FnInfo,
+  svid : Array[Int],
+  facts : Array[Fact],
+  tgt : Func,
+  ti : FnInfo,
+  fs : Array[Fact],
+  schain : Array[Int],
+  tchain : Array[Int],
+  sc : Int,
+  tc : Int,
+) -> Result[(Int, Int), TvFail] {
+  let mut act = 0
+  let mut nxt = -1
+  let sv = src_view(mut vg, src, svid, fs, sc)
+  let tv = tgt_view(mut vg, mut ts, tgt, ti, fs, tc)
+  let sj = view_jmp(sv)
+  let tj = view_jmp(tv)
+  if sj >= 0 && tj >= 0 {
+    // Run on through empty blocks, and into blocks only this edge
+    // reaches — on both sides at once when both can, so that they stay
+    // in step; a source block reached by one edge may have been merged
+    // into its predecessor by `simplcfg`. Otherwise the two targets
+    // form a new pair (a target block left with one predecessor after
+    // GVN dropped a dead edge is still the source join block).
+    let s_ok = sj > 0 && !contains_int(schain, sj) && !blk_has_phi_leaf(vg, src, svid, sj)
+    let t_ok = tj > 0 && !contains_int(tchain, tj)
+    let s_triv = s_ok && is_pure_jmp(src, sj)
+    let t_triv = t_ok && is_trivial(tgt, tj)
+    let s_one = s_ok && si.npred[sj] == 1
+    let t_one = t_ok && ti.npred[tj] == 1
+    // A source block whose branch the facts of this edge decide (the
+    // block jump threading bypassed).
+    let s_fold = s_ok && !s_triv && is_pure_branch(src, sj) && !phis_kept(src, ti, sj) && {
+      let cf = chain_enter(mut vg, src, svid, facts, fs, sc, sj, true)
+      view_jmp(src_view(mut vg, src, svid, cf, sj)) > 0
+    }
+    if (s_triv && t_triv) || (s_one && t_one) {
+      act = 6
+    } else if s_triv || s_fold {
+      act = 3
+      nxt = sj
+    } else if t_triv {
+      act = 4
+      nxt = tj
+    } else if s_one {
+      act = 3
+      nxt = sj
+    } else {
+      let i = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, sj, tj, -1, false)
+      ts.cur_fin = EndJmp(i)
+      act = 5
+    }
+  } else if sj >= 0 {
+    if sj > 0 && !contains_int(schain, sj) && !blk_has_phi_leaf(vg, src, svid, sj) {
+      act = 3
+      nxt = sj
+    } else {
+      match tv {
+        // The target branches where the source does not: both target
+        // paths must follow the one source path.
+        VJnz(ct, t1, t2) => {
+          let i1 = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, sj, t1, ct, false)
+          let i2 = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, sj, t2, ct, true)
+          ts.cur_fin = EndTgtBranch(i1, i2)
+          act = 5
+        }
+        _ => return Err(TermMismatch(sc, tc))
+      }
+    }
+  } else if tj >= 0 {
+    if tj > 0 && !contains_int(tchain, tj) && ti.npred[tj] == 1 {
+      act = 4
+      nxt = tj
+    } else {
+      match sv {
+        // The source branches where the target does not (a branch the
+        // target folded, or two empty arms): the one target path must
+        // follow both source paths.
+        VJnz(_, s1, s2) => {
+          let r = src_join_ok(vg, src, svid, sc, schain)
+          if tj > 0 && !contains_int(tchain, tj) && is_pure_branch(tgt, tj) {
+            // The target merged the block holding the branch.
+            act = 4
+            nxt = tj
+          } else if r > 0 {
+            // Both arms meet again with no effect (`ifconvert` turned
+            // the diamond into a select).
+            act = 7
+            nxt = r
+          } else {
+            let i1 = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, s1, tj, -1, false)
+            let i2 = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, s2, tj, -1, false)
+            ts.cur_fin = EndSrcBranch(i1, i2)
+            act = 5
+          }
+        }
+        _ =>
+        if tj > 0 && !contains_int(tchain, tj) {
+          act = 4
+          nxt = tj
+        } else {
+          return Err(TermMismatch(sc, tc))
+        }
+      }
+    }
+  } else {
+    let r = src_join_ok(vg, src, svid, sc, schain)
+    let t_branch = match tv {
+      VJnz(_, _, _) => true
+      _ => false
+    }
+    if r > 0 && (!t_branch || prefer_src_join(mut vg, src, svid, facts, tgt, fs, sv, tv, r, tc)) {
+      act = 7
+      nxt = r
+    } else {
+      match term_compare(mut vg, mut ts, src, svid, facts, fs, sv, tv, sc, tc) {
+        Some(e) => return Err(e)
+        None => act = 5
+      }
+    }
+  }
+  Ok((act, nxt))
+}
+
+///| What `walk_one` does next at instruction `sx` of source block `sc` and `tx`
+///| of target block `tc`, each at an effect or at the end of its block, and
+///| the block it goes to: 1 advance both, 2 skip a dead source effect,
+///| 3 absorb the source jump target, 4 absorb the target jump target,
+///| 5 done, 6 absorb both jump targets, 7 absorb the join of a source
+///| `jnz` whose arms are empty (`src_join`).
+fn next_step(
+  mut vg : ValGraph,
+  mut ts : TgtState,
+  src : Func,
+  si : FnInfo,
+  svid : Array[Int],
+  slive : Array[Bool],
+  facts : Array[Fact],
+  tgt : Func,
+  ti : FnInfo,
+  fs : Array[Fact],
+  schain : Array[Int],
+  tchain : Array[Int],
+  sc : Int,
+  sx : Int,
+  tc : Int,
+  tx : Int,
+) -> Result[(Int, Int), TvFail] {
+  let s_has = sx < src.blocks[sc].insts.length()
+  let t_has = tx < tgt.blocks[tc].insts.length()
+  let mut act = 0
+  let mut nxt = -1
+  if s_has {
+    let s_elide = src_effect_elidable(slive, src.blocks[sc].insts[sx])
+    if t_has {
+      // A dead load followed (before any store / call / alloc) by a live
+      // load of the same address and width: GVN kept one load, which
+      // stands for the live one.
+      let shadow = s_elide && is_load(tgt.blocks[tc].insts[tx]) &&
+      dead_load_shadowed(mut vg, src, svid, slive, fs, sc, sx)
+      let r = if shadow {
+        1
+      } else {
+        match_effect(mut vg, mut ts, tgt, ti, svid, fs, src.blocks[sc].insts[sx], tgt.blocks[tc].insts[tx])
+      }
+      if r == 0 {
+        act = 1
+      } else if r == 1 && s_elide {
+        act = 2
+      } else if r == 2 {
+        return Err(EffectConflict(tc))
+      } else {
+        return Err(EffectMismatch(sc, tc))
+      }
+    } else if s_elide {
+      act = 2
+    } else {
+      let tj = view_jmp(tgt_view(mut vg, mut ts, tgt, ti, fs, tc))
+      if tj > 0 && !contains_int(tchain, tj) {
+        act = 4
+        nxt = tj
+      } else {
+        return Err(EffectMismatch(sc, tc))
+      }
+    }
+  } else if t_has {
+    let sj = view_jmp(src_view(mut vg, src, svid, fs, sc))
+    if sj > 0 && !contains_int(schain, sj) && !blk_has_phi_leaf(vg, src, svid, sj) {
+      act = 3
+      nxt = sj
+    } else {
+      let r = src_join_ok(vg, src, svid, sc, schain)
+      if sj < 0 && r > 0 {
+        act = 7
+        nxt = r
+      } else {
+        return Err(EffectMismatch(sc, tc))
+      }
+    }
+  } else {
+    return next_jump(mut vg, mut ts, src, si, svid, facts, tgt, ti, fs, schain, tchain, sc, tc)
+  }
+  Ok((act, nxt))
+}
+
 ///| Run the matched pair (sb, tb) in lock step until both reach terminators
 ///| that end it (return, `hlt`, or branches to queued pairs).
 fn walk_one(
@@ -2864,169 +3075,10 @@ fn walk_one(
     while tx < tlen && !tgt_inst_is_effect(mut vg, mut ts, tgt, ti, tgt.blocks[tc].insts[tx]) {
       tx = tx + 1
     }
-    let s_has = sx < slen
-    let t_has = tx < tlen
     let fs = ts.cur_cf.copy()
-    // What to do next: 1 advance both, 2 skip a dead source effect,
-    // 3 absorb the source jump target, 4 absorb the target jump target,
-    // 5 done, 6 absorb both jump targets, 7 absorb the join of a source
-    // `jnz` whose arms are empty (`src_join`).
-    let mut act = 0
-    let mut nxt = -1
-    if s_has {
-      let s_elide = src_effect_elidable(slive, src.blocks[sc].insts[sx])
-      if t_has {
-        // A dead load followed (before any store / call / alloc) by a live
-        // load of the same address and width: GVN kept one load, which
-        // stands for the live one.
-        let shadow = s_elide && is_load(tgt.blocks[tc].insts[tx]) &&
-        dead_load_shadowed(mut vg, src, svid, slive, fs, sc, sx)
-        let r = if shadow {
-          1
-        } else {
-          match_effect(mut vg, mut ts, tgt, ti, svid, fs, src.blocks[sc].insts[sx], tgt.blocks[tc].insts[tx])
-        }
-        if r == 0 {
-          act = 1
-        } else if r == 1 && s_elide {
-          act = 2
-        } else if r == 2 {
-          return Some(EffectConflict(tc))
-        } else {
-          return Some(EffectMismatch(sc, tc))
-        }
-      } else if s_elide {
-        act = 2
-      } else {
-        let tj = view_jmp(tgt_view(mut vg, mut ts, tgt, ti, fs, tc))
-        if tj > 0 && !contains_int(tchain, tj) {
-          act = 4
-          nxt = tj
-        } else {
-          return Some(EffectMismatch(sc, tc))
-        }
-      }
-    } else if t_has {
-      let sj = view_jmp(src_view(mut vg, src, svid, fs, sc))
-      if sj > 0 && !contains_int(schain, sj) && !blk_has_phi_leaf(vg, src, svid, sj) {
-        act = 3
-        nxt = sj
-      } else {
-        let r = src_join_ok(vg, src, svid, sc, schain)
-        if sj < 0 && r > 0 {
-          act = 7
-          nxt = r
-        } else {
-          return Some(EffectMismatch(sc, tc))
-        }
-      }
-    } else {
-      let sv = src_view(mut vg, src, svid, fs, sc)
-      let tv = tgt_view(mut vg, mut ts, tgt, ti, fs, tc)
-      let sj = view_jmp(sv)
-      let tj = view_jmp(tv)
-      if sj >= 0 && tj >= 0 {
-        // Run on through empty blocks, and into blocks only this edge
-        // reaches — on both sides at once when both can, so that they stay
-        // in step; a source block reached by one edge may have been merged
-        // into its predecessor by `simplcfg`. Otherwise the two targets
-        // form a new pair (a target block left with one predecessor after
-        // GVN dropped a dead edge is still the source join block).
-        let s_ok = sj > 0 && !contains_int(schain, sj) && !blk_has_phi_leaf(vg, src, svid, sj)
-        let t_ok = tj > 0 && !contains_int(tchain, tj)
-        let s_triv = s_ok && is_pure_jmp(src, sj)
-        let t_triv = t_ok && is_trivial(tgt, tj)
-        let s_one = s_ok && si.npred[sj] == 1
-        let t_one = t_ok && ti.npred[tj] == 1
-        // A source block whose branch the facts of this edge decide (the
-        // block jump threading bypassed).
-        let s_fold = s_ok && !s_triv && is_pure_branch(src, sj) && !phis_kept(src, ti, sj) &&
-        view_jmp(src_view(mut vg, src, svid, chain_enter(mut vg, src, svid, facts, fs, sc, sj, true), sj)) > 0
-        if (s_triv && t_triv) || (s_one && t_one) {
-          act = 6
-        } else if s_triv || s_fold {
-          act = 3
-          nxt = sj
-        } else if t_triv {
-          act = 4
-          nxt = tj
-        } else if s_one {
-          act = 3
-          nxt = sj
-        } else {
-          let i = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, sj, tj, -1, false)
-          ts.cur_fin = EndJmp(i)
-          act = 5
-        }
-      } else if sj >= 0 {
-        if sj > 0 && !contains_int(schain, sj) && !blk_has_phi_leaf(vg, src, svid, sj) {
-          act = 3
-          nxt = sj
-        } else {
-          match tv {
-            // The target branches where the source does not: both target
-            // paths must follow the one source path.
-            VJnz(ct, t1, t2) => {
-              let i1 = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, sj, t1, ct, false)
-              let i2 = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, sj, t2, ct, true)
-              ts.cur_fin = EndTgtBranch(i1, i2)
-              act = 5
-            }
-            _ => return Some(TermMismatch(sc, tc))
-          }
-        }
-      } else if tj >= 0 {
-        if tj > 0 && !contains_int(tchain, tj) && ti.npred[tj] == 1 {
-          act = 4
-          nxt = tj
-        } else {
-          match sv {
-            // The source branches where the target does not (a branch the
-            // target folded, or two empty arms): the one target path must
-            // follow both source paths.
-            VJnz(_, s1, s2) => {
-              let r = src_join_ok(vg, src, svid, sc, schain)
-              if tj > 0 && !contains_int(tchain, tj) && is_pure_branch(tgt, tj) {
-                // The target merged the block holding the branch.
-                act = 4
-                nxt = tj
-              } else if r > 0 {
-                // Both arms meet again with no effect (`ifconvert` turned
-                // the diamond into a select).
-                act = 7
-                nxt = r
-              } else {
-              let i1 = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, s1, tj, -1, false)
-              let i2 = enqueue(mut vg, mut ts, src, svid, facts, sc, tc, s2, tj, -1, false)
-              ts.cur_fin = EndSrcBranch(i1, i2)
-              act = 5
-              }
-            }
-            _ =>
-            if tj > 0 && !contains_int(tchain, tj) {
-              act = 4
-              nxt = tj
-            } else {
-              return Some(TermMismatch(sc, tc))
-            }
-          }
-        }
-      } else {
-        let r = src_join_ok(vg, src, svid, sc, schain)
-        let t_branch = match tv {
-          VJnz(_, _, _) => true
-          _ => false
-        }
-        if r > 0 && (!t_branch || prefer_src_join(mut vg, src, svid, facts, tgt, fs, sv, tv, r, tc)) {
-          act = 7
-          nxt = r
-        } else {
-          match term_compare(mut vg, mut ts, src, svid, facts, fs, sv, tv, sc, tc) {
-            Some(e) => return Some(e)
-            None => act = 5
-          }
-        }
-      }
+    let (act, nxt) = match next_step(mut vg, mut ts, src, si, svid, slive, facts, tgt, ti, fs, schain, tchain, sc, sx, tc, tx) {
+      Ok(r) => r
+      Err(e) => return Some(e)
     }
     ts.trace.push(act * 1000000 + sc * 1000 + tc)
     if act == 1 {

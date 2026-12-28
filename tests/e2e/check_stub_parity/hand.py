@@ -21,10 +21,6 @@ CASES = {
     "scope-escape": "pub fn zz(w : World) -> Unit {\n  scope(w, fn(s) {\n    let go = fn(n : Int) { spawn(s, fn() { let _ = d1::calm(n) }) }\n    go(1)\n    go(2)\n  })\n}\n",
     "scope-escape-each": "pub fn zz(w : World) -> Unit {\n  scope(w, fn(s) {\n    d1::each([1, 2], fn(n : Int) { spawn(s, fn() { let _ = n }) })\n  })\n}\n",
     "scope-escape-with": "pub fn zz(w : World) -> Unit {\n  d1::with_scope(w, fn(s) {\n    let go = fn() { spawn(s, fn() { () }) }\n    go()\n  })\n}\n",
-    "verify-capture": "#verify\npub fn zz() -> Int {\n  let mut x = d1::calm(1)\n  let f = fn() -> Int { x + d1::calm(2) }\n  f()\n}\n",
-    "verify-each": "#verify\npub fn zz(xs : Array[Int]) -> Int {\n  let mut x = 1\n  d1::each(xs, fn(n : Int) { x = x + n })\n  x\n}\n",
-    "verify-move": "#verify\npub fn zz() -> Int {\n  let a = d1::ints()\n  let b = a\n  let _ = b\n  a.length()\n}\n",
-    "verify-mut-escape": "#verify\npub fn zz(mut a : Array[Int]) -> Array[Int] {\n  let _ = d1::calm(1)\n  a\n}\n",
     "guard": "pub fn zz(x : Int) -> Int {\n  guard x > 0 else {\n    let _ = d1::calm(1)\n  }\n  x\n}\n",
     "derive-json": '#derive(Json)\npub struct Zz {\n  a : d1::Box\n  f : Float\n}\n',
     "derive-unknown": "#derive(Hash, Shwo)\npub struct Zz {\n  a : d1::Box\n}\n",
@@ -49,13 +45,10 @@ def cases():
     yield "spawn-indirect-fn", P + "fn zy() -> Int {\n  plain::grow(1)\n}\n\n" + spawn % "zy()", False, "app2"
     yield "send-let", P + "pub fn zz(c : Channel[Array[Int]]) -> Unit {\n  let _ = c.send(plain::TABLE)\n}\n", False, "app2"
     for n in ("proven", "silent", "grow"):
-        yield "verify-private-" + n, P + "#verify\npub fn zz(a : Int) -> Int {\n  plain::%s(a)\n}\n" % n, False, "app2"
         yield "no-io-private-" + n, P + "#no_io\npub fn zz(a : Int) -> Int {\n  plain::%s(a)\n}\n" % n, False, "app2"
-    yield "verify-default", P + "#verify\npub fn zz(a : Int) -> Int {\n  plain::shaped(a) + plain::grow_all(a)\n}\n", False, "app2"
     # Nodes that share a position in the stub but not in the sources.
     for n in ("piped", "piped_twice", "parens", "chained", "spelled", "stated", "typed"):
         yield "default-spawn-" + n, P + spawn % ("plain::%s(1)" % n), False, "app2"
-        yield "default-verify-" + n, P + "#verify\npub fn zz(a : Int) -> Int {\n  plain::%s(a)\n}\n" % n, False, "app2"
         yield "default-no-io-" + n, P + "#no_io\npub fn zz(a : Int) -> Int {\n  plain::%s(a)\n}\n" % n, False, "app2"
     J = 'import "json"\nimport "plain"\n\n'
     yield "derive-unsupported-json", J + "#derive(Json)\npub struct Zz {\n  a : Int\n  b : Float\n  c : plain::Rec\n  d : Map[Int, Int]\n}\n", False, "app4"
