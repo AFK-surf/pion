@@ -1119,6 +1119,18 @@ fn pir_coerce_borrowed(pe : PirEmit, v : QbeVal, target_ty : Ty, temps : Array[(
 }
 
 ///|
+/// `v` as argument `i` of a direct call. The ABI of an erased generic parameter (`x : T`, `f : () -> T`) does not say
+/// its type: a function is reabstracted, and a value of an open type (`(None, 7)`) laid out, as the instantiated one.
+fn pir_coerce_call_arg(pe : PirEmit, v : QbeVal, spec : PirCalleeSpec, i : Int, temps : Array[(String, Ty)]) -> String {
+  let v = if v.ty is TFn(_, _) || ty_has_unresolved(v.ty) {
+    qval(pir_coerce_borrowed(pe, v, spec.param_tys[i], temps), spec.param_tys[i])
+  } else {
+    v
+  }
+  pir_coerce_borrowed(pe, v, spec.param_abi_tys[i], temps)
+}
+
+///|
 fn pir_arg_expr(a : LArg) -> LExpr {
   match a {
     AVal(x) | AMut(x) => x
@@ -2991,13 +3003,9 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)], 
       } else {
         qval(text, ty)
       }
-    LCtor("Option", "Some", args, ty) if args.length() == 1 &&
-      (match ty {
-        TOption(inner) => qbe_is_niche_opt_inner(g, inner)
-        _ => false
-      }) => {
+    LCtor("Option", "Some", args, TOption(inner)) if args.length() == 1 && qbe_is_niche_opt_inner(g, inner) => {
       let iv = pir_emit_expr_borrowed(pe, args[0], temps)
-      qval(pir_coerce_borrowed(pe, iv, ty, temps), ty)
+      qval(pir_coerce_borrowed(pe, iv, inner, temps), TOption(inner))
     }
     LUn(op, x, ty) => {
       let ltemps : Array[(String, Ty)] = []
@@ -6899,15 +6907,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
                         }
                     }
                     let p_abi = spec.param_abi_tys[i]
-                    // An erased generic parameter (`f : () -> T`) still needs a function
-                    // value reabstracted against its instantiated type (`qbe_coerce_val_ex`).
-                    let av = match av.ty {
-                      TFn(_, _) =>
-                        qval(pir_coerce_borrowed(pe, av, spec.param_tys[i], call_temps), spec.param_tys[i])
-                      _ => av
-                    }
                     arg_abis.push(qbe_abi_ty(p_abi))
-                    arg_regs.push(pir_coerce_borrowed(pe, av, p_abi, call_temps))
+                    arg_regs.push(pir_coerce_call_arg(pe, av, spec, i, call_temps))
                   }
                   AMut(ae) => {
                     let p_abi = spec.param_abi_tys[i]
