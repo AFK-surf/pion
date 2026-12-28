@@ -239,4 +239,319 @@ int32_t pion_dial_test_note(const char *line) {
     return 0;
 }
 
+typedef struct {
+    int active;
+    int sync_refusals;
+    int async_refusals;
+    int attempts;
+    int closes;
+    int fake_now_active;
+    int64_t fake_now;
+    int64_t fake_deadline;
+    int expire_on_async;
+    int p2_select_script;
+    int select_calls;
+} DialTestHook;
+
+static DialTestHook g_dial_hook;
+
+static void dial_hook_reset(void) {
+    memset(&g_dial_hook, 0, sizeof(g_dial_hook));
+}
+
+static void dial_hook_set(int sync_ref, int async_ref) {
+    dial_hook_reset();
+    g_dial_hook.active = 1;
+    g_dial_hook.sync_refusals = sync_ref;
+    g_dial_hook.async_refusals = async_ref;
+}
+
+static int64_t dial_hook_now_us(void) {
+    return g_dial_hook.fake_now_active ? g_dial_hook.fake_now : pion_dial_now_us();
+}
+
+static void dial_hook_close_sock(SOCKET s) {
+    if (g_dial_hook.active) g_dial_hook.closes++;
+    closesocket(s);
+}
+
+static int dial_hook_connect_attempt(int *werr_out) {
+    if (!g_dial_hook.active) return 0;
+    g_dial_hook.attempts++;
+    if (g_dial_hook.sync_refusals > 0) {
+        g_dial_hook.sync_refusals--;
+        *werr_out = WSAEADDRINUSE;
+        return 1;
+    }
+    return 0;
+}
+
+static void dial_hook_async_soerr(int *soerr_inout) {
+    if (g_dial_hook.active && *soerr_inout == 0 && g_dial_hook.async_refusals > 0) {
+        g_dial_hook.async_refusals--;
+        *soerr_inout = WSAEADDRINUSE;
+        if (g_dial_hook.expire_on_async) {
+            g_dial_hook.fake_now = g_dial_hook.fake_deadline;
+        }
+    }
+}
+
+static int dial_hook_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *tvp) {
+    if (!g_dial_hook.active || !g_dial_hook.p2_select_script) {
+        return select(nfds, rfds, wfds, efds, tvp);
+    }
+    g_dial_hook.select_calls++;
+    if (g_dial_hook.select_calls == 1) {
+        /* Advance past DIAL_FALLBACK_MS so the second target starts at once. */
+        g_dial_hook.fake_now = 1300000;
+        WSASetLastError(WSAEINTR);
+        return SOCKET_ERROR;
+    }
+    if (g_dial_hook.select_calls == 3) {
+        WSASetLastError(WSAENETDOWN);
+        return SOCKET_ERROR;
+    }
+    return select(nfds, rfds, wfds, efds, tvp);
+}
+
+#define DIAL_WIN_CONNECT_LINKAGE static
+#define DIAL_WIN_CONNECT_NAME dial_win_connect_targets_test
+#define DIAL_WIN_NOW_US() dial_hook_now_us()
+#define DIAL_WIN_CLOSE_SOCK(s) dial_hook_close_sock(s)
+#define DIAL_WIN_HOOK_CONNECT_ATTEMPT(werr_out) dial_hook_connect_attempt(werr_out)
+#define DIAL_WIN_HOOK_ASYNC_SOERR(soerr_inout) dial_hook_async_soerr(&(soerr_inout))
+#define DIAL_WIN_HOOK_SELECT(nfds, rfds, wfds, efds, tvp) dial_hook_select((nfds), (rfds), (wfds), (efds), (tvp))
+#include "dial_win_connect.h"
+
+static int parse_test_targets(const char *spec, DialTarget *t, struct addrinfo **res, size_t cap, size_t *n_out) {
+    size_t n = 0;
+    char buf[512];
+    strncpy(buf, spec, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    char *save = NULL;
+    for (char *tok = strtok_s(buf, ",", &save); tok && n < cap; tok = strtok_s(NULL, ",", &save)) {
+        res[n] = NULL;
+        memset(&t[n], 0, sizeof(t[n]));
+        if (strcmp(tok, "bh") == 0) {
+            t[n].blackhole = 1;
+            t[n].family = AF_INET;
+            n++;
+            continue;
+        }
+        char *host = tok, *port = strrchr(tok, ':');
+        if (!port) return -1;
+        *port++ = '\0';
+        if (host[0] == '[') {
+            host++;
+            char *close_b = strchr(host, ']');
+            if (close_b) *close_b = '\0';
+        }
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host, port, &hints, &res[n]) != 0 || !res[n]) {
+            for (size_t i = 0; i < n; i++) {
+                if (res[i]) freeaddrinfo(res[i]);
+            }
+            return -1;
+        }
+        t[n].addr = res[n]->ai_addr;
+        t[n].addr_len = (int)res[n]->ai_addrlen;
+        t[n].family = res[n]->ai_family;
+        n++;
+    }
+    *n_out = n;
+    return 0;
+}
+
+static int64_t connect_spec_hooked(const char *spec, int32_t timeout_ms, int32_t *err, int32_t *started, int32_t *timed_out) {
+    DialTarget t[16];
+    struct addrinfo *res[16];
+    size_t n = 0;
+    if (parse_test_targets(spec, t, res, 16, &n) != 0) return -1;
+    DialResult r;
+    int64_t dl = 0;
+    if (g_dial_hook.fake_now_active) {
+        dl = g_dial_hook.fake_deadline;
+    } else if (timeout_ms > 0) {
+        dl = pion_dial_now_us() + (int64_t)timeout_ms * 1000;
+    }
+    int64_t fd = dial_win_connect_targets_test(t, n, dl, &r);
+    for (size_t i = 0; i < n; i++) {
+        if (res[i]) freeaddrinfo(res[i]);
+    }
+    if (err) *err = (int32_t)r.err;
+    if (started) *started = (int32_t)r.started;
+    if (timed_out) *timed_out = (int32_t)r.timed_out;
+    return fd;
+}
+
+int32_t pion_dial_test_addrinuse_retry(void) {
+    int32_t port = 0;
+    int32_t l = pion_dial_test_listen(0, &port);
+    if (l < 0) return 1;
+    char target[64];
+    snprintf(target, sizeof(target), "127.0.0.1:%d", (int)port);
+
+    /* Warm up Winsock and loopback handles via production pion_dial_connect_targets. */
+    int32_t err = 0, started = 0, timed_out = 0;
+    int64_t warm = pion_dial_test_connect_spec(target, 5000, &err, &started);
+    if (warm < 0) {
+        pion_dial_test_close(l);
+        return 2;
+    }
+    pion_dial_test_close((int32_t)warm);
+    int32_t fds0 = pion_dial_test_open_fds();
+
+    static const struct {
+        int32_t sync;
+        int32_t async;
+        int32_t want_ok;
+        int32_t want_attempts;
+    } cases[] = {
+        {0, 0, 1, 1},
+        {1, 0, 1, 2},
+        {0, 1, 1, 2},
+        {2, 0, 0, 2},
+        {0, 2, 0, 2},
+        {1, 1, 0, 2},
+    };
+    int32_t rc = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        dial_hook_set(cases[i].sync, cases[i].async);
+        err = 0;
+        started = 0;
+        timed_out = 0;
+        int64_t fd = connect_spec_hooked(target, 5000, &err, &started, &timed_out);
+        int32_t attempts = g_dial_hook.attempts;
+        int32_t closes = g_dial_hook.closes;
+        int32_t sync_left = g_dial_hook.sync_refusals;
+        int32_t async_left = g_dial_hook.async_refusals;
+        dial_hook_reset();
+        int ok = (fd >= 0);
+        if (ok != cases[i].want_ok ||
+            timed_out != 0 ||
+            started != cases[i].want_attempts ||
+            attempts != cases[i].want_attempts ||
+            sync_left != 0 || async_left != 0 ||
+            closes != (ok ? attempts - 1 : attempts) ||
+            (!ok && (fd != -1 || err != WSAEADDRINUSE)) ||
+            (ok && (pion_dial_test_fd_state((int32_t)fd) & 7) != 7)) {
+            fprintf(stderr,
+                    "dial addrinuse case %zu failed: fd=%lld err=%d to=%d started=%d attempts=%d closes=%d sync_left=%d async_left=%d\n",
+                    i, (long long)fd, (int)err, (int)timed_out, (int)started, (int)attempts, (int)closes,
+                    (int)sync_left, (int)async_left);
+            if (fd >= 0) pion_dial_test_close((int32_t)fd);
+            rc = 10 + (int32_t)i;
+            goto out;
+        }
+        if (fd >= 0) pion_dial_test_close((int32_t)fd);
+    }
+
+    /* Non-WSAEADDRINUSE error (refused port) is never retried. */
+    dial_hook_set(0, 0);
+    err = 0;
+    started = 0;
+    timed_out = 0;
+    int64_t rfd = connect_spec_hooked("127.0.0.1:1", 5000, &err, &started, &timed_out);
+    int32_t attempts = g_dial_hook.attempts;
+    int32_t closes = g_dial_hook.closes;
+    int32_t sync_left = g_dial_hook.sync_refusals;
+    int32_t async_left = g_dial_hook.async_refusals;
+    dial_hook_reset();
+    if (rfd != -1 || timed_out != 0 || err != WSAECONNREFUSED || started != 1 || attempts != 1 || closes != 1) {
+        fprintf(stderr, "dial refused case failed: fd=%lld err=%d to=%d started=%d attempts=%d closes=%d\n",
+                (long long)rfd, (int)err, (int)timed_out, (int)started, (int)attempts, (int)closes);
+        if (rfd >= 0) pion_dial_test_close((int32_t)rfd);
+        rc = 20;
+        goto out;
+    }
+
+    /* Two targets: target 0 exhausts its 2 sync WSAEADDRINUSE attempts and target 1 connects. */
+    char pair_ok[128];
+    snprintf(pair_ok, sizeof(pair_ok), "127.0.0.1:%d,127.0.0.1:%d", (int)port, (int)port);
+    dial_hook_set(2, 0);
+    err = 0;
+    started = 0;
+    timed_out = 0;
+    int64_t pfd = connect_spec_hooked(pair_ok, 5000, &err, &started, &timed_out);
+    attempts = g_dial_hook.attempts;
+    closes = g_dial_hook.closes;
+    sync_left = g_dial_hook.sync_refusals;
+    async_left = g_dial_hook.async_refusals;
+    dial_hook_reset();
+    if (pfd < 0 || timed_out != 0 || started != 3 || attempts != 3 || closes != 2 || sync_left != 0 || async_left != 0) {
+        fprintf(stderr, "dial pair fallback failed: fd=%lld err=%d to=%d started=%d attempts=%d closes=%d\n",
+                (long long)pfd, (int)err, (int)timed_out, (int)started, (int)attempts, (int)closes);
+        if (pfd >= 0) pion_dial_test_close((int32_t)pfd);
+        rc = 21;
+        goto out;
+    }
+    pion_dial_test_close((int32_t)pfd);
+
+    /* Two targets: target 0 fails with sync+async WSAEADDRINUSE (2 attempts), target 1 fails refused;
+     * first target's WSAEADDRINUSE error is preserved. */
+    char pair_err[128];
+    snprintf(pair_err, sizeof(pair_err), "127.0.0.1:%d,127.0.0.1:1", (int)port);
+    dial_hook_set(1, 1);
+    err = 0;
+    started = 0;
+    timed_out = 0;
+    int64_t efd = connect_spec_hooked(pair_err, 5000, &err, &started, &timed_out);
+    attempts = g_dial_hook.attempts;
+    closes = g_dial_hook.closes;
+    sync_left = g_dial_hook.sync_refusals;
+    async_left = g_dial_hook.async_refusals;
+    dial_hook_reset();
+    if (efd != -1 || timed_out != 0 || err != WSAEADDRINUSE || started != 3 || attempts != 3 || closes != 3 ||
+        sync_left != 0 || async_left != 0) {
+        fprintf(stderr, "dial pair first-error failed: fd=%lld err=%d to=%d started=%d attempts=%d closes=%d\n",
+                (long long)efd, (int)err, (int)timed_out, (int)started, (int)attempts, (int)closes);
+        if (efd >= 0) pion_dial_test_close((int32_t)efd);
+        rc = 22;
+        goto out;
+    }
+
+    /* select() failure after a pending retry hit the deadline must still report timed_out=1. */
+    char pair_to[128];
+    snprintf(pair_to, sizeof(pair_to), "127.0.0.1:%d,bh", (int)port);
+    dial_hook_set(0, 1);
+    g_dial_hook.fake_now_active = 1;
+    g_dial_hook.fake_now = 1000000;
+    g_dial_hook.fake_deadline = 2000000;
+    g_dial_hook.expire_on_async = 1;
+    g_dial_hook.p2_select_script = 1;
+    err = 0;
+    started = 0;
+    timed_out = 0;
+    int64_t sfd = connect_spec_hooked(pair_to, 1000, &err, &started, &timed_out);
+    attempts = g_dial_hook.attempts;
+    closes = g_dial_hook.closes;
+    async_left = g_dial_hook.async_refusals;
+    int32_t scalls = g_dial_hook.select_calls;
+    dial_hook_reset();
+    if (sfd != -1 || timed_out != 1 || started != 2 || attempts != 1 || closes != 2 ||
+        async_left != 0 || scalls != 3) {
+        fprintf(stderr,
+                "dial select-error retry timeout failed: fd=%lld err=%d to=%d started=%d attempts=%d closes=%d async_left=%d scalls=%d\n",
+                (long long)sfd, (int)err, (int)timed_out, (int)started, (int)attempts, (int)closes,
+                (int)async_left, (int)scalls);
+        if (sfd >= 0) pion_dial_test_close((int32_t)sfd);
+        rc = 23;
+        goto out;
+    }
+
+    int32_t fds1 = pion_dial_test_open_fds();
+    if (fds0 >= 0 && fds1 != fds0) {
+        fprintf(stderr, "dial addrinuse leaked handles: %d -> %d\n", (int)fds0, (int)fds1);
+        rc = 24;
+    }
+
+out:
+    dial_hook_reset();
+    pion_dial_test_close(l);
+    return rc;
+}
+
 #endif /* _WIN32 */
