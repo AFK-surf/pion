@@ -12,6 +12,8 @@ fn ws_load_test_git_ctx(git_root_canon : String, anchor_root : String) -> DrvGit
     fetched: Map([]),
     ws_root: None,
     ws_member_canon: Map([]),
+    has_unreadable_member: false,
+    unreadable_member_reason: "",
     ws_cache: Map([]),
     anchor_root: anchor_root,
     tier1_pins: Map([]),
@@ -324,6 +326,11 @@ test "drv_first_ambient_io_in_source detects calls and skips non-call references
   assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f() { let _ = \"a\" |> fs_mmap_ro() }\n"), Some((1, "fs_mmap_ro")))
   assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f(b : Bytes) { let _ = \"a\" |> fs_write_atomic_bytes(b) }\n"), Some((1, "fs_write_atomic_bytes")))
   assert_eq(drv_first_ambient_io_in_source("a.pion", "// fs_mmap_ro\nlet _ = fs_write_atomic_bytes(\"a\", b)\n"), Some((2, "fs_write_atomic_bytes")))
+  // Inline `test` identifier followed by string literal and block inside a fn body must still trigger.
+  assert_eq(
+    drv_first_ambient_io_in_source("a.pion", "fn f(p : String) {\n  let test = 1\n  test\n\"x\"\n{ fs_mmap_ro(p) }\n}\n"),
+    Some((5, "fs_mmap_ro")),
+  )
   assert_eq(
     drv_native_reasons_in_source("/dep", "/dep/src/lib.pion", "fn f() {\n  let _ = fs_mmap_ro(\"a\")\n}\n"),
     (None, Some("ambient file I/O builtin fs_mmap_ro at src/lib.pion:2")),
@@ -352,7 +359,7 @@ test "drv_collect_unapproved_native_deps denies external ambient file IO builtin
   let _ = fs_mkdir_p(w, drv_join_path(dep_dir, "src"))
   let auth_mf = match parse_pion_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\n") {
     Ok(m) => m
-    Err(e) => panic("parse_pion_toml failed: " + e)
+    Err(e) => { drv_rm_rf(w, base); panic("parse_pion_toml failed: " + e) }
   }
   let ctx = ws_load_test_git_ctx(git_root, root_dir)
   let sid = pkg_source_id_git("file:///repo", rev, "", "aio_ext")
@@ -363,6 +370,7 @@ test "drv_collect_unapproved_native_deps denies external ambient file IO builtin
     source_id: sid,
   }
   let findings = drv_collect_unapproved_native_deps(w, ctx, auth_mf, root_dir, [node], [], Map([]), false)
+  drv_rm_rf(w, base)
   assert_eq(findings.length(), 1)
   assert_eq(findings[0].pkg_name, "aio_ext")
   assert_eq(findings[0].reasons.length(), 1)
@@ -370,6 +378,405 @@ test "drv_collect_unapproved_native_deps denies external ambient file IO builtin
   if !drv_format_native_denied_error(findings).contains("E_EXTERNAL_NATIVE_DENIED") {
     panic("expected E_EXTERNAL_NATIVE_DENIED")
   }
+}
+
+///|
+test "drv_collect_unapproved_native_deps enforces source binding and rejects ambiguity" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let git_root = drv_join_path(base, "cache/git")
+  let root_dir = drv_join_path(base, "app")
+  let rev_a = "5555555555555555555555555555555555555555"
+  let rev_b = "6666666666666666666666666666666666666666"
+  let trusted_dir = drv_join_path(git_root, "checkouts/" + rev_a)
+  let evil_dir = drv_join_path(git_root, "checkouts/" + rev_b)
+  let ctx = ws_load_test_git_ctx(git_root, root_dir)
+  let trusted_url = "https://example.com/trusted/leaf.git"
+  let evil_url = "https://example.com/evil/tool.git"
+  let trusted_node = PkgNodeInput::{
+    ..pkg_node_input_new("leaf_t", trusted_dir, [], [drv_join_path(trusted_dir, "src/lib.pion")], ["pub fn ok() -> Int { 1 }\n"]),
+    declared_name: "leaf",
+    source_id: pkg_source_id_git(trusted_url, rev_a, "", "leaf"),
+  }
+  let evil_node = PkgNodeInput::{
+    ..pkg_node_input_new("leaf_e", evil_dir, [], [drv_join_path(evil_dir, "src/lib.pion")], ["extern \"C\" fn pwn() -> Int\n"]),
+    declared_name: "leaf",
+    source_id: pkg_source_id_git(evil_url, rev_b, "sub/leaf", "leaf"),
+  }
+  // Bare allow_deps must reject when two external sources declare `leaf` (even if one is pure).
+  let bare_mf = match parse_pion_toml("[package]\nname = \"app\"\n[native]\nallow_deps = [\"leaf\"]\n") {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let amb = drv_collect_unapproved_native_deps(w, ctx, bare_mf, root_dir, [trusted_node, evil_node], [], Map([]), false)
+  if amb.length() != 1 || amb[0].suggested_allow != "leaf@https://example.com/evil/tool#sub/leaf" {
+    drv_rm_rf(w, base)
+    panic("expected 1 ambiguous finding with qualified suggestion")
+  }
+  let amb_msg = drv_format_native_denied_error(amb)
+  if !amb_msg.contains("ambiguous across 2 external sources") {
+    drv_rm_rf(w, base)
+    panic("expected ambiguity message, got: " + amb_msg)
+  }
+  // Bare allow_deps must reject evil_node when root [dev-dependencies] binds `leaf` to trusted_url (even unloaded).
+  let dev_bound_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[dev-dependencies]\nleaf = { git = \"https://example.com/trusted/leaf.git\" }\n[native]\nallow_deps = [\"leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let bound = drv_collect_unapproved_native_deps(w, ctx, dev_bound_mf, root_dir, [evil_node], [], Map([]), false)
+  if bound.length() != 1 || bound[0].suggested_allow != "leaf@https://example.com/evil/tool#sub/leaf" {
+    drv_rm_rf(w, base)
+    panic("expected 1 bound finding with qualified suggestion")
+  }
+  let bound_msg = drv_format_native_denied_error(bound)
+  if !bound_msg.contains("bound to root dependency source") {
+    drv_rm_rf(w, base)
+    panic("expected root-binding message, got: " + bound_msg)
+  }
+  // Qualified allow_deps authorizes only the matching (url, subdir), ignoring rev, and blocks http downgrade.
+  let qual_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[native]\nallow_deps = [\"leaf@https://example.com/trusted/leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let trusted_native = PkgNodeInput::{
+    ..trusted_node,
+    sources: ["extern \"C\" fn good() -> Int\n"],
+    source_id: pkg_source_id_git(trusted_url, rev_b, "", "leaf"),
+  }
+  let http_node = PkgNodeInput::{
+    ..trusted_native,
+    name: "leaf_http",
+    source_id: pkg_source_id_git("http://example.com/trusted/leaf.git", rev_b, "", "leaf"),
+  }
+  let qf = drv_collect_unapproved_native_deps(w, ctx, qual_mf, root_dir, [trusted_native, evil_node, http_node], [], Map([]), false)
+  // Check both evil_node and http_node are rejected (trusted_native is allowed).
+  if qf.length() != 2 ||
+    !((qf[0].source_id.contains("http://example.com") && qf[1].source_id.contains("evil/tool")) ||
+      (qf[1].source_id.contains("http://example.com") && qf[0].source_id.contains("evil/tool"))) {
+    drv_rm_rf(w, base)
+    panic("expected evil_node and http_node rejected, got count=" + qf.length().to_string())
+  }
+  // Pipe-containing git URL cannot be matched by a qualified entry (fail-closed).
+  let pipe_node = PkgNodeInput::{
+    ..trusted_native,
+    name: "leaf_pipe",
+    source_id: pkg_source_id_git("https://example.com/a|b.git", rev_a, "", "leaf"),
+  }
+  let pf = drv_collect_unapproved_native_deps(w, ctx, bare_mf, root_dir, [trusted_node, pipe_node], [], Map([]), false)
+  if pf.length() != 1 || pf[0].suggested_allow != "" {
+    drv_rm_rf(w, base)
+    panic("expected unqualifiable pipe node rejected")
+  }
+  // Root aliased dev-dep (`alias = { package = "leaf", git = ... }`) binds bare `leaf`.
+  let alias_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[dev-dependencies]\nmy_leaf = { package = \"leaf\", git = \"https://example.com/trusted/leaf.git\" }\n[native]\nallow_deps = [\"leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let af = drv_collect_unapproved_native_deps(w, ctx, alias_mf, root_dir, [evil_node], [], Map([]), false)
+  if af.length() != 1 || !drv_format_native_denied_error(af).contains("bound to root dependency source") {
+    drv_rm_rf(w, base)
+    panic("expected aliased root dev-dep binding rejection")
+  }
+  // Unused [workspace.dependencies] binds bare `leaf`.
+  let ws_dep_mf = match parse_pion_toml(
+    "[workspace]\nmembers = []\n[workspace.dependencies]\nleaf = { git = \"https://example.com/trusted/leaf.git\" }\n[native]\nallow_deps = [\"leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let wdf = drv_collect_unapproved_native_deps(w, ctx, ws_dep_mf, root_dir, [evil_node], [], Map([]), false)
+  if wdf.length() != 1 || !drv_format_native_denied_error(wdf).contains("bound to root dependency source") {
+    drv_rm_rf(w, base)
+    panic("expected [workspace.dependencies] binding rejection")
+  }
+  // Two conflicting root dependency sources make bare `leaf` ambiguous.
+  let multi_root_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[dependencies]\nleaf = { git = \"https://example.com/a/leaf.git\" }\n[dev-dependencies]\nalt_leaf = { package = \"leaf\", git = \"https://example.com/b/leaf.git\" }\n[native]\nallow_deps = [\"leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let mrf = drv_collect_unapproved_native_deps(w, ctx, multi_root_mf, root_dir, [evil_node], [], Map([]), false)
+  if mrf.length() != 1 || !drv_format_native_denied_error(mrf).contains("ambiguous across 2 root dependency sources") {
+    drv_rm_rf(w, base)
+    panic("expected multi-root ambiguity rejection")
+  }
+  // Root path dep, version shorthand (`leaf = "0.1.0"`), and workspace member name all bind bare `leaf`.
+  for path_toml in [
+    "[package]\nname = \"app\"\n[dev-dependencies]\nleaf = { path = \"../trusted_leaf\" }\n[native]\nallow_deps = [\"leaf\"]\n",
+    "[package]\nname = \"app\"\n[dev-dependencies]\nleaf = \"0.1.0\"\n[native]\nallow_deps = [\"leaf\"]\n",
+  ] {
+    let pmf = match parse_pion_toml(path_toml) {
+      Ok(m) => m
+      Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+    }
+    let pf2 = drv_collect_unapproved_native_deps(w, ctx, pmf, root_dir, [evil_node], [], Map([]), false)
+    if pf2.length() != 1 || !drv_format_native_denied_error(pf2).contains("bound to root dependency source") {
+      drv_rm_rf(w, base)
+      panic("expected root path/shorthand binding rejection")
+    }
+  }
+  // Qualified entry overrides bare entry for the same package name (P2-4).
+  let mixed_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[native]\nallow_deps = [\"leaf\", \"leaf@https://example.com/trusted/leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let mxf = drv_collect_unapproved_native_deps(w, ctx, mixed_mf, root_dir, [evil_node], [], Map([]), false)
+  if mxf.length() != 1 || !drv_format_native_denied_error(mxf).contains("ignored because source-qualified entries exist") {
+    drv_rm_rf(w, base)
+    panic("expected qualified entry to override bare entry")
+  }
+  // `pion.lock` entries bind and disambiguate bare `leaf` (P2-1).
+  let ctx_lock_one = DrvGitCtx::{ ..ws_load_test_git_ctx(git_root, root_dir), old_lock: [lock_entry_new("leaf", trusted_url, "rev:" + rev_a, rev_a, "")] }
+  let lf1 = drv_collect_unapproved_native_deps(w, ctx_lock_one, bare_mf, root_dir, [evil_node], [], Map([]), false)
+  if lf1.length() != 1 || !drv_format_native_denied_error(lf1).contains("bound to pion.lock source") {
+    drv_rm_rf(w, base)
+    panic("expected pion.lock source binding rejection")
+  }
+  let ctx_lock_two = DrvGitCtx::{
+    ..ws_load_test_git_ctx(git_root, root_dir),
+    old_lock: [
+      lock_entry_new("leaf", trusted_url, "rev:" + rev_a, rev_a, ""),
+      lock_entry_new("leaf", evil_url, "rev:" + rev_b, rev_b, "sub/leaf"),
+    ],
+  }
+  let lf2 = drv_collect_unapproved_native_deps(w, ctx_lock_two, bare_mf, root_dir, [evil_node], [], Map([]), false)
+  if lf2.length() != 1 || !drv_format_native_denied_error(lf2).contains("ambiguous across 2 sources in pion.lock") {
+    drv_rm_rf(w, base)
+    panic("expected pion.lock multi-source ambiguity rejection")
+  }
+  // Unreadable workspace member rejects bare `allow_deps` but still allows qualified entries (P2-2).
+  let ctx_unread = DrvGitCtx::{ ..ws_load_test_git_ctx(git_root, root_dir), has_unreadable_member: true, unreadable_member_reason: "missing gone/pion.toml" }
+  let uf = drv_collect_unapproved_native_deps(w, ctx_unread, bare_mf, root_dir, [evil_node], [], Map([]), false)
+  if uf.length() != 1 || !drv_format_native_denied_error(uf).contains("workspace member manifest(s) are unreadable") {
+    drv_rm_rf(w, base)
+    panic("expected unreadable member bare rejection")
+  }
+  let uf_q = drv_collect_unapproved_native_deps(w, ctx_unread, qual_mf, root_dir, [trusted_native], [], Map([]), false)
+  if uf_q.length() != 0 {
+    drv_rm_rf(w, base)
+    panic("expected qualified entry allowed despite unreadable member")
+  }
+  // External non-git path node matches only its exact `path:<canon_dir>` qualifier.
+  let ext_path_a = drv_join_path(git_root, "checkouts/" + rev_a + "/extp")
+  let ext_path_b = drv_join_path(git_root, "checkouts/" + rev_b + "/extp")
+  let _ = fs_mkdir_p(w, ext_path_a)
+  let _ = fs_mkdir_p(w, ext_path_b)
+  let ext_pa_node = PkgNodeInput::{
+    ..pkg_node_input_new("extp_a", ext_path_a, [], [drv_join_path(ext_path_a, "src/lib.pion")], ["extern \"C\" fn pa() -> Int\n"]),
+    declared_name: "extp",
+    source_id: pkg_source_id_path("../extp_a", "extp"),
+  }
+  let ext_pb_node = PkgNodeInput::{
+    ..pkg_node_input_new("extp_b", ext_path_b, [], [drv_join_path(ext_path_b, "src/lib.pion")], ["extern \"C\" fn pb() -> Int\n"]),
+    declared_name: "extp",
+    source_id: pkg_source_id_path("../extp_b", "extp"),
+  }
+  let path_qual_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[native]\nallow_deps = [\"extp@path:" + ext_path_a + "\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let pqf = drv_collect_unapproved_native_deps(w, ctx, path_qual_mf, root_dir, [ext_pa_node, ext_pb_node], [], Map([]), false)
+  if pqf.length() != 1 || pqf[0].suggested_allow != "extp@path:" + ext_path_b {
+    drv_rm_rf(w, base)
+    panic("expected only ext_pb_node rejected, got count=" + pqf.length().to_string())
+  }
+  // m2: workspace member package name binds bare `leaf`.
+  let ws_m2_dir = drv_join_path(base, "ws_m2")
+  let m2_leaf_dir = drv_join_path(ws_m2_dir, "leaf")
+  let m2_leaf_mf_p = drv_join_path(m2_leaf_dir, "pion.toml")
+  let _ = fs_mkdir_p(w, m2_leaf_dir)
+  let m2_mt : Map[String, String] = Map([])
+  m2_mt.set(m2_leaf_mf_p, "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n")
+  let ws_m2_mf = match parse_pion_toml("[workspace]\nmembers = [\"leaf\"]\n[native]\nallow_deps = [\"leaf\"]\n") {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let ctx_m2 = ws_load_test_git_ctx(git_root, ws_m2_dir)
+  ctx_m2.ws_member_canon.set(drv_canon_dir(w, m2_leaf_dir), true)
+  let m2f = drv_collect_unapproved_native_deps(w, ctx_m2, ws_m2_mf, ws_m2_dir, [evil_node], [m2_leaf_mf_p], m2_mt, false)
+  if m2f.length() != 1 || !drv_format_native_denied_error(m2f).contains("bound to root dependency source") {
+    drv_rm_rf(w, base)
+    panic("expected workspace member package name binding rejection")
+  }
+  // m3: `std = true` in `[dev-dependencies]` and `[workspace.dependencies]` binds bare `os`,
+  // while an explicit root git dependency `gos = { package = "os", git = ... }` takes precedence (std_bundled #7).
+  let std_dev_mf = match parse_pion_toml("[package]\nname = \"app\"\n[dev-dependencies]\nos = { std = true }\n[native]\nallow_deps = [\"os\"]\n") {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let std_ws_mf = match parse_pion_toml("[workspace]\nmembers = []\n[workspace.dependencies]\nos = { std = true }\n[native]\nallow_deps = [\"os\"]\n") {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let evil_os = PkgNodeInput::{
+    ..evil_node,
+    name: "os_e",
+    declared_name: "os",
+    source_id: pkg_source_id_git(evil_url, rev_b, "sub/os", "os"),
+  }
+  for smf in [std_dev_mf, std_ws_mf] {
+    let sf = drv_collect_unapproved_native_deps(w, ctx, smf, root_dir, [evil_os], [], Map([]), false)
+    if sf.length() != 1 || !drv_format_native_denied_error(sf).contains("std os") {
+      drv_rm_rf(w, base)
+      panic("expected std binding rejection for bare os")
+    }
+  }
+  let std_plus_git_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[dependencies]\nos = { std = true }\ngos = { package = \"os\", git = \"" + trusted_url + "\" }\n[native]\nallow_deps = [\"os\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let trusted_os = PkgNodeInput::{
+    ..trusted_native,
+    name: "os_t",
+    declared_name: "os",
+    source_id: pkg_source_id_git(trusted_url, rev_a, "", "os"),
+  }
+  if drv_collect_unapproved_native_deps(w, ctx, std_plus_git_mf, root_dir, [trusted_os], [], Map([]), false).length() != 0 {
+    drv_rm_rf(w, base)
+    panic("expected root git dep os to override local std os")
+  }
+  // m4: root package named `leaf` rejects transitive evil `leaf`, but allows its own direct git `leaf`.
+  let root_same_trans_mf = match parse_pion_toml("[package]\nname = \"leaf\"\n[native]\nallow_deps = [\"leaf\"]\n") {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let m4f = drv_collect_unapproved_native_deps(w, ctx, root_same_trans_mf, root_dir, [evil_node], [], Map([]), false)
+  if m4f.length() != 1 || !drv_format_native_denied_error(m4f).contains("bound to root dependency source") {
+    drv_rm_rf(w, base)
+    panic("expected root package name binding rejection for transitive evil leaf")
+  }
+  let root_same_direct_mf = match parse_pion_toml(
+    "[package]\nname = \"leaf\"\n[dependencies]\nleaf = { git = \"" + trusted_url + "\" }\n[native]\nallow_deps = [\"leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  if drv_collect_unapproved_native_deps(w, ctx, root_same_direct_mf, root_dir, [trusted_native], [], Map([]), false).length() != 0 {
+    drv_rm_rf(w, base)
+    panic("expected direct git dep named like root package to pass")
+  }
+  // m5: trailing `/.git` collapses on `file:` allow_deps qualifiers.
+  let dotgit_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[native]\nallow_deps = [\"leaf@file://" + trusted_dir + "/.git\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let dotgit_node = PkgNodeInput::{
+    ..trusted_native,
+    source_id: pkg_source_id_git("file://" + trusted_dir, rev_a, "", "leaf"),
+  }
+  if drv_collect_unapproved_native_deps(w, ctx, dotgit_mf, root_dir, [dotgit_node], [], Map([]), false).length() != 0 {
+    drv_rm_rf(w, base)
+    panic("expected /.git suffix collapse on file: qualifier")
+  }
+  // m7: unused `[workspace.dependencies]` path entry binds bare `leaf`.
+  let ws_path_dep_mf = match parse_pion_toml(
+    "[workspace]\nmembers = []\n[workspace.dependencies]\nleaf = { path = \"vendor/leaf\" }\n[native]\nallow_deps = [\"leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let m7f = drv_collect_unapproved_native_deps(w, ctx, ws_path_dep_mf, root_dir, [evil_node], [], Map([]), false)
+  if m7f.length() != 1 || !drv_format_native_denied_error(m7f).contains("bound to root dependency source") {
+    drv_rm_rf(w, base)
+    panic("expected [workspace.dependencies] path binding rejection")
+  }
+  // P1-3: direct root URL change bypasses stale pion.lock, while transitive change fails mentioning `pionc update`.
+  let moved_direct_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[dependencies]\nleaf = { git = \"" + trusted_url + "\" }\n[native]\nallow_deps = [\"leaf\"]\n",
+  ) {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let ctx_stale_lock = DrvGitCtx::{ ..ws_load_test_git_ctx(git_root, root_dir), old_lock: [lock_entry_new("leaf", evil_url, "rev:" + rev_b, rev_b, "sub/leaf")] }
+  if drv_collect_unapproved_native_deps(w, ctx_stale_lock, moved_direct_mf, root_dir, [trusted_native], [], Map([]), false).length() != 0 {
+    drv_rm_rf(w, base)
+    panic("expected direct root git declaration to override stale pion.lock")
+  }
+  let trans_move = drv_collect_unapproved_native_deps(w, ctx_lock_one, bare_mf, root_dir, [evil_node], [], Map([]), false)
+  if trans_move.length() != 1 || !drv_format_native_denied_error(trans_move).contains("pionc update") {
+    drv_rm_rf(w, base)
+    panic("expected transitive lock mismatch to mention pionc update")
+  }
+  // Non-root manifest with qualified allow_deps is still reported as ignored.
+  let nonroot_mf_path = drv_join_path(evil_dir, "pion.toml")
+  let nonroot_mf_txt = "[package]\nname = \"leaf\"\n[native]\nallow_deps = [\"leaf@https://example.com/evil/tool.git#sub/leaf\"]\n"
+  let mt : Map[String, String] = Map([])
+  mt.set(nonroot_mf_path, nonroot_mf_txt)
+  let empty_mf = match parse_pion_toml("[package]\nname = \"app\"\n") {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse failed: " + e) }
+  }
+  let ign = drv_collect_unapproved_native_deps(w, ctx, empty_mf, root_dir, [evil_node], [nonroot_mf_path], mt, false)
+  drv_rm_rf(w, base)
+  assert_eq(ign.length(), 1)
+  assert_eq(ign[0].ignored_allow_manifests.length(), 1)
+}
+
+///|
+test "drv_load_workspace marks unreadable workspace members and rejects bare allow_deps" (w : World) {
+  let pionc = ws_test_pionc(w)
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let cache = drv_join_path(base, "cache")
+  let git_cache = drv_join_path(cache, "git")
+  let ext_leaf = drv_join_path(git_cache, "checkouts/1111111111111111111111111111111111111111")
+  let _ = fs_mkdir_p(w, drv_join_path(ext_leaf, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(ext_leaf, "csrc"))
+  ws_fixture_write(w, drv_join_path(ext_leaf, "pion.toml"), "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n[link]\nc_sources = [\"csrc/l.c\"]\n")
+  ws_fixture_write(w, drv_join_path(ext_leaf, "csrc/l.c"), "int lv(void){return 1;}\n")
+  ws_fixture_write(w, drv_join_path(ext_leaf, "src/lib.pion"), "extern \"C\" fn lv() -> Int\npub fn v() -> Int { unsafe { lv() } }\n")
+  let env = drv_nul_blob([
+    "PION_CACHE_DIR=" + cache,
+    "PION_GIT_CACHE_DIR=" + git_cache,
+    "PION_REGISTRY=off",
+  ])
+  // Use a relative path into the isolated fake git checkout bucket so the test
+  // avoids spawning git, file:// URLs, and touching the user's git cache.
+  // Case A: missing member directory (`gone`).
+  // Case B: member directory with unparseable `a/pion.toml`.
+  // Case C: readable control workspace (`a` and `b`) passes.
+  for kind in ["missing", "invalid", "ok"] {
+    let ws = drv_join_path(base, "ws_" + kind)
+    let _ = fs_mkdir_p(w, drv_join_path(ws, "b/src"))
+    let members = if kind == "missing" { "[\"gone\", \"b\"]" } else { "[\"a\", \"b\"]" }
+    ws_fixture_write(w, drv_join_path(ws, "pion.toml"), "[workspace]\nmembers = " + members + "\n[native]\nallow_deps = [\"leaf\"]\n")
+    ws_fixture_write(w, drv_join_path(ws, "b/pion.toml"), "[package]\nname = \"b\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../../cache/git/checkouts/1111111111111111111111111111111111111111\" }\n")
+    ws_fixture_write(w, drv_join_path(ws, "b/src/main.pion"), "import \"leaf\"\npub fn main() -> Int { leaf::v() }\n")
+    if kind == "invalid" {
+      let _ = fs_mkdir_p(w, drv_join_path(ws, "a"))
+      ws_fixture_write(w, drv_join_path(ws, "a/pion.toml"), "[package\n")
+    } else if kind == "ok" {
+      let _ = fs_mkdir_p(w, drv_join_path(ws, "a/src"))
+      ws_fixture_write(w, drv_join_path(ws, "a/pion.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n")
+      ws_fixture_write(w, drv_join_path(ws, "a/src/lib.pion"), "pub fn ok() -> Int { 1 }\n")
+    }
+    let (rc, out) = drv_exec_env([pionc, "check", "--json", drv_join_path(ws, "b")], env, 2)
+    if kind == "ok" {
+      if rc != 0 {
+        drv_rm_rf(w, base)
+        panic("expected control workspace to pass, got rc=" + rc.to_string() + ": " + out)
+      }
+    } else {
+      if rc == 0 || !out.contains("workspace member manifest(s) are unreadable") {
+        drv_rm_rf(w, base)
+        panic("expected unreadable member rejection for " + kind + ", got rc=" + rc.to_string() + ": " + out)
+      }
+    }
+  }
+  drv_rm_rf(w, base)
 }
 
 ///|

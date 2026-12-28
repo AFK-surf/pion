@@ -2342,12 +2342,45 @@ test "[native] allow_deps parsing and LinkSpec native trigger detection" {
     Err(e) => panic("expected empty allow_deps to parse, got: " + e)
   }
 
-  // Reject wildcards, invalid names, empty strings, unknown keys, non-arrays, duplicate keys.
+  // Source-qualified allow_deps entries are valid (including SCP/SSH `@` and `#subdir` and `path:`).
+  let ok_qual =
+    #|[package]
+    #|name = "app"
+    #|[native]
+    #|allow_deps = [
+    #|  "leaf@https://example.com/leaf.git",
+    #|  "sub@https://example.com/mono.git#packages/sub",
+    #|  "ssh_pkg@git@github.com:org/repo.git#sub",
+    #|  "ext_p@path:/opt/cache/ext_p",
+    #|  "win_p@path:C:/cache/win_p",
+    #|]
+  match parse_pion_toml(ok_qual) {
+    Ok(m) => mf_check(m.native_allow_deps.length() == 5, "qualified allow_deps length")
+    Err(e) => panic("expected valid qualified allow_deps, got: " + e)
+  }
+  match manifest_parse_native_allow_entry("ssh_pkg@git@github.com:org/repo.git#sub") {
+    Ok((p, s)) => mf_check(p == "ssh_pkg" && s == "git@github.com:org/repo.git#sub", "split at first @")
+    Err(e) => panic("expected valid ssh allow entry, got: " + e)
+  }
+
+  // Reject wildcards, invalid names, empty strings, bad qualifiers, unknown keys, non-arrays, duplicate keys.
   let bad_cases : Array[(String, String)] = [
     ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"*\"]\n", "wildcard"),
     ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"ext_*\"]\n", "wildcard"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@https://example.com/*\"]\n", "wildcard"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@https://example.com/r.git#sub*\"]\n", "wildcard"),
     ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"\"]\n", "invalid package name"),
     ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"bad/name\"]\n", "invalid package name"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"@https://example.com/r.git\"]\n", "invalid package name"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@\"]\n", "invalid source qualifier"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@https://example.com/r|x\"]\n", "invalid source qualifier"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@https://example.com/r git\"]\n", "invalid source qualifier"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@#sub\"]\n", "empty git URL"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@https://example.com/r.git#\"]\n", "invalid subdir"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@https://example.com/r.git#.\"]\n", "invalid subdir"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@https://example.com/r.git#../x\"]\n", "invalid subdir"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@https://example.com/r.git#/abs\"]\n", "invalid subdir"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"leaf@path:rel/dir\"]\n", "invalid path source qualifier"),
     ("[package]\nname = \"a\"\n[native]\nother = [\"x\"]\n", "unknown key"),
     ("[package]\nname = \"a\"\n[native]\nallow_deps = \"ext_a\"\n", "string array"),
     ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"a\"]\nallow_deps = [\"b\"]\n", "duplicate key"),
@@ -2582,4 +2615,52 @@ test "workspace.overrides parses quoted URLs and validates rev/tag/branch/duplic
       }
     }
   }
+}
+
+///|
+test "pkg_git_repo_key_authority_is_what_git_and_curl_read" {
+  let t = pkg_git_repo_key("https://trusted.example/org/leaf.git")
+  let same = [
+    "https://user%40corp@trusted.example/org/leaf",
+    "https://user:p%2Fw@trusted.example/org/leaf.git",
+    "https://trusted.example:443/org/leaf/",
+    "ssh://git@trusted.example/org/leaf.git",
+    "ssh://git@trusted.example:22/org/leaf",
+    "ssh://alice%40corp@trusted.example/org/leaf",
+    "ssh://alice@corp.example@trusted.example/org/leaf",
+    "git@trusted.example:org/leaf.git",
+  ]
+  for u in same { mf_check(pkg_git_repo_key(u) == t, "same repository: " + u) }
+  let other = [
+    "https://evil.example?@trusted.example/org/leaf.git",
+    "https://evil.example#@trusted.example/org/leaf.git",
+    "https://evil.example/?@trusted.example/org/leaf.git",
+    "https://evil.example\\@trusted.example/org/leaf.git",
+    "https://'@evil.example/a'@trusted.example/org/leaf.git",
+    "https://\"@evil.example/a\"@trusted.example/org/leaf.git",
+    "ssh://git@evil.example%2F@trusted.example/org/leaf.git",
+    "ssh://evil.example%2forg%2fleaf.git%2f@trusted.example/org/leaf.git",
+    "ssh://git@[evil.example]@trusted.example/org/leaf.git",
+    "ssh://[evil.example]@trusted.example/org/leaf.git",
+    "ssh://%5Bevil.example%5D@trusted.example/org/leaf.git",
+    "ssh://[evil.example]:22@trusted.example/org/leaf.git",
+    "ssh://[evil.example@trusted.example/org/leaf.git",
+    "ssh://'@evil.example/a'@trusted.example/org/leaf.git",
+    "git://[evil.example]@trusted.example/org/leaf.git",
+    "git@[evil.example]@trusted.example:org/leaf.git",
+    "'git@evil.example:x'@trusted.example:org/leaf.git",
+    "https::https://evil.example?@trusted.example/org/leaf.git",
+    "http::https://evil.example?@trusted.example/org/leaf.git",
+    "https::https://evil.example#@trusted.example/org/leaf.git",
+    "https::https://evil.example/org/leaf.git",
+    "/tmp/drop/x://trusted.example/org/leaf.git",
+    "foo://trusted.example/org/leaf.git",
+  ]
+  for u in other { mf_check(pkg_git_repo_key(u) != t, "another host: " + u) }
+  mf_check(pkg_git_repo_key("https://evil.example\\@trusted.example/org/leaf.git").contains("raw:"), "backslash in https authority rejected")
+  mf_check(pkg_git_repo_key("https::https://evil.example/org/leaf.git").contains("raw:"), "unknown helper scheme rejected")
+  mf_check(pkg_git_repo_key("/tmp/drop/x://trusted.example/org/leaf.git").contains("raw:"), "bundle path with :// rejected")
+  mf_check(pkg_git_repo_key("ssh://git@[::1]:/org/leaf.git").contains("raw:"), "empty bracketed port rejected")
+  mf_check(pkg_git_repo_key("ssh://git@[::1]:2222/org/leaf.git") == pkg_git_repo_key("ssh://[::1]:2222/org/leaf"), "IPv6 with a port")
+  mf_check(pkg_git_repo_key("https://[::1]:8443/org/leaf.git") == "net:[::1]:8443/org/leaf", "IPv6 over https")
 }
