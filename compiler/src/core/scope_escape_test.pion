@@ -1219,3 +1219,501 @@ test "move parameter: a payload-less variant of an imported enum is fresh" {
   let json = check_result_to_json(app("l::shared").diagnostics)
   assert_true(json.contains("E_NOT_SEND"), json)
 }
+
+///|
+test "move receiver: dot-calls check inherent, trait, generic, and undeclared impl receivers" {
+  // 1. Inherent method (`b1.pion` equivalent and variations)
+  let inh_prefix =
+    #|struct Bag { mut n : Int }
+    #|struct B { b : Bag }
+    #|struct W { b : B }
+    #|struct S { n : Int }
+    #|struct SB { s : Strong[Int] }
+    #|fn B::extra(move b : B) -> Int { let _ = Mutex::new(move b); 1 }
+    #|fn B::take(move b : B, x : Int) -> Int { let _ = Mutex::new(move b); x }
+    #|fn S::extra(move s : S) -> Int { let _ = Mutex::new(move s); 1 }
+    #|fn SB::extra(move sb : SB) -> Int { let _ = sb; 1 }
+    #|
+  let inh_reject = [
+    ("aliased", "fn main(w : World) -> Unit { let bag = Bag::{ n: 1 }\n  let b = B::{ b: bag }\n  io_println(w, \"\\{b.extra()} \\{bag.n}\") }", ""),
+    ("aliased_move", "fn main(w : World) -> Unit { let bag = Bag::{ n: 1 }\n  let b = B::{ b: bag }\n  io_println(w, \"\\{(move b).extra()} \\{bag.n}\") }", ""),
+    ("unique_bare", "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  io_println(w, \"\\{b.extra()}\") }", "B::extra(move b)"),
+    ("arg_after_recv", "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  io_println(w, \"\\{b.take(42)}\") }", "B::take(move b, ...)"),
+    ("fresh_strong", "fn main(w : World) -> Unit { let _ = SB::{ s: Strong::new(1) }.extra() }", "Strong"),
+    ("field_expr", "fn main(w : World) -> Unit { let x = W::{ b: B::{ b: Bag::{ n: 1 } } }\n  let _ = x.b.extra() }", "B::extra(move x)"),
+  ]
+  for pair in inh_reject {
+    let (label, body, want) = pair
+    let cr = check_source_files("testpkg", ["test.pion"], [inh_prefix + body])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(json.contains("E_NOT_SEND") && !json.contains("\"edits\""), label + ": " + json)
+    if want != "" {
+      assert_true(json.contains(want), label + " want " + want + ": " + json)
+    }
+    if label == "unique_bare" {
+      assert_true(json.contains("(move b).extra(...)"), label + ": " + json)
+    }
+    if label == "arg_after_recv" {
+      assert_true(json.contains("(move b).take(...)"), label + ": " + json)
+    }
+  }
+  let inh_ok = [
+    "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  io_println(w, \"\\{(move b).extra()}\") }",
+    "fn main(w : World) -> Unit { io_println(w, \"\\{B::{ b: Bag::{ n: 1 } }.extra()}\") }",
+    "fn main(w : World) -> Unit { let s = S::{ n: 1 }\n  io_println(w, \"\\{s.extra()}\") }",
+  ]
+  for body in inh_ok {
+    let cr = check_source_files("testpkg", ["test.pion"], [inh_prefix + body])
+    assert_true(cr.diagnostics.length() == 0, body + ": " + check_result_to_json(cr.diagnostics))
+  }
+  for uaf in [
+    "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  io_println(w, \"\\{(move b).extra()} \\{b.b.n}\") }",
+    "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  io_println(w, \"\\{(move b).take(b.b.n)}\") }",
+  ] {
+    let cr = check_source_files("testpkg", ["test.pion"], [inh_prefix + uaf])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(json.contains("E_USE_AFTER_MOVE"), uaf + ": " + json)
+  }
+
+  // 2. Trait declaring `move b : Self` and 3. Generic type parameter (`b6.pion`)
+  let tr_prefix =
+    #|struct Bag { mut n : Int }
+    #|struct B { b : Bag }
+    #|trait T { fn extra(move b : Self) -> Int }
+    #|impl T for B { fn extra(move b : B) -> Int { let _ = Mutex::new(move b); 1 } }
+    #|
+  let tr_aliased = check_source_files("testpkg", ["test.pion"], [tr_prefix + "fn main(w : World) -> Unit { let bag = Bag::{ n: 1 }\n  let b = B::{ b: bag }\n  io_println(w, \"\\{b.extra()} \\{bag.n}\") }"])
+  let tr_aliased_json = check_result_to_json(tr_aliased.diagnostics)
+  assert_true(tr_aliased_json.contains("E_NOT_SEND") && !tr_aliased_json.contains("\"edits\""), tr_aliased_json)
+  let tr_bare = check_source_files("testpkg", ["test.pion"], [tr_prefix + "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  io_println(w, \"\\{b.extra()}\") }"])
+  let tr_bare_json = check_result_to_json(tr_bare.diagnostics)
+  assert_true(tr_bare_json.contains("E_NOT_SEND") && !tr_bare_json.contains("\"edits\"") && tr_bare_json.contains("T::extra(move b)") && tr_bare_json.contains("(move b).extra(...)"), tr_bare_json)
+  let tr_ok = check_source_files("testpkg", ["test.pion"], [tr_prefix + "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  io_println(w, \"\\{(move b).extra()}\") }"])
+  assert_true(tr_ok.diagnostics.length() == 0, check_result_to_json(tr_ok.diagnostics))
+  let tr_uaf = check_source_files("testpkg", ["test.pion"], [tr_prefix + "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  io_println(w, \"\\{(move b).extra()} \\{b.b.n}\") }"])
+  assert_true(check_result_to_json(tr_uaf.diagnostics).contains("E_USE_AFTER_MOVE"), check_result_to_json(tr_uaf.diagnostics))
+
+  let gen_bad = check_source_files("testpkg", ["test.pion"], [tr_prefix + "fn go[X : T](x : X) -> Int { x.extra() }\nfn main(w : World) -> Unit { let bag = Bag::{ n: 1 }\n  let b = B::{ b: bag }\n  io_println(w, \"\\{go(b)} \\{bag.n}\") }"])
+  let gen_bad_json = check_result_to_json(gen_bad.diagnostics)
+  assert_true(gen_bad_json.contains("E_NOT_SEND") && !gen_bad_json.contains("\"edits\"") && gen_bad_json.contains("T::extra(move x)") && gen_bad_json.contains("(move x).extra(...)"), gen_bad_json)
+  let gen_send = check_source_files("testpkg", ["test.pion"], [tr_prefix + "fn go[X : T + Send](x : X) -> Int { x.extra() }\nfn main(w : World) -> Unit { let _ = w }"])
+  assert_true(gen_send.diagnostics.length() == 0, check_result_to_json(gen_send.diagnostics))
+  let gen_move_ok = check_source_files("testpkg", ["test.pion"], [tr_prefix + "fn go[X : T](move x : X) -> Int { (move x).extra() }\nfn main(w : World) -> Unit { let _ = go(B::{ b: Bag::{ n: 1 } }) }"])
+  assert_true(gen_move_ok.diagnostics.length() == 0, check_result_to_json(gen_move_ok.diagnostics))
+  let gen_move_uaf = check_source_files("testpkg", ["test.pion"], [tr_prefix + "fn go[X : T](move x : X) -> Int { let r = (move x).extra()\n  let _ = x\n  r }\nfn main(w : World) -> Unit { let _ = go(B::{ b: Bag::{ n: 1 } }) }"])
+  assert_true(check_result_to_json(gen_move_uaf.diagnostics).contains("E_USE_AFTER_MOVE"), check_result_to_json(gen_move_uaf.diagnostics))
+
+  // 4. Undeclared extra method in `impl` (`a2.pion`)
+  let a2_prefix =
+    #|struct Bag { mut n : Int }
+    #|struct A { n : Int }
+    #|struct B { b : Bag }
+    #|trait T { fn m(self : Self) -> Int }
+    #|impl T for A { fn m(self : A) -> Int { self.n }
+    #|  fn extra(self : A) -> Int { self.n } }
+    #|impl T for B { fn m(self : B) -> Int { self.b.n }
+    #|  fn extra(move b : B) -> Int { let _ = Mutex::new(move b); 1 } }
+    #|
+  let a2_bad = check_source_files("testpkg", ["test.pion"], [a2_prefix + "fn main(w : World) -> Unit { let bag = Bag::{ n: 1 }\n  let b = B::{ b: bag }\n  io_println(w, \"\\{b.extra()} \\{bag.n}\") }"])
+  let a2_bad_json = check_result_to_json(a2_bad.diagnostics)
+  assert_true(a2_bad_json.contains("E_NOT_SEND") && !a2_bad_json.contains("\"edits\"") && a2_bad_json.contains("T::extra(move b)"), a2_bad_json)
+  let a2_alias_mv = check_source_files("testpkg", ["test.pion"], [a2_prefix + "fn main(w : World) -> Unit { let bag = Bag::{ n: 1 }\n  let b = B::{ b: bag }\n  io_println(w, \"\\{(move b).extra()} \\{bag.n}\") }"])
+  assert_true(check_result_to_json(a2_alias_mv.diagnostics).contains("E_NOT_SEND"), check_result_to_json(a2_alias_mv.diagnostics))
+  let a2_ok = check_source_files("testpkg", ["test.pion"], [a2_prefix + "fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }\n  let a = A::{ n: 2 }\n  io_println(w, \"\\{(move b).extra()} \\{a.extra()}\") }"])
+  assert_true(a2_ok.diagnostics.length() == 0, check_result_to_json(a2_ok.diagnostics))
+
+  // 5. Generic inherent method (`Box[Int]` is `Send`, `Box[Bag]` is not)
+  let gi_prefix =
+    #|struct Bag { mut n : Int }
+    #|struct Box[T] { v : T }
+    #|fn Box::ship[T](move x : Box[T]) -> Int { let _ = x; 1 }
+    #|
+  let gi_int = check_source_files("testpkg", ["test.pion"], [gi_prefix + "fn main(w : World) -> Unit { let bx = Box::{ v: 1 }\n  let _ = bx.ship() }"])
+  assert_true(gi_int.diagnostics.length() == 0, check_result_to_json(gi_int.diagnostics))
+  let gi_bag = check_source_files("testpkg", ["test.pion"], [gi_prefix + "fn main(w : World) -> Unit { let bag = Bag::{ n: 1 }\n  let bx = Box::{ v: bag }\n  let _ = bx.ship()\n  let _ = bag.n }"])
+  assert_true(check_result_to_json(gi_bag.diagnostics).contains("E_NOT_SEND"), check_result_to_json(gi_bag.diagnostics))
+  let gi_bag_bare = check_source_files("testpkg", ["test.pion"], [gi_prefix + "fn main(w : World) -> Unit { let bx = Box::{ v: Bag::{ n: 1 } }\n  let _ = bx.ship() }"])
+  let gi_bag_bare_json = check_result_to_json(gi_bag_bare.diagnostics)
+  assert_true(gi_bag_bare_json.contains("E_NOT_SEND") && !gi_bag_bare_json.contains("\"edits\"") && gi_bag_bare_json.contains("Box::ship(move bx)"), gi_bag_bare_json)
+  let gi_bag_ok = check_source_files("testpkg", ["test.pion"], [gi_prefix + "fn main(w : World) -> Unit { let bx = Box::{ v: Bag::{ n: 1 } }\n  let _ = (move bx).ship() }"])
+  assert_true(gi_bag_ok.diagnostics.length() == 0, check_result_to_json(gi_bag_ok.diagnostics))
+}
+
+///|
+test "move receiver: cross-package dot-calls reject without leaking canonical paths" {
+  let lib =
+    #|pub struct Bag { mut n : Int }
+    #|pub struct B { b : Bag }
+    #|pub fn B::extra(move b : B) -> Int { let _ = Mutex::new(move b); 1 }
+    #|pub trait T { fn t_extra(move b : Self) -> Int }
+    #|pub trait U { fn m(self : Self) -> Int }
+    #|impl T for B { fn t_extra(move b : B) -> Int { let _ = Mutex::new(move b); 1 } }
+    #|impl U for B { fn m(self : B) -> Int { self.b.n }
+    #|  fn u_extra(move b : B) -> Int { let _ = Mutex::new(move b); 1 } }
+    #|pub fn make_b() -> B { B::{ b: Bag::{ n: 1 } } }
+  let lib_cr = check_source_files_with_imports("lib", ["lib.pion"], [lib], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let lib_imp = imported_pkg_new("lib", lib_cr.tc)
+  for call in ["b.extra()", "b.t_extra()", "b.u_extra()"] {
+    let app = "import \"lib\" as l\nfn main(w : World) -> Unit { let b = l::make_b()\n  let _ = " + call + "\n  let _ = w }"
+    let cr = check_source_files_with_imports("app", ["app.pion"], [app], [lib_imp], true)
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_NOT_SEND" && !json.contains("\"edits\""), call + ": " + json)
+    let fix = cr.diagnostics[0].fixit
+    if call == "b.extra()" {
+      assert_true(fix.contains("(move b).extra(...)") && !fix.contains("lib::B::extra"), call + ": " + fix)
+    }
+    if call == "b.t_extra()" {
+      assert_true(fix.contains("l::T::t_extra(move b)"), call + ": " + fix)
+    }
+  }
+  let mid = "import \"lib\" as l\npub fn mk() -> l::B { l::make_b() }"
+  let mid_cr = check_source_files_with_imports("mid", ["mid.pion"], [mid], [lib_imp], true)
+  assert_true(mid_cr.diagnostics.length() == 0, check_result_to_json(mid_cr.diagnostics))
+  let mid_imp = imported_pkg_new("mid", mid_cr.tc)
+  let app_far = "import \"mid\" as m\nfn main(w : World) -> Unit { let b = m::mk()\n  let _ = b.t_extra()\n  let _ = w }"
+  let far_cr = check_source_files_with_imports("app", ["app.pion"], [app_far], [mid_imp], true)
+  let far_json = check_result_to_json(far_cr.diagnostics)
+  assert_true(far_cr.diagnostics.length() == 1 && far_cr.diagnostics[0].code == "E_NOT_SEND" && !far_json.contains("\"edits\""), far_json)
+  assert_true(far_cr.diagnostics[0].fixit.contains("(move b).t_extra(...)") && !far_cr.diagnostics[0].fixit.contains("lib::T::t_extra"), far_cr.diagnostics[0].fixit)
+}
+
+///|
+test "move receiver: unresolved type args still reject Strong/Weak and late !Send, and labeled self skips static fix-it" {
+  // P1-A: receiver already holds a known Strong/Weak while another type arg is unresolved
+  let p1a_reject = [
+    ("strong_nongeneric", "struct H[T] { s : Strong[Int], tag : Option[T] }\nfn H::take(move h : H[Int]) -> Unit { let _ = h }\nfn f() -> Unit { H::{ s: Strong::new(1), tag: None }.take() }", "Strong"),
+    ("weak_nongeneric", "struct H[T] { w : Weak[Int], tag : Option[T] }\nfn H::take(move h : H[Int]) -> Unit { let _ = h }\nfn f() -> Unit { let s = Strong::new(1)\n  H::{ w: s.downgrade(), tag: None }.take() }", "Weak"),
+    ("strong_generic", "struct H[T] { s : Strong[Int], tag : Option[T] }\nfn H::take[T](move h : H[T], x : T) -> Unit { let _ = h; let _ = x }\nfn f() -> Unit { H::{ s: Strong::new(1), tag: None }.take(1) }", "Strong"),
+    ("weak_generic", "struct H[T] { w : Weak[Int], tag : Option[T] }\nfn H::take[T](move h : H[T], x : T) -> Unit { let _ = h; let _ = x }\nfn f() -> Unit { let s = Strong::new(1)\n  H::{ w: s.downgrade(), tag: None }.take(1) }", "Weak"),
+  ]
+  for row in p1a_reject {
+    let (label, src, want) = row
+    let cr = check_source_files("testpkg", ["test.pion"], [src])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() >= 1 && json.contains("E_NOT_SEND") && json.contains(want), label + ": " + json)
+  }
+
+  // P1-B1: non-generic method signature fills W[?] -> W[Weak[Int]] / W[Strong[Int]]
+  let p1b1_reject = [
+    ("b1_weak", "struct W[T] { up : Option[T] }\nfn W::take(move w : W[Weak[Int]]) -> Unit { let _ = w }\nfn f() -> Unit { W::{ up: None }.take() }", "Weak"),
+    ("b1_strong", "struct W[T] { up : Option[T] }\nfn W::take(move w : W[Strong[Int]]) -> Unit { let _ = w }\nfn f() -> Unit { W::{ up: None }.take() }", "Strong"),
+  ]
+  for row in p1b1_reject {
+    let (label, src, want) = row
+    let cr = check_source_files("testpkg", ["test.pion"], [src])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() >= 1 && json.contains("E_NOT_SEND") && json.contains(want), label + ": " + json)
+  }
+
+  // P1-B2: generic method infers W[?] from later argument; handle-bearing package still accepts W[Int] and fresh W[Bag]
+  let b2_prefix =
+    #|struct Bag { mut n : Int }
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[T](move w : W[T], t : T) -> Unit { let _ = w; let _ = t }
+    #|
+  let p1b2_reject = [
+    ("b2_weak", "fn g(v : Weak[Int]) -> Unit { W::{ up: None }.take(v) }", "Weak"),
+    ("b2_strong", "fn g(v : Strong[Int]) -> Unit { W::{ up: None }.take(v) }", "Strong"),
+    ("b2_aliased_bag", "fn g(bag : Bag) -> Unit { let w = W::{ up: None }\n  w.take(bag)\n  let _ = w }", "W::take(move w, ...)"),
+    ("b2_aliased_typed_bag", "fn g(bag : Bag) -> Unit { let w : W[Bag] = W::{ up: None }\n  let w2 = w\n  w.take(bag)\n  let _ = w2 }", "W::take(move w, ...)"),
+  ]
+  for row in p1b2_reject {
+    let (label, body, want) = row
+    let cr = check_source_files("testpkg", ["test.pion"], [b2_prefix + body])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() >= 1 && json.contains("E_NOT_SEND") && json.contains(want), label + ": " + json)
+  }
+  let p1b2_ok =
+    #|struct Bag { mut n : Int }
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[T](move w : W[T], t : T) -> Unit { let _ = w; let _ = t }
+    #|fn ok_int(s : Strong[Int]) -> Unit { let _ = s; W::{ up: None }.take(1) }
+    #|fn ok_fresh_bag() -> Unit { W::{ up: None }.take(Bag::{ n: 1 }) }
+    #|
+  let ok_cr = check_source_files("testpkg", ["test.pion"], [p1b2_ok])
+  assert_true(ok_cr.diagnostics.length() == 0, check_result_to_json(ok_cr.diagnostics))
+
+  // P2: labeled inherent first parameter must not suggest positional `B::take(move b)`
+  let p2_src =
+    #|struct Bag { mut n : Int }
+    #|struct B { b : Bag }
+    #|fn B::take(move p~ : B) -> Int { let _ = Mutex::new(move p); 1 }
+    #|fn main(w : World) -> Unit { let b = B::{ b: Bag::{ n: 1 } }
+    #|  io_println(w, "\{b.take()}") }
+    #|
+  let p2_cr = check_source_files("testpkg", ["test.pion"], [p2_src])
+  let p2_json = check_result_to_json(p2_cr.diagnostics)
+  assert_true(p2_cr.diagnostics.length() == 1 && p2_cr.diagnostics[0].code == "E_NOT_SEND" && !p2_json.contains("\"edits\""), p2_json)
+  let p2_fix = p2_cr.diagnostics[0].fixit
+  assert_true(p2_fix.contains("(move b).take(...)") && !p2_fix.contains("B::take(move b)"), p2_fix)
+}
+
+///|
+test "move receiver: late refinement covers mut !Send, Never/partial types, and outer relay" {
+  // Case 1: initially non-Send (`mut`) unresolved generic receiver still rechecks after refinement
+  let c1_prefix =
+    #|struct W[T] { mut up : Option[T] }
+    #|fn W::take[T](move w : W[T], t : T) -> Unit { let _ = w; let _ = t }
+    #|
+  for row in [
+    ("c1_weak", "fn g(v : Weak[Int]) -> Unit { W::{ up: None }.take(v) }", "W[Weak[Int]]"),
+    ("c1_strong", "fn g(v : Strong[Int]) -> Unit { W::{ up: None }.take(v) }", "W[Strong[Int]]"),
+  ] {
+    let (label, body, want_ty) = row
+    let cr = check_source_files("testpkg", ["test.pion"], [c1_prefix + body])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() == 1, label + ": " + json)
+    let d = cr.diagnostics[0]
+    assert_true(d.code == "E_NOT_SEND" && d.line == 3 && d.found == want_ty && d.message.contains("handles belong to one thread, even with `move`"), label + ": " + json)
+  }
+  let c1_opaque =
+    #|struct W[T] { mut up : Option[T], f : () -> Unit }
+    #|fn W::take[T](move w : W[T], t : T) -> Unit { let _ = w; let _ = t }
+    #|
+  for row in [
+    ("c1_opaque_hole", "fn g(s : Strong[Int]) -> Unit { let _ = s; W::{ up: None, f: fn() {} }.take(1) }"),
+    ("c1_opaque_some", "fn g(s : Strong[Int]) -> Unit { let _ = s; W::{ up: Some(1), f: fn() {} }.take(1) }"),
+  ] {
+    let (label, body) = row
+    let cr = check_source_files("testpkg", ["test.pion"], [c1_opaque + body])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() == 1, label + ": " + json)
+    let d = cr.diagnostics[0]
+    assert_true(d.code == "E_NOT_SEND" && d.line == 3 && d.found == "W[Int]" && d.message.contains("may hide a `Strong` / `Weak` handle"), label + ": " + json)
+  }
+
+  // Case 2a: refined type containing `Option[Never]` still fills hole and rejects handle
+  let c2a_prefix =
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[T](move w : W[T], t : T) -> Unit { let _ = w; let _ = t }
+    #|
+  for row in [
+    ("c2a_fresh", "fn g(v : (Weak[Int], Option[Never])) -> Unit { W::{ up: None }.take(v) }", 3),
+    ("c2a_let", "fn g(v : (Weak[Int], Option[Never])) -> Unit {\n  let w = W::{ up: None }\n  w.take(v)\n  let _ = w }", 5),
+  ] {
+    let (label, body, want_line) = row
+    let cr = check_source_files("testpkg", ["test.pion"], [c2a_prefix + body])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() == 1, label + ": " + json)
+    let d = cr.diagnostics[0]
+    assert_true(d.code == "E_NOT_SEND" && d.line == want_line && d.found.contains("Weak[Int]") && d.message.contains("handles belong to one thread, even with `move`"), label + ": " + json)
+  }
+
+  // Case 2b: partially resolved `W[Weak[Int], ?]` / `W[Strong[Int], ?]` still rejects handle
+  let c2b_prefix =
+    #|struct W[A, B] { up : Option[A], tag : Option[B] }
+    #|fn W::take[A, B](move w : W[A, B], t : A) -> Unit { let _ = w; let _ = t }
+    #|
+  for row in [
+    ("c2b_weak", "fn g(v : Weak[Int]) -> Unit { W::{ up: None, tag: None }.take(v) }", "Weak[Int]", 3),
+    ("c2b_strong", "fn g(v : Strong[Int]) -> Unit { W::{ up: None, tag: None }.take(v) }", "Strong[Int]", 3),
+    ("c2b_let_weak", "fn g(v : Weak[Int]) -> Unit {\n  let w = W::{ up: None, tag: None }\n  w.take(v)\n  let _ = w }", "Weak[Int]", 5),
+  ] {
+    let (label, body, want_ty, want_line) = row
+    let cr = check_source_files("testpkg", ["test.pion"], [c2b_prefix + body])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() == 1, label + ": " + json)
+    let d = cr.diagnostics[0]
+    assert_true(d.code == "E_NOT_SEND" && d.line == want_line && d.found.contains(want_ty) && d.message.contains("handles belong to one thread, even with `move`"), label + ": " + json)
+  }
+
+  // Case 3: outer array / if refines receiver via `tc_refine_relay`
+  let c3_prefix =
+    #|struct Bag { mut n : Int }
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[T](move w : W[T]) -> Option[T] { w.up }
+    #|
+  for row in [
+    ("c3_arr_first", "fn g(v : Option[Weak[Int]]) -> Unit { let _ = [W::{ up: None }.take(), v] }"),
+    ("c3_arr_second", "fn g(v : Option[Weak[Int]]) -> Unit { let _ = [v, W::{ up: None }.take()] }"),
+    ("c3_if", "fn g(cond : Bool, v : Option[Weak[Int]]) -> Unit { let _ = if cond { W::{ up: None }.take() } else { v } }"),
+  ] {
+    let (label, body) = row
+    let cr = check_source_files("testpkg", ["test.pion"], [c3_prefix + body])
+    let json = check_result_to_json(cr.diagnostics)
+    assert_true(cr.diagnostics.length() == 1, label + ": " + json)
+    let d = cr.diagnostics[0]
+    assert_true(d.code == "E_NOT_SEND" && d.line == 4 && d.found == "W[Weak[Int]]" && d.message.contains("handles belong to one thread, even with `move`"), label + ": " + json)
+  }
+  let c3_ok =
+    #|fn ok_arr1(v : Option[Int]) -> Unit { let _ = [W::{ up: None }.take(), v] }
+    #|fn ok_arr2(v : Option[Int]) -> Unit { let _ = [v, W::{ up: None }.take()] }
+    #|fn ok_if(cond : Bool, v : Option[Int]) -> Unit { let _ = if cond { W::{ up: None }.take() } else { v } }
+    #|fn ok_fresh_bag(v_bag : Option[Bag]) -> Unit { let _ = [W::{ up: None }.take(), v_bag] }
+    #|
+  let c3_ok_cr = check_source_files("testpkg", ["test.pion"], [c3_prefix + c3_ok])
+  assert_true(c3_ok_cr.diagnostics.length() == 0, check_result_to_json(c3_ok_cr.diagnostics))
+
+  let c3_aliased_bag =
+    #|fn g(v_bag : Option[Bag]) -> Unit {
+    #|  let w = W::{ up: None }
+    #|  let _ = [w.take(), v_bag]
+    #|  let _ = w }
+    #|
+  let c3_bag_cr = check_source_files("testpkg", ["test.pion"], [c3_prefix + c3_aliased_bag])
+  let c3_bag_json = check_result_to_json(c3_bag_cr.diagnostics)
+  assert_true(c3_bag_cr.diagnostics.length() == 1, c3_bag_json)
+  let c3_d = c3_bag_cr.diagnostics[0]
+  assert_true(c3_d.code == "E_NOT_SEND" && c3_d.line == 6 && c3_d.found == "W[Bag]" && c3_d.fixit.contains("W::take(move w"), c3_bag_json)
+}
+
+///|
+test "move receiver: masked opaque fields, late-pass cycles, EMove relay, and pending EMove calls" {
+  // P1-3: known opaque (`fn`/`dyn`) fields reject immediately even when another type arg stays `?`
+  let opq1 =
+    #|struct W[T] { mut up : Option[T], f : () -> Unit }
+    #|fn W::take[T](move w : W[T]) -> Unit { let _ = w }
+    #|fn g(s : Strong[Int]) -> Unit { let _ = s; W::{ up: None, f: fn() {} }.take() }
+  let opq1_cr = check_source_files("testpkg", ["test.pion"], [opq1])
+  let opq1_json = check_result_to_json(opq1_cr.diagnostics)
+  assert_true(opq1_cr.diagnostics.length() == 1 && opq1_cr.diagnostics[0].code == "E_NOT_SEND" && opq1_cr.diagnostics[0].line == 3 && opq1_cr.diagnostics[0].message.contains("may hide a `Strong` / `Weak` handle"), opq1_json)
+
+  let opq2 =
+    #|struct W[A, B] { a : Option[A], b : Option[B], f : () -> Unit }
+    #|fn W::take[A, B](move w : W[A, B], x : A) -> Unit { let _ = w; let _ = x }
+    #|fn g(s : Strong[Int]) -> Unit { let _ = s; W::{ a: None, b: None, f: fn() {} }.take(1) }
+  let opq2_cr = check_source_files("testpkg", ["test.pion"], [opq2])
+  let opq2_json = check_result_to_json(opq2_cr.diagnostics)
+  assert_true(opq2_cr.diagnostics.length() == 1 && opq2_cr.diagnostics[0].code == "E_NOT_SEND" && opq2_cr.diagnostics[0].line == 3 && opq2_cr.diagnostics[0].message.contains("may hide a `Strong` / `Weak` handle"), opq2_json)
+
+  let plain_hole =
+    #|struct P[T] { mut up : Option[T] }
+    #|fn P::take[T](move w : P[T]) -> Unit { let _ = w }
+    #|fn g(s : Strong[Int]) -> Unit { let _ = s; P::{ up: None }.take() }
+  let plain_cr = check_source_files("testpkg", ["test.pion"], [plain_hole])
+  let plain_json = check_result_to_json(plain_cr.diagnostics)
+  assert_true(!plain_json.contains("E_NOT_SEND"), plain_json)
+
+  // P1-1: cyclic self-refinement terminates with E_MISSING_TYPE; cross-class escalation still rejects
+  let cyc =
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[T](move w : W[T], x : T) -> Unit { let _ = w; let _ = x }
+    #|fn g() -> Unit { for w in [W::{ up: None }] { w.take(w) } }
+  let cyc_cr = check_source_files("testpkg", ["test.pion"], [cyc])
+  let cyc_json = check_result_to_json(cyc_cr.diagnostics)
+  assert_true(cyc_json.contains("E_MISSING_TYPE"), cyc_json)
+
+  let esc =
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[A, B](move w : W[(A, Option[B])], x : A) -> Unit { let _ = w; let _ = x }
+    #|fn g(v : Weak[Int]) -> Unit { W::{ up: None }.take(v) }
+  let esc_cr = check_source_files("testpkg", ["test.pion"], [esc])
+  let esc_json = check_result_to_json(esc_cr.diagnostics)
+  assert_true(esc_cr.diagnostics.length() == 1 && esc_cr.diagnostics[0].code == "E_NOT_SEND" && esc_cr.diagnostics[0].line == 3 && esc_cr.diagnostics[0].found.contains("Weak[Int]") && esc_cr.diagnostics[0].message.contains("handles belong to one thread, even with `move`"), esc_json)
+
+  // P1-2: explicit `(move w).take()` outer array relay in loop rejects Weak and aliased Bag
+  let mv_relay =
+    #|struct Bag { mut n : Int }
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[T](move w : W[T]) -> Option[T] { w.up }
+    #|
+  let mv_weak_cr = check_source_files("testpkg", ["test.pion"], [mv_relay + "fn g(v : Option[Weak[Int]]) -> Unit { for w in [W::{ up: None }] { let _ = [(move w).take(), v] } }"])
+  let mv_weak_json = check_result_to_json(mv_weak_cr.diagnostics)
+  assert_true(mv_weak_cr.diagnostics.length() == 1 && mv_weak_cr.diagnostics[0].code == "E_NOT_SEND" && mv_weak_cr.diagnostics[0].line == 4 && mv_weak_cr.diagnostics[0].found == "W[Weak[Int]]" && mv_weak_cr.diagnostics[0].message.contains("handles belong to one thread, even with `move`"), mv_weak_json)
+
+  let mv_bag_cr = check_source_files("testpkg", ["test.pion"], [mv_relay + "fn g(v : Option[Bag]) -> Unit { for w in [W::{ up: None }] { let _ = [(move w).take(), v] } }"])
+  let mv_bag_json = check_result_to_json(mv_bag_cr.diagnostics)
+  assert_true(mv_bag_cr.diagnostics.length() == 1 && mv_bag_cr.diagnostics[0].code == "E_NOT_SEND" && mv_bag_cr.diagnostics[0].line == 4 && mv_bag_cr.diagnostics[0].found == "W[Bag]", mv_bag_json)
+
+  // Associated false reject: pending `let w` consumed via `(move w).take(...)`
+  let pend_prefix =
+    #|struct Bag { mut n : Int }
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[T](move w : W[T], x : T) -> Unit { let _ = w; let _ = x }
+    #|
+  for body in [
+    "fn g() -> Unit { let w = W::{ up: None }\n  let _ = (move w).take(1) }",
+    "fn g(v : Option[Never]) -> Unit { let w = W::{ up: None }\n  let _ = (move w).take(v) }",
+    "fn g() -> Unit { let w = W::{ up: None }\n  let _ = (move w).take(Bag::{ n: 1 }) }",
+  ] {
+    let cr = check_source_files("testpkg", ["test.pion"], [pend_prefix + body])
+    assert_true(cr.diagnostics.length() == 0, body + ": " + check_result_to_json(cr.diagnostics))
+  }
+
+  // R5 P1-A: Send -> !Send escalation with constant hole count and cross-class still rechecks
+  let send_esc =
+    #|struct Bag { mut n : Int }
+    #|struct W[T] { up : Option[T] }
+    #|fn W::take[A, B](move w : W[(A, Option[B])], x : A) -> Unit { let _ = w; let _ = x }
+    #|fn g(v : Bag) -> Unit {
+    #|  for w in [W::{ up: None }] {
+    #|    w.take(v)
+    #|  }
+    #|}
+  let send_esc_cr = check_source_files("testpkg", ["test.pion"], [send_esc])
+  let send_esc_json = check_result_to_json(send_esc_cr.diagnostics)
+  assert_true(send_esc_cr.diagnostics.length() == 1 && send_esc_cr.diagnostics[0].code == "E_NOT_SEND" && send_esc_cr.diagnostics[0].line == 6, send_esc_json)
+
+  // R5 P1-B: retry cap exhaustion fails closed with E_MISSING_TYPE (8 intermediate bindings); 7 still reports E_NOT_SEND
+  let chain_prefix =
+    #|struct Bag { mut n : Int }
+    #|struct S[A, B] { a : Option[A], b : Option[B] }
+    #|fn S::take[A, B](move s : S[A, B], x : S[A, B]) -> Unit { let _ = s; let _ = x }
+    #|fn S::seed[A, B](move s : S[A, B], x : A) -> Unit { let _ = s; let _ = x }
+    #|
+  let chain_9 =
+    #|fn f(v : Int) -> Unit {
+    #|  for w in [S::{ a: None, b: None }] {
+    #|    for a in [S::{ a: None, b: None }] {
+    #|      for b in [S::{ a: None, b: None }] {
+    #|        for c in [S::{ a: None, b: None }] {
+    #|          for d in [S::{ a: None, b: None }] {
+    #|            for e in [S::{ a: None, b: None }] {
+    #|              for f1 in [S::{ a: None, b: None }] {
+    #|                for g1 in [S::{ a: None, b: None }] {
+    #|                  for h in [S::{ a: None, b: None }] {
+    #|                    w.take(a)
+    #|                    a.take(b)
+    #|                    b.take(c)
+    #|                    c.take(d)
+    #|                    d.take(e)
+    #|                    e.take(f1)
+    #|                    f1.take(g1)
+    #|                    g1.take(h)
+    #|                    h.seed(v)
+    #|                  }
+    #|                }
+    #|              }
+    #|            }
+    #|          }
+    #|        }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  let chain_9_cr = check_source_files("testpkg", ["test.pion"], [chain_prefix + chain_9])
+  let chain_9_json = check_result_to_json(chain_9_cr.diagnostics)
+  assert_true(chain_9_cr.diagnostics.length() > 0 && chain_9_cr.diagnostics[0].code == "E_MISSING_TYPE" && chain_9_cr.diagnostics[0].line == 5 && chain_9_cr.diagnostics[0].message.contains("exceeded the retry limit"), chain_9_json)
+
+  let chain_8 =
+    #|fn f(v : Bag) -> Unit {
+    #|  for w in [S::{ a: None, b: None }] {
+    #|    for a in [S::{ a: None, b: None }] {
+    #|      for b in [S::{ a: None, b: None }] {
+    #|        for c in [S::{ a: None, b: None }] {
+    #|          for d in [S::{ a: None, b: None }] {
+    #|            for e in [S::{ a: None, b: None }] {
+    #|              for f1 in [S::{ a: None, b: None }] {
+    #|                for g1 in [S::{ a: None, b: None }] {
+    #|                  w.take(a)
+    #|                  a.take(b)
+    #|                  b.take(c)
+    #|                  c.take(d)
+    #|                  d.take(e)
+    #|                  e.take(f1)
+    #|                  f1.take(g1)
+    #|                  g1.seed(v)
+    #|                }
+    #|              }
+    #|            }
+    #|          }
+    #|        }
+    #|      }
+    #|    }
+    #|  }
+    #|}
+  let chain_8_cr = check_source_files("testpkg", ["test.pion"], [chain_prefix + chain_8])
+  let chain_8_json = check_result_to_json(chain_8_cr.diagnostics)
+  assert_true(chain_8_cr.diagnostics.length() >= 8 && chain_8_cr.diagnostics[0].code == "E_NOT_SEND" && chain_8_cr.diagnostics[0].line == 14 && chain_8_cr.diagnostics[0].found == "S[Bag, <error>]" && chain_8_cr.diagnostics[7].code == "E_NOT_SEND" && chain_8_cr.diagnostics[7].line == 21 && !chain_8_json.contains("exceeded the retry limit"), chain_8_json)
+}
