@@ -277,6 +277,25 @@ def find_rt_lib(pionc: str) -> str:
     return find_sibling(pionc, "PION_RT_LIB", ("libpionrt.a",))
 
 
+def find_simd_rt_lib(pionc: str) -> str:
+    p = env("PION_RT_SIMD_LIB")
+    if p in ("0", "none"):
+        return ""
+    if p:
+        return p if os.path.isfile(p) else ""
+    rt = find_rt_lib(pionc)
+    if rt:
+        cand = os.path.join(os.path.dirname(rt), "libpionrt_simd.a")
+        if os.path.isfile(cand):
+            return cand
+    if pionc:
+        d = os.path.dirname(pionc)
+        for cand in (os.path.join(d, "libpionrt_simd.a"), os.path.join(d, "..", "lib", "libpionrt_simd.a")):
+            if os.path.isfile(cand):
+                return cand
+    return ""
+
+
 def resolve_locks(spec: str):
     out = []
     for pat in re.split(r"[\n,]+", spec):
@@ -401,6 +420,7 @@ def builtin_keys(
         for label, path in (
             ("qbe", find_sibling(pionc, "PION_QBE", ("qbe", "qbe.exe"))),
             ("libpionrt.a", find_rt_lib(pionc)),
+            ("libpionrt_simd.a", find_simd_rt_lib(pionc)),
         ):
             if path:
                 lines.append(f"{label}\t{sha256_file(path).hexdigest()}")
@@ -1690,10 +1710,10 @@ def unpack_entries(raw, dest: str) -> str:
 
 
 def toolchain_files(root: str, plat: str):
-    """(pionc, qbe, libpionrt.a) paths a package for `plat` has (scripts/package-release.sh layout)."""
+    """(pionc, qbe, libpionrt.a, libpionrt_simd.a) paths a package for `plat` has (scripts/package-release.sh layout)."""
     exe = ".exe" if plat.startswith("windows-") else ""
     return (os.path.join(root, "bin", "pionc" + exe), os.path.join(root, "bin", "qbe" + exe),
-            os.path.join(root, "lib", "libpionrt.a"))
+            os.path.join(root, "lib", "libpionrt.a"), os.path.join(root, "lib", "libpionrt_simd.a"))
 
 
 def missing_files(root: str, plat: str):

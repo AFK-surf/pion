@@ -1240,8 +1240,9 @@ test "direct Apple ld argv" (w : World) {
     opts.libs.push("foo")
     let mut stub = ""
     let argv = fn() -> String {
+      let simd_arg = drv_resolve_simd_rt_lib(w, "arm64_apple", "/rt/libx.a")
       let (a, _) = drv_build_apple_ld_argv(
-        w, "arm64_apple", tools, "15.0", ["/o/a.o"], "/rt/libx.a", opts, "", "/o/out", "", false, false, "", stub,
+        w, "arm64_apple", tools, "15.0", ["/o/a.o"], "/rt/libx.a", opts, "", "/o/out", "", false, false, "", stub, simd_rt=simd_arg,
       )
       drv_join_char(a, " ")
     }
@@ -3679,8 +3680,52 @@ test "drv_static_members embeds SIMD archive members on demand and skips metadat
     let simd_ar = d + "/libsimd.a"
     let single_simd = d + "/single_simd.o"
     let bad_ar = d + "/bad.a"
-    let _ = fs_write(w, plain_obj, "plain-object")
-    let _ = fs_write(w, simd_obj, "ref:pion_simd_find_byte_str")
+    let mk_elf_sym_obj = fn(sym_name : String, shndx : Int, st_info : Int, extra_ro : String) -> Bytes {
+      let strtab_len = 1 + sym_name.length() + 1 + extra_ro.length()
+      let sym_off = 64
+      let sym_sz = 48
+      let str_off = sym_off + sym_sz
+      let sh_off = ((str_off + strtab_len + 7) / 8) * 8
+      let total = sh_off + 3 * 64
+      let out = Bytes::new(total)
+      let put_u16 = fn(o : Int, v : Int) -> Unit {
+        out[o] = (v & 255).to_byte()
+        out[o + 1] = ((v >> 8) & 255).to_byte()
+      }
+      let put_u32 = fn(o : Int, v : Int) -> Unit {
+        out[o] = (v & 255).to_byte()
+        out[o + 1] = ((v >> 8) & 255).to_byte()
+        out[o + 2] = ((v >> 16) & 255).to_byte()
+        out[o + 3] = ((v >> 24) & 255).to_byte()
+      }
+      out[0] = (127).to_byte(); out[1] = (69).to_byte(); out[2] = (76).to_byte(); out[3] = (70).to_byte()
+      out[4] = (2).to_byte(); out[5] = (1).to_byte(); out[6] = (1).to_byte()
+      put_u16(16, 1); put_u16(18, 62); put_u32(20, 1)
+      put_u32(40, sh_off); put_u16(52, 64); put_u16(58, 64); put_u16(60, 3)
+      put_u32(sym_off + 24, 1)
+      out[sym_off + 24 + 4] = st_info.to_byte()
+      put_u16(sym_off + 24 + 6, shndx)
+      nl_test_put_bytes(out, str_off + 1, sym_name)
+      if extra_ro.length() > 0 {
+        nl_test_put_bytes(out, str_off + 1 + sym_name.length() + 1, extra_ro)
+      }
+      let s1 = sh_off + 64
+      put_u32(s1 + 4, 2); put_u32(s1 + 24, sym_off); put_u32(s1 + 32, sym_sz)
+      put_u32(s1 + 40, 2); put_u32(s1 + 44, 1); put_u32(s1 + 56, 24)
+      let s2 = sh_off + 128
+      put_u32(s2 + 4, 3); put_u32(s2 + 24, str_off); put_u32(s2 + 32, strtab_len)
+      out
+    }
+    let lit_obj = d + "/lit.o"
+    let def_obj = d + "/def.o"
+    let gdef_obj = d + "/gdef.o"
+    let user_foo_obj = d + "/user_foo.o"
+    nl_test_write_bytes(w, plain_obj, mk_elf_sym_obj("add1", 1, 16, ""))
+    nl_test_write_bytes(w, lit_obj, mk_elf_sym_obj("add1", 1, 16, "pion_simd_find_byte_str"))
+    nl_test_write_bytes(w, def_obj, mk_elf_sym_obj("pion_simd_find_byte_str", 1, 0, ""))
+    nl_test_write_bytes(w, gdef_obj, mk_elf_sym_obj("pion_simd_find_byte_str", 1, 16, ""))
+    nl_test_write_bytes(w, user_foo_obj, mk_elf_sym_obj("pion_simd_foo", 1, 16, ""))
+    nl_test_write_bytes(w, simd_obj, mk_elf_sym_obj("pion_simd_find_byte_str", 0, 16, ""))
     let _ = fs_write(w, single_simd, "single-simd")
 
     // Construct an archive with 1 metadata member (`//`) and 2 ordinary members (one odd-sized).
@@ -3711,6 +3756,40 @@ test "drv_static_members embeds SIMD archive members on demand and skips metadat
       Err(e) => panic("plain object failed: " + e)
     }
     assert_eq(no_simd, [d + "/stage/pion0.o"])
+    let lit_only = match drv_static_members(w, d + "/stage", [lit_obj], simd_ar) {
+      Ok(xs) => xs
+      Err(e) => panic("literal object failed: " + e)
+    }
+    assert_eq(lit_only, [d + "/stage/pion0.o"])
+    let def_only = match drv_static_members(w, d + "/stage", [def_obj], simd_ar) {
+      Ok(xs) => xs
+      Err(e) => panic("defined scalar fallback object failed: " + e)
+    }
+    assert_eq(def_only, [d + "/stage/pion0.o"])
+    let def_bytes = match fs_read_bytes(w, def_obj) {
+      Ok(b) => b
+      Err(e) => panic("read def_obj failed: " + e)
+    }
+    assert_eq(drv_obj_simd_sym_kind(def_bytes), 2)
+    assert_eq(drv_obj_has_simd_sym(def_bytes, undef_only=false), true)
+    assert_eq(drv_obj_has_simd_sym(def_bytes, undef_only=true), false)
+    let gdef_bytes = match fs_read_bytes(w, gdef_obj) {
+      Ok(b) => b
+      Err(e) => panic("read gdef_obj failed: " + e)
+    }
+    assert_eq(drv_obj_simd_sym_kind(gdef_bytes), 0)
+    let user_foo_bytes = match fs_read_bytes(w, user_foo_obj) {
+      Ok(b) => b
+      Err(e) => panic("read user_foo_obj failed: " + e)
+    }
+    assert_eq(drv_obj_simd_sym_kind(user_foo_bytes), 0)
+    let simd_bytes = match fs_read_bytes(w, simd_obj) {
+      Ok(b) => b
+      Err(e) => panic("read simd_obj failed: " + e)
+    }
+    assert_eq(drv_obj_simd_sym_kind(simd_bytes), 1)
+    assert_eq(drv_obj_has_simd_sym(simd_bytes, undef_only=true), true)
+    assert_eq(drv_obj_simd_sym_kind(mk_elf_sym_obj("pion_simd_foo", 0, 16, "")), 0)
 
     let empty_rt = match drv_static_members(w, d + "/stage", [simd_obj], "") {
       Ok(xs) => xs
@@ -4277,4 +4356,61 @@ test "cstub: __pion_ioerr__ fail-closed, non-pollution, and Windows drive paths"
   if has_sym == false && (unsafe { c_cli_is_windows() }) == 0 {
     panic("expected fs_symlink to succeed on POSIX")
   }
+}
+
+///|
+test "drv_str_mentions_simd uses official lex and core SSOT" (_w : World) {
+  assert_eq(is_ext_simd_builtin("simd_find_byte_str"), true)
+  assert_eq(is_ext_simd_builtin("simd_crc32c_imm_bytes"), true)
+  assert_eq(is_ext_simd_builtin("simd_width"), false)
+  assert_eq(qbe_is_ext_simd_sym("pion_simd_find_byte_str"), true)
+  assert_eq(qbe_is_ext_simd_sym("pion_simd_foo"), false)
+  assert_eq(drv_str_mentions_simd("fn add1(x : Int) -> Int { x + 1 }"), false)
+  assert_eq(drv_str_mentions_simd("// simd_find_byte_str()\nfn f() -> Int { 0 }"), false)
+  assert_eq(drv_str_mentions_simd("fn f() -> String { \"simd_find_byte_str\" }"), false)
+  assert_eq(drv_str_mentions_simd("fn f() -> String { \"esc \\\" simd_find_byte_str \\\\ \" }"), false)
+  assert_eq(drv_str_mentions_simd("fn f() -> String { r#\"simd_find_byte_str\"# }"), false)
+  assert_eq(drv_str_mentions_simd("fn f() -> String { b\"simd_find_byte_str\" }"), false)
+  assert_eq(drv_str_mentions_simd("#|simd_find_byte_str\nfn f() -> Int { 0 }"), false)
+  assert_eq(drv_str_mentions_simd("fn f(simd_width : Int) -> Int { simd_width }"), false)
+  assert_eq(drv_str_mentions_simd("fn simd_find_byte_str() -> Int { 0 }"), false)
+  assert_eq(drv_str_mentions_simd("fn f(x : Int) -> Int { x.simd_find_byte_str() }"), false)
+  assert_eq(drv_str_mentions_simd("fn f(s : String) -> String { \"x\\{simd_find_byte_str(s, 0, 1, 97)}\" }"), true)
+  assert_eq(drv_str_mentions_simd("fn f(s : String) -> Int { (simd_find_byte_str)(s, 0, 1, 97) }"), true)
+  assert_eq(drv_str_mentions_simd("fn f(s : String) -> Int { ((simd_find_byte_str))(s, 0, 1, 97) }"), true)
+  assert_eq(drv_str_mentions_simd("fn f(s : String) -> Int { s |> simd_find_byte_str(0, 1, 97) }"), true)
+  assert_eq(drv_str_mentions_simd("fn f(s : String) -> Int { simd_find_byte_str(s, 0, 1, 97) }"), true)
+}
+
+///|
+test "drv_resolve_simd_archiver honors explicit AR and drv_simd_rt_cflags adds /Brepro" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let fake_lib = d + "/llvm-lib"
+  let _ = fs_write(w, fake_lib, "#!/bin/sh\nexit 0\n")
+  let _ = fs_chmod(w, fake_lib, 493)
+  nl_test_with_env(w, ["PION_WIN_ABI", "AR"], [], fn() {
+    drv_setenv("PION_WIN_ABI", "msvc")
+    drv_setenv("AR", "no-such-ar")
+    let (_, _, ar, msvc_lib, ok) = drv_resolve_simd_archiver(w, "amd64_win", "clang-cl")
+    assert_eq(ar.bin, "no-such-ar")
+    assert_eq(msvc_lib, "")
+    assert_eq(ok, false)
+  })
+  nl_test_with_env(w, ["PION_WIN_ABI", "AR"], [], fn() {
+    drv_setenv("PION_WIN_ABI", "msvc")
+    drv_setenv("AR", fake_lib)
+    let (_, _, ar, msvc_lib, ok) = drv_resolve_simd_archiver(w, "amd64_win", "clang-cl")
+    assert_eq(ar.mode, "msvc-lib")
+    assert_eq(msvc_lib, fake_lib)
+    assert_eq(ok, true)
+  })
+  assert_eq(drv_is_msvc_lib_tool("/usr/bin/llvm-lib"), true)
+  assert_eq(drv_is_msvc_lib_tool("C:\\MSVC\\\\lib.exe"), true)
+  assert_eq(drv_is_llvm_lib_tool("/usr/bin/llvm-lib"), true)
+  assert_eq(drv_is_llvm_lib_tool("lib.exe"), false)
+  assert_eq(drv_msvc_member_less("pion2.o", "pion10.o"), true)
+  assert_eq(drv_msvc_member_less("pion0.o", "pion6.o"), true)
+  let cl_flags = drv_simd_rt_cflags("amd64_win", true, true, "pion_simd.c")
+  assert_eq(nl_test_has_arg(cl_flags, "/Brepro"), true)
+  drv_rm_rf(w, d)
 }

@@ -15,7 +15,7 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #define CRC32C_TARGET
 #else
-#define CRC32C_TARGET __attribute__((target("sse4.2")))
+#define CRC32C_TARGET __attribute__((target("sse4.2,crc32")))
 #endif
 
 static int crc32c_detect(void) {
