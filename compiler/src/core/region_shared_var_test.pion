@@ -1,0 +1,209 @@
+///|
+// Generated programs with a `let mut` variable that closures capture: they share it, also when its type
+// is `Send`. Whether a program is accepted follows from where the variable is declared and who else
+// uses it, not from its type or from the way its closure gets into the guarded value.
+
+///|
+/// After `RM_HEAD`. The guarded value of the programs is a `Vs` named `v`.
+let RS_HEAD : String =
+  #|struct Vs { mut n : Int, mut f : () -> Unit, fs : Array[() -> Unit] }
+  #|#thread_local let SF : Array[() -> Unit] = []
+  #|let GM : Mutex[Array[Int]] = Mutex::new([])
+  #|fn nv() -> Vs { Vs::{ n: 0, f: fn() { () }, fs: [] } }
+  #|fn keep_f(f : () -> Unit) -> Unit { SF.push(f) }
+  #|fn put_f(v : Vs, f : () -> Unit) -> Unit { v.f = f }
+  #|fn same_f(f : () -> Unit) -> () -> Unit { f }
+  #|fn each_f(v : Vs, f : () -> Unit) -> Unit { for h in v.fs { h(); f() } }
+  #|
+
+///|
+/// The variable `n`: name, declaration, a read and a write.
+let RS_VAR : Array[(String, String, String, String)] = [
+  ("Int", "let mut n = 0", "ignore(n)", "n = n + 1"),
+  ("String", "let mut n = \"\"", "ignore(n.length())", "n = n + \"x\""),
+  ("Option", "let mut n : Option[Int] = None", "ignore(n.is_some())", "n = Some(1)"),
+  ("tuple", "let mut n = (0, true)", "ignore(n.0)", "n = (n.0 + 1, false)"),
+]
+
+///|
+/// Where it is declared, and whether that is outside the callback of the value `v`. `USES` stands for
+/// what uses it in there.
+let RS_PLACE : Array[(String, String, Bool)] = [
+  ("callback", "g.with_lock(fn(v) { DECL; USES })", false),
+  ("loop", "g.with_lock(fn(v) { for _i in 0..<2 { DECL; USES } })", false),
+  ("closure", "g.with_lock(fn(v) { let k = fn() { DECL; USES }; k(); k() })", false),
+  ("inner lock", "g.with_lock(fn(o) { o.n = 1; g2.with_lock(fn(v) { DECL; USES }) })", false),
+  ("before", "DECL; g.with_lock(fn(v) { USES })", true),
+  ("outer lock", "g.with_lock(fn(o) { DECL; o.n = 1; g2.with_lock(fn(v) { USES }) })", true),
+]
+
+///|
+/// How a closure that does `W` gets into the guarded value.
+let RS_IN : Array[(String, String)] = [
+  ("field", "v.f = fn() { W }"),
+  ("element", "v.fs.push(fn() { W })"),
+  ("call", "put_f(v, fn() { W })"),
+  ("name", "let c = fn() { W }; v.f = c"),
+  ("array", "let cs = [fn() { W }]; v.fs.push(cs[0])"),
+  ("closure in a closure", "v.f = fn() { let c = fn() { W }; c() }"),
+  ("closure around one", "let c = fn() { W }; v.f = fn() { c() }"),
+  ("returned", "v.f = same_f(fn() { W })"),
+]
+
+///|
+/// What else uses the variable, by `W`, and whether only code of the same callback does that.
+let RS_ELSE : Array[(String, String, Bool)] = [
+  ("kept", "SF.push(fn() { W })", false),
+  ("kept by a call", "keep_f(fn() { W })", false),
+  ("in an argument", "out.push(fn() { W })", false),
+  ("kept, by name", "let d = fn() { W }; SF.push(d)", false),
+  ("kept, in a closure", "SF.push(fn() { let d = fn() { W }; d() })", false),
+  ("nothing", "", true),
+  ("the callback", "W", true),
+  ("a closure that is called", "let d = fn() { W }; d(); d()", true),
+  ("the same value", "v.fs.push(fn() { W })", true),
+]
+
+///|
+/// `RmCase` number `i` of a function `body` that has the mutexes `g` and `g2` and the array `out`.
+fn rs_case(name : String, body : String, i : Int, false_report~ : Bool = false) -> RmCase {
+  RmCase::{
+    name,
+    src: ("\npub fn q$(g : Mutex[Vs], g2 : Mutex[Vs], out : Array[() -> Unit]) -> Unit { " + body + "; ignore((g, g2, out)) }\n").replace("$", i.to_string()),
+    false_report,
+  }
+}
+
+///|
+/// The programs in which only one callback has the variable (`inside`), or the others.
+/// `writes`: the closure in the guarded value writes it and the other use reads it, or the reverse.
+fn rs_cases(inside : Bool) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for vr in RS_VAR {
+    for place in RS_PLACE {
+      for way in RS_IN {
+        for other in RS_ELSE {
+          if (other.2 && !place.2) != inside { continue }
+          for writes in [true, false] {
+            let (one, two) = if writes { (vr.3, vr.2) } else { (vr.2, vr.3) }
+            let (a, b) = (way.1.replace("W", one), other.1.replace("W", two))
+            // Either use can come first.
+            let uses = if out.length() % 3 == 0 { b + "; " + a } else { a + "; " + b }
+            let body = place.1.replace("DECL", vr.1).replace("USES", if b.is_empty() { a } else { uses })
+            out.push(rs_case(vr.0 + ", " + place.0 + ", " + way.0 + ", " + other.0 + ", " + writes.to_string(), body, out.length()))
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+test "lock regions: generated programs with a variable that closures on both sides of the lock share" {
+  let accepted = rm_accepted(rs_cases(false), head=RS_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+}
+
+///|
+test "lock regions: generated programs with a variable that closures under the lock share" {
+  rm_check_accepted(rs_cases(true), head=RS_HEAD)
+}
+
+///|
+fn rs_list(bodies : Array[String], false_report~ : Bool = false) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for b in bodies { out.push(rs_case(b, b, out.length(), false_report~)) }
+  out
+}
+
+///|
+test "lock regions: other variables that closures on both sides of the lock share" {
+  let accepted = rm_accepted(rs_list([
+    // The variable of a C-style loop is one for all rounds.
+    "g.with_lock(fn(v) { for i = 0; i < 3; i = i + 1 { v.f = fn() { ignore(i) }; SF.push(fn() { ignore(i) }) } })",
+    // What type it has is only known later.
+    "g.with_lock(fn(v) { let mut n = None; v.f = fn() { n = Some(1) }; SF.push(fn() { ignore(n.is_some()) }) })",
+    "g.with_lock(fn(v) { let mut n = None; n = Some(1); v.f = fn() { n = None }; SF.push(fn() { ignore(n.is_some()) }) })",
+    // Two locks.
+    "g.with_lock(fn(v) { let mut n = 0; SF.push(fn() { ignore(n) }); GM.with_lock(fn(w) { w.push(1); v.f = fn() { n = n + 1 } }) })",
+    "g.with_lock(fn(v) { let mut n = 0; v.f = fn() { n = n + 1 }; GM.with_lock(fn(w) { w.push(1); SF.push(fn() { ignore(n) }) }) })",
+    "g.with_lock(fn(v) { let mut n = 0; v.f = fn() { n = n + 1 }; g2.with_lock(fn(w) { w.f = fn() { ignore(n) } }) })",
+    "g.with_lock(fn(v) { let mut n = 0; v.f = fn() { n = 1 }; g2.with_lock(fn(w) { w.f = fn() { w.n = n } }) })",
+    // The new value of the lock.
+    "g.update(fn(v) { let mut n = 0; SF.push(fn() { ignore(n) }); Vs::{ n: v.n, f: fn() { n = n + 1 }, fs: [] } })",
+    // A closure that is called stores one of them.
+    "g.with_lock(fn(v) { let mut n = 0; let k = fn(f : () -> Unit) { out.push(f) }; k(fn() { n = n + 1 }); v.f = fn() { ignore(n) } })",
+    "g.with_lock(fn(v) { let mut n = 0; let k = fn(f : () -> Unit) { v.f = f }; k(fn() { n = n + 1 }); out.push(fn() { ignore(n) }) })",
+    // One from outside.
+    "for i = 0; i < 3; i = i + 1 { g.with_lock(fn(v) { v.fs.push(fn() { ignore(i) }) }) }",
+    "let mut n = None; g.with_lock(fn(v) { v.f = fn() { ignore(n.is_some()) } }); n = Some(1)",
+    "let mut n = 0; g.with_lock(fn(v) { let c = fn() { v.n = n }; v.f = fn() { c() } }); n = 1",
+    "let mut n = 0; let k = fn() { g.with_lock(fn(v) { v.f = fn() { ignore(n) } }); n = n + 1 }; k(); k()",
+    "let mut n = 0; g.with_lock(fn(v) { GM.with_lock(fn(w) { w.push(1); v.f = fn() { n = n + 1 } }) }); n = 1",
+    "let mut n = 0; g.update(fn(v) { Vs::{ n: v.n, f: fn() { ignore(n) }, fs: [] } }); n = 1",
+    "let mut n = 0; ignore(g.replace_with(fn(v) { (Vs::{ n: 0, f: fn() { ignore(n) }, fs: [] }, v.n) })); n = 1",
+  ]), head=RS_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+}
+
+///|
+test "lock regions: closures that share no variable across the lock" {
+  rm_check_accepted(rs_list([
+    // A copy, as the report says.
+    "g.with_lock(fn(v) { let mut n = 0; n = n + 1; let at = n; v.f = fn() { ignore(at) }; SF.push(fn() { ignore(at) }) })",
+    "g.with_lock(fn(v) { for i = 0; i < 3; i = i + 1 { let at = i; v.fs.push(fn() { ignore(at) }); SF.push(fn() { ignore(at) }) } })",
+    "g.with_lock(fn(v) { for i in 0..<3 { v.fs.push(fn() { ignore(i) }); SF.push(fn() { ignore(i) }) } })",
+    // A variable for each of them.
+    "g.with_lock(fn(v) { let mut n = 0; v.f = fn() { n = n + 1 }; let mut m = n; SF.push(fn() { m = m + 1 }) })",
+    "g.with_lock(fn(v) { { let mut n = 0; v.f = fn() { n = n + 1 } }; let mut n = 0; SF.push(fn() { n = n + 1 }) })",
+    // A closure that has a part of the guarded value too.
+    "g.with_lock(fn(v) { let mut n = 0; v.f = fn() { v.n = n }; n = 2 })",
+    "g.with_lock(fn(v) { let mut n = 0; v.f = fn() { v.n = n }; g2.with_lock(fn(w) { n = w.n }) })",
+    // No closure in the guarded value uses it.
+    "g.with_lock(fn(v) { let mut n = 0; out.push(fn() { n = n + 1 }); v.n = n })",
+    "g.with_lock(fn(v) { let mut n = None; v.f = fn() { ignore(n.is_some()) }; n = Some(1) })",
+    "let mut n = 0; g.with_lock(fn(v) { n = n + v.n; v.n = n; let d = fn() { n = n + v.n }; d(); d() }); n = 1",
+    "let mut n = 0; g.with_lock(fn(v) { SF.push(fn() { ignore(n) }); v.n = n }); n = 1",
+    "let mut n = 0; g.with_lock(fn(v) { n = v.n; g2.with_lock(fn(w) { w.n = n }) }); n = 1",
+    "let mut n = 0; g.with_lock(fn(v) { let at = n; v.f = fn() { ignore(at) } }); n = 1",
+    // A function gets the guarded value and the closure.
+    "let n = g.with_lock(fn(v) { let mut n = 0; each_f(v, fn() { n = n + 1 }); n }); ignore(n)",
+  ]), head=RS_HEAD)
+  // It could put the closure into the value. This one does not, but is rejected all the same.
+  rm_check_accepted(rs_list([
+    "let mut n = 0; g.with_lock(fn(v) { each_f(v, fn() { n = n + 1 }) }); ignore(n)",
+  ], false_report=true), head=RS_HEAD)
+}
+
+///|
+/// Runs `body`, and then a thread gets what the new mutex `g` guards, in each way there is.
+fn rs_leaves(body : String) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for way in ["g", "g.replace(nv())", "g.replace_with(fn(v) { (nv(), v) })"] {
+    let src = "\npub fn q$(w : World) -> Unit { let g = Mutex::new(nv()); " + body +
+      (if way == "g" { "" } else { "; let g = " + way }) +
+      "; scope(w, fn(s) { spawn(s, fn() -> Unit { let m = move g; ignore(m) }); n = 1 }) }\n"
+    out.push(RmCase::{ name: body + ", " + way, src: src.replace("$", out.length().to_string()), false_report: false })
+  }
+  out
+}
+
+///|
+test "lock regions: a variable from outside does not leave a mutex with a closure" {
+  let accepted = rm_accepted(rs_leaves("let mut n = 0; g.with_lock(fn(v) { v.f = fn() { n = n + 1 } })"), head=RS_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+  rm_check_accepted(rs_leaves("let mut n = 0; g.with_lock(fn(v) { let mut k = 0; v.f = fn() { k = k + 1 } })"), head=RS_HEAD)
+}
+
+///|
+test "lock regions: the report for a shared variable says what to capture" {
+  for body in [
+    "g.with_lock(fn(v) { let mut n = 0; v.f = fn() { n = n + 1 }; SF.push(fn() { ignore(n) }) })",
+    "let mut n = 0; g.with_lock(fn(v) { v.f = fn() { n = n + 1 } }); ignore(n)",
+    "let mut n = 0; g.with_lock(fn(v) { v.f = same_f(fn() { n = n + 1 }) }); ignore(n)",
+  ] {
+    let (_, json, ds) = check_one(RM_HEAD + RS_HEAD + rs_case("", body, 0).src)
+    assert(ds.length() == 1 && ds[0].fixit.contains("closures that capture a `let mut` variable share it"), json)
+  }
+}

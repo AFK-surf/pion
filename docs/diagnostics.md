@@ -344,6 +344,11 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   - *the same statement still uses it after this `move`*: the `move` is in the index or the value of an assignment to a part of `x`, or beside another use of `x` in one expression. Move `x` in a later statement.
   - A bare `Ptr` that is wrapped after it was used is moved into its handle: `Db::{ p: move p }`, or `wrap(move p)`.
 - For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
+- For a closure that captures a `let mut` variable, or the one of a C-style `for`: all closures that capture it share it, also when its type is `Send`.
+  A closure in the guarded value can only use one that is declared in the callback (not `let mut n = 0; m.with_lock(fn(v) { v.f = fn() { n = n + 1 } })`) and that no closure outside the lock uses too (not `KEPT.push(fn() { show(n) })`).
+  Let one of them capture a copy (`let at = n; v.f = fn() { show(at) }`) or a variable of its own; what both sides have to see goes into the guarded value or an `AtomicInt`.
+  The report also comes for a closure that is passed to a function together with the guarded value, if that can hold functions: the called function could store it there.
+  To count or collect in such a closure, declare the variable in the callback and return it: `let sum = m.with_lock(fn(v) { let mut n = 0; v.each(fn(x) { n = n + x }); n })`.
 - For a C import that takes a closure, read a `Send` value under the lock before building the closure. For example, use `let n = v.length(); keep(fn() { n })` in place of `keep(fn() { v.length() })`.
 - For a function that holds part of the guarded value and is passed to a closure that keeps it (`let h = fn(k : () -> Unit) { q.push(k) }; h(fn() { v.clear() })`), the report points at the function that is passed.
   Call `k` in the closure instead of keeping it, or pass a function that captures only `Send` data (`let n = v.length(); h(fn() { show(n) })`).
