@@ -2013,9 +2013,7 @@ fn qbe_impl_method_sym(
   let prefix = if g.tc.multi_pkg { qbe_pkg_prefix_for(impl_pkg, true) } else { "" }
   // Strip only `impl_pkg::` so local definitions and importers agree, while preserving
   // foreign package qualifiers (e.g. `left::A` vs `right::A` implemented in `app`).
-  // PIR may pass an unqualified trait from the defining package (including a user Eq).
-  let itc = qbe_generic_tc_for_pkg(g, qbe_norm_mono_pkg(g, impl_pkg))
-  let tr = qbe_strip_impl_pkg(impl_pkg, canon_trait_name(itc, trait_name))
+  let tr = qbe_strip_impl_pkg(impl_pkg, trait_name)
   let ty = qbe_strip_impl_pkg(impl_pkg, target_type)
   qbe_format_impl_method_sym(prefix, tr, ty, method_name)
 }
@@ -2047,7 +2045,7 @@ fn qbe_find_impl_method(
         match g.tc.impls.get(keys[i]) {
           Some(ii) => {
             let trait_ok = match expected_trait {
-              Some(et) => canon_trait_name(g.tc, ii.trait_name) == et
+              Some(et) => ii.trait_name == et
               None => ii.trait_name != "@builtin:Eq"
             }
             if ii.target_type == tname && trait_ok {
@@ -3957,11 +3955,7 @@ fn qbe_generic_add_method_key(
         let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
         match ipkg.tc.methods.get(sub_mk) {
           Some(mi) => { qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc); return true }
-          None =>
-            match cur_tc.methods.get(mk) {
-              Some(mi) => { qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc); return true }
-              None => ()
-            }
+          None => if !is_canonical_key { return false }
         }
       }
       None => ()
@@ -4478,14 +4472,6 @@ fn qbe_lookup_struct_info_with_pkg(g : QbeGen, name : String) -> Option[(StructI
         }
       None => ()
     }
-    match qbe_resolve_pkg_in_scope(g, q_prefix) {
-      Some(ipkg) =>
-        match ipkg.tc.structs.get(q_name) {
-          Some(x) => return Some((qualify_struct_info_cached(ipkg.tc, ipkg.name, q_name, x), qbe_norm_mono_pkg(g, ipkg.name)))
-          None => ()
-        }
-      None => ()
-    }
   }
   None
 }
@@ -4533,14 +4519,6 @@ fn qbe_lookup_enum_info_with_pkg(g : QbeGen, name : String) -> Option[(EnumInfo,
   }
   if q_prefix != "" {
     match lookup_imported_pkg_transitive(g.tc, q_prefix) {
-      Some(ipkg) =>
-        match ipkg.tc.enums.get(q_name) {
-          Some(x) => return Some((qualify_enum_info_cached(ipkg.tc, ipkg.name, q_name, x), qbe_norm_mono_pkg(g, ipkg.name)))
-          None => ()
-        }
-      None => ()
-    }
-    match qbe_resolve_pkg_in_scope(g, q_prefix) {
       Some(ipkg) =>
         match ipkg.tc.enums.get(q_name) {
           Some(x) => return Some((qualify_enum_info_cached(ipkg.tc, ipkg.name, q_name, x), qbe_norm_mono_pkg(g, ipkg.name)))
@@ -4635,14 +4613,6 @@ fn qbe_lookup_method_info_with_pkg(
   if q_prefix != "" {
     let sub_key = q_name + "::" + method_name
     match lookup_imported_pkg_transitive(g.tc, q_prefix) {
-      Some(ipkg) =>
-        match ipkg.tc.methods.get(sub_key) {
-          Some(mi) => return Some((qualify_fn_info_cached(ipkg, "m:" + sub_key, mi), qbe_norm_mono_pkg(g, ipkg.name)))
-          None => ()
-        }
-      None => ()
-    }
-    match qbe_resolve_pkg_in_scope(g, q_prefix) {
       Some(ipkg) =>
         match ipkg.tc.methods.get(sub_key) {
           Some(mi) => return Some((qualify_fn_info_cached(ipkg, "m:" + sub_key, mi), qbe_norm_mono_pkg(g, ipkg.name)))
@@ -5902,7 +5872,7 @@ fn qbe_stmts_have_option(g : QbeGen, depth : Int, stmts : Array[Stmt]) -> Bool {
                 let mut cf_pkg = g.mono_pkg
                 let mkey = qual + "::" + mem
                 let stc = qbe_cur_tc(g)
-                match stc.methods.get(mkey) {
+                match (if tc_is_imported_pkg_alias(stc, qual) { None } else { stc.methods.get(mkey) }) {
                   Some(mi) => cf_opt = Some(mi)
                   None =>
                     match qbe_resolve_pkg_in_scope(g, qual) {
@@ -6134,11 +6104,7 @@ fn qbe_sync_method_key_uses(
     if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name && check_mi(g.tc.methods.get(sub_mk), "") {
       return true
     }
-    let ipkg_opt = match resolve_alias_pkg(cur_tc, pkg_qual) {
-      Some(ip) => Some(ip)
-      None => lookup_imported_pkg_transitive(g.tc, pkg_qual)
-    }
-    match ipkg_opt {
+    match lookup_imported_pkg_transitive(g.tc, pkg_qual) {
       Some(ipkg) => {
         let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
         if check_mi(ipkg.tc.methods.get(sub_mk), callee_pkg) || check_mi(cur_tc.methods.get(mk), callee_pkg) {
@@ -6199,8 +6165,8 @@ fn qbe_stmts_have_sync_or_container(
             EPath(qual, mem, _) => {
               let mut cf_opt : Option[FnInfo] = None
               let mut cf_pkg = g.mono_pkg
-              let mkey = qual + "::" + mem
-              match cur_tc.methods.get(mkey) {
+              let mkey = canon_target_type_name(cur_tc, qual) + "::" + mem
+              match (if has_qual_sep(qual) { None } else { cur_tc.methods.get(mkey) }) {
                 Some(mi) => cf_opt = Some(mi)
                 None =>
                   match resolve_alias_pkg(cur_tc, qual) {
