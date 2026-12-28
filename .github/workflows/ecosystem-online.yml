@@ -123,3 +123,116 @@ jobs:
           if [ "$ELAPSED" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::ecosystem-online took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
+
+  fuzz-pir-oracle:
+    name: PIR differential oracle & RC shape fuzz (Linux x86_64, ASan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Pick the newest main commit with a published linux-x86_64 toolchain;
+      # check out that commit under at-rev/ so libpionrt_asan.a matches the
+      # toolchain's runtime ABI while the fuzz scripts stay those of HEAD.
+      - name: Pick the newest main commit with a published toolchain
+        id: rev
+        run: python3 scripts/ci-published-rev.py --platform linux-x86_64 --limit 30
+
+      - name: Check out that commit under at-rev/
+        if: ${{ steps.rev.outputs.rev != '' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ steps.rev.outputs.rev }}
+          path: at-rev
+
+      - name: Fetch its published Pion toolchain
+        id: pion
+        if: ${{ steps.rev.outputs.rev != '' }}
+        uses: ./.github/actions/setup-pion
+        with:
+          mode: fetch
+          pion-rev: ${{ steps.rev.outputs.rev }}
+          add-to-path: "false"
+
+      # Fail closed when no published toolchain can be obtained: a scheduled
+      # fuzz job must never report green without actually running the fuzzer.
+      - name: Build ASan runtime and run fuzz-pir-oracle
+        shell: bash
+        env:
+          REV: ${{ steps.rev.outputs.rev }}
+          NOTE: ${{ steps.rev.outputs.note }}
+          HIT: ${{ steps.pion.outputs.toolchain-hit }}
+          PUB_PIONC: ${{ steps.pion.outputs.pionc }}
+          MISS: ${{ steps.pion.outputs.miss-reason }}
+        run: |
+          set -euo pipefail
+          if [ -z "$REV" ]; then
+            MSG="${NOTE:-no published linux-x86_64 toolchain found}"
+            echo "::error title=fuzz-pir-oracle toolchain unavailable::${MSG}"
+            printf '%s\n' "- fuzz-pir-oracle FAILED: no published linux-x86_64 toolchain available (${MSG})" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ "$HIT" != "true" ]; then
+            echo "::error title=fuzz-pir-oracle toolchain fetch failed::the toolchain of ${REV} did not download: ${MISS}"
+            printf '%s\n' "- fuzz-pir-oracle FAILED: toolchain of \`${REV}\` did not download (${MISS})" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          export CC="${CC:-cc}"
+          echo "CC=$CC ($($CC --version | head -n 1))"
+          ASAN_LIB="$RUNNER_TEMP/libpionrt_asan.a"
+          SAN_SCRIPT="at-rev/scripts/san-rt.sh"
+          [ -f "$SAN_SCRIPT" ] || SAN_SCRIPT="scripts/san-rt.sh"
+          echo "Building ASan runtime via $SAN_SCRIPT -> $ASAN_LIB"
+          sh "$SAN_SCRIPT" address "$ASAN_LIB"
+          test -s "$ASAN_LIB"
+
+          NUM_SEEDS=4
+          START_SEED=$(( $(date -u +%s) / 86400 * NUM_SEEDS ))
+          CASES=16
+          LOG="$RUNNER_TEMP/fuzz-pir-oracle.log"
+          export PION_RT_ASAN_LIB="$ASAN_LIB"
+          export PION_FUZZ_SHAPES=1
+          export PION_REQUIRE_SANITIZERS=1
+          export PION_REQUIRE_WASM=1
+
+          echo "Starting fuzz-pir-oracle: rev=${REV} start_seed=${START_SEED} num_seeds=${NUM_SEEDS} cases=${CASES}"
+          rc=0
+          bash scripts/fuzz-pir-oracle.sh "$PUB_PIONC" "$NUM_SEEDS" "$START_SEED" "$CASES" 2>&1 | tee "$LOG" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            FAIL_SEED=$(grep '^\[SEED [0-9]*\] repro:' "$LOG" | tail -n 1 | awk '{print $2}' | tr -d ']' || true)
+            REPRO_SEED="${FAIL_SEED:-$START_SEED}"
+            {
+              python3 scripts/ci-failure-summary.py "fuzz-pir-oracle (linux-x86_64, ${REV}, seed=${START_SEED}..$((START_SEED + NUM_SEEDS - 1)), cases=${CASES})" "$LOG"
+              echo "### Repro"
+              echo ""
+              echo '```sh'
+              echo "CC=${CC} PION_FUZZ_SHAPES=1 PION_REQUIRE_SANITIZERS=1 bash scripts/fuzz-pir-oracle.sh <pionc> 1 ${REPRO_SEED} ${CASES}"
+              echo "python3 scripts/fuzz-rc-shapes.py --seed ${REPRO_SEED} --cases ${CASES} --out <dir>"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
+          grep -q 'modes=dev,rel,asan-dev,asan-rel' "$LOG" || {
+            echo "::error title=fuzz-pir-oracle ASan missing::expected modes=dev,rel,asan-dev,asan-rel in fuzz-pir-oracle.sh output"
+            exit 1
+          }
+          {
+            echo "- fuzz-pir-oracle (${REV}): passed \`${NUM_SEEDS}\` seeds (\`${START_SEED}..$((START_SEED + NUM_SEEDS - 1))\`, \`cases=${CASES}\`, \`cc=${CC}\`, \`modes=dev,rel,asan-dev,asan-rel\`)."
+            tail -n 1 "$LOG" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job fuzz-pir-oracle duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::fuzz-pir-oracle took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

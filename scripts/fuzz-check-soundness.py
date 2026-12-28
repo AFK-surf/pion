@@ -73,6 +73,7 @@ FAMILY_TEMPLATES: Dict[str, Tuple[str, ...]] = {
         "move_fn_param_pushed_to_mutex",
         "generic_move_fn_send_trait_escape",
         "generic_fn_value_passed_by_move",
+        "let_shadow_fn_mut_global_spawn",
     ),
     "wrap_ret": (
         "tuple_pack_tl_mutex",
@@ -578,6 +579,22 @@ def gen_fn_cap(rng: random.Random, p: str, cid: str, tpl: str) -> GeneratedCase:
             f"pub fn {p}_run() -> Unit {{",
             f"  let f : (({p}_Keeper, {ty})) -> Unit = {p}_feed",
             f"  {p}_on_pair(move f)",
+            f"}}",
+        )
+    elif tpl == "let_shadow_fn_mut_global_spawn":
+        # v0.2.2 regression: local `let log = 1` shadows top-level `fn log`
+        # writing a mutable global Array[Int]; `log(log)` inside `spawn` must
+        # still be rejected with E_NOT_SEND.
+        src = _join_decls(
+            f"let {p}_LOG : Array[Int] = []",
+            f"fn {p}_log(n : Int) -> Unit {{ {p}_LOG.push(n) }}",
+            f"pub fn {p}_run(w : World) -> Unit {{",
+            f"  scope(w, fn(s : Scope) -> Unit {{",
+            f"    spawn(s, fn() -> Unit {{",
+            f"      let {p}_log = 1",
+            f"      {p}_log({p}_log)",
+            f"    }})",
+            f"  }})",
             f"}}",
         )
     else:  # top_let_generic_id_spawn

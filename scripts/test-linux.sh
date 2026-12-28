@@ -1543,6 +1543,9 @@ python3 -SI -B "$ROOT_DIR/scripts/test-pion-batch.py"
 # The benchmark tables of README.md and benchmarks/README.md are generated from benchmarks/results/*.json.
 python3 -S "$ROOT_DIR/scripts/bench-tables.py" --check
 
+# Deterministic frontend/concurrency soundness fuzzer (all templates, 0 XFAILs).
+PATH="$ORIG_PATH" bash "$ROOT_DIR/scripts/fuzz-check-soundness.sh" --exhaustive --strict-xfail "$PIONC"
+
 echo "ALL LINUX ${LINUX_ARCH_LABEL} (${LINUX_TARGET}) NATIVE BUILD, SELF-HOST & BENCHMARK CHECKSUM GATES PASSED!"
 GATE_ELAPSED_S=$(( ($(now_ms) - T_GATE_START) / 1000 ))
 echo "test-linux.sh total duration: ${GATE_ELAPSED_S}s"
