@@ -81,3 +81,82 @@ test "audit reports re-exported extern types as written and qualifies inherent m
   assert_eq(op.kind, "pointer_param")
   assert_eq(op.enclosing, "Holder::retain")
 }
+
+///|
+test "audit reports ambient file IO builtins without misclassifying as ZERO_UNSAFE or FORBID_CLEAN" {
+  let src =
+    #|#![forbid_unsafe]
+    #|fn read_it(p : String) -> Int {
+    #|  let _ = fs_mmap_ro(p)
+    #|  let _ = "\{fs_write_atomic_bytes(p, Bytes::new(0)).is_ok()}"
+    #|  let f = fn() {
+    #|    let _ = p |> fs_mmap_ro()
+    #|    0
+    #|  }
+    #|  f()
+    #|}
+  let cr = check_source_files_with_imports_mapped("aio", ["aio.pion"], [src],
+    [], [], [], false, false, collect_unsafe_sites=true, audit_only=true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let report = audit_package(cr.pkg, cr.tc, sources=Map([("aio.pion", src)]))
+  assert_eq(audit_status(report.metrics), "AMBIENT_IO")
+  assert_eq(report.metrics.ambient_io_ops.length(), 3)
+  let op0 = report.metrics.ambient_io_ops[0]
+  assert_eq(op0.kind, "ambient_io")
+  assert_eq(op0.symbol, "fs_mmap_ro")
+  assert_eq(op0.span.line, 3)
+  assert_true(op0.span.col > 0, "col > 0")
+  let op1 = report.metrics.ambient_io_ops[1]
+  assert_eq(op1.kind, "ambient_io")
+  assert_eq(op1.symbol, "fs_write_atomic_bytes")
+  assert_eq(op1.span.line, 4)
+  let op2 = report.metrics.ambient_io_ops[2]
+  assert_eq(op2.kind, "ambient_io")
+  assert_eq(op2.symbol, "fs_mmap_ro")
+  assert_eq(op2.span.line, 6)
+  let json = audit_report_json(report)
+  assert_true(json.contains("\"status\":\"AMBIENT_IO\""), json)
+  assert_true(json.contains("\"ambient_io_ops\":[{\"kind\":\"ambient_io\",\"file\":\"aio.pion\",\"line\":3,"), json)
+  assert_true(json.contains("\"symbol\":\"fs_write_atomic_bytes\""), json)
+  assert_true(audit_metrics_text(report.metrics).contains("ambient_io_ops=3"), audit_metrics_text(report.metrics))
+}
+
+///|
+test "audit ignores shadowed ambient IO names and preserves ambient_io_ops alongside unsafe" {
+  let shadow_src =
+    #|struct Box { n : Int }
+    #|fn Box::fs_mmap_ro(self : Box) -> Int { self.n }
+    #|fn fs_mmap_ro(p : String) -> Int { p.length() }
+    #|fn f() -> Int {
+    #|  let fs_write_atomic_bytes = fn(p : String, n : Int) -> Int { p.length() + n }
+    #|  let b = Box::{ n: 1 }
+    #|  fs_mmap_ro("a") + fs_write_atomic_bytes("b", 2) + b.fs_mmap_ro()
+    #|}
+  let shadow_cr = check_source_files_with_imports_mapped("shadow", ["shadow.pion"], [shadow_src],
+    [], [], [], false, false, collect_unsafe_sites=true, audit_only=true)
+  assert_true(shadow_cr.diagnostics.length() == 0, check_result_to_json(shadow_cr.diagnostics))
+  let shadow_rep = audit_package(shadow_cr.pkg, shadow_cr.tc, sources=Map([("shadow.pion", shadow_src)]))
+  assert_eq(audit_status(shadow_rep.metrics), "ZERO_UNSAFE")
+  assert_eq(shadow_rep.metrics.ambient_io_ops.length(), 0)
+
+  let no_io_src = "#no_io\nfn bad() -> Int { let _ = fs_mmap_ro(\"x\"); 0 }\n"
+  let no_io_cr = check_source_files_with_imports_mapped("noio", ["noio.pion"], [no_io_src],
+    [], [], [], false, false, collect_unsafe_sites=true, audit_only=true)
+  assert_true(no_io_cr.diagnostics.length() == 1, check_result_to_json(no_io_cr.diagnostics))
+  assert_eq(no_io_cr.diagnostics[0].code, "E_NO_IO_VIOLATION")
+
+  let mix_src =
+    #|unsafe fn raw(p : Ptr) -> Int { ptr_read_i32(p, 0L) }
+    #|fn both(p : String) -> Int {
+    #|  let _ = fs_mmap_ro(p)
+    #|  0
+    #|}
+  let mix_cr = check_source_files_with_imports_mapped("mix", ["mix.pion"], [mix_src],
+    [], [], [], false, false, collect_unsafe_sites=true, audit_only=true)
+  assert_true(mix_cr.diagnostics.length() == 0, check_result_to_json(mix_cr.diagnostics))
+  let mix_rep = audit_package(mix_cr.pkg, mix_cr.tc, sources=Map([("mix.pion", mix_src)]))
+  assert_eq(audit_status(mix_rep.metrics), "GUARDED")
+  assert_eq(mix_rep.metrics.ambient_io_ops.length(), 1)
+  assert_eq(mix_rep.metrics.ambient_io_ops[0].symbol, "fs_mmap_ro")
+  assert_true(audit_report_json(mix_rep).contains("\"ambient_io_ops\":[{\"kind\":\"ambient_io\""), audit_report_json(mix_rep))
+}

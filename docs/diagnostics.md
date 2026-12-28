@@ -631,7 +631,7 @@ After any other failure nothing is kept, so building again retries. On a differe
 
 ### E_EXTERNAL_NATIVE_DENIED
 
-An external (`git` or registry) dependency has native settings or an `extern "C" fn`, and the root `pion.toml` `[native] allow_deps` does not list it.
+An external (`git` or registry) dependency has native settings, an `extern "C" fn`, or an ambient file I/O builtin (`fs_mmap_ro` / `fs_write_atomic_bytes`), and the root `pion.toml` `[native] allow_deps` does not list it.
 
 Native settings are `[link*]`, `[link.dep.*]`, `[prebuilt.*]`, and `[link.test*]` in test/lint/fetch/add loads. Only the root package (or root workspace) manifest may grant native dependency authorization; `[native] allow_deps` entries inside transitive dependencies or workspace member manifests are ignored, and wildcards (`*`) are rejected. Review the dependency's native code and add its exact canonical `[package].name` to `[native] allow_deps` in root `pion.toml`, whose path the message ends with (`std/*`, workspace members, and non-external local `path` dependencies are allowed without listing).
 

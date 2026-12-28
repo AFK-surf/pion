@@ -178,6 +178,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        `#render_thread` remains strictly the `#no_io` zero-`World` alias.
 4. **Explicit Capability (`World`, Vercel Zero rule)**:
    - Pure functions cannot perform IO, read wall clock, spawn OS processes, or touch the filesystem unless a `World` (or sub-capability) parameter is explicitly in scope.
+     The explicit library-mode exceptions are `fs_mmap_ro`, `fs_write_atomic_bytes`, and `clock_monotonic_us` (§3.1);
+     external (`git` / registry) dependencies referencing `fs_mmap_ro` or `fs_write_atomic_bytes` require root `[native] allow_deps` (`E_EXTERNAL_NATIVE_DENIED`, §5.3), and `#no_io` still forbids both filesystem primitives.
    - Entry point: `pub fn main(world : World) -> Int` (or `fn main() -> Unit` in pure test mode). Calling IO builtins (`io_println`, `fs_read`, `fs_write`, `clock_now_ms`, `proc_exec`, `env_get`, `args_get`) without a `World` value in scope is a compile-time error (`E_CAPABILITY_MISSING`).
    - Network and time primitives (`tcp_listen`, `tcp_local_port`, `tcp_accept`, `tcp_connect`, `tcp_read`, `tcp_write`, `tcp_close`, `sleep_ms`) take the `World` value as their **explicit first argument**;
      a `World` merely in scope is not enough (`E_CAPABILITY_MISSING`).
@@ -586,8 +588,8 @@ compiler/
     provides read-only `b[i]`, `length`, `is_empty`, `copy` (O(1) RC retain), `slice`, `concat`, `read_*`, `blit_to`, `as_view`, `view`, `to_bytes` (independent mutable copy), `to_string`, and is accepted directly by read-only consumers `fs_write_bytes`, `fs_write_atomic_bytes`, `StringBuilder::write_bytes`, `bytes_copy_to_ptr`, `simd_dot_i8_bytes`, `simd_matvec_i8_bytes_f32`, `simd_find_byte_bytes`, `simd_find_any2_bytes`, `simd_find_any3_bytes`, `simd_find_any4_bytes`, `simd_find_ascii_special2_bytes`, `simd_find_ctrl_or2_bytes`, `simd_find_bytes`, `simd_mismatch_bytes`, `simd_cmp_bytes`, `simd_count_chars_bytes`, and `simd_find_range_bytes`;
     all in-place mutation (`b[i] = v`, `b[i] += v`, `set`, `copy_from_string`, writable `bytes_data_ptr`) is rejected at compile time.
     `ImmBytesView` mirrors `BytesView` plus `to_imm_bytes() -> ImmBytes` and deep-freezes its `ImmBytes` owner across threads.
-  - Library-mode OS primitives (no `World` required;
-    usable from `--emit-staticlib --no-main`): `fs_mmap_ro(path : String) -> Result[Bytes, String]` (read-only file-mapped `Bytes` backed by `mmap` on POSIX and `CreateFileMappingW`/`MapViewOfFile` on Windows, with `cap = -len` and `munmap`/`UnmapViewOfFile` destructor;
+  - Library-mode OS primitives (explicit exceptions to the `World` capability rule in §2, usable from `--emit-staticlib --no-main`;
+    in external `git` / registry dependencies, `fs_mmap_ro` and `fs_write_atomic_bytes` require root `[native] allow_deps` or fail with `E_EXTERNAL_NATIVE_DENIED`, and `pionc audit` reports them in `ambient_io_ops` / `AMBIENT_IO`): `fs_mmap_ro(path : String) -> Result[Bytes, String]` (read-only file-mapped `Bytes` backed by `mmap` on POSIX and `CreateFileMappingW`/`MapViewOfFile` on Windows, with `cap = -len` and `munmap`/`UnmapViewOfFile` destructor;
     empty files return a 0-byte `Bytes` with `cap = 0`;
     on Windows, truncating, deleting or replacing the file may fail until the last reference is dropped;
     mutation traps, `to_imm()` is O(1) zero-copy), `clock_monotonic_us() -> Int64`, and `fs_write_atomic_bytes(path : String, data : Bytes | ImmBytes) -> Result[Unit, String]` (same-directory temp file + `fsync` + atomic `rename`).
@@ -3614,8 +3616,10 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     `pionc lint` reports it as `E_UNKNOWN_PACKAGE`;
     the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
-  - `E_EXTERNAL_NATIVE_DENIED`: an external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, `[prebuilt.*]`, or `[link.test*]` in test/lint/fetch/add loads) or an `extern "C" fn` declaration without being listed in the root `pion.toml` `[native] allow_deps`.
+  - `E_EXTERNAL_NATIVE_DENIED`: an external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, `[prebuilt.*]`, or `[link.test*]` in test/lint/fetch/add loads), an `extern "C" fn` declaration, or an ambient file I/O builtin reference (`fs_mmap_ro` / `fs_write_atomic_bytes`) without being listed in the root `pion.toml` `[native] allow_deps`.
     Only the root package (or root workspace) manifest may grant authorization; `[native] allow_deps` in non-root manifests is ignored.
+    Inline `test` / `bench` blocks inside production source files also count as references;
+    place test-only calls in `*_test.pion`.
   - `E_PREBUILT_SELECT`: the chosen `[prebuilt.*]` binary does not exist or not for this target, the package it is chosen for is not used, two of them bring different files of one name, or a program beside the output uses another version of the file (§6).
   - `E_PREBUILT_FETCH`: a prebuilt binary could not be downloaded, verified, unpacked or used (§6).
   - `E_RESERVED_RUNTIME_SYM`: an `extern "C" fn` declaration (or `#wasm_import("pion_rt", ...)`) attempts to bind or export a reserved `libpionrt.a` World/OS I/O, clock, RC, managed allocation, concurrency, TLS, raw string, or compiler-synthesized helper/header ABI symbol (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, `pion_chan_*`, `pion_vmap_*`, `__pion_wide_enum_rc_ptr`, `__pion_wide_box_enum_*`, `__pion_opt8_box`, `pion_enum_u_*`, `pion_enum_b_*`).
@@ -3820,15 +3824,19 @@ Resolution uses the requested target and reads the lockfile without updating it.
 JSON success output is `{"ok":true,"packages":[...]}`.
 Each package has `name`, `status`, and a `files` array.
 For a manifest package, `name` is the declared package name.
-Packages and files report `forbid_unsafe`, `unsafe_check`, `unsafe_fns`, `unsafe_blocks`, `unguarded_ops`, and `extern_decls`.
+Packages and files report `forbid_unsafe`, `unsafe_check`, `unsafe_fns`, `unsafe_blocks`, `unguarded_ops`, `ambient_io_ops`, and `extern_decls`.
 A package's `forbid_unsafe` is true when all included files forbid unsafe, and `unsafe_check` is `mixed` when file policies differ.
 Each unguarded operation has `kind`, `file`, `line`, `col`, and `symbol`.
+Each ambient file I/O operation (`fs_mmap_ro`, `fs_write_atomic_bytes`) appears in `ambient_io_ops` with `kind` (`"ambient_io"`), `file`, `line`, `col`, and `symbol`.
 Package and file reports also include `guarded_ops` and `extern_items`.
 Each guarded operation adds `guard` (`unsafe_fn` or `unsafe_block`), `guard_line`, `enclosing`, and `contract` to the operation fields.
 Its contract comes from an immediately preceding `// SAFETY:` or `///` comment on the guard, with a guard description as fallback.
 Foreign declarations appear in file declaration order with `kind`, `symbol`, `abi_symbol`, `file`, `line`, `col`, and `contract` (the formatted signature).
 `extern_decls` counts `c_import`, `wasm_import`, `c_export`, and `c_export_any_thread` separately.
-Status is `NEEDS_MIGRATION(n)` when there are unguarded operations, `GUARDED` when the report contains unsafe constructs or trusted declarations, and otherwise `FORBID_CLEAN` or `ZERO_UNSAFE` according to `forbid_unsafe`.
+Status is `NEEDS_MIGRATION(n)` when there are unguarded operations, `GUARDED` when the report contains unsafe constructs or trusted declarations, `AMBIENT_IO` when there are no unsafe constructs or trusted declarations but `ambient_io_ops` is non-empty, and otherwise `FORBID_CLEAN` or `ZERO_UNSAFE` according to `forbid_unsafe`.
+Even when status is `GUARDED` or `NEEDS_MIGRATION(n)`, `ambient_io_ops` still lists every ambient file I/O call site.
+`ZERO_UNSAFE` and `FORBID_CLEAN` only mean there are no `unsafe` constructs, foreign declarations, or ambient file I/O builtins;
+they do not mean there is no `World` I/O.
 An audit with a migration count succeeds; package loading and type-check errors fail the command.
 A package's test files are checked together with its sources, so while the sources have errors `--include-tests` leaves them unchecked instead of repeating those errors.
 The failure output then names every such package: JSON adds `"tests_skipped":[{"name","files"}]` (present only when non-empty) to `{"ok":false,"diagnostics":[...]}`, and text output prints one `note:` line per package on stderr.

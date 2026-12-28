@@ -304,6 +304,139 @@ test "drv_collect_unapproved_native_deps formats named and unnamed extern C find
 }
 
 ///|
+test "drv_first_ambient_io_in_source detects calls and skips non-call references" {
+  // Non-calls must not trigger.
+  assert_eq(drv_first_ambient_io_in_source("a.pion", ""), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "// fs_mmap_ro(\"x\")\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "pub fn f() -> String { \"fs_mmap_ro\" }\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "pub fn f() -> String { \"fs_write_atomic_bytes\" }\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "let s = #|fs_mmap_ro(\"x\")\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "pub fn f(x : Int) -> String { \"a \\{x} fs_mmap_ro\" }\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn fs_mmap_ro(p : String) -> Int { 0 }\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn fs_write_atomic_bytes(p : String) -> Int { 0 }\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f(x : Box) -> Int { x.fs_mmap_ro() }\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f(x : Box) -> Int { x.fs_write_atomic_bytes() }\n"), None)
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f() -> Int { my_fs_mmap_ro() + fs_mmap_ro_x() }\n"), None)
+  // Real references must trigger with exact line and symbol.
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f() {\n  let _ = fs_mmap_ro(\"a\")\n}\n"), Some((2, "fs_mmap_ro")))
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f(p : String) -> String { \"\\{fs_mmap_ro(p)}\" }\n"), Some((1, "fs_mmap_ro")))
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f() { let _ = (fs_mmap_ro)(\"a\") }\n"), Some((1, "fs_mmap_ro")))
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f() { let _ = \"a\" |> fs_mmap_ro() }\n"), Some((1, "fs_mmap_ro")))
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "fn f(b : Bytes) { let _ = \"a\" |> fs_write_atomic_bytes(b) }\n"), Some((1, "fs_write_atomic_bytes")))
+  assert_eq(drv_first_ambient_io_in_source("a.pion", "// fs_mmap_ro\nlet _ = fs_write_atomic_bytes(\"a\", b)\n"), Some((2, "fs_write_atomic_bytes")))
+  assert_eq(
+    drv_native_reasons_in_source("/dep", "/dep/src/lib.pion", "fn f() {\n  let _ = fs_mmap_ro(\"a\")\n}\n"),
+    (None, Some("ambient file I/O builtin fs_mmap_ro at src/lib.pion:2")),
+  )
+  assert_eq(
+    drv_native_reasons_in_source(
+      "/dep",
+      "/dep/src/both.pion",
+      "fn f() {\n  let _ = fs_mmap_ro(\"a\")\n}\nextern \"C\" fn c_hook() -> Int\n",
+    ),
+    (
+      Some("extern \"C\" fn c_hook at src/both.pion:4"),
+      Some("ambient file I/O builtin fs_mmap_ro at src/both.pion:2"),
+    ),
+  )
+}
+
+///|
+test "drv_collect_unapproved_native_deps denies external ambient file IO builtins" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let git_root = drv_join_path(base, "cache/git")
+  let root_dir = drv_join_path(base, "app")
+  let rev = "7777777777777777777777777777777777777777"
+  let dep_dir = drv_join_path(git_root, "checkouts/" + rev)
+  let _ = fs_mkdir_p(w, drv_join_path(root_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(dep_dir, "src"))
+  let auth_mf = match parse_pion_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\n") {
+    Ok(m) => m
+    Err(e) => panic("parse_pion_toml failed: " + e)
+  }
+  let ctx = ws_load_test_git_ctx(git_root, root_dir)
+  let sid = pkg_source_id_git("file:///repo", rev, "", "aio_ext")
+  let src = "pub fn peek(p : String) -> Int {\n  let _ = fs_mmap_ro(p)\n  0\n}\n"
+  let node = PkgNodeInput::{
+    ..pkg_node_input_new("aio_ext", dep_dir, [], [drv_join_path(dep_dir, "src/lib.pion")], [src]),
+    declared_name: "aio_ext",
+    source_id: sid,
+  }
+  let findings = drv_collect_unapproved_native_deps(w, ctx, auth_mf, root_dir, [node], [], Map([]), false)
+  assert_eq(findings.length(), 1)
+  assert_eq(findings[0].pkg_name, "aio_ext")
+  assert_eq(findings[0].reasons.length(), 1)
+  assert_eq(findings[0].reasons[0], "ambient file I/O builtin fs_mmap_ro at src/lib.pion:2")
+  if !drv_format_native_denied_error(findings).contains("E_EXTERNAL_NATIVE_DENIED") {
+    panic("expected E_EXTERNAL_NATIVE_DENIED")
+  }
+}
+
+///|
+test "drv_collect_unapproved_native_deps orders extern C before ambient IO across files" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let git_root = drv_join_path(base, "cache/git")
+  let root_dir = drv_join_path(base, "app")
+  let dep_io_first = drv_join_path(base, "dep_io_first")
+  let dep_nat_first = drv_join_path(base, "dep_nat_first")
+  let rev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let auth_mf = match parse_pion_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\n") {
+    Ok(m) => m
+    Err(e) => { drv_rm_rf(w, base); panic("parse_pion_toml failed: " + e) }
+  }
+  let ctx = ws_load_test_git_ctx(git_root, root_dir)
+  let p_a_io = drv_join_path(dep_io_first, "src/a_io.pion")
+  let p_native = drv_join_path(dep_io_first, "src/native.pion")
+  let s_a_io = "pub fn peek(p : String) -> Int { let _ = fs_mmap_ro(p); 0 }\n"
+  let s_native = "extern \"C\" fn c_hook_a() -> Int\n"
+  let p_a_nat = drv_join_path(dep_nat_first, "src/a_native.pion")
+  let p_z_io = drv_join_path(dep_nat_first, "src/z_io.pion")
+  let s_a_nat = "extern \"C\" fn c_hook_b() -> Int\n"
+  let s_z_io = "pub fn save(p : String, b : ImmBytes) -> Int { let _ = fs_write_atomic_bytes(p, b); 0 }\n"
+  // Eager path: both file orders report extern "C" first and keep ambient file I/O.
+  let eager_io_first = PkgNodeInput::{
+    ..pkg_node_input_new("io_first", dep_io_first, [], [p_a_io, p_native], [s_a_io, s_native]),
+    declared_name: "io_first",
+    source_id: pkg_source_id_git("file:///io_first", rev, "", "io_first"),
+  }
+  let eager_nat_first = PkgNodeInput::{
+    ..pkg_node_input_new("nat_first", dep_nat_first, [], [p_a_nat, p_z_io], [s_a_nat, s_z_io]),
+    declared_name: "nat_first",
+    source_id: pkg_source_id_git("file:///nat_first", rev, "", "nat_first"),
+  }
+  let eager_findings = drv_collect_unapproved_native_deps(
+    w, ctx, auth_mf, root_dir, [eager_io_first, eager_nat_first], [], Map([]), false,
+  )
+  assert_eq(eager_findings.length(), 2)
+  assert_eq(eager_findings[0].reasons.length(), 2)
+  assert_eq(eager_findings[0].reasons[0], "extern \"C\" fn c_hook_a at src/native.pion:1")
+  assert_eq(eager_findings[0].reasons[1], "ambient file I/O builtin fs_mmap_ro at src/a_io.pion:1")
+  assert_eq(eager_findings[1].reasons.length(), 2)
+  assert_eq(eager_findings[1].reasons[0], "extern \"C\" fn c_hook_b at src/a_native.pion:1")
+  assert_eq(eager_findings[1].reasons[1], "ambient file I/O builtin fs_write_atomic_bytes at src/z_io.pion:1")
+  // Lazy path: same invariant when reading sources from disk.
+  let _ = fs_mkdir_p(w, drv_join_path(dep_io_first, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(dep_nat_first, "src"))
+  ws_fixture_write(w, p_a_io, s_a_io)
+  ws_fixture_write(w, p_native, s_native)
+  ws_fixture_write(w, p_a_nat, s_a_nat)
+  ws_fixture_write(w, p_z_io, s_z_io)
+  let lazy_io_first = PkgNodeInput::{ ..eager_io_first, sources: [] }
+  let lazy_nat_first = PkgNodeInput::{ ..eager_nat_first, sources: [] }
+  let lazy_findings = drv_collect_unapproved_native_deps(
+    w, ctx, auth_mf, root_dir, [lazy_io_first, lazy_nat_first], [], Map([]), false,
+  )
+  drv_rm_rf(w, base)
+  assert_eq(lazy_findings.length(), 2)
+  assert_eq(lazy_findings[0].reasons.length(), 2)
+  assert_eq(lazy_findings[0].reasons[0], "extern \"C\" fn c_hook_a at src/native.pion:1")
+  assert_eq(lazy_findings[0].reasons[1], "ambient file I/O builtin fs_mmap_ro at src/a_io.pion:1")
+  assert_eq(lazy_findings[1].reasons.length(), 2)
+  assert_eq(lazy_findings[1].reasons[0], "extern \"C\" fn c_hook_b at src/a_native.pion:1")
+  assert_eq(lazy_findings[1].reasons[1], "ambient file I/O builtin fs_write_atomic_bytes at src/z_io.pion:1")
+}
+
+///|
 fn ws_load_test_git_node(
   declared_name : String,
   source_id : String,
