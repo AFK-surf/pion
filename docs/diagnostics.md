@@ -36,6 +36,8 @@ Common causes include a function body returning a different type than its declar
 
 `E_TYPE_MISMATCH` is also emitted when `Array::contains`, `Array::index_of`, `FixedArray::contains`, `FixedArray::index_of`, `ImmArray::contains`, or `ImmArray::index_of` is called on a non-`Eq` element type (such as a struct or payload enum without `#derive(Eq)` / `impl Eq`, a function type, or a `Map`). There is no automatic edit because value equality semantics are user-defined; add `#derive(Eq)` or `impl Eq` on your type, or write an explicit loop comparing the desired fields or matching variants.
 
+`E_TYPE_MISMATCH` is also emitted for an orphan user-trait `impl Trait for T` where neither `Trait` nor `T` is declared in the current package (built-in types such as `Int` and `String` may only receive `impl Trait for T` in the package that declares `Trait`). There is no automatic edit because moving an `impl` across packages or wrapping a type changes API ownership. Move the `impl` into the package that declares `Trait` or `T` (only `Trait`'s package for built-in types), or wrap `T` in a local struct and implement `Trait` for that wrapper.
+
 ```pion before
 pub fn add(a : Int, b : Int) -> String {
   a + b
@@ -2013,4 +2015,35 @@ After:
 ```pion
 extern "C" fn ext_clash() -> Int = "pion_test_fn_h6afccdc98adf1108"
 test "x_renamed" { assert(true) }
+```
+
+### E_DUP_DEF
+
+A name or definition is declared more than once in the same scope or package (such as duplicate parameters, fields, variants, functions, constants, or user-trait `impl` blocks).
+
+Within a package, each canonical `(Trait, T)` pair may have at most one `impl Trait for T` declaration (across files, import aliases, `pub use` re-exports, and `Float`/`Float32`). A second declaration is rejected with `E_DUP_DEF` naming where the first declaration appeared, and the first declaration stays active.
+
+This diagnostic carries no automatic `"machine"` edit because removing either block could discard intended behavior. Remove the duplicate `impl`, or keep a single canonical implementation per `(Trait, T)` in the package.
+
+```pion before
+trait Tag {
+  fn tag(self : Self) -> Int
+}
+struct P { v : Int }
+impl Tag for P {
+  fn tag(self : P) -> Int { 1 }
+}
+impl Tag for P {
+  fn tag(self : P) -> Int { 2 }
+}
+```
+
+```pion after
+trait Tag {
+  fn tag(self : Self) -> Int
+}
+struct P { v : Int }
+impl Tag for P {
+  fn tag(self : P) -> Int { 1 }
+}
 ```

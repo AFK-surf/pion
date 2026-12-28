@@ -228,28 +228,12 @@ echo "borrow_cert: $(wc -l < "$BC_OUT/expected.out" | tr -d ' ') cases equal the
 PION_CACHE_DIR="$HEAP/cas" python3 -I "$ROOT_DIR/tests/lean/heap/runner.py" "$PIONC" "$HEAP" "$HEAP/lean.out" $RUN_PKGS
 
 mkdir -p "$HEAP/neg/dep/src" "$HEAP/neg/root/src"
-# One compiled instance of `pick` serves both packages, whichever `impl` it has.
-mkdir -p "$HEAP/neg/two/src"
-printf '[package]\nname = "two"\nversion = "0.1.0"\n\n[dependencies]\ndep_p = { path = "%s/tests/lean/heap/dep_p" }\ndep_q = { path = "%s/tests/lean/heap/dep_q" }\ndep_r = { path = "%s/tests/lean/heap/dep_r" }\n' "$ROOT_DIR" "$ROOT_DIR" "$ROOT_DIR" > "$HEAP/neg/two/pion.toml"
-printf 'import "dep_p"\nimport "dep_q"\nimport "dep_r"\nfn pick[T : dep_r::Rank](x : T) -> Int { x.rank() }\nfn at() -> Int { pick(1) + dep_p::ranks(1) + dep_q::ranks(1) }\nfn on() -> Int { at() + 1 }\n' > "$HEAP/neg/two/src/lib.pion"
 # A package that is only imported is part of the program too, with all that C can call in it.
 printf '[package]\nname = "dep"\nversion = "0.1.0"\n' > "$HEAP/neg/dep/pion.toml"
 printf 'extern "C" fn size(xs : Array[Int]) -> Int = "dep_size" { xs.length() }\npub fn one() -> Int { 1 }\n' > "$HEAP/neg/dep/src/lib.pion"
 printf '[package]\nname = "root"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' > "$HEAP/neg/root/pion.toml"
 printf 'import "dep"\nfn two() -> Int { dep::one() + 1 }\n' > "$HEAP/neg/root/src/lib.pion"
-heap_neg() {
-  # heap_neg <source> <what the message has> [option]..
-  src=$1 want=$2
-  shift 2
-  if NEG_OUT=$("$PIONC" extract-lean --json "$@" --out "$HEAP/neg/out" "$HEAP/neg/$src" 2>&1) || [ -e "$HEAP/neg/out" ] ||
-    ! printf '%s' "$NEG_OUT" | grep -q "E_EXTRACT_UNSUPPORTED.*$want"; then
-    echo "FAIL: expected E_EXTRACT_UNSUPPORTED for $src: $NEG_OUT" >&2
-    exit 1
-  fi
-}
-heap_neg two 'fn:two::at.*`dep_p` and `dep_q` each implement it'
-# What it is that a function has no translation for, also when that is in what it calls.
-heap_neg two 'fn:two::on: it needs fn:two::at'
+# (The former dual-impl `E_EXTRACT_UNSUPPORTED` case is unreachable under the orphan rule.)
 "$PIONC" extract-lean --pkg root --out "$HEAP/dep" "$HEAP/neg/root" > /dev/null
 grep -rqF 'Px.dep.size.export' "$HEAP/dep/Px" || { echo "FAIL: C cannot call dep::size" >&2; exit 1; }
 # Each of two packages that do not know of each other has the comparison it needs.

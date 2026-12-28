@@ -3267,9 +3267,9 @@ for MODE in dev rel; do
     "$PIONC" build $FLAG -o "$DYN_BIN" "$ROOT_DIR/tests/e2e/dyn_trait.pion" 2> "$DYN_ERR"
   DYN_HITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$DYN_ERR" | head -n 1)"
   DYN_FALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$DYN_ERR" | head -n 1)"
-  if [ "$DYN_HITS" != "20" ] || [ "$DYN_FALLS" != "0" ]; then
+  if [ "$DYN_HITS" != "23" ] || [ "$DYN_FALLS" != "0" ]; then
     cat "$DYN_ERR" >&2
-    echo "FAIL: dyn_trait native $MODE expected hits=20 fallbacks=0, got hits='$DYN_HITS' fallbacks='$DYN_FALLS'" >&2
+    echo "FAIL: dyn_trait native $MODE expected hits=23 fallbacks=0, got hits='$DYN_HITS' fallbacks='$DYN_FALLS'" >&2
     exit 1
   fi
   DYN_OUT="$("$DYN_BIN")"
@@ -3284,9 +3284,9 @@ for MODE in dev rel; do
       "$PIONC" build $FLAG --target wasm32 -o "$DYN_WASM" "$ROOT_DIR/tests/e2e/dyn_trait.pion" 2> "$DYN_WERR"
     DYN_WHITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$DYN_WERR" | head -n 1)"
     DYN_WFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$DYN_WERR" | head -n 1)"
-    if [ "$DYN_WHITS" != "20" ] || [ "$DYN_WFALLS" != "0" ]; then
+    if [ "$DYN_WHITS" != "23" ] || [ "$DYN_WFALLS" != "0" ]; then
       cat "$DYN_WERR" >&2
-      echo "FAIL: dyn_trait wasm32 $MODE expected hits=20 fallbacks=0, got hits='$DYN_WHITS' fallbacks='$DYN_WFALLS'" >&2
+      echo "FAIL: dyn_trait wasm32 $MODE expected hits=23 fallbacks=0, got hits='$DYN_WHITS' fallbacks='$DYN_WFALLS'" >&2
       exit 1
     fi
     DYN_WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$DYN_WASM")"

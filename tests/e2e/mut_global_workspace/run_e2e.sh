@@ -794,19 +794,17 @@ pub fn pick_first[T : First](x : T, n~ : Int = x.read()) -> Int {
 pub fn compare_def[T : Eq](x : T, y : T, yes~ : Bool = x == y) -> Bool {
   yes
 }
+
+impl First for Int {
+  fn read(self : Int) -> Int {
+    BASE_LOG.push(self)
+    BASE_LOG.length()
+  }
+}
 EOF
 
 cat > "$MID_DIR/src/lib.pion" <<'EOF'
 import "base"
-
-let MID_LOG : Array[Int] = []
-
-impl base::First for Int {
-  fn read(self : Int) -> Int {
-    MID_LOG.push(self)
-    MID_LOG.length()
-  }
-}
 
 pub fn unused_mid() -> Int { 0 }
 EOF
