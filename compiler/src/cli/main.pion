@@ -404,7 +404,6 @@ fn drv_append_test_sources_for(
 ) -> Result[Unit, String] {
   let unsafe_suffix = manifest_unsafe_suffix(unsafe_policy, true)
   let root_entries = fs_list_dir(world, dir)
-  drv_sort_strings(root_entries)
   let scan_dirs : Array[DrvSrcDir] = [
     DrvSrcDir::{ abs_dir: dir, rel_prefix: "", entries: root_entries },
   ]
@@ -417,7 +416,6 @@ fn drv_append_test_sources_for(
   let tests_dir = drv_join_path(dir, "tests")
   if fs_is_dir(world, tests_dir) && !fs_exists(world, drv_join_path(tests_dir, "pion.toml")) {
     let tentries = fs_list_dir(world, tests_dir)
-    drv_sort_strings(tentries)
     scan_dirs.push(DrvSrcDir::{ abs_dir: tests_dir, rel_prefix: "tests/", entries: tentries })
   }
   let mut di = 0
@@ -463,7 +461,6 @@ fn drv_append_test_sources_for_snap(
   rec_dir_snapshots~ : Option[Map[String, String]] = None,
 ) -> Result[Unit, String] {
   let root_entries = fs_list_dir(world, dir)
-  drv_sort_strings(root_entries)
   match drv_lint_record_dir_snap_value(
     scanned_dirs,
     dir_snapshots,
@@ -505,7 +502,6 @@ fn drv_append_test_sources_for_snap(
     }
   } else {
     let tentries = fs_list_dir(world, tests_dir)
-    drv_sort_strings(tentries)
     match drv_lint_record_dir_snap_value(
       scanned_dirs,
       dir_snapshots,
@@ -547,6 +543,49 @@ fn drv_append_test_sources_for_snap(
 }
 
 ///|
+fn drv_count_tests_dir_for(
+  world : World,
+  dir : String,
+  target_rules : Map[String, Array[String]],
+  active_target : String,
+) -> Int {
+  let tests_dir = drv_join_path(dir, "tests")
+  if !fs_is_dir(world, tests_dir) || fs_exists(world, drv_join_path(tests_dir, "pion.toml")) {
+    return 0
+  }
+  let tentries = fs_list_dir(world, tests_dir)
+  let mut count = 0
+  let mut i = 0
+  while i < tentries.length() {
+    let name = tentries[i]
+    if drv_is_test_source_file(name) &&
+      manifest_target_file_active(target_rules, "tests/" + name, active_target) {
+      count = count + 1
+    }
+    i = i + 1
+  }
+  count
+}
+
+///|
+/// Reuses the root+`src/**` test count computed during `drv_load_pkg_dir_sources_for`
+/// when present so `pionc check` walks each package's `src/` only once while
+/// keeping `tests/` lookup identical to `drv_count_test_sources_for`.
+fn drv_count_test_sources_cached(
+  world : World,
+  dir : String,
+  target_rules : Map[String, Array[String]],
+  active_target : String,
+  precounted : Map[String, Int],
+) -> Int {
+  match precounted.get(active_target + "\n" + dir) {
+    Some(root_src_count) =>
+      root_src_count + drv_count_tests_dir_for(world, dir, target_rules, active_target)
+    None => drv_count_test_sources_for(world, dir, target_rules, active_target)
+  }
+}
+
+///|
 /// How many `*_test.pion` files `drv_append_test_sources_for` would append
 /// (listed, not read).
 fn drv_count_test_sources_for(
@@ -556,7 +595,6 @@ fn drv_count_test_sources_for(
   active_target : String,
 ) -> Int {
   let root_entries = fs_list_dir(world, dir)
-  drv_sort_strings(root_entries)
   let scan_dirs : Array[DrvSrcDir] = [
     DrvSrcDir::{ abs_dir: dir, rel_prefix: "", entries: root_entries },
   ]
@@ -565,12 +603,6 @@ fn drv_count_test_sources_for(
   while si < src_dirs.length() {
     scan_dirs.push(src_dirs[si])
     si = si + 1
-  }
-  let tests_dir = drv_join_path(dir, "tests")
-  if fs_is_dir(world, tests_dir) && !fs_exists(world, drv_join_path(tests_dir, "pion.toml")) {
-    let tentries = fs_list_dir(world, tests_dir)
-    drv_sort_strings(tentries)
-    scan_dirs.push(DrvSrcDir::{ abs_dir: tests_dir, rel_prefix: "tests/", entries: tentries })
   }
   let mut count = 0
   let mut di = 0
@@ -587,7 +619,7 @@ fn drv_count_test_sources_for(
     }
     di = di + 1
   }
-  count
+  count + drv_count_tests_dir_for(world, dir, target_rules, active_target)
 }
 
 ///|
@@ -3361,6 +3393,9 @@ extern "C" fn c_cli_list_dir_exact(dir : Ptr) -> Ptr = "pion_cli_list_dir_exact"
 extern "C" fn c_cli_list_dir_stat(dir : Ptr, racy_ms : Int64) -> Ptr = "pion_cli_list_dir_stat"
 
 ///|
+extern "C" fn c_cli_list_dir_kinds(dir : Ptr) -> Ptr = "pion_cli_list_dir_kinds"
+
+///|
 extern "C" fn c_cli_mem_contains(p : Ptr, n : Int64, needle : Ptr) -> Int = "pion_cli_mem_contains"
 
 ///|
@@ -3526,6 +3561,61 @@ fn drv_list_dir_stat(world : World, dir : String) -> Option[Array[(String, Int, 
     if a < 1 || b < 0 { return None }
     let kind = slice_str(row, 0, a).to_int().unwrap_or(-1)
     out.push((slice_str(row, b + 1, row.length()), kind, slice_str(row, a + 1, b)))
+  }
+  Some(out)
+}
+
+///|
+/// Every entry of `dir` (following a symlink at `dir`), sorted by raw name
+/// byte order, as `(name, kind)` (1=file, 2=dir, 3=symlink/reparse, 4=other,
+/// -1=fstatat failed on `DT_UNKNOWN`). `None` when it cannot be opened or listed.
+fn drv_list_dir_kinds(_world : World, dir : String) -> Option[Array[(String, Int)]] {
+  let ptr = unsafe { c_cli_list_dir_kinds(drv_cpath(dir)) }
+  if ptr_is_null(ptr) {
+    return None
+  }
+  let txt = unsafe { cstr_to_str(ptr) }
+  unsafe { ptr_free(ptr) }
+  let out : Array[(String, Int)] = []
+  let n = txt.length()
+  let mut i = 0
+  while i < n {
+    let mut len = 0
+    let mut has_dig = false
+    let mut overflow = false
+    while i < n {
+      let ch = str_code_at(txt, i)
+      if ch >= 48 && ch <= 57 {
+        has_dig = true
+        if len > 100000000 { overflow = true } else { len = len * 10 + (ch - 48) }
+        i = i + 1
+      } else {
+        break
+      }
+    }
+    if overflow || !has_dig || i >= n || str_code_at(txt, i) != 58 { return None }
+    i = i + 1
+    if len < 0 || len > n - i { return None }
+    let end = i + len
+    let mut neg = false
+    if i < end && str_code_at(txt, i) == 45 { neg = true; i = i + 1 }
+    let mut kind = 0
+    let mut has_k = false
+    while i < end {
+      let ch = str_code_at(txt, i)
+      if ch >= 48 && ch <= 57 {
+        has_k = true
+        if kind < 1000000 { kind = kind * 10 + (ch - 48) }
+        i = i + 1
+      } else {
+        break
+      }
+    }
+    if !has_k || i >= end || str_code_at(txt, i) != 9 { return None }
+    if neg { kind = -kind }
+    out.push((slice_str(txt, i + 1, end), kind))
+    i = end
+    if i < n && str_code_at(txt, i) == 10 { i = i + 1 }
   }
   Some(out)
 }

@@ -30,6 +30,26 @@ static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, 
 static size_t pion_cli_err_tail_append_timeout(unsigned char *tail, size_t tn, long long timeout_ms);
 static void pion_cli_echo_stderr(const unsigned char *data, size_t n);
 
+typedef struct PionCliDirKindEntry {
+    char *name;
+    size_t len;
+    int kind;
+} PionCliDirKindEntry;
+
+typedef struct PionCliDirKindBuf {
+    PionCliDirKindEntry *ents;
+    size_t *offs;
+    char *arena;
+    size_t count;
+    size_t cap;
+    size_t alen;
+    size_t acap;
+} PionCliDirKindBuf;
+
+static void pion_cli_dk_free(PionCliDirKindBuf *b);
+static int pion_cli_dk_push(PionCliDirKindBuf *b, const char *name, size_t nl, int kind);
+static char *pion_cli_dk_finish(PionCliDirKindBuf *b);
+
 #ifndef __APPLE__
 void pion_cli_unwatch_parent(void) {}
 #endif
@@ -5829,6 +5849,37 @@ char *pion_cli_list_dir_stat(const char *dir, int64_t racy_ms) {
     return out;
 }
 
+/* pion_cli_list_dir_kinds: see the POSIX definition below; Windows reads
+ * `dwFileAttributes` directly from FindFirstFileExW with zero extra lstat. */
+char *pion_cli_list_dir_kinds(const char *dir) {
+    if (!dir || !dir[0]) return NULL;
+    wchar_t *wp = pion_cli_utf8_to_wide(dir, strlen(dir));
+    if (!wp) return NULL;
+    wchar_t *pat = pion_cli_win_join_w(wp, L"*");
+    free(wp);
+    if (!pat) return NULL;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    PionCliDirKindBuf buf;
+    memset(&buf, 0, sizeof(buf));
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        DWORD a = fd.dwFileAttributes;
+        int kind = (a & FILE_ATTRIBUTE_REPARSE_POINT) ? 3 :
+                   (a & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
+        char *u8 = pion_cli_wide_to_cstr(fd.cFileName, (DWORD)wcslen(fd.cFileName));
+        int ok = u8 && pion_cli_dk_push(&buf, u8, strlen(u8), kind);
+        free(u8);
+        if (!ok) { pion_cli_dk_free(&buf); FindClose(h); return NULL; }
+    } while (FindNextFileW(h, &fd));
+    DWORD err = GetLastError();
+    FindClose(h);
+    if (err != ERROR_NO_MORE_FILES) { pion_cli_dk_free(&buf); return NULL; }
+    return pion_cli_dk_finish(&buf);
+}
+
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
     if (!pion_cli_is_safe_rel_component(name)) return -1;
     wchar_t *bucket_final = NULL;
@@ -6299,6 +6350,64 @@ char *pion_cli_list_dir_stat(const char *dir, int64_t racy_ms) {
     }
     closedir(dp);
     return out;
+}
+
+/* Maps a dirent `d_type` to `pion_fs_lstat_kind` (1=reg, 2=dir, 3=lnk, 4=other),
+ * falling back to `fstatat(AT_SYMLINK_NOFOLLOW)` only for `DT_UNKNOWN` (or
+ * platforms without `d_type`); returns -1 if that `fstatat` fails. */
+int32_t pion_cli_dirent_kind(int dfd, const char *name, int32_t d_type) {
+#ifdef DT_UNKNOWN
+    switch (d_type) {
+    case DT_REG: return 1;
+    case DT_DIR: return 2;
+    case DT_LNK: return 3;
+    case DT_UNKNOWN: break;
+    default: return 4;
+    }
+#else
+    (void)d_type;
+#endif
+    struct stat st;
+    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+    return S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : 4;
+}
+
+/* Every entry of `dir` (following a symlink at `dir` itself, matching
+ * `pion_world_fs_list_dir`), sorted in raw name byte order and encoded as
+ * `<byte_len>:<kind>\t<raw_name>\n`. Reads `d_type` directly and falls back
+ * to `fstatat(AT_SYMLINK_NOFOLLOW)` only on `DT_UNKNOWN`. NULL on error. */
+char *pion_cli_list_dir_kinds(const char *dir) {
+    if (!dir || !dir[0]) return NULL;
+    DIR *dp = opendir(dir);
+    if (!dp) return NULL;
+    int dfd = dirfd(dp);
+    if (dfd < 0) { closedir(dp); return NULL; }
+    PionCliDirKindBuf buf;
+    memset(&buf, 0, sizeof(buf));
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dp);
+        if (!de) {
+            if (errno == 0) break;
+            pion_cli_dk_free(&buf);
+            closedir(dp);
+            return NULL;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+#ifdef DT_UNKNOWN
+        int32_t dt = (int32_t)de->d_type;
+#else
+        int32_t dt = -1;
+#endif
+        int kind = pion_cli_dirent_kind(dfd, de->d_name, dt);
+        if (!pion_cli_dk_push(&buf, de->d_name, strlen(de->d_name), kind)) {
+            pion_cli_dk_free(&buf);
+            closedir(dp);
+            return NULL;
+        }
+    }
+    closedir(dp);
+    return pion_cli_dk_finish(&buf);
 }
 
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
@@ -7312,4 +7421,101 @@ static size_t pion_cli_err_tail_append_timeout(unsigned char *tail, size_t tn, l
     }
     memcpy(tail + tn, msg, mn);
     return tn + mn;
+}
+
+static int pion_cli_dk_cmp(const void *pa, const void *pb) {
+    const PionCliDirKindEntry *a = (const PionCliDirKindEntry *)pa;
+    const PionCliDirKindEntry *b = (const PionCliDirKindEntry *)pb;
+    size_t min_len = a->len < b->len ? a->len : b->len;
+    if (min_len > 0) {
+        int r = memcmp(a->name, b->name, min_len);
+        if (r != 0) return r;
+    }
+    return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
+}
+
+static void pion_cli_dk_free(PionCliDirKindBuf *b) {
+    free(b->ents);
+    free(b->offs);
+    free(b->arena);
+    memset(b, 0, sizeof(*b));
+}
+
+static int pion_cli_dk_push(PionCliDirKindBuf *b, const char *name, size_t nl, int kind) {
+    if (b->count == b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 32;
+        if (nc < b->cap || nc > SIZE_MAX / sizeof(PionCliDirKindEntry) || nc > SIZE_MAX / sizeof(size_t)) return 0;
+        PionCliDirKindEntry *ne = (PionCliDirKindEntry *)realloc(b->ents, nc * sizeof(PionCliDirKindEntry));
+        if (!ne) return 0;
+        b->ents = ne;
+        size_t *no = (size_t *)realloc(b->offs, nc * sizeof(size_t));
+        if (!no) return 0;
+        b->offs = no;
+        b->cap = nc;
+    }
+    if (nl > SIZE_MAX - b->alen) return 0;
+    if (b->alen + nl > b->acap) {
+        size_t nc = b->acap ? b->acap * 2 : 512;
+        while (nc < b->alen + nl) {
+            if (nc > SIZE_MAX / 2) { nc = b->alen + nl; break; }
+            nc *= 2;
+        }
+        char *na = (char *)realloc(b->arena, nc);
+        if (!na) return 0;
+        b->arena = na;
+        b->acap = nc;
+    }
+    size_t off = b->alen;
+    if (nl > 0) memcpy(b->arena + off, name, nl);
+    b->alen += nl;
+    b->offs[b->count] = off;
+    b->ents[b->count].name = NULL;
+    b->ents[b->count].len = nl;
+    b->ents[b->count].kind = kind;
+    b->count++;
+    return 1;
+}
+
+static char *pion_cli_dk_finish(PionCliDirKindBuf *b) {
+    if (b->count == 0) {
+        pion_cli_dk_free(b);
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    for (size_t i = 0; i < b->count; i++) {
+        b->ents[i].name = b->arena ? b->arena + b->offs[i] : (char *)"";
+    }
+    if (b->count > 1) {
+        qsort(b->ents, b->count, sizeof(PionCliDirKindEntry), pion_cli_dk_cmp);
+    }
+    size_t total = 1;
+    for (size_t i = 0; i < b->count; i++) {
+        size_t row_max = b->ents[i].len + 34;
+        if (row_max < b->ents[i].len || total > SIZE_MAX - row_max) {
+            pion_cli_dk_free(b);
+            return NULL;
+        }
+        total += row_max;
+    }
+    char *out = (char *)malloc(total);
+    if (!out) { pion_cli_dk_free(b); return NULL; }
+    size_t pos = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        char kbuf[16];
+        int kl = snprintf(kbuf, sizeof(kbuf), "%d\t", b->ents[i].kind);
+        if (kl <= 0 || (size_t)kl >= sizeof(kbuf)) { free(out); pion_cli_dk_free(b); return NULL; }
+        size_t payload = (size_t)kl + b->ents[i].len;
+        int hl = snprintf(out + pos, total - pos, "%zu:", payload);
+        if (hl <= 0 || (size_t)hl >= total - pos) { free(out); pion_cli_dk_free(b); return NULL; }
+        pos += (size_t)hl;
+        memcpy(out + pos, kbuf, (size_t)kl);
+        pos += (size_t)kl;
+        if (b->ents[i].len > 0) memcpy(out + pos, b->ents[i].name, b->ents[i].len);
+        pos += b->ents[i].len;
+        out[pos++] = '\n';
+    }
+    out[pos] = '\0';
+    pion_cli_dk_free(b);
+    return out;
 }

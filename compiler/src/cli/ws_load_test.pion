@@ -36,6 +36,7 @@ fn ws_load_test_git_ctx(git_root_canon : String, anchor_root : String) -> DrvGit
     git_memo: Map([]),
     std_root: "",
     std_root_probed: false,
+    src_test_counts: Map([]),
   }
 }
 
@@ -1284,4 +1285,117 @@ test "standalone_extra_tests collects nested src test files and detects subdir c
     Err(msg) => assert(msg.contains("directory contents changed"), "unexpected error: " + msg)
   }
   drv_rm_rf(w, d)
+}
+
+///|
+test "drv_list_dir_kinds handles symlinks, dangling links, hidden files, and precounted tests" (w : World) {
+  let tmp = cas_batch_test_dir(w)
+  let pkg = drv_join_path(tmp, "pkg")
+  let src = drv_join_path(pkg, "src")
+  let _ = fs_mkdir_p(w, drv_join_path(src, "dir.pion"))
+  let _ = fs_mkdir_p(w, drv_join_path(src, "a/b"))
+  let _ = fs_mkdir_p(w, drv_join_path(src, ".hid"))
+  ws_fixture_write(w, drv_join_path(pkg, "pion.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(src, "real.pion"), "pub fn r() -> Int { 1 }\n")
+  ws_fixture_write(w, drv_join_path(src, ".hidden.pion"), "bad !!!\n")
+  ws_fixture_write(w, drv_join_path(src, ".hid/x.pion"), "bad !!!\n")
+  ws_fixture_write(w, drv_join_path(src, "dir.pion/in_dir.pion"), "pub fn d() -> Int { 2 }\n")
+  ws_fixture_write(w, drv_join_path(src, "a/b/c.pion"), "pub fn c() -> Int { 3 }\n")
+  ws_fixture_write(w, drv_join_path(src, "a/b/c_test.pion"), "test \"c\" { assert(true, \"ok\") }\n")
+  ws_fixture_write(w, drv_join_path(pkg, "root_test.pion"), "test \"r\" { assert(true, \"ok\") }\n")
+  let is_posix = (unsafe { c_cli_is_windows() }) == 0
+  if is_posix {
+    assert_eq(fs_symlink(w, "real.pion", drv_join_path(src, "link_file.pion")), true)
+    assert_eq(fs_symlink(w, "a", drv_join_path(src, "link_dir")), true)
+    assert_eq(fs_symlink(w, "a", drv_join_path(src, "link_dir.pion")), true)
+    assert_eq(fs_symlink(w, "missing_target", drv_join_path(src, "broken.pion")), true)
+  }
+  let (entries, is_sub, subs, files) = drv_list_and_partition_src_dir(w, src)
+  assert_eq(is_sub, false)
+  assert_eq(entries.length(), 0)
+  assert_eq(subs.join(","), "a,dir.pion")
+  if is_posix {
+    assert_eq(files.join(","), "broken.pion,link_file.pion,real.pion")
+  } else {
+    assert_eq(files.join(","), "real.pion")
+  }
+  if is_posix {
+    let kinds = match drv_list_dir_kinds(w, src) { Some(v) => v, None => panic("drv_list_dir_kinds returned None") }
+    let mut saw_ln = false
+    for row in kinds {
+      if row.0 == "link_dir.pion" { assert_eq(row.1, 3); saw_ln = true }
+      if row.0 == "dir.pion" { assert_eq(row.1, 2) }
+      if row.0 == "real.pion" { assert_eq(row.1, 1) }
+      if row.0 == "broken.pion" { assert_eq(row.1, 3) }
+    }
+    assert_eq(saw_ln, true)
+    assert(fs_remove(w, drv_join_path(src, "broken.pion")), "rm broken.pion")
+  }
+  let rules : Map[String, Array[String]] = Map([])
+  rules.set("src/a/b/c_test.pion", ["wasm32"])
+  let loaded = match drv_load_pkg_dir_sources_for(w, pkg, rules, "arm64_apple", true) {
+    Ok(v) => v
+    Err(e) => { drv_rm_rf(w, tmp); panic("load failed: " + e) }
+  }
+  assert_eq(loaded.test_count_root_src, 1)
+  let cache : Map[String, Int] = Map([])
+  cache.set("arm64_apple\n" + pkg, loaded.test_count_root_src)
+  assert_eq(drv_count_test_sources_cached(w, pkg, rules, "arm64_apple", cache), 1)
+  assert_eq(drv_count_test_sources_for(w, pkg, rules, "arm64_apple"), 1)
+  // Adding tests/ verifies cached path shares drv_count_tests_dir_for parity.
+  let _ = fs_mkdir_p(w, drv_join_path(pkg, "tests"))
+  ws_fixture_write(w, drv_join_path(pkg, "tests/t_test.pion"), "test \"t\" { assert(true, \"ok\") }\n")
+  let loaded2 = match drv_load_pkg_dir_sources_for(w, pkg, Map([]), "", false) {
+    Ok(v) => v
+    Err(e) => { drv_rm_rf(w, tmp); panic("load2 failed: " + e) }
+  }
+  assert_eq(loaded2.test_count_root_src, 2)
+  cache.set("\n" + pkg, loaded2.test_count_root_src)
+  assert_eq(drv_count_test_sources_cached(w, pkg, Map([]), "", cache), 3)
+  assert_eq(drv_count_test_sources_for(w, pkg, Map([]), ""), 3)
+  // P1: kind == -1 falls back to !fs_is_dir (never silently dropped); pion.toml with -1 stops.
+  let (e_neg, sub_neg, dirs_neg, files_neg) = drv_partition_src_dir_kind_rows(w, src, [
+    (".hid.pion", -1), ("dir.pion", 2), ("err.pion", -1), ("real.pion", 1), ("sub_err", -1),
+  ])
+  assert_eq(sub_neg, false)
+  assert_eq(e_neg.length(), 0)
+  assert_eq(dirs_neg.join(","), "dir.pion")
+  assert_eq(files_neg.join(","), "err.pion,real.pion")
+  let (e_stop, sub_stop, dirs_stop, files_stop) = drv_partition_src_dir_kind_rows(w, src, [
+    ("a.pion", 1), ("pion.toml", -1),
+  ])
+  assert_eq(sub_stop, true)
+  assert_eq(e_stop.join(","), "a.pion,pion.toml")
+  assert_eq(dirs_stop.length(), 0)
+  assert_eq(files_stop.length(), 0)
+  // P2/R3: mixed-case Tests/ and execute-only (0111) package roots always probe tests/.
+  let cap_pkg = drv_join_path(tmp, "cap_pkg")
+  let _ = fs_mkdir_p(w, drv_join_path(cap_pkg, "Tests"))
+  ws_fixture_write(w, drv_join_path(cap_pkg, "pion.toml"), "[package]\nname = \"cap_pkg\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(cap_pkg, "Tests/one_test.pion"), "test \"o\" { assert(true, \"ok\") }\n")
+  let cap_loaded = match drv_load_pkg_dir_sources_for(w, cap_pkg, Map([]), "", false) {
+    Ok(v) => v
+    Err(e) => { drv_rm_rf(w, tmp); panic("cap load failed: " + e) }
+  }
+  cache.set("\n" + cap_pkg, cap_loaded.test_count_root_src)
+  let cap_want = drv_count_test_sources_for(w, cap_pkg, Map([]), "")
+  assert_eq(drv_count_test_sources_cached(w, cap_pkg, Map([]), "", cache), cap_want)
+  if fs_is_dir(w, drv_join_path(cap_pkg, "tests")) {
+    assert_eq(cap_want, 1)
+  } else {
+    assert_eq(cap_want, 0)
+  }
+  if is_posix {
+    let _ = fs_chmod(w, cap_pkg, 73)
+    let x_loaded = match drv_load_pkg_dir_sources_for(w, cap_pkg, Map([]), "", false) {
+      Ok(v) => v
+      Err(e) => { let _ = fs_chmod(w, cap_pkg, 493); drv_rm_rf(w, tmp); panic("0111 load failed: " + e) }
+    }
+    cache.set("\n" + cap_pkg, x_loaded.test_count_root_src)
+    let x_want = drv_count_test_sources_for(w, cap_pkg, Map([]), "")
+    let x_got = drv_count_test_sources_cached(w, cap_pkg, Map([]), "", cache)
+    let _ = fs_chmod(w, cap_pkg, 493)
+    assert_eq(x_got, x_want)
+  }
+  drv_rm_rf(w, tmp)
 }

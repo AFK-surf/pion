@@ -516,6 +516,55 @@ fn drv_partition_src_dir_entries(
 }
 
 ///|
+fn drv_partition_src_dir_kind_rows(
+  world : World,
+  abs_dir : String,
+  rows : Array[(String, Int)],
+) -> (Array[String], Bool, Array[String], Array[String]) {
+  let mut i = 0
+  while i < rows.length() {
+    if rows[i].0 == "pion.toml" {
+      let names : Array[String] = []
+      let mut j = 0
+      while j < rows.length() { names.push(rows[j].0); j = j + 1 }
+      return (names, true, [], [])
+    }
+    i = i + 1
+  }
+  let sub_names : Array[String] = []
+  let file_entries : Array[String] = []
+  i = 0
+  while i < rows.length() {
+    let (name, kind) = rows[i]
+    if name.length() > 0 && str_code_at(name, 0) != 46 {
+      if kind == 2 {
+        sub_names.push(name)
+      } else if drv_ends_with(name, ".pion") &&
+        (kind == 1 || !fs_is_dir(world, drv_join_path(abs_dir, name))) {
+        file_entries.push(name)
+      }
+    }
+    i = i + 1
+  }
+  ([], false, sub_names, file_entries)
+}
+
+///|
+fn drv_list_and_partition_src_dir(
+  world : World,
+  abs_dir : String,
+) -> (Array[String], Bool, Array[String], Array[String]) {
+  match drv_list_dir_kinds(world, abs_dir) {
+    None => {
+      let entries = fs_list_dir(world, abs_dir)
+      let (is_subpkg, sub_names, file_entries) = drv_partition_src_dir_entries(world, abs_dir, entries)
+      (entries, is_subpkg, sub_names, file_entries)
+    }
+    Some(rows) => drv_partition_src_dir_kind_rows(world, abs_dir, rows)
+  }
+}
+
+///|
 fn drv_walk_src_dirs_rec(
   world : World,
   cur_abs : String,
@@ -523,9 +572,7 @@ fn drv_walk_src_dirs_rec(
   out : Array[DrvSrcDir],
   snaps_out : Option[Array[(String, String)]],
 ) -> Unit {
-  // `fs_list_dir` (`pion_world_fs_list_dir`) returns byte-order sorted names on all platforms.
-  let entries = fs_list_dir(world, cur_abs)
-  let (is_subpkg, sub_names, file_entries) = drv_partition_src_dir_entries(world, cur_abs, entries)
+  let (entries, is_subpkg, sub_names, file_entries) = drv_list_and_partition_src_dir(world, cur_abs)
   if snaps_out is Some(snaps) {
     let snap = if is_subpkg {
       drv_lint_snapshot_entries(entries)
@@ -563,6 +610,7 @@ struct DrvSrcPair {
   root_dir_snap : String
   src_dir_snap : String
   extra_src_snaps : Array[(String, String)]
+  test_count_root_src : Int
 }
 
 ///|
@@ -599,12 +647,12 @@ fn drv_load_pkg_dir_sources_for(
   let paths : Array[String] = []
   let sources : Array[String] = []
   let entries = fs_list_dir(world, pkg_dir)
-  drv_sort_strings(entries)
   let root_dir_snap = if capture_snaps {
     drv_lint_snapshot_entries(entries)
   } else {
     ""
   }
+  let mut test_count_root_src = 0
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
@@ -619,6 +667,9 @@ fn drv_load_pkg_dir_sources_for(
           Ok(content) => { paths.push(fpath); sources.push(content) }
         }
       }
+    } else if drv_is_test_source_file(name) &&
+      manifest_target_file_active(target_rules, name, active_target) {
+      test_count_root_src = test_count_root_src + 1
     }
     i = i + 1
   }
@@ -656,6 +707,9 @@ fn drv_load_pkg_dir_sources_for(
             Ok(content) => { paths.push(fpath); sources.push(content) }
           }
         }
+      } else if drv_is_test_source_file(name) &&
+        manifest_target_file_active(target_rules, sd.rel_prefix + name, active_target) {
+        test_count_root_src = test_count_root_src + 1
       }
       j = j + 1
     }
@@ -667,6 +721,7 @@ fn drv_load_pkg_dir_sources_for(
     root_dir_snap: root_dir_snap,
     src_dir_snap: src_dir_snap,
     extra_src_snaps: extra_src_snaps,
+    test_count_root_src: test_count_root_src,
   })
 }
 
@@ -1591,6 +1646,7 @@ struct DrvGitCtx {
   /// `{ std = true }` edge of this load so graphs without one pay no I/O.
   mut std_root : String
   mut std_root_probed : Bool
+  src_test_counts : Map[String, Int]
 }
 
 ///|
@@ -7015,6 +7071,10 @@ fn drv_load_workspace_dfs(
     Err(e) => return Err(e)
     Ok(v) => v
   }
+  ctx.src_test_counts.set(
+    ctx.active_target + "\n" + display_dir,
+    loaded_src.test_count_root_src,
+  )
   if capture_snaps {
     match drv_lint_record_dir_snap_value(
       scanned_dirs,
@@ -7134,6 +7194,7 @@ struct DrvWsLoad {
   rec_scanned_dirs : Array[String]
   rec_dir_snapshots : Map[String, String]
   native_deps_requiring_approval : Array[DrvNativeDepFinding]
+  src_test_counts : Map[String, Int]
 }
 
 ///|
@@ -8875,6 +8936,7 @@ fn drv_load_workspace_core_ex(
     git_memo: Map([]),
     std_root: "",
     std_root_probed: false,
+    src_test_counts: Map([]),
   }
   // Collect tiered unaliased root/workspace pin candidates lazily before DFS so
   // external git-cached packages unify unaliased relative `../<dep>` paths with
@@ -9313,6 +9375,7 @@ fn drv_load_workspace_core_ex(
     rec_scanned_dirs: rec_scanned_dirs,
     rec_dir_snapshots: rec_dir_snapshots,
     native_deps_requiring_approval: native_deps_requiring_approval,
+    src_test_counts: ctx.src_test_counts,
   })
 }
 

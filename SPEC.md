@@ -2825,6 +2825,10 @@ Process `argv`, `env_get`, and subprocesses (`CreateProcessW` for `proc_exec*`;
     one directory open and one `fstatat` an entry;
     `NULL` when the directory cannot be opened or listed to the end;
     Windows lists the names as `pion_cli_cas_list_bucket_nofollow` does)
+  - `char*   pion_cli_list_dir_kinds(const char *dir);` (every entry of `dir`, following a symlink at `dir`, sorted in raw name byte order as `<byte_len>:<kind>\t<raw_name>\n`: `kind` is `1` regular, `2` dir, `3` symlink/reparse, `4` other, or `-1` when `fstatat` fails on `DT_UNKNOWN`;
+    POSIX reads `d_type` directly and falls back to `fstatat(AT_SYMLINK_NOFOLLOW)` only for `DT_UNKNOWN`;
+    Windows reads `dwFileAttributes` from `FindFirstFileExW`;
+    `NULL` when `dir` cannot be opened or listed to the end)
   - `int32_t pion_cli_mem_contains(const void *p, int64_t n, const char *needle);` (whether `n` bytes contain the non-empty string `needle`)
   - `int32_t pion_cli_mem_has_nul_sym(const void *p, int64_t n, const char *sym);` (whether `n` bytes contain `"\0" sym "\0"` for the non-empty string `sym`)
   - `void*   pion_cli_embed_read(const char *path, const char *root, int64_t cap);` (the file of an `include_str` / `include_bytes` call, §3.3, opened once and checked as the opened object: a regular file (`fstat` / `GetFileInformationByHandle`) whose final path (`F_GETPATH` on macOS, `/proc/self/fd` on Linux, `GetFinalPathNameByHandleW` on Windows, case- and separator-insensitive there) lies at or below `root`, of at most `cap` bytes, then read from that handle with a bound of `cap + 1` bytes;
