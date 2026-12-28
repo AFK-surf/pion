@@ -1146,12 +1146,8 @@ fn l_is_pure_builtin_method(tc : TypeChecker, call_sp : Span, m : String, args :
 }
 
 fn l_converts_from(tc : TypeChecker, sp : Span, start : Int, n : Int) -> Bool {
-  if tc.call_into_convs.length() == 0 { return false }
-  let sk = span_key(sp)
-  let mut i = start
-  while i < n {
-    if tc.call_into_convs.contains(sk + "#" + i.to_string()) { return true }
-    i = i + 1
+  if tc_implicit_call_get(tc, sp, IC_TAG_ARG) is Some(IcIntoArgs(arr)) {
+    for pair in arr { if pair.0 >= start && pair.0 < n { return true } }
   }
   false
 }
@@ -1181,7 +1177,7 @@ fn l_expr_writes_heap_tl(tc : TypeChecker, e : Expr, tl_seen : Array[String]) ->
       l_expr_writes_heap_tl(tc, x, tl_seen)
     EIs(x, pat, _) =>
       l_expr_writes_heap_tl(tc, x, tl_seen) ||
-      (tc.has_pat_eq && mg_pat_eqs(tc, pat).length() > 0)
+      ((tc.implicit_call_kinds & IC_BIT_PAT_EQ) != 0 && mg_pat_eqs(tc, pat).length() > 0)
     EBinary(op, x, y, _) =>
       ((op == "==" || op == "!=") && (l_eq_may_call_user(tc, x) || l_eq_may_call_user(tc, y))) ||
       l_expr_writes_heap_tl(tc, x, tl_seen) || l_expr_writes_heap_tl(tc, y, tl_seen)
@@ -2656,18 +2652,14 @@ fn lb_apply_into_conv(b : LB, v : LExpr, conv : IntoConv, sp : Span) -> LExpr {
   }
 }
 
-///|
-/// Avoid constructing span and argument keys when the package has no
-/// implicit conversions. Keys always end in `#`, so the empty prefix is free.
-fn lb_into_prefix(tc : TypeChecker, sp : Span) -> String {
-  if tc.call_into_convs.length() == 0 { "" } else { span_key(sp) + "#" }
+fn lb_into_args(tc : TypeChecker, sp : Span) -> Option[Array[(Int, IntoConv)]] {
+  match tc_implicit_call_get(tc, sp, IC_TAG_ARG) { Some(IcIntoArgs(arr)) => Some(arr); _ => None }
 }
 
 ///|
-fn lb_convert_arg(b : LB, prefix : String, i : Int, v : LExpr, sp : Span) -> LExpr {
-  if prefix.length() == 0 { return v }
-  match b.tc.call_into_convs.get(prefix + i.to_string()) {
-    Some(conv) => lb_apply_into_conv(b, v, conv, sp)
+fn lb_convert_arg(b : LB, ics : Option[Array[(Int, IntoConv)]], i : Int, v : LExpr, sp : Span) -> LExpr {
+  match ics {
+    Some(arr) => match ic_find_arg(arr, i) { Some(conv) => lb_apply_into_conv(b, v, conv, sp); None => v }
     None => v
   }
 }
@@ -2675,21 +2667,17 @@ fn lb_convert_arg(b : LB, prefix : String, i : Int, v : LExpr, sp : Span) -> LEx
 ///|
 /// Lowers `es` left to right, applying any `#into` conversions recorded for `sp`.
 fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
-  let prefix = lb_into_prefix(b.tc, sp)
+  let ics = lb_into_args(b.tc, sp)
   let out : Array[LExpr] = []
   let (lw, lh0) = l_last_writes(b, es)
   let mut lh = lh0
-  if prefix.length() > 0 {
-    let mut j = es.length() - 1
-    while j > lh {
-      if b.tc.call_into_convs.contains(prefix + j.to_string()) { lh = j; break }
-      j = j - 1
-    }
+  if ics is Some(arr) {
+    for pair in arr { if pair.0 > lh && pair.0 < es.length() { lh = pair.0 } }
   }
   let mut i = 0
   while i < es.length() {
     let v0 = lb_expr(b, es[i])
-    let v = lb_convert_arg(b, prefix, i, v0, sp)
+    let v = lb_convert_arg(b, ics, i, v0, sp)
     out.push(lb_snap_last(b, v, lw, lh, i))
     i = i + 1
   }
@@ -2909,7 +2897,7 @@ fn lb_call_user(
     None => ()
   }
   // 2. Evaluate written arguments strictly left-to-right (source order).
-  let into_prefix = lb_into_prefix(b.tc, sp)
+  let into_args = lb_into_args(b.tc, sp)
   let args : Array[LArg] = []
   let places : Array[LPlace] = []
   // With no omitted or reordered slots, parameter order is source order.
@@ -2956,7 +2944,7 @@ fn lb_call_user(
       }
     } else {
       let v0 = lb_expr(b, inner)
-      let v1 = lb_convert_arg(b, into_prefix, ri, v0, sp)
+      let v1 = lb_convert_arg(b, into_args, ri, v0, sp)
       let do_wrap = sk >= 0 && wrap_named && params[offset + sk].label_kind == 2
       let v2 = if sk >= 0 && sk < slot_tys.length() {
         lb_refine_empty_init(
@@ -5272,14 +5260,14 @@ fn lb_try(b : LB, inner : Expr, sp : Span) -> LExpr {
       let x = lb_temp(b, t)
       let er = lb_temp(b, et)
       let ok_arm = LArm::{ pat: LPCtor("Result", "Ok", [LPVar(x, t)]), body: LBlock::{ stmts: [], tail: Some(LVar(x, t)) } }
-      let err_body = match tc_try_into_get(b.tc, sp) {
-        Some(conv) => {
+      let err_body = match tc_implicit_call_get(b.tc, sp, IC_TAG_TRY) {
+        Some(IcTryInto(conv)) => {
           lb_open(b)
           let ev = lb_apply_into_conv(b, LVar(er, et), conv, sp)
           lb_emit(b, LSReturn(LCtor("Result", "Err", [ev], b.ret_ty)))
           lb_close(b, None)
         }
-        None => LBlock::{ stmts: [LSReturn(LCtor("Result", "Err", [LVar(er, et)], b.ret_ty))], tail: None }
+        _ => LBlock::{ stmts: [LSReturn(LCtor("Result", "Err", [LVar(er, et)], b.ret_ty))], tail: None }
       }
       let err_arm = LArm::{ pat: LPCtor("Result", "Err", [LPVar(er, et)]), body: err_body }
       lb_emit(b, LSMatch(v, it, [ok_arm, err_arm], dest, t))

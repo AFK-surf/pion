@@ -719,6 +719,25 @@ pub struct IntoConv {
 }
 
 ///|
+pub enum ImplicitCall {
+  /// `#into` argument conversions at a call site, keyed by raw argument index.
+  IcIntoArgs(Array[(Int, IntoConv)])
+  /// `#into` error conversion at an `ETry` (`?`).
+  IcTryInto(IntoConv)
+  /// Comparison (`==`/`!=`, `contains`/`index_of`, or enum const pattern) that may run user `Eq::equal`.
+  IcEqOp(Ty)
+}
+
+///|
+pub let IC_TAG_ARG : Int64 = 0L
+pub let IC_TAG_TRY : Int64 = 1L
+pub let IC_TAG_EQ : Int64 = 2L
+pub let IC_BIT_ARG : Int = 1
+pub let IC_BIT_TRY : Int = 2
+pub let IC_BIT_EQ : Int = 4
+pub let IC_BIT_PAT_EQ : Int = 8
+
+///|
 pub struct GenericCallSite {
   caller_key : String
   callee_key : String
@@ -1109,10 +1128,10 @@ pub struct TypeChecker {
   mut stub_pir_fn_cache : Map[String, Option[LFnDef]]
   mut stub_def_clo_sites : Map[String, Array[(Span, String)]]
   mut stub_enum_by_global : Map[String, EnumInfo]
-  /// `span_key(call span) + "#" + raw_arg_index` -> `#into` conversion for that argument.
-  mut call_into_convs : Map[String, IntoConv]
-  /// `span_idx(ETry span)` -> `#into` error conversion for `?`.
-  mut try_into_convs : Map[Int64, IntoConv]
+  /// `span_idx(sp) | IC_TAG_*` -> resolved implicit calls (`#into` args, `?` conversion, `Eq::equal`).
+  mut implicit_calls : Map[Int64, ImplicitCall]
+  /// Bitmask of `IC_BIT_*` present in `implicit_calls`.
+  mut implicit_call_kinds : Int
   /// `span_idx(EMethodCall span) | RM_TAG_*` -> exact resolved symbol (`RecvType::method`, ctor, st, fw, pat_const, etc.).
   mut resolved_method_calls : ResolvedMethodMap
   /// `span_idx(ECall/EMethodCall span)` -> true when the call statically diverges (`-> Never` or uninhabited unconstrained `TParam`).
@@ -1243,10 +1262,6 @@ pub struct TypeChecker {
   /// Reusable `Env` scope tables shared across Pass 3 declarations.
   env_scope_pool : Array[EnvScopes]
   env_moved_shadow_pool : Array[Map[String, Span]]
-  /// Fast-path flags for `mut_global` edge collection.
-  mut has_eq_op_infer : Bool
-  /// Whether a pattern has a constant of an enum.
-  mut has_pat_eq : Bool
   mut has_any_default_param : Bool
 }
 
@@ -3794,6 +3809,7 @@ pub struct SpanIndex {
   mut last_file : String
   mut last_fid : Int
   overflow_ids : Map[String, Int]
+  overflow_spans : Array[Span]
 }
 
 ///|
@@ -3871,6 +3887,7 @@ pub fn span_index_new() -> SpanIndex {
     last_file: "",
     last_fid: -1,
     overflow_ids: Map([]),
+    overflow_spans: [],
   }
 }
 
@@ -4010,6 +4027,7 @@ pub fn span_idx_intern_base(idx : SpanIndex, sp : Span) -> Int64 {
       None => {
         let id = idx.overflow_ids.length()
         idx.overflow_ids.set(sk, id)
+        idx.overflow_spans.push(sp)
         id
       }
     }
@@ -4080,7 +4098,7 @@ fn tc_let_infer_set_eq_op_method(tc : TypeChecker, sp : Span, m : String, ty : T
   if !li_eq_op_method_name(m) {
     panic("tc_let_infer_set_eq_op_method: unregistered method `" + m + "`")
   }
-  tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, ty)
+  tc_set_eq_op(tc, sp, ty)
 }
 
 ///|
@@ -4229,9 +4247,6 @@ pub fn rm_contains_base(rm : ResolvedMethodMap, base : Int64, tag : Int64) -> Bo
 
 ///|
 fn tc_let_infer_set(tc : TypeChecker, sp : Span, tag : Int64, ty : Ty) -> Unit {
-  if tag == LI_TAG_EQ_OP {
-    tc.has_eq_op_infer = true
-  }
   tc.let_infer.set(span_idx_intern_base(tc.span_idx, sp) | tag, ty)
 }
 
@@ -4263,21 +4278,54 @@ pub fn tc_closure_infer_get(tc : TypeChecker, sp : Span) -> Option[Ty] {
 }
 
 ///|
-pub fn tc_try_into_get(tc : TypeChecker, sp : Span) -> Option[IntoConv] {
-  if tc.try_into_convs.length() == 0 {
-    return None
+fn tc_eq_may_run_user(t : Ty) -> Bool {
+  match t {
+    TParam(_) | TStruct(_, _) | TEnum(_, _) => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => tc_eq_may_run_user(e)
+    TResult(a, b) | TMap(a, b) => tc_eq_may_run_user(a) || tc_eq_may_run_user(b)
+    TTuple(es) => {
+      for e in es { if tc_eq_may_run_user(e) { return true } }
+      false
+    }
+    _ => false
   }
-  let base = span_idx_lookup_base(tc.span_idx, sp)
-  if base < 0L { None } else { tc.try_into_convs.get(base) }
 }
 
 ///|
-pub fn tc_try_into_contains(tc : TypeChecker, sp : Span) -> Bool {
-  if tc.try_into_convs.length() == 0 {
-    return false
+fn tc_set_eq_op(tc : TypeChecker, sp : Span, ty : Ty, is_pat~ : Bool = false) -> Unit {
+  let base = span_idx_intern_base(tc.span_idx, sp)
+  tc.let_infer.set(base | LI_TAG_EQ_OP, ty)
+  if tc_eq_may_run_user(ty) {
+    tc.implicit_call_kinds = tc.implicit_call_kinds | IC_BIT_EQ | (if is_pat { IC_BIT_PAT_EQ } else { 0 })
+    tc.implicit_calls.set(base | IC_TAG_EQ, IcEqOp(ty))
+  } else if (tc.implicit_call_kinds & IC_BIT_EQ) != 0 {
+    tc.implicit_calls.remove(base | IC_TAG_EQ)
+    if tc.implicit_calls.length() == 0 { tc.implicit_call_kinds = 0 }
+  }
+}
+
+///|
+pub fn tc_implicit_call_base(tc : TypeChecker, base : Int64, tag : Int64) -> Option[ImplicitCall] {
+  if base < 0L || tc.implicit_call_kinds == 0 {
+    return None
+  }
+  tc.implicit_calls.get(base | tag)
+}
+
+///|
+pub fn tc_implicit_call_get(tc : TypeChecker, sp : Span, tag : Int64) -> Option[ImplicitCall] {
+  let bit = if tag == IC_TAG_ARG { IC_BIT_ARG } else if tag == IC_TAG_TRY { IC_BIT_TRY } else { IC_BIT_EQ }
+  if (tc.implicit_call_kinds & bit) == 0 {
+    return None
   }
   let base = span_idx_lookup_base(tc.span_idx, sp)
-  base >= 0L && tc.try_into_convs.contains(base)
+  if base < 0L { None } else { tc.implicit_calls.get(base | tag) }
+}
+
+///|
+pub fn ic_find_arg(arr : Array[(Int, IntoConv)], i : Int) -> Option[IntoConv] {
+  for pair in arr { if pair.0 == i { return Some(pair.1) } }
+  None
 }
 
 ///|
@@ -4300,8 +4348,8 @@ struct CheckNotes {
   call_arg_order : Map[Int64, Array[Int]]
   call_type_args : Map[Int64, Array[Ty]]
   mut_recv_calls : Map[Int64, Bool]
-  call_into_convs : Map[String, IntoConv]
-  try_into_convs : Map[Int64, IntoConv]
+  implicit_calls : Map[Int64, ImplicitCall]
+  implicit_call_kinds : Int
   dot_variant_resolve : Map[Int64, String]
   resolved_trait_methods : Map[Int64, String]
   tparam_trait_calls : Map[Int64, String]
@@ -4340,8 +4388,8 @@ fn check_notes_new(idx : SpanIndex) -> CheckNotes {
     call_arg_order: Map([]),
     call_type_args: Map([]),
     mut_recv_calls: Map([]),
-    call_into_convs: Map([]),
-    try_into_convs: Map([]),
+    implicit_calls: Map([]),
+    implicit_call_kinds: 0,
     dot_variant_resolve: Map([]),
     resolved_trait_methods: Map([]),
     tparam_trait_calls: Map([]),
@@ -4381,8 +4429,8 @@ fn tc_notes(tc : TypeChecker) -> CheckNotes {
     call_arg_order: tc.call_arg_order,
     call_type_args: tc.call_type_args,
     mut_recv_calls: tc.mut_recv_calls,
-    call_into_convs: tc.call_into_convs,
-    try_into_convs: tc.try_into_convs,
+    implicit_calls: tc.implicit_calls,
+    implicit_call_kinds: tc.implicit_call_kinds,
     dot_variant_resolve: tc.dot_variant_resolve,
     resolved_trait_methods: tc.resolved_trait_methods,
     tparam_trait_calls: tc.tparam_trait_calls,
@@ -4421,8 +4469,8 @@ fn tc_set_notes(tc : TypeChecker, notes : CheckNotes) -> Unit {
   tc.call_arg_order = notes.call_arg_order
   tc.call_type_args = notes.call_type_args
   tc.mut_recv_calls = notes.mut_recv_calls
-  tc.call_into_convs = notes.call_into_convs
-  tc.try_into_convs = notes.try_into_convs
+  tc.implicit_calls = notes.implicit_calls
+  tc.implicit_call_kinds = notes.implicit_call_kinds
   tc.dot_variant_resolve = notes.dot_variant_resolve
   tc.resolved_trait_methods = notes.resolved_trait_methods
   tc.tparam_trait_calls = notes.tparam_trait_calls
