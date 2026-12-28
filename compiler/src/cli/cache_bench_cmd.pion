@@ -2021,6 +2021,17 @@ fn drv_pack_ci_keeps_in_dropped(bucket : String, name : String) -> Bool {
 }
 
 ///|
+/// Whether `<bucket>/<name>` is a cached native C stub object or sidecar
+/// (`obj/cstub_<64hex>.o`, `obj/cstub_<64hex>.pionscan`,
+/// `obj/cstub_dep_<64hex>.deps`), reusing `cas_adoptable_external_obj_key`.
+fn drv_pack_ci_is_cstub_file(bucket : String, name : String) -> Bool {
+  match cas_adoptable_external_obj_key(bucket, name) {
+    Some(k) => drv_starts_with(k, "cstub_")
+    None => false
+  }
+}
+
+///|
 /// `pionc cache pack-ci`: shrinks the CAS and git dependency cache to what a
 /// later CI job can reuse before it is uploaded (see SPEC.md). Transient
 /// per-process state (dead `pins/`, `ssa_tmp/`, `ws_stage/`, `inflight/`,
@@ -2029,7 +2040,8 @@ fn drv_pack_ci_keeps_in_dropped(bucket : String, name : String) -> Bool {
 /// `.syms` and `.reach` sidecars stay), `testbin/` (linked test executables;
 /// reusable `testbin/*.o`, `testbin/*.reach` and `testmeta/` entries stay),
 /// `testmeta/`, `testres/` (cached pure-test passes), `reachfp/` (cached
-/// per-package reachability fingerprints) and `bin/` only on request;
+/// per-package reachability fingerprints), `obj/cstub_*` (cached native C stub
+/// objects and sidecars) and `bin/` only on request;
 /// `--locks` evicts checkouts no lockfile references; `--max-mb` LRU-trims the
 /// rest. Live peers are respected throughout: pinned CAS keys, locked stages,
 /// pinned or locked git checkouts and repos are never touched.
@@ -2048,6 +2060,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
   let mut drop_testmeta = false
   let mut drop_testres = false
   let mut drop_reachfp = false
+  let mut drop_cstub = false
   let mut drop_bin = false
   let mut drop_ssa = false
   let mut max_mb = -1L
@@ -2086,6 +2099,11 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
     }
     if a == "--drop-reachfp" {
       drop_reachfp = true
+      i = i + 1
+      continue
+    }
+    if a == "--drop-cstub" {
+      drop_cstub = true
       i = i + 1
       continue
     }
@@ -2291,9 +2309,11 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       drop_before.push(drv_pack_ci_dir_files(world, cache_dir + "/" + drop[dpi]))
       dpi = dpi + 1
     }
-    // 1. Index rows: unlink their files in dropped buckets; a row left with
+    // 1. Index rows: unlink their files in dropped buckets (and, with
+    //    `--drop-cstub`, cached C stub files in `obj/`); a row left with
     //    no bytes on disk leaves the index, a partly dropped one is re-sized.
     let cd = cache_dir
+    let mut removed_cstub = false
     let kept_rows : Array[CasEntry] = []
     let mut ei = 0
     while ei < entries.length() {
@@ -2308,7 +2328,9 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       let mut fi = 0
       while fi < files.length() {
         let (bucket, rel) = files[fi]
-        if drop_set.contains(bucket) && !drv_pack_ci_keeps_in_dropped(bucket, rel) {
+        let drop_it = (drop_set.contains(bucket) && !drv_pack_ci_keeps_in_dropped(bucket, rel)) ||
+          (drop_cstub && drv_pack_ci_is_cstub_file(bucket, rel))
+        if drop_it {
           let bk = bucket
           let rn = rel
           let sz = unsafe { c_cli_cas_file_size_nofollow(drv_cpath(cd), drv_cpath(bk), drv_cpath(rn)) }
@@ -2316,6 +2338,9 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
             touched = true
             removed_files = removed_files + 1
             removed_bytes = removed_bytes + sz
+            if drop_cstub && drv_pack_ci_is_cstub_file(bucket, rel) {
+              removed_cstub = true
+            }
           }
         }
         fi = fi + 1
@@ -2367,6 +2392,34 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
         drv_pack_ci_note_dir(world, removed_dirs, bucket, bdir, b_before)
       }
       dpi = dpi + 1
+    }
+    if drop_cstub {
+      let obj_dir = cache_dir + "/obj"
+      if drv_lstat_kind(obj_dir) == 2 {
+        let names = drv_cas_list_bucket_nofollow(cache_dir, "obj")
+        let mut ni = 0
+        while ni < names.length() {
+          let name = names[ni]
+          let p = obj_dir + "/" + name
+          if !prot_files.contains("obj/" + name) &&
+            drv_lstat_kind(p) == 1 &&
+            drv_pack_ci_is_cstub_file("obj", name) {
+            let bk = "obj"
+            let rn = name
+            let sz = unsafe { c_cli_cas_file_size_nofollow(drv_cpath(cd), drv_cpath(bk), drv_cpath(rn)) }
+            if sz >= 0L && drv_cas_remove_in_bucket(world, cache_dir, "obj", name) {
+              removed_files = removed_files + 1
+              removed_bytes = removed_bytes + sz
+              removed_cstub = true
+            }
+          }
+          ni = ni + 1
+        }
+        let _ = unsafe { c_fs_rmdir(drv_cpath(obj_dir)) }
+      }
+      if removed_cstub {
+        removed_dirs.push("obj/cstub")
+      }
     }
     // 2b. `--used-since`: keep only the working set, i.e. the rows some run
     //     read or wrote since then (every build/test/check run refreshes

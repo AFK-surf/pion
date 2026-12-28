@@ -4240,6 +4240,183 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             s12c.log,
         )
 
+        # 12d. `git-cache: false` disables git restore/pack/save and isolates CAS keys
+        with open(os.path.join(os.path.dirname(SCRIPT), "action.yml"), encoding="utf-8") as f:
+            act = f.read()
+        act_inputs = act.partition("\ninputs:\n")[2].partition("\noutputs:")[0]
+        for in_name, want_def in (
+            ("git-cache", "true"),
+            ("drop-testmeta", "false"),
+            ("drop-testres", "false"),
+            ("drop-reachfp", "false"),
+            ("drop-cstub", "false"),
+        ):
+            blk = act_inputs.partition(f"\n  {in_name}:\n")[2]
+            check(f"contract.action.default.{in_name}", re.match(rf'(?:    .*\n)*?    default: "{want_def}"\n', blk), in_name)
+        git_step = act.partition("    - name: Restore Pion git dependency cache\n")[2].partition("\n    - name:")[0]
+        check("contract.action.git_restore_if", "if: inputs.mode == 'restore' && steps.keys.outputs.git-cache == 'true'" in git_step, git_step)
+        save_cas_step = act.partition("    - name: Save Pion CAS\n")[2]
+        check(
+            "contract.action.save_cas_excludes_git",
+            "!${{ steps.plan.outputs.cas-dir }}/git" in save_cas_step
+            and "!${{ steps.plan.outputs.cas-dir }}/git/**" in save_cas_step,
+            save_cas_step,
+        )
+        act_outputs = act.partition("\noutputs:\n")[2].partition("\nruns:")[0]
+        gc_out_blk = act_outputs.partition("\n  git-cache:\n")[2].partition("\n  ")[0]
+        check(
+            "contract.action.output_git_cache_fallback",
+            "steps.keys.outputs.git-cache || steps.plan.outputs.git-cache" in gc_out_blk,
+            gc_out_blk,
+        )
+        save_step = act.partition("    - name: Plan and pack Pion cache save\n")[2].partition("\n    - name:")[0]
+        for env_key, in_key in (
+            ("PION_SETUP_IN_GIT_CACHE", "git-cache"),
+            ("PION_SETUP_IN_PION_REV", "pion-rev"),
+            ("PION_SETUP_IN_DROP_TESTMETA", "drop-testmeta"),
+            ("PION_SETUP_IN_DROP_TESTRES", "drop-testres"),
+            ("PION_SETUP_IN_DROP_REACHFP", "drop-reachfp"),
+            ("PION_SETUP_IN_DROP_CSTUB", "drop-cstub"),
+        ):
+            check(f"contract.action.save_env.{in_key}", f"{env_key}: ${{{{ inputs.{in_key} }}}}" in save_step, save_step)
+
+        gc_log = os.path.join(tmp, "gc-pack.log")
+        gc_pionc = mock_pionc(os.path.join(tmp, "tc-gc"), key=json.dumps(key_doc), log=gc_log)
+        r_on = restore(tmp, ws, {"pionc": gc_pionc, "slot": "linux", "cc": "none"})
+        r_off, cas_ng, git_ng = restore_for_save(os.path.join(tmp, "s12-nogit"), pionc=old_pionc)
+        r_ng = restore(tmp, ws, {"pionc": gc_pionc, "slot": "linux", "cc": "none", "git-cache": "false", "cas-dir": cas_ng, "git-dir": git_ng})
+        check("gitcache.builtin.isolated", r_ng.out.get("cas-restore-prefix") != r_on.out.get("cas-restore-prefix") and "-cas.nogit-" in r_ng.out.get("cas-key", "") and "-cas-" in r_on.out.get("cas-key", ""), (r_on.out, r_ng.out))
+        check("gitcache.builtin.no_cross_prefix", not r_on.out.get("cas-key", "").startswith(r_ng.out.get("cas-restore-prefix", "?")) and not r_ng.out.get("cas-key", "").startswith(r_on.out.get("cas-restore-prefix", "?")), (r_on.out, r_ng.out))
+        check("gitcache.builtin.empty_git_key", r_ng.out.get("git-cache") == "false" and r_ng.out.get("git-key") == "" and r_ng.out.get("git-restore-prefix") == "", r_ng.out)
+        check("gitcache.builtin.decoupled_git_dir", bool(r_ng.genv_kv.get("PION_GIT_CACHE_DIR")) and r_ng.genv_kv.get("PION_SETUP_GIT_CACHE") == "false", r_ng.genv_kv)
+        # Delegated pionc key path also uses `-cas.nogit-`
+        r_ng_p = restore(tmp, ws, {"pionc": gc_pionc, "slot": "linux", "git-cache": "false"})
+        key_argv = [c["argv"] for c in logged(gc_log) if c["argv"][:2] == ["cache", "key"]][-1]
+        check("gitcache.pionc.prefix", r_ng_p.out.get("key-source") == "pionc" and "--prefix" in key_argv and key_argv[key_argv.index("--prefix") + 1] == "pion-cas.nogit" and r_ng_p.out.get("git-key") == "", (key_argv, r_ng_p.out))
+        # Nested cas-dir / git-dir rejected in both directions in restore and save (both branches)
+        nest_root = os.path.join(tmp, "s12-nest")
+        for label, c_dir, g_dir in (
+            ("git_in_cas", os.path.join(nest_root, "a"), os.path.join(nest_root, "a", "git")),
+            ("cas_in_git", os.path.join(nest_root, "b", "cas"), os.path.join(nest_root, "b")),
+        ):
+            r_bad = restore(tmp, ws, {"pionc": old_pionc, "cc": "none", "cas-dir": c_dir, "git-dir": g_dir})
+            check(f"disjoint.restore.{label}", r_bad.proc.returncode == 1 and "disjoint" in r_bad.log, r_bad.log)
+            s_bad_rk = Run(
+                tmp, "save",
+                {"_CWD": ws, "GITHUB_REF": "refs/heads/main", "JOB_START_EPOCH": "1000", "PION_SETUP_NOW": "1020"},
+                {"pion-rev": "2" * 40, "cc": "none", "cas-dir": c_dir, "git-dir": g_dir},
+            )
+            check(f"disjoint.save_rekey.{label}", s_bad_rk.proc.returncode == 1 and "disjoint" in s_bad_rk.log, s_bad_rk.log)
+            s_bad_env = Run(
+                tmp, "save",
+                {
+                    "_CWD": ws,
+                    "GITHUB_REF": "refs/heads/main",
+                    "JOB_START_EPOCH": "1000",
+                    "PION_SETUP_NOW": "1020",
+                    "PION_SETUP_CAS_KEY": "k1",
+                    "PION_SETUP_GIT_KEY": "g1",
+                    "PION_SETUP_CAS_DIR": c_dir,
+                    "PION_SETUP_GIT_DIR": g_dir,
+                },
+            )
+            check(f"disjoint.save_env.{label}", s_bad_env.proc.returncode == 1 and "disjoint" in s_bad_env.log, s_bad_env.log)
+
+        # Save with git-cache disabled from restore (even if save leaves default true): skips git pack and save
+        shutil.rmtree(os.path.join(cas_ng, "git"))
+        s_ng = Run(tmp, "save", save_env(r_ng))
+        pack_argv = [c["argv"] for c in logged(gc_log) if c["argv"][:2] == ["cache", "pack-ci"]][-1]
+        check("gitcache.save.skips_git_save", s_ng.proc.returncode == 0 and s_ng.out.get("save-cas") == "true" and s_ng.out.get("save-git") == "false" and s_ng.out.get("git-cache") == "false" and s_ng.out.get("git-key") == "", (s_ng.out, s_ng.log))
+        check("gitcache.save.no_locks_and_decoupled_git_dir", "--locks" not in pack_argv and pack_argv[pack_argv.index("--git-dir") + 1] != git_ng, pack_argv)
+        # Built-in pack with git-cache: false: fail-closed when cas_dir/git exists (never deletes it); saves clean cas_dir leaving external git_dir untouched
+        r_ng_b, cas_ng_b, git_ng_b = restore_for_save(os.path.join(tmp, "s12-nogit-b"), pionc=old_pionc)
+        r_ng_b2 = restore(tmp, ws, {"pionc": old_pionc, "cas-dir": cas_ng_b, "git-dir": git_ng_b, "cc": "none", "git-cache": "false"})
+        s_ng_nested = Run(tmp, "save", save_env(r_ng_b2))
+        check(
+            "gitcache.nested_cas_git.fail_closed",
+            s_ng_nested.proc.returncode == 0
+            and s_ng_nested.out.get("save-cas") == "false"
+            and s_ng_nested.out.get("save-git") == "false"
+            and s_ng_nested.out.get("git-cache") == "false"
+            and "nested git/ inside cas-dir while git-cache=false" in s_ng_nested.out.get("skip-reason", "")
+            and "::warning title=setup-pion::skip cache save:" in s_ng_nested.log
+            and os.path.exists(os.path.join(cas_ng_b, "git", "repos-v2", "r2"))
+            and os.path.exists(os.path.join(cas_ng_b, "ssa_tmp", "s"))
+            and os.path.exists(os.path.join(git_ng_b, "repos-v2", "r2")),
+            (s_ng_nested.out, s_ng_nested.log),
+        )
+        shutil.rmtree(os.path.join(cas_ng_b, "git"))
+        s_ng_b = Run(tmp, "save", save_env(r_ng_b2))
+        check("gitcache.builtin_pack.untouched", s_ng_b.proc.returncode == 0 and s_ng_b.out.get("save-cas") == "true" and s_ng_b.out.get("save-git") == "false" and s_ng_b.out.get("git-cache") == "false" and os.path.exists(os.path.join(git_ng_b, "repos-v2", "r2")), (s_ng_b.out, s_ng_b.log))
+        s_ng_hit = Run(tmp, "save", save_env(r_ng_b2, PION_SETUP_CAS_HIT="true"))
+        check("gitcache.hit.reason", s_ng_hit.out.get("save-cas") == "false" and s_ng_hit.out.get("save-git") == "false" and s_ng_hit.out.get("git-cache") == "false" and "git-cache disabled" in s_ng_hit.out.get("skip-reason", ""), s_ng_hit.out)
+        # Also verify mode: save emits git-cache=true when enabled
+        s_gc_on = Run(tmp, "save", save_env(restore_for_save(os.path.join(tmp, "s12-git-on"), pionc=old_pionc)[0]))
+        check("gitcache.save.true_output", s_gc_on.proc.returncode == 0 and s_gc_on.out.get("git-cache") == "true", s_gc_on.out)
+
+        # 12e. Pass-through of drop-testmeta/drop-testres/drop-reachfp/drop-cstub + fail-closed
+        d_log = os.path.join(tmp, "drop-strict.log")
+        d_pionc = mock_pionc(os.path.join(tmp, "tc-drop-strict"), key=json.dumps(key_doc), log=d_log)
+        r_d, cas_d, git_d = restore_for_save(os.path.join(tmp, "s12-drop"), pionc=d_pionc)
+        s_d0 = Run(tmp, "save", save_env(r_d))
+        p0 = [c["argv"] for c in logged(d_log) if c["argv"][:2] == ["cache", "pack-ci"]][-1]
+        check("strictdrop.default_off", not any(f in p0 for f in ("--drop-testmeta", "--drop-testres", "--drop-reachfp", "--drop-cstub")), p0)
+        s_d1 = Run(tmp, "save", save_env(r_d), {"drop-testmeta": "true", "drop-testres": "true", "drop-reachfp": "true", "drop-cstub": "true"})
+        p1 = [c["argv"] for c in logged(d_log) if c["argv"][:2] == ["cache", "pack-ci"]][-1]
+        check("strictdrop.all_forwarded", s_d1.proc.returncode == 0 and all(f in p1 for f in ("--drop-testmeta", "--drop-testres", "--drop-reachfp", "--drop-cstub")), (s_d1.log, p1))
+        # Fail-closed when older pionc rejects a strict flag, returns ok=false, or is missing
+        old_reject = os.path.join(tmp, "tc-old-reject", "bin")
+        os.makedirs(old_reject, exist_ok=True)
+        old_reject_bin = os.path.join(old_reject, "pionc")
+        write(old_reject_bin, b'#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({"ok": False, "error": "unexpected argument `--drop-cstub` for `pionc cache pack-ci`"}))\nsys.exit(1)\n')
+        os.chmod(old_reject_bin, 0o755)
+        for label, flag_in, flag_cli, p_bin, extra_env in (
+            ("reject_cstub", "drop-cstub", "--drop-cstub", old_reject_bin, {}),
+            ("reject_testres", "drop-testres", "--drop-testres", old_pionc, {}),
+            ("not_ok_reachfp", "drop-reachfp", "--drop-reachfp", mock_pionc(os.path.join(tmp, "tc-notok-rf"), key=json.dumps(key_doc), pack_ok=False), {}),
+            ("missing_testmeta", "drop-testmeta", "--drop-testmeta", "", {"PION_SETUP_PIONC": ""}),
+        ):
+            r_fc, cas_fc, _ = restore_for_save(os.path.join(tmp, f"s12-fc-{label}"), pionc=(p_bin or old_pionc))
+            se_fc = save_env(r_fc, **extra_env)
+            s_fc = Run(tmp, "save", se_fc, {flag_in: "true"})
+            check(
+                f"strictdrop.fail_closed.{label}",
+                s_fc.proc.returncode == 0
+                and s_fc.out.get("save-cas") == "false"
+                and s_fc.out.get("save-git") == "false"
+                and flag_cli in s_fc.out.get("skip-reason", "")
+                and "::warning title=setup-pion::skip cache save:" in s_fc.log
+                and os.path.exists(os.path.join(cas_fc, "ssa_tmp", "s")),
+                (s_fc.out, s_fc.log),
+            )
+
+        # 12f. Default-branch pre-warm (`mode: save` + `pion-rev`) matches PR `mode: restore`
+        rev_old = "1" * 40
+        rev_new = "2" * 40
+        r_pr = restore(tmp, ws, {"pion-rev": rev_new, "slot": "linux", "cc": "none"})
+        r_pr_id = restore(tmp, ws, {"pion-id": rev_new, "slot": "linux", "cc": "none"})
+        check("prewarm.restore_rev_matches_pion_id", r_pr.proc.returncode == 0 and r_pr.out.get("cas-key") == r_pr_id.out.get("cas-key") and r_pr.out.get("git-key") == r_pr_id.out.get("git-key"), (r_pr.out, r_pr_id.out))
+        pw_cas, pw_git = seed_cache(os.path.join(tmp, "s12-prewarm"))
+        pw_env = {
+            "_CWD": ws,
+            "GITHUB_REF": "refs/heads/main",
+            "JOB_START_EPOCH": "1000",
+            "PION_SETUP_NOW": "1020",
+        }
+        s_pw = Run(tmp, "save", pw_env, {"pion-rev": rev_new, "slot": "linux", "cc": "none", "locks": "**/pion.lock", "cas-dir": pw_cas, "git-dir": pw_git})
+        check("prewarm.standalone_save_matches_pr", s_pw.proc.returncode == 0 and s_pw.out.get("save-cas") == "true" and s_pw.out.get("cas-key") == r_pr.out.get("cas-key") and s_pw.out.get("git-key") == r_pr.out.get("git-key"), (s_pw.out, s_pw.log, r_pr.out))
+        # Re-keying after restoring old rev (even on exact hit for old rev) still saves the new rev
+        r_old, cas_rk, git_rk = restore_for_save(os.path.join(tmp, "s12-rekey"), pionc=old_pionc)
+        r_old2 = restore(tmp, ws, {"pion-rev": rev_old, "slot": "linux", "cc": "none", "cas-dir": cas_rk, "git-dir": git_rk})
+        s_rk = Run(tmp, "save", save_env(r_old2, _CWD=ws, PION_SETUP_CAS_HIT="true", PION_SETUP_GIT_HIT="true"), {"pion-rev": rev_new, "slot": "linux", "cc": "none", "locks": "**/pion.lock"})
+        check("prewarm.rekey_overrides_old_hit", s_rk.proc.returncode == 0 and s_rk.out.get("save-cas") == "true" and s_rk.out.get("cas-key") == r_pr.out.get("cas-key") and s_rk.out.get("cas-key") != r_old2.out.get("cas-key"), (s_rk.out, r_old2.out))
+        s_pw_pr = Run(tmp, "save", dict(pw_env, GITHUB_REF="refs/pull/99/merge"), {"pion-rev": rev_new, "slot": "linux", "cc": "none", "cas-dir": pw_cas, "git-dir": pw_git})
+        check("prewarm.blocked_on_pr_ref", s_pw_pr.proc.returncode == 0 and s_pw_pr.out.get("save-cas") == "false" and s_pw_pr.out.get("save-git") == "false", s_pw_pr.out)
+        r_bad_rev = restore(tmp, ws, {"pion-rev": "main", "cc": "none"})
+        check("prewarm.rejects_non_sha_rev", r_bad_rev.proc.returncode == 1 and "40-hex" in r_bad_rev.log, r_bad_rev.log)
+        r_conflict = restore(tmp, ws, {"pion-rev": rev_new, "pion-id": rev_old, "cc": "none"})
+        check("prewarm.rejects_conflicting_id_rev", r_conflict.proc.returncode == 1 and "conflicts" in r_conflict.log, r_conflict.log)
+
     return (sec_1_to_5, sec_6, refresh_tests, sec_7_8_9, sec_10, sec_11, sec_12)
 
 
@@ -4361,6 +4538,30 @@ def real_pionc_section(tmp):
         check("real.keeps_ssa", os.path.isfile(os.path.join(rcas, "ssa", "unit.ssa")), "ssa/unit.ssa removed")
         check("real.drops_tmp", not os.path.lexists(os.path.join(rcas, "ssa", "abc.ssa.tmp.1796000000000_0123456789ab")) and not os.path.lexists(os.path.join(rcas, "ssa", ".pion_ld.99999.5")), os.listdir(os.path.join(rcas, "ssa")))
         check("real.drops_bare_mirrors", not os.path.lexists(os.path.join(rgit, "repos-v2", bare)), rs.log)
+        # Real pionc strict drops (`--drop-cstub`, `--drop-testres`, `--drop-reachfp`, `--drop-testmeta`) + `git-cache: false`
+        ch1 = "a" * 64
+        ch2 = "b" * 64
+        oh1 = "d" * 64
+        for rel, data in (
+            (f"obj/cstub_{ch1}.o", b"cstub"),
+            (f"obj/cstub_{ch1}.pionscan", b"pscan-v2:0\n"),
+            (f"obj/cstub_dep_{ch2}.deps", b"deps"),
+            (f"obj/{oh1}.o", b"ordobj"),
+            (f"sig/{oh1}.pionsig", b"sigtxt"),
+            (f"ssa/{oh1}.ssa", b"ssatxt"),
+            ("testmeta/t.tsv", b"meta"),
+            (f"testres/{oh1}", b"pass"),
+            (f"reachfp/{oh1}", b"fp"),
+        ):
+            write(os.path.join(rcas, rel), data)
+        write(os.path.join(rgit, "repos-v2", bare, "HEAD"), b"ref: refs/heads/main\n")
+        rr_ng = restore(tmp, rws, {"pionc": real, "slot": "real", "cas-dir": rcas, "git-dir": rgit, "git-cache": "false"}, keep_toolchain_env=True)
+        check("real.nogit_isolated", rr_ng.proc.returncode == 0 and "-cas.nogit-" in rr_ng.out.get("cas-key", "") and rr_ng.out.get("git-cache") == "false", rr_ng.out)
+        rs_ng = Run(tmp, "save", save_env(rr_ng), {"drop-testmeta": "true", "drop-testres": "true", "drop-reachfp": "true", "drop-cstub": "true"}, keep_toolchain_env=True)
+        check("real.strict_drop_rc", rs_ng.proc.returncode == 0 and rs_ng.out.get("save-cas") == "true" and rs_ng.out.get("save-git") == "false", (rs_ng.out, rs_ng.log))
+        check("real.strict_drop_cstub_removed", not any(os.path.exists(os.path.join(rcas, p)) for p in (f"obj/cstub_{ch1}.o", f"obj/cstub_{ch1}.pionscan", f"obj/cstub_dep_{ch2}.deps", "testmeta/t.tsv", f"testres/{oh1}", f"reachfp/{oh1}")), rs_ng.log)
+        check("real.strict_drop_keeps_ordinary", all(os.path.isfile(os.path.join(rcas, p)) for p in (f"obj/{oh1}.o", f"sig/{oh1}.pionsig", f"ssa/{oh1}.ssa")), rs_ng.log)
+        check("real.nogit_leaves_bare_mirror", os.path.isfile(os.path.join(rgit, "repos-v2", bare, "HEAD")), rs_ng.log)
 
 
 start_deadline()
