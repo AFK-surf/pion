@@ -10,6 +10,7 @@ let IN_PKG : String =
   #|#![allow_unsafe]
   #|pub struct Bag { pub mut n : Int, pub kids : Array[Bag] }
   #|pub fn nb(n : Int) -> Bag { Bag::{ n: n, kids: [] } }
+  #|pub extern "C" fn ecb(x : Int) -> Int = "in_ecb_N" { x }
   #|pub enum En { A(Int); B }
   #|pub struct Gen[T] { pub v : T }
   #|pub struct Er { pub k : Int }
@@ -425,4 +426,71 @@ test "import names: several files, a default argument, a lint" {
   }
   let ds = lint_source_files_with_imports("app", ["app.pion"], ["import \"good\" as up\nimport \"up\" as far\npub fn f(b : far::Bag) -> Int {\n  debug_assert({ far::Md::md(b); b.n > 0 })\n  up::nb(1).n\n}\n"], ups, true, dep_tc=Some(fn(n : String) { Some(ups[if n == "up" { 1 } else { 0 }].tc) }))
   assert(ds.length() == 1 && ds[0].code == "L_DEBUG_ASSERT_SIDE_EFFECT", check_result_to_json(ds))
+}
+
+///|
+/// Bodies of small functions `(x : Int) -> Int` that use something of the package `$`.
+let IN_SMALL : String =
+  #|$::Bag::st()
+  #|x + $::Bag::st() * 2
+  #|if $::Bag::st() > x { 1 } else { 2 }
+  #|{ let a = $::Bag::st(); a + x }
+  #|$::Bag::ts(x)
+  #|$::Bag::sg(x)
+  #|$::Bag::mk()
+  #|$::Bag::own($::nb(x))
+  #|$::nb(x).n
+  #|$::nb(x).own()
+  #|$::Bag::{ n: x, kids: [] }.n
+  #|$::tl(x)
+  #|$::dfa(x)
+  #|$::Tk::tk(x)
+  #|$::K + x
+  #|{ let f = $::tl; f(x) }
+  #|{ let f = $::Bag::ts; f(x) }
+  #|{ let _e = $::En::A(x); x }
+  #|{ let _e = $::En::B; x }
+  #|{ let _e = $::En::of(x); x }
+  #|$::En::A(x).tk()
+  #|match $::En::A(x) { $::En::A(n) => n; $::En::B => 0 }
+  #|match $::En::of(x) { A(n) => n; B => 0 }
+  #|if $::En::of(x) is $::En::A(n) { n } else { 0 }
+  #|{ let _p = c_fn_ptr($::ecb); x }
+
+///|
+/// The functions of the checked package that may be inlined from its source and not from its stub, or the reverse.
+fn in_inlined_once(cr : CheckedPackage, what : String, out : Array[String]) -> Unit {
+  assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let syms = xpkg_pub_syms_from_pkg(cr.pkg)
+  for d in cr.pkg.files[0].decls {
+    match d {
+      DFn(fd) =>
+        if xpkg_fn_is_inlinable_tc(cr.tc, fd) != xpkg_fn_is_inlinable(syms, fd) || xpkg_fn_is_inlinable_priv_leaf_tc(cr.tc, fd) != xpkg_fn_is_inlinable_priv_leaf(syms, fd) {
+          out.push(what + " " + fd.name)
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
+test "import names: a small function is inlined, or not, from its source as from its stub" {
+  let ups = [in_pkg("good", false), in_pkg("up", true)]
+  let bodies = IN_SMALL.split("\n")
+  let out : Array[String] = []
+  for imp in ["\"up\"", "\"up\" as far", "\"good\" as up", "\"good\" as zz"] {
+    let words = imp.replace("\"", "").split(" ")
+    let src = StringBuilder()
+    src.write_string("#![allow_unsafe]\nimport " + imp + "\n")
+    for i, b in bodies {
+      src.write_string("pub fn f\{i}(x : Int) -> Int { \{b} }\npub fn o\{i}(x : Int) -> Option[Int] { Some(\{b}) }\nfn p\{i}(x : Int) -> Int { \{b} }\n".replace("$", words[words.length() - 1]))
+    }
+    in_inlined_once(check_source_files_with_imports("mid", ["mid.pion"], [src.to_string()], ups, true), imp, out)
+  }
+  // A function of the package itself with the name of a built-in one.
+  for own in ["", "fn c_fn_ptr(g : (Int) -> Int) -> Int { g(1) }", "pub fn c_fn_ptr(g : (Int) -> Int) -> Int { g(1) }", "fn c_fn_ptr[T](g : T) -> Int { ignore(g); 1 }"] {
+    let src = "#![allow_unsafe]\nextern \"C\" fn ecb(x : Int) -> Int { x }\n" + own + "\npub fn f(x : Int) -> Int { let _p = c_fn_ptr(ecb); x }\nfn p(x : Int) -> Int { let _p = c_fn_ptr(ecb); x }\n"
+    in_inlined_once(check_source_files_with_imports("mid", ["mid.pion"], [src], [], true), own, out)
+  }
+  assert(out.length() == 0, out.length().to_string() + ": " + out.join(", "))
 }
