@@ -1634,7 +1634,7 @@ struct MgTaint {
   /// Gets each name that is looked up, to export what is asked there (`mg_export_dyn_asks`).
   mut heard : Option[(String) -> Unit]
   /// Whether something is looked at that gets into a `Mutex` or to another thread (`mg_find_later`,
-  /// `mg_report_own`).
+  /// `mg_report_own`). Only there does a function that shares an object count as something that leads to it.
   mut later : Bool
 }
 
@@ -2467,8 +2467,9 @@ struct MgLocals {
   /// after its scope: that of a block, say.
   used : Map[Int64, (Option[String], Option[(String, Span)])]
   /// What is looked at: `1` what gets into a `Mutex`, `2` the code of a function in there, or `4` only
-  /// what values in that lead to, and `5` which variables around it that code uses; `3` what gets there
-  /// in a callback, where functions are checked by themselves (`region_later`).
+  /// what values in that lead to, and `5` which variables around it that code uses, or the code of a
+  /// function that a value only keeps; `3` what gets there in a callback, where functions are checked by
+  /// themselves (`region_later`). `6` is what calls make.
   mut into_lock : Int
 }
 
@@ -2552,7 +2553,7 @@ fn mg_find_taint_in_expr(
         None
       } else {
         let (key, share) = mg_had(tc, name, sp, sh, tainted_locals)
-        match key { Some(key) => Some((key, sp)); None => if into > 0 { share } else { None } }
+        match key { Some(key) => Some((key, sp)); None => if into != 6 && tainted.later { share } else { None } }
       }
     } else if tainted.tls_only && deferred {
       None
@@ -2566,6 +2567,12 @@ fn mg_find_taint_in_expr(
     EPath(_, _, _) if into > 0 => mg_find_named(tc, e, sh, tainted, tainted_locals)
     EPath(qual, mem, sp) =>
     match mg_find_first_tainted_edge(mg_path_keys(tc, qual, mem, false), tainted, sp) { None => mg_find_fn_val(tc, e, sh, tainted); hit => hit }
+    ECall(_, _, _) | EMethodCall(_, _, _, _) if into == 6 && !mg_no_result(tc, e, sh) => {
+      tainted_locals.into_lock = 1
+      let hit = mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, deferred)
+      tainted_locals.into_lock = into
+      hit
+    }
     ECall(_, args, _) => {
       let judged = if deferred && !tainted.tls_only { None } else { mg_lock_judged(tc, e) }
       if judged == Some(true) { return None }
@@ -2715,14 +2722,16 @@ fn mg_find_taint_in_expr(
       }
       None
     }
-    EClosure(_, _, _, _) if tainted.tls_only && mg_is_send_only_fn(tc, e) => None
+    EClosure(_, _, _, _) if into == 6 || (tainted.tls_only && mg_is_send_only_fn(tc, e)) => None
     EClosure(params, _, body, _) => {
       let saved : Array[(String, Option[String])] = []
       for cp in params { mg_mask_push(sh, tainted_locals, saved, cp.name) }
       // One written in a callback that puts it there is checked by itself (`region_later`).
       let judged = into > 0 && (mg_boundary_at(tc, span_idx_lookup_base(tc.span_idx, expr_span(e))) & MG_INWARD_LOCK_BIT) != 0
-      tainted_locals.into_lock = if judged { 0 } else if into == 1 { 2 } else { into }
-      let mut hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred || !tainted.tls_only)
+      // Its code uses the state of the thread that calls it: what only keeps it leads to what it has of the variables around it.
+      let kept = tainted.tls_only && (judged || (into == 0 && !as_callee))
+      tainted_locals.into_lock = if kept { 5 } else if into == 1 { 2 } else { into }
+      let mut hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred || kept || !tainted.tls_only)
       if hit is None && (into == 4 || (into == 2 && !as_callee)) {
         // The function has what it uses of the variables around it.
         tainted_locals.into_lock = 5
@@ -2944,6 +2953,20 @@ fn mg_find_run(
   for i in 0..<args.length() { if mg_find_conv(tc, mg_arg_conv(tc, i, sp), sp, tainted, tl) is Some(hit) { return Some(hit) } }
   // Of the functions, only `physical_equal` has a type recorded there, and it runs nothing.
   if callee is Some(_) { None } else { mg_find_eq(tc, sp, tainted, tl) }
+}
+
+///|
+/// Whether the call `e` has no result of a function that it is given, or that is in there: it makes a value of the language,
+/// or runs a built-in function, of which only a few have one.
+fn mg_no_result(tc : TypeChecker, e : Expr, sh : Map[String, Int]) -> Bool {
+  match e {
+    ECall(EPath(q, m, _), _, sp) if !mg_is_tparam_call(tc, sp) =>
+      rm_contains(tc.resolved_method_calls, sp, RM_TAG_CTOR) || (tc_is_builtin_static_path(tc, q, m) && !(reg_builtin_static(q, m) is RbCalls))
+    ECall(EIdent(n, sp), _, at) => !mg_calls_value(tc, EIdent(n, sp), at, sh) && call_is_builtin(tc, n)
+    EMethodCall(_, m, _, sp) =>
+      starts_with_str(rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE).unwrap_or(""), "__builtin__::") && m != "with_lock" && m != "replace_with"
+    _ => false
+  }
 }
 
 ///|
@@ -3648,8 +3671,13 @@ fn mg_got(
   tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals,
 ) -> (Option[String], Option[(String, Span)]) {
   if mg_expr_is_send_ty(tc, e) { return (None, None) }
-  let key = match mg_find_taint_in_expr(tc, e, sh, tainted, tl, false) { Some((key, _)) => Some(key); None => None }
-  (key, mg_find_moved(tc, e, sh, tainted, tl))
+  let share = mg_find_moved(tc, e, sh, tainted, tl)
+  let hit = match mg_find_taint_in_expr(tc, e, sh, tainted, tl, false) {
+    // A call that makes a part of `e` may return an object that a function given to it shares.
+    None if share is Some(_) => mg_find_later(tc, e, sh, tainted, tl, 6)
+    hit => hit
+  }
+  (match hit { Some((key, _)) => Some(key); None => None }, share)
 }
 
 ///|

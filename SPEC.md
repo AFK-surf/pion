@@ -772,6 +772,10 @@ bench "bench name" {
   it does not combine with any other declaration attribute such as `#no_io` / `#render_thread`, `#any_thread`, `#derive`, `#into` or `#wasm_import`, while a file-level `#![no_io]` still applies to it). A pure Wasm32 initializer that reads one is never dropped as dead code.
   - **Types and threads**: any type is allowed, including `!Send` values and `Strong[T]` / `Weak[T]` (§3.3: they never cross a thread). A `spawn` body or a function passed to a `move` function parameter with a `Send` return type (named function, closure literal, or immutable local bound to one) may read the binding — it touches only the running thread's own copy, so it is not a mutable shared global (`E_NOT_SEND`) — unless the initializer itself reads or calls into shared mutable top-level state, which is reported as for any other mutable global;
     A `!Send` value derived from the binding on the current thread cannot be transferred to a worker, to a `move` parameter (including a generic `move x : T` or a `move` function parameter returning `!Send`), or into a `Channel` or `Mutex`, even through a call returning the value (including a closure returned by a call).
+    What a call makes counts as derived too when the call is given a function that shares an object, which it gets or returns, with the binding: `let b = call(fn() { let k = new_bag(); SEEN.push(k); k })`.
+    It makes no difference whether the call runs that function.
+    A constructor, as in `Some(f)`, runs none and does not count, nor does a built-in function, except for what `with_lock`, `replace_with` and `FixedArray::makei` return.
+    A function is derived when it uses such an object from around it, but not when it only reads the binding: the thread that calls it reads its own copy.
     Nor may a function that is passed to a `move` parameter share a `!Send` object that it is given or returns with the binding, since the parameter may put it into a `Mutex` (§3.4).
     The frontend follows dependencies on mutable thread-local bindings to conservatively identify results that could retain an alias.
     A worker's thread-local objects keep owner-thread (non-atomic) reference counting.
@@ -1345,7 +1349,8 @@ bench "bench name" {
         A local that may be an object of mutable top-level or `#thread_local` state can only be moved in if it does not get into the guarded value and takes in no part of it.
         An object made in the callback can be stored without `move`, also under a second name or inside a new value (`v.cur = Some(n)`), as long as nothing outside the lock holds it or a part of it;
         from then on it counts as guarded, so what is stored into it later is checked too.
-        A function that gets into the guarded value, by itself or in an object, must not reach an object outside the lock: neither one that it captured, nor mutable top-level or `#thread_local` state.
+        A function that gets into the guarded value, by itself or in an object, must not reach an object outside the lock that it captured.
+        Nor may it use mutable top-level state that is not `Send`, or share a non-`Send` object with `#thread_local` state, as for `Mutex::new`.
         Later callbacks call it, so what it returns counts as part of the guarded value and must not be held outside the lock as well: `v.make = fn() { let b = new_bag(); LAST.push(b); b }` is rejected.
         A function that it is given counts as holding part of the guarded value: calling it is legal, and keeping it outside is not.
         What the given function returns is part of the guarded value as well, so nothing from outside may be stored there: `v.fill = fn(f) { f().kids.push(KEPT[0]) }` is rejected.
