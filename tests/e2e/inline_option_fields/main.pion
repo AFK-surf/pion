@@ -529,6 +529,115 @@ pub fn main(world : World) -> Int {
   out.push("read parts late" + read_parts_late(7))
   out.push("read twice" + read_twice(7))
   out.push("read payload" + read_payload(7))
+  out.push(dyn_borrowed_coerce())
+  out.push(open_borrowed_coerce())
   for l in out { io_println(world, l) }
   0
+}
+
+// `dyn Trait` methods borrow arguments (`bo_emit_builtin_pinned_args`); coercing an untyped
+// `None` tuple or reabstracting a closure must not dec the caller's value or leak the coercion.
+pub val struct DynPair {
+  a : Int
+  b : Int
+}
+
+pub trait DynCoerce {
+  read_str(self : Self, t : (Option[String], Int)) -> Int
+  read_int(self : Self, t : (Option[Int], Int)) -> Int
+  run_str(self : Self, f : () -> (Option[String], Int)) -> Int
+  run_int(self : Self, f : () -> (Option[Int], Int)) -> Int
+  sink_str(self : Self, t : (Option[String], Int), acc : Array[Int]) -> Unit
+  pair_str(self : Self, t : (Option[String], Int)) -> DynPair
+  read_str3(self : Self, t : (Option[String], Option[String], Int)) -> Int
+  read_int3(self : Self, t : (Option[String], Option[Int], Int)) -> Int
+}
+
+struct DynCoerceImpl {
+  base : Int
+}
+
+impl DynCoerce for DynCoerceImpl {
+  fn read_str(self : DynCoerceImpl, t : (Option[String], Int)) -> Int {
+    self.base + t.1 + (match t.0 { Some(s) => s.length(); None => 0 })
+  }
+  fn read_int(self : DynCoerceImpl, t : (Option[Int], Int)) -> Int {
+    self.base + t.1 + (match t.0 { Some(v) => v; None => 0 })
+  }
+  fn run_str(self : DynCoerceImpl, f : () -> (Option[String], Int)) -> Int {
+    let t = f()
+    self.base + t.1 + (match t.0 { Some(s) => s.length(); None => 0 })
+  }
+  fn run_int(self : DynCoerceImpl, f : () -> (Option[Int], Int)) -> Int {
+    let t = f()
+    self.base + t.1 + (match t.0 { Some(v) => v; None => 0 })
+  }
+  fn sink_str(self : DynCoerceImpl, t : (Option[String], Int), acc : Array[Int]) -> Unit {
+    acc.push(self.base + t.1 + (match t.0 { Some(s) => s.length(); None => 0 }))
+  }
+  fn pair_str(self : DynCoerceImpl, t : (Option[String], Int)) -> DynPair {
+    let n = self.base + t.1 + (match t.0 { Some(s) => s.length(); None => 0 })
+    DynPair::{ a: n, b: t.1 }
+  }
+  fn read_str3(self : DynCoerceImpl, t : (Option[String], Option[String], Int)) -> Int {
+    let a = match t.0 { Some(s) => s.length(); None => 0 }
+    let b = match t.1 { Some(s) => s.length(); None => 0 }
+    self.base + a + b + t.2
+  }
+  fn read_int3(self : DynCoerceImpl, t : (Option[String], Option[Int], Int)) -> Int {
+    let a = match t.0 { Some(s) => s.length(); None => 0 }
+    let b = match t.1 { Some(v) => v; None => 0 }
+    self.base + a + b + t.2
+  }
+}
+
+fn dyn_borrowed_coerce() -> String {
+  let d : dyn DynCoerce = DynCoerceImpl::{ base: 1 }
+  let a = d.read_str(((None, 777), 2).0)
+  let mut b = 0
+  for q in [((None, 777), 2)] {
+    b = b + d.read_int(q.0) + d.read_str(q.0)
+  }
+  let f = fn() { ((None, 777), 2).0 }
+  let c = d.run_str(f) + d.run_str(f) + d.run_int(f) + d.run_str(fn() { ((None, 777), 2).0 })
+  let acc : Array[Int] = []
+  d.sink_str(((None, 777), 2).0, acc)
+  let pv = d.pair_str(((None, 777), 2).0)
+  let s = "hi_" + acc.length().to_string() + "_dyn"
+  let mut e = d.read_str3((Some(s), None, 777))
+  for q3 in [((Some(s), None, 777), 2)] {
+    e = e + d.read_str3(q3.0) + d.read_int3(q3.0)
+  }
+  "dyn " + a.to_string() + " " + b.to_string() + " " + c.to_string() + " " +
+  acc[0].to_string() + " " + pv.a.to_string() + " " + pv.b.to_string() + " " +
+  e.to_string() + " " + s
+}
+
+// `Err(k)` keeps an open type until its use refines it. Read out of a tuple it is borrowed: storing it in
+// a POD slot, destructuring it through a typed pattern or matching it inside a tuple literal lays out a
+// copy, which must not release the original.
+val struct OpenPod {
+  r : Result[Int, Int]
+  n : Int64
+}
+
+fn open_res(r : Result[Int, Int]) -> Int {
+  match r { Ok(v) => v; Err(e) => e * 1000 }
+}
+
+fn open_borrowed_coerce() -> String {
+  let k = "abcdefg".length()
+  let mut v = OpenPod::{ r: (Err(k), 1).0, n: 1L }
+  let a = open_res(v.r)
+  v = OpenPod::{ r: Ok(3), n: 2L }
+  let b = open_res(v.r)
+  let (y, z) : (Result[Int, Int], Int) = ((Err(k), 3), 2).0
+  let mut c = open_res(y) + z
+  for q in [((Err(k), 3), 2)] {
+    let (y2, z2) : (Result[Int, Int], Int) = q.0
+    c = c + open_res(y2) + z2
+  }
+  let t : (Result[Int, Int], Int) = ((Err(k), 1).0, 3)
+  let d = match t { (Ok(x), n) => x + n; (Err(e), n) => e * 10 + n }
+  "open " + a.to_string() + " " + b.to_string() + " " + c.to_string() + " " + d.to_string()
 }
