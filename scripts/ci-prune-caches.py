@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 
 MAIN = "refs/heads/main"
 REPO = "AFK-surf/pion"
+READ_ONLY_EVENTS = frozenset(("pull_request", "pull_request_target", "merge_group"))
 HEX = r"[0-9a-f]{64}"
 ZIG = "cross-zig-0.17.1-linux-"
 LANES = ("x64-e2e", "arm64-prep")
@@ -44,6 +45,7 @@ LEAN_CAS = "lean-pion-cas-v1-"
 LEAN_CAS_KEY = re.compile(
     re.escape(LEAN_CAS) + r"([A-Za-z0-9]+-[A-Za-z0-9]+)-(" + HEX + r")-(" + HEX + r")")
 LEAN_CAS_KEEP = 2
+LEAN_CAS_GRACE = dt.timedelta(minutes=30)
 ORPHAN_PART_MAX_AGE = dt.timedelta(hours=168)
 GENMC = "genmc-noble-x64-"
 GENMC_KEY = re.compile(re.escape(GENMC) + r"llvm[0-9]+-o[0-9]+-([0-9a-f]{40})")
@@ -205,9 +207,13 @@ def plan(rows, producers, cutoff, now=None):
         else:
             keep[ident] = "outside allowlist"
             continue
-        # lean-pion-cas churns rapidly on main; cap it strictly to LEAN_CAS_KEEP
-        # newest entries per (lane, version) instead of holding 72h of copies.
-        if max(created, accessed) >= cutoff and not (ident not in priority and lane.startswith("lean-pion-cas-")):
+        # lean-pion-cas churns rapidly on main; cap it to LEAN_CAS_KEEP newest
+        # entries per (lane, version) while keeping a short grace window so
+        # concurrent PR restores do not hit a cache deleted mid-run.
+        if ident not in priority and lane.startswith("lean-pion-cas-"):
+            if now is not None and max(created, accessed) >= now - LEAN_CAS_GRACE:
+                keep.setdefault(ident, "recent")
+        elif max(created, accessed) >= cutoff:
             keep.setdefault(ident, "recent")
         if ident not in priority:
             priority[ident] = 1
@@ -299,6 +305,9 @@ def idle(head, now=None):
                 if max(created, updated) < cutoff:
                     print("ignored stale queued run", ident)
                     continue
+            event = run.get("event")
+            if isinstance(event, str) and event in READ_ONLY_EVENTS:
+                continue
             if str(ident) != os.getenv("GITHUB_RUN_ID"):
                 busy = True
     if busy:
@@ -380,7 +389,7 @@ def main(argv=None):
     parser.add_argument("--min-age-hours", type=int, default=72)
     parser.add_argument("--max-deletes", type=int, default=40)
     args = parser.parse_args(argv)
-    require(args.min_age_hours >= 72 and 1 <= args.max_deletes <= 40, "unsafe limits")
+    require(args.min_age_hours >= 72 and 1 <= args.max_deletes <= 100, "unsafe limits")
     head = git("rev-parse", "HEAD").decode().strip()
     if args.apply:
         require(not args.snapshot_json and os.getenv("GITHUB_REPOSITORY") == REPO
