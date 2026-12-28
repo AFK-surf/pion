@@ -59,9 +59,8 @@ struct SmItem {
 }
 
 ///|
-/// `impl trait_key for type` of package `pkg`.
+/// `impl trait_key for type`.
 struct SmImpl {
-  pkg : String
   /// Its name before those of its methods in the code table.
   id : String
   /// The names it has for the parameters of the type, and their bounds.
@@ -78,8 +77,8 @@ struct SmG {
   types : Array[SmType]
   type_idx : Map[String, Int]
   lgs : Array[LG]
-  /// `trait|type` to its implementations: two packages that do not import each other may have one each.
-  impls : Map[String, Array[SmImpl]]
+  /// `trait|type` to its implementation: a program has one at most.
+  impls : Map[String, SmImpl]
   /// The C name of an `extern "C" fn` with a body to its key and whether it is `#any_thread`.
   csyms : Map[String, (String, Bool)]
   /// The items of the declarations that have a name in the source: `pkg::name`, `pkg::Type::name`,
@@ -432,13 +431,34 @@ fn sm_words(ds : Array[String], ty : String, bits : Int) -> String {
 }
 
 ///|
+/// `sm_words` for `es`, if they are number literals.
+fn sm_column(es : Array[LExpr], t : Ty) -> Option[String] {
+  let w = match t { TInt => ("I32", 32); TInt64 => ("I64", 64); TUInt => ("U32", 32); TUInt64 => ("U64", 64); TByte => ("U8", 8); TInt8 => ("I8", 8); _ => return None }
+  let ds : Array[String] = []
+  for e in es { if e is LLit(_, s, _) { ds.push(s) } else { return None } }
+  Some(sm_words(ds, w.0, w.1))
+}
+
+///|
+/// The same for tuples of number literals, a column for each part: `(a, b, c)` is `(a, (b, c))`.
+fn sm_columns(es : Array[LExpr], ts : Array[Ty]) -> Option[String] {
+  let cols : Array[String] = []
+  for i in 0..<ts.length() {
+    let col : Array[LExpr] = []
+    for e in es { if e is LTuple(ps, _) { col.push(ps[i]) } else { return None } }
+    match sm_column(col, ts[i]) { Some(c) => cols.push(c); None => return None }
+  }
+  let mut out = cols[cols.length() - 1]
+  for k in 1..<cols.length() { out = "(List.zip " + cols[cols.length() - 1 - k] + " " + out + ")" }
+  Some(out)
+}
+
+///|
 /// The elements of an array literal.
 fn sm_list(x : SmX, ind : Int, es : Array[LExpr], t : Ty) -> String {
-  let w = match t { TInt => ("I32", 32); TInt64 => ("I64", 64); TUInt => ("U32", 32); TUInt64 => ("U64", 64); TByte => ("U8", 8); TInt8 => ("I8", 8); _ => ("", 0) }
-  if es.length() > SM_LONG_TABLE && w.1 > 0 {
-    let ds : Array[String] = []
-    for e in es { if e is LLit(_, s, _) { ds.push(s) } else { break } }
-    if ds.length() == es.length() { return sm_words(ds, w.0, w.1) }
+  if es.length() > SM_LONG_TABLE {
+    let long = match t { TTuple(ts) => sm_columns(es, ts); _ => sm_column(es, t) }
+    if long is Some(s) { return s }
   }
   "[" + sm_join(sm_map(es, fn(a) { sm_expr(x, ind, a) }), ", ") + "]"
 }
@@ -531,7 +551,7 @@ fn sm_expr(x : SmX, ind : Int, e : LExpr) -> String {
     LPure(f, args, _) if starts_with_str(f, "Pion.Dyn.box:") => {
       let v = args[0]
       let o = sm_expr(x, ind, v)
-      "(Dyn.mk " + sm_impl(x, slice_str(f, 13, f.length()), l_expr_ty(v), x.item.type_params.length() == 0) + " (Codec.encode " + o + "))"
+      "(Dyn.mk " + sm_impl(x, slice_str(f, 13, f.length()), l_expr_ty(v)) + " (Codec.encode " + o + "))"
     }
     LPure(f, args, t) if starts_with_str(f, "Pion.C.") => {
       let a = args[0]
@@ -780,7 +800,7 @@ fn sm_asks_as(g : SmG, bs : Array[LBound], tps : Array[String], args : Array[Ty]
 fn sm_asks_impl(g : SmG, tk : String, t : Ty, out : Array[LBound]) -> Unit {
   match t {
     TStruct(_, args) | TEnum(_, args) => {
-      for im in g.impls.get(tk + "|" + l_target_gname(t)).unwrap_or([]) { sm_asks_as(g, im.bounds, im.type_params, args, out) }
+      if g.impls.get(tk + "|" + l_target_gname(t)) is Some(im) { sm_asks_as(g, im.bounds, im.type_params, args, out) }
     }
     TParam(p) => sm_need(out, p, tk)
     _ => ()
@@ -954,39 +974,25 @@ fn sm_dict(x : SmX, tk : String, t : Ty) -> String {
     _ if tk == sm_eq_trait() => sm_eq_impl(x, t)
     _ if tk.starts_with("@op:") => sm_op_impl(x, tk.split(":")[1], t)
     _ if tk.starts_with("@c:") => sm_c_impl(x, tk == sm_c_trait(true), t)
-    _ => sm_impl(x, tk, t, false)
+    _ => sm_impl(x, tk, t)
   }
 }
 
 ///|
-/// The implementation of `tk` for `t`, whose methods are all called by name from now on. Of several
-/// it is the one that this package sees (`here`). Where a generic function gets it or asks for it
-/// there is no such answer: one compiled instance serves every package that uses it.
-fn sm_impl(x : SmX, tk : String, t : Ty, here : Bool) -> String {
+/// The implementation of `tk` for `t`, whose methods are all called by name from now on.
+fn sm_impl(x : SmX, tk : String, t : Ty) -> String {
   let key = tk + "|" + l_target_gname(t)
-  let all = x.g.impls.get(key).unwrap_or([])
-  let tc = x.g.inputs[x.item.pkg].tc
-  let sees = if all.length() == 1 { all[0].pkg } else {
-    match tc.impls.get(impl_key_of(l_local_name(tc.pkg_name, tk), l_local_name(tc.pkg_name, l_target_gname(t)))) { Some(ii) if here => ii.pkg_name; _ => "" }
-  }
-  for im in all {
-    if im.pkg != sees { continue }
-    let args = match t { TStruct(_, args) | TEnum(_, args) => args; _ => [] }
-    for i in im.methods {
-      x.g.items[i].coded = true
-      if !x.item.soft.contains(i) { x.item.soft.push(i) }
+  match x.g.impls.get(key) {
+    Some(im) => {
+      let args = match t { TStruct(_, args) | TEnum(_, args) => args; _ => [] }
+      for i in im.methods {
+        x.g.items[i].coded = true
+        if !x.item.soft.contains(i) { x.item.soft.push(i) }
+      }
+      "(ClosVal.mk " + lean_string_lit(im.id) + " [" + sm_join(sm_dicts(x, im.bounds, im.type_params, args), ", ") + "])"
     }
-    return "(ClosVal.mk " + lean_string_lit(im.id) + " [" + sm_join(sm_dicts(x, im.bounds, im.type_params, args), ", ") + "])"
+    None => sm_no(x, "implementation " + key + " of " + ty_to_string(t))
   }
-  if all.length() < 2 { return sm_no(x, "implementation " + key + " of " + ty_to_string(t)) }
-  sm_no(x, "a type parameter, or a trait object in a generic function, for which `" + tk + "` of " + ty_to_string(t) + " is wanted: " + sm_join(sm_map_impl(all), " and ") + " each implement it")
-}
-
-///|
-fn sm_map_impl(ims : Array[SmImpl]) -> Array[String] {
-  let out : Array[String] = []
-  for im in ims { out.push("`" + im.pkg + "`") }
-  out
 }
 
 ///|
@@ -1389,7 +1395,7 @@ fn sm_eq(x : SmX, t : Ty, l : String, r : String) -> String {
 fn sm_eq_impl(x : SmX, t : Ty) -> String {
   if sm_plain_eq(x.g, t) { return "(ClosVal.mk \"=\" [])" }
   let own = sm_eq_trait() + "|" + l_target_gname(t)
-  if x.g.impls.contains(own) { return sm_impl(x, sm_eq_trait(), t, true) }
+  if x.g.impls.contains(own) { return sm_impl(x, sm_eq_trait(), t) }
   // Each package has its own: two that both need it may not know of each other.
   let name = "==|" + ty_to_string(t) + "|" + x.g.inputs[x.item.pkg].name
   let key = "implfn:" + name + "|equal"
@@ -1495,7 +1501,7 @@ fn sm_eq_needs(e : SmEqNeeds, t : Ty) -> Unit {
   let id = l_target_gname(t)
   let mut tps : Array[String] = []
   let mut now : Array[LBound] = []
-  if e.g.impls.get(sm_eq_trait() + "|" + id) is Some(ims) { tps = ims[0].type_params; now = ims[0].bounds } else {
+  if e.g.impls.get(sm_eq_trait() + "|" + id) is Some(im) { tps = im.type_params; now = im.bounds } else {
     match t {
       TStruct(n, _) | TEnum(n, _) =>
         if sm_type(e.g, n) is Some(i) {
@@ -2597,7 +2603,8 @@ fn sm_emit_fn(g : SmG, it : SmItem, stubs : Array[String], out : Array[String]) 
     mut_params: mut_params, ret_unit: (match lfn.ret_ty { TUnit | TNever => true; _ => false }),
     boxed: boxed, vars: lfn.var_tys, closures: 0,
   }
-  for tp in it.type_params { ps.write_string(" {" + sm_tparam(tp) + " : Type} [Codec " + sm_tparam(tp) + "]") }
+  let tps = sm_join(sm_map(it.type_params, fn(tp) { " {" + sm_tparam(tp) + " : Type} [Codec " + sm_tparam(tp) + "]" }), "")
+  ps.write_string(tps)
   let rets : Array[String] = if x.ret_unit { [] } else { [sm_ty(x, lfn.ret_ty)] }
   let own : Array[String] = []
   let encs : Array[String] = []
@@ -2632,8 +2639,10 @@ fn sm_emit_fn(g : SmG, it : SmItem, stubs : Array[String], out : Array[String]) 
     out.push("opaque " + it.lean + " : Addr")
     out.push("")
   }
+  let targs = sm_join(sm_map(it.type_params, fn(tp) { " (" + sm_tparam(tp) + " := " + sm_tparam(tp) + ")" }), "")
+  let body = sm_long_runs(x, tps, targs, sm_deep(x, tps, targs, x.out, out), out)
   out.push("def " + it.lean + (if it.recursive { ".body" } else if it.cell { ".init" } else { "" }) + sig + " := do")
-  out.extend(x.out)
+  out.extend(body)
   out.push("")
   if it.recursive || it.coded {
     // Of a generic function there is one code, on encoded values.
@@ -2742,9 +2751,7 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
               // A trait may have no methods.
               let bounds = sm_bounds(tc, id.type_bounds, id.methods)
               let ms : Array[Int] = []
-              let ims = g.impls.get(name).unwrap_or([])
-              ims.push(SmImpl::{ pkg: ii.pkg_name, id: ii.pkg_name + "|" + name, type_params: tps, bounds: bounds, methods: ms })
-              g.impls.set(name, ims)
+              g.impls.set(name, SmImpl::{ id: ii.pkg_name + "|" + name, type_params: tps, bounds: bounds, methods: ms })
               for md in id.methods {
                 if ii.methods.get(md.name) is Some(fi) {
                   let key = "implfn:" + ii.pkg_name + "|" + name + "|" + md.name
