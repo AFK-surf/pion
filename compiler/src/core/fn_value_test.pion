@@ -1,0 +1,575 @@
+///|
+// A generic function used as a value: what its type parameters stand for has to show where it
+// is used, whatever the type parameters of the function around are called.
+
+///|
+let FV_DECLS : String =
+  #|trait Show2 { fn show2(self : Self) -> String; fn mk() -> Self }
+  #|impl Show2 for Int { fn show2(self : Int) -> String { "int" } fn mk() -> Int { 5 } }
+  #|struct Bx[A] { x : A }
+  #|struct Hd { f : (Int) -> String }
+  #|struct Mb { mut n : Int }
+  #|struct Rec[F] { seed : F, cb : (F) -> String }
+  #|enum En[A] { Aa(A); Bb }
+  #|fn shw[T : Show2](y : T) -> String { y.show2() }
+  #|fn cst[T](y : T) -> String { ignore(y)
+  #| "cst" }
+  #|fn two[A, B](a : A, b : B) -> A { ignore(b)
+  #| a }
+  #|fn zero[T : Show2]() -> Int { ignore(T::mk())
+  #| 0 }
+  #|fn Bx::mkb[T : Show2](y : T) -> String { y.show2() }
+  #|fn keep[X](x : X) -> X { x }
+  #|fn pick[Q](p : Q, q : Q) -> Q { ignore(q)
+  #| p }
+  #|fn ap[A, B](f : (A) -> B, a : A) -> B { f(a) }
+  #|fn ap2[A, B](a : A, f : (A) -> B) -> B { f(a) }
+  #|fn only[A](f : (A) -> String) -> Int { ignore(f)
+  #| 1 }
+  #|struct Lab[F] { shw : F }
+  #|fn lab[F](shw~ : F) -> F { shw }
+  #|fn ofh[T](y : T, h : Hd) -> Int { ignore((y, h))
+  #| 1 }
+  #|fn ofa[T](y : Array[T]) -> Int { y.length() }
+  #|fn ofi[T](y : T, n : Int) -> Int { ignore(y)
+  #| n }
+  #|fn hid[T, U : Show2](y : T) -> T { ignore(U::mk())
+  #| y }
+  #|fn phan[T, U](y : T) -> T { y }
+  #|fn phs[T, U](y : T) -> String { cst(y) }
+  #|fn new[T]() -> T { abort("new") }
+  #|fn res[A](f : (A) -> String, r : Result[Int, A]) -> String { match r { Err(x) => f(x); Ok(_) => "ok" } }
+  #|fn tri[A](f : (A) -> String, g : (A) -> String, a : A) -> String { f(a) + g(a) }
+  #|fn rem[A](f : (A) -> String, r : Result[Int, A]) -> Array[A] { ignore((f, r))
+  #| [] }
+  #|fn Row(a~ : Int) -> Int { a }
+  #|struct Any { n : Int }
+  #|#into fn Any::of[X](x : X) -> Any { ignore(x)
+  #| Any::{ n: 1 } }
+  #|fn take(into a : Any) -> Int { a.n }
+  #|fn hd(f : (Int) -> String) -> String { f(3) }
+  #|fn hds(f : Array[(Int) -> String]) -> String { f[0](1) }
+  #|fn hdo(f : Option[(Int) -> String]) -> String { match f { Some(g) => g(1); None => "n" } }
+  #|
+
+///|
+/// `src` with each `@` left out, and where they were.
+fn fv_marks(src : String) -> (String, Array[String]) {
+  let at : Array[String] = []
+  let out : Array[String] = []
+  let lines = src.split("\n")
+  for i in 0..<lines.length() {
+    let parts = lines[i].split("@")
+    let mut col = 1
+    for j in 0..<parts.length() - 1 {
+      col = col + parts[j].length()
+      at.push("\{i + 1}:\{col}")
+    }
+    out.push(parts.join(""))
+  }
+  (out.join("\n"), at)
+}
+
+///|
+/// Checks `src`: an `E_MISSING_TYPE` about a function used as a value (or called) at each `@`, and no other report.
+fn fv_asks(src : String, about~ : String = ", which is used as a value here") -> Array[Diagnostic] {
+  let (text, at) = fv_marks(FV_DECLS + src)
+  let ds = wk_diags(text)
+  let got : Array[String] = []
+  for d in ds {
+    assert_true(d.code == "E_MISSING_TYPE" && d.message.contains(about), src + ": " + check_result_to_json(ds))
+    got.push("\{d.line}:\{d.col}")
+  }
+  assert_true(got.join(" ") == at.join(" "), src + " at " + at.join(" ") + ": " + check_result_to_json(ds))
+  ds
+}
+
+///|
+/// `body` in a function without type parameters, and in ones that have some.
+fn fv_around(body : String) -> Array[String] {
+  let rest = "(co : Bool, v : @) -> String {\n  ignore(co)\n  ignore(v)\n  " + body + "\n}\n"
+  [
+    "fn go" + rest.replace("(co : Bool, v : @)", "(co : Bool, v : Int)"),
+    "fn go[T : Show2]" + rest.replace("(co : Bool, v : @)", "(co : Bool, v : T)"),
+    "fn go[U : Show2]" + rest.replace("(co : Bool, v : @)", "(co : Bool, v : U)"),
+    "fn go[T]" + rest.replace("(co : Bool, v : @)", "(co : Bool, v : T)"),
+  ]
+}
+
+///|
+test "generic function value: a type that nothing shows is asked for, whatever the parameters around are called" {
+  for body in [
+    "let f = @shw\n  f(v)",
+    // The type of the first shows that of the second.
+    "let mut f = @shw\n  f = cst\n  f(v)",
+    "let fs = [@shw]\n  fs[0](v)",
+    "let fs = [@shw, cst]\n  fs[1](v)",
+    "let o = Some(@shw)\n  match o { Some(g) => g(v); None => \"none\" }",
+    "let t = (@shw, 1)\n  t.0(v)",
+    "let b = Bx::{ x: @shw }\n  (b.x)(v)",
+    "let e = En::Aa(@shw)\n  match e { Aa(g) => g(v); Bb => \"bb\" }",
+    "let f = if co { @shw } else { @cst }\n  f(v)",
+    "let f = match co { true => @shw; false => cst }\n  f(v)",
+    "let f = match co { true => @shw; false => phs }\n  f(v)",
+    "let f = { ignore(1)\n    @shw }\n  f(v)",
+    "let f = keep(@shw)\n  f(v)",
+    "keep(@shw)(v)",
+    "let n = only(@shw)\n  ignore(n)\n  \"n\"",
+    "ignore(@shw)\n  \"x\"",
+    "take(@shw).to_string()",
+    "@shw\n  \"x\"",
+    "let _ = @shw\n  \"x\"",
+    "let c = fn() { @shw }\n  c()(v)",
+    "let _ = Rec::{ seed: None, cb: @cst }\n  \"x\"",
+    // Nothing connects these two.
+    "ignore(@shw)\n  let n = only(@cst)\n  n.to_string()",
+    "let g = @shw\n  let c = fn() { g(v) }\n  c()",
+    "let g = @shw\n  let f = g\n  f(v)",
+    "let f = @shw\n  ap(f, v)",
+    "let f = @Bx::mkb\n  f(v)",
+    "let fs = []\n  fs.push(@shw)\n  fs[0](v)",
+    "let m = Map([])\n  m.set(\"a\", @shw)\n  match m.get(\"a\") { Some(g) => g(v); None => \"none\" }",
+    "ap(fn(x) { let f = @shw\n f(x) }, v)",
+    "pick(@shw, fn(x) { ignore(x)\n \"c\" })(v)",
+  ] {
+    for src in fv_around(body) { ignore(fv_asks(src)) }
+  }
+}
+
+///|
+/// The text of `src` once the edits of its reports are written.
+fn fv_fixed(src : String) -> String {
+  let head = FV_DECLS.length()
+  let text = apply_edits(FV_DECLS + src.replace("@", ""), "test.pion", all_edits(fv_asks(src)))
+  slice_str(text, head, text.length())
+}
+
+///|
+test "generic function value: the type is written where the parameters around have its names" {
+  for row in [
+    ("let f = @shw\n  f(v)", "let f : (T) -> String = shw\n  f(v)"),
+    ("let mut f = @shw\n  f = cst\n  f(v)", "let mut f : (T) -> String = shw\n  f = cst\n  f(v)"),
+    ("let   f=@shw\n  f(v)", "let   f : (T) -> String=shw\n  f(v)"),
+    ("let  mut  f  = (@shw)\n  f = cst\n  f(v)", "let  mut  f : (T) -> String  = (shw)\n  f = cst\n  f(v)"),
+    ("let f = // why\n    @shw\n  [f(v)][0]", "let f : (T) -> String = // why\n    shw\n  [f(v)][0]"),
+    ("let fs = [@shw]\n  let g = v\n  fs[0](g)", "let fs = [shw as (T) -> String]\n  let g = v\n  fs[0](g)"),
+    ("let fs = [((@shw)) ]\n  fs[0](v)", "let fs = [((shw as (T) -> String)) ]\n  fs[0](v)"),
+    ("let f = @Bx::mkb\n  f(v)", "let f : (T) -> String = Bx::mkb\n  f(v)"),
+    ("let fs = [@Bx :: mkb]\n  fs[0](v)", "let fs = [Bx :: mkb as (T) -> String]\n  fs[0](v)"),
+    ("let fs = [@Bx // it\n  ::\n  mkb ]\n  fs[0](v)", "let fs = [Bx // it\n  ::\n  mkb as (T) -> String ]\n  fs[0](v)"),
+    ("let b = Bx::{ x :@shw}\n  (b.x)(v)", "let b = Bx::{ x :shw as (T) -> String}\n  (b.x)(v)"),
+    ("lab(shw=@shw)(v)", "lab(shw=shw as (T) -> String)(v)"),
+    // The short form of an argument and of a field is written out.
+    ("lab(@shw~)(v)", "lab(shw=shw as (T) -> String)(v)"),
+    ("lab(@shw // it\n  ~ )(v)", "lab(shw // it\n  =shw as (T) -> String )(v)"),
+    ("let l = Lab::{ @shw }\n  (l.shw)(v)", "let l = Lab::{ shw: shw as (T) -> String }\n  (l.shw)(v)"),
+    ("let l = Lab::{@shw // it\n  ,\n  }\n  (l.shw)(v)", "let l = Lab::{shw: shw as (T) -> String // it\n  ,\n  }\n  (l.shw)(v)"),
+    ("let fs = [@shw, Bx::mkb]\n  fs[1](v)", "let fs = [shw as (T) -> String, Bx::mkb]\n  fs[1](v)"),
+    ("let f = if co { @shw } else { @cst }\n  f(v)", "let f = if co { shw as (T) -> String } else { cst as (T) -> String }\n  f(v)"),
+    ("let c = fn() { let f = @shw\n f(v) }\n  c()", "let c = fn() { let f : (T) -> String = shw\n f(v) }\n  c()"),
+    ("pick(@shw, fn(x) { x.show2() })(v)", "pick(shw as (T) -> String, fn(x) { x.show2() })(v)"),
+    ("let n = { @shw\n    <Row a={1} /> }\n  n.to_string()", "let n = { shw as (T) -> String\n    <Row a={1} /> }\n  n.to_string()"),
+    // Nothing needs its second parameter.
+    ("let f = @phan\n  ignore(f(v))\n  \"x\"", "let f : (T) -> T = phan\n  ignore(f(v))\n  \"x\""),
+  ] {
+    let (body, want) = row
+    let around = fv_around(body)
+    let after = fv_around(want)
+    assert_true(fv_fixed(around[1]) == after[1], fv_fixed(around[1]))
+    wk_ok(want, FV_DECLS + after[1])
+    // Without a parameter of that name, or of another one, nothing says what to write.
+    for i in [0, 2] { assert_true(fv_fixed(around[i]) == around[i].replace("@", ""), fv_fixed(around[i])) }
+    // The bound is checked once the type is written.
+    let ds = wk_diags(FV_DECLS + fv_fixed(around[3]))
+    if want.contains("shw") {
+      assert_true(ds.length() > 0 && ds[0].code == "E_TRAIT_NOT_IMPLEMENTED", want + ": " + check_result_to_json(ds))
+    }
+  }
+  // What is known of the type stands in it.
+  for row in [
+    ("let f = @two\n  f(a, b)", "let f : (A, B) -> A = two\n  f(a, b)"),
+    ("pick(@two, fn(x : A, y) { ignore(y)\n x })(a, b)", "pick(two as (A, B) -> A, fn(x : A, y) { ignore(y)\n x })(a, b)"),
+    ("ignore(pick(@two, fn(x : Int, y) { ignore(y)\n x })(1, b))\n  a", "ignore(pick(two as (Int, B) -> Int, fn(x : Int, y) { ignore(y)\n x })(1, b))\n  a"),
+    ("let mut f = @two\n  f = fn(x : A, y) { ignore(y)\n x }\n  f(a, b)", "let mut f : (A, B) -> A = two\n  f = fn(x : A, y) { ignore(y)\n x }\n  f(a, b)"),
+  ] {
+    let head = "fn go[B, C, A](a : A, b : B, c : C) -> A {\n  ignore((b, c))\n  "
+    assert_eq(fv_fixed(head + row.0 + "\n}\n"), head + row.1 + "\n}\n")
+    wk_ok(row.1, FV_DECLS + head + row.1 + "\n}\n")
+  }
+  let ds = fv_asks("fn go() -> Int { pick(@two, fn(x : Int, y) { ignore(y)\n x })(1, \"b\") }\n")
+  assert_true(ds[0].fixit.contains("`let f : (Int, B) -> Int = ..`"), ds[0].fixit)
+  // In a default value the parameters of its own function count, not those of the one that calls it.
+  let call = "fn go[T](v : T) -> String {\n  ignore(v)\n  g(1)\n}\n"
+  assert_eq(
+    fv_fixed(call + "fn g[T : Show2](x : T, f : (T) -> String = { let h = @shw\n h }) -> String { f(x) }\n"),
+    call + "fn g[T : Show2](x : T, f : (T) -> String = { let h : (T) -> String = shw\n h }) -> String { f(x) }\n",
+  )
+  // No edit where there is no such parameter, where the type would read on in the next line, where it
+  // is another one or none (a parameter around has the name of a type in it), and where it does not
+  // say all that has to be known.
+  for src in [
+    call + "fn g(x : Int, n : Int = only(@shw)) -> String { \"a\" }\n",
+    "fn go[A](a : A) -> A {\n  let f = @two\n  f(a, 1)\n}\n",
+    "fn go[T : Show2](v : T) -> String {\n  @shw\n  [v.show2()][0]\n}\n",
+    "fn go[T : Show2](v : T) -> String {\n  @shw // it\n\n  [v.show2()][0]\n}\n",
+    "fn go[T, Hd](v : T, h : Hd) -> Unit {\n  ignore((v, h))\n  ignore([@ofh])\n}\n",
+    "fn go[T, Array](v : T, a : Array) -> Unit {\n  ignore((v, a))\n  let f = @ofa\n  ignore(f([v]))\n}\n",
+    "fn go[T, Int](v : T, a : Int) -> Unit {\n  ignore((v, a))\n  let f = @ofi\n  ignore(f(v, 1))\n}\n",
+    "fn go[T, U : Show2](v : T, u : U) -> T {\n  ignore(u)\n  let f = @hid\n  f(v)\n}\n",
+    "fn go[T, U](v : T, u : U) -> T {\n  ignore(u)\n  let f = @hi2\n  f(v)\n}\nfn hi2[T, U](y : T) -> T {\n  let o : Option[U] = None\n  ignore(eq2(o, o))\n  y\n}\nfn eq2[A](a : A, b : A) -> Bool { a == b }\n",
+  ] {
+    assert_eq(fv_fixed(src), src.replace("@", ""))
+  }
+  // What a function without a return type returns is written once it is known.
+  let go = "fn no() { None }\nfn go[T : Show2](v : T) { ignore(v)\n shw }\n"
+  let ds = wk_diags(FV_DECLS + go)
+  assert_true(ds.length() == 3 && ds[0].edits.length() == 0 && ds[1].edits.length() == 0 && ds[2].edits.length() == 1, check_result_to_json(ds))
+  let late = wk_diags(FV_DECLS + "fn go(v : Int) { let (a, b) = (keep(shw), 1)\n ignore((a, b))\n let mut r = Ok(1)\n let s = r\n r = Err(v)\n s }\n")
+  assert_true(late.length() == 2 && late[0].edits.length() == 1 && late[0].edits[0].replacement == "-> Result[Int, Int] ", check_result_to_json(late))
+  let left = wk_diags(FV_DECLS + go.replace(" shw }", " shw as (T) -> String }"))
+  assert_true(left.length() == 2 && left[0].edits.length() == 0 && left[1].edits[0].replacement == "-> (T) -> String ", check_result_to_json(left))
+}
+
+///|
+test "generic function value: its type may show in what it is given to, before or after" {
+  for row in [
+    ("let f : (Int) -> String = shw\n  f(v)", ""),
+    ("ap(shw, v) + ap2(v, shw) + hd(shw) + hds([shw]) + hdo(Some(shw))", ""),
+    ("let b = Hd::{ f: shw }\n  (b.f)(v)", ""),
+    ("let fs : Array[(Int) -> String] = []\n  fs.push(shw)\n  fs[0](v)", ""),
+    ("let mut f = shw\n  f = fn(x : Int) { x.show2() }\n  f(v)", "let mut f : (Int) -> String = shw\n  f = fn(x : Int) { x.show2() }\n  f(v)"),
+    ("let fs = [shw]\n  hds(fs)", "let fs : Array[(Int) -> String] = [shw]\n  hds(fs)"),
+    ("let o = Some(shw)\n  hdo(o)", "let o : Option[(Int) -> String] = Some(shw)\n  hdo(o)"),
+    ("let fs = [shw, fn(x : Int) { x.show2() }]\n  fs[0](v)", "let fs = [shw as (Int) -> String, fn(x : Int) { x.show2() }]\n  fs[0](v)"),
+    ("let f = if co { shw } else { fn(x : Int) { x.show2() } }\n  f(v)", "let f = if co { shw as (Int) -> String } else { fn(x : Int) { x.show2() } }\n  f(v)"),
+    ("let m = Mutex::new(shw)\n  m.with_lock(fn(g) { g(v) })", "let m : Mutex[(Int) -> String] = Mutex::new(shw)\n  m.with_lock(fn(g) { g(v) })"),
+    ("let mut r = Ok(1)\n  let s = res(shw, r)\n  r = Err(v)\n  s + res(shw, r)", "let mut r : Result[Int, Int] = Ok(1)\n  let s = res(shw, r)\n  r = Err(v)\n  s + res(shw, r)"),
+    ("let mut r = Ok(1)\n  let (a, b) = (rem(shw, r), 1)\n  ignore((a, b))\n  r = Err(v)\n  \"x\"", "let mut r : Result[Int, Int] = Ok(1)\n  let (a, b) = (rem(shw, r), 1)\n  ignore((a, b))\n  r = Err(v)\n  \"x\""),
+    // The closure needs it, and shows it.
+    ("pick(two, fn(x, y : Int) -> String { ignore(y)\n x })(\"a\", v)", "pick(two as (String, Int) -> String, fn(x : String, y : Int) -> String { ignore(y)\n x })(\"a\", v)"),
+    ("let mut r = Ok(1)\n  let s = match r { Err(e) => e.show2(); Ok(_) => \"ok\" }\n  r = Err(v)\n  s + pick(two, fn(x, y : Int) -> String { ignore(y)\n x })(\"a\", v)", "let mut r : Result[Int, Int] = Ok(1)\n  let s = match r { Err(e) => e.show2(); Ok(_) => \"ok\" }\n  r = Err(v)\n  s + pick(two as (String, Int) -> String, fn(x : String, y : Int) -> String { ignore(y)\n x })(\"a\", v)"),
+    ("ap(pick(shw, fn(x) { x.show2() }), v)", "ap(pick(shw as (Int) -> String, fn(x : Int) { x.show2() }), v)"),
+    ("tri(shw, keep(fn(x) { x.show2() }), v)", "tri(shw, keep(fn(x : Int) { x.show2() }), v)"),
+    ("let o : Option[Never] = None\n  tri(cst, keep(fn(x) { cst(x) }), o)", "let o : Option[Never] = None\n  tri(cst, keep(fn(x : Option[Never]) { cst(x) }), o)"),
+  ] {
+    let (body, typed) = row
+    let src = FV_DECLS + fv_around(body)[0]
+    wk_ok(body, src)
+    if typed != "" { assert_eq(wk_canon_ssa("fv", src), wk_canon_ssa("fv", FV_DECLS + fv_around(typed)[0])) }
+  }
+}
+
+///|
+test "generic function value: its function is checked once more only for a type that something lacks" {
+  for row in [
+    ("ap(shw, v)", 0),
+    ("pick(shw, fn(x : Int) { x.show2() })(v)", 0),
+    ("pick(two, fn(x, y : Int) -> String { ignore(y)\n x })(\"a\", v)", 1),
+    // Once with the type of `xs`, and once more with that of `two`.
+    ("let xs = Map([])\n  xs.set(1, Mb::{ n: 1 })\n  ignore(Mutex::new(move xs))\n  pick(two, fn(x, y : Int) -> String { ignore(y)\n x })(\"a\", v)", 2),
+    // The second parameter of `phan` stays unknown, and `xs` asks for a type each time.
+    ("let xs = []\n  ignore(xs.length())\n  ignore(pick(phan, fn(x) -> Int { x }))\n  \"x\"", 1),
+    // The type of a call that shows late does not help `xs`.
+    ("let mut o = keep(None)\n  o = Some(v)\n  let xs = []\n  ignore(xs.length())\n  \"x\"", 0),
+    // Once with its declared type, and once more without.
+    ("let f = shw\n  f(v)", 2),
+    // No type of `f` would help.
+    ("let f = zero\n  ignore(f())\n  \"x\"", 0),
+    // The type of `r`, which shows late, is looked for only once.
+    ("let mut r = Ok(1)\n  let (a, b) = (r, 1)\n  ignore((a, b))\n  r = Err(v)\n  let f = shw\n  f(v)", 3),
+    // Another error does not come from a type that shows late.
+    ("let mut o = keep(None)\n  o = Some(v)\n  ignore(ap(shw, v))\n  nope()", 0),
+  ] {
+    let n = lt_outcome([FV_DECLS + fv_around(row.0)[0]], true).0
+    assert_true(n == row.1, row.0 + ": \{n}")
+  }
+}
+
+///|
+/// `first` in a chain of `n` values, each of which gets its type from the next one: the reports, and
+/// how often a declaration was checked again.
+fn fv_chain(n : Int, first : String) -> (Array[String], Int) {
+  let mut src = "struct Two[A, B] { a : Option[A], b : Option[B] }\n" +
+    "fn Two::take[A, B](move s : Two[A, B], x : Two[A, B]) -> Unit { ignore((s, x)) }\n" +
+    "fn Two::seed[A, B](move s : Two[A, B], x : A) -> Unit { ignore((s, x)) }\nfn go(v : Int) -> Unit {\nignore(v)\n"
+  for i in 0..<n { src = src + "for w\{i} in [Two::{ a: None, b: None }] {\n" }
+  src = src + first + "\n"
+  for i in 1..<n { src = src + "w\{i - 1}.take(w\{i})\n" }
+  if n > 0 { src = src + "w\{n - 1}.seed(v)\n" }
+  for _ in 0..<n { src = src + "}\n" }
+  let cr = check_source_files_full("t", ["test.pion"], [FV_DECLS + src + "}\n"])
+  let out : Array[String] = []
+  for d in cr.diagnostics { out.push("\{d.line}:\{d.col} \{d.message}") }
+  (out, cr.tc.late_decls)
+}
+
+///|
+test "generic function value: with one, its function is not checked more often than any other" {
+  for n in 0..<11 {
+    let (chain, times) = fv_chain(n, "")
+    assert_true(times == (if n > 8 { 8 } else { n }), "\{n}: \{times}")
+    // The chain is gone through again with the declared type of `f`, as far as the limit allows. With one check left it is not.
+    let (_, times) = fv_chain(n, "let f = shw")
+    assert_true(times == (if n < 3 { 2 * n + 2 } else if n == 7 { 7 } else { 8 }), "\{n}: \{times}")
+    for row in [
+      ("let f = shw", 1),
+      ("let f = shw; ignore((f, f(1)))", 1),
+      // What gets its type from one of these asks too beside a longer chain.
+      ("let f = shw; ignore((f, only(cst)))", if n > 2 { 3 } else { 2 }),
+      ("let f = shw; ignore(only(keep(f)))", if n > 6 { 3 } else { 1 }),
+      ("let f = shw; ignore(pick(f, cst))", if n > 6 { 3 } else { 1 }),
+    ] {
+      let (first, own) = row
+      let (all, times) = fv_chain(n, first)
+      let more : Array[String] = []
+      for r in all { if !chain.contains(r) { more.push(r) } }
+      assert_true(times <= 8, "\{first} in \{n}: \{times}")
+      assert_true(all.length() == chain.length() + own && more.length() == own, "\{first} in \{n}: " + all.join("\n"))
+      assert_true(more[0].contains("of `shw`, which is used as a value here"), more.join("\n"))
+    }
+    // Only the last checks look for the types of the chain here, so they may end before the chain does: that is due to `f`.
+    let (all, times) = fv_chain(n, "let f = keep; let (a, b) = (f(v), 1); ignore((a, b))")
+    assert_true(times <= 8 && !all.join("\n").contains("exceeded the retry limit"), "\{n}: \{times} " + all.join("\n"))
+  }
+}
+
+///|
+test "generic function value: another error of the declaration is the only report" {
+  for src in [
+    "fn go() -> Int {\n  let f : Int = shw\n  f\n}\n",
+    "fn go() -> String {\n  let f : (Int, Int) -> String = shw\n  f(1, 2)\n}\n",
+    "fn go() -> Int { shw }\n",
+    "fn go() -> Bool { !shw }\n",
+    "fn go() -> Unit { hd([shw]) }\n",
+    "fn go() -> String {\n  let f = shw\n  let n : Int = \"a\"\n  f(n)\n}\n",
+    "fn go() -> Unit { ignore(Rec::{ seed: None, cb: two }) }\n",
+    "fn mk[T](y : T) -> Array[T] { [y] }\nfn go() -> Unit { ignore(Rec::{ seed: None, cb: mk }) }\n",
+  ] {
+    let ds = wk_diags(FV_DECLS + src)
+    assert_true(ds.length() > 0, src)
+    for d in ds { assert_true(d.code == "E_TYPE_MISMATCH", src + ": " + check_result_to_json(ds)) }
+  }
+  let ds = wk_diags(FV_DECLS + "fn go() -> Int {\n  let f : Int = shw\n  f\n}\n")
+  assert_eq(ds[0].found, "(T) -> String")
+}
+
+///|
+test "generic function value: a parameter that its type does not mention cannot be given" {
+  for body in ["let f : () -> Int = @zero\n  ignore(f())\n  \"x\"", "let f = @zero\n  ignore(f())\n  \"x\""] {
+    for src in fv_around(body) {
+      let ds = fv_asks(src)
+      assert_true(ds[0].fixit.contains("since `() -> Int` does not mention it") && ds[0].edits.length() == 0, check_result_to_json(ds))
+    }
+  }
+}
+
+///|
+/// The functions of its package that the code `ssa` calls and does not have.
+fn fv_undefined(ssa : String) -> String {
+  let have : Map[String, Bool] = Map([])
+  let calls : Array[String] = []
+  for line in ssa.split("\n") {
+    let at = line.index_of("$pion_fn_")
+    if at < 0 { continue }
+    let end = line.slice(at, line.length()).index_of("(")
+    if end < 0 { continue }
+    let name = line.slice(at, at + end)
+    if line.slice(0, at).contains("function ") { have.set(name, true) } else if line.slice(0, at).contains("call ") { calls.push(name) }
+  }
+  let out : Array[String] = []
+  for name in calls { if !have.contains(name) { out.push(name) } }
+  out.join(" ")
+}
+
+///|
+test "generic function value: what the body needs of a parameter counts, as in a call" {
+  let last =
+    #|fn same[A](a : A, b : A) -> Int { if a == b { 1 } else { 2 } }
+    #|fn same2[A](a : A) -> Int { same([a], [a]) }
+    #|fn keyed[K](o : Option[K]) -> Int { let m : Map[K, Int] = Map([])
+    #| if o is Some(k) { m.set(k, 1) }
+    #| m.length() }
+    #|fn less[A](a : Array[A]) -> Int { if a.length() > 1 && a[0] < a[1] { 1 } else { 2 } }
+    #|fn plus[A](a : Array[A]) -> Int { if a.length() > 1 { ignore(a[0] + a[1]) }
+    #| 2 }
+    #|fn run(f : () -> Int) -> Int { f() }
+    #|
+  let uses = ["let f = @nd\n  f()", "run(@nd)", "nd@()"]
+  for body in [
+    "same(o, o)", "if o == o { 1 } else { 2 }", "same2(o)", "keyed(o)", "less(xs)", "plus(xs)",
+    "let m : Map[T, Int] = Map([])\n  m.length()",
+  ] {
+    let nd = "fn nd[T]() -> Int {\n  let o : Option[T] = None\n  let xs : Array[T] = []\n  ignore((o, xs))\n  " + body + "\n}\n"
+    for k, use_ in uses {
+      // What is needed is known whichever stands first.
+      for src in ["fn go() -> Int {\n  " + use_ + "\n}\n" + nd + last, last + nd + "fn go() -> Int {\n  " + use_ + "\n}\n"] {
+        let ds = fv_asks(src, about=if k == 2 { "in call to `nd`" } else { "of `nd`, which is used as a value here" })
+        assert_true(ds[0].fixit.contains("since `() -> Int` does not mention it"), check_result_to_json(ds))
+      }
+    }
+  }
+  // Nothing in these needs to know it.
+  for body in ["4", "xs.length()", "let m : Map[String, T] = Map([])\n  m.length()", "let m : Map[String, Option[T]] = Map([(\"a\", o)])\n  m.length()"] {
+    for pre in ["", "pub "] {
+      let nd = pre + "fn nd[T]() -> Int {\n  let o : Option[T] = None\n  let xs : Array[T] = []\n  ignore((o, xs))\n  " + body + "\n}\n"
+      for use_ in uses {
+        let ssa = wk_canon_ssa("fv", last + nd + "pub fn go() -> Int {\n  " + use_.replace("@", "") + "\n}\n")
+        assert_eq(fv_undefined(ssa), "")
+      }
+    }
+  }
+}
+
+///|
+test "generic function value: one report in every kind of declaration, and the others stay" {
+  for src in [
+    "let K : Int = { let f = @shw\n f(1).length() }\n",
+    "let K : Int = only(@shw)\n",
+    "fn Hd::go(self : Hd) -> String { let f = @shw\n f(1) + (self.f)(1) }\n",
+    "impl Show2 for Hd { fn show2(self : Hd) -> String { let f = @shw\n f(1) + (self.f)(1) } fn mk() -> Hd { Hd::{ f: shw } } }\n",
+    "fn g(f : (Int) -> String = { let h = @shw\n h }) -> String { f(1) }\nfn go() -> String { g() }\n",
+    "fn g(n : Int = only(@shw)) -> Int { n }\nfn go() -> Int { g() + g() }\n",
+    "fn go() -> Unit { @shw }\n",
+    "test \"t\" { let f = @shw\n ignore(f(1)) }\n",
+    "fn a() -> String { let f = @shw\n f(1) }\nfn b() -> Int { let f = @shw\n only(keep(f)) }\n",
+    // What `keep` and the closure would ask for is known as soon as the type of `shw` is.
+    "fn go() -> Int {\n  let f = @shw\n  let g = keep(f)\n  let c = fn(x : Int) { g(x) }\n  only(c)\n}\n",
+    "fn go() -> Int {\n  let f = @hid\n  let g = keep(f)\n  ignore(g)\n  1\n}\n",
+    "fn go() -> Int {\n  let f = @new\n  let r = f()\n  r.nope()\n  1\n}\n",
+  ] {
+    ignore(fv_asks(src))
+  }
+  // Neither do those whose types show only after them ask, nor what gets such a type.
+  for body in [
+    "let mut r = Ok(1)\n  let s = res(shw, r)\n  let f = @shw\n  r = Err(v)\n  s + res(f, r)",
+    "let mut r = Ok(1)\n  let f = @shw\n  r = Err(f)\n  match r { Err(g) => g(v); Ok(_) => \"ok\" }",
+    "let mut r = Ok(1)\n  r = Err(@shw)\n  let mut o = Some(Ok(1))\n  o = Some(r)\n  match o { Some(Err(g)) => g(v); _ => \"ok\" }",
+    // What asks because of it does not keep a type that shows late from what needs it.
+    "let f = @keep\n  let (a, b) = (f(v), 1)\n  ignore((a, b))\n  let mut r = Ok(1)\n  let s = res(shw, r)\n  r = Err(v)\n  s",
+    "let f = @keep\n  let (a, b) = (f(v), 1)\n  ignore((a, b))\n  let xs = Map([])\n  xs.set(1, Mb::{ n: 1 })\n  ignore(Mutex::new(move xs))\n  \"x\"",
+    "let mut r = keep(Ok(1))\n  let f = @cst\n  ignore(only(@shw))\n  r = Err(v)\n  f(v) + pick(two, fn(x, y : Int) -> String { ignore(y)\n x })(\"a\", 1)",
+    "ignore(only(if co { shw } else { pick(fn(x) { ap(cst, x) }, (@Bx::mkb, 1).0) }))\n  let f = @shw\n  f(v)",
+  ] {
+    for i in 0..<3 { ignore(fv_asks(fv_around(body)[i])) }
+  }
+  let js = check_result_to_json(wk_diags(FV_DECLS +
+    "fn a() -> Bool {\n  keep(None).is_some()\n}\nfn b() -> String {\n  let f = shw\n  f(1)\n}\nfn c() -> Int {\n  \"a\"\n}\n"))
+  for part in ["in call to `keep`", "of `shw`, which is used as a value here", "function `c` body type"] {
+    assert_true(js.contains(part), part + ": " + js)
+  }
+  // What asks for a type for another reason is reported too, in the order of the reports before them.
+  for row in [
+    ("ignore(keep(None))", "in call to `keep`"),
+    ("let xs = []\n  ignore(xs.length())", "empty array `xs`"),
+    ("let m = Map([])\n  ignore(m.length())", "empty map `m`"),
+    ("let o = keep(None)\n  ignore(o)", "cannot use `o`"),
+    ("let c = fn(x) { ignore(x) }\n  ignore(c)", "closure parameter `x`"),
+    ("let c = fn() { [] }\n  ignore(c)", "return type for closure"),
+    ("let (a, b) = (None, 1)\n  ignore((a, b))", "in tuple destructuring"),
+  ] {
+    let (rest, part) = row
+    let has = fn(first : String, n : Int) -> Unit {
+      let ds = wk_diags(FV_DECLS + "fn go() -> Unit {\n  " + first + "\n  " + rest + "\n}\n")
+      let mut found = 0
+      for d in ds { if d.message.contains(part) { found = found + 1 } }
+      assert_true(ds.length() == n && found == 1, first + rest + ": " + check_result_to_json(ds))
+    }
+    has("ignore(ap(shw, 1))", 1)
+    has("let f = shw\n  let g = keep(f)\n  ignore(only(g))\n  let hs = [g]\n  ignore(hs[0](1))", 2)
+    // Another error is the only one beside it, unless no type written at the function would do.
+    has("let f = shw\n  ignore(f(1))\n  let n : Int = \"a\"", 2)
+    has("let f = zero\n  ignore(f())\n  let n : Int = \"a\"", 3)
+    has("let f = hid\n  ignore(f(1))\n  let n : Int = \"a\"", 3)
+  }
+  for row in [("", 1), ("let f = shw\n  ignore(f(1))\n  ", 2), ("let f = shw\n  ignore(only(keep(f)))\n  ", 2)] {
+    let ds = wk_diags(FV_DECLS + "fn go() -> Int {\n  " + row.0 + "match None { Some(g) => g(5); None => 0 }\n}\n")
+    assert_true(ds.length() == row.1 && ds[0].message.contains("cannot call `g`"), row.0 + ": " + check_result_to_json(ds))
+  }
+  let ds = wk_diags(FV_DECLS + "fn go(v : Int) -> String {\n  let e = En::Bb\n  let mut r = Ok(1)\n  r = Err(v)\n  ap2(v, phs)\n}\n")
+  assert_true(ds.length() == 1 && ds[0].message.contains("type arguments for `e`"), check_result_to_json(ds))
+  // So is all of it if every type shows in the end.
+  let shown = "fn go(v : Int) -> Int {\n  let mut r = Ok(1)\n  let (a, b) = (rem(shw, r), 1)\n  ignore((a, b, keep(None)))\n  r = Err(v)\n  match None { Some(g) => g(5); None => 0 }\n}\n"
+  let ds = wk_diags(FV_DECLS + shown)
+  assert_true(ds.length() == 2 && ds[0].message.contains("cannot call `g`") && ds[1].message.contains("in call to `keep`"), check_result_to_json(ds))
+  assert_eq(check_result_to_json(ds), check_result_to_json(wk_diags(FV_DECLS + shown.replace("rem(shw, r)", "rem(shw as (Int) -> String, r)"))))
+  // Of a call and of a closure only what is unknown for another reason is asked for.
+  let ds = wk_diags(FV_DECLS + "fn go() -> Unit {\n  let f = shw\n  ignore(ap2(f, fn(h) { ignore(h)\n [] }))\n}\n")
+  assert_true(ds.length() == 3 && ds[1].message.contains("(s) `B` in call to `ap2`") && ds[2].message.contains("return type for closure"), check_result_to_json(ds))
+  // `sum` takes no declared type, so `[]` asks only in the last check.
+  for row in [("", 1), ("\n  ignore(keep(None))", 2)] {
+    let ds = wk_diags(FV_DECLS + "fn sum(xs : Array[Int]) -> Int { xs.length() }\nfn go(v : Int) -> Unit {\n  let mut r = Ok(1)\n  let (a, b) = (rem(shw, r), 1)\n  ignore((a, b))\n  let (c, d) = (sum(a), [])\n  ignore((c, d))\n  r = Err(v)" + row.0 + "\n}\n")
+    assert_true(ds.length() == row.1 && ds[0].message.contains("in tuple destructuring"), check_result_to_json(ds))
+  }
+  // The type of `r` shows late, and is not taken where another ask comes first: `cst` asks as it does without `f`.
+  let src = FV_DECLS + "fn go(v : Int) -> Unit {\n  let (a, b) = (None, 1)\n  ignore((a, b))\n  let mut r = Ok(1)\n  let s = res(cst, r)\n  r = Err(v)\n  ignore(s)\n"
+  let alone = wk_diags(src + "}\n")
+  let ds = wk_diags(src + "  let f = shw\n  ignore(f(1))\n}\n")
+  assert_true(alone.length() == 2 && ds.length() == 3, check_result_to_json(ds))
+  for i in 0..<2 { assert_eq(ds[i].message, alone[i].message) }
+  for row in [("ignore(ap(shw, 1))", "\"a\"", ""), ("let f = shw\n  ignore(f)", "\"a\"", "E_MISSING_TYPE"), ("ignore(1)", "shw", "E_NOT_SEND")] {
+    let (first, sent, more) = row
+    let ds = wk_diags(FV_DECLS + "fn go() -> Unit {\n  " + first + "\n  let c = Channel::new(1)\n  c.send(" + sent + ")\n}\n")
+    assert_true(ds.length() > 0 && ds[0].message.starts_with("an unannotated Channel"), first + ": " + check_result_to_json(ds))
+    assert_true(if more == "" { ds.length() == 1 } else { ds.length() == 2 && ds[1].code == more }, first + ": " + check_result_to_json(ds))
+  }
+}
+
+///|
+test "generic function value: what it uses on another thread is seen" {
+  let src =
+    #|let G : Array[Int] = []
+    #|struct C { k : Int }
+    #|impl Show2 for C { fn show2(self : C) -> String { G.push(self.k)
+    #| "c" } fn mk() -> C { C::{ k: 1 } } }
+    #|fn both[T : Show2](a : T) -> String { let f = @shw
+    #| f(a) }
+    #|fn go(w : World) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ignore(both(C::{ k: 1 })) }) }) }
+    #|
+  let ds = wk_diags(FV_DECLS + fv_fixed(src))
+  assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].message.contains("`let G`"), check_result_to_json(ds))
+}
+
+///|
+test "generic function value: one of another package" {
+  let lib = check_source_files_with_imports("lib", ["lib.pion"], [
+    "struct Own { n : Int }\npub struct Cm[A] { pub v : A }\npub fn first[T](c : Cm[T]) -> T { c.v }\npub fn Cm::with[T](v : T) -> Cm[T] { Cm::{ v: v } }\n" +
+    "pub fn own[T](v : T) -> Own { ignore(v)\n Own::{ n: 1 } }\n" +
+    "trait Hid { fn h(self : Self) -> Int }\npub trait Sho { fn h(self : Self) -> Int }\n" +
+    "pub fn dh[T](v : T, d : dyn Hid) -> T { ignore(d)\n v }\npub fn ds[T](v : T, d : dyn Sho) -> T { ignore(d)\n v }\n" +
+    "pub fn nd[T]() -> Int { let o : Option[T] = None\n same(o, o) }\nfn same[A](a : A, b : A) -> Int { if a == b { 1 } else { 2 } }\nfn priv() -> Int { 1 }\n",
+  ], [], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let app = fn(src : String) -> Array[Diagnostic] {
+    check_source_files_with_imports("app", ["app.pion"], ["import \"lib\" as L\n" + src], [imported_pkg_new("lib", lib.tc)], true).diagnostics
+  }
+  for row in [
+    ("first", "let f = L::first\n  f(L::Cm::with(v))", "let f : (L::Cm[T]) -> T = L::first"),
+    ("Cm::with", "let fs = [L::Cm::with]\n  fs[0](v).v", "let fs = [L::Cm::with as (T) -> L::Cm[T]]"),
+    ("Cm::with", "let fs = [L :: Cm\n    :: with]\n  fs[0](v).v", "let fs = [L :: Cm\n    :: with as (T) -> L::Cm[T]]"),
+    ("ds", "let f = L::ds\n  ignore(f)\n  v", "let f : (T, dyn L::Sho) -> T = L::ds"),
+  ] {
+    let (name, body, want) = row
+    let src = "fn go[T](v : T) -> T {\n  " + body + "\n}\n"
+    let ds = app(src)
+    assert_true(ds.length() == 1 && ds[0].code == "E_MISSING_TYPE" && ds[0].message.contains("of `" + name + "`"), check_result_to_json(ds))
+    let fixed = apply_edits("import \"lib\" as L\n" + src, "app.pion", all_edits(ds))
+    assert_true(fixed.contains(want), fixed)
+    let left = app(slice_str(fixed, 18, fixed.length()))
+    assert_true(left.length() == 0, check_result_to_json(left))
+  }
+  // No other package can write the names `Own` and `Hid`; and no type says what `nd` compares.
+  for body in ["let f = L::own\n  ignore(f(v))", "let f = L::dh\n  ignore(f)", "let f = L::nd\n  ignore(f())", "ignore(L::nd())"] {
+    let ds = app("fn go[T](v : T) -> Unit {\n  ignore(v)\n  " + body + "\n}\n")
+    assert_true(ds.length() == 1 && ds[0].code == "E_MISSING_TYPE" && ds[0].edits.length() == 0, check_result_to_json(ds))
+  }
+  // The first of two reports has the edit that both would have, though its function is checked twice.
+  let two = app("fn a() -> Unit {\n  ignore(L::first)\n  ignore(L::priv())\n}\nfn b() -> Unit { ignore(L::priv()) }\n")
+  assert_true(two.length() == 2 && two[0].edits.length() == 1 && two[1].edits.length() == 0, check_result_to_json(two))
+  // The file of a default value says what can be written there, not that of a call before it.
+  let ds = check_source_files_with_imports("app", ["a.pion", "b.pion"], [
+    "fn go(c : Int) -> Int { g(c) }\n",
+    "import \"lib\" as L\nfn g[T](x : T, f : (L::Cm[T]) -> T = { let h = L::first\n h }) -> T { f(L::Cm::with(x)) }\n",
+  ], [imported_pkg_new("lib", lib.tc)], true).diagnostics
+  assert_true(ds.length() == 1 && ds[0].file == "b.pion" && ds[0].edits.length() == 1, check_result_to_json(ds))
+  assert_eq(ds[0].edits[0].replacement, " : (L::Cm[T]) -> T")
+}

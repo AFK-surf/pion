@@ -3491,12 +3491,13 @@ fn tc_record_fn_ref(tc : TypeChecker, sp : Span, target : String) -> Unit {
 }
 
 ///|
-/// The type of a fn or static method used as a value. A generic one is
-/// instantiated from the expected `TFn` (`let f : (Array[Int]) -> Int =
-/// first_of`, the argument of a higher-order call); the type params it does
-/// not fix are left unresolved (never leaked as the callee's own `TParam`s).
+/// The type of a fn or static method used as a value.
+/// A generic one is instantiated from the expected `TFn` (`let f : (Array[Int]) -> Int =
+/// first_of`, the argument of a higher-order call); the type params it does not fix are
+/// left unresolved (never leaked as the callee's own `TParam`s, which the function around
+/// may have by the same names).
 /// The enclosing call re-instantiates it once its later arguments fixed more
-/// (`tc_recheck_fn_value_args`).
+/// (`tc_recheck_fn_value_args`). What is unresolved in the end is reported (`tc_report_gcall`).
 fn tc_fn_value_ty(
   tc : TypeChecker,
   env : Env,
@@ -3509,17 +3510,27 @@ fn tc_fn_value_ty(
     return TError
   }
   let fn_ty = TFn(fi.param_tys, fi.ret_ty)
-  if fi.decl.type_params.length() == 0 {
+  if fi.decl.type_params.length() == 0 || tc.open_fn_values is Some(o) && o.asks is None && o.declared.contains(span_key(sp)) {
     return fn_ty
   }
   // This occurrence resolved to the generic fn (not a local of that name):
   // only marked occurrences are refined once their call's types are final.
   tc_let_infer_set(tc, sp, LI_TAG_FNREF, TUnit)
-  match expected {
-    Some(TFn(eps, er)) if eps.length() == fi.param_tys.length() =>
-      tc_inst_fn_value(tc, env, fi, callee_name, TFn(eps, er), sp, []).ty
-    _ => fn_ty
+  let mut fits = true
+  let late = tc.late_tys.get(span_idx_intern_base(tc.span_idx, sp)).unwrap_or(TError)
+  let exp = match expected {
+    Some(TFn(eps, er)) if eps.length() == fi.param_tys.length() => ty_fill_unresolved(TFn(eps, er), late, keep_never=true)
+    None | Some(TError) => late
+    _ => {
+      fits = false
+      TError
+    }
   }
+  let mark = tc.pending_gcalls.length()
+  let ty = tc_inst_fn_value(tc, env, fi, callee_name, exp, sp, []).ty
+  if tc.pending_gcalls.length() > mark && !(expected is Some(TFn(_, _))) { tc.pending_gcalls[mark].around = Some(env.type_params) }
+  // Something else is expected: unless an `#into` converter takes the function, that is reported, with this type.
+  if fits { ty } else { fn_ty }
 }
 
 ///|
@@ -3572,6 +3583,8 @@ fn tc_inst_fn_value(
   tc_check_type_bounds(tc, env, fd, fresh, sp)
   tc_push_eq_uses(tc, env, fi, callee_name, fresh, sp)
   tc_check_scope_targs(tc, fd.type_params, fresh, sp, callee_name)
+  tc_record_gcall(tc, fd, subst, sp)
+  tc_record_pending_gcall(tc, fd, callee_name, ptys, 0, rty, subst, [], sp, is_value=true)
   if tc.track_mg_tys {
     let targs : Array[Ty] = []
     for tp in fd.type_params { targs.push(subst.get(tp).unwrap_or(TError)) }

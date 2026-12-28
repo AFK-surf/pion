@@ -14,6 +14,8 @@ struct ParseEditRange {
   mut braces : Bool
   // A method call that a pipe goes into: the value is passed to what it returns.
   mut piped : Bool
+  // A name `a` that is short for `a=a` (`a~`) or `a: a`: what stands between the two. Otherwise `""`.
+  mut short : String
 }
 
 ///|
@@ -3603,6 +3605,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         }
         _ => ()
       }
+      let start = p.pos
       let name = p_expect_ident_at(p, "variable name", BindLet)
       let vty = if p_match_kind_colon(p) {
         p_parse_type_expr(p)
@@ -3623,6 +3626,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         return SLet(name, is_mut, vty, EUnit(tok_span), tok_span)
       }
       let init = p_parse_expr(p)
+      if p.edit_ranges is Some(trace) && vty is TyMissing(_) { p_record_name_range(p, trace, start, init) }
       SLet(name, is_mut, vty, init, tok_span)
     }
     TKwGuard => {
@@ -4399,6 +4403,7 @@ fn p_parse_arg_list(p : Parser) -> Array[Expr] {
                   p_skip(p)
                   args.push(ENamedArg(arg_name, false, p_parse_expr(p), sp))
                 } else {
+                  if p.edit_ranges is Some(trace) { p_record_short_range(p, trace, p.pos - 2, sp, "=") }
                   args.push(
                     ENamedArg(arg_name, false, EIdent(arg_name, sp), sp),
                   )
@@ -4468,7 +4473,9 @@ fn p_parse_arg_list(p : Parser) -> Array[Expr] {
 ///|
 fn p_parse_postfix_expr(p : Parser) -> Expr {
   let start = p.pos
-  p_parse_postfix_tail(p, p_parse_primary_expr(p), start)
+  let e = p_parse_primary_expr(p)
+  if p.edit_ranges is Some(trace) { p_record_name_range(p, trace, start, e) }
+  p_parse_postfix_tail(p, e, start)
 }
 
 ///|
@@ -4619,6 +4626,7 @@ fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
         let fval = if p_match_kind_colon(p) {
           p_parse_expr(p)
         } else {
+          if p.edit_ranges is Some(trace) { p_record_short_range(p, trace, p.pos - 1, fspan, ": ") }
           EIdent(fname, fspan)
         }
         fields.push(FieldInit::{ name: fname, value: fval, span: fspan })
@@ -5573,7 +5581,7 @@ fn p_looks_like_js_fn_expr(p : Parser) -> Bool {
 }
 
 ///|
-// Only lint's migration pass supplies a trace. Site locations come from the
+// Only lint's migration pass and `tcf_attach` supply a trace. Site locations come from the
 // type checker, while the parser supplies the complete source token range.
 fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Span) -> Unit {
   let key = stub_loc_key(sp.line, sp.col)
@@ -5586,7 +5594,20 @@ fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Sp
   let lo = starts[raw_tok_line(first.pos_nl) - 1] + raw_tok_col(first.pos_nl) - 1
   let hi = starts[raw_tok_line(last.pos_nl) - 1] + raw_tok_col(last.pos_nl) - 1 +
     raw_tok_display_raw_indexed(p.source, starts, last.tag, last.pos_nl, last.val_str).length()
-  trace.ranges.set(key, ParseEditRange::{ start: lo, end: hi, first: start, parenthesize: false, braces: false, piped: false })
+  trace.ranges.set(key, ParseEditRange::{ start: lo, end: hi, first: start, parenthesize: false, braces: false, piped: false, short: "" })
+}
+
+///|
+fn p_record_short_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Span, between : String) -> Unit {
+  p_record_edit_range(p, trace, start, sp)
+  if trace.ranges.get(stub_loc_key(sp.line, sp.col)) is Some(r) { r.short = between }
+}
+
+///|
+// For `e`, a name or path, the range begins at `start`: there, or at the name of the `let`
+// without a type that it is the value of.
+fn p_record_name_range(p : Parser, trace : ParseEditRanges, start : Int, e : Expr) -> Unit {
+  if e is EIdent(_, _) || e is EPath(_, _, _) { p_record_edit_range(p, trace, start, expr_span(e)) }
 }
 
 ///|

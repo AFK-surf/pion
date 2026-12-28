@@ -1,11 +1,12 @@
 ///|
 // =============================================================================
-// The edit that makes a method call name its trait
+// The edits that make a method call name its trait and a function value show its type
 // =============================================================================
 //
 // `x.m(a)` that may mean the `m` of several traits becomes `Trait::m(x, a)`, the one it has
-// run so far. No expression says where `x` begins, so a file with such a call is parsed
-// once more, and the parser notes it.
+// run so far. A generic function `f` that is used as a value gets its type: `f as (T) -> T`,
+// or `let g : (T) -> T = f`. No expression says where `x` begins or `f` ends, so a file with
+// such a report is parsed once more, and the parser notes it.
 
 ///|
 /// What comes in front of `x` in a call at `sp` of the `m` of the trait `tr` on `x`, which
@@ -20,15 +21,23 @@ fn tcf_head(tc : TypeChecker, env : Env, sp : Span, tr : String, m : String, sel
 }
 
 ///|
-/// Gives each report of such a call its edit. A file with a syntax error gets none.
+/// Keeps `text` for the edit of the report at `sp`: a `tcf_head`, or the type of a function.
+fn tcf_note(tc : TypeChecker, sp : Span, text : String) -> Unit {
+  let texts = tc.edit_texts.unwrap_or(Map([]))
+  texts.set(span_key(sp), text)
+  tc.edit_texts = Some(texts)
+}
+
+///|
+/// Gives each such report its edit. A file with a syntax error gets none.
 fn tcf_attach(cr : CheckedPackage, sources : Array[String]) -> Unit {
-  guard cr.tc.trait_call_heads is Some(heads) && cr.pkg.files.length() == sources.length() else { return }
+  guard cr.tc.edit_texts is Some(texts) && cr.pkg.files.length() == sources.length() else { return }
   for i, file in cr.pkg.files {
     let wanted : Map[Int64, Span] = Map([])
     let reports : Map[Int64, Int] = Map([])
     for k, d in cr.diagnostics {
       let sp = span_new(d.file, d.line, d.col)
-      if d.file == file.path && d.code == "E_AMBIGUOUS_TRAIT_METHOD" && heads.contains(span_key(sp)) {
+      if d.file == file.path && (d.code == "E_AMBIGUOUS_TRAIT_METHOD" || d.code == "E_MISSING_TYPE") && texts.contains(span_key(sp)) {
         wanted.set(stub_loc_key(d.line, d.col), sp)
         reports.set(stub_loc_key(d.line, d.col), k)
       }
@@ -39,10 +48,29 @@ fn tcf_attach(cr : CheckedPackage, sources : Array[String]) -> Unit {
     if parsed.diagnostics.length() > 0 { continue }
     let starts = lint_line_starts(sources[i])
     for key in trace.ranges.keys() {
-      guard wanted.get(key) is Some(sp) && heads.get(span_key(sp)) is Some(head) else { continue }
-      if tcf_edit(sources[i], starts, trace, key, sp, head) is Some(e) { tc_add_edit_at(cr.tc, reports.get(key).unwrap_or(-1), e) }
+      guard wanted.get(key) is Some(sp) && texts.get(span_key(sp)) is Some(text) else { continue }
+      let edit = if text.starts_with("(") { tcf_type(sources[i], starts, trace, key, sp, text) } else { tcf_edit(sources[i], starts, trace, key, sp, text) }
+      if edit is Some(e) { tc_add_edit_at(cr.tc, reports.get(key).unwrap_or(-1), e) }
     }
   }
+}
+
+///|
+/// Writes the type `ty` of the function at `sp` after it, or after the name of the `let` it is the value of.
+fn tcf_type(src : String, starts : Array[Int], trace : ParseEditRanges, key : Int64, sp : Span, ty : String) -> Option[TextEdit] {
+  guard trace.ranges.get(key) is Some(r) else { return None }
+  let of_let = r.start < starts[sp.line - 1] + sp.col - 1
+  let mut name = r.start
+  while name < r.end && is_ident_part(src.code_unit_at(name)) { name = name + 1 }
+  // The `=` of `a=a` takes the place of `~`.
+  let at = if of_let { name } else if r.short == "=" { r.end - 1 } else { r.end }
+  // After a type `[` begins its arguments, on the next line too.
+  let next = lint_skip_ws_and_comments(src, at)
+  if next < src.length() && src.code_unit_at(next) == 91 { return None }
+  let before = if of_let { " : " } else if r.short != "" { r.short + slice_str(src, r.start, name) + " as " } else { " as " }
+  let p = lint_offset_to_line_col(starts, at)
+  let q = lint_offset_to_line_col(starts, if of_let { at } else { r.end })
+  Some(text_edit_replace(sp.file, p.line, p.col, q.line, q.col, before + ty, "machine"))
 }
 
 ///|
