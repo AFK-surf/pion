@@ -40,6 +40,12 @@ Common causes include a function body returning a different type than its declar
 
 `E_TYPE_MISMATCH` is also emitted when the result of a generic call repeats a type parameter that the call leaves open, and a later use asks for a different type at each place: after `let p = dup([])` with `fn dup[T](x : T) -> (T, T)`, `p` cannot be an `(Array[Int], Array[Bool])`, because both parts are the same array. There is no automatic edit, because sharing one value may have been the intent. Make one value for each type, `([], [])`, or give both places the same type.
 
+`E_TYPE_MISMATCH` is also emitted when the step of a C-style `for` declares a variable, as in `for let mut i = 0; i < n; let s = next() { ... }`. There is no automatic edit, because the step is no block that could read the name, so what it was meant for is not known: after a `continue`, the body used to read it in place of an outer variable of the same name. Write instead:
+
+- A value that the next iteration uses: `let mut s = first()` before the loop, and `s = next()` as the step.
+- A value that one iteration uses: `let s = next()` in the body.
+- A call whose result is not needed: `let _ = next()` as the step.
+
 ```pion before
 pub fn add(a : Int, b : Int) -> String {
   a + b

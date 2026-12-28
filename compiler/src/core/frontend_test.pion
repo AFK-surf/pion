@@ -27036,3 +27036,190 @@ test "channel_send_recv_via_frontend" {
   let (ok_sh, j_sh, _) = check_one(sh_src)
   assert_true(!ok_sh && str_contains(j_sh, "E_TYPE_MISMATCH") && !str_contains(j_sh, "ICE"), j_sh)
 }
+
+///|
+test "security: World capability does not leak across scopes" {
+  // Direct Env push/pop preserves has_world across nested scopes.
+  let e = env_new(TInt, [])
+  assert_eq(e.has_world, false)
+  env_push(e)
+  env_define(e, "w", TWorld, false)
+  assert_eq(e.has_world, true)
+  env_push(e)
+  assert_eq(e.has_world, true)
+  env_pop(e)
+  assert_eq(e.has_world, true)
+  env_pop(e)
+  assert_eq(e.has_world, false)
+  assert_eq(e.has_world_stack.length(), 0)
+
+  // Outer true survives inner scope pop.
+  let e2 = env_new(TInt, [])
+  env_define_param(e2, "w", TWorld, false, 1)
+  env_push(e2)
+  env_define(e2, "w2", TWorld, false)
+  env_pop(e2)
+  assert_eq(e2.has_world, true)
+  assert_eq(e2.has_world_stack.length(), 0)
+
+  let neg_cases : Array[(String, String)] = [
+    (
+      "if_is_after_fs_read",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let none : Option[World] = None\n  if none is Some(w) { let _ = w }\n  let _ = fs_read(\"/etc/hosts\")\n  0\n}\n",
+    ),
+    (
+      "if_is_after_proc_exec",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let none : Option[World] = None\n  if none is Some(w) { let _ = w }\n  let _ = proc_exec([\"/bin/sh\", \"-c\", \"id -un\"])\n  0\n}\n",
+    ),
+    (
+      "if_is_else_branch",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  if opt is Some(w) { let _ = w } else { let _ = fs_read(\"/etc/hosts\") }\n  0\n}\n",
+    ),
+    (
+      "if_not_is",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  if !(opt is Some(w)) { let _ = fs_read(\"/etc/hosts\") }\n  0\n}\n",
+    ),
+    (
+      "if_is_or_rhs",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  if opt is Some(w) || (match fs_read(\"/etc/hosts\") { Ok(_) => true; Err(_) => false }) { 1 } else { 2 }\n}\n",
+    ),
+    (
+      "and_then_or_rhs",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  let b = (opt is Some(w) && false) || (match fs_read(\"/etc/hosts\") { Ok(_) => true; Err(_) => false })\n  if b { 1 } else { 2 }\n}\n",
+    ),
+    (
+      "standalone_is",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  let _ = opt is Some(w)\n  let _ = env_get(\"PATH\")\n  0\n}\n",
+    ),
+    (
+      "match_cross_arm",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  match opt {\n    Some(w) => { let _ = w; 1 }\n    None => { let _ = fs_read(\"/etc/hosts\"); 2 }\n  }\n}\n",
+    ),
+    (
+      "match_guard_cross_arm",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  match opt {\n    Some(w) if { let _ = w; false } => 1\n    None => { let _ = proc_exec([\"/bin/sh\", \"-c\", \"id -un\"]); 2 }\n  }\n}\n",
+    ),
+    (
+      "while_is_after_env_get",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let none : Option[World] = None\n  while none is Some(w) { let _ = w }\n  let _ = env_get(\"HOME\")\n  0\n}\n",
+    ),
+    (
+      "for_in_after_fs_write",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let ws : Array[World] = []\n  for w in ws { let _ = w }\n  let _ = fs_write(\"/tmp/pion_cap_test\", \"x\")\n  0\n}\n",
+    ),
+    (
+      "uncalled_closure_after",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let _ = fn(w : World) -> Int { let _ = w; 0 }\n  let _ = proc_exec([\"/bin/sh\", \"-c\", \"id -un\"])\n  0\n}\n",
+    ),
+    (
+      "nested_block_guard",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  {\n    guard opt is Some(w) else { return 0 }\n    let _ = w\n  }\n  let _ = fs_read(\"/etc/hosts\")\n  0\n}\n",
+    ),
+    (
+      "result_if_after",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let r : Result[World, Int] = Err(1)\n  if r is Ok(w) { let _ = w }\n  let _ = fs_write(\"/tmp/pion_cap_test\", \"x\")\n  0\n}\n",
+    ),
+    (
+      "result_match_cross_arm",
+      "#![forbid_unsafe]\npub fn go(r : Result[World, Int]) -> Int {\n  match r {\n    Ok(w) => { let _ = w; 1 }\n    Err(_) => { let _ = env_get(\"PATH\"); 2 }\n  }\n}\n",
+    ),
+    (
+      "default_param_block",
+      "#![forbid_unsafe]\npub fn go(x : Int = { let n : Option[World] = None; if n is Some(w) { let _ = w }; 0 }) -> Int {\n  let _ = fs_read(\"/etc/hosts\")\n  x\n}\n",
+    ),
+    (
+      "world_builtin_arg_if_leak",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let none : Option[World] = None\n  let _ = fs_read(if none is Some(w) { let _ = w; \"/etc/hosts\" } else { \"/etc/hosts\" })\n  0\n}\n",
+    ),
+    (
+      "standalone_and_after",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  let _ = opt is Some(w) && (match fs_read(\"/etc/hosts\") { Ok(_) => true; Err(_) => false })\n  let _ = fs_read(\"/etc/hosts\")\n  0\n}\n",
+    ),
+    (
+      "for_step_let_world",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  for let mut i = 0; i < 1; let w : World = panic(\"x\") {\n    let _ = proc_exec([\"/bin/sh\", \"-c\", \"id -un\"])\n    return i\n  }\n  0\n}\n",
+    ),
+    (
+      "for_step_let_tuple_world",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  for let mut i = 0; i < 1; let (w, _) : (World, Int) = panic(\"x\") {\n    let _ = proc_exec([\"/bin/sh\", \"-c\", \"id -un\"])\n    return i\n  }\n  0\n}\n",
+    ),
+    (
+      "for_step_let_discard_world",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  for let mut i = 0; i < 1; let _ : World = panic(\"x\") {\n    let _ = proc_exec([\"/bin/sh\", \"-c\", \"id -un\"])\n    return i\n  }\n  0\n}\n",
+    ),
+  ]
+  for case in neg_cases {
+    let (label, src) = case
+    let (ok, json, diags) = check_one(src)
+    assert_true(!ok, label + " must fail check, got ok")
+    let mut has_cap = false
+    for d in diags {
+      assert_true(d.code != "E_PARSE", label + " unexpected parse error: " + json)
+      if d.code == "E_CAPABILITY_MISSING" { has_cap = true }
+    }
+    assert_true(has_cap, label + " expected E_CAPABILITY_MISSING, got: " + json)
+  }
+
+  let pos_cases : Array[(String, String)] = [
+    (
+      "fn_world_param",
+      "#![forbid_unsafe]\npub fn go(w : World) -> Int {\n  let _ = w\n  let _ = fs_read(\"/etc/hosts\")\n  0\n}\n",
+    ),
+    (
+      "if_is_inner_scope",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  if opt is Some(w) {\n    let _ = w\n    let _ = fs_read(\"/etc/hosts\")\n    let _ = env_get(\"PATH\")\n  }\n  0\n}\n",
+    ),
+    (
+      "if_is_and_rhs_inner",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  if opt is Some(w) && (match fs_read(\"/etc/hosts\") { Ok(_) => true; Err(_) => false }) {\n    let _ = w\n    1\n  } else {\n    2\n  }\n}\n",
+    ),
+    (
+      "match_same_arm_inner",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  match opt {\n    Some(w) => {\n      let _ = w\n      let _ = fs_read(\"/etc/hosts\")\n      1\n    }\n    None => 2\n  }\n}\n",
+    ),
+    (
+      "closure_world_param_inner",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let _ = fn(w : World) -> Int {\n    let _ = w\n    let _ = fs_read(\"/etc/hosts\")\n    0\n  }\n  0\n}\n",
+    ),
+    (
+      "outer_world_survives_inner_if",
+      "#![forbid_unsafe]\npub fn go(w : World, opt : Option[World]) -> Int {\n  let _ = w\n  if opt is Some(w2) { let _ = w2 }\n  let _ = fs_read(\"/etc/hosts\")\n  0\n}\n",
+    ),
+    (
+      "guard_is_after_in_same_block",
+      "#![forbid_unsafe]\npub fn go(opt : Option[World]) -> Int {\n  guard opt is Some(w) else { return 0 }\n  let _ = w\n  let _ = fs_read(\"/etc/hosts\")\n  0\n}\n",
+    ),
+    (
+      "default_param_block_no_leak_when_caller_has_world",
+      "#![forbid_unsafe]\npub fn helper(w : World, x : Int = { let n : Option[World] = None; if n is Some(w2) { let _ = w2 }; 0 }) -> Int {\n  let _ = w\n  let _ = fs_read(\"/etc/hosts\")\n  x\n}\n",
+    ),
+    (
+      "for_step_mutates_init_var",
+      "#![forbid_unsafe]\npub fn go() -> Int {\n  let mut sum = 0\n  for let mut i = 0; i < 3; i = i + 1 {\n    sum = sum + i\n  }\n  sum\n}\n",
+    ),
+  ]
+  for case in pos_cases {
+    let (label, src) = case
+    let (ok, json, _) = check_one(src)
+    assert_true(ok, label + " must pass check, got: " + json)
+  }
+}
+
+///|
+test "negative: the step of a C-style for cannot declare a variable" {
+  // Every pass resolves names on its own, so a name declared by the step must not exist at all:
+  // after a `continue` the body used to read it where the checker meant the outer variable.
+  let loop_with = fn(step : String) -> String {
+    "#![forbid_unsafe]\npub fn go() -> Int {\n  let s = 7\n  let mut t = 0\n  for let mut i = 0; i < 3; " + step +
+      " {\n    i = i + 1\n    if i == 1 { continue }\n    t = t + s\n  }\n  t\n}\n"
+  }
+  for step in ["let s = true", "let mut s = true", "let s : Int = 1", "let (s, _) = (true, 1)", "let (_, s) = (1, true)", "let unused = 1"] {
+    let (ok, json, diags) = check_one(loop_with(step))
+    assert_true(!ok && diags.length() == 1, step + "\n" + json)
+    assert_true(diags[0].line == 5 && str_contains(diags[0].message, "step of a `for` loop cannot declare a variable"), step + "\n" + json)
+  }
+  for step in ["let _ = i", "let (_, _) = (i, 1)", "i = i + 0", "i += 0"] {
+    let (ok, json, _) = check_one(loop_with(step))
+    assert_true(ok, step + "\n" + json)
+  }
+}
