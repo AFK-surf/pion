@@ -23,10 +23,9 @@
 #      compile, an import whose `pion.toml` line is missing, placeholder match
 #      arms) stays byte for byte, exit 1, and the edit is still in the output.
 #   9. A derive name to remove (`Clone`) gets a fix-it and no edit, whatever
-#      the layout: a `#[derive(Clone)` missing its `]` (the parser recovers up
-#      to the next `]`, lines below) and `true#derive(Clone)pub struct` (a
-#      removal would glue `truepub`): `--fix` leaves each file byte for byte,
-#      exit 1.
+#      the layout: `true#derive(Clone)pub struct` (a removal would glue
+#      `truepub`). A `#[derive(Clone)` missing its `]` is told that alone. `--fix`
+#      leaves each file byte for byte, exit 1.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -190,7 +189,7 @@ done
 
 # 9. No edit removes a derive name.
 for src in \
-  '#[derive(Clone)\npub fn answer() -> Int { 42 }\n#[derive(Eq)]\npub struct S { x : Int }\n' \
+  '#[derive(Clone)]\npub struct S { x : Int }\n' \
   'let a : Bool = true#derive(Clone)pub struct S { x : Int }\n'; do
   printf "$src" > lib.pion
   cp lib.pion "$TMP/remove.orig"
@@ -200,6 +199,14 @@ for src in \
   hasnt "$OUT" '"edits"'
   cmp -s lib.pion "$TMP/remove.orig" || fail "--fix removed a derive name: $(cat lib.pion)"
 done
+printf '#[derive(Clone)\npub fn answer() -> Int { 42 }\n#[derive(Eq)]\npub struct S { x : Int }\n' > lib.pion
+cp lib.pion "$TMP/remove.orig"
+run 1 "$PIONC" check --fix --json
+has "$OUT" '"fixed":0'
+has "$OUT" '"message":"expected `]` to close the `[` on line 1, found `pub`"'
+hasnt "$OUT" 'Clone'
+hasnt "$OUT" '"applicability":"machine"'
+cmp -s lib.pion "$TMP/remove.orig" || fail "--fix changed an attribute without its \`]\`: $(cat lib.pion)"
 
 # 10. Bare non-Send locks. Only the inner pair can change on round one.
 # Keep the test view separate so it also exercises --include-tests.
@@ -316,7 +323,7 @@ for body in \
   'true; let v = m.lock()\nv.push(1)\nm.unlock()' \
   'let v = m.lock()\nm.unlock()' \
   'let v = m.lock()\nv.push(1)' \
-  'let v = m.lock()\nv.push(1)\nm.unlock()\n}\nfn bad(\n'; do
+  'let v = m.lock()\nv.push(1)\nm.unlock()\n}\nfn bad() -> Unit {\n(1 2)'; do
   printf 'pub fn f(m : Mutex[Array[Int]], b : Mutex[Array[Int]], mut p : Int) -> Unit {\n%b\n}\n' "$body" > main.pion
   cp main.pion "$TMP/orig"
   run 1 "$PIONC" check --fix --json

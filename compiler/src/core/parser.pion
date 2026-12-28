@@ -36,6 +36,11 @@ pub struct Parser {
   line_starts : Array[Int]
   diagnostics : Array[Diagnostic]
   jsx_parent_stack : Array[String]
+  // The `<` of each JSX element or fragment whose children are read.
+  jsx_open : Array[Int]
+  /// Of the element whose children were read last: the first of them that stands
+  /// no deeper than it, -1 if all do, -2 if it was closed by a `<Tag>`.
+  mut jsx_out : Int
   mut jsx_next_id : Int
   mut or_group_next_id : Int
   mut in_match_guard : Bool
@@ -55,14 +60,24 @@ pub struct Parser {
   member_spans : Array[(Span, Span)]
   renames : Array[(String, String, Span)]
   mut last_err_suppressed : Bool
-  /// An inner rule may report at EOF, then diagnose an earlier token as it unwinds.
-  mut eof_diagnosed : Bool
-  /// Cached raw evidence for a missing brace, parenthesis or bracket, in that order.
-  mut eof_open : Option[(Bool, Bool, Bool)]
-  /// A missing expression left a delimiter for its caller at this token.
-  mut missing_operand_pos : Int
-  lex_err_spans : Map[Int64, Bool]
-  seen_parse_errs : Map[String, Bool]
+  /// The token at which the parser gave up (`p_give_up`), -1 while it reads on,
+  /// and whether the last of `diagnostics` says so.
+  mut failed_at : Int
+  mut failed_said : Bool
+  /// The token at which it went on after that.
+  mut resumed_at : Int
+  /// How often it gave up what other declarations see (`SourceFile.lost`), which
+  /// is nothing `inner`: a body, the value of a constant, an attribute.
+  mut lost : Int
+  mut inner : Bool
+  /// How many of `diagnostics` are the lexer's or `parse_mended`'s, and
+  /// `RawLexResult.told`.
+  lexed : Int
+  told : Array[Int64]
+  /// For each token the one that closes or opens it (`delim_pairs`), after the first mistake.
+  mut pairs : Array[Int]
+  /// By opener, the column of a list with a mistake (`p_list_col`).
+  list_cols : Map[Int, Int]
   /// Keywords misused as names by the bindings in scope, already reported
   /// there: a set of `p_keyword_bit`s, 0 unless the file has such an error. A
   /// scope ends with `& outer`: a name dropped inside it does not come back.
@@ -87,18 +102,11 @@ fn parser_new(
   tokens : Array[RawTok],
   diags : Array[Diagnostic],
   nest_limit : Int,
+  told~ : Array[Int64] = [],
+  line_starts~ : Array[Int] = [],
   edit_ranges~ : Option[ParseEditRanges] = None,
   skip~ : Option[SkipFile] = None,
 ) -> Parser {
-  let lex_err_spans : Map[Int64, Bool] = Map([])
-  let mut di = 0
-  while di < diags.length() {
-    let d = diags[di]
-    if d.code == "E_PARSE" {
-      lex_err_spans.set(stub_loc_key(d.line, d.col), true)
-    }
-    di = di + 1
-  }
   Parser::{
     file: file,
     source: source,
@@ -106,9 +114,11 @@ fn parser_new(
     pos: 0,
     cached_span_idx: -1,
     cached_span: span_empty(),
-    line_starts: [],
+    line_starts: line_starts,
     diagnostics: diags,
     jsx_parent_stack: [],
+    jsx_open: [],
+    jsx_out: -1,
     jsx_next_id: 0,
     or_group_next_id: 0,
     in_match_guard: false,
@@ -128,11 +138,15 @@ fn parser_new(
     member_spans: [],
     renames: [],
     last_err_suppressed: false,
-    eof_diagnosed: false,
-    eof_open: None,
-    missing_operand_pos: -1,
-    lex_err_spans: lex_err_spans,
-    seen_parse_errs: Map([]),
+    failed_at: -1,
+    failed_said: false,
+    resumed_at: -1,
+    lost: 0,
+    inner: false,
+    lexed: diags.length(),
+    told: told,
+    pairs: [],
+    list_cols: Map([]),
     misnamed_mask: 0,
     derive_count: 0,
     nest_limit: nest_limit,
@@ -280,9 +294,16 @@ fn p_peek_nl(p : Parser) -> Bool {
 }
 
 ///|
+/// The text of the current token; of a string that has several lines the first one.
 fn p_peek_raw(p : Parser) -> String {
-  let idx = if p.pos < p.tokens.length() { p.pos } else { p.tokens.length() - 1 }
-  p_raw_at_idx(p, idx)
+  raw_one_line(p_raw_at_idx(p, if p.pos < p.tokens.length() { p.pos } else { p.tokens.length() - 1 }))
+}
+
+///|
+/// The text of a token as a message names it: of several lines the first.
+fn raw_one_line(text : String) -> String {
+  let nl = text.index_of("\n")
+  if nl < 0 { text } else { text.slice(0, if nl > 0 && text.code_unit_at(nl - 1) == 13 { nl - 1 } else { nl }) + "..." }
 }
 
 ///|
@@ -352,88 +373,11 @@ fn p_is_eof(p : Parser) -> Bool {
 }
 
 ///|
-/// Error recovery may have entered a block without consuming an opening brace.
-/// At EOF only, check the raw tokens once. A closed block or interpolation
-/// discards its own unfinished lists and restores the surrounding counts.
-fn p_scan_eof_open(p : Parser) -> (Bool, Bool, Bool) {
-  let outer : Array[(Int, Int, Bool)] = []
-  let mut parens = 0
-  let mut brackets = 0
-  let mut i = 0
-  while i < p.pos {
-    let tag = p.tokens[i].tag
-    i = i + 1
-    match tag {
-      TLParen => parens = parens + 1
-      TRParen => if parens > 0 { parens = parens - 1 }
-      TLBracket => brackets = brackets + 1
-      TRBracket => if brackets > 0 { brackets = brackets - 1 }
-      TLBrace | TInterpStart => {
-        outer.push((parens, brackets, tag is TLBrace))
-        parens = 0
-        brackets = 0
-      }
-      TInterpMid => {
-        parens = 0
-        brackets = 0
-      }
-      TRBrace | TInterpEnd =>
-      if outer.length() > 0 {
-        let (prev_parens, prev_brackets, block) = outer[outer.length() - 1]
-        if block == (tag is TRBrace) {
-          let _ = outer.pop()
-          parens = prev_parens
-          brackets = prev_brackets
-        }
-      }
-      _ => ()
-    }
-  }
-  let mut brace = false
-  i = 0
-  while i < outer.length() {
-    let (prev_parens, prev_brackets, block) = outer[i]
-    brace = brace || block
-    parens = parens + prev_parens
-    brackets = brackets + prev_brackets
-    i = i + 1
-  }
-  (brace, parens > 0, brackets > 0)
-}
-
-///|
-fn p_eof_has_open(p : Parser, close : TokTag) -> Bool {
-  let (brace, paren, bracket) = match p.eof_open {
-    Some(open) => open
-    None => {
-      let open = p_scan_eof_open(p)
-      p.eof_open = Some(open)
-      open
-    }
-  }
-  match close {
-    TRBrace => brace
-    TRParen => paren
-    TRBracket => bracket
-    _ => false
-  }
-}
-
-///|
-/// The caller consumes the delimiter. At EOF only the innermost
-/// unfinished list reports, even after a trailing separator.
+/// The caller consumes the delimiter. At the end of the file only the innermost
+/// unfinished list reports.
 fn p_list_eof(p : Parser, close : TokTag) -> Bool {
   if !(p_peek_kind(p) is TEof) {
     return false
-  }
-  if p.nest_overflow_diag >= 0 || p.eof_diagnosed {
-    p.last_err_suppressed = true
-    return true
-  }
-  let prior_parse_error = p.seen_parse_errs.length() > 0 || p.lex_err_spans.length() > 0
-  if prior_parse_error && !p_eof_has_open(p, close) {
-    p.last_err_suppressed = true
-    return true
   }
   let expected = "`" + raw_tok_fixed_str(close) + "`"
   p_err(
@@ -444,6 +388,7 @@ fn p_list_eof(p : Parser, close : TokTag) -> Bool {
     "end of file",
     "insert matching " + expected,
   )
+  p_give_up(p)
   true
 }
 
@@ -456,21 +401,6 @@ fn p_err(
   found : String,
   fixit : String,
 ) -> Unit {
-  if p.nest_overflow_diag >= 0 {
-    p.last_err_suppressed = true
-    return
-  }
-  let ek = stub_loc_key(span.line, span.col)
-  if p.lex_err_spans.get(ek) == Some(true) {
-    p.last_err_suppressed = true
-    return
-  }
-  let mk = span.line.to_string() + ":" + span.col.to_string() + ":" + msg
-  if p.seen_parse_errs.get(mk) == Some(true) {
-    p.last_err_suppressed = true
-    return
-  }
-  p.seen_parse_errs.set(mk, true)
   p_err_code(p, span, "E_PARSE", msg, expected, found, fixit)
 }
 
@@ -484,15 +414,11 @@ fn p_err_code(
   found : String,
   fixit : String,
 ) -> Unit {
-  if p.nest_overflow_diag >= 0 {
+  // An attribute that was removed is no news of the lexer's mistake, whatever is wrong in it.
+  let told = code != "E_VERIFY_REMOVED" && raw_told(p.told, span.line, 9223372036854775807L)
+  if p.nest_overflow_diag >= 0 || p.failed_at >= 0 || told {
     p.last_err_suppressed = true
     return
-  }
-  if code == "E_PARSE" {
-    let eof = p.tokens[p.tokens.length() - 1].pos_nl
-    if span.line == raw_tok_line(eof) && span.col == raw_tok_col(eof) {
-      p.eof_diagnosed = true
-    }
   }
   p.last_err_suppressed = false
   p.diagnostics.push(diag_new(span, code, msg, expected, found, fixit))
@@ -518,30 +444,42 @@ fn p_skip_semis(p : Parser) -> Unit {
 }
 
 ///|
-fn p_sync_top(p : Parser) -> Unit {
-  while !p_is_eof(p) {
-    match p_peek_kind(p) {
-      TKwPub | TKwFn | TKwStruct | TKwEnum | TKwVal | TKwLet | TKwType | TKwImport | TKwExtern | TKwTrait | TKwImpl =>
-        break
-      _ => {
-        p_skip(p)
-      }
-    }
+/// The current token, as a message names it.
+fn p_found(p : Parser) -> String {
+  if p_is_eof(p) { "end of file" } else { "`" + p_peek_raw(p) + "`" }
+}
+
+///|
+/// The current token cannot stand here: reports it, and gives up on the
+/// statement, arm, field or declaration around it.
+fn p_expected(p : Parser, msg : String, expected : String, fixit : String) -> Unit {
+  let sp = p_peek_span(p)
+  let n = p.diagnostics.length()
+  if p.pos == p.resumed_at || n > p.lexed && p.diagnostics[n - 1].line == sp.line {
+    // It should not have gone on here, or this is what is left of what it just reported.
+    p.last_err_suppressed = true
+  } else {
+    p_err(p, sp, msg, expected, if p_is_eof(p) { "end of file" } else { p_peek_raw(p) }, fixit)
+  }
+  p_give_up(p)
+}
+
+///|
+/// After a mistake that leaves no way to read on: every open rule ends, as at
+/// the end of the file and without a word, up to the list whose item holds the
+/// mistake, and `p_resume` goes on there with the next item.
+fn p_give_up(p : Parser) -> Unit {
+  if p.failed_at < 0 {
+    p.failed_at = p.pos
+    p.failed_said = !p.last_err_suppressed
+    p_lose(p)
+    p.pos = p.tokens.length() - 1
   }
 }
 
 ///|
-fn p_sync_stmt(p : Parser) -> Unit {
-  while !p_is_eof(p) {
-    if p_peek_nl(p) {
-      break
-    }
-    match p_peek_kind(p) {
-      TRBrace | TSemi => break
-      _ => p_skip(p)
-    }
-  }
-}
+/// What stands here instead of a name, a type or a declaration is a mistake.
+fn p_lose(p : Parser) -> Unit { if !p.inner { p.lost = p.lost + 1 } }
 
 ///|
 fn p_is_keyword_tok(k : TokTag) -> Bool {
@@ -613,26 +551,17 @@ fn p_expect_ident_at(p : Parser, what : String, site : BindingSite) -> String {
       name
     }
     _ => {
-      let sp = p_peek_span(p)
-      let raw = p_peek_raw(p)
-      let recover = p_is_keyword_tok(k) && p_binding_suffix(site, p_peek_kind_at(p, 1))
-      p_err(
-        p,
-        sp,
-        "expected " + what + ", found `" + raw + "`",
-        what,
-        raw,
-        if recover {
-          "`" + raw + "` is a reserved keyword; choose another " + what
-        } else {
-          "provide a valid " + what
-        },
-      )
-      if recover {
+      let msg = "expected " + what + ", found " + p_found(p)
+      if p_is_keyword_tok(k) && p_binding_suffix(site, p_peek_kind_at(p, 1)) {
+        let raw = p_peek_raw(p)
+        p_err(p, p_peek_span(p), msg, what, raw, "`" + raw + "` is a reserved keyword; choose another " + what)
+        if !(site is BindParam) { p_lose(p) }
         if !(site is BindField) {
           p.misnamed_mask = p.misnamed_mask | p_keyword_bit(k)
         }
         p_skip(p)
+      } else {
+        p_expected(p, msg, what, "provide a valid " + what)
       }
       "<error>"
     }
@@ -717,40 +646,13 @@ fn p_misnamed_starts_line(p : Parser) -> Bool {
 }
 
 ///|
-/// A required token failed to match. Only delete an unclaimed ) or ] if
-/// the very next token satisfies the caller. Never delete a block boundary.
-fn p_stray_operand_close(p : Parser) -> Bool {
-  p.pos == p.missing_operand_pos && !(p_peek_kind(p) is TRBrace)
-}
-
-///|
-fn p_recover_required(p : Parser, expected : TokTag) -> Bool {
-  if !p_stray_operand_close(p) {
-    return false
-  }
-  let next = p_peek_kind_at(p, 1)
-  let matches = match expected {
-    TLBrace => next is TLBrace
-    TRBrace => next is TRBrace
-    TRParen => next is TRParen
-    TRBracket => next is TRBracket
-    _ => false
-  }
-  if matches {
-    p_skip(p)
-    p_skip(p)
-  }
-  matches
-}
-
-///|
 fn p_match_kind_lbrace(p : Parser) -> Bool {
   match p_peek_kind(p) {
     TLBrace => {
       p_skip(p)
       true
     }
-    _ => p_recover_required(p, TLBrace)
+    _ => false
   }
 }
 
@@ -761,7 +663,7 @@ fn p_match_kind_rbrace(p : Parser) -> Bool {
       p_skip(p)
       true
     }
-    _ => p_recover_required(p, TRBrace)
+    _ => false
   }
 }
 
@@ -805,7 +707,7 @@ fn p_match_kind_rbracket(p : Parser) -> Bool {
       p_skip(p)
       true
     }
-    _ => p_recover_required(p, TRBracket)
+    _ => false
   }
 }
 
@@ -887,61 +789,99 @@ fn p_match_kind_eq(p : Parser) -> Bool {
 ///|
 fn p_expect_lbrace(p : Parser) -> Unit {
   if !p_match_kind_lbrace(p) {
-    let tok = p_peek(p)
-    p_err(
-      p,
-      tok.span,
-      "expected `{`, found `" + tok.raw + "`",
-      "`{`",
-      tok.raw,
-      "insert `{`",
-    )
+    p_expected(p, "expected `{`, found " + p_found(p), "`{`", "insert `{`")
   }
 }
 
 ///|
 fn p_expect_rbrace(p : Parser) -> Unit {
-  if !p_match_kind_rbrace(p) && !p_list_eof(p, TRBrace) {
-    let tok = p_peek(p)
-    p_err(
-      p,
-      tok.span,
-      "expected `}`, found `" + tok.raw + "`",
-      "`}`",
-      tok.raw,
-      "insert matching `}`",
-    )
+  if !p_match_kind_rbrace(p) {
+    p_expected(p, "expected `}`, found " + p_found(p), "`}`", "insert matching `}`")
   }
 }
 
 ///|
 fn p_expect_lparen(p : Parser) -> Unit {
   if !p_match_kind_lparen(p) {
-    let tok = p_peek(p)
-    p_err(
-      p,
-      tok.span,
-      "expected `(`, found `" + tok.raw + "`",
-      "`(`",
-      tok.raw,
-      "insert `(`",
-    )
+    p_expected(p, "expected `(`, found " + p_found(p), "`(`", "insert `(`")
   }
 }
 
 ///|
 fn p_expect_rparen(p : Parser) -> Unit {
-  if !p_match_kind_rparen(p) && !p_recover_required(p, TRParen) && !p_list_eof(p, TRParen) {
-    let tok = p_peek(p)
-    p_err(
-      p,
-      tok.span,
-      "expected `)`, found `" + tok.raw + "`",
-      "`)`",
-      tok.raw,
-      "insert matching `)`",
-    )
+  if !p_match_kind_rparen(p) {
+    if raw_starts_operand(p_peek_kind(p)) {
+      let _ = p_goes_on(p, TRParen)
+    } else {
+      p_expected(p, "expected `)`, found " + p_found(p), "`)`", "insert matching `)`")
+    }
   }
+}
+
+///|
+/// After an item of a list: whether it goes on, behind a `,`. If not, `close` is
+/// the end of the list, and is consumed. A list that names its opener and where the
+/// item began goes on after a mistake.
+fn p_goes_on(p : Parser, close : TokTag, open~ : Int = -1, at~ : Int = 0) -> Bool {
+  if open >= 0 && p.failed_at >= at { p_resume(p, open, at, true) }
+  if p_match_kind_comma(p) { return true }
+  let end = match close {
+    TRParen => p_match_kind_rparen(p)
+    TRBracket => p_match_kind_rbracket(p)
+    _ => p_match_kind_rbrace(p)
+  }
+  if end || p_list_eof(p, close) { false } else { p_list_stuck(p, close, open, at) }
+}
+
+///|
+/// Neither a `,` nor `close` stands behind an item of a list.
+fn p_list_stuck(p : Parser, close : TokTag, open : Int, at : Int) -> Bool {
+  let want = "`,` or `" + raw_tok_fixed_str(close) + "`"
+  let k = p_peek_kind(p)
+  let item = raw_starts_operand(k) || k is TLParen || k is TLBracket
+  let end_at = p_last_end(p)
+  // A `#|...` goes on to the end of its line.
+  let own = if p_raw_at_idx(p, p.pos - 1).starts_with("#|") { p_new_line(p, p.pos - 1) } else { "" }
+  p_expected(p, "expected " + want + ", found " + p_found(p), want, if item { "insert `,`" } else { "insert matching `" + raw_tok_fixed_str(close) + "`" })
+  if item { p_add_edit(p, text_edit_insert_maybe(end_at, 0, own + ",")) }
+  if open >= 0 {
+    p_resume(p, open, at, true)
+    let _ = p_match_kind_comma(p)
+  }
+  p.failed_at < 0
+}
+
+///|
+/// A name with its type or its value, and no `:` between the two.
+fn p_no_colon(p : Parser, colon : String) -> Unit {
+  let at = p_last_end(p)
+  p_expected(p, "expected `:`, found " + p_found(p), "`:`", "insert `:`")
+  p_add_edit(p, text_edit_insert_maybe(at, 0, colon))
+}
+
+///|
+/// The type of the parameter `name`, behind its `:`, if it has one.
+fn p_param_type(p : Parser, name : Span) -> TypeExpr {
+  if p_match_kind_colon(p) { return p_parse_type_expr(p) }
+  if p_peek_kind(p) is TLParen || p_peek_kind(p) is TIdent && is_upper_start(p_peek_val(p)) { p_no_colon(p, " :") }
+  TyMissing(name)
+}
+
+///|
+/// A line break and the indentation of the line on which token `i` begins.
+fn p_new_line(p : Parser, i : Int) -> String {
+  let head = p.tokens[raw_line_head(p.tokens, i)].pos_nl
+  let from = p_ensure_line_starts(p)[raw_tok_line(head) - 1]
+  "\n" + p.source.slice(from, from + raw_tok_col(head) - 1)
+}
+
+///|
+/// Where the token before the current one ends.
+fn p_last_end(p : Parser) -> Span {
+  let t = p.tokens[p.pos - 1]
+  let lines = p_raw_at_idx(p, p.pos - 1).split("\n")
+  let n = lines.length() - 1
+  span_new(p.file, raw_tok_line(t.pos_nl) + n, lines[n].length() + (if n == 0 { raw_tok_col(t.pos_nl) } else { 1 }))
 }
 
 ///|
@@ -1115,20 +1055,7 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
         let name = p_expect_ident(p, "type parameter")
         params.push(name)
         if p_peek_kind(p) is TColon { p_reject_type_bound(p, name) }
-        if !p_match_kind_comma(p) {
-          if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
-            let tok = p_peek(p)
-            p_err(
-              p,
-              tok.span,
-              "expected `,` or `]` in type parameter list",
-              "`,` or `]`",
-              tok.raw,
-              "close type parameter list with `]`",
-            )
-          }
-          break
-        }
+        if !p_goes_on(p, TRBracket) { break }
       }
     }
   }
@@ -1171,10 +1098,7 @@ fn p_parse_type_expr_open(p : Parser) -> TypeExpr {
       if !p_match_kind_rparen(p) {
         while !p_list_eof(p, TRParen) {
           elems.push(p_parse_type_expr(p))
-          if !p_match_kind_comma(p) {
-            p_expect_rparen(p)
-            break
-          }
+          if !p_goes_on(p, TRParen) { break }
           match p_peek_kind(p) {
             TRParen => {
               p_skip(p)
@@ -1231,20 +1155,7 @@ fn p_parse_type_expr_open(p : Parser) -> TypeExpr {
             }
             _ => {
               args.push(p_parse_type_expr(p))
-              if !p_match_kind_comma(p) {
-                if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
-                  let t2 = p_peek(p)
-                  p_err(
-                    p,
-                    t2.span,
-                    "expected `,` or `]` in type arguments",
-                    "`,` or `]`",
-                    t2.raw,
-                    "close type arguments with `]`",
-                  )
-                }
-                break
-              }
+              if !p_goes_on(p, TRBracket) { break }
             }
           }
         }
@@ -1336,15 +1247,7 @@ fn p_parse_type_expr_open(p : Parser) -> TypeExpr {
       p_parse_type_expr(p)
     }
     _ => {
-      let raw = p_peek_raw(p)
-      p_err(
-        p,
-        tok_span,
-        "expected type, found `" + raw + "`",
-        "type expression",
-        raw,
-        "write a valid type name",
-      )
+      p_expected(p, "expected type, found " + p_found(p), "type expression", "write a valid type name")
       TyMissing(tok_span)
     }
   }
@@ -1488,24 +1391,7 @@ fn p_parse_member_json_attr(p : Parser, has_json : Bool, is_field : Bool) -> Opt
           }
         }
         p_json_attr_err(p, ksp, "unknown `#json` key `" + key + "` on a " + member, "`" + key + "`", hint)
-        // Resynchronize at the next top-level `,` or `)`.
-        let mut depth = 0
-        while !p_is_eof(p) {
-          match p_peek_kind(p) {
-            TLParen | TLBracket | TLBrace => depth = depth + 1
-            TRParen | TRBracket | TRBrace => {
-              if depth == 0 {
-                break
-              }
-              depth = depth - 1
-            }
-            TComma => if depth == 0 {
-              break
-            }
-            _ => ()
-          }
-          p_skip(p)
-        }
+        p_json_sync(p)
       } else if key == "skip" {
         if skip {
           bad = true
@@ -1579,7 +1465,7 @@ fn p_parse_member_json_attr(p : Parser, has_json : Bool, is_field : Bool) -> Opt
           if !p_is_eof(p) {
             bad = true
             p_json_attr_err(p, p_peek_span(p), "expected `,` or `)` in `#json(...)`", "`" + p_peek_raw(p) + "`", "separate keys with `,`")
-            p_skip(p)
+            p_json_sync(p)
           }
         }
       }
@@ -1817,9 +1703,9 @@ fn p_json_cattr_err(p : Parser, sp : Span, msg : String, found : String, fixit :
 }
 
 ///|
-/// Skips the rest of a malformed value up to the next top-level `,` or `)`
-/// of `#json(...)` (an interpolated string or a call counts as one value).
-fn p_json_cattr_sync(p : Parser) -> Unit {
+/// Skips the rest of a malformed key or value up to the next top-level `,` or
+/// `)` of `#json(...)` (an interpolated string or a call counts as one value).
+fn p_json_sync(p : Parser) -> Unit {
   let mut depth = 0
   while !p_is_eof(p) {
     match p_peek_kind(p) {
@@ -1902,23 +1788,7 @@ fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContain
         }
       }
       p_json_cattr_err(p, ksp, "unknown `#json` key `" + key + "` on a type", "`" + key + "`", hint)
-      let mut depth = 0
-      while !p_is_eof(p) {
-        match p_peek_kind(p) {
-          TLParen | TLBracket | TLBrace => depth = depth + 1
-          TRParen | TRBracket | TRBrace => {
-            if depth == 0 {
-              break
-            }
-            depth = depth - 1
-          }
-          TComma => if depth == 0 {
-            break
-          }
-          _ => ()
-        }
-        p_skip(p)
-      }
+      p_json_sync(p)
     } else if key == "omit_default" {
       if omit {
         bad = true
@@ -1985,7 +1855,7 @@ fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContain
             "`" + p_peek_raw(p) + "`",
             "write `" + key + " = \"...\"` (no interpolation)",
           )
-          p_json_cattr_sync(p)
+          p_json_sync(p)
         }
       }
       if key == "rename_all" {
@@ -2003,7 +1873,7 @@ fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContain
         if !p_is_eof(p) {
           bad = true
           p_json_cattr_err(p, p_peek_span(p), "expected `,` or `)` in `#json(...)`", "`" + p_peek_raw(p) + "`", "separate keys with `,`")
-          p_skip(p)
+          p_json_sync(p)
         }
       }
     }
@@ -2184,15 +2054,18 @@ fn p_parse_struct_decl(
     p.derive_count = p.derive_count + 1
   }
   let has_json = attrs.derive_json || attrs.derive_tree
+  // A missing `#derive(Json)` is said once, at the first `#json(...)`.
+  let mut json_ok = has_json
   p_skip(p) // consume 'struct'
   let name = p_expect_ident(p, "struct name")
   let tparams = p_parse_type_params(p)
   p_expect_lbrace(p)
   let fields : Array[FieldDecl] = []
   let mut end_span = start_span
+  let open = p.pos - 1
+  let mut at = p.pos
   while true {
-    let before_pos = p.pos
-    p_skip_semis(p)
+    at = p_next_item(p, open, at)
     if p_list_eof(p, TRBrace) {
       break
     }
@@ -2202,7 +2075,8 @@ fn p_parse_struct_decl(
         break
       }
       _ => {
-        let fjson = p_parse_member_json_attr(p, has_json, true)
+        let fjson = p_parse_member_json_attr(p, json_ok, true)
+        json_ok = json_ok || fjson is Some(_)
         let fspan = p_peek_span(p)
         // `pub` on a field is accepted for MoonBit compatibility: the fields of a
         // `pub struct` are always visible to importers unless marked `priv`.
@@ -2239,14 +2113,7 @@ fn p_parse_struct_decl(
           p_parse_type_expr(p)
         } else {
           let t = p_peek(p)
-          p_err(
-            p,
-            t.span,
-            "expected `:` and field type for `" + fname + "`",
-            "`: Type`",
-            t.raw,
-            "add `: Type` to field `" + fname + "`",
-          )
+          p_expected(p, "expected `:` and field type for `" + fname + "`", "`: Type`", "add `: Type` to field `" + fname + "`")
           TyMissing(t.span)
         }
         fields.push(FieldDecl::{
@@ -2260,9 +2127,6 @@ fn p_parse_struct_decl(
         let _ = p_match_kind_comma(p)
         p_skip_semis(p)
       }
-    }
-    if p.pos == before_pos {
-      p_skip(p)
     }
   }
   let mut cjson = if has_json { attrs.json } else { None }
@@ -2333,15 +2197,17 @@ fn p_parse_enum_decl(
       "remove `FromTree`: read the value into a `String` field and turn it into the enum where it is used",
     )
   }
+  let mut json_ok = attrs.derive_json
   p_skip(p) // consume 'enum'
   let name = p_expect_ident(p, "enum name")
   let tparams = p_parse_type_params(p)
   p_expect_lbrace(p)
   let variants : Array[VariantDecl] = []
   let mut end_span = start_span
+  let open = p.pos - 1
+  let mut at = p.pos
   while true {
-    let before_pos = p.pos
-    p_skip_semis(p)
+    at = p_next_item(p, open, at)
     if p_list_eof(p, TRBrace) {
       break
     }
@@ -2351,13 +2217,13 @@ fn p_parse_enum_decl(
         break
       }
       _ => {
-        let vjson = p_parse_member_json_attr(p, attrs.derive_json, false)
+        let vjson = p_parse_member_json_attr(p, json_ok, false)
+        json_ok = json_ok || vjson is Some(_)
         let vspan = p_peek_span(p)
         let vname = p_expect_ident(p, "variant name")
         let vfields : Array[TypeExpr] = []
         if p_match_kind_lparen(p) {
           while !p_list_eof(p, TRParen) {
-            let inner_before = p.pos
             match p_peek_kind(p) {
               TRParen => {
                 p_skip(p)
@@ -2365,14 +2231,8 @@ fn p_parse_enum_decl(
               }
               _ => {
                 vfields.push(p_parse_type_expr(p))
-                if !p_match_kind_comma(p) {
-                  p_expect_rparen(p)
-                  break
-                }
+                if !p_goes_on(p, TRParen) { break }
               }
-            }
-            if p.pos == inner_before {
-              p_skip(p)
             }
           }
         }
@@ -2385,9 +2245,6 @@ fn p_parse_enum_decl(
         let _ = p_match_kind_comma(p)
         p_skip_semis(p)
       }
-    }
-    if p.pos == before_pos {
-      p_skip(p)
     }
   }
   let mut cjson = if attrs.derive_json { attrs.json } else { None }
@@ -2513,8 +2370,9 @@ fn p_reject_move_mix(p : Parser, is_move : Bool, first : String) -> Unit {
 fn p_parse_params(p : Parser) -> Array[Param] {
   let params : Array[Param] = []
   p_expect_lparen(p)
+  let open = p.pos - 1
   while !p_list_eof(p, TRParen) {
-    let before_pos = p.pos
+    let at = p.pos
     match p_peek_kind(p) {
       TRParen => {
         p_skip(p)
@@ -2616,11 +2474,7 @@ fn p_parse_params(p : Parser) -> Array[Param] {
           }
           _ => 0
         }
-        let pty = if p_match_kind_colon(p) {
-          p_parse_type_expr(p)
-        } else {
-          TyMissing(pspan)
-        }
+        let pty = p_param_type(p, pspan)
         let default_expr : Option[Expr] = match p_peek_kind(p) {
           TEq => {
             p_skip(p)
@@ -2670,14 +2524,8 @@ fn p_parse_params(p : Parser) -> Array[Param] {
           default_expr: default_expr,
           span: pspan,
         })
-        if !p_match_kind_comma(p) {
-          p_expect_rparen(p)
-          break
-        }
+        if !p_goes_on(p, TRParen, open~, at~) { break }
       }
-    }
-    if p.pos == before_pos {
-      p_skip(p)
     }
   }
   params
@@ -2806,20 +2654,7 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
             bounds.push(TypeBound::{ param: name, traits: trs })
           }
         }
-        if !p_match_kind_comma(p) {
-          if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
-            let tok = p_peek(p)
-            p_err(
-              p,
-              tok.span,
-              "expected `,` or `]` in type parameter list",
-              "`,` or `]`",
-              tok.raw,
-              "close type parameter list with `]`",
-            )
-          }
-          break
-        }
+        if !p_goes_on(p, TRBracket) { break }
       }
     }
   }
@@ -2896,8 +2731,9 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
   let params : Array[Param] = []
   let mut vararg_from = -1
   p_expect_lparen(p)
+  let open = p.pos - 1
   while !p_list_eof(p, TRParen) {
-    let before_pos = p.pos
+    let at = p.pos
     match p_peek_kind(p) {
       TRParen => {
         p_skip(p)
@@ -2927,10 +2763,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
         } else {
           vararg_from = params.length()
         }
-        if !p_match_kind_comma(p) {
-          p_expect_rparen(p)
-          break
-        }
+        if !p_goes_on(p, TRParen) { break }
       }
       _ => {
         let pspan = p_peek_span(p)
@@ -2978,11 +2811,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
           _ => ()
         }
         let pname = p_expect_ident_at(p, "parameter name", BindParam)
-        let pty = if p_match_kind_colon(p) {
-          p_parse_type_expr(p)
-        } else {
-          TyMissing(pspan)
-        }
+        let pty = p_param_type(p, pspan)
         params.push(Param::{
           name: pname,
           is_mut: false,
@@ -2993,14 +2822,8 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
           default_expr: None,
           span: pspan,
         })
-        if !p_match_kind_comma(p) {
-          p_expect_rparen(p)
-          break
-        }
+        if !p_goes_on(p, TRParen, open~, at~) { break }
       }
-    }
-    if p.pos == before_pos {
-      p_skip(p)
     }
   }
   ParsedExternParams::{ params: params, vararg_from: vararg_from }
@@ -3028,15 +2851,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
       s
     }
     _ => {
-      let abi_tok = p_peek(p)
-      p_err(
-        p,
-        abi_tok.span,
-        "expected ABI string `\"C\"` after `extern`, found `" + abi_tok.raw + "`",
-        "`\"C\"`",
-        abi_tok.raw,
-        "write `extern \"C\" fn ...`",
-      )
+      p_expected(p, "expected ABI string `\"C\"` after `extern`, found " + p_found(p), "`\"C\"`", "write `extern \"C\" fn ...`")
       "C"
     }
   }
@@ -3045,15 +2860,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
       p_skip(p)
     }
     _ => {
-      let t = p_peek(p)
-      p_err(
-        p,
-        t.span,
-        "expected `fn` after `extern \"C\"`, found `" + t.raw + "`",
-        "`fn`",
-        t.raw,
-        "write `extern \"C\" fn <name>(...) -> <Ret>`",
-      )
+      p_expected(p, "expected `fn` after `extern \"C\"`, found " + p_found(p), "`fn`", "write `extern \"C\" fn <name>(...) -> <Ret>`")
     }
   }
   let name = p_expect_ident(p, "extern function name")
@@ -3096,15 +2903,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
         }
       }
       _ => {
-        let sym_tok = p_peek(p)
-        p_err(
-          p,
-          sym_tok.span,
-          "expected C symbol name string after `=`, found `" + sym_tok.raw + "`",
-          "string literal",
-          sym_tok.raw,
-          "write `= \"c_symbol\"`",
-        )
+        p_expected(p, "expected C symbol name string after `=`, found " + p_found(p), "string literal", "write `= \"c_symbol\"`")
       }
     }
   }
@@ -3182,9 +2981,10 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
   let name = p_expect_ident(p, "trait name")
   p_expect_lbrace(p)
   let methods : Array[TraitMethodDecl] = []
+  let open = p.pos - 1
+  let mut at = p.pos
   while true {
-    let before_pos = p.pos
-    p_skip_semis(p)
+    at = p_next_item(p, open, at)
     if p_list_eof(p, TRBrace) {
       break
     }
@@ -3220,9 +3020,6 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
         p_skip_semis(p)
       }
     }
-    if p.pos == before_pos {
-      p_skip(p)
-    }
   }
   DTrait(TraitDecl::{
     is_pub: is_pub,
@@ -3245,24 +3042,17 @@ fn p_parse_impl_decl(
     let mem = p_expect_ident(p, "trait name after `::`")
     trait_name = trait_name + "::" + mem
   }
-  match p_peek_kind(p) {
-    TKwFor => {
-      p_skip(p)
-    }
-    _ => {
-      let t = p_peek(p)
-      p_err(
-        p,
-        t.span,
-        "expected `for` in `impl` declaration, found `" + t.raw + "`",
-        "`for`",
-        t.raw,
-        "write `impl " + trait_name + " for <Type> { ... }`",
-      )
-    }
+  let no_target = p_peek_kind(p) is TLBrace
+  if p_peek_kind(p) is TKwFor {
+    p_skip(p)
+  } else {
+    let msg = "expected `for` in `impl` declaration, found " + p_found(p)
+    let fixit = "write `impl " + trait_name + " for <Type> { ... }`"
+    // The methods are read all the same.
+    if no_target { p_err(p, p_peek_span(p), msg, "`for`", "{", fixit) } else { p_expected(p, msg, "`for`", fixit) }
   }
   let target_sp = p_peek_span(p)
-  let mut target_type = p_expect_ident(p, "target type name")
+  let mut target_type = if no_target { p_lose(p); "<error>" } else { p_expect_ident(p, "target type name") }
   if p_match_kind_coloncolon(p) {
     p.member_spans.push((start_span, target_sp))
     let mem = p_expect_ident(p, "type name after `::`")
@@ -3278,29 +3068,17 @@ fn p_parse_impl_decl(
         }
         _ => {
           target_type_args.push(p_parse_type_expr(p))
-          if !p_match_kind_comma(p) {
-            if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
-              let t2 = p_peek(p)
-              p_err(
-                p,
-                t2.span,
-                "expected `,` or `]` in `impl` target type arguments",
-                "`,` or `]`",
-                t2.raw,
-                "close target type arguments with `]`",
-              )
-            }
-            break
-          }
+          if !p_goes_on(p, TRBracket) { break }
         }
       }
     }
   }
   p_expect_lbrace(p)
   let methods : Array[FnDecl] = []
+  let open = p.pos - 1
+  let mut at = p.pos
   while true {
-    let before_pos = p.pos
-    p_skip_semis(p)
+    at = p_next_item(p, open, at)
     if p_list_eof(p, TRBrace) {
       break
     }
@@ -3363,15 +3141,7 @@ fn p_parse_impl_decl(
             p_skip(p)
           }
           _ => {
-            let t = p_peek(p)
-            p_err(
-              p,
-              t.span,
-              "expected `fn` in `impl` block, found `" + t.raw + "`",
-              "`fn`",
-              t.raw,
-              "start each `impl` method with `fn`",
-            )
+            p_expected(p, "expected `fn` in `impl` block, found " + p_found(p), "`fn`", "start each `impl` method with `fn`")
           }
         }
         p.misnamed_mask = 0
@@ -3403,9 +3173,6 @@ fn p_parse_impl_decl(
         p_skip_semis(p)
       }
     }
-    if p.pos == before_pos {
-      p_skip(p)
-    }
   }
   DImpl(ImplDecl::{
     is_pub: is_pub,
@@ -3429,16 +3196,9 @@ fn p_parse_const_decl(p : Parser, is_pub : Bool, is_thread_local : Bool, start_s
     TyMissing(start_span)
   }
   if !p_match_kind_eq(p) {
-    let tok = p_peek(p)
-    p_err(
-      p,
-      tok.span,
-      "expected `=` in constant declaration `" + name + "`",
-      "`=`",
-      tok.raw,
-      "add `= <expr>`",
-    )
+    p_expected(p, "expected `=` in constant declaration `" + name + "`", "`=`", "add `= <expr>`")
   }
+  p.inner = true
   let val_expr = p_parse_expr(p)
   DConst(ConstDecl::{
     is_pub: is_pub,
@@ -3466,7 +3226,7 @@ fn p_parse_block_stmts(p : Parser) -> Array[Stmt] {
 /// has no body left. Reports that instead of the missing `{` and of the
 /// diagnostics from index `from` on: match arms misread as statements.
 fn p_unsafe_took_body(p : Parser, from : Int) -> Bool {
-  if p.pos < 3 || !(p.tokens[p.pos - 1].tag is TRBrace) {
+  if p.failed_at >= 0 || p.pos < 3 || !(p.tokens[p.pos - 1].tag is TRBrace) {
     return false
   }
   let mut i = p.pos - 2
@@ -3503,8 +3263,20 @@ fn p_parse_block_stmts_open(p : Parser) -> Array[Stmt] {
   }
   let outer_misnamed = p.misnamed_mask
   let stmts : Array[Stmt] = []
+  p_parse_stmts_to_rbrace(p, stmts)
+  p.misnamed_mask = p.misnamed_mask & outer_misnamed
+  stmts
+}
+
+///|
+/// The statements up to the `}` of the block whose `{` was just read.
+fn p_parse_stmts_to_rbrace(p : Parser, stmts : Array[Stmt]) -> Unit {
+  let open = p.pos - 1
+  let mut at = p.pos
+  let inner = p.inner
+  p.inner = true
   while true {
-    p_skip_semis(p)
+    at = p_next_item(p, open, at)
     if p_list_eof(p, TRBrace) {
       break
     }
@@ -3513,19 +3285,10 @@ fn p_parse_block_stmts_open(p : Parser) -> Array[Stmt] {
         p_skip(p)
         break
       }
-      _ => {
-        let prev_pos = p.pos
-        let st = p_parse_stmt(p)
-        stmts.push(st)
-        p_skip_semis(p)
-        if p.pos == prev_pos {
-          p_skip(p)
-        }
-      }
+      _ => stmts.push(p_parse_stmt(p))
     }
   }
-  p.misnamed_mask = p.misnamed_mask & outer_misnamed
-  stmts
+  p.inner = inner
 }
 
 ///|
@@ -3563,10 +3326,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
               }
               _ => names.push(p_expect_ident_at(p, "tuple binding name", BindTuple))
             }
-            if !p_match_kind_comma(p) {
-              p_expect_rparen(p)
-              break
-            }
+            if !p_goes_on(p, TRParen) { break }
           }
           let vty = if p_match_kind_colon(p) {
             p_parse_type_expr(p)
@@ -3574,16 +3334,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
             TyMissing(tok_span)
           }
           if !p_match_kind_eq(p) {
-            let t2 = p_peek(p)
-            p_err(
-              p,
-              t2.span,
-              "expected `=` in tuple `let` destructuring",
-              "`=`",
-              t2.raw,
-              "initialize tuple bindings with `= <expr>`",
-            )
-            p_sync_stmt(p)
+            p_expected(p, "expected `=` in tuple `let` destructuring", "`=`", "initialize tuple bindings with `= <expr>`")
             return SLetTuple(names, vty, EUnit(tok_span), tok_span)
           }
           let init = p_parse_expr(p)
@@ -3607,16 +3358,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         TyMissing(tok_span)
       }
       if !p_match_kind_eq(p) {
-        let t2 = p_peek(p)
-        p_err(
-          p,
-          t2.span,
-          "expected `=` in `let` binding `" + name + "`",
-          "`=`",
-          t2.raw,
-          "initialize `" + name + "` with `= <expr>`",
-        )
-        p_sync_stmt(p)
+        p_expected(p, "expected `=` in `let` binding `" + name + "`", "`=`", "initialize `" + name + "` with `= <expr>`")
         return SLet(name, is_mut, vty, EUnit(tok_span), tok_span)
       }
       let init = p_parse_expr(p)
@@ -3631,15 +3373,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           p_skip(p)
         }
         _ => {
-          let t2 = p_peek(p)
-          p_err(
-            p,
-            t2.span,
-            "expected `else` after `guard` condition",
-            "`else`",
-            t2.raw,
-            "write `guard <cond> else { ... }`",
-          )
+          p_expected(p, "expected `else` after `guard` condition", "`else`", "write `guard <cond> else { ... }`")
         }
       }
       let else_body = p_parse_block_stmts(p)
@@ -3748,6 +3482,14 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           }
         } else {
           let init_stmt = p_parse_for_init_stmt(p)
+          if init_stmt is SExpr(EIdent(_, _), _) && !(p_peek_kind(p) is TSemi) {
+            p_expected(
+              p,
+              "expected `in` after the loop variable, found " + p_found(p),
+              "`in`",
+              "write `for x in xs { ... }` or `for i = 0; i < n; i += 1 { ... }`",
+            )
+          }
           p_skip_semis(p)
           let cond = p_parse_expr(p)
           p_skip_semis(p)
@@ -3850,7 +3592,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
                 TyMissing(tok_span)
               }
               if !p_match_kind_eq(p) {
-                p_sync_stmt(p)
+                p_give_up(p)
                 return SLet(name, false, vty, EUnit(tok_span), tok_span)
               }
               let init = p_parse_expr(p)
@@ -3879,7 +3621,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
                   "machine",
                 ),
               )
-              p_sync_stmt(p)
+              p_give_up(p)
               return SExpr(EUnit(tok_span), tok_span)
             }
           }
@@ -4012,6 +3754,22 @@ fn p_parse_for_clause_stmt(p : Parser, brace_head~ : Bool = false) -> Stmt {
 }
 
 ///|
+/// Whether an operand begins with this token, which is no delimiter.
+fn raw_starts_operand(t : TokTag) -> Bool {
+  match t {
+    TIdent | TIntLit | TInt64Lit | TUIntLit | TUInt64Lit | TDoubleLit | TFloatLit | TStringLit | TInterpStart | TCharLit
+    | TByteLit | TBoolTrue | TBoolFalse | TKwFn | TKwMut | TKwMove | TKwMatch | TKwIf => true
+    _ => false
+  }
+}
+
+///|
+/// Whether a tag begins at token `i`: `<Tag`, `<>` or `</`.
+fn raw_starts_jsx(toks : Array[RawTok], i : Int) -> Bool {
+  toks[i].tag is TLt && (toks[i + 1].tag is TIdent || toks[i + 1].tag is TGt || toks[i + 1].tag is TSlash)
+}
+
+///|
 fn bin_prec(kind : TokTag) -> Int {
   match kind {
     TPipeGt => 1
@@ -4130,11 +3888,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
     if take_bin && p_peek_nl(p) {
       match kind {
         TMinus => take_bin = false
-        TLt =>
-          match p_peek_kind_at(p, 1) {
-            TIdent | TGt | TSlash => take_bin = false
-            _ => ()
-          }
+        TLt => take_bin = !raw_starts_jsx(p.tokens, p.pos)
         _ => ()
       }
     }
@@ -4143,7 +3897,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
         TPipeGt => true
         _ => false
       }
-      let op_raw = p_peek_raw(p)
+      let op_raw = p_raw_at_idx(p, p.pos)
       let op_span = p_advance_span(p)
       if p.edit_ranges is Some(trace) { trace.bin_starts.push(start) }
       f_is_paren.push(false)
@@ -4189,10 +3943,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
             }
             _ => {
               elems.push(p_parse_expr(p))
-              if !p_match_kind_comma(p) {
-                p_expect_rparen(p)
-                break
-              }
+              if !p_goes_on(p, TRParen) { break }
             }
           }
         }
@@ -4369,7 +4120,9 @@ fn p_is_tag_handler(p : Parser, name : String) -> Bool {
 fn p_parse_arg_list(p : Parser) -> Array[Expr] {
   let args : Array[Expr] = []
   p_expect_lparen(p)
+  let open = p.pos - 1
   while !p_list_eof(p, TRParen) {
+    let at = p.pos
     let cur_kind = p_peek_kind(p)
     match cur_kind {
       TRParen => {
@@ -4454,10 +4207,7 @@ fn p_parse_arg_list(p : Parser) -> Array[Expr] {
             _ => args.push(p_parse_expr(p))
           }
         }
-        if !p_match_kind_comma(p) {
-          p_expect_rparen(p)
-          break
-        }
+        if !p_goes_on(p, TRParen, open~, at~) { break }
       }
     }
   }
@@ -4534,14 +4284,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr, start : Int) -> Expr {
         let sp = p_advance_span(p)
         let idx = p_parse_expr(p)
         if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
-          p_err(
-            p,
-            p_peek_span(p),
-            "expected `]` after index expression",
-            "`]`",
-            p_peek_raw(p),
-            "close index with `]`",
-          )
+          p_expected(p, "expected `]` after index expression", "`]`", "close index with `]`")
         }
         expr = EIndex(expr, idx, sp)
       }
@@ -4596,6 +4339,7 @@ fn p_parse_bare_struct_lit(p : Parser, name : String, word : String, sp : Span) 
 ///|
 fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
   p_expect_lbrace(p)
+  let open = p.pos - 1
   let mut spread : Option[Expr] = None
   match p_peek_kind(p) {
     TDotDot => {
@@ -4608,7 +4352,7 @@ fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
   }
   let fields : Array[FieldInit] = []
   while !p_list_eof(p, TRBrace) {
-    let before_pos = p.pos
+    let at = p.pos
     match p_peek_kind(p) {
       TRBrace => {
         p_skip(p)
@@ -4621,17 +4365,13 @@ fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
           p_parse_expr(p)
         } else {
           if p.edit_ranges is Some(trace) { p_record_short_range(p, trace, p.pos - 1, fspan, ": ") }
+          let k = p_peek_kind(p)
+          if k is TLBracket || raw_starts_operand(k) && !(k is TIdent) { p_no_colon(p, ":") }
           EIdent(fname, fspan)
         }
         fields.push(FieldInit::{ name: fname, value: fval, span: fspan })
-        if !p_match_kind_comma(p) {
-          p_expect_rbrace(p)
-          break
-        }
+        if !p_goes_on(p, TRBrace, open~, at~) { break }
       }
-    }
-    if p.pos == before_pos {
-      p_skip(p)
     }
   }
   StructLitParsed::{ spread: spread, fields: fields }
@@ -4662,8 +4402,21 @@ fn p_parse_cond_expr(p : Parser) -> Expr {
 }
 
 ///|
+/// Whether the `{` here opens the body already, as in `if { ... }`: behind a
+/// block that is the head, that expression goes on or the body follows.
+fn p_no_head(p : Parser) -> Bool {
+  if p.pairs.length() == 0 { p.pairs = delim_pairs(p.tokens) }
+  let end = p.pairs[p.pos]
+  if end < p.pos { return false }
+  let next = p.tokens[end + 1].tag
+  raw_starts_operand(next) || p_is_keyword_tok(next) && !(next is TKwIs || next is TKwAs) || next is TEof || !(delim_opener(next) is TEof) ||
+    raw_tok_nl(p.tokens[end + 1].pos_nl) && raw_starts_jsx(p.tokens, end + 1)
+}
+
+///|
 fn p_parse_brace_head_with_let(p : Parser, allow_let : Bool) -> Expr {
   let start = p.pos
+  if p_peek_kind(p) is TLBrace && p_no_head(p) { return p_expected_expr(p) }
   let expr = p_parse_brace_head_inner(p, allow_let)
   if p.edit_ranges is Some(trace) { p_mark_head_ranges(p, trace, start) }
   expr
@@ -4676,13 +4429,10 @@ fn p_parse_brace_head_inner(p : Parser, allow_let : Bool) -> Expr {
       let let_span = p_advance_span(p)
       let pat = p_parse_pattern(p)
       if !p_match_kind_eq(p) {
-        let eq_tok = p_peek(p)
-        p_err(
+        p_expected(
           p,
-          eq_tok.span,
-          "expected `=` after pattern in `let` condition, found `" + eq_tok.raw + "`",
+          "expected `=` after pattern in `let` condition, found " + p_found(p),
           "`=`",
-          eq_tok.raw,
           "insert `=` between pattern and expression",
         )
       }
@@ -4842,15 +4592,7 @@ fn p_parse_pattern_open(p : Parser) -> Pattern {
           PInt("-" + s, tok_span)
         }
         _ => {
-          let t2 = p_peek(p)
-          p_err(
-            p,
-            t2.span,
-            "expected integer literal after `-` in pattern",
-            "integer literal",
-            t2.raw,
-            "write an integer literal",
-          )
+          p_expected(p, "expected integer literal after `-` in pattern", "integer literal", "write an integer literal")
           PWild(tok_span)
         }
       }
@@ -4883,10 +4625,7 @@ fn p_parse_pattern_open(p : Parser) -> Pattern {
           }
           _ => {
             pats.push(p_parse_pattern(p))
-            if !p_match_kind_comma(p) {
-              p_expect_rparen(p)
-              break
-            }
+            if !p_goes_on(p, TRParen) { break }
           }
         }
       }
@@ -4927,17 +4666,11 @@ fn p_parse_pattern_open(p : Parser) -> Pattern {
         }
       }
     }
-    _ => {
-      let raw = p_peek_raw(p)
-      p_err(
-        p,
-        tok_span,
-        "expected pattern, found `" + raw + "`",
-        "pattern",
-        raw,
-        "write a valid pattern or `_`",
-      )
-      p_skip(p)
+    k => {
+      let msg = "expected pattern, found " + p_found(p)
+      let fixit = "write a valid pattern or `_`"
+      // Before a `=>` only the pattern is missing.
+      if k is TFatArrow { p_err(p, tok_span, msg, "pattern", "=>", fixit) } else { p_expected(p, msg, "pattern", fixit) }
       PWild(tok_span)
     }
   }
@@ -4957,10 +4690,7 @@ fn p_parse_pattern_args(p : Parser) -> Array[Pattern] {
       }
       _ => {
         sub.push(p_parse_pattern(p))
-        if !p_match_kind_comma(p) {
-          p_expect_rparen(p)
-          break
-        }
+        if !p_goes_on(p, TRParen) { break }
       }
     }
   }
@@ -4979,8 +4709,10 @@ fn p_parse_match_expr(p : Parser) -> Expr {
     p_expect_lbrace(p)
   }
   let arms : Array[MatchArm] = []
+  let open = p.pos - 1
+  let mut at = p.pos
   while true {
-    p_skip_semis(p)
+    at = p_next_item(p, open, at)
     if p_list_eof(p, TRBrace) {
       break
     }
@@ -5015,20 +4747,16 @@ fn p_parse_match_expr(p : Parser) -> Expr {
           _ => None
         }
         if !p_match_kind_fatarrow(p) {
-          let t2 = p_peek(p)
-          p_err(
+          p_expected(
             p,
-            t2.span,
             "expected `=>` in match arm",
             "`=>`",
-            t2.raw,
             if p_peek_kind(p) is TEq || p_compound_assign_op(p_peek_kind(p)) != "" {
               "wrap multi-statement match arms in `{ ... }`, or add `=> <expr>` after match pattern"
             } else {
               "add `=> <expr>` after match pattern"
             },
           )
-          p_sync_stmt(p)
           continue
         }
         let outer_misnamed = p.misnamed_mask
@@ -5118,121 +4846,139 @@ fn p_jsx_restore_stack(p : Parser, saved : Array[String]) -> Unit {
 }
 
 ///|
-fn p_parse_jsx_children(p : Parser) -> Array[Stmt] {
+/// The children of the JSX element or fragment that begins at token `begin`,
+/// up to its closing tag.
+fn p_parse_jsx_children(p : Parser, begin : Int) -> Array[Stmt] {
+  p.jsx_open.push(begin)
+  let mut col = -1
+  let mut out = -1
   let outer_misnamed = p.misnamed_mask
   let stmts : Array[Stmt] = []
-  while !p_is_eof(p) {
+  let open = p.pos - 1
+  let mut at = p.pos
+  while true {
+    at = p_next_item(p, open, at)
+    if p.jsx_out == -2 { out = -2 }
+    if p_is_eof(p) {
+      break
+    }
+    if out == -1 && p_peek_nl(p) {
+      if col < 0 { col = p_jsx_col(p) }
+      if p_peek_span(p).col <= col { out = at }
+    }
     match p_peek_kind(p) {
       TLt =>
         match p_peek_kind_at(p, 1) {
           TSlash => break
           _ => {
             let cspan = p_peek_span(p)
-            let prev_pos = p.pos
             let e = p_parse_primary_expr(p)
             if p.edit_ranges is Some(trace) && trace.ranges.get(stub_loc_key(cspan.line, cspan.col)) is Some(r) { r.braces = true }
             stmts.push(SExpr(e, cspan))
-            if p.pos == prev_pos {
-              p_skip(p)
-            }
           }
         }
       TKwIf | TKwFor | TKwWhile | TKwMatch | TKwLet => {
-        let prev_pos = p.pos
         // A bare name is no child: here the keyword is itself, from now on.
         p.misnamed_mask = p.misnamed_mask & (p_keyword_bit(p_peek_kind(p)) ^ -1)
-        let st = p_parse_stmt(p)
-        stmts.push(st)
-        p_skip_semis(p)
-        if p.pos == prev_pos {
-          p_skip(p)
-        }
+        stmts.push(p_parse_stmt(p))
       }
       TLBrace => {
         p_skip(p)
-        while true {
-          p_skip_semis(p)
-          if p_list_eof(p, TRBrace) {
-            break
-          }
-          match p_peek_kind(p) {
-            TRBrace => {
-              p_skip(p)
-              break
-            }
-            _ => {
-              let prev_pos = p.pos
-              let st = p_parse_stmt(p)
-              stmts.push(st)
-              p_skip_semis(p)
-              if p.pos == prev_pos {
-                p_skip(p)
-              }
-            }
-          }
-        }
+        p_parse_stmts_to_rbrace(p, stmts)
       }
-      TSemi => {
-        p_skip(p)
-      }
-      _ => {
-        let ctok = p_peek(p)
-        p_err(
+      k => {
+        if !(delim_opener(k) is TEof) || out == at { break }
+        p_expected(
           p,
-          ctok.span,
-          "unexpected token `" + ctok.raw + "` inside JSX children",
+          "unexpected token `" + p_peek_raw(p) + "` inside JSX children",
           "JSX element, control flow, `{ ... }`, or closing tag",
-          ctok.raw,
           "wrap expressions in `{ ... }` or close the JSX element",
         )
-        p_skip(p)
       }
     }
   }
   p.misnamed_mask = p.misnamed_mask & outer_misnamed
+  p.jsx_out = out
+  let _ = p.jsx_open.pop()
   stmts
 }
 
 ///|
+/// The element or fragment that begins at token `begin` is not closed by its
+/// `end_tag`: its children, from token `first` on, ended where they stop standing
+/// deeper than it (`out`), or else here. An element without any lacks a `/`.
+fn p_jsx_unclosed(p : Parser, begin : Int, first : Int, out : Int, msg : String, end_tag : String) -> Unit {
+  let at = p.pos
+  if out >= 0 { p.pos = out }
+  let empty = p.pos == first && end_tag != "</>"
+  let last = p_last_end(p)
+  let want = "`" + end_tag + "`"
+  let fixit = if empty { "write `<" + end_tag.slice(2, end_tag.length() - 1) + " ... />`, or close it with " + want } else { "close it with " + want }
+  let closes = p_peek_kind(p) is TLt && p_peek_kind_at(p, 1) is TSlash
+  let found = if closes { "`</" + p_jsx_name(p, p.pos + 2) + ">`" } else { p_found(p) }
+  let msg = msg + raw_tok_line(p.tokens[begin].pos_nl).to_string() + ", found " + found
+  if out < 0 {
+    p_expected(p, msg, want, fixit)
+  } else {
+    p_err(p, p_peek_span(p), msg, want, p_peek_raw(p), fixit)
+    p.pos = at
+  }
+  if empty {
+    p_add_edit(p, text_edit_insert_maybe(p_tok_at_idx(p, first - 1).span, 0, "/"))
+  } else {
+    let own = if last.line > raw_tok_line(p.tokens[begin].pos_nl) { p_new_line(p, begin) } else { "" }
+    p_add_edit(p, text_edit_insert_maybe(last, 0, own + end_tag))
+  }
+}
+
+///|
+/// The name in a JSX tag, from its token `i` on; "" in `<>` and `</>`.
+fn p_jsx_name(p : Parser, i : Int) -> String {
+  let t = p.tokens[i]
+  if !(t.tag is TIdent) { return "" }
+  if p.tokens[i + 1].tag is TColonColon { t.val_str + "::" + p.tokens[i + 2].val_str } else { t.val_str }
+}
+
+///|
+/// The column of the line on which the innermost open JSX element begins.
+fn p_jsx_col(p : Parser) -> Int {
+  raw_tok_col(p.tokens[raw_line_head(p.tokens, p.jsx_open[p.jsx_open.length() - 1])].pos_nl)
+}
+
+///|
+/// Whether a closing tag that ends the element `name` stands here. One with the
+/// name of an element further out ends that one: this one was not closed.
+fn p_jsx_closes(p : Parser, name : String) -> Bool {
+  if !(p_peek_kind(p) is TLt && p_peek_kind_at(p, 1) is TSlash) { return false }
+  let ends = p_jsx_name(p, p.pos + 2)
+  if ends != name {
+    for i in p.jsx_open {
+      if p_jsx_name(p, i + 1) == ends { return false }
+    }
+  }
+  true
+}
+
+///|
 fn p_parse_jsx_fragment(p : Parser, start_span : Span) -> Expr {
+  let begin = p.pos
   p_skip(p) // consume '<'
   p_skip(p) // consume '>'
-  let child_stmts = p_parse_jsx_children(p)
-  let mut closed_ok = false
-  match p_peek_kind(p) {
-    TLt =>
-      match p_peek_kind_at(p, 1) {
-        TSlash => {
-          p_skip(p)
-          p_skip(p)
-          match p_peek_kind(p) {
-            TGt => {
-              p_skip(p)
-              closed_ok = true
-            }
-            _ => ()
-          }
-        }
-        _ => ()
-      }
-    _ => ()
-  }
-  if !closed_ok {
-    let t = p_peek(p)
-    p_err(
-      p,
-      t.span,
-      "expected `</>` to close JSX fragment",
-      "`</>`",
-      t.raw,
-      "close the fragment with `</>`",
-    )
+  let first = p.pos
+  let child_stmts = p_parse_jsx_children(p, begin)
+  if p_jsx_closes(p, "") && p_peek_kind_at(p, 2) is TGt {
+    p_skip(p)
+    p_skip(p)
+    p_skip(p)
+  } else {
+    p_jsx_unclosed(p, begin, first, p.jsx_out, "expected `</>` to close the JSX fragment on line ", "</>")
   }
   EBlock(child_stmts, start_span)
 }
 
 ///|
 fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
+  let begin = p.pos
   p_skip(p) // consume '<'
   let a_span = p_peek_span(p)
   let a_name = match p_peek_kind(p) {
@@ -5297,7 +5043,10 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
                 match p_peek_kind(p) {
                   TKwFn | TIdent | TIntLit | TInt64Lit | TDoubleLit | TBoolTrue | TBoolFalse | TDot | TLBracket | TLParen =>
                     p_parse_postfix_expr(p)
-                  _ => EUnit(bad.span)
+                  _ => {
+                    p_give_up(p)
+                    EUnit(bad.span)
+                  }
                 }
               }
             }
@@ -5314,14 +5063,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
               }
               _ => {
                 let bad = p_peek(p)
-                p_err(
-                  p,
-                  bad.span,
-                  "expected `{ ... }` after `=>` for JSX attribute `" + aname + "`",
-                  "`{ ... }`",
-                  bad.raw,
-                  "write `" + aname + "=>{ ... }`",
-                )
+                p_expected(p, "expected `{ ... }` after `=>` for JSX attribute `" + aname + "`", "`{ ... }`", "write `" + aname + "=>{ ... }`")
                 EUnit(bad.span)
               }
             }
@@ -5348,13 +5090,10 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
         }
       }
       _ => {
-        let atok = p_peek(p)
-        p_err(
+        p_expected(
           p,
-          atok.span,
           "expected attribute name, `>`, or `/>` in JSX element `<" + tag_name + ">`",
           "attribute name, `>`, or `/>`",
-          atok.raw,
           "close the JSX tag with `>` or `/>`",
         )
         p_skip(p)
@@ -5385,15 +5124,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
           p_skip(p)
         }
         _ => {
-          let t = p_peek(p)
-          p_err(
-            p,
-            t.span,
-            "expected `>` after `/` in self-closing JSX tag `<" + tag_name + " />`",
-            "`>`",
-            t.raw,
-            "close self-closing tag with `/>`",
-          )
+          p_expected(p, "expected `>` after `/` in self-closing JSX tag `<" + tag_name + " />`", "`>`", "close self-closing tag with `/>`")
         }
       }
       ECall(callee, call_args, start_span)
@@ -5401,26 +5132,17 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
     TGt => {
       let gt_span = p_peek_span(p)
       p_skip(p)
+      let first = p.pos
       let pname = "__jsx_p_" + p.jsx_next_id.to_string()
       p.jsx_next_id = p.jsx_next_id + 1
       p.jsx_parent_stack.push(pname)
-      let child_stmts = p_parse_jsx_children(p)
+      let child_stmts = p_parse_jsx_children(p, begin)
+      let out = p.jsx_out
+      p.jsx_out = -1
       let _ = p.jsx_parent_stack.pop()
-
-      let mut closed_header = false
-      match p_peek_kind(p) {
-        TLt =>
-          match p_peek_kind_at(p, 1) {
-            TSlash => {
-              p_skip(p)
-              p_skip(p)
-              closed_header = true
-            }
-            _ => ()
-          }
-        _ => ()
-      }
-      if closed_header {
+      if p_jsx_closes(p, tag_name) {
+        p_skip(p)
+        p_skip(p)
         let close_sp = p_peek_span(p)
         let ca = p_expect_ident(p, "closing JSX tag name")
         let close_name = if p_match_kind_coloncolon(p) {
@@ -5445,27 +5167,26 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
             p_skip(p)
           }
           _ => {
-            let t = p_peek(p)
-            p_err(
-              p,
-              t.span,
-              "expected `>` to finish closing tag `</" + tag_name + ">`",
-              "`>`",
-              t.raw,
-              "add `>` after `</" + tag_name + "`",
-            )
+            p_expected(p, "expected `>` to finish closing tag `</" + tag_name + ">`", "`>`", "add `>` after `</" + tag_name + "`")
           }
         }
       } else {
-        let t = p_peek(p)
-        p_err(
-          p,
-          t.span,
-          "expected closing tag `</" + tag_name + ">`",
-          "`</" + tag_name + ">`",
-          t.raw,
-          "close `<" + tag_name + ">` with `</" + tag_name + ">`",
-        )
+        let end_tag = "`</" + tag_name + ">`"
+        let msg = "expected closing tag " + end_tag + " for the `<" + tag_name + ">` on line "
+        let n = p.jsx_open.length()
+        let outer = if n > 0 { p.jsx_open[n - 1] } else { -1 }
+        let line = if n > 0 { raw_tok_line(p.tokens[outer].pos_nl) } else { 0 }
+        if out == -2 {
+          // Reported there.
+        } else if n > 0 && named_args.length() == 0 && explicit_parent is None && p_jsx_name(p, outer + 1) == tag_name &&
+          (if raw_tok_nl(p.tokens[begin].pos_nl) { start_span.col <= p_jsx_col(p) } else { line == start_span.line }) {
+          // `<Tag>` in the place of the `</Tag>` that closes the element around it.
+          p_err(p, start_span, msg + line.to_string() + ", found `<" + tag_name + ">`", end_tag, "<" + tag_name + ">", "write " + end_tag)
+          p_add_edit(p, text_edit_insert_maybe(start_span, 1, "/"))
+          p.jsx_out = -2
+        } else {
+          p_jsx_unclosed(p, begin, first, out, msg, "</" + tag_name + ">")
+        }
       }
 
       if child_stmts.length() > 0 {
@@ -5491,15 +5212,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
       ECall(callee, call_args, start_span)
     }
     _ => {
-      let t = p_peek(p)
-      p_err(
-        p,
-        t.span,
-        "unterminated JSX opening tag `<" + tag_name + ">`",
-        "`>` or `/>`",
-        t.raw,
-        "close `<" + tag_name + "` with `>` or `/>`",
-      )
+      p_expected(p, "unterminated JSX opening tag `<" + tag_name + ">`", "`>` or `/>`", "close `<" + tag_name + "` with `>` or `/>`")
       ECall(callee, call_args, start_span)
     }
   }
@@ -5674,12 +5387,6 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
       }
       while !p_is_eof(p) {
         parts.push(p_parse_expr(p))
-        if p_stray_operand_close(p) {
-          match p_peek_kind_at(p, 1) {
-            TInterpMid | TInterpEnd => p_skip(p)
-            _ => ()
-          }
-        }
         match p_peek_kind(p) {
           TInterpMid => {
             let mid = p_peek_val(p)
@@ -5697,14 +5404,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
             break
           }
           _ => {
-            p_err(
-              p,
-              p_peek_span(p),
-              "expected `}` to close string interpolation",
-              "`}`",
-              p_peek_raw(p),
-              "close the interpolation expression with `}`",
-            )
+            p_open_interp(p)
             break
           }
         }
@@ -5812,10 +5512,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
             }
             _ => {
               elems.push(p_parse_expr(p))
-              if !p_match_kind_comma(p) {
-                p_expect_rparen(p)
-                break
-              }
+              if !p_goes_on(p, TRParen) { break }
             }
           }
         }
@@ -5828,7 +5525,9 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
     TLBracket => {
       let sp = p_advance_span(p)
       let elems : Array[Expr] = []
+      let open = p.pos - 1
       while !p_list_eof(p, TRBracket) {
+        let at = p.pos
         match p_peek_kind(p) {
           TRBracket => {
             p_skip(p)
@@ -5836,19 +5535,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
           }
           _ => {
             elems.push(p_parse_expr(p))
-            if !p_match_kind_comma(p) {
-              if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
-                p_err(
-                  p,
-                  p_peek_span(p),
-                  "expected `,` or `]` in array literal",
-                  "`,` or `]`",
-                  p_peek_raw(p),
-                  "close array literal with `]`",
-                )
-              }
-              break
-            }
+            if !p_goes_on(p, TRBracket, open~, at~) { break }
           }
         }
       }
@@ -5887,7 +5574,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
             next_tok.raw,
             "write `.Variant` or `.Variant(args...)`",
           )
-          p_skip(p)
+          p_give_up(p)
           EUnit(sp)
         }
       }
@@ -5913,21 +5600,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
           } else {
             EUnit(sp)
           }
-        _ => {
-          let raw = p_peek_raw(p)
-          p_err(
-            p,
-            sp,
-            "expected expression, found `" + raw + "`",
-            "expression",
-            raw,
-            "provide a valid expression",
-          )
-          if !p_is_eof(p) {
-            p_skip(p)
-          }
-          EUnit(sp)
-        }
+        _ => p_expected_expr(p)
       }
     }
     TIdent => {
@@ -6078,25 +5751,15 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         }
       }
     }
-    _ => {
-      let sp = p_peek_span(p)
-      let raw = p_peek_raw(p)
-      p_err(
-        p,
-        sp,
-        "expected expression, found `" + raw + "`",
-        "expression",
-        raw,
-        "provide a valid expression",
-      )
-      match p_peek_kind(p) {
-        TEof => ()
-        TRBrace | TRParen | TRBracket => p.missing_operand_pos = p.pos
-        _ => p_skip(p)
-      }
-      EUnit(sp)
-    }
+    _ => p_expected_expr(p)
   }
+}
+
+///|
+fn p_expected_expr(p : Parser) -> Expr {
+  let sp = p_peek_span(p)
+  p_expected(p, "expected expression, found " + p_found(p), "expression", "provide a valid expression")
+  EUnit(sp)
 }
 
 ///|
@@ -6127,15 +5790,7 @@ fn p_parse_import_decl(p : Parser, start_span : Span) -> ImportDecl {
       s
     }
     _ => {
-      let path_tok = p_peek(p)
-      p_err(
-        p,
-        path_tok.span,
-        "expected package path string after `import`, found `" + path_tok.raw + "`",
-        "string literal",
-        path_tok.raw,
-        "write `import \"pkg_name\"`",
-      )
+      p_expected(p, "expected package path string after `import`, found " + p_found(p), "string literal", "write `import \"pkg_name\"`")
       ""
     }
   }
@@ -6179,25 +5834,19 @@ fn p_parse_use_decl(p : Parser, start_span : Span, uses : Array[UseDecl]) -> Uni
       s
     }
     _ => {
-      let tok = p_peek(p)
-      p_err(p, tok.span, "expected package alias after `pub use`, found `" + tok.raw + "`", "package alias", tok.raw, glob_fix)
-      p_sync_top(p)
+      p_expected(p, "expected package alias after `pub use`, found " + p_found(p), "package alias", glob_fix)
       return
     }
   }
   match p_peek_kind(p) {
     TColonColon => p_skip(p)
     _ => {
-      let tok = p_peek(p)
-      p_err(
+      p_expected(
         p,
-        tok.span,
-        "expected `::` after `pub use " + alias_name + "`, found `" + tok.raw + "`",
+        "expected `::` after `pub use " + alias_name + "`, found " + p_found(p),
         "`::`",
-        tok.raw,
         "write `pub use " + alias_name + "::Symbol`",
       )
-      p_sync_top(p)
       return
     }
   }
@@ -6217,14 +5866,11 @@ fn p_parse_use_decl(p : Parser, start_span : Span, uses : Array[UseDecl]) -> Uni
         "`*`",
         glob_fix,
       )
-      p_skip(p)
-      p_sync_top(p)
+      p_give_up(p)
       return
     }
     _ => {
-      let tok = p_peek(p)
-      p_err(p, tok.span, "expected symbol name after `pub use " + alias_name + "::`, found `" + tok.raw + "`", "symbol name", tok.raw, glob_fix)
-      p_sync_top(p)
+      p_expected(p, "expected symbol name after `pub use " + alias_name + "::`, found " + p_found(p), "symbol name", glob_fix)
       return
     }
   }
@@ -6239,7 +5885,7 @@ fn p_parse_use_decl(p : Parser, start_span : Span, uses : Array[UseDecl]) -> Uni
         "`::`",
         "re-export the top-level symbol `" + alias_name + "::" + sym + "` itself; its methods and variants come with it",
       )
-      p_sync_top(p)
+      p_give_up(p)
       return
     }
     _ => ()
@@ -6257,6 +5903,7 @@ fn p_parse_use_decl(p : Parser, start_span : Span, uses : Array[UseDecl]) -> Uni
 ///|
 fn p_parse_test_decl(p : Parser, start_span : Span, is_bench : Bool) -> Decl {
   p_skip(p) // consume contextual 'test' or 'bench'
+  p.inner = true
   let kw = if is_bench { "bench" } else { "test" }
   let tname = match p_peek_kind(p) {
     TStringLit => {
@@ -6265,13 +5912,10 @@ fn p_parse_test_decl(p : Parser, start_span : Span, is_bench : Bool) -> Decl {
       s
     }
     _ => {
-      let name_tok = p_peek(p)
-      p_err(
+      p_expected(
         p,
-        name_tok.span,
-        "expected " + kw + " name string after `" + kw + "`, found `" + name_tok.raw + "`",
+        "expected " + kw + " name string after `" + kw + "`, found " + p_found(p),
         "string literal",
-        name_tok.raw,
         "write `" + kw + " \"name\" { ... }`",
       )
       "<unnamed>"
@@ -6440,6 +6084,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           _ => false
         }
         let has_bracket = p_match_kind_lbracket(p)
+        let bracket = p.pos - 1
         let attr_name = match p_peek_kind(p) {
           TIdent => {
             let s = p_peek_val(p)
@@ -6717,14 +6362,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "`#thread_local(...)`",
               "remove `(...)` from `#thread_local`",
             )
-            let mut pdepth = 1
-            while !p_is_eof(p) && pdepth > 0 {
-              match p_peek_kind(p) {
-                TLParen => { p_skip(p); pdepth = pdepth + 1 }
-                TRParen => { p_skip(p); pdepth = pdepth - 1 }
-                _ => p_skip(p)
-              }
-            }
+            p_skip_paren_args(p)
           } else if !is_inner && !thread_local {
             thread_local = true
             thread_local_span = hash_sp
@@ -6758,52 +6396,45 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "remove `(...)` from `" + hash_txt + attr_name + "`",
             )
           }
-          let mut pdepth = 1
-          while !p_is_eof(p) && pdepth > 0 {
-            let before = p.pos
-            match p_peek_kind(p) {
-              TLParen => {
-                p_skip(p)
-                pdepth = pdepth + 1
-              }
-              TRParen => {
-                p_skip(p)
-                pdepth = pdepth - 1
-              }
-              TIdent => {
-                let tr = p_peek_val(p)
-                let tr_sp = p_peek_span(p)
-                p_skip(p)
-                if pdepth == 1 && !attr_bad && attr_name == "derive" {
-                  derive_items.push((tr, tr_sp))
-                  if tr == "Eq" {
-                    derive_eq = true
-                    if derive_span.line == 0 {
-                      derive_span = hash_sp
-                    }
-                  } else if tr == "Json" || tr == "Show" || tr == "FromTree" {
-                    if tr == "Json" {
-                      derive_json = true
-                    } else if tr == "FromTree" {
-                      derive_tree = true
-                    } else {
-                      derive_show = true
-                    }
-                    derive_span = hash_sp
-                  }
-                }
+          if attr_bad || attr_name != "derive" {
+            p_skip_paren_args(p)
+          } else {
+            let open = p.pos - 1
+            while !p_match_kind_rparen(p) {
+              let at = p.pos
+              if !(p_peek_kind(p) is TIdent) {
+                p_expected(p, "expected a trait to derive or `)`, found " + p_found(p), "trait name or `)`", "write `#derive(Eq, Show)`")
+                p_resume(p, open, at, true)
+                if p.failed_at >= 0 { break }
+                p.pos = at + 1
                 let _ = p_match_kind_comma(p)
+                continue
               }
-              _ => {
-                p_skip(p)
+              let mut tr = p_peek_val(p)
+              let mut path = tr
+              let sp = p_advance_span(p)
+              while p_match_kind_coloncolon(p) {
+                tr = p_expect_ident(p, "trait name")
+                path = path + "::" + tr
               }
+              derive_items.push((path, sp))
+              if tr == "Eq" {
+                derive_eq = true
+                if derive_span.line == 0 {
+                  derive_span = hash_sp
+                }
+              } else if tr == "Json" || tr == "Show" || tr == "FromTree" {
+                if tr == "Json" {
+                  derive_json = true
+                } else if tr == "FromTree" {
+                  derive_tree = true
+                } else {
+                  derive_show = true
+                }
+                derive_span = hash_sp
+              }
+              let _ = p_match_kind_comma(p)
             }
-            if p.pos == before {
-              p_skip(p)
-            }
-          }
-          if pdepth > 0 && !attr_bad && attr_name == "derive" {
-            let _ = p_list_eof(p, TRParen)
           }
         } else if attr_bad {
           ()
@@ -6849,22 +6480,13 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               },
             )
           }
-          while true {
-            match p_peek_kind(p) {
-              TEof => {
-                if is_known_attr && !attr_bad {
-                  let _ = p_list_eof(p, TRBracket)
-                }
-                break
-              }
-              TRBracket => {
-                p_skip(p)
-                break
-              }
-              _ => {
-                p_skip(p)
-              }
-            }
+          // Rust's may hold more than a name and arguments.
+          while !is_known_attr && !(p_peek_kind(p) is TRBracket) && !p_peek_nl(p) && !p_is_eof(p) { p_skip(p) }
+          if !p_match_kind_rbracket(p) {
+            p_expected(p, "expected `]`, found " + p_found(p), "`]`", "insert matching `]`")
+            // It holds all the same.
+            p_resume(p, bracket, bracket + 1, true)
+            if p.failed_at < 0 { p.pos = p.pairs[bracket] + 1 }
           }
         }
         if derive_items.length() > 0 {
@@ -6954,8 +6576,11 @@ fn p_derive_names() -> Array[String] {
 /// name within edit distance 2 (`Jsn`); `""` when none (or two) fit.
 /// `Clone` / `Copy` mean nothing to add (Pion copies and shares values
 /// itself), and so does `Debug`, written out of habit on nearly every type
-/// with nothing reading it: `"-"`.
-fn p_derive_meant(tr : String) -> String {
+/// with nothing reading it: `"-"`. Of a path (`serde::Serialize`) the last
+/// name counts.
+fn p_derive_meant(path : String) -> String {
+  let names = path.split("::")
+  let tr = names[names.length() - 1].to_string()
   if tr == "PartialEq" {
     "Eq"
   } else if tr == "Display" {
@@ -7209,9 +6834,43 @@ fn parse_source_nest_limit(
   edit_ranges~ : Option[ParseEditRanges] = None,
   skip~ : Option[SkipFile] = None,
 ) -> ParseResult {
-  let lex_res = lex_raw_impl(path, source, false, skip=skip)
+  let lexed = lex_raw_impl(path, source, false, skip=skip)
   if skip is Some(s) { s.next = 0 }
-  let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics, nest_limit, edit_ranges=edit_ranges, skip=skip)
+  let starts : Array[Int] = []
+  let read = parse_tokens(path, source, lexed, nest_limit, starts, edit_ranges, skip)
+  // Text that was accepted before has no mistake, and ranges are asked for only of a file without one.
+  let n = read.diagnostics.length()
+  if n == 0 || skip is Some(_) || edit_ranges is Some(_) || read.diagnostics[n - 1].fixit == PARSE_NEST_FIXIT { return read }
+  parse_mended(path, source, nest_limit, starts, read)
+}
+
+///|
+/// The reports `ds` in the order of the source.
+fn diag_in_order(ds : Array[Diagnostic]) -> Array[Diagnostic] {
+  if ds.length() < 2 { return ds }
+  let keys : Array[Int64] = []
+  for i, d in ds {
+    let col = if d.col > 1048575 { 1048575 } else { d.col }
+    keys.push(d.line.to_int64() << 41 | col.to_int64() << 21 | i.to_int64())
+  }
+  keys.sort()
+  let out : Array[Diagnostic] = []
+  for k in keys { out.push(ds[(k & 2097151L).to_int()]) }
+  out
+}
+
+///|
+/// `starts`: where the lines of `source` begin, or empty and filled when it is needed.
+fn parse_tokens(
+  path : String,
+  source : String,
+  lex_res : RawLexResult,
+  nest_limit : Int,
+  starts : Array[Int],
+  edit_ranges : Option[ParseEditRanges],
+  skip : Option[SkipFile],
+) -> ParseResult {
+  let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics, nest_limit, told=lex_res.told, line_starts=starts, edit_ranges=edit_ranges, skip=skip)
   let imports : Array[ImportDecl] = []
   let uses : Array[UseDecl] = []
   let decls : Array[Decl] = []
@@ -7230,19 +6889,28 @@ fn parse_source_nest_limit(
   let mut last_import_tok = -1
   let mut in_head = true
 
-  while !p_is_eof(p) {
+  let mut at = 0
+  while true {
     p.misnamed_mask = 0
-    p_skip_semis(p)
+    at = p_next_item(p, -1, at)
     if p_is_eof(p) {
       break
     }
+    p.inner = true
     let attrs = p_parse_decl_attrs(p)
+    p.inner = false
+    if p.failed_at >= 0 {
+      p_lose(p)
+      continue
+    }
     if in_head {
       head_tok = attrs.inner_attr_end_tok
       in_head = false
     }
     let derive_eq = attrs.derive_eq
-    if (attrs.derive_eq || attrs.derive_json || attrs.derive_show || attrs.derive_tree) && !attrs.thread_local && !p_peek_is_type_decl(p) {
+    // Whether a declaration of another kind (or nothing) follows: what is no declaration is reported as such.
+    let other = !p_peek_is_type_decl(p) && (p_is_eof(p) || raw_starts_decl(p.tokens, p.pos + (if p_peek_kind(p) is TKwPub { 1 } else { 0 }), true))
+    if (attrs.derive_eq || attrs.derive_json || attrs.derive_show || attrs.derive_tree) && !attrs.thread_local && other {
       // (`#thread_local let` reports every other attribute itself.)
       p_err_code(
         p,
@@ -7254,7 +6922,7 @@ fn parse_source_nest_limit(
         "move `#derive(...)` directly above a `struct` or `enum`",
       )
     }
-    if attrs.json_span.line != 0 && (!(attrs.derive_json || attrs.derive_tree) || !p_peek_is_type_decl(p)) {
+    if attrs.json_span.line != 0 && (!(attrs.derive_json || attrs.derive_tree) || other) {
       p_json_cattr_err(
         p,
         attrs.json_span,
@@ -7344,7 +7012,7 @@ fn parse_source_nest_limit(
           )
         }
         imports.push(p_parse_import_decl(p, start_span))
-        last_import_tok = p.pos - 1
+        if p.failed_at < 0 { last_import_tok = p.pos - 1 }
         continue
       }
       _ => ()
@@ -7379,8 +7047,7 @@ fn parse_source_nest_limit(
           "`use`",
           "write `pub use pkg::Symbol` to re-export, or reference the symbol as `pkg::Symbol` directly",
         )
-        p_skip(p)
-        p_sync_top(p)
+        p_give_up(p)
       }
       continue
     }
@@ -7501,7 +7168,7 @@ fn parse_source_nest_limit(
             _ => ()
           }
           decls.push(tdecl)
-        } else if !is_val && kw == "const" {
+        } else if !is_val && kw == "const" && !(p_peek_kind_at(p, 1) is TKwFn) {
           let tok_span = p_peek_span(p)
           p_err_code(
             p,
@@ -7550,39 +7217,21 @@ fn parse_source_nest_limit(
           )
           decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span, false))
         } else {
-          let tok = p_peek(p)
-          p_err(
+          p_expected(
             p,
-            tok.span,
-            "expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `" +
-            tok.raw +
-            "`",
+            "expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found " + p_found(p),
             "top-level declaration",
-            tok.raw,
             "start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`",
           )
-          p_skip(p)
-          p_sync_top(p)
         }
       }
       _ => {
-        if p.pos == p.missing_operand_pos {
-          p_skip(p)
-          continue
-        }
-        let tok = p_peek(p)
-        p_err(
+        p_expected(
           p,
-          tok.span,
-          "expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `" +
-          tok.raw +
-          "`",
+          "expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found " + p_found(p),
           "top-level declaration",
-          tok.raw,
           "start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`",
         )
-        p_skip(p)
-        p_sync_top(p)
       }
     }
   }
@@ -7591,7 +7240,7 @@ fn parse_source_nest_limit(
   if file_no_io {
     p_apply_file_no_io(decls)
   }
-  let mut diagnostics = p.diagnostics
+  let mut diagnostics = diag_in_order(p.diagnostics)
   if p.nest_overflow_diag >= 0 {
     // The budget ran out: what was parsed is cut short at that point, so the
     // file publishes no declarations and no diagnostic after the one `E_PARSE`.
@@ -7639,6 +7288,7 @@ fn parse_source_nest_limit(
       user_decls: -1,
       import_line: p_import_line(p, if last_import_tok >= 0 { last_import_tok } else { head_tok }, shebang),
       import_eol: lint_detect_eol(source),
+      lost: p.lost > 0 || p.nest_overflow_diag >= 0,
     },
     diagnostics: diagnostics,
   }

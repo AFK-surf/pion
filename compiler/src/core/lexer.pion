@@ -237,6 +237,10 @@ struct RawLexResult {
   starts : Array[Int]
   ends : Array[Int]
   diagnostics : Array[Diagnostic]
+  /// Where those of `diagnostics` stand that may be the cause of whatever the
+  /// parser meets there and further on: not `===`, nor an unknown escape. As in
+  /// `RawTok.pos_nl`; the bit is set if the lexer was out of step from there on.
+  told : Array[Int64]
   stub_locs : Map[Int64, StubLoc]
 }
 
@@ -249,6 +253,12 @@ fn raw_pack_pos(line : Int, col : Int, nl : Bool) -> Int64 {
 ///|
 fn raw_tok_nl(pos_nl : Int64) -> Bool {
   (pos_nl & 4611686018427387904L) != 0L
+}
+
+///|
+/// Line and column in one number that grows with the place in the source.
+fn raw_tok_at(pos_nl : Int64) -> Int64 {
+  pos_nl & 4611686018427387903L
 }
 
 ///|
@@ -1037,6 +1047,49 @@ struct LexCtx {
   mut col_out : Int
   /// The tag `lex_ident_word` found for its word.
   mut ident_tag : TokTag
+  /// The last line on which the lexer lost its way (`lex_lost`).
+  mut lost_line : Int
+  told : Array[Int64]
+}
+
+///|
+/// Reports a place where the lexer is out of step with the source, by a quote
+/// or a `}` that is missing: what it met on that line that fits nowhere, and
+/// whatever it meets there from now on, is no news.
+fn lex_lost(cx : LexCtx, d : Diagnostic) -> Unit {
+  if d.line == cx.lost_line { return }
+  let ds = cx.diags
+  while ds.length() > 0 && ds[ds.length() - 1].line == d.line && ds[ds.length() - 1].expected == "valid token" { let _ = ds.pop() }
+  ds.push(d)
+  cx.told.push(raw_pack_pos(d.line, d.col, true))
+  cx.lost_line = d.line
+}
+
+///|
+/// Reports `text`, which no token begins with. A line with eight reports is
+/// something else than Pion, and says no more; nor does the same text twice.
+fn lex_stray(cx : LexCtx, what : String, text : String, line : Int, col : Int) -> Unit {
+  let ds = cx.diags
+  let from = ds.length() - 8
+  let mut i = ds.length() - 1
+  while i >= 0 && ds[i].line == line && ds[i].found != text { i = i - 1 }
+  if line == cx.lost_line || i < from || i >= 0 && ds[i].line == line { return }
+  ds.push(diag_new(span_new(cx.file, line, col), "E_PARSE", "unexpected " + what, "valid token", text, "remove or replace unexpected " + what))
+  cx.told.push(raw_pack_pos(line, col, false))
+}
+
+///|
+/// Reports that an interpolation is still open at a `found` that ends or goes on
+/// with the string around it, and reads on as if it were closed.
+fn lex_open_interp(cx : LexCtx, found : String, tag : TokTag, line : Int, col : Int, nl : Bool, start : Int) -> Int {
+  let sp = span_new(cx.file, line, col)
+  let d = diag_new(sp, "E_PARSE", "expected `}`, found `" + found + "`", "`}`", found, "close the interpolation `\\{...}` with `}`")
+  d.edits.push(text_edit_insert_maybe(sp, 0, "}"))
+  lex_lost(cx, d)
+  let _ = cx.interp_depths.pop()
+  if tag is TInterpMid { cx.interp_depths.push(0) }
+  lex_push(cx, tag, line, col, nl, "", start, start + found.length())
+  lex_done(cx, start + found.length(), line, col + found.length())
 }
 
 ///|
@@ -1259,6 +1312,8 @@ fn lex_raw_impl(file : String, source : String, record_spans : Bool, skip~ : Opt
     line_out: 0,
     col_out: 0,
     ident_tag: TIdent,
+    lost_line: 0,
+    told: [],
   }
   let mut pos = 0
   let mut line = 1
@@ -1452,6 +1507,7 @@ fn lex_raw_impl(file : String, source : String, record_spans : Bool, skip~ : Opt
     starts: starts,
     ends: ends,
     diagnostics: diags,
+    told: cx.told,
     stub_locs: stub_locs,
   }
 }
@@ -1718,10 +1774,10 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
         col = col + un
       }
     }
-    if closed {
-      lex_push(cx, TByteLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
-    } else {
-      diags.push(
+    lex_push(cx, TByteLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
+    if !closed {
+      lex_lost(
+        cx,
         diag_new(
           span_new(file, start_line, start_col),
           "E_PARSE",
@@ -1797,10 +1853,10 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
         col = col + un
       }
     }
-    if closed {
-      lex_push(cx, TCharLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
-    } else {
-      diags.push(
+    lex_push(cx, TCharLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
+    if !closed {
+      lex_lost(
+        cx,
         diag_new(
           span_new(file, start_line, start_col),
           "E_PARSE",
@@ -1967,10 +2023,13 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
     if hit_interp {
       interp_depths.push(0)
       lex_push(cx, TInterpStart, start_line, start_col, nl, sb.to_string(), start_pos, pos)
-    } else if closed {
-      lex_push(cx, TStringLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
+    } else if !closed && interp_depths.length() > 0 {
+      return lex_open_interp(cx, "\"", TInterpEnd, start_line, start_col, nl, start_pos)
     } else {
-      diags.push(
+      lex_push(cx, TStringLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
+      if closed { return lex_done(cx, pos, line, col) }
+      lex_lost(
+        cx,
         diag_new(
           span_new(file, start_line, start_col),
           "E_PARSE",
@@ -1982,6 +2041,10 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
       )
     }
     return lex_done(cx, pos, line, col)
+  }
+
+  if ch == 92 && pos + 1 < len && source.code_unit_at(pos + 1) == 123 && interp_depths.length() > 0 {
+    return lex_open_interp(cx, "\\{", TInterpMid, start_line, start_col, nl, start_pos)
   }
 
   // Closing `}` of a string interpolation segment resumes scanning the string
@@ -2109,12 +2172,12 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
       }
       if hit_interp {
         lex_push(cx, TInterpMid, start_line, start_col, nl, sb.to_string(), start_pos, pos)
-      } else if closed {
-        let _ = interp_depths.pop()
-        lex_push(cx, TInterpEnd, start_line, start_col, nl, sb.to_string(), start_pos, pos)
       } else {
         let _ = interp_depths.pop()
-        diags.push(
+        lex_push(cx, TInterpEnd, start_line, start_col, nl, sb.to_string(), start_pos, pos)
+        if closed { return lex_done(cx, pos, line, col) }
+        lex_lost(
+          cx,
           diag_new(
             span_new(file, start_line, start_col),
             "E_PARSE",
@@ -2475,19 +2538,13 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
   } else if ch == 94 {
     tok_tag = TCaret
   } else {
-    let one = slice_str(source, start_pos, pos)
-    diags.push(
-      diag_new(
-        span_new(file, start_line, start_col),
-        "E_PARSE",
-        "unexpected character `" + one + "`",
-        "valid token",
-        one,
-        "remove or replace unexpected character `" + one + "`",
-      ),
-    )
+    // Text in another script is one mistake, not one for each letter.
+    let one = pos
+    while pos < len && source.code_unit_at(pos) >= 0x80 { pos = pos + str_scalar_len(source, pos, utf8) }
+    col = col + pos - one
+    val_s = slice_str(source, start_pos, pos)
+    lex_stray(cx, (if pos > one { "characters `" } else { "character `" }) + val_s + "`", val_s, start_line, start_col)
     tok_tag = TInvalid
-    val_s = one
   }
   lex_push(cx, tok_tag, start_line, start_col, nl, val_s, start_pos, pos)
   lex_done(cx, pos, line, col)
