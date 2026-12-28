@@ -1111,10 +1111,9 @@ export function createPionRuntime(options = {}) {
             dv.setUint32(slabCtl + 280, bp, true);
             setHeapPtr(tailB);
             dv.setUint32(slabCtl + 40, tailE, true);
-          } else if (((tailE - tailB) >>> 0) > ((be - bp) >>> 0)) {
+          } else if (bp === be) {
             setHeapPtr(tailB);
             dv.setUint32(slabCtl + 40, tailE, true);
-            donateRange(bp, be);
           } else {
             donateRange(tailB, tailE);
           }

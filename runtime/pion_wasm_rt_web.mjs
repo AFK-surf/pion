@@ -296,7 +296,7 @@ export function createPionRuntime(opts = {}) {
           relinkHuge(bPrev, hNext);
           const tb = (h + asz) >>> 0, te = (h + hSz) >>> 0;
           if (ht <= bp) { su32(slabCtl + 280, bp); setHp(tb); su32(slabCtl + 40, te); }
-          else if (((te - tb) >>> 0) > ((be - bp) >>> 0)) { setHp(tb); su32(slabCtl + 40, te); donateRange(bp, be); }
+          else if (bp === be) { setHp(tb); su32(slabCtl + 40, te); }
           else donateRange(tb, te);
         }
         return commit(h, asz);
