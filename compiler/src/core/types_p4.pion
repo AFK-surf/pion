@@ -482,7 +482,11 @@ fn check_call_expr(
 ) -> Ty {
   match callee {
     EIdent(name, _) => {
-      let has_local_fn = call_is_local(env, name)
+      // Only its type says whether the call runs a local variable or passes over it.
+      let has_local_fn = match call_local(env, name) {
+        Some(is_fn) => is_fn
+        None => return check_value_call(tc, env, callee, args, sp, expected)
+      }
       if !has_local_fn {
         // Invariant: generic bodies and default_exprs are checked under unsubstituted
         // `TParam`s before monomorphization, so a call-site span has identical
@@ -2315,95 +2319,105 @@ fn check_call_expr(
       }
       TError
     }
-    _ => {
-      let callee_exp : Option[Ty] = match callee {
-        EClosure(_, TyMissing(_), _, _) =>
-          match expected {
-            Some(er) => Some(TFn([], er))
-            None => None
-          }
-        _ => None
+    _ => check_value_call(tc, env, callee, args, sp, expected)
+  }
+}
+
+///|
+/// The call of a value: a closure, a field, what another call gives, or a local whose type is not known.
+fn check_value_call(
+  tc : TypeChecker, env : Env, callee : Expr, args : Array[Expr], sp : Span, expected : Option[Ty],
+) -> Ty {
+  let callee_exp : Option[Ty] = match callee {
+    EClosure(_, TyMissing(_), _, _) =>
+      match expected {
+        Some(er) => Some(TFn([], er))
+        None => None
       }
-      let cty = check_expr(tc, env, callee, callee_exp)
-      match cty {
-        TFn(ptys, rty) => {
-          if args.length() != ptys.length() {
-            tc_err(
-              tc,
-              sp,
-              "E_ARITY_MISMATCH",
-              "closure expects " +
-              ptys.length().to_string() +
-              " argument(s), found " +
-              args.length().to_string(),
-              ptys.length().to_string() + " args",
-              args.length().to_string() + " args",
-              "pass " + ptys.length().to_string() + " argument(s)",
-            )
-          }
-          let mut i = 0
-          while i < args.length() {
-            let ep : Option[Ty] = if i < ptys.length() {
-              Some(ptys[i])
-            } else {
-              None
-            }
-            let aty = check_expr(tc, env, args[i], ep)
-            if i < ptys.length() && !ty_compat(ptys[i], aty) {
-              tc_err(
-                tc,
-                expr_span(args[i]),
-                "E_TYPE_MISMATCH",
-                "closure argument type mismatch",
-                ty_to_string(ptys[i]),
-                ty_to_string(aty),
-                "pass `" + ty_to_string(ptys[i]) + "`",
-              )
-            }
-            i = i + 1
-          }
-          match rty {
-            TNever => tc_mark_never_call(tc, sp)
-            _ => ()
-          }
-          if tc.record_types {
-            match callee {
-              EField(_, fname, _) =>
-                qt_record_call(tc, env, sp, "ECall", fname, "closure_field", [], ptys, rty)
-              _ =>
-                qt_record_call(tc, env, sp, "ECall", "", "indirect", [], ptys, rty)
-            }
-          }
-          rty
+    _ => None
+  }
+  let cty = check_expr(tc, env, callee, callee_exp)
+  match cty {
+    TFn(ptys, rty) => {
+      if args.length() != ptys.length() {
+        tc_err(
+          tc,
+          sp,
+          "E_ARITY_MISMATCH",
+          "closure expects " +
+          ptys.length().to_string() +
+          " argument(s), found " +
+          args.length().to_string(),
+          ptys.length().to_string() + " args",
+          args.length().to_string() + " args",
+          "pass " + ptys.length().to_string() + " argument(s)",
+        )
+      }
+      let mut i = 0
+      while i < args.length() {
+        let ep : Option[Ty] = if i < ptys.length() {
+          Some(ptys[i])
+        } else {
+          None
         }
-        TError => {
-          tc_need_elem_ty(tc, callee, "call this value")
-          if tc.record_types {
-            qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
-          }
-          TError
-        }
-        _ => {
-          let mut i = 0
-          while i < args.length() {
-            let _ = check_expr(tc, env, args[i], None)
-            i = i + 1
-          }
+        let aty = check_expr(tc, env, args[i], ep)
+        if i < ptys.length() && !ty_compat(ptys[i], aty) {
           tc_err(
             tc,
-            sp,
+            expr_span(args[i]),
             "E_TYPE_MISMATCH",
-            "cannot call value of non-function type `" + ty_to_string(cty) + "`",
-            "function type",
-            ty_to_string(cty),
-            "call a function or closure value",
+            "closure argument type mismatch",
+            ty_to_string(ptys[i]),
+            ty_to_string(aty),
+            "pass `" + ty_to_string(ptys[i]) + "`",
           )
-          if tc.record_types {
-            qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
-          }
-          TError
+        }
+        i = i + 1
+      }
+      match rty {
+        TNever => tc_mark_never_call(tc, sp)
+        _ => ()
+      }
+      if tc.record_types {
+        match callee {
+          EField(_, fname, _) =>
+            qt_record_call(tc, env, sp, "ECall", fname, "closure_field", [], ptys, rty)
+          _ =>
+            qt_record_call(tc, env, sp, "ECall", "", "indirect", [], ptys, rty)
         }
       }
+      rty
+    }
+    TError => {
+      // The arguments wait: what is expected of them may decide a type.
+      match callee {
+        EIdent(n, _) => tc_need_elem_ty(tc, callee, "call `" + n + "`", or=", or rename the local if the call means a function `" + n + "`")
+        _ => tc_need_elem_ty(tc, callee, "call this value")
+      }
+      if tc.record_types {
+        qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
+      }
+      TError
+    }
+    _ => {
+      let mut i = 0
+      while i < args.length() {
+        let _ = check_expr(tc, env, args[i], None)
+        i = i + 1
+      }
+      tc_err(
+        tc,
+        sp,
+        "E_TYPE_MISMATCH",
+        "cannot call value of non-function type `" + ty_to_string(cty) + "`",
+        "function type",
+        ty_to_string(cty),
+        "call a function or closure value",
+      )
+      if tc.record_types {
+        qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
+      }
+      TError
     }
   }
 }
@@ -3949,7 +3963,7 @@ fn check_closure_expr(
   }
   match ret_opt {
     Some(TNever) =>
-      if !stmts_diverge(tc, env, body, 1, false) {
+      if !tc_lacks_ty(tc) && !stmts_diverge(tc, env, body, 1, false) {
         tc_err(
           tc,
           sp,
@@ -8169,7 +8183,7 @@ fn tc_check_pass3_and_finish(
                 _ => false
               }
               if is_never_ret {
-                if !stmts_diverge(tc, env, body_at(fd), 1, false) {
+                if !tc_lacks_ty(tc) && !stmts_diverge(tc, env, body_at(fd), 1, false) {
                   tc_err(
                     tc,
                     fd.span,
@@ -8461,7 +8475,7 @@ fn tc_check_pass3_and_finish(
                       _ => false
                     }
                     if is_never_ret {
-                      if !stmts_diverge(tc, env, body_at(md), 1, false) {
+                      if !tc_lacks_ty(tc) && !stmts_diverge(tc, env, body_at(md), 1, false) {
                         tc_err(
                           tc,
                           md.span,
@@ -8544,10 +8558,7 @@ fn tc_check_pass3_and_finish(
           if tc.embed_reqs.length() > embed_reqs0 && ty_compat(cty, vty) {
             tc_check_embed_let_type(tc, cd, cty)
           }
-          if cd_has_move {
-            let cms = move_state_new()
-            tc_check_moves_in_expr(tc, cms, cd.value)
-          }
+          if cd_has_move { tc_check_moves_fn_decl(tc, [], [SExpr(cd.value, cd.span)]) }
           if !ty_compat(cty, vty) {
             tc_err(
               tc,
@@ -8589,10 +8600,7 @@ fn tc_check_pass3_and_finish(
             (force_verify_alias || td_has_move || stmts_call_alias_name(tc.alias_call_names, td_stmts, env.type_bounds.length() > 0))
           env.track_unique = td_has_move || env.track_verify_alias || tc.late_pass
           let _ = check_stmts_ex(tc, env, td_stmts, None, false)
-          if f.has_move_or_spawn && td_has_move {
-            let tms = move_state_new()
-            tc_check_moves_in_stmts(tc, tms, td_stmts)
-          }
+          if f.has_move_or_spawn && td_has_move { tc_check_moves_fn_decl(tc, [], td_stmts) }
           tc_finish_move_fixes(tc, env, td.params, td_stmts, decl_mark.diags)
           tc_end_decl_mg(tc, fi, di, 0)
           env_release(tc, env)

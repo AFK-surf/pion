@@ -8853,9 +8853,19 @@ fn tc_fill_pat(tc : TypeChecker, t : Ty, pat : Pattern, name : String, want : Ty
 /// That check may find the type of another `let` and ask for the next one: each knows one more, so they end.
 /// Every declaration that starts a thread or calls a lock tracks ownership (`stmts_has_move`).
 fn tc_late_let(tc : TypeChecker, env : Env, key : Int64, was : Ty, ty : Ty) -> Unit {
-  if !env.track_unique || ty_fill_is_send(tc, was, ty) { return }
+  // A type that was refused (`tc_check_scope_local`) is refused again.
+  if ty is TError || !env.track_unique || ty_fill_is_send(tc, was, ty) { return }
   tc.late_tys.set(key, ty)
   tc.late_again = true
+}
+
+///|
+/// The type the last check found for what is made at `sp`, now taken as if it was written there.
+/// Where a `Map` is made or used its key type is not looked at once it is written: so it is here.
+fn tc_late_ty(tc : TypeChecker, env : Env, key : Int64, sp : Span) -> Option[Ty] {
+  let late = tc.late_tys.get(key)
+  if late is Some(ty) { tc_check_map_keys_in_ty_rec(tc, env.fn_key, ty, sp, true, Map([]), Map([])) }
+  late
 }
 
 ///|
@@ -8905,20 +8915,39 @@ fn tc_decl_mark(tc : TypeChecker) -> DeclMark {
 }
 
 ///|
+/// Whether the declaration being checked has used a value of unknown type (`tc_need_elem_ty`).
+/// Nothing is marked for a call of one: it may never return, or be a call of the function of that
+/// name. An error concluded from such marks must not be reported then.
+fn tc_lacks_ty(tc : TypeChecker) -> Bool {
+  tc_unknown_at(tc) >= 0
+}
+
+///|
+/// Where the declaration being checked reports a use of a value of unknown type, or -1.
+fn tc_unknown_at(tc : TypeChecker) -> Int {
+  let mut i = tc.decl_diags
+  while i < tc.diagnostics.length() {
+    let want = tc.diagnostics[i].expected
+    if want == "known type" || want == "known element type" { return i }
+    i = i + 1
+  }
+  -1
+}
+
+///|
 /// Ends the check of the declaration at `sp`, begun at `m`. True: check it once more, for
 /// a type decided late must be known from where the value was made on; nothing the first
 /// check found stands. Otherwise every type the code generator reads is now final, so what
 /// must see final types (such as `Send` over bindings typed late) belongs here.
 fn tc_end_decl(tc : TypeChecker, m : DeclMark, sp : Span) -> Bool {
-  let mut again = tc.late_again
-  tc.late_again = false
-  let mut i = m.diags
-  // An error stands, unless a type still unknown then may have caused it.
-  while again && i < tc.diagnostics.length() {
-    let d = tc.diagnostics[i]
-    again = d.code == "E_NOT_SEND" || (d.code == "E_MISSING_TYPE" && d.expected == "known type")
-    i = i + 1
+  // The first error decides. An unknown type may have caused it, and then what came after it:
+  // the next check finds again what is wrong without that.
+  let first = if tc.diagnostics.length() > m.diags { Some(tc.diagnostics[m.diags]) } else { None }
+  let again = tc.late_again && match first {
+    Some(d) => d.code == "E_NOT_SEND" || d.expected == "known type"
+    None => true
   }
+  tc.late_again = false
   if again {
     tc_drop_diags(tc, m.diags)
     if !m.had_locks { tc.lock_sites = None }
@@ -8936,9 +8965,11 @@ fn tc_end_decl(tc : TypeChecker, m : DeclMark, sp : Span) -> Bool {
     tc_forget_from(tc.closure_infer, from)
     tc.open_tys.clear()
   } else {
-    // Of several errors the report of an unknown type goes: another may be why it is unknown.
-    if tc.diagnostics.length() > m.diags + 1 && tc.diagnostics[m.diags].expected == "known type" {
-      ignore(tc.diagnostics.remove(m.diags))
+    // Another error may be why a type is unknown: then that is the only report.
+    let at = tc_unknown_at(tc)
+    if at >= 0 && tc.diagnostics[at].expected == "known type" &&
+      (tc.diagnostics.length() > m.diags + 1 || tc_hole_explained(tc, span_empty())) {
+      ignore(tc.diagnostics.remove(at))
     }
     tc_settle_holes(tc)
     if tc.late_tys.length() > 0 { tc.late_tys = Map([]) }
@@ -9676,7 +9707,7 @@ fn check_let(
   hint : Option[Ty],
 ) -> Ty {
   let ann_opt : Option[Ty] = match ty_expr {
-    TyMissing(_) => if tc.late_pass { tc.late_tys.get(span_idx_lookup_base(tc.span_idx, sp)) } else { None }
+    TyMissing(_) => if tc.late_pass { tc_late_ty(tc, env, span_idx_lookup_base(tc.span_idx, sp), sp) } else { None }
     _ => Some(resolve_type_expr(tc, ty_expr, env.type_params))
   }
   let exp = match ann_opt {
@@ -11149,7 +11180,7 @@ fn check_stmt(
           _ => false
         }
       let init_loop_depth = if env.in_loop_depth > 0 { 0 } else { 1 }
-      if !else_has_err && !stmts_diverge(tc, env, else_body, init_loop_depth, true) {
+      if !else_has_err && !tc_lacks_ty(tc) && !stmts_diverge(tc, env, else_body, init_loop_depth, true) {
         tc_err(
           tc,
           sp,

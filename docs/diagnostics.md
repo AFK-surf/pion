@@ -737,7 +737,7 @@ fn names() -> Array[String] {
 
 An operation on an element (`xs[0] + xs[1]`, `xs[0].name`, `xs[0].to_string()`) needs the element type at that point, so it is reported there when only a later line would show it: annotate the container.
 
-The half of an `Option` or `Result` that nothing shows, such as the error of `Ok(1)`, may be passed on, captured, or used at a known type (`log(e)`). An operation that depends on its type (`e.length()`, `e.code`, `e == e`, `"\{e}"`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait) is reported: write the type where the value is made.
+The half of an `Option` or `Result` that nothing shows, such as the error of `Ok(1)`, may be passed on, captured, or used at a known type (`log(e)`). An operation that depends on its type (`e.length()`, `e.code`, `e(1)`, `e == e`, `"\{e}"`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait) is reported: write the type where the value is made. If `e(1)` means a function called `e`, rename the local.
 
 ```pion before
 fn size(n : Int) -> Int {

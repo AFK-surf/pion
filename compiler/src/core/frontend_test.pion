@@ -18120,6 +18120,53 @@ test "a callback in a callback: its errors keep their edits" {
 }
 
 ///|
+/// `keep` is the name of a local and of something else, `kept` of the local alone: the code must be the same.
+test "a call of a local whose type is found late is a call of the local" {
+  let fns = "fn fold[A, B](xs : Array[A], z : B, k : (B, A) -> B) -> B { let mut r = z; for x in xs { r = k(r, x) }; r }\nfn apply[T, R](x : T, k : (T) -> R) -> R { k(x) }\n"
+  let made = "fn(z : Int) -> Int { z + 1 }"
+  for body in [
+    // The second check of a callback knows it.
+    "match fold([1, 2], Ok(0), fn(r, _x) { match r { Ok(_) => Err(MADE); Err(keep) => Ok(keep(5)) } }) { Ok(n) => n; Err(_) => 0 }",
+    "match fold([1, 2], Ok(0), fn(r, _x) { if r is Err(keep) { Ok(apply(5, fn(n) { n |> keep })) } else { Err(MADE) } }) { Ok(n) => n; Err(_) => 0 }",
+    "fold([1, 2], [], fn(r, _x) { let mut n = 0; for keep in r { n = n + keep(5) }; let m = n; [fn(z : Int) -> Int { z + m }] })[0](1)",
+    // An assignment further down shows it.
+    "{ let mut r = Ok(4); let mut n = 0; for _i in 0..<2 { match r { Ok(v) => n = n + v; Err(keep) => n = n + keep(5) }; r = Err(MADE) }; n }",
+    "{ let m = Mutex::new(None); let mut n = 0; for _i in 0..<2 { n = n + m.with_lock(fn(v) { match v { Some(keep) => keep(5); None => 0 } }); m.set(Some(MADE)) }; n }",
+    // Until then nothing says what `z` is.
+    "{ let mut r = Ok(4); let mut n = 0; for _i in 0..<2 { if r is Err(keep) { n = n + keep(fn(z) { z + 1 }) }; r = Err(fn(k : (Int) -> Int) -> Int { k(1) }) }; n }",
+  ] {
+    for case in [
+      ("keep", "fn keep(n : Int) -> Int { n * 100 }"),
+      ("keep", "fn keep(s : String) -> String { s + \"!\" }"),
+      ("keep", "fn keep(n : Int) -> Never { panic(\"\\{n}\") }"),
+      ("keep", "fn keep[T](x : T, y~ : Int = 1) -> T { ignore(y); x }"),
+      ("keep", "let keep : (Int) -> Int = fn(n) { n * 100 }"),
+      ("keep", "extern \"C\" fn keep(n : Int) -> Int"),
+      ("panic", ""),
+    ] {
+      let ssa = fn(name : String) -> String { t_w1_ssa(fns + case.1 + "\nfn f() -> Int { " + body.replace("MADE", made).replace("keep", name) + " }\n", false, "amd64_sysv") }
+      assert(ssa(case.0) == ssa(if case.0 == "keep" { "kept" } else { "other" }), case.1 + "\n" + body)
+    }
+    // As a default argument it is checked again for the package that leaves it out, where only its functions need the name of theirs.
+    let ssa = fn(name : String) -> String {
+      let a = check_source_files_full("a", ["a.pion"], [fns + "fn keep(n : Int) -> Int { n * 100 }\npub fn g(n : Int = " + body.replace("MADE", made).replace("keep", name) + ") -> Int { n }\n"])
+      let b = check_source_files_with_imports("b", ["b.pion"], ["import \"a\"\nfn f() -> Int { a::g() }\n"], [ImportedPkg::{ name: "a", tc: a.tc }], true)
+      assert(a.diagnostics.length() + b.diagnostics.length() == 0, check_result_to_json(a.diagnostics) + check_result_to_json(b.diagnostics))
+      emit_qbe_package_with_tc_target(b.pkg, b.tc, false, "amd64_sysv").ssa
+    }
+    assert(ssa("keep") == ssa("kept"), body)
+  }
+  // Nothing shows it, so the call may mean either.
+  for case in [
+    ("match None { Some(keep) => keep(5); None => 0 }", "cannot call `keep` before its type is known"),
+    ("{ let mut n = 0; for keep in [] { n = n + keep(5) }; n }", "cannot call `keep` before the element type of its container is known"),
+  ] {
+    let (_, json, ds) = check_one("fn keep(n : Int) -> Int { n * 100 }\nfn f() -> Int { " + case.0 + " }\n")
+    assert(ds.length() == 1 && ds[0].code == "E_MISSING_TYPE" && ds[0].message == case.1 && ds[0].fixit.contains("rename the local if the call means a function `keep`"), json)
+  }
+}
+
+///|
 test "deferred_infer_eblock_and_generic_call_fail_closed" {
   // 1. EBlock empty array + closure read-before-push
   let eblock_ok =
