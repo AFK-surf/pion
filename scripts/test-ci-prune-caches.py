@@ -226,11 +226,11 @@ class Protection(unittest.TestCase):
         self.assertEqual(keep[41], "outside allowlist")
 
     def test_lean_cas_hard_cap(self):
-        # 11 fresh entries (<4h old): strictly capped to newest LEAN_CAS_KEEP (2).
+        # 11 fresh entries (1h..6h old, past the 30m grace window): strictly capped to newest LEAN_CAS_KEEP (2).
         lc_pre = p.LEAN_CAS + "Linux-X64-" + "4" * 64 + "-"
         for i in range(1, 12):
             ident = 40 + i
-            ts = f"2026-12-21T0{i // 2}:{(i % 2) * 30:02d}:00Z"
+            ts = (NOW - p.dt.timedelta(minutes=30 * (13 - i))).strftime("%Y-%m-%dT%H:%M:%SZ")
             self.rows[ident] = entry(ident, lc_pre + f"{ident:064x}", created_at=ts, last_accessed_at=ts)
         self.rows[60] = entry(60, lc_pre + "a" * 64, ref="refs/pull/1/merge", created_at=NEW, last_accessed_at=NEW)
         self.rows[61] = entry(61, lc_pre + "short", created_at=NEW, last_accessed_at=NEW)
@@ -239,6 +239,33 @@ class Protection(unittest.TestCase):
         self.assertTrue({50, 51} <= keep.keys())
         self.assertEqual(keep[60], "other ref")
         self.assertEqual(keep[61], "outside allowlist")
+
+    def test_lean_cas_grace_period(self):
+        lc_pre = p.LEAN_CAS + "Linux-X64-" + "4" * 64 + "-"
+        fmt = lambda delta: (NOW - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # 50 and 51 occupy the 2 LEAN_CAS_KEEP slots; 41, 42, 43 survive only via the 30m grace window.
+        self.rows[50] = entry(50, lc_pre + f"{50:064x}", created_at=fmt(p.dt.timedelta(minutes=10)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=10)))
+        self.rows[51] = entry(51, lc_pre + f"{51:064x}", created_at=fmt(p.dt.timedelta(minutes=5)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=5)))
+        self.rows[41] = entry(41, lc_pre + f"{41:064x}", created_at=fmt(p.dt.timedelta(minutes=29)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=29)))
+        self.rows[42] = entry(42, lc_pre + f"{42:064x}", created_at=OLD,
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=15)))
+        self.rows[43] = entry(43, lc_pre + f"{43:064x}", created_at=fmt(p.dt.timedelta(minutes=30)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=30)))
+        self.rows[44] = entry(44, lc_pre + f"{44:064x}", created_at=fmt(p.dt.timedelta(minutes=30, seconds=1)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=30, seconds=1)))
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
+        self.assertEqual(candidates, [7, 44])
+        self.assertEqual(keep[41], "recent")
+        self.assertEqual(keep[42], "recent")
+        self.assertEqual(keep[43], "recent")
+        self.assertTrue({50, 51} <= keep.keys())
+        # Verify grace is what keeps 41/42/43: moving now past the 30m window makes them eligible.
+        later_candidates, later_keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW + p.dt.timedelta(minutes=31))
+        self.assertEqual(set(later_candidates), {7, 41, 42, 43, 44})
+        self.assertTrue({50, 51} <= later_keep.keys())
 
     def test_aged_orphan_part(self):
         prefix = p.ZIG + "arm64-prep-v5-"
@@ -412,6 +439,43 @@ class Protection(unittest.TestCase):
                 self.execute()
                 self.assertFalse(self.fake.deleted)
 
+    def test_read_only_events_do_not_defer(self):
+        recent = "2026-12-21T04:00:00Z"
+        with patch.dict(p.os.environ, GITHUB_RUN_ID="12"):
+            for state in ("queued", "in_progress"):
+                for event in ("pull_request", "pull_request_target", "merge_group"):
+                    self.rows[7] = entry(7, LEGACY + "1" * 64)
+                    self.fake.deleted = []
+                    self.fake.runs = [dict(id=13, status=state, event=event, created_at=recent, updated_at=recent)]
+                    self.execute()
+                    self.assertEqual(self.fake.deleted, [7], (state, event))
+            self.rows[7] = entry(7, LEGACY + "1" * 64)
+            self.fake.deleted = []
+            self.fake.runs = [
+                dict(id=13, status="queued", event="pull_request", created_at=recent, updated_at=recent),
+                dict(id=14, status="in_progress", event="merge_group", created_at=recent, updated_at=recent),
+            ]
+            self.execute()
+            self.assertEqual(self.fake.deleted, [7])
+
+    def test_active_non_pr_and_missing_event_defer(self):
+        recent = "2026-12-21T04:00:00Z"
+        with patch.dict(p.os.environ, GITHUB_RUN_ID="12"):
+            for state in ("queued", "in_progress"):
+                for event in ("push", "schedule", "workflow_dispatch", None, "", 123, ["pull_request"], {"e": "pull_request"}):
+                    self.fake.runs = [dict(id=13, status=state, event=event, created_at=recent, updated_at=recent)]
+                    self.execute()
+                    self.assertFalse(self.fake.deleted, (state, event))
+                self.fake.runs = [dict(id=13, status=state, created_at=recent, updated_at=recent)]
+                self.execute()
+                self.assertFalse(self.fake.deleted, (state, "missing"))
+            self.fake.runs = [
+                dict(id=13, status="in_progress", event="pull_request", created_at=recent, updated_at=recent),
+                dict(id=14, status="queued", event="push", created_at=recent, updated_at=recent),
+            ]
+            self.execute()
+            self.assertFalse(self.fake.deleted)
+
     def test_invalid_queue_time(self):
         for field in ("created_at", "updated_at"):
             for bad in (None, "badZ", "2026-12-01Z", "2026-12-01T00:00:00"):
@@ -449,8 +513,10 @@ class Protection(unittest.TestCase):
                 patch.object(p, "production_keys", return_value=self.keys), contextlib.redirect_stdout(io.StringIO()):
             p.main([])
             p.main(["--dry-run"])
+            p.main(["--dry-run", "--max-deletes", "80"])
+            p.main(["--dry-run", "--max-deletes", "100"])
             for args in (["--apply", "--snapshot-json", "unused"], ["--min-age-hours", "1"],
-                         ["--max-deletes", "0"], ["--max-deletes", "41"]):
+                         ["--max-deletes", "0"], ["--max-deletes", "101"]):
                 with self.assertRaises(ValueError):
                     p.main(args)
         self.assertFalse(self.fake.deleted)
@@ -473,6 +539,8 @@ def replay(path):
         assert row["ref"] == p.MAIN
         if not row["key"].startswith(p.LEAN_CAS):
             assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < CUTOFF
+        else:
+            assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < NOW - p.LEAN_CAS_GRACE
         assert not row["key"].startswith(tuple(keys[0] + keys[1] + [keys[2]]))
     for prefix in [p.ZIG + lane + "-v5-" for lane in p.LANES] + [p.SITE]:
         matching = [r for r in data if r["ref"] == p.MAIN and r["key"].startswith(prefix)]
