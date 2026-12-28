@@ -181,6 +181,7 @@ initshape(void)
 		opshape[Obswap] = SUn;
 		opshape[Oacmp] = SXcmp;
 		opshape[Oacmpsx] = SXcmp;
+		opshape[Oacmpux] = SXcmp;
 		opshape[Oacmn] = SXcmp;
 		opshape[Oatst] = SXcmp;
 		opshape[Oafcmp] = SXcmp;

@@ -1381,7 +1381,7 @@ pr_init_flags(void)
 			|| op == Osmulh || op == Oumulh || op == Octz || op == Oclz || op == Opopcnt
 			|| op == Ofloor || op == Oceil || op == Otrunc
 			|| op == Oxcmp || op == Oxtest || op == Oxbsf || op == Oxbsr
-			|| op == Oacmp || op == Oacmpsx || op == Oacmn || op == Oatst || op == Oafcmp
+			|| op == Oacmp || op == Oacmpsx || op == Oacmpux || op == Oacmn || op == Oatst || op == Oafcmp
 			|| isload(op) || isstore(op)
 			|| INRANGE(op, Oextsb, Ocast)
 			|| INRANGE(op, Oflag, Oflag1)
@@ -2647,7 +2647,7 @@ merge_hlt_tails(Fn *fn)
 				if (INRANGE(op, Oflag, Oflag1) || isxsel(op))
 					need_flags = 1;
 				else if (op == Oxcmp || op == Oxtest || op == Oxbsf || op == Oxbsr
-				|| op == Oacmp || op == Oacmpsx || op == Oacmn || op == Oatst || op == Oafcmp)
+				|| op == Oacmp || op == Oacmpsx || op == Oacmpux || op == Oacmn || op == Oatst || op == Oafcmp)
 					need_flags = 0;
 				if (op == Oblit1)
 					need_blit = 1;
@@ -2875,7 +2875,7 @@ tm_valid_k(const Blk *b, int m)
 		if (INRANGE(op, Oflag, Oflag1) || isxsel(op))
 			need_flags = 1;
 		else if (op == Oxcmp || op == Oxtest || op == Oxbsf || op == Oxbsr
-		|| op == Oacmp || op == Oacmpsx || op == Oacmn || op == Oatst || op == Oafcmp)
+		|| op == Oacmp || op == Oacmpsx || op == Oacmpux || op == Oacmn || op == Oatst || op == Oafcmp)
 			need_flags = 0;
 		if (op == Oblit1)
 			need_blit = 1;

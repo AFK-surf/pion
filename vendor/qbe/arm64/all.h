@@ -31,6 +31,8 @@ void arm64_abi(Fn *);
 void apple_extsb(Fn *);
 
 /* isel.c */
+/* Mem.scale encoding: 1/2/4/8 = lsl, -1/-2/-4/-8 = sxtw, 16+sz = uxtw. */
+enum { A64_SCALE_UXTW = 16 };
 int arm64_logimm(uint64_t, int);
 int arm64_fpimm(Con *, int);
 void arm64_isel(Fn *);

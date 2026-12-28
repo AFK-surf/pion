@@ -205,6 +205,22 @@ signedidx(Ref r, Blk *b, Ins *cur, Fn *fn)
 	return b && fn->tmp[r.val].bid == b->id && cur && d >= cur ? 0 : d;
 }
 
+static Ins *
+unsignedidx(Ref r, Blk *b, Ins *cur, Fn *fn)
+{
+	Ins *d = ssadef(r, fn);
+
+	if (!d || d->op != Oextuw || !iskwtmp(d->arg[0], fn))
+		return 0;
+	return b && fn->tmp[r.val].bid == b->id && cur && d >= cur ? 0 : d;
+}
+
+static int
+uxtw_can_fold(Ref r, const uchar *uxtw_ok, int uxtw_ntmp)
+{
+	return uxtw_ok && rtype(r) == RTmp && r.val < uxtw_ntmp && uxtw_ok[r.val] == 1;
+}
+
 /* A different block may already have been selected and copied by idup. */
 static void
 dropdef(Ins *d, Blk *b, Fn *fn, int *dead_xblk)
@@ -222,7 +238,8 @@ dropdef(Ins *d, Blk *b, Fn *fn, int *dead_xblk)
 }
 
 static int
-selcmp_ex(Ref arg[2], int k, int eqne, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
+selcmp_ex(Ref arg[2], int k, int eqne, Blk *b, Ins *cur, Fn *fn, int *dead_xblk,
+	const uchar *uxtw_ok, int uxtw_ntmp)
 {
 	Ref r, *iarg;
 	Con *c;
@@ -324,11 +341,15 @@ selcmp_ex(Ref arg[2], int k, int eqne, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 		}
 	}
 	if (k == Kl && cmp == Oacmp && fix)
+	for (int pass=0; pass<2; pass++)
 	for (int j=1; j>=0; j--) {
-		Ins *d = signedidx(arg[j], b, cur, fn);
+		Ins *d = pass == 0
+			? signedidx(arg[j], b, cur, fn)
+			: (uxtw_can_fold(arg[j], uxtw_ok, uxtw_ntmp)
+				? unsignedidx(arg[j], b, cur, fn) : 0);
 		if (!d)
 			continue;
-		emit(Oacmpsx, Kl, R, arg[1-j], d->arg[0]);
+		emit(pass == 0 ? Oacmpsx : Oacmpux, Kl, R, arg[1-j], d->arg[0]);
 		iarg = curi->arg;
 		fixarg(&iarg[0], Kl, 0, fn);
 		fixarg(&iarg[1], Kw, 0, fn);
@@ -379,7 +400,8 @@ blkdef(Blk *b, Ins *cur, Ref r, Fn *fn)
 }
 
 static int
-seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
+seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn, int *dead_xblk,
+	const uchar *uxtw_ok, int uxtw_ntmp)
 {
 	Ref addr, a0, a1, base, rhs, idx;
 	Ins *def, *shl, *ext;
@@ -492,6 +514,8 @@ seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 		if (s < 0 || s > 3 || (1 << s) != sz)
 			continue;
 		ext = signedidx(idx, b, cur, fn);
+		if (!ext && uxtw_can_fold(idx, uxtw_ok, uxtw_ntmp))
+			ext = unsignedidx(idx, b, cur, fn);
 		break;
 	}
 	if (side == 2) {
@@ -505,12 +529,22 @@ seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 			base = a1;
 			idx = a0;
 		}
+		if (!ext) {
+			if (uxtw_can_fold(a1, uxtw_ok, uxtw_ntmp))
+				ext = unsignedidx(a1, b, def, fn);
+			if (!ext && uxtw_can_fold(a0, uxtw_ok, uxtw_ntmp)
+			&& (ext = unsignedidx(a0, b, def, fn))) {
+				base = a1;
+				idx = a0;
+			}
+		}
 		sz = 1;
 	}
 	vgrow(&fn->mem, ++fn->nmem);
 	m = &fn->mem[fn->nmem - 1];
 	*m = (Mem){.offset.type = CBits, .base = base,
-		.index = ext ? ext->arg[0] : idx, .scale = ext ? -sz : sz};
+		.index = ext ? ext->arg[0] : idx,
+		.scale = ext ? (ext->op == Oextuw ? A64_SCALE_UXTW + sz : -sz) : sz};
 	fixarg(&m->base, Kl, 0, fn);
 	fixarg(&m->index, ext ? Kw : Kl, 0, fn);
 	chuse(addr, -1, fn);
@@ -526,7 +560,8 @@ seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 }
 
 static void
-sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
+sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk,
+	const uchar *uxtw_ok, int uxtw_ntmp)
 {
 	Ref *iarg, r;
 	Ins *i0;
@@ -545,7 +580,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 	if (iscmp(i.op, &ck, &cc)) {
 		emit(Oflag, i.cls, i.to, R, R);
 		i0 = curi;
-		if (selcmp_ex(i.arg, ck, cc == Cieq || cc == Cine, b, cur, fn, dead_xblk))
+		if (selcmp_ex(i.arg, ck, cc == Cieq || cc == Cine, b, cur, fn, dead_xblk, uxtw_ok, uxtw_ntmp))
 			i0->op += cmpop(cc);
 		else
 			i0->op += cc;
@@ -559,7 +594,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 	if (isload(i.op) || isvload(i.op)) {
 		emiti(i);
 		iarg = curi->arg;
-		if (!seladdr(&iarg[0], loadsz(&i), b, cur, fn, dead_xblk))
+		if (!seladdr(&iarg[0], loadsz(&i), b, cur, fn, dead_xblk, uxtw_ok, uxtw_ntmp))
 			fixarg(&iarg[0], argcls(&i, 0), 0, fn);
 		return;
 	}
@@ -567,7 +602,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 		emiti(i);
 		iarg = curi->arg;
 		/* Selection runs backwards: keep the address next to the store. */
-		if (!seladdr(&iarg[1], storesz(&i), b, cur, fn, dead_xblk))
+		if (!seladdr(&iarg[1], storesz(&i), b, cur, fn, dead_xblk, uxtw_ok, uxtw_ntmp))
 			fixarg(&iarg[1], argcls(&i, 1), 0, fn);
 		if (!((i.op == Ostoreb || i.op == Ostoreh || i.op == Ostorevh
 		    || i.op == Ostorew || i.op == Ostorevw || i.op == Ostorel)
@@ -805,7 +840,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 }
 
 static Ins *
-selsel(Fn *fn, Blk *b, Ins *i, int *dead_xblk)
+selsel(Fn *fn, Blk *b, Ins *i, int *dead_xblk, const uchar *uxtw_ok, int uxtw_ntmp)
 {
 	Ref r, cr[2];
 	Ins *isel0, *isel1, *ir, *first_sel;
@@ -845,7 +880,7 @@ selsel(Fn *fn, Blk *b, Ins *i, int *dead_xblk)
 		nsels++;
 	}
 	first_sel = curi;
-	swap = selcmp_ex(cr, ck, cc == Cieq || cc == Cine, b, isel0, fn, dead_xblk);
+	swap = selcmp_ex(cr, ck, cc == Cieq || cc == Cine, b, isel0, fn, dead_xblk, uxtw_ok, uxtw_ntmp);
 	if (swap) {
 		int swcc = cmpop(cc);
 		for (k = 0; k < nsels; k++)
@@ -860,7 +895,7 @@ selsel(Fn *fn, Blk *b, Ins *i, int *dead_xblk)
 }
 
 static void
-seljmp(Blk *b, Fn *fn, int *dead_xblk)
+seljmp(Blk *b, Fn *fn, int *dead_xblk, const uchar *uxtw_ok, int uxtw_ntmp)
 {
 	Ref r;
 	Ins *i, *ir;
@@ -888,13 +923,13 @@ seljmp(Blk *b, Fn *fn, int *dead_xblk)
 		}
 	if (ir && use == 1
 	&& iscmp(ir->op, &ck, &cc)) {
-		if (selcmp_ex(ir->arg, ck, cc == Cieq || cc == Cine, b, ir, fn, dead_xblk))
+		if (selcmp_ex(ir->arg, ck, cc == Cieq || cc == Cine, b, ir, fn, dead_xblk, uxtw_ok, uxtw_ntmp))
 			cc = cmpop(cc);
 		b->jmp.type = Jjf + cc;
 		*ir = (Ins){.op = Onop};
 	}
 	else {
-		selcmp_ex((Ref[]){r, CON_Z}, Kw, 1, b, &b->ins[b->nins], fn, dead_xblk);
+		selcmp_ex((Ref[]){r, CON_Z}, Kw, 1, b, &b->ins[b->nins], fn, dead_xblk, uxtw_ok, uxtw_ntmp);
 		b->jmp.type = Jjfine;
 	}
 }
@@ -1007,7 +1042,7 @@ addruses(Ref r, Fn *fn, int sz, int needadd)
 }
 
 static int
-hotuses(Tmp *t, Ref r, Fn *fn)
+hotuses(Tmp *t, Ref r, Fn *fn, int all_uses)
 {
 	int k, cc;
 
@@ -1015,7 +1050,7 @@ hotuses(Tmp *t, Ref r, Fn *fn)
 		Use *u = &t->use[n];
 		if (u->type != UIns)
 			return 0;
-		if (fn->rpo[u->bid]->jmp.type == Jhlt)
+		if (!all_uses && fn->rpo[u->bid]->jmp.type == Jhlt)
 			continue;
 		Ins *i = u->u.ins;
 		/* sink_shifted_alu can have moved the original user. */
@@ -1023,12 +1058,19 @@ hotuses(Tmp *t, Ref r, Fn *fn)
 			return 0;
 		if (iscmp(i->op, &k, &cc) && k == Kl) {
 			Ref other = i->arg[req(i->arg[0], r)];
-			if (req(other, r) || (rtype(other) == RCon
-			&& imm(&fn->con[other.val], Kl, &(int64_t){0}) != Iother))
+			if (req(other, r))
 				return 0;
+			if (rtype(other) == RCon) {
+				enum Imm im = imm(&fn->con[other.val], Kl, &(int64_t){0});
+				if (all_uses ? (im == Iplo12 || im == Iphi12
+					|| im == Inlo12 || im == Inhi12) : im != Iother)
+					return 0;
+			}
 			continue;
 		}
-		if (i->op == Oadd && i->cls == Kl && addruses(i->to, fn, 0, 0))
+		if (i->op == Oadd && i->cls == Kl
+		&& (!all_uses || fn->tmp[i->to.val].nuse == 1)
+		&& addruses(i->to, fn, 0, 0))
 			continue;
 		if (i->op != Oshl || i->cls != Kl || rtype(i->arg[1]) != RCon)
 			return 0;
@@ -1060,7 +1102,7 @@ sink_cold_extsw(Fn *fn, int *dead_xblk)
 			if (!eligible)
 				eligible = alloc(fn->ntmp);
 			if (!eligible[r.val])
-				eligible[r.val] = hotuses(&fn->tmp[r.val], r, fn) ? 1 : 2;
+				eligible[r.val] = hotuses(&fn->tmp[r.val], r, fn, 0) ? 1 : 2;
 			if (eligible[r.val] != 1)
 				continue;
 			/* Keep register copies adjacent to the call for spill. */
@@ -1087,6 +1129,26 @@ sink_cold_extsw(Fn *fn, int *dead_xblk)
 		b->nins += n;
 		refreshdefs(fn, b->ins, &b->ins[b->nins]);
 	}
+}
+
+/* Record Oextuw temps whose every use folds into Oacmpux or seladdr.
+ * Folding a still-live Oextuw forces d->arg[0] and d->to to interfere,
+ * turning a free w32-coalesced extension into an extra mov w, w. */
+static uchar *
+collect_uxtw_ok(Fn *fn, int *uxtw_ntmp)
+{
+	int ntmp0 = fn->ntmp;
+	uchar *ok = alloc(ntmp0);
+
+	for (int t=Tmp0; t<ntmp0; t++) {
+		Tmp *tm = &fn->tmp[t];
+		if (tm->cls != Kl || tm->slot != -1 || tm->ndef != 1 || !tm->def
+		|| tm->def->op != Oextuw || !iskwtmp(tm->def->arg[0], fn))
+			continue;
+		ok[t] = hotuses(tm, TMP(t), fn, 1) ? 1 : 2;
+	}
+	*uxtw_ntmp = ntmp0;
+	return ok;
 }
 
 void
@@ -1136,8 +1198,12 @@ arm64_isel(Fn *fn)
 		}
 	}
 
+	int uxtw_ntmp = 0;
+	uchar *uxtw_ok;
+
 	sink_shifted_alu(fn);
 	sink_cold_extsw(fn, &dead_xblk);
+	uxtw_ok = collect_uxtw_ok(fn, &uxtw_ntmp);
 	for (b=fn->start; b; b=b->link) {
 		curi = &insb[NIns];
 		for (sb=(Blk*[3]){b->s1, b->s2, 0}; *sb; sb++)
@@ -1164,14 +1230,14 @@ arm64_isel(Fn *fn)
 				}
 			}
 		}
-		seljmp(b, fn, &dead_xblk);
+		seljmp(b, fn, &dead_xblk, uxtw_ok, uxtw_ntmp);
 		for (i=&b->ins[b->nins]; i!=b->ins;) {
 			--i;
 			assert(i->op != Osel0);
 			if (i->op == Osel1)
-				i = selsel(fn, b, i, &dead_xblk);
+				i = selsel(fn, b, i, &dead_xblk, uxtw_ok, uxtw_ntmp);
 			else
-				sel(*i, b, i, fn, &dead_xblk);
+				sel(*i, b, i, fn, &dead_xblk, uxtw_ok, uxtw_ntmp);
 		}
 		idup(b, curi, &insb[NIns]-curi);
 		refreshdefs(fn, b->ins, &b->ins[b->nins]);
@@ -1183,7 +1249,7 @@ arm64_isel(Fn *fn)
 		b = fn->rpo[bi];
 		for (n=b->nins; n>0; n--) {
 			i = &b->ins[n-1];
-			if ((i->op == Oshl || i->op == Oextsw)
+			if ((i->op == Oshl || i->op == Oextsw || i->op == Oextuw)
 			&& rtype(i->to) == RTmp && !isreg(i->to)
 			&& fn->tmp[i->to.val].slot == -1)
 				dropdef(i, b, fn, &dead_xblk);
@@ -1387,7 +1453,7 @@ arm64_hoist_consts(Fn *fn)
 						pos = d->nins;
 						while (pos > 0) {
 							int op = d->ins[pos - 1].op;
-							if (op == Oacmp || op == Oacmpsx || op == Oacmn || op == Oatst || op == Oafcmp
+							if (op == Oacmp || op == Oacmpsx || op == Oacmpux || op == Oacmn || op == Oatst || op == Oafcmp
 							 || INRANGE(op, Oflag, Oflag1)
 							 || isxsel(op))
 								pos--;
@@ -1484,7 +1550,7 @@ arm64_hoist_consts(Fn *fn)
 			pos = d->nins;
 			while (pos > 0) {
 				int op = d->ins[pos - 1].op;
-				if (op == Oacmp || op == Oacmpsx || op == Oacmn || op == Oatst || op == Oafcmp
+				if (op == Oacmp || op == Oacmpsx || op == Oacmpux || op == Oacmn || op == Oatst || op == Oafcmp
 				 || INRANGE(op, Oflag, Oflag1)
 				 || isxsel(op))
 					pos--;

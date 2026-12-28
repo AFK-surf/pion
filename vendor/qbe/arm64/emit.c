@@ -120,6 +120,7 @@ static struct {
 
 	{ Oacmp,   Ki, "cmp %0, %1" },
 	{ Oacmpsx, Kl, "cmp %L0, %W1, sxtw" },
+	{ Oacmpux, Kl, "cmp %L0, %W1, uxtw" },
 	{ Oacmn,   Ki, "cmn %0, %1" },
 	{ Oatst,   Ki, "tst %0, %1" },
 	{ Oafcmp,  Ka, "fcmpe %0, %1" },
@@ -317,9 +318,11 @@ emitf(char *s, Ins *i, E *e)
 							m->offset.bits.i);
 				} else {
 					int sxtw = m->scale < 0;
-					int sc = sxtw ? -m->scale : m->scale;
+					int uxtw = m->scale > A64_SCALE_UXTW;
+					int sc = sxtw ? -m->scale : (uxtw ? m->scale - A64_SCALE_UXTW : m->scale);
 					int sh = 0;
 					assert(isreg(m->index));
+					assert(!(sxtw && uxtw));
 					if (sc == 2)
 						sh = 1;
 					else if (sc == 4)
@@ -327,7 +330,7 @@ emitf(char *s, Ins *i, E *e)
 					else if (sc == 8)
 						sh = 3;
 					else
-						assert(sc <= 1);
+						assert(sc == 1);
 					fprintf(e->f, "[%s, ",
 						rname(m->base.val, Kl));
 					if (sxtw) {
@@ -337,6 +340,14 @@ emitf(char *s, Ins *i, E *e)
 								sh);
 						else
 							fprintf(e->f, "%s, sxtw]",
+								rname(m->index.val, Kw));
+					} else if (uxtw) {
+						if (sh)
+							fprintf(e->f, "%s, uxtw #%d]",
+								rname(m->index.val, Kw),
+								sh);
+						else
+							fprintf(e->f, "%s, uxtw]",
 								rname(m->index.val, Kw));
 					} else if (sh)
 						fprintf(e->f, "%s, lsl #%d]",
@@ -2058,7 +2069,7 @@ Body:
 				if (is_inc1) {
 					Ins *i1 = i + 1;
 					Ins *i2 = i + 2;
-					if ((i1->op == Oacmp || i1->op == Oacmpsx || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
+					if ((i1->op == Oacmp || i1->op == Oacmpsx || i1->op == Oacmpux || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
 					&& !req(i1->arg[0], i->to) && !req(i1->arg[1], i->to)
 					&& isxsel(i2->op) && i2->cls == i->cls && req(i2->to, ra)
 					&& arm64_reg_dead_after(fn, i2 + 1, &b->ins[b->nins], i->to, live_out)) {
