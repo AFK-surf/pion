@@ -6755,8 +6755,7 @@ fn bind_pattern(
                 } else {
                   rm_set(tc.resolved_method_calls, sp, RM_TAG_PAT_CONST, canon_key)
                   // It is compared like with `==`.
-                  tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, cty)
-                  tc.has_pat_eq = true
+                  tc_set_eq_op(tc, sp, cty, is_pat=true)
                   if tc_lookup_builtin_eq_impl(tc, ename) is Some(ii) {
                     rm_note_runs(tc.resolved_method_calls, sp, "", ii.target_type + "::equal")
                   }
@@ -9189,29 +9188,45 @@ fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
 /// Drops what the check of the declaration at `sp` has noted. Those after it in its file are not checked yet.
 /// Left out is what does not depend on types, and `expr_tys`, where the next check writes over all of it.
 fn tc_forget_notes(tc : TypeChecker, sp : Span) -> Unit {
-  let from = span_idx_intern_base(tc.span_idx, sp)
+  let idx = tc.span_idx
+  let from = span_idx_intern_base(idx, sp)
   let n = tc_notes(tc)
-  for m in [n.let_infer, n.closure_infer, n.shift_rhs_infer] { notes_forget(m, from) }
-  for m in [n.never_calls, n.builtin_assert_calls, n.mut_recv_calls, n.mg_non_send_spans, n.infer_pending] { notes_forget(m, from) }
-  for m in [n.resolved_method_calls.entries, n.call_targets, n.dot_variant_resolve, n.resolved_trait_methods, n.tparam_trait_calls, n.dyn_method_calls, n.mg_fn_vals] {
-    notes_forget(m, from)
-  }
-  for m in [n.resolved_method_calls.flags, n.mg_boundaries] { notes_forget(m, from) }
-  notes_forget(n.call_arg_order, from)
-  notes_forget(n.call_type_args, from)
-  notes_forget(n.try_into_convs, from)
-  notes_forget(n.closure_cross, from)
-  notes_forget(n.mg_lock_calls, from)
-  notes_forget(n.infer_pending_inits, from)
-  for k in n.call_into_convs.keys() { if span_key_from(k, sp) { n.call_into_convs.remove(k) } }
+  for m in [n.let_infer, n.closure_infer, n.shift_rhs_infer] { notes_forget(idx, sp, from, m) }
+  for m in [n.never_calls, n.builtin_assert_calls, n.mut_recv_calls, n.mg_non_send_spans, n.infer_pending] { notes_forget(idx, sp, from, m) }
+  for m in [n.resolved_method_calls.entries, n.call_targets, n.dot_variant_resolve, n.resolved_trait_methods, n.tparam_trait_calls, n.dyn_method_calls, n.mg_fn_vals] { notes_forget(idx, sp, from, m) }
+  for m in [n.resolved_method_calls.flags, n.mg_boundaries] { notes_forget(idx, sp, from, m) }
+  notes_forget(idx, sp, from, n.call_arg_order)
+  notes_forget(idx, sp, from, n.call_type_args)
+  notes_forget(idx, sp, from, n.implicit_calls)
+  if n.implicit_calls.length() == 0 { tc.implicit_call_kinds = 0 }
+  notes_forget(idx, sp, from, n.closure_cross)
+  notes_forget(idx, sp, from, n.mg_lock_calls)
+  notes_forget(idx, sp, from, n.infer_pending_inits)
   for k in n.let_infer_targs.keys() { if span_key_from(k, sp) { n.let_infer_targs.remove(k) } }
 }
 
 ///|
-fn notes_forget[V](m : Map[Int64, V], from : Int64) -> Unit {
+fn notes_forget[V](idx : SpanIndex, sp : Span, from : Int64, m : Map[Int64, V]) -> Unit {
   if m.length() == 0 { return }
-  let file = from >> 45
-  for k in m.keys() { if k >= from && k >> 45 == file { m.remove(k) } }
+  let norm_from = if (from & SPAN_IDX_OVERFLOW_BIT) == 0L { from } else {
+    let fid = match idx.file_ids.get(sp.file) { Some(id) => id; None => -1 }
+    if fid < 0 || fid >= 131072 || sp.line >= 4194304 { -1L }
+    else if sp.line < 0 { span_idx_pack_base(fid, 0, 0) }
+    else if sp.col >= 524288 { if sp.line + 1 < 4194304 { span_idx_pack_base(fid, sp.line + 1, 0) } else { -1L } }
+    else { span_idx_pack_base(fid, sp.line, if sp.col < 0 { 0 } else { sp.col }) }
+  }
+  let file = if norm_from >= 0L { norm_from >> 45 } else { -1L }
+  let ov = idx.overflow_spans.length() > 0
+  for k in m.keys() {
+    let drop = if ov && (k & SPAN_IDX_OVERFLOW_BIT) != 0L {
+      let oid = ((k & (SPAN_IDX_OVERFLOW_BIT - 1L)) >> 4).to_int()
+      if oid < idx.overflow_spans.length() {
+        let e = idx.overflow_spans[oid]
+        e.file == sp.file && (e.line > sp.line || e.line == sp.line && e.col >= sp.col)
+      } else { false }
+    } else { norm_from >= 0L && k >= norm_from && k >> 45 == file }
+    if drop { m.remove(k) }
+  }
 }
 
 ///|

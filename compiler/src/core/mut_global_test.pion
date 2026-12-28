@@ -1652,17 +1652,12 @@ test "stub PIR reuse preserves into and repeated method and path taint" {
     #|pub fn clean() -> Int { let t = Token::{ n: 1 }; t.read() + t.read() + take(t) }
   let cr = check_source_files_with_imports("edges", ["a:b#c.pion"], [src], [], true)
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  assert_true(cr.tc.call_into_convs.length() > 0, "missing conversion")
+  assert_true(cr.tc.implicit_calls.length() > 0, "missing conversion")
   for k in ["converted", "methods", "paths"] {
     assert_true(cr.tc.mut_global_exports.contains("f:" + k), k)
   }
   assert_true(!cr.tc.mut_global_exports.contains("f:clean"), "spurious conversion")
-  assert_true(mg_into_lc("a:b#c:12:34#0") == Some(mg_line_col(12, 34)), "span suffix")
-  assert_true(mg_into_lc("bad#0") is None, "unknown format")
   assert_true(mg_parse_nonneg_range("x2147483647:", 1, 11) == Some(2147483647), "maximum Int")
-  for bad in ["a::1#0", "a:1:x#0", "a:2147483648:2#0", "a:1:99999999999999#0"] {
-    assert_true(mg_into_lc(bad) is None, bad)
-  }
   let spawn_src =
     #|pub fn run(w : World) -> Unit {
     #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = converted() }) })
@@ -1813,4 +1808,57 @@ test "mut_global: static trait impl on built-in and alias-shadowed types is trac
     #|}
   let (ok_pos, json_pos, _) = check_one(ok_src)
   assert_true(ok_pos, json_pos)
+}
+
+///|
+test "implicit calls: eq scalar narrowing at overflow col and deferred arg diagnostic order" {
+  let mut pad = " "
+  let mut n = 1
+  while n < 524288 {
+    pad = pad + pad
+    n = n * 2
+  }
+  for expr in ["e == e", "e != e", "[e].contains(e)", "[e].index_of(e) is Some(_)"] {
+    let src =
+      "let LOG : Array[Int] = []\n" +
+      "struct S { n : Int }\n" +
+      "impl Eq for S { fn equal(a : S, b : S) -> Bool { LOG.push(a.n); a.n == b.n } }\n" +
+      "#into fn S::to_int(self : S) -> Int { self.n }\n" +
+      "fn or[T](a : T, into b : T) -> T { ignore(a); b }\n" +
+      "fn f() -> Bool {\n" +
+      "  let mut r = Ok(4)\n" +
+      "  for x in [1, 2] {\n" +
+      "    if r is Err(v) {\n" +
+      "      let e = or(v, S::{ n: 1 })\n" +
+      "      return " + pad + expr + "\n" +
+      "    }\n" +
+      "    r = Err(x)\n" +
+      "  }\n" +
+      "  false\n" +
+      "}\n" +
+      "pub fn main(w : World) -> Int {\n" +
+      "  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ignore(f()) }) })\n" +
+      "  0\n" +
+      "}\n"
+    let (ok, json, ds) = check_one(src)
+    assert_true(ok && !mg_test_has_not_send(ds), "unexpected E_NOT_SEND for " + expr + ": " + json)
+  }
+
+  let order_src =
+    #|let LOG_A : Array[Int] = []
+    #|let LOG_B : Array[Int] = []
+    #|pub enum Live[T] { Is(T); By(() -> T) }
+    #|#into fn Live::of_map[T](f : (Int) -> T) -> Live[T] { LOG_A.push(1); Live::By(fn() -> T { f(5) }) }
+    #|struct Val { n : Int }
+    #|#into fn Val::of(n : Int) -> Val { LOG_B.push(n); Val::{ n } }
+    #|fn keyed[K](into key : Live[K], into extra : Val, probe : K) -> Int { ignore(key); ignore(probe); extra.n }
+    #|pub fn main(w : World) -> Int {
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { ignore(keyed(fn(x) { x + 1 }, 2, 3)) })
+    #|  })
+    #|  0
+    #|}
+  let (ok_o, json_o, ds_o) = check_one(order_src)
+  assert_true(!ok_o && ds_o.length() > 0 && ds_o[0].code == "E_NOT_SEND", "expected E_NOT_SEND: " + json_o)
+  assert_true(ds_o[0].message.contains("LOG_A") && !ds_o[0].message.contains("LOG_B"), "first diag should blame LOG_A: " + ds_o[0].message)
 }
