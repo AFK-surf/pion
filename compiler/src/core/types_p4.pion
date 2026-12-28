@@ -4635,9 +4635,14 @@ fn check_try_expr(
       match env.ret_ty {
         TResult(_, fn_err_ty) => {
           if !ty_compat(fn_err_ty, err_ty) {
-            let ir = resolve_into_conversion(tc, env, err_ty, fn_err_ty, sp)
+            let ir = resolve_into_conversion(tc, env, err_ty, fn_err_ty, sp, sp)
             match ir.conv {
-              Some(conv) => tc.try_into_convs.set(span_idx_intern_base(tc.span_idx, sp), conv)
+              Some(conv) => {
+                tc.try_into_convs.set(span_idx_intern_base(tc.span_idx, sp), conv)
+                // The function returns what this gives. The value of `?` may hold function values as well.
+                rm_note_runs(tc.resolved_method_calls, sp, "=", into_conv_fn(ir.conv))
+                rm_note_runs(tc.resolved_method_calls, sp, "0=", if ty_has_fn_ty(tc, err_ty, []) { into_conv_fn(ir.conv) } else { "" })
+              }
               None =>
                 if !ir.errored {
                   tc_err(
@@ -4655,6 +4660,8 @@ fn check_try_expr(
                   )
                 }
             }
+          } else if uc_has_fn(tc, err_ty) || ty_has_tparam(err_ty) {
+            rm_note_runs(tc.resolved_method_calls, sp, "=", "?")
           }
           if env.mutex_store_returns is Some(rets) && rets.store is MsUpdate {
             let chk_ty = if !is_send_ty(tc, err_ty, []) { err_ty } else { fn_err_ty }
@@ -5579,6 +5586,7 @@ fn check_package_with_imports_mapped_plan_qt(
     impls: Map([]),
     impl_keys: [],
     impls_by_target: Map([]),
+    own_equals: [],
     scale_impl_steps: 0L,
     emit_cache: emit_pkg_cache_new(),
     neg_lit_key: "",
@@ -9871,9 +9879,7 @@ fn check_trait_path_call(
   let at = trait_method_index(info, mem)
   let c_trait = found.canon_name
   // A method that the trait does not declare may be in impls of it.
-  let (params, ptys) = if at >= 0 { (info.decl.methods[at].params, info.methods[at].param_tys) } else {
-    match tc_undeclared_method(tc, c_trait, mem) { Some(fi) => (fi.decl.params, fi.param_tys); None => return None }
-  }
+  if at < 0 && !tc_undeclared_method(tc, c_trait, mem) { return None }
   if at >= 0 && !trait_method_has_recv(info, at) {
     tc_err(tc, sp, "E_TYPE_MISMATCH", "static method `" + name + "` is not called on a value, so nothing says which impl of `" + qual + "` it is",
       "a type before `::" + mem + "`", "the trait `" + qual + "`",
@@ -9882,7 +9888,8 @@ fn check_trait_path_call(
     return Some(TError)
   }
   if args.length() == 0 {
-    check_trait_call_args(tc, env, params, ptys, 0, args, name, sp)
+    tc_err(tc, sp, "E_ARITY_MISMATCH", "`" + name + "` is called without the value whose type has the impl", "that value as the first argument", "no argument",
+      "write the value first: `" + name + "(x, ..)`")
     return Some(TError)
   }
   let (label, x, label_sp) = match args[0] { ENamedArg(n, _, v, nsp) => (n, v, nsp); v => ("", v, sp) }
@@ -9892,7 +9899,7 @@ fn check_trait_path_call(
       "write the value first: `" + name + "(x, ..)`")
     true
   }
-  if at >= 0 && misnamed(params[0]) {
+  if at >= 0 && misnamed(info.decl.methods[at].params[0]) {
     tc_check_arg_values(tc, env, args, 0)
     return Some(TError)
   }
@@ -9900,7 +9907,9 @@ fn check_trait_path_call(
   let root = if env.track_verify_alias { alias_borrow_root(place) } else { "" }
   let pre = root != "" && alias_path_unique(env, mut_place_path(place))
   // What a method that the trait does not declare does with `x`, only the impl for its type says.
-  let p0 = if at >= 0 { params[0] } else { Param::{ ..params[0], is_mut: x is EMutArg(_, _), is_move: false } }
+  let p0 = if at >= 0 { info.decl.methods[at].params[0] } else {
+    Param::{ name: "self", is_mut: x is EMutArg(_, _), is_into: false, is_move: false, ty: TyMissing(sp), label_kind: 0, default_expr: None, span: sp }
+  }
   let ty = check_call_arg(tc, env, Some(p0), x, None, name)
   let proof = pre || (env.track_verify_alias && root == "" && env.last_expr_fresh && !env.last_expr_weak)
   let tname = ty_base_name(ty)

@@ -693,17 +693,23 @@ impl Name for TypeName {
 // unpacked payload or projected field of that constant is invoked, including
 // through the parameter or method receiver it is passed as and the element of a
 // `for` loop over it; a trait method called on a type parameter, `x.m()` or
-// `T::m()`, counts as every method `m` of the package; `dyn`/FFI/cross-package
+// `T::m()`, counts as every method `m` of the package; what an expression runs
+// without naming it counts as called with the functions that it is given: the
+// `Eq::equal` of `==`, `!=`, `contains`, `index_of` and a constant in a pattern,
+// also where a generic function of another package compares (a comparison of a
+// type parameter counts as every `equal` of the package), and the `#into`
+// function that converts an argument or the error of `?`, as if the source called
+// it there; a function returns the error of each `?` in it; `dyn`/FFI/cross-package
 // callbacks, and trait methods called by a generic function of another package,
 // follow source order). Cycles in
 // this static dependency graph are rejected at type-check time with
 // `E_CONST_CYCLE` naming the full cycle chain, and cold/hot incremental CAS
 // builds always agree on initialization order and cycle diagnostics (the
 // untyped incremental pre-check falls back to the full type-checked analysis
-// whenever any `call?:`/`mth?:`/`ctor?:` ambiguity could affect the plan). The
-// computed initialization plan and per-function constant read summaries are
-// hashed into the package unit CAS key (`sigs_hash`) so editing a helper's
-// constant reads invalidates cached `init_all` units.
+// whenever any `call?:`/`mth?:`/`ctor?:`/`run?:` ambiguity could affect the
+// plan). The computed initialization plan and per-function constant read
+// summaries are hashed into the package unit CAS key (`sigs_hash`) so editing a
+// helper's constant reads invalidates cached `init_all` units.
 
 #thread_local
 [pub] let NAME : Type = expr   // per-thread, lazily initialized (see below)
@@ -3121,7 +3127,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_CAPABILITY_MISSING` (`"maybe"`) — inserts `world : World` as the first parameter of the enclosing function; its call sites then report the arity and need a second step passing `world`.
   - `E_NO_IO_VIOLATION` — emitted (with no `edits`) when a `#no_io` / `#render_thread` function, `impl` method, or nested closure accepts/references `World` or calls any `World`-gated IO builtin, runtime primitive, `scope`, or library-mode filesystem IO primitive (`fs_mmap_ro`, `fs_write_atomic_bytes`).
   - `E_GUARD_ELSE_NOT_DIVERGE` — emitted (with advisory `fixit`, no semantic-changing `edits`) when a `guard ... else { ... }` block can fall through without diverging.
-  - `E_CONST_CYCLE` — emitted when top-level `let` initializers in a package form a dependency cycle (directly or through same-package direct function calls), reporting the full cycle path.
+  - `E_CONST_CYCLE` — emitted when top-level `let` initializers in a package form a dependency cycle (directly or through the same-package functions that they call, by name or not), reporting the full cycle path.
   - `E_MISSING_TYPE` (`"machine"`) — inserts the inferred return type (`-> T`) (no edit for an uninferable empty `let` collection: the fix-it names the annotation to add).
   - `E_TYPE_MISMATCH` "cannot assign to immutable variable" (`"machine"`) — `let x` → `let mut x` at the declaration (also for an immutable root passed as `mut <place>`);
     a plain identifier passed to a `mut` parameter gets a `mut ` insertion (`"machine"`).

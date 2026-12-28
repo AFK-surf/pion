@@ -1348,9 +1348,10 @@ pub fn unwrap_pos(x : Int) -> Int {
 
 ### E_CONST_CYCLE
 
-Top-level `let` bindings in a package cannot form a cyclic initialization dependency (directly or through same-package direct function calls).
+Top-level `let` bindings in a package cannot form a cyclic initialization dependency (directly or through the functions of the package that they call).
+What an expression calls without naming it counts too: the `equal` that `==`, `!=`, `contains`, `index_of` or a constant in a pattern runs, and the `#into` function that converts an argument or the error of `?`.
 
-A trait method called on a type parameter, `x.m()` or `T::m()`, counts as every method `m` of the package. If only the `m` of another type reads the `let`, call `m` on the type itself, or compute the value in a function that runs later.
+A trait method called on a type parameter, `x.m()` or `T::m()`, counts as every method `m` of the package, and `a == b` of a type parameter as every `equal`. If only the `m` of another type reads the `let`, call `m` on the type itself, or compute the value in a function that runs later.
 
 ```pion before
 let A : Int = get_b()

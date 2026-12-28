@@ -1072,8 +1072,10 @@ fn sigt_assert_tc_and_ast_parity(
   paths : Array[String],
   sources : Array[String],
   want_cycle : Bool,
+  imported~ : Array[ImportedPkg] = [],
+  may_escalate~ : Bool = false,
 ) -> ConstInitDemandResult {
-  let cr = check_source_files_with_imports(label, paths, sources, [], false)
+  let cr = check_source_files_with_imports(label, paths, sources, imported, false)
   if want_cycle {
     assert_true(
       cr.diagnostics.length() > 0,
@@ -1105,7 +1107,7 @@ fn sigt_assert_tc_and_ast_parity(
   )
   let ast_plan = compute_const_init_plan_from_pkg(cr.pkg)
   assert_true(
-    ast_plan.has_cycle == want_cycle,
+    ast_plan.has_cycle == want_cycle || (may_escalate && ast_plan.has_ambiguous_method),
     label + ": ast-only has_cycle=" + ast_plan.has_cycle.to_string() + " want=" + want_cycle.to_string(),
   )
   demand
@@ -3394,8 +3396,9 @@ fn sigt_assert_cfdef_order(
   sources : Array[String],
   first : String,
   second : String,
+  imported~ : Array[ImportedPkg] = [],
 ) -> Unit {
-  let cr = check_source_files_with_imports(label, paths, sources, [], false)
+  let cr = check_source_files_with_imports(label, paths, sources, imported, false)
   let tc_order = if cr.tc.thread_local_consts.length() > 0 {
     // `#thread_local` packages always take the full typed planner.
     assert_true(
@@ -3404,7 +3407,7 @@ fn sigt_assert_cfdef_order(
     )
     compute_const_init_plan_from_pkg_tc(cr.pkg, cr.tc).order
   } else {
-    sigt_assert_tc_and_ast_parity(label, paths, sources, false).plan.order
+    sigt_assert_tc_and_ast_parity(label, paths, sources, false, imported=imported).plan.order
   }
   assert_true(
     sigt_order_before(tc_order, first, second),
@@ -3537,6 +3540,257 @@ test "cfdef: callables stored in constants order the constants they read" {
   let r_data = sigt_assert_tc_and_ast_parity("cfdef_data", ["data.pion"], [data_src], false)
   assert_true(r_data.stage == 1, "data struct const stage=" + r_data.stage.to_string())
   assert_true(r_data.scanned_fns == 0, "data struct const scanned=" + r_data.scanned_fns.to_string())
+}
+
+///|
+test "sig: an initializer starts after what its comparisons and conversions read" {
+  let dep = check_source_files_with_imports(
+    "dep",
+    ["dep.pion"],
+    [
+      #|pub fn same[T : Eq](a : T, b : T) -> Bool { a == b }
+      #|pub fn via[T](a : T, b : T) -> Bool { [a] == [b] }
+      #|pub struct Box[T] { pub v : T }
+      #|pub fn Box::has[T](self : Box[T], x : T) -> Bool { self.v == x }
+      #|pub struct Two[T] { pub v : T }
+      #|pub struct Wide { pub v : Int }
+      #|#into
+      #|pub fn Wide::of[T : Eq](b : Box[T]) -> Wide { Wide::{ v: if b.v == b.v { 1 } else { 0 } } }
+      #|#into
+      #|pub fn Wide::two[T](b : Two[T]) -> Wide { Wide::{ v: if b.v == b.v { 1 } else { 0 } } }
+      #|#into
+      #|pub fn Wide::num(n : Int) -> Wide { Wide::{ v: n } }
+      #|#into
+      #|pub fn Wide::run(f : () -> Int) -> Wide { Wide::{ v: f() } }
+      #|pub fn wide(into w : Wide) -> Int { w.v }
+      #|pub fn keep[T](a : T) -> T { a }
+      #|pub struct Far { pub n : Int }
+      #|impl Eq for Far { fn equal(self : Far, o : Far) -> Bool { self.n < o.n } }
+      #|pub fn far(n : Int) -> Far { Far::{ n: n } }
+      #|pub struct Holder { pub f : () -> Int }
+      #|impl Eq for Holder { fn equal(self : Holder, o : Holder) -> Bool { (self.f)() == (o.f)() } }
+      ,
+    ],
+    [],
+    true,
+  )
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let imported = [imported_pkg_new("dep", dep.tc)]
+  let common =
+  #|import "dep" as D
+  #|struct P { n : Int }
+  #|impl Eq for P { fn equal(self : P, o : P) -> Bool { self.n + z() == o.n + z() } }
+  #|#derive(Eq)
+  #|struct Q { p : P }
+  #|struct T1 { v : Int }
+  #|struct T2 { v : Int }
+  #|#into
+  #|fn T2::of(a : T1) -> T2 { T2::{ v: a.v + z() } }
+  #|#into
+  #|fn T2::run(f : () -> Int) -> T2 { T2::{ v: f() } }
+  #|#into
+  #|fn T1::wide(self : T1) -> D::Wide { D::Wide::{ v: self.v + z() } }
+  #|fn mk(n : Int) -> P { P::{ n: n } }
+  #|fn ok() -> Int { 1 }
+  #|fn own[T : Eq](a : T, b : T) -> Bool { a == b }
+  #|fn ap(f : (P, P) -> Bool) -> Bool { f(mk(1), mk(1)) }
+  #|fn twice[T](f : (T, T) -> Bool, a : T) -> Bool { f(a, a) }
+  #|fn hand[T](a : T) -> Bool { twice(D::via, a) }
+  #|fn takes(into t : T2) -> Int { t.v }
+  #|fn named(n : Int, into t~ : T2) -> Int { n + t.v }
+  #|fn skips(n : Int, into t~ : T2) -> Int { ignore(t)
+  #|  n }
+  #|fn may(into t? : T2) -> Int { match t { Some(x) => x.v; None => 0 } }
+  #|fn P::take(self : P, into t : T2) -> Int { self.n + t.v }
+  #|fn both(into a : T2, into b : T2) -> Int { a.v + b.v }
+  #|fn fails(r : Result[Int, T1]) -> Result[Int, T2] { Ok(r? + 1) }
+  #|fn binds(r : Result[Int, T1]) -> Result[Int, T2] { let n = r?
+  #|  Ok(n) }
+  #|fn drops(r : Result[Unit, T1]) -> Result[Int, T2] { r?
+  #|  Ok(1) }
+  #|fn ends() -> Result[Int, T2] { let n : Int = Err(T1::{ v: 1 })?
+  #|  Ok(n) }
+  #|fn runs() -> Result[Int, T2] { Err(z)?
+  #|  Ok(1) }
+  #|fn gets() -> Result[Int, () -> Int] { Err(fn() { z() }) }
+  #|fn sums() -> Result[Int, D::Wide] { Ok(gets()? + 1) }
+  #|fn cmps() -> Result[Int, D::Wide] { let n : Int = Err(D::Two::{ v: mk(1) })?
+  #|  Ok(n) }
+  #|struct Fv { f : () -> Int }
+  #|impl Eq for Fv { fn equal(self : Fv, o : Fv) -> Bool { (self.f)() == (o.f)() } }
+  #|trait Run { fn go(self : Self) -> Int; fn mk() -> Self }
+  #|impl Run for Fv { fn go(self : Fv) -> Int { (self.f)() }
+  #|  fn mk() -> Fv { Fv::{ f: z } } }
+  #|#into
+  #|fn T2::any[E : Run](e : E) -> T2 { T2::{ v: e.go() } }
+  #|fn lift[E : Run](r : Result[Int, E]) -> Result[Int, T2] { Ok(r? + 1) }
+  #|fn lifts[E : Run](e : E) -> Result[Int, T2] { ignore(e)
+  #|  let n : Int = Err(E::mk())?
+  #|  Ok(n) }
+  #|struct G { g : () -> Int }
+  #|#into
+  #|fn G::mk(s : T1) -> G { G::{ g: fn() { s.v + z() } } }
+  #|fn calls(into t : G) -> Int { (t.g)() }
+  #|fn callsn(n : Int, into t~ : G) -> Int { n + (t.g)() }
+  #|fn callso(into t? : G) -> Int { match t { Some(x) => (x.g)(); None => 0 } }
+  #|fn P::calls(self : P, into t : G) -> Int { self.n + (t.g)() }
+  #|fn hold(into t : G) -> G { t }
+  #|fn made() -> Result[Int, G] { let n : Int = Err(T1::{ v: 1 })?
+  #|  Ok(n) }
+  #|fn opens(r : Result[Int, G]) -> Int { match r { Ok(n) => n; Err(t) => (t.g)() } }
+  #|fn given() -> Result[Int, () -> Int] { Ok(gets()? + 1) }
+  #|fn gives(r : Result[Int, () -> Int]) -> Int { match r { Ok(n) => n; Err(f) => f() } }
+  #|fn holds() -> Result[() -> Int, Int] { Ok(fn() { z() }) }
+  #|fn keeps() -> Result[Int, D::Wide] { let _f = holds()?
+  #|  Ok(1) }
+  #|trait Mine { fn equal(self : Self, o : Self) -> Bool; fn num(self : Self) -> Int }
+  #|impl Mine for D::Far { fn equal(self : D::Far, o : D::Far) -> Bool { self.n + z() == o.n }
+  #|  fn num(self : D::Far) -> Int { self.n } }
+  #|impl Mine for D::Wide { fn equal(self : D::Wide, o : D::Wide) -> Bool { self.v == o.v }
+  #|  fn num(self : D::Wide) -> Int { self.v + z() } }
+  #|enum Col { Red; Blue }
+  #|impl Eq for Col { fn equal(a : Col, b : Col) -> Bool { ignore((a, b))
+  #|  z() > 0 } }
+  #|let RED : Col = Red
+  #|enum Way { Up; Down }
+  #|let UP : Way = Up
+  #|fn red(c : Col) -> Bool { c is RED }
+  #|fn guards(c : Col) -> Bool { guard c is RED else { return false }
+  #|  true }
+  let inits = [
+    "mk(1) == mk(1)", "mk(1) != mk(1)", "Some(mk(1)) == None", "Q::{ p: mk(1) } == Q::{ p: mk(1) }", "own(mk(1), mk(1))", "ap(own)",
+    "ap(fn(a, b) { a == b })", "takes(T1::{ v: 1 }) > 0", "(T1::{ v: 1 } |> takes()) > 0", "named(1, t=T1::{ v: 1 }) > 0",
+    "may(t=T1::{ v: 1 }) > 0", "takes(fn() { z() }) > 0", "takes(z) > 0", "named(1, t=fn() { z() }) > 0", "skips(1, t=z) > 0", "both(T1::{ v: 1 }, fn() { 1 }) > 0",
+    "fails(Err(T1::{ v: 1 })) is Err(_)", "binds(Err(T1::{ v: 1 })) is Err(_)", "drops(Err(T1::{ v: 1 })) is Err(_)", "ends() is Err(_)",
+    "runs() is Err(_)", "sums() is Err(_)", "cmps() is Err(_)", "Fv::{ f: z } == Fv::{ f: z }", "[Fv::{ f: z }].contains(Fv::{ f: fn() { 1 } })", "[Fv::{ f: ok }] != [Fv::{ f: z }]",
+    "D::wide(D::Box::{ v: mk(1) }) > 0", "D::wide(D::Two::{ v: mk(1) }) > 0", "D::wide(z) > 0",
+    "[mk(1)].contains(mk(1))", "[mk(1)].index_of(mk(1)) is Some(_)", "D::same(mk(1), mk(1))", "D::via((mk(1), 1), (mk(1), 1))",
+    "D::Box::{ v: mk(1) }.has(mk(1))", "ap(D::same)", "ap(D::via)", "hand(mk(1))", "FV(mk(1), mk(1))", "TL", "mk(1).take(T1::{ v: 1 }) > 0",
+    "calls(T1::{ v: 1 }) > 0", "callsn(1, t=T1::{ v: 1 }) > 0", "callso(t=T1::{ v: 1 }) > 0", "mk(1).calls(T1::{ v: 1 }) > 0",
+    "(hold(T1::{ v: 1 }).g)() > 0", "opens(made()) > 0", "gives(given()) > 0", "lift(Err(Fv::{ f: z })) is Err(_)", "lifts(Fv::{ f: ok }) is Err(_)",
+    "D::wide(T1::{ v: 1 }) > 0", "red(Blue)", "guards(Blue)", "Blue is RED", "match (Some(Blue), 1) { (Some(RED), 1) => true; _ => false }",
+  ]
+  for i, init in inits {
+    let label = "unnamed_" + i.to_string() + " " + init
+    let held = if init == "TL" {
+      "#thread_local let TL : Bool = mk(1) == mk(1)\n"
+    } else if init.contains("FV") {
+      "let FV : (P, P) -> Bool = D::same\n"
+    } else {
+      ""
+    }
+    let a = (if init.contains("D::") || held.contains("D::") { "import \"dep\" as D\n" } else { "" }) + held + "let A : Bool = " + init + "\n"
+    let reads = "fn make() -> Int { 41 }\nfn z() -> Int { Z }\nlet Z : Int = make()\n"
+    sigt_assert_cfdef_order(label, ["a.pion", "b.pion", "z.pion"], [a, common + "\n", reads], "Z", "A", imported=imported)
+    // A cycle through it is reported, where the initializer read the zero value.
+    let paths = ["a.pion", "b.pion", "z.pion"]
+    let sources = [a, common + "\n", "fn z() -> Int { if A { 1 } else { 0 } }\n"]
+    if init == "TL" {
+      let cr = check_source_files_with_imports(label, paths, sources, imported, false)
+      assert_true(cr.diagnostics.length() > 0 && cr.diagnostics[0].code == "E_CONST_CYCLE", label + ": expected a cycle, got " + check_result_to_json(cr.diagnostics))
+    } else {
+      let _ = sigt_assert_tc_and_ast_parity(label, paths, sources, true, imported=imported, may_escalate=true)
+    }
+  }
+  // Only what it does run counts: not a method that the program has under the name of what another package runs.
+  for init in ["D::far(1) == D::far(2)", "[D::far(1)].contains(D::far(1))", "D::wide(1) > 0", "D::wide(ok) > 0", "[1] == [1]", "Down == Up", "Down is UP", "D::keep(mk(1)).n > 0", "takes(T2::{ v: 1 }) > 0", "D::same(\"a\", \"b\")", "D::wide(D::Wide::{ v: 1 }) > 0", "keeps() is Ok(_)"] {
+    let a = "import \"dep\" as D\nlet A : Bool = " + init + "\n"
+    let sources = [a, common + "\n", "fn z() -> Int { if A { 1 } else { 0 } }\n"]
+    let _ = sigt_assert_tc_and_ast_parity("unnamed_none " + init, ["a.pion", "b.pion", "z.pion"], sources, false, imported=imported, may_escalate=true)
+  }
+  // In a package that has no such function of its own, those of another one still run.
+  let bare =
+  #|import "dep" as D
+  #|fn ok() -> Int { 1 }
+  #|fn gets() -> Result[Int, () -> Int] { Err(fn() { z() }) }
+  #|fn sums() -> Result[Int, D::Wide] { Ok(gets()? + 1) }
+  #|fn opens(into w : D::Wide) -> Int { ignore(w)
+  #|  1 }
+  for init in ["opens(z) > 0", "opens(fn() { z() }) > 0", "sums() is Err(_)", "D::Holder::{ f: ok } == D::Holder::{ f: z }"] {
+    let a = "import \"dep\" as D\nlet A : Bool = " + init + "\n"
+    let reads = "fn make() -> Int { 41 }\nfn z() -> Int { Z }\nlet Z : Int = make()\n"
+    sigt_assert_cfdef_order("unnamed_bare " + init, ["a.pion", "b.pion", "z.pion"], [a, bare + "\n", reads], "Z", "A", imported=imported)
+  }
+  // Nothing runs unnamed here. A `?` returns the error, not the value, and only the types say which of them holds a function.
+  let plain =
+  #|fn ap(f : () -> Int) -> Int { f() }
+  #|fn gets() -> Result[Int, () -> Int] { Err(fn() { z() }) }
+  #|fn given() -> Result[Int, () -> Int] { Ok(gets()? + 1) }
+  #|fn gives(r : Result[Int, () -> Int]) -> Int { match r { Ok(n) => n; Err(f) => ap(f) } }
+  #|fn local() -> Int { let c = fn() -> Result[Int, () -> Int] { Ok(gets()? + 1) }
+  #|  gives(c()) }
+  #|fn passes[E](f : () -> Result[Int, E]) -> Result[Int, E] { Ok(f()? + 1) }
+  #|fn holds() -> Result[() -> Int, Int] { Ok(fn() { z() }) }
+  #|fn one() -> Result[() -> Int, Int] { Ok(fn() { 1 }) }
+  #|fn keeps() -> Result[() -> Int, Int] { let _f = holds()?
+  #|  one() }
+  #|fn run(r : Result[() -> Int, Int]) -> Int { match r { Ok(f) => ap(f); Err(n) => n } }
+  for init in ["gives(given())", "local()", "gives(passes(gets))", "run(keeps())"] {
+    let paths = ["a.pion", "b.pion", "z.pion"]
+    let a = "let A : Int = " + init + "\n"
+    let runs_z = init != "run(keeps())"
+    if runs_z { sigt_assert_cfdef_order("plain " + init, paths, [a, plain + "\n", "fn make() -> Int { 41 }\nfn z() -> Int { Z }\nlet Z : Int = make()\n"], "Z", "A") }
+    let _ = sigt_assert_tc_and_ast_parity("plain " + init, paths, [a, plain + "\n", "fn z() -> Int { A }\n"], runs_z, may_escalate=true)
+  }
+  // That a file imports a package does not change what the other files see of it.
+  let cr = check_source_files_with_imports("seen", ["f.pion"], ["import \"dep\" as D\npub fn f() -> Bool { D::far(1) == D::far(2) }\n"], imported, false)
+  let resolved = summarize_file_sigs("seen", [emit_file_sig_entries_resolved(cr.pkg.files[0], cr.tc.resolved_method_calls)]).sigs_hash
+  for rows in [emit_file_sig_entries(cr.pkg.files[0]), emit_file_sig_entries_lite(cr.pkg.files[0])] {
+    assert_true(rows.contains("#imports\n") && summarize_file_sigs("seen", [rows]).sigs_hash == resolved, rows)
+  }
+  // The rows of the files do not say what runs unnamed. They are enough where nothing that may run
+  // reads a `let`, or can be given or return a function.
+  let p = "struct P { n : Int }\nimpl Eq for P { fn equal(a : P, b : P) -> Bool { a.n < "
+  let t2 = "struct T2 { v : Int }\n#into\nfn T2::"
+  for c in [
+    ("", true),
+    (p + "b.n } }\n", true),
+    ("struct P[T] { x : T }\nimpl[T : Eq] Eq for P[T] { fn equal(a : P[T], b : P[T]) -> Bool { a.x == b.x } }\n", true),
+    (t2 + "of(n : Int) -> T2 { T2::{ v: n } }\n", true),
+    (p + "D[0] } }\n", false),
+    ("struct F { f : () -> Int }\nenum P { V(Array[F]) }\nfn app(a : P, b : P) -> Bool { false }\nimpl Eq for P { fn equal(a : P, b : P) -> Bool { app(a, b) } }\n", false),
+    ("trait Sh { fn sh(self : Self) -> Int }\nstruct P { d : Array[dyn Sh] }\nimpl Eq for P { fn equal(a : P, b : P) -> Bool { true } }\n", false),
+    (t2 + "of(n : Int) -> T2 { T2::{ v: n + D[0] } }\n", false),
+    (t2 + "run(f : () -> Int) -> T2 { T2::{ v: f() } }\n", false),
+    ("struct T2 { f : () -> Int }\n#into\nfn T2::mk(n : Int) -> T2 { T2::{ f: fn() { n } } }\n", false),
+    ("struct T2[T] { v : T }\n#into\nfn T2::of[T](v : Array[T]) -> T2[T] { T2::{ v: v[0] } }\n", false),
+    ("import \"dep\" as D\n", false),
+  ] {
+    let (fns, enough) = c
+    for init in ["let C : Bool = 1 == 2\n", "#thread_local let TL : Bool = 1 == 2\nlet C : Bool = TL\n"] {
+      let src = fns + init + "let D : Array[Int] = [5]\n"
+      let pr = parse_source("f.pion", src)
+      assert_true(pr.diagnostics.length() == 0, src)
+      assert_true(fns == "" || summarize_file_sigs_try_lite("lite", [emit_file_sig_entries_lite(pr.file)]) is None, src)
+      assert_true(summarize_file_sigs("all", [emit_file_sig_entries(pr.file)]).const_has_ambiguous_method != enough, src)
+    }
+  }
+  assert_true(summarize_file_sigs_try_lite("lite", [emit_file_sig_entries_lite(parse_source("f.pion", "let C : Bool = 1 == 2\n").file)]) is Some(_), "the rows without the functions are enough")
+}
+
+///|
+test "sig: closures nested in blocks stay linear and what they captured is followed" {
+  // The block is walked for what it runs and for its value: each level doubled the closures
+  // of the one inside. A walk that starts them again at each level does not end here.
+  let depth = if sig_get_verify_cb_cache() { 6 } else { 40 }
+  for shape in ["{ let gN = fn() -> Int { BODY }\ngN() }", "let gN = fn() -> Int { BODY }\ngN()", "let hN = { let gN = fn() -> Int { BODY }\ngN }\nhN()", "if n > 0 { let gN = fn() -> Int { BODY }\ngN() } else { 0 }"] {
+    for leaf in ["n", "A"] {
+      let mut body = leaf
+      for i in 0..depth { body = shape.replace("N", i.to_string()).replace("BODY", body) }
+      let src = "fn build(n : Int) -> Int { " + body + " }\nlet A : Int = build(1)\n"
+      let _ = sigt_assert_tc_and_ast_parity("nested " + shape + " " + leaf, ["a.pion"], [src], leaf == "A")
+    }
+  }
+  // What a closure calls is put in its place after the closure is made.
+  for body in [
+    "let h = [ok]\n  let g = fn() -> Int { h[0]() }\n  h[0] = read_z\n  g()",
+    "let h = Holder::{ f: ok }\n  { let g = fn() -> Int { (h.f)() }\n    h.f = read_z\n    g() }",
+    "let mut h = ok\n  { let g = fn() -> Int { h() }\n    h = read_z\n    g() }",
+    "let h = Holder::{ f: ok }\n  let k = { let g = fn() -> Int { (h.f)() }\n    put(h)\n    g }\n  k()",
+  ] {
+    let rest = "struct Holder { mut f : () -> Int }\nfn ok() -> Int { 1 }\nfn read_z() -> Int { Z }\nfn put(h : Holder) -> Unit { h.f = read_z }\nfn make() -> Int { 41 }\nlet Z : Int = make()\n"
+    sigt_assert_cfdef_order("late " + body, ["a.pion", "b.pion"], ["let A : Int = mk()\nfn mk() -> Int { " + body + " }\n", rest], "Z", "A")
+  }
 }
 
 ///|

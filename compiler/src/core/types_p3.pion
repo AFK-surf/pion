@@ -3496,34 +3496,25 @@ fn tc_record_fn_ref(tc : TypeChecker, sp : Span, target : String) -> Unit {
 fn tc_fn_value_ty(
   tc : TypeChecker,
   env : Env,
-  fd : FnDecl,
+  fi : FnInfo,
   callee_name : String,
-  ptys : Array[Ty],
-  rty : Ty,
   expected : Option[Ty],
   sp : Span,
 ) -> Ty {
-  if fd.is_unsafe && tc_unsafe_fn_value(tc, env, sp, callee_name, true) {
+  if fi.decl.is_unsafe && tc_unsafe_fn_value(tc, env, sp, callee_name, true) {
     return TError
   }
-  if fd.type_params.length() == 0 {
-    return TFn(ptys, rty)
+  let fn_ty = TFn(fi.param_tys, fi.ret_ty)
+  if fi.decl.type_params.length() == 0 {
+    return fn_ty
   }
   // This occurrence resolved to the generic fn (not a local of that name):
   // only marked occurrences are refined once their call's types are final.
   tc_let_infer_set(tc, sp, LI_TAG_FNREF, TUnit)
   match expected {
-    Some(TFn(eps, _)) =>
-      if eps.length() == ptys.length() {
-        let exp = match expected {
-          Some(t) => t
-          None => TError
-        }
-        tc_inst_fn_value(tc, env, fd, callee_name, ptys, rty, exp, sp, []).ty
-      } else {
-        TFn(ptys, rty)
-      }
-    _ => TFn(ptys, rty)
+    Some(TFn(eps, er)) if eps.length() == fi.param_tys.length() =>
+      tc_inst_fn_value(tc, env, fi, callee_name, TFn(eps, er), sp, []).ty
+    _ => fn_ty
   }
 }
 
@@ -3535,14 +3526,15 @@ fn tc_fn_value_ty(
 fn tc_inst_fn_value(
   tc : TypeChecker,
   env : Env,
-  fd : FnDecl,
+  fi : FnInfo,
   callee_name : String,
-  ptys : Array[Ty],
-  rty : Ty,
   exp : Ty,
   sp : Span,
   already : Array[String],
 ) -> TcFnValInst {
+  let fd = fi.decl
+  let ptys = fi.param_tys
+  let rty = fi.ret_ty
   let subst : Map[String, Ty] = Map([])
   let subst_modes : Map[String, Int] = Map([])
   match exp {
@@ -3574,7 +3566,7 @@ fn tc_inst_fn_value(
     i = i + 1
   }
   tc_check_type_bounds(tc, env, fd, fresh, sp)
-  tc_push_eq_uses(tc, env, fd, callee_name, fresh, sp)
+  tc_push_eq_uses(tc, env, fi, callee_name, fresh, sp)
   tc_check_scope_targs(tc, fd.type_params, fresh, sp, callee_name)
   if tc.track_mg_tys {
     let targs : Array[Ty] = []
@@ -3862,10 +3854,8 @@ fn tc_refine_fn_values_ex(
             let r = tc_inst_fn_value(
               tc,
               env,
-              fi.decl,
+              fi,
               fi.decl.name,
-              fi.param_tys,
-              fi.ret_ty,
               subst_ty_mask_unbound(fn_ty, fi.decl.type_params, merged),
               sp,
               already,
@@ -4538,7 +4528,7 @@ fn tc_refine_relay(
     k = k + 1
   }
   tc_check_type_bounds(tc, env, cf.decl, fresh, call_sp)
-  tc_push_eq_uses(tc, env, cf.decl, cf.decl.name, fresh, call_sp)
+  tc_push_eq_uses(tc, env, cf, cf.decl.name, fresh, call_sp)
   tc.let_infer.set(key, TTuple(targs))
   if tc.record_analyze || env.in_verify || env.record_pir_tys || tc.track_mg_tys {
     let ck = span_idx_intern_base(tc.span_idx, call_sp)
@@ -4680,11 +4670,13 @@ fn tc_refine_variant_args(
 fn tc_push_eq_uses(
   tc : TypeChecker,
   env : Env,
-  fd : FnDecl,
+  fi : FnInfo,
   callee_name : String,
   subst : Map[String, Ty],
   sp : Span,
+  at~ : Span = sp,
 ) -> Unit {
+  let fd = fi.decl
   if fd.type_params.length() > 0 {
     let subst_copy : Map[String, Ty] = Map([])
     let subst_keys : Array[String] = []
@@ -4713,7 +4705,7 @@ fn tc_push_eq_uses(
   while ti < fd.type_params.length() {
     let tp = fd.type_params[ti]
     match subst.get(tp) {
-      Some(concrete) =>
+      Some(concrete) => {
         tc.eq_uses.push(EqUse::{
           callee_key: span_key(fd.span),
           callee_name: callee_name,
@@ -4724,6 +4716,11 @@ fn tc_push_eq_uses(
           callee_is_verify_opaque: fd.is_verify_opaque,
           span: sp,
         })
+        // What a function of another package compares, no body of this one shows.
+        if fi.is_imported && tc.own_equals.length() > 0 && eq_tparams_has(tc, span_key(fd.span), tp) {
+          tc_record_custom_eq_cross_uses(tc, env.fn_key, concrete, sp, at=at)
+        }
+      }
       None => ()
     }
     ti = ti + 1
@@ -5952,14 +5949,16 @@ struct IntoResolveResult {
 }
 
 ///|
+/// `sp` is what gets converted, for what is reported, and `at` the call or `?` that converts it.
 fn resolve_into_conversion(
   tc : TypeChecker,
   env : Env,
   src_ty : Ty,
   target_ty : Ty,
   sp : Span,
+  at : Span,
 ) -> IntoResolveResult {
-  resolve_into_conversion_impl(tc, env, src_ty, target_ty, target_ty, [], [], false, sp)
+  resolve_into_conversion_impl(tc, env, src_ty, target_ty, target_ty, [], [], false, sp, at)
 }
 
 ///|
@@ -6092,12 +6091,13 @@ fn resolve_into_conversion_open(
   subst : Map[String, Ty],
   is_imported : Bool,
   sp : Span,
+  at : Span,
 ) -> IntoResolveResult {
   let open_tps : Array[String] = []
   let open_target = into_open_target(raw_pty, decl, subst, open_tps)
   let pre_pty = subst_ty(raw_pty, subst)
   if open_tps.length() == 0 {
-    return resolve_into_conversion(tc, env, src_ty, pre_pty, sp)
+    return resolve_into_conversion(tc, env, src_ty, pre_pty, sp, at)
   }
   let none = IntoResolveResult::{ conv: None, errored: false, available_hint: "" }
   match open_target {
@@ -6122,6 +6122,7 @@ fn resolve_into_conversion_open(
     decl.type_bounds,
     is_imported,
     sp,
+    at,
   )
 }
 
@@ -6143,6 +6144,7 @@ fn resolve_into_conversion_impl(
   open_bounds : Array[TypeBound],
   open_imported : Bool,
   sp : Span,
+  at : Span,
 ) -> IntoResolveResult {
   let is_open = open_tps.length() > 0
   let tier1 : Array[IntoCandidate] = []
@@ -6369,12 +6371,12 @@ fn resolve_into_conversion_impl(
       Some(fi) => {
         tc_check_verify_callee(tc, env, fi.decl, c.display_name, sp)
         if fi.decl.type_params.length() > 0 {
-          tc_push_eq_uses(tc, env, fi.decl, c.display_name, c.subst, sp)
+          tc_push_eq_uses(tc, env, fi, c.display_name, c.subst, sp, at=at)
           tc_check_scope_targs(tc, fi.decl.type_params, c.subst, sp, c.display_name)
           for bound in fi.decl.type_bounds {
             if str_arr_contains(bound.traits, "@builtin:Eq") || str_arr_contains(bound.traits, "Eq") {
               match c.subst.get(bound.param) {
-                Some(t) => tc_record_custom_eq_cross_uses(tc, env.fn_key, t, sp)
+                Some(t) => tc_record_custom_eq_cross_uses(tc, env.fn_key, t, sp, at=at)
                 None => ()
               }
             }
@@ -6435,10 +6437,25 @@ fn resolve_into_conversion_impl(
 }
 
 ///|
+/// Records what converts argument `i` of the call at `sp`, if anything does.
+fn tc_set_call_into(tc : TypeChecker, sp : Span, i : Int, conv : Option[IntoConv]) -> Unit {
+  let key = span_key(sp) + "#" + i.to_string()
+  match conv { Some(c) => tc.call_into_convs.set(key, c); None => tc.call_into_convs.remove(key) }
+  rm_note_runs(tc.resolved_method_calls, sp, i.to_string() + "=", into_conv_fn(conv))
+}
+
+///|
+/// The function a conversion runs, "" for none.
+fn into_conv_fn(conv : Option[IntoConv]) -> String {
+  match conv { Some(c) if c.kind != 0 => c.qual + "::" + c.name; _ => "" }
+}
+
+///|
 /// Checks the payload of an `into p? : Option[T]` argument written as `Some(x)`
 /// (`inner_aty` is `x`'s type, `raw_opt_ty` the declared parameter type) and records
-/// any `#into` conversion under `conv_key`. Returns the payload type the parameter
-/// must be unified with, or `None` once a diagnostic has been reported.
+/// any `#into` conversion as that of argument `conv_i` of the call at `conv_sp`. Returns
+/// the payload type the parameter must be unified with, or `None` once a diagnostic has
+/// been reported.
 fn into_check_opt_inner(
   tc : TypeChecker,
   env : Env,
@@ -6448,7 +6465,8 @@ fn into_check_opt_inner(
   decl : FnDecl,
   subst : Map[String, Ty],
   is_imported : Bool,
-  conv_key : String,
+  conv_sp : Span,
+  conv_i : Int,
   mismatch_msg : String,
 ) -> Option[Ty] {
   let raw_inner = match raw_opt_ty {
@@ -6479,10 +6497,11 @@ fn into_check_opt_inner(
     subst,
     is_imported,
     expr_span(inner_arg),
+    conv_sp,
   )
   match ir.conv {
     Some(conv) => {
-      tc.call_into_convs.set(conv_key, conv)
+      tc_set_call_into(tc, conv_sp, conv_i, Some(conv))
       return Some(conv.target_ty)
     }
     None => ()
@@ -8731,10 +8750,10 @@ fn check_fn_call(
         let mut into_errored = false
         let mut into_hint = ""
         if p_is_into && !ty_compat(pty, aty) && !ty_has_unresolved(pty) {
-          let ir = resolve_into_conversion(tc, env, aty, pty, expr_span(args[i]))
+          let ir = resolve_into_conversion(tc, env, aty, pty, expr_span(args[i]), sp)
           match ir.conv {
             Some(conv) => {
-              tc.call_into_convs.set(span_key(sp) + "#" + i.to_string(), conv)
+              tc_set_call_into(tc, sp, i, Some(conv))
               eff_aty = pty
             }
             None => {
@@ -8978,7 +8997,8 @@ fn check_fn_call(
                     finfo.decl,
                     subst,
                     finfo.is_imported,
-                    span_key(sp) + "#" + raw_i.to_string(),
+                    sp,
+                    raw_i,
                     fn_arg_mismatch_msg(finfo.decl, i),
                   )
                   match inner_eff {
@@ -9083,10 +9103,11 @@ fn check_fn_call(
             subst,
             finfo.is_imported,
             expr_span(resolved_args[i]),
+            sp,
           )
           match ir.conv {
             Some(conv) => {
-              tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
+              tc_set_call_into(tc, sp, raw_i, Some(conv))
               eff_aty = conv.target_ty
             }
             None => {
@@ -9122,7 +9143,7 @@ fn check_fn_call(
             let _ = tc.op_keys.pop()
           }
           if raw_i >= 0 {
-            tc.call_into_convs.remove(span_key(sp) + "#" + raw_i.to_string())
+            tc_set_call_into(tc, sp, raw_i, None)
           }
           let exp_p2 : Option[Ty] = Some(
             subst_ty_mask_unbound(finfo.param_tys[i], finfo.decl.type_params, subst),
@@ -9152,10 +9173,11 @@ fn check_fn_call(
               subst,
               finfo.is_imported,
               expr_span(resolved_args[i]),
+              sp,
             )
             match ir.conv {
               Some(conv) => {
-                tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
+                tc_set_call_into(tc, sp, raw_i, Some(conv))
                 eff_aty = conv.target_ty
               }
               None => {
@@ -9294,7 +9316,7 @@ fn check_fn_call(
   }
   // Record instantiations; `resolve_eq_uses` rejects non-comparable ones once
   // every generic body (and its `==` uses) has been checked.
-  tc_push_eq_uses(tc, env, finfo.decl, finfo.decl.name, subst, sp)
+  tc_push_eq_uses(tc, env, finfo, finfo.decl.name, subst, sp)
   // A generic call that may relay fn values (`tc_refine_relay`), with the
   // instantiation its arguments fixed.
   tc_record_gcall(tc, finfo.decl, subst, sp)
@@ -15095,7 +15117,7 @@ fn check_ident_expr(
     Some(finfo) => {
       tc_check_fn_value_params(tc, finfo.decl, name, sp)
       tc_record_fn_ref(tc, sp, tc_qualify_local_name(tc, name))
-      return tc_fn_value_ty(tc, env, finfo.decl, name, finfo.param_tys, finfo.ret_ty, expected, sp)
+      return tc_fn_value_ty(tc, env, finfo, name, expected, sp)
     }
     None => ()
   }
@@ -15219,16 +15241,7 @@ fn check_path_expr(
             let qmi = qualify_fn_info_cached(ipkg, "m:" + q_sub + "::" + mem, mi)
             tc_check_fn_value_params(tc, mi.decl, q_sub + "::" + mem, sp)
             tc_record_fn_ref(tc, sp, ipkg.name + "::" + q_sub + "::" + mem)
-            return tc_fn_value_ty(
-              tc,
-              env,
-              qmi.decl,
-              q_sub + "::" + mem,
-              qmi.param_tys,
-              qmi.ret_ty,
-              expected,
-              sp,
-            )
+            return tc_fn_value_ty(tc, env, qmi, q_sub + "::" + mem, expected, sp)
           }
           None => ()
         }
@@ -15261,7 +15274,7 @@ fn check_path_expr(
           let qfi = qualify_fn_info_cached(ipkg, "f:" + mem, fi)
           tc_check_fn_value_params(tc, fi.decl, mem, sp)
           tc_record_fn_ref(tc, sp, ipkg.name + "::" + mem)
-          return tc_fn_value_ty(tc, env, qfi.decl, mem, qfi.param_tys, qfi.ret_ty, expected, sp)
+          return tc_fn_value_ty(tc, env, qfi, mem, expected, sp)
         }
         None => ()
       }
@@ -15335,7 +15348,7 @@ fn check_path_expr(
       }
       tc_check_fn_value_params(tc, minfo.decl, key, sp)
       tc_record_fn_ref(tc, sp, if has_qual_sep(qual) { key } else { tc.pkg_name + "::" + key })
-      return tc_fn_value_ty(tc, env, minfo.decl, key, minfo.param_tys, minfo.ret_ty, expected, sp)
+      return tc_fn_value_ty(tc, env, minfo, key, expected, sp)
     }
     None => ()
   }

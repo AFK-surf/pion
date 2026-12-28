@@ -33,6 +33,23 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
 }
 
 ///|
+/// Whether a value of a type that `s` names can hold a function, by the rows of the types.
+fn sig_types_may_hold_fn(s : String, rows : Map[String, String], seen : Map[String, Bool]) -> Bool {
+  if s.contains("->") || s.contains("dyn ") { return true }
+  let mut i = 0
+  while i < s.length() {
+    let end = sig_scan_ident_end(s, i)
+    let name = slice_str(s, i, end)
+    if !seen.contains(name) && rows.get(name) is Some(row) {
+      seen.set(name, true)
+      if sig_types_may_hold_fn(row, rows, seen) { return true }
+    }
+    i = end + 1
+  }
+  false
+}
+
+///|
 fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstInitPlan {
   let mut lci = 0
   while lci < file_sigs.length() {
@@ -110,6 +127,10 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
   let cb_pf_slot : Array[String] = []
   let fn_key_idx : Map[String, Int] = Map([])
   let method_name_to_idxs : Map[String, Array[Int]] = Map([])
+  // For `run?:`: the row of each type and `#into` function, and whether the package imports any.
+  let type_rows : Map[String, String] = Map([])
+  let into_rows : Map[String, String] = Map([])
+  let mut has_imports = false
   let fdef_fn : Array[String] = []
   let fdef_param_idx : Array[Int] = []
   let fdef_param_name : Array[String] = []
@@ -147,6 +168,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
           if eend > 5 {
             let ename = slice_str(s, 5, eend)
             local_enums.set(ename, true)
+            type_rows.set(ename, s)
             let lb = sig_find_char(s, 123, eend)
             let rb = sig_find_char(s, 125, if lb >= 0 { lb + 1 } else { eend })
             if lb >= 0 && rb > lb {
@@ -176,6 +198,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
           let send = sig_scan_ident_end(s, 7)
           if send > 7 {
             local_non_enum_types.set(slice_str(s, 7, send), true)
+            type_rows.set(slice_str(s, 7, send), s)
           }
           let lb = sig_find_char(s, 123, send)
           let tparams : Map[String, Bool] = Map([])
@@ -293,6 +316,8 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
           }
         }
       }
+      if line == "#imports" { has_imports = true }
+      if starts_with_str(line, "#into ") && parse_sig_entry_line(line) is Some(entry) { into_rows.set(entry.name, line) }
       if starts_with_str(line, "#cdep ") {
         let p1 = sig_find_char(line, 124, 6)
         if p1 > 6 {
@@ -4509,6 +4534,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
   let in_deg : Array[Int] = []
   let done : Array[Bool] = []
   let mut has_ambiguous_method = false
+  let mut run_matters : Option[Bool] = None
   let mut i = 0
   while i < n_consts {
     deps.push([])
@@ -4563,6 +4589,25 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
         has_ambiguous_method = true
       } else if starts_with_str(cname, "call?:") {
         has_ambiguous_method = true
+      } else if cname == "run?:" {
+        // What may run without a name matters where it reads a constant, or can be given or return a function.
+        if run_matters is None {
+          let mut yes = has_imports
+          let seen : Map[String, Bool] = Map([])
+          let unnamed = method_name_to_idxs.get(".equal").unwrap_or([]).copy()
+          for idx in unnamed {
+            if sig_types_may_hold_fn(slice_str(fn_keys[idx], 0, fn_keys[idx].length() - 7), type_rows, seen) { yes = true }
+          }
+          for k in into_rows.keys() {
+            // One arrow is that of the function itself, and a type parameter may stand for a function.
+            let row = into_rows.get(k).unwrap_or("")
+            if row.split("->").length() > 2 || row.contains(k + "[") || sig_types_may_hold_fn(row.replace("->", ""), type_rows, seen) { yes = true }
+            if fn_key_idx.get(k) is Some(idx) { unnamed.push(idx) }
+          }
+          for idx in unnamed { if fn_ambig[idx] || fn_reach[idx].length() > 0 { yes = true } }
+          run_matters = Some(yes)
+        }
+        if run_matters is Some(true) { has_ambiguous_method = true }
       } else if starts_with_str(cname, ".") {
         let mname_only = slice_str(cname, 1, cname.length())
         if fn_field_names.contains(mname_only) || trait_method_names.contains(mname_only) {
@@ -7400,6 +7445,7 @@ pub struct FileSigsSummary {
 /// in `summarize_file_sigs` is folded into `sigs_hash` fail-closed.
 fn sig_is_known_meta_line(line : String) -> Bool {
   line == "#sig-lite" ||
+  line == "#imports" ||
   starts_with_str(line, GENERIC_BODY_MARK) ||
   starts_with_str(line, "#fnm ") ||
   starts_with_str(line, "#cdep ") ||
@@ -7433,6 +7479,7 @@ fn sig_is_known_meta_at(s : String, pos : Int, end : Int) -> Bool {
     return false
   }
   (end - pos == 9 && sig_starts_with_at(s, pos, end, "#sig-lite")) ||
+  (end - pos == 8 && sig_starts_with_at(s, pos, end, "#imports")) ||
   sig_starts_with_at(s, pos, end, GENERIC_BODY_MARK) ||
   sig_starts_with_at(s, pos, end, "#fnm ") ||
   sig_starts_with_at(s, pos, end, "#fmutlink ") ||
@@ -7635,6 +7682,7 @@ pub fn summarize_file_sigs_try_lite(
 /// bindings that only reach each other stay recursion (a runtime reentry panic).
 fn sig_tl_reads_as_calls(file_sigs : Array[String]) -> Array[String] {
   let tl : Map[String, Bool] = Map([])
+  let mut tl_runs = false
   let mut fi = 0
   while fi < file_sigs.length() {
     if file_sigs[fi].contains("#thread_local const ") {
@@ -7643,6 +7691,8 @@ fn sig_tl_reads_as_calls(file_sigs : Array[String]) -> Array[String] {
       while li < lines.length() {
         if starts_with_str(lines[li], "#thread_local const ") {
           tl.set(extract_sig_name(lines[li], 20), true)
+        } else if starts_with_str(lines[li], "#fdep tl:") && lines[li].contains("run?:") {
+          tl_runs = true
         }
         li = li + 1
       }
@@ -7716,6 +7766,8 @@ fn sig_tl_reads_as_calls(file_sigs : Array[String]) -> Array[String] {
           if dep_fn_key.length() > 0 {
             cur_tl_keys.set(dep_fn_key, true)
           }
+        } else if hit_tl && tl_runs {
+          sig_push_unique_str(calls, "run?:")
         }
         sig_write_dep_line(sb, slice_str(line, 0, 6), slice_str(line, 6, p1), keep, calls)
       } else if starts_with_str(line, "#feff ") {

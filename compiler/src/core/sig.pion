@@ -1086,13 +1086,12 @@ fn sig_collect_pat_const_deps(
         }
       } else if !explicit_ctor {
         if ctx.has_tc {
-          match sig_rm_get(ctx, sp, RM_TAG_PAT_CONST) {
-            Some(ckey) =>
-              if !has_qual_sep(ckey) && !idents.contains(ckey) {
-                idents.set(ckey, true)
-                ident_list.push(ckey)
-              }
-            None => ()
+          if sig_rm_get(ctx, sp, RM_TAG_PAT_CONST) is Some(ckey) {
+            if !has_qual_sep(ckey) && !idents.contains(ckey) {
+              idents.set(ckey, true)
+              ident_list.push(ckey)
+            }
+            let _ = sig_unnamed_calls(sp, [], [], Map([]), calls, call_list, ctx)
           }
         } else if pat_enum == "" {
           let desc = "pat?:" + vname + "@0"
@@ -1147,6 +1146,8 @@ struct SigCbState {
   mut last_local_gen : Int
   mut last_slot_gen : Int
   mut last_cslot_n : Int
+  /// The context that analysed it last.
+  mut seen_ctx_id : Int
 }
 
 ///|
@@ -1220,6 +1221,9 @@ struct SigDepCtx {
   saw_unknown_cslot_op : Array[Bool]
   mut slot_birth : Map[String, Int]
   mut outer_slot_watermark : Int
+  /// In the statements of a block that are walked for the value of the block. The walk for
+  /// what they run analyses the closures in them, once.
+  mut value_walk : Bool
 }
 
 ///|
@@ -1256,6 +1260,84 @@ fn sig_rm_get(ctx : SigDepCtx, sp : Span, tag : Int64) -> Option[String] {
 /// through a trait or a type parameter is what it runs, or `.m`, any method of that name.
 fn sig_path_callee(ctx : SigDepCtx, q : String, m : String, sp : Span) -> String {
   sig_rm_get(ctx, sp, RM_TAG_BARE).unwrap_or(q + "::" + m)
+}
+
+///|
+/// The calls that the expression at `sp` makes without naming the function (`RM_TAG_RUNS`): of an
+/// `equal`, which gets the operands `ops`, and of the `#into` functions its arguments `args` go
+/// through. These are put into the `args` that come back, as if the source called them.
+fn sig_unnamed_calls(
+  sp : Span,
+  args : Array[Expr],
+  ops : Array[Expr],
+  bound : Map[String, Int],
+  calls : Map[String, Bool],
+  call_list : Array[String],
+  ctx : SigDepCtx,
+) -> Array[Expr] {
+  if !ctx.has_tc {
+    // What it runs, if anything, is not known before the check: a row of a constant says so.
+    if starts_with_str(ctx.cur_fn_key, "@ci:") && !calls.contains("run?:") {
+      calls.set("run?:", true)
+      call_list.push("run?:")
+    }
+    return args
+  }
+  if !ctx.resolved_methods.has_runs { return args }
+  guard sig_rm_get(ctx, sp, RM_TAG_RUNS) is Some(runs) else { return args }
+  let out = args.copy()
+  for r in runs.split(",") {
+    let eq = sig_find_char(r, 61, 0)
+    let name = slice_str(r, eq + 1, r.length())
+    if eq > 0 {
+      let i = sig_parse_nonneg_int(slice_str(r, 0, eq))
+      out[i] = match args[i] { ENamedArg(n, o, e, nsp) => ENamedArg(n, o, sig_into_call(name, e), nsp); e => sig_into_call(name, e) }
+      continue
+    }
+    if eq == 0 && name == "?" {
+      sig_collect_ret_expr_targets(args[0], bound, ctx, ctx.ret_targets)
+      continue
+    }
+    if eq == 0 { sig_push_unique_str(ctx.ret_targets, "$ret:" + name) }
+    let desc = sig_format_call_desc(name, if eq < 0 { ops } else { [] }, 0, bound, ctx)
+    // One of another package reads no constant of this one but through the function values it gets.
+    if name != "" && (name != "^" || sig_find_char(desc, 63, 0) > 0) && !calls.contains(desc) {
+      calls.set(desc, true)
+      call_list.push(desc)
+    }
+  }
+  out
+}
+
+///|
+/// What to look at for `e?` at `sp`: `e`, or the call of the `#into` function for its error. The
+/// function that has the `?` returns that error: if `e` may hold a function value, the types say
+/// whether the error does.
+fn sig_try_operand(
+  sp : Span,
+  e : Expr,
+  bound : Map[String, Int],
+  calls : Map[String, Bool],
+  call_list : Array[String],
+  ctx : SigDepCtx,
+) -> Expr {
+  if !ctx.has_tc && !calls.contains("call?:try") {
+    let held : Array[String] = []
+    sig_collect_ret_expr_targets(e, bound, ctx, held)
+    if held.length() > 0 {
+      calls.set("call?:try", true)
+      call_list.push("call?:try")
+    }
+  }
+  sig_unnamed_calls(sp, [e], [e], bound, calls, call_list, ctx)[0]
+}
+
+///|
+/// The call of the `#into` function `name` on `e`, at no place of the source.
+fn sig_into_call(name : String, e : Expr) -> Expr {
+  let at = sig_find_char(name, 58, 0)
+  let (q, m) = if at < 0 { (name, "") } else { (slice_str(name, 0, at), slice_str(name, at + 2, name.length())) }
+  ECall(EPath(q, m, span_new("", 0, 0)), [e], span_new("", 0, 0))
 }
 
 ///|
@@ -1420,6 +1502,7 @@ fn sig_dep_ctx_new(
     saw_unknown_cslot_op: [false],
     slot_birth: Map([]),
     outer_slot_watermark: 1000000000,
+    value_walk: false,
   }
 }
 
@@ -1627,6 +1710,7 @@ fn sig_dep_ctx_child_for_cb(
     saw_unknown_cslot_op: parent.saw_unknown_cslot_op,
     slot_birth: parent.slot_birth,
     outer_slot_watermark: parent.slot_birth.length(),
+    value_walk: false,
   }
 }
 
@@ -4488,63 +4572,33 @@ fn sig_materialize_closure(
   bound : Map[String, Int],
   ctx : SigDepCtx,
 ) -> String {
-  let mut verify_hit = false
-  let st = match ctx.cb_by_site.get(csite) {
-    Some(existing_key) =>
-      match ctx.cb_states.get(existing_key) {
-        Some(existing_st) => {
-          if existing_st.last_ctx_id == ctx.ctx_id &&
-            existing_st.last_local_gen == ctx.local_gen &&
-            existing_st.last_slot_gen == ctx.shared_slot_gen[0] &&
-            existing_st.last_cslot_n == ctx.cslot_order.length() {
-            if SIG_VERIFY_CB_CACHE.load() == 0 {
-              return existing_key
-            }
-            verify_hit = true
-          }
-          existing_st
-        }
-        None => {
-          let cpnames : Array[String] = []
-          let mut cpi0 = 0
-          while cpi0 < cparams.length() {
-            cpnames.push(cparams[cpi0].name)
-            cpi0 = cpi0 + 1
-          }
-          let fresh = SigCbState::{
-            cb_key: existing_key,
-            cpnames: cpnames,
-            idents: Map([]),
-            ident_list: [],
-            calls: Map([]),
-            call_list: [],
-            direct_callp: Map([]),
-            fwd_callp: Map([]),
-            fwd_callp_list: [],
-            mut_param_writes: Map([]),
-            mut_param_fwds: [],
-            mut_param_fwds_seen: Map([]),
-            cb_mut_writes: Map([]),
-            cb_mut_fwds: [],
-            cb_param_calls: [],
-            cb_param_fwds: [],
-            fdep_idx: -1,
-            fcallp_idx: -1,
-            fret_idx: -1,
-            last_ctx_id: -1,
-            last_local_gen: -1,
-            last_slot_gen: -1,
-            last_cslot_n: -1,
-          }
-          ctx.cb_states.set(existing_key, fresh)
-          ctx.cb_order.push(existing_key)
-          sig_bump_fp(ctx)
-          fresh
-        }
-      }
+  let cb_key = match ctx.cb_by_site.get(csite) {
+    Some(k) => k
     None => {
-      let cb_key = "$cb_" + ctx.cb_prefix + ctx.cb_counter.to_string()
+      let k = "$cb_" + ctx.cb_prefix + ctx.cb_counter.to_string()
       ctx.cb_counter = ctx.cb_counter + 1
+      ctx.cb_by_site.set(csite, k)
+      k
+    }
+  }
+  let mut verify_hit = false
+  let st = match ctx.cb_states.get(cb_key) {
+    Some(existing_st) => {
+      if ctx.value_walk && existing_st.seen_ctx_id == ctx.ctx_id {
+        return cb_key
+      }
+      if existing_st.last_ctx_id == ctx.ctx_id &&
+        existing_st.last_local_gen == ctx.local_gen &&
+        existing_st.last_slot_gen == ctx.shared_slot_gen[0] &&
+        existing_st.last_cslot_n == ctx.cslot_order.length() {
+        if SIG_VERIFY_CB_CACHE.load() == 0 {
+          return cb_key
+        }
+        verify_hit = true
+      }
+      existing_st
+    }
+    None => {
       let cpnames : Array[String] = []
       let mut cpi0 = 0
       while cpi0 < cparams.length() {
@@ -4575,8 +4629,8 @@ fn sig_materialize_closure(
         last_local_gen: -1,
         last_slot_gen: -1,
         last_cslot_n: -1,
+        seen_ctx_id: -1,
       }
-      ctx.cb_by_site.set(csite, cb_key)
       ctx.cb_states.set(cb_key, fresh)
       ctx.cb_order.push(cb_key)
       sig_bump_fp(ctx)
@@ -4790,6 +4844,7 @@ fn sig_materialize_closure(
     st.last_slot_gen = -1
     st.last_cslot_n = -1
   }
+  st.seen_ctx_id = ctx.ctx_id
   st.cb_key
 }
 
@@ -4858,8 +4913,13 @@ fn sig_extract_callable_targets(
         true
       }
     }
-    EPath(q, m, _) => {
+    EPath(q, m, sp) => {
       sig_push_unique_str(out, q + "::" + m)
+      if ctx.has_tc && ctx.resolved_methods.has_runs {
+        for r in sig_rm_get(ctx, sp, RM_TAG_RUNS).unwrap_or("").split(",") {
+          if r != "" { sig_push_unique_str(out, r) }
+        }
+      }
       true
     }
     EClosure(cparams, _, cbody, sp) => {
@@ -4871,6 +4931,8 @@ fn sig_extract_callable_targets(
     EBlock(stmts, _) => {
       let local_binds : Array[String] = []
       let mut tail_exact = false
+      let outer_walk = ctx.value_walk
+      ctx.value_walk = true
       let mut i = 0
       while i < stmts.length() {
         let is_last = i + 1 == stmts.length()
@@ -4913,12 +4975,14 @@ fn sig_extract_callable_targets(
           }
           SExpr(tail_e, _) =>
             if is_last {
+              ctx.value_walk = outer_walk
               tail_exact = sig_extract_callable_targets(tail_e, bound, ctx, out, fwd_params)
             }
           _ => ()
         }
         i = i + 1
       }
+      ctx.value_walk = outer_walk
       let mut li = 0
       while li < local_binds.length() {
         sig_bound_pop(bound, local_binds[li])
@@ -6205,9 +6269,12 @@ fn sig_collect_expr_deps(
       | EField(inner, _, _)
       | EMove(inner, _)
       | EAs(inner, _, _)
-      | ETry(inner, _)
       | ENamedArg(_, _, inner, _) => {
         root = inner
+        unwrap = true
+      }
+      ETry(inner, sp) => {
+        root = sig_try_operand(sp, inner, bound, calls, call_list, ctx)
         unwrap = true
       }
       _ => ()
@@ -6285,9 +6352,12 @@ fn sig_collect_expr_deps(
         | EField(inner, _, _)
         | EMove(inner, _)
         | EAs(inner, _, _)
-        | ETry(inner, _)
         | ENamedArg(_, _, inner, _) => {
           cur = inner
+          unw = true
+        }
+        ETry(inner, sp) => {
+          cur = sig_try_operand(sp, inner, bound, calls, call_list, ctx)
           unw = true
         }
         _ => ()
@@ -6296,7 +6366,7 @@ fn sig_collect_expr_deps(
     match cur {
       EIdent(name, _) =>
         sig_handle_ident_dep(name, bound, idents, ident_list, calls, call_list, ctx)
-      EBinary(op, l, r, _) =>
+      EBinary(op, l, r, sp) =>
         if op == "&&" {
           let mut has_pbinds = false
           match l {
@@ -6360,6 +6430,7 @@ fn sig_collect_expr_deps(
             w_binds.push(empty_binds)
           }
         } else {
+          if op == "==" || op == "!=" { let _ = sig_unnamed_calls(sp, [], [l, r], bound, calls, call_list, ctx) }
           if !sig_is_no_dep_leaf(r) {
             w_kind.push(0)
             w_expr.push(r)
@@ -6464,6 +6535,7 @@ fn sig_collect_expr_deps(
         }
       }
       ECall(callee, args, sp) => {
+        let args = sig_unnamed_calls(sp, args, [], bound, calls, call_list, ctx)
         if sig_is_ctor_call(callee, sp, bound, ctx) {
           if !ctx.has_tc {
             match callee {
@@ -6698,6 +6770,8 @@ fn sig_collect_expr_deps(
         }
       }
       EMethodCall(recv, mname, args, sp) => {
+        let ops = if (mname == "contains" || mname == "index_of") && args.length() == 1 { [recv, args[0]] } else { [] }
+        let args = sig_unnamed_calls(sp, args, ops, bound, calls, call_list, ctx)
         let mut is_field_call = false
         let mut field_tf_key = mname
         let target = match sig_rm_get(ctx, sp, RM_TAG_BARE) {
@@ -7895,8 +7969,12 @@ fn sig_collect_local_let_init_deps(
   while more {
     more = false
     match cur {
-      EMove(x, _) | EAs(x, _, _) | ETry(x, _) => {
+      EMove(x, _) | EAs(x, _, _) => {
         cur = x
+        more = true
+      }
+      ETry(x, sp) => {
+        cur = sig_try_operand(sp, x, bound, calls, call_list, ctx)
         more = true
       }
       _ => ()
