@@ -570,81 +570,122 @@ fn qbe_map_method_key_uses(
   if mk.starts_with("@field::") || mk.starts_with("__builtin__::") {
     return false
   }
-  let qp1 = split_qual_name(mk)
-  if qp1.prefix != "" && has_qual_sep(qp1.name) {
-    let pkg_qual = qp1.prefix
-    let sub_mk = qp1.name
-    if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
-      match g.tc.methods.get(sub_mk) {
-        Some(mi) =>
-          if mi.decl.type_params.length() > 0 &&
-            qbe_fn_uses_map_inner(g, mi, "", visited, visited_list, cycle_flag) {
-            return true
-          }
-        None => ()
-      }
-    }
-    match lookup_imported_pkg_transitive(g.tc, pkg_qual) {
-      Some(ipkg) => {
-        let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
-        match ipkg.tc.methods.get(sub_mk) {
-          Some(mi) =>
-            if mi.decl.type_params.length() > 0 &&
-              qbe_fn_uses_map_inner(g, mi, callee_pkg, visited, visited_list, cycle_flag) {
-              return true
-            }
-          None => ()
+  qbe_method_key_fn(g, cur_tc, mk) is Some((mi, mp)) &&
+    mi.decl.type_params.length() > 0 &&
+    qbe_fn_uses_map_inner(g, mi, mp, visited, visited_list, cycle_flag)
+}
+
+///|
+fn qbe_ty_has_bound_eq(
+  g : QbeGen, ty : Ty, depth : Int, ty_seen : Map[String, Bool],
+  visited : Map[String, Bool], visited_list : Array[String], cycle_flag : Array[Bool],
+) -> Bool {
+  if !qbe_ty_has_param(ty) { return false }
+  if depth > 64 { return true }
+  match ty {
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      qbe_ty_has_bound_eq(g, e, depth + 1, ty_seen, visited, visited_list, cycle_flag)
+    TResult(a, b) =>
+      qbe_ty_has_bound_eq(g, a, depth + 1, ty_seen, visited, visited_list, cycle_flag) ||
+      qbe_ty_has_bound_eq(g, b, depth + 1, ty_seen, visited, visited_list, cycle_flag)
+    TTuple(es) => { for e in es { if qbe_ty_has_bound_eq(g, e, depth + 1, ty_seen, visited, visited_list, cycle_flag) { return true } }; false }
+    TStruct(name, targs) | TEnum(name, targs) => {
+      if qbe_lookup_builtin_eq_impl(g, ty) is Some(ii) {
+        if ii.decl.type_bounds.length() > 0 { return true }
+        if ii.methods.get("equal") is Some(eq_fi) {
+          let eq_pkg = qbe_norm_mono_pkg(g, ii.pkg_name)
+          if qbe_fn_uses_map_inner(g, eq_fi, eq_pkg, visited, visited_list, cycle_flag) { return true }
+          if !qbe_fn_body_has_eq(g, eq_fi, eq_pkg) { return false }
+          for a in targs { if qbe_ty_has_bound_eq(g, a, depth + 1, ty_seen, visited, visited_list, cycle_flag) { return true } }
         }
-        match cur_tc.methods.get(mk) {
-          Some(mi) =>
-            if mi.decl.type_params.length() > 0 &&
-              qbe_fn_uses_map_inner(g, mi, callee_pkg, visited, visited_list, cycle_flag) {
-              return true
-            }
-          None => ()
+        return false
+      }
+      let sk = g.mono_pkg + ":" + ty_to_string(ty)
+      if ty_seen.contains(sk) { return false }
+      ty_seen.set(sk, true)
+      let (tps, ftys, sp) = match ty {
+        TStruct(_, _) => match qbe_lookup_struct_info_with_pkg(g, name) { Some((si, p)) => (si.decl.type_params, si.field_tys, p); None => return false }
+        _ => match qbe_lookup_enum_info_with_pkg(g, name) {
+          Some((ei, p)) => { let fs : Array[Ty] = []; for v in ei.variants { for f in v.field_tys { fs.push(f) } }; (ei.decl.type_params, fs, p) }
+          None => return false
         }
       }
-      None => ()
+      let saved = g.mono_pkg; g.mono_pkg = sp; let subst = make_subst(tps, targs); let mut hit = false
+      for ft in ftys { if qbe_ty_has_bound_eq(g, subst_ty(ft, subst), depth + 1, ty_seen, visited, visited_list, cycle_flag) { hit = true; break } }
+      g.mono_pkg = saved; hit
     }
-    return false
-  }
-  match cur_tc.methods.get(mk) {
-    Some(mi) =>
-      mi.decl.type_params.length() > 0 &&
-      qbe_fn_uses_map_inner(g, mi, g.mono_pkg, visited, visited_list, cycle_flag)
-    None => false
+    _ => false
   }
 }
 
 ///|
 fn qbe_stmts_have_map(
-  g : QbeGen,
-  depth : Int,
-  visited : Map[String, Bool],
-  visited_list : Array[String],
-  cycle_flag : Array[Bool],
-  stmts : Array[Stmt],
+  g : QbeGen, depth : Int, visited : Map[String, Bool],
+  visited_list : Array[String], cycle_flag : Array[Bool], stmts : Array[Stmt],
 ) -> Bool {
   let cur_tc = qbe_cur_tc(g)
-  qbe_ast_any_stmts(
-    stmts,
-    depth,
-    128,
-    true,
-    fn(e, _d) {
+  let ty_of = fn(ex : Expr) { let x = match ex { ENamedArg(_, _, y, _) => y; y => y }; match tc_expr_ty_or_lit(cur_tc, x) { Some(t) => Some(t); None => qbe_probe_expr_ty(g, x) } }
+  let has_beq = fn(ex : Expr) { ty_of(ex) is Some(t) && qbe_ty_has_bound_eq(g, t, 0, Map([]), visited, visited_list, cycle_flag) }
+  let conv_uses = fn(conv : IntoConv, src_opt : Option[Ty]) {
+    let fp = if conv.kind == 1 {
+      qbe_method_key_fn(g, cur_tc, canon_target_type_name(cur_tc, conv.qual) + "::" + conv.name)
+    } else if conv.kind == 2 {
+      match src_opt {
+        Some(TStruct(sn, _)) | Some(TEnum(sn, _)) | Some(TOption(TStruct(sn, _))) | Some(TOption(TEnum(sn, _))) =>
+          qbe_lookup_method_info_with_pkg(g, sn, conv.name)
+        _ => None
+      }
+    } else { None }
+    fp is Some((fi, fpkg)) && fi.decl.type_params.length() > 0 && (
+      qbe_fn_uses_map_inner(g, fi, fpkg, visited, visited_list, cycle_flag) ||
+      (qbe_fn_body_has_eq(g, fi, fpkg) && src_opt is Some(st) && qbe_ty_has_bound_eq(g, st, 0, Map([]), visited, visited_list, cycle_flag))
+    )
+  }
+  let into_uses = fn(args : Array[Expr], sp : Span) {
+    if cur_tc.call_into_convs.length() == 0 { return false }
+    let sk = span_key(sp) + "#"
+    for i in 0..<args.length() {
+      if cur_tc.call_into_convs.get(sk + i.to_string()) is Some(c) && conv_uses(c, ty_of(args[i])) { return true }
+    }
+    false
+  }
+  let call_uses = fn(fi : FnInfo, fpkg : String, args : Array[Expr], sp : Span, ps : Int) {
+    if fi.decl.type_params.length() > 0 && qbe_fn_body_has_eq(g, fi, fpkg) {
+      for a in args { if has_beq(a) { return true } }
+    }
+    if fi.has_default {
+      let saved = g.mono_pkg; g.mono_pkg = fpkg; let mut hit = false
+      for pi in mg_omitted_defaults(cur_tc, fi.decl.params, args, sp, ps) {
+        if fi.decl.params[pi].default_expr is Some(de) &&
+          qbe_stmts_have_map(g, depth + 1, visited, visited_list, cycle_flag, [SExpr(de, sp)]) { hit = true; break }
+      }
+      g.mono_pkg = saved
+      if hit { return true }
+    }
+    false
+  }
+  qbe_ast_any_stmts(stmts, depth, 128, true, fn(e, _d) {
       match e {
-        EIdent(cname, _) => {
-          if cname == "Map" {
-            return 1
+        EBinary(op, l, r, _) => if (op == "==" || op == "!=") && (has_beq(l) || has_beq(r)) { 1 } else { 0 }
+        ETry(inner, sp) =>
+          if tc_try_into_get(cur_tc, sp) is Some(c) && conv_uses(c, match ty_of(inner) { Some(TResult(_, et)) => Some(et); _ => None }) { 1 } else { 0 }
+        ECall(callee, args, sp) => {
+          if into_uses(args, sp) { return 1 }
+          match callee {
+            EIdent(cname, _) => if cur_tc.fns.get(cname) is Some(fi) && call_uses(fi, g.mono_pkg, args, sp, 0) { return 1 }
+            EPath(qual, mem, _) => match resolve_alias_pkg(cur_tc, qual) {
+              Some(ipkg) => if ipkg.tc.fns.get(mem) is Some(fi) && call_uses(fi, qbe_norm_mono_pkg(g, ipkg.name), args, sp, 0) { return 1 }
+              None => if qbe_method_key_fn(g, cur_tc, canon_target_type_name(cur_tc, qual) + "::" + mem) is Some((fi, fp)) && call_uses(fi, fp, args, sp, 0) { return 1 }
+            }
+            _ => ()
           }
+          0
+        }
+        EIdent(cname, _) => {
+          if cname == "Map" { return 1 }
           match cur_tc.fns.get(cname) {
             Some(cf) =>
-              if cf.decl.type_params.length() > 0 &&
-                qbe_fn_uses_map_inner(g, cf, g.mono_pkg, visited, visited_list, cycle_flag) {
-                1
-              } else {
-                -1
-              }
+              if cf.decl.type_params.length() > 0 && qbe_fn_uses_map_inner(g, cf, g.mono_pkg, visited, visited_list, cycle_flag) { 1 } else { -1 }
             None => -1
           }
         }
@@ -653,62 +694,40 @@ fn qbe_stmts_have_map(
             return 1
           }
           match resolve_alias_pkg(cur_tc, qual) {
-            Some(ipkg) =>
-              match ipkg.tc.fns.get(mem) {
-                Some(fi) =>
-                  if fi.decl.type_params.length() > 0 &&
-                    qbe_fn_uses_map_inner(g, fi, ipkg.name, visited, visited_list, cycle_flag) {
-                    1
-                  } else {
-                    -1
-                  }
-                None => -1
-              }
+            Some(ipkg) => match ipkg.tc.fns.get(mem) {
+              Some(fi) =>
+                if fi.decl.type_params.length() > 0 && qbe_fn_uses_map_inner(g, fi, ipkg.name, visited, visited_list, cycle_flag) { 1 } else { -1 }
+              None => -1
+            }
             None => -1
           }
         }
         EAs(_, ty, _) => if qbe_type_expr_has_map(g, ty) { 1 } else { 0 }
-        EMethodCall(obj, mname, _, sp) => {
-          match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
+        EMethodCall(obj, mname, args, sp) => {
+          if (mname == "contains" || mname == "index_of") && (match ty_of(obj) {
+            Some(TArray(et)) | Some(TFixedArray(et)) | Some(TImmArray(et)) => qbe_ty_has_bound_eq(g, et, 0, Map([]), visited, visited_list, cycle_flag)
+            _ => false
+          }) { return 1 }
+          if into_uses(args, sp) { return 1 }
+          let fp = match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
             Some(mk) =>
-              if qbe_map_method_key_uses(g, cur_tc, mk, visited, visited_list, cycle_flag) {
-                return 1
-              }
-            None => {
-              let recv_ty_opt = match tc_expr_ty_or_lit(cur_tc, obj) {
-                Some(t) => Some(t)
-                None => qbe_probe_expr_ty(g, obj)
-              }
-              match recv_ty_opt {
-                Some(TStruct(sname, _)) | Some(TEnum(sname, _)) =>
-                  match qbe_lookup_method_info(g, sname, mname) {
-                    Some(mi) => {
-                      let q_prefix = qual_prefix(sname)
-                      let mpkg = if q_prefix != "" { q_prefix } else { g.mono_pkg }
-                      if mi.decl.type_params.length() > 0 &&
-                        qbe_fn_uses_map_inner(g, mi, mpkg, visited, visited_list, cycle_flag) {
-                        return 1
-                      }
-                    }
-                    None => ()
-                  }
-                _ => ()
-              }
+              if mk.starts_with("@field::") || mk.starts_with("__builtin__::") { None } else { qbe_method_key_fn(g, cur_tc, mk) }
+            None => match ty_of(obj) {
+              Some(TStruct(sname, _)) | Some(TEnum(sname, _)) => qbe_lookup_method_info_with_pkg(g, sname, mname)
+              _ => None
             }
           }
+          if fp is Some((mi, mp)) && (
+            (mi.decl.type_params.length() > 0 && (
+              qbe_fn_uses_map_inner(g, mi, mp, visited, visited_list, cycle_flag) ||
+              (qbe_fn_body_has_eq(g, mi, mp) && has_beq(obj))
+            )) || call_uses(mi, mp, args, sp, 1)
+          ) { return 1 }
           0
         }
         EClosure(ps, rty, _, _) => {
-          if qbe_type_expr_has_map(g, rty) {
-            return 1
-          }
-          let mut i = 0
-          while i < ps.length() {
-            if qbe_type_expr_has_map(g, ps[i].ty) {
-              return 1
-            }
-            i = i + 1
-          }
+          if qbe_type_expr_has_map(g, rty) { return 1 }
+          for p in ps { if qbe_type_expr_has_map(g, p.ty) { return 1 } }
           0
         }
         _ => 0
@@ -716,8 +735,7 @@ fn qbe_stmts_have_map(
     },
     fn(st, _d) {
       match st {
-        SLet(_, _, ty, _, _) | SLetTuple(_, ty, _, _) =>
-          if qbe_type_expr_has_map(g, ty) { 1 } else { 0 }
+        SLet(_, _, ty, _, _) | SLetTuple(_, ty, _, _) => if qbe_type_expr_has_map(g, ty) { 1 } else { 0 }
         _ => 0
       }
     },
@@ -738,7 +756,7 @@ fn qbe_fn_uses_map_inner(
 ) -> Bool {
   let fd = finfo.decl
   let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
-  let vkey = norm_pkg + "::" + fd.receiver_type + "::" + fd.name
+  let vkey = qbe_generic_decl_key(g, finfo, norm_pkg)
   match g.fn_uses_map_cache.get(vkey) {
     Some(cached) => return cached
     None => ()
@@ -796,21 +814,21 @@ fn qbe_fn_uses_map_inner(
 
 ///|
 fn qbe_fn_uses_map(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
-  let fd = finfo.decl
   let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
   let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let k = qbe_generic_decl_key(g, finfo, norm_pkg)
   let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
   if (flags & 4096) != 0 { return (flags & 8192) != 0 }
-  let vkey = norm_pkg + "::" + fd.receiver_type + "::" + fd.name
-  match g.fn_uses_map_cache.get(vkey) {
+  match g.fn_uses_map_cache.get(k) {
     Some(cached) => return cached
     None => ()
   }
   let visited : Map[String, Bool] = Map::new()
   let visited_list : Array[String] = []
   let cycle_flag : Array[Bool] = [false]
+  let saved_subst = g.cur_type_subst; g.cur_type_subst = Map([])
   let res = qbe_fn_uses_map_inner(g, finfo, mpkg, visited, visited_list, cycle_flag)
+  g.cur_type_subst = saved_subst
   let cur = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
   ctc.emit_cache.fn_mono_flags.set(k, cur | 4096 | (if res { 8192 } else { 0 }))
   if !res {
@@ -927,9 +945,9 @@ fn qbe_method_key_fn(g : QbeGen, cur_tc : TypeChecker, mk : String) -> Option[(F
         None => ()
       }
     }
-    let ipkg_opt = match resolve_alias_pkg(cur_tc, qp.prefix) {
+    let ipkg_opt = match lookup_imported_pkg_transitive(g.tc, qp.prefix) {
       Some(ip) => Some(ip)
-      None => lookup_imported_pkg_transitive(g.tc, qp.prefix)
+      None => resolve_alias_pkg(cur_tc, qp.prefix)
     }
     match ipkg_opt {
       Some(ipkg) => {
