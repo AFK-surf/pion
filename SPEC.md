@@ -1885,6 +1885,10 @@ Ordinary compilation never runs it.
   - `Refines.spec` carries a contract of the model over to the program.
   - Both are statements of partial correctness: a panic and a run without end are allowed, also where the model has none.
     That a program returns is proved with the total weakest precondition (`TWP`, for example `Px.soundk.second_or.total` in `tests/soundness/lean/Spec.lean`).
+  - `PionLean.Audit.audit` (`lean/PionLean/Audit.lean`, imported by the project that calls it) checks what Lean does not: no axiom but Lean's three under anything kept by hand, a `ref` for every function of a model (one in a class or an instance too),
+    each `ref` a refinement for all arguments (its premises are only how the values lie in the heap, cells that are disjoint, constants, the code of the package, and a defined division where the project names the function and the divisor),
+    and nothing defined by hand where the translation belongs (`Px`).
+    It tells what is kept by hand by the module that a constant is from, not by its name.
   - A model is part of the proof, kept by hand and never regenerated: `tests/lean/models` holds those of the programs proved here, `tests/lean/proofs/<Name>Refine.lean` the refinements and `<Name>Program.lean` the theorems about the programs.
 - **Gate.** `scripts/test-lean.sh` checks that the compiler and `std` translate completely, that Lean accepts the output for the packages of `tests/lean/extract-pkgs.txt` and the proofs about it without `sorry`,
   and that every `c_*` function of the packages of its `run` lines has the same result natively and in Lean.

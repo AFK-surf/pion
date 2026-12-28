@@ -13,6 +13,8 @@ set -eu
 #   2. `lake build` of PionLean, the translations (Pt, Px), the models
 #      (tests/lean/models) and the proofs (tests/lean/proofs): 0 errors, and
 #      `sorry`, `admit`, `bv_decide` and `native_decide` are rejected;
+#      `PionProofs.AuditChecks` runs `PionLean.Audit` on the models and proofs,
+#      and `PionProofs.AuditFinds` on faults that it has to find;
 #   3. `#print axioms` of every theorem in CheckAxioms.lean: only `propext`,
 #      `Classical.choice`, `Quot.sound`;
 #   4. every `c_*` of the packages of `run` runs natively, in a process of its
