@@ -11173,6 +11173,244 @@ static void test_st_slab_parent_first_reuse(void) {
     printf("  [PASS] test_st_slab_parent_first_reuse\n");
 }
 
+typedef struct RcInDropNode {
+    struct RcInDropNode *next;
+    int *drops;
+    int *bad;
+    int *nested_seen;
+    int expect_nested;
+} RcInDropNode;
+
+static void rc_in_drop_check_fn(void *obj) {
+    RcInDropNode *n = (RcInDropNode *)obj;
+    if (pion_rc_in_drop() != 1) (*n->bad)++;
+    (*n->drops)++;
+    if (n->next) {
+        int before = pion_rc_in_drop();
+        if (before != 1) (*n->bad)++;
+        pion_rc_dec(n->next);
+        int after = pion_rc_in_drop();
+        if (after != 1) (*n->bad)++;
+        if (n->expect_nested && before == 1 && after == 1) (*n->nested_seen)++;
+    }
+}
+
+static const PionTypeOps g_rc_in_drop_ops = { rc_in_drop_check_fn, NULL };
+
+static void rc_in_drop_check_suite(int use_ops) {
+    assert(pion_rc_in_drop() == 0);
+    uint16_t tag = use_ops ? (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_OPS) : PION_TAG_STRUCT;
+    PionDropFn df = use_ops ? (PionDropFn)(const void *)&g_rc_in_drop_ops : rc_in_drop_check_fn;
+
+    int drops = 0, bad = 0, nested_seen = 0;
+    /* Nested drop: depth 2 -> 1 -> 0 */
+    RcInDropNode *inner = (RcInDropNode *)pion_alloc(sizeof(RcInDropNode), tag, df);
+    RcInDropNode *outer = (RcInDropNode *)pion_alloc(sizeof(RcInDropNode), tag, df);
+    inner->drops = &drops; inner->bad = &bad; inner->nested_seen = &nested_seen;
+    outer->drops = &drops; outer->bad = &bad; outer->nested_seen = &nested_seen;
+    outer->next = inner;
+    outer->expect_nested = 1;
+    pion_rc_dec(outer);
+    assert(drops == 2 && bad == 0 && nested_seen == 1);
+    assert(pion_rc_in_drop() == 0);
+
+    /* Deep chain (> 64): covers direct recursion and pion_drop_worklist_drain */
+    drops = 0; bad = 0; nested_seen = 0;
+    RcInDropNode *head = NULL;
+    for (int i = 0; i < 160; i++) {
+        RcInDropNode *n = (RcInDropNode *)pion_alloc(sizeof(RcInDropNode), tag, df);
+        n->next = head;
+        n->drops = &drops;
+        n->bad = &bad;
+        n->nested_seen = &nested_seen;
+        head = n;
+    }
+    pion_rc_dec(head);
+    assert(drops == 160 && bad == 0);
+    assert(pion_rc_in_drop() == 0);
+
+    /* Element dropped via pion_arr_drop keeps drop.depth > 0 */
+    drops = 0; bad = 0; nested_seen = 0;
+    void *arr = pion_arr_new(1, 1);
+    RcInDropNode *elem = (RcInDropNode *)pion_alloc(sizeof(RcInDropNode), tag, df);
+    elem->drops = &drops; elem->bad = &bad; elem->nested_seen = &nested_seen;
+    pion_arr_push(arr, (int64_t)(uintptr_t)elem);
+    pion_rc_dec(elem);
+    pion_rc_dec(arr);
+    assert(drops == 1 && bad == 0);
+    assert(pion_rc_in_drop() == 0);
+}
+
+static void test_st_rc_in_drop(void) {
+    assert(pion_mt_flag == 0u);
+    rc_in_drop_check_suite(0);
+    rc_in_drop_check_suite(1);
+    printf("[PASS] st_rc_in_drop\n");
+}
+
+typedef struct {
+#ifdef _WIN32
+    CRITICAL_SECTION mu;
+    CONDITION_VARIABLE cv;
+#else
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+#endif
+    int in_drop;
+    int release;
+    int observed_inside;
+    int observer_saw;
+    int cold_saw;
+} RcInDropSync;
+
+static void rc_in_drop_sync_lock(RcInDropSync *s) {
+#ifdef _WIN32
+    EnterCriticalSection(&s->mu);
+#else
+    pthread_mutex_lock(&s->mu);
+#endif
+}
+
+static void rc_in_drop_sync_unlock(RcInDropSync *s) {
+#ifdef _WIN32
+    LeaveCriticalSection(&s->mu);
+#else
+    pthread_mutex_unlock(&s->mu);
+#endif
+}
+
+static void rc_in_drop_sync_wait(RcInDropSync *s) {
+#ifdef _WIN32
+    SleepConditionVariableCS(&s->cv, &s->mu, INFINITE);
+#else
+    pthread_cond_wait(&s->cv, &s->mu);
+#endif
+}
+
+static void rc_in_drop_sync_broadcast(RcInDropSync *s) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&s->cv);
+#else
+    pthread_cond_broadcast(&s->cv);
+#endif
+}
+
+typedef struct {
+    RcInDropSync *sync;
+} RcInDropPauseObj;
+
+static void rc_in_drop_pause_fn(void *obj) {
+    RcInDropPauseObj *p = (RcInDropPauseObj *)obj;
+    RcInDropSync *s = p->sync;
+    int d0 = pion_rc_in_drop();
+    rc_in_drop_sync_lock(s);
+    s->observed_inside = d0;
+    s->in_drop = 1;
+    rc_in_drop_sync_broadcast(s);
+    while (!s->release) rc_in_drop_sync_wait(s);
+    rc_in_drop_sync_unlock(s);
+    assert(pion_rc_in_drop() == 1);
+}
+
+static void rc_in_drop_worker_body(RcInDropSync *s) {
+    assert(pion_rc_in_drop() == 0);
+    RcInDropPauseObj *o = (RcInDropPauseObj *)pion_alloc(sizeof(RcInDropPauseObj), PION_TAG_STRUCT, rc_in_drop_pause_fn);
+    o->sync = s;
+    pion_rc_dec(o);
+    assert(pion_rc_in_drop() == 0);
+}
+
+static void rc_in_drop_cold_body(RcInDropSync *s) {
+    /* Very first Pion call on a fresh OS thread: must return 0 without crashing. */
+    s->cold_saw = pion_rc_in_drop();
+}
+
+#ifdef _WIN32
+static DWORD WINAPI rc_in_drop_worker_thread(LPVOID arg) {
+    rc_in_drop_worker_body((RcInDropSync *)arg);
+    return 0;
+}
+static DWORD WINAPI rc_in_drop_cold_thread(LPVOID arg) {
+    rc_in_drop_cold_body((RcInDropSync *)arg);
+    return 0;
+}
+#else
+static void *rc_in_drop_worker_thread(void *arg) {
+    rc_in_drop_worker_body((RcInDropSync *)arg);
+    return NULL;
+}
+static void *rc_in_drop_cold_thread(void *arg) {
+    rc_in_drop_cold_body((RcInDropSync *)arg);
+    return NULL;
+}
+#endif
+
+static void test_mt_rc_in_drop(void) {
+    assert(pion_mt_flag != 0u);
+    assert(pion_rc_in_drop() == 0);
+
+    /* Cold thread that has never touched Pion returns 0 on first call. */
+    RcInDropSync sync;
+    memset(&sync, 0, sizeof(sync));
+    sync.cold_saw = -1;
+    sync.observed_inside = -1;
+    sync.observer_saw = -1;
+#ifdef _WIN32
+    InitializeCriticalSection(&sync.mu);
+    InitializeConditionVariable(&sync.cv);
+    HANDLE cold_th = CreateThread(NULL, 0, rc_in_drop_cold_thread, &sync, 0, NULL);
+    assert(cold_th != NULL);
+    assert(WaitForSingleObject(cold_th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(cold_th);
+#else
+    assert(pthread_mutex_init(&sync.mu, NULL) == 0);
+    assert(pthread_cond_init(&sync.cv, NULL) == 0);
+    pthread_t cold_th;
+    assert(pthread_create(&cold_th, NULL, rc_in_drop_cold_thread, &sync) == 0);
+    assert(pthread_join(cold_th, NULL) == 0);
+#endif
+    assert(sync.cold_saw == 0);
+
+    /* Worker inside drop_fn sees 1 while observer thread concurrently sees 0. */
+#ifdef _WIN32
+    HANDLE wk_th = CreateThread(NULL, 0, rc_in_drop_worker_thread, &sync, 0, NULL);
+    assert(wk_th != NULL);
+#else
+    pthread_t wk_th;
+    assert(pthread_create(&wk_th, NULL, rc_in_drop_worker_thread, &sync) == 0);
+#endif
+    rc_in_drop_sync_lock(&sync);
+    while (!sync.in_drop) rc_in_drop_sync_wait(&sync);
+    sync.observer_saw = pion_rc_in_drop();
+    sync.release = 1;
+    rc_in_drop_sync_broadcast(&sync);
+    rc_in_drop_sync_unlock(&sync);
+#ifdef _WIN32
+    assert(WaitForSingleObject(wk_th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(wk_th);
+    DeleteCriticalSection(&sync.mu);
+#else
+    assert(pthread_join(wk_th, NULL) == 0);
+    pthread_cond_destroy(&sync.cv);
+    pthread_mutex_destroy(&sync.mu);
+#endif
+    assert(sync.observed_inside == 1);
+    assert(sync.observer_saw == 0);
+
+    /* MT nested drop, >64 worklist drain, array drop, and PION_FLAG_DROP_OPS. */
+    rc_in_drop_check_suite(0);
+    rc_in_drop_check_suite(1);
+
+    /* Same checks while running under an active task tid (pion_rc_set_tid). */
+    uint64_t tid = pion_rc_new_tid();
+    pion_rc_set_tid(tid);
+    rc_in_drop_check_suite(0);
+    rc_in_drop_check_suite(1);
+    pion_rc_set_tid(0);
+    assert(pion_rc_in_drop() == 0);
+    printf("[PASS] mt_rc_in_drop\n");
+}
+
 #ifdef PION_TEST_SCOPE_REAP_HOOK
 extern size_t pion_test_slab_vm_page_count(void);
 extern size_t pion_test_slab_lists(void);
@@ -18148,6 +18386,7 @@ int main(int argc, char **argv) {
     test_w1_string_span_map_entry();
     test_cli_bounded_line_io();
     test_st_slab_parent_first_reuse();
+    test_st_rc_in_drop();
     test_st_frozen_array_med_trim_drop();
     test_st_med32k_cache_cap();
     test_mutex_try_lock("st");
@@ -18195,6 +18434,7 @@ int main(int argc, char **argv) {
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
     test_mt_deep_freeze_and_tls_hotpaths();
     test_mt_set_tid();
+    test_mt_rc_in_drop();
     test_mt_mutex_try_lock();
     test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);

@@ -767,6 +767,18 @@ PION_MINSIZE void pion_rc_set_tid(uint64_t tid) {
     tls->tl_cap = task ? 0u : ed->tl_cap;
 }
 
+static PionThreadTLS g_main_tls;
+
+/* Non-zero while this OS thread is running a drop_fn or draining its drop
+ * worklist. Calls pion_tls_raw() so ST callers skip TLV lookup and cold MT
+ * threads read zero-initialized TLS without initializing Pion thread state. */
+PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_rc_in_drop(void) {
+    PionThreadTLS *tls = atomic_load_explicit(&g_pion_mt, memory_order_relaxed)
+        ? pion_tls_raw()
+        : &g_main_tls;
+    return tls->drop.depth != 0u ? 1 : 0;
+}
+
 #if PION_USE_SLAB
 
 #define PION_SLAB_CLASSES      18u
@@ -1180,6 +1192,12 @@ static _Atomic(size_t) g_lvm_pg;
 #define PION_LVM_OP_ALLOC      ((void *)0)
 #define PION_LVM_OP_ALLOC_ZERO ((void *)(uintptr_t)2)
 
+typedef struct PionLvmHdr {
+    size_t sz;
+    struct PionLvmHdr *next;
+} PionLvmHdr;
+_Static_assert(sizeof(PionLvmHdr) <= PION_LVM_PREFIX, "lvm hdr fits prefix");
+
 /* Unified large-VM helper:
  *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (64-byte size prefix, 4-slot 64 MiB best-fit <=1.5x LRU cache)
  *   ptr == PION_LVM_OP_ALLOC_ZERO : same, guaranteed zero-filled (fresh mmap skips memset; cache hit zeroes `bytes`)
@@ -1204,9 +1222,8 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
     const size_t slot_max = (size_t)32u << 20;
     if ((uintptr_t)ptr > (uintptr_t)PION_LVM_OP_ALLOC_ZERO) {
         char *base = (char *)ptr - PION_LVM_PREFIX;
-        size_t sz = *(size_t *)base;
-        void *evicted[PION_LVM_SLOTS];
-        unsigned n = 0;
+        size_t sz = ((PionLvmHdr *)base)->sz;
+        PionLvmHdr *evicted = NULL;
         int cache = sz <= slot_max;
         /* Move live bytes into the cache under the stats lock. */
         if (cache) slab_pages_lock();
@@ -1223,17 +1240,21 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
                 if (!item.p) break;
                 used += item.sz;
                 if (i == PION_LVM_SLOTS - 1u || used > (64u << 20)) {
-                    evicted[n++] = item.p;
+                    PionLvmHdr *node = (PionLvmHdr *)item.p;
+                    node->next = evicted;
+                    evicted = node;
                     item.p = NULL;
                 }
             }
             slab_pages_unlock();
         } else {
-            evicted[n++] = base;
+            evicted = (PionLvmHdr *)base;
+            evicted->next = NULL;
         }
-        while (n) {
-            void *evict = evicted[--n];
-            size_t esz = *(size_t *)evict;
+        while (evicted) {
+            PionLvmHdr *evict = evicted;
+            evicted = evict->next;
+            size_t esz = evict->sz;
             if (munmap(evict, esz) == 0) {
                 pion_heap_uncharge(esz);
 #ifdef PION_PROF
@@ -1281,7 +1302,7 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
             return NULL;
         }
         base = (char *)p;
-        *(size_t *)base = need;
+        ((PionLvmHdr *)base)->sz = need;
         atomic_fetch_add_explicit(&g_lvm_live, (int64_t)need, memory_order_relaxed);
 #ifdef PION_PROF
         pion_prof_on_reserved_add(need);
@@ -2589,7 +2610,7 @@ done:
 PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, int32_t count) {
     if (!out || count <= 0) return;
 #if PION_USE_SLAB
-    static int64_t vals[15]; /* under slab_pages_lock() */
+    int64_t vals[15];
     slab_pages_lock();
     memset(vals, 0, sizeof(vals));
     int main_active = 0;
@@ -2601,22 +2622,24 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
     vals[0] = (int64_t)g_slab_vm.mapped_pages;
     vals[1] = (int64_t)PION_SLAB_CHUNK_BYTES;
 #endif
-    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
-        if (is_main) {
-            main_active |= ((uintptr_t)g_main_slab.local_free[cls] |
-                           (uintptr_t)g_main_slab.remote_head[cls]
+    if (is_main) {
+        for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
+            if ((uintptr_t)g_main_slab.local_free[cls] |
+                (uintptr_t)g_main_slab.remote_head[cls]
 #ifdef PION_SLAB_VM
-                           | (uintptr_t)g_main_slab.bump[cls]
+                | (uintptr_t)g_main_slab.bump[cls]
 #endif
-                          ) != 0u;
+                ) { main_active = 1; break; }
         }
+    }
 #ifndef PION_SLAB_VM
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
         for (void *h = atomic_load_explicit(&g_slab_vm.remote[cls], memory_order_relaxed);
              h; h = pion_slab_get_list_next(h)) {
             vals[3]++;
         }
-#endif
     }
+#endif
     /* Every registered thread, then the main slab (counted only when it is in use). */
 #ifdef PION_SLAB_VM
     for (PionSlabTLS *u = pion_slab_all(); u; u = u->tls_next) {
@@ -2660,10 +2683,10 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
     }
     vals[12] = lvm_c;
 #endif
+    slab_pages_unlock();
     for (int32_t i = 0; i < count; ++i) {
         out[i] = i < 15 ? vals[i] : 0;
     }
-    slab_pages_unlock();
 #else
     memset(out, 0, (size_t)count * sizeof(int64_t));
 #endif
