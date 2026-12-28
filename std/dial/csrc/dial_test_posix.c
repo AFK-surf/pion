@@ -251,3 +251,8 @@ int32_t pion_dial_test_note(const char *line) {
     fflush(stderr);
     return 0;
 }
+
+/* Windows-only WSAEADDRINUSE retry state-machine test. */
+int32_t pion_dial_test_addrinuse_retry(void) {
+    return 0;
+}

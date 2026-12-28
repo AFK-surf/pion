@@ -1206,16 +1206,7 @@ fail:
   return NULL;
 }
 
-/* Windows can spuriously return WSAENOBUFS once when an ephemeral port
- * allocation wraps past an occupied port (e.g. 65534); retry once with no
- * wait so genuine exhaustion still surfaces WSAENOBUFS. */
-static int win_connect_once(SOCKET s, const struct sockaddr *addr, int len) {
-  int rc = connect(s, addr, len);
-  if (rc != 0 && WSAGetLastError() == WSAENOBUFS) {
-    rc = connect(s, addr, len);
-  }
-  return rc;
-}
+#include "tls_win_connect.h"
 
 void *pion_tls_connect_ex(
     const char *host,
@@ -1254,77 +1245,9 @@ void *pion_tls_connect_ex(
   }
 
   ULONGLONG deadline = connect_timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)connect_timeout_ms : 0;
-  SOCKET sock = INVALID_SOCKET;
   int timed_out = 0;
   int last_wsa = 0;
-  for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-    SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (s == INVALID_SOCKET) {
-      last_wsa = WSAGetLastError();
-      continue;
-    }
-    if (connect_timeout_ms <= 0) {
-      if (win_connect_once(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
-        sock = s;
-        break;
-      }
-      last_wsa = WSAGetLastError();
-      closesocket(s);
-    } else {
-      ULONGLONG now = GetTickCount64();
-      if (now >= deadline) {
-        closesocket(s);
-        timed_out = 1;
-        break;
-      }
-      u_long nb = 1;
-      ioctlsocket(s, FIONBIO, &nb);
-      int cr = win_connect_once(s, ai->ai_addr, (int)ai->ai_addrlen);
-      if (cr == 0) {
-        nb = 0;
-        ioctlsocket(s, FIONBIO, &nb);
-        sock = s;
-        break;
-      }
-      int werr = WSAGetLastError();
-      if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS) {
-        last_wsa = werr;
-        closesocket(s);
-        continue;
-      }
-      ULONGLONG rem = deadline - now;
-      fd_set wfds, efds;
-      FD_ZERO(&wfds);
-      FD_ZERO(&efds);
-      FD_SET(s, &wfds);
-      FD_SET(s, &efds);
-      struct timeval tv;
-      tv.tv_sec = (long)(rem / 1000ULL);
-      tv.tv_usec = (long)((rem % 1000ULL) * 1000ULL);
-      int sr = select(0, NULL, &wfds, &efds, &tv);
-      if (sr == 0) {
-        closesocket(s);
-        timed_out = 1;
-        break;
-      }
-      if (sr < 0) {
-        last_wsa = WSAGetLastError();
-        closesocket(s);
-        continue;
-      }
-      int so_err = 0;
-      int slen = (int)sizeof(so_err);
-      if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) != 0 || so_err != 0) {
-        last_wsa = so_err ? so_err : WSAGetLastError();
-        closesocket(s);
-        continue;
-      }
-      nb = 0;
-      ioctlsocket(s, FIONBIO, &nb);
-      sock = s;
-      break;
-    }
-  }
+  SOCKET sock = tls_win_connect_addrs(res, connect_timeout_ms, deadline, &timed_out, &last_wsa);
   freeaddrinfo(res);
 
   if (sock == INVALID_SOCKET) {
