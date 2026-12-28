@@ -36,6 +36,20 @@ instance : Codec Str where
   decode v := (Codec.decode v).map Str.mk
   decode_encode s := by simp [Codec.decode_encode]
 
+/-- The `n` numbers of a long table, the first one in the lowest bits of `t`: one number of any
+    size costs Lean less than a list literal of a thousand elements. -/
+def Rt.words (ty : Aeneas.Std.UScalarTy) (n t : Nat) : List (Aeneas.Std.UScalar ty) :=
+  (List.range n).map fun i => ⟨BitVec.ofNat _ (t >>> (ty.numBits * i))⟩
+def Rt.swords (ty : Aeneas.Std.IScalarTy) (n t : Nat) : List (Aeneas.Std.IScalar ty) :=
+  (List.range n).map fun i => ⟨BitVec.ofNat _ (t >>> (ty.numBits * i))⟩
+
+@[simp] theorem Rt.words_length (ty n t) : (Rt.words ty n t).length = n := by simp [Rt.words]
+@[simp] theorem Rt.swords_length (ty n t) : (Rt.swords ty n t).length = n := by simp [Rt.swords]
+theorem Rt.words_getElem (ty : Aeneas.Std.UScalarTy) (n t i : Nat) (h) :
+    (Rt.words ty n t)[i]'h = ⟨BitVec.ofNat _ (t >>> (ty.numBits * i))⟩ := by simp [Rt.words]
+theorem Rt.swords_getElem (ty : Aeneas.Std.IScalarTy) (n t i : Nat) (h) :
+    (Rt.swords ty n t)[i]'h = ⟨BitVec.ofNat _ (t >>> (ty.numBits * i))⟩ := by simp [Rt.swords]
+
 /-- The address of a heap object. What it points to is not in the type, so that types that
     refer to each other through the heap need no recursion; `Obj`, `Arr` and `Dict` say it
     in signatures. -/

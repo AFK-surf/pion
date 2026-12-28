@@ -39,7 +39,7 @@ theorem Pt.borrow_cert_core.BorrowCertStep.mk.make {H : Heap} {F6 : Locs} {x0 : 
   exact by
     intro l h; (try simp only [Locs.or] at h)
     exact h6.dom l h
-macro "pclose_BorrowCertStep_mk" : tactic => `(tactic| exact Pt.borrow_cert_core.BorrowCertStep.mk.make (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by prep))
+macro "pclose_borrow_cert_core_BorrowCertStep_mk" : tactic => `(tactic| exact Pt.borrow_cert_core.BorrowCertStep.mk.make (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by prep))
 theorem Pt.borrow_cert_core.BorrowCertStep.point.same {H : Heap} {F : Locs} {x : _root_.borrow_cert_core.BorrowCertStep} {y : Pt.borrow_cert_core.BorrowCertStep} (h : H.rep F x y) : x.point = y.point := (by cases x; cases y; exact (Pt.borrow_cert_core.BorrowCertStep.mk.inv h).1)
 theorem Pt.borrow_cert_core.BorrowCertStep.coverage.same {H : Heap} {F : Locs} {x : _root_.borrow_cert_core.BorrowCertStep} {y : Pt.borrow_cert_core.BorrowCertStep} (h : H.rep F x y) : x.coverage = y.coverage := (by cases x; cases y; exact (Pt.borrow_cert_core.BorrowCertStep.mk.inv h).2.1)
 theorem Pt.borrow_cert_core.BorrowCertStep.borrow_rebind.same {H : Heap} {F : Locs} {x : _root_.borrow_cert_core.BorrowCertStep} {y : Pt.borrow_cert_core.BorrowCertStep} (h : H.rep F x y) : x.borrow_rebind = y.borrow_rebind := (by cases x; cases y; exact (Pt.borrow_cert_core.BorrowCertStep.mk.inv h).2.2.1)
@@ -67,7 +67,7 @@ theorem Pt.borrow_cert_core.BorrowCertQuery.mk.make {H : Heap} {F9 F11 F17 : Loc
   exact by
     intro l h; (try simp only [Locs.or] at h)
     repeat' first | exact h9.dom l h | exact h11.dom l h | exact h17.dom l h | rcases h with h | h
-macro "pclose_BorrowCertQuery_mk" : tactic => `(tactic| exact Pt.borrow_cert_core.BorrowCertQuery.mk.make (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by prep) (by peq) (by prep) (by peq) (by peq) (by peq) (by peq) (by peq) (by prep))
+macro "pclose_borrow_cert_core_BorrowCertQuery_mk" : tactic => `(tactic| exact Pt.borrow_cert_core.BorrowCertQuery.mk.make (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by peq) (by prep) (by peq) (by prep) (by peq) (by peq) (by peq) (by peq) (by peq) (by prep))
 theorem Pt.borrow_cert_core.BorrowCertQuery.stmts_len.same {H : Heap} {F : Locs} {x : _root_.borrow_cert_core.BorrowCertQuery} {y : Pt.borrow_cert_core.BorrowCertQuery} (h : H.rep F x y) : x.stmts_len = y.stmts_len := (by cases x; cases y; exact (Pt.borrow_cert_core.BorrowCertQuery.mk.inv h).1)
 theorem Pt.borrow_cert_core.BorrowCertQuery.has_tail.same {H : Heap} {F : Locs} {x : _root_.borrow_cert_core.BorrowCertQuery} {y : Pt.borrow_cert_core.BorrowCertQuery} (h : H.rep F x y) : x.has_tail = y.has_tail := (by cases x; cases y; exact (Pt.borrow_cert_core.BorrowCertQuery.mk.inv h).2.1)
 theorem Pt.borrow_cert_core.BorrowCertQuery.limit_excl.same {H : Heap} {F : Locs} {x : _root_.borrow_cert_core.BorrowCertQuery} {y : Pt.borrow_cert_core.BorrowCertQuery} (h : H.rep F x y) : x.limit_excl = y.limit_excl := (by cases x; cases y; exact (Pt.borrow_cert_core.BorrowCertQuery.mk.inv h).2.2.1)

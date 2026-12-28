@@ -68,6 +68,116 @@ theorem i8_count {y : Std.I8} {m : Nat} (h0 : 0 ≤ y.val) (h1 : y.val < m) : y.
 theorem u32_count {y : Std.U32} {m : Nat} (h : y.val < m) : y.bv.toNat % m = y.val := Nat.mod_eq_of_lt h
 theorem u64_count {y : Std.U64} {m : Nat} (h : y.val < m) : y.bv.toNat % m = y.val := Nat.mod_eq_of_lt h
 
+/-! A shift by a count within the width, as an `if`: what a proof that knows the count rewrites with. -/
+theorem I32.shl_if (x : Std.I32) (y : Std.I32) :
+    I32.shl x y = if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv <<< y.val.toNat⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 32)⟩ := by
+  split
+  · next h => rw [I32.shl, i32_count (m := 32) h.1 (by omega)]
+  · rfl
+theorem I32.shr_if (x : Std.I32) (y : Std.I32) :
+    I32.shr x y = if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else
+      ok ⟨x.bv.sshiftRight (y.bv.toNat % 32)⟩ := by
+  split
+  · next h => rw [I32.shr, i32_count (m := 32) h.1 (by omega)]
+  · rfl
+theorem I64.shl_if (x : Std.I64) (y : Std.I64) :
+    I64.shl x y = if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv <<< y.val.toNat⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [I64.shl, i64_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem I64.shr_if (x : Std.I64) (y : Std.I64) :
+    I64.shr x y = if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else
+      ok ⟨x.bv.sshiftRight (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [I64.shr, i64_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem I64.shl_i32_if (x : Std.I64) (y : Std.I32) :
+    I64.shl_i32 x y = if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv <<< y.val.toNat⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [I64.shl_i32, i32_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem I64.shr_i32_if (x : Std.I64) (y : Std.I32) :
+    I64.shr_i32 x y = if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else
+      ok ⟨x.bv.sshiftRight (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [I64.shr_i32, i32_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem U32.shl_if (x : Std.U32) (y : Std.U32) :
+    U32.shl x y = if y.val < 32 then ok ⟨x.bv <<< y.val⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 32)⟩ := by
+  split
+  · next h => rw [U32.shl, u32_count (m := 32) h]
+  · rfl
+theorem U32.shr_if (x : Std.U32) (y : Std.U32) :
+    U32.shr x y = if y.val < 32 then ok ⟨x.bv >>> y.val⟩ else
+      ok ⟨x.bv >>> (y.bv.toNat % 32)⟩ := by
+  split
+  · next h => rw [U32.shr, u32_count (m := 32) h]
+  · rfl
+theorem U32.shl_i32_if (x : Std.U32) (y : Std.I32) :
+    U32.shl_i32 x y = if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv <<< y.val.toNat⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 32)⟩ := by
+  split
+  · next h => rw [U32.shl_i32, i32_count (m := 32) h.1 (by omega)]
+  · rfl
+theorem U32.shr_i32_if (x : Std.U32) (y : Std.I32) :
+    U32.shr_i32 x y = if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv >>> y.val.toNat⟩ else
+      ok ⟨x.bv >>> (y.bv.toNat % 32)⟩ := by
+  split
+  · next h => rw [U32.shr_i32, i32_count (m := 32) h.1 (by omega)]
+  · rfl
+theorem U64.shl_if (x : Std.U64) (y : Std.U64) :
+    U64.shl x y = if y.val < 64 then ok ⟨x.bv <<< y.val⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [U64.shl, u64_count (m := 64) h]
+  · rfl
+theorem U64.shr_if (x : Std.U64) (y : Std.U64) :
+    U64.shr x y = if y.val < 64 then ok ⟨x.bv >>> y.val⟩ else
+      ok ⟨x.bv >>> (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [U64.shr, u64_count (m := 64) h]
+  · rfl
+theorem U64.shl_i32_if (x : Std.U64) (y : Std.I32) :
+    U64.shl_i32 x y = if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv <<< y.val.toNat⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [U64.shl_i32, i32_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem U64.shr_i32_if (x : Std.U64) (y : Std.I32) :
+    U64.shr_i32 x y = if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv >>> y.val.toNat⟩ else
+      ok ⟨x.bv >>> (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [U64.shr_i32, i32_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem I8.shl_if (x : Std.I8) (y : Std.I8) :
+    I8.shl x y = if 0 ≤ y.val ∧ y.val < 8 then ok ⟨x.bv <<< y.val.toNat⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [I8.shl, i8_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem I8.shr_if (x : Std.I8) (y : Std.I8) :
+    I8.shr x y = if 0 ≤ y.val ∧ y.val < 8 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else
+      ok ⟨x.bv.sshiftRight (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [I8.shr, i8_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem I8.shl_i32_if (x : Std.I8) (y : Std.I32) :
+    I8.shl_i32 x y = if 0 ≤ y.val ∧ y.val < 8 then ok ⟨x.bv <<< y.val.toNat⟩ else
+      ok ⟨x.bv <<< (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [I8.shl_i32, i32_count (m := 64) h.1 (by omega)]
+  · rfl
+theorem I8.shr_i32_if (x : Std.I8) (y : Std.I32) :
+    I8.shr_i32 x y = if 0 ≤ y.val ∧ y.val < 8 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else
+      ok ⟨x.bv.sshiftRight (y.bv.toNat % 64)⟩ := by
+  split
+  · next h => rw [I8.shr_i32, i32_count (m := 64) h.1 (by omega)]
+  · rfl
+
 @[step] theorem I32.shl_spec (x : Std.I32) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 32) :
     I32.shl x y ⦃ z => z.bv = x.bv <<< y.val.toNat ⦄ := by
   unfold I32.shl

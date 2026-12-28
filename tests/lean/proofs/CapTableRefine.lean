@@ -34,7 +34,7 @@ theorem Pt.captable.CapTable.closeNew {H : Heap} {x : _root_.captable.CapTable} 
       · cases h; unfold Heap.at at h0; rw [h0]; exact Option.some_ne_none _
       · exact r0.dom l h⟩
 macro_rules | `(tactic| pobj_open $h) => `(tactic| replace $h := Pt.captable.CapTable.open $h)
-macro "pclose_CapTable" : tactic => `(tactic| first
+macro "pclose_captable_CapTable" : tactic => `(tactic| first
   | exact Pt.captable.CapTable.close (by assumption) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by assumption)
   | exact Pt.captable.CapTable.close1 (by assumption) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
   | exact Pt.captable.CapTable.closeNew (by assumption) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by heap_disj))

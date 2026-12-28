@@ -1819,6 +1819,7 @@ Ordinary compilation never runs it.
   - Where Lean has no declaration for a recursive type (generic types that contain each other, a type inside an argument of another generic type, or one defined through itself with other arguments), the field that closes the circle is a `Val`:
     the encoding of the value, which is decoded where the program reads the field or matches on it.
   - A constant is made once, in the order in which the compiled program makes it, unless its initializer is made of literals only: then it is written out.
+    A list or a string that is not UTF-8 of more than 256 numbers is written as one hexadecimal number (`Rt.words`, `Rt.swords`: the first element in the lowest bits), since Lean takes minutes to read a list literal of thousands of elements.
   - `Array`, `FixedArray`, `Bytes`, `StringBuilder`, `Map`, `Mutex`, `Channel`, `AtomicInt`, an object with a `mut` field and a variable that a closure writes are heap cells; all else is a value.
     A container is one cell, so two threads that use different elements of one array at the same time race.
   - A function value is a name in the code table and what it captured; calls through one, calls between mutually recursive functions, `spawn` and callbacks from C go through that table.
@@ -3635,12 +3636,21 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Not to be confused with `pionc docs` (§5.11), the built-in language quick reference.
 
 
-### 5.5 `pionc extract-lean --out <dir> [--pkg <name>]... [--locked] [--offline] [--json] [<path>]`
+### 5.5 `pionc extract-lean --out <dir> [--pkg <name>]... [--only <pkg>::<name>]... [--locked] [--offline] [--json] [<path>]`
 - `<path>`: a file, a package directory or a workspace root (default `.` when it has `pion.toml` / `src/`);
   `--out` is required (exit 1 otherwise).
   `--pkg <name>` (`--pkg=<name>`, `--package`, `-p`) may be repeated (preserving order and deduplicating identical names;
   an empty value such as `--pkg=` exits 1) to extract the union of those packages (and the items of their transitive dependencies they reach) in a single process.
   When `<path>` is a workspace root and every requested `--pkg` uniquely matches a local workspace member (by canonical ID or declared name), only those members and their union transitive dependency closure are loaded (unrelated workspace members and their git dependencies are not fetched, while existing `pion.lock` entries for other members are preserved).
+  `--only <pkg>::<name>` (`--only=...`, repeatable;
+  `<pkg>::<Type>::<name>` for a method, or `<pkg>::<Trait>::<Type>::<name>` for that of one trait) keeps only the functions and constants with that name in the source and all they reach, types included.
+  `<pkg>` is resolved as `--pkg` resolves it, among all packages of the program: a canonical ID, or a declared name that only one has;
+  the names in the output are the same with and without `--pkg`, except where packages have one module name.
+  All that has the name is kept, such as a function and a constant; what a kept item reaches has to be extractable even if its package was not asked for.
+  If something kept calls a C function of a package, which can call back while it runs, every `extern "C" fn` with a body is kept as well.
+  `Px.<pkg>.start` then makes only the constants that were kept: it is not the start of the whole program.
+  What the rest of the program does to data that it shares with a kept item, on other threads, is not in the output either.
+  A name that nothing has exits 1, and so does an ambiguous `<pkg>` or one that no package given to `--pkg` uses.
   `--locked` and `--offline` follow standard workspace lockfile/network rules.
 - The sources are fully type-checked;
   any diagnostic — or an `E_EXTRACT_UNSUPPORTED` construct (§3.5) — is printed (`check --json` format with `--json`, `file:line:col: CODE: message` otherwise), nothing is written, and the exit code is 1.
