@@ -13,7 +13,7 @@ events = temp / "schedule.events"
 
 def run(jobs, expected_status):
     result = subprocess.run(
-        [compiler, "test", "--jobs", str(jobs), "--json", "--events", str(events), str(package)],
+        [compiler, "test", "--no-test-cache", "--jobs", str(jobs), "--json", "--events", str(events), str(package)],
         capture_output=True,
         timeout=60,
     )
@@ -73,7 +73,7 @@ before = set(profile.parent.iterdir())
 
 def run_small():
     result = subprocess.run(
-        [compiler, "test", "--jobs", "2", "--json", "--events", str(events), str(small)],
+        [compiler, "test", "--no-test-cache", "--jobs", "2", "--json", "--events", str(events), str(small)],
         capture_output=True, timeout=60)
     assert result.returncode == 0, (result.stdout, result.stderr)
     rows = [json.loads(line) for line in events.read_bytes().splitlines()]
@@ -109,7 +109,7 @@ before = set(profile.parent.iterdir())
 
 def run_ws():
     result = subprocess.run(
-        [compiler, "test", "--jobs", "2", "--json", "--events", str(events), str(ws)],
+        [compiler, "test", "--no-test-cache", "--jobs", "2", "--json", "--events", str(events), str(ws)],
         capture_output=True, timeout=60)
     assert result.returncode == 0, (result.stdout, result.stderr)
     rows = [json.loads(line) for line in events.read_bytes().splitlines()]
