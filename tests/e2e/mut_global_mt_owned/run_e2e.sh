@@ -247,6 +247,65 @@ if [ "$HAVE_TSAN" = 1 ]; then
   [ "$TSAN_OUT" = "$LATE_OUT" ] || { echo "FAIL: TSan output '$TSAN_OUT'" >&2; exit 1; }
   echo "  TSan: OK"
 fi
+
+# Immortalized mutable top-level Bytes (inline and separate buffer) after host
+# pion_enter_mt(): take_imm copies contents and still clears receiver len to 0.
+cat > "$TMP_DIR/late_bytes.pion" <<'PION'
+pub let B_SMALL : Bytes = {
+  let b = Bytes::new(3)
+  b[0] = b'a'
+  b[1] = b'b'
+  b[2] = b'c'
+  b
+}
+pub let B_LARGE : Bytes = {
+  let b = Bytes::new(512)
+  b[0] = b'A'
+  b[511] = b'Z'
+  b
+}
+pub extern "C" fn ffi_late_bytes_take() -> Int = "pion_mgo_late_bytes_take" {
+  let s_im = B_SMALL.take_imm()
+  let l_im = B_LARGE.take_imm()
+  let mut ok = 0
+  if B_SMALL.length() == 0 { ok = ok + 1 }
+  if s_im.length() == 3 && s_im[0] == b'a' && s_im[2] == b'c' { ok = ok + 2 }
+  if B_LARGE.length() == 0 { ok = ok + 4 }
+  if l_im.length() == 512 && l_im[0] == b'A' && l_im[511] == b'Z' { ok = ok + 8 }
+  ok
+}
+PION
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/late_bytes.o" \
+  --emit-ssa "$TMP_DIR/late_bytes.ssa" "$TMP_DIR/late_bytes.pion"
+[ "$(grep -c 'call \$__pion_mg_imm(l ' "$TMP_DIR/late_bytes.ssa")" = 2 ] ||
+  { echo "FAIL: B_SMALL and B_LARGE must be published via \$__pion_mg_imm" >&2; exit 1; }
+cat > "$TMP_DIR/late_bytes_host.c" <<'EOF'
+#include <stdio.h>
+#include "pion_rt.h"
+extern int32_t pion_mgo_late_bytes_take(void);
+int main(void) {
+    pion_enter_mt();
+    int32_t r = pion_mgo_late_bytes_take();
+    if (r != 15) {
+        fprintf(stderr, "FAIL: late_bytes mask=%d (expected 15)\n", r);
+        return 1;
+    }
+    printf("late_bytes_ok\n");
+    return 0;
+}
+EOF
+"$CC_BIN" -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/late_bytes_host.c" "$TMP_DIR/late_bytes.o" "$RT_NATIVE" \
+  -lm -lpthread -o "$TMP_DIR/late_bytes_host"
+LB_OUT="$("$TMP_DIR/late_bytes_host")"
+[ "$LB_OUT" = "late_bytes_ok" ] || { echo "FAIL: late_bytes host '$LB_OUT'" >&2; exit 1; }
+if [ "$HAVE_ASAN" = 1 ]; then
+  "$CC_BIN" -O1 -g -fsanitize=address -I"$ROOT_DIR/runtime" "$TMP_DIR/late_bytes_host.c" "$TMP_DIR/late_bytes.o" \
+    "$FIX_DIR/libpionrt_address.a" -lm -lpthread -o "$TMP_DIR/late_bytes_asan"
+  LB_ASAN="$(ASAN_OPTIONS=halt_on_error=1:detect_leaks=0:max_free_fill_size=65536:free_fill_byte=221 "$TMP_DIR/late_bytes_asan")" ||
+    { echo "FAIL: late_bytes under ASan" >&2; exit 1; }
+  [ "$LB_ASAN" = "late_bytes_ok" ] || { echo "FAIL: late_bytes ASan '$LB_ASAN'" >&2; exit 1; }
+fi
+echo "  late_bytes: OK"
 }
 
 mgo_sec3() {

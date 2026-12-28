@@ -2057,7 +2057,7 @@ export function createPionRuntime(options = {}) {
     }
     const out = pion_bytes_from_ptr(dp, len);
     syncViews();
-    if ((flags & FLAG_IMMORTAL) === 0) dv.setBigInt64(pb, 0n, true);
+    dv.setBigInt64(pb, 0n, true);
     return out;
   }
 

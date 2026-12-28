@@ -1346,6 +1346,24 @@ static void test_array_and_map(void) {
         pion_rc_dec(b_fr);
         pion_rc_dec(im_fr);
 
+        /* 5b. Immortal (frozen + immortalized) mutable Bytes::take_imm -> copy + clear */
+        for (int big = 0; big < 2; big++) {
+            int64_t n = big ? 512 : 4;
+            void *b_imm = pion_bytes_new(n);
+            pion_bytes_set(b_imm, 0, 0x33);
+            pion_bytes_set(b_imm, n - 1, 0x77);
+            pion_rc_freeze(b_imm);
+            pion_rc_immortalize(b_imm);
+            uint8_t *orig_imm = ((PionBytes *)b_imm)->data;
+            void *im_imm = pion_bytes_take_imm(b_imm);
+            assert(((PionBytes *)im_imm)->data != orig_imm);
+            assert(pion_bytes_len(im_imm) == n);
+            assert(pion_bytes_get(im_imm, 0) == 0x33 && pion_bytes_get(im_imm, n - 1) == 0x77);
+            assert(pion_bytes_len(b_imm) == 0);
+            pion_rc_dec(im_imm);
+            pion_destroy_obj(b_imm);
+        }
+
         /* 6. fs_mmap_ro -> O(1) to_imm (same pointer, works cleanly after drop of mm1) */
         const char *tmp_base = getenv("TMPDIR");
         if (!tmp_base || !tmp_base[0]) tmp_base = getenv("TEMP");
@@ -1521,46 +1539,51 @@ static void test_array_and_map(void) {
          * mmap_write message and aborts; freeing it afterwards is clean (inline: no
          * drop_fn; separate: drop frees |cap| bytes). */
         for (int big = 0; big < 2; big++) {
-            PionBytes *ro = (PionBytes *)pion_bytes_new(big ? 8192 : 64);
-            ro->cap = -ro->len;
-            int errp[2];
-            assert(pipe(errp) == 0);
-            fflush(stdout);
-            fflush(stderr);
-            pid_t pid = fork();
-            assert(pid >= 0);
-            if (pid == 0) {
-                close(errp[0]);
-                if (dup2(errp[1], 2) < 0) _exit(90);
-                pion_bytes_set(ro, 0, 1);
-                _exit(0);
-            }
-            close(errp[1]);
-            char ebuf[1024];
-            size_t en = 0;
-            for (;;) {
-                ssize_t r = read(errp[0], ebuf + en, sizeof(ebuf) - 1 - en);
-                if (r > 0) {
-                    en += (size_t)r;
-                    if (en == sizeof(ebuf) - 1) break;
-                } else if (r < 0 && errno == EINTR) {
-                    continue;
-                } else {
-                    break;
+            for (int op = 0; op < 2; op++) {
+                int64_t rlen = big ? 8192 : 64;
+                PionBytes *ro = (PionBytes *)pion_bytes_new(rlen);
+                ro->cap = -ro->len;
+                int errp[2];
+                assert(pipe(errp) == 0);
+                fflush(stdout);
+                fflush(stderr);
+                pid_t pid = fork();
+                assert(pid >= 0);
+                if (pid == 0) {
+                    close(errp[0]);
+                    if (dup2(errp[1], 2) < 0) _exit(90);
+                    if (op == 0) pion_bytes_set(ro, 0, 1);
+                    else (void)pion_bytes_take_imm(ro);
+                    _exit(0);
                 }
+                close(errp[1]);
+                char ebuf[1024];
+                size_t en = 0;
+                for (;;) {
+                    ssize_t r = read(errp[0], ebuf + en, sizeof(ebuf) - 1 - en);
+                    if (r > 0) {
+                        en += (size_t)r;
+                        if (en == sizeof(ebuf) - 1) break;
+                    } else if (r < 0 && errno == EINTR) {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                ebuf[en] = 0;
+                close(errp[0]);
+                int st = 0;
+                assert(waitpid(pid, &st, 0) == pid);
+                if (!(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ||
+                    !strstr(ebuf, "cannot mutate read-only mmap Bytes")) {
+                    fprintf(stderr, "FAIL read-only Bytes %s (%s): status=%d stderr:\n%s\n",
+                            op == 0 ? "write" : "take_imm", big ? "separate" : "inline", st, ebuf);
+                    exit(1);
+                }
+                assert(pion_bytes_len(ro) == rlen);
+                assert(pion_bytes_get(ro, 0) == 0);
+                pion_rc_dec(ro);
             }
-            ebuf[en] = 0;
-            close(errp[0]);
-            int st = 0;
-            assert(waitpid(pid, &st, 0) == pid);
-            if (!(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ||
-                !strstr(ebuf, "cannot mutate read-only mmap Bytes")) {
-                fprintf(stderr, "FAIL read-only Bytes write (%s): status=%d stderr:\n%s\n",
-                        big ? "separate" : "inline", st, ebuf);
-                exit(1);
-            }
-            assert(pion_bytes_get(ro, 0) == 0);
-            pion_rc_dec(ro);
         }
 #endif
         printf("[PASS] Bytes inline (<= 464 B) / separate-buffer storage boundaries\n");

@@ -5346,7 +5346,7 @@ PION_MINSIZE void *pion_bytes_take_imm(void *b_ptr) {
     void *stolen = pion_steal_buf(b, 2 | (hdr->drop_fn == pion_bytes_drop ? 4 : 0), pion_bytes_drop);
     if (stolen) return stolen;
     void *out = pion_bytes_from_ptr(b->data, b->len);
-    if (!PION_HDR_IMMORTAL(hdr)) b->len = 0;
+    b->len = 0;
     return out;
 }
 
