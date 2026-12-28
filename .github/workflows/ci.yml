@@ -304,9 +304,82 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
+      - name: Checkout repository (bounded fetch with retry)
+        timeout-minutes: 2
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          GCM_INTERACTIVE: "never"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "5"
+        run: |
+          set -eu
+          ws="${GITHUB_WORKSPACE:?}"
+          sha=$(printf '%s' "${GITHUB_SHA:?}" | tr '[:upper:]' '[:lower:]')
+          ref="${GITHUB_REF:-}"
+          url="https://github.com/${GITHUB_REPOSITORY:?}.git"
+          case "$sha" in
+            *[!0-9a-f]*|'') echo "invalid GITHUB_SHA: $sha" >&2; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 40 ] || { echo "invalid GITHUB_SHA length: $sha" >&2; exit 1; }
+          start_s=$(date +%s)
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          case "$ref" in
+            refs/pull/*|refs/heads/gh-readonly-queue/*)
+              set -- "+${ref}:refs/remotes/origin/ci-head" "$sha" ;;
+            '')
+              set -- "$sha" ;;
+            *)
+              set -- "$sha" "+${ref}:refs/remotes/origin/ci-head" ;;
+          esac
+          deadline=$(( start_s + 75 ))
+          max_attempt=15
+          kill_after=5
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in "$@"; do
+              rem=$(( deadline - $(date +%s) ))
+              if [ "$rem" -le "$kill_after" ]; then
+                last_err="fetch budget exhausted after $(( $(date +%s) - start_s ))s"
+                break 2
+              fi
+              wait_s=$(( rem - kill_after ))
+              [ "$wait_s" -le "$max_attempt" ] || wait_s=$max_attempt
+              rc=0
+              timeout -k "$kill_after" "$wait_s" \
+                git -c protocol.version=2 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=5 \
+                -C "$ws" fetch --no-tags --prune --no-recurse-submodules --depth=1 origin "$tgt" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                cand=$(git -C "$ws" rev-parse FETCH_HEAD 2>/dev/null) || cand=""
+                cand=$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break 2
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                rm -f "$ws/.git/shallow.lock" "$ws/.git/FETCH_HEAD.lock" "$ws/.git/refs/remotes/origin/ci-head.lock"
+                last_err="git fetch $tgt failed (rc=$rc)"
+              fi
+            done
+            rem=$(( deadline - $(date +%s) ))
+            [ "$rem" -gt $(( kill_after + 2 )) ] || break
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout retry $attempt/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          [ "$fetched" = "$sha" ] || { echo "git fetch failed: $last_err" >&2; exit 1; }
+          git -C "$ws" checkout -q --detach --force "$sha"
+          head=$(git -C "$ws" rev-parse HEAD | tr '[:upper:]' '[:lower:]')
+          [ "$head" = "$sha" ] || { echo "HEAD $head != GITHUB_SHA $sha" >&2; exit 1; }
+          echo "checkout ok: head=$head total=$(( $(date +%s) - start_s ))s"
 
       # The ASan+UBSan QBE is some 15 CPU seconds of compiling. Its key holds the
       # sources, the build script, the compiler, linker and libc versions and the
@@ -491,9 +564,82 @@ jobs:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
+      - name: Checkout repository (bounded fetch with retry)
+        timeout-minutes: 2
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          GCM_INTERACTIVE: "never"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "5"
+        run: |
+          set -eu
+          ws="${GITHUB_WORKSPACE:?}"
+          sha=$(printf '%s' "${GITHUB_SHA:?}" | tr '[:upper:]' '[:lower:]')
+          ref="${GITHUB_REF:-}"
+          url="https://github.com/${GITHUB_REPOSITORY:?}.git"
+          case "$sha" in
+            *[!0-9a-f]*|'') echo "invalid GITHUB_SHA: $sha" >&2; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 40 ] || { echo "invalid GITHUB_SHA length: $sha" >&2; exit 1; }
+          start_s=$(date +%s)
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          case "$ref" in
+            refs/pull/*|refs/heads/gh-readonly-queue/*)
+              set -- "+${ref}:refs/remotes/origin/ci-head" "$sha" ;;
+            '')
+              set -- "$sha" ;;
+            *)
+              set -- "$sha" "+${ref}:refs/remotes/origin/ci-head" ;;
+          esac
+          deadline=$(( start_s + 75 ))
+          max_attempt=15
+          kill_after=5
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in "$@"; do
+              rem=$(( deadline - $(date +%s) ))
+              if [ "$rem" -le "$kill_after" ]; then
+                last_err="fetch budget exhausted after $(( $(date +%s) - start_s ))s"
+                break 2
+              fi
+              wait_s=$(( rem - kill_after ))
+              [ "$wait_s" -le "$max_attempt" ] || wait_s=$max_attempt
+              rc=0
+              timeout -k "$kill_after" "$wait_s" \
+                git -c protocol.version=2 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=5 \
+                -C "$ws" fetch --no-tags --prune --no-recurse-submodules --depth=1 origin "$tgt" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                cand=$(git -C "$ws" rev-parse FETCH_HEAD 2>/dev/null) || cand=""
+                cand=$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break 2
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                rm -f "$ws/.git/shallow.lock" "$ws/.git/FETCH_HEAD.lock" "$ws/.git/refs/remotes/origin/ci-head.lock"
+                last_err="git fetch $tgt failed (rc=$rc)"
+              fi
+            done
+            rem=$(( deadline - $(date +%s) ))
+            [ "$rem" -gt $(( kill_after + 2 )) ] || break
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout retry $attempt/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          [ "$fetched" = "$sha" ] || { echo "git fetch failed: $last_err" >&2; exit 1; }
+          git -C "$ws" checkout -q --detach --force "$sha"
+          head=$(git -C "$ws" rev-parse HEAD | tr '[:upper:]' '[:lower:]')
+          [ "$head" = "$sha" ] || { echo "HEAD $head != GITHUB_SHA $sha" >&2; exit 1; }
+          echo "checkout ok: head=$head total=$(( $(date +%s) - start_s ))s"
 
       - name: Install E2E libraries
         if: env.PION_CI_CACHE_ONLY != '1'
@@ -716,9 +862,82 @@ jobs:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
+      - name: Checkout repository (bounded fetch with retry)
+        timeout-minutes: 2
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          GCM_INTERACTIVE: "never"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "5"
+        run: |
+          set -eu
+          ws="${GITHUB_WORKSPACE:?}"
+          sha=$(printf '%s' "${GITHUB_SHA:?}" | tr '[:upper:]' '[:lower:]')
+          ref="${GITHUB_REF:-}"
+          url="https://github.com/${GITHUB_REPOSITORY:?}.git"
+          case "$sha" in
+            *[!0-9a-f]*|'') echo "invalid GITHUB_SHA: $sha" >&2; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 40 ] || { echo "invalid GITHUB_SHA length: $sha" >&2; exit 1; }
+          start_s=$(date +%s)
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          case "$ref" in
+            refs/pull/*|refs/heads/gh-readonly-queue/*)
+              set -- "+${ref}:refs/remotes/origin/ci-head" "$sha" ;;
+            '')
+              set -- "$sha" ;;
+            *)
+              set -- "$sha" "+${ref}:refs/remotes/origin/ci-head" ;;
+          esac
+          deadline=$(( start_s + 75 ))
+          max_attempt=15
+          kill_after=5
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in "$@"; do
+              rem=$(( deadline - $(date +%s) ))
+              if [ "$rem" -le "$kill_after" ]; then
+                last_err="fetch budget exhausted after $(( $(date +%s) - start_s ))s"
+                break 2
+              fi
+              wait_s=$(( rem - kill_after ))
+              [ "$wait_s" -le "$max_attempt" ] || wait_s=$max_attempt
+              rc=0
+              timeout -k "$kill_after" "$wait_s" \
+                git -c protocol.version=2 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=5 \
+                -C "$ws" fetch --no-tags --prune --no-recurse-submodules --depth=1 origin "$tgt" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                cand=$(git -C "$ws" rev-parse FETCH_HEAD 2>/dev/null) || cand=""
+                cand=$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break 2
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                rm -f "$ws/.git/shallow.lock" "$ws/.git/FETCH_HEAD.lock" "$ws/.git/refs/remotes/origin/ci-head.lock"
+                last_err="git fetch $tgt failed (rc=$rc)"
+              fi
+            done
+            rem=$(( deadline - $(date +%s) ))
+            [ "$rem" -gt $(( kill_after + 2 )) ] || break
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout retry $attempt/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          [ "$fetched" = "$sha" ] || { echo "git fetch failed: $last_err" >&2; exit 1; }
+          git -C "$ws" checkout -q --detach --force "$sha"
+          head=$(git -C "$ws" rev-parse HEAD | tr '[:upper:]' '[:lower:]')
+          [ "$head" = "$sha" ] || { echo "HEAD $head != GITHUB_SHA $sha" >&2; exit 1; }
+          echo "checkout ok: head=$head total=$(( $(date +%s) - start_s ))s"
 
       # Install lld alongside clang: pionc auto-selects ld.lld on Linux, avoiding
       # GNU ld's 4,096 B page-offset-preserving Cortex-A53 Erratum 843419 holes
@@ -1026,9 +1245,82 @@ jobs:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
+      - name: Checkout repository (bounded fetch with retry)
+        timeout-minutes: 2
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          GCM_INTERACTIVE: "never"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "5"
+        run: |
+          set -eu
+          ws="${GITHUB_WORKSPACE:?}"
+          sha=$(printf '%s' "${GITHUB_SHA:?}" | tr '[:upper:]' '[:lower:]')
+          ref="${GITHUB_REF:-}"
+          url="https://github.com/${GITHUB_REPOSITORY:?}.git"
+          case "$sha" in
+            *[!0-9a-f]*|'') echo "invalid GITHUB_SHA: $sha" >&2; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 40 ] || { echo "invalid GITHUB_SHA length: $sha" >&2; exit 1; }
+          start_s=$(date +%s)
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          case "$ref" in
+            refs/pull/*|refs/heads/gh-readonly-queue/*)
+              set -- "+${ref}:refs/remotes/origin/ci-head" "$sha" ;;
+            '')
+              set -- "$sha" ;;
+            *)
+              set -- "$sha" "+${ref}:refs/remotes/origin/ci-head" ;;
+          esac
+          deadline=$(( start_s + 75 ))
+          max_attempt=15
+          kill_after=5
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in "$@"; do
+              rem=$(( deadline - $(date +%s) ))
+              if [ "$rem" -le "$kill_after" ]; then
+                last_err="fetch budget exhausted after $(( $(date +%s) - start_s ))s"
+                break 2
+              fi
+              wait_s=$(( rem - kill_after ))
+              [ "$wait_s" -le "$max_attempt" ] || wait_s=$max_attempt
+              rc=0
+              timeout -k "$kill_after" "$wait_s" \
+                git -c protocol.version=2 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=5 \
+                -C "$ws" fetch --no-tags --prune --no-recurse-submodules --depth=1 origin "$tgt" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                cand=$(git -C "$ws" rev-parse FETCH_HEAD 2>/dev/null) || cand=""
+                cand=$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break 2
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                rm -f "$ws/.git/shallow.lock" "$ws/.git/FETCH_HEAD.lock" "$ws/.git/refs/remotes/origin/ci-head.lock"
+                last_err="git fetch $tgt failed (rc=$rc)"
+              fi
+            done
+            rem=$(( deadline - $(date +%s) ))
+            [ "$rem" -gt $(( kill_after + 2 )) ] || break
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout retry $attempt/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          [ "$fetched" = "$sha" ] || { echo "git fetch failed: $last_err" >&2; exit 1; }
+          git -C "$ws" checkout -q --detach --force "$sha"
+          head=$(git -C "$ws" rev-parse HEAD | tr '[:upper:]' '[:lower:]')
+          [ "$head" = "$sha" ] || { echo "HEAD $head != GITHUB_SHA $sha" >&2; exit 1; }
+          echo "checkout ok: head=$head total=$(( $(date +%s) - start_s ))s"
 
       # Install lld alongside clang so pionc auto-selects ld.lld and avoids GNU ld's
       # 4,096 B Cortex-A53 Erratum 843419 alignment holes on Ubuntu 24.04 ARM64.
