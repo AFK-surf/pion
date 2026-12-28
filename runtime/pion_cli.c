@@ -794,6 +794,7 @@ static LPPROC_THREAD_ATTRIBUTE_LIST pion_cli_win_build_attr_list(
 
 static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                        const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
+                                       const char *cwd,
                                        int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
     if (exit_code_out) *exit_code_out = 127;
     if (out_len) *out_len = 0;
@@ -992,9 +993,14 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
         }
         int need_suspend = (job != NULL && !job_in_list);
         int tried_suspended = 0;
-        ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit ? TRUE : FALSE,
-                            flags | (need_suspend ? CREATE_SUSPENDED : 0),
-                            block, NULL, &siex.StartupInfo, &pi);
+        wchar_t *wcwd = (cwd && cwd[0]) ? pion_cli_utf8_to_wide(cwd, strlen(cwd)) : NULL;
+        if (cwd && cwd[0] && !wcwd) {
+            ok = FALSE;
+        } else {
+            ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit ? TRUE : FALSE,
+                                flags | (need_suspend ? CREATE_SUSPENDED : 0),
+                                block, wcwd, &siex.StartupInfo, &pi);
+        }
         if (ok) {
             tried_suspended = need_suspend;
         } else if (job_in_list) {
@@ -1018,7 +1024,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
                 ok = CreateProcessW(NULL, cmd_retry ? cmd_retry : cmd, NULL, NULL,
                                     inherit ? TRUE : FALSE,
                                     flags | CREATE_SUSPENDED,
-                                    block, NULL, &siex.StartupInfo, &pi);
+                                    block, wcwd, &siex.StartupInfo, &pi);
                 tried_suspended = ok ? 1 : 0;
             }
         }
@@ -1043,6 +1049,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
             DeleteProcThreadAttributeList(al);
             free(al);
         }
+        free(wcwd);
     }
     if (wr) CloseHandle(wr);
     if (nul_err && nul_err != INVALID_HANDLE_VALUE) CloseHandle(nul_err);
@@ -1190,19 +1197,24 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
 
 uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                            int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture, 0, exit_code_out, out_len);
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, NULL, capture, 0, exit_code_out, out_len);
+}
+
+uint8_t *pion_cli_exec_env_cwd(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                               const char *cwd, int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, cwd, capture, 0, exit_code_out, out_len);
 }
 
 uint8_t *pion_cli_exec_env_timeout(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                    int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture,
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, NULL, capture,
                                   timeout_ms > 0 ? timeout_ms : 0, exit_code_out, out_len);
 }
 
 uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                              const char *stdin_data, int64_t stdin_len,
                              int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, 0, exit_code_out, out_len);
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, NULL, capture, 0, exit_code_out, out_len);
 }
 
 /* The overlapped `c_sources` runner (`pionc --internal-cstub-runner`) runs
@@ -3998,6 +4010,7 @@ static ssize_t pion_cli_child_read(PionCliChildOut *o, uint8_t *dst, size_t n) {
 
 static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                          const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
+                                         const char *cwd,
                                          int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
     if (exit_code_out) *exit_code_out = 127;
     if (out_len) *out_len = 0;
@@ -4127,7 +4140,39 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
             frc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
         }
         if (frc == 0 && capture == 5 && err_fd >= 0) frc = posix_spawn_file_actions_adddup2(&fa, err_fd, STDERR_FILENO);
-        if (frc == 0) {
+        if (frc == 0 && cwd && cwd[0]) {
+            /* Async-signal-safe fork+chdir+execve works on all Linux glibc versions (incl. 2.28) and musl. */
+            pid = fork();
+            if (pid == 0) {
+                if (chdir(cwd) != 0) _exit(127);
+                if (use_stdin_pipe && in_pfd[0] >= 0) {
+                    if (dup2(in_pfd[0], STDIN_FILENO) < 0) _exit(127);
+                } else {
+                    int nfd = open("/dev/null", O_RDONLY);
+                    if (nfd < 0 || (nfd != STDIN_FILENO && dup2(nfd, STDIN_FILENO) < 0)) _exit(127);
+                    if (nfd != STDIN_FILENO) close(nfd);
+                }
+                if (capture && pfd[1] >= 0) {
+                    if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(127);
+                    if ((capture == 2 || capture == 4 || capture == 7) && dup2(pfd[1], STDERR_FILENO) < 0) _exit(127);
+                }
+                if (capture == 3 || (capture == 5 && err_fd < 0)) {
+                    int efd = open("/dev/null", O_WRONLY);
+                    if (efd < 0 || (efd != STDERR_FILENO && dup2(efd, STDERR_FILENO) < 0)) _exit(127);
+                    if (efd != STDERR_FILENO) close(efd);
+                } else if (capture == 5 && err_fd >= 0) {
+                    if (dup2(err_fd, STDERR_FILENO) < 0) _exit(127);
+                }
+                if (timeout_ms > 0) (void)setpgid(0, 0);
+                execve(prog, argv, envp);
+                _exit(127);
+            } else if (pid < 0) {
+                rc = -1;
+                spawn_err = errno != 0 ? errno : EIO;
+            } else {
+                rc = 0;
+            }
+        } else if (frc == 0) {
             rc = posix_spawnp(&pid, prog, &fa, &attr, argv, envp);
             if (rc != 0) spawn_err = rc;
         } else {
@@ -4381,19 +4426,24 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
 
 uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                            int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture, 0, exit_code_out, out_len);
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, NULL, capture, 0, exit_code_out, out_len);
+}
+
+uint8_t *pion_cli_exec_env_cwd(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                               const char *cwd, int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, cwd, capture, 0, exit_code_out, out_len);
 }
 
 uint8_t *pion_cli_exec_env_timeout(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                    int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture,
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, NULL, capture,
                                     timeout_ms > 0 ? timeout_ms : 0, exit_code_out, out_len);
 }
 
 uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                              const char *stdin_data, int64_t stdin_len,
                              int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, 0, exit_code_out, out_len);
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, NULL, capture, 0, exit_code_out, out_len);
 }
 
 #endif /* _WIN32 */

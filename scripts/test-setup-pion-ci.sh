@@ -1348,7 +1348,7 @@ def toolchain_pkg(top, plat=None, mode="ok", version="0.1.0", tag="a", skip=(), 
     plat = plat or HOST_PLAT
     exe = ".exe" if plat.startswith("windows-") else ""
     files = {f"bin/pionc{exe}": (fake_pionc_bytes(mode, version, tag, target or TARGETS[plat]), 0o755), f"bin/qbe{exe}": (b"qbe", 0o755),
-             "lib/libpionrt.a": (b"!<arch>\n", 0o644)}
+             "lib/libpionrt.a": (b"!<arch>\n", 0o644), "lib/libpionrt_simd.a": (b"!<arch>\n", 0o644)}
     if manifest is not None:
         files["pion-package.json"] = (manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode(), 0o644)
     entries = [(f"{top}/{k}", data, mode_) for k, (data, mode_) in files.items() if k not in skip]
@@ -1508,7 +1508,7 @@ def toolchain_tarball(top, run_rc=0, extra=None, skip=(), files=True):
             tf.addfile(ti)
         if files:
             fl = {"bin/pionc": (b"#!/bin/false\nplaceholder pionc %d\n" % run_rc, 0o755),
-                  "bin/qbe": (b"qbe", 0o755), "lib/libpionrt.a": (b"!<arch>\n", 0o644)}
+                  "bin/qbe": (b"qbe", 0o755), "lib/libpionrt.a": (b"!<arch>\n", 0o644), "lib/libpionrt_simd.a": (b"!<arch>\n", 0o644)}
             for rel_name, (data, mode) in fl.items():
                 if rel_name not in skip:
                     add(f"{top}/{rel_name}", data, mode)
@@ -2445,7 +2445,8 @@ def archive_unit_tests(tmp):
 
     # A realistic Windows package: .exe names, zip; unpacks and has the files fetch requires.
     win = zip_of([("pion-0.1.0-gx-windows-arm64/bin/pionc.exe", b"MZ"), ("pion-0.1.0-gx-windows-arm64/bin/qbe.exe", b"MZ"),
-                  ("pion-0.1.0-gx-windows-arm64/lib/libpionrt.a", b"!<arch>\n")])
+                  ("pion-0.1.0-gx-windows-arm64/lib/libpionrt.a", b"!<arch>\n"),
+                  ("pion-0.1.0-gx-windows-arm64/lib/libpionrt_simd.a", b"!<arch>\n")])
     r, top = try_unpack("win", win, True)
     check("tc.unpack.windows_zip", r == "ok" and m.missing_files(top, "windows-arm64") == [] and m.missing_files(top, "linux-arm64") == ["bin/pionc", "bin/qbe"],
           (r, top))
@@ -2763,7 +2764,7 @@ def publisher_tests(tmp, mock):
     parallel(
         p5g_hung_selftest,
         p5f_oversized_checksum,
-        *(p5h_missing_file(i, g) for i, g in enumerate(("bin/pionc", "bin/qbe", "lib/libpionrt.a"))),
+        *(p5h_missing_file(i, g) for i, g in enumerate(("bin/pionc", "bin/qbe", "lib/libpionrt.a", "lib/libpionrt_simd.a"))),
         p5i_orphan_tag,
         p5e_published_identity,
         p6_p7_pruning,
@@ -3314,7 +3315,9 @@ def fetch_tests(tmp, mock):
             mock.faults[an(rv(label))] = fault
     mock.extra[("ci-toolchains-" + rv("checksum")[0], an(rv("checksum")) + ".sha256")] = sha_line(b"tampered", an(rv("checksum")))
     for label, kw in (("unsafe_traversal", {"extra": [(f"pion-0.1.0-g{rv('unsafe_traversal')[:12]}-{HOST_PLAT}/../../evil", b"x", 0o644)]}),
-                      ("missing_runtime", {"skip": ("lib/libpionrt.a",)}), ("bad_candidate", {"mode": "fail-run"}),
+                      ("missing_runtime", {"skip": ("lib/libpionrt.a",)}),
+                      ("missing_simd_runtime", {"skip": ("lib/libpionrt_simd.a",)}),
+                      ("bad_candidate", {"mode": "fail-run"}),
                       ("hang", {"mode": "hang"}), ("orphan", {"mode": "orphan"})):
         serve(rv(label), commit_pkg(rv(label), **kw))
     dead = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
@@ -3341,6 +3344,7 @@ def fetch_tests(tmp, mock):
         ("refused", {}, "network error", "::warning", None, {"_URL": f"http://127.0.0.1:{dead_port}"}),
         ("unsafe_traversal", {"pion-rev": rv("unsafe_traversal")}, "archive", "::warning", None, {}),
         ("missing_runtime", {"pion-rev": rv("missing_runtime")}, "missing lib/libpionrt.a", "::warning", None, {}),
+        ("missing_simd_runtime", {"pion-rev": rv("missing_simd_runtime")}, "missing lib/libpionrt_simd.a", "::warning", None, {}),
         # A candidate failing its self-test: nothing installed (an empty given directory stays empty).
         ("bad_candidate_empty_dir", {"pion-rev": rv("bad_candidate"), "_dir": empty}, "self-test `run` exited 1", "::warning", None, {}),
         ("bad_candidate_fresh_dir", {"pion-rev": rv("bad_candidate")}, "self-test `run` exited 1", "::warning", None, {}),
@@ -3929,6 +3933,21 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
         check("rtlib.cas_prefix_changes", r3.out.get("cas-restore-prefix") != o.get("cas-restore-prefix"), (r3.out, o))
         check("rtlib.git_key_same", r3.out.get("git-key") == o.get("git-key"), (r3.out, o))
         write(rt1, b"rt-v1")
+
+        # 3b. libpionrt_simd.a is hashed when present, optional for older toolchains,
+        # and PION_RT_SIMD_LIB=0 omits it from pion_id.
+        simd1 = os.path.join(tmp, "tc-1to5", "lib", "libpionrt_simd.a")
+        write(simd1, b"simd-v1")
+        r3s1 = restore(tmp, ws1, {"pionc": old1, "cc": "none"})
+        check("simdlib.present_changes_prefix", r3s1.out.get("cas-restore-prefix") != o.get("cas-restore-prefix"), (r3s1.out, o))
+        check("simdlib.git_key_same", r3s1.out.get("git-key") == o.get("git-key"), (r3s1.out, o))
+        write(simd1, b"simd-v2")
+        r3s2 = restore(tmp, ws1, {"pionc": old1, "cc": "none"})
+        check("simdlib.change_invalidates_cas_prefix", r3s2.out.get("cas-restore-prefix") != r3s1.out.get("cas-restore-prefix"), (r3s2.out, r3s1.out))
+        check("simdlib.change_git_key_same", r3s2.out.get("git-key") == o.get("git-key"), (r3s2.out, o))
+        r3s0 = restore(tmp, ws1, {"pionc": old1, "cc": "none"}, PION_RT_SIMD_LIB="0")
+        check("simdlib.disabled_matches_absent", r3s0.out.get("cas-restore-prefix") == o.get("cas-restore-prefix"), (r3s0.out, o))
+        os.unlink(simd1)
 
         # 4. Lock change: same CAS restore prefix (warm CAS), new lock prefix, CAS and git keys
         write(os.path.join(ws1, "pion.lock"), b"lock-v2\n")

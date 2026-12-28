@@ -2261,6 +2261,11 @@ fn drv_rt_lib_tag_matches(tag : String, qbe_target : String) -> Bool {
 
 ///|
 /// Doctor and cache identity inspect the runtime without linking it.
+fn drv_resolve_rt_lib_ro(world : World, qbe_target : String) -> Result[String, String] {
+  drv_resolve_rt_lib_for_pinned_ex(world, qbe_target, "", true, drv_cas_pin_none(), false, allow_build=false)
+}
+
+///|
 fn drv_resolve_rt_lib(world : World, qbe_target : String) -> Result[String, String] {
   drv_resolve_rt_lib_quiet(world, qbe_target, false)
 }
@@ -2311,6 +2316,7 @@ fn drv_resolve_rt_lib_for_pinned_ex(
   quiet : Bool,
   pin : DrvCasPinSession,
   for_link : Bool,
+  allow_build~ : Bool = true,
 ) -> Result[String, String] {
   let env_rt = drv_env_str(world, "PION_RT_LIB")
   let mut env_mismatch_tag = ""
@@ -2356,7 +2362,7 @@ fn drv_resolve_rt_lib_for_pinned_ex(
     // invoke a cross C compiler just to fingerprint a runtime they do not link.
     return Ok("")
   }
-  if drv_target_is_windows(qbe_target) {
+  if allow_build && drv_target_is_windows(qbe_target) {
     let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
     if drv_is_windows_msvc_cc(world, qbe_target, cc_bin) {
       match drv_ensure_msvc_rt_obj(world, qbe_target, cc_bin, quiet, pin) {
@@ -2366,7 +2372,7 @@ fn drv_resolve_rt_lib_for_pinned_ex(
       }
     }
   }
-  if is_cross {
+  if is_cross && allow_build {
     // A runtime that was compiled but could not be published is an error,
     // never a reason to fall back to the host library below.
     match drv_ensure_cross_rt_lib(world, qbe_target, sysroot, quiet, pin) {
@@ -2416,7 +2422,7 @@ fn drv_resolve_rt_lib_for_pinned_ex(
   if required != 0 {
     // Fingerprinting must select the same pinned archive as the link. Cross
     // links already attempted this build before searching host candidates.
-    if !is_cross {
+    if !is_cross && allow_build {
       match drv_ensure_cross_rt_lib(world, qbe_target, sysroot, quiet, pin) {
         Err(e) => return Err(e)
         Ok(Some(path)) => return Ok(path)
@@ -2455,19 +2461,588 @@ fn drv_resolve_rt_lib_for_pinned_ex(
   Ok("out/libpionrt.a")
 }
 
-/// Resolves the optional Native RGBA8 SIMD runtime archive (`libpionrt_simd.a`)
+/// Process-local memo of failed on-demand cross `libpionrt_simd.a` builds so
+/// one invocation does not respawn a failing cross compiler across DAG/link/FP.
+let DRV_SIMD_CROSS_FAIL_MEMO : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+///|
+struct DrvSimdRtStatus {
+  path : String
+  exists : Bool
+  bytes : Int64
+  source_dir : String
+  sources_ready : Bool
+  auto_build : Bool
+  mode : String
+  reason : String
+}
+
+///|
+fn drv_simd_rt_sources() -> Array[String] {
+  [
+    "pion_simd.c",
+    "pion_simd_strip.c",
+    "pion_simd_f32.c",
+    "pion_simd_bytes.c",
+    "pion_simd_crc32.c",
+    "pion_simd_crc32c.c",
+  ]
+}
+
+///|
+fn drv_simd_rt_source_info(world : World) -> (String, Bool) {
+  let rt_c = drv_find_pion_rt_c(world)
+  if rt_c.length() == 0 {
+    return ("", false)
+  }
+  let rt_dir = drv_file_dir(world, rt_c)
+  if !fs_exists(world, drv_join_path(rt_dir, "pion_rt.h")) {
+    return (rt_dir, false)
+  }
+  let srcs = drv_simd_rt_sources()
+  let mut i = 0
+  while i < srcs.length() {
+    if !fs_exists(world, drv_join_path(rt_dir, srcs[i])) {
+      return (rt_dir, false)
+    }
+    i = i + 1
+  }
+  (rt_dir, true)
+}
+
+///|
+fn drv_resolve_msvc_lib_tool(world : World, cc_bin : String) -> String {
+  let cc_dir = drv_parent_dir(drv_cc_exe(world, cc_bin))
+  if cc_dir.length() > 0 {
+    for name in ["llvm-lib.exe", "llvm-lib"] {
+      let cand = drv_join_path(cc_dir, name)
+      if fs_exists(world, cand) {
+        return cand
+      }
+    }
+  }
+  for name in ["llvm-lib.exe", "llvm-lib", "lib.exe", "lib"] {
+    let found = drv_find_in_path(world, name)
+    if found.length() > 0 {
+      return found
+    }
+  }
+  ""
+}
+
+///|
+fn drv_is_msvc_lib_tool(bin : String) -> Bool {
+  let base = drv_ascii_lower(drv_path_basename(bin))
+  base == "llvm-lib" || base == "llvm-lib.exe" || base == "lib.exe" || base == "lib"
+}
+
+///|
+fn drv_is_llvm_lib_tool(bin : String) -> Bool {
+  let base = drv_ascii_lower(drv_path_basename(bin))
+  base == "llvm-lib" || base == "llvm-lib.exe"
+}
+
+///|
+fn drv_resolve_simd_archiver(
+  world : World,
+  qbe_target : String,
+  cc_bin : String,
+) -> (Bool, Bool, DrvArTool, String, Bool) {
+  let is_win_msvc = drv_target_is_windows(qbe_target) && drv_is_windows_msvc_cc(world, qbe_target, cc_bin)
+  let cc_exe = drv_cc_exe(world, cc_bin)
+  let is_msvc_cl = is_win_msvc && (drv_is_clang_cl_driver(cc_exe) || drv_is_cl_exe_driver(cc_exe))
+  let env_ar = drv_env_str(world, "AR")
+  if env_ar.length() > 0 {
+    let env_ar_found = drv_find_tool_path(world, env_ar)
+    if drv_is_msvc_lib_tool(env_ar) {
+      let ar = DrvArTool::{ bin: env_ar, mode: "msvc-lib" }
+      return (is_win_msvc, is_msvc_cl, ar, env_ar_found, env_ar_found.length() > 0)
+    }
+    let ar = drv_ar_tool(world, qbe_target, env_ar)
+    return (is_win_msvc, is_msvc_cl, ar, "", env_ar_found.length() > 0)
+  }
+  let ar = drv_resolve_ar_tool(world, qbe_target)
+  let ar_found = drv_find_tool_path(world, ar.bin)
+  let ar_base = drv_ascii_lower(drv_path_basename(ar.bin))
+  let want_msvc_lib = is_win_msvc &&
+    (ar_found.length() == 0 ||
+      is_msvc_cl ||
+      (qbe_target == "arm64_win" &&
+        (ar_base == "ar" || ar_base == "ar.exe")))
+  let msvc_lib_bin = if want_msvc_lib { drv_resolve_msvc_lib_tool(world, cc_bin) } else { "" }
+  let ar_ok = msvc_lib_bin.length() > 0 || ar_found.length() > 0
+  (is_win_msvc, is_msvc_cl, ar, msvc_lib_bin, ar_ok)
+}
+
+///|
+fn drv_simd_rt_cflags(
+  qbe_target : String,
+  is_win_msvc : Bool,
+  is_msvc_cl : Bool,
+  member : String,
+) -> Array[String] {
+  if is_msvc_cl {
+    return ["/nologo", "/Brepro", "/std:c11", "/O2", "/fp:strict", "/D_CRT_SECURE_NO_WARNINGS"]
+  }
+  let out : Array[String] = ["-std=c11", "-O2", "-ffp-contract=off", "-g0"]
+  if !drv_target_is_windows(qbe_target) {
+    out.push("-fPIC")
+    out.push("-fno-asynchronous-unwind-tables")
+  } else if is_win_msvc {
+    out.push("-D_CRT_SECURE_NO_WARNINGS")
+  }
+  if !drv_target_is_apple(qbe_target) {
+    out.push("-fno-ident")
+  }
+  let os = drv_target_os(qbe_target)
+  if member == "pion_simd_bytes.c" && (os == "linux" || os == "android" || os == "ohos") {
+    out.push("-ffunction-sections")
+    out.push("-fdata-sections")
+  }
+  out
+}
+
+///|
+fn drv_archive_static_lib_impl(
+  world : World,
+  qbe_target : String,
+  obj_paths : Array[String],
+  out_path : String,
+  quiet : Bool,
+) -> Result[String, String] {
+  let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
+  let (is_win_msvc, _, ar, msvc_lib_bin, ar_ok) = drv_resolve_simd_archiver(world, qbe_target, cc_bin)
+  if msvc_lib_bin.length() > 0 {
+    return drv_archive_msvc_lib(world, qbe_target, msvc_lib_bin, obj_paths, out_path, quiet)
+  }
+  if !ar_ok && (is_win_msvc || drv_env_str(world, "AR").length() > 0) {
+    return Err("archiver not found: " + ar.bin + " for " + qbe_target)
+  }
+  drv_archive_with_tool(world, qbe_target, ar, obj_paths, out_path, quiet)
+}
+
+///|
+fn drv_dir_has_simd_rt_cache(world : World, rt_cache_dir : String, qbe_target : String) -> Bool {
+  if !fs_is_dir(world, rt_cache_dir) {
+    return false
+  }
+  let prefix = "pion_rt_simd_" + qbe_target + "_"
+  let files = fs_list_dir(world, rt_cache_dir)
+  let mut i = 0
+  while i < files.length() {
+    let f = files[i]
+    if drv_starts_with(f, prefix) && drv_ends_with(f, ".a") {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_pion_obj_index(name : String) -> Int {
+  if !drv_starts_with(name, "pion") || !drv_ends_with(name, ".o") {
+    return -1
+  }
+  let mid = slice_str(name, 4, name.length() - 2)
+  if mid.length() == 0 {
+    return -1
+  }
+  let mut v = 0
+  let mut i = 0
+  let z = str_code_at("0", 0)
+  let nine = str_code_at("9", 0)
+  while i < mid.length() {
+    let c = str_code_at(mid, i)
+    if c < z || c > nine {
+      return -1
+    }
+    v = v * 10 + (c - z)
+    i = i + 1
+  }
+  v
+}
+
+///|
+fn drv_msvc_member_less(a : String, b : String) -> Bool {
+  let ia = drv_pion_obj_index(a)
+  let ib = drv_pion_obj_index(b)
+  if ia >= 0 && ib >= 0 {
+    return ia < ib
+  }
+  a < b
+}
+
+///|
+fn drv_archive_msvc_lib(
+  world : World,
+  qbe_target : String,
+  lib_tool : String,
+  obj_paths : Array[String],
+  out_path : String,
+  quiet : Bool,
+) -> Result[String, String] {
+  let resolved_tool = drv_find_tool_path(world, lib_tool)
+  if resolved_tool.length() == 0 {
+    return Err("archiver not found: " + lib_tool)
+  }
+  let abs_tool = drv_normalize_path(drv_abs_path(world, resolved_tool))
+  let abs_out = drv_normalize_path(drv_abs_path(world, out_path))
+  drv_ensure_parent_dir(world, abs_out)
+  if fs_exists(world, abs_out) && !fs_remove(world, abs_out) {
+    return Err("failed to remove " + abs_out)
+  }
+  let (out_dir, _) = drv_split_dir_base(world, abs_out)
+  let stage = drv_make_out_stage(world, out_dir)?
+  let run_in_stage = fn() -> Result[String, String] {
+    let used : Map[String, Bool] = Map([])
+    let names : Array[String] = []
+    let mut i = 0
+    while i < obj_paths.length() {
+      let src = obj_paths[i]
+      let base0 = drv_path_basename(src)
+      let name = if base0.length() > 0 && !used.get(base0).unwrap_or(false) {
+        base0
+      } else {
+        "pion" + i.to_string() + ".o"
+      }
+      used.set(name, true)
+      let b = fs_read_bytes(world, src)?
+      fs_write_bytes(world, stage + "/" + name, b)?
+      names.push(name)
+      i = i + 1
+    }
+    // Sort canonical basenames ascending, then reverse argv because llvm-lib
+    // (matching MSVC lib.exe) writes members in reverse argv order.
+    let mut a = 1
+    while a < names.length() {
+      let cur = names[a]
+      let mut b = a - 1
+      while b >= 0 && drv_msvc_member_less(cur, names[b]) {
+        names[b + 1] = names[b]
+        b = b - 1
+      }
+      names[b + 1] = cur
+      a = a + 1
+    }
+    let rev : Array[String] = []
+    let mut ri = names.length() - 1
+    while ri >= 0 {
+      rev.push(names[ri])
+      ri = ri - 1
+    }
+    // Write the archive inside `stage` as a relative name so llvm-lib stores
+    // pure object basenames instead of paths relative to dirname(abs_out).
+    let stage_out_name = "__pion_out.lib"
+    let stage_out = stage + "/" + stage_out_name
+    let argv : Array[String] = [abs_tool, "/NOLOGO"]
+    // Real MSVC lib.exe supports /BREPRO; LLVM 19 llvm-lib rejects it and
+    // already emits zero-mtime/uid/gid/mode archive headers.
+    if !drv_is_llvm_lib_tool(abs_tool) {
+      argv.push("/BREPRO")
+    }
+    argv.push("/OUT:" + stage_out_name)
+    let max_chars = if (unsafe { c_cli_is_windows() }) != 0 { 16000 } else { 131072 }
+    let mut rsp_path = ""
+    if rev.length() > 1 && drv_obj_paths_argv_chars(rev) > max_chars {
+      rsp_path = stage + "/pion_lib.rsp"
+      if drv_write_obj_rsp_file(world, rsp_path, rev) {
+        argv.push("@pion_lib.rsp")
+      } else {
+        rsp_path = ""
+        drv_push_all_str(argv, rev)
+      }
+    } else {
+      drv_push_all_str(argv, rev)
+    }
+    let (rc, detail) = drv_exec_tool_cwd(world, argv, stage, quiet)
+    if rsp_path.length() > 0 {
+      let _ = fs_remove(world, rsp_path)
+    }
+    if rc != 0 || !drv_ar_has_member(world, stage_out, qbe_target) {
+      let _ = fs_remove(world, stage_out)
+      return Err(drv_tool_err(lib_tool + " failed with exit code " + rc.to_string(), detail))
+    }
+    if !fs_rename(world, stage_out, abs_out) {
+      let _ = fs_remove(world, stage_out)
+      return Err("failed to move " + stage_out + " to " + abs_out)
+    }
+    Ok(out_path)
+  }
+  let res = run_in_stage()
+  drv_staged_result(res, drv_drop_out_stage(world, stage))
+}
+
+///|
+/// Builds `libpionrt_simd.a` on demand into `$PION_CACHE_DIR/rt/` for cross
+/// targets, libc variants (`-gnu.X.Y`, `-musl`), OpenHarmony, and Windows MSVC
+/// when no matching prebuilt archive is resolved. Never fails hard: returns
+/// `Ok(None)` when sources or a usable target toolchain are absent so callers
+/// fall back cleanly to scalar QBE SSA.
+fn drv_ensure_cross_simd_rt_lib(
+  world : World,
+  qbe_target : String,
+  sysroot : String,
+  quiet : Bool,
+  pin : DrvCasPinSession,
+  allow_build~ : Bool = true,
+) -> Result[Option[String], String] {
+  let cache_dir = drv_resolve_cache_dir(world)
+  let rt_cache_dir = cache_dir + "/rt"
+  if !allow_build && !drv_dir_has_simd_rt_cache(world, rt_cache_dir, qbe_target) {
+    return Ok(None)
+  }
+  let (rt_dir, ready) = drv_simd_rt_source_info(world)
+  if !ready {
+    return Ok(None)
+  }
+  let rt_h = drv_join_path(rt_dir, "pion_rt.h")
+  let h_hash = match fs_read(world, rt_h) {
+    Ok(t) => sha256_hex(t)
+    Err(_) => return Ok(None)
+  }
+  let srcs = drv_simd_rt_sources()
+  let src_hashes_sb = StringBuilder()
+  let mut si = 0
+  while si < srcs.length() {
+    let txt = match fs_read(world, drv_join_path(rt_dir, srcs[si])) {
+      Ok(t) => t
+      Err(_) => return Ok(None)
+    }
+    if si > 0 {
+      src_hashes_sb.write_char('|')
+    }
+    src_hashes_sb.write_string(srcs[si])
+    src_hashes_sb.write_char(':')
+    src_hashes_sb.write_string(sha256_hex(txt))
+    si = si + 1
+  }
+  let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
+  if drv_find_tool_path(world, drv_cc_exe(world, cc_bin)).length() == 0 {
+    return Ok(None)
+  }
+  match drv_cross_preflight(world, qbe_target) {
+    Err(_) => return Ok(None)
+    Ok(_) => ()
+  }
+  if drv_target_is_ios(qbe_target) && drv_resolve_ios_sdk(world, qbe_target, sysroot).length() == 0 {
+    return Ok(None)
+  }
+  match drv_check_android_toolchain(world, qbe_target) {
+    Err(_) => return Ok(None)
+    Ok(_) => ()
+  }
+  match drv_check_ohos_toolchain(world, qbe_target) {
+    Err(_) => return Ok(None)
+    Ok(_) => ()
+  }
+  let (is_win_msvc, is_msvc_cl, ar, msvc_lib_bin, ar_ok) = drv_resolve_simd_archiver(world, qbe_target, cc_bin)
+  let use_msvc_lib = msvc_lib_bin.length() > 0
+  if !ar_ok {
+    return Ok(None)
+  }
+  let ver_cache : Map[String, String] = Map()
+  let cc_head = drv_cc_head(world, qbe_target, cc_bin, false)
+  let tflags = if is_msvc_cl { [] } else { drv_target_cc_flags(world, qbe_target, sysroot) }
+  let extra = drv_rt_extra_cflags(world)
+  let ar_id = if use_msvc_lib {
+    "msvc-lib|" + msvc_lib_bin + "|" + drv_tool_bin_id(world, msvc_lib_bin)
+  } else {
+    drv_ar_tool_id(world, cache_dir, ar, ver_cache, ro=!allow_build)
+  }
+  let zig_objname = drv_target_is_windows(qbe_target) && drv_is_zig_cc(world, cc_bin)
+  let member_cflags : Array[Array[String]] = []
+  let cflags_sb = StringBuilder()
+  si = 0
+  while si < srcs.length() {
+    let member = srcs[si]
+    let cf = drv_simd_rt_cflags(qbe_target, is_win_msvc, is_msvc_cl, member)
+    member_cflags.push(cf)
+    if si > 0 {
+      cflags_sb.write_char('|')
+    }
+    cflags_sb.write_string(member)
+    cflags_sb.write_char(':')
+    cflags_sb.write_string(drv_join_char(cf, "\n"))
+    si = si + 1
+  }
+  let libc = drv_target_libc(world, qbe_target)
+  let key = sha256_hex(
+    "pion-rt-simd-v1|" +
+    ar_id +
+    "|" +
+    qbe_target +
+    "|" +
+    libc +
+    "|" +
+    drv_join_char(cc_head, " ") +
+    "|" +
+    drv_c_toolchain_id(world, cache_dir, qbe_target, sysroot, cc_bin, false, ver_cache, ro=!allow_build) +
+    "|" +
+    drv_join_char(tflags, "\n") +
+    "|" +
+    (if is_win_msvc { "1" } else { "0" }) +
+    "|" +
+    (if is_msvc_cl { "1" } else { "0" }) +
+    "|" +
+    (if zig_objname { "1" } else { "0" }) +
+    "|" +
+    cflags_sb.to_string() +
+    "|" +
+    drv_join_char(extra, " ") +
+    "|" +
+    h_hash +
+    "|" +
+    src_hashes_sb.to_string(),
+  )
+  let cas_key = "pion_rt_simd_" + qbe_target + "_" + key
+  let ar_path = rt_cache_dir + "/" + cas_key + ".a"
+  if drv_is_nonempty_regular_file(world, ar_path) &&
+    drv_cas_pin_and_verify(world, cache_dir, pin, [cas_key], [ar_path]) &&
+    drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, ar_path), qbe_target) &&
+    drv_simd_rt_lib_complete(world, ar_path) {
+    return Ok(Some(ar_path))
+  }
+  if !allow_build {
+    return Ok(None)
+  }
+  let prev_failed = DRV_SIMD_CROSS_FAIL_MEMO.with_lock(fn(m : Map[String, Bool]) -> Bool {
+    m.get(cas_key).unwrap_or(false)
+  })
+  if prev_failed {
+    return Ok(None)
+  }
+  let _ = fs_mkdir_p(world, rt_cache_dir)
+  let stamp = drv_tmp_tag(world, ar_path)
+  let tmp_dir = match drv_make_out_stage(world, rt_cache_dir) {
+    Err(e) => return Err(e)
+    Ok(d) => d
+  }
+  let ar_tmp = drv_tmp_path(ar_path, stamp)
+  let objs : Array[String] = []
+  let mut rc = 0
+  si = 0
+  while si < srcs.length() && rc == 0 {
+    let member = srcs[si]
+    let stem = slice_str(member, 0, member.length() - 2)
+    let obj_name = stem + ".o"
+    let obj_tmp = tmp_dir + "/" + obj_name
+    let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
+    let mut fi = 0
+    while fi < tflags.length() {
+      argv.push(tflags[fi])
+      fi = fi + 1
+    }
+    let cflags = member_cflags[si]
+    fi = 0
+    while fi < cflags.length() {
+      argv.push(cflags[fi])
+      fi = fi + 1
+    }
+    fi = 0
+    while fi < extra.length() {
+      argv.push(extra[fi])
+      fi = fi + 1
+    }
+    if zig_objname {
+      argv.push("-Xclang")
+      argv.push("-object-file-name=" + obj_name)
+    }
+    let src_path = drv_join_path(rt_dir, member)
+    if is_msvc_cl {
+      argv.push("/I" + rt_dir)
+      argv.push("/c")
+      argv.push(src_path)
+      argv.push("/Fo" + obj_tmp)
+    } else {
+      argv.push("-I" + rt_dir)
+      argv.push("-c")
+      argv.push(src_path)
+      argv.push("-o")
+      argv.push(obj_tmp)
+    }
+    rc = drv_exec_quiet(world, argv, quiet)
+    if rc == 0 {
+      objs.push(obj_tmp)
+    }
+    si = si + 1
+  }
+  if rc != 0 {
+    DRV_SIMD_CROSS_FAIL_MEMO.with_lock(fn(m : Map[String, Bool]) -> Unit {
+      m.set(cas_key, true)
+    })
+    match drv_drop_out_stage(world, tmp_dir) {
+      Err(e) => return Err(e)
+      Ok(_) => return Ok(None)
+    }
+  }
+  let archived = if use_msvc_lib {
+    drv_archive_msvc_lib(world, qbe_target, msvc_lib_bin, objs, ar_tmp, quiet)
+  } else {
+    drv_archive_with_tool(world, qbe_target, ar, objs, ar_tmp, quiet)
+  }
+  match drv_drop_out_stage(world, tmp_dir) {
+    Err(e) => {
+      let _ = fs_remove(world, ar_tmp)
+      return Err(e)
+    }
+    Ok(_) => ()
+  }
+  match archived {
+    Err(_) => {
+      let _ = fs_remove(world, ar_tmp)
+      DRV_SIMD_CROSS_FAIL_MEMO.with_lock(fn(m : Map[String, Bool]) -> Unit {
+        m.set(cas_key, true)
+      })
+      return Ok(None)
+    }
+    Ok(_) => ()
+  }
+  if !drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, ar_tmp), qbe_target) ||
+    !drv_simd_rt_lib_complete(world, ar_tmp) {
+    let _ = fs_remove(world, ar_tmp)
+    DRV_SIMD_CROSS_FAIL_MEMO.with_lock(fn(m : Map[String, Bool]) -> Unit {
+      m.set(cas_key, true)
+    })
+    return Ok(None)
+  }
+  if drv_cas_publish_file_pinned(world, cache_dir, pin, [cas_key], ar_tmp, ar_path) {
+    if !drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, ar_path), qbe_target) ||
+      !drv_simd_rt_lib_complete(world, ar_path) {
+      return Ok(None)
+    }
+    let sz = fs_size(world, ar_path)
+    drv_cas_record_and_evict_pinned(
+      world,
+      cache_dir,
+      cas_key,
+      if sz > 0L { sz } else { 0L },
+      pin,
+    )
+    Ok(Some(ar_path))
+  } else {
+    let _ = fs_remove(world, ar_tmp)
+    Ok(None)
+  }
+}
+
+///|
+/// Resolves the optional Native SIMD runtime archive (`libpionrt_simd.a`)
 /// matching `qbe_target`, returning `""` when unavailable or disabled
 /// (`PION_RT_SIMD_LIB=0|none`) so codegen falls back to on-demand scalar QBE SSA.
-fn drv_resolve_simd_rt_lib(
+/// Cross targets, libc variants, OpenHarmony, and Windows MSVC build and cache
+/// their matching archive on demand in `$PION_CACHE_DIR/rt/` when `allow_build`
+/// is true.
+///|
+/// Pure filesystem lookup for a prebuilt `libpionrt_simd.a` matching
+/// `qbe_target` (zero subprocesses, never inspects `$PION_CACHE_DIR/rt/` or
+/// invokes `CC --version`).
+fn drv_find_prebuilt_simd_rt_lib(
   world : World,
   qbe_target : String,
   rt_lib : String,
 ) -> String {
-  if qbe_target == "wasm32" || rt_lib.length() == 0 || drv_win_seh(world, qbe_target) {
-    return ""
-  }
-  if drv_target_libc(world, qbe_target).length() > 0 || drv_target_is_ohos(qbe_target) {
-    // Libc variants and OpenHarmony link only their own cross runtime (scalar SIMD fallback).
+  if qbe_target == "wasm32" {
     return ""
   }
   let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
@@ -2484,10 +3059,18 @@ fn drv_resolve_simd_rt_lib(
     }
     return ""
   }
+  let is_variant = drv_target_libc(world, qbe_target).length() > 0 || drv_target_is_ohos(qbe_target)
+  let is_msvc = drv_win_seh(world, qbe_target)
+  let is_cross = is_variant || qbe_target != drv_host_native_target(world)
+  if is_variant || is_msvc || (!is_cross && rt_lib.length() == 0) {
+    return ""
+  }
   let cands : Array[String] = []
-  let (rt_dir, _) = drv_split_dir_base(world, rt_lib)
-  if rt_dir.length() > 0 {
-    cands.push(drv_join_path(rt_dir, "libpionrt_simd.a"))
+  if rt_lib.length() > 0 {
+    let (rt_dir, _) = drv_split_dir_base(world, rt_lib)
+    if rt_dir.length() > 0 {
+      cands.push(drv_join_path(rt_dir, "libpionrt_simd.a"))
+    }
   }
   let env_rt = drv_env_str(world, "PION_RT_LIB")
   if env_rt.length() > 0 && env_rt != rt_lib {
@@ -2496,7 +3079,7 @@ fn drv_resolve_simd_rt_lib(
       cands.push(drv_join_path(ert_dir, "libpionrt_simd.a"))
     }
   }
-  if qbe_target == drv_host_native_target(world) {
+  if !is_cross {
     let exe_dir = drv_self_exe_dir(world)
     if exe_dir.length() > 0 {
       cands.push(drv_parent_rel(exe_dir, "lib/libpionrt_simd.a"))
@@ -2517,6 +3100,648 @@ fn drv_resolve_simd_rt_lib(
     i = i + 1
   }
   ""
+}
+
+fn drv_resolve_simd_rt_lib(
+  world : World,
+  qbe_target : String,
+  rt_lib : String,
+  sysroot~ : String = "",
+  pin~ : Option[DrvCasPinSession] = None,
+  allow_build~ : Bool = true,
+) -> String {
+  if qbe_target == "wasm32" {
+    return ""
+  }
+  let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
+  if env_simd == "0" || env_simd == "none" || env_simd.length() > 0 {
+    return drv_find_prebuilt_simd_rt_lib(world, qbe_target, rt_lib)
+  }
+  let prebuilt = drv_find_prebuilt_simd_rt_lib(world, qbe_target, rt_lib)
+  if prebuilt.length() > 0 {
+    return prebuilt
+  }
+  let is_variant = drv_target_libc(world, qbe_target).length() > 0 || drv_target_is_ohos(qbe_target)
+  let is_msvc = drv_win_seh(world, qbe_target)
+  let is_cross = is_variant || qbe_target != drv_host_native_target(world)
+  if is_cross || is_msvc {
+    let eff_pin = match pin {
+      Some(p) => p
+      None => drv_cas_pin_none()
+    }
+    match drv_ensure_cross_simd_rt_lib(world, qbe_target, sysroot, true, eff_pin, allow_build=allow_build) {
+      Ok(Some(p)) => return p
+      _ => ()
+    }
+  }
+  ""
+}
+
+///|
+/// Read-only status of `libpionrt_simd.a` and SIMD lowering mode for `pionc doctor`.
+fn drv_simd_rt_status(
+  world : World,
+  qbe_target : String,
+  rt_lib : String,
+  sysroot : String,
+  tc_ready : Bool,
+) -> DrvSimdRtStatus {
+  if qbe_target == "wasm32" {
+    return DrvSimdRtStatus::{
+      path: "",
+      exists: false,
+      bytes: 0L,
+      source_dir: "",
+      sources_ready: false,
+      auto_build: false,
+      mode: "scalar_fallback",
+      reason: "wasm32 does not use libpionrt_simd.a (uses built-in +simd128)",
+    }
+  }
+  let (src_dir, src_ok) = drv_simd_rt_source_info(world)
+  let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
+  if env_simd == "0" || env_simd == "none" {
+    return DrvSimdRtStatus::{
+      path: "",
+      exists: false,
+      bytes: 0L,
+      source_dir: src_dir,
+      sources_ready: src_ok,
+      auto_build: false,
+      mode: "scalar_fallback",
+      reason: "disabled by PION_RT_SIMD_LIB=" + env_simd,
+    }
+  }
+  if env_simd.length() > 0 {
+    let resolved = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, sysroot=sysroot, allow_build=false)
+    if resolved.length() > 0 {
+      let sz = fs_size(world, resolved)
+      return DrvSimdRtStatus::{
+        path: resolved,
+        exists: true,
+        bytes: if sz > 0L { sz } else { 0L },
+        source_dir: src_dir,
+        sources_ready: src_ok,
+        auto_build: false,
+        mode: "extsimd",
+        reason: "",
+      }
+    }
+    let bad_exists = fs_exists(world, env_simd)
+    let bad_sz = if bad_exists { fs_size(world, env_simd) } else { 0L }
+    return DrvSimdRtStatus::{
+      path: env_simd,
+      exists: bad_exists,
+      bytes: if bad_sz > 0L { bad_sz } else { 0L },
+      source_dir: src_dir,
+      sources_ready: src_ok,
+      auto_build: false,
+      mode: "scalar_fallback",
+      reason: "PION_RT_SIMD_LIB missing, incomplete, or incompatible with " + qbe_target,
+    }
+  }
+  let resolved = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, sysroot=sysroot, allow_build=false)
+  if resolved.length() > 0 {
+    let sz = fs_size(world, resolved)
+    return DrvSimdRtStatus::{
+      path: resolved,
+      exists: true,
+      bytes: if sz > 0L { sz } else { 0L },
+      source_dir: src_dir,
+      sources_ready: src_ok,
+      auto_build: false,
+      mode: "extsimd",
+      reason: "",
+    }
+  }
+  let is_variant = drv_target_libc(world, qbe_target).length() > 0 || drv_target_is_ohos(qbe_target)
+  let is_msvc = drv_win_seh(world, qbe_target)
+  let is_cross = is_variant || qbe_target != drv_host_native_target(world)
+  if is_cross || is_msvc {
+    let spec = drv_target_spec_name(qbe_target, drv_target_libc(world, qbe_target))
+    if !tc_ready {
+      return DrvSimdRtStatus::{
+        path: "",
+        exists: false,
+        bytes: 0L,
+        source_dir: src_dir,
+        sources_ready: src_ok,
+        auto_build: false,
+        mode: "scalar_fallback",
+        reason: "C toolchain not ready for " + spec + " to build libpionrt_simd.a",
+      }
+    }
+    if drv_target_is_ios(qbe_target) && drv_resolve_ios_sdk(world, qbe_target, sysroot).length() == 0 {
+      return DrvSimdRtStatus::{
+        path: "",
+        exists: false,
+        bytes: 0L,
+        source_dir: src_dir,
+        sources_ready: src_ok,
+        auto_build: false,
+        mode: "scalar_fallback",
+        reason: "iOS SDK not found to build libpionrt_simd.a",
+      }
+    }
+    match drv_check_android_toolchain(world, qbe_target) {
+      Err(e) =>
+        return DrvSimdRtStatus::{
+          path: "",
+          exists: false,
+          bytes: 0L,
+          source_dir: src_dir,
+          sources_ready: src_ok,
+          auto_build: false,
+          mode: "scalar_fallback",
+          reason: e,
+        }
+      Ok(_) => ()
+    }
+    match drv_check_ohos_toolchain(world, qbe_target) {
+      Err(e) =>
+        return DrvSimdRtStatus::{
+          path: "",
+          exists: false,
+          bytes: 0L,
+          source_dir: src_dir,
+          sources_ready: src_ok,
+          auto_build: false,
+          mode: "scalar_fallback",
+          reason: e,
+        }
+      Ok(_) => ()
+    }
+    let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
+    let (_, _, _, _, ar_ok) = drv_resolve_simd_archiver(world, qbe_target, cc_bin)
+    if !ar_ok {
+      return DrvSimdRtStatus::{
+        path: "",
+        exists: false,
+        bytes: 0L,
+        source_dir: src_dir,
+        sources_ready: src_ok,
+        auto_build: false,
+        mode: "scalar_fallback",
+        reason: "archiver not found for " + spec + " to build libpionrt_simd.a",
+      }
+    }
+    if src_ok {
+      return DrvSimdRtStatus::{
+        path: "",
+        exists: false,
+        bytes: 0L,
+        source_dir: src_dir,
+        sources_ready: true,
+        auto_build: true,
+        mode: "extsimd",
+        reason: "on-demand build ready from " + src_dir,
+      }
+    }
+    return DrvSimdRtStatus::{
+      path: "",
+      exists: false,
+      bytes: 0L,
+      source_dir: src_dir,
+      sources_ready: false,
+      auto_build: false,
+      mode: "scalar_fallback",
+      reason: "libpionrt_simd.a not found and runtime SIMD sources missing",
+    }
+  }
+  DrvSimdRtStatus::{
+    path: "",
+    exists: false,
+    bytes: 0L,
+    source_dir: src_dir,
+    sources_ready: src_ok,
+    auto_build: false,
+    mode: "scalar_fallback",
+    reason: "libpionrt_simd.a not found or incompatible with " + qbe_target,
+  }
+}
+
+///|
+fn drv_simd_rt_status_json(st : DrvSimdRtStatus) -> String {
+  let sb = StringBuilder()
+  sb.write_string("\"simd_rt\":{\"path\":")
+  sb.write_string(json_quote(st.path))
+  sb.write_string(",\"exists\":")
+  sb.write_string(if st.exists { "true" } else { "false" })
+  sb.write_string(",\"bytes\":")
+  sb.write_string(st.bytes.to_string())
+  sb.write_string(",\"source_dir\":")
+  sb.write_string(json_quote(st.source_dir))
+  sb.write_string(",\"sources_ready\":")
+  sb.write_string(if st.sources_ready { "true" } else { "false" })
+  sb.write_string(",\"auto_build\":")
+  sb.write_string(if st.auto_build { "true" } else { "false" })
+  sb.write_string("},\"simd_mode\":")
+  sb.write_string(json_quote(st.mode))
+  sb.write_string(",\"simd_reason\":")
+  sb.write_string(json_quote(st.reason))
+  sb.to_string()
+}
+
+///|
+fn drv_simd_rt_status_text_lines(world : World, indent : String, st : DrvSimdRtStatus) -> Unit {
+  let rt_desc = if st.exists && st.mode == "extsimd" && st.bytes > 0L {
+    st.path + " [ok, " + st.bytes.to_string() + " B]"
+  } else if st.auto_build {
+    st.source_dir + " [on-demand build ready]"
+  } else if st.path.length() > 0 {
+    st.path + " [INVALID]"
+  } else {
+    "(not found)"
+  }
+  io_println(world, indent + "simd_rt:   " + rt_desc)
+  let mode_tail = if st.reason.length() > 0 { " (" + st.reason + ")" } else { "" }
+  io_println(world, indent + "simd_mode: " + st.mode + mode_tail)
+}
+
+///|
+/// Emits a single stderr warning for `--release` non-wasm32 linking/staticlib
+/// builds that fell back to scalar `pion_simd_*` without `PION_RT_SIMD_LIB=0|none`.
+fn drv_bytes_u32_le_i64(b : Bytes, o : Int) -> Int64 {
+  (b[o].to_int().to_int64() & 255L) |
+    ((b[o + 1].to_int().to_int64() & 255L) << 8) |
+    ((b[o + 2].to_int().to_int64() & 255L) << 16) |
+    ((b[o + 3].to_int().to_int64() & 255L) << 24)
+}
+
+///|
+fn drv_bytes_u64_le_i64(b : Bytes, o : Int) -> Int64 {
+  drv_bytes_u32_le_i64(b, o) | (drv_bytes_u32_le_i64(b, o + 4) << 32)
+}
+
+///|
+fn drv_bytes_ext_simd_sym(b : Bytes, off : Int, end : Int) -> Bool {
+  if off < 0 || off >= end {
+    return false
+  }
+  let p = if (b[off].to_int() & 255) == 95 { off + 1 } else { off }
+  let mut e = p
+  while e < end && (b[e].to_int() & 255) != 0 {
+    e = e + 1
+  }
+  if e - p <= 10 {
+    return false
+  }
+  let pat = "pion_simd_"
+  let mut i = 0
+  while i < 10 {
+    if (b[p + i].to_int() & 255) != str_code_at(pat, i) {
+      return false
+    }
+    i = i + 1
+  }
+  let out = Bytes::new(e - p)
+  i = 0
+  while i < e - p {
+    out[i] = b[p + i]
+    i = i + 1
+  }
+  qbe_is_ext_simd_sym(out.to_string())
+}
+
+///|
+/// Scans only the symbol table (Mach-O 64, ELF64 LE, COFF x64/arm64) for exact
+/// external SIMD runtime symbols (`qbe_is_ext_simd_sym`), ignoring string
+/// literals, `N_STAB` debug records, and user global exports (`T`).
+/// Returns bitmask: bit 1 = undefined external ref (`U`), bit 2 = local scalar
+/// fallback definition (`t`).
+fn drv_obj_simd_sym_kind(b : Bytes) -> Int {
+  let n = b.length().to_int64()
+  let mut mask = 0
+  if n >= 32L &&
+    (b[0].to_int() & 255) == 207 &&
+    (b[1].to_int() & 255) == 250 &&
+    (b[2].to_int() & 255) == 237 &&
+    (b[3].to_int() & 255) == 254 {
+    let ncmds = drv_bytes_u32_le_i64(b, 16)
+    let sizeofcmds = drv_bytes_u32_le_i64(b, 20)
+    if sizeofcmds < 0L || 32L + sizeofcmds > n {
+      return 0
+    }
+    let cmds_end = 32L + sizeofcmds
+    let mut off = 32L
+    let mut ci = 0L
+    while ci < ncmds && off + 8L <= cmds_end && mask != 3 {
+      let cmd = drv_bytes_u32_le_i64(b, off.to_int())
+      let cmdsize = drv_bytes_u32_le_i64(b, (off + 4L).to_int())
+      if cmdsize < 8L || off + cmdsize > cmds_end {
+        return 0
+      }
+      if cmd == 2L && cmdsize >= 24L {
+        let symoff = drv_bytes_u32_le_i64(b, (off + 8L).to_int())
+        let nsyms = drv_bytes_u32_le_i64(b, (off + 12L).to_int())
+        let stroff = drv_bytes_u32_le_i64(b, (off + 16L).to_int())
+        let strsize = drv_bytes_u32_le_i64(b, (off + 20L).to_int())
+        if symoff >= 0L && symoff <= n && nsyms >= 0L && nsyms <= (n - symoff) / 16L &&
+          stroff >= 0L && strsize >= 0L && stroff <= n && strsize <= n - stroff {
+          let str_end = (stroff + strsize).to_int()
+          let mut si = 0L
+          while si < nsyms && mask != 3 {
+            let so = (symoff + si * 16L).to_int()
+            let n_type = b[so + 4].to_int() & 255
+            if (n_type & 224) == 0 {
+              let n_kind = n_type & 14
+              let n_ext = (n_type & 1) != 0
+              let n_sect = b[so + 5].to_int() & 255
+              let is_undef = n_kind == 0 && n_sect == 0 && drv_bytes_u64_le_i64(b, so + 8) == 0L
+              let is_local_def = n_kind == 14 && !n_ext
+              if is_undef || is_local_def {
+                let strx = drv_bytes_u32_le_i64(b, so)
+                if strx > 0L && strx < strsize &&
+                  drv_bytes_ext_simd_sym(b, (stroff + strx).to_int(), str_end) {
+                  if is_undef { mask = mask | 1 } else { mask = mask | 2 }
+                }
+              }
+            }
+            si = si + 1L
+          }
+        }
+      }
+      off = off + cmdsize
+      ci = ci + 1L
+    }
+    return mask
+  }
+  if n >= 64L &&
+    (b[0].to_int() & 255) == 127 &&
+    (b[1].to_int() & 255) == 69 &&
+    (b[2].to_int() & 255) == 76 &&
+    (b[3].to_int() & 255) == 70 &&
+    (b[4].to_int() & 255) == 2 &&
+    (b[5].to_int() & 255) == 1 {
+    let shoff = drv_bytes_u64_le_i64(b, 40)
+    let shent = drv_rt_lib_u16_le(b, 58).to_int64()
+    let shnum = drv_rt_lib_u16_le(b, 60).to_int64()
+    if shent < 64L || shoff < 0L || shoff > n || shnum > (n - shoff) / shent {
+      return 0
+    }
+    let mut si = 0L
+    while si < shnum && mask != 3 {
+      let sh = (shoff + si * shent).to_int()
+      if drv_bytes_u32_le_i64(b, sh + 4) == 2L {
+        let sym_off = drv_bytes_u64_le_i64(b, sh + 24)
+        let sym_sz = drv_bytes_u64_le_i64(b, sh + 32)
+        let sh_link = drv_bytes_u32_le_i64(b, sh + 40)
+        let ent = drv_bytes_u64_le_i64(b, sh + 56)
+        if ent >= 24L && sym_off >= 0L && sym_sz >= 0L && sym_off <= n && sym_sz <= n - sym_off &&
+          sh_link >= 0L && sh_link < shnum {
+          let st = (shoff + sh_link * shent).to_int()
+          let str_off = drv_bytes_u64_le_i64(b, st + 24)
+          let str_sz = drv_bytes_u64_le_i64(b, st + 32)
+          if str_off >= 0L && str_sz >= 0L && str_off <= n && str_sz <= n - str_off {
+            let str_end = (str_off + str_sz).to_int()
+            let mut pos = sym_off
+            let sym_end = sym_off + sym_sz
+            while pos + ent <= sym_end && mask != 3 {
+              let st_name = drv_bytes_u32_le_i64(b, pos.to_int())
+              let st_bind = (b[pos.to_int() + 4].to_int() & 255) >> 4
+              let st_shndx = drv_rt_lib_u16_le(b, pos.to_int() + 6)
+              let is_undef = st_shndx == 0
+              let is_local_def = st_shndx != 0 && st_bind == 0
+              if (is_undef || is_local_def) &&
+                st_name > 0L && st_name < str_sz &&
+                drv_bytes_ext_simd_sym(b, (str_off + st_name).to_int(), str_end) {
+                if is_undef { mask = mask | 1 } else { mask = mask | 2 }
+              }
+              pos = pos + ent
+            }
+          }
+        }
+      }
+      si = si + 1L
+    }
+    return mask
+  }
+  if n >= 20L {
+    let machine = drv_rt_lib_u16_le(b, 0)
+    if machine == 34404 || machine == 43620 {
+      let symoff = drv_bytes_u32_le_i64(b, 8)
+      let nsyms = drv_bytes_u32_le_i64(b, 12)
+      if symoff >= 20L && symoff <= n && nsyms >= 0L && nsyms <= (n - symoff) / 18L {
+        let stroff = symoff + nsyms * 18L
+        let str_end = if stroff + 4L <= n {
+          let ssz = drv_bytes_u32_le_i64(b, stroff.to_int())
+          if ssz >= 4L && ssz <= n - stroff { (stroff + ssz).to_int() } else { stroff.to_int() }
+        } else {
+          stroff.to_int()
+        }
+        let mut si = 0L
+        while si < nsyms && mask != 3 {
+          let so = (symoff + si * 18L).to_int()
+          let aux = b[so + 17].to_int().to_int64() & 255L
+          let sec_num = drv_rt_lib_u16_le(b, so + 12)
+          let sym_val = drv_bytes_u32_le_i64(b, so + 8)
+          let storage_class = b[so + 16].to_int() & 255
+          let is_undef = sec_num == 0 && sym_val == 0L
+          let is_local_def = sec_num > 0 && sec_num < 65534 && storage_class == 3
+          if (is_undef || is_local_def) && drv_bytes_u32_le_i64(b, so) == 0L {
+            let noff = drv_bytes_u32_le_i64(b, so + 4)
+            if noff >= 4L && stroff + noff < str_end.to_int64() &&
+              drv_bytes_ext_simd_sym(b, (stroff + noff).to_int(), str_end) {
+              if is_undef { mask = mask | 1 } else { mask = mask | 2 }
+            }
+          }
+          si = si + 1L + aux
+        }
+      }
+    }
+  }
+  mask
+}
+
+///|
+/// True iff the object references an undefined external SIMD runtime symbol (`U`)
+/// or (when `undef_only=false`) contains a local scalar fallback definition (`t`).
+fn drv_obj_has_simd_sym(b : Bytes, undef_only~ : Bool = false) -> Bool {
+  let k = drv_obj_simd_sym_kind(b)
+  if undef_only { (k & 1) != 0 } else { k != 0 }
+}
+
+///|
+/// Official lexer-based scan for external SIMD builtin references.
+/// Fast-filters on `"simd_"` before calling `lex`, so comments, strings, raw
+/// strings, and char literals are ignored while string interpolations
+/// (`"x\{simd_find_byte_str(...)}"`), parenthesized calls, and pipes match.
+fn drv_str_mentions_simd(s : String, path~ : String = "<src>") -> Bool {
+  if !s.contains("simd_") {
+    return false
+  }
+  let toks = lex(path, s).tokens
+  let mut i = 0
+  let mut prev_is_fn_or_dot = false
+  while i < toks.length() {
+    match toks[i].kind {
+      Ident(name) => {
+        if !prev_is_fn_or_dot && is_ext_simd_builtin(name) {
+          return true
+        }
+        prev_is_fn_or_dot = false
+      }
+      KwFn | Dot => prev_is_fn_or_dot = true
+      _ => prev_is_fn_or_dot = false
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_sources_mention_simd(sources : Array[String]) -> Bool {
+  let mut i = 0
+  while i < sources.length() {
+    if drv_str_mentions_simd(sources[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_ws_mentions_simd(world : World, nodes : Array[PkgNodeInput]) -> Bool {
+  let mut ni = 0
+  while ni < nodes.length() {
+    let node = nodes[ni]
+    if node.sources.length() >= node.paths.length() {
+      if drv_sources_mention_simd(node.sources) {
+        return true
+      }
+    } else {
+      let mut pi = 0
+      while pi < node.paths.length() {
+        match fs_read_bytes(world, node.paths[pi]) {
+          Ok(b) => {
+            if drv_str_mentions_simd(b.to_string(), path=node.paths[pi]) {
+              return true
+            }
+          }
+          Err(_) => ()
+        }
+        pi = pi + 1
+      }
+    }
+    ni = ni + 1
+  }
+  false
+}
+
+///|
+/// True iff any compiled object has an undefined external SIMD runtime reference.
+fn drv_objs_ref_simd_syms(world : World, obj_paths : Array[String]) -> Bool {
+  let mut i = 0
+  while i < obj_paths.length() {
+    match fs_read_bytes(world, obj_paths[i]) {
+      Ok(b) => {
+        if drv_obj_has_simd_sym(b, undef_only=true) {
+          return true
+        }
+      }
+      Err(_) => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Phase-2 SSOT after object emission (Pion `.o` + `[link] c_sources` `.o`):
+/// - When `strip_unused=true` (staticlib), returns `""` if no object has an
+///   undefined external SIMD symbol reference (avoiding unused archive members).
+/// - When `strip_unused=false` (executable/cdylib/test), preserves a resolved
+///   `cur_simd_rt` so executable link CAS keys stay bound to `libpionrt_simd.a`.
+/// - When `cur_simd_rt == ""` and an object has an undefined external SIMD
+///   symbol reference, builds/resolves `libpionrt_simd.a` on demand.
+fn drv_finalize_simd_rt(
+  world : World,
+  release : Bool,
+  qbe_target : String,
+  sysroot : String,
+  rt_lib : String,
+  pin : DrvCasPinSession,
+  cur_simd_rt : String,
+  obj_paths : Array[String],
+  warn~ : Bool = true,
+  strip_unused~ : Bool = false,
+) -> String {
+  if qbe_target == "wasm32" {
+    return ""
+  }
+  let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
+  if env_simd == "0" || env_simd == "none" {
+    return ""
+  }
+  if !strip_unused && cur_simd_rt.length() > 0 {
+    return cur_simd_rt
+  }
+  if !drv_objs_ref_simd_syms(world, obj_paths) {
+    if warn && cur_simd_rt.length() == 0 {
+      drv_warn_missing_simd_rt_release(world, release, qbe_target, "", obj_paths)
+    }
+    return ""
+  }
+  if cur_simd_rt.length() > 0 {
+    return cur_simd_rt
+  }
+  let resolved = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, sysroot=sysroot, pin=Some(pin), allow_build=true)
+  if warn && resolved.length() == 0 {
+    drv_warn_missing_simd_rt_release(world, release, qbe_target, "", obj_paths)
+  }
+  resolved
+}
+
+///|
+fn drv_warn_missing_simd_rt_release(
+  world : World,
+  release : Bool,
+  qbe_target : String,
+  simd_rt : String,
+  obj_paths : Array[String],
+) -> Unit {
+  if !release || qbe_target == "wasm32" || simd_rt.length() > 0 {
+    return
+  }
+  let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
+  if env_simd == "0" || env_simd == "none" {
+    return
+  }
+  let mut mask = 0
+  let mut i = 0
+  while i < obj_paths.length() && mask != 3 {
+    match fs_read_bytes(world, obj_paths[i]) {
+      Ok(b) => {
+        mask = mask | drv_obj_simd_sym_kind(b)
+      }
+      Err(_) => ()
+    }
+    i = i + 1
+  }
+  if mask == 0 {
+    return
+  }
+  let spec = drv_target_spec_name(qbe_target, drv_target_libc(world, qbe_target))
+  if (mask & 2) != 0 {
+    io_eprintln(
+      world,
+      "warning: --release --target " +
+      spec +
+      ": libpionrt_simd.a unavailable; SIMD primitives fell back to scalar code (check `pionc doctor --target " +
+      spec +
+      "`, set PION_RT_SIMD_LIB, or set PION_RT_SIMD_LIB=0 to silence)",
+    )
+  } else {
+    io_eprintln(
+      world,
+      "warning: --release --target " +
+      spec +
+      ": libpionrt_simd.a unavailable; external pion_simd_* references still require libpionrt_simd.a (check `pionc doctor --target " +
+      spec +
+      "`, set PION_RT_SIMD_LIB, or set PION_RT_SIMD_LIB=0 to silence)",
+    )
+  }
 }
 
 ///|
@@ -4995,6 +6220,75 @@ fn drv_target_as_flags(
 /// such as `0xC0000005` (a negative exit code) leads the detail in hex.
 /// With `DRV_TOOL_ECHO` a run without `quiet` prints the output to stderr and
 /// has it in the detail too, for the report alone (`drv_tool_err_report_only`).
+extern "C" fn c_cli_exec_env_cwd(
+  argv : Ptr,
+  argv_len : Int64,
+  env : Ptr,
+  env_len : Int64,
+  cwd : Ptr,
+  capture : Int,
+  code_slot : Ptr,
+  len_slot : Ptr,
+) -> Ptr = "pion_cli_exec_env_cwd"
+
+///|
+fn drv_exec_env_cwd(argv : Array[String], env : String, cwd : String, mode : Int) -> (Int, String) {
+  let ab = drv_nul_blob(argv)
+  let ap = unsafe { str_data_ptr(ab) }
+  let ep = unsafe { str_data_ptr(env) }
+  let cp = drv_cpath(cwd)
+  let slots = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_i64(slots, 0L, 0L) }
+  unsafe { ptr_write_i64(slots, 8L, 0L) }
+  let out = unsafe { c_cli_exec_env_cwd(
+    ap,
+    ab.length().to_int64(),
+    ep,
+    env.length().to_int64(),
+    cp,
+    mode,
+    slots,
+    ptr_offset(slots, 8L),
+  ) }
+  let code = unsafe { ptr_read_i32(slots, 0L) }
+  let n = unsafe { ptr_read_i64(slots, 8L) }
+  unsafe { ptr_free(slots) }
+  let text = if ptr_is_null(out) {
+    ""
+  } else {
+    let b = unsafe { bytes_from_ptr(out, n.to_int()) }
+    unsafe { c_cli_free_buf(out) }
+    b.to_string()
+  }
+  (code, text)
+}
+
+///|
+fn drv_exec_tool_cwd(_world : World, argv : Array[String], cwd : String, quiet : Bool) -> (Int, String) {
+  let echo = !quiet && DRV_TOOL_ECHO.load() != 0
+  let mode = if echo { 6 } else if quiet { 2 } else { 0 }
+  let (code, out) = drv_exec_env_cwd(argv, "", cwd, mode)
+  if code == 0 {
+    return (0, "")
+  }
+  let excerpt = drv_tool_output_excerpt(out)
+  let excerpt = if echo { drv_tool_err_report_only(excerpt) } else { excerpt }
+  if code > 0 {
+    return (code, excerpt)
+  }
+  let v = code.to_int64() + 4294967296L
+  let digits = "0123456789ABCDEF"
+  let sb = StringBuilder()
+  let mut sh = 28
+  while sh >= 0 {
+    let d = ((v >> sh) & 15L).to_int()
+    sb.write_string(slice_str(digits, d, d + 1))
+    sh = sh - 4
+  }
+  (code, drv_tool_err("0x" + sb.to_string(), excerpt))
+}
+
+///|
 fn drv_exec_tool(world : World, argv : Array[String], quiet : Bool) -> (Int, String) {
   let echo = !quiet && DRV_TOOL_ECHO.load() != 0
   let (code, out) = if quiet || echo {

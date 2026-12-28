@@ -4215,7 +4215,8 @@ fn drv_build_targets_with_pin_pools(
         }
         let qbe_target = picked_target
         if emit_staticlib_path != "" && prov_output == "" {
-          let res = drv_emit_static_lib(world, qbe_target, built.obj_paths, emit_staticlib_path, simd_rt=built.simd_rt_lib)
+          let simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, "", pin, built.simd_rt_lib, built.obj_paths, strip_unused=true)
+          let res = drv_emit_static_lib(world, qbe_target, built.obj_paths, emit_staticlib_path, simd_rt=simd_rt)
           drv_cas_post_run_evict(world, cache_dir, pin, [])
           return res
         }
@@ -4266,7 +4267,8 @@ fn drv_build_targets_with_pin_pools(
           return Err(e)
         }
         if prov_output != "" {
-          let res = drv_emit_static_with_prov(world, qbe_target, built.obj_paths, emit_staticlib_path, link_opts, prov_output, simd_rt=built.simd_rt_lib)
+          let simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, rt_lib, pin, built.simd_rt_lib, built.obj_paths, strip_unused=true)
+          let res = drv_emit_static_with_prov(world, qbe_target, built.obj_paths, emit_staticlib_path, link_opts, prov_output, simd_rt=simd_rt)
           drv_cas_post_run_evict(world, cache_dir, pin, [])
           return res
         }
@@ -4281,6 +4283,7 @@ fn drv_build_targets_with_pin_pools(
           Ok(p) => p
         }
         if emit_cdylib_path != "" {
+          let simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, rt_lib, pin, built.simd_rt_lib, built.obj_paths)
           let linked = drv_link_shared_lib(
             world,
             cache_dir,
@@ -4290,6 +4293,7 @@ fn drv_build_targets_with_pin_pools(
             rt_lib,
             link_opts,
             emit_cdylib_path,
+            simd_rt=simd_rt,
           )
           let res = drv_prebuilt_done(world, placing, linked)
           drv_cas_post_run_evict(world, cache_dir, pin, [])
@@ -4311,6 +4315,7 @@ fn drv_build_targets_with_pin_pools(
           }
           Ok(v) => v
         }
+        let ws_simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, rt_lib, pin, built.simd_rt_lib, ws_objs)
         let ws_link_started = drv_diag_now(world, diag)
         let linked = drv_link_native_bin_cached(
           world,
@@ -4330,6 +4335,7 @@ fn drv_build_targets_with_pin_pools(
           built.cc_ver_cache,
           built.file_hash_memo,
           pin,
+          simd_rt=ws_simd_rt,
         )
         let linked_res = drv_prebuilt_done(world, placing, linked)
         drv_diag_phase(world, diag, "link", ws_link_started)
@@ -4426,7 +4432,10 @@ fn drv_build_targets_with_pin_pools(
     emit_staticlib_path == "" &&
     (!no_main || emit_cdylib_path != "")
   let staticlib_simd = emit_staticlib_path != "" && emit_obj_path == "" && !only_text_emit
-  let simd_rt_fp = if will_link_single || staticlib_simd { drv_resolve_simd_rt_lib(world, qbe_target, rt_lib_fp) } else { "" }
+  let simd_rt_fp = if will_link_single || staticlib_simd {
+    let prebuilt = drv_find_prebuilt_simd_rt_lib(world, qbe_target, rt_lib_fp)
+    if prebuilt.length() > 0 { prebuilt } else if drv_sources_mention_simd(sources) { drv_resolve_simd_rt_lib(world, qbe_target, rt_lib_fp, sysroot=sysroot, pin=Some(pin)) } else { "" }
+  } else { "" }
   let use_ext_simd = simd_rt_fp.length() > 0
   let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib_fp, qbe_target, sysroot, direct_obj, use_ext_simd=use_ext_simd) {
     Err(e) => {
@@ -5234,6 +5243,7 @@ fn drv_build_targets_with_pin_pools(
       } else {
         drv_link_content_key(world, cache_dir, pkg_link_key, hit_objs, unit_link_memo, pin)
       }
+      let early_unit_simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, unit_link_rt_lib, pin, simd_rt_fp, hit_objs, warn=false)
       match
         drv_try_hit_native_bin(
           world,
@@ -5249,15 +5259,20 @@ fn drv_build_targets_with_pin_pools(
           single_cc_ver_cache,
           unit_link_memo,
           pin,
+          simd_rt=early_unit_simd_rt,
         )
       {
         Some(res) => {
           match res {
-            Ok(bin_path) =>
+            Ok(bin_path) => {
+              if early_unit_simd_rt.length() == 0 {
+                drv_warn_missing_simd_rt_release(world, release, qbe_target, "", hit_objs)
+              }
               if prof_mask != 0 {
                 drv_write_merged_syms_sidecar(world, bin_path, unit_syms_paths)
                 drv_cas_refresh_nativebin_size(world, cache_dir, bin_path)
               }
+            }
             Err(_) => ()
           }
           return res
@@ -6306,6 +6321,7 @@ fn drv_build_targets_with_pin_pools(
         Ok(_) => ()
       }
     }
+    let unit_simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, unit_link_rt_lib, pin, simd_rt_fp, unit_objs_link)
     let unit_link_started = drv_diag_now(world, diag)
     let unit_linked = drv_link_native_bin_cached(
       world,
@@ -6326,6 +6342,7 @@ fn drv_build_targets_with_pin_pools(
       unit_final_link_memo,
       pin,
       bg_post=if overlap_post { Some(run_cas_post) } else { None },
+      simd_rt=unit_simd_rt,
     )
     drv_diag_phase(world, diag, "link", unit_link_started)
     match unit_linked {
@@ -6563,6 +6580,7 @@ fn drv_build_targets_with_pin_pools(
       } else {
         drv_link_content_key(world, cache_dir, single_link_key, hit_objs, single_file_hash_memo, pin)
       }
+      let early_single_simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, hit_rt_lib, pin, simd_rt_fp, hit_objs, warn=false)
       match
         drv_try_hit_native_bin(
           world,
@@ -6578,16 +6596,21 @@ fn drv_build_targets_with_pin_pools(
           single_cc_ver_cache,
           single_file_hash_memo,
           pin,
+          simd_rt=early_single_simd_rt,
         )
       {
         Some(res) => {
           match res {
-            Ok(bin_path) =>
+            Ok(bin_path) => {
+              if early_single_simd_rt.length() == 0 {
+                drv_warn_missing_simd_rt_release(world, release, qbe_target, "", [obj_path])
+              }
               if prof_mask != 0 {
                 drv_ensure_syms_from_sources(world, pkg_name, paths, sources, syms_path, false)
                 drv_write_merged_syms_sidecar(world, bin_path, [syms_path])
                 drv_cas_refresh_nativebin_size(world, cache_dir, bin_path)
               }
+            }
             Err(_) => ()
           }
           return res
@@ -6872,7 +6895,8 @@ fn drv_build_targets_with_pin_pools(
     return res
   }
   if emit_staticlib_path != "" && prov_output == "" {
-    let res = drv_emit_static_lib(world, qbe_target, [active_obj_path], emit_staticlib_path, simd_rt=simd_rt_fp)
+    let simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, "", pin, simd_rt_fp, [active_obj_path], strip_unused=true)
+    let res = drv_emit_static_lib(world, qbe_target, [active_obj_path], emit_staticlib_path, simd_rt=simd_rt)
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
   }
@@ -6904,11 +6928,13 @@ fn drv_build_targets_with_pin_pools(
     return Err(e)
   }
   if prov_output != "" {
-    let res = drv_emit_static_with_prov(world, qbe_target, [active_obj_path], emit_staticlib_path, link_opts, prov_output, simd_rt=simd_rt_fp)
+    let simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, rt_lib, pin, simd_rt_fp, [active_obj_path], strip_unused=true)
+    let res = drv_emit_static_with_prov(world, qbe_target, [active_obj_path], emit_staticlib_path, link_opts, prov_output, simd_rt=simd_rt)
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
   }
   if emit_cdylib_path != "" {
+    let simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, rt_lib, pin, simd_rt_fp, [active_obj_path])
     let res = drv_link_shared_lib(
       world,
       cache_dir,
@@ -6918,6 +6944,7 @@ fn drv_build_targets_with_pin_pools(
       rt_lib,
       link_opts,
       emit_cdylib_path,
+      simd_rt=simd_rt,
     )
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
@@ -6937,6 +6964,7 @@ fn drv_build_targets_with_pin_pools(
     }
     Ok(v) => v
   }
+  let single_simd_rt = drv_finalize_simd_rt(world, release, qbe_target, sysroot, rt_lib, pin, simd_rt_fp, single_objs_link)
   let single_link_started = drv_diag_now(world, diag)
   let single_linked = drv_link_native_bin_cached(
     world,
@@ -6956,6 +6984,7 @@ fn drv_build_targets_with_pin_pools(
     single_cc_ver_cache,
     single_file_hash_memo,
     pin,
+    simd_rt=single_simd_rt,
   )
   drv_diag_phase(world, diag, "link", single_link_started)
   match single_linked {
