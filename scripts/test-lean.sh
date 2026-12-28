@@ -274,7 +274,7 @@ for module, body in bodies:
 (proj / "AllEvalCases.lean").write_text("\n".join(combined) + "\n")
 PYEOF
 
-lake env lean HeapCases.lean > "$HEAP/lean.out" 2>&1 &
+{ lake env lean CSide.lean && lake env lean HeapCases.lean; } > "$HEAP/lean.out" 2>&1 &
 heap_eval_pid=$!
 eval_rc=0
 lake env lean AllEvalCases.lean > "$WORK/eval.log" 2>&1 || eval_rc=$?
@@ -417,25 +417,10 @@ echo "=== [7d/7] extract-lean --heap: native and Lean ==="
 PION_CACHE_DIR="$HEAP/cas" python3 -I "$ROOT_DIR/tests/lean/heap/runner.py" "$PIONC" "$HEAP" "$HEAP/lean.out" $HEAP_PKGS
 
 mkdir -p "$HEAP/neg/dep/src" "$HEAP/neg/root/src"
-printf 'enum Odd[T] { None; Then(T, Even[T]) }\nenum Even[T] { Then(T, Odd[T]) }\nfn note(x : Odd[Int]) -> Int { match x { Odd::None => 0; Odd::Then(n, _) => n } }\n' > "$HEAP/neg/Odd.pion"
-printf 'fn at() -> Int { let a : Array[Array[Int]] = [[1]]; let _ = unsafe { array_data_ptr(a) }; a.length() }\n' > "$HEAP/neg/arrays.pion"
-printf 'struct Mv { mut n : Int }\nfn at() -> Int { let a = [Some(Mv::{ n: 1 })]; let _ = unsafe { array_data_ptr(a) }; a.length() }\n' > "$HEAP/neg/objects.pion"
-printf 'fn at() -> Int { let a : Array[() -> Unit] = [fn() { () }]; let _ = unsafe { array_data_ptr(a) }; a[0] = fn() { panic("b") }; 1 }\n' > "$HEAP/neg/functions.pion"
-printf 'fn at(xs : Array[() -> Unit]) -> Ptr { unsafe { array_data_ptr(xs) } }\nfn two() -> Unit { let z = [fn() { () }]; let _ = at(z); z[0] = fn() { panic("b") } }\n' > "$HEAP/neg/param.pion"
-printf 'fn at() -> Ptr { let z = [fn() { () }]; let f = fn() -> Ptr { unsafe { array_data_ptr(z) } }; z[0] = fn() { panic("b") }; f() }\n' > "$HEAP/neg/captured.pion"
-printf 'fn at(b : Bool, y : Array[() -> Unit]) -> Ptr { let z = if b { y } else { [fn() { () }] }; unsafe { array_data_ptr(z) } }\n' > "$HEAP/neg/branch.pion"
-printf 'unsafe extern "C" fn c_send(io : Int64, ch : Ptr, v : Int64) -> Int64 = "neg_c_send"\nfn at(ch : Channel[Mutex[Int]]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(c_send), 1L, Mutex::new(1)) } }\n' > "$HEAP/neg/send.pion"
-printf 'unsafe extern "C" fn c_recv(io : Int64, ch : Ptr, out : Ptr) -> Int64 = "neg_c_recv"\nfn at[T : Send](ch : Channel[T]) -> Result[T, Int64] { unsafe { ch.recv_via(c_fn_ptr(c_recv), 1L) } }\n' > "$HEAP/neg/recv.pion"
-printf 'fn plus[T](a : T, b : T) -> T { a + b }\nfn at() -> Int { plus(1, 2) }\n' > "$HEAP/neg/plus.pion"
-printf 'fn less[T](a : T, b : T) -> Bool { a < b }\nfn at() -> Bool { less(1, 2) }\n' > "$HEAP/neg/less.pion"
-printf 'struct Phantom[X] { tag : Int }\nenum Sneaky[T] { SEnd(T); SNext(Phantom[Sneaky[Option[T]]]) }\nfn at(x : Sneaky[Int]) -> Int { match x { SEnd(n) => n; SNext(p) => p.tag } }\n' > "$HEAP/neg/sneaky.pion"
-printf 'enum Reset[T] { REnd(T); RNext(Reset[Option[Int]]) }\nfn at(x : Reset[Int]) -> Int { match x { REnd(n) => n; RNext(_) => 0 } }\n' > "$HEAP/neg/reset.pion"
-printf 'fn at() -> Ptr { let z = [fn(xs : Array[Int]) -> Int { xs.length() }]; unsafe { array_data_ptr(z) } }\n' > "$HEAP/neg/takes.pion"
-printf 'fn at() -> Ptr { let z = [fn(f : (Array[Int]) -> Int) -> Int { f([1]) }]; unsafe { array_data_ptr(z) } }\n' > "$HEAP/neg/nested.pion"
 # One compiled instance of `pick` serves both packages, whichever `impl` it has.
 mkdir -p "$HEAP/neg/two/src"
 printf '[package]\nname = "two"\nversion = "0.1.0"\n\n[dependencies]\ndep_p = { path = "%s/tests/lean/heap/dep_p" }\ndep_q = { path = "%s/tests/lean/heap/dep_q" }\ndep_r = { path = "%s/tests/lean/heap/dep_r" }\n' "$ROOT_DIR" "$ROOT_DIR" "$ROOT_DIR" > "$HEAP/neg/two/pion.toml"
-printf 'import "dep_p"\nimport "dep_q"\nimport "dep_r"\nfn pick[T : dep_r::Rank](x : T) -> Int { x.rank() }\nfn at() -> Int { pick(1) + dep_p::ranks(1) + dep_q::ranks(1) }\n' > "$HEAP/neg/two/src/lib.pion"
+printf 'import "dep_p"\nimport "dep_q"\nimport "dep_r"\nfn pick[T : dep_r::Rank](x : T) -> Int { x.rank() }\nfn at() -> Int { pick(1) + dep_p::ranks(1) + dep_q::ranks(1) }\nfn on() -> Int { at() + 1 }\n' > "$HEAP/neg/two/src/lib.pion"
 # A package that is only imported is part of the program too, with all that C can call in it.
 printf '[package]\nname = "dep"\nversion = "0.1.0"\n' > "$HEAP/neg/dep/pion.toml"
 printf 'extern "C" fn size(xs : Array[Int]) -> Int = "dep_size" { xs.length() }\npub fn one() -> Int { 1 }\n' > "$HEAP/neg/dep/src/lib.pion"
@@ -451,33 +436,24 @@ heap_neg() {
     exit 1
   fi
 }
-heap_neg Odd.pion Odd
-heap_neg arrays.pion 'array of Array'
-heap_neg objects.pion 'array of Option'
-heap_neg functions.pion 'array of closure'
-for f in param captured branch; do heap_neg $f.pion 'array of closure'; done
-heap_neg send.pion 'send_via of Mutex'
-heap_neg recv.pion 'recv_via of T'
-heap_neg plus.pion 'operator + T'
-heap_neg less.pion 'operator < T'
-heap_neg sneaky.pion 'recursion through struct'
-heap_neg reset.pion 'recursion with other type arguments'
-heap_neg takes.pion 'array of closure'
-heap_neg nested.pion 'array of closure'
 heap_neg two 'fn:two::at.*`dep_p` and `dep_q` each implement it'
 # What it is that a function has no translation for, also when that is in what it calls.
-heap_neg plus.pion 'fn:plus::at: it needs fn:plus::plus: operator + T'
-heap_neg root dep::size --pkg root
+heap_neg two 'fn:two::on: it needs fn:two::at'
+"$PIONC" extract-lean --heap --pkg root --out "$HEAP/dep" "$HEAP/neg/root" > /dev/null
+grep -rqF 'Px.dep.size.export' "$HEAP/dep/Px" || { echo "FAIL: C cannot call dep::size" >&2; exit 1; }
 # Each of two packages that do not know of each other has the comparison it needs.
 for dep in dep_p:DepP dep_q:DepQ; do
   grep -rqF -- "\"implfn:==|Array[Int]|${dep%:*}|equal\"" "$PROJ/Px/${dep#*:}" || { echo "FAIL: $dep has no == of Array[Int]" >&2; exit 1; }
 done
-printf 'fn at() -> Int { 1 }\n' > "$HEAP/neg/two words.pion"
-"$PIONC" extract-lean --heap --out "$HEAP/words" "$HEAP/neg/two words.pion" > /dev/null
-grep -qxF 'import Px.«Two words».M0' "$HEAP/words/Px/Two words.lean" || { echo "FAIL: import of a file with a space in its name" >&2; exit 1; }
-# What nothing can run: the type of a number is part of what a conversion is, and C may call the
-# functions that it knows by name.
+for f in 'two words:Two words' '代码:代码' "a»b:A'bb"; do
+  printf 'fn at() -> Int { 1 }\n' > "$HEAP/neg/${f%:*}.pion"
+  "$PIONC" extract-lean --heap --out "$HEAP/words" "$HEAP/neg/${f%:*}.pion" > /dev/null
+  grep -qxF "import Px.«${f#*:}».M0" "$HEAP/words/Px/${f#*:}.lean" || { echo "FAIL: import of the file ${f%:*}.pion" >&2; exit 1; }
+done
+# What nothing can run: the type of a number is part of what a conversion is, C has no value of a
+# type without any, and it may call the functions that it knows by name.
 for want in '"as(Int) -> Double"' '"as(UInt) -> Double"' '"Pion.Embed const:heap_forms::ES(' '"Pion.Embed const:heap_forms::EV(' \
+  'Rt.never : PionM Pt.heap_forms.Void' 'Rt.never : PionM Pt.heap_forms.Dead' \
   'Px.heap_forms.cb_plain.export false' 'Px.heap_forms.cb_any.export true'; do
   grep -rqF -- "$want" "$PROJ/Px/HeapForms" "$PROJ/Px/HeapForms.lean" || { echo "FAIL: heap_forms has no $want" >&2; exit 1; }
 done

@@ -6,7 +6,7 @@ Lean files that can be run.
 code as modules `HeapExec.*`, compiled against `Tree.lean`, and `HeapCases.lean`, which prints the
 result of every `pub fn c_*()` of the packages; `runner.py` compares it with the native one. What
 has no value to compute is replaced below; each replacement must match once, so that a change of the
-original shows up here.
+original shows up here. `CSide.lean` is copied.
 """
 import re
 import sys
@@ -64,7 +64,7 @@ tactics = (sem / "Tactics.lean").read_text()
 rt = runnable((sem / "Rt.lean").read_text())
 rt = swap(rt, "opaque prim (β : Type) [Inhabited β] (f : String) (args : List Val) : β",
           "def prim (β : Type) [Inhabited β] (f : String) (_ : List Val) : β := panic! f")
-rt = swap(rt, "  if a.loc = x.loc then pure () else loopM (fun _ : Unit => pure (.inl ())) ()",
+rt = swap(rt, "  if a.loc = x.loc then pure () else never",
           '  (extE "name" [.loc x.loc, .loc a.loc]).bind fun _ => pure ()')
 rt = swap(rt, "(← chooseM (List κ) fun xs => xs.Perm ks)", "ks")
 rt = swap(rt, "← chooseM (Option Aeneas.Std.U64) fun k => k = none → n = 0", "← pure (some 0#u64)")
@@ -88,3 +88,4 @@ for pkg in map(Path, sys.argv[4:]):
     for case, world in re.findall(r"^pub fn c_(\w+)\((world)?", (pkg / "src/lib.pion").read_text(), re.M):
         lines.append(f'  report "{name}.{case}" {str(case.startswith("dev_")).lower()} {ns}.table do return Codec.encode (← (do {ns}.start; {ns}.c_{case}{" ()" if world else ""}))')
 (out / "HeapCases.lean").write_text("\n".join(lines) + "\n")
+(out / "CSide.lean").write_text((here / "CSide.lean").read_text())

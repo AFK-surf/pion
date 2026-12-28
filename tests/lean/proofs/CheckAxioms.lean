@@ -1151,6 +1151,10 @@ import PionProofs.SemInsertionSort
 #print axioms PionLean.Sem.wp_tid
 #print axioms PionLean.Sem.twp_expose_already
 #print axioms PionLean.Sem.wp_expose_already
+#print axioms PionLean.Sem.twp_isExposed_unexposed
+#print axioms PionLean.Sem.wp_isExposed_unexposed
+#print axioms PionLean.Sem.twp_isExposed_exposed
+#print axioms PionLean.Sem.wp_isExposed_exposed
 #print axioms PionLean.Sem.twpM_rmw_fupd
 #print axioms PionLean.Sem.wpM_rmw_fupd
 #print axioms PionLean.Sem.twpM_tidAt_bind
@@ -1165,6 +1169,7 @@ import PionProofs.SemInsertionSort
 #print axioms PionLean.Sem.Examples.rmw_wait_selfLoop_reachable
 #print axioms PionLean.Sem.Examples.rmw_wait_cannot_twp
 #print axioms PionLean.Sem.Examples.rmw_locked_stuck
+#print axioms PionLean.Sem.Examples.rmw_locked_shared_waits
 #print axioms PionLean.Sem.Examples.rmwExposed_unexposedWrite_stuck
 #print axioms PionLean.Sem.Examples.exposeSameLen_push_wp
 #print axioms PionLean.Sem.Examples.exposeSameLen_push_adequate

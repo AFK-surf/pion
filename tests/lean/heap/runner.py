@@ -38,9 +38,10 @@ def run(case):
     if p.returncode == 0:
         return p.stdout.decode().rstrip("\n")
     if p.returncode in (134, -6):
-        # `c_panic_*` says what it panics with, one character for each byte
-        msg = re.search(rb"^pion panic at [^\n]*?:\d+: (.*)$", p.stderr, re.M)[1].decode("latin-1") if ".panic_" in case else ""
-        return f"{case}: TRAP {msg}".rstrip()
+        if ".panic_" not in case:
+            return f"{case}: TRAP"
+        # `c_panic_*` says what it panics with, byte for byte
+        return f"{case}: TRAP " + re.search(rb"^pion panic at [^\n]*?:\d+: (.*)\n\Z", p.stderr, re.M | re.S)[1].hex()
     if p.returncode == -8:  # a division that x86-64 traps and ARM64 gives a value
         return f"{case}: DIVISION"
     sys.exit(f"{case} exited with {p.returncode}: {p.stderr.decode()}")

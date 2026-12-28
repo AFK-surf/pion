@@ -115,6 +115,7 @@ HOTSPOT_LIMITS = {
     "core/call_unique.pion": 2400,
     "core/fn_facts*.pion": 820,
     "core/lean_sem.pion": 3200,
+    "core/lean_sem_types.pion": 900,
     "core/mg_edges.pion": 230,
     "core/mut_global*.pion": 6400,
     "core/name_hint.pion": 260,

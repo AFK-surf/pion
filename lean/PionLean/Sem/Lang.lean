@@ -40,7 +40,9 @@ Trust assumptions for C interop:
   external functions that need to pass pointers into callbacks must use
   `expose`. Already-exposed cells passed in `lend` are permitted: they are not
   locked by `extStart`, are omitted from `lendVals`, and evolve at `extRet`
-  according to their own `c.shape`.
+  according to their own `c.shape`: a caller that lends C
+  more than it exposed asks `isExposedE` and lets C do the rest by a callback
+  (`Rt.C.lendArr`).
 - External call trace events `.call cid fnName args lent` and `.ret cid ret lentOut`
   record the heap values of unexposed lent cells (in `lend` order) at call entry
   and return.
@@ -93,6 +95,7 @@ inductive PionE.I : Type 0 where
   | spawn (id : ClosId) (env : List Val)
   | choose (P : Val → Prop)
   | tid (t : Nat := 0)
+  | isExposed (l : Loc)
 
 /-- Output type for each Pion effect input. -/
 @[reducible]
@@ -118,6 +121,7 @@ def PionE.O : PionE.I → Type 0
   | .spawn _ _ => Unit
   | .choose _ => Val
   | .tid _ => Nat
+  | .isExposed _ => Bool
 
 @[implicit_reducible]
 def PionE : Effect.{0} where
@@ -259,6 +263,10 @@ def spawnE (id : ClosId) (env : List Val) : Expr :=
     trace unchanged, opens no callback window, and gets stuck if `P` is empty. -/
 def chooseE (P : Val → Prop) : Expr :=
   ITree.vis (.choose P) ITree.ret
+
+/-- Whether C has the cell for good (`expose`): one step, state unchanged. -/
+def isExposedE (l : Loc) : Expr :=
+  ITree.vis (.isExposed l) (fun b => ITree.ret (.bool b))
 
 /-- Query thread identity bound to thread `t` (one step, state unchanged). -/
 def tidAtM (t : Nat) : PionM Nat :=
@@ -702,6 +710,12 @@ theorem bindTid_idempotent {R : Type 0} (t m : Nat) (e : ITree PionE R) :
 @[simp] theorem bindTid_chooseE (t : Nat) (P : Val → Prop) :
     bindTid t (chooseE P) = chooseE P := by
   unfold chooseE
+  rw [bindTid_vis_other t _ _ (by intro h; cases h) (by intro _ _ _ h; cases h) (by intro h; cases h)]
+  congr 1; funext _; exact bindTid_ret t _
+
+@[simp] theorem bindTid_isExposedE (t : Nat) (l : Loc) :
+    bindTid t (isExposedE l) = isExposedE l := by
+  unfold isExposedE
   rw [bindTid_vis_other t _ _ (by intro h; cases h) (by intro _ _ _ h; cases h) (by intro h; cases h)]
   congr 1; funext _; exact bindTid_ret t _
 
@@ -1336,6 +1350,16 @@ inductive PionPrimStep :
       (hf : f v = none) :
       PionPrimStep (ITree.vis (.rmw l f) k, σ) []
         (ITree.vis (.rmw l f) k, σ, [])
+  -- On memory that Pion shares with C it waits while others read or write the cell in two steps:
+  -- it is what C does there (`Rt.C.slotCode`), which C is trusted to synchronize (above). C has a
+  -- cell that is exposed, or that a callback it was given captured. On any other cell that is a
+  -- race, and stuck.
+  | rmw_busy_step {l : Loc} {c : Cell} {f : Val → Option (Val × Val)}
+      {k : Val → Expr} {σ : PionState}
+      (hget : Iris.Std.get? σ.heap l = some c) (hlock : c.lock ≠ .idle)
+      (hshared : c.exposed = true ∨ ∃ cb ∈ σ.callbacks, Val.loc l ∈ cb.env) :
+      PionPrimStep (ITree.vis (.rmw l f) k, σ) []
+        (ITree.vis (.rmw l f) k, σ, [])
   -- Reachability-closed batch exposure (already-exposed entries are no-ops
   -- preserving their existing `c.shape`; unexposed entries require `IsPreorder sh`):
   | expose_step {entries : List (Loc × ShapeRel)} {k : Unit → Expr} {σ : PionState}
@@ -1448,6 +1472,9 @@ inductive PionPrimStep :
       PionPrimStep (ITree.vis (.choose P) k, σ) [] (k v, σ, [])
   | tid_step {t : Nat} {k : Nat → Expr} {σ : PionState} :
       PionPrimStep (ITree.vis (.tid t) k, σ) [] (k t, σ, [])
+  | isExposed_step {l : Loc} {c : Cell} {k : Bool → Expr} {σ : PionState}
+      (hget : Iris.Std.get? σ.heap l = some c) :
+      PionPrimStep (ITree.vis (.isExposed l) k, σ) [] (k c.exposed, σ, [])
   | div_step {σ : PionState} :
       PionPrimStep (ITree.div, σ) [] (ITree.div, σ, [])
 
@@ -1524,6 +1551,8 @@ instance instBindContext (k : Val → Expr) :
       rw [itree_vis_bind]; exact PionPrimStep.rmw_suc_step hget hl hv hexpIn hf hexpOk
     | rmw_wait_step hget hl hv hexpIn hf =>
       rw [itree_vis_bind]; exact PionPrimStep.rmw_wait_step hget hl hv hexpIn hf
+    | rmw_busy_step hget hl hexp =>
+      rw [itree_vis_bind]; exact PionPrimStep.rmw_busy_step hget hl hexp
     | expose_step hnd hall =>
       rw [itree_vis_bind]; exact PionPrimStep.expose_step hnd hall
     | extStart_step hnd hargs hlend =>
@@ -1559,6 +1588,7 @@ instance instBindContext (k : Val → Expr) :
     | spawn_step hct => rw [itree_vis_bind]; exact PionPrimStep.spawn_step hct
     | choose_step hp => rw [itree_vis_bind]; exact PionPrimStep.choose_step hp
     | tid_step => rw [itree_vis_bind]; exact PionPrimStep.tid_step
+    | isExposed_step hget => rw [itree_vis_bind]; exact PionPrimStep.isExposed_step hget
     | div_step => rw [itree_div_bind]; exact PionPrimStep.div_step
   primStep_fill_inv {e σ obs K_e' σ' eₜ} hnone hstep := by
     cases e using ITree.cases with
@@ -1626,6 +1656,9 @@ instance instBindContext (k : Val → Expr) :
         obtain ⟨rfl, hk⟩ := ITree.vis_inj heq; cases hk
         exact ⟨ITree.vis (.rmw _ _) k0, (itree_vis_bind _ _ _).symm,
           PionPrimStep.rmw_wait_step hget hl hv hexpIn hf⟩
+      | rmw_busy_step hget hl hexp =>
+        obtain ⟨rfl, hk⟩ := ITree.vis_inj heq; cases hk
+        exact ⟨ITree.vis (.rmw _ _) k0, (itree_vis_bind _ _ _).symm, PionPrimStep.rmw_busy_step hget hl hexp⟩
       | expose_step hnd hall =>
         obtain ⟨rfl, hk⟩ := ITree.vis_inj heq; cases hk
         exact ⟨k0 (), rfl, PionPrimStep.expose_step hnd hall⟩
@@ -1677,6 +1710,9 @@ instance instBindContext (k : Val → Expr) :
       | tid_step =>
         obtain ⟨rfl, hk⟩ := ITree.vis_inj heq; cases hk
         exact ⟨k0 _, rfl, PionPrimStep.tid_step⟩
+      | isExposed_step hget =>
+        obtain ⟨rfl, hk⟩ := ITree.vis_inj heq; cases hk
+        exact ⟨k0 _, rfl, PionPrimStep.isExposed_step hget⟩
 
 /-! ### Strong atomicity of single-step primitive operations (enables `iinv`) -/
 
@@ -1695,6 +1731,7 @@ private theorem atomic_vis_ret (i : PionE.I) (f : PionE.O i → Val)
   | panic_step => exact (hnotFail _ (ITree.vis_inj heq).1).elim
   | rmw_suc_step _ _ _ _ _ _ => exact (hnotRmw _ _ (ITree.vis_inj heq).1).elim
   | rmw_wait_step _ _ _ _ _ => exact (hnotRmw _ _ (ITree.vis_inj heq).1).elim
+  | rmw_busy_step _ _ _ => exact (hnotRmw _ _ (ITree.vis_inj heq).1).elim
   | call_step _ => exact (hnotCall _ _ _ _ (ITree.vis_inj heq).1).elim
   | extWait_done_step => exact (hnotWait _ (ITree.vis_inj heq).1).elim
   | extWait_cb_step _ _ _ _ _ => exact (hnotWait _ (ITree.vis_inj heq).1).elim
@@ -1804,6 +1841,12 @@ instance instAtomicSpawn (id : ClosId) (env : List Val) (a : Atomicity) :
 instance instAtomicChoose (P : Val → Prop) (a : Atomicity) :
     Language.Atomic a (chooseE P) :=
   stronglyAtomic_atomic (atomic_vis_ret (.choose P) id
+    (by intro _ h; cases h) (by intro _ _ h; cases h) (by intro _ _ _ _ h; cases h)
+    (by intro _ h; cases h) (by intro _ h; cases h)) a
+
+instance instAtomicIsExposed (l : Loc) (a : Atomicity) :
+    Language.Atomic a (isExposedE l) :=
+  stronglyAtomic_atomic (atomic_vis_ret (.isExposed l) (fun b => .bool b)
     (by intro _ h; cases h) (by intro _ _ h; cases h) (by intro _ _ _ _ h; cases h)
     (by intro _ h; cases h) (by intro _ h; cases h)) a
 

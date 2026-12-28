@@ -2795,6 +2795,10 @@ theorem twp_rmw_fupd (l : Loc) (f : Val → Option (Val × Val)) (E1 E2 : CoPset
     isplitl [HΦ]
     · iapply twp.value (v := r) rfl; iexact HΦ
     · isimp; itrivial
+  | rmw_busy_step hget hl _ =>
+    obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
+    rw [hget0] at hget; cases hget
+    exact (hl hlk0).elim
   | rmw_wait_step hget _ hval' _ hf' =>
     obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
     rw [hget0] at hget; cases hget
@@ -2891,6 +2895,10 @@ theorem wp_rmw_fupd (l : Loc) (f : Val → Option (Val × Val)) (E1 E2 : CoPset)
       isplitl [HΦ]
       · iapply wp_value'; iexact HΦ
       · isimp; itrivial
+    | rmw_busy_step hget hl _ =>
+      obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
+      rw [hget0] at hget; cases hget
+      exact (hl hlk0).elim
     | rmw_wait_step hget _ hval' _ hf' =>
       obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
       rw [hget0] at hget; cases hget
@@ -2915,6 +2923,10 @@ theorem wp_rmw_fupd (l : Loc) (f : Val → Option (Val × Val)) (E1 E2 : CoPset)
       rw [hget0] at hget; cases hget
       have hv_eq := hval' hexp0; subst hv_eq
       rw [hval0, hfv] at hf'; cases hf'
+    | rmw_busy_step hget hl _ =>
+      obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
+      rw [hget0] at hget; cases hget
+      exact (hl hlk0).elim
     | rmw_wait_step hget _ _ _ _ =>
       obtain ⟨heq1, hk⟩ := ITree.vis_inj heq; cases heq1; cases hk
       inext; iintro _
@@ -3019,6 +3031,10 @@ theorem twp_rmw_exposed (l : Loc) (v0 : Val) (sh : ShapeRel) (f : Val → Option
     · iapply twp.value (v := r_out) rfl
       iapply HΦ $$ %v_in %v_out %r_out %hsh_v0_in %hf' Hacc'
     · isimp; itrivial
+  | rmw_busy_step hget hl _ =>
+    obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
+    rw [hget0] at hget; cases hget
+    exact (hl hlk0).elim
   | @rmw_wait_step _ _ _ v_in _ _ hget _ _ hexpIn' hf' =>
     obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
     rw [hget0] at hget; cases hget
@@ -3117,6 +3133,10 @@ theorem wp_rmw_exposed (l : Loc) (v0 : Val) (sh : ShapeRel) (f : Val → Option 
     · iapply wp_value'
       iapply HΦ $$ %v_in %v_out %r_out %hsh_v0_in %hf' Hacc'
     · isimp; itrivial
+  | rmw_busy_step hget hl _ =>
+    obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
+    rw [hget0] at hget; cases hget
+    exact (hl hlk0).elim
   | rmw_wait_step _ _ _ _ _ =>
     obtain ⟨heq1, hk⟩ := ITree.vis_inj heq; cases heq1; cases hk
     inext; iintro _
@@ -3518,6 +3538,94 @@ theorem wp_expose_already (l : Loc) (sh0 sh : ShapeRel) :
   iintro ⟨#Hexp, HΦ⟩
   iapply twp.wp_step _ (show toVal (exposeE l sh) = none from toVal_vis _ _) $$ HΦ
   iapply twp_expose_already l sh0 sh
+  iframe Hexp
+  iintro HΦ; imodintro; iexact HΦ
+
+/-! #### Whether a cell is exposed (`isExposed`) -/
+
+theorem twp_isExposed_unexposed (l : Loc) (dq : DFrac) (v : Val) :
+    (l ↦{dq} v) ∗ ((l ↦{dq} v) -∗ Φ (.bool false)) ⊢ WP (isExposedE l) @ s ; E [{ Φ }] := by
+  iintro ⟨Hl, HΦ⟩
+  iapply twp.lift_atomic_step (show toVal (isExposedE l) = none from toVal_vis _ _)
+  isimp [stateInterp]
+  iintro %σ₁ %ns %obs %nt ⟨%hct, Htr, Hcb, Htid, %ghMap, %rmap, %wmap, %expMap, %hcons,
+    Hgh, HrA, HwA, HexpA, Hrm, Hwm, HexpM⟩ !>
+  ihave %HgetGh : ⌜Iris.Std.get? ghMap l = some (.unexposed v)⌝ $$ [Hgh Hl]
+  · isimp only [pointsTo] at Hl; icases ghost_map_lookup $$ Hgh Hl with %hg; ipureintro; exact hg
+  have ⟨c0, hget0, hexp0⟩ : ∃ c : Cell, Iris.Std.get? σ₁.heap l = some c ∧ c.exposed = false := by
+    have hc := hcons l
+    cases hg : Iris.Std.get? σ₁.heap l with
+    | none => rw [hg] at hc; simp_all
+    | some c =>
+      refine ⟨c, rfl, ?_⟩
+      rw [hg] at hc
+      obtain ⟨gv, hgv, hexpPart, _⟩ := hc
+      rw [hgv] at HgetGh; cases HgetGh
+      cases he : c.exposed with
+      | false => rfl
+      | true =>
+        simp only [he, ↓reduceIte] at hexpPart
+        obtain ⟨_, h, _⟩ := hexpPart.1; cases h
+  isplitr
+  · ipureintro
+    cases s with | MaybeStuck => trivial | NotStuck => exact ⟨_, _, [], PionPrimStep.isExposed_step hget0⟩
+  iintro %κ %e₂ %σ₂ %eₜ %Hstep
+  generalize heq : isExposedE l = lhs at Hstep
+  cases Hstep with
+  | isExposed_step hget =>
+    obtain ⟨heq1, hk⟩ := ITree.vis_inj heq; cases heq1; cases hk
+    rw [hget0] at hget; cases hget; rw [hexp0]
+    imodintro
+    isplitr; · itrivial
+    isplitl [Htr Hcb Htid Hgh HrA HwA HexpA Hrm Hwm HexpM]
+    · iapply stateInterp_intro hct hcons
+      iframe Htr Hcb Htid Hgh HrA HwA HexpA Hrm Hwm HexpM
+    iapply twp_atomic_ret_post (.bool false) Φ; iapply HΦ $$ Hl
+  | div_step => exact (ITree.vis_ne_div heq).elim
+  | _ => cases (ITree.vis_inj heq).1
+
+theorem wp_isExposed_unexposed (l : Loc) (dq : DFrac) (v : Val) :
+    (▷ (l ↦{dq} v)) ∗ (▷ ((l ↦{dq} v) -∗ Φ (.bool false))) ⊢ WP (isExposedE l) @ s ; E {{ Φ }} := by
+  iintro ⟨>Hl, HΦ⟩
+  iapply twp.wp_step _ (show toVal (isExposedE l) = none from toVal_vis _ _) $$ HΦ
+  iapply twp_isExposed_unexposed l dq v
+  iframe Hl
+  iintro Hl HΦ; imodintro; iapply HΦ $$ Hl
+
+theorem twp_isExposed_exposed (l : Loc) (sh : ShapeRel) :
+    exposed l sh ∗ Φ (.bool true) ⊢ WP (isExposedE l) @ s ; E [{ Φ }] := by
+  iintro ⟨#Hexp, HΦ⟩
+  iapply twp.lift_atomic_step (show toVal (isExposedE l) = none from toVal_vis _ _)
+  isimp [stateInterp]
+  iintro %σ₁ %ns %obs %nt ⟨%hct, Htr, Hcb, Htid, %ghMap, %rmap, %wmap, %expMap, %hcons,
+    Hgh, HrA, HwA, HexpA, Hrm, Hwm, HexpM⟩ !>
+  ihave %Hinfo : ⌜∃ c : Cell, Iris.Std.get? σ₁.heap l = some c ∧ c.exposed = true ∧
+      c.shape = sh ∧ ShapeRel.IsPreorder sh ∧ c.val.allLocs (isExposed σ₁.heap)⌝ $$ [HexpA]
+  · iapply exposed_cell_info hcons; iframe HexpA Hexp
+  obtain ⟨c0, hget0, hexp0, _, _, _⟩ := Hinfo
+  isplitr
+  · ipureintro
+    cases s with | MaybeStuck => trivial | NotStuck => exact ⟨_, _, [], PionPrimStep.isExposed_step hget0⟩
+  iintro %κ %e₂ %σ₂ %eₜ %Hstep
+  generalize heq : isExposedE l = lhs at Hstep
+  cases Hstep with
+  | isExposed_step hget =>
+    obtain ⟨heq1, hk⟩ := ITree.vis_inj heq; cases heq1; cases hk
+    rw [hget0] at hget; cases hget; rw [hexp0]
+    imodintro
+    isplitr; · itrivial
+    isplitl [Htr Hcb Htid Hgh HrA HwA HexpA Hrm Hwm HexpM]
+    · iapply stateInterp_intro hct hcons
+      iframe Htr Hcb Htid Hgh HrA HwA HexpA Hrm Hwm HexpM
+    iapply twp_atomic_ret_post (.bool true) Φ; iexact HΦ
+  | div_step => exact (ITree.vis_ne_div heq).elim
+  | _ => cases (ITree.vis_inj heq).1
+
+theorem wp_isExposed_exposed (l : Loc) (sh : ShapeRel) :
+    exposed l sh ∗ ▷ Φ (.bool true) ⊢ WP (isExposedE l) @ s ; E {{ Φ }} := by
+  iintro ⟨#Hexp, HΦ⟩
+  iapply twp.wp_step _ (show toVal (isExposedE l) = none from toVal_vis _ _) $$ HΦ
+  iapply twp_isExposed_exposed l sh
   iframe Hexp
   iintro HΦ; imodintro; iexact HΦ
 

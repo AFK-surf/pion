@@ -141,3 +141,55 @@ trait Weigh { fn weigh(self : Self) -> Int }
 impl Weigh for Said { fn weigh(self : Said) -> Int { self.msg.length() } }
 impl Weigh for Int { fn weigh(self : Int) -> Int { self } }
 fn same_dyn(x : dyn Weigh, s : Said) -> Bool { physical_equal(x, s) || physical_equal(x, 1) || physical_equal(x, x) }
+/// What C gets that is not plain data: it can store it, give it back, and use the array or channel it is in.
+struct Leaf { mut n : Int; kids : Array[Leaf] }
+struct Duo[A, B] { a : A; b : B }
+unsafe extern "C" fn c_fun(f : (Leaf) -> Leaf, g : (Array[String], Map[String, Int]) -> Result[Array[Leaf], Leaf], n : Int) -> Int = "bi_g_fun"
+unsafe extern "C" fn c_hof(f : ((Bytes, StringBuilder) -> (Int, Leaf)) -> Unit) -> Unit = "bi_g_hof"
+unsafe extern "C" fn c_start(p : Ptr) -> Unit = "bi_g_start"
+extern "C" fn on_node(f : (Leaf) -> Array[Leaf], n : Int) -> Int = "bi_g_on_node" { f(Leaf::{ n: n, kids: [] }).length() }
+extern "C" fn on_text(f : (String, Option[Leaf]) -> String) -> Int = "bi_g_on_text" { f("x", None).length() }
+fn gap_uses() -> Int {
+  unsafe {
+    c_start(c_fn_ptr(on_node)); c_start(c_fn_ptr(on_text))
+    c_hof(fn(f) { let (_, n) = f(Bytes::new(2), StringBuilder()); n.n = 1 })
+    c_fun(fn(x) { x.n = 2; x }, fn(ss, m) { if ss.length() > 1 { Ok([]) } else { Err(Leaf::{ n: m.length(), kids: [] }) } }, 3)
+  }
+}
+fn gap_arrs(xs : Array[Array[Int]], os : Array[Option[Leaf]], ps : FixedArray[Duo[String, Array[Int]]]) -> Unit {
+  unsafe { c_start(array_data_ptr(xs)); c_start(array_data_ptr(os)); c_start(fixed_array_data_ptr(ps)) }
+}
+fn of_any[T](xs : Array[T]) -> Ptr { unsafe { array_data_ptr(xs) } }
+fn of_pair[A, B](xs : Array[Duo[A, Array[B]]]) -> Ptr { unsafe { array_data_ptr(xs) } }
+fn gap_both(n : Leaf) -> Unit { unsafe { c_start(of_any([n])); c_start(of_any([1])); c_start(of_any([[1]])); c_start(of_pair([Duo::{ a: n, b: ["x"] }])) } }
+fn of_locks[T](xs : Array[Mutex[T]], ys : Array[(T) -> Weak[T]]) -> (Ptr, Ptr) { unsafe { (array_data_ptr(xs), array_data_ptr(ys)) } }
+fn gap_locks(xs : Array[Mutex[Leaf]]) -> Ptr { of_locks(xs, []).0 }
+extern "C" fn on_never(a : Never, b : Option[Never]) -> Int = "bi_g_on_never" { let _ = a; if b is None { 1 } else { 2 } }
+fn gap_never() -> Unit { unsafe { c_start(c_fn_ptr(on_never)) } }
+struct Void { n : Int; no : Never }
+enum Dead { Both(Void, Int); Same(Result[Never, Void]) }
+extern "C" fn on_void(a : Void, b : Option[Dead], c : Array[Dead]) -> Int = "bi_g_on_void" { let _ = a; c.length() + (if b is None { 1 } else { 2 }) }
+fn gap_void() -> Unit { unsafe { c_start(c_fn_ptr(on_void)) } }
+fn gap_param(f : () -> Unit) -> Ptr { let z = [f]; unsafe { array_data_ptr(z) } }
+fn gap_captured() -> Ptr { let z = [fn() { () }]; let f = fn() -> Ptr { unsafe { array_data_ptr(z) } }; z[0] = fn() { panic("b") }; f() }
+fn gap_branch(b : Bool, y : Array[() -> Unit]) -> Ptr { let z = if b { y } else { [fn() { () }] }; unsafe { array_data_ptr(z) } }
+fn gap_takes() -> Ptr { let z = [fn(xs : Array[Int]) -> Int { xs.length() }]; unsafe { array_data_ptr(z) } }
+fn gap_nested() -> Ptr { let z = [fn(f : (Array[Int]) -> Int) -> Int { f([1]) }]; unsafe { array_data_ptr(z) } }
+fn gap_sends(ch : Channel[Mutex[Int]]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(c_send), 1L, Mutex::new(1)) } }
+fn gap_recvs[T : Send](ch : Channel[T]) -> Result[T, Int64] { unsafe { ch.recv_via(c_fn_ptr(c_recv), 1L) } }
+fn gap_recv2(ch : Channel[Mutex[Int]], c2 : Channel[Int]) -> Int64 { match gap_recvs(ch) { Ok(m) => (if physical_equal(m, m) { 1L } else { 2L }) + (match gap_recvs(c2) { Ok(k) => k.to_int64(); Err(e) => e }); Err(e) => e } }
+trait Hand { fn hand(self : Self) -> Ptr }
+impl Hand for Leaf { fn hand(self : Leaf) -> Ptr { let xs = [self]; unsafe { array_data_ptr(xs) } } }
+fn gap_gives[G : Hand](g : G, h : Array[G]) -> (Ptr, Ptr) { (g.hand(), of_any(h)) }
+fn give_all(n : Leaf) -> (Ptr, Ptr) { gap_gives(n, [n]) }
+fn give_dyn(n : Leaf) -> Ptr { let d : dyn Hand = n; let xs = [d]; unsafe { array_data_ptr(xs) } }
+fn gap_as_value() -> Ptr { let f : (Array[Leaf]) -> Ptr = of_any; f([]) }
+
+/// `==` compares a `Marked[T]`, and so needs a bound of `T` that nobody states: it is asked of the caller.
+trait Mark { fn ok(self : Self) -> Bool }
+impl Mark for Int { fn ok(self : Int) -> Bool { self > 5 } }
+struct Marked[T] { v : T }
+impl[T : Mark] Eq for Marked[T] { fn equal(a : Marked[T], b : Marked[T]) -> Bool { a.v.ok() == b.v.ok() } }
+fn mark_eq[T](a : Option[Marked[T]], b : Option[Marked[T]]) -> Bool { a == b }
+fn mark_via[T](a : Option[Marked[T]], b : Option[Marked[T]]) -> Bool { let f = fn() -> Bool { [a].contains(b) }; f() && mark_eq(a, b) }
+pub fn unstated() -> Bool { mark_via(Some(Marked::{ v: 7 }), Some(Marked::{ v: 8 })) }

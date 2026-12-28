@@ -11,6 +11,20 @@ open PionLean.Sem
 /-- Whether it is a dev build, in which `debug_assert` runs. -/
 def devBuild : PionM Bool := ITree.vis (.extStart "dev" [] []) fun (n : Nat) => pure (n == 1)
 
+/-- C answers `vs` from here on: first how many things it does with a channel. -/
+def answer (vs : List Val) : PionM Unit := ITree.vis (.extStart "answers" vs []) fun _ => pure ()
+
+/-- After C ran `n` times it calls `f` with `args` the next time. -/
+def callBack (n : Nat) (f : ClosVal) (args : List Val) : PionM Unit :=
+  ITree.vis (.extStart "calls" (.loc n :: Codec.encode f :: args) []) fun _ => pure ()
+
+/-- The cell that will be made next. -/
+def nextCell : PionM Addr := ITree.vis (.extStart "next" [] []) fun (n : Nat) => pure ⟨n⟩
+
+/-- Whether C may call `id` with what it captured. -/
+def mayCall (id : ClosId) (env : List Val) : PionM Bool :=
+  ITree.vis (.extStart "callback" [Codec.encode (ClosVal.mk id env)] []) fun (n : Nat) => pure (n == 1)
+
 structure State where
   heap : Std.HashMap Nat Val := {}
   next : Nat := 0
@@ -20,6 +34,14 @@ structure State where
   names : Std.HashMap Nat Nat := {}
   /-- Whether it is a dev build. -/
   dev : Bool := false
+  /-- What C answers from here on, and what is chosen. -/
+  answers : List Val := []
+  /-- What C calls the next time that it runs. -/
+  calls : Option (Nat × ClosVal × List Val) := none
+  /-- The code that C was let call, with what it captured. -/
+  callbacks : List (ClosId × List Val) := []
+  /-- What C has for good. -/
+  exposed : List Loc := []
 
 def State.at (s : State) (l : Loc) : Loc := s.names.getD l l
 
@@ -69,11 +91,30 @@ partial def turn (ct : CodeTable) (t : Nat) (s : State) (new : Array Expr) (e : 
   | .vis (.extStart "name" [.loc x, .loc a] _) k =>
     turn ct t { s with names := s.names.insert x (s.at a) } new (k (0 : Nat))
   | .vis (.extStart "dev" _ _) k => turn ct t s new (k (if s.dev then 1 else 0 : Nat))
-  | .vis (.expose _) k => turn ct t s new (k ())
-  | .vis (.registerCb _) k => turn ct t s new (k ())
-  | .vis (.extStart f _ _) _ => (s, new, .stuck ("call of " ++ f))
-  | .vis (.extWait _) k => turn ct t s new (k ())
-  | .vis (.extRet _ _ _) k => turn ct t s new (k .unit)
+  | .vis (.expose ls) k => turn ct t { s with exposed := ls.map Prod.fst ++ s.exposed } new (k ())
+  | .vis (.isExposed l) k => turn ct t s new (k (s.exposed.contains l))
+  | .vis (.registerCb c) k => turn ct t { s with callbacks := (c.id, c.env) :: s.callbacks } new (k ())
+  | .vis (.extStart "answers" vs _) k => turn ct t { s with answers := vs } new (k (0 : Nat))
+  | .vis (.extStart "calls" (.loc n :: f :: args) _) k =>
+    turn ct t { s with calls := (Codec.decode f).map (n, ·, args) } new (k (0 : Nat))
+  | .vis (.extStart "next" _ _) k => turn ct t s new (k s.next)
+  | .vis (.extStart "callback" [c] _) k =>
+    let has := s.callbacks.any fun (id, env) => Val.beq c (Codec.encode (ClosVal.mk id env))
+    turn ct t s new (k (if has then 1 else 0 : Nat))
+  | .vis (.extStart f _ _) k =>
+    if s.answers.isEmpty then (s, new, .stuck ("call of " ++ f)) else turn ct t s new (k (0 : Nat))
+  | .vis (.extWait _) k => match s.calls with
+    | none => turn ct t s new (k ())
+    | some (n + 1, c) => turn ct t { s with calls := some (n, c) } new (k ())
+    | some (0, f, args) => match ct f.id with
+      | some code => turn ct t { s with calls := none } new ((code f.env args).bind fun _ => k ())
+      | none => (s, new, .stuck ("no code " ++ f.id))
+  | .vis (.extRet _ _ _) k => match s.answers with
+    | v :: vs => turn ct t { s with answers := vs } new (k v)
+    | [] => turn ct t s new (k .unit)
+  | .vis (.choose _) k => match s.answers with
+    | v :: vs => turn ct t { s with answers := vs } new (k v)
+    | [] => (s, new, .stuck "a choice")
   | .vis _ _ => (s, new, .stuck "a step that is not run")
 
 /-- Numbers the threads that a turn started. -/
@@ -100,10 +141,14 @@ def show_ : Val → String
     String.fromUTF8! ⟨(s.bytes.map fun b => b.bv.toNat.toUInt8).toArray⟩
   | _ => "?"
 
+/-- The bytes of a panic message, which has one character for each. -/
+def hex (m : String) : String :=
+  String.join (m.toList.map fun c => (Nat.toDigits 16 (256 + c.toNat)).tail.asString)
+
 def report (case : String) (dev : Bool) (ct : CodeTable) (e : Expr) : IO Unit :=
   match run ct { dev } #[(0, e)] 0 10000000 with
   | .done v => IO.println s!"{case}: OK {show_ v}"
-  | .trap m => IO.println s!"{case}: TRAP {m}"
+  | .trap m => IO.println s!"{case}: TRAP {hex m}"
   | .stuck w => IO.println s!"{case}: STUCK {w}"
   | .wait _ => IO.println s!"{case}: ?"
 
