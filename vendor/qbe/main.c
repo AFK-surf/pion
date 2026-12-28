@@ -864,6 +864,13 @@ func(Fn *fn)
 		fprintf(stderr, "\n> After rotate fusion:\n");
 		printfn(fn, stderr);
 	}
+	/* Run selmask after the qbe-tv validated window until qbe_tv's canon.pion
+	 * and Lean proof equate and(x, sub(0, cmp)) with sel1(cmp, x, 0). */
+	if (T.cansel && selmask(fn)) {
+		filluse(fn);
+		if (qbe_check || !objmode)
+			ssacheck(fn);
+	}
 	if (strncmp(T.name, "amd64", 5) == 0)
 		amd64_lower_fp_round(fn);
 	T.abi1(fn);

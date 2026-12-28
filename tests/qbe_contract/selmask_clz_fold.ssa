@@ -1,0 +1,735 @@
+# Regression fixture for:
+#   1. ifopt.c selmask: branchless `and(x, sub(0, cmp))` / `and(x, neg(cmp))`
+#      (including single-use extuw/extsw wrapper) -> `cmp; sel0; sel1`.
+#      Reuses p as false arm for matching-width cne(p, 0) / cne(0, p).
+#   2. amd64/isel.c clz fold: single-use `Oclz ^ (N-1)` and `(N-1) - Oclz`
+#      (including `l clz` narrowed via `w copy` / `w xor` / `w sub`) ->
+#      bsr + cmovnz with zero xor/sub.
+
+export function l $sm_ptr_off(l %p, l %off) {
+@start
+	%nz =l cnel %p, 0
+	%m =l sub 0, %nz
+	%s =l add %p, %off
+	%r =l and %s, %m
+	ret %r
+}
+
+export function l $sm_ptr_off4(l %p) {
+@start
+	%nz =l cnel %p, 0
+	%m =l sub 0, %nz
+	%s =l add %p, 4
+	%r =l and %s, %m
+	ret %r
+}
+
+export function l $sm_ptr_off_neg4(l %p) {
+@start
+	%nz =l cnel %p, 0
+	%m =l sub 0, %nz
+	%s =l add %p, -4
+	%r =l and %s, %m
+	ret %r
+}
+
+export function l $sm_ptr_off_rev(l %p, l %off) {
+@start
+	%nz =l cnel 0, %p
+	%m =l sub 0, %nz
+	%s =l add %p, %off
+	%r =l and %m, %s
+	ret %r
+}
+
+export function w $sm_w_cnew(w %p, w %off) {
+@start
+	%nz =w cnew %p, 0
+	%m =w sub 0, %nz
+	%s =w add %p, %off
+	%r =w and %s, %m
+	ret %r
+}
+
+export function l $sm_cltl(l %x, l %a, l %b) {
+@start
+	%c =l csltl %a, %b
+	%m =l sub 0, %c
+	%r =l and %x, %m
+	ret %r
+}
+
+export function l $sm_ceql(l %x, l %a, l %b) {
+@start
+	%c =l ceql %a, %b
+	%m =l sub 0, %c
+	%r =l and %x, %m
+	ret %r
+}
+
+export function l $sm_extuw(l %x, w %a, w %b) {
+@start
+	%c =w cnew %a, %b
+	%e =l extuw %c
+	%m =l sub 0, %e
+	%r =l and %m, %x
+	ret %r
+}
+
+export function l $sm_extsw(l %x, w %a, w %b) {
+@start
+	%c =w cnew %a, %b
+	%e =l extsw %c
+	%m =l sub 0, %e
+	%r =l and %x, %m
+	ret %r
+}
+
+export function l $sm_neg(l %x, l %a, l %b) {
+@start
+	%c =l ceql %a, %b
+	%m =l neg %c
+	%r =l and %x, %m
+	ret %r
+}
+
+export function l $sm_two_in_blk(l %p1, l %p2, l %off) {
+@start
+	%nz1 =l cnel %p1, 0
+	%m1 =l sub 0, %nz1
+	%nz2 =l cnel %p2, 0
+	%m2 =l sub 0, %nz2
+	%s1 =l add %p1, %off
+	%r1 =l and %s1, %m1
+	%s2 =l add %p2, 8
+	%r2 =l and %s2, %m2
+	%t =l xor %r1, %r2
+	ret %t
+}
+
+# Negative: cnew(p, 0) widened to Kl must NOT reuse p (upper 32 bits may be nonzero).
+export function l $sm_cnew_kl_dirty(l %p, l %x) {
+@start
+	%c =w cnew %p, 0
+	%e =l extuw %c
+	%m =l sub 0, %e
+	%r =l and %x, %m
+	ret %r
+}
+
+# Negative controls: multi-use mask / cmp / ext must not be rewritten.
+export function l $sm_neg_mask_multi(l %p, l %off) {
+@start
+	%nz =l cnel %p, 0
+	%m =l sub 0, %nz
+	%s =l add %p, %off
+	%r =l and %s, %m
+	%q =l add %r, %m
+	ret %q
+}
+
+export function l $sm_neg_cmp_multi(l %p, l %off) {
+@start
+	%nz =l cnel %p, 0
+	%m =l sub 0, %nz
+	%s =l add %p, %off
+	%r =l and %s, %m
+	%q =l add %r, %nz
+	ret %q
+}
+
+export function l $sm_neg_ext_multi(l %x, w %a, w %b) {
+@start
+	%c =w cnew %a, %b
+	%e =l extuw %c
+	%m =l sub 0, %e
+	%r =l and %x, %m
+	%q =l add %r, %e
+	ret %q
+}
+
+export function l $sm_store_gap(l %p, l %off, l %out) {
+@start
+	%nz =l cnel %p, 0
+	%m =l sub 0, %nz
+	storel %off, %out
+	%s =l add %p, %off
+	%r =l and %s, %m
+	ret %r
+}
+
+# Negative: sub with non-zero lhs must not match.
+export function l $sm_neg_sub1(l %x, l %a, l %b) {
+@start
+	%c =l csltl %a, %b
+	%m =l sub 1, %c
+	%r =l and %x, %m
+	ret %r
+}
+
+# --- clz fold positive ---
+export function w $clz32_xor31(w %x) {
+@start
+	%c =w clz %x
+	%r =w xor %c, 31
+	ret %r
+}
+
+export function w $clz32_xor31_rev(w %x) {
+@start
+	%c =w clz %x
+	%r =w xor 31, %c
+	ret %r
+}
+
+export function w $clz32_sub31(w %x) {
+@start
+	%c =w clz %x
+	%r =w sub 31, %c
+	ret %r
+}
+
+export function l $clz64_xor63(l %x) {
+@start
+	%c =l clz %x
+	%r =l xor %c, 63
+	ret %r
+}
+
+export function l $clz64_sub63(l %x) {
+@start
+	%c =l clz %x
+	%r =l sub 63, %c
+	ret %r
+}
+
+export function w $clz64_w_xor63(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w xor %w, 63
+	ret %r
+}
+
+export function w $clz64_w_sub63(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w sub 63, %w
+	ret %r
+}
+
+# --- clz fold negative controls ---
+export function w $clz32_neg_multi(w %x) {
+@start
+	%c =w clz %x
+	%r =w xor %c, 31
+	%s =w add %r, %c
+	ret %s
+}
+
+export function w $clz32_neg_xor30(w %x) {
+@start
+	%c =w clz %x
+	%r =w xor %c, 30
+	ret %r
+}
+
+export function w $clz32_neg_sub_rev(w %x) {
+@start
+	%c =w clz %x
+	%r =w sub %c, 31
+	ret %r
+}
+
+export function w $clz64_w_neg_xor31(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w xor %w, 31
+	ret %r
+}
+
+export function l $clz64_neg_xor31(l %x) {
+@start
+	%c =l clz %x
+	%r =l xor %c, 31
+	ret %r
+}
+
+export function w $clz32_neg_sub_multi(w %x) {
+@start
+	%c =w clz %x
+	%r =w sub 31, %c
+	%s =w add %r, %c
+	ret %s
+}
+
+# Loop combining ptr_offset(cur, 4L) and ov.leading_zeros() ^ 31.
+export function w $sm_clz_loop(l %base, w %n) {
+@start
+	%z =w csgtw %n, 0
+	jnz %z, @loop, @done
+@loop
+	%i =w phi @start 0, @loop %i1
+	%cur =l phi @start %base, @loop %next
+	%acc =w phi @start 0, @loop %acc1
+	%ov =w loaduw %cur
+	%clz =w clz %ov
+	%bl =w xor %clz, 31
+	%acc1 =w add %acc, %bl
+	%nz =l cnel %cur, 0
+	%m =l sub 0, %nz
+	%s =l add %cur, 4
+	%next =l and %s, %m
+	%i1 =w add %i, 1
+	%cond =w csltw %i1, %n
+	jnz %cond, @loop, @exit
+@exit
+	ret %acc1
+@done
+	ret 0
+}
+
+# --- R2 regression: selmask boundaries ---
+export data $sm_glb = { l 0, l 0, l 0, l 0 }
+
+export function l $sm_big_cbits(l %a, l %b) {
+@start
+	%c =l csltl %a, %b
+	%m =l sub 0, %c
+	%r =l and 1311768467463790320, %m
+	ret %r
+}
+
+export function l $sm_other_eq_p(l %p) {
+@start
+	%nz =l cnel %p, 0
+	%m =l sub 0, %nz
+	%r =l and %p, %m
+	ret %r
+}
+
+export function l $sm_chained_in_blk(l %x, l %a, l %b) {
+@start
+	%c1 =l csltl %a, %b
+	%m1 =l sub 0, %c1
+	%r1 =l and %x, %m1
+	%c2 =l cnel %r1, 0
+	%m2 =l sub 0, %c2
+	%s2 =l add %r1, 8
+	%r2 =l and %s2, %m2
+	ret %r2
+}
+
+# Negative: CAddr operand in Osel1 could emit Oadd/Ocall in fixarg and clobber flags.
+export function l $sm_neg_caddr(l %a, l %b) {
+@start
+	%c =l csltl %a, %b
+	%m =l sub 0, %c
+	%r =l and $sm_glb, %m
+	ret %r
+}
+
+# --- R2 regression: non-xor/sub clz ops must NOT fold (switch fallthrough guard) ---
+export function w $clz32_neg_add31(w %x) {
+@start
+	%c =w clz %x
+	%r =w add %c, 31
+	ret %r
+}
+
+export function w $clz32_neg_mul31(w %x) {
+@start
+	%c =w clz %x
+	%r =w mul %c, 31
+	ret %r
+}
+
+export function w $clz32_neg_and31(w %x) {
+@start
+	%c =w clz %x
+	%r =w and %c, 31
+	ret %r
+}
+
+export function w $clz32_neg_or31(w %x) {
+@start
+	%c =w clz %x
+	%r =w or %c, 31
+	ret %r
+}
+
+export function l $clz64_neg_add63(l %x) {
+@start
+	%c =l clz %x
+	%r =l add %c, 63
+	ret %r
+}
+
+export function l $clz64_neg_mul63(l %x) {
+@start
+	%c =l clz %x
+	%r =l mul %c, 63
+	ret %r
+}
+
+export function l $clz64_neg_and63(l %x) {
+@start
+	%c =l clz %x
+	%r =l and %c, 63
+	ret %r
+}
+
+export function l $clz64_neg_or63(l %x) {
+@start
+	%c =l clz %x
+	%r =l or %c, 63
+	ret %r
+}
+
+export function w $clz64_w_neg_add63(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w add %w, 63
+	ret %r
+}
+
+export function w $clz64_w_neg_mul63(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w mul %w, 63
+	ret %r
+}
+
+export function w $clz64_w_neg_and63(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w and %w, 63
+	ret %r
+}
+
+export function w $clz64_w_neg_or63(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w or %w, 63
+	ret %r
+}
+
+# --- R3 regression: clz fold feeding jnz / Osel0-Osel1 (flagi SSOT) ---
+export function w $clz32_xor31_jnz(w %x) {
+@start
+	%c =w clz %x
+	%r =w xor %c, 31
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz32_sub31_jnz(w %x) {
+@start
+	%c =w clz %x
+	%r =w sub 31, %c
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz64_w_dir_xor63_jnz(l %x) {
+@start
+	%c =l clz %x
+	%r =w xor %c, 63
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz64_w_cpy_xor63_jnz(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w xor %w, 63
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz64_w_dir_sub63_jnz(l %x) {
+@start
+	%c =l clz %x
+	%r =w sub 63, %c
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz64_w_cpy_sub63_jnz(l %x) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w sub 63, %w
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz32_xor31_gap_jnz(w %x, l %out) {
+@start
+	%c =w clz %x
+	%r =w xor %c, 31
+	storew %r, %out
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz32_sub31_gap_jnz(w %x, l %out) {
+@start
+	%c =w clz %x
+	%r =w sub 31, %c
+	storew %r, %out
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz64_w_dir_xor63_gap_jnz(l %x, l %out) {
+@start
+	%c =l clz %x
+	%r =w xor %c, 63
+	storew %r, %out
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz64_w_cpy_xor63_gap_jnz(l %x, l %out) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w xor %w, 63
+	storew %r, %out
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz64_w_dir_sub63_gap_jnz(l %x, l %out) {
+@start
+	%c =l clz %x
+	%r =w sub 63, %c
+	storew %r, %out
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz64_w_cpy_sub63_gap_jnz(l %x, l %out) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w sub 63, %w
+	storew %r, %out
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz32_xor31_deadcpy_jnz(w %x) {
+@start
+	%c =w clz %x
+	%r =w xor %c, 31
+	%dead =w copy %c
+	jnz %r, @t, @f
+@t
+	ret 1
+@f
+	ret 0
+}
+
+export function w $clz32_xor31_sel(w %x, w %a, w %b) {
+@start
+	%c =w clz %x
+	%r =w xor %c, 31
+	jnz %r, @t, @f
+@t
+	jmp @j
+@f
+	jmp @j
+@j
+	%v =w phi @t %a, @f %b
+	ret %v
+}
+
+export function w $clz32_sub31_sel(w %x, w %a, w %b) {
+@start
+	%c =w clz %x
+	%r =w sub 31, %c
+	jnz %r, @t, @f
+@t
+	jmp @j
+@f
+	jmp @j
+@j
+	%v =w phi @t %a, @f %b
+	ret %v
+}
+
+export function w $clz64_w_dir_xor63_sel(l %x, w %a, w %b) {
+@start
+	%c =l clz %x
+	%r =w xor %c, 63
+	jnz %r, @t, @f
+@t
+	jmp @j
+@f
+	jmp @j
+@j
+	%v =w phi @t %a, @f %b
+	ret %v
+}
+
+export function w $clz64_w_cpy_xor63_sel(l %x, w %a, w %b) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w xor %w, 63
+	jnz %r, @t, @f
+@t
+	jmp @j
+@f
+	jmp @j
+@j
+	%v =w phi @t %a, @f %b
+	ret %v
+}
+
+export function w $clz64_w_dir_sub63_sel(l %x, w %a, w %b) {
+@start
+	%c =l clz %x
+	%r =w sub 63, %c
+	jnz %r, @t, @f
+@t
+	jmp @j
+@f
+	jmp @j
+@j
+	%v =w phi @t %a, @f %b
+	ret %v
+}
+
+export function w $clz64_w_cpy_sub63_sel(l %x, w %a, w %b) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%r =w sub 63, %w
+	jnz %r, @t, @f
+@t
+	jmp @j
+@f
+	jmp @j
+@j
+	%v =w phi @t %a, @f %b
+	ret %v
+}
+
+# --- R3 regression: RCon clz args and call+store gap ---
+export function w $clz32_con0_xor31() {
+@start
+	%c =w clz 0
+	%r =w xor %c, 31
+	ret %r
+}
+
+export function w $clz32_con1_sub31() {
+@start
+	%c =w clz 1
+	%r =w sub 31, %c
+	ret %r
+}
+
+export function l $clz64_con_big_xor63() {
+@start
+	%c =l clz 1311768467463790320
+	%r =l xor %c, 63
+	ret %r
+}
+
+export function l $clz64_con_big_sub63() {
+@start
+	%c =l clz 1311768467463790320
+	%r =l sub 63, %c
+	ret %r
+}
+
+export function w $clz_gap_hook(l %out) {
+@start
+	storew 7, %out
+	ret 7
+}
+
+export function w $clz32_call_store_xor31(w %x, l %out) {
+@start
+	%c =w clz %x
+	%h =w call $clz_gap_hook(l %out)
+	storew %h, %out
+	%r =w xor %c, 31
+	ret %r
+}
+
+export function w $clz32_call_store_sub31(w %x, l %out) {
+@start
+	%c =w clz %x
+	%h =w call $clz_gap_hook(l %out)
+	storew %h, %out
+	%r =w sub 31, %c
+	ret %r
+}
+
+export function w $clz64_w_call_store_xor63(l %x, l %out) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%h =w call $clz_gap_hook(l %out)
+	storew %h, %out
+	%r =w xor %w, 63
+	ret %r
+}
+
+export function w $clz64_w_call_store_sub63(l %x, l %out) {
+@start
+	%c =l clz %x
+	%w =w copy %c
+	%h =w call $clz_gap_hook(l %out)
+	storew %h, %out
+	%r =w sub 63, %w
+	ret %r
+}
