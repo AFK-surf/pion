@@ -824,6 +824,23 @@ fn check_slab_live(w : World) -> Unit {
   keep.clear()
 }
 
+/// Writes 64 KiB at a time to stdout or stderr until a write fails: what it failed with.
+fn write_until_err(w : World, to_stderr : Bool) -> String {
+  let chunk = binary_payload(65536)
+  let mut i = 0
+  while i < 100000 {
+    match if to_stderr { os::stderr_write(w, chunk) } else { os::stdout_write(w, chunk) } {
+      Ok(_) => ()
+      Err(e) => {
+        let kind = if ioerr::is_broken_pipe(e) { "broken-pipe" } else { "other" }
+        return "ERR:" + kind + ":" + e.message
+      }
+    }
+    i = i + 1
+  }
+  "NOERR"
+}
+
 pub fn main(w : World) -> Int {
   let args = world_args(w)
   let mode = if args.length() > 1 { args[1] } else { "" }
@@ -1220,21 +1237,19 @@ pub fn main(w : World) -> Int {
   }
   if mode == "epipe" {
     // argv[2]: result file. stdout is a pipe whose reader stops after a few bytes.
-    let chunk = binary_payload(65536)
-    let mut i = 0
-    let mut result = "NOERR"
-    while i < 100000 {
-      match os::stdout_write(w, chunk) {
-        Ok(_) => ()
-        Err(e) => {
-          let kind = if ioerr::is_broken_pipe(e) { "broken-pipe" } else { "other" }
-          result = "ERR:" + kind + ":" + e.message
-          break
-        }
-      }
-      i = i + 1
-    }
-    check(fs_write(w, args[2], result) is Ok(_), "write epipe result")
+    check(fs_write(w, args[2], write_until_err(w, false)) is Ok(_), "write epipe result")
+    return 0
+  }
+  if mode == "epipe-both" {
+    // The same with stdout and stderr one pipe (`2>&1`), each written by a thread of its own.
+    let out : Channel[String] = Channel::new(1)
+    let err : Channel[String] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { let _ = out.send(write_until_err(w, false)) })
+      spawn(s, fn() -> Unit { let _ = err.send(write_until_err(w, true)) })
+    })
+    let both = out.recv().unwrap_or("NOTHING") + "\n" + err.recv().unwrap_or("NOTHING")
+    check(fs_write(w, args[2], both) is Ok(_), "write epipe-both result")
     return 0
   }
   if mode == "full" {

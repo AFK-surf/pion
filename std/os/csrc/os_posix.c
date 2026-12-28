@@ -582,9 +582,10 @@ int32_t pion_os_signal_wait(int32_t timeout_ms) {
  * Byte writes go straight to fd 1 / 2 after flushing the CRT stream the
  * runtime's io_print* use (under its lock), so the two never reorder. SIGPIPE
  * is blocked in the calling thread for the write and a SIGPIPE the write
- * raised is consumed, so a closed reader is an EPIPE `Err`, not a kill; the
- * process-wide disposition is left untouched. Returns 0, -2 when the reader
- * is gone (EPIPE) or -1 for any other failure. */
+ * raised is consumed, so a closed reader is an EPIPE `Err`, not a kill; on
+ * Darwin a program with more threads also keeps it from being raised
+ * (`nosigpipe`). The process-wide disposition is left untouched. Returns 0,
+ * -2 when the reader is gone (EPIPE) or -1 for any other failure. */
 static int write_all_fd(int fd, const uint8_t *p, int64_t len) {
     int64_t off = 0;
     while (off < len) {
@@ -610,6 +611,31 @@ static int write_all_fd(int fd, const uint8_t *p, int64_t len) {
     return 0;
 }
 
+#ifdef F_SETNOSIGPIPE
+/* Darwin raises the SIGPIPE of a write on the process, not on the writing thread,
+ * so blocked in the writer alone it reaches any other thread and ends the program.
+ * F_SETNOSIGPIPE keeps it from being raised. It belongs to the open file, which
+ * stdout and stderr can share (`2>&1`), and so can other processes: it is on only
+ * while writes of ours run, and the last of them turns off what we turned on. */
+static pthread_mutex_t g_nosigpipe_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_nosigpipe_writes;
+static int g_nosigpipe_fd[2] = {-1, -1}; /* where we turned it on, per stream */
+
+static void nosigpipe(int fd, int stream, int on) {
+    pthread_mutex_lock(&g_nosigpipe_mu);
+    if (on) {
+        g_nosigpipe_writes++;
+        if (fcntl(fd, F_GETNOSIGPIPE) == 0 && fcntl(fd, F_SETNOSIGPIPE, 1) == 0) g_nosigpipe_fd[stream == 2] = fd;
+    } else if (--g_nosigpipe_writes == 0) {
+        for (int i = 0; i < 2; i++) {
+            if (g_nosigpipe_fd[i] >= 0) (void)fcntl(g_nosigpipe_fd[i], F_SETNOSIGPIPE, 0);
+            g_nosigpipe_fd[i] = -1;
+        }
+    }
+    pthread_mutex_unlock(&g_nosigpipe_mu);
+}
+#endif
+
 int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
                              char *err_buf, int32_t err_cap) {
     FILE *f = stream == 2 ? stderr : stdout;
@@ -622,10 +648,17 @@ int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
     sigemptyset(&pipe_set);
     sigaddset(&pipe_set, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &pipe_set, &old);
+#ifdef F_SETNOSIGPIPE
+    int others = pthread_is_threaded_np(); /* alone, this thread's mask is enough */
+    if (others) nosigpipe(fd, stream, 1);
+#endif
     int e = 0;
     errno = 0;
     if (fflush(f) != 0) e = errno ? errno : EIO;
     if (e == 0 && len > 0) e = write_all_fd(fd, data, len);
+#ifdef F_SETNOSIGPIPE
+    if (others) nosigpipe(fd, stream, 0);
+#endif
     if (e == EPIPE && !sigismember(&old, SIGPIPE)) {
         sigset_t pend;
         int got = 0;
@@ -1031,6 +1064,9 @@ int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
     /* Drop whatever is still buffered for the closed pipe (with SIGPIPE
      * blocked and consumed) so it never reaches the real stdout. */
     if (g_saved_stdout < 0) return -1;
+#ifdef F_SETNOSIGPIPE
+    (void)fcntl(1, F_SETNOSIGPIPE, 1); /* a pipe of this test alone: nothing to put back */
+#endif
     {
         sigset_t pipe_set, old;
         sigemptyset(&pipe_set);
@@ -1052,6 +1088,15 @@ int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
     close(g_saved_stdout);
     g_saved_stdout = -1;
     return 0;
+}
+
+/* Test hook: whether the open file of fd 1 raises no SIGPIPE now (Darwin; 0 elsewhere). */
+int32_t pion_os_test_stdout_nosigpipe(void) {
+#ifdef F_GETNOSIGPIPE
+    return fcntl(1, F_GETNOSIGPIPE);
+#else
+    return 0;
+#endif
 }
 
 /* Test hooks (not part of the Pion API): Windows ctrl_once lock probe (-1 here). */

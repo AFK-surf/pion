@@ -1136,6 +1136,11 @@ int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
     return 0;
 }
 
+/* Test hook: Windows raises no SIGPIPE, and has nothing to turn off. */
+int32_t pion_os_test_stdout_nosigpipe(void) {
+    return 0;
+}
+
 /* Test hooks (not part of the Pion API): signal when ctrl_once is about to
  * acquire pion_win_spawn_lock so std/proc/e2e can test lock serialization
  * deterministically without sleeps. */
