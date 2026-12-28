@@ -766,6 +766,32 @@ fn size(n : Int) -> Int {
 }
 ```
 
+A generic function used as a value (`let f = first`) is reported where nothing shows what its type parameters stand for. Write its type: after the name of the `let`, or in an expression as `first as (Array[Int]) -> Int`. A place with a known type needs none (`apply(first, xs)`). Type parameters of the function around do not count, even if they have the same names. A closure that calls it works as well: `fn(xs : Array[Int]) { first(xs) }`.
+
+No type written at the use, or around a call, can say what a type parameter is that the function's own type does not mention (`T` in `fn count[T : Shape]() -> Int`). One that nothing needs is accepted. One that has a bound is reported, and so is one whose values the body compares, uses as keys of a `Map` or computes with, itself or through a function it calls. Give the function a parameter or a result whose type mentions it.
+
+```pion before
+fn first[T](xs : Array[T]) -> T {
+  xs[0]
+}
+
+pub fn main() -> Int {
+  let f = first
+  f([4, 2])
+}
+```
+
+```pion after
+fn first[T](xs : Array[T]) -> T {
+  xs[0]
+}
+
+pub fn main() -> Int {
+  let f : (Array[Int]) -> Int = first
+  f([4, 2])
+}
+```
+
 ### E_VERIFY_UNSUPPORTED
 
 A `#verify` function uses a type or construct outside the verified subset (such as `World`, `Ptr`, `AtomicInt`, `Float`, or `dyn Trait`). Restrict `#verify` functions to verified value types (`Int`, `Bool`, `String`, structs, enums, arrays).

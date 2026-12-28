@@ -7375,6 +7375,15 @@ struct PendingGCall {
   type_params : Array[String]
   sig_required : Array[Bool]
   masked_by_arg : Array[Bool]
+  /// The declared type of the callee.
+  ty : Ty
+  /// It is used as a value at `span`, not called.
+  is_value : Bool
+  /// The type parameters around such a value if nothing is expected of it: it has taken those that
+  /// are called like its own for them so far.
+  mut around : Option[Array[String]]
+  /// Its type as it is written there, if that is the one it has had so far.
+  mut edit : String
 }
 
 ///|
@@ -7467,6 +7476,7 @@ fn tc_record_pending_gcall(
   subst : Map[String, Ty],
   arg_unres_tparams : Array[String],
   sp : Span,
+  is_value~ : Bool = false,
 ) -> Unit {
   if decl.type_params.length() == 0 || !tc_subst_has_unbound(decl.type_params, subst) {
     return
@@ -7490,6 +7500,10 @@ fn tc_record_pending_gcall(
     type_params: decl.type_params,
     sig_required: sig_req,
     masked_by_arg: masked,
+    ty: TFn(param_tys, ret_ty),
+    is_value,
+    around: None,
+    edit: "",
   })
 }
 
@@ -7596,52 +7610,254 @@ fn resolve_unres_closures(tc : TypeChecker) -> Unit {
 }
 
 ///|
+/// The type parameters of the callee of `pg` that nothing has shown.
+fn tc_gcall_missing(tc : TypeChecker, pg : PendingGCall) -> Array[String] {
+  let missing : Array[String] = []
+  guard tc.let_infer.get(span_idx_intern_base(tc.span_idx, pg.span) | LI_TAG_GCALL) is Some(TTuple(targs)) else {
+    return missing
+  }
+  let mut k = 0
+  while k < pg.type_params.length() {
+    let is_unres = if k < targs.length() {
+      ty_has_unresolved(targs[k])
+    } else {
+      true
+    }
+    if is_unres {
+      let tp = pg.type_params[k]
+      let is_masked = k < pg.masked_by_arg.length() && pg.masked_by_arg[k]
+      let is_req = (k < pg.sig_required.length() && pg.sig_required[k]) ||
+        tc_callee_body_uses_tp(tc, pg.callee_key, tp)
+      if !is_masked && is_req {
+        missing.push(tp)
+      }
+    }
+    k = k + 1
+  }
+  missing
+}
+
+///|
+/// Those of the type parameters `tps` that `ty` does not mention.
+fn tc_hidden_tparams(ty : Ty, tps : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for tp in tps { if !ty_mentions_tparam(ty, tp) { out.push(tp) } }
+  out
+}
+
+///|
+/// The declared type of the callee of `pg`, with what is known of its type parameters in their places.
+fn tc_gcall_ty(tc : TypeChecker, pg : PendingGCall) -> Ty {
+  let known : Map[String, Ty] = Map([])
+  if tc.let_infer.get(span_idx_intern_base(tc.span_idx, pg.span) | LI_TAG_GCALL) is Some(TTuple(targs)) {
+    for i in 0..<targs.length() { if !(targs[i] is TError) { known.set(pg.type_params[i], targs[i]) } }
+  }
+  subst_ty(pg.ty, known)
+}
+
+///|
+fn tc_report_gcall(tc : TypeChecker, pg : PendingGCall) -> Unit {
+  let ek = span_idx_intern_base(tc.span_idx, pg.span) | LI_TAG_GCALL_ERR
+  if tc.let_infer.contains(ek) { return }
+  let missing = tc_gcall_missing(tc, pg)
+  if missing.length() == 0 { return }
+  tc.let_infer.set(ek, TError)
+  let hidden = tc_hidden_tparams(pg.ty, missing)
+  if hidden.length() == 0 && pg.edit != "" { tcf_note(tc, pg.span, pg.edit) }
+  let mstr = join_strs(missing, ", ")
+  let ty = tc_gcall_ty(tc, pg)
+  let t = tc_render_ty_for_file(tc, ty, pg.span.file).unwrap_or(ty_to_string(ty))
+  tc_err(
+    tc,
+    pg.span,
+    "E_MISSING_TYPE",
+    "cannot infer type parameter(s) `" + mstr + "` " +
+    (if pg.is_value { "of `" + pg.fn_name + "`, which is used as a value here" } else { "in call to `" + pg.fn_name + "`" }),
+    "concrete type(s) for `" + mstr + "`",
+    "unresolved",
+    if hidden.length() > 0 {
+      "no type written here can say what `" + join_strs(hidden, ", ") + "` is, since `" + t + "` does not mention it: give `" + pg.fn_name + "` a parameter or a result whose type does"
+    } else if pg.is_value {
+      "write its type with a concrete type for `" + mstr + "`: `let f : " + t + " = ..`, or `.. as " + t + "` in an expression"
+    } else {
+      "add a type annotation to the binding or context so `" + mstr + "` can be inferred"
+    },
+  )
+}
+
+///|
 fn resolve_pending_gcalls(tc : TypeChecker) -> Unit {
   let mut i = 0
   while i < tc.pending_gcalls.length() {
-    let pg = tc.pending_gcalls[i]
-    let sk = span_idx_intern_base(tc.span_idx, pg.span)
-    if !tc.let_infer.contains(sk | LI_TAG_GCALL_ERR) {
-      match tc.let_infer.get(sk | LI_TAG_GCALL) {
-        Some(TTuple(targs)) => {
-          let missing : Array[String] = []
-          let mut k = 0
-          while k < pg.type_params.length() {
-            let is_unres = if k < targs.length() {
-              ty_has_unresolved(targs[k])
-            } else {
-              true
-            }
-            if is_unres {
-              let tp = pg.type_params[k]
-              let is_masked = k < pg.masked_by_arg.length() && pg.masked_by_arg[k]
-              let is_req = (k < pg.sig_required.length() && pg.sig_required[k]) ||
-                tc_callee_body_uses_tp(tc, pg.callee_key, tp)
-              if !is_masked && is_req {
-                missing.push(tp)
-              }
-            }
-            k = k + 1
-          }
-          if missing.length() > 0 {
-            tc.let_infer.set(sk | LI_TAG_GCALL_ERR, TError)
-            let mstr = join_strs(missing, ", ")
-            tc_err(
-              tc,
-              pg.span,
-              "E_MISSING_TYPE",
-              "cannot infer type parameter(s) `" + mstr + "` in call to `" + pg.fn_name + "`",
-              "concrete type(s) for `" + mstr + "`",
-              "unresolved",
-              "add a type annotation to the binding or context so `" + mstr + "` can be inferred",
-            )
-          }
-        }
-        _ => ()
-      }
-    }
+    tc_report_gcall(tc, tc.pending_gcalls[i])
     i = i + 1
   }
+}
+
+///|
+/// Whether the declaration checked since `m` asks for a type, and that of a function value in it has shown only
+/// after what stands before that was checked: it is checked once more with this one written there. The next
+/// check gets no other type that this one has found late, unless this one had such types too (`late_pass`).
+fn tc_late_fn_values(tc : TypeChecker, m : CheckMark) -> Bool {
+  if !tc_has_error(tc, m, asks=true) { return false }
+  if !tc.late_pass {
+    for k in tc.late_tys.keys() { if !tc.let_infer.contains(k | LI_TAG_FNREF) { tc.late_tys.remove(k) } }
+  }
+  let mut found = false
+  for i in m.gcalls..<tc.pending_gcalls.length() {
+    let pg = tc.pending_gcalls[i]
+    let key = span_idx_intern_base(tc.span_idx, pg.span)
+    if !pg.is_value || tc.late_tys.contains(key) || tc_gcall_missing(tc, pg).length() > 0 { continue }
+    tc.late_tys.set(key, tc_gcall_ty(tc, pg))
+    found = true
+  }
+  found
+}
+
+///|
+/// The generic functions that a declaration uses as values where nothing shows their types. What else
+/// asks for a type in it may do so only because of them: it is checked once more with their declared
+/// types, which shows what asks in any case, and then without these again, for its reports.
+struct OpenFnValues {
+  /// `span_key` of those that have their declared types. One of which something is expected may get
+  /// its type from the others: it has its declared type last, if it still needs one.
+  declared : Map[String, Bool]
+  /// `tc_asks` of the check with all of these. Once this is known, the declaration is checked without them.
+  mut asks : Option[Map[String, Ty]]
+  /// What was known before the first check with these: the one without them goes on from there.
+  late_tys : Map[Int64, Ty]
+  late_pass : Bool
+}
+
+///|
+fn tc_diag_asks(d : Diagnostic) -> Bool {
+  d.code == "E_MISSING_TYPE" || d.expected == "explicit parameter type annotation"
+}
+
+///|
+/// Whether the declaration checked since `m` has an error that asks for a type (`asks`), or one of another kind.
+fn tc_has_error(tc : TypeChecker, m : CheckMark, asks~ : Bool) -> Bool {
+  for i in m.diags..<tc.diagnostics.length() { if tc_diag_asks(tc.diagnostics[i]) == asks { return true } }
+  false
+}
+
+///|
+/// Where the declaration checked since `m` asks for a type (`span_key`), or will if what is known now of
+/// a call or of a closure is not enough.
+fn tc_asks(tc : TypeChecker, m : CheckMark) -> Map[String, Ty] {
+  let at : Map[String, Ty] = Map([])
+  for i in m.diags..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    if tc_diag_asks(d) { at.set(span_key(span_new(d.file, d.line, d.col)), TError) }
+  }
+  for i in m.gcalls..<tc.pending_gcalls.length() {
+    let sp = tc.pending_gcalls[i].span
+    at.set(span_key(sp), tc.let_infer.get(span_idx_intern_base(tc.span_idx, sp) | LI_TAG_GCALL).unwrap_or(TError))
+  }
+  for i in m.closures..<tc.unres_closures.length() {
+    let sp = tc.unres_closures[i]
+    at.set(span_key(sp), tc.closure_infer.get(span_idx_intern_base(tc.span_idx, sp)).unwrap_or(TError))
+  }
+  at
+}
+
+///|
+/// Whether `d` asks for a type that the declared types of such values would show.
+fn tc_ask_is_theirs(tc : TypeChecker, d : Diagnostic) -> Bool {
+  tc.open_fn_values is Some(o) && o.asks is Some(asks) && tc_diag_asks(d) && !asks.contains(span_key(span_new(d.file, d.line, d.col)))
+}
+
+///|
+/// Whether the declaration checked since `m` has to be checked again because of such values. `more`: there
+/// may be one more check with their declared types, and then the one without them.
+fn tc_check_open_fn_values(tc : TypeChecker, m : CheckMark, more : Bool) -> Bool {
+  if tc.open_fn_values is None && (!more || tc.pending_gcalls.length() == m.gcalls) { return false }
+  if tc.open_fn_values is Some(o) && o.asks is Some(_) { return false }
+  let open : Array[PendingGCall] = []
+  let mut wait = false
+  for i in m.gcalls..<tc.pending_gcalls.length() {
+    let pg = tc.pending_gcalls[i]
+    if !pg.is_value { continue }
+    let missing = tc_gcall_missing(tc, pg)
+    if tc_hidden_tparams(pg.ty, missing).length() == missing.length() { continue }
+    open.push(pg)
+    if pg.around is Some(_) { wait = true }
+  }
+  if tc.open_fn_values is None && open.length() > 0 {
+    tc.open_fn_values = Some(OpenFnValues::{ declared: Map([]), asks: None, late_tys: tc.late_tys.copy(), late_pass: tc.late_pass })
+  }
+  guard tc.open_fn_values is Some(o) else { return false }
+  let had = o.declared.length()
+  if more { for pg in open { if !wait || pg.around is Some(_) { o.declared.set(span_key(pg.span), true) } } }
+  if o.declared.length() > had {
+    // These may show what a late type lacks.
+    for k in tc.late_tys.keys() { if tc.late_tys.get(k) is Some(ty) && ty_has_unresolved(ty) { tc.late_tys.remove(k) } }
+    tc.late_pass = false
+  } else {
+    o.asks = Some(tc_asks(tc, m))
+    tc.late_tys = o.late_tys
+    tc.late_pass = o.late_pass
+  }
+  true
+}
+
+///|
+/// `ty` as it is written at `sp`, or `""` if it cannot be, or if that would be another type there:
+/// one of the type parameters `around` may have the name of a struct in it.
+fn tc_ty_as_written(tc : TypeChecker, ty : Ty, around : Array[String], sp : Span) -> String {
+  let text = tc_render_ty_for_file(tc, ty, sp.file).unwrap_or("")
+  let lexed = lex_raw(sp.file, text)
+  let te = p_parse_type_expr(parser_new(sp.file, text, lexed.tokens, lexed.diagnostics, PARSE_NEST_LIMIT))
+  let mark = tc.diagnostics.length()
+  let same = ty_exact_eq(resolve_type_expr(tc, te, around), ty) && tc.diagnostics.length() == mark
+  tc_drop_diags(tc, mark)
+  if same { text } else { "" }
+}
+
+///|
+/// What is known of a call or closure in the check with the declared types (`with_`) or in the last one
+/// (`now`): it asks for the rest. `TError`, which asks for nothing, if the first knew all of it.
+fn tc_known_in_either(with_ : Option[Ty], now : Option[Ty]) -> Ty {
+  match with_ { Some(ty) => ty_fill_unresolved(ty, now.unwrap_or(TError), keep_never=true); None => TError }
+}
+
+///|
+/// Ends the last check, begun at `m`, of a declaration with the values `o`: they wait with its calls
+/// (`resolve_pending_gcalls`), unless there is another error, which may be why nothing shows their types.
+/// What asks only because of them is left out. Whether one of them is still without a type.
+fn tc_close_fn_values(tc : TypeChecker, m : CheckMark, o : OpenFnValues) -> Bool {
+  let asks = o.asks.unwrap_or(Map([]))
+  let other = tc_has_error(tc, m, asks=false)
+  let mut open = false
+  for i in m.gcalls..<tc.pending_gcalls.length() {
+    let pg = tc.pending_gcalls[i]
+    if !o.declared.contains(span_key(pg.span)) || tc_gcall_missing(tc, pg).length() == 0 { continue }
+    open = true
+    if pg.around is Some(tps) { pg.edit = tc_ty_as_written(tc, tc_gcall_ty(tc, pg), tps, pg.span) }
+  }
+  if !open { return false }
+  let mut i = tc.diagnostics.length()
+  while i > m.diags {
+    i = i - 1
+    if tc_ask_is_theirs(tc, tc.diagnostics[i]) { ignore(tc.diagnostics.remove(i)) }
+  }
+  for i in m.gcalls..<tc.pending_gcalls.length() {
+    let pg = tc.pending_gcalls[i]
+    let key = span_idx_intern_base(tc.span_idx, pg.span) | LI_TAG_GCALL
+    if !o.declared.contains(span_key(pg.span)) {
+      tc.let_infer.set(key, tc_known_in_either(asks.get(span_key(pg.span)), tc.let_infer.get(key)))
+    } else if other {
+      // What its type does not mention stays unknown without that error too.
+      let known : Array[Ty] = []
+      for tp in pg.type_params { known.push(if ty_mentions_tparam(pg.ty, tp) { TParam(tp) } else { TError }) }
+      tc.let_infer.set(key, TTuple(known))
+    }
+  }
+  for i in m.closures..<tc.unres_closures.length() {
+    let key = span_idx_intern_base(tc.span_idx, tc.unres_closures[i])
+    tc.closure_infer.set(key, tc_known_in_either(asks.get(span_key(tc.unres_closures[i])), tc.closure_infer.get(key)))
+  }
+  true
 }
 
 ///|
@@ -8972,6 +9188,10 @@ fn tc_unknown_at(tc : TypeChecker) -> Int {
 }
 
 ///|
+/// How often a declaration is checked again at most, whatever for.
+let DECL_CHECKS_MORE : Int = 8
+
+///|
 /// Ends the check of the declaration at `sp`, begun at `m`. True: check it once more, for
 /// a type decided late must be known from where the value was made on; nothing the first
 /// check found stands. Otherwise every type the code generator reads is now final, so what
@@ -8979,12 +9199,20 @@ fn tc_unknown_at(tc : TypeChecker) -> Int {
 fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
   // The first error decides. What was not known yet may have caused it, and then what came after it:
   // the next check finds again what is wrong without that. An error that asks for a type stands.
-  let first = if tc.diagnostics.length() > m.diags { Some(tc.diagnostics[m.diags]) } else { None }
+  let mut at = m.diags
+  while at < tc.diagnostics.length() && tc_ask_is_theirs(tc, tc.diagnostics[at]) { at = at + 1 }
+  let first = if tc.diagnostics.length() > at { Some(tc.diagnostics[at]) } else { None }
   let want_again = tc.late_again && match first {
     Some(d) => d.code != "E_MISSING_TYPE" || d.expected == "known type" || d.expected == "concrete receiver type"
     None => true
   }
-  let again = want_again && tc.decl_late_passes < 8
+  let left = DECL_CHECKS_MORE - tc.decl_late_passes
+  // One with the declared types of function values is not the last.
+  let more = left > (if tc.open_fn_values is Some(o) && o.asks is None { 1 } else { 0 })
+  let late = want_again && more
+  let late_fn = !late && more && tc_late_fn_values(tc, m)
+  let open_fn = !late && !late_fn && left > 0 && tc_check_open_fn_values(tc, m, left > 1)
+  let again = late || late_fn || open_fn
   tc.late_again = false
   if again {
     tc.decl_late_passes = tc.decl_late_passes + 1
@@ -8993,6 +9221,8 @@ fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
     tc.closure_check_cache.clear()
     tc_forget_notes(tc, sp)
   } else {
+    let open = tc.open_fn_values is Some(o) && tc_close_fn_values(tc, m, o)
+    tc.open_fn_values = None
     // Another error may be why a type is unknown: then that is the only report.
     let at = tc_unknown_at(tc)
     if at >= 0 && tc.diagnostics[at].expected == "known type" &&
@@ -9000,7 +9230,7 @@ fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
       ignore(tc.diagnostics.remove(at))
     }
     tc_settle_holes(tc)
-    if want_again && !again && tc.diagnostics.length() == m.diags {
+    if want_again && !open && tc.diagnostics.length() == m.diags {
       tc_err(
         tc,
         sp,
@@ -9014,7 +9244,7 @@ fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
     tc.decl_late_passes = 0
     if tc.late_tys.length() > 0 { tc.late_tys = Map([]) }
   }
-  tc.late_pass = again
+  tc.late_pass = late || again && tc.late_pass
   if tc.hole_tys.length() > 0 { tc.hole_tys = Map([]) }
   if tc.hole_srcs.length() > 0 { tc.hole_srcs = [] }
   if tc.hole_refs.length() > 0 { tc.hole_refs = Map([]) }

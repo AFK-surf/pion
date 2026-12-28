@@ -2949,6 +2949,27 @@ fn qbe_register_fn_wrapper(
 }
 
 ///|
+/// The type arguments of `finfo` used as a value at `sp`. The type checker's final instantiation
+/// (`<span>#fnval`, re-checked once the enclosing call fixed every type param) wins over the
+/// expected type, which a call may not know yet when it evaluates the value
+/// (`use(second, identity(v=xs))`). A type param that the type of `finfo` does not mention is
+/// `Unit`, as in a call (`lb_call_user`).
+fn qbe_fn_value_subst(g : QbeGen, finfo : FnInfo, expected : Option[Ty], sp : Span) -> Map[String, Ty] {
+  let subst : Map[String, Ty] = Map([])
+  if finfo.decl.type_params.length() == 0 { return subst }
+  let inst = match expected {
+    Some(e) if !ty_has_unresolved(e) && !ty_has_tparam(e) => expected
+    _ => match qbe_call_infer(g, sp, "#fnval") { Some(t) if !ty_has_unresolved(t) => Some(t); _ => expected }
+  }
+  if inst is Some(ty) && subst_ty(ty, g.cur_type_subst) is TFn(ps, r) {
+    for i, p in finfo.param_tys { if i < ps.length() { qbe_unify_tparams(g, p, ps[i], subst) } }
+    qbe_unify_tparams(g, finfo.ret_ty, r, subst)
+  }
+  for tp in finfo.decl.type_params { if !subst.contains(tp) { subst.set(tp, TUnit) } }
+  subst
+}
+
+///|
 /// A top-level function or static method used as a first-class value: a
 /// closure whose code pointer is a `wrap_sym` thunk taking every argument as
 /// `l`. A generic target is instantiated from the expected `TFn` (and the
@@ -2975,36 +2996,7 @@ fn qbe_emit_fn_value(
   let wrap_pre = "$pion_" + g.pkg_prefix + "wrap_"
   let wrap_tail = wrap_kind + "_" + wrap_name
   let tps = finfo.decl.type_params
-  let subst : Map[String, Ty] = Map([])
-  if tps.length() > 0 {
-    // The type checker's final instantiation (`<span>#fnval`, re-checked
-    // once the enclosing call fixed every type param) wins over the
-    // expected type, which a call may not know yet when it evaluates the
-    // value (`use(second, identity(v=xs))`).
-    let inst = match expected {
-      Some(e) if !ty_has_unresolved(e) && !ty_has_tparam(e) => Some(e)
-      _ =>
-        match qbe_call_infer(g, sp, "#fnval") {
-          Some(t) => if ty_has_unresolved(t) { expected } else { Some(t) }
-          None => expected
-        }
-    }
-    match inst {
-      Some(et) =>
-        match subst_ty(et, g.cur_type_subst) {
-          TFn(eps, er) => {
-            let mut i = 0
-            while i < finfo.param_tys.length() && i < eps.length() {
-              qbe_unify_tparams(g, finfo.param_tys[i], eps[i], subst)
-              i = i + 1
-            }
-            qbe_unify_tparams(g, finfo.ret_ty, er, subst)
-          }
-          _ => ()
-        }
-      None => ()
-    }
-  }
+  let subst = qbe_fn_value_subst(g, finfo, expected, sp)
   let env_regs : Array[String] = []
   let layout_mono = qbe_call_needs_mono(g, finfo, subst, decl_pkg)
   // A private generic is specialized from another package or an instance body and
@@ -3046,11 +3038,7 @@ fn qbe_emit_fn_value(
   }
   let mut tpi = 0
   while tpi < tps.length() {
-    let tp_ty = match subst.get(tps[tpi]) {
-      Some(t) => t
-      None => TError
-    }
-    let f = qbe_is_obj_flag(g, tp_ty)
+    let f = qbe_is_obj_flag(g, subst.get(tps[tpi]).unwrap_or(TUnit))
     if f == "0" || f == "1" {
       flags.push(f)
       key.write_string(f)
