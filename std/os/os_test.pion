@@ -15,6 +15,8 @@ extern "C" fn c_os_signal_take(sig : Int) -> Unit = "pion_os_signal_take"
 
 extern "C" fn c_os_test_stdout_closed_pipe(on : Int) -> Int = "pion_os_test_stdout_closed_pipe"
 
+extern "C" fn c_os_test_stdout_nosigpipe() -> Int = "pion_os_test_stdout_nosigpipe"
+
 extern "C" fn c_os_test_stdin_bytes(data : Ptr, len : Int) -> Int = "pion_os_test_stdin_bytes"
 
 extern "C" fn c_os_test_mkdir(path : Ptr, mode : Int) -> Int = "pion_os_test_mkdir"
@@ -1006,6 +1008,41 @@ test "stdout_write with bytes left in the C stdout buffer and a closed reader re
   match r {
     Ok(_) => assert(false, "write must fail")
     Err(e) => assert(ioerr::is_broken_pipe(e) && e.code != 0, "kind: " + e.message)
+  }
+}
+
+test "stdout_write into a pipe whose reader is gone returns Err while another thread runs" (w : World) {
+  // Darwin raises the SIGPIPE on the process: blocked in the writer alone, the
+  // other thread takes it and this test process ends.
+  let ready : Channel[Int] = Channel::new(1)
+  let done : Channel[Int] = Channel::new(1)
+  let errs : Array[Result[Unit, ioerr::IoError]] = []
+  let hooks : Array[Int] = []
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = ready.send(1)
+      let _ = done.recv()
+    })
+    let _ = ready.recv()
+    // 1: straight to the pipe. 2: bytes left in the C buffer meet it first (POSIX).
+    let mut how = 1
+    while how <= (if is_windows() { 1 } else { 2 }) {
+      hooks.push(unsafe { c_os_test_stdout_closed_pipe(how) })
+      errs.push(stream_write_str_impl(1, "x"))
+      hooks.push(unsafe { c_os_test_stdout_nosigpipe() })
+      hooks.push(unsafe { c_os_test_stdout_closed_pipe(0) })
+      how = how + 1
+    }
+    let _ = done.send(1)
+  })
+  for e in errs {
+    match e {
+      Ok(_) => assert(false, "write must fail")
+      Err(e) => assert(ioerr::is_broken_pipe(e), "kind: " + e.message)
+    }
+  }
+  for h in hooks {
+    assert(h == 0, "redirected, the open file as it was before the write, restored")
   }
 }
 

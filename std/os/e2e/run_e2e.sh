@@ -43,6 +43,14 @@ if [ "$(tr -d '\r' < "$TMP_DIR/stderr.txt")" != "INHERIT_ERR" ]; then
   cat "$TMP_DIR/stderr.txt" >&2
   exit 1
 fi
+# stdout and stderr in one pipe, each written by a thread of its own: both get
+# the Err. On Darwin the SIGPIPE goes to the process, where the other thread
+# would take it.
+epipe_both() {
+  rm -f "$TMP_DIR/epipe.txt"
+  "$APP" epipe-both "$TMP_DIR/epipe.txt" 2>&1 | head -c 10 > /dev/null
+  [ "$(grep -c '^ERR:broken-pipe:' "$TMP_DIR/epipe.txt" 2>/dev/null || true)" = 2 ]
+}
 # A reader that goes away: stdout_write returns Err (EPIPE) instead of the
 # process dying of SIGPIPE or writing on silently. Not on MSYS2: its pipes keep
 # a read handle open while the native writer runs, so the writer just blocks;
@@ -62,6 +70,7 @@ case "$(uname -s)" in
         exit 1
         ;;
     esac
+    epipe_both || { echo "FAIL: std/os stdout and stderr in one closed pipe, a thread each: '$(cat "$TMP_DIR/epipe.txt" 2>/dev/null || true)'" >&2; exit 1; }
     # `yes | head -1`: the writer sees an IoError of kind BrokenPipe and exits 0.
     YES_OUT=$( { "$APP" yes; echo "$?" > "$TMP_DIR/yes.rc"; } | head -n 1)
     if [ "$YES_OUT" != "y" ] || [ "$(cat "$TMP_DIR/yes.rc")" != "0" ]; then
@@ -189,6 +198,7 @@ if [ "$STRESS" -gt 1 ]; then
         ERR:broken-pipe:*) ;;
         *) echo "FAIL: std/os stress round $R: epipe" >&2; exit 1 ;;
       esac
+      epipe_both || { echo "FAIL: std/os stress round $R: epipe-both" >&2; exit 1; }
       YES_OUT=$( { "$APP" yes; echo "$?" > "$TMP_DIR/yes.rc"; } | head -n 1)
       if [ "$YES_OUT" != "y" ] || [ "$(cat "$TMP_DIR/yes.rc")" != "0" ]; then
         echo "FAIL: std/os stress round $R: yes | head -n 1" >&2
