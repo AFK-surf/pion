@@ -3180,6 +3180,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - A pattern that does not fit binds its names all the same.
     If it has fewer parts than there are, as many lower-case names in its scope that are not there are taken for those of the missing parts.
   - Of the branches of an `if` and the elements of an array literal, the one that does not fit the wanted type is reported, where its value is written.
+  - Where an `Option` is wanted and the value has the type that it would hold, the `fixit` says to write `Some(...)` around it.
+    So it is with `Ok(...)` and `Err(...)` for what a function returns, an arm of a `match`, a branch of an `if` or an element of an array literal.
+    For a `Unit` it says to end with `Ok(())`.
   - In a function whose result type is missing or not there, `?` and `return` are not compared with one, but show it: the `-> T` that is missing says what they hand back.
 - What one change mends is one entry: the first report, with the places of the others in its `fixit`, as `(also at 3:6, b.pion:4:7)`, at most 40 of them, and with the `edits` of all, but for one that writes over the text of another.
   A missing `import` or `mut` names no others, as it is written once.
