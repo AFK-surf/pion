@@ -1683,7 +1683,8 @@ bench "bench name" {
 - **Trigger sites, strict 1-hop & two-tier deterministic priority**: triggers only when `Src != Target` (`Src == Target` passes through with zero conversion) at (1) direct function/method/Pion-JSX calls on parameters marked `into` (including `into opt? : Target` called as `opt=src`, which converts `src` to `Target` before wrapping in `Some(...)`), and (2) `expr?` (`ETry`) on `Result[A, E1]` inside a function returning `Result[B, E2]`. Never chains `A -> B -> C`. Matching candidates are partitioned into **Tier 1** (source parameter type is not a bare type parameter `T`, plus built-ins and `self` methods) and **Tier 2** (source parameter type is a bare type parameter `T`, e.g. `Live::of_value[T](v : T) -> Live[T]`). A unique Tier 1 match wins over Tier 2;
   if Tier 1 is empty, a unique Tier 2 match is chosen;
   `>= 2` matches in the winning tier report `E_AMBIGUOUS_INTO` listing all conflicting candidates;
-  0 matches report `E_TYPE_MISMATCH`.
+  0 matches report `E_TYPE_MISMATCH`;
+  a match with a type parameter that its result does not mention and the argument leaves open (`None` for `End::absorb[T](v : T) -> End`) reports `E_MISSING_TYPE`, as a written call does.
 - **Generic `into` targets**: when an `into` parameter's type still mentions the callee's own unbound type parameters (`fn View::measured[K : Eq](self : View, into key : Live[K])`), the target must be a nominal `struct`/`enum` type (a bare `into x : K` never converts;
   `K` simply binds to the argument) and the argument's type must be fully known.
   Only parameters still unbound in the callee's declared parameter type are open;

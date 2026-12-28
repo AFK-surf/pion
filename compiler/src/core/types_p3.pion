@@ -3970,6 +3970,12 @@ fn tc_refine_relay(
     k = k + 1
   }
   unify_tparams(cf.ret_ty, exp, cs)
+  // One parameter can stand in the result twice (`fn dup[T](x : T) -> (T, T)`), and `exp` differ there.
+  let inst = subst_ty_mask_unbound(cf.ret_ty, tps, cs)
+  if !ty_compat(exp, inst) && !tc_has_diag_at_span_since(tc, 0, call_sp) {
+    let want = ty_to_string(exp)
+    tc_err(tc, call_sp, "E_TYPE_MISMATCH", label, want, ty_to_string(inst), "pass a value of type `" + want + "`")
+  }
   let fresh : Map[String, Ty] = Map([])
   let targs : Array[Ty] = []
   k = 0
@@ -4003,7 +4009,7 @@ fn tc_refine_relay(
   // `v=x` wrapped as `Some(x)`, positional skipping labelled params); no
   // diagnostics, defaults and missing slots are not refined.
   let res = resolve_call_args_impl(None, cf.decl.params, offset, args, cf.decl.name, call_sp)
-  let mut ok = !ty_has_container_hole(subst_ty_mask_unbound(cf.ret_ty, tps, cs)) || ty_has_container_hole(exp)
+  let mut ok = !ty_has_container_hole(inst) || ty_has_container_hole(exp)
   match recv {
     Some(obj) if cf.param_tys.length() > 0 => {
       let r_ty = subst_ty_mask_unbound(cf.param_tys[0], tps, cs)
@@ -5585,6 +5591,30 @@ fn into_targs(decl : FnDecl, subst : Map[String, Ty]) -> Array[Ty] {
 }
 
 ///|
+/// Reports the type parameters of converter `c` that only its source could say and does not, as a
+/// written call to it would (`T` of `fn End::of[T](v : T) -> End` given `None`). The target says
+/// those its result mentions.
+fn into_report_missing(tc : TypeChecker, fi : FnInfo, c : IntoCandidate, src_ty : Ty, sp : Span) -> Bool {
+  if !ty_has_unresolved(src_ty) { return false }
+  let missing : Array[String] = []
+  for tp in tc_hidden_tparams(fi.ret_ty, fi.decl.type_params) {
+    if ty_has_unresolved(c.subst.get(tp).unwrap_or(TError)) { missing.push(tp) }
+  }
+  if missing.length() == 0 { return false }
+  let mstr = join_strs(missing, ", ")
+  tc_err(
+    tc,
+    sp,
+    "E_MISSING_TYPE",
+    "cannot infer type parameter(s) `" + mstr + "` of `" + c.display_name + "`, which converts this value of type `" + ty_to_string(src_ty) + "`",
+    "concrete type(s) for `" + mstr + "`",
+    "unresolved",
+    "say the type of the value where it is written: `.. as T`, or `let v : T = ..` and pass `v`",
+  )
+  true
+}
+
+///|
 fn resolve_into_conversion_impl(
   tc : TypeChecker,
   env : Env,
@@ -5821,6 +5851,9 @@ fn resolve_into_conversion_impl(
     match c.finfo {
       Some(fi) => {
         if fi.decl.type_params.length() > 0 {
+          if into_report_missing(tc, fi, c, src_ty, sp) {
+            return IntoResolveResult::{ conv: None, errored: true, available_hint: "" }
+          }
           tc_push_eq_uses(tc, env, fi, c.display_name, c.subst, sp, at=at)
           tc_check_scope_targs(tc, fi.decl.type_params, c.subst, sp, c.display_name)
           for bound in fi.decl.type_bounds {
@@ -5910,6 +5943,31 @@ fn tc_set_call_into(tc : TypeChecker, sp : Span, i : Int, conv : IntoConv) -> Un
 }
 
 ///|
+/// What `conv` takes, for a source of type `src_ty`: nothing says a part of `(Some(x), None)` until
+/// the target of the conversion does.
+fn into_source_ty(tc : TypeChecker, src_ty : Ty, conv : IntoConv) -> Ty {
+  if conv.kind == 0 || !ty_has_unresolved(src_ty) { return src_ty }
+  match tc.methods.get(conv.qual + "::" + conv.name) {
+    Some(fi) if fi.param_tys.length() == 1 && fi.decl.type_params.length() == conv.targs.length() => {
+      let subst : Map[String, Ty] = Map([])
+      for i, tp in fi.decl.type_params { subst.set(tp, conv.targs[i]) }
+      ty_fill_unresolved(src_ty, subst_ty(fi.param_tys[0], subst))
+    }
+    _ => src_ty
+  }
+}
+
+///|
+/// Records that argument `i` of the call at `sp`, `arg` of type `aty`, is converted by `conv`, which
+/// decides what `aty` left open: the converter is called with the layout of its own parameter.
+fn tc_set_arg_into(tc : TypeChecker, env : Env, arg : Expr, aty : Ty, sp : Span, i : Int, conv : IntoConv) -> Unit {
+  if ty_has_unresolved(aty) {
+    tc_refine_fn_values(tc, env, arg, into_source_ty(tc, aty, conv), "in the argument of `" + conv.name + "`")
+  }
+  tc_set_call_into(tc, sp, i, conv)
+}
+
+///|
 fn tc_set_try_into(tc : TypeChecker, sp : Span, conv : IntoConv) -> Unit {
   tc.implicit_call_kinds = tc.implicit_call_kinds | IC_BIT_TRY
   tc.implicit_calls.set(span_idx_intern_base(tc.span_idx, sp) | IC_TAG_TRY, IcTryInto(conv))
@@ -5973,7 +6031,7 @@ fn into_check_opt_inner(
   )
   match ir.conv {
     Some(conv) => {
-      tc_set_call_into(tc, conv_sp, conv_i, conv)
+      tc_set_arg_into(tc, env, inner_arg, inner_aty, conv_sp, conv_i, conv)
       return Some(conv.target_ty)
     }
     None => ()
@@ -8099,7 +8157,7 @@ fn check_fn_call(
           let ir = resolve_into_conversion(tc, env, aty, pty, expr_span(args[i]), sp)
           match ir.conv {
             Some(conv) => {
-              tc_set_call_into(tc, sp, i, conv)
+              tc_set_arg_into(tc, env, args[i], aty, sp, i, conv)
               eff_aty = pty
             }
             None => {
@@ -8433,7 +8491,7 @@ fn check_fn_call(
           )
           match ir.conv {
             Some(conv) => {
-              tc_set_call_into(tc, sp, raw_i, conv)
+              tc_set_arg_into(tc, env, resolved_args[i], aty, sp, raw_i, conv)
               eff_aty = conv.target_ty
             }
             None => {
@@ -8478,7 +8536,7 @@ fn check_fn_call(
             )
             match ir.conv {
               Some(conv) => {
-                tc_set_call_into(tc, sp, raw_i, conv)
+                tc_set_arg_into(tc, env, resolved_args[i], aty, sp, raw_i, conv)
                 eff_aty = conv.target_ty
               }
               None => {

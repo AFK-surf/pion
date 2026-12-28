@@ -901,3 +901,89 @@ test "implicit calls: overflow forget, eq narrowing, and arg order" {
   }
   assert_eq(n_try_from, 0)
 }
+
+///|
+test "into: a call whose result repeats a type parameter has to fit the target in every place" {
+  let pre =
+    "struct Box[T] { v : T }\n" +
+    "#into\nfn Box::of[T](v : T) -> Box[T] { Box::{ v: v } }\n" +
+    "struct Duo[A, B] { a : A; b : B }\n" +
+    "struct At { n : Int }\n" +
+    "fn At::both[T](self : At, x : T) -> (T, T) { let _ = self; (x, x) }\n" +
+    "fn dup[T](x : T) -> (T, T) { (x, x) }\n" +
+    "fn some2[T](x : T) -> Option[(T, T)] { Some((x, x)) }\n" +
+    "fn duo[T](x : T) -> Duo[T, T] { Duo::{ a: x, b: x } }\n"
+  for shape in [
+    ("(@, #)", "dup((None, 1))"),
+    ("(@, #)", "At::{ n: 1 }.both((None, 1))"),
+    ("Option[(@, #)]", "some2((None, 1))"),
+    ("Duo[@, #]", "duo((None, 1))"),
+    ("((@, #), Int)", "(dup((None, 1)), 2)"),
+  ] {
+    let src = fn(b : String) {
+      pre + "fn read(into b : Box[" + shape.0.replace("@", "(Option[String], Int)").replace("#", b) + "]) -> Int { let _ = b; 1 }\n" +
+      "fn use_it() -> Int { read(" + shape.1 + ") }\n"
+    }
+    let same = check_source_files("main", ["main.pion"], [src("(Option[String], Int)")])
+    into_assert_clean(same.diagnostics)
+    let other = check_source_files("main", ["main.pion"], [src("(Option[Int], Int)")])
+    assert_eq(other.diagnostics.length(), 1)
+    assert_eq(into_has_code(other.diagnostics, "E_TYPE_MISMATCH"), true)
+  }
+}
+
+///|
+test "a call whose result repeats a type parameter is held against the whole type a later use asks for" {
+  let pre =
+    "struct Cell[T] { v : T }\n" +
+    "fn Cell::get[T](self : Cell[T]) -> T { self.v }\n" +
+    "fn dup[T](x : T) -> (T, T) { (x, x) }\n" +
+    "fn same(b : (Array[Int], Array[Int])) -> Int { b.0.push(7); b.1.length() }\n" +
+    "fn differ(b : (Array[Int], Array[Bool])) -> Int { b.0.push(7); b.1.length() }\n"
+  for use in [
+    "let p = dup([]); @(p)", "@((dup([]), 1).0)", "@([dup([])][0])", "@((fn() { dup([]) })())",
+    "@(Cell::{ v: dup([]) }.v)", "@(Cell::{ v: dup([]) }.get())", "let c = Cell::{ v: dup([]) }; @(c.get())",
+    "@(Some(dup([])).unwrap_or(([], [])))", "match Some(dup([])) { Some(p) => @(p); None => 0 }",
+    "let mut r = 0; for p in [dup([])] { r = @(p) }; r",
+  ] {
+    let src = fn(f : String) { pre + "fn use_it() -> Int { " + use.replace("@", f) + " }\n" }
+    into_assert_clean(check_source_files("main", ["main.pion"], [src("same")]).diagnostics)
+    assert_eq(into_has_code(check_source_files("main", ["main.pion"], [src("differ")]).diagnostics, "E_TYPE_MISMATCH"), true)
+  }
+  // The error of `?`, returned without a converter.
+  let raise = fn(b : String) {
+    pre + "fn use_it() -> Result[Int, (Array[Int], Array[" + b + "])] { let r : Int = Err(dup([]))?; Ok(r) }\n"
+  }
+  into_assert_clean(check_source_files("main", ["main.pion"], [raise("Int")]).diagnostics)
+  assert_eq(into_has_code(check_source_files("main", ["main.pion"], [raise("Bool")]).diagnostics, "E_TYPE_MISMATCH"), true)
+}
+
+///|
+test "into: a type parameter only the argument could say has to be known, as in a written call" {
+  for bound in ["", " : Eq", " : Send"] {
+    let pre =
+      "struct End { n : Int }\n" +
+      "#into\nfn End::absorb[T" + bound + "](v : T) -> End { let _ = v; End::{ n: 7 } }\n" +
+      "struct Src[T] { v : T }\n" +
+      "#into\nfn Src::end[T" + bound + "](self : Src[T]) -> End { let _ = self; End::{ n: 3 } }\n" +
+      "struct Fst[A] { a : A }\n" +
+      "#into\nfn Fst::of[A, B" + bound + "](p : (A, B)) -> Fst[A] { Fst::{ a: p.0 } }\n" +
+      "fn read(into z : End) -> Int { z.n }\n" +
+      "fn maybe(into z? : End) -> Int { match z { Some(e) => e.n; None => 0 } }\n" +
+      "fn first(into f : Fst[Option[Int]]) -> Int { f.a.unwrap_or(1) }\n"
+    let diags = fn(ret : String, e : String) {
+      check_source_files("main", ["main.pion"], [pre + "fn use_it() -> " + ret + " { " + e + " }\n"]).diagnostics
+    }
+    for e in [
+      "read(5)", "read(Some(3))", "read(None as Option[Int])", "read(if true { None } else { Some(1) })",
+      "read(Src::{ v: 3 })", "maybe()", "maybe(z=5)", "first((None, 2))", "first((Some(3), 2))",
+    ] { into_assert_clean(diags("Int", e)) }
+    for e in ["read(None)", "read((None, 1))", "read(Src::{ v: None })", "maybe(z=None)", "first((None, None))"] {
+      let ds = diags("Int", e)
+      assert_eq(ds.length(), 1)
+      assert_eq(ds[0].code, "E_MISSING_TYPE")
+    }
+    let ds = diags("Result[Int, End]", "let k : Int = Err(None)?; Ok(k)")
+    assert_eq(into_has_code(ds, "E_MISSING_TYPE"), true)
+  }
+}

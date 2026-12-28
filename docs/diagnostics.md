@@ -38,6 +38,8 @@ Common causes include a function body returning a different type than its declar
 
 `E_TYPE_MISMATCH` is also emitted for an orphan user-trait `impl Trait for T` where neither `Trait` nor `T` is declared in the current package (built-in types such as `Int` and `String` may only receive `impl Trait for T` in the package that declares `Trait`). There is no automatic edit because moving an `impl` across packages or wrapping a type changes API ownership. Move the `impl` into the package that declares `Trait` or `T` (only `Trait`'s package for built-in types), or wrap `T` in a local struct and implement `Trait` for that wrapper.
 
+`E_TYPE_MISMATCH` is also emitted when the result of a generic call repeats a type parameter that the call leaves open, and a later use asks for a different type at each place: after `let p = dup([])` with `fn dup[T](x : T) -> (T, T)`, `p` cannot be an `(Array[Int], Array[Bool])`, because both parts are the same array. There is no automatic edit, because sharing one value may have been the intent. Make one value for each type, `([], [])`, or give both places the same type.
+
 ```pion before
 pub fn add(a : Int, b : Int) -> String {
   a + b
@@ -726,6 +728,8 @@ test "reads input" (w : World) {
 ### E_MISSING_TYPE
 
 A top-level function omits its return type annotation `-> T` (or an empty collection cannot have its element type inferred). Add the explicit type annotation.
+
+It is also emitted when an implicit `#into` conversion leaves a type parameter of the converter open: with `#into fn End::absorb[T](v : T) -> End`, nothing in `read(None)` says what `T` is, as in the written call `read(End::absorb(None))`. There is no automatic edit, because the type is not in the program. Say it at the value: `read(None as Option[Int])`.
 
 ```pion before
 fn double(x : Int) {
