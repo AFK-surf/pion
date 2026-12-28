@@ -720,7 +720,7 @@ export function createPionRuntime(opts = {}) {
       return o;
     }
     const o = pion_bytes_from_ptr(dp, len); sync();
-    if (!(f & FLAG_IMMORTAL)) s64(p, 0n);
+    s64(p, 0n);
     return o;
   }
   function pion_bytes_copy_to_ptr(b, off, dp0, len) {
