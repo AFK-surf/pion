@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Canonical QBE backend regression gate for AFK-surf/pion.
-# Runs all 25 QBE contract & codegen E2E suites so no suite is omitted when changing vendor/qbe/.
+# Runs all 26 QBE contract, fuzz & codegen E2E suites so no suite is omitted when changing vendor/qbe/.
 # Usage: bash scripts/test-qbe-gate.sh [repo-root] [pionc-path]
 set -euo pipefail
 
@@ -46,7 +46,7 @@ SUITES=(
   "tests/e2e/p_threaded_jtbl/run_e2e.sh"
 )
 
-TOTAL=$(( ${#SUITES[@]} + 1 ))
+TOTAL=$(( ${#SUITES[@]} + 2 ))
 echo "=== [1/${TOTAL}] tests/qbe_contract/run.sh ==="
 sh "$WT/tests/qbe_contract/run.sh" "$QBE"
 
@@ -57,4 +57,7 @@ for s in "${SUITES[@]}"; do
   idx=$((idx + 1))
 done
 
-echo "ALL ${TOTAL} QBE CONTRACT & E2E SUITES PASSED!"
+echo "=== [${idx}/${TOTAL}] scripts/test-fuzz-qbe.sh ==="
+bash "$WT/scripts/test-fuzz-qbe.sh" "$QBE"
+
+echo "ALL ${TOTAL} QBE CONTRACT, FUZZ & E2E SUITES PASSED!"
