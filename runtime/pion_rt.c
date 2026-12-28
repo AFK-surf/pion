@@ -790,10 +790,9 @@ PION_MINSIZE void pion_rc_set_tid(uint64_t tid) {
  * (even after malloc_zone_pressure_relief); glibc raises its dynamic
  * M_MMAP_THRESHOLD after freeing an mmapped chunk, so later >256 KiB buffers of
  * a long-lived many-thread service land in arenas that never shrink past their
- * top. Map >256 KiB buffers via mmap/munmap
- * with a 64-byte size prefix and a 4-slot <= 16 MiB + 16 KiB (or + the OS page) per slot
- * best-fit (<=1.5x) LRU reuse cache (drained by pion_rt_trim) so steady-state and
- * varying-size churn reuse hot pages while distinct large buffers return pages to the kernel. */
+ * top. Map >256 KiB buffers via mmap/munmap with a 64-byte prefix. Keep a
+ * four-slot best-fit (<=1.5x) LRU cache of at most 64 MiB (32 MiB per mapping)
+ * so steady-state and varying-size churn reuse hot pages. pion_rt_trim drains it. */
 #define PION_LARGE_VM 1
 #define PION_LVM_SLOTS     4u
 #endif
@@ -1151,7 +1150,8 @@ static int pion_slab_trim_run(PionSlabTLS *s, int wait);
 #endif
 
 #ifdef PION_LARGE_VM
-static struct { void *p; size_t sz; } g_lvm[PION_LVM_SLOTS];
+typedef struct { void *p; size_t sz; } PionMapping;
+static PionMapping g_lvm[PION_LVM_SLOTS];
 /* Mapped bytes of live large blocks: + the size prefix of every block handed
  * out, - the same prefix when it is freed (cached or unmapped), so it never
  * drifts. Cached slots are summed from g_lvm by pion_rt_allocator_stats. */
@@ -1168,7 +1168,7 @@ static _Atomic(size_t) g_lvm_pg;
 #define PION_LVM_OP_ALLOC_ZERO ((void *)(uintptr_t)2)
 
 /* Unified large-VM helper:
- *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (64-byte size prefix, 4-slot <= 16 MiB + granule best-fit <=1.5x LRU cache)
+ *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (64-byte size prefix, 4-slot 64 MiB best-fit <=1.5x LRU cache)
  *   ptr == PION_LVM_OP_ALLOC_ZERO : same, guaranteed zero-filled (fresh mmap skips memset; cache hit zeroes `bytes`)
  *   otherwise                     : free `ptr` back to LRU cache or munmap */
 /* Each call site passes a constant opcode (ALLOC/ALLOC_ZERO vs a live pointer),
@@ -1186,27 +1186,41 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
         atomic_store_explicit(&g_lvm_pg, pg, memory_order_relaxed);
     }
 #endif
-    /* 16 MiB payload + object header + size prefix, rounded: exact
-     * power-of-two 16 MiB buffers (2048x2048 RGBA8 canvases) stay cacheable. */
-    size_t slot_max = ((size_t)16u << 20) + pg;
+    /* Two 3840x2160 RGBA buffers fit the same cache as four smaller ones.
+     * Count the whole mapping, including the size prefix and rounding. */
+    const size_t slot_max = (size_t)32u << 20;
     if ((uintptr_t)ptr > (uintptr_t)PION_LVM_OP_ALLOC_ZERO) {
         char *base = (char *)ptr - PION_LVM_PREFIX;
         size_t sz = *(size_t *)base;
-        void *evict = base;
-        size_t esz = sz;
+        void *evicted[PION_LVM_SLOTS];
+        unsigned n = 0;
         int cache = sz <= slot_max;
-        /* Live -> cached under the lock the stats read both under. */
+        /* Move live bytes into the cache under the stats lock. */
         if (cache) slab_pages_lock();
         atomic_fetch_sub_explicit(&g_lvm_live, (int64_t)sz, memory_order_relaxed);
         if (cache) {
-            evict = g_lvm[PION_LVM_SLOTS - 1u].p;
-            esz = g_lvm[PION_LVM_SLOTS - 1u].sz;
-            memmove(&g_lvm[1], &g_lvm[0], (PION_LVM_SLOTS - 1u) * sizeof(g_lvm[0]));
-            g_lvm[0].p = base;
-            g_lvm[0].sz = sz;
+            /* Insert at the front. Once the prefix exceeds either limit,
+             * detach the rest of the LRU and unmap it outside the lock. */
+            PionMapping item = {base, sz};
+            size_t used = sz;
+            for (unsigned i = 0; i < PION_LVM_SLOTS; i++) {
+                PionMapping next = g_lvm[i];
+                g_lvm[i] = item;
+                item = next;
+                if (!item.p) break;
+                used += item.sz;
+                if (i == PION_LVM_SLOTS - 1u || used > (64u << 20)) {
+                    evicted[n++] = item.p;
+                    item.p = NULL;
+                }
+            }
             slab_pages_unlock();
+        } else {
+            evicted[n++] = base;
         }
-        if (evict) {
+        while (n) {
+            void *evict = evicted[--n];
+            size_t esz = *(size_t *)evict;
             if (munmap(evict, esz) == 0) {
                 pion_heap_uncharge(esz);
 #ifdef PION_PROF
