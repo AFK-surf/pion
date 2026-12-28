@@ -910,6 +910,9 @@ bench "bench name" {
   - `mut_global`: a mutable top-level `let` reached through `T::m` (per instantiation) or `Type::m` (including an impl declared by an imported package for a built-in or foreign type) is `E_NOT_SEND` across `spawn`, like a method call.
     When the `spawn` is inside the generic fn itself (`fn f[T : Mk](...) { ... spawn(s, fn() { T::mk() }) }`, also through generic helpers and generic forwarding, across packages via `.pionstub` `sp_dep:` marks), the obligation is checked at every concrete instantiation: `f(w, 1)` is `E_NOT_SEND` ("across a thread boundary in `f` ..., instantiated here") when `impl Mk for Int` reaches a mutable global.
     The same holds for every thread-crossing boundary inside the generic fn (`spawn`, `Channel::send`, `Mutex::new` / `set` / `unlock`) and for values reaching it through locals: a closure calling `T::m` bound to a local (`let f = fn() { T::mk() }; spawn(s, f)`), reassigned to one, pushed into a local container, moved (`(move f)()`) or called from another local closure (`let g = fn() { f() }`).
+    Generic code that runs without a call of it in the source counts as well: an `#into` converter of an argument or of a `?`, a generic `impl Eq` that a comparison runs (`==`, `!=`, `contains`, `index_of`, a pattern with a constant of an `enum`, also inside a derived `Eq` or a generic function that compares), and a generic function that is used by its name.
+    What it needs of `T` when it is used with a type that has `T` inside (`same[Box[T]]`, where `impl[T : Mk] Eq for Box[T]` calls `T::mk`) is needed of `T` too.
+    It is checked where the concrete type stands: at the call, the `?`, the comparison or the name of the function, and for a derived `Eq` at the field or variant that has the type.
   - A trait method is never a first-class function value by path: a static `T::m` / `Type::m` or a `Trait::m` without a call is `E_TYPE_MISMATCH` (wrap it in a closure `fn(x) { T::m(x) }`), one taking `self` is `E_TYPE_MISMATCH` (call it on a value: `value.m(...)`). Because `dyn Trait` requires `self : Self` first in every method, a trait with a static method (one whose first parameter is of type `Self` included) is not object-safe (`E_TYPE_MISMATCH`).
 - **Derives (`#derive(Json)`, `#derive(Show)`, `#derive(FromTree)`)**: a `struct` or `enum` (generic or not) marked `#derive(Json)` gets an encoder and a decoder, `#derive(Show)` a debug renderer;
   a non-generic `struct` marked `#derive(FromTree)` gets a reader of JSON trees that are already in memory (**FromTree** below).
@@ -1130,6 +1133,7 @@ bench "bench name" {
     irrefutable tuple patterns satisfy exhaustiveness while refutable sub-patterns inside a variant require a fallback arm;
     wildcard `_` allowed;
     guarded arms do not satisfy exhaustiveness on their own, top-level `&&`/`is` bindings in `guard_cond` remain live through the arm body, and failed guards release both guard and pattern bindings cleanly without double-release and fall through to subsequent arms).
+    A constant pattern matches what equals the constant: for one of an `enum` that has an `Eq::equal` written in the program, `match`, `is`, `guard` and `while ... is` run that function, and every check counts it as called there.
     When a guard fails, the arms below take the same value apart again: what the guard did to a part of it holds for every name that they give to this part, to a part of it or to a value it is in.
     A part that the guard moved cannot be used there (`E_USE_AFTER_MOVE`), unless the guard failed because `ch.send(move b)`, or `ch.try_send(move b) is Ok(true)`, did not deliver it.
     One that the guard shared is no longer uniquely owned: in `match next() { Some(b) if keep(b) => 1; Some(c) => { ignore(ch.send(move c)); 2 }; None => 0 }`, where `keep` stores `b`, the `move` is `E_NOT_SEND`.
@@ -1263,7 +1267,7 @@ bench "bench name" {
       One that is passed to a `move` parameter counts as such a function too, since the parameter may put it there (§3.4).
       So it must not use mutable top-level state that is not `Send`, nor share a non-`Send` object with `#thread_local` state: neither keep there what it is given or returns, nor take from there what it returns, stores in what it is given, or passes to a function that it is given.
       A function that it calls does this for it, also when that puts such an object in a `mut` argument.
-      So does an `Eq::equal` written in the program that a comparison runs (`==`, `!=`, `contains`, `index_of`), and an `#into` converter.
+      So does an `Eq::equal` written in the program that a comparison runs (`==`, `!=`, `contains`, `index_of`), and an `#into` converter of an argument or of a `?`.
       A called function counts as sharing an object when it uses state that can hold one of a type that it is given or returns, or when what it returns may have an object that it was given next to one of that state.
       A function that it returns may have anything.
       A value that is made from such an object and one of that state, and a closure that uses both, the latter by a local name, count as sharing the two.
@@ -1331,6 +1335,7 @@ bench "bench name" {
         A type that is not settled yet at the call counts as any type.
         Comparing with `==`, `!=`, `contains` or `index_of` is a call of a named function with both sides when the compared type has an `Eq::equal` written in the program, itself or anywhere inside (a field, an element, a payload, a derived `Eq`), or when it has a type parameter.
         Any other comparison only reads.
+        An `#into` conversion, of an argument or of the error at a `?`, is a call of its converter with the value that it converts.
         This holds from the call on: `link(t, o)` with two new or outside objects is legal, and `t.m = v` after it is rejected.
         A guarded argument whose type can be kept by mutable top-level state the function uses is rejected too, also when that state is in another package, or is reached through a function value given to the call or through `==`, and also when the guarded value is stored in the argument only after the call (`keep(t); t.m = v`).
         So is a guarded argument that can take in an object which such state has: `fn fill(b : Bag) { b.m = CACHE.m }` with `fill(v)`.
