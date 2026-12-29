@@ -445,6 +445,53 @@ fn drv_append_test_sources_for(
 }
 
 ///|
+/// Reuses `*_test.pion` paths already discovered in `dir` and `dir/src/**` by
+/// `drv_load_pkg_dir_sources_for` (plus `has_tests_dir`), skipping duplicate
+/// directory listings while checking `dir/tests` identically when present.
+fn drv_append_test_sources_from_pre(
+  world : World,
+  dir : String,
+  target_rules : Map[String, Array[String]],
+  active_target : String,
+  has_tests_dir : Bool,
+  pre_paths : Array[String],
+  paths : Array[String],
+  sources : Array[String],
+  unsafe_policy~ : UnsafePolicy = unsafe_policy_default(),
+) -> Result[Unit, String] {
+  let unsafe_suffix = manifest_unsafe_suffix(unsafe_policy, true)
+  for fpath in pre_paths {
+    match fs_read(world, fpath) {
+      Err(msg) => return Err("failed to read " + fpath + ": " + msg)
+      Ok(content) => {
+        paths.push(fpath)
+        sources.push(content + unsafe_suffix)
+      }
+    }
+  }
+  if has_tests_dir {
+    let tests_dir = drv_join_path(dir, "tests")
+    if fs_is_dir(world, tests_dir) && !fs_exists(world, drv_join_path(tests_dir, "pion.toml")) {
+      let tentries = fs_list_dir(world, tests_dir)
+      for name in tentries {
+        if drv_is_test_source_file(name) &&
+          manifest_target_file_active(target_rules, "tests/" + name, active_target) {
+          let fpath = drv_join_path(tests_dir, name)
+          match fs_read(world, fpath) {
+            Err(msg) => return Err("failed to read " + fpath + ": " + msg)
+            Ok(content) => {
+              paths.push(fpath)
+              sources.push(content + unsafe_suffix)
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
 /// Same as `drv_append_test_sources_for`, but snapshots each enumerated directory
 /// (`dir`, `dir/src` recursively, `dir/tests`) from the exact `fs_list_dir` result
 /// (or `"<absent>"` when missing) so `pionc lint` has zero post-load re-list gap.
@@ -11023,10 +11070,25 @@ fn drv_cas_post_run_evict(
   // Self-heal missing `index.tsv` rows for keys used in this run (e.g. warm
   // HITs after index loss or upgrade from older `pionc` versions) under the
   // same `index.tsv.lock` acquisition.
+  let max_bytes = drv_resolve_cache_max_bytes(world)
   let seen_idx : Map[String, Bool] = Map([])
+  let mut total_bytes = 0L
+  let mut over_budget = false
+  let mut needs_touch = false
   let mut si = 0
   while si < entries.length() {
-    seen_idx.set(entries[si].key, true)
+    let e = entries[si]
+    seen_idx.set(e.key, true)
+    if e.bytes < 0L || total_bytes > max_bytes || e.bytes > max_bytes - total_bytes {
+      over_budget = true
+    } else {
+      total_bytes = total_bytes + e.bytes
+    }
+    if !needs_touch && (pin.seen.contains(e.key) || keep_keys.contains(e.key)) {
+      if e.last_access_ms <= 0L || now < e.last_access_ms || now - e.last_access_ms >= 60000L {
+        needs_touch = true
+      }
+    }
     si = si + 1
   }
   let mut healed_any = false
@@ -11037,6 +11099,11 @@ fn drv_cas_post_run_evict(
         entries.push(CasEntry::{ key: k, bytes: sz, last_access_ms: now })
         seen_idx.set(k, true)
         healed_any = true
+        if total_bytes > max_bytes || sz > max_bytes - total_bytes {
+          over_budget = true
+        } else {
+          total_bytes = total_bytes + sz
+        }
       }
     }
   }
@@ -11058,56 +11125,58 @@ fn drv_cas_post_run_evict(
     }
     ki = ki + 1
   }
-  drv_cas_collect_peer_pins(world, cache_dir, "", protected)
-  let max_bytes = drv_resolve_cache_max_bytes(world)
-  let skip_protected : Array[String] = []
-  let mut spi = 0
-  while spi < protected.length() {
-    skip_protected.push(protected[spi])
-    spi = spi + 1
-  }
-  let mut cur_entries = entries
+  let mut final_kept = entries
   let mut evicted_ok = 0
-  let mut any_evicted_tried = false
-  let mut round = 0
-  while round < 32 {
-    let ev = if round == 0 {
-      cas_evict_post_run(
-        cur_entries,
-        now,
-        max_bytes,
-        pin.keys,
-        skip_protected,
-      )
-    } else {
-      cas_evict_retry_to_watermark(cur_entries, max_bytes, skip_protected)
+  if healed_any || needs_touch || over_budget {
+    drv_cas_collect_peer_pins(world, cache_dir, "", protected)
+    let skip_protected : Array[String] = []
+    let mut spi = 0
+    while spi < protected.length() {
+      skip_protected.push(protected[spi])
+      spi = spi + 1
     }
-    if ev.evicted.length() == 0 {
-      cur_entries = ev.kept
-      break
-    }
-    any_evicted_tried = true
-    let round_failed : Array[String] = []
-    let mut i = 0
-    while i < ev.evicted.length() {
-      let ek = ev.evicted[i]
-      if !drv_cas_remove_entry(world, cache_dir, ek) {
-        round_failed.push(ek)
-        skip_protected.push(ek)
+    let mut cur_entries = entries
+    let mut any_evicted_tried = false
+    let mut round = 0
+    while round < 32 {
+      let ev = if round == 0 {
+        cas_evict_post_run(
+          cur_entries,
+          now,
+          max_bytes,
+          pin.keys,
+          skip_protected,
+        )
       } else {
-        evicted_ok = evicted_ok + 1
+        cas_evict_retry_to_watermark(cur_entries, max_bytes, skip_protected)
       }
-      i = i + 1
+      if ev.evicted.length() == 0 {
+        cur_entries = ev.kept
+        break
+      }
+      any_evicted_tried = true
+      let round_failed : Array[String] = []
+      let mut i = 0
+      while i < ev.evicted.length() {
+        let ek = ev.evicted[i]
+        if !drv_cas_remove_entry(world, cache_dir, ek) {
+          round_failed.push(ek)
+          skip_protected.push(ek)
+        } else {
+          evicted_ok = evicted_ok + 1
+        }
+        i = i + 1
+      }
+      cur_entries = drv_cas_retain_failed_evictions(world, cache_dir, cur_entries, ev.kept, round_failed)
+      if round_failed.length() == 0 {
+        break
+      }
+      round = round + 1
     }
-    cur_entries = drv_cas_retain_failed_evictions(world, cache_dir, cur_entries, ev.kept, round_failed)
-    if round_failed.length() == 0 {
-      break
+    final_kept = cur_entries
+    if healed_any || any_evicted_tried || needs_touch || (final_kept.length() == 0 && entries.length() > 0) {
+      let _ = drv_write_text_atomic(world, index_path, cas_format_index(final_kept))
     }
-    round = round + 1
-  }
-  let final_kept = cur_entries
-  if healed_any || final_kept.length() > 0 || any_evicted_tried {
-    let _ = drv_write_text_atomic(world, index_path, cas_format_index(final_kept))
   }
   unsafe { c_fs_unlock(lk) }
   drv_cas_sweep_stale_inflight(

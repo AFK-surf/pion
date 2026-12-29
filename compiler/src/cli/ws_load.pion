@@ -611,6 +611,8 @@ struct DrvSrcPair {
   src_dir_snap : String
   extra_src_snaps : Array[(String, String)]
   test_count_root_src : Int
+  has_tests_dir : Bool
+  test_paths : Array[String]
 }
 
 ///|
@@ -653,9 +655,17 @@ fn drv_load_pkg_dir_sources_for(
     ""
   }
   let mut test_count_root_src = 0
+  let mut has_src_dir = false
+  let mut has_tests_dir = false
+  let test_paths : Array[String] = []
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
+    if name == "src" {
+      has_src_dir = true
+    } else if name == "tests" {
+      has_tests_dir = true
+    }
     if drv_is_source_file(name) &&
       manifest_target_file_active(target_rules, name, active_target) {
       let fpath = drv_join_path(pkg_dir, name)
@@ -670,16 +680,21 @@ fn drv_load_pkg_dir_sources_for(
     } else if drv_is_test_source_file(name) &&
       manifest_target_file_active(target_rules, name, active_target) {
       test_count_root_src = test_count_root_src + 1
+      test_paths.push(drv_join_path(pkg_dir, name))
     }
     i = i + 1
   }
   let src_dir = drv_join_path(pkg_dir, "src")
   let src_snaps : Array[(String, String)] = []
-  let src_dirs = drv_walk_src_dirs(
-    world,
-    src_dir,
-    snaps_out=if capture_snaps { Some(src_snaps) } else { None },
-  )
+  let src_dirs = if has_src_dir {
+    drv_walk_src_dirs(
+      world,
+      src_dir,
+      snaps_out=if capture_snaps { Some(src_snaps) } else { None },
+    )
+  } else {
+    []
+  }
   let mut src_dir_snap = if capture_snaps { "<absent>" } else { "" }
   let extra_src_snaps : Array[(String, String)] = []
   if capture_snaps && src_snaps.length() > 0 {
@@ -710,6 +725,7 @@ fn drv_load_pkg_dir_sources_for(
       } else if drv_is_test_source_file(name) &&
         manifest_target_file_active(target_rules, sd.rel_prefix + name, active_target) {
         test_count_root_src = test_count_root_src + 1
+        test_paths.push(drv_join_path(sd.abs_dir, name))
       }
       j = j + 1
     }
@@ -722,6 +738,8 @@ fn drv_load_pkg_dir_sources_for(
     src_dir_snap: src_dir_snap,
     extra_src_snaps: extra_src_snaps,
     test_count_root_src: test_count_root_src,
+    has_tests_dir: has_tests_dir,
+    test_paths: test_paths,
   })
 }
 
@@ -1631,6 +1649,8 @@ struct DrvGitCtx {
   override_keys : Array[String]
   override_used : Array[Bool]
   src_test_counts : Map[String, Int]
+  src_test_files : Map[String, (Bool, Array[String])]
+  manifest_parsed : Map[String, PackageManifest]
 }
 
 ///|
@@ -2398,11 +2418,36 @@ fn drv_ws_glob_rel(ws_canon : String, target : String) -> String {
 
 ///|
 /// The directory at `rel` below `ws_root` when the glob `pat` makes it a member.
-fn drv_ws_glob_member(world : World, ws_root : String, rel : String, pat : String) -> Option[String] {
+fn drv_ws_glob_member(
+  world : World,
+  ws_root : String,
+  rel : String,
+  pat : String,
+  manifest_texts~ : Option[Map[String, String]] = None,
+) -> Option[String] {
   if manifest_match_member_pattern(pat, rel) {
     let full = drv_resolve_rel_path(ws_root, rel)
-    if fs_exists(world, drv_join_path(full, "pion.toml")) {
-      return Some(full)
+    let mf_path = drv_join_path(full, "pion.toml")
+    match manifest_texts {
+      Some(mt) => {
+        if mt.contains(mf_path) {
+          return Some(full)
+        }
+        match fs_read(world, mf_path) {
+          Ok(txt) => {
+            mt.set(mf_path, txt)
+            return Some(full)
+          }
+          Err(_) =>
+            if fs_exists(world, mf_path) {
+              return Some(full)
+            }
+        }
+      }
+      None =>
+        if fs_exists(world, mf_path) {
+          return Some(full)
+        }
     }
   }
   None
@@ -2418,9 +2463,10 @@ fn drv_glob_member_dirs(
   pat : String,
   seen : Map[String, Bool],
   out : Array[String],
+  manifest_texts~ : Option[Map[String, String]] = None,
 ) -> Unit {
   if depth == pat_segs.length() {
-    match drv_ws_glob_member(world, ws_root, cur_rel, pat) {
+    match drv_ws_glob_member(world, ws_root, cur_rel, pat, manifest_texts=manifest_texts) {
       Some(full) if !seen.contains(full) => {
         seen.set(full, true)
         out.push(full)
@@ -2457,6 +2503,7 @@ fn drv_glob_member_dirs(
             pat,
             seen,
             out,
+            manifest_texts=manifest_texts,
           )
         }
       }
@@ -2474,6 +2521,7 @@ fn drv_expand_workspace_members(
   world : World,
   ws_root_dir : String,
   ws_mf : PackageManifest,
+  manifest_texts~ : Option[Map[String, String]] = None,
 ) -> Result[Array[String], String] {
   let norm_root = drv_normalize_path(ws_root_dir)
   let seen : Map[String, Bool] = Map([])
@@ -2488,7 +2536,7 @@ fn drv_expand_workspace_members(
     let norm_pat = drv_normalize_path(pat)
     if drv_str_has_star(norm_pat) {
       let pat_segs = drv_split_rel_segs(norm_pat)
-      drv_glob_member_dirs(world, norm_root, "", 0, pat_segs, norm_pat, seen, out)
+      drv_glob_member_dirs(world, norm_root, "", 0, pat_segs, norm_pat, seen, out, manifest_texts=manifest_texts)
     } else {
       let cand = drv_resolve_rel_path(norm_root, norm_pat)
       if !fs_exists(world, drv_join_path(cand, "pion.toml")) {
@@ -6727,12 +6775,48 @@ fn drv_canon_dir_cached(world : World, memo : Map[String, String], p : String) -
   match memo.get(p) {
     Some(v) => v
     None => {
+      // Fast POSIX child check: when `parent` is already canonical in `memo`
+      // and `p` is a real directory (not a symlink), `realpath(p)` is
+      // `memo[parent] + "/" + base` without calling `readlink` on every
+      // ancestor down to `/`.
+      let is_posix_simple = (unsafe { c_cli_is_windows() }) == 0 &&
+        p.length() > 1 && str_code_at(p, 0) == 47 && !drv_ends_with(p, "/") &&
+        !p.contains("//") && !p.contains("/./") && !p.contains("/../") &&
+        !drv_ends_with(p, "/.") && !drv_ends_with(p, "/..")
+      if is_posix_simple {
+        let parent = drv_parent_dir(p)
+        let base = drv_path_basename(p)
+        if parent.length() > 0 && base.length() > 0 && base != "." && base != ".." {
+          if memo.get(parent) is Some(pc) && drv_lstat_kind(p) == 2 {
+            let v = drv_join_path(pc, base)
+            memo.set(p, v)
+            memo.set(v, v)
+            return v
+          }
+        }
+      }
       // A lexical fallback (e.g. a dangling Windows junction) must not
       // pass as a resolved directory when the git manifest probe runs.
       match drv_canon_out_path(world, p) {
         Ok(c) => {
           let v = drv_normalize_path(c)
           memo.set(p, v)
+          if is_posix_simple {
+            memo.set(v, v)
+            if v == p {
+              let mut cur = drv_parent_dir(p)
+              while cur.length() > 1 && !memo.contains(cur) {
+                memo.set(cur, cur)
+                cur = drv_parent_dir(cur)
+              }
+            } else if drv_lstat_kind(p) == 2 && drv_path_basename(p) == drv_path_basename(v) {
+              let pp = drv_parent_dir(p)
+              let pv = drv_parent_dir(v)
+              if pp.length() > 1 && pv.length() > 0 && !memo.contains(pp) {
+                memo.set(pp, pv)
+              }
+            }
+          }
           v
         }
         Err(_) => drv_normalize_path(drv_abs_path(world, p))
@@ -7120,9 +7204,20 @@ fn drv_load_workspace_dfs(
       }
     }
   }
-  let mf = match parse_pion_toml(mf_txt) {
-    Err(e) => return Err(e)
-    Ok(m) => m
+  let mf = match ctx.manifest_parsed.get(mf_path) {
+    Some(m) => m
+    None =>
+      match if display_dir != norm_dir { ctx.manifest_parsed.get(drv_join_path(norm_dir, "pion.toml")) } else { None } {
+        Some(m) => m
+        None =>
+          match parse_pion_toml(mf_txt) {
+            Err(e) => return Err(e)
+            Ok(m) => {
+              ctx.manifest_parsed.set(mf_path, m)
+              m
+            }
+          }
+      }
   }
   if expected_pkg_name.length() > 0 && mf.name != expected_pkg_name {
     return Err(
@@ -7271,6 +7366,10 @@ fn drv_load_workspace_dfs(
     ctx.active_target + "\n" + display_dir,
     loaded_src.test_count_root_src,
   )
+  ctx.src_test_files.set(
+    ctx.active_target + "\n" + display_dir,
+    (loaded_src.has_tests_dir, loaded_src.test_paths),
+  )
   if capture_snaps {
     match drv_lint_record_dir_snap_value(
       scanned_dirs,
@@ -7400,6 +7499,7 @@ struct DrvWsLoad {
   /// Load-time warnings (currently `W_UNUSED_OVERRIDE` JSON objects).
   warnings : Array[String]
   src_test_counts : Map[String, Int]
+  src_test_files : Map[String, (Bool, Array[String])]
 }
 
 ///|
@@ -7880,7 +7980,7 @@ fn drv_collect_root_native_origins(
       seen_mf.set(mp, true)
       let mp_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_file_dir(world, mp))
       if mp_dir_canon != auth_dir_canon && ctx.ws_member_canon.contains(mp_dir_canon) {
-        match drv_read_manifest_cached(world, manifest_texts, mp_raw) {
+        match drv_read_manifest_cached(world, manifest_texts, mp_raw, manifest_parsed=Some(ctx.manifest_parsed)) {
           Some(mmf) => {
             if mmf.name.length() > 0 {
               let mp_key = drv_slash_key(is_win, mp_dir_canon)
@@ -8083,7 +8183,7 @@ fn drv_collect_unapproved_native_deps(
         let mp_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_file_dir(world, mp))
         if mp_dir_canon != auth_dir_canon && !seen_mf.contains(mp) {
           seen_mf.set(mp, true)
-          match drv_read_manifest_cached(world, manifest_texts, manifest_paths[mi]) {
+          match drv_read_manifest_cached(world, manifest_texts, manifest_paths[mi], manifest_parsed=Some(ctx.manifest_parsed)) {
             Some(mmf) =>
               if mmf.native_allow_deps.length() > 0 {
                 nonroot_allows.push((mp, mmf.native_allow_deps))
@@ -8385,26 +8485,33 @@ fn drv_read_manifest_cached(
   world : World,
   manifest_texts : Map[String, String],
   mf_path : String,
+  manifest_parsed~ : Option[Map[String, PackageManifest]] = None,
 ) -> Option[PackageManifest] {
+  if manifest_parsed is Some(pm) {
+    if pm.get(mf_path) is Some(mf) {
+      return Some(mf)
+    }
+  }
   let txt_opt = match manifest_texts.get(mf_path) {
     Some(t) => Some(t)
     None =>
-      if fs_exists(world, mf_path) {
-        match fs_read(world, mf_path) {
-          Ok(t) => {
-            manifest_texts.set(mf_path, t)
-            Some(t)
-          }
-          Err(_) => None
+      match fs_read_if_exists(world, mf_path) {
+        Ok(Some(t)) => {
+          manifest_texts.set(mf_path, t)
+          Some(t)
         }
-      } else {
-        None
+        _ => None
       }
   }
   match txt_opt {
     Some(txt) =>
       match parse_pion_toml(txt) {
-        Ok(mf) => Some(mf)
+        Ok(mf) => {
+          if manifest_parsed is Some(pm) {
+            pm.set(mf_path, mf)
+          }
+          Some(mf)
+        }
         Err(_) => None
       }
     None => None
@@ -8548,7 +8655,7 @@ fn drv_collect_transitive_local_pins(
       if drv_same_pin_workspace(world, ctx, raw_child_dir, child_dir) && !seen_dirs.contains(child_dir) {
         seen_dirs.set(child_dir, true)
         let child_mf_path = drv_join_path(child_dir, "pion.toml")
-        match drv_read_manifest_cached(world, manifest_texts, child_mf_path) {
+        match drv_read_manifest_cached(world, manifest_texts, child_mf_path, manifest_parsed=Some(ctx.manifest_parsed)) {
           Some(cmf) => {
             if cmf.name.length() > 0 {
               drv_add_pin_candidate(ctx.tier3_pins, cmf.name, PinPath(child_dir))
@@ -9664,6 +9771,8 @@ fn drv_load_workspace_core_ex_inner(
     override_keys: [],
     override_used: [],
     src_test_counts: Map([]),
+    src_test_files: Map([]),
+    manifest_parsed: Map([]),
   }
   let (override_mf, override_mf_path) = match enclosing_ws {
     Some(ws) => (ws.manifest, drv_join_path(ws.root_dir, "pion.toml"))
@@ -9725,6 +9834,7 @@ fn drv_load_workspace_core_ex_inner(
   let collect_t3 = fn(dir : String, mf : PackageManifest) -> Unit {
     drv_collect_transitive_local_pins(world, ctx, dir, mf, seen_pin_dirs, manifest_texts)
   }
+  let mut ws_members_cached : Option[Array[String]] = None
   match enclosing_ws {
     Some(ws) => {
       let ws_canon = drv_canon_dir_cached(world, ctx.canon_memo, ws.root_dir)
@@ -9732,32 +9842,35 @@ fn drv_load_workspace_core_ex_inner(
       seen_pin_dirs.set(ws_canon, true)
       add_tier1(ws_canon, ws.manifest)
       let ws_member_mfs : Array[(String, PackageManifest)] = []
-      match drv_expand_workspace_members(world, ws.root_dir, ws.manifest) {
+      match drv_expand_workspace_members(world, ws.root_dir, ws.manifest, manifest_texts=Some(manifest_texts)) {
         Ok(ws_members) => {
+          if root_mf.is_workspace { ws_members_cached = Some(ws_members) }
           let mut wmi = 0
           while wmi < ws_members.length() {
-            let mdir = drv_canon_dir_cached(world, ctx.canon_memo, ws_members[wmi])
+            let raw_mdir = ws_members[wmi]
+            let mdir = drv_canon_dir_cached(world, ctx.canon_memo, raw_mdir)
             ctx.ws_member_canon.set(mdir, true)
             seen_pin_dirs.set(mdir, true)
             let mmf_path = drv_join_path(mdir, "pion.toml")
-            if fs_exists(world, mmf_path) {
-              manifest_paths.push(mmf_path)
-              match drv_read_manifest_cached(world, manifest_texts, mmf_path) {
-                Some(mmf) => {
-                  add_tier1(mdir, mmf)
-                  ws_member_mfs.push((mdir, mmf))
-                }
-                None => {
-                  ctx.has_unreadable_member = true
-                  if ctx.unreadable_member_reason.length() == 0 {
-                    ctx.unreadable_member_reason = "unreadable or invalid " + mmf_path
-                  }
-                }
+            if raw_mdir != mdir && !manifest_texts.contains(mmf_path) {
+              let raw_mmf_path = drv_join_path(raw_mdir, "pion.toml")
+              if manifest_texts.get(raw_mmf_path) is Some(t) {
+                manifest_texts.set(mmf_path, t)
               }
-            } else {
-              ctx.has_unreadable_member = true
-              if ctx.unreadable_member_reason.length() == 0 {
-                ctx.unreadable_member_reason = "missing " + mmf_path
+            }
+            match drv_read_manifest_cached(world, manifest_texts, mmf_path, manifest_parsed=Some(ctx.manifest_parsed)) {
+              Some(mmf) => {
+                manifest_paths.push(mmf_path)
+                add_tier1(mdir, mmf)
+                ws_member_mfs.push((mdir, mmf))
+              }
+              None => {
+                let existed = manifest_texts.contains(mmf_path)
+                if existed { manifest_paths.push(mmf_path) }
+                ctx.has_unreadable_member = true
+                if ctx.unreadable_member_reason.length() == 0 {
+                  ctx.unreadable_member_reason = (if existed { "unreadable or invalid " } else { "missing " }) + mmf_path
+                }
               }
             }
             wmi = wmi + 1
@@ -9819,7 +9932,7 @@ fn drv_load_workspace_core_ex_inner(
         if !seen_pin_dirs.contains(er_canon) {
           seen_pin_dirs.set(er_canon, true)
           let er_mf_path = drv_join_path(er_canon, "pion.toml")
-          match drv_read_manifest_cached(world, manifest_texts, er_mf_path) {
+          match drv_read_manifest_cached(world, manifest_texts, er_mf_path, manifest_parsed=Some(ctx.manifest_parsed)) {
             Some(er_mf) => {
               add_tier1(er_canon, er_mf)
               drv_record_deps_into_tier(world, ctx, ctx.tier2_pins, er_canon, er_mf)
@@ -9941,9 +10054,20 @@ fn drv_load_workspace_core_ex_inner(
     }
   } else if root_mf.is_workspace {
     let ws_abs = drv_abs_path(world, root_dir)
-    let members = match drv_ws_select_members(world, ws_abs, root_mf, all_ws_members) {
-      Err(e) => return Err(e)
-      Ok(ms) => ms
+    let members = if all_ws_members {
+      match ws_members_cached {
+        Some(ms) => ms
+        None =>
+          match drv_expand_workspace_members(world, ws_abs, root_mf) {
+            Err(e) => return Err(e)
+            Ok(ms) => ms
+          }
+      }
+    } else {
+      match drv_ws_select_members(world, ws_abs, root_mf, all_ws_members) {
+        Err(e) => return Err(e)
+        Ok(ms) => ms
+      }
     }
     let mut mi = 0
     while mi < members.length() {
@@ -10185,6 +10309,7 @@ fn drv_load_workspace_core_ex_inner(
     native_deps_requiring_approval: native_deps_requiring_approval,
     warnings: ws_warnings,
     src_test_counts: ctx.src_test_counts,
+    src_test_files: ctx.src_test_files,
   })
 }
 
