@@ -3958,14 +3958,15 @@ static uint8_t *pion_cli_spawn_err_buf(const char *prog, int err, int32_t captur
 }
 
 /* The output of a child until it exits. A process it left behind may hold the
- * pipe open for good, and may keep writing: so the child is looked at every
- * 50 ms by the clock, and once it is gone only the `left` bytes that were in the
- * pipe then are read. All the child wrote is among them. */
+ * pipe open for good, and may keep writing: so the child is looked at with
+ * bounded exponential backoff (1..8 ms), and once it is gone only the `left`
+ * bytes that were in the pipe then are read. All the child wrote is among them. */
 typedef struct {
     int fd;
     pid_t pid;
     int64_t deadline_ms; /* 0 = none */
     int64_t check_ms;
+    int64_t step_ms;
     int64_t left; /* -1 while the child runs */
 } PionCliChildOut;
 
@@ -3989,10 +3990,13 @@ static ssize_t pion_cli_child_read(PionCliChildOut *o, uint8_t *dst, size_t n) {
                     continue;
                 }
                 if (late) return -1;
-                o->check_ms = now + 50;
+                int64_t step = o->step_ms < 8 ? o->step_ms : 8;
+                o->check_ms = now + step;
+                o->step_ms = step < 8 ? step * 2 : 8;
             }
             wait_ms = o->check_ms - now;
             if (o->deadline_ms > 0 && o->deadline_ms - now < wait_ms) wait_ms = o->deadline_ms - now;
+            if (wait_ms < 0) wait_ms = 0;
         }
         struct pollfd pf = {o->fd, POLLIN, 0};
         int pr = poll(&pf, 1, (int)wait_ms);
@@ -4317,7 +4321,7 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     } else {
         if (in_pfd[1] >= 0) close(in_pfd[1]);
         if (capture && has_timeout) (void)pion_cli_set_nonblock(pfd[0]);
-        PionCliChildOut out = {pfd[0], pid, deadline_ms, pion_cli_mono_ms() + 50, -1};
+        PionCliChildOut out = {pfd[0], pid, deadline_ms, pion_cli_mono_ms() + 1, 1, -1};
         if (capture == 4) {
             PionCliCap4 c4;
             memset(&c4, 0, sizeof(c4));

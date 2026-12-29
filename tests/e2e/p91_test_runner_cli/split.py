@@ -1,9 +1,11 @@
 """An idle worker takes the tests a slow batch has not started, while it runs."""
+import concurrent.futures
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 LIB = """extern "C" fn c_system(cmd : Ptr) -> Int = "system"
 
@@ -61,9 +63,9 @@ int block(void) {
 compiler = sys.argv[1]
 with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
     temp = Path(temp)
-    env = dict(os.environ, PION_CACHE_DIR=str(temp / "cas"), SPLIT_DIR=str(temp))
+    env = dict(os.environ, PION_CACHE_DIR=str(temp / "cas"), SPLIT_DIR=str(temp), PION_TEST_SPLIT_AFTER_MS="20")
 
-    def run(name, tests, *flags, c="", shell=()):
+    def run(name, tests, *flags, c="", shell=(), extra_env=None):
         link = '[link]\nc_sources = ["slow.c"]\n' if c else ""
         pkg = temp / name
         (pkg / "src").mkdir(parents=True, exist_ok=True)
@@ -71,7 +73,8 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
         (pkg / "src" / "lib.pion").write_text(LIB)
         (pkg / "slow.c").write_text(c)
         (pkg / "src" / "lib_test.pion").write_text("".join(tests))
-        r = subprocess.run([*shell, compiler, "test", *flags, str(pkg)], env=env, capture_output=True, text=True, timeout=60)
+        run_env = env if not extra_env else {**env, **extra_env}
+        r = subprocess.run([*shell, compiler, "test", *flags, str(pkg)], env=run_env, capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout
 
     for fifo in ("a", "b", "c", "d", "e", "f"):
@@ -113,10 +116,36 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
     # first one may run again only after a wrong end of file.
     for f, runs in (("shut", (1,)), ("reuse", (1, 2)), ("block", (1,))):
         seen = test("seen", f"echo ran >> $SPLIT_DIR/seen_{f}")
-        code, out = run(f, [seen, call(f), test("bad", "exit 3"), test("after", "true")], "--jobs", "4", c=HOOK_C)
+        code, out = run(
+            f,
+            [seen, call(f), test("bad", "exit 3"), test("after", "true")],
+            "--jobs",
+            "4",
+            c=HOOK_C,
+            extra_env={"PION_TEST_SPLIT_AFTER_MS": "60000"},
+        )
         assert code == 1 and "bad ... FAILED" in out and "3 passed; 1 failed" in out, (f, out)
         assert (temp / f"seen_{f}").read_text() in ["ran\n" * n for n in runs], f
     # Without standard input the pipe could take its number: the batch runs whole.
     code, out = run("nostdin", [test("one", "true"), test("other", "true")], "--jobs", "4", shell=("sh", "-c", 'exec "$@" <&-', "sh"))
     assert code == 0 and "2 passed; 0 failed" in out and "isolated" not in out, out
+    # Invalid PION_TEST_SPLIT_AFTER_MS values fall back cleanly to the 500 ms default.
+    def check_fallback(idx_bad):
+        idx, bad = idx_bad
+        fifo_name = f"fb_fifo_{idx}"
+        os.mkfifo(temp / fifo_name)
+        t0 = time.monotonic()
+        code, out = run(
+            f"fb_pkg_{idx}",
+            [wait(fifo_name), test("mid", "echo mid"), tell(fifo_name)],
+            "--jobs",
+            "4",
+            extra_env={"PION_TEST_SPLIT_AFTER_MS": bad},
+        )
+        dt = time.monotonic() - t0
+        assert code == 0 and "3 passed; 0 failed" in out, (bad, code, out)
+        assert dt >= 0.4, f"PION_TEST_SPLIT_AFTER_MS={bad!r} did not fall back to 500 ms (took {dt:.3f}s)"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(check_fallback, enumerate(("abc", "0", "-5", "60001"))))
 print("PASS: slow batches divided while they run")

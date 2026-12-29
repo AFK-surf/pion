@@ -1,12 +1,7 @@
-// Slow test batches share their waiting tests with idle run workers.
-//
-// A batch process of a parallel run starts a test only for a record it reads
-// from its claim pipe, one per test, written before it starts. A worker that
-// finds no unit left takes the records still in the pipe of a batch running
-// for `drv_split_after_ms`: those tests have not started and no longer will in
-// that process, so it runs them as a batch of its own, which may be split again.
-// Each process keeps at least one test, started or not, so no piece is empty.
-// The pieces are judged in test order as the one batch that was planned.
+// Slow test batches share waiting tests with idle workers via a claim pipe:
+// each process reads one record per test before starting it. An idle worker
+// steals unread records after `drv_split_after_ms` (keeping >= 1 per process)
+// and runs them as another splittable batch; pieces are judged in test order.
 
 ///|
 /// One running batch process: tests `start..<start + count` of unit `unit`.
@@ -211,6 +206,8 @@ fn drv_split_read(world : World, pieces : ImmArray[DrvSplitPiece], total : Int, 
 ///|
 /// What a worker without units does until every worker of the pool is one.
 fn drv_split_help(world : World, split : DrvTestSplit, as_json : Bool, timings : Bool, history : Option[DrvTestHistory]) -> Unit {
+  let raw_after = drv_parse_nonneg_int64(drv_env_str(world, "PION_TEST_SPLIT_AFTER_MS"), -1L)
+  let after_ms = if raw_after > 0L && raw_after <= 60000L { raw_after } else { drv_split_after_ms }
   let _ = split.state.with_lock(fn(s : DrvSplitState) { s.idle = s.idle + 1 })
   while true {
     let now = clock_now_ms(world)
@@ -219,9 +216,9 @@ fn drv_split_help(world : World, split : DrvTestSplit, as_json : Bool, timings :
       if s.idle >= split.workers {
         return (-1, 0, 0, -1L)
       }
-      let mut wait = drv_split_after_ms
+      let mut wait = after_ms
       for r in s.runs {
-        let due = r.since + drv_split_after_ms - now
+        let due = r.since + after_ms - now
         if due > 0L {
           wait = if due < wait { due } else { wait }
         } else {
