@@ -320,3 +320,69 @@ test "wasm_opt_rc_dec_slow_drop_s2_after_depth_guard" {
   wo_assert(guard_pos >= 0 && s2_pos > guard_pos, "drop_s2 dispatch must follow depth >= 64 guard")
   wo_assert(inner_pos > s2_pos, "drop_s2 must sit in the d < 64 branch beside inner and fall through to defer drain")
 }
+
+///|
+test "wasm_opt_raw_free_clz_compact" {
+  // Verify __pion_raw_free maps slab [32..512] and medium (>=528) buckets via unified
+  // i32.clz arithmetic, keeps safety guards intact, and stays strictly compact.
+  let ssa =
+  #|export function w $main(w %argc, l %argv) {
+  #|@start
+  #|  %p =l call $pion_alloc_uninit(w 16, w 1, l 0)
+  #|  call $pion_rc_dec(l %p)
+  #|  ret 0
+  #|}
+  let w = emit_wasm_from_ssa_opts(ssa, true)
+  let imp_n = wo_import_names(w).length()
+  let rf_idx = wo_func_index_by_name(w, "__pion_raw_free")
+  wo_assert(rf_idx >= imp_n, "expected internal __pion_raw_free")
+  let (rs, re) = wo_func_body_range(w, rf_idx - imp_n)
+  let rlen = re - rs
+  wo_assert(
+    rlen <= 720,
+    "__pion_raw_free grew beyond compact clz budget: " + rlen.to_string(),
+  )
+  // Uses i32.clz (0x67), select (0x1B), slab offset -40 (0x41 0x58), medium offset 24 (0x41 0x18).
+  wo_assert(
+    wo_find_bytes(w, rs, re, [0x67]) >= 0,
+    "__pion_raw_free must use i32.clz",
+  )
+  wo_assert(
+    wo_find_bytes(w, rs, re, [0x1B]) >= 0,
+    "__pion_raw_free must use select",
+  )
+  wo_assert(
+    wo_find_bytes(w, rs, re, [0x41, 0x58]) >= 0,
+    "__pion_raw_free missing slab offset -40",
+  )
+  wo_assert(
+    wo_find_bytes(w, rs, re, [0x41, 0x18]) >= 0,
+    "__pion_raw_free missing medium offset 24",
+  )
+  // Preserves PION_MAGIC (0x50494F4E) check and FREE_MAGIC (0x46524545) write.
+  let magic_pat : Array[Int] = [0x41]
+  wasm_push_s32(magic_pat, 0x50494F4E)
+  let free_pat : Array[Int] = [0x41]
+  wasm_push_s32(free_pat, 0x46524545)
+  wo_assert(
+    wo_find_bytes(w, rs, re, magic_pat) >= 0,
+    "__pion_raw_free must keep ALLOC_MAGIC guard",
+  )
+  wo_assert(
+    wo_find_bytes(w, rs, re, free_pat) >= 0,
+    "__pion_raw_free must keep FREE_MAGIC write",
+  )
+  // Preserves size guards (< 16, < 32, and < 528).
+  wo_assert(
+    wo_find_bytes(w, rs, re, [0x41, 0x10, 0x49]) >= 0,
+    "__pion_raw_free must keep < 16 guard",
+  )
+  wo_assert(
+    wo_find_bytes(w, rs, re, [0x41, 0x20, 0x49]) >= 0,
+    "__pion_raw_free must keep < 32 guard",
+  )
+  wo_assert(
+    wo_find_bytes(w, rs, re, [0x41, 0x90, 0x04, 0x49]) >= 0,
+    "__pion_raw_free must keep < 528 guard",
+  )
+}
