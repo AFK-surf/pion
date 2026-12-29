@@ -1224,10 +1224,21 @@ private def mkInv (H s0 τ : Lean.Expr) (t0 : Option Lean.Expr) (sn : List Strin
         b := b.getArg! 0
         if gone.contains b then return true
       return false
+    -- what goes on after a meeting of branches, on both sides
+    let next : Option (Lean.Expr × Lean.Expr) := if t0.isSome || !tgt.isAppOfArity ``Refines 8 then none else
+      match mbind? (tgt.getArg! 5), (tgt.getArg! 6).consumeMData with
+      | some (_, f), .letE _ _ J _ _ => some (f, J)
+      | some (_, f), m => (bind? m).map fun (_, g) => (f, g)
+      | _, _ => none
     for d in fs.reps do
       if used.contains d.fvarId then continue
       let a := d.type.getAppArgs  -- H F α β inst x y
       let y := a[6]!
+      -- an object that became a part of the value, and that nothing uses on its own any more
+      if let some (f, g) := next then
+        let x := a[5]!
+        if x.isFVar && ss.any (fun (e, _) => e != x && (e.find? (· == x)).isSome) && (f.find? (· == x)).isNone && (g.find? (· == y)).isNone then
+          if ← ss.anyM fun (e, _) => return (e.find? (· == x)).isSome && !(← isPlain (← inferType e)) then continue
       -- the parts of an object: it has them, and this may change them
       if ← isPart y then
         let c := if y.isProj then y.projExpr! else y.appArg!
@@ -1278,7 +1289,8 @@ private def mkInv (H s0 τ : Lean.Expr) (t0 : Option Lean.Expr) (sn : List Strin
         for j in [i + 1:ents.size] do
           if let some B := ents[j]!.1 then
             if apart fs A B then ps := ps.push (← mkAppM ``Locs.Disj #[Fs[i]!, Fs[j]!])
-        for G in sets.toList.eraseDups do
+        -- an object that is open has more cells than those of its parts
+        for G in (sets ++ sets.map base).toList.eraseDups do
           if apart fs A G then ps := ps.push (← mkAppM ``Locs.Disj #[Fs[i]!, G])
       for i in [0:ents.size] do
         match ents[i]!.1 with
@@ -1406,7 +1418,9 @@ private partial def tidy (g : MVarId) (work : List Name) : MetaM (List MVarId) :
           let α ← whnfR (t.getArg! 2)
           unless isArr α do return ← tidy g rest
           let m ← mkAppM (if α.isAppOf ``Pion.Array then ``rep_mem else if α.isAppOf ``Pion.FixedArray then ``rep_memF else if α.isAppOf ``Pion.Map then ``rep_memM else ``rep_memB)
-            #[.fvar d.fvarId]
+              #[.fvar d.fvarId]
+            <|> -- another `Rep` of such a type says it first too
+              mkAppM ``And.left #[← mkAppM ``Heap.rep.rel #[.fvar d.fvarId]]
           let mt ← inferType m
           for d in ← getLCtx do if d.type == mt then return ← tidy g rest
           let (_, g') ← g.note (← mkFreshUserName `hm) m mt
@@ -1711,17 +1725,22 @@ private def emptyReps (H s0 : Lean.Expr) (sn : List String) : TacticM Bool := do
         if a.back!.isAppOf ``List.nil && a[3]!.isFVar then cs := cs ++ [(nameStr (← a[3]!.fvarId!.getUserName), d)]
       let best := (cs.filter fun c => score n c.1 > 0) ++ (cs.filter fun c => sn.all fun m => score m c.1 == 0)
       for (_, d) in best do
+        let some (i, β) ← repOf? ty | continue
+        let s ← saveState
         try
-          let h ← mkAppOptM ``rep_nil #[none, some α, none, none, none, none, some (.fvar d.fvarId)]
-          let (f, g') ← g.note (← mkFreshUserName `x) h
-          let gs ← tidy (← g'.tryClear d.fvarId) [← g'.withContext f.getUserName]
-          replaceMainGoal gs
+          let h ← mkFreshExprMVar (mkAppN (mkConst ``Heap.rep) #[H, mkApp (mkConst ``Locs.one) d.type.getAppArgs[3]!, ty, β, i, e, d.type.getAppArgs[3]!]) .syntheticOpaque
+          setGoals [h.mvarId!]
+          evalTactic (← `(tactic| prep))
+          let h ← instantiateMVars h
+          let (f, g') ← g.note (← mkFreshUserName `x) h (← inferType h)
+          setGoals (← tidy (← g'.tryClear d.fvarId) [← g'.withContext f.getUserName])
           return true
-        catch _ => continue
+        catch _ => s.restore
     return false
 
-/-- Objects of the state `s0` that are open and changed: says of each what it is as a whole. -/
-private def closeReps (H s0 : Lean.Expr) : TacticM Bool := do
+/-- Objects of the state `s0` that are open and changed: says of each what it is as a whole. With `lost`, only of those
+of whose type nothing in the context is one. -/
+private def closeReps (H s0 : Lean.Expr) (lost : Bool := false) : TacticM Bool := do
   let g ← getMainGoal
   g.withContext do
     let fs ← facts H
@@ -1733,6 +1752,7 @@ private def closeReps (H s0 : Lean.Expr) : TacticM Bool := do
       let some (i, β) ← repOf? ty | continue
       unless (← whnfR β).isConstOf ``Addr do continue
       if ← fs.reps.anyM fun d => withReducible <| isDefEq (d.type.getArg! 5) e then continue
+      if lost && (← fs.reps.anyM fun d => withReducible <| isDefEq (d.type.getArg! 2) ty) then continue
       let some T := ty.getAppFn.constName? | continue
       for d in fs.cells do
         let a := d.type.getAppArgs
@@ -1787,6 +1807,10 @@ elab "pstep" : tactic => do
   g.withContext do
   let G ← getR g
   let m ← redProj (← headP G.m)
+  if let some (x, _) := bind? m then
+    if isPure x then
+      replaceMainGoal [← setR g G.all G.r m]
+      return ← viaT (← `(tactic| refine Refines.pureB ?_))
   if m.isApp && m.getAppFn.isFVar then
     -- as it is written it still says which value the model has here
     let r0 := G.r.consumeMData.headBeta
@@ -1806,7 +1830,6 @@ elab "pstep" : tactic => do
   replaceMainGoal [g]
   g.withContext do
   if let some (x, _) := bind? m then
-    if isPure x then return ← viaT (← `(tactic| refine Refines.pureB ?_))
     if let .const n _ := x then
       if (← getEnv).contains (n ++ `eq_pure) then return ← viaT (← `(tactic| refine Refines.constB $(mkIdent (n ++ `eq_pure)) ?_))
   if let .const n _ := m then
@@ -1875,6 +1898,7 @@ elab "pstep" : tactic => do
           let τ ← if γs.isEmpty then pure (mkConst ``Unit) else
             γs.toList.dropLast.foldrM (fun a b => mkAppM ``Prod #[a, b]) γs.back!
           if ← emptyReps G.H v (← patNames ((mbind? r).get!).2) then return
+          if ← closeReps G.H v (lost := true) then return
           let k := γs.size
           let jn := (List.range k).zip (lamNames J k) |>.map fun (i, n) => ("".pushn '2' i ++ (if i + 1 == k then "" else "1"), n)
           let q ← mkInv G.H v τ none (← patNames ((mbind? r).get!).2) jn

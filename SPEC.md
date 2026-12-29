@@ -1890,6 +1890,8 @@ Ordinary compilation never runs it.
     `Refines Γ H r m (Ok W S H)` is the triple whose result is related to the value that the model `r` returned: only cells of `W` were written, and the result is made of cells of `S` and new ones.
     `H.rep F x a` relates a value `x` of the model to the address `a` of what holds it in `H`, in the cells `F`.
     The representation of each type says which parts must lie in disjoint cells: the fields of an object and of a tuple that hold cells do, the elements of an array need not.
+    `PionLean.Refine.Nest`, which only the proofs that need it import, says that the elements of an array of arrays do too: a program that changes one in place (`xs[i][j] = v`) changes no other.
+    It holds for every module that imports such a proof, directly or not, and an array of arrays in one representation is not one in the other: a theorem that is to be used with both is stated for each.
     Arguments that the function changes, or whose cells its result may keep, are disjoint from the others where the theorem says so (`F.Disj G`), and arguments that are only read may share cells.
     A model cannot tell that two of its values are one object, so a call that breaks such a premise is outside of what the theorem says.
   - The tactic `prefine` proves such a statement by following the program and the model statement by statement: a loop is matched with the loop of the model, and a call with the theorem `<f>.ref` of the function called.
