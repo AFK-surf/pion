@@ -52,6 +52,8 @@ LEAN_CAS_KEY = re.compile(
     re.escape(LEAN_CAS) + r"([A-Za-z0-9]+-[A-Za-z0-9]+)-(" + HEX + r")-(" + HEX + r")")
 LEAN_CAS_KEEP = 2
 LEAN_CAS_GRACE = dt.timedelta(minutes=30)
+PION_SEED = "pion-seed-v1-"
+PION_SEED_KEY = re.compile(re.escape(PION_SEED) + r"([0-9a-f]{40})-([0-9a-f]{40})")
 ORPHAN_PART_MAX_AGE = dt.timedelta(hours=168)
 GENMC = "genmc-noble-x64-"
 GENMC_KEY = re.compile(re.escape(GENMC) + r"llvm[0-9]+-o[0-9]+-([0-9a-f]{40})")
@@ -112,6 +114,21 @@ def production_keys():
         require(re.search(
             r"uses: actions/cache/" + action + r"@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:(?:(?!\n      - ).)*?\n\s+key:\s*"
             + re.escape(prefix), formal, re.S) is not None, f"unknown {label} producer")
+    for label, text, var in (("ci.yml", ci, "seed_cache_prefix"),
+                             ("macos-lanes.yml", macos, "prefix")):
+        require(re.search(
+            r"\b" + re.escape(var + "=" + PION_SEED + "${SEED_BLOB}-") + r'"',
+            text) is not None,
+            f"unknown bootstrap seed producer in {label}")
+    require(re.findall(r'\bseed_cache_prefix=([^\s"]+)', ci) == [PION_SEED + "${SEED_BLOB}-"],
+            "unexpected bootstrap seed prefix assignment in ci.yml")
+    require(re.findall(r'\bprefix=(pion-seed-[^\s"]*)', macos) == [PION_SEED + "${SEED_BLOB}-"],
+            "unexpected bootstrap seed prefix assignment in macos-lanes.yml")
+    seed_saves = re.findall(
+        r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:(?:(?!\n      - ).)*?\n\s+key:\s*"
+        r"\$\{\{ (?:steps\.decide|needs\.changes)\.outputs\.seed_cache_prefix \}\}\$\{\{ github\.sha \}\}\r?$",
+        ci, re.S | re.M)
+    require(len(seed_saves) == 2, "unknown bootstrap seed save steps")
 
     def expand(match):
         # hashFiles folds raw SHA-256 digests in the producer's input order.
@@ -165,6 +182,10 @@ def pages(data, field):
     return result
 
 
+def uses_short_grace(lane):
+    return lane.startswith(("lean-pion-cas-", "lean-build-")) or lane == "pion-seed"
+
+
 def plan(rows, producers, cutoff, now=None):
     zig, fixed, site = producers
     required = set(fixed + zig)
@@ -214,17 +235,19 @@ def plan(rows, producers, cutoff, now=None):
             lane, generation, state = "lean-pion-cas-" + lcmatch[1], lcmatch[2] + "-" + lcmatch[3], "full"
         elif (gmatch := GENMC_KEY.fullmatch(key)):
             lane, generation, state = "genmc-noble-x64", gmatch[1], "full"
+        elif (psmatch := PION_SEED_KEY.fullmatch(key)):
+            lane, generation, state = "pion-seed", psmatch[1] + "-" + psmatch[2], "full"
         elif RETIRED.fullmatch(key):
             priority[ident] = 0
         else:
             keep[ident] = "outside allowlist"
             continue
-        # lean-pion-cas and lean-build churn rapidly on main and restore by exact key
-        # or prefix fallback; cap both to LEAN_CAS_KEEP newest entries per
-        # (lane, version) while keeping a short grace window so concurrent PR
+        # lean-pion-cas, lean-build, and pion-seed churn rapidly on main and restore
+        # by exact key or prefix fallback; cap them to LEAN_CAS_KEEP newest entries
+        # per (lane, version) while keeping a short grace window so concurrent PR
         # restores do not hit a cache deleted mid-run.
         # Retired keys (priority == 0) never enter the 72h recent hold.
-        if ident not in priority and lane.startswith(("lean-pion-cas-", "lean-build-")):
+        if ident not in priority and uses_short_grace(lane):
             if now is not None and max(created, accessed) >= now - LEAN_CAS_GRACE:
                 keep.setdefault(ident, "recent")
         elif priority.get(ident) != 0 and max(created, accessed) >= cutoff:
@@ -244,7 +267,7 @@ def plan(rows, producers, cutoff, now=None):
                 complete.setdefault(generation, ident)
                 if latest_full_created is None or created > latest_full_created:
                     latest_full_created = created
-        keep_n = LEAN_CAS_KEEP if lane.startswith(("lean-pion-cas-", "lean-build-")) else 2
+        keep_n = LEAN_CAS_KEEP if uses_short_grace(lane) else 2
         for ident in list(complete.values())[:keep_n]:
             keep.setdefault(ident, "recent complete generation")
         # A partial fill for an input that never completed can still be resumed,
