@@ -548,8 +548,12 @@ tsan_start "$OUT_DIR/test_rt_tsan" "1 " \
     "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback" \
     "1 --scope-reap" "1 --slab-subpage" "0 --slab-thp" "1 --slab-thp"
 tsan_finish 14
-grep -qF "[PASS] child checks: 45 of 45 " "$TSAN_LOGS/1" ||
-    { echo "FAIL: TSan test_rt did not report its 45 child checks" >&2; exit 1; }
+_want_children=45
+case "$HOST_OS:$HOST_ARCH" in
+    Darwin:arm64|Darwin:aarch64|Linux:x86_64|Linux:amd64) _want_children=49 ;;
+esac
+grep -qF "[PASS] child checks: ${_want_children} of ${_want_children} " "$TSAN_LOGS/1" ||
+    { echo "FAIL: TSan test_rt did not report its ${_want_children} child checks" >&2; exit 1; }
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)

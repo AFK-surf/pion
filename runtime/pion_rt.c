@@ -3752,11 +3752,14 @@ static PION_NOINLINE PION_HOT void pion_rc_mask_tls(
         if (!child) continue;
         PionHeader *hdr = pion_hdr(child);
         if (__builtin_expect(hdr->owner_tid == cur_tid, 1)) {
-            uint32_t next = hdr->local_rc + step;
+            uint32_t prev = hdr->local_rc;
+            uint32_t next = prev + step;
             hdr->local_rc = next;
             /* Single unsigned range check covers both next == 0 (drop) and next >= PION_RC_MAX (overflow). */
             if (__builtin_expect((uint32_t)(next - 1u) >= PION_RC_MAX - 1u, 0)) {
-                if (__builtin_expect(next != 0u, 0)) PION_FAIL(rc_overflow);
+                /* step is 1u or (uint32_t)-1, so only prev == 1u -> next == 0u may drop;
+                 * wrapping 0xFFFFFFFFu + 1u -> 0u aborts with rc overflow instead of freeing. */
+                if (__builtin_expect(prev != 1u, 0)) PION_FAIL(rc_overflow);
 #if PION_USE_SLAB
                 uint16_t cf = hdr->flags;
 #if defined(__linux__) && defined(__x86_64__)
@@ -3780,19 +3783,28 @@ static PION_NOINLINE PION_HOT void pion_rc_mask_tls(
                     }
                     continue;
                 }
-#else
-                if (__builtin_expect(!mt && !hdr->drop_fn && (cf & PION_FLAG_SLAB) != 0, 1)) {
-                    uint32_t ccls = (uint32_t)((cf >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
-                    pion_slab_set_next(hdr, g_main_slab.local_free[ccls]);
-                    g_main_slab.local_free[ccls] = hdr;
-                    g_main_tls.map_hint.map = NULL;
-                    continue;
-                }
-#endif
-#endif
                 if (!mt || atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
                     pion_destroy_tls(hdr, child, tls);
                 }
+#else
+                if (mt) {
+                    if (atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) != 0u) continue;
+                } else if (!hdr->drop_fn) {
+                    if ((cf & PION_FLAG_SLAB) != 0) {
+                        uint32_t ccls = (uint32_t)((cf >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
+                        pion_slab_set_next(hdr, g_main_slab.local_free[ccls]);
+                        g_main_slab.local_free[ccls] = hdr;
+                        g_main_tls.map_hint.map = NULL;
+                        continue;
+                    }
+                }
+                pion_destroy_tls(hdr, child, tls);
+#endif
+#else
+                if (!mt || atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
+                    pion_destroy_tls(hdr, child, tls);
+                }
+#endif
             }
         } else if (PION_HDR_IMMORTAL(hdr)) {
             continue;
