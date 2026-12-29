@@ -5194,13 +5194,87 @@ fn drv_cstub_canon_path(world : World, p : String) -> String {
 }
 
 ///|
+/// Explicit read-only scope cache for `drv_canon_out_path` (`realpath`).
+/// Inactive by default (`depth == 0`) so standalone calls, `--server` idle
+/// gaps, and tests never share cached paths; only `Ok` results are cached.
+struct DrvCanonCache {
+  mut depth : Int
+  mut gen : Int
+  map : Map[String, String]
+}
+
+///|
+let DRV_CANON_CACHE : Mutex[DrvCanonCache] = Mutex::new(
+  DrvCanonCache::{ depth: 0, gen: 0, map: Map::new() },
+)
+
+///|
+fn drv_canon_cache_begin() -> Unit {
+  DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> Unit {
+    c.depth = c.depth + 1
+  })
+}
+
+///|
+fn drv_canon_cache_remove(p : String) -> Unit {
+  DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> Unit {
+    c.gen = c.gen + 1
+    c.map.remove(p)
+  })
+}
+
+///|
+fn drv_canon_cache_clear() -> Unit {
+  DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> Unit {
+    c.gen = c.gen + 1
+    if c.map.length() > 0 {
+      c.map.clear()
+    }
+  })
+}
+
+///|
+fn drv_canon_cache_end() -> Unit {
+  DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> Unit {
+    if c.depth > 0 {
+      c.depth = c.depth - 1
+      if c.depth == 0 {
+        c.gen = c.gen + 1
+        if c.map.length() > 0 {
+          c.map.clear()
+        }
+      }
+    }
+  })
+}
+
+///|
 fn drv_canon_out_path(_world : World, p : String) -> Result[String, String] {
+  let (active, gen, cached) = DRV_CANON_CACHE.with_lock(
+    fn(c : DrvCanonCache) -> (Bool, Int, Option[String]) {
+      if c.depth <= 0 {
+        (false, 0, None)
+      } else {
+        (true, c.gen, c.map.get(p))
+      }
+    },
+  )
+  if cached is Some(hit) {
+    return Ok(hit)
+  }
   let ptr = unsafe { c_fs_canon_path(drv_cpath(p)) }
   if ptr_is_null(ptr) {
     Err("error: cannot resolve path: " + p)
   } else {
     let res = unsafe { cstr_to_str(ptr) }
     unsafe { ptr_free(ptr) }
+    if active {
+      DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> Unit {
+        if c.depth > 0 && c.gen == gen {
+          c.map.set(p, res)
+        }
+      })
+    }
     Ok(res)
   }
 }

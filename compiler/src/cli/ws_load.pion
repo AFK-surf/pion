@@ -3064,12 +3064,15 @@ fn drv_git_has_commit(world : World, repo : String, rev : String) -> Bool {
 fn drv_git_repo_lock(world : World, parent_dir : String, repo : String) -> Int64 {
   // Bound to a local so the C string outlives c_fs_lock.
   let lock_path = repo + ".flock"
-  let lk = unsafe { c_fs_lock(drv_cpath(lock_path)) }
-  if lk >= 0L {
-    return lk
+  let mut lk = unsafe { c_fs_lock(drv_cpath(lock_path)) }
+  if lk < 0L {
+    let _ = fs_mkdir_p(world, parent_dir)
+    lk = unsafe { c_fs_lock(drv_cpath(lock_path)) }
   }
-  let _ = fs_mkdir_p(world, parent_dir)
-  unsafe { c_fs_lock(drv_cpath(lock_path)) }
+  if lk >= 0L {
+    drv_canon_cache_clear()
+  }
+  lk
 }
 
 ///|
@@ -3080,12 +3083,15 @@ fn drv_git_repo_lock(world : World, parent_dir : String, repo : String) -> Int64
 /// and `sparse` locks), so two URLs sharing one commit SHA can never deadlock.
 fn drv_git_co_lock(world : World, parent_dir : String, co : String) -> Int64 {
   let lock_path = co + ".flock"
-  let lk = unsafe { c_fs_lock(drv_cpath(lock_path)) }
-  if lk >= 0L {
-    return lk
+  let mut lk = unsafe { c_fs_lock(drv_cpath(lock_path)) }
+  if lk < 0L {
+    let _ = fs_mkdir_p(world, parent_dir)
+    lk = unsafe { c_fs_lock(drv_cpath(lock_path)) }
   }
-  let _ = fs_mkdir_p(world, parent_dir)
-  unsafe { c_fs_lock(drv_cpath(lock_path)) }
+  if lk >= 0L {
+    drv_canon_cache_clear()
+  }
+  lk
 }
 
 ///|
@@ -3455,6 +3461,7 @@ fn drv_git_sweep_trash(world : World, trash_root : String) -> DrvCasSweepStats {
           let reap_path = trash_root + "/.reaping." + pid_s + "." + now_ms.to_string() + "." + unsafe { c_cli_next_seq() }.to_string()
           if drv_lstat_kind(reap_path) == 0 {
             if fs_rename(world, entry_path, reap_path) {
+              drv_canon_cache_clear()
               to_delete.push(reap_path)
             }
             break
@@ -3760,6 +3767,7 @@ fn drv_git_prune_checkouts(
         let st = drv_dir_stats(world, o.path)
         let dst = stage.dir + "/tmp_" + ti.to_string() + "_" + o.rev
         if fs_rename(world, o.path, dst) {
+          drv_canon_cache_clear()
           moved_trash.push(dst)
           orph_files = orph_files + st.files
           orph_bytes = orph_bytes + st.bytes
@@ -3827,6 +3835,7 @@ fn drv_git_prune_checkouts(
     if drv_lstat_kind(c.co) == 2 {
       let dst = stage.dir + "/" + c.kind + "_" + c.rev
       if fs_rename(world, c.co, dst) {
+        drv_canon_cache_clear()
         let _ = fs_remove_if_exists(world, c.co + ".ro")
         let _ = fs_remove_if_exists(world, c.co + ".used")
         let _ = fs_remove_if_exists(world, c.co + ".why")
@@ -5220,8 +5229,10 @@ fn drv_git_commit_target_repo(
     if !fs_is_dir(world, repo) {
       return Err("failed to move git repo into " + repo)
     }
+    drv_canon_cache_clear()
     return Ok(false)
   }
+  drv_canon_cache_clear()
   Ok(true)
 }
 
@@ -5409,6 +5420,7 @@ fn drv_git_fetch_locked_revs(
   collect_from(ctx.old_lock)
   collect_from(ctx.new_lock)
   ctx.git_memo.clear()
+  drv_canon_cache_clear()
   let (target, is_tmp) = match drv_git_prepare_target_repo(world, ctx, repo, url) {
     Err(e) => return Err(drv_git_dep_error(world, ctx, dep, want_rev, "prepare", -1L, e))
     Ok(p) => p
@@ -5505,6 +5517,7 @@ fn drv_git_fetch_unlocked_dep(
     return Err(drv_git_dep_error(world, ctx, dep, "", "prepare", -1L, "refusing git revision starting with `-`"))
   }
   ctx.git_memo.clear()
+  drv_canon_cache_clear()
   let (target, is_tmp) = match drv_git_prepare_target_repo(world, ctx, repo, url) {
     Err(e) => return Err(drv_git_dep_error(world, ctx, dep, "", "prepare", -1L, e))
     Ok(p) => p
@@ -5795,6 +5808,7 @@ fn drv_git_co_has_manifest(
     Err(e) => return Err(e)
     Ok(true) => {
       memo.remove(raw)
+      drv_canon_cache_remove(raw)
       return Ok(false)
     }
     Ok(false) => ()
@@ -5803,6 +5817,7 @@ fn drv_git_co_has_manifest(
   let k = drv_lstat_kind(mf)
   if k == 0 {
     memo.remove(raw)
+    drv_canon_cache_remove(raw)
     return Ok(false)
   }
   if k == 3 {
@@ -5920,6 +5935,7 @@ fn drv_git_merge_dir_into(
     if !fs_rename(world, s, d) {
       return Err("failed to move " + s + " into " + d)
     }
+    drv_canon_cache_clear()
   }
   Ok(())
 }
@@ -5953,6 +5969,8 @@ fn drv_git_merge_sources(
         pending.push((s, d))
       } else if !fs_rename(world, s, d) {
         return Err("failed to move " + s + " into " + d)
+      } else {
+        drv_canon_cache_clear()
       }
     } else if !((dk == 1 && sk == 1) || (dk == 3 && sk == 3)) {
       return Err("git checkout merge type conflict at " + d)
@@ -6122,6 +6140,9 @@ fn drv_git_checkout_full_locked(
     drv_rm_rf(world, tmp)
     return Err("failed to move git checkout into " + co)
   }
+  if k == 0 {
+    drv_canon_cache_clear()
+  }
   ctx.co_seal_memo.set(co, "1\n")
   Ok(co)
 }
@@ -6241,6 +6262,7 @@ fn drv_git_checkout_sparse_into(
                     drv_rm_rf(world, tmp)
                     Err("failed to move git sparse checkout into " + co_sp)
                   } else {
+                    drv_canon_cache_clear()
                     ctx.co_seal_memo.set(co_sp, new_seal)
                     Ok(co_sp)
                   }
@@ -9502,6 +9524,46 @@ fn drv_load_workspace_core_ex(
   enforce_native~ : Bool = true,
   lazy_sources~ : Bool = false,
 ) -> Result[DrvWsLoad, String] {
+  drv_canon_cache_begin()
+  let res = drv_load_workspace_core_ex_inner(
+    world,
+    root_dir,
+    explicit_roots,
+    unlock_all,
+    unlock_name,
+    unlock_dep,
+    web_rt_dst,
+    locked,
+    offline,
+    active_target_in,
+    no_write_lock,
+    dev_mode,
+    all_ws_members=all_ws_members,
+    enforce_native=enforce_native,
+    lazy_sources=lazy_sources,
+  )
+  drv_canon_cache_end()
+  res
+}
+
+///|
+fn drv_load_workspace_core_ex_inner(
+  world : World,
+  root_dir : String,
+  explicit_roots : Array[String],
+  unlock_all : Bool,
+  unlock_name : String,
+  unlock_dep : Option[ManifestDep],
+  web_rt_dst : String,
+  locked : Bool,
+  offline : Bool,
+  active_target_in : String,
+  no_write_lock : Bool,
+  dev_mode : Int,
+  all_ws_members~ : Bool = true,
+  enforce_native~ : Bool = true,
+  lazy_sources~ : Bool = false,
+) -> Result[DrvWsLoad, String] {
   let root_mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
   if !fs_exists(world, root_mf_path) {
     return Err("missing pion.toml in " + drv_normalize_path(root_dir))
@@ -10102,6 +10164,7 @@ fn drv_load_workspace_core_ex(
       if !drv_write_text_atomic(world, lock_path, new_text) {
         return Err("failed to write " + lock_path)
       }
+      drv_canon_cache_clear()
       if retained_stale_refs > 0 {
         io_eprintln(
           world,
