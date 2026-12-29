@@ -432,3 +432,104 @@ test "C that gets a closure may keep it: a package with no state of its own says
   let (_, json, ds) = check_one(lib + "\nfn t() -> Unit { keep(fn() { 1 }, 2) }")
   assert_true(ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH", json)
 }
+
+///|
+test "C callback named functions in Mutex::new: same package, cross-package, and stub" {
+  let lib =
+    #|#![allow_unsafe]
+    #|pub extern "C" fn copen(cb : () -> Int) -> Ptr
+    #|pub extern "C" fn copen_p(p : Ptr, cb : () -> Int) -> Ptr
+    #|pub struct Handle { pub p : Ptr }
+    #|pub struct Maker { pub x : Int }
+    #|let MG : Array[Int] = []
+    #|#thread_local let TLS : Array[Int] = []
+    #|pub fn one() -> Int { 1 }
+    #|pub fn Maker::one() -> Int { 1 }
+    #|pub let STATIC_ONE : () -> Int = fn() { 1 }
+    #|pub fn bad_mg() -> Int { MG.push(1); MG.length() }
+    #|pub fn Maker::bad_mg() -> Int { MG.push(1); MG.length() }
+    #|pub let STATIC_BAD_MG : () -> Int = fn() { MG.push(1); MG.length() }
+    #|pub fn bad_tls() -> Int { TLS.push(1); TLS.length() }
+    #|pub fn Maker::bad_tls() -> Int { TLS.push(1); TLS.length() }
+    #|pub let STATIC_BAD_TLS : () -> Int = fn() { TLS.push(1); TLS.length() }
+  let has_err = fn(ds : Array[Diagnostic], want : String) -> Bool {
+    for d in ds {
+      if d.code == "E_NOT_SEND" && (d.message.contains(want) || (want == "mutable top-level" && d.message.contains("mutable non-`Send` top-level"))) {
+        return true
+      }
+    }
+    false
+  }
+  let rows : Array[(String, String)] = [
+    // Positive: named top-level, closure, static method, static closure let, immutable local binding, with/without unsafe.
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($one) }) } }", ""),
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen(fn() { 1 }) }) } }", ""),
+    ("fn t() -> Mutex[$Handle] { Mutex::new($Handle::{ p: $copen($one) }) }", ""),
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($Maker::one) }) } }", ""),
+    ("fn t() -> Mutex[$Handle] { Mutex::new($Handle::{ p: $copen($Maker::one) }) }", ""),
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($STATIC_ONE) }) } }", ""),
+    ("fn t() -> Mutex[$Handle] { let f = $one; unsafe { Mutex::new($Handle::{ p: $copen(f) }) } }", ""),
+    ("fn t() -> Mutex[$Handle] { let f = $one; Mutex::new($Handle::{ p: $copen(f) }) }", ""),
+    ("fn t() -> Mutex[$Handle] { let f = $one; let g = f; unsafe { Mutex::new($Handle::{ p: $copen(g) }) } }", ""),
+    ("fn t() -> Mutex[$Handle] { let f = $Maker::one; unsafe { Mutex::new($Handle::{ p: $copen(f) }) } }", ""),
+    ("fn t() -> Mutex[$Handle] { let f = $STATIC_ONE; unsafe { Mutex::new($Handle::{ p: $copen(f) }) } }", ""),
+    ("fn t() -> (Mutex[$Handle], Mutex[$Handle]) { let f = $one; (unsafe { Mutex::new($Handle::{ p: $copen(f) }) }, unsafe { Mutex::new($Handle::{ p: $copen(f) }) }) }", ""),
+    // Negative: mutable global or #thread_local accessed by the callback function.
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($bad_mg) }) } }", "mutable top-level"),
+    ("fn t() -> Mutex[$Handle] { let f = $bad_mg; unsafe { Mutex::new($Handle::{ p: $copen(f) }) } }", "mutable top-level"),
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($Maker::bad_mg) }) } }", "mutable top-level"),
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($STATIC_BAD_MG) }) } }", "mutable top-level"),
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($bad_tls) }) } }", "#thread_local"),
+    ("fn t() -> Mutex[$Handle] { let f = $bad_tls; unsafe { Mutex::new($Handle::{ p: $copen(f) }) } }", "#thread_local"),
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($Maker::bad_tls) }) } }", "#thread_local"),
+    ("fn t() -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen($STATIC_BAD_TLS) }) } }", "#thread_local"),
+    // Negative: capturing non-Send local, function parameter, mutable local, shadowed name, non-Send extra arg.
+    ("fn t() -> Mutex[$Handle] { let a = [1]; unsafe { Mutex::new($Handle::{ p: $copen(fn() { a.length() }) }) } }", "C may have kept it"),
+    ("fn t() -> Mutex[$Handle] { let a = [1]; let f = fn() { a.length() }; unsafe { Mutex::new($Handle::{ p: $copen(f) }) } }", "C may have kept it"),
+    ("fn t(cb : () -> Int) -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen(cb) }) } }", "C may have kept it"),
+    ("fn t(cb : () -> Int) -> Mutex[$Handle] { let f = cb; unsafe { Mutex::new($Handle::{ p: $copen(f) }) } }", "C may have kept it"),
+    ("fn t() -> Mutex[$Handle] { let mut f = $one; let a = [1]; f = fn() { a.length() }; unsafe { Mutex::new($Handle::{ p: $copen(f) }) } }", "C may have kept it"),
+    ("fn t() -> Mutex[$Handle] { let a = [1]; let one = fn() { a.length() }; unsafe { Mutex::new($Handle::{ p: $copen(one) }) } }", "C may have kept it"),
+    ("fn t(h : $Handle) -> Mutex[$Handle] { unsafe { Mutex::new($Handle::{ p: $copen_p(h.p, $one) }) } }", "C may have kept it"),
+  ]
+  let one = cu_check("dep", [("dep.pion", lib)], [])
+  assert_true(one.diagnostics.length() == 0, check_result_to_json(one.diagnostics))
+  let stub_dep = cu_stub(one, [])
+  let src_dep = cu_import(one)
+  for mode in [("same", "", lib + "\n", []), ("src", "dep::", "#![allow_unsafe]\nimport \"dep\"\n", [src_dep]), ("stub", "dep::", "#![allow_unsafe]\nimport \"dep\"\n", [stub_dep])] {
+    let (label, q, head, deps) = mode
+    for row in rows {
+      let (tmpl, want) = row
+      let src = head + tmpl.replace("$", q)
+      let cr = cu_check("app", [("app.pion", src)], deps)
+      let ds = cr.diagnostics
+      let json = label + ": " + tmpl + "\n" + check_result_to_json(ds)
+      if want == "" {
+        assert_true(ds.length() == 0, json)
+      } else {
+        assert_true(has_err(ds, want), json)
+      }
+    }
+  }
+  // Local extern `copen` calling cross-package `dep::one` / `dep::bad_mg` / `dep::bad_tls` (source and stub).
+  for pair in [("src", src_dep), ("stub", stub_dep)] {
+    let (label, dep) = pair
+    for row in [
+      ("dep::one", ""),
+      ("dep::Maker::one", ""),
+      ("dep::STATIC_ONE", ""),
+      ("dep::bad_mg", "mutable top-level"),
+      ("dep::bad_tls", "#thread_local"),
+    ] {
+      let (cb, want) = row
+      let src = "#![allow_unsafe]\nimport \"dep\"\nextern \"C\" fn lcopen(cb : () -> Int) -> Ptr\nfn t() -> Mutex[dep::Handle] { unsafe { Mutex::new(dep::Handle::{ p: lcopen(" + cb + ") }) } }"
+      let ds = cu_check("app", [("app.pion", src)], [dep]).diagnostics
+      let json = "lcopen/" + label + "/" + cb + "\n" + check_result_to_json(ds)
+      if want == "" {
+        assert_true(ds.length() == 0, json)
+      } else {
+        assert_true(has_err(ds, want), json)
+      }
+    }
+  }
+}
