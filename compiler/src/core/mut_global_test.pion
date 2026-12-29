@@ -2017,3 +2017,97 @@ test "implicit calls: unresolved container eq methods and partial == record IcEq
     assert_true(ok, "positive case rejected: " + body_pos + "\n" + json)
   }
 }
+
+///|
+test "mg_holders and holding isolate cur_send_tparams across declarations" {
+  let e_count = fn(ds : Array[Diagnostic]) -> Array[Int] {
+    let out : Array[Int] = []
+    for d in ds {
+      if d.code == "E_NOT_SEND" { out.push(d.line) }
+    }
+    out
+  }
+  let head =
+    #|#thread_local let NU : Array[Int] = []
+    #|fn foo[A](_f : (Bytes) -> A) -> Unit { NU.push(1) }
+    #|fn bar[A](_f : (Bytes) -> A, _n : Int) -> Unit { NU.push(2) }
+    #|
+  let good = "fn good[T : Send]() -> Unit { let m : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { foo(f) }]); ignore(m) }\n"
+  let bad = "fn bad[T]() -> Unit { let m : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { bar(f, 1) }]); ignore(m) }\n"
+  // Forward order: good[T : Send] (line 4) then bad[T] (line 5).
+  let (ok_fwd, j_fwd, d_fwd) = check_one(head + good + bad + "fn main() -> Unit { () }\n")
+  let lines_fwd = e_count(d_fwd)
+  assert_true(!ok_fwd && lines_fwd.length() == 1 && lines_fwd[0] == 5, "forward good->bad must report E_NOT_SEND only on line 5: " + j_fwd)
+
+  // Reverse order: bad[T] (line 4) then good[T : Send] (line 5).
+  let (ok_rev, j_rev, d_rev) = check_one(head + bad + good + "fn main() -> Unit { () }\n")
+  let lines_rev = e_count(d_rev)
+  assert_true(!ok_rev && lines_rev.length() == 1 && lines_rev[0] == 4, "reverse bad->good must report E_NOT_SEND only on line 4: " + j_rev)
+
+  // Same arity (both call foo) exercises own.taint.holding's held cache key isolation.
+  let bad_same = "fn bad[T]() -> Unit { let m : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { foo(f) }]); ignore(m) }\n"
+  let (ok_sf, j_sf, d_sf) = check_one(head + good + bad_same + "fn main() -> Unit { () }\n")
+  let lines_sf = e_count(d_sf)
+  assert_true(!ok_sf && lines_sf.length() == 1 && lines_sf[0] == 5, "same-arity forward must report only line 5: " + j_sf)
+  let (ok_sr, j_sr, d_sr) = check_one(head + bad_same + good + "fn main() -> Unit { () }\n")
+  let lines_sr = e_count(d_sr)
+  assert_true(!ok_sr && lines_sr.length() == 1 && lines_sr[0] == 4, "same-arity reverse must report only line 4: " + j_sr)
+
+  // Multi type parameters: [T : Send, U] vs [T, U : Send] and [T : Send, U : Send] vs [U : Send, T : Send].
+  let multi_a = "fn ma[T : Send, U]() -> Unit { let m : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { foo(f) }]); ignore(m) }\n"
+  let multi_b = "fn mb[T, U : Send]() -> Unit { let m : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { bar(f, 1) }]); ignore(m) }\n"
+  let multi_c = "fn mc[T : Send, U : Send]() -> Unit { let m : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { foo(f) }]); ignore(m) }\n"
+  let multi_d = "fn md[U : Send, T : Send]() -> Unit { let m : Mutex[Array[((Bytes) -> U) -> Unit]] = Mutex::new([fn(f) { bar(f, 1) }]); ignore(m) }\n"
+  let (ok_m1, j_m1, d_m1) = check_one(head + multi_a + multi_b + multi_c + multi_d + "fn main() -> Unit { () }\n")
+  let lines_m1 = e_count(d_m1)
+  assert_true(!ok_m1 && lines_m1.length() == 1 && lines_m1[0] == 5, "multi forward must report only line 5: " + j_m1)
+  let (ok_m2, j_m2, d_m2) = check_one(head + multi_b + multi_a + multi_d + multi_c + "fn main() -> Unit { () }\n")
+  let lines_m2 = e_count(d_m2)
+  assert_true(!ok_m2 && lines_m2.length() == 1 && lines_m2[0] == 4, "multi reverse must report only line 4: " + j_m2)
+
+  // Concrete types checked under non-empty cur_send_tparams must share canonical hold_cache IDs, not active_st IDs.
+  let mix_src =
+    #|#thread_local let NUSB : Array[StringBuilder] = []
+    #|fn touch_bytes(_b : Bytes) -> Unit { NUSB.push(StringBuilder::new()) }
+    #|fn touch_sb(_s : StringBuilder) -> Unit { NUSB.push(StringBuilder::new()) }
+    #|fn under_send[T : Send]() -> Unit {
+    #|  let m1 : Mutex[Array[(StringBuilder) -> Unit]] = Mutex::new([fn(s) { touch_sb(s) }])
+    #|  let m2 : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { let _ = f; () }])
+    #|  ignore((m1, m2))
+    #|}
+    #|fn plain() -> Unit {
+    #|  let m1 : Mutex[Array[(Bytes) -> Unit]] = Mutex::new([fn(b) { touch_bytes(b) }])
+    #|  let m2 : Mutex[Array[(StringBuilder) -> Unit]] = Mutex::new([fn(s) { touch_sb(s) }])
+    #|  ignore((m1, m2))
+    #|}
+    #|fn main() -> Unit { () }
+    #|
+  let (ok_mix, j_mix, d_mix) = check_one(mix_src)
+  let lines_mix = e_count(d_mix)
+  assert_true(!ok_mix && lines_mix.length() == 2 && lines_mix[0] == 5 && lines_mix[1] == 11, "concrete under Send must match plain without intern ID collision: " + j_mix)
+
+  // Cross-package .pionstub case (forward and reverse).
+  let lib_src =
+    #|#thread_local let NU : Array[Int] = []
+    #|pub fn foo[A](_f : (Bytes) -> A) -> Unit { NU.push(1) }
+    #|pub fn bar[A](_f : (Bytes) -> A, _n : Int) -> Unit { NU.push(2) }
+    #|pub fn pad1() -> Unit { () }
+    #|pub fn pad2() -> Unit { () }
+    #|pub fn pad3() -> Unit { () }
+    #|pub fn pad4() -> Unit { () }
+    #|
+  let lib_cp = cu_check("lib", [("lib.pion", lib_src)], [])
+  assert_true(lib_cp.diagnostics.length() == 0, "lib check must pass")
+  let lib_stub = cu_stub(lib_cp, [])
+  let app_good = "fn good[T : Send]() -> Unit { let m : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { lib::foo(f) }]); ignore(m) }\n"
+  let app_bad = "fn bad[T]() -> Unit { let m : Mutex[Array[((Bytes) -> T) -> Unit]] = Mutex::new([fn(f) { lib::bar(f, 1) }]); ignore(m) }\n"
+  let app_cold = cu_check("app", [("app.pion", "import \"lib\"\n" + app_good + app_bad + "fn main() -> Unit { () }\n")], [cu_import(lib_cp)])
+  let app_cl = e_count(app_cold.diagnostics)
+  assert_true(app_cl.length() == 1 && app_cl[0] == 3, "cold forward must report E_NOT_SEND only on line 3: " + check_result_to_json(app_cold.diagnostics))
+  let app_fwd = cu_check("app", [("app.pion", "import \"lib\"\n" + app_good + app_bad + "fn main() -> Unit { () }\n")], [lib_stub])
+  let app_fl = e_count(app_fwd.diagnostics)
+  assert_true(app_fl.length() == 1 && app_fl[0] == 3, "stub forward must report E_NOT_SEND only on line 3: " + check_result_to_json(app_fwd.diagnostics))
+  let app_rev = cu_check("app", [("app.pion", "import \"lib\"\n" + app_bad + app_good + "fn main() -> Unit { () }\n")], [lib_stub])
+  let app_rl = e_count(app_rev.diagnostics)
+  assert_true(app_rl.length() == 1 && app_rl[0] == 2, "stub reverse must report E_NOT_SEND only on line 2: " + check_result_to_json(app_rev.diagnostics))
+}
