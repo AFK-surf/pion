@@ -10,18 +10,26 @@ struct ParseEditRange {
   end : Int
   first : Int
   parenthesize : Bool
-  // A JSX child: a statement there needs its own `{ ... }`.
+  // A JSX child, or a statement that is an arm: what comes with it needs `{ ... }` around both.
   mut braces : Bool
   // What a pipe goes into, or the whole of it: nothing written behind it is about the whole.
   mut piped : Bool
+  // An operator with its operands, and the parentheses around that.
+  mut parens : Bool
+  // Where the name begins of the `let` without a type that a name or a path is the value of, else -1.
+  mut let_at : Int
   // A name `a` that is short for `a=a` (`a~`) or `a: a`: what stands between the two. Otherwise `""`.
   mut short : String
+  // Where the `,` is that stands before the last bracket, else -1.
+  comma : Int
 }
 
 ///|
 struct ParseEditRanges {
   wanted : Map[Int64, Span]
   ranges : Map[Int64, ParseEditRange]
+  // The keys of `ranges`, in the order in which these were noted.
+  noted : Array[Int64]
   bin_starts : Array[Int]
 }
 
@@ -2780,7 +2788,7 @@ fn p_parse_fn_decl(
     TyMissing(p_peek_span(p))
   }
   let (params, ret_ty) = if is_async { p_async_sig(raw_params, raw_ret, lparen_span) } else { (raw_params, raw_ret) }
-  let body = p_parse_fn_body(p)
+  let body = p_parse_fn_body(p, start_span)
   DFn(FnDecl::{
     is_unsafe: is_unsafe,
     is_pub: is_pub,
@@ -3241,7 +3249,7 @@ fn p_parse_impl_decl(
           TyMissing(p_peek_span(p))
         }
         let (mparams, mret) = if is_async { p_async_sig(raw_params, raw_ret, mlp_span) } else { (raw_params, raw_ret) }
-        let mbody = p_parse_fn_body(p)
+        let mbody = p_parse_fn_body(p, mspan)
         methods.push(FnDecl::{
           is_unsafe: is_unsafe,
           is_pub: true,
@@ -3373,7 +3381,11 @@ fn p_parse_stmts_to_rbrace(p : Parser, stmts : Array[Stmt]) -> Unit {
         p_skip(p)
         break
       }
-      _ => stmts.push(p_parse_stmt(p))
+      _ => {
+        let from = p.pos
+        stmts.push(p_parse_stmt(p))
+        if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, from, stmt_edit_at(stmts[stmts.length() - 1])) }
+      }
     }
   }
   p.inner = inner
@@ -3450,7 +3462,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         return SLet(name, is_mut, vty, EUnit(tok_span), tok_span)
       }
       let init = p_parse_expr(p)
-      if p.edit_ranges is Some(trace) && vty is TyMissing(_) { p_record_name_range(p, trace, start, init) }
+      if p.edit_ranges is Some(trace) && vty is TyMissing(_) { p_record_let(p, trace, start, init) }
       SLet(name, is_mut, vty, init, tok_span)
     }
     TKwGuard => {
@@ -3946,6 +3958,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
       lhs = p_parse_unary_expr(p)
       need_operand = false
     }
+    if p.edit_ranges is Some(trace) { p_record_whole_range(p, trace, start, lhs) }
     let kind = p_peek_kind(p)
     // Handle `expr as Type` at high precedence and `expr is Pattern` at comparison precedence
     let mut handled_kw = false
@@ -4038,6 +4051,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
         lhs = ETuple(elems, op_span)
       } else {
         p_expect_rparen(p)
+        if p.edit_ranges is Some(trace) { p_record_parens(p, trace, start, lhs) }
       }
       lhs = p_parse_postfix_tail(p, lhs, start)
     } else if op_is_pipe {
@@ -4062,6 +4076,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
       }
     } else {
       lhs = EBinary(op_raw, saved_lhs, lhs, op_span)
+      if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, op_span) }
     }
   }
   lhs
@@ -4391,6 +4406,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr, start : Int) -> Expr {
         }
         let sp = p_advance_span(p)
         expr = ETry(expr, sp)
+        if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
       }
       _ => break
     }
@@ -4588,7 +4604,7 @@ fn p_parse_if_expr(p : Parser) -> Expr {
   // fold from the last one into the same right-nested `EIf`s.
   let first_span = p_advance_span(p) // consume 'if'
   let first_cond = p_parse_cond_expr(p)
-  let first_then = p_parse_block_stmts(p)
+  let first_then = p_parse_block_of(p, first_span)
   if !p_if_takes_else(p) {
     return EIf(first_cond, first_then, None, first_span)
   }
@@ -4603,7 +4619,7 @@ fn p_parse_if_expr(p : Parser) -> Expr {
   while true {
     spans.push(p_advance_span(p)) // consume 'if'
     conds.push(p_parse_cond_expr(p))
-    thens.push(p_parse_block_stmts(p))
+    thens.push(p_parse_block_of(p, spans[spans.length() - 1]))
     if !p_if_takes_else(p) {
       break
     }
@@ -4622,6 +4638,15 @@ fn p_parse_if_expr(p : Parser) -> Expr {
     acc = EIf(conds[i], thens[i], Some(acc), spans[i])
   }
   EIf(first_cond, first_then, Some(acc), first_span)
+}
+
+///|
+/// The block of the `if`, the function or the closure at `sp`.
+fn p_parse_block_of(p : Parser, sp : Span) -> Array[Stmt] {
+  let start = p.pos
+  let stmts = p_parse_block_stmts(p)
+  if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, block_edit_at(sp)) }
+  stmts
 }
 
 ///|
@@ -4860,6 +4885,7 @@ fn p_parse_match_expr(p : Parser) -> Expr {
         if outer_misnamed != 0 {
           p_misnamed_use(p, UseStmt)
         }
+        let from = p.pos
         let body = match p_peek_kind(p) {
           TKwReturn | TKwBreak | TKwContinue | TKwDebugAssert => {
             let st = p_parse_stmt(p)
@@ -4896,6 +4922,7 @@ fn p_parse_match_expr(p : Parser) -> Expr {
             }
           }
         }
+        if p.edit_ranges is Some(trace) && body is EBlock(ss, sp) && ss.length() == 1 && p.pos > from && !(p.tokens[from].tag is TLBrace) { p_record_arm_stmt(p, trace, from, ss[0]) }
         p.misnamed_mask = p.misnamed_mask & outer_misnamed
         let og = if pats.length() > 1 {
           p.or_group_next_id = p.or_group_next_id + 1
@@ -5393,13 +5420,47 @@ fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Sp
   if !trace.wanted.contains(key) || p.pos <= start {
     return
   }
-  let first = p.tokens[start]
   let last = p.tokens[p.pos - 1]
   let starts = p_ensure_line_starts(p)
-  let lo = starts[raw_tok_line(first.pos_nl) - 1] + raw_tok_col(first.pos_nl) - 1
-  let hi = starts[raw_tok_line(last.pos_nl) - 1] + raw_tok_col(last.pos_nl) - 1 +
-    raw_tok_display_raw_indexed(p.source, starts, last.tag, last.pos_nl, last.val_str).length()
-  trace.ranges.set(key, ParseEditRange::{ start: lo, end: hi, first: start, parenthesize: false, braces: false, piped: false, short: "" })
+  let at = fn(i : Int) -> Int { starts[raw_tok_line(p.tokens[i].pos_nl) - 1] + raw_tok_col(p.tokens[i].pos_nl) - 1 }
+  let hi = at(p.pos - 1) + raw_tok_display_raw_indexed(p.source, starts, last.tag, last.pos_nl, last.val_str).length()
+  let comma = if p.pos - 2 > start && p.tokens[p.pos - 2].tag is TComma { at(p.pos - 2) } else { -1 }
+  trace.noted.push(key)
+  trace.ranges.set(key, ParseEditRange::{ start: at(start), end: hi, first: start, parenthesize: false, braces: false, piped: false, parens: false, let_at: -1, short: "", comma })
+}
+
+///|
+/// Where the range of `s` is asked for: at its place that of the name is which it begins with.
+fn stmt_edit_at(s : Stmt) -> Span { let sp = lint_stmt_span(s); Span::{ ..sp, col: sp.col + 268435456 } }
+
+///|
+/// Where the range of the block is asked for that is at `sp`, or that of the `if`, the function or the closure there.
+fn block_edit_at(sp : Span) -> Span { Span::{ ..sp, col: sp.col + 536870912 } }
+
+///|
+/// `s`, from `start` on, is the body of a `match` arm: `pat => x = y`.
+fn p_record_arm_stmt(p : Parser, trace : ParseEditRanges, start : Int, s : Stmt) -> Unit {
+  let at = stmt_edit_at(s)
+  p_record_edit_range(p, trace, start, at)
+  if trace.ranges.get(stub_loc_key(at.line, at.col)) is Some(r) { r.braces = true }
+}
+
+///|
+/// `e`, a whole value, begins at `start`. What has a range of its own keeps that.
+fn p_record_whole_range(p : Parser, trace : ParseEditRanges, start : Int, e : Expr) -> Unit {
+  let sp = expr_span(e)
+  if !trace.ranges.contains(stub_loc_key(sp.line, sp.col)) { p_record_edit_range(p, trace, start, sp) }
+}
+
+///|
+/// `e` stands in parentheses, from `start` on. Those of an operator are needed behind it, so they are part of it.
+fn p_record_parens(p : Parser, trace : ParseEditRanges, start : Int, e : Expr) -> Unit {
+  let key = stub_loc_key(expr_span(e).line, expr_span(e).col)
+  let piped = trace.ranges.get(key) is Some(r) && r.piped
+  if e is EBinary(_, _, _, _) || e is EUnary(_, _, _) || piped {
+    p_record_edit_range(p, trace, start, expr_span(e))
+    if trace.ranges.get(key) is Some(r) { r.parens = true; r.piped = piped }
+  }
 }
 
 ///|
@@ -5414,18 +5475,32 @@ fn p_record_short_range(p : Parser, trace : ParseEditRanges, start : Int, sp : S
 }
 
 ///|
-// For `e`, a name or path, the range begins at `start`: there, or at the name of the `let`
-// without a type that it is the value of.
+// `e`, which something may be written behind, begins at `start`: a name, a path, an `if`, a `match`, or a number behind a `-`.
 fn p_record_name_range(p : Parser, trace : ParseEditRanges, start : Int, e : Expr) -> Unit {
-  match e { EIdent(_, _) | EPath(_, _, _) | EIf(_, _, _, _) | EMatch(_, _, _) => p_record_edit_range(p, trace, start, expr_span(e)); _ => () }
+  match e {
+    EIdent(_, _) | EPath(_, _, _) | EIf(_, _, _, _) | EMatch(_, _, _) => p_record_edit_range(p, trace, start, expr_span(e))
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) => p_record_edit_range(p, trace, start, expr_span(e))
+    _ => ()
+  }
+}
+
+///|
+/// `e` is the value of the `let` without a type whose name is at `start`.
+fn p_record_let(p : Parser, trace : ParseEditRanges, start : Int, e : Expr) -> Unit {
+  let name = p.tokens[start]
+  if (e is EIdent(_, _) || e is EPath(_, _, _)) && trace.ranges.get(stub_loc_key(expr_span(e).line, expr_span(e).col)) is Some(r) {
+    r.let_at = p_ensure_line_starts(p)[raw_tok_line(name.pos_nl) - 1] + raw_tok_col(name.pos_nl) - 1
+  }
 }
 
 ///|
 // The migration keeps parentheses around a block that a head's own `{` follows,
 // so its output also builds with compilers that do not read it bare there.
 fn p_mark_head_ranges(p : Parser, trace : ParseEditRanges, start : Int) -> Unit {
-  for key in trace.ranges.keys() {
-    guard trace.ranges.get(key) is Some(r) else { continue }
+  // What was noted before the head began is before it.
+  for n in 1..=trace.noted.length() {
+    let key = trace.noted[trace.noted.length() - n]
+    guard trace.ranges.get(key) is Some(r) && r.first >= start else { break }
     let mut depth = 0
     for i in start..<r.first {
       match p.tokens[i].tag {
@@ -5434,7 +5509,7 @@ fn p_mark_head_ranges(p : Parser, trace : ParseEditRanges, start : Int) -> Unit 
         _ => ()
       }
     }
-    if r.first >= start && depth == 0 {
+    if depth == 0 {
       trace.ranges.set(key, ParseEditRange::{ ..r, parenthesize: true })
     }
   }
@@ -5531,7 +5606,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
       } else {
         TyMissing(p_peek_span(p))
       }
-      let body = p_parse_block_stmts(p)
+      let body = p_parse_block_of(p, sp)
       p.misnamed_mask = p.misnamed_mask & outer_misnamed
       EClosure(params, ret_ty, body, sp)
     }
@@ -5584,7 +5659,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
                 "machine",
               ),
             )
-            let body = p_parse_block_stmts(p)
+            let body = p_parse_block_of(p, sp)
             p.misnamed_mask = p.misnamed_mask & outer_misnamed
             return EClosure(params, TyMissing(sp), body, sp)
           }
@@ -5767,7 +5842,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         } else {
           TyMissing(p_peek_span(p))
         }
-        let body = p_parse_block_stmts(p)
+        let body = p_parse_block_of(p, sp)
         p.misnamed_mask = p.misnamed_mask & outer_misnamed
         return EClosure(params, ret_ty, body, sp)
       }
@@ -5802,7 +5877,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
             ]
             match p_peek_kind(p) {
               TLBrace => {
-                let body = p_parse_block_stmts(p)
+                let body = p_parse_block_of(p, sp)
                 return EClosure(ps, TyMissing(sp), body, sp)
               }
               _ => {

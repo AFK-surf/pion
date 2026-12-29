@@ -382,7 +382,7 @@ fn check_unary_expr(
   let ity = check_expr_soft(tc, env, inner, expected, soft_exp && op == "-")
   tc.neg_lit_key = saved_neg
   if op == "!" {
-    if !ty_compat(TBool, ity) { tc_err_ty(tc, env, inner, "unary `!` expects `Bool`", TBool, ity, "apply `!` to a `Bool` expression", at=sp) }
+    if !ty_compat(TBool, ity) { tc_err_ty(tc, env, inner, "unary `!` expects `Bool`", TBool, ity, "apply `!` to a `Bool` expression", at=sp, op="!") }
     TBool
   } else if op == "-" {
     op_tparams_record(tc, env, "num", ity)
@@ -1007,10 +1007,7 @@ fn check_call_expr(
           let _ = tc_builtin_arity(tc, env, name, args, sp, 1, name + "(message)")
         } else if args.length() == 1 {
           let mty = check_expr(tc, env, args[0], Some(TString))
-          if !ty_compat(TString, mty) {
-            tc_builtin_arg_err(tc, env, args[0], 0, name, TString, mty)
-            tc_add_panic_arg_edit(tc, args[0], mty, sp)
-          }
+          if !ty_compat(TString, mty) { tc_builtin_arg_err(tc, env, args[0], 0, name, TString, mty) }
         }
         tc_mark_never_call(tc, sp)
         return TNever
@@ -2014,6 +2011,7 @@ fn check_field_expr(
   obj : Expr,
   field_name : String,
   sp : Span,
+  expected : Option[Ty],
 ) -> Ty {
   let oty = check_expr(tc, env, obj, None)
   match oty {
@@ -2068,12 +2066,15 @@ fn check_field_expr(
             }
             i = i + 1
           }
-          tc_err_no_field(tc, sp, sname, sinfo, field_name, hint?=tc_method_value_hint(tc, env, oty, obj, field_name))
+          let hint = tc_method_value_hint(tc, env, oty, obj, field_name)
+          tc_err_no_field(tc, sp, sname, sinfo, field_name, hint?=hint)
+          if hint is Some(h) { tc_edit_call(tc, env, oty, obj, field_name, sp, h, expected) }
           tc_member_sources(tc, env, obj, oty, field_name, true)
           TError
         }
       }
     _ => {
+      let hint = tc_method_value_hint(tc, env, oty, obj, field_name)
       tc_err(
         tc,
         sp,
@@ -2081,8 +2082,9 @@ fn check_field_expr(
         "cannot access field `" + field_name + "` on `" + ty_to_string(oty) + "`",
         "struct",
         ty_to_string(oty),
-        tc_method_value_hint(tc, env, oty, obj, field_name).unwrap_or("access fields only on struct values"),
+        hint.unwrap_or("access fields only on struct values"),
       )
+      if hint is Some(h) { tc_edit_call(tc, env, oty, obj, field_name, sp, h, expected) }
       tc_member_sources(tc, env, obj, oty, field_name, true)
       TError
     }
@@ -2359,11 +2361,18 @@ fn check_array_lit_expr(
     Some(TDynTrait(tn)) => TDynTrait(tn)
     _ => first_ty
   }
+  // The element that says what the others are.
+  let mut first = 0
   let mut i = 1
+  let mut lost_ty = false
   while i < elems.length() {
     let ety = check_expr(tc, env, elems[i], Some(target_elem))
     if !ty_compat(target_elem, ety) {
-      target_elem = tc_err_elems(tc, env, elems, i, target_elem, ety, exp_elem)
+      let want = ty_of_parts(exp_elem, soft_exp, [first_ty])
+      let t = tc_err_elems(tc, env, sp, elems, first, i, target_elem, ety, want, lost_ty)
+      if !ty_compat(t, target_elem) { first = i }
+      target_elem = t
+      lost_ty = lost_ty || ty_wanted(want) is None
     } else if ty_has_unresolved(target_elem) && !ty_contains_never(ety) {
       let merged = ty_prefer_concrete(target_elem, ety)
       let prev_more = ty_says_more(merged, target_elem)
@@ -2380,6 +2389,8 @@ fn check_array_lit_expr(
     }
     i = i + 1
   }
+  // Without a type that is wanted, any of them may be wrong.
+  if lost_ty { target_elem = TError }
   if is_fixed {
     TFixedArray(target_elem)
   } else if is_imm {
@@ -2387,6 +2398,19 @@ fn check_array_lit_expr(
   } else {
     TArray(target_elem)
   }
+}
+
+///|
+/// Reports the `base` of the struct update at `sp`, a `found`, if it is no `want`.
+fn tc_check_base(tc : TypeChecker, env : Env, sp : Span, want : Ty, base : Expr, found : Ty) -> Unit {
+  if ty_compat(want, found) && !(found is TNever) { return }
+  let ws = ty_base_name(want)
+  if found is TStruct(n, _) {
+    tc_err(tc, sp, "E_TYPE_MISMATCH", "struct update base type mismatch: expected `" + ws + "`, found `" + n + "`", ws, n, "use a base value of struct `" + ws + "`")
+  } else {
+    tc_err(tc, sp, "E_TYPE_MISMATCH", "struct update base must be a struct of type `" + ws + "`", ws, ty_to_string(found), "provide a `" + ws + "` value after `..`")
+  }
+  tc_sources(tc, env, base, want, had=found)
 }
 
 ///|
@@ -2568,42 +2592,10 @@ fn check_struct_lit_expr(
         }
       }
       let is_generic = sinfo.decl.type_params.length() > 0
+      if spread_opt is Some(base) && base_ty_opt is Some(bty) { tc_check_base(tc, env, sp, TStruct(resolved_name, Array::make(sinfo.decl.type_params.length(), TError)), base, bty) }
       let seen_fields : Map[String, Bool] = Map([])
       let targs : Array[Ty] = []
       if !is_generic {
-        match base_ty_opt {
-          Some(bty) =>
-            match bty {
-              TStruct(bn, _) =>
-                if bn != resolved_name {
-                  tc_err(
-                    tc,
-                    sp,
-                    "E_TYPE_MISMATCH",
-                    "struct update base type mismatch: expected `" +
-                    resolved_name +
-                    "`, found `" +
-                    bn +
-                    "`",
-                    resolved_name,
-                    bn,
-                    "use a base value of struct `" + resolved_name + "`",
-                  )
-                }
-              TError => ()
-              _ =>
-                tc_err(
-                  tc,
-                  sp,
-                  "E_TYPE_MISMATCH",
-                  "struct update base must be a struct of type `" + resolved_name + "`",
-                  resolved_name,
-                  ty_to_string(bty),
-                  "provide a `" + resolved_name + "` value after `..`",
-                )
-            }
-          None => ()
-        }
         let mut fi = 0
         while fi < fields.length() {
           let f = fields[fi]
@@ -2647,50 +2639,13 @@ fn check_struct_lit_expr(
             }
           _ => ()
         }
-        match base_ty_opt {
-          Some(bty) =>
-            match bty {
-              TStruct(bn, bargs) =>
-                if bn != resolved_name {
-                  tc_err(
-                    tc,
-                    sp,
-                    "E_TYPE_MISMATCH",
-                    "struct update base type mismatch: expected `" +
-                    resolved_name +
-                    "`, found `" +
-                    bn +
-                    "`",
-                    resolved_name,
-                    bn,
-                    "use a base value of struct `" + resolved_name + "`",
-                  )
-                } else {
-                  let mut k = 0
-                  while k < sinfo.decl.type_params.length() && k < bargs.length() {
-                    match bargs[k] {
-                      TError => ()
-                      _ => {
-                        subst.set(sinfo.decl.type_params[k], bargs[k])
-                        subst_modes.set(sinfo.decl.type_params[k], 0)
-                      }
-                    }
-                    k = k + 1
-                  }
-                }
-              TError => ()
-              _ =>
-                tc_err(
-                  tc,
-                  sp,
-                  "E_TYPE_MISMATCH",
-                  "struct update base must be a struct of type `" + resolved_name + "`",
-                  resolved_name,
-                  ty_to_string(bty),
-                  "provide a `" + resolved_name + "` value after `..`",
-                )
+        if base_ty_opt is Some(TStruct(bn, bargs)) && bn == resolved_name {
+          for k in 0..<bargs.length() {
+            if k < sinfo.decl.type_params.length() && !(bargs[k] is TError) {
+              subst.set(sinfo.decl.type_params[k], bargs[k])
+              subst_modes.set(sinfo.decl.type_params[k], 0)
             }
-          None => ()
+          }
         }
         let field_err_mark = tc.diagnostics.length()
         let checked_fidxs : Array[Int] = []
@@ -2940,7 +2895,7 @@ fn check_if_expr(
         TNever => true
         _ => ty_compat(then_ty, else_ty)
       }
-      if !branch_ok { return tc_err_branches(tc, env, sp, then_stmts, then_ty, el, else_ty, expected) }
+      if !branch_ok { return tc_err_branches(tc, env, sp, then_stmts, then_ty, el, else_ty, ty_of_parts(expected, soft_exp, [then_ty, else_ty])) }
       // What an error has made unknown is a value all the same.
       let lost = then_ty is TError && else_ty is TNever && tc_unknown_explained(tc, sp)
       let res_if = if lost { TError } else { ty_prefer_concrete(then_ty, else_ty) }
@@ -3012,7 +2967,7 @@ fn check_match_expr(
   let mut guard_uses : Option[Array[GuardUse]] = None
   // An arm whose pattern does not fit: what it was to match is not known.
   let mut lost_arm = false
-  let mut lost_ty = false
+  let mut told = false
   // The arm that says what the others are to give.
   let mut first = -1
   let mut has_never = false
@@ -3117,10 +3072,11 @@ fn check_match_expr(
         }
       Some(rt) => {
         if !ty_compat(rt, bty) {
-          tc_err_ty(tc, env, arms[i].body, "`match` arm type mismatch", rt, bty, tc_wrap_hint(rt, bty, "return `" + ty_to_string(rt) + "` from every arm"), at=arms[i].span)
-          tc_mend_given(tc, arms[i].span, "match", rt, bty)
-          if first >= 0 { tc_sources(tc, env, arms[first].body, bty) } else { tc_want_open(tc, arms[i].span, bty) }
-          lost_ty = lost_ty || soft_exp || expected is None
+          if first < 0 && only_guessed(tc, sp, expected) { first = 0 }
+          let t = tc_err_arm(tc, env, sp, arms, first, i, rt, bty, told)
+          if first >= 0 && !ty_compat(t, rt) { first = i }
+          res_ty = Some(t)
+          told = true
         } else if ty_has_unresolved(rt) && !ty_contains_never(bty) {
           let merged = ty_prefer_concrete(rt, bty)
           let prev_more = ty_says_more(merged, rt)
@@ -3153,7 +3109,7 @@ fn check_match_expr(
     match env.uc { Some(ut) if uc_m_scrut || uc_m_all || ut.has_asks => uc_match_exit(ut, uc_m_scrut, uc_m_all, all_arms_fresh); _ => () }
   }
   match res_ty {
-    Some(t) => if lost_ty { TError } else { t }
+    Some(t) => if told && (soft_exp || expected is None) { TError } else { t }
     // The arm that is missing would give the type.
     None =>
       if lost_arm || tc.diagnostics.length() > mark {
@@ -3849,23 +3805,21 @@ fn check_closure_expr(
       // `(Int) -> Double` must not become `(Int) -> Double`. `Never` is
       // checked above, and a `Unit` return implicitly discards a
       // non-`Result` tail (SPEC §3.3).
-      // Each `return` was compared with `r` by itself. What they give does not make an `r` of a last
+      // Each `return` was compared with `r` by itself, and told if it gives none. What they give does not make an `r` of a last
       // value that is none, though its type is known only in part (`None`).
-      let given = if has_explicit_ret || !ty_compat(r, body_ty) { body_ty } else { eff_body_ty }
       let ret_mismatch = match r {
         TNever | TUnit => false
-        _ => !ty_compat(r, given)
+        _ => !ty_compat(r, body_ty)
       }
       if ret_mismatch && has_explicit_ret {
-        tc_err(tc, sp, "E_TYPE_MISMATCH", "closure body type does not match declared return type", ty_to_string(r), ty_to_string(body_ty),
-          tc_wrap_hint(r, body_ty, "make the closure body produce the declared return type"))
+        tc_err_fit(tc, sp, "closure body type does not match declared return type", EBlock(body, sp), r, body_ty, "make the closure body produce the declared return type")
         tc_sources(tc, env, EClosure(params, ret_te, body, sp), TFn([], r))
         tc_mend_given(tc, sp, "ret" + span_key(sp), r, body_ty)
         r
       } else if ret_mismatch {
         // Keep the real body type so the enclosing `let` / argument /
         // pipe check reports the mismatch.
-        given
+        body_ty
       } else if !has_explicit_ret {
         match eff_body_ty {
           TNever =>
@@ -4109,30 +4063,7 @@ fn check_spawn_expr(
                 "mut " + ty_to_string(b.ty),
                 "wrap `" + cap.name + "` in `Mutex::new(...)` or `AtomicInt::new(...)`",
               )
-              if b.init_span.line > 0 && b.init_end_col > 0 && is_send_ty(tc, TMutex(b.ty), []) {
-                if b.ty_span.line > 0 && b.ty_end_col > 0 {
-                  tc_add_edit(tc, text_edit_insert_maybe(b.ty_span, 0, "Mutex["))
-                  tc_add_edit(tc, TextEdit::{
-                    file: b.ty_span.file,
-                    line: b.ty_span.line,
-                    col: b.ty_end_col,
-                    end_line: b.ty_span.line,
-                    end_col: b.ty_end_col,
-                    replacement: "]",
-                    applicability: "maybe",
-                  })
-                }
-                tc_add_edit(tc, text_edit_insert_maybe(b.init_span, 0, "Mutex::new("))
-                tc_add_edit(tc, TextEdit::{
-                  file: b.init_span.file,
-                  line: b.init_span.line,
-                  col: b.init_end_col,
-                  end_line: b.init_span.line,
-                  end_col: b.init_end_col,
-                  replacement: ")",
-                  applicability: "maybe",
-                })
-              }
+              if b.init_span.line > 0 && is_send_ty(tc, TMutex(b.ty), []) { tc_edit_mutex(tc, b) }
             } else if cap.is_moved {
               uc_settle(tc, env, b)
               if !uniq_usable(env, b) { tc.uniq_lost = uc_lost_of(env, b) }
@@ -4169,32 +4100,7 @@ fn check_spawn_expr(
                   "wrap `" + cap.name + "` in `Mutex::new(...)` or transfer ownership with `move " + cap.name + "`",
                 ),
               )
-              if b.init_span.line > 0 &&
-                b.init_end_col > 0 &&
-                is_send_ty(tc, TMutex(b.ty), []) {
-                if b.ty_span.line > 0 && b.ty_end_col > 0 {
-                  tc_add_edit(tc, text_edit_insert_maybe(b.ty_span, 0, "Mutex["))
-                  tc_add_edit(tc, TextEdit::{
-                    file: b.ty_span.file,
-                    line: b.ty_span.line,
-                    col: b.ty_end_col,
-                    end_line: b.ty_span.line,
-                    end_col: b.ty_end_col,
-                    replacement: "]",
-                    applicability: "maybe",
-                  })
-                }
-                tc_add_edit(tc, text_edit_insert_maybe(b.init_span, 0, "Mutex::new("))
-                tc_add_edit(tc, TextEdit::{
-                  file: b.init_span.file,
-                  line: b.init_span.line,
-                  col: b.init_end_col,
-                  end_line: b.init_span.line,
-                  end_col: b.init_end_col,
-                  replacement: ")",
-                  applicability: "maybe",
-                })
-              } else if cap.span.line > 0 {
+              if b.init_span.line > 0 && is_send_ty(tc, TMutex(b.ty), []) { tc_edit_mutex(tc, b) } else if cap.span.line > 0 {
                 tc_add_edit(tc, text_edit_insert_maybe(cap.span, 0, "move "))
               }
             }
@@ -4483,8 +4389,11 @@ fn check_try_expr(
         "`?` operator requires `" + (match try_enum(tc, env.ret_ty) { Some(ed) => ed.name; None => "Result[T, E]` or `Option[T]" }) + "`",
         match try_enum(tc, env.ret_ty) { Some(ed) => ed.name; None => "Result[T, E] or Option[T]" },
         ty_to_string(ity),
-        match try_enum(tc, env.ret_ty) { Some(ed) => "apply `?` only to `" + ed.name + "`, which this function returns"; None => "apply `?` only to `Result` or `Option` expressions" },
+        match try_enum(tc, env.ret_ty) { Some(ed) => "apply `?` only to `" + ed.name + "`, which this function returns"; None => "remove the `?`" },
       )
+      if tc_last_sources(tc, sp) is Some(_) {
+        tc_add_edit(tc, text_edit_replace(sp.file, sp.line, sp.col, sp.line, sp.col + 1, "", "maybe"))
+      }
       let want = try_takes(tc, env.ret_ty)
       tc_any_sources(tc, env, inner, if want is TError { [TOption(TError), TResult(TError, TError)] } else { [want] })
       TError
@@ -7318,20 +7227,7 @@ fn check_package_with_imports_mapped_plan_qt(
                       }
                       let exp_rs = ty_to_string(exp_rty)
                       if params_ok && !has_qual_sep(exp_rs) {
-                        let rte = impl_fi.decl.ret_ty
-                        let rsp = type_expr_span(rte)
-                        let end_col = type_expr_end_col(rte)
-                        if end_col > 0 {
-                          tc_add_edit(tc, TextEdit::{
-                            file: rsp.file,
-                            line: rsp.line,
-                            col: rsp.col,
-                            end_line: rsp.line,
-                            end_col: end_col,
-                            replacement: exp_rs,
-                            applicability: "machine",
-                          })
-                        }
+                        tc_edit_at(tc, type_expr_span(impl_fi.decl.ret_ty), exp_rs, how="machine")
                       }
                     }
                   }
@@ -7612,16 +7508,11 @@ fn tc_default_val_mismatch_fix(p : Param, pty : Ty, dty : Ty) -> String {
 /// check of the declaration and that of a call without the argument say it alike (`diags_once`).
 fn tc_err_default_ty(tc : TypeChecker, decl : FnDecl, i : Int, def : Expr, want : Ty, got : Ty) -> Unit {
   let p = decl.params[i]
-  tc_err(
-    tc,
-    expr_span(def),
-    "E_TYPE_MISMATCH",
-    "default value type mismatch for parameter `" + p.name + "` of `" + decl.name + "`",
-    ty_to_string(want),
-    ty_to_string(got),
-    tc_default_val_mismatch_fix(p, want, got),
-  )
-  if tc_last_sources(tc, expr_span(def)) is Some(out) { src_own_param(tc, out, p, want, got, if param_used(tc, decl, p) { Some(true) } else { src_misfit(want, got) }) }
+  let what = "default value type mismatch for parameter `" + p.name + "` of `" + decl.name + "`"
+  let fixit = tc_default_val_mismatch_fix(p, want, got)
+  // `x? : Int = 5` is an `x~ : Int = 5` rather than one with a `Some(5)`.
+  if p.label_kind == 2 { tc_err(tc, expr_span(def), "E_TYPE_MISMATCH", what, ty_to_string(want), ty_to_string(got), fixit) } else { tc_err_fit(tc, expr_span(def), what, def, want, got, fixit) }
+  if tc_last_sources(tc, expr_span(def)) is Some(out) { src_own_param(tc, out, p, want, got, if param_used(tc, decl, p) { Some(true) } else { src_misfit(tc, want, got) }) }
 }
 
 ///|
@@ -8173,7 +8064,7 @@ fn tc_check_pass3_and_finish(
           }
           if cd_has_move { tc_check_moves_fn_decl(tc, [], [SExpr(cd.value, cd.span)]) }
           if tc.diagnostics.length() > decl_mark.diags {
-            let fits = if tc_ends_ty(tc, env, decl_mark.diags, cd.value) is Some(ty) { src_misfit(cty, ty) } else { None }
+            let fits = if tc_ends_ty(tc, env, decl_mark.diags, cd.value) is Some(ty) { src_misfit(tc, cty, ty) } else { None }
             tc_wanted_by(tc, decl_mark.diags, cd.value, fn(out, ty) { src_decl(tc, out, SrcDecl, "`" + cd.name + "`", cd.ty, true, cty, ty, fits=fits) })
           }
           if !ty_compat(cty, vty) {
@@ -8632,10 +8523,10 @@ fn tc_report(
   imported : Array[ImportedPkg], dep_aliases : Array[String], dep_targets : Array[String],
 ) -> Unit {
   if cr.diagnostics.length() == 0 { return }
-  src_places(cr, sources)
+  let (pkg, tc) = (cr.pkg, cr.tc)
+  edits_place(pkg, cr.diagnostics, sources)
   tcf_attach(cr, sources)
   mf_attach(cr, sources, out, imported, dep_aliases, dep_targets)
-  let (pkg, tc) = (cr.pkg, cr.tc)
   // Without the plan of the constants, which the check may have been without, and which no type has a part in.
   let again = fn(tys : Map[String, Ty]) -> Array[Diagnostic] {
     check_package_with_imports_mapped_plan_qt(
@@ -8644,6 +8535,10 @@ fn tc_report(
     ).diagnostics
   }
   tc_append_non_parse_diags(tc, pkg, out, cr.diagnostics, as_if=Some(as_if_new(cr, again)))
+  // Those that are one now may write the value of a variable anew.
+  edits_place(pkg, out, sources)
+  edits_end_lines(pkg, out, sources)
+  for d in out { edits_few(d) }
 }
 
 ///|
@@ -9572,86 +9467,33 @@ pub fn impl_fn_has_recv(target : String, fi : FnInfo) -> Bool {
 /// `-`: the negative value); a hex one without a `-` is a bit pattern whose
 /// digits fit the type's width.
 /// `E_INT_LITERAL_RANGE` otherwise; it reads the literal's text, so a value
-/// beyond 64 bits is caught too.
-fn tc_check_int_literal(tc : TypeChecker, raw : String, ty : Ty, sp : Span) -> Unit {
-  tc_check_int_literal_ex(tc, raw, ty, tc.neg_lit_key != "" && tc.neg_lit_key == span_key(sp), sp, true)
+/// beyond 64 bits is caught too. Gives the type that it has with the edit of the report, if there is one, else a `ty`.
+/// The whole may be converted into a `want` if that is `soft`.
+fn tc_check_int_literal(tc : TypeChecker, raw : String, ty : Ty, sp : Span, want~ : Option[Ty] = None, soft~ : Bool = false) -> Ty {
+  // What is written with nine characters at most, `999999999` or `0xFFFFFFF`, fits all but an `Int8`, unless it is negative.
+  if raw.length() <= 9 && tc.neg_lit_key == "" && !(ty is TInt8) { return ty }
+  tc_check_int_literal_ex(tc, raw, ty, tc.neg_lit_key != "" && tc.neg_lit_key == span_key(sp), sp, true, want=Some(if soft { TError } else { want.unwrap_or(TError) }))
 }
 
 ///|
-fn tc_check_int_literal_ex(tc : TypeChecker, raw : String, ty : Ty, negative : Bool, sp : Span, can_edit : Bool) -> Unit {
+/// In an expression it says what may be a `want`: `TError` if nothing shows it.
+fn tc_check_int_literal_ex(tc : TypeChecker, raw : String, ty : Ty, negative : Bool, sp : Span, can_edit : Bool, want~ : Option[Ty] = None) -> Ty {
   let (bits, signed) = match ty {
     TInt => (32, true)
     TInt64 => (64, true)
     TUInt => (32, false)
     TUInt64 => (64, false)
     TInt8 => (8, true)
-    _ => return
+    _ => return ty
   }
-  let mut hex = false
-  let mut i = 0
-  if raw.length() > 2 && raw.code_unit_at(0) == 48 && (raw.code_unit_at(1) == 120 || raw.code_unit_at(1) == 88) {
-    hex = true
-    i = 2
-  }
-  let sb = StringBuilder()
-  let mut seen_nonzero = false
-  while i < raw.length() {
-    let c = raw.code_unit_at(i)
-    if c == 85 || c == 76 {
-      break
-    }
-    if c != 95 && (seen_nonzero || c != 48) {
-      seen_nonzero = true
-      sb.write_char(c.unsafe_to_char())
-    }
-    i = i + 1
-  }
-  let digits = sb.to_string()
-  if digits.length() == 0 {
-    return
-  }
+  let (digits, hex) = int_literal_digits(raw)
+  if int_literal_fits(digits, hex, negative, bits, signed) { return ty }
+  // Where an `Int64` is wanted that is told which it does not fit either.
+  if ty is TInt && want is Some(TInt64) && !int_literal_fits(digits, hex, negative, 64, true) { return tc_check_int_literal_ex(tc, raw, TInt64, negative, sp, can_edit) }
   let tname = ty_to_string(ty)
-  // Without a sign a hex literal is a bit pattern; under a unary `-` it is,
-  // like a decimal one, the negative of its value.
   if hex && !negative {
-    let d0 = hex_digit_val(digits.code_unit_at(0))
-    let lead = if d0 >= 8 { 4 } else if d0 >= 4 { 3 } else if d0 >= 2 { 2 } else { 1 }
-    if (digits.length() - 1) * 4 + lead <= bits {
-      return
-    }
-    tc_err(
-      tc,
-      sp,
-      "E_INT_LITERAL_RANGE",
-      "integer literal `" + raw + "` has more than " + bits.to_string() + " bits, the width of `" + tname + "`",
-      tname,
-      raw,
-      "a hex literal is a bit pattern of the type's width: drop the extra digits, or use a wider type",
-    )
-    return
-  }
-  if hex {
-    // Negative: the magnitude is at most the signed minimum's (unsigned: 0,
-    // and a zero literal returned above).
-    let hlimit = if !signed { "0" } else if bits == 8 { "80" } else if bits == 32 { "80000000" } else { "8000000000000000" }
-    if hex_digits_le(digits, hlimit) {
-      return
-    }
-  } else {
-    let limit = if !signed {
-      if negative { "0" } else if bits == 32 { "4294967295" } else { "18446744073709551615" }
-    } else if bits == 8 {
-      if negative { "128" } else { "127" }
-    } else if bits == 32 {
-      if negative { "2147483648" } else { "2147483647" }
-    } else if negative {
-      "9223372036854775808"
-    } else {
-      "9223372036854775807"
-    }
-    if dec_digits_le(digits, limit) {
-      return
-    }
+    return tc_err_int_literal(tc, sp, raw, raw, "has more than " + bits.to_string() + " bits, the width of `" + tname + "`", ty,
+      "a hex literal is a bit pattern of the type's width: drop the extra digits, or use a wider type", int_literal_to(digits, hex, negative, ty, want), !(want is Some(TInt)))
   }
   let range = if !signed {
     "0.." + (if bits == 32 { "4294967295" } else { "18446744073709551615" })
@@ -9665,36 +9507,78 @@ fn tc_check_int_literal_ex(tc : TypeChecker, raw : String, ty : Ty, negative : B
   let shown = (if negative { "-" } else { "" }) + raw
   // A decimal `Int` written up to 2^32 - 1 is today's 32-bit pattern: the hex
   // literal with that pattern means exactly what it did.
-  let as_hex = ty is TInt && !negative && !hex && dec_digits_le(digits, "4294967295")
+  let as_hex = ty is TInt && !negative && !hex && dec_digits_le(digits, "4294967295") && (want is None || want is Some(TInt) || want is Some(TError))
   let fixit = if as_hex {
     "write the 32-bit pattern it stands for as hex: `" + dec_to_hex32(digits) + "`"
   } else if !signed && negative {
     "an unsigned literal cannot be negative: write the bit pattern as hex (`-1U` is `0xFFFFFFFFU`, `-1UL` is `0xFFFFFFFFFFFFFFFFUL`)"
-  } else if signed && bits == 32 && (if hex { hex_digits_le(digits, "8000000000000000") } else { dec_digits_le(digits, if negative { "9223372036854775808" } else { "9223372036854775807" }) }) {
-    "write `" + shown + "L` (an `Int64`) or give it a type that holds it"
   } else {
     "use a value within `" + tname + "` (" + range + ")"
   }
-  tc_err(
-    tc,
-    sp,
-    "E_INT_LITERAL_RANGE",
-    "integer literal `" + shown + "` does not fit `" + tname + "` (" + range + ")",
-    tname,
-    shown,
-    fixit,
-  )
-  if as_hex && can_edit {
-    tc_add_edit(tc, TextEdit::{
-      file: sp.file,
-      line: sp.line,
-      col: sp.col,
-      end_line: sp.line,
-      end_col: sp.col + raw.length(),
-      replacement: dec_to_hex32(digits),
-      applicability: "machine",
-    })
+  let to = if as_hex { TError } else { int_literal_to(digits, hex, negative, ty, want) }
+  let gives = tc_err_int_literal(tc, sp, raw, shown, "does not fit `" + tname + "` (" + range + ")", ty, fixit, to, !(want is Some(TInt)))
+  if as_hex && can_edit { tc_add_edit(tc, text_edit_replace(sp.file, sp.line, sp.col, sp.line, sp.col + raw.length(), dec_to_hex32(digits), "machine")) }
+  gives
+}
+
+///|
+/// The digits of the integer literal `raw`, without `_`, the zeros before them and the suffix, and whether it is a hex one.
+fn int_literal_digits(raw : String) -> (String, Bool) {
+  let hex = raw.length() > 2 && raw.code_unit_at(0) == 48 && (raw.code_unit_at(1) == 120 || raw.code_unit_at(1) == 88)
+  let sb = StringBuilder()
+  for i in (if hex { 2 } else { 0 })..<raw.length() {
+    let c = raw.code_unit_at(i)
+    if c == 85 || c == 76 { break }
+    if c != 95 && (c != 48 || !sb.is_empty()) { sb.write_char(c.unsafe_to_char()) }
   }
+  (sb.to_string(), hex)
+}
+
+///|
+/// Whether an integer type of `bits`, `signed` or not, has the literal with these `digits`. Without a sign a hex one is a bit pattern; under a
+/// unary `-` (`negative`) it is, like a decimal one, the negative of its value.
+fn int_literal_fits(digits : String, hex : Bool, negative : Bool, bits : Int, signed : Bool) -> Bool {
+  if digits == "" { return true }
+  if hex && !negative {
+    let d0 = hex_digit_val(digits.code_unit_at(0))
+    let lead = if d0 >= 8 { 4 } else if d0 >= 4 { 3 } else if d0 >= 2 { 2 } else { 1 }
+    return (digits.length() - 1) * 4 + lead <= bits
+  }
+  if negative && !signed { return false }
+  // The negative of the smallest one, or the largest one.
+  let (dec, bin) = match bits {
+    8 => (if !signed { "255" } else if negative { "128" } else { "127" }, "80")
+    32 => (if !signed { "4294967295" } else if negative { "2147483648" } else { "2147483647" }, "80000000")
+    _ => (if !signed { "18446744073709551615" } else if negative { "9223372036854775808" } else { "9223372036854775807" }, "8000000000000000")
+  }
+  if hex { hex_digits_le(digits, bin) } else { dec_digits_le(digits, dec) }
+}
+
+///|
+/// As what a literal without a suffix is written whose `digits` are too many for an `Int`: as a number of the type that is wanted, or as the
+/// first of `Int64` and `UInt64` that holds it. `TError` if that does not show, or neither does.
+fn int_literal_to(digits : String, hex : Bool, negative : Bool, ty : Ty, want : Option[Ty]) -> Ty {
+  guard ty is TInt && want is Some(want) else { return TError }
+  match want {
+    TInt64 | TDouble | TFloat => want
+    // The bits of a hex one may be those of a negative `Int64`.
+    TInt | TError => if int_literal_fits(digits, hex, negative, 64, true) && (!hex || negative || hex_digits_le(digits, "7fffffffffffffff")) { TInt64 } else { TUInt64 }
+    _ => TError
+  }
+}
+
+///|
+/// Reports of the literal `raw` at `sp`, a `ty`, what `is_` wrong. As a `to` it would be right, unless that is not known (`TError`): it has an `edit` that
+/// writes it so, or that is only said. Gives the type that it has with the edit.
+fn tc_err_int_literal(
+  tc : TypeChecker, sp : Span, raw : String, shown : String, is_ : String, ty : Ty, fixit : String, to : Ty, edit : Bool,
+) -> Ty {
+  let text = if to is TError { "" } else { number_as(raw, to, shown.starts_with("-")) }
+  let holds = "write `" + (if shown.starts_with("-") { "-" } else { "" }) + text + "` (" + (if to is TInt64 { "an `" } else { "a `" }) + ty_to_string(to) + "`) or give it a type that holds it"
+  tc_err(tc, sp, "E_INT_LITERAL_RANGE", "integer literal `" + shown + "` " + is_, ty_to_string(ty), shown, if text == "" { fixit } else { holds })
+  if text == "" || !edit { return ty }
+  tc_add_edit(tc, text_edit_replace(sp.file, sp.line, sp.col, sp.line, sp.col + raw.length(), text, "maybe"))
+  to
 }
 
 ///|

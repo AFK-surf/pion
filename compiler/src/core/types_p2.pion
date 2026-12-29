@@ -1165,15 +1165,17 @@ fn tc_err(
 }
 
 ///|
-/// `message`: the value of `e` is a `found`, and a `want` is needed. Told where `e` is, or `at`. What lacks a
-/// `Some(...)`, around it or in its `Ok(...)`, is told so; a `Result` may be wanted only for want of a `?` elsewhere.
+/// `message`: the value of `e` is a `found`, and a `want` is needed. Told where `e` is, or `at`. What makes it one is
+/// told instead of `fixit` (`value_fit`). `op`: `e` is an operand of it, or stored in a variable if it is `=`. Then a
+/// `Result` may be wanted only for want of a `?` elsewhere.
 fn tc_err_ty(
-  tc : TypeChecker, env : Env, e : Expr, message : String, want : Ty, found : Ty, fixit : String, at? : Span,
+  tc : TypeChecker, env : Env, e : Expr, message : String, want : Ty, found : Ty, fixit : String, at? : Span, op~ : String = "",
 ) -> Unit {
-  let lacks = (want is TOption(_) || want is TResult(_, _) && found is TResult(_, _)) && !fixit.starts_with("write `")
-  let base = if lacks { tc_wrap_hint(want, found, fixit) } else { fixit }
-  let hint = tc_no_else_hint(tc, env, e, tc_shadow_hint(env, e, want, base))
+  let open = !fixit.starts_with("write `") && (op == "" || !(want is TResult(_, _)) || found is TResult(_, _))
+  let fit = if open { value_fit(tc, e, want, found, op=op) } else { None }
+  let hint = tc_no_else_hint(tc, env, e, tc_shadow_hint(env, e, want, if open { fit_hint(fit, want, found, fixit) } else { fixit }))
   tc_err(tc, at.unwrap_or(expr_span(e)), "E_TYPE_MISMATCH", message, ty_to_string(want), ty_to_string(found), hint)
+  tc_add_fit(tc, fit)
   tc_sources(tc, env, e, want, had=found)
 }
 
@@ -6486,7 +6488,7 @@ fn bind_pattern(
       match required {
         Some(req_ty) =>
           if ty_compat(req_ty, scrut_ty) {
-            tc_check_int_literal_ex(tc, body, req_ty, pneg, sp, false)
+            ignore(tc_check_int_literal_ex(tc, body, req_ty, pneg, sp, false))
           } else {
             let expected = ty_to_string(req_ty)
             let actual = ty_to_string(scrut_ty)
@@ -6495,7 +6497,7 @@ fn bind_pattern(
         None =>
           if ty_compat(TInt, scrut_ty) || ty_compat(TInt64, scrut_ty) ||
             ty_compat(TUInt, scrut_ty) || ty_compat(TUInt64, scrut_ty) || ty_compat(TInt8, scrut_ty) {
-            tc_check_int_literal_ex(tc, body, scrut_ty, pneg, sp, !pneg)
+            ignore(tc_check_int_literal_ex(tc, body, scrut_ty, pneg, sp, !pneg))
           } else {
             let actual = ty_to_string(scrut_ty)
             tc_err(tc, sp, "E_TYPE_MISMATCH", "integer pattern cannot match `" + actual + "`", "Int", actual, "use a pattern matching `" + actual + "`")
@@ -10090,7 +10092,7 @@ fn check_let(
   let mut final_ty = match ann_opt {
     Some(ann) => {
       if tc.diagnostics.length() > init_diag_mark {
-        let fits = if tc_ends_ty(tc, env, init_diag_mark, init) is Some(ty) { src_misfit(ann, ty) } else { None }
+        let fits = if tc_ends_ty(tc, env, init_diag_mark, init) is Some(ty) { src_misfit(tc, ann, ty) } else { None }
         tc_wanted_by(tc, init_diag_mark, init, fn(out, ty) { src_add(tc, out, SrcDecl, "`" + name + "`", ty_expr, true, ann, ty, fits=fits) })
       }
       if !ty_compat(ann, init_ty) {
@@ -10145,10 +10147,6 @@ fn check_let(
       TyMissing(_) => span_empty()
       _ => type_expr_span(ty_expr)
     }
-    let ty_ec = match ty_expr {
-      TyMissing(_) => -1
-      _ => type_expr_end_col(ty_expr)
-    }
     if is_mut && sp.line > 0 {
       let mk = span_idx_intern_base(tc.span_idx, sp)
       if !tc.mut_captured_lets.contains(mk) { tc.mut_captured_lets.set(mk, false) }
@@ -10161,9 +10159,7 @@ fn check_let(
       is_mut,
       sp,
       ty_sp,
-      ty_ec,
       expr_span(init),
-      expr_end_col(init),
     )
     if bind_open { tc_note_src(tc, env, PIdent(name, sp), init, final_ty, false, is_mut) }
     region_bind_expr(tc, env, name, init, is_mut=is_mut)
@@ -10788,7 +10784,7 @@ fn check_stmt(
                 }
               }
               if !ty_compat(b.ty, rty) {
-                tc_err_ty(tc, env, rhs, "type mismatch in assignment to `" + name + "`", b.ty, rty, "assign a value of type `" + ty_to_string(b.ty) + "`", at=sp)
+                tc_err_ty(tc, env, rhs, "type mismatch in assignment to `" + name + "`", b.ty, rty, "assign a value of type `" + ty_to_string(b.ty) + "`", at=sp, op="=")
                 tc_store_sources(tc, env, lhs, rty)
               } else if !is_pending && ty_has_unresolved(b.ty) {
                 let src = tc_find_src(tc, env, name)
@@ -11355,7 +11351,7 @@ fn check_stmt(
       // `%=` is for integers only.
       let kind = if op == "%" { "int" } else { op_kind(op) }
       if !ty_compat(lty, rty) {
-        tc_err_ty(tc, env, rhs, "type mismatch in compound assignment `" + op + "=`", lty, rty, "use a right-hand side of type `" + ty_to_string(lty) + "`", at=sp)
+        tc_err_ty(tc, env, rhs, "type mismatch in compound assignment `" + op + "=`", lty, rty, "use a right-hand side of type `" + ty_to_string(lty) + "`", at=sp, op=op)
         if op_ty_satisfies(tc, kind, rty) { tc_store_sources(tc, env, lhs, rty) }
       } else {
         if lty is TError { tc_refine_compound(tc, env, op, lhs, rhs, rty) }
@@ -11540,11 +11536,11 @@ fn check_stmt(
           "use an `Int` or `Int64` range bound",
         )
       }
+      let mut loop_var_ty = if valid_start { sty } else { TInt }
       if valid_start && !ty_compat(sty, ety) {
-        tc_err_ty(tc, env, end_e, "`for ... in start..end` range bounds must have the same type", sty, ety, "make both range bounds `" + ty_to_string(sty) + "`", at=sp)
-        if ety is TInt || ety is TInt64 { tc_sources(tc, env, start_e, ety) }
+        let ty = tc_err_operands(tc, env, [start_e, end_e], "..", "`for ... in start..end` range bounds must have the same type", sty, ety, "make both range bounds `" + ty_to_string(sty) + "`", sp, ety is TInt || ety is TInt64)
+        if ty is TInt64 { loop_var_ty = ty }
       }
-      let loop_var_ty = if valid_start { sty } else { TInt }
       env_push(env)
       env_define_line(env, vname, loop_var_ty, false, sp.line)
       if tc.record_types && vname != "_" {
@@ -11683,12 +11679,14 @@ fn check_stmt(
       if !ret_ty_ok {
         let fixit = "return a value of type `" + ty_to_string(env.ret_ty) + "`"
         match opt {
-          Some(e) => tc_err_ty(tc, env, e, "return type mismatch", env.ret_ty, rty, tc_wrap_hint(env.ret_ty, rty, fixit), at=sp)
-          None => tc_err(tc, sp, "E_TYPE_MISMATCH", "return type mismatch", ty_to_string(env.ret_ty), "Unit", fixit)
+          Some(e) => tc_err_ty(tc, env, e, "return type mismatch", env.ret_ty, rty, fixit, at=sp)
+          None => tc_err_bare_return(tc, sp, env.ret_ty, fixit)
         }
         tc_mend_given(tc, sp, "ret", env.ret_ty, rty)
         if of is Some(fd) && tc_last_sources(tc, sp) is Some(out) { src_ret(tc, out, fd, env.ret_ty, rty) }
       }
+      // One of a closure that is wrong was told. It counts as what is wanted.
+      let rty = if ret_ty_ok || env.closure_scope_floor == 0 { rty } else { env.ret_ty }
       match env.inferred_ret {
         None =>
           match rty {

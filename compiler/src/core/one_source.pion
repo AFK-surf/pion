@@ -3,10 +3,11 @@
 // from the same declaration (`Diagnostic.sources`), they are one report, which names it and the type it would need.
 
 ///|
-/// A report, those that are one with it, the sources that all of them have, the types that it names for some, and whether it has
-/// become one with another.
+/// A report, the edits that it had alone, those that are one with it, the sources that all of them have, the types that it names for some, and
+/// whether it has become one with another.
 struct OneReport {
   mut d : Diagnostic
+  own : Array[TextEdit]
   also : Array[Diagnostic]
   mut sources : Array[TypeSource]
   named : Array[TyNamed]
@@ -38,7 +39,7 @@ fn reports_join_sources(tc : TypeChecker, rs : Array[OneReport]) -> Unit {
   for open in 0..<3 {
     for i, r in rs {
       for k, s in r.sources {
-        if s.kind is SrcOpen || (if s.want.is_empty() { 2 } else if s.want.length() == 1 { 0 } else { 1 }) != open { continue }
+        if s.kind is SrcOpen || s.kind is SrcHeld || (if s.want.is_empty() { 2 } else if s.want.length() == 1 { 0 } else { 1 }) != open { continue }
         let of = match of_key.get(src_key(s)) { Some(of) => of; None => { let of : Array[Int] = []; of_key.set(src_key(s), of); of } }
         let mut to = -1
         for c in of { if (to < 0 || all[c].of.length() > all[to].of.length()) && all[c].src.off == s.off && wants_both(all[c].want, s.want) is Some(_) { to = c } }
@@ -58,12 +59,13 @@ fn reports_join_sources(tc : TypeChecker, rs : Array[OneReport]) -> Unit {
   }
   users_apart(rs, all, has, missed)
   let left : Array[Int] = []
-  for u in all { left.push(if u.guess && u.want.length() > 1 { 0 } else { u.of.length() }) }
+  for u in all { left.push(if u.guess && u.want.length() > 1 || users_begin(rs, u) { 0 } else { u.of.length() }) }
   let joined = Array::make(rs.length(), false)
   while true {
     let mut most = 1
     let mut at = -1
-    for c, n in left { if n > most { most = n; at = c } }
+    // Rather what a variable begins with than what is declared.
+    for c, n in left { if n > most || n == most && at >= 0 && src_begins(all[c].src) && !src_begins(all[at].src) { most = n; at = c } }
     if at < 0 { break }
     let of = all[at].of.copy()
     of.sort()
@@ -113,20 +115,26 @@ fn users_apart(rs : Array[OneReport], all : Array[SourceUsers], has : Array[Arra
 }
 
 ///|
-/// The reports `users` become the first of them, which names what is `all`: the nearest and the last that may be changed.
-/// If each of the reports lacks a `?`, or each of `all` fits as it is, then what is wrong is each of the places: what mends
-/// one of them stays, and the report says what the nearest declaration is, unless one `?` is enough for all.
+/// The reports `users` become the first of them, which names what is `all`: the nearest and the last that may be changed. The edit is for that, or
+/// for the number that a variable begins with. If each of the reports lacks a `?`, or each of `all` fits as it is, then what is wrong is each of
+/// the places: what mends one of them stays, and the report says what the nearest declaration is, unless one `?` is enough for all.
 fn report_join(tc : TypeChecker, rs : Array[OneReport], users : Array[Int], all : Array[SourceUsers], missed : Map[String, Option[LocalVar]]) -> Unit {
   let r = rs[users[0]]
   let mut lack = true
-  for i in users { lack = lack && report_lacks_try(rs[i], missed) }
+  let mut literal = true
+  // Where a value cannot be made what is wanted there, a variable that begins with `0.0` may as well be a whole number.
+  let mut whole = false
+  let at : Array[String] = []
+  for i in users {
+    lack = lack && report_lacks_try(rs[i], missed)
+    literal = literal && edits_literal(rs[i].d)
+    whole = whole || rs[i].d.edits.is_empty()
+    at.extend(report_places(rs[i]))
+  }
   let change : Array[SourceUsers] = []
   for s in all { if !lack && !s.fits && !(s.src.kind is SrcTry) && !(want_shown(s.src, s.want) is TError) { change.push(s) } }
   let each = change.is_empty()
-  let at : Array[String] = []
-  for i in users { at.extend(report_places(rs[i])) }
-  let one = Diagnostic::{ ..r.d, edits: [] }
-  let mut fixit = r.d.fixit
+  let one = Diagnostic::{ ..r.d, edits: [], sources: [], unplaced: [] }
   let mut own : Array[String] = []
   for i in users {
     for e in rs[i].d.edits { if each || e.applicability != "maybe" { report_edit(one, e) } }
@@ -142,11 +150,16 @@ fn report_join(tc : TypeChecker, rs : Array[OneReport], users : Array[Int], all 
       r.named.extend(rs[i].named)
     }
   }
-  for x in own { fixit = fixit_or(fixit, x) }
+  let last = change.length() - 1
+  let mut to = last
+  for k, s in change { if src_begins(s.src) { to = k } }
+  let edit = each || !literal && src_edit(tc, one, change[to].src, change[to].want, whole=whole)
+  let mut fixit = fixit_own(if edit && !each { diag_anew(r.d, change[to].src) } else { r.d }, own, missed)
   for k, s in change {
-    let last = k == change.length() - 1
-    if k == 0 || last { fixit = fixit_or(fixit, src_shown(tc, s.src, s.want, r.d.file)); src_name_ty(r, s.src, s.want, at, last && src_edit(tc, one, s.src, s.want)) }
+    if k == 0 || k == to || k == last { fixit = fixit_or(fixit, src_shown(tc, s.src, s.want, r.d.file)); src_name_ty(r, s.src, s.want, at, k == to && edit) }
   }
+  // What mends the values stays where what they have in common has no edit.
+  if !edit { for i in users { for e in rs[i].d.edits { report_edit(one, e) } } }
   if each {
     for s in all {
       if s.src.kind is SrcTry && src_settled(s.src, missed) { break }
@@ -166,18 +179,4 @@ fn report_places(r : OneReport) -> Array[String] {
   let at = [diag_span_key(r.d)]
   for d in r.also { at.push(diag_span_key(d)) }
   at
-}
-
-///|
-/// Adds `e` to the edits of `d`, unless it has that, or one that writes over the same text.
-fn report_edit(d : Diagnostic, e : TextEdit) -> Unit {
-  for x in d.edits { if edits_touch(x, e) || x.line == e.line && x.col == e.col && tc_edit_key(x) == tc_edit_key(e) { return } }
-  d.edits.push(e)
-}
-
-///|
-/// Whether both write over the same text: in `f(1, f(2, 3))` what is too much in one call is within the other's.
-fn edits_touch(a : TextEdit, b : TextEdit) -> Bool {
-  let before = fn(l : Int, c : Int, m : Int, d : Int) -> Bool { l < m || l == m && c < d }
-  a.file == b.file && before(a.line, a.col, b.end_line, b.end_col) && before(b.line, b.col, a.end_line, a.end_col)
 }

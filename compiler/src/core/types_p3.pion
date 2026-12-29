@@ -5009,9 +5009,7 @@ fn make_default_arg_env(
         decl_span: empty_sp,
         decl_line: pj.span.line,
         ty_span: empty_sp,
-        ty_end_col: 0,
         init_span: empty_sp,
-        init_end_col: 0,
         is_unique: false,
         uniq_pre_inv: 0,
         is_send_clo: false,
@@ -9752,6 +9750,16 @@ fn tc_unknown_method_hint(
     return (alias_hint, alias_repl, alias_app)
   }
   if recv_ty is TParam(tp) { return ("`" + tp + "` has the methods of its bounds: add one that declares `" + method_name + "`, or check the name", "", "") }
+  let steps = if method_name.starts_with("to_") { number_steps(recv_ty, method_name) } else { "" }
+  if steps != "" {
+    let sure = built_in_tys(fn(t) { number_method(t) == method_name && number_holds(t, recv_ty) }).length() > 0
+    return ("write `." + steps + "()`", steps, if sure { "machine" } else { "maybe" })
+  }
+  let by = if recv_ty is TStrView { TString } else { TDouble }
+  let to = if by is TString { "to_string" } else if number_method(recv_ty) == "" { "" } else { number_steps(recv_ty, "to_double") }
+  if to != "" && tc_builtin_method_names(by).contains(method_name) {
+    return ("`" + method_name + "` is a method of a `" + ty_to_string(by) + "`: write `." + to + "()." + method_name + "`", to + "()." + method_name, "maybe")
+  }
   let is_builtin = tc_is_builtin_method_recv(recv_ty)
   let cands : Array[String] = if is_builtin {
     let base = tc_builtin_method_names(recv_ty)
@@ -9801,6 +9809,8 @@ fn check_binary_combine(
   frame : CheckBinaryFrame,
   lty : Ty,
   rty : Ty,
+  outer : Array[CheckBinaryFrame],
+  expected : Option[Ty],
 ) -> Ty {
   let op = frame.op
   let sp = frame.span
@@ -9822,16 +9832,7 @@ fn check_binary_combine(
   }
   if op == "&&" || op == "||" {
     if !ty_compat(TBool, lty) || !ty_compat(TBool, rty) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "operator `" + op + "` requires `Bool` operands",
-        "Bool",
-        ty_to_string(lty) + " and " + ty_to_string(rty),
-        tc_shadow_hint(env, if !ty_compat(TBool, lty) { frame.lhs } else { frame.rhs }, TBool, "use `Bool` operands with `" + op + "`"),
-      )
-      if !ty_compat(TBool, lty) { tc_sources(tc, env, frame.lhs, TBool, had=lty) } else { tc_sources(tc, env, frame.rhs, TBool, had=rty) }
+      tc_err_no_bool(tc, env, op, frame.lhs, frame.rhs, lty, rty, sp)
     }
     TBool
   } else if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
@@ -9900,8 +9901,7 @@ fn check_binary_combine(
       )
       tc_operand_sources(tc, env, frame, lty, rty, "ord")
     } else if !ty_compat(lty, rty) {
-      tc_err_ty(tc, env, frame.rhs, "comparison `" + op + "` operand type mismatch", lty, rty, tc_no_else_hint(tc, env, frame.lhs, "compare values of the same type"), at=sp)
-      tc_sources(tc, env, frame.lhs, rty, had=lty)
+      ignore(tc_err_operands(tc, env, [frame.lhs, frame.rhs], op, "comparison `" + op + "` operand type mismatch", lty, rty, tc_no_else_hint(tc, env, frame.lhs, "compare values of the same type"), sp, true))
     } else if op == "==" || op == "!=" {
       tc_refine_eq_open_options(tc, env, frame.lhs, lty, frame.rhs, rty, "`" + op + "`")
     }
@@ -9921,9 +9921,9 @@ fn check_binary_combine(
         tc_err_ty(tc, env, frame.rhs, "shift operator `" + op + "` count must be `Int`", TInt, rty, "use an `Int` shift count for `" + op + "`", at=sp)
       }
     } else if !ty_compat(lty, rty) {
-      tc_err_ty(tc, env, frame.rhs, "binary operator `" + op + "` operand type mismatch", lty, rty, "use matching operand types for `" + op + "`", at=sp)
-      if op_ty_satisfies(tc, kind, rty) { tc_sources(tc, env, frame.lhs, rty, had=lty) }
-      return TError
+      let (want, guess) = chain_wants(tc, outer, expected, op, sp)
+      let ty = tc_err_operands(tc, env, [frame.lhs, frame.rhs], op, "binary operator `" + op + "` operand type mismatch", lty, rty, "use matching operand types for `" + op + "`", sp, op_ty_satisfies(tc, kind, rty), want=want, guess=guess)
+      return if ty is TString && !(want is TString) && !text_stays(tc, outer, sp) { TError } else { ty }
     }
     lty
   }
@@ -9951,6 +9951,71 @@ fn tc_refine_eq_open_options(
       tc_refine_fn_values(tc, env, rhs, filled, "right operand of " + op_desc + " type mismatch")
     }
   }
+}
+
+///|
+/// Reports that the two operands `es` of `op` at `sp`, a `lty` and a `rty`, are not of one type: the left one if that is not
+/// a `want`, or else only it can be made fit, and the right one otherwise. A `want` that is only a `guess` is no reason for one that cannot be made fit
+/// if the other can. `ok`: the operator takes a `rty`. The type of both if one can be made fit.
+fn tc_err_operands(
+  tc : TypeChecker, env : Env, es : Array[Expr], op : String, message : String, lty : Ty, rty : Ty, fixit : String, sp : Span, ok : Bool,
+  want~ : Ty = TError, guess~ : Bool = false,
+) -> Ty {
+  let fits = ty_compat(want, lty)
+  if ok && !fits && !ty_compat(want, rty) && number_method(want) != "" {
+    // Both are written as what is wanted of the whole.
+    let fit = value_fit(tc, ETuple(es, sp), TTuple([want, want]), TTuple([lty, rty]))
+    if fit_exact(fit) {
+      tc_err(tc, sp, "E_TYPE_MISMATCH", message, ty_to_string(want), ty_to_string(lty) + " and " + ty_to_string(rty), fit_hint(fit, want, lty, fixit))
+      tc_add_fit(tc, fit)
+      return want
+    }
+  }
+  let (first, second) = (fit_exact(value_fit(tc, es[0], rty, lty, op=op)), fit_exact(value_fit(tc, es[1], lty, rty, op=op)))
+  let wanted = fits != ty_compat(want, rty) && !(guess && first != second && first == fits)
+  let left = ok && if wanted { !fits } else { first && !second }
+  let (k, want, found) = if left { (0, rty, lty) } else { (1, lty, rty) }
+  tc_err_ty(tc, env, es[k], message, want, found, fixit, at=sp, op=op)
+  if ok { tc_sources(tc, env, es[1 - k], found, had=want) }
+  if fit_exact(value_fit(tc, es[k], want, found, op=op)) { want } else { TError }
+}
+
+///|
+/// Whether what is around the operator just reported at `sp` within `outer` is told with a `String` as its value: the next operand of `"a" + n + m`
+/// is, and all where the text is from a declaration, whose uses show whether that is right. Else it may be the text that is wrong.
+fn text_stays(tc : TypeChecker, outer : Array[CheckBinaryFrame], sp : Span) -> Bool {
+  let n = outer.length()
+  if n > 0 && outer[n - 1].op == "+" && outer[n - 1].state == 0 { return true }
+  for s in tc_last_sources(tc, sp).unwrap_or([]) { if s.had is TString { return true } }
+  false
+}
+
+///|
+/// The type that is wanted of the value of `op` at `sp` within `outer`, where the whole is to be an `expected`, and whether it is only a guess.
+/// `TError` if what is beside it or what it is given to says little, or if an operator there gives nothing of that type.
+fn chain_wants(tc : TypeChecker, outer : Array[CheckBinaryFrame], expected : Option[Ty], op : String, sp : Span) -> (Ty, Bool) {
+  if outer.length() > TERMS_AT_MOST { return (TError, false) }
+  let kinds = [op_kind(op)]
+  let given = fn(t : Ty) -> Ty { for k in kinds { if !op_ty_satisfies(tc, k, t) { return TError } }; t }
+  for i in 1..=outer.length() {
+    let f = outer[outer.length() - i]
+    if op_gives_bool(f.op) || f.op == "<<" || f.op == ">>" { return (TError, false) }
+    if f.state == 1 { return (if says_little(tc, f.lhs) { TError } else { given(f.operand_ty) }, false) }
+    kinds.push(op_kind(f.op))
+  }
+  let whole = if outer.length() > 0 { outer[0].span } else { sp }
+  (if for_number(tc, whole) { TError } else { given(expected.unwrap_or(TError)) }, only_guessed(tc, whole, expected))
+}
+
+///|
+/// Reports that not both operands of `op` at `sp`, a `lty` and a `rty`, are a `Bool`.
+fn tc_err_no_bool(tc : TypeChecker, env : Env, op : String, lhs : Expr, rhs : Expr, lty : Ty, rty : Ty, sp : Span) -> Unit {
+  let (e, had) = if ty_compat(TBool, lty) { (rhs, rty) } else { (lhs, lty) }
+  let fit = value_fit(tc, ETuple([lhs, rhs], sp), TTuple([TBool, TBool]), TTuple([lty, rty]))
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "operator `" + op + "` requires `Bool` operands", "Bool", ty_to_string(lty) + " and " + ty_to_string(rty),
+    tc_shadow_hint(env, e, TBool, fit_hint(fit, TBool, had, "use `Bool` operands with `" + op + "`")))
+  tc_add_fit(tc, fit)
+  tc_sources(tc, env, e, TBool, had=had)
 }
 
 ///|
@@ -10014,15 +10079,7 @@ fn check_binary_chain(
             let rty = check_expr(tc, env, rhs, Some(TBool))
             // Resolve the right operand before dropping the pattern bindings.
             if !ty_compat(TBool, lty) || !ty_compat(TBool, rty) {
-              tc_err(
-                tc,
-                sp,
-                "E_TYPE_MISMATCH",
-                "operator `&&` requires `Bool` operands",
-                "Bool",
-                ty_to_string(lty) + " and " + ty_to_string(rty),
-                tc_shadow_hint(env, rhs, TBool, "use `Bool` operands with `&&`"),
-              )
+              tc_err_no_bool(tc, env, op, lhs, rhs, lty, rty, sp)
             }
             env_pop(env)
             cur_ty = TBool
@@ -10043,7 +10100,9 @@ fn check_binary_chain(
             op != "<=" &&
             op != ">" &&
             op != ">="
-          let lhs_exp : Option[Ty] = if is_arith_or_bit { cur_exp } else { None }
+          // What the whole is to be is no type for an operand if `op` gives none of that: it lacks the `Some(...)` then, not they.
+          let given = match cur_exp { None | Some(TInt) => true; Some(t) => op_ty_satisfies(tc, op_kind(op), t) }
+          let lhs_exp : Option[Ty] = if is_arith_or_bit && given { cur_exp } else { None }
           let lhs_soft = is_arith_or_bit && cur_soft
           let lhs_needs_rhs = ((op == "==" || op == "!=") && expr_needs_rhs_ty_hint(tc, Some(env), lhs)) ||
             (is_arith_or_bit &&
@@ -10131,7 +10190,7 @@ fn check_binary_chain(
           _ => tc.shift_rhs_infer.set(span_idx_intern_base(tc.span_idx, sp), rty)
         }
       }
-      cur_ty = check_binary_combine(tc, env, frame, lty, rty)
+      cur_ty = check_binary_combine(tc, env, frame, lty, rty, frames, root_expected)
       if tc.record_analyze || env.record_pir_tys {
         tc.expr_tys.set(span_idx_intern_base(tc.span_idx, sp), cur_ty)
       }
@@ -10153,7 +10212,7 @@ fn check_binary_chain(
       let rty = frame.operand_ty
       let lty = cur_ty
       let _ = frames.pop()
-      cur_ty = check_binary_combine(tc, env, frame, lty, rty)
+      cur_ty = check_binary_combine(tc, env, frame, lty, rty, frames, root_expected)
       if tc.record_analyze || env.record_pir_tys {
         tc.expr_tys.set(span_idx_intern_base(tc.span_idx, sp), cur_ty)
       }
@@ -13479,23 +13538,11 @@ fn check_expr(
       EInt(raw, lsp) =>
         match expected {
           Some(TUInt) | Some(TUInt64) | Some(TInt8) => ()
-          _ => {
-            tc_check_int_literal(tc, raw, TInt, lsp)
-            return TInt
-          }
+          _ => return tc_check_int_literal(tc, raw, TInt, lsp, want=expected, soft=soft_exp)
         }
-      EInt64(raw, lsp) => {
-        tc_check_int_literal(tc, raw, TInt64, lsp)
-        return TInt64
-      }
-      EUInt(raw, lsp) => {
-        tc_check_int_literal(tc, raw, TUInt, lsp)
-        return TUInt
-      }
-      EUInt64(raw, lsp) => {
-        tc_check_int_literal(tc, raw, TUInt64, lsp)
-        return TUInt64
-      }
+      EInt64(raw, lsp) => return tc_check_int_literal(tc, raw, TInt64, lsp)
+      EUInt(raw, lsp) => return tc_check_int_literal(tc, raw, TUInt, lsp)
+      EUInt64(raw, lsp) => return tc_check_int_literal(tc, raw, TUInt64, lsp)
       _ => ()
     }
   }
@@ -14275,21 +14322,11 @@ fn check_expr_inner(
         Some(TInt8) => TInt8
         _ => TInt
       }
-      tc_check_int_literal(tc, raw, lt, lsp)
-      lt
+      tc_check_int_literal(tc, raw, lt, lsp, want=expected, soft=soft_exp)
     }
-    EInt64(raw, lsp) => {
-      tc_check_int_literal(tc, raw, TInt64, lsp)
-      TInt64
-    }
-    EUInt(raw, lsp) => {
-      tc_check_int_literal(tc, raw, TUInt, lsp)
-      TUInt
-    }
-    EUInt64(raw, lsp) => {
-      tc_check_int_literal(tc, raw, TUInt64, lsp)
-      TUInt64
-    }
+    EInt64(raw, lsp) => tc_check_int_literal(tc, raw, TInt64, lsp)
+    EUInt(raw, lsp) => tc_check_int_literal(tc, raw, TUInt, lsp)
+    EUInt64(raw, lsp) => tc_check_int_literal(tc, raw, TUInt64, lsp)
     EDouble(_, _) =>
       match expected {
         Some(TFloat) => TFloat
@@ -14333,7 +14370,7 @@ fn check_expr_inner(
     EUnary(op, inner, sp) => check_unary_expr(tc, env, op, inner, sp, expected, soft_exp~)
     EBinary(_, _, _, _) => check_binary_chain(tc, env, expr, expected, root_soft=soft_exp)
     ECall(callee, args, sp) => tc_unless_missed(tc, check_call_expr(tc, env, expr, callee, args, sp, expected, soft_exp~), sp)
-    EField(obj, field_name, sp) => check_field_expr(tc, env, obj, field_name, sp)
+    EField(obj, field_name, sp) => check_field_expr(tc, env, obj, field_name, sp, expected)
     EMethodCall(obj, method_name, args, sp) =>
       tc_unless_missed(tc, check_method_call_expr(tc, env, obj, method_name, args, sp, expected, soft_exp~), sp)
     EIndex(obj, idx, sp) => check_index_expr(tc, env, obj, idx, sp, expected)

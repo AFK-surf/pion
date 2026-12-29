@@ -1,0 +1,196 @@
+///|
+// How a value of one type is written as one of another: the literal `3` as `3L`, an `Int` with a `.to_string()`.
+
+///|
+/// How the literal `e` is written as a `want`: `3L` for an `Int64`, `'a'` for the `"a"` that is to be a `Char`. "" if it cannot be. It is an
+/// operand of `op`, if that is not "", and under a `-` if it is `negative`.
+fn literal_as(e : Expr, want : Ty, op : String, negative~ : Bool = false) -> String {
+  match e {
+    EDouble(s, _) if want is TFloat => s + "f"
+    EFloat(s, _) if want is TDouble => slice_str(s, 0, s.length() - 1)
+    // `2.0` is `2`, but `n / 2.0` is not `n / 2`.
+    EDouble(_, _) | EFloat(_, _) if op != "" || want is TString => ""
+    EString(s, _) | EChar(s, _) | EByte(s, _) => {
+      // A character has its escape as it is written, a text the one that it stands for.
+      let escape = !(e is EString(_, _)) && s.length() == 2 && s.code_unit_at(0) == 92
+      let c = if escape { s } else { char_text(s, if want is TString { 34 } else { 39 }) }
+      match want {
+        _ if c == "" => ""
+        TChar => "'" + c + "'"
+        TString if e is EChar(_, _) => "\"" + c + "\""
+        TByte if escape || s.length() == 1 => "b'" + c + "'"
+        // `s.code_unit_at(i) == "a"`
+        TInt if s.length() == 1 && e is EString(_, _) && op_gives_bool(op) => "'" + c + "'.to_int()"
+        _ => ""
+      }
+    }
+    _ => number_as(whole_number(e), want, negative)
+  }
+}
+
+///|
+/// The whole number `s`, under a `-` if it is `negative`, as a `want`, "" if none is that.
+fn number_as(s : String, want : Ty, negative : Bool) -> String {
+  if s == "" { return "" }
+  let (digits, hex) = int_literal_digits(s)
+  let fits = fn(bits : Int, signed : Bool) -> Bool { int_literal_fits(digits, hex, negative, bits, signed) }
+  match want {
+    TInt if fits(32, true) => s
+    TInt8 if fits(8, true) => s
+    TInt64 if fits(64, true) => s + "L"
+    TUInt if fits(32, false) => s + "U"
+    TUInt64 if fits(64, false) => s + "UL"
+    TByte if fits(8, false) => s + ".to_byte()"
+    TDouble if !hex => s + ".0"
+    TFloat if !hex => s + ".0f"
+    TString => "\"" + s + "\""
+    _ => ""
+  }
+}
+
+///|
+/// So many operands of a value are looked at at most.
+let TERMS_AT_MOST : Int = 100
+
+///|
+/// Whether the `es`, each a `found`, are written as a `want` by what they are reckoned from: where that is nothing but literals that can be, as in
+/// `60 * 60` or `1 << n`, or where a quotient in one of them has a fraction that a `want` would keep, as in `a / b * 100`.
+fn terms_apart(es : Array[Expr], want : Ty, found : Ty) -> Bool {
+  let real = want is TDouble || want is TFloat
+  let number = number_method(want) != ""
+  let todo = es.copy()
+  let mut more = TERMS_AT_MOST * es.length()
+  let mut literal = true
+  let mut cuts = false
+  while todo.pop() is Some(e) {
+    more = more - 1
+    match e {
+      _ if more < 0 => return false
+      EUnary("-", x, _) if number => todo.push(x)
+      EBinary(op, x, _, _) if number && !real && (op == "<<" || op == ">>") => todo.push(x)
+      EBinary(op, x, y, _) if number && (!real || op.length() == 1 && "+-*/".contains(op)) => { cuts = cuts || real && op == "/"; todo.extend([x, y]) }
+      _ => literal = literal && literal_as(e, want, "+") != ""
+    }
+  }
+  literal || cuts && !(found is TDouble) && !(found is TFloat)
+}
+
+///|
+/// What gives the value of the branches or the arms of `e`, if each is written as a `want` on its own: where all of them are nothing but
+/// literals, or one has such a quotient.
+fn ends_apart(tc : TypeChecker, e : Expr, want : Ty, found : Ty) -> Array[Expr] {
+  let ends : Array[Expr] = []
+  let todo = [e]
+  while todo.pop() is Some(x) {
+    match value_expr(x) {
+      EIf(_, yes, Some(no), sp) => todo.extend([no, EBlock(yes, sp)])
+      EMatch(_, arms, _) => { for i in 1..=arms.length() { todo.push(arms[arms.length() - i].body) } }
+      EBlock(ss, _) if ss.length() > 0 && ss[ss.length() - 1] is SReturn(_, _) => ()
+      ECall(EIdent(f, _), _, _) if f == "panic" || f == "abort" || tc.fns.get(f) is Some(x) && x.ret_ty is TNever => ()
+      at => ends.push(at)
+    }
+  }
+  if terms_apart(ends, want, found) { ends } else { [] }
+}
+
+///|
+/// Whether all that the edits of `d` do is to write literals as ones of another type, which they may well have been meant to be: `0L` for `0` and `"a"`
+/// for `'a'`, but neither `"0"` for `0` nor `0` for `0L`.
+fn edits_literal(d : Diagnostic) -> Bool {
+  for e in d.edits {
+    let text = e.replacement
+    if text == "" { return false }
+    let (first, last) = (text.code_unit_at(0), text.code_unit_at(text.length() - 1))
+    // `0L` or `0.5`, `'a'` or `b'a'`, `"a"`
+    let number = first >= 48 && first <= 57 && (last > 57 || text.contains("."))
+    if !(number || first == 39 || first == 98 || first == 34 && d.found.contains("Char")) { return false }
+  }
+  d.edits.length() > 0
+}
+
+///|
+/// Whether something may be written right behind `e`.
+fn value_bare(e : Expr) -> Bool {
+  match e {
+    EIdent(_, _) | EField(_, _, _) | EIndex(_, _, _) | ECall(_, _, _) | EMethodCall(_, _, _, _) | ETry(_, _) | EUnary("await", _, _) => true
+    EInt(_, _) | EBool(_, _) | EString(_, _) | EInterp(_, _) | EChar(_, _) | EArrayLit(_, _) | EStructLit(_, _, _, _) => true
+    _ => false
+  }
+}
+
+///|
+/// The only character in `s`, as it is written between two `quote`s. "" if there are more.
+fn char_text(s : String, quote : Int) -> String {
+  if s == "" || utf8_valid_scalar_len(s, 0) != s.length() { return "" }
+  match s.code_unit_at(0) {
+    0 => "\\0"
+    9 => "\\t"
+    10 => "\\n"
+    13 => "\\r"
+    92 => "\\\\"
+    c => if c < 32 || c == 127 { "" } else if c == quote { "\\" + s } else { s }
+  }
+}
+
+///|
+/// The method that makes a `want` of a `found`, "" if there is none, and whether it cuts off nothing of any.
+fn convert_method(tc : TypeChecker, found : Ty, want : Ty, op : String) -> (String, Bool) {
+  let (to, exact) = match (found, want) {
+    // `"7"` is not what `7` is compared with.
+    (_, TString) => return (if tc_has_to_string(tc, found) && (!op_gives_bool(op) || found is TChar || found is TStrView) { "to_string" } else { "" }, true)
+    (TArray(t), TImmArray(w)) | (TFixedArray(t), TImmArray(w)) if ty_compat(w, t) => ("to_imm", true)
+    (TImmArray(t), TArray(w)) if ty_compat(w, t) => ("to_array", true)
+    (TBytes, TImmBytes) => ("to_imm", true)
+    (TBytesView, TImmBytes) | (TImmBytesView, TImmBytes) => ("to_imm_bytes", true)
+    (TString, TBytes) | (TImmBytes, TBytes) | (TBytesView, TBytes) | (TImmBytesView, TBytes) => ("to_bytes", true)
+    (TChar, TInt) => ("to_int", true)
+    (TBool, TInt) if !op_gives_bool(op) => ("to_int", true)
+    _ => (if number_method(found) == "" { "" } else { number_method(want) }, number_holds(want, found))
+  }
+  (if to == "" { "" } else { number_steps(found, to) }, exact)
+}
+
+///|
+/// The method `to` of a `found`, or for a number without it the way by others: `to_int().to_int64` for a `Byte`. "" if there is none.
+fn number_steps(found : Ty, to : String) -> String {
+  let has = fn(t : Ty, m : String) -> Bool { tc_builtin_method_names(t).contains(m) }
+  if has(found, to) { return to }
+  if number_method(found) == "" && !(found is TBool) && !(found is TChar) { return "" }
+  // At best by one that holds each number of type `found`.
+  for holds in [true, false] {
+    for t in [TInt64, TUInt64, TInt, TDouble] {
+      let by = number_method(t)
+      if (!holds || number_holds(t, found)) && has(found, by) && has(t, to) { return by + "()." + to }
+    }
+  }
+  // A `Byte` becomes a `UInt64` by two.
+  let on = if found is TInt { "" } else { number_steps(TInt, to) }
+  if on == "" { "" } else { "to_int()." + on }
+}
+
+///|
+/// The method of numbers that gives a `t`, "" if that is no number.
+fn number_method(t : Ty) -> String {
+  match t {
+    TInt => "to_int"
+    TInt64 => "to_int64"
+    TUInt => "to_uint"
+    TUInt64 => "to_uint64"
+    TInt8 => "to_int8"
+    TByte => "to_byte"
+    TDouble => "to_double"
+    TFloat => "to_float"
+    _ => ""
+  }
+}
+
+///|
+/// Whether each number of type `t` is one of type `wide` as well, but for what a whole one is rounded to.
+fn number_holds(wide : Ty, t : Ty) -> Bool {
+  match (wide, t) {
+    (TInt, TByte) | (TInt, TInt8) | (TInt64, TInt) | (TInt64, TUInt) | (TInt64, TByte) | (TInt64, TInt8) => true
+    (TUInt, TByte) | (TUInt64, TUInt) | (TUInt64, TByte) | (TDouble, _) => true
+    (TFloat, _) => !(t is TDouble)
+    _ => false
+  }
+}

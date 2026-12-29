@@ -557,7 +557,10 @@ compiler/
     `-0x1` is the `Int` `-1`, `-0x80000000` the `Int` minimum and `-0xFFFFFFFF` is refused, and an unsigned literal cannot be negative unless it is zero (`-1U` and `-0x1U` are refused, the bit pattern is `0xFFFFFFFFU`;
     `-0U` and `-0x0U` are `0`).
     A hex literal without a `-` is a bit pattern whose digits (leading zeros aside) fit the type's width (`0xFFFFFFFF` is the `Int` `-1`, `0x100000000` is refused).
-    A decimal `Int` literal in `2147483648..4294967295` gets a machine edit to the hex literal of the same 32-bit pattern (`2166136261` → `0x811C9DC5`).
+    A decimal `Int` literal in `2147483648..4294967295` gets a machine edit to the hex literal of the same 32-bit pattern (`2166136261` → `0x811C9DC5`), unless something else than an `Int` is wanted there.
+    Any other `Int` literal that does not fit gets a `"maybe"` edit to a literal of the number type that is wanted (`5000000000.0`), or where nothing shows that, of the first of `Int64` and `UInt64` that holds it (`5000000000L`), and is checked as one of that type.
+    Where an `Int64` is wanted that it does not fit either, the range of that is told.
+    Where an `Int` is wanted, only the `fixit` says how it would be written.
   - `Double`: `3.14`, scientific notation `1e-9`, `1.5E+3`
   - `Float` (alias `Float32`): IEEE-754 32-bit single-precision `1.5f`, `0.0f` (unsuffixed floating literals such as `1.0` or `-2.5` infer `Float` directly in `Float` expected-type contexts—`let : Float`, `Float` parameters/fields/returns—emitting 32-bit `s_<lit>` directly;
     non-literal `Double` values never implicitly convert to `Float` and require explicit `.to_float()`;
@@ -3395,24 +3398,58 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - A pattern that does not fit binds its names all the same.
     If it has fewer parts than there are, as many lower-case names in its scope that are not there are taken for those of the missing parts.
   - Of the branches of an `if` and the elements of an array literal, the one that does not fit the wanted type is reported, where its value is written.
-  - Where an `Option` is wanted and the value has the type that it would hold, the `fixit` says to write `Some(...)` around it.
-    So it is with `Ok(...)` and `Err(...)` for what a function returns, an arm of a `match`, a branch of an `if` or an element of an array literal.
-    For a `Unit` it says to end with `Ok(())`.
-    What an `Ok(...)` holds may lack a `Some(...)` as well, where a `Result[Option[T], E]` is wanted.
+    So is a `return` of a closure, and then the closure is taken to return what is wanted.
+  - Where little makes a value one of the type that is wanted, the `fixit` says what, and `"maybe"` `edits` write it:
+    - `Some(...)`, `Ok(...)` or `Err(...)` around it, also around what an `Ok(...)` holds where a `Result[Option[T], E]` is wanted, no `Some(...)` where it is too much, or `Ok(...)` instead of `Some(...)`.
+      A `#try` enum (§3.8) has its first variant there, as in `Exit::Done(...)`, or the only other one that holds such a value, as in `Exit::Failed(...)`: where the first does not, and instead of an `Err(...)`.
+      An `Err(...)` with a `String` becomes `None` where an `Option` is wanted: what it says is no value.
+      It goes along with what makes the value one of the type that is held there, as in `Some(n.to_int64())` or `Ok(0.0)`, but not with what makes it a `Bool`.
+    - A literal of that type: `3L`, `3.0`, `'a'`, `3` for an `Int8` as for an `Int`, or `0x1F.to_byte()` for a `Byte`, which has none for a number.
+      A number that the type does not have, as `5000000000L` where a `UInt` is wanted, gets neither this nor a conversion, which would cut it off.
+      For `2.0` it is `2` where that is the value itself.
+      Beside an operator only the `fixit` says so, as `n / 2` cuts off what `n / 2.0` does not.
+      The numbers that a value is reckoned from are written so, as in `60L * 60L`, and so are the branches of an `if` or the arms of a `match` if they are nothing else.
+    - A conversion that loses nothing, but that a whole number may be rounded as a `Double` or a `Float`, such as `.to_int64()`, `.to_double()` and `.to_string()`, and `()` behind a function without parameters.
+      One that may cut something off, such as `.to_int()` for an `Int64`, is only in the `fixit`.
+      A quotient of whole numbers that is wanted as a `Double` gets it at its operands, as in `a.to_double() / b.to_double()`: behind the whole it would come when the fraction is lost.
+      A number without such a method goes by others, as in `b.to_int().to_int64()` for a `Byte`: a call of the method that it lacks has an edit that writes this, `"machine"` if it loses nothing.
+      A method that only a `Double` has gets `.to_double()` before it on a whole number, as in `n.to_double().sqrt()`, and one that only a `String` has a `.to_string()` on a `StrView`.
+      Where the call of a method is missing, as in `xs.length`, it is `()` if that needs no more, and where a function is wanted the closure that calls it, as in `fn(v) { x.set(v) }`.
+      The parameters of that are named like those of the method, with a `2` behind a name that is in what stands before the `.`, as in `fn(v2) { v.set(v2) }`.
+      `StringBuilder::write_char` with an `Int`, as `s[i]` is, becomes `write_byte(s[i].to_byte())`, and `write_string` with a `String`.
+    - For a `Bool`, as a condition is, ` is Some(_)`, ` is Ok(_)`, ` is Exit::Done(_)` for a `#try` enum, ` != 0`, ` != ""` or `.length() > 0`.
+      Behind a `Result[Bool, E]` or such an enum it is a `?` where the function can hand on the error, which ` is Ok(true)` would drop.
+    - `Ok(())` at the end of a block without a value, and behind a `return`, where it is `None` for an `Option`.
+      A function that ends in no value, as in a `match` whose arms give none, but fills a variable or a parameter of the type that it returns last, as `out.push(x)` does, gets that at its end.
+    Each part of a tuple or an array literal, what a container is filled with, as the `0` of `Array::make(n, 0)` or `Map([("a", 0)])`, and what a closure returns, gets its own.
+    Of the two sides of an operator it is the one that is not of the type wanted of both, else the right one, unless only the left one can be mended so.
+    It is both if the whole has to be another number than either of them, unless no such operator gives one, as `&` gives no `Double`: nothing of the kind is asked of its operands then.
+    What follows is checked with the type that the operator, or the variable of a `for` over `0..<n`, has with that edit.
+    If that is a `String`, but none is wanted, and the text is not from a declaration, only the next operand is, as in `"a" + n + m`: it may be the text that is wrong.
+  - Where the branches of an `if`, the arms of a `match` or the elements of an array literal differ and no type is wanted, one that is written as `Some(...)`, `None`, `Ok(...)` or `Err(...)` is right, and the others lack that.
+    If none is, the `Option` or the `Result` is wrong, as `s.to_int()` in `if s == "" { 0 } else { s.to_int() }`: it was taken for what it holds.
+    An `into` parameter wants its type of them only if one of them is of it.
+    Of two types of numbers the first is right, unless only those before the other can be written as that without loss, as the `0` in `if c { 0 } else { n }` for an `Int64`.
+    What comes first is no more than a guess of what is wanted within the others: an operand that can be mended is changed rather than one that is not of that type.
+    A number without a suffix does not even say that: `if n == 0L { 0 } else { n * 1000 }` gets `0L` and `1000L`.
   - In a function whose result type is missing or not there, `?` and `return` are not compared with one, but show it: the `-> T` that is missing says what they hand back.
 - What one change mends is one entry: the first report, with the places of the others in its `fixit`, as `(also at 3:6, b.pion:4:7)`, at most 40 of them, and with the `edits` of all, but for one that writes over the text of another.
+  Of more than 100 `edits` only the `"machine"` ones stay: what a whole table of numbers without a suffix lacks, for example, is said in the `fixit`.
   A missing `import` or `mut` names no others, as it is written once.
   - A name that is not there: a type, trait, function, constant, variant, method, field, named argument or package in the whole package, a variable in one declaration.
   - What is written to without being `mut`: a variable or a field.
   - Values of the same wrong type for the same wanted type in one declaration: those that the function returns (its last value, `return`, `?`), those that one closure returns, those of the arms of other `match` expressions, and those in array literals.
+    If all of them have that type from one declaration, the edit is the one for that, as below.
   - Calls of one function with as many arguments and the same ones missing or too much, patterns of one variant with as many parts, and in one declaration patterns for another type than that of the same value.
   - A type without `Eq`, wherever it or what holds it is compared or derives `Eq`.
   - Values that are not of the type wanted there and have theirs from one declaration, which would have to be of the same type for each of them: a field, a parameter, a result, a constant, what a variant holds, or a local variable with a written type.
     A value is followed there through what it is made of: variables, fields, elements, operators, calls, patterns, `?`, and the ends of an `if`, a `match` or a block.
+    What would do without its `?` shows nothing of a declaration.
     An operator, an index, a `for`, a `"\{x}"`, and a field or a method that the value lacks may do with any of several types: the entry is for one that does for all of its places.
     The `fixit` also says what to declare, and where, as in ``or declare `P.name` (1:19) as `String` ``.
     What a generic `struct` or `enum` has written with a type parameter is told to be declared as that, `T`, where uses with different type arguments have only that in common.
-    If the declaration is in this package and the type is known, a `"maybe"` edit writes it over the whole of the old one, in place of those that mend one of the values.
+    If the declaration is in this package and the type is known, a `"maybe"` edit writes it over the whole of the old one, in place of those that mend the values.
+    Those stay if all that they do is to write literals as ones of the wanted type, as `0L` for `0`: the literals may well be what is wrong.
     A type is only proposed if it would do: the package is checked again as if the declarations had the types proposed for them, and then nothing may be told at a place where nothing is told now, nor at those of the entry.
     The types that the `edits` write are tried together, and so are those without an edit.
     A type is tried as it would be written there: none is proposed whose name is that of a type parameter there.
@@ -3421,7 +3458,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Where several do, so it goes with the first of them, and the `fixit` has the `_`, without an edit.
     Where an `Option` or a `Result` of anything is wanted, that of the declared type is tried, and then what the places take instead.
     That one type would not do says nothing of a type that leaves more open: where an `Array[String]` is wanted at one place, an `Array[Int]` at another and any `Array[_]` at the others, these are tried with the one and then with the other.
-    A function that would return an `Option` or a `Result` may then lack the `Some(...)` or the `Ok(...)` around some of its values.
+    A function that would return an `Option` or a `Result` may then lack the `Some(...)` or the `Ok(...)` around some of its values if another is written as one, as `None` is, or it has a `?`, unless each value that this is to mend has an edit of its own.
     Of two types for one declaration, the one for more places is proposed, or the other if that would not do.
     After 6 such checks, what is not known to do is not proposed.
     A declaration is right if no type for it would do.
@@ -3438,10 +3475,19 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Both sides of an operator only lack one if they hold the same type.
   Where `x` is short for `x=x` or `x: x`, the edit writes `x=x?` or `x: x?`; where a pipe goes into the value there is none.
   The default value of a parameter cannot have one.
+  Where no `?` can be, the `fixit` says to take out what is held, with `guard ... is Some(x) else { ... }` or `.unwrap_or(...)`, if it does not name `match` for that: there is no edit, as nothing shows what is to be done without it.
 - An edit that writes a declared type or a `?` is only there for a file without a syntax error, which would leave open where a type or a value ends.
 - Where the value of a function, a constant, a local variable or a parameter (its default value) is not of the type declared for it, the `fixit` names the declaration as well, with the type of the value.
   So it does where each branch or arm that gives the value is of the same other type.
+  The `edits` are those that mend the value, if there are any, unless they take away or exchange the variant that it is written as, like the `Some(n)` of a function that returns an `Int`: then the one for the declaration.
   It does not for a type that is not proposed, as said above, such as one that holds what the function returns itself, `[f()]` in `f`.
+  For a variable without a written type it says to give it a value of another type, if that is a number, or a list of nothing else: a `"maybe"` edit writes that as one, as `0L` in `let mut n = 0` or `Array::make(9, 0)`.
+  It writes `0` for `0.0` only where a value beside the variable has no edit of its own.
+  Such a number says little of the type that the variable is to have.
+  So this is tried, as said above, before any type for a declaration that would mend the same places, and is what is proposed if it does.
+  The numbers that the variable is reckoned with may then be told at new places, as the `1` in `n = n + 1`: the entry has their edits as well.
+  So may be a value that takes a conversion which may lose something, as a result that is returned as an `Int`: that has none.
+  It is not proposed if there are more of these than it has places, nor if each of its places has an edit of its own and there is one of these, or as many new places as its own.
   Only a function is said to return `Unit`, and not one that has a value to give: a `return` or a `?` gives one, nothing comes after its last `let`, or only an `else` is missing.
 - Repeats: type-checker diagnostics of a package with the same place, `code`, `message`, `expected` and `found` are one entry, with the `edits` of all of them.
   One in a file of a dependency is left out when the check of the dependency reports that `code` at that place.
@@ -3451,6 +3497,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `pionc check --fix` and `pionc lint --fix` apply only `"machine"` edits.
   Neither writes to a git dependency's checkout in the shared cache or to the standard library shipped with `pionc` (unless it is the target itself).
   Edits of one diagnostic never overlap: apply them from the last offset to the first.
+  In a file whose lines end with `\r\n`, those that an edit writes do so as well.
   Each distinct edit is attached once.
   All 12 agent error classes of `benchmarks/agent_eval` carry one:
   - `E_TYPE_MISMATCH` (a declared type, `"maybe"`) — a function body, or the value of a constant or a `let`, whose type contradicts the declared one: rewrites the declared type to that of the value, after which its uses may need edits.
@@ -3465,7 +3512,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_TYPE_MISMATCH` / `E_UNKNOWN_VARIANT` (a name that is not there, `"maybe"`) — writes the only name within Levenshtein distance 2 that can stand there (1 for a name of three letters):
     a type, function, constant, variable, variant, method, field or named argument.
   - `E_TYPE_MISMATCH` / `E_UNKNOWN_VARIANT` (a name the library renamed, `"machine"`) — writes the new name (§3.2 **Renamed names**).
-  - `E_TYPE_MISMATCH` (`panic(e)` or `abort(e)` with a name or a field that is no `String`, `"machine"`) — appends `.to_string()` where that is a method without parameters that returns a `String`, else removes the argument.
+  - `E_TYPE_MISMATCH` (`panic(e)` or `abort(e)` with an `e` that is no `String`, `"machine"`) — appends `.to_string()` where that is a method without parameters that returns a `String`, else removes `e` if it is a name or a field.
     Such a call used to compile and to stop like `panic()`.
   - `E_NON_EXHAUSTIVE` (`"maybe"`) — inserts the missing `match` arms (`panic`-bodied) before the first arm.
   - `E_PRIVATE_SYMBOL` (`"maybe"`) — inserts `pub ` at the target declaration.

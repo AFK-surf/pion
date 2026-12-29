@@ -1,0 +1,176 @@
+///|
+// What makes a value one of the type that is wanted: `Some(...)` around it, `.to_int64()` behind it, an `L` behind a
+// number. A report says it, and has the edit (`edit_place.pion`).
+
+///|
+/// `hint` says what to write, and `edits` have the text for what is at each place, which `$` in it stands for, and `\0` for a `$`.
+/// None: it may lose something, so it is not certain.
+struct ValueFit {
+  hint : String
+  edits : Array[TextEdit]
+}
+
+///|
+/// What makes `e`, a `found`, a `want`: `None` if that is not certain. It is an operand of `op`, if that is not "".
+fn value_fit(tc : TypeChecker, e : Expr, want : Ty, found : Ty, op~ : String = "") -> Option[ValueFit] {
+  if e is EMove(_, _) || e is EMutArg(_, _) { return None }
+  let at = value_expr(e)
+  let around = if value_bare(at) { "$" } else { "($)" }
+  let fit = fn(x : Expr, text : String, hint : String) -> Option[ValueFit] { Some(ValueFit::{ hint, edits: [text_edit_insert_maybe(expr_span(x), 0, text)] }) }
+  let (lacks, held) = ty_lacks(want, found)
+  let variant = if lacks == "" { try_wrapper(tc, want, found, expr_span(at).file) } else { lacks }
+  if variant != "" {
+    let hint = wrap_hint(variant, held, found)
+    if held != "" { return if at is ECall(c, xs, _) && xs.length() == 1 && wrapper_called(c) == held { fit(xs[0], variant + "($)", hint) } else { None } }
+    if !(found is TUnit) || at is EUnit(_) { return fit(at, variant + "($)", hint) }
+    // What is done here gives no value: one comes behind it.
+    if e is EBlock(ss, sp) { return fit_end(ss, sp, variant + "(())") }
+    return fit(at, "{ $; " + variant + "(()) }", hint)
+  }
+  if at is ECall(c, xs, sp) && xs.length() == 1 && src_part(found, wrapper_called(c)) is Some(t) { return fit_wrapped(tc, sp, wrapper_called(c), xs[0], want, t) }
+  if at is EIdent(_, _) && found is TFn(ps, r) && ps.is_empty() && ty_compat(want, r) { return fit(at, "$()", "call it: write `()` behind it") }
+  let (lit, sign) = if at is EUnary("-", x, _) && !(want is TString) { (x, "-") } else { (at, "") }
+  let text = literal_as(lit, want, op, negative=sign != "")
+  if text != "" { return fit(lit, text.replace("$", "\0"), "write `" + sign + text + "`") }
+  if want is TBool && (op == "!" || !op_gives_bool(op)) {
+    let asks = match found {
+      TOption(TBool) => " is Some(true)"
+      TResult(TBool, _) => " is Ok(true)"
+      TOption(_) => " is Some(_)"
+      TResult(_, _) => " is Ok(_)"
+      TInt => " != 0"
+      TString => " != \"\""
+      TEnum(_, _) if try_asks(tc, found, expr_span(at).file) is Some(first) => first
+      _ => if tc_builtin_method_names(found).contains("length") { ".length() > 0" } else { return None }
+    }
+    return fit(at, if op == "!" { "(" + around + asks + ")" } else { around + asks }, "write `" + asks.trim() + "` behind the `" + ty_shown(found) + "`")
+  }
+  let parts = value_parts(tc, at, want, found)
+  let (to, exact) = convert_method(tc, found, want, op)
+  if to != "" && parts.is_empty() {
+    let whole = whole_number(lit)
+    if !exact && whole != "" {
+      // `n / 2` cuts off what `n / 2.0` does not, so that is only said. No other whole number that is written there fits.
+      let text = number_as(whole, want, sign != "")
+      return if text == "" { None } else { Some(ValueFit::{ hint: "write `" + sign + text + "`", edits: [] }) }
+    }
+    let hint = "write `." + to + "()` behind the `" + ty_shown(found) + "`"
+    let loses = if want is TFloat { " to round it" } else if found is TDouble || found is TFloat { " to cut off the fraction" } else { " if it always fits" }
+    return if exact { fit(at, around + "." + to + "()", hint) } else { Some(ValueFit::{ hint: hint + loses, edits: [] }) }
+  }
+  let (edits, hints) : (Array[TextEdit], Array[String]) = ([], [])
+  let mut exact = true
+  for p in parts {
+    guard value_fit(tc, p.0, p.1, p.2) is Some(f) else { return None }
+    edits.extend(f.edits)
+    exact = exact && f.edits.length() > 0
+    let hint = f.hint.replace("write `", "`")
+    if hints.length() < 4 && !hints.contains(hint) { hints.push(if hints.length() == 3 { "and so on" } else { hint }) }
+  }
+  if hints.is_empty() { fit_held(tc, e, want, found) } else { Some(ValueFit::{ hint: (if hints[0].starts_with("`") { "write " } else { "" }) + hints.join(", "), edits: if exact { edits } else { [] } }) }
+}
+
+///|
+/// The digits of the whole number that the literal `e` is, `2` for `2L` and `2.0`. "" if it is none.
+fn whole_number(e : Expr) -> String {
+  match e {
+    EInt(s, _) => s
+    EInt64(s, _) | EUInt(s, _) => slice_str(s, 0, s.length() - 1)
+    EUInt64(s, _) => slice_str(s, 0, s.length() - 2)
+    EDouble(s, _) | EFloat(s, _) if s.split(".").length() == 2 && s.split(".")[1].replace("0", "").replace("f", "") == "" => s.split(".")[0].to_string()
+    _ => ""
+  }
+}
+
+///|
+/// What makes `e`, a `found`, what a `want` holds, and its variant around that: `Some(n.to_int64())`.
+fn fit_held(tc : TypeChecker, e : Expr, want : Ty, found : Ty) -> Option[ValueFit] {
+  let at = expr_span(value_expr(e))
+  let held = held_hint(tc, found, want, made=true)
+  // Nobody takes out of a `Some(...)` what is written there.
+  if held != "" { return if src_wraps(e, found) { None } else { Some(ValueFit::{ hint: held, edits: [] }) } }
+  guard !(found is TOption(_) || found is TResult(_, _)) && try_value_ty(tc, want) is Some(w) && !(w is TBool) && value_fit(tc, e, w, found) is Some(f) else { return None }
+  let around = tc_wrapper(tc, want, w, at.file) + "("
+  let edits = f.edits.copy()
+  let whole = text_edit_insert_maybe(at, 0, around + "$)")
+  if edits.length() == 1 && edits[0].line == whole.line && edits[0].col == whole.col && edits[0].end_col == whole.end_col {
+    edits[0] = TextEdit::{ ..whole, replacement: around + edits[0].replacement + ")" }
+  } else if edits.length() > 0 { edits.push(whole) }
+  let hint = match f.hint {
+    // `write `0.0``, `write `Some(...)` around it`
+    h if f.edits.length() == 1 && !f.edits[0].replacement.contains("$") => slice_str(h, 0, h.length() - 1).replace("write `", "write `" + around) + ")`"
+    h if h.contains("(...)`") => h.replace("write `", "write `" + around).replace("(...)`", "(...))`")
+    h => "write `" + around + "...)` around it, and " + h.replace("write `", "`")
+  }
+  Some(ValueFit::{ hint, edits })
+}
+
+///|
+/// The edits that make the value `e` of a variable, a `found`, a `want` that is as good to begin with: not `"0"` for `0`, and `0` for `0.0` only
+/// if it may be `whole`. `None` if there are none that lose nothing.
+fn value_mends(tc : TypeChecker, e : Expr, want : Ty, found : Ty, whole~ : Bool = false) -> Option[Array[TextEdit]] {
+  if ty_has_unresolved(want) || ty_has_unresolved(found) || want is TString && src_number(e, found) { return None }
+  // Any other `return` of a closure would have to be written anew as well.
+  if e is EClosure(_, _, body, _) && stmts_have_val_return(body) && !(body[0] is SReturn(_, _)) { return None }
+  match value_fit(tc, e, want, found, op=if whole { "" } else { "+" }) { Some(f) if f.edits.length() > 0 => Some(f.edits); _ => None }
+}
+
+///|
+/// What `e`, a `found`, lacks to be a `want`: parts of a tuple, an array or another container, the numbers that it is reckoned from, or what
+/// a closure gives. Each with its type, behind the one that is wanted.
+fn value_parts(tc : TypeChecker, e : Expr, want : Ty, found : Ty) -> Array[(Expr, Ty, Ty)] {
+  let out : Array[(Expr, Ty, Ty)] = []
+  match (e, want, found) {
+    (ETuple(es, _), TTuple(ws), TTuple(fs)) if ws.length() == es.length() && fs.length() == es.length() => {
+      for i, x in es { if !ty_compat(ws[i], fs[i]) { out.push((x, ws[i], fs[i])) } }
+    }
+    (EArrayLit(es, _), TArray(w), TArray(f)) | (EArrayLit(es, _), TFixedArray(w), TFixedArray(f)) | (EArrayLit(es, _), TImmArray(w), TImmArray(f)) => {
+      for x in es {
+        let ty = lit_ty(tc, if x is EUnary("-", n, _) { n } else { x }).unwrap_or(f)
+        if !ty_compat(w, ty) { out.push((x, w, ty)) }
+      }
+    }
+    (EBinary(op, a, b, _), _, _) if terms_apart([e], want, found) => {
+      for x in if op == "<<" || op == ">>" { [a] } else { [a, b] } {
+        let of = value_parts(tc, value_expr(x), want, found)
+        if of.is_empty() { out.push((x, want, found)) } else { out.extend(of) }
+      }
+    }
+    (EUnary("-", x, _), _, _) if terms_apart([e], want, found) => return value_parts(tc, value_expr(x), want, found)
+    (EIf(_, _, _, _), _, _) | (EMatch(_, _, _), _, _) => { for x in ends_apart(tc, e, want, found) { out.push((x, want, found)) } }
+    (ECall(c, xs, _), _, _) if call_holds(c, xs, want, found) is Some(x) => out.push(x)
+    (EClosure(ps, TyMissing(_), body, sp), TFn(ws, w), TFn(fs, f)) if ps.length() == ws.length() && ps.length() == fs.length() => {
+      guard fn_ty_as_written(ps, ws, w) is TFn(ws, w) && fn_ty_as_written(ps, fs, f) is TFn(fs, f) && ty_compat(TFn(ws, TError), TFn(fs, f)) else { return out }
+      out.push((if body.length() > 0 && body[body.length() - 1] is SReturn(Some(x), _) { x } else { EBlock(body, sp) }, w, f))
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// Whether `fit` has edits: what it says loses nothing.
+fn fit_exact(fit : Option[ValueFit]) -> Bool { fit is Some(f) && f.edits.length() > 0 }
+
+///|
+/// The fix-it for a `found` where a `want` is needed: that of `fit`, or `base`.
+fn fit_hint(fit : Option[ValueFit], want : Ty, found : Ty, base : String) -> String {
+  match fit { Some(f) => f.hint; None => tc_wrap_hint(want, found, base) }
+}
+
+///|
+/// Reports `message` at `at`: `e` is a `found`, and a `want` is needed. `fixit` says what to do if nothing makes it one.
+fn tc_err_fit(tc : TypeChecker, at : Span, message : String, e : Expr, want : Ty, found : Ty, fixit : String) -> Unit {
+  let fit = value_fit(tc, e, want, found)
+  tc_err(tc, at, "E_TYPE_MISMATCH", message, ty_to_string(want), ty_to_string(found), fit_hint(fit, want, found, fixit))
+  tc_add_fit(tc, fit)
+}
+
+///|
+/// The report just made has the edits of `fit`, if it says what they do.
+fn tc_add_fit(tc : TypeChecker, fit : Option[ValueFit]) -> Unit {
+  guard fit is Some(f) && tc.diagnostics.length() > 0 else { return }
+  let d = tc.diagnostics[tc.diagnostics.length() - 1]
+  if d.fixit != tc_display_diag_str(tc, f.hint) { return }
+  if tc_last_sources(tc, span_new(d.file, d.line, d.col)) is Some(_) { d.unplaced.extend(f.edits) }
+}

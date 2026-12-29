@@ -46,13 +46,21 @@ fn diags_once(tc : TypeChecker, found : Array[Diagnostic], blocked : Map[String,
   let out : Array[Diagnostic] = []
   for r in rs {
     if r.gone { continue }
-    let (d, n) = (r.d, r.also.length())
+    let d = r.d
     // An `import` or a `mut` is written once, wherever else it is missed.
-    if n == 0 || d.mend.starts_with("import ") || d.mend.starts_with("mut ") || d.mend.starts_with("swap ") { out.push(d); continue }
+    if d.mend.starts_with("import ") || d.mend.starts_with("mut ") || d.mend.starts_with("swap ") { out.push(d); continue }
+    let named = Map([(place_shown(d.file, d.line, d.col, d.file), true)])
     let there : Array[String] = []
-    for i, x in r.also { if i < ALSO_AT_MOST { there.push(place_shown(x.file, x.line, x.col, d.file)) } }
-    let more = if n > ALSO_AT_MOST { " and " + (n - ALSO_AT_MOST).to_string() + " more" } else { "" }
-    out.push(Diagnostic::{ ..d, fixit: d.fixit + " (also at " + there.join(", ") + more + ")" })
+    let mut more = 0
+    for x in r.also {
+      let at = place_shown(x.file, x.line, x.col, d.file)
+      if named.contains(at) { continue }
+      named.set(at, true)
+      if there.length() < ALSO_AT_MOST { there.push(at) } else { more = more + 1 }
+    }
+    if there.is_empty() { out.push(d); continue }
+    let rest = if more > 0 { " and " + more.to_string() + " more" } else { "" }
+    out.push(Diagnostic::{ ..d, fixit: d.fixit + " (also at " + there.join(", ") + rest + ")" })
   }
   out
 }
@@ -81,7 +89,7 @@ fn reports_joined(tc : TypeChecker, found : Array[Diagnostic], blocked : Map[Str
         i
       }
       None => {
-        rs.push(OneReport::{ d: Diagnostic::{ ..d, edits: [] }, also: [], sources: d.sources, named: [], gone: false })
+        rs.push(OneReport::{ d: Diagnostic::{ ..d, edits: [] }, own: d.edits, also: [], sources: d.sources, named: [], gone: false })
         rs.length() - 1
       }
     }
@@ -94,37 +102,14 @@ fn reports_joined(tc : TypeChecker, found : Array[Diagnostic], blocked : Map[Str
 }
 
 ///|
+/// A place, as it is named in a report about `file`.
+fn place_shown(at : String, line : Int, col : Int, file : String) -> String {
+  (if at == file { "" } else { at.split("/").pop().unwrap_or("") + ":" }) + line.to_string() + ":" + col.to_string()
+}
+
+///|
 /// So many other places of one mistake are named.
 let ALSO_AT_MOST : Int = 40
-
-///|
-/// The variant whose value a `found` would be, "" if a `want` holds none: `Some` of an `Option`.
-fn ty_wrapper(want : Ty, found : Ty) -> String {
-  match want {
-    TOption(t) if ty_compat(t, found) => "Some"
-    TResult(t, _) if ty_compat(t, found) => "Ok"
-    TResult(_, e) if ty_compat(e, found) => "Err"
-    _ => ""
-  }
-}
-
-///|
-/// `t` for a text: `_` stands for what is not known of it.
-fn ty_shown(t : Ty) -> String { ty_to_string(t).replace("<error>", "_") }
-
-///|
-/// `base`, or what makes the value of type `found` a `want`. The report may stand at an operator or a statement.
-fn tc_wrap_hint(want : Ty, found : Ty, base : String) -> String {
-  let around = fn(variant : String, ty : Ty) -> String { "write `" + variant + "(...)` around the `" + ty_shown(ty) + "`" }
-  let variant = ty_wrapper(want, found)
-  if variant != "" { return if found is TUnit { "end it with `" + variant + "(())`" } else { around(variant, found) } }
-  for held in ["Some", "Ok", "Err"] {
-    if src_part(want, held) is Some(w) && src_part(found, held) is Some(f) && !ty_compat(w, f) && ty_wrapper(w, f) != "" {
-      return around(ty_wrapper(w, f), f) + " that its `" + held + "` holds"
-    }
-  }
-  base
-}
 
 ///|
 /// The report just made at `at` is about a `found`, not a `want`, that a `giver` of the present declaration
@@ -146,54 +131,52 @@ fn ty_wanted(expected : Option[Ty]) -> Option[Ty] {
 }
 
 ///|
-/// The branches of the `if` at `sp` give a `then_ty` and an `else_ty`. The one that does not fit
-/// what is wanted is told where its value is written. The type of the whole.
-fn tc_err_branches(
-  tc : TypeChecker, env : Env, sp : Span, body : Array[Stmt], then_ty : Ty, el : Expr, else_ty : Ty, expected : Option[Ty],
-) -> Ty {
-  let what = "`if` and `else` branch types do not match"
-  let yes = EBlock(body, sp)
-  let known = ty_wanted(expected)
-  // `Some(x)` in one and `x` in the other: that one lacks what the first has.
-  let want = match known {
-    None if ty_wrapper(then_ty, else_ty) != "" => Some(then_ty)
-    None if ty_wrapper(else_ty, then_ty) != "" => Some(else_ty)
-    _ => known
-  }
-  if want is Some(w) && ty_compat(w, then_ty) != ty_compat(w, else_ty) {
-    let (found, off, other) = if ty_compat(w, then_ty) { (else_ty, el, yes) } else { (then_ty, yes, el) }
-    let ws = ty_to_string(if w is TOption(TError) { TOption(found) } else { w })
-    tc_err(tc, value_span(off), "E_TYPE_MISMATCH", what, ws, ty_to_string(found), tc_wrap_hint(w, found, "make both branches return `" + ws + "`"))
-    tc_sources(tc, env, off, w)
-    if known is None { tc_sources(tc, env, other, found) } else {
-      tc_mend_given(tc, value_span(off), "match", w, found)
-      tc_want_open(tc, value_span(off), found)
-    }
-  } else {
-    let ts = ty_to_string(then_ty)
-    tc_err(tc, sp, "E_TYPE_MISMATCH", what, ts, ty_to_string(else_ty), "make both branches return `" + ts + "`")
-    tc_sources(tc, env, yes, else_ty)
-    tc_sources(tc, env, el, then_ty)
-  }
-  // Without a type that is wanted, any of the two may be wrong.
-  known.unwrap_or(TError)
+/// So many `"maybe"` edits of one report are given at most. Nobody reads more, and its fix-it says what they would write.
+let EDITS_AT_MOST : Int = 100
+
+///|
+/// Adds `e` to the edits of `d`, unless it has that, or one that writes over the same text.
+fn report_edit(d : Diagnostic, e : TextEdit) -> Unit {
+  if d.edits.length() > EDITS_AT_MOST && e.applicability == "maybe" { return }
+  for x in d.edits { if edits_touch(x, e) || x.line == e.line && x.col == e.col && tc_edit_key(x) == tc_edit_key(e) { return } }
+  d.edits.push(e)
 }
 
 ///|
-/// Of the elements of an array literal, those before the `i`-th are a `ty`, it is a `found`. Those
-/// that do not fit the `expected` element are told. The type of an element.
-fn tc_err_elems(tc : TypeChecker, env : Env, elems : Array[Expr], i : Int, ty : Ty, found : Ty, expected : Option[Ty]) -> Ty {
-  let want = ty_wanted(expected)
-  let early = want is Some(w) && !ty_compat(w, ty) && ty_compat(w, found)
-  let (need, given) = if early { (want.unwrap_or(found), ty) } else { (ty, found) }
-  let (ws, gs) = (ty_to_string(need), ty_to_string(given))
-  for k in (if early { 0 } else { i })..<(if early { i } else { i + 1 }) {
-    let at = expr_span(elems[k])
-    tc_err(tc, at, "E_TYPE_MISMATCH", "array literal element type mismatch", ws, gs,
-      tc_wrap_hint(need, given, "ensure all array elements have type `" + ws + "`"))
-    tc_mend_given(tc, at, "array", need, given)
-    tc_sources(tc, env, elems[k], need)
-    if want is None { tc_sources(tc, env, elems[0], given) }
+/// Of too many edits of `d` only those stay that are certain.
+fn edits_few(d : Diagnostic) -> Unit {
+  if d.edits.length() <= EDITS_AT_MOST { return }
+  let sure : Array[TextEdit] = []
+  for e in d.edits { if e.applicability != "maybe" { sure.push(e) } }
+  d.edits.clear()
+  d.edits.extend(sure)
+}
+
+///|
+/// In a file whose lines end with `\r\n` those do as well that the edits of `ds` write.
+fn edits_end_lines(pkg : Package, ds : Array[Diagnostic], texts : Array[String]) -> Unit {
+  for i, file in pkg.files {
+    if i >= texts.length() || lint_detect_eol(texts[i]) == "\n" { continue }
+    for d in ds {
+      for k, e in d.edits { if e.file == file.path { d.edits[k] = TextEdit::{ ..e, replacement: e.replacement.replace("\r\n", "\n").replace("\n", "\r\n") } } }
+    }
   }
-  if early { need } else if want is Some(w) && ty_compat(w, ty) { ty } else { TError }
+}
+
+///|
+/// Takes the `edits` out of those of `d`.
+fn edits_drop(d : Diagnostic, edits : Array[TextEdit]) -> Unit {
+  let keys : Array[String] = []
+  for e in edits { keys.push(tc_edit_key(e)) }
+  let keep : Array[TextEdit] = []
+  for e in d.edits { if !keys.contains(tc_edit_key(e)) { keep.push(e) } }
+  d.edits.clear()
+  d.edits.extend(keep)
+}
+
+///|
+/// Whether both write over the same text: in `f(1, f(2, 3))` what is too much in one call is within the other's.
+fn edits_touch(a : TextEdit, b : TextEdit) -> Bool {
+  let before = fn(l : Int, c : Int, m : Int, d : Int) -> Bool { l < m || l == m && c < d }
+  a.file == b.file && before(a.line, a.col, b.end_line, b.end_col) && before(b.line, b.col, a.end_line, a.end_col)
 }

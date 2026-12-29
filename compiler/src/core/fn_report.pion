@@ -54,10 +54,18 @@ fn tc_err_no_try(tc : TypeChecker, env : Env, sp : Span, x : Expr, t : Ty) -> Un
 /// `impl`, the trait `of` say what it is.
 fn tc_check_result(tc : TypeChecker, env : Env, kind : String, of : String, fd : FnDecl, body : Array[Stmt], want : Ty, found : Ty) -> Unit {
   tc_end_body(tc, body, tc.decl_diags, "")
-  if of == "" && tc.diagnostics.length() > tc.decl_diags {
-    let e = EBlock(body, fd.span)
-    let fits = if tc_ends_ty(tc, env, tc.decl_diags, e) is Some(ty) { src_misfit(want, ty) } else { None }
-    tc_wanted_by(tc, tc.decl_diags, e, fn(out, ty) { src_ret(tc, out, fd, want, ty, fits=fits) })
+  let e = EBlock(body, fd.span)
+  let mut found = found
+  if tc.diagnostics.length() > tc.decl_diags {
+    let ends = tc_ends_ty(tc, env, tc.decl_diags, e)
+    if ends is Some(TUnit) && fit_unit(tc, env, fd, e, want) is Some(_) {
+      // No arm of the `match` at the end lacks a value of its own: one comes behind it.
+      tc_drop_open(tc, tc.decl_diags)
+      found = TUnit
+    } else if of == "" {
+      let fits = if ends is Some(ty) { src_misfit(tc, want, ty) } else { None }
+      tc_wanted_by(tc, tc.decl_diags, e, fn(out, ty) { src_ret(tc, out, fd, want, ty, fits=fits) })
+    }
   }
   if fd.ret_ty is TyMissing(_) { tc_tell_ret(tc, env, fd.ret_ty, found) }
   let fits = if want is TNever { tc_lacks_ty(tc) || stmts_diverge(tc, env, body, 1, false) } else { ty_compat(want, found) }
@@ -68,13 +76,15 @@ fn tc_check_result(tc : TypeChecker, env : Env, kind : String, of : String, fd :
     tc_err(tc, fd.span, "E_TYPE_MISMATCH", what + " declared to return `Never` may return normally", ws, ty_to_string(found), "ensure all paths diverge (e.g. `panic(...)`)")
     return
   }
-  let base = tc_wrap_hint(want, found, "return a value of type `" + ws + "`")
+  let fit = if found is TUnit { fit_unit(tc, env, fd, e, want) } else { value_fit(tc, e, want, found) }
+  let base = fit_hint(fit, want, found, "return a value of type `" + ws + "`")
   let hint = tc_tail_hint(tc, env, body, base)
   tc_err(tc, fd.span, "E_TYPE_MISMATCH", what + " body type does not match declared return type", ws, ty_to_string(found), hint)
-  tc_sources(tc, env, EBlock(body, fd.span), want)
+  tc_add_fit(tc, fit)
+  tc_sources(tc, env, e, want)
   // A trait says what its methods return.
   if of == "" && !(found is TUnit && ret_elsewhere(tc, env, body, hint != base)) && tc_last_sources(tc, fd.span) is Some(out) {
-    src_ret(tc, out, fd, want, ret_shown(tc, env, found).0, fits=src_misfit(want, found))
+    src_ret(tc, out, fd, want, ret_shown(tc, env, found).0, fits=src_misfit(tc, want, found))
   }
   tc_mend_given(tc, fd.span, "ret", want, found)
 }
@@ -84,9 +94,13 @@ fn tc_check_result(tc : TypeChecker, env : Env, kind : String, of : String, fd :
 /// nothing comes after the last `let`, or only an `else` is missing (`no_else`).
 fn ret_elsewhere(tc : TypeChecker, env : Env, body : Array[Stmt], no_else : Bool) -> Bool {
   if env.inferred_ret is Some(r) && !(r is TUnit) || body.is_empty() || body[body.length() - 1] is SLet(n, _, _, _, _) && n != "_" { return true }
-  if !no_else { return false }
-  let mut e = value_expr(EBlock(body, span_empty()))
-  // The `if` is where this local variable gets its value.
+  no_else && if_loses_value(tc, env, EBlock(body, span_empty()))
+}
+
+///|
+/// Whether a block in `e`, an `if` without an `else`, ends in a value, or `e` is the local variable that was given one.
+fn if_loses_value(tc : TypeChecker, env : Env, e : Expr) -> Bool {
+  let mut e = value_expr(e)
   if e is EIdent(_, _) { return true }
   while e is EIf(_, yes, None, sp) { e = value_expr(EBlock(yes, sp)) }
   let ty = src_ty(sources_of(tc, env, []), e)
