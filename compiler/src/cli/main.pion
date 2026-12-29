@@ -2580,11 +2580,15 @@ fn drv_simd_rt_cflags(
   is_win_msvc : Bool,
   is_msvc_cl : Bool,
   member : String,
+  is_zig_cc~ : Bool = false,
 ) -> Array[String] {
   if is_msvc_cl {
     return ["/nologo", "/Brepro", "/std:c11", "/O2", "/fp:strict", "/D_CRT_SECURE_NO_WARNINGS"]
   }
   let out : Array[String] = ["-std=c11", "-O2", "-ffp-contract=off", "-g0"]
+  if qbe_target == "amd64_sysv" && !is_zig_cc {
+    out.push("-march=x86-64")
+  }
   if !drv_target_is_windows(qbe_target) {
     out.push("-fPIC")
     out.push("-fno-asynchronous-unwind-tables")
@@ -2850,13 +2854,14 @@ fn drv_ensure_cross_simd_rt_lib(
   } else {
     drv_ar_tool_id(world, cache_dir, ar, ver_cache, ro=!allow_build)
   }
-  let zig_objname = drv_target_is_windows(qbe_target) && drv_is_zig_cc(world, cc_bin)
+  let is_zig = drv_is_zig_cc(world, cc_bin)
+  let zig_objname = drv_target_is_windows(qbe_target) && is_zig
   let member_cflags : Array[Array[String]] = []
   let cflags_sb = StringBuilder()
   si = 0
   while si < srcs.length() {
     let member = srcs[si]
-    let cf = drv_simd_rt_cflags(qbe_target, is_win_msvc, is_msvc_cl, member)
+    let cf = drv_simd_rt_cflags(qbe_target, is_win_msvc, is_msvc_cl, member, is_zig_cc=is_zig)
     member_cflags.push(cf)
     if si > 0 {
       cflags_sb.write_char('|')
@@ -3036,7 +3041,9 @@ fn drv_ensure_cross_simd_rt_lib(
 ///|
 /// Pure filesystem lookup for a prebuilt `libpionrt_simd.a` matching
 /// `qbe_target` (zero subprocesses, never inspects `$PION_CACHE_DIR/rt/` or
-/// invokes `CC --version`).
+/// invokes `CC --version`). When `PION_RT_LIB` is explicitly set, only a
+/// sibling `libpionrt_simd.a` is accepted; host toolchain and `out/` fallbacks
+/// are disabled to avoid mixing ABIs or ISAs.
 fn drv_find_prebuilt_simd_rt_lib(
   world : World,
   qbe_target : String,
@@ -3079,7 +3086,7 @@ fn drv_find_prebuilt_simd_rt_lib(
       cands.push(drv_join_path(ert_dir, "libpionrt_simd.a"))
     }
   }
-  if !is_cross {
+  if !is_cross && env_rt.length() == 0 {
     let exe_dir = drv_self_exe_dir(world)
     if exe_dir.length() > 0 {
       cands.push(drv_parent_rel(exe_dir, "lib/libpionrt_simd.a"))
@@ -3308,6 +3315,7 @@ fn drv_simd_rt_status(
       reason: "libpionrt_simd.a not found and runtime SIMD sources missing",
     }
   }
+  let env_rt = drv_env_str(world, "PION_RT_LIB")
   DrvSimdRtStatus::{
     path: "",
     exists: false,
@@ -3316,7 +3324,11 @@ fn drv_simd_rt_status(
     sources_ready: src_ok,
     auto_build: false,
     mode: "scalar_fallback",
-    reason: "libpionrt_simd.a not found or incompatible with " + qbe_target,
+    reason: if env_rt.length() > 0 {
+      "no compatible sibling libpionrt_simd.a next to PION_RT_LIB for " + qbe_target + " (host fallback disabled)"
+    } else {
+      "libpionrt_simd.a not found or incompatible with " + qbe_target
+    },
   }
 }
 
@@ -3793,10 +3805,11 @@ fn drv_ensure_prof_rt_lib(
   }
   let (math_c, math_hash) = drv_find_pion_math_c(world, rt_c)
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
+  let is_zig = drv_is_zig_cc(world, cc_bin)
   let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
   let tflags_str = drv_join_char(tflags, "\n")
   let key = sha256_hex(
-    "rt_prof_v6|" +
+    "rt_prof_v7|" +
     qbe_target +
     "|" +
     drv_c_toolchain_id(world, drv_resolve_cache_dir(world), qbe_target, sysroot, cc_bin, false, Map([])) +
@@ -3850,7 +3863,9 @@ fn drv_ensure_prof_rt_lib(
     }
     argv.push("-fno-omit-frame-pointer")
     argv.push("-mno-omit-leaf-frame-pointer")
-    if qbe_target == "arm64" {
+    if qbe_target == "amd64_sysv" && !is_zig {
+      argv.push("-march=x86-64")
+    } else if qbe_target == "arm64" {
       argv.push("-mbranch-protection=none")
     }
     if !drv_target_is_windows(qbe_target) {
