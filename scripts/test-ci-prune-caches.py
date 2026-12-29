@@ -121,6 +121,42 @@ class Protection(unittest.TestCase):
                     self.assertRaises(ValueError):
                 p.production_keys()
 
+    def test_pion_seed_producer(self):
+        git = p.git
+        ci = git("show", "HEAD:.github/workflows/ci.yml").decode()
+        macos = git("show", "HEAD:.github/workflows/macos-lanes.yml").decode()
+        ci_assign = 'seed_cache_prefix=' + p.PION_SEED + '${SEED_BLOB}-"'
+        macos_assign = 'prefix=' + p.PION_SEED + '${SEED_BLOB}-"'
+        self.assertEqual(ci.count(ci_assign), 1)
+        self.assertEqual(macos.count(macos_assign), 1)
+        save_step = "      - name: Save bootstrap seed cache (main only)\n"
+        self.assertEqual(ci.count(save_step), 1)
+        save_head, save_tail = ci.split(save_step, 1)
+        save_key = "key: ${{ needs.changes.outputs.seed_cache_prefix }}${{ github.sha }}"
+        ci_mutations = (
+            ci.replace(ci_assign, 'seed_cache_prefix=pion-seed-v2-${SEED_BLOB}-"'),
+            ci.replace(ci_assign, 'seed_cache_prefix=' + p.PION_SEED + '${SEED_BLOB}"'),
+            ci.replace(ci_assign, ci_assign + '\n                echo "seed_cache_prefix=pion-seed-v2-${SEED_BLOB}-"'),
+            ci.replace("key: ${{ steps.decide.outputs.seed_cache_prefix }}${{ github.sha }}",
+                       "key: ${{ steps.decide.outputs.seed_cache_prefix }}${{ github.sha }}-extra"),
+            save_head + save_step + save_tail.replace(save_key, save_key + "-extra", 1),
+        )
+        for bad in ci_mutations:
+            self.assertNotEqual(bad, ci)
+            with patch.object(p, "git", side_effect=lambda *a: bad.encode() if a[-1].endswith("/ci.yml") else git(*a)), \
+                    self.assertRaises(ValueError):
+                p.production_keys()
+        macos_mutations = (
+            macos.replace(macos_assign, 'prefix=pion-seed-v2-${SEED_BLOB}-"'),
+            macos.replace(macos_assign, 'prefix=' + p.PION_SEED + '${SEED_BLOB}"'),
+            macos.replace(macos_assign, macos_assign + '\n                echo "prefix=pion-seed-v2-${SEED_BLOB}-"'),
+        )
+        for bad in macos_mutations:
+            self.assertNotEqual(bad, macos)
+            with patch.object(p, "git", side_effect=lambda *a: bad.encode() if a[-1].endswith("/macos-lanes.yml") else git(*a)), \
+                    self.assertRaises(ValueError):
+                p.production_keys()
+
     def test_pages(self):
         rows = [entry(i, "unknown") for i in range(1, 103)]
         data = listing(rows)
@@ -301,6 +337,52 @@ class Protection(unittest.TestCase):
         later_candidates, later_keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW + p.dt.timedelta(minutes=31))
         self.assertEqual(set(later_candidates), {7, 40, 41, 42, 50, 51, 52, 53})
         self.assertTrue({43, 44} <= later_keep.keys())
+
+    def test_pion_seed_v1_cap_and_grace(self):
+        # 5 entries across two SEED_BLOBs: 40/41 (old blob) and 42 (same new blob, older sha)
+        # aged 2h..3h past 30m grace; 43/44 (new blob) at 10m/5m kept.
+        blob1, blob2, blob3 = "1" * 40, "2" * 40, "3" * 40
+        fmt = lambda delta: (NOW - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+        key = lambda blob, i: f"{p.PION_SEED}{blob}-{i:040x}"
+        for ident, blob, mins in ((40, blob1, 180), (41, blob1, 150), (42, blob2, 120),
+                                  (43, blob2, 10), (44, blob2, 5)):
+            ts = fmt(p.dt.timedelta(minutes=mins))
+            self.rows[ident] = entry(ident, key(blob, ident), created_at=ts, last_accessed_at=ts)
+        # Grace-window checks relative to the two kept newest entries (43, 44).
+        self.rows[50] = entry(50, key(blob1, 50), created_at=fmt(p.dt.timedelta(minutes=29)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=29)))
+        self.rows[51] = entry(51, key(blob1, 51), created_at=OLD,
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=15)))
+        self.rows[52] = entry(52, key(blob2, 52), created_at=fmt(p.dt.timedelta(minutes=30)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=30)))
+        self.rows[53] = entry(53, key(blob2, 53), created_at=fmt(p.dt.timedelta(minutes=30, seconds=1)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=30, seconds=1)))
+        # Non-main ref and malformed keys remain protected.
+        self.rows[60] = entry(60, key(blob2, 60), ref="refs/pull/1/merge", created_at=NEW, last_accessed_at=NEW)
+        self.rows[61] = entry(61, p.PION_SEED + "1" * 39 + "-" + "a" * 40, created_at=NEW, last_accessed_at=NEW)
+        self.rows[62] = entry(62, p.PION_SEED + "1" * 40 + "-" + "a" * 39, created_at=NEW, last_accessed_at=NEW)
+        self.rows[63] = entry(63, key(blob2, 63) + "-extra", created_at=NEW, last_accessed_at=NEW)
+        self.rows[64] = entry(64, p.PION_SEED + "A" * 40 + "-" + "b" * 40, created_at=NEW, last_accessed_at=NEW)
+        self.rows[65] = entry(65, "pion-seed-v2-" + blob2 + "-" + "c" * 40, created_at=NEW, last_accessed_at=NEW)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
+        self.assertEqual(set(candidates), {7, 40, 41, 42, 53})
+        self.assertEqual(keep[50], "recent")
+        self.assertEqual(keep[51], "recent")
+        self.assertEqual(keep[52], "recent")
+        self.assertTrue({43, 44} <= keep.keys())
+        self.assertEqual(keep[60], "other ref")
+        for bad in (61, 62, 63, 64, 65):
+            self.assertEqual(keep[bad], "outside allowlist")
+        # Once past the 30m grace window, 50/51/52 become eligible while 43/44 remain.
+        later_candidates, later_keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW + p.dt.timedelta(minutes=31))
+        self.assertEqual(set(later_candidates), {7, 40, 41, 42, 50, 51, 52, 53})
+        self.assertTrue({43, 44} <= later_keep.keys())
+        # Upgrading SEED_BLOB to blob3 keeps the newest 2 across all blobs (45, 44), retiring 43 once aged.
+        ts3 = (NOW + p.dt.timedelta(minutes=32)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.rows[45] = entry(45, key(blob3, 45), created_at=ts3, last_accessed_at=ts3)
+        upgrade_candidates, upgrade_keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW + p.dt.timedelta(minutes=41))
+        self.assertEqual(set(upgrade_candidates), {7, 40, 41, 42, 43, 50, 51, 52, 53})
+        self.assertTrue({44, 45} <= upgrade_keep.keys())
 
     def test_aged_orphan_part(self):
         prefix = p.ZIG + "arm64-prep-v5-"
@@ -593,7 +675,7 @@ def replay(path):
         assert row["ref"] == p.MAIN
         if p.RETIRED.fullmatch(row["key"]):
             continue
-        if not row["key"].startswith((p.LEAN_CAS, p.LEAN_BUILD)):
+        if not row["key"].startswith((p.LEAN_CAS, p.LEAN_BUILD, p.PION_SEED)):
             assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < CUTOFF
         else:
             assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < NOW - p.LEAN_CAS_GRACE
