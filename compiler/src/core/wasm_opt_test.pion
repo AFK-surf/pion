@@ -707,3 +707,391 @@ test "wasm_opt_coalesce_slot_load_safety" {
   }
   wo_assert(loads <= 3, "coalesced slot load must reuse original SSA load without re-emitting loadsw")
 }
+
+///|
+test "wasm_opt_coalesce_fallthrough_blocks_merge" {
+  let ssa =
+    #|export function w $ft_nonterm(l %b, w %off, w %cond) {
+    #|@start
+    #|  jnz %cond, @ft_pre, @ft_chk0
+    #|@ft_chk0
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @ft_oob_0, @ft_ok_0
+    #|@ft_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@ft_pre
+    #|  %z =w copy 0
+    #|@ft_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @ft_oob_1, @ft_ok_1
+    #|@ft_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@ft_ok_1
+    #|  ret 0
+    #|}
+    #|export function w $ft_empty(l %b, w %off, w %cond) {
+    #|@start
+    #|  jnz %cond, @fte_empty, @fte_chk0
+    #|@fte_chk0
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @fte_oob_0, @fte_ok_0
+    #|@fte_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@fte_empty
+    #|@fte_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @fte_oob_1, @fte_ok_1
+    #|@fte_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@fte_ok_1
+    #|  ret 0
+    #|}
+  let w = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  let imp_n = wo_import_names(w).length()
+  let (ns, ne) = wo_func_body_range(w, wo_func_index_by_name(w, "ft_nonterm") - imp_n)
+  let (es, ee) = wo_func_body_range(w, wo_func_index_by_name(w, "ft_empty") - imp_n)
+  let max_pat : Array[Int] = [0x41]
+  wasm_push_s32(max_pat, 2147483643)
+  wo_assert(wo_find_bytes(w, ns, ne, max_pat) < 0, "non-terminator fallthrough must block coalescing")
+  wo_assert(wo_find_bytes(w, es, ee, max_pat) < 0, "empty-block fallthrough must block coalescing")
+}
+
+///|
+test "wasm_opt_coalesce_len_source_mismatch" {
+  let ssa =
+    #|export function w $mixed_local_hoisted(l %b, w %off) {
+    #|@start
+    #|  %hl =l loadl %b
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %m0 =l sub %hl, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @ml_oob_0, @ml_ok_0
+    #|@ml_oob_0
+    #|  call $pion_panic_oob(l %il0, l %hl)
+    #|  hlt
+    #|@ml_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @ml_oob_1, @ml_ok_1
+    #|@ml_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@ml_ok_1
+    #|  ret 0
+    #|}
+    #|export function w $diff_hoisted_len(l %b, w %off) {
+    #|@start
+    #|  %hl0 =l loadl %b
+    #|  %hl1 =l loadl %b
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %m0 =l sub %hl0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @dh_oob_0, @dh_ok_0
+    #|@dh_oob_0
+    #|  call $pion_panic_oob(l %il0, l %hl0)
+    #|  hlt
+    #|@dh_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %m1 =l sub %hl1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @dh_oob_1, @dh_ok_1
+    #|@dh_oob_1
+    #|  call $pion_panic_oob(l %il1, l %hl1)
+    #|  hlt
+    #|@dh_ok_1
+    #|  ret 0
+    #|}
+    #|export function w $same_hoisted_len(l %b, w %off) {
+    #|@start
+    #|  %hl =l loadl %b
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %m0 =l sub %hl, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @sh_oob_0, @sh_ok_0
+    #|@sh_oob_0
+    #|  call $pion_panic_oob(l %il0, l %hl)
+    #|  hlt
+    #|@sh_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %m1 =l sub %hl, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @sh_oob_1, @sh_ok_1
+    #|@sh_oob_1
+    #|  call $pion_panic_oob(l %il1, l %hl)
+    #|  hlt
+    #|@sh_ok_1
+    #|  ret 0
+    #|}
+  let w = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  let imp_n = wo_import_names(w).length()
+  let (ms, me) = wo_func_body_range(w, wo_func_index_by_name(w, "mixed_local_hoisted") - imp_n)
+  let (ds, de) = wo_func_body_range(w, wo_func_index_by_name(w, "diff_hoisted_len") - imp_n)
+  let (ss, se) = wo_func_body_range(w, wo_func_index_by_name(w, "same_hoisted_len") - imp_n)
+  let max_pat : Array[Int] = [0x41]
+  wasm_push_s32(max_pat, 2147483643)
+  wo_assert(wo_find_bytes(w, ms, me, max_pat) < 0, "mixed hoisted/local len must block coalescing")
+  wo_assert(wo_find_bytes(w, ds, de, max_pat) < 0, "different hoisted len symbols must block coalescing")
+  wo_assert(wo_find_bytes(w, ss, se, max_pat) >= 0, "matching hoisted len symbols must coalesce")
+}
+
+///|
+test "wasm_opt_coalesce_temps_escape_linear" {
+  let ssa =
+    #|export function l $esc_head_external(l %b, w %off) {
+    #|@start
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @eh_oob_0, @eh_ok_0
+    #|@eh_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@eh_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @eh_oob_1, @eh_ok_1
+    #|@eh_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@eh_ok_1
+    #|  %out =l copy %m0
+    #|  ret %out
+    #|}
+    #|export function l $esc_tail_external(l %b, w %off) {
+    #|@start
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @et_oob_0, @et_ok_0
+    #|@et_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@et_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @et_oob_1, @et_ok_1
+    #|@et_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@et_ok_1
+    #|  %out =l copy %l1
+    #|  ret %out
+    #|}
+    #|export function w $esc_head_in_other_oob(l %b, w %off) {
+    #|@start
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @eo_oob_0, @eo_ok_0
+    #|@eo_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@eo_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @eo_oob_1, @eo_ok_1
+    #|@eo_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l0)
+    #|  hlt
+    #|@eo_ok_1
+    #|  ret 0
+    #|}
+    #|export function w $esc_tail_oob_shared(l %b, w %off, w %flag) {
+    #|@start
+    #|  jnz %flag, @es_oob_1, @es_head
+    #|@es_head
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @es_oob_0, @es_ok_0
+    #|@es_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@es_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @es_oob_1, @es_ok_1
+    #|@es_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@es_ok_1
+    #|  ret 0
+    #|}
+    #|export function w $esc_two_chains_ok(l %b, w %off) {
+    #|@start
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @tc_oob_0, @tc_ok_0
+    #|@tc_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@tc_ok_0
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @tc_oob_1, @tc_ok_1
+    #|@tc_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@tc_ok_1
+    #|  %o2 =w add %off, 0
+    #|  %il2 =l extsw %o2
+    #|  %l2 =l loadl %b
+    #|  %m2 =l sub %l2, 2
+    #|  %r2 =l sub %m2, %il2
+    #|  %c2 =l or %il2, %m2
+    #|  %x2 =l or %c2, %r2
+    #|  %e2 =w csltl %x2, 0
+    #|  jnz %e2, @tc_oob_2, @tc_ok_2
+    #|@tc_oob_2
+    #|  call $pion_panic_oob(l %il2, l %l2)
+    #|  hlt
+    #|@tc_ok_2
+    #|  %o3 =w add %off, 2
+    #|  %il3 =l extsw %o3
+    #|  %l3 =l loadl %b
+    #|  %m3 =l sub %l3, 2
+    #|  %r3 =l sub %m3, %il3
+    #|  %c3 =l or %il3, %m3
+    #|  %x3 =l or %c3, %r3
+    #|  %e3 =w csltl %x3, 0
+    #|  jnz %e3, @tc_oob_3, @tc_ok_3
+    #|@tc_oob_3
+    #|  call $pion_panic_oob(l %il3, l %l3)
+    #|  hlt
+    #|@tc_ok_3
+    #|  ret 0
+    #|}
+  let w = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  let imp_n = wo_import_names(w).length()
+  let (hs, he) = wo_func_body_range(w, wo_func_index_by_name(w, "esc_head_external") - imp_n)
+  let (ts, te) = wo_func_body_range(w, wo_func_index_by_name(w, "esc_tail_external") - imp_n)
+  let (os, oe) = wo_func_body_range(w, wo_func_index_by_name(w, "esc_head_in_other_oob") - imp_n)
+  let (ss, se) = wo_func_body_range(w, wo_func_index_by_name(w, "esc_tail_oob_shared") - imp_n)
+  let (cs, ce) = wo_func_body_range(w, wo_func_index_by_name(w, "esc_two_chains_ok") - imp_n)
+  let max4 : Array[Int] = [0x41]
+  wasm_push_s32(max4, 2147483643)
+  let max2 : Array[Int] = [0x41]
+  wasm_push_s32(max2, 2147483645)
+  wo_assert(wo_find_bytes(w, hs, he, max4) < 0, "head check temp used externally must block coalescing")
+  wo_assert(wo_find_bytes(w, ts, te, max4) < 0, "tail local len used externally must block coalescing")
+  wo_assert(wo_find_bytes(w, os, oe, max4) < 0, "head temp used in another oob block must block coalescing")
+  wo_assert(wo_find_bytes(w, ss, se, max4) < 0, "tail local len in shared oob block must block coalescing")
+  wo_assert(wo_find_bytes(w, cs, ce, max4) >= 0, "first chain in esc_two_chains_ok must coalesce")
+  wo_assert(wo_find_bytes(w, cs, ce, max2) >= 0, "second chain in esc_two_chains_ok must coalesce")
+  wo_assert(wo_find_bytes(w, cs, ce, [0x42, 0x08, 0x7C]) >= 0, "first chain must emit span=8")
+  wo_assert(wo_find_bytes(w, cs, ce, [0x42, 0x04, 0x7C]) >= 0, "second chain must emit span=4")
+}
