@@ -1532,6 +1532,58 @@ test "posix exec ends with its child while what it left keeps writing" (w : Worl
 }
 
 ///|
+test "drv_git_raw_timeout with timeout_ms 0 isolates GIT_INDEX_FILE and formats stderr tail" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let tmp = cas_batch_test_dir(w)
+  let repo = drv_join_path(tmp, "repo")
+  let wt = drv_join_path(tmp, "wt")
+  let idx_file = drv_join_path(tmp, "alt.idx")
+  let _ = fs_mkdir_p(w, repo)
+  let _ = fs_mkdir_p(w, wt)
+  ws_fixture_write(w, drv_join_path(repo, "a.txt"), "hi\n")
+  let (r1, o1) = drv_exec_env(["git", "-C", repo, "init", "-q"], "", 2)
+  assert(r1 == 0, o1)
+  let (r2, o2) = drv_exec_env(["git", "-C", repo, "config", "user.name", "t"], "", 2)
+  assert(r2 == 0, o2)
+  let (r3, o3) = drv_exec_env(["git", "-C", repo, "config", "user.email", "t@example.com"], "", 2)
+  assert(r3 == 0, o3)
+  let (r4, o4) = drv_exec_env(["git", "-C", repo, "add", "a.txt"], "", 2)
+  assert(r4 == 0, o4)
+  let (r5, o5) = drv_exec_env(["git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], "", 2)
+  assert(r5 == 0, o5)
+  let git_dir = drv_join_path(repo, ".git")
+  let default_idx = drv_join_path(git_dir, "index")
+  let _ = fs_remove_if_exists(w, default_idx)
+  match drv_git_raw_timeout(
+    w,
+    ["-C", wt, "--git-dir", git_dir, "--work-tree", wt, "checkout", "--quiet", "HEAD", "--", "a.txt"],
+    idx_file,
+    0L,
+  ) {
+    Ok(o) => assert_eq(o, "")
+    Err(e) => panic("checkout failed: " + e)
+  }
+  assert(fs_exists(w, idx_file), "expected GIT_INDEX_FILE to be created")
+  assert(!fs_exists(w, default_idx), "default repo index must stay untouched")
+  match drv_git_raw_timeout(w, ["--git-dir", git_dir, "show", "HEAD:a.txt"], "", 0L) {
+    Ok(o) => assert_eq(o, "hi\n")
+    Err(e) => panic("show failed: " + e)
+  }
+  let missing_repo = drv_join_path(tmp, "missing.git")
+  match drv_git_raw_timeout(w, ["--git-dir", missing_repo, "rev-parse", "HEAD"], idx_file, 0L) {
+    Ok(o) => panic("expected failure for missing repo, got Ok(" + o + ")")
+    Err(e) => {
+      assert(drv_starts_with(e, "exit 128: "), e)
+      assert(e.contains("not a git repository"), e)
+      assert(!e.contains(drv_git_err_mark()), e)
+    }
+  }
+  drv_rm_rf(w, tmp)
+}
+
+///|
 test "drv_walk_src_dirs recursively collects src subdirs with stop boundaries and deterministic order" (w : World) {
   let tmp = cas_batch_test_dir(w)
   let pkg = drv_join_path(tmp, "pkg")

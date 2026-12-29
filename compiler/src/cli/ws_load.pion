@@ -1281,14 +1281,12 @@ fn drv_find_in_abs_path(world : World, bin_name : String) -> String {
 
 ///|
 /// Runs `git <args>` like `drv_git` but returns stdout byte for byte (no
-/// trimming; NUL bytes kept). git's stderr never reaches the terminal raw: on
-/// POSIX it is captured and, on failure, appended to the error with every
-/// control character neutralized (`drv_term_safe`); on Windows `git.exe` is
+/// trimming; NUL bytes kept). git's stderr never reaches the terminal raw: both
+/// POSIX and Windows exec `git` directly (`drv_exec_env_timeout` mode 5,
+/// isolated child env, raw stdout + stderr tail neutralized by `drv_term_safe`,
+/// without mutating this process's global environment). On Windows `git.exe` is
 /// resolved strictly from absolute `PATH` entries (never CWD and never via MSYS
-/// `env.exe`, which otherwise globs `<rev>^{commit}` into `<rev>^commit`) and
-/// executed with an isolated child environment block (`drv_exec_env` mode 5,
-/// capturing raw stdout and the stderr tail without mutating this process's
-/// global environment).
+/// `env.exe`, which otherwise globs `<rev>^{commit}` into `<rev>^commit`).
 fn drv_git_raw(world : World, args : Array[String]) -> Result[String, String] {
   drv_git_raw_ex(world, args, "")
 }
@@ -1365,52 +1363,29 @@ fn drv_git_raw_timeout(
   timeout_ms : Int64,
 ) -> Result[String, String] {
   let windows = unsafe { c_cli_is_windows() } != 0 || drv_env_str(world, "OS") == "Windows_NT"
-  let r = if windows || timeout_ms > 0L {
-    let git_bin = if windows {
-      let ge = drv_find_in_abs_path(world, "git.exe")
-      if ge.length() == 0 {
-        return Err("git.exe not found in absolute PATH entries")
-      }
-      ge
-    } else {
-      "git"
+  let git_bin = if windows {
+    let ge = drv_find_in_abs_path(world, "git.exe")
+    if ge.length() == 0 {
+      return Err("git.exe not found in absolute PATH entries")
     }
-    let env_edits = drv_git_env_edits(world, index_file, windows)
-    let argv : Array[String] = [git_bin, "--literal-pathspecs"]
-    let mut i = 0
-    while i < args.length() {
-      argv.push(args[i])
-      i = i + 1
-    }
-    let (code, raw) = drv_exec_env_timeout(argv, drv_nul_blob(env_edits), 5, timeout_ms)
-    let (out, err_tail) = drv_split_err_tail(raw)
-    if code == 0 {
-      Ok(out)
-    } else {
-      let suffix = if err_tail.length() > 0 { drv_git_err_mark() + err_tail } else { "" }
-      Err("exit " + code.to_string() + ": " + out + suffix)
-    }
+    ge
   } else {
-    let has_idx = index_file.length() > 0
-    let script = if has_idx {
-      "export GIT_INDEX_FILE=\"$1\"; shift; git --literal-pathspecs \"$@\""
-    } else {
-      "git --literal-pathspecs \"$@\""
-    }
-    let sargs : Array[String] = []
-    if has_idx {
-      sargs.push(index_file)
-    }
-    let mut i = 0
-    while i < args.length() {
-      sargs.push(args[i])
-      i = i + 1
-    }
-    drv_git_sh_run(world, script, sargs)
+    "git"
   }
-  match r {
-    Ok(out) => Ok(out)
-    Err(e) => Err(drv_git_err_text(e))
+  let env_edits = drv_git_env_edits(world, index_file, windows)
+  let argv : Array[String] = [git_bin, "--literal-pathspecs"]
+  let mut i = 0
+  while i < args.length() {
+    argv.push(args[i])
+    i = i + 1
+  }
+  let (code, raw) = drv_exec_env_timeout(argv, drv_nul_blob(env_edits), 5, timeout_ms)
+  let (out, err_tail) = drv_split_err_tail(raw)
+  if code == 0 {
+    Ok(out)
+  } else {
+    let suffix = if err_tail.length() > 0 { drv_git_err_mark() + err_tail } else { "" }
+    Err(drv_git_err_text("exit " + code.to_string() + ": " + out + suffix))
   }
 }
 
