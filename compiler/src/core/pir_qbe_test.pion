@@ -18802,3 +18802,182 @@ test "pir_map_get_borrow_blocks_custom_eq_and_arm_tmp_mentions" {
   let r2 = match opt2 { Some(_) => opt2; None => None }
   assert_true(match r2 { Some(a) => a.length() == 2 && a[1] == 8L; _ => false }, "Option[Array[Int64]]")
 }
+
+///|
+test "llbc: diverging for/match/try/is/cond/assign subexpressions lower without ICE" {
+  let src =
+    #|struct Pair { a : Int }
+    #|struct Big { a : Int64, b : Int64, c : Int64, d : Int64 }
+    #|pub fn for_cont(n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 { for v in { continue; [n] } { s = s + v + i } }
+    #|  s
+    #|}
+    #|pub fn match_cont(n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 { match { continue; Some(n) } { Some(v) => { s = s + v + i }, None => () } }
+    #|  s
+    #|}
+    #|pub fn match_panic(x : Int) -> Int {
+    #|  match { panic("todo"); Some(x) } { Some(v) => v, None => 0 }
+    #|}
+    #|pub fn for_break(n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 { for v in { break; [n] } { s = s + v + i }; s = s + 10 }
+    #|  s
+    #|}
+    #|pub fn for_return(n : Int) -> Int {
+    #|  for v in { return 7; [n] } { return v }
+    #|  0
+    #|}
+    #|pub fn for_if_div(c : Bool, n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 {
+    #|    for v in { let _ = [i, n]; if c { continue } else { break }; [n] } { s = s + v + i }
+    #|    s = s + 10
+    #|  }
+    #|  s
+    #|}
+    #|pub fn for_if_partial(n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 { for v in { if i < 2 { continue }; [n] } { s = s + v + i } }
+    #|  s
+    #|}
+    #|pub fn match_break(n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 { match { break; Some(n) } { Some(v) => { s = s + v + i }, None => () }; s = s + 10 }
+    #|  s
+    #|}
+    #|pub fn match_return(n : Int) -> Int {
+    #|  let x = match { return 9; Some(n) } { Some(v) => v, None => 0 }
+    #|  x + 1
+    #|}
+    #|pub fn match_nested_div(c : Bool, n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 {
+    #|    match (match c { true => { continue; Some(n) }, false => { break; Some(n) } }) {
+    #|      Some(v) => { s = s + v + i }
+    #|      None => ()
+    #|    }
+    #|    s = s + 10
+    #|  }
+    #|  s
+    #|}
+    #|pub fn match_if_else_div(c : Bool, n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 {
+    #|    match { if c { continue } else { return 42 }; Some(n) } {
+    #|      Some(v) => { s = s + v + i }
+    #|      None => ()
+    #|    }
+    #|    s = s + 10
+    #|  }
+    #|  s
+    #|}
+    #|pub fn match_let_after(n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..3 {
+    #|    let x = match { continue; Some(n) } { Some(v) => v, None => 0 }
+    #|    s = s + x + i
+    #|  }
+    #|  s
+    #|}
+    #|pub fn try_div(n : Int) -> Option[Int] {
+    #|  let x = { return Some(5); Some(n) }?
+    #|  Some(x + 1)
+    #|}
+    #|pub fn is_div() -> Int {
+    #|  for i in 0..3 { if { continue; Some(i) } is Some(v) { return v } }
+    #|  0
+    #|}
+    #|pub fn field_index_div() -> Int {
+    #|  let a = { return 6; Pair::{ a: 1 } }.a
+    #|  let b = { return 8; [1, 2] }[0]
+    #|  a + b
+    #|}
+    #|pub fn cond_bin_div(c : Bool) -> Int {
+    #|  for i in 0..3 {
+    #|    if { continue; true } { return 99 } else { return 88 }
+    #|  }
+    #|  if c && { return 1; true } { return 2 }
+    #|  let _ = { return 3; 1 } + { return 4; 2 }
+    #|  0
+    #|}
+    #|pub fn match_sret_div(n : Int64) -> Big {
+    #|  match { return Big::{ a: n, b: 2L, c: 3L, d: 4L }; Some(n) } {
+    #|    Some(v) => Big::{ a: v, b: 0L, c: 0L, d: 0L }
+    #|    None => Big::{ a: 0L, b: 0L, c: 0L, d: 0L }
+    #|  }
+    #|}
+    #|pub fn range_guard_div(x : Option[Int]) -> Int {
+    #|  for i in { return 11; 0 }..3 { return i }
+    #|  for i in 0..{ return 12; 3 } { return i }
+    #|  match x {
+    #|    Some(v) if { return 13; v > 0 } => v
+    #|    _ => 0
+    #|  }
+    #|}
+  let cr = check_source_files_full("div_subexprs", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa_dev = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let ssa_rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(ssa_dev.contains("for_cont") && ssa_dev.contains("match_panic"), "dev ssa")
+  assert_true(ssa_rel.contains("for_cont") && ssa_rel.contains("match_panic"), "rel ssa")
+  let mut s1 = 0
+  for i in 0..3 { for v in { continue; [3] } { s1 = s1 + v + i } }
+  assert_eq(s1, 0)
+  let mut s2 = 0
+  for i in 0..3 { match { continue; Some(3) } { Some(v) => { s2 = s2 + v + i }, None => () } }
+  assert_eq(s2, 0)
+  let mut s3 = 0
+  for i in 0..3 { for v in { break; [3] } { s3 = s3 + v + i }; s3 = s3 + 10 }
+  assert_eq(s3, 0)
+  let mut s4 = 0
+  for i in 0..3 { for v in { if i < 2 { continue }; [3] } { s4 = s4 + v + i } }
+  assert_eq(s4, 5)
+  let mut s5 = 0
+  for i in 0..3 {
+    match { if i == 0 { continue }; if i == 1 { break }; Some(3) } {
+      Some(v) => { s5 = s5 + v + i }
+      None => ()
+    }
+    s5 = s5 + 10
+  }
+  assert_eq(s5, 0)
+  let mut s6 = 0
+  for i in 0..3 {
+    match (match i < 2 { true => { continue; Some(3) }, false => { break; Some(3) } }) {
+      Some(v) => { s6 = s6 + v + i }
+      None => ()
+    }
+    s6 = s6 + 10
+  }
+  assert_eq(s6, 0)
+  let mut s7 = 0
+  for i in 0..3 {
+    let x = match { continue; Some(3) } { Some(v) => v, None => 0 }
+    s7 = s7 + x + i
+  }
+  assert_eq(s7, 0)
+  let mut s8 = 0
+  for i in 0..3 {
+    if { continue; Some(i) } is Some(v) { s8 = s8 + v }
+  }
+  assert_eq(s8, 0)
+  let mut s9 = 0
+  for i in 0..3 {
+    if { continue; true } { s9 = s9 + 1 } else { s9 = s9 + 2 }
+  }
+  assert_eq(s9, 0)
+  let mut s10 = 0
+  for i in 0..3 {
+    let x = { continue; 1 } + 2
+    s10 = s10 + x
+  }
+  assert_eq(s10, 0)
+  let mut s11 = 0
+  for i in 0..3 {
+    if true && { continue; true } { s11 = s11 + 1 }
+  }
+  assert_eq(s11, 0)
+}
