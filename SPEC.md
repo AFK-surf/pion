@@ -2201,7 +2201,9 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void  pion_rc_inc(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
   non-atomic `local_rc` when `owner_tid == pion_cur_tid()`, non-atomic `shared_rc` on frozen objects while the runtime is in single-threaded mode `g_pion_mt == 0` (atomic on Apple ARM64 and Linux x86_64), else atomic `shared_rc`;
   an unfrozen object of another thread (`owner_tid != 0`, not the caller's tid, including a foreign thread whose tid is still lazily `0`) aborts with `rc on non-owning thread` and never touches `shared_rc`, whose `1 -> 0` drop would otherwise free an object its owner still holds.
-  The runtime checks all reference count increments and the sum moved by `pion_rc_freeze`, aborting with `rc overflow` at `0x80000000`.
+  The runtime checks all reference count increments (including batched mask increments) and the sum moved by `pion_rc_freeze`, aborting with `rc overflow` at `0x80000000`.
+  In `pion_rc_mask_tls` (`darwin-arm64`, `linux-x86_64`), only a decrement from `1` to `0` may drop the object.
+  An increment wrapping `0xFFFFFFFF` to `0` (or a decrement from `0`) aborts with `rc overflow` instead of freeing it.
   On 64-bit native targets only a confirmed heap limit of at most 16 GiB enables unchecked inline `local_rc` updates.
   Lifting the limit or setting it above 16 GiB keeps those updates on the checked runtime path.
   At a heap limit of at most 16 GiB, an object has fewer than `2^31` incoming heap references because each reference occupies eight bytes and the object itself occupies at least 32 bytes.

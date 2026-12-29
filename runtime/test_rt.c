@@ -9276,6 +9276,13 @@ static void test_rc_batch_mask_phase(const char *label) {
     assert(atomic_load(&g_batch_drop_count) == 4);
     assert(pion_str_len(kImmortalHello) == 14);
 
+    /* Single-slot owned local_rc == 1u decremented by pion_rc_dec_mask drops cleanly. */
+    atomic_store(&g_batch_drop_count, 0);
+    void *one[1] = { pion_alloc(8, 4, batch_count_drop) };
+    assert((((PionHeader *)one[0]) - 1)->local_rc == 1u);
+    pion_rc_dec_mask(one, 1u);
+    assert(atomic_load(&g_batch_drop_count) == 1);
+
     /* Nested mask drop + deep chain (depth 96 >= 64 worklist threshold). */
     atomic_store(&g_batch_drop_count, 0);
     void *head = NULL;
@@ -13636,6 +13643,24 @@ static uint64_t rt_limit_thread_tid(void) {
 }
 #endif
 
+#ifdef PION_CTX_OPT
+#define PION_TEST_CTX_OPT PION_CTX_OPT
+#elif ((defined(__APPLE__) && defined(__aarch64__)) || (defined(__linux__) && defined(__x86_64__))) && \
+    !defined(PION_MODEL_CHECK) && !defined(PION_PROF)
+#define PION_TEST_CTX_OPT 1
+#else
+#define PION_TEST_CTX_OPT 0
+#endif
+
+#if PION_TEST_CTX_OPT
+static void rt_limit_no_drop(void *payload) {
+    (void)payload;
+    fprintf(stderr, "UNEXPECTED DROP\n");
+    fflush(stderr);
+    _exit(93);
+}
+#endif
+
 /* Children that must abort at a runtime limit, each started in a fresh ST
  * process. Returns only when the mode is not one of these. */
 static void rt_limit_death_child(const char *mode) {
@@ -13667,6 +13692,22 @@ static void rt_limit_death_child(const char *mode) {
         pion_rc_inc_mask(slots, 1u);
         assert(h->local_rc == last);
         pion_rc_inc_mask(slots, 1u);
+#if PION_TEST_CTX_OPT
+    } else if (strcmp(op, "mask_wrap_st") == 0 || strcmp(op, "mask_wrap_mt") == 0) {
+        void *wslots[1] = { pion_alloc(8u, PION_TAG_STRUCT, rt_limit_no_drop) };
+        PionHeader *wh = ((PionHeader *)wslots[0]) - 1;
+        if (strcmp(op, "mask_wrap_mt") == 0) pion_enter_mt();
+        assert(wh->owner_tid == 1u);
+        wh->local_rc = 0xFFFFFFFFu;
+        pion_rc_inc_mask(wslots, 1u);
+    } else if (strcmp(op, "mask_underflow_st") == 0 || strcmp(op, "mask_underflow_mt") == 0) {
+        void *wslots[1] = { pion_alloc(8u, PION_TAG_STRUCT, rt_limit_no_drop) };
+        PionHeader *wh = ((PionHeader *)wslots[0]) - 1;
+        if (strcmp(op, "mask_underflow_mt") == 0) pion_enter_mt();
+        assert(wh->owner_tid == 1u);
+        wh->local_rc = 0u;
+        pion_rc_dec_mask(wslots, 1u);
+#endif
     } else if (strcmp(op, "local_st") == 0 || strcmp(op, "local_mt") == 0) {
         if (strcmp(op, "local_mt") == 0) pion_enter_mt();
         h->local_rc = last - 1u;
@@ -14053,6 +14094,15 @@ static void queue_rc_owner_cross_thread(void) {
     for (size_t i = 0; i < sizeof(rc_limits) / sizeof(rc_limits[0]); i++) {
         rt_expect_child(rc_limits[i], "rc overflow");
     }
+#if PION_TEST_CTX_OPT
+    static const char *const mask_wrap_limits[] = {
+        "limit_mask_wrap_st", "limit_mask_wrap_mt",
+        "limit_mask_underflow_st", "limit_mask_underflow_mt",
+    };
+    for (size_t i = 0; i < sizeof(mask_wrap_limits) / sizeof(mask_wrap_limits[0]); i++) {
+        rt_expect_child(mask_wrap_limits[i], "rc overflow");
+    }
+#endif
     rt_expect_child("limit_relock_st", "mutex reentry");
     rt_expect_child("limit_relock_mt", "mutex reentry");
 #ifdef PION_TEST_SCOPE_REAP_HOOK
@@ -14067,6 +14117,9 @@ static void queue_rc_owner_cross_thread(void) {
 static void test_child_checks(const char *argv0) {
     size_t want = 34;
     queue_rc_owner_cross_thread();
+#if PION_TEST_CTX_OPT
+    want += 4; /* limit_mask_wrap_{st,mt}, limit_mask_underflow_{st,mt} */
+#endif
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     want += 1; /* limit_tid */
 #endif
