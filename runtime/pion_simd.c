@@ -580,7 +580,7 @@ static inline void pion_over_mask_rgba8_sse2(
 
 #if defined(PION_SIMD_AVX2_RUNTIME)
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 static void pion_fill_rgba8_avx2(uint8_t *pd, int32_t n, uint32_t rgba) {
     __m256i v = _mm256_set1_epi32((int)rgba);
     int32_t i = 0;
@@ -598,7 +598,7 @@ static void pion_fill_rgba8_avx2(uint8_t *pd, int32_t n, uint32_t rgba) {
     }
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 static void pion_over_solid_rgba8_avx2(uint8_t *pd, int32_t n, uint32_t rgba) {
     if (rgba == 0u) return;
     uint32_t sa = (rgba >> 24) & 255u;
@@ -624,7 +624,7 @@ static void pion_over_solid_rgba8_avx2(uint8_t *pd, int32_t n, uint32_t rgba) {
     }
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 static void pion_over_rgba8_avx2(uint8_t *pd, const uint8_t *ps, int32_t n) {
     __m256i shuf_a = _mm256_setr_epi8(
         3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
@@ -651,7 +651,7 @@ static void pion_over_rgba8_avx2(uint8_t *pd, const uint8_t *ps, int32_t n) {
     }
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 static void pion_over_solid_mask_rgba8_avx2(
     uint8_t *pd, const uint8_t *pm, int32_t n, uint32_t rgba
 ) {
@@ -686,7 +686,7 @@ static void pion_over_solid_mask_rgba8_avx2(
     }
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 static void pion_over_mask_rgba8_avx2(
     uint8_t *pd, const uint8_t *ps, const uint8_t *pm, int32_t n
 ) {

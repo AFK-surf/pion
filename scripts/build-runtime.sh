@@ -361,6 +361,8 @@ case "$UNAME_S:$UNAME_M" in
   Linux:x86_64|Linux:amd64)
     CC="${CC:-cc}"
     RT_FLAGS="-std=c11 -O2 -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
+    # -march=x86-64 is probed so GCC 15 (Ubuntu 26.04 default x86-64-v3) stays on
+    # baseline x86-64 while `zig cc` (which splits -march=x86-64 at '-') skips it.
     # -mtls-dialect=gnu2 (TLSDESC) matches Linux ARM64 default: executables relax
     # TLS reads to %fs:offset at link time with zero register clobbers; --emit-cdylib
     # shared libraries require glibc >= 2.39 (or musl) if dlopen exhausts static TLS
@@ -368,7 +370,7 @@ case "$UNAME_S:$UNAME_M" in
     # -fcf-protection=none drops the endbr64 that Ubuntu's GCC adds to every
     # function (~1 KB): QBE objects carry no IBT/SHSTK GNU property, so a linked
     # Pion executable never runs with CET enabled and the markers are dead bytes.
-    RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1 -mtls-dialect=gnu2 -fcf-protection=none"
+    RT_PROBE_FLAGS="-march=x86-64 -fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1 -mtls-dialect=gnu2 -fcf-protection=none"
     STRIP_MODE="elf"
     ;;
   Linux:*)
@@ -486,6 +488,17 @@ if [ "$PRINT_FLAGS" -eq 1 ]; then
   DONE=1
   exit 0
 fi
+
+case " $RT_FLAGS " in
+  *" -march=x86-64 "*)
+    _bad_isa_macros=$("$CC" -march=x86-64 -dM -E -x c /dev/null 2>/dev/null | grep -E '^#define (__AVX__|__AVX2__|__BMI__|__SSE3__)\b' || true)
+    if [ -n "$_bad_isa_macros" ]; then
+      echo "FAIL: build-runtime.sh: $CC -march=x86-64 enabled non-baseline ISA macro(s):" >&2
+      printf '%s\n' "$_bad_isa_macros" >&2
+      exit 1
+    fi
+    ;;
+esac
 
 STEP="preparing the output paths"
 PUBLISH_OBJ_DIR=""
@@ -908,6 +921,23 @@ STEP="archiving the CLI and SIMD libraries"
 # Strip every SIMD object once: libpionrt_cli.a and libpionrt_simd.a archive
 # the same bytes.
 if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
+  _strip_keep_syms=""
+  if [ "$STRIP_MODE" = "elf" ] && { [ "$UNAME_M" = "x86_64" ] || [ "$UNAME_M" = "amd64" ]; }; then
+    # Preserve CPUID/XGETBV-gated static kernel symbol names so objdump-based
+    # baseline ISA verification (scripts/check-x86-64-baseline.py) can attribute
+    # them accurately in archives and linked binaries (+0 B text+rodata).
+    for _ksym in \
+      pion_fill_rgba8_avx2 pion_over_solid_rgba8_avx2 pion_over_rgba8_avx2 \
+      pion_over_solid_mask_rgba8_avx2 pion_over_mask_rgba8_avx2 \
+      pion_dot_i8_avx2 pion_matvec_i8_avx2 pion_simd_f32_avx2 \
+      pion_sb_find1_avx2 pion_sb_find2_avx2 pion_sb_find3_avx2 pion_sb_find4_avx2 \
+      pion_sb_find_as2_avx2 pion_sb_find_co2_avx2 pion_sb_sub_avx2 \
+      pion_sb_mismatch_avx2 pion_sb_chars_avx2 pion_sb_ones_popcnt \
+      pion_f32v_lerp_avx2 pion_f32v_scaled_avx2 pion_f32v_floor_avx2 \
+      crc_blocks crc32c_hw; do
+      _strip_keep_syms="$_strip_keep_syms -K $_ksym"
+    done
+  fi
   set --
   for _simd_unit in pion_simd $SIMD_MEMBERS; do
     _simd_obj="$WORK_DIR/$_simd_unit.o"
@@ -917,7 +947,8 @@ if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
       # Never run GNU strip --strip-unneeded on COFF SIMD objects: it preserves
       # Windows SEH .pdata/.xdata unwind tables whose local symbol references
       # binutils strip corrupts (causing UCRT RtlUnwindEx/longjmp SIGSEGV).
-      strip --strip-unneeded "$_simd_obj"
+      # shellcheck disable=SC2086 # Split fixed -K <sym> flags.
+      strip --strip-unneeded $_strip_keep_syms "$_simd_obj"
     fi
     set -- "$@" "$_simd_obj"
   done

@@ -14,8 +14,10 @@
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #define CRC32C_TARGET
+#define CRC32C_NOINLINE __declspec(noinline)
 #else
 #define CRC32C_TARGET __attribute__((target("sse4.2,crc32")))
+#define CRC32C_NOINLINE __attribute__((noinline))
 #endif
 
 static int crc32c_detect(void) {
@@ -30,7 +32,7 @@ static int crc32c_detect(void) {
     return (c & (1u << 20)) != 0;
 }
 
-static CRC32C_TARGET uint32_t crc32c_hw(uint32_t r, const uint8_t *p, size_t n) {
+static CRC32C_TARGET CRC32C_NOINLINE uint32_t crc32c_hw(uint32_t r, const uint8_t *p, size_t n) {
     while (n >= 8) {
         uint64_t x;
         memcpy(&x, p, 8);

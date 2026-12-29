@@ -1370,6 +1370,9 @@ if [ "${1:-}" = "--version" ]; then
   echo "n1_mockcc ${N1_CC_VER:-1.0}"
   exit 0
 fi
+if [ "$*" = "-Werror -march=x86-64 -x c -E /dev/null -o /dev/null" ]; then
+  exec "${REAL_CC_BIN}" "$@"
+fi
 printf 'CALL %s\n' "$*" >> "${N1_CC_LOG}"
 exec "${REAL_CC_BIN}" "$@"
 EOF

@@ -3952,6 +3952,92 @@ test "cstub: which compiles touch a large frame page by page" (w : World) {
 }
 
 ///|
+test "cstub: baseline -march=x86-64 probes compiler and caches result" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let d = cas_batch_test_dir(w)
+  let accept_cc = d + "/cc_accept.sh"
+  let reject_cc = d + "/cc_wrap.sh"
+  let skip_cc = d + "/cc_skip.sh"
+  let accept_log = d + "/accept.log"
+  let reject_log = d + "/reject.log"
+  let skip_log = d + "/skip.log"
+  let fail = fn(msg : String) -> Unit {
+    drv_rm_rf_native(w, d)
+    panic(msg)
+  }
+  let _ = fs_write(
+    w,
+    accept_cc,
+    "#!/bin/sh\necho call >> '" +
+    accept_log +
+    "'\ncase \" $* \" in *\" -march=x86-64 \"*) exit 0 ;; *) exit 1 ;; esac\n",
+  )
+  // Simulate a wrapper around `zig cc` whose basename does not mention `zig`.
+  let _ = fs_write(
+    w,
+    reject_cc,
+    "#!/bin/sh\necho call >> '" +
+    reject_log +
+    "'\necho \"error: unknown CPU: 'x86'\" >&2\nexit 1\n",
+  )
+  let _ = fs_write(
+    w,
+    skip_cc,
+    "#!/bin/sh\necho call >> '" +
+    skip_log +
+    "'\nexit 0\n",
+  )
+  let (rc_chmod, out_chmod) = drv_exec_env(["chmod", "755", accept_cc, reject_cc, skip_cc], "", 2)
+  if rc_chmod != 0 {
+    fail("chmod failed: " + out_chmod)
+  }
+  let memo : Map[String, String] = Map()
+  let f1 = ["-fPIC"]
+  drv_cstub_push_baseline_arch(w, "", f1, "/x/a.c", accept_cc, "amd64_sysv", memo)
+  let f2 = ["-fPIC"]
+  drv_cstub_push_baseline_arch(w, "", f2, "/x/b.cpp", accept_cc, "amd64_sysv", memo)
+  if f1 != ["-fPIC", "-march=x86-64"] || f2 != ["-fPIC", "-march=x86-64"] {
+    fail("accept wrapper should add -march=x86-64")
+  }
+  if nl_test_nonempty_line_count(fs_read(w, accept_log).unwrap_or("")) != 1 {
+    fail("accept probe should be memoized to one invocation")
+  }
+  let f3 = ["-fPIC"]
+  drv_cstub_push_baseline_arch(w, "", f3, "/x/a.c", reject_cc, "amd64_sysv", memo)
+  let f4 = ["-fPIC"]
+  drv_cstub_push_baseline_arch(w, "", f4, "/x/b.c", reject_cc, "amd64_sysv", memo)
+  if f3 != ["-fPIC"] || f4 != ["-fPIC"] {
+    fail("reject wrapper should skip -march=x86-64")
+  }
+  if nl_test_nonempty_line_count(fs_read(w, reject_log).unwrap_or("")) != 1 {
+    fail("reject probe should be memoized to one invocation")
+  }
+  for c in [
+    ("/x/a.s", skip_cc, "amd64_sysv"),
+    ("/x/a.S", skip_cc, "amd64_sysv"),
+    ("/x/a.c", skip_cc, "arm64"),
+    ("/x/a.c", skip_cc, "arm64_apple"),
+    ("/x/a.c", skip_cc, "amd64_win"),
+    ("/x/a.c", "cl.exe", "amd64_sysv"),
+    ("/x/a.c", "clang-cl", "amd64_sysv"),
+    ("/x/a.c", "zig", "amd64_sysv"),
+    ("/x/a.c", "zig cc", "amd64_sysv"),
+  ] {
+    let fs_out = ["-fPIC"]
+    drv_cstub_push_baseline_arch(w, "", fs_out, c.0, c.1, c.2, memo)
+    if fs_out != ["-fPIC"] {
+      fail("unexpected -march=x86-64 for " + c.0 + " " + c.1 + " " + c.2)
+    }
+  }
+  if nl_test_nonempty_line_count(fs_read(w, skip_log).unwrap_or("")) != 0 {
+    fail("skipped cases must not invoke compiler probe")
+  }
+  drv_rm_rf_native(w, d)
+}
+
+///|
 test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
   let mk = fn(
     name : String,

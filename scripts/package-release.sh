@@ -280,6 +280,37 @@ if [ "$OS_NAME" = linux ]; then
     fi
   done
   echo "Linux programs and archives need no glibc newer than $GLIBC_MAX"
+  if [ "$ARCH_NAME" = x86_64 ]; then
+    if [ -n "${PION_UNSTRIPPED_PIONC:-}" ]; then
+      # Pair stripped bin/pionc with its unstripped build so read-only/code sections are
+      # verified byte-equal and disassembly is scanned against exact symbol boundaries.
+      set -- --unstripped-pair "$EXTRACTED/bin/pionc=$PION_UNSTRIPPED_PIONC"
+      for f in "$EXTRACTED"/bin/*; do
+        [ "$f" = "$EXTRACTED/bin/pionc" ] && continue
+        set -- "$@" "$f"
+      done
+      "$PION_PY3" -S "$ROOT_DIR/scripts/check-x86-64-baseline.py" \
+        "$@" \
+        "$EXTRACTED"/lib/libpionrt*.a \
+        "$EXTRACTED"/lib/std-c-obj/*/*.o
+    elif ! LC_ALL=C readelf -sW "$EXTRACTED/bin/pionc" 2>/dev/null | grep -q "Symbol table '\.symtab'"; then
+      echo "NOTE: bin/pionc is stripped and PION_UNSTRIPPED_PIONC is unset; checking ELF notes only on bin/pionc and full disassembly on remaining artifacts" >&2
+      set -- --notes-only "$EXTRACTED/bin/pionc"
+      for f in "$EXTRACTED"/bin/*; do
+        [ "$f" = "$EXTRACTED/bin/pionc" ] && continue
+        set -- "$@" "$f"
+      done
+      "$PION_PY3" -S "$ROOT_DIR/scripts/check-x86-64-baseline.py" \
+        "$@" \
+        "$EXTRACTED"/lib/libpionrt*.a \
+        "$EXTRACTED"/lib/std-c-obj/*/*.o
+    else
+      "$PION_PY3" -S "$ROOT_DIR/scripts/check-x86-64-baseline.py" \
+        "$EXTRACTED"/bin/* \
+        "$EXTRACTED"/lib/libpionrt*.a \
+        "$EXTRACTED"/lib/std-c-obj/*/*.o
+    fi
+  fi
 fi
 
 # Windows: the shipped executables may import only Windows system DLLs (no
