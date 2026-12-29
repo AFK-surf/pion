@@ -184,11 +184,19 @@ fn drv_fp_sha256_fd(path : String, racy_ms : Int64) -> Option[(String, String)] 
 /// while `dev:ino:size:mtime_ns:ctime_ns` matches outside the racy window and
 /// the cache entry is a regular single-line file; otherwise hashes via
 /// fd-bound `pion_cli_sha256_file_with_fp`. Fails closed on missing/unreadable
-/// files, symlinks at the cache path, or empty `PION_CACHE_DIR`.
+/// or non-regular files (no blocking fallback on POSIX) and symlinks at the
+/// cache path; bypasses cache on Windows, empty `PION_CACHE_DIR`, or control
+/// characters in `path`.
 fn drv_fp_sha256_stat_cached(world : World, path : String) -> Option[String] {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return drv_cas_sha256_file_uncached(path)
+  }
   if env_get(world, "PION_CACHE_DIR") == Some("") ||
     path.contains("\t") || path.contains("\n") || path.contains("\r") {
-    return drv_cas_sha256_file_uncached(path)
+    return match drv_fp_sha256_fd(path, 1L) {
+      Some((_, h)) => Some(h)
+      None => None
+    }
   }
   let cache_dir = drv_resolve_cache_dir(world)
   let tsv_p = cache_dir + "/hstat/fp-" + drv_prefix16(drv_sha256_str("fp-v1\n" + path)) + ".tsv"
@@ -220,7 +228,7 @@ fn drv_fp_sha256_stat_cached(world : World, path : String) -> Option[String] {
       }
       Some(h)
     }
-    None => drv_cas_sha256_file_uncached(path)
+    None => None
   }
 }
 
@@ -722,9 +730,9 @@ fn drv_load_pkg_dir_sources_for(
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
-    if name == "src" {
+    if name == "src" || (name.length() == 3 && drv_ascii_lower(name) == "src") {
       has_src_dir = true
-    } else if name == "tests" {
+    } else if name == "tests" || (name.length() == 5 && drv_ascii_lower(name) == "tests") {
       has_tests_dir = true
     }
     if drv_is_source_file(name) &&
@@ -6832,17 +6840,42 @@ fn drv_canon_dir(world : World, p : String) -> String {
 }
 
 ///|
+/// Cached host `uname(2)` Darwin check (`0` unknown, `1` non-Darwin, `2` Darwin).
+let DRV_IS_DARWIN_HOST_CACHE : AtomicInt = AtomicInt::new(0)
+
+///|
+fn drv_is_darwin_host() -> Bool {
+  let cached = DRV_IS_DARWIN_HOST_CACHE.load()
+  if cached != 0 {
+    return cached == 2
+  }
+  let p = unsafe { c_cli_uname_sm() }
+  if ptr_is_null(p) {
+    return true
+  }
+  let s = unsafe { cstr_to_str(p) }
+  unsafe { ptr_free(p) }
+  let is_darwin = drv_starts_with(s, "Darwin ") || s == "Darwin"
+  DRV_IS_DARWIN_HOST_CACHE.store(if is_darwin { 2 } else { 1 })
+  is_darwin
+}
+
+///|
 fn drv_canon_dir_cached(world : World, memo : Map[String, String], p : String) -> String {
   match memo.get(p) {
     Some(v) => v
     None => {
-      // Fast POSIX child check: when `parent` is already canonical in `memo`
-      // and `p` is a real directory (not a symlink), `realpath(p)` is
+      // Fast non-Darwin POSIX child check: when `parent` is already canonical
+      // in `memo` and `p` is a real directory (not a symlink), `realpath(p)` is
       // `memo[parent] + "/" + base` without calling `readlink` on every
-      // ancestor down to `/`.
+      // ancestor down to `/`. Excluded on Darwin so APFS case normalization
+      // matches `realpath(3)`, and excluded when `p` contains `\` because
+      // `drv_parent_dir`/`drv_path_basename` treat `\` as a separator.
       let is_posix_simple = (unsafe { c_cli_is_windows() }) == 0 &&
+        !drv_is_darwin_host() &&
         p.length() > 1 && str_code_at(p, 0) == 47 && !drv_ends_with(p, "/") &&
         !p.contains("//") && !p.contains("/./") && !p.contains("/../") &&
+        !p.contains("\\") &&
         !drv_ends_with(p, "/.") && !drv_ends_with(p, "/..")
       if is_posix_simple {
         let parent = drv_parent_dir(p)
@@ -6864,17 +6897,19 @@ fn drv_canon_dir_cached(world : World, memo : Map[String, String], p : String) -
           memo.set(p, v)
           if is_posix_simple {
             memo.set(v, v)
-            if v == p {
-              let mut cur = drv_parent_dir(p)
-              while cur.length() > 1 && !memo.contains(cur) {
-                memo.set(cur, cur)
-                cur = drv_parent_dir(cur)
-              }
-            } else if drv_lstat_kind(p) == 2 && drv_path_basename(p) == drv_path_basename(v) {
-              let pp = drv_parent_dir(p)
-              let pv = drv_parent_dir(v)
-              if pp.length() > 1 && pv.length() > 0 && !memo.contains(pp) {
-                memo.set(pp, pv)
+            if drv_lstat_kind(p) == 2 {
+              if v == p {
+                let mut cur = drv_parent_dir(p)
+                while cur.length() > 1 && !memo.contains(cur) {
+                  memo.set(cur, cur)
+                  cur = drv_parent_dir(cur)
+                }
+              } else if drv_path_basename(p) == drv_path_basename(v) {
+                let pp = drv_parent_dir(p)
+                let pv = drv_parent_dir(v)
+                if pp.length() > 1 && pv.length() > 0 && !memo.contains(pp) {
+                  memo.set(pp, pv)
+                }
               }
             }
           }
@@ -9926,7 +9961,7 @@ fn drv_load_workspace_core_ex_inner(
                 ws_member_mfs.push((mdir, mmf))
               }
               None => {
-                let existed = manifest_texts.contains(mmf_path)
+                let existed = manifest_texts.contains(mmf_path) || fs_exists(world, mmf_path)
                 if existed { manifest_paths.push(mmf_path) }
                 ctx.has_unreadable_member = true
                 if ctx.unreadable_member_reason.length() == 0 {

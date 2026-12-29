@@ -1,28 +1,9 @@
-///| Tests for check hot-path subtractions: `drv_canon_dir_cached` symlink
-///| soundness, `src_test_files` / `drv_append_test_sources_from_pre` parity,
-///| `drv_ws_glob_member` unreadable/directory manifest handling, and
-///| `drv_cas_post_run_evict` skip-rewrite when fresh and under budget.
-
-///|
-let HP_TEST_ENV_LOCK : Mutex[Int] = Mutex::new(0)
-
-///|
-fn hp_test_with_env(
-  w : World,
-  key : String,
-  v : String,
-  f : () -> Unit,
-) -> Unit {
-  HP_TEST_ENV_LOCK.with_lock(fn(_g : Int) -> Unit {
-    let prev = env_get(w, key)
-    drv_setenv(key, v)
-    f()
-    match prev {
-      Some(v) => drv_setenv(key, v)
-      None => drv_unsetenv(key)
-    }
-  })
-}
+///| Tests for check hot-path subtractions: `drv_canon_dir_cached` symlink,
+///| case-sensitivity, backslash, and file-parent soundness,
+///| `src_test_files` / `drv_append_test_sources_from_pre` parity (including
+///| `Src/` and `Tests/` casing), `drv_ws_glob_member` + workspace loader
+///| unreadable/directory manifest handling, and `drv_cas_post_run_evict`
+///| skip-rewrite and real over-budget eviction.
 
 ///|
 fn hp_test_dir(w : World, tag : String) -> String {
@@ -69,6 +50,122 @@ test "drv_canon_dir_cached matches realpath across real dirs, symlinks, and dot 
   assert_eq(drv_canon_dir_cached(w, memo, link_parent + "/pkgs/link_a"), drv_canon_dir(w, child_a))
   // Dot segments fall back cleanly.
   assert_eq(drv_canon_dir_cached(w, memo, child_a + "/../b"), drv_canon_dir(w, child_b))
+
+  // POSIX directory name containing `\` must match realpath.
+  let bs_dir = real_root + "/pkgs/a\\b"
+  let _ = fs_mkdir_p(w, bs_dir)
+  assert_eq(drv_canon_dir_cached(w, memo, bs_dir), drv_canon_dir(w, bs_dir))
+
+  // Case-insensitive host filesystems (e.g. macOS APFS) must canonicalize case
+  // identically to realpath(3).
+  let mixed_pkg = real_root + "/pkgs/MyPkg"
+  let mixed_sub = mixed_pkg + "/Sub"
+  let _ = fs_mkdir_p(w, mixed_sub)
+  let lower_pkg = real_root + "/pkgs/mypkg"
+  let lower_sub = lower_pkg + "/sub"
+  if fs_is_dir(w, lower_pkg) {
+    let want_pkg = drv_canon_dir(w, mixed_pkg)
+    let want_sub = drv_canon_dir(w, mixed_sub)
+    assert_eq(drv_canon_dir_cached(w, memo, mixed_pkg), want_pkg)
+    assert_eq(drv_canon_dir_cached(w, memo, lower_pkg), want_pkg)
+    assert_eq(drv_canon_dir_cached(w, memo, lower_sub), want_sub)
+  }
+
+  // Slow path must not cache parent prefixes for non-directory paths.
+  let fdir = real_root + "/pkgs/file_parent"
+  let fpath = fdir + "/only.pion"
+  hp_test_write(w, fpath, "pub fn x() -> Int { 1 }\n")
+  let memo2 : Map[String, String] = Map([])
+  assert_eq(drv_canon_dir_cached(w, memo2, fpath), drv_canon_dir(w, fpath))
+  assert_true(!memo2.contains(fdir), "non-directory must not cache parent prefix")
+  drv_rm_rf(w, base)
+}
+
+///|
+test "drv_load_workspace_core_ex_inner reports directory pion.toml as unreadable and records manifest_paths" (w : World) {
+  let base = drv_canon_dir(w, hp_test_dir(w, "hp-unreadable"))
+  let cache = base + "/cache"
+  let git_cache = cache + "/git"
+  let ext_leaf = git_cache + "/checkouts/2222222222222222222222222222222222222222"
+  hp_test_write(w, ext_leaf + "/pion.toml", "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n[link]\nc_sources = [\"csrc/l.c\"]\n")
+  hp_test_write(w, ext_leaf + "/csrc/l.c", "int lv(void){return 1;}\n")
+  hp_test_write(w, ext_leaf + "/src/lib.pion", "extern \"C\" fn lv() -> Int\npub fn v() -> Int { unsafe { lv() } }\n")
+  let ws = base + "/ws"
+  hp_test_write(w, ws + "/pion.toml", "[workspace]\nmembers = [\"pkgs/*\"]\n[native]\nallow_deps = [\"leaf\"]\n")
+  let app = ws + "/pkgs/app"
+  hp_test_write(w, app + "/pion.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../../../cache/git/checkouts/2222222222222222222222222222222222222222\" }\n")
+  hp_test_write(w, app + "/src/main.pion", "import \"leaf\"\npub fn main() -> Int { leaf::v() }\n")
+  let baddir_mf = drv_join_path(ws + "/pkgs/baddir", "pion.toml")
+  let _ = fs_mkdir_p(w, baddir_mf)
+
+  nl_test_with_env(w, ["PION_CACHE_DIR", "PION_GIT_CACHE_DIR", "PION_REGISTRY"], [], fn() {
+    drv_setenv("PION_CACHE_DIR", cache)
+    drv_setenv("PION_GIT_CACHE_DIR", git_cache)
+    drv_setenv("PION_REGISTRY", "off")
+    let loaded = match drv_load_workspace_core_ex_inner(
+      w, app, [], false, "", None, "", false, true, "amd64_sysv", true, 0,
+      all_ws_members=true, enforce_native=false,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("expected Ok with enforce_native=false, got: " + e)
+    }
+    let mut found_mf = false
+    for mp in loaded.manifest_paths {
+      if mp == baddir_mf {
+        found_mf = true
+      }
+    }
+    assert_true(found_mf, "directory pion.toml must be recorded in manifest_paths")
+    let msg = drv_format_native_denied_error(loaded.native_deps_requiring_approval)
+    assert_true(msg.contains("unreadable or invalid " + baddir_mf), "expected unreadable or invalid, got: " + msg)
+    assert_true(!msg.contains("missing " + baddir_mf), "must not report missing for directory pion.toml")
+
+    match drv_load_workspace_core_ex_inner(
+      w, app, [], false, "", None, "", false, true, "amd64_sysv", true, 0,
+      all_ws_members=true, enforce_native=true,
+    ) {
+      Ok(_) => panic("expected Err with enforce_native=true")
+      Err(e) => assert_true(e.contains("unreadable or invalid " + baddir_mf), "unexpected err: " + e)
+    }
+  })
+  drv_rm_rf(w, base)
+}
+
+///|
+test "drv_load_pkg_dir_sources_for discovers Src and Tests case variants consistently" (w : World) {
+  let base = drv_canon_dir(w, hp_test_dir(w, "hp-case"))
+  let pkg = base + "/pkg"
+  hp_test_write(w, pkg + "/pion.toml", "[package]\nname = \"casepkg\"\nversion = \"0.1.0\"\n")
+  hp_test_write(w, pkg + "/Src/mod.pion", "pub fn val() -> Int { 7 }\n")
+  hp_test_write(w, pkg + "/Src/sub/deep_test.pion", "test \"d\" { assert(val() == 7, \"d\") }\n")
+  hp_test_write(w, pkg + "/Tests/integ_test.pion", "test \"i\" { assert(val() == 7, \"i\") }\n")
+  let pair = match drv_load_pkg_dir_sources_for(w, pkg, Map([]), "amd64_sysv", false) {
+    Ok(v) => v
+    Err(e) => panic("load pkg failed: " + e)
+  }
+  assert_true(pair.has_tests_dir, "Tests/ must set has_tests_dir")
+  let p_pre : Array[String] = []
+  let s_pre : Array[String] = []
+  let p_ref : Array[String] = []
+  let s_ref : Array[String] = []
+  assert_true(
+    drv_append_test_sources_from_pre(w, pkg, Map([]), "amd64_sysv", pair.has_tests_dir, pair.test_paths, p_pre, s_pre) is Ok(_),
+    "from_pre",
+  )
+  assert_true(
+    drv_append_test_sources_for(w, pkg, Map([]), "amd64_sysv", p_ref, s_ref) is Ok(_),
+    "ref",
+  )
+  assert_eq(p_pre.length(), p_ref.length())
+  for i in 0..<p_pre.length() {
+    assert_eq(p_pre[i], p_ref[i])
+    assert_eq(s_pre[i], s_ref[i])
+  }
+  if fs_is_dir(w, pkg + "/src") {
+    assert_eq(pair.paths.length(), 1)
+    assert_eq(pair.test_paths.length(), 1)
+    assert_eq(p_pre.length(), 2)
+  }
   drv_rm_rf(w, base)
 }
 
@@ -143,7 +240,8 @@ test "drv_cas_post_run_evict skips rewrite when fresh under budget, still heals 
   ])
   hp_test_write(w, idx_path, initial)
   let id_before = drv_cli_lpath_identity(idx_path).unwrap_or("")
-  hp_test_with_env(w, "PION_CACHE_MAX_KB", "1024", fn() {
+  nl_test_with_env(w, ["PION_CACHE_MAX_KB"], [], fn() {
+    drv_setenv("PION_CACHE_MAX_KB", "1024")
     // Fresh key under budget with recent orphan sweep: index.tsv inode is untouched.
     let pin1 = drv_cas_pin_open(w, cache)
     drv_cas_pin_add(pin1, k_fresh)
@@ -179,6 +277,32 @@ test "drv_cas_post_run_evict skips rewrite when fresh under budget, still heals 
     let after_sweep = fs_read(w, idx_path).unwrap_or("")
     assert_true(after_sweep.contains(k_orphan), "orphan sweep must still run on skip-rewrite path")
     assert_true(drv_lstat_kind(cache + "/.last_orphan_sweep") == 1, "orphan sweep stamp must be recreated")
+
+    // Over-budget without healing or touching (`over_budget && !healed_any && !needs_touch`)
+    // must evict oldest entry down to the 80% watermark and rewrite index.tsv.
+    let k_evict = sha256_hex("hp-evict-old")
+    let k_keep = sha256_hex("hp-evict-keep")
+    hp_test_write(w, cache + "/sig/" + k_evict + ".pionsig", "old")
+    hp_test_write(w, cache + "/sig/" + k_keep + ".pionsig", "keep")
+    hp_test_write(w, cache + "/.last_orphan_sweep", "")
+    let ev_now = clock_now_ms(w)
+    hp_test_write(
+      w,
+      idx_path,
+      cas_format_index([
+        CasEntry::{ key: k_evict, bytes: 900L, last_access_ms: ev_now - 10000L },
+        CasEntry::{ key: k_keep, bytes: 700L, last_access_ms: ev_now },
+      ]),
+    )
+    drv_setenv("PION_CACHE_MAX_KB", "1")
+    let pin5 = drv_cas_pin_open(w, cache)
+    drv_cas_pin_add(pin5, k_keep)
+    drv_cas_post_run_evict(w, cache, pin5, [])
+    assert_eq(drv_lstat_kind(cache + "/sig/" + k_evict + ".pionsig"), 0)
+    assert_eq(drv_lstat_kind(cache + "/sig/" + k_keep + ".pionsig"), 1)
+    let after_evict = fs_read(w, idx_path).unwrap_or("")
+    assert_true(!after_evict.contains(k_evict), "evicted key must leave index.tsv")
+    assert_true(after_evict.contains(k_keep), "kept key must stay in index.tsv")
   })
   drv_rm_rf(w, base)
 }
