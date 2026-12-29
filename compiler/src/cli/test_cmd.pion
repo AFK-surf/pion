@@ -35,6 +35,7 @@ struct DrvTestJob {
   /// into the test binary (`drv_verify_cross_unit_ssa_abi`); empty otherwise.
   dep_ssa_labels : Array[String]
   dep_ssa_paths : Array[String]
+  use_ext_simd : Bool
 }
 
 ///|
@@ -82,6 +83,7 @@ fn drv_test_job(
   files : Array[String],
   run_idx : Array[Int],
   absents~ : Array[(String, String)] = [],
+  use_ext_simd~ : Bool = false,
 ) -> Result[DrvTestJob, String] {
   let (job_objs, job_keys) = drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [embed], Some(pin), deps.dep_objs, deps.dep_obj_keys)?
   Ok(DrvTestJob::{
@@ -104,6 +106,7 @@ fn drv_test_job(
     has_local_cstub: deps.has_local_cstub,
     dep_ssa_labels: deps.dep_ssa_labels,
     dep_ssa_paths: deps.dep_ssa_paths,
+    use_ext_simd: use_ext_simd,
   })
 }
 
@@ -1045,6 +1048,10 @@ fn drv_test_bin_ready(world : World, obj_path : String, bin_path : String) -> Bo
 
 ///|
 /// Compiles (when `need_qbe`) and links one test binary, atomically via rename.
+/// Returns `Ok(true)` when linked, `Ok(false)` when an untracked undefined
+/// `pion_simd_*` reference was found after keying with `simd_rt == ""` and
+/// SIMD is enabled (caller must resolve on the parent thread and relink
+/// privately without publishing under the stale key), or `Err` on tool failure.
 fn drv_build_test_bin(
   world : World,
   apple_tools : AppleTools,
@@ -1065,7 +1072,8 @@ fn drv_build_test_bin(
   quiet : Bool,
   slot_dir~ : String = "",
   slot_max~ : Int = 0,
-) -> Result[Unit, String] {
+  simd_rt~ : String = "",
+) -> Result[Bool, String] {
   if need_qbe {
     let q_slot = drv_acquire_proc_slot(slot_dir, slot_max)
     let q_res = drv_compile_ssa_to_obj(
@@ -1099,8 +1107,18 @@ fn drv_build_test_bin(
   if obj_path.length() > 0 {
     objs.push(obj_path)
   }
-  let simd_rt = if drv_objs_ref_simd_syms(world, objs) {
-    drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+  let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
+  let simd_disabled = env_simd == "0" || env_simd == "none"
+  let resolved_simd_rt = if drv_objs_ref_simd_syms(world, objs) ||
+    drv_objs_ref_simd_syms(world, link_opts.objects) {
+    if simd_rt.length() > 0 {
+      simd_rt
+    } else if !simd_disabled {
+      // Workers must never pick a SIMD archive after the cache key was computed.
+      return Ok(false)
+    } else {
+      ""
+    }
   } else {
     ""
   }
@@ -1118,14 +1136,14 @@ fn drv_build_test_bin(
     bin_path,
     true,
     quiet,
-    simd_rt=simd_rt,
+    simd_rt=resolved_simd_rt,
   )
   if l_slot >= 0L {
     unsafe { c_cli_slot_release(l_slot) }
   }
   match linked {
     Err(e) => Err(e)
-    Ok(_) => Ok(())
+    Ok(_) => Ok(true)
   }
 }
 
@@ -3104,6 +3122,53 @@ fn drv_valid_dedup_bin(world : World, path : String, expected_sha : String) -> B
 }
 
 ///|
+/// Publishes an uncached `--no-run` binary under its content-addressed
+/// `uc_<sha>` name in `tb_dir`, pinning it before publication. Returns
+/// `Ok(Some(dest_path))` on success, `Ok(None)` if `cur_p` cannot be hashed,
+/// or `Err(msg)` if publication or verification fails.
+fn drv_publish_dedup_bin(
+  world : World,
+  qbe_target : String,
+  tb_dir : String,
+  cur_p : String,
+  pin : DrvCasPinSession,
+  fresh_memo : Map[String, String],
+) -> Result[Option[String], String] {
+  match drv_sha256_file(cur_p, fresh_memo) {
+    None => Ok(None)
+    Some(csha) => {
+      let dedup_file = drv_linked_exe_path(qbe_target, "uc_" + csha)
+      let dedup_path = tb_dir + "/" + dedup_file
+      drv_cas_pin_add(pin, "testbin:" + dedup_file)
+      let _ = drv_cas_pin_flush(world, pin)
+      let mut published_ok = false
+      if drv_valid_dedup_bin(world, dedup_path, csha) {
+        let _ = fs_remove(world, cur_p)
+        published_ok = true
+      } else {
+        let src_loc = cur_p
+        let dst_loc = dedup_path
+        let prc = unsafe { c_cli_publish_file_excl(drv_cpath(src_loc), drv_cpath(dst_loc)) }
+        if prc == 0 {
+          published_ok = true
+        } else if prc == 1 && drv_valid_dedup_bin(world, dedup_path, csha) {
+          let _ = fs_remove(world, cur_p)
+          published_ok = true
+        } else if fs_rename(world, cur_p, dedup_path) {
+          published_ok = true
+        }
+      }
+      if !published_ok || !drv_valid_dedup_bin(world, dedup_path, csha) {
+        let _ = fs_remove(world, cur_p)
+        Err("failed to publish executable test binary: " + dedup_path)
+      } else {
+        Ok(Some(dedup_path))
+      }
+    }
+  }
+}
+
+///|
 /// Whether a pool worker skips running test units: the chunked QBE failed
 /// (`abort_chunk`), or a build failed under `--json` (`abort_json`).
 fn drv_test_pool_skip(abort_json : AtomicInt, abort_chunk : AtomicInt, as_json : Bool) -> Bool {
@@ -3502,6 +3567,7 @@ fn drv_exec_test_jobs(
   }
   let mut qbe_bin = ""
   let mut rt_lib = ""
+  let mut simd_rt = ""
   let mut prof_bm_obj = ""
   let mut compiler_fp = ""
   let mut host_fp = ""
@@ -3533,9 +3599,67 @@ fn drv_exec_test_jobs(
     direct_obj = drv_direct_obj_target(world, qbe_target)
     // Same inputs as the test build (`use_ext_simd` included): the fallback `okey`
     // matches its object key, and `host_fp` carries the `libpionrt_simd.a` hash the
-    // test executables link (`dsb` has no other runtime input).
-    let use_ext_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
-    let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd) {
+    // test executables link (`dsb` has no other runtime input). Finalize `simd_rt`
+    // here on the parent thread (holding `pin`) over known dep/C/link/cached objects
+    // and in-memory SSA before computing `host_fp` and `bkey`.
+    let mut any_ext_simd = false
+    let known_objs : Array[String] = []
+    let seen_objs : Map[String, Bool] = Map::new()
+    let add_known_obj = fn(p : String) -> Unit {
+      if p.length() > 0 && !seen_objs.contains(p) {
+        seen_objs.set(p, true)
+        known_objs.push(p)
+      }
+    }
+    let mut es_i = 0
+    while es_i < jobs_list.length() {
+      let ej = jobs_list[es_i]
+      if ej.use_ext_simd {
+        any_ext_simd = true
+      }
+      for dp in ej.dep_objs {
+        add_known_obj(dp)
+      }
+      for lo in ej.link_opts.objects {
+        add_known_obj(lo)
+      }
+      if !use_priv_tb && ej.okey.length() > 0 {
+        let cached_o = tb_dir + "/" + ej.okey + ".o"
+        if drv_is_nonempty_regular_file(world, cached_o) {
+          add_known_obj(cached_o)
+        }
+      }
+      es_i = es_i + 1
+    }
+    simd_rt = drv_resolve_simd_rt_lib_if_needed(world, qbe_target, rt_lib, pin, any_ext_simd)
+    simd_rt = drv_finalize_simd_rt(world, release, qbe_target, "", rt_lib, pin, simd_rt, known_objs, warn=false)
+    if simd_rt.length() == 0 {
+      let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
+      if env_simd != "0" && env_simd != "none" {
+        let mut ss_i = 0
+        let mut ssa_needs_simd = false
+        while ss_i < jobs_list.length() && !ssa_needs_simd {
+          let sj = jobs_list[ss_i]
+          if sj.ssa.length() > 0 && drv_ssa_refs_ext_simd(sj.ssa) {
+            ssa_needs_simd = true
+          } else if sj.ssa_path.length() > 0 {
+            match fs_read(world, sj.ssa_path) {
+              Ok(stxt) =>
+                if drv_ssa_refs_ext_simd(stxt) {
+                  ssa_needs_simd = true
+                }
+              Err(_) => ()
+            }
+          }
+          ss_i = ss_i + 1
+        }
+        if ssa_needs_simd {
+          simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, pin=Some(pin), allow_build=true)
+        }
+      }
+    }
+    let use_ext_simd = simd_rt.length() > 0
+    let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd, simd_rt_path=simd_rt) {
       Err(e) => {
         drv_remove_temp_files(world, all_temp_ssa)
         return Err(e)
@@ -4650,6 +4774,7 @@ fn drv_exec_test_jobs(
     let abort_json = AtomicInt::new(0)
     let abort_chunk = AtomicInt::new(0)
     let err_ch : Channel[String] = Channel::new(nb + 1)
+    let late_simd_ch : Channel[String] = Channel::new(nb + 1)
     let first_ch : Channel[String] = Channel::new(nb + 1)
     let run_ch : Channel[String] = Channel::new(total_extra_runs + 1)
     let run_res_ch : Channel[String] = Channel::new(total_extra_runs + 1)
@@ -4696,6 +4821,7 @@ fn drv_exec_test_jobs(
     let qseh = qbe_seh
     let tr = cc1as_triple
     let rt = rt_lib
+    let w_simd_rt = simd_rt
     let dobj = direct_obj
     let tb_sf_enabled = !use_priv_tb && drv_env_str(world, "PION_CAS_SINGLEFLIGHT") != "0"
     let sf_dir = cache_dir + "/inflight"
@@ -4871,16 +4997,37 @@ fn drv_exec_test_jobs(
               as_json,
               slot_dir=slot_dir,
               slot_max=slot_max,
+              simd_rt=w_simd_rt,
             )
-            let mut meta_renamed = false
-            if bres is Ok(_) && lk >= 0L && f.length() > 20 && f[19] != "-" {
-              let _ = fs_rename(world, f[19], f[20])
-              meta_renamed = true
+            match bres {
+              Ok(false) => {
+                if lk >= 0L {
+                  unsafe { c_fs_unlock(lk) }
+                }
+                let _ = late_simd_ch.send(line)
+                if overlap && builds_remaining.fetch_add(-1) == 1 {
+                  run_ch.close()
+                }
+                return true
+              }
+              Ok(true) => {
+                let mut meta_renamed = false
+                if lk >= 0L && f.length() > 20 && f[19] != "-" {
+                  let _ = fs_rename(world, f[19], f[20])
+                  meta_renamed = true
+                }
+                if lk >= 0L {
+                  unsafe { c_fs_unlock(lk) }
+                }
+                finish_build_line(f, orig_bi, !meta_renamed, Ok(()))
+              }
+              Err(e) => {
+                if lk >= 0L {
+                  unsafe { c_fs_unlock(lk) }
+                }
+                finish_build_line(f, orig_bi, false, Err(e))
+              }
             }
-            if lk >= 0L {
-              unsafe { c_fs_unlock(lk) }
-            }
-            finish_build_line(f, orig_bi, !meta_renamed, bres)
             true
           }
           let deferred : Array[String] = []
@@ -5057,6 +5204,122 @@ fn drv_exec_test_jobs(
       pool_last_build_ms = m_build1
     }
     pool_ms = clock_now_ms(world) - t_pool0
+    late_simd_ch.close()
+    let late_simd_no_pub : Array[Bool] = Array::make(jobs_list.length(), false)
+    let late_simd_delivered : Array[Bool] = Array::make(jobs_list.length(), false)
+    let late_delivery_keys : Array[String] = []
+    let late_delivery_jobs : Array[Int] = []
+    let late_lines : Array[String] = []
+    while true {
+      match late_simd_ch.recv() {
+        Some(ll) => late_lines.push(ll)
+        None => break
+      }
+    }
+    if late_lines.length() > 0 {
+      // Fail-closed parent fallback for unexpected post-key `U pion_simd_*`:
+      // resolve `libpionrt_simd.a` with `pin`, link privately, skip the old
+      // `bkey`/`testmeta`, and under `--no-run` without `-o` publish via `uc_<sha>`.
+      let late_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, pin=Some(pin), allow_build=true)
+      let late_priv_res = drv_cas_pin_priv_obj_dir(world, pin)
+      let deliver_norun_uc = no_run && out_bin_arg.length() == 0 && !use_priv_tb
+      let late_fresh_memo : Map[String, String] = Map([])
+      let mut lli = 0
+      while lli < late_lines.length() {
+        let f = drv_split_char(late_lines[lli], 9)
+        let orig_bi = if f.length() > 16 { drv_msg_idx(f[16] + "\t") } else { -1 }
+        if orig_bi >= 0 && orig_bi < build_job_idx.length() {
+          let fj = build_job_idx[orig_bi]
+          if fj >= 0 && fj < late_simd_no_pub.length() {
+            late_simd_no_pub[fj] = true
+            job_meta_skip[fj] = true
+          }
+          match late_priv_res {
+            Err(e) => {
+              let _ = err_ch.send(orig_bi.to_string() + "\t" + e)
+            }
+            Ok(priv_dir) => {
+              let objs : Array[String] = []
+              for dp in drv_split_char(f[5], 31) {
+                objs.push(dp)
+              }
+              if f[1] != "-" && f[1].length() > 0 {
+                objs.push(f[1])
+              }
+              let job_opts = DrvLinkOpts::{
+                provenance: None,
+                libs: drv_split_char(f[4], 31),
+                frameworks: drv_split_char(f[8], 31),
+                search_paths: drv_split_char(f[9], 31),
+                rpaths: drv_split_char(f[10], 31),
+                objects: drv_split_char(f[11], 31),
+                flags: drv_split_char(f[12], 31),
+                has_cxx: f[13] == "1",
+                autolink_unsafe: false,
+              }
+              let priv_bin = drv_linked_exe_path(
+                qbe_target,
+                priv_dir + "/late_simd_" + drv_tmp_tag(world, fj.to_string() + "_" + orig_bi.to_string()),
+              )
+              match drv_link_objects(
+                world,
+                qbe_target,
+                apple_tools,
+                drv_macos_ver_3part(qbe_macos_ver),
+                "",
+                objs,
+                rt_lib,
+                job_opts,
+                f[18],
+                priv_bin,
+                true,
+                as_json,
+                simd_rt=late_simd,
+              ) {
+                Err(e) => {
+                  let _ = err_ch.send(orig_bi.to_string() + "\t" + e)
+                }
+                Ok(_) =>
+                  if deliver_norun_uc {
+                    match drv_publish_dedup_bin(world, qbe_target, tb_dir, priv_bin, pin, late_fresh_memo) {
+                      Ok(Some(dedup_path)) => {
+                        let (_, fin_base) = drv_split_dir_base(world, dedup_path)
+                        if fin_base.length() == 0 {
+                          let _ = fs_remove(world, priv_bin)
+                          let _ = err_ch.send(
+                            orig_bi.to_string() + "\tfailed to publish executable test binary: " + dedup_path,
+                          )
+                        } else {
+                          bins[fj] = dedup_path
+                          bin_is_ephemeral[fj] = false
+                          late_simd_delivered[fj] = true
+                          late_delivery_keys.push(fin_base)
+                          late_delivery_jobs.push(fj)
+                        }
+                      }
+                      Ok(None) => {
+                        let _ = fs_remove(world, priv_bin)
+                        let _ = err_ch.send(
+                          orig_bi.to_string() + "\tfailed to publish executable test binary: " + priv_bin,
+                        )
+                      }
+                      Err(e) => {
+                        let _ = fs_remove(world, priv_bin)
+                        let _ = err_ch.send(orig_bi.to_string() + "\t" + e)
+                      }
+                    }
+                  } else {
+                    bins[fj] = priv_bin
+                    bin_is_ephemeral[fj] = true
+                    ephemeral_bins.push(priv_bin)
+                  }
+              }
+            }
+          }
+        }
+        lli = lli + 1
+      }
+    }
     // Staged `testmeta` of jobs that failed (renamed ones are gone already).
     drv_remove_temp_files(world, meta_stages)
     if chunk_err != "" {
@@ -5064,7 +5327,9 @@ fn drv_exec_test_jobs(
       // drop what this run linked outside the CAS and report the error alone.
       drv_remove_temp_files(world, ephemeral_bins)
       for ddj in dedup_jobs {
-        let _ = fs_remove(world, bins[ddj])
+        if !late_simd_delivered[ddj] {
+          let _ = fs_remove(world, bins[ddj])
+        }
       }
       drv_cleanup_test_job_temps(
         world,
@@ -5208,7 +5473,9 @@ fn drv_exec_test_jobs(
         drv_remove_temp_files(world, ephemeral_bins)
         let mut dci = 0
         while dci < dedup_jobs.length() {
-          let _ = fs_remove(world, bins[dedup_jobs[dci]])
+          if !late_simd_delivered[dedup_jobs[dci]] {
+            let _ = fs_remove(world, bins[dedup_jobs[dci]])
+          }
           if dci < dedup_dirs.length() {
             let _ = drv_remove_tree_nofollow(world, dedup_dirs[dci])
           }
@@ -5235,66 +5502,45 @@ fn drv_exec_test_jobs(
       while ddi < dedup_jobs.length() {
         let dj = dedup_jobs[ddi]
         let cur_p = bins[dj]
-        if build_failed[dj] || !fs_exists(world, cur_p) {
+        if late_simd_no_pub[dj] {
+          // Already handled in the late-SIMD fallback loop (delivered privately or
+          // published to `uc_<sha>`); never re-publish or delete its binary here.
+          ()
+        } else if build_failed[dj] || !fs_exists(world, cur_p) {
           let _ = fs_remove(world, cur_p)
         } else {
-          match drv_sha256_file(cur_p, fresh_memo) {
-            Some(csha) => {
-              let dedup_file = drv_linked_exe_path(qbe_target, "uc_" + csha)
-              let dedup_path = tb_dir + "/" + dedup_file
-              drv_cas_pin_add(pin, "testbin:" + dedup_file)
-              let _ = drv_cas_pin_flush(world, pin)
-              let mut published_ok = false
-              if drv_valid_dedup_bin(world, dedup_path, csha) {
-                let _ = fs_remove(world, cur_p)
-                bins[dj] = dedup_path
-                published_ok = true
-              } else {
-                let src_loc = cur_p
-                let dst_loc = dedup_path
-                let prc = unsafe { c_cli_publish_file_excl(drv_cpath(src_loc), drv_cpath(dst_loc)) }
-                if prc == 0 {
-                  bins[dj] = dedup_path
-                  published_ok = true
-                } else if prc == 1 && drv_valid_dedup_bin(world, dedup_path, csha) {
-                  let _ = fs_remove(world, cur_p)
-                  bins[dj] = dedup_path
-                  published_ok = true
-                } else if fs_rename(world, cur_p, dedup_path) {
-                  bins[dj] = dedup_path
-                  published_ok = true
-                }
-              }
-              if !published_ok || !drv_valid_dedup_bin(world, bins[dj], csha) {
-                let _ = fs_remove(world, cur_p)
-                if ddi < dedup_dirs.length() {
-                  let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
-                }
-                let err_msg = "failed to publish executable test binary: " + dedup_path
-                if as_json || streaming {
-                  drv_remove_temp_files(world, ephemeral_bins)
-                  let mut rem_i = ddi + 1
-                  while rem_i < dedup_jobs.length() {
-                    let _ = fs_remove(world, bins[dedup_jobs[rem_i]])
-                    if rem_i < dedup_dirs.length() {
-                      let _ = drv_remove_tree_nofollow(world, dedup_dirs[rem_i])
-                    }
-                    rem_i = rem_i + 1
-                  }
-                  return Err(err_msg)
-                }
-                let _ = drv_test_fail(world, false, err_msg)
-                build_failed[dj] = true
-                had_build_err = true
-              } else {
-                let (_, fin_base) = drv_split_dir_base(world, bins[dj])
-                if fin_base.length() > 0 {
-                  new_keys.push(fin_base)
-                  new_key_jobs.push(dj)
-                }
+          match drv_publish_dedup_bin(world, qbe_target, tb_dir, cur_p, pin, fresh_memo) {
+            Ok(Some(dedup_path)) => {
+              bins[dj] = dedup_path
+              let (_, fin_base) = drv_split_dir_base(world, dedup_path)
+              if fin_base.length() > 0 {
+                new_keys.push(fin_base)
+                new_key_jobs.push(dj)
               }
             }
-            None => {
+            Err(err_msg) => {
+              if ddi < dedup_dirs.length() {
+                let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
+              }
+              if as_json || streaming {
+                drv_remove_temp_files(world, ephemeral_bins)
+                let mut rem_i = ddi + 1
+                while rem_i < dedup_jobs.length() {
+                  if !late_simd_delivered[dedup_jobs[rem_i]] {
+                    let _ = fs_remove(world, bins[dedup_jobs[rem_i]])
+                  }
+                  if rem_i < dedup_dirs.length() {
+                    let _ = drv_remove_tree_nofollow(world, dedup_dirs[rem_i])
+                  }
+                  rem_i = rem_i + 1
+                }
+                return Err(err_msg)
+              }
+              let _ = drv_test_fail(world, false, err_msg)
+              build_failed[dj] = true
+              had_build_err = true
+            }
+            Ok(None) => {
               let (_, fin_base) = drv_split_dir_base(world, cur_p)
               if fin_base.length() > 0 {
                 new_keys.push(fin_base)
@@ -5304,7 +5550,7 @@ fn drv_exec_test_jobs(
           }
         }
         if ddi < dedup_dirs.length() &&
-          (build_failed[dj] || !fs_exists(world, cur_p) || bins[dj] != cur_p) {
+          (build_failed[dj] || late_simd_no_pub[dj] || !fs_exists(world, cur_p) || bins[dj] != cur_p) {
           let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
         }
         ddi = ddi + 1
@@ -5315,7 +5561,7 @@ fn drv_exec_test_jobs(
     let mut ki = 0
     while ki < new_keys.length() {
       let kj = new_key_jobs[ki]
-      if kj >= 0 && kj < build_failed.length() && !build_failed[kj] {
+      if kj >= 0 && kj < build_failed.length() && !build_failed[kj] && !late_simd_no_pub[kj] {
         let p = tb_dir + "/" + new_keys[ki]
         if fs_exists(world, p) {
           let sz = fs_size(world, p)
@@ -5324,6 +5570,19 @@ fn drv_exec_test_jobs(
         }
       }
       ki = ki + 1
+    }
+    let mut lki = 0
+    while lki < late_delivery_keys.length() {
+      let lkj = late_delivery_jobs[lki]
+      if lkj >= 0 && lkj < build_failed.length() && !build_failed[lkj] {
+        let p = tb_dir + "/" + late_delivery_keys[lki]
+        if fs_exists(world, p) {
+          let sz = fs_size(world, p)
+          tkeys.push("testbin:" + late_delivery_keys[lki])
+          sizes.push(if sz > 0L { sz } else { 0L })
+        }
+      }
+      lki = lki + 1
     }
     if !use_priv_tb && tkeys.length() > 0 {
       drv_cas_record_batch_and_evict_pinned(
@@ -6763,7 +7022,13 @@ fn drv_build_needed_objects(
     Ok(p) => p
   }
   let direct_obj = drv_direct_obj_target(world, qbe_target)
-  let use_ext_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
+  let use_ext_simd = drv_resolve_simd_rt_lib_if_needed(
+    world,
+    qbe_target,
+    rt_lib,
+    pin,
+    drv_ws_mentions_simd(world, nodes),
+  ).length() > 0
   let compiler_fp = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd) {
     Err(e) => return Err(e)
     Ok(f) => f.front
@@ -8040,6 +8305,7 @@ fn drv_plan_test_c_sources(
   pkg_test_cstub_cxx : Array[Bool],
   pin : DrvCasPinSession,
   out_consumed : Array[String],
+  shared_cc_ver_cache~ : Option[Map[String, String]] = None,
 ) -> Result[DrvTestCstubPlan, String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
@@ -8049,7 +8315,10 @@ fn drv_plan_test_c_sources(
   let hash_sys_hdrs = drv_env_str(world, "PION_CSTUB_HASH_SYS_HDRS") == "1"
   let sys_drive = drv_windows_system_drive(world)
   let sys_env_fp = drv_cstub_sys_env_fp(world, qbe_target, "", hash_sys_hdrs)
-  let cc_ver_cache : Map[String, String] = Map([])
+  let cc_ver_cache : Map[String, String] = match shared_cc_ver_cache {
+    Some(m) => m
+    None => Map([])
+  }
   let absent_memo : Map[String, Bool] = Map([])
   let misses : Array[DrvWsCstubMiss] = []
   let seen_miss_base : Map[String, Int] = Map([])
@@ -8627,6 +8896,7 @@ fn drv_compile_ws_c_sources_parallel(
   quiet : Bool,
   out_consumed : Array[String],
   out_inputs_incomplete : Array[Bool],
+  shared_cc_ver_cache~ : Option[Map[String, String]] = None,
 ) -> Result[Unit, String] {
   let plan = drv_plan_test_c_sources(
     world,
@@ -8651,6 +8921,7 @@ fn drv_compile_ws_c_sources_parallel(
     pkg_test_cstub_cxx,
     pin,
     out_consumed,
+    shared_cc_ver_cache=shared_cc_ver_cache,
   )?
   drv_exec_test_c_sources(world, plan.ws, jobs, quiet)?
   drv_finish_test_c_sources(
@@ -9815,6 +10086,37 @@ fn drv_test_pkg_static_testres_eligible(
 }
 
 ///|
+/// True iff any workspace production source or appended test source (`*_test.pion`
+/// in package root, `src/`, or `tests/`) mentions an external SIMD builtin or
+/// `extern "C"` SIMD symbol binding.
+fn drv_ws_tests_mention_simd(
+  world : World,
+  nodes : Array[PkgNodeInput],
+  selected : Array[Int],
+  sel_tpaths : Array[Array[String]],
+  sel_tsources : Array[Array[String]],
+) -> Bool {
+  if drv_ws_mentions_simd(world, nodes) {
+    return true
+  }
+  let mut si = 0
+  while si < selected.length() {
+    let base_len = nodes[selected[si]].paths.length()
+    let tpaths = sel_tpaths[si]
+    let tsources = sel_tsources[si]
+    let mut tsi = base_len
+    while tsi < tsources.length() {
+      if drv_str_mentions_simd(tsources[tsi], path=tpaths[tsi]) {
+        return true
+      }
+      tsi = tsi + 1
+    }
+    si = si + 1
+  }
+  false
+}
+
+///|
 fn drv_prepare_ws_tests_loaded(
   world : World,
   ws : DrvWsLoad,
@@ -10184,6 +10486,7 @@ fn drv_prepare_ws_tests_loaded(
             pkg_test_cstub_cxx,
             pin,
             pre_inputs,
+            shared_cc_ver_cache=shared_cc_ver_cache,
           )
         {
           Err(e) => cstub_plan_err = e
@@ -10314,6 +10617,7 @@ fn drv_prepare_ws_tests_loaded(
           as_json,
           out_input_paths,
           out_inputs_incomplete,
+          shared_cc_ver_cache=shared_cc_ver_cache,
         )
       }
   }
@@ -10422,9 +10726,84 @@ fn drv_prepare_ws_tests_loaded(
   }
   let qbe_bin = drv_resolve_qbe_bin(world)
   let direct_obj = drv_direct_obj_target(world, qbe_target)
-  let use_ext_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
+  let nsel = selected.length()
+  let sel_tpaths : Array[Array[String]] = []
+  let sel_tsources : Array[Array[String]] = []
+  si = 0
+  while si < nsel {
+    let node = nodes[selected[si]]
+    let tpaths : Array[String] = []
+    let tsources : Array[String] = []
+    let mut pi = 0
+    while pi < node.paths.length() {
+      tpaths.push(node.paths[pi])
+      tsources.push(node.sources[pi])
+      pi = pi + 1
+    }
+    match drv_append_test_sources_for(
+      world,
+      node.dir,
+      node.target_rules,
+      active_target,
+      tpaths,
+      tsources,
+      unsafe_policy=node.unsafe_policy,
+    ) {
+      Err(msg) => return Err(msg)
+      Ok(_) => ()
+    }
+    sel_tpaths.push(tpaths)
+    sel_tsources.push(tsources)
+    si = si + 1
+  }
+  let test_mentions_simd = drv_ws_tests_mention_simd(world, nodes, selected, sel_tpaths, sel_tsources)
+  let prep_simd_objs : Array[String] = []
+  let prep_seen_objs : Map[String, Bool] = Map::new()
+  let add_prep_obj = fn(p : String) -> Unit {
+    if p.length() > 0 && !prep_seen_objs.contains(p) {
+      prep_seen_objs.set(p, true)
+      prep_simd_objs.push(p)
+    }
+  }
+  si = 0
+  while si < nsel {
+    let tk = node_to_topo[selected[si]]
+    let clos = sel_clos[si]
+    let mut ui = 0
+    while ui < clos.length() {
+      let tu = clos[ui]
+      let cslot = drv_test_cstub_slot(pkg_dep_variant, tk, tu)
+      for cp in pkg_cstub_objs[cslot] { add_prep_obj(cp) }
+      for rp in pkg_rc_objs[tu] { add_prep_obj(rp) }
+      ui = ui + 1
+    }
+    for cp in pkg_cstub_objs[tk] { add_prep_obj(cp) }
+    for cp in pkg_test_cstub_objs[tk] { add_prep_obj(cp) }
+    for rp in pkg_rc_objs[tk] { add_prep_obj(rp) }
+    for rp in pkg_test_rc_objs[tk] { add_prep_obj(rp) }
+    si = si + 1
+  }
+  let mut prep_simd_rt = drv_resolve_simd_rt_lib_if_needed(
+    world,
+    qbe_target,
+    rt_lib,
+    pin,
+    test_mentions_simd,
+  )
+  prep_simd_rt = drv_finalize_simd_rt(
+    world,
+    release,
+    qbe_target,
+    "",
+    rt_lib,
+    pin,
+    prep_simd_rt,
+    prep_simd_objs,
+    warn=false,
+  )
+  let use_ext_simd = prep_simd_rt.length() > 0
   let nat_j2_mask = j2_mask | (if use_ext_simd { 256 } else { 0 })
-  let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd) {
+  let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd, simd_rt_path=prep_simd_rt) {
     Err(e) => return Err(e)
     Ok(f) => f
   }
@@ -10447,7 +10826,6 @@ fn drv_prepare_ws_tests_loaded(
     Some(m) => m
     None => Map([])
   }
-  let nsel = selected.length()
   let job_slots : Array[Option[DrvTestJob]] = []
   let sel_reach_errs : Array[String] = []
   let sel_all_names : Array[Array[String]] = []
@@ -10478,8 +10856,6 @@ fn drv_prepare_ws_tests_loaded(
   let miss_prod_sig_ok : Array[Bool] = []
   let zero_meta_keys : Array[String] = []
   let zero_meta_absents : Array[Array[(String, String)]] = []
-  let sel_tpaths : Array[Array[String]] = []
-  let sel_tsources : Array[Array[String]] = []
   let sel_deps : Array[DrvTestJobDeps] = []
   let sel_src_keys : Array[String] = []
   let sel_pkg_roots : Array[String] = []
@@ -10497,26 +10873,8 @@ fn drv_prepare_ws_tests_loaded(
   while si < nsel {
     let node = nodes[selected[si]]
     let tk = node_to_topo[selected[si]]
-    let tpaths : Array[String] = []
-    let tsources : Array[String] = []
-    let mut pi = 0
-    while pi < node.paths.length() {
-      tpaths.push(node.paths[pi])
-      tsources.push(node.sources[pi])
-      pi = pi + 1
-    }
-    match drv_append_test_sources_for(
-      world,
-      node.dir,
-      node.target_rules,
-      active_target,
-      tpaths,
-      tsources,
-      unsafe_policy=node.unsafe_policy,
-    ) {
-      Err(msg) => return Err(msg)
-      Ok(_) => ()
-    }
+    let tpaths = sel_tpaths[si]
+    let tsources = sel_tsources[si]
     let mut tpi = node.paths.length()
     while tpi < tpaths.length() {
       out_input_paths.push(tpaths[tpi])
@@ -10664,8 +11022,6 @@ fn drv_prepare_ws_tests_loaded(
         Err(_) => ()
       }
     }
-    sel_tpaths.push(tpaths)
-    sel_tsources.push(tsources)
     sel_deps.push(deps)
     sel_src_keys.push(test_src_key)
     sel_pkg_roots.push(pkg_root)
@@ -10772,7 +11128,7 @@ fn drv_prepare_ws_tests_loaded(
               }
               if run_idx.length() > 0 {
                 job_slots[si] = Some(
-                  drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, meta.files, run_idx, absents=meta.absents)?,
+                  drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, meta.files, run_idx, absents=meta.absents, use_ext_simd=use_ext_simd)?,
                 )
               }
             }
@@ -11317,7 +11673,7 @@ fn drv_prepare_ws_tests_loaded(
         let w_emb = embed_res_unpack(rf[7])
         sel_embed[cur_si] = w_emb
         let w_absents = if rf.length() >= 11 { sig_absent_pairs_from_keys(drv_unpack_str_list(rf[10])) } else { [] }
-        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], w_emb, okey, spath, meta_key, tnames, tfiles, run_idx, absents=w_absents) {
+        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], w_emb, okey, spath, meta_key, tnames, tfiles, run_idx, absents=w_absents, use_ext_simd=use_ext_simd) {
           Err(e) => {
             drv_remove_temp_files(world, created_ssas)
             return Err(e)
@@ -11493,7 +11849,7 @@ fn drv_prepare_ws_tests_loaded(
           return Err("failed to write test ssa: " + spath)
         }
         created_ssas.push(spath)
-        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], t_res, okey, spath, meta_key, tnames, tfiles, run_idx, absents=merged_abs) {
+        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], t_res, okey, spath, meta_key, tnames, tfiles, run_idx, absents=merged_abs, use_ext_simd=use_ext_simd) {
           Err(e) => {
             drv_remove_temp_files(world, created_ssas)
             return Err(e)
@@ -13471,7 +13827,14 @@ fn drv_run_tests_cmd(
         Ok(p) => p
         Err(_) => ""
       }
-      let nat_j2_mask = j2_mask | (if drv_resolve_simd_rt_lib(world, active_target, test_rt).length() > 0 { 256 } else { 0 })
+      let test_simd_rt = drv_resolve_simd_rt_lib_if_needed(
+        world,
+        active_target,
+        test_rt,
+        pin,
+        drv_sources_mention_simd(loaded.sources),
+      )
+      let nat_j2_mask = j2_mask | (if test_simd_rt.length() > 0 { 256 } else { 0 })
       let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, nat_j2_mask, embed=t_embed.table)
       if test_res.error_json != "" {
         drv_cas_pin_close(world, pin)
@@ -13538,6 +13901,7 @@ fn drv_run_tests_cmd(
         has_local_cstub: false,
         dep_ssa_labels: [],
         dep_ssa_paths: [],
+        use_ext_simd: test_simd_rt.length() > 0,
       })
     }
     let single_ephemeral_bins : Array[String] = []

@@ -8022,8 +8022,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         Ok(p) => p
       }
     }
-    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
-    let bench_j2_mask = j2_mask | (if simd_rt.length() > 0 { 256 } else { 0 })
+    let mut simd_rt = ""
     let apple_tools = drv_probe_apple_tools(world, qbe_target)
     let direct_obj = drv_direct_obj_target(world, qbe_target)
     let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
@@ -8060,6 +8059,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         pin,
         no_inline_rc,
         prof_mask != 0,
+        link_rt_lib=rt_lib,
       ) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
@@ -8096,6 +8096,8 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
       }
       pkg_name = built.root_pkg_name
+      simd_rt = built.simd_rt_lib
+      let bench_j2_mask = j2_mask | (if simd_rt.length() > 0 { 256 } else { 0 })
       match built.root_checked {
         Some(cr) => {
           bench_embed = built.root_embed
@@ -8126,6 +8128,14 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         Ok(v) => v
       }
       pkg_name = loaded.pkg_name
+      simd_rt = drv_resolve_simd_rt_lib_if_needed(
+        world,
+        qbe_target,
+        rt_lib,
+        pin,
+        drv_sources_mention_simd(loaded.sources),
+      )
+      let bench_j2_mask = j2_mask | (if simd_rt.length() > 0 { 256 } else { 0 })
       let (checked, b_res) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
         check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
       })
@@ -8186,10 +8196,34 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       }
     }
     let ssa_hash = drv_sha256_str(final_ssa)
+    // Finalize `simd_rt` on the parent thread before computing `bench_fps` and
+    // `bkey` so C stubs, `[link] objects`, and SSA calls to `pion_simd_*`
+    // always bind the exact linked archive digest into the cache key.
+    let bench_known_objs : Array[String] = []
+    let bench_seen_objs : Map[String, Bool] = Map::new()
+    for dp in dep_objs {
+      if dp.length() > 0 && !bench_seen_objs.contains(dp) {
+        bench_seen_objs.set(dp, true)
+        bench_known_objs.push(dp)
+      }
+    }
+    for lo in link_opts.objects {
+      if lo.length() > 0 && !bench_seen_objs.contains(lo) {
+        bench_seen_objs.set(lo, true)
+        bench_known_objs.push(lo)
+      }
+    }
+    simd_rt = drv_finalize_simd_rt(world, true, qbe_target, "", rt_lib, pin, simd_rt, bench_known_objs, warn=false)
+    if simd_rt.length() == 0 {
+      let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
+      if env_simd != "0" && env_simd != "none" && drv_ssa_refs_ext_simd(final_ssa) {
+        simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, pin=Some(pin), allow_build=true)
+      }
+    }
     // The bench SSA is compiled here by QBE (or the assembler) and linked: the
     // image-bound fingerprint and the object generation policy name it, in
     // single-file mode too (where there is no workspace link key).
-    let bench_fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=simd_rt.length() > 0) {
+    let bench_fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=simd_rt.length() > 0, simd_rt_path=simd_rt) {
       Err(e) => {
         drv_cas_pin_close(world, pin)
         return drv_cmd_fail(world, as_json, e)
@@ -8304,6 +8338,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       if bench_chunk_objs.length() > 0 && drv_env_str(world, "PION_CAS_TRACE") == "1" {
         io_eprintln(world, "[cas] bench=" + pkg_name + " chunks=" + bench_chunk_objs.length().to_string() + " private")
       }
+      let mut late_simd_private = false
       let built_res = if bench_chunk_objs.length() > 0 {
         let all_bench_objs : Array[String] = []
         let mut boi = 0
@@ -8316,7 +8351,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
           all_bench_objs.push(bench_chunk_objs[bci])
           bci = bci + 1
         }
-        let lr = drv_build_test_bin(
+        let lr0 = drv_build_test_bin(
           world,
           apple_tools,
           qbe_bin,
@@ -8334,7 +8369,36 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
           all_bench_objs,
           stamp,
           as_json,
+          simd_rt=simd_rt,
         )
+        let lr = match lr0 {
+          Ok(false) => {
+            // Fail-closed: an untracked `U pion_simd_*` appeared after keying;
+            // relink privately on the parent thread without publishing under `bkey`.
+            late_simd_private = true
+            let late_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, pin=Some(pin), allow_build=true)
+            match drv_link_objects(
+              world,
+              qbe_target,
+              apple_tools,
+              drv_macos_ver_3part(qbe_macos_ver),
+              "",
+              all_bench_objs,
+              rt_lib,
+              link_opts,
+              bench_fast_ld_flag,
+              bin_tmp,
+              true,
+              as_json,
+              simd_rt=late_simd,
+            ) {
+              Ok(_) => Ok(())
+              Err(e) => Err(e)
+            }
+          }
+          Ok(true) => Ok(())
+          Err(e) => Err(e)
+        }
         let _ = drv_remove_tree_nofollow(world, bench_chunk_dir)
         lr
       } else {
@@ -8343,7 +8407,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
           drv_cas_pin_close(world, pin)
           return drv_cmd_fail(world, as_json, "failed to write bench ssa: " + ssa_tmp)
         }
-        let lr = drv_build_test_bin(
+        let lr0 = drv_build_test_bin(
           world,
           apple_tools,
           qbe_bin,
@@ -8361,7 +8425,39 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
           bench_objs,
           stamp,
           as_json,
+          simd_rt=simd_rt,
         )
+        let lr = match lr0 {
+          Ok(false) => {
+            late_simd_private = true
+            let late_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, pin=Some(pin), allow_build=true)
+            let all_single_objs : Array[String] = []
+            for bo in bench_objs {
+              all_single_objs.push(bo)
+            }
+            all_single_objs.push(obj_tmp)
+            match drv_link_objects(
+              world,
+              qbe_target,
+              apple_tools,
+              drv_macos_ver_3part(qbe_macos_ver),
+              "",
+              all_single_objs,
+              rt_lib,
+              link_opts,
+              bench_fast_ld_flag,
+              bin_tmp,
+              true,
+              as_json,
+              simd_rt=late_simd,
+            ) {
+              Ok(_) => Ok(())
+              Err(e) => Err(e)
+            }
+          }
+          Ok(true) => Ok(())
+          Err(e) => Err(e)
+        }
         let _ = fs_remove(world, ssa_tmp)
         lr
       }
@@ -8376,7 +8472,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
         Ok(_) => ()
       }
-      let npub_st = if bench_cache_ok && cas_is_safe_key(bin_cas_key) {
+      let npub_st = if !late_simd_private && bench_cache_ok && cas_is_safe_key(bin_cas_key) {
         drv_cas_publish_file_pinned_status(world, cache_dir, pin, [bin_cas_key], bin_tmp, cached_bin)
       } else {
         0

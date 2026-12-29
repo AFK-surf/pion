@@ -4739,3 +4739,1309 @@ test "cstub: precomputed map_roots parity with direct helpers across escapes and
     panic("expected fs_symlink to succeed on POSIX")
   }
 }
+
+///|
+test "drv_ensure_cross_simd_rt_lib skips unpinned builds and caches pinned builds" (w : World) {
+  nl_test_with_env(w, ["PION_SRC", "PION_CACHE_DIR", "PION_RT_SIMD_LIB", "PION_WIN_ABI", "CC", "AR"], [], fn() {
+    let d = cas_batch_test_dir(w)
+    let rt_dir = d + "/runtime"
+    let cas_dir = d + "/cas"
+    let bin_dir = d + "/bin"
+    let _ = fs_mkdir_p(w, rt_dir)
+    let _ = fs_mkdir_p(w, cas_dir)
+    let _ = fs_mkdir_p(w, bin_dir)
+    let _ = fs_write(w, rt_dir + "/pion_rt.h", "#ifndef PION_RT_H\n#define PION_RT_H\n#endif\n")
+    let _ = fs_write(w, rt_dir + "/pion_rt.c", "int pion_rt_dummy(void) { return 0; }\n")
+    let srcs = drv_simd_rt_sources()
+    let mut si = 0
+    while si < srcs.length() {
+      let body = if srcs[si] == "pion_simd.c" {
+        "void pion_simd_i8_dot(void) {}\n" +
+        "void pion_simd_fill_rgba8(void) {}\n" +
+        "void pion_simd_strip_line4(void) {}\n" +
+        "void pion_simd_lerp_f32(void) {}\n" +
+        "void pion_simd_find_ctrl_or2_bytes(void) {}\n" +
+        "void pion_simd_crc32_ieee_bytes(void) {}\n" +
+        "void pion_simd_crc32c_bytes(void) {}\n" +
+        "void pion_simd_blake3_hash4_chunks(void) {}\n" +
+        "void pion_simd_blake3_hash4_chunks_batch(void) {}\n" +
+        "void pion_simd_teddy_find1_bytes(void) {}\n" +
+        "void pion_simd_csv_masks_bytes(void) {}\n"
+      } else {
+        "void pion_simd_stub_" + si.to_string() + "(void) {}\n"
+      }
+      let _ = fs_write(w, rt_dir + "/" + srcs[si], body)
+      si = si + 1
+    }
+    drv_setenv("PION_SRC", d)
+    drv_setenv("PION_CACHE_DIR", cas_dir)
+    drv_unsetenv("PION_RT_SIMD_LIB")
+    drv_setenv("PION_WIN_ABI", "msvc")
+    drv_unsetenv("AR")
+    let pin = drv_cas_pin_open(w, cas_dir)
+    let skipped = drv_resolve_simd_rt_lib_if_needed(w, "amd64_win", "", pin, false)
+    let rt_after_skip = fs_exists(w, cas_dir + "/rt")
+    let unpinned_empty = drv_ensure_cross_simd_rt_lib(w, "amd64_win", "", true, drv_cas_pin_none(), allow_build=true)
+    let rt_after_unpinned = fs_exists(w, cas_dir + "/rt")
+    drv_cas_pin_close(w, pin)
+    if skipped != "" || rt_after_skip || rt_after_unpinned {
+      drv_rm_rf(w, d)
+      panic("expected no SIMD build or rt/ dir on non-SIMD / unpinned empty cache")
+    }
+    match unpinned_empty {
+      Ok(None) => ()
+      _ => {
+        drv_rm_rf(w, d)
+        panic("expected Ok(None) for unpinned empty SIMD cache")
+      }
+    }
+    if (unsafe { c_cli_is_windows() }) != 0 {
+      drv_rm_rf(w, d)
+      return
+    }
+    let host_tgt = drv_host_native_target(w)
+    let real_cc = drv_find_tool_path(w, drv_cc_exe(w, drv_resolve_cc_driver(w, host_tgt, false)))
+    if real_cc.length() == 0 {
+      drv_rm_rf(w, d)
+      panic("host C compiler not found")
+    }
+    let compile_log = d + "/compile.log"
+    let fake_cc = bin_dir + "/cc"
+    let _ = fs_write(
+      w,
+      fake_cc,
+      "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-c\" ]; then\n    printf 'c\\n' >> '" +
+      compile_log +
+      "'\n    break\n  fi\ndone\nexec '" +
+      real_cc +
+      "' \"$@\"\n",
+    )
+    let _ = fs_chmod(w, fake_cc, 493)
+    drv_setenv("CC", fake_cc)
+    let _ = fs_mkdir_p(w, cas_dir + "/rt")
+    let _ = fs_write(w, cas_dir + "/rt/pion_rt_simd_amd64_win_unrelated.a", "stub")
+    let unpinned_nonempty = drv_ensure_cross_simd_rt_lib(w, "amd64_win", "", true, drv_cas_pin_none(), allow_build=true)
+    let unpinned_compiles = match fs_read(w, compile_log) {
+      Ok(t) => nl_test_nonempty_line_count(t)
+      Err(_) => 0
+    }
+    if unpinned_compiles != 0 {
+      drv_rm_rf(w, d)
+      panic("unpinned drv_ensure_cross_simd_rt_lib compiled " + unpinned_compiles.to_string() + " files")
+    }
+    match unpinned_nonempty {
+      Ok(None) => ()
+      _ => {
+        drv_rm_rf(w, d)
+        panic("expected Ok(None) for unpinned miss with unrelated archive")
+      }
+    }
+    drv_unsetenv("PION_WIN_ABI")
+    let pin2 = drv_cas_pin_open(w, cas_dir)
+    let r1 = drv_ensure_cross_simd_rt_lib(w, host_tgt, "", true, pin2, allow_build=true)
+    let compiles1 = match fs_read(w, compile_log) {
+      Ok(t) => nl_test_nonempty_line_count(t)
+      Err(_) => 0
+    }
+    let r2 = drv_ensure_cross_simd_rt_lib(w, host_tgt, "", true, pin2, allow_build=true)
+    let compiles2 = match fs_read(w, compile_log) {
+      Ok(t) => nl_test_nonempty_line_count(t)
+      Err(_) => 0
+    }
+    drv_cas_pin_close(w, pin2)
+    let r3 = drv_ensure_cross_simd_rt_lib(w, host_tgt, "", true, drv_cas_pin_none(), allow_build=true)
+    let compiles3 = match fs_read(w, compile_log) {
+      Ok(t) => nl_test_nonempty_line_count(t)
+      Err(_) => 0
+    }
+    drv_rm_rf(w, d)
+    let (p1, p2, p3) = match (r1, r2, r3) {
+      (Ok(Some(a)), Ok(Some(b)), Ok(Some(c))) => (a, b, c)
+      _ => panic("expected pinned build, pinned hit, and unpinned cache hit to return Some(path)")
+    }
+    assert_eq(p2, p1)
+    assert_eq(p3, p1)
+    assert_eq(compiles1, srcs.length())
+    assert_eq(compiles2, srcs.length())
+    assert_eq(compiles3, srcs.length())
+  })
+}
+
+///|
+test "drv_ws_tests_mention_simd detects test-only SIMD sources" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let tgt = drv_host_native_target(w)
+  let check_pkg = fn(name : String, files : Array[(String, String)], want_prod : Bool, want_test : Bool) -> Unit {
+    let pkg = d + "/" + name
+    let _ = fs_mkdir_p(w, pkg + "/tests")
+    let _ = fs_write(w, pkg + "/pion.toml", "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n")
+    for f in files {
+      let _ = fs_write(w, pkg + "/" + f.0, f.1)
+    }
+    let ws = match drv_load_workspace_roots_target(w, pkg, [pkg], false, true, "", tgt, 1) {
+      Ok(v) => v
+      Err(e) => {
+        drv_rm_rf(w, d)
+        panic("load failed for " + name + ": " + e)
+      }
+    }
+    let sel_idx = ws.nodes.length() - 1
+    let node = ws.nodes[sel_idx]
+    let tpaths : Array[String] = []
+    let tsources : Array[String] = []
+    let mut pi = 0
+    while pi < node.paths.length() {
+      tpaths.push(node.paths[pi])
+      tsources.push(node.sources[pi])
+      pi = pi + 1
+    }
+    match drv_append_test_sources_for(w, node.dir, node.target_rules, tgt, tpaths, tsources, unsafe_policy=node.unsafe_policy) {
+      Ok(_) => ()
+      Err(e) => {
+        drv_rm_rf(w, d)
+        panic("append test sources failed for " + name + ": " + e)
+      }
+    }
+    let got_prod = drv_ws_mentions_simd(w, ws.nodes)
+    let got_test = drv_ws_tests_mention_simd(w, ws.nodes, [sel_idx], [tpaths], [tsources])
+    if got_prod != want_prod || got_test != want_test {
+      drv_rm_rf(w, d)
+      panic(name + ": got prod=" + got_prod.to_string() + " test=" + got_test.to_string() + " want " + want_prod.to_string() + "/" + want_test.to_string())
+    }
+  }
+  check_pkg(
+    "nosimd",
+    [
+      ("main.pion", "fn add1(x : Int) -> Int { x + 1 }\n"),
+      ("tests/basic_test.pion", "test \"ok\" { assert(add1(1) == 2) }\n"),
+    ],
+    false,
+    false,
+  )
+  check_pkg(
+    "tests_dir_simd",
+    [
+      ("main.pion", "fn add1(x : Int) -> Int { x + 1 }\n"),
+      ("tests/simd_test.pion", "test \"s\" { assert(simd_find_byte_str(\"a\", 0, 1, 97) == 0) }\n"),
+    ],
+    false,
+    true,
+  )
+  check_pkg(
+    "star_test_simd",
+    [
+      ("main.pion", "fn add1(x : Int) -> Int { x + 1 }\n"),
+      ("extra_test.pion", "test \"s\" { assert(simd_find_byte_str(\"a\", 0, 1, 97) == 0) }\n"),
+    ],
+    false,
+    true,
+  )
+  check_pkg(
+    "tests_dir_extern_alias_simd",
+    [
+      ("main.pion", "fn add1(x : Int) -> Int { x + 1 }\n"),
+      ("tests/alias_test.pion", "extern \"C\" fn cfind(s : Ptr, st : Int, en : Int, b : Int) -> Int = \"pion_simd_find_byte_str\"\ntest \"a\" { assert(unsafe { cfind(\"a\".as_cstr(), 0, 1, 97) } == 0) }\n"),
+    ],
+    false,
+    true,
+  )
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_str_mentions_simd handles extern C aliases and SSA scanner" (_w : World) {
+  assert_true(
+    drv_str_mentions_simd("extern \"C\" fn cfind(s : String, st : Int, en : Int, b : Int) -> Int = \"pion_simd_find_byte_str\"\n"),
+    "extern alias with return type",
+  )
+  assert_true(
+    drv_str_mentions_simd("extern \"C\" fn cfind(s : String) -> Int\n = \"pion_simd_find_byte_str\"\n"),
+    "extern alias with newline before =",
+  )
+  assert_true(
+    drv_str_mentions_simd("extern \"C\" fn cfind(s : String) = \"pion_simd_find_byte_str\"\n"),
+    "extern alias without return type",
+  )
+  assert_true(
+    drv_str_mentions_simd("extern \"C\" fn cfind() -> (Int, Int) = \"pion_simd_find_byte_str\"\n"),
+    "extern alias with tuple return type",
+  )
+  assert_true(
+    drv_str_mentions_simd("extern \"C\" fn cfind(s : Ptr, st : Int, en : Int, b : Int) -> Int = \"pion_si\\x6dd_find_byte_str\"\n"),
+    "extern alias with \\x6d escape",
+  )
+  assert_true(
+    drv_str_mentions_simd("extern \"C\" fn cfind(s : Ptr, st : Int, en : Int, b : Int) -> Int = \"pion_si\\u{6d}d_find_byte_str\"\n"),
+    "extern alias with \\u{6d} escape",
+  )
+  assert_true(
+    !drv_str_mentions_simd("extern \"C\" fn cfind() -> Int = \"pion_si\\x6dd_unknown\"\n"),
+    "escaped extern alias to unknown pion_simd symbol",
+  )
+  assert_true(
+    !drv_str_mentions_simd("extern \"C\" fn cfind() -> Int\nlet s = \"pion_si\\x6dd_find_byte_str\"\n"),
+    "escaped unrelated let after extern C",
+  )
+  assert_true(
+    drv_str_mentions_simd("extern \"C\" fn pion_simd_find_byte_str(s : String, st : Int, en : Int, b : Int) -> Int\n"),
+    "direct extern C pion_simd symbol",
+  )
+  assert_true(
+    !drv_str_mentions_simd("extern \"C\" fn pion_simd_find_byte_str() -> Int = \"other_sym\"\n"),
+    "extern alias overriding to non-SIMD symbol",
+  )
+  assert_true(
+    !drv_str_mentions_simd("extern \"C\" fn cfind() -> Int = \"pion_simd_unknown\"\n"),
+    "extern alias to unknown pion_simd symbol",
+  )
+  assert_true(
+    !drv_str_mentions_simd("let s = \"pion_simd_find_byte_str\"\n"),
+    "plain string literal",
+  )
+  assert_true(
+    !drv_str_mentions_simd("// extern \"C\" fn cfind() -> Int = \"pion_simd_find_byte_str\"\n"),
+    "commented extern alias",
+  )
+  assert_true(
+    !drv_str_mentions_simd("extern \"C\" fn cfind() -> Int\nlet s = \"pion_simd_find_byte_str\"\n"),
+    "unrelated let after extern C",
+  )
+  assert_true(
+    !drv_str_mentions_simd("extern \"C\" fn cfind() -> Map[String, Int]\nfoo = \"pion_simd_find_byte_str\"\n"),
+    "unrelated assignment after generic return type",
+  )
+  assert_true(
+    drv_ssa_refs_ext_simd("  %r =w call $pion_simd_find_byte_str(l %s, w 0, w 1, w 97)\n"),
+    "ssa call to pion_simd_find_byte_str",
+  )
+  assert_true(
+    !drv_ssa_refs_ext_simd("# call $pion_simd_find_byte_str()\n"),
+    "ssa comment ignored",
+  )
+  assert_true(
+    !drv_ssa_refs_ext_simd("data $s = { b \"$pion_simd_find_byte_str\", b 0 }\n"),
+    "ssa string data ignored",
+  )
+  assert_true(
+    !drv_ssa_refs_ext_simd("  %r =w call $pion_simd_unknown()\n"),
+    "ssa unknown pion_simd ignored",
+  )
+}
+
+///|
+test "drv_build_test_bin refuses post-key SIMD lookup and c_sources obey PION_RT_SIMD_LIB=0" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let mk_elf_sym = fn(sym_name : String, shndx : Int, st_info : Int) -> Bytes {
+    let strtab_len = 1 + sym_name.length() + 1
+    let sym_off = 64
+    let sym_sz = 48
+    let str_off = sym_off + sym_sz
+    let sh_off = (str_off + strtab_len + 7) & -8
+    let out = Bytes::new(sh_off + 192)
+    let put_u16 = fn(o : Int, v : Int) -> Unit {
+      out[o] = (v & 255).to_byte()
+      out[o + 1] = ((v >> 8) & 255).to_byte()
+    }
+    let put_u32 = fn(o : Int, v : Int) -> Unit {
+      out[o] = (v & 255).to_byte()
+      out[o + 1] = ((v >> 8) & 255).to_byte()
+      out[o + 2] = ((v >> 16) & 255).to_byte()
+      out[o + 3] = ((v >> 24) & 255).to_byte()
+    }
+    out[0] = (127).to_byte(); out[1] = (69).to_byte(); out[2] = (76).to_byte(); out[3] = (70).to_byte()
+    out[4] = (2).to_byte(); out[5] = (1).to_byte(); out[6] = (1).to_byte()
+    put_u16(16, 1); put_u16(18, 62); put_u32(20, 1)
+    put_u32(40, sh_off); put_u16(52, 64); put_u16(58, 64); put_u16(60, 3)
+    put_u32(sym_off + 24, 1)
+    out[sym_off + 24 + 4] = st_info.to_byte()
+    put_u16(sym_off + 24 + 6, shndx)
+    nl_test_put_bytes(out, str_off + 1, sym_name)
+    let s1 = sh_off + 64
+    put_u32(s1 + 4, 2); put_u32(s1 + 24, sym_off); put_u32(s1 + 32, sym_sz)
+    put_u32(s1 + 40, 2); put_u32(s1 + 44, 1); put_u32(s1 + 56, 24)
+    let s2 = sh_off + 128
+    put_u32(s2 + 4, 3); put_u32(s2 + 24, str_off); put_u32(s2 + 32, strtab_len)
+    out
+  }
+  let simd_obj = d + "/u_simd.o"
+  let plain_obj = d + "/plain.o"
+  let out_bin = d + "/never_linked"
+  let cas_dir = d + "/cas"
+  let _ = fs_mkdir_p(w, cas_dir)
+  nl_test_write_bytes(w, simd_obj, mk_elf_sym("pion_simd_find_byte_str", 0, 16))
+  nl_test_write_bytes(w, plain_obj, mk_elf_sym("add1", 1, 16))
+  let host_target = drv_host_native_target(w)
+  let tools = drv_probe_apple_tools(w, host_target)
+  let empty_opts = DrvLinkOpts::{
+    provenance: None,
+    libs: [],
+    frameworks: [],
+    search_paths: [],
+    rpaths: [],
+    objects: [],
+    flags: [],
+    has_cxx: false,
+    autolink_unsafe: false,
+  }
+  nl_test_with_env(w, ["PION_CACHE_DIR", "PION_RT_SIMD_LIB", "PION_RT_LIB"], ["PION_RT_SIMD_LIB"], fn() -> Unit {
+    drv_setenv("PION_CACHE_DIR", cas_dir)
+    let worker_res = drv_build_test_bin(
+      w,
+      tools,
+      "qbe",
+      host_target,
+      true,
+      "15.0",
+      "",
+      d + "/nonexistent_rt.a",
+      "",
+      simd_obj,
+      out_bin,
+      false,
+      empty_opts,
+      "",
+      [],
+      "t0",
+      true,
+      simd_rt="",
+    )
+    match worker_res {
+      Ok(false) => ()
+      Ok(true) => {
+        drv_rm_rf(w, d)
+        panic("expected drv_build_test_bin to refuse post-key SIMD lookup")
+      }
+      Err(e) => {
+        drv_rm_rf(w, d)
+        panic("unexpected drv_build_test_bin error: " + e)
+      }
+    }
+    assert_true(!fs_exists(w, out_bin), "worker must not link binary on post-key SIMD refusal")
+    let pin = drv_cas_pin_open(w, cas_dir)
+    let scalar_simd = drv_finalize_simd_rt(
+      w,
+      false,
+      host_target,
+      "",
+      d + "/nonexistent_rt.a",
+      pin,
+      "",
+      [plain_obj],
+      warn=false,
+    )
+    drv_cas_pin_close(w, pin)
+    assert_eq(scalar_simd, "")
+    if unsafe { c_cli_is_windows() } == 0 {
+      let pionc = ws_test_pionc(w)
+      if fs_exists(w, pionc) {
+        let pkg = d + "/cwrap_pkg"
+        let _ = fs_mkdir_p(w, pkg + "/tests")
+        let _ = fs_write(
+          w,
+          pkg + "/pion.toml",
+          "[package]\nname = \"cwrap_simd_test\"\nversion = \"0.1.0\"\n\n[link.test]\nc_sources = [\"wrap.c\"]\n",
+        )
+        let _ = fs_write(w, pkg + "/main.pion", "pub fn scalar_add(x : Int) -> Int { x + 1 }\n")
+        let _ = fs_write(
+          w,
+          pkg + "/wrap.c",
+          "#include <stdint.h>\nextern void *pion_str_from_cstr(const char *s, int64_t len);\nextern int32_t pion_simd_find_byte_str(void *s, int32_t start, int32_t end, int32_t byte);\nint32_t cwrap_find(const char *s, int32_t start, int32_t end, int32_t byte) { return pion_simd_find_byte_str(pion_str_from_cstr(s, end), start, end, byte); }\n",
+        )
+        let _ = fs_write(
+          w,
+          pkg + "/tests/cwrap_test.pion",
+          "extern \"C\" fn cwrap_find(s : Ptr, start : Int, end : Int, byte : Int) -> Int\ntest \"cwrap\" { assert(scalar_add(1) == 2 && unsafe { cwrap_find(\"abc\".as_cstr(), 0, 3, 98) } == 1) }\n",
+        )
+        let e2e_cas = d + "/e2e_cas"
+        let _ = fs_mkdir_p(w, e2e_cas)
+        let abs_rt = if fs_exists(w, "out/libpionrt.a") { drv_manifest_abs_path(w, "out/libpionrt.a") } else { "" }
+        let rt_env = if abs_rt.length() > 0 { "PION_RT_LIB=\"" + abs_rt + "\" " } else { "" }
+        let log1_p = d + "/cwrap_run1.log"
+        let log2_p = d + "/cwrap_run2.log"
+        let (rc1, err1) = drv_exec_tool(
+          w,
+          [
+            "/bin/sh",
+            "-c",
+            "cd \"$1\" && env -u PION_RT_SIMD_LIB " + rt_env + "PION_CAS_TRACE=1 PION_CACHE_DIR=\"$2\" \"$3\" test > \"$4\" 2>&1",
+            "_",
+            pkg,
+            e2e_cas,
+            pionc,
+            log1_p,
+          ],
+          true,
+        )
+        let det1 = match fs_read(w, log1_p) {
+          Ok(s) => s
+          Err(_) => err1
+        }
+        if rc1 != 0 {
+          drv_rm_rf(w, d)
+          panic("expected c_sources SIMD test to pass when enabled: " + det1)
+        }
+        let (rc2, err2) = drv_exec_tool(
+          w,
+          [
+            "/bin/sh",
+            "-c",
+            "cd \"$1\" && PION_RT_SIMD_LIB=0 " + rt_env + "PION_CAS_TRACE=1 PION_CACHE_DIR=\"$2\" \"$3\" test > \"$4\" 2>&1",
+            "_",
+            pkg,
+            e2e_cas,
+            pionc,
+            log2_p,
+          ],
+          true,
+        )
+        let det2 = match fs_read(w, log2_p) {
+          Ok(s) => s
+          Err(_) => err2
+        }
+        let extract_bin_key = fn(txt : String) -> String {
+          let marker = "bin="
+          let idx = drv_find_substr(txt, marker, 0)
+          if idx < 0 {
+            return ""
+          }
+          let st = idx + marker.length()
+          let mut en = st
+          while en < txt.length() {
+            let ch = str_code_at(txt, en)
+            if ch == 32 || ch == 10 || ch == 13 || ch == 9 {
+              break
+            }
+            en = en + 1
+          }
+          slice_str(txt, st, en)
+        }
+        let bk1 = extract_bin_key(det1)
+        let bk2 = extract_bin_key(det2)
+        if bk1.length() == 0 || bk2.length() == 0 || bk1 == bk2 || !det2.contains("MISS bin=" + bk2) {
+          drv_rm_rf(w, d)
+          panic("expected PION_RT_SIMD_LIB=0 to miss cached c_sources SIMD testbin (bk1=" + bk1 + " bk2=" + bk2 + "): " + det1 + "\n---\n" + det2)
+        }
+        if abs_rt.length() > 0 && (rc2 == 0 || !det2.contains("pion_simd_find_byte_str")) {
+          drv_rm_rf(w, d)
+          panic("expected PION_RT_SIMD_LIB=0 to fail linking pion_simd_find_byte_str with libpionrt.a (rc=" + rc2.to_string() + "): " + det2)
+        }
+        let scalar_pkg = d + "/scalar_pkg"
+        let scalar_cas = d + "/scalar_cas"
+        let scalar_rt_dir = d + "/scalar_rt"
+        let _ = fs_mkdir_p(w, scalar_pkg + "/tests")
+        let _ = fs_mkdir_p(w, scalar_cas)
+        let mut scalar_rt_env = rt_env
+        if abs_rt.length() > 0 {
+          let _ = fs_mkdir_p(w, scalar_rt_dir)
+          let scalar_rt_copy = scalar_rt_dir + "/libpionrt.a"
+          match fs_read_bytes(w, abs_rt) {
+            Ok(rb) => {
+              let _ = fs_write_bytes(w, scalar_rt_copy, rb)
+              scalar_rt_env = "PION_RT_LIB=\"" + scalar_rt_copy + "\" "
+            }
+            Err(_) => ()
+          }
+        }
+        let _ = fs_write(w, scalar_pkg + "/pion.toml", "[package]\nname = \"scalar_only\"\nversion = \"0.1.0\"\n")
+        let _ = fs_write(w, scalar_pkg + "/main.pion", "pub fn inc(x : Int) -> Int { x + 1 }\n")
+        let _ = fs_write(w, scalar_pkg + "/tests/basic_test.pion", "test \"ok\" { assert(inc(1) == 2) }\n")
+        let (rc3, det3) = drv_exec_tool(
+          w,
+          [
+            "/bin/sh",
+            "-c",
+            "cd \"$1\" && env -u PION_RT_SIMD_LIB " + scalar_rt_env + "PION_CACHE_DIR=\"$2\" \"$3\" test",
+            "_",
+            scalar_pkg,
+            scalar_cas,
+            pionc,
+          ],
+          true,
+        )
+        if rc3 != 0 {
+          drv_rm_rf(w, d)
+          panic("expected scalar test package to pass: " + det3)
+        }
+        let rt_dir = scalar_cas + "/rt"
+        if fs_is_dir(w, rt_dir) {
+          for f in fs_list_dir(w, rt_dir) {
+            assert_true(!f.contains("simd"), "scalar test must not build SIMD runtime: " + f)
+          }
+        }
+        let abs_simd = if fs_exists(w, "out/libpionrt_simd.a") {
+          drv_manifest_abs_path(w, "out/libpionrt_simd.a")
+        } else {
+          ""
+        }
+        let check_norun_json = fn(json_txt : String, ctx : String) -> Array[String] {
+          let root = match drv_json_parse(json_txt) {
+            Ok(v) => v
+            Err(e) => {
+              drv_rm_rf(w, d)
+              panic(ctx + " invalid json: " + e + ": " + json_txt)
+            }
+          }
+          let (rk, rv) = match root {
+            DjObj(ks, vs) => (ks, vs)
+            _ => {
+              drv_rm_rf(w, d)
+              panic(ctx + " json root not object: " + json_txt)
+            }
+          }
+          match drv_jv_field(rk, rv, "ok") {
+            Some(DjBool(true)) => ()
+            _ => {
+              drv_rm_rf(w, d)
+              panic(ctx + " json ok != true: " + json_txt)
+            }
+          }
+          let items = match drv_jv_field(rk, rv, "binaries") {
+            Some(DjArr(xs)) => xs
+            _ => {
+              drv_rm_rf(w, d)
+              panic(ctx + " missing binaries array: " + json_txt)
+            }
+          }
+          let out_b : Array[String] = []
+          for it in items {
+            match it {
+              DjObj(ik, iv) =>
+                match drv_jv_field(ik, iv, "binary") {
+                  Some(DjStr(bp, _)) => out_b.push(bp)
+                  _ => {
+                    drv_rm_rf(w, d)
+                    panic(ctx + " bad binary field: " + json_txt)
+                  }
+                }
+              _ => {
+                drv_rm_rf(w, d)
+                panic(ctx + " binary entry not object: " + json_txt)
+              }
+            }
+          }
+          if out_b.length() == 0 {
+            drv_rm_rf(w, d)
+            panic(ctx + " returned no binaries: " + json_txt)
+          }
+          out_b
+        }
+        let assert_no_uc_tmp = fn(cas_p : String, ctx : String) -> Unit {
+          let tb_p = cas_p + "/testbin"
+          if fs_is_dir(w, tb_p) {
+            for f in fs_list_dir(w, tb_p) {
+              if drv_starts_with(f, ".pion_uc.tmp.") {
+                drv_rm_rf(w, d)
+                panic(ctx + " left stale dedup dir: " + f)
+              }
+            }
+          }
+        }
+        if abs_rt.length() > 0 {
+          // P1-1: late-discovered SIMD via c_sources + objects(def.o) + search_paths (BYPASS)
+          // under `test --no-run --json` must deliver persistent uc_<sha> and clean .pion_uc.tmp.*.
+          let late_pkg = d + "/late_bypass_pkg"
+          let late_cas = d + "/late_bypass_cas"
+          let _ = fs_mkdir_p(w, late_pkg + "/tests")
+          let _ = fs_mkdir_p(w, late_pkg + "/local")
+          let _ = fs_mkdir_p(w, late_cas)
+          let _ = fs_write(
+            w,
+            late_pkg + "/pion.toml",
+            "[package]\nname = \"late_simd_bypass\"\nversion = \"0.1.0\"\n\n[link.test]\nc_sources = [\"shim.c\"]\nobjects = [\"def.o\"]\nsearch_paths = [\"local\"]\n",
+          )
+          let _ = fs_write(w, late_pkg + "/main.pion", "pub fn inc(x : Int) -> Int { x + 1 }\n")
+          let _ = fs_write(
+            w,
+            late_pkg + "/shim.c",
+            "#include <stdint.h>\nextern int32_t pion_simd_find_byte_str(void *s, int32_t start, int32_t end, int32_t byte);\nint32_t shim_call(void) { return pion_simd_find_byte_str(0, 0, 0, 0); }\n",
+          )
+          let _ = fs_write(
+            w,
+            late_pkg + "/def.c",
+            "#include <stdint.h>\nint32_t pion_simd_find_byte_str(void *s, int32_t start, int32_t end, int32_t byte) { (void)s; (void)start; (void)end; (void)byte; return 42; }\n",
+          )
+          let (def_rc, def_err) = drv_exec_tool(
+            w,
+            ["/bin/sh", "-c", "${CC:-cc} -c \"$1/def.c\" -o \"$1/def.o\"", "_", late_pkg],
+            true,
+          )
+          if def_rc != 0 {
+            drv_rm_rf(w, d)
+            panic("failed to compile def.o: " + def_err)
+          }
+          let _ = fs_write(
+            w,
+            late_pkg + "/tests/t_test.pion",
+            "extern \"C\" fn shim_call() -> Int\ntest \"late\" { assert(inc(1) == 2 && unsafe { shim_call() } == 42) }\n",
+          )
+          let late_json_p = d + "/late_bypass.json"
+          let late_err_p = d + "/late_bypass.err"
+          let (rc_late, err_late) = drv_exec_tool(
+            w,
+            [
+              "/bin/sh",
+              "-c",
+              "cd \"$1\" && env -u PION_RT_SIMD_LIB " + scalar_rt_env + "PION_CACHE_DIR=\"$2\" \"$3\" test --no-run --json > \"$4\" 2> \"$5\"",
+              "_",
+              late_pkg,
+              late_cas,
+              pionc,
+              late_json_p,
+              late_err_p,
+            ],
+            true,
+          )
+          let late_json = match fs_read(w, late_json_p) {
+            Ok(s) => s
+            Err(_) => ""
+          }
+          if rc_late != 0 {
+            let le = match fs_read(w, late_err_p) {
+              Ok(s) => s
+              Err(_) => err_late
+            }
+            drv_rm_rf(w, d)
+            panic("late bypass --no-run --json failed: " + le + "\n" + late_json)
+          }
+          let late_bins = check_norun_json(late_json, "late_bypass")
+          for bp in late_bins {
+            if !fs_exists(w, bp) || !bp.contains("/uc_") {
+              drv_rm_rf(w, d)
+              panic("late bypass delivered missing or non-uc binary: " + bp)
+            }
+            let (brc, bdet) = drv_exec_tool(w, [bp, "0"], true)
+            if brc != 0 {
+              drv_rm_rf(w, d)
+              panic("late bypass delivered binary failed (rc=" + brc.to_string() + "): " + bdet)
+            }
+          }
+          assert_no_uc_tmp(late_cas, "late_bypass")
+          let late_idx = match fs_read(w, late_cas + "/index.tsv") {
+            Ok(s) => s
+            Err(_) => ""
+          }
+          if !late_idx.contains("testbin:uc_") {
+            drv_rm_rf(w, d)
+            panic("late bypass uc binary missing from index.tsv: " + late_idx)
+          }
+
+          // P1-2: cold-cache escaped extern "C" alias must be detected before keying
+          // and deliver an existing runnable binary under `test --no-run --json`.
+          let esc_pkg = d + "/esc_ext_pkg"
+          let esc_cas = d + "/esc_ext_cas"
+          let _ = fs_mkdir_p(w, esc_pkg + "/tests")
+          let _ = fs_mkdir_p(w, esc_cas)
+          let _ = fs_write(w, esc_pkg + "/pion.toml", "[package]\nname = \"esc_ext_simd\"\nversion = \"0.1.0\"\n")
+          let _ = fs_write(
+            w,
+            esc_pkg + "/main.pion",
+            "pub extern \"C\" fn cfind(s : Ptr, st : Int, en : Int, b : Int) -> Int = \"pion_si\\x6dd_find_byte_str\"\npub fn run_cfind(do_call : Bool) -> Int { if do_call { unsafe { cfind(0L as Ptr, 0, 0, 98) } } else { -1 } }\n",
+          )
+          let _ = fs_write(w, esc_pkg + "/tests/t_test.pion", "test \"esc\" { assert(run_cfind(false) == -1) }\n")
+          let esc_json_p = d + "/esc_ext.json"
+          let esc_err_p = d + "/esc_ext.err"
+          let (rc_esc, err_esc) = drv_exec_tool(
+            w,
+            [
+              "/bin/sh",
+              "-c",
+              "cd \"$1\" && env -u PION_RT_SIMD_LIB " + rt_env + "PION_CACHE_DIR=\"$2\" \"$3\" test --no-run --json > \"$4\" 2> \"$5\"",
+              "_",
+              esc_pkg,
+              esc_cas,
+              pionc,
+              esc_json_p,
+              esc_err_p,
+            ],
+            true,
+          )
+          let esc_json = match fs_read(w, esc_json_p) {
+            Ok(s) => s
+            Err(_) => ""
+          }
+          if rc_esc != 0 {
+            let ee = match fs_read(w, esc_err_p) {
+              Ok(s) => s
+              Err(_) => err_esc
+            }
+            drv_rm_rf(w, d)
+            panic("escaped extern SIMD --no-run --json failed: " + ee + "\n" + esc_json)
+          }
+          let esc_bins = check_norun_json(esc_json, "esc_ext")
+          for bp in esc_bins {
+            if !fs_exists(w, bp) || bp.contains("/late_simd_") {
+              drv_rm_rf(w, d)
+              panic("escaped extern SIMD delivered missing or late binary: " + bp)
+            }
+            let (brc, bdet) = drv_exec_tool(w, [bp, "0"], true)
+            if brc != 0 {
+              drv_rm_rf(w, d)
+              panic("escaped extern SIMD delivered binary failed (rc=" + brc.to_string() + "): " + bdet)
+            }
+          }
+          assert_no_uc_tmp(esc_cas, "esc_ext")
+
+          // P2-1: pure [link.test] objects=["shim.o"] (no c_sources) links explicit PION_RT_SIMD_LIB.
+          if abs_simd.length() > 0 {
+            let obj_pkg = d + "/obj_only_pkg"
+            let obj_cas = d + "/obj_only_cas"
+            let _ = fs_mkdir_p(w, obj_pkg + "/tests")
+            let _ = fs_mkdir_p(w, obj_cas)
+            let _ = fs_write(
+              w,
+              obj_pkg + "/pion.toml",
+              "[package]\nname = \"obj_only_simd\"\nversion = \"0.1.0\"\n\n[link.test]\nobjects = [\"shim.o\"]\n",
+            )
+            let _ = fs_write(w, obj_pkg + "/main.pion", "pub fn inc(x : Int) -> Int { x + 1 }\n")
+            let _ = fs_write(
+              w,
+              obj_pkg + "/shim.c",
+              "#include <stdint.h>\nextern void *pion_str_from_cstr(const char *s, int64_t len);\nextern int32_t pion_simd_find_byte_str(void *s, int32_t start, int32_t end, int32_t byte);\nint32_t obj_find(const char *s, int32_t st, int32_t en, int32_t b) { return pion_simd_find_byte_str(pion_str_from_cstr(s, en), st, en, b); }\n",
+            )
+            let (sh_rc, sh_err) = drv_exec_tool(
+              w,
+              ["/bin/sh", "-c", "${CC:-cc} -c \"$1/shim.c\" -o \"$1/shim.o\" && rm \"$1/shim.c\"", "_", obj_pkg],
+              true,
+            )
+            if sh_rc != 0 {
+              drv_rm_rf(w, d)
+              panic("failed to compile shim.o: " + sh_err)
+            }
+            let _ = fs_write(
+              w,
+              obj_pkg + "/tests/t_test.pion",
+              "extern \"C\" fn obj_find(s : Ptr, st : Int, en : Int, b : Int) -> Int\ntest \"obj\" { assert(inc(1) == 2 && unsafe { obj_find(\"abc\".as_cstr(), 0, 3, 98) } == 1) }\n",
+            )
+            let (rc_obj, det_obj) = drv_exec_tool(
+              w,
+              [
+                "/bin/sh",
+                "-c",
+                "cd \"$1\" && PION_NO_FAST_LD=1 " + scalar_rt_env + "PION_RT_SIMD_LIB=\"$2\" PION_CACHE_DIR=\"$3\" \"$4\" test",
+                "_",
+                obj_pkg,
+                abs_simd,
+                obj_cas,
+                pionc,
+              ],
+              true,
+            )
+            if rc_obj != 0 {
+              drv_rm_rf(w, d)
+              panic("pure [link.test] objects SIMD test failed: " + det_obj)
+            }
+          }
+
+          // Reverse dependency direction on ELF single-pass GNU ld: [link.test] objects=["wrap.a"]
+          // with -Wl,--wrap=clock_gettime must follow rt_lib on the first pass.
+          let host_wrap_tgt = drv_host_native_target(w)
+          if !drv_target_is_apple(host_wrap_tgt) && !drv_target_is_windows(host_wrap_tgt) {
+            let wrap_pkg = d + "/wrap_ar_pkg"
+            let wrap_cas = d + "/wrap_ar_cas"
+            let _ = fs_mkdir_p(w, wrap_pkg + "/tests")
+            let _ = fs_mkdir_p(w, wrap_cas)
+            let _ = fs_write(
+              w,
+              wrap_pkg + "/pion.toml",
+              "[package]\nname = \"wrap_ar_rt\"\nversion = \"0.1.0\"\n\n[link.test]\nobjects = [\"wrap.a\"]\nflags = [\"-Wl,--wrap=clock_gettime\"]\n",
+            )
+            let _ = fs_write(w, wrap_pkg + "/main.pion", "pub fn ok() -> Int { 1 }\n")
+            let _ = fs_write(
+              w,
+              wrap_pkg + "/wrap.c",
+              "#include <time.h>\nint __wrap_clock_gettime(clockid_t clk, struct timespec *tp) { (void)clk; tp->tv_sec = 42; tp->tv_nsec = 0; return 0; }\n",
+            )
+            let (wa_rc, wa_err) = drv_exec_tool(
+              w,
+              ["/bin/sh", "-c", "${CC:-cc} -c \"$1/wrap.c\" -o \"$1/wrap.o\" && ar rcs \"$1/wrap.a\" \"$1/wrap.o\" && rm \"$1/wrap.c\" \"$1/wrap.o\"", "_", wrap_pkg],
+              true,
+            )
+            if wa_rc != 0 {
+              drv_rm_rf(w, d)
+              panic("failed to build wrap.a: " + wa_err)
+            }
+            let _ = fs_write(
+              w,
+              wrap_pkg + "/tests/t_test.pion",
+              "test \"wrap\" { assert(ok() == 1 && clock_monotonic_us() == 42000000L) }\n",
+            )
+            let (rc_wrap, det_wrap) = drv_exec_tool(
+              w,
+              [
+                "/bin/sh",
+                "-c",
+                "cd \"$1\" && PION_NO_FAST_LD=1 " + rt_env + "PION_CACHE_DIR=\"$2\" \"$3\" test",
+                "_",
+                wrap_pkg,
+                wrap_cas,
+                pionc,
+              ],
+              true,
+            )
+            if rc_wrap != 0 {
+              drv_rm_rf(w, d)
+              panic("wrap.a --wrap=clock_gettime test failed: " + det_wrap)
+            }
+          }
+        }
+      }
+    }
+  })
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_build_workspace_objects_entry uses link_rt_lib for SIMD lookup" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let host_target = drv_host_native_target(w)
+  let simd_syms : Array[String] = [
+    "pion_simd_i8_dot",
+    "pion_simd_fill_rgba8",
+    "pion_simd_strip_line4",
+    "pion_simd_lerp_f32",
+    "pion_simd_find_ctrl_or2_bytes",
+    "pion_simd_crc32_ieee_bytes",
+    "pion_simd_crc32c_bytes",
+    "pion_simd_blake3_hash4_chunks",
+    "pion_simd_blake3_hash4_chunks_batch",
+    "pion_simd_teddy_find1_bytes",
+    "pion_simd_csv_masks_bytes",
+  ]
+  let fake_simd = nl_test_gnu_symtab_ar("/               ", 4, simd_syms, 0, simd_syms.length(), false)
+  let dir_a = drv_join_path(d, "rt_a")
+  let dir_b = drv_join_path(d, "rt_b")
+  let cas_dir = drv_join_path(d, "cas")
+  let pkg_dir = drv_join_path(d, "pkg")
+  let a_rt = drv_join_path(dir_a, "libpionrt.a")
+  let b_prof_rt = drv_join_path(dir_b, "libpionrt_prof.a")
+  let b_simd = drv_join_path(dir_b, "libpionrt_simd.a")
+  assert(fs_mkdir_p(w, dir_a))
+  assert(fs_mkdir_p(w, dir_b))
+  assert(fs_mkdir_p(w, cas_dir))
+  assert(fs_mkdir_p(w, pkg_dir))
+  assert(fs_write(w, a_rt, "") is Ok(_))
+  assert(fs_write(w, b_prof_rt, "") is Ok(_))
+  assert(fs_write_bytes(w, b_simd, fake_simd) is Ok(_))
+  assert(fs_write(w, drv_join_path(pkg_dir, "pion.toml"), "[package]\nname = \"prof_simd_dir\"\nversion = \"0.1.0\"\n") is Ok(_))
+  assert(fs_write(w, drv_join_path(pkg_dir, "main.pion"), "fn main() -> Int { 0 }\n") is Ok(_))
+  nl_test_with_env(
+    w,
+    ["PION_CACHE_DIR", "PION_RT_LIB", "PION_RT_PROF_LIB", "PION_RT_SIMD_LIB"],
+    ["PION_RT_SIMD_LIB"],
+    fn() -> Unit {
+      drv_setenv("PION_CACHE_DIR", cas_dir)
+      drv_setenv("PION_RT_LIB", a_rt)
+      drv_setenv("PION_RT_PROF_LIB", b_prof_rt)
+      if !drv_win_seh(w, host_target) && drv_target_libc(w, host_target).length() == 0 && !drv_target_is_ohos(host_target) {
+        let pin = drv_cas_pin_open(w, cas_dir)
+        let r_prof = drv_build_workspace_objects_entry(
+          w,
+          pkg_dir,
+          true,
+          true,
+          1,
+          host_target,
+          "",
+          false,
+          false,
+          "",
+          false,
+          false,
+          true,
+          pin,
+          false,
+          true,
+          link_rt_lib=b_prof_rt,
+        )
+        let r_def = drv_build_workspace_objects_entry(
+          w,
+          pkg_dir,
+          true,
+          true,
+          1,
+          host_target,
+          "",
+          false,
+          false,
+          "",
+          false,
+          false,
+          true,
+          pin,
+          false,
+          true,
+        )
+        drv_cas_pin_close(w, pin)
+        let got_prof = match r_prof {
+          Ok(b) => b.simd_rt_lib
+          Err(e) => {
+            drv_rm_rf(w, d)
+            panic("link_rt_lib=prof build failed: " + e)
+          }
+        }
+        let got_def = match r_def {
+          Ok(b) => b.simd_rt_lib
+          Err(e) => {
+            drv_rm_rf(w, d)
+            panic("default rt_lib build failed: " + e)
+          }
+        }
+        assert_eq(got_prof, b_simd)
+        assert_eq(got_def, "")
+      }
+    },
+  )
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_build_cc_link_argv and shared link order runtime libs before opts.objects and rescan archives" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let simd_ar = d + "/libpionrt_simd.a"
+  let rt_ar = d + "/libpionrt.a"
+  let simd_obj = d + "/pion_simd.o"
+  let rt_obj = d + "/pion_rt.o"
+  let user_obj = d + "/user_shim.o"
+  let ar_magic = "!<arch>\n"
+  let obj_magic = "OBJFILE!"
+  let _ = fs_write(w, simd_ar, ar_magic)
+  let _ = fs_write(w, rt_ar, ar_magic)
+  let _ = fs_write(w, simd_obj, obj_magic)
+  let _ = fs_write(w, rt_obj, obj_magic)
+  let count_arg = fn(argv : Array[String], needle : String) -> Int {
+    let mut c = 0
+    for a in argv {
+      if a == needle {
+        c = c + 1
+      }
+    }
+    c
+  }
+  let find_from = fn(argv : Array[String], needle : String, start : Int) -> Int {
+    let mut i = start
+    while i < argv.length() {
+      if argv[i] == needle {
+        return i
+      }
+      i = i + 1
+    }
+    -1
+  }
+  let link_exe = fn(tgt : String, rt : String, simd : String, opts : DrvLinkOpts) -> Array[String] {
+    let (argv, rsp) = drv_build_cc_link_argv(
+      w, tgt, "cc", false, "", [d + "/main.o"], rt, opts, "", "", d + "/out", "", false, false, "", simd_rt=simd,
+    )
+    if rsp != "" {
+      let _ = fs_remove(w, rsp)
+    }
+    argv
+  }
+  let link_sh = fn(tgt : String, rt : String, simd : String, opts : DrvLinkOpts) -> Array[String] {
+    let (argv, rsp) = drv_build_shared_link_argv(
+      w, tgt, "cc", false, "", [d + "/main.o"], rt, opts, "", "", d + "/libout.so", false, false, "", simd_rt=simd,
+    )
+    if rsp != "" {
+      let _ = fs_remove(w, rsp)
+    }
+    argv
+  }
+  let opts = drv_link_opts_empty()
+  opts.objects.push(user_obj)
+  opts.flags.push("-Wl,--wrap=clock_gettime")
+  let exe = link_exe("amd64_sysv", rt_ar, simd_ar, opts)
+  let sh = link_sh("amd64_sysv", rt_ar, simd_ar, opts)
+  for pair in [("cc", exe), ("shared", sh)] {
+    let (label, argv) = pair
+    let i_main = nl_test_arg_index(argv, d + "/main.o")
+    let i_simd1 = nl_test_arg_index(argv, simd_ar)
+    let i_rt1 = nl_test_arg_index(argv, rt_ar)
+    let i_obj = nl_test_arg_index(argv, user_obj)
+    let i_wrap = nl_test_arg_index(argv, "-Wl,--wrap=clock_gettime")
+    let i_simd2 = find_from(argv, simd_ar, i_obj + 1)
+    let i_rt2 = find_from(argv, rt_ar, i_obj + 1)
+    if !(i_main >= 0 && i_main < i_simd1 && i_simd1 < i_rt1 && i_rt1 < i_obj &&
+      i_wrap > i_obj && i_simd2 > i_wrap && i_rt2 == i_simd2 + 1) {
+      drv_rm_rf(w, d)
+      panic(label + " link must order main -> simd_rt -> rt_lib -> opts.objects -> ... -> rescan(simd_rt -> rt_lib): " + drv_join_char(argv, " "))
+    }
+  }
+  // Open --whole-archive on ELF closes around simd_rt -> rt_lib and reopens after; Windows omits it.
+  let wa_opts = drv_link_opts_empty()
+  wa_opts.objects.push(user_obj)
+  wa_opts.flags.push("-Wl,--whole-archive")
+  let wa_elf = link_exe("amd64_sysv", rt_ar, simd_ar, wa_opts)
+  let wa_off = find_from(wa_elf, "-Wl,--no-whole-archive", nl_test_arg_index(wa_elf, "-Wl,--whole-archive") + 1)
+  if wa_off < 0 || wa_off + 3 >= wa_elf.length() ||
+    wa_elf[wa_off + 1] != simd_ar || wa_elf[wa_off + 2] != rt_ar || wa_elf[wa_off + 3] != "-Wl,--whole-archive" {
+    drv_rm_rf(w, d)
+    panic("ELF whole-archive rescan mismatch: " + drv_join_char(wa_elf, " "))
+  }
+  let wa_win = link_exe("amd64_win", rt_ar, simd_ar, wa_opts)
+  let w_fl = nl_test_arg_index(wa_win, "-Wl,--whole-archive")
+  let w_s2 = find_from(wa_win, simd_ar, w_fl + 1)
+  if w_s2 < 0 || w_s2 + 1 >= wa_win.length() || wa_win[w_s2 + 1] != rt_ar || nl_test_has_arg(wa_win, "-Wl,--no-whole-archive") {
+    drv_rm_rf(w, d)
+    panic("Windows rescan mismatch: " + drv_join_char(wa_win, " "))
+  }
+  // --push-state / --pop-state scoping on ELF (bare RT + SIMD archive, exe + shared):
+  let reg_ar = d + "/registration.a"
+  let push_cases : Array[(String, Array[String], Bool)] = [
+    ("combined -Wl push/pop off", ["-Wl,--push-state,--whole-archive," + reg_ar + ",--pop-state"], false),
+    ("split -Wl push/pop off", ["-Wl,--push-state", "-Wl,--whole-archive", reg_ar, "-Wl,--pop-state"], false),
+    ("-Xlinker push/pop off", ["-Xlinker", "--push-state", "-Xlinker", "--whole-archive", reg_ar, "-Xlinker", "--pop-state"], false),
+    ("single-dash push/pop off", ["-Wl,-push-state,-whole-archive," + reg_ar + ",-pop-state"], false),
+    ("explicit off push on pop off", ["-Wl,--no-whole-archive", "-Wl,--push-state", "-Wl,--whole-archive", reg_ar, "-Wl,--pop-state"], false),
+    ("unmatched pop stays off", ["-Wl,--pop-state"], false),
+    ("init on push off pop on", ["-Wl,--whole-archive", "-Wl,--push-state", "-Wl,--no-whole-archive", reg_ar, "-Wl,--pop-state"], true),
+    ("unmatched pop stays on", ["-Wl,--whole-archive", "-Wl,--pop-state"], true),
+    ("nested mixed push/pop on", ["-Wl,--whole-archive,--push-state", "-Xlinker", "--no-whole-archive", "-Wl,--push-state,--whole-archive", reg_ar, "-Xlinker", "--pop-state", "-Wl,--pop-state"], true),
+    ("nested mixed push/pop off", ["-Wl,--push-state", "-Xlinker", "--whole-archive", "-Wl,--push-state,--no-whole-archive", reg_ar, "-Wl,--pop-state", "-Xlinker", "--pop-state"], false),
+  ]
+  for pc in push_cases {
+    let (label, fls, want_guard) = pc
+    let popts = drv_link_opts_empty()
+    popts.objects.push(user_obj)
+    for f in fls {
+      popts.flags.push(f)
+    }
+    for mode in [("cc", link_exe("amd64_sysv", rt_obj, simd_ar, popts)), ("shared", link_sh("amd64_sysv", rt_obj, simd_ar, popts))] {
+      let (mlabel, argv) = mode
+      let f0 = find_from(argv, fls[0], nl_test_arg_index(argv, user_obj) + 1)
+      let after = f0 + fls.length()
+      let ok = f0 >= 0 && after > 0 && argv[after - 1] == fls[fls.length() - 1] && (if want_guard {
+        after + 2 < argv.length() &&
+          argv[after] == "-Wl,--no-whole-archive" &&
+          argv[after + 1] == simd_ar &&
+          argv[after + 2] == "-Wl,--whole-archive"
+      } else {
+        after < argv.length() &&
+          argv[after] == simd_ar &&
+          find_from(argv, "-Wl,--no-whole-archive", after) < 0 &&
+          find_from(argv, "-Wl,--whole-archive", after) < 0
+      })
+      if !ok || count_arg(argv, rt_obj) != 1 || count_arg(argv, simd_ar) != 2 {
+        drv_rm_rf(w, d)
+        panic(mlabel + " " + label + " bare-rt push/pop mismatch: " + drv_join_char(argv, " "))
+      }
+    }
+  }
+  let pop_sh_opts = drv_link_opts_empty()
+  pop_sh_opts.objects.push(user_obj)
+  for f in ["-Wl,--whole-archive", "-Wl,--push-state", "-Xlinker", "--no-whole-archive", reg_ar, "-Wl,--pop-state"] {
+    pop_sh_opts.flags.push(f)
+  }
+  let pop_sh_ar = link_sh("amd64_sysv", rt_ar, simd_ar, pop_sh_opts)
+  let ps_after = find_from(pop_sh_ar, "-Wl,--pop-state", nl_test_arg_index(pop_sh_ar, user_obj) + 1) + 1
+  if ps_after <= 0 || ps_after + 3 >= pop_sh_ar.length() ||
+    pop_sh_ar[ps_after] != "-Wl,--no-whole-archive" ||
+    pop_sh_ar[ps_after + 1] != simd_ar ||
+    pop_sh_ar[ps_after + 2] != rt_ar ||
+    pop_sh_ar[ps_after + 3] != "-Wl,--whole-archive" {
+    drv_rm_rf(w, d)
+    panic("shared archive push/pop restore-on mismatch: " + drv_join_char(pop_sh_ar, " "))
+  }
+  // Per-file magic: bare .o is never rescanned; same archive path is rescanned once; empty opts skips rescan.
+  let so = link_exe("amd64_sysv", rt_ar, simd_obj, opts)
+  let ro = link_exe("amd64_sysv", rt_obj, simd_ar, opts)
+  let bo = link_exe("amd64_sysv", rt_obj, simd_obj, opts)
+  let same = link_exe("amd64_sysv", simd_ar, simd_ar, opts)
+  let no_simd = link_exe("amd64_sysv", rt_ar, "", opts)
+  let none = link_exe("amd64_sysv", rt_ar, simd_ar, drv_link_opts_empty())
+  let ok_counts = count_arg(so, simd_obj) == 1 && count_arg(so, rt_ar) == 2 &&
+    count_arg(ro, simd_ar) == 2 && count_arg(ro, rt_obj) == 1 &&
+    count_arg(bo, simd_obj) == 1 && count_arg(bo, rt_obj) == 1 &&
+    count_arg(same, simd_ar) == 3 &&
+    count_arg(no_simd, rt_ar) == 2 &&
+    count_arg(none, simd_ar) == 1 && count_arg(none, rt_ar) == 1
+  if !ok_counts {
+    drv_rm_rf(w, d)
+    panic("unexpected archive rescan counts")
+  }
+  // Link context key encodes simd_rt -> rt_lib placeholders when inputs ask for rescan.
+  nl_test_with_env(w, ["CC"], [], fn() {
+    drv_setenv("CC", "cc")
+    let k_rescan = drv_effective_link_context_key(w, d, "amd64_sysv", "", opts, Map([]))
+    let k_empty = drv_effective_link_context_key(w, d, "amd64_sysv", "", drv_link_opts_empty(), Map([]))
+    if drv_find_substr(k_rescan, "<libpionrt_simd.a>,<libpionrt.a>", 0) < 0 ||
+      drv_find_substr(k_empty, "<libpionrt_simd.a>", 0) >= 0 ||
+      drv_find_substr(k_empty, "<libpionrt.a>", 0) >= 0 {
+      drv_rm_rf(w, d)
+      panic("link context key rescan placeholder mismatch: " + k_rescan + " / " + k_empty)
+    }
+  })
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_msvc_lib_tool_id caches native exe digest on disk and invalidates on change" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let cache_dir = d + "/cas"
+  let _ = fs_mkdir_p(w, cache_dir)
+  let is_win = (unsafe { c_cli_is_windows() }) != 0
+  let tool_copy = d + (if is_win { "/llvm-lib.exe" } else { "/llvm-lib" })
+  let self_exe = drv_self_exe_path(w)
+  let self_bytes = match fs_read_bytes(w, self_exe) {
+    Ok(b) => b
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("failed to read self exe: " + e)
+    }
+  }
+  match fs_write_bytes(w, tool_copy, self_bytes) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("failed to write tool copy: " + e)
+    }
+  }
+  if !is_win {
+    let _ = fs_chmod(w, tool_copy, 493)
+  }
+  let ccver_dir = cache_dir + "/ccver"
+  let sentinel = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let bad_hex = "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+  let upper_hex = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  let prefix = "msvc-lib|" + tool_copy + "|bin:"
+  nl_test_with_env(w, ["PION_TEST_STAT_RACY_MS"], ["TOOLCHAINS"], fn() -> Unit {
+    if !is_win {
+      drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+    }
+    drv_setenv("TOOLCHAINS", "foo")
+    let id_tc = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=false)
+    let n_tc = if fs_is_dir(w, ccver_dir) { fs_list_dir(w, ccver_dir).length() } else { 0 }
+    drv_unsetenv("TOOLCHAINS")
+    let mut n_racy = 0
+    let mut id_racy = ""
+    if !is_win {
+      drv_unsetenv("PION_TEST_STAT_RACY_MS")
+      id_racy = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=false)
+      n_racy = if fs_is_dir(w, ccver_dir) { fs_list_dir(w, ccver_dir).length() } else { 0 }
+      drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+    }
+    let id_ro = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=true)
+    let n_ro = if fs_is_dir(w, ccver_dir) { fs_list_dir(w, ccver_dir).length() } else { 0 }
+    let bad_memo : Map[String, String] = Map([])
+    let bad_mem_key = "__msvclib__:" + drv_cstub_canon_path(w, tool_copy)
+    bad_memo.set(bad_mem_key, "bin:!malformed")
+    let id_bad_memo = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, bad_memo, ro=true)
+    let n_bad_memo = if fs_is_dir(w, ccver_dir) { fs_list_dir(w, ccver_dir).length() } else { 0 }
+    let repaired_memo = match bad_memo.get(bad_mem_key) {
+      Some(v) => v
+      None => ""
+    }
+    let id1 = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=false)
+    let files1 = if fs_is_dir(w, ccver_dir) { fs_list_dir(w, ccver_dir) } else { [] }
+    let n1 = files1.length()
+    let mut cached_txt = ""
+    let mut id_bad_hex = ""
+    let mut id_upper_hex = ""
+    let mut id_sentinel = ""
+    if n1 == 1 {
+      let cpath = ccver_dir + "/" + files1[0]
+      cached_txt = match fs_read(w, cpath) {
+        Ok(t) => t
+        Err(_) => ""
+      }
+      let _ = fs_write(w, cpath, "v1\nbin:" + bad_hex + "\n")
+      id_bad_hex = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=false)
+      let _ = fs_write(w, cpath, "v1\nbin:" + upper_hex + "\n")
+      id_upper_hex = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=false)
+      let _ = fs_write(w, cpath, "v1\nbin:" + sentinel + "\n")
+      id_sentinel = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=false)
+    }
+    // Equal-length atomic replace (same size, new inode): POSIX stat_fp must invalidate.
+    let mut id_eq = ""
+    if !is_win {
+      let same_len = Bytes::new(self_bytes.length())
+      let mut si = 0
+      while si < self_bytes.length() {
+        same_len[si] = self_bytes[si]
+        si = si + 1
+      }
+      same_len[self_bytes.length() - 1] = ((self_bytes[self_bytes.length() - 1].to_int() ^ 255) & 255).to_byte()
+      let tool_tmp = tool_copy + ".tmp"
+      match fs_write_bytes(w, tool_tmp, same_len) {
+        Ok(_) => ()
+        Err(e) => {
+          drv_rm_rf(w, d)
+          panic("failed to write same-len tool copy: " + e)
+        }
+      }
+      let _ = fs_chmod(w, tool_tmp, 493)
+      if !fs_rename(w, tool_tmp, tool_copy) {
+        drv_rm_rf(w, d)
+        panic("failed to rename same-len tool copy")
+      }
+      id_eq = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=false)
+    }
+    let grown = Bytes::new(self_bytes.length() + 1)
+    let mut bi = 0
+    while bi < self_bytes.length() {
+      grown[bi] = self_bytes[bi]
+      bi = bi + 1
+    }
+    grown[self_bytes.length()] = 0.to_byte()
+    let _ = fs_remove(w, tool_copy)
+    match fs_write_bytes(w, tool_copy, grown) {
+      Ok(_) => ()
+      Err(e) => {
+        drv_rm_rf(w, d)
+        panic("failed to rewrite tool copy: " + e)
+      }
+    }
+    if !is_win {
+      let _ = fs_chmod(w, tool_copy, 493)
+    }
+    let id2 = drv_msvc_lib_tool_id(w, cache_dir, tool_copy, Map([]), ro=false)
+    let n2 = if fs_is_dir(w, ccver_dir) { fs_list_dir(w, ccver_dir).length() } else { 0 }
+    let mut wrap_n1 = 0
+    let mut wrap_n2 = 0
+    let mut wrap_id1 = ""
+    let mut wrap_id2 = ""
+    if !is_win {
+      let wrap = d + "/llvm-lib-wrap"
+      let _ = fs_write(w, wrap, "#!/bin/sh\n# v1\nexit 0\n")
+      let _ = fs_chmod(w, wrap, 493)
+      wrap_id1 = drv_msvc_lib_tool_id(w, cache_dir, wrap, Map([]), ro=false)
+      wrap_n1 = fs_list_dir(w, ccver_dir).length()
+      let _ = fs_write(w, wrap, "#!/bin/sh\n# v2\nexit 0\n")
+      let _ = fs_chmod(w, wrap, 493)
+      wrap_id2 = drv_msvc_lib_tool_id(w, cache_dir, wrap, Map([]), ro=false)
+      wrap_n2 = fs_list_dir(w, ccver_dir).length()
+    }
+    drv_rm_rf(w, d)
+    assert_true(n_tc == 0, "TOOLCHAINS must disable disk cache, got n_tc=" + n_tc.to_string())
+    assert_true(id_tc == id1, "TOOLCHAINS id mismatch: got=" + id_tc + " want=" + id1)
+    if !is_win {
+      assert_true(n_racy == 0, "racy stat must bypass disk cache, got n_racy=" + n_racy.to_string())
+      assert_true(id_racy == id1, "racy id mismatch: got=" + id_racy + " want=" + id1)
+    }
+    assert_true(n_ro == 0, "ro probe must not write disk cache, got n_ro=" + n_ro.to_string())
+    assert_true(id_ro == id1, "ro id mismatch: got=" + id_ro + " want=" + id1)
+    assert_true(n_bad_memo == 0, "malformed memo ro probe must not write disk cache, got=" + n_bad_memo.to_string())
+    assert_true(id_bad_memo == id1, "malformed memo must recompute valid digest: got=" + id_bad_memo + " want=" + id1)
+    assert_true(
+      drv_starts_with(repaired_memo, "bin:") &&
+        repaired_memo.length() == 68 &&
+        drv_is_lower_hex_slice(repaired_memo, 4, 68),
+      "expected repaired 64-hex memo entry, got=" + repaired_memo,
+    )
+    assert_true(drv_starts_with(id1, prefix), "expected bin digest prefix: " + id1)
+    assert_true(n1 == 1, "expected 1 ccver entry after id1, got n1=" + n1.to_string())
+    let want_txt = "v1\n" + slice_str(id1, ("msvc-lib|" + tool_copy + "|").length(), id1.length()) + "\n"
+    assert_true(cached_txt == want_txt, "unexpected cached_txt: got=" + cached_txt + " want=" + want_txt)
+    assert_true(id_bad_hex == id1, "bad hex cache entry must be rejected: got=" + id_bad_hex + " want=" + id1)
+    assert_true(id_upper_hex == id1, "uppercase hex cache entry must be rejected: got=" + id_upper_hex + " want=" + id1)
+    assert_true(id_sentinel == prefix + sentinel, "sentinel hit mismatch: got=" + id_sentinel)
+    if !is_win {
+      assert_true(id_eq != id1 && id_eq != id_sentinel, "expected digest invalidation on equal-length atomic replace")
+    }
+    assert_true(id2 != id1 && id2 != id_eq && id2 != id_sentinel, "expected digest invalidation on binary change")
+    let want_n2 = if is_win { 2 } else { 3 }
+    assert_true(n2 == want_n2, "unexpected ccver entry count n2: got=" + n2.to_string() + " want=" + want_n2.to_string())
+    if !is_win {
+      assert_true(wrap_n1 == 3 && wrap_n2 == 3, "wrapper must not write ccver entries: " + wrap_n1.to_string() + "/" + wrap_n2.to_string())
+      assert_true(wrap_id1 != wrap_id2, "expected wrapper script digest change")
+    }
+  })
+}
