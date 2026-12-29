@@ -494,6 +494,8 @@ bg_start "$RT_LOG_DIR/prof.log" sh -eu -c '
   need_built build-prof-rt.sh "$OUT_DIR/libpionrt_prof.a"
   "$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
     "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
+  # Static disassembly check does not need idle CPU; run while bootstrap proceeds.
+  sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/libpionrt_prof.a"
   if [ "$3" = "bootstrap" ]; then
     . "$ROOT_DIR/scripts/san-rt-env.sh"
   fi
@@ -618,7 +620,6 @@ fi
 
 # Run sampling and multicore measurements without background CPU load.
 "$OUT_DIR/test_prof"
-sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/libpionrt_prof.a"
 if [ "${PION_SKIP_BENCH:-0}" != "1" ]; then
   PION_BENCH_ONLY=1 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 sh "$ROOT_DIR/scripts/bootstrap.sh"
 fi
