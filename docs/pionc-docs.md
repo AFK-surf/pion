@@ -192,8 +192,9 @@ Non-owning link: `upgrade() -> Option[T]`, `is_alive() -> Bool`, `Weak::empty() 
 `simd_mismatch_bytes(a,a0,a1,b,b0,b1)`: common prefix; `simd_cmp_bytes`: unsigned -1/0/1; `simd_find_range_bytes`: find `b` in `a`; `simd_count_chars_bytes(a,a0,a1)`: UTF-8 chars (any bytes/String/view); `simd_count_ones_u64(w,a,b)`: set bits.
 Bad ranges panic; `_bytes` takes ImmBytes.
 
-### simd_blocks | simd,blake3,teddy,csv,simd_blake3_hash4_chunks,simd_teddy_find1_bytes,simd_teddy_find2_bytes,simd_csv_masks_bytes | §4.2 | Block SIMD: BLAKE3, Teddy, CSV
+### simd_blocks | simd,blake3,teddy,csv,simd_blake3_hash4_chunks,simd_blake3_hash4_chunks_batch,simd_teddy_find1_bytes,simd_teddy_find2_bytes,simd_csv_masks_bytes | §4.2 | Block SIMD: BLAKE3, Teddy, CSV
 `simd_blake3_hash4_chunks(key,data,off,ctr,flags,out_cvs)`: 4x1024B BLAKE3 CVs into 32 `UInt`s (`key` >= 8, `data` >= off+4096).
+`simd_blake3_hash4_chunks_batch(key,data,off,n_groups,ctr,flags,out_cvs)`: `n_groups` x 4x1024B BLAKE3 CVs into `32*n_groups` `UInt`s (`key` >= 8, `data` >= off+4096*n_groups).
 `simd_teddy_find{1,2}_bytes(hay,start,end,masks)`: 1B/2B Slim Teddy prefilter (`masks` >= 32/64B), first index or -1.
 `simd_csv_masks_bytes(data,start,end,delim,quote,od,oq,ol,oc)`: 64B block bitmasks (`delim`,`quote`,LF,CR), returns blocks written.
 

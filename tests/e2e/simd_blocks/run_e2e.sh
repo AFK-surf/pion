@@ -30,7 +30,7 @@ PION_KEEP_NATIVE_SSA=1 PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$TMP_DIR/cas_scalar" "
 "$PIONC" build -o "$TMP_DIR/dev" "$HERE/blk.pion"
 "$PIONC" build --target wasm32 -o "$TMP_DIR/dev.wasm" "$HERE/blk.pion"
 "$PIONC" build --target wasm32 --release -o "$TMP_DIR/rel.wasm" "$HERE/blk.pion"
-for f in blake3_hash4_chunks teddy_find1_bytes teddy_find2_bytes csv_masks_bytes; do
+for f in blake3_hash4_chunks blake3_hash4_chunks_batch teddy_find1_bytes teddy_find2_bytes csv_masks_bytes; do
   grep -Eq "^function (w )?\\\$pion_simd_$f\\(" "$TMP_DIR/cas_scalar/ssa/"*.ssa 2>/dev/null ||
     { echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_$f fallback" >&2; exit 1; }
 done
@@ -67,7 +67,8 @@ WANT="8:7 8:0 32:31 32:0 -1:4096 1:4096 0:4095 0:0 -2147483648:4096 2147483647:4
 -2147483648:10 -2147483648:10 2147483647:10 -2147483648:10 32:31 32:0 32:31 -1:10 4:10 =-1 32:0 1:0 1:0 =-1
 =-1 -1:10 11:10 11:10 4:10 11:10 2147483647:10 -2147483648:10 -2147483648:10 2147483647:10 -2147483648:10
 64:63 64:0 64:63 -1:10 4:10 =-1 64:0 1:0 1:0 =-1 =-1 -1:100 101:100 101:100 4:100 101:100 2147483647:100
--2147483648:100 -2147483648:100 2147483647:100 101:100 -1:100 =0 =0 =0 =0 =0 =0 =0 =1 =1"
+-2147483648:100 -2147483648:100 2147483647:100 101:100 -1:100 =0 =0 =0 =0 =0 =0 =0 =1 =1
+-1:0 -2147483648:0 8:7 -1:0 1:0 =0 64:63 0:8191 1:8192 =0 68719476704:0 2147483647:8192"
 "$PIONC" build -o "$TMP_DIR/oob_simd" "$HERE/oob.pion"
 PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$TMP_DIR/cas_scalar" "$PIONC" build -o "$TMP_DIR/oob_scalar" "$HERE/oob.pion"
 n=0

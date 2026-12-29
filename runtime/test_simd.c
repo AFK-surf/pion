@@ -45,6 +45,7 @@ extern int32_t pion_simd_find_ctrl_or2_str(void *s, int32_t start, int32_t end, 
 extern int32_t pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle);
 extern int32_t pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle);
 extern void pion_simd_blake3_hash4_chunks(void *key, void *data, int32_t off, uint64_t ctr, uint32_t flags, void *out_cvs);
+extern void pion_simd_blake3_hash4_chunks_batch(void *key, void *data, int32_t off, int32_t n_groups, uint64_t ctr, uint32_t flags, void *out_cvs);
 extern int32_t pion_simd_teddy_find1_bytes(void *hay, int32_t start, int32_t end, void *masks32);
 extern int32_t pion_simd_teddy_find2_bytes(void *hay, int32_t start, int32_t end, void *masks64);
 extern int32_t pion_simd_csv_masks_bytes(void *data, int32_t start, int32_t end, int32_t delim, int32_t quote,
@@ -493,6 +494,66 @@ static void run_oob_case(int id) {
             PionArray ao = make_arr(o, 4, 8);
             g_exp_idx = 65; g_exp_len = 64;
             (void)pion_simd_csv_masks_bytes(&bd, 0, 65, ',', '"', &ao, &ao, &ao, &ao);
+            break;
+        }
+        case 117: {
+            uint32_t key[8] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(NULL, 0, 4);
+            PionBytes db = { 0, 0, NULL };
+            g_exp_idx = -1; g_exp_len = 0;
+            pion_simd_blake3_hash4_chunks_batch(&ak, &db, 0, -1, 0, 0, &ao);
+            break;
+        }
+        case 118: {
+            uint32_t key[8] = {0};
+            PionArray ak = make_arr(key, 7, 4), ao = make_arr(NULL, 0, 4);
+            PionBytes db = { 0, 0, NULL };
+            g_exp_idx = 8; g_exp_len = 7;
+            pion_simd_blake3_hash4_chunks_batch(&ak, &db, 0, 0, 0, 0, &ao);
+            break;
+        }
+        case 119: {
+            uint32_t key[8] = {0}, out[64] = {0};
+            uint8_t buf[8192] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 63, 4);
+            PionBytes db = { 8192, 8192, buf };
+            g_exp_idx = 64; g_exp_len = 63;
+            pion_simd_blake3_hash4_chunks_batch(&ak, &db, 0, 2, 0, 0, &ao);
+            break;
+        }
+        case 120: {
+            uint32_t key[8] = {0}, out[64] = {0};
+            uint8_t buf[8192] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 64, 4);
+            PionBytes db = { 8192, 8192, buf };
+            g_exp_idx = -1; g_exp_len = 8192;
+            pion_simd_blake3_hash4_chunks_batch(&ak, &db, -1, 2, 0, 0, &ao);
+            break;
+        }
+        case 121: {
+            uint32_t key[8] = {0}, out[64] = {0};
+            uint8_t buf[8191] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 64, 4);
+            PionBytes db = { 8191, 8191, buf };
+            g_exp_idx = 0; g_exp_len = 8191;
+            pion_simd_blake3_hash4_chunks_batch(&ak, &db, 0, 2, 0, 0, &ao);
+            break;
+        }
+        case 122: {
+            uint32_t key[8] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(NULL, 0, 4);
+            PionBytes db = { 0, 0, NULL };
+            g_exp_idx = 68719476704LL; g_exp_len = 0;
+            pion_simd_blake3_hash4_chunks_batch(&ak, &db, 0, 2147483647, 0, 0, &ao);
+            break;
+        }
+        case 123: {
+            uint32_t key[8] = {0}, out[64] = {0};
+            uint8_t buf[8192] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 64, 4);
+            PionBytes db = { 8192, 8192, buf };
+            g_exp_idx = 2147483647; g_exp_len = 8192;
+            pion_simd_blake3_hash4_chunks_batch(&ak, &db, 2147483647, 2, 0, 0, &ao);
             break;
         }
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
@@ -1983,7 +2044,38 @@ static void test_simd_blake3_parity(void) {
         }
     }
     pion_simd_blake3_level = -1;
-    printf("simd_blake3_hash4_chunks parity: levels 0..%d OK\n", (int)top);
+    /* Batch parity (n_groups = 0..4, unaligned off, ctr wrap, key == out_cvs aliasing). */
+    static uint8_t bseq[4 * 4096 + 64];
+    for (int i = 0; i < (int)sizeof(bseq); i++) bseq[i] = (uint8_t)((i * 37 + 13) % 251);
+    PionBytes bdb = { sizeof(bseq), sizeof(bseq), bseq };
+    PionBytes empty_db = { 0, 0, NULL };
+    PionArray empty_ao = make_arr(NULL, 0, 4);
+    for (int32_t lvl = 0; lvl <= top; lvl++) {
+        pion_simd_blake3_level = lvl;
+        memcpy(key, IV, sizeof(IV));
+        pion_simd_blake3_hash4_chunks_batch(&ak, &empty_db, 0, 0, 0, 0, &empty_ao);
+        for (int ng = 1; ng <= 4; ng++) {
+            uint32_t bgot[128 + 4], bwant[128];
+            int off = ng * 3 + 1;
+            uint64_t ctr = (ng == 2) ? 0xFFFFFFFFFFFFFFFCull : (uint64_t)ng * 7ull;
+            uint32_t fl = (ng & 1) ? 16u : 32u;
+            for (int g = 0; g < ng; g++) {
+                PionArray aw = make_arr(bwant + g * 32, 32, 4);
+                pion_simd_blake3_hash4_chunks(&ak, &bdb, off + g * 4096, ctr + (uint64_t)(g * 4), fl, &aw);
+            }
+            memset(bgot, 0xCC, sizeof(bgot));
+            PionArray ab = make_arr(bgot, ng * 32 + 4, 4);
+            pion_simd_blake3_hash4_chunks_batch(&ak, &bdb, off, ng, ctr, fl, &ab);
+            assert(memcmp(bgot, bwant, (size_t)ng * 32u * sizeof(uint32_t)) == 0);
+            for (int i = 0; i < 4; i++) assert(bgot[ng * 32 + i] == 0xCCCCCCCCu);
+            /* Aliasing key == out_cvs. */
+            memcpy(bgot, key, sizeof(key));
+            pion_simd_blake3_hash4_chunks_batch(&ab, &bdb, off, ng, ctr, fl, &ab);
+            assert(memcmp(bgot, bwant, (size_t)ng * 32u * sizeof(uint32_t)) == 0);
+        }
+    }
+    pion_simd_blake3_level = -1;
+    printf("simd_blake3_hash4_chunks(+batch) parity: levels 0..%d OK\n", (int)top);
 }
 
 static void test_simd_teddy_parity(void) {
@@ -2216,7 +2308,7 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 116; id++) {
+    for (int id = 1; id <= 123; id++) {
         check_oob_case(argv[0], id);
     }
 
