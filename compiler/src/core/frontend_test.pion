@@ -17087,6 +17087,373 @@ test "issue60_nested_closure_check_cache_linear_and_sound" {
 }
 
 ///|
+fn ft_gen_nested_fix_local_stmt(n : Int, header : String, stmt_block : String, prefix~ : String = "") -> String {
+  let sb = StringBuilder()
+  sb.write_string(header)
+  sb.write_string("fn fix[T](f : (T) -> T) -> T { panic(\"stub\") }\n")
+  sb.write_string("fn main() -> Unit {\n")
+  sb.write_string(prefix)
+  let mut i = 0
+  while i < n {
+    sb.write_string("  let _x" + i.to_string() + " = fix(fn(p" + i.to_string() + ") {\n")
+    sb.write_string(stmt_block)
+    i = i + 1
+  }
+  sb.write_string("  let _ = p" + (n - 1).to_string() + "; 1\n")
+  i = n - 1
+  while i >= 0 {
+    sb.write_string("  })\n")
+    if i > 0 {
+      sb.write_string("  let _ = _x" + i.to_string() + "; 1\n")
+    }
+    i = i - 1
+  }
+  sb.write_string("}\n")
+  sb.to_string()
+}
+
+///|
+fn ft_has_diag_code(ds : Array[Diagnostic], code : String) -> Bool {
+  for d in ds {
+    if d.code == code {
+      return true
+    }
+  }
+  false
+}
+
+///|
+test "issue60_closure_cache_local_containers_linear_and_sound" {
+  // 1. Linear complexity at N=24 with resolved local Array, Map, and annotated Bx[Array[Int]].
+  let vec_src = ft_gen_nested_fix_local_stmt(24, "", "    let v = []\n    v.push(1)\n    let _ = v[0]\n")
+  let cr_vec = check_source_files("nested24_local_vec", ["nested24_local_vec.pion"], [vec_src])
+  assert_true(cr_vec.diagnostics.length() == 0, check_result_to_json(cr_vec.diagnostics))
+
+  let map_src = ft_gen_nested_fix_local_stmt(24, "", "    let m = Map([])\n    m.set(\"k\", 1)\n    let _ = m[\"k\"]\n")
+  let cr_map = check_source_files("nested24_local_map", ["nested24_local_map.pion"], [map_src])
+  assert_true(cr_map.diagnostics.length() == 0, check_result_to_json(cr_map.diagnostics))
+
+  let bx_src = ft_gen_nested_fix_local_stmt(
+    24,
+    "struct Bx[X] { mut v : X }\n",
+    "    let b : Bx[Array[Int]] = Bx::{ v: [] }\n    b.v.push(1)\n    let _ = b.v[0]\n",
+  )
+  let cr_bx = check_source_files("nested24_local_bx", ["nested24_local_bx.pion"], [bx_src])
+  assert_true(cr_bx.diagnostics.length() == 0, check_result_to_json(cr_bx.diagnostics))
+
+  // 1b. Pre-set `tc.late_again = true` from an unrelated prefix must not disable
+  //     caching for following nested `fix` trees (N=20 stays linear).
+  let late_prefix_vec_src = ft_gen_nested_fix_local_stmt(
+    20,
+    "",
+    "    let v = []\n    v.push(1)\n    let _ = v[0]\n",
+    prefix="  let w = []\n  w.push([1])\n  let _ = Mutex::new(1)\n",
+  )
+  let cr_lp_vec = check_source_files("nested20_late_prefix_vec", ["nested20_late_prefix_vec.pion"], [late_prefix_vec_src])
+  assert_true(cr_lp_vec.diagnostics.length() == 0, check_result_to_json(cr_lp_vec.diagnostics))
+
+  let late_prefix_b_src = ft_gen_nested_fix_local_stmt(
+    20,
+    "struct B { mut x : Int }\n",
+    "    let v = []\n    v.push(1)\n    let _ = v[0]\n",
+    prefix="  let w = []\n  w.push(B::{ x: 1 })\n  let _ = Mutex::new(1)\n",
+  )
+  let cr_lp_b = check_source_files("nested20_late_prefix_b", ["nested20_late_prefix_b.pion"], [late_prefix_b_src])
+  assert_true(cr_lp_b.diagnostics.length() == 0, check_result_to_json(cr_lp_b.diagnostics))
+
+  // 2a. Soundness: inner closure returning an unresolved container must not be mis-cached.
+  let ret_vec_src =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      let f = fn() { let v = []; v }
+  #|      let a : Array[Int] = f()
+  #|      a.push("s")
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|}
+  let cr_ret_vec = check_source_files("ret_vec", ["ret_vec.pion"], [ret_vec_src])
+  assert_true(ft_has_diag_code(cr_ret_vec.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_ret_vec.diagnostics))
+
+  let ret_bx_src =
+  #|struct Bx[X] { mut v : X }
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      let f = fn() { Bx::{ v: [] } }
+  #|      let b : Bx[Array[Int]] = f()
+  #|      b.v.push("s")
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|}
+  let cr_ret_bx = check_source_files("ret_bx", ["ret_bx.pion"], [ret_bx_src])
+  assert_true(ft_has_diag_code(cr_ret_bx.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_ret_bx.diagnostics))
+
+  // 2b. Soundness: inner closure capturing outer unresolved containers (`[]`, `[].copy()`,
+  //     `Bx::{ v: [] }`, `Mutex::new([])`) must still report outer conflicts.
+  let cap_vec_conflict =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let v = []
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      v.push(1)
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|  v.push("s")
+  #|}
+  let cr_cap_vec = check_source_files("cap_vec_conflict", ["cap_vec_conflict.pion"], [cap_vec_conflict])
+  assert_true(ft_has_diag_code(cr_cap_vec.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_cap_vec.diagnostics))
+
+  let cap_copy_conflict =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let v = [].copy()
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      v.push(1)
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|  v.push("s")
+  #|}
+  let cr_cap_copy = check_source_files("cap_copy_conflict", ["cap_copy_conflict.pion"], [cap_copy_conflict])
+  assert_true(ft_has_diag_code(cr_cap_copy.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_cap_copy.diagnostics))
+
+  let cap_bx_unann =
+  #|struct Bx[X] { mut v : X }
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let b = Bx::{ v: [] }
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      b.v.push(1)
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|  b.v.push("s")
+  #|}
+  let cr_cap_bx_u = check_source_files("cap_bx_unann", ["cap_bx_unann.pion"], [cap_bx_unann])
+  assert_true(ft_has_diag_code(cr_cap_bx_u.diagnostics, "E_MISSING_TYPE"), check_result_to_json(cr_cap_bx_u.diagnostics))
+
+  let cap_bx_conflict =
+  #|struct Bx[X] { mut v : X }
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let b : Bx[Array[Int]] = Bx::{ v: [] }
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      b.v.push(1)
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|  b.v.push("s")
+  #|}
+  let cr_cap_bx = check_source_files("cap_bx_conflict", ["cap_bx_conflict.pion"], [cap_bx_conflict])
+  assert_true(ft_has_diag_code(cr_cap_bx.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_cap_bx.diagnostics))
+
+  let cap_mtx_unann =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let m = Mutex::new([])
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      m.with_lock(fn(v) { v.push(1) })
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|  m.with_lock(fn(v) { v.push("s") })
+  #|}
+  let cr_cap_mtx_u = check_source_files("cap_mtx_unann", ["cap_mtx_unann.pion"], [cap_mtx_unann])
+  assert_true(ft_has_diag_code(cr_cap_mtx_u.diagnostics, "E_MISSING_TYPE"), check_result_to_json(cr_cap_mtx_u.diagnostics))
+
+  let cap_mtx_conflict =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let m : Mutex[Array[Int]] = Mutex::new([])
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      m.with_lock(fn(v) { v.push(1) })
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|  m.with_lock(fn(v) { v.push("s") })
+  #|}
+  let cr_cap_mtx = check_source_files("cap_mtx_conflict", ["cap_mtx_conflict.pion"], [cap_mtx_conflict])
+  assert_true(ft_has_diag_code(cr_cap_mtx.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_cap_mtx.diagnostics))
+
+  // 2c. Soundness: nested generic callbacks with local container refined to !Send
+  //     must still trigger `tc_late_let`/`late_again` and report `E_NOT_SEND`.
+  let late_mutex_src =
+  #|struct NonSend { mut x : Int }
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      let v = []
+  #|      v.push(NonSend::{ x: 1 })
+  #|      let _ = Mutex::new(v)
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|}
+  let cr_late_mtx = check_source_files("late_mutex_send", ["late_mutex_send.pion"], [late_mutex_src])
+  assert_true(ft_has_diag_code(cr_late_mtx.diagnostics, "E_NOT_SEND"), check_result_to_json(cr_late_mtx.diagnostics))
+
+  let late_spawn_src =
+  #|struct NonSend { mut x : Int }
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn f(world : World) -> Unit {
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      let v = []
+  #|      scope(world, fn(s) {
+  #|        let _ = spawn(s, fn() { v.push(NonSend::{ x: 1 }); 0 })
+  #|      })
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|}
+  let cr_late_sp = check_source_files("late_spawn_send", ["late_spawn_send.pion"], [late_spawn_src])
+  assert_true(ft_has_diag_code(cr_late_sp.diagnostics, "E_NOT_SEND"), check_result_to_json(cr_late_sp.diagnostics))
+
+  // Also trigger `tc.late_again == true` before a nested sibling closure refines a local container.
+  let late_again_before_src =
+  #|struct NonSend { mut x : Int }
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn f(world : World) -> Unit {
+  #|  let w = []
+  #|  w.push(NonSend::{ x: 1 })
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      let v = []
+  #|      scope(world, fn(s) {
+  #|        let _ = spawn(s, fn() { v.push(NonSend::{ x: 1 }); 0 })
+  #|      })
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|}
+  let cr_late_again = check_source_files("late_again_before", ["late_again_before.pion"], [late_again_before_src])
+  assert_true(ft_has_diag_code(cr_late_again.diagnostics, "E_NOT_SEND"), check_result_to_json(cr_late_again.diagnostics))
+
+  // 2d. Soundness: explicit `return []` (`open_rets` / `hole_rets`) with conflicting types.
+  let ret_hole_src1 =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      let f = fn(c : Bool) {
+  #|        if c { return [] }
+  #|        ["a"]
+  #|      }
+  #|      let a = f(true)
+  #|      a.push(1)
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|}
+  let cr_rh1 = check_source_files("ret_hole1", ["ret_hole1.pion"], [ret_hole_src1])
+  assert_true(ft_has_diag_code(cr_rh1.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_rh1.diagnostics))
+
+  let ret_hole_src2 =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      let f = fn(c : Bool) {
+  #|        if c { return [] }
+  #|        return [1]
+  #|      }
+  #|      let a : Array[String] = f(true)
+  #|      let _ = a
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|}
+  let cr_rh2 = check_source_files("ret_hole2", ["ret_hole2.pion"], [ret_hole_src2])
+  assert_true(ft_has_diag_code(cr_rh2.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_rh2.diagnostics))
+
+  let ret_hole_src3 =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let _ = fix(fn(p0) {
+  #|    let _ = fix(fn(p1) {
+  #|      let f = fn(c : Bool) {
+  #|        if c { return [] } else { return [1] }
+  #|      }
+  #|      let a = f(true)
+  #|      a.push("s")
+  #|      let _ = p1
+  #|      1
+  #|    })
+  #|    let _ = p0
+  #|    1
+  #|  })
+  #|}
+  let cr_rh3 = check_source_files("ret_hole3", ["ret_hole3.pion"], [ret_hole_src3])
+  assert_true(ft_has_diag_code(cr_rh3.diagnostics, "E_TYPE_MISMATCH"), check_result_to_json(cr_rh3.diagnostics))
+
+  // 2e. Valid program exercising the standalone `!b.is_param && ty_has_container_hole(b.ty)`
+  //     cache-key bypass path (`let a = [p.length()]` captured by an inner `fix`).
+  let cap_hole_valid_src =
+  #|fn fix[T](f : (T) -> T) -> T { panic("stub") }
+  #|fn main() -> Unit {
+  #|  let _ = fix(fn(p) {
+  #|    let a = [p.length()]
+  #|    let _ = fix(fn(q) { let _ = a; 1 })
+  #|    [1]
+  #|  })
+  #|}
+  let cr_cap_hole_valid = check_source_files("cap_hole_valid", ["cap_hole_valid.pion"], [cap_hole_valid_src])
+  assert_true(cr_cap_hole_valid.diagnostics.length() == 0, check_result_to_json(cr_cap_hole_valid.diagnostics))
+}
+
+///|
 /// A callback in a callback, and `inner` in both; `call` starts the call of `fold`. Written with `open`, the values they
 /// start from do not say what `Err` holds: each callback is checked a second time once that is known.
 fn ft_callback_in_callback(call : String, ty : String, made : String, inner : String, open : Bool) -> String {
