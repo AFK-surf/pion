@@ -16,9 +16,20 @@ import threading
 import time
 
 
+TIMER_LOCK = threading.Lock()
+TWO_C_SRC = """\
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+int two(void) { return 20; }
+"""
+
+
 def timer(label, suffix=""):
     now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
-    print(f"[MSVC_TIMER] {label} {now}{suffix}", flush=True)
+    with TIMER_LOCK:
+        print(f"[MSVC_TIMER] {label} {now}{suffix}", flush=True)
 
 
 def write_fixtures(ws):
@@ -450,9 +461,10 @@ def check_cas(cas, traces):
 
 
 def check_builds(tmp, root, pionc, qbe, llvm, msvc):
-    # The checks that need no later build (std C sources, `cl.exe` and
-    # `clang-cl`) overlap builds 2..6 once the cold build is done.
-    checks = []
+    # Start checks with no build dependency (std C sources and direct cl.exe
+    # /Brepro) alongside build 1; clang-cl and cl.exe driver checks wait only
+    # for build 1's atomically published pion_rt_msvc_*.o instead of all of
+    # build 1 (cstubs + link).
     ws = tmp / "win_msvc_cstub_ws"
     cas = tmp / "cas_win_msvc_cstub"
     custom = tmp / "custom_win_lib"
@@ -465,59 +477,99 @@ def check_builds(tmp, root, pionc, qbe, llvm, msvc):
                PION_CAS_TRACE="1", PION_CACHE_DIR=str(cas), PION_QBE=str(qbe))
     env.pop("PION_RT_LIB", None)
     env.pop("_LINK_", None)
-    lib = env["LIB"]
-    probe = r"C:\Program Files\LLVM\lib_winlib_miss_probe"
-    cases = [
-        ("cold build", "after_build1", {}),
-        ("warm build", "after_build2", {}),
-        ("custom LIB build", "after_build3_custom_lib", {"LIB": f"{custom};{lib}"}),
-        ("_LINK_ env build", "after_build4_link_env", {"_LINK_": "/NOLOGO"}),
-        ("switched whitelisted LIB build", "after_build5_winlib_miss", {"LIB": f"{lib};{probe}"}),
-    ]
-    traces = {}
-    outputs = []
-    for i, (label, stamp, changes) in enumerate(cases, 1):
-        exe = tmp / f"win_msvc_cstub_{i}.exe"
-        # Five C/C++ sources: --jobs 4 compiles the cold build's cstubs in one wave.
-        traces[label] = run_pionc([pionc, "build", "--jobs", "4", "-o", exe, app],
-                                  dict(env, **changes), exe.with_suffix(".trace"), label, cold=i == 1)
-        timer(stamp)
-        outputs.append((exe, "msvc_cstub=936"))
-        if i == 1:
-            checks.append(Background(check_csrc, tmp, root, llvm / "clang.exe", env))
-            # Linked with this build's runtime: `cl.exe` cannot compile it.
-            rt_obj = next((cas / "obj").glob("pion_rt_msvc_*.o"))
-            cl = shutil.which("cl.exe", path=env["PATH"])
-            if not cl or not (llvm / "clang-cl.exe").is_file():
-                sys.exit(f"FAIL: WIN_NORUN_CSTUB needs cl.exe and clang-cl.exe (cl={cl})")
-            for cc in (llvm / "clang-cl.exe", Path(cl)):
-                checks.append(Background(check_driver, tmp, pionc, cc, rt_obj, env))
-            check_abort(tmp, ws, cas, pionc, env)
-            timer("after_abort")
-        if i == 2:
-            traces["warm test"] = run_pionc(
-                [pionc, "test", app], env, tmp / "win_msvc_cstub_test.trace",
-                "warm test", test_out=tmp / "win_msvc_cstub_test.out")
-            timer("after_test")
+    cl = shutil.which("cl.exe", path=env["PATH"])
+    if not cl or not (llvm / "clang-cl.exe").is_file():
+        sys.exit(f"FAIL: WIN_NORUN_CSTUB needs cl.exe and clang-cl.exe (cl={cl})")
+    cl_path = Path(cl)
+    clang_cl_path = llvm / "clang-cl.exe"
 
-    # Check the CAS while it holds only msvc_host/msvc_app's entries, then let
-    # build 6 share it: its runtime object (key: clang, MSVC environment and
-    # runtime sources, not --release) hits build 1's instead of compiling
-    # pion_rt.c + pion_math.c + pion_budget_stub.c again, while msvc_plain itself still builds cold.
-    check_cas(cas, traces)
-    plain = tmp / "win_msvc_plain_rel.exe"
-    run_pionc([pionc, "build", "--release", "-o", plain, ws / "msvc_plain"],
-              env, plain.with_suffix(".trace"), "release default opt")
-    timer("after_build6_release_default_opt")
-    outputs.append((plain, "msvc_plain=999"))
-    for exe, expected in outputs:
-        actual = subprocess.check_output([exe], encoding="utf-8").rstrip("\n")
-        if actual != expected:
-            sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC {exe.name} expected {expected}, got {actual!r}")
-    failed = [check.join() for check in checks]
-    for e in failed:
-        if e is not None:
-            raise e
+    rt_stop = threading.Event()
+    rt_t0 = time.perf_counter()
+
+    def watch_rt():
+        found = wait_for_rt_obj(cas / "obj", rt_stop)
+        if found is None:
+            raise SystemExit(f"FAIL: WIN_NORUN_CSTUB missing pion_rt_msvc_*.o in {cas / 'obj'}")
+        timer("rt_obj_ready", f" ({time.perf_counter() - rt_t0:.2f}s)")
+        return found
+
+    checks = []
+    rt_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="watch_rt_obj")
+    primary_exc = None
+    try:
+        rt_future = rt_pool.submit(watch_rt)
+        checks.append(Background(check_csrc, tmp, root, llvm / "clang.exe", env, label="check_csrc"))
+        checks.append(Background(check_cl_repro, tmp, cl_path, env, label="check_cl_repro"))
+        for cc in (clang_cl_path, cl_path):
+            checks.append(Background(
+                check_driver, tmp, pionc, cc, rt_future, env,
+                label=f"check_driver_{cc.stem.lower()}",
+            ))
+
+        lib = env["LIB"]
+        probe = r"C:\Program Files\LLVM\lib_winlib_miss_probe"
+        cases = [
+            ("cold build", "after_build1", {}),
+            ("warm build", "after_build2", {}),
+            ("custom LIB build", "after_build3_custom_lib", {"LIB": f"{custom};{lib}"}),
+            ("_LINK_ env build", "after_build4_link_env", {"_LINK_": "/NOLOGO"}),
+            ("switched whitelisted LIB build", "after_build5_winlib_miss", {"LIB": f"{lib};{probe}"}),
+        ]
+        traces = {}
+        outputs = []
+        for i, (label, stamp, changes) in enumerate(cases, 1):
+            exe = tmp / f"win_msvc_cstub_{i}.exe"
+            # Five C/C++ sources: --jobs 4 compiles the cold build's cstubs in one wave.
+            t_step = time.perf_counter()
+            try:
+                traces[label] = run_pionc([pionc, "build", "--jobs", "4", "-o", exe, app],
+                                          dict(env, **changes), exe.with_suffix(".trace"), label, cold=i == 1)
+            finally:
+                if i == 1:
+                    rt_stop.set()
+            timer(stamp, f" ({time.perf_counter() - t_step:.2f}s)")
+            outputs.append((exe, "msvc_cstub=936"))
+            if i == 1:
+                if rt_future.result() is None:
+                    sys.exit(f"FAIL: WIN_NORUN_CSTUB missing pion_rt_msvc_*.o in {cas / 'obj'}")
+                t_ab = time.perf_counter()
+                check_abort(tmp, ws, cas, pionc, env)
+                timer("after_abort", f" ({time.perf_counter() - t_ab:.2f}s)")
+            if i == 2:
+                t_wt = time.perf_counter()
+                traces["warm test"] = run_pionc(
+                    [pionc, "test", app], env, tmp / "win_msvc_cstub_test.trace",
+                    "warm test", test_out=tmp / "win_msvc_cstub_test.out")
+                timer("after_test", f" ({time.perf_counter() - t_wt:.2f}s)")
+
+        # Check the CAS while it holds only msvc_host/msvc_app's entries, then let
+        # build 6 share it: its runtime object (key: clang, MSVC environment and
+        # runtime sources, not --release) hits build 1's instead of compiling
+        # pion_rt.c + pion_math.c + pion_budget_stub.c again, while msvc_plain itself still builds cold.
+        check_cas(cas, traces)
+        plain = tmp / "win_msvc_plain_rel.exe"
+        t_b6 = time.perf_counter()
+        run_pionc([pionc, "build", "--release", "-o", plain, ws / "msvc_plain"],
+                  env, plain.with_suffix(".trace"), "release default opt")
+        timer("after_build6_release_default_opt", f" ({time.perf_counter() - t_b6:.2f}s)")
+        outputs.append((plain, "msvc_plain=999"))
+        for exe, expected in outputs:
+            actual = subprocess.check_output([exe], encoding="utf-8").rstrip("\n")
+            if actual != expected:
+                sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC {exe.name} expected {expected}, got {actual!r}")
+    except BaseException as exc:  # noqa: BLE001 - preserve foreground failure over cleanup errors
+        primary_exc = exc
+        raise
+    finally:
+        rt_stop.set()
+        try:
+            rt_pool.shutdown(wait=True)
+        finally:
+            bg_errors = [check.join() for check in checks]
+        if primary_exc is None:
+            for e in bg_errors:
+                if e is not None:
+                    raise e
 
 
 def check_abort(tmp, ws, cas, pionc, env):
@@ -543,16 +595,48 @@ def check_abort(tmp, ws, cas, pionc, env):
     print("[PASS] Windows cstub overlap abort: type error alone, runner job killed, no staging left")
 
 
+def find_rt_obj(cas_obj):
+    try:
+        candidates = sorted(cas_obj.glob("pion_rt_msvc_*.o"))
+    except OSError:
+        return None
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def wait_for_rt_obj(cas_obj, stop, poll_s=0.05):
+    # pionc compiles pion_rt_msvc_*.o to a sibling .tmp.* path and publishes it
+    # atomically via MoveFileExW(src, dst, 0) (same directory, no replace), so
+    # once the exact .o name appears it is complete and immutable.
+    while True:
+        stopping = stop.is_set()
+        found = find_rt_obj(cas_obj)
+        if found is not None:
+            return found
+        if stopping:
+            return None
+        stop.wait(poll_s)
+
+
 class Background:
     """`check(*args, out=, err=)` on a background thread; its output is buffered
     and printed, and its failure returned, by join()."""
 
-    def __init__(self, check, *args):
+    def __init__(self, check, *args, label=None):
         self.check = check
+        self.label = label or check.__name__
         self.out = io.StringIO()
         self.err = io.StringIO()
         self.exit = None
-        self.thread = threading.Thread(target=self.run, args=args, name=check.__name__, daemon=True)
+        self.started = time.perf_counter()
+        self.finished_at = ""
+        self.dur = 0.0
+        self.thread = threading.Thread(target=self.run, args=args, name=self.label, daemon=True)
         self.thread.start()
 
     def run(self, *args):
@@ -561,7 +645,10 @@ class Background:
         except SystemExit as e:
             self.exit = e
         except BaseException as e:  # noqa: BLE001 - re-raised on the main thread
-            self.exit = SystemExit(f"FAIL: {self.check.__name__} raised {e!r}")
+            self.exit = SystemExit(f"FAIL: {self.label} raised {e!r}")
+        finally:
+            self.finished_at = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
+            self.dur = time.perf_counter() - self.started
 
     def join(self):
         self.thread.join()
@@ -569,11 +656,61 @@ class Background:
         print(self.err.getvalue(), end="", file=sys.stderr, flush=True)
         if self.exit is not None:
             print(self.exit, file=sys.stderr, flush=True)
-        timer(f"after_{self.check.__name__}")
+        timer(f"after_{self.label}", f" done={self.finished_at} dur={self.dur:.2f}s")
         return self.exit
 
 
-def check_driver(tmp, pionc, cc, rt_obj, env, out=sys.stdout, err=sys.stderr):
+def check_cl_repro(tmp, cc, env, out=sys.stdout, err=sys.stderr):
+    """Direct cl.exe /Brepro with a fixed /Fo is byte-identical across
+    wall-clock seconds. Independent of pionc, rt_obj and build 1."""
+    t_start = time.perf_counter()
+    repro_dir = tmp / "cl_repro_check"
+    repro_dir.mkdir(parents=True, exist_ok=True)
+    src = repro_dir / "two.c"
+    src.write_bytes(TWO_C_SRC.encode("utf-8"))
+    fo = repro_dir / "x.obj"
+    cmd = [str(cc), "/nologo", "/O2", "/Gy", "/Gw", "/bigobj", "/Brepro", "/c", str(src), f"/Fo{fo}"]
+    lo = int(time.time()) - 60
+
+    def run_cl(tag):
+        t0 = time.perf_counter()
+        r = subprocess.run(cmd, env=env, capture_output=True)
+        dur = time.perf_counter() - t0
+        if r.returncode:
+            print(r.stdout.decode("utf-8", "replace"), file=err)
+            print(r.stderr.decode("utf-8", "replace"), file=err)
+            sys.exit(f"FAIL: WIN_NORUN_CSTUB cl /Brepro {tag} exited with rc={r.returncode}")
+        return dur
+
+    d1 = run_cl("#1")
+    b1 = fo.read_bytes()
+    _, ts1, _ = read_coff_header(fo, "WIN_NORUN_CSTUB cl /Brepro #1")
+    time.sleep(1.1)
+    d2 = run_cl("#2")
+    b2 = fo.read_bytes()
+    _, ts2, _ = read_coff_header(fo, "WIN_NORUN_CSTUB cl /Brepro #2")
+    sha1, sha2 = hashlib.sha256(b1).hexdigest(), hashlib.sha256(b2).hexdigest()
+    t_hi = int(time.time()) + 60
+    if b1 != b2 or sha1 != sha2 or ts1 != ts2:
+        sys.exit(
+            f"FAIL: WIN_NORUN_CSTUB cl: /Brepro same-/Fo differed across 1.1s "
+            f"(ts 0x{ts1:08x} vs 0x{ts2:08x}, sha256 {sha1[:12]} vs {sha2[:12]})"
+        )
+    if ts1 != 0 and lo <= ts1 <= t_hi:
+        sys.exit(
+            f"FAIL: WIN_NORUN_CSTUB cl: /Brepro same-/Fo TimeDateStamp=0x{ts1:08x} inside "
+            f"wall-clock window 0x{lo:08x}..0x{t_hi:08x}"
+        )
+    total = time.perf_counter() - t_start
+    print(f"[MSVC_TIMER] cl_repro run1={d1:.2f}s sleep=1.10s run2={d2:.2f}s total={total:.2f}s", file=out)
+    print(
+        f"[PASS] WIN_NORUN_CSTUB cl: same-/Fo /Brepro byte-identical across 1.1s "
+        f"(TimeDateStamp=0x{ts1:08x}, sha256={sha1[:12]})",
+        file=out,
+    )
+
+
+def check_driver(tmp, pionc, cc, rt_future, env, out=sys.stdout, err=sys.stderr):
     """`pionc test --no-run` with `cc` (`cl.exe` or `clang-cl`): C objects are
     reused, by `pionc test` too, and compiled again when a header changes or one
     that `__has_include` missed appears. `--wrap` works with clang-cl's lld-link;
@@ -596,13 +733,7 @@ c_sources = ["one.c", "two.c", "probe.c"]
     write("pion.toml", manifest)
     write("one.h", "#define ONE 1\n")
     write("one.c", '#include "one.h"\nint one(void) { return ONE; }\nint __wrap_two(void) { return 1020; }\n')
-    write("two.c", """\
-#include <limits.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-int two(void) { return 20; }
-""")
+    write("two.c", TWO_C_SRC)
     write("probe.c", """\
 #if __has_include("made.h")
 #include "made.h"
@@ -619,10 +750,30 @@ fn sum() -> String { "sum=" + unsafe { one() + two() + probe() }.to_string() }
 fn main(w : World) -> Unit { io_println(w, sum()) }
 test "sum" (w : World) { io_println(w, sum()) }
 """)
+    wait_t0 = time.perf_counter()
+    rt_obj = rt_future.result()
+    if rt_obj is None:
+        sys.exit(f"FAIL: WIN_NORUN_CSTUB {name}: missing pion_rt_msvc_*.o")
+    wait_ms = int((time.perf_counter() - wait_t0) * 1000)
+    print(f"[MSVC_TIMER] driver({name}) wait_rt={wait_ms}ms", file=out)
     env = dict(env, CC=str(cc), PION_RT_LIB=str(rt_obj), PION_CACHE_DIR=str(tmp / f"cas_norun_{name}"))
 
+    def summarize_trace(trace):
+        kept = []
+        for raw in trace.splitlines():
+            line = raw.strip()
+            if (line.startswith("[cas] test=") or line.startswith("[cas] cstub overlap")
+                    or line.startswith("[test] load=") or line.startswith("[test] bins ")
+                    or line.startswith("warning:")):
+                kept.append(line[:140])
+                if len(kept) >= 6:
+                    break
+        return kept
+
     def step(case, args, want, total, warned=False):
+        t_p0 = time.perf_counter()
         r = subprocess.run([pionc, "test", *args, pkg], env=env, capture_output=True)
+        p_dur = time.perf_counter() - t_p0
         text = r.stdout.decode("utf-8", "replace")
         trace = r.stderr.decode("utf-8", "replace")
 
@@ -635,19 +786,33 @@ test "sum" (w : World) { io_println(w, sum()) }
         got = tuple(len(re.findall(rf"\[cas\] cstub=.* {k} ", trace)) for k in ("MISS", "HIT"))
         if got != want:
             fail(f"C objects compiled and reused: {got}, want {want}")
+        exe_suffix = ""
         if "--no-run" in args:
             exe = json.loads(text)["binaries"][0]["binary"]
+            t_e0 = time.perf_counter()
             text = subprocess.check_output([exe, "0"], env=env, encoding="utf-8")
+            exe_suffix = f" run={time.perf_counter() - t_e0:.2f}s"
         if f"sum={total}" not in text:
             fail(f"want sum={total}")
         if trace.count("warning: link.exe has no `--wrap`") != warned:
             fail(f"want {int(warned)} warning about --wrap")
+        done = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
+        print(
+            f"[MSVC_TIMER] driver({name}) step '{case}' pionc={p_dur:.2f}s{exe_suffix} done={done}",
+            file=out,
+        )
+        for line in summarize_trace(trace):
+            print(f"[MSVC_TRACE] driver({name}) '{case}': {line}", file=out)
         print(f"[PASS] WIN_NORUN_CSTUB {name}: {case}: {got[0]} compiled, {got[1]} reused", file=out)
 
     t0 = int(time.time())
     cas_dir = tmp / f"cas_norun_{name}"
     norun = ["--no-run", "--json"]
-    step("first --no-run", norun, (3, 0), 121)
+    # Three C sources: --jobs 3 compiles the cold wave in one round instead of 2+1 under PION_JOBS=2.
+    step("first --no-run", ["--jobs", "3", *norun], (3, 0), 121)
+    ccver_dir = cas_dir / "ccver"
+    ccver_n = len(list(ccver_dir.glob("*.txt"))) if ccver_dir.is_dir() else 0
+    print(f"[MSVC_TIMER] driver({name}) ccver_files={ccver_n}", file=out)
     step("second --no-run", norun, (0, 3), 121)
     step("test after --no-run", [], (0, 3), 121)
     write("one.h", "#define ONE 5\n")
@@ -661,8 +826,7 @@ test "sum" (w : World) { io_println(w, sum()) }
         # MSVC cl.exe /Brepro replaces the wall-clock TimeDateStamp with a
         # deterministic content hash (not 0), while still recording /Fo in
         # .debug$S (S_OBJNAME). Verify pionc-built objects avoid the wall-clock
-        # window and direct cl.exe /Brepro with a fixed /Fo is byte-identical
-        # across wall-clock seconds.
+        # window; check_cl_repro verifies direct cl.exe /Brepro byte-identity.
         objs = sorted((cas_dir / "obj").glob("cstub_*.o"))
         if not objs:
             sys.exit(f"FAIL: WIN_NORUN_CSTUB cl: no cstub_*.o in {cas_dir / 'obj'}")
@@ -676,32 +840,8 @@ test "sum" (w : World) { io_println(w, sum()) }
                     f"FAIL: WIN_NORUN_CSTUB cl: COFF TimeDateStamp=0x{ts:08x} inside "
                     f"wall-clock window 0x{lo:08x}..0x{hi:08x} in {op.name}"
                 )
-        repro_dir = tmp / "cl_repro_check"
-        repro_dir.mkdir(parents=True, exist_ok=True)
-        fo = repro_dir / "x.obj"
-        cmd = [str(cc), "/nologo", "/O2", "/Gy", "/Gw", "/bigobj", "/Brepro", "/c", str(pkg / "two.c"), f"/Fo{fo}"]
-        subprocess.run(cmd, env=env, check=True)
-        b1 = fo.read_bytes()
-        _, ts1, _ = read_coff_header(fo, "WIN_NORUN_CSTUB cl /Brepro #1")
-        time.sleep(1.1)
-        subprocess.run(cmd, env=env, check=True)
-        b2 = fo.read_bytes()
-        _, ts2, _ = read_coff_header(fo, "WIN_NORUN_CSTUB cl /Brepro #2")
-        sha1, sha2 = hashlib.sha256(b1).hexdigest(), hashlib.sha256(b2).hexdigest()
-        t_hi = int(time.time()) + 60
-        if b1 != b2 or sha1 != sha2 or ts1 != ts2:
-            sys.exit(
-                f"FAIL: WIN_NORUN_CSTUB cl: /Brepro same-/Fo differed across 1.1s "
-                f"(ts 0x{ts1:08x} vs 0x{ts2:08x}, sha256 {sha1[:12]} vs {sha2[:12]})"
-            )
-        if ts1 != 0 and lo <= ts1 <= t_hi:
-            sys.exit(
-                f"FAIL: WIN_NORUN_CSTUB cl: /Brepro same-/Fo TimeDateStamp=0x{ts1:08x} inside "
-                f"wall-clock window 0x{lo:08x}..0x{t_hi:08x}"
-            )
         print(
-            f"[PASS] WIN_NORUN_CSTUB cl: {len(objs)} pionc COFF .obj non-wall-clock; "
-            f"same-/Fo /Brepro byte-identical across 1.1s (TimeDateStamp=0x{ts1:08x}, sha256={sha1[:12]})",
+            f"[PASS] WIN_NORUN_CSTUB cl: {len(objs)} pionc COFF .obj non-wall-clock",
             file=out,
         )
     else:
@@ -727,7 +867,9 @@ def check_csrc(tmp, root, clang, env, out=sys.stdout, err=sys.stderr):
         print("[MSVC_CSRC]", src.relative_to(root).as_posix(), file=out)
         return subprocess.run(cmd, env=env, stderr=subprocess.PIPE)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    # Two workers overlap build 1's single-threaded runtime compile without
+    # crowding the 4-vCPU runner while other background tasks run.
+    with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = {pool.submit(compile_one, i, src): src for i, src in enumerate(sources, 1)}
         for job in as_completed(jobs):
             result = job.result()
