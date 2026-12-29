@@ -87,41 +87,24 @@ fn handle_mark_at(text : String, at : Int) -> Int {
 /// which that path does not have).
 fn sig_entries_handle_mask(raw : Int, entries : Array[SigEntry]) -> Int {
   let mut mask = raw
-  let mut i = 0
-  while i < entries.length() && mask != 0 {
-    let e = entries[i]
-    if e.kind == "struct" || e.kind == "enum" {
-      mask = drop_handle_name(mask, e.name)
-    }
-    i = i + 1
+  for e in entries {
+    if mask == 0 { break }
+    if e.kind == "struct" || e.kind == "enum" { mask = drop_handle_name(mask, e.name) }
   }
   mask
 }
 
 ///|
 fn drop_handle_name(mask : Int, name : String) -> Int {
-  if name == "Strong" {
-    mask & 2
-  } else if name == "Weak" {
-    mask & 1
-  } else {
-    mask
-  }
+  if name == "Strong" { mask & 2 } else if name == "Weak" { mask & 1 } else { mask }
 }
 
 ///|
 /// Whether this package or anything it imports uses the handles.
 fn tc_graph_uses_handles(tc : TypeChecker) -> Bool {
-  if tc.uses_handles {
-    return true
-  }
-  let mut i = 0
-  while i < tc.all_imported_pkg_names.length() {
-    match tc.all_imported_pkgs.get(tc.all_imported_pkg_names[i]) {
-      Some(ip) => if ip.tc.uses_handles { return true }
-      None => ()
-    }
-    i = i + 1
+  if tc.uses_handles { return true }
+  for name in tc.all_imported_pkg_names {
+    if tc.all_imported_pkgs.get(name) is Some(ip) && ip.tc.uses_handles { return true }
   }
   false
 }
@@ -230,19 +213,12 @@ fn ty_cross_class(
           None => (tc, qname, "")
         }
       }
-      match dtc.structs.get(dname) {
-        Some(si) => d = tys_cross_class(tc, si.field_tys, true, seen, dpkg, None, opaque)
-        None => ()
-      }
-      match dtc.enums.get(dname) {
-        Some(ei) => {
-          let mut vi = 0
-          while vi < ei.variants.length() && d != CROSS_HANDLE {
-            d = int_max(d, tys_cross_class(tc, ei.variants[vi].field_tys, true, seen, dpkg, None, opaque))
-            vi = vi + 1
-          }
+      if dtc.structs.get(dname) is Some(si) { d = tys_cross_class(tc, si.field_tys, true, seen, dpkg, None, opaque) }
+      if dtc.enums.get(dname) is Some(ei) {
+        for v in ei.variants {
+          if d == CROSS_HANDLE { break }
+          d = int_max(d, tys_cross_class(tc, v.field_tys, true, seen, dpkg, None, opaque))
         }
-        None => ()
       }
       // Nothing was passed over as seen before: this is the class of the declaration.
       if first && tc.in_pass3 { tc.decl_cross.set(qname, d) }
@@ -279,14 +255,9 @@ fn tys_cross_class(
   opaque : Bool,
 ) -> Int {
   let mut c = CROSS_PLAIN
-  let mut i = 0
-  while i < tys.length() && c != CROSS_HANDLE {
-    let ci = match tys[i] {
-      TError => CROSS_OPAQUE
-      t => ty_cross_class(tc, t, in_decl, seen, pkg=pkg, params=params, opaque=opaque)
-    }
-    c = int_max(c, ci)
-    i = i + 1
+  for t in tys {
+    if c == CROSS_HANDLE { break }
+    c = int_max(c, if t is TError { CROSS_OPAQUE } else { ty_cross_class(tc, t, in_decl, seen, pkg=pkg, params=params, opaque=opaque) })
   }
   c
 }
@@ -333,13 +304,8 @@ fn boundary_ty_cross_class(tc : TypeChecker, t : Ty, opaque~ : Bool = true) -> I
 
 ///|
 fn cross_param_at_call(tc : TypeChecker, u : EqUse) -> Option[CrossParam] {
-  match tc.cross_params.get(u.callee_key) {
-    Some(ps) => {
-      for p in ps {
-        if p.name == u.tparam { return Some(p) }
-      }
-    }
-    None => ()
+  if tc.cross_params.get(u.callee_key) is Some(ps) {
+    for p in ps { if p.name == u.tparam { return Some(p) } }
   }
   None
 }
@@ -552,19 +518,9 @@ fn check_generic_shared_signature(tc : TypeChecker, fi : FnInfo) -> Unit {
 /// Class of the local `name`: that of the closure literal it is bound to, if any.
 fn binding_cross_class(tc : TypeChecker, b : VarBinding, params : Option[Array[CrossParam]]) -> Int {
   let k = span_idx_lookup_base(tc.span_idx, b.decl_span)
-  if !b.is_mut && k >= 0L {
-    match tc.closure_cross.get(k) {
-      Some((c, ps)) => {
-        match params {
-          Some(out) => {
-            for p in ps { out.push(p) }
-          }
-          None => ()
-        }
-        return c
-      }
-      None => ()
-    }
+  if !b.is_mut && k >= 0L && tc.closure_cross.get(k) is Some((c, ps)) {
+    if params is Some(out) { for p in ps { out.push(p) } }
+    return c
   }
   ty_cross_class(tc, b.ty, false, Map([]), params=params)
 }
@@ -573,22 +529,14 @@ fn binding_cross_class(tc : TypeChecker, b : VarBinding, params : Option[Array[C
 /// Class of a closure literal: the worst of its captures.
 fn closure_cross_class(tc : TypeChecker, env : Env, params : Array[Param], body : Array[Stmt], cross_params : Option[Array[CrossParam]]) -> Int {
   let locals : Map[String, Bool] = Map([])
-  let mut i = 0
-  while i < params.length() {
-    locals.set(params[i].name, true)
-    i = i + 1
-  }
+  for p in params { locals.set(p.name, true) }
   let caps : Array[CaptureInfo] = []
   collect_stmts_captures(body, locals, caps)
   let mut c = CROSS_PLAIN
-  i = 0
-  while i < caps.length() && c != CROSS_HANDLE {
-    match env_lookup(env, caps[i].name) {
-      // A captured `Scope` is refused on its own (`tc_check_scope_captures`).
-      Some(b) => if !ty_holds_scope(b.ty) { c = int_max(c, binding_cross_class(tc, b, cross_params)) }
-      None => ()
-    }
-    i = i + 1
+  for cap in caps {
+    if c == CROSS_HANDLE { break }
+    // A captured `Scope` is refused on its own (`tc_check_scope_captures`).
+    if env_lookup(env, cap.name) is Some(b) && !ty_holds_scope(b.ty) { c = int_max(c, binding_cross_class(tc, b, cross_params)) }
   }
   c
 }
@@ -1338,13 +1286,16 @@ struct RegNode {
   mut filled : Int
   /// A function that a call made may have run while it had this: what else that had may be in there.
   mut loose : Bool
+  /// Code that is not seen here can get at it by now, to put a function in there or to run it: it is
+  /// from outside, or a call was given it.
+  mut reached : Bool
   children : Array[Int]
   parents : Array[Int]
 }
 
 /// `RegNode.filled`: it stands for all that a value of its type may hold,
 let REG_WHOLE : Int = -2
-/// for one container alone,
+/// for one container or `let mut` variable alone,
 let REG_LITERAL : Int = -1
 /// for the objects in a value where what else a call or a closure put there has nodes, and so have
 /// the functions in there (`region_args_at`, `region_feed`),
@@ -1486,7 +1437,7 @@ fn reg_new(st : RegionState, link~ : Bool = false, ext~ : Bool = false, detached
   st.nodes.push(RegNode::{
     borrow_lock_mask: 0, given_lock_mask: 0, in_lock_mask: 0, owner_mask: 0, param_mask: 0L, escaped_below_depth: REG_INF,
     param_depth: REG_INF, has_external_nonsend: ext, link, part: false, detached, clo_locks, fed: 0, clo: -1, ty: None,
-    filled: REG_WHOLE, loose: false, children: [], parents: [],
+    filled: REG_WHOLE, loose: false, reached: ext && !link, children: [], parents: [],
   })
   (st.nodes.length() - 1) * 8
 }
@@ -1510,6 +1461,8 @@ fn reg_settle(st : RegionState, work : Array[Int], edge~ : Bool = false) -> Bool
     // Calling a closure calls none of those it captures, unless it returns one.
     let fed = if n.clo >= 0 && !st.clos[n.clo].ret_holds { 0 } else { n.fed }
     let depth = reg_depth(n)
+    // What a closure captured, only that gets at (`reg_runs`).
+    let reached = n.reached && n.clo < 0
     for c in (if n.detached { [] } else { down }) {
       let cn = st.nodes[c]
       // That a parameter may be guarded says nothing about what a call passes for it.
@@ -1518,12 +1471,13 @@ fn reg_settle(st : RegionState, work : Array[Int], edge~ : Bool = false) -> Bool
       let param_mask = n.param_mask & bits.lnot()
       if depth < cn.escaped_below_depth || (in_lock & cn.in_lock_mask.lnot()) != 0 ||
         (n.owner_mask & cn.owner_mask.lnot()) != 0 || (param_mask & cn.param_mask) != param_mask ||
-        (fed & cn.fed.lnot()) != 0 || (n.loose && !cn.loose) {
+        (fed & cn.fed.lnot()) != 0 || (n.loose && !cn.loose) || (reached && !cn.reached) {
         cn.escaped_below_depth = reg_min(cn.escaped_below_depth, depth)
         cn.in_lock_mask = cn.in_lock_mask | in_lock
         cn.owner_mask = cn.owner_mask | n.owner_mask
         cn.param_mask = cn.param_mask | param_mask
         cn.loose = cn.loose || n.loose
+        cn.reached = cn.reached || reached
         if (fed & cn.fed.lnot()) != 0 {
           cn.fed = cn.fed | fed
           if cn.clo >= 0 { st.refed.push(c) }
@@ -1562,6 +1516,15 @@ fn reg_settle(st : RegionState, work : Array[Int], edge~ : Bool = false) -> Bool
     }
   }
   ok
+}
+
+///|
+/// Code that is not seen here can get at node `id` from now on.
+fn reg_reach(st : RegionState, id : Int) -> Unit {
+  if st.nodes[id].reached { return }
+  st.nodes[id].reached = true
+  st.ver = st.ver + 1
+  let _ = reg_settle(st, [id])
 }
 
 ///|
@@ -1741,13 +1704,15 @@ struct RegFns {
   clos : Array[Int]
   owned : Array[Int]
   open : Array[Int]
+  /// Some may be from a variable or an object made here, where others can have been put.
+  mut placed : Bool
 }
 
 ///|
 /// The functions that `r` may be, or, with `inside`, all that code can call that is given `r`: also
 /// what closures return. What an unknown one captured, only that itself can call.
 fn reg_fns(tc : TypeChecker, st : RegionState, r : Option[Int], inside~ : Bool = false) -> RegFns {
-  let out = RegFns::{ clos: [], owned: [], open: [] }
+  let out = RegFns::{ clos: [], owned: [], open: [], placed: false }
   let work = match r { Some(r) => [r / 8]; None => [] }
   reg_walk(st, work, fn(id, n) {
     if n.clo >= 0 {
@@ -1761,9 +1726,38 @@ fn reg_fns(tc : TypeChecker, st : RegionState, r : Option[Int], inside~ : Bool =
       out.owned.push(id)
       return !n.detached
     }
-    if !n.link && (n.clo == REG_CLO_UNKNOWN || (!none && n.filled == REG_WHOLE)) { out.open.push(id) }
+    if n.clo == -1 && !none && (n.filled == REG_LITERAL || n.filled == REG_MADE) { out.placed = true }
+    if !n.link && (n.clo == REG_CLO_UNKNOWN || (!none && (n.filled == REG_WHOLE || reg_put(tc, st, id)))) { out.open.push(id) }
     n.clo == -1 && !none && !n.detached
   })
+  out
+}
+
+///|
+/// Whether code that is not seen here may have put a function in the object `id`, and none there stands for that.
+fn reg_put(tc : TypeChecker, st : RegionState, id : Int) -> Bool {
+  let n = st.nodes[id]
+  if !n.reached { return false }
+  for c in n.children { if st.nodes[c].clo == REG_CLO_UNKNOWN { return false } }
+  reg_shown(tc, st, id, -1).slots.opaque
+}
+
+///|
+/// The closures that `call` may run. If it has a function from some place (`RegFns.placed`), also those that may
+/// have put one there: all that code which is not seen here can get at, and give any function. None of them holds
+/// part of a guarded value: whether that code could keep it then is asked later (`region_ask_calls`).
+fn reg_runs(st : RegionState, call : RegCall) -> Array[Int] {
+  let out = call.clos.copy()
+  for q, clo in (if call.placed { st.clos } else { [] }) {
+    if clo.node < 0 || !st.nodes[clo.node].reached || (reg_holds(st, clo.node) & st.active_locks) != 0 { continue }
+    reg_reach(st, clo.ret / 8)
+    for p in clo.params {
+      let mut any = !st.nodes[p].link
+      for c in st.nodes[p].children { any = any || st.nodes[c].clo == REG_CLO_UNKNOWN }
+      if !any { let _ = reg_edge(st, p * 8, reg_outside(st)) }
+    }
+    if !out.contains(q) { out.push(q) }
+  }
   out
 }
 
@@ -2184,6 +2178,7 @@ fn region_bind(tc : TypeChecker, env : Env, st : RegionState, name : String, r :
   }
   let held = reg_held(st, r)
   let v = if is_mut { reg_group(st, [held], link=true) } else { reg_strip(held) }
+  if is_mut { st.nodes[v / 8].filled = REG_LITERAL }
   st.var_reg.set(key, v)
   let n = st.nodes[v / 8]
   n.escaped_below_depth = reg_min(n.escaped_below_depth, depth)
