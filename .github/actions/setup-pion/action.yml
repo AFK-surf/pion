@@ -12,7 +12,7 @@ inputs:
     description: "`fetch` (get the prebuilt toolchain for `pion-rev`), `restore` (early in the job, after the toolchain is available) or `save` (late in the job)."
     required: true
   pion-rev:
-    description: "fetch: the pinned AFK-surf/pion commit, a full 40-hex SHA of a main commit (no tags or branches: anything else is a miss without a request)."
+    description: "fetch: the pinned AFK-surf/pion commit, a full 40-hex SHA of a main commit (no tags or branches: anything else is a miss without a request). In `restore` / `save`, keys the cache to this target rev (built-in key with `pion_id=<pion-rev>`) so a default-branch pre-warm job can run `mode: save` + `pion-rev` for an upcoming bump PR; keep `slot`, `prefix`, `locks`, `cc`, `refresh-hours`, `git-cache` and `runs-on` aligned with the PR's `mode: restore`."
     required: false
     default: ""
   toolchain-dir:
@@ -90,6 +90,10 @@ inputs:
     description: "Git dependency cache directory (default: $PION_GIT_CACHE_DIR, else $RUNNER_TEMP/pion-git). Always exported as PION_GIT_CACHE_DIR."
     required: false
     default: ""
+  git-cache:
+    description: "Enable restoring, packing and saving the Git dependency cache. Set to `false` to skip Git cache restore/pack/save completely and isolate the CAS cache key from `git-cache: true` runs (a decoupled PION_GIT_CACHE_DIR is still exported so Git deps never land inside PION_CACHE_DIR)."
+    required: false
+    default: "true"
   win-unzip-shim:
     description: "On Windows, install a fail-closed Python zipfile `unzip` shim when unzip is missing."
     required: false
@@ -116,6 +120,22 @@ inputs:
     default: "false"
   drop-testbin:
     description: "Drop linked test executables in testbin/ before saving; reusable testbin/*.o, testbin/*.reach and testmeta/ entries stay."
+    required: false
+    default: "false"
+  drop-testmeta:
+    description: "Drop testmeta/ before saving (`pionc cache pack-ci --drop-testmeta`). Strict policy: fails closed (skips save with a warning) when `pionc` is missing or does not support the flag."
+    required: false
+    default: "false"
+  drop-testres:
+    description: "Drop testres/ (cached pure-test passes) before saving (`pionc cache pack-ci --drop-testres`). Strict policy: fails closed (skips save with a warning) when `pionc` is missing or does not support the flag."
+    required: false
+    default: "false"
+  drop-reachfp:
+    description: "Drop reachfp/ (cached per-package reachability fingerprints) before saving (`pionc cache pack-ci --drop-reachfp`). Strict policy: fails closed (skips save with a warning) when `pionc` is missing or does not support the flag."
+    required: false
+    default: "false"
+  drop-cstub:
+    description: "Drop compiled native C stub objects and sidecars (`obj/cstub_*.o`, `obj/cstub_*.pionscan`, `obj/cstub_dep_*.deps`) before saving (`pionc cache pack-ci --drop-cstub`). Strict policy: fails closed (skips save with a warning) when `pionc` is missing or does not support the flag."
     required: false
     default: "false"
   drop-bin:
@@ -151,19 +171,21 @@ outputs:
     value: ${{ steps.keys.outputs.cas-key || steps.plan.outputs.cas-key }}
   cas-lock-prefix:
     description: "Restore prefix for the same toolchain and lock files (any UTC bucket)."
-    value: ${{ steps.keys.outputs.cas-lock-prefix }}
+    value: ${{ steps.keys.outputs.cas-lock-prefix || steps.plan.outputs.cas-lock-prefix }}
   cas-restore-prefix:
     description: "Restore prefix for the same toolchain (any lock files)."
-    value: ${{ steps.keys.outputs.cas-restore-prefix }}
+    value: ${{ steps.keys.outputs.cas-restore-prefix || steps.plan.outputs.cas-restore-prefix }}
   git-key:
     value: ${{ steps.keys.outputs.git-key || steps.plan.outputs.git-key }}
+  git-cache:
+    value: ${{ steps.keys.outputs.git-cache || steps.plan.outputs.git-cache }}
   cas-dir:
     value: ${{ steps.keys.outputs.cas-dir || steps.plan.outputs.cas-dir }}
   git-dir:
     value: ${{ steps.keys.outputs.git-dir || steps.plan.outputs.git-dir }}
   key-source:
     description: "`pionc` (pionc cache key) or `builtin`."
-    value: ${{ steps.keys.outputs.key-source }}
+    value: ${{ steps.keys.outputs.key-source || steps.plan.outputs.key-source }}
   cas-hit:
     value: ${{ steps.hits.outputs.cas-hit }}
   git-hit:
@@ -223,6 +245,7 @@ runs:
       env:
         PION_SETUP_IN_PIONC: ${{ inputs.pionc }}
         PION_SETUP_IN_RT_LIB: ${{ inputs.rt-lib }}
+        PION_SETUP_IN_PION_REV: ${{ inputs.pion-rev }}
         PION_SETUP_IN_PION_ID: ${{ inputs.pion-id }}
         PION_SETUP_IN_SLOT: ${{ inputs.slot }}
         PION_SETUP_IN_PREFIX: ${{ inputs.prefix }}
@@ -231,6 +254,7 @@ runs:
         PION_SETUP_IN_CC: ${{ inputs.cc }}
         PION_SETUP_IN_CAS_DIR: ${{ inputs.cas-dir }}
         PION_SETUP_IN_GIT_DIR: ${{ inputs.git-dir }}
+        PION_SETUP_IN_GIT_CACHE: ${{ inputs.git-cache }}
         PION_SETUP_IN_WIN_UNZIP_SHIM: ${{ inputs.win-unzip-shim }}
       run: |
         PY=""
@@ -245,7 +269,7 @@ runs:
 
     - name: Restore Pion git dependency cache
       id: git-cache
-      if: inputs.mode == 'restore'
+      if: inputs.mode == 'restore' && steps.keys.outputs.git-cache == 'true'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ steps.keys.outputs.git-dir }}
@@ -287,12 +311,27 @@ runs:
       shell: bash
       env:
         PION_SETUP_IN_PIONC: ${{ inputs.pionc }}
+        PION_SETUP_IN_RT_LIB: ${{ inputs.rt-lib }}
+        PION_SETUP_IN_PION_REV: ${{ inputs.pion-rev }}
+        PION_SETUP_IN_PION_ID: ${{ inputs.pion-id }}
+        PION_SETUP_IN_SLOT: ${{ inputs.slot }}
+        PION_SETUP_IN_PREFIX: ${{ inputs.prefix }}
+        PION_SETUP_IN_REFRESH_HOURS: ${{ inputs.refresh-hours }}
+        PION_SETUP_IN_LOCKS: ${{ inputs.locks }}
+        PION_SETUP_IN_CC: ${{ inputs.cc }}
+        PION_SETUP_IN_CAS_DIR: ${{ inputs.cas-dir }}
+        PION_SETUP_IN_GIT_DIR: ${{ inputs.git-dir }}
+        PION_SETUP_IN_GIT_CACHE: ${{ inputs.git-cache }}
         PION_SETUP_IN_DEFAULT_BRANCH: ${{ inputs.default-branch }}
         PION_SETUP_IN_SAVE_ON_PR: ${{ inputs.save-on-pr }}
         PION_SETUP_IN_JOB_TIMEOUT_S: ${{ inputs.job-timeout-s }}
         PION_SETUP_IN_SAVE_RESERVE_S: ${{ inputs.save-reserve-s }}
         PION_SETUP_IN_DROP_SSA: ${{ inputs.drop-ssa }}
         PION_SETUP_IN_DROP_TESTBIN: ${{ inputs.drop-testbin }}
+        PION_SETUP_IN_DROP_TESTMETA: ${{ inputs.drop-testmeta }}
+        PION_SETUP_IN_DROP_TESTRES: ${{ inputs.drop-testres }}
+        PION_SETUP_IN_DROP_REACHFP: ${{ inputs.drop-reachfp }}
+        PION_SETUP_IN_DROP_CSTUB: ${{ inputs.drop-cstub }}
         PION_SETUP_IN_DROP_BIN: ${{ inputs.drop-bin }}
         PION_SETUP_IN_MAX_MB: ${{ inputs.max-mb }}
         PION_SETUP_IN_WORKING_SET: ${{ inputs.working-set }}
@@ -320,5 +359,8 @@ runs:
       continue-on-error: true
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
-        path: ${{ steps.plan.outputs.cas-dir }}
+        path: |
+          ${{ steps.plan.outputs.cas-dir }}
+          !${{ steps.plan.outputs.cas-dir }}/git
+          !${{ steps.plan.outputs.cas-dir }}/git/**
         key: ${{ steps.plan.outputs.cas-key }}
