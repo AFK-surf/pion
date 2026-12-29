@@ -377,7 +377,37 @@ uname -a
 "$CC" --version | head -n 1
 bg_task qbe_build "QBE build" env CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe.exe"
 SEED_SSA="$TMP_DIR/pionc-seed.ssa"
-bg_task seed "unpack seed" sh -euc 'gzip -dc "$1" > "$2"' seed "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" "$SEED_SSA"
+SEED_OVERRIDE_FLAG="$TMP_DIR/seed-used-override"
+bg_task seed "unpack seed" sh -euc '
+  repo_gz="$1"
+  out_ssa="$2"
+  override="$3"
+  flag_file="$4"
+  if [ -n "$override" ]; then
+    if [ -f "$override" ] && [ -s "$override" ]; then
+      case "$override" in
+        *.gz)
+          if gzip -dc "$override" > "$out_ssa" 2>/dev/null && [ -s "$out_ssa" ]; then
+            echo "Using PION_STAGE0_SSA override: $override"
+            printf "1\n" > "$flag_file"
+            exit 0
+          fi
+          ;;
+        *)
+          if cp "$override" "$out_ssa" 2>/dev/null && [ -s "$out_ssa" ]; then
+            echo "Using PION_STAGE0_SSA override: $override"
+            printf "1\n" > "$flag_file"
+            exit 0
+          fi
+          ;;
+      esac
+    fi
+    echo "WARN: PION_STAGE0_SSA ($override) missing, empty, or corrupt; falling back to bootstrap/pionc-seed.ssa.gz" >&2
+    rm -f "$out_ssa"
+  fi
+  gzip -dc "$repo_gz" > "$out_ssa"
+  printf "0\n" > "$flag_file"
+' seed "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" "$SEED_SSA" "${PION_STAGE0_SSA:-}" "$SEED_OVERRIDE_FLAG"
 
 echo "=== [2/5] Build Win32 libpionrt.a & Run test_rt.c ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
@@ -390,6 +420,10 @@ need_built "[1/5] build-qbe.sh" "$OUT_DIR/qbe.exe"
 
 seg_mark "[1/5] QBE build"
 bg_task_join seed
+USED_STAGE0_OVERRIDE=0
+if [ -f "$SEED_OVERRIDE_FLAG" ]; then
+  IFS= read -r USED_STAGE0_OVERRIDE < "$SEED_OVERRIDE_FLAG" || USED_STAGE0_OVERRIDE=0
+fi
 
 # Overlap the runtime tests with the seed bootstrap.
 bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
@@ -481,37 +515,84 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   "$TMP_DIR/test_simd_win.exe" || { echo "FAIL: test_simd_win.exe exited $?" >&2; exit 1; }
 ' test_rt "$CC" "$RT_DIR" "$OUT_DIR" "$TMP_DIR"
 
-echo "=== [3/5] Native Windows ${WIN_ARCH} pionc Bootstrap from bootstrap/pionc-seed.ssa.gz ==="
-gate_clock; T_B0=$GATE_MS
-# Direct PE/COFF .obj from QBE for both arm64_win and amd64_win (bypasses external assembler).
-"$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win.o" "$SEED_SSA"
-gate_clock; T_BQ=$GATE_MS
-"$CC" "$TMP_DIR/pionc_win.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
-gate_clock; T_B1=$GATE_MS
-PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')"
-echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
-"$OUT_DIR/pionc_win.exe" --version
-seg_mark "[3/5] Stage 0 from the seed"
-export PION_QBE="$OUT_DIR/qbe.exe"
-export PION_RT_LIB="$OUT_DIR/libpionrt.a"
-export PION_CACHE_DIR="$TMP_DIR/cas_win"
-mkdir -p "$PION_CACHE_DIR"
+if [ "$USED_STAGE0_OVERRIDE" = "1" ]; then
+  echo "=== [3/5] Native Windows ${WIN_ARCH} pionc Bootstrap from PION_STAGE0_SSA (${PION_STAGE0_SSA:-}) ==="
+else
+  echo "=== [3/5] Native Windows ${WIN_ARCH} pionc Bootstrap from bootstrap/pionc-seed.ssa.gz ==="
+fi
+build_win_stage0() {
+  _ssa="$1"
+  rm -f "$TMP_DIR/pionc_win.o" "$OUT_DIR/pionc_win.exe" || return 1
+  # Direct PE/COFF .obj from QBE for both arm64_win and amd64_win (bypasses external assembler).
+  "$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win.o" "$_ssa" && {
+    gate_clock || return 1
+    T_BQ=$GATE_MS
+    "$CC" "$TMP_DIR/pionc_win.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
+  }
+}
+bootstrap_win_s0_s3() {
+  _ssa="$1"
+  _cas_s3="$2"
+  _cas_s0="$3"
+  _s0_mark="[3/5] Stage 0 from the seed"
+  [ "$#" -ge 4 ] && [ -n "$4" ] && _s0_mark="$4"
+  rm -f "$TMP_DIR/pionc_win.o" "$OUT_DIR/pionc_win.exe" \
+    "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/pionc_win_s3.exe" || return 1
+  rm -rf "$_cas_s3" "$_cas_s0" || return 1
+  mkdir -p "$_cas_s3" "$_cas_s0" || return 1
 
-echo "=== [3.5/5] Windows single-file smoke (check) before Stage 3 ==="
-# Only `check` here: the seed's driver links without `-lws2_32`, so its `run`
-# cannot link on Windows; `run` is exercised with the Stage 3 binary below.
-"$OUT_DIR/pionc_win.exe" check --json "$ROOT_DIR/tests/frontend/ok_full.pion"
-echo
+  gate_clock || return 1
+  T_B0=$GATE_MS
+  T_BQ=$GATE_MS
+  build_win_stage0 "$_ssa" || return 1
+  gate_clock || return 1
+  T_B1=$GATE_MS
+  PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')" || return 1
+  echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
+  "$OUT_DIR/pionc_win.exe" --version || return 1
+  seg_mark "$_s0_mark"
 
-echo "=== [4/5] Windows Native Self-Hosting Fixed-Point (Stage 3 == Stage 4) ==="
-gate_clock; T_S3_0=$GATE_MS
-(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_win_s3" "$OUT_DIR/pionc_win.exe" build \
-  --emit-ssa "$TMP_DIR/win_stage3.ssa" \
-  -o "$TMP_DIR/pionc_win_s3.exe" \
-  compiler/src/core \
-  compiler/src/cli)
-gate_clock; T_S3_1=$GATE_MS
-S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')"
+  export PION_QBE="$OUT_DIR/qbe.exe"
+  export PION_RT_LIB="$OUT_DIR/libpionrt.a"
+  export PION_CACHE_DIR="$_cas_s0"
+
+  echo "=== [3.5/5] Windows single-file smoke (check) before Stage 3 ==="
+  # Only `check` here: the seed's driver links without `-lws2_32`, so its `run`
+  # cannot link on Windows; `run` is exercised with the Stage 3 binary below.
+  "$OUT_DIR/pionc_win.exe" check --json "$ROOT_DIR/tests/frontend/ok_full.pion" || return 1
+  echo
+
+  echo "=== [4/5] Windows Native Self-Hosting Fixed-Point (Stage 3 == Stage 4) ==="
+  gate_clock || return 1
+  T_S3_0=$GATE_MS
+  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$_cas_s3" "$OUT_DIR/pionc_win.exe" build \
+    --emit-ssa "$TMP_DIR/win_stage3.ssa" \
+    -o "$TMP_DIR/pionc_win_s3.exe" \
+    compiler/src/core \
+    compiler/src/cli) || return 1
+  [ -s "$TMP_DIR/win_stage3.ssa" ] && [ -s "$TMP_DIR/pionc_win_s3.exe" ] || return 1
+  gate_clock || return 1
+  T_S3_1=$GATE_MS
+  S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')" || return 1
+}
+WIN_CAS_S3="$TMP_DIR/cas_win_s3"
+WIN_CAS_S0="$TMP_DIR/cas_win"
+if ! bootstrap_win_s0_s3 "$SEED_SSA" "$WIN_CAS_S3" "$WIN_CAS_S0"; then
+  if [ "$USED_STAGE0_OVERRIDE" = "1" ]; then
+    echo "WARN: Stage 0/3 bootstrap failed with PION_STAGE0_SSA (${PION_STAGE0_SSA:-}); falling back to bootstrap/pionc-seed.ssa.gz" >&2
+    rm -f "$TMP_DIR/pionc_win.o" "$OUT_DIR/pionc_win.exe" \
+      "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/pionc_win_s3.exe"
+    rm -rf "$WIN_CAS_S3" "$WIN_CAS_S0"
+    WIN_CAS_S3="$TMP_DIR/cas_win_s3_fallback"
+    WIN_CAS_S0="$TMP_DIR/cas_win_fallback"
+    gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$SEED_SSA"
+    [ -s "$SEED_SSA" ]
+    USED_STAGE0_OVERRIDE=0
+    bootstrap_win_s0_s3 "$SEED_SSA" "$WIN_CAS_S3" "$WIN_CAS_S0" "[3/5] Stage 0 from the seed (fallback)"
+  else
+    exit 1
+  fi
+fi
 seg_mark "[4/5] Stage 3"
 echo "Windows ${WIN_ARCH} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
 

@@ -25,6 +25,10 @@ on:
         description: "std packages whose e2e stress loops run (scripts/e2e-stress-env.sh), from ci.yml's changes job"
         type: string
         default: ''
+      seed_cache_prefix:
+        description: "Cross-OS bootstrap seed cache prefix from ci.yml's changes job (empty: compute from HEAD)"
+        type: string
+        default: ''
     outputs:
       toolchain-artifact-id:
         description: "The bootstrap job's staged toolchain artifact ID (main and its queue; empty: none), for ci.yml's toolchain-publish"
@@ -112,6 +116,75 @@ jobs:
             fi
             echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
           fi
+
+      - name: Compute bootstrap seed cache prefix
+        id: seed_prefix
+        env:
+          INPUT_PREFIX: ${{ inputs.seed_cache_prefix }}
+        run: |
+          if [ -n "$INPUT_PREFIX" ]; then
+            echo "prefix=$INPUT_PREFIX" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SEED_BLOB=$(git ls-tree HEAD -- bootstrap/pionc-seed.ssa.gz 2>/dev/null | awk '$2 == "blob" && $4 == "bootstrap/pionc-seed.ssa.gz" { print $3 }') || SEED_BLOB=""
+          case "$SEED_BLOB" in
+            *[!0-9a-f]*|'') echo "prefix=" >> "$GITHUB_OUTPUT" ;;
+            *)
+              if [ "${#SEED_BLOB}" -eq 40 ]; then
+                echo "prefix=pion-seed-v1-${SEED_BLOB}-" >> "$GITHUB_OUTPUT"
+              else
+                echo "prefix=" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+          esac
+
+      - name: Restore bootstrap seed cache
+        id: seedcache
+        if: steps.seed_prefix.outputs.prefix != ''
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .pion-seed-cache
+          key: ${{ steps.seed_prefix.outputs.prefix }}${{ github.sha }}
+          restore-keys: |
+            ${{ steps.seed_prefix.outputs.prefix }}
+          enableCrossOsArchive: true
+
+      - name: Validate restored bootstrap seed cache
+        id: seed_valid
+        env:
+          SEED_OUTCOME: ${{ steps.seedcache.outcome }}
+          SEED_MATCHED_KEY: ${{ steps.seedcache.outputs.cache-matched-key }}
+        run: |
+          set -u
+          valid=0
+          stage_dir="$RUNNER_TEMP/pion-seed-cache"
+          rm -rf "$stage_dir"
+          if [ "$SEED_OUTCOME" = "success" ] &&
+             [ -n "$SEED_MATCHED_KEY" ] &&
+             [ -s .pion-seed-cache/seed.ssa.gz ] &&
+             [ -s .pion-seed-cache/seed.ssa.gz.sha256 ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+              chk_ok=0
+              (cd .pion-seed-cache && sha256sum -c --status seed.ssa.gz.sha256) && chk_ok=1
+            else
+              chk_ok=0
+              (cd .pion-seed-cache && shasum -a 256 -c --status seed.ssa.gz.sha256) && chk_ok=1
+            fi
+            if [ "$chk_ok" -eq 1 ] && gzip -t .pion-seed-cache/seed.ssa.gz; then
+              mkdir -p "$stage_dir"
+              if cp .pion-seed-cache/seed.ssa.gz "$stage_dir/seed.ssa.gz"; then
+                echo "PION_STAGE0_SSA=$stage_dir/seed.ssa.gz" >> "$GITHUB_ENV"
+                echo "Using cached bootstrap seed: $SEED_MATCHED_KEY"
+                valid=1
+              fi
+            else
+              echo "::warning title=Invalid bootstrap seed cache::checksum or gzip test failed; falling back to bootstrap/pionc-seed.ssa.gz"
+            fi
+          fi
+          rm -rf .pion-seed-cache
+          echo "valid=$valid" >> "$GITHUB_OUTPUT"
 
       - name: verify-all (--bootstrap-only)
         env:

@@ -605,73 +605,140 @@ bg_start "$TMP_DIR/contract.log" env PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/qbe_c
 CONTRACT_PID="$BG_PID"
 
 echo "=== [5/6] Native Linux ${LINUX_ARCH_LABEL} pionc ELF Bootstrap & Self-Hosting Proof ==="
-if [ -z "${PION_LINUX_SSA:-}" ]; then
-  if [ -f "$OUT_DIR/stage2.ssa" ]; then
-    PION_LINUX_SSA="$OUT_DIR/stage2.ssa"
-  elif [ -f "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" ]; then
-    PION_LINUX_SSA="$TMP_DIR/pionc-seed.ssa"
-    gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$PION_LINUX_SSA"
+USED_LINUX_SSA_OVERRIDE=0
+LINUX_SSA_PATH=""
+load_linux_repo_seed() {
+  if [ -f "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" ]; then
+    LINUX_SSA_PATH="$TMP_DIR/pionc-seed.ssa"
+    gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$LINUX_SSA_PATH" || return 1
+    [ -s "$LINUX_SSA_PATH" ] || return 1
     echo "Using standalone bootstrap seed: bootstrap/pionc-seed.ssa.gz"
-  else
+    USED_LINUX_SSA_OVERRIDE=0
+    return 0
+  fi
+  echo "FAIL: missing bootstrap/pionc-seed.ssa.gz for PION_LINUX_SSA fallback" >&2
+  return 1
+}
+load_linux_fallback_ssa() {
+  if [ -s "$OUT_DIR/stage2.ssa" ]; then
+    LINUX_SSA_PATH="$OUT_DIR/stage2.ssa"
+    USED_LINUX_SSA_OVERRIDE=0
+  elif ! load_linux_repo_seed; then
     echo "FAIL: neither PION_LINUX_SSA, out/stage2.ssa, nor bootstrap/pionc-seed.ssa.gz exists" >&2
     exit 1
   fi
-fi
-if [ ! -f "$PION_LINUX_SSA" ]; then
-  echo "FAIL: PION_LINUX_SSA not found: $PION_LINUX_SSA" >&2
-  exit 1
-fi
-
-T_B0="$(now_ms)"
-if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
-  "$OUT_DIR/qbe" -t "$LINUX_TARGET" --obj -o "$OUT_DIR/pionc_linux.o" "$PION_LINUX_SSA"
-else
-  "$OUT_DIR/qbe" -t "$LINUX_TARGET" -o "$TMP_DIR/pionc_linux.s" "$PION_LINUX_SSA"
-  "$CC" -c "$TMP_DIR/pionc_linux.s" -o "$OUT_DIR/pionc_linux.o"
-fi
-"$CC" "$OUT_DIR/pionc_linux.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/pionc_linux"
-T_B1="$(now_ms)"
-build_join "$CONTRACT_PID" "$TMP_DIR/contract.log" CONTRACT_PID
-PIONC_O_FILE="$(file "$OUT_DIR/pionc_linux.o")"
-echo "$PIONC_O_FILE"
-printf '%s' "$PIONC_O_FILE" | grep -q "$EXPECTED_OBJ_FILE" || {
-  echo "FAIL: pionc_linux.o did not match expected ELF64 relocatable ($EXPECTED_OBJ_FILE)" >&2
-  exit 1
 }
-PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_linux" | tr -d ' ')"
-echo "Native Linux ${LINUX_ARCH_LABEL} pionc ELF: assemble+link=$((T_B1 - T_B0))ms, size=${PIONC_SIZE} bytes"
-if command -v file >/dev/null 2>&1; then
-  file "$OUT_DIR/pionc_linux"
-fi
-
-PIONC="$OUT_DIR/pionc_linux"
-"$PIONC" --version
-
-export PION_QBE="$OUT_DIR/qbe"
-export PION_RT_LIB="$OUT_DIR/libpionrt.a"
-export PION_CACHE_DIR="$TMP_DIR/cas_linux"
-mkdir -p "$PION_CACHE_DIR"
-unset PION_TARGET || true
-
-# Self-hosting Stage 3 & Stage 4 on Linux -> verify bit-for-bit fixed-point!
-# Note: on x86_64/aarch64, no --emit-asm so pionc takes its direct `qbe --obj` ELF64 path (zero `as`).
-T_S3_0="$(now_ms)"
-if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
-  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" "$PIONC" build \
-    --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
-    -o "$TMP_DIR/pionc_linux_s3" \
-    compiler/src/core \
-    compiler/src/cli)
+if [ -n "${PION_LINUX_SSA:-}" ]; then
+  if [ -f "$PION_LINUX_SSA" ] && [ -s "$PION_LINUX_SSA" ]; then
+    case "$PION_LINUX_SSA" in
+      *.gz)
+        if gzip -dc "$PION_LINUX_SSA" > "$TMP_DIR/linux-override.ssa" 2>/dev/null && [ -s "$TMP_DIR/linux-override.ssa" ]; then
+          LINUX_SSA_PATH="$TMP_DIR/linux-override.ssa"
+          USED_LINUX_SSA_OVERRIDE=1
+          echo "Using PION_LINUX_SSA override: $PION_LINUX_SSA"
+        else
+          rm -f "$TMP_DIR/linux-override.ssa"
+        fi
+        ;;
+      *)
+        LINUX_SSA_PATH="$PION_LINUX_SSA"
+        USED_LINUX_SSA_OVERRIDE=1
+        echo "Using PION_LINUX_SSA override: $PION_LINUX_SSA"
+        ;;
+    esac
+  fi
+  if [ "$USED_LINUX_SSA_OVERRIDE" -eq 0 ]; then
+    echo "WARN: PION_LINUX_SSA ($PION_LINUX_SSA) missing, empty, or corrupt; falling back to default bootstrap seed" >&2
+    load_linux_fallback_ssa
+  fi
 else
-  (cd "$ROOT_DIR" && PATH="$ORIG_PATH" PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" PION_TARGET="$LINUX_TARGET" "$PIONC" build \
-    --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
-    -o "$TMP_DIR/pionc_linux_s3" \
-    compiler/src/core \
-    compiler/src/cli)
+  load_linux_fallback_ssa
 fi
-T_S3_1="$(now_ms)"
-S3_SIZE="$(wc -c < "$TMP_DIR/pionc_linux_s3" | tr -d ' ')"
-echo "Linux ${LINUX_ARCH_LABEL} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
+
+build_linux_stage0() {
+  _ssa="$1"
+  rm -f "$TMP_DIR/pionc_linux.s" "$OUT_DIR/pionc_linux.o" "$OUT_DIR/pionc_linux" || return 1
+  if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
+    "$OUT_DIR/qbe" -t "$LINUX_TARGET" --obj -o "$OUT_DIR/pionc_linux.o" "$_ssa" &&
+      "$CC" "$OUT_DIR/pionc_linux.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/pionc_linux"
+  else
+    "$OUT_DIR/qbe" -t "$LINUX_TARGET" -o "$TMP_DIR/pionc_linux.s" "$_ssa" &&
+      "$CC" -c "$TMP_DIR/pionc_linux.s" -o "$OUT_DIR/pionc_linux.o" &&
+      "$CC" "$OUT_DIR/pionc_linux.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/pionc_linux"
+  fi
+}
+
+bootstrap_linux_s0_s3() {
+  _ssa="$1"
+  _cas_s3="$2"
+  _cas_s0="$3"
+  rm -f "$TMP_DIR/pionc_linux.s" "$OUT_DIR/pionc_linux.o" "$OUT_DIR/pionc_linux" \
+    "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/pionc_linux_s3" || return 1
+  rm -rf "$_cas_s3" "$_cas_s0" || return 1
+  mkdir -p "$_cas_s3" "$_cas_s0" || return 1
+
+  T_B0="$(now_ms)" || return 1
+  build_linux_stage0 "$_ssa" || return 1
+  T_B1="$(now_ms)" || return 1
+  PIONC_O_FILE="$(file "$OUT_DIR/pionc_linux.o")" || return 1
+  echo "$PIONC_O_FILE"
+  printf '%s' "$PIONC_O_FILE" | grep -q "$EXPECTED_OBJ_FILE" || {
+    echo "FAIL: pionc_linux.o did not match expected ELF64 relocatable ($EXPECTED_OBJ_FILE)" >&2
+    return 1
+  }
+  PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_linux" | tr -d ' ')" || return 1
+  echo "Native Linux ${LINUX_ARCH_LABEL} pionc ELF: assemble+link=$((T_B1 - T_B0))ms, size=${PIONC_SIZE} bytes"
+  if command -v file >/dev/null 2>&1; then
+    file "$OUT_DIR/pionc_linux" || return 1
+  fi
+
+  PIONC="$OUT_DIR/pionc_linux"
+  "$PIONC" --version || return 1
+
+  export PION_QBE="$OUT_DIR/qbe"
+  export PION_RT_LIB="$OUT_DIR/libpionrt.a"
+  export PION_CACHE_DIR="$_cas_s0"
+  unset PION_TARGET || true
+
+  # Self-hosting Stage 3 & Stage 4 on Linux -> verify bit-for-bit fixed-point!
+  # Note: on x86_64/aarch64, no --emit-asm so pionc takes its direct `qbe --obj` ELF64 path (zero `as`).
+  T_S3_0="$(now_ms)" || return 1
+  if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
+    (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$_cas_s3" "$PIONC" build \
+      --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
+      -o "$TMP_DIR/pionc_linux_s3" \
+      compiler/src/core \
+      compiler/src/cli) || return 1
+  else
+    (cd "$ROOT_DIR" && PATH="$ORIG_PATH" PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$_cas_s3" PION_TARGET="$LINUX_TARGET" "$PIONC" build \
+      --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
+      -o "$TMP_DIR/pionc_linux_s3" \
+      compiler/src/core \
+      compiler/src/cli) || return 1
+  fi
+  [ -s "$TMP_DIR/linux_stage3.ssa" ] && [ -s "$TMP_DIR/pionc_linux_s3" ] || return 1
+  T_S3_1="$(now_ms)" || return 1
+  S3_SIZE="$(wc -c < "$TMP_DIR/pionc_linux_s3" | tr -d ' ')" || return 1
+  echo "Linux ${LINUX_ARCH_LABEL} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
+}
+
+LINUX_CAS_S3="$TMP_DIR/cas_linux_s3"
+LINUX_CAS_S0="$TMP_DIR/cas_linux"
+if ! bootstrap_linux_s0_s3 "$LINUX_SSA_PATH" "$LINUX_CAS_S3" "$LINUX_CAS_S0"; then
+  if [ "$USED_LINUX_SSA_OVERRIDE" -eq 1 ]; then
+    echo "WARN: Stage 0/3 bootstrap failed with PION_LINUX_SSA (${PION_LINUX_SSA:-}); falling back to bootstrap/pionc-seed.ssa.gz" >&2
+    rm -f "$TMP_DIR/pionc_linux.s" "$OUT_DIR/pionc_linux.o" "$OUT_DIR/pionc_linux" \
+      "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/pionc_linux_s3"
+    rm -rf "$LINUX_CAS_S3" "$LINUX_CAS_S0"
+    LINUX_CAS_S3="$TMP_DIR/cas_linux_s3_fallback"
+    LINUX_CAS_S0="$TMP_DIR/cas_linux_fallback"
+    load_linux_repo_seed || exit 1
+    bootstrap_linux_s0_s3 "$LINUX_SSA_PATH" "$LINUX_CAS_S3" "$LINUX_CAS_S0"
+  else
+    exit 1
+  fi
+fi
+build_join "$CONTRACT_PID" "$TMP_DIR/contract.log" CONTRACT_PID
 
 T_S4_0="$(now_ms)"
 (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_linux_s4" "$TMP_DIR/pionc_linux_s3" build \
@@ -686,7 +753,12 @@ echo "Linux ${LINUX_ARCH_LABEL} native self-host Stage 4: build=$((T_S4_1 - T_S4
 "$TMP_DIR/pionc_linux_s4" --version
 # The objects the two stages really compiled and linked (each in its own fresh CAS).
 stage_obj_sha() {
-  (cd "$TMP_DIR/cas_linux_s$1/obj" && for O in *.o; do sha256sum < "$O"; done | sort)
+  if [ "$1" = "3" ]; then
+    _s_cas="$LINUX_CAS_S3"
+  else
+    _s_cas="$TMP_DIR/cas_linux_s$1"
+  fi
+  (cd "$_s_cas/obj" && for O in *.o; do sha256sum < "$O"; done | sort)
 }
 FP_A=3
 FP_B=4
@@ -738,6 +810,16 @@ if [ "${PION_QBE_CROSS_CHECK:-0}" = 1 ]; then
 fi
 # Keep the fixed-point SSA: CI compares it byte-for-byte with the macOS ARM64 out/stage2.ssa.
 cp "$TMP_DIR/linux_stage${FP_B}.ssa" "$OUT_DIR/linux_stage.ssa"
+if [ -n "${PION_SEED_STATUS_FILE:-}" ]; then
+  _status_tmp="${PION_SEED_STATUS_FILE}.tmp.$$"
+  if (printf 'used_override=%s\nfp_a=%s\nfp_b=%s\n' "$USED_LINUX_SSA_OVERRIDE" "$FP_A" "$FP_B" > "$_status_tmp") &&
+     mv -f "$_status_tmp" "$PION_SEED_STATUS_FILE"; then
+    :
+  else
+    rm -f "$_status_tmp" 2>/dev/null || true
+    echo "WARN: failed to write PION_SEED_STATUS_FILE ($PION_SEED_STATUS_FILE); continuing without seed status" >&2
+  fi
+fi
 # [6/6] must test the compiler built from this tree, not the (possibly older) seed.
 cp "$TMP_DIR/pionc_linux_s4" "$OUT_DIR/pionc_linux"
 PIONC="$OUT_DIR/pionc_linux"
