@@ -1297,283 +1297,6 @@ fi
 printf '%s' "$QOV_ERR_OUT" | grep -q '"code":"E_TYPE_MISMATCH"' || { echo "FAIL [D.3]: not the expected type error: $QOV_ERR_OUT" >&2; exit 1; }
 test "$(find "$CAS_QOV_ERR/obj" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')" = "0"
 
-# Contract D.4: Overlapped QBE slot-reservation & fail-open progress stress regression.
-# Exercises a mixed worker-worthy (>52 KB, >256 KiB SSA) + in-process fallback
-# (<52 KB) DAG across repeated cold-CAS runs to catch the livelock where
-# `maybe_spawn_qbe_workers` reaps the last pkg worker (`pkg_in_flight == 0`),
-# fills all `max_workers` slots with QBE batches, and a fallback package hits `continue`.
-WS_QOV_LL="$TMP_DIR/ws_qov_livelock"
-python3 -S - "$WS_QOV_LL" <<'PY'
-import os, sys
-root = sys.argv[1]
-def write_pkg(name, deps, n_fns, compact=False, pad=0):
-    pdir = os.path.join(root, name)
-    os.makedirs(os.path.join(pdir, "src"), exist_ok=True)
-    with open(os.path.join(pdir, "pion.toml"), "w") as f:
-        f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
-        if deps:
-            f.write("\n[dependencies]\n")
-            for d in deps:
-                f.write(f'{d} = {{ path = "../{d}" }}\n')
-    with open(os.path.join(pdir, "src", f"{name}.pion"), "w") as f:
-        for d in deps:
-            f.write(f'import "{d}" as {d}\n')
-        if pad > 0:
-            f.write("// " + ("p" * pad) + "\n")
-        for i in range(n_fns):
-            if compact:
-                f.write(
-                    f'pub fn f{i}(x:Int)->Int{{let a=(x+{i+3})&1073741823;'
-                    f'let b=((a*3)^{i*7+1})&1073741823;'
-                    f'let c=if (b&1)==0{{a+b}}else{{a-b}};'
-                    f'let d=if (c&2)==0{{(c*5)^a}}else{{(c*7)^b}};'
-                    f'let e=if (d&4)==0{{(d*11)^c}}else{{(d*13)^b}};'
-                    f'(e+{i})&1073741823}}\n'
-                )
-            else:
-                f.write(f'pub fn f{i}(x : Int) -> Int {{\n')
-                f.write(f'  let a = (x + {i + 3}) & 0x3fffffff\n')
-                f.write(f'  let b = ((a * 3) ^ {i * 7 + 1}) & 0x3fffffff\n')
-                f.write(f'  let c = if (b & 1) == 0 {{ a + b }} else {{ a - b }}\n')
-                f.write(f'  let d = if (c & 2) == 0 {{ (c * 5) ^ a }} else {{ (c * 7) ^ b }}\n')
-                f.write(f'  let e = if (d & 4) == 0 {{ (d * 11) ^ c }} else {{ (d * 13) ^ b }}\n')
-                f.write(f'  (e + {i}) & 0x3fffffff\n')
-                f.write('}\n')
-        call_d = f'{deps[0]}::entry(x)' if deps else 'x'
-        if n_fns > 0:
-            f.write(f'pub fn entry(x : Int) -> Int {{ f{n_fns - 1}({call_d}) }}\n')
-        else:
-            f.write(f'pub fn entry(x : Int) -> Int {{ ({call_d} + 1) & 0x3fffffff }}\n')
-
-write_pkg("g0", [], 145, compact=False, pad=12000)
-write_pkg("g1", [], 155, compact=False, pad=10000)
-write_pkg("fb0", ["g0"], 230, compact=True)
-write_pkg("t0", ["g0"], 0)
-write_pkg("m0", ["g1"], 150, compact=False, pad=12000)
-write_pkg("m1", ["g1"], 150, compact=False, pad=12000)
-
-adir = os.path.join(root, "app")
-os.makedirs(os.path.join(adir, "src"), exist_ok=True)
-with open(os.path.join(adir, "pion.toml"), "w") as f:
-    f.write('[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\n')
-    for d in ("fb0", "t0", "m0", "m1"):
-        f.write(f'{d} = {{ path = "../{d}" }}\n')
-with open(os.path.join(adir, "src", "main.pion"), "w") as f:
-    for d in ("fb0", "t0", "m0", "m1"):
-        f.write(f'import "{d}" as {d}\n')
-    f.write('pub fn main(world : World) -> Int {\n')
-    f.write('  let a = fb0::entry(1) + t0::entry(2) + m0::entry(3) + m1::entry(4)\n')
-    f.write('  io_println(world, (a & 0x3fffffff).to_string())\n  0\n}\n')
-PY
-
-CAS_QOV_LL1="$TMP_DIR/cas_qov_ll1"
-mkdir -p "$CAS_QOV_LL1"
-env -u LIBRARY_PATH PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
-QOV_LL_REF="$("$TMP_DIR/qov_ll_j1")"
-
-python3 -S - "$PIONC" "$WS_QOV_LL/app" "$TMP_DIR" "$QOV_LL_REF" <<'PY'
-import json, os, platform, subprocess, sys
-pionc, app_dir, tmp_dir, ref_out = sys.argv[1:5]
-cpus = os.cpu_count() or 1
-sys_name = platform.system()
-mach = platform.machine().lower()
-qbe_target = os.environ.get("PION_TARGET", "")
-if not qbe_target:
-    if sys_name == "Darwin" and mach in ("arm64", "aarch64"):
-        qbe_target = "arm64_apple"
-    elif sys_name == "Linux" and mach in ("x86_64", "amd64"):
-        qbe_target = "amd64_sysv"
-expect_qbe_overlap = (
-    cpus >= 2
-    and qbe_target in ("arm64_apple", "amd64_sysv")
-    and os.environ.get("PION_NO_DIRECT_OBJ") != "1"
-)
-for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
-    for t in range(1, trials + 1):
-        cas_dir = os.path.join(tmp_dir, f"cas_qov_ll_{tag}_{t}")
-        os.makedirs(cas_dir, exist_ok=True)
-        out_bin = os.path.join(tmp_dir, f"qov_ll_{tag}_{t}")
-        metrics = os.path.join(tmp_dir, f"qov_ll_{tag}_{t}.jsonl")
-        env = dict(os.environ)
-        env["PION_CACHE_DIR"] = cas_dir
-        if sys_name == "Darwin" and tag == "j2" and t == 1:
-            env["LIBRARY_PATH"] = "/usr/local/lib"
-        if cpus >= 2:
-            env["PION_STRICT_PARALLEL"] = "1"
-        env["PION_WS_PAR_MIN_PKG_BYTES"] = "52000"
-        env["PION_WS_QBE_OVERLAP_MIN_BYTES"] = "1"
-        env["PION_SCALE_METRICS_OUT"] = metrics
-        try:
-            proc = subprocess.run(
-                [pionc, "build", "--release", "--jobs", str(jobs), "-o", out_bin, app_dir],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-            )
-        except subprocess.TimeoutExpired:
-            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: timed out (DAG/QBE livelock regression)")
-        if proc.returncode != 0:
-            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}")
-        got = subprocess.check_output([out_bin], text=True).strip()
-        if got != ref_out:
-            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: output mismatch {got!r} != {ref_out!r}")
-        with open(metrics, "r", encoding="utf-8") as f:
-            rows = [json.loads(line) for line in f if line.strip()]
-        ws_rows = [r for r in rows if r.get("phase") == "ws_dag"]
-        if not ws_rows:
-            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: missing ws_dag metrics row")
-        m = ws_rows[0]
-        if cpus >= 2:
-            if m.get("serial_fallback_reason") != "none":
-                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: unexpected fallback {m.get('serial_fallback_reason')!r}")
-            if m.get("dag_worker_dispatched", 0) < 1:
-                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_worker_dispatched >= 1, got {m.get('dag_worker_dispatched')}")
-            if m.get("dag_parent_small", 0) < 1:
-                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_parent_small >= 1, got {m.get('dag_parent_small')}")
-        if expect_qbe_overlap and m.get("dag_qbe_overlapped", 0) < 1:
-            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_qbe_overlapped >= 1, got {m.get('dag_qbe_overlapped')}")
-PY
-assert_cas_parity "D.4-qbe-overlap-livelock-j2" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j2_1"
-assert_cas_parity "D.4-qbe-overlap-livelock-j4" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j4_1"
-if [ "$(uname -s)" = "Darwin" ]; then
-  CAS_MAC_N1="$TMP_DIR/cas_mac_nodir_nolib"
-  CAS_MAC_N2="$TMP_DIR/cas_mac_nodir_lib"
-  mkdir -p "$CAS_MAC_N1" "$CAS_MAC_N2"
-  env -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N1" \
-    "$PIONC" build --release --jobs 1 -o "$TMP_DIR/mac_nodir_1" "$WS_QOV_LL/app"
-  env LIBRARY_PATH=/usr/local/lib MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N2" \
-    "$PIONC" build --release --jobs 2 -o "$TMP_DIR/mac_nodir_2" "$WS_QOV_LL/app"
-  assert_cas_parity "D.4-macos-nodir-deploy-target-libpath" "$CAS_MAC_N1" "$CAS_MAC_N2"
-
-  # R2 P1: `--emit-obj` (direct QBE) vs `--emit-asm --emit-obj` (assembler) must use distinct CAS keys
-  # and cross hot-hit into the assembler CAS must still emit the direct QBE object byte-for-byte.
-  MAC_SF="$TMP_DIR/mac_obj_mode.pion"
-  wf > "$MAC_SF" <<'EOF'
-pub fn main() -> Int { 42 }
-EOF
-  CAS_MAC_OBJ_DIR="$TMP_DIR/cas_mac_obj_dir"
-  CAS_MAC_OBJ_ASM="$TMP_DIR/cas_mac_obj_asm"
-  mkdir -p "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM"
-  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_DIR" \
-    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_dir.o" "$MAC_SF"
-  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
-    "$PIONC" build --release --emit-asm "$TMP_DIR/mac_asm.s" --emit-obj "$TMP_DIR/mac_asm.o" "$MAC_SF"
-  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
-    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_cross.o" "$MAC_SF"
-  python3 -S - "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM" "$TMP_DIR/mac_dir.o" "$TMP_DIR/mac_cross.o" <<'PY'
-import glob, hashlib, os, sys
-c_dir, c_asm, o_dir, o_cross = sys.argv[1:5]
-k_dir = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_dir, "obj", "*.o")))
-k_asm = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_asm, "obj", "*.o")))
-if len(k_dir) != 1 or len(k_asm) != 2 or k_dir[0] not in k_asm:
-    raise SystemExit(f"FAIL [D.4-macos-emit-asm-cas-key]: expected 1 direct key and 2 distinct keys in shared CAS, got dir={k_dir} asm={k_asm}")
-h_dir = hashlib.sha256(open(o_dir, "rb").read()).hexdigest()
-h_cross = hashlib.sha256(open(o_cross, "rb").read()).hexdigest()
-if h_dir != h_cross:
-    raise SystemExit(f"FAIL [D.4-macos-emit-asm-cross-hit]: {h_dir} != {h_cross}")
-PY
-
-  # R2 P2: MACOSX_DEPLOYMENT_TARGET < 11.0 clamps uniformly to 11.0 on arm64_apple across QBE and cc1as/cc.
-  CAS_MAC_FLOOR="$TMP_DIR/cas_mac_floor"
-  mkdir -p "$CAS_MAC_FLOOR"
-  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
-    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_qbe.o" "$MAC_SF"
-  env PION_NO_DIRECT_OBJ=1 MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
-    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_as.o" "$MAC_SF"
-  for obj in "$TMP_DIR/mac_floor_qbe.o" "$TMP_DIR/mac_floor_as.o"; do
-    if ! otool -l "$obj" | grep -q "minos 11.0"; then
-      echo "FAIL [D.4-macos-arm64-floor]: expected minos 11.0 in $obj" >&2
-      otool -l "$obj" | grep -A 4 LC_BUILD_VERSION >&2 || true
-      exit 1
-    fi
-  done
-
-  # R3 P1: Patch-level MACOSX_DEPLOYMENT_TARGET (13.5.1 vs 13.5.2) must be preserved
-  # across direct ld, CC cold build, and CC hot build with distinct bin/ CAS keys.
-  CAS_MAC_PATCH_LD="$TMP_DIR/cas_mac_patch_ld"
-  CAS_MAC_PATCH_CC="$TMP_DIR/cas_mac_patch_cc"
-  CAS_MAC_PATCH_CC_COLD="$TMP_DIR/cas_mac_patch_cc_cold"
-  mkdir -p "$CAS_MAC_PATCH_LD" "$CAS_MAC_PATCH_CC" "$CAS_MAC_PATCH_CC_COLD"
-  env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_LD" \
-    "$PIONC" build --release -o "$TMP_DIR/mac_p1351_ld" "$MAC_SF"
-  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
-    "$PIONC" build --release -o "$TMP_DIR/mac_p1351_cc" "$MAC_SF"
-  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
-    "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_hot" "$MAC_SF"
-  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC_COLD" \
-    "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_cold" "$MAC_SF"
-  for pair in "$TMP_DIR/mac_p1351_ld:13.5.1" "$TMP_DIR/mac_p1351_cc:13.5.1" "$TMP_DIR/mac_p1352_cc_hot:13.5.2" "$TMP_DIR/mac_p1352_cc_cold:13.5.2"; do
-    bin="${pair%:*}"
-    want="${pair#*:}"
-    if ! otool -l "$bin" | grep -q "minos $want"; then
-      echo "FAIL [D.4-macos-patch-minos]: expected minos $want in $bin" >&2
-      otool -l "$bin" | grep -A 4 LC_BUILD_VERSION >&2 || true
-      exit 1
-    fi
-  done
-  python3 -S - "$CAS_MAC_PATCH_CC" <<'PY'
-import glob, os, sys
-bins = sorted(os.path.basename(p) for p in glob.glob(os.path.join(sys.argv[1], "bin", "*")))
-if len(bins) != 2:
-    raise SystemExit(f"FAIL [D.4-macos-patch-bin-keys]: expected 2 distinct bin/ keys for 13.5.1 vs 13.5.2, got {bins}")
-PY
-
-  # Default host-derived deployment target (unset MACOSX_DEPLOYMENT_TARGET) must
-  # truncate host patch version to `major.minor`, and `scripts/build-runtime.sh`
-  # must honor `MACOSX_DEPLOYMENT_TARGET` without `ld` version mismatch warnings.
-  HOST_MIN_VER="$(sw_vers -productVersion | awk -F. '{maj=$1+0; min=($2==""?0:$2+0); if (maj < 11) print "11.0"; else printf "%d.%d\n", maj, min}')"
-  CAS_MAC_DEF="$TMP_DIR/cas_mac_default"
-  mkdir -p "$CAS_MAC_DEF"
-  env -u MACOSX_DEPLOYMENT_TARGET -u CC -u LIBRARY_PATH PION_CACHE_DIR="$CAS_MAC_DEF" \
-    "$PIONC" build --release -o "$TMP_DIR/mac_default_bin" "$MAC_SF"
-  if ! otool -l "$TMP_DIR/mac_default_bin" | grep -Eq "minos ${HOST_MIN_VER}($|[[:space:]])"; then
-    echo "FAIL [D.4-macos-default-major-minor]: expected minos ${HOST_MIN_VER} in $TMP_DIR/mac_default_bin" >&2
-    otool -l "$TMP_DIR/mac_default_bin" | grep -A 4 LC_BUILD_VERSION >&2 || true
-    exit 1
-  fi
-  # Use a CC wrapper that clears MACOSX_DEPLOYMENT_TARGET in the child compiler
-  # so this check genuinely catches omitting `-mmacosx-version-min` in build-runtime.sh.
-  CC_NO_ENV="$TMP_DIR/cc_no_deploy_env.sh"
-  wf > "$CC_NO_ENV" <<'EOF'
-#!/bin/sh
-unset MACOSX_DEPLOYMENT_TARGET
-exec /usr/bin/clang "$@"
-EOF
-  chmod +x "$CC_NO_ENV"
-  RT_MAC14="$TMP_DIR/libpionrt_mac14.a"
-  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC14" >/dev/null
-  if ! otool -l "$RT_MAC14" | grep -Eq "minos 14\.0($|[[:space:]])"; then
-    echo "FAIL [D.4-macos-rt-deploy-target]: expected minos 14.0 in $RT_MAC14" >&2
-    otool -l "$RT_MAC14" | grep -A 4 LC_BUILD_VERSION >&2 || true
-    exit 1
-  fi
-  # Padded / multiline MACOSX_DEPLOYMENT_TARGET must produce byte-identical archive
-  # to clean value (proving whole-string normalization and normalized flag probes).
-  # Use real /usr/bin/clang (without clearing MACOSX_DEPLOYMENT_TARGET) so this
-  # catches any unnormalized env leak into compiler flag probes as well.
-  RT_MAC1351_A="$TMP_DIR/libpionrt_mac1351_a.a"
-  RT_MAC1351_B="$TMP_DIR/libpionrt_mac1351_b.a"
-  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_A" >/dev/null
-  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_B" >/dev/null
-  if ! cmp -s "$RT_MAC1351_A" "$RT_MAC1351_B"; then
-    echo "FAIL [D.4-macos-rt-ws-parity]: padded/multiline MACOSX_DEPLOYMENT_TARGET diverged from clean 13.5.1" >&2
-    ls -l "$RT_MAC1351_A" "$RT_MAC1351_B" >&2
-    exit 1
-  fi
-  CAS_MAC14_RT="$TMP_DIR/cas_mac14_rt"
-  mkdir -p "$CAS_MAC14_RT"
-  MAC14_WARN_LOG="$TMP_DIR/mac14_link.log"
-  env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=14.0 PION_RT_LIB="$RT_MAC14" PION_CACHE_DIR="$CAS_MAC14_RT" \
-    "$PIONC" build --release -o "$TMP_DIR/mac14_rt_bin" "$MAC_SF" >"$MAC14_WARN_LOG" 2>&1
-  if grep -q "built for newer" "$MAC14_WARN_LOG"; then
-    echo "FAIL [D.4-macos-rt-no-ld-warn]: unexpected ld macOS version mismatch warning" >&2
-    cat "$MAC14_WARN_LOG" >&2
-    exit 1
-  fi
-fi
-
 }
 
 # D.5 through D.8 build their own workspaces and share no CAS or FIFOs
@@ -2919,7 +2642,288 @@ echo "Contract E (persistent CoW fork pool native+Wasm32 dispatch + byte-identic
 
 # The second half of e2e_pair: about as long as workspace_cases (on Darwin
 # the two halves run side by side; elsewhere one after the other).
+d4_cases() {
+# Contract D.4: Overlapped QBE slot-reservation & fail-open progress stress regression.
+# Exercises a mixed worker-worthy (>52 KB, >256 KiB SSA) + in-process fallback
+# (<52 KB) DAG across repeated cold-CAS runs to catch the livelock where
+# `maybe_spawn_qbe_workers` reaps the last pkg worker (`pkg_in_flight == 0`),
+# fills all `max_workers` slots with QBE batches, and a fallback package hits `continue`.
+WS_QOV_LL="$TMP_DIR/ws_qov_livelock"
+python3 -S - "$WS_QOV_LL" <<'PY'
+import os, sys
+root = sys.argv[1]
+def write_pkg(name, deps, n_fns, compact=False, pad=0):
+    pdir = os.path.join(root, name)
+    os.makedirs(os.path.join(pdir, "src"), exist_ok=True)
+    with open(os.path.join(pdir, "pion.toml"), "w") as f:
+        f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+        if deps:
+            f.write("\n[dependencies]\n")
+            for d in deps:
+                f.write(f'{d} = {{ path = "../{d}" }}\n')
+    with open(os.path.join(pdir, "src", f"{name}.pion"), "w") as f:
+        for d in deps:
+            f.write(f'import "{d}" as {d}\n')
+        if pad > 0:
+            f.write("// " + ("p" * pad) + "\n")
+        for i in range(n_fns):
+            if compact:
+                f.write(
+                    f'pub fn f{i}(x:Int)->Int{{let a=(x+{i+3})&1073741823;'
+                    f'let b=((a*3)^{i*7+1})&1073741823;'
+                    f'let c=if (b&1)==0{{a+b}}else{{a-b}};'
+                    f'let d=if (c&2)==0{{(c*5)^a}}else{{(c*7)^b}};'
+                    f'let e=if (d&4)==0{{(d*11)^c}}else{{(d*13)^b}};'
+                    f'(e+{i})&1073741823}}\n'
+                )
+            else:
+                f.write(f'pub fn f{i}(x : Int) -> Int {{\n')
+                f.write(f'  let a = (x + {i + 3}) & 0x3fffffff\n')
+                f.write(f'  let b = ((a * 3) ^ {i * 7 + 1}) & 0x3fffffff\n')
+                f.write(f'  let c = if (b & 1) == 0 {{ a + b }} else {{ a - b }}\n')
+                f.write(f'  let d = if (c & 2) == 0 {{ (c * 5) ^ a }} else {{ (c * 7) ^ b }}\n')
+                f.write(f'  let e = if (d & 4) == 0 {{ (d * 11) ^ c }} else {{ (d * 13) ^ b }}\n')
+                f.write(f'  (e + {i}) & 0x3fffffff\n')
+                f.write('}\n')
+        call_d = f'{deps[0]}::entry(x)' if deps else 'x'
+        if n_fns > 0:
+            f.write(f'pub fn entry(x : Int) -> Int {{ f{n_fns - 1}({call_d}) }}\n')
+        else:
+            f.write(f'pub fn entry(x : Int) -> Int {{ ({call_d} + 1) & 0x3fffffff }}\n')
+
+write_pkg("g0", [], 145, compact=False, pad=12000)
+write_pkg("g1", [], 155, compact=False, pad=10000)
+write_pkg("fb0", ["g0"], 230, compact=True)
+write_pkg("t0", ["g0"], 0)
+write_pkg("m0", ["g1"], 150, compact=False, pad=12000)
+write_pkg("m1", ["g1"], 150, compact=False, pad=12000)
+
+adir = os.path.join(root, "app")
+os.makedirs(os.path.join(adir, "src"), exist_ok=True)
+with open(os.path.join(adir, "pion.toml"), "w") as f:
+    f.write('[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\n')
+    for d in ("fb0", "t0", "m0", "m1"):
+        f.write(f'{d} = {{ path = "../{d}" }}\n')
+with open(os.path.join(adir, "src", "main.pion"), "w") as f:
+    for d in ("fb0", "t0", "m0", "m1"):
+        f.write(f'import "{d}" as {d}\n')
+    f.write('pub fn main(world : World) -> Int {\n')
+    f.write('  let a = fb0::entry(1) + t0::entry(2) + m0::entry(3) + m1::entry(4)\n')
+    f.write('  io_println(world, (a & 0x3fffffff).to_string())\n  0\n}\n')
+PY
+
+CAS_QOV_LL1="$TMP_DIR/cas_qov_ll1"
+mkdir -p "$CAS_QOV_LL1"
+env -u LIBRARY_PATH PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
+QOV_LL_REF="$("$TMP_DIR/qov_ll_j1")"
+
+python3 -S - "$PIONC" "$WS_QOV_LL/app" "$TMP_DIR" "$QOV_LL_REF" <<'PY'
+import json, os, platform, subprocess, sys
+pionc, app_dir, tmp_dir, ref_out = sys.argv[1:5]
+cpus = os.cpu_count() or 1
+sys_name = platform.system()
+mach = platform.machine().lower()
+qbe_target = os.environ.get("PION_TARGET", "")
+if not qbe_target:
+    if sys_name == "Darwin" and mach in ("arm64", "aarch64"):
+        qbe_target = "arm64_apple"
+    elif sys_name == "Linux" and mach in ("x86_64", "amd64"):
+        qbe_target = "amd64_sysv"
+expect_qbe_overlap = (
+    cpus >= 2
+    and qbe_target in ("arm64_apple", "amd64_sysv")
+    and os.environ.get("PION_NO_DIRECT_OBJ") != "1"
+)
+for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
+    for t in range(1, trials + 1):
+        cas_dir = os.path.join(tmp_dir, f"cas_qov_ll_{tag}_{t}")
+        os.makedirs(cas_dir, exist_ok=True)
+        out_bin = os.path.join(tmp_dir, f"qov_ll_{tag}_{t}")
+        metrics = os.path.join(tmp_dir, f"qov_ll_{tag}_{t}.jsonl")
+        env = dict(os.environ)
+        env["PION_CACHE_DIR"] = cas_dir
+        if sys_name == "Darwin" and tag == "j2" and t == 1:
+            env["LIBRARY_PATH"] = "/usr/local/lib"
+        if cpus >= 2:
+            env["PION_STRICT_PARALLEL"] = "1"
+        env["PION_WS_PAR_MIN_PKG_BYTES"] = "52000"
+        env["PION_WS_QBE_OVERLAP_MIN_BYTES"] = "1"
+        env["PION_SCALE_METRICS_OUT"] = metrics
+        try:
+            proc = subprocess.run(
+                [pionc, "build", "--release", "--jobs", str(jobs), "-o", out_bin, app_dir],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: timed out (DAG/QBE livelock regression)")
+        if proc.returncode != 0:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}")
+        got = subprocess.check_output([out_bin], text=True).strip()
+        if got != ref_out:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: output mismatch {got!r} != {ref_out!r}")
+        with open(metrics, "r", encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+        ws_rows = [r for r in rows if r.get("phase") == "ws_dag"]
+        if not ws_rows:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: missing ws_dag metrics row")
+        m = ws_rows[0]
+        if cpus >= 2:
+            if m.get("serial_fallback_reason") != "none":
+                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: unexpected fallback {m.get('serial_fallback_reason')!r}")
+            if m.get("dag_worker_dispatched", 0) < 1:
+                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_worker_dispatched >= 1, got {m.get('dag_worker_dispatched')}")
+            if m.get("dag_parent_small", 0) < 1:
+                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_parent_small >= 1, got {m.get('dag_parent_small')}")
+        if expect_qbe_overlap and m.get("dag_qbe_overlapped", 0) < 1:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_qbe_overlapped >= 1, got {m.get('dag_qbe_overlapped')}")
+PY
+assert_cas_parity "D.4-qbe-overlap-livelock-j2" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j2_1"
+assert_cas_parity "D.4-qbe-overlap-livelock-j4" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j4_1"
+if [ "$(uname -s)" = "Darwin" ]; then
+  CAS_MAC_N1="$TMP_DIR/cas_mac_nodir_nolib"
+  CAS_MAC_N2="$TMP_DIR/cas_mac_nodir_lib"
+  mkdir -p "$CAS_MAC_N1" "$CAS_MAC_N2"
+  env -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N1" \
+    "$PIONC" build --release --jobs 1 -o "$TMP_DIR/mac_nodir_1" "$WS_QOV_LL/app"
+  env LIBRARY_PATH=/usr/local/lib MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N2" \
+    "$PIONC" build --release --jobs 2 -o "$TMP_DIR/mac_nodir_2" "$WS_QOV_LL/app"
+  assert_cas_parity "D.4-macos-nodir-deploy-target-libpath" "$CAS_MAC_N1" "$CAS_MAC_N2"
+
+  # R2 P1: `--emit-obj` (direct QBE) vs `--emit-asm --emit-obj` (assembler) must use distinct CAS keys
+  # and cross hot-hit into the assembler CAS must still emit the direct QBE object byte-for-byte.
+  MAC_SF="$TMP_DIR/mac_obj_mode.pion"
+  wf > "$MAC_SF" <<'EOF'
+pub fn main() -> Int { 42 }
+EOF
+  CAS_MAC_OBJ_DIR="$TMP_DIR/cas_mac_obj_dir"
+  CAS_MAC_OBJ_ASM="$TMP_DIR/cas_mac_obj_asm"
+  mkdir -p "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_DIR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_dir.o" "$MAC_SF"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
+    "$PIONC" build --release --emit-asm "$TMP_DIR/mac_asm.s" --emit-obj "$TMP_DIR/mac_asm.o" "$MAC_SF"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_cross.o" "$MAC_SF"
+  python3 -S - "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM" "$TMP_DIR/mac_dir.o" "$TMP_DIR/mac_cross.o" <<'PY'
+import glob, hashlib, os, sys
+c_dir, c_asm, o_dir, o_cross = sys.argv[1:5]
+k_dir = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_dir, "obj", "*.o")))
+k_asm = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_asm, "obj", "*.o")))
+if len(k_dir) != 1 or len(k_asm) != 2 or k_dir[0] not in k_asm:
+    raise SystemExit(f"FAIL [D.4-macos-emit-asm-cas-key]: expected 1 direct key and 2 distinct keys in shared CAS, got dir={k_dir} asm={k_asm}")
+h_dir = hashlib.sha256(open(o_dir, "rb").read()).hexdigest()
+h_cross = hashlib.sha256(open(o_cross, "rb").read()).hexdigest()
+if h_dir != h_cross:
+    raise SystemExit(f"FAIL [D.4-macos-emit-asm-cross-hit]: {h_dir} != {h_cross}")
+PY
+
+  # R2 P2: MACOSX_DEPLOYMENT_TARGET < 11.0 clamps uniformly to 11.0 on arm64_apple across QBE and cc1as/cc.
+  CAS_MAC_FLOOR="$TMP_DIR/cas_mac_floor"
+  mkdir -p "$CAS_MAC_FLOOR"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_qbe.o" "$MAC_SF"
+  env PION_NO_DIRECT_OBJ=1 MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_as.o" "$MAC_SF"
+  for obj in "$TMP_DIR/mac_floor_qbe.o" "$TMP_DIR/mac_floor_as.o"; do
+    if ! otool -l "$obj" | grep -q "minos 11.0"; then
+      echo "FAIL [D.4-macos-arm64-floor]: expected minos 11.0 in $obj" >&2
+      otool -l "$obj" | grep -A 4 LC_BUILD_VERSION >&2 || true
+      exit 1
+    fi
+  done
+
+  # R3 P1: Patch-level MACOSX_DEPLOYMENT_TARGET (13.5.1 vs 13.5.2) must be preserved
+  # across direct ld, CC cold build, and CC hot build with distinct bin/ CAS keys.
+  CAS_MAC_PATCH_LD="$TMP_DIR/cas_mac_patch_ld"
+  CAS_MAC_PATCH_CC="$TMP_DIR/cas_mac_patch_cc"
+  CAS_MAC_PATCH_CC_COLD="$TMP_DIR/cas_mac_patch_cc_cold"
+  mkdir -p "$CAS_MAC_PATCH_LD" "$CAS_MAC_PATCH_CC" "$CAS_MAC_PATCH_CC_COLD"
+  env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_LD" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1351_ld" "$MAC_SF"
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1351_cc" "$MAC_SF"
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_hot" "$MAC_SF"
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC_COLD" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_cold" "$MAC_SF"
+  for pair in "$TMP_DIR/mac_p1351_ld:13.5.1" "$TMP_DIR/mac_p1351_cc:13.5.1" "$TMP_DIR/mac_p1352_cc_hot:13.5.2" "$TMP_DIR/mac_p1352_cc_cold:13.5.2"; do
+    bin="${pair%:*}"
+    want="${pair#*:}"
+    if ! otool -l "$bin" | grep -q "minos $want"; then
+      echo "FAIL [D.4-macos-patch-minos]: expected minos $want in $bin" >&2
+      otool -l "$bin" | grep -A 4 LC_BUILD_VERSION >&2 || true
+      exit 1
+    fi
+  done
+  python3 -S - "$CAS_MAC_PATCH_CC" <<'PY'
+import glob, os, sys
+bins = sorted(os.path.basename(p) for p in glob.glob(os.path.join(sys.argv[1], "bin", "*")))
+if len(bins) != 2:
+    raise SystemExit(f"FAIL [D.4-macos-patch-bin-keys]: expected 2 distinct bin/ keys for 13.5.1 vs 13.5.2, got {bins}")
+PY
+
+  # Default host-derived deployment target (unset MACOSX_DEPLOYMENT_TARGET) must
+  # truncate host patch version to `major.minor`, and `scripts/build-runtime.sh`
+  # must honor `MACOSX_DEPLOYMENT_TARGET` without `ld` version mismatch warnings.
+  HOST_MIN_VER="$(sw_vers -productVersion | awk -F. '{maj=$1+0; min=($2==""?0:$2+0); if (maj < 11) print "11.0"; else printf "%d.%d\n", maj, min}')"
+  CAS_MAC_DEF="$TMP_DIR/cas_mac_default"
+  mkdir -p "$CAS_MAC_DEF"
+  env -u MACOSX_DEPLOYMENT_TARGET -u CC -u LIBRARY_PATH PION_CACHE_DIR="$CAS_MAC_DEF" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_default_bin" "$MAC_SF"
+  if ! otool -l "$TMP_DIR/mac_default_bin" | grep -Eq "minos ${HOST_MIN_VER}($|[[:space:]])"; then
+    echo "FAIL [D.4-macos-default-major-minor]: expected minos ${HOST_MIN_VER} in $TMP_DIR/mac_default_bin" >&2
+    otool -l "$TMP_DIR/mac_default_bin" | grep -A 4 LC_BUILD_VERSION >&2 || true
+    exit 1
+  fi
+  # Use a CC wrapper that clears MACOSX_DEPLOYMENT_TARGET in the child compiler
+  # so this check genuinely catches omitting `-mmacosx-version-min` in build-runtime.sh.
+  CC_NO_ENV="$TMP_DIR/cc_no_deploy_env.sh"
+  wf > "$CC_NO_ENV" <<'EOF'
+#!/bin/sh
+unset MACOSX_DEPLOYMENT_TARGET
+exec /usr/bin/clang "$@"
+EOF
+  chmod +x "$CC_NO_ENV"
+  RT_MAC14="$TMP_DIR/libpionrt_mac14.a"
+  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC14" >/dev/null
+  if ! otool -l "$RT_MAC14" | grep -Eq "minos 14\.0($|[[:space:]])"; then
+    echo "FAIL [D.4-macos-rt-deploy-target]: expected minos 14.0 in $RT_MAC14" >&2
+    otool -l "$RT_MAC14" | grep -A 4 LC_BUILD_VERSION >&2 || true
+    exit 1
+  fi
+  # Padded / multiline MACOSX_DEPLOYMENT_TARGET must produce byte-identical archive
+  # to clean value (proving whole-string normalization and normalized flag probes).
+  # Use real /usr/bin/clang (without clearing MACOSX_DEPLOYMENT_TARGET) so this
+  # catches any unnormalized env leak into compiler flag probes as well.
+  RT_MAC1351_A="$TMP_DIR/libpionrt_mac1351_a.a"
+  RT_MAC1351_B="$TMP_DIR/libpionrt_mac1351_b.a"
+  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_A" >/dev/null
+  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_B" >/dev/null
+  if ! cmp -s "$RT_MAC1351_A" "$RT_MAC1351_B"; then
+    echo "FAIL [D.4-macos-rt-ws-parity]: padded/multiline MACOSX_DEPLOYMENT_TARGET diverged from clean 13.5.1" >&2
+    ls -l "$RT_MAC1351_A" "$RT_MAC1351_B" >&2
+    exit 1
+  fi
+  CAS_MAC14_RT="$TMP_DIR/cas_mac14_rt"
+  mkdir -p "$CAS_MAC14_RT"
+  MAC14_WARN_LOG="$TMP_DIR/mac14_link.log"
+  env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=14.0 PION_RT_LIB="$RT_MAC14" PION_CACHE_DIR="$CAS_MAC14_RT" \
+    "$PIONC" build --release -o "$TMP_DIR/mac14_rt_bin" "$MAC_SF" >"$MAC14_WARN_LOG" 2>&1
+  if grep -q "built for newer" "$MAC14_WARN_LOG"; then
+    echo "FAIL [D.4-macos-rt-no-ld-warn]: unexpected ld macOS version mismatch warning" >&2
+    cat "$MAC14_WARN_LOG" >&2
+    exit 1
+  fi
+fi
+
+}
+
 second_half_cases() {
+  d4_cases
   c_sources_and_ssa_cases
   hermetic_cases
   fork_pool_cases

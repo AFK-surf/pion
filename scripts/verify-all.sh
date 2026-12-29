@@ -667,6 +667,32 @@ if [ "$MODE" = "full" ] && [ "$(uname -s)" = "Darwin" ]; then
   export PATH="$_ORIG_PATH"
   if [ -z "$_ORIG_SDKROOT_SET" ]; then unset SDKROOT; else export SDKROOT="$_ORIG_SDKROOT"; fi
 fi
+# Bypass macOS /usr/bin xcrun shims for non-SDK tools only (never cc/clang/ld, never export SDKROOT)
+# so std_prebuilt.pion keeps hitting out/std-c-obj while avoiding ~17ms/call shim latency.
+if [ "$(uname -s)" = "Darwin" ]; then
+  _xc_bin="$RT_LOG_DIR/xcbin"
+  mkdir -p "$_xc_bin"
+  _xc_any=0
+  for _xc_tool in git ar strip ranlib nm otool lipo; do
+    _xc_p="$(xcrun --find "$_xc_tool" 2>/dev/null || true)"
+    if [ -n "$_xc_p" ] && [ -x "$_xc_p" ]; then
+      ln -sf "$_xc_p" "$_xc_bin/$_xc_tool"
+      _xc_any=1
+      if [ "$_xc_tool" = git ]; then
+        _xc_root="$(dirname -- "$(dirname -- "$_xc_p")")"
+        if [ -z "${GIT_TEMPLATE_DIR:-}" ] && [ -d "$_xc_root/share/git-core/templates" ]; then
+          export GIT_TEMPLATE_DIR="$_xc_root/share/git-core/templates"
+        fi
+        if [ -z "${GIT_EXEC_PATH:-}" ] && [ -d "$_xc_root/libexec/git-core" ]; then
+          export GIT_EXEC_PATH="$_xc_root/libexec/git-core"
+        fi
+      fi
+    fi
+  done
+  if [ "$_xc_any" -eq 1 ]; then
+    export PATH="$_xc_bin:$PATH"
+  fi
+fi
 # Independent test groups, E2E suites, dogfood apps and flagship TLS/SQLite tests
 # (each in its own mktemp -d + CAS, ephemeral ports, nothing written to the source
 # tree or out/) run concurrently; see scripts/run-e2e-parallel.sh.

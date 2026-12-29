@@ -1158,9 +1158,7 @@ test "payload_is_7" {
   debug_assert(unsafe { payload_val() } == 7, "expected 7")
 }
 EOF
-printf 'int payload_val(void) { return 7; }\n' > "$TMP/payload7.c"
-cc -c "$TMP/payload7.c" -o "$TMP/payload7.o"
-ar rcs "$LIB_PKG/lib/libpayload.a" "$TMP/payload7.o"
+ar rcs "$LIB_PKG/lib/libpayload.a" "$PAYLOAD_DIR/payload7.o"
 CAS_LIB="$TMP/cas_link_archive"
 PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run -o "$TMP/arch_bin_v1" "$LIB_PKG" > /dev/null
 "$TMP/arch_bin_v1" 0 > /dev/null
@@ -1172,10 +1170,8 @@ if PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run -o "$LIB_PKG/lib/libpayload.
 fi
 cmp -s "$TMP/libpayload.a.orig" "$LIB_PKG/lib/libpayload.a"
 # Rebuild archive returning 8 and verify warm CAS re-links fresh binary that FAILS!
-printf 'int payload_val(void) { return 8; }\n' > "$TMP/payload8.c"
-cc -c "$TMP/payload8.c" -o "$TMP/payload8.o"
 rm -f "$LIB_PKG/lib/libpayload.a"
-ar rcs "$LIB_PKG/lib/libpayload.a" "$TMP/payload8.o"
+ar rcs "$LIB_PKG/lib/libpayload.a" "$PAYLOAD_DIR/payload8.o"
 PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run -o "$TMP/arch_bin_v2" "$LIB_PKG" > /dev/null
 if "$TMP/arch_bin_v2" 0 > /dev/null 2>&1; then
   echo "FAIL: warm CAS test --no-run -o exported stale binary after libpayload.a changed 7 -> 8" >&2
@@ -1272,16 +1268,16 @@ wf > "$OBJ_PKG/obj_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
 test "obj_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
-cp "$TMP/payload7.o" "$OBJ_PKG/lib/bridge.o"
+cp "$PAYLOAD_DIR/payload7.o" "$OBJ_PKG/lib/bridge.o"
 CAS_OBJ="$TMP/cas_plain_obj"
 if PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$OBJ_PKG/lib/bridge.o" "$OBJ_PKG" > /dev/null 2>&1; then
   echo "FAIL: test --no-run -o unexpectedly overwrote declared [link.test] object lib/bridge.o" >&2
   exit 1
 fi
-cmp -s "$TMP/payload7.o" "$OBJ_PKG/lib/bridge.o"
+cmp -s "$PAYLOAD_DIR/payload7.o" "$OBJ_PKG/lib/bridge.o"
 PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$TMP/obj_new_out" "$OBJ_PKG" > /dev/null
 "$TMP/obj_new_out" 0 > /dev/null
-cp "$TMP/payload8.o" "$OBJ_PKG/lib/bridge.o"
+cp "$PAYLOAD_DIR/payload8.o" "$OBJ_PKG/lib/bridge.o"
 PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$TMP/obj_new_out_v2" "$OBJ_PKG" > /dev/null
 if "$TMP/obj_new_out_v2" 0 > /dev/null 2>&1; then
   echo "FAIL: warm CAS test --no-run -o served stale binary after lib/bridge.o changed (7 -> 8)" >&2
@@ -1306,14 +1302,14 @@ EOF
 extern "C" fn payload_val() -> Int
 test "deplibs_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
-  ar rcs "$DEP_PKG/lib/payload.a" "$TMP/payload7.o"
+  ar rcs "$DEP_PKG/lib/payload.a" "$PAYLOAD_DIR/payload7.o"
   printf '#pragma comment(lib, "%s/lib/payload.a")\nint bridge_anchor(void) { return 0; }\n' "$DEP_PKG" > "$TMP/bridge.c"
   if clang -c "$TMP/bridge.c" -o "$DEP_PKG/lib/bridge.o" > /dev/null 2>&1; then
     CAS_DEP="$TMP/cas_deplibs"
     PION_CACHE_DIR="$CAS_DEP" "$PIONC" test --no-run -o "$TMP/dep_bin_v1" "$DEP_PKG" > /dev/null
     "$TMP/dep_bin_v1" 0 > /dev/null
     rm -f "$DEP_PKG/lib/payload.a"
-    ar rcs "$DEP_PKG/lib/payload.a" "$TMP/payload8.o"
+    ar rcs "$DEP_PKG/lib/payload.a" "$PAYLOAD_DIR/payload8.o"
     PION_CACHE_DIR="$CAS_DEP" "$PIONC" test --no-run -o "$TMP/dep_bin_v2" "$DEP_PKG" > /dev/null
     if "$TMP/dep_bin_v2" 0 > /dev/null 2>&1; then
       echo "FAIL: warm CAS exported stale binary after .deplibs payload.a changed 7 -> 8" >&2
@@ -1327,7 +1323,7 @@ fi
 # rebuild when member `.o` changes (`7 -> 8`), and `-o member.o` must be refused untouched.
 # Note: BSD/macOS `ar -T` truncates member names and still emits `!<arch>\n`, so verify
 # the probe actually produced a GNU `!<thin>\n` header.
-if ar crsT "$TMP/probe_thin.a" "$TMP/payload7.o" > /dev/null 2>&1 &&
+if ar crsT "$TMP/probe_thin.a" "$PAYLOAD_DIR/payload7.o" > /dev/null 2>&1 &&
    [ "$(head -c 7 "$TMP/probe_thin.a" 2>/dev/null || true)" = "!<thin>" ]; then
   rm -f "$TMP/probe_thin.a"
   THIN_PKG="$TMP/thin_obj_pkg"
@@ -1345,7 +1341,7 @@ EOF
 extern "C" fn payload_val() -> Int
 test "thin_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
-  cp "$TMP/payload7.o" "$THIN_PKG/lib/member.o"
+  cp "$PAYLOAD_DIR/payload7.o" "$THIN_PKG/lib/member.o"
   ar crsT "$THIN_PKG/lib/libpayload.a" "$THIN_PKG/lib/member.o"
   CAS_THIN="$TMP/cas_thin_obj"
   PION_CACHE_DIR="$CAS_THIN" "$PIONC" test --no-run -o "$TMP/thin_bin_v1" "$THIN_PKG" > /dev/null
@@ -1356,7 +1352,7 @@ EOF
     exit 1
   fi
   cmp -s "$TMP/thin_member.orig" "$THIN_PKG/lib/member.o"
-  cp "$TMP/payload8.o" "$THIN_PKG/lib/member.o"
+  cp "$PAYLOAD_DIR/payload8.o" "$THIN_PKG/lib/member.o"
   PION_CACHE_DIR="$CAS_THIN" "$PIONC" test --no-run -o "$TMP/thin_bin_v2" "$THIN_PKG" > /dev/null
   if "$TMP/thin_bin_v2" 0 > /dev/null 2>&1; then
     echo "FAIL: warm CAS exported stale binary after thin archive member.o changed 7 -> 8" >&2
@@ -1378,7 +1374,7 @@ EOF
 extern "C" fn payload_val() -> Int
 test "lds_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
-  cp "$TMP/payload7.o" "$LDS_PKG/lib/member.o"
+  cp "$PAYLOAD_DIR/payload7.o" "$LDS_PKG/lib/member.o"
   printf 'INPUT(%s/lib/member.o)\n' "$LDS_PKG" > "$LDS_PKG/lib/libpayload.so"
   CAS_LDS="$TMP/cas_lds_obj"
   PION_CACHE_DIR="$CAS_LDS" "$PIONC" test --no-run -o "$TMP/lds_bin_v1" "$LDS_PKG" > /dev/null
@@ -1389,7 +1385,7 @@ EOF
     exit 1
   fi
   cmp -s "$TMP/lds_member.orig" "$LDS_PKG/lib/member.o"
-  cp "$TMP/payload8.o" "$LDS_PKG/lib/member.o"
+  cp "$PAYLOAD_DIR/payload8.o" "$LDS_PKG/lib/member.o"
   PION_CACHE_DIR="$CAS_LDS" "$PIONC" test --no-run -o "$TMP/lds_bin_v2" "$LDS_PKG" > /dev/null
   if "$TMP/lds_bin_v2" 0 > /dev/null 2>&1; then
     echo "FAIL: warm CAS exported stale binary after ld script member.o changed 7 -> 8" >&2
@@ -1693,10 +1689,10 @@ bench "bench_obj_payload" {
   }
 }
 EOF
-cp "$TMP/payload7.o" "$BENCH_OBJ_PKG/payload.o"
+cp "$PAYLOAD_DIR/payload7.o" "$BENCH_OBJ_PKG/payload.o"
 CAS_BENCH_OBJ="$TMP/cas_bench_obj"
 PION_CACHE_DIR="$CAS_BENCH_OBJ" "$PIONC" bench --iters 1 --samples 1 "$BENCH_OBJ_PKG" > /dev/null
-cp "$TMP/payload8.o" "$BENCH_OBJ_PKG/payload.o"
+cp "$PAYLOAD_DIR/payload8.o" "$BENCH_OBJ_PKG/payload.o"
 if PION_CACHE_DIR="$CAS_BENCH_OBJ" "$PIONC" bench --iters 1 --samples 1 "$BENCH_OBJ_PKG" > /dev/null 2>&1; then
   echo "FAIL: warm CAS bench ran stale binary after [link] objects update" >&2
   exit 1
@@ -2075,7 +2071,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   CAS_BARE_LIB="$TMP/cas_bare_lib"
   mkdir -p "$BARE_LIB_DIR" "$CAS_BARE_LIB"
   printf 'extern "C" fn payload_val() -> Int\ntest "bare_lib" { debug_assert(unsafe { payload_val() } == 7, "v7") }\n' > "$BARE_LIB_DIR/suite_test.pion"
-  cp "$TMP/payload7.o" "$BARE_LIB_DIR/member.o"
+  cp "$PAYLOAD_DIR/payload7.o" "$BARE_LIB_DIR/member.o"
   ar rcs "$BARE_LIB_DIR/libfixture.a" "$BARE_LIB_DIR/member.o"
   LIBRARY_PATH="$BARE_LIB_DIR" PION_CACHE_DIR="$CAS_BARE_LIB" "$PIONC" test --no-run --json -lfixture -o "$TMP/bare_lib_out" "$BARE_LIB_DIR/suite_test.pion" > "$TMP/bare_lib_ok.json"
   "$TMP/bare_lib_out" 0
@@ -2670,6 +2666,7 @@ package_cases() {
   no_run
   shared_cache
   testbin_restore
+  link_directives
   c_objects
 }
 
@@ -2677,9 +2674,14 @@ link_cases() {
   TMP="$TMP_DIR"
   late_c_inputs
   link_inputs
-  link_directives
   link_invalidation
 }
 
+PAYLOAD_DIR="$TMP_DIR/payload"
+mkdir -p "$PAYLOAD_DIR"
+printf 'int payload_val(void) { return 7; }\n' > "$PAYLOAD_DIR/payload7.c"
+printf 'int payload_val(void) { return 8; }\n' > "$PAYLOAD_DIR/payload8.c"
+cc -c "$PAYLOAD_DIR/payload7.c" -o "$PAYLOAD_DIR/payload7.o"
+cc -c "$PAYLOAD_DIR/payload8.c" -o "$PAYLOAD_DIR/payload8.o"
 e2e_pair package_cases link_cases
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
