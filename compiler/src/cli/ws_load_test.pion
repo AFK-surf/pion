@@ -2026,3 +2026,127 @@ test "workspace.overrides native whitelist, apply semantics, unused warning and 
   )
   assert_eq(hint_multi, "")
 }
+
+///|
+test "drv_canon_cache scopes hits, clears on invalidation/exit, handles nesting, and never caches Err" (w : World) {
+  let root = cas_batch_test_dir(w)
+  let dir_a = drv_join_path(root, "a")
+  let dir_b = drv_join_path(root, "b")
+  let missing = drv_join_path(root, "missing")
+  let link = drv_join_path(root, "link")
+  assert(fs_mkdir_p(w, dir_a))
+  assert(fs_mkdir_p(w, dir_b))
+  let canon_a = match drv_canon_out_path(w, dir_a) {
+    Ok(v) => v
+    Err(e) => panic("canon dir_a failed: " + e)
+  }
+  let canon_b = match drv_canon_out_path(w, dir_b) {
+    Ok(v) => v
+    Err(e) => panic("canon dir_b failed: " + e)
+  }
+  let (d0, n0) = DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> (Int, Int) { (c.depth, c.map.length()) })
+  assert_eq(d0, 0)
+  assert_eq(n0, 0)
+  // Negative (`Err`) results (e.g. symlink loop -> ELOOP) must never be cached inside an active scope.
+  drv_canon_cache_begin()
+  if fs_symlink(w, missing, missing) {
+    assert(drv_canon_out_path(w, missing) is Err(_))
+    assert(fs_remove(w, missing))
+    assert(fs_mkdir_p(w, missing))
+    assert(drv_canon_out_path(w, missing) is Ok(_))
+  } else {
+    assert(drv_canon_out_path(w, "") is Err(_))
+  }
+  // Symlink hit, explicit clear, nested scope retention, and full clear on outer exit.
+  let has_link = fs_symlink(w, dir_a, link)
+  if has_link {
+    assert_eq(drv_canon_out_path(w, link).unwrap_or(""), canon_a)
+    assert(fs_remove(w, link))
+    assert(fs_symlink(w, dir_b, link))
+    // Still inside the same scope: must return cached `canon_a`.
+    assert_eq(drv_canon_out_path(w, link).unwrap_or(""), canon_a)
+    // Explicit invalidation (e.g. after rename/checkout) drops stale entry.
+    drv_canon_cache_clear()
+    assert_eq(drv_canon_out_path(w, link).unwrap_or(""), canon_b)
+    // Nested scope exit must keep the outer scope's cached entry intact.
+    drv_canon_cache_begin()
+    assert(fs_remove(w, link))
+    assert(fs_symlink(w, dir_a, link))
+    assert_eq(drv_canon_out_path(w, link).unwrap_or(""), canon_b)
+    drv_canon_cache_end()
+    assert_eq(drv_canon_out_path(w, link).unwrap_or(""), canon_b)
+  }
+  drv_canon_cache_end()
+  let (d1, n1) = DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> (Int, Int) { (c.depth, c.map.length()) })
+  assert_eq(d1, 0)
+  assert_eq(n1, 0)
+  if has_link {
+    // Scope ended: next resolution must see the retargeted link (`canon_a`).
+    assert_eq(drv_canon_out_path(w, link).unwrap_or(""), canon_a)
+  }
+  let (d2, n2) = DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> (Int, Int) { (c.depth, c.map.length()) })
+  assert_eq(d2, 0)
+  assert_eq(n2, 0)
+  drv_rm_rf(w, root)
+}
+
+///|
+test "drv_load_workspace and drv_collect_check_diags leave drv_canon_cache inactive and empty" (w : World) {
+  let root = cas_batch_test_dir(w)
+  let ws = drv_join_path(root, "ws")
+  let pkg = drv_join_path(ws, "a")
+  assert(fs_mkdir_p(w, pkg))
+  assert(fs_write(w, drv_join_path(ws, "pion.toml"), "[workspace]\nmembers = [\"a\"]\n") is Ok(_))
+  assert(fs_write(w, drv_join_path(pkg, "pion.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n") is Ok(_))
+  assert(fs_write(w, drv_join_path(pkg, "lib.pion"), "pub fn f() -> Int { 1 }\n") is Ok(_))
+  // Err path of drv_load_workspace.
+  assert(drv_load_workspace(w, drv_join_path(root, "nope")) is Err(_))
+  let (d0, n0) = DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> (Int, Int) { (c.depth, c.map.length()) })
+  assert_eq(d0, 0)
+  assert_eq(n0, 0)
+  // Ok path of drv_collect_check_diags.
+  let warnings : Array[String] = []
+  let unchecked : Array[Int] = []
+  let ok_res = drv_collect_check_diags(w, [ws], [], [], 1, false, true, "", warnings, false, unchecked)
+  assert(ok_res is Ok(_))
+  let (d1, n1) = DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> (Int, Int) { (c.depth, c.map.length()) })
+  assert_eq(d1, 0)
+  assert_eq(n1, 0)
+  // Err path of drv_collect_check_diags.
+  let err_res = drv_collect_check_diags(w, [ws], ["no_such_pkg"], [], 1, false, true, "", warnings, false, unchecked)
+  assert(err_res is Err(_))
+  let (d2, n2) = DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> (Int, Int) { (c.depth, c.map.length()) })
+  assert_eq(d2, 0)
+  assert_eq(n2, 0)
+  drv_rm_rf(w, root)
+}
+
+///|
+test "drv_git_co_has_manifest evicts missing probes from drv_canon_cache" (w : World) {
+  let root = cas_batch_test_dir(w)
+  let co = drv_join_path(root, "co")
+  let outside = drv_join_path(root, "outside")
+  let real_pkg = drv_join_path(co, "real_pkg")
+  let ext_pkg = drv_join_path(outside, "ext_pkg")
+  assert(fs_mkdir_p(w, real_pkg))
+  assert(fs_mkdir_p(w, ext_pkg))
+  assert(fs_write(w, drv_join_path(real_pkg, "pion.toml"), "[package]\nname = \"real\"\nversion = \"0.1.0\"\n") is Ok(_))
+  assert(fs_write(w, drv_join_path(ext_pkg, "pion.toml"), "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n") is Ok(_))
+  let memo : Map[String, String] = Map([])
+  drv_canon_cache_begin()
+  // Probe missing paths first (populates lexical ancestor fallback in drv_canon_cache).
+  assert(drv_git_co_has_manifest(w, memo, co, "link_in") is Ok(false))
+  assert(drv_git_co_has_manifest(w, memo, co, "mid/ext_pkg") is Ok(false))
+  // Without calling fs_rename, add an in-repo symlink and an escaping intermediate symlink.
+  if fs_symlink(w, real_pkg, drv_join_path(co, "link_in")) {
+    assert(drv_git_co_has_manifest(w, memo, co, "link_in") is Ok(true))
+  }
+  if fs_symlink(w, outside, drv_join_path(co, "mid")) {
+    assert(drv_git_co_has_manifest(w, memo, co, "mid/ext_pkg") is Err(_))
+  }
+  drv_canon_cache_end()
+  let (d, n) = DRV_CANON_CACHE.with_lock(fn(c : DrvCanonCache) -> (Int, Int) { (c.depth, c.map.length()) })
+  assert_eq(d, 0)
+  assert_eq(n, 0)
+  drv_rm_rf(w, root)
+}
