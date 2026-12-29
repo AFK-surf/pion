@@ -4,9 +4,10 @@
  * IPv6 and IPv4 interleaved, the next attempt started 250 ms after the
  * previous or as soon as one fails, the first to connect wins; single-threaded
  * over `select` (which reports a refused connect in `exceptfds` on every
- * Windows version). Windows retries a refused connect for about 2 s, so a
- * refused `::1` no longer holds up `127.0.0.1`. Linked only into programs that
- * import `dial` (`[link.windows] c_sources`). */
+ * Windows version). Windows retries a refused connect for about 2 s, except to
+ * a loopback address, where it is told not to (`dial_win_ask_loopback_once`),
+ * so a refused `::1` does not hold up `127.0.0.1`. Linked only into programs
+ * that import `dial` (`[link.windows] c_sources`). */
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
