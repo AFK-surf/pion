@@ -569,6 +569,7 @@ int32_t  pion_simd_count_chars_bytes(void *b, int32_t start, int32_t end);
 int64_t  pion_simd_count_ones_u64(void *words, int32_t start, int32_t end);
 int32_t  pion_simd_find_range_bytes(void *hay, int32_t start, int32_t end, void *needle, int32_t needle_start, int32_t needle_end);
 void     pion_simd_blake3_hash4_chunks(void *key, void *data, int32_t off, uint64_t ctr, uint32_t flags, void *out_cvs);
+void     pion_simd_blake3_hash4_chunks_batch(void *key, void *data, int32_t off, int32_t n_groups, uint64_t ctr, uint32_t flags, void *out_cvs);
 int32_t  pion_simd_teddy_find1_bytes(void *hay, int32_t start, int32_t end, void *masks32);
 int32_t  pion_simd_teddy_find2_bytes(void *hay, int32_t start, int32_t end, void *masks64);
 int32_t  pion_simd_csv_masks_bytes(void *data, int32_t start, int32_t end, int32_t delim, int32_t quote,

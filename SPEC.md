@@ -2539,6 +2539,10 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   Before reading or writing, calls `pion_panic_oob` if `key.length() < 8`, `out_cvs.length() < 32`, `off < 0`, `data.length() < 4096`, or `off > data.length() - 4096`.
   Native uses ARM64 NEON 4-way `uint32x4_t`, x86_64 baseline SSE2 4-way `__m128i` with runtime CPUID/XGETBV dispatch to SSSE3 and AVX2 `noinline` kernels, and a C scalar fallback.
   Wasm32 uses fixed-width `i32x4` with `i8x16.shuffle` for 16- and 8-bit right rotates and `i32x4.shl`/`i32x4.shr_u` for 12- and 7-bit right rotates.
+- `simd_blake3_hash4_chunks_batch(key : FixedArray[UInt], data : Bytes, off : Int, n_groups : Int, ctr : UInt64, flags : UInt, out_cvs : FixedArray[UInt]) -> Unit` (`pion_simd_blake3_hash4_chunks_batch`): computes `n_groups` consecutive 4-chunk groups (4 × 1024 B per group, counters `ctr + 4 * g .. ctr + 4 * g + 3`, writing `32 * n_groups` `UInt` chaining-value words to `out_cvs[0 .. 32 * n_groups)`) in one call with the same `key[0..8)` and `flags`.
+  Accepts `ImmBytes` for `data`, and permits `key` and `out_cvs` to alias (`key[0..8)` is copied before writing).
+  Before reading or writing (including when `n_groups == 0`), calls `pion_panic_oob` if `n_groups < 0`, `key.length() < 8`, `out_cvs.length() < 32 * n_groups`, `off < 0`, `data.length() < 4096 * n_groups`, or `off > data.length() - 4096 * n_groups` (using 64-bit byte and word counts), and returns immediately when `n_groups == 0`.
+  Uses the same per-backend 4-way kernels as `simd_blake3_hash4_chunks`.
 - `simd_teddy_find1_bytes(hay : Bytes, start : Int, end : Int, masks32 : Bytes) -> Int` (`pion_simd_teddy_find1_bytes`): returns the leftmost `i` in `hay[start .. end)` with `(lo[b & 15] & hi[b >> 4]) != 0` (`lo = masks32[0..16)`, `hi = masks32[16..32)`), or `-1`.
   Accepts `ImmBytes` for `hay` and `masks32`.
   Panics via `pion_panic_oob` if `start < 0`, `end < start`, `end > hay.length()`, or `masks32.length() < 32`.

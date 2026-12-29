@@ -166,6 +166,64 @@ fn run_b3(world : World, s : FixedArray[UInt64], h : FixedArray[UInt64], iters :
   }
 }
 
+fn run_b3_batch(world : World, s : FixedArray[UInt64], h : FixedArray[UInt64]) -> Unit {
+  let ctrs = [0UL, 0xFFFFFFFDUL, 0xFFFFFFFFFFFFFFFCUL, 0xFFFFFFFFFFFFFFFEUL, 0x7FFFFFFFFFFFFFFEUL]
+  let flagset = [0U, 16U, 32U, 0x80000000U]
+  // n_groups == 0 with empty data/out_cvs is a valid no-op after bounds checks.
+  let k0 : FixedArray[UInt] = FixedArray::make(8, 0x12345678U)
+  let empty_d = Bytes::new(0)
+  let empty_o : FixedArray[UInt] = FixedArray::make(0, 0U)
+  simd_blake3_hash4_chunks_batch(k0, empty_d, 0, 0, 0UL, 0U, empty_o)
+  simd_blake3_hash4_chunks_batch(k0, empty_d.to_imm(), 0, 0, 0UL, 0U, empty_o)
+  for it in 0..<12 {
+    let ng = [0, 1, 2, 3, 4, 1, 2, 3, 4, 2, 3, 5][it]
+    let off = rn(s, 70)
+    let tail = if (it & 1) == 0 { 0 } else { rn(s, 70) }
+    let d = Bytes::new(off + ng * 4096 + tail)
+    fill(s, d, it % 4)
+    let key : FixedArray[UInt] = FixedArray::make(8 + rn(s, 3), 0U)
+    for i in 0..<key.length() { key[i] = rng(s).to_uint() }
+    let key_orig : Array[UInt] = []
+    for i in 0..<key.length() { key_orig.push(key[i]) }
+    let ol = ng * 32 + rn(s, 9)
+    let out : FixedArray[UInt] = FixedArray::make(ol, 0xCAFEBABEU)
+    let ref_out : FixedArray[UInt] = FixedArray::make(32, 0U)
+    let ctr = ctrs[it % ctrs.length()]
+    let flags = flagset[it % flagset.length()]
+    let d0 = d.to_imm()
+    if (it & 1) == 0 {
+      simd_blake3_hash4_chunks_batch(key, d, off, ng, ctr, flags, out)
+    } else {
+      simd_blake3_hash4_chunks_batch(key, d0, off, ng, ctr, flags, out)
+    }
+    for g in 0..<ng {
+      simd_blake3_hash4_chunks(key, d, off + g * 4096, ctr + (g * 4).to_int64().to_uint64(), flags, ref_out)
+      for w in 0..<32 {
+        let idx = g * 32 + w
+        if out[idx] != ref_out[w] {
+          die(world, "b3_batch it=" + it.to_string() + " g=" + g.to_string() + " w=" + w.to_string())
+        }
+        mix(h, out[idx].to_uint64())
+      }
+    }
+    for i in (ng * 32)..<ol {
+      if out[i] != 0xCAFEBABEU { die(world, "b3_batch sentinel it=" + it.to_string() + " i=" + i.to_string()) }
+    }
+    for i in 0..<key.length() { if key[i] != key_orig[i] { die(world, "b3_batch key changed") } }
+    if ng > 0 {
+      // key == out_cvs aliasing across multiple groups.
+      let alen = ng * 32 + 5
+      let big : FixedArray[UInt] = FixedArray::make(alen, 9U)
+      for i in 0..<8 { big[i] = key[i] }
+      simd_blake3_hash4_chunks_batch(big, d0, off, ng, ctr, flags, big)
+      for i in 0..<alen {
+        let want_w = if i < ng * 32 { out[i] } else { 9U }
+        if big[i] != want_w { die(world, "b3_batch alias it=" + it.to_string() + " i=" + i.to_string()) }
+      }
+    }
+  }
+}
+
 fn run_teddy(world : World, s : FixedArray[UInt64], h : FixedArray[UInt64], iters : Int) -> Unit {
   let mut nh1 = 0
   let mut nh2 = 0
@@ -353,6 +411,50 @@ fn b3_hash(n4 : Int, key : Array[UInt], flags : UInt) -> String {
   sb.to_string()
 }
 
+fn b3_hash_batch(n4 : Int, key : Array[UInt], flags : UInt) -> String {
+  let n = n4 * 4096
+  let d = Bytes::new(n)
+  for i in 0..<n { d[i] = (i % 251).to_byte() }
+  let k : FixedArray[UInt] = FixedArray::make(8, 0U)
+  for i in 0..<8 { k[i] = key[i] }
+  let out : FixedArray[UInt] = FixedArray::make(n4 * 32, 0U)
+  simd_blake3_hash4_chunks_batch(k, d, 0, n4, 0UL, flags, out)
+  let cvs : Array[Array[UInt]] = []
+  for c in 0..<(n4 * 4) {
+    let cv : Array[UInt] = []
+    for i in 0..<8 { cv.push(out[c * 8 + i]) }
+    cvs.push(cv)
+  }
+  let mut level = cvs
+  while level.length() > 1 {
+    let next : Array[Array[UInt]] = []
+    let root = level.length() == 2
+    let mut i = 0
+    while i < level.length() {
+      let m : FixedArray[UInt] = FixedArray::make(16, 0U)
+      for j in 0..<8 { m[j] = level[i][j]; m[8 + j] = level[i + 1][j] }
+      let cv : FixedArray[UInt] = FixedArray::make(8, 0U)
+      for j in 0..<8 { cv[j] = key[j] }
+      compress(cv, m, 0UL, 64U, flags | 4U | (if root { 8U } else { 0U }))
+      let o : Array[UInt] = []
+      for j in 0..<8 { o.push(cv[j]) }
+      next.push(o)
+      i = i + 2
+    }
+    level = next
+  }
+  let sb = StringBuilder()
+  let hex = "0123456789abcdef"
+  for w in level[0] {
+    for b in 0..<4 {
+      let v = ((w >> (8 * b)) & 255U).to_int()
+      sb.write_byte(hex.code_unit_at(v >> 4).to_byte())
+      sb.write_byte(hex.code_unit_at(v & 15).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
 fn main(world : World) -> Unit {
   let s : FixedArray[UInt64] = FixedArray::make(1, 0x9E3779B97F4A7C15UL)
   let h : FixedArray[UInt64] = FixedArray::make(1, 0xCBF29CE484222325UL)
@@ -365,7 +467,10 @@ fn main(world : World) -> Unit {
   for i in 0..<8 { kw.push(word(kb, i * 4)) }
   io_println(world, "b3 keyed 4096 " + b3_hash(1, kw, 16U))
   io_println(world, "b3 keyed 16384 " + b3_hash(4, kw, 16U))
+  if b3_hash_batch(4, iv, 0U) != b3_hash(4, iv, 0U) { die(world, "b3_batch vec 16384") }
+  if b3_hash_batch(4, kw, 16U) != b3_hash(4, kw, 16U) { die(world, "b3_batch keyed 16384") }
   run_b3(world, s, h, 60)
+  run_b3_batch(world, s, h)
   io_println(world, "b3 " + h[0].to_string())
   run_edges(world, h)
   run_teddy(world, s, h, 150)

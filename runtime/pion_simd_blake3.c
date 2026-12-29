@@ -140,31 +140,36 @@ static inline uint32_t pion_b3_rotr32(uint32_t x, unsigned n) {
     } while (0)
 
 static void pion_b3_hash4_scalar(
-    const uint32_t key[8], const uint8_t *p, uint64_t ctr, uint32_t flags, uint32_t out_cvs[32]
+    const uint32_t key[8], const uint8_t *p, int32_t n_groups, uint64_t ctr, uint32_t flags, uint32_t *out_cvs
 ) {
-    for (uint32_t c = 0; c < 4; c++) {
-        uint32_t cv[8];
-        for (int i = 0; i < 8; i++) cv[i] = key[i];
-        uint64_t t = ctr + (uint64_t)c;
-        uint32_t t_lo = (uint32_t)t;
-        uint32_t t_hi = (uint32_t)(t >> 32);
-        const uint8_t *cp = p + (size_t)c * 1024u;
-        for (uint32_t blk = 0; blk < 16; blk++) {
-            uint32_t m[16];
-            const uint8_t *bp = cp + (size_t)blk * 64u;
-            for (int i = 0; i < 16; i++) m[i] = pion_b3_load_le32(bp + (size_t)i * 4u);
-            uint32_t bflags = flags;
-            if (blk == 0) bflags |= PION_B3_CHUNK_START;
-            if (blk == 15) bflags |= PION_B3_CHUNK_END;
-            uint32_t s[16] = {
-                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-                PION_B3_IV[0], PION_B3_IV[1], PION_B3_IV[2], PION_B3_IV[3],
-                t_lo, t_hi, 64u, bflags,
-            };
-            PION_B3_7_ROUNDS(PION_B3_SCALAR_G, s, m);
-            for (int i = 0; i < 8; i++) cv[i] = s[i] ^ s[i + 8];
+    for (int32_t g = 0; g < n_groups; g++) {
+        const uint8_t *gp = p + (size_t)g * 4096u;
+        uint32_t *go = out_cvs + (size_t)g * 32u;
+        uint64_t gctr = ctr + (uint64_t)(uint32_t)g * 4u;
+        for (uint32_t c = 0; c < 4; c++) {
+            uint32_t cv[8];
+            for (int i = 0; i < 8; i++) cv[i] = key[i];
+            uint64_t t = gctr + (uint64_t)c;
+            uint32_t t_lo = (uint32_t)t;
+            uint32_t t_hi = (uint32_t)(t >> 32);
+            const uint8_t *cp = gp + (size_t)c * 1024u;
+            for (uint32_t blk = 0; blk < 16; blk++) {
+                uint32_t m[16];
+                const uint8_t *bp = cp + (size_t)blk * 64u;
+                for (int i = 0; i < 16; i++) m[i] = pion_b3_load_le32(bp + (size_t)i * 4u);
+                uint32_t bflags = flags;
+                if (blk == 0) bflags |= PION_B3_CHUNK_START;
+                if (blk == 15) bflags |= PION_B3_CHUNK_END;
+                uint32_t s[16] = {
+                    cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                    PION_B3_IV[0], PION_B3_IV[1], PION_B3_IV[2], PION_B3_IV[3],
+                    t_lo, t_hi, 64u, bflags,
+                };
+                PION_B3_7_ROUNDS(PION_B3_SCALAR_G, s, m);
+                for (int i = 0; i < 8; i++) cv[i] = s[i] ^ s[i + 8];
+            }
+            for (int i = 0; i < 8; i++) go[c * 8u + (uint32_t)i] = cv[i];
         }
-        for (int i = 0; i < 8; i++) out_cvs[c * 8u + (uint32_t)i] = cv[i];
     }
 }
 
@@ -207,63 +212,69 @@ static inline void pion_b3_neon_transpose4(
 }
 
 static void pion_b3_hash4_neon(
-    const uint32_t key[8], const uint8_t *p, uint64_t ctr, uint32_t flags, uint32_t out_cvs[32]
+    const uint32_t key[8], const uint8_t *p, int32_t n_groups, uint64_t ctr, uint32_t flags, uint32_t *out_cvs
 ) {
-    uint32x4_t cv[8];
-    for (int i = 0; i < 8; i++) cv[i] = vdupq_n_u32(key[i]);
-    uint32_t tlo_a[4], thi_a[4];
-    for (int c = 0; c < 4; c++) {
-        uint64_t t = ctr + (uint64_t)c;
-        tlo_a[c] = (uint32_t)t;
-        thi_a[c] = (uint32_t)(t >> 32);
-    }
-    uint32x4_t t_lo = vld1q_u32(tlo_a);
-    uint32x4_t t_hi = vld1q_u32(thi_a);
     uint32x4_t blen = vdupq_n_u32(64u);
     uint32x4_t iv0 = vdupq_n_u32(PION_B3_IV[0]);
     uint32x4_t iv1 = vdupq_n_u32(PION_B3_IV[1]);
     uint32x4_t iv2 = vdupq_n_u32(PION_B3_IV[2]);
     uint32x4_t iv3 = vdupq_n_u32(PION_B3_IV[3]);
 
-    for (uint32_t blk = 0; blk < 16; blk++) {
-        const uint8_t *b0 = p + (size_t)blk * 64u;
-        const uint8_t *b1 = b0 + 1024u;
-        const uint8_t *b2 = b0 + 2048u;
-        const uint8_t *b3 = b0 + 3072u;
-        uint32x4_t m[16];
-        for (int g = 0; g < 16; g += 4) {
-            uint32_t tmp[4];
-            memcpy(tmp, b0 + (size_t)g * 4u, 16);
-            uint32x4_t r0 = vld1q_u32(tmp);
-            memcpy(tmp, b1 + (size_t)g * 4u, 16);
-            uint32x4_t r1 = vld1q_u32(tmp);
-            memcpy(tmp, b2 + (size_t)g * 4u, 16);
-            uint32x4_t r2 = vld1q_u32(tmp);
-            memcpy(tmp, b3 + (size_t)g * 4u, 16);
-            uint32x4_t r3 = vld1q_u32(tmp);
-            pion_b3_neon_transpose4(r0, r1, r2, r3, &m[g], &m[g + 1], &m[g + 2], &m[g + 3]);
+    for (int32_t gr = 0; gr < n_groups; gr++) {
+        const uint8_t *gp = p + (size_t)gr * 4096u;
+        uint32_t *go = out_cvs + (size_t)gr * 32u;
+        uint64_t gctr = ctr + (uint64_t)(uint32_t)gr * 4u;
+        uint32x4_t cv[8];
+        for (int i = 0; i < 8; i++) cv[i] = vdupq_n_u32(key[i]);
+        uint32_t tlo_a[4], thi_a[4];
+        for (int c = 0; c < 4; c++) {
+            uint64_t t = gctr + (uint64_t)c;
+            tlo_a[c] = (uint32_t)t;
+            thi_a[c] = (uint32_t)(t >> 32);
         }
-        uint32_t bf = flags;
-        if (blk == 0) bf |= PION_B3_CHUNK_START;
-        if (blk == 15) bf |= PION_B3_CHUNK_END;
-        uint32x4_t s[16] = {
-            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-            iv0, iv1, iv2, iv3, t_lo, t_hi, blen, vdupq_n_u32(bf),
-        };
-        PION_B3_7_ROUNDS(PION_B3_NEON_G, s, m);
-        for (int i = 0; i < 8; i++) cv[i] = veorq_u32(s[i], s[i + 8]);
+        uint32x4_t t_lo = vld1q_u32(tlo_a);
+        uint32x4_t t_hi = vld1q_u32(thi_a);
+
+        for (uint32_t blk = 0; blk < 16; blk++) {
+            const uint8_t *b0 = gp + (size_t)blk * 64u;
+            const uint8_t *b1 = b0 + 1024u;
+            const uint8_t *b2 = b0 + 2048u;
+            const uint8_t *b3 = b0 + 3072u;
+            uint32x4_t m[16];
+            for (int g = 0; g < 16; g += 4) {
+                uint32_t tmp[4];
+                memcpy(tmp, b0 + (size_t)g * 4u, 16);
+                uint32x4_t r0 = vld1q_u32(tmp);
+                memcpy(tmp, b1 + (size_t)g * 4u, 16);
+                uint32x4_t r1 = vld1q_u32(tmp);
+                memcpy(tmp, b2 + (size_t)g * 4u, 16);
+                uint32x4_t r2 = vld1q_u32(tmp);
+                memcpy(tmp, b3 + (size_t)g * 4u, 16);
+                uint32x4_t r3 = vld1q_u32(tmp);
+                pion_b3_neon_transpose4(r0, r1, r2, r3, &m[g], &m[g + 1], &m[g + 2], &m[g + 3]);
+            }
+            uint32_t bf = flags;
+            if (blk == 0) bf |= PION_B3_CHUNK_START;
+            if (blk == 15) bf |= PION_B3_CHUNK_END;
+            uint32x4_t s[16] = {
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                iv0, iv1, iv2, iv3, t_lo, t_hi, blen, vdupq_n_u32(bf),
+            };
+            PION_B3_7_ROUNDS(PION_B3_NEON_G, s, m);
+            for (int i = 0; i < 8; i++) cv[i] = veorq_u32(s[i], s[i + 8]);
+        }
+        uint32x4_t o0, o1, o2, o3;
+        pion_b3_neon_transpose4(cv[0], cv[1], cv[2], cv[3], &o0, &o1, &o2, &o3);
+        vst1q_u32(go + 0, o0);
+        vst1q_u32(go + 8, o1);
+        vst1q_u32(go + 16, o2);
+        vst1q_u32(go + 24, o3);
+        pion_b3_neon_transpose4(cv[4], cv[5], cv[6], cv[7], &o0, &o1, &o2, &o3);
+        vst1q_u32(go + 4, o0);
+        vst1q_u32(go + 12, o1);
+        vst1q_u32(go + 20, o2);
+        vst1q_u32(go + 28, o3);
     }
-    uint32x4_t o0, o1, o2, o3;
-    pion_b3_neon_transpose4(cv[0], cv[1], cv[2], cv[3], &o0, &o1, &o2, &o3);
-    vst1q_u32(out_cvs + 0, o0);
-    vst1q_u32(out_cvs + 8, o1);
-    vst1q_u32(out_cvs + 16, o2);
-    vst1q_u32(out_cvs + 24, o3);
-    pion_b3_neon_transpose4(cv[4], cv[5], cv[6], cv[7], &o0, &o1, &o2, &o3);
-    vst1q_u32(out_cvs + 4, o0);
-    vst1q_u32(out_cvs + 12, o1);
-    vst1q_u32(out_cvs + 20, o2);
-    vst1q_u32(out_cvs + 28, o3);
 }
 #endif
 
@@ -299,54 +310,60 @@ static inline void pion_b3_sse_transpose4(
 }
 
 static void pion_b3_hash4_sse2(
-    const uint32_t key[8], const uint8_t *p, uint64_t ctr, uint32_t flags, uint32_t out_cvs[32]
+    const uint32_t key[8], const uint8_t *p, int32_t n_groups, uint64_t ctr, uint32_t flags, uint32_t *out_cvs
 ) {
-    __m128i cv[8];
-    for (int i = 0; i < 8; i++) cv[i] = _mm_set1_epi32((int)key[i]);
-    uint64_t t0 = ctr, t1 = ctr + 1u, t2 = ctr + 2u, t3 = ctr + 3u;
-    __m128i t_lo = _mm_set_epi32((int)(uint32_t)t3, (int)(uint32_t)t2, (int)(uint32_t)t1, (int)(uint32_t)t0);
-    __m128i t_hi = _mm_set_epi32((int)(uint32_t)(t3 >> 32), (int)(uint32_t)(t2 >> 32),
-                                 (int)(uint32_t)(t1 >> 32), (int)(uint32_t)(t0 >> 32));
     __m128i blen = _mm_set1_epi32(64);
     __m128i iv0 = _mm_set1_epi32((int)PION_B3_IV[0]);
     __m128i iv1 = _mm_set1_epi32((int)PION_B3_IV[1]);
     __m128i iv2 = _mm_set1_epi32((int)PION_B3_IV[2]);
     __m128i iv3 = _mm_set1_epi32((int)PION_B3_IV[3]);
 
-    for (uint32_t blk = 0; blk < 16; blk++) {
-        const uint8_t *b0 = p + (size_t)blk * 64u;
-        const uint8_t *b1 = b0 + 1024u;
-        const uint8_t *b2 = b0 + 2048u;
-        const uint8_t *b3 = b0 + 3072u;
-        __m128i m[16];
-        for (int g = 0; g < 16; g += 4) {
-            __m128i r0 = _mm_loadu_si128((const __m128i *)(b0 + (size_t)g * 4u));
-            __m128i r1 = _mm_loadu_si128((const __m128i *)(b1 + (size_t)g * 4u));
-            __m128i r2 = _mm_loadu_si128((const __m128i *)(b2 + (size_t)g * 4u));
-            __m128i r3 = _mm_loadu_si128((const __m128i *)(b3 + (size_t)g * 4u));
-            pion_b3_sse_transpose4(r0, r1, r2, r3, &m[g], &m[g + 1], &m[g + 2], &m[g + 3]);
+    for (int32_t gr = 0; gr < n_groups; gr++) {
+        const uint8_t *gp = p + (size_t)gr * 4096u;
+        uint32_t *go = out_cvs + (size_t)gr * 32u;
+        uint64_t gctr = ctr + (uint64_t)(uint32_t)gr * 4u;
+        __m128i cv[8];
+        for (int i = 0; i < 8; i++) cv[i] = _mm_set1_epi32((int)key[i]);
+        uint64_t t0 = gctr, t1 = gctr + 1u, t2 = gctr + 2u, t3 = gctr + 3u;
+        __m128i t_lo = _mm_set_epi32((int)(uint32_t)t3, (int)(uint32_t)t2, (int)(uint32_t)t1, (int)(uint32_t)t0);
+        __m128i t_hi = _mm_set_epi32((int)(uint32_t)(t3 >> 32), (int)(uint32_t)(t2 >> 32),
+                                     (int)(uint32_t)(t1 >> 32), (int)(uint32_t)(t0 >> 32));
+
+        for (uint32_t blk = 0; blk < 16; blk++) {
+            const uint8_t *b0 = gp + (size_t)blk * 64u;
+            const uint8_t *b1 = b0 + 1024u;
+            const uint8_t *b2 = b0 + 2048u;
+            const uint8_t *b3 = b0 + 3072u;
+            __m128i m[16];
+            for (int g = 0; g < 16; g += 4) {
+                __m128i r0 = _mm_loadu_si128((const __m128i *)(b0 + (size_t)g * 4u));
+                __m128i r1 = _mm_loadu_si128((const __m128i *)(b1 + (size_t)g * 4u));
+                __m128i r2 = _mm_loadu_si128((const __m128i *)(b2 + (size_t)g * 4u));
+                __m128i r3 = _mm_loadu_si128((const __m128i *)(b3 + (size_t)g * 4u));
+                pion_b3_sse_transpose4(r0, r1, r2, r3, &m[g], &m[g + 1], &m[g + 2], &m[g + 3]);
+            }
+            uint32_t bf = flags;
+            if (blk == 0) bf |= PION_B3_CHUNK_START;
+            if (blk == 15) bf |= PION_B3_CHUNK_END;
+            __m128i s[16] = {
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                iv0, iv1, iv2, iv3, t_lo, t_hi, blen, _mm_set1_epi32((int)bf),
+            };
+            PION_B3_7_ROUNDS(PION_B3_SSE2_G, s, m);
+            for (int i = 0; i < 8; i++) cv[i] = _mm_xor_si128(s[i], s[i + 8]);
         }
-        uint32_t bf = flags;
-        if (blk == 0) bf |= PION_B3_CHUNK_START;
-        if (blk == 15) bf |= PION_B3_CHUNK_END;
-        __m128i s[16] = {
-            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-            iv0, iv1, iv2, iv3, t_lo, t_hi, blen, _mm_set1_epi32((int)bf),
-        };
-        PION_B3_7_ROUNDS(PION_B3_SSE2_G, s, m);
-        for (int i = 0; i < 8; i++) cv[i] = _mm_xor_si128(s[i], s[i + 8]);
+        __m128i o0, o1, o2, o3;
+        pion_b3_sse_transpose4(cv[0], cv[1], cv[2], cv[3], &o0, &o1, &o2, &o3);
+        _mm_storeu_si128((__m128i *)(go + 0), o0);
+        _mm_storeu_si128((__m128i *)(go + 8), o1);
+        _mm_storeu_si128((__m128i *)(go + 16), o2);
+        _mm_storeu_si128((__m128i *)(go + 24), o3);
+        pion_b3_sse_transpose4(cv[4], cv[5], cv[6], cv[7], &o0, &o1, &o2, &o3);
+        _mm_storeu_si128((__m128i *)(go + 4), o0);
+        _mm_storeu_si128((__m128i *)(go + 12), o1);
+        _mm_storeu_si128((__m128i *)(go + 20), o2);
+        _mm_storeu_si128((__m128i *)(go + 28), o3);
     }
-    __m128i o0, o1, o2, o3;
-    pion_b3_sse_transpose4(cv[0], cv[1], cv[2], cv[3], &o0, &o1, &o2, &o3);
-    _mm_storeu_si128((__m128i *)(out_cvs + 0), o0);
-    _mm_storeu_si128((__m128i *)(out_cvs + 8), o1);
-    _mm_storeu_si128((__m128i *)(out_cvs + 16), o2);
-    _mm_storeu_si128((__m128i *)(out_cvs + 24), o3);
-    pion_b3_sse_transpose4(cv[4], cv[5], cv[6], cv[7], &o0, &o1, &o2, &o3);
-    _mm_storeu_si128((__m128i *)(out_cvs + 4), o0);
-    _mm_storeu_si128((__m128i *)(out_cvs + 12), o1);
-    _mm_storeu_si128((__m128i *)(out_cvs + 20), o2);
-    _mm_storeu_si128((__m128i *)(out_cvs + 28), o3);
 }
 #endif
 
@@ -378,73 +395,111 @@ static void pion_b3_hash4_sse2(
 #define PION_B3_SHUF_BODY()                                                                     \
     const __m128i r16 = _mm_set_epi8(13,12,15,14, 9,8,11,10, 5,4,7,6, 1,0,3,2);                 \
     const __m128i r8  = _mm_set_epi8(12,15,14,13, 8,11,10,9, 4,7,6,5, 0,3,2,1);                 \
-    __m128i cv[8];                                                                              \
-    for (int i = 0; i < 8; i++) cv[i] = _mm_set1_epi32((int)key[i]);                            \
-    uint64_t t0 = ctr, t1 = ctr + 1u, t2 = ctr + 2u, t3 = ctr + 3u;                             \
-    __m128i t_lo = _mm_set_epi32((int)(uint32_t)t3, (int)(uint32_t)t2,                          \
-                                 (int)(uint32_t)t1, (int)(uint32_t)t0);                         \
-    __m128i t_hi = _mm_set_epi32((int)(uint32_t)(t3 >> 32), (int)(uint32_t)(t2 >> 32),          \
-                                 (int)(uint32_t)(t1 >> 32), (int)(uint32_t)(t0 >> 32));         \
     __m128i blen = _mm_set1_epi32(64);                                                          \
     __m128i iv0 = _mm_set1_epi32((int)PION_B3_IV[0]);                                           \
     __m128i iv1 = _mm_set1_epi32((int)PION_B3_IV[1]);                                           \
     __m128i iv2 = _mm_set1_epi32((int)PION_B3_IV[2]);                                           \
     __m128i iv3 = _mm_set1_epi32((int)PION_B3_IV[3]);                                           \
-    for (uint32_t blk = 0; blk < 16; blk++) {                                                   \
-        const uint8_t *b0 = p + (size_t)blk * 64u;                                              \
-        const uint8_t *b1 = b0 + 1024u;                                                         \
-        const uint8_t *b2 = b0 + 2048u;                                                         \
-        const uint8_t *b3 = b0 + 3072u;                                                         \
-        __m128i m[16];                                                                          \
-        for (int g = 0; g < 16; g += 4) {                                                       \
-            __m128i rr0 = _mm_loadu_si128((const __m128i *)(b0 + (size_t)g * 4u));              \
-            __m128i rr1 = _mm_loadu_si128((const __m128i *)(b1 + (size_t)g * 4u));              \
-            __m128i rr2 = _mm_loadu_si128((const __m128i *)(b2 + (size_t)g * 4u));              \
-            __m128i rr3 = _mm_loadu_si128((const __m128i *)(b3 + (size_t)g * 4u));              \
-            pion_b3_sse_transpose4(rr0, rr1, rr2, rr3, &m[g], &m[g + 1], &m[g + 2], &m[g + 3]); \
+    for (int32_t gr = 0; gr < n_groups; gr++) {                                                 \
+        const uint8_t *gp = p + (size_t)gr * 4096u;                                             \
+        uint32_t *go = out_cvs + (size_t)gr * 32u;                                              \
+        uint64_t gctr = ctr + (uint64_t)(uint32_t)gr * 4u;                                      \
+        __m128i cv[8];                                                                          \
+        for (int i = 0; i < 8; i++) cv[i] = _mm_set1_epi32((int)key[i]);                        \
+        uint64_t t0 = gctr, t1 = gctr + 1u, t2 = gctr + 2u, t3 = gctr + 3u;                     \
+        __m128i t_lo = _mm_set_epi32((int)(uint32_t)t3, (int)(uint32_t)t2,                      \
+                                     (int)(uint32_t)t1, (int)(uint32_t)t0);                     \
+        __m128i t_hi = _mm_set_epi32((int)(uint32_t)(t3 >> 32), (int)(uint32_t)(t2 >> 32),      \
+                                     (int)(uint32_t)(t1 >> 32), (int)(uint32_t)(t0 >> 32));     \
+        for (uint32_t blk = 0; blk < 16; blk++) {                                               \
+            const uint8_t *b0 = gp + (size_t)blk * 64u;                                         \
+            const uint8_t *b1 = b0 + 1024u;                                                     \
+            const uint8_t *b2 = b0 + 2048u;                                                     \
+            const uint8_t *b3 = b0 + 3072u;                                                     \
+            __m128i m[16];                                                                      \
+            for (int g = 0; g < 16; g += 4) {                                                   \
+                __m128i rr0 = _mm_loadu_si128((const __m128i *)(b0 + (size_t)g * 4u));          \
+                __m128i rr1 = _mm_loadu_si128((const __m128i *)(b1 + (size_t)g * 4u));          \
+                __m128i rr2 = _mm_loadu_si128((const __m128i *)(b2 + (size_t)g * 4u));          \
+                __m128i rr3 = _mm_loadu_si128((const __m128i *)(b3 + (size_t)g * 4u));          \
+                pion_b3_sse_transpose4(rr0, rr1, rr2, rr3, &m[g], &m[g + 1], &m[g + 2], &m[g + 3]); \
+            }                                                                                   \
+            uint32_t bf = flags;                                                                \
+            if (blk == 0) bf |= PION_B3_CHUNK_START;                                            \
+            if (blk == 15) bf |= PION_B3_CHUNK_END;                                             \
+            __m128i s[16] = {                                                                   \
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],                         \
+                iv0, iv1, iv2, iv3, t_lo, t_hi, blen, _mm_set1_epi32((int)bf),                  \
+            };                                                                                  \
+            PION_B3_SHUF_ROUND(s, m, r16, r8,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15); \
+            PION_B3_SHUF_ROUND(s, m, r16, r8,  2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8); \
+            PION_B3_SHUF_ROUND(s, m, r16, r8,  3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1); \
+            PION_B3_SHUF_ROUND(s, m, r16, r8, 10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6); \
+            PION_B3_SHUF_ROUND(s, m, r16, r8, 12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4); \
+            PION_B3_SHUF_ROUND(s, m, r16, r8,  9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7); \
+            PION_B3_SHUF_ROUND(s, m, r16, r8, 11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13); \
+            for (int i = 0; i < 8; i++) cv[i] = _mm_xor_si128(s[i], s[i + 8]);                  \
         }                                                                                       \
-        uint32_t bf = flags;                                                                    \
-        if (blk == 0) bf |= PION_B3_CHUNK_START;                                                \
-        if (blk == 15) bf |= PION_B3_CHUNK_END;                                                 \
-        __m128i s[16] = {                                                                       \
-            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],                             \
-            iv0, iv1, iv2, iv3, t_lo, t_hi, blen, _mm_set1_epi32((int)bf),                      \
-        };                                                                                      \
-        PION_B3_SHUF_ROUND(s, m, r16, r8,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15); \
-        PION_B3_SHUF_ROUND(s, m, r16, r8,  2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8); \
-        PION_B3_SHUF_ROUND(s, m, r16, r8,  3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1); \
-        PION_B3_SHUF_ROUND(s, m, r16, r8, 10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6); \
-        PION_B3_SHUF_ROUND(s, m, r16, r8, 12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4); \
-        PION_B3_SHUF_ROUND(s, m, r16, r8,  9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7); \
-        PION_B3_SHUF_ROUND(s, m, r16, r8, 11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13); \
-        for (int i = 0; i < 8; i++) cv[i] = _mm_xor_si128(s[i], s[i + 8]);                      \
-    }                                                                                           \
-    __m128i o0, o1, o2, o3;                                                                     \
-    pion_b3_sse_transpose4(cv[0], cv[1], cv[2], cv[3], &o0, &o1, &o2, &o3);                      \
-    _mm_storeu_si128((__m128i *)(out_cvs + 0), o0);                                             \
-    _mm_storeu_si128((__m128i *)(out_cvs + 8), o1);                                             \
-    _mm_storeu_si128((__m128i *)(out_cvs + 16), o2);                                            \
-    _mm_storeu_si128((__m128i *)(out_cvs + 24), o3);                                            \
-    pion_b3_sse_transpose4(cv[4], cv[5], cv[6], cv[7], &o0, &o1, &o2, &o3);                      \
-    _mm_storeu_si128((__m128i *)(out_cvs + 4), o0);                                             \
-    _mm_storeu_si128((__m128i *)(out_cvs + 12), o1);                                            \
-    _mm_storeu_si128((__m128i *)(out_cvs + 20), o2);                                            \
-    _mm_storeu_si128((__m128i *)(out_cvs + 28), o3);
+        __m128i o0, o1, o2, o3;                                                                 \
+        pion_b3_sse_transpose4(cv[0], cv[1], cv[2], cv[3], &o0, &o1, &o2, &o3);                  \
+        _mm_storeu_si128((__m128i *)(go + 0), o0);                                              \
+        _mm_storeu_si128((__m128i *)(go + 8), o1);                                              \
+        _mm_storeu_si128((__m128i *)(go + 16), o2);                                             \
+        _mm_storeu_si128((__m128i *)(go + 24), o3);                                             \
+        pion_b3_sse_transpose4(cv[4], cv[5], cv[6], cv[7], &o0, &o1, &o2, &o3);                  \
+        _mm_storeu_si128((__m128i *)(go + 4), o0);                                              \
+        _mm_storeu_si128((__m128i *)(go + 12), o1);                                             \
+        _mm_storeu_si128((__m128i *)(go + 20), o2);                                             \
+        _mm_storeu_si128((__m128i *)(go + 28), o3);                                             \
+    }
 
 __attribute__((target("ssse3")))
 static PION_B3_NOINLINE void pion_b3_hash4_ssse3(
-    const uint32_t key[8], const uint8_t *p, uint64_t ctr, uint32_t flags, uint32_t out_cvs[32]
+    const uint32_t key[8], const uint8_t *p, int32_t n_groups, uint64_t ctr, uint32_t flags, uint32_t *out_cvs
 ) {
     PION_B3_SHUF_BODY()
 }
 
 __attribute__((target("avx2")))
 static PION_B3_NOINLINE void pion_b3_hash4_avx2(
-    const uint32_t key[8], const uint8_t *p, uint64_t ctr, uint32_t flags, uint32_t out_cvs[32]
+    const uint32_t key[8], const uint8_t *p, int32_t n_groups, uint64_t ctr, uint32_t flags, uint32_t *out_cvs
 ) {
     PION_B3_SHUF_BODY()
 }
 #endif
+
+static void pion_b3_dispatch(
+    const uint32_t key_copy[8], const uint8_t *dp, int32_t n_groups, uint64_t ctr, uint32_t flags, uint32_t *op
+) {
+    int32_t lvl = pion_b3_level();
+#if defined(PION_B3_DISPATCH)
+    if (lvl >= 3) {
+        pion_b3_hash4_avx2(key_copy, dp, n_groups, ctr, flags, op);
+        return;
+    }
+    if (lvl >= 2) {
+        pion_b3_hash4_ssse3(key_copy, dp, n_groups, ctr, flags, op);
+        return;
+    }
+    if (lvl >= 1) {
+        pion_b3_hash4_sse2(key_copy, dp, n_groups, ctr, flags, op);
+        return;
+    }
+#elif defined(PION_B3_NEON)
+    if (lvl >= 1) {
+        pion_b3_hash4_neon(key_copy, dp, n_groups, ctr, flags, op);
+        return;
+    }
+#elif defined(PION_B3_SSE2)
+    if (lvl >= 1) {
+        pion_b3_hash4_sse2(key_copy, dp, n_groups, ctr, flags, op);
+        return;
+    }
+#else
+    (void)lvl;
+#endif
+    pion_b3_hash4_scalar(key_copy, dp, n_groups, ctr, flags, op);
+}
 
 void pion_simd_blake3_hash4_chunks(
     void *key, void *data, int32_t off, uint64_t ctr, uint32_t flags, void *out_cvs
@@ -462,37 +517,32 @@ void pion_simd_blake3_hash4_chunks(
     }
 
     const uint32_t *kp = (const uint32_t *)ka->data;
-    const uint8_t *dp = db->data + off;
-    uint32_t *op = (uint32_t *)oa->data;
     uint32_t key_copy[8];
     for (int i = 0; i < 8; i++) key_copy[i] = kp[i];
+    pion_b3_dispatch(key_copy, db->data + off, 1, ctr, flags, (uint32_t *)oa->data);
+}
 
-    int32_t lvl = pion_b3_level();
-#if defined(PION_B3_DISPATCH)
-    if (lvl >= 3) {
-        pion_b3_hash4_avx2(key_copy, dp, ctr, flags, op);
-        return;
+void pion_simd_blake3_hash4_chunks_batch(
+    void *key, void *data, int32_t off, int32_t n_groups, uint64_t ctr, uint32_t flags, void *out_cvs
+) {
+    if (__builtin_expect(n_groups < 0, 0)) pion_panic_oob((int64_t)n_groups, 0);
+    int64_t need_cvs = (int64_t)n_groups * 32;
+    int64_t need_bytes = (int64_t)n_groups * 4096;
+    if (__builtin_expect(!key, 0)) pion_panic_oob(8, 0);
+    const PionArray *ka = (const PionArray *)key;
+    if (__builtin_expect(ka->len < 8 || !ka->data, 0)) pion_panic_oob(8, ka->len);
+    if (__builtin_expect(!out_cvs, 0)) pion_panic_oob(need_cvs, 0);
+    PionArray *oa = (PionArray *)out_cvs;
+    if (__builtin_expect(oa->len < need_cvs || (need_cvs > 0 && !oa->data), 0)) pion_panic_oob(need_cvs, oa->len);
+    if (__builtin_expect(!data, 0)) pion_panic_oob((int64_t)off, 0);
+    const PionBytes *db = (const PionBytes *)data;
+    if (__builtin_expect(off < 0 || db->len < need_bytes || (int64_t)off > db->len - need_bytes || (need_bytes > 0 && !db->data), 0)) {
+        pion_panic_oob((int64_t)off, db->len);
     }
-    if (lvl >= 2) {
-        pion_b3_hash4_ssse3(key_copy, dp, ctr, flags, op);
-        return;
-    }
-    if (lvl >= 1) {
-        pion_b3_hash4_sse2(key_copy, dp, ctr, flags, op);
-        return;
-    }
-#elif defined(PION_B3_NEON)
-    if (lvl >= 1) {
-        pion_b3_hash4_neon(key_copy, dp, ctr, flags, op);
-        return;
-    }
-#elif defined(PION_B3_SSE2)
-    if (lvl >= 1) {
-        pion_b3_hash4_sse2(key_copy, dp, ctr, flags, op);
-        return;
-    }
-#else
-    (void)lvl;
-#endif
-    pion_b3_hash4_scalar(key_copy, dp, ctr, flags, op);
+    if (__builtin_expect(n_groups == 0, 0)) return;
+
+    const uint32_t *kp = (const uint32_t *)ka->data;
+    uint32_t key_copy[8];
+    for (int i = 0; i < 8; i++) key_copy[i] = kp[i];
+    pion_b3_dispatch(key_copy, db->data + off, n_groups, ctr, flags, (uint32_t *)oa->data);
 }
