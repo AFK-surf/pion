@@ -4650,7 +4650,11 @@ static const char pion_digits200[201] =
     "6061626364656667686970717273747576777879"
     "8081828384858687888990919293949596979899";
 
+#if defined(__linux__) && defined(__x86_64__) && !defined(PION_PROF)
+static PION_NOINLINE PION_MINSIZE char *pion_fmt_i64_end(int64_t v, char *end) {
+#else
 static PION_NOINLINE char *pion_fmt_i64_end(int64_t v, char *end) {
+#endif
     char *p = end;
     int neg = v < 0;
     uint64_t u = neg ? ((uint64_t)(-(v + 1)) + 1ULL) : (uint64_t)v;
@@ -4774,6 +4778,10 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE void *pion_ascii_str_i
     return (void *)&g_pion_ascii_strs[c].len;
 }
 
+static PION_NOINLINE PION_HOT void pion_copy_small(char *dst, const char *src, size_t n) {
+    pion_copy_short(dst, src, n);
+}
+
 PION_NOINLINE PION_HOT void *pion_str_from_cstr(const char *s, int64_t len) {
     if (!s) {
         len = 0;
@@ -4797,6 +4805,11 @@ PION_NOINLINE PION_HOT void *pion_str_from_cstr(const char *s, int64_t len) {
     PionString *str = pion_str_alloc_checked(len);
     if (len > 0 && s) {
         pion_copy_short(str->data, s, (size_t)len);
+    }
+#elif defined(__linux__) && defined(__x86_64__) && !defined(PION_PROF)
+    PionString *str = pion_str_alloc_checked(len);
+    if (len > 0 && s) {
+        pion_copy_small(str->data, s, (size_t)len);
     }
 #else
     if (__builtin_expect((uint64_t)len > (uint64_t)PION_MAX_CONTAINER_LEN, 0)) {
@@ -4828,10 +4841,6 @@ PION_MINSIZE int32_t pion_str_byte_at(void *s, int64_t idx) {
         PION_FAIL(str_index);
     }
     return (int32_t)(unsigned char)str->data[idx];
-}
-
-static PION_NOINLINE PION_HOT void pion_copy_small(char *dst, const char *src, size_t n) {
-    pion_copy_short(dst, src, n);
 }
 
 PION_HOT void *pion_str_concat(void *a, void *b) {
@@ -5954,7 +5963,11 @@ PION_HOT void pion_strbuf_push_str(void *sb_ptr, void *s_ptr) {
         return;
     }
     char *d = sb->data;
+#if defined(__linux__) && defined(__x86_64__) && !defined(PION_PROF)
+    pion_copy_small(d + l, s->data, (size_t)slen);
+#else
     pion_copy_short(d + l, s->data, (size_t)slen);
+#endif
     d[l + slen] = '\0';
     sb->len = l + slen;
 }
@@ -6748,7 +6761,12 @@ static PION_NOINLINE PION_HOT PionMapSlot pion_map_find_slot(
         PionMapEntry *e = &entries[idx];
         if (e->state == 0) return (PionMapSlot){ e, h };
         if (e->hash == h && (e->key == (const PionString *)k ||
-                   (e->key->len == len && pion_mem_eq_fast(e->key->data, data, (size_t)len)))) {
+#if defined(__linux__) && defined(__x86_64__) && !defined(PION_PROF)
+                   (e->key->len == len && (len == 0 || memcmp(e->key->data, data, (size_t)len) == 0))
+#else
+                   (e->key->len == len && pion_mem_eq_fast(e->key->data, data, (size_t)len))
+#endif
+            )) {
             return (PionMapSlot){ e, h };
         }
         idx = (idx + 1) & mask;
@@ -6888,6 +6906,121 @@ PION_HOT int64_t *pion_map_scalar_entry(PionMap *m, const char *data, int64_t le
     return e->state ? &e->val : NULL;
 }
 
+#if defined(__linux__) && defined(__x86_64__) && !defined(PION_PROF)
+static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_map_try_get_slow(
+    PionMap *m, PionString *k, int64_t *out_val) {
+    int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    PionThreadTLS *tls = __builtin_expect(!mt, 1) ? &g_main_tls : PION_TLS_HOT();
+    PionMapHint *mh = &tls->map_hint;
+    uint64_t h;
+    PionMapEntry *e = pion_map_find(m, k, &h);
+    int can_hint = !mt;
+    if (!can_hint) {
+        uint32_t tid = tls->tid;
+        if (tid != 0u && pion_hdr(m)->owner_tid == tid) {
+            can_hint = m->key_is_int ||
+                       pion_hdr(k)->owner_tid == tid ||
+                       PION_HDR_IMMORTAL(pion_hdr(k));
+        }
+    }
+    if (can_hint) {
+        mh->map = m;
+        mh->key = k;
+        mh->entry = e;
+        mh->hash = h;
+    }
+    if (e->state == 1) {
+        if (out_val) *out_val = e->val;
+        return 1;
+    }
+    return 0;
+}
+
+PION_NOINLINE PION_HOT int32_t pion_map_try_get(void *m_ptr, void *key_str, int64_t *out_val) {
+    PionMap *m = (PionMap *)m_ptr;
+    PionString *k = (PionString *)key_str;
+    if (__builtin_expect(!m || m->len == 0, 0)) return 0;
+    int is_int = m->key_is_int;
+    if (__builtin_expect(!is_int && !k, 0)) return 0;
+    if (__builtin_expect(atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 0)) {
+        return pion_map_try_get_slow(m, k, out_val);
+    }
+    PionMapHint *mh = &g_main_tls.map_hint;
+    if (__builtin_expect(mh->key == k && mh->map == m &&
+                         ((PionMapEntry *)mh->entry)->state == 1, 0)) {
+        if (out_val) *out_val = ((PionMapEntry *)mh->entry)->val;
+        return 1;
+    }
+    uint64_t h;
+    PionMapEntry *e;
+    if (__builtin_expect(is_int, 0)) {
+        uint64_t s1 = g_pion_hash_seeds[0] ^ 0x517cc1b727220a95ULL;
+        uint64_t s2 = g_pion_hash_seeds[1] ^ 0x9e3779b97f4a7c15ULL;
+        h = pion_wymix((uint64_t)(uintptr_t)k ^ s1, s2);
+        if (!h) h = 1;
+        uint64_t mask = (uint64_t)(m->cap - 1);
+        PionMapEntry *entries = m->entries;
+        uint64_t idx = h & mask;
+        for (;;) {
+            e = &entries[idx];
+            if (e->state == 0 || e->key == k) goto store_hint;
+            idx = (idx + 1) & mask;
+        }
+    } else {
+        int64_t len = k->len;
+        if (__builtin_expect((uint64_t)len > 16, 0)) {
+            return pion_map_try_get_slow(m, k, out_val);
+        }
+        const unsigned char *p = (const unsigned char *)k->data;
+        uint64_t s1 = g_pion_hash_seeds[0] ^ 0x517cc1b727220a95ULL;
+        uint64_t s2 = g_pion_hash_seeds[1] ^ 0x9e3779b97f4a7c15ULL;
+        h = s1 ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL);
+        uint64_t tail = 0;
+        if (len > 8) {
+            uint64_t w0;
+            memcpy(&w0, p, 8);
+            memcpy(&tail, p + len - 8, 8);
+            h ^= w0;
+        } else if (len >= 4) {
+            uint32_t lo, hi;
+            memcpy(&lo, p, 4);
+            memcpy(&hi, p + len - 4, 4);
+            tail = (uint64_t)lo | ((uint64_t)hi << 32);
+        } else if (len >= 2) {
+            uint16_t w2;
+            memcpy(&w2, p, 2);
+            tail = (uint64_t)w2 | ((uint64_t)p[len - 1] << 16);
+        } else if (len == 1) {
+            tail = (uint64_t)p[0];
+        }
+        h = pion_wymix(tail ^ s1, h ^ s2);
+        h = pion_wymix(h ^ (uint64_t)len, s2 ^ 0x94d049bb133111ebULL);
+        if (!h) h = 1;
+        uint64_t mask = (uint64_t)(m->cap - 1);
+        PionMapEntry *entries = m->entries;
+        uint64_t idx = h & mask;
+        for (;;) {
+            e = &entries[idx];
+            if (e->state == 0) goto store_hint;
+            if (e->hash == h) {
+                if (__builtin_expect(e->key == k, 1)) goto store_hint;
+                return pion_map_try_get_slow(m, k, out_val);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+store_hint:
+    mh->map = m;
+    mh->key = k;
+    mh->entry = e;
+    mh->hash = h;
+    if (e->state == 1) {
+        if (out_val) *out_val = e->val;
+        return 1;
+    }
+    return 0;
+}
+#else
 PION_NOINLINE PION_HOT int32_t pion_map_try_get(void *m_ptr, void *key_str, int64_t *out_val) {
     PionMap *m = (PionMap *)m_ptr;
     PionString *k = (PionString *)key_str;
@@ -6931,6 +7064,7 @@ PION_NOINLINE PION_HOT int32_t pion_map_try_get(void *m_ptr, void *key_str, int6
     }
     return 0;
 }
+#endif
 
 PION_HOT int32_t pion_map_has(void *m_ptr, void *key_str) {
     return pion_map_try_get(m_ptr, key_str, NULL);
