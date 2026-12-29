@@ -123,7 +123,7 @@ fn drv_compiler_fp_parts(
   let simd_sha = if use_ext_simd {
     let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, sysroot=sysroot, allow_build=false)
     if simd_rt.length() > 0 {
-      match drv_cas_sha256_file_uncached(simd_rt) {
+      match drv_fp_sha256_stat_cached(world, simd_rt) {
         Some(h) => h
         None =>
           return Err(
@@ -164,6 +164,67 @@ fn drv_compiler_fp_parts(
 }
 
 ///|
+/// Computes SHA-256 of `path` and samples pre/post `fstat` on the same open fd
+/// (`pion_cli_sha256_file_with_fp`), returning `(stable_fp_body_or_empty, hex)`.
+fn drv_fp_sha256_fd(path : String, racy_ms : Int64) -> Option[(String, String)] {
+  let ptr = unsafe { c_cli_sha256_file_with_fp(drv_cpath(path), racy_ms) }
+  if ptr_is_null(ptr) { return None }
+  let raw = unsafe { cstr_to_str(ptr) }
+  unsafe { ptr_free(ptr) }
+  let tab = drv_find_substr(raw, "\t", 0)
+  if tab < 0 { return None }
+  let h = slice_str(raw, tab + 1, raw.length())
+  if h.length() != 64 || !drv_is_lower_hex_slice(h, 0, 64) { return None }
+  Some((slice_str(raw, 0, tab), h))
+}
+
+///|
+/// Stat-fingerprint cached SHA-256 for toolchain fingerprint files (`qbe`,
+/// `libpionrt.a`, `libpionrt_simd.a`): reuses `<cache>/hstat/fp-<prefix16>.tsv`
+/// while `dev:ino:size:mtime_ns:ctime_ns` matches outside the racy window and
+/// the cache entry is a regular single-line file; otherwise hashes via
+/// fd-bound `pion_cli_sha256_file_with_fp`. Fails closed on missing/unreadable
+/// files, symlinks at the cache path, or empty `PION_CACHE_DIR`.
+fn drv_fp_sha256_stat_cached(world : World, path : String) -> Option[String] {
+  if env_get(world, "PION_CACHE_DIR") == Some("") ||
+    path.contains("\t") || path.contains("\n") || path.contains("\r") {
+    return drv_cas_sha256_file_uncached(path)
+  }
+  let cache_dir = drv_resolve_cache_dir(world)
+  let tsv_p = cache_dir + "/hstat/fp-" + drv_prefix16(drv_sha256_str("fp-v1\n" + path)) + ".tsv"
+  match drv_cli_stat_fp(world, path) {
+    Some(fp) if fp.length() > 2 && str_code_at(fp, 0) == 115 && str_code_at(fp, 1) == 58 => {
+      if drv_is_regular_file(tsv_p) {
+        let body = slice_str(fp, 2, fp.length())
+        match fs_read_if_exists(world, tsv_p) {
+          Ok(Some(txt)) => {
+            let want = path + "\t" + body + "\t"
+            if drv_starts_with(txt, want) {
+              let rem = slice_str(txt, want.length(), txt.length())
+              let h = if drv_ends_with(rem, "\n") { slice_str(rem, 0, rem.length() - 1) } else { rem }
+              if h.length() == 64 && drv_is_lower_hex_slice(h, 0, 64) {
+                return Some(h)
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  match drv_fp_sha256_fd(path, drv_cli_stat_racy_ms(world)) {
+    Some((fd_fp, h)) => {
+      if fd_fp.length() > 0 {
+        drv_prov_write_hstat(world, cache_dir, tsv_p, path + "\t" + fd_fp + "\t" + h + "\n")
+      }
+      Some(h)
+    }
+    None => drv_cas_sha256_file_uncached(path)
+  }
+}
+
+///|
 /// `|<tag>:<sha256>` of a toolchain file for `host_fp`: `""` for no file (`path`
 /// empty: nothing of that kind is used), `|<label>:absent:<path>` when it does
 /// not exist, and an error when it exists but cannot be read.
@@ -177,7 +238,7 @@ fn drv_fp_file_tag(world : World, tag : String, label : String, path : String) -
   if (label == "qbe" && !drv_has_path_sep(path)) || !fs_exists(world, path) {
     return Ok("|" + label + ":absent:" + path)
   }
-  match drv_cas_sha256_file_uncached(path) {
+  match drv_fp_sha256_stat_cached(world, path) {
     Some(h) => Ok("|" + tag + ":" + h)
     None =>
       Err(
