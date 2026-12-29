@@ -1550,63 +1550,147 @@ def anon_open(req, timeout: float):
     return urllib.request.build_opener(_anon_redirect_cls()).open(req, timeout=timeout)
 
 
-def http_head(url: str, timeout: float):
-    """Anonymous HEAD `url` (redirects followed with HEAD); raises like anon_open."""
+def _is_transient_http_status(code: int) -> bool:
+    return code in (408, 429) or 500 <= code < 600
+
+
+def _retry_delay_s(attempt: int, retry_delays) -> float:
+    if not retry_delays:
+        return 0.0
+    d = retry_delays[attempt] if attempt < len(retry_delays) else retry_delays[-1]
+    return max(0.0, float(d))
+
+
+def _reset_sink(sink) -> bool:
+    if sink is None:
+        return True
+    reset = getattr(sink, "reset", None)
+    if callable(reset):
+        reset()
+        return True
+    seek = getattr(sink, "seek", None)
+    truncate = getattr(sink, "truncate", None)
+    if callable(seek) and callable(truncate):
+        try:
+            seek(0)
+            truncate(0)
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def http_head(url: str, timeout: float, max_attempts: int = 3, retry_delays=(0.25, 0.75)):
+    """Anonymous HEAD `url` (redirects followed with HEAD) with bounded retries on transient
+    failures before `timeout` elapses; raises like anon_open."""
+    import http.client
+    import urllib.error
     import urllib.request
 
+    attempts = max(1, int(max_attempts))
+    deadline = time.monotonic() + max(0.0, timeout)
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "setup-pion"})
-    with anon_open(req, timeout) as r:
-        return r.status
+    for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 and attempt > 0:
+            raise TimeoutError(f"HEAD timeout reached before {redact_url(url)}")
+        req_timeout = max(0.001, remaining) if timeout > 0 else timeout
+        err = None
+        try:
+            with anon_open(req, req_timeout) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            if not _is_transient_http_status(e.code) or attempt + 1 >= attempts:
+                raise
+            e.close()
+            err = e
+        except (ToolchainMiss, ValueError):
+            raise
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            if attempt + 1 >= attempts:
+                raise
+            err = e
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise err
+        sleep_s = min(_retry_delay_s(attempt, retry_delays), remaining)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        if time.monotonic() >= deadline:
+            raise err
 
 
 def http_get(url: str, deadline: float, max_bytes: int, sink=None, accept: str = "application/octet-stream",
-             read_timeout: float = 10.0):
-    """Anonymous GET `url` (redirects followed) before `deadline` (time.monotonic()); returns
-    (bytes or None, sha256 hex). Each connect or read waits at most `read_timeout` seconds. The
-    process Watchdog is the hard limit; this one turns the common slow cases into a clean miss
-    reason."""
+             read_timeout: float = 10.0, max_attempts: int = 3, retry_delays=(0.25, 0.75)):
+    """Anonymous GET `url` (redirects followed) before `deadline` (time.monotonic()) with bounded
+    retries on transient failures; returns (bytes or None, sha256 hex). Each connect or read waits
+    at most `read_timeout` seconds (clamped to remaining deadline). The process Watchdog is the hard
+    limit; this one turns the common slow cases into a clean miss reason."""
     import http.client
     import urllib.error
     import urllib.request
 
     shown = redact_url(url)  # what logs and reasons name (no query string, no fragment)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ToolchainMiss(f"fetch timeout reached before {shown}", warn=True)
+    attempts = max(1, int(max_attempts))
     req = urllib.request.Request(url, headers={"User-Agent": "setup-pion", "Accept": accept})
-    h = hashlib.sha256()
-    chunks = []
-    total = 0
-    try:
-        with anon_open(req, max(min(1.0, read_timeout), min(read_timeout, remaining))) as r:
-            declared = r.headers.get("Content-Length")
-            if declared and declared.isdigit() and int(declared) > max_bytes:
-                raise ToolchainMiss(f"{shown} is {declared} bytes (> {max_bytes})", warn=True)
-            while True:
-                if time.monotonic() > deadline:
-                    raise ToolchainMiss(f"fetch timeout while downloading {shown} ({total} bytes so far)", warn=True)
-                b = r.read1(1 << 16) if hasattr(r, "read1") else r.read(1 << 16)
-                if not b:
-                    break
-                total += len(b)
-                if total > max_bytes:
-                    raise ToolchainMiss(f"{shown} exceeds {max_bytes} bytes", warn=True)
-                h.update(b)
-                if sink is not None:
-                    sink.write(b)
+    for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolchainMiss(f"fetch timeout reached before {shown}", warn=True)
+        h = hashlib.sha256()
+        chunks = []
+        total = 0
+        err = None
+        try:
+            req_timeout = max(0.001, min(read_timeout, remaining))
+            with anon_open(req, req_timeout) as r:
+                declared = r.headers.get("Content-Length")
+                if declared and declared.isdigit() and int(declared) > max_bytes:
+                    raise ToolchainMiss(f"{shown} is {declared} bytes (> {max_bytes})", warn=True)
+                while True:
+                    if time.monotonic() > deadline:
+                        raise ToolchainMiss(f"fetch timeout while downloading {shown} ({total} bytes so far)", warn=True)
+                    b = r.read1(1 << 16) if hasattr(r, "read1") else r.read(1 << 16)
+                    if not b:
+                        break
+                    total += len(b)
+                    if total > max_bytes:
+                        raise ToolchainMiss(f"{shown} exceeds {max_bytes} bytes", warn=True)
+                    h.update(b)
+                    if sink is not None:
+                        sink.write(b)
+                    else:
+                        chunks.append(b)
+                if declared and declared.isdigit() and int(declared) != total:
+                    err = ToolchainMiss(f"{shown}: connection closed after {total} of {declared} bytes", warn=True)
                 else:
-                    chunks.append(b)
-            if declared and declared.isdigit() and int(declared) != total:
-                raise ToolchainMiss(f"{shown}: connection closed after {total} of {declared} bytes", warn=True)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise ToolchainMiss(f"not published: {shown} (HTTP 404)")
-        raise ToolchainMiss(f"HTTP {e.code} for {shown}", warn=True)
-    except ToolchainMiss:
-        raise
-    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
-        raise ToolchainMiss(f"network error for {shown}: {net_error_kind(e)}", warn=True)
-    return (None if sink is not None else b"".join(chunks)), h.hexdigest()
+                    return (None if sink is not None else b"".join(chunks)), h.hexdigest()
+        except urllib.error.HTTPError as e:
+            code = e.code
+            e.close()
+            if code == 404:
+                raise ToolchainMiss(f"not published: {shown} (HTTP 404)")
+            err = ToolchainMiss(f"HTTP {code} for {shown}", warn=True)
+            if not _is_transient_http_status(code):
+                raise err
+        except ToolchainMiss:
+            raise
+        except ValueError as e:
+            raise ToolchainMiss(f"network error for {shown}: {net_error_kind(e)}", warn=True)
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            err = ToolchainMiss(f"network error for {shown}: {net_error_kind(e)}", warn=True)
+        if attempt + 1 >= attempts:
+            raise err
+        if sink is not None and total > 0 and not _reset_sink(sink):
+            raise err
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise err
+        sleep_s = min(_retry_delay_s(attempt, retry_delays), remaining)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        if time.monotonic() >= deadline:
+            raise err
 
 
 def archive_parts(name: str):
@@ -2136,6 +2220,9 @@ def cmd_status(argv) -> int:
 
     class _Sink:
         def write(self, b):
+            pass
+
+        def reset(self):
             pass
 
     def archive_digest(rev, plat):
