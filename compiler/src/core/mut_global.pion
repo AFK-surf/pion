@@ -1606,8 +1606,8 @@ struct MgTaint {
 }
 
 ///|
-fn mg_taint(kind : String, tls_only~ : Bool = false, in_c~ : Bool = false, origins~ : Map[String, String] = Map([])) -> MgTaint {
-  MgTaint::{ kind, origins, via: Map([]), tls_only, in_c, holding: fn(_tys : Array[Ty], _places : Array[Ty]) -> MgTaint { mg_taint("") }, mixes: true, heard: None, later: false }
+fn mg_taint(kind : String, tls_only~ : Bool = false, in_c~ : Bool = false, origins~ : Map[String, String] = Map([]), via~ : Map[String, String] = Map([])) -> MgTaint {
+  MgTaint::{ kind, origins, via, tls_only, in_c, holding: fn(_tys : Array[Ty], _places : Array[Ty]) -> MgTaint { mg_taint("") }, mixes: true, heard: None, later: false }
 }
 
 ///|
@@ -4471,25 +4471,148 @@ fn mg_seed_may_hold(tc : TypeChecker, st : RegionState, key : String, t : Ty, ki
 }
 
 ///|
+/// A frozen `MgTaint` with its sorted seeds grouped by `mg_seed_may_hold` equivalence class.
+struct MgSeedRoot {
+  taint : MgTaint
+  tag : String
+  used_groups : Array[Int]
+  seeds : Array[(String, String, Int)]
+}
+
+///|
+/// Shared per-package caches for `mg_holders` / `mg_lock_escape`.
+struct MgSeedCache {
+  groups : Array[(String, String)]
+  group_ids : Map[String, Int]
+  hold_cache : Map[Int64, Bool]
+  prop_cache : Map[String, (Map[String, String], Map[String, String])]
+  mut prop_cache_entries : Int
+  st_by_send : Map[String, RegionState]
+}
+
+///|
+fn mg_seed_cache_new() -> MgSeedCache {
+  MgSeedCache::{
+    groups: [],
+    group_ids: Map([]),
+    hold_cache: Map([]),
+    prop_cache: Map([]),
+    prop_cache_entries: 0,
+    st_by_send: Map([]),
+  }
+}
+
+///|
+fn mg_send_key(tc : TypeChecker) -> String {
+  let n = tc.cur_send_tparams.length()
+  if n == 0 { return "" }
+  if n == 1 { return tc.cur_send_tparams[0] }
+  let tps = tc.cur_send_tparams.copy()
+  sig_sort_strs_fast(tps)
+  join_strs(tps, ",")
+}
+
+///|
+fn mg_active_st(tc : TypeChecker, sc : MgSeedCache, st : RegionState, send_key : String) -> RegionState {
+  if send_key == "" { return st }
+  match sc.st_by_send.get(send_key) {
+    Some(s) => s
+    None => {
+      let s = region_state_new(tc)
+      sc.st_by_send.set(send_key, s)
+      s
+    }
+  }
+}
+
+///|
+fn mg_ask_code(k : MgLockAskKind) -> Int {
+  match k { MgAskKeep => 0; MgAskTake => 1; MgAskSupply => 2; MgAskResult => 3; MgAskGive => 4 }
+}
+
+///|
+/// Equivalence key for `mg_seed_may_hold(tc, st, ask_key, _, _)` within one package check.
+fn mg_seed_group_key(tc : TypeChecker, st : RegionState, ask_key : String) -> String {
+  if ask_key == "" { return "a" }
+  let (kind, name) = mg_split_first_colon(ask_key)
+  if kind == "c" {
+    return match tc.consts.get(name) {
+      Some(ct) => if ty_has_unresolved(ct) || ty_contains_tparam(ct) { "k:" + ask_key } else { "t:" + reg_ty_id(tc, st, ct).to_string() }
+      None => "a"
+    }
+  }
+  let (pkg, tail) = mg_split_first_colon(name)
+  let ip = match tc.all_imported_pkgs.get(pkg) {
+    Some(ip) => ip
+    None => return "a"
+  }
+  let (tag, own) = mg_split_first_colon(tail)
+  if tag == "c" {
+    return match ip.tc.consts.get(own) {
+      Some(ct) => {
+        let qt = qualify_imported_ty(ip.name, ct)
+        if ty_has_unresolved(qt) || ty_contains_tparam(qt) { "k:" + ask_key } else { "t:" + reg_ty_id(tc, st, qt).to_string() }
+      }
+      None => "a"
+    }
+  }
+  "p:" + pkg
+}
+
+///|
+/// Pre-extracts sorted seeds (entries without a `via` hop) of a frozen `MgTaint`,
+/// tagged with their `mg_seed_may_hold` equivalence group id.
+fn mg_extract_seed_root(tc : TypeChecker, st : RegionState, sc : MgSeedCache, from : MgTaint, tag : String) -> MgSeedRoot {
+  let ks = from.origins.keys()
+  sig_sort_strs_fast(ks)
+  let seeds : Array[(String, String, Int)] = []
+  let used_groups : Array[Int] = []
+  let seen_g : Map[Int, Bool] = Map([])
+  for k in ks {
+    if from.via.contains(k) { continue }
+    let origin = from.origins.get(k).unwrap_or("")
+    let target_origin = if from.tls_only && origin != MG_IN_C { "" } else { origin }
+    let ask_key = if target_origin == MG_IN_C { "" } else { k }
+    let gk = mg_seed_group_key(tc, st, ask_key)
+    let gid = match sc.group_ids.get(gk) {
+      Some(id) => id
+      None => {
+        let id = sc.groups.length()
+        sc.groups.push((gk, ask_key))
+        sc.group_ids.set(gk, id)
+        id
+      }
+    }
+    if !seen_g.contains(gid) {
+      seen_g.set(gid, true)
+      used_groups.push(gid)
+    }
+    seeds.push((k, target_origin, gid))
+  }
+  MgSeedRoot::{ taint: from, tag, used_groups, seeds }
+}
+
+///|
 /// Top-level state that code at node `key` reaches and that is as `ask` says for a value of one
 /// of `tys`: its type, origin ("" for thread-local state) and the path there.
 fn mg_lock_escape(
   tc : TypeChecker,
+  st : RegionState,
   key : String,
   tys : Array[Ty],
-  roots : Array[MgTaint],
+  roots : Array[MgSeedRoot],
   rev_edges : Map[String, Array[String]],
   impl_by_key : Map[String, (String, String, String)],
   method_by_key : Map[String, String],
   pub_nodes : Map[String, Bool],
+  sc : MgSeedCache,
   ask : MgLockAskKind,
 ) -> Option[(Ty, String, Map[String, String])] {
   let mut reached = false
-  for from in roots { reached = reached || from.origins.contains(key) }
+  for from in roots { reached = reached || from.taint.origins.contains(key) }
   if !reached { return None }
-  let st = region_state_new(tc)
   for t in tys {
-    let holders = mg_holders(tc, st, [(t, ask)], roots, rev_edges, impl_by_key, method_by_key, pub_nodes)
+    let holders = mg_holders(tc, st, [(t, ask)], roots, rev_edges, impl_by_key, method_by_key, pub_nodes, sc)
     match holders.origins.get(key) {
       Some(origin) => return Some((t, origin, holders.via))
       None => ()
@@ -4504,31 +4627,103 @@ fn mg_holders(
   tc : TypeChecker,
   st : RegionState,
   asks : Array[(Ty, MgLockAskKind)],
-  roots : Array[MgTaint],
+  roots : Array[MgSeedRoot],
   rev_edges : Map[String, Array[String]],
   impl_by_key : Map[String, (String, String, String)],
   method_by_key : Map[String, String],
   pub_nodes : Map[String, Bool],
+  sc : MgSeedCache,
   tls_only~ : Bool = false,
 ) -> MgTaint {
-  let holders = mg_taint("lk", tls_only=tls_only)
-  let work : Array[String] = []
+  let send_key = mg_send_key(tc)
+  let active_st = mg_active_st(tc, sc, st, send_key)
+  let live_asks : Array[(Ty, MgLockAskKind, Int)] = []
+  let seen_asks : Map[Int, Bool] = Map([])
+  for a in asks {
+    let into = mg_asked_parts(tc, active_st, a.0, a.1)
+    if !into.opaque && into.ids.length() == 0 { continue }
+    let ak = if ty_has_unresolved(a.0) || ty_contains_tparam(a.0) { -1 } else { reg_ty_id(tc, st, a.0) * 8 + mg_ask_code(a.1) }
+    if ak >= 0 {
+      if seen_asks.contains(ak) { continue }
+      seen_asks.set(ak, true)
+    }
+    live_asks.push((a.0, a.1, ak))
+  }
+  if live_asks.length() == 0 {
+    return mg_taint("lk", tls_only=tls_only)
+  }
+  let kb = StringBuilder::new()
+  kb.write_string(if tls_only { "1|" } else { "0|" })
+  for from in roots { kb.write_string(from.tag) }
+  kb.write_string("|")
+  let hit_groups : Map[Int, Bool] = Map([])
+  let checked_g : Map[Int, Bool] = Map([])
   for from in roots {
-    let ks = from.origins.keys()
-    sig_sort_strs_fast(ks)
-    for k in ks {
-      if from.via.contains(k) { continue }
+    for gid in from.used_groups {
+      if checked_g.contains(gid) { continue }
+      checked_g.set(gid, true)
+      let (gk, rep_ask_key) = sc.groups[gid]
       let mut can = false
-      let origin = from.origins.get(k).unwrap_or("")
-      for a in asks { can = can || mg_seed_may_hold(tc, st, if origin == MG_IN_C { "" } else { k }, a.0, a.1) }
+      if gk == "a" {
+        can = true
+      } else {
+        let exact_key = starts_with_str(gk, "k:")
+        for a in live_asks {
+          let hit = if a.2 >= 0 && !exact_key {
+            let hk = reg_pair(gid, a.2)
+            match sc.hold_cache.get(hk) {
+              Some(v) => v
+              None => {
+                let v = mg_seed_may_hold(tc, active_st, rep_ask_key, a.0, a.1)
+                sc.hold_cache.set(hk, v)
+                v
+              }
+            }
+          } else {
+            mg_seed_may_hold(tc, active_st, rep_ask_key, a.0, a.1)
+          }
+          if hit {
+            can = true
+            break
+          }
+        }
+      }
       if can {
-        holders.origins.set(k, if from.tls_only && origin != MG_IN_C { "" } else { origin })
-        work.push(k)
+        hit_groups.set(gid, true)
+        kb.write_string(gid.to_string())
+        kb.write_string(",")
       }
     }
   }
-  mg_propagate_origins(holders, work, rev_edges, impl_by_key, method_by_key, pub_nodes)
-  holders
+  if hit_groups.length() == 0 {
+    return mg_taint("lk", tls_only=tls_only)
+  }
+  let cache_key = kb.to_string()
+  let (origins, via) = match sc.prop_cache.get(cache_key) {
+    Some(cached) => cached
+    None => {
+      let holders = mg_taint("lk", tls_only=tls_only)
+      let work : Array[String] = []
+      for from in roots {
+        for s in from.seeds {
+          if hit_groups.contains(s.2) {
+            holders.origins.set(s.0, s.1)
+            work.push(s.0)
+          }
+        }
+      }
+      mg_propagate_origins(holders, work, rev_edges, impl_by_key, method_by_key, pub_nodes)
+      let pair = (holders.origins, holders.via)
+      let pair_size = holders.origins.length() + holders.via.length()
+      if sc.prop_cache.length() < 64 && pair_size <= 65536 - sc.prop_cache_entries {
+        sc.prop_cache.set(cache_key, pair)
+        sc.prop_cache_entries = sc.prop_cache_entries + pair_size
+      }
+      pair
+    }
+  }
+  // Fresh shell so callers updating `mixes` cannot mutate cached propagation results.
+  mg_taint("lk", tls_only=tls_only, origins=origins, via=via)
 }
 
 ///|
@@ -5345,29 +5540,35 @@ fn tc_check_mut_globals_concurrency(
   mg_propagate_origins(tls_paths, tls_work, rev_edges, impl_by_key, method_by_key, pub_nodes)
   mg_propagate_origins(c_paths, c_work, rev_edges, impl_by_key, method_by_key, pub_nodes)
   let st = region_state_new(tc)
-  for own in [tls_paths, c_paths] {
+  let sc = mg_seed_cache_new()
+  let paths_root = mg_extract_seed_root(tc, st, sc, paths, "p")
+  let tls_root = mg_extract_seed_root(tc, st, sc, tls_paths, "t")
+  let c_root = mg_extract_seed_root(tc, st, sc, c_paths, "c")
+  for own in [tls_root, c_root] {
     let held : Map[String, MgTaint] = Map([])
-    own.holding = fn(tys : Array[Ty], places : Array[Ty]) -> MgTaint {
+    own.taint.holding = fn(tys : Array[Ty], places : Array[Ty]) -> MgTaint {
+      let send_key = mg_send_key(tc)
+      let active_st = mg_active_st(tc, sc, st, send_key)
       let asks : Array[(Ty, MgLockAskKind)] = []
       for t in tys { asks.extend([(t, MgAskKeep), (t, MgAskTake)]) }
       for t in places { asks.push((t, MgAskGive)) }
-      let ids : Array[String] = [tys.length().to_string()]
-      for a in asks { ids.push(reg_ty_id(tc, st, a.0).to_string()) }
+      let ids : Array[String] = [send_key, tys.length().to_string()]
+      for a in asks { ids.push(reg_ty_id(tc, active_st, a.0).to_string()) }
       let key = join_strs(ids, " ")
       if held.get(key) is Some(h) { return h }
-      let h = mg_holders(tc, st, asks, [own], rev_edges, impl_by_key, method_by_key, pub_nodes, tls_only=true)
+      let h = mg_holders(tc, st, asks, [own], rev_edges, impl_by_key, method_by_key, pub_nodes, sc, tls_only=true)
       h.mixes = false
       for i, b in tys {
-        let from = reg_gives(tc, st, b)
-        for j, a in tys { h.mixes = h.mixes || (i != j && reg_parts_meet(reg_takes(tc, st, a), from)) }
-        for p in places { h.mixes = h.mixes || reg_parts_meet(mg_given_parts(tc, st, p), from) }
+        let from = reg_gives(tc, active_st, b)
+        for j, a in tys { h.mixes = h.mixes || (i != j && reg_parts_meet(reg_takes(tc, active_st, a), from)) }
+        for p in places { h.mixes = h.mixes || reg_parts_meet(mg_given_parts(tc, active_st, p), from) }
       }
       held.set(key, h)
       h
     }
   }
-  let own_state = [paths, tls_paths]
-  let globals = [paths, tls_paths, c_paths]
+  let own_state = [paths_root, tls_root]
+  let globals = [paths_root, tls_root, c_root]
   if cb_work.length() > 0 {
     sig_sort_strs_fast(cb_work)
     mg_propagate_origins(callbacks, cb_work, rev_edges, impl_by_key, method_by_key, pub_nodes, callbacks=Some(tc))
@@ -5378,17 +5579,17 @@ fn tc_check_mut_globals_concurrency(
   for key in c_work { if pub_nodes.contains(key) { tc.mut_global_exports.set("c_has:" + key, "") } }
   // What could keep part of a guarded value that the code at `key` is given. C does if it gets an object there
   // (`c_has:`), and may get what that code is given (`cb:`).
-  let keepers = fn(key : String) -> Array[MgTaint] { if callbacks.origins.contains(key) { globals } else { own_state } }
+  let keepers = fn(key : String) -> Array[MgSeedRoot] { if callbacks.origins.contains(key) { globals } else { own_state } }
   let reach = fn(key : String, tag : String, t : Ty, kind : MgLockAskKind) -> Option[(String, Map[String, String])] {
     if tag == "r" { return match paths.origins.get(key) { Some(origin) => Some((origin, paths.via)); None => None } }
-    match mg_lock_escape(tc, key, [t], if tag == "t" { keepers(key) } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, kind) {
+    match mg_lock_escape(tc, st, key, [t], if tag == "t" { keepers(key) } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, sc, kind) {
       Some((_, origin, via)) => Some((origin, via))
       None => None
     }
   }
   for m in dyn_asks.keys() {
     let mut any = false
-    for from in globals { any = any || from.origins.contains("dyn_m:" + m) }
+    for from in globals { any = any || from.taint.origins.contains("dyn_m:" + m) }
     if !any { dyn_asks.remove(m) }
   }
   if dyn_asks.length() > 0 { mg_check_dyn_asks(pkg, tc, check_file, dyn_asks, impl_by_key.keys(), reach) }
@@ -5402,7 +5603,7 @@ fn tc_check_mut_globals_concurrency(
       under.push((key, ask.kind, ask.ty))
       if call.said && !(ask.kind is MgAskResult) { continue }
       let sources = if !(ask.kind is MgAskKeep) { globals } else if callbacks.origins.contains(key) && mg_callback_reads(tc, callbacks, call.call, ask.arg) { own_state } else { keepers(key) }
-      match mg_lock_escape(tc, key, [ask.ty], sources, rev_edges, impl_by_key, method_by_key, pub_nodes, ask.kind) {
+      match mg_lock_escape(tc, st, key, [ask.ty], sources, rev_edges, impl_by_key, method_by_key, pub_nodes, sc, ask.kind) {
         Some((_, origin, via)) => {
           // A call of what two of these may have made is one error.
           if !tc_has_diag_at_span_since(tc, told, ask.at) { mg_report_lock_call(tc, ask.at, ask.ty, origin, mg_chain_suffix(tc, via, key, least=2), kind=ask.kind) }
@@ -5430,7 +5631,7 @@ fn tc_check_mut_globals_concurrency(
         let (tys, places) = mg_oblig_param_tys(tc, tm, targ)
         for ask in [MgAskKeep, MgAskTake, MgAskGive] {
           for t in if ask is MgAskGive { places } else { tys } { under.push((e, ask, t)) }
-          match mg_lock_escape(tc, e, if ask is MgAskGive { places } else { tys }, if ask is MgAskKeep { keepers(e) } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, ask) {
+          match mg_lock_escape(tc, st, e, if ask is MgAskGive { places } else { tys }, if ask is MgAskKeep { keepers(e) } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, sc, ask) {
             Some((_, origin, via)) => {
               lk_paths.origins.set("l" + mg_ask_tag(ask) + ":" + own, origin)
               lk_paths.via.set(own, mg_chain_suffix(tc, via, e, least=2))
