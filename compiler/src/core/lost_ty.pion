@@ -33,18 +33,22 @@ fn diags_without_lost(tc : TypeChecker, pkg : Package, found : Array[Diagnostic]
   // Whether a declaration lacks a type, by its place.
   let lacks : Map[String, Bool] = Map([])
   for d in found {
-    if d.mend.starts_with("type ") || d.mend.starts_with("trait ") || d.mend.starts_with("import ") { lacks.set(decl_at(pkg, d).0, true) }
+    if d.mend.starts_with("type ") || d.mend.starts_with("trait ") || d.mend.starts_with("import ") { lacks.set(decl_at(pkg, d.file, d.line).0, true) }
   }
   let lost : Map[String, Bool] = Map([])
   lost_names(tc, true, lost)
+  // The methods that were declared for a type that is not there (`tc_err_no_receiver`).
+  for d in tc.diagnostics {
+    if d.message.starts_with("unknown receiver type `") { let at = d.message.split("::"); lost.set("." + at[at.length() - 1].replace("`", ""), true) }
+  }
   let mut told = false
   for k in tc.all_imported_pkg_names {
     if tc.all_imported_pkgs.get(k) is Some(ip) && ip.tc.diagnostics.length() > 0 { lost_names(ip.tc, false, lost); told = true }
   }
   let out : Array[Diagnostic] = []
   for d in found {
-    if diag_asks_ty(d) && decl_at(pkg, d) is (place, Some(decl)) {
-      if !lacks.contains(place) { lacks.set(place, decl_lost(tc, lost, decl)) }
+    if diag_asks_ty(d) && decl_at(pkg, d.file, d.line) is (place, Some(decl)) {
+      if !lacks.contains(place) { lacks.set(place, decl_lost(lost, decl)) }
       if lacks.get(place) is Some(true) { continue }
     }
     out.push(d)
@@ -54,19 +58,19 @@ fn diags_without_lost(tc : TypeChecker, pkg : Package, found : Array[Diagnostic]
 }
 
 ///|
-/// The top-level declaration that `d` is in, and its place.
-fn decl_at(pkg : Package, d : Diagnostic) -> (String, Option[Decl]) {
+/// The top-level declaration that `at` is in at that `line`, and its place.
+fn decl_at(pkg : Package, at : String, line : Int) -> (String, Option[Decl]) {
   let mut from = 0
   let mut decl = None
   for f in pkg.files {
-    if f.path == d.file {
+    if f.path == at {
       for x in f.decls {
-        let line = tc_decl_start_line(x)
-        if from <= line && line <= d.line { from = line; decl = Some(x) }
+        let start = tc_decl_start_line(x)
+        if from <= start && start <= line { from = start; decl = Some(x) }
       }
     }
   }
-  (d.file + ":" + from.to_string(), decl)
+  (at + ":" + from.to_string(), decl)
 }
 
 ///|
@@ -89,39 +93,58 @@ fn lost_names(tc : TypeChecker, own : Bool, lost : Map[String, Bool]) -> Unit {
 
 ///|
 /// Whether the code of `d` names one of `lost`.
-fn decl_lost(tc : TypeChecker, lost : Map[String, Bool], d : Decl) -> Bool {
+fn decl_lost(lost : Map[String, Bool], d : Decl) -> Bool {
   let mut hit = false
-  let see = fn(e : Expr) { hit = hit || expr_lost(tc, lost, e) }
-  let fns : Array[FnDecl] = match d { DFn(f) => [f]; DImpl(i) => i.methods; _ => [] }
-  for f in fns {
-    for p in f.params { if p.default_expr is Some(e) { see(e) } }
-    stmts_parts(body_at(f), see)
-  }
-  match d { DConst(c) => see(c.value); DTest(t) => stmts_parts(t.body, see); DExternFn(f) => stmts_parts(f.body, see); _ => () }
+  decl_says(d, fn(n) { hit = hit || lost.contains(n) })
   hit
 }
 
 ///|
-fn expr_lost(tc : TypeChecker, lost : Map[String, Bool], e : Expr) -> Bool {
-  let member = fn(n : String) -> Bool { lost.contains("." + n) || tc_method_lost(tc, n) }
-  let mut hit = match e {
-    EIdent(n, _) => lost.contains(n)
-    EPath(_, n, _) | EDotVariant(n, _, _) | EField(_, n, _) | EMethodCall(_, n, _, _) => member(n)
-    EIs(_, p, _) => pat_lost(lost, p)
-    _ => false
-  }
-  if e is EStructLit(_, _, fs, _) { for f in fs { hit = hit || member(f.name) } }
-  if e is EMatch(_, arms, _) { for a in arms { hit = hit || pat_lost(lost, a.pat) } }
-  expr_parts(e, fn(x) { hit = hit || expr_lost(tc, lost, x) })
-  hit
+/// `see` gets each name in the code of `d`: `x` of a value, `.x` of what is behind a type, a value or a package.
+fn decl_says(d : Decl, see : (String) -> Unit) -> Unit { decl_parts(d, fn(e) { expr_says(e, see) }) }
+
+///|
+/// `see` gets each expression that the code of `d` is made of, as `expr_parts`.
+fn decl_parts(d : Decl, see : (Expr) -> Unit) -> Unit {
+  if d is DConst(c) { see(c.value) }
+  decl_codes(d, fn(ps, _, body, _) {
+    for p in ps { if p.default_expr is Some(e) { see(e) } }
+    stmts_parts(body, see)
+  })
 }
 
 ///|
-fn pat_lost(lost : Map[String, Bool], p : Pattern) -> Bool {
-  let (name, sub) = match p { PVariant(_, n, ps, _, _) => (n, ps); PTuple(ps, _) => ("", ps); _ => ("", []) }
-  if lost.contains(name) || lost.contains("." + name) { return true }
-  for x in sub { if pat_lost(lost, x) { return true } }
-  false
+/// Runs `see` on each code in `d` that is run by a call: what it takes, returns and does, and where it is.
+fn decl_codes(d : Decl, see : (Array[Param], TypeExpr, Array[Stmt], Span) -> Unit) -> Unit {
+  for f in decl_fns(d) { see(f.params, f.ret_ty, body_at(f), f.span) }
+  match d {
+    DTest(t) => see(t.params, TyMissing(t.span), t.body, t.span)
+    DExternFn(f) => see(f.params, f.ret_ty, f.body, f.span)
+    _ => ()
+  }
+}
+
+///|
+/// The function that `d` is, or the methods in it.
+fn decl_fns(d : Decl) -> Array[FnDecl] { match d { DFn(f) => [f]; DImpl(i) => i.methods; _ => [] } }
+
+///|
+fn expr_says(e : Expr, see : (String) -> Unit) -> Unit {
+  match e {
+    EIdent(n, _) => see(n)
+    EPath(_, n, _) | EDotVariant(n, _, _) | EField(_, n, _) | EMethodCall(_, n, _, _) => see("." + n)
+    EIs(_, p, _) => pat_says(p, see)
+    EStructLit(_, _, fs, _) => { for f in fs { see("." + f.name) } }
+    EMatch(_, arms, _) => { for a in arms { pat_says(a.pat, see) } }
+    _ => ()
+  }
+  expr_parts(e, fn(x) { expr_says(x, see) })
+}
+
+///|
+fn pat_says(p : Pattern, see : (String) -> Unit) -> Unit {
+  if p is PVariant(_, n, _, _, _) { see(n); see("." + n) }
+  match p { PVariant(_, _, ps, _, _) | PTuple(ps, _) => { for x in ps { pat_says(x, see) } }; _ => () }
 }
 
 ///|

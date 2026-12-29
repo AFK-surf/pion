@@ -1163,14 +1163,16 @@ fn tc_err(
 }
 
 ///|
-/// `message`: the value of `e` is a `found`, and a `want` is needed. Told where `e` is, or `at`. What lacks
-/// `Some(...)` around it is told so; a `Result` may be wanted only for want of a `?` elsewhere.
+/// `message`: the value of `e` is a `found`, and a `want` is needed. Told where `e` is, or `at`. What lacks a
+/// `Some(...)`, around it or in its `Ok(...)`, is told so; a `Result` may be wanted only for want of a `?` elsewhere.
 fn tc_err_ty(
   tc : TypeChecker, env : Env, e : Expr, message : String, want : Ty, found : Ty, fixit : String, at? : Span,
 ) -> Unit {
-  let base = if want is TOption(_) && !fixit.starts_with("write `") { tc_wrap_hint(want, found, fixit) } else { fixit }
+  let lacks = (want is TOption(_) || want is TResult(_, _) && found is TResult(_, _)) && !fixit.starts_with("write `")
+  let base = if lacks { tc_wrap_hint(want, found, fixit) } else { fixit }
   let hint = tc_no_else_hint(tc, env, e, tc_shadow_hint(env, e, want, base))
   tc_err(tc, at.unwrap_or(expr_span(e)), "E_TYPE_MISMATCH", message, ty_to_string(want), ty_to_string(found), hint)
+  tc_sources(tc, env, e, want, had=found)
 }
 
 ///|
@@ -1255,6 +1257,7 @@ fn resolve_type_expr(
   te : TypeExpr,
   tparams : Array[String],
 ) -> Ty {
+  if tc.as_if is Some(_) && tc_ty_as_if(tc, te, tparams) is Some(ty) { return ty }
   match te {
     TyMissing(_) => TError
     TyTuple(elems, _) => {
@@ -5379,7 +5382,7 @@ fn check_rt_prim_call(
         _ => false
       }
       if !ty_compat(pty, aty) && !ro_imm_ok {
-        tc_builtin_arg_err(tc, args[i], i, name, pty, aty)
+        tc_builtin_arg_err(tc, env, args[i], i, name, pty, aty)
       }
     } else {
       let _ = check_expr(tc, env, args[i], None)
@@ -7032,7 +7035,7 @@ fn check_stmts_ex(
       }
     }
     if !is_last || !tail_used {
-      check_unhandled_result(tc, stmts[i], last_ty)
+      check_unhandled_result(tc, env, stmts[i], last_ty)
     }
     i = i + 1
   }
@@ -7058,7 +7061,7 @@ fn check_stmts_ex(
             TUnit | TError | TNever => ()
             TResult(_, _) => {
               if tail_used {
-                check_unhandled_result(tc, stmts[stmts.length() - 1], last_ty)
+                check_unhandled_result(tc, env, stmts[stmts.length() - 1], last_ty)
               }
               last_ty = TUnit
             }
@@ -7622,16 +7625,35 @@ fn tc_check_open_fn_values(tc : TypeChecker, m : CheckMark, more : Bool) -> Bool
 }
 
 ///|
+/// The type that `text` is in `file`.
+fn type_expr_of(file : String, text : String) -> TypeExpr {
+  let lexed = lex_raw(file, text)
+  p_parse_type_expr(parser_new(file, text, lexed.tokens, lexed.diagnostics, PARSE_NEST_LIMIT))
+}
+
+///|
 /// `ty` as it is written at `sp`, or `""` if it cannot be, or if that would be another type there:
 /// one of the type parameters `around` may have the name of a struct in it.
 fn tc_ty_as_written(tc : TypeChecker, ty : Ty, around : Array[String], sp : Span) -> String {
   let text = tc_render_ty_for_file(tc, ty, sp.file).unwrap_or("")
-  let lexed = lex_raw(sp.file, text)
-  let te = p_parse_type_expr(parser_new(sp.file, text, lexed.tokens, lexed.diagnostics, PARSE_NEST_LIMIT))
   let mark = tc.diagnostics.length()
-  let same = ty_exact_eq(resolve_type_expr(tc, te, around), ty) && tc.diagnostics.length() == mark
+  let same = ty_exact_eq(resolve_type_expr(tc, type_expr_of(sp.file, text), around), ty) && tc.diagnostics.length() == mark
   tc_drop_diags(tc, mark)
   if same { text } else { "" }
+}
+
+///|
+/// The type that what is written as `te` is taken to be (`as_if.pion`). It stays as it is if that would be another one where it is
+/// written, within the type parameters `around`.
+fn tc_ty_as_if(tc : TypeChecker, te : TypeExpr, around : Array[String]) -> Option[Ty] {
+  let (tys, sp) = (tc.as_if?, type_expr_span(te))
+  let ty = tys.get(span_key(sp))?
+  let whole = ty_default_holes(ty_part_as(ty, ty_like_none(), TInt))
+  // The text has places of its own, which are not those in the file.
+  tc.as_if = None
+  let other = tc_render_ty_for_file(tc, whole, sp.file) is Some(_) && tc_ty_as_written(tc, whole, around, sp) == ""
+  tc.as_if = Some(tys)
+  if other { None } else { Some(ty) }
 }
 
 ///|
@@ -8982,7 +9004,10 @@ fn tc_undo_check(tc : TypeChecker, m : CheckMark, env~ : Option[Env] = None) -> 
 }
 
 ///|
-fn tc_decl_mark(tc : TypeChecker) -> CheckMark {
+/// Begins the check of `d`, or of a method in it.
+fn tc_decl_mark(tc : TypeChecker, d : Decl) -> CheckMark {
+  tc.decl = Some(d)
+  tc.local_names = None
   tc.late_again = false
   tc.decl_diags = tc.diagnostics.length()
   tc_check_mark(tc)
@@ -9330,28 +9355,22 @@ fn ty_contains_never(t : Ty) -> Bool {
 }
 
 ///|
-fn check_unhandled_result(tc : TypeChecker, stmt : Stmt, ty : Ty) -> Unit {
-  match stmt {
-    SExpr(_, sp) =>
-      match ty {
-        TResult(_, _) => {
-          tc_err(
-            tc,
-            sp,
-            "E_UNHANDLED_RESULT",
-            "value of type `" +
-            ty_to_string(ty) +
-            "` is silently discarded",
-            "handled Result",
-            ty_to_string(ty),
-            "handle the Result with `match`, `?`, or explicitly discard with `let _ = ...`",
-          )
-          tc_add_edit(tc, text_edit_insert_maybe(sp, 0, "let _ = "))
-        }
-        _ => ()
-      }
-    _ => ()
+fn check_unhandled_result(tc : TypeChecker, env : Env, stmt : Stmt, ty : Ty) -> Unit {
+  if stmt is SExpr(e, sp) && ty is TResult(ok, _) {
+    tc_err_unhandled(tc, env, sp, e, ok, ty, "let _ = ...")
+    let mut lacks = false
+    for s in tc_last_sources(tc, sp).unwrap_or([]) { lacks = lacks || s.kind is SrcTry }
+    if !lacks { tc_add_edit(tc, text_edit_insert_maybe(sp, 0, "let _ = ")) }
   }
+}
+
+///|
+/// The `Result` that `e` gives, a `ty`, holds an error, or an `ok`, and nothing looks at it.
+fn tc_err_unhandled(tc : TypeChecker, env : Env, at : Span, e : Expr, ok : Ty, ty : Ty, drop : String) -> Unit {
+  let found = ty_to_string(ty)
+  tc_err(tc, at, "E_UNHANDLED_RESULT", "value of type `" + found + "` is silently discarded", "handled Result", found,
+    "handle it with `match`, or drop the error with `" + drop + "`")
+  tc_sources(tc, env, e, ok, had=ty)
 }
 
 ///|
@@ -9745,8 +9764,7 @@ fn check_cond_with_bindings(
   // Iterative post-order traversal over `&&` trees to preserve exact left-to-right
   // `EIs` binding order and diagnostics without overflowing the native stack.
   let f_state : Array[Int] = []
-  let f_rhs : Array[Expr] = []
-  let f_sp : Array[Span] = []
+  let f_and : Array[(Expr, Expr, Span)] = []
   let f_lty : Array[Ty] = []
   let mut cur = cond
   let mut has_val = false
@@ -9756,8 +9774,7 @@ fn check_cond_with_bindings(
       match cur {
         EBinary("&&", lhs, rhs, sp) => {
           f_state.push(0)
-          f_rhs.push(rhs)
-          f_sp.push(sp)
+          f_and.push((lhs, rhs, sp))
           f_lty.push(TError)
           cur = lhs
           continue
@@ -9778,7 +9795,7 @@ fn check_cond_with_bindings(
           } else {
             false
           }
-          ignore(try_bind_pattern(tc, env, pat, sty))
+          ignore(try_bind_pattern(tc, env, pat, scrut, sty))
           tc_note_src(tc, env, pat, scrut, sty, false, false)
           region_bind_pattern(tc, env, pat, scrut)
           env.pat_bind_fresh = saved_pbf
@@ -9803,15 +9820,14 @@ fn check_cond_with_bindings(
     if f_state[idx] == 0 {
       f_state[idx] = 1
       f_lty[idx] = cur_ty
-      cur = f_rhs[idx]
+      cur = f_and[idx].1
       has_val = false
     } else {
       let lty = f_lty[idx]
       let rty = cur_ty
-      let sp = f_sp[idx]
+      let (lhs, rhs, sp) = f_and[idx]
       let _ = f_state.pop()
-      let _ = f_rhs.pop()
-      let _ = f_sp.pop()
+      let _ = f_and.pop()
       let _ = f_lty.pop()
       if !ty_compat(TBool, lty) || !ty_compat(TBool, rty) {
         tc_err(
@@ -9823,6 +9839,7 @@ fn check_cond_with_bindings(
           ty_to_string(lty) + " && " + ty_to_string(rty),
           "use boolean operands with `&&`",
         )
+        if ty_compat(TBool, lty) { tc_sources(tc, env, rhs, TBool, had=rty) } else { tc_sources(tc, env, lhs, TBool, had=lty) }
       }
       cur_ty = TBool
       if tc.record_types {
@@ -9871,12 +9888,17 @@ fn check_let(
   let mut bind_open = false
   let mut final_ty = match ann_opt {
     Some(ann) => {
+      if tc.diagnostics.length() > init_diag_mark {
+        let fits = if tc_ends_ty(tc, env, init_diag_mark, init) is Some(ty) { src_misfit(ann, ty) } else { None }
+        tc_wanted_by(tc, init_diag_mark, init, fn(out, ty) { src_add(tc, out, SrcDecl, "`" + name + "`", ty_expr, true, ann, ty, fits=fits) })
+      }
       if !ty_compat(ann, init_ty) {
-        tc_err_ty(tc, env, init, "type mismatch in `let " + name + "`", ann, init_ty, "change the initializer or the type annotation to `" + ty_to_string(ann) + "`", at=sp)
+        tc_err_ty(tc, env, init, "type mismatch in `let " + name + "`", ann, init_ty, "give it a value of type `" + ty_to_string(ann) + "`", at=sp)
+        tc_own_source(tc, sp, name, ty_expr, ann, init, init_ty)
       }
       ann
     }
-    None => init_ty
+    None => if tc.as_if is Some(tys) && tys.get(span_key(sp)) is Some(ty) { ty } else { init_ty }
   }
   match ann_opt {
     None =>
@@ -10458,7 +10480,7 @@ fn check_stmt(
       let final_ty = match ann_opt {
         Some(ann) => {
           if !ty_compat(ann, init_ty) {
-            tc_err_ty(tc, env, init, "type mismatch in tuple destructuring `let (...)`", ann, init_ty, "change the initializer or the type annotation to `" + ty_to_string(ann) + "`", at=sp)
+            tc_err_ty(tc, env, init, "type mismatch in tuple destructuring `let (...)`", ann, init_ty, "give it a value of type `" + ty_to_string(ann) + "`", at=sp)
           }
           ann
         }
@@ -10528,6 +10550,7 @@ fn check_stmt(
             ty_to_string(final_ty),
             "destructure a tuple value or use a plain `let x = ...` binding",
           )
+          tc_sources(tc, env, init, TTuple(Array::make(names.length(), TError)), had=final_ty)
         }
       }
       if lost {
@@ -10547,6 +10570,7 @@ fn check_stmt(
               let is_pending = tc_is_infer_pending(tc, b.decl_span)
               let a_err_mark = tc.diagnostics.length()
               let rty = check_expr(tc, env, rhs, if is_pending { None } else { Some(b.ty) })
+              tc_store_wanted(tc, env, a_err_mark, rhs, lhs)
               check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
               if env.track_unique {
                 let r_fresh = env.last_expr_fresh
@@ -10560,6 +10584,7 @@ fn check_stmt(
               }
               if !ty_compat(b.ty, rty) {
                 tc_err_ty(tc, env, rhs, "type mismatch in assignment to `" + name + "`", b.ty, rty, "assign a value of type `" + ty_to_string(b.ty) + "`", at=sp)
+                tc_store_sources(tc, env, lhs, rty)
               } else if !is_pending && ty_has_unresolved(b.ty) {
                 let src = tc_find_src(tc, env, name)
                 if src >= 0 && !tc_refine_src(tc, env, src, rty, "type mismatch in assignment to `" + name + "`") { tc_hole_err(tc, lhs, rty) }
@@ -10793,7 +10818,10 @@ fn check_stmt(
                                   qt_record_expr(tc, env, osp, "EIdent", cand_ty, false, TError)
                                   qt_record_expr(tc, env, lsp, "EField", inst_fty, false, TError)
                                 }
-                                if !ty_compat(inst_fty, rty) { tc_err_ty(tc, env, rhs, "type mismatch in assignment", inst_fty, rty, "assign a value of type `" + ty_to_string(inst_fty) + "`", at=sp) }
+                                if !ty_compat(inst_fty, rty) {
+                                  tc_err_ty(tc, env, rhs, "type mismatch in assignment", inst_fty, rty, "assign a value of type `" + ty_to_string(inst_fty) + "`", at=sp)
+                                  tc_store_sources(tc, env, lhs, rty)
+                                }
                               } else {
                                 let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
                                 tc.infer_pending.remove(dk)
@@ -10806,6 +10834,7 @@ fn check_stmt(
                                 }
                                 if !ty_has_unresolved(cur_fty) && !ty_compat(cur_fty, rty) {
                                   tc_err_ty(tc, env, rhs, "type mismatch in assignment", cur_fty, rty, "assign a value of type `" + ty_to_string(cur_fty) + "`", at=sp)
+                                  tc_store_sources(tc, env, lhs, rty)
                                 } else if tc.diagnostics.length() == a_err_mark {
                                   tc_err(
                                     tc,
@@ -10840,6 +10869,7 @@ fn check_stmt(
             let rty = check_stored(tc, env, lhs, obj, rhs, Some(lty), uniq_hold(env, sv_n))
             if !ty_compat(lty, rty) {
               tc_err_ty(tc, env, rhs, "type mismatch in assignment", lty, rty, "assign a value of type `" + ty_to_string(lty) + "`", at=sp)
+              tc_store_sources(tc, env, lhs, rty)
             } else {
               tc_refine_store(tc, env, lhs, obj, lty, rty)
             }
@@ -10876,6 +10906,7 @@ fn check_stmt(
                 ty_to_string(oty),
                 "convert to a mutable `Array` with `.to_array()` before modifying elements",
               )
+              tc_sources(tc, env, obj, TArray(elem))
               elem
             }
             TArray(elem) | TFixedArray(elem) => {
@@ -10888,7 +10919,10 @@ fn check_stmt(
               if env.track_unique && (!uniq_ty_builtin_eq(kty) || !ty_is_pure_immut_send(tc, kty)) {
                 uniq_invalidate_place(env, obj)
               }
-              if !ty_compat(kty, ity) { tc_err_ty(tc, env, idx, "map index key type mismatch", kty, ity, "use a key of type `" + ty_to_string(kty) + "`", at=lsp) }
+              if !ty_compat(kty, ity) {
+                tc_err_ty(tc, env, idx, "map index key type mismatch", kty, ity, "use a key of type `" + ty_to_string(kty) + "`", at=lsp)
+                tc_key_source(tc, env, obj, ity, vty)
+              }
               tc_refine_map_key(tc, env, obj, oty, ity, TError)
               vty
             }
@@ -10907,6 +10941,7 @@ fn check_stmt(
                 ty_to_string(oty),
                 "convert to a mutable `Bytes` with `.to_bytes()` before modifying bytes",
               )
+              tc_sources(tc, env, obj, TBytes)
               TByte
             }
             TError => {
@@ -10915,7 +10950,7 @@ fn check_stmt(
               TError
             }
             _ => {
-              let _ = check_expr(tc, env, idx, None)
+              let ity = check_expr(tc, env, idx, None)
               tc_err(
                 tc,
                 lsp,
@@ -10925,6 +10960,7 @@ fn check_stmt(
                 ty_to_string(oty),
                 "index-assign only into mutable collections",
               )
+              tc_any_sources(tc, env, obj, tys_indexed(ity, true))
               TError
             }
           }
@@ -10936,7 +10972,10 @@ fn check_stmt(
           }
           let rty = check_stored(tc, env, lhs, obj, rhs, Some(lty), held)
           if ty_compat(lty, rty) { tc_refine_store(tc, env, lhs, obj, lty, rty) }
-          if !ty_compat(lty, rty) { tc_err_ty(tc, env, rhs, "type mismatch in assignment", lty, rty, "assign a value of type `" + ty_to_string(lty) + "`", at=sp) }
+          if !ty_compat(lty, rty) {
+            tc_err_ty(tc, env, rhs, "type mismatch in assignment", lty, rty, "assign a value of type `" + ty_to_string(lty) + "`", at=sp)
+            tc_store_sources(tc, env, lhs, rty)
+          }
         }
         _ => {
           // Only `x`, `x.field` and `a[i]` are places; anything else (a call,
@@ -11035,6 +11074,7 @@ fn check_stmt(
                 ty_to_string(oty),
                 "convert to a mutable `Array` with `.to_array()` before modifying elements",
               )
+              tc_sources(tc, env, obj, TArray(elem))
               elem
             }
             TArray(elem) | TFixedArray(elem) => {
@@ -11046,7 +11086,10 @@ fn check_stmt(
               if env.track_unique && (!uniq_ty_builtin_eq(kty) || !ty_is_pure_immut_send(tc, kty)) {
                 uniq_invalidate_place(env, obj)
               }
-              if !ty_compat(kty, ity) { tc_err_ty(tc, env, idx, "map index key type mismatch", kty, ity, "use a key of type `" + ty_to_string(kty) + "`", at=lsp) }
+              if !ty_compat(kty, ity) {
+                tc_err_ty(tc, env, idx, "map index key type mismatch", kty, ity, "use a key of type `" + ty_to_string(kty) + "`", at=lsp)
+                tc_key_source(tc, env, obj, ity, vty)
+              }
               tc_refine_map_key(tc, env, obj, oty, ity, TError)
               vty
             }
@@ -11065,6 +11108,7 @@ fn check_stmt(
                 ty_to_string(oty),
                 "convert to a mutable `Bytes` with `.to_bytes()` before modifying bytes",
               )
+              tc_sources(tc, env, obj, TBytes)
               TByte
             }
             TError => {
@@ -11073,7 +11117,7 @@ fn check_stmt(
               TError
             }
             _ => {
-              let _ = check_expr(tc, env, idx, None)
+              let ity = check_expr(tc, env, idx, None)
               tc_err(
                 tc,
                 lsp,
@@ -11083,6 +11127,7 @@ fn check_stmt(
                 ty_to_string(oty),
                 "index-assign only into mutable collections",
               )
+              tc_any_sources(tc, env, obj, tys_indexed(ity, true))
               TError
             }
           }
@@ -11102,31 +11147,15 @@ fn check_stmt(
       }
       let rty = check_expr(tc, env, rhs, Some(lty))
       uniq_unhold(held)
+      // `%=` is for integers only.
+      let kind = if op == "%" { "int" } else { op_kind(op) }
       if !ty_compat(lty, rty) {
         tc_err_ty(tc, env, rhs, "type mismatch in compound assignment `" + op + "=`", lty, rty, "use a right-hand side of type `" + ty_to_string(lty) + "`", at=sp)
+        if op_ty_satisfies(tc, kind, rty) { tc_store_sources(tc, env, lhs, rty) }
       } else {
         if lty is TError { tc_refine_compound(tc, env, op, lhs, rhs, rty) }
-        let valid_op = match lty {
-          TInt | TInt64 | TUInt | TUInt64 | TInt8 | TByte | TError | TNever => true
-          TDouble | TFloat => op == "+" || op == "-" || op == "*" || op == "/"
-          TString => op == "+"
-          TParam(_) => {
-            if op == "+" {
-              op_tparams_record(tc, env, "add", lty)
-              true
-            } else if op == "-" || op == "*" || op == "/" {
-              op_tparams_record(tc, env, "num", lty)
-              true
-            } else if op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
-              op_tparams_record(tc, env, "int", lty)
-              true
-            } else {
-              false
-            }
-          }
-          _ => false
-        }
-        if !valid_op {
+        op_tparams_record(tc, env, kind, lty)
+        if !op_ty_satisfies(tc, kind, lty) {
           tc_err(
             tc,
             sp,
@@ -11136,6 +11165,7 @@ fn check_stmt(
             ty_to_string(lty),
             "use a supported operand type for `" + op + "=`",
           )
+          tc_compound_sources(tc, env, lhs, rhs, rty, kind)
         }
       }
       TUnit
@@ -11307,6 +11337,7 @@ fn check_stmt(
       }
       if valid_start && !ty_compat(sty, ety) {
         tc_err_ty(tc, env, end_e, "`for ... in start..end` range bounds must have the same type", sty, ety, "make both range bounds `" + ty_to_string(sty) + "`", at=sp)
+        if ety is TInt || ety is TInt64 { tc_sources(tc, env, start_e, ety) }
       }
       let loop_var_ty = if valid_start { sty } else { TInt }
       env_push(env)
@@ -11342,6 +11373,7 @@ fn check_stmt(
             ty_to_string(ity),
             tc_for_in_hint(ity, iter_e),
           )
+          tc_any_sources(tc, env, iter_e, [TArray(TError), TFixedArray(TError), TImmArray(TError)], had=ity)
           TError
         }
       }
@@ -11409,13 +11441,17 @@ fn check_stmt(
         TError => None
         _ => Some(env.ret_ty)
       }
+      // The function that says what is returned here.
+      let of = if env.closure_scope_floor == 0 && tc.decl is Some(DFn(fd)) { Some(fd) } else { None }
       let rty = match opt {
         Some(e) => {
           match env.mutex_store_returns {
             Some(rets) => mutex_mark_store_returns(e, rets)
             None => ()
           }
+          let mark = tc.diagnostics.length()
           let ret_ty = check_expr(tc, env, e, exp_r)
+          if tc.diagnostics.length() > mark && of is Some(fd) { tc_wanted_by(tc, mark, e, fn(out, ty) { src_ret(tc, out, fd, env.ret_ty, ty) }) }
           if tc_hole_ty(tc, e) is Some(_) { env.open_rets.push(e) }
           match env.region_st {
             Some(st) if env.mutex_store_returns is None => region_returns(st, reg_of(tc, env, st, e))
@@ -11432,6 +11468,7 @@ fn check_stmt(
           None => tc_err(tc, sp, "E_TYPE_MISMATCH", "return type mismatch", ty_to_string(env.ret_ty), "Unit", fixit)
         }
         tc_mend_given(tc, sp, "ret", env.ret_ty, rty)
+        if of is Some(fd) && tc_last_sources(tc, sp) is Some(out) { src_ret(tc, out, fd, env.ret_ty, rty) }
       }
       match env.inferred_ret {
         None =>

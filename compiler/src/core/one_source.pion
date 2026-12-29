@@ -1,0 +1,183 @@
+///|
+// Reports that one change of a declared type mends. When values of another type than is wanted have their types
+// from the same declaration (`Diagnostic.sources`), they are one report, which names it and the type it would need.
+
+///|
+/// A report, those that are one with it, the sources that all of them have, the types that it names for some, and whether it has
+/// become one with another.
+struct OneReport {
+  mut d : Diagnostic
+  also : Array[Diagnostic]
+  mut sources : Array[TypeSource]
+  named : Array[TyNamed]
+  mut gone : Bool
+}
+
+///|
+/// The reports, by their number, that would not be there if `src` were one of `want`. It is a `guess`, or `fits` as it
+/// is, or `asks` for more than that, if that is so for each.
+struct SourceUsers {
+  src : TypeSource
+  mut want : Array[Ty]
+  mut guess : Bool
+  mut asks : Bool
+  mut fits : Bool
+  of : Array[Int]
+}
+
+///|
+/// Makes those of `rs` one that share a declaration, and may want the same type there: as many as can be at a time.
+fn reports_join_sources(tc : TypeChecker, rs : Array[OneReport]) -> Unit {
+  let missed = tries_missed(rs)
+  let all : Array[SourceUsers] = []
+  let of_key : Map[String, Array[Int]] = Map([])
+  // For each report, which of `all` each of its sources is.
+  let has : Array[Array[Int]] = []
+  for r in rs { has.push(Array::make(r.sources.length(), -1)) }
+  // One that leaves open which type it wants goes with most others: these come last.
+  for open in 0..<3 {
+    for i, r in rs {
+      for k, s in r.sources {
+        if s.kind is SrcOpen || (if s.want.is_empty() { 2 } else if s.want.length() == 1 { 0 } else { 1 }) != open { continue }
+        let of = match of_key.get(src_key(s)) { Some(of) => of; None => { let of : Array[Int] = []; of_key.set(src_key(s), of); of } }
+        let mut to = -1
+        for c in of { if (to < 0 || all[c].of.length() > all[to].of.length()) && all[c].src.off == s.off && wants_both(all[c].want, s.want) is Some(_) { to = c } }
+        if to < 0 {
+          to = all.length()
+          all.push(SourceUsers::{ src: s, want: s.want, guess: s.guess, asks: true, fits: true, of: [] })
+          of.push(to)
+        }
+        all[to].of.push(i)
+        all[to].want = wants_both(all[to].want, s.want).unwrap_or(s.want)
+        all[to].guess = all[to].guess && s.guess
+        all[to].asks = all[to].asks && s.asks
+        all[to].fits = all[to].fits && s.fits is Some(true)
+        has[i][k] = to
+      }
+    }
+  }
+  users_apart(rs, all, has, missed)
+  let left : Array[Int] = []
+  for u in all { left.push(if u.guess && u.want.length() > 1 { 0 } else { u.of.length() }) }
+  let joined = Array::make(rs.length(), false)
+  while true {
+    let mut most = 1
+    let mut at = -1
+    for c, n in left { if n > most { most = n; at = c } }
+    if at < 0 { break }
+    let of = all[at].of.copy()
+    of.sort()
+    let users : Array[Int] = []
+    for i in of { if !has[i].is_empty() { users.push(i) } }
+    let first = users[0]
+    let shared : Array[SourceUsers] = []
+    for c in has[first] {
+      let mut by_all = c >= 0
+      for i in users { by_all = by_all && has[i].contains(c) }
+      if by_all { shared.push(all[c]) }
+    }
+    report_join(tc, rs, users, shared, missed)
+    for i in users {
+      let told : Array[Int] = []
+      for c in has[i] { if c >= 0 && !told.contains(c) { told.push(c); left[c] = left[c] - 1 } }
+      rs[i].gone = i != first
+      joined[i] = true
+      has[i] = []
+    }
+  }
+  for i, r in rs { if !joined[i] { report_alone(tc, r, missed) } }
+}
+
+///|
+/// Where no type is named for one of `all`, nothing shows that one change would mend all of its users (`as_if.pion`). Those that take
+/// any value of the one type or lack a `?` stay together then, and of the others those that say the same.
+fn users_apart(rs : Array[OneReport], all : Array[SourceUsers], has : Array[Array[Int]], missed : Map[String, Option[LocalVar]]) -> Unit {
+  for c in 0..<all.length() {
+    let u = all[c]
+    if !u.fits && !(want_shown(u.src, u.want) is TError) { continue }
+    let of = u.of.copy()
+    u.of.clear()
+    let by : Map[String, Int] = Map([])
+    for i in of {
+      let k = has[i].index_of(c).unwrap_or(0)
+      let s = rs[i].sources[k]
+      let says = if s.asks && !report_lacks_try(rs[i], missed) { rs[i].d.message } else { "" }
+      let to = by.get(says).unwrap_or(if by.length() == 0 { c } else { all.length() })
+      if to == all.length() { all.push(SourceUsers::{ ..u, src: s, of: [] }) }
+      by.set(says, to)
+      all[to].of.push(i)
+      all[to].asks = says != ""
+      has[i][k] = to
+    }
+  }
+}
+
+///|
+/// The reports `users` become the first of them, which names what is `all`: the nearest and the last that may be changed.
+/// If each of the reports lacks a `?`, or each of `all` fits as it is, then what is wrong is each of the places: what mends
+/// one of them stays, and the report says what the nearest declaration is, unless one `?` is enough for all.
+fn report_join(tc : TypeChecker, rs : Array[OneReport], users : Array[Int], all : Array[SourceUsers], missed : Map[String, Option[LocalVar]]) -> Unit {
+  let r = rs[users[0]]
+  let mut lack = true
+  for i in users { lack = lack && report_lacks_try(rs[i], missed) }
+  let change : Array[SourceUsers] = []
+  for s in all { if !lack && !s.fits && !(s.src.kind is SrcTry) && !(want_shown(s.src, s.want) is TError) { change.push(s) } }
+  let each = change.is_empty()
+  let at : Array[String] = []
+  for i in users { at.extend(report_places(rs[i])) }
+  let one = Diagnostic::{ ..r.d, edits: [] }
+  let mut fixit = r.d.fixit
+  let mut own : Array[String] = []
+  for i in users {
+    for e in rs[i].d.edits { if each || e.applicability != "maybe" { report_edit(one, e) } }
+    if each {
+      let say = report_own(tc, rs[i], missed, one)
+      if own.is_empty() { own = say }
+    }
+  }
+  for i in users {
+    if i != users[0] {
+      r.also.push(rs[i].d)
+      r.also.extend(rs[i].also)
+      r.named.extend(rs[i].named)
+    }
+  }
+  for x in own { fixit = fixit_or(fixit, x) }
+  for k, s in change {
+    let last = k == change.length() - 1
+    if k == 0 || last { fixit = fixit_or(fixit, src_shown(tc, s.src, s.want, r.d.file)); src_name_ty(r, s.src, s.want, at, last && src_edit(tc, one, s.src, s.want)) }
+  }
+  if each {
+    for s in all {
+      if s.src.kind is SrcTry && src_settled(s.src, missed) { break }
+      if s.src.kind is SrcTry { continue }
+      let is_ = if s.src.kind is SrcRet { " returns `" } else { " is of type `" }
+      let not_ = if s.asks || s.want.length() != 1 { "" } else { ", not `" + ty_shown(s.want[0]) + "`" }
+      fixit = fixit + (if fixit.ends_with("?") { " " } else { "; " }) + src_named(tc, s.src, r.d.file) + tc_display_diag_str(tc, is_ + ty_to_string(s.src.had) + "`" + not_)
+      break
+    }
+  }
+  r.d = Diagnostic::{ ..one, fixit: fixit }
+}
+
+///|
+/// The places that `r` is about.
+fn report_places(r : OneReport) -> Array[String] {
+  let at = [diag_span_key(r.d)]
+  for d in r.also { at.push(diag_span_key(d)) }
+  at
+}
+
+///|
+/// Adds `e` to the edits of `d`, unless it has that, or one that writes over the same text.
+fn report_edit(d : Diagnostic, e : TextEdit) -> Unit {
+  for x in d.edits { if edits_touch(x, e) || x.line == e.line && x.col == e.col && tc_edit_key(x) == tc_edit_key(e) { return } }
+  d.edits.push(e)
+}
+
+///|
+/// Whether both write over the same text: in `f(1, f(2, 3))` what is too much in one call is within the other's.
+fn edits_touch(a : TextEdit, b : TextEdit) -> Bool {
+  let before = fn(l : Int, c : Int, m : Int, d : Int) -> Bool { l < m || l == m && c < d }
+  a.file == b.file && before(a.line, a.col, b.end_line, b.end_col) && before(b.line, b.col, a.end_line, a.end_col)
+}

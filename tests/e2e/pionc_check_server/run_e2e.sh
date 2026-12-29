@@ -88,6 +88,31 @@ assert json.dumps(r_b_srv["diagnostics"], separators=(",", ":")) == json.dumps(j
 with open(os.path.join(app_dir, "src", "main.pion"), "w") as f:
     f.write(src_a)
 
+# (a2) An edit whose place shows only in the text of the file: the server, which has that file parsed already, gives it as well
+with_edits = {
+    "a declared type": 'struct P { a : Array[ Int ] }\nfn f(p : P) -> String { p.a }\nfn g(p : P) -> String { p.a }\n',
+    "a `?`": 'fn part(s : String) -> Result[Int, String] { if s == "" { Err("empty") } else { Ok(1) } }\n'
+             'fn both(s : String) -> Result[Int, String] {\n  let n = part(s)\n  Ok(n + 1)\n}\n',
+    "a method of two traits": 'trait A { fn get(self : Self) -> Int }\ntrait B { fn get(self : Self) -> Int }\n'
+                              'impl A for Int { fn get(self : Int) -> Int { 1 } }\nimpl B for Int { fn get(self : Int) -> Int { 2 } }\n'
+                              'fn f(n : Int) -> Int { n.get() }\n',
+    "a function as a value": 'fn same[T](x : T) -> T { x }\nfn f[T](y : T) -> T {\n  let g = same\n  y\n}\n',
+    "a lock": 'pub fn f(m : Mutex[Array[Int]]) -> Unit {\n  let v = m.lock()\n  v.push(1)\n  m.unlock()\n}\n',
+}
+for what, broken in with_edits.items():
+    text = broken + "fn main() -> Int { 0 }\n"
+    with open(os.path.join(app_dir, "src", "main.pion"), "w") as f:
+        f.write(text)
+    want = json.loads(run_check_json(env_cold)[1])["diagnostics"]
+    assert any(d.get("edits") for d in want), f"{what}: no edit in {want}"
+    for more in ({}, {"include_types": True}):
+        got = json.loads(rpc(s1, json.dumps({"files": {"src/main.pion": text}, **more})))["diagnostics"]
+        assert got == want, f"{what}, {more}:\nserver={got}\ncli={want}"
+    q = subprocess.run([pionc, "query", "types", "--json", app_dir], capture_output=True, text=True, env=env_cold)
+    assert json.loads(q.stdout)["diagnostics"] == want, f"{what}: query types={q.stdout}\ncli={want}"
+with open(os.path.join(app_dir, "src", "main.pion"), "w") as f:
+    f.write(src_a)
+
 # 50-round A -> B -> A stability (stateless overlay + no ImportedPkg mutation)
 dig_a_ref = hashlib.sha256(rpc(s1, json.dumps({"files": {"src/main.pion": src_a}, "include_types": True})).encode()).hexdigest()
 dig_b_ref = hashlib.sha256(rpc(s1, json.dumps({"files": {"src/main.pion": src_b}, "include_types": True})).encode()).hexdigest()

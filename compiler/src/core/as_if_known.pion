@@ -1,0 +1,166 @@
+///|
+// What the checks with types that are not declared (`as_if.pion`) show of the types that a report names: which would not do, and what
+// is to be where a type leaves something open, as `Array[_]` does.
+
+///|
+/// For the declaration `src` a `want` among `TypeSource.want` is out, or has to be the type `is_`.
+struct TyKnown {
+  src : TypeSource
+  want : Ty
+  is_ : Option[Ty]
+}
+
+///|
+fn ty_off(t : TyNamed, want : Ty) -> TyKnown { TyKnown::{ src: t.src, want: want, is_: None } }
+
+///|
+/// Stands for what a type leaves open: a struct without anything, which no program can name.
+fn ty_like_none() -> Ty { TStruct("_", []) }
+
+///|
+/// It can be compared: no report says which types can.
+fn tc_add_like_none(tc : TypeChecker) -> Unit {
+  let at = span_empty()
+  let decl = StructDecl::{
+    is_pub: false, is_val: false, derive_eq: true, derive_json: false, derive_show: false, derive_tree: false, derive_span: at, json: None,
+    name: "_", type_params: [], fields: [], span: at, end_span: at,
+  }
+  tc.structs.set("_", StructInfo::{ decl: decl, field_names: [], field_muts: [], field_privs: [], field_tys: [] })
+}
+
+///|
+/// Whether what would not do for any type that `a` may be would not for `b`: it leaves no more open.
+fn ty_covers(a : Ty, b : Ty) -> Bool { src_same_want(a, b) && ty_exact_eq(ty_prefer_concrete(a, b), b) }
+
+///|
+/// What is found as if all of `named` were declared. It is `known` of those that would not do.
+fn tys_try(as_if : AsIf, named : Array[TyNamed], known : Array[TyKnown]) -> Array[Diagnostic] {
+  let tys : Map[String, Ty] = Map([])
+  for t in named { tys.set(src_key(t.src), t.ty) }
+  // `TError` stands for any type.
+  guard as_if_found(as_if, tys) is Some(then) else { for t in named { known.push(ty_off(t, TError)) }; return [] }
+  let first = known.length()
+  tys_off(as_if, named, then, known)
+  // One is a guess in part where what is wanted leaves something open (`want_shown`): the places say then what would do.
+  let open : Array[TyNamed] = []
+  for t in named { if ty_has_unresolved(t.want) { open.push(TyNamed::{ ..t, ty: t.want }) } }
+  let does = tys_take(as_if, open, then)
+  for i in first..<known.length() {
+    let x = known[i]
+    if does.get(src_key(x.src)) is Some(tys) && tys.length() == 1 && !ty_covers(tys[0], x.want) { known[i] = TyKnown::{ ..x, is_: Some(tys[0]) } }
+  }
+  then
+}
+
+///|
+/// What leaves something `open` is checked as if a type that is like no other were there, with all that the `edits` declare: each
+/// place that does not take any type there says what it takes. What does for all of them is asked in the same way, and where several
+/// do, the first. It is `known` in the end what it has to be, or that a type of that form is not shown to do: the last check tells
+/// something that is not found `then`, with the edits alone.
+fn tys_ask(as_if : AsIf, edits : Array[TyNamed], then : Array[Diagnostic], open : Array[TyNamed], known : Array[TyKnown]) -> Unit {
+  let now = as_if.now.copy()
+  for d in then { now.set(diag_span_key(d), true) }
+  let as_if = AsIf::{ ..as_if, now: now }
+  // For each declaration the type that is tried, and what it has to be: the same unless several would do.
+  let (tys, is_) : (Map[String, Ty], Map[String, Ty]) = (Map([]), Map([]))
+  for t in edits { tys.set(src_key(t.src), t.ty) }
+  for t in open { is_.set(src_key(t.src), t.ty) }
+  let mut tried = open
+  while tried.length() > 0 {
+    for t in tried { tys.set(src_key(t.src), ty_part_as(t.ty, TError, ty_like_none())) }
+    // `TError` stands for any type.
+    guard as_if_found(as_if, tys) is Some(found) else { for t in tried { known.push(ty_off(t, TError)) }; return }
+    let does = tys_take(as_if, tried, found)
+    let next : Array[TyNamed] = []
+    let mut more = false
+    for t in tried {
+      let k = src_key(t.src)
+      let does = does.get(k).unwrap_or([])
+      more = more || !(does.length() > 0 && ty_covers(does[0], t.ty))
+      if does.is_empty() { tys.remove(k); known.push(ty_off(t, t.want)); continue }
+      if does.length() == 1 && is_.get(k) is Some(i) && ty_exact_eq(i, t.ty) { is_.set(k, does[0]) }
+      next.push(TyNamed::{ ..t, ty: does[0] })
+    }
+    if !more { tys_off(as_if, tried, found, known); break }
+    tried = next
+  }
+  // Of one that would not do either way that is what is known first (`tys_known`).
+  for t in open { if is_.get(src_key(t.src)) is Some(i) && !ty_exact_eq(i, t.ty) { known.push(TyKnown::{ src: t.src, want: t.want, is_: Some(i) }) } }
+}
+
+///|
+/// What each of `tried` can be by what is `found` with it, at the places that it is to mend and where nothing is told now.
+fn tys_take(as_if : AsIf, tried : Array[TyNamed], found : Array[Diagnostic]) -> Map[String, Array[Ty]] {
+  let (ty, does, at) : (Map[String, Ty], Map[String, Array[Ty]], Map[String, Bool]) = (Map([]), Map([]), Map([]))
+  for t in tried { ty.set(src_key(t.src), t.ty); does.set(src_key(t.src), [t.ty]); for p in t.at { at.set(p, true) } }
+  for d in found {
+    if as_if.now.contains(diag_span_key(d)) && !at.contains(diag_span_key(d)) { continue }
+    for s in d.sources {
+      let k = src_key(s)
+      guard ty.get(k) is Some(of) else { continue }
+      let takes : Array[Ty] = []
+      for t in s.want { let t = ty_part_as(t, ty_like_none(), TError); if src_same_want(of, t) { takes.push(t) } }
+      if takes.length() > 0 { does.set(k, wants_both(does.get(k).unwrap_or([]), takes).unwrap_or([])) }
+    }
+  }
+  does
+}
+
+///|
+/// The sources of what is `found` want what is `known`. What is left without a type to be is right as it is. Whether one wants
+/// something else now.
+fn tys_known(found : Array[Diagnostic], known : Array[TyKnown]) -> Bool {
+  let of : Map[String, Array[TyKnown]] = Map([])
+  let name = fn(x : TyKnown) -> String { src_key(x.src) + " " + ty_to_string(x.want) }
+  // Whether a report wants just that.
+  let whole : Map[String, Bool] = Map([])
+  for x in known {
+    if whole.contains(name(x)) { continue }
+    whole.set(name(x), false)
+    match of.get(src_key(x.src)) { Some(l) => l.push(x); None => of.set(src_key(x.src), [x]) }
+  }
+  let mut any = false
+  for parts in [false, true] {
+    for d in found {
+      for k in 0..<d.sources.length() {
+        for x in of.get(src_key(d.sources[k])).unwrap_or([]) {
+          let s = d.sources[k]
+          if s.off || parts && whole.get(name(x)) is Some(true) { continue }
+          guard wants_known(s.want, x, parts) is Some(want) else { continue }
+          any = true
+          if !parts { whole.set(name(x), true) }
+          d.sources[k] = if want.is_empty() { TypeSource::{ ..s, fits: Some(true), off: true } } else { TypeSource::{ ..s, want: want } }
+        }
+      }
+    }
+  }
+  any
+}
+
+///|
+/// What a source that wants one of `wants` does with what is known of `x`; `None` if that is nothing new. What is so for an `Array[_]` is
+/// for an `Array[Int]`, and the other way round only if no report wants just that: it was named for those that each want a part.
+fn wants_known(wants : Array[Ty], x : TyKnown, parts : Bool) -> Option[Array[Ty]] {
+  // One that does not show may be any.
+  let all = if wants.is_empty() { [TError] } else { wants }
+  let of = fn(t : Ty) -> Bool { if parts { src_same_want(x.want, t) } else { ty_covers(x.want, t) } }
+  let fits = fn(t : Ty) -> Bool { x.is_ is Some(i) && src_same_want(i, t) }
+  let mut fit = x.is_ is None
+  for t in all { fit = fit || of(t) && fits(t) }
+  if !fit { return None }
+  let want : Array[Ty] = []
+  let mut new = false
+  for t in all {
+    let mut is_ = t
+    if of(t) {
+      new = new || !fits(t)
+      if !fits(t) { continue }
+      is_ = ty_prefer_concrete(x.is_.unwrap_or(t), t)
+      new = new || !ty_exact_eq(is_, t)
+    }
+    let mut had = false
+    for y in want { had = had || ty_exact_eq(y, is_) }
+    if !had { want.push(is_) }
+  }
+  if new { Some(want) } else { None }
+}

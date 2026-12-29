@@ -1,0 +1,173 @@
+///|
+// What each name in a declaration means that is a local variable: looked up only for a report (`local_source.pion`),
+// so the check need not keep it.
+
+///|
+/// What binds a local variable. `LdLike`: it counts from that value on. `LdElem`: it takes each element of it.
+/// `LdRet` binds none: what the function, or the closure, returns that those bound after it are in.
+enum LocalDef {
+  LdParam(Param)
+  LdLet(TypeExpr, Expr, Span)
+  LdLike(Expr)
+  LdElem(Expr)
+  LdPat(Expr, Pattern)
+  LdKey
+  LdRet(TypeExpr)
+}
+
+///|
+struct LocalVar {
+  name : String
+  line : Int
+  def : LocalDef
+  /// Its type, once that was asked for (`local_ty`).
+  mut ty : Option[Ty]
+  /// Where it is used, but for what no `Option` and no `Result` is taken by, and whether each of these places lacks a `?`,
+  /// once that was asked for (`var_settled`).
+  uses : Array[String]
+  mut settled : Option[Bool]
+  /// The one bound before it that is in sight there.
+  before : Option[LocalVar]
+}
+
+///|
+/// The local variables that the names in the code of `d` mean, by the places of the names.
+fn decl_names(d : Decl) -> Map[String, LocalVar] {
+  let out : Map[String, LocalVar] = Map([])
+  if d is DConst(c) { ignore(expr_names(c.value, None, out)) }
+  decl_codes(d, fn(ps, ret, body, _) { fn_names(ps, ret, body, None, out) })
+  out
+}
+
+///|
+fn fn_names(params : Array[Param], ret : TypeExpr, body : Array[Stmt], at : Option[LocalVar], out : Map[String, LocalVar]) -> Unit {
+  let mut see = bind_name(at, "", 0, LdRet(ret))
+  for p in params {
+    if p.default_expr is Some(e) { ignore(expr_names(e, see, out)) }
+    see = bind_name(see, p.name, p.span.line, LdParam(p))
+  }
+  ignore(stmts_names(body, see, out))
+}
+
+///|
+fn bind_name(at : Option[LocalVar], name : String, line : Int, def : LocalDef) -> Option[LocalVar] {
+  Some(LocalVar::{ name: name, line: line, def: def, ty: None, uses: [], settled: None, before: at })
+}
+
+///|
+/// Binds the names in `p`, which `x` is matched with.
+fn bind_pat_names(at : Option[LocalVar], x : Expr, p : Pattern) -> Option[LocalVar] {
+  let mut see = at
+  let todo = [p]
+  while todo.pop() is Some(q) {
+    match q {
+      PIdent(n, sp) => see = bind_name(see, n, sp.line, LdPat(x, p))
+      PVariant(_, _, ps, _, _) | PTuple(ps, _) => todo.extend(ps)
+      _ => ()
+    }
+  }
+  see
+}
+
+///|
+/// The variable bound last that is in sight behind `ss`.
+fn stmts_names(ss : Array[Stmt], at : Option[LocalVar], out : Map[String, LocalVar]) -> Option[LocalVar] {
+  let mut see = at
+  for s in ss {
+    match s {
+      SLet(n, _, te, x, sp) => { ignore(expr_names(x, see, out)); see = bind_name(see, n, sp.line, LdLet(te, x, sp)) }
+      SLetTuple(ns, _, x, sp) => {
+        ignore(expr_names(x, see, out))
+        let ps : Array[Pattern] = []
+        for n in ns { ps.push(PIdent(n, sp)) }
+        see = bind_pat_names(see, x, PTuple(ps, sp))
+      }
+      SGuard(c, no, _) => { ignore(stmts_names(no, see, out)); see = expr_names(c, see, out) }
+      SWhile(c, body, _) => ignore(stmts_names(body, expr_names(c, see, out), out))
+      SFor(first, c, next, body, _) => {
+        let run = stmts_names([first], see, out)
+        ignore(stmts_names([next], run, out))
+        ignore(stmts_names(body, expr_names(c, run, out), out))
+      }
+      SForRange(n, x, y, _, body, sp) => {
+        for e in [x, y] { ignore(expr_names(e, see, out)) }
+        ignore(stmts_names(body, bind_name(see, n, sp.line, LdLike(if src_number(x, TError) { y } else { x })), out))
+      }
+      SForIn(k, n, x, body, sp) => {
+        ignore(expr_names(x, see, out))
+        ignore(stmts_names(body, bind_name(bind_name(see, k, sp.line, LdKey), n, sp.line, LdElem(x)), out))
+      }
+      SBenchLoop(body, _) => ignore(stmts_names(body, see, out))
+      SCompoundAssign(_, x, y, _) => { ignore(expr_names(x, see, out)); ignore(expr_names(y, see, out, operand=true)) }
+      _ => stmts_parts([s], fn(x) { ignore(expr_names(x, see, out)) })
+    }
+  }
+  see
+}
+
+///|
+/// The variable bound last that is in sight behind the condition `e`, if it holds. As `operand`, `e` is no `Option`.
+fn expr_names(e : Expr, at : Option[LocalVar], out : Map[String, LocalVar], operand~ : Bool = false) -> Option[LocalVar] {
+  // Of `a && b && ...`, and of any other chain of operators, `a` is the innermost. It may be a long one.
+  let more : Array[(String, Expr)] = []
+  let mut x = e
+  while x is EBinary(op, l, r, _) { more.push((op, r)); x = l }
+  let eq = fn(op : String) -> Bool { op == "==" || op == "!=" }
+  let mut see = operand_names(x, at, out, if more.is_empty() { operand } else { !eq(more[more.length() - 1].0) })
+  while more.pop() is Some((op, r)) {
+    let then = expr_names(r, if op == "&&" { see } else { at }, out, operand=!eq(op))
+    see = if op == "&&" { then } else { at }
+  }
+  see
+}
+
+///|
+/// As `expr_names`, for an `e` that is no operator.
+fn operand_names(e : Expr, at : Option[LocalVar], out : Map[String, LocalVar], operand : Bool) -> Option[LocalVar] {
+  match e {
+    EIdent(n, sp) => {
+      let mut see = at
+      while see is Some(v) {
+        if v.name == n {
+          // The arms of `A | B => ...` have one body.
+          if !operand && !out.contains(span_key(sp)) { v.uses.push(span_key(sp)) }
+          out.set(span_key(sp), v)
+          break
+        }
+        see = v.before
+      }
+    }
+    EIs(x, p, _) => { ignore(expr_names(x, at, out)); return bind_pat_names(at, x, p) }
+    EIf(c, yes, no, _) => {
+      ignore(stmts_names(yes, expr_names(c, at, out), out))
+      if no is Some(x) { ignore(expr_names(x, at, out)) }
+    }
+    EMatch(x, arms, _) => {
+      ignore(expr_names(x, at, out))
+      for a in arms {
+        let see = bind_pat_names(at, x, a.pat)
+        ignore(expr_names(a.body, if a.guard_expr is Some(g) { expr_names(g, see, out) } else { see }, out))
+      }
+    }
+    EClosure(ps, ret, body, _) => fn_names(ps, ret, body, at, out)
+    EBlock(ss, _) => ignore(stmts_names(ss, at, out))
+    _ => {
+      let operand = e is EUnary(_, _, _) || e is EIndex(_, _, _) || e is EInterp(_, _)
+      expr_parts(e, fn(x) { ignore(expr_names(x, at, out, operand=operand)) })
+    }
+  }
+  at
+}
+
+///|
+/// Whether a `?` at `s` does for each use of the variable that it is the value of: nothing takes that as it is.
+fn src_settled(s : TypeSource, missed : Map[String, Option[LocalVar]]) -> Bool { match s.of { Some(x) => var_settled(x.0, missed); None => true } }
+
+///|
+fn var_settled(v : LocalVar, missed : Map[String, Option[LocalVar]]) -> Bool {
+  if v.settled is Some(all) { return all }
+  let mut all = true
+  for x in v.uses { all = all && match missed.get(x) { Some(Some(to)) => var_settled(to, missed); Some(None) => true; None => false } }
+  v.settled = Some(all)
+  all
+}

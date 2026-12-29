@@ -436,6 +436,7 @@ fn check_field_assign_target(
             fi = fi + 1
           }
           tc_err_no_field(tc, lsp, sname, sinfo, fname)
+          tc_member_sources(tc, env, obj, oty, fname, true)
           TError
         }
       }
@@ -449,6 +450,7 @@ fn check_field_assign_target(
         ty_to_string(oty),
         "assign fields only on struct values",
       )
+      tc_member_sources(tc, env, obj, oty, fname, true)
       TError
     }
   }
@@ -858,6 +860,15 @@ pub struct TypeChecker {
   /// checked (line 0 elsewhere): the only place a compile-time builtin may be.
   mut embed_let_call : Span
   pkg_name : String
+  /// The package whose bodies are being checked, the declaration at hand, and what binds each local variable
+  /// in it, once a report has asked for that (`type_source.pion`).
+  mut checked : Option[Package]
+  /// The types that what is written at some places is taken to be (`as_if.pion`).
+  mut as_if : Option[Map[String, Ty]]
+  mut decl : Option[Decl]
+  mut local_names : Option[Map[String, LocalVar]]
+  /// The parameters asked for in `param_used`.
+  params_used : Map[String, Bool]
   mut pkg_root : String
   mut pkg_cwd : String
   multi_pkg : Bool
@@ -4117,7 +4128,8 @@ fn tc_record_eq_tparams(tc : TypeChecker, env : Env, ty : Ty) -> Unit {
 fn check_seq_eq_method(
   tc : TypeChecker,
   env : Env,
-  ty_name : String,
+  obj : Expr,
+  recv_ty : Ty,
   elem : Ty,
   method_name : String,
   args : Array[Expr],
@@ -4125,6 +4137,7 @@ fn check_seq_eq_method(
   params : Option[Array[Ty]],
   push_infer_hit : Bool,
 ) -> Ty {
+  let ty_name = ty_base_name(recv_ty)
   let is_iof = method_name == "index_of"
   let elem_unres = ty_has_unresolved(elem)
   if !elem_unres {
@@ -4165,7 +4178,10 @@ fn check_seq_eq_method(
   } else {
     let arg_exp : Option[Ty] = if push_infer_hit && elem_unres { None } else { Some(elem) }
     let aty = check_expr(tc, env, args[0], arg_exp)
-    if !ty_compat(elem, aty) { tc_err_ty(tc, env, args[0], "`" + ty_name + "::" + method_name + "` element type mismatch", elem, aty, "pass a value of type `" + ty_to_string(elem) + "`", at=sp) }
+    if !ty_compat(elem, aty) {
+      tc_err_ty(tc, env, args[0], "`" + ty_name + "::" + method_name + "` element type mismatch", elem, aty, "pass a value of type `" + ty_to_string(elem) + "`", at=sp)
+      if src_holding(recv_ty, aty) is Some(t) { tc_sources(tc, env, obj, t) }
+    }
     if elem_unres && !(aty is TNever) {
       let eq_ty = if ty_has_unresolved(aty) || ty_contains_never(aty) { ty_prefer_concrete(elem, aty) } else { aty }
       match eq_ty {
@@ -5562,6 +5578,10 @@ fn op_ty_satisfies(tc : TypeChecker, kind : String, ty : Ty) -> Bool {
     _ => false
   }
 }
+
+///|
+/// The `kind` of `op_ty_satisfies` for `op`, which gives what it takes.
+fn op_kind(op : String) -> String { if op == "+" { "add" } else if op == "-" || op == "*" || op == "/" || op == "%" { "num" } else { "int" } }
 
 ///|
 fn ty_has_nominal(t : Ty) -> Bool {
@@ -7451,18 +7471,10 @@ fn tc_has_to_string(tc : TypeChecker, t : Ty) -> Bool {
 
 ///|
 /// Reports argument `i` of the built-in `name`, which is a `got` where it takes a `want`.
-fn tc_builtin_arg_err(tc : TypeChecker, arg : Expr, i : Int, name : String, want : Ty, got : Ty) -> Unit {
+fn tc_builtin_arg_err(tc : TypeChecker, env : Env, arg : Expr, i : Int, name : String, want : Ty, got : Ty) -> Unit {
   let w = ty_to_string(want)
-  let text = want is TString && tc_has_to_string(tc, got)
-  tc_err(
-    tc,
-    expr_span(arg),
-    "E_TYPE_MISMATCH",
-    "argument " + (i + 1).to_string() + " of `" + name + "` expects `" + w + "`",
-    w,
-    ty_to_string(got),
-    if text { "write `" + interp_value_text(arg) + ".to_string()`" } else { "pass a `" + w + "` value" },
-  )
+  tc_err_ty(tc, env, arg, "argument " + (i + 1).to_string() + " of `" + name + "` expects `" + w + "`", want, got,
+    if want is TString && tc_has_to_string(tc, got) { "write `" + interp_value_text(arg) + ".to_string()`" } else { "pass a `" + w + "` value" })
 }
 
 ///|
@@ -7493,7 +7505,7 @@ fn tc_check_role_arg(tc : TypeChecker, env : Env, arg : Expr, want : Ty, recv : 
   let got = check_expr(tc, env, arg, Some(want))
   if !ty_compat(want, got) {
     let w = ty_to_string(want)
-    tc_err(tc, expr_span(arg), "E_TYPE_MISMATCH", "`" + recv + "::" + name + "` expects `" + w + "` " + role, w, ty_to_string(got), "pass the " + role + " as `" + w + "`")
+    tc_err_ty(tc, env, arg, "`" + recv + "::" + name + "` expects `" + w + "` " + role, want, got, "pass the " + role + " as `" + w + "`")
   }
   got
 }
@@ -7544,7 +7556,7 @@ fn check_world_builtin_call(
     } else if aty is TError {
       if i >= off { tc_refine_fn_values(tc, env, arg, want, "in the argument of `" + name + "`") }
     } else if !ty_compat(want, aty) && !(want is TBytes && aty is TImmBytes) && (i >= off || env.has_world) {
-      tc_builtin_arg_err(tc, arg, i, name, want, aty)
+      tc_builtin_arg_err(tc, env, arg, i, name, want, aty)
     }
   }
   if env.in_no_io {
@@ -7604,6 +7616,7 @@ pub fn tc_register_impl(
 fn check_numeric_ord_method(
   tc : TypeChecker,
   env : Env,
+  obj : Expr,
   recv_ty : Ty,
   method_name : String,
   args : Array[Expr],
@@ -7626,15 +7639,9 @@ fn check_numeric_ord_method(
     } else {
       let aty = check_expr(tc, env, args[0], Some(recv_ty))
       if !ty_compat(recv_ty, aty) {
-        tc_err(
-          tc,
-          expr_span(args[0]),
-          "E_TYPE_MISMATCH",
-          "`" + tname + "::" + method_name + "` expects `" + tname + "`",
-          tname,
-          ty_to_string(aty),
-          tc_numeric_arg_hint(tname) + tc_builtin_shadow_note(tc, recv_ty, method_name),
-        )
+        tc_err_ty(tc, env, args[0], "`" + tname + "::" + method_name + "` expects `" + tname + "`", recv_ty, aty,
+          tc_numeric_arg_hint(tname) + tc_builtin_shadow_note(tc, recv_ty, method_name))
+        if op_ty_satisfies(tc, "num", aty) { tc_sources(tc, env, obj, aty) }
       }
     }
     return Some(if method_name == "compare" { TInt } else { recv_ty })
@@ -7652,29 +7659,13 @@ fn check_numeric_ord_method(
         "pass `(lo, hi)` of type `" + tname + "`" + tc_builtin_shadow_note(tc, recv_ty, method_name),
       )
     } else {
-      let lo_ty = check_expr(tc, env, args[0], Some(recv_ty))
-      if !ty_compat(recv_ty, lo_ty) {
-        tc_err(
-          tc,
-          expr_span(args[0]),
-          "E_TYPE_MISMATCH",
-          "`" + tname + "::clamp` lower bound expects `" + tname + "`",
-          tname,
-          ty_to_string(lo_ty),
-          tc_numeric_arg_hint(tname) + tc_builtin_shadow_note(tc, recv_ty, method_name),
-        )
-      }
-      let hi_ty = check_expr(tc, env, args[1], Some(recv_ty))
-      if !ty_compat(recv_ty, hi_ty) {
-        tc_err(
-          tc,
-          expr_span(args[1]),
-          "E_TYPE_MISMATCH",
-          "`" + tname + "::clamp` upper bound expects `" + tname + "`",
-          tname,
-          ty_to_string(hi_ty),
-          tc_numeric_arg_hint(tname) + tc_builtin_shadow_note(tc, recv_ty, method_name),
-        )
+      for i, bound in ["lower", "upper"] {
+        let aty = check_expr(tc, env, args[i], Some(recv_ty))
+        if !ty_compat(recv_ty, aty) {
+          tc_err_ty(tc, env, args[i], "`" + tname + "::clamp` " + bound + " bound expects `" + tname + "`", recv_ty, aty,
+            tc_numeric_arg_hint(tname) + tc_builtin_shadow_note(tc, recv_ty, method_name))
+          if op_ty_satisfies(tc, "num", aty) { tc_sources(tc, env, obj, aty) }
+        }
       }
     }
     return Some(recv_ty)
@@ -7828,9 +7819,9 @@ fn tc_check_unwrap_or(
     EMethodCall(c, "recv", _, _) if payload is TInt && tc_chan_defaulted(tc, env, c) => TError
     EMethodCall(c, "try_recv", _, _) if payload is TOption(TInt) && tc_chan_defaulted(tc, env, c) => TOption(TError)
     EMethodCall(c, "recv_timeout", _, _) if payload is TOption(TInt) && tc_chan_defaulted(tc, env, c) => TOption(TError)
-    _ => return check_unwrap_or_arg(tc, env, payload, args, expected, sp, params)
+    _ => return check_unwrap_or_arg(tc, env, payload, obj, args, expected, sp, params)
   }
-  let res = check_unwrap_or_arg(tc, env, open, args, expected, sp, params)
+  let res = check_unwrap_or_arg(tc, env, open, obj, args, expected, sp, params)
   if ty_contains_never(res) { return res }
   if ty_compat(payload, res) { return payload }
   match (open, res) {
@@ -7907,7 +7898,7 @@ fn check_method_call(
         Some(rt) => return rt
         None => ()
       }
-      match check_numeric_ord_method(tc, env, TInt, method_name, args, sp, params) {
+      match check_numeric_ord_method(tc, env, obj, TInt, method_name, args, sp, params) {
         Some(rt) => return rt
         None => ()
       }
@@ -7944,7 +7935,7 @@ fn check_method_call(
         Some(rt) => return rt
         None => ()
       }
-      match check_numeric_ord_method(tc, env, TInt64, method_name, args, sp, params) {
+      match check_numeric_ord_method(tc, env, obj, TInt64, method_name, args, sp, params) {
         Some(rt) => return rt
         None => ()
       }
@@ -7985,7 +7976,7 @@ fn check_method_call(
         Some(rt) => return rt
         None => ()
       }
-      match check_numeric_ord_method(tc, env, TUInt, method_name, args, sp, params) {
+      match check_numeric_ord_method(tc, env, obj, TUInt, method_name, args, sp, params) {
         Some(rt) => return rt
         None => ()
       }
@@ -8045,7 +8036,7 @@ fn check_method_call(
         Some(rt) => return rt
         None => ()
       }
-      match check_numeric_ord_method(tc, env, TUInt64, method_name, args, sp, params) {
+      match check_numeric_ord_method(tc, env, obj, TUInt64, method_name, args, sp, params) {
         Some(rt) => return rt
         None => ()
       }
@@ -8083,7 +8074,7 @@ fn check_method_call(
         let _ = tc_method_arity(tc, env, recv_ty, method_name, args, sp, 0, "")
         return TBool
       }
-      match check_numeric_ord_method(tc, env, TDouble, method_name, args, sp, params) {
+      match check_numeric_ord_method(tc, env, obj, TDouble, method_name, args, sp, params) {
         Some(rt) => return rt
         None => ()
       }
@@ -8191,7 +8182,7 @@ fn check_method_call(
         }
         return TFloat
       }
-      match check_numeric_ord_method(tc, env, TFloat, method_name, args, sp, params) {
+      match check_numeric_ord_method(tc, env, obj, TFloat, method_name, args, sp, params) {
         Some(rt) => return rt
         None => ()
       }
@@ -8220,7 +8211,7 @@ fn check_method_call(
         check_no_args(tc, env, method_name, args, sp)
         return TInt8
       }
-      match check_numeric_ord_method(tc, env, TByte, method_name, args, sp, params) {
+      match check_numeric_ord_method(tc, env, obj, TByte, method_name, args, sp, params) {
         Some(rt) => return rt
         None => ()
       }
@@ -8261,7 +8252,7 @@ fn check_method_call(
         check_no_args(tc, env, method_name, args, sp)
         return TInt8
       }
-      match check_numeric_ord_method(tc, env, TInt8, method_name, args, sp, params) {
+      match check_numeric_ord_method(tc, env, obj, TInt8, method_name, args, sp, params) {
         Some(rt) => return rt
         None => ()
       }
@@ -8975,7 +8966,10 @@ fn check_method_call(
           let arg_exp : Option[Ty] = if ty_has_unresolved(elem) { None } else { Some(elem) }
           let vty = check_expr(tc, env, args[1], arg_exp)
           check_mutex_store(tc, env, obj, args[1], vty)
-          if !ty_compat(elem, vty) { tc_err_ty(tc, env, args[1], "`Array::insert` element type mismatch", elem, vty, "pass a value of type `" + ty_to_string(elem) + "`") }
+          if !ty_compat(elem, vty) {
+            tc_err_ty(tc, env, args[1], "`Array::insert` element type mismatch", elem, vty, "pass a value of type `" + ty_to_string(elem) + "`")
+            tc_sources(tc, env, obj, TArray(vty))
+          }
           if ty_has_unresolved(elem) && !ty_has_unresolved(vty) && !ty_contains_never(vty) {
             tc.infer_hit.clear()
             tc.infer_hit.push(vty)
@@ -8987,7 +8981,10 @@ fn check_method_call(
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, elem), "value") {
           let aty = check_expr(tc, env, args[0], Some(elem))
           check_mutex_store(tc, env, obj, args[0], aty)
-          if !ty_compat(elem, aty) { tc_err_ty(tc, env, args[0], "`Array::push` element type mismatch", elem, aty, "push a value of type `" + ty_to_string(elem) + "`", at=sp) }
+          if !ty_compat(elem, aty) {
+            tc_err_ty(tc, env, args[0], "`Array::push` element type mismatch", elem, aty, "push a value of type `" + ty_to_string(elem) + "`", at=sp)
+            tc_sources(tc, env, obj, TArray(aty))
+          }
           if ty_has_unresolved(elem) {
             tc.infer_hit.clear()
             tc.infer_hit.push(aty)
@@ -9015,6 +9012,7 @@ fn check_method_call(
           }
           if !ty_compat(TArray(elem), aty) {
             tc_err_ty(tc, env, args[0], "`Array::extend` expects `" + ty_to_string(TArray(elem)) + "`", TArray(elem), aty, "pass a value of type `" + ty_to_string(TArray(elem)) + "`")
+            if aty is TArray(_) { tc_sources(tc, env, obj, aty) }
           } else if ty_has_unresolved(elem) {
             match aty {
               TArray(ae) =>
@@ -9041,7 +9039,7 @@ fn check_method_call(
         return TImmArray(elem)
       }
       if method_name == "contains" || method_name == "index_of" {
-        return check_seq_eq_method(tc, env, "Array", elem, method_name, args, sp, params, true)
+        return check_seq_eq_method(tc, env, obj, recv_ty, elem, method_name, args, sp, params, true)
       }
       if method_name == "clear" || method_name == "reverse" {
         check_no_args(tc, env, method_name, args, sp)
@@ -9111,13 +9109,16 @@ fn check_method_call(
         return TUnit
       }
       if method_name == "contains" || method_name == "index_of" {
-        return check_seq_eq_method(tc, env, "FixedArray", elem, method_name, args, sp, params, false)
+        return check_seq_eq_method(tc, env, obj, recv_ty, elem, method_name, args, sp, params, false)
       }
       if method_name == "fill" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, elem), "value") {
           let aty = check_expr(tc, env, args[0], Some(elem))
           check_mutex_store(tc, env, obj, args[0], aty)
-          if !ty_compat(elem, aty) { tc_err_ty(tc, env, args[0], "`FixedArray::fill` element type mismatch", elem, aty, "pass a value of type `" + ty_to_string(elem) + "`", at=sp) }
+          if !ty_compat(elem, aty) {
+            tc_err_ty(tc, env, args[0], "`FixedArray::fill` element type mismatch", elem, aty, "pass a value of type `" + ty_to_string(elem) + "`", at=sp)
+            tc_sources(tc, env, obj, TFixedArray(aty))
+          }
         }
         return TUnit
       }
@@ -9243,7 +9244,7 @@ fn check_method_call(
         return TArray(elem)
       }
       if method_name == "contains" || method_name == "index_of" {
-        return check_seq_eq_method(tc, env, "ImmArray", elem, method_name, args, sp, params, false)
+        return check_seq_eq_method(tc, env, obj, recv_ty, elem, method_name, args, sp, params, false)
       }
     }
     TMap(kty, vty) => {
@@ -9261,8 +9262,14 @@ fn check_method_call(
           check_mutex_store(tc, env, obj, args[0], ak)
           let av = check_expr(tc, env, args[1], Some(vty))
           check_mutex_store(tc, env, obj, args[1], av)
-          if !ty_compat(kty, ak) { tc_err_ty(tc, env, args[0], "`Map::set` key type mismatch", kty, ak, "use a key of type `" + ty_to_string(kty) + "`", at=sp) }
-          if !ty_compat(vty, av) { tc_err_ty(tc, env, args[1], "`Map::set` value type mismatch", vty, av, "use a value of type `" + ty_to_string(vty) + "`", at=sp) }
+          if !ty_compat(kty, ak) {
+            tc_err_ty(tc, env, args[0], "`Map::set` key type mismatch", kty, ak, "use a key of type `" + ty_to_string(kty) + "`", at=sp)
+            tc_key_source(tc, env, obj, ak, vty)
+          }
+          if !ty_compat(vty, av) {
+            tc_err_ty(tc, env, args[1], "`Map::set` value type mismatch", vty, av, "use a value of type `" + ty_to_string(vty) + "`", at=sp)
+            tc_sources(tc, env, obj, TMap(kty, av))
+          }
           if ty_has_unresolved(kty) || ty_has_unresolved(vty) {
             tc.infer_hit.clear()
             tc.infer_hit.push(ak)
@@ -9274,6 +9281,7 @@ fn check_method_call(
       if method_name == "get" || method_name == "contains" || method_name == "remove" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, kty), "key") {
           let ak = tc_check_role_arg(tc, env, args[0], kty, "Map", method_name, "key")
+          if !ty_compat(kty, ak) { tc_key_source(tc, env, obj, ak, vty) }
           tc_refine_map_key(tc, env, obj, recv_ty, ak, TError)
         }
         return if method_name == "get" { TOption(vty) } else if method_name == "contains" { TBool } else { TUnit }
@@ -9344,6 +9352,7 @@ fn check_method_call(
             }
           } else if !arg_ty_ok {
             tc_err_ty(tc, env, arg, "`Channel::" + method_name + "` value type mismatch", elem, aty, "send a value of type `" + ty_to_string(elem) + "`")
+            tc_sources(tc, env, obj, TChannel(aty))
           }
           let is_allowed_move = move_ident_name.length() > 0 &&
             (move_was_unique || move_was_send_clo)
@@ -9519,7 +9528,10 @@ fn check_method_call(
           let _ = check_mutex_value(tc, env, args[0], ty_fill_unresolved(aty, elem))
           let _ = tc_refine_mutex(tc, env, obj, elem, aty)
           if method_name == "replace" && ty_compat(elem, aty) { return ty_fill_unresolved(elem, aty) }
-          if !ty_compat(elem, aty) { tc_err_ty(tc, env, args[0], "`Mutex::" + method_name + "` value type mismatch", elem, aty, "pass a value of type `" + ty_to_string(elem) + "`", at=sp) }
+          if !ty_compat(elem, aty) {
+            tc_err_ty(tc, env, args[0], "`Mutex::" + method_name + "` value type mismatch", elem, aty, "pass a value of type `" + ty_to_string(elem) + "`", at=sp)
+            tc_sources(tc, env, obj, TMutex(aty))
+          }
         }
         return if method_name == "replace" { elem } else { TUnit }
       }
@@ -9711,10 +9723,12 @@ fn check_method_call(
                   (!ty_compat(pty, eff_aty) ||
                   (param_is_mut_at(minfo.decl.params, p_idx) && !ty_compat(eff_aty, pty))) {
                   tc_err_ty(tc, env, args[i], "argument type mismatch in method `" + key + "`", pty, eff_aty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint)
+                  tc_param_source(tc, minfo, p_idx, sp, eff_aty)
                 }
               }
               i = i + 1
             }
+            tc_args_wanted(tc, mark, minfo, 1, args)
             tc_args_swapped(tc, mark, args)
             if minfo.param_tys.length() > 0 {
               let self_pty = minfo.param_tys[0]
@@ -9983,6 +9997,7 @@ fn check_method_call(
                               let opt_pty = subst_ty(minfo.param_tys[p_idx], subst)
                               if !ty_compat(opt_pty, TOption(eff)) {
                                 tc_err_ty(tc, env, inner_arg, "argument type mismatch in method `" + key + "`", opt_pty, TOption(eff), "pass a value of type `" + ty_to_string(opt_pty) + "`")
+                                tc_param_source(tc, minfo, p_idx, sp, TOption(eff))
                               } else {
                                 if i < checked_eff_tys.length() { checked_eff_tys[i] = Some(TOption(eff)) }
                               }
@@ -10143,6 +10158,7 @@ fn check_method_call(
                     tc_err_default_ty(tc, minfo.decl, p_idx, resolved_args[i], minfo.param_tys[p_idx], aty)
                   } else {
                     tc_err_ty(tc, env, resolved_args[i], "argument type mismatch in method `" + key + "`", pty, eff_aty, tc_arg_hint(args, raw_i, eff_aty, pty, into_hint))
+                    tc_param_source(tc, minfo, p_idx, sp, eff_aty)
                   }
                 } else if !into_errored && !is_def && i < checked_eff_tys.length() {
                   checked_eff_tys[i] = Some(eff_aty)
@@ -10208,6 +10224,7 @@ fn check_method_call(
                     )
                   } else if param_is_mut_at(minfo.decl.params, rci + 1) && !ty_compat(eff_ty, final_pty) {
                     tc_err_ty(tc, env, resolved_args[rci], msg, final_pty, eff_ty, "pass a value of type `" + ty_to_string(final_pty) + "`", at=asp)
+                    tc_param_source(tc, minfo, rci + 1, sp, eff_ty)
                   }
                 }
               }
@@ -10222,6 +10239,7 @@ fn check_method_call(
               tc_err_ty(tc, env, obj, "receiver type mismatch in method `" + key + "`", self_pty, recv_ty, "pass a receiver of type `" + ty_to_string(self_pty) + "`", at=sp)
             }
           }
+          tc_args_wanted(tc, call_diag_mark, minfo, 1, resolved_args)
           tc_args_swapped(tc, call_diag_mark, args)
           tc_check_type_bounds(tc, env, minfo.decl, subst, sp)
           rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, sname + "::" + method_name)
@@ -10486,6 +10504,7 @@ fn check_method_call(
   // A type parameter is one function's.
   let owner = (if recv_ty is TParam(_) { tc.decl_diags.to_string() + " " } else { "" }) + ty_base_name(recv_ty)
   tc_mend(tc, msp, "method " + owner + "::" + method_name)
+  tc_member_sources(tc, env, obj, recv_ty, method_name, false)
   if tc.record_types {
     qt_record_call(tc, env, sp, "EMethodCall", "", "unresolved", [], [], TError)
   }

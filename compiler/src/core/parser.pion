@@ -12,7 +12,7 @@ struct ParseEditRange {
   parenthesize : Bool
   // A JSX child: a statement there needs its own `{ ... }`.
   mut braces : Bool
-  // A method call that a pipe goes into: the value is passed to what it returns.
+  // What a pipe goes into, or the whole of it: nothing written behind it is about the whole.
   mut piped : Bool
   // A name `a` that is short for `a=a` (`a~`) or `a: a`: what stands between the two. Otherwise `""`.
   mut short : String
@@ -1067,7 +1067,13 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
   if !p_nest_enter(p) {
     return TyMissing(p_peek_span(p))
   }
+  let start = p.pos
   let t = p_parse_type_expr_open(p)
+  if p.edit_ranges is Some(trace) {
+    let sp = type_expr_span(t)
+    // Of `(T)` it is the `T`, which was noted.
+    if !trace.ranges.contains(stub_loc_key(sp.line, sp.col)) { p_record_edit_range(p, trace, start, sp) }
+  }
   p_nest_leave(p)
   t
 }
@@ -3964,12 +3970,14 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
           lhs = ECall(callee, new_args, sp)
         }
         _ => {
-          if p.edit_ranges is Some(trace) && lhs is EMethodCall(_, _, _, msp) &&
-            trace.ranges.get(stub_loc_key(msp.line, msp.col)) is Some(r) { r.piped = true }
+          if p.edit_ranges is Some(trace) { p_mark_piped(trace, lhs) }
           lhs = ECall(lhs, [saved_lhs], op_span)
         }
       }
-      if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, expr_span(lhs)) }
+      if p.edit_ranges is Some(trace) {
+        p_record_edit_range(p, trace, start, expr_span(lhs))
+        p_mark_piped(trace, lhs)
+      }
     } else {
       lhs = EBinary(op_raw, saved_lhs, lhs, op_span)
     }
@@ -4243,6 +4251,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr, start : Int) -> Expr {
             let idx_str = p_peek_val(p)
             p_skip(p)
             expr = EField(expr, idx_str, sp)
+            if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
           }
           _ => {
             let mem_sp = p_peek_span(p)
@@ -4264,6 +4273,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr, start : Int) -> Expr {
               if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
             } else {
               expr = EField(expr, mem, sp)
+              if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
             }
           }
         }
@@ -4287,6 +4297,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr, start : Int) -> Expr {
           p_expected(p, "expected `]` after index expression", "`]`", "close index with `]`")
         }
         expr = EIndex(expr, idx, sp)
+        if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
       }
       TQuestion => {
         if p_peek_nl(p) {
@@ -5288,7 +5299,7 @@ fn p_looks_like_js_fn_expr(p : Parser) -> Bool {
 }
 
 ///|
-// Only lint's migration pass and `tcf_attach` supply a trace. Site locations come from the
+// Only `parse_edit_ranges` supplies a trace. Site locations come from the
 // type checker, while the parser supplies the complete source token range.
 fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Span) -> Unit {
   let key = stub_loc_key(sp.line, sp.col)
@@ -5305,6 +5316,11 @@ fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Sp
 }
 
 ///|
+fn p_mark_piped(trace : ParseEditRanges, e : Expr) -> Unit {
+  if trace.ranges.get(stub_loc_key(expr_span(e).line, expr_span(e).col)) is Some(r) { r.piped = true }
+}
+
+///|
 fn p_record_short_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Span, between : String) -> Unit {
   p_record_edit_range(p, trace, start, sp)
   if trace.ranges.get(stub_loc_key(sp.line, sp.col)) is Some(r) { r.short = between }
@@ -5314,7 +5330,7 @@ fn p_record_short_range(p : Parser, trace : ParseEditRanges, start : Int, sp : S
 // For `e`, a name or path, the range begins at `start`: there, or at the name of the `let`
 // without a type that it is the value of.
 fn p_record_name_range(p : Parser, trace : ParseEditRanges, start : Int, e : Expr) -> Unit {
-  if e is EIdent(_, _) || e is EPath(_, _, _) { p_record_edit_range(p, trace, start, expr_span(e)) }
+  match e { EIdent(_, _) | EPath(_, _, _) | EIf(_, _, _, _) | EMatch(_, _, _) => p_record_edit_range(p, trace, start, expr_span(e)); _ => () }
 }
 
 ///|

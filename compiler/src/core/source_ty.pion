@@ -1,0 +1,182 @@
+///|
+// The type of an expression for `type_source.pion`: as far as it shows without checking it, else `TError`.
+
+///|
+fn src_ty(w : Sources, e : Expr) -> Ty {
+  w.steps = w.steps + 1
+  if w.steps > w.most { return TError }
+  match e {
+    EMove(x, _) | EMutArg(x, _) | ENamedArg(_, _, x, _) => src_ty(w, x)
+    EIdent(n, sp) => match src_local(w, n, sp) {
+      Some(v) => local_ty(w, v)
+      None => w.tc.consts.get(n).unwrap_or(TError)
+    }
+    EField(x, f, _) => match src_ty(w, x) {
+      TStruct(sn, targs) => src_field_ty(w, sn, targs, f)
+      TTuple(ts) => tuple_part(ts, f).unwrap_or(TError)
+      _ => TError
+    }
+    EIndex(x, _, _) => index_gives(src_ty(w, x)).unwrap_or(TError)
+    ETry(x, _) => match src_ty(w, x) { TOption(t) | TResult(t, _) => t; _ => TError }
+    ECall(_, args, _) => match src_callee(w, e) { Some(cal) => src_call_ty(w, cal, args); None => TError }
+    EMethodCall(x, m, args, _) => match src_callee(w, e) {
+      Some(cal) => { let all = [x]; all.extend(args); src_call_ty(w, cal, all) }
+      // `1.to_string()`: a number that says nothing else is an `Int`.
+      None => src_builtin_ret(if src_number(x, TInt) { TInt } else { src_ty(w, x) }, m)
+    }
+    ETuple(es, _) => { let ts : Array[Ty] = []; for x in es { ts.push(src_ty(w, x)) }; TTuple(ts) }
+    EIs(_, _, _) | EUnary("!", _, _) => TBool
+    EUnary(_, x, _) => src_ty(w, x)
+    EBinary(op, a, b, _) => if op_gives_bool(op) { TBool } else { src_first_ty(w, [a, b]) }
+    EBlock(ss, _) => if ss.length() == 0 { TUnit } else { match ss[ss.length() - 1] { SExpr(x, _) => src_ty(w, x); SReturn(_, _) | SBreak(_) | SContinue(_) => TNever; _ => TUnit } }
+    EIf(_, _, None, _) => TUnit
+    EIf(_, yes, Some(no), sp) => src_first_ty(w, [EBlock(yes, sp), no])
+    EMatch(_, arms, _) => { let es : Array[Expr] = []; for a in arms { es.push(a.body) }; src_first_ty(w, es) }
+    // It may be a number of another type (`src_number`).
+    EInt(_, _) | EDouble(_, _) => TError
+    _ => lit_ty(w.tc, e).unwrap_or(TError)
+  }
+}
+
+///|
+/// The type of the field `f` of the struct `sn`, made for `targs`.
+fn src_field_ty(w : Sources, sn : String, targs : Array[Ty], f : String) -> Ty {
+  guard tc_lookup_struct_info(w.tc, sn) is Some(si) && si.field_names.index_of(f) is Some(i) else { return TError }
+  subst_ty(si.field_tys[i], make_subst(si.decl.type_params, targs))
+}
+
+///|
+/// The type of the `n` in `p`, which a `ty` is matched with.
+fn src_pat_ty(w : Sources, p : Pattern, ty : Ty, n : String) -> Option[Ty] {
+  let (ps, ts) = match p {
+    PIdent(m, _) => return if m == n { Some(ty) } else { None }
+    PTuple(ps, _) => (ps, if ty is TTuple(ts) { ts } else { [] })
+    PVariant(_, v, ps, _, _) => (ps, agg_variant_tys(w.tc, ty, v).unwrap_or([]))
+    _ => return None
+  }
+  if ps.length() == ts.length() { for i, x in ps { if src_pat_ty(w, x, ts[i], n) is Some(t) { return Some(t) } } }
+  None
+}
+
+///|
+/// What `cal` returns for `args`, whose types show what its type parameters are.
+fn src_call_ty(w : Sources, cal : UcCallee, args : Array[Expr]) -> Ty {
+  let ret = src_here(cal, cal.fi.ret_ty)
+  if !ty_contains_tparam(ret) { return ret }
+  let subst : Map[String, Ty] = Map([])
+  for i, k in args_params(cal.fi, args) { if k >= 0 && !(args[i] is ENamedArg(_, _, _, _)) { unify_tparams(src_here(cal, cal.fi.param_tys[k]), src_ty(w, args[i]), subst) } }
+  src_masked(ret, subst)
+}
+
+///|
+/// Which parameter of `f` each of `args` is for: by its name, or by its place. -1 for none.
+fn args_params(f : FnInfo, args : Array[Expr]) -> Array[Int] {
+  let ps = f.decl.params
+  let of : Array[Int] = []
+  let mut next = 0
+  for a in args {
+    let mut to = -1
+    if a is ENamedArg(n, _, _, _) { for k, p in ps { if p.name == n { to = k } } } else {
+      while next < ps.length() && ps[next].label_kind != 0 { next = next + 1 }
+      to = next
+      next = next + 1
+    }
+    of.push(if to < ps.length() && to < f.param_tys.length() { to } else { -1 })
+  }
+  of
+}
+
+///|
+/// The type `t` in the declaration of `cal`, as this package names it.
+fn src_here(cal : UcCallee, t : Ty) -> Ty { match cal.ip { Some(ip) => qualify_imported_ty(ip.name, t); None => t } }
+
+///|
+/// The type that all of `es` have, but those that never end.
+fn src_first_ty(w : Sources, es : Array[Expr]) -> Ty {
+  for e in es { let ty = src_ty(w, e); if !(ty is TError) && !(ty is TNever) { return ty } }
+  TError
+}
+
+///|
+/// The declared function or method that is called at `e`.
+fn src_callee(w : Sources, e : Expr) -> Option[UcCallee] {
+  match e {
+    ECall(EIdent(n, sp), _, _) => if src_local(w, n, sp) is Some(_) { None } else { uc_fn(w.tc, n) }
+    ECall(EPath(q, m, _), _, _) => if str_arr_contains(w.env.type_params, q) { None } else { uc_path(w.tc, q, m) }
+    EMethodCall(x, m, _, _) => uc_method(w.tc, src_ty(w, x), m)
+    _ => None
+  }
+}
+
+///|
+/// What the built-in method `m` of a `t` returns, `TError` if that does not show.
+fn src_builtin_ret(t : Ty, m : String) -> Ty {
+  match (t, m) {
+    (TOption(x), "unwrap_or") | (TResult(x, _), "unwrap_or") | (TArray(x), "remove") => x
+    (TArray(x), "pop") | (TChannel(x), "recv") | (TChannel(x), "try_recv") => TOption(x)
+    (TImmArray(x), "to_array") => TArray(x)
+    _ => match uc_builtin_ret(t, m) {
+      Some(ret) => ret
+      None => resolve_builtin_scalar_type(sig_feff_builtin_method_ret_ty(ty_to_string(t), m)).unwrap_or(TError)
+    }
+  }
+}
+
+///|
+/// `x.m(...)`, a built-in method, would have to be a `want`: `x` holds another type then.
+fn src_builtin(w : Sources, x : Expr, m : String, want : Ty) -> Unit {
+  let ty = src_ty(w, x)
+  // It gives one like the one it is called on: `s.trim()`.
+  let alike = fn(t : Ty) -> Bool { let ret = src_builtin_ret(t, m); !ty_has_unresolved(ret) && src_same_want(ret, t) }
+  if !(ty is TError) && alike(ty) && (want is TError || alike(want)) { return src_expr(w, x, want) }
+  let any = ty_of_any(ty)
+  if any is TStruct(_, _) || any is TEnum(_, _) || ty is TError { return }
+  if !ty_contains_tparam(any) {
+    // `n.to_int64()` is an `Option` for a `String`, not for a number.
+    let gives = fn(t : Ty) -> Bool { let ret = src_builtin_ret(t, m); !ty_has_unresolved(ret) && src_fits(ret, want) }
+    if !gives(ty) { src_any(w, x, built_in_tys(gives)) }
+    return
+  }
+  let (now, then) : (Map[String, Ty], Map[String, Ty]) = (Map([]), Map([]))
+  unify_tparams(any, ty, now)
+  unify_tparams(src_builtin_ret(any, m), want, then)
+  if then.length() == 0 { return }
+  for k in then.keys() { now.set(k, then.get(k).unwrap_or(TError)) }
+  src_expr(w, x, subst_ty(any, now))
+}
+
+///|
+/// A type like `t`, whatever it holds: with the type parameters `1`, `2`, ... for that.
+fn ty_of_any(t : Ty) -> Ty {
+  let any = fn(ts : Array[Ty]) -> Array[Ty] { let ps : Array[Ty] = []; for i, _ in ts { ps.push(TParam((i + 1).to_string())) }; ps }
+  let (a, b) = (TParam("1"), TParam("2"))
+  match t {
+    TArray(_) => TArray(a)
+    TFixedArray(_) => TFixedArray(a)
+    TImmArray(_) => TImmArray(a)
+    TOption(_) => TOption(a)
+    TChannel(_) => TChannel(a)
+    TMutex(_) => TMutex(a)
+    TStrong(_) => TStrong(a)
+    TWeak(_) => TWeak(a)
+    TResult(_, _) => TResult(a, b)
+    TMap(_, _) => TMap(a, b)
+    TTuple(ts) => TTuple(any(ts))
+    TStruct(n, ts) => TStruct(n, any(ts))
+    TEnum(n, ts) => TEnum(n, any(ts))
+    TFn(ts, _) => TFn(any(ts), TParam("0"))
+    _ => t
+  }
+}
+
+///|
+/// The type like `t` of what holds `elem`s.
+fn src_holding(t : Ty, elem : Ty) -> Option[Ty] {
+  match t {
+    TArray(_) => Some(TArray(elem))
+    TFixedArray(_) => Some(TFixedArray(elem))
+    TImmArray(_) => Some(TImmArray(elem))
+    TMap(k, _) => Some(TMap(k, elem))
+    _ => None
+  }
+}

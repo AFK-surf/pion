@@ -651,7 +651,7 @@ CONSUMER_FUTS = [POOL.submit(lambda a: consumer_row(*a), c) for c in CASES]
 # on this source: same fields, same order (not sorted by position).
 NOB_SRC = 'pub fn early() -> Int { "wrong" }\npub fn late(x : Unknown) -> Int { 0 }\npub fn main(world : World) -> Int { 0 }\n'
 NOB_WANT = [[2, 17, "E_TYPE_MISMATCH", "unknown type `Unknown`", "defined type", "Unknown", "declare `Unknown` or check its spelling"],
-            [1, 1, "E_TYPE_MISMATCH", "function `early` body type does not match declared return type", "Int", "String", "return a value of type `Int`"]]
+            [1, 1, "E_TYPE_MISMATCH", "function `early` body type does not match declared return type", "Int", "String", "return a value of type `Int`, or declare that `early` (1:19) returns `String`"]]
 def nob_row(cell):
     d = os.path.join(root, "nob", cell.replace(" ", "_"))
     write(os.path.join(d, "main.pion"), NOB_SRC)

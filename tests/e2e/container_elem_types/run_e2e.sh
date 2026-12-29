@@ -168,7 +168,11 @@ for l in lines:
     cur = m.group(1) if m else cur
     fns.append(cur)
 diags = json.load(open(sys.argv[2]))["diagnostics"]
-got = sorted((fns[d["line"] - 1], d["code"]) for d in diags)
+def lines_of(d):
+    # Uses that want the same declaration to be of another type are one report, which lists the others.
+    also = re.search(r"\(also at ([\d:, ]+)\)", d["fixit"])
+    return [d["line"]] + [int(p.split(":")[0]) for p in (also.group(1).split(", ") if also else [])]
+got = sorted((fns[l - 1], d["code"]) for d in diags for l in lines_of(d))
 codes = {"missing": "E_MISSING_TYPE", "mismatch": "E_TYPE_MISMATCH", "mapkey": "E_MAP_KEY_TYPE"}
 want = sorted((f, codes[f.split("_")[0]]) for f in set(fns) if f.split("_")[0] in codes)
 assert got == want, "want %s, got %s" % (want, got)

@@ -321,6 +321,7 @@ fn check_unary_expr(
     op_tparams_record(tc, env, "num", ity)
     if op_ty_satisfies(tc, "num", ity) { return ity }
     tc_operand_err(tc, sp, "unary `-`", "num", ity, "apply `-` to a numeric expression")
+    tc_any_sources(tc, env, inner, built_in_tys(fn(t) { op_takes(tc, "num", t) }), had=ity)
     TError
   } else {
     ity
@@ -919,7 +920,7 @@ fn check_call_expr(
         } else if args.length() == 1 {
           let mty = check_expr(tc, env, args[0], Some(TString))
           if !ty_compat(TString, mty) {
-            tc_builtin_arg_err(tc, args[0], 0, name, TString, mty)
+            tc_builtin_arg_err(tc, env, args[0], 0, name, TString, mty)
             tc_add_panic_arg_edit(tc, args[0], mty, sp)
           }
         }
@@ -1494,6 +1495,7 @@ fn check_call_expr(
                 ty_to_string(aty),
                 "pass an `Array[T]` value",
               )
+              tc_sources(tc, env, args[0], TArray(TError))
             }
           }
         } else {
@@ -1964,6 +1966,7 @@ fn check_field_expr(
             i = i + 1
           }
           tc_err_no_field(tc, sp, sname, sinfo, field_name, hint?=tc_method_value_hint(tc, env, oty, obj, field_name))
+          tc_member_sources(tc, env, obj, oty, field_name, true)
           TError
         }
       }
@@ -1977,6 +1980,7 @@ fn check_field_expr(
         ty_to_string(oty),
         tc_method_value_hint(tc, env, oty, obj, field_name).unwrap_or("access fields only on struct values"),
       )
+      tc_member_sources(tc, env, obj, oty, field_name, true)
       TError
     }
   }
@@ -2174,7 +2178,10 @@ fn check_index_expr(
     }
     TMap(kty, vty) => {
       let ity = check_expr(tc, env, idx, Some(kty))
-      if !ty_compat(kty, ity) { tc_err_ty(tc, env, idx, "map index key type mismatch", kty, ity, "use a key of type `" + ty_to_string(kty) + "`", at=sp) }
+      if !ty_compat(kty, ity) {
+        tc_err_ty(tc, env, idx, "map index key type mismatch", kty, ity, "use a key of type `" + ty_to_string(kty) + "`", at=sp)
+        tc_key_source(tc, env, obj, ity, vty)
+      }
       tc_refine_map_key(tc, env, obj, oty, ity, TError)
       vty
     }
@@ -2189,7 +2196,7 @@ fn check_index_expr(
       TByte
     }
     _ => {
-      let _ = check_expr(tc, env, idx, None)
+      let ity = check_expr(tc, env, idx, None)
       tc_err(
         tc,
         sp,
@@ -2199,6 +2206,7 @@ fn check_index_expr(
         ty_to_string(oty),
         "index only into indexable collections",
       )
+      tc_any_sources(tc, env, obj, tys_indexed(ity, false))
       TError
     }
   }
@@ -2250,7 +2258,7 @@ fn check_array_lit_expr(
   while i < elems.length() {
     let ety = check_expr(tc, env, elems[i], Some(target_elem))
     if !ty_compat(target_elem, ety) {
-      target_elem = tc_err_elems(tc, elems, i, target_elem, ety, exp_elem)
+      target_elem = tc_err_elems(tc, env, elems, i, target_elem, ety, exp_elem)
     } else if ty_has_unresolved(target_elem) && !ty_contains_never(ety) {
       let merged = ty_prefer_concrete(target_elem, ety)
       target_elem = merged
@@ -2494,10 +2502,12 @@ fn check_struct_lit_expr(
           let found_idx = tc_lit_field(tc, env, resolved_name, sinfo, f, seen_fields)
           if found_idx >= 0 {
             let fty = sinfo.field_tys[found_idx]
+            let mark = tc.diagnostics.length()
             let vty = check_expr(tc, env, f.value, Some(fty))
             if !ty_compat(fty, vty) {
               tc_err_ty(tc, env, f.value, "field `" + f.name + "` type mismatch in `" + resolved_name + "`", fty, vty, "provide a value of type `" + ty_to_string(fty) + "`", at=f.span)
-            }
+              if tc_last_sources(tc, f.span) is Some(out) { let _ = src_field(tc, out, resolved_name, f.name, vty, fty) }
+            } else { tc_field_wanted(tc, mark, resolved_name, f.name, f.value, fty) }
           }
           fi = fi + 1
         }
@@ -2583,7 +2593,9 @@ fn check_struct_lit_expr(
               sinfo.decl.type_params,
               subst,
             )
+            let mark = tc.diagnostics.length()
             let vty = check_expr(tc, env, f.value, Some(exp_f))
+            tc_field_wanted(tc, mark, resolved_name, f.name, f.value, exp_f)
             checked_fidxs.push(found_idx)
             checked_vtys.push(vty)
             checked_fexprs.push(f.value)
@@ -2595,6 +2607,7 @@ fn check_struct_lit_expr(
             if !ty_compat(exp_f2, vty) &&
               !(ty_has_unresolved(exp_f) && tc_expr_has_generic_fn_value(tc, env, f.value)) {
               tc_err_ty(tc, env, f.value, "field `" + f.name + "` type mismatch in `" + resolved_name + "`", exp_f2, vty, "provide a value of type `" + ty_to_string(exp_f2) + "`", at=f.span)
+              if tc_last_sources(tc, f.span) is Some(out) { let _ = src_field(tc, out, resolved_name, f.name, vty, exp_f2) }
             }
           }
           fi = fi + 1
@@ -2759,7 +2772,7 @@ fn check_if_expr(
         TNever => true
         _ => ty_compat(then_ty, else_ty)
       }
-      if !branch_ok { return tc_err_branches(tc, sp, then_stmts, then_ty, el, else_ty, expected) }
+      if !branch_ok { return tc_err_branches(tc, env, sp, then_stmts, then_ty, el, else_ty, expected) }
       // What an error has made unknown is a value all the same.
       let lost = then_ty is TError && else_ty is TNever && tc_unknown_explained(tc, sp)
       let res_if = if lost { TError } else { ty_prefer_concrete(then_ty, else_ty) }
@@ -2828,6 +2841,8 @@ fn check_match_expr(
   // An arm whose pattern does not fit: what it was to match is not known.
   let mut lost_arm = false
   let mut lost_ty = false
+  // The arm that says what the others are to give.
+  let mut first = -1
   let mut i = 0
   while i < arms.length() {
     if i > 0 {
@@ -2842,7 +2857,7 @@ fn check_match_expr(
     } else {
       false
     }
-    if !try_bind_pattern(tc, env, arms[i].pat, scrut_ty) { lost_arm = true }
+    if !try_bind_pattern(tc, env, arms[i].pat, scrut, scrut_ty) { lost_arm = true }
     tc_note_src(tc, env, arms[i].pat, scrut, scrut_ty, false, false)
     region_bind_pattern(tc, env, arms[i].pat, scrut)
     env.pat_bind_fresh = saved_pbf
@@ -2896,31 +2911,20 @@ fn check_match_expr(
       None =>
         match bty {
           TNever => ()
-          _ => res_ty = Some(bty)
+          _ => { res_ty = Some(bty); first = i }
         }
       Some(TUnit) =>
         match bty {
           TUnit | TError | TNever => ()
-          TResult(_, _) => {
-            // No edit: an arm's body is no statement, `let` needs braces round it.
-            tc_err(
-              tc,
-              expr_span(arms[i].body),
-              "E_UNHANDLED_RESULT",
-              "value of type `" +
-              ty_to_string(bty) +
-              "` is silently discarded",
-              "handled Result",
-              ty_to_string(bty),
-              "handle the Result with `match`, `?`, or explicitly discard with `{ let _ = ... }`",
-            )
-          }
+          // An arm's body is no statement, `let` needs braces round it.
+          TResult(ok, _) => tc_err_unhandled(tc, env, expr_span(arms[i].body), arms[i].body, ok, bty, "{ let _ = ... }")
           _ => ()
         }
       Some(rt) => {
         if !ty_compat(rt, bty) {
           tc_err_ty(tc, env, arms[i].body, "`match` arm type mismatch", rt, bty, tc_wrap_hint(rt, bty, "return `" + ty_to_string(rt) + "` from every arm"), at=arms[i].span)
           tc_mend_given(tc, arms[i].span, "match", rt, bty)
+          if first >= 0 { tc_sources(tc, env, arms[first].body, bty) } else { tc_want_open(tc, arms[i].span, bty) }
           lost_ty = lost_ty || expected is None
         } else if ty_has_unresolved(rt) && !ty_contains_never(bty) {
           let merged = ty_prefer_concrete(rt, bty)
@@ -3339,6 +3343,7 @@ fn check_closure_expr(
           }
           if !has_explicit_ret && !has_ret_opt && !ty_compat(ir, body_ty) {
             tc_err(tc, sp, "E_TYPE_MISMATCH", "closure return type mismatch", ty_to_string(ir), ty_to_string(body_ty), "ensure early `return` and tail expression have compatible types")
+            tc_sources(tc, env, EClosure(params, ret_te, body, sp), TFn([], ir))
           }
           ty_prefer_concrete(body_ty, ir)
         }
@@ -3362,6 +3367,7 @@ fn check_closure_expr(
       if ret_mismatch && has_explicit_ret {
         tc_err(tc, sp, "E_TYPE_MISMATCH", "closure body type does not match declared return type", ty_to_string(r), ty_to_string(body_ty),
           tc_wrap_hint(r, body_ty, "make the closure body produce the declared return type"))
+        tc_sources(tc, env, EClosure(params, ret_te, body, sp), TFn([], r))
         tc_mend_given(tc, sp, "ret" + span_key(sp), r, body_ty)
         r
       } else if ret_mismatch {
@@ -3949,7 +3955,7 @@ fn check_try_expr(
           }
         }
         _ => {
-          tc_err_no_try(tc, env, sp, ity)
+          tc_err_no_try(tc, env, sp, inner, ity)
           ok_ty
         }
       }
@@ -3963,7 +3969,7 @@ fn check_try_expr(
             inner_ty
           }
         _ => {
-          tc_err_no_try(tc, env, sp, ity)
+          tc_err_no_try(tc, env, sp, inner, ity)
           inner_ty
         }
       }
@@ -3977,6 +3983,8 @@ fn check_try_expr(
         ty_to_string(ity),
         "apply `?` only to `Result` or `Option` expressions",
       )
+      let want = try_takes(env.ret_ty)
+      tc_any_sources(tc, env, inner, if want is TError { [TOption(TError), TResult(TError, TError)] } else { [want] })
       TError
     }
   }
@@ -4030,11 +4038,7 @@ fn check_interp_expr(
   while i < parts.length() {
     let pty = check_expr(tc, env, parts[i], None)
     if pty is TError { tc_need_elem_ty(tc, parts[i], "interpolate this value") }
-    let ok = match pty {
-      TString | TStrView | TInt | TInt64 | TUInt | TUInt64 | TInt8 | TDouble | TFloat | TBool | TChar | TError => true
-      _ => false
-    }
-    if !ok {
+    if !(pty is TError) && !interp_takes(pty) {
       tc_err(
         tc,
         expr_span(parts[i]),
@@ -4046,6 +4050,7 @@ fn check_interp_expr(
         ty_to_string(pty),
         interp_fixit(tc, parts[i], pty),
       )
+      tc_any_sources(tc, env, parts[i], built_in_tys(interp_takes), had=pty)
     }
     i = i + 1
   }
@@ -4771,6 +4776,7 @@ fn check_package_with_imports_mapped_plan_qt(
   assume_wrapped~ : Bool = false,
   track_all~ : Bool = false,
   mg_edges~ : Option[MgRows] = None,
+  as_if~ : Option[Map[String, Ty]] = None,
 ) -> CheckedPackage {
   let dep_map : Map[String, String] = Map([])
   // `[dev-dependencies]` edges (`pionc test` / `pionc lint` graphs only) carry a
@@ -4810,6 +4816,11 @@ fn check_package_with_imports_mapped_plan_qt(
     embed_reqs: [],
     embed_let_call: span_new("", 0, 0),
     pkg_name: pkg.name,
+    checked: None,
+    as_if: as_if,
+    decl: None,
+    local_names: None,
+    params_used: Map([]),
     pkg_root: "",
     pkg_cwd: "",
     multi_pkg: multi_pkg,
@@ -5170,6 +5181,7 @@ fn check_package_with_imports_mapped_plan_qt(
   tc_expand_derives(tc, pkg, lost_types)
 
   // Pass 1: register type names (structs & enums)
+  if as_if is Some(_) { tc_add_like_none(tc) }
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
@@ -7022,6 +7034,7 @@ fn tc_err_default_ty(tc : TypeChecker, decl : FnDecl, i : Int, def : Expr, want 
     ty_to_string(got),
     tc_default_val_mismatch_fix(p, want, got),
   )
+  if tc_last_sources(tc, expr_span(def)) is Some(out) { src_own_param(tc, out, p, want, got, if param_used(tc, decl, p) { Some(true) } else { src_misfit(want, got) }) }
 }
 
 ///|
@@ -7115,10 +7128,7 @@ pub fn tc_finish_post_p3_serial(
     i = i - 1
     tc.diagnostics.push(late[i])
   }
-  let cr = CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
-  tcf_attach(cr, sources)
-  mf_attach(cr, sources, parse_diags, imported, dep_aliases, dep_targets)
-  tc_append_non_parse_diags(tc, pkg, parse_diags, tc.diagnostics)
+  tc_report(CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }, sources, parse_diags, imported, dep_aliases, dep_targets)
   parse_diags
 }
 
@@ -7167,6 +7177,7 @@ fn tc_check_pass3_and_finish(
     !tc.fns.contains("panic") &&
     !tc.consts.contains("panic") &&
     !tc.extern_fns.contains("panic")
+  tc.checked = Some(pkg)
   let mut fi = 0
   while fi < pkg.files.length() {
     let gen_only = fi < check_file.length() && !check_file[fi]
@@ -7185,7 +7196,7 @@ fn tc_check_pass3_and_finish(
     if !is_stub && !gen_only { tc_check_renames(tc, f) }
     let mut di = 0
     while di < f.decls.length() {
-      let decl_mark = tc_decl_mark(tc)
+      let decl_mark = tc_decl_mark(tc, f.decls[di])
       match f.decls[di] {
         d if rest is Some(r) && pkg_rest_skips(r, d) => ()
         DFn(fd) if gen_only && fd.type_params.length() == 0 => ()
@@ -7401,7 +7412,7 @@ fn tc_check_pass3_and_finish(
               let mut mi = 0
               while mi < id.methods.length() {
                 let md = id.methods[mi]
-                let decl_mark = tc_decl_mark(tc)
+                let decl_mark = tc_decl_mark(tc, f.decls[di])
                 if (gen_only && id.type_params.length() == 0 && md.type_params.length() == 0) ||
                   (rest is Some(r) && pkg_rest_skips_fn(r, md)) {
                   mi = mi + 1
@@ -7569,8 +7580,13 @@ fn tc_check_pass3_and_finish(
             tc_check_embed_let_type(tc, cd, cty)
           }
           if cd_has_move { tc_check_moves_fn_decl(tc, [], [SExpr(cd.value, cd.span)]) }
+          if tc.diagnostics.length() > decl_mark.diags {
+            let fits = if tc_ends_ty(tc, env, decl_mark.diags, cd.value) is Some(ty) { src_misfit(cty, ty) } else { None }
+            tc_wanted_by(tc, decl_mark.diags, cd.value, fn(out, ty) { src_decl(tc, out, SrcDecl, "`" + cd.name + "`", cd.ty, true, cty, ty, fits=fits) })
+          }
           if !ty_compat(cty, vty) {
             tc_err_ty(tc, env, cd.value, "constant `" + cd.name + "` initializer type mismatch", cty, vty, "initialize `" + cd.name + "` with a value of type `" + ty_to_string(cty) + "`", at=cd.span)
+            tc_own_source(tc, cd.span, cd.name, cd.ty, cty, cd.value, vty)
           }
           tc_finish_move_fixes(tc, env, [], [SExpr(cd.value, cd.span)], decl_mark.diags)
           tc_end_decl_mg(tc, fi, di, 0)
@@ -7619,6 +7635,9 @@ fn tc_check_pass3_and_finish(
     }
     fi = fi + 1
   }
+  tc.checked = None
+  tc.decl = None
+  tc.local_names = None
   tc.fn_facts.file = -1
   assert(tc.empty_arg_flags.length() == 0)
   assert(tc.empty_arg_indices.length() == 0)
@@ -7926,6 +7945,7 @@ fn tc_append_non_parse_diags(
   pkg : Package,
   all_diags : Array[Diagnostic],
   found : Array[Diagnostic],
+  as_if~ : Option[AsIf] = None,
 ) -> Unit {
   if all_diags.length() > 0 { for f in pkg.files { if f.lost { return } } }
   let parse_by_file : Map[String, Array[Int]] = Map([])
@@ -8009,7 +8029,29 @@ fn tc_append_non_parse_diags(
     }
     fi = fi + 1
   }
-  for d in diags_once(diags_without_lost(tc, pkg, found), blocked_ranges) { all_diags.push(d) }
+  for d in diags_once(tc, diags_without_lost(tc, pkg, found), blocked_ranges, as_if=as_if) { all_diags.push(d) }
+}
+
+///|
+/// The last step of a check whose reports are shown: `out`, which has the syntax errors, gets them. Where a type or a value
+/// ends, and so many an edit, shows only in the text: `sources` are those of the files of `cr`.
+fn tc_report(
+  cr : CheckedPackage, sources : Array[String], out : Array[Diagnostic],
+  imported : Array[ImportedPkg], dep_aliases : Array[String], dep_targets : Array[String],
+) -> Unit {
+  if cr.diagnostics.length() == 0 { return }
+  src_places(cr, sources)
+  tcf_attach(cr, sources)
+  mf_attach(cr, sources, out, imported, dep_aliases, dep_targets)
+  let (pkg, tc) = (cr.pkg, cr.tc)
+  // Without the plan of the constants, which the check may have been without, and which no type has a part in.
+  let again = fn(tys : Map[String, Ty]) -> Array[Diagnostic] {
+    check_package_with_imports_mapped_plan_qt(
+      pkg, [], imported, dep_aliases, dep_targets, tc.multi_pkg, false, None, false, 0, Map([]), true,
+      collect_unsafe_sites=tc.collect_unsafe_sites, audit_only=tc.audit_only, assume_wrapped=tc.assume_wrapped, as_if=Some(tys),
+    ).diagnostics
+  }
+  tc_append_non_parse_diags(tc, pkg, out, cr.diagnostics, as_if=Some(as_if_new(cr, again)))
 }
 
 ///|
@@ -8055,10 +8097,8 @@ fn check_source_files_with_imports_mapped_plan(
   if defer_post_p3 && (all_diags.length() > 0 || cr.diagnostics.length() > 0) {
     let _ = tc_finish_post_p3_serial(pkg, cr.tc, sources, imported, dep_aliases, dep_targets,
       parse_diags=all_diags, post_diag_cuts=post_diag_cuts)
-  } else if cr.diagnostics.length() > 0 {
-    tcf_attach(cr, sources)
-    mf_attach(cr, sources, all_diags, imported, dep_aliases, dep_targets)
-    tc_append_non_parse_diags(cr.tc, pkg, all_diags, cr.diagnostics)
+  } else {
+    tc_report(cr, sources, all_diags, imported, dep_aliases, dep_targets)
   }
   match on_phase {
     Some(observe) => observe("typecheck")
@@ -8142,7 +8182,7 @@ pub fn check_source_files_with_imports_mapped_dep(
     Map([]),
     true,
   )
-  tc_append_non_parse_diags(cr.tc, pkg, all_diags, cr.diagnostics)
+  tc_report(cr, sources, all_diags, imported, dep_aliases, dep_targets)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -8186,7 +8226,7 @@ pub fn check_source_files_with_imports_types(
     qt_filter_files,
     false,
   )
-  tc_append_non_parse_diags(cr.tc, pkg, all_diags, cr.diagnostics)
+  tc_report(cr, sources, all_diags, imported, dep_aliases, dep_targets)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -8194,6 +8234,7 @@ pub fn check_source_files_with_imports_types(
 pub fn check_parsed_files_with_imports_mapped(
   pkg_name : String,
   files : Array[SourceFile],
+  sources : Array[String],
   parse_diags : Array[Diagnostic],
   imported : Array[ImportedPkg],
   dep_aliases : Array[String],
@@ -8218,7 +8259,7 @@ pub fn check_parsed_files_with_imports_mapped(
     record_analyze,
     None,
   )
-  tc_append_non_parse_diags(cr.tc, pkg, all_diags, cr.diagnostics)
+  tc_report(cr, sources, all_diags, imported, dep_aliases, dep_targets)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -8226,6 +8267,7 @@ pub fn check_parsed_files_with_imports_mapped(
 pub fn check_parsed_files_with_imports_types(
   pkg_name : String,
   files : Array[SourceFile],
+  sources : Array[String],
   parse_diags : Array[Diagnostic],
   imported : Array[ImportedPkg],
   dep_aliases : Array[String],
@@ -8255,7 +8297,7 @@ pub fn check_parsed_files_with_imports_types(
     qt_filter_files,
     false,
   )
-  tc_append_non_parse_diags(cr.tc, pkg, all_diags, cr.diagnostics)
+  tc_report(cr, sources, all_diags, imported, dep_aliases, dep_targets)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -8267,7 +8309,8 @@ pub fn check_parsed_files_with_imports_types(
 /// mutable-global check reading the other files' writes from `cached_peff`
 /// (`collect_pkg_mg_peff_per_file` of a full check). No constant
 /// initialization plan: the caller vouches that the declarations it depends
-/// on are unchanged.
+/// on are unchanged. That there are reports is all that counts of them: whoever
+/// gets some checks every file.
 pub fn check_parsed_files_with_imports_selective(
   pkg_name : String,
   files : Array[SourceFile],

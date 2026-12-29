@@ -6,15 +6,16 @@
 /// Whether `?` on a `t` is in a function whose result type is missing or not there, which is reported
 /// at its signature. A closure that does not say what it returns is not meant: `?` needs that there.
 fn try_tells_ret(env : Env, t : Ty) -> Bool {
-  if !(env.ret_ty is TError) || env.closure_scope_floor > 0 { return false }
-  env_hands_back(env, t)
-  true
+  if env.closure_scope_floor > 0 { return false }
+  let tells = env.ret_ty is TError
+  if tells || env.inferred_ret is None { env_hands_back(env, t) }
+  tells
 }
 
 ///|
 /// `?` on a `t` hands back what that holds instead of a value: the function returns such a thing.
 fn env_hands_back(env : Env, t : Ty) -> Unit {
-  let back = if t is TResult(_, e) { TResult(TError, e) } else { TOption(TError) }
+  let back = try_gives(t)
   env.inferred_ret = Some(match env.inferred_ret {
     None => back
     Some(r) if ty_compat(r, back) => ty_prefer_concrete(r, back)
@@ -25,39 +26,27 @@ fn env_hands_back(env : Env, t : Ty) -> Unit {
 }
 
 ///|
-/// The `body` of the function, or of the closure `clo`, was checked, with the reports from the `mark`-th on.
-/// The arms of a `match` it ends in give what it returns, as a `return` does; what is told of a closure's
-/// is told apart from the function's (`tc_mend_given`).
-fn tc_end_body(tc : TypeChecker, body : Array[Stmt], mark : Int, clo : String) -> Unit {
-  if tc.diagnostics.length() == mark { return }
-  let ends = [EBlock(body, span_empty())]
-  let arms_at : Map[String, Bool] = Map([])
-  while ends.pop() is Some(e) {
-    match e {
-      EBlock(ss, _) => if ss.length() > 0 { match ss[ss.length() - 1] { SExpr(last, _) | SReturn(Some(last), _) => ends.push(last); _ => () } }
-      EIf(_, yes, Some(no), _) => { ends.push(EBlock(yes, span_empty())); ends.push(no) }
-      EMatch(_, arms, _) => { for a in arms { ends.push(a.body); arms_at.set(span_key(a.span), true) } }
-      _ => ()
-    }
-  }
-  for i in mark..<tc.diagnostics.length() {
-    let d = tc.diagnostics[i]
-    let from = if arms_at.contains(span_key(span_new(d.file, d.line, d.col))) { "given match " } else { "given ret " }
-    if d.mend.starts_with(from) { tc.diagnostics[i] = Diagnostic::{ ..d, mend: d.mend.replace(from, "given ret" + clo + " ") } }
-  }
-}
+/// What `?` on a `t` hands back when it has no value.
+fn try_gives(t : Ty) -> Ty { if t is TResult(_, e) { TResult(TError, e) } else { TOption(TError) } }
 
 ///|
-/// `?` on a `t` at `sp`, though the function around it, or the closure, does not return such a thing.
-fn tc_err_no_try(tc : TypeChecker, env : Env, sp : Span, t : Ty) -> Unit {
+/// What `?` is for in a function that returns a `ret`, as far as that shows.
+fn try_takes(ret : Ty) -> Ty { match ret { TResult(_, _) => TResult(TError, TError); TOption(_) => TOption(TError); _ => TError } }
+
+///|
+/// `x?` at `sp`, with an `x` of type `t`, though the function around it, or the closure, does not return such a thing.
+fn tc_err_no_try(tc : TypeChecker, env : Env, sp : Span, x : Expr, t : Ty) -> Unit {
   let kind = if t is TResult(_, _) { "Result" } else { "Option" }
   let want = if t is TResult(_, e) { "Result[_, " + ty_to_string(e) + "]" } else { "Option[_]" }
   let closure = env.closure_scope_floor > 0
   tc_err(tc, sp, "E_TYPE_MISMATCH", "`?` on `" + kind + "` requires enclosing " + (if closure { "closure" } else { "function" }) + " to return `" + want + "`",
     want, if env.ret_ty is TError { "a closure that does not say what it returns" } else { ty_to_string(env.ret_ty) },
-    (if closure { "say that it does, `fn(...) -> " + want + " { ... }`," } else { "change the function return type to `" + want + "`" }) + " or handle with `match`")
+    if closure { "say that it does, `fn(...) -> " + want + " { ... }`, or handle with `match`" } else { "handle it with `match`" })
   tc_mend_given(tc, sp, "ret", env.ret_ty, t)
-  if !closure { env_hands_back(env, t) }
+  if !(try_takes(env.ret_ty) is TError) { tc_sources(tc, env, x, try_takes(env.ret_ty)) }
+  if closure { return }
+  env_hands_back(env, t)
+  if tc.decl is Some(DFn(fd)) && tc_last_sources(tc, sp) is Some(out) { src_ret(tc, out, fd, env.ret_ty, try_gives(t), fits=Some(false)) }
 }
 
 ///|
@@ -65,6 +54,11 @@ fn tc_err_no_try(tc : TypeChecker, env : Env, sp : Span, t : Ty) -> Unit {
 /// `impl`, the trait `of` say what it is.
 fn tc_check_result(tc : TypeChecker, env : Env, kind : String, of : String, fd : FnDecl, body : Array[Stmt], want : Ty, found : Ty) -> Unit {
   tc_end_body(tc, body, tc.decl_diags, "")
+  if of == "" && tc.diagnostics.length() > tc.decl_diags {
+    let e = EBlock(body, fd.span)
+    let fits = if tc_ends_ty(tc, env, tc.decl_diags, e) is Some(ty) { src_misfit(want, ty) } else { None }
+    tc_wanted_by(tc, tc.decl_diags, e, fn(out, ty) { src_ret(tc, out, fd, want, ty, fits=fits) })
+  }
   if fd.ret_ty is TyMissing(_) { tc_tell_ret(tc, env, fd.ret_ty, found) }
   let fits = if want is TNever { tc_lacks_ty(tc) || stmts_diverge(tc, env, body, 1, false) } else { ty_compat(want, found) }
   if fits { return }
@@ -74,35 +68,60 @@ fn tc_check_result(tc : TypeChecker, env : Env, kind : String, of : String, fd :
     tc_err(tc, fd.span, "E_TYPE_MISMATCH", what + " declared to return `Never` may return normally", ws, ty_to_string(found), "ensure all paths diverge (e.g. `panic(...)`)")
     return
   }
-  tc_err(tc, fd.span, "E_TYPE_MISMATCH", what + " body type does not match declared return type", ws, ty_to_string(found),
-    tc_tail_hint(tc, env, body, tc_wrap_hint(want, found, "return a value of type `" + ws + "`")))
-  tc_mend_given(tc, fd.span, "ret", want, found)
+  let base = tc_wrap_hint(want, found, "return a value of type `" + ws + "`")
+  let hint = tc_tail_hint(tc, env, body, base)
+  tc_err(tc, fd.span, "E_TYPE_MISMATCH", what + " body type does not match declared return type", ws, ty_to_string(found), hint)
+  tc_sources(tc, env, EBlock(body, fd.span), want)
   // A trait says what its methods return.
-  if of == "" && !(fd.ret_ty is TyMissing(_)) && ty_wrapper(want, found) == "" { tc_tell_ret(tc, env, fd.ret_ty, found) }
+  if of == "" && !(found is TUnit && ret_elsewhere(tc, env, body, hint != base)) && tc_last_sources(tc, fd.span) is Some(out) {
+    src_ret(tc, out, fd, want, ret_shown(env, found).0, fits=src_misfit(want, found))
+  }
+  tc_mend_given(tc, fd.span, "ret", want, found)
 }
 
 ///|
-/// The function at hand does not say what it returns, or says that it is a `ret`, which was reported: the
-/// report gets the type that its body shows. It ends in a `found`, and `return` and `?` hand back something before.
+/// Whether the function at hand is to give a value though its `body` ends in none: a `return` or a `?` gives one,
+/// nothing comes after the last `let`, or only an `else` is missing (`no_else`).
+fn ret_elsewhere(tc : TypeChecker, env : Env, body : Array[Stmt], no_else : Bool) -> Bool {
+  if env.inferred_ret is Some(r) && !(r is TUnit) || body.is_empty() || body[body.length() - 1] is SLet(n, _, _, _, _) && n != "_" { return true }
+  if !no_else { return false }
+  let mut e = value_expr(EBlock(body, span_empty()))
+  // The `if` is where this local variable gets its value.
+  if e is EIdent(_, _) { return true }
+  while e is EIf(_, yes, None, sp) { e = value_expr(EBlock(yes, sp)) }
+  let ty = src_ty(sources_of(tc, env, []), e)
+  !(ty is TUnit) && !(ty is TNever)
+}
+
+///|
+/// The function at hand, `fd`, which is to return a `had`, would have to return a `want`.
+fn src_ret(tc : TypeChecker, out : Array[TypeSource], fd : FnDecl, had : Ty, want : Ty, fits~ : Option[Bool] = None) -> Unit {
+  let name = (if fd.receiver_type == "" { "" } else { fd.receiver_type + "::" }) + fd.name
+  src_add(tc, out, SrcRet, "`" + name + "`", fd.ret_ty, true, had, want, fits=fits)
+}
+
+///|
+/// The function at hand does not say what it returns, which was reported: the report gets the type that its body shows.
 fn tc_tell_ret(tc : TypeChecker, env : Env, ret : TypeExpr, found : Ty) -> Unit {
-  let (ty, sure) = match env.inferred_ret {
+  let (ty, sure) = ret_shown(env, found)
+  let text = ty_to_string(ty)
+  if ty is TNever || ty_has_unresolved(ty) || has_qual_sep(text) || tc.open_fn_values is Some(o) && o.asks is None { return }
+  let sp = type_expr_span(ret)
+  let edit = text_edit_insert(sp, 0, "-> " + text + " ")
+  tc_add_edit_at(tc, tc_find_diag(tc, "E_MISSING_TYPE", sp), if sure { edit } else { TextEdit::{ ..edit, applicability: "maybe" } })
+}
+
+///|
+/// What the body of the function at hand shows that it returns, and whether that is certain. It ends in a `found`, and
+/// `return` and `?` hand back something before.
+fn ret_shown(env : Env, found : Ty) -> (Ty, Bool) {
+  match env.inferred_ret {
     None => (found, true)
     Some(r) if ty_compat(r, found) => (ty_prefer_concrete(found, r), true)
     // The last value lacks its `Ok(...)`.
-    Some(TResult(_, e)) => (TResult(found, e), false)
-    Some(TOption(_)) => (TOption(found), false)
+    Some(TResult(_, e)) if !(found is TResult(_, _)) => (TResult(found, e), false)
+    Some(TOption(_)) if !(found is TOption(_)) => (TOption(found), false)
     Some(_) => (found, false)
-  }
-  let text = ty_to_string(ty)
-  if ty is TNever || ty_has_unresolved(ty) || has_qual_sep(text) { return }
-  let sp = type_expr_span(ret)
-  if ret is TyMissing(_) {
-    if tc.open_fn_values is Some(o) && o.asks is None { return }
-    let edit = text_edit_insert(sp, 0, "-> " + text + " ")
-    tc_add_edit_at(tc, tc_find_diag(tc, "E_MISSING_TYPE", sp), if sure { edit } else { TextEdit::{ ..edit, applicability: "maybe" } })
-  } else {
-    let end = type_expr_end_col(ret)
-    if end > 0 { tc_add_edit(tc, text_edit_replace(sp.file, sp.line, sp.col, sp.line, end, text, "maybe")) }
   }
 }
 
@@ -143,6 +162,7 @@ fn tc_err_static_method(tc : TypeChecker, env : Env, sp : Span, obj : Expr, recv
   let why = if bare { "it has no parameters" } else { "its first parameter is not of type `" + qual + "`" }
   let on = tc_render_ty_for_file(tc, recv, sp.file).unwrap_or(qual)
   let by_path = tc_err_static_dot(tc, env, sp, recv, on, qual + "::" + m, why, qual, m, call)
+  if !bare && info.decl.params[0].name == "self" { tc_param_source(tc, info, 0, sp, recv) }
   let at = tc_member_name_span(tc, sp)
   // `(p).make()` has a `)` between the two, which the tree does not show.
   if by_path && here is Some(_) && nh_is_lower(m) && obj is EIdent(n, o) && o.col > 0 && o.line == at.line && o.line == sp.line && o.col + n.length() == sp.col {
