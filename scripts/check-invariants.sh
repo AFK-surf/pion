@@ -110,6 +110,7 @@ HOTSPOT_LIMITS = {
     "cli/ws_load*.pion": 10950,
     "cli/xz.pion": 760,
     "core/agg_fresh*.pion": 920,
+    "core/arr_fastpath.pion": 540,
     "core/body_skip.pion": 350,
     "core/borrow*.pion": 4750,
     "core/call_unique.pion": 2400,
