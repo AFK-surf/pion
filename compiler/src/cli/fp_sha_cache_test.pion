@@ -1,36 +1,8 @@
 ///| Tests for `drv_fp_sha256_stat_cached` (`compiler/src/cli/ws_load.pion`):
-///| warm hit, same-length overwrite, symlink retargeting, symlink at cache
-///| file path, corrupt/multi-line cache, cross-device `dev` mismatch, missing
-///| file, and empty `PION_CACHE_DIR` bypass.
-
-///|
-let FP_SHA_TEST_ENV_LOCK : Mutex[Int] = Mutex::new(0)
-
-///|
-fn fp_sha_test_restore(k : String, prev : Option[String]) -> Unit {
-  match prev {
-    Some(v) => drv_setenv(k, v)
-    None => drv_unsetenv(k)
-  }
-}
-
-///|
-fn fp_sha_test_with_env(
-  w : World,
-  cache_dir : String,
-  racy_ms : String,
-  f : () -> Unit,
-) -> Unit {
-  FP_SHA_TEST_ENV_LOCK.with_lock(fn(_g : Int) -> Unit {
-    let prev_c = env_get(w, "PION_CACHE_DIR")
-    let prev_r = env_get(w, "PION_TEST_STAT_RACY_MS")
-    drv_setenv("PION_CACHE_DIR", cache_dir)
-    drv_setenv("PION_TEST_STAT_RACY_MS", racy_ms)
-    f()
-    fp_sha_test_restore("PION_CACHE_DIR", prev_c)
-    fp_sha_test_restore("PION_TEST_STAT_RACY_MS", prev_r)
-  })
-}
+///| warm hit, same-length overwrite, symlink retargeting and in-place target
+///| edits, symlink at cache file path, corrupt/multi-line cache, cross-device
+///| `dev` mismatch, racy window skip/distrust, non-regular FIFO/dir fail-closed,
+///| missing file, and empty `PION_CACHE_DIR` bypass.
 
 ///|
 fn fp_sha_test_cache_path(cache_dir : String, path : String) -> String {
@@ -60,10 +32,16 @@ test "drv_fp_sha256_stat_cached hit, same-len overwrite, symlink, cross-dev, cor
   let target_a = base + "/target_a.bin"
   let target_b = base + "/target_b.bin"
   let link_tool = base + "/link_tool.bin"
+  let racy_tool = base + "/racy_tool.bin"
+  let fifo = base + "/fifo_tool"
+  let dir_tool = base + "/dir_tool"
   let tsv = fp_sha_test_cache_path(cache, tool)
   let link_tsv = fp_sha_test_cache_path(cache, link_tool)
+  let racy_tsv = fp_sha_test_cache_path(cache, racy_tool)
 
-  fp_sha_test_with_env(w, cache, "0", fn() {
+  nl_test_with_env(w, ["PION_CACHE_DIR", "PION_TEST_STAT_RACY_MS"], [], fn() {
+    drv_setenv("PION_CACHE_DIR", cache)
+    drv_setenv("PION_TEST_STAT_RACY_MS", "0")
     // Cold populate + warm hit preserves cache file inode.
     fp_sha_test_write(w, tool, "AAAA")
     let h1 = drv_fp_sha256_stat_cached(w, tool).unwrap_or("")
@@ -117,18 +95,42 @@ test "drv_fp_sha256_stat_cached hit, same-len overwrite, symlink, cross-dev, cor
     assert_true(ha != hb, "retargeted symlink must invalidate")
     assert_true(drv_is_regular_file(link_tsv), "expected link fp cache file")
 
+    // In-place target edit with the symlink itself unchanged invalidates cleanly.
+    let link_id = drv_cli_lpath_identity(link_tool).unwrap_or("")
+    fp_sha_test_write(w, target_b, "3333")
+    let hb2 = drv_fp_sha256_stat_cached(w, link_tool).unwrap_or("")
+    assert_eq(drv_cli_lpath_identity(link_tool).unwrap_or(""), link_id)
+    assert_eq(hb2, drv_cas_sha256_file_uncached(target_b).unwrap_or("c"))
+    assert_true(hb != hb2, "in-place symlink target edit must invalidate")
+
     // Missing file returns None instead of stale cached hash.
     let _ = fs_remove(w, tool)
     assert_true(drv_fp_sha256_stat_cached(w, tool) is None, "missing file must return None")
+
+    // POSIX FIFO and directory fail closed without blocking.
+    assert_eq(drv_exec_env_timeout(["mkfifo", fifo], "", 1, 0L).0, 0)
+    assert_true(drv_fp_sha256_stat_cached(w, fifo) is None, "FIFO must return None")
+    assert_true(fs_mkdir_p(w, dir_tool), "dir_tool fixture")
+    assert_true(drv_fp_sha256_stat_cached(w, dir_tool) is None, "directory must return None")
+
+    // Inside racy_ms="60000" window: does not write hstat/fp-*.tsv and distrusts stale rows.
+    drv_setenv("PION_TEST_STAT_RACY_MS", "60000")
+    fp_sha_test_write(w, racy_tool, "RRRR")
+    let hr = drv_fp_sha256_stat_cached(w, racy_tool).unwrap_or("")
+    assert_eq(hr, drv_cas_sha256_file_uncached(racy_tool).unwrap_or("r"))
+    assert_eq(drv_lstat_kind(racy_tsv), 0)
+    let rfp = drv_cli_stat_fp(w, racy_tool).unwrap_or("")
+    let rbody = slice_str(rfp, 2, rfp.length())
+    let stale_row = racy_tool + "\t" + rbody + "\t" + fake_hash + "\n"
+    fp_sha_test_write(w, racy_tsv, stale_row)
+    assert_eq(drv_fp_sha256_stat_cached(w, racy_tool).unwrap_or(""), hr)
+    assert_eq(fs_read(w, racy_tsv).unwrap_or(""), stale_row)
   })
 
-  // Empty PION_CACHE_DIR bypasses cache dir writes (even with HOME set).
+  // Empty PION_CACHE_DIR bypasses cache dir writes and still fails closed on FIFO/dir.
   let empty_home = base + "/empty_home"
   let _ = fs_mkdir_p(w, empty_home)
-  FP_SHA_TEST_ENV_LOCK.with_lock(fn(_g : Int) -> Unit {
-    let prev_c = env_get(w, "PION_CACHE_DIR")
-    let prev_r = env_get(w, "PION_TEST_STAT_RACY_MS")
-    let prev_h = env_get(w, "HOME")
+  nl_test_with_env(w, ["PION_CACHE_DIR", "PION_TEST_STAT_RACY_MS", "HOME"], [], fn() {
     drv_setenv("PION_CACHE_DIR", "")
     drv_setenv("PION_TEST_STAT_RACY_MS", "0")
     drv_setenv("HOME", empty_home)
@@ -138,9 +140,8 @@ test "drv_fp_sha256_stat_cached hit, same-len overwrite, symlink, cross-dev, cor
       drv_cas_sha256_file_uncached(tool).unwrap_or("z"),
     )
     assert_eq(drv_lstat_kind(empty_home + "/.cache/pion/cas/hstat"), 0)
-    fp_sha_test_restore("HOME", prev_h)
-    fp_sha_test_restore("PION_CACHE_DIR", prev_c)
-    fp_sha_test_restore("PION_TEST_STAT_RACY_MS", prev_r)
+    assert_true(drv_fp_sha256_stat_cached(w, fifo) is None, "bypass FIFO must return None")
+    assert_true(drv_fp_sha256_stat_cached(w, dir_tool) is None, "bypass directory must return None")
   })
   drv_rm_rf(w, base)
 }
