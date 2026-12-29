@@ -1,0 +1,177 @@
+// Unit tests for 3-way Ord::cmp folding (`af_opt_cmp3_level` in `pir_opt.pion`).
+
+///|
+fn cmp3_test_expr(a : LExpr, b : LExpr) -> LExpr {
+  LBin("-", LPure("Pion.Bool.to_int", [LBin(">", a, b, TBool)], TInt), LPure("Pion.Bool.to_int", [LBin("<", a, b, TBool)], TInt), TInt)
+}
+
+///|
+test "cmp3_fold: int total-order, flipped, strict float, NaN-safe non-strict float, and >> 31" {
+  let mut_vars : Map[String, Bool] = Map([])
+  let ai = LVar("a", TInt)
+  let bi = LVar("b", TInt)
+  let af = LVar("af", TDouble)
+  let bf = LVar("bf", TDouble)
+  let sp = span_empty()
+
+  // Int: all 6 comparisons against 0 fold, including flipped 0 < cmp3.
+  for op in ["<", "<=", ">", ">=", "==", "!="] {
+    let stmts : Array[LStmt] = [LSLet("c", TInt, cmp3_test_expr(ai, bi))]
+    let tail = af_opt_cmp3_level(stmts, Some(LBin(op, LVar("c", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+    assert_true(match tail { Some(LBin(rop, LVar("a", TInt), LVar("b", TInt), TBool)) => rop == op; _ => false }, "int cmp3 fold " + op)
+  }
+  let s_flip : Array[LStmt] = [LSLet("c", TInt, cmp3_test_expr(ai, bi))]
+  let t_flip = af_opt_cmp3_level(s_flip, Some(LBin("<", LLit("int", "0", TInt), LVar("c", TInt), TBool)), mut_vars)
+  assert_true(match t_flip { Some(LBin(">", LVar("a", TInt), LVar("b", TInt), TBool)) => true; _ => false }, "flipped 0 < cmp3")
+
+  // Float: strict < and > fold; <=, >=, ==, != (direct and flipped) must NOT fold.
+  for op in ["<", ">"] {
+    let stmts : Array[LStmt] = [LSLet("cf", TInt, cmp3_test_expr(af, bf))]
+    let tail = af_opt_cmp3_level(stmts, Some(LBin(op, LVar("cf", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+    assert_true(match tail { Some(LBin(rop, LVar("af", TDouble), LVar("bf", TDouble), TBool)) => rop == op; _ => false }, "float strict fold " + op)
+  }
+  for op in ["<=", ">=", "==", "!="] {
+    let stmts : Array[LStmt] = [LSLet("cf", TInt, cmp3_test_expr(af, bf))]
+    let tail = af_opt_cmp3_level(stmts, Some(LBin(op, LVar("cf", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+    assert_true(match tail { Some(LBin(rop, LVar("cf", TInt), LLit("int", "0", TInt), TBool)) => rop == op; _ => false }, "float non-strict no-fold " + op)
+    let stmts_f : Array[LStmt] = [LSLet("cf", TInt, cmp3_test_expr(af, bf))]
+    let tail_f = af_opt_cmp3_level(stmts_f, Some(LBin(op, LLit("int", "0", TInt), LVar("cf", TInt), TBool)), mut_vars)
+    assert_true(match tail_f { Some(LBin(rop, LLit("int", "0", TInt), LVar("cf", TInt), TBool)) => rop == op; _ => false }, "float non-strict flipped no-fold " + op)
+  }
+
+  // Non-TInt lhs (e.g. TUInt) must NOT fold even when literal is int "0".
+  let s_u : Array[LStmt] = []
+  let t_u = af_opt_cmp3_level(s_u, Some(LBin("==", LVar("u", TUInt), LLit("int", "0", TUInt), TBool)), mut_vars)
+  assert_true(match t_u { Some(LBin("==", LVar("u", TUInt), LLit("int", "0", TUInt), TBool)) => true; _ => false }, "non-TInt no-fold")
+
+  // (cmp3.reinterpret_as_uint() >> 31) folds when dest != ""; Pion.I32.shr and dest == "" must NOT fold.
+  let s_shr : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSLet("u", TUInt, LPure("Pion.I32.reinterpret_as_uint", [LVar("c", TInt)], TUInt)),
+    LSCall("s", TUInt, CBuiltin("Pion.U32.shr"), [AVal(LVar("u", TUInt)), AVal(LLit("int", "31", TInt))], [], false, sp),
+  ]
+  let _ = af_opt_cmp3_level(s_shr, None, mut_vars)
+  let ok_shr = match s_shr[2] {
+    LSLet("s", TUInt, LPure("Pion.I32.reinterpret_as_uint", a0, TUInt)) if a0.length() == 1 =>
+      match a0[0] {
+        LPure("Pion.Bool.to_int", a1, TInt) if a1.length() == 1 =>
+          match a1[0] { LBin("<", LVar("a", TInt), LVar("b", TInt), TBool) => true; _ => false }
+        _ => false
+      }
+    _ => false
+  }
+  assert_true(ok_shr, "shr 31 fold")
+
+  let s_i32_shr : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSCall("s", TInt, CBuiltin("Pion.I32.shr"), [AVal(LVar("c", TInt)), AVal(LLit("int", "31", TInt))], [], false, sp),
+  ]
+  let _ = af_opt_cmp3_level(s_i32_shr, None, mut_vars)
+  assert_true(match s_i32_shr[1] { LSCall("s", TInt, CBuiltin("Pion.I32.shr"), _, _, false, _) => true; _ => false }, "Pion.I32.shr no-fold")
+
+  let s_empty_dest : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSLet("u", TUInt, LPure("Pion.I32.reinterpret_as_uint", [LVar("c", TInt)], TUInt)),
+    LSCall("", TUInt, CBuiltin("Pion.U32.shr"), [AVal(LVar("u", TUInt)), AVal(LLit("int", "31", TInt))], [], false, sp),
+  ]
+  let _ = af_opt_cmp3_level(s_empty_dest, None, mut_vars)
+  assert_true(match s_empty_dest[2] { LSCall("", TUInt, CBuiltin("Pion.U32.shr"), _, _, false, _) => true; _ => false }, "empty dest shr no-fold")
+}
+
+///|
+test "cmp3_fold: kills on LSLet/LSAssign/self-shadow, clears on CItem/CClosure/LSIf, NaN/-0.0/INT_MIN" {
+  let sp = span_empty()
+  let mut_vars : Map[String, Bool] = Map([])
+  let ai = LVar("a", TInt)
+  let bi = LVar("b", TInt)
+
+  // Self-shadowing `let a = cmp3(a, b)` must NOT cache `a -> (a, b)`.
+  let s_self : Array[LStmt] = [LSLet("a", TInt, cmp3_test_expr(ai, bi))]
+  let t_self = af_opt_cmp3_level(s_self, Some(LBin("<", LVar("a", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+  assert_true(match t_self { Some(LBin("<", LVar("a", TInt), LLit("int", "0", TInt), TBool)) => true; _ => false }, "self-shadow no-cache")
+
+  // Mutable operand prevents caching.
+  let mut_a : Map[String, Bool] = Map([("a", true)])
+  let s_mut : Array[LStmt] = [LSLet("c", TInt, cmp3_test_expr(ai, bi))]
+  let t_mut = af_opt_cmp3_level(s_mut, Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)), mut_a)
+  assert_true(match t_mut { Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)) => true; _ => false }, "mutable operand no-cache")
+
+  // LSLet redefinition of operand `a` kills cached `c -> (a, b)`.
+  let s_kill_let : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSLet("a", TInt, LVar("other", TInt)),
+  ]
+  let t_kl = af_opt_cmp3_level(s_kill_let, Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+  assert_true(match t_kl { Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)) => true; _ => false }, "LSLet kills operand def")
+
+  // LSAssign to operand `b` kills cached `c -> (a, b)`.
+  let s_kill_asg : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSAssign("b", LVar("other", TInt)),
+  ]
+  let t_ka = af_opt_cmp3_level(s_kill_asg, Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+  assert_true(match t_ka { Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)) => true; _ => false }, "LSAssign kills operand def")
+
+  // Branch (LSIf) clears defs.
+  let empty_b = LBlock::{ stmts: [], tail: None }
+  let s_if : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSIf(LLit("bool", "true", TBool), empty_b, empty_b, "", TUnit),
+  ]
+  let t_if = af_opt_cmp3_level(s_if, Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+  assert_true(match t_if { Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)) => true; _ => false }, "branch clears defs")
+
+  // Non-CBuiltin calls (CItem and CClosure) and CBuiltin calls clear defs.
+  let s_item : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSCall("", TUnit, CItem("foo", [], []), [], [], false, sp),
+  ]
+  let t_item = af_opt_cmp3_level(s_item, Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+  assert_true(match t_item { Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)) => true; _ => false }, "CItem clears defs")
+
+  let s_clo : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSCall("", TUnit, CClosure(LVar("f", TUnit)), [], [], false, sp),
+  ]
+  let t_clo = af_opt_cmp3_level(s_clo, Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+  assert_true(match t_clo { Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)) => true; _ => false }, "CClosure clears defs")
+
+  let s_call : Array[LStmt] = [
+    LSLet("c", TInt, cmp3_test_expr(ai, bi)),
+    LSCall("", TUnit, CBuiltin("Pion.IO.noop"), [], [], false, sp),
+  ]
+  let t_call = af_opt_cmp3_level(s_call, Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)), mut_vars)
+  assert_true(match t_call { Some(LBin("<", LVar("c", TInt), LLit("int", "0", TInt), TBool)) => true; _ => false }, "CBuiltin clears defs")
+
+  // Runtime NaN, -0.0, and INT_MIN boundary semantics.
+  let nan = 0.0 / 0.0
+  let c_nan = (nan > 1.0).to_int() - (nan < 1.0).to_int()
+  assert_eq(c_nan == 0, true)
+  assert_eq(nan == 1.0, false)
+  assert_eq(c_nan <= 0, true)
+  assert_eq(nan <= 1.0, false)
+  assert_eq(c_nan >= 0, true)
+  assert_eq(nan >= 1.0, false)
+  assert_eq(c_nan != 0, false)
+  assert_eq(nan != 1.0, true)
+  assert_eq(c_nan < 0, false)
+  assert_eq(c_nan > 0, false)
+
+  let neg_zero = -0.0
+  let c_z = (neg_zero > 0.0).to_int() - (neg_zero < 0.0).to_int()
+  assert_eq(c_z == 0, true)
+  assert_eq(neg_zero == 0.0, true)
+  assert_eq(c_z < 0, false)
+  assert_eq(neg_zero < 0.0, false)
+  assert_eq(c_z > 0, false)
+  assert_eq(neg_zero > 0.0, false)
+
+  let int_min = -2147483647 - 1
+  let c_im = (int_min > 0).to_int() - (int_min < 0).to_int()
+  assert_eq(c_im < 0, true)
+  assert_eq(c_im <= 0, true)
+  assert_eq(c_im > 0, false)
+  assert_eq(c_im >= 0, false)
+  assert_eq(c_im == 0, false)
+  assert_eq(c_im != 0, true)
+}
