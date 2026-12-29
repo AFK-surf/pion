@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 
 # Exact runtime-dispatched functions annotated with __attribute__((target(...)))
 # and gated by CPUID/XGETBV in runtime/*.c.
@@ -249,9 +250,9 @@ def is_rep_bsf(opcode_bytes, mnemonic):
     return idx + 1 < len(opcode_bytes) and opcode_bytes[idx] == "0f" and opcode_bytes[idx + 1] == "bc"
 
 
-def symbol_ends(path):
+def symbol_ends_from_output(output):
     ends, member = {}, None
-    for line in run_tool(["readelf", "-sW", path]).splitlines():
+    for line in output.splitlines():
         m = READELF_FILE_RE.match(line)
         if m:
             got = re.search(r"\(([^()]+)\)$", m.group(1))
@@ -262,6 +263,10 @@ def symbol_ends(path):
             start = int(f[1], 16)
             ends[(member, f[7].split("@", 1)[0], start)] = start + int(f[2], 0)
     return ends
+
+
+def symbol_ends(path):
+    return symbol_ends_from_output(run_tool(["readelf", "-sW", path]))
 
 
 def drop_overlapping_ranges(ranges):
@@ -466,6 +471,24 @@ def redisassemble_range(path, start_addr, stop_addr):
     return out.splitlines()
 
 
+def _insn_violation_reason(opcode_bytes, mnemonic, operands):
+    lead = first_non_legacy_byte(opcode_bytes)
+    esc = legacy_escape_opcode(opcode_bytes)
+    if mnemonic == "(bad)":
+        return f"undecodable instruction ({mnemonic})"
+    if lead in VEX_EVEX_PREFIX_BYTES:
+        return f"VEX/EVEX prefix 0x{lead} ({mnemonic})"
+    if esc is not None:
+        return f"non-baseline opcode 0f {esc} ({mnemonic})"
+    if VEC_REG_RE.search(operands):
+        return f"non-baseline vector/mask register ({mnemonic} {operands})"
+    if mnemonic == "pextrw" and "(" in operands:
+        return f"non-baseline memory-writing pextrw ({mnemonic} {operands})"
+    if BAD_MNEMONIC_RE.match(mnemonic) and not is_rep_bsf(opcode_bytes, mnemonic):
+        return f"non-baseline instruction ({mnemonic})"
+    return None
+
+
 def check_disassembly(
     target_path,
     output,
@@ -506,21 +529,7 @@ def check_disassembly(
         if cur_allowed:
             return
         opcode_bytes, mnemonic, operands = parsed
-        lead = first_non_legacy_byte(opcode_bytes)
-        esc = legacy_escape_opcode(opcode_bytes)
-        reason = None
-        if mnemonic == "(bad)":
-            reason = f"undecodable instruction ({mnemonic})"
-        elif lead in VEX_EVEX_PREFIX_BYTES:
-            reason = f"VEX/EVEX prefix 0x{lead} ({mnemonic})"
-        elif esc is not None:
-            reason = f"non-baseline opcode 0f {esc} ({mnemonic})"
-        elif VEC_REG_RE.search(operands):
-            reason = f"non-baseline vector/mask register ({mnemonic} {operands})"
-        elif mnemonic == "pextrw" and "(" in operands:
-            reason = f"non-baseline memory-writing pextrw ({mnemonic} {operands})"
-        elif BAD_MNEMONIC_RE.match(mnemonic) and not is_rep_bsf(opcode_bytes, mnemonic):
-            reason = f"non-baseline instruction ({mnemonic})"
+        reason = _insn_violation_reason(opcode_bytes, mnemonic, operands)
         if reason:
             fn_name = cur_sym or "<unknown>"
             errors.append(f"{cur_label}: {fn_name}: {reason}")
@@ -657,6 +666,341 @@ def check_disassembly(
     return errors, seen_members, insn_count
 
 
+_LEG_ALT_B = b"|".join(sorted(x.encode("ascii") for x in LEGACY_PREFIX_BYTES))
+_VEX_ALT_B = b"|".join(sorted(x.encode("ascii") for x in VEX_EVEX_PREFIX_BYTES))
+_BAD_MNEM_PAT_B = BAD_MNEMONIC_RE.pattern.lstrip("^").rstrip("$").encode("ascii")
+_ASM_PREF_PAT_B = b"|".join(sorted(x.encode("ascii") for x in ASM_PREFIX_TOKENS))
+_HDR_START_RE = re.compile(rb"\n[^ \n]")
+_BAD_OP_B_RE = re.compile(
+    rb":\t(?:(?:" + _LEG_ALT_B + rb") )*(?:" + _VEX_ALT_B + rb"|(?:4[0-9a-f] )?0f (?:38|3a))(?=[ \t\n]|$)"
+    rb"|:\t[0-9a-f ]*[^0-9a-f \t\n]"
+)
+_BAD_MNEM_B_RE = re.compile(
+    rb" \t(?:"
+    rb"(?:" + _BAD_MNEM_PAT_B + rb"|" + _ASM_PREF_PAT_B + rb"|pextrw|\(bad\))(?=[ \t\n#]|$)"
+    rb"|[^a-z\n]"
+    rb"|[a-z0-9]+[^a-z0-9 \t\n#]"
+    rb")"
+)
+_VEC_B_RE = re.compile(rb"%[yzk]")
+_EXTRA_TAB_B_RE = re.compile(rb"\t[^\n]*(?::\t|\t[^\n]*\t)")
+
+
+def check_disassembly_file(
+    target_path,
+    expected_members=None,
+    ends=None,
+    allowlist_key=None,
+    jtbl_ranges=None,
+    jtbl_fn_ends=None,
+    redisassemble_fn=None,
+):
+    """Run `objdump -d` via a binary pipe and scan clean symbol bodies with C-level regexes."""
+    env = dict(os.environ, LC_ALL="C")
+    res = subprocess.run(
+        ["objdump", "-d", target_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    if res.returncode != 0:
+        detail = res.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
+    raw = res.stdout
+
+    if not raw or len(raw) < 65536 or not raw.isascii() or b"\r" in raw:
+        return check_disassembly(
+            target_path,
+            raw.decode("utf-8", "replace"),
+            expected_members=expected_members,
+            ends=ends,
+            allowlist_key=allowlist_key,
+            jtbl_ranges=jtbl_ranges,
+            jtbl_fn_ends=jtbl_fn_ends,
+            redisassemble_fn=redisassemble_fn,
+        )
+
+    errors = []
+    seen_members = []
+    key_path = target_path if allowlist_key is None else allowlist_key
+    cur_label = target_path
+    cur_allow = allowlist_for(key_path)
+    cur_sym = ""
+    cur_allowed = False
+    cur_section = ""
+    insn_count = 0
+    saw_header = False
+    cur_member = None
+    allowed_end = 0
+    ranges = jtbl_ranges or []
+    fn_ends = jtbl_fn_ends or {}
+    n_ranges = len(ranges)
+    ri = 0
+    skipped_range = None
+    has_ends = ends is not None
+
+    def scan_insn(addr, bytes_str, text):
+        nonlocal cur_allowed, cur_sym, insn_count
+        if cur_allowed and has_ends and addr >= allowed_end:
+            cur_allowed = False
+            cur_sym = "code behind " + cur_sym
+        parsed = parse_insn(bytes_str, text)
+        if parsed is None:
+            return
+        insn_count += 1
+        if cur_allowed:
+            return
+        opcode_bytes, mnemonic, operands = parsed
+        reason = _insn_violation_reason(opcode_bytes, mnemonic, operands)
+        if reason:
+            fn_name = cur_sym or "<unknown>"
+            errors.append(f"{cur_label}: {fn_name}: {reason}")
+
+    def is_insn_start(m):
+        return bool((m.group(2) or "").strip())
+
+    def flush_skipped():
+        nonlocal skipped_range
+        if skipped_range is None:
+            return
+        skip_end = skipped_range[1]
+        fn_end = fn_ends.get(skipped_range, skip_end)
+        next_ri = ri
+        while next_ri < n_ranges and ranges[next_ri][1] <= skip_end:
+            next_ri += 1
+        next_skip = ranges[next_ri][0] if next_ri < n_ranges else fn_end
+        limit = min(next_skip, fn_end)
+        skipped_range = None
+        if redisassemble_fn is not None and skip_end < limit:
+            for rline in redisassemble_fn(skip_end, limit):
+                rm = INSN_LINE_RE.match(rline)
+                if not rm:
+                    continue
+                ra = int(rline.split(":", 1)[0], 16)
+                scan_insn(ra, rm.group(1), rm.group(2) or "")
+
+    def scan_body_exact(body):
+        nonlocal ri, skipped_range
+        blines = body.decode("ascii").split("\n")
+        bi = 0
+        nb = len(blines)
+        while bi < nb:
+            sline = blines[bi]
+            bi += 1
+            if not sline:
+                continue
+            m_insn = INSN_LINE_RE.match(sline)
+            if not m_insn:
+                continue
+            addr = int(sline.split(":", 1)[0], 16)
+            if n_ranges and cur_section == ".text":
+                while ri < n_ranges and addr >= ranges[ri][1]:
+                    ri += 1
+                if ri < n_ranges and ranges[ri][0] <= addr < ranges[ri][1]:
+                    skipped_range = ranges[ri]
+                    continue
+                if skipped_range is not None:
+                    skip_end = skipped_range[1]
+                    fn_end = fn_ends.get(skipped_range, skip_end)
+                    next_skip = ranges[ri][0] if ri < n_ranges else fn_end
+                    skipped_range = None
+                    if (addr > skip_end or (addr == skip_end and not is_insn_start(m_insn))) and redisassemble_fn is not None:
+                        limit = min(next_skip, fn_end)
+                        gap_lines = []
+                        if addr < limit:
+                            gap_lines.append((addr, sline, m_insn))
+                            while bi < nb:
+                                peek = blines[bi]
+                                pm = INSN_LINE_RE.match(peek)
+                                if not pm:
+                                    break
+                                pa = int(peek.split(":", 1)[0], 16)
+                                if pa >= limit:
+                                    break
+                                gap_lines.append((pa, peek, pm))
+                                bi += 1
+                        else:
+                            bi -= 1
+                        if skip_end < limit:
+                            gap_addrs = {a for a, _l, gm in gap_lines if is_insn_start(gm)}
+                            redis_lines = redisassemble_fn(skip_end, limit)
+                            synced_addr = None
+                            for rline in redis_lines:
+                                rm = INSN_LINE_RE.match(rline)
+                                if not rm:
+                                    continue
+                                ra = int(rline.split(":", 1)[0], 16)
+                                if is_insn_start(rm) and ra in gap_addrs:
+                                    synced_addr = ra
+                                    break
+                                scan_insn(ra, rm.group(1), rm.group(2) or "")
+                            if synced_addr is not None:
+                                for ga, _gl, gm in gap_lines:
+                                    if ga >= synced_addr:
+                                        scan_insn(ga, gm.group(1), gm.group(2) or "")
+                        continue
+            scan_insn(addr, m_insn.group(1), m_insn.group(2) or "")
+
+    hdr_starts = [0] if raw[0] not in (32, 10) else []
+    hdr_starts.extend(m.start() + 1 for m in _HDR_START_RE.finditer(raw))
+    hdr_starts.append(len(raw))
+
+    n_segs = len(hdr_starts) - 1
+    bad_op_search = _BAD_OP_B_RE.finditer
+    bad_mnem_search = _BAD_MNEM_B_RE.finditer
+    vec_search = _VEC_B_RE.finditer
+    extra_tab_search = _EXTRA_TAB_B_RE.search
+
+    for si in range(n_segs):
+        seg_start = hdr_starts[si]
+        seg_end = hdr_starts[si + 1]
+        nl1 = raw.find(b"\n", seg_start, seg_end)
+        if nl1 < 0:
+            hdr_b = raw[seg_start:seg_end]
+            body_start = seg_end
+        else:
+            hdr_b = raw[seg_start:nl1]
+            body_start = nl1 + 1
+
+        if hdr_b:
+            sline = hdr_b.decode("ascii")
+            m_hdr = FILE_HDR_RE.match(sline)
+            if m_hdr:
+                flush_skipped()
+                obj_name, fmt = m_hdr.group(1), m_hdr.group(2)
+                saw_header = True
+                if fmt != "elf64-x86-64":
+                    errors.append(f"{obj_name}: expected elf64-x86-64, found {fmt}")
+                if expected_members is not None:
+                    member = cur_member = obj_name
+                    seen_members.append(member)
+                    cur_label = f"{target_path}({member})"
+                    cur_allow = allowlist_for(key_path, member=member)
+                else:
+                    cur_label = obj_name
+                    cur_allow = allowlist_for(key_path)
+                cur_sym = ""
+                cur_allowed = False
+                cur_section = ""
+                ri = 0
+            else:
+                m_sec = SECTION_RE.match(sline)
+                if m_sec:
+                    flush_skipped()
+                    cur_section = m_sec.group(1)
+                    cur_sym = ""
+                    cur_allowed = False
+                    ri = 0
+                else:
+                    m_sym = SYMBOL_RE.match(sline)
+                    if m_sym:
+                        flush_skipped()
+                        cur_sym = m_sym.group(1)
+                        cur_allowed = is_allowed_symbol(cur_sym, cur_allow)
+                        if cur_allowed and has_ends:
+                            start = int(sline.split(None, 1)[0], 16)
+                            allowed_end = ends.get((cur_member, cur_sym.split("@", 1)[0], start), start)
+                    else:
+                        scan_body_exact(hdr_b)
+
+        if body_start >= seg_end:
+            continue
+        body = raw[body_start:seg_end]
+        if body.endswith(b"\n"):
+            body = body[:-1]
+        if not body or b"\t" not in body:
+            if body.strip():
+                scan_body_exact(body)
+            continue
+
+        touches_jtbl = False
+        if skipped_range is not None:
+            touches_jtbl = True
+        elif n_ranges and cur_section == ".text" and ri < n_ranges:
+            end_pos = len(body)
+            last_line = body
+            while end_pos > 0:
+                prev_nl = body.rfind(b"\n", 0, end_pos)
+                cand = body[prev_nl + 1:end_pos]
+                if cand:
+                    last_line = cand
+                    break
+                end_pos = prev_nl
+            lt1 = last_line.find(b":\t")
+            ft1 = body.find(b":\t")
+            if lt1 < 0 or ft1 < 0:
+                touches_jtbl = True
+            else:
+                try:
+                    first_addr = int(body[:ft1], 16)
+                    last_addr = int(last_line[:lt1], 16)
+                    while ri < n_ranges and first_addr >= ranges[ri][1]:
+                        ri += 1
+                    if ri < n_ranges and last_addr >= ranges[ri][0]:
+                        touches_jtbl = True
+                except ValueError:
+                    touches_jtbl = True
+
+        if cur_allowed or touches_jtbl:
+            scan_body_exact(body)
+            continue
+
+        n_ct = body.count(b":\t")
+        n_tab = body.count(b"\t")
+        n_sp = (1 if body[0] == 32 else 0) + body.count(b"\n ")
+        # Require every second tab to be preceded by space (" \t") so _BAD_MNEM_B_RE never scans opcode hex.
+        if (
+            n_sp != n_ct
+            or n_tab < n_ct
+            or n_tab > 2 * n_ct
+            or body.count(b" \t") != n_tab - n_ct
+            or b"\t\n" in body
+            or body.endswith(b"\t")
+            or extra_tab_search(body) is not None
+        ):
+            scan_body_exact(body)
+            continue
+
+        flagged = None
+        for rx in (bad_op_search, bad_mnem_search, vec_search):
+            for m in rx(body):
+                ls = body.rfind(b"\n", 0, m.start()) + 1
+                le = body.find(b"\n", m.end())
+                if le < 0:
+                    le = len(body)
+                if flagged is None:
+                    flagged = {ls: le}
+                else:
+                    flagged[ls] = le
+
+        if not flagged:
+            insn_count += n_tab - n_ct
+            continue
+
+        sub = 0
+        for ls in sorted(flagged):
+            le = flagged[ls]
+            if body.count(b"\t", ls, le) == 2:
+                sub += 1
+            fline = body[ls:le].decode("ascii")
+            fm = INSN_LINE_RE.match(fline)
+            if fm:
+                scan_insn(int(fline.split(":", 1)[0], 16), fm.group(1), fm.group(2) or "")
+        insn_count += (n_tab - n_ct) - sub
+
+    flush_skipped()
+    if not saw_header:
+        errors.append(f"{target_path}: objdump produced no elf64-x86-64 header")
+    if expected_members is not None:
+        if len(seen_members) != len(expected_members) or sorted(seen_members) != sorted(expected_members):
+            errors.append(
+                f"{target_path}: archive member mismatch (ar={expected_members}, objdump={seen_members})"
+            )
+    elif insn_count == 0:
+        errors.append(f"{target_path}: objdump disassembled zero instructions")
+    return errors, seen_members, insn_count
+
+
 def run_tool(argv):
     env = dict(os.environ, LC_ALL="C")
     res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -744,16 +1088,15 @@ def check_unstripped_pair(stripped, unstripped):
     if errors:
         return errors, 0
     errors.extend(compare_stripped_pair(stripped, unstripped))
-    if not has_symtab(unstripped):
+    symtab_out = run_tool(["readelf", "-sW", unstripped])
+    if "Symbol table '.symtab'" not in symtab_out:
         errors.append(f"{unstripped}: unstripped copy is missing .symtab")
     errors.extend(check_readelf_notes(stripped, run_tool(["readelf", "-n", stripped])))
     errors.extend(check_readelf_notes(unstripped, run_tool(["readelf", "-n", unstripped])))
-    ends = symbol_ends(unstripped)
+    ends = symbol_ends_from_output(symtab_out)
     jtbl_ranges, jtbl_fn_ends = find_qbe_jtbl_ranges(unstripped, ends, allowlist_key=stripped)
-    dis_out = run_tool(["objdump", "-d", unstripped])
-    dis_errs, _, insn_count = check_disassembly(
+    dis_errs, _, insn_count = check_disassembly_file(
         unstripped,
-        dis_out,
         ends=ends,
         allowlist_key=stripped,
         jtbl_ranges=jtbl_ranges,
@@ -778,10 +1121,8 @@ def check_path(path):
     errors.extend(check_readelf_notes(path, notes_out))
     ends = symbol_ends(path)
     jtbl_ranges, jtbl_fn_ends = ([], {}) if expected_members is not None else find_qbe_jtbl_ranges(path, ends)
-    dis_out = run_tool(["objdump", "-d", path])
-    dis_errs, _, insn_count = check_disassembly(
+    dis_errs, _, insn_count = check_disassembly_file(
         path,
-        dis_out,
         expected_members=expected_members,
         ends=ends,
         jtbl_ranges=jtbl_ranges,
@@ -932,7 +1273,7 @@ Disassembly of section .text.pion_sb_find_as2:
         "pion_sb_find_as2: VEX/EVEX prefix 0xc4 (vpbroadcastb)",
     )
 
-    for label, insn_line, want in [
+    bad_insn_cases = [
         ("lzcnt in std-c-obj", "   0:\tf3 48 0f bd c7       \tlzcnt  %rdi,%rax", "lzcnt"),
         ("popcnt in std-c-obj", "   0:\tf3 48 0f b8 c7       \tpopcnt %rdi,%rax", "popcnt"),
         ("non-rep-bsf tzcnt", "   0:\t0f bc c7             \ttzcnt  %edi,%eax", "tzcnt"),
@@ -958,7 +1299,17 @@ Disassembly of section .text.pion_sb_find_as2:
         ("real fisttpll", "  3a:\tdd 4c 24 f8          \tfisttpll -0x8(%rsp)", "fisttpll"),
         ("real lahf", "  50:\t9f                   \tlahf", "lahf"),
         ("real sahf", "  51:\t9e                   \tsahf", "sahf"),
-    ]:
+        ("gfni gf2p8mulb (66 0f 38)", "   0:\t66 0f 38 cf c1       \tgf2p8mulb %xmm1,%xmm0", "0f 38"),
+        ("gfni gf2p8affineqb (66 0f 3a)", "   0:\t66 0f 3a cf c1 00    \tgf2p8affineqb $0x0,%xmm1,%xmm0", "0f 3a"),
+        ("adx adcx (66 0f 38)", "   0:\t66 0f 38 f6 c1       \tadcx   %ecx,%eax", "0f 38"),
+        ("movdir64b (66 0f 38)", "   0:\t66 0f 38 f8 07       \tmovdir64b (%rdi),%rax", "0f 38"),
+        ("enqcmd (f2 0f 38)", "   0:\tf2 0f 38 f8 07       \tenqcmd (%rdi),%rax", "0f 38"),
+        ("adx adox (f3 0f 38)", "   0:\tf3 0f 38 f6 c1       \tadox   %ecx,%eax", "0f 38"),
+        ("seg prefix 2e 0f 38", "   0:\t2e 0f 38 fe c1       \tfuture38 %xmm1,%xmm0", "0f 38"),
+        ("sse4.2 pcmpestrmq (66 48 0f 3a)", "   0:\t66 48 0f 3a 60 c1 00 \tpcmpestrmq $0x0,%xmm1,%xmm0", "0f 3a"),
+        ("legacy 66 before vex c4 unknown", "   0:\t66 c4 e2 79 99 c0    \tfuturevex %xmm0,%xmm0", "0xc4"),
+    ]
+    for label, insn_line, want in bad_insn_cases:
         dis = (
             "std-c-obj/amd64_sysv/fs.o:     file format elf64-x86-64\n\n"
             "Disassembly of section .text:\n\n"
@@ -1488,6 +1839,86 @@ Disassembly of section .text:
         chained = drop_overlapping_ranges([(0x1000, 0x1010), (0x1008, 0x1018), (0x1014, 0x1020), (0x1030, 0x1040)])
         assert chained == [(0x1030, 0x1040)], f"expected chained overlap cluster dropped, got {chained}"
 
+    # Fast-path parity against reference check_disassembly (edges + uppercase + straddled jtbl + >64 KiB).
+    # Put every bad_insn_cases entry in its own clean symbol so the regex fast path handles it without body fallback.
+    fp_case_lines = []
+    fp_case_expects = []
+    for ci, (label, insn_line, want) in enumerate(bad_insn_cases):
+        sym = f"fp_case_{ci}"
+        base_addr = 0x10000 + ci * 0x20
+        fp_case_lines.extend([
+            f"{base_addr:016x} <{sym}>:",
+            f" {base_addr:x}:{insn_line.split(':', 1)[1]}",
+            f" {base_addr + 0x10:x}:\tc3                   \tret",
+        ])
+        fp_case_expects.append((sym, label, want))
+    pad_lines = [f"    {0x2000 + i * 3:x}:\t48 89 e5             \tmov    %rsp,%rbp" for i in range(1500)]
+    stream_mock = "\n".join([
+        "pion_simd_bytes.o:     file format elf64-x86-64",
+        "",
+        "Disassembly of section .text:",
+        "",
+        "0000000000001000 <ok_fn>:",
+        "    1000:\t48 89 e5             \tmov    %rsp,%rbp",
+        "    1003:\t48 8b 05 11 22 33 44 \tmov    0x44332211(%rip),%rax        # 4433321b <sym_%ymm0>",
+        "    100a:\tf3 0f bc c0          \ttzcnt  %eax,%eax",
+        "    100e:\t66 48 0F 3A 0f c0 01 \tpalignr $0x1,%xmm0,%xmm0",
+        "    1015:\tc5 f8 77             \tvzeroupper",
+        "    1018:\t66 0f c5 00 01       \tpextrw $0x1,%xmm0,(%rax)",
+        "    101d:\t0f 0b                \t(bad)",
+        "    101f:\t0f 10 c1             \tmovups %ymm1,%xmm0",
+        "    1022:\t66 2e 0f 1f 84 00 00 \tcs nopw 0x0(%rax,%rax,1)",
+        "    1029:\t00 00 00",
+        "    102c:\t48 89 e5             \tMov    %rsp,%rbp",
+        "    102d:\t90                   \t",
+        "0000000000001030 <pion_sb_find1_avx2>:",
+        "    1030:\tc5 f8 77             \tvzeroupper",
+        "    1033:\tc5 f8 77             \tvzeroupper",
+        "0000000000001040 <jtbl_fn>:",
+        "    1040:\t41 ff e3             \tjmp    *%r11",
+        "    1043:\t00 00 00 00          \tadd    %al,(%rax)",
+        "    1047:\t90 90 90 90          \tnop",
+        "    104b:\tdd 0d 00 00 00 00    \tfisttpll 0x0(%rip)",
+        "    1051:\t48 89 e5             \tmov    %rsp,%rbp",
+        "    1054:\t66 90                \tdata16 nop",
+        "0000000000002000 <pad_fn>:",
+        *pad_lines,
+        *fp_case_lines,
+        "0000000000020000 <high_addr_fn>:",
+        "1000000000000000:\tc5 f8 77             \tvzeroupper",
+        "    20003:\tc3                   \tret",
+        "",
+    ]) + "\n"
+    assert len(stream_mock.encode("ascii")) >= 65536, "fast-path parity input must be >= 64 KiB"
+    s_ends = {(None, "pion_sb_find1_avx2", 0x1030): 0x1033}
+    s_ranges = [(0x1043, 0x104c)]
+    s_fn_ends = {(0x1043, 0x104c): 0x1058}
+    s_redis = lambda st, en: [
+        "    104c:\tdd 0d 00 00 00 00    \tfisttpll 0x0(%rip)",
+        "    1051:\t48 89 e5             \tmov    %rsp,%rbp",
+    ]
+    s_ref = check_disassembly("pion_simd_bytes.o", stream_mock, ends=s_ends, jtbl_ranges=s_ranges, jtbl_fn_ends=s_fn_ends, redisassemble_fn=s_redis)
+    with tempfile.TemporaryDirectory() as td:
+        s_data = os.path.join(td, "mock.txt")
+        s_od = os.path.join(td, "objdump")
+        with open(s_data, "w") as f:
+            f.write(stream_mock)
+        with open(s_od, "w") as f:
+            f.write(f"#!/bin/sh\ncat {s_data!r}\n")
+        os.chmod(s_od, 0o755)
+        old_p = os.environ["PATH"]
+        os.environ["PATH"] = td + os.pathsep + old_p
+        try:
+            s_got = check_disassembly_file("pion_simd_bytes.o", ends=s_ends, jtbl_ranges=s_ranges, jtbl_fn_ends=s_fn_ends, redisassemble_fn=s_redis)
+        finally:
+            os.environ["PATH"] = old_p
+    assert s_ref == s_got, f"fast-path parity mismatch:\nref={s_ref}\ngot={s_got}"
+    for sym, label, want in fp_case_expects:
+        if not any(f"{sym}:" in e and want in e for e in s_got[0]):
+            raise AssertionError(f"fast-path missed expected error for {label} ({sym}, want {want!r}): {s_got[0]}")
+    if not any("high_addr_fn:" in e and "0xc5" in e for e in s_got[0]):
+        raise AssertionError(f"fast-path missed unindented high-address line error: {s_got[0]}")
+
     print("check-x86-64-baseline.py --self-test: PASS")
 
 
@@ -1526,16 +1957,49 @@ def main(argv):
         else:
             items.append(("path", arg, None))
             i += 1
+    def check_item(item):
+        kind, a, b = item
+        if kind == "pair":
+            return check_unstripped_pair(a, b)
+        if kind == "notes":
+            return check_notes_only(a)
+        return check_path(a)
+
     all_errors = []
     total_insns = 0
     try:
-        for kind, a, b in items:
-            if kind == "pair":
-                errs, cnt = check_unstripped_pair(a, b)
-            elif kind == "notes":
-                errs, cnt = check_notes_only(a)
-            else:
-                errs, cnt = check_path(a)
+        if len(items) == 1:
+            results = [check_item(items[0])]
+        else:
+            # Overlap small artifacts (qbe, archives, std-c-obj) with bin/pionc.
+            n_workers = min(4, len(items))
+            results = [None] * len(items)
+            fatal = []
+            lock = threading.Lock()
+            next_idx = [0]
+
+            def worker():
+                while True:
+                    with lock:
+                        if fatal or next_idx[0] >= len(items):
+                            return
+                        idx = next_idx[0]
+                        next_idx[0] += 1
+                    try:
+                        results[idx] = check_item(items[idx])
+                    except (OSError, RuntimeError) as exc:
+                        with lock:
+                            fatal.append((idx, exc))
+                        return
+
+            threads = [threading.Thread(target=worker) for _ in range(n_workers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            if fatal:
+                raise min(fatal, key=lambda x: x[0])[1]
+        for errs, cnt in results:
             total_insns += cnt
             all_errors.extend(errs)
     except (OSError, RuntimeError) as exc:

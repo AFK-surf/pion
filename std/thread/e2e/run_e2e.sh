@@ -154,6 +154,7 @@ modes() {
   [ "$_out" = "refused ok" ] || fail "$1 refuse: $_out"
 }
 
+run_host_tests() {
 echo "=== [1/6] a C host ==="
 link plain "$RT"
 # A start that leaves the switch to the new thread fails about every second
@@ -213,6 +214,9 @@ stress 3 "" running & PIDS="$PIDS $!"
 stress 3 "" busy 4 & PIDS="$PIDS $!"
 for _p in $PIDS; do wait "$_p" || fail "stress"; done
 
+}
+
+run_check_tests() {
 echo "=== [5/6] what a thread must not have ==="
 THREAD_TOML_PATH="$ROOT_DIR/std/thread"
 if command -v cygpath >/dev/null 2>&1; then THREAD_TOML_PATH=$(cygpath -m "$THREAD_TOML_PATH"); fi
@@ -830,18 +834,22 @@ grep -n '// priv' "$PRIV/main.pion" | sed -n 's/^\([0-9]*\):.* \/\/ priv$/\1 E_P
 [ -s "$TMP_DIR/priv_want" ] && cmp -s "$TMP_DIR/priv_want" "$TMP_DIR/priv_got" ||
   fail "priv/main.pion: lines reported (>) are not those marked (<): $(diff "$TMP_DIR/priv_want" "$TMP_DIR/priv_got")"
 
+}
+
 case "$OS" in
   MINGW* | MSYS* | CYGWIN*)
+    run_host_tests
+    run_check_tests
     echo "=== [6/6] skipped: no CPU profile on $OS; no sanitizers either ==="
     echo "std/thread e2e ok"
     exit 0
     ;;
 esac
-echo "=== [6/6] CPU profile, sanitizers ==="
-# prof <what>: both work side by side in a function they call, so the C function
+
+# prof <what> <tag>: both work side by side in a function they call, so the C function
 # every such thread begins in and `main` are only seen as callers.
 prof() {
-  _p="$TMP_DIR/cpu.json"
+  _p="$TMP_DIR/cpu_$2.json"
   (
     unset PION_RT_LIB
     "$PIONC" run --profile=cpu --json --profile-out "$_p" "$E2E_DIR/prof" >/dev/null 2>&1
@@ -849,11 +857,6 @@ prof() {
   grep -q '"name": *"thread_main"' "$_p" || fail "the CPU profile has no callers in a thread, $1"
   grep -q '"name": *"main"' "$_p" || fail "the CPU profile has no callers in main, $1"
 }
-prof "started in main"
-# The main thread is in multi-threaded mode before the profiler starts.
-export PROF_EARLY=1
-prof "switched by a constructor"
-unset PROF_EARLY
 LSAN=0
 if [ "$OS" = Linux ]; then LSAN=1; fi
 export ASAN_OPTIONS="halt_on_error=1:detect_leaks=$LSAN" TSAN_OPTIONS="halt_on_error=1"
@@ -877,15 +880,37 @@ san() {
   pool_link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
   pool_modes "$1" 22 40
 }
-if san address "${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}" && [ "$LSAN" = 1 ]; then
-  _rc=0
-  _out=$("$TMP_DIR/address.exe" dropped 10 2>&1) || _rc=$?
-  case "$_rc:$_out" in
-    0:*) fail "threads neither joined nor detached went unreported" ;;
-    *"detected memory leaks"*pion_thread_start*) ;;
-    *) fail "dropped: exit $_rc: $_out" ;;
-  esac
-fi
-san thread "${PION_RT_TSAN_LIB:-${PION_TSAN_RT_LIB:-}}" || true
+
+# Start TSan alone immediately (often builds libpionrt_thread.a from scratch) alongside
+# host/pool/panics/ulimit/stress, Send/private checks, CPU profile, and ASan/LSan.
+# All outputs and temp files are disjoint; ulimit -v stays confined to lane 1.
+(
+  echo "=== [6/6a] TSan ==="
+  san thread "${PION_RT_TSAN_LIB:-${PION_TSAN_RT_LIB:-}}" || true
+) > "$TMP_DIR/lane_tsan.log" 2>&1 &
+_lane_tsan=$!
+(
+  run_host_tests
+  run_check_tests
+  echo "=== [6/6b] CPU profile, ASan ==="
+  prof "started in main" main
+  # The main thread is in multi-threaded mode before the profiler starts.
+  PROF_EARLY=1 prof "switched by a constructor" early
+  if san address "${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}" && [ "$LSAN" = 1 ]; then
+    _rc=0
+    _out=$("$TMP_DIR/address.exe" dropped 10 2>&1) || _rc=$?
+    case "$_rc:$_out" in
+      0:*) fail "threads neither joined nor detached went unreported" ;;
+      *"detected memory leaks"*pion_thread_start*) ;;
+      *) fail "dropped: exit $_rc: $_out" ;;
+    esac
+  fi
+) > "$TMP_DIR/lane_main.log" 2>&1 &
+_lane_main=$!
+_lanes_rc=0
+wait "$_lane_main" || _lanes_rc=1
+wait "$_lane_tsan" || _lanes_rc=1
+cat "$TMP_DIR/lane_main.log" "$TMP_DIR/lane_tsan.log"
+[ "$_lanes_rc" = 0 ] || exit 1
 
 echo "std/thread e2e ok"
