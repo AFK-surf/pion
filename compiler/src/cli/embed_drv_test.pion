@@ -787,3 +787,527 @@ test "embed blob batch pin barrier rebuilds only evicted object and keeps sorted
   assert_true(evict_pin, "rebuilt blob must be flushed into pin.data_path")
   assert_true(keep_pin, "HIT blob must remain flushed into pin.data_path")
 }
+
+///|
+fn embed_test_ends_with(s : String, suf : String) -> Bool {
+  s.length() >= suf.length() && slice_str(s, s.length() - suf.length(), s.length()) == suf
+}
+
+///|
+fn embed_test_write_file(w : World, path : String, text : String) -> Unit {
+  if fs_write(w, path, text) is Err(e) {
+    panic("failed to write " + path + ": " + e)
+  }
+}
+
+///|
+fn embed_test_run_check_tests(
+  pionc : String,
+  cas_dir : String,
+  ws_dir : String,
+  extra_env : Array[String],
+) -> (Int, String) {
+  let envs : Array[String] = [
+    "PION_CACHE_DIR=" + cas_dir,
+    "PION_TRACE_CAS=1",
+    "PION_RT_LIB",
+  ]
+  for e in extra_env {
+    envs.push(e)
+  }
+  drv_exec_env(
+    [pionc, "check", "--include-tests", "--workspace", "--json", ws_dir],
+    drv_nul_blob(envs),
+    2,
+  )
+}
+
+///|
+fn embed_test_emb_stems(w : World, cas_dir : String) -> Array[String] {
+  let out : Array[String] = []
+  match drv_list_dir_checked_nofollow(w, cas_dir + "/obj") {
+    Some(names) => {
+      for nm in names {
+        if embed_test_ends_with(nm, ".emb") {
+          out.push(slice_str(nm, 0, nm.length() - 4))
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+///|
+fn embed_test_has_check_tests_marker(w : World, cas_dir : String) -> Bool {
+  match drv_list_dir_checked_nofollow(w, cas_dir + "/sig") {
+    Some(names) => {
+      for nm in names {
+        if embed_test_ends_with(nm, ".pionsig") {
+          match fs_read_if_exists(w, cas_dir + "/sig/" + nm) {
+            Ok(Some(txt)) if drv_starts_with(txt, "check-tests-v2 ") || drv_starts_with(txt, "check-tests\n") =>
+            return true
+            _ => ()
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+///|
+fn embed_test_find_check_tests_markers(w : World, cas_dir : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match drv_list_dir_checked_nofollow(w, cas_dir + "/sig") {
+    Some(names) => {
+      for nm in names {
+        if embed_test_ends_with(nm, ".pionsig") {
+          let stem = slice_str(nm, 0, nm.length() - 8)
+          match fs_read_if_exists(w, cas_dir + "/sig/" + nm) {
+            Ok(Some(txt)) if drv_check_tests_marker_parse(stem, txt) is Some(_) =>
+            out.push((stem, txt))
+            _ => ()
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+///|
+fn embed_test_drop_absent_lines(text : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < text.length() {
+    let mut j = i
+    while j < text.length() && text.code_unit_at(j) != 10 {
+      j = j + 1
+    }
+    let end = if j < text.length() { j + 1 } else { j }
+    let line = slice_str(text, i, end)
+    if !drv_starts_with(line, "// @pion-absent ") {
+      sb.write_string(line)
+    }
+    i = end
+  }
+  sb.to_string()
+}
+
+///|
+fn embed_test_flip_last_hex(text : String) -> String {
+  if text.length() < 2 {
+    return text
+  }
+  let pos = text.length() - 2
+  let ch = slice_str(text, pos, pos + 1)
+  let rep = if ch == "0" { "1" } else { "0" }
+  slice_str(text, 0, pos) + rep + slice_str(text, pos + 1, text.length())
+}
+
+///|
+fn embed_test_check_marker_corruption(w : World, embedded : Bool) -> Unit {
+  let pionc = ws_test_pionc(w)
+  let d = cas_batch_test_dir(w)
+  let ws = d + "/ws"
+  let cas = d + "/cas"
+  let _ = fs_mkdir_p(w, ws + "/dep/src")
+  let _ = fs_mkdir_p(w, ws + "/client/src")
+  let _ = fs_mkdir_p(w, cas)
+  embed_test_write_file(w, ws + "/pion.toml", "[workspace]\nmembers = [\"dep\", \"client\"]\n")
+  embed_test_write_file(w, ws + "/dep/pion.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n")
+  embed_test_write_file(
+    w,
+    ws + "/client/pion.toml",
+    "[package]\nname = \"client\"\nversion = \"0.1.0\"\n[dev-dependencies]\ndep = { path = \"../dep\" }\n",
+  )
+  embed_test_write_file(w, ws + "/client/src/lib.pion", "pub fn clean() -> Int { 7 }\n")
+  embed_test_write_file(w, ws + "/client/src/msg.txt", "foo")
+  let rhs = if embedded { "include_str(\"msg.txt\")" } else { "\"foo\"" }
+  embed_test_write_file(
+    w,
+    ws + "/client/src/lib_test.pion",
+    "import \"dep\" as LT\nlet M : String = " +
+    rhs +
+    "\npub struct LT { n : Int }\npub fn LT::m_test() -> Int { 7 }\ntest \"fallback\" { debug_assert(LT::m_test() == clean() && M.length() == 3, \"ok\") }\n",
+  )
+  let clean_dep = "pub fn pad1() -> Int { 1 }\npub fn pad2() -> Int { 2 }\npub fn pad3() -> Int { 3 }\npub fn pad4() -> Int { 4 }\n"
+  embed_test_write_file(w, ws + "/dep/src/lib.pion", clean_dep)
+
+  let (rc_seed, out_seed) = embed_test_run_check_tests(pionc, cas, ws, [])
+  assert_true(rc_seed == 0 && out_seed.contains("\"ok\":true"), "seed failed: " + out_seed)
+  let embs = embed_test_emb_stems(w, cas)
+  if embedded {
+    assert_eq(embs.length(), 1)
+  } else {
+    assert_eq(embs.length(), 0)
+  }
+  let markers = embed_test_find_check_tests_markers(w, cas)
+  assert_eq(markers.length(), 1)
+  let (t_key, saved) = markers[0]
+  if embedded {
+    assert_true(t_key != embs[0], "K1 marker must not live under K0")
+  }
+  let saved_body = match drv_check_tests_marker_parse(t_key, saved) {
+    Some(b) => b
+    None => {
+      drv_rm_rf(w, d)
+      panic("seeded check-tests marker failed parse")
+    }
+  }
+  assert_true(saved_body.contains("// @pion-absent "), "expected @pion-absent line in marker: " + saved_body)
+  let mut absent_line = ""
+  let mut li = 0
+  while li < saved_body.length() {
+    let mut lj = li
+    while lj < saved_body.length() && saved_body.code_unit_at(lj) != 10 {
+      lj = lj + 1
+    }
+    let lend = if lj < saved_body.length() { lj + 1 } else { lj }
+    let ln = slice_str(saved_body, li, lend)
+    if drv_starts_with(ln, "// @pion-absent ") {
+      absent_line = ln
+    }
+    li = lend
+  }
+  assert_true(absent_line.length() > 0, "expected extracted @pion-absent line")
+
+  let (rc_rep, out_rep) = embed_test_run_check_tests(pionc, cas, ws, [])
+  assert_true(rc_rep == 0 && out_rep.contains("[cas-check] tests pkg=client HIT"), "repeat expected HIT: " + out_rep)
+
+  // Introduce a private symbol in dep that shadows the fallback name.
+  embed_test_write_file(w, ws + "/dep/src/lib.pion", clean_dep + "fn m_test() -> Int { 1 }\n")
+  let marker_path = cas + "/sig/" + t_key + ".pionsig"
+  let (rc_intact, out_intact) = embed_test_run_check_tests(pionc, cas, ws, [])
+  assert_true(rc_intact == 1 && out_intact.contains("\"code\":\"E_PRIVATE_SYMBOL\""), "intact expected E_PRIVATE_SYMBOL: " + out_intact)
+  assert_true(out_intact.contains("[cas-check] tests pkg=client MISS"), "intact expected MISS: " + out_intact)
+
+  let dropped = embed_test_drop_absent_lines(saved)
+  assert_true(dropped != saved && !dropped.contains("// @pion-absent "), "drop helper failed")
+  let tampered_sha = embed_test_flip_last_hex(saved)
+  let tampered_body = saved.replace("m_test", "m_tesu")
+  assert_true(tampered_body != saved, "body tamper helper failed")
+  let wrong_key = drv_check_tests_marker_text(sha256_hex("other-valid-check-tests-key"), absent_line)
+  assert_true(drv_check_tests_marker_parse(sha256_hex("other-valid-check-tests-key"), wrong_key) is Some(_), "wrong-key fixture must be valid for other key")
+
+  let cases : Array[(String, String)] = [
+    ("empty", ""),
+    ("legacy-v1", "check-tests\n"),
+    ("legacy-v1-with-absent", "check-tests\n" + absent_line),
+    ("header-only", "check-tests-v2 " + t_key + "\n"),
+    ("absent-dropped", dropped),
+    ("tamper-sha", tampered_sha),
+    ("tamper-body", tampered_body),
+    ("wrong-key", wrong_key),
+    ("trailing-garbage", saved + "garbage\n"),
+    ("trailing-blank-line", saved + "\n"),
+    ("missing-final-newline", slice_str(saved, 0, saved.length() - 1)),
+  ]
+  for item in cases {
+    let (label, bad) = item
+    if drv_check_tests_marker_parse(t_key, bad) is Some(_) {
+      drv_rm_rf(w, d)
+      panic("parser accepted damaged marker case=" + label)
+    }
+    embed_test_write_file(w, marker_path, bad)
+    let (rc_bad, out_bad) = embed_test_run_check_tests(pionc, cas, ws, [])
+    if rc_bad != 1 || !out_bad.contains("[cas-check] tests pkg=client MISS") || out_bad.contains("[cas-check] tests pkg=client HIT") || !out_bad.contains("\"code\":\"E_PRIVATE_SYMBOL\"") {
+      drv_rm_rf(w, d)
+      panic("damaged marker case=" + label + " embedded=" + embedded.to_string() + " rc=" + rc_bad.to_string() + " out=" + out_bad)
+    }
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_embed_compile pins already-recorded .emb under tight budget" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let reqs_text = "0\t61\t62\t1\t1\t1\t1\n"
+  let digest = sha256_hex("emb-compile-peer-pin-digest")
+  let k0 = sha256_hex("emb-compile-peer-pin-k0")
+  let res = EmbedResolved::{
+    ..embed_resolved_empty(),
+    reqs_text: reqs_text,
+    digest: digest,
+  }
+  let _ = fs_mkdir_p(w, d + "/obj")
+  let emb_path = drv_embed_emb_path(d, k0)
+  let emb_want = drv_embed_emb_text(k0, reqs_text)
+  if fs_write(w, emb_path, emb_want) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to seed peer .emb: " + e)
+  }
+  let k_victim = sha256_hex("emb-compile-peer-pin-victim")
+  let p_victim = embed_test_write_pad_obj(w, d, k_victim, "P")
+  let pin = drv_cas_pin_open(w, d)
+  assert_true(pin.lock_handle >= 0L, "expected live CAS pin lock")
+  let compiled = match drv_embed_compile(w, d, k0, k0, res, pin=Some(pin)) {
+    Ok((k, _)) => k
+    Err(e) => {
+      drv_cas_pin_close(w, pin)
+      drv_rm_rf(w, d)
+      panic("drv_embed_compile on pre-existing .emb failed: " + e)
+    }
+  }
+  let flushed = drv_cas_pin_flush(w, pin)
+  let in_pin = embed_test_pin_has(w, pin, k0)
+  let lk = drv_cas_index_lock(w, d)
+  assert_true(lk >= 0L, "expected index.tsv.lock for peer eviction")
+  let protected : Array[String] = []
+  drv_cas_collect_peer_pins(w, d, "", protected)
+  let entries : Array[CasEntry] = [
+    CasEntry::{ key: k0, bytes: emb_want.length().to_int64(), last_access_ms: 1L },
+    CasEntry::{ key: k_victim, bytes: 256L, last_access_ms: 2L },
+  ]
+  let (_, evicted_ok, failed_ev) = drv_cas_evict_to_budget(w, d, entries, 100L, 1L, protected)
+  unsafe { c_fs_unlock(lk) }
+  let emb_kept = fs_exists(w, emb_path)
+  let victim_kept = fs_exists(w, p_victim)
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+
+  assert_eq(compiled, drv_embed_k1(k0, digest))
+  assert_true(flushed, "pin flush must succeed")
+  assert_true(in_pin, "already-recorded .emb k0 must be pinned by drv_embed_compile")
+  assert_eq(evicted_ok, 1)
+  assert_eq(failed_ev.length(), 0)
+  assert_true(emb_kept, "pinned peer .emb must survive max_bytes=1 eviction")
+  assert_true(!victim_kept, "unpinned victim must be evicted")
+}
+
+///|
+test "check-tests caches include_str and include_bytes across src and tests and invalidates accurately" (w : World) {
+  let pionc = ws_test_pionc(w)
+  let d = cas_batch_test_dir(w)
+  let ws = d + "/ws"
+  let cas = d + "/cas"
+  let _ = fs_mkdir_p(w, ws + "/src_emb/src")
+  let _ = fs_mkdir_p(w, ws + "/test_emb/src")
+  let _ = fs_mkdir_p(w, ws + "/test_emb/tests")
+  let _ = fs_mkdir_p(w, cas)
+  embed_test_write_file(w, ws + "/pion.toml", "[workspace]\nmembers = [\"src_emb\", \"test_emb\"]\n")
+  embed_test_write_file(w, ws + "/src_emb/pion.toml", "[package]\nname = \"src_emb\"\nversion = \"0.1.0\"\n")
+  embed_test_write_file(w, ws + "/src_emb/src/lib.pion",
+    "let S_MSG : String = include_str(\"src_msg.txt\")\nlet S_RAW : ImmBytes = include_bytes(\"src_raw.bin\")\npub fn s_len() -> Int { S_MSG.length() + S_RAW.length() }\n")
+  embed_test_write_file(w, ws + "/src_emb/src/lib_test.pion",
+    "test \"src embed\" {\n  assert(s_len() >= 0, \"ok\")\n}\n")
+  embed_test_write_file(w, ws + "/src_emb/src/src_msg.txt", "hello")
+  embed_test_write_file(w, ws + "/src_emb/src/src_raw.bin", "ab")
+
+  embed_test_write_file(w, ws + "/test_emb/pion.toml", "[package]\nname = \"test_emb\"\nversion = \"0.1.0\"\n")
+  embed_test_write_file(w, ws + "/test_emb/src/lib.pion", "pub fn ok_val() -> Int { 1 }\n")
+  embed_test_write_file(w, ws + "/test_emb/tests/embed_test.pion",
+    "let T_MSG : String = include_str(\"t_msg.txt\")\nlet T_RAW : ImmBytes = include_bytes(\"t_raw.bin\")\ntest \"test embed\" {\n  assert(ok_val() == 1 && T_MSG.length() >= 0 && T_RAW.length() >= 0, \"ok\")\n}\n")
+  let t_msg = ws + "/test_emb/tests/t_msg.txt"
+  let t_raw = ws + "/test_emb/tests/t_raw.bin"
+  let s_msg = ws + "/src_emb/src/src_msg.txt"
+  let s_raw = ws + "/src_emb/src/src_raw.bin"
+  embed_test_write_file(w, t_msg, "alpha")
+  embed_test_write_file(w, t_raw, "xy")
+
+  let (rc1, out1) = embed_test_run_check_tests(pionc, cas, ws, [])
+  let stems1 = embed_test_emb_stems(w, cas)
+  let mut k0_has_sig = false
+  for st in stems1 {
+    if fs_exists(w, cas + "/sig/" + st + ".pionsig") {
+      k0_has_sig = true
+    }
+  }
+  let (rc2, out2) = embed_test_run_check_tests(pionc, cas, ws, [])
+
+  // Same byte-length replacement (5 B -> 5 B).
+  embed_test_write_file(w, s_msg, "world")
+  embed_test_write_file(w, t_msg, "omega")
+  let (rc3, out3) = embed_test_run_check_tests(pionc, cas, ws, [])
+  let (rc4, out4) = embed_test_run_check_tests(pionc, cas, ws, [])
+
+  // Different byte-length replacement.
+  embed_test_write_file(w, s_raw, "abcdef")
+  embed_test_write_file(w, t_raw, "xyz0")
+  let (rc5, out5) = embed_test_run_check_tests(pionc, cas, ws, [])
+  let (rc6, out6) = embed_test_run_check_tests(pionc, cas, ws, [])
+
+  // Delete embedded file -> must MISS and report E_EMBED_NOT_FOUND.
+  let _ = fs_remove(w, t_msg)
+  let (rc7, out7) = embed_test_run_check_tests(pionc, cas, ws, [])
+
+  // Corrupt include_str file with invalid UTF-8 -> must MISS and report E_EMBED_INVALID_UTF8.
+  embed_test_write_file(w, t_msg, "xx")
+  let bad_utf8 = match fs_read_bytes(w, t_msg) {
+    Ok(v) => v
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("failed to read t_msg bytes: " + e)
+    }
+  }
+  bad_utf8[0] = 255.to_byte()
+  bad_utf8[1] = 254.to_byte()
+  if fs_write_bytes(w, t_msg, bad_utf8) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to write invalid utf-8 t_msg: " + e)
+  }
+  let (rc8, out8) = embed_test_run_check_tests(pionc, cas, ws, [])
+
+  // Restore valid content -> passes and hits again on next run.
+  embed_test_write_file(w, t_msg, "omega")
+  let (rc9, out9) = embed_test_run_check_tests(pionc, cas, ws, [])
+  let (rc10, out10) = embed_test_run_check_tests(pionc, cas, ws, [])
+  drv_rm_rf(w, d)
+
+  assert_true(rc1 == 0 && out1.contains("\"ok\":true"), "run1 failed: " + out1)
+  assert_true(out1.contains("[cas-check] tests pkg=src_emb MISS"), "run1 src_emb expected MISS: " + out1)
+  assert_true(out1.contains("[cas-check] tests pkg=test_emb MISS"), "run1 test_emb expected MISS: " + out1)
+  assert_eq(stems1.length(), 3)
+  assert_true(!k0_has_sig, "no K0.emb stem may have a K0.pionsig")
+
+  assert_true(rc2 == 0 && out2.contains("\"ok\":true"), "run2 failed: " + out2)
+  assert_true(out2.contains("[cas-check] tests pkg=src_emb HIT"), "run2 src_emb expected HIT: " + out2)
+  assert_true(out2.contains("[cas-check] tests pkg=test_emb HIT"), "run2 test_emb expected HIT: " + out2)
+
+  assert_true(rc3 == 0 && out3.contains("\"ok\":true"), "run3 failed: " + out3)
+  assert_true(out3.contains("[cas-check] tests pkg=src_emb MISS"), "run3 same-len edit src_emb expected MISS: " + out3)
+  assert_true(out3.contains("[cas-check] tests pkg=test_emb MISS"), "run3 same-len edit test_emb expected MISS: " + out3)
+  assert_true(rc4 == 0 && out4.contains("\"ok\":true"), "run4 failed: " + out4)
+  assert_true(out4.contains("[cas-check] tests pkg=src_emb HIT"), "run4 src_emb expected HIT: " + out4)
+  assert_true(out4.contains("[cas-check] tests pkg=test_emb HIT"), "run4 test_emb expected HIT: " + out4)
+
+  assert_true(rc5 == 0 && out5.contains("\"ok\":true"), "run5 failed: " + out5)
+  assert_true(out5.contains("[cas-check] tests pkg=src_emb MISS"), "run5 diff-len edit src_emb expected MISS: " + out5)
+  assert_true(out5.contains("[cas-check] tests pkg=test_emb MISS"), "run5 diff-len edit test_emb expected MISS: " + out5)
+  assert_true(rc6 == 0 && out6.contains("\"ok\":true"), "run6 failed: " + out6)
+  assert_true(out6.contains("[cas-check] tests pkg=src_emb HIT"), "run6 src_emb expected HIT: " + out6)
+  assert_true(out6.contains("[cas-check] tests pkg=test_emb HIT"), "run6 test_emb expected HIT: " + out6)
+
+  assert_true(rc7 != 0 && out7.contains("E_EMBED_NOT_FOUND"), "run7 deleted file expected E_EMBED_NOT_FOUND: " + out7)
+  assert_true(out7.contains("[cas-check] tests pkg=test_emb MISS"), "run7 deleted file expected MISS: " + out7)
+
+  assert_true(rc8 != 0 && out8.contains("E_EMBED_INVALID_UTF8"), "run8 invalid utf8 expected E_EMBED_INVALID_UTF8: " + out8)
+  assert_true(out8.contains("[cas-check] tests pkg=test_emb MISS"), "run8 invalid utf8 expected MISS: " + out8)
+
+  assert_true(rc9 == 0 && out9.contains("\"ok\":true"), "run9 restored failed: " + out9)
+  assert_true(rc10 == 0 && out10.contains("\"ok\":true"), "run10 failed: " + out10)
+  assert_true(out10.contains("[cas-check] tests pkg=test_emb HIT"), "run10 restored test_emb expected HIT: " + out10)
+}
+
+///|
+test "check-tests with unsafe warning and include_str does not cache marker" (w : World) {
+  let pionc = ws_test_pionc(w)
+  let d = cas_batch_test_dir(w)
+  let ws = d + "/ws"
+  let cas = d + "/cas"
+  let _ = fs_mkdir_p(w, ws + "/lib/src")
+  let _ = fs_mkdir_p(w, ws + "/app/src")
+  let _ = fs_mkdir_p(w, cas)
+  embed_test_write_file(w, ws + "/pion.toml", "[workspace]\nmembers = [\"lib\", \"app\"]\n")
+  embed_test_write_file(w, ws + "/lib/pion.toml", "[package]\nname = \"unsafe_lib\"\n[unsafe]\ncheck = \"deny\"\n")
+  embed_test_write_file(w, ws + "/lib/src/lib.pion", "pub unsafe fn offset_zero(p : Ptr) -> Ptr {\n  ptr_offset(p, 0L)\n}\n")
+  embed_test_write_file(w, ws + "/app/pion.toml",
+    "[package]\nname = \"unsafe_app\"\n[dependencies]\nunsafe_lib = { path = \"../lib\" }\n[unsafe]\ncheck = \"warn\"\n")
+  embed_test_write_file(w, ws + "/app/src/lib.pion", "pub fn clean() -> Int { 0 }\n")
+  embed_test_write_file(w, ws + "/app/src/msg.txt", "warn-me")
+  embed_test_write_file(w, ws + "/app/src/app_test.pion",
+    "import \"unsafe_lib\"\nlet MSG : String = include_str(\"msg.txt\")\ntest \"warn\" {\n  let _ = unsafe_lib::offset_zero(ptr_null())\n  assert(clean() == 0 && MSG.length() > 0, \"ok\")\n}\n")
+
+  let (rc1, out1) = embed_test_run_check_tests(pionc, cas, ws, [])
+  let has_marker1 = embed_test_has_check_tests_marker(w, cas)
+  let (rc2, out2) = embed_test_run_check_tests(pionc, cas, ws, [])
+  let has_marker2 = embed_test_has_check_tests_marker(w, cas)
+  drv_rm_rf(w, d)
+
+  assert_true(rc1 == 0 && out1.contains("\"ok\":true"), "run1 failed: " + out1)
+  assert_true(out1.contains("\"code\":\"W_UNSAFE_REQUIRED\""), "run1 expected W_UNSAFE_REQUIRED: " + out1)
+  assert_true(out1.contains("[cas-check] tests pkg=unsafe_app MISS"), "run1 expected MISS: " + out1)
+  assert_true(!has_marker1, "run1 must not write check-tests marker when unsafe warnings exist")
+  assert_true(rc2 == 0 && out2.contains("\"ok\":true"), "run2 failed: " + out2)
+  assert_true(out2.contains("\"code\":\"W_UNSAFE_REQUIRED\""), "run2 expected W_UNSAFE_REQUIRED again: " + out2)
+  assert_true(out2.contains("[cas-check] tests pkg=unsafe_app MISS"), "run2 expected MISS: " + out2)
+  assert_true(!has_marker2, "run2 must not write check-tests marker when unsafe warnings exist")
+}
+
+///|
+test "check-tests under negative CAS lock and tight budget writes no dirty markers" (w : World) {
+  let pionc = ws_test_pionc(w)
+  let d = cas_batch_test_dir(w)
+  let ws = d + "/ws"
+  let cas_neg = d + "/cas_neg"
+  let cas_tight = d + "/cas_tight"
+  let _ = fs_mkdir_p(w, ws + "/pkg/src")
+  let _ = fs_mkdir_p(w, cas_neg)
+  let _ = fs_mkdir_p(w, cas_tight)
+  embed_test_write_file(w, ws + "/pion.toml", "[workspace]\nmembers = [\"pkg\"]\n")
+  embed_test_write_file(w, ws + "/pkg/pion.toml", "[package]\nname = \"edge_pkg\"\nversion = \"0.1.0\"\n")
+  embed_test_write_file(w, ws + "/pkg/src/lib.pion", "pub fn edge_val() -> Int { 7 }\n")
+  embed_test_write_file(w, ws + "/pkg/src/msg.txt", "edge")
+  embed_test_write_file(w, ws + "/pkg/src/edge_test.pion",
+    "let MSG : String = include_str(\"msg.txt\")\ntest \"edge\" {\n  assert(edge_val() == 7 && MSG.length() == 4, \"ok\")\n}\n")
+
+  // Negative lock: regular file at pins/ forces drv_cas_pin_open lock_handle < 0.
+  embed_test_write_file(w, cas_neg + "/pins", "not-a-dir")
+  let (rc_neg, out_neg) = embed_test_run_check_tests(pionc, cas_neg, ws, [])
+  let neg_embs = embed_test_emb_stems(w, cas_neg)
+  let neg_marker = embed_test_has_check_tests_marker(w, cas_neg)
+
+  // Tight budget: seed a >2 KiB unpinned victim so batch eviction runs immediately.
+  let k_victim = sha256_hex("check-tests-tight-victim")
+  let _ = fs_mkdir_p(w, cas_tight + "/obj")
+  let mut pad = "T"
+  while pad.length() < 2048 {
+    pad = pad + pad
+  }
+  embed_test_write_file(w, cas_tight + "/obj/" + k_victim + ".o", pad)
+  let seed : Array[CasEntry] = [
+    CasEntry::{ key: k_victim, bytes: pad.length().to_int64(), last_access_ms: 1L },
+  ]
+  embed_test_write_file(w, cas_tight + "/index.tsv", cas_format_index(seed))
+  let (rc_t1, out_t1) = embed_test_run_check_tests(pionc, cas_tight, ws, ["PION_CACHE_MAX_KB=1"])
+  let t1_embs = embed_test_emb_stems(w, cas_tight)
+  let mut t1_k0_has_sig = false
+  for st in t1_embs {
+    if fs_exists(w, cas_tight + "/sig/" + st + ".pionsig") {
+      t1_k0_has_sig = true
+    }
+  }
+  let victim_obj_gone = !fs_exists(w, cas_tight + "/obj/" + k_victim + ".o")
+  let victim_idx_gone = !embed_test_index_has(w, cas_tight, k_victim)
+  let t1_markers = embed_test_find_check_tests_markers(w, cas_tight)
+  let mut t1_k1_not_k0 = t1_markers.length() == 1
+  let t1_k1_indexed = t1_markers.length() == 1 && embed_test_index_has(w, cas_tight, t1_markers[0].0)
+  if t1_markers.length() == 1 {
+    for st in t1_embs {
+      if st == t1_markers[0].0 {
+        t1_k1_not_k0 = false
+      }
+    }
+  }
+  let (rc_t2, out_t2) = embed_test_run_check_tests(pionc, cas_tight, ws, [])
+  drv_rm_rf(w, d)
+
+  assert_true(rc_neg == 0 && out_neg.contains("\"ok\":true"), "neg-lock run failed: " + out_neg)
+  assert_eq(neg_embs.length(), 0)
+  assert_true(!neg_marker, "neg-lock must not write any check-tests .pionsig marker")
+
+  assert_true(rc_t1 == 0 && out_t1.contains("\"ok\":true"), "tight run1 failed: " + out_t1)
+  assert_true(out_t1.contains("[cas-check] tests pkg=edge_pkg MISS"), "tight run1 expected MISS: " + out_t1)
+  assert_true(t1_embs.length() >= 1, "tight run1 expected .emb recorded")
+  assert_true(!t1_k0_has_sig, "tight run1 must never write a dirty K0.pionsig")
+  assert_true(victim_obj_gone, "tight run1 expected >2 KiB victim object evicted")
+  assert_true(victim_idx_gone, "tight run1 expected >2 KiB victim removed from index.tsv")
+  assert_eq(t1_markers.length(), 1)
+  assert_true(t1_k1_not_k0, "tight run1 expected sealed check-tests marker under K1, not K0")
+  assert_true(t1_k1_indexed, "tight run1 expected K1 marker recorded in index.tsv")
+  assert_true(rc_t2 == 0 && out_t2.contains("\"ok\":true"), "tight run2 failed: " + out_t2)
+  assert_true(out_t2.contains("[cas-check] tests pkg=edge_pkg HIT"), "tight run2 expected HIT: " + out_t2)
+}
+
+///|
+test "check-tests rejects damaged sealed K0 marker without false HIT" (w : World) {
+  embed_test_check_marker_corruption(w, false)
+}
+
+///|
+test "check-tests rejects damaged sealed K1 marker without false HIT" (w : World) {
+  embed_test_check_marker_corruption(w, true)
+}
