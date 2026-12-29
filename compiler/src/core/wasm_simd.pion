@@ -1177,3 +1177,376 @@ pub fn wasm_module_uses_simd(wasm : Bytes) -> Bool {
   }
   false
 }
+
+///|
+/// Return the direct Wasm32 `+simd128` byte-scan ID (`0..11`) for `sym`, or `-1`.
+/// Even IDs operate on `Bytes`; odd IDs operate on `String`.
+/// Kinds (`id >> 1`): 0=byte, 1=any2, 2=any3, 3=any4, 4=ascii_special2, 5=ctrl_or2.
+fn wasm_direct_sbytes_id(sym : String) -> Int {
+  if sym == "pion_simd_find_byte_bytes" {
+    0
+  } else if sym == "pion_simd_find_byte_str" {
+    1
+  } else if sym == "pion_simd_find_any2_bytes" {
+    2
+  } else if sym == "pion_simd_find_any2_str" {
+    3
+  } else if sym == "pion_simd_find_any3_bytes" {
+    4
+  } else if sym == "pion_simd_find_any3_str" {
+    5
+  } else if sym == "pion_simd_find_any4_bytes" {
+    6
+  } else if sym == "pion_simd_find_any4_str" {
+    7
+  } else if sym == "pion_simd_find_ascii_special2_bytes" {
+    8
+  } else if sym == "pion_simd_find_ascii_special2_str" {
+    9
+  } else if sym == "pion_simd_find_ctrl_or2_bytes" {
+    10
+  } else if sym == "pion_simd_find_ctrl_or2_str" {
+    11
+  } else {
+    -1
+  }
+}
+
+///|
+fn wasm_direct_sbytes_sym(id : Int) -> String {
+  if id == 0 {
+    "pion_simd_find_byte_bytes"
+  } else if id == 1 {
+    "pion_simd_find_byte_str"
+  } else if id == 2 {
+    "pion_simd_find_any2_bytes"
+  } else if id == 3 {
+    "pion_simd_find_any2_str"
+  } else if id == 4 {
+    "pion_simd_find_any3_bytes"
+  } else if id == 5 {
+    "pion_simd_find_any3_str"
+  } else if id == 6 {
+    "pion_simd_find_any4_bytes"
+  } else if id == 7 {
+    "pion_simd_find_any4_str"
+  } else if id == 8 {
+    "pion_simd_find_ascii_special2_bytes"
+  } else if id == 9 {
+    "pion_simd_find_ascii_special2_str"
+  } else if id == 10 {
+    "pion_simd_find_ctrl_or2_bytes"
+  } else {
+    "pion_simd_find_ctrl_or2_str"
+  }
+}
+
+///|
+fn wasm_direct_sbytes_nbytes(id : Int) -> Int {
+  let kind = id >> 1
+  if kind == 0 {
+    1
+  } else if kind == 2 {
+    3
+  } else if kind == 3 {
+    4
+  } else {
+    2
+  }
+}
+
+///|
+/// Standalone direct Wasm32 `+simd128` body for `pion_simd_find_*_{bytes,str}`
+/// (`(obj: i64, start: i32, end: i32, c0..c_{k-1}: i32) -> i32`).
+/// Performs exact bounds checks (trapping when `oob_idx < 0`, otherwise calling
+/// `pion_panic_oob` with exact `(idx64, len64)`), bypasses all `i8x16.splat` setup
+/// for short spans (`n < 16`), and scans 16-byte `v128` blocks when `n >= 16`.
+fn wasm_build_simd_find_direct_body(id : Int, oob_idx : Int) -> Array[Int] {
+  let kind = id >> 1
+  let is_str = (id & 1) == 1
+  let n_c = wasm_direct_sbytes_nbytes(id)
+  let base = 3 + n_c
+  let obj32 = base
+  let p = base + 1
+  let n = base + 2
+  let i_loc = base + 3
+  let mv = base + 4
+  let lim = base + 5
+  let len64 = base + 6
+  let vbase = base + 7
+  let n_v = n_c + (if kind >= 4 { 1 } else { 0 }) + (if kind == 0 { 0 } else { 1 })
+  let v32 = vbase + n_c
+  let vx = vbase + n_c + (if kind >= 4 { 1 } else { 0 })
+
+  let b : Array[Int] = [0x03, 0x06, 0x7F, 0x01, 0x7E, n_v, WASM_VALTYPE_V128]
+
+  // if obj == 0 { oob(start, 0); unreachable }
+  wsimd_local_get(b, 0)
+  b.push(0x50) // i64.eqz
+  b.push(0x04); b.push(0x40)
+  if oob_idx >= 0 {
+    wsimd_local_get(b, 1); b.push(0xAC)
+    b.push(0x42); wasm_push_s64(b, 0L)
+    wsimd_call(b, oob_idx)
+  }
+  b.push(0x00)
+  b.push(0x0B)
+
+  // obj32 = i32.wrap_i64(obj); len64 = i64.load align=2 offset=0 (obj32)
+  wsimd_local_get(b, 0)
+  b.push(0xA7)
+  wsimd_local_tee(b, obj32)
+  b.push(0x29); wasm_push_u32(b, 2); wasm_push_u32(b, 0)
+  wsimd_local_set(b, len64)
+
+  // if start < 0 || i64(start) > len64 { oob(start, len64); unreachable }
+  wsimd_local_get(b, 1); wsimd_i32_const(b, 0); b.push(0x48) // i32.lt_s
+  wsimd_local_get(b, 1); b.push(0xAC); wsimd_local_get(b, len64); b.push(0x55) // i64.gt_s
+  b.push(0x72)
+  b.push(0x04); b.push(0x40)
+  if oob_idx >= 0 {
+    wsimd_local_get(b, 1); b.push(0xAC)
+    wsimd_local_get(b, len64)
+    wsimd_call(b, oob_idx)
+  }
+  b.push(0x00)
+  b.push(0x0B)
+
+  // if end < start || i64(end) > len64 { oob(end, len64); unreachable }
+  wsimd_local_get(b, 2); wsimd_local_get(b, 1); b.push(0x48) // i32.lt_s
+  wsimd_local_get(b, 2); b.push(0xAC); wsimd_local_get(b, len64); b.push(0x55) // i64.gt_s
+  b.push(0x72)
+  b.push(0x04); b.push(0x40)
+  if oob_idx >= 0 {
+    wsimd_local_get(b, 2); b.push(0xAC)
+    wsimd_local_get(b, len64)
+    wsimd_call(b, oob_idx)
+  }
+  b.push(0x00)
+  b.push(0x0B)
+
+  // n = end - start; if n == 0 { return -1 }
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 1)
+  b.push(0x6B) // i32.sub
+  wsimd_local_tee(b, n)
+  b.push(0x45) // i32.eqz
+  b.push(0x04); b.push(0x40)
+  wsimd_i32_const(b, -1)
+  b.push(0x0F)
+  b.push(0x0B)
+
+  // p = (is_str ? obj32 + 8 : i32(i64.load(obj32 + 16))) + start
+  wsimd_local_get(b, obj32)
+  if is_str {
+    wsimd_i32_const(b, 8)
+    b.push(0x6A)
+  } else {
+    b.push(0x29); wasm_push_u32(b, 2); wasm_push_u32(b, 16)
+    b.push(0xA7)
+  }
+  wsimd_local_get(b, 1)
+  b.push(0x6A)
+  wsimd_local_set(b, p)
+
+  // Mask byte arguments once: c_j &= 255
+  let mut j = 0
+  while j < n_c {
+    wsimd_local_get(b, 3 + j)
+    wsimd_i32_const(b, 255)
+    b.push(0x71)
+    wsimd_local_set(b, 3 + j)
+    j = j + 1
+  }
+
+  let emit_scalar_match = fn() -> Unit {
+    wsimd_local_get(b, p)
+    wsimd_local_get(b, i_loc)
+    b.push(0x6A)
+    b.push(0x2D); wasm_push_u32(b, 0); wasm_push_u32(b, 0) // i32.load8_u
+    if kind == 0 {
+      wsimd_local_get(b, 3)
+      b.push(0x46)
+    } else if kind == 1 {
+      wsimd_local_tee(b, mv)
+      wsimd_local_get(b, 3); b.push(0x46)
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 4); b.push(0x46)
+      b.push(0x72)
+    } else if kind == 2 {
+      wsimd_local_tee(b, mv)
+      wsimd_local_get(b, 3); b.push(0x46)
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 4); b.push(0x46)
+      b.push(0x72)
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 5); b.push(0x46)
+      b.push(0x72)
+    } else if kind == 3 {
+      wsimd_local_tee(b, mv)
+      wsimd_local_get(b, 3); b.push(0x46)
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 4); b.push(0x46)
+      b.push(0x72)
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 5); b.push(0x46)
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 6); b.push(0x46)
+      b.push(0x72)
+      b.push(0x72)
+    } else if kind == 4 {
+      wsimd_local_tee(b, mv)
+      wsimd_i32_const(b, 32)
+      b.push(0x6B)
+      wsimd_i32_const(b, 96)
+      b.push(0x4F) // (mv - 32) >=u 96
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 3); b.push(0x46)
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 4); b.push(0x46)
+      b.push(0x72)
+      b.push(0x72)
+    } else {
+      wsimd_local_tee(b, mv)
+      wsimd_i32_const(b, 32)
+      b.push(0x49) // mv <u 32
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 3); b.push(0x46)
+      wsimd_local_get(b, mv)
+      wsimd_local_get(b, 4); b.push(0x46)
+      b.push(0x72)
+      b.push(0x72)
+    }
+    b.push(0x04); b.push(0x40)
+    wsimd_local_get(b, 1)
+    wsimd_local_get(b, i_loc)
+    b.push(0x6A)
+    b.push(0x0F) // return start + i
+    b.push(0x0B)
+  }
+
+  // Only splat and enter v128 loop when n >= 16 (avoids splat overhead on short spans).
+  wsimd_local_get(b, n)
+  wsimd_i32_const(b, 16)
+  b.push(0x4F) // i32.ge_u
+  b.push(0x04); b.push(0x40)
+  j = 0
+  while j < n_c {
+    wsimd_local_get(b, 3 + j)
+    wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+    wsimd_local_set(b, vbase + j)
+    j = j + 1
+  }
+  if kind >= 4 {
+    wsimd_i32_const(b, 32)
+    wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+    wsimd_local_set(b, v32)
+  }
+  // lim = n - 16
+  wsimd_local_get(b, n)
+  wsimd_i32_const(b, 16)
+  b.push(0x6B)
+  wsimd_local_set(b, lim)
+
+  b.push(0x02); b.push(0x40) // block
+  b.push(0x03); b.push(0x40) // loop
+  wsimd_local_get(b, i_loc)
+  wsimd_local_get(b, lim)
+  b.push(0x4B) // i32.gt_u
+  b.push(0x0D); wasm_push_u32(b, 1) // br_if 1
+  wsimd_local_get(b, p)
+  wsimd_local_get(b, i_loc)
+  b.push(0x6A)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  if kind == 0 {
+    wsimd_local_get(b, vbase)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+  } else if kind == 1 {
+    wsimd_local_tee(b, vx)
+    wsimd_local_get(b, vbase)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wsimd_local_get(b, vx)
+    wsimd_local_get(b, vbase + 1)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wasm_simd_op(b, WASM_SIMD_V128_OR)
+  } else if kind == 2 {
+    wsimd_local_tee(b, vx)
+    wsimd_local_get(b, vbase)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wsimd_local_get(b, vx)
+    wsimd_local_get(b, vbase + 1)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wasm_simd_op(b, WASM_SIMD_V128_OR)
+    wsimd_local_get(b, vx)
+    wsimd_local_get(b, vbase + 2)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wasm_simd_op(b, WASM_SIMD_V128_OR)
+  } else if kind == 3 {
+    wsimd_local_tee(b, vx)
+    wsimd_local_get(b, vbase)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wsimd_local_get(b, vx)
+    wsimd_local_get(b, vbase + 1)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wasm_simd_op(b, WASM_SIMD_V128_OR)
+    wsimd_local_get(b, vx)
+    wsimd_local_get(b, vbase + 2)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wsimd_local_get(b, vx)
+    wsimd_local_get(b, vbase + 3)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wasm_simd_op(b, WASM_SIMD_V128_OR)
+    wasm_simd_op(b, WASM_SIMD_V128_OR)
+  } else {
+    wsimd_local_tee(b, vx)
+    wsimd_local_get(b, v32)
+    wasm_simd_op(b, if kind == 4 { WASM_SIMD_I8X16_LT_S } else { WASM_SIMD_I8X16_LT_U })
+    wsimd_local_get(b, vx)
+    wsimd_local_get(b, vbase)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wsimd_local_get(b, vx)
+    wsimd_local_get(b, vbase + 1)
+    wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+    wasm_simd_op(b, WASM_SIMD_V128_OR)
+    wasm_simd_op(b, WASM_SIMD_V128_OR)
+  }
+  wasm_simd_op(b, WASM_SIMD_I8X16_BITMASK)
+  wsimd_local_tee(b, mv)
+  b.push(0x04); b.push(0x40)
+  wsimd_local_get(b, 1)
+  wsimd_local_get(b, i_loc)
+  b.push(0x6A)
+  wsimd_local_get(b, mv)
+  b.push(0x68) // i32.ctz
+  b.push(0x6A)
+  b.push(0x0F) // return start + i + ctz(mask)
+  b.push(0x0B)
+  wsimd_local_get(b, i_loc)
+  wsimd_i32_const(b, 16)
+  b.push(0x6A)
+  wsimd_local_set(b, i_loc)
+  b.push(0x0C); wasm_push_u32(b, 0) // br 0
+  b.push(0x0B) // end loop
+  b.push(0x0B) // end block
+  b.push(0x0B) // end if (n - i >= 16)
+
+  // Shared scalar tail (0..15B).
+  b.push(0x02); b.push(0x40) // block
+  b.push(0x03); b.push(0x40) // loop
+  wsimd_local_get(b, i_loc)
+  wsimd_local_get(b, n)
+  b.push(0x4F) // i32.ge_u
+  b.push(0x0D); wasm_push_u32(b, 1) // br_if 1
+  emit_scalar_match()
+  wsimd_local_get(b, i_loc)
+  wsimd_i32_const(b, 1)
+  b.push(0x6A)
+  wsimd_local_set(b, i_loc)
+  b.push(0x0C); wasm_push_u32(b, 0) // br 0
+  b.push(0x0B) // end loop
+  b.push(0x0B) // end block
+
+  wsimd_i32_const(b, -1)
+  b.push(0x0B) // end fn
+  b
+}

@@ -386,3 +386,324 @@ test "wasm_opt_raw_free_clz_compact" {
     "__pion_raw_free must keep < 528 guard",
   )
 }
+
+///|
+test "wasm_opt_w_arr_inline_and_const_fold" {
+  let ssa =
+    #|function l $p_t__w_arr_ep1(l %arr, l %idx) {
+    #|@start
+    #|  %len =l loadl %arr
+    #|  %oob =w cugel %idx, %len
+    #|  jnz %oob, @oob, @ok
+    #|@oob
+    #|  call $pion_panic_oob(l %idx, l %len)
+    #|  hlt
+    #|@ok
+    #|  %dp_p =l add %arr, 24
+    #|  %dp =l loadl %dp_p
+    #|  %ep =l add %dp, %idx
+    #|  ret %ep
+    #|}
+    #|function l $p_t__w_arr_ep4(l %arr, l %idx) {
+    #|@start
+    #|  %len =l loadl %arr
+    #|  %oob =w cugel %idx, %len
+    #|  jnz %oob, @oob, @ok
+    #|@oob
+    #|  call $pion_panic_oob(l %idx, l %len)
+    #|  hlt
+    #|@ok
+    #|  %dp_p =l add %arr, 24
+    #|  %dp =l loadl %dp_p
+    #|  %off =l shl %idx, 2
+    #|  %ep =l add %dp, %off
+    #|  ret %ep
+    #|}
+    #|function w $p_t__w_arr_get4(l %arr, l %idx) {
+    #|@start
+    #|  %len =l loadl %arr
+    #|  %oob =w cugel %idx, %len
+    #|  jnz %oob, @oob, @ok
+    #|@oob
+    #|  call $pion_panic_oob(l %idx, l %len)
+    #|  hlt
+    #|@ok
+    #|  %dp_p =l add %arr, 24
+    #|  %dp =l loadl %dp_p
+    #|  %off =l shl %idx, 2
+    #|  %ep =l add %dp, %off
+    #|  %v =w loadsw %ep
+    #|  ret %v
+    #|}
+    #|function w $user_w_arr_get4(l %arr, l %idx) {
+    #|@start
+    #|  ret 42
+    #|}
+    #|export function w $main(l %arr, l %idx) {
+    #|@start
+    #|  %a =w call $p_t__w_arr_get4(l %arr, l 0)
+    #|  %b =w call $p_t__w_arr_get4(l %arr, l 3)
+    #|  %c =w call $p_t__w_arr_get4(l %arr, l %idx)
+    #|  %d =l call $p_t__w_arr_ep4(l %arr, l 2)
+    #|  %e =l call $p_t__w_arr_ep1(l %arr, l %idx)
+    #|  %u =w call $user_w_arr_get4(l %arr, l %idx)
+    #|  %d32 =w copy %d
+    #|  %e32 =w copy %e
+    #|  %s0 =w add %a, %b
+    #|  %s1 =w add %c, %u
+    #|  %s2 =w add %d32, %e32
+    #|  %s3 =w add %s0, %s1
+    #|  %r =w add %s3, %s2
+    #|  ret %r
+    #|}
+  let w = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  let imp_n = wo_import_names(w).length()
+  let main_idx = wo_func_index_by_name(w, "main")
+  let (ms, me) = wo_func_body_range(w, main_idx - imp_n)
+  for h in ["p_t__w_arr_ep1", "p_t__w_arr_ep4", "p_t__w_arr_get4"] {
+    let hi = wo_func_index_by_name(w, h)
+    wo_assert(hi < 0 || wo_find_bytes(w, ms, me, wo_call_bytes(hi)) < 0, h + " must be inlined")
+  }
+  // Fake user function with matching suffix must NOT be inlined.
+  let ui = wo_func_index_by_name(w, "user_w_arr_get4")
+  wo_assert(ui >= imp_n && wo_find_bytes(w, ms, me, wo_call_bytes(ui)) >= 0, "user_w_arr_get4 must stay a call")
+  // Constant idx 0 folds to i64.eqz (0x50), constant idx 3 folds to i64.const 3; i64.le_u (0x42 0x03 0x58).
+  wo_assert(wo_find_bytes(w, ms, me, [0x50, 0x04, 0x40, 0x00, 0x0B]) >= 0, "const idx 0 must fold to i64.eqz")
+  wo_assert(wo_find_bytes(w, ms, me, [0x42, 0x03, 0x58, 0x04, 0x40, 0x00, 0x0B]) >= 0, "const idx 3 must fold to i64.le_u")
+  // Const idx 3 get4 must use memarg offset 12 (0x28 0x02 0x0C).
+  wo_assert(wo_find_bytes(w, ms, me, [0x28, 0x02, 0x0C]) >= 0, "const idx 3 get4 must fold offset=12")
+}
+
+///|
+test "wasm_opt_coalesce_bytes_read_checks" {
+  let ssa =
+    #|export function w $local_chain(l %b, w %off) {
+    #|@start
+    #|  %slot =l alloc4 4
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @br4_oob_0, @br4_ok_0
+    #|@br4_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@br4_ok_0
+    #|  %dp0p =l add %b, 16
+    #|  %dp0 =l loadl %dp0p
+    #|  %ep0 =l add %dp0, %il0
+    #|  %v0 =w loadw %ep0
+    #|  storew %v0, %slot
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @br4_oob_1, @br4_ok_1
+    #|@br4_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@br4_ok_1
+    #|  %dp1p =l add %b, 16
+    #|  %dp1 =l loadl %dp1p
+    #|  %ep1 =l add %dp1, %il1
+    #|  %v1 =w loadw %ep1
+    #|  %sv =w loadsw %slot
+    #|  %res =w add %sv, %v1
+    #|  ret %res
+    #|}
+    #|export function w $broken_by_store(l %b, l %ext, w %off) {
+    #|@start
+    #|  %o0 =w add %off, 0
+    #|  %il0 =l extsw %o0
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @br4_oob_0, @br4_ok_0
+    #|@br4_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@br4_ok_0
+    #|  storew 1, %ext
+    #|  %o1 =w add %off, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @br4_oob_1, @br4_ok_1
+    #|@br4_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@br4_ok_1
+    #|  ret 0
+    #|}
+  let w = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  let imp_n = wo_import_names(w).length()
+  let (ls, le) = wo_func_body_range(w, wo_func_index_by_name(w, "local_chain") - imp_n)
+  let (bs, be) = wo_func_body_range(w, wo_func_index_by_name(w, "broken_by_store") - imp_n)
+  let mut lu = 0
+  let mut i = ls
+  while i < le {
+    if w[i].to_int() == 0x00 { lu = lu + 1 }
+    i = i + 1
+  }
+  let mut bu = 0
+  i = bs
+  while i < be {
+    if w[i].to_int() == 0x00 { bu = bu + 1 }
+    i = i + 1
+  }
+  // Combined check has max_start = 2147483647 - 4 = 2147483643 and span = 8.
+  let max_pat : Array[Int] = [0x41]
+  wasm_push_s32(max_pat, 2147483643)
+  wo_assert(wo_find_bytes(w, ls, le, max_pat) >= 0, "local_chain must emit coalesced max_start guard")
+  wo_assert(wo_find_bytes(w, ls, le, [0x42, 0x08, 0x7C]) >= 0, "local_chain must emit span=8 check")
+  wo_assert(lu < bu, "coalesced chain must have fewer trap bytes than broken chain")
+  wo_assert(wo_find_bytes(w, bs, be, max_pat) < 0, "non-alloc store must break coalescing")
+}
+
+///|
+test "wasm_opt_coalesce_slot_load_safety" {
+  let ssa =
+    #|function v $touch(l %p) {
+    #|@start
+    #|  ret
+    #|}
+    #|export function w $slot_mod_before_check(l %b, w %a, w %next) {
+    #|@start
+    #|  %slot =l alloc4 4
+    #|  storew %a, %slot
+    #|  %j =w loadsw %slot
+    #|  storew %next, %slot
+    #|  %il0 =l extsw %j
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @sm_oob_0, @sm_ok_0
+    #|@sm_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@sm_ok_0
+    #|  %i2 =w loadsw %slot
+    #|  %o1 =w add %i2, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @sm_oob_1, @sm_ok_1
+    #|@sm_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@sm_ok_1
+    #|  ret 0
+    #|}
+    #|export function w $slot_escaped(l %b, w %a) {
+    #|@start
+    #|  %slot =l alloc4 4
+    #|  storew %a, %slot
+    #|  call $touch(l %slot)
+    #|  %j =w loadsw %slot
+    #|  %il0 =l extsw %j
+    #|  %l0 =l loadl %b
+    #|  %m0 =l sub %l0, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @se_oob_0, @se_ok_0
+    #|@se_oob_0
+    #|  call $pion_panic_oob(l %il0, l %l0)
+    #|  hlt
+    #|@se_ok_0
+    #|  %i2 =w loadsw %slot
+    #|  %o1 =w add %i2, 4
+    #|  %il1 =l extsw %o1
+    #|  %l1 =l loadl %b
+    #|  %m1 =l sub %l1, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @se_oob_1, @se_ok_1
+    #|@se_oob_1
+    #|  call $pion_panic_oob(l %il1, l %l1)
+    #|  hlt
+    #|@se_ok_1
+    #|  ret 0
+    #|}
+    #|export function w $slot_clean_chain(l %b, w %a) {
+    #|@start
+    #|  %slot =l alloc4 4
+    #|  %other =l alloc4 4
+    #|  %hl =l loadl %b
+    #|  storew %a, %slot
+    #|  %j =w loadsw %slot
+    #|  storew 7, %other
+    #|  %il0 =l extsw %j
+    #|  %m0 =l sub %hl, 4
+    #|  %r0 =l sub %m0, %il0
+    #|  %c0 =l or %il0, %m0
+    #|  %x0 =l or %c0, %r0
+    #|  %e0 =w csltl %x0, 0
+    #|  jnz %e0, @sc_oob_0, @sc_ok_0
+    #|@sc_oob_0
+    #|  call $pion_panic_oob(l %il0, l %hl)
+    #|  hlt
+    #|@sc_ok_0
+    #|  %i2 =w loadsw %slot
+    #|  %o1 =w add %i2, 4
+    #|  %il1 =l extsw %o1
+    #|  %m1 =l sub %hl, 4
+    #|  %r1 =l sub %m1, %il1
+    #|  %c1 =l or %il1, %m1
+    #|  %x1 =l or %c1, %r1
+    #|  %e1 =w csltl %x1, 0
+    #|  jnz %e1, @sc_oob_1, @sc_ok_1
+    #|@sc_oob_1
+    #|  call $pion_panic_oob(l %il1, l %hl)
+    #|  hlt
+    #|@sc_ok_1
+    #|  %ov =w loadsw %other
+    #|  %s0 =w add %j, %i2
+    #|  %s1 =w add %s0, %ov
+    #|  ret %s1
+    #|}
+  let w = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  let imp_n = wo_import_names(w).length()
+  let (ms, me) = wo_func_body_range(w, wo_func_index_by_name(w, "slot_mod_before_check") - imp_n)
+  let (es, ee) = wo_func_body_range(w, wo_func_index_by_name(w, "slot_escaped") - imp_n)
+  let (cs, ce) = wo_func_body_range(w, wo_func_index_by_name(w, "slot_clean_chain") - imp_n)
+  let max_pat : Array[Int] = [0x41]
+  wasm_push_s32(max_pat, 2147483643)
+  wo_assert(wo_find_bytes(w, ms, me, max_pat) < 0, "storew to slot before check_start must block coalescing")
+  wo_assert(wo_find_bytes(w, es, ee, max_pat) < 0, "escaped alloc slot must block coalescing")
+  wo_assert(wo_find_bytes(w, cs, ce, max_pat) >= 0, "clean slot load chain must coalesce")
+  wo_assert(wo_find_bytes(w, cs, ce, [0x42, 0x08, 0x7C]) >= 0, "clean slot load chain must emit span=8 check")
+  // Clean chain has exactly 3 i32.load ops (%j, %i2, %ov); re-emitting loadsw would add a 4th.
+  let mut loads = 0
+  let mut i = cs
+  while i < ce {
+    if w[i].to_int() == 0x28 { loads = loads + 1 }
+    i = i + 1
+  }
+  wo_assert(loads <= 3, "coalesced slot load must reuse original SSA load without re-emitting loadsw")
+}

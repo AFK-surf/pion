@@ -676,3 +676,65 @@ test "wasm_simd_find_range_bytes_shares_the_find_kernels" {
   let grown = w2.length() - w1.length()
   wsimd_t_assert(grown > 0 && grown < 200, "simd_find_range_bytes must add only its entry, added " + grown.to_string())
 }
+
+///|
+test "wasm_simd_find_direct_no_wrappers_and_non_trap_oob" {
+  let ssa =
+  #|export function w $test_direct(l %b, l %s) {
+  #|@start
+  #|    %r0 =w call $pion_simd_find_byte_bytes(l %b, w 0, w 3, w 10)
+  #|    %r1 =w call $pion_simd_find_any2_str(l %s, w 0, w 3, w 10, w 13)
+  #|    %r2 =w call $pion_simd_find_any3_bytes(l %b, w 0, w 3, w 10, w 13, w 34)
+  #|    %r3 =w call $pion_simd_find_any4_bytes(l %b, w 0, w 3, w 10, w 13, w 34, w 44)
+  #|    %r4 =w call $pion_simd_find_ascii_special2_str(l %s, w 0, w 3, w 34, w 92)
+  #|    %r5 =w call $pion_simd_find_ctrl_or2_bytes(l %b, w 0, w 3, w 34, w 92)
+  #|    %a =w add %r0, %r1
+  #|    %c =w add %r2, %r3
+  #|    %d =w add %r4, %r5
+  #|    %e =w add %a, %c
+  #|    %r =w add %e, %d
+  #|    ret %r
+  #|}
+  let wt = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  wsimd_t_assert(wasm_module_uses_simd(wt), "direct simd_find must use v128")
+  wsimd_t_assert(wp_parse_import_names(wt).length() == 0, "trap-panic direct simd_find must have 0 imports")
+  wsimd_t_assert(wo_func_index_by_name(wt, "test_direct") >= 0, "name section must be present")
+  let names = wp_parse_import_names(emit_wasm_from_ssa_prof_flags(ssa, false, 0, 0))
+  let mut has_oob = false
+  for nm in names {
+    if nm == "pion_panic_oob" {
+      has_oob = true
+    }
+  }
+  wsimd_t_assert(has_oob, "non-trap direct simd_find must import pion_panic_oob")
+  // Verify intermediate SSA wrappers are not emitted into the module.
+  let forbidden = [
+    "__pion_rtw2_sb_one", "__pion_rtw2_sb_two", "__pion_rtw2_sb_three",
+    "__pion_rtw2_sb_four", "__pion_rtw2_sb_as2", "__pion_rtw2_sb_co2",
+    "__pion_rtw2_sbv_f2", "__pion_rtw2_sbv_f3", "__pion_rtw2_sbv_f4",
+    "__pion_rtw2_sbv_as2", "__pion_rtw2_sbv_co2",
+  ]
+  for fn_name in forbidden {
+    wsimd_t_assert(wo_func_index_by_name(wt, fn_name) < 0, "wrapper must be bypassed: " + fn_name)
+  }
+}
+
+///|
+test "wasm_simd_find_direct_respects_custom_oob_import" {
+  let ssa =
+  #|# pion_wasm_import $pion_panic_oob "env" "custom_oob" (l, l) -> v
+  #|export function w $test_custom_oob(l %b) {
+  #|@start
+  #|    %r =w call $pion_simd_find_byte_bytes(l %b, w 0, w 3, w 10)
+  #|    ret %r
+  #|}
+  let wt = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  wsimd_t_assert(wasm_module_uses_simd(wt), "direct simd_find with custom oob must use v128")
+  let imps = wp_parse_import_names(wt)
+  wsimd_t_assert(imps.length() == 1 && imps[0] == "custom_oob", "custom_oob must remain imported under trap_panic")
+  let fi = wo_func_index_by_name(wt, "pion_simd_find_byte_bytes")
+  wsimd_t_assert(fi >= imps.length(), "direct simd_find_byte_bytes must be defined")
+  let (fs, fe) = wo_func_body_range(wt, fi - imps.length())
+  // Expect call 0 (custom_oob) inside the direct body bounds checks.
+  wsimd_t_assert(wo_find_bytes(wt, fs, fe, [0x10, 0x00]) >= 0, "direct simd_find must call custom_oob import instead of trapping silently")
+}
