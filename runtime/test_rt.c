@@ -15069,7 +15069,349 @@ static void test_tp_cache_exit_alloc_and_foreign(void) {
 
 #ifdef PION_TEST_SCOPE_REAP_HOOK
 int pion_test_tp_cache_stale(void);
+int pion_test_darwin_tsd_enabled(void);
+uint32_t pion_test_darwin_tsd_off(void);
+void pion_test_darwin_tsd_set_off(uint32_t off);
+int pion_test_darwin_tsd_hits_cur(void);
 #endif
+
+#ifndef _WIN32
+static uint32_t g_dtsd_tl_cell = 0;
+static _Atomic int64_t g_dtsd_exit_drops = 0;
+static _Atomic int64_t g_dtsd_exit_cleared = 0;
+static _Atomic uint32_t g_dtsd_idx = 0;
+static _Atomic uint64_t g_dtsd_tids[96];
+static void *g_dtsd_ready_ch = NULL;
+static void *g_dtsd_go_ch = NULL;
+
+typedef struct {
+    uint64_t expected_tid;
+    void *node;
+} DarwinTsdTlObj;
+
+static void dtsd_tl_drop(void *payload) {
+    DarwinTsdTlObj *o = (DarwinTsdTlObj *)payload;
+    assert(pion_cur_tid() == o->expected_tid && o->expected_tid > 1u);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    if (!pion_test_darwin_tsd_hits_cur()) {
+        atomic_fetch_add_explicit(&g_dtsd_exit_cleared, 1, memory_order_relaxed);
+    }
+#endif
+    pion_rc_dec(o->node);
+    atomic_fetch_add_explicit(&g_dtsd_exit_drops, 1, memory_order_relaxed);
+}
+
+static uint64_t dtsd_tl_init(void) {
+    DarwinTsdTlObj *o = (DarwinTsdTlObj *)pion_alloc(
+        (uint32_t)sizeof(DarwinTsdTlObj), PION_TAG_STRUCT, dtsd_tl_drop);
+    o->expected_tid = pion_cur_tid();
+    o->node = test_node_new((int64_t)o->expected_tid, NULL);
+    return (uint64_t)(uintptr_t)o;
+}
+
+static void dtsd_churn_worker(void *env) {
+    (void)env;
+    uint64_t tid = pion_cur_tid();
+    assert(tid > 1u);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    if (pion_test_darwin_tsd_enabled()) {
+        assert(pion_test_darwin_tsd_off() > 0u);
+        assert(pion_test_darwin_tsd_hits_cur() == 1);
+    } else {
+        assert(pion_test_darwin_tsd_off() == 0u);
+        assert(pion_test_darwin_tsd_hits_cur() == 0);
+    }
+#endif
+    uint32_t idx = atomic_fetch_add_explicit(&g_dtsd_idx, 1u, memory_order_relaxed);
+    atomic_store_explicit(&g_dtsd_tids[idx], tid, memory_order_relaxed);
+    DarwinTsdTlObj *o = (DarwinTsdTlObj *)(uintptr_t)pion_tl_get(&g_dtsd_tl_cell, dtsd_tl_init, 1);
+    assert(o != NULL && o->expected_tid == tid);
+    assert(pion_chan_send(g_dtsd_ready_ch, (int64_t)tid) == 1);
+    int64_t go = 0;
+    assert(pion_chan_recv(g_dtsd_go_ch, &go) == 1 && go == 1);
+    void *n = test_node_new((int64_t)tid, NULL);
+    pion_rc_inc(n);
+    pion_rc_dec(n);
+    pion_rc_dec(n);
+    assert((DarwinTsdTlObj *)(uintptr_t)pion_tl_get(&g_dtsd_tl_cell, dtsd_tl_init, 1) == o);
+}
+
+typedef struct {
+    void *immortal;
+    void *frozen;
+    uint64_t dyn_slot[2];
+} DarwinTsdForeignCtx;
+
+static void *dtsd_unattached_foreign(void *arg) {
+    DarwinTsdForeignCtx *ctx = (DarwinTsdForeignCtx *)arg;
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    assert(pion_test_darwin_tsd_hits_cur() == 0);
+#endif
+    /* First runtime entries on an unattached raw pthread: must take slow path safely. */
+    pion_rc_inc(ctx->immortal);
+    pion_rc_dec(ctx->immortal);
+    pion_rc_inc(ctx->frozen);
+    pion_rc_dec(ctx->frozen);
+    assert(pion_rc_mg_load(ctx->dyn_slot) == 0x55aau);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    assert(pion_test_darwin_tsd_hits_cur() == 0);
+#endif
+    return NULL;
+}
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+static void *dtsd_fallback_thread(void *arg) {
+    uint64_t *out_tid = (uint64_t *)arg;
+    assert(pion_test_darwin_tsd_hits_cur() == 0);
+    uint64_t tid = pion_cur_tid();
+    assert(tid > 1u);
+    DarwinTsdTlObj *o = (DarwinTsdTlObj *)(uintptr_t)pion_tl_get(&g_dtsd_tl_cell, dtsd_tl_init, 1);
+    assert(o != NULL && o->expected_tid == tid);
+    void *n = test_node_new((int64_t)tid, NULL);
+    pion_rc_inc(n);
+    pion_rc_dec(n);
+    pion_rc_dec(n);
+    *out_tid = tid;
+    return NULL;
+}
+#endif
+#endif
+
+static void test_darwin_tsd_body(int check_main_attach) {
+#ifndef _WIN32
+    const int kThreads = 96;
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    if (check_main_attach) {
+        if (pion_test_darwin_tsd_enabled()) {
+            assert(pion_test_darwin_tsd_off() > 0u);
+            assert(pion_test_darwin_tsd_hits_cur() == 1);
+        } else {
+            assert(pion_test_darwin_tsd_off() == 0u);
+            assert(pion_test_darwin_tsd_hits_cur() == 0);
+        }
+    }
+#else
+    (void)check_main_attach;
+#endif
+    assert(pion_cur_tid() == 1u);
+
+    /* 1. 96 concurrent threads create/destroy churn with #thread_local drops. */
+    atomic_store_explicit(&g_dtsd_idx, 0u, memory_order_relaxed);
+    int64_t drops0 = atomic_load_explicit(&g_dtsd_exit_drops, memory_order_relaxed);
+    int64_t cleared0 = atomic_load_explicit(&g_dtsd_exit_cleared, memory_order_relaxed);
+    int64_t node_drops0 = atomic_load_explicit(&g_drop_count, memory_order_relaxed);
+    g_dtsd_ready_ch = pion_chan_new(kThreads, 0);
+    g_dtsd_go_ch = pion_chan_new(kThreads, 0);
+    void *env = pion_alloc(8u, PION_TAG_STRUCT, NULL);
+    void *sc = pion_scope_begin();
+    for (int i = 0; i < kThreads; i++) {
+        pion_scope_spawn(sc, dtsd_churn_worker, env);
+    }
+    for (int i = 0; i < kThreads; i++) {
+        int64_t v = 0;
+        assert(pion_chan_recv(g_dtsd_ready_ch, &v) == 1 && v > 1);
+    }
+    for (int i = 0; i < kThreads; i++) {
+        assert(pion_chan_send(g_dtsd_go_ch, 1) == 1);
+    }
+    pion_scope_end(sc);
+    pion_rc_dec(env);
+    pion_rc_dec(g_dtsd_ready_ch);
+    pion_rc_dec(g_dtsd_go_ch);
+    g_dtsd_ready_ch = NULL;
+    g_dtsd_go_ch = NULL;
+    assert(atomic_load_explicit(&g_dtsd_idx, memory_order_relaxed) == (uint32_t)kThreads);
+    for (int i = 0; i < kThreads; i++) {
+        uint64_t ti = atomic_load_explicit(&g_dtsd_tids[i], memory_order_relaxed);
+        assert(ti > 1u);
+        for (int j = i + 1; j < kThreads; j++) {
+            assert(ti != atomic_load_explicit(&g_dtsd_tids[j], memory_order_relaxed));
+        }
+    }
+    assert(atomic_load_explicit(&g_dtsd_exit_drops, memory_order_relaxed) - drops0 == kThreads);
+    assert(atomic_load_explicit(&g_drop_count, memory_order_relaxed) - node_drops0 == 2 * kThreads);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    assert(atomic_load_explicit(&g_dtsd_exit_cleared, memory_order_relaxed) - cleared0 == kThreads);
+#else
+    (void)cleared0;
+#endif
+
+    /* 2. Unattached foreign pthread calling rc_inc / rc_dec / mg_load first. */
+    void *imm = test_node_new(7, NULL);
+    pion_rc_immortalize(imm);
+    void *frz = test_node_new(8, NULL);
+    pion_rc_freeze(frz);
+    DarwinTsdForeignCtx fctx = { imm, frz, { 0x55aau, 0u } };
+    pthread_t fth;
+    assert(pthread_create(&fth, NULL, dtsd_unattached_foreign, &fctx) == 0);
+    assert(pthread_join(fth, NULL) == 0);
+
+    /* 3. Fail-closed fallback when tls_tsd_off == 0. */
+    uint64_t owned_slot[2] = { 0x1234u, 1u };
+    uint64_t dyn_slot[2] = { 0x5678u, 0u };
+    assert(pion_rc_mg_load(owned_slot) == 0x1234u);
+    assert(pion_rc_mg_load(dyn_slot) == 0x5678u);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    uint32_t saved_off = pion_test_darwin_tsd_off();
+    pion_test_darwin_tsd_set_off(0u);
+    assert(pion_test_darwin_tsd_hits_cur() == 0);
+    assert(pion_cur_tid() == 1u);
+    void *own = test_node_new(9, NULL);
+    pion_rc_inc(own);
+    pion_rc_dec(own);
+    pion_rc_inc(frz);
+    pion_rc_dec(frz);
+    pion_rc_inc(imm);
+    pion_rc_dec(imm);
+    assert(pion_rc_mg_load(owned_slot) == 0x1234u);
+    assert(pion_rc_mg_load(dyn_slot) == 0x5678u);
+    pion_rc_dec(own);
+    int64_t fb_drops0 = atomic_load_explicit(&g_dtsd_exit_drops, memory_order_relaxed);
+    uint64_t fb_tid = 0;
+    pthread_t fbth;
+    assert(pthread_create(&fbth, NULL, dtsd_fallback_thread, &fb_tid) == 0);
+    assert(pthread_join(fbth, NULL) == 0);
+    assert(fb_tid > 1u);
+    assert(atomic_load_explicit(&g_dtsd_exit_drops, memory_order_relaxed) - fb_drops0 == 1);
+    pion_test_darwin_tsd_set_off(saved_off);
+    if (pion_test_darwin_tsd_enabled()) {
+        assert(saved_off > 0u);
+        assert(pion_test_darwin_tsd_hits_cur() == 1);
+    }
+#endif
+    pion_rc_dec(frz);
+    assert(pion_cur_tid() == 1u);
+#else
+    (void)check_main_attach;
+#endif
+    printf("[PASS] darwin_tsd_fast (96-thread churn + exit clear + unattached foreign + off=0 fail-closed)\n");
+}
+
+#if defined(PION_TEST_SCOPE_REAP_HOOK) && !defined(_WIN32)
+static pthread_key_t g_dtsd_p01_key;
+static _Atomic int g_dtsd_p01_ran = 0;
+static _Atomic uint64_t g_dtsd_p01_tid = 0;
+static uint32_t g_dtsd_p01_tl_cell = 0;
+static uint32_t g_dtsd_p02_tl_cell = 0;
+
+static uint64_t dtsd_p01_tl_init(void) { return 0x12345678ULL; }
+
+static void dtsd_p01_dtor_mid(void *arg) {
+    (void)arg;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (pion_test_darwin_tsd_enabled()) {
+        uintptr_t tp;
+        __asm__("mrs %0, tpidrro_el0" : "=r"(tp));
+        tp &= ~(uintptr_t)7u;
+        assert(*(uintptr_t *)(tp + pion_test_darwin_tsd_off()) == 0u);
+        assert(pion_test_darwin_tsd_hits_cur() == 0);
+    }
+#endif
+    void *spray = malloc(136);
+    assert(spray != NULL);
+    memset(spray, 0x5A, 136);
+    uint64_t t = pion_cur_tid();
+    assert(t > 1u && t != 0x5a5a5a5aULL);
+    void *p = pion_alloc(8u, PION_TAG_STRUCT, NULL);
+    pion_rc_dec(p);
+    assert(pion_tl_get(&g_dtsd_p01_tl_cell, dtsd_p01_tl_init, 0) == 0x12345678ULL);
+    free(spray);
+    atomic_store_explicit(&g_dtsd_p01_tid, t, memory_order_relaxed);
+    atomic_store_explicit(&g_dtsd_p01_ran, 1, memory_order_relaxed);
+}
+
+static void *dtsd_p01_worker(void *arg) {
+    (void)arg;
+    assert(pthread_setspecific(g_dtsd_p01_key, (void *)1) == 0);
+    uint64_t t = pion_cur_tid();
+    assert(t > 1u);
+    void *p = pion_alloc(8u, PION_TAG_STRUCT, NULL);
+    pion_rc_dec(p);
+    return NULL;
+}
+
+static void dtsd_p02_tl_drop(void *payload) {
+    (void)payload;
+    for (int i = 0; i < 50; i++) {
+        void *p = pion_alloc(8u, PION_TAG_STRUCT, NULL);
+        pion_rc_dec(p);
+    }
+    for (int i = 0; i < 5; i++) {
+        void *b = pion_box2(PION_TAG_STRUCT, (uint64_t)i, 2u);
+        pion_rc_dec(b);
+    }
+}
+
+static uint64_t dtsd_p02_tl_init(void) {
+    return (uint64_t)(uintptr_t)pion_alloc(8u, PION_TAG_STRUCT, dtsd_p02_tl_drop);
+}
+
+static void *dtsd_p02_worker(void *arg) {
+    (void)arg;
+    (void)pion_tl_get(&g_dtsd_p02_tl_cell, dtsd_p02_tl_init, 1);
+    return NULL;
+}
+#endif
+
+static void test_darwin_tsd_st_to_mt(void) {
+#ifndef _WIN32
+    assert(pion_mt_flag == 0u);
+    assert(pion_cur_tid() == 1u);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    /* Register host key before pion_enter_mt() so its destructor runs between
+     * dyld TLV teardown and g_tl.key (P0-1 regression). */
+    assert(pthread_key_create(&g_dtsd_p01_key, dtsd_p01_dtor_mid) == 0);
+#endif
+    pion_enter_mt();
+    assert(pion_mt_flag == 1u);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    /* P0-2a: fail-closed tsd_off == 0 must reuse local_free and leak 0 pages. */
+    pion_rt_trim();
+    uint32_t saved_off = pion_test_darwin_tsd_off();
+    pion_test_darwin_tsd_set_off(0u);
+    for (int i = 0; i < 2000; i++) {
+        void *p = pion_alloc(8u, PION_TAG_STRUCT, NULL);
+        pion_rc_dec(p);
+    }
+    for (int i = 0; i < 20; i++) {
+        void *b = pion_box2(PION_TAG_STRUCT, (uint64_t)i, 2u);
+        pion_rc_dec(b);
+    }
+    pion_rt_trim();
+    assert(pion_test_slab_vm_page_count() == 0u);
+    pion_test_darwin_tsd_set_off(saved_off);
+
+    /* P0-2b: default mode allocations inside #thread_local destructors must leak 0 pages. */
+    pthread_t p02_th[20];
+    for (int i = 0; i < 20; i++) {
+        assert(pthread_create(&p02_th[i], NULL, dtsd_p02_worker, NULL) == 0);
+    }
+    for (int i = 0; i < 20; i++) {
+        assert(pthread_join(p02_th[i], NULL) == 0);
+    }
+    pion_rt_trim();
+    assert(pion_test_slab_vm_page_count() == 0u);
+
+    /* P0-1: dyld _tlv_atexit must clear g_darwin_tsd.key before freeing tls_state. */
+    atomic_store_explicit(&g_dtsd_p01_ran, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_dtsd_p01_tid, 0u, memory_order_relaxed);
+    pthread_t p01_th;
+    assert(pthread_create(&p01_th, NULL, dtsd_p01_worker, NULL) == 0);
+    assert(pthread_join(p01_th, NULL) == 0);
+    assert(atomic_load_explicit(&g_dtsd_p01_ran, memory_order_relaxed) == 1);
+    uint64_t p01_tid = atomic_load_explicit(&g_dtsd_p01_tid, memory_order_relaxed);
+    assert(p01_tid > 1u && p01_tid != 0x5a5a5a5aULL);
+    assert(pthread_key_delete(g_dtsd_p01_key) == 0);
+#endif
+    test_darwin_tsd_body(1);
+#else
+    assert(pion_mt_flag == 0u);
+    assert(pion_cur_tid() == 1u);
+    pion_enter_mt();
+    assert(pion_mt_flag == 1u);
+    test_darwin_tsd_body(1);
+#endif
+}
 
 static void test_tp_cache_st_to_mt(void) {
     /* Fresh process starts in ST mode. */
@@ -18956,6 +19298,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--tp-cache") == 0) {
             test_tp_cache_st_to_mt();
             return 0;
+        } else if (strcmp(argv[i], "--darwin-tsd") == 0) {
+            test_darwin_tsd_st_to_mt();
+            return 0;
         } else if (strcmp(argv[i], "--slab-compact") == 0) {
             test_slab_remote_bounded_pop(0);
             test_slab_most_full_first_compaction(0);
@@ -19097,6 +19442,7 @@ int main(int argc, char **argv) {
     test_allocator_slab_sample();
     test_mt_tp_cache_churn();
     test_tp_cache_exit_alloc_and_foreign();
+    test_darwin_tsd_body(0);
     test_slab_remote_bounded_pop(0);
     test_slab_most_full_first_compaction(0);
     test_mt_destroy_free_slow_epoch_flush();

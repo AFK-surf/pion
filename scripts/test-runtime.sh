@@ -443,6 +443,7 @@ run_post_job() {
         reap_scope) PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap ;;
         reap_slab)  PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage ;;
         reap_chan)  PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --chan-gaps ;;
+        reap_dtsd)  PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --darwin-tsd ;;
         misc)       post_misc ;;
         rt_flags)   post_rt_flags ;;
         *) echo "FAIL: unknown post-bench job '$1'" >&2; return 2 ;;
@@ -458,7 +459,7 @@ run_post_bench_checks() {
     trap 'exit 129' HUP
     # Longest-first queue keeps --slab-short-lived (dominant) overlapping with every other check.
     _post_n=0
-    for _name in reap_short simd reap_scope reap_slab misc rt_flags reap_chan; do
+    for _name in reap_short simd reap_scope reap_slab misc rt_flags reap_chan reap_dtsd; do
         _post_n=$((_post_n + 1))
         printf '%s\n' "$_name" > "$POST_DIR/$_post_n.name"
     done
@@ -492,7 +493,7 @@ run_post_bench_checks() {
     for _p in $POST_PIDS; do wait "$_p" || true; done
     POST_PIDS=""
     _post_bad=0
-    for _name in rt_flags reap_scope reap_chan reap_slab reap_short misc simd; do
+    for _name in rt_flags reap_scope reap_chan reap_dtsd reap_slab reap_short misc simd; do
         [ ! -s "$POST_DIR/$_name.log" ] || cat "$POST_DIR/$_name.log"
         _rc=$(cat "$POST_DIR/$_name.rc" 2>/dev/null || echo "missing")
         if [ "$_rc" != 0 ]; then
