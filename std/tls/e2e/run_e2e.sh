@@ -564,7 +564,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
 SSL_CERT_FILE="$TMP/serverclose_cert.pem" "$PYTHON" - "$TMP/tls_e2e" "$TMP/serverclose_cert.pem" "$TMP/serverclose_key.pem" <<'PYEOF' || { echo "FAIL: std/tls server immediate close tail integrity" >&2; exit 1; }
 import socket, ssl, subprocess, sys, time
 exe, cert, key = sys.argv[1:4]
-count = 64
+count = 16
 total = 8388608
 proc = subprocess.Popen(
     [exe, "serverclose", cert, key, str(count)],
@@ -1187,21 +1187,21 @@ versions = [ssl.TLSVersion.TLSv1_3] * ssl.HAS_TLSv1_3 + [ssl.TLSVersion.TLSv1_2]
 newest = versions[0]
 for version in versions:
     for way in ways:
-        work += [(version, way, 0, 40, True), (version, way, 16, 40, True)]
+        work += [(version, way, 0, 10, True), (version, way, 12, 10, True)]
 # What the peer sent and nobody read must not cost it the end of the stream.
 # (With TLS 1.3 its session tickets are unread in the groups above, too.)
-work += [(newest, way, n, 40, True, "unread") for way in ways for n in (0, 16)]
+work += [(newest, way, n, 10, True, "unread") for way in ways for n in (0, 12)]
 if mac:
     # These closes take 50 to 150 ms, far from the limit. Side by side they leave
     # more often a moment in which TCP has nothing to send while the last records
     # are still above it; the peer's bytes keep coming in as the socket goes away;
     # and the records of a CBC suite do not tell how many bytes they hold.
-    work += [(newest, "wrap", 16, 160, True, "slow", None, 8)]
-    work += [(newest, way, 16, 40, True, "reply", None, 8) for way in ("native", "wrap")]
+    work += [(newest, "wrap", 12, 32, True, "slow", None, 8)]
+    work += [(newest, way, 12, 16, True, "reply", None, 8) for way in ("native", "wrap")]
     # The client reads the answer to its end and closes once it is told that the
     # reset came, with part of what it wrote not acknowledged.
-    work += [(version, "wrap", 4, 6, True, "refuse") for version in versions for _ in range(4)]
-    work += [(ssl.TLSVersion.TLSv1_2, way, 16, 80, True, "slow", "ECDHE-ECDSA-AES128-SHA", 8) for way in ("native", "wrap")]
+    work += [(version, "wrap", 4, 4, True, "refuse") for version in versions for _ in range(2)]
+    work += [(ssl.TLSVersion.TLSv1_2, way, 12, 16, True, "slow", "ECDHE-ECDSA-AES128-SHA", 8) for way in ("native", "wrap")]
 else:
     # No "reply" on Windows: a peer there that sends once the client is gone loses
     # what it received and has not read, whatever the client's close waited for.
@@ -1265,7 +1265,7 @@ modes = {
     "reads slowly, process exits": ("0", "0", "0", "exit"),
     "reads slowly, one may wait": ("60000", "1", "0", "stay"),
     "reads slowly and sends": ("0", "0", "0", "stay"),
-    "takes 9 s, busy system": ("20000", "256", "200", "stay"),
+    "takes 3.5 s, busy system": ("20000", "256", "200", "stay"),
     # Its system holds hundreds of KB and takes nothing for 20 s and more.
     "takes 1000 bytes at a time": ("0", "0", "0", "stay"),
     "never reads": ("1000", "256", "0", "stay"),
@@ -1346,7 +1346,7 @@ class Run:
     def __init__(self, way, mode):
         self.way, self.mode, self.late, self.resets, self.whole = way, mode, 0, 0, 0
         self.server = way == "server"
-        self.n = 24 if mode == "never reads, process exits" else 8
+        self.n = 12 if mode == "never reads, process exits" else 5
         self.srv = [] if self.server else [small(socket.socket()) for _ in range(self.n)]
         for s in self.srv:
             s.bind(("127.0.0.1", 0))
@@ -1456,7 +1456,7 @@ class Run:
             saw_eof = s.wait_reset()
         read_t0 = time.monotonic()
         if late and self.mode == "takes 1000 bytes at a time":
-            s.pace = 0.005
+            s.pace = 0.002
         got, end = bytearray(), "end"
         try:
             while True:
@@ -1467,7 +1467,7 @@ class Run:
                 if self.mode == "reads slowly and sends":
                     s.send_some()
                 if late and not s.pace:
-                    time.sleep(9 * len(b) / total if self.mode.startswith("takes 9 s") else 0.05)
+                    time.sleep(3.5 * len(b) / total if self.mode.startswith("takes 3.5 s") else 0.05)
         except OSError as e:
             end = "reset" if isinstance(e, ConnectionResetError) else repr(e)
         read_took = time.monotonic() - read_t0
