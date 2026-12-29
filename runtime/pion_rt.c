@@ -182,6 +182,7 @@ extern char **environ;
 #define pion_alloc_raw pion_alloc_uninit
 
 PION_RT_SHARED_FN _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void);
+PION_RT_SHARED_FN PION_NOINLINE PION_COLD PION_MINSIZE void *pion_rt_chk(void *p);
 PION_RT_SHARED_FN PION_NOINLINE PION_HOT void pion_slab_raw_free(void *ptr, size_t bytes, int is_frozen);
 PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
     void *old_ptr, size_t old_bytes, size_t copy_bytes, size_t new_bytes, int is_frozen);
@@ -550,10 +551,14 @@ PION_RT_SHARED_FN PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE void pion_r
 }
 #endif
 
+PION_RT_SHARED_FN PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE void *pion_rt_chk(void *p) {
+    if (__builtin_expect(!p, 0)) pion_oom();
+    return p;
+}
+
 static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE void *pion_heap_alloc(size_t bytes, int zero) {
     pion_heap_charge(bytes);
-    void *p = zero ? PION_RT_CALLOC(1, bytes) : PION_RT_MALLOC(bytes);
-    if (__builtin_expect(!p, 0)) pion_oom();
+    void *p = pion_rt_chk(zero ? PION_RT_CALLOC(1, bytes) : PION_RT_MALLOC(bytes));
     return p;
 }
 
@@ -655,8 +660,7 @@ static PION_COLD PION_MINSIZE void pion_tl_key_init(void) {
  * because macOS may free the _Thread_local block before key destructors run;
  * Windows finds it through `tls_state` in its TLS callback. */
 static inline void pion_tls_attach(PionThreadTLS *tls) {
-    PionThreadExit *ed = (PionThreadExit *)PION_RT_CALLOC(1, sizeof(PionThreadExit));
-    if (!ed) pion_oom();
+    PionThreadExit *ed = (PionThreadExit *)pion_rt_chk(PION_RT_CALLOC(1, sizeof(PionThreadExit)));
     ed->tid = tls->tid;
 #if PION_USE_SLAB
     ed->slab = tls->slab;
@@ -1183,9 +1187,6 @@ static PionMapping g_lvm[PION_LVM_SLOTS];
  * out, - the same prefix when it is freed (cached or unmapped), so it never
  * drifts. Cached slots are summed from g_lvm by pion_rt_allocator_stats. */
 static _Atomic(int64_t) g_lvm_live;
-#if defined(__linux__) && !defined(__x86_64__)
-static _Atomic(size_t) g_lvm_pg;
-#endif
 
 /* A whole cache line before the payload, not 16 bytes: Zen 3 copies out of the
  * page cache or a socket (`rep movsb`) two to three times slower to 16 bytes past
@@ -1212,12 +1213,8 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
      * are always 4 KiB, so only other Linux targets ask the OS. */
     size_t pg = 16384u;
 #if defined(__linux__) && !defined(__x86_64__)
-    pg = atomic_load_explicit(&g_lvm_pg, memory_order_relaxed);
-    if (__builtin_expect(pg == 0, 0)) {
-        long os_pg = sysconf(_SC_PAGESIZE);
-        pg = (os_pg > 16384 && ((size_t)os_pg & ((size_t)os_pg - 1u)) == 0) ? (size_t)os_pg : 16384u;
-        atomic_store_explicit(&g_lvm_pg, pg, memory_order_relaxed);
-    }
+    long os_pg = sysconf(_SC_PAGESIZE);
+    if (os_pg > 16384 && ((size_t)os_pg & ((size_t)os_pg - 1u)) == 0) pg = (size_t)os_pg;
 #endif
     /* Two 3840x2160 RGBA buffers fit the same cache as four smaller ones.
      * Count the whole mapping, including the size prefix and rounding. */
@@ -1338,8 +1335,9 @@ PION_COLD PION_MINSIZE void pion_rt_enable_thp(void) {
     char oc = 0;
     int fd = open(overcommit, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    if (read(fd, &oc, 1) != 1) oc = 0;
+    ssize_t nr = read(fd, &oc, 1);
     (void)close(fd);
+    if (nr != 1) return;
     if (oc != '0' && oc != '1') return; /* strict or unknown: never assume room */
     for (size_t n = (size_t)1u << 30; n >= 4u * huge; n >>= 1) {
         char *base = mmap(NULL, n + huge, PROT_READ | PROT_WRITE,
@@ -1349,9 +1347,8 @@ PION_COLD PION_MINSIZE void pion_rt_enable_thp(void) {
         char *p = base + prefix;
         size_t tail = huge - prefix;
         if (prefix && munmap(base, prefix) != 0) {
-            p = base;
-            n += huge;
-            goto fail_unmap;
+            (void)munmap(base, n + huge);
+            return;
         }
         if (munmap(p + n, tail) != 0) {
             n += tail;
@@ -2092,8 +2089,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
         g_orphans.dead = s->dead;
         if (s == &g_orphans) {
             slab_pages_unlock();
-            s = (PionSlabTLS *)PION_RT_CALLOC(1, sizeof(PionSlabTLS));
-            if (__builtin_expect(!s, 0)) pion_oom();
+            s = (PionSlabTLS *)pion_rt_chk(PION_RT_CALLOC(1, sizeof(PionSlabTLS)));
             slab_pages_lock();
             s->tls_next = g_orphans.tls_next;
             __atomic_store_n(&g_orphans.tls_next, s, __ATOMIC_RELEASE);
@@ -2132,8 +2128,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
         s->chunk_cur = NULL;
         s->chunk_end = NULL;
     } else {
-        s = (PionSlabTLS *)PION_RT_CALLOC(1, sizeof(PionSlabTLS));
-        if (__builtin_expect(!s, 0)) pion_oom();
+        s = (PionSlabTLS *)pion_rt_chk(PION_RT_CALLOC(1, sizeof(PionSlabTLS)));
         slab_pages_lock();
         PionSlabTLS **headp = &g_slab_vm.tls_head;
         PionSlabTLS *head = *headp;
@@ -2315,6 +2310,11 @@ static PION_COLD PION_MINSIZE PION_SEC_TRIM uint32_t pion_slab_scrub_list(PionSl
  * pages (capacity == 0) are unlinked from g_slab_vm.pages immediately, scrubbed
  * from the lists of their owners in Phase B, and unmapped outside the lock
  * in Phase D along with drained g_lvm[] entries. */
+static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_add_live(size_t *live, PionSlabPage *p) {
+    uint32_t issued = atomic_load_explicit(&p->issued, memory_order_relaxed);
+    uint32_t nfree = pion_page_free(p);
+    if (issued > nfree) live[pion_page_cls(p)] += issued - nfree;
+}
 static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run(PionSlabTLS *s, int wait) {
 #ifdef _WIN32
     if (!wait) {
@@ -2356,7 +2356,6 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
         PionSlabPage *adv_batch[16];
 #endif
         while ((cur = *link) != NULL && scanned-- && adv_n < 16u) {
-            uint32_t cls = pion_page_cls(cur);
             uint32_t issued = atomic_load_explicit(&cur->issued, memory_order_relaxed);
             uint32_t nfree = pion_page_free(cur);
             if (pion_page_owner(cur)->dead && nfree == issued) cur->capacity = (uint16_t)issued;
@@ -2373,7 +2372,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
                 continue;
             }
             if (!first_kept) first_kept = cur;
-            if (issued > nfree) live[cls] += issued - nfree;
+            pion_slab_add_live(live, cur);
             if (pion_page_flags(cur) & PION_SLAB_DIRTY) {
                 pion_page_clr_flag(cur, PION_SLAB_DIRTY);
                 if (cur->head && pion_slab_advise_page(cur)) adv_batch[adv_n++] = cur;
@@ -2411,9 +2410,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
     /* Phase C: count pages mapped during Phase A, publish live counts, drain
      * cached large blocks, notify threads. */
     for (PionSlabPage *p = g_slab_vm.pages; p != first_kept; p = p->next) {
-        uint32_t issued = atomic_load_explicit(&p->issued, memory_order_relaxed);
-        uint32_t nfree = pion_page_free(p);
-        if (issued > nfree) live[pion_page_cls(p)] += issued - nfree;
+        pion_slab_add_live(live, p);
     }
     memcpy(g_slab_trim_live, live, sizeof(live));
 #ifdef PION_LARGE_VM
@@ -2874,8 +2871,7 @@ PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
 #endif
         size_t old_actual = old_ptr ? old_bytes : 0;
         if (new_bytes > old_actual) pion_heap_charge(new_bytes - old_actual);
-        void *nd = PION_RT_REALLOC(old_ptr, new_bytes);
-        if (!nd) pion_oom();
+        void *nd = pion_rt_chk(PION_RT_REALLOC(old_ptr, new_bytes));
         if (new_bytes < old_actual) pion_heap_uncharge(old_actual - new_bytes);
 #ifdef PION_PROF
         pion_prof_on_backing_realloc(had_old, old_bytes, nd, new_bytes);
@@ -2905,8 +2901,7 @@ PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
 #endif
     size_t old_actual = old_ptr ? old_bytes : 0;
     if (new_bytes > old_actual) pion_heap_charge(new_bytes - old_actual);
-    void *nd = PION_RT_REALLOC(old_ptr, new_bytes);
-    if (!nd) pion_oom();
+    void *nd = pion_rt_chk(PION_RT_REALLOC(old_ptr, new_bytes));
     if (new_bytes < old_actual) pion_heap_uncharge(old_actual - new_bytes);
 #ifdef PION_PROF
     pion_prof_on_backing_realloc(had_old, old_bytes, nd, new_bytes);
@@ -3144,8 +3139,7 @@ static PION_NOINLINE void pion_destroy(PionHeader *hdr, void *obj);
 static PION_COLD PION_NOINLINE PION_MINSIZE PION_SEC_BASE void pion_wl_push(PionWorklist *wl, void *item) {
     if (wl->len == wl->cap) {
         uint32_t ncap = wl->cap ? wl->cap * 2u : 256u;
-        void **nq = (void **)PION_RT_REALLOC(wl->q, (size_t)ncap * sizeof(void *));
-        if (!nq) pion_oom();
+        void **nq = (void **)pion_rt_chk(PION_RT_REALLOC(wl->q, (size_t)ncap * sizeof(void *)));
         wl->q = nq;
         wl->cap = ncap;
     }
@@ -4361,8 +4355,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_tl_slow(uint32_t *id_c
         }
         uint32_t ncap = (id + 7u) & ~7u;
         pion_heap_charge((size_t)(ncap - cap) * sizeof(PionTlSlot));
-        s = (PionTlSlot *)PION_RT_REALLOC(s, (size_t)ncap * sizeof(PionTlSlot));
-        if (!s) pion_oom();
+        s = (PionTlSlot *)pion_rt_chk(PION_RT_REALLOC(s, (size_t)ncap * sizeof(PionTlSlot)));
         memset(s + cap, 0, (size_t)(ncap - cap) * sizeof(PionTlSlot));
         tls->tl = s;
         tls->tl_cap = ncap;
@@ -5277,7 +5270,7 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
     if (!saw_digit) return 0.0;
 
     int64_t exp_val = 0;
-    if (i < len && (p[i] == 'e' || p[i] == 'E')) {
+    if (i < len && (p[i] | 32) == 'e') {
         i++;
         int exp_neg = 0;
         if (i < len && (p[i] == '+' || p[i] == '-')) {
@@ -5324,10 +5317,7 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
                 uint64_t rem = hi.hi & ((1ULL << shift) - 1ULL);
                 if (!((mant & 1ULL) == 1ULL && rem == 0ULL)) {
                     mant = (mant + 1ULL) >> 1;
-                    if (mant == (1ULL << 53)) {
-                        mant >>= 1;
-                        power2++;
-                    }
+                    if (mant == (1ULL << 53)) power2++;
                     if (power2 < 2047) {
                         bits = ((uint64_t)neg << 63) | ((uint64_t)power2 << 52) | (mant & ((1ULL << 52) - 1ULL));
                         goto ok_bits;
@@ -7370,8 +7360,7 @@ static PION_NOINLINE PION_MINSIZE PionChanBed *pion_chan_bed_pool(PionChanBed *p
     }
     pion_mu_unlock(&g_chan_beds_mu);
     if (put || b) return b;
-    b = (PionChanBed *)PION_RT_MALLOC(sizeof(*b));
-    if (__builtin_expect(!b, 0)) pion_oom();
+    b = (PionChanBed *)pion_rt_chk(PION_RT_MALLOC(sizeof(*b)));
     pion_mu_init(&b->mu);
     pion_cv_init(&b->cv);
     return b;
@@ -7493,8 +7482,7 @@ static PION_NOINLINE PION_MINSIZE_BULK void pion_chan_grow(PionChannel *c) {
     if (nroom > cap) nroom = cap;
     int64_t old_charged = c->at == c->cells ? 0 : c->room;
     pion_heap_charge((size_t)(nroom - old_charged) * sizeof(int64_t));
-    int64_t *nb = (int64_t *)PION_RT_MALLOC((size_t)nroom * sizeof(int64_t));
-    if (!nb) pion_oom();
+    int64_t *nb = (int64_t *)pion_rt_chk(PION_RT_MALLOC((size_t)nroom * sizeof(int64_t)));
     size_t first = (size_t)(c->room - c->head);
     memcpy(nb, c->at + c->head, first * sizeof(int64_t));
     memcpy(nb + first, c->at, (size_t)c->head * sizeof(int64_t));
@@ -7566,17 +7554,30 @@ static PION_NOINLINE PION_MINSIZE_WHOLE PionChanBell pion_chan_let_in(
 }
 
 #if defined(PION_MODEL_CHECK) && !defined(MC_SPIN)
-#define pion_chan_may_spin()    0
-#define pion_chan_look_on(c, w) ((void)0)
+typedef int PionChanSpin;
+static inline PionChanSpin *pion_chan_spin_ptr(void) { return NULL; }
+#define pion_chan_may_spin(s)      ((void)(s), 0)
+#define pion_chan_look_on(c, w, s) ((void)(s))
 #else
 #ifdef PION_MODEL_CHECK
-#define pion_chan_may_spin() 1
+typedef int PionChanSpin;
+static inline PionChanSpin *pion_chan_spin_ptr(void) { return NULL; }
+#define pion_chan_may_spin(s) ((void)(s), 1)
 #else
 typedef struct {
     int beside;
     uint16_t pass, vain;
 } PionChanSpin;
 static _Thread_local PionChanSpin t_chan_spin;
+
+static PION_ALWAYS_INLINE PionChanSpin *pion_chan_spin_ptr(void) {
+    PionChanSpin *s = &t_chan_spin;
+#if defined(__GNUC__) || defined(__clang__)
+    /* Keep &t_chan_spin in a register across calls so PIC/TLSDESC does not reload it. */
+    __asm__("" : "+r"(s));
+#endif
+    return s;
+}
 
 static PION_MINSIZE int pion_chan_side_by_side(void) {
 #if defined(PION_CHAN_FUTEX) && defined(SYS_sched_getaffinity)
@@ -7600,8 +7601,7 @@ static PION_MINSIZE int pion_chan_side_by_side(void) {
 #endif
 }
 
-static PION_ALWAYS_INLINE int pion_chan_may_spin(void) {
-    PionChanSpin *s = &t_chan_spin;
+static PION_ALWAYS_INLINE int pion_chan_may_spin(PionChanSpin *s) {
     if (s->pass) {
         s->pass--;
         return 0;
@@ -7612,12 +7612,12 @@ static PION_ALWAYS_INLINE int pion_chan_may_spin(void) {
 }
 #endif
 
-static PION_ALWAYS_INLINE void pion_chan_look_on(PionChannel *c, PionChanWaiter *w) {
+static PION_ALWAYS_INLINE void pion_chan_look_on(PionChannel *c, PionChanWaiter *w, PionChanSpin *s) {
 #ifdef PION_MODEL_CHECK
+    (void)s;
     /* One observation before the real locked transition to sleep. */
     if (atomic_load_explicit(&w->got, memory_order_acquire) != PION_CHAN_WAITING) return;
 #else
-    PionChanSpin *s = &t_chan_spin;
     int64_t end = pion_clock_monotonic_us() + PION_CHAN_SPIN_US;
     for (;;) {
         for (int i = 0; i < 32; i++) {
@@ -7669,16 +7669,19 @@ static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_wait_locked(
     }
     /* Once multi-slot receivers have overlapped, let active workers run. */
     int spin = 0;
-    if (side == PION_CHAN_SEND || !c->crowd) spin = pion_chan_may_spin();
-    else PION_CHAN_GAP(CHAN_CROWDED);
+    PionChanSpin *sp = NULL;
+    if (side == PION_CHAN_SEND || !c->crowd) {
+        sp = pion_chan_spin_ptr();
+        spin = pion_chan_may_spin(sp);
+    } else PION_CHAN_GAP(CHAN_CROWDED);
     w.up = (uint8_t)spin;
 #ifndef PION_CHAN_FUTEX
     w.bed = spin ? NULL : pion_chan_bed_pool(NULL);
 #endif
     PION_CHAN_GAP(CHAN_QUEUED);
-    pion_chan_mu_unlock(&c->mu);
+    pion_chan_unlock_slow(c);
 
-    if (spin) pion_chan_look_on(c, &w);
+    if (spin) pion_chan_look_on(c, &w, sp);
     int32_t got = atomic_load_explicit(&w.got, memory_order_acquire);
     if (got == PION_CHAN_WAITING) {
         pion_slab_idle();
@@ -8155,8 +8158,7 @@ static PION_NOINLINE PION_MINSIZE PION_SEC_BASE void pion_write_stream(void *s_p
     FILE *f = (flags & 2) ? stderr : stdout;
     PionString *s = (PionString *)s_ptr;
     size_t n = s ? (size_t)s->len : 0;
-    char *line = (char *)PION_RT_MALLOC(n + 1);
-    if (!line) pion_oom();
+    char *line = (char *)pion_rt_chk(PION_RT_MALLOC(n + 1));
     if (n) memcpy(line, s->data, n);
     line[n] = '\n';
     fwrite(line, 1, n + (size_t)(flags & 1), f);
@@ -8259,8 +8261,7 @@ PION_MINSIZE void *pion_world_read_line(void *w_ptr, int32_t *ok_out) {
     const char *line = "", *nl = NULL;
     pion_mu_lock(&g_stdin.mu);
     if (!g_stdin.buf) {
-        g_stdin.buf = (char *)PION_RT_MALLOC(PION_STDIN_CAP);
-        if (!g_stdin.buf) pion_oom();
+        g_stdin.buf = (char *)pion_rt_chk(PION_RT_MALLOC(PION_STDIN_CAP));
 #ifndef _WIN32
         atexit(pion_stdin_unread);
 #endif
@@ -8282,8 +8283,7 @@ PION_MINSIZE void *pion_world_read_line(void *w_ptr, int32_t *ok_out) {
         } else {
             if (n + take > cap) {
                 cap = 2 * (n + take);
-                acc = (char *)PION_RT_REALLOC(acc, cap);
-                if (!acc) pion_oom();
+                acc = (char *)pion_rt_chk(PION_RT_REALLOC(acc, cap));
             }
             memcpy(acc + n, p, take);
             line = acc;
@@ -9418,8 +9418,7 @@ static PION_NOINLINE PION_IO_FN void pion_win_sb_put(PionWinSb *sb, char ch, siz
     while (n--) {
         if (len + 2 > cap) {
             cap = cap ? cap * 2u : 256u;
-            char *nb = (char *)PION_RT_REALLOC(buf, cap);
-            if (!nb) pion_oom();
+            char *nb = (char *)pion_rt_chk(PION_RT_REALLOC(buf, cap));
             buf = nb;
         }
         buf[len++] = ch;
@@ -9675,17 +9674,13 @@ static PION_NOINLINE PION_IO_FN void *pion_exec_impl(void *argv_arr, int mode, i
     }
     if (prc == 0) rc = pion_darwin_spawnp(&pid, argv, mode ? pfd[1] : -1, as_bytes);
 #else
-    if (!mode) {
-        PION_SPAWN_LOCK();
-        rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
-        PION_SPAWN_UNLOCK();
-    } else {
-        posix_spawn_file_actions_t actions;
-        if (posix_spawn_file_actions_init(&actions) != 0) {
-            pion_rt_free(argv);
-            goto empty;
-        }
-        PION_SPAWN_LOCK();
+    posix_spawn_file_actions_t actions;
+    if (mode && posix_spawn_file_actions_init(&actions) != 0) {
+        pion_rt_free(argv);
+        goto empty;
+    }
+    PION_SPAWN_LOCK();
+    if (mode) {
 #ifdef __linux__
         prc = pipe2(pfd, O_CLOEXEC);
 #else
@@ -9700,26 +9695,26 @@ static PION_NOINLINE PION_IO_FN void *pion_exec_impl(void *argv_arr, int mode, i
             if (as_bytes) {
                 (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
             }
-            rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
         }
-        PION_SPAWN_UNLOCK();
-        posix_spawn_file_actions_destroy(&actions);
     }
+    if (prc == 0) rc = posix_spawnp(&pid, argv[0], mode ? &actions : NULL, NULL, argv, environ);
+    PION_SPAWN_UNLOCK();
+    if (mode) posix_spawn_file_actions_destroy(&actions);
 #endif
     pion_rt_free(argv);
     if (prc != 0) goto empty;
-    if (mode) pion_close(pfd[1]);
-    if (rc != 0) {
-        if (mode) pion_close(pfd[0]);
-        if (exit_code_out) *exit_code_out = 127;
-        goto empty;
-    }
-
     void *out = NULL;
     if (mode) {
-        int dummy_err = 0;
-        out = pion_read_fd_all(pfd[0], 4096u, as_bytes, &dummy_err);
+        pion_close(pfd[1]);
+        if (rc == 0) {
+            int dummy_err = 0;
+            out = pion_read_fd_all(pfd[0], 4096u, as_bytes, &dummy_err);
+        }
         pion_close(pfd[0]);
+    }
+    if (rc != 0) {
+        if (exit_code_out) *exit_code_out = 127;
+        goto empty;
     }
     int status = 0;
     int32_t code = -1;
@@ -9867,8 +9862,7 @@ PION_MINSIZE void *pion_sha256_hex(void *s_ptr) {
  * `pion_ptr_alloc` buffers can be freed by host C `free`. */
 PION_MINSIZE void *pion_ptr_alloc(int64_t bytes) {
     size_t sz = bytes > 0 ? (size_t)bytes : 1u;
-    void *p = calloc(1u, sz);
-    if (!p) pion_oom();
+    void *p = pion_rt_chk(calloc(1u, sz));
     return p;
 }
 
