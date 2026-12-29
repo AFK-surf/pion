@@ -689,3 +689,832 @@ test "late types: what a check notes by position goes with it when another takes
     }
   }
 }
+
+///|
+test "late types: non-top-level closure_param_refine rechecks body before lowering" {
+  let ok_src =
+    #|struct Cb[T] { cb : ((T) -> Unit) -> Unit }
+    #|struct P { id : Int }
+    #|fn run_tup[T](p : (Int, ((T) -> Unit) -> Unit)) -> Option[T] {
+    #|  let mut out : Option[T] = None
+    #|  (p.1)(fn(v) { out = Some(v) })
+    #|  out
+    #|}
+    #|fn run_s[T](s : Cb[T]) -> Option[T] {
+    #|  let mut out : Option[T] = None
+    #|  (s.cb)(fn(v) { out = Some(v) })
+    #|  out
+    #|}
+    #|fn run_opt[T](o : Option[((T) -> Unit) -> Unit]) -> Option[T] {
+    #|  let mut out : Option[T] = None
+    #|  match o {
+    #|    Some(f) => f(fn(v) { out = Some(v) })
+    #|    None => ()
+    #|  }
+    #|  out
+    #|}
+    #|fn run_arr[T](xs : Array[((T) -> Unit) -> Unit]) -> Option[T] {
+    #|  let mut out : Option[T] = None
+    #|  if xs.length() > 0 { (xs[0])(fn(v) { out = Some(v) }) }
+    #|  out
+    #|}
+    #|fn run_outer_cb[A](f : (A) -> Unit, x : A) -> Unit { f(x) }
+    #|fn repro_str(c : Bool) -> String {
+    #|  let r = run_tup((1, fn(k) {
+    #|    if c { k([]) } else { k(["hello"]) }
+    #|  }))
+    #|  match r { Some(a) => { a.push("world"); a[a.length() - 1] }; None => "" }
+    #|}
+    #|fn repro_strong(c : Bool, ws : Array[Weak[P]]) -> Int {
+    #|  let r = run_tup((1, fn(k) {
+    #|    if c { k([]) } else { let s = Strong::new(P::{ id: 1 }); ws.push(s.downgrade()); k([s]) }
+    #|  }))
+    #|  match r {
+    #|    Some(a) => { let s = Strong::new(P::{ id: 2 }); ws.push(s.downgrade()); a.push(s); a.length() }
+    #|    None => 0
+    #|  }
+    #|}
+    #|fn wrap_struct(c : Bool) -> String {
+    #|  let r = run_s(Cb::{ cb: fn(k) { if c { k([]) } else { k(["s"]) } } })
+    #|  match r { Some(a) => { a.push("ok"); a[a.length() - 1] }; None => "" }
+    #|}
+    #|fn wrap_some(c : Bool) -> String {
+    #|  let r = run_opt(Some(fn(k) { if c { k([]) } else { k(["o"]) } }))
+    #|  match r { Some(a) => { a.push("ok"); a[a.length() - 1] }; None => "" }
+    #|}
+    #|fn wrap_arr(c : Bool) -> String {
+    #|  let r = run_arr([fn(k) { if c { k([]) } else { k(["a"]) } }])
+    #|  match r { Some(a) => { a.push("ok"); a[a.length() - 1] }; None => "" }
+    #|}
+    #|fn wrap_nested_clo(c : Bool) -> String {
+    #|  let r = run_tup((1, fn(k) {
+    #|    let f = fn() { k([]) }
+    #|    if c { f() } else { k(["hi"]) }
+    #|  }))
+    #|  match r { Some(a) => { a.push("ok"); a[a.length() - 1] }; None => "" }
+    #|}
+    #|fn wrap_option(c : Bool) -> String {
+    #|  let r = run_tup((1, fn(k) {
+    #|    if c { k(None) } else { k(Some("hi")) }
+    #|  }))
+    #|  match r { Some(Some(s)) => s; Some(None) => "none"; None => "err" }
+    #|}
+    #|fn wrap_map(c : Bool) -> String {
+    #|  let r = run_tup((1, fn(k) {
+    #|    if c { k(Map([])) } else { k(Map([("a", "b")])) }
+    #|  }))
+    #|  match r { Some(m) => { m.set("k", "v"); m.get("k").unwrap_or("miss") }; None => "err" }
+    #|}
+    #|fn wrap_chain_2(c : Bool, c2 : Bool) -> String {
+    #|  let r = run_tup((1, fn(k) {
+    #|    if c { k([]) } else if c2 { k([None]) } else { k([Some("hi")]) }
+    #|  }))
+    #|  match r { Some(a) => { a.push(Some("z")); a[a.length() - 1].unwrap_or("n") }; None => "err" }
+    #|}
+    #|fn wrap_chain_2_clo(c : Bool, c2 : Bool) -> String {
+    #|  let r = run_tup((1, fn(k) {
+    #|    let f = fn() { k([]) }
+    #|    let g = fn() { k([None]) }
+    #|    if c { f() } else if c2 { g() } else { k([Some("hi")]) }
+    #|  }))
+    #|  match r { Some(a) => { a.push(Some("w")); a[a.length() - 1].unwrap_or("n") }; None => "err" }
+    #|}
+    #|fn wrap_chain_3(c : Bool, c2 : Bool, c3 : Bool) -> String {
+    #|  let r = run_tup((1, fn(k) {
+    #|    if c { k([]) } else if c2 { k([None]) } else if c3 { k([Some(Err("e"))]) } else { k([Some(Ok("ok"))]) }
+    #|  }))
+    #|  match r {
+    #|    Some(a) => {
+    #|      a.push(Some(Ok("z")))
+    #|      match a[a.length() - 1] { Some(Ok(s)) => s; _ => "err" }
+    #|    }
+    #|    None => "err"
+    #|  }
+    #|}
+    #|fn wrap_outer_generic(c : Bool) -> String {
+    #|  let mut res = ""
+    #|  run_outer_cb(fn(flag) {
+    #|    let r = run_tup((1, fn(k) { if flag { k([]) } else { k(["g"]) } }))
+    #|    match r { Some(a) => { a.push("ok"); res = a[a.length() - 1] }; None => () }
+    #|  }, c)
+    #|  res
+    #|}
+    #|fn wrap_mutex(c : Bool) -> String {
+    #|  let m : Mutex[Int] = Mutex::new(1)
+    #|  m.with_lock(fn(v) {
+    #|    let r = run_tup((v, fn(k) { if c { k([]) } else { k(["m"]) } }))
+    #|    match r { Some(a) => { a.push("ok"); a[a.length() - 1] }; None => "" }
+    #|  })
+    #|}
+    #|fn main(w : World) -> Unit {
+    #|  let ws : Array[Weak[P]] = []
+    #|  ignore(repro_str(true))
+    #|  ignore(repro_strong(true, ws))
+    #|  ignore(wrap_struct(true))
+    #|  ignore(wrap_some(true))
+    #|  ignore(wrap_arr(true))
+    #|  ignore(wrap_nested_clo(true))
+    #|  ignore(wrap_option(true))
+    #|  ignore(wrap_map(true))
+    #|  ignore(wrap_chain_2(true, false))
+    #|  ignore(wrap_chain_2_clo(true, false))
+    #|  ignore(wrap_chain_3(true, false, false))
+    #|  ignore(wrap_outer_generic(true))
+    #|  ignore(wrap_mutex(true))
+    #|  io_println(w, "ok")
+    #|}
+    #|
+  let cr = check_source_files_full("testpkg", ["test.pion"], [ok_src])
+  let ok_qt_cr = check_package_with_imports_mapped_plan_qt(
+    cr.pkg,
+    [],
+    [],
+    [],
+    [],
+    false,
+    true,
+    None,
+    true,
+    0,
+    Map([]),
+    false,
+  )
+  assert_true(ok_qt_cr.diagnostics.length() == 0, check_result_to_json(ok_qt_cr.diagnostics))
+  assert_true(ok_qt_cr.tc.closure_param_refine.length() == 0, "ok_qt: closure_param_refine leaked")
+  assert_eq(ok_qt_cr.tc.qt_log_depth, 0)
+  assert_eq(ok_qt_cr.tc.qt_write_log.length(), 0)
+  for dk in ok_qt_cr.tc.qt_pending_refs.keys() {
+    match ok_qt_cr.tc.qt_pending_refs.get(dk) {
+      Some(refs) => {
+        let mut i = 0
+        while i < refs.length() {
+          let mut j = i + 1
+          while j < refs.length() {
+            assert_true(refs[i] != refs[j], "ok_qt: duplicate qt_pending_refs for " + dk + ": " + refs[i])
+            j = j + 1
+          }
+          i = i + 1
+        }
+      }
+      None => ()
+    }
+  }
+  let js = check_result_to_json(cr.diagnostics)
+  assert_true(cr.diagnostics.length() == 0, js)
+  assert_true(cr.tc.closure_param_refine.length() == 0, "closure_param_refine leaked")
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  assert_true(!ssa.contains("$pion_arr_new(l 0, w 4)"), "unexpected 4-byte empty array allocation in SSA:\n" + ssa)
+  assert_true(ssa.contains("$pion_arr_new(l 0, w 1)"), "expected RC empty array allocation in SSA:\n" + ssa)
+
+  let neg_pre =
+    #|fn run_tup[T](p : (Int, ((T) -> Unit) -> Unit)) -> Option[T] {
+    #|  let mut out : Option[T] = None
+    #|  (p.1)(fn(v) { out = Some(v) })
+    #|  out
+    #|}
+    #|
+  let neg_cases : Array[(String, String, String)] = [
+    (
+      "missing_direct",
+      "E_MISSING_TYPE",
+      neg_pre + "fn main() -> Unit { let r = run_tup((1, fn(k) { k([]) })); ignore(r) }\n",
+    ),
+    (
+      "missing_nested",
+      "E_MISSING_TYPE",
+      neg_pre + "fn main() -> Unit { let r = run_tup((1, fn(k) { let f = fn() { k([]) }; f() })); ignore(r) }\n",
+    ),
+    (
+      "mismatch_direct",
+      "E_TYPE_MISMATCH",
+      neg_pre + "fn b(c : Bool) -> Unit { let r = run_tup((1, fn(k) { if c { k([1]) } else { k([\"a\"]) } })); ignore(r) }\n",
+    ),
+    (
+      "mismatch_nested",
+      "E_TYPE_MISMATCH",
+      neg_pre + "fn b(c : Bool) -> Unit { let r = run_tup((1, fn(k) { let f = fn() { k([1]) }; if c { f() } else { k([\"a\"]) } })); ignore(r) }\n",
+    ),
+    (
+      "mutex_region_after",
+      "E_NOT_SEND",
+      neg_pre +
+      "fn main() -> Unit {\n" +
+      "  let m : Mutex[Array[Array[Int]]] = Mutex::new([[1]])\n" +
+      "  let out : Array[Array[Int]] = []\n" +
+      "  let mut c = true\n" +
+      "  m.with_lock(fn(xs) {\n" +
+      "    let _ = run_tup((1, fn(k) { if c { k([]) } else { k([\"hi\"]) } }))\n" +
+      "    out.push(xs[0])\n" +
+      "  })\n" +
+      "}\n",
+    ),
+    (
+      "mutex_region_inside",
+      "E_NOT_SEND",
+      neg_pre +
+      "fn main() -> Unit {\n" +
+      "  let m : Mutex[Array[Array[Int]]] = Mutex::new([[1]])\n" +
+      "  let out : Array[Array[Int]] = []\n" +
+      "  m.with_lock(fn(xs) {\n" +
+      "    let _ = run_tup((1, fn(k) {\n" +
+      "      out.push(xs[0])\n" +
+      "      if xs.length() == 0 { k([]) } else { k([\"hi\"]) }\n" +
+      "    }))\n" +
+      "  })\n" +
+      "}\n",
+    ),
+    (
+      "ptr_tup_unsafe",
+      "E_UNSAFE_REQUIRED",
+      "fn f(x : (Int, (Ptr) -> Unit)) -> Unit { ignore(x) }\n" +
+      "fn main() -> Unit { f((1, fn(p) { ignore(p) })) }\n",
+    ),
+    (
+      "no_io_world",
+      "E_NO_IO_VIOLATION",
+      neg_pre +
+      "#no_io\n" +
+      "fn bad(c : Bool, w : World) -> Unit {\n" +
+      "  let _ = run_tup((1, fn(k) { if c { k([]) } else { k([w]) } }))\n" +
+      "}\n",
+    ),
+  ]
+  for row in neg_cases {
+    let (label, want_code, nsrc) = row
+    let ncr = check_source_files_full("testpkg", ["test.pion"], [nsrc])
+    let njs = check_result_to_json(ncr.diagnostics)
+    assert_true(ncr.tc.closure_param_refine.length() == 0, label + ": closure_param_refine leaked")
+    assert_true(ncr.diagnostics.length() > 0 && str_contains(njs, "\"" + want_code + "\""), label + ": expected " + want_code + ", got " + njs)
+  }
+}
+
+///|
+fn lt_push_dummy_diag(tc : TypeChecker, sp : Span, msg : String) -> Int {
+  tc.diagnostics.push(Diagnostic::{
+    file: sp.file,
+    line: sp.line,
+    col: sp.col,
+    code: "E_TEST",
+    message: msg,
+    expected: "",
+    found: "",
+    fixit: "",
+    edits: [],
+    mend: "",
+    sources: [],
+  })
+  tc.diagnostics.length() - 1
+}
+
+///|
+test "late types: tc_retry_mark and tc_retry_undo restore obligations and aux state" {
+  let cr = check_source_files_full("w1", ["w1.pion"], ["fn keep(n : Int) -> Int { n }\n"])
+  let tc = cr.tc
+  let env = env_new(TUnit, [])
+  let sp_keep = Span::{ file: "w1.pion", line: 1, col: 1 }
+  let sp_tmp = Span::{ file: "w1.pion", line: 2, col: 1 }
+  let k_keep = span_key(sp_keep)
+  let k_tmp = span_key(sp_tmp)
+  let lock_obj = EInt("1", sp_keep)
+  let _ = eq_tparams_add(tc, "k0", "A")
+  let _ = op_tparams_add(tc, "k0", "num:A")
+  let _ = map_key_obligations_add(tc, "k0", TParam("A"))
+  let _ = eq_trait_obligations_add(tc, "k0", TraitObligation::{ target_ty: TParam("A"), trait_name: "Mark" })
+  let _ = cross_params_add(tc, "k0", [CrossParam::{ name: "A", opaque: false }])
+  tc.own_ob_dirty = false
+  tc.cur_decl_has_mg_boundary = false
+  let d0 = lt_push_dummy_diag(tc, sp_keep, "d0")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_keep)
+  env.record_pir_tys = false
+  env.bench_loop_count = 0
+
+  let m = tc_retry_mark(tc, env)
+  assert_eq(tc.retry_ob_depth, 1)
+  let _ = eq_tparams_add(tc, "k0", "B")
+  let _ = eq_tparams_add(tc, "k1", "C")
+  let _ = op_tparams_add(tc, "k0", "ord:A")
+  let _ = op_tparams_add(tc, "k1", "add:C")
+  let _ = map_key_obligations_add(tc, "k0", TParam("B"))
+  let _ = map_key_obligations_add(tc, "k1", TParam("C"))
+  let _ = eq_trait_obligations_add(tc, "k0", TraitObligation::{ target_ty: TParam("B"), trait_name: "Mark" })
+  let _ = eq_trait_obligations_add(tc, "k1", TraitObligation::{ target_ty: TParam("C"), trait_name: "Mark" })
+  let _ = cross_params_add(tc, "k0", [
+    CrossParam::{ name: "A", opaque: true },
+    CrossParam::{ name: "B", opaque: false },
+  ])
+  let _ = cross_params_add(tc, "k1", [CrossParam::{ name: "C", opaque: true }])
+  tc.own_ob_dirty = true
+  tc.cur_decl_has_mg_boundary = true
+  let _ = lt_push_dummy_diag(tc, sp_keep, "d1")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_keep)
+  let _ = lt_push_dummy_diag(tc, sp_tmp, "d2")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_tmp)
+  env.record_pir_tys = true
+  env.bench_loop_count = 1
+  tc_retry_undo(tc, env, m)
+
+  assert_eq(tc.retry_ob_depth, 0)
+  assert_eq(tc.retry_ob_log.length(), 0)
+  assert_eq(tc.eq_keys.length(), 1)
+  assert_true(!tc.eq_tparams.contains("k1"), "eq k1 leaked")
+  assert_eq(tc.eq_tparams.get("k0").unwrap_or([]).length(), 1)
+  assert_eq(tc.eq_tparams.get("k0").unwrap_or([])[0], "A")
+  assert_eq(tc.op_keys.length(), 1)
+  assert_true(!tc.op_tparams.contains("k1"), "op k1 leaked")
+  assert_eq(tc.op_tparams.get("k0").unwrap_or([]).length(), 1)
+  assert_eq(tc.op_tparams.get("k0").unwrap_or([])[0], "num:A")
+  assert_eq(tc.map_key_ob_keys.length(), 1)
+  assert_true(!tc.map_key_obligations.contains("k1"), "mkob k1 leaked")
+  assert_eq(tc.map_key_obligations.get("k0").unwrap_or([]).length(), 1)
+  assert_eq(tc.eq_trait_ob_keys.length(), 1)
+  assert_true(!tc.eq_trait_obligations.contains("k1"), "etob k1 leaked")
+  assert_eq(tc.eq_trait_obligations.get("k0").unwrap_or([]).length(), 1)
+  assert_eq(tc.cross_param_keys.length(), 1)
+  assert_true(!tc.cross_params.contains("k1"), "cross k1 leaked")
+  let c0 = tc.cross_params.get("k0").unwrap_or([])
+  assert_eq(c0.length(), 1)
+  assert_eq(c0[0].name, "A")
+  assert_true(!c0[0].opaque, "CrossParam.opaque mutation leaked")
+  assert_true(!tc.own_ob_dirty, "own_ob_dirty leaked")
+  assert_true(!tc.cur_decl_has_mg_boundary, "cur_decl_has_mg_boundary leaked")
+  match tc.lock_sites {
+    Some(s) => {
+      assert_eq(s.get(k_keep).unwrap_or(-1), d0)
+      assert_true(!s.contains(k_tmp), "lock_sites tmp leaked")
+    }
+    None => panic("lock_sites became None")
+  }
+  assert_true(!env.record_pir_tys, "record_pir_tys leaked")
+  assert_eq(env.bench_loop_count, 0)
+
+  tc.lock_sites = None
+  let m2 = tc_retry_mark(tc, env)
+  assert_eq(tc.retry_ob_depth, 1)
+  let _ = lt_push_dummy_diag(tc, sp_tmp, "d_none")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_tmp)
+  assert_true(tc.lock_sites is Some(_), "expected lock_sites Some during m2")
+  tc_retry_undo(tc, env, m2)
+  assert_eq(tc.retry_ob_depth, 0)
+  assert_eq(tc.retry_ob_log.length(), 0)
+  assert_true(tc.lock_sites is None, "lock_sites None not restored")
+}
+
+///|
+test "late types: nested tc_retry_mark and tc_retry_undo restore intermediate and initial states" {
+  let cr = check_source_files_full("w2", ["w2.pion"], ["fn keep(n : Int) -> Int { n }\n"])
+  let tc = cr.tc
+  let env = env_new(TUnit, [])
+  let sp_keep = Span::{ file: "w2.pion", line: 1, col: 1 }
+  let sp_mid = Span::{ file: "w2.pion", line: 2, col: 1 }
+  let sp_tmp = Span::{ file: "w2.pion", line: 3, col: 1 }
+  let k_keep = span_key(sp_keep)
+  let k_mid = span_key(sp_mid)
+  let k_tmp = span_key(sp_tmp)
+  let lock_obj = EInt("1", sp_keep)
+
+  let _ = eq_tparams_add(tc, "k0", "A")
+  let _ = op_tparams_add(tc, "k0", "num:A")
+  let _ = map_key_obligations_add(tc, "k0", TParam("A"))
+  let _ = eq_trait_obligations_add(tc, "k0", TraitObligation::{ target_ty: TParam("A"), trait_name: "Mark" })
+  let _ = cross_params_add(tc, "k0", [CrossParam::{ name: "A", opaque: false }])
+  let d0 = lt_push_dummy_diag(tc, sp_keep, "d0")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_keep)
+  tc.own_ob_dirty = false
+  tc.cur_decl_has_mg_boundary = false
+  env.record_pir_tys = false
+  env.bench_loop_count = 0
+
+  let m1 = tc_retry_mark(tc, env)
+  assert_eq(tc.retry_ob_depth, 1)
+  let _ = eq_tparams_add(tc, "k0", "B")
+  let _ = eq_tparams_add(tc, "k1", "C")
+  let _ = op_tparams_add(tc, "k0", "ord:A")
+  let _ = op_tparams_add(tc, "k1", "add:C")
+  let _ = map_key_obligations_add(tc, "k0", TParam("B"))
+  let _ = map_key_obligations_add(tc, "k1", TParam("C"))
+  let _ = eq_trait_obligations_add(tc, "k0", TraitObligation::{ target_ty: TParam("B"), trait_name: "Mark" })
+  let _ = eq_trait_obligations_add(tc, "k1", TraitObligation::{ target_ty: TParam("C"), trait_name: "Mark" })
+  let _ = cross_params_add(tc, "k0", [
+    CrossParam::{ name: "A", opaque: true },
+    CrossParam::{ name: "B", opaque: false },
+  ])
+  let _ = cross_params_add(tc, "k1", [CrossParam::{ name: "C", opaque: false }])
+  let d1_keep = lt_push_dummy_diag(tc, sp_keep, "d1_keep")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_keep)
+  let d1_mid = lt_push_dummy_diag(tc, sp_mid, "d1_mid")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_mid)
+  tc.own_ob_dirty = true
+  tc.cur_decl_has_mg_boundary = true
+  env.record_pir_tys = true
+  env.bench_loop_count = 1
+
+  let m2 = tc_retry_mark(tc, env)
+  assert_eq(tc.retry_ob_depth, 2)
+  let _ = eq_tparams_add(tc, "k0", "D")
+  let _ = eq_tparams_add(tc, "k1", "E")
+  let _ = eq_tparams_add(tc, "k2", "F")
+  let _ = op_tparams_add(tc, "k0", "add:A")
+  let _ = op_tparams_add(tc, "k1", "ord:C")
+  let _ = op_tparams_add(tc, "k2", "num:F")
+  let _ = map_key_obligations_add(tc, "k0", TParam("D"))
+  let _ = map_key_obligations_add(tc, "k1", TParam("E"))
+  let _ = map_key_obligations_add(tc, "k2", TParam("F"))
+  let _ = eq_trait_obligations_add(tc, "k0", TraitObligation::{ target_ty: TParam("D"), trait_name: "Mark" })
+  let _ = eq_trait_obligations_add(tc, "k1", TraitObligation::{ target_ty: TParam("E"), trait_name: "Mark" })
+  let _ = eq_trait_obligations_add(tc, "k2", TraitObligation::{ target_ty: TParam("F"), trait_name: "Mark" })
+  let _ = cross_params_add(tc, "k0", [
+    CrossParam::{ name: "B", opaque: true },
+    CrossParam::{ name: "D", opaque: false },
+  ])
+  let _ = cross_params_add(tc, "k1", [CrossParam::{ name: "C", opaque: true }])
+  let _ = cross_params_add(tc, "k2", [CrossParam::{ name: "F", opaque: true }])
+  let _ = lt_push_dummy_diag(tc, sp_keep, "d2_keep")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_keep)
+  let _ = lt_push_dummy_diag(tc, sp_mid, "d2_mid")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_mid)
+  let _ = lt_push_dummy_diag(tc, sp_tmp, "d2_tmp")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_tmp)
+  env.bench_loop_count = 2
+
+  tc_retry_undo(tc, env, m2)
+  assert_eq(tc.retry_ob_depth, 1)
+  assert_eq(tc.eq_keys.length(), 2)
+  assert_true(!tc.eq_tparams.contains("k2"), "nested eq k2 leaked")
+  assert_eq(tc.eq_tparams.get("k0").unwrap_or([]).length(), 2)
+  assert_eq(tc.eq_tparams.get("k1").unwrap_or([]).length(), 1)
+  assert_eq(tc.op_keys.length(), 2)
+  assert_true(!tc.op_tparams.contains("k2"), "nested op k2 leaked")
+  assert_eq(tc.op_tparams.get("k0").unwrap_or([]).length(), 2)
+  assert_eq(tc.op_tparams.get("k1").unwrap_or([]).length(), 1)
+  assert_eq(tc.map_key_ob_keys.length(), 2)
+  assert_true(!tc.map_key_obligations.contains("k2"), "nested mkob k2 leaked")
+  assert_eq(tc.map_key_obligations.get("k0").unwrap_or([]).length(), 2)
+  assert_eq(tc.map_key_obligations.get("k1").unwrap_or([]).length(), 1)
+  assert_eq(tc.eq_trait_ob_keys.length(), 2)
+  assert_true(!tc.eq_trait_obligations.contains("k2"), "nested etob k2 leaked")
+  assert_eq(tc.eq_trait_obligations.get("k0").unwrap_or([]).length(), 2)
+  assert_eq(tc.eq_trait_obligations.get("k1").unwrap_or([]).length(), 1)
+  assert_eq(tc.cross_param_keys.length(), 2)
+  assert_true(!tc.cross_params.contains("k2"), "nested cross k2 leaked")
+  let mid_c0 = tc.cross_params.get("k0").unwrap_or([])
+  assert_eq(mid_c0.length(), 2)
+  assert_true(mid_c0[0].opaque, "nested k0.A opaque lost")
+  assert_true(!mid_c0[1].opaque, "nested k0.B opaque leaked")
+  let mid_c1 = tc.cross_params.get("k1").unwrap_or([])
+  assert_eq(mid_c1.length(), 1)
+  assert_true(!mid_c1[0].opaque, "nested k1.C opaque leaked")
+  match tc.lock_sites {
+    Some(s) => {
+      assert_eq(s.get(k_keep).unwrap_or(-1), d1_keep)
+      assert_eq(s.get(k_mid).unwrap_or(-1), d1_mid)
+      assert_true(!s.contains(k_tmp), "nested lock_sites tmp leaked")
+    }
+    None => panic("nested lock_sites became None at m1")
+  }
+  assert_true(tc.own_ob_dirty, "nested own_ob_dirty lost")
+  assert_true(tc.cur_decl_has_mg_boundary, "nested mg_boundary lost")
+  assert_true(env.record_pir_tys, "nested record_pir_tys lost")
+  assert_eq(env.bench_loop_count, 1)
+
+  tc_retry_undo(tc, env, m1)
+  assert_eq(tc.retry_ob_depth, 0)
+  assert_eq(tc.retry_ob_log.length(), 0)
+  assert_eq(tc.eq_keys.length(), 1)
+  assert_true(!tc.eq_tparams.contains("k1"), "outer eq k1 leaked")
+  assert_eq(tc.eq_tparams.get("k0").unwrap_or([]).length(), 1)
+  assert_eq(tc.op_keys.length(), 1)
+  assert_true(!tc.op_tparams.contains("k1"), "outer op k1 leaked")
+  assert_eq(tc.op_tparams.get("k0").unwrap_or([]).length(), 1)
+  assert_eq(tc.map_key_ob_keys.length(), 1)
+  assert_true(!tc.map_key_obligations.contains("k1"), "outer mkob k1 leaked")
+  assert_eq(tc.map_key_obligations.get("k0").unwrap_or([]).length(), 1)
+  assert_eq(tc.eq_trait_ob_keys.length(), 1)
+  assert_true(!tc.eq_trait_obligations.contains("k1"), "outer etob k1 leaked")
+  assert_eq(tc.eq_trait_obligations.get("k0").unwrap_or([]).length(), 1)
+  assert_eq(tc.cross_param_keys.length(), 1)
+  assert_true(!tc.cross_params.contains("k1"), "outer cross k1 leaked")
+  let base_c0 = tc.cross_params.get("k0").unwrap_or([])
+  assert_eq(base_c0.length(), 1)
+  assert_true(!base_c0[0].opaque, "outer k0.A opaque leaked")
+  match tc.lock_sites {
+    Some(s) => {
+      assert_eq(s.get(k_keep).unwrap_or(-1), d0)
+      assert_true(!s.contains(k_mid), "outer lock_sites mid leaked")
+      assert_true(!s.contains(k_tmp), "outer lock_sites tmp leaked")
+    }
+    None => panic("outer lock_sites became None")
+  }
+  assert_true(!tc.own_ob_dirty, "outer own_ob_dirty leaked")
+  assert_true(!tc.cur_decl_has_mg_boundary, "outer mg_boundary leaked")
+  assert_true(!env.record_pir_tys, "outer record_pir_tys leaked")
+  assert_eq(env.bench_loop_count, 0)
+
+  // Nested None -> Some -> Some -> None on lock_sites
+  tc.lock_sites = None
+  let m3 = tc_retry_mark(tc, env)
+  let d3 = lt_push_dummy_diag(tc, sp_mid, "d3")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_mid)
+  let m4 = tc_retry_mark(tc, env)
+  let _ = lt_push_dummy_diag(tc, sp_mid, "d4")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_mid)
+  let _ = lt_push_dummy_diag(tc, sp_tmp, "d4_tmp")
+  mf_record_lock(tc, env, lock_obj, TInt, sp_tmp)
+  tc_retry_undo(tc, env, m4)
+  assert_eq(tc.retry_ob_depth, 1)
+  match tc.lock_sites {
+    Some(s) => {
+      assert_eq(s.get(k_mid).unwrap_or(-1), d3)
+      assert_true(!s.contains(k_tmp), "m4 lock_sites tmp leaked")
+    }
+    None => panic("m4 undo cleared lock_sites created in m3")
+  }
+  tc_retry_undo(tc, env, m3)
+  assert_eq(tc.retry_ob_depth, 0)
+  assert_eq(tc.retry_ob_log.length(), 0)
+  assert_true(tc.lock_sites is None, "m3 undo did not restore lock_sites None")
+}
+
+///|
+test "late types: generic callbacks with prior vs trailing generic fns keep obligations clean" {
+  let gens = StringBuilder()
+  let mut i = 0
+  while i < 100 {
+    let s = i.to_string()
+    gens.write_string("fn g_eq_")
+    gens.write_string(s)
+    gens.write_string("[T](a : T, b : T) -> Bool { a == b }\n")
+    i = i + 1
+  }
+  let cbs = StringBuilder()
+  cbs.write_string("fn run_cb[T](f : ((T) -> Unit) -> Unit) -> Option[T] {\n")
+  cbs.write_string("  let mut out : Option[T] = None\n")
+  cbs.write_string("  f(fn(v) { out = Some(v) })\n")
+  cbs.write_string("  out\n}\n")
+  cbs.write_string("fn run_tup[T](p : (Int, ((T) -> Unit) -> Unit)) -> Option[T] {\n")
+  cbs.write_string("  let mut out : Option[T] = None\n")
+  cbs.write_string("  (p.1)(fn(v) { out = Some(v) })\n")
+  cbs.write_string("  out\n}\n")
+  cbs.write_string("fn callers(c : Bool) -> Unit {\n")
+  let mut j = 0
+  while j < 20 {
+    cbs.write_string("  let _ = run_cb(fn(k) { k(1) })\n")
+    j = j + 1
+  }
+  cbs.write_string("  let _ = run_tup((1, fn(k) { if c { k([]) } else { k([\"hi\"]) } }))\n")
+  cbs.write_string("}\n")
+  let fwd_src = gens.to_string() + cbs.to_string()
+  let rev_src = cbs.to_string() + gens.to_string()
+  let fwd = check_source_files_full("ord_fwd", ["fwd.pion"], [fwd_src])
+  let rev = check_source_files_full("ord_rev", ["rev.pion"], [rev_src])
+  assert_eq(fwd.tc.diagnostics.length(), 0)
+  assert_eq(rev.tc.diagnostics.length(), 0)
+  assert_eq(fwd.tc.retry_ob_depth, 0)
+  assert_eq(rev.tc.retry_ob_depth, 0)
+  assert_eq(fwd.tc.retry_ob_log.length(), 0)
+  assert_eq(rev.tc.retry_ob_log.length(), 0)
+  assert_eq(fwd.tc.eq_keys.length(), rev.tc.eq_keys.length())
+  assert_eq(fwd.tc.op_keys.length(), rev.tc.op_keys.length())
+  assert_eq(fwd.tc.map_key_ob_keys.length(), rev.tc.map_key_ob_keys.length())
+  assert_eq(fwd.tc.eq_trait_ob_keys.length(), rev.tc.eq_trait_ob_keys.length())
+  assert_eq(fwd.tc.cross_param_keys.length(), rev.tc.cross_param_keys.length())
+}
+
+///|
+test "late types: non-top-level closure_param_refine discovery rollback keeps obligations clean" {
+  let base_pre =
+    #|#derive(Eq)
+    #|struct Target { id : Int }
+    #|#into fn Target::of[T](x : T) -> Target { ignore(x); Target::{ id: 1 } }
+    #|fn pick[T](a : T, into b : T) -> T { ignore(a); b }
+    #|fn pass[T](p : (Int, (Option[T]) -> Unit)) -> Unit { (p.1)(None) }
+    #|fn take(v : Option[Target]) -> Unit { ignore(v) }
+    #|
+  let trait_pre =
+    #|trait Mark { fn ok(self : Self) -> Bool }
+    #|struct Box[T] { v : T }
+    #|impl[T : Mark] Eq for Box[T] {
+    #|  fn equal(self : Box[T], other : Box[T]) -> Bool { self.v.ok() == other.v.ok() }
+    #|}
+    #|struct Marked { id : Int }
+    #|impl Mark for Marked { fn ok(self : Marked) -> Bool { self.id > 0 } }
+    #|
+  let ok_cases : Array[(String, String)] = [
+    (
+      "eq",
+      base_pre +
+      "fn test[U](x : U) -> Unit {\n" +
+      "  pass((1, fn(acc) {\n" +
+      "    if acc is Some(v) { let e = pick(v, x); ignore(e == e) }\n" +
+      "    take(acc)\n" +
+      "  }))\n" +
+      "}\n" +
+      "fn test_with_v[U, V](x : U, y : V) -> Unit {\n" +
+      "  ignore(y == y)\n" +
+      "  pass((1, fn(acc) {\n" +
+      "    if acc is Some(v) { let e = pick(v, x); ignore(e == e) }\n" +
+      "    take(acc)\n" +
+      "  }))\n" +
+      "}\n" +
+      "fn main() -> Unit { test(fn() { 1 }); test_with_v(fn() { 1 }, 42) }\n",
+    ),
+    (
+      "map_key",
+      base_pre +
+      "fn test[U](x : U) -> Unit {\n" +
+      "  pass((1, fn(acc) {\n" +
+      "    if acc is Some(v) { let e = pick(v, x); let _ = Map([(e, 1)]) }\n" +
+      "    take(acc)\n" +
+      "  }))\n" +
+      "}\n" +
+      "fn test_with_v[U, V](x : U, y : V) -> Unit {\n" +
+      "  let _ = Map([(y, 1)])\n" +
+      "  pass((1, fn(acc) {\n" +
+      "    if acc is Some(v) { let e = pick(v, x); let _ = Map([(e, 1)]) }\n" +
+      "    take(acc)\n" +
+      "  }))\n" +
+      "}\n" +
+      "fn main() -> Unit { test(fn() { 1 }); test_with_v(fn() { 1 }, 42) }\n",
+    ),
+    (
+      "mutex_cross",
+      base_pre +
+      "fn test[U](x : U) -> Unit {\n" +
+      "  pass((1, fn(acc) {\n" +
+      "    if acc is Some(v) { let e = pick(v, x); ignore(Mutex::new(e)) }\n" +
+      "    take(acc)\n" +
+      "  }))\n" +
+      "}\n" +
+      "fn test_with_v[U, V](x : U, y : V) -> Unit {\n" +
+      "  let _ = y\n" +
+      "  let rv : Array[V] = []\n" +
+      "  ignore(Mutex::new(move rv))\n" +
+      "  pass((1, fn(acc) {\n" +
+      "    if acc is Some(v) { let e = pick(v, x); ignore(Mutex::new(e)) }\n" +
+      "    take(acc)\n" +
+      "  }))\n" +
+      "}\n" +
+      "fn main() -> Unit { test(Strong::new(1)); test_with_v(Strong::new(1), 42) }\n",
+    ),
+    (
+      "eq_trait_ob",
+      trait_pre +
+      base_pre +
+      "fn test[U](x : U) -> Unit {\n" +
+      "  pass((1, fn(acc) {\n" +
+      "    if acc is Some(v) { let e = pick(v, Box::{ v: x }); ignore(e == e) }\n" +
+      "    take(acc)\n" +
+      "  }))\n" +
+      "}\n" +
+      "fn test_with_v[U, V](x : U, y : V) -> Unit {\n" +
+      "  let b = Box::{ v: y }\n" +
+      "  ignore(b == b)\n" +
+      "  pass((1, fn(acc) {\n" +
+      "    if acc is Some(v) { let e = pick(v, Box::{ v: x }); ignore(e == e) }\n" +
+      "    take(acc)\n" +
+      "  }))\n" +
+      "}\n" +
+      "fn main() -> Unit { test(1); test_with_v(1, Marked::{ id: 1 }) }\n",
+    ),
+  ]
+  for row in ok_cases {
+    let (label, osrc) = row
+    let ocr = check_source_files_full("testpkg", ["test.pion"], [osrc])
+    assert_true(ocr.diagnostics.length() == 0, label + ": unexpected diagnostics: " + check_result_to_json(ocr.diagnostics))
+    assert_true(ocr.tc.closure_param_refine.length() == 0, label + ": closure_param_refine leaked")
+  }
+
+  let bad_cases : Array[(String, String)] = [
+    (
+      "eq_bad",
+      base_pre +
+      "fn test[U](x : U) -> Unit { ignore(x == x) }\n" +
+      "fn main() -> Unit { test(fn() { 1 }) }\n",
+    ),
+    (
+      "map_key_bad",
+      base_pre +
+      "fn test[U](x : U) -> Unit { let _ = Map([(x, 1)]) }\n" +
+      "fn main() -> Unit { test(fn() { 1 }) }\n",
+    ),
+    (
+      "mutex_cross_bad",
+      base_pre +
+      "fn test[U](x : U) -> Unit { ignore(Mutex::new(x)) }\n" +
+      "fn main() -> Unit { test(Strong::new(1)) }\n",
+    ),
+    (
+      "eq_trait_ob_bad",
+      trait_pre +
+      base_pre +
+      "fn test[U](x : U) -> Unit { let b = Box::{ v: x }; ignore(b == b) }\n" +
+      "fn main() -> Unit { test(1) }\n",
+    ),
+  ]
+  for row in bad_cases {
+    let (label, bsrc) = row
+    let bcr = check_source_files_full("testpkg", ["test.pion"], [bsrc])
+    assert_true(bcr.diagnostics.length() > 0, label + ": expected diagnostic for genuine obligation violation")
+  }
+}
+
+///|
+test "late types: non-top-level closure_param_refine keeps query_types and analyze clean" {
+  let qt_src =
+    #|fn run_tup[T](p : (Int, ((T) -> Unit) -> Unit)) -> Option[T] {
+    #|  let mut out : Option[T] = None
+    #|  (p.1)(fn(v) { out = Some(v) })
+    #|  out
+    #|}
+    #|fn f(c : Bool) -> String {
+    #|  let c2 = c
+    #|  let r = run_tup((1, fn(k) {
+    #|    let a = []
+    #|    ignore(a.length())
+    #|    a.push(1)
+    #|    if c2 { k([]) } else { k(["x"]) }
+    #|  }))
+    #|  match r { Some(xs) => { xs.push("y"); xs[0] }; None => "" }
+    #|}
+    #|
+  let pr = parse_source("test.pion", qt_src)
+  assert_true(pr.diagnostics.length() == 0, check_result_to_json(pr.diagnostics))
+  let pkg = Package::{ name: "testpkg", files: [pr.file] }
+  let cr = check_package_with_imports_mapped_plan_qt(
+    pkg,
+    [],
+    [],
+    [],
+    [],
+    false,
+    true,
+    None,
+    true,
+    0,
+    Map([]),
+    false,
+  )
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  assert_true(cr.tc.closure_param_refine.length() == 0, "closure_param_refine leaked")
+  assert_eq(cr.tc.qt_log_depth, 0)
+  assert_eq(cr.tc.qt_write_log.length(), 0)
+  for dk in cr.tc.qt_pending_refs.keys() {
+    match cr.tc.qt_pending_refs.get(dk) {
+      Some(refs) => {
+        let mut i = 0
+        while i < refs.length() {
+          let mut j = i + 1
+          while j < refs.length() {
+            assert_true(refs[i] != refs[j], "duplicate qt_pending_refs for " + dk + ": " + refs[i])
+            j = j + 1
+          }
+          i = i + 1
+        }
+      }
+      None => ()
+    }
+  }
+  let col = qt_collect_file(cr.pkg.files[0], qt_src, cr.tc)
+  let mut k_ty = ""
+  let mut a_ty = ""
+  for b in col.binds {
+    if b.rec.name == "k" && b.rec.bind_kind == "closure_param" {
+      k_ty = ty_to_string(b.rec.ty)
+    } else if b.rec.name == "a" && b.rec.bind_kind == "let" {
+      a_ty = ty_to_string(b.rec.ty)
+    }
+  }
+  assert_eq(k_ty, "(Array[String]) -> Unit")
+  assert_eq(a_ty, "Array[Int]")
+  let mut empty_int = 0
+  let mut empty_str = 0
+  for e in col.exprs {
+    if slice_str(qt_src, e.start_byte, e.end_byte) == "[]" {
+      let ty_s = ty_to_string(e.rec.ty)
+      if ty_s == "Array[Int]" {
+        empty_int = empty_int + 1
+      } else if ty_s == "Array[String]" {
+        empty_str = empty_str + 1
+      } else {
+        panic("unexpected [] type: " + ty_s)
+      }
+    }
+  }
+  assert_eq(empty_int, 1)
+  assert_eq(empty_str, 1)
+  let mut c2_cap_hits = 0
+  for ck in cr.tc.analyze_closure_captures.keys() {
+    let caps = cr.tc.analyze_closure_captures.get(ck).unwrap_or([])
+    let mut c2_n = 0
+    for cap in caps {
+      if cap.name == "c2" {
+        c2_n = c2_n + 1
+        assert_eq(ty_to_string(cap.ty), "Bool")
+      }
+    }
+    if c2_n > 0 {
+      assert_eq(c2_n, 1)
+      c2_cap_hits = c2_cap_hits + 1
+    }
+  }
+  assert_eq(c2_cap_hits, 1)
+}
