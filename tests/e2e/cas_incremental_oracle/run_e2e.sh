@@ -5,19 +5,50 @@
 #   build  a warm CAS vs an empty CAS, round after round (native image, wasm32
 #          module, run output and exit code, every cold CAS entry byte-identical).
 # Eight edit classes: body, sig, decl, effect, generic, attr, data, trivia.
+# Cross-package warm-vs-cold differential fuzzer (xpkg.py):
+#   Default run executes a fast smoke slice (PION_ORACLE_XPKG_CHAINS=2,
+#   PION_ORACLE_XPKG_STEPS=5, PION_ORACLE_XPKG_WORKERS=3,
+#   PION_ORACLE_XPKG_POSITIVE=1; only PION_ORACLE_XPKG_CHAINS=0 skips).
+#   Pass `--xpkg` (or xpkg flags directly) for an intensive standalone run:
+#     sh tests/e2e/cas_incremental_oracle/run_e2e.sh <pionc> --xpkg \
+#       [--xpkg-chains N] [--steps N] [--seed S] [--deadline T] \
+#       [--workers W] [--cmds check,check-tests,build,test,lint] \
+#       [--positive-chain] [--show N] [--json-out PATH] [--work DIR]
 # PION_ORACLE_SEED (default 20261218) replays another sequence; a failure prints
 # the seed, the round and the edits that led to it.
-# Usage: sh tests/e2e/cas_incremental_oracle/run_e2e.sh <pionc>
+# Usage: sh tests/e2e/cas_incremental_oracle/run_e2e.sh <pionc> [--xpkg ...]
 set -eu
 
-PIONC="${1:?usage: run_e2e.sh <pionc>}"
+PIONC="${1:?usage: run_e2e.sh <pionc> [--xpkg ...]}"
 case "$PIONC" in
   /*) ;;
   *) PIONC="$(pwd)/$PIONC" ;;
 esac
+shift
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    --xpkg)
+      shift
+      python3 -SI "$HERE/xpkg.py" --pionc "$PIONC" "$@"
+      exit $?
+      ;;
+    --xpkg-chains|--xpkg-chains=*|--chains|--chains=*|--steps|--steps=*|--seed|--seed=*|--deadline|--deadline=*|--workers|--workers=*|--cmds|--cmds=*|--show|--show=*|--json-out|--json-out=*|--work|--work=*|--positive-chain|-h|--help)
+      python3 -SI "$HERE/xpkg.py" --pionc "$PIONC" "$@"
+      exit $?
+      ;;
+    *)
+      echo "usage: run_e2e.sh <pionc> [--xpkg [--xpkg-chains N] [--steps N] [--seed S] [--deadline T] [--workers W] [--cmds LIST] [--positive-chain] [--show N] [--json-out PATH] [--work DIR]]" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cas_oracle.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
+mkdir -p "$TMP_DIR/home"
+export HOME="$TMP_DIR/home"
 
 T0=$(python3 -S -c 'import time; print(time.time())')
 python3 -SI "$HERE/oracle.py" "$PIONC" "$TMP_DIR"
@@ -102,4 +133,19 @@ if ! printf '%s' "$REPLAY_OK" | grep -q "^witness replay: 1 check, 0 build passe
   exit 1
 fi
 echo "self-test witness-replay: caught under stale-reload, passed clean with 0 random rounds"
+XPKG_CHAINS="${PION_ORACLE_XPKG_CHAINS:-2}"
+if [ "$XPKG_CHAINS" != "0" ]; then
+  set -- \
+    --pionc "$PIONC" \
+    --xpkg-chains "$XPKG_CHAINS" \
+    --steps "${PION_ORACLE_XPKG_STEPS:-5}" \
+    --seed "${PION_ORACLE_XPKG_SEED:-1}" \
+    --workers "${PION_ORACLE_XPKG_WORKERS:-3}" \
+    --cmds "${PION_ORACLE_XPKG_CMDS:-check,check-tests,build,test,lint}" \
+    --deadline "${PION_ORACLE_XPKG_DEADLINE:-0}"
+  if [ "${PION_ORACLE_XPKG_POSITIVE:-1}" != "0" ]; then
+    set -- "$@" --positive-chain
+  fi
+  python3 -SI "$HERE/xpkg.py" "$@"
+fi
 python3 -S -c 'import sys, time; print("PASS: cas_incremental_oracle (seed %s, %.2fs)" % (sys.argv[2], time.time() - float(sys.argv[1])))' "$T0" "${PION_ORACLE_SEED:-20261218}"
