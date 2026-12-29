@@ -15,7 +15,8 @@ set -eu
 #   4. 1 under ASan (with LSan on Linux) and TSan. A thread neither
 #      joined nor detached is a leak LSan reports.
 #   5. What a thread must not have is E_NOT_SEND, through `thread::start`,
-#      `spawn`, `Pool::submit` and `Pool::submit_blocking`.
+#      `spawn`, `Pool::submit` and `Pool::submit_blocking`; `Thread`'s internal
+#      fields are private (`E_PRIVATE_FIELD`).
 #   6. `--profile=cpu` shows the samples of such a thread and those of `main`
 #      with their callers (prof/; Linux and macOS); `Pool` host driver
 #      (`pool_host.c`, `lib/pool_lib.pion`) checks `race`, `basic`, `rejected`,
@@ -758,6 +759,76 @@ tr '{' '\n' <"$TMP_DIR/reject.json" | sed -n 's/.*"line":\([0-9]*\),.*"code":"\(
 grep -n '// no' "$REJECT/main.pion" | sed -n 's/^\([0-9]*\):.*) \/\/ no$/\1 E_NOT_SEND/p' | sort -u >"$TMP_DIR/want"
 [ -s "$TMP_DIR/want" ] && cmp -s "$TMP_DIR/want" "$TMP_DIR/got" ||
   fail "reject/main.pion: lines reported (>) are not those marked (<): $(diff "$TMP_DIR/want" "$TMP_DIR/got")"
+
+PRIV="$TMP_DIR/priv"
+mkdir -p "$PRIV"
+cat > "$PRIV/pion.toml" <<EOF
+[package]
+name = "thread_priv"
+version = "0.1.0"
+
+[dependencies]
+thread = { path = "$THREAD_TOML_PATH" }
+EOF
+cat > "$PRIV/main.pion" <<'EOF'
+// Every line marked `// priv` touches a private field of `thread::Thread`
+// from outside `std/thread`: `pionc check` must report E_PRIVATE_FIELD on
+// each of them and nothing else (run_e2e.sh compares the lines).
+
+import "thread"
+
+fn ok_api(t : thread::Thread) -> Unit {
+  t.join()
+  t.detach()
+}
+
+fn priv_read_sys(t : thread::Thread) -> Unit {
+  let _ = t.sys // priv
+}
+
+fn priv_write_sys(t : thread::Thread) -> Unit {
+  t.sys.set(4096L) // priv
+}
+
+fn priv_read_joining(t : thread::Thread) -> Unit {
+  let _ = t.joining // priv
+}
+
+fn priv_lock_joining(t : thread::Thread) -> Unit {
+  t.joining.with_lock(fn(_) { () }) // priv
+}
+
+fn priv_read_running(t : thread::Thread) -> Unit {
+  let _ = t.running // priv
+}
+
+fn priv_write_running(t : thread::Thread) -> Unit {
+  t.running.set(0L) // priv
+}
+
+fn priv_construct() -> thread::Thread {
+  thread::Thread::{ sys: Mutex::new(0L), joining: Mutex::new(()), running: Mutex::new(0L) } // priv
+}
+
+fn priv_spread(t : thread::Thread) -> thread::Thread {
+  thread::Thread::{ ..t } // priv
+}
+
+pub fn main() -> Int {
+  match thread::start(fn() { () }) {
+    Ok(t) => ok_api(t)
+    Err(_) => ()
+  }
+  0
+}
+EOF
+_rc=0
+"$PIONC" check --json "$PRIV" >"$TMP_DIR/priv.json" || _rc=$?
+[ "$_rc" != 0 ] || fail "priv/: accepted"
+tr '{' '\n' <"$TMP_DIR/priv.json" | sed -n 's/.*"line":\([0-9]*\),.*"code":"\([A-Z_]*\)".*/\1 \2/p' | sort -u >"$TMP_DIR/priv_got"
+grep -n '// priv' "$PRIV/main.pion" | sed -n 's/^\([0-9]*\):.* \/\/ priv$/\1 E_PRIVATE_FIELD/p' | sort -u >"$TMP_DIR/priv_want"
+[ -s "$TMP_DIR/priv_want" ] && cmp -s "$TMP_DIR/priv_want" "$TMP_DIR/priv_got" ||
+  fail "priv/main.pion: lines reported (>) are not those marked (<): $(diff "$TMP_DIR/priv_want" "$TMP_DIR/priv_got")"
 
 case "$OS" in
   MINGW* | MSYS* | CYGWIN*)
