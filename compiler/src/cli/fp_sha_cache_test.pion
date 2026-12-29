@@ -1,0 +1,146 @@
+///| Tests for `drv_fp_sha256_stat_cached` (`compiler/src/cli/ws_load.pion`):
+///| warm hit, same-length overwrite, symlink retargeting, symlink at cache
+///| file path, corrupt/multi-line cache, cross-device `dev` mismatch, missing
+///| file, and empty `PION_CACHE_DIR` bypass.
+
+///|
+let FP_SHA_TEST_ENV_LOCK : Mutex[Int] = Mutex::new(0)
+
+///|
+fn fp_sha_test_restore(k : String, prev : Option[String]) -> Unit {
+  match prev {
+    Some(v) => drv_setenv(k, v)
+    None => drv_unsetenv(k)
+  }
+}
+
+///|
+fn fp_sha_test_with_env(
+  w : World,
+  cache_dir : String,
+  racy_ms : String,
+  f : () -> Unit,
+) -> Unit {
+  FP_SHA_TEST_ENV_LOCK.with_lock(fn(_g : Int) -> Unit {
+    let prev_c = env_get(w, "PION_CACHE_DIR")
+    let prev_r = env_get(w, "PION_TEST_STAT_RACY_MS")
+    drv_setenv("PION_CACHE_DIR", cache_dir)
+    drv_setenv("PION_TEST_STAT_RACY_MS", racy_ms)
+    f()
+    fp_sha_test_restore("PION_CACHE_DIR", prev_c)
+    fp_sha_test_restore("PION_TEST_STAT_RACY_MS", prev_r)
+  })
+}
+
+///|
+fn fp_sha_test_cache_path(cache_dir : String, path : String) -> String {
+  cache_dir + "/hstat/fp-" + drv_prefix16(drv_sha256_str("fp-v1\n" + path)) + ".tsv"
+}
+
+///|
+fn fp_sha_test_write(w : World, path : String, content : String) -> Unit {
+  let _ = fs_mkdir_p(w, drv_parent_dir(path))
+  match fs_write(w, path, content) {
+    Ok(_) => ()
+    Err(e) => panic("write failed " + path + ": " + e)
+  }
+}
+
+///|
+test "drv_fp_sha256_stat_cached hit, same-len overwrite, symlink, cross-dev, corrupt, and empty cache" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let base = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/fp-sha") {
+    Ok(d) => drv_canon_dir(w, d)
+    Err(e) => panic(e)
+  }
+  let cache = base + "/cas"
+  let tool = base + "/tool.bin"
+  let target_a = base + "/target_a.bin"
+  let target_b = base + "/target_b.bin"
+  let link_tool = base + "/link_tool.bin"
+  let tsv = fp_sha_test_cache_path(cache, tool)
+  let link_tsv = fp_sha_test_cache_path(cache, link_tool)
+
+  fp_sha_test_with_env(w, cache, "0", fn() {
+    // Cold populate + warm hit preserves cache file inode.
+    fp_sha_test_write(w, tool, "AAAA")
+    let h1 = drv_fp_sha256_stat_cached(w, tool).unwrap_or("")
+    assert_eq(h1, drv_cas_sha256_file_uncached(tool).unwrap_or("x"))
+    assert_true(drv_is_regular_file(tsv), "expected fp cache file")
+    let id1 = drv_cli_lpath_identity(tsv).unwrap_or("")
+    let h1_hit = drv_fp_sha256_stat_cached(w, tool).unwrap_or("")
+    assert_eq(h1_hit, h1)
+    assert_eq(drv_cli_lpath_identity(tsv).unwrap_or(""), id1)
+
+    // Same-byte-length overwrite invalidates cache and refreshes hash.
+    fp_sha_test_write(w, tool, "BBBB")
+    let h2 = drv_fp_sha256_stat_cached(w, tool).unwrap_or("")
+    assert_eq(h2, drv_cas_sha256_file_uncached(tool).unwrap_or("y"))
+    assert_true(h1 != h2, "same-len overwrite must invalidate")
+
+    // Cross-device `dev` mismatch in cache row fails closed and refreshes.
+    let fake_hash = sha256_hex("fake-cross-dev")
+    let sfp = drv_cli_stat_fp(w, tool).unwrap_or("")
+    let body = slice_str(sfp, 2, sfp.length())
+    let first_colon = drv_find_substr(body, ":", 0)
+    assert_true(first_colon > 0, "stat_fp dev field")
+    let wrong_dev = "deadbeef" + slice_str(body, first_colon, body.length())
+    fp_sha_test_write(w, tsv, tool + "\t" + wrong_dev + "\t" + fake_hash + "\n")
+    assert_eq(drv_fp_sha256_stat_cached(w, tool).unwrap_or(""), h2)
+
+    // Multi-line / corrupt cache file fails closed and refreshes.
+    fp_sha_test_write(w, tsv, tool + "\t" + body + "\t" + fake_hash + "\nextra\n")
+    assert_eq(drv_fp_sha256_stat_cached(w, tool).unwrap_or(""), h2)
+    fp_sha_test_write(w, tsv, "corrupt")
+    assert_eq(drv_fp_sha256_stat_cached(w, tool).unwrap_or(""), h2)
+
+    // Symlink at cache file path is ignored and replaced with a regular file.
+    let poison = base + "/poison.tsv"
+    fp_sha_test_write(w, poison, tool + "\t" + body + "\t" + fake_hash + "\n")
+    let _ = fs_remove(w, tsv)
+    assert_true(fs_symlink(w, poison, tsv), "symlink cache fixture")
+    assert_eq(drv_fp_sha256_stat_cached(w, tool).unwrap_or(""), h2)
+    assert_true(drv_is_regular_file(tsv), "symlink cache must be replaced")
+
+    // Symlinked tool retargeted to a same-length file invalidates cleanly.
+    fp_sha_test_write(w, target_a, "1111")
+    fp_sha_test_write(w, target_b, "2222")
+    assert_true(fs_symlink(w, target_a, link_tool), "link to target_a")
+    let ha = drv_fp_sha256_stat_cached(w, link_tool).unwrap_or("")
+    assert_eq(ha, drv_cas_sha256_file_uncached(target_a).unwrap_or("a"))
+    let _ = fs_remove(w, link_tool)
+    assert_true(fs_symlink(w, target_b, link_tool), "link to target_b")
+    let hb = drv_fp_sha256_stat_cached(w, link_tool).unwrap_or("")
+    assert_eq(hb, drv_cas_sha256_file_uncached(target_b).unwrap_or("b"))
+    assert_true(ha != hb, "retargeted symlink must invalidate")
+    assert_true(drv_is_regular_file(link_tsv), "expected link fp cache file")
+
+    // Missing file returns None instead of stale cached hash.
+    let _ = fs_remove(w, tool)
+    assert_true(drv_fp_sha256_stat_cached(w, tool) is None, "missing file must return None")
+  })
+
+  // Empty PION_CACHE_DIR bypasses cache dir writes (even with HOME set).
+  let empty_home = base + "/empty_home"
+  let _ = fs_mkdir_p(w, empty_home)
+  FP_SHA_TEST_ENV_LOCK.with_lock(fn(_g : Int) -> Unit {
+    let prev_c = env_get(w, "PION_CACHE_DIR")
+    let prev_r = env_get(w, "PION_TEST_STAT_RACY_MS")
+    let prev_h = env_get(w, "HOME")
+    drv_setenv("PION_CACHE_DIR", "")
+    drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+    drv_setenv("HOME", empty_home)
+    fp_sha_test_write(w, tool, "CCCC")
+    assert_eq(
+      drv_fp_sha256_stat_cached(w, tool).unwrap_or(""),
+      drv_cas_sha256_file_uncached(tool).unwrap_or("z"),
+    )
+    assert_eq(drv_lstat_kind(empty_home + "/.cache/pion/cas/hstat"), 0)
+    fp_sha_test_restore("HOME", prev_h)
+    fp_sha_test_restore("PION_CACHE_DIR", prev_c)
+    fp_sha_test_restore("PION_TEST_STAT_RACY_MS", prev_r)
+  })
+  drv_rm_rf(w, base)
+}
