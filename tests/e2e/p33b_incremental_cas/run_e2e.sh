@@ -121,6 +121,411 @@ for cmd in ("check", "build", "test"):
         run(cmd, cache + "-cold", src, "MISS", use)
         run(cmd, cache, src, "HIT", use)
     print(f"private lookup: {cmd} passed")
+
+# Same guarantee for packages that export internals (containing `pub` generics):
+# unreachable, non-shadowing private free functions and bindings belong on
+# `// @pion-hidden` (dropped from `drv_stub_hash`), while shadowing or
+# reachable private items must invalidate downstream check/build/test CAS.
+gbase = """pub struct Thing { priv tag : Int }
+pub enum Choice { Pick(Int) }
+pub trait Score { fn score(self : Self) -> Int }
+impl Score for Thing { fn score(self : Thing) -> Int { 3 } }
+pub fn id[T](x : T) -> T { x }
+pub fn pad1() -> Int { 1 }
+pub fn pad2() -> Int { 2 }
+pub fn pad3() -> Int { 3 }
+pub fn pad4() -> Int { 4 }
+fn reach_h[T](x : T) -> (T, Int) { (x, 10) }
+pub fn wrap_reach[T](x : T) -> (T, Int) { reach_h(x) }
+"""
+gapp = """import "dep" as d
+pub fn choose() -> d::Choice { d::Pick(1) }
+pub fn points(r : d::Thing) -> Int { r.score() }
+pub fn keep() -> Int { d::wrap_reach(d::id(5)).1 }
+pub fn main(w : World) -> Int { io_println(w, "g=" + keep().to_string()); 0 }
+test "client" { debug_assert(keep() > 0, "ok") }
+"""
+gpriv1 = """fn unused_a(x : Int) -> Int { x + 1 }
+unsafe fn unused_raw() -> Unit { () }
+let unused_k : Int = 7
+#thread_local
+let unused_tls : Int = 9
+"""
+gpriv2 = """fn unused_a_renamed(x : Int) -> Int { x + 1 }
+fn unused_added(x : Int) -> Int { x + 2 }
+unsafe fn unused_raw_renamed() -> Unit { () }
+let unused_k_renamed : Int = 7
+#thread_local
+let unused_tls_renamed : Int = 9
+"""
+
+def grun(command, cache, source, expected, extra=""):
+    dep.write_text(source)
+    client.write_text(gapp + extra)
+    args = ["--workspace", root]
+    if command == "build":
+        args = ["-o", root / "gprogram", root / "client"]
+    env = dict(os.environ, PION_CACHE_DIR=str(root / cache), PION_CAS_TRACE="1")
+    result = subprocess.run([pionc, command, *args], env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    log = result.stdout
+    if expected == "E_PRIVATE_SYMBOL":
+        assert result.returncode != 0 and expected in log and "E_UNKNOWN_IDENT" not in log, log
+    else:
+        tag = {"test": "[cas] testmeta", "build": "[cas] pkg", "check": "[cas-check] pkg"}[command]
+        assert result.returncode == 0 and f"{tag}=client {expected} " in log, log
+
+for cmd in ("check", "build", "test"):
+    cache = f"gen-{cmd}"
+    grun(cmd, cache, gbase, "MISS")
+    grun(cmd, cache, gbase + gpriv1, "HIT")
+    if cmd == "build":
+        stubs = [p.read_text() for p in (root / cache / "sig").glob("*.pionstub")]
+        assert any("// @pion-hidden f:unused_a u:unused_raw l:unused_k t:unused_tls\n" in s and "// @pion-names " not in s for s in stubs), stubs
+    grun(cmd, cache, gbase + gpriv2, "HIT")
+    grun(cmd, cache, gbase, "HIT")
+    grun(cmd, cache + "-delete", gbase + gpriv1, "MISS")
+    grun(cmd, cache + "-delete", gbase, "HIT")
+    for expr in ("d::unused_a(1)", "d::unused_k"):
+        grun(cmd, cache, gbase + gpriv1, "E_PRIVATE_SYMBOL", f"pub fn misuse() -> Int {{ {expr} }}\n")
+    if cmd == "build":
+        out_old = subprocess.check_output([root / "gprogram"], text=True).strip()
+        assert out_old == "g=10", out_old
+    grun(cmd, cache, gbase.replace("fn reach_h[T](x : T) -> (T, Int) { (x, 10) }", "fn reach_h[T](x : T) -> (T, Int) { (x, 20) }"),
+         "HIT" if cmd == "check" else "MISS")
+    if cmd == "build":
+        out_new = subprocess.check_output([root / "gprogram"], text=True).strip()
+        assert out_new == "g=20", out_new
+    for i, edit in enumerate(("fn Pick(x : Int) -> Int { x }", "let Pick : Int = 1",
+                              "fn Thing::score(self : Thing) -> Int { 9 }",
+                              "fn Thing() -> Int { 1 }", "fn min(a : Int, b : Int) -> Int { a }")):
+        cold = f"gen-{cmd}-shadow-{i}"
+        if edit.startswith("fn Thing()") or edit.startswith("fn min("):
+            grun(cmd, cold, gbase, "MISS")
+            grun(cmd, cold, gbase + edit + "\n", "MISS")
+        else:
+            grun(cmd, cache, gbase + edit + "\n", "E_PRIVATE_SYMBOL")
+            grun(cmd, cold, gbase + edit + "\n", "E_PRIVATE_SYMBOL")
+            grun(cmd, cold, gbase, "MISS")
+            grun(cmd, cache, gbase, "HIT")
+    print(f"generic exports private lookup: {cmd} passed")
+
+# Negative cross-package fallback dependencies (`// @pion-absent <pkg>:<mem>`):
+# when an importer aliases `dep` to local type, trait, builtin, or enum names
+# and falls back locally for `Q::m`, adding a matching private `fn` / `let` /
+# bodyless `extern "C" fn` / enum variant to `dep` must invalidate warm check,
+# check --include-tests, build, and test caches identically to a cold run, while
+# unrelated private additions continue to hit CAS.
+dep_common = """pub fn pad1() -> Int { 1 }
+pub fn pad2() -> Int { 2 }
+pub fn pad3() -> Int { 3 }
+pub fn pad4() -> Int { 4 }
+"""
+dep_generic = dep_common + "pub fn id[T](x : T) -> T { x }\n"
+absent_client = """import "dep" as L1
+import "dep" as L2
+import "dep" as Int
+import "dep" as L4
+import "dep" as L5
+pub struct L1 { n : Int }
+pub fn L1::m_inh() -> Int { 7 }
+pub trait L2 { fn m_trt(self : Self) -> Int }
+impl L2 for Int { fn m_trt(self : Int) -> Int { self + 6 } }
+pub trait MyTrait { fn m_bi() -> Int }
+impl MyTrait for Int { fn m_bi() -> Int { 7 } }
+pub struct L4 { n : Int }
+pub fn L4::m_fv() -> Int { 7 }
+pub enum L5 { MVar; Other }
+pub fn sample_pat(v : L5) -> Int { match v { L5::MVar => 7; _ => 0 } }
+pub fn sample() -> Int {
+  let f : () -> Int = L4::m_fv
+  L1::m_inh() + L2::m_trt(1) + Int::m_bi() + f() + sample_pat(L5::MVar) + L1::pad1()
+}
+pub fn main(w : World) -> Int { io_println(w, sample().to_string()); 0 }
+test "client" { debug_assert(sample() == 36, "ok") }
+"""
+client_test = root / "client/src/main_test.pion"
+absent_test_src = """import "dep" as LT
+pub struct LT { n : Int }
+pub fn LT::m_test() -> Int { 7 }
+test "test_only" { debug_assert(LT::m_test() == 7, "ok") }
+"""
+
+def arun(command, cache, dsrc, expected, test_only=False):
+    dep.write_text(dsrc)
+    client.write_text(absent_client)
+    client_test.write_text(absent_test_src)
+    if command == "check-tests":
+        args = ["check", "--include-tests", "--workspace", root]
+    elif command == "build":
+        args = ["build", "-o", root / "aprogram", root / "client"]
+    else:
+        args = [command, "--workspace", root]
+    env = dict(os.environ, PION_CACHE_DIR=str(root / cache), PION_CAS_TRACE="1")
+    result = subprocess.run([pionc, *args], env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    log = result.stdout
+    if expected in ("E_PRIVATE_SYMBOL", "E_TYPE_MISMATCH"):
+        assert result.returncode != 0 and expected in log and "E_UNKNOWN_IDENT" not in log, log
+    elif expected == "HIT_OK":
+        tag = "[cas-check] pkg" if command == "check" else "[cas-check] tests pkg"
+        assert result.returncode == 0 and f"{tag}=client HIT " in log, log
+    elif expected == "MISS_OK":
+        tag = "[cas-check] pkg" if command == "check" else "[cas-check] tests pkg"
+        assert result.returncode == 0 and f"{tag}=client MISS " in log, log
+    else:
+        if command == "check-tests":
+            tag = "[cas-check] tests pkg" if test_only else "[cas-check] pkg"
+        else:
+            tag = {"test": "[cas] testmeta", "build": "[cas] pkg", "check": "[cas-check] pkg"}[command]
+        assert result.returncode == 0 and f"{tag}=client {expected} " in log, log
+
+# (name, decl, expected_diag, cmds)
+absent_edits = [
+    ("inh_fn", "fn m_inh() -> Int { 1 }", "E_PRIVATE_SYMBOL", ("check", "check-tests", "build", "test")),
+    ("inh_let", "let m_inh : Int = 1", "E_PRIVATE_SYMBOL", ("check", "build")),
+    ("inh_ext", 'extern "C" fn m_inh() -> Int', "E_PRIVATE_SYMBOL", ("check", "build")),
+    ("trt_fn", "fn m_trt() -> Int { 1 }", "E_PRIVATE_SYMBOL", ("check", "check-tests", "build", "test")),
+    ("bi_let", "let m_bi : Int = 1", "E_PRIVATE_SYMBOL", ("check", "check-tests", "build", "test")),
+    ("fv_fn", "fn m_fv() -> Int { 1 }", "E_PRIVATE_SYMBOL", ("check", "check-tests", "build", "test")),
+    ("enum_var", "enum PrivE { MVar }", "E_TYPE_MISMATCH", ("check", "check-tests", "build", "test")),
+    ("enum_let", "let MVar : Int = 1", "HIT_OK", ("check",)),
+    ("test_fn", "fn m_test() -> Int { 1 }", "E_PRIVATE_SYMBOL", ("check-tests", "test")),
+    ("test_let", "let m_test : Int = 1", "E_PRIVATE_SYMBOL", ("check-tests", "test")),
+]
+for exp_label, dbase in (("plain", dep_common), ("generic", dep_generic)):
+    for cmd in ("check", "check-tests", "build", "test"):
+        cache = f"abs-{exp_label}-{cmd}"
+        t_only = cmd == "check-tests"
+        arun(cmd, cache, dbase, "MISS", t_only)
+        arun(cmd, cache, dbase + "fn unrelated() -> Int { 42 }\n", "HIT", t_only)
+    for ename, edit, diag, cmds in absent_edits:
+        for cmd in cmds:
+            cache = f"abs-{exp_label}-{cmd}"
+            t_only = ename.startswith("test_")
+            arun(cmd, cache, dbase + edit + "\n", diag, t_only)
+            if cmd == cmds[0]:
+                arun(cmd, f"{cache}-c-{ename}", dbase + edit + "\n",
+                     "MISS" if diag in ("MISS_OK", "HIT_OK") else diag, t_only)
+    for cmd in ("check", "check-tests", "build", "test"):
+        arun(cmd, f"abs-{exp_label}-{cmd}", dbase, "HIT", cmd == "check-tests")
+    print(f"absent dep ({exp_label}): passed")
+if client_test.exists():
+    client_test.unlink()
+
+# Helper for symmetric cold/warm checks across R2-review regressions.
+def run_cmd(ws, cache, args, expect_rc, needle="", not_needle=""):
+    env = dict(os.environ, PION_CACHE_DIR=str(cache), PION_CAS_TRACE="1")
+    res = subprocess.run([pionc, *args], cwd=ws, env=env, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if expect_rc == 0:
+        assert res.returncode == 0, f"expected ok for {args}:\n{res.stdout}"
+    else:
+        assert res.returncode != 0, f"expected failure for {args}:\n{res.stdout}"
+    if needle:
+        assert needle in res.stdout, f"missing {needle!r} for {args}:\n{res.stdout}"
+    if not_needle:
+        assert not_needle not in res.stdout, f"unexpected {not_needle!r} for {args}:\n{res.stdout}"
+    return res.stdout
+
+# 1. >=17-file package selective check (.asks) must not skip @pion-absent checks
+#    or drop markers on unrelated whitespace edits (both --jobs 1 and --jobs 4),
+#    and adding an absent dep to a previously clean 17-file package must recheck.
+sel17 = Path(tmp) / "sel17"
+for pkg in ("dep", "client"):
+    (sel17 / pkg / "src").mkdir(parents=True)
+    man = f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n'
+    if pkg == "client":
+        man += '[dependencies]\ndep = { path = "../dep" }\n'
+    (sel17 / pkg / "pion.toml").write_text(man)
+(sel17 / "pion.toml").write_text('[workspace]\nmembers = ["dep", "client"]\n')
+s17_dep = sel17 / "dep/src/lib.pion"
+s17_base = dep_common + "pub fn ok() -> Int { 1 }\n"
+s17_dep.write_text(s17_base)
+(sel17 / "client/src/a.pion").write_text('import "dep" as Local\npub fn use_ok() -> Int { Local::ok() }\n')
+for i in range(15):
+    (sel17 / f"client/src/f{i:02d}.pion").write_text(f"pub fn f{i:02d}() -> Int {{ {i} }}\n")
+s17_main = sel17 / "client/src/main.pion"
+s17_main_abs = """pub struct Local { n : Int }
+pub fn Local::get_score() -> Int { 7 }
+pub fn main(w : World) -> Int { io_println(w, (Local::get_score() + use_ok() + f00()).to_string()); 0 }
+"""
+for j in (1, 4):
+    c = sel17 / f"cas-j{j}"
+    s17_dep.write_text(s17_base)
+    s17_main.write_text(s17_main_abs)
+    (sel17 / "client/src/f00.pion").write_text("pub fn f00() -> Int { 0 }\n")
+    run_cmd(sel17, c, ["build", "--jobs", str(j), "-o", sel17 / f"b{j}", sel17 / "client"], 0, "[cas] pkg=client MISS ")
+    (sel17 / "client/src/f00.pion").write_text("pub fn f00() -> Int { 0 }  \n")
+    run_cmd(sel17, c, ["build", "--jobs", str(j), "-o", sel17 / f"b{j}", sel17 / "client"], 0, "[cas] pkg=client MISS ")
+    s17_dep.write_text(s17_base + "fn get_score() -> Int { 1 }\n")
+    run_cmd(sel17, c, ["build", "--jobs", str(j), "-o", sel17 / f"b{j}", sel17 / "client"], 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+    run_cmd(sel17, sel17 / f"cas-j{j}-cold", ["build", "--jobs", str(j), "-o", sel17 / f"bc{j}", sel17 / "client"], 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+# Transition clean 17-file package (with .asks) -> introduces absent dep -> collide.
+c_tr = sel17 / "cas-trans"
+s17_dep.write_text(s17_base)
+(sel17 / "client/src/a.pion").write_text('import "dep" as d\nimport "dep" as Local\npub fn use_ok() -> Int { d::ok() }\n')
+s17_main.write_text("pub enum Local { Foo; Bar }\npub fn m(v : Local) -> Int { match v { _ => 7 } }\npub fn main(w : World) -> Int { io_println(w, (m(Local::Bar) + use_ok() + f00()).to_string()); 0 }\n")
+(sel17 / "client/src/f00.pion").write_text("pub fn f00() -> Int { 0 }\n")
+run_cmd(sel17, c_tr, ["build", "--jobs", "1", "-o", sel17 / "bt", sel17 / "client"], 0, "[cas] pkg=client MISS ")
+s17_main.write_text("pub enum Local { Foo; Bar }\npub fn m(v : Local) -> Int { match v { Local::Foo => 7; _ => 7 } }\npub fn main(w : World) -> Int { io_println(w, (m(Local::Bar) + use_ok() + f00()).to_string()); 0 }\n")
+run_cmd(sel17, c_tr, ["build", "--jobs", "1", "-o", sel17 / "bt", sel17 / "client"], 0, "whole: absent")
+s17_dep.write_text(s17_base + "enum Hidden { Foo }\n")
+run_cmd(sel17, c_tr, ["build", "--jobs", "1", "-o", sel17 / "bt", sel17 / "client"], 1, "E_TYPE_MISMATCH", "E_UNKNOWN_IDENT")
+print("17-file selective check absent dep: passed")
+
+# 2. Dual-source testmeta (prod view + test view, zero-test NONE, need[tk] workspace -> -p client).
+dual = Path(tmp) / "dual"
+for pkg in ("dep", "support", "client", "app"):
+    (dual / pkg / "src").mkdir(parents=True)
+    man = f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n'
+    if pkg == "client":
+        man += '[dependencies]\ndep = { path = "../dep" }\n[dev-dependencies]\nsupport = { path = "../support" }\n'
+    elif pkg == "app":
+        man += '[dependencies]\nclient = { path = "../client" }\n'
+    (dual / pkg / "pion.toml").write_text(man)
+(dual / "pion.toml").write_text('[workspace]\nmembers = ["dep", "support", "client", "app"]\n')
+d_dep = dual / "dep/src/lib.pion"
+d_sup = dual / "support/src/lib.pion"
+d_sup_base = dep_common + "pub fn sup_ok() -> Int { 9 }\n"
+d_dep.write_text(dep_common)
+d_sup.write_text(d_sup_base)
+(dual / "client/src/a.pion").write_text('import "dep" as Local\npub fn ok_dep() -> Int { Local::pad1() }\n')
+(dual / "client/src/main.pion").write_text("pub struct Local { n : Int }\npub fn Local::get_score() -> Int { 7 }\npub fn run_prod() -> Int { Local::get_score() + ok_dep() }\n")
+d_extra = dual / "client/src/extra_test.pion"
+d_extra_with_test = 'import "support" as Local\npub fn t_sup() -> Int { Local::sup_ok() }\ntest "dual" { debug_assert(t_sup() == 9 && run_prod() == 8, "ok") }\n'
+d_extra_no_test = 'import "support" as Local\npub fn t_sup() -> Int { Local::sup_ok() }\n'
+(dual / "app/src/main.pion").write_text('import "client" as c\npub fn main(w : World) -> Int { io_println(w, c::run_prod().to_string()); 0 }\ntest "app" { debug_assert(c::run_prod() == 8, "ok") }\n')
+
+# 2a. Direct test -p client (!need[tk]) with prod dep + dev-dep test alias override.
+d_extra.write_text(d_extra_with_test)
+c_d1 = dual / "cas-direct"
+run_cmd(dual, c_d1, ["test", "-p", "client"], 0, "[cas] testmeta=client MISS ")
+run_cmd(dual, c_d1, ["test", "-p", "client"], 0, "[cas] testmeta=client HIT ")
+d_dep.write_text(dep_common + "fn get_score() -> Int { 1 }\n")
+run_cmd(dual, c_d1, ["test", "-p", "client"], 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+d_dep.write_text(dep_common)
+d_sup.write_text(d_sup_base + "fn get_score() -> Int { 1 }\n")
+run_cmd(dual, c_d1, ["test", "-p", "client"], 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+d_sup.write_text(d_sup_base)
+# 2b. Zero-test NONE testmeta preserves prod absent dep.
+d_extra.write_text(d_extra_no_test)
+c_d2 = dual / "cas-none"
+run_cmd(dual, c_d2, ["test", "-p", "client"], 0, "[cas] testmeta=client MISS ")
+run_cmd(dual, c_d2, ["test", "-p", "client"], 0, "[cas] testmeta=client HIT none ")
+d_dep.write_text(dep_common + "fn get_score() -> Int { 1 }\n")
+run_cmd(dual, c_d2, ["test", "-p", "client"], 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+d_dep.write_text(dep_common)
+# 2c. Workspace run (need[tk] == true for client because app depends on client) -> test -p client.
+d_extra.write_text(d_extra_with_test)
+c_d3 = dual / "cas-ws"
+run_cmd(dual, c_d3, ["test", "--workspace"], 0, "[cas] testmeta=client MISS ")
+d_dep.write_text(dep_common + "fn get_score() -> Int { 1 }\n")
+run_cmd(dual, c_d3, ["test", "-p", "client"], 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+run_cmd(dual, dual / "cas-ws-cold", ["test", "-p", "client", "--no-test-cache"], 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+print("dual-source testmeta: passed")
+
+# 3. Variant-only absent dep (pub let Foo + Local::Foo()), private enum variant
+#    shadowing (@pion-shadow variant:), and no permanent MISS on match 7 { D::Foo => ... }.
+vs = Path(tmp) / "vars"
+for pkg in ("dep", "client"):
+    (vs / pkg / "src").mkdir(parents=True)
+    man = f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n'
+    if pkg == "client":
+        man += '[dependencies]\ndep = { path = "../dep" }\n'
+    (vs / pkg / "pion.toml").write_text(man)
+(vs / "pion.toml").write_text('[workspace]\nmembers = ["dep", "client"]\n')
+v_dep = vs / "dep/src/lib.pion"
+v_cli = vs / "client/src/main.pion"
+v_base_let = dep_common + "pub let Foo : Int = 7\n"
+v_cli_call = """import "dep" as Local
+pub struct Local { n : Int }
+pub fn Local::Foo() -> Int { 8 }
+pub fn run() -> Int { Local::Foo() + Local::pad1() }
+pub fn main(w : World) -> Int { io_println(w, run().to_string()); 0 }
+test "vcall" { debug_assert(run() == 9, "ok") }
+"""
+v_dep.write_text(v_base_let)
+v_cli.write_text(v_cli_call)
+for name, args, tag in (
+    ("check", ["check", "--workspace", vs], "[cas-check] pkg=client"),
+    ("check-tests", ["check", "--include-tests", "--workspace", vs], "[cas-check] pkg=client"),
+    ("lint", ["lint", "--workspace", vs], ""),
+):
+    c = vs / f"cas-p13a-{name}"
+    v_dep.write_text(v_base_let)
+    run_cmd(vs, c, args, 0, f"{tag} MISS " if tag else "")
+    run_cmd(vs, c, args, 0, f"{tag} HIT " if tag else "")
+    v_dep.write_text(v_base_let + "enum Hidden { Foo }\n")
+    run_cmd(vs, c, args, 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+    run_cmd(vs, vs / f"cas-p13a-{name}-cold", args, 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+
+v_base_enum = dep_common + "pub enum Visible { Foo; Bar }\n"
+v_cli_enum = """import "dep" as D
+pub fn run() -> Int { match D::Foo { D::Foo => 7; _ => 0 } }
+pub fn main(w : World) -> Int { io_println(w, run().to_string()); 0 }
+"""
+v_dep.write_text(v_base_enum)
+v_cli.write_text(v_cli_enum)
+for name, args, tag in (
+    ("check", ["check", "--workspace", vs], "[cas-check] pkg=client"),
+    ("lint", ["lint", "--workspace", vs], ""),
+    ("qtypes", ["query", "types", "--json", vs / "client"], "[cas-check] pkg=dep"),
+):
+    c = vs / f"cas-p13b-{name}"
+    v_dep.write_text(v_base_enum)
+    run_cmd(vs, c, args, 0, f"{tag} MISS " if tag else "")
+    run_cmd(vs, c, args, 0, f"{tag} HIT " if tag else "")
+    v_dep.write_text(v_base_enum + "enum Hidden { Foo }\n")
+    run_cmd(vs, c, args, 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+    run_cmd(vs, vs / f"cas-p13b-{name}-cold", args, 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+
+v_cli_match_let = """import "dep" as D
+pub fn run() -> Int { match 7 { D::Foo => 7; _ => 0 } }
+pub fn main(w : World) -> Int { io_println(w, run().to_string()); 0 }
+test "mlet" { debug_assert(run() == 7, "ok") }
+"""
+v_dep.write_text(v_base_let)
+v_cli.write_text(v_cli_match_let)
+for name, args, tag in (
+    ("check", ["check", "--workspace", vs], "[cas-check] pkg=client"),
+    ("check-tests", ["check", "--include-tests", "--workspace", vs], "[cas-check] pkg=client"),
+    ("build", ["build", "-o", vs / "mlbin", vs / "client"], "[cas] pkg=client"),
+    ("test", ["test", "--workspace", vs], "[cas] testmeta=client"),
+):
+    c = vs / f"cas-p21-{name}"
+    v_dep.write_text(v_base_let)
+    run_cmd(vs, c, args, 0, f"{tag} MISS ")
+    run_cmd(vs, c, args, 0, f"{tag} HIT ")
+    v_dep.write_text(v_base_let + "fn unrelated() -> Int { 42 }\n")
+    run_cmd(vs, c, args, 0, f"{tag} HIT ")
+    v_dep.write_text(v_base_let + "enum Hidden { Foo }\n")
+    run_cmd(vs, c, args, 1, "E_PRIVATE_SYMBOL", "E_UNKNOWN_IDENT")
+v_ord1 = dep_common + "enum Hidden { Foo }\npub enum Visible { Foo }\n"
+v_ord2 = dep_common + "pub enum Visible { Foo }\nenum Hidden { Foo }\n"
+v_cli.write_text(v_cli_enum)
+for name, args, tag in (
+    ("check", ["check", "--workspace", vs], "[cas-check] pkg=client"),
+    ("check-tests", ["check", "--include-tests", "--workspace", vs], "[cas-check] pkg=client"),
+    ("lint", ["lint", "--workspace", vs], ""),
+    ("qtypes", ["query", "types", "--json", vs / "client"], "[cas-check] pkg=dep"),
+):
+    c = vs / f"cas-ord-hp-{name}"
+    v_dep.write_text(v_ord1)
+    run_cmd(vs, c, args, 0, f"{tag} MISS " if tag else "")
+    v_dep.write_text(v_ord2)
+    run_cmd(vs, c, args, 1, "E_PRIVATE_SYMBOL")
+    run_cmd(vs, vs / f"cas-ord-hp-{name}-cold", args, 1, "E_PRIVATE_SYMBOL")
+v_pub1 = dep_common + "pub enum PubB { Shared }\npub enum PubA { Shared }\n"
+v_pub2 = dep_common + "pub enum PubA { Shared }\npub enum PubB { Shared }\n"
+v_cli.write_text('import "dep" as D\npub fn run() -> Int { let x : D::PubA = D::Shared; match x { D::Shared => 7 } }\npub fn main(w : World) -> Int { io_println(w, run().to_string()); 0 }\n')
+c_pp = vs / "cas-ord-pp-check"
+v_dep.write_text(v_pub1)
+run_cmd(vs, c_pp, ["check", "--workspace", vs], 0, "[cas-check] pkg=client MISS ")
+v_dep.write_text(v_pub2)
+run_cmd(vs, c_pp, ["check", "--workspace", vs], 1, "E_TYPE_MISMATCH")
+run_cmd(vs, vs / "cas-ord-pp-check-cold", ["check", "--workspace", vs], 1, "E_TYPE_MISMATCH")
+print("variant absent/shadow + match-const HIT: passed")
 PY
 
 # 6-package virtual workspace:

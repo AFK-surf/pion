@@ -3,6 +3,80 @@
 /// registry fetch, cached workspace diagnostics, lint and lint --fix.
 
 ///|
+/// Looks up `dep_pkg`'s `.pionstub` text among `deps_topo`, preferring in-memory
+/// `stub_texts` when provided and otherwise reading `stub_paths`.
+fn drv_topo_stub_text_ex(
+  world : World,
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  deps_topo : Array[Int],
+  stub_paths : Array[String],
+  stub_texts : Option[Array[Option[String]]],
+  dep_pkg : String,
+) -> Option[String] {
+  let mut i = 0
+  while i < deps_topo.length() {
+    let di = deps_topo[i]
+    if nodes[topo_order[di]].name == dep_pkg {
+      match stub_texts {
+        Some(ts) =>
+          if di < ts.length() {
+            match ts[di] {
+              Some(t) => return Some(t)
+              None => ()
+            }
+          }
+        None => ()
+      }
+      if di < stub_paths.length() && stub_paths[di].length() > 0 {
+        match fs_read(world, stub_paths[di]) {
+          Ok(t) => return Some(t)
+          Err(_) => return None
+        }
+      }
+      return None
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
+/// Verifies every negative cross-package fallback dependency `(dep_pkg, mem)`
+/// is still absent from `dep_pkg`'s current `.pionstub`. Fails closed when a
+/// stub is missing, empty, or fails to parse.
+fn drv_absent_deps_ok(
+  absents : Array[(String, String)],
+  dep_stub_text : (String) -> Option[String],
+) -> Bool {
+  if absents.length() == 0 {
+    return true
+  }
+  let cache : Map[String, String] = Map([])
+  let mut i = 0
+  while i < absents.length() {
+    let (dep_pkg, mem) = absents[i]
+    let stub_text = match cache.get(dep_pkg) {
+      Some(t) => t
+      None =>
+        match dep_stub_text(dep_pkg) {
+          Some(t) => {
+            cache.set(dep_pkg, t)
+            t
+          }
+          None => return false
+        }
+    }
+    let (kind, name) = sig_split_absent_spec(mem)
+    if stub_has_top_level_name(stub_text, kind, name) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 fn drv_is_fmt_file(name : String) -> Bool {
   if name.length() == 0 {
     return false
@@ -3553,15 +3627,19 @@ fn drv_ws_diagnostics_cached_ex(
         drv_is_regular_file(stub_path) {
         match fs_read(world, sig_path) {
           Ok(sig_text) => {
-            sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
-            stub_paths[cur] = stub_path
-            drv_cas_pin_add(pin, key)
-            cas_hit = true
-            if trace_cas {
-              io_eprintln(
-                world,
-                "[cas-check] pkg=" + node.declared_name + " HIT key=" + drv_prefix16(key),
-              )
+            if drv_absent_deps_ok(sig_parse_absent_deps(sig_text), fn(dp : String) {
+              drv_topo_stub_text_ex(world, nodes, topo.order, trans_dep_topo[cur], stub_paths, None, dp)
+            }) {
+              sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+              stub_paths[cur] = stub_path
+              drv_cas_pin_add(pin, key)
+              cas_hit = true
+              if trace_cas {
+                io_eprintln(
+                  world,
+                  "[cas-check] pkg=" + node.declared_name + " HIT key=" + drv_prefix16(key),
+                )
+              }
             }
           }
           Err(_) => ()
@@ -4553,7 +4631,19 @@ fn drv_ws_diagnostics_cached_ex(
             drv_sha256_str,
           )
           let t_sig = cache_dir + "/sig/" + t_key + ".pionsig"
+          let mut t_hit = false
           if drv_is_regular_file(t_sig) {
+            match fs_read(world, t_sig) {
+              Ok(t_sig_text) =>
+                if drv_absent_deps_ok(sig_parse_absent_deps(t_sig_text), fn(dp : String) {
+                  drv_topo_stub_text_ex(world, nodes, topo.order, closure, stub_paths, None, dp)
+                }) {
+                  t_hit = true
+                }
+              Err(_) => ()
+            }
+          }
+          if t_hit {
             drv_cas_pin_add(pin, t_key)
             if trace_cas {
               io_eprintln(world, "[cas-check] tests pkg=" + node.declared_name + " HIT key=" + drv_prefix16(t_key))
@@ -4584,7 +4674,7 @@ fn drv_ws_diagnostics_cached_ex(
             } else if !drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true) && cr_a.tc.embed_reqs.length() == 0 {
               // (Test files with compile-time builtin requests are checked
               // every time: their files are read again, never remembered.)
-              let marker = "check-tests\n"
+              let marker = "check-tests\n" + sig_absent_lines(cr_a.tc)
               let (ok_sig, _) = drv_publish_sig_stub(world, t_key, t_key, false, t_sig, marker, "", None)
               if ok_sig {
                 drv_cas_pin_add(pin, t_key)
@@ -7792,12 +7882,16 @@ fn drv_lint_eval(
               drv_cas_pin_and_verify(world, cache_dir, lint_pin, [key], [sig_path, stub_path]) {
               match fs_read(world, sig_path) {
                 Ok(sig_text) => {
-                  sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
-                  stub_paths[k] = stub_path
-                  cas_hit = true
-                  let env = drv_embed_env_node(world, node)
-                  if drv_embed_parse_reqs(env, l_pre.reqs_text, node.paths) is Some(reqs) {
-                    drv_lint_note_embeds(embeds, env, reqs, l_pre)
+                  if drv_absent_deps_ok(sig_parse_absent_deps(sig_text), fn(dp : String) {
+                    drv_topo_stub_text_ex(world, nodes, topo.order, trans_dep_topo[k], stub_paths, None, dp)
+                  }) {
+                    sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+                    stub_paths[k] = stub_path
+                    cas_hit = true
+                    let env = drv_embed_env_node(world, node)
+                    if drv_embed_parse_reqs(env, l_pre.reqs_text, node.paths) is Some(reqs) {
+                      drv_lint_note_embeds(embeds, env, reqs, l_pre)
+                    }
                   }
                 }
                 Err(_) => ()

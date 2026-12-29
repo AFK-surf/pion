@@ -6768,14 +6768,15 @@ fn stub_lookup(tc : TypeChecker) -> Option[(TypeChecker, Map[String, String])] {
 ///|
 /// A private inherent method wins over a callable field or trait method.
 /// Values prefer bindings and calls prefer functions. Both precede variants.
-/// Without checked names we cannot prove that a declaration is diagnostic only.
+/// Reserved package names (aliases, re-exports, types, traits, prelude/builtins)
+/// and unchecked packages stay conservative.
 fn stub_shadows_lookup(lookup : Option[(TypeChecker, Map[String, String])], d : Decl) -> Bool {
   match lookup {
     Some((tc, variants)) =>
       match d {
-        DFn(fd) => fd.receiver_type != "" || variants.contains(fd.name) || tc.consts.contains(fd.name)
-        DExternFn(ed) => variants.contains(ed.name) || tc.consts.contains(ed.name)
-        DConst(cd) => variants.contains(cd.name) || tc.fns.contains(cd.name) || tc.extern_fns.contains(cd.name)
+        DFn(fd) => fd.receiver_type != "" || variants.contains(fd.name) || tc.consts.contains(fd.name) || tc.extern_fns.contains(fd.name) || stub_name_reserved(tc, fd.name)
+        DExternFn(ed) => variants.contains(ed.name) || tc.consts.contains(ed.name) || tc.fns.contains(ed.name) || stub_name_reserved(tc, ed.name)
+        DConst(cd) => variants.contains(cd.name) || tc.fns.contains(cd.name) || tc.extern_fns.contains(cd.name) || stub_name_reserved(tc, cd.name)
         _ => true
       }
     None => true
@@ -6791,24 +6792,131 @@ let SHADOW_MARK : String = "// @pion-shadow "
 fn sig_shadow_lines(pkg : Package, tc : TypeChecker) -> String {
   let lookup = stub_lookup(tc)
   let names : Array[String] = []
+  let v_seen : Map[String, String] = Map([])
+  let v_reexp : Map[String, Bool] = Map([])
+  let v_dup : Map[String, Bool] = Map([])
+  let mut v_all = false
+  for k in tc.reexport_names {
+    match tc.reexports.get(k) {
+      Some(t) if t.kind == "enum" => match lookup_imported_pkg_transitive(tc, t.pkg) {
+        Some(ip) => match ip.tc.enums.get(t.name) {
+          Some(e) => { for v in e.decl.variants { v_reexp.set(v.name, true) } }
+          None => v_all = true
+        }
+        None => v_all = true
+      }
+      None => v_all = true
+      _ => ()
+    }
+  }
   for f in pkg.files {
     for d in f.decls {
       match d {
-        DFn(fd) if !fd.is_pub && stub_shadows_lookup(lookup, d) =>
-          names.push("fn:" + stub_fn_key(fd))
-        DConst(cd) if !cd.is_pub && stub_shadows_lookup(lookup, d) =>
-          names.push("let:" + cd.name)
-        DExternFn(ed) if !ed.is_pub && !ed.has_body && stub_shadows_lookup(lookup, d) =>
-          names.push("extern:" + ed.name)
+        DFn(fd) if !fd.is_pub && stub_shadows_lookup(lookup, d) => names.push("fn:" + stub_fn_key(fd))
+        DConst(cd) if !cd.is_pub && stub_shadows_lookup(lookup, d) => names.push("let:" + cd.name)
+        DExternFn(ed) if !ed.is_pub && !ed.has_body && stub_shadows_lookup(lookup, d) => names.push("extern:" + ed.name)
+        DEnum(ed) => {
+          for v in ed.variants {
+            if v_all || v_reexp.contains(v.name) { v_dup.set(v.name, true) }
+            else {
+              match v_seen.get(v.name) {
+                Some(prev) if prev != ed.name => v_dup.set(v.name, true)
+                None => v_seen.set(v.name, ed.name)
+                _ => ()
+              }
+            }
+          }
+        }
         _ => ()
       }
     }
   }
+  for vname in v_dup.keys() { names.push("variant:" + vname + "=" + tc.variant_to_enum.get(vname).unwrap_or("")) }
   if names.length() == 0 { return "" }
   sig_sort_strs_fast(names)
   let sb = StringBuilder()
-  for name in names {
-    sb.write_string(SHADOW_MARK + name + "\n")
+  for name in names { sb.write_string(SHADOW_MARK + name + "\n") }
+  sb.to_string()
+}
+
+///|
+pub fn sig_split_absent_key(k : String) -> (String, String) {
+  let mut cut2 = k.length() - 1
+  while cut2 >= 0 && k.code_unit_at(cut2) != 58 { cut2 = cut2 - 1 }
+  let mut cut1 = cut2 - 1
+  while cut1 >= 0 && k.code_unit_at(cut1) != 58 { cut1 = cut1 - 1 }
+  if cut1 > 0 && cut1 + 1 < cut2 && cut2 + 1 < k.length() { (slice_str(k, 0, cut1), slice_str(k, cut1 + 1, k.length())) } else { ("", "") }
+}
+
+///|
+pub fn sig_split_absent_spec(spec : String) -> (String, String) {
+  if spec.length() >= 3 && spec.code_unit_at(1) == 58 { (slice_str(spec, 0, 1), slice_str(spec, 2, spec.length())) } else { ("", "") }
+}
+
+///|
+pub fn sig_parse_absent_deps(text : String) -> Array[(String, String)] {
+  if !text.contains(ABSENT_MARK) { return [] }
+  let out : Array[(String, String)] = []
+  for line in split_lines(text) {
+    if starts_with_str(line, ABSENT_MARK) {
+      out.push(sig_split_absent_key(slice_str(line, ABSENT_MARK.length(), line.length())))
+    }
+  }
+  out
+}
+
+///|
+pub fn stub_has_top_level_name(stub_text : String, kind : String, mem : String) -> Bool {
+  if stub_text.length() == 0 || mem.length() == 0 || (kind != "a" && kind != "v") { return true }
+  let h = stub_head_at("x.pionstub", stub_text)
+  for items in [h.names, h.hidden] {
+    for item in items {
+      let (ik, key) = stub_name_decode(item)
+      if item.length() > 0 && (ik <= 0 || (kind == "a" && key == mem)) { return true }
+    }
+  }
+  let pr = parse_source("x.pionstub", stub_text)
+  if pr.diagnostics.length() > 0 { return true }
+  for d in pr.file.decls {
+    match d {
+      DFn(fd) if kind == "a" && fd.receiver_type == "" && fd.name == mem => return true
+      DExternFn(ed) if kind == "a" && ed.name == mem => return true
+      DConst(cd) if kind == "a" && cd.name == mem => return true
+      DEnum(ed) => { for v in ed.variants { if v.name == mem { return true } } }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+pub fn sig_absent_keys(tc : TypeChecker) -> Array[String] {
+  if tc.pkg_absent_deps.length() == 0 { return [] }
+  let keys = tc.pkg_absent_deps.keys()
+  sig_sort_strs_fast(keys)
+  keys
+}
+
+///|
+pub fn sig_absent_pairs_from_keys(keys : Array[String]) -> Array[(String, String)] {
+  if keys.length() == 0 { return [] }
+  let out : Array[(String, String)] = []
+  for k in keys { out.push(sig_split_absent_key(k)) }
+  out
+}
+
+///|
+pub fn sig_absent_pairs(tc : TypeChecker) -> Array[(String, String)] {
+  sig_absent_pairs_from_keys(sig_absent_keys(tc))
+}
+
+///|
+pub fn sig_absent_lines(tc : TypeChecker) -> String {
+  let keys = sig_absent_keys(tc)
+  if keys.length() == 0 { return "" }
+  let sb = StringBuilder()
+  for k in keys {
+    sb.write_string(ABSENT_MARK + k + "\n")
   }
   sb.to_string()
 }
@@ -6936,7 +7044,7 @@ fn emit_file_stub_with_syms(
         if prune_priv && !fd.is_pub && !fd.is_into && !keep_priv_fns.contains(stub_fn_key(fd)) {
           // Minimal name-only stub preserves E_PRIVATE_SYMBOL diagnostics while
           // avoiding complex parameter/return type resolution for unreachable privates.
-          let into = if exports_internals || stub_shadows_lookup(lookup, f.decls[di]) { names } else { hidden }
+          let into = if stub_shadows_lookup(lookup, f.decls[di]) { names } else { hidden }
           stub_names_add(into, if fd.is_unsafe { "u:" } else { "f:" }, stub_fn_key(fd))
           di = di + 1
           continue
@@ -7123,7 +7231,7 @@ fn emit_file_stub_with_syms(
       }
       DConst(cd) => {
         if prune_priv && !cd.is_pub && !keep_priv_consts.contains(cd.name) {
-          let into = if exports_internals || stub_shadows_lookup(lookup, f.decls[di]) { names } else { hidden }
+          let into = if stub_shadows_lookup(lookup, f.decls[di]) { names } else { hidden }
           stub_names_add(into, if cd.is_thread_local { "t:" } else { "l:" }, cd.name)
           di = di + 1
           continue

@@ -287,9 +287,245 @@ test "stub: only checked, unreachable private names leave the codegen key" {
     #|fn b() -> Int { 2 }
     #|fn c() -> Int { 3 }
     #|fn d() -> Int { 4 }
+    #|unsafe fn raw_g() -> Unit { () }
+    #|let k_g : Int = 7
+    #|#thread_local
+    #|let tls_g : Int = 9
   let g = ie_check("dep", "dep.pion", generic, [])
   let full = emit_pion_stub_ex_tc(g.pkg, g.tc, "", "")
-  assert_true(full.contains(NAMES_MARK + "f:a f:b f:c f:d\n") && !full.contains(HIDDEN_MARK), full)
+  let gcode = stub_codegen_text(full)
+  assert_true(full.contains(HIDDEN_MARK + "f:a f:b f:c f:d u:raw_g l:k_g t:tls_g\n") && !full.contains(NAMES_MARK), full)
+  assert_true(!gcode.contains("raw_g") && !gcode.contains("k_g") && !gcode.contains("tls_g") && !gcode.contains("f:a"), gcode)
+  let g_renamed =
+    #|pub fn id[T](x : T) -> T { x }
+    #|fn a2() -> Int { 1 }
+    #|fn b2() -> Int { 2 }
+    #|fn c2() -> Int { 3 }
+    #|fn d2() -> Int { 4 }
+    #|fn extra_g() -> Int { 5 }
+    #|unsafe fn raw_g2() -> Unit { () }
+    #|let k_g2 : Int = 7
+    #|#thread_local
+    #|let tls_g2 : Int = 9
+  let g2 = ie_check("dep", "dep.pion", g_renamed, [])
+  assert_eq(stub_codegen_text(emit_pion_stub_ex_tc(g2.pkg, g2.tc, "", "")), gcode)
+  let g_unchecked = emit_pion_stub(g.pkg)
+  assert_true(g_unchecked.contains(NAMES_MARK) && !g_unchecked.contains(HIDDEN_MARK), g_unchecked)
+  let g_parsed = ie_check("dep", "dep.pionstub", full, [])
+  assert_true(g_parsed.tc.diagnostics.length() == 0, "generic stub round-trip diagnostics")
+  assert_true(g_parsed.tc.fns.contains("a") && g_parsed.tc.consts.contains("k_g") && g_parsed.tc.thread_local_consts.contains("tls_g"), full)
+  assert_eq(emit_pion_stub_ex_tc(g_parsed.pkg, g_parsed.tc, "", ""), "")
+  let g_call = sp_check(g_parsed, "import \"dep\" as d\npub fn bad() -> Int { d::a() }\n")
+  let mut saw_priv = false
+  for diag in g_call.tc.diagnostics { if diag.code == "E_PRIVATE_SYMBOL" { saw_priv = true } }
+  assert_true(saw_priv, "calling hidden private fn in generic dep must emit E_PRIVATE_SYMBOL")
+}
+
+///|
+test "stub: generic exports keep reserved collisions in names and retained deps" {
+  let owner = ie_check("owner", "owner.pion", "pub enum OChoice { OPick(Int) }", [])
+  let jsrc =
+    #|pub trait WriteJson {
+    #|  write_json(self : Self, sb : StringBuilder) -> Unit
+    #|}
+    #|pub trait FromJson {
+    #|  fn read_json(r : Reader) -> Result[Self, DecodeError]
+    #|}
+    #|pub struct Reader { n : Int }
+    #|pub struct DecodeError { n : Int }
+    #|impl WriteJson for Int {
+    #|  fn write_json(self : Int, sb : StringBuilder) -> Unit { sb.write_string(self.to_string()) }
+    #|}
+    #|impl FromJson for Int {
+    #|  fn read_json(r : Reader) -> Result[Int, DecodeError] { Ok(r.n) }
+    #|}
+    #|pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] { Ok(()) }
+    #|pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] { Ok(false) }
+    #|pub fn Reader::key_is(self : Reader, k : String) -> Bool { false }
+    #|pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] { Ok(()) }
+    #|pub fn Reader::duplicate_key(self : Reader) -> DecodeError { DecodeError::{ n: self.n } }
+    #|pub fn Reader::missing_key(self : Reader, k : String) -> DecodeError { DecodeError::{ n: self.n } }
+    #|pub fn key_error(e : DecodeError, k : String) -> DecodeError { e }
+  let jprov = ie_check("json", "lib.pion", jsrc, [])
+  let src =
+    #|import "owner" as o
+    #|import "json"
+    #|pub use o::OChoice as OItem
+    #|pub struct Thing { v : Int }
+    #|pub enum Choice { Pick(Int) }
+    #|pub trait Score { fn score(self : Self) -> Int }
+    #|pub fn id[T](x : T) -> T { x }
+    #|pub fn foo(x : Int) -> Int { x }
+    #|pub extern "C" fn bar(x : Int) -> Int
+    #|pub let cb : (Int) -> Int = fn(x : Int) -> Int { x + 1 }
+    #|fn Pick(x : Int) -> Int { x }
+    #|let OPick : Int = 1
+    #|fn Thing::score(self : Thing) -> Int { self.v }
+    #|let foo : Int = 2
+    #|let bar : Int = 3
+    #|fn cb(x : Int) -> Int { x }
+    #|fn o() -> Int { 4 }
+    #|fn Thing() -> Int { 6 }
+    #|let Choice : Int = 7
+    #|let Score : Int = 8
+    #|fn min(a : Int, b : Int) -> Int { a }
+    #|fn include_str(s : String) -> String { s }
+    #|fn clean_unused() -> Int { 9 }
+    #|fn gen_dep() -> Int { 10 }
+    #|pub fn use_gen[T](x : T) -> (T, Int) { (x, gen_dep()) }
+    #|fn def_dep() -> Int { 11 }
+    #|pub fn use_def(x~ : Int = def_dep()) -> Int { x }
+    #|fn inl_dep() -> Int { 12 }
+    #|pub fn use_inl(x : Int) -> Int { x + inl_dep() }
+    #|fn leaf_opt(x : Int) -> Option[Int] { if x == 0 { into_abort() } else { Some(x) } }
+    #|fn into_abort() -> Never { abort("boom") }
+    #|pub fn use_leaf(x : Int) -> Option[Int] { leaf_opt(x) }
+    #|#into
+    #|fn Thing::into_gen[T](x : T) -> Thing { Thing::{ v: into_dep() } }
+    #|fn into_dep() -> Int { 13 }
+    #|pub fn use_into(x : Int) -> Thing { Thing::into_gen(x) }
+    #|#derive(Json)
+    #|pub struct Cfg {
+    #|  #json(default = cfg_def())
+    #|  port : Int
+    #|}
+    #|fn cfg_def() -> Int { 80 }
+  let cr = ie_check("dep", "dep.pion", src, [imported_pkg_new("owner", owner.tc), imported_pkg_new("json", jprov.tc)])
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  let code = stub_codegen_text(stub)
+  assert_true(stub.contains(HIDDEN_MARK + "f:clean_unused f:inl_dep\n"), stub)
+  assert_true(!code.contains("clean_unused") && !code.contains("inl_dep"), code)
+  for kept in ["f:Pick", "l:OPick", "f:Thing::score", "l:foo", "l:bar", "f:cb", "f:o", "f:Thing", "l:Choice", "l:Score", "f:min", "f:include_str"] {
+    assert_true(code.contains(kept), kept + "\n" + code)
+  }
+  for body_fn in ["fn gen_dep(", "fn def_dep(", "fn leaf_opt(", "fn into_abort(", "fn into_dep(", "fn cfg_def("] {
+    assert_true(code.contains(body_fn), body_fn + "\n" + code)
+  }
+  let sp = span_new("dep.pion", 0, 0)
+  assert_true(stub_shadows_lookup(stub_lookup(cr.tc), DConst(ConstDecl::{ is_pub: false, no_io: false, is_thread_local: false, name: "OItem", ty: TyMissing(sp), value: EUnit(sp), span: sp })), "reexport name must stay reserved")
+  let parsed = ie_check("dep", "dep.pionstub", stub, [imported_pkg_new("owner", owner.tc), imported_pkg_new("json", jprov.tc)])
+  assert_true(parsed.tc.diagnostics.length() == 0, check_result_to_json(parsed.tc.diagnostics))
+  assert_true(emit_pion_stub_ex_tc(parsed.pkg, parsed.tc, "", "").contains(HIDDEN_MARK + "f:clean_unused f:inl_dep\n"), "generic round-trip hidden")
+  let sig = emit_pionsig_tc(cr.pkg, cr.tc)
+  assert_true(sig.contains(SHADOW_MARK + "fn:min\n") && sig.contains(SHADOW_MARK + "fn:o\n") && !sig.contains(SHADOW_MARK + "fn:clean_unused"), sig)
+  assert_true(parse_pionsig(sig) is Ok(_), sig)
+  // Private `fn panic` stays in NAMES_MARK (and SHADOW_MARK), never HIDDEN_MARK.
+  let psrc = "pub fn id[T](x : T) -> T { x }\nfn p1() -> Int { 1 }\nfn p2() -> Int { 2 }\nfn p3() -> Int { 3 }\nfn panic(s : String) -> Int { 0 }\n"
+  let pcr = ie_check("dep", "dep.pion", psrc, [])
+  let pstub = emit_pion_stub_ex_tc(pcr.pkg, pcr.tc, "", "")
+  assert_true(pstub.contains(NAMES_MARK + "f:panic\n") && pstub.contains(HIDDEN_MARK + "f:p1 f:p2 f:p3\n"), pstub)
+  assert_true(emit_pionsig_tc(pcr.pkg, pcr.tc).contains(SHADOW_MARK + "fn:panic\n"), "panic shadow")
+}
+
+///|
+test "sig: absent cross-package fallback deps emit, parse, and check stubs" {
+  let dep_src =
+    #|pub fn pad1() -> Int { 1 }
+    #|pub fn pad2() -> Int { 2 }
+    #|pub fn pad3() -> Int { 3 }
+    #|pub fn pad4() -> Int { 4 }
+    #|pub let PubConst : Int = 7
+    #|pub struct Box { priv v : Int }
+    #|pub fn Box::only_method(self : Box) -> Int { self.v }
+    #|fn hidden_fn() -> Int { 1 }
+    #|unsafe fn hidden_u() -> Unit { () }
+    #|let hidden_l : Int = 2
+    #|#thread_local
+    #|let hidden_t : Int = 3
+    #|extern "C" fn priv_ext() -> Int
+    #|enum PrivE { PrivVar }
+    #|pub enum PubE { PubVar }
+  let dep = ie_check("pkg:dep", "dep.pion", dep_src, [])
+  let dep_stub = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  assert_true(stub_has_top_level_name("", "a", "x"), "empty stub fails closed")
+  assert_true(stub_has_top_level_name("pub fn (", "a", "x"), "bad stub fails closed")
+  assert_true(stub_has_top_level_name(dep_stub, "x", "pad1"), "unknown kind fails closed")
+  assert_true(stub_has_top_level_name("// @pion-names x:other\npub fn ok() -> Int { 1 }\n", "a", "get_score"), "unknown stub prefix fails closed (a)")
+  assert_true(stub_has_top_level_name("// @pion-names x:other\npub fn ok() -> Int { 1 }\n", "v", "PubVar"), "unknown stub prefix fails closed (v)")
+  assert_true(stub_has_top_level_name("// @pion-hidden zz:get_score\npub fn ok() -> Int { 1 }\n", "a", "get_score"), "multi-char hidden prefix fails closed (a)")
+  assert_true(stub_has_top_level_name("// @pion-hidden zz:get_score\npub fn ok() -> Int { 1 }\n", "v", "PubVar"), "multi-char hidden prefix fails closed (v)")
+  assert_true(stub_has_top_level_name("// @pion-hidden bare\npub fn ok() -> Int { 1 }\n", "a", "get_score"), "bare hidden item fails closed (a)")
+  assert_true(stub_has_top_level_name("// @pion-hidden bare\npub fn ok() -> Int { 1 }\n", "v", "PubVar"), "bare hidden item fails closed (v)")
+  assert_true(!stub_has_top_level_name("// @pion-hidden f:other \npub fn ok() -> Int { 1 }\n", "a", "get_score"), "empty trailing token ignored")
+  for hit in ["hidden_fn", "hidden_u", "hidden_l", "hidden_t", "priv_ext", "PrivVar", "PubVar", "pad1", "PubConst"] {
+    assert_true(stub_has_top_level_name(dep_stub, "a", hit), "expected a hit for " + hit + "\n" + dep_stub)
+  }
+  assert_true(!stub_has_top_level_name(dep_stub, "a", "only_method"), "method must not match top-level name")
+  assert_true(!stub_has_top_level_name(dep_stub, "a", "get_score"), "absent name must return false")
+  assert_true(stub_has_top_level_name(dep_stub, "v", "PrivVar") && stub_has_top_level_name(dep_stub, "v", "PubVar"), "v hits enum variants")
+  assert_true(!stub_has_top_level_name(dep_stub, "v", "PubConst") && !stub_has_top_level_name(dep_stub, "v", "hidden_fn") && !stub_has_top_level_name(dep_stub, "v", "pad1"), "v ignores non-variants")
+  let app_src =
+    #|import "pkg:dep" as Local
+    #|pub struct Local { n : Int }
+    #|pub fn Local::get_score() -> Int { 7 }
+    #|pub fn Local::PubConst() -> Int { 8 }
+    #|pub enum ELocal { Foo }
+    #|pub fn call_m() -> Int { Local::get_score() + Local::PubConst() }
+    #|pub fn fn_val() -> () -> Int { Local::get_score }
+    #|pub fn pat_const() -> Int { match 7 { Local::PubConst => 7; _ => 0 } }
+    #|pub fn pat_m() -> Int {
+    #|  let v : ELocal = ELocal::Foo
+    #|  match v {
+    #|    ELocal::Foo => 1
+    #|  }
+    #|}
+    #|pub fn normal() -> Int { Local::pad1() }
+  let app = check_source_files_with_imports("app", ["app.pion"], [app_src], [imported_pkg_new("pkg:dep", dep.tc)], true)
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  let sig = emit_pionsig_tc(app.pkg, app.tc)
+  assert_true(sig.contains(ABSENT_MARK + "pkg:dep:a:get_score\n"), sig)
+  assert_true(sig.contains(ABSENT_MARK + "pkg:dep:v:PubConst\n") && !sig.contains(ABSENT_MARK + "pkg:dep:a:PubConst"), sig)
+  assert_true(!sig.contains(ABSENT_MARK + "pkg:dep:a:pad1") && !sig.contains(ABSENT_MARK + "pkg:dep:v:pad1"), sig)
+  assert_true(parse_pionsig(sig) is Ok(_), sig)
+  assert_eq(sig_parse_absent_deps("pionsig v1\npkg app\n").length(), 0)
+  let parsed = sig_parse_absent_deps(sig)
+  assert_eq(parsed.length(), 2)
+  assert_eq(parsed[0].0, "pkg:dep")
+  assert_eq(parsed[0].1, "a:get_score")
+  assert_eq(parsed[1].0, "pkg:dep")
+  assert_eq(parsed[1].1, "v:PubConst")
+  assert_eq(sig_split_absent_key("no_colon").0, "")
+  assert_eq(sig_split_absent_key("pkg:dep").0, "")
+  assert_eq(sig_split_absent_key("pkg:dep:x:Foo").1, "x:Foo")
+  assert_eq(sig_split_absent_spec("a:get_score").0, "a")
+  assert_eq(sig_split_absent_spec("ab:get_score").0, "")
+  let pat_src =
+    #|import "pkg:dep" as Local
+    #|pub enum Local { Foo }
+    #|pub fn pat_m(v : Local) -> Int {
+    #|  match v {
+    #|    Local::Foo => 1
+    #|  }
+    #|}
+  let pat_app = check_source_files_with_imports("app", ["app.pion"], [pat_src], [imported_pkg_new("pkg:dep", dep.tc)], true)
+  assert_true(pat_app.diagnostics.length() == 0, check_result_to_json(pat_app.diagnostics))
+  assert_true(sig_absent_lines(pat_app.tc).contains(ABSENT_MARK + "pkg:dep:v:Foo\n"), sig_absent_lines(pat_app.tc))
+  // Private enum variant shadowing public, re-exported, or another enum emits @pion-shadow variant:.
+  let rex = ie_check("rex", "rex.pion", "pub enum ReE { ReVar }", [])
+  let sh_src =
+    #|import "rex" as r
+    #|pub use r::ReE as ReE
+    #|pub enum Visible { ShFoo; Bar }
+    #|enum Hidden { ShFoo; ReVar; SoloPriv }
+    #|enum PrivA { DupV }
+    #|enum PrivB { DupV }
+  let sh = ie_check("sh", "sh.pion", sh_src, [imported_pkg_new("rex", rex.tc)])
+  let sh_sig = emit_pionsig_tc(sh.pkg, sh.tc)
+  assert_true(sh_sig.contains(SHADOW_MARK + "variant:ShFoo=Hidden\n"), sh_sig)
+  assert_true(sh_sig.contains(SHADOW_MARK + "variant:ReVar=Hidden\n"), sh_sig)
+  assert_true(sh_sig.contains(SHADOW_MARK + "variant:DupV=PrivB\n"), sh_sig)
+  assert_true(!sh_sig.contains(SHADOW_MARK + "variant:DupV=PrivA"), sh_sig)
+  assert_true(!sh_sig.contains(SHADOW_MARK + "variant:SoloPriv"), sh_sig)
+  let hp_a = ie_check("hp", "hp.pion", "enum Hidden { Foo }\npub enum Visible { Foo }\n", [])
+  let hp_b = ie_check("hp", "hp.pion", "pub enum Visible { Foo }\nenum Hidden { Foo }\n", [])
+  let hp_sa = emit_pionsig_tc(hp_a.pkg, hp_a.tc)
+  let hp_sb = emit_pionsig_tc(hp_b.pkg, hp_b.tc)
+  assert_true(hp_sa.contains(SHADOW_MARK + "variant:Foo=Visible\n") && hp_sb.contains(SHADOW_MARK + "variant:Foo=Hidden\n") && hp_sa != hp_sb, hp_sa + "---\n" + hp_sb)
+  let pp_a = ie_check("pp", "pp.pion", "pub enum PubA { Shared }\npub enum PubB { Shared }\n", [])
+  let pp_b = ie_check("pp", "pp.pion", "pub enum PubB { Shared }\npub enum PubA { Shared }\n", [])
+  let pp_sa = emit_pionsig_tc(pp_a.pkg, pp_a.tc)
+  let pp_sb = emit_pionsig_tc(pp_b.pkg, pp_b.tc)
+  assert_true(pp_sa.contains(SHADOW_MARK + "variant:Shared=PubB\n") && pp_sb.contains(SHADOW_MARK + "variant:Shared=PubA\n") && pp_sa != pp_sb, pp_sa + "---\n" + pp_sb)
 }
 
 ///|

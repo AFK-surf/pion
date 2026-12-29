@@ -4909,12 +4909,21 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Last, private functions, methods and top-level bindings that no retained declaration reaches are names on at most two lines: `f:<function>`, `f:<Type>::<method>`, `u:` for an unsafe function, `l:<binding>`, `t:` for a `#thread_local` one, separated by spaces.
   An importer enters them as private `fn() -> Unit` functions and `Unit` bindings, for `E_PRIVATE_SYMBOL` diagnostics.
   `// @pion-hidden` holds those that only such a diagnostic depends on, and `drv_stub_hash` leaves the line out; `// @pion-names` holds those that can also hide another name, and is hashed.
-  In unchecked packages and packages exporting internals all are on the hashed line.
-  Private inherent methods and names matching local or re-exported enum constructors are on it because private lookup can take precedence over a trait method, callable field or constructor.
-  So are a private binding that shares a name with a function (including an extern function) and a private function that shares a name with a binding.
+  In unchecked packages all are on the hashed line.
+  In checked packages, including those exporting internals, unreachable private free functions and top-level bindings that cannot collide with another lookup stay on `// @pion-hidden`.
+  Private inherent methods and names matching local or re-exported enum constructors are on `// @pion-names` because private lookup can take precedence over a trait method, callable field or constructor.
+  So are a private binding that shares a name with a function (including an extern function) and a private function that shares a name with a binding or extern function.
+  Names that match an import alias, re-export, struct, enum, trait, value-lookup built-in, runtime primitive, compile-time embed, or reserved type name also stay on `// @pion-names`.
   Value lookup prefers the binding and call lookup prefers the function.
-  The checked `.pionsig` records these lookup dependencies as sorted `// @pion-shadow fn:[Receiver::]name`, `// @pion-shadow let:name` or `// @pion-shadow extern:name` comments, ignored by the API reader.
-  This includes private extern declarations without bodies when they shadow a binding or constructor.
+  The checked `.pionsig` records these lookup dependencies as sorted `// @pion-shadow fn:[Receiver::]name`, `// @pion-shadow let:name`, `// @pion-shadow extern:name` or `// @pion-shadow variant:<variant>=<owner>` comments, ignored by the API reader.
+  This includes private extern declarations without bodies when they shadow a binding or constructor, and any enum variant that collides with a re-exported or sibling enum variant in the same package (or any local variant when a re-export cannot be resolved), recording its winning owner enum.
+  When an importer writes `Q::m` where `Q` aliases an imported package and falls back to a local method, static impl, trait, or enum variant, the importer records that negative dependency as a sorted `// @pion-absent <pkg>:<kind>:<mem>` line in its `.pionsig` (and `check-tests` marker, or `ABSENT\t<pkg>\t<kind>:<mem>` in `testmeta`), ignored by `parse_pionsig`.
+  Here `<kind>` is `v` when only an enum variant could change the fallback (variant pattern shorthand or call fallback after matching a package binding), and `a` when any top-level member (private or public function, extern function, binding, or enum variant) could.
+  `testmeta` merges negative dependencies from both the test view and the production view (re-checking production sources when `dev_deps` is non-empty, or reading the production `.pionsig` built by the workspace DAG).
+  Before accepting a cached `check`, `check --include-tests`, `lint` dependency check, `query types`, `check --server`, `build`, or `testmeta` hit, the driver checks every recorded `(pkg, kind, mem)` against `pkg`'s current `.pionstub` (`stub_has_top_level_name`).
+  Kind `v` checks `DEnum` variants only, while kind `a` also checks `// @pion-names`, `// @pion-hidden`, and top-level declarations.
+  Missing, empty, or unparseable stubs, unknown `<kind>` values, and unknown `// @pion-names`/`// @pion-hidden` entry prefixes fail closed, forcing a miss when `mem` has appeared.
+  Packages with recorded negative dependencies skip selective per-file re-checking (`.asks`) and do not reuse an `.asks` record whose `.pionsig` carries `// @pion-absent `, falling back to a full package check.
   `stub_codegen_text`, the text `drv_stub_hash` hashes, leaves out whole header lines only, by their mark: of the two lines of names `// @pion-hidden`, never `// @pion-names`.
   Setting `PION_STRICT_STUB=1` turns any `.pionstub` round-trip parse failure or unexpected empty stub on a package with `>= 4` non-generic functions into a hard `E_INTERNAL_STUB` error instead of falling back to an empty stub,
   and so does a stub that does not type-check as dependents load it (the package's own imports, `.pionstub` path), which without it every dependent would silently drop for the package's source;
