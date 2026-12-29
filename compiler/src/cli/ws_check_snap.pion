@@ -1,0 +1,271 @@
+///| Single-file clean workspace check snapshot in `<cache_dir>/hstat/`.
+///| Stable files verify `stat_fp`; stable dirs verify `(lpath_id, chg_ms)`;
+///| racy entries verify content SHA-256 / sorted listing and self-upgrade.
+
+///|
+let WSCHECK_MAGIC : String = "wscheck-v2"
+
+///|
+fn drv_wscheck_enabled(world : World) -> Bool {
+  env_get(world, "PION_CACHE_DIR") != Some("") &&
+  drv_env_str(world, "PION_TRACE_CAS") != "1" && drv_env_str(world, "PION_CAS_TRACE") != "1"
+}
+
+///|
+fn drv_wscheck_has_ctrl(s : String) -> Bool { s.contains("\t") || s.contains("\n") || s.contains("\r") }
+
+///|
+fn drv_wscheck_hex_i64(s : String, a : Int, b : Int) -> Int64 {
+  let mut acc = 0L
+  let mut i = a
+  while i < b {
+    let c = str_code_at(s, i)
+    let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { return -1L }
+    acc = acc * 16L + d.to_int64()
+    i = i + 1
+  }
+  if b > a { acc } else { -1L }
+}
+
+///|
+fn drv_wscheck_fp_chg_ms(fp : String) -> Int64 {
+  let n = fp.length()
+  let mut col = 0
+  let mut p4 = -1
+  let mut p5 = -1
+  let mut i = 2
+  while i < n {
+    if str_code_at(fp, i) == 58 {
+      col = col + 1
+      if col == 3 { p4 = i + 1 } else if col == 4 { p5 = i + 1 }
+    }
+    i = i + 1
+  }
+  if p4 < 0 || p5 < 0 { return -1L }
+  let m = drv_wscheck_hex_i64(fp, p4, p5 - 1)
+  let c = drv_wscheck_hex_i64(fp, p5, n)
+  if m < 0L || c < 0L { -1L } else { (if m >= c { m } else { c }) / 1000000L }
+}
+
+///|
+fn drv_wscheck_rel(rp : String, root : String, p : String) -> String {
+  if p == root { "." } else if drv_starts_with(p, rp) { slice_str(p, rp.length(), p.length()) } else { p }
+}
+
+///|
+fn drv_wscheck_abs(rp : String, root : String, s : String) -> String {
+  if s == "." { root } else if drv_starts_with(s, "/") { s } else { rp + s }
+}
+
+///|
+fn drv_wscheck_key(
+  world : World, g : DrvTestDirGroup, only_pkgs : Array[String], exclude_pkgs : Array[String],
+  locked : Bool, offline : Bool, active_target : String, include_tests : Bool, all_workspace : Bool,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string(WSCHECK_MAGIC + "\n")
+  drv_ws_stat_key_append(sb, drv_compute_self_fp(world, "check-v1"))
+  drv_ws_stat_key_append(sb, g.root_canon)
+  sb.write_string((if all_workspace { "1" } else { "0" }) + (if include_tests { "1" } else { "0" }) +
+    (if locked { "1" } else { "0" }) + (if offline { "1" } else { "0" }) + (if g.all_members { "1\n" } else { "0\n" }))
+  drv_ws_stat_key_append(sb, active_target)
+  let gs : Array[Array[String]] = [g.explicit_member_dirs, only_pkgs, exclude_pkgs]
+  for xs in gs { sb.write_string(xs.length().to_string() + "\n"); for x in xs { drv_ws_stat_key_append(sb, x) } }
+  for k in ["PION_DEP_CACHE_DIR", "PION_GIT_CACHE_DIR", "PION_REGISTRY_CACHE_DIR", "PION_REGISTRY",
+    "PION_SRC", "PION_PREBUILT_MIRROR", "PION_TEST_EMBED_SWAP", "PION_TEST_EMBED_REQS_MISMATCH", "HOME"] {
+    match env_get(world, k) {
+      Some(v) => { sb.write_string("1:"); drv_ws_stat_key_append(sb, v) }
+      None => sb.write_string("0:\n")
+    }
+  }
+  drv_sha256_str(sb.to_string())
+}
+
+///|
+fn drv_wscheck_path(cache_dir : String, key : String) -> String {
+  cache_dir + "/hstat/wscheck-" + drv_prefix16(key) + ".snap"
+}
+
+///|
+fn drv_wscheck_sha256_fd(path : String, racy_ms : Int64) -> Option[(String, String)] {
+  let ptr = unsafe { c_cli_sha256_file_with_fp(drv_cpath(path), racy_ms) }
+  if ptr_is_null(ptr) { return None }
+  let raw = unsafe { cstr_to_str(ptr) }
+  unsafe { ptr_free(ptr) }
+  let tab = drv_find_substr(raw, "\t", 0)
+  if tab < 0 { return None }
+  let h = slice_str(raw, tab + 1, raw.length())
+  if h.length() != 64 || !drv_is_lower_hex_slice(h, 0, 64) { None } else { Some((slice_str(raw, 0, tab), h)) }
+}
+
+///|
+fn drv_wscheck_dir_list_key(world : World, dir : String) -> Option[String] {
+  let names = drv_cli_list_dir_exact(world, dir)?
+  for nm in names { if drv_wscheck_has_ctrl(nm) { return None } }
+  drv_sort_strings(names)
+  let sb = StringBuilder()
+  sb.write_string(names.length().to_string() + ":")
+  for i, nm in names { if i > 0 { sb.write_string("/") }; sb.write_string(nm) }
+  Some(sb.to_string())
+}
+
+///|
+fn drv_wscheck_dir_racy_ms(racy_ms : Int64, dir : String, chg_ms : Int64) -> Int64 {
+  if racy_ms <= 0L { 20L }
+  else if racy_ms < 5000L && chg_ms % 1000L == 0L && (unsafe { c_cli_lpath_is_coarse(drv_cpath(dir)) }) != 0 { 5000L }
+  else { racy_ms }
+}
+
+///|
+fn drv_wscheck_file_row(world : World, rp : String, p : String, racy_ms : Int64, start_ms : Int64) -> Option[String] {
+  if drv_wscheck_has_ctrl(p) { return None }
+  let fp = match drv_cli_stat_fp(world, p) { Some(v) if v.length() > 2 => v; _ => return None }
+  let chg = drv_wscheck_fp_chg_ms(fp)
+  if chg < 0L || chg >= start_ms { return None }
+  if str_code_at(fp, 0) == 115 && str_code_at(fp, 1) == 58 { return Some("S\t" + rp + "\t" + slice_str(fp, 2, fp.length())) }
+  if str_code_at(fp, 0) == 114 && str_code_at(fp, 1) == 58 {
+    let (fd_fp, h) = drv_wscheck_sha256_fd(p, racy_ms)?
+    return Some(if fd_fp.length() > 0 { "S\t" + rp + "\t" + fd_fp } else { "R\t" + rp + "\t" + h })
+  }
+  None
+}
+
+///|
+fn drv_wscheck_dir_row(world : World, rp : String, d : String, racy_ms : Int64, start_ms : Int64) -> Option[String] {
+  if drv_wscheck_has_ctrl(d) { return None }
+  let id = match drv_cli_lpath_identity(d) { Some(v) if drv_starts_with(v, "d:") => v; _ => return None }
+  let chg1 = unsafe { c_cli_lpath_change_ms(drv_cpath(d)) }
+  if chg1 < 0L || chg1 >= start_ms { return None }
+  let now_ms = clock_now_ms(world)
+  if now_ms >= chg1 && now_ms - chg1 > drv_wscheck_dir_racy_ms(racy_ms, d, chg1) {
+    return Some("D\t" + rp + "\t" + id + "\t" + chg1.to_string())
+  }
+  let lkey = drv_wscheck_dir_list_key(world, d)?
+  if (unsafe { c_cli_lpath_change_ms(drv_cpath(d)) }) != chg1 || drv_cli_lpath_identity(d) != Some(id) { return None }
+  Some("L\t" + rp + "\t" + id + "\t" + lkey)
+}
+
+///|
+fn drv_wscheck_try_hit(world : World, snap_path : String, key : String) -> Bool {
+  if !drv_is_regular_file(snap_path) { return false }
+  let txt = match fs_read_if_exists(world, snap_path) { Ok(Some(t)) => t; _ => return false }
+  let lines = drv_split_lines(txt)
+  let n = lines.length()
+  if n < 6 || lines[0] != WSCHECK_MAGIC || lines[1] != key || lines[n - 1] != "end" { return false }
+  let root = lines[2]
+  if root.length() == 0 || lines[3].to_int() != Some(n - 5) { return false }
+  let rpre = if drv_ends_with(root, "/") { root } else { root + "/" }
+  let (racy_ms, now_ms) = (drv_cli_stat_racy_ms(world), clock_now_ms(world))
+  let mut upgraded = false
+  for i in 4..<(n - 1) {
+    let c = drv_ws_split_tab(lines[i])
+    if c.length() < 2 { return false }
+    let p = drv_wscheck_abs(rpre, root, c[1])
+    if c[0] == "S" && c.length() == 3 {
+      if drv_cli_stat_fp(world, p) != Some("s:" + c[2]) { return false }
+    } else if c[0] == "R" && c.length() == 3 {
+      match drv_wscheck_sha256_fd(p, racy_ms) {
+        Some((fd_fp, h)) if h == c[2] => if fd_fp.length() > 0 { lines[i] = "S\t" + c[1] + "\t" + fd_fp; upgraded = true }
+        _ => return false
+      }
+    } else if c[0] == "D" && c.length() == 4 {
+      let chg = drv_parse_nonneg_int64(c[3], -1L)
+      if chg < 0L || drv_cli_lpath_identity(p) != Some(c[2]) || (unsafe { c_cli_lpath_change_ms(drv_cpath(p)) }) != chg ||
+      now_ms < chg || now_ms - chg <= drv_wscheck_dir_racy_ms(racy_ms, p, chg) { return false }
+    } else if c[0] == "L" && c.length() == 4 {
+      let chg1 = unsafe { c_cli_lpath_change_ms(drv_cpath(p)) }
+      if drv_cli_lpath_identity(p) != Some(c[2]) || drv_wscheck_dir_list_key(world, p) != Some(c[3]) ||
+      (unsafe { c_cli_lpath_change_ms(drv_cpath(p)) }) != chg1 || drv_cli_lpath_identity(p) != Some(c[2]) { return false }
+      if chg1 >= 0L && now_ms >= chg1 && now_ms - chg1 > drv_wscheck_dir_racy_ms(racy_ms, p, chg1) {
+        lines[i] = "D\t" + c[1] + "\t" + c[2] + "\t" + chg1.to_string(); upgraded = true
+      }
+    } else if c[0] == "A" && c.length() == 2 { if drv_lstat_kind(p) != 0 { return false } } else { return false }
+  }
+  if upgraded {
+    let sb = StringBuilder()
+    for ln in lines { sb.write_string(ln); sb.write_string("\n") }
+    let _ = drv_write_cas_text_atomic(world, snap_path, sb.to_string())
+  }
+  true
+}
+
+///|
+fn drv_wscheck_save(
+  world : World, snap_path : String, cache_dir : String, key : String, g : DrvTestDirGroup,
+  ws : DrvWsLoad, test_sel : Array[Bool], test_paths : Array[String], glob_dirs : Array[String],
+  all_workspace : Bool, include_tests : Bool, start_ms : Int64,
+) -> Unit {
+  if drv_wscheck_has_ctrl(g.root_canon) { return }
+  let root = g.root_canon
+  let rpre = if drv_ends_with(root, "/") { root } else { root + "/" }
+  let racy_ms = drv_cli_stat_racy_ms(world)
+  let seen : Map[String, Bool] = Map([])
+  let rows : Array[String] = []
+  let norm = fn(raw : String) -> String { drv_normalize_path(drv_abs_path(world, raw)) }
+  let add_f = fn(raw : String) -> Bool {
+    if raw.length() == 0 { return true }
+    let p = norm(raw)
+    if seen.contains("F:" + p) { return true }
+    seen.set("F:" + p, true)
+    match drv_wscheck_file_row(world, drv_wscheck_rel(rpre, root, p), p, racy_ms, start_ms) { Some(r) => { rows.push(r); true }; None => false }
+  }
+  let add_d = fn(raw : String) -> Bool {
+    if raw.length() == 0 { return true }
+    let d = norm(raw)
+    if seen.contains("D:" + d) { return true }
+    seen.set("D:" + d, true)
+    match drv_wscheck_dir_row(world, drv_wscheck_rel(rpre, root, d), d, racy_ms, start_ms) { Some(r) => { rows.push(r); true }; None => false }
+  }
+  let add_a = fn(raw : String) -> Bool {
+    if raw.length() == 0 { return true }
+    let p = norm(raw)
+    if drv_wscheck_has_ctrl(p) { return false }
+    if seen.contains("A:" + p) { return true }
+    seen.set("A:" + p, true)
+    if drv_lstat_kind(p) != 0 { return false }
+    rows.push("A\t" + drv_wscheck_rel(rpre, root, p)); true
+  }
+  let add_da = fn(d : String) -> Bool { if d.length() == 0 { true } else if drv_lstat_kind(d) == 0 { add_a(d) } else { add_d(d) } }
+  if !add_d(root) { return }
+  for d in glob_dirs { if !add_da(d) { return } }
+  for mp in ws.manifest_paths { if !add_f(mp) { return } }
+  if ws.lock_path.length() > 0 && !(if ws.lock_existed { add_f(ws.lock_path) } else { add_a(ws.lock_path) }) { return }
+  for d in ws.scanned_dirs { if !add_da(d) { return } }
+  for d in ws.rec_scanned_dirs { if !add_da(d) { return } }
+  for nd in ws.nodes { if !add_d(nd.dir) { return }; for p in nd.paths { if !add_f(p) { return } } }
+  if include_tests {
+    for tp in test_paths { if !add_f(tp) { return } }
+    for ni, sel in test_sel {
+      if sel && ni < ws.nodes.length() {
+        let tdir = drv_join_path(ws.nodes[ni].dir, "tests")
+        if drv_lstat_kind(tdir) == 0 { if !add_a(tdir) { return } } else {
+          let tmf = drv_join_path(tdir, "pion.toml")
+          if !add_d(tdir) || !(if drv_lstat_kind(tmf) == 0 { add_a(tmf) } else { add_f(tmf) }) { return }
+        }
+      }
+    }
+  }
+  if all_workspace {
+    let mut repo = root
+    while repo != "" {
+      let dot = drv_join_path(repo, ".git")
+      if drv_lstat_kind(dot) == 0 { if !add_a(dot) { return } } else {
+        let gdir = if fs_is_dir(world, dot) { dot } else {
+          if !add_f(dot) { return }
+          match fs_read(world, dot) { Ok(t) if drv_starts_with(t, "gitdir:") => drv_resolve_rel_path(repo, slice_str(t, 7, t.length()).trim()); _ => return }
+        }
+        let idx = drv_join_path(gdir, "index")
+        if !(if drv_lstat_kind(idx) == 0 { add_a(idx) } else { add_f(idx) }) { return }
+        break
+      }
+      repo = drv_parent_dir(repo)
+    }
+  }
+  if rows.length() == 0 { return }
+  let out = StringBuilder()
+  out.write_string(WSCHECK_MAGIC + "\n" + key + "\n" + root + "\n" + rows.length().to_string() + "\n")
+  for row in rows { out.write_string(row); out.write_string("\n") }
+  out.write_string("end\n")
+  let _ = fs_mkdir_p(world, cache_dir + "/hstat")
+  let _ = drv_write_cas_text_atomic(world, snap_path, out.to_string())
+}

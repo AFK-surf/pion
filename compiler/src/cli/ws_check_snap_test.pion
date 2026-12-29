@@ -1,0 +1,441 @@
+///| Tests for single-file workspace check snapshots (`ws_check_snap.pion`)
+///| and `drv_fp_sha256_stat_cached` (`ws_load.pion`).
+
+///|
+fn wscheck_test_dir(w : World, tag : String) -> String {
+  match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/" + tag) {
+    Ok(d) => drv_canon_dir(w, d)
+    Err(e) => panic(e)
+  }
+}
+
+///|
+fn wscheck_test_write(w : World, path : String, content : String) -> Unit {
+  let _ = fs_mkdir_p(w, drv_parent_dir(path))
+  match fs_write(w, path, content) {
+    Ok(_) => ()
+    Err(e) => panic("write failed " + path + ": " + e)
+  }
+}
+
+///|
+fn wscheck_test_make_ws(w : World, ws : String) -> Unit {
+  wscheck_test_write(
+    w,
+    ws + "/pion.toml",
+    "[workspace]\nmembers = [\"pkgs/*\"]\n",
+  )
+  wscheck_test_write(
+    w,
+    ws + "/pkgs/hub/pion.toml",
+    "[package]\nname = \"hub\"\nversion = \"0.1.0\"\n",
+  )
+  wscheck_test_write(
+    w,
+    ws + "/pkgs/hub/lib.pion",
+    "pub fn hub_val() -> Int {\n  100\n}\n",
+  )
+  wscheck_test_write(
+    w,
+    ws + "/pkgs/mid/pion.toml",
+    "[package]\nname = \"mid\"\nversion = \"0.1.0\"\n\n[dependencies]\nhub = { path = \"../hub\" }\n",
+  )
+  wscheck_test_write(
+    w,
+    ws + "/pkgs/mid/lib.pion",
+    "import \"hub\"\npub fn mid_val() -> Int {\n  hub::hub_val() + 10\n}\n",
+  )
+  wscheck_test_write(
+    w,
+    ws + "/pkgs/leaf/pion.toml",
+    "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n",
+  )
+  wscheck_test_write(
+    w,
+    ws + "/pkgs/leaf/lib.pion",
+    "import \"mid\"\npub fn leaf_val() -> Int {\n  mid::mid_val() + 1\n}\n",
+  )
+  wscheck_test_write(
+    w,
+    ws + "/pkgs/leaf/leaf_test.pion",
+    "test \"leaf\" {\n  assert(leaf_val() == 111, \"leaf\")\n}\n",
+  )
+}
+
+///|
+fn wscheck_test_restore_env(k : String, prev : Option[String]) -> Unit {
+  match prev {
+    Some(v) => drv_setenv(k, v)
+    None => drv_unsetenv(k)
+  }
+}
+
+///|
+fn wscheck_test_group(ws : String) -> DrvTestDirGroup {
+  DrvTestDirGroup::{
+    root_dir: ws,
+    root_canon: ws,
+    all_members: true,
+    explicit_root_dirs: [],
+    explicit_member_dirs: [],
+    explicit_seen: Map([]),
+    slot_indices: [0],
+    slot_member_canons: [""],
+  }
+}
+
+///|
+fn wscheck_test_save_now(
+  w : World,
+  ws : String,
+  cache : String,
+  include_tests : Bool,
+  target : String,
+  only_pkgs : Array[String],
+  exclude_pkgs : Array[String],
+) -> (String, String, Int) {
+  let g = wscheck_test_group(ws)
+  let glob_dirs : Array[String] = []
+  let loaded = match drv_load_workspace_roots_target(
+    w,
+    ws,
+    [],
+    false,
+    false,
+    "",
+    target,
+    if include_tests { 2 } else { 0 },
+    all_ws_members=true,
+    glob_dirs_out=Some(glob_dirs),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("load ws failed: " + e)
+  }
+  let test_sel : Array[Bool] = []
+  let test_paths : Array[String] = []
+  for nd in loaded.nodes {
+    let sel = include_tests && drv_check_pkg_tests_local(nd)
+    test_sel.push(sel)
+    if sel {
+      let ts : Array[String] = []
+      let _ = drv_append_test_sources_for(w, nd.dir, nd.target_rules, target, test_paths, ts, unsafe_policy=nd.unsafe_policy)
+    }
+  }
+  let key = drv_wscheck_key(w, g, only_pkgs, exclude_pkgs, false, false, target, include_tests, true)
+  let snap_path = drv_wscheck_path(cache, key)
+  let warns : Array[String] = []
+  let unch : Array[Int] = []
+  let snap_ok : Array[Bool] = []
+  let diags = drv_ws_diagnostics_cached_ex(
+    w,
+    loaded.nodes,
+    0,
+    None,
+    None,
+    None,
+    if include_tests { test_sel } else { [] },
+    target,
+    unch,
+    loaded.src_test_counts,
+    out_snap_ok=Some(snap_ok),
+  )
+  let n_diags = diags.length()
+  if n_diags == 0 && warns.length() == 0 && snap_ok.length() == 1 && snap_ok[0] {
+    drv_wscheck_save(
+      w,
+      snap_path,
+      cache,
+      key,
+      g,
+      loaded,
+      test_sel,
+      test_paths,
+      glob_dirs,
+      true,
+      include_tests,
+      clock_now_ms(w) + 1L,
+    )
+  }
+  (snap_path, key, n_diags)
+}
+
+///|
+fn wscheck_test_check_count(
+  w : World,
+  ws : String,
+  include_tests : Bool,
+  target : String,
+  only_pkgs : Array[String],
+  exclude_pkgs : Array[String],
+) -> Result[Int, String] {
+  let warns : Array[String] = []
+  let unch : Array[Int] = []
+  let unl : Array[DrvUnlisted] = []
+  match drv_collect_check_diags(
+    w,
+    [ws],
+    only_pkgs,
+    exclude_pkgs,
+    0,
+    false,
+    false,
+    target,
+    warns,
+    include_tests,
+    unch,
+    all_workspace=true,
+    unlisted_out=unl,
+  ) {
+    Ok(ds) => Ok(ds.length())
+    Err(e) => Err(e)
+  }
+}
+
+///|
+test "wscheck snap: invalidates on same-len edits, new files, new members, deletions, and manifest edits" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let base = wscheck_test_dir(w, "wscheck-inv")
+  let ws = base + "/ws"
+  let cache = base + "/cache"
+  let prev_cache = env_get(w, "PION_CACHE_DIR")
+  let prev_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_CACHE_DIR", cache)
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  wscheck_test_make_ws(w, ws)
+
+  // Save clean snapshot (exercises S rows via racy_ms=0 tick wait) and confirm hit.
+  let (snap_path, key, n0) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n0, 0)
+  assert_true(drv_is_regular_file(snap_path), "expected snapshot file")
+  assert_true(drv_wscheck_try_hit(w, snap_path, key), "expected clean hit")
+
+  // Zero worktree pollution.
+  assert_eq(drv_lstat_kind(ws + "/target"), 0)
+  assert_eq(drv_lstat_kind(ws + "/_build"), 0)
+  assert_eq(drv_lstat_kind(ws + "/.cache"), 0)
+
+  // 1a. Same-byte-length edit in leaf introducing type error.
+  let leaf_ok = fs_read(w, ws + "/pkgs/leaf/lib.pion").unwrap_or("")
+  let leaf_bad = leaf_ok.replace("1", "\"x\"")
+  // Keep exact byte length: "1" (1B) -> "\"x\"" is 3B; swap "+ 1" (3B) -> "+\"x\"" (4B)?
+  // Use "mid::mid_val() + 1" -> "mid::mid_val() + x" (same length!).
+  let leaf_same = leaf_ok.replace("+ 1", "+ x")
+  assert_eq(leaf_same.length(), leaf_ok.length())
+  let _ = leaf_bad
+  wscheck_test_write(w, ws + "/pkgs/leaf/lib.pion", leaf_same)
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key), "same-len leaf edit must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []).unwrap_or(0) > 0, "leaf error must report")
+  wscheck_test_write(w, ws + "/pkgs/leaf/lib.pion", leaf_ok)
+
+  // 1b. Same-byte-length edit in hub and mid.
+  let (_, key2, n2) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n2, 0)
+  let hub_ok = fs_read(w, ws + "/pkgs/hub/lib.pion").unwrap_or("")
+  let hub_same = hub_ok.replace("100", "bad")
+  assert_eq(hub_same.length(), hub_ok.length())
+  wscheck_test_write(w, ws + "/pkgs/hub/lib.pion", hub_same)
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key2), "same-len hub edit must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []).unwrap_or(0) > 0, "hub error must report")
+  wscheck_test_write(w, ws + "/pkgs/hub/lib.pion", hub_ok)
+
+  let mid_ok = fs_read(w, ws + "/pkgs/mid/lib.pion").unwrap_or("")
+  let mid_same = mid_ok.replace("+ 10", "+ xx")
+  assert_eq(mid_same.length(), mid_ok.length())
+  let (_, key3, n3) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n3, 0)
+  wscheck_test_write(w, ws + "/pkgs/mid/lib.pion", mid_same)
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key3), "same-len mid edit must invalidate")
+  wscheck_test_write(w, ws + "/pkgs/mid/lib.pion", mid_ok)
+
+  // 1c. Test file edit caught under --include-tests.
+  let test_ok = fs_read(w, ws + "/pkgs/leaf/leaf_test.pion").unwrap_or("")
+  let test_same = test_ok.replace("111", "xxx")
+  assert_eq(test_same.length(), test_ok.length())
+  let (_, key4, n4) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n4, 0)
+  wscheck_test_write(w, ws + "/pkgs/leaf/leaf_test.pion", test_same)
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key4), "same-len test edit must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []).unwrap_or(0) > 0, "test error must report")
+  wscheck_test_write(w, ws + "/pkgs/leaf/leaf_test.pion", test_ok)
+
+  // 2a. Add broken new .pion file in existing package dir.
+  let (_, key5, n5) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n5, 0)
+  wscheck_test_write(w, ws + "/pkgs/leaf/extra.pion", "pub fn oops() -> Int { \"bad\" }\n")
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key5), "new file in pkg dir must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []).unwrap_or(0) > 0, "new file error must report")
+  let _ = fs_remove(w, ws + "/pkgs/leaf/extra.pion")
+
+  // 2b. Create previously absent src/ dir with broken .pion file.
+  let (_, key6, n6) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n6, 0)
+  wscheck_test_write(w, ws + "/pkgs/hub/src/new_sub.pion", "pub fn broken() -> Int { nope }\n")
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key6), "new src/ dir must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []).unwrap_or(0) > 0, "new src/ error must report")
+  drv_rm_rf(w, ws + "/pkgs/hub/src")
+
+  // 2c. Create previously absent tests/ dir with broken *_test.pion file.
+  let (_, key7, n7) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n7, 0)
+  wscheck_test_write(w, ws + "/pkgs/hub/tests/bad_test.pion", "test \"b\" { let x : Int = \"z\" }\n")
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key7), "new tests/ dir must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []).unwrap_or(0) > 0, "new tests/ error must report")
+  drv_rm_rf(w, ws + "/pkgs/hub/tests")
+
+  // 2d. Add new workspace member under pkgs/*.
+  let (_, key8, n8) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n8, 0)
+  wscheck_test_write(w, ws + "/pkgs/znew/pion.toml", "[package]\nname = \"znew\"\nversion = \"0.1.0\"\n")
+  wscheck_test_write(w, ws + "/pkgs/znew/lib.pion", "pub fn bad() -> Int { \"no\" }\n")
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key8), "new member dir must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []).unwrap_or(0) > 0, "new member error must report")
+  drv_rm_rf(w, ws + "/pkgs/znew")
+
+  // 3a. Delete referenced file.
+  let (_, key9, n9) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n9, 0)
+  let _ = fs_remove(w, ws + "/pkgs/hub/lib.pion")
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key9), "deleted file must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []).unwrap_or(0) > 0, "deleted file error must report")
+  wscheck_test_write(w, ws + "/pkgs/hub/lib.pion", hub_ok)
+
+  // 3b. Modify pion.toml.
+  let (_, key10, n10) = wscheck_test_save_now(w, ws, cache, true, "amd64_sysv", [], [])
+  assert_eq(n10, 0)
+  let mf_ok = fs_read(w, ws + "/pkgs/mid/pion.toml").unwrap_or("")
+  wscheck_test_write(w, ws + "/pkgs/mid/pion.toml", mf_ok + "missing = { path = \"../nope\" }\n")
+  assert_true(!drv_wscheck_try_hit(w, snap_path, key10), "manifest edit must invalidate")
+  assert_true(wscheck_test_check_count(w, ws, true, "amd64_sysv", [], []) is Err(_), "broken manifest must error")
+  wscheck_test_write(w, ws + "/pkgs/mid/pion.toml", mf_ok)
+
+  wscheck_test_restore_env("PION_CACHE_DIR", prev_cache)
+  wscheck_test_restore_env("PION_TEST_STAT_RACY_MS", prev_racy)
+  drv_rm_rf(w, base)
+}
+
+///|
+test "wscheck snap: isolates flags, env, failed checks, corrupt/symlink snaps, and empty cache" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let base = wscheck_test_dir(w, "wscheck-iso")
+  let ws = base + "/ws"
+  let cache_a = base + "/cache_a"
+  let cache_b = base + "/cache_b"
+  let prev_cache = env_get(w, "PION_CACHE_DIR")
+  let prev_salt = env_get(w, "PION_CACHE_SALT")
+  let prev_dep = env_get(w, "PION_DEP_CACHE_DIR")
+  let prev_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_CACHE_DIR", cache_a)
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  wscheck_test_make_ws(w, ws)
+
+  // Key separation for --include-tests, --target, --exclude, PION_CACHE_SALT, PION_DEP_CACHE_DIR.
+  let g = wscheck_test_group(ws)
+  let k_base = drv_wscheck_key(w, g, [], [], false, false, "amd64_sysv", true, true)
+  let k_notest = drv_wscheck_key(w, g, [], [], false, false, "amd64_sysv", false, true)
+  let k_wasm = drv_wscheck_key(w, g, [], [], false, false, "wasm32", true, true)
+  let k_excl = drv_wscheck_key(w, g, [], ["leaf"], false, false, "amd64_sysv", true, true)
+  let k_pkg = drv_wscheck_key(w, g, ["leaf"], [], false, false, "amd64_sysv", true, false)
+  assert_true(k_base != k_notest, "include-tests must change key")
+  assert_true(k_base != k_wasm, "target must change key")
+  assert_true(k_base != k_excl, "exclude must change key")
+  assert_true(k_base != k_pkg, "only_pkgs/all_workspace must change key")
+  drv_setenv("PION_CACHE_SALT", "s1")
+  let k_salt = drv_wscheck_key(w, g, [], [], false, false, "amd64_sysv", true, true)
+  assert_true(k_base != k_salt, "PION_CACHE_SALT must change key")
+  wscheck_test_restore_env("PION_CACHE_SALT", prev_salt)
+  drv_setenv("PION_DEP_CACHE_DIR", base + "/deps_other")
+  let k_dep = drv_wscheck_key(w, g, [], [], false, false, "amd64_sysv", true, true)
+  assert_true(k_base != k_dep, "PION_DEP_CACHE_DIR must change key")
+  wscheck_test_restore_env("PION_DEP_CACHE_DIR", prev_dep)
+
+  // Clean snapshot in cache_a is absent in cache_b.
+  let (snap_a, key_a, n_a) = wscheck_test_save_now(w, ws, cache_a, true, "amd64_sysv", [], [])
+  assert_eq(n_a, 0)
+  assert_true(drv_wscheck_try_hit(w, snap_a, key_a), "hit in cache_a")
+  assert_true(!drv_wscheck_try_hit(w, drv_wscheck_path(cache_b, key_a), key_a), "miss in cache_b")
+
+  // Corrupt and truncated snapshots fail closed.
+  let orig = fs_read(w, snap_a).unwrap_or("")
+  wscheck_test_write(w, snap_a, slice_str(orig, 0, orig.length() - 10))
+  assert_true(!drv_wscheck_try_hit(w, snap_a, key_a), "truncated snap must miss")
+  wscheck_test_write(w, snap_a, orig.replace("wscheck-v2", "wscheck-v0"))
+  assert_true(!drv_wscheck_try_hit(w, snap_a, key_a), "bad magic must miss")
+
+  // Symlink at snapshot path fails closed.
+  let real_copy = base + "/real.snap"
+  wscheck_test_write(w, real_copy, orig)
+  let _ = fs_remove(w, snap_a)
+  assert_true(fs_symlink(w, real_copy, snap_a), "symlink fixture")
+  assert_true(!drv_wscheck_try_hit(w, snap_a, key_a), "symlink snap must miss")
+  let _ = fs_remove(w, snap_a)
+
+  // Failed check never writes OK snapshot.
+  let test_ok = fs_read(w, ws + "/pkgs/leaf/leaf_test.pion").unwrap_or("")
+  wscheck_test_write(w, ws + "/pkgs/leaf/leaf_test.pion", test_ok.replace("111", "\"bad\""))
+  let (snap_err, key_err, n_err) = wscheck_test_save_now(w, ws, cache_b, true, "amd64_sysv", [], [])
+  assert_true(n_err > 0, "expected test error")
+  assert_true(!drv_is_regular_file(snap_err), "failing check must not write snap")
+  assert_true(!drv_wscheck_try_hit(w, snap_err, key_err), "failing check must not hit")
+  wscheck_test_write(w, ws + "/pkgs/leaf/leaf_test.pion", test_ok)
+
+  // Empty PION_CACHE_DIR disables snapshots completely.
+  drv_setenv("PION_CACHE_DIR", "")
+  assert_true(!drv_wscheck_enabled(w), "empty PION_CACHE_DIR must disable")
+
+  wscheck_test_restore_env("PION_CACHE_DIR", prev_cache)
+  wscheck_test_restore_env("PION_CACHE_SALT", prev_salt)
+  wscheck_test_restore_env("PION_DEP_CACHE_DIR", prev_dep)
+  wscheck_test_restore_env("PION_TEST_STAT_RACY_MS", prev_racy)
+  drv_rm_rf(w, base)
+}
+
+///|
+test "wscheck snap: drv_wscheck_fp_chg_ms and drv_fp_sha256_stat_cached" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  // m_ns=0x3e800000 (1048576000ns -> 1048ms), c_ns=0x7d000000 (2097152000ns -> 2097ms)
+  assert_eq(drv_wscheck_fp_chg_ms("s:1:2:3:3e800000:7d000000"), 2097L)
+  assert_eq(drv_wscheck_fp_chg_ms("r:1:2:3:7d000000:3e800000"), 2097L)
+  assert_eq(drv_wscheck_fp_chg_ms("bad"), -1L)
+
+  let base = wscheck_test_dir(w, "wscheck-fpsha")
+  let cache = base + "/cache"
+  let f = base + "/tool.bin"
+  let prev_cache = env_get(w, "PION_CACHE_DIR")
+  let prev_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_CACHE_DIR", cache)
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+
+  wscheck_test_write(w, f, "AAAA")
+  let h1 = drv_fp_sha256_stat_cached(w, f).unwrap_or("")
+  assert_eq(h1, drv_cas_sha256_file_uncached(f).unwrap_or("x"))
+  let h1_hit = drv_fp_sha256_stat_cached(w, f).unwrap_or("")
+  assert_eq(h1_hit, h1)
+
+  // Overwrite with identical byte length: must invalidate and return new hash.
+  wscheck_test_write(w, f, "BBBB")
+  let h2 = drv_fp_sha256_stat_cached(w, f).unwrap_or("")
+  assert_eq(h2, drv_cas_sha256_file_uncached(f).unwrap_or("y"))
+  assert_true(h1 != h2, "same-len overwrite must invalidate fp sha cache")
+
+  // Deleted file returns None.
+  let _ = fs_remove(w, f)
+  assert_true(drv_fp_sha256_stat_cached(w, f) is None, "missing file must return None")
+
+  // Empty PION_CACHE_DIR bypasses cache dir writes.
+  let empty_cache = base + "/empty_cache"
+  let _ = fs_mkdir_p(w, empty_cache)
+  drv_setenv("PION_CACHE_DIR", "")
+  wscheck_test_write(w, f, "CCCC")
+  assert_eq(drv_fp_sha256_stat_cached(w, f).unwrap_or(""), drv_cas_sha256_file_uncached(f).unwrap_or("z"))
+  assert_eq(drv_lstat_kind(empty_cache + "/hstat"), 0)
+
+  wscheck_test_restore_env("PION_CACHE_DIR", prev_cache)
+  wscheck_test_restore_env("PION_TEST_STAT_RACY_MS", prev_racy)
+  drv_rm_rf(w, base)
+}

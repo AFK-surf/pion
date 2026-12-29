@@ -3413,6 +3413,8 @@ fn drv_ws_diagnostics_cached_ex(
   test_target : String,
   unchecked_tests_out : Array[Int],
   src_test_counts : Map[String, Int],
+  out_snap_ok~ : Option[Array[Bool]] = None,
+  out_test_paths~ : Option[Array[String]] = None,
 ) -> Array[Diagnostic] {
   let names : Array[String] = []
   let dep_lists : Array[Array[String]] = []
@@ -3525,6 +3527,7 @@ fn drv_ws_diagnostics_cached_ex(
   let check_embed_pre : Array[EmbedResolved] = []
   let k0_sig_present : Map[String, Bool] = Map([])
   let err_dep_ks : Array[Int] = []
+  let mut snap_ok = true
   k = 0
   while k < n {
     miss_keys.push("")
@@ -3583,6 +3586,7 @@ fn drv_ws_diagnostics_cached_ex(
     check_k0[idx] = k0
     let node = nodes[topo.order[idx]]
     let (key, bad, pre) = drv_embed_check_key(world, cache_dir, k0, fn() { drv_embed_env_node(world, node) }, node.paths, pin, k0_sig_present)
+    if bad || key != k0 { snap_ok = false }
     check_embed_bad[idx] = bad
     check_embed_pre[idx] = pre
     key
@@ -3693,9 +3697,11 @@ fn drv_ws_diagnostics_cached_ex(
     })
     loaded_imported[cur] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
     let unsafe_warnings = drv_append_unsafe_warnings(pkg_diags[cur], cr.tc)
+    if unsafe_warnings || cr.tc.embed_reqs.length() > 0 { snap_ok = false }
     if cr.diagnostics.length() > 0 {
       drv_push_diags(pkg_diags[cur], cr.diagnostics)
       pkg_has_err[cur] = true
+      snap_ok = false
     } else {
       let mut key = key
       match drv_embed_compile(world, cache_dir, check_k0[cur], key, c_res, pin=Some(pin)) {
@@ -4509,7 +4515,12 @@ fn drv_ws_diagnostics_cached_ex(
               drv_push_diags(pkg_diags[out.k], drv_send_to_diags(out.diags))
               if !out.ok {
                 pkg_has_err[out.k] = true
+                snap_ok = false
               } else {
+                if out.key != check_k0[out.k] || out.diags.length() > 0 ||
+                  drv_is_regular_file(drv_embed_emb_path(cache_dir, check_k0[out.k])) {
+                  snap_ok = false
+                }
                 has_w[out.k] = true
                 if out.stub_size > 0L {
                   stub_bytes[out.k] = out.stub_size
@@ -4580,6 +4591,9 @@ fn drv_ws_diagnostics_cached_ex(
             pkg_has_err[k] = true
           }
           Ok(_) => ()
+        }
+        if out_test_paths is Some(otp) {
+          for tp in t_paths { otp.push(tp) }
         }
         let closure = drv_test_closure(nodes, topo.order, trans, k)
         let mut closure_err = false
@@ -4672,6 +4686,10 @@ fn drv_ws_diagnostics_cached_ex(
               drv_push_diags(pkg_diags[k], cr_a.diagnostics)
               let _ = drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true)
               pkg_has_err[k] = true
+              snap_ok = false
+            } else if cr_a.tc.embed_reqs.length() > 0 {
+              snap_ok = false
+              let _ = drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true)
             } else if !drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true) && cr_a.tc.embed_reqs.length() == 0 {
               // (Test files with compile-time builtin requests are checked
               // every time: their files are read again, never remembered.)
@@ -4682,6 +4700,8 @@ fn drv_ws_diagnostics_cached_ex(
                 new_keys.push(t_key)
                 new_sizes.push(marker.length().to_int64())
               }
+            } else {
+              snap_ok = false
             }
           }
         }
@@ -4738,6 +4758,9 @@ fn drv_ws_diagnostics_cached_ex(
       di = di + 1
     }
     k = k + 1
+  }
+  if out_snap_ok is Some(oso) {
+    oso.push(snap_ok && all_diags.length() == 0)
   }
   all_diags
 }
@@ -5903,6 +5926,19 @@ fn drv_collect_check_diags_inner(
       eff_manifest_dirs,
       coalesce_enclosing,
     )
+    let snap_start_ms = clock_now_ms(world)
+    let use_wscheck_snap = groups.length() == 1 && drv_wscheck_enabled(world)
+    let snap_cache_dir = if use_wscheck_snap { drv_resolve_cache_dir(world) } else { "" }
+    let snap_key = if use_wscheck_snap {
+      drv_wscheck_key(world, groups[0], only_pkgs, exclude_pkgs, locked, offline, active_target, include_tests, all_workspace)
+    } else {
+      ""
+    }
+    let snap_path = if use_wscheck_snap { drv_wscheck_path(snap_cache_dir, snap_key) } else { "" }
+    if use_wscheck_snap && drv_wscheck_try_hit(world, snap_path, snap_key) {
+      return Ok([])
+    }
+    let snap_glob_dirs : Array[String] = []
     let ws_loads : Array[Option[DrvWsLoad]] = []
     // Graph warnings of every group: all `W_STD_DUPLICATE` objects (group
     // order, then package order), then all `W_DUPLICATE_PACKAGE` objects
@@ -5929,6 +5965,7 @@ fn drv_collect_check_diags_inner(
         // `pionc test` loads them.
         if include_tests { 2 } else { 0 },
         all_ws_members=all_workspace,
+        glob_dirs_out=if use_wscheck_snap { Some(snap_glob_dirs) } else { None },
       )
       match drv_prebuilt_checked(world, loaded, g.root_dir, load_roots) {
         Err(msg) => return Err(msg)
@@ -6041,6 +6078,8 @@ fn drv_collect_check_diags_inner(
           drv_add_unchecked_tests(unchecked_tests_out, unchecked)
           let g_topo : Array[Int] = []
           let g_pdiags : Array[Array[Diagnostic]] = []
+          let snap_ok_out : Array[Bool] = []
+          let snap_test_paths : Array[String] = []
           let g_flat = drv_ws_diagnostics_cached_ex(
             world,
             ws.nodes,
@@ -6052,7 +6091,28 @@ fn drv_collect_check_diags_inner(
             active_target,
             unchecked_tests_out,
             ws.src_test_counts,
+            out_snap_ok=if use_wscheck_snap { Some(snap_ok_out) } else { None },
+            out_test_paths=if use_wscheck_snap && include_tests { Some(snap_test_paths) } else { None },
           )
+          if use_wscheck_snap &&
+            snap_ok_out.length() == 1 && snap_ok_out[0] &&
+            warnings_out.length() == 0 && unlisted_out.length() == 0 &&
+            (unchecked_tests_out.length() == 0 || unchecked_tests_out[0] == 0) {
+            drv_wscheck_save(
+              world,
+              snap_path,
+              snap_cache_dir,
+              snap_key,
+              groups[0],
+              ws,
+              test_sel,
+              snap_test_paths,
+              snap_glob_dirs,
+              all_workspace,
+              include_tests,
+              snap_start_ms,
+            )
+          }
           let em : Array[Bool] = []
           let mut ek = 0
           while ek < g_topo.length() {

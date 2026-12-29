@@ -106,6 +106,7 @@ HOTSPOT_LIMITS = {
     "cli/pkg_rec.pion": 290,
     "cli/test_split.pion": 255,
     "cli/unit_recs.pion": 300,
+    "cli/ws_check_snap.pion": 320,
     "cli/ws_dag*.pion": 8210,
     "cli/ws_load*.pion": 10950,
     "cli/xz.pion": 760,
