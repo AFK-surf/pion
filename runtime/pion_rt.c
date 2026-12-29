@@ -3217,7 +3217,7 @@ static inline PionMapHint *pion_map_hint_tls(int mt) {
 
 #if PION_CTX_OPT
 static PION_NOINLINE PION_HOT void pion_rc_mask_tls(
-    void *base, uint64_t mask, int is_dec, PionThreadTLS *tls);
+    void *base, uint64_t mask, uint32_t step, PionThreadTLS *tls);
 
 static PION_NOINLINE PION_HOT void pion_destroy_tls(
     PionHeader *hdr, void *obj, PionThreadTLS *tls) {
@@ -3258,7 +3258,7 @@ static PION_NOINLINE PION_HOT void pion_destroy_tls(
     if (drop) {
         td->depth = d + 1u;
         if (__builtin_expect((dflags & PION_FLAG_DROP_MASK) != 0, 1)) {
-            pion_rc_mask_tls(obj, (uint64_t)(uintptr_t)drop, 1, tls);
+            pion_rc_mask_tls(obj, (uint64_t)(uintptr_t)drop, (uint32_t)-1, tls);
         } else if (__builtin_expect((dflags & PION_FLAG_DROP_OPS) != 0, 0)) {
             PionDropFn dfn = ((const PionTypeOps *)(const void *)drop)->drop;
             if (dfn) dfn(obj);
@@ -3725,9 +3725,13 @@ __asm__(".pushsection .text\n"
 #endif
 
 #if PION_CTX_OPT
+/* step is 1u (inc) or (uint32_t)-1 (dec). pion_rc_new_tid() keeps live tids
+ * in [1, 0x7FFFFFFF], so UINT32_MAX forces a cold fallback if tls->tid == 0.
+ * Keep PION_HDR_IMMORTAL inline so foreign threads skip immortal slots without
+ * calling pion_rc_inc_mt/pion_rc_dec_mt. */
 static PION_NOINLINE PION_HOT void pion_rc_mask_tls(
-    void *base, uint64_t mask, int is_dec, PionThreadTLS *tls) {
-    if (!base || !mask) return;
+    void *base, uint64_t mask, uint32_t step, PionThreadTLS *tls) {
+    if (__builtin_expect(!base || !mask, 0)) return;
     void **slots = (void **)base;
     uint32_t mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
     uint32_t cur_tid = 1u;
@@ -3735,22 +3739,24 @@ static PION_NOINLINE PION_HOT void pion_rc_mask_tls(
         tls = &g_main_tls;
     } else {
         if (__builtin_expect(!tls, 0)) tls = PION_TLS_HOT();
-        cur_tid = tls->tid;
+        uint32_t tid = tls->tid;
+        cur_tid = tid ? tid : UINT32_MAX;
     }
 #if defined(__clang__)
 #pragma clang loop unroll(disable) vectorize(disable)
 #endif
-    while (mask) {
+    do {
         unsigned idx = (unsigned)__builtin_ctzll(mask);
         mask &= mask - 1u;
         void *child = slots[idx];
         if (!child) continue;
         PionHeader *hdr = pion_hdr(child);
-        uint32_t owner_tid = hdr->owner_tid;
-        if (__builtin_expect(owner_tid == cur_tid && cur_tid != 0u, 1)) {
-            if (!is_dec) {
-                if (__builtin_expect(++hdr->local_rc >= PION_RC_MAX, 0)) PION_FAIL(rc_overflow);
-            } else if (__builtin_expect(--hdr->local_rc == 0u, 0)) {
+        if (__builtin_expect(hdr->owner_tid == cur_tid, 1)) {
+            uint32_t next = hdr->local_rc + step;
+            hdr->local_rc = next;
+            /* Single unsigned range check covers both next == 0 (drop) and next >= PION_RC_MAX (overflow). */
+            if (__builtin_expect((uint32_t)(next - 1u) >= PION_RC_MAX - 1u, 0)) {
+                if (__builtin_expect(next != 0u, 0)) PION_FAIL(rc_overflow);
 #if PION_USE_SLAB
                 uint16_t cf = hdr->flags;
 #if defined(__linux__) && defined(__x86_64__)
@@ -3790,22 +3796,20 @@ static PION_NOINLINE PION_HOT void pion_rc_mask_tls(
             }
         } else if (PION_HDR_IMMORTAL(hdr)) {
             continue;
-        } else if (__builtin_expect(owner_tid != 0u, 0)) {
-            PION_FAIL(rc_owner);
-        } else if (!is_dec) {
-            pion_rc_inc(child);
+        } else if (step == 1u) {
+            pion_rc_inc_mt(child);
         } else {
             pion_rc_dec_mt(child);
         }
-    }
+    } while (mask);
 }
 
 PION_NOINLINE PION_HOT void pion_rc_inc_mask(void *base, uint64_t mask) {
-    pion_rc_mask_tls(base, mask, 0, NULL);
+    pion_rc_mask_tls(base, mask, 1u, NULL);
 }
 
 PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
-    pion_rc_mask_tls(base, mask, 1, NULL);
+    pion_rc_mask_tls(base, mask, (uint32_t)-1, NULL);
 }
 #else
 static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int is_dec) {
@@ -3918,7 +3922,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE_WHOLE void *pion_box_slow_n(uint64_t
     if (n > 2u) p[2] = v2;
     if (n > 3u) p[3] = v3;
     if (n > 4u) p[4] = v4;
-    if (rc) pion_rc_mask_tls(p, rc, 0, tls);
+    if (rc) pion_rc_mask_tls(p, rc, 1u, tls);
     return p;
 #else
     uint64_t *p = (uint64_t *)pion_alloc_uninit(8u * n,
@@ -3992,7 +3996,7 @@ static PION_NOINLINE PION_HOT void *pion_box2_r_mt(uint64_t v0, uint64_t v1, uin
     uint64_t *p = (uint64_t *)(void *)(hdr + 1);
     p[0] = v0;
     p[1] = v1;
-    if (__builtin_expect(rc != 0u, 0)) pion_rc_mask_tls(p, rc, 0, tls);
+    if (__builtin_expect(rc != 0u, 0)) pion_rc_mask_tls(p, rc, 1u, tls);
     return p;
 }
 #endif
@@ -4562,15 +4566,37 @@ PION_MINSIZE_WHOLE void pion_rc_immortalize(void *obj) {
  * Sequential ST handoffs (`g_pion_mt == 0`), MT owner (`tid == 1`), and
  * dynamically MT-initialized slots (`slot[1] == 0`) load `slot[0]`;
  * foreign threads in MT mode abort before reading `slot[0]` or any header. */
-PION_HOT uint64_t pion_rc_mg_load(const uint64_t *slot) {
-    if (__builtin_expect(
-            slot[1] != 0u &&
-            atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0u &&
-            PION_TLS_HOT()->tid != 1u, 0)) {
+/* Check g_pion_mt before slot[1] so ST loads avoid reading slot[1] and never
+ * touch TLS. Nested branches prevent compilers from hoisting _tlv_get_addr
+ * above slot[1]; on Darwin ARM64 the split helper keeps both ST and slot[1]==0
+ * fast paths frameless at +0 B total. */
+#if defined(__APPLE__) && defined(__aarch64__)
+static PION_NOINLINE PION_HOT uint64_t pion_rc_mg_load_mt(const uint64_t *slot) {
+    if (__builtin_expect(PION_TLS_HOT()->tid != 1u, 0)) {
         PION_FAIL(mg_owner);
     }
     return slot[0];
 }
+
+PION_HOT uint64_t pion_rc_mg_load(const uint64_t *slot) {
+    if (__builtin_expect(atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0u &&
+                         slot[1] != 0u, 0)) {
+        return pion_rc_mg_load_mt(slot);
+    }
+    return slot[0];
+}
+#else
+PION_HOT uint64_t pion_rc_mg_load(const uint64_t *slot) {
+    if (__builtin_expect(atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0u, 0)) {
+        if (__builtin_expect(slot[1] != 0u, 0)) {
+            if (__builtin_expect(PION_TLS_HOT()->tid != 1u, 0)) {
+                PION_FAIL(mg_owner);
+            }
+        }
+    }
+    return slot[0];
+}
+#endif
 
 /* Bodied `extern "C" fn` entry check for a borrowed managed-object parameter
  * (`obj` is 0 or a live handle with a valid `PionHeader` that the caller keeps
