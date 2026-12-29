@@ -3039,7 +3039,10 @@ fn check_closure_expr(
     0
   }
   let cl_infer_pending_mark = tc.infer_pending.length()
-  let cl_hole_mark = tc.hole_tys.length()
+  let cl_late_tys_mark = tc.late_tys.length()
+  let cl_hole_rets_mark = tc.hole_rets.length()
+  let cl_late_again_outer = tc.late_again
+  tc.late_again = false
   let exp_ptys : Array[Ty] = match expected {
     Some(TFn(ep, _)) => ep
     _ => []
@@ -3418,6 +3421,8 @@ fn check_closure_expr(
     TFn(ptys, final_ret)
   }
   tc.closure_infer.set(span_idx_intern_base(tc.span_idx, sp), clo_ty)
+  let cl_body_late_again = tc.late_again
+  tc.late_again = cl_late_again_outer || cl_body_late_again
   match cl_cache_key {
     Some(ck) =>
       // Invariant: `tc.infer_pending` removals only occur in `infer_refine_binding`
@@ -3427,10 +3432,24 @@ fn check_closure_expr(
       // Hence no pre-existing outer pending entry can be removed while checking a
       // cacheable closure, so `length() == cl_infer_pending_mark` is equivalent to
       // set equality while still allowing local `let v = []; v.push(1)` to cache.
-      // A body with a container of unknown element type (`tc.hole_tys`) is not cacheable:
-      // the declaration may be checked again with its type.
+      // Local `tc.hole_tys` entries written for resolved containers (`let v = [];
+      // v.push(1)`) do not escape the closure, so guard only the state that can
+      // escape without being replayed by `ClosureCheckCacheEntry`:
+      // - `tc.late_tys` / `cl_body_late_again`: `tc.late_again` is saved and reset
+      //   on entry, then OR-merged back on exit, and every non-decl-end mutation of
+      //   `tc.late_tys` (`tc_refine_src`, `tc_late_let`, `tc_note_late_move_recv`)
+      //   also sets `tc.late_again = true`. Checking `!cl_body_late_again` catches
+      //   in-place `tc.late_tys` overwrites inside this closure (or nested closures)
+      //   without letting an outer pre-set `tc.late_again` disable caching for
+      //   unrelated following callback trees;
+      // - `tc.hole_rets` / `open_rets`: explicit `return []` refined from outer type;
+      // - `ty_has_container_hole(final_ret)`: an unresolved container returned out.
       if tc.infer_pending.length() == cl_infer_pending_mark &&
-        tc.hole_tys.length() == cl_hole_mark &&
+        tc.late_tys.length() == cl_late_tys_mark &&
+        !cl_body_late_again &&
+        tc.hole_rets.length() == cl_hole_rets_mark &&
+        open_rets.length() == 0 &&
+        !ty_has_container_hole(final_ret) &&
         !has_unnorm_unres &&
         !has_unres_param {
         closure_store_cache_entry(
