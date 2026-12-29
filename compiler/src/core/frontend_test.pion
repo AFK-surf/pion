@@ -27427,3 +27427,392 @@ test "negative: the step of a C-style for cannot declare a variable" {
     assert_true(ok, step + "\n" + json)
   }
 }
+
+///|
+test "types: type argument arity checked for user struct, enum, scalar, and type param" {
+  let src =
+    #|struct P[T] { x : T }
+    #|struct Q { a : Int }
+    #|enum E[T, U] { A(T); B(U) }
+    #|enum F { One }
+    #|trait Tr { fn tag(self : Self) -> Int }
+    #|impl Tr for Q { fn tag(self : Q) -> Int { self.a } }
+    #|fn P::get[T](self : P[T]) -> T { self.x }
+    #|fn ok(p : P[Int], q : Q, e : E[Int, String], f : F) -> Int { let _ = e; let _ = f; p.get() + q.tag() }
+    #|fn bad1(p : P) -> Int { let _ = p; 1 }
+    #|fn bad2(p : P[Int, Int]) -> Int { let _ = p; 2 }
+    #|fn bad3(q : Q[Int]) -> Int { let _ = q; 3 }
+    #|fn bad4(e : E[Int]) -> Int { let _ = e; 4 }
+    #|fn bad5(e : E[Int, Int, Int]) -> Int { let _ = e; 5 }
+    #|fn bad6(f : F[Int]) -> Int { let _ = f; 6 }
+    #|fn bad7(x : Int[String]) -> Int { let _ = x; 7 }
+    #|fn bad8[T](x : T[Int]) -> Int { let _ = x; 8 }
+    #|fn bad9(p : Ptr[Int]) -> Int { let _ = p; 9 }
+    #|
+  let (ok, json, diags) = check_one(src)
+  assert_true(!ok, json)
+  let lines : Array[String] = []
+  for d in diags {
+    assert_eq(d.code, "E_ARITY_MISMATCH")
+    lines.push(d.line.to_string())
+  }
+  assert_eq(lines.join(","), "9,10,11,12,13,14,15,16,17")
+
+  // Cross-package generic struct and enum arity checks.
+  let lib_cr = check_source_files_with_imports(
+    "lib",
+    ["lib.pion"],
+    ["pub struct Box[T] { pub v : T }\npub enum Opt[T] { Nil; Val(T) }\n"],
+    [],
+    true,
+  )
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let app_cr = check_source_files_with_imports(
+    "app",
+    ["app.pion"],
+    [
+      "import \"lib\"\n" +
+      "fn ok(b : lib::Box[Int], o : lib::Opt[String]) -> Int { let _ = b; let _ = o; 0 }\n" +
+      "fn b1(b : lib::Box) -> Int { let _ = b; 1 }\n" +
+      "fn b2(b : lib::Box[Int, Int]) -> Int { let _ = b; 2 }\n" +
+      "fn b3(o : lib::Opt) -> Int { let _ = o; 3 }\n" +
+      "fn b4(o : lib::Opt[Int, Int]) -> Int { let _ = o; 4 }\n",
+    ],
+    [imported_pkg_new("lib", lib_cr.tc)],
+    true,
+  )
+  let xlines : Array[String] = []
+  for d in app_cr.diagnostics {
+    assert_eq(d.code, "E_ARITY_MISMATCH")
+    xlines.push(d.line.to_string())
+    // Missing type arguments must not guess a fix edit.
+    if d.line == 3 || d.line == 5 {
+      assert_eq(d.edits.length(), 0)
+    }
+  }
+  assert_eq(xlines.join(","), "3,4,5,6")
+
+  // Safe machine edit deletes extra `[...]` on 0-param types (`Ptr[Float]`, `Int[String]`, `Color[Int]`, `f::Unit[Int]`).
+  let unit_lib = check_source_files_with_imports(
+    "libu",
+    ["libu.pion"],
+    ["pub struct UnitBox { pub x : Int }\npub enum Choice[K, V] { Left(K); Right(V) }\n"],
+    [],
+    true,
+  )
+  assert_true(unit_lib.diagnostics.length() == 0, check_result_to_json(unit_lib.diagnostics))
+  let reexp_lib = check_source_files_with_imports(
+    "facade",
+    ["facade.pion"],
+    ["import \"libu\"\npub use libu::UnitBox as Unit\npub use libu::Choice as Choice\n"],
+    [imported_pkg_new("libu", unit_lib.tc)],
+    true,
+  )
+  assert_true(reexp_lib.diagnostics.length() == 0, check_result_to_json(reexp_lib.diagnostics))
+  let fix_src =
+    "import \"facade\"\n" +
+    "struct Color { r : Int }\n" +
+    "fn bad_ptr(p : Ptr[Float]) -> Int { let _ = p; 0 }\n" +
+    "fn bad_int(x : Int[String]) -> Int { let _ = x; 0 }\n" +
+    "fn bad_col(c : Color[Int]) -> Int { let _ = c; 0 }\n" +
+    "fn bad_reexp_extra(u : facade::Unit[Int]) -> Int { let _ = u; 0 }\n" +
+    "fn bad_reexp_arity(c : facade::Choice[Int]) -> Int { let _ = c; 0 }\n"
+  let fix_cr = check_source_files_with_imports(
+    "appfix",
+    ["appfix.pion"],
+    [fix_src],
+    [imported_pkg_new("facade", reexp_lib.tc), imported_pkg_new("libu", unit_lib.tc)],
+    true,
+  )
+  assert_eq(fix_cr.diagnostics.length(), 5)
+  for d in fix_cr.diagnostics {
+    assert_eq(d.code, "E_ARITY_MISMATCH")
+    if d.line <= 6 {
+      assert_eq(d.edits.length(), 1)
+      assert_eq(d.edits[0].applicability, "machine")
+      assert_eq(d.edits[0].replacement, "")
+    } else {
+      assert_eq(d.edits.length(), 0)
+      assert_true(str_contains(d.message, "facade::Choice"), d.message)
+      assert_true(!str_contains(d.message, "libu::Choice"), d.message)
+      assert_true(str_contains(d.fixit, "facade::Choice[K, V]"), d.fixit)
+      assert_true(!str_contains(d.fixit, "2 args"), d.fixit)
+    }
+    if d.line == 6 {
+      assert_true(str_contains(d.message, "facade::Unit"), d.message)
+      assert_true(!str_contains(d.message, "libu::UnitBox"), d.message)
+    }
+  }
+  let fix_lines = fix_src.split("\n")
+  let apply_line_edit = fn(ed : TextEdit) -> String {
+    let ln = fix_lines[ed.line - 1]
+    slice_str(ln, 0, ed.col - 1) + ed.replacement + slice_str(ln, ed.end_col - 1, ln.length())
+  }
+  assert_eq(apply_line_edit(fix_cr.diagnostics[0].edits[0]), "fn bad_ptr(p : Ptr) -> Int { let _ = p; 0 }")
+  assert_eq(apply_line_edit(fix_cr.diagnostics[1].edits[0]), "fn bad_int(x : Int) -> Int { let _ = x; 0 }")
+  assert_eq(apply_line_edit(fix_cr.diagnostics[2].edits[0]), "fn bad_col(c : Color) -> Int { let _ = c; 0 }")
+  assert_eq(apply_line_edit(fix_cr.diagnostics[3].edits[0]), "fn bad_reexp_extra(u : facade::Unit) -> Int { let _ = u; 0 }")
+
+  // Private imported types in `impl Eq`, user trait `impl`, and ordinary params report E_PRIVATE_SYMBOL once without arity stacking or edits.
+  let priv_lib = check_source_files_with_imports(
+    "plib",
+    ["plib.pion"],
+    [
+      "struct Private { x : Int }\n" +
+      "struct PrivGen[T] { x : T }\n" +
+      "enum PrivGenEnum[T] { One(T) }\n" +
+      "pub struct PubGen[T] { pub x : T }\n",
+    ],
+    [],
+    true,
+  )
+  assert_true(priv_lib.diagnostics.length() == 0, check_result_to_json(priv_lib.diagnostics))
+  let priv_cases : Array[(String, String, String)] = [
+    ("eq_priv", "impl Eq for plib::Private { fn equal(a : plib::Private, b : plib::Private) -> Bool { true } }\n", "E_PRIVATE_SYMBOL"),
+    ("tr_priv", "trait Tr { fn tag(self : Self) -> Int }\nimpl Tr for plib::Private { fn tag(self : plib::Private) -> Int { 0 } }\n", "E_PRIVATE_SYMBOL"),
+    ("tr_priv_gen", "trait Tr { fn tag(self : Self) -> Int }\nimpl Tr for plib::PrivGen { fn tag(self : plib::PrivGen[Int]) -> Int { 0 } }\n", "E_PRIVATE_SYMBOL"),
+    ("tr_pub_gen", "trait Tr { fn tag(self : Self) -> Int }\nimpl Tr for plib::PubGen { fn tag(self : plib::PubGen[Int]) -> Int { 0 } }\n", "E_TYPE_MISMATCH"),
+  ]
+  for pc in priv_cases {
+    let (label, code, want_code) = pc
+    let p_cr = check_source_files_with_imports(
+      "papp",
+      ["papp.pion"],
+      ["import \"plib\"\n" + code],
+      [imported_pkg_new("plib", priv_lib.tc)],
+      true,
+    )
+    assert_true(p_cr.diagnostics.length() >= 1 && p_cr.diagnostics[0].code == want_code, label + ": " + check_result_to_json(p_cr.diagnostics))
+    for pd in p_cr.diagnostics {
+      assert_true(pd.code != "E_ARITY_MISMATCH", label + " arity: " + check_result_to_json(p_cr.diagnostics))
+    }
+  }
+  let priv_param_cases : Array[(String, String)] = [
+    ("param_priv_gen_struct", "fn f(p : plib::PrivGen) -> Int { ignore(p); 0 }\n"),
+    ("param_priv_gen_enum", "fn f(p : plib::PrivGenEnum) -> Int { ignore(p); 0 }\n"),
+    ("param_priv_zero_extra", "fn f(p : plib::Private[Int]) -> Int { ignore(p); 0 }\n"),
+  ]
+  for pc in priv_param_cases {
+    let (label, code) = pc
+    let p_cr = check_source_files_with_imports(
+      "papp2",
+      ["papp2.pion"],
+      ["import \"plib\"\n" + code],
+      [imported_pkg_new("plib", priv_lib.tc)],
+      true,
+    )
+    assert_true(
+      p_cr.diagnostics.length() == 1 &&
+        p_cr.diagnostics[0].code == "E_PRIVATE_SYMBOL",
+      label + ": " + check_result_to_json(p_cr.diagnostics),
+    )
+    for ed in p_cr.diagnostics[0].edits {
+      assert_true(
+        ed.applicability == "maybe" && ed.file == "plib.pion" && ed.replacement == "pub ",
+        label + " unexpected edit: " + check_result_to_json(p_cr.diagnostics),
+      )
+    }
+  }
+}
+
+///|
+test "types: nested None in loop, match, if-is, struct, and array bindings cannot take two Option types" {
+  let hdr =
+    #|struct Wrap[T] { v : Option[T] }
+    #|struct Box[T] { v : T }
+    #|fn ints(p : (Option[Int], Int)) -> Int { p.0.unwrap_or(0) + p.1 }
+    #|fn texts(p : (Option[String], Int)) -> Int { p.0.unwrap_or("").length() + p.1 }
+    #|fn one_i(x : Option[Int]) -> Int { x.unwrap_or(0) }
+    #|fn one_s(x : Option[String]) -> Int { x.unwrap_or("").length() }
+    #|fn s3_a(t : (Option[String], Option[String], Int)) -> Int { t.0.unwrap_or("").length() + t.1.unwrap_or("").length() + t.2 }
+    #|fn s3_b(t : (Option[String], Option[Int], Int)) -> Int { t.0.unwrap_or("").length() + t.1.unwrap_or(0) + t.2 }
+    #|
+  let bad_cases : Array[(String, String)] = [
+    ("open1", "for q in [((None, 7), 2)] { ignore(ints(q.0) + texts(q.0)) }"),
+    ("for_pair", "for q in [(None, 7)] { ignore(ints(q) + texts(q)) }"),
+    ("for_none", "for q in [None] { ignore(one_i(q) + one_s(q)) }"),
+    ("for_unwrap", "for q in [None] { ignore(q.unwrap_or(0)); ignore(q.unwrap_or(\"\")) }"),
+    ("for_struct", "for s in [Wrap::{ v: None }] { ignore(one_i(s.v) + one_s(s.v)) }"),
+    ("for_arr", "for a in [[None]] { ignore(one_i(a[0]) + one_s(a[0])) }"),
+    ("for_alias", "for q in [((None, 7), 2)] { let a = q.0; ignore(ints(a) + texts(a)) }"),
+    ("match_pair", "match (None, 7) { (x, _) => ignore(one_i(x) + one_s(x)) }"),
+    ("if_is_pair", "if (None, 7) is (x, _) { ignore(one_i(x) + one_s(x)) }"),
+    ("open2", "let z = None; let a : Option[Int] = z; let b : Option[String] = z; ignore(a); ignore(b)"),
+    ("let_tuple", "let t = (None, 7); ignore(ints(t) + texts(t))"),
+    ("let_arr", "let a = [None]; ignore(one_i(a[0]) + one_s(a[0]))"),
+    ("for_eq_none", "for q in [None] { ignore(q == Some(1)); ignore(q == Some(\"a\")) }"),
+    ("wrap_tuple", "for q in [None] { let a : Option[Int] = (q, 0).0; let b : Option[String] = (q, 0).0; ignore(a); ignore(b) }"),
+    ("wrap_array", "for q in [None] { let a : Option[Int] = [q][0]; let b : Option[String] = [q][0]; ignore(a); ignore(b) }"),
+    ("wrap_struct", "for q in [None] { let a : Option[Int] = Box::{ v: q }.v; let b : Option[String] = Box::{ v: q }.v; ignore(a); ignore(b) }"),
+    ("wrap_block_eq", "for q in [None] { ignore({ q } == Some(1)); ignore({ q } == Some(\"a\")) }"),
+    ("eq_pair_lr", "for q in [(None, None)] { ignore(q == (Some(1), None)); ignore(q == (Some(\"a\"), None)) }"),
+    ("eq_pair_rl", "for q in [(None, None)] { ignore((Some(1), None) == q); ignore((Some(\"a\"), None) == q) }"),
+    ("peq_pair_lr", "for q in [(None, None)] { ignore(physical_equal(q, (Some(1), None))); ignore(physical_equal(q, (Some(\"a\"), None))) }"),
+    ("peq_pair_rl", "for q in [(None, None)] { ignore(physical_equal((Some(1), None), q)); ignore(physical_equal((Some(\"a\"), None), q)) }"),
+    ("ok_none_bad_opt", "for q in [Ok(None)] { let a : Result[Option[Int], Int] = q; let b : Result[Option[String], Int] = q; ignore(a); ignore(b) }"),
+    ("q3_dyn_hetero", "let s = \"hi_dyn\"; for q3 in [((Some(s), None, 7), 2)] { ignore(s3_a(q3.0) + s3_b(q3.0)) }"),
+    ("match_whole_hetero", "match ((None, 7), 2) { q => ignore(ints(q.0) + texts(q.0)) }"),
+    ("pop_unwrap_or", "for q in [None] { let a : Option[Int] = [q].pop().unwrap_or(None); let b : Option[String] = [q].pop().unwrap_or(None); ignore(a); ignore(b) }"),
+    ("some_unwrap_or_tuple", "for q in [None] { let a : Option[Int] = (Some(q).unwrap_or(None), 0).0; let b : Option[String] = (Some(q).unwrap_or(None), 0).0; ignore(a); ignore(b) }"),
+    ("eq_pop_unwrap_lr", "for q in [None] { ignore([q].pop().unwrap_or(None) == Some(3)); ignore([q].pop().unwrap_or(None) != Some(\"\")) }"),
+    ("eq_pop_unwrap_rl", "for q in [None] { ignore(Some(3) == [q].pop().unwrap_or(None)); ignore(Some(\"\") != [q].pop().unwrap_or(None)) }"),
+    ("peq_pop_unwrap_lr", "for q in [None] { ignore(physical_equal([q].pop().unwrap_or(None), Some(3))); ignore(physical_equal([q].pop().unwrap_or(None), Some(\"\"))) }"),
+    ("peq_pop_unwrap_rl", "for q in [None] { ignore(physical_equal(Some(3), [q].pop().unwrap_or(None))); ignore(physical_equal(Some(\"\"), [q].pop().unwrap_or(None))) }"),
+    ("eq_some_unwrap_lr", "for q in [None] { ignore(Some(q).unwrap_or(None) == Some(3)); ignore(Some(q).unwrap_or(None) != Some(\"\")) }"),
+    ("eq_some_unwrap_rl", "for q in [None] { ignore(Some(3) == Some(q).unwrap_or(None)); ignore(Some(\"\") != Some(q).unwrap_or(None)) }"),
+    ("peq_some_unwrap_lr", "for q in [None] { ignore(physical_equal(Some(q).unwrap_or(None), Some(3))); ignore(physical_equal(Some(q).unwrap_or(None), Some(\"\"))) }"),
+    ("peq_some_unwrap_rl", "for q in [None] { ignore(physical_equal(Some(3), Some(q).unwrap_or(None))); ignore(physical_equal(Some(\"\"), Some(q).unwrap_or(None))) }"),
+    ("eq_iife_lr", "for q in [None] { ignore((fn() { q })() == Some(3)); ignore((fn() { q })() != Some(\"\")) }"),
+    ("eq_iife_rl", "for q in [None] { ignore(Some(3) == (fn() { q })()); ignore(Some(\"\") != (fn() { q })()) }"),
+    ("peq_iife_lr", "for q in [None] { ignore(physical_equal((fn() { q })(), Some(3))); ignore(physical_equal((fn() { q })(), Some(\"\"))) }"),
+    ("peq_iife_rl", "for q in [None] { ignore(physical_equal(Some(3), (fn() { q })())); ignore(physical_equal(Some(\"\"), (fn() { q })())) }"),
+    ("map_get_dual", "for m in [Map([(1, None)])] { let a : Option[Option[Int]] = m.get(1); let b : Option[Option[String]] = m.get(1); ignore(a); ignore(b) }"),
+    ("iife_tuple_open", "for q in [None] { let a : Option[Int] = (fn() { (q, None) })().0; let b : Option[String] = (fn() { (q, None) })().0; ignore(a); ignore(b) }"),
+    ("iife_tuple_ret_open", "for q in [None] { let a : Option[Int] = (fn() { return (q, None) })().0; let b : Option[String] = (fn() { return (q, None) })().0; ignore(a); ignore(b) }"),
+    ("iife_ok_unwrap_open", "for q in [None] { let a : Option[Int] = (fn() { Ok(q) })().unwrap_or(None); let b : Option[String] = (fn() { Ok(q) })().unwrap_or(None); ignore(a); ignore(b) }"),
+    ("eq_iife_tuple_open", "for q in [None] { ignore((fn() { (q, None) })().0 == Some(3)); ignore((fn() { (q, None) })().0 != Some(\"s\")) }"),
+    ("peq_iife_tuple_open", "for q in [None] { ignore(physical_equal((fn() { (q, None) })().0, Some(3))); ignore(physical_equal((fn() { (q, None) })().0, Some(\"s\"))) }"),
+    ("eq_iife_tuple_ret_open", "for q in [None] { ignore((fn() { return (q, None) })().0 == Some(3)); ignore((fn() { return (q, None) })().0 != Some(\"s\")) }"),
+    ("peq_iife_tuple_ret_open", "for q in [None] { ignore(physical_equal((fn() { return (q, None) })().0, Some(3))); ignore(physical_equal((fn() { return (q, None) })().0, Some(\"s\"))) }"),
+    ("eq_iife_ok_unwrap_open", "for q in [None] { ignore((fn() { Ok(q) })().unwrap_or(None) == Some(3)); ignore((fn() { Ok(q) })().unwrap_or(None) != Some(\"s\")) }"),
+    ("peq_iife_ok_unwrap_open", "for q in [None] { ignore(physical_equal((fn() { Ok(q) })().unwrap_or(None), Some(3))); ignore(physical_equal((fn() { Ok(q) })().unwrap_or(None), Some(\"s\"))) }"),
+    ("arr_remove_lit", "for q in [None] { let a : Option[Int] = [q].remove(0); let b : Option[String] = [q].remove(0); ignore(a); ignore(b) }"),
+    ("arr_remove_nested", "for a in [[None, None]] { let x : Option[Int] = a.remove(0); let y : Option[String] = a.remove(0); ignore(x); ignore(y) }"),
+    ("eq_arr_remove_lit", "for q in [None] { ignore([q].remove(0) == Some(3)); ignore([q].remove(0) != Some(\"s\")) }"),
+    ("peq_arr_remove_lit", "for q in [None] { ignore(physical_equal([q].remove(0), Some(3))); ignore(physical_equal([q].remove(0), Some(\"s\"))) }"),
+    ("eq_arr_remove_nested", "for a in [[None, None]] { ignore(a.remove(0) == Some(3)); ignore(a.remove(0) != Some(\"s\")) }"),
+    ("peq_arr_remove_nested", "for a in [[None, None]] { ignore(physical_equal(a.remove(0), Some(3))); ignore(physical_equal(a.remove(0), Some(\"s\"))) }"),
+    ("fixed_makei_idx", "for q in [None] { let a : Option[Int] = FixedArray::makei(1, fn(i : Int) { ignore(i); q })[0]; let b : Option[String] = FixedArray::makei(1, fn(i : Int) { ignore(i); q })[0]; ignore(a); ignore(b) }"),
+    ("eq_fixed_makei_idx", "for q in [None] { ignore(FixedArray::makei(1, fn(i : Int) { ignore(i); q })[0] == Some(3)); ignore(FixedArray::makei(1, fn(i : Int) { ignore(i); q })[0] != Some(\"s\")) }"),
+    ("peq_fixed_makei_idx", "for q in [None] { ignore(physical_equal(FixedArray::makei(1, fn(i : Int) { ignore(i); q })[0], Some(3))); ignore(physical_equal(FixedArray::makei(1, fn(i : Int) { ignore(i); q })[0], Some(\"s\"))) }"),
+    ("mutex_with_lock_q", "for q in [None] { let a : Option[Int] = Mutex::new(0).with_lock(fn(n) { ignore(n); q }); let b : Option[String] = Mutex::new(0).with_lock(fn(n) { ignore(n); q }); ignore(a); ignore(b) }"),
+    ("eq_mutex_with_lock_q", "for q in [None] { ignore(Mutex::new(0).with_lock(fn(n) { ignore(n); q }) == Some(3)); ignore(Mutex::new(0).with_lock(fn(n) { ignore(n); q }) != Some(\"s\")) }"),
+    ("peq_mutex_with_lock_q", "for q in [None] { ignore(physical_equal(Mutex::new(0).with_lock(fn(n) { ignore(n); q }), Some(3))); ignore(physical_equal(Mutex::new(0).with_lock(fn(n) { ignore(n); q }), Some(\"s\"))) }"),
+    ("mutex_replace_with_q", "for q in [None] { let a : Option[Int] = Mutex::new(0).replace_with(fn(n) { (n, q) }); let b : Option[String] = Mutex::new(0).replace_with(fn(n) { (n, q) }); ignore(a); ignore(b) }"),
+    ("eq_mutex_replace_with_q", "for q in [None] { ignore(Mutex::new(0).replace_with(fn(n) { (n, q) }) == Some(3)); ignore(Mutex::new(0).replace_with(fn(n) { (n, q) }) != Some(\"s\")) }"),
+    ("peq_mutex_replace_with_q", "for q in [None] { ignore(physical_equal(Mutex::new(0).replace_with(fn(n) { (n, q) }), Some(3))); ignore(physical_equal(Mutex::new(0).replace_with(fn(n) { (n, q) }), Some(\"s\"))) }"),
+  ]
+  for case in bad_cases {
+    let (label, body) = case
+    let (ok, json, diags) = check_one(hdr + "pub fn go() -> Unit { " + body + " }\n")
+    assert_true(!ok && diags.length() == 1 && diags[0].code == "E_TYPE_MISMATCH", label + ": " + json)
+  }
+
+  let ok_src = hdr +
+    #|pub fn go() -> Int {
+    #|  let mut sum = 0
+    #|  for q in [((None, 7), 2)] { sum = sum + ints(q.0) + q.1 }
+    #|  for q in [((None, 7), 2)] { sum = sum + q.1 }
+    #|  for q in [None] { if q.is_none() { sum = sum + 1 } }
+    #|  for q in [None] { sum = sum + one_i(q) }
+    #|  for q in [(None, None)] {
+    #|    let a : Option[Int] = q.0
+    #|    let b : Option[String] = q.1
+    #|    sum = sum + a.unwrap_or(0) + b.unwrap_or("").length()
+    #|  }
+    #|  for q in [Ok(None)] {
+    #|    let a : Result[Option[Int], Int] = q
+    #|    let b : Result[Option[Int], String] = q
+    #|    ignore(a); ignore(b)
+    #|  }
+    #|  for q in [Ok(None)] {
+    #|    let a : Result[Option[Int], Int] = (fn() { q })()
+    #|    let b : Result[Option[Int], String] = (fn() { q })()
+    #|    let c : Result[Option[Int], Int] = (fn() { return q })()
+    #|    let d : Result[Option[Int], String] = (fn() { return q })()
+    #|    ignore(a); ignore(b); ignore(c); ignore(d)
+    #|  }
+    #|  for q in [None] {
+    #|    let _ = Mutex::new(0).with_lock(fn(n) { ignore(n); let q : Option[String] = None; q })
+    #|    let a : Option[Int] = q
+    #|    ignore(a)
+    #|  }
+    #|  for q in [Err(None)] {
+    #|    let a : Result[Int, Option[Int]] = q
+    #|    let b : Result[String, Option[Int]] = q
+    #|    ignore(a); ignore(b)
+    #|  }
+    #|  for q in [(None, Ok(1))] {
+    #|    let a : (Option[Int], Result[Int, Int]) = q
+    #|    let b : (Option[Int], Result[Int, String]) = q
+    #|    ignore(a); ignore(b)
+    #|  }
+    #|  match Ok(None) {
+    #|    q => {
+    #|      let a : Result[Option[Int], Int] = q
+    #|      let b : Result[Option[Int], String] = q
+    #|      ignore(a); ignore(b)
+    #|    }
+    #|  }
+    #|  if Ok(None) is q {
+    #|    let a : Result[Option[Int], Int] = q
+    #|    let b : Result[Option[Int], String] = q
+    #|    ignore(a); ignore(b)
+    #|  }
+    #|  for q in [Ok(None)] {
+    #|    if q is Ok(o) { let a : Option[Int] = o; ignore(a) }
+    #|    let b : Result[Option[Int], String] = q
+    #|    ignore(b)
+    #|  }
+    #|  for q in [None] {
+    #|    let _ = { let q = None; one_s(q) }
+    #|    sum = sum + one_i(q)
+    #|  }
+    #|  for q in [None] {
+    #|    let _ = (fn(q : Option[String]) { let s : Option[String] = q; ignore(s) })(None)
+    #|    let a : Option[Int] = q
+    #|    ignore(a)
+    #|  }
+    #|  match None {
+    #|    q => {
+    #|      let a : Option[Int] = q
+    #|      ignore(a)
+    #|    }
+    #|  }
+    #|  if None is q {
+    #|    let a : Option[Int] = q
+    #|    ignore(a)
+    #|  }
+    #|  for s in [Wrap::{ v: None }] { sum = sum + one_i(s.v) }
+    #|  for a in [[None]] { sum = sum + one_i(a[0]) }
+    #|  match (None, 7) { (x, n) => { sum = sum + one_i(x) + n } }
+    #|  sum
+    #|}
+    #|
+  let (ok, json, _) = check_one(ok_src)
+  assert_true(ok, json)
+}
+
+///|
+test "types: custom struct with_lock and replace_with are unaffected by Mutex callback rules" {
+  let src =
+    #|struct Fake { n : Int }
+    #|fn Fake::with_lock(self : Fake, f : (Int) -> Option[String]) -> Option[Int] {
+    #|  ignore(f(self.n))
+    #|  None
+    #|}
+    #|fn Fake::replace_with(self : Fake, f : (Int) -> (Int, Option[String])) -> Option[Int] {
+    #|  ignore(f(self.n))
+    #|  None
+    #|}
+    #|fn cb(n : Int) -> (Int, Option[String]) { (n, None) }
+    #|pub fn go() -> Int {
+    #|  let fk = Fake::{ n: 1 }
+    #|  let mut sum = 0
+    #|  for q in [None] {
+    #|    let a : Option[Int] = fk.with_lock(fn(n) { ignore(n); q })
+    #|    let b : Option[String] = q
+    #|    sum = sum + a.unwrap_or(0) + b.unwrap_or("").length()
+    #|  }
+    #|  for q in [None] {
+    #|    let a : Option[Int] = fk.replace_with(fn(n) { (n, q) })
+    #|    let b : Option[String] = q
+    #|    sum = sum + a.unwrap_or(0) + b.unwrap_or("").length()
+    #|  }
+    #|  let c : Option[Int] = fk.replace_with(cb)
+    #|  sum + c.unwrap_or(0)
+    #|}
+    #|
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+}

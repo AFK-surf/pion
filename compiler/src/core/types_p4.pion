@@ -20,6 +20,7 @@ fn check_dot_variant_expr(
   args : Array[Expr],
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   match expected {
     Some(TEnum(ename, eargs)) => {
@@ -86,21 +87,48 @@ fn check_dot_variant_expr(
           let is_generic = einfo.decl.type_params.length() > 0
           let subst : Map[String, Ty] = Map([])
           let subst_modes : Map[String, Int] = Map([])
+          let mut soft_subst_opt : Option[Map[String, Ty]] = None
           if is_generic {
+            let target_subst = if soft_exp {
+              let ss : Map[String, Ty] = Map([])
+              soft_subst_opt = Some(ss)
+              ss
+            } else {
+              subst
+            }
             let mut k = 0
             while k < einfo.decl.type_params.length() && k < eargs.length() {
               match eargs[k] {
                 TError => ()
                 _ => {
-                  subst.set(einfo.decl.type_params[k], eargs[k])
-                  subst_modes.set(einfo.decl.type_params[k], 0)
+                  target_subst.set(einfo.decl.type_params[k], eargs[k])
+                  if !soft_exp { subst_modes.set(einfo.decl.type_params[k], 0) }
                 }
               }
               k = k + 1
             }
           }
           let v = einfo.variants[found_idx]
-          check_variant_args(tc, env, sp, v, ename, einfo.decl.type_params, args, subst, subst_modes, true)
+          check_variant_args(tc, env, sp, v, ename, einfo.decl.type_params, args, subst, subst_modes, true, soft_subst=soft_subst_opt)
+          match soft_subst_opt {
+            Some(ss) => {
+              let mut k = 0
+              while k < einfo.decl.type_params.length() {
+                let tp = einfo.decl.type_params[k]
+                match ss.get(tp) {
+                  Some(et) =>
+                    match subst.get(tp) {
+                      None => { subst.set(tp, et); subst_modes.set(tp, 0) }
+                      Some(prev) if ty_has_unresolved(prev) => subst.set(tp, ty_fill_unresolved(prev, et))
+                      _ => ()
+                    }
+                  None => ()
+                }
+                k = k + 1
+              }
+            }
+            None => ()
+          }
           let targs : Array[Ty] = []
           let mut ti = 0
           while ti < einfo.decl.type_params.length() {
@@ -167,9 +195,13 @@ fn check_dot_variant_expr(
           return TOption(inner)
         }
         tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Option")
-        let aty = check_expr(tc, env, args[0], Some(inner))
-        if !ty_compat(inner, aty) { tc_err_ty(tc, env, args[0], "variant `Some` argument type mismatch", inner, aty, "pass a value of type `" + ty_to_string(inner) + "`") }
-        TOption(ty_prefer_concrete(inner, aty))
+        let aty = check_expr_soft(tc, env, args[0], Some(inner), soft_exp)
+        if soft_exp {
+          TOption(if ty_contains_never(aty) { inner } else { aty })
+        } else {
+          if !ty_compat(inner, aty) { tc_err_ty(tc, env, args[0], "variant `Some` argument type mismatch", inner, aty, "pass a value of type `" + ty_to_string(inner) + "`") }
+          TOption(ty_prefer_concrete(inner, aty))
+        }
       } else {
         tc_err(
           tc,
@@ -198,9 +230,13 @@ fn check_dot_variant_expr(
           return TResult(ok_t, err_t)
         }
         tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Result")
-        let aty = check_expr(tc, env, args[0], Some(ok_t))
-        if !ty_compat(ok_t, aty) { tc_err_ty(tc, env, args[0], "variant `Ok` argument type mismatch", ok_t, aty, "pass a value of type `" + ty_to_string(ok_t) + "`") }
-        TResult(ty_prefer_concrete(ok_t, aty), err_t)
+        let aty = check_expr_soft(tc, env, args[0], Some(ok_t), soft_exp)
+        if soft_exp {
+          TResult(if ty_contains_never(aty) { ok_t } else { aty }, err_t)
+        } else {
+          if !ty_compat(ok_t, aty) { tc_err_ty(tc, env, args[0], "variant `Ok` argument type mismatch", ok_t, aty, "pass a value of type `" + ty_to_string(ok_t) + "`") }
+          TResult(ty_prefer_concrete(ok_t, aty), err_t)
+        }
       } else if vname == "Err" {
         if args.length() != 1 {
           tc_err(
@@ -216,9 +252,13 @@ fn check_dot_variant_expr(
           return TResult(ok_t, err_t)
         }
         tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Result")
-        let aty = check_expr(tc, env, args[0], Some(err_t))
-        if !ty_compat(err_t, aty) { tc_err_ty(tc, env, args[0], "variant `Err` argument type mismatch", err_t, aty, "pass a value of type `" + ty_to_string(err_t) + "`") }
-        TResult(ok_t, ty_prefer_concrete(err_t, aty))
+        let aty = check_expr_soft(tc, env, args[0], Some(err_t), soft_exp)
+        if soft_exp {
+          TResult(ok_t, if ty_contains_never(aty) { err_t } else { aty })
+        } else {
+          if !ty_compat(err_t, aty) { tc_err_ty(tc, env, args[0], "variant `Err` argument type mismatch", err_t, aty, "pass a value of type `" + ty_to_string(err_t) + "`") }
+          TResult(ok_t, ty_prefer_concrete(err_t, aty))
+        }
       } else {
         tc_err(
           tc,
@@ -294,6 +334,32 @@ fn check_move_expr(
 ///|
 /// `check_expr_inner` arm for `EUnary`, outlined so the dispatcher keeps a small
 /// stack frame (deep `else if` / nested-expression recursion re-enters it per level).
+fn tc_check_imp_priv_target(tc : TypeChecker, sp : Span, target_type : String) -> Bool {
+  let (qa, qt) = qual_pair(target_type)
+  if qa.length() == 0 { return false }
+  match resolve_pkg_for_lookup(tc, qa, false) {
+    Some(ipkg) => {
+      match ipkg.tc.structs.get(qt) {
+        Some(si) if !si.decl.is_pub => {
+          emit_private_err_at(tc, sp, "struct", ipkg.name, qt, si.decl.span, ipkg.tc.from_stub)
+          return true
+        }
+        _ => ()
+      }
+      match ipkg.tc.enums.get(qt) {
+        Some(ei) if !ei.decl.is_pub => {
+          emit_private_err_at(tc, sp, "enum", ipkg.name, qt, ei.decl.span, ipkg.tc.from_stub)
+          return true
+        }
+        _ => ()
+      }
+      false
+    }
+    None => false
+  }
+}
+
+///|
 fn check_unary_expr(
   tc : TypeChecker,
   env : Env,
@@ -301,6 +367,7 @@ fn check_unary_expr(
   inner : Expr,
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   // A unary `-` applied to an integer literal (whatever the spacing or
   // parentheses: `-2147483648`, `- 2147483648`, `-(2147483648)`) makes a
@@ -312,7 +379,7 @@ fn check_unary_expr(
       _ => ()
     }
   }
-  let ity = check_expr(tc, env, inner, expected)
+  let ity = check_expr_soft(tc, env, inner, expected, soft_exp && op == "-")
   tc.neg_lit_key = saved_neg
   if op == "!" {
     if !ty_compat(TBool, ity) { tc_err_ty(tc, env, inner, "unary `!` expects `Bool`", TBool, ity, "apply `!` to a `Bool` expression", at=sp) }
@@ -339,6 +406,7 @@ fn check_call_expr(
   args : Array[Expr],
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   match callee {
     EIdent(name, _) => {
@@ -850,7 +918,11 @@ fn check_call_expr(
           TError | TNever => ()
           _ => tc_let_infer_set_eq_op_call(tc, sp, name, op_ty)
         }
-        if !ty_compat(ta, tb) { tc_err_ty(tc, env, args[1], "`physical_equal` arguments must have the same type", ta, tb, "pass two values of the same type to `physical_equal`") }
+        if !ty_compat(ta, tb) {
+          tc_err_ty(tc, env, args[1], "`physical_equal` arguments must have the same type", ta, tb, "pass two values of the same type to `physical_equal`")
+        } else {
+          tc_refine_eq_open_options(tc, env, a0, ta, a1, tb, "`physical_equal`")
+        }
         return TBool
       }
       if name == "math_sqrt" ||
@@ -1154,7 +1226,7 @@ fn check_call_expr(
         name == "Ok" ||
         name == "Err" ||
         (!tc.in_imported_default_arg && tc.variant_to_enum.contains(name) && !tc.fns.contains(name) && !tc.extern_fns.contains(name)) {
-        return check_variant_ctor(tc, env, "", name, args, expected, sp)
+        return check_variant_ctor(tc, env, "", name, args, expected, sp, soft_exp~)
       }
       if !tc.in_imported_default_arg {
         match tc.fns.get(name) {
@@ -1168,6 +1240,7 @@ fn check_call_expr(
               expected,
               sp,
               tc_qualify_local_name(tc, name),
+              soft_exp~,
             )
           }
           None => ()
@@ -1637,7 +1710,7 @@ fn check_call_expr(
           let qp_p = split_qual_name(qual)
           emit_private_err(tc, sp, "enum", qp_p.prefix, qp_p.name)
         }
-        return check_variant_ctor(tc, env, qual, mem, args, expected, sp, written=qual, path_at=qsp)
+        return check_variant_ctor(tc, env, qual, mem, args, expected, sp, written=qual, path_at=qsp, soft_exp~)
       }
       let (q_alias, q_sub) = qual_pair(qual)
       if q_alias.length() > 0 {
@@ -1664,6 +1737,7 @@ fn check_call_expr(
                     sp,
                     written=qual,
                     path_at=qsp,
+                    soft_exp~,
                   )
                 }
               None => ()
@@ -1693,6 +1767,7 @@ fn check_call_expr(
                   expected,
                   sp,
                   ipkg.name + "::" + q_sub + "::" + mem,
+                  soft_exp~,
                 )
               }
               None => ()
@@ -1717,6 +1792,7 @@ fn check_call_expr(
                 expected,
                 sp,
                 ipkg.name + "::" + mem,
+                soft_exp~,
               )
             }
             None => ()
@@ -1788,6 +1864,7 @@ fn check_call_expr(
                 args,
                 expected,
                 sp,
+                soft_exp~,
               )
             }
             None => ()
@@ -1818,6 +1895,7 @@ fn check_call_expr(
             expected,
             sp,
             tc_qualify_local_name(tc, qual) + "::" + mem,
+            soft_exp~,
           )
         }
         None => ()
@@ -1997,6 +2075,7 @@ fn check_method_call_expr(
   args : Array[Expr],
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   let mut pending_recv_name = ""
   let mut pending_recv_key = -1L
@@ -2030,7 +2109,7 @@ fn check_method_call_expr(
     tc.qt_last_call_key = ""
     tc.qt_last_call_cand = None
   }
-  let rty = check_method_call(tc, env, oty, method_name, args, expected, sp, obj, params)
+  let rty = check_method_call(tc, env, oty, method_name, args, expected, sp, obj, params, soft_exp~)
   if tc.record_types {
     let mk = span_key(sp) + "#EMethodCall"
     if tc.qt_last_call_key != mk {
@@ -2223,6 +2302,7 @@ fn check_array_lit_expr(
   elems : Array[Expr],
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   let is_fixed = match expected {
     Some(TFixedArray(_)) => true
@@ -2249,7 +2329,7 @@ fn check_array_lit_expr(
       TArray(e)
     }
   }
-  let first_ty = check_expr(tc, env, elems[0], exp_elem)
+  let first_ty = check_expr_soft(tc, env, elems[0], exp_elem, soft_exp)
   let mut target_elem = match exp_elem {
     Some(TDynTrait(tn)) => TDynTrait(tn)
     _ => first_ty
@@ -2293,10 +2373,11 @@ fn check_struct_lit_expr(
   fields : Array[FieldInit],
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   let diags_before = tc.diagnostics.length()
   let base_ty_opt : Option[Ty] = match spread_opt {
-    Some(base_e) => Some(check_expr(tc, env, base_e, expected))
+    Some(base_e) => Some(check_expr_soft(tc, env, base_e, expected, soft_exp))
     None => None
   }
   let diags_after_base = tc.diagnostics.length()
@@ -2514,16 +2595,24 @@ fn check_struct_lit_expr(
       } else {
         let subst : Map[String, Ty] = Map([])
         let subst_modes : Map[String, Int] = Map([])
+        let mut soft_subst_opt : Option[Map[String, Ty]] = None
         match expected {
           Some(TStruct(en, eargs)) =>
             if en == resolved_name {
+              let target_subst = if soft_exp {
+                let ss : Map[String, Ty] = Map([])
+                soft_subst_opt = Some(ss)
+                ss
+              } else {
+                subst
+              }
               let mut k = 0
               while k < sinfo.decl.type_params.length() && k < eargs.length() {
                 match eargs[k] {
                   TError => ()
                   _ => {
-                    subst.set(sinfo.decl.type_params[k], eargs[k])
-                    subst_modes.set(sinfo.decl.type_params[k], 0)
+                    target_subst.set(sinfo.decl.type_params[k], eargs[k])
+                    if !soft_exp { subst_modes.set(sinfo.decl.type_params[k], 0) }
                   }
                 }
                 k = k + 1
@@ -2588,29 +2677,62 @@ fn check_struct_lit_expr(
           let f = fields[fi]
           let found_idx = tc_lit_field(tc, env, resolved_name, sinfo, f, seen_fields)
           if found_idx >= 0 {
-            let exp_f = subst_ty_mask_unbound(
+            let hard_exp_f = subst_ty_mask_unbound(
               sinfo.field_tys[found_idx],
               sinfo.decl.type_params,
               subst,
             )
+            let mut used_soft_f = false
+            let exp_f = match soft_subst_opt {
+              Some(ss) if ss.length() > 0 && ty_has_unresolved(hard_exp_f) => {
+                let sf = subst_ty_mask_unbound(sinfo.field_tys[found_idx], sinfo.decl.type_params, ss)
+                let filled = ty_fill_unresolved(hard_exp_f, sf)
+                if ty_to_string(filled) != ty_to_string(hard_exp_f) {
+                  used_soft_f = true
+                  filled
+                } else {
+                  hard_exp_f
+                }
+              }
+              _ => hard_exp_f
+            }
             let mark = tc.diagnostics.length()
-            let vty = check_expr(tc, env, f.value, Some(exp_f))
+            let vty = check_expr_soft(tc, env, f.value, Some(exp_f), used_soft_f)
             tc_field_wanted(tc, mark, resolved_name, f.name, f.value, exp_f)
             checked_fidxs.push(found_idx)
             checked_vtys.push(vty)
             checked_fexprs.push(f.value)
             checked_fnames.push(f.name)
             checked_fspans.push(f.span)
-            fnval_exp.push(if ty_has_unresolved(exp_f) { ty_to_string(exp_f) } else { "" })
+            fnval_exp.push(if ty_has_unresolved(hard_exp_f) { ty_to_string(hard_exp_f) } else { "" })
             unify_tparams_m(sinfo.field_tys[found_idx], vty, subst, subst_modes, 1)
             let exp_f2 = subst_ty(sinfo.field_tys[found_idx], subst)
             if !ty_compat(exp_f2, vty) &&
-              !(ty_has_unresolved(exp_f) && tc_expr_has_generic_fn_value(tc, env, f.value)) {
+              !(ty_has_unresolved(hard_exp_f) && tc_expr_has_generic_fn_value(tc, env, f.value)) {
               tc_err_ty(tc, env, f.value, "field `" + f.name + "` type mismatch in `" + resolved_name + "`", exp_f2, vty, "provide a value of type `" + ty_to_string(exp_f2) + "`", at=f.span)
               if tc_last_sources(tc, f.span) is Some(out) { let _ = src_field(tc, out, resolved_name, f.name, vty, exp_f2) }
             }
           }
           fi = fi + 1
+        }
+        match soft_subst_opt {
+          Some(ss) => {
+            let mut k = 0
+            while k < sinfo.decl.type_params.length() {
+              let tp = sinfo.decl.type_params[k]
+              match ss.get(tp) {
+                Some(et) =>
+                  match subst.get(tp) {
+                    None => { subst.set(tp, et); subst_modes.set(tp, 0) }
+                    Some(prev) if ty_has_unresolved(prev) => subst.set(tp, ty_fill_unresolved(prev, et))
+                    _ => ()
+                  }
+                None => ()
+              }
+              k = k + 1
+            }
+          }
+          None => ()
         }
         let mut rfi = 0
         while rfi < checked_fidxs.length() {
@@ -2710,6 +2832,8 @@ fn check_if_expr(
   else_opt : Option[Expr],
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
+  soft_pair~ : Bool = false,
 ) -> Ty {
   let if_u_limit = env.sc.binds.length()
   env_push(env)
@@ -2719,7 +2843,7 @@ fn check_if_expr(
   env.branch_depth = env.branch_depth + 1
   let then_ty = match else_opt {
     None => check_stmts_ex(tc, env, then_stmts, None, false)
-    Some(_) => check_stmts(tc, env, then_stmts, expected)
+    Some(_) => check_stmts_ex(tc, env, then_stmts, expected, true, soft_exp~, soft_pair~)
   }
   let uc_if_pushed = if env.track_unique {
     match env.uc {
@@ -2742,6 +2866,7 @@ fn check_if_expr(
     }
     Some(el) => {
       uniq_branch_record_and_restore(env, if_u_snapshot, true)
+      let mut else_from_exp = false
       let else_exp = match expected {
         None =>
           if !ty_has_unresolved(then_ty) && !ty_contains_never(then_ty) {
@@ -2750,16 +2875,17 @@ fn check_if_expr(
             None
           }
         Some(et) =>
-          if ty_has_unresolved(et) &&
+          if (soft_exp || ty_has_unresolved(et)) &&
             !ty_has_unresolved(then_ty) &&
             !ty_contains_never(then_ty) {
             Some(then_ty)
           } else {
+            else_from_exp = true
             expected
           }
       }
       env.branch_depth = env.branch_depth + 1
-      let else_ty = check_expr(tc, env, el, else_exp)
+      let else_ty = check_expr_soft(tc, env, el, else_exp, soft_exp && else_from_exp, soft_pair=soft_pair && else_from_exp)
       let else_fresh = env.last_expr_fresh || (match else_ty { TNever => true; _ => false })
       env.branch_depth = env.branch_depth - 1
       uniq_branch_record_and_restore(env, if_u_snapshot, false)
@@ -2805,6 +2931,8 @@ fn check_match_expr(
   arms : Array[MatchArm],
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
+  soft_pair~ : Bool = false,
 ) -> Ty {
   let saved_allow = tc.allow_pending_ident_span
   match scrut {
@@ -2833,7 +2961,8 @@ fn check_match_expr(
     false
   }
   tc.allow_pending_ident_span = saved_allow
-  let mut res_ty : Option[Ty] = expected
+  let soft_hint : Option[Ty] = if soft_exp { expected } else { None }
+  let mut res_ty : Option[Ty] = if soft_exp { None } else { expected }
   let mut all_arms_fresh = true
   let mut uc_m_all = false
   let m_u_snapshot = uniq_snapshot_active(env)
@@ -2843,6 +2972,7 @@ fn check_match_expr(
   let mut lost_ty = false
   // The arm that says what the others are to give.
   let mut first = -1
+  let mut has_never = false
   let mut i = 0
   while i < arms.length() {
     if i > 0 {
@@ -2897,7 +3027,22 @@ fn check_match_expr(
     } else {
       false
     }
-    let bty = check_expr(tc, env, arms[i].body, res_ty)
+    let mut arm_soft = false
+    let arm_exp : Option[Ty] = match res_ty {
+      None => {
+        arm_soft = soft_hint is Some(_)
+        soft_hint
+      }
+      Some(rt) =>
+        match soft_hint {
+          Some(st) if ty_has_unresolved(rt) && ty_compat(st, rt) => {
+            arm_soft = true
+            Some(ty_fill_unresolved(rt, st))
+          }
+          _ => res_ty
+        }
+    }
+    let bty = check_expr_soft(tc, env, arms[i].body, arm_exp, arm_soft, soft_pair=arm_soft && soft_pair)
     let arm_fresh = arm_local_u || env.last_expr_fresh || (match bty { TNever => true; _ => false })
     if !arm_fresh {
       all_arms_fresh = false
@@ -2910,7 +3055,7 @@ fn check_match_expr(
     match res_ty {
       None =>
         match bty {
-          TNever => ()
+          TNever => has_never = true
           _ => { res_ty = Some(bty); first = i }
         }
       Some(TUnit) =>
@@ -2925,7 +3070,7 @@ fn check_match_expr(
           tc_err_ty(tc, env, arms[i].body, "`match` arm type mismatch", rt, bty, tc_wrap_hint(rt, bty, "return `" + ty_to_string(rt) + "` from every arm"), at=arms[i].span)
           tc_mend_given(tc, arms[i].span, "match", rt, bty)
           if first >= 0 { tc_sources(tc, env, arms[first].body, bty) } else { tc_want_open(tc, arms[i].span, bty) }
-          lost_ty = lost_ty || expected is None
+          lost_ty = lost_ty || soft_exp || expected is None
         } else if ty_has_unresolved(rt) && !ty_contains_never(bty) {
           let merged = ty_prefer_concrete(rt, bty)
           res_ty = Some(merged)
@@ -2957,7 +3102,14 @@ fn check_match_expr(
   match res_ty {
     Some(t) => if lost_ty { TError } else { t }
     // The arm that is missing would give the type.
-    None => if lost_arm || tc.diagnostics.length() > mark { TError } else { TUnit }
+    None =>
+      if lost_arm || tc.diagnostics.length() > mark {
+        TError
+      } else if arms.length() > 0 && has_never {
+        TNever
+      } else {
+        TUnit
+      }
   }
 }
 
@@ -3022,7 +3174,11 @@ fn check_closure_expr(
   env.next_scope_callback = false
   let spawn_scope = env.next_spawn_scope
   env.next_spawn_scope = ""
-  let cl_cache_key = if mutex_callback || env.region_st is Some(_) {
+  let next_soft_ret = env.next_clo_soft_ret
+  env.next_clo_soft_ret = None
+  let next_soft_pair = env.next_clo_soft_pair
+  env.next_clo_soft_pair = false
+  let cl_cache_key = if mutex_callback || env.region_st is Some(_) || next_soft_ret is Some(_) {
     None
   } else {
     closure_build_cache_key(tc, env, sp, params, body, expected)
@@ -3109,6 +3265,12 @@ fn check_closure_expr(
   }
   let saved_ret_ty = env.ret_ty
   let saved_inferred_ret = env.inferred_ret
+  let saved_soft_ret = env.soft_ret_ty
+  let saved_soft_pair = env.soft_ret_pair
+  let clo_soft_ret = if !has_explicit_ret { next_soft_ret } else { None }
+  let clo_soft_pair = clo_soft_ret is Some(_) && next_soft_pair
+  env.soft_ret_ty = clo_soft_ret
+  env.soft_ret_pair = clo_soft_pair
   let saved_closure_floor = env.closure_scope_floor
   let saved_loop_depth = env.in_loop_depth
   let saved_repeat_depth = env.uniq_repeat_depth
@@ -3204,7 +3366,19 @@ fn check_closure_expr(
   }
   let saved_open_rets = env.open_rets
   env.open_rets = []
-  let body_ty = check_stmts(tc, env, body, ret_opt)
+  let (body_exp, body_soft, body_soft_pair) = match clo_soft_ret {
+    Some(sr) =>
+      if clo_soft_pair {
+        match ret_opt {
+          Some(TTuple(ts)) if ts.length() == 2 => (Some(TTuple([ts[0], sr])), true, true)
+          _ => (ret_opt, false, false)
+        }
+      } else {
+        (Some(sr), true, false)
+      }
+    None => (ret_opt, false, false)
+  }
+  let body_ty = check_stmts_ex(tc, env, body, body_exp, true, soft_exp=body_soft, soft_pair=body_soft_pair)
   tc_end_body(tc, body, cl_diag_mark, span_key(sp))
   let open_rets = env.open_rets
   env.open_rets = saved_open_rets
@@ -3328,6 +3502,8 @@ fn check_closure_expr(
   env.unsafe_block_hit = saved_unsafe_hit
   env.ret_ty = saved_ret_ty
   env.inferred_ret = saved_inferred_ret
+  env.soft_ret_ty = saved_soft_ret
+  env.soft_ret_pair = saved_soft_pair
   let eff_body_ty = match body_ty {
     TNever =>
       match clo_inferred_ret {
@@ -3337,11 +3513,11 @@ fn check_closure_expr(
     _ =>
       match clo_inferred_ret {
         Some(ir) => {
-          let has_ret_opt = match ret_opt {
-            Some(_) => true
-            None => false
+          let ret_open = match ret_opt {
+            Some(r) => ty_has_unresolved(r)
+            None => true
           }
-          if !has_explicit_ret && !has_ret_opt && !ty_compat(ir, body_ty) {
+          if !has_explicit_ret && ret_open && !ty_compat(ir, body_ty) {
             tc_err(tc, sp, "E_TYPE_MISMATCH", "closure return type mismatch", ty_to_string(ir), ty_to_string(body_ty), "ensure early `return` and tail expression have compatible types")
             tc_sources(tc, env, EClosure(params, ret_te, body, sp), TFn([], ir))
           }
@@ -3376,7 +3552,11 @@ fn check_closure_expr(
         given
       } else if !has_explicit_ret {
         match eff_body_ty {
-          TNever => r
+          TNever =>
+            match (clo_soft_pair, clo_soft_ret, r) {
+              (true, Some(sr), TTuple(ts)) if ts.length() == 2 && ts[1] is TError => TTuple([ts[0], sr])
+              _ => r
+            }
           _ => ty_prefer_concrete(r, eff_body_ty)
         }
       } else {
@@ -3868,6 +4048,7 @@ fn check_try_expr(
   inner : Expr,
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   if env.in_default_expr {
     tc_err(
@@ -3902,7 +4083,7 @@ fn check_try_expr(
     Some(TUnit) => true
     _ => false
   }
-  let ity = check_expr(tc, env, inner, inner_exp)
+  let ity = check_expr_soft(tc, env, inner, inner_exp, soft_exp && inner_exp is Some(_))
   match ity {
     TError => {
       tc_need_elem_ty(tc, inner, "use `?` on this value")
@@ -4945,6 +5126,9 @@ fn check_package_with_imports_mapped_plan_qt(
     infer_pending_inits: Map([]),
     hole_tys: Map([]),
     open_tys: [],
+    open_opt_keys: Map([]),
+    into_exp_soft: false,
+    into_exp_soft_pair: false,
     hole_srcs: [],
     hole_refs: Map([]),
     hole_rets: Map([]),
@@ -5904,7 +6088,14 @@ fn check_package_with_imports_mapped_plan_qt(
             if !target_is_struct && !target_is_enum {
               // If there is no such type, that is what is wrong.
               let mark = tc.diagnostics.length()
-              if !tc_is_builtin_generic_name(id.target_type) && !tc_is_weak_builtin_name(tc, id.target_type) {
+              let (qa, qt) = qual_pair(id.target_type)
+              let is_imp_nom = qa.length() > 0 && match resolve_pkg_for_lookup(tc, qa, false) {
+                Some(ipkg) => ipkg.tc.structs.contains(qt) || ipkg.tc.enums.contains(qt)
+                None => false
+              }
+              if is_imp_nom {
+                let _ = tc_check_imp_priv_target(tc, id.span, id.target_type)
+              } else if !tc_is_builtin_generic_name(id.target_type) && !tc_is_weak_builtin_name(tc, id.target_type) {
                 ignore(resolve_type_expr(tc, TyName(id.target_type, [], id.span), id.type_params))
               }
               if tc.diagnostics.length() == mark {
@@ -6323,13 +6514,23 @@ fn check_package_with_imports_mapped_plan_qt(
           // type argument instead): a built-in generic name (`Strong` /
           // `Weak` unless the package declares its own), or a local generic
           // struct / enum; an imported one is caught on the resolved type.
-          let named_generic = tc_is_builtin_generic_name(id.target_type) ||
+          let priv_target = tc_check_imp_priv_target(tc, id.span, id.target_type)
+          let (imp_a, imp_t) = qual_pair(id.target_type)
+          let named_generic = !priv_target && (tc_is_builtin_generic_name(id.target_type) ||
             tc_is_weak_builtin_name(tc, id.target_type) ||
-            !has_qual_sep(id.target_type) && (match tc.structs.get(id.target_type) {
+            (!has_qual_sep(id.target_type) && (match tc.structs.get(id.target_type) {
               Some(si) => si.decl.type_params.length() > 0
               None => tc.enums.get(id.target_type) is Some(ei) && ei.decl.type_params.length() > 0
-            })
-          let target_ty = if named_generic {
+            })) ||
+            (imp_a.length() > 0 && match resolve_pkg_for_lookup(tc, imp_a, false) {
+              Some(ipkg) =>
+                match ipkg.tc.structs.get(imp_t) {
+                  Some(si) => si.decl.type_params.length() > 0
+                  None => ipkg.tc.enums.get(imp_t) is Some(ei) && ei.decl.type_params.length() > 0
+                }
+              None => false
+            }))
+          let target_ty = if priv_target || named_generic {
             TError
           } else {
             resolve_type_expr(tc, TyName(id.target_type, [], id.span), [])
@@ -6344,8 +6545,8 @@ fn check_package_with_imports_mapped_plan_qt(
           // parameters (a generic struct / enum, a built-in container) is
           // refused, written bare or instantiated, since dispatch keys on the
           // base type and its parameters would go unchecked.
-          let target_generic = named_generic || tc_ty_is_generic(tc, target_ty)
-          if !target_generic && id.target_type_args.length() > 0 && !(target_ty is TError) {
+          let target_generic = !priv_target && (named_generic || tc_ty_is_generic(tc, target_ty))
+          if !priv_target && !target_generic && id.target_type_args.length() > 0 && !(target_ty is TError) {
             // Type arguments on a type that takes none (`impl Tr for Int[String]`;
             // an unknown type was reported as such).
             tc_err(
@@ -6391,7 +6592,7 @@ fn check_package_with_imports_mapped_plan_qt(
             }
             gmi = gmi + 1
           }
-          let target_rejected = target_generic || (target_ty is TError) || id.target_type_args.length() > 0 || impl_generic || has_generic_method
+          let target_rejected = priv_target || target_generic || (target_ty is TError) || id.target_type_args.length() > 0 || impl_generic || has_generic_method
           if target_rejected {
             tc.rejected_impls.set(span_key(id.span), true)
           }

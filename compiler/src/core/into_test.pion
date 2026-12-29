@@ -987,3 +987,332 @@ test "into: a type parameter only the argument could say has to be known, as in 
     assert_eq(into_has_code(ds, "E_MISSING_TYPE"), true)
   }
 }
+
+///|
+test "into: generic call argument resolves before #into conversion while keeping expected inference" {
+  let src =
+    "struct Cv { n : Int }\n" +
+    "#into\nfn Cv::of(n : Int) -> Cv { Cv::{ n } }\n" +
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn wrap_id[T](x : T) -> T { id(x) }\n" +
+    "fn g(into c : Cv) -> Int { c.n }\n" +
+    "fn g_opt(into c? : Cv) -> Int { match c { Some(v) => v.n; None => -1 } }\n" +
+    "struct Host { base : Int }\n" +
+    "fn Host::add_cv(self : Host, into c : Cv) -> Int { self.base + c.n }\n" +
+    "fn Host::add_opt(self : Host, into c? : Cv) -> Int { self.base + match c { Some(v) => v.n; None => -1 } }\n" +
+    "fn take_opt(into x : Option[Int]) -> Int { x.unwrap_or(0) }\n" +
+    "fn take_arr(into x : Array[String]) -> Int { x.length() }\n" +
+    "fn take_u(into x : UInt) -> UInt { x }\n" +
+    "fn take_sv(into x : StrView) -> Int { x.length() }\n" +
+    "pub enum Live[T] { Is(T); By(() -> T) }\n" +
+    "#into\npub fn Live::of_value[T](v : T) -> Live[T] { Live::Is(v) }\n" +
+    "#into\npub fn Live::of_fn[T](f : () -> T) -> Live[T] { Live::By(f) }\n" +
+    "pub fn Live::read[T](self : Live[T]) -> T { match self { .Is(v) => v; .By(f) => f() } }\n" +
+    "fn g_live[K](into l : Live[K]) -> K { l.read() }\n" +
+    "fn g_live_opt[K](into l? : Live[K], d~ : K) -> K { match l { Some(v) => v.read(); None => d } }\n" +
+    "pub fn main() -> Int {\n" +
+    "  let h = Host::{ base: 10 }\n" +
+    "  let r1 = g(id(3)) + g(wrap_id(4)) + g(3 |> id) + (id(5) |> g)\n" +
+    "  let r2 = g_opt(c=id(6)) + h.add_cv(id(7)) + h.add_opt(c=id(8))\n" +
+    "  let r3 = g_live(id(9)) + g_live(id(fn() { 10 })) + g_live_opt(l=id(11), d=0)\n" +
+    "  let r4 = take_opt(None) + take_opt(id(None)) + take_arr([]) + take_arr(id([])) + take_sv(id(\"abcd\"))\n" +
+    "  let r5 = (take_u(2) + take_u(id(3))).to_int()\n" +
+    "  let r6 = g(if true { id(12) } else { id(13) })\n" +
+    "  r1 + r2 + r3 + r4 + r5 + r6\n" +
+    "}\n"
+  let cr = check_source_files_full("main", ["main.pion"], [src])
+  into_assert_clean(cr.diagnostics)
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+
+  // Cross-package generic id(3) passed to into parameter.
+  let lib_cr = check_source_files_with_imports(
+    "lib",
+    ["lib.pion"],
+    ["pub fn id[T](x : T) -> T { x }\n"],
+    [],
+    true,
+  )
+  into_assert_clean(lib_cr.diagnostics)
+  let x_src =
+    "import \"lib\"\n" +
+    "struct Cv { n : Int }\n" +
+    "#into\nfn Cv::of(n : Int) -> Cv { Cv::{ n } }\n" +
+    "fn g(into c : Cv) -> Int { c.n }\n" +
+    "pub fn main() -> Int { g(lib::id(3)) }\n"
+  let x_cr = check_source_files_with_imports("app", ["app.pion"], [x_src], [imported_pkg_new("lib", lib_cr.tc)], true)
+  into_assert_clean(x_cr.diagnostics)
+  assert_eq(into_test_arg_convs(x_cr.tc).length(), 1)
+
+  // Ambiguous converter reached through id(3) reports E_AMBIGUOUS_INTO once.
+  let amb_src =
+    "struct Cv { n : Int }\n" +
+    "#into\nfn Cv::a(n : Int) -> Cv { Cv::{ n } }\n" +
+    "#into\nfn Cv::b(n : Int) -> Cv { Cv::{ n: n + 1 } }\n" +
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn g(into c : Cv) -> Int { c.n }\n" +
+    "pub fn main() -> Int { g(id(3)) }\n"
+  let r_amb = check_source_files("main", ["main.pion"], [amb_src])
+  assert_eq(r_amb.diagnostics.length(), 1)
+  assert_eq(r_amb.diagnostics[0].code, "E_AMBIGUOUS_INTO")
+
+  // Non-converting generic call still fails cleanly.
+  let bad_src =
+    "struct Cv { n : Int }\n" +
+    "#into\nfn Cv::of(s : String) -> Cv { Cv::{ n: s.length() } }\n" +
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn g(into c : Cv) -> Int { c.n }\n" +
+    "pub fn main() -> Int { g(id(3)) }\n"
+  let r_bad = check_source_files("main", ["main.pion"], [bad_src])
+  assert_eq(into_has_code(r_bad.diagnostics, "E_TYPE_MISMATCH"), true)
+}
+
+///|
+test "into: deep nested h(id(...)) is linear, preserves Mutex region checks, and keeps qt log clean" {
+  // 16-layer nested h(id(...3)) must check and lower cleanly in a single pass.
+  let mut expr16 = "3"
+  let mut li = 0
+  while li < 16 {
+    expr16 = "h(id(" + expr16 + "))"
+    li = li + 1
+  }
+  let deep_src =
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn h(into i : Int) -> Int { i }\n" +
+    "pub fn main() -> Int { " + expr16 + " }\n"
+  let deep_cr = check_source_files_full("main", ["main.pion"], [deep_src])
+  into_assert_clean(deep_cr.diagnostics)
+  let deep_qbe = emit_qbe_package_with_tc(deep_cr.pkg, deep_cr.tc, false)
+  assert_eq(deep_qbe.ssa.length() > 0, true)
+
+  // Two legal Mutexes with 5 layers of h(id(...)) around inner.with_lock must not pollute region_st.
+  let mut expr5 = "inner.with_lock(fn(v) { o + v + 2 })"
+  let mut m5 = 0
+  while m5 < 5 {
+    expr5 = "h(id(" + expr5 + "))"
+    m5 = m5 + 1
+  }
+  let mtx_src =
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn h(into i : Int) -> Int { i }\n" +
+    "pub fn main() -> Int {\n" +
+    "  let outer = Mutex::new(1)\n" +
+    "  let inner = Mutex::new(2)\n" +
+    "  outer.with_lock(fn(o) { " + expr5 + " })\n" +
+    "}\n"
+  let mtx_cr = check_source_files_full("main", ["main.pion"], [mtx_src])
+  into_assert_clean(mtx_cr.diagnostics)
+  let mtx_qbe = emit_qbe_package_with_tc(mtx_cr.pkg, mtx_cr.tc, false)
+  assert_eq(mtx_qbe.ssa.length() > 0, true)
+
+  // 5-layer h(id(...)) under query-types recording leaves qt_log_depth == 0 and empty log,
+  // and does not pollute inferred return type inside a closure/function.
+  let mut expr_qt = "5"
+  let mut qi = 0
+  while qi < 5 {
+    expr_qt = "h(id(" + expr_qt + "))"
+    qi = qi + 1
+  }
+  let qt_src =
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn h(into i : Int) -> Int { i }\n" +
+    "pub fn main() -> Int {\n" +
+    "  let f = fn() { if true { return " + expr_qt + " } else { 0 } }\n" +
+    "  f()\n" +
+    "}\n"
+  let qt_cr = check_source_files_with_imports_types("main", ["main.pion"], [qt_src], [], [], [], false, 0, Map([]))
+  into_assert_clean(qt_cr.diagnostics)
+  assert_eq(qt_cr.tc.qt_log_depth, 0)
+  assert_eq(qt_cr.tc.qt_write_log.length(), 0)
+  // Also confirm a conflicting return type is still caught cleanly after nested h(id(...)).
+  let qt_bad =
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn h(into i : Int) -> Int { i }\n" +
+    "pub fn main() -> Int {\n" +
+    "  let f = fn() { if true { return " + expr_qt + " } else { \"bad\" } }\n" +
+    "  f()\n" +
+    "}\n"
+  let qt_bad_cr = check_source_files_with_imports_types("main", ["main.pion"], [qt_bad], [], [], [], false, 0, Map([]))
+  assert_eq(into_has_code(qt_bad_cr.diagnostics, "E_TYPE_MISMATCH"), true)
+  assert_eq(qt_bad_cr.tc.qt_log_depth, 0)
+  assert_eq(qt_bad_cr.tc.qt_write_log.length(), 0)
+}
+
+///|
+test "into: soft expectation preserves isomorphic generic ctors, compound hints, and match branch types" {
+  // 1. Isomorphic generic struct/enum ctors must use the target type directly
+  //    instead of defaulting to Int and firing #into conversion.
+  let iso_src =
+    "struct Box[T] { v : T }\n" +
+    "#into\nfn Box::convert(x : Box[Int]) -> Box[UInt] { ignore(x); Box::{ v: 91U } }\n" +
+    "fn take(into x : Box[UInt]) -> Int { x.v.to_int() }\n" +
+    "enum Hue[T] { Hue(T) }\n" +
+    "#into\nfn Hue::convert(x : Hue[Int]) -> Hue[UInt] { ignore(x); Hue::Hue(93U) }\n" +
+    "fn take_h(into x : Hue[UInt]) -> Int { match x { Hue(v) => v.to_int() } }\n" +
+    "fn id[T](x : T) -> T { x }\n" +
+    "pub fn direct_cases() -> Int {\n" +
+    "  take(Box::{ v: 3 }) + take(id(Box::{ v: 3 })) + take({ Box::{ v: 3 } }) +\n" +
+    "  take(if true { Box::{ v: 3 } } else { Box::{ v: 4 } }) +\n" +
+    "  take(Box::{ v: 3U }) + take_h(Hue(3)) + take_h(.Hue(3))\n" +
+    "}\n" +
+    "pub fn conv_cases() -> Int {\n" +
+    "  let b : Box[Int] = Box::{ v: 3 }\n" +
+    "  let h : Hue[Int] = Hue(3)\n" +
+    "  take(b) + take_h(h)\n" +
+    "}\n"
+  let iso_cr = check_source_files_full("main", ["main.pion"], [iso_src])
+  into_assert_clean(iso_cr.diagnostics)
+  let iso_convs = into_test_arg_convs(iso_cr.tc)
+  assert_eq(iso_convs.length(), 2)
+  let iso_qbe = emit_qbe_package_with_tc(iso_cr.pkg, iso_cr.tc, false)
+  assert_eq(iso_qbe.ssa.length() > 0, true)
+
+  // 2. Shape-directed soft expectation for arrays, tuples, binary ops, unwrap_or, fn values, dot variants.
+  let shapes_src =
+    "struct Cv { n : Int }\n" +
+    "#into\nfn Cv::of(n : Int) -> Cv { Cv::{ n } }\n" +
+    "struct Host { k : Int }\n" +
+    "fn Host::take_arr(self : Host, into x : Array[UInt]) -> Int { self.k + x[0].to_int() }\n" +
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn take_arr(into x : Array[UInt]) -> Int { x[0].to_int() }\n" +
+    "fn maybe_arr(into x? : Array[UInt]) -> Int { match x { Some(a) => a[0].to_int(); None => 0 } }\n" +
+    "fn take_imm(into x : ImmArray[Int]) -> Int { x.length() }\n" +
+    "fn take_fix(into x : FixedArray[Int]) -> Int { x.length() }\n" +
+    "fn take_pair(into p : (UInt, UInt)) -> Int { (p.0 + p.1).to_int() }\n" +
+    "fn take_u(into x : UInt) -> Int { x.to_int() }\n" +
+    "fn take_fn(into f : (Int) -> Int) -> Int { f(4) }\n" +
+    "fn take_opt_u(into x : Option[UInt]) -> Int { x.unwrap_or(0U).to_int() }\n" +
+    "fn g(into c : Cv) -> Int { c.n }\n" +
+    "pub fn main() -> Int {\n" +
+    "  let h = Host::{ k: 1 }\n" +
+    "  let a = take_arr([3]) + take_arr(id([3])) + h.take_arr(id([3])) + maybe_arr(x=id([3]))\n" +
+    "  let b = take_imm([]) + take_fix([]) + take_pair((3, 4))\n" +
+    "  let c = take_u(1 + 2) + take_u(None.unwrap_or(3)) + take_u(None.unwrap_or(panic(\"no\")))\n" +
+    "  let d = take_fn(id(fn(n) { n + 1 })) + take_fn(id)\n" +
+    "  let e = take_opt_u(id(.Some(4)))\n" +
+    "  let m1 = g(match true { true => id(3); false => id(4) })\n" +
+    "  let m2 = g(match true { true => panic(\"a\"); false => id(4) })\n" +
+    "  a + b + c + d + e + m1 + m2\n" +
+    "}\n"
+  let sh_cr = check_source_files_full("main", ["main.pion"], [shapes_src])
+  into_assert_clean(sh_cr.diagnostics)
+  let sh_qbe = emit_qbe_package_with_tc(sh_cr.pkg, sh_cr.tc, false)
+  assert_eq(sh_qbe.ssa.length() > 0, true)
+}
+
+///|
+test "into: soft expectation flows through struct update and Mutex callbacks without changing target" {
+  let src =
+    "struct Box[T] { v : T }\n" +
+    "#into\nfn Box::convert(x : Box[Int]) -> Box[UInt] { ignore(x); Box::{ v: 91U } }\n" +
+    "fn take(into x : Box[UInt]) -> Int { x.v.to_int() }\n" +
+    "enum Hue[T] { Hue(T) }\n" +
+    "#into\nfn Hue::convert(x : Hue[Int]) -> Hue[UInt] { ignore(x); Hue::Hue(93U) }\n" +
+    "fn take_h(into x : Hue[UInt]) -> Int { match x { Hue(v) => v.to_int() } }\n" +
+    "fn take_u(into x : UInt) -> Int { x.to_int() }\n" +
+    "fn id[T](x : T) -> T { x }\n" +
+    "pub fn direct_cases(c : Bool) -> Int {\n" +
+    "  let m = Mutex::new(0)\n" +
+    "  let mu = Mutex::new(3)\n" +
+    "  let mb = Mutex::new(Box::{ v: 0 })\n" +
+    "  take(m.with_lock(fn(n) { ignore(n); Box::{ v: 3 } })) +\n" +
+    "  take(m.replace_with(fn(n) { (n, Box::{ v: 3 }) })) +\n" +
+    "  take(Box::{ ..Box::{ v: 3 } }) +\n" +
+    "  take(Box::{ ..Box::{ v: 3 }, v: 4 }) +\n" +
+    "  take_h(m.with_lock(fn(n) { ignore(n); Hue(3) })) +\n" +
+    "  take_h(m.replace_with(fn(n) { (n, Hue(3)) })) +\n" +
+    "  take_u(mu.with_lock(fn(n) { ignore(n); 3 })) +\n" +
+    "  take_u(mu.replace_with(fn(n) { (n, 3) })) +\n" +
+    "  take(m.with_lock(fn(n) { ignore(n); if c { return Box::{ v: 3 } }; Box::{ v: 4 } })) +\n" +
+    "  take(m.replace_with(fn(n) { if c { return (n, Box::{ v: 3 }) }; (n, Box::{ v: 4 }) })) +\n" +
+    "  take(mb.replace_with(fn(n) { ignore(n); (Box::{ v: 1 }, Box::{ v: 3 }) })) +\n" +
+    "  take_u(mu.with_lock(fn(n) { ignore(n); if c { return 3 }; 4 })) +\n" +
+    "  take_u(mu.replace_with(fn(n) { if c { return (n, 3) }; (n, 4) }))\n" +
+    "}\n" +
+    "pub fn conv_cases() -> Int {\n" +
+    "  let b : Box[Int] = Box::{ v: 3 }\n" +
+    "  let m = Mutex::new(0)\n" +
+    "  take(Box::{ ..b }) +\n" +
+    "  take(Box::{ ..b, v: 4 }) +\n" +
+    "  take(m.with_lock(fn(n) -> Box[Int] { ignore(n); Box::{ v: 3 } })) +\n" +
+    "  take(m.with_lock(fn(n) { ignore(n); let f = fn() { Box::{ v: 3 } }; f() }))\n" +
+    "}\n" +
+    "struct Cv { n : Int }\n" +
+    "#into\nfn Cv::of(n : Int) -> Cv { Cv::{ n } }\n" +
+    "fn g(into c : Cv) -> Int { c.n }\n" +
+    "pub fn id_in_mutex(c : Bool) -> Int {\n" +
+    "  let m = Mutex::new(0)\n" +
+    "  g(m.with_lock(fn(n) { ignore(n); id(3) })) +\n" +
+    "  g(m.replace_with(fn(n) { (n, id(3)) })) +\n" +
+    "  g(m.with_lock(fn(n) { ignore(n); if c { return id(3) }; 4 })) +\n" +
+    "  g(m.replace_with(fn(n) { if c { return (n, id(3)) }; (n, 4) }))\n" +
+    "}\n"
+  let cr = check_source_files_full("main", ["main.pion"], [src])
+  into_assert_clean(cr.diagnostics)
+  assert_eq(into_test_arg_convs(cr.tc).length(), 8)
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+
+  // Slot 0 of replace_with remains a hard constraint on the guarded value.
+  let bad_slot0 =
+    "fn take_u(into x : UInt) -> Int { x.to_int() }\n" +
+    "pub fn main() -> Int { take_u(Mutex::new(3).replace_with(fn(n) { ignore(n); (\"bad\", 3) })) }\n"
+  let r_bad0 = check_source_files("main", ["main.pion"], [bad_slot0])
+  assert_eq(into_has_code(r_bad0.diagnostics, "E_TYPE_MISMATCH"), true)
+
+  // Slot 1 mismatch between early return and tail, or between two returns, is rejected.
+  let bad_ret_cases : Array[String] = [
+    "fn take_u(into x : UInt) -> Int { x.to_int() }\n" +
+    "pub fn main(c : Bool) -> Int { take_u(Mutex::new(0).replace_with(fn(n) { if c { return (n, \"bad\") }; (n, 3) })) }\n",
+    "fn take_u(into x : UInt) -> Int { x.to_int() }\n" +
+    "pub fn main(c : Bool) -> Int { take_u(Mutex::new(0).replace_with(fn(n) { if c { return (n, 3) }; return (n, \"bad\") })) }\n",
+    "struct Box[T] { v : T }\n" +
+    "#into\nfn Box::convert(x : Box[Int]) -> Box[UInt] { ignore(x); Box::{ v: 91U } }\n" +
+    "fn take(into x : Box[UInt]) -> Int { x.v.to_int() }\n" +
+    "pub fn main(c : Bool, b : Box[Int]) -> Int { take(Mutex::new(0).replace_with(fn(n) { if c { return (n, b) }; (n, Box::{ v: 3 }) })) }\n",
+  ]
+  for bad_ret in bad_ret_cases {
+    let r_bad = check_source_files("main", ["main.pion"], [bad_ret])
+    assert_eq(into_has_code(r_bad.diagnostics, "E_TYPE_MISMATCH"), true)
+  }
+
+  // All-diverging replace_with closure fills slot 1 from the soft hint without E_MISSING_TYPE.
+  let div_replace =
+    "fn take_u(into x : UInt) -> Int { x.to_int() }\n" +
+    "pub fn main() -> Int { take_u(Mutex::new(3).replace_with(fn(n) { ignore(n); panic(\"boom\") })) }\n"
+  let r_div = check_source_files_full("main", ["main.pion"], [div_replace])
+  into_assert_clean(r_div.diagnostics)
+  assert_eq(into_has_code(r_div.diagnostics, "E_MISSING_TYPE"), false)
+  let qbe_div = emit_qbe_package_with_tc(r_div.pkg, r_div.tc, false)
+  assert_eq(qbe_div.ssa.length() > 0, true)
+}
+
+///|
+test "into: exhaustive diverging match passes as into argument" {
+  let src_ret =
+    "fn h(into x : Int) -> Int { x }\n" +
+    "pub fn f(b : Bool) -> Int {\n" +
+    "  h(match b { true => { return 3 }; false => { return 4 } })\n" +
+    "}\n" +
+    "pub fn g(b : Bool) -> Int {\n" +
+    "  h(match b { true => panic(\"a\"); false => panic(\"b\") })\n" +
+    "}\n" +
+    "fn take_u(into x : UInt) -> Int { x.to_int() }\n" +
+    "pub fn m(b : Bool) -> Int {\n" +
+    "  take_u(Mutex::new(3).with_lock(fn(n) { ignore(n); match b { true => { return 3 }; false => { return 4 } } }))\n" +
+    "}\n"
+  let cr = check_source_files_full("main", ["main.pion"], [src_ret])
+  into_assert_clean(cr.diagnostics)
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+
+  // Non-exhaustive diverging match must still be rejected.
+  let src_inex =
+    "fn h(into x : Int) -> Int { x }\n" +
+    "pub fn f(b : Bool) -> Int {\n" +
+    "  h(match b { true => { return 3 } })\n" +
+    "}\n"
+  let r_inex = check_source_files("main", ["main.pion"], [src_inex])
+  assert_eq(r_inex.diagnostics.length() > 0, true)
+  assert_eq(into_has_code(r_inex.diagnostics, "E_NON_EXHAUSTIVE"), true)
+}
