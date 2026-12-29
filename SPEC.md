@@ -5872,12 +5872,19 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     What `f` captures must be `Send` (`E_NOT_SEND`), as for `start`.
     `false` means that `f` will not run and has been released, because the pool is closed or, for `submit_blocking`, because it has no blocking thread and the system refuses one.
     Neither queue has a limit.
+    CPU tasks are placed in per-worker queues with work stealing across idle workers.
     A blocking thread is started when the tasks accepted and not yet finished outnumber the blocking threads, up to `max_blocking`, and stays until the pool is closed.
+  - `Pool::parallel_chunks(self, count : Int, move f : (Int, Int) -> Unit) -> Unit` and `Pool::parallel_for(self, count : Int, move f : (Int) -> Unit) -> Unit` execute disjoint half-open ranges or indices covering `0..count` across the CPU workers and the calling thread without packing one closure per item.
+    What `f` captures must be `Send` (`E_NOT_SEND`).
+    Both return only after every index in `0..count` has finished, ignore `count <= 0`, and run unlaunched work on the calling thread if the pool is closed or closes mid-dispatch.
+    A task running on a pool must not call `parallel_chunks` or `parallel_for` on that same pool.
+    On Wasm32, `parallel_chunks` calls `f(0, count)` once and `parallel_for` runs `0..count` sequentially on the calling thread.
   - `Pool::close(self)` refuses further tasks without waiting, and those already accepted still run.
     `Pool::join(self)` closes the pool and waits until every accepted task has run and every thread has ended.
     Any thread may call either, several at once and again, but a task must not call `join` on its own pool.
   - `Pool` is `Send`, and copies are the same pool.
     Every one must reach `join`: after `close` alone, what the system keeps for its threads is never freed, and the threads of a pool let go without `close` wait for ever.
+    An un-`join`ed pool also holds its handle slot until `join` (at most 65536 active pools).
     When `main` returns, tasks not finished are dropped.
     On Wasm32 a task runs to its end inside `submit` or `submit_blocking`.
 - **`std/udp`**: IPv4 and IPv6 datagrams, multicast, broadcast and local interface addresses.

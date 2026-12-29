@@ -24,7 +24,8 @@ struct BlockingState {
 /// for ever. When `main` returns, tasks not finished are dropped.
 pub struct Pool {
   priv closed : AtomicInt
-  priv cpu_q : Channel[Int64]
+  priv n_cpu : Int
+  priv cpu_pool : Int64
   priv blocking_q : Channel[Int64]
   priv cpu_workers : Mutex[Array[Thread]]
   priv blocking : Mutex[BlockingState]
@@ -47,10 +48,14 @@ pub fn Pool::new(workers : Int) -> Result[Pool, ioerr::IoError] {
 /// On Wasm32, tasks execute inline on the calling thread while the pool is open.
 pub fn Pool::with_blocking(workers : Int, max_blocking : Int) -> Result[Pool, ioerr::IoError] {
   let n_cpu = if workers < 1 { 1 } else { workers }
-  let cpu_q : Channel[Int64] = Channel::new(0)
+  let cpu_pool = if sys_has_threads() { sys_pool_new(n_cpu) } else { 0L }
+  if sys_has_threads() && cpu_pool == 0L {
+    return Err(ioerr::IoError::{ kind: ioerr::Other, code: 12, message: "allocate thread pool failed" })
+  }
   let pool = Pool::{
     closed: AtomicInt::new(0),
-    cpu_q,
+    n_cpu,
+    cpu_pool,
     blocking_q: Channel::new(0),
     cpu_workers: Mutex::new([]),
     blocking: Mutex::new(BlockingState::{
@@ -62,8 +67,9 @@ pub fn Pool::with_blocking(workers : Int, max_blocking : Int) -> Result[Pool, io
     joining: Mutex::new(()),
   }
   if sys_has_threads() {
-    for _i in 0..n_cpu {
-      match start(fn() { run_cpu_worker(cpu_q) }) {
+    for id in 0..n_cpu {
+      let wid = id
+      match start(fn() { run_cpu_worker(cpu_pool, wid) }) {
         Ok(t) => pool.cpu_workers.with_lock(fn(ws) { ws.push(t) })
         Err(e) => {
           pool.join()
@@ -75,12 +81,13 @@ pub fn Pool::with_blocking(workers : Int, max_blocking : Int) -> Result[Pool, io
   Ok(pool)
 }
 
-fn run_cpu_worker(q : Channel[Int64]) -> Unit {
+fn run_cpu_worker(cpu_pool : Int64, id : Int) -> Unit {
   while true {
-    match q.recv() {
-      Some(task) => sys_run_task(task)
-      None => break
+    let task = sys_pool_pop(cpu_pool, id)
+    if task == 0L {
+      break
     }
+    sys_run_task(task)
   }
 }
 
@@ -106,12 +113,82 @@ pub fn Pool::submit(self : Pool, move f : () -> Unit) -> Bool {
   }
   if self.closed.load() != 0 { return false }
   let task = sys_pack_task(f)
-  if self.cpu_q.send(task) {
+  if sys_pool_submit(self.cpu_pool, task) {
     true
   } else {
     sys_drop_task(task)
     false
   }
+}
+
+/// Runs `f(start, end)` on disjoint half-open ranges covering `0..count` across
+/// the pool's CPU workers and the calling thread without packing one closure per
+/// index. Uses dynamic chunking so skewed ranges load-balance automatically.
+/// Returns only after every index in `0..count` has finished. If the pool is
+/// closed or closes mid-dispatch, unlaunched work runs on the calling thread.
+/// Do not call from inside a task running on this pool.
+/// On Wasm32, calls `f(0, count)` once on the calling thread.
+pub fn Pool::parallel_chunks(self : Pool, count : Int, move f : (Int, Int) -> Unit) -> Unit {
+  if count <= 0 { return }
+  if !sys_has_threads() || self.n_cpu == 1 || count == 1 {
+    f(0, count)
+    return
+  }
+  let n_workers = if count < self.n_cpu { count } else { self.n_cpu }
+  let target_chunks = n_workers * 8
+  let chunk = if count <= target_chunks { 1 } else { (count - 1) / target_chunks + 1 }
+  if self.closed.load() != 0 {
+    f(0, count)
+    return
+  }
+  let next = AtomicInt::new(0)
+  let n_submit = n_workers - 1
+  let remaining = AtomicInt::new(n_submit + 1)
+  let all : Channel[Int] = Channel::new(1)
+  let mut launched = 0
+  for _w in 0..n_submit {
+    let ok = self.submit(fn() {
+      while true {
+        let start = next.fetch_add(chunk)
+        if start < 0 || start >= count { break }
+        let rem = count - start
+        let end = if chunk < rem { start + chunk } else { count }
+        f(start, end)
+      }
+      if remaining.fetch_add(-1) == 1 {
+        let _ = all.send(1)
+      }
+    })
+    if ok {
+      launched = launched + 1
+    } else {
+      break
+    }
+  }
+  while true {
+    let start = next.fetch_add(chunk)
+    if start < 0 || start >= count { break }
+    let rem = count - start
+    let end = if chunk < rem { start + chunk } else { count }
+    f(start, end)
+  }
+  let drop_self = (n_submit - launched) + 1
+  if remaining.fetch_add(-drop_self) != drop_self && launched > 0 {
+    let _ = all.recv()
+  }
+}
+
+/// Runs `f(i)` for every `i` in `0..count` across the pool's CPU workers and
+/// the calling thread without packing one closure per index. Returns only after
+/// all indices have finished. If the pool is closed or closes mid-dispatch,
+/// unlaunched work runs on the calling thread. Do not call from inside a task
+/// running on this pool.
+/// On Wasm32, runs `0..count` sequentially on the calling thread.
+pub fn Pool::parallel_for(self : Pool, count : Int, move f : (Int) -> Unit) -> Unit {
+  if count <= 0 { return }
+  self.parallel_chunks(count, fn(start, end) {
+    for i in start..end { f(i) }
+  })
 }
 
 /// Submits a blocking or I/O task to the isolated on-demand blocking workers.
@@ -161,7 +238,9 @@ pub fn Pool::submit_blocking(self : Pool, move f : () -> Unit) -> Bool {
 /// Idempotent and safe to call from any thread.
 pub fn Pool::close(self : Pool) -> Unit {
   self.closed.store(1)
-  self.cpu_q.close()
+  if sys_has_threads() {
+    sys_pool_close(self.cpu_pool)
+  }
   let bq = self.blocking_q
   self.blocking.with_lock(fn(s) {
     s.closed = true
@@ -178,6 +257,9 @@ pub fn Pool::join(self : Pool) -> Unit {
     let cpus = self.cpu_workers.replace_with(fn(ws) { ([], ws) })
     for t in cpus {
       t.join()
+    }
+    if sys_has_threads() {
+      sys_pool_free(self.cpu_pool)
     }
     let blks = self.blocking.with_lock(fn(s) {
       let out : Array[Thread] = []
