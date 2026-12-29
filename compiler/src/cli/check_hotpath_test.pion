@@ -1,0 +1,184 @@
+///| Tests for check hot-path subtractions: `drv_canon_dir_cached` symlink
+///| soundness, `src_test_files` / `drv_append_test_sources_from_pre` parity,
+///| `drv_ws_glob_member` unreadable/directory manifest handling, and
+///| `drv_cas_post_run_evict` skip-rewrite when fresh and under budget.
+
+///|
+let HP_TEST_ENV_LOCK : Mutex[Int] = Mutex::new(0)
+
+///|
+fn hp_test_with_env(
+  w : World,
+  key : String,
+  v : String,
+  f : () -> Unit,
+) -> Unit {
+  HP_TEST_ENV_LOCK.with_lock(fn(_g : Int) -> Unit {
+    let prev = env_get(w, key)
+    drv_setenv(key, v)
+    f()
+    match prev {
+      Some(v) => drv_setenv(key, v)
+      None => drv_unsetenv(key)
+    }
+  })
+}
+
+///|
+fn hp_test_dir(w : World, tag : String) -> String {
+  match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/" + tag) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+}
+
+///|
+fn hp_test_write(w : World, path : String, content : String) -> Unit {
+  let _ = fs_mkdir_p(w, drv_parent_dir(path))
+  match fs_write(w, path, content) {
+    Ok(_) => ()
+    Err(e) => panic("write failed " + path + ": " + e)
+  }
+}
+
+///|
+test "drv_canon_dir_cached matches realpath across real dirs, symlinks, and dot segments" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let base = hp_test_dir(w, "hp-canon")
+  let real_root = base + "/real_root"
+  let child_a = real_root + "/pkgs/a"
+  let child_b = real_root + "/pkgs/b"
+  let _ = fs_mkdir_p(w, child_a)
+  let _ = fs_mkdir_p(w, child_b)
+  let link_child = real_root + "/pkgs/link_a"
+  let link_parent = base + "/link_root"
+  assert_true(fs_symlink(w, child_a, link_child), "symlink child")
+  assert_true(fs_symlink(w, real_root, link_parent), "symlink parent")
+
+  let memo : Map[String, String] = Map([])
+  // Real dirs populate parent prefixes and match drv_canon_dir.
+  assert_eq(drv_canon_dir_cached(w, memo, child_a), drv_canon_dir(w, child_a))
+  assert_eq(drv_canon_dir_cached(w, memo, child_b), drv_canon_dir(w, child_b))
+  // Symlink child under a canonical parent MUST NOT return the symlink path.
+  assert_eq(drv_canon_dir_cached(w, memo, link_child), drv_canon_dir(w, child_a))
+  // Child through a symlinked parent MUST resolve to the real canonical path.
+  assert_eq(drv_canon_dir_cached(w, memo, link_parent), drv_canon_dir(w, real_root))
+  assert_eq(drv_canon_dir_cached(w, memo, link_parent + "/pkgs/a"), drv_canon_dir(w, child_a))
+  assert_eq(drv_canon_dir_cached(w, memo, link_parent + "/pkgs/link_a"), drv_canon_dir(w, child_a))
+  // Dot segments fall back cleanly.
+  assert_eq(drv_canon_dir_cached(w, memo, child_a + "/../b"), drv_canon_dir(w, child_b))
+  drv_rm_rf(w, base)
+}
+
+///|
+test "drv_append_test_sources_from_pre matches drv_append_test_sources_for and preserves unreadable member" (w : World) {
+  let base = drv_canon_dir(w, hp_test_dir(w, "hp-tests"))
+  let ws = base + "/ws"
+  hp_test_write(w, ws + "/pion.toml", "[workspace]\nmembers = [\"pkgs/*\"]\n")
+  let p_full = ws + "/pkgs/full"
+  hp_test_write(w, p_full + "/pion.toml", "[package]\nname = \"full\"\nversion = \"0.1.0\"\n")
+  hp_test_write(w, p_full + "/lib.pion", "pub fn ok() -> Int { 1 }\n")
+  hp_test_write(w, p_full + "/root_test.pion", "test \"r\" { assert(ok() == 1, \"r\") }\n")
+  hp_test_write(w, p_full + "/src/sub/deep_test.pion", "test \"d\" { assert(ok() == 1, \"d\") }\n")
+  hp_test_write(w, p_full + "/tests/integ_test.pion", "test \"i\" { assert(ok() == 1, \"i\") }\n")
+  let p_empty = ws + "/pkgs/empty"
+  hp_test_write(w, p_empty + "/pion.toml", "[package]\nname = \"empty\"\nversion = \"0.1.0\"\n")
+  hp_test_write(w, p_empty + "/lib.pion", "pub fn two() -> Int { 2 }\n")
+
+  let loaded = match drv_load_workspace_roots_target(w, ws, [], false, false, "", "amd64_sysv", 2, all_ws_members=true) {
+    Ok(v) => v
+    Err(e) => panic("load failed: " + e)
+  }
+  for nd in loaded.nodes {
+    let key = "amd64_sysv\n" + nd.dir
+    let (has_tdir, pre_paths) = match loaded.src_test_files.get(key) {
+      Some(v) => v
+      None => panic("missing src_test_files entry for " + nd.dir)
+    }
+    if nd.name == "empty" {
+      assert_true(!has_tdir, "empty pkg must have has_tests_dir=false")
+      assert_eq(pre_paths.length(), 0)
+    } else if nd.name == "full" {
+      assert_true(has_tdir, "full pkg must have has_tests_dir=true")
+      assert_eq(pre_paths.length(), 2)
+    }
+    let p_pre : Array[String] = []
+    let s_pre : Array[String] = []
+    let p_ref : Array[String] = []
+    let s_ref : Array[String] = []
+    assert_true(drv_append_test_sources_from_pre(w, nd.dir, nd.target_rules, "amd64_sysv", has_tdir, pre_paths, p_pre, s_pre) is Ok(_), "from_pre")
+    assert_true(drv_append_test_sources_for(w, nd.dir, nd.target_rules, "amd64_sysv", p_ref, s_ref) is Ok(_), "ref")
+    assert_eq(p_pre.length(), p_ref.length())
+    for i in 0..<p_pre.length() {
+      assert_eq(p_pre[i], p_ref[i])
+      assert_eq(s_pre[i], s_ref[i])
+    }
+  }
+  // A member whose pion.toml is a directory must still be returned by drv_ws_glob_member.
+  let _ = fs_mkdir_p(w, ws + "/pkgs/baddir/pion.toml")
+  let mt : Map[String, String] = Map([])
+  assert_true(drv_ws_glob_member(w, ws, "pkgs/baddir", "pkgs/*", manifest_texts=Some(mt)) is Some(_), "dir pion.toml kept")
+  drv_rm_rf(w, base)
+}
+
+///|
+test "drv_cas_post_run_evict skips rewrite when fresh under budget, still heals and evicts" (w : World) {
+  let base = hp_test_dir(w, "hp-evict")
+  let cache = base + "/cas"
+  let _ = fs_mkdir_p(w, cache + "/sig")
+  let k_fresh = sha256_hex("hp-fresh")
+  let k_stale = sha256_hex("hp-stale")
+  let k_miss = sha256_hex("hp-miss")
+  let k_orphan = sha256_hex("hp-orphan")
+  hp_test_write(w, cache + "/sig/" + k_fresh + ".pionsig", "fresh")
+  hp_test_write(w, cache + "/sig/" + k_stale + ".pionsig", "stale")
+  hp_test_write(w, cache + "/sig/" + k_miss + ".pionsig", "missing")
+  hp_test_write(w, cache + "/.last_orphan_sweep", "")
+  let now = clock_now_ms(w)
+  let idx_path = cache + "/index.tsv"
+  let initial = cas_format_index([
+    CasEntry::{ key: k_fresh, bytes: 5L, last_access_ms: now },
+  ])
+  hp_test_write(w, idx_path, initial)
+  let id_before = drv_cli_lpath_identity(idx_path).unwrap_or("")
+  hp_test_with_env(w, "PION_CACHE_MAX_KB", "1024", fn() {
+    // Fresh key under budget with recent orphan sweep: index.tsv inode is untouched.
+    let pin1 = drv_cas_pin_open(w, cache)
+    drv_cas_pin_add(pin1, k_fresh)
+    drv_cas_post_run_evict(w, cache, pin1, [])
+    assert_eq(drv_cli_lpath_identity(idx_path).unwrap_or(""), id_before)
+
+    // Missing key: must self-heal into index.tsv.
+    let pin2 = drv_cas_pin_open(w, cache)
+    drv_cas_pin_add(pin2, k_miss)
+    drv_cas_post_run_evict(w, cache, pin2, [])
+    let after_heal = fs_read(w, idx_path).unwrap_or("")
+    assert_true(after_heal.contains(k_miss), "missing key must heal")
+
+    // Stale key (>60s old): must refresh last_access_ms.
+    hp_test_write(
+      w,
+      idx_path,
+      cas_format_index([CasEntry::{ key: k_stale, bytes: 5L, last_access_ms: 1L }]),
+    )
+    let pin3 = drv_cas_pin_open(w, cache)
+    drv_cas_pin_add(pin3, k_stale)
+    drv_cas_post_run_evict(w, cache, pin3, [])
+    let after_touch = drv_cas_read_index(w, idx_path).unwrap_or([])
+    assert_eq(after_touch.length(), 1)
+    assert_true(after_touch[0].last_access_ms > 1000L, "stale key must refresh")
+
+    // Missing .last_orphan_sweep still runs orphan sweep even on the skip-rewrite path.
+    hp_test_write(w, cache + "/sig/" + k_orphan + ".pionsig", "orphan")
+    let _ = fs_remove(w, cache + "/.last_orphan_sweep")
+    let pin4 = drv_cas_pin_open(w, cache)
+    drv_cas_pin_add(pin4, k_stale)
+    drv_cas_post_run_evict(w, cache, pin4, [])
+    let after_sweep = fs_read(w, idx_path).unwrap_or("")
+    assert_true(after_sweep.contains(k_orphan), "orphan sweep must still run on skip-rewrite path")
+    assert_true(drv_lstat_kind(cache + "/.last_orphan_sweep") == 1, "orphan sweep stamp must be recreated")
+  })
+  drv_rm_rf(w, base)
+}
