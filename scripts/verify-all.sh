@@ -702,6 +702,10 @@ PION_CACHE_DIR="$OUT_DIR/cas_core_test" sh "$ROOT_DIR/scripts/core-test.sh" "$PI
 sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC2"  # shard 0
 # Compile-time builtins include_str / include_bytes / pkg_version / build_define + -D (Native + Wasm32, both blob paths, error codes, CAS keys, pipeline seams).
 sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC2"  # shard 2
+# Prebuilt native libraries (`[prebuilt.*]`, `[link.dep.<pkg>] prebuilt`): selection, placing beside the program, `objects`, failures, shared cache and `cache prune`, authorization (local `file://` archives).
+sh "$ROOT_DIR/tests/e2e/prebuilt/run_e2e.sh" "$PIONC2"  # shard 2
+# E2E: `pionc test --release` / `--dev` (debug_assert stripping, RC inlining, -O3 c_sources, CAS sharing & isolation).
+sh "$ROOT_DIR/tests/e2e/test_release/run_e2e.sh" "$PIONC2"  # shard 2
 # Wave J4b: Cargo-style package aliases, canonical package IDs, lockfile compat & C-export collision guard.
 sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"  # shard 1
@@ -777,8 +781,6 @@ sh "$ROOT_DIR/tests/e2e/p32a_toolchain/run_e2e.sh" "$PIONC2"  # shard 2
 PION_SHARD=3/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"  # shard 0
 # P128: Opt-Track Z2 output size (pooled runtime panic texts: 3 Pion traps in dev + --release and 15 runtime-ABI traps covering 14 of the 16 texts with exact diagnostics; runtime functions (I/O path gate, map, channel, scope, SHA-256) linked exactly when used, libpionrt.a with every declared entry point, on Linux x86_64; ELF64 `.rela` name suffix sharing and section symbols for S + A-only private literals, GOT-loaded literals keep their name, `ld -r` merged literals resolve exactly, direct object == `--emit-asm` object data and per-function literal relocations; Wasm32 Map module without `__pion_map_hash`, every body reachable, Node == native output).
 sh "$ROOT_DIR/tests/e2e/p128_binary_size_opts/run_e2e.sh" "$PIONC2"  # shard 0
-# E2E: `pionc test --release` / `--dev` (debug_assert stripping, RC inlining, -O3 c_sources, CAS sharing & isolation).
-sh "$ROOT_DIR/tests/e2e/test_release/run_e2e.sh" "$PIONC2"  # shard 2
 # Literal top-level tables are static data the linker drops when unread; unimported dependencies are never initialized.
 sh "$ROOT_DIR/tests/e2e/p_pkg_const_dead_strip/run_e2e.sh" "$PIONC2"  # shard 2
 # Wave I3: zero-byte math primitives, exact Double::to_string, panic path sanitization & Web Wasm host bridge.
@@ -854,8 +856,6 @@ sh "$ROOT_DIR/tests/e2e/p87_st_frozen_rc/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/mt_inline_rc/run_e2e.sh" "$PIONC2"  # shard 1
 # E2E: `[link.<target>]`, `[link.test]`, `[link.test.<os>]`, `[link.test.<target>]` native link sections.
 sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC2"  # shard 2
-# Prebuilt native libraries (`[prebuilt.*]`, `[link.dep.<pkg>] prebuilt`): selection, placing beside the program, `objects`, failures, shared cache and `cache prune`, authorization (local `file://` archives).
-sh "$ROOT_DIR/tests/e2e/prebuilt/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p_w2b_const_jtbl/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/p146_fp_round_native_wasm/run_e2e.sh" "$PIONC2"  # shard 1
 # Wave I2: *_data_ptr static E_TEMP_DATA_PTR guard + slot pinning (dev + release + ASan/LSan).

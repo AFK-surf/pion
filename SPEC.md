@@ -4418,6 +4418,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     - **Download**: the system's `curl` and `tar` do the work, so proxies are the ones `curl` reads from the environment (`~/.curlrc`, `TAR_OPTIONS` and `TAR_READER_OPTIONS` are not read, on Windows either).
       A redirect may only lead to `https://`; a connection gets 10 s, and a transfer slower than 1000 B/s for 20 s is given up.
       After a failure that may pass (no connection, a transfer cut short or given up, HTTP 408, 429 and 5xx) it goes on where it stopped, and gives up once four tries in a row brought nothing.
+      `PION_TEST_PREBUILT_RETRY_MS=<ms>` is an internal test hook overriding the 500 ms per-idle-attempt backoff base (`0` skips the sleep without changing retry counts).
       What came by then stays as `$PION_CACHE_DIR/prebuilt/<sha256>.part`, where the next build goes on;
       a server that cannot go on, or a wrong SHA-256 of a download that was resumed, makes it begin anew from the start, at most three times.
       `cache clear` removes such a file, and so does a later download or `cache prune` once it is a day old.
