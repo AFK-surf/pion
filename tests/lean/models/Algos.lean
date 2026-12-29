@@ -173,4 +173,31 @@ def move_rect (r : algos.Rect) (dx : Aeneas.Std.I32) :
   let r5 := { r4 with tags := (Pion.Array.push r4.tags dx) }
   Aeneas.Std.Result.ok r5
 
+/-- `fn:algos::grid_set` -/
+def grid_set (g : Pion.Array (Pion.Array Aeneas.Std.I32)) (i j v : Aeneas.Std.I32) :
+    Aeneas.Std.Result (Aeneas.Std.I32 × Pion.Array (Pion.Array Aeneas.Std.I32)) := do
+  let row ← Pion.Array.get g i
+  let row1 ← Pion.Array.set row j v
+  let g1 ← Pion.Array.set g i row1
+  let row2 ← Pion.Array.get g1 i
+  let old ← Pion.Array.get row2 0#i32
+  let w ← Pion.Array.get row2 j
+  let row3 ← Pion.Array.get g1 i
+  let row4 ← Pion.Array.set row3 0#i32 (Pion.I32.add old w)
+  let g2 ← Pion.Array.set g1 i row4
+  let row5 ← Pion.Array.get g2 i
+  let r ← Pion.Array.get row5 0#i32
+  Aeneas.Std.Result.ok (r, g2)
+
+/-- `fn:algos::grid_add_row` -/
+def grid_add_row (g : Pion.Array (Pion.Array Aeneas.Std.I32)) (v : Aeneas.Std.I32) :
+    Aeneas.Std.Result (Pion.Array (Pion.Array Aeneas.Std.I32)) := do
+  let g1 := Pion.Array.push g (Pion.Array.push (Pion.Array.ofList []) v)
+  let n ← Pion.Array.length g1
+  let row ← Pion.Array.get g1 (Pion.I32.sub n 1#i32)
+  let row1 ← Pion.Array.set row 0#i32 (Pion.I32.add v 1#i32)
+  let g2 ← Pion.Array.set g1 (Pion.I32.sub n 1#i32) row1
+  let g3 ← Pion.Array.set g2 0#i32 (Pion.Array.push (Pion.Array.ofList []) v)
+  Aeneas.Std.Result.ok g3
+
 end algos
