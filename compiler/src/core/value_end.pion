@@ -1,0 +1,118 @@
+///|
+// Where the value of an expression ends: in the branches of an `if` and the arms of a `match`. What is reported there
+// knows what type is wanted, but not by whom. That is added where the whole is checked.
+
+///|
+/// Where the value of `e` is written: that of a block is its last expression.
+fn value_span(e : Expr) -> Span {
+  if e is EBlock(body, _) && body.length() > 0 && body[body.length() - 1] is SExpr(last, _) { value_span(last) } else { expr_span(e) }
+}
+
+///|
+/// What gives the value of `e`: the last expression of a block.
+fn value_expr(e : Expr) -> Expr {
+  match e {
+    EMove(x, _) | EMutArg(x, _) | ENamedArg(_, _, x, _) => value_expr(x)
+    EBlock(ss, _) if ss.length() > 0 && ss[ss.length() - 1] is SExpr(x, _) => value_expr(x)
+    _ => e
+  }
+}
+
+///|
+/// The places at which a branch or an arm that gives the value of `e` is reported.
+fn value_ends(e : Expr) -> Map[String, Bool] {
+  let at : Map[String, Bool] = Map([])
+  let todo = [e]
+  while todo.pop() is Some(x) {
+    match x {
+      EBlock(ss, _) => if ss.length() > 0 { match ss[ss.length() - 1] { SExpr(last, _) | SReturn(Some(last), _) => todo.push(last); _ => () } }
+      EIf(_, yes, Some(no), sp) => { for b in [EBlock(yes, sp), no] { at.set(span_key(value_span(b)), true); todo.push(b) } }
+      EMatch(_, arms, _) => { for a in arms { at.set(span_key(a.span), true); todo.push(a.body) } }
+      _ => ()
+    }
+  }
+  at
+}
+
+///|
+fn diag_span_key(d : Diagnostic) -> String { span_key(span_new(d.file, d.line, d.col)) }
+
+///|
+/// The report just made at `at`, an end of a value, is about a `found`: who wants something else is not known yet.
+fn tc_want_open(tc : TypeChecker, at : Span, found : Ty) -> Unit {
+  if tc_last_sources(tc, at) is Some(out) { out.push(src_new(SrcOpen, "", span_empty(), TError, [found])) }
+}
+
+///|
+/// `e` was checked, with the reports from the `mark`-th on. `by` adds to the sources of each that is about an end of it
+/// who wants something else than the type given here.
+fn tc_wanted_by(tc : TypeChecker, mark : Int, e : Expr, by : (Array[TypeSource], Ty) -> Unit) -> Unit {
+  if tc.diagnostics.length() == mark { return }
+  let ends = value_ends(e)
+  for i in mark..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    let n = d.sources.length() - 1
+    if n >= 0 && d.sources[n].kind is SrcOpen && ends.contains(diag_span_key(d)) {
+      let open = d.sources.remove(n)
+      by(d.sources, open.want[0])
+    }
+  }
+}
+
+///|
+/// Adds to the report just made what `to` is declared as. It would have to be a `want`, which is stored there.
+fn tc_store_sources(tc : TypeChecker, env : Env, to : Expr, want : Ty) -> Unit {
+  if tc_last_sources(tc, expr_span(to)) is Some(out) { src_from(sources_of(tc, env, out), to, want) }
+}
+
+///|
+/// `e`, checked with the reports from the `mark`-th on, is stored at `to`.
+fn tc_store_wanted(tc : TypeChecker, env : Env, mark : Int, e : Expr, to : Expr) -> Unit {
+  if tc.diagnostics.length() > mark {
+    tc_wanted_by(tc, mark, e, fn(out, ty) { src_from(sources_of(tc, env, out), to, ty) })
+  }
+}
+
+///|
+/// The type that each end of the value of `e` is of, if the reports from the `mark`-th on say that none is what is wanted.
+fn tc_ends_ty(tc : TypeChecker, env : Env, mark : Int, e : Expr) -> Option[Ty] {
+  let told : Map[String, Bool] = Map([])
+  let mut found = TError
+  for i in mark..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    let n = d.sources.length() - 1
+    if n >= 0 && d.sources[n].kind is SrcOpen {
+      let ty = d.sources[n].want[0]
+      if !src_same_want(found, ty) { return None }
+      found = ty_prefer_concrete(ty, found)
+      told.set(diag_span_key(d), true)
+    }
+  }
+  if told.length() > 0 && ends_told(tc, env, e, told) { Some(found) } else { None }
+}
+
+///|
+/// Whether each end of `e` that gives a value is at one of the places `told`.
+fn ends_told(tc : TypeChecker, env : Env, e : Expr, told : Map[String, Bool]) -> Bool {
+  let ends : Array[(Span, Expr)] = match value_expr(e) {
+    EIf(_, yes, Some(no), sp) => [(value_span(EBlock(yes, sp)), EBlock(yes, sp)), (value_span(no), no)]
+    EMatch(_, arms, _) => { let ends : Array[(Span, Expr)] = []; for a in arms { ends.push((a.span, a.body)) }; ends }
+    x => return expr_diverge(tc, env, x, 0, true)
+  }
+  for x in ends { if !told.contains(span_key(x.0)) && !ends_told(tc, env, x.1, told) { return false } }
+  true
+}
+
+///|
+/// The `body` of the function, or of the closure `clo`, was checked, with the reports from the `mark`-th on.
+/// The ends of its value give what it returns, as a `return` does; what is told of a closure's is told apart
+/// from the function's (`tc_mend_given`).
+fn tc_end_body(tc : TypeChecker, body : Array[Stmt], mark : Int, clo : String) -> Unit {
+  if tc.diagnostics.length() == mark { return }
+  let ends = value_ends(EBlock(body, span_empty()))
+  for i in mark..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    let from = if ends.contains(diag_span_key(d)) { "given match " } else { "given ret " }
+    if d.mend.starts_with(from) { tc.diagnostics[i] = Diagnostic::{ ..d, mend: d.mend.replace(from, "given ret" + clo + " ") } }
+  }
+}

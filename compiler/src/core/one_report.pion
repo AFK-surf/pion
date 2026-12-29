@@ -33,68 +33,64 @@ fn tc_drop_told(tc : TypeChecker, mark : Int) -> Unit {
 }
 
 ///|
-/// `found`, each report once, with the edits of its repeats; those that one change mends
-/// (`Diagnostic.mend`) are one, which names the other places. What is in the `blocked` lines
-/// (from, to) of a file is left out.
-fn diags_once(found : Array[Diagnostic], blocked : Map[String, Array[(Int, Int)]]) -> Array[Diagnostic] {
+/// What `d` says, and where.
+fn diag_here(d : Diagnostic) -> String { [diag_place(d), d.message, d.expected, d.found].join("\n") }
+
+///|
+/// `found`, each report once, with the edits of its repeats; those that one change mends are one, which names the other places. What
+/// is in the `blocked` lines (from, to) of a file is left out. The types that it names for declarations are tried `as_if` they were declared.
+fn diags_once(tc : TypeChecker, found : Array[Diagnostic], blocked : Map[String, Array[(Int, Int)]], as_if~ : Option[AsIf] = None) -> Array[Diagnostic] {
   if found.length() == 0 { return found }
-  let at : Map[String, Int] = Map([])
-  let had : Map[String, Bool] = Map([])
+  let join = fn() -> Array[OneReport] { reports_joined(tc, found, blocked) }
+  let rs = match as_if { Some(x) => reports_tried(found, x, join); None => join() }
   let out : Array[Diagnostic] = []
-  let also : Array[Array[String]] = []
-  for d in found {
-    let mut out_of = false
-    for r in blocked.get(d.file).unwrap_or([]) { out_of = out_of || d.line >= r.0 && d.line < r.1 }
-    if out_of { continue }
-    let here = [diag_place(d), d.message, d.expected, d.found].join("\n")
-    let key = if d.mend == "" { here } else { d.mend }
-    let i = match if at.contains(here) { at.get(here) } else { at.get(key) } {
-      Some(i) => {
-        let first = out[i]
-        let there = (if d.file == first.file { "" } else { d.file.split("/").pop().unwrap_or("") + ":" }) +
-          d.line.to_string() + ":" + d.col.to_string()
-        let spot = i.to_string() + " " + there
-        if diag_place(d) != diag_place(first) && !had.contains(spot) {
-          had.set(spot, true)
-          also[i].push(there)
-        }
-        i
-      }
-      None => {
-        out.push(Diagnostic::{ ..d, edits: [] })
-        also.push([])
-        out.length() - 1
-      }
-    }
-    at.set(here, i)
-    at.set(key, i)
-    for e in d.edits {
-      let edit = i.to_string() + "\n" + tc_edit_key(e)
-      let mut free = !had.contains(edit)
-      for x in out[i].edits { free = free && !edits_touch(x, e) }
-      if free {
-        had.set(edit, true)
-        out[i].edits.push(e)
-      }
-    }
-  }
-  for i, d in out {
-    let n = also[i].length()
+  for r in rs {
+    if r.gone { continue }
+    let (d, n) = (r.d, r.also.length())
     // An `import` or a `mut` is written once, wherever else it is missed.
-    if n > 0 && !d.mend.starts_with("import ") && !d.mend.starts_with("mut ") && !d.mend.starts_with("swap ") {
-      also[i].truncate(ALSO_AT_MOST)
-      let more = if n > ALSO_AT_MOST { " and " + (n - ALSO_AT_MOST).to_string() + " more" } else { "" }
-      out[i] = Diagnostic::{ ..d, fixit: d.fixit + " (also at " + also[i].join(", ") + more + ")" }
-    }
+    if n == 0 || d.mend.starts_with("import ") || d.mend.starts_with("mut ") || d.mend.starts_with("swap ") { out.push(d); continue }
+    let there : Array[String] = []
+    for i, x in r.also { if i < ALSO_AT_MOST { there.push(place_shown(x.file, x.line, x.col, d.file)) } }
+    let more = if n > ALSO_AT_MOST { " and " + (n - ALSO_AT_MOST).to_string() + " more" } else { "" }
+    out.push(Diagnostic::{ ..d, fixit: d.fixit + " (also at " + there.join(", ") + more + ")" })
   }
   out
 }
 
 ///|
-/// Whether both write over the same text: in `f(1, f(2, 3))` what is too much in one call is within the other's.
-fn edits_touch(a : TextEdit, b : TextEdit) -> Bool {
-  let before = fn(l : Int, c : Int, m : Int, d : Int) -> Bool { l < m || l == m && c < d }
-  a.file == b.file && before(a.line, a.col, b.end_line, b.end_col) && before(b.line, b.col, a.end_line, a.end_col)
+/// The reports `found` that are not `blocked`, joined by what has to change (`Diagnostic.mend`), then by the declarations that their types
+/// are from.
+fn reports_joined(tc : TypeChecker, found : Array[Diagnostic], blocked : Map[String, Array[(Int, Int)]]) -> Array[OneReport] {
+  let at : Map[String, Int] = Map([])
+  let had : Map[String, Bool] = Map([])
+  let rs : Array[OneReport] = []
+  for d in found {
+    let mut out_of = false
+    for r in blocked.get(d.file).unwrap_or([]) { out_of = out_of || d.line >= r.0 && d.line < r.1 }
+    if out_of { continue }
+    let here = diag_here(d)
+    let key = if d.mend == "" { here } else { d.mend }
+    let i = match if at.contains(here) { at.get(here) } else { at.get(key) } {
+      Some(i) => {
+        let spot = i.to_string() + " " + diag_span_key(d)
+        if diag_place(d) != diag_place(rs[i].d) && !had.contains(spot) {
+          had.set(spot, true)
+          rs[i].also.push(d)
+          rs[i].sources = sources_both(rs[i].sources, d.sources)
+        }
+        i
+      }
+      None => {
+        rs.push(OneReport::{ d: Diagnostic::{ ..d, edits: [] }, also: [], sources: d.sources, named: [], gone: false })
+        rs.length() - 1
+      }
+    }
+    at.set(here, i)
+    at.set(key, i)
+    for e in d.edits { report_edit(rs[i].d, e) }
+  }
+  reports_join_sources(tc, rs)
+  rs
 }
 
 ///|
@@ -113,11 +109,21 @@ fn ty_wrapper(want : Ty, found : Ty) -> String {
 }
 
 ///|
+/// `t` for a text: `_` stands for what is not known of it.
+fn ty_shown(t : Ty) -> String { ty_to_string(t).replace("<error>", "_") }
+
+///|
 /// `base`, or what makes the value of type `found` a `want`. The report may stand at an operator or a statement.
 fn tc_wrap_hint(want : Ty, found : Ty, base : String) -> String {
+  let around = fn(variant : String, ty : Ty) -> String { "write `" + variant + "(...)` around the `" + ty_shown(ty) + "`" }
   let variant = ty_wrapper(want, found)
-  if variant == "" { return base }
-  if found is TUnit { "end it with `" + variant + "(())`" } else { "write `" + variant + "(...)` around the `" + ty_to_string(found) + "`" }
+  if variant != "" { return if found is TUnit { "end it with `" + variant + "(())`" } else { around(variant, found) } }
+  for held in ["Some", "Ok", "Err"] {
+    if src_part(want, held) is Some(w) && src_part(found, held) is Some(f) && !ty_compat(w, f) && ty_wrapper(w, f) != "" {
+      return around(ty_wrapper(w, f), f) + " that its `" + held + "` holds"
+    }
+  }
+  base
 }
 
 ///|
@@ -143,9 +149,10 @@ fn ty_wanted(expected : Option[Ty]) -> Option[Ty] {
 /// The branches of the `if` at `sp` give a `then_ty` and an `else_ty`. The one that does not fit
 /// what is wanted is told where its value is written. The type of the whole.
 fn tc_err_branches(
-  tc : TypeChecker, sp : Span, body : Array[Stmt], then_ty : Ty, el : Expr, else_ty : Ty, expected : Option[Ty],
+  tc : TypeChecker, env : Env, sp : Span, body : Array[Stmt], then_ty : Ty, el : Expr, else_ty : Ty, expected : Option[Ty],
 ) -> Ty {
   let what = "`if` and `else` branch types do not match"
+  let yes = EBlock(body, sp)
   let known = ty_wanted(expected)
   // `Some(x)` in one and `x` in the other: that one lacks what the first has.
   let want = match known {
@@ -154,27 +161,28 @@ fn tc_err_branches(
     _ => known
   }
   if want is Some(w) && ty_compat(w, then_ty) != ty_compat(w, else_ty) {
-    let (found, at) = if ty_compat(w, then_ty) { (else_ty, value_span(el)) } else { (then_ty, value_span(EBlock(body, sp))) }
+    let (found, off, other) = if ty_compat(w, then_ty) { (else_ty, el, yes) } else { (then_ty, yes, el) }
     let ws = ty_to_string(if w is TOption(TError) { TOption(found) } else { w })
-    tc_err(tc, at, "E_TYPE_MISMATCH", what, ws, ty_to_string(found), tc_wrap_hint(w, found, "make both branches return `" + ws + "`"))
+    tc_err(tc, value_span(off), "E_TYPE_MISMATCH", what, ws, ty_to_string(found), tc_wrap_hint(w, found, "make both branches return `" + ws + "`"))
+    tc_sources(tc, env, off, w)
+    if known is None { tc_sources(tc, env, other, found) } else {
+      tc_mend_given(tc, value_span(off), "match", w, found)
+      tc_want_open(tc, value_span(off), found)
+    }
   } else {
     let ts = ty_to_string(then_ty)
     tc_err(tc, sp, "E_TYPE_MISMATCH", what, ts, ty_to_string(else_ty), "make both branches return `" + ts + "`")
+    tc_sources(tc, env, yes, else_ty)
+    tc_sources(tc, env, el, then_ty)
   }
   // Without a type that is wanted, any of the two may be wrong.
   known.unwrap_or(TError)
 }
 
 ///|
-/// Where the value of `e` is written: that of a block is its last expression.
-fn value_span(e : Expr) -> Span {
-  if e is EBlock(body, _) && body.length() > 0 && body[body.length() - 1] is SExpr(last, _) { value_span(last) } else { expr_span(e) }
-}
-
-///|
 /// Of the elements of an array literal, those before the `i`-th are a `ty`, it is a `found`. Those
 /// that do not fit the `expected` element are told. The type of an element.
-fn tc_err_elems(tc : TypeChecker, elems : Array[Expr], i : Int, ty : Ty, found : Ty, expected : Option[Ty]) -> Ty {
+fn tc_err_elems(tc : TypeChecker, env : Env, elems : Array[Expr], i : Int, ty : Ty, found : Ty, expected : Option[Ty]) -> Ty {
   let want = ty_wanted(expected)
   let early = want is Some(w) && !ty_compat(w, ty) && ty_compat(w, found)
   let (need, given) = if early { (want.unwrap_or(found), ty) } else { (ty, found) }
@@ -184,6 +192,8 @@ fn tc_err_elems(tc : TypeChecker, elems : Array[Expr], i : Int, ty : Ty, found :
     tc_err(tc, at, "E_TYPE_MISMATCH", "array literal element type mismatch", ws, gs,
       tc_wrap_hint(need, given, "ensure all array elements have type `" + ws + "`"))
     tc_mend_given(tc, at, "array", need, given)
+    tc_sources(tc, env, elems[k], need)
+    if want is None { tc_sources(tc, env, elems[0], given) }
   }
   if early { need } else if want is Some(w) && ty_compat(w, ty) { ty } else { TError }
 }

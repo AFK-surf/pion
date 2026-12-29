@@ -1,0 +1,183 @@
+///|
+// Whether what a declaration has can be of the type that a report names for it (`one_source.pion`): the package is checked again
+// as if it were. Then nothing may be told where nothing is told now, nor at a place that this is to mend.
+
+///|
+/// What a report names for `src`: a `ty`, for the `want` among `TypeSource.want`, which is to mend the places `at`. There may be an
+/// `edit` for it.
+struct TyNamed {
+  src : TypeSource
+  want : Ty
+  ty : Ty
+  at : Array[String]
+  edit : Bool
+}
+
+///|
+/// Where something is told of `pkg` now, how to check it again as if what is declared at some places (`src_key`) were of these types,
+/// and what was found then, by what was tried: at first by nothing.
+struct AsIf {
+  pkg : Package
+  now : Map[String, Bool]
+  check : (Map[String, Ty]) -> Array[Diagnostic]
+  found : Map[String, Array[Diagnostic]]
+}
+
+///|
+fn as_if_new(cr : CheckedPackage, check : (Map[String, Ty]) -> Array[Diagnostic]) -> AsIf {
+  let now : Map[String, Bool] = Map([])
+  for d in cr.diagnostics { now.set(diag_span_key(d), true) }
+  AsIf::{ pkg: cr.pkg, now: now, check: check, found: Map([("", cr.diagnostics)]) }
+}
+
+///|
+/// So many times a package is checked again at most. What is not known to do then is not named.
+let AS_IF_CHECKS : Int = 6
+
+///|
+/// The reports `found`, joined by `join`, that only name types that would do.
+fn reports_tried(found : Array[Diagnostic], as_if : AsIf, join : () -> Array[OneReport]) -> Array[OneReport] {
+  while true {
+    let rs = join()
+    let named : Array[TyNamed] = []
+    for r in rs { if !r.gone { named.extend(r.named) } }
+    let (known, less) : (Array[TyKnown], Array[TyKnown]) = ([], [])
+    // What the edits declare, all at once, then what is only said, and what of that leaves something open.
+    let (edits, whole, open) : (Array[TyNamed], Array[TyNamed], Array[TyNamed]) = ([], [], [])
+    for t in tys_most(named, less) { if t.edit { edits.push(t) } else if ty_has_unresolved(t.ty) { open.push(t) } else { whole.push(t) } }
+    let then = tys_try(as_if, edits, known)
+    ignore(tys_try(as_if, whole, known))
+    if known.is_empty() { tys_ask(as_if, edits, then, open, known) }
+    // Where the type for the most places would not do, one for fewer may.
+    if known.is_empty() { known.extend(less) }
+    if known.is_empty() { edits_apart(rs, then) }
+    if known.is_empty() || !tys_known(found, known) { return rs }
+  }
+  []
+}
+
+///|
+/// What is found as if what is written at the places `tys` were of these types. `None` if that would be one check too many.
+fn as_if_found(as_if : AsIf, tys : Map[String, Ty]) -> Option[Array[Diagnostic]] {
+  let all : Array[String] = []
+  for k in tys.keys() { all.push(k + " " + ty_to_string(tys.get(k).unwrap_or(TError))) }
+  let what = all.join("\n")
+  if !as_if.found.contains(what) {
+    if as_if.found.length() > AS_IF_CHECKS { return None }
+    as_if.found.set(what, (as_if.check)(tys))
+  }
+  as_if.found.get(what)
+}
+
+///|
+/// Those of `named` with the type for their declaration that mends the most places, or with one that leaves more open. The others are
+/// not to be if that one does: these go to `less`.
+fn tys_most(named : Array[TyNamed], less : Array[TyKnown]) -> Array[TyNamed] {
+  let most : Map[String, TyNamed] = Map([])
+  for t in named { if !(most.get(src_key(t.src)) is Some(x) && x.at.length() >= t.at.length()) { most.set(src_key(t.src), t) } }
+  let of : Array[TyNamed] = []
+  for t in named {
+    if most.get(src_key(t.src)) is Some(x) && ty_covers(t.ty, x.ty) { of.push(TyNamed::{ ..x, at: t.at }) } else { less.push(ty_off(t, t.want)) }
+  }
+  of
+}
+
+///|
+/// Adds to what is `known` those of `tried` that would not do, by what is found `then`. Where a place may be told for several of them,
+/// the one that mends the most stays, to be tried again.
+fn tys_off(as_if : AsIf, tried : Array[TyNamed], then : Array[Diagnostic], known : Array[TyKnown]) -> Unit {
+  let of : Map[String, Array[Int]] = Map([])
+  // A function that would return an `Option` or a `Result` may lack the `Some(...)` or the `Ok(...)` around some of its values.
+  let wraps : Map[String, Bool] = Map([])
+  let wrap = fn(at : String, line : Int, want : String, found : String) -> String { [decl_at(as_if.pkg, at, line).0, want, found].join("\n") }
+  let mut vague = false
+  for i, t in tried {
+    keys_add(of, src_key(t.src), i)
+    for p in t.at { keys_add(of, "at " + p, i) }
+    vague = vague || ty_has_unresolved(t.ty)
+    match t.ty {
+      TOption(x) | TResult(x, _) if t.src.kind is SrcRet => wraps.set(wrap(t.src.at.file, t.src.at.line, ty_to_string(t.ty), ty_to_string(x)), true)
+      _ => ()
+    }
+  }
+  // First what is certain: where only one is wrong, then where one of several is, then where that does not show.
+  let told : Array[Array[Array[Int]]] = [[], [], []]
+  let open : Array[Diagnostic] = []
+  for d in then {
+    // What a type leaves open may have what a `#derive` needs.
+    if vague && diag_of_derive(d) { continue }
+    let here = diag_span_key(d)
+    let by = of.get("at " + here).unwrap_or([]).copy()
+    if by.is_empty() && as_if.now.contains(here) || wraps.length() > 0 && wraps.contains(wrap(d.file, d.line, d.expected, d.found)) { continue }
+    for s in d.sources { for i in of.get(src_key(s)).unwrap_or([]) { if !by.contains(i) { by.push(i) } } }
+    if by.is_empty() { open.push(d) } else { told[by.length().min(2) - 1].push(by) }
+  }
+  if open.length() > 0 { tys_near(as_if.pkg, tried, open, told[2]) }
+  let out = Array::make(tried.length(), false)
+  for all in told {
+    for by in all {
+      let mut why = false
+      let mut most = by[0]
+      for i in by { why = why || out[i]; if tried[i].at.length() > tried[most].at.length() { most = i } }
+      if !why { for i in by { out[i] = i != most || by.length() == 1 } }
+    }
+  }
+  for i, t in tried { if out[i] { known.push(ty_off(t, t.want)) } }
+}
+
+///|
+fn keys_add(of : Map[String, Array[Int]], key : String, i : Int) -> Unit { match of.get(key) { Some(l) => l.push(i); None => of.set(key, [i]) } }
+
+///|
+/// For each declaration with one of the reports `open`, which do not say where a type is from, `out` gets those of `tried` that may
+/// be why: what is written in the declaration, else what that names, else any.
+fn tys_near(pkg : Package, tried : Array[TyNamed], open : Array[Diagnostic], out : Array[Array[Int]]) -> Unit {
+  let of : Map[String, Array[Int]] = Map([])
+  for i, t in tried {
+    // `P.x`, `f`, `x` of `P::f`, what `E::V` holds.
+    let words = t.src.what.split("`")
+    let name = words[words.length() - 2].replace("::", ".").split(".").pop().unwrap_or("").to_string()
+    for k in [decl_at(pkg, t.src.at.file, t.src.at.line).0, name, "." + name] { keys_add(of, k, i) }
+  }
+  let had : Map[String, Bool] = Map([])
+  for d in open {
+    let (place, decl) = decl_at(pkg, d.file, d.line)
+    if diag_of_derive(d) {
+      // It is told at the field or the variant that the code is for: its type is the next one.
+      let mut next = -1
+      let mut to = 0L
+      for i in of.get(place).unwrap_or([]) {
+        let at = stub_loc_key(tried[i].src.at.line, tried[i].src.at.col)
+        if at >= stub_loc_key(d.line, d.col) && (next < 0 || at < to) { next = i; to = at }
+      }
+      if next >= 0 { out.push([next]); continue }
+    }
+    if had.contains(place) { continue }
+    had.set(place, true)
+    let near : Map[Int, Bool] = Map([])
+    let see = fn(k : String) { if of.get(k) is Some(l) { for i in l { near.set(i, true) } } }
+    see(place)
+    if near.length() == 0 && decl is Some(x) { decl_says(x, see) }
+    if near.length() == 0 { for i, _ in tried { near.set(i, true) } }
+    let by = near.keys()
+    by.sort()
+    out.push(by)
+  }
+}
+
+///|
+/// An edit takes the types as they are: one that is not for a type is left out if none of its places would be told as it is now,
+/// by what is found `then`, with the types that others declare.
+fn edits_apart(rs : Array[OneReport], then : Array[Diagnostic]) -> Unit {
+  let told : Map[String, Bool] = Map([])
+  for d in then { told.set(diag_here(d), true) }
+  for r in rs {
+    let mut keep = told.contains(diag_here(r.d))
+    for d in r.also { keep = keep || told.contains(diag_here(d)) }
+    for t in r.named { keep = keep || t.edit }
+    if keep { continue }
+    let edits : Array[TextEdit] = []
+    for e in r.d.edits { if e.applicability != "maybe" { edits.push(e) } }
+    r.d = Diagnostic::{ ..r.d, edits: edits }
+  }
+}

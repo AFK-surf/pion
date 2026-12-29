@@ -1,0 +1,171 @@
+///|
+// Which types would do (`type_source.pion`): for an operator, for an index, for a method that a value lacks, and for several uses.
+
+///|
+/// The built-in types that `ok` is true for, whatever is in them.
+fn built_in_tys(ok : (Ty) -> Bool) -> Array[Ty] {
+  let a = TError
+  let of : Array[Ty] = []
+  for t in [
+    TInt, TInt64, TUInt, TUInt64, TInt8, TByte, TDouble, TFloat, TBool, TChar, TString, TStrView, TBytes, TBytesView, TImmBytes, TImmBytesView, TStringBuilder,
+    TArray(a), TFixedArray(a), TImmArray(a), TMap(a, a), TOption(a), TResult(a, a), TChannel(a), TMutex(a), TAtomicInt, TStrong(a), TWeak(a),
+  ] { if ok(t) { of.push(t) } }
+  of
+}
+
+///|
+/// Which of the types `a` are also in `b`: one that leaves something open may be several of them. `None` if there is none: one that
+/// does not show may be none of the others.
+fn wants_both(a : Array[Ty], b : Array[Ty]) -> Option[Array[Ty]] {
+  if a.is_empty() && b.is_empty() { return Some([]) }
+  let both : Array[Ty] = []
+  for x in a {
+    for y in b {
+      if !src_same_want(x, y) { continue }
+      let t = ty_prefer_concrete(x, y)
+      let mut had = false
+      for z in both { had = had || ty_exact_eq(z, t) }
+      if !had { both.push(t) }
+    }
+  }
+  if both.is_empty() { None } else { Some(both) }
+}
+
+///|
+fn src_same_want(a : Ty, b : Ty) -> Bool { ty_compat(a, b) && ty_compat(b, a) }
+
+///|
+fn src_wants(t : Ty) -> Array[Ty] { if t is TError { [] } else { [t] } }
+
+///|
+/// Whether an operator of that `kind` takes a `t`: `eq`, or as `op_ty_satisfies`.
+fn op_takes(tc : TypeChecker, kind : String, t : Ty) -> Bool { if kind == "eq" { eq_comparable(tc, t) } else { op_ty_satisfies(tc, kind, t) } }
+
+///|
+/// The report just made says that `op=`, an operator of that `kind`, does not take `to`, which `e`, a `ty`, is added to.
+fn tc_compound_sources(tc : TypeChecker, env : Env, to : Expr, e : Expr, ty : Ty, kind : String) -> Unit {
+  let wants = built_in_tys(fn(t) { op_takes(tc, kind, t) })
+  tc_any_sources(tc, env, EMutArg(to, expr_span(to)), wants)
+  // A `?` behind `e` alone does not do.
+  let lacks = tc_last_sources(tc, expr_span(to)) is Some(out) && sources_have_try(out)
+  if lacks && !op_ty_satisfies(tc, kind, ty) { tc_any_sources(tc, env, e, wants, had=ty) }
+}
+
+///|
+fn sources_have_try(sources : Array[TypeSource]) -> Bool {
+  for s in sources { if s.kind is SrcTry { return true } }
+  false
+}
+
+///|
+/// The types that take a `by` as index, and can be written to that way if `store`.
+fn tys_indexed(by : Ty, store : Bool) -> Array[Ty] {
+  let of = if by is TInt || by is TError {
+    built_in_tys(fn(t) { match t { TArray(_) | TFixedArray(_) | TBytes => true; TImmArray(_) | TString | TStrView | TBytesView | TImmBytes | TImmBytesView => !store; _ => false } })
+  } else { [] }
+  of.push(TMap(by, TError))
+  of
+}
+
+///|
+/// What `x[i]` gives for a `t`.
+fn index_gives(t : Ty) -> Option[Ty] { match t { TString | TStrView => Some(TInt); _ => uc_elem_ty(t) } }
+
+///|
+/// What `x.0` gives for a tuple of `ts`, with `f` for the `0`.
+fn tuple_part(ts : Array[Ty], f : String) -> Option[Ty] {
+  for i, t in ts { if i.to_string() == f { return Some(t) } }
+  None
+}
+
+///|
+/// Whether a string can have a `t` in it, `"\{x}"`.
+fn interp_takes(t : Ty) -> Bool {
+  match t { TString | TStrView | TInt | TInt64 | TUInt | TUInt64 | TInt8 | TDouble | TFloat | TBool | TChar => true; _ => false }
+}
+
+///|
+/// The report just made says that `e`, a `ty`, has no method `m`, or no field if `field`: it may be of another type.
+fn tc_member_sources(tc : TypeChecker, env : Env, e : Expr, ty : Ty, m : String, field : Bool) -> Unit {
+  let owners = member_owners(tc, ty, m, field)
+  // A type of this package might have it as well as any of several others.
+  tc_any_sources(tc, env, e, owners, had=ty, guess=owners.length() > 1 && (ty is TStruct(_, _) || ty is TEnum(_, _)), asks=true)
+}
+
+///|
+/// The types that have the member `m`, which a `ty` lacks: what is in the `Option` or the `Result`, else those that are
+/// built in or of this package.
+fn member_owners(tc : TypeChecker, ty : Ty, m : String, field : Bool) -> Array[Ty] {
+  let has = fn(t : Ty) -> Bool {
+    if field { t is TStruct(n, targs) && agg_field_ty(tc, n, targs, m) is Some(_) } else { has_method(tc, t, m) }
+  }
+  let held = match ty { TOption(t) | TResult(t, _) => t; _ => TError }
+  if has(held) { return [held] }
+  let of : Array[Ty] = []
+  if uc_elem_ty(ty) is Some(t) && has(t) { of.push(t) }
+  let names : Map[String, Bool] = Map([])
+  if field { for n in tc.structs.keys() { if tc.structs.get(n) is Some(si) && si.field_names.contains(m) { names.set(n, true) } } } else {
+    of.extend(built_in_tys(fn(t) { method_built_in(t, m) }))
+    for k in tc.methods.keys() { if k.ends_with("::" + m) { names.set(k.slice(0, k.length() - m.length() - 2), true) } }
+    for k in tc.impls.keys() { if tc.impls.get(k) is Some(ii) && ii.methods.contains(m) { names.set(ii.target_type, true) } }
+  }
+  let all = names.keys()
+  all.sort()
+  for n in all {
+    if has_qual_sep(n) { continue }
+    if tc.structs.get(n) is Some(si) { of.push(TStruct(n, Array::make(si.decl.type_params.length(), TError))) }
+    if tc.enums.get(n) is Some(ei) { of.push(TEnum(n, Array::make(ei.decl.type_params.length(), TError))) }
+  }
+  of
+}
+
+///|
+fn has_method(tc : TypeChecker, t : Ty, m : String) -> Bool { method_built_in(t, m) || uc_method(tc, t, m) is Some(_) || tc_collect_user_method_names(tc, t).contains(m) }
+
+///|
+fn method_built_in(t : Ty, m : String) -> Bool {
+  tc_builtin_method_names(t).contains(m) || t is TBytes && (is_bytes_read_method(m) || is_bytes_write_method(m))
+}
+
+///|
+/// The first source for a declaration stays, but as the last one: what is nearer comes before. If either of the two would do
+/// (`or`), it gets each `want` of `s` that it lacks.
+fn src_push(out : Array[TypeSource], s : TypeSource, or~ : Bool = false) -> Unit {
+  for i, t in out {
+    if src_key(t) == src_key(s) {
+      if or {
+        if s.want.is_empty() { t.want.clear() }
+        if t.want.length() > 0 { for x in s.want { if wants_both(t.want, [x]) is None { t.want.push(x) } } }
+      }
+      ignore(out.remove(i))
+      out.push(TypeSource::{ ..t, fits: fits_both(t.fits, s.fits), by: by_any(t.by, s.by) })
+      return
+    }
+  }
+  out.push(s)
+}
+
+///|
+/// The sources that are both in `a` and in `b`, with what both want.
+fn sources_both(a : Array[TypeSource], b : Array[TypeSource]) -> Array[TypeSource] {
+  let both : Array[TypeSource] = []
+  for s in a { for t in b { if src_key(s) == src_key(t) && wants_both(s.want, t.want) is Some(w) { both.push(TypeSource::{ ..s, want: w, fits: fits_both(s.fits, t.fits), by: by_any(s.by, t.by) }) } } }
+  both
+}
+
+///|
+/// The places that are in `a` or in `b`.
+fn by_any(a : Array[String], b : Array[String]) -> Array[String] {
+  if a.is_empty() || b.is_empty() { return if a.is_empty() { b } else { a } }
+  let all = a.copy()
+  for x in b { if !str_arr_contains(all, x) { all.push(x) } }
+  all
+}
+
+///|
+/// `TypeSource.fits` of a declaration by two reports, or two values.
+fn fits_both(a : Option[Bool], b : Option[Bool]) -> Option[Bool] { if a is Some(false) || b is Some(true) { a } else { b } }
+
+///|
+/// Which declaration `s` is.
+fn src_key(s : TypeSource) -> String { if s.at.line > 0 { span_key(s.at) } else { s.at.file + " " + s.what } }

@@ -1,0 +1,199 @@
+///|
+// What a report says about a declaration that a value has its type from (`Diagnostic.sources`): the text of its fix-it,
+// and the edit.
+
+///|
+/// The report `r`, which is not one with another, names what may be wrong at the first of its places.
+fn report_alone(tc : TypeChecker, r : OneReport, missed : Map[String, Option[LocalVar]]) -> Unit {
+  let one = Diagnostic::{ ..r.d, edits: r.d.edits.copy() }
+  let mut fixit = r.d.fixit
+  for x in report_own(tc, r, missed, one) { fixit = fixit_or(fixit, x) }
+  r.d = Diagnostic::{ ..one, fixit: fixit }
+}
+
+///|
+/// Adds to `one` the edit for each place of `r` that has none: for the `?` that it lacks, else for the declaration whose own
+/// value it is about, which is as near. Gives what the first place with one of these may do.
+fn report_own(tc : TypeChecker, r : OneReport, missed : Map[String, Option[LocalVar]], one : Diagnostic) -> Array[String] {
+  let mut first : Array[String] = []
+  let of = [r.d]
+  of.extend(r.also)
+  for d in of {
+    let say : Array[String] = []
+    let tries = src_tries(d.sources, missed)
+    if tries.length() > 0 {
+      let at : Array[String] = []
+      for s in tries {
+        at.push(src_named(tc, s, one.file))
+        if d.edits.is_empty() { ignore(src_edit(tc, one, s, [])) }
+      }
+      say.push("write `?` behind " + at.join(" and "))
+    }
+    for s in d.sources {
+      let mut wants = s.want
+      for x in r.sources { if src_key(x) == src_key(s) { wants = x.want } }
+      let want = want_shown(s, wants)
+      // An `Option` in an `Option` is seldom meant where a `?` would do.
+      let twice = tries.length() > 0 && (want is TOption(TOption(_)) || want is TResult(TResult(_, _), _))
+      if s.fits is Some(false) && !(want is TError) && !twice {
+        say.push(src_shown(tc, s, wants, one.file))
+        src_name_ty(r, s, wants, [diag_span_key(d)], d.edits.is_empty() && tries.is_empty() && src_edit(tc, one, s, wants))
+      }
+    }
+    if first.is_empty() { first = say }
+  }
+  first
+}
+
+///|
+/// `r` names the one of `wants` for `s` that is told (`want_shown`), which is to mend what is told `at` these places, maybe by an `edit`.
+fn src_name_ty(r : OneReport, s : TypeSource, wants : Array[Ty], at : Array[String], edit : Bool) -> Unit {
+  r.named.push(TyNamed::{ src: s, want: want_likely(wants), ty: want_shown(s, wants), at: at, edit: edit })
+}
+
+///|
+/// Where the types of declarations end, and where the `?` goes that a value may lack: no type and no expression says where
+/// it ends, so a file with such a report is parsed once more. There is no edit for what is in a file with a syntax error,
+/// nor behind a value that a pipe goes into.
+fn src_places(cr : CheckedPackage, texts : Array[String]) -> Unit {
+  if cr.pkg.files.length() != texts.length() { return }
+  let of_file : Map[String, Array[(Array[TypeSource], Int)]] = Map([])
+  for d in cr.diagnostics {
+    for k, s in d.sources {
+      if s.at.line == 0 || !(s.kind is SrcTry || s.kind is SrcDecl || s.kind is SrcRet) { continue }
+      match of_file.get(s.at.file) { Some(of) => of.push((d.sources, k)); None => of_file.set(s.at.file, [(d.sources, k)]) }
+    }
+  }
+  for i, file in cr.pkg.files {
+    guard of_file.get(file.path) is Some(of) else { continue }
+    let wanted : Map[Int64, Span] = Map([])
+    for x in of { let at = (x.0)[x.1].at; wanted.set(stub_loc_key(at.line, at.col), at) }
+    guard parse_edit_ranges(file.path, texts[i], wanted) is Some(trace) else { continue }
+    let starts = lint_line_starts(texts[i])
+    let place = fn(offset : Int) -> Span { let p = lint_offset_to_line_col(starts, offset); span_new(file.path, p.line, p.col) }
+    for x in of {
+      let s = (x.0)[x.1]
+      guard s.end.line == 0 && trace.ranges.get(stub_loc_key(s.at.line, s.at.col)) is Some(r) && !r.piped else { continue }
+      if !(s.kind is SrcTry) { (x.0)[x.1] = TypeSource::{ ..s, end: place(r.end) }; continue }
+      // `x` of `x~` and of `P::{ x }` stands for two. The `=` of `x=x` takes the place of `~`.
+      let end = if r.short == "=" { r.end - 1 } else { r.end }
+      let text = if r.short == "" { "?" } else { r.short + slice_str(texts[i], r.start, end) + "?" }
+      (x.0)[x.1] = TypeSource::{ ..s, what: text, at: place(end), end: place(r.end) }
+    }
+  }
+}
+
+///|
+/// The places where a value lacks a `?`, by the reports: where it is used, and where it is only given to a variable, that one.
+fn tries_missed(rs : Array[OneReport]) -> Map[String, Option[LocalVar]] {
+  let missed : Map[String, Option[LocalVar]] = Map([])
+  for r in rs {
+    let of = [r.d]
+    of.extend(r.also)
+    for d in of {
+      for s in d.sources {
+        if s.of is Some(x) && !missed.contains(x.1) { missed.set(x.1, Some(x.0)) }
+        for x in s.by { missed.set(x, None) }
+      }
+    }
+  }
+  missed
+}
+
+///|
+/// Where a `?` is missing, of the places in `sources`: for each value that lacks one it is enough at the last, where that is
+/// from, unless there is a use of it that does not lack it.
+fn src_tries(sources : Array[TypeSource], missed : Map[String, Option[LocalVar]]) -> Array[TypeSource] {
+  let of : Map[String, TypeSource] = Map([])
+  let uses : Array[String] = []
+  for s in sources {
+    if !(s.kind is SrcTry) { continue }
+    for x in s.by {
+      if !str_arr_contains(uses, x) { uses.push(x) }
+      if src_settled(s, missed) { of.set(x, s) }
+    }
+  }
+  let tries : Array[TypeSource] = []
+  for x in uses {
+    // What is written to has none itself: where there is no place for one of them, those for the others do not help.
+    guard of.get(x) is Some(s) else { return [] }
+    src_push(tries, s)
+  }
+  tries
+}
+
+///|
+/// Whether a `?` may be missing at each place that `r` is about.
+fn report_lacks_try(r : OneReport, missed : Map[String, Option[LocalVar]]) -> Bool {
+  for d in r.also { if src_tries(d.sources, missed).is_empty() { return false } }
+  src_tries(r.d.sources, missed).length() > 0
+}
+
+///|
+/// Adds to `d` the edit that makes `s` one of `wants`, if it is certain which, and how that is written there. Whether it is.
+fn src_edit(tc : TypeChecker, d : Diagnostic, s : TypeSource, wants : Array[Ty]) -> Bool {
+  let want = want_shown(s, wants)
+  let text = if s.kind is SrcTry { Some(s.what) } else if ty_has_unresolved(want) { None } else { tc_render_ty_for_file(tc, want, s.at.file) }
+  guard s.end.line > 0 && text is Some(t) else { return false }
+  report_edit(d, text_edit_replace(s.at.file, s.at.line, s.at.col, s.end.line, s.end.col, t, "maybe"))
+  true
+}
+
+///|
+/// What to do for `s` to be one of `wants`, for a report in `file`: `declare `x` (3:7) as another `Array[_]``.
+fn src_shown(tc : TypeChecker, s : TypeSource, wants : Array[Ty], file : String) -> String {
+  let what = src_named(tc, s, file)
+  let want = want_shown(s, wants)
+  // It may be such a type already, as far as what it has to be is known.
+  let other = ty_has_unresolved(want) && !(s.had is TError) && ty_compat(want, s.had)
+  let ty = (if other { "another " } else if s.kind is SrcValue { "type " } else { "" }) + "`" + tc_display_diag_str(tc, ty_shown(want)) + "`"
+  match s.kind {
+    SrcDecl => "declare " + what + " as " + ty
+    SrcRet => "declare that " + what + " returns " + ty
+    SrcValue => "give " + what + " a value of " + ty
+    SrcTry | SrcOpen => "write `?` behind " + what
+  }
+}
+
+///|
+/// The source `s` and its place, for a report in `file`.
+fn src_named(tc : TypeChecker, s : TypeSource, file : String) -> String {
+  let what = if s.kind is SrcTry { "the `" + ty_shown(s.had) + "`" } else { s.what }
+  tc_display_diag_str(tc, what) + (if s.at.line > 0 { " (" + place_shown(s.at.file, s.at.line, s.at.col, file) + ")" } else { "" })
+}
+
+///|
+/// The one of `wants` that is told for `s`. An `Option` or a `Result` that may hold anything holds what `s` is now.
+fn want_shown(s : TypeSource, wants : Array[Ty]) -> Ty {
+  match want_likely(wants) {
+    TOption(TError) if !(s.had is TOption(_)) => TOption(s.had)
+    TResult(TError, e) if !(s.had is TResult(_, _)) => TResult(s.had, e)
+    t => t
+  }
+}
+
+///|
+/// The only one of `wants`, or the only one that a declaration often has: an `Array[_]` rather than a type parameter
+/// (`src_decl`). `TError` if that does not show.
+fn want_likely(wants : Array[Ty]) -> Ty {
+  if wants.length() == 1 { return wants[0] }
+  let mut one = TError
+  for t in wants {
+    match t {
+      TInt64 | TUInt | TUInt64 | TInt8 | TByte | TFloat | TStrView | TBytesView | TImmBytes | TImmBytesView | TFixedArray(_) | TImmArray(_) => ()
+      TParam(_) if !(one is TError) && ty_has_unresolved(one) => ()
+      _ => { if !(one is TError) { return TError }; one = t }
+    }
+  }
+  one
+}
+
+///|
+/// A place, as it is named in a report about `file`.
+fn place_shown(at : String, line : Int, col : Int, file : String) -> String {
+  (if at == file { "" } else { at.split("/").pop().unwrap_or("") + ":" }) + line.to_string() + ":" + col.to_string()
+}
+
+///|
+/// `fixit`, or `other`.
+fn fixit_or(fixit : String, other : String) -> String { fixit + (if fixit.ends_with("?") { " Or " } else { ", or " }) + other }

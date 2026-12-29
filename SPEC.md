@@ -1678,7 +1678,7 @@ bench "bench name" {
     Regular generic recursion, type-parameter permutations, acyclic wrapping across distinct declarations, and finite constant/delayed resets remain allowed.
     This check covers resolved generic function, static-method, inherent-method, and function-value instantiations recorded in the package's generic call-site table;
     dynamic/indirect runtime calls and generic `impl`-header methods without method-level type parameters are outside this call-site graph.
-- Must-use `Result` & `-> Unit` implicit tail discard: when a function, closure, block, `if`, or `match` arm expects `Unit`, a non-`Result` tail expression is implicitly discarded (with RC release for heap values) so builder chains and side-effect calls do not require `let _ = ...`. An expression statement whose type is `Result[T, E]` and whose value is discarded — any non-tail statement of a block, or the tail statement of a `-> Unit` body, loop, or `test` body — is still a compile-time error (`E_UNHANDLED_RESULT`, fix-it "handle the Result with `match`, `?`, or explicitly discard with `let _ = ...`"). `let _ = expr` discards explicitly;
+- Must-use `Result` & `-> Unit` implicit tail discard: when a function, closure, block, `if`, or `match` arm expects `Unit`, a non-`Result` tail expression is implicitly discarded (with RC release for heap values) so builder chains and side-effect calls do not require `let _ = ...`. An expression statement whose type is `Result[T, E]` and whose value is discarded — any non-tail statement of a block, or the tail statement of a `-> Unit` body, loop, or `test` body — is still a compile-time error (`E_UNHANDLED_RESULT`, fix-it "handle it with `match`, or drop the error with `let _ = ...`", and "or write `?` behind" it in a function that can return the error). `let _ = expr` discards explicitly;
   a block's tail value returned to a non-`Unit` function or branch is not discarded.
 - A block or list that requires `}`, `)` or `]` must close explicitly, even after a trailing separator.
   A delimiter that is missing or too many is `E_PARSE` where the indentation says that it belongs or does not (§5.1).
@@ -3184,6 +3184,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Where an `Option` is wanted and the value has the type that it would hold, the `fixit` says to write `Some(...)` around it.
     So it is with `Ok(...)` and `Err(...)` for what a function returns, an arm of a `match`, a branch of an `if` or an element of an array literal.
     For a `Unit` it says to end with `Ok(())`.
+    What an `Ok(...)` holds may lack a `Some(...)` as well, where a `Result[Option[T], E]` is wanted.
   - In a function whose result type is missing or not there, `?` and `return` are not compared with one, but show it: the `-> T` that is missing says what they hand back.
 - What one change mends is one entry: the first report, with the places of the others in its `fixit`, as `(also at 3:6, b.pion:4:7)`, at most 40 of them, and with the `edits` of all, but for one that writes over the text of another.
   A missing `import` or `mut` names no others, as it is written once.
@@ -3192,6 +3193,42 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Values of the same wrong type for the same wanted type in one declaration: those that the function returns (its last value, `return`, `?`), those that one closure returns, those of the arms of other `match` expressions, and those in array literals.
   - Calls of one function with as many arguments and the same ones missing or too much, patterns of one variant with as many parts, and in one declaration patterns for another type than that of the same value.
   - A type without `Eq`, wherever it or what holds it is compared or derives `Eq`.
+  - Values that are not of the type wanted there and have theirs from one declaration, which would have to be of the same type for each of them: a field, a parameter, a result, a constant, what a variant holds, or a local variable with a written type.
+    A value is followed there through what it is made of: variables, fields, elements, operators, calls, patterns, `?`, and the ends of an `if`, a `match` or a block.
+    An operator, an index, a `for`, a `"\{x}"`, and a field or a method that the value lacks may do with any of several types: the entry is for one that does for all of its places.
+    The `fixit` also says what to declare, and where, as in ``or declare `P.name` (1:19) as `String` ``.
+    What a generic `struct` or `enum` has written with a type parameter is told to be declared as that, `T`, where uses with different type arguments have only that in common.
+    If the declaration is in this package and the type is known, a `"maybe"` edit writes it over the whole of the old one, in place of those that mend one of the values.
+    A type is only proposed if it would do: the package is checked again as if the declarations had the types proposed for them, and then nothing may be told at a place where nothing is told now, nor at those of the entry.
+    The types that the `edits` write are tried together, and so are those without an edit.
+    A type is tried as it would be written there: none is proposed whose name is that of a type parameter there.
+    What a type leaves open, as `Array[_]` does, is asked of the places by a check with what the `edits` write and a type there that is like no other.
+    What does for all of them is asked in the same way where it leaves something open in turn, as `Array[Option[_]]` does, and proposed if the last check tells nothing else.
+    Where several do, so it goes with the first of them, and the `fixit` has the `_`, without an edit.
+    Where an `Option` or a `Result` of anything is wanted, that of the declared type is tried, and then what the places take instead.
+    That one type would not do says nothing of a type that leaves more open: where an `Array[String]` is wanted at one place, an `Array[Int]` at another and any `Array[_]` at the others, these are tried with the one and then with the other.
+    A function that would return an `Option` or a `Result` may then lack the `Some(...)` or the `Ok(...)` around some of its values.
+    Of two types for one declaration, the one for more places is proposed, or the other if that would not do.
+    After 6 such checks, what is not known to do is not proposed.
+    A declaration is right if no type for it would do.
+    So are, for the places where they are called, the result of a function and a parameter that the function uses, and in any case an optional parameter, which is an `Option`, a declaration of another package, and one whose values each lack a `?`.
+    Where no type is proposed for the declaration that several places share, nothing shows that one change would mend them all.
+    Then those are one entry that take any value of the one type that they want, or lack a `?`: the `fixit` says what the declaration is, as in ``; `find` (1:44) returns `Option[Int]`, not `Int` ``, and the `edits` are those of all the values.
+    Of the others, which need a field or a method, or may do with any of several types, those with the same `message` are one entry.
+    An edit for a value takes the declarations as they are: it is left out if none of its places would be told the same with the types proposed for them.
+    A value is followed through at most 400 expressions for each type that would do, and 2,000 for all of them, without those that are made of numbers alone: what is beyond is not named.
+- An `Option` or a `Result` of what is wanted lacks a `?` where the function or closure returns such a thing, and the error is of its type or converts to it (`#into`): the `fixit` says so, and a `"maybe"` edit writes it.
+  It belongs behind the value of a local variable, not behind each of its uses, which are one entry.
+  Where one of these takes the variable as it is, as `x.is_none()` does, it belongs behind each of the others.
+  An `if` or a `match` that gives such a value gets it behind the whole, but each of its branches or arms one where they are told apart.
+  Both sides of an operator only lack one if they hold the same type.
+  Where `x` is short for `x=x` or `x: x`, the edit writes `x=x?` or `x: x?`; where a pipe goes into the value there is none.
+  The default value of a parameter cannot have one.
+- An edit that writes a declared type or a `?` is only there for a file without a syntax error, which would leave open where a type or a value ends.
+- Where the value of a function, a constant, a local variable or a parameter (its default value) is not of the type declared for it, the `fixit` names the declaration as well, with the type of the value.
+  So it does where each branch or arm that gives the value is of the same other type.
+  It does not for a type that is not proposed, as said above, such as one that holds what the function returns itself, `[f()]` in `f`.
+  Only a function is said to return `Unit`, and not one that has a value to give: a `return` or a `?` gives one, nothing comes after its last `let`, or only an `else` is missing.
 - Repeats: type-checker diagnostics of a package with the same place, `code`, `message`, `expected` and `found` are one entry, with the `edits` of all of them.
   One in a file of a dependency is left out when the check of the dependency reports that `code` at that place.
   So an error in a default value is reported once, at the default, however many calls leave the argument out, in its package and in others.
@@ -3202,8 +3239,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Edits of one diagnostic never overlap: apply them from the last offset to the first.
   Each distinct edit is attached once.
   All 12 agent error classes of `benchmarks/agent_eval` carry one:
-  - `E_TYPE_MISMATCH` (return type, `"maybe"`) — a function body whose type contradicts the declared return type: rewrites the declared return type to the body's type, after which the callers may need edits.
-    There is none where the declared type holds the body's (`Option[Int]` and `Int`): the value lacks its `Some(...)`.
+  - `E_TYPE_MISMATCH` (a declared type, `"maybe"`) — a function body, or the value of a constant or a `let`, whose type contradicts the declared one: rewrites the declared type to that of the value, after which its uses may need edits.
+    There is none where the declared type holds that of the value (`Option[Int]` and `Int`): it lacks its `Some(...)`.
+    Nor is there one where the `fixit` does not name the declaration.
   - `E_TYPE_MISMATCH` (arity, `"maybe"`) — too many arguments: deletes those that the types show to be too much, else the last ones;
     too few: writes a type-default placeholder (`0`, `""`, `false`, ...) in the place of each missing one, if the types show it, else for the last parameters.
   - `E_TYPE_MISMATCH` (two arguments in each other's place, `"maybe"`) — writes each in the place of the other where both are a name, a number, a path or a field of one.
@@ -3239,7 +3277,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     No `"machine"` edit is emitted when the variable is used afterwards, aliased, stored, or bound outside an enclosing loop.
   - `E_NOT_SEND` (`"maybe"`) — a captured non-`Send` local: wraps its declaration in `Mutex::new(...)` (and its type annotation in `Mutex[...]`), or prefixes the capture with `move` where ownership transfer fits.
     Uses of the binding inside the closure are left as they are and may need a second step (e.g. `with_lock`).
-  - `E_UNHANDLED_RESULT` (`"maybe"`) — prefixes the discarded statement with `let _ = `, which drops the error as well. No edit for a `match` arm without braces, where `let` needs `{ }` round it.
+  - `E_UNHANDLED_RESULT` (`"maybe"`) — writes `?` behind the value in a function that can return the error, else `let _ = ` before the statement, which drops the error as well.
+    No `let _ = ` for a `match` arm without braces, where it needs `{ }` round it.
   - `E_CAPABILITY_MISSING` (`"maybe"`) — inserts `world : World` as the first parameter of the enclosing function; its call sites then report the arity and need a second step passing `world`.
   - `E_NO_IO_VIOLATION` — emitted (with no `edits`) when a `#no_io` / `#render_thread` function, `impl` method, or nested closure accepts/references `World` or calls any `World`-gated IO builtin, runtime primitive, `scope`, or library-mode filesystem IO primitive (`fs_mmap_ro`, `fs_write_atomic_bytes`).
   - `E_GUARD_ELSE_NOT_DIVERGE` — emitted (with advisory `fixit`, no semantic-changing `edits`) when a `guard ... else { ... }` block can fall through without diverging.
@@ -3949,6 +3988,7 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
     - `filter_files` is 3-state when `include_types: true`: omitted = all root files, `[]` = zero files, `[...]` = only listed root-relative files.
     - Response: `{"id": ..., "ok": bool, "diagnostics": [...], "warnings": [...], "types": [...]}` (`"types"` included iff `include_types: true`, same schema as `query types` `files`;
       `"warnings"` included iff the root package's dependency closure has `W_STD_DUPLICATE` / `W_DUPLICATE_PACKAGE` warnings (§6), same objects as `pionc check` (§5.1), never affecting `ok`).
+      The `diagnostics` are those of `pionc check --json` (§5.1) for the same sources, with the same `edits`.
   - `{"id": ..., "reload": true}`: atomically rebuilds the workspace/upstream/baseline snapshot from disk;
     swaps only on success (`{"id": ..., "ok": <upstream_diags==0>, "reloaded": true, "diagnostics": [...]}`, plus the reloaded graph's `"warnings"` when non-empty), retaining the previous snapshot intact on fatal load failure (`protocol_error`).
   - `{"id": ..., "quit": true}`: emits `{"id": ..., "ok": true, "quit": true}` and exits `0`.

@@ -1,0 +1,184 @@
+///|
+// Where a value has its type from. A report of a value of another type than is wanted is about one place, but
+// the mistake may be where one of the two types is written: at a field, a parameter, a result, a constant or
+// a local variable. The report keeps those declarations (`Diagnostic.sources`), the nearest first, each with
+// the type that would mend it. When several reports share one, one change mends them all (`one_source.pion`).
+
+///|
+struct Sources {
+  tc : TypeChecker
+  env : Env
+  mut out : Array[TypeSource]
+  mut steps : Int
+  /// Nothing is looked at after so many steps.
+  mut most : Int
+  /// What the function, or the closure, returns that the value at hand is in.
+  mut ret : Ty
+  /// The variable that the value at hand is that of, and where it is used, "" for right there (`TypeSource.by`).
+  mut of : Option[LocalVar]
+  mut by : String
+}
+
+///|
+fn sources_of(tc : TypeChecker, env : Env, out : Array[TypeSource]) -> Sources {
+  Sources::{ tc: tc, env: env, out: out, steps: 0, most: SOURCE_STEPS, ret: env.ret_ty, of: None, by: "" }
+}
+
+///|
+/// So many expressions are looked at for one value and one type that it may have to be, and five times as many for all
+/// of these types.
+let SOURCE_STEPS : Int = 400
+
+///|
+/// Adds to the report just made what `e`, a `had`, has its type from. It would have to be a `want`. `TError` for what
+/// does not show.
+fn tc_sources(tc : TypeChecker, env : Env, e : Expr, want : Ty, had~ : Ty = TError) -> Unit { tc_any_sources(tc, env, e, [want], had=had) }
+
+///|
+/// As `tc_sources`, if any of `wants` would do. For `guess` and `asks` see `TypeSource`.
+fn tc_any_sources(tc : TypeChecker, env : Env, e : Expr, wants : Array[Ty], had~ : Ty = TError, guess~ : Bool = false, asks~ : Bool = false) -> Unit {
+  if tc_last_sources(tc, expr_span(e)) is Some(out) {
+    let w = sources_of(tc, env, [])
+    w.most = 5 * SOURCE_STEPS
+    src_any(w, e, wants, had=had)
+    for s in w.out { src_push(out, TypeSource::{ ..s, guess: guess, asks: asks || wants.length() > 1 }) }
+  }
+}
+
+///|
+/// `e`, a `had` as far as that is known, would have to be one of `wants`.
+fn src_any(w : Sources, e : Expr, wants : Array[Ty], had~ : Ty = TError) -> Unit {
+  let (out, most) = (w.out, w.most)
+  let all : Array[TypeSource] = []
+  for t in wants {
+    w.out = []
+    w.most = most.min(w.steps + SOURCE_STEPS)
+    if !(had is TError || e is EMove(_, _) || e is EMutArg(_, _)) { src_try(w, value_expr(e), t, had=had) }
+    src_expr(w, e, t)
+    for s in w.out { src_push(all, s, or=true) }
+  }
+  w.out = out
+  w.most = most
+  // Without all of the types, one of them would seem to be the only one that does.
+  if wants.length() == 1 || w.steps <= most { for s in all { src_push(out, s) } }
+}
+
+///|
+/// The sources of the report just made about the code at `at`; `None` for code that is not written there.
+fn tc_last_sources(tc : TypeChecker, at : Span) -> Option[Array[TypeSource]] {
+  let n = tc.diagnostics.length()
+  if n == 0 || tc.in_imported_default_arg || at.col >= DERIVE_COL_BASE { None } else { Some(tc.diagnostics[n - 1].sources) }
+}
+
+///|
+/// `e` would have to be a `want`, or lacks a `?` behind it.
+fn src_expr(w : Sources, e : Expr, want : Ty) -> Unit {
+  if w.steps < w.most { src_try(w, e, want) }
+  src_from(w, e, want)
+}
+
+///|
+/// `e` would have to be a `want`. It is written to, or handed on as `mut` or with `move`, if no `?` can be behind it.
+fn src_from(w : Sources, e : Expr, want : Ty) -> Unit {
+  w.steps = w.steps + 1
+  if w.steps > w.most { return }
+  match e {
+    EMove(x, _) | EMutArg(x, _) => src_from(w, x, want)
+    ENamedArg(_, _, x, _) => src_expr(w, x, want)
+    EUnary(op, x, _) if op != "!" && op_ty_satisfies(w.tc, op_kind(op), want) => src_expr(w, x, want)
+    // Both are of the type of the whole, but for the count of a shift. A number takes the type of the other one.
+    EBinary(op, a, b, _) if !op_gives_bool(op) && op_ty_satisfies(w.tc, op_kind(op), want) =>
+      if op == "<<" || op == ">>" || src_number(b, want) { src_expr(w, a, want) } else if src_number(a, want) { src_expr(w, b, want) } else {
+        src_all(w, [(a, want), (b, want)])
+      }
+    EIdent(n, sp) => src_name(w, n, sp, want)
+    EField(x, f, _) => match src_ty(w, x) {
+      TStruct(sn, ts) => if src_field(w.tc, w.out, sn, f, want, agg_field_ty(w.tc, sn, ts, f).unwrap_or(TError)) is Some(t) { src_expr(w, x, t) }
+      TTuple(ts) => { for i, _ in ts { if i.to_string() == f { src_expr(w, x, TTuple(src_with(ts, i, want))) } } }
+      _ => ()
+    }
+    EIndex(x, _, _) => if src_holding(src_ty(w, x), want) is Some(t) { src_expr(w, x, t) }
+    ETry(x, _) => match src_ty(w, x) {
+      TOption(_) => src_expr(w, x, TOption(want))
+      TResult(_, err) => src_expr(w, x, TResult(want, err))
+      _ => ()
+    }
+    EBlock(ss, _) => if ss.length() > 0 && ss[ss.length() - 1] is SExpr(x, _) { src_expr(w, x, want) }
+    // No `?` can be behind an `else if`: it would be behind the whole.
+    EIf(_, yes, Some(no), sp) => src_all(w, [(EBlock(yes, sp), want), (if no is EIf(_, _, _, _) { EMove(no, sp) } else { no }, want)])
+    EMatch(_, arms, _) => { let all : Array[(Expr, Ty)] = []; for a in arms { all.push((a.body, want)) }; src_all(w, all) }
+    ETuple(es, _) => if want is TTuple(ts) && ts.length() == es.length() { src_parts(w, es, ts) }
+    EArrayLit(es, _) => if uc_elem_ty(want) is Some(t) { src_parts(w, es, Array::make(es.length(), t)) }
+    EClosure(_, _, body, sp) => if want is TFn(_, t) { let ret = w.ret; w.ret = t; src_expr(w, EBlock(body, sp), t); w.ret = ret }
+    ECall(c, args, _) => match src_callee(w, e) {
+      Some(cal) => src_result(w, cal, args, want)
+      None => if args.length() == 1 && src_part(want, wrapper_called(c)) is Some(t) { src_expr(w, args[0], t) }
+    }
+    EMethodCall(x, m, args, _) => match src_callee(w, e) {
+      Some(cal) => { let all = [x]; all.extend(args); src_result(w, cal, all, want) }
+      None => src_builtin(w, x, m, want)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn op_gives_bool(op : String) -> Bool { str_arr_contains(["==", "!=", "<", "<=", ">", ">=", "&&", "||"], op) }
+
+///|
+/// Whether `e` is a number without a suffix, and a `want` may be one.
+fn src_number(e : Expr, want : Ty) -> Bool {
+  let whole = match want { TInt | TInt64 | TUInt | TUInt64 | TInt8 | TByte => true; TDouble | TFloat | TError => false; _ => return false }
+  let mut n = e
+  while n is EBinary(op, a, b, _) && !op_gives_bool(op) && src_number(b, want) { n = a }
+  match n {
+    EInt(_, _) => true
+    EDouble(_, _) => !whole
+    EUnary(_, x, _) => src_number(x, want)
+    EBlock(ss, _) => ss.length() == 1 && ss[0] is SExpr(x, _) && src_number(x, want)
+    _ => false
+  }
+}
+
+///|
+/// Each of `all` would have to be of the type beside it: only what they have in common mends that. One that never
+/// ends gives no value, and a number fits as it is.
+fn src_all(w : Sources, all : Array[(Expr, Ty)]) -> Unit {
+  let out = w.out
+  let mut same : Option[Array[TypeSource]] = None
+  for x in all {
+    if src_number(x.0, x.1) || expr_diverge(w.tc, w.env, x.0, 0, true) { continue }
+    let of : Array[TypeSource] = []
+    w.out = of
+    src_expr(w, x.0, x.1)
+    same = Some(match same { Some(had) => sources_both(had, of); None => of })
+  }
+  w.out = out
+  for s in same.unwrap_or([]) { src_push(out, s) }
+}
+
+///|
+/// The `es` would have to be of the types `ts`: those that are not, or the only one whose type does not show.
+fn src_parts(w : Sources, es : Array[Expr], ts : Array[Ty]) -> Unit {
+  let (off, open) : (Array[(Expr, Ty)], Array[(Expr, Ty)]) = ([], [])
+  for i, e in es {
+    let ty = src_ty(w, e)
+    if !ty_compat(ts[i], ty) { off.push((e, ts[i])) } else if ty is TError && !(ts[i] is TError) && !src_number(e, ts[i]) { open.push((e, ts[i])) }
+  }
+  if off.length() > 0 { src_all(w, off) } else if open.length() == 1 { src_all(w, open) }
+}
+
+///|
+/// What `cal` returns for `args` would have to be a `want`: by its declaration, or by what the arguments are.
+fn src_result(w : Sources, cal : UcCallee, args : Array[Expr], want : Ty) -> Unit {
+  let ret = src_here(cal, cal.fi.ret_ty)
+  let subst : Map[String, Ty] = Map([])
+  unify_tparams(ret, want, subst)
+  if subst.length() == 0 || !ty_compat(want, src_masked(ret, subst)) {
+    return src_decl(w.tc, w.out, SrcRet, "`" + uc_name(w.tc, cal) + "`", cal.fi.decl.ret_ty, cal.ip is None, ret, want, fits=Some(true))
+  }
+  for i, k in args_params(cal.fi, args) {
+    let t = if k < 0 || args[i] is ENamedArg(_, _, _, _) { TError } else { src_here(cal, cal.fi.param_tys[k]) }
+    if ty_contains_tparam(t) { src_expr(w, args[i], src_masked(t, subst)) }
+  }
+}

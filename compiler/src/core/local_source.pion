@@ -1,0 +1,172 @@
+///|
+// What a local variable has its type from (`type_source.pion`): the type written for it, or the value that it is
+// bound to (`local_names.pion`).
+
+///|
+/// The local variable that the name `n` at `sp` means.
+fn src_local(w : Sources, n : String, sp : Span) -> Option[LocalVar] {
+  let names = match w.tc.local_names {
+    Some(names) => names
+    None => {
+      let names = if w.tc.decl is Some(d) { decl_names(d) } else { Map([]) }
+      w.tc.local_names = Some(names)
+      names
+    }
+  }
+  match names.get(span_key(sp)) { Some(v) if v.name == n => Some(v); _ => None }
+}
+
+///|
+/// The type of `v`: the one that the check has found, while it is in sight there, else as far as it shows.
+fn local_ty(w : Sources, v : LocalVar) -> Ty {
+  if v.ty is Some(t) { return t }
+  let sc = w.env.sc
+  let mut ty = TError
+  let mut s = sc.vars.get(v.name).unwrap_or(-1)
+  while s >= 0 && sc.binds[s].decl_line != v.line { s = sc.prev[s] }
+  if s >= 0 { ty = sc.binds[s].ty } else {
+    ty = match v.def {
+      LdParam(p) => { let ty = src_written(w, p.ty); if p.label_kind == 2 { TOption(ty) } else { ty } }
+      LdLet(te, x, _) => if te is TyMissing(_) { src_ty(w, x) } else { src_written(w, te) }
+      LdElem(x) => uc_elem_ty(src_ty(w, x)).unwrap_or(TError)
+      LdPat(x, p) => src_pat_ty(w, p, src_ty(w, x), v.name).unwrap_or(TError)
+      LdLike(_) => TInt
+      LdKey | LdRet(_) => TError
+    }
+  }
+  if !ty_has_unresolved(ty) { v.ty = Some(ty) }
+  ty
+}
+
+///|
+/// The type written as `te`. What is wrong with it was told.
+fn src_written(w : Sources, te : TypeExpr) -> Ty {
+  let mark = w.tc.diagnostics.length()
+  let ty = resolve_type_expr(w.tc, te, w.env.type_params)
+  tc_drop_diags(w.tc, mark)
+  ty
+}
+
+///|
+/// The name `n` at `sp`, a local variable or a constant, would have to be a `want`.
+fn src_name(w : Sources, n : String, sp : Span, want : Ty) -> Unit {
+  let v = match src_local(w, n, sp) {
+    Some(v) => v
+    None => {
+      if const_decl(w.tc, n) is Some(c) {
+        src_decl(w.tc, w.out, SrcDecl, "`" + n + "`", c.ty, true, w.tc.consts.get(n).unwrap_or(TError), want)
+      }
+      return
+    }
+  }
+  let ty = local_ty(w, v)
+  let (ret, of, by) = (w.ret, w.of, w.by)
+  w.ret = local_ret(w, v)
+  w.of = Some(v)
+  if by == "" { w.by = span_key(sp) }
+  match v.def {
+    LdParam(p) => if n != "self" || w.tc.decl is Some(DFn(f)) && self_is_other(f, ty) {
+      src_own_param(w.tc, w.out, p, ty, want, None)
+    }
+    LdLet(te, x, at) =>
+      if !(te is TyMissing(_)) {
+        src_add(w.tc, w.out, SrcDecl, "`" + n + "`", te, true, ty, want)
+      } else {
+        if !src_lacks_try(w, ty, want, at) && !src_fits(ty, want) { src_push(w.out, src_new(SrcValue, "`" + n + "`", at, ty, src_wants(want))) }
+        src_expr(w, x, want)
+      }
+    LdLike(x) => src_expr(w, x, want)
+    LdElem(x) => if src_holding(src_ty(w, x), want) is Some(t) { src_expr(w, x, t) }
+    LdPat(x, p) => if src_pat(w, p, src_ty(w, x), n, want) is Some(t) { src_expr(w, x, t) }
+    LdKey | LdRet(_) => ()
+  }
+  w.ret = ret
+  w.of = of
+  w.by = by
+}
+
+///|
+/// What the function, or the closure, returns that `v` is bound in.
+fn local_ret(w : Sources, v : LocalVar) -> Ty {
+  let mut at = Some(v)
+  while at is Some(x) {
+    if x.def is LdRet(te) { return src_written(w, te) }
+    at = x.before
+  }
+  TError
+}
+
+///|
+/// `e`, a `had`, may be a `want` with a `?` behind it. Where that is shows later (`src_places`).
+fn src_try(w : Sources, e : Expr, want : Ty, had? : Ty) -> Unit {
+  match e { EIdent(_, _) | EField(_, _, _) | EIndex(_, _, _) | ECall(_, _, _) | EMethodCall(_, _, _, _) | EIf(_, _, Some(_), _) | EMatch(_, _, _) => (); _ => return }
+  let (ty, at) = (had.unwrap_or(src_ty(w, e)), expr_span(e))
+  if src_lacks_try(w, ty, want, at) {
+    let of = match w.of { Some(v) => Some((v, span_key(at))); None => None }
+    src_push(w.out, TypeSource::{ ..src_new(SrcTry, "?", at, ty, src_wants(want)), of: of, by: [if w.by == "" { span_key(at) } else { w.by }] })
+  }
+}
+
+///|
+/// Whether the value at `at`, a `had`, lacks a `?` for what it holds to be a `want`: the function returns such a thing.
+/// The default value of a parameter can have none.
+fn src_lacks_try(w : Sources, had : Ty, want : Ty, at : Span) -> Bool {
+  if w.env.in_default_expr { return false }
+  match had {
+    TOption(t) => w.ret is TOption(_) && !(want is TOption(_)) && ty_compat(want, t)
+    TResult(t, err) => w.ret is TResult(_, to) && !(want is TResult(_, _)) && ty_compat(want, t) && (ty_compat(to, err) || err_converts(w, err, to, at))
+    _ => false
+  }
+}
+
+///|
+/// Whether a `?` at `at` makes a `to` of the error `err`.
+fn err_converts(w : Sources, err : Ty, to : Ty, at : Span) -> Bool {
+  let mark = w.tc.diagnostics.length()
+  let found = resolve_into_conversion(w.tc, w.env, err, to, at, at)
+  tc_drop_diags(w.tc, mark)
+  found.conv is Some(_)
+}
+
+///|
+/// Whether `self` of `f` is declared as a `ty` that is not what `f` is a method of.
+fn self_is_other(f : FnDecl, ty : Ty) -> Bool { f.receiver_type != "" && ty_base_name(ty) != f.receiver_type }
+
+///|
+fn const_decl(tc : TypeChecker, n : String) -> Option[ConstDecl] {
+  if tc.checked is Some(pkg) && tc.consts.contains(n) {
+    for f in pkg.files { for d in f.decls { if d is DConst(c) && c.name == n { return Some(c) } } }
+  }
+  None
+}
+
+///|
+/// What a `ty` that is matched with `p` would have to be for the `n` in it to be a `want`. A variant says itself
+/// what it holds.
+fn src_pat(w : Sources, p : Pattern, ty : Ty, n : String, want : Ty) -> Option[Ty] {
+  match p {
+    PIdent(m, _) => if m == n { Some(want) } else { None }
+    PTuple(subs, _) => {
+      let ts = match ty { TTuple(ts) if ts.length() == subs.length() => ts; _ => Array::make(subs.length(), TError) }
+      for i, x in subs { if src_pat(w, x, ts[i], n, want) is Some(t) { return Some(TTuple(src_with(ts, i, t))) } }
+      None
+    }
+    PVariant(_, v, subs, _, _) => {
+      let of = if ty is TError { pat_want(w.tc, p) } else { ty }
+      let parts = agg_variant_tys(w.tc, of, v).unwrap_or([])
+      if parts.length() != subs.length() { return None }
+      for i, x in subs {
+        if src_pat(w, x, parts[i], n, want) is Some(t) {
+          return match of {
+            TOption(_) => Some(TOption(t))
+            TResult(ok, err) => Some(if v == "Ok" { TResult(t, err) } else { TResult(ok, t) })
+            TEnum(en, _) => src_payload(w.tc, w.out, en, v, i, t, parts[i])
+            _ => None
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}

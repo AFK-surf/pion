@@ -1,0 +1,192 @@
+///|
+// What `type_source.pion` asks of declarations, and of the methods that every array, map or option has.
+
+///|
+/// Adds `what` to `out`, now a `had`, whose type is written as `te`: it would have to be a `want`. A declaration that
+/// is not of this package (`own`) has no place that could be changed, only a file. Only a function is declared as `Unit`.
+fn src_add(
+  tc : TypeChecker, out : Array[TypeSource], kind : SourceKind, what : String, te : TypeExpr, own : Bool, had : Ty, want : Ty, fits~ : Option[Bool] = None, or~ : Bool = false,
+) -> Unit {
+  let sp = type_expr_span(te)
+  if te is TyMissing(_) || want is TUnit && kind is SrcDecl { return }
+  if src_fits(had, want) { return }
+  let at = if own { sp } else { Span::{ ..sp, line: 0, col: 0 } }
+  src_push(out, TypeSource::{ ..src_new(kind, what, at, had, src_wants(want)), fits: if own { fits } else { Some(true) } }, or=or)
+}
+
+///|
+fn src_new(kind : SourceKind, what : String, at : Span, had : Ty, want : Array[Ty]) -> TypeSource {
+  TypeSource::{ kind: kind, what: what, at: at, end: span_empty(), had: had, want: want, guess: false, asks: false, fits: None, off: false, of: None, by: [] }
+}
+
+///|
+/// The report just made says that `m`, a map with values of type `v`, is used with a `k` as key: it would have to be made
+/// for such keys, if that can be.
+fn tc_key_source(tc : TypeChecker, env : Env, m : Expr, k : Ty, v : Ty) -> Unit { if is_valid_map_key_ty(tc, k) { tc_sources(tc, env, m, TMap(k, v)) } }
+
+///|
+/// Whether a `had` is a `want` already, which does not leave open what it is to be.
+fn src_fits(had : Ty, want : Ty) -> Bool { !ty_has_unresolved(want) && ty_compat(want, had) }
+
+///|
+/// `TypeSource.fits` where the value of the declaration at hand was found to be a `found`, not a `want`. If it only
+/// lacks its `Some(...)`, that is what is wrong.
+fn src_misfit(want : Ty, found : Ty) -> Option[Bool] { if tc_wrap_hint(want, found, "") != "" { None } else { Some(false) } }
+
+///|
+/// The report just made says that the value `e` of `name`, which is declared as `te`, is a `ty` and not a `had`: what else
+/// it would have to be declared as. A number may be written as one of any type, and an array literal is one for all kinds.
+fn tc_own_source(tc : TypeChecker, at : Span, name : String, te : TypeExpr, had : Ty, e : Expr, ty : Ty) -> Unit {
+  guard tc_last_sources(tc, at) is Some(out) else { return }
+  let wants = match ty {
+    TArray(t) if e is EArrayLit(_, _) => [ty, TFixedArray(t), TImmArray(t)]
+    _ => if src_number(e, ty) { built_in_tys(fn(t) { src_number(e, t) }) } else { [ty] }
+  }
+  for t in wants { src_add(tc, out, SrcDecl, "`" + name + "`", te, true, had, t, fits=src_misfit(had, ty), or=true) }
+}
+
+///|
+/// As `src_add`, for a declaration outside of the present function, whose type parameters mean nothing there. A type
+/// that is written with type parameters may have to be one of them, if that stands for a `want` where it is a `here`,
+/// and only its outermost part is asked for: the rest may be one as well.
+fn src_decl(
+  tc : TypeChecker, out : Array[TypeSource], kind : SourceKind, what : String, te : TypeExpr, own : Bool, had : Ty, want : Ty, here~ : Ty = TError, fits~ : Option[Bool] = None,
+) -> Unit {
+  if had is TParam(_) { return }
+  let to = if !ty_contains_tparam(had) { want } else if ty_base_name(had) == ty_base_name(want) { TError } else { ty_of_any(want) }
+  let written = if to is TError { [] } else { ty_tparams(had) }
+  if !(want is TParam(_)) || written.is_empty() { src_add(tc, out, kind, what, te, own, had, src_masked(to, Map([])), fits=fits) }
+  let now : Map[String, Ty] = Map([])
+  unify_tparams(had, here, now)
+  for p in written { if ty_compat(want, now.get(p).unwrap_or(TError)) { src_add(tc, out, kind, what, te, own, had, TParam(p), fits=fits, or=true) } }
+}
+
+///|
+/// The field `f` of the struct `sn`, a `here`, would have to be a `want`: by its declaration, or by what the struct is
+/// made for, which is returned.
+fn src_field(tc : TypeChecker, out : Array[TypeSource], sn : String, f : String, want : Ty, here : Ty) -> Option[Ty] {
+  let si = match tc_lookup_struct_info(tc, sn) { Some(si) => si; None => return None }
+  let i = match si.field_names.index_of(f) { Some(i) => i; None => return None }
+  if src_targs(si.field_tys[i], want, si.decl.type_params) is Some(ts) { return Some(TStruct(sn, ts)) }
+  src_decl(tc, out, SrcDecl, "`" + sn + "." + f + "`", si.decl.fields[i].ty, !has_qual_sep(sn), si.field_tys[i], want, here=here)
+  None
+}
+
+///|
+/// `e`, the field `f` of a literal of the struct `sn`, was checked for a `here`, with the reports from the `mark`-th on.
+fn tc_field_wanted(tc : TypeChecker, mark : Int, sn : String, f : String, e : Expr, here : Ty) -> Unit {
+  if tc.diagnostics.length() > mark { tc_wanted_by(tc, mark, e, fn(out, ty) { ignore(src_field(tc, out, sn, f, ty, here)) }) }
+}
+
+///|
+/// What the variant `v` of the enum `en` holds at `i`, a `here`, would have to be a `want`: by its declaration, or by
+/// what the enum is made for, which is returned.
+fn src_payload(tc : TypeChecker, out : Array[TypeSource], en : String, v : String, i : Int, want : Ty, here : Ty) -> Option[Ty] {
+  let ei = match tc_lookup_enum_info_qualified(tc, en) { Some(ei) => ei; None => return None }
+  for k, x in ei.variants {
+    if x.name == v && i < x.field_tys.length() {
+      if src_targs(x.field_tys[i], want, ei.decl.type_params) is Some(ts) { return Some(TEnum(en, ts)) }
+      src_decl(tc, out, SrcDecl, "what `" + en + "::" + v + "` holds", ei.decl.variants[k].fields[i], !has_qual_sep(en), x.field_tys[i], want, here=here)
+    }
+  }
+  None
+}
+
+///|
+/// The type arguments for `tps` with which `ty`, written with them, is a `want`; `None` if it is none with any.
+fn src_targs(ty : Ty, want : Ty, tps : Array[String]) -> Option[Array[Ty]] {
+  let subst : Map[String, Ty] = Map([])
+  unify_tparams(ty, want, subst)
+  if subst.length() == 0 || !ty_compat(want, src_masked(ty, subst)) { return None }
+  let ts : Array[Ty] = []
+  for p in tps { ts.push(subst.get(p).unwrap_or(TError)) }
+  Some(ts)
+}
+
+///|
+/// `t` with what `subst` has for its type parameters, and `TError` for the others.
+fn src_masked(t : Ty, subst : Map[String, Ty]) -> Ty { subst_ty_mask_unbound(t, ty_tparams(t), subst) }
+
+///|
+fn ty_tparams(t : Ty) -> Array[String] {
+  let names : Map[String, Ty] = Map([])
+  unify_tparams(t, t, names)
+  names.keys()
+}
+
+///|
+/// The report just made says that a `found` is given for the parameter `i` of `f`: that would have to be declared as one.
+fn tc_param_source(tc : TypeChecker, f : FnInfo, i : Int, at : Span, found : Ty) -> Unit {
+  if tc_last_sources(tc, at) is Some(out) { src_param(tc, out, f, i, found) }
+}
+
+///|
+/// The `args` of a call of `f`, for its parameters from the `off`-th on, were checked with the reports from the `mark`-th on.
+fn tc_args_wanted(tc : TypeChecker, mark : Int, f : FnInfo, off : Int, args : Array[Expr]) -> Unit {
+  if tc.diagnostics.length() == mark { return }
+  for i, a in args { tc_wanted_by(tc, mark, a, fn(out, ty) { src_param(tc, out, f, off + i, ty) }) }
+}
+
+///|
+/// The parameter `i` of `f` would have to be a `want`.
+fn src_param(tc : TypeChecker, out : Array[TypeSource], f : FnInfo, i : Int, want : Ty) -> Unit {
+  if i >= f.decl.params.length() || i >= f.param_tys.length() { return }
+  let p = f.decl.params[i]
+  if p.is_into || p.name == "self" && (f.is_imported || !self_is_other(f.decl, f.param_tys[i])) { return }
+  if param_want(p, want) is Some(t) {
+    let of = (if f.decl.receiver_type == "" { "" } else { f.decl.receiver_type + "::" }) + f.decl.name
+    src_decl(tc, out, SrcDecl, "`" + p.name + "` of `" + of + "`", p.ty, !f.is_imported, f.param_tys[i], t, fits=if !f.is_imported && param_used(tc, f.decl, p) { Some(true) } else { None })
+  }
+}
+
+///|
+/// Whether the code of `f` uses its parameter `p`, which it was checked with.
+fn param_used(tc : TypeChecker, f : FnDecl, p : Param) -> Bool {
+  let key = span_key(p.span)
+  if tc.params_used.get(key) is Some(used) { return used }
+  let names = decl_names(DFn(f))
+  let mut used = false
+  for at in names.keys() { if names.get(at) is Some(v) && v.def is LdParam(q) && span_key(q.span) == key { used = true } }
+  tc.params_used.set(key, used)
+  used
+}
+
+///|
+/// The parameter `p` of the present function, a `had`, would have to be a `want`. An optional one (`p?`) is always an
+/// `Option`: then it is its uses that are wrong. For its default value see `TypeSource.fits`.
+fn src_own_param(tc : TypeChecker, out : Array[TypeSource], p : Param, had : Ty, want : Ty, fits : Option[Bool]) -> Unit {
+  match param_want(p, want) {
+    Some(to) => src_add(tc, out, SrcDecl, "`" + p.name + "`", p.ty, true, param_want(p, had).unwrap_or(had), to, fits=fits)
+    None => src_add(tc, out, SrcDecl, "`" + p.name + "?`", p.ty, true, had, want, fits=Some(true))
+  }
+}
+
+///|
+/// What is written for `p` to be a `want`: for an optional one (`p?`) it is without its `Option`.
+fn param_want(p : Param, want : Ty) -> Option[Ty] {
+  if p.label_kind != 2 { return Some(want) }
+  match want { TOption(t) => Some(t); TError => Some(want); _ => None }
+}
+
+///|
+/// The variant of an `Option` or a `Result` that is made by calling `c`, "" if it is something else.
+fn wrapper_called(c : Expr) -> String { match c { EIdent(v, _) | EPath("Option", v, _) | EPath("Result", v, _) => v; _ => "" } }
+
+///|
+/// What the variant `v` of a `t` holds.
+fn src_part(t : Ty, v : String) -> Option[Ty] {
+  match t {
+    TOption(x) if v == "Some" => Some(x)
+    TResult(x, _) if v == "Ok" => Some(x)
+    TResult(_, x) if v == "Err" => Some(x)
+    _ => None
+  }
+}
+
+///|
+/// `ts` with a `t` at `i`.
+fn src_with(ts : Array[Ty], i : Int, t : Ty) -> Array[Ty] {
+  let out = ts.copy()
+  out[i] = t
+  out
+}

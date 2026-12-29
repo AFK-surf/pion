@@ -69,6 +69,47 @@ struct Team { lead : Person }             // unknown type `Person`; ... (also at
 fn name(p : Person) -> String { p.nam }   // nothing about `p.nam` yet
 ```
 
+Values of a wrong type that all have it from one declaration are one report too. It says what to do at the first of them, and which declaration to change, to what type, if that is wrong instead:
+
+```pion
+struct Person { name : Int }
+
+fn hi(p : Person) -> String { "hi " + p.name }   // use matching operand types for `+`, or declare `Person.name` (1:24) as `String` (also at 5:35)
+
+fn len(p : Person) -> Int { p.name.length() }
+```
+
+So it is with a parameter, the result of a function, a constant, what a variant holds and a `let` with a type. The `"maybe"` edit is for the declaration.
+
+A type is only proposed if it would do: `pionc` checks the package again as if it were declared, and then nothing may be wrong that is right now, nor any of the places still. So a declaration stays where other code takes it as it is, such as `let n : Int = p.id` or `p.names[0].trim()`. It also stays for a wrong argument if the function uses the parameter, and an optional parameter (`n? : Int`) is always an `Option` in its function. Nor is one proposed where the places need different things, such as two fields that no struct has both of: these are reports of their own. Where each of the places is wrong, the report only says what the declaration is:
+
+```pion
+fn find(xs : Array[String], x : String) -> Option[Int] { xs.index_of(x) }
+
+fn after(xs : Array[String]) -> Int { find(xs, "a") + 1 }   // ...; `find` (1:44) returns `Option[Int]`, not `Int` (also at 5:41)
+
+fn at(xs : Array[String]) -> String { xs[find(xs, "b")] }
+```
+
+Where a `?` is missing, that is what it says, once for a `let` that lacks it:
+
+```pion
+fn next(xs : Array[String]) -> Option[Int] {
+  let i = xs.index_of("a")
+  if i < xs.length() { Some(i + 1) } else { None }   // ..., or write `?` behind the `Option[Int]` (2:27) (also at 3:31)
+}
+```
+
+If one of the uses takes the variable as it is, as `i.is_none()` does, the others get a `?` each. If each of several uses of a declaration lacks one, the declaration is right, and the `edits` have a `?` for each:
+
+```pion
+struct Row { at : Option[Int] }
+
+fn Row::next(self : Row) -> Option[Int] { Some(self.at + 1) }   // ..., or write `?` behind the `Option[Int]` (3:55); `Row.at` (1:19) is of type `Option[Int]`, not `Int` (also at 5:56)
+
+fn Row::prev(self : Row) -> Option[Int] { Some(self.at - 1) }
+```
+
 What to change depends on what is wrong, the one declaration or all its uses:
 
 - A type, function, constant, variant or field that is not there: declare it, or write the name that is meant. A package that is not there: add the `import`.
@@ -617,7 +658,7 @@ pub fn run(ch : Channel[(Int) -> Int]) -> Int {
 
 ### E_UNHANDLED_RESULT
 
-A `Result[T, E]` value is silently discarded as a statement. Handle it with `match` or `?`, or explicitly discard it with `let _ = ...`. `--fix` leaves it alone: inserting `let _ = ` would hide an error that nobody has looked at.
+A `Result[T, E]` value is silently discarded as a statement. Handle it with `match` or `?`, or explicitly discard it with `let _ = ...`. `--fix` leaves it alone: inserting `let _ = ` would hide an error that nobody has looked at, and with a `?` the function ends there if there is one.
 
 ```pion before
 fn parse(s : String) -> Result[Int, String] {

@@ -50,7 +50,10 @@ fn check_variant_args(
     while fi < args.length() && fi < v.field_tys.length() {
       let fty = v.field_tys[fi]
       let aty = check_expr(tc, env, args[fi], Some(fty))
-      if !ty_compat(fty, aty) { tc_err_ty(tc, env, args[fi], "variant `" + v.name + "` argument type mismatch", fty, aty, "pass a value of type `" + ty_to_string(fty) + "`") }
+      if !ty_compat(fty, aty) {
+        tc_err_ty(tc, env, args[fi], "variant `" + v.name + "` argument type mismatch", fty, aty, "pass a value of type `" + ty_to_string(fty) + "`")
+        if tc_last_sources(tc, sp) is Some(out) { let _ = src_payload(tc, out, owner, v.name, fi, aty, fty) }
+      }
       fi = fi + 1
     }
   } else {
@@ -69,6 +72,7 @@ fn check_variant_args(
       if !ty_compat(exp_f2, aty) &&
         !(ty_has_unresolved(exp_f) && tc_expr_has_generic_fn_value(tc, env, args[fi])) {
         tc_err_ty(tc, env, args[fi], msg, exp_f2, aty, "pass a value of type `" + ty_to_string(exp_f2) + "`")
+        if tc_last_sources(tc, sp) is Some(out) { let _ = src_payload(tc, out, owner, v.name, fi, aty, exp_f2) }
       }
       fi = fi + 1
     }
@@ -3533,31 +3537,35 @@ fn ty_may_have_hole(t : Ty) -> Bool {
 
 ///|
 /// `t` with every unknown part taken as `Int` (`tc_settle_holes` and cross-class checks).
-fn ty_default_holes(t : Ty) -> Ty {
+fn ty_default_holes(t : Ty) -> Ty { ty_part_as(t, TError, TInt) }
+
+///|
+/// `t` with every part that is a `from` taken as `to`.
+fn ty_part_as(t : Ty, from : Ty, to : Ty) -> Ty {
+  if ty_exact_eq(t, from) { return to }
   match t {
-    TError => TInt
-    TArray(e) => TArray(ty_default_holes(e))
-    TFixedArray(e) => TFixedArray(ty_default_holes(e))
-    TImmArray(e) => TImmArray(ty_default_holes(e))
-    TOption(e) => TOption(ty_default_holes(e))
-    TResult(o, e) => TResult(ty_default_holes(o), ty_default_holes(e))
-    TMap(k, v) => TMap(ty_default_holes(k), ty_default_holes(v))
-    TChannel(e) => TChannel(ty_default_holes(e))
-    TMutex(e) => TMutex(ty_default_holes(e))
-    TStrong(e) => TStrong(ty_default_holes(e))
-    TWeak(e) => TWeak(ty_default_holes(e))
-    TStruct(n, es) => TStruct(n, ty_default_holes_arr(es))
-    TEnum(n, es) => TEnum(n, ty_default_holes_arr(es))
-    TTuple(es) => TTuple(ty_default_holes_arr(es))
-    TFn(ps, r) => TFn(ty_default_holes_arr(ps), ty_default_holes(r))
+    TArray(e) => TArray(ty_part_as(e, from, to))
+    TFixedArray(e) => TFixedArray(ty_part_as(e, from, to))
+    TImmArray(e) => TImmArray(ty_part_as(e, from, to))
+    TOption(e) => TOption(ty_part_as(e, from, to))
+    TResult(o, e) => TResult(ty_part_as(o, from, to), ty_part_as(e, from, to))
+    TMap(k, v) => TMap(ty_part_as(k, from, to), ty_part_as(v, from, to))
+    TChannel(e) => TChannel(ty_part_as(e, from, to))
+    TMutex(e) => TMutex(ty_part_as(e, from, to))
+    TStrong(e) => TStrong(ty_part_as(e, from, to))
+    TWeak(e) => TWeak(ty_part_as(e, from, to))
+    TStruct(n, es) => TStruct(n, tys_part_as(es, from, to))
+    TEnum(n, es) => TEnum(n, tys_part_as(es, from, to))
+    TTuple(es) => TTuple(tys_part_as(es, from, to))
+    TFn(ps, r) => TFn(tys_part_as(ps, from, to), ty_part_as(r, from, to))
     _ => t
   }
 }
 
 ///|
-fn ty_default_holes_arr(ts : Array[Ty]) -> Array[Ty] {
+fn tys_part_as(ts : Array[Ty], from : Ty, to : Ty) -> Array[Ty] {
   let out : Array[Ty] = []
-  for t in ts { out.push(ty_default_holes(t)) }
+  for t in ts { out.push(ty_part_as(t, from, to)) }
   out
 }
 
@@ -8036,10 +8044,12 @@ fn check_fn_call(
           (!ty_compat(pty, eff_aty) ||
           (param_is_mut_at(finfo.decl.params, i) && !ty_compat(eff_aty, pty))) {
           tc_err_ty(tc, env, args[i], fn_arg_mismatch_msg(finfo.decl, i), pty, eff_aty, tc_arg_hint(args, i, eff_aty, pty, into_hint))
+          tc_param_source(tc, finfo, i, sp, eff_aty)
         }
       }
       i = i + 1
     }
+    tc_args_wanted(tc, mark, finfo, 0, args)
     tc_args_swapped(tc, mark, args)
     check_resolved_mut_call(tc, finfo.decl.params, finfo.param_tys, args, finfo.decl.name)
     if tc.record_analyze || env.record_pir_tys {
@@ -8253,6 +8263,7 @@ fn check_fn_call(
                       let opt_pty = subst_ty(finfo.param_tys[i], subst)
                       if !ty_compat(opt_pty, TOption(eff)) {
                         tc_err_ty(tc, env, inner_arg, fn_arg_mismatch_msg(finfo.decl, i), opt_pty, TOption(eff), "pass a value of type `" + ty_to_string(opt_pty) + "`")
+                        tc_param_source(tc, finfo, i, sp, TOption(eff))
                       } else {
                         if i < checked_eff_tys.length() { checked_eff_tys[i] = Some(TOption(eff)) }
                       }
@@ -8414,6 +8425,7 @@ fn check_fn_call(
             tc_err_default_ty(tc, finfo.decl, i, resolved_args[i], finfo.param_tys[i], aty)
           } else {
             tc_err_ty(tc, env, resolved_args[i], fn_arg_mismatch_msg(finfo.decl, i), pty, eff_aty, tc_arg_hint(args, raw_i, eff_aty, pty, into_hint))
+            tc_param_source(tc, finfo, i, sp, eff_aty)
           }
         } else if !into_errored && !is_def && i < checked_eff_tys.length() {
           checked_eff_tys[i] = Some(eff_aty)
@@ -8479,6 +8491,7 @@ fn check_fn_call(
             )
           } else if param_is_mut_at(finfo.decl.params, rci) && !ty_compat(eff_ty, final_pty) {
             tc_err_ty(tc, env, resolved_args[rci], msg, final_pty, eff_ty, "pass a value of type `" + ty_to_string(final_pty) + "`")
+            tc_param_source(tc, finfo, rci, sp, eff_ty)
           }
         }
       }
@@ -8486,6 +8499,7 @@ fn check_fn_call(
     }
     rci = rci + 1
   }
+  tc_args_wanted(tc, call_diag_mark, finfo, 0, resolved_args)
   tc_args_swapped(tc, call_diag_mark, args)
   // Validate trait bounds on generic type parameters
   tc_check_type_bounds(tc, env, finfo.decl, subst, sp)
@@ -8602,6 +8616,7 @@ fn check_unwrap_or_arg(
   tc : TypeChecker,
   env : Env,
   inner : Ty,
+  obj : Expr,
   args : Array[Expr],
   expected : Option[Ty],
   sp : Span,
@@ -8624,7 +8639,11 @@ fn check_unwrap_or_arg(
   // expose a mismatch with the surrounding expression.
   let arg_exp = unwrap_or_expected(inner, expected)
   let aty = check_expr(tc, env, args[0], Some(arg_exp))
-  if !ty_compat(inner, aty) { tc_err_ty(tc, env, args[0], "`unwrap_or` default type mismatch", inner, aty, "pass a default of type `" + ty_to_string(inner) + "`") }
+  if !ty_compat(inner, aty) {
+    tc_err_ty(tc, env, args[0], "`unwrap_or` default type mismatch", inner, aty, "pass a default of type `" + ty_to_string(inner) + "`")
+    // A `?` behind the whole would leave the default as it is.
+    tc_sources(tc, env, EMove(EMethodCall(obj, "unwrap_or", args, sp), sp), aty)
+  }
   let mut res = inner
   if ty_has_unresolved(res) && !ty_contains_never(aty) && ty_compat(res, aty) {
     res = ty_fill_unresolved(res, aty)
@@ -9334,6 +9353,7 @@ fn check_binary_combine(
         ty_to_string(lty) + " and " + ty_to_string(rty),
         tc_shadow_hint(env, if !ty_compat(TBool, lty) { frame.lhs } else { frame.rhs }, TBool, "use `Bool` operands with `" + op + "`"),
       )
+      if !ty_compat(TBool, lty) { tc_sources(tc, env, frame.lhs, TBool, had=lty) } else { tc_sources(tc, env, frame.rhs, TBool, had=rty) }
     }
     TBool
   } else if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
@@ -9386,6 +9406,7 @@ fn check_binary_combine(
         (if bad_ty is TEnum(_, _) { ", or use `match` to tell its cases apart" } else { "" }),
       )
       tc_mend_eq(tc, sp, bad_ty)
+      tc_operand_sources(tc, env, frame, lty, rty, "eq")
     } else if (op == "<" || op == "<=" || op == ">" || op == ">=") &&
       (!op_ty_satisfies(tc, "ord", lty) || !op_ty_satisfies(tc, "ord", rty)) {
       let bad_ty = if !op_ty_satisfies(tc, "ord", lty) { lty } else { rty }
@@ -9399,17 +9420,20 @@ fn check_binary_combine(
         lname,
         tc_no_else_hint(tc, env, frame.lhs, "compare numeric, `Bool`, `Char`, `String`, `StrView`, or payload-less `enum` values with `" + op + "`"),
       )
+      tc_operand_sources(tc, env, frame, lty, rty, "ord")
     } else if !ty_compat(lty, rty) {
       tc_err_ty(tc, env, frame.rhs, "comparison `" + op + "` operand type mismatch", lty, rty, tc_no_else_hint(tc, env, frame.lhs, "compare values of the same type"), at=sp)
+      tc_sources(tc, env, frame.lhs, rty, had=lty)
     }
     TBool
   } else {
     let shift = op == "<<" || op == ">>"
-    let kind = if op == "+" { "add" } else if op == "-" || op == "*" || op == "/" || op == "%" { "num" } else { "int" }
+    let kind = op_kind(op)
     op_tparams_record(tc, env, kind, lty)
     if !shift { op_tparams_record(tc, env, kind, rty) }
     if !op_ty_satisfies(tc, kind, lty) {
       tc_operand_err(tc, sp, "operator `" + op + "`", kind, lty, tc_no_else_hint(tc, env, frame.lhs, ""))
+      tc_operand_sources(tc, env, frame, lty, if shift { TError } else { rty }, kind)
       return TError
     }
     if shift {
@@ -9418,6 +9442,7 @@ fn check_binary_combine(
       }
     } else if !ty_compat(lty, rty) {
       tc_err_ty(tc, env, frame.rhs, "binary operator `" + op + "` operand type mismatch", lty, rty, "use matching operand types for `" + op + "`", at=sp)
+      if op_ty_satisfies(tc, kind, rty) { tc_sources(tc, env, frame.lhs, rty, had=lty) }
       return TError
     }
     lty
@@ -9430,6 +9455,20 @@ fn tc_operand_err(tc : TypeChecker, sp : Span, op : String, kind : String, ty : 
   let want = if kind == "int" { "integer type" } else if kind == "num" { "numeric type" } else { "numeric type or String" }
   let found = ty_to_string(ty)
   tc_err(tc, sp, "E_TYPE_MISMATCH", op + " is not supported on `" + found + "`", want, found, if hint == "" { "use a supported operand type for " + op } else { hint })
+}
+
+///|
+/// The report just made says that an operator does not take one of the operands of `f`, a `lty` or a `rty`: that one
+/// has to be of the type of the other, or of what that holds and has with a `?`, if that is one that it takes (`op_takes`).
+fn tc_operand_sources(tc : TypeChecker, env : Env, f : CheckBinaryFrame, lty : Ty, rty : Ty, kind : String) -> Unit {
+  let ok = fn(t : Ty) -> Bool { !(t is TError) && op_takes(tc, kind, t) }
+  let like = fn(t : Ty) -> Array[Ty] {
+    // Two `Unit` are not worth comparing.
+    let held = match t { TOption(x) | TResult(x, _) if !ok(t) && !(x is TUnit) => x; _ => t }
+    if ok(held) { [held] } else { built_in_tys(ok) }
+  }
+  if !ok(lty) { tc_any_sources(tc, env, f.lhs, like(rty), had=lty) }
+  if !ok(rty) && !(rty is TError) { tc_any_sources(tc, env, f.rhs, like(lty), had=rty) }
 }
 
 ///|
@@ -11518,7 +11557,9 @@ fn check_stored(
   want : Option[Ty],
   held : Option[VarBinding],
 ) -> Ty {
+  let mark = tc.diagnostics.length()
   let rty = check_expr(tc, env, rhs, want)
+  tc_store_wanted(tc, env, mark, rhs, lhs)
   uniq_unhold(held)
   check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
   uniq_note_stored(env, obj)
@@ -13538,7 +13579,6 @@ fn check_expr_dyn_coerce(
   expected : Option[Ty],
   ty : Ty,
 ) -> Ty {
-  let _ = env
   match expected {
     Some(TDynTrait(tname)) =>
       match ty {
@@ -13571,6 +13611,8 @@ fn check_expr_dyn_coerce(
             if mi_edit {
               add_missing_impl_edit(tc, tname, ty)
             }
+            let held = match ty { TOption(t) | TResult(t, _) => t; _ => TError }
+            if tc.impls.contains(impl_key_of(tname, ty_base_name(held))) { tc_sources(tc, env, expr, held, had=ty) }
             TError
           }
         }
@@ -13721,7 +13763,7 @@ fn check_expr_inner(
       let sty = check_is_scrut(tc, env, scrut, pat)
       tc_check_dup_pattern_bindings(tc, pat)
       env_push(env)
-      ignore(try_bind_pattern(tc, env, pat, sty))
+      ignore(try_bind_pattern(tc, env, pat, scrut, sty))
       tc_note_src(tc, env, pat, scrut, sty, false, false)
       env_pop(env)
       TBool

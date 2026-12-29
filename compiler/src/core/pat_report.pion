@@ -4,12 +4,13 @@
 // for another type are one mistake.
 
 ///|
-/// Binds the names of `pat` to the parts of a `scrut_ty`; `false` if it does not fit, which
+/// Binds the names of `pat` to the parts of `scrut`, a `scrut_ty`; `false` if it does not fit, which
 /// is reported: then a name it left unbound is bound to an unknown value.
-fn try_bind_pattern(tc : TypeChecker, env : Env, pat : Pattern, scrut_ty : Ty) -> Bool {
+fn try_bind_pattern(tc : TypeChecker, env : Env, pat : Pattern, scrut : Expr, scrut_ty : Ty) -> Bool {
   let mark = tc.diagnostics.length()
   bind_pattern(tc, env, pat, scrut_ty)
   if tc.diagnostics.length() == mark { return true }
+  tc_pat_sources(tc, env, mark, pat, scrut, scrut_ty)
   pat_bind_lost(env, pat)
   false
 }
@@ -22,6 +23,80 @@ fn pat_bind_lost(env : Env, pat : Pattern) -> Unit {
     PTuple(sub, _) | PVariant(_, _, sub, _, _) => { for p in sub { pat_bind_lost(env, p) } }
     _ => ()
   }
+}
+
+///|
+/// The reports from the `mark`-th on say that `e`, a `ty`, is not of the type that the pattern `p` is for.
+fn tc_pat_sources(tc : TypeChecker, env : Env, mark : Int, p : Pattern, e : Expr, ty : Ty) -> Unit {
+  // It may be for what the `ty` holds: a `?` is missing then.
+  let held = match ty { TOption(t) | TResult(t, _) => t; _ => TError }
+  let want = if p is PVariant(_, v, _, _, _) && agg_variant_tys(tc, held, v) is Some(_) { held } else { pat_want(tc, p) }
+  if want is TError || tc_last_sources(tc, expr_span(e)) is None { return }
+  for i in mark..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    // How many parts a variant has (`tc_err_pat_arity`) does not depend on what it is matched with.
+    if (d.code == "E_TYPE_MISMATCH" || d.code == "E_UNKNOWN_VARIANT") && !d.mend.starts_with("pats ") {
+      let w = sources_of(tc, env, d.sources)
+      src_try(w, value_expr(e), want, had=ty)
+      src_expr(w, e, want)
+    }
+  }
+}
+
+///|
+/// The type that `p` is for, as far as it shows.
+fn pat_want(tc : TypeChecker, p : Pattern) -> Ty {
+  match p {
+    PBool(_, _) => TBool
+    PString(_, _) => TString
+    PChar(_, _) => TChar
+    PInt(n, _) => if n.ends_with("UL") { TUInt64 } else if n.ends_with("U") { TUInt } else if n.ends_with("L") { TInt64 } else { TInt }
+    PTuple(ps, _) => { let ts : Array[Ty] = []; for q in ps { ts.push(pat_want(tc, q)) }; TTuple(ts) }
+    PVariant(en, v, ps, _, _) => {
+      let part = if ps.length() == 1 { pat_want(tc, ps[0]) } else { TError }
+      match v {
+        "Some" | "None" => TOption(part)
+        "Ok" => TResult(part, TError)
+        "Err" => TResult(TError, part)
+        _ => pat_enum(tc, en, v)
+      }
+    }
+    _ => TError
+  }
+}
+
+///|
+/// Whether `p` is a pattern for a `t`, as far as that shows.
+fn pat_takes(tc : TypeChecker, p : Pattern, t : Ty) -> Bool {
+  let all = fn(ps : Array[Pattern], ts : Array[Ty]) -> Bool {
+    let mut takes = ps.length() == ts.length()
+    for i, q in ps { takes = takes && pat_takes(tc, q, ts[i]) }
+    takes
+  }
+  match p {
+    PWild(_) | PIdent(_, _) => true
+    PInt(_, sp) => t is TError || src_number(EInt("1", sp), t)
+    PTuple(ps, _) => t is TError || t is TTuple(ts) && all(ps, ts)
+    PVariant(_, v, ps, _, _) => t is TError || agg_variant_tys(tc, t, v) is Some(ts) && all(ps, ts)
+    _ => ty_compat(pat_want(tc, p), t)
+  }
+}
+
+///|
+/// The one enum of this package that has a variant `v`, and is called `en` if the pattern says so.
+fn pat_enum(tc : TypeChecker, en : String, v : String) -> Ty {
+  let mut ty = TError
+  for k in tc.enums.keys() {
+    if tc.enums.get(k) is Some(ei) && !has_qual_sep(k) && (en == "" || en == k) {
+      for x in ei.variants {
+        if x.name == v {
+          if !(ty is TError) { return TError }
+          ty = TEnum(k, Array::make(ei.decl.type_params.length(), TError))
+        }
+      }
+    }
+  }
+  ty
 }
 
 ///|
