@@ -261,60 +261,81 @@ fn drv_push_libm(argv : Array[String], qbe_target : String, flags : Array[String
 }
 
 ///|
-/// Names the runtime archive again after the package's own link inputs on a
-/// GNU-style (non-Apple, non-MSVC) link line. `libpionrt.a` is scanned before
-/// `objects`, `libs` and `flags`, and a single-pass archive linker (GNU
-/// `ld.bfd`) takes only the members referenced so far: a C object or library
-/// that calls a runtime function no Pion code reached (the `pion_math_*`
-/// wrappers, their own member `pion_math.o`) needs this second scan. Only an
-/// archive is repeated (an object runtime would be defined twice); a
-/// `--whole-archive` left open by `flags` is closed around it on ELF, so it
-/// cannot pull in every member, and reopened after it, as `--push-state` /
-/// `--pop-state` would (Zig's linker driver rejects those). Without such
-/// inputs the line is unchanged. `is_archive` comes from the file's magic (`drv_file_is_archive`),
-/// never its name: a `PION_RT_LIB` archive may have any suffix.
+/// Names the runtime archives again after the package's own link inputs on a
+/// GNU-style (non-Apple, non-MSVC) link line, in `simd_rt` then `rt_lib`
+/// order. Both are scanned before `objects`, `libs` and `flags`, and a
+/// single-pass archive linker (GNU `ld.bfd`) takes only the members referenced
+/// so far: a C object or library that calls a runtime or SIMD helper no Pion
+/// code reached (the `pion_simd_*` kernels or `pion_math_*` wrappers) needs
+/// this second scan, while keeping `rt_lib` ahead of `opts.objects` on the
+/// first pass so user objects/archives can satisfy `--wrap=` hooks or override
+/// libc symbols referenced by the runtime. Only archives are repeated (a bare
+/// object would be defined twice); a `--whole-archive` left open by `flags` is
+/// closed around them on ELF, so it cannot pull in every member, and reopened
+/// after them, as `--push-state` / `--pop-state` would (Zig's linker driver
+/// rejects those). Without such inputs the line is unchanged. Each archive flag
+/// comes from the file's magic (`drv_file_is_archive`), never its name: a
+/// `PION_RT_LIB` or `PION_RT_SIMD_LIB` archive may have any suffix.
 fn drv_push_rt_rescan(
   argv : Array[String],
   qbe_target : String,
   rt_lib : String,
   is_archive : Bool,
   opts : DrvLinkOpts,
+  simd_rt~ : String = "",
+  simd_is_archive~ : Bool = false,
 ) -> Unit {
-  if !is_archive {
+  let do_rt = rt_lib.length() > 0 && is_archive
+  let do_simd = simd_rt.length() > 0 && simd_is_archive && (!do_rt || simd_rt != rt_lib)
+  if !do_simd && !do_rt {
     return
   }
   if opts.objects.length() == 0 && opts.libs.length() == 0 && opts.flags.length() == 0 {
     return
   }
-  if drv_target_is_windows(qbe_target) {
-    argv.push(rt_lib)
-  } else if drv_flags_wl_last_on(opts.flags, "whole-archive", "no-whole-archive") {
+  if !drv_target_is_windows(qbe_target) &&
+    drv_flags_wl_last_on(opts.flags, "whole-archive", "no-whole-archive") {
     argv.push("-Wl,--no-whole-archive")
-    argv.push(rt_lib)
+    if do_simd { argv.push(simd_rt) }
+    if do_rt { argv.push(rt_lib) }
     argv.push("-Wl,--whole-archive")
   } else {
-    argv.push(rt_lib)
+    if do_simd { argv.push(simd_rt) }
+    if do_rt { argv.push(rt_lib) }
   }
 }
 
 ///|
-/// Whether the user's link `flags` leave the linker option `on` in force: its
-/// last occurrence among their linker tokens (`-Wl,a,b` and `-Xlinker a`,
-/// spelled `--on` or `-on`) comes after the last `off`. Neither means off,
+/// Whether the user's link `flags` leave the linker option `on` in force: tracks
+/// `on`/`off` and `--push-state`/`--pop-state` (spelled `--...` or `-...`)
+/// across their linker tokens (`-Wl,a,b` and `-Xlinker a`). Neither means off,
 /// the linker's default for `as-needed` and `whole-archive`.
 fn drv_flags_wl_last_on(flags : Array[String], on : String, off : String) -> Bool {
   let mut state = false
+  let stack : Array[Bool] = []
+  let on_l = "--" + on
+  let on_s = "-" + on
+  let off_l = "--" + off
+  let off_s = "-" + off
+  let step = fn(tok : String) -> Unit {
+    if tok == on_l || tok == on_s {
+      state = true
+    } else if tok == off_l || tok == off_s {
+      state = false
+    } else if tok == "--push-state" || tok == "-push-state" {
+      stack.push(state)
+    } else if tok == "--pop-state" || tok == "-pop-state" {
+      if stack.length() > 0 {
+        state = stack.pop().unwrap_or(false)
+      }
+    }
+  }
   let mut i = 0
   while i < flags.length() {
     let fl = flags[i]
     if fl == "-Xlinker" && i + 1 < flags.length() {
       i = i + 1
-      let tok = flags[i]
-      if tok == "--" + on || tok == "-" + on {
-        state = true
-      } else if tok == "--" + off || tok == "-" + off {
-        state = false
-      }
+      step(flags[i])
     } else if drv_starts_with(fl, "-Wl,") {
       let body = slice_str(fl, 4, fl.length())
       let n = body.length()
@@ -322,12 +343,7 @@ fn drv_flags_wl_last_on(flags : Array[String], on : String, off : String) -> Boo
       let mut j = 0
       while j <= n {
         if j == n || str_code_at(body, j) == 44 {
-          let tok = slice_str(body, start, j)
-          if tok == "--" + on || tok == "-" + on {
-            state = true
-          } else if tok == "--" + off || tok == "-" + off {
-            state = false
-          }
+          step(slice_str(body, start, j))
           start = j + 1
         }
         j = j + 1
@@ -498,6 +514,8 @@ fn drv_push_gnu_link_tail(
   opts : DrvLinkOpts,
   win_stack_reserve : Bool,
   win_static_rt~ : Bool = false,
+  simd_rt~ : String = "",
+  simd_is_archive~ : Bool = false,
 ) -> Unit {
   let is_apple = drv_target_is_apple(qbe_target)
   let sdk = if is_apple { drv_link_sdk(world, argv, opts.flags) } else { "" }
@@ -509,7 +527,15 @@ fn drv_push_gnu_link_tail(
     fli = fli + 1
   }
   if !is_apple {
-    drv_push_rt_rescan(argv, qbe_target, rt_lib, rt_is_archive, opts)
+    drv_push_rt_rescan(
+      argv,
+      qbe_target,
+      rt_lib,
+      rt_is_archive,
+      opts,
+      simd_rt=simd_rt,
+      simd_is_archive=simd_is_archive,
+    )
     drv_push_libm(argv, qbe_target, opts.flags)
     if drv_target_is_windows(qbe_target) {
       argv.push("-lws2_32")
@@ -1036,7 +1062,19 @@ fn drv_build_cc_link_argv(
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
     drv_push_msvc_link_tail(ld_argv, cc_exe, t_flags, final_bin)
   } else {
-    drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, true, win_static_rt=win_static_rt)
+    let simd_is_ar = simd_rt.length() > 0 && drv_file_is_archive(world, simd_rt)
+    drv_push_gnu_link_tail(
+      world,
+      ld_argv,
+      qbe_target,
+      rt_lib,
+      drv_file_is_archive(world, rt_lib),
+      opts,
+      true,
+      win_static_rt=win_static_rt,
+      simd_rt=simd_rt,
+      simd_is_archive=simd_is_ar,
+    )
     ld_argv.push("-o")
     ld_argv.push(final_bin)
   }
@@ -1169,7 +1207,19 @@ fn drv_build_shared_link_argv(
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
     drv_push_msvc_link_tail(ld_argv, cc_exe, t_flags, out_path)
   } else {
-    drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, false, win_static_rt=win_static_rt)
+    let simd_is_ar = simd_rt.length() > 0 && drv_file_is_archive(world, simd_rt)
+    drv_push_gnu_link_tail(
+      world,
+      ld_argv,
+      qbe_target,
+      rt_lib,
+      drv_file_is_archive(world, rt_lib),
+      opts,
+      false,
+      win_static_rt=win_static_rt,
+      simd_rt=simd_rt,
+      simd_is_archive=simd_is_ar,
+    )
     ld_argv.push("-o")
     ld_argv.push(out_path)
   }

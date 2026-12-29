@@ -2787,6 +2787,113 @@ fn drv_archive_msvc_lib(
 /// Builds `libpionrt_simd.a` on demand into `$PION_CACHE_DIR/rt/` for cross
 /// targets, libc variants (`-gnu.X.Y`, `-musl`), OpenHarmony, and Windows MSVC
 /// when no matching prebuilt archive is resolved. Never fails hard: returns
+///|
+/// Fingerprint for the MSVC archiver (`llvm-lib.exe` / `lib.exe`).
+/// Reuses the `ccver` disk cache keyed on `(real_p, size, ctime)` so warm
+/// runs avoid SHA-256 hashing the full ~100 MB binary while keeping the
+/// content digest in the SIMD runtime cache key and invalidating on any
+/// binary change. Non-native wrappers fall back directly to `drv_tool_bin_id`.
+fn drv_msvc_lib_disk_key(
+  world : World,
+  cache_dir : String,
+  path : String,
+  real : String,
+) -> (String, String, String) {
+  let disk_tag = "msvclib-v2"
+  let base_path = drv_cstub_cc_version_disk_key_tagged(world, cache_dir, path, disk_tag)
+  if base_path.length() == 0 {
+    return ("", "", "")
+  }
+  match drv_cli_stat_fp(world, real) {
+    Some(sfp) =>
+      if drv_starts_with(sfp, "s:") {
+        (
+          cache_dir + "/ccver/" + sha256_hex(disk_tag + "|" + base_path + "|" + sfp) + ".txt",
+          base_path,
+          sfp,
+        )
+      } else {
+        // Racy timestamp: bypass disk cache and hash directly.
+        ("", "", "")
+      }
+    None =>
+      if (unsafe { c_cli_is_windows() }) != 0 {
+        (base_path, base_path, "")
+      } else {
+        ("", "", "")
+      }
+  }
+}
+
+///|
+fn drv_msvc_lib_tool_id(
+  world : World,
+  cache_dir : String,
+  tool : String,
+  ver_cache : Map[String, String],
+  ro~ : Bool = false,
+) -> String {
+  let path = drv_find_tool_path(world, tool)
+  if !drv_is_exec_file(path) {
+    return "msvc-lib|" + tool + "|missing:" + tool
+  }
+  let real = drv_cstub_canon_path(world, path)
+  if (unsafe { c_cli_is_native_exe(drv_cpath(real)) }) == 0 {
+    return "msvc-lib|" + tool + "|" + drv_tool_bin_id(world, path)
+  }
+  let mem_key = "__msvclib__:" + real
+  match ver_cache.get(mem_key) {
+    Some(cached) =>
+      if drv_starts_with(cached, "bin:") &&
+        cached.length() == 68 &&
+        drv_is_lower_hex_slice(cached, 4, 68) {
+        return "msvc-lib|" + tool + "|" + cached
+      }
+    None => ()
+  }
+  let disk_tag = "msvclib-v2"
+  let (disk_path, base_path, expected_sfp) = drv_msvc_lib_disk_key(world, cache_dir, path, real)
+  let disk_fp = match drv_ccver_disk_read(world, disk_path) {
+    Some(txt) =>
+      if txt.length() == 72 &&
+        drv_starts_with(txt, "v1\nbin:") &&
+        drv_ends_with(txt, "\n") &&
+        drv_is_lower_hex_slice(txt, 7, 71) {
+        slice_str(txt, 3, 71)
+      } else {
+        ""
+      }
+    None => ""
+  }
+  let fp = if disk_fp.length() > 0 {
+    disk_fp
+  } else {
+    let computed = drv_tool_bin_id(world, path)
+    if !ro &&
+      disk_path.length() > 0 &&
+      drv_starts_with(computed, "bin:") &&
+      computed.length() == 68 &&
+      drv_is_lower_hex_slice(computed, 4, 68) {
+      let body = "v1\n" + computed + "\n"
+      if expected_sfp.length() > 0 {
+        if drv_cstub_cc_version_disk_key_tagged(world, cache_dir, path, disk_tag) == base_path &&
+          drv_cli_stat_fp(world, real) == Some(expected_sfp) {
+          let _ = fs_mkdir_p(world, cache_dir + "/ccver")
+          let _ = drv_write_cas_text_atomic(world, disk_path, body)
+        }
+      } else {
+        drv_ccver_disk_write(world, cache_dir, path, disk_tag, disk_path, body)
+      }
+    }
+    computed
+  }
+  if drv_starts_with(fp, "bin:") && fp.length() == 68 && drv_is_lower_hex_slice(fp, 4, 68) {
+    ver_cache.set(mem_key, fp)
+  }
+  "msvc-lib|" + tool + "|" + fp
+}
+
+///|
 /// `Ok(None)` when sources or a usable target toolchain are absent so callers
 /// fall back cleanly to scalar QBE SSA.
 fn drv_ensure_cross_simd_rt_lib(
@@ -2799,7 +2906,11 @@ fn drv_ensure_cross_simd_rt_lib(
 ) -> Result[Option[String], String] {
   let cache_dir = drv_resolve_cache_dir(world)
   let rt_cache_dir = cache_dir + "/rt"
-  if !allow_build && !drv_dir_has_simd_rt_cache(world, rt_cache_dir, qbe_target) {
+  // Publishing a shared `rt/` archive requires an active pin session; without
+  // one we may only reuse an existing cached archive and must never compile
+  // nine C files just to discard `ar_tmp`.
+  let can_build = allow_build && pin.lock_handle >= 0L
+  if !can_build && !drv_dir_has_simd_rt_cache(world, rt_cache_dir, qbe_target) {
     return Ok(None)
   }
   let (rt_dir, ready) = drv_simd_rt_source_info(world)
@@ -2856,9 +2967,9 @@ fn drv_ensure_cross_simd_rt_lib(
   let tflags = if is_msvc_cl { [] } else { drv_target_cc_flags(world, qbe_target, sysroot) }
   let extra = drv_rt_extra_cflags(world)
   let ar_id = if use_msvc_lib {
-    "msvc-lib|" + msvc_lib_bin + "|" + drv_tool_bin_id(world, msvc_lib_bin)
+    drv_msvc_lib_tool_id(world, cache_dir, msvc_lib_bin, ver_cache, ro=!can_build)
   } else {
-    drv_ar_tool_id(world, cache_dir, ar, ver_cache, ro=!allow_build)
+    drv_ar_tool_id(world, cache_dir, ar, ver_cache, ro=!can_build)
   }
   let is_zig = drv_is_zig_cc(world, cc_bin)
   let zig_objname = drv_target_is_windows(qbe_target) && is_zig
@@ -2888,7 +2999,7 @@ fn drv_ensure_cross_simd_rt_lib(
     "|" +
     drv_join_char(cc_head, " ") +
     "|" +
-    drv_c_toolchain_id(world, cache_dir, qbe_target, sysroot, cc_bin, false, ver_cache, ro=!allow_build) +
+    drv_c_toolchain_id(world, cache_dir, qbe_target, sysroot, cc_bin, false, ver_cache, ro=!can_build) +
     "|" +
     drv_join_char(tflags, "\n") +
     "|" +
@@ -2914,7 +3025,7 @@ fn drv_ensure_cross_simd_rt_lib(
     drv_simd_rt_lib_complete(world, ar_path) {
     return Ok(Some(ar_path))
   }
-  if !allow_build {
+  if !can_build {
     return Ok(None)
   }
   let prev_failed = DRV_SIMD_CROSS_FAIL_MEMO.with_lock(fn(m : Map[String, Bool]) -> Bool {
@@ -3146,6 +3257,27 @@ fn drv_resolve_simd_rt_lib(
       Ok(Some(p)) => return p
       _ => ()
     }
+  }
+  ""
+}
+
+///|
+/// Returns a prebuilt `libpionrt_simd.a` if present, otherwise builds/resolves
+/// one with `pin` only when `mentions_simd` is true.
+fn drv_resolve_simd_rt_lib_if_needed(
+  world : World,
+  qbe_target : String,
+  rt_lib : String,
+  pin : DrvCasPinSession,
+  mentions_simd : Bool,
+  sysroot~ : String = "",
+) -> String {
+  let prebuilt = drv_find_prebuilt_simd_rt_lib(world, qbe_target, rt_lib)
+  if prebuilt.length() > 0 {
+    return prebuilt
+  }
+  if mentions_simd {
+    return drv_resolve_simd_rt_lib(world, qbe_target, rt_lib, sysroot=sysroot, pin=Some(pin))
   }
   ""
 }
@@ -3580,19 +3712,161 @@ fn drv_obj_has_simd_sym(b : Bytes, undef_only~ : Bool = false) -> Bool {
 }
 
 ///|
-/// Official lexer-based scan for external SIMD builtin references.
-/// Fast-filters on `"simd_"` before calling `lex`, so comments, strings, raw
+/// Official lexer-based scan for external SIMD builtin references and
+/// `extern "C"` symbol bindings (including `= "pion_simd_..."` aliases).
+/// Fast-filters on `"simd_"` (or `extern` with backslash escapes so escaped
+/// `extern "C"` symbol aliases such as `"pion_si\x6dd_find_byte_str"` are
+/// still decoded by `lex`) before calling `lex`, so comments, strings, raw
 /// strings, and char literals are ignored while string interpolations
-/// (`"x\{simd_find_byte_str(...)}"`), parenthesized calls, and pipes match.
+/// (`"x\{simd_find_byte_str(...)}"`), parenthesized calls, pipes, and
+/// `extern "C"` bindings match.
 fn drv_str_mentions_simd(s : String, path~ : String = "<src>") -> Bool {
-  if !s.contains("simd_") {
+  if !s.contains("simd_") && !(s.contains("extern") && s.contains("\\")) {
     return false
   }
   let toks = lex(path, s).tokens
+  let n = toks.length()
   let mut i = 0
   let mut prev_is_fn_or_dot = false
-  while i < toks.length() {
+  while i < n {
     match toks[i].kind {
+      KwExtern => {
+        if i + 3 < n {
+          match (toks[i + 1].kind, toks[i + 2].kind, toks[i + 3].kind) {
+            (StringLit("C"), KwFn, Ident(ext_name)) => {
+              let mut j = i + 4
+              let mut params_ok = false
+              if j < n {
+                match toks[j].kind {
+                  LParen => {
+                    let mut pdepth = 1
+                    j = j + 1
+                    while j < n && pdepth > 0 {
+                      match toks[j].kind {
+                        LParen => pdepth = pdepth + 1
+                        RParen => pdepth = pdepth - 1
+                        _ => ()
+                      }
+                      j = j + 1
+                    }
+                    params_ok = pdepth == 0
+                  }
+                  _ => ()
+                }
+              }
+              if params_ok {
+                if j >= n {
+                  if qbe_is_ext_simd_sym(ext_name) {
+                    return true
+                  }
+                  i = j
+                  prev_is_fn_or_dot = false
+                  continue
+                }
+                match toks[j].kind {
+                  Eq => {
+                    if j + 1 < n {
+                      match toks[j + 1].kind {
+                        StringLit(sym) => {
+                          if qbe_is_ext_simd_sym(sym) {
+                            return true
+                          }
+                          i = j + 2
+                          prev_is_fn_or_dot = false
+                          continue
+                        }
+                        _ => ()
+                      }
+                    }
+                    i = j + 1
+                    prev_is_fn_or_dot = false
+                    continue
+                  }
+                  Arrow => {
+                    j = j + 1
+                    let mut depth = 0
+                    let mut expect_cont = true
+                    let mut saw_eq = false
+                    while j < n {
+                      let tk = toks[j].kind
+                      if depth > 0 {
+                        match tk {
+                          LParen | LBracket => depth = depth + 1
+                          RParen | RBracket => {
+                            depth = depth - 1
+                            if depth == 0 {
+                              expect_cont = false
+                            }
+                          }
+                          _ => ()
+                        }
+                        j = j + 1
+                        continue
+                      }
+                      match tk {
+                        LParen | LBracket => {
+                          depth = 1
+                          expect_cont = true
+                          j = j + 1
+                        }
+                        Arrow | Colon | Comma | Pipe | Plus | Amp | KwFn | ColonColon | Dot => {
+                          expect_cont = true
+                          j = j + 1
+                        }
+                        Question | Bang => {
+                          expect_cont = false
+                          j = j + 1
+                        }
+                        Ident(tname) => {
+                          if !expect_cont {
+                            break
+                          }
+                          expect_cont = tname == "dyn" || tname == "mut"
+                          j = j + 1
+                        }
+                        Eq => {
+                          saw_eq = true
+                          if j + 1 < n {
+                            match toks[j + 1].kind {
+                              StringLit(sym) => {
+                                if qbe_is_ext_simd_sym(sym) {
+                                  return true
+                                }
+                                j = j + 2
+                              }
+                              _ => j = j + 1
+                            }
+                          } else {
+                            j = j + 1
+                          }
+                          break
+                        }
+                        _ => break
+                      }
+                    }
+                    if !saw_eq && qbe_is_ext_simd_sym(ext_name) {
+                      return true
+                    }
+                    i = j
+                    prev_is_fn_or_dot = false
+                    continue
+                  }
+                  _ => {
+                    if qbe_is_ext_simd_sym(ext_name) {
+                      return true
+                    }
+                    i = j
+                    prev_is_fn_or_dot = false
+                    continue
+                  }
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+        prev_is_fn_or_dot = false
+      }
       Ident(name) => {
         if !prev_is_fn_or_dot && is_ext_simd_builtin(name) {
           return true
@@ -3601,6 +3875,85 @@ fn drv_str_mentions_simd(s : String, path~ : String = "<src>") -> Bool {
       }
       KwFn | Dot => prev_is_fn_or_dot = true
       _ => prev_is_fn_or_dot = false
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// True iff QBE SSA references an external SIMD runtime symbol (`$pion_simd_*`)
+/// outside string literals and `#` line comments.
+fn drv_ssa_refs_ext_simd(ssa : String) -> Bool {
+  if !ssa.contains("$pion_simd_") {
+    return false
+  }
+  let n = ssa.length()
+  let pat = "$pion_simd_"
+  let plen = pat.length()
+  let mut i = 0
+  let mut in_str = false
+  let mut esc = false
+  let mut in_comment = false
+  while i < n {
+    let c = str_code_at(ssa, i)
+    if in_comment {
+      if c == 10 {
+        in_comment = false
+      }
+      i = i + 1
+      continue
+    }
+    if in_str {
+      if esc {
+        esc = false
+      } else if c == 92 {
+        esc = true
+      } else if c == 34 {
+        in_str = false
+      }
+      i = i + 1
+      continue
+    }
+    if c == 35 {
+      in_comment = true
+      i = i + 1
+      continue
+    }
+    if c == 34 {
+      in_str = true
+      i = i + 1
+      continue
+    }
+    if c == 36 && i + plen < n {
+      let mut m = true
+      let mut k = 1
+      while k < plen {
+        if str_code_at(ssa, i + k) != str_code_at(pat, k) {
+          m = false
+          break
+        }
+        k = k + 1
+      }
+      if m {
+        let mut e = i + plen
+        while e < n {
+          let ec = str_code_at(ssa, e)
+          let ok = (ec >= 48 && ec <= 57) ||
+            (ec >= 65 && ec <= 90) ||
+            (ec >= 97 && ec <= 122) ||
+            ec == 95
+          if !ok {
+            break
+          }
+          e = e + 1
+        }
+        if qbe_is_ext_simd_sym(slice_str(ssa, i + 1, e)) {
+          return true
+        }
+        i = e
+        continue
+      }
     }
     i = i + 1
   }
