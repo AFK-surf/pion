@@ -15,8 +15,8 @@
 #          `drv_tcset_key`), else it type-checks the package first.
 # Incremental and cold builds must have the same linked image (see lib.sh).
 # PION_SIG_VERIFY_DEMAND=1 recomputes the summary on a hit and fails
-# on any difference. PION_TEST_STAT_RACY_MS=0 turns the "changed within the
-# timestamp granularity" check off so fresh files are cached at once (no sleep).
+# on any difference. PION_TEST_STAT_RACY_MS=0 caches fresh files at once: the
+# compiler itself waits until an edit that follows gets a later time (no sleep).
 set -eu
 . "$(dirname -- "$0")/../lib.sh"
 

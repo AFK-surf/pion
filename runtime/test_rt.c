@@ -7760,8 +7760,8 @@ static void test_fs_lstat_kind(void) {
     char *id_dir2 = pion_cli_lpath_identity(base);
     assert(id_dir2 && strcmp(id_dir1, id_dir2) == 0);
     /* pion_cli_stat_fp: regular files only; a just-written file is racy
-     * ("r:") inside the window and stable ("s:") with the check off; a
-     * same-size replacement changes the fingerprint (inode). */
+     * ("r:") inside the window and stable ("s:") without one; a same-size
+     * replacement changes the fingerprint (inode). */
     assert(pion_cli_stat_fp(NULL, 0) == NULL);
     assert(pion_cli_stat_fp("", 0) == NULL);
     assert(pion_cli_stat_fp(missing, 0) == NULL);
@@ -7779,6 +7779,16 @@ static void test_fs_lstat_kind(void) {
     assert(rename(sib_new, sib) == 0);
     char *fp_s2 = pion_cli_stat_fp(sib, 0);
     assert(fp_s2 && fp_s2[0] == 's' && strcmp(fp_s, fp_s2) != 0);
+    /* So does a write in place at the same size, right after. */
+    for (int i = 0; i < 20; i++) {
+        char *was = pion_cli_stat_fp(sib, 0);
+        int fd = open(sib, O_WRONLY | O_TRUNC);
+        assert(fd >= 0 && write(fd, i % 2 ? "echo 1\n" : "echo 2\n", 7) == 7 && close(fd) == 0);
+        char *is = pion_cli_stat_fp(sib, 0);
+        assert(was && is && was[0] == 's' && is[0] == 's' && strcmp(was, is) != 0);
+        free(was);
+        free(is);
+    }
     free(fp_r);
     free(fp_s);
     free(fp_s2);

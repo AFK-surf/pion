@@ -3600,7 +3600,8 @@ char *pion_cli_lpath_identity(const char *path) {
  * file is "r" (racy): changed less than `racy_ms` ago (at least 5 s when both
  * timestamps have a zero nanosecond part, i.e. a coarse file system or clock),
  * and the caller must hash it and not cache the result. A clock running
- * behind the file's timestamps also reads as racy. */
+ * behind the file's timestamps also reads as racy. With `racy_ms` 0 (tests) no
+ * file is racy for its age: pion_cli_leave_tick waits out the granularity. */
 static void pion_cli_stat_times(const struct stat *st, int64_t *m_ns_out, int64_t *c_ns_out, int64_t *mn_out, int64_t *cn_out) {
 #ifdef __APPLE__
     int64_t ms = (int64_t)st->st_mtimespec.tv_sec, mn = (int64_t)st->st_mtimespec.tv_nsec;
@@ -3625,11 +3626,27 @@ static int pion_cli_stat_same(const struct stat *a, const struct stat *b) {
            am == bm && ac == bc;
 }
 
+/* Linux stamps files with a clock that moves in ticks (1 to 10 ms, longer on a
+ * busy virtual machine). If a file changed at `chg_ns` and that is still the
+ * tick, return in the next one: no later write gets the same time. */
+static void pion_cli_leave_tick(int64_t chg_ns) {
+#ifdef CLOCK_REALTIME_COARSE
+    struct timespec tick, nap = {0, 200000};
+    while (clock_gettime(CLOCK_REALTIME_COARSE, &tick) == 0 &&
+           (int64_t)tick.tv_sec * 1000000000LL + (int64_t)tick.tv_nsec == chg_ns) {
+        (void)nanosleep(&nap, NULL);
+    }
+#else
+    (void)chg_ns;
+#endif
+}
+
 static int pion_cli_format_stat_fp_struct(const struct stat *st, int64_t racy_ms, char *buf, size_t cap) {
     if (!S_ISREG(st->st_mode)) return 0;
     int64_t m_ns, c_ns, mn, cn;
     pion_cli_stat_times(st, &m_ns, &c_ns, &mn, &cn);
     int64_t chg = m_ns > c_ns ? m_ns : c_ns;
+    if (racy_ms == 0) pion_cli_leave_tick(chg);
     struct timespec now;
     int racy = 1;
     if (clock_gettime(CLOCK_REALTIME, &now) == 0) {
