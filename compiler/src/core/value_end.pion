@@ -19,6 +19,19 @@ fn value_expr(e : Expr) -> Expr {
 }
 
 ///|
+/// What the call `c(xs)` fills the container with that it gives, a `found`, and what that would be in a `want`.
+fn call_holds(c : Expr, xs : Array[Expr], want : Ty, found : Ty) -> Option[(Expr, Ty, Ty)] {
+  let by = match c { EIdent("Map", _) => "Map"; EPath(q, m, _) if q == ty_base_name(found) => m; _ => return None }
+  match (want, found) {
+    (TMap(k, v), TMap(fk, fv)) if by == "Map" && xs.length() == 1 => Some((xs[0], TArray(TTuple([k, v])), TArray(TTuple([fk, fv]))))
+    (TArray(w), TArray(f)) | (TFixedArray(w), TFixedArray(f)) | (TImmArray(w), TImmArray(f)) if by == "make" && xs.length() == 2 => Some((xs[1], w, f))
+    (TFixedArray(w), TFixedArray(f)) | (TImmArray(w), TImmArray(f)) if by == "from_array" && xs.length() == 1 => Some((xs[0], TArray(w), TArray(f)))
+    (TMutex(w), TMutex(f)) | (TStrong(w), TStrong(f)) if by == "new" && xs.length() == 1 => Some((xs[0], w, f))
+    _ => None
+  }
+}
+
+///|
 /// The places at which a branch or an arm that gives the value of `e` is reported.
 fn value_ends(e : Expr) -> Map[String, Bool] {
   let at : Map[String, Bool] = Map([])
@@ -92,6 +105,19 @@ fn tc_ends_ty(tc : TypeChecker, env : Env, mark : Int, e : Expr) -> Option[Ty] {
 }
 
 ///|
+/// Takes back the reports from the `mark`-th on that are about an end of a value.
+fn tc_drop_open(tc : TypeChecker, mark : Int) -> Unit {
+  let rest : Array[Diagnostic] = []
+  for i in mark..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    let n = d.sources.length()
+    if n == 0 || !(d.sources[n - 1].kind is SrcOpen) { rest.push(d) }
+  }
+  tc_drop_diags(tc, mark)
+  tc.diagnostics.extend(rest)
+}
+
+///|
 /// Whether each end of `e` that gives a value is at one of the places `told`.
 fn ends_told(tc : TypeChecker, env : Env, e : Expr, told : Map[String, Bool]) -> Bool {
   let ends : Array[(Span, Expr)] = match value_expr(e) {
@@ -114,5 +140,58 @@ fn tc_end_body(tc : TypeChecker, body : Array[Stmt], mark : Int, clo : String) -
     let d = tc.diagnostics[i]
     let from = if ends.contains(diag_span_key(d)) { "given match " } else { "given ret " }
     if d.mend.starts_with(from) { tc.diagnostics[i] = Diagnostic::{ ..d, mend: d.mend.replace(from, "given ret" + clo + " ") } }
+  }
+}
+
+///|
+/// A block that ends in the statement `ss` has last, and not in a value, gets `value`. `at` is where the block is, or what it is of.
+fn fit_end(ss : Array[Stmt], at : Span, value : String) -> Option[ValueFit] {
+  let edit = if ss.is_empty() { text_edit_insert_maybe(block_edit_at(at), 0, "{ " + value + " ") } else { text_edit_insert_maybe(stmt_edit_at(ss[ss.length() - 1]), 0, "$\n" + value) }
+  Some(ValueFit::{ hint: "end it with `" + value + "`", edits: [edit] })
+}
+
+///|
+/// The value that is missing at the end of `e`, the body of `fd`, which is to be a `want`: `Ok(())`, or the only variable or parameter for that
+/// whose last use there puts something into it, as `out.push(x)` does.
+fn fit_unit(tc : TypeChecker, env : Env, fd : FnDecl, e : Expr, want : Ty) -> Option[ValueFit] {
+  if value_fit(tc, e, want, TUnit) is Some(f) { return Some(f) }
+  guard e is EBlock(body, _) else { return None }
+  let mut lost = ""
+  let names : Array[String] = []
+  for p in fd.params { names.push(p.name) }
+  for s in body { if s is SLet(n, _, _, _, _) && !names.contains(n) { names.push(n) } }
+  for n in names {
+    guard env_lookup(env, n) is Some(b) && !ty_has_unresolved(b.ty) && filled_last(tc, body, n, b.ty) else { continue }
+    let ty = if b.ty is TStringBuilder { TString } else { b.ty }
+    let variant = if ty_compat(want, ty) { "" } else { tc_wrapper(tc, want, ty, fd.span.file) }
+    if variant == "" && !ty_compat(want, ty) { continue }
+    let value = n + (if b.ty is TStringBuilder { ".to_string()" } else { "" })
+    if lost != "" { return None }
+    lost = if variant == "" { value } else { variant + "(" + value + ")" }
+  }
+  if lost == "" { None } else { fit_end(body, fd.span, lost) }
+}
+
+///|
+/// Whether the last use of the variable `n`, a `ty`, in `ss` puts something into it: `n.push(x)`, `n[i] = x`, `extend(n, xs)`.
+fn filled_last(tc : TypeChecker, ss : Array[Stmt], n : String, ty : Ty) -> Bool {
+  let mut i = ss.length() - 1
+  while i >= 0 && !flat_stmt_mentions_any(ss[i], [n]) { i = i - 1 }
+  if i < 0 { return false }
+  match ss[i] {
+    SAssign(to, _, _) | SCompoundAssign(_, to, _, _) => !(to is EIdent(_, _)) && uf_root(to) == n
+    SExpr(EMethodCall(x, _, _, _), _) if uf_root(x) == n => true
+    SExpr(ECall(_, args, _), _) | SExpr(EMethodCall(_, _, args, _), _) => args.length() > 0 && value_expr(args[0]) is EIdent(x, _) && x == n && !ty_is_pure_immut_send(tc, ty)
+    SWhile(_, body, _) | SFor(_, _, _, body, _) | SForRange(_, _, _, _, body, _) | SForIn(_, _, _, body, _) | SExpr(EBlock(body, _), _) => filled_last(tc, body, n, ty)
+    SExpr(EIf(_, yes, no, sp), _) => match no {
+      Some(x) if flat_expr_mentions_any(x, [n]) => filled_last(tc, [SExpr(x, sp)], n, ty)
+      _ => filled_last(tc, yes, n, ty)
+    }
+    SExpr(EMatch(_, arms, sp), _) => {
+      let mut last = false
+      for a in arms { if flat_expr_mentions_any(a.body, [n]) { last = filled_last(tc, [SExpr(a.body, sp)], n, ty) } }
+      last
+    }
+    _ => false
   }
 }

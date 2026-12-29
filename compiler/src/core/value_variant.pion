@@ -1,0 +1,128 @@
+///|
+// Which variant makes a value one of the type that is wanted: `Some(...)`, `Ok(...)`, or the first one of a `#try` enum.
+
+///|
+/// The variant whose value a `found` would be, "" if a `want` holds none: `Some` of an `Option`. Where it is not known what that
+/// holds, it is no other `Option` or `Result`.
+fn ty_wrapper(want : Ty, found : Ty) -> String {
+  let holds = fn(t : Ty) -> Bool { if t is TError { !(found is TOption(_) || found is TResult(_, _) || found is TUnit && want is TOption(_)) } else { ty_compat(t, found) } }
+  match want {
+    TOption(t) if holds(t) => "Some"
+    TResult(t, _) if holds(t) => "Ok"
+    TResult(_, e) if holds(e) => "Err"
+    _ => ""
+  }
+}
+
+///|
+/// The variant that a `found` lacks to be a `want`, and the one that holds what lacks it: `("Some", "Ok")` for an
+/// `Ok(x)` that has to be an `Ok(Some(x))`.
+fn ty_lacks(want : Ty, found : Ty) -> (String, String) {
+  let variant = ty_wrapper(want, found)
+  if variant != "" { return (variant, "") }
+  for held in ["Some", "Ok", "Err"] {
+    if src_part(want, held) is Some(w) && src_part(found, held) is Some(f) && !ty_compat(w, f) && ty_wrapper(w, f) != "" { return (ty_wrapper(w, f), held) }
+  }
+  ("", "")
+}
+
+///|
+/// `t` for a text: `_` stands for what is not known of it.
+fn ty_shown(t : Ty) -> String { ty_to_string(t).replace("<error>", "_") }
+
+///|
+/// `base`, or what makes the value of type `found` a `want`. The report may stand at an operator or a statement.
+fn tc_wrap_hint(want : Ty, found : Ty, base : String) -> String {
+  let (variant, held) = ty_lacks(want, found)
+  if variant == "" { base } else { wrap_hint(variant, held, found) }
+}
+
+///|
+/// What to do with a `found` that lacks `variant`, in the variant `held` if that is not "".
+fn wrap_hint(variant : String, held : String, found : Ty) -> String {
+  if held == "" && found is TUnit { return "end it with `" + variant + "(())`" }
+  "write `" + variant + "(...)` around the `" + ty_shown(src_part(found, held).unwrap_or(found)) + "`" + (if held == "" { "" } else { " that its `" + held + "` holds" })
+}
+
+///|
+/// What to do with a `found` that holds the `want` that is needed, or what one is made of without loss. "" if it does not, or nothing
+/// is known of what is needed.
+fn held_hint(tc : TypeChecker, found : Ty, want : Ty, made~ : Bool = false) -> String {
+  if want is TError { return "" }
+  for v in ["Some", "Ok"] {
+    if src_part(found, v) is Some(t) && src_part(want, v) is None && !(t is TError) && (ty_compat(want, t) || made && convert_method(tc, t, want, "") is (to, true) && to != "") {
+      return "take the `" + ty_shown(t) + "` out of the `" + ty_shown(found) + "`: `guard ... is " + v + "(x) else { ... }` before, or `.unwrap_or(...)` behind it"
+    }
+  }
+  ""
+}
+
+///|
+/// The variant of a `want`, a `#try` enum, whose value a `found` would be: the first one, as `Ok`, or else, and if it `fails`, the only other one. "" if
+/// there is none.
+fn try_variant(tc : TypeChecker, want : Ty, found : Ty, fails~ : Bool = false) -> String {
+  guard try_enum(tc, want) is Some(ed) else { return "" }
+  let mut name = ""
+  for i, v in ed.variants {
+    guard !(fails && i == 0) && agg_variant_tys(tc, want, v.name) is Some(ts) && ts.length() == 1 && ty_wrapper(TResult(ts[0], ts[0]), found) != "" else { continue }
+    if name != "" { return "" }
+    name = v.name
+    if i == 0 { break }
+  }
+  name
+}
+
+///|
+/// That variant as it is written in `file`, "" if it cannot be.
+fn try_wrapper(tc : TypeChecker, want : Ty, found : Ty, file : String, fails~ : Bool = false) -> String {
+  let name = try_variant(tc, want, found, fails=fails)
+  if name != "" && want is TEnum(n, _) && tc_render_qual_name_for_file(tc, n, file) is Some(path) { path + "::" + name } else { "" }
+}
+
+///|
+/// What asks in `file` whether a `found`, a `#try` enum, is its first variant: ` is Exit::Done(_)`.
+fn try_asks(tc : TypeChecker, found : Ty, file : String) -> Option[String] {
+  guard found is TEnum(n, _) && try_enum(tc, found) is Some(ed) && ed.variants.length() > 0 && tc_render_qual_name_for_file(tc, n, file) is Some(path) else { return None }
+  let first = ed.variants[0]
+  let held = if first.fields.is_empty() { "" } else if try_value_ty(tc, found) is Some(TBool) { "(true)" } else { "(_)" }
+  Some(" is " + path + "::" + first.name + held)
+}
+
+///|
+/// The variant whose value a `found` would be, also of a `#try` enum (`ty_wrapper`, `try_wrapper`).
+fn tc_wrapper(tc : TypeChecker, want : Ty, found : Ty, file : String, fails~ : Bool = false) -> String {
+  let own = ty_wrapper(want, found)
+  if own == "" { try_wrapper(tc, want, found, file, fails=fails) } else { own }
+}
+
+///|
+/// What makes `V(x)` at `sp`, with a `t` in the variant `V`, a `want`: `x` alone, another variant, or what `x` lacks.
+fn fit_wrapped(tc : TypeChecker, sp : Span, variant : String, x : Expr, want : Ty, t : Ty) -> Option[ValueFit] {
+  if src_part(want, variant) is Some(w) { return value_fit(tc, x, w, t) }
+  // The name is replaced, by `$` with the parentheses.
+  let name = fn(text : String, hint : String) -> Option[ValueFit] { Some(ValueFit::{ hint, edits: [text_edit_replace(sp.file, sp.line, sp.col, sp.line, sp.col + 1, text, "maybe")] }) }
+  if ty_compat(want, t) { return name(if value_bare(value_expr(x)) { "$" } else { "" }, "remove the `" + variant + "(...)` around the `" + ty_shown(t) + "`") }
+  // What an error says is no value.
+  let other = if variant == "Err" && want is TOption(_) && t is TString { "" } else { tc_wrapper(tc, want, t, sp.file, fails=variant == "Err") }
+  if other != "" { return name(other, "write `" + other + "(...)`, not `" + variant + "(...)`") }
+  if want is TOption(_) && variant == "Err" { name("None", "write `None`, not `Err(...)`") } else { None }
+}
+
+///|
+/// Whether the edits of `d` change the variant that is written there: the type that it does not fit may as well be wrong.
+fn fit_of_variant(d : Diagnostic) -> Bool { d.edits.length() > 0 && d.unplaced.length() == 1 && d.unplaced[0].end_col > d.unplaced[0].col }
+
+///|
+/// Whether what `d` writes for its value drops the error that one of `tries` would hand on.
+fn fit_drops_err(d : Diagnostic, tries : Array[TypeSource]) -> Bool {
+  d.unplaced.length() > 0 && tries.length() > 0 && !(tries[0].had is TOption(_))
+}
+
+///|
+/// Reports the `return` at `sp` in a function that is to return a `want`.
+fn tc_err_bare_return(tc : TypeChecker, sp : Span, want : Ty, fixit : String) -> Unit {
+  let variant = tc_wrapper(tc, want, TUnit, sp.file)
+  let value = if variant != "" { variant + "(())" } else if want is TOption(_) { "None" } else { "" }
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "return type mismatch", ty_to_string(want), "Unit", if value == "" { fixit } else { "write `return " + value + "`" })
+  if value != "" { tc_add_edit(tc, text_edit_insert_maybe(sp, 6, " " + value)) }
+}

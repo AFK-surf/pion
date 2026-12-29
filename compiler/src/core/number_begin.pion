@@ -1,0 +1,94 @@
+///|
+// A variable that begins with a whole number without a suffix, as `let mut sum = 0` does, says little of its type: where that does not fit what it is
+// reckoned with, the number is changed (`as_if.pion`) rather than what is declared, and the numbers that it is reckoned with go along.
+
+///|
+fn begins_number(v : LocalVar) -> Bool { v.def is LdLet(TyMissing(_), x, _) && src_number(x, TInt) }
+
+///|
+/// Whether what is at `at` is for such a variable: its type is not what is wanted there.
+fn for_number(tc : TypeChecker, at : Span) -> Bool { local_names(tc).get("to " + span_key(at)) is Some(v) && begins_number(v) }
+
+///|
+/// Whether `s` is such a variable, or begins as a list of such numbers.
+fn src_begins(s : TypeSource) -> Bool { s.init is Some(e) && numbers(e, s.had) }
+
+///|
+/// Whether `e`, a `had`, is such a number, or a list of nothing else: `[0, 1]`, `Array::make(n, 0)`.
+fn numbers(e : Expr, had : Ty) -> Bool {
+  guard uc_elem_ty(had) is Some(ty) else { return src_number(e, had) }
+  match e {
+    EArrayLit(es, _) if es.length() <= TERMS_AT_MOST => { for x in es { if !numbers(x, ty) { return false } }; es.length() > 0 }
+    ECall(EPath(q, "make", _), xs, _) if q == ty_base_name(had) && xs.length() == 2 => numbers(xs[1], ty)
+    _ => false
+  }
+}
+
+///|
+/// Whether `e` is reckoned from nothing but such numbers and variables: its type says little of what is wanted beside it.
+fn says_little(tc : TypeChecker, e : Expr) -> Bool {
+  let todo = [e]
+  while todo.pop() is Some(x) {
+    match value_expr(x) {
+      EInt(_, _) => ()
+      EIdent(_, sp) if local_names(tc).get(span_key(sp)) is Some(v) && begins_number(v) => ()
+      EUnary("-", a, _) => todo.push(a)
+      EBinary(op, a, b, _) if !op_gives_bool(op) => todo.extend([a, b])
+      _ => return false
+    }
+  }
+  true
+}
+
+///|
+/// Whether one of `sources` is such a variable, which does not fit as it is.
+fn srcs_begin(sources : Array[TypeSource]) -> Bool {
+  for s in sources { if src_begins(s) && s.fits is Some(false) { return true } }
+  false
+}
+
+///|
+/// Whether each report that is about the declaration `u` has a number to change, not all of them in what is written there: `u` is right then.
+fn users_begin(rs : Array[OneReport], u : SourceUsers) -> Bool {
+  let mut any = false
+  for i in u.of {
+    let begins = srcs_begin(rs[i].sources)
+    if !begins && !edits_literal(rs[i].d) { return false }
+    any = any || begins
+  }
+  any && !src_begins(u.src)
+}
+
+///|
+/// At how many places `t` mends something. Such a number is changed rather than what is declared.
+fn ty_mends(t : TyNamed) -> Int { t.at.length() + (if src_begins(t.src) { 1000000 } else { 0 }) }
+
+///|
+/// Such numbers are tried on their own first: what mends a place that they mend as well is `known` not to be needed.
+fn tys_begin(as_if : AsIf, edits : Array[TyNamed], known : Array[TyKnown]) -> Unit {
+  let first : Array[TyNamed] = []
+  for t in edits { if src_begins(t.src) { first.push(t) } }
+  if first.is_empty() || first.length() == edits.length() { return }
+  let told : Map[String, Bool] = Map([])
+  for d in tys_try(as_if, first, known) { told.set(diag_span_key(d), true) }
+  if known.length() > 0 { return }
+  for t in edits {
+    let mut all = true
+    for p in t.at { all = all && told.contains(p) }
+    if !all && !src_begins(t.src) { known.push(ty_off(t, t.want)) }
+  }
+}
+
+///|
+/// `d`, whose value is that of the variable `s`, which is written anew: nothing is to be converted then, nor said twice.
+fn diag_anew(d : Diagnostic, s : TypeSource) -> Diagnostic {
+  if s.kind is SrcValue && (d.fixit.starts_with("write `.") || d.fixit.contains(" a value of type `")) { Diagnostic::{ ..d, fixit: "" } } else { d }
+}
+
+///|
+/// Whether `d`, which is told then, goes along with such a number that `r` writes anew: that has its edits.
+fn goes_along(d : Diagnostic, r : OneReport) -> Bool {
+  if d.unplaced.is_empty() { return false }
+  for t in r.named { if t.edit && src_begins(t.src) && srcs_have(d.sources, t.src) { return true } }
+  false
+}

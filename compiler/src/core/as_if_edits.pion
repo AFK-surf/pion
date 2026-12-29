@@ -1,0 +1,93 @@
+///|
+// What the edits of the reports do where some of them change a type (`as_if.pion`): what goes along with that, and what it makes void.
+
+///|
+/// Whether an edit of `r` changes a type.
+fn report_types(r : OneReport) -> Bool {
+  for t in r.named { if t.edit { return true } }
+  false
+}
+
+///|
+/// The only one of `by`, the reports with an edit that changes a type, or the only one of them that is about the declaration that `r` begins in.
+fn report_changes(pkg : Package, by : Array[OneReport], r : OneReport) -> Option[OneReport] {
+  if by.length() == 1 { return Some(by[0]) }
+  // That is from one line up to another.
+  let mut from = 0
+  let mut to = 2147483647
+  for f in pkg.files {
+    if f.path != r.d.file { continue }
+    for x in f.decls {
+      let start = tc_decl_start_line(x)
+      if start <= r.d.line { from = from.max(start) } else { to = to.min(start) }
+    }
+  }
+  let is_near = fn(d : Diagnostic) -> Bool { d.line >= from && d.line < to && d.file == r.d.file }
+  let near : Array[OneReport] = []
+  for x in by {
+    let mut is_ = is_near(x.d)
+    for d in x.also { is_ = is_ || is_near(d) }
+    if is_ { near.push(x) }
+  }
+  if near.length() == 1 { Some(near[0]) } else { None }
+}
+
+///|
+/// By what is found `then`, with the types that some of the edits declare: another edit takes the types as they are, and is left out if its place
+/// would not be told as it is now. A report is one with the one that changes that (`report_changes`) if nothing is told at any of its places then
+/// but what goes along with it.
+fn edits_apart(rs : Array[OneReport], as_if : AsIf, then : Array[Diagnostic]) -> Unit {
+  let told : Map[String, Bool] = Map([])
+  let at : Map[String, Array[Diagnostic]] = Map([])
+  for d in then {
+    told.set(diag_here(d), true)
+    let key = diag_span_key(d)
+    match at.get(key) { Some(ds) => ds.push(d); None => at.set(key, [d]) }
+  }
+  let by : Array[OneReport] = []
+  // By the place of a number that a variable begins with (`number_begin.pion`), if an edit writes that anew.
+  let begun : Map[String, Array[OneReport]] = Map([])
+  for r in rs {
+    if r.gone || !report_types(r) { continue }
+    by.push(r)
+    for t in r.named { if t.edit && src_begins(t.src) { match begun.get(src_key(t.src)) { Some(l) => l.push(r); None => begun.set(src_key(t.src), [r]) } } }
+  }
+  let gone : Array[(OneReport, OneReport)] = []
+  for r in rs {
+    if r.gone { continue }
+    let types = report_types(r)
+    let of = [(r.d, r.own)]
+    for d in r.also { of.push((d, d.edits)) }
+    let (stay, void) : (Map[String, Bool], Map[String, Bool]) = (Map([]), Map([]))
+    let mut any = false
+    for x in of {
+      let is_ = told.contains(diag_here(x.0))
+      any = any || is_
+      for e in x.1 { (if is_ { stay } else { void }).set(tc_edit_key(e), true) }
+    }
+    // A cycle of constants is not looked for again.
+    if !types && !any && r.d.code != "E_CONST_CYCLE" && report_changes(as_if.pkg, by, r) is Some(by) {
+      let mut all = true
+      for x in of { for d in at.get(diag_span_key(x.0)).unwrap_or([]) { all = all && goes_along(d, by) } }
+      if all { gone.push((r, by)); continue }
+    }
+    let edits : Array[TextEdit] = []
+    for e in r.d.edits {
+      let key = tc_edit_key(e)
+      if e.applicability != "maybe" || stay.contains(key) || (any || types) && !void.contains(key) { edits.push(e) }
+    }
+    r.d = Diagnostic::{ ..r.d, edits: edits }
+  }
+  let now = as_if.now.copy()
+  for x in gone {
+    x.0.gone = true
+    let places = report_places(x.1)
+    let of = [x.0.d]
+    of.extend(x.0.also)
+    for d in of { now.remove(diag_span_key(d)); if !places.contains(diag_span_key(d)) { x.1.also.push(d) } }
+  }
+  for d in then {
+    if now.contains(diag_span_key(d)) { continue }
+    for s in d.sources { for r in begun.get(src_key(s)).unwrap_or([]) { r.d.unplaced.extend(d.unplaced) } }
+  }
+}

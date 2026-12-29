@@ -3,17 +3,18 @@
 // bound to (`local_names.pion`).
 
 ///|
+/// What `decl_names` has for the declaration that is checked.
+fn local_names(tc : TypeChecker) -> Map[String, LocalVar] {
+  if tc.local_names is Some(names) { return names }
+  let names = if tc.decl is Some(d) { decl_names(d) } else { Map([]) }
+  tc.local_names = Some(names)
+  names
+}
+
+///|
 /// The local variable that the name `n` at `sp` means.
 fn src_local(w : Sources, n : String, sp : Span) -> Option[LocalVar] {
-  let names = match w.tc.local_names {
-    Some(names) => names
-    None => {
-      let names = if w.tc.decl is Some(d) { decl_names(d) } else { Map([]) }
-      w.tc.local_names = Some(names)
-      names
-    }
-  }
-  match names.get(span_key(sp)) { Some(v) if v.name == n => Some(v); _ => None }
+  match local_names(w.tc).get(span_key(sp)) { Some(v) if v.name == n => Some(v); _ => None }
 }
 
 ///|
@@ -72,7 +73,10 @@ fn src_name(w : Sources, n : String, sp : Span, want : Ty) -> Unit {
       if !(te is TyMissing(_)) {
         src_add(w.tc, w.out, SrcDecl, "`" + n + "`", te, true, ty, want)
       } else {
-        if !src_lacks_try(w, ty, want, at) && !src_fits(ty, want) { src_push(w.out, src_new(SrcValue, "`" + n + "`", at, ty, src_wants(want))) }
+        if (src_wraps(x, ty) || !src_lacks_try(w, ty, want, at)) && !src_fits(ty, want) {
+          let fits = if local_mends(w.tc, v, x, want, ty) { Some(false) } else { None }
+          src_push(w.out, TypeSource::{ ..src_new(SrcValue, "`" + n + "`", at, ty, src_wants(want)), init: Some(x), fits: fits })
+        }
         src_expr(w, x, want)
       }
     LdLike(x) => src_expr(w, x, want)
@@ -83,6 +87,14 @@ fn src_name(w : Sources, n : String, sp : Span, want : Ty) -> Unit {
   w.ret = ret
   w.of = of
   w.by = by
+}
+
+///|
+/// Whether edits make `x`, the value of `v`, a `want`. It may be a long list that is used at many places.
+fn local_mends(tc : TypeChecker, v : LocalVar, x : Expr, want : Ty, ty : Ty) -> Bool {
+  let key = ty_to_string(ty) + " " + ty_to_string(want)
+  if !v.mends.contains(key) { v.mends.set(key, value_mends(tc, x, want, ty) is Some(_)) }
+  v.mends.get(key).unwrap_or(false)
 }
 
 ///|
@@ -97,13 +109,26 @@ fn local_ret(w : Sources, v : LocalVar) -> Ty {
 }
 
 ///|
-/// `e`, a `had`, may be a `want` with a `?` behind it. Where that is shows later (`src_places`).
+/// `e`, a `had`, may be a `want` with a `?` behind it. Where that is shows later (`edits_place`).
 fn src_try(w : Sources, e : Expr, want : Ty, had? : Ty) -> Unit {
   match e { EIdent(_, _) | EField(_, _, _) | EIndex(_, _, _) | ECall(_, _, _) | EMethodCall(_, _, _, _) | EUnary("await", _, _) | EIf(_, _, Some(_), _) | EMatch(_, _, _) => (); _ => return }
   let (ty, at) = (had.unwrap_or(src_ty(w, e)), expr_span(e))
+  if src_wraps(e, ty) { return }
   if src_lacks_try(w, ty, want, at) {
     let of = match w.of { Some(v) => Some((v, span_key(at))); None => None }
     src_push(w.out, TypeSource::{ ..src_new(SrcTry, "?", at, ty, src_wants(want)), of: of, by: [if w.by == "" { span_key(at) } else { w.by }] })
+  } else if held_hint(w.tc, ty, want) != "" { src_push(w.out, src_new(SrcHeld, held_hint(w.tc, ty, want), at, ty, [])) }
+}
+
+///|
+/// Whether `e`, a `had`, is written as `None`, `Some(...)`, `Ok(...)` or `Err(...)`, in one branch at least. Nobody writes a `?` behind it.
+fn src_wraps(e : Expr, had : Ty) -> Bool {
+  match value_expr(e) {
+    ECall(c, _, _) => src_part(had, wrapper_called(c)) is Some(_)
+    EIdent("None", _) | EPath("Option", "None", _) => had is TOption(_)
+    EIf(_, yes, Some(no), sp) => src_wraps(EBlock(yes, sp), had) || src_wraps(no, had)
+    EMatch(_, arms, _) => { for a in arms { if src_wraps(a.body, had) { return true } }; false }
+    _ => false
   }
 }
 

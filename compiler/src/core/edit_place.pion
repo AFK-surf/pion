@@ -1,0 +1,194 @@
+///|
+// Where the edits go that write something for a value: `Some(...)` around it, a `?` behind it. No expression says where
+// it begins and ends, nor does a type, so a file with such a report is parsed once more, and the parser notes it
+// (`ParseEditRange`).
+
+///|
+/// Places what the reports `ds` have to write for a value (`Diagnostic.unplaced`), the `?` that they may lack behind one, and the
+/// types of the declarations that they name (`Diagnostic.sources`). There is no edit in a file with a syntax error, no `?`
+/// behind a value that a pipe goes into.
+fn edits_place(pkg : Package, ds : Array[Diagnostic], texts : Array[String]) -> Unit {
+  if pkg.files.length() != texts.length() { return }
+  let of_file : Map[String, (Map[Int64, Span], Array[Diagnostic])] = Map([])
+  // Two reports may be about one value.
+  let had : Map[String, Bool] = Map([])
+  let open = fn(s : TypeSource) -> Bool { s.end.line == 0 && s.at.line > 0 && (s.kind is SrcTry || s.kind is SrcDecl || s.kind is SrcRet) }
+  for d in ds {
+    let places : Array[Span] = []
+    for s in d.sources { if open(s) { places.push(s.at) } }
+    for x in d.unplaced { places.push(span_new(x.file, x.line, x.col)) }
+    for at in places {
+      let of = match of_file.get(at.file) { Some(of) => of; None => { let of : (Map[Int64, Span], Array[Diagnostic]) = (Map([]), []); of_file.set(at.file, of); of } }
+      of.0.set(stub_loc_key(at.line, at.col), at)
+      let n = of.1.length()
+      if n == 0 || diag_span_key(of.1[n - 1]) != diag_span_key(d) || of.1[n - 1].message != d.message { of.1.push(d) }
+    }
+  }
+  for i, file in pkg.files {
+    guard of_file.get(file.path) is Some(of) && parse_edit_ranges(file.path, texts[i], of.0) is Some(trace) else { continue }
+    let starts = lint_line_starts(texts[i])
+    let range = fn(at : Span) -> Option[ParseEditRange] { if at.file == file.path { trace.ranges.get(stub_loc_key(at.line, at.col)) } else { None } }
+    for d in of.1 {
+      for k, s in d.sources {
+        guard open(s) && range(s.at) is Some(r) && (r.parens || !r.piped) else { continue }
+        d.sources[k] = if s.kind is SrcTry {
+          let e = edit_placed(texts[i], starts, r, text_edit_insert_maybe(s.at, 0, "$?"))[0]
+          TypeSource::{ ..s, what: e.replacement, at: span_new(e.file, e.line, e.col), end: span_new(e.file, e.end_line, e.end_col) }
+        } else {
+          let p = lint_offset_to_line_col(starts, r.end)
+          TypeSource::{ ..s, end: span_new(file.path, p.line, p.col) }
+        }
+      }
+      for x in d.unplaced {
+        let r = range(span_new(x.file, x.line, x.col))
+        let edits = if x.replacement.starts_with("{") && !x.replacement.contains("$") { edit_in_block(texts[i], starts, r, x) } else if r is Some(r) { edit_placed(texts[i], starts, r, x) } else { [] }
+        // All that is written for it, or nothing: a value and the last part of it may both get a `)` at one place.
+        let mut all = ""
+        for e in edits { all = all + tc_edit_key(e) + "\n" }
+        if had.contains(all) { continue }
+        had.set(all, true)
+        for e in edits { edit_push(d.edits, e, r is Some(r) && edit_begins(starts, r, e)) }
+      }
+    }
+  }
+}
+
+///|
+/// Whether `e` writes something before what is at `r`.
+fn edit_begins(starts : Array[Int], r : ParseEditRange, e : TextEdit) -> Bool {
+  let p = lint_offset_to_line_col(starts, r.start)
+  e.line == p.line && e.col == p.col
+}
+
+///|
+/// Adds `e`. What `edits` write at the same place already is for a part of the value, so it is nearer: `Some(` stands before it, and a `)` behind.
+fn edit_push(edits : Array[TextEdit], e : TextEdit, begins : Bool) -> Unit {
+  let place = fn(x : TextEdit) -> String { tc_edit_key(TextEdit::{ ..x, replacement: "" }) }
+  for i, x in edits {
+    if e.line == e.end_line && e.col == e.end_col && place(x) == place(e) {
+      edits[i] = TextEdit::{ ..x, replacement: if begins { e.replacement + x.replacement } else { x.replacement + e.replacement } }
+      return
+    }
+  }
+  edits.push(e)
+}
+
+///|
+/// The report just made may write `text` for what is at `at`, `$` in it.
+fn tc_edit_at(tc : TypeChecker, at : Span, text : String, how~ : String = "maybe") -> Unit {
+  if tc_last_sources(tc, at) is Some(_) { tc.diagnostics[tc.diagnostics.length() - 1].unplaced.push(TextEdit::{ ..text_edit_insert(at, 0, text), applicability: how }) }
+}
+
+///|
+/// The report just made is about `obj.name` at `sp`, a method of the `ty` in `obj` without a call: calls it, if it needs nothing else. Where a
+/// function is `expected`, it is the closure that the `hint` writes.
+fn tc_edit_call(tc : TypeChecker, env : Env, ty : Ty, obj : Expr, name : String, sp : Span, hint : String, expected : Option[Ty]) -> Unit {
+  if expected is Some(TFn(_, _)) {
+    let pass = hint.split("pass on `")
+    let recv = if obj is EIdent(n, _) { n } else { "x" }
+    if pass.length() == 2 { tc_edit_at(tc, sp, pass[1].to_string().split("`")[0].to_string().replace(recv + "." + name, "$")) }
+    return
+  }
+  // What moves the value away would be told again where that is used later.
+  if name.starts_with("take_") { return }
+  let mark = tc_check_mark(tc)
+  let gives = check_method_call(tc, env, ty, name, [], None, sp, obj, None)
+  let fits = tc.diagnostics.length() == mark.diags && !(gives is TError)
+  tc_undo_check(tc, mark)
+  if !fits { return }
+  let last = tc.diagnostics.length() - 1
+  tc.diagnostics[last] = Diagnostic::{ ..tc.diagnostics[last], fixit: tc.diagnostics[last].fixit.replace("(...)", "()") }
+  tc_add_edit(tc, text_edit_insert_maybe(tc_member_name_span(tc, sp), name.length(), "()"))
+}
+
+///|
+/// The report just made may put the value of the `let` that `b` is from, and the type written there, into a `Mutex`.
+fn tc_edit_mutex(tc : TypeChecker, b : VarBinding) -> Unit {
+  if b.ty_span.line > 0 { tc_edit_at(tc, b.ty_span, "Mutex[$]") }
+  tc_edit_at(tc, b.init_span, "Mutex::new($)")
+}
+
+///|
+/// The edits that write `x`, which is of `Diagnostic.unplaced`, for what is at `r`.
+fn edit_placed(src : String, starts : Array[Int], r : ParseEditRange, x : TextEdit) -> Array[TextEdit] {
+  let text = x.replacement
+  let edit = fn(from : Int, to : Int, new : String) -> TextEdit {
+    let (p, q) = (lint_offset_to_line_col(starts, from), lint_offset_to_line_col(starts, to))
+    text_edit_replace(x.file, p.line, p.col, q.line, q.col, new.replace("\0", "$"), x.applicability)
+  }
+  if x.end_col > x.col {
+    // The name before the parentheses of a call. Without it a `,` before the last one goes as well, with the blanks behind it.
+    let open = starts[x.line - 1] + x.col - 1
+    if r.piped || src.code_unit_at(open) != 40 { return [] }
+    if text == "None" { return [edit(r.start, r.end, text)] }
+    let out = [edit(r.start, if text == "$" { open + 1 } else { open }, if text == "$" { "" } else { text })]
+    let whole = text == "$" && r.comma >= 0 && slice_str(src, r.comma + 1, r.end - 1).trim() == ""
+    if r.comma >= 0 && (text == "$" || text == "") { out.push(edit(r.comma, if whole { r.end } else { r.comma + 1 }, "")) }
+    if text == "$" && !whole { out.push(edit(r.end - 1, r.end, "")) }
+    return out
+  }
+  // `x` of `x~` and of `P::{ x }` stands for two. The `=` of `x=x` takes the place of `~`.
+  if r.short != "" {
+    let end = if r.short == "=" { r.end - 1 } else { r.end }
+    return [edit(end, r.end, r.short + text.replace("$", slice_str(src, r.start, end).to_string()))]
+  }
+  if !text.contains("$") {
+    // `panic(x)` may lose what it is given, with a `,` behind it, but not `panic((x))` and `x |> panic`.
+    let call = slice_str(src, (r.start - 6).max(0), r.start).to_string()
+    if text == "" && call != "panic(" && call != "abort(" { return [] }
+    let next = lint_skip_ws_and_comments(src, r.end)
+    let out = [edit(r.start, r.end, text)]
+    if text == "" && next < src.length() && src.code_unit_at(next) == 44 { out.push(edit(next, next + 1, "")) }
+    return out
+  }
+  if r.braces && text.starts_with("$\n") { return edit_placed(src, starts, ParseEditRange::{ ..r, braces: false }, TextEdit::{ ..x, replacement: text.replace("$\n", "{ $; ") + " }" }) }
+  // `x |> f` with something behind it is about `f`, and `a + b` about `b`.
+  let around = if r.parens { text.replace("($)", "$") } else if r.piped && text.starts_with("$") { text.replace("$", "($)") } else { text }
+  let parts = around.split("$")
+  let (before, behind) = (parts[0].to_string(), parts[1].to_string())
+  let out : Array[TextEdit] = []
+  if before != "" { out.push(edit(r.start, r.start, before)) }
+  if behind == "" { return out }
+  let line = starts[lint_offset_to_line_col(starts, r.end).line - 1]
+  let last = slice_str(src, line, r.end).trim()
+  // A `#|` line goes to its end.
+  let raw = last.starts_with("#|") || last.starts_with("$|")
+  let end = line_end(src, r.end)
+  out.push(if behind.starts_with("\n") { edit_next_line(src, starts, r, raw, behind, edit) } else if raw { edit(end, end, "\n" + line_indent(src, line) + behind) } else { edit(r.end, r.end, behind) })
+  out
+}
+
+///|
+/// The edit that writes `x`, which begins with the `{` of an empty block, behind that: at the block `r` of an `if`, or where it is asked for.
+fn edit_in_block(src : String, starts : Array[Int], r : Option[ParseEditRange], x : TextEdit) -> Array[TextEdit] {
+  let at = match r { Some(r) => r.start; None => starts[x.line - 1] + (x.col - 536870912) - 1 }
+  if at < 0 || at >= src.length() || src.code_unit_at(at) != 123 { return [] }
+  let p = lint_offset_to_line_col(starts, at + 1)
+  [text_edit_replace(x.file, p.line, p.col, p.line, p.col, slice_str(x.replacement, 1, x.replacement.length()).to_string(), x.applicability)]
+}
+
+///|
+/// `text`, a new line behind the statement at `r`, under it and behind a comment there, or `; ` on the same line, unless that is a `raw` one.
+fn edit_next_line(src : String, starts : Array[Int], r : ParseEditRange, raw : Bool, text : String, edit : (Int, Int, String) -> TextEdit) -> TextEdit {
+  let line = starts[lint_offset_to_line_col(starts, r.start).line - 1]
+  let end = line_end(src, r.end)
+  let rest = if raw { "" } else { slice_str(src, r.end, end).trim().to_string() }
+  if !raw && slice_str(src, line, r.start).trim() != "" || rest != "" && !rest.starts_with("//") { return edit(r.end, r.end, text.replace("\n", "; ")) }
+  edit(end, end, text.replace("\n", "\n" + line_indent(src, line)))
+}
+
+///|
+/// Where the line ends that `at` is in: before its `\n` or `\r\n`.
+fn line_end(src : String, at : Int) -> Int {
+  let mut end = at
+  while end < src.length() && src.code_unit_at(end) != 10 { end = end + 1 }
+  if end > 0 && src.code_unit_at(end - 1) == 13 { end - 1 } else { end }
+}
+
+///|
+/// The blanks at the beginning of the line that begins at `line`.
+fn line_indent(src : String, line : Int) -> String {
+  let mut i = line
+  while i < src.length() && (src.code_unit_at(i) == 32 || src.code_unit_at(i) == 9) { i = i + 1 }
+  slice_str(src, line, i).to_string()
+}

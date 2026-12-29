@@ -1,0 +1,172 @@
+///|
+// The branches of an `if`, the arms of a `match` and the elements of an array have to be of one type. What is told
+// where they are not, and of which type the others have to be then.
+
+///|
+/// What a `full`, an `Option` or a `Result`, is if it holds a `found` that lacks the variant around it: an `Option[Int]`
+/// for an `Option[_]` and an `Int`. `None` if it holds none, or if that does not show, as for an `Option[_]` and a
+/// `Result[Int, _]`.
+fn ty_holding(full : Ty, found : Ty) -> Option[Ty] {
+  let variant = ty_wrapper(full, found)
+  guard src_part(full, variant) is Some(t) else { return None }
+  let of = ty_prefer_concrete(t, found)
+  match full {
+    TOption(_) => Some(TOption(of))
+    TResult(_, e) if variant == "Ok" => Some(TResult(of, e))
+    TResult(ok, _) => Some(TResult(ok, of))
+    _ => None
+  }
+}
+
+///|
+/// Whether one of the two is an `Option` or a `Result` of the other: it shows then which is right (`ty_of_all`).
+fn ty_holds(a : Ty, b : Ty) -> Bool { ty_holding(a, b) is Some(_) || ty_holding(b, a) is Some(_) }
+
+///|
+/// Of which type all of the `parts` of the value at `sp` have to be where nothing says it: those from the `first` on give a `ty`, and the `i`-th a `found`. It is
+/// an `Option` or a `Result` if one is written as such, in all that is given to the same variable, else what that holds: who has a call beside an `x`
+/// takes it to give what `x` is. Of numbers it is a `ty` if the `i`-th can be written as one without loss, else a `found` if the others can. `None` if that
+/// does not show.
+fn ty_of_all(tc : TypeChecker, sp : Span, parts : Array[Expr], first : Int, i : Int, ty : Ty, found : Ty) -> Option[Ty] {
+  for x in [(ty, found), (found, ty)] {
+    guard ty_holding(x.0, x.1) is Some(full) else { continue }
+    let all = parts.copy()
+    if local_names(tc).get("end " + span_key(sp)) is Some(v) && v.def is LdLet(_, x, _) { all.push(x) }
+    for e in all { for y in (if value_expr(e) is EArrayLit(es, _) { es } else { [e] }) { if src_wraps(y, full) { return Some(full) } } }
+    return Some(x.1)
+  }
+  if number_method(ty) == "" || number_method(found) == "" { return None }
+  if fit_exact(value_fit(tc, parts[i], ty, found, op="+")) { return Some(ty) }
+  for k in first..<i { if !fit_exact(value_fit(tc, parts[k], found, ty)) { return None } }
+  Some(found)
+}
+
+///|
+/// `x` is given to `v`, a variable without a type: what a branch, an arm or an element of it gives is only a guess of what those behind it have to be
+/// (`only_guessed`). Where it is a number, these are for a variable that begins with that (`says_little`), and so is what they are made of in turn.
+fn ends_names(x : Expr, v : LocalVar, out : Map[String, LocalVar]) -> Unit {
+  let key = fn(e : Expr) -> String { span_key(expr_span(value_expr(e))) }
+  let todo = [x]
+  while todo.pop() is Some(e) {
+    let ends = match value_expr(e) {
+      EIf(_, yes, Some(no), sp) => [EBlock(yes, sp), no]
+      EMatch(_, arms, _) => { let all : Array[Expr] = []; for a in arms { all.push(a.body) }; all }
+      EArrayLit(es, _) => es
+      _ => []
+    }
+    out.set("end " + key(e), v)
+    if ends.is_empty() { continue }
+    let begins = if v.def is LdLet(te, _, sp) && src_number(ends[0], TInt) { bind_name(None, "", 0, LdLet(te, ends[0], sp)) } else { out.get("to " + key(e)) }
+    if begins is Some(n) { for y in ends { out.set("to " + key(y), n) } }
+    todo.extend(ends)
+  }
+}
+
+///|
+/// Whether the type that is expected of what is at `sp` is only what a branch, an arm or an element before it gives, in what is given to a variable without a type.
+fn only_guessed(tc : TypeChecker, sp : Span, expected : Option[Ty]) -> Bool { expected is Some(_) && local_names(tc).contains("end " + span_key(sp)) }
+
+///|
+/// The type that each of the `parts` of a value has to be if they differ: what is `expected`, but if the whole may be converted into that (`soft`) only
+/// where one of them is one.
+fn ty_of_parts(expected : Option[Ty], soft : Bool, parts : Array[Ty]) -> Option[Ty] {
+  guard soft && expected is Some(t) else { return expected }
+  for p in parts { if ty_compat(t, p) { return expected } }
+  None
+}
+
+///|
+/// The branches of the `if` at `sp` give a `then_ty` and an `else_ty`. The one that does not fit
+/// what is wanted is told where its value is written. The type of the whole.
+fn tc_err_branches(
+  tc : TypeChecker, env : Env, sp : Span, body : Array[Stmt], then_ty : Ty, el : Expr, else_ty : Ty, expected : Option[Ty],
+) -> Ty {
+  let what = "`if` and `else` branch types do not match"
+  let yes = EBlock(body, sp)
+  let guess = only_guessed(tc, sp, expected)
+  let known = if guess { None } else { ty_wanted(expected) }
+  let want = if known is None { ty_of_all(tc, sp, [yes, el], 0, 1, then_ty, else_ty) } else { known }
+  if want is Some(w) && ty_compat(w, then_ty) != ty_compat(w, else_ty) {
+    let (found, off, other) = if ty_compat(w, then_ty) { (else_ty, el, yes) } else { (then_ty, yes, el) }
+    for e in if_ends(tc, env, off) {
+      let at = value_span(e)
+      tc_err_fit(tc, at, what, e, w, found, "make both branches return `" + ty_shown(w) + "`")
+      tc_sources(tc, env, e, w, had=found)
+      if known is Some(_) { tc_want_open(tc, at, found) } else if !ty_holds(w, found) { tc_sources(tc, env, other, found) }
+      tc_mend_given(tc, at, "match", w, found)
+    }
+  } else {
+    let ts = ty_to_string(then_ty)
+    tc_err(tc, sp, "E_TYPE_MISMATCH", what, ts, ty_to_string(else_ty), "make both branches return `" + ty_shown(then_ty) + "`")
+    tc_sources(tc, env, yes, else_ty)
+    tc_sources(tc, env, el, then_ty)
+  }
+  // Without a type that is wanted, any of the two may be wrong. The branch before the `if` is told what it has to be.
+  known.unwrap_or(if guess { want.unwrap_or(TError) } else { TError })
+}
+
+///|
+/// What gives the value of the branch `e`: nothing can be written around an `else if`, but around each value in it.
+fn if_ends(tc : TypeChecker, env : Env, e : Expr) -> Array[Expr] {
+  guard e is EIf(_, yes, Some(no), sp) else { return [e] }
+  let ends : Array[Expr] = []
+  for x in [EBlock(yes, sp), no] { if !expr_diverge(tc, env, x, 0, true) { ends.extend(if_ends(tc, env, x)) } }
+  ends
+}
+
+///|
+/// The `i`-th of the `arms` of the `match` at `sp` gives a `found`, and those from the `first` on a `ty` if they give a value. Told are those that do not
+/// fit: no other than it if one is `told` already. What the arms behind it have to be.
+fn tc_err_arm(tc : TypeChecker, env : Env, sp : Span, arms : Array[MatchArm], first : Int, i : Int, ty : Ty, found : Ty, told : Bool) -> Ty {
+  let what = "`match` arm type mismatch"
+  let all : Array[Expr] = []
+  for a in arms { all.push(a.body) }
+  let want = (if first >= 0 && !told { ty_of_all(tc, sp, all, first, i, ty, found) } else { None }).unwrap_or(ty)
+  if !ty_compat(want, ty) {
+    for k in first..<i {
+      let (e, at) = (all[k], arms[k].span)
+      if expr_diverge(tc, env, e, 0, true) { continue }
+      tc_err_fit(tc, at, what, e, want, ty, "return `" + ty_shown(want) + "` from every arm")
+      tc_sources(tc, env, e, want, had=ty)
+      if !ty_holds(want, ty) { tc_sources(tc, env, all[i], ty) }
+      tc_mend_given(tc, at, "match", want, ty)
+    }
+    return want
+  }
+  tc_err_ty(tc, env, all[i], what, want, found, "return `" + ty_shown(want) + "` from every arm", at=arms[i].span)
+  tc_mend_given(tc, arms[i].span, "match", want, found)
+  if first < 0 { tc_want_open(tc, arms[i].span, found) } else if !ty_holds(want, found) { tc_sources(tc, env, all[first], found) }
+  want
+}
+
+///|
+/// The `i`-th of the elements of the array literal at `sp` is a `found`, and those from the `first` on are a `ty`. Told are those that do not fit
+/// the `expected` element, or lack what the other one has: no other than it if one is `told` already. What the elements behind it have to be.
+fn tc_err_elems(
+  tc : TypeChecker, env : Env, sp : Span, elems : Array[Expr], first : Int, i : Int, ty : Ty, found : Ty, expected : Option[Ty], told : Bool,
+) -> Ty {
+  let known = ty_wanted(expected)
+  let of_all = if known is None && !told { ty_of_all(tc, sp, elems, first, i, ty, found) } else { None }
+  let need = known.unwrap_or(of_all.unwrap_or(ty))
+  let early = !ty_compat(need, ty) && ty_compat(need, found)
+  let given = if early { ty } else { found }
+  for k in (if early { first } else { i })..<(if early { i } else { i + 1 }) {
+    let at = expr_span(elems[k])
+    tc_err_fit(tc, at, "array literal element type mismatch", elems[k], need, given, "ensure all array elements have type `" + ty_shown(need) + "`")
+    tc_mend_given(tc, at, "array", need, given)
+    tc_sources(tc, env, elems[k], need, had=given)
+    if known is None && !ty_holds(need, given) { tc_sources(tc, env, elems[if early { i } else { first }], given) }
+  }
+  // Where none of the two is wanted, the whole is not told as well.
+  if !early && known is Some(w) && !ty_compat(w, ty) { TError } else { need }
+}
+
+///|
+/// Whether the function that `t` names the result type for returns one that is written as such, or hands one on with a `?`.
+fn ret_wraps(pkg : Package, t : TyNamed) -> Bool {
+  guard decl_at(pkg, t.src.at.file, t.src.at.line).1 is Some(DFn(f)) else { return false }
+  let scan = agg_scan_new()
+  decl_codes(DFn(f), fn(_, _, body, sp) { agg_scan_stmts(scan, body, false); scan.rets.push(EBlock(body, sp)) })
+  for e in scan.rets { if src_wraps(e, t.ty) { return true } }
+  scan.has_try
+}

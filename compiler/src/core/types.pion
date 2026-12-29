@@ -550,9 +550,7 @@ pub struct VarBinding {
   /// 1-based declaration line for any binding (`let`, param, loop var, pattern).
   decl_line : Int
   ty_span : Span
-  ty_end_col : Int
   init_span : Span
-  init_end_col : Int
   mut is_unique : Bool
   /// Count of enclosing out-of-order `UniqOrder` frames pre-invalidating this binding; below zero while a guard is watched.
   mut uniq_pre_inv : Int
@@ -1860,9 +1858,7 @@ fn env_define_line(
     decl_span: span_empty(),
     decl_line: decl_line,
     ty_span: span_empty(),
-    ty_end_col: -1,
     init_span: span_empty(),
-    init_end_col: -1,
     is_unique: false,
     uniq_pre_inv: 0,
     is_send_clo: false,
@@ -1923,9 +1919,7 @@ fn env_define_param(
     decl_span: span_empty(),
     decl_line: decl_line,
     ty_span: span_empty(),
-    ty_end_col: -1,
     init_span: span_empty(),
-    init_end_col: -1,
     is_unique: false,
     uniq_pre_inv: 0,
     is_send_clo: false,
@@ -1958,9 +1952,7 @@ fn env_define_param_at(
     decl_span: decl_span,
     decl_line: decl_span.line,
     ty_span: span_empty(),
-    ty_end_col: -1,
     init_span: span_empty(),
-    init_end_col: -1,
     is_unique: false,
     uniq_pre_inv: 0,
     is_send_clo: false,
@@ -2010,9 +2002,7 @@ fn env_define_at(
     is_mut,
     decl_span,
     span_empty(),
-    -1,
     span_empty(),
-    -1,
   )
 }
 
@@ -2024,9 +2014,7 @@ fn env_define_let(
   is_mut : Bool,
   decl_span : Span,
   ty_span : Span,
-  ty_end_col : Int,
   init_span : Span,
-  init_end_col : Int,
 ) -> Unit {
   let has_moved = env.moved.length() > 0
   let already_in_top = env_bind_top(env, name, VarBinding::{
@@ -2037,9 +2025,7 @@ fn env_define_let(
     decl_span: decl_span,
     decl_line: decl_span.line,
     ty_span: ty_span,
-    ty_end_col: ty_end_col,
     init_span: init_span,
-    init_end_col: init_end_col,
     is_unique: false,
     uniq_pre_inv: 0,
     is_send_clo: false,
@@ -4897,35 +4883,6 @@ fn tc_is_infer_pending(tc : TypeChecker, sp : Span) -> Bool {
 }
 
 ///|
-/// Column just past a single-line type expression written in canonical
-/// (`pionc fmt`) spacing, or -1 when it cannot be located exactly.
-fn type_expr_end_col(te : TypeExpr) -> Int {
-  match te {
-    TyName(name, args, sp) => {
-      if args.length() == 0 {
-        // `@canon:`: it is written in another way.
-        return if starts_with_str(name, "@") { -1 } else { sp.col + name.length() }
-      }
-      let mut i = 0
-      while i < args.length() {
-        if type_expr_span(args[i]).line != sp.line {
-          return -1
-        }
-        i = i + 1
-      }
-      let last_end = type_expr_end_col(args[args.length() - 1])
-      if last_end < 0 {
-        -1
-      } else {
-        last_end + 1
-      }
-    }
-    TyDynTrait(name, sp) => if starts_with_str(name, "@") { -1 } else { sp.col + 4 + name.length() }
-    _ => -1
-  }
-}
-
-///|
 /// Column just past a single-line expression, or -1 when it cannot be located
 /// exactly.
 fn expr_end_col(e : Expr) -> Int {
@@ -7577,30 +7534,19 @@ fn tc_has_to_string(tc : TypeChecker, t : Ty) -> Bool {
 /// Reports argument `i` of the built-in `name`, which is a `got` where it takes a `want`.
 fn tc_builtin_arg_err(tc : TypeChecker, env : Env, arg : Expr, i : Int, name : String, want : Ty, got : Ty) -> Unit {
   let w = ty_to_string(want)
-  tc_err_ty(tc, env, arg, "argument " + (i + 1).to_string() + " of `" + name + "` expects `" + w + "`", want, got,
-    if want is TString && tc_has_to_string(tc, got) { "write `" + interp_value_text(arg) + ".to_string()`" } else { "pass a `" + w + "` value" })
+  tc_err_ty(tc, env, arg, "argument " + (i + 1).to_string() + " of `" + name + "` expects `" + w + "`", want, got, "pass a `" + w + "` value")
+  if name == "panic" || name == "abort" { tc_edit_panic(tc, arg, got) }
 }
 
 ///|
-/// `panic(e)` with an `e` that is no `String` used to compile and to stop like `panic()`. The edit
+/// `panic(e)` with an `e` that is no `String` used to compile and to stop like `panic()`. So the edit is certain that
 /// writes `panic(e.to_string())` where `e : got` has that text, and what it did where it has none.
-fn tc_add_panic_arg_edit(tc : TypeChecker, e : Expr, got : Ty, sp : Span) -> Unit {
-  let end = if e is EIdent(_, _) || e is EField(_, _, _) { expr_end_col(e) } else { -1 }
-  if end > 0 && tc_has_to_string(tc, got) {
-    tc_add_edit(tc, text_edit_insert(expr_span(e), end - expr_span(e).col, ".to_string()"))
-  } else if end > 0 && expr_span(e).line == sp.line && expr_name_col(e) == sp.col + 1 {
-    tc_add_edit(tc, text_edit_replace(sp.file, sp.line, sp.col + 1, sp.line, end, "", "machine"))
-  }
-}
-
-///|
-/// The column where `a` or `a.b.c`, written on one line, starts; -1 for anything else.
-fn expr_name_col(e : Expr) -> Int {
-  match e {
-    EIdent(_, sp) => sp.col
-    EField(o, _, sp) => if expr_span(o).line == sp.line { expr_name_col(o) } else { -1 }
-    _ => -1
-  }
+fn tc_edit_panic(tc : TypeChecker, e : Expr, got : Ty) -> Unit {
+  guard tc_last_sources(tc, expr_span(e)) is Some(_) else { return }
+  let edits = tc.diagnostics[tc.diagnostics.length() - 1].unplaced
+  if tc_has_to_string(tc, got) {
+    for i, x in edits { edits[i] = TextEdit::{ ..x, applicability: "machine" } }
+  } else if edits.is_empty() && (e is EIdent(_, _) || e is EField(_, _, _)) { tc_edit_at(tc, expr_span(e), "", how="machine") }
 }
 
 ///|
@@ -8557,7 +8503,17 @@ fn check_method_call(
       if method_name == "write_char" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, TChar), "ch") {
           let aty = check_expr(tc, env, args[0], Some(TChar))
-          if !ty_compat(TChar, aty) { tc_err_ty(tc, env, args[0], "`StringBuilder::write_char` expects `Char`", TChar, aty, "pass a `Char`", at=sp) }
+          if !ty_compat(TChar, aty) {
+            // `s[i]` is a byte of `s`.
+            let by = if args[0] is EInt(_, _) || value_fit(tc, args[0], TChar, aty) is Some(_) { "" } else if aty is TInt { "write_byte" } else if aty is TString { "write_string" } else { "" }
+            let how = "write it with `." + by + "(...)`" + (if aty is TInt { ", and `.to_byte()` behind the `Int`" } else { "" })
+            tc_err_ty(tc, env, args[0], "`StringBuilder::write_char` expects `Char`", TChar, aty, if by == "" { "pass a `Char`" } else { how }, at=sp)
+            if by != "" {
+              let name = tc_member_name_span(tc, sp)
+              tc_add_edit(tc, text_edit_replace(name.file, name.line, name.col, name.line, name.col + method_name.length(), by, "maybe"))
+              if aty is TInt { tc_edit_at(tc, expr_span(value_expr(args[0])), if value_bare(value_expr(args[0])) { "$.to_byte()" } else { "($).to_byte()" }) }
+            }
+          }
         }
         return TUnit
       }
@@ -10147,7 +10103,8 @@ fn check_method_call(
                               if has_tp { unify_tparams_m(minfo.param_tys[p_idx], TOption(eff), subst, subst_modes, 1) }
                               let opt_pty = subst_ty(minfo.param_tys[p_idx], subst)
                               if !ty_compat(opt_pty, TOption(eff)) {
-                                tc_err_ty(tc, env, inner_arg, "argument type mismatch in method `" + key + "`", opt_pty, TOption(eff), "pass a value of type `" + ty_to_string(opt_pty) + "`")
+                                let want = if opt_pty is TOption(t) { t } else { opt_pty }
+                                tc_err_ty(tc, env, inner_arg, "argument type mismatch in method `" + key + "`", want, eff, "pass a value of type `" + ty_to_string(want) + "`")
                                 tc_param_source(tc, minfo, p_idx, sp, TOption(eff))
                               } else {
                                 if i < checked_eff_tys.length() { checked_eff_tys[i] = Some(TOption(eff)) }

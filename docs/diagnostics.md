@@ -25,7 +25,7 @@ Common causes include a function body returning a different type than its declar
 - `m.with_lock(fn() { ... })`: take the guarded value, `fn(v : T) { ... }` (`_v` when unused).
 - `FixedArray::makei(n, fn() { ... })`: take the index, `fn(i : Int) -> T { ... }` (`_i` when unused).
 
-`E_TYPE_MISMATCH` is also emitted when a built-in operation gets a value of another type than it takes: an argument, an index, a bound, a map key, or an operand of `<<` and `>>`. Only `panic(e)` and `abort(e)` have an automatic edit, because anywhere else the text or the number of a value may not be what belongs there. Write instead:
+`E_TYPE_MISMATCH` is also emitted when a built-in operation gets a value of another type than it takes: an argument, an index, a bound, a map key, or an operand of `<<` and `>>`. Only `panic(e)` and `abort(e)` have a `"machine"` edit, because anywhere else the text or the number of a value may not be what belongs there; a `"maybe"` edit writes what loses nothing (see "What a value lacks"). Write instead:
 
 - `panic(e)` where `e` is no `String`: `panic(e.to_string())`, the field with the text (`panic(e.message)`), or a `match` that says what went wrong. `check --fix` writes the first where `e` has that method, else `panic()`: the call used to stop like that, without a word of `e`.
 - `io_println(w, n)`, `fs_write(w, path, n)`: `n.to_string()` for a number; for bytes `fs_write_bytes(w, path, b)`.
@@ -55,6 +55,64 @@ pub fn add(a : Int, b : Int) -> String {
 ```pion after
 pub fn add(a : Int, b : Int) -> Int {
   a + b
+}
+```
+
+### What a value lacks (`E_TYPE_MISMATCH`)
+
+Where little makes a value one of the type that is wanted, the fix-it says what, and a `"maybe"` edit writes it at the value, also within a tuple, an array literal, a container that is filled there or a closure:
+
+| Wanted | There is | With the edit |
+|---|---|---|
+| `Option[Int]`, `Result[Int, E]` | `n`, an `Int` | `Some(n)`, `Ok(n)` |
+| `Option[Double]` | `n`, an `Int`, or `0` | `Some(n.to_double())`, `Some(0.0)` |
+| `Int` | `Some(n)` | `n` |
+| `Result[Int, E]` | `Some(n)` | `Ok(n)` |
+| `Int64`, `Double`, `Char`, `Byte` | `3`, `3`, `"a"`, `0x1F` | `3L`, `3.0`, `'a'`, `0x1F.to_byte()` |
+| `Array[Int64]` | `Array::make(n, 0)` | `Array::make(n, 0L)` |
+| `Int64`, `Double`, `String` | `n`, an `Int` | `n.to_int64()`, `n.to_double()`, `n.to_string()` |
+| `Double` | `a / b`, of two `Int`s | `a.to_double() / b.to_double()`: `(a / b).to_double()` has lost the fraction |
+| `Double` | `n.sqrt()` with an `Int` | `n.to_double().sqrt()` |
+| `Int` | `xs.length` | `xs.length()` |
+| `(Bool) -> Unit` | `flag.set`, a method | `fn(v) { flag.set(v) }` |
+| `Bool` | `n`, an `Option[Int]`, an `Int`, an `Array[Int]` | `n is Some(_)`, `n != 0`, `n.length() > 0` |
+| `Result[Unit, E]` | a block that ends in a statement | the block with `Ok(())` at its end |
+| `Array[Int]` | a block that ends in `out.push(n)` | the block with `out` at its end |
+| `Exit[Int]`, a `#try` enum | `n`, an `Int` | `Exit::Done(n)`, its first variant |
+
+What may lose something is only said: `n.to_int()` for an `Int64`, `x.to_int()` for a `Double`. A number that is too big for the wanted type, as `5_000_000_000L` for a `UInt`, stays as it is. A function that ends in `Some(n)` but returns an `Int` gets the edit at its result type, `-> Option[Int]`, and so does one that ends in `Some(n)` instead of `Ok(n)`.
+
+Often the value is an `Option` or a `Result` that holds what is wanted. In a function that returns one as well the edit is a `?` behind it. Elsewhere there is no edit, as nothing shows what is to be done without a value:
+
+```pion
+fn count(m : Map[String, Int], w : String) -> Unit {
+  m.set(w, m.get(w) + 1)            // `m.get(w).unwrap_or(0) + 1`
+}
+
+fn port(args : Map[String, String]) -> Int {
+  guard args.get("port") is Some(s) else { return 80 }
+  s.to_int()                        // `s.to_int().unwrap_or(80)`
+}
+```
+
+A `Result[Bool, E]` as a condition gets a `?` where the function can hand on the error, since `r is Ok(true)` would drop it:
+
+```pion
+fn wide(s : String) -> Result[Bool, String] { if s == "" { Err("empty") } else { Ok(s.length() > 80) } }
+
+fn cut(s : String) -> Result[String, String] {
+  if wide(s) { Ok(s.slice(0, 80)) } else { Ok(s) }   // write `?` behind the `Result[Bool, String]` (4:13)
+}
+```
+
+If the branches of an `if`, the arms of a `match` or the elements of an array literal differ, one that is written as `None` or `Some(...)` is right, and the others lack it. If none is, the `Option` is wrong, as `s.to_int()` in `if s == "" { 0 } else { s.to_int() }`. Of numbers those are changed that lose nothing: with an `Int64`, `if n == 0L { 0 } else { n * 1000 }` is to be `if n == 0L { 0L } else { n * 1000L }`. If a variable begins as a number and its uses want another type, that number is written as one. The same report has the edits for the numbers that the variable is reckoned with:
+
+```pion
+fn mean(xs : Array[Double]) -> Double {
+  let mut s = 0                     // `0.0`
+  let mut n = 0
+  for x in xs { s = s + x; n = n + 1 }   // give `s` (2:3) a value of type `Double`
+  s / n                             // `n.to_double()`
 }
 ```
 
@@ -298,7 +356,7 @@ pub fn main() -> String {
 
 An integer literal does not fit its type's range or bit width; use a wider type or an in-range value.
 
-A decimal literal must lie within the type's range (`Int` is `-2147483648..2147483647`; a unary `-` on the literal makes it negative, and an unsigned literal cannot be negative unless it is zero), a hex one under a `-` too (`-0x80000000` is the `Int` minimum, `-0x1U` is refused), and a hex one without a `-` is a bit pattern whose digits must fit the type's width (32 bits for `Int`). Use a wider type (`9999999999L` is an `Int64`) or a value in range; a decimal `Int` written up to `4294967295` stands for its 32-bit pattern, which the machine edit writes as hex.
+A decimal literal must lie within the type's range (`Int` is `-2147483648..2147483647`; a unary `-` on the literal makes it negative, and an unsigned literal cannot be negative unless it is zero), a hex one under a `-` too (`-0x80000000` is the `Int` minimum, `-0x1U` is refused), and a hex one without a `-` is a bit pattern whose digits must fit the type's width (32 bits for `Int`). Use a wider type (`9999999999L` is an `Int64`) or a value in range; a decimal `Int` written up to `4294967295` stands for its 32-bit pattern, which the machine edit writes as hex. Any other one gets a `"maybe"` edit that writes it as a number that holds it, unless an `Int` is wanted there: `9999999999L`, or `9999999999.0` where a `Double` is wanted.
 
 ```pion before
 pub fn hash_seed() -> Int {
