@@ -447,6 +447,10 @@ int32_t pion_simd_find_ctrl_or2_bytes(void *b, int32_t start, int32_t end, int32
 int32_t pion_simd_find_range_bytes(void *h, int32_t hs, int32_t he, void *n, int32_t ns, int32_t ne) { (void)h; (void)hs; (void)he; (void)n; (void)ns; (void)ne; return 0; }
 uint32_t pion_simd_crc32_ieee_bytes(uint32_t crc, void *b, int32_t start, int32_t end) { (void)b; (void)start; (void)end; return crc; }
 uint32_t pion_simd_crc32c_bytes(uint32_t crc, void *b, int32_t start, int32_t end) { (void)b; (void)start; (void)end; return crc; }
+void pion_simd_blake3_hash4_chunks(void *k, void *d, int32_t off, uint64_t ctr, uint32_t flags, void *out) { (void)k; (void)d; (void)off; (void)ctr; (void)flags; (void)out; }
+int32_t pion_simd_teddy_find1_bytes(void *h, int32_t s, int32_t e, void *m) { (void)h; (void)s; (void)e; (void)m; return -1; }
+int32_t pion_simd_teddy_find2_bytes(void *h, int32_t s, int32_t e, void *m) { (void)h; (void)s; (void)e; (void)m; return -1; }
+int32_t pion_simd_csv_masks_bytes(void *d, int32_t s, int32_t e, int32_t dl, int32_t q, void *od, void *oq, void *ol, void *oc) { (void)d; (void)s; (void)e; (void)dl; (void)q; (void)od; (void)oq; (void)ol; (void)oc; return 0; }
 C
 cc -c "$T/fake/fake.c" -o "$T/fake/fake.o"
 rm -f "$T/fake/libpionrt_simd.a"

@@ -1,0 +1,375 @@
+// The block primitives (SPEC.md §4.2) against plain Pion loops, and BLAKE3 against its published vectors.
+
+fn rng(s : FixedArray[UInt64]) -> UInt64 {
+  let mut x = s[0]
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  s[0] = x
+  x
+}
+
+fn rn(s : FixedArray[UInt64], n : Int) -> Int {
+  ((rng(s) >> 11) % n.to_int64().to_uint64()).to_int()
+}
+
+fn mix(h : FixedArray[UInt64], v : UInt64) -> Unit {
+  h[0] = (h[0] ^ v) * 0x100000001B3UL
+  h[0] = h[0] ^ (h[0] >> 29)
+}
+
+fn rotr(x : UInt, n : Int) -> UInt { (x >> n) | (x << (32 - n)) }
+
+fn g(v : FixedArray[UInt], a : Int, b : Int, c : Int, d : Int, x : UInt, y : UInt) -> Unit {
+  v[a] = v[a] + v[b] + x
+  v[d] = rotr(v[d] ^ v[a], 16)
+  v[c] = v[c] + v[d]
+  v[b] = rotr(v[b] ^ v[c], 12)
+  v[a] = v[a] + v[b] + y
+  v[d] = rotr(v[d] ^ v[a], 8)
+  v[c] = v[c] + v[d]
+  v[b] = rotr(v[b] ^ v[c], 7)
+}
+
+/// One compression; `cv` is replaced by the new chaining value.
+fn compress(cv : FixedArray[UInt], m0 : FixedArray[UInt], ctr : UInt64, blen : UInt, flags : UInt) -> Unit {
+  let perm = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+  let v : FixedArray[UInt] = FixedArray::make(16, 0U)
+  let mut m : FixedArray[UInt] = FixedArray::make(16, 0U)
+  for i in 0..<16 { m[i] = m0[i] }
+  for i in 0..<8 { v[i] = cv[i] }
+  v[8] = 0x6A09E667U
+  v[9] = 0xBB67AE85U
+  v[10] = 0x3C6EF372U
+  v[11] = 0xA54FF53AU
+  v[12] = (ctr & 0xFFFFFFFFUL).to_uint()
+  v[13] = (ctr >> 32).to_uint()
+  v[14] = blen
+  v[15] = flags
+  for r in 0..<7 {
+    g(v, 0, 4, 8, 12, m[0], m[1])
+    g(v, 1, 5, 9, 13, m[2], m[3])
+    g(v, 2, 6, 10, 14, m[4], m[5])
+    g(v, 3, 7, 11, 15, m[6], m[7])
+    g(v, 0, 5, 10, 15, m[8], m[9])
+    g(v, 1, 6, 11, 12, m[10], m[11])
+    g(v, 2, 7, 8, 13, m[12], m[13])
+    g(v, 3, 4, 9, 14, m[14], m[15])
+    if r < 6 {
+      let n : FixedArray[UInt] = FixedArray::make(16, 0U)
+      for i in 0..<16 { n[i] = m[perm[i]] }
+      m = n
+    }
+  }
+  for i in 0..<8 { cv[i] = v[i] ^ v[i + 8] }
+}
+
+fn word(b : Bytes, p : Int) -> UInt {
+  b[p].to_int().to_uint() | (b[p + 1].to_int().to_uint() << 8) | (b[p + 2].to_int().to_uint() << 16) | (b[p + 3].to_int().to_uint() << 24)
+}
+
+fn ref_b3(key : Array[UInt], d : Bytes, off : Int, ctr : UInt64, flags : UInt) -> Array[UInt] {
+  let out : Array[UInt] = []
+  for c in 0..<4 {
+    let cv : FixedArray[UInt] = FixedArray::make(8, 0U)
+    for i in 0..<8 { cv[i] = key[i] }
+    for b in 0..<16 {
+      let m : FixedArray[UInt] = FixedArray::make(16, 0U)
+      for i in 0..<16 { m[i] = word(d, off + c * 1024 + b * 64 + i * 4) }
+      let f = flags | (if b == 0 { 1U } else { 0U }) | (if b == 15 { 2U } else { 0U })
+      compress(cv, m, ctr + c.to_int64().to_uint64(), 64U, f)
+    }
+    for i in 0..<8 { out.push(cv[i]) }
+  }
+  out
+}
+
+fn hit1(m : Bytes, b : Int) -> Bool { (m[b & 15].to_int() & m[16 + (b >> 4)].to_int()) != 0 }
+
+fn hit2(m : Bytes, b0 : Int, b1 : Int) -> Bool {
+  (m[b0 & 15].to_int() & m[16 + (b0 >> 4)].to_int() & m[32 + (b1 & 15)].to_int() & m[48 + (b1 >> 4)].to_int()) != 0
+}
+
+fn ref_t1(h : Bytes, s : Int, e : Int, m : Bytes) -> Int {
+  let mut i = s
+  while i < e {
+    if hit1(m, h[i].to_int()) { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fn ref_t2(h : Bytes, s : Int, e : Int, m : Bytes) -> Int {
+  let mut i = s
+  while i + 1 < e {
+    if hit2(m, h[i].to_int(), h[i + 1].to_int()) { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fn fill(s : FixedArray[UInt64], b : Bytes, kind : Int) -> Unit {
+  for i in 0..<b.length() {
+    let r = rn(s, 65536)
+    b[i] = (match kind {
+      0 => r & 255
+      1 => if (r & 15) == 0 { r >> 8 } else { 97 }
+      2 => 255
+      3 => 0
+      4 => match r % 7 { 0 => 44; 1 => 34; 2 => 10; 3 => 13; 4 => 0x8A; 5 => 0x8D; _ => 0xAC }
+      _ => if (r % 97) == 0 { r >> 8 } else { 65 + (r & 7) }
+    }).to_byte()
+  }
+}
+
+fn die(world : World, what : String) -> Unit {
+  io_println(world, "FAIL " + what)
+  panic("mismatch")
+}
+
+fn run_b3(world : World, s : FixedArray[UInt64], h : FixedArray[UInt64], iters : Int) -> Unit {
+  let ctrs = [0UL, 1UL, 0xFFFFFFFFUL, 0xFFFFFFFEUL, 0xFFFFFFFDUL, 0xFFFFFFFCUL, 0xFFFFFFFFFFFFFFFFUL, 0xFFFFFFFFFFFFFFFEUL,
+    0xFFFFFFFFFFFFFFFDUL, 0xFFFFFFFFFFFFFFFCUL, 0x7FFFFFFFFFFFFFFFUL, 0x7FFFFFFFUL, 0x80000000UL, 0x7FFFFFFDUL]
+  let flagset = [0U, 0xFFFFFFFFU, 16U, 32U, 64U, 1U, 2U, 3U, 0x80000000U, 0xFFFFFFFCU]
+  for it in 0..<iters {
+    let off = rn(s, 70)
+    let tail = if (it & 1) == 0 { 0 } else { rn(s, 70) }
+    let d = Bytes::new(off + 4096 + tail)
+    fill(s, d, it % 4)
+    let kl = 8 + rn(s, 5)
+    let key : FixedArray[UInt] = FixedArray::make(kl, 0U)
+    for i in 0..<kl { key[i] = rng(s).to_uint() }
+    let ol = 32 + rn(s, 9)
+    let out : FixedArray[UInt] = FixedArray::make(ol, 0xDEADBEEFU)
+    let ctr = if it < ctrs.length() { ctrs[it] } else { rng(s) }
+    let flags = if it % 3 == 0 { rng(s).to_uint() } else { flagset[it % flagset.length()] }
+    let k0 : Array[UInt] = []
+    for i in 0..<kl { k0.push(key[i]) }
+    let d0 = d.to_imm()
+    let want = ref_b3(k0, d, off, ctr, flags)
+    simd_blake3_hash4_chunks(key, d, off, ctr, flags, out)
+    for i in 0..<ol {
+      let w = if i < 32 { want[i] } else { 0xDEADBEEFU }
+      if out[i] != w { die(world, "b3 it=" + it.to_string() + " word " + i.to_string()) }
+      mix(h, out[i].to_uint64())
+    }
+    for i in 0..<kl { if key[i] != k0[i] { die(world, "b3 key changed") } }
+    if d.to_imm() != d0 { die(world, "b3 data changed") }
+    // ImmBytes operand, and the key's own array as the output.
+    let big : FixedArray[UInt] = FixedArray::make(40, 7U)
+    for i in 0..<8 { big[i] = key[i] }
+    simd_blake3_hash4_chunks(big, d0, off, ctr, flags, big)
+    for i in 0..<40 {
+      let w = if i < 32 { want[i] } else { 7U }
+      if big[i] != w { die(world, "b3 alias it=" + it.to_string() + " word " + i.to_string()) }
+    }
+  }
+}
+
+fn run_teddy(world : World, s : FixedArray[UInt64], h : FixedArray[UInt64], iters : Int) -> Unit {
+  let mut nh1 = 0
+  let mut nh2 = 0
+  for it in 0..<iters {
+    let n = if it % 5 == 4 { rn(s, 700) } else { rn(s, 100) }
+    let hay = Bytes::new(n)
+    fill(s, hay, [0, 1, 5, 5, 2, 3][it % 6])
+    let m1 = Bytes::new(32 + rn(s, 3))
+    let m2 = Bytes::new(64 + rn(s, 3))
+    // Buckets of literal bytes as a Teddy table, or random bits.
+    if it % 3 == 0 {
+      for i in 0..<m1.length() { m1[i] = (rng(s) & rng(s) & 255UL).to_int().to_byte() }
+      for i in 0..<m2.length() { m2[i] = (rng(s) & 255UL).to_int().to_byte() }
+    } else {
+      for k in 0..<(1 + rn(s, 8)) {
+        let b0 = rn(s, 256)
+        let b1 = if rn(s, 2) == 0 { 65 + rn(s, 8) } else { rn(s, 256) }
+        let bit = 1 << k
+        m1[b0 & 15] = (m1[b0 & 15].to_int() | bit).to_byte()
+        m1[16 + (b0 >> 4)] = (m1[16 + (b0 >> 4)].to_int() | bit).to_byte()
+        m2[b0 & 15] = (m2[b0 & 15].to_int() | bit).to_byte()
+        m2[16 + (b0 >> 4)] = (m2[16 + (b0 >> 4)].to_int() | bit).to_byte()
+        m2[32 + (b1 & 15)] = (m2[32 + (b1 & 15)].to_int() | bit).to_byte()
+        m2[48 + (b1 >> 4)] = (m2[48 + (b1 >> 4)].to_int() | bit).to_byte()
+      }
+    }
+    let ih = hay.to_imm()
+    let im1 = m1.to_imm()
+    let im2 = m2.to_imm()
+    let mut st = 0
+    while st <= n {
+      let mut e = n
+      let mut k = 0
+      while e >= st && k < 40 {
+        let w1 = ref_t1(hay, st, e, m1)
+        let g1 = if (e & 1) == 0 { simd_teddy_find1_bytes(hay, st, e, m1) } else { simd_teddy_find1_bytes(ih, st, e, im1) }
+        if g1 != w1 { die(world, "t1 it=" + it.to_string() + " st=" + st.to_string() + " e=" + e.to_string() + " got " + g1.to_string() + " want " + w1.to_string()) }
+        let w2 = ref_t2(hay, st, e, m2)
+        let g2 = if (e & 1) == 0 { simd_teddy_find2_bytes(ih, st, e, m2) } else { simd_teddy_find2_bytes(hay, st, e, im2) }
+        if g2 != w2 { die(world, "t2 it=" + it.to_string() + " st=" + st.to_string() + " e=" + e.to_string() + " got " + g2.to_string() + " want " + w2.to_string()) }
+        if w1 >= 0 { nh1 = nh1 + 1 }
+        if w2 >= 0 { nh2 = nh2 + 1 }
+        mix(h, g1.to_int64().to_uint64())
+        mix(h, g2.to_int64().to_uint64())
+        e = e - 1
+        k = k + 1
+      }
+      st = st + 1 + rn(s, 9)
+    }
+  }
+  io_println(world, "teddy hits " + nh1.to_string() + " " + nh2.to_string())
+}
+
+/// One match, or one pair, at every place from before `start` to past `end`, for every short length;
+/// `kind` 1 and 2 leave out one byte of the pair, and `kind` 3 puts a second match behind the first.
+fn run_edges(world : World, h : FixedArray[UInt64]) -> Unit {
+  let m1 = Bytes::new(32)
+  m1[0x9C & 15] = (8).to_byte()
+  m1[16 + (0x9C >> 4)] = (8).to_byte()
+  let m2 = Bytes::new(64)
+  m2[0x9C & 15] = (8).to_byte()
+  m2[16 + (0x9C >> 4)] = (8).to_byte()
+  m2[32 + (0xE3 & 15)] = (8).to_byte()
+  m2[48 + (0xE3 >> 4)] = (8).to_byte()
+  let mut calls = 0
+  for st in [0, 1, 13] {
+    for n in 0..<83 {
+      let e = st + n
+      let hay = Bytes::new(e + 2)
+      for i in 0..<hay.length() { hay[i] = (0x61).to_byte() }
+      for p in (if st > 0 { st - 1 } else { 0 })..<(e + 1) {
+        for kind in 0..<4 {
+          if kind != 1 { hay[p] = (0x9C).to_byte() }
+          if kind != 2 { hay[p + 1] = (if kind == 3 { 0x9C } else { 0xE3 }).to_byte() }
+          let w1 = ref_t1(hay, st, e, m1)
+          let w2 = ref_t2(hay, st, e, m2)
+          let g1 = simd_teddy_find1_bytes(hay, st, e, m1)
+          let g2 = simd_teddy_find2_bytes(hay, st, e, m2)
+          if g1 != w1 || g2 != w2 {
+            die(world, "edge st=" + st.to_string() + " e=" + e.to_string() + " p=" + p.to_string() + " kind=" + kind.to_string() + " got " + g1.to_string() + " " + g2.to_string() + " want " + w1.to_string() + " " + w2.to_string())
+          }
+          mix(h, (g1 * 1000 + g2).to_int64().to_uint64())
+          calls = calls + 1
+          hay[p] = (0x61).to_byte()
+          hay[p + 1] = (0x61).to_byte()
+        }
+      }
+    }
+  }
+  io_println(world, "edges " + calls.to_string())
+}
+
+fn bitmask(d : Bytes, p : Int, c : Int) -> UInt64 {
+  let mut r = 0UL
+  for k in 0..<64 { if d[p + k].to_int() == (c & 255) { r = r | (1UL << k) } }
+  r
+}
+
+fn run_csv(world : World, s : FixedArray[UInt64], h : FixedArray[UInt64], iters : Int) -> Unit {
+  for it in 0..<iters {
+    let n = rn(s, 520)
+    let d = Bytes::new(n)
+    fill(s, d, [4, 4, 0, 1][it % 4])
+    let st = rn(s, n + 1)
+    let e = if it % 3 == 0 { n } else { st + rn(s, n - st + 1) }
+    let dl = [44, 9, 59, 0x12C, -212, 10, 13, 34, 0, 255][it % 10]
+    let q = [34, 39, 0x522, -222, 44, 10, 255][it % 7]
+    let lens = [rn(s, 9), rn(s, 9), rn(s, 9), rn(s, 9)]
+    if it % 2 == 0 { for i in 0..<4 { lens[i] = 8 + rn(s, 2) } }
+    let outs : Array[FixedArray[UInt64]] = []
+    for i in 0..<4 { outs.push(FixedArray::make(lens[i], 0xA5A5A5A5A5A5A5A5UL)) }
+    let mut blocks = (e - st) / 64
+    for i in 0..<4 { if lens[i] < blocks { blocks = lens[i] } }
+    let got = if it % 2 == 0 {
+      simd_csv_masks_bytes(d, st, e, dl, q, outs[0], outs[1], outs[2], outs[3])
+    } else {
+      simd_csv_masks_bytes(d.to_imm(), st, e, dl, q, outs[0], outs[1], outs[2], outs[3])
+    }
+    if got != blocks { die(world, "csv blocks it=" + it.to_string() + " got " + got.to_string() + " want " + blocks.to_string()) }
+    let cs = [dl, q, 10, 13]
+    for i in 0..<4 {
+      for b in 0..<lens[i] {
+        let w = if b < blocks { bitmask(d, st + b * 64, cs[i]) } else { 0xA5A5A5A5A5A5A5A5UL }
+        if outs[i][b] != w { die(world, "csv it=" + it.to_string() + " out " + i.to_string() + " block " + b.to_string()) }
+        mix(h, w)
+      }
+    }
+    mix(h, got.to_int64().to_uint64())
+    // One array as all four outputs: the last store of each block wins (CR).
+    let one : FixedArray[UInt64] = FixedArray::make(9, 1UL)
+    let gb = simd_csv_masks_bytes(d, st, e, dl, q, one, one, one, one)
+    for b in 0..<gb { mix(h, one[b]) }
+    let two : FixedArray[UInt64] = FixedArray::make(9, 1UL)
+    let lf : FixedArray[UInt64] = FixedArray::make(9, 1UL)
+    let gc = simd_csv_masks_bytes(d, st, e, dl, q, two, two, lf, two)
+    for b in 0..<gc { mix(h, two[b] ^ (lf[b] * 3UL)) }
+    if gb != gc { die(world, "csv alias blocks") }
+  }
+}
+
+/// BLAKE3 of `n4 * 4096` bytes of `i % 251`: chunks through the primitive, parents through `compress`.
+fn b3_hash(n4 : Int, key : Array[UInt], flags : UInt) -> String {
+  let n = n4 * 4096
+  let d = Bytes::new(n)
+  for i in 0..<n { d[i] = (i % 251).to_byte() }
+  let k : FixedArray[UInt] = FixedArray::make(8, 0U)
+  for i in 0..<8 { k[i] = key[i] }
+  let cvs : Array[Array[UInt]] = []
+  for b in 0..<n4 {
+    let out : FixedArray[UInt] = FixedArray::make(32, 0U)
+    simd_blake3_hash4_chunks(k, d, b * 4096, (b * 4).to_int64().to_uint64(), flags, out)
+    for c in 0..<4 {
+      let cv : Array[UInt] = []
+      for i in 0..<8 { cv.push(out[c * 8 + i]) }
+      cvs.push(cv)
+    }
+  }
+  let mut level = cvs
+  while level.length() > 1 {
+    let next : Array[Array[UInt]] = []
+    let root = level.length() == 2
+    let mut i = 0
+    while i < level.length() {
+      let m : FixedArray[UInt] = FixedArray::make(16, 0U)
+      for j in 0..<8 { m[j] = level[i][j]; m[8 + j] = level[i + 1][j] }
+      let cv : FixedArray[UInt] = FixedArray::make(8, 0U)
+      for j in 0..<8 { cv[j] = key[j] }
+      compress(cv, m, 0UL, 64U, flags | 4U | (if root { 8U } else { 0U }))
+      let o : Array[UInt] = []
+      for j in 0..<8 { o.push(cv[j]) }
+      next.push(o)
+      i = i + 2
+    }
+    level = next
+  }
+  let sb = StringBuilder()
+  let hex = "0123456789abcdef"
+  for w in level[0] {
+    for b in 0..<4 {
+      let v = ((w >> (8 * b)) & 255U).to_int()
+      sb.write_byte(hex.code_unit_at(v >> 4).to_byte())
+      sb.write_byte(hex.code_unit_at(v & 15).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn main(world : World) -> Unit {
+  let s : FixedArray[UInt64] = FixedArray::make(1, 0x9E3779B97F4A7C15UL)
+  let h : FixedArray[UInt64] = FixedArray::make(1, 0xCBF29CE484222325UL)
+  let iv = [0x6A09E667U, 0xBB67AE85U, 0x3C6EF372U, 0xA54FF53AU, 0x510E527FU, 0x9B05688CU, 0x1F83D9ABU, 0x5BE0CD19U]
+  io_println(world, "b3 4096 " + b3_hash(1, iv, 0U))
+  io_println(world, "b3 8192 " + b3_hash(2, iv, 0U))
+  io_println(world, "b3 16384 " + b3_hash(4, iv, 0U))
+  let kb = "whats the Elvish word for friend".to_bytes()
+  let kw : Array[UInt] = []
+  for i in 0..<8 { kw.push(word(kb, i * 4)) }
+  io_println(world, "b3 keyed 4096 " + b3_hash(1, kw, 16U))
+  io_println(world, "b3 keyed 16384 " + b3_hash(4, kw, 16U))
+  run_b3(world, s, h, 60)
+  io_println(world, "b3 " + h[0].to_string())
+  run_edges(world, h)
+  run_teddy(world, s, h, 150)
+  io_println(world, "teddy " + h[0].to_string())
+  run_csv(world, s, h, 600)
+  io_println(world, "BLK_OK " + h[0].to_string())
+}

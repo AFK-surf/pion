@@ -2529,6 +2529,29 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   a null needle `pion_panic_oob(0, 0)`).
   The comparisons check the range of `a` in this way, then that of `b`, before reading either, and `simd_find_range_bytes` the range of `hay`, then that of `needle`.
   The `Bytes` search forms also accept `ImmBytes` arguments (haystack and needle).
+
+**Block-Level Portable SIMD Primitives (separate `pion_simd_blake3.o`, `pion_simd_teddy.o`, and `pion_simd_csv.o` archive members inside `libpionrt_simd.a` — `+0 B` in `libpionrt.a` and `+0 B` in binaries that do not call them — with file-local scalar QBE SSA fallbacks when `libpionrt_simd.a` is not linked, and fixed-width `+simd128` internal functions on Wasm32 with zero `relaxed-simd` and zero extra host imports under trap-panic; when a custom `$pion_panic_oob` import is declared, out-of-bounds checks invoke that import instead of trapping directly):**
+- `simd_blake3_hash4_chunks(key : FixedArray[UInt], data : Bytes, off : Int, ctr : UInt64, flags : UInt, out_cvs : FixedArray[UInt]) -> Unit` (`pion_simd_blake3_hash4_chunks`): computes the 4 chaining values (4 × 8 `UInt` words) for 4 contiguous 1024-byte BLAKE3 chunks in `data[off .. off + 4096)` (16 × 64-byte blocks per chunk, `CHUNK_START = 1U` ORed into `flags` on block 0, `CHUNK_END = 2U` ORed on block 15, counters `ctr .. ctr + 3`, `block_len = 64U`, initial chaining value `key[0..8)`), writing them sequentially to `out_cvs[0..32)`.
+  Accepts `ImmBytes` for `data`.
+  Before reading or writing, calls `pion_panic_oob` if `key.length() < 8`, `out_cvs.length() < 32`, `off < 0`, `data.length() < 4096`, or `off > data.length() - 4096`.
+  Native uses ARM64 NEON 4-way `uint32x4_t`, x86_64 baseline SSE2 4-way `__m128i` with runtime CPUID/XGETBV dispatch to SSSE3 and AVX2 `noinline` kernels, and a C scalar fallback.
+  Wasm32 uses fixed-width `i32x4` with `i8x16.shuffle` for 16- and 8-bit right rotates and `i32x4.shl`/`i32x4.shr_u` for 12- and 7-bit right rotates.
+- `simd_teddy_find1_bytes(hay : Bytes, start : Int, end : Int, masks32 : Bytes) -> Int` (`pion_simd_teddy_find1_bytes`): returns the leftmost `i` in `hay[start .. end)` with `(lo[b & 15] & hi[b >> 4]) != 0` (`lo = masks32[0..16)`, `hi = masks32[16..32)`), or `-1`.
+  Accepts `ImmBytes` for `hay` and `masks32`.
+  Panics via `pion_panic_oob` if `start < 0`, `end < start`, `end > hay.length()`, or `masks32.length() < 32`.
+  Native uses ARM64 NEON `vqtbl1q_u8` (16 bytes/step), x86_64 CPUID/XGETBV-dispatched AVX2 `vpshufb` (32 bytes/step) and SSSE3 `pshufb` (16 bytes/step), and a scalar fallback;
+  Wasm32 uses `i8x16.swizzle` + `i8x16.bitmask` + `i32.ctz`, bypassing SIMD for spans shorter than 16 bytes.
+- `simd_teddy_find2_bytes(hay : Bytes, start : Int, end : Int, masks64 : Bytes) -> Int` (`pion_simd_teddy_find2_bytes`): returns the leftmost `i` in `hay[start .. end)` with `i + 1 < end` and `(lo0[b0 & 15] & hi0[b0 >> 4] & lo1[b1 & 15] & hi1[b1 >> 4]) != 0` (`b0 = hay[i]`, `b1 = hay[i + 1]`, `masks64` split into four 16-byte tables `lo0`, `hi0`, `lo1`, `hi1`), or `-1` (including when `end - start < 2`).
+  Accepts `ImmBytes` for `hay` and `masks64`.
+  Panics via `pion_panic_oob` if `start < 0`, `end < start`, `end > hay.length()`, or `masks64.length() < 64`.
+  Native uses ARM64 NEON `vqtbl1q_u8` over overlapping 16-byte loads, x86_64 CPUID/XGETBV-dispatched AVX2/SSSE3, and a scalar fallback;
+  Wasm32 uses overlapping `v128.load(p + i)` and `v128.load(p + i + 1)` only while `i + 17 <= n`, followed by an exact scalar tail.
+- `simd_csv_masks_bytes(data : Bytes, start : Int, end : Int, delim : Int, quote : Int, out_delim : FixedArray[UInt64], out_quote : FixedArray[UInt64], out_lf : FixedArray[UInt64], out_cr : FixedArray[UInt64]) -> Int` (`pion_simd_csv_masks_bytes`): for each 64-byte block of `data[start .. end)`, packs four little-endian 64-bit structural bitmasks (bit `k` set when byte `k` equals `delim & 255`, `quote & 255`, `10`, or `13`).
+  Writes `blocks = min((end - start) / 64, min(out_delim.length(), out_quote.length(), out_lf.length(), out_cr.length()))` entries into `out_*[0..blocks)` and returns `blocks`.
+  Accepts `ImmBytes` for `data`.
+  Panics via `pion_panic_oob` if `start < 0`, `end < start`, or `end > data.length()`, and returns `0` immediately when `blocks == 0`.
+  Native uses ARM64 NEON (4 × 16 bytes), x86_64 baseline SSE2 (4 × 16 bytes) with CPUID/XGETBV-dispatched AVX2 (2 × 32 bytes), and a scalar fallback;
+  Wasm32 uses 4 × 16-byte `i8x16.eq` + `i8x16.bitmask` packed into 64-bit words.
 - Inline zero-runtime-byte readers: `b.read_i8(off : Int) -> Int8` (bounds-checked `loadsb`) and `b.read_f32_le(off : Int) -> Float` (overflow-safe `len >= 4 && off <=u len - 4` bounds-checked little-endian IEEE-754 `loads`)
 - `void*   pion_bytes_to_str(void *b);` (`b.to_string() -> String`)
 
@@ -4804,7 +4827,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `--json` prints `{"ok":true,"prefix":…,"slot":…,"os_arch":…,"pion_id":…,"cc_abi":…,"locks_hash":…,"key":…,"restore_prefix":…}`.
 - **Relocatable Zero-Env Layout & Default Target `"."`**: `pionc` locates itself via `argv[0]` / `$PATH`, resolves every symlink on that path (`pion_fs_canon_path`, falling back to the path as found;
   relative, absolute and multi-hop links) to the real executable, and resolves `<prefix>/bin/{pionc,qbe}`, `<prefix>/lib/{libpionrt.a,libpionrt_simd.a}`,
-  and `<prefix>/share/pion/{pion_wasm_rt.mjs,runtime/{pion_rt.{c,h},pion_math.c,pion_simd.c,pion_simd_strip.c,pion_simd_f32.c,pion_simd_bytes.c,pion_simd_crc32.c,pion_simd_crc32c.c}}` automatically without requiring `PION_*` environment variables (while still honouring explicit env overrides and in-tree `out/`).
+  and `<prefix>/share/pion/{pion_wasm_rt.mjs,runtime/{pion_rt.{c,h},pion_math.c,pion_simd.c,pion_simd_strip.c,pion_simd_f32.c,pion_simd_bytes.c,pion_simd_crc32.c,pion_simd_crc32c.c,pion_simd_blake3.c,pion_simd_teddy.c,pion_simd_csv.c}}` automatically without requiring `PION_*` environment variables (while still honouring explicit env overrides and in-tree `out/`).
   Optional Native RGBA8 SIMD runtime lookup order (disabled on `wasm32` or non-linking `--emit-obj`/`--emit-ssa`/`--emit-asm` builds, which emit self-contained scalar QBE SSA fallbacks;
   `--emit-staticlib` enables it when matched and embeds its ordinary `.o` members on demand only when an archived object contains `pion_simd_`): `$PION_RT_SIMD_LIB` (`0` or `none` disables;
   any other value must match the target and be complete, without auto-building)

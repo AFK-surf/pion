@@ -730,7 +730,7 @@ SIMD_MEMBERS=""
 if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
   # Separate archive members (one per optional kernel family) so a binary
   # links only the members whose symbols it references (+0 B otherwise).
-  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes pion_simd_crc32 pion_simd_crc32c; do
+  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes pion_simd_crc32 pion_simd_crc32c pion_simd_blake3 pion_simd_teddy pion_simd_csv; do
     [ -f "$RT_DIR/$_simd_member.c" ] || continue
     SIMD_MEMBERS="$SIMD_MEMBERS $_simd_member"
   done
@@ -867,7 +867,7 @@ if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
     # an ELF link drop the rest (Mach-O dead-strips per symbol already; COFF
     # keeps one unit, see above).
     _simd_member_flags=""
-    if [ "$_simd_member" = "pion_simd_bytes" ] && [ "$STRIP_MODE" = "elf" ] && [ "$_simd_is_win" -eq 0 ]; then
+    if { [ "$_simd_member" = "pion_simd_bytes" ] || [ "$_simd_member" = "pion_simd_teddy" ]; } && [ "$STRIP_MODE" = "elf" ] && [ "$_simd_is_win" -eq 0 ]; then
       _simd_member_flags="-ffunction-sections -fdata-sections"
     fi
     # shellcheck disable=SC2086
@@ -934,7 +934,11 @@ if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
       pion_sb_find_as2_avx2 pion_sb_find_co2_avx2 pion_sb_sub_avx2 \
       pion_sb_mismatch_avx2 pion_sb_chars_avx2 pion_sb_ones_popcnt \
       pion_f32v_lerp_avx2 pion_f32v_scaled_avx2 pion_f32v_floor_avx2 \
-      crc_blocks crc32c_hw; do
+      crc_blocks crc32c_hw \
+      pion_b3_hash4_ssse3 pion_b3_hash4_avx2 \
+      pion_teddy_find1_ssse3 pion_teddy_find1_avx2 \
+      pion_teddy_find2_ssse3 pion_teddy_find2_avx2 \
+      pion_csv_masks_avx2; do
       _strip_keep_syms="$_strip_keep_syms -K $_ksym"
     done
   fi
