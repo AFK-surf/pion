@@ -12826,6 +12826,402 @@ static void test_mt_arr_drop_map_hint_sibling_finalizer(void) {
     printf("[PASS] mt_arr_drop_map_hint_sibling_finalizer\n");
 }
 
+#ifdef _WIN32
+typedef HANDLE CtxOptTestThread;
+#define CTX_OPT_THREAD_RET DWORD WINAPI
+#define CTX_OPT_THREAD_ARG LPVOID
+#define CTX_OPT_THREAD_ZERO 0
+static CtxOptTestThread ctx_opt_spawn(DWORD (WINAPI *fn)(LPVOID), void *arg) {
+    HANDLE th = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    assert(th != NULL);
+    return th;
+}
+static void ctx_opt_join(CtxOptTestThread th) {
+    assert(WaitForSingleObject(th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(th);
+}
+static void ctx_opt_yield(void) { SwitchToThread(); }
+#else
+typedef pthread_t CtxOptTestThread;
+#define CTX_OPT_THREAD_RET void *
+#define CTX_OPT_THREAD_ARG void *
+#define CTX_OPT_THREAD_ZERO NULL
+static CtxOptTestThread ctx_opt_spawn(void *(*fn)(void *), void *arg) {
+    pthread_t th;
+    assert(pthread_create(&th, NULL, fn, arg) == 0);
+    return th;
+}
+static void ctx_opt_join(CtxOptTestThread th) {
+    assert(pthread_join(th, NULL) == 0);
+}
+static void ctx_opt_yield(void) { sched_yield(); }
+#endif
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(PION_TEST_NO_SLAB)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+#define CTX_OPT_ASSERT_SLAB_REUSE(a, b) assert((uintptr_t)(a) == (uintptr_t)(b))
+#else
+#define CTX_OPT_ASSERT_SLAB_REUSE(a, b) do { (void)(a); (void)(b); } while (0)
+#endif
+#else
+#define CTX_OPT_ASSERT_SLAB_REUSE(a, b) assert((uintptr_t)(a) == (uintptr_t)(b))
+#endif
+#else
+#define CTX_OPT_ASSERT_SLAB_REUSE(a, b) do { (void)(a); (void)(b); } while (0)
+#endif
+
+static _Atomic int64_t g_ctx_opt_drops = 0;
+
+static void ctx_opt_count_drop(void *p) {
+    (void)p;
+    atomic_fetch_add_explicit(&g_ctx_opt_drops, 1, memory_order_relaxed);
+}
+
+typedef struct {
+    int kind;
+    void *frozen;
+} CtxOptColdBoxEnv;
+
+static CTX_OPT_THREAD_RET ctx_opt_cold_box_worker(CTX_OPT_THREAD_ARG arg) {
+    CtxOptColdBoxEnv *e = (CtxOptColdBoxEnv *)arg;
+    uint64_t fz_u = (uint64_t)(uintptr_t)e->frozen;
+    uint64_t imm_u = (uint64_t)(uintptr_t)kImmortalHello;
+    uint64_t *b = NULL;
+    /* First Pion call on a cold thread (tls->slab == NULL) must be pion_box2_r. */
+    switch (e->kind) {
+    case 0:
+        b = (uint64_t *)pion_box2_r(0x1111ULL, 0x2222ULL, PION_TAG_STRUCT);
+        assert(b[0] == 0x1111ULL && b[1] == 0x2222ULL);
+        assert(TEST_HDR(b)->type_tag == PION_TAG_STRUCT);
+        assert(TEST_HDR(b)->owner_tid == (uint32_t)pion_cur_tid());
+        pion_rc_dec(b);
+        break;
+    case 1:
+        b = (uint64_t *)pion_box2_r(fz_u, 0ULL, PION_TAG_CLOSURE | (3u << 4) | (3u << 9));
+        assert(b[0] == fz_u && b[1] == 0ULL);
+        assert(atomic_load(&TEST_HDR(e->frozen)->shared_rc) >= 2u);
+        pion_rc_dec(b);
+        break;
+    case 2:
+        b = (uint64_t *)pion_box2_r(0ULL, imm_u, PION_TAG_CLOSURE | (3u << 4) | (3u << 9));
+        assert(b[0] == 0ULL && b[1] == imm_u && pion_str_len(kImmortalHello) == 14);
+        pion_rc_dec(b);
+        break;
+    case 3:
+        b = (uint64_t *)pion_box2_r(fz_u, imm_u, PION_TAG_CLOSURE | (3u << 4) | (3u << 9));
+        assert(b[0] == fz_u && b[1] == imm_u);
+        assert(atomic_load(&TEST_HDR(e->frozen)->shared_rc) >= 2u);
+        pion_rc_dec(b);
+        break;
+    case 4:
+        /* rc != 0 with dm == 0: caller releases the retained frozen ref. */
+        b = (uint64_t *)pion_box2_r(fz_u, imm_u, PION_TAG_CLOSURE | (3u << 9));
+        assert(b[0] == fz_u && b[1] == imm_u);
+        assert(atomic_load(&TEST_HDR(e->frozen)->shared_rc) >= 2u);
+        pion_rc_dec(e->frozen);
+        pion_rc_dec(b);
+        break;
+    default:
+        assert(0);
+    }
+    assert(pion_cur_tid() > 1u);
+
+    /* Warm pion_box2_r fast path (rc == 0 and rc != 0) + empty-freelist fallback. */
+    void *owned = pion_str_from_cstr("ctx_opt_owned_leaf_00001", 24);
+    uint64_t own_u = (uint64_t)(uintptr_t)owned;
+    uint64_t *bw_rc = (uint64_t *)pion_box2_r(own_u, fz_u, PION_TAG_CLOSURE | (3u << 4) | (3u << 9));
+    assert(bw_rc[0] == own_u && bw_rc[1] == fz_u);
+    assert(TEST_HDR(owned)->local_rc == 2u);
+    pion_rc_dec(bw_rc);
+    assert(TEST_HDR(owned)->local_rc == 1u);
+    uint64_t *bw_mv = (uint64_t *)pion_box2_r(own_u, 0x3333ULL, PION_TAG_CLOSURE | (1u << 4));
+    assert(bw_mv[0] == own_u && bw_mv[1] == 0x3333ULL);
+    pion_rc_dec(bw_mv);
+
+    pion_rt_trim_thread();
+    uint64_t *be_rc0 = (uint64_t *)pion_box2_r(0x4444ULL, 0x5555ULL, PION_TAG_STRUCT);
+    assert(be_rc0[0] == 0x4444ULL && be_rc0[1] == 0x5555ULL);
+    pion_rc_dec(be_rc0);
+    uint64_t *be_rc1 = (uint64_t *)pion_box2_r(fz_u, imm_u, PION_TAG_CLOSURE | (3u << 4) | (3u << 9));
+    assert(be_rc1[0] == fz_u && be_rc1[1] == imm_u);
+    pion_rc_dec(be_rc1);
+    pion_rt_trim_thread();
+    return CTX_OPT_THREAD_ZERO;
+}
+
+static void ctx_opt_check_map_hint_aba(void) {
+    void *m = pion_map_new(0);
+    void *k_stored = pion_str_from_cstr("ctx_opt_aba_key_alpha_01", 24);
+    assert(!(TEST_HDR(k_stored)->flags & PION_FLAG_IMMORTAL) && TEST_HDR(k_stored)->drop_fn == NULL);
+    pion_map_set(m, k_stored, 111);
+
+    /* (a) pion_rc_dec leaf recycle must invalidate tls->map_hint. */
+    void *k1 = pion_str_from_cstr("ctx_opt_aba_key_alpha_01", 24);
+    assert(k1 != k_stored && !(TEST_HDR(k1)->flags & PION_FLAG_IMMORTAL) && TEST_HDR(k1)->drop_fn == NULL);
+    int64_t out = 0;
+    assert(pion_map_try_get(m, k1, &out) == 1 && out == 111);
+    uintptr_t a1 = (uintptr_t)k1;
+    pion_rc_dec(k1);
+    void *k2 = pion_str_from_cstr("ctx_opt_aba_key_bravo_02", 24);
+    CTX_OPT_ASSERT_SLAB_REUSE(k2, a1);
+    out = -1;
+    assert(pion_map_try_get(m, k2, &out) == 0);
+    pion_rc_dec(k2);
+
+    /* (b) Direct pion_rc_dec_mask leaf recycle must invalidate tls->map_hint. */
+    void *k3 = pion_str_from_cstr("ctx_opt_aba_key_alpha_01", 24);
+    assert(k3 != k_stored && TEST_HDR(k3)->drop_fn == NULL);
+    assert(pion_map_try_get(m, k3, &out) == 1 && out == 111);
+    uintptr_t a3 = (uintptr_t)k3;
+    void *slots[2] = { k3, NULL };
+    pion_rc_dec_mask(slots, 0x1ULL);
+    void *k4 = pion_str_from_cstr("ctx_opt_aba_key_charl_03", 24);
+    CTX_OPT_ASSERT_SLAB_REUSE(k4, a3);
+    out = -1;
+    assert(pion_map_try_get(m, k4, &out) == 0);
+    pion_rc_dec(k4);
+
+    /* (c) Box drop mask (pion_destroy_tls -> pion_rc_mask_tls) leaf recycle. */
+    void *k5 = pion_str_from_cstr("ctx_opt_aba_key_alpha_01", 24);
+    assert(k5 != k_stored && TEST_HDR(k5)->drop_fn == NULL);
+    void *bx = pion_box2_r((uint64_t)(uintptr_t)k5, 0ULL, PION_TAG_CLOSURE | (1u << 4));
+    assert(pion_map_try_get(m, k5, &out) == 1 && out == 111);
+    uintptr_t a5 = (uintptr_t)k5;
+    pion_rc_dec(bx);
+    void *k6 = pion_str_from_cstr("ctx_opt_aba_key_delta_04", 24);
+    CTX_OPT_ASSERT_SLAB_REUSE(k6, a5);
+    out = -1;
+    assert(pion_map_try_get(m, k6, &out) == 0);
+    pion_rc_dec(k6);
+
+    pion_rc_dec(m);
+    pion_rc_dec(k_stored);
+}
+
+static CTX_OPT_THREAD_RET ctx_opt_map_hint_aba_worker(CTX_OPT_THREAD_ARG arg) {
+    (void)arg;
+    ctx_opt_check_map_hint_aba();
+    pion_rt_trim_thread();
+    return CTX_OPT_THREAD_ZERO;
+}
+
+typedef struct {
+    _Atomic int phase;
+} CtxOptTrimEnv;
+
+static CTX_OPT_THREAD_RET ctx_opt_trim_leaf_worker(CTX_OPT_THREAD_ARG arg) {
+    CtxOptTrimEnv *e = (CtxOptTrimEnv *)arg;
+    void *leaves[64];
+    void *mslots[16];
+    void *boxes[16];
+    for (int i = 0; i < 64; i++) {
+        leaves[i] = pion_alloc_uninit(16, PION_TAG_STRUCT, NULL);
+        ((uint64_t *)leaves[i])[0] = (uint64_t)i;
+    }
+    for (int i = 0; i < 16; i++) {
+        mslots[i] = pion_alloc_uninit(16, PION_TAG_STRUCT, NULL);
+        ((uint64_t *)mslots[i])[0] = (uint64_t)(100 + i);
+        void *c = pion_alloc_uninit(16, PION_TAG_STRUCT, NULL);
+        ((uint64_t *)c)[0] = (uint64_t)(200 + i);
+        boxes[i] = pion_box2_r((uint64_t)(uintptr_t)c, (uint64_t)i, PION_TAG_CLOSURE | (1u << 4));
+    }
+
+    /* Wait for main thread to call pion_rt_trim(), setting this thread's trim_pending. */
+    atomic_store_explicit(&e->phase, 1, memory_order_release);
+    while (atomic_load_explicit(&e->phase, memory_order_acquire) < 2) ctx_opt_yield();
+
+    for (int i = 0; i < 64; i++) {
+        assert(((uint64_t *)leaves[i])[0] == (uint64_t)i);
+        pion_rc_dec(leaves[i]);
+    }
+    for (int i = 0; i < 16; i++) assert(((uint64_t *)mslots[i])[0] == (uint64_t)(100 + i));
+    pion_rc_dec_mask(mslots, 0xFFFFULL);
+    for (int i = 0; i < 16; i++) {
+        uint64_t *bp = (uint64_t *)boxes[i];
+        assert(bp[1] == (uint64_t)i && ((uint64_t *)(uintptr_t)bp[0])[0] == (uint64_t)(200 + i));
+        pion_rc_dec(boxes[i]);
+    }
+
+    /* Concurrent leaf alloc/dec/dec_mask while main thread trims repeatedly. */
+    for (int round = 0; round < 64; round++) {
+        void *batch[8];
+        for (int j = 0; j < 8; j++) {
+            batch[j] = pion_alloc_uninit(24, PION_TAG_STRUCT, NULL);
+            ((uint64_t *)batch[j])[0] = (uint64_t)(round * 8 + j);
+        }
+        for (int j = 0; j < 4; j++) {
+            assert(((uint64_t *)batch[j])[0] == (uint64_t)(round * 8 + j));
+            pion_rc_dec(batch[j]);
+        }
+        for (int j = 4; j < 8; j++) {
+            assert(((uint64_t *)batch[j])[0] == (uint64_t)(round * 8 + j));
+        }
+        pion_rc_dec_mask(batch, 0xF0ULL);
+        void *b = pion_box2_r((uint64_t)round, 0ULL, PION_TAG_STRUCT);
+        assert(((uint64_t *)b)[0] == (uint64_t)round);
+        pion_rc_dec(b);
+        if ((round & 7) == 7) pion_rt_trim_thread();
+    }
+    pion_rt_trim_thread();
+    atomic_store_explicit(&e->phase, 3, memory_order_release);
+    return CTX_OPT_THREAD_ZERO;
+}
+
+typedef struct {
+    uint64_t task_tid;
+    void *frozen;
+    void *b_rc0;
+    void *b_rc_own;
+    void *b_rc_frz;
+    void *leaf_dec;
+    void *leaf_mask;
+    void *map;
+    void *map_key;
+} CtxOptMigrateEnv;
+
+static CTX_OPT_THREAD_RET ctx_opt_migrate_producer(CTX_OPT_THREAD_ARG arg) {
+    CtxOptMigrateEnv *e = (CtxOptMigrateEnv *)arg;
+    e->task_tid = pion_rc_new_tid();
+    pion_rc_set_tid(e->task_tid);
+    uint32_t tid32 = (uint32_t)e->task_tid;
+
+    e->map = pion_map_new(0);
+    e->map_key = pion_str_from_cstr("ctx_opt_mig_key_alpha_01", 24);
+    pion_map_set(e->map, e->map_key, 222);
+
+    e->leaf_dec = pion_str_from_cstr("ctx_opt_mig_key_alpha_01", 24);
+    e->leaf_mask = pion_str_from_cstr("ctx_opt_mig_key_alpha_01", 24);
+    e->b_rc0 = pion_box2_r(0xAAA1ULL, 0xBBB2ULL, PION_TAG_STRUCT);
+    e->b_rc_own = pion_box2_r((uint64_t)(uintptr_t)e->leaf_dec, (uint64_t)(uintptr_t)kImmortalHello,
+                              PION_TAG_CLOSURE | (3u << 4) | (3u << 9));
+    e->b_rc_frz = pion_box2_r((uint64_t)(uintptr_t)e->frozen, 0ULL,
+                              PION_TAG_CLOSURE | (3u << 4) | (3u << 9));
+    assert(TEST_HDR(e->b_rc0)->owner_tid == tid32);
+    assert(TEST_HDR(e->b_rc_own)->owner_tid == tid32);
+    assert(TEST_HDR(e->b_rc_frz)->owner_tid == tid32);
+    assert(TEST_HDR(e->leaf_dec)->owner_tid == tid32);
+    assert(TEST_HDR(e->leaf_mask)->owner_tid == tid32);
+    assert(TEST_HDR(e->leaf_dec)->local_rc == 2u);
+
+    pion_rc_set_tid(0);
+    pion_rt_trim_thread();
+    return CTX_OPT_THREAD_ZERO;
+}
+
+static CTX_OPT_THREAD_RET ctx_opt_migrate_consumer(CTX_OPT_THREAD_ARG arg) {
+    CtxOptMigrateEnv *e = (CtxOptMigrateEnv *)arg;
+    uint32_t tid32 = (uint32_t)e->task_tid;
+    pion_rc_set_tid(e->task_tid);
+
+    /* Cold thread with migrated task tid calls pion_box2_r (rc != 0 and rc == 0). */
+    uint64_t *b_cold = (uint64_t *)pion_box2_r((uint64_t)(uintptr_t)e->leaf_mask,
+                                               (uint64_t)(uintptr_t)e->frozen,
+                                               PION_TAG_CLOSURE | (3u << 4) | (3u << 9));
+    assert(TEST_HDR(b_cold)->owner_tid == tid32);
+    assert(TEST_HDR(e->leaf_mask)->local_rc == 2u);
+    uint64_t *b_warm = (uint64_t *)pion_box2_r(0xCCC3ULL, 0xDDD4ULL, PION_TAG_STRUCT);
+    assert(TEST_HDR(b_warm)->owner_tid == tid32);
+    assert(b_warm[0] == 0xCCC3ULL && b_warm[1] == 0xDDD4ULL);
+    assert(((uint64_t *)e->b_rc0)[0] == 0xAAA1ULL && ((uint64_t *)e->b_rc0)[1] == 0xBBB2ULL);
+
+    pion_rc_dec(b_cold);
+    pion_rc_dec(b_warm);
+    pion_rc_dec(e->b_rc0);
+    pion_rc_dec(e->b_rc_own);
+    pion_rc_dec(e->b_rc_frz);
+    assert(TEST_HDR(e->leaf_dec)->local_rc == 1u);
+    assert(TEST_HDR(e->leaf_mask)->local_rc == 1u);
+
+    int64_t out = 0;
+    assert(pion_map_try_get(e->map, e->leaf_dec, &out) == 1 && out == 222);
+    uintptr_t a_dec = (uintptr_t)e->leaf_dec;
+    pion_rc_dec(e->leaf_dec);
+    void *r1 = pion_str_from_cstr("ctx_opt_mig_key_bravo_02", 24);
+    CTX_OPT_ASSERT_SLAB_REUSE(r1, a_dec);
+    out = -1;
+    assert(pion_map_try_get(e->map, r1, &out) == 0);
+    pion_rc_dec(r1);
+
+    assert(pion_map_try_get(e->map, e->leaf_mask, &out) == 1 && out == 222);
+    uintptr_t a_mask = (uintptr_t)e->leaf_mask;
+    void *ms[2] = { e->leaf_mask, NULL };
+    pion_rc_dec_mask(ms, 0x1ULL);
+    void *r2 = pion_str_from_cstr("ctx_opt_mig_key_charl_03", 24);
+    CTX_OPT_ASSERT_SLAB_REUSE(r2, a_mask);
+    out = -1;
+    assert(pion_map_try_get(e->map, r2, &out) == 0);
+    pion_rc_dec(r2);
+
+    pion_rc_dec(e->map);
+    pion_rc_dec(e->map_key);
+    pion_rc_set_tid(0);
+    pion_rt_trim_thread();
+    return CTX_OPT_THREAD_ZERO;
+}
+
+static void test_mt_ctx_opt_box_and_leaf_dec(void) {
+    assert(pion_mt_flag != 0u);
+    pion_rt_trim_thread();
+    pion_rt_trim();
+    int64_t st0[10] = {0}, st1[10] = {0};
+    pion_rt_allocator_stats(st0, 10);
+
+    atomic_store(&g_ctx_opt_drops, 0);
+    void *fz = pion_alloc(16, PION_TAG_STRUCT, ctx_opt_count_drop);
+    pion_rc_freeze(fz);
+    uint32_t s0 = atomic_load(&TEST_HDR(fz)->shared_rc);
+
+    /* 1. Cold threads whose first Pion call is pion_box2_r (rc == 0 and rc != 0). */
+    CtxOptColdBoxEnv cold_envs[5];
+    CtxOptTestThread cold_ths[5];
+    for (int i = 0; i < 5; i++) {
+        cold_envs[i].kind = i;
+        cold_envs[i].frozen = fz;
+        cold_ths[i] = ctx_opt_spawn(ctx_opt_cold_box_worker, &cold_envs[i]);
+    }
+    for (int i = 0; i < 5; i++) ctx_opt_join(cold_ths[i]);
+    assert(atomic_load(&TEST_HDR(fz)->shared_rc) == s0 && atomic_load(&g_ctx_opt_drops) == 0);
+
+    /* 2. MT pion_rc_dec & pion_rc_dec_mask leaf recycle invalidates tls->map_hint. */
+    CtxOptTestThread aba_th = ctx_opt_spawn(ctx_opt_map_hint_aba_worker, NULL);
+    ctx_opt_join(aba_th);
+
+    /* 3. trim_pending set + concurrent trim while releasing MT leaf objects. */
+    CtxOptTrimEnv trim_env;
+    atomic_init(&trim_env.phase, 0);
+    CtxOptTestThread trim_th = ctx_opt_spawn(ctx_opt_trim_leaf_worker, &trim_env);
+    while (atomic_load_explicit(&trim_env.phase, memory_order_acquire) < 1) ctx_opt_yield();
+    pion_rt_trim();
+    atomic_store_explicit(&trim_env.phase, 2, memory_order_release);
+    while (atomic_load_explicit(&trim_env.phase, memory_order_acquire) < 3) {
+        pion_rt_trim();
+        pion_rt_trim_thread();
+        ctx_opt_yield();
+    }
+    ctx_opt_join(trim_th);
+
+    /* 4. Migrated task (pion_rc_new_tid / pion_rc_set_tid) across threads. */
+    CtxOptMigrateEnv mig_env;
+    memset(&mig_env, 0, sizeof(mig_env));
+    mig_env.frozen = fz;
+    CtxOptTestThread prod_th = ctx_opt_spawn(ctx_opt_migrate_producer, &mig_env);
+    ctx_opt_join(prod_th);
+    CtxOptTestThread cons_th = ctx_opt_spawn(ctx_opt_migrate_consumer, &mig_env);
+    ctx_opt_join(cons_th);
+    assert(atomic_load(&TEST_HDR(fz)->shared_rc) == s0 && atomic_load(&g_ctx_opt_drops) == 0);
+
+    /* 5. Clean up and verify live_objects delta is strictly zero. */
+    pion_rc_dec(fz);
+    assert(atomic_load(&g_ctx_opt_drops) == 1);
+    pion_rt_trim_thread();
+    pion_rt_trim();
+    pion_rt_allocator_stats(st1, 10);
+    assert(st1[9] == st0[9]);
+    printf("[PASS] mt_ctx_opt_box_and_leaf_dec (cold box2_r/map_hint ABA/trim_pending/migrate tid/live_objects=%" PRId64 ")\n",
+           st1[9]);
+}
+
 #ifndef _WIN32
 typedef struct {
     const char *path;
@@ -18627,6 +19023,7 @@ int main(int argc, char **argv) {
     test_arr_new_zero_flag();
     test_mt_local_map_hint();
     test_mt_arr_drop_map_hint_sibling_finalizer();
+    test_mt_ctx_opt_box_and_leaf_dec();
     test_child_checks(argv[0]);
     test_rc_owner_strbuf_take();
     test_zero_copy_fs_read_and_chan_closed(argc, argv);

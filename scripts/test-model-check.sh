@@ -166,6 +166,8 @@ check_slab() {
     run_case slab-inbox-two-senders mc_slab_inbox 0 "$@" -DMC_OWNER_LOOKS -DMC_SENDERS=2u
     run_case slab-inbox-heir mc_slab_inbox 0 "$@"
     run_case slab-inbox-new-heir mc_slab_inbox 0 "$@" -DMC_NEW_LISTS
+    run_case slab-bump-ctx-opt mc_slab 0 "$@" -DPION_CTX_OPT=1
+    run_case slab-inbox-ctx-opt mc_slab_inbox 0 "$@" -DMC_OWNER_LOOKS -DPION_CTX_OPT=1
     # Stress runs seldom hit the few instructions these leave open.
     [ "$engine" = genmc ] || return 0
     run_case mutant-7 mc_slab_inbox 7 "$@" -DMC_NEW_LISTS
