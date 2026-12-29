@@ -159,6 +159,9 @@ The number of arguments or type arguments does not match the declaration.
 
 Built-in constructors follow `SPEC.md`: some take no argument (`Array::new()`, `Map::new()`, `StringBuilder::new()`), some take one optional argument (`Bytes::new([len])`, `Channel::new([cap])`), and some require one (`Mutex::new(v)`, `AtomicInt::new(v)`, `Array::with_capacity(cap)`).
 A built-in generic type takes its declared number of type arguments, such as one for `Array[T]` and two for `Map[K, V]`.
+User-defined `struct` and `enum` types, built-in scalar types (including `Ptr`), and type parameters must also match their declared type parameter count.
+When a non-generic type is given extra type arguments (for example `Ptr[Float]`, `Int[String]`, or `Color[Int]`), the compiler emits a machine-applicable edit that removes the extra `[...]` list (`Ptr[Float]` -> `Ptr`).
+When a generic type is missing type arguments, no edit is emitted because the compiler does not guess them; supply the type parameters named in the hint.
 
 For a built-in method, count only the arguments inside the parentheses. Supply missing values in the declared order. If an argument is extra, decide which expression belongs in the call and preserve any required side effects in a separate statement. The compiler cannot infer that intent and supplies no automatic edit.
 

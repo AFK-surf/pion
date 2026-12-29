@@ -905,6 +905,7 @@ bench "bench name" {
   A static trait method named like a variant of its enum target is `E_DUP_DEF` at the impl: `Type::m(...)`, and a bound's `T::m(...)` once monomorphized, always build the variant.
   (One named like an inherent method is reached through a bound, while `Type::m(...)` picks the inherent method.)
   A built-in generic container in a type position takes its type arguments (`Array[T]`, `FixedArray[T]`, `ImmArray[T]`, `Option[T]`, `Channel[T]`, `Mutex[T]`, `Map[K, V]`, `Result[T, E]`): a bare `Array` or a short `Map[K]` is `E_ARITY_MISMATCH` (it used to stand for `Array[<error>]` with no diagnostic).
+  The same `E_ARITY_MISMATCH` check applies to user `struct` and `enum` types, built-in scalar types (such as `Int` and `Ptr`), and generic type parameters (`T`): a missing or extra type argument is rejected instead of being ignored.
   The target of an `impl Trait for T` of a user trait is a type without type parameters (a struct, an enum, `Int`, `String`, `Bytes`, ...): user traits have no generic impls yet, so a generic struct or enum or a built-in container (`Array`, `FixedArray`, `Map`, `Option`, `Result`, ...) is `E_TYPE_MISMATCH` as a target, bare (`impl Tr for Box`) or instantiated (`impl Tr for Box[Int]`).
   User-trait `impl` declarations obey an orphan rule and same-package uniqueness (mirroring built-in `Eq`): `impl Trait for T` may only be declared in the package that declares `Trait` or the package that declares `T`;
   built-in types (`Int`, `Int64`, `Float`, `Float32`, `Bool`, `String`, `StrView`, `Bytes`, ...) may only receive `impl Trait for T` in the package that declares `Trait`, and violating the orphan rule is `E_TYPE_MISMATCH`.
@@ -1093,9 +1094,10 @@ bench "bench name" {
     A use at a known type that cannot reach where the container is created is `E_MISSING_TYPE`, as for what a stored closure returns (`let f = fn() { [] }`): give the container a typed binding.
     So is an operation on an element whose type is not known yet (`xs[0] + xs[1]`, `xs[0].name`).
     A container whose elements nothing reads needs no type (`[].length()`, `for x in []`, `let _ = Map([])`): its element type is `Int`.
-    The half of an `Option` or `Result` that nothing shows (`None`, the error type of `Ok(4)`) may stay open in a value.
+    The unconstructed half of a `Result` (the error type of `Ok(4)`, the ok type of `Err(e)`) may stay open in a value.
     That value can then be read at several types (`for r in [Ok(4)]`); a container inside it cannot.
-    A name for that half (`match Ok(4) { Ok(n) => n; Err(e) => .. }`) may be passed on, captured, or used at a known type (`log(e)`, `e + "!"`), each time at another one.
+    An open `Option` (`None`, including inside `Ok(None)`, `Err(None)`, tuples, arrays, structs, blocks, and `==`/`!=`/`physical_equal` comparisons) settles its `Option` slot on the binding's first concrete use, while leaving any unconstructed `Result` half open.
+    A name for an open `Result` half (`match Ok(4) { Ok(n) => n; Err(e) => .. }`) may be passed on, captured, or used at a known type (`log(e)`, `e + "!"`), each time at another one.
     An operation that picks its code by the type of such a name (`e.length()`, `e.code`, `e[0]`, `e(1)`, `e == e`, `"\{e}"`, `e?`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait other than `Eq` or `Send`) is `E_MISSING_TYPE`, unless a later assignment shows the type (`r = Err("a")` for `let mut r = Ok(4)`).
     `e(1)` is such an operation even where a function is called `e`: a call passes over a local that is no function, so what it calls depends on the type.
     All of this is decided by the type checker: code generation never picks a layout for an unknown element type and stops the build instead.

@@ -37,18 +37,60 @@ fn tcf_attach(cr : CheckedPackage, sources : Array[String]) -> Unit {
     let reports : Map[Int64, Int] = Map([])
     for k, d in cr.diagnostics {
       let sp = span_new(d.file, d.line, d.col)
-      if d.file == file.path && (d.code == "E_AMBIGUOUS_TRAIT_METHOD" || d.code == "E_MISSING_TYPE") && texts.contains(span_key(sp)) {
+      if d.file == file.path && (d.code == "E_AMBIGUOUS_TRAIT_METHOD" || d.code == "E_MISSING_TYPE" || d.code == "E_ARITY_MISMATCH") && texts.contains(span_key(sp)) {
         wanted.set(stub_loc_key(d.line, d.col), sp)
         reports.set(stub_loc_key(d.line, d.col), k)
       }
     }
     if wanted.length() == 0 { continue }
-    guard parse_edit_ranges(file.path, sources[i], wanted) is Some(trace) else { continue }
+    let need_parse = {
+      let mut any = false
+      for key in wanted.keys() {
+        if wanted.get(key) is Some(sp) && texts.get(span_key(sp)) is Some(text) && !text.starts_with("@ty_path:") {
+          any = true
+          break
+        }
+      }
+      any
+    }
+    let trace_opt = if need_parse { parse_edit_ranges(file.path, sources[i], wanted) } else { None }
     let starts = lint_line_starts(sources[i])
-    for key in trace.ranges.keys() {
+    for key in wanted.keys() {
       guard wanted.get(key) is Some(sp) && texts.get(span_key(sp)) is Some(text) else { continue }
+      let idx = reports.get(key).unwrap_or(-1)
+      if text.starts_with("@drop_ty_args") || text.starts_with("@ty_path:") {
+        let shown = if text.starts_with("@drop_ty_args:") {
+          slice_str(text, 14, text.length())
+        } else if text.starts_with("@ty_path:") {
+          slice_str(text, 9, text.length())
+        } else {
+          ""
+        }
+        if shown != "" && idx >= 0 && idx < cr.diagnostics.length() {
+          let written = tcf_read_ty_path(sources[i], starts, sp)
+          if written != "" && written != shown {
+            let d = cr.diagnostics[idx]
+            cr.diagnostics[idx] = Diagnostic::{
+              ..d,
+              message: tcf_replace_ty_name(d.message, shown, written),
+              fixit: tcf_replace_ty_name(d.fixit, shown, written),
+            }
+          }
+        }
+        if text.starts_with("@drop_ty_args") {
+          match trace_opt {
+            Some(trace) =>
+              if tcf_drop_ty_args(sources[i], starts, trace, key, sp) is Some(e) {
+                tc_add_edit_at(cr.tc, idx, e)
+              }
+            None => ()
+          }
+        }
+        continue
+      }
+      guard trace_opt is Some(trace) else { continue }
       let edit = if text.starts_with("(") { tcf_type(sources[i], starts, trace, key, sp, text) } else { tcf_edit(sources[i], starts, trace, key, sp, text) }
-      if edit is Some(e) { tc_add_edit_at(cr.tc, reports.get(key).unwrap_or(-1), e) }
+      if edit is Some(e) { tc_add_edit_at(cr.tc, idx, e) }
     }
   }
 }
@@ -108,4 +150,48 @@ fn tcf_edit(src : String, starts : Array[Int], trace : ParseEditRanges, key : In
   let hi = lint_offset_to_line_col(starts, open + 1)
   let lo = lint_offset_to_line_col(starts, r.start)
   Some(text_edit_replace(sp.file, lo.line, lo.col, hi.line, hi.col, head + slice_str(src, r.start, end) + sep, "machine"))
+}
+
+///|
+fn tcf_read_ty_path(src : String, starts : Array[Int], sp : Span) -> String {
+  if sp.line <= 0 || sp.line > starts.length() { return "" }
+  let start = starts[sp.line - 1] + sp.col - 1
+  if start < 0 || start >= src.length() { return "" }
+  let mut i = start
+  while i < src.length() && is_ident_part(src.code_unit_at(i)) { i = i + 1 }
+  let mut end = i
+  let after = lint_skip_ws_and_comments(src, i)
+  if after + 1 < src.length() && src.code_unit_at(after) == 58 && src.code_unit_at(after + 1) == 58 {
+    let mut j = lint_skip_ws_and_comments(src, after + 2)
+    while j < src.length() && is_ident_part(src.code_unit_at(j)) { j = j + 1 }
+    if j > after + 2 { end = j }
+  }
+  slice_str(src, start, end)
+}
+
+///|
+fn tcf_replace_ty_name(s : String, old_name : String, new_name : String) -> String {
+  let s1 = s.replace("`" + old_name + "`", "`" + new_name + "`")
+  s1.replace("`" + old_name + "[", "`" + new_name + "[")
+}
+
+///|
+fn tcf_drop_ty_args(src : String, starts : Array[Int], trace : ParseEditRanges, key : Int64, sp : Span) -> Option[TextEdit] {
+  guard trace.ranges.get(key) is Some(r) else { return None }
+  if sp.line <= 0 || sp.line > starts.length() { return None }
+  let mut i = starts[sp.line - 1] + sp.col - 1
+  if i < r.start || i >= r.end { return None }
+  while i < r.end && is_ident_part(src.code_unit_at(i)) { i = i + 1 }
+  let after_name = lint_skip_ws_and_comments(src, i)
+  if after_name + 1 < r.end && src.code_unit_at(after_name) == 58 && src.code_unit_at(after_name + 1) == 58 {
+    i = lint_skip_ws_and_comments(src, after_name + 2)
+    while i < r.end && is_ident_part(src.code_unit_at(i)) { i = i + 1 }
+  }
+  let open = lint_skip_ws_and_comments(src, i)
+  if open >= r.end || src.code_unit_at(open) != 91 || r.end <= open + 1 || src.code_unit_at(r.end - 1) != 93 {
+    return None
+  }
+  let lo = lint_offset_to_line_col(starts, open)
+  let hi = lint_offset_to_line_col(starts, r.end)
+  Some(text_edit_replace(sp.file, lo.line, lo.col, hi.line, hi.col, "", "machine"))
 }

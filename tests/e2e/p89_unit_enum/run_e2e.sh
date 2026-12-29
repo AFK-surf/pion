@@ -482,8 +482,8 @@ set +e
 NEG_OUT=$("$PIONC" check --json "$TMP_DIR/p89_neg.pion")
 NEG_RC=$?
 set -e
-if [ "$NEG_RC" -eq 0 ] || ! printf '%s' "$NEG_OUT" | grep -q 'E_TYPE_MISMATCH'; then
-  echo "FAIL: expected E_TYPE_MISMATCH for Color[Int], got rc=$NEG_RC out=$NEG_OUT" >&2
+if [ "$NEG_RC" -eq 0 ] || ! printf '%s' "$NEG_OUT" | grep -q 'E_ARITY_MISMATCH'; then
+  echo "FAIL: expected E_ARITY_MISMATCH for Color[Int], got rc=$NEG_RC out=$NEG_OUT" >&2
   exit 1
 fi
 echo "p89_unit_enum negative Color[Int] check -> OK"

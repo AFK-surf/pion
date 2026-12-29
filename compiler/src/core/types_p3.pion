@@ -40,6 +40,7 @@ fn check_variant_args(
   subst : Map[String, Ty],
   subst_modes : Map[String, Int],
   dot : Bool,
+  soft_subst~ : Option[Map[String, Ty]] = None,
 ) -> Unit {
   let mark = tc.diagnostics.length()
   let first = if args.length() == v.field_tys.length() { 0 } else {
@@ -63,14 +64,28 @@ fn check_variant_args(
     let fnval_exp : Array[String] = []
     let mut fi = first
     while fi < args.length() && fi < v.field_tys.length() {
-      let exp_f = subst_ty_mask_unbound(v.field_tys[fi], tps, subst)
-      let aty = check_expr(tc, env, args[fi], Some(exp_f))
-      fnval_exp.push(if ty_has_unresolved(exp_f) { ty_to_string(exp_f) } else { "" })
+      let hard_exp_f = subst_ty_mask_unbound(v.field_tys[fi], tps, subst)
+      let mut used_soft_f = false
+      let exp_f = match soft_subst {
+        Some(ss) if ss.length() > 0 && ty_has_unresolved(hard_exp_f) => {
+          let sf = subst_ty_mask_unbound(v.field_tys[fi], tps, ss)
+          let filled = ty_fill_unresolved(hard_exp_f, sf)
+          if ty_to_string(filled) != ty_to_string(hard_exp_f) {
+            used_soft_f = true
+            filled
+          } else {
+            hard_exp_f
+          }
+        }
+        _ => hard_exp_f
+      }
+      let aty = check_expr_soft(tc, env, args[fi], Some(exp_f), used_soft_f)
+      fnval_exp.push(if ty_has_unresolved(hard_exp_f) { ty_to_string(hard_exp_f) } else { "" })
       checked_atys.push(aty)
       unify_tparams_m(v.field_tys[fi], aty, subst, subst_modes, 1)
       let exp_f2 = subst_ty(v.field_tys[fi], subst)
       if !ty_compat(exp_f2, aty) &&
-        !(ty_has_unresolved(exp_f) && tc_expr_has_generic_fn_value(tc, env, args[fi])) {
+        !(ty_has_unresolved(hard_exp_f) && tc_expr_has_generic_fn_value(tc, env, args[fi])) {
         tc_err_ty(tc, env, args[fi], msg, exp_f2, aty, "pass a value of type `" + ty_to_string(exp_f2) + "`")
         if tc_last_sources(tc, sp) is Some(out) { let _ = src_payload(tc, out, owner, v.name, fi, aty, exp_f2) }
       }
@@ -125,6 +140,7 @@ fn check_variant_ctor(
   sp : Span,
   written~ : String = "",
   path_at~ : Span = EMPTY_SPAN,
+  soft_exp~ : Bool = false,
 ) -> Ty {
   if sp.line > 0 {
     rm_set_flag(tc.resolved_method_calls, sp, RM_TAG_CTOR)
@@ -146,9 +162,13 @@ fn check_variant_ctor(
       return TError
     }
     if args.length() != held { tc_variant_arity_err(tc, sp, vname, held, args.length()) }
-    let exp_inner : Option[Ty] = match expected {
-      Some(TOption(inner)) => Some(inner)
-      _ => None
+    let exp_inner : Option[Ty] = if soft_exp && vname == "None" {
+      None
+    } else {
+      match expected {
+        Some(TOption(inner)) => Some(inner)
+        _ => None
+      }
     }
     if vname == "None" {
       if tc.record_analyze {
@@ -168,7 +188,7 @@ fn check_variant_ctor(
       return rty
     }
     let aty = if args.length() >= 1 {
-      check_expr(tc, env, args[0], exp_inner)
+      check_expr_soft(tc, env, args[0], exp_inner, soft_exp)
     } else {
       TError
     }
@@ -207,7 +227,7 @@ fn check_variant_ctor(
     }
     if vname == "Ok" {
       let oty = if args.length() >= 1 {
-        check_expr(tc, env, args[0], exp_ok)
+        check_expr_soft(tc, env, args[0], exp_ok, soft_exp)
       } else {
         TError
       }
@@ -225,7 +245,7 @@ fn check_variant_ctor(
       return rty
     } else {
       let ety = if args.length() >= 1 {
-        check_expr(tc, env, args[0], exp_err)
+        check_expr_soft(tc, env, args[0], exp_err, soft_exp)
       } else {
         TError
       }
@@ -273,17 +293,25 @@ fn check_variant_ctor(
       let is_generic = einfo.decl.type_params.length() > 0
       let subst : Map[String, Ty] = Map([])
       let subst_modes : Map[String, Int] = Map([])
+      let mut soft_subst_opt : Option[Map[String, Ty]] = None
       if is_generic {
         match expected {
           Some(TEnum(en, eargs)) =>
             if en == resolved_enum {
+              let target_subst = if soft_exp {
+                let ss : Map[String, Ty] = Map([])
+                soft_subst_opt = Some(ss)
+                ss
+              } else {
+                subst
+              }
               let mut k = 0
               while k < einfo.decl.type_params.length() && k < eargs.length() {
                 match eargs[k] {
                   TError => ()
                   _ => {
-                    subst.set(einfo.decl.type_params[k], eargs[k])
-                    subst_modes.set(einfo.decl.type_params[k], 0)
+                    target_subst.set(einfo.decl.type_params[k], eargs[k])
+                    if !soft_exp { subst_modes.set(einfo.decl.type_params[k], 0) }
                   }
                 }
                 k = k + 1
@@ -298,10 +326,29 @@ fn check_variant_ctor(
         let v = einfo.variants[vi]
         if v.name == vname {
           found = true
-          check_variant_args(tc, env, sp, v, resolved_enum, einfo.decl.type_params, args, subst, subst_modes, args.length() == 0)
+          check_variant_args(tc, env, sp, v, resolved_enum, einfo.decl.type_params, args, subst, subst_modes, args.length() == 0, soft_subst=soft_subst_opt)
           break
         }
         vi = vi + 1
+      }
+      match soft_subst_opt {
+        Some(ss) => {
+          let mut k = 0
+          while k < einfo.decl.type_params.length() {
+            let tp = einfo.decl.type_params[k]
+            match ss.get(tp) {
+              Some(et) =>
+                match subst.get(tp) {
+                  None => { subst.set(tp, et); subst_modes.set(tp, 0) }
+                  Some(prev) if ty_has_unresolved(prev) => subst.set(tp, ty_fill_unresolved(prev, et))
+                  _ => ()
+                }
+              None => ()
+            }
+            k = k + 1
+          }
+        }
+        None => ()
       }
       if !found {
         tc_err(
@@ -2302,6 +2349,27 @@ fn ty_at(tys : Array[Ty], i : Int) -> Ty {
 }
 
 ///|
+fn check_call_arg_soft(
+  tc : TypeChecker,
+  env : Env,
+  p_opt : Option[Param],
+  arg : Expr,
+  exp : Option[Ty],
+  fn_name : String,
+  soft : Bool,
+  formal~ : Ty = TError,
+) -> Ty {
+  let saved = tc.into_exp_soft
+  let saved_pair = tc.into_exp_soft_pair
+  tc.into_exp_soft = soft
+  tc.into_exp_soft_pair = false
+  let ty = check_call_arg(tc, env, p_opt, arg, exp, fn_name, formal~)
+  tc.into_exp_soft = saved
+  tc.into_exp_soft_pair = saved_pair
+  ty
+}
+
+///|
 /// Checks one call argument against its parameter, handling `mut <place>` and
 /// `move` parameters; `formal` is the parameter's declared (uninstantiated) type.
 fn check_call_arg(
@@ -3395,6 +3463,25 @@ fn tc_refine_fn_values_ex(
           }
         _ =>
           if hole is Some(_) {
+            if (mname == "with_lock" || mname == "replace_with") &&
+              args.length() == 1 &&
+              rm_get(tc.resolved_method_calls, call_sp, RM_TAG_BARE).unwrap_or("") == "__builtin__::" + mname {
+              match args[0] {
+                EClosure(ps, _, _, _) => {
+                  let ptys = match tc.closure_infer.get(span_idx_lookup_base(tc.span_idx, expr_span(args[0]))) {
+                    Some(TFn(pts, _)) => pts
+                    _ => Array::make(ps.length(), TError)
+                  }
+                  let want_ret = if mname == "replace_with" {
+                    TTuple([if ptys.length() == 1 { ptys[0] } else { TError }, exp])
+                  } else {
+                    exp
+                  }
+                  return tc_refine_fn_values_ex(tc, env, args[0], TFn(ptys, want_ret), label, true)
+                }
+                _ => ()
+              }
+            }
             if mname == "unwrap_or" && args.length() == 1 {
               ok = tc_refine_fn_values_ex(tc, env, args[0], exp, label, exact)
             }
@@ -3463,10 +3550,23 @@ fn tc_refine_fn_values_ex(
         TFn(_, er) => {
           let ck = span_idx_intern_base(tc.span_idx, csp)
           let (ptys, cur_r) = match tc.closure_infer.get(ck) { Some(TFn(ps, r)) => (ps, r); _ => ([], TError) }
+          let has_open_opt_ret = !ty_has_container_hole(cur_r) &&
+            tc.open_opt_keys.length() > 0 &&
+            tc_closure_has_open_opt(tc, body, csp)
           // One result may be typed part by part (`p.0.push(1); p.1.push("a")`).
-          if !ty_contains_never(er) && (!ty_has_unresolved(er) || (tc.hole_tys.length() > 0 && ty_has_container_hole(cur_r))) {
+          if !ty_contains_never(er) &&
+            (!ty_has_unresolved(er) ||
+            (tc.hole_tys.length() > 0 && ty_has_container_hole(cur_r)) ||
+            has_open_opt_ret) {
             if ptys.length() == params.length() && ty_has_unresolved(cur_r) {
-              tc.closure_infer.set(ck, TFn(ptys, if ty_has_unresolved(er) { ty_fill_unresolved(cur_r, er) } else { ty_prefer_concrete(cur_r, er) }))
+              let next_r = if has_open_opt_ret {
+                ty_fill_open_options(cur_r, er)
+              } else if ty_has_unresolved(er) {
+                ty_fill_unresolved(cur_r, er)
+              } else {
+                ty_prefer_concrete(cur_r, er)
+              }
+              tc.closure_infer.set(ck, TFn(ptys, next_r))
             }
             env_push(env)
             for i, p in params {
@@ -3581,8 +3681,28 @@ fn tc_note_hole(tc : TypeChecker, env : Env, expr : Expr, ty : Ty, expected : Op
         let full = ty_fill_unresolved(ty, late, keep_never=true)
         if ty_to_string(full) != ty_to_string(ty) {
           tc.hole_tys.set(key, ty)
+          let added_ref = match expr {
+            EIdent(n, _) if !tc.hole_refs.contains(key) => {
+              let src = tc_find_src(tc, env, n)
+              if src >= 0 {
+                tc.hole_refs.set(key, src)
+                true
+              } else if env_lookup(env, n) is None &&
+                !tc.consts.contains(n) &&
+                !tc.fns.contains(n) &&
+                !tc.extern_fns.contains(n) &&
+                (n == "None" || tc.variant_to_enum.contains(n)) {
+                tc.hole_refs.set(key, -1)
+                true
+              } else {
+                false
+              }
+            }
+            _ => false
+          }
           tc_refine_fn_values(tc, env, expr, full, "in a value of type `" + ty_to_string(full) + "`")
           tc.hole_tys.remove(key)
+          if added_ref { tc.hole_refs.remove(key) }
           return tc_note_hole_at(tc, env, expr, key, full, expected)
         }
       }
@@ -3593,19 +3713,119 @@ fn tc_note_hole(tc : TypeChecker, env : Env, expr : Expr, ty : Ty, expected : Op
 }
 
 ///|
+fn tc_closure_has_open_opt(tc : TypeChecker, body : Array[Stmt], csp : Span) -> Bool {
+  let tail_open = body.length() > 0 && match body[body.length() - 1] {
+    SExpr(x, _) => tc.open_opt_keys.contains(span_idx_lookup_base(tc.span_idx, expr_span(x)))
+    _ => false
+  }
+  if tail_open { return true }
+  match tc.hole_rets.get(span_idx_lookup_base(tc.span_idx, csp)) {
+    Some(rets) => {
+      for r in rets {
+        if tc.open_opt_keys.contains(span_idx_lookup_base(tc.span_idx, expr_span(r))) { return true }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+///|
+fn tc_expr_has_open_src(tc : TypeChecker, env : Env, e : Expr) -> Bool {
+  if tc.hole_srcs.length() == 0 && tc.open_opt_keys.length() == 0 { return false }
+  let key = span_idx_lookup_base(tc.span_idx, expr_span(e))
+  if key >= 0L && tc.open_opt_keys.contains(key) { return true }
+  match e {
+    EIdent(n, _) =>
+      match tc.hole_refs.get(key) {
+        Some(src) => src >= 0
+        None => tc_find_src(tc, env, n) >= 0
+      }
+    EField(x, _, _) | EIndex(x, _, _) | ETry(x, _) | EMove(x, _) | ENamedArg(_, _, x, _) =>
+      tc_expr_has_open_src(tc, env, x)
+    EMethodCall(obj, mname, args, msp) =>
+      if mname == "unwrap_or" {
+        tc_expr_has_open_src(tc, env, obj) || (args.length() == 1 && tc_expr_has_open_src(tc, env, args[0]))
+      } else if mname == "to_imm" || mname == "take_imm" || mname == "to_array" ||
+        mname == "pop" || mname == "remove" || mname == "get" || mname == "keys" ||
+        mname == "upgrade" || mname == "downgrade" || mname == "copy" {
+        tc_expr_has_open_src(tc, env, obj)
+      } else if (mname == "with_lock" || mname == "replace_with") &&
+        args.length() == 1 &&
+        rm_get(tc.resolved_method_calls, msp, RM_TAG_BARE).unwrap_or("") == "__builtin__::" + mname {
+        match args[0] {
+          EClosure(_, _, body, csp) => tc_closure_has_open_opt(tc, body, csp)
+          _ => false
+        }
+      } else {
+        false
+      }
+    ETuple(es, _) | EArrayLit(es, _) | EDotVariant(_, es, _) => {
+      for x in es { if tc_expr_has_open_src(tc, env, x) { return true } }
+      false
+    }
+    ECall(callee, es, _) => {
+      for x in es { if tc_expr_has_open_src(tc, env, x) { return true } }
+      match callee {
+        EClosure(_, _, body, csp) => tc_closure_has_open_opt(tc, body, csp)
+        EPath(tn, "makei", _) if (tn == "Array" || tn == "FixedArray" || tn == "ImmArray") && es.length() == 2 =>
+          match es[1] {
+            EClosure(_, _, body, csp) => tc_closure_has_open_opt(tc, body, csp)
+            _ => false
+          }
+        _ => false
+      }
+    }
+    EStructLit(_, spread, fields, _) => {
+      if spread is Some(b) && tc_expr_has_open_src(tc, env, b) { return true }
+      for f in fields { if tc_expr_has_open_src(tc, env, f.value) { return true } }
+      false
+    }
+    EBlock(stmts, _) =>
+      stmts.length() > 0 && match stmts[stmts.length() - 1] {
+        SExpr(x, _) => tc_expr_has_open_src(tc, env, x)
+        _ => false
+      }
+    EIf(_, then_stmts, else_opt, _) => {
+      let t_ok = then_stmts.length() > 0 && match then_stmts[then_stmts.length() - 1] {
+        SExpr(x, _) => tc_expr_has_open_src(tc, env, x)
+        _ => false
+      }
+      t_ok || (match else_opt { Some(x) => tc_expr_has_open_src(tc, env, x); None => false })
+    }
+    EMatch(_, arms, _) => {
+      for a in arms { if tc_expr_has_open_src(tc, env, a.body) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 fn tc_note_hole_at(tc : TypeChecker, env : Env, expr : Expr, key : Int64, ty : Ty, expected : Option[Ty]) -> Ty {
   if !ty_has_unresolved(ty) { return ty }
   let elem = tc.hole_tys.length() > 0 && tc_reads_open_elem(tc, env, expr, ty)
-  if !elem && !ty_has_container_hole(ty) { return ty }
+  let has_src = ty_has_open_option(ty) && tc_expr_has_open_src(tc, env, expr)
+  let has_ch = ty_has_container_hole(ty)
+  if !elem && !has_src && !has_ch { return ty }
   tc.hole_tys.set(key, ty)
+  if has_src { tc.open_opt_keys.set(key, true) }
   if elem { tc.hole_tys.set(key | 1L, ty) }
   match expr {
     // The binding of a name has its type.
     EIdent(n, _) => {
       let src = tc_find_src(tc, env, n)
-      if src >= 0 || env_lookup(env, n) is None { tc.hole_refs.set(key, src) }
+      if src >= 0 {
+        tc.hole_refs.set(key, src)
+      } else if env_lookup(env, n) is None &&
+        !tc.consts.contains(n) &&
+        !tc.fns.contains(n) &&
+        !tc.extern_fns.contains(n) &&
+        (n == "None" || tc.variant_to_enum.contains(n)) {
+        tc.hole_refs.set(key, -1)
+      }
     }
-    _ => tc.open_tys.push(if elem { key | 1L } else { key })
+    _ => if elem || has_ch { tc.open_tys.push(if elem { key | 1L } else { key }) }
   }
   match expected {
     Some(exp) if !ty_has_unresolved(exp) && !ty_contains_never(exp) && ty_compat(exp, ty) => {
@@ -3773,6 +3993,7 @@ fn tc_recv_ty_from_result(rt : Ty, method_name : String, res : Ty) -> Option[Ty]
     (TFixedArray(e), TImmArray(t)) if method_name == "to_imm" => Some(TFixedArray(ty_fill_unresolved(e, t)))
     (TImmArray(e), TArray(t)) if method_name == "to_array" => Some(TImmArray(ty_fill_unresolved(e, t)))
     (TArray(e), TOption(t)) if method_name == "pop" => Some(TArray(ty_fill_unresolved(e, t)))
+    (TArray(e), _) if method_name == "remove" => Some(TArray(ty_fill_unresolved(e, res)))
     (TMap(k, v), TOption(t)) if method_name == "get" => Some(TMap(k, ty_fill_unresolved(v, t)))
     (TMap(k, v), TArray(t)) if method_name == "keys" => Some(TMap(ty_fill_unresolved(k, t), v))
     (TWeak(e), TOption(t)) if method_name == "upgrade" => Some(TWeak(ty_fill_unresolved(e, t)))
@@ -4688,6 +4909,10 @@ fn make_default_arg_env(
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+    next_clo_soft_ret: None,
+    next_clo_soft_pair: false,
+    soft_ret_ty: None,
+    soft_ret_pair: false,
     next_clo_immediate: false,
     next_scope_callback: false,
     next_spawn_scope: "",
@@ -7996,6 +8221,7 @@ fn check_fn_call(
   expected : Option[Ty],
   sp : Span,
   target : String,
+  soft_exp~ : Bool = false,
 ) -> Ty {
   if finfo.decl.is_unsafe {
     tc_require_unsafe(tc, env, sp, "unsafe_call", target)
@@ -8013,13 +8239,15 @@ fn check_fn_call(
       let has_p = i < finfo.param_tys.length()
       let exp_p : Option[Ty] = if has_p { Some(finfo.param_tys[i]) } else { None }
       let arg_exp = into_adjust_arg_expected(tc, env, args[i], exp_p, p_is_into)
-      let aty = check_call_arg(
+      let arg_soft = p_is_into && arg_exp is Some(_) && !(args[i] is EClosure(_, _, _, _) || args[i] is EDotVariant(_, _, _))
+      let aty = check_call_arg_soft(
         tc,
         env,
         param_at(finfo.decl.params, i),
         args[i],
         arg_exp,
         finfo.decl.name,
+        arg_soft,
         formal=ty_at(finfo.param_tys, i),
       )
       if has_p {
@@ -8075,9 +8303,15 @@ fn check_fn_call(
   let arg_unres_tparams : Array[String] = []
   let subst : Map[String, Ty] = if has_tp { Map([]) } else { tc.empty_ty_map }
   let subst_modes : Map[String, Int] = if has_tp { Map([]) } else { tc.empty_int_map }
+  let soft_subst : Map[String, Ty] = if has_tp && soft_exp { Map([]) } else { tc.empty_ty_map }
   if has_tp {
     match expected {
-      Some(exp_ty) => unify_tparams_m(finfo.ret_ty, exp_ty, subst, subst_modes, -1)
+      Some(exp_ty) =>
+        if soft_exp {
+          unify_tparams_m(finfo.ret_ty, exp_ty, soft_subst, Map([]), -1)
+        } else {
+          unify_tparams_m(finfo.ret_ty, exp_ty, subst, subst_modes, -1)
+        }
       None => ()
     }
   }
@@ -8222,10 +8456,27 @@ fn check_fn_call(
       i
     }
     let is_opt_wrap = use_named && i < opt_wrapped_flags.length() && opt_wrapped_flags[i]
-    let exp_p : Option[Ty] = if i < finfo.param_tys.length() {
+    let hard_exp_p : Option[Ty] = if i < finfo.param_tys.length() {
       Some(if has_tp { subst_ty_mask_unbound(finfo.param_tys[i], finfo.decl.type_params, subst) } else { finfo.param_tys[i] })
     } else {
       None
+    }
+    let mut used_soft_p = false
+    let exp_p : Option[Ty] = if soft_exp && has_tp && !is_def && i < finfo.param_tys.length() && soft_subst.length() > 0 {
+      match hard_exp_p {
+        Some(ht) if ty_has_unresolved(ht) => {
+          let sp_ty = subst_ty_mask_unbound(finfo.param_tys[i], finfo.decl.type_params, soft_subst)
+          if ty_to_string(sp_ty) != ty_to_string(ht) {
+            used_soft_p = true
+            Some(ty_fill_unresolved(ht, sp_ty))
+          } else {
+            hard_exp_p
+          }
+        }
+        _ => hard_exp_p
+      }
+    } else {
+      hard_exp_p
     }
     let arg_env = if is_def && (!expr_is_simple_default_lit(resolved_args[i]) || tc.record_types) {
       make_default_arg_env(tc, env, finfo.decl, finfo.param_tys, subst, i, [], finfo.is_imported)
@@ -8241,8 +8492,9 @@ fn check_fn_call(
               Some(TOption(inner_target)) => {
                 handled_opt_into = true
                 let inner_arg = some_args[0]
-                let inner_exp = into_adjust_arg_expected(tc, env, inner_arg, Some(inner_target), true)
-                let inner_aty = check_expr(tc, arg_env, inner_arg, inner_exp)
+                let inner_exp = into_adjust_arg_expected(tc, arg_env, inner_arg, Some(inner_target), true)
+                let inner_soft = used_soft_p || (inner_exp is Some(_) && !(inner_arg is EClosure(_, _, _, _) || inner_arg is EDotVariant(_, _, _)))
+                let inner_aty = check_expr_soft(tc, arg_env, inner_arg, inner_exp, inner_soft)
                 if i < finfo.param_tys.length() {
                   let inner_eff = into_check_opt_inner(
                     tc,
@@ -8299,23 +8551,25 @@ fn check_fn_call(
       let arg_exp = if is_def && i < finfo.param_tys.length() {
         Some(finfo.param_tys[i])
       } else {
-        into_adjust_arg_expected(tc, env, resolved_args[i], exp_p, p_is_into)
+        into_adjust_arg_expected(tc, arg_env, resolved_args[i], exp_p, p_is_into)
       }
+      let arg_soft = used_soft_p || (p_is_into && !is_def && arg_exp is Some(_) && !(resolved_args[i] is EClosure(_, _, _, _) || resolved_args[i] is EDotVariant(_, _, _)))
       let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, finfo.is_imported, arg_env)
       if retry is Some(_) { tc.closure_retry_depth = tc.closure_retry_depth + 1 }
-      let mut aty = check_call_arg(
+      let mut aty = check_call_arg_soft(
         tc,
         arg_env,
         param_at(finfo.decl.params, i),
         resolved_args[i],
         arg_exp,
         finfo.decl.name,
+        arg_soft,
         formal=ty_at(finfo.param_tys, i),
       )
       if retry is Some(_) { tc.closure_retry_depth = tc.closure_retry_depth - 1 }
       tc_exit_default_arg_scope(tc, saved_def_scope)
       if !is_def {
-        if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp) }
+        if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(if used_soft_p { hard_exp_p } else { arg_exp }) }
       }
       if i < finfo.param_tys.length() {
         let mut eff_aty = if is_def {
@@ -8356,14 +8610,16 @@ fn check_fn_call(
           let exp_p2 : Option[Ty] = Some(
             subst_ty_mask_unbound(finfo.param_tys[i], finfo.decl.type_params, subst),
           )
-          let arg_exp2 = into_adjust_arg_expected(tc, env, resolved_args[i], exp_p2, p_is_into)
-          aty = check_call_arg(
+          let arg_exp2 = into_adjust_arg_expected(tc, arg_env, resolved_args[i], exp_p2, p_is_into)
+          let arg_soft2 = p_is_into && !is_def && arg_exp2 is Some(_) && !(resolved_args[i] is EClosure(_, _, _, _) || resolved_args[i] is EDotVariant(_, _, _))
+          aty = check_call_arg_soft(
             tc,
             arg_env,
             param_at(finfo.decl.params, i),
             resolved_args[i],
             arg_exp2,
             finfo.decl.name,
+            arg_soft2,
             formal=ty_at(finfo.param_tys, i),
           )
           if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp2) }
@@ -8452,6 +8708,12 @@ fn check_fn_call(
   uniq_order_commit(env, uniq_defer)
   if uniq_defer_active {
     env.branch_depth = env.branch_depth - 1
+  }
+  if has_tp && soft_exp {
+    match expected {
+      Some(exp_ty) => unify_tparams_m(finfo.ret_ty, exp_ty, subst, subst_modes, -1)
+      None => ()
+    }
   }
   let recheck_mark = tc.diagnostics.length()
   if has_tp {
@@ -8621,6 +8883,7 @@ fn check_unwrap_or_arg(
   expected : Option[Ty],
   sp : Span,
   params : Option[Array[Ty]],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   if args.length() != tc_method_params1(params, inner) {
     tc_check_arg_values(tc, env, args, 1)
@@ -8638,7 +8901,7 @@ fn check_unwrap_or_arg(
   // Context can type an empty default, but a concrete default must still
   // expose a mismatch with the surrounding expression.
   let arg_exp = unwrap_or_expected(inner, expected)
-  let aty = check_expr(tc, env, args[0], Some(arg_exp))
+  let aty = check_expr_soft(tc, env, args[0], Some(arg_exp), soft_exp && ty_has_unresolved(inner))
   if !ty_compat(inner, aty) {
     tc_err_ty(tc, env, args[0], "`unwrap_or` default type mismatch", inner, aty, "pass a default of type `" + ty_to_string(inner) + "`")
     // A `?` behind the whole would leave the default as it is.
@@ -8649,6 +8912,19 @@ fn check_unwrap_or_arg(
     res = ty_fill_unresolved(res, aty)
   }
   res = unwrap_or_expected(res, expected)
+  if ty_has_open_option(inner) &&
+    !ty_contains_never(res) &&
+    ty_to_string(res) != ty_to_string(inner) &&
+    tc_expr_has_open_src(tc, env, obj) {
+    match tc_hole_ty(tc, obj) {
+      Some(rt) =>
+        match tc_recv_ty_from_result(rt, "unwrap_or", res) {
+          Some(want) => tc_refine_fn_values(tc, env, obj, want, "`unwrap_or` receiver type mismatch")
+          None => ()
+        }
+      None => ()
+    }
+  }
   if res is TError && ty_contains_never(aty) {
     tc_err(
       tc, sp, "E_MISSING_TYPE",
@@ -9424,6 +9700,8 @@ fn check_binary_combine(
     } else if !ty_compat(lty, rty) {
       tc_err_ty(tc, env, frame.rhs, "comparison `" + op + "` operand type mismatch", lty, rty, tc_no_else_hint(tc, env, frame.lhs, "compare values of the same type"), at=sp)
       tc_sources(tc, env, frame.lhs, rty, had=lty)
+    } else if op == "==" || op == "!=" {
+      tc_refine_eq_open_options(tc, env, frame.lhs, lty, frame.rhs, rty, "`" + op + "`")
     }
     TBool
   } else {
@@ -9446,6 +9724,30 @@ fn check_binary_combine(
       return TError
     }
     lty
+  }
+}
+
+///|
+fn tc_refine_eq_open_options(
+  tc : TypeChecker,
+  env : Env,
+  lhs : Expr,
+  lty : Ty,
+  rhs : Expr,
+  rty : Ty,
+  op_desc : String,
+) -> Unit {
+  if ty_has_open_option(lty) && !ty_contains_never(rty) && tc_expr_has_open_src(tc, env, lhs) {
+    let filled = ty_fill_open_options(lty, rty)
+    if ty_to_string(filled) != ty_to_string(lty) {
+      tc_refine_fn_values(tc, env, lhs, filled, "left operand of " + op_desc + " type mismatch")
+    }
+  }
+  if ty_has_open_option(rty) && !ty_contains_never(lty) && tc_expr_has_open_src(tc, env, rhs) {
+    let filled = ty_fill_open_options(rty, lty)
+    if ty_to_string(filled) != ty_to_string(rty) {
+      tc_refine_fn_values(tc, env, rhs, filled, "right operand of " + op_desc + " type mismatch")
+    }
   }
 }
 
@@ -9490,12 +9792,14 @@ fn check_binary_chain(
   env : Env,
   root : Expr,
   root_expected : Option[Ty],
+  root_soft~ : Bool = false,
 ) -> Ty {
   // state 0: waiting for lhs; state 1: waiting for rhs; state 2: under-specified
   // `==`/`!=` waiting for rhs type hint first; state 3: waiting for lhs
   let frames : Array[CheckBinaryFrame] = []
   let mut cur = root
   let mut cur_exp : Option[Ty] = root_expected
+  let mut cur_soft = root_soft
   let mut has_val = false
   let mut cur_ty : Ty = TError
   while true {
@@ -9538,6 +9842,7 @@ fn check_binary_chain(
             op != ">" &&
             op != ">="
           let lhs_exp : Option[Ty] = if is_arith_or_bit { cur_exp } else { None }
+          let lhs_soft = is_arith_or_bit && cur_soft
           let lhs_needs_rhs = ((op == "==" || op == "!=") && expr_needs_rhs_ty_hint(tc, Some(env), lhs)) ||
             (is_arith_or_bit &&
               (match lhs_exp {
@@ -9559,6 +9864,7 @@ fn check_binary_chain(
             })
             cur = rhs
             cur_exp = None
+            cur_soft = false
           } else {
             frames.push(CheckBinaryFrame::{
               state: 0,
@@ -9571,11 +9877,12 @@ fn check_binary_chain(
             })
             cur = lhs
             cur_exp = lhs_exp
+            cur_soft = lhs_soft
           }
           continue
         }
         _ => {
-          cur_ty = check_expr(tc, env, cur, cur_exp)
+          cur_ty = check_expr_soft(tc, env, cur, cur_exp, cur_soft)
           has_val = true
         }
       }
@@ -9610,6 +9917,7 @@ fn check_binary_chain(
       }
       cur = rhs
       cur_exp = rhs_exp
+      cur_soft = false
       has_val = false
     } else if st == 1 {
       let lty = frame.operand_ty
@@ -9635,6 +9943,7 @@ fn check_binary_chain(
       frame.operand_ty = cur_ty
       cur = lhs
       cur_exp = Some(cur_ty)
+      cur_soft = false
       has_val = false
     } else {
       uniq_rev_end(env, frame.uniq_rev, lhs)
@@ -12826,14 +13135,37 @@ fn uniq_call_returns_fresh(
 }
 
 ///|
+fn check_expr_soft(
+  tc : TypeChecker,
+  env : Env,
+  expr : Expr,
+  expected : Option[Ty],
+  soft : Bool,
+  soft_pair~ : Bool = false,
+) -> Ty {
+  let saved = tc.into_exp_soft
+  let saved_pair = tc.into_exp_soft_pair
+  tc.into_exp_soft = soft
+  tc.into_exp_soft_pair = soft && soft_pair
+  let ty = check_expr(tc, env, expr, expected)
+  tc.into_exp_soft = saved
+  tc.into_exp_soft_pair = saved_pair
+  ty
+}
+
+///|
 fn check_expr(
   tc : TypeChecker,
   env : Env,
   expr : Expr,
   expected : Option[Ty],
 ) -> Ty {
+  let soft_exp = tc.into_exp_soft
+  let soft_pair = tc.into_exp_soft_pair
+  if soft_exp { tc.into_exp_soft = false }
+  if soft_pair { tc.into_exp_soft_pair = false }
   if env.track_unique || tc.record_types || env.region_st is Some(_) {
-    let ty = check_expr_slow(tc, env, expr, expected)
+    let ty = check_expr_slow(tc, env, expr, expected, soft_exp~, soft_pair~)
     match env.region_st {
       Some(st) => region_record(tc, env, st, expr, ty)
       None => ()
@@ -12885,7 +13217,7 @@ fn check_expr(
       _ => ()
     }
   }
-  let ty0 = check_expr_inner(tc, env, expr, expected)
+  let ty0 = check_expr_inner(tc, env, expr, expected, soft_exp~, soft_pair~)
   let ty = match expected {
     Some(TDynTrait(_)) => check_expr_dyn_coerce(tc, env, expr, expected, ty0)
     _ => ty0
@@ -12921,6 +13253,8 @@ fn check_expr_slow(
   env : Env,
   expr : Expr,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
+  soft_pair~ : Bool = false,
 ) -> Ty {
   let diag_before = if tc.record_types { tc.diagnostics.length() } else { 0 }
   if tc.record_types {
@@ -13131,7 +13465,7 @@ fn check_expr_slow(
       _ => ()
     }
   }
-  let ty0 = check_expr_inner(tc, env, expr, expected)
+  let ty0 = check_expr_inner(tc, env, expr, expected, soft_exp~, soft_pair~)
   let ty = match expected {
     Some(TDynTrait(_)) => check_expr_dyn_coerce(tc, env, expr, expected, ty0)
     _ => ty0
@@ -13636,6 +13970,8 @@ fn check_expr_inner(
   env : Env,
   expr : Expr,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
+  soft_pair~ : Bool = false,
 ) -> Ty {
   match expr {
     EInt(raw, lsp) => {
@@ -13693,22 +14029,22 @@ fn check_expr_inner(
         "named argument `" + label + "`",
         "pass `" + label + "=...` directly to a function or method call",
       )
-      check_expr(tc, env, inner, expected)
+      check_expr_soft(tc, env, inner, expected, soft_exp, soft_pair~)
     }
-    EIdent(name, sp) => check_ident_expr(tc, env, name, sp, expected)
-    EPath(qual, mem, sp) => check_path_expr(tc, env, qual, mem, sp, expected)
-    EDotVariant(vname, args, sp) => check_dot_variant_expr(tc, env, vname, args, sp, expected)
+    EIdent(name, sp) => check_ident_expr(tc, env, name, sp, expected, soft_exp~)
+    EPath(qual, mem, sp) => check_path_expr(tc, env, qual, mem, sp, expected, soft_exp~)
+    EDotVariant(vname, args, sp) => check_dot_variant_expr(tc, env, vname, args, sp, expected, soft_exp~)
     EMove(inner, sp) => check_move_expr(tc, env, inner, sp, expected)
-    EUnary(op, inner, sp) => check_unary_expr(tc, env, op, inner, sp, expected)
-    EBinary(_, _, _, _) => check_binary_chain(tc, env, expr, expected)
-    ECall(callee, args, sp) => check_call_expr(tc, env, expr, callee, args, sp, expected)
+    EUnary(op, inner, sp) => check_unary_expr(tc, env, op, inner, sp, expected, soft_exp~)
+    EBinary(_, _, _, _) => check_binary_chain(tc, env, expr, expected, root_soft=soft_exp)
+    ECall(callee, args, sp) => check_call_expr(tc, env, expr, callee, args, sp, expected, soft_exp~)
     EField(obj, field_name, sp) => check_field_expr(tc, env, obj, field_name, sp)
     EMethodCall(obj, method_name, args, sp) =>
-      check_method_call_expr(tc, env, obj, method_name, args, sp, expected)
+      check_method_call_expr(tc, env, obj, method_name, args, sp, expected, soft_exp~)
     EIndex(obj, idx, sp) => check_index_expr(tc, env, obj, idx, sp, expected)
-    EArrayLit(elems, sp) => check_array_lit_expr(tc, env, elems, sp, expected)
+    EArrayLit(elems, sp) => check_array_lit_expr(tc, env, elems, sp, expected, soft_exp~)
     EStructLit(sname, spread_opt, fields, sp) =>
-      check_struct_lit_expr(tc, env, sname, spread_opt, fields, sp, expected)
+      check_struct_lit_expr(tc, env, sname, spread_opt, fields, sp, expected, soft_exp~)
     ETuple(elems, _) => {
       let exp_elems : Array[Ty] = match expected {
         Some(TTuple(etys)) => etys
@@ -13722,7 +14058,8 @@ fn check_expr_inner(
         } else {
           None
         }
-        out.push(check_expr(tc, env, elems[i], e_exp))
+        let e_soft = if soft_pair && i == 0 { false } else { soft_exp }
+        out.push(check_expr_soft(tc, env, elems[i], e_exp, e_soft))
         i = i + 1
       }
       TTuple(out)
@@ -13746,7 +14083,7 @@ fn check_expr_inner(
         env.unsafe_block_hit = false
       }
       env_push(env)
-      let t = check_stmts(tc, env, stmts, expected)
+      let t = check_stmts_ex(tc, env, stmts, expected, true, soft_exp~, soft_pair~)
       env_pop(env)
       if marked {
         if !env.unsafe_block_hit && tc.in_pass3 && !tc.forbid_unsafe {
@@ -13762,7 +14099,7 @@ fn check_expr_inner(
       t
     }
     EIf(cond, then_stmts, else_opt, sp) =>
-      check_if_expr(tc, env, cond, then_stmts, else_opt, sp, expected)
+      check_if_expr(tc, env, cond, then_stmts, else_opt, sp, expected, soft_exp~, soft_pair~)
     EIs(scrut, pat, _) => {
       let sty = check_is_scrut(tc, env, scrut, pat)
       tc_check_dup_pattern_bindings(tc, pat)
@@ -13772,13 +14109,13 @@ fn check_expr_inner(
       env_pop(env)
       TBool
     }
-    EMatch(scrut, arms, sp) => check_match_expr(tc, env, scrut, arms, sp, expected)
+    EMatch(scrut, arms, sp) => check_match_expr(tc, env, scrut, arms, sp, expected, soft_exp~, soft_pair~)
     EClosure(params, ret_te, body, sp) =>
       check_closure_expr(tc, env, params, ret_te, body, sp, expected)
     EScope(w_expr, f_expr, sp) => check_scope_expr(tc, env, w_expr, f_expr, sp)
     ESpawn(s_expr, f_expr, sp) => check_spawn_expr(tc, env, s_expr, f_expr, sp)
     EAs(inner, target, sp) => check_as_expr(tc, env, inner, target, sp)
-    ETry(inner, sp) => check_try_expr(tc, env, inner, sp, expected)
+    ETry(inner, sp) => check_try_expr(tc, env, inner, sp, expected, soft_exp~)
     EInterp(parts, sp) => check_interp_expr(tc, env, parts, sp)
   }
 }
@@ -13792,6 +14129,7 @@ fn check_ident_expr(
   name : String,
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   match env_lookup(env, name) {
     Some(b) => {
@@ -13863,7 +14201,7 @@ fn check_ident_expr(
   }
   // What a default argument of another package names without a path is the language's.
   if tc.in_imported_default_arg && name == "None" {
-    return check_variant_ctor(tc, env, "Option", "None", [], expected, sp)
+    return check_variant_ctor(tc, env, "Option", "None", [], expected, sp, soft_exp~)
   }
   match tc.consts.get(name) {
     Some(cty) => return cty
@@ -13900,10 +14238,10 @@ fn check_ident_expr(
     None => ()
   }
   if name == "None" {
-    return check_variant_ctor(tc, env, "Option", "None", [], expected, sp)
+    return check_variant_ctor(tc, env, "Option", "None", [], expected, sp, soft_exp~)
   }
   if tc.variant_to_enum.contains(name) {
-    return check_variant_ctor(tc, env, "", name, [], expected, sp)
+    return check_variant_ctor(tc, env, "", name, [], expected, sp, soft_exp~)
   }
   tc_err_no_ident(tc, env, name, sp)
 }
@@ -13934,12 +14272,13 @@ fn check_path_expr(
   mem : String,
   sp : Span,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
 ) -> Ty {
   if qual == "Option" && (mem == "None" || mem != "Some") {
-    return check_variant_ctor(tc, env, "Option", mem, [], expected, sp)
+    return check_variant_ctor(tc, env, "Option", mem, [], expected, sp, soft_exp~)
   }
   if qual == "Result" && mem != "Ok" && mem != "Err" {
-    return check_variant_ctor(tc, env, "Result", mem, [], expected, sp)
+    return check_variant_ctor(tc, env, "Result", mem, [], expected, sp, soft_exp~)
   }
   if !tc_is_imported_pkg_alias(tc, qual) &&
     tc.enums.contains(qual) &&
@@ -13948,7 +14287,7 @@ fn check_path_expr(
       let qp_p = split_qual_name(qual)
       emit_private_err(tc, sp, "enum", qp_p.prefix, qp_p.name)
     }
-    return check_variant_ctor(tc, env, qual, mem, [], expected, sp, written=qual, path_at=sp)
+    return check_variant_ctor(tc, env, qual, mem, [], expected, sp, written=qual, path_at=sp, soft_exp~)
   }
   let (q_alias, q_sub) = qual_pair(qual)
   if q_alias.length() > 0 {
@@ -13974,6 +14313,7 @@ fn check_path_expr(
                 sp,
                 written=qual,
                 path_at=sp,
+                soft_exp~,
               )
             }
           None => ()
@@ -14082,6 +14422,7 @@ fn check_path_expr(
             [],
             expected,
             sp,
+            soft_exp~,
           )
         }
         None => ()

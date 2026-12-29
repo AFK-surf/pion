@@ -1251,6 +1251,45 @@ fn is_builtin_receiver_type(name : String) -> Bool {
   }
 }
 
+fn tc_check_ty_arity(
+  tc : TypeChecker,
+  sp : Span,
+  name : String,
+  type_params : Array[String],
+  got : Int,
+) -> Bool {
+  let want = type_params.length()
+  if got == want { return true }
+  let is_canon = starts_with_str(name, "@canon:")
+  let shown = if is_canon { tc_display_diag_str(tc, name) } else { name }
+  if want == 0 {
+    tc_err(
+      tc, sp, "E_ARITY_MISMATCH",
+      "`" + shown + "` takes no type arguments, found " + got.to_string(),
+      "0 type arguments",
+      got.to_string() + " type arguments",
+      "write `" + shown + "` without type arguments",
+    )
+    if got > 0 {
+      tcf_note(tc, sp, if is_canon { "@drop_ty_args:" + shown } else { "@drop_ty_args" })
+    }
+  } else {
+    let sfx = if want == 1 { "" } else { "s" }
+    let shape = "[" + type_params.join(", ") + "]"
+    tc_err(
+      tc, sp, "E_ARITY_MISMATCH",
+      "`" + shown + "` expects " + want.to_string() + " type argument" + sfx + ", found " + got.to_string(),
+      want.to_string() + " type arg" + sfx,
+      got.to_string() + " type args",
+      "write `" + shown + shape + "` with " + want.to_string() + " type argument" + sfx,
+    )
+    if is_canon {
+      tcf_note(tc, sp, "@ty_path:" + shown)
+    }
+  }
+  false
+}
+
 ///|
 fn resolve_type_expr(
   tc : TypeChecker,
@@ -1307,10 +1346,12 @@ fn resolve_type_expr(
     }
     TyName(name, args, sp) => {
       if str_arr_contains(tparams, name) {
+        if !tc_check_ty_arity(tc, sp, name, [], args.length()) { return TError }
         return TParam(name)
       }
       match resolve_builtin_scalar_type(name) {
         Some(ty) => {
+          if !tc_check_ty_arity(tc, sp, name, [], args.length()) { return TError }
           if ty is TScope && tc.in_pass3 { tc.scope_live = true }
           return ty
         }
@@ -1414,6 +1455,11 @@ fn resolve_type_expr(
         if !tc.in_default_arg_expansion && tc.priv_imported_types.contains(name) {
           let qp_p = split_qual_name(name)
           emit_private_err(tc, sp, "struct", qp_p.prefix, qp_p.name)
+          return TError
+        }
+        match tc.structs.get(name) {
+          Some(si) => if !tc_check_ty_arity(tc, sp, name, si.decl.type_params, rargs.length()) { return TError }
+          None => ()
         }
         let res_ty = TStruct(name, rargs)
         if tc.in_pass3 && rargs.length() > 0 {
@@ -1425,21 +1471,10 @@ fn resolve_type_expr(
         if !tc.in_default_arg_expansion && tc.priv_imported_types.contains(name) {
           let qp_p = split_qual_name(name)
           emit_private_err(tc, sp, "enum", qp_p.prefix, qp_p.name)
+          return TError
         }
         match tc.enums.get(name) {
-          Some(ei) =>
-            if rargs.length() > 0 && ei.decl.type_params.length() == 0 {
-              tc_err(
-                tc,
-                sp,
-                "E_TYPE_MISMATCH",
-                "enum `" + name + "` takes 0 type argument(s), found " + rargs.length().to_string(),
-                name,
-                name + "[...]",
-                "remove type arguments from non-generic enum `" + name + "`",
-              )
-              return TError
-            }
+          Some(ei) => if !tc_check_ty_arity(tc, sp, name, ei.decl.type_params, rargs.length()) { return TError }
           None => ()
         }
         let res_ty = TEnum(name, rargs)
@@ -1452,11 +1487,19 @@ fn resolve_type_expr(
       if q_alias.length() > 0 {
         let is_canon = starts_with_str(q_alias, "@canon:")
         if is_canon && slice_str(q_alias, 7, q_alias.length()) == tc.pkg_name {
-          if tc.structs.contains(q_type) {
-            return TStruct(q_type, rargs)
+          match tc.structs.get(q_type) {
+            Some(si) => {
+              if !tc_check_ty_arity(tc, sp, name, si.decl.type_params, rargs.length()) { return TError }
+              return TStruct(q_type, rargs)
+            }
+            None => ()
           }
-          if tc.enums.contains(q_type) {
-            return TEnum(q_type, rargs)
+          match tc.enums.get(q_type) {
+            Some(ei) => {
+              if !tc_check_ty_arity(tc, sp, name, ei.decl.type_params, rargs.length()) { return TError }
+              return TEnum(q_type, rargs)
+            }
+            None => ()
           }
         }
         match resolve_pkg_for_lookup(tc, q_alias, tc.in_default_arg_expansion) {
@@ -1467,10 +1510,12 @@ fn resolve_type_expr(
                 if !si.decl.is_pub {
                   if !tc.in_default_arg_expansion && !is_canon {
                     emit_private_err_at(tc, sp, "struct", ipkg.name, q_type, si.decl.span, ipkg.tc.from_stub)
+                    return TError
                   } else {
                     tc_ensure_priv_struct_registered(tc, ipkg, q_type, si)
                   }
                 }
+                if !tc_check_ty_arity(tc, sp, name, si.decl.type_params, rargs.length()) { return TError }
                 return TStruct(qk, rargs)
               }
               None => ()
@@ -1481,22 +1526,12 @@ fn resolve_type_expr(
                 if !ei.decl.is_pub {
                   if !tc.in_default_arg_expansion && !is_canon {
                     emit_private_err_at(tc, sp, "enum", ipkg.name, q_type, ei.decl.span, ipkg.tc.from_stub)
+                    return TError
                   } else {
                     tc_ensure_priv_enum_registered(tc, ipkg, q_type, ei)
                   }
                 }
-                if rargs.length() > 0 && ei.decl.type_params.length() == 0 {
-                  tc_err(
-                    tc,
-                    sp,
-                    "E_TYPE_MISMATCH",
-                    "enum `" + name + "` takes 0 type argument(s), found " + rargs.length().to_string(),
-                    name,
-                    name + "[...]",
-                    "remove type arguments from non-generic enum `" + name + "`",
-                  )
-                  return TError
-                }
+                if !tc_check_ty_arity(tc, sp, name, ei.decl.type_params, rargs.length()) { return TError }
                 return TEnum(qk, rargs)
               }
               None => ()
@@ -6922,6 +6957,8 @@ fn check_stmts_ex(
   stmts : Array[Stmt],
   expected : Option[Ty],
   tail_used : Bool,
+  soft_exp~ : Bool = false,
+  soft_pair~ : Bool = false,
 ) -> Ty {
   if stmts.length() == 0 {
     env.in_bench_top = false
@@ -7008,7 +7045,7 @@ fn check_stmts_ex(
           }
         } else {
           env.in_bench_top = is_bench_top_list
-          last_ty = check_stmt(tc, env, stmts[i], exp)
+          last_ty = check_stmt(tc, env, stmts[i], exp, soft_exp=is_last && tail_used && soft_exp, soft_pair=is_last && tail_used && soft_pair)
         }
       _ => {
         env.in_bench_top = is_bench_top_list
@@ -7031,7 +7068,7 @@ fn check_stmts_ex(
         } else {
           false
         }
-        last_ty = check_stmt(tc, env, stmts[i], exp)
+        last_ty = check_stmt(tc, env, stmts[i], exp, soft_exp=is_last && tail_used && soft_exp, soft_pair=is_last && tail_used && soft_pair)
         if tail_local_u {
           env.last_expr_fresh = true
         }
@@ -8792,9 +8829,71 @@ fn tc_refine_compound(tc : TypeChecker, env : Env, op : String, lhs : Expr, rhs 
 /// Notes the names `pat` just bound to parts of `scrut : sty`, or of each element of it,
 /// whose type has an unknown part. `stored`: the binding is a `let mut`, whose later
 /// stores may show the part too.
+fn ty_has_open_option(t : Ty) -> Bool {
+  match t {
+    TOption(e) => e is TError || ty_has_open_option(e)
+    TResult(o, e) => ty_has_open_option(o) || ty_has_open_option(e)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      ty_has_open_option(e)
+    TMap(k, v) => ty_has_open_option(k) || ty_has_open_option(v)
+    TTuple(es) | TStruct(_, es) | TEnum(_, es) => {
+      for e in es { if ty_has_open_option(e) { return true } }
+      false
+    }
+    TFn(ps, r) => {
+      if ty_has_open_option(r) { return true }
+      for p in ps { if ty_has_open_option(p) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn ty_fill_open_options(cur : Ty, exp : Ty) -> Ty {
+  if ty_contains_never(exp) { return cur }
+  match (cur, exp) {
+    (TOption(TError), TOption(ee)) => if ee is TError { cur } else { TOption(ee) }
+    (TOption(a), TOption(b)) => TOption(ty_fill_open_options(a, b))
+    (TResult(ao, ae), TResult(bo, be)) => TResult(ty_fill_open_options(ao, bo), ty_fill_open_options(ae, be))
+    (TArray(a), TArray(b)) => TArray(ty_fill_open_options(a, b))
+    (TFixedArray(a), TFixedArray(b)) => TFixedArray(ty_fill_open_options(a, b))
+    (TImmArray(a), TImmArray(b)) => TImmArray(ty_fill_open_options(a, b))
+    (TStrong(a), TStrong(b)) => TStrong(ty_fill_open_options(a, b))
+    (TWeak(a), TWeak(b)) => TWeak(ty_fill_open_options(a, b))
+    (TChannel(a), TChannel(b)) => TChannel(ty_fill_open_options(a, b))
+    (TMutex(a), TMutex(b)) => TMutex(ty_fill_open_options(a, b))
+    (TMap(ak, av), TMap(bk, bv)) => TMap(ty_fill_open_options(ak, bk), ty_fill_open_options(av, bv))
+    (TTuple(xs), TTuple(ys)) => {
+      let out : Array[Ty] = []
+      for i, x in xs { out.push(if i < ys.length() { ty_fill_open_options(x, ys[i]) } else { x }) }
+      TTuple(out)
+    }
+    (TStruct(sn, xs), TStruct(en, ys)) if sn == en => {
+      let out : Array[Ty] = []
+      for i, x in xs { out.push(if i < ys.length() { ty_fill_open_options(x, ys[i]) } else { x }) }
+      TStruct(sn, out)
+    }
+    (TEnum(sn, xs), TEnum(en, ys)) if sn == en => {
+      let out : Array[Ty] = []
+      for i, x in xs { out.push(if i < ys.length() { ty_fill_open_options(x, ys[i]) } else { x }) }
+      TEnum(sn, out)
+    }
+    (TFn(ap, ar), TFn(bp, br)) => {
+      let out : Array[Ty] = []
+      for i, x in ap { out.push(if i < bp.length() { ty_fill_open_options(x, bp[i]) } else { x }) }
+      TFn(out, ty_fill_open_options(ar, br))
+    }
+    _ => cur
+  }
+}
+
+///|
 fn tc_note_src(tc : TypeChecker, env : Env, pat : Pattern, scrut : Expr, sty : Ty, each : Bool, stored : Bool) -> Unit {
-  if !stored && tc.hole_tys.length() == 0 { return }
-  if !ty_has_unresolved(sty) || (!stored && tc_hole_ty(tc, scrut) is None) { return }
+  if !ty_has_unresolved(sty) || (!stored && sty is TError) { return }
+  let has_opt = ty_has_open_option(sty)
+  if !stored && !has_opt && tc.hole_tys.length() == 0 { return }
+  if !stored && tc_hole_ty(tc, scrut) is None && (!has_opt || ty_has_unnormalizable_unresolved(sty)) { return }
   let elem = tc_hole_is_elem(tc, scrut)
   let names : Array[String] = []
   pat_names(pat, names)
@@ -8803,8 +8902,9 @@ fn tc_note_src(tc : TypeChecker, env : Env, pat : Pattern, scrut : Expr, sty : T
       Some(slot) => {
         let bind = env.sc.binds[slot]
         let elem = elem || (each && bind.ty is TError)
-        if ty_has_unresolved(bind.ty) && (stored || elem || ty_has_container_hole(bind.ty)) {
-          tc.hole_srcs.push(HoleSrc::{ bind, slot, elem, scrut, scrut_ty: sty, pat, each })
+        let opt_only = !stored && !elem && !ty_has_container_hole(bind.ty) && ty_has_open_option(bind.ty)
+        if ty_has_unresolved(bind.ty) && (stored || elem || ty_has_container_hole(bind.ty) || opt_only) {
+          tc.hole_srcs.push(HoleSrc::{ bind, slot, elem, opt_only, scrut, scrut_ty: sty, pat, each })
         }
       }
       None => ()
@@ -8846,13 +8946,17 @@ fn tc_find_src(tc : TypeChecker, env : Env, name : String) -> Int {
 fn tc_refine_src(tc : TypeChecker, env : Env, i : Int, want : Ty, label : String) -> Bool {
   let s = tc.hole_srcs[i]
   if ty_contains_never(want) { return true }
-  let full = ty_fill_unresolved(s.bind.ty, want)
+  let full = if s.opt_only { ty_fill_open_options(s.bind.ty, want) } else { ty_fill_unresolved(s.bind.ty, want) }
   if ty_to_string(full) == ty_to_string(s.bind.ty) { return true }
   if tc.late_pass { return false }
   let sk = span_idx_intern_base(tc.span_idx, expr_span(s.scrut))
-  let mut sty = tc_fill_pat(tc, s.scrut_ty, s.pat, s.bind.name, full, s.each)
+  let mut sty = tc_fill_pat(tc, s.scrut_ty, s.pat, s.bind.name, full, s.each, opt_only=s.opt_only)
   // Another name of the same pattern may have shown another part.
-  match tc.late_tys.get(sk) { Some(late) if ty_compat(sty, late) => sty = ty_fill_unresolved(sty, late); _ => () }
+  match tc.late_tys.get(sk) {
+    Some(late) if ty_compat(sty, late) =>
+      sty = if s.opt_only { ty_fill_open_options(sty, late) } else { ty_fill_unresolved(sty, late) }
+    _ => ()
+  }
   s.bind.ty = full
   s.scrut_ty = sty
   tc.late_tys.set(sk, sty)
@@ -8862,31 +8966,34 @@ fn tc_refine_src(tc : TypeChecker, env : Env, i : Int, want : Ty, label : String
 
 ///|
 /// `t`, the type `pat` matches, once the name it binds is known to have type `want`.
-fn tc_fill_pat(tc : TypeChecker, t : Ty, pat : Pattern, name : String, want : Ty, each : Bool, keep_never~ : Bool = false) -> Ty {
+fn tc_fill_pat(tc : TypeChecker, t : Ty, pat : Pattern, name : String, want : Ty, each : Bool, keep_never~ : Bool = false, opt_only~ : Bool = false) -> Ty {
   if each {
     return match t {
-      TArray(e) => TArray(tc_fill_pat(tc, e, pat, name, want, false, keep_never~))
-      TFixedArray(e) => TFixedArray(tc_fill_pat(tc, e, pat, name, want, false, keep_never~))
-      TImmArray(e) => TImmArray(tc_fill_pat(tc, e, pat, name, want, false, keep_never~))
+      TArray(e) => TArray(tc_fill_pat(tc, e, pat, name, want, false, keep_never~, opt_only~))
+      TFixedArray(e) => TFixedArray(tc_fill_pat(tc, e, pat, name, want, false, keep_never~, opt_only~))
+      TImmArray(e) => TImmArray(tc_fill_pat(tc, e, pat, name, want, false, keep_never~, opt_only~))
       _ => t
     }
   }
   match pat {
-    PIdent(n, _) => if n == name { ty_fill_unresolved(t, want, keep_never~) } else { t }
+    PIdent(n, _) =>
+      if n == name {
+        if opt_only { ty_fill_open_options(t, want) } else { ty_fill_unresolved(t, want, keep_never~) }
+      } else { t }
     PTuple(sub, _) =>
       match t {
         TTuple(es) => {
           let out : Array[Ty] = []
-          for i, e in es { out.push(if i < sub.length() { tc_fill_pat(tc, e, sub[i], name, want, false, keep_never~) } else { e }) }
+          for i, e in es { out.push(if i < sub.length() { tc_fill_pat(tc, e, sub[i], name, want, false, keep_never~, opt_only~) } else { e }) }
           TTuple(out)
         }
         _ => t
       }
     PVariant(_, v, sub, _, _) if sub.length() > 0 =>
       match t {
-        TOption(e) => TOption(tc_fill_pat(tc, e, sub[0], name, want, false, keep_never~))
+        TOption(e) => TOption(tc_fill_pat(tc, e, sub[0], name, want, false, keep_never~, opt_only~))
         TResult(o, e) =>
-          if v == "Ok" { TResult(tc_fill_pat(tc, o, sub[0], name, want, false, keep_never~), e) } else { TResult(o, tc_fill_pat(tc, e, sub[0], name, want, false, keep_never~)) }
+          if v == "Ok" { TResult(tc_fill_pat(tc, o, sub[0], name, want, false, keep_never~, opt_only~), e) } else { TResult(o, tc_fill_pat(tc, e, sub[0], name, want, false, keep_never~, opt_only~)) }
         TEnum(en, targs) =>
           match lookup_enum_info_for_match(tc, en) {
             Some(ei) => {
@@ -8896,12 +9003,12 @@ fn tc_fill_pat(tc : TypeChecker, t : Ty, pat : Pattern, name : String, want : Ty
               for vi in ei.variants {
                 if vi.name == v {
                   for i, ft in vi.field_tys {
-                    if i < sub.length() { unify_tparams(ft, tc_fill_pat(tc, subst_ty(ft, subst), sub[i], name, want, false, keep_never~), ps) }
+                    if i < sub.length() { unify_tparams(ft, tc_fill_pat(tc, subst_ty(ft, subst), sub[i], name, want, false, keep_never~, opt_only~), ps) }
                   }
                 }
               }
               let out : Array[Ty] = []
-              for k, a in targs { out.push(match ps.get(tps[k]) { Some(p) => ty_fill_unresolved(a, p, keep_never~); None => a }) }
+              for k, a in targs { out.push(match ps.get(tps[k]) { Some(p) => if opt_only { ty_fill_open_options(a, p) } else { ty_fill_unresolved(a, p, keep_never~) }; None => a }) }
               TEnum(en, out)
             }
             None => t
@@ -9095,6 +9202,7 @@ fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
   }
   tc.late_pass = late || again && tc.late_pass
   if tc.hole_tys.length() > 0 { tc.hole_tys = Map([]) }
+  if tc.open_opt_keys.length() > 0 { tc.open_opt_keys = Map([]) }
   if tc.hole_srcs.length() > 0 { tc.hole_srcs = [] }
   if tc.hole_refs.length() > 0 { tc.hole_refs = Map([]) }
   if tc.hole_rets.length() > 0 { tc.hole_rets = Map([]) }
@@ -10463,6 +10571,8 @@ fn check_stmt(
   env : Env,
   stmt : Stmt,
   expected : Option[Ty],
+  soft_exp~ : Bool = false,
+  soft_pair~ : Bool = false,
 ) -> Ty {
   let is_direct_bench_stmt = env.in_bench_top
   env.in_bench_top = false
@@ -11453,7 +11563,20 @@ fn check_stmt(
             None => ()
           }
           let mark = tc.diagnostics.length()
-          let ret_ty = check_expr(tc, env, e, exp_r)
+          let (r_exp, r_soft, r_soft_pair) = match exp_r {
+            Some(TTuple(ts)) if env.soft_ret_pair && ts.length() == 2 =>
+              match env.soft_ret_ty {
+                Some(sr) => (Some(TTuple([ts[0], sr])), true, true)
+                None => (exp_r, false, false)
+              }
+            Some(_) => (exp_r, false, false)
+            None =>
+              match env.soft_ret_ty {
+                Some(_) => (env.soft_ret_ty, true, false)
+                None => (None, false, false)
+              }
+          }
+          let ret_ty = check_expr_soft(tc, env, e, r_exp, r_soft, soft_pair=r_soft_pair)
           if tc.diagnostics.length() > mark && of is Some(fd) { tc_wanted_by(tc, mark, e, fn(out, ty) { src_ret(tc, out, fd, env.ret_ty, ty) }) }
           if tc_hole_ty(tc, e) is Some(_) { env.open_rets.push(e) }
           match env.region_st {
@@ -11464,7 +11587,8 @@ fn check_stmt(
         }
         None => TUnit
       }
-      if !ty_compat(env.ret_ty, rty) {
+      let ret_ty_ok = ty_compat(env.ret_ty, rty)
+      if !ret_ty_ok {
         let fixit = "return a value of type `" + ty_to_string(env.ret_ty) + "`"
         match opt {
           Some(e) => tc_err_ty(tc, env, e, "return type mismatch", env.ret_ty, rty, tc_wrap_hint(env.ret_ty, rty, fixit), at=sp)
@@ -11483,14 +11607,12 @@ fn check_stmt(
           match rty {
             TNever => ()
             _ => {
-              match env.ret_ty {
-                TError =>
-                  if !ty_compat(prev, rty) {
-                    // What the function returns is asked for at its signature.
-                    if env.closure_scope_floor == 0 && ty_has_unresolved(prev) { return TNever }
-                    tc_err(tc, sp, "E_TYPE_MISMATCH", "return type mismatch", ty_to_string(prev), ty_to_string(rty), "return a value of type `" + ty_to_string(prev) + "`")
-                  }
-                _ => ()
+              if ret_ty_ok && ty_has_unresolved(env.ret_ty) {
+                if !ty_compat(prev, rty) {
+                  // What the function returns is asked for at its signature.
+                  if env.closure_scope_floor == 0 && ty_has_unresolved(prev) { return TNever }
+                  tc_err(tc, sp, "E_TYPE_MISMATCH", "return type mismatch", ty_to_string(prev), ty_to_string(rty), "return a value of type `" + ty_to_string(prev) + "`")
+                }
               }
               env.inferred_ret = Some(ty_prefer_concrete(prev, rty))
             }
@@ -11577,6 +11699,6 @@ fn check_stmt(
       if !ty_compat(TString, mty) { tc_err_ty(tc, env, msg, "`debug_assert` message must be `String`", TString, mty, "pass a `String` message as the second argument", at=sp) }
       TUnit
     }
-    SExpr(e, _) => check_expr(tc, env, e, expected)
+    SExpr(e, _) => check_expr_soft(tc, env, e, expected, soft_exp, soft_pair~)
   }
 }
