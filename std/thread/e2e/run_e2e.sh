@@ -343,6 +343,8 @@ fn allowed(world : World) -> Unit {
       let _ = thread::start(fn() { let _ = p.submit(fn() { n.store(6) }) })
       let _ = p.submit(fn() { n.store(7) })
       let _ = p.submit_blocking(fn() { n.store(8) })
+      p.parallel_for(4, fn(i) { let _ = n.fetch_add(i) })
+      p.parallel_chunks(4, fn(s, e) { let _ = n.fetch_add(e - s) })
       p.join()
     }
     Err(_) => ()
@@ -749,6 +751,25 @@ fn pool_blocking_tl_from_call(p : thread::Pool) -> Unit {
 fn pool_submit_tl_into_mutex(p : thread::Pool) -> Unit {
   let m = Mutex::new([0])
   let _ = p.submit(fn() { m.set(tl_buf) }) // no
+}
+
+fn pool_parallel_for_array(p : thread::Pool) -> Unit {
+  let a = [1]
+  p.parallel_for(4, fn(i) { a.push(i) }) // no
+}
+
+fn pool_parallel_chunks_array(p : thread::Pool) -> Unit {
+  let a = [1]
+  p.parallel_chunks(4, fn(s, e) { a.push(e - s) }) // no
+}
+
+fn pool_parallel_for_global(p : thread::Pool) -> Unit {
+  p.parallel_for(4, fn(_i) { hits.push(1) }) // no
+}
+
+fn pool_parallel_chunks_tl(p : thread::Pool) -> Unit {
+  let a = tl_buf
+  p.parallel_chunks(4, fn(s, e) { a.push(e - s) }) // no
 }
 
 pub fn main(world : World) -> Int {

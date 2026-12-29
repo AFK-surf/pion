@@ -4,7 +4,25 @@
 #include <windows.h>
 #include <process.h>
 
+typedef SRWLOCK tp_qmu_t;
+typedef SRWLOCK tp_mu_t;
+typedef CONDITION_VARIABLE tp_cv_t;
+#define TP_MU_INIT SRWLOCK_INIT
+
 #include "thread_common.h"
+
+static void tp_qmu_init(tp_qmu_t *m) { InitializeSRWLock(m); }
+static void tp_qmu_destroy(tp_qmu_t *m) { (void)m; }
+static void tp_qmu_lock(tp_qmu_t *m) { AcquireSRWLockExclusive(m); }
+static void tp_qmu_unlock(tp_qmu_t *m) { ReleaseSRWLockExclusive(m); }
+static void tp_mu_init(tp_mu_t *m) { InitializeSRWLock(m); }
+static void tp_mu_lock(tp_mu_t *m) { AcquireSRWLockExclusive(m); }
+static void tp_mu_unlock(tp_mu_t *m) { ReleaseSRWLockExclusive(m); }
+static void tp_cv_init(tp_cv_t *c) { InitializeConditionVariable(c); }
+static void tp_cv_wait(tp_cv_t *c, tp_mu_t *m) { (void)SleepConditionVariableSRW(c, m, INFINITE, 0); }
+static void tp_cv_signal(tp_cv_t *c) { WakeConditionVariable(c); }
+static void tp_cv_broadcast(tp_cv_t *c) { WakeAllConditionVariable(c); }
+static void tp_yield(void) { SwitchToThread(); }
 
 static unsigned __stdcall thread_main(void *clo) {
     thread_run(clo);

@@ -284,3 +284,136 @@ test "pool: join waits for every worker, it does not detach them" {
   pool.join()
   for t in all { assert(t.sys.with_lock(fn(h) { h }) == JOINED, "joined") }
 }
+
+test "pool: work stealing drains all queues while one worker is parked" {
+  let pool = must_pool(Pool::new(4))
+  let parked : Channel[Int] = Channel::new(1)
+  let release : Channel[Int] = Channel::new(1)
+  let ran = AtomicInt::new(0)
+  let all_done : Channel[Int] = Channel::new(1)
+  assert(
+    pool.submit(fn() {
+      let _ = parked.send(1)
+      let _ = release.recv()
+    }),
+    "park one cpu worker",
+  )
+  assert(parked.recv() is Some(_), "parked")
+  // Round-robin dispatch places tasks into every worker queue, including the
+  // parked worker's queue; the remaining 3 workers must steal all of them.
+  let total = 80
+  for _i in 0..total {
+    assert(
+      pool.submit(fn() {
+        if ran.fetch_add(1) + 1 == total {
+          let _ = all_done.send(1)
+        }
+      }),
+      "submit",
+    )
+  }
+  assert(all_done.recv() is Some(_), "all stolen and completed before release")
+  assert(ran.load() == total, "ran == total")
+  assert(release.send(1), "release")
+  pool.join()
+}
+
+test "pool: parallel_for and parallel_chunks handle empty, single, and multi-worker ranges" {
+  let p1 = must_pool(Pool::new(1))
+  let p8 = must_pool(Pool::new(8))
+  let touched = AtomicInt::new(0)
+  p1.parallel_for(0, fn(_i) { let _ = touched.fetch_add(1) })
+  p1.parallel_for(-5, fn(_i) { let _ = touched.fetch_add(1) })
+  p8.parallel_for(0, fn(_i) { let _ = touched.fetch_add(1) })
+  p8.parallel_for(-5, fn(_i) { let _ = touched.fetch_add(1) })
+  p1.parallel_chunks(0, fn(_s, _e) { let _ = touched.fetch_add(1) })
+  p1.parallel_chunks(-3, fn(_s, _e) { let _ = touched.fetch_add(1) })
+  p8.parallel_chunks(0, fn(_s, _e) { let _ = touched.fetch_add(1) })
+  p8.parallel_chunks(-3, fn(_s, _e) { let _ = touched.fetch_add(1) })
+  assert(touched.load() == 0, "empty/negative ranges call f zero times")
+
+  let one = AtomicInt::new(0)
+  p1.parallel_for(1, fn(i) { assert(i == 0, "p1 i==0"); let _ = one.fetch_add(1) })
+  p8.parallel_for(1, fn(i) { assert(i == 0, "p8 i==0"); let _ = one.fetch_add(10) })
+  p1.parallel_chunks(1, fn(s, e) { assert(s == 0 && e == 1, "p1 chunk"); let _ = one.fetch_add(100) })
+  p8.parallel_chunks(1, fn(s, e) { assert(s == 0 && e == 1, "p8 chunk"); let _ = one.fetch_add(1000) })
+  assert(one.load() == 1111, "single-element ranges")
+
+  let counts = [7, 8, 9, 1000]
+  for n in counts {
+    let seen_buf : Array[AtomicInt] = []
+    for _i in 0..n { seen_buf.push(AtomicInt::new(0)) }
+    let seen = seen_buf.to_imm()
+    p8.parallel_for(n, fn(i) {
+      assert(seen[i].fetch_add(1) == 0, "parallel_for duplicate index")
+    })
+    for i in 0..n { assert(seen[i].load() == 1, "parallel_for missed index") }
+
+    let seen2_buf : Array[AtomicInt] = []
+    for _i in 0..n { seen2_buf.push(AtomicInt::new(0)) }
+    let seen2 = seen2_buf.to_imm()
+    let sum = AtomicInt::new(0)
+    p8.parallel_chunks(n, fn(s, e) {
+      assert(s >= 0 && s < e && e <= n, "valid non-empty chunk bounds")
+      let mut local = 0
+      for i in s..e {
+        assert(seen2[i].fetch_add(1) == 0, "parallel_chunks duplicate index")
+        local = local + i
+      }
+      let _ = sum.fetch_add(local)
+    })
+    for i in 0..n { assert(seen2[i].load() == 1, "parallel_chunks missed index") }
+    assert(sum.load() == n * (n - 1) / 2, "parallel_chunks exact sum")
+  }
+  p1.join()
+  p8.join()
+}
+
+test "pool: parallel_for and parallel_chunks complete when closed or closing mid-dispatch" (w : World) {
+  let closed_pool = must_pool(Pool::new(4))
+  closed_pool.close()
+  let n = 200
+  let sum = AtomicInt::new(0)
+  closed_pool.parallel_for(n, fn(i) { let _ = sum.fetch_add(i) })
+  assert(sum.load() == n * (n - 1) / 2, "closed parallel_for runs inline")
+  let sum2 = AtomicInt::new(0)
+  closed_pool.parallel_chunks(n, fn(s, e) {
+    let mut local = 0
+    for i in s..e { local = local + i }
+    let _ = sum2.fetch_add(local)
+  })
+  assert(sum2.load() == n * (n - 1) / 2, "closed parallel_chunks runs inline")
+  closed_pool.join()
+
+  for _round in 0..10 {
+    let pool = must_pool(Pool::new(8))
+    let ready : Channel[Int] = Channel::new(1)
+    let seen_buf : Array[AtomicInt] = []
+    for _i in 0..300 { seen_buf.push(AtomicInt::new(0)) }
+    let seen = seen_buf.to_imm()
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = ready.recv()
+        pool.close()
+      })
+      let _ = ready.send(1)
+      pool.parallel_for(300, fn(i) {
+        assert(seen[i].fetch_add(1) == 0, "mid-close duplicate")
+      })
+    })
+    for i in 0..300 { assert(seen[i].load() == 1, "mid-close missed index") }
+    pool.join()
+  }
+}
+
+test "pool: parallel_chunks handles INT_MAX count without overflow" {
+  let max_n = 2147483647
+  let p8 = must_pool(Pool::new(8))
+  let covered = AtomicInt::new(0)
+  p8.parallel_chunks(max_n, fn(s, e) {
+    assert(s >= 0 && s < e && e <= max_n, "valid INT_MAX chunk bounds")
+    let _ = covered.fetch_add(e - s)
+  })
+  assert(covered.load() == max_n, "parallel_chunks covers full INT_MAX range")
+  p8.join()
+}
