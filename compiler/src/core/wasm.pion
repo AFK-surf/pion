@@ -9405,6 +9405,7 @@ struct WasmBrCheck {
   k : Int
   width : Int
   oob_lbl : String
+  oob_idx : Int
   ok_lbl : String
   ok_idx : Int
   len_sym : String
@@ -9608,6 +9609,7 @@ fn wasm_match_br_check(
     k: k,
     width: w64.to_int(),
     oob_lbl: oob_lbl,
+    oob_idx: oob_idx,
     ok_lbl: ok_lbl,
     ok_idx: ok_idx,
     len_sym: len_sym,
@@ -9727,48 +9729,113 @@ fn wasm_collect_safe_alloc_slots(f : WasmFunc) -> Map[String, Bool] {
 }
 
 ///|
-/// Return true if any of the `n_temps` check temps `[start, start+n_temps)` are referenced
-/// outside the check itself (within `bi` or any other block except dead `oob`).
+/// Adjust use count for an SSA temporary symbol (`%...`).
+fn wasm_use_cnt_add(use_cnt : Map[String, Int], sym : String, delta : Int) -> Unit {
+  if sym.length() == 0 || sym.code_unit_at(0) != 37 {
+    return
+  }
+  let prev = match use_cnt.get(sym) {
+    Some(c) => c
+    None => 0
+  }
+  use_cnt.set(sym, prev + delta)
+}
+
+///|
+/// Adjust use counts for all SSA temporary args in `insts[start..]`.
+fn wasm_adjust_uses_range(
+  use_cnt : Map[String, Int],
+  insts : Array[WasmInst],
+  start : Int,
+  delta : Int,
+) -> Unit {
+  let mut i = start
+  let n = insts.length()
+  while i < n {
+    let args = insts[i].args
+    let mut a = 0
+    let na = args.length()
+    while a < na {
+      wasm_use_cnt_add(use_cnt, args[a], delta)
+      a = a + 1
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Build a per-function SSA temporary reference count table in one linear pass.
+fn wasm_build_use_cnt(f : WasmFunc) -> Map[String, Int] {
+  let use_cnt : Map[String, Int] = Map([])
+  let mut b = 0
+  let nb = f.blocks.length()
+  while b < nb {
+    wasm_adjust_uses_range(use_cnt, f.blocks[b].insts, 0, 1)
+    b = b + 1
+  }
+  use_cnt
+}
+
+///|
+/// Return true if any of the `n_temps` check temps `[check_start, check_start+n_temps)`
+/// are referenced outside the check itself (within `bi[check_start..]` or `skip_oob_idx`).
 fn wasm_br_temps_escape(
   f : WasmFunc,
+  use_cnt : Map[String, Int],
   bi : Int,
   check_start : Int,
   n_temps : Int,
-  skip_oob : String,
+  skip_oob_idx : Int,
 ) -> Bool {
   let insts = f.blocks[bi].insts
-  let ts : Array[String] = []
+  let n = insts.length()
   let mut ti = 0
   while ti < n_temps {
-    ts.push(insts[check_start + ti].dst)
-    ti = ti + 1
-  }
-  let mut b = 0
-  while b < f.blocks.length() {
-    let lbl = f.blocks[b].label
-    if lbl != skip_oob {
-      let ins_arr = f.blocks[b].insts
-      let mut i = 0
-      while i < ins_arr.length() {
-        if !(b == bi && i >= check_start) {
-          let ins = ins_arr[i]
-          let mut a = 0
-          while a < ins.args.length() {
-            let arg = ins.args[a]
-            let mut k = 0
-            while k < n_temps {
-              if arg == ts[k] {
-                return true
-              }
-              k = k + 1
-            }
-            a = a + 1
+    let t = insts[check_start + ti].dst
+    if t.length() == 0 || t.code_unit_at(0) != 37 {
+      return true
+    }
+    let total = match use_cnt.get(t) {
+      Some(c) => c
+      None => 0
+    }
+    if total > 0 {
+      let mut local_uses = 0
+      let mut i = check_start
+      while i < n {
+        let args = insts[i].args
+        let mut a = 0
+        let na = args.length()
+        while a < na {
+          if args[a] == t {
+            local_uses = local_uses + 1
           }
+          a = a + 1
         }
         i = i + 1
       }
+      if skip_oob_idx >= 0 {
+        let oob_ins = f.blocks[skip_oob_idx].insts
+        let mut oi = 0
+        let on = oob_ins.length()
+        while oi < on {
+          let args = oob_ins[oi].args
+          let mut a = 0
+          let na = args.length()
+          while a < na {
+            if args[a] == t {
+              local_uses = local_uses + 1
+            }
+            a = a + 1
+          }
+          oi = oi + 1
+        }
+      }
+      if total > local_uses {
+        return true
+      }
     }
-    b = b + 1
+    ti = ti + 1
   }
   false
 }
@@ -9782,8 +9849,30 @@ fn wasm_coalesce_bytes_read_checks(f : WasmFunc) -> Unit {
   if nb < 4 {
     return
   }
-  let block_idx : Map[String, Int] = Map([])
+  let mut has_oob_cand = false
+  let mut jnz_cands = 0
   let mut bi = 0
+  while bi < nb {
+    let insts = f.blocks[bi].insts
+    let n = insts.length()
+    if n == 2 && insts[1].op == "hlt" {
+      let oc = insts[0]
+      if oc.op == "call" && oc.dst.length() == 0 && oc.args.length() == 3 && oc.args[0] == "$pion_panic_oob" {
+        has_oob_cand = true
+      }
+    } else if n >= 6 && insts[n - 1].op == "jnz" && insts[n - 1].args.length() == 3 {
+      jnz_cands = jnz_cands + 1
+    }
+    if has_oob_cand && jnz_cands >= 2 {
+      break
+    }
+    bi = bi + 1
+  }
+  if !has_oob_cand || jnz_cands < 2 {
+    return
+  }
+  let block_idx : Map[String, Int] = Map([])
+  bi = 0
   while bi < nb {
     block_idx.set(f.blocks[bi].label, bi)
     bi = bi + 1
@@ -9802,19 +9891,23 @@ fn wasm_coalesce_bytes_read_checks(f : WasmFunc) -> Unit {
     let n = insts.length()
     if n > 0 {
       let term = insts[n - 1]
-      if term.op == "jmp" && term.args.length() == 1 {
-        match block_idx.get(term.args[0]) {
-          Some(t) => pred_cnt[t] = pred_cnt[t] + 1
-          None => ()
+      if term.op == "jmp" {
+        if term.args.length() == 1 {
+          match block_idx.get(term.args[0]) {
+            Some(t) => pred_cnt[t] = pred_cnt[t] + 1
+            None => ()
+          }
         }
-      } else if term.op == "jnz" && term.args.length() == 3 {
-        match block_idx.get(term.args[1]) {
-          Some(t) => pred_cnt[t] = pred_cnt[t] + 1
-          None => ()
-        }
-        match block_idx.get(term.args[2]) {
-          Some(t) => pred_cnt[t] = pred_cnt[t] + 1
-          None => ()
+      } else if term.op == "jnz" {
+        if term.args.length() == 3 {
+          match block_idx.get(term.args[1]) {
+            Some(t) => pred_cnt[t] = pred_cnt[t] + 1
+            None => ()
+          }
+          match block_idx.get(term.args[2]) {
+            Some(t) => pred_cnt[t] = pred_cnt[t] + 1
+            None => ()
+          }
         }
       } else if term.op == "jtbl" {
         let mut ai = 1
@@ -9825,7 +9918,11 @@ fn wasm_coalesce_bytes_read_checks(f : WasmFunc) -> Unit {
           }
           ai = ai + 1
         }
+      } else if term.op != "ret" && term.op != "hlt" && bi + 1 < nb {
+        pred_cnt[bi + 1] = pred_cnt[bi + 1] + 1
       }
+    } else if bi + 1 < nb {
+      pred_cnt[bi + 1] = pred_cnt[bi + 1] + 1
     }
     bi = bi + 1
   }
@@ -9845,6 +9942,7 @@ fn wasm_coalesce_bytes_read_checks(f : WasmFunc) -> Unit {
     }
     ai0 = ai0 + 1
   }
+  let mut use_cnt_opt : Option[Map[String, Int]] = None
   bi = 0
   while bi < nb {
     if !visited[bi] {
@@ -9869,6 +9967,8 @@ fn wasm_coalesce_bytes_read_checks(f : WasmFunc) -> Unit {
             match wasm_match_br_check(f, block_idx, safe_alloc_slots, hoisted_lens, nxt_idx) {
               Some(nxt) if nxt.obj == head.obj && nxt.off == head.off &&
                 nxt.off_is_slot == head.off_is_slot && nxt.width == head.width &&
+                nxt.has_local_len == head.has_local_len &&
+                (head.has_local_len || nxt.len_sym == head.len_sym) &&
                 wasm_br_range_pure(
                   f.blocks[nxt_idx].insts,
                   0,
@@ -9898,60 +9998,74 @@ fn wasm_coalesce_bytes_read_checks(f : WasmFunc) -> Unit {
             let diff = k_max - k_min
             let span = diff + head.width
             let max_start = 2147483647 - diff
-            if k_min >= 0 && diff > 0 && k_max <= 1024 && max_start >= 0 &&
-              !wasm_br_temps_escape(f, head.bi, head.check_start, head.n_temps, head.oob_lbl) {
-              let mut tails_ok = true
-              ci = 1
-              while ci < chain.length() {
-                if wasm_br_temps_escape(f, chain[ci].bi, chain[ci].check_start, chain[ci].n_temps, chain[ci].oob_lbl) {
-                  tails_ok = false
-                  break
+            if k_min >= 0 && diff > 0 && k_max <= 1024 && max_start >= 0 {
+              let use_cnt = match use_cnt_opt {
+                Some(m) => m
+                None => {
+                  let m = wasm_build_use_cnt(f)
+                  use_cnt_opt = Some(m)
+                  m
                 }
-                ci = ci + 1
               }
-              if tails_ok {
-                let hb = f.blocks[head.bi].insts
-                let pfx = "%__wcb_" + head.bi.to_string() + "_"
-                let base_s = if head.off_is_slot { head.load_sym } else { head.off }
-                let om_s = if k_min == 0 { base_s } else { pfx + "om" }
-                let ou_s = pfx + "ou"
-                let end_s = pfx + "end"
-                let lim_s = pfx + "lim"
-                let len_s = pfx + "len"
-                let bad_s = pfx + "bad"
-                let new_h : Array[WasmInst] = []
-                let mut hi = 0
-                while hi < head.check_start {
-                  new_h.push(hb[hi])
-                  hi = hi + 1
-                }
-                if head.has_local_len {
-                  new_h.push(head.len_inst)
-                }
-                if k_min != 0 {
-                  new_h.push(WasmInst::{ dst: om_s, dst_ty: WASM_TY_I32, op: "add", args: [base_s, k_min.to_string()], arg_tys: empty_tys })
-                }
-                new_h.push(WasmInst::{ dst: ou_s, dst_ty: WASM_TY_I64, op: "extuw", args: [om_s], arg_tys: empty_tys })
-                new_h.push(WasmInst::{ dst: end_s, dst_ty: WASM_TY_I64, op: "add", args: [ou_s, span.to_string()], arg_tys: empty_tys })
-                new_h.push(WasmInst::{ dst: lim_s, dst_ty: WASM_TY_I32, op: "cugtw", args: [om_s, max_start.to_string()], arg_tys: empty_tys })
-                new_h.push(WasmInst::{ dst: len_s, dst_ty: WASM_TY_I32, op: "csgtl", args: [end_s, head.len_sym], arg_tys: empty_tys })
-                new_h.push(WasmInst::{ dst: bad_s, dst_ty: WASM_TY_I32, op: "or", args: [lim_s, len_s], arg_tys: empty_tys })
-                new_h.push(WasmInst::{ dst: "", dst_ty: WASM_TY_VOID, op: "jnz", args: [bad_s, head.oob_lbl, head.ok_lbl], arg_tys: empty_tys })
-                f.blocks[head.bi] = WasmBlock::{ label: f.blocks[head.bi].label, insts: new_h }
-
+              if !wasm_br_temps_escape(f, use_cnt, head.bi, head.check_start, head.n_temps, head.oob_idx) {
+                let mut tails_ok = true
                 ci = 1
                 while ci < chain.length() {
                   let ch = chain[ci]
-                  let cb = f.blocks[ch.bi].insts
-                  let new_c : Array[WasmInst] = []
-                  let mut ki = 0
-                  while ki < ch.check_start {
-                    new_c.push(cb[ki])
-                    ki = ki + 1
+                  let skip_oob = if pred_cnt[ch.oob_idx] == 1 { ch.oob_idx } else { -1 }
+                  if wasm_br_temps_escape(f, use_cnt, ch.bi, ch.check_start, ch.n_temps, skip_oob) {
+                    tails_ok = false
+                    break
                   }
-                  new_c.push(WasmInst::{ dst: "", dst_ty: WASM_TY_VOID, op: "jmp", args: [ch.ok_lbl], arg_tys: empty_tys })
-                  f.blocks[ch.bi] = WasmBlock::{ label: f.blocks[ch.bi].label, insts: new_c }
                   ci = ci + 1
+                }
+                if tails_ok {
+                  let hb = f.blocks[head.bi].insts
+                  let pfx = "%__wcb_" + head.bi.to_string() + "_"
+                  let base_s = if head.off_is_slot { head.load_sym } else { head.off }
+                  let om_s = if k_min == 0 { base_s } else { pfx + "om" }
+                  let ou_s = pfx + "ou"
+                  let end_s = pfx + "end"
+                  let lim_s = pfx + "lim"
+                  let len_s = pfx + "len"
+                  let bad_s = pfx + "bad"
+                  let new_h : Array[WasmInst] = []
+                  let mut hi = 0
+                  while hi < head.check_start {
+                    new_h.push(hb[hi])
+                    hi = hi + 1
+                  }
+                  if head.has_local_len {
+                    new_h.push(head.len_inst)
+                  }
+                  if k_min != 0 {
+                    new_h.push(WasmInst::{ dst: om_s, dst_ty: WASM_TY_I32, op: "add", args: [base_s, k_min.to_string()], arg_tys: empty_tys })
+                  }
+                  new_h.push(WasmInst::{ dst: ou_s, dst_ty: WASM_TY_I64, op: "extuw", args: [om_s], arg_tys: empty_tys })
+                  new_h.push(WasmInst::{ dst: end_s, dst_ty: WASM_TY_I64, op: "add", args: [ou_s, span.to_string()], arg_tys: empty_tys })
+                  new_h.push(WasmInst::{ dst: lim_s, dst_ty: WASM_TY_I32, op: "cugtw", args: [om_s, max_start.to_string()], arg_tys: empty_tys })
+                  new_h.push(WasmInst::{ dst: len_s, dst_ty: WASM_TY_I32, op: "csgtl", args: [end_s, head.len_sym], arg_tys: empty_tys })
+                  new_h.push(WasmInst::{ dst: bad_s, dst_ty: WASM_TY_I32, op: "or", args: [lim_s, len_s], arg_tys: empty_tys })
+                  new_h.push(WasmInst::{ dst: "", dst_ty: WASM_TY_VOID, op: "jnz", args: [bad_s, head.oob_lbl, head.ok_lbl], arg_tys: empty_tys })
+                  wasm_adjust_uses_range(use_cnt, hb, head.check_start, -1)
+                  wasm_adjust_uses_range(use_cnt, new_h, head.check_start, 1)
+                  f.blocks[head.bi] = WasmBlock::{ label: f.blocks[head.bi].label, insts: new_h }
+
+                  ci = 1
+                  while ci < chain.length() {
+                    let ch = chain[ci]
+                    let cb = f.blocks[ch.bi].insts
+                    let new_c : Array[WasmInst] = []
+                    let mut ki = 0
+                    while ki < ch.check_start {
+                      new_c.push(cb[ki])
+                      ki = ki + 1
+                    }
+                    new_c.push(WasmInst::{ dst: "", dst_ty: WASM_TY_VOID, op: "jmp", args: [ch.ok_lbl], arg_tys: empty_tys })
+                    wasm_adjust_uses_range(use_cnt, cb, ch.check_start, -1)
+                    f.blocks[ch.bi] = WasmBlock::{ label: f.blocks[ch.bi].label, insts: new_c }
+                    ci = ci + 1
+                  }
                 }
               }
             }
