@@ -1625,6 +1625,7 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
     EField(obj, f, sp) => {
       let ot = lb_expr_ty(b, obj)
       let ov = lb_expr(b, obj)
+      if lb_diverged(b) { return l_unit() }
       // A tuple is read as it was laid out, which the checker may know more of by now.
       let oty = match l_expr_ty(ov) {
         TTuple(_) => l_expr_ty(ov)
@@ -1655,8 +1656,10 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
     }
     EIndex(obj, idx, sp) => {
       let ov = lb_expr(b, obj)
+      if lb_diverged(b) { return l_unit() }
       let ov2 = lb_snap_for_expr(b, b.tc, ov, idx)
       let iv = lb_expr(b, idx)
+      if lb_diverged(b) { return l_unit() }
       let ty = lb_expr_ty(b, e)
       lb_bcall(b, ty, CBuiltin(lb_index_get_fn(b, l_expr_ty(ov2))), [AVal(ov2), AVal(iv)], sp)
     }
@@ -2139,6 +2142,7 @@ fn lb_binary(b : LB, op : String, l : Expr, r : Expr, e : Expr, sp : Span) -> LE
   }
   let mut k = m - 1
   while k >= 0 {
+    if lb_diverged(b) { return l_unit() }
     match spine[k] {
       EBinary(opk, _, rk, spk) => lv = lb_binary_step(b, opk, lv, rk, spine[k], spk)
       _ => ()
@@ -2155,7 +2159,7 @@ fn lb_binary_step(b : LB, op : String, lv0 : LExpr, r : Expr, e : Expr, sp : Spa
     let lv = lv0
     lb_open(b)
     let rv = lb_expr(b, r)
-    let rb = lb_close(b, Some(rv))
+    let rb = lb_close(b, if lb_diverged(b) { None } else { Some(rv) })
     if rb.stmts.length() == 0 {
       return LBin(op, lv, rv, TBool)
     }
@@ -2170,6 +2174,7 @@ fn lb_binary_step(b : LB, op : String, lv0 : LExpr, r : Expr, e : Expr, sp : Spa
   }
   let lv1 = lb_snap_for_expr(b, b.tc, lv0, r)
   let rv0 = lb_expr(b, r)
+  if lb_diverged(b) { return l_unit() }
   let (lv, rv) = if op == "==" || op == "!=" {
     let lt = l_expr_ty(lv1)
     let rt = l_expr_ty(rv0)
@@ -4194,6 +4199,7 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
     EIs(x, pat, _) => {
       let mark0 = lb_cur(b).length()
       let sv0 = lb_expr(b, x)
+      if lb_diverged(b) || lb_expr_ty(b, x) is TNever { return l_unit() }
       let sv = if l_pat_simple(b, pat) && lb_is_direct_opt_scrut(b, sv0) {
         sv0
       } else {
@@ -4213,6 +4219,7 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
     _ => ()
   }
   let c = lb_cond_expr(b, cond)
+  if lb_diverged(b) { return l_unit() }
   let tb = lb_code_block(b, then_c, ty)
   let eb = lb_code_block(b, else_c, ty)
   if want && tb.stmts.length() == 0 && eb.stmts.length() == 0 {
@@ -5226,6 +5233,7 @@ fn lb_match(b : LB, scrut : Expr, arms : Array[MatchArm], ty : Ty) -> LExpr {
     gi = gi + 1
   }
   let sv0 = lb_expr(b, scrut)
+  if lb_diverged(b) || lb_expr_ty(b, scrut) is TNever { return l_unit() }
   let sv = if has_guard {
     lb_snapshot(b, sv0)
   } else if all_simple && lb_is_direct_opt_scrut(b, sv0) {
@@ -5252,6 +5260,7 @@ fn lb_match(b : LB, scrut : Expr, arms : Array[MatchArm], ty : Ty) -> LExpr {
 /// / `match e { Ok(x) => x, Err(err) => return Err(err) }`.
 fn lb_try(b : LB, inner : Expr, sp : Span) -> LExpr {
   let v0 = lb_expr(b, inner)
+  if lb_diverged(b) || lb_expr_ty(b, inner) is TNever { return l_unit() }
   let v = if lb_is_direct_opt_scrut(b, v0) { v0 } else { lb_atom(b, v0) }
   let it = l_expr_ty(v)
   match it {
@@ -5293,10 +5302,27 @@ fn lb_try(b : LB, inner : Expr, sp : Span) -> LExpr {
 // ---------------------------------------------------------------------------
 
 ///|
+fn l_block_diverges(blk : LBlock) -> Bool {
+  let n = blk.stmts.length()
+  n > 0 && l_stmt_diverges(blk.stmts[n - 1])
+}
+
+///|
 fn l_stmt_diverges(s : LStmt) -> Bool {
   match s {
     LSReturn(_) | LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => true
+    LSCall(_, TNever, _, _, _, _, _) => true
     LSCall(_, _, CBuiltin("Pion.Panic"), _, _, _, _) => true
+    LSIf(_, t, e, _, _) => l_block_diverges(t) && l_block_diverges(e)
+    LSMatch(_, _, arms, _, _) => {
+      if arms.length() == 0 { return false }
+      let mut i = 0
+      while i < arms.length() {
+        if !l_block_diverges(arms[i].body) { return false }
+        i = i + 1
+      }
+      true
+    }
     _ => false
   }
 }
@@ -5343,7 +5369,8 @@ fn lb_stmts(b : LB, stmts : Array[Stmt], from : Int, want : Bool) -> Option[LExp
     match stmts[i] {
       SExpr(e, _) =>
         if is_last && want {
-          return Some(lb_expr(b, e))
+          let v = lb_expr(b, e)
+          return if lb_diverged(b) { None } else { Some(v) }
         } else {
           lb_discard(b, lb_expr(b, e))
         }
@@ -5401,6 +5428,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         }
       }
       let v0 = lb_expr(b, init)
+      if lb_diverged(b) { return }
       let ty = if !ty_has_unresolved(ty0) { ty0 } else { l_expr_ty(v0) }
       let v = lb_refine_empty_init(v0, ty)
       let n = lb_declare(b, name, ty)
@@ -5410,7 +5438,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
     }
     SLetTuple(names, ty_ann, init, sp) => {
       let v0 = lb_expr(b, init)
-      if names.length() == 0 {
+      if lb_diverged(b) || names.length() == 0 {
         return
       }
       let ann_ty = pir_resolve_ann_ty(b, ty_ann)
@@ -5442,6 +5470,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
           match lb_lookup(b, n) {
             Some(ln) => {
               let v0 = lb_expr(b, rhs)
+              if lb_diverged(b) { return }
               let v = match b.var_tys.get(ln) {
                 Some(lt) => lb_refine_empty_init(v0, lt)
                 None => v0
@@ -5458,6 +5487,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
               // undefined names are rejected by the type checker.
               let ty0 = lb_expr_ty(b, rhs)
               let v = lb_expr(b, rhs)
+              if lb_diverged(b) { return }
               let ty = match ty0 {
                 TError => l_expr_ty(v)
                 _ => ty0
@@ -5471,6 +5501,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
             Some(pl0) => {
               let pl = lb_snap_place_for(b, pl0, rhs, false)
               let v = lb_refine_empty_init(lb_expr(b, rhs), l_place_ty(pl))
+              if lb_diverged(b) { return }
               lb_place_write(b, pl, v)
             }
             None => lb_err(b, sp, "unsupported assignment target", "expression")
@@ -5483,6 +5514,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
           let cur0 = lb_place_read(b, pl)
           let cur = lb_snap_for_expr(b, b.tc, cur0, rhs)
           let rv = lb_expr(b, rhs)
+          if lb_diverged(b) { return }
           let bop = if slice_str(op, op.length() - 1, op.length()) == "=" {
             slice_str(op, 0, op.length() - 1)
           } else {
@@ -5523,6 +5555,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
     SFor(init, cond, step, body, _) => {
       lb_push_scope(b)
       lb_stmt(b, init)
+      if lb_diverged(b) { lb_pop_scope(b); return }
       lb_loop_open(b, PStep(step, b.scopes.length()))
       // C-style `for` conditions are checked as plain expressions: `is` pattern
       // bindings inside `cond` do not extend into the loop body.
@@ -5538,8 +5571,11 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         t => t
       }
       let sv0 = lb_expr(b, start)
+      if lb_diverged(b) { return }
       let sv = lb_snap_for_expr(b, b.tc, sv0, end)
-      let ev = lb_snapshot(b, lb_expr(b, end))
+      let ev0 = lb_expr(b, end)
+      if lb_diverged(b) { return }
+      let ev = lb_snapshot(b, ev0)
       lb_push_scope(b)
       let sep = var != "_" && qbe_stmts_has_nested_clo_or_conc(body)
       let ctr = if sep { lb_fresh_var(b, "__ri", ty) } else { lb_declare(b, var, ty) }
@@ -5565,6 +5601,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
     }
     SForIn(idx_name, var_name, iter, body, sp) => {
       let av0 = lb_expr(b, iter)
+      if lb_diverged(b) || lb_expr_ty(b, iter) is TNever { return }
       let av = lb_snapshot(b, av0)
       let at = l_expr_ty(av)
       let et = l_elem_ty(at)
