@@ -19474,7 +19474,7 @@ test "pending inference: tuple and Result containing Option::None refine symmetr
 }
 
 ///|
-test "a function value with an untyped None return is reabstracted where a refined function type is expected" {
+test "a function value with an open Option return is rejected unless annotated" {
   let pre =
     #|struct Hold {
     #|  f : () -> Option[String]
@@ -19504,24 +19504,156 @@ test "a function value with an untyped None return is reabstracted where a refin
   let mut ui = 0
   while ui < uses.length() {
     let cr = check_source_files_with_imports("reab_" + ui.to_string(), ["lib.pion"], [pre + uses[ui]], [], true)
-    assert_true(cr.diagnostics.length() == 0, uses[ui] + check_result_to_json(cr.diagnostics))
-    let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
-    // The thunk: a closure calling the wrapped one indirectly, then mapping its boxed
-    // `None` to the niche `Option[String]`.
-    let mut thunks = 0
-    for f in ssa.split("function ") {
-      if str_contains(f, "(l %env") && str_contains(f, "=l call %") && str_contains(f, "add $pion_none_hdr, 24") {
-        thunks = thunks + 1
-      }
-    }
-    assert_true(thunks >= 1, "use " + ui.to_string() + " must reabstract `inner`:\n" + ssa)
+    assert_true(cr.diagnostics.length() >= 1 && cr.diagnostics[0].code == "E_MISSING_TYPE", uses[ui] + check_result_to_json(cr.diagnostics))
     ui = ui + 1
   }
 }
 
 ///|
-test "non-inlined Mutex::with_lock / FixedArray::makei callbacks normalize untyped None results to the call site" {
-  let src =
+test "a function value with an untyped Result return is reabstracted where a refined function type is expected" {
+  let pre =
+    #|struct HoldRes {
+    #|  f : () -> Result[Int, Int]
+    #|}
+    #|fn run_res(f : () -> Result[Int, Int]) -> Result[Int, Int] {
+    #|  f()
+    #|}
+    #|fn apply_res[T](f : () -> T) -> T {
+    #|  f()
+    #|}
+    #|pub fn use_res(z : Option[Int], kept : Result[Int, Int]) -> Result[Int, Int] {
+    #|  let inner = fn() {
+    #|    match z {
+    #|      Some(v) => Ok(v)
+    #|      None => Ok(0)
+    #|    }
+    #|  }
+    #|
+  let uses = [
+    "  run_res(inner)\n}\n",
+    "  let h = HoldRes::{ f: inner }\n  (h.f)()\n}\n",
+    "  let g : () -> Result[Int, Int] = inner\n  g()\n}\n",
+    "  match kept { Ok(_) => kept; Err(_) => apply_res(inner) }\n}\n",
+    "  let fs : Array[() -> Result[Int, Int]] = [inner]\n  fs[0]()\n}\n",
+    "  let m = match kept {\n    Err(_) => fn() { kept }\n    Ok(_) => inner\n  }\n  m()\n}\n",
+  ]
+  let mut ui = 0
+  while ui < uses.length() {
+    let cr = check_source_files_with_imports("reab_res_" + ui.to_string(), ["lib.pion"], [pre + uses[ui]], [], true)
+    assert_true(cr.diagnostics.length() == 0, uses[ui] + check_result_to_json(cr.diagnostics))
+    let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+    let mut thunks = 0
+    for f in ssa.split("function ") {
+      if str_contains(f, "(l %env") && str_contains(f, "=l call %") {
+        thunks = thunks + 1
+      }
+    }
+    assert_true(thunks >= 1, "use " + ui.to_string() + " must reabstract Result `inner`:\n" + ssa)
+    ui = ui + 1
+  }
+}
+
+///|
+test "open Option regression guards: mixed Option+Result closure, Unit discard, ETry, and Mutex reverse refinement" {
+  // P0-1: mixed Option + Result closure refinement must keep closure_infer and body expr_tys aligned
+  let mix_src =
+    #|pub fn m1() -> Int {
+    #|  let f = Some(fn(x : Int) { (None, Ok(x), Ok(x)) }).unwrap_or(fn(x : Int) { (Some("a"), Err(x), Ok(x)) })
+    #|  let r : (Option[String], Result[Int, Int], Result[Int, String]) = f(7)
+    #|  match r {
+    #|    (None, Ok(7), Ok(7)) => 0
+    #|    _ => 1
+    #|  }
+    #|}
+    #|pub fn m2() -> Int {
+    #|  let f = Some(fn(x : Int) { (None, Ok(x), Ok(x)) }).unwrap_or(fn(x : Int) { (Some("a"), Ok(x), Err(x)) })
+    #|  let r : (Option[String], Result[Int, String], Result[Int, Int]) = f(7)
+    #|  match r {
+    #|    (None, Ok(7), Ok(7)) => 0
+    #|    _ => 1
+    #|  }
+    #|}
+    #|
+  let mcr = check_source_files_with_imports("opt_res_mix", ["lib.pion"], [mix_src], [], true)
+  assert_true(mcr.diagnostics.length() == 0, check_result_to_json(mcr.diagnostics))
+
+  // P0-2: Unit-returning closures must reject discarded open Option tails (and accept annotated ones)
+  let unit_bad = [
+    "pub fn b() -> Unit { let f = fn() -> Unit { None }; let _ = f }",
+    "pub fn b() -> Unit { let f : () -> Unit = fn() { None }; f() }",
+    "pub fn b() -> Unit { let f = fn() -> Unit { Option::None }; f() }",
+    "pub fn b() -> Unit { let f = fn() -> Unit { if true { return () }; None }; f() }",
+    "pub fn b() -> Unit { let _ = fn() -> Unit { None } }",
+    "pub fn b(w : World) -> Unit { scope(w, fn(_s) { None }) }",
+    "pub fn b(w : World) -> Unit { scope(w, fn(s) { spawn(s, fn() { None }) }) }",
+    "pub fn b() -> Unit { let m : Mutex[Int] = Mutex::new(0); m.with_lock(fn(_x) -> Unit { None }) }",
+    "pub fn b() -> Unit { let m : Mutex[Int] = Mutex::new(0); let _ : Unit = m.with_lock(fn(_x) { None }) }",
+  ]
+  for i, src in unit_bad {
+    let cr = check_source_files_with_imports("unit_oo_bad_" + i.to_string(), ["lib.pion"], [src], [], true)
+    assert_true(cr.diagnostics.length() >= 1 && cr.diagnostics[0].code == "E_MISSING_TYPE", src + "\n" + check_result_to_json(cr.diagnostics))
+  }
+  let unit_ok = "pub fn ok() -> Unit { let f = fn() -> Unit { let _ : Option[Int] = None }; f() }"
+  let uok = check_source_files_with_imports("unit_oo_ok", ["lib.pion"], [unit_ok], [], true)
+  assert_true(uok.diagnostics.length() == 0, check_result_to_json(uok.diagnostics))
+
+  // P0-3: `?` in Unit position must not refine inner TOption(TError) to TUnit; bare None? stays TUnit
+  let try_bad = [
+    "pub fn f() -> Option[Int] { Some(None)?; Some(1) }",
+    "pub fn f() -> Option[Int] { Some(Option::None)?; Some(1) }",
+    "pub fn f(c : Bool) -> Option[Int] { (if c { Some(None) } else { None })?; Some(1) }",
+    "pub fn f(c : Bool) -> Result[Int, String] { (if c { Ok(None) } else { Err(\"e\") })?; Ok(1) }",
+  ]
+  for i, src in try_bad {
+    let cr = check_source_files_with_imports("try_oo_bad_" + i.to_string(), ["lib.pion"], [src], [], true)
+    assert_true(cr.diagnostics.length() >= 1 && cr.diagnostics[0].code == "E_MISSING_TYPE", src + "\n" + check_result_to_json(cr.diagnostics))
+  }
+  let try_ok =
+    #|pub fn f1() -> Option[Int] { None?; Some(1) }
+    #|pub fn f2() -> Option[Int] { let inner : Option[Int] = None; Some(inner)?; Some(1) }
+    #|
+  let tok = check_source_files_with_imports("try_oo_ok", ["lib.pion"], [try_ok], [], true)
+  assert_true(tok.diagnostics.length() == 0, check_result_to_json(tok.diagnostics))
+
+  // P1-2: Mutex::with_lock / replace_with reverse refinement when expected Option type comes from sibling / projection
+  let mtx_ok =
+    #|pub fn wl_if() -> Option[String] {
+    #|  let m : Mutex[Int] = Mutex::new(0)
+    #|  if true { m.with_lock(fn(_v) { None }) } else { Some("abc") }
+    #|}
+    #|pub fn wl_tup() -> Option[String] {
+    #|  let m : Mutex[Int] = Mutex::new(0)
+    #|  let x : Option[String] = (m.with_lock(fn(_v) { None }), 1).0
+    #|  x
+    #|}
+    #|pub fn rw_if() -> Option[String] {
+    #|  let m : Mutex[Int] = Mutex::new(0)
+    #|  if true { m.replace_with(fn(v) { (v + 1, None) }) } else { Some("abc") }
+    #|}
+    #|pub fn rw_tup() -> Option[String] {
+    #|  let m : Mutex[Int] = Mutex::new(0)
+    #|  let x : Option[String] = (m.replace_with(fn(v) { (v + 1, None) }), 1).0
+    #|  x
+    #|}
+    #|pub fn wl_rw_if_infer() -> Int {
+    #|  let m : Mutex[Int] = Mutex::new(0)
+    #|  let a = if true { m.with_lock(fn(_v) { None }) } else { Some("abc") }
+    #|  let b = if true { m.replace_with(fn(v) { (v + 1, None) }) } else { Some("abc") }
+    #|  let c = if false { m.with_lock(fn(_v) { None }) } else { Some("abc") }
+    #|  let d = if false { m.replace_with(fn(v) { (v + 1, None) }) } else { Some("abc") }
+    #|  match (a, b, c, d) {
+    #|    (None, None, Some("abc"), Some("abc")) => 0
+    #|    _ => 1
+    #|  }
+    #|}
+    #|
+  let mtx_cr = check_source_files_with_imports("mtx_rev_oo_ok", ["lib.pion"], [mtx_ok], [], true)
+  assert_true(mtx_cr.diagnostics.length() == 0, check_result_to_json(mtx_cr.diagnostics))
+}
+
+///|
+test "non-inlined Mutex::with_lock / FixedArray::makei callbacks reject open Option returns and accept annotated ones" {
+  let src_bad =
     #|pub fn wl(kept : Option[String], z : Option[Int]) -> (Option[String], Option[Int]) {
     #|  let n : Mutex[Int] = Mutex::new(0)
     #|  let inner = fn(y : Int) {
@@ -19544,21 +19676,41 @@ test "non-inlined Mutex::with_lock / FixedArray::makei callbacks normalize untyp
     #|  fa[0].0
     #|}
     #|
-  let cr = check_source_files_with_imports("cb_untyped_none", ["lib.pion"], [src], [], true)
+  let cr_bad = check_source_files_with_imports("cb_untyped_none_bad", ["lib.pion"], [src_bad], [], true)
+  assert_true(cr_bad.diagnostics.length() >= 2 && cr_bad.diagnostics[0].code == "E_MISSING_TYPE", check_result_to_json(cr_bad.diagnostics))
+  let src =
+    #|pub fn wl(kept : Option[String], z : Option[Int]) -> (Option[String], Option[Int]) {
+    #|  let n : Mutex[Int] = Mutex::new(0)
+    #|  let inner = fn(y : Int) -> (Option[String], Option[Int]) {
+    #|    match z {
+    #|      Some(_) => (None, Some(1))
+    #|      None => (None, None)
+    #|    }
+    #|  }
+    #|  let (a, b) = if kept.is_some() { (kept, None) } else { n.with_lock(inner) }
+    #|  (a, b)
+    #|}
+    #|pub fn mk(kept : Option[String], z : Option[Int]) -> Option[String] {
+    #|  let cb = fn(i : Int) -> (Option[String], Option[Int]) {
+    #|    match z {
+    #|      Some(_) => (None, Some(i))
+    #|      None => (None, None)
+    #|    }
+    #|  }
+    #|  let fa = if kept.is_some() { FixedArray::makei(2, fn(i : Int) { (kept, None) }) } else { FixedArray::makei(2, cb) }
+    #|  fa[0].0
+    #|}
+    #|
+  let cr = check_source_files_with_imports("cb_typed_none", ["lib.pion"], [src], [], true)
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
-  // The callbacks build `None` as the boxed `$pion_none_hdr`; the caller reads a niche
-  // `Option[String]`, so each caller body must map that header to null itself.
   let funcs = ssa.split("function ")
   for name in ["_wl(", "_mk("] {
     let mut found = false
     for f in funcs {
       if str_contains(f, name) && !str_contains(f, "%env") {
         found = true
-        assert_true(
-          str_contains(f, "add $pion_none_hdr, 24") && str_contains(f, "ceql"),
-          name + " must normalize the callback's boxed None to the niche layout:\n" + f,
-        )
+        assert_true(!str_contains(f, "@opt_zn_"), name + " must not need untyped None normalization:\n" + f)
       }
     }
     assert_true(found, name + " missing from SSA")
@@ -20347,6 +20499,10 @@ test "closure unresolved container/generic return requires E_MISSING_TYPE, IIFE 
     "  let _ : P[Int, Option[String]] = f(1)\n" +
     "}\n",
     "fn main() -> Unit {\n" +
+    "  let f = fn(x : Int) { Some((x, None)) }\n" +
+    "  let _ : Option[(Int, Option[Int])] = f(7)\n" +
+    "}\n",
+    "fn main() -> Unit {\n" +
     "  let f = if true { fn() { [] } } else { fn() { [] } }\n" +
     "  let _ : Array[Int] = f()\n" +
     "}\n",
@@ -20383,7 +20539,7 @@ test "closure unresolved container/generic return requires E_MISSING_TYPE, IIFE 
     "  let _i2 = f_if2()\n" +
     "  let f_m1 = match 0 { 0 => fn() { W::Wv(None) }, _ => fn() { W::Wv(Some(\"ok\")) } }\n" +
     "  let _m1 = f_m1()\n" +
-    "  let f_norm1 = fn(x : Int) { Some((x, None)) }\n" +
+    "  let f_norm1 = fn(x : Int) -> Option[(Int, Option[Int])] { Some((x, None)) }\n" +
     "  let _n1 : Option[(Int, Option[Int])] = f_norm1(7)\n" +
     "  let f_norm2 = fn(x : Int) { Some(Ok(x)) }\n" +
     "  let _n2 : Option[Result[Int, String]] = f_norm2(7)\n" +
@@ -27667,13 +27823,13 @@ test "types: nested None in loop, match, if-is, struct, and array bindings canno
     ("peq_iife_lr", "for q in [None] { ignore(physical_equal((fn() { q })(), Some(3))); ignore(physical_equal((fn() { q })(), Some(\"\"))) }"),
     ("peq_iife_rl", "for q in [None] { ignore(physical_equal(Some(3), (fn() { q })())); ignore(physical_equal(Some(\"\"), (fn() { q })())) }"),
     ("map_get_dual", "for m in [Map([(1, None)])] { let a : Option[Option[Int]] = m.get(1); let b : Option[Option[String]] = m.get(1); ignore(a); ignore(b) }"),
-    ("iife_tuple_open", "for q in [None] { let a : Option[Int] = (fn() { (q, None) })().0; let b : Option[String] = (fn() { (q, None) })().0; ignore(a); ignore(b) }"),
-    ("iife_tuple_ret_open", "for q in [None] { let a : Option[Int] = (fn() { return (q, None) })().0; let b : Option[String] = (fn() { return (q, None) })().0; ignore(a); ignore(b) }"),
+    ("iife_tuple_open", "for q in [None] { let a : Option[Int] = (fn() { (q, None as Option[Int]) })().0; let b : Option[String] = (fn() { (q, None as Option[Int]) })().0; ignore(a); ignore(b) }"),
+    ("iife_tuple_ret_open", "for q in [None] { let a : Option[Int] = (fn() { return (q, None as Option[Int]) })().0; let b : Option[String] = (fn() { return (q, None as Option[Int]) })().0; ignore(a); ignore(b) }"),
     ("iife_ok_unwrap_open", "for q in [None] { let a : Option[Int] = (fn() { Ok(q) })().unwrap_or(None); let b : Option[String] = (fn() { Ok(q) })().unwrap_or(None); ignore(a); ignore(b) }"),
-    ("eq_iife_tuple_open", "for q in [None] { ignore((fn() { (q, None) })().0 == Some(3)); ignore((fn() { (q, None) })().0 != Some(\"s\")) }"),
-    ("peq_iife_tuple_open", "for q in [None] { ignore(physical_equal((fn() { (q, None) })().0, Some(3))); ignore(physical_equal((fn() { (q, None) })().0, Some(\"s\"))) }"),
-    ("eq_iife_tuple_ret_open", "for q in [None] { ignore((fn() { return (q, None) })().0 == Some(3)); ignore((fn() { return (q, None) })().0 != Some(\"s\")) }"),
-    ("peq_iife_tuple_ret_open", "for q in [None] { ignore(physical_equal((fn() { return (q, None) })().0, Some(3))); ignore(physical_equal((fn() { return (q, None) })().0, Some(\"s\"))) }"),
+    ("eq_iife_tuple_open", "for q in [None] { ignore((fn() { (q, None as Option[Int]) })().0 == Some(3)); ignore((fn() { (q, None as Option[Int]) })().0 != Some(\"s\")) }"),
+    ("peq_iife_tuple_open", "for q in [None] { ignore(physical_equal((fn() { (q, None as Option[Int]) })().0, Some(3))); ignore(physical_equal((fn() { (q, None as Option[Int]) })().0, Some(\"s\"))) }"),
+    ("eq_iife_tuple_ret_open", "for q in [None] { ignore((fn() { return (q, None as Option[Int]) })().0 == Some(3)); ignore((fn() { return (q, None as Option[Int]) })().0 != Some(\"s\")) }"),
+    ("peq_iife_tuple_ret_open", "for q in [None] { ignore(physical_equal((fn() { return (q, None as Option[Int]) })().0, Some(3))); ignore(physical_equal((fn() { return (q, None as Option[Int]) })().0, Some(\"s\"))) }"),
     ("eq_iife_ok_unwrap_open", "for q in [None] { ignore((fn() { Ok(q) })().unwrap_or(None) == Some(3)); ignore((fn() { Ok(q) })().unwrap_or(None) != Some(\"s\")) }"),
     ("peq_iife_ok_unwrap_open", "for q in [None] { ignore(physical_equal((fn() { Ok(q) })().unwrap_or(None), Some(3))); ignore(physical_equal((fn() { Ok(q) })().unwrap_or(None), Some(\"s\"))) }"),
     ("arr_remove_lit", "for q in [None] { let a : Option[Int] = [q].remove(0); let b : Option[String] = [q].remove(0); ignore(a); ignore(b) }"),
@@ -27702,8 +27858,8 @@ test "types: nested None in loop, match, if-is, struct, and array bindings canno
     #|pub fn go() -> Int {
     #|  let mut sum = 0
     #|  for q in [((None, 7), 2)] { sum = sum + ints(q.0) + q.1 }
-    #|  for q in [((None, 7), 2)] { sum = sum + q.1 }
-    #|  for q in [None] { if q.is_none() { sum = sum + 1 } }
+    #|  for q in [((None as Option[Int], 7), 2)] { sum = sum + q.1 }
+    #|  for q in [None as Option[Int]] { if q.is_none() { sum = sum + 1 } }
     #|  for q in [None] { sum = sum + one_i(q) }
     #|  for q in [(None, None)] {
     #|    let a : Option[Int] = q.0

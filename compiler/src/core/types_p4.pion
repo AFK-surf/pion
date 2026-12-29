@@ -2724,7 +2724,20 @@ fn check_struct_lit_expr(
                 Some(et) =>
                   match subst.get(tp) {
                     None => { subst.set(tp, et); subst_modes.set(tp, 0) }
-                    Some(prev) if ty_has_unresolved(prev) => subst.set(tp, ty_fill_unresolved(prev, et))
+                    Some(prev) if ty_has_unresolved(prev) => {
+                      let next = ty_fill_unresolved(prev, et)
+                      if tc.open_opt_tys.length() > 0 && ty_has_open_option(prev) && !ty_has_open_option(next) {
+                        for ri, fidx in checked_fidxs {
+                          if ty_has_open_option(checked_vtys[ri]) {
+                            let fexp = subst_ty(sinfo.field_tys[fidx], ss)
+                            if !ty_has_open_option(fexp) {
+                              tc_refine_fn_values(tc, env, checked_fexprs[ri], fexp, "field `" + checked_fnames[ri] + "` type mismatch in `" + resolved_name + "`")
+                            }
+                          }
+                        }
+                      }
+                      subst.set(tp, next)
+                    }
                     _ => ()
                   }
                 None => ()
@@ -3566,13 +3579,15 @@ fn check_closure_expr(
     None => eff_body_ty
   }
   if tc.scope_live && !is_scope_callback { tc_check_scope_captures(tc, env, params, body, spawn_scope) }
-  if tc.hole_tys.length() > 0 && !ty_contains_never(final_ret) && !tc_has_err_since(tc, cl_diag_mark) {
+  if (tc.hole_tys.length() > 0 || tc.open_opt_exprs.length() > 0) && !ty_contains_never(final_ret) && !tc_has_err_since(tc, cl_diag_mark) {
     // One result may show what another leaves unknown.
     if open_rets.length() > 0 { tc.hole_rets.set(span_idx_intern_base(tc.span_idx, sp), open_rets) }
     let results = open_rets.copy()
     match mutex_tail_expr(body) { Some(e) => results.push(e); None => () }
     for r in results {
-      if tc_hole_ty(tc, r) is Some(_) { tc_refine_fn_values(tc, env, r, final_ret, "closure return type mismatch") }
+      if tc_hole_ty(tc, r) is Some(_) || (!(final_ret is TUnit) && !ty_has_open_option(final_ret) && tc_expr_has_open_opt_ty(tc, r)) {
+        tc_refine_fn_values(tc, env, r, final_ret, "closure return type mismatch")
+      }
     }
   }
   let final_ret = if ty_holds_scope(final_ret) {
@@ -3583,7 +3598,7 @@ fn check_closure_expr(
   }
   let has_unnorm_unres = !has_explicit_ret &&
     !tc_has_err_since(tc, cl_diag_mark) &&
-    ty_has_unnormalizable_unresolved(final_ret)
+    (ty_has_unnormalizable_unresolved(final_ret) || ty_has_open_option(final_ret))
   // An unannotated parameter whose inferred type still carries an unresolved
   // element (`Mutex::new([])` hands `fn(v) { v.length() }` an `Array[?]`) has no
   // lowering; `resolve_unres_closures` reports it once the whole program is
@@ -4128,7 +4143,7 @@ fn check_try_expr(
               }
             }
           }
-          if exp_is_unit && ty_has_unresolved(ok_ty) {
+          if exp_is_unit && ok_ty is TError {
             tc_refine_fn_values(tc, env, inner, TResult(TUnit, err_ty), "in `?` expression")
             TUnit
           } else {
@@ -4143,7 +4158,7 @@ fn check_try_expr(
     TOption(inner_ty) =>
       match env.ret_ty {
         TOption(_) =>
-          if exp_is_unit && ty_has_unresolved(inner_ty) {
+          if exp_is_unit && inner_ty is TError {
             tc_refine_fn_values(tc, env, inner, TOption(TUnit), "in `?` expression")
             TUnit
           } else {
@@ -5127,6 +5142,9 @@ fn check_package_with_imports_mapped_plan_qt(
     hole_tys: Map([]),
     open_tys: [],
     open_opt_keys: Map([]),
+    open_opt_exprs: [],
+    open_opt_tys: Map([]),
+    decl_missing_ret: false,
     into_exp_soft: false,
     into_exp_soft_pair: false,
     hole_srcs: [],
@@ -7427,6 +7445,7 @@ fn tc_check_pass3_and_finish(
               tc.scale_p3_bodies = tc.scale_p3_bodies + 1L
               let env = env_new_pooled(tc, finfo.ret_ty, fd.type_params)
               tc_begin_decl_mg(tc)
+              tc.decl_missing_ret = fd.ret_ty is TyMissing(_)
               tc.scope_live = tys_hold_scope(finfo.param_tys)
               env.fn_lparen_span = fd.lparen_span
               env.fn_has_params = fd.params.length() > 0
@@ -7640,6 +7659,7 @@ fn tc_check_pass3_and_finish(
                     }
                     let env = env_new_pooled(tc, finfo.ret_ty, impl_tps)
                     tc_begin_decl_mg(tc)
+                    tc.decl_missing_ret = md.ret_ty is TyMissing(_)
                     env.fn_key = span_key(md.span)
                     let saved_fn_key = tc.cur_fn_key
                     tc.cur_fn_key = env.fn_key

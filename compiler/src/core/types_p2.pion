@@ -2808,8 +2808,9 @@ fn ty_has_unresolved(t : Ty) -> Bool {
 /// `TStruct`, generic `TEnum`, `TFn`, or bare `TError`) and therefore cannot
 /// be normalized post-hoc across a closure boundary. Top-level or nested
 /// `TOption` / `TResult` / `TTuple` whose only unresolved leaves are
-/// `TOption(TError)` or `TResult(TError, _)` / `TResult(_, TError)` remain
-/// allowed because `qbe.pion` normalizes them recursively.
+/// `TResult(TError, _)` / `TResult(_, TError)` remain allowed because `qbe.pion`
+/// normalizes them recursively; escaping `TOption(TError)` is rejected separately
+/// via `ty_has_open_option` / `open_opt_exprs`.
 fn ty_has_unnormalizable_unresolved(t : Ty) -> Bool {
   match t {
     TError => true
@@ -7452,14 +7453,15 @@ fn resolve_unres_closures(tc : TypeChecker) -> Unit {
                 "add an explicit parameter type annotation (e.g. `fn(v : Type) { ... }`), or annotate the receiver binding",
               )
             None =>
-              if ty_has_unnormalizable_unresolved(r) {
+              if ty_has_unnormalizable_unresolved(r) || ty_has_open_option(r) {
+                let rs = tc_fmt_open_opt_ty(r)
                 tc_err(
                   tc,
                   sp,
                   "E_MISSING_TYPE",
-                  "cannot infer concrete return type for closure (`" + ty_to_string(r) + "`)",
+                  "cannot infer concrete return type for closure (`" + rs + "`)",
                   "concrete return type",
-                  ty_to_string(r),
+                  rs,
                   "add an explicit return type annotation `-> ReturnType` to the closure, or annotate the binding",
                 )
               }
@@ -9069,6 +9071,7 @@ struct CheckMark {
   gcalls : Int
   closures : Int
   open_tys : Int
+  open_opt_exprs : Int
   sends : Int
   non_sends : Int
   had_locks : Bool
@@ -9087,6 +9090,7 @@ fn tc_check_mark(tc : TypeChecker) -> CheckMark {
     gcalls: tc.pending_gcalls.length(),
     closures: tc.unres_closures.length(),
     open_tys: tc.open_tys.length(),
+    open_opt_exprs: tc.open_opt_exprs.length(),
     sends: tc.decl_send_spans.length(),
     non_sends: tc.decl_non_send_spans.length(),
     had_locks: tc.lock_sites is Some(_),
@@ -9108,6 +9112,7 @@ fn tc_undo_check(tc : TypeChecker, m : CheckMark, env~ : Option[Env] = None) -> 
   tc.pending_gcalls.truncate(m.gcalls)
   tc.unres_closures.truncate(m.closures)
   tc.open_tys.truncate(m.open_tys)
+  tc.open_opt_exprs.truncate(m.open_opt_exprs)
   tc.decl_send_spans.truncate(m.sends)
   tc.decl_send_tys.truncate(m.sends)
   tc.decl_non_send_spans.truncate(m.non_sends)
@@ -9186,6 +9191,9 @@ fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
       ignore(tc.diagnostics.remove(at))
     }
     tc_settle_holes(tc)
+    if !want_again && !open && !tc.decl_missing_ret && tc.diagnostics.length() == m.diags && !tc.import_errs {
+      tc_check_open_opt_exprs(tc, m.open_opt_exprs)
+    }
     if want_again && !open && tc.diagnostics.length() == m.diags {
       tc_err(
         tc,
@@ -9203,6 +9211,9 @@ fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
   tc.late_pass = late || again && tc.late_pass
   if tc.hole_tys.length() > 0 { tc.hole_tys = Map([]) }
   if tc.open_opt_keys.length() > 0 { tc.open_opt_keys = Map([]) }
+  if tc.open_opt_exprs.length() > m.open_opt_exprs { tc.open_opt_exprs.truncate(m.open_opt_exprs) }
+  if tc.open_opt_tys.length() > 0 { tc.open_opt_tys = Map([]) }
+  tc.decl_missing_ret = false
   if tc.hole_srcs.length() > 0 { tc.hole_srcs = [] }
   if tc.hole_refs.length() > 0 { tc.hole_refs = Map([]) }
   if tc.hole_rets.length() > 0 { tc.hole_rets = Map([]) }
@@ -9270,6 +9281,51 @@ fn span_key_from(k : String, sp : Span) -> Bool {
     i = i + 1
   }
   line > sp.line || line == sp.line && n >= sp.col
+}
+
+///|
+fn tc_fmt_open_opt_ty(t : Ty) -> String {
+  ty_to_string(t).replace("<error>", "?")
+}
+
+///|
+fn tc_check_open_opt_exprs(tc : TypeChecker, from : Int) -> Unit {
+  let n = tc.open_opt_exprs.length()
+  if n <= from { return }
+  let seen : Map[Int64, Bool] = Map([])
+  let mut i = from
+  while i < n {
+    let (ek, sp, dk) = tc.open_opt_exprs[i]
+    if !seen.contains(ek) {
+      seen.set(ek, true)
+      if dk >= 0L {
+        match tc.let_infer.get(dk) {
+          Some(lt) if !ty_has_open_option(lt) => {
+            i = i + 1
+            continue
+          }
+          _ => ()
+        }
+      }
+      match tc.open_opt_tys.get(ek) {
+        Some(t) if ty_has_open_option(t) => {
+          let ts = tc_fmt_open_opt_ty(t)
+          tc_err(
+            tc,
+            sp,
+            "E_MISSING_TYPE",
+            "cannot infer the inner type of `Option` expression (`" + ts + "`)",
+            "concrete Option type",
+            ts,
+            "annotate the binding/context or write `None as Option[T]`",
+          )
+          return
+        }
+        _ => ()
+      }
+    }
+    i = i + 1
+  }
 }
 
 ///|
@@ -11578,7 +11634,7 @@ fn check_stmt(
           }
           let ret_ty = check_expr_soft(tc, env, e, r_exp, r_soft, soft_pair=r_soft_pair)
           if tc.diagnostics.length() > mark && of is Some(fd) { tc_wanted_by(tc, mark, e, fn(out, ty) { src_ret(tc, out, fd, env.ret_ty, ty) }) }
-          if tc_hole_ty(tc, e) is Some(_) { env.open_rets.push(e) }
+          if tc_hole_ty(tc, e) is Some(_) || tc_expr_has_open_opt_ty(tc, e) { env.open_rets.push(e) }
           match env.region_st {
             Some(st) if env.mutex_store_returns is None => region_returns(st, reg_of(tc, env, st, e))
             _ => ()

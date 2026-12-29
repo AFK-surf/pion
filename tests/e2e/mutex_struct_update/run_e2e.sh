@@ -639,7 +639,7 @@ pub fn main(world : World) -> Int {
   let ka : Option[Array[Int]] = None
   let z : Option[Int] = None
   let mut out = ""
-  let (a1, a2) = m.with_lock(fn(x) {
+  let (a1, a2) = m.with_lock(fn(x) -> (Option[String], Option[Int]) {
     if kept.is_some() {
       (kept, None)
     } else {
@@ -652,7 +652,7 @@ pub fn main(world : World) -> Int {
     }
   })
   out = out + so(a1) + io(a2)
-  let inner = fn(y : Int) {
+  let inner = fn(y : Int) -> (Option[String], Option[Int]) {
     match z {
       Some(_) => (None, Some(1))
       None => (None, None)
@@ -661,7 +661,7 @@ pub fn main(world : World) -> Int {
   let (b1, b2) = if kept.is_some() { (kept, None) } else { n.with_lock(inner) }
   out = out + "," + so(b1) + io(b2)
   let (c1, c2) = m.with_lock(fn(x) {
-    let cb = fn(y : Int) {
+    let cb = fn(y : Int) -> (Option[P], Option[Int]) {
       match z {
         Some(_) => (None, Some(1))
         None => (None, None)
@@ -670,7 +670,13 @@ pub fn main(world : World) -> Int {
     if kp.is_some() { (kp, None) } else { n.with_lock(cb) }
   })
   out = out + "," + po(c1) + io(c2)
-  let (d1, d2) = if ka.is_some() { (ka, None) } else { n.with_lock(inner) }
+  let inner_a = fn(y : Int) -> (Option[Array[Int]], Option[Int]) {
+    match z {
+      Some(_) => (None, Some(1))
+      None => (None, None)
+    }
+  }
+  let (d1, d2) = if ka.is_some() { (ka, None) } else { n.with_lock(inner_a) }
   out = out + "," + ao(d1) + io(d2)
   // `inner` captured by the outer callbacks (used to stop with an ICE).
   let (f1, f2) = m.with_lock(fn(x) {
@@ -684,7 +690,7 @@ pub fn main(world : World) -> Int {
     }
   })
   out = out + "," + so(g1) + io(g2)
-  let tri = fn(y : Int) {
+  let tri = fn(y : Int) -> (Option[String], Option[Int], Int) {
     match z {
       Some(_) => (None, Some(1), 1)
       None => (None, None, 2)
@@ -692,7 +698,7 @@ pub fn main(world : World) -> Int {
   }
   let (e1, e2, e3) = if kept.is_some() { (kept, None, 0) } else { n.with_lock(tri) }
   out = out + "," + so(e1) + io(e2) + e3.to_string()
-  let res = fn(y : Int) {
+  let res = fn(y : Int) -> Result[Option[String], Int] {
     match z {
       Some(_) => Err(1)
       None => Ok(None)
@@ -704,7 +710,7 @@ pub fn main(world : World) -> Int {
     Err(e) => "E" + e.to_string()
   }
   out = out + "," + rs
-  let mk = fn(i : Int) {
+  let mk = fn(i : Int) -> (Option[String], Option[Int]) {
     match z {
       Some(_) => (None, Some(i))
       None => (None, None)
@@ -713,7 +719,7 @@ pub fn main(world : World) -> Int {
   let fa = if kept.is_some() { FixedArray::makei(2, fn(i : Int) { (kept, None) }) } else { FixedArray::makei(2, mk) }
   out = out + "," + so(fa[0].0) + io(fa[1].1)
   let ms : Mutex[Option[String]] = Mutex::new(Some("s"))
-  let clear = fn(o : Option[String]) { None }
+  let clear = fn(o : Option[String]) -> Option[String] { None }
   ms.update(clear)
   out = out + "," + so(ms.with_lock(fn(o) { o }))
   io_println(world, "CB " + out)

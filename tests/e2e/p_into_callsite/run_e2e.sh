@@ -277,7 +277,7 @@ fn run_later(into l : Later[(Option[(Int64, Double, Int)], Int)]) -> Int {
 }
 
 fn local_fn(n : Int) -> Int {
-  let f = fn() { (None, n) }
+  let f = fn() -> (Option[(Int64, Double, Int)], Int) { (None, n) }
   run_later(f) + run_later(fn() { (None, n) })
 }
 
@@ -311,7 +311,7 @@ fn first(p : (() -> (Option[(Int64, Double, Int)], Int), Int)) -> Int {
 
 /// A local function that is put in a tuple on its way to the call: `n` each time.
 fn carried_fn(n : Int) -> String {
-  let f = fn() { (None, n) }
+  let f = fn() -> (Option[(Int64, Double, Int)], Int) { (None, n) }
   let r = [
     run_later((f, 1).0),
     run_later(((f, 1), 2).0.0),
@@ -346,7 +346,7 @@ fn raise_wrap(n : Int) -> Result[Int, Wrap[(Option[(Int64, Double, Int)], Int)]]
 }
 
 fn raise_fn(n : Int) -> Result[Int, (() -> (Option[(Int64, Double, Int)], Int), Int)] {
-  let f = fn() { (None, n) }
+  let f = fn() -> (Option[(Int64, Double, Int)], Int) { (None, n) }
   let r : Int = Err((f, 1))?
   Ok(r)
 }

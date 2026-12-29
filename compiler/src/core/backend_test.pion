@@ -1046,7 +1046,7 @@ test "unannotated Channel recv()/try_recv() == None: receiver hole filled, niche
     #|  let b = first.try_recv() == Ok(None) && first.recv_timeout(0L) == Ok(None)
     #|  let m = Mutex::new([])
     #|  m.set([])
-    #|  let c = None == None && seven() == 7
+    #|  let c = (None as Option[Int]) == None && seven() == 7
     #|  if a && b && c { m.with_lock(fn(v : Array[Int]) { v.length() }) } else { 1 }
     #|}
   let cr = check_source_files_full("e123_uo", ["e123_uo.pion"], [src])
@@ -3040,7 +3040,7 @@ test "p30c_bug18_cross_pkg_option_mono_and_niche_none_struct_lit" {
   assert_true(app_ssa.contains("Boxed__untracked__mono__ZO_ZC"), qso_mono_list(app_ssa))
   assert_true(app_ssa.contains("Boxed__get__mono__ZO("), qso_mono_list(app_ssa))
   assert_true(app_ssa.contains("make_boxed__mono__ZO("), qso_mono_list(app_ssa))
-  // Bug #18b: `make_boxed__mono__ZO` must store null-niche 0 into the allocated struct field (or normalize via @opt_zn_) and never store boxed $pion_none_hdr
+  // Bug #18b: `make_boxed__mono__ZO` must store null-niche 0 into the allocated struct field and never store boxed $pion_none_hdr
   let mk_s = p18_find_from(app_ssa, "function l $pion_pkg_siglib_fn_make_boxed__mono__ZO(", 0)
   let mk_e = p18_find_from(app_ssa, "\n}", mk_s)
   assert_true(mk_s >= 0 && mk_e > mk_s, app_ssa)
@@ -18498,8 +18498,8 @@ test "qbe_mono_tparam_capture_and_poly_rec_eq" {
 }
 
 ///|
-test "p1d1: nested untyped None and Result in closures normalize recursively" {
-  let src =
+test "p1d1: open Option closures are rejected and Result closures normalize recursively" {
+  let bad_src =
     #|pub fn clo_opt_tup_none() -> Option[(Int, Option[Int])] {
     #|  let g = fn(x : Int) { Some((x, None)) }
     #|  g(1)
@@ -18512,6 +18512,24 @@ test "p1d1: nested untyped None and Result in closures normalize recursively" {
     #|  let g = fn() { Ok(None) }
     #|  g()
     #|}
+  let bad_cr = check_source_files_full("p1d1_open_opt_rej", ["p1d1_open_opt_rej.pion"], [bad_src])
+  assert_true(bad_cr.diagnostics.length() >= 3, check_result_to_json(bad_cr.diagnostics))
+  for d in bad_cr.diagnostics {
+    assert_true(d.code == "E_MISSING_TYPE", check_result_to_json(bad_cr.diagnostics))
+  }
+  let src =
+    #|pub fn clo_opt_tup_none() -> Option[(Int, Option[Int])] {
+    #|  let g = fn(x : Int) -> Option[(Int, Option[Int])] { Some((x, None)) }
+    #|  g(1)
+    #|}
+    #|pub fn clo_opt_opt_none() -> Option[Option[Int]] {
+    #|  let g = fn() -> Option[Option[Int]] { Some(None) }
+    #|  g()
+    #|}
+    #|pub fn clo_res_opt_none() -> Result[Option[Int], String] {
+    #|  let g = fn() -> Result[Option[Int], String] { Ok(None) }
+    #|  g()
+    #|}
     #|pub fn clo_opt_res_packed(x : Int) -> Option[Result[Int, Int]] {
     #|  let g = fn(v : Int) { Some(Ok(v)) }
     #|  g(x)
@@ -18520,11 +18538,11 @@ test "p1d1: nested untyped None and Result in closures normalize recursively" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f1 = j2_extract_fn(ssa, "export function $pion_fn_clo_opt_tup_none(") // wide sret `Option[(A, B)]` (v0.44)
-  assert_true(f1.contains("$pion_none_hdr") && f1.contains("@opt_zn") && f1.contains("storel 1, %__sret"), f1)
+  assert_true(!f1.contains("@opt_zn") && f1.contains("storel 1, %__sret"), f1)
   let f2 = j2_extract_fn(ssa, "export function $pion_fn_clo_opt_opt_none(") // boxed Option returns through sret (#813)
-  assert_true(f2.contains("$pion_none_hdr") && f2.contains("@opt_zn") && f2.contains("storel 1, %__sret"), f2)
+  assert_true(!f2.contains("@opt_zn") && f2.contains("storel 1, %__sret"), f2)
   let f3 = j2_extract_fn(ssa, "export function $pion_fn_clo_res_opt_none(")
-  assert_true(f3.contains("$pion_none_hdr") && f3.contains("@opt_zn") && f3.contains("storel 0, %__sret"), f3)
+  assert_true(!f3.contains("@opt_zn") && f3.contains("storel 0, %__sret"), f3)
   let f4 = j2_extract_fn(ssa, "export function $pion_fn_clo_opt_res_packed(")
   assert_true(f4.contains("@res_upk_ok") && f4.contains("storel 1, %__sret"), f4)
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
@@ -23736,8 +23754,8 @@ test "p1c_2c_tuple_proj_alias_dce_sroa" {
   assert_eq(se_t.1.a, 10)
   assert_eq(se_box.v, 5)
 
-  // Neg 5: borrowed combined (Ok, None) reuse (untyped val norm guard on stack-agg LSLet)
-  let mk_uboth = fn(x : Int) { (Ok(x), None) }
+  // Neg 5: borrowed combined (Ok, None) reuse (untyped Result norm guard on stack-agg LSLet)
+  let mk_uboth = fn(x : Int) { (Ok(x), None as Option[Int]) }
   let ub8 : (Result[Int, P1c2cErr], Option[Int]) = mk_uboth(8)
   let ub_check = fn(p : (Result[Int, P1c2cErr], Option[Int])) -> Int {
     match (p.0, p.1) {
