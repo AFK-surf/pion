@@ -242,7 +242,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      `benchbin/`, `lean/`) is tracked in `index.tsv` (using prefixes `nativebin:`, `wasmbin:`, `testbin:`, `testmeta:`, `testres:`, `reachfp:`, `benchbin:`, `usig:`, `fsum:`, `pack:`, `lean:`,
      or bare hash keys) and cleaned by `pionc cache clear`/`clean`.
      When total indexed bytes stay within `$PION_CACHE_MAX_MB` (`total <= max_bytes`), eviction is a no-op (zero entries removed).
-     When `total > max_bytes`, unprotected entries are evicted in global LRU order down to the 80% watermark, breaking same-timestamp ties by evicting final-linked executables (`nativebin:`, `wasmbin:`, `testbin:`, `benchbin:`) before reusable `sig/`/`obj/`/`testmeta:`/`testres:`/`reachfp:` artifacts (always respecting active pins and returned `keep_keys`, and recomputing remaining disk bytes + reporting `failed_evictions` if any file fails to unlink).
+     When `total > max_bytes`, unprotected entries are evicted in global LRU order down to the 80% watermark, breaking same-timestamp ties in three tiers — final-linked executables (`nativebin:`, `provbin:`, `wasmbin:`, `testbin:` excluding `.o`/`.reach`, `benchbin:` excluding `.o`) before intermediate `pack:` (`ssa/`) bundles, and both before reusable `sig/`/`obj/`/`usig:`/`fsum:`/`testmeta:`/`testres:`/`reachfp:` artifacts (then ASCII key order;
+     always respecting active pins and returned `keep_keys`, and recomputing remaining disk bytes + reporting `failed_evictions` if any file fails to unlink).
      Outside `index.tsv.lock`,
      a snapshot-based self-healing orphan sweeper (`drv_cas_sweep_orphans`) treats the bucket directories as the truth and `index.tsv` as their cache.
      Every finished artifact is published under a temporary name and renamed into place, so a regular file that no row owns (ownership is per file, through the rows' file lists `cas_key_files`,
