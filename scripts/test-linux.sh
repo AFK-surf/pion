@@ -817,13 +817,16 @@ fi
 
 # `fmt --check` on a directory covers every package below it: "$ROOT_DIR/std"
 # is every std package with its e2e apps.
+set +e
 FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std" \
   "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
   "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
   "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/tests/soundness/lean")"
-echo "pionc_linux fmt --check --json -> $FMT_JSON"
-if [ "$FMT_JSON" != '{"ok":true,"unformatted":[]}' ]; then
-  echo "FAIL: fmt --check failed on Linux: $FMT_JSON" >&2
+FMT_RC=$?
+set -e
+echo "pionc_linux fmt --check --json -> rc=$FMT_RC out=$FMT_JSON"
+if [ "$FMT_RC" -ne 0 ] || [ "$FMT_JSON" != '{"ok":true,"unformatted":[]}' ]; then
+  echo "FAIL: fmt --check failed on Linux (rc=$FMT_RC): $FMT_JSON" >&2
   exit 1
 fi
 

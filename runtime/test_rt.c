@@ -12765,11 +12765,37 @@ static void test_mt_local_map_hint(void) {
     printf("[PASS] mt_local_map_hint (4 threads: updates/ABA/arr_drop/int-key/frozen/Mutex)\n");
 }
 
+/* An element with a finalizer that an array drop frees gives its slot back to
+ * the dropping thread's own free list: the next allocation of that size there
+ * gets the slot again. */
+static void arr_slot_home_fin(void *p) { (void)p; }
+
+static void check_arr_drop_slot_home(void) {
+    void *e = pion_alloc(96, PION_TAG_STRUCT, arr_slot_home_fin);
+    uintptr_t old = (uintptr_t)e;
+    void *arr = pion_arr_new(1, 1);
+    pion_arr_push_owned(arr, (int64_t)(uintptr_t)e);
+    pion_rc_dec(arr);
+    void *again = pion_alloc(96, PION_TAG_STRUCT, NULL);
+#if !defined(__SANITIZE_ADDRESS__) && !defined(PION_TEST_NO_SLAB)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+    assert((uintptr_t)again == old);
+#endif
+#else
+    assert((uintptr_t)again == old);
+#endif
+#endif
+    (void)old;
+    pion_rc_dec(again);
+}
+
 #ifdef _WIN32
 static DWORD WINAPI mt_arr_drop_map_hint_thread(LPVOID arg) {
     (void)arg;
     assert(pion_mt_flag != 0u && pion_cur_tid() > 1u);
     check_map_hint_sibling_finalizer(1, 1);
+    check_arr_drop_slot_home();
     return 0;
 }
 #else
@@ -12777,6 +12803,7 @@ static void *mt_arr_drop_map_hint_thread(void *arg) {
     (void)arg;
     assert(pion_mt_flag != 0u && pion_cur_tid() > 1u);
     check_map_hint_sibling_finalizer(1, 1);
+    check_arr_drop_slot_home();
     return NULL;
 }
 #endif

@@ -120,6 +120,7 @@ check_enter_mt() {
 }
 check_rc() {
     run_case rc-lifecycle mc_rc_lifecycle 0 -DPION_TP_CACHE=0
+    run_case rc-lifecycle-ctx-opt mc_rc_lifecycle 0 -DPION_TP_CACHE=0 -DPION_CTX_OPT=1
     run_case mutant-2 mc_rc_lifecycle 2 -DPION_TP_CACHE=0
 }
 check_mutex() {

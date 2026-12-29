@@ -4,7 +4,7 @@
 #      - dev vs release bit-for-bit identical output
 #      - release SSA of hot_frozen_loop expands its RC sites: an owner_tid miss
 #        (frozen, owner_tid == 0) checks the immortal flag, then calls the runtime,
-#        which owns the plain single-threaded shared_rc update
+#        which owns the frozen shared_rc update (plain in ST, atomic in MT and always on Apple ARM64 and Linux x86_64)
 #      - release disassembly of hot_frozen_loop has 0 atomic RMW (lock xadd / ldadd)
 #        and keeps the inlined %_rc_tid prologue (references pion_rc_key)
 #      - ASan + LSan: 0 leaks, 0 UAF, 0 errors

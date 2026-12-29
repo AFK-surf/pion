@@ -3243,6 +3243,16 @@ static PION_NOINLINE PION_HOT void pion_destroy_tls(
         }
     }
 #if PION_USE_SLAB
+    /* Single-threaded slab object: return the slot before dropping its
+     * children, so the LIFO freelist hands slots back in tree-construction
+     * order (children popped first, parent popped last matching post-order
+     * struct allocation) instead of scrambling stride order every generation.
+     * The freelist link only overwrites owner_tid/local_rc; flags, drop_fn,
+     * and payload stay intact.
+     * INVARIANT: runtime and compiler-generated drop functions MUST NOT
+     * allocate from the Pion slab or call pion_enter_mt(). If user-defined
+     * Drop or FFI finalizers are ever added, disable this early-free path
+     * for them. */
     int freed = 0;
     if (__builtin_expect(tls == &g_main_tls && (dflags & PION_FLAG_SLAB) != 0, 1)) {
         uint32_t cls = (uint32_t)((dflags >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
@@ -3308,16 +3318,6 @@ static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
         }
     }
 #if PION_USE_SLAB && !defined(PION_PROF)
-    /* Single-threaded slab object: return the slot before dropping its
-     * children, so the LIFO freelist hands slots back in tree-construction
-     * order (children popped first, parent popped last matching post-order
-     * struct allocation) instead of scrambling stride order every generation.
-     * The freelist link only overwrites owner_tid/local_rc; flags, drop_fn,
-     * and payload stay intact.
-     * INVARIANT: runtime and compiler-generated drop functions MUST NOT
-     * allocate from the Pion slab or call pion_enter_mt(). If user-defined
-     * Drop or FFI finalizers are ever added, disable this early-free path
-     * for them. */
     int freed = 0;
     if (__builtin_expect(!mt && (dflags & PION_FLAG_SLAB) != 0, 1)) {
 #ifdef PION_DESTROY_LEAF
