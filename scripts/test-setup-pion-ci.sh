@@ -4583,6 +4583,216 @@ def real_pionc_section(tmp):
         check("real.nogit_leaves_bare_mirror", os.path.isfile(os.path.join(rgit, "repos-v2", bare, "HEAD")), rs_ng.log)
 
 
+def http_retry_tests(tmp):
+    """Deterministic loopback tests for setup-pion-ci.py http_get/http_head bounded retries."""
+    import urllib.error
+
+    sp = load_module(SCRIPT, "setup_pion_http_retry")
+    counts = {}
+    counts_lock = threading.Lock()
+    payload = b"hello-retry-payload-" * 32
+    want_sha = hashlib.sha256(payload).hexdigest()
+
+    def hit(path):
+        with counts_lock:
+            counts[path] = counts.get(path, 0) + 1
+            return counts[path]
+
+    class RetryHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, body=b"", cl=None):
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body) if cl is None else cl))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body:
+                try:
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        def do_HEAD(self):
+            n = hit("HEAD " + self.path)
+            if self.path == "/head-503-then-ok":
+                self._send(503 if n == 1 else 200, b"", cl=0)
+            else:
+                self._send(404, b"", cl=0)
+
+        def do_GET(self):
+            n = hit("GET " + self.path)
+            if self.path == "/timeout-then-ok":
+                if n == 1:
+                    time.sleep(0.9)
+                try:
+                    self._send(200, payload)
+                except OSError:
+                    pass
+            elif self.path == "/503-then-ok":
+                self._send(503, b"busy") if n == 1 else self._send(200, payload)
+            elif self.path == "/trunc-then-ok":
+                if n == 1:
+                    self._send(200, b"DIRTY-PARTIAL", cl=len(payload))
+                else:
+                    self._send(200, payload)
+            elif self.path == "/trunc-sink-custom":
+                if n == 1:
+                    self._send(200, b"PARTIAL-CUSTOM", cl=len(payload))
+                else:
+                    self._send(200, payload)
+            elif self.path == "/trunc-sink-noreset":
+                if n == 1:
+                    self._send(200, b"PARTIAL-NORESET", cl=len(payload))
+                else:
+                    self._send(200, payload)
+            elif self.path == "/always-500":
+                self._send(500, b"err")
+            elif self.path == "/get-404":
+                self._send(404, b"missing")
+            elif self.path == "/get-403":
+                self._send(403, b"forbidden")
+            elif self.path == "/deadline-503":
+                self._send(503, b"busy")
+            else:
+                self._send(404, b"nope")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RetryHandler)
+    srv.daemon_threads = True
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # 1a. TimeoutError on attempt 1 -> success on attempt 2
+        body, sha = sp.http_get(base + "/timeout-then-ok", time.monotonic() + 10.0, 4096,
+                                read_timeout=0.35, max_attempts=3, retry_delays=(0.02, 0.05))
+        check("http_retry.get_timeout_then_ok",
+              body == payload and sha == want_sha and counts.get("GET /timeout-then-ok") == 2,
+              (counts.get("GET /timeout-then-ok"), sha))
+
+        # 1b. HTTP 503 on attempt 1 -> success on attempt 2 (sink=None)
+        body, sha = sp.http_get(base + "/503-then-ok", time.monotonic() + 3.0, 4096,
+                                max_attempts=3, retry_delays=(0.02, 0.05))
+        check("http_retry.get_503_then_ok",
+              body == payload and sha == want_sha and counts.get("GET /503-then-ok") == 2,
+              (counts.get("GET /503-then-ok"), sha))
+
+        # 1c. Truncated response on attempt 1 -> file sink seek(0)+truncate(0) -> clean attempt 2
+        sink_path = os.path.join(tmp, "retry-sink.bin")
+        with open(sink_path, "w+b") as sf:
+            body, sha = sp.http_get(base + "/trunc-then-ok", time.monotonic() + 3.0, 4096,
+                                    sink=sf, max_attempts=3, retry_delays=(0.02, 0.05))
+        got_file = open(sink_path, "rb").read()
+        check("http_retry.get_trunc_file_sink_clean",
+              body is None and got_file == payload and sha == want_sha
+              and hashlib.sha256(got_file).hexdigest() == want_sha
+              and counts.get("GET /trunc-then-ok") == 2,
+              (len(got_file), counts.get("GET /trunc-then-ok"), sha))
+
+        # 1d. Custom reset() sink resets and retries cleanly
+        class CustomSink:
+            def __init__(self):
+                self.buf = bytearray()
+                self.resets = 0
+
+            def write(self, b):
+                self.buf.extend(b)
+
+            def reset(self):
+                self.resets += 1
+                self.buf.clear()
+
+        cs = CustomSink()
+        body, sha = sp.http_get(base + "/trunc-sink-custom", time.monotonic() + 3.0, 4096,
+                                sink=cs, max_attempts=3, retry_delays=(0.02, 0.05))
+        check("http_retry.get_custom_reset_sink",
+              body is None and bytes(cs.buf) == payload and sha == want_sha and cs.resets == 1
+              and counts.get("GET /trunc-sink-custom") == 2,
+              (len(cs.buf), cs.resets, counts.get("GET /trunc-sink-custom")))
+
+        # 1e. Non-resettable sink with total > 0 fails closed (1 attempt only)
+        class BadSink:
+            def write(self, b):
+                pass
+
+        try:
+            sp.http_get(base + "/trunc-sink-noreset", time.monotonic() + 3.0, 4096,
+                        sink=BadSink(), max_attempts=3, retry_delays=(0.02, 0.05))
+            nr_err = ""
+        except sp.ToolchainMiss as e:
+            nr_err = e.reason
+        check("http_retry.get_nonresettable_sink_fail_closed",
+              "connection closed after" in nr_err and counts.get("GET /trunc-sink-noreset") == 1,
+              (nr_err, counts.get("GET /trunc-sink-noreset")))
+
+        # 2. Non-retryable: HTTP 404, HTTP 403, refused URL (ToolchainMiss) -> 1 request / 0 retries
+        for label, path, needle in (
+            ("get_404_no_retry", "/get-404", "HTTP 404"),
+            ("get_403_no_retry", "/get-403", "HTTP 403"),
+        ):
+            try:
+                sp.http_get(base + path, time.monotonic() + 3.0, 4096,
+                            max_attempts=3, retry_delays=(0.05, 0.05))
+                err = ""
+            except sp.ToolchainMiss as e:
+                err = e.reason
+            check(f"http_retry.{label}", needle in err and counts.get("GET " + path) == 1,
+                  (err, counts.get("GET " + path)))
+
+        try:
+            sp.http_get("http://198.51.100.1/not-allowed", time.monotonic() + 3.0, 4096,
+                        max_attempts=3, retry_delays=(0.05, 0.05))
+            bad_url_ok = False
+        except sp.ToolchainMiss:
+            bad_url_ok = True
+        check("http_retry.bad_url_no_retry", bad_url_ok, bad_url_ok)
+
+        # 3. Persistent HTTP 500 -> exact max_attempts requests then ToolchainMiss
+        try:
+            sp.http_get(base + "/always-500", time.monotonic() + 3.0, 4096,
+                        max_attempts=3, retry_delays=(0.02, 0.02))
+            e500 = ""
+        except sp.ToolchainMiss as e:
+            e500 = e.reason
+        check("http_retry.get_500_bounded",
+              "HTTP 500" in e500 and counts.get("GET /always-500") == 3,
+              (e500, counts.get("GET /always-500")))
+
+        # 4. Deadline expires -> stops without sleeping past deadline
+        t_dl = time.monotonic()
+        try:
+            sp.http_get(base + "/deadline-503", t_dl + 0.25, 4096,
+                        max_attempts=3, retry_delays=(5.0, 5.0))
+            dl_err = ""
+        except sp.ToolchainMiss as e:
+            dl_err = e.reason
+        dl_elapsed = time.monotonic() - t_dl
+        check("http_retry.get_respects_deadline",
+              "HTTP 503" in dl_err and dl_elapsed < 1.5 and counts.get("GET /deadline-503") == 1,
+              (dl_err, round(dl_elapsed, 3), counts.get("GET /deadline-503")))
+
+        # 5. http_head: transient 503 retries and succeeds; 404 requests once
+        st_ok = sp.http_head(base + "/head-503-then-ok", 3.0, max_attempts=3, retry_delays=(0.02, 0.05))
+        check("http_retry.head_503_then_ok",
+              st_ok == 200 and counts.get("HEAD /head-503-then-ok") == 2,
+              (st_ok, counts.get("HEAD /head-503-then-ok")))
+        try:
+            sp.http_head(base + "/head-404", 3.0, max_attempts=3, retry_delays=(0.05, 0.05))
+            h404 = 0
+        except urllib.error.HTTPError as e:
+            h404 = e.code
+            e.close()
+        check("http_retry.head_404_no_retry",
+              h404 == 404 and counts.get("HEAD /head-404") == 1,
+              (h404, counts.get("HEAD /head-404")))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 start_deadline()
 with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
     ws = os.path.join(tmp, "ws")
@@ -4616,6 +4826,7 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
     # 15. Per-commit prebuilt toolchains: publish, fetch, status (pure Python, no real pionc: the
     # E2E runs with PION_TEST_REAL_PIONC skip it; the lint step and the Windows E2E run it)
     if os.environ.get("PION_SETUP_TEST_SKIP", "") != "toolchain":
+        http_retry_tests(tmp)
         toolchain_tests(tmp)
 
 finish()
