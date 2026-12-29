@@ -57,13 +57,68 @@ case "$PIONC" in
 esac
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export PATH="${ELAN_HOME:-$HOME/.elan}/bin:$PATH"
+clean_work=0
+mut_pid=""
+mut_tmp=""
 if [ -n "${LEAN_WORK:-}" ]; then
   WORK="$LEAN_WORK"
   mkdir -p "$WORK"
 else
   WORK=$(mktemp -d)
-  trap 'rm -rf "$WORK"' EXIT
+  clean_work=1
 fi
+MUT_LOG="$WORK/soundness-mut.log"
+start_mutations() {
+  QBE_BIN="$(dirname -- "$PIONC")/qbe"
+  [ -x "$QBE_BIN" ] || QBE_BIN="$ROOT_DIR/out/qbe"
+  mut_sig=0
+  trap 'mut_sig=130' INT
+  trap 'mut_sig=143' TERM
+  mut_tmp=$(mktemp -d "$WORK/mut-tmp.XXXXXXXX")
+  TMPDIR="$mut_tmp" PION_SOUNDNESS_LEAN_PROJ="$PROJ" \
+    python3 -I -c 'import os, sys
+try:
+    os.setsid()
+except PermissionError:
+    os.setpgid(0, 0)
+os.execvp(sys.argv[1], sys.argv[1:])' \
+    sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$QBE_BIN" \
+    > "$MUT_LOG" 2>&1 &
+  mut_pid=$!
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [ "$mut_sig" -ne 0 ]; then
+    exit "$mut_sig"
+  fi
+}
+cleanup() {
+  rc=$?
+  trap - EXIT INT TERM
+  if [ -n "${mut_pid:-}" ] && [ "$mut_pid" -gt 0 ] 2>/dev/null && [ "$mut_pid" != "$$" ]; then
+    kill -TERM "-$mut_pid" 2>/dev/null || kill -TERM "$mut_pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 20 ] && { kill -0 "$mut_pid" 2>/dev/null || kill -0 "-$mut_pid" 2>/dev/null; }; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+    if kill -0 "$mut_pid" 2>/dev/null || kill -0 "-$mut_pid" 2>/dev/null; then
+      kill -KILL "-$mut_pid" 2>/dev/null || kill -KILL "$mut_pid" 2>/dev/null || true
+    fi
+    wait "$mut_pid" 2>/dev/null || true
+    mut_pid=""
+  fi
+  if [ -n "${mut_tmp:-}" ]; then
+    rm -rf "$mut_tmp"
+    mut_tmp=""
+  fi
+  if [ "${clean_work:-0}" = 1 ]; then
+    rm -rf "$WORK"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 PROJ="$WORK/proj"
 AENEAS_REV=2e3d448828
 BC_OUT="$WORK/borrow_cert"
@@ -182,6 +237,11 @@ if ! wait "$extract_all_pid"; then
 fi
 rm -rf "$HEAP/all"
 
+# Overlap the read-only mutation gate with [3/7] #print axioms and [4-5/7].
+if [ "$MODE" != --build-only ]; then
+  start_mutations
+fi
+
 echo "=== [3/7] #print axioms ==="
 set +e
 AXIOMS_OUT=$(lake env lean CheckAxioms.lean 2>&1)
@@ -224,6 +284,9 @@ if [ "$MODE" = --gates-only ]; then
 fi
 
 cd "$PROJ"
+if [ "$MODE" = --gates-only ]; then
+  start_mutations
+fi
 echo "=== [4–5/7] native against Lean, and the borrow certificate cases ==="
 rm -rf "$BC_OUT"
 python3 -I "$ROOT_DIR/tests/lean/borrow_cert/gen_cases.py" "$BC_OUT"
@@ -272,9 +335,18 @@ for want in '"as(Int) -> Double"' '"as(UInt) -> Double"' '"Pion.Embed const:heap
 done
 
 echo "=== [6/7] soundness mutation gate ==="
-QBE_BIN="$(dirname -- "$PIONC")/qbe"
-[ -x "$QBE_BIN" ] || QBE_BIN="$ROOT_DIR/out/qbe"
-PION_SOUNDNESS_LEAN_PROJ="$PROJ" sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$QBE_BIN"
+mut_rc=0
+wait "$mut_pid" || mut_rc=$?
+mut_pid=""
+if [ -n "${mut_tmp:-}" ]; then
+  rm -rf "$mut_tmp"
+  mut_tmp=""
+fi
+cat "$MUT_LOG"
+if [ "$mut_rc" -ne 0 ]; then
+  echo "FAIL: soundness mutation gate (rc=$mut_rc)" >&2
+  exit "$mut_rc"
+fi
 # The inputs just built and proved, against tests/lean/inputs.lock: with
 # PION_LEAN_STAMP=1 a matching lock becomes `status verified` (commit it).
 if [ "${PION_LEAN_STAMP:-0}" = 1 ]; then

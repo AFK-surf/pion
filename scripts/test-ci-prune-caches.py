@@ -111,7 +111,7 @@ class Protection(unittest.TestCase):
         self.assertEqual(formal.count("key: " + p.LEAN_CAS), 1)
         self.assertEqual(formal.count("key: " + p.GENMC), 2)
         genmc_head, genmc_tail = formal.rsplit("key: " + p.GENMC, 1)
-        for bad in (formal.replace("key: " + p.LEAN_TOOLCHAIN, "key: lean-toolchain-v2-"),
+        for bad in (formal.replace("key: " + p.LEAN_TOOLCHAIN, "key: lean-toolchain-v3-"),
                     formal.replace("key: " + p.LEAN_BUILD, "key: lean-build-v2-"),
                     formal.replace("key: " + p.LEAN_CAS, "key: lean-pion-cas-v2-"),
                     formal.replace("key: " + p.GENMC, "key: genmc-noble-arm64-", 1),
@@ -352,7 +352,7 @@ class Protection(unittest.TestCase):
             self.rows[i] = entry(i, p.QBE_LINUX + f"{i:064x}-" + "1" * 16,
                                  created_at=f"2026-12-{i:02d}T00:00:00Z")
         self.rows[12] = entry(12, p.QBE_LINUX + "e" * 63 + "-" + "1" * 16)
-        # lean-toolchain-v1: keep newest 2 complete generations + recent + other ref.
+        # lean-toolchain-v2: keep newest 2 complete generations + recent + other ref; retired lean-toolchain-v1 is pruned first.
         lt_pre = p.LEAN_TOOLCHAIN + "1" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
         for i in range(29, 32):
             self.rows[i] = entry(i, lt_pre + f"{i:064x}",
@@ -385,16 +385,22 @@ class Protection(unittest.TestCase):
         self.rows[28] = entry(28, retired_v3 + "7" * 64, ref="refs/pull/1/merge")
         self.rows[34] = entry(34, retired_v4 + "9" * 64, last_accessed_at=NEW)
         self.rows[35] = entry(35, retired_v4 + "a" * 64, ref="refs/pull/1/merge")
+        retired_lt1 = "lean-toolchain-v1-" + "1" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
+        self.rows[36] = entry(36, retired_lt1 + "b" * 64)
+        self.rows[37] = entry(37, retired_lt1 + "bad")
+        self.rows[38] = entry(38, retired_lt1 + "c" * 64, last_accessed_at=NEW)
+        self.rows[39] = entry(39, retired_lt1 + "d" * 64, ref="refs/pull/1/merge")
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
-        self.assertEqual(candidates[:4], [7, 25, 27, 34])
-        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21, 25, 27, 29, 34})
+        self.assertEqual(candidates[:6], [7, 25, 27, 34, 36, 38])
+        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21, 25, 27, 29, 34, 36, 38})
         self.assertTrue({10, 11, 14, 15, 18, 19, 22, 23, 30, 31, 33} <= keep.keys())
         self.assertNotIn(27, keep)
         self.assertNotIn(34, keep)
         self.assertEqual(keep[28], "other ref")
         self.assertEqual(keep[35], "other ref")
+        self.assertEqual(keep[39], "other ref")
         self.assertEqual(keep[33], "recent")
-        for bad in (12, 16, 20, 24, 26, 32):
+        for bad in (12, 16, 20, 24, 26, 32, 37):
             self.assertEqual(keep[bad], "outside allowlist")
 
     def test_concurrent_change(self):
