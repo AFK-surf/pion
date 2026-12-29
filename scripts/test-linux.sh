@@ -1101,6 +1101,8 @@ PION_SHARD=1/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pionc_lint/run_e2e.sh" "$PIONC"  # shard 1
 # Byte / substring search (Native SIMD + QBE fallback + Wasm32 parity, std/fs read_into trap).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/simd_bytes/run_e2e.sh" "$PIONC"  # shard 1
+# Block-level portable SIMD (BLAKE3 4-chunk, Teddy 1B/2B, CSV 64B masks: Native SIMD + QBE fallback + Wasm32 parity & OOB).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/simd_blocks/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=0/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC"  # shard 0
 # `{ std = true }` standard library shipped with the toolchain, install layout, `init --template cli`.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/std_bundled/run_e2e.sh" "$PIONC"  # shard 1

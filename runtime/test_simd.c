@@ -44,8 +44,16 @@ extern int32_t pion_simd_find_ctrl_or2_bytes(void *b, int32_t start, int32_t end
 extern int32_t pion_simd_find_ctrl_or2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1);
 extern int32_t pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle);
 extern int32_t pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle);
+extern void pion_simd_blake3_hash4_chunks(void *key, void *data, int32_t off, uint64_t ctr, uint32_t flags, void *out_cvs);
+extern int32_t pion_simd_teddy_find1_bytes(void *hay, int32_t start, int32_t end, void *masks32);
+extern int32_t pion_simd_teddy_find2_bytes(void *hay, int32_t start, int32_t end, void *masks64);
+extern int32_t pion_simd_csv_masks_bytes(void *data, int32_t start, int32_t end, int32_t delim, int32_t quote,
+                                         void *out_delim, void *out_quote, void *out_lf, void *out_cr);
 /* Vector level of `pion_simd_bytes.o`: -1 detect, 0 scalar, 1 SSE2/NEON, 2 AVX2. */
 extern int32_t pion_simd_bytes_level;
+extern int32_t pion_simd_blake3_level;
+extern int32_t pion_simd_teddy_level;
+extern int32_t pion_simd_csv_level;
 
 static int g_oob_armed = 0;
 static int g_panic_armed = 0;
@@ -342,6 +350,151 @@ static void run_oob_case(int id) {
         case 95: g_exp_idx = 2; g_exp_len = 10; (void)pion_simd_find_ctrl_or2_str(sb_str10(), 5, 2, '"', '\\'); break;
         case 96: g_exp_idx = -1; g_exp_len = 64; (void)pion_simd_find_ctrl_or2_bytes(&bd, -1, 5, '"', '\\'); break;
         case 97: g_exp_idx = 11; g_exp_len = 10; (void)pion_simd_find_ctrl_or2_str(sb_str10(), 11, 11, '"', '\\'); break;
+        case 98: {
+            uint32_t key[8] = {0}, out[32] = {0};
+            uint8_t buf[4096] = {0};
+            PionArray ak = make_arr(key, 7, 4), ao = make_arr(out, 32, 4);
+            PionBytes db = { 4096, 4096, buf };
+            g_exp_idx = 8; g_exp_len = 7;
+            pion_simd_blake3_hash4_chunks(&ak, &db, 0, 0, 0, &ao);
+            break;
+        }
+        case 99: {
+            uint32_t key[8] = {0}, out[32] = {0};
+            uint8_t buf[4096] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 31, 4);
+            PionBytes db = { 4096, 4096, buf };
+            g_exp_idx = 32; g_exp_len = 31;
+            pion_simd_blake3_hash4_chunks(&ak, &db, 0, 0, 0, &ao);
+            break;
+        }
+        case 100: {
+            uint32_t key[8] = {0}, out[32] = {0};
+            uint8_t buf[4096] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 32, 4);
+            PionBytes db = { 4096, 4096, buf };
+            g_exp_idx = -1; g_exp_len = 4096;
+            pion_simd_blake3_hash4_chunks(&ak, &db, -1, 0, 0, &ao);
+            break;
+        }
+        case 101: {
+            uint32_t key[8] = {0}, out[32] = {0};
+            uint8_t buf[4096] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 32, 4);
+            PionBytes db = { 4096, 4096, buf };
+            g_exp_idx = 1; g_exp_len = 4096;
+            pion_simd_blake3_hash4_chunks(&ak, &db, 1, 0, 0, &ao);
+            break;
+        }
+        case 102: {
+            uint32_t key[8] = {0}, out[32] = {0};
+            uint8_t buf[4095] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 32, 4);
+            PionBytes db = { 4095, 4095, buf };
+            g_exp_idx = 0; g_exp_len = 4095;
+            pion_simd_blake3_hash4_chunks(&ak, &db, 0, 0, 0, &ao);
+            break;
+        }
+        case 103: {
+            uint32_t key[8] = {0}, out[32] = {0};
+            uint8_t buf[4096] = {0};
+            PionArray ak = make_arr(key, 8, 4), ao = make_arr(out, 32, 4);
+            PionBytes db = { 4096, 4096, buf };
+            g_exp_idx = 2147483647; g_exp_len = 4096;
+            pion_simd_blake3_hash4_chunks(&ak, &db, 2147483647, 0, 0, &ao);
+            break;
+        }
+        case 104: {
+            uint8_t m32[32] = {0};
+            PionBytes mb = { 32, 32, m32 };
+            g_exp_idx = 2; g_exp_len = 0;
+            (void)pion_simd_teddy_find1_bytes(NULL, 2, 4, &mb);
+            break;
+        }
+        case 105: {
+            uint8_t m31[31] = {0};
+            PionBytes mb = { 31, 31, m31 };
+            g_exp_idx = 32; g_exp_len = 31;
+            (void)pion_simd_teddy_find1_bytes(&bd, 0, 0, &mb);
+            break;
+        }
+        case 106: {
+            uint8_t m32[32] = {0};
+            PionBytes mb = { 32, 32, m32 };
+            g_exp_idx = -1; g_exp_len = 64;
+            (void)pion_simd_teddy_find1_bytes(&bd, -1, 5, &mb);
+            break;
+        }
+        case 107: {
+            uint8_t m32[32] = {0};
+            PionBytes mb = { 32, 32, m32 };
+            g_exp_idx = 3; g_exp_len = 64;
+            (void)pion_simd_teddy_find1_bytes(&bd, 4, 3, &mb);
+            break;
+        }
+        case 108: {
+            uint8_t m32[32] = {0};
+            PionBytes mb = { 32, 32, m32 };
+            g_exp_idx = 65; g_exp_len = 64;
+            (void)pion_simd_teddy_find1_bytes(&bd, 0, 65, &mb);
+            break;
+        }
+        case 109: {
+            uint8_t m63[63] = {0};
+            PionBytes mb = { 63, 63, m63 };
+            g_exp_idx = 64; g_exp_len = 63;
+            (void)pion_simd_teddy_find2_bytes(&bd, 0, 0, &mb);
+            break;
+        }
+        case 110: {
+            uint8_t m64[64] = {0};
+            PionBytes mb = { 64, 64, m64 };
+            g_exp_idx = -2; g_exp_len = 64;
+            (void)pion_simd_teddy_find2_bytes(&bd, -2, 4, &mb);
+            break;
+        }
+        case 111: {
+            uint8_t m64[64] = {0};
+            PionBytes mb = { 64, 64, m64 };
+            g_exp_idx = 2; g_exp_len = 64;
+            (void)pion_simd_teddy_find2_bytes(&bd, 5, 2, &mb);
+            break;
+        }
+        case 112: {
+            uint8_t m64[64] = {0};
+            PionBytes mb = { 64, 64, m64 };
+            g_exp_idx = 65; g_exp_len = 64;
+            (void)pion_simd_teddy_find2_bytes(&bd, 0, 65, &mb);
+            break;
+        }
+        case 113: {
+            uint64_t o[4] = {0};
+            PionArray ao = make_arr(o, 4, 8);
+            g_exp_idx = 3; g_exp_len = 0;
+            (void)pion_simd_csv_masks_bytes(NULL, 3, 64, ',', '"', &ao, &ao, &ao, &ao);
+            break;
+        }
+        case 114: {
+            uint64_t o[4] = {0};
+            PionArray ao = make_arr(o, 4, 8);
+            g_exp_idx = -1; g_exp_len = 64;
+            (void)pion_simd_csv_masks_bytes(&bd, -1, 64, ',', '"', &ao, &ao, &ao, &ao);
+            break;
+        }
+        case 115: {
+            uint64_t o[4] = {0};
+            PionArray ao = make_arr(o, 4, 8);
+            g_exp_idx = 4; g_exp_len = 64;
+            (void)pion_simd_csv_masks_bytes(&bd, 5, 4, ',', '"', &ao, &ao, &ao, &ao);
+            break;
+        }
+        case 116: {
+            uint64_t o[4] = {0};
+            PionArray ao = make_arr(o, 4, 8);
+            g_exp_idx = 65; g_exp_len = 64;
+            (void)pion_simd_csv_masks_bytes(&bd, 0, 65, ',', '"', &ao, &ao, &ao, &ao);
+            break;
+        }
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -1714,6 +1867,256 @@ static void test_crc32c(void) {
     printf("CRC-32C Castagnoli parity: levels 0..%d\n", top);
 }
 
+static void ref_blake3_compress(
+    const uint32_t cv[8], const uint8_t block[64], uint64_t ctr, uint32_t block_len,
+    uint32_t flags, uint32_t out_words[16]
+) {
+    static const uint32_t IV[8] = {
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+    };
+    static const uint8_t PERM[16] = { 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8 };
+    uint32_t m[16];
+    for (int i = 0; i < 16; i++) {
+        m[i] = (uint32_t)block[i * 4 + 0] |
+               ((uint32_t)block[i * 4 + 1] << 8) |
+               ((uint32_t)block[i * 4 + 2] << 16) |
+               ((uint32_t)block[i * 4 + 3] << 24);
+    }
+    uint32_t s[16] = {
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        IV[0], IV[1], IV[2], IV[3],
+        (uint32_t)ctr, (uint32_t)(ctr >> 32), block_len, flags,
+    };
+    for (int r = 0; r < 7; r++) {
+        static const uint8_t IDX[8][4] = {
+            { 0, 4,  8, 12 }, { 1, 5,  9, 13 }, { 2, 6, 10, 14 }, { 3, 7, 11, 15 },
+            { 0, 5, 10, 15 }, { 1, 6, 11, 12 }, { 2, 7,  8, 13 }, { 3, 4,  9, 14 },
+        };
+        for (int g = 0; g < 8; g++) {
+            uint32_t a = s[IDX[g][0]], b = s[IDX[g][1]], c = s[IDX[g][2]], d = s[IDX[g][3]];
+            a = a + b + m[g * 2];
+            d = ((d ^ a) >> 16) | ((d ^ a) << 16);
+            c = c + d;
+            b = ((b ^ c) >> 12) | ((b ^ c) << 20);
+            a = a + b + m[g * 2 + 1];
+            d = ((d ^ a) >> 8) | ((d ^ a) << 24);
+            c = c + d;
+            b = ((b ^ c) >> 7) | ((b ^ c) << 25);
+            s[IDX[g][0]] = a; s[IDX[g][1]] = b; s[IDX[g][2]] = c; s[IDX[g][3]] = d;
+        }
+        if (r < 6) {
+            uint32_t pm[16];
+            for (int i = 0; i < 16; i++) pm[i] = m[PERM[i]];
+            memcpy(m, pm, sizeof(m));
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        out_words[i] = s[i] ^ s[i + 8];
+        out_words[i + 8] = s[i + 8] ^ cv[i];
+    }
+}
+
+static void test_simd_blake3_parity(void) {
+    static const uint32_t IV[8] = {
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+    };
+    static const uint8_t want_1024[32] = {
+        0x42,0x21,0x47,0x39,0xf0,0x95,0xa4,0x06,0xf3,0xfc,0x83,0xde,0xb8,0x89,0x74,0x4a,
+        0xc0,0x0d,0xf8,0x31,0xc1,0x0d,0xaa,0x55,0x18,0x9b,0x5d,0x12,0x1c,0x85,0x5a,0xf7,
+    };
+    uint8_t seq[4096 + 17];
+    for (int i = 0; i < (int)sizeof(seq); i++) seq[i] = (uint8_t)(i % 251);
+    /* Official BLAKE3 len=1024 single-chunk root vector cross-check of our scalar ref. */
+    uint32_t rcv[8];
+    memcpy(rcv, IV, sizeof(IV));
+    for (int blk = 0; blk < 16; blk++) {
+        uint32_t fl = (blk == 0 ? 1u : 0u) | (blk == 15 ? (2u | 8u) : 0u);
+        uint32_t ow[16];
+        ref_blake3_compress(rcv, seq + blk * 64, 0, 64, fl, ow);
+        memcpy(rcv, ow, sizeof(rcv));
+    }
+    uint8_t got_1024[32];
+    for (int i = 0; i < 8; i++) {
+        got_1024[i * 4 + 0] = (uint8_t)(rcv[i]);
+        got_1024[i * 4 + 1] = (uint8_t)(rcv[i] >> 8);
+        got_1024[i * 4 + 2] = (uint8_t)(rcv[i] >> 16);
+        got_1024[i * 4 + 3] = (uint8_t)(rcv[i] >> 24);
+    }
+    assert(memcmp(got_1024, want_1024, 32) == 0);
+
+    pion_simd_blake3_level = -1;
+    uint32_t key[8], got[32], want[32];
+    memcpy(key, IV, sizeof(IV));
+    PionArray ak = make_arr(key, 8, 4), ao = make_arr(got, 32, 4);
+    PionBytes db = { sizeof(seq), sizeof(seq), seq };
+    pion_simd_blake3_hash4_chunks(&ak, &db, 0, 0, 0, &ao);
+    int32_t top = pion_simd_blake3_level < 0 ? 1 : pion_simd_blake3_level;
+    static const uint64_t ctrs[] = { 0ull, 1ull, 0xFFFFFFFEull, 0xFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull };
+    static const uint32_t flgs[] = { 0u, 16u, 32u };
+    for (int32_t lvl = 0; lvl <= top; lvl++) {
+        pion_simd_blake3_level = lvl;
+        for (int off = 0; off <= 17; off += (off == 0 ? 1 : (off == 1 ? 2 : 14))) {
+            for (size_t ci = 0; ci < sizeof(ctrs) / sizeof(ctrs[0]); ci++) {
+                uint32_t fl = flgs[ci % 3];
+                if (ci == 4) {
+                    for (int i = 0; i < 8; i++) key[i] = IV[i] ^ (uint32_t)(0x9E3779B9u * (uint32_t)(i + 1));
+                } else {
+                    memcpy(key, IV, sizeof(IV));
+                }
+                for (int c = 0; c < 4; c++) {
+                    uint32_t cv[8];
+                    memcpy(cv, key, sizeof(cv));
+                    for (int blk = 0; blk < 16; blk++) {
+                        uint32_t bf = fl | (blk == 0 ? 1u : 0u) | (blk == 15 ? 2u : 0u);
+                        uint32_t ow[16];
+                        ref_blake3_compress(cv, seq + off + c * 1024 + blk * 64, ctrs[ci] + (uint64_t)c, 64, bf, ow);
+                        memcpy(cv, ow, sizeof(cv));
+                    }
+                    memcpy(want + c * 8, cv, sizeof(cv));
+                }
+                memset(got, 0xAA, sizeof(got));
+                pion_simd_blake3_hash4_chunks(&ak, &db, off, ctrs[ci], fl, &ao);
+                assert(memcmp(got, want, sizeof(want)) == 0);
+            }
+        }
+    }
+    pion_simd_blake3_level = -1;
+    printf("simd_blake3_hash4_chunks parity: levels 0..%d OK\n", (int)top);
+}
+
+static void test_simd_teddy_parity(void) {
+    uint8_t m32[32], m64[64];
+    memset(m32, 0, sizeof(m32));
+    memset(m64, 0, sizeof(m64));
+    /* Bucket 0 matches "ab", "cd"; bucket 1 matches "ef"; bucket 2 matches 0xFF 0x00. */
+    uint8_t pairs[4][2] = { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' }, { 0xFF, 0x00 } };
+    uint8_t bkts[4] = { 1, 1, 2, 4 };
+    for (int p = 0; p < 4; p++) {
+        uint8_t b0 = pairs[p][0], b1 = pairs[p][1], bk = bkts[p];
+        m32[b0 & 15] |= bk; m32[16 + (b0 >> 4)] |= bk;
+        m64[b0 & 15] |= bk; m64[16 + (b0 >> 4)] |= bk;
+        m64[32 + (b1 & 15)] |= bk; m64[48 + (b1 >> 4)] |= bk;
+    }
+    PionBytes bm32 = { 32, 32, m32 };
+    PionBytes bm64 = { 64, 64, m64 };
+    uint8_t hay[200];
+    PionBytes bh = { sizeof(hay), sizeof(hay), hay };
+    static const int lens[] = { 0, 1, 2, 14, 15, 16, 17, 18, 30, 31, 32, 33, 34, 48, 63, 64, 65, 128 };
+
+    pion_simd_teddy_level = -1;
+    (void)pion_simd_teddy_find1_bytes(&bh, 0, 1, &bm32);
+    int32_t top = pion_simd_teddy_level < 0 ? 1 : pion_simd_teddy_level;
+    for (int32_t lvl = 0; lvl <= top; lvl++) {
+        pion_simd_teddy_level = lvl;
+        for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+            int n = lens[li];
+            for (int off = 0; off <= 3; off++) {
+                memset(hay, 'z', sizeof(hay));
+                /* Miss case */
+                assert(pion_simd_teddy_find1_bytes(&bh, off, off + n, &bm32) == -1);
+                assert(pion_simd_teddy_find2_bytes(&bh, off, off + n, &bm64) == -1);
+                /* Hit at every position in range, including across 16B/32B boundaries. */
+                for (int pos = 0; pos < n; pos++) {
+                    memset(hay, 'z', sizeof(hay));
+                    hay[off + pos] = (pos & 1) ? 0xFF : 'a';
+                    int got1 = pion_simd_teddy_find1_bytes(&bh, off, off + n, &bm32);
+                    assert(got1 == off + pos);
+                    if (pos + 1 < n) {
+                        memset(hay, 'z', sizeof(hay));
+                        hay[off + pos] = pairs[pos & 3][0];
+                        hay[off + pos + 1] = pairs[pos & 3][1];
+                        int got2 = pion_simd_teddy_find2_bytes(&bh, off, off + n, &bm64);
+                        assert(got2 == off + pos);
+                    } else if (n >= 1) {
+                        /* First byte at very end must NOT match find2. */
+                        memset(hay, 'z', sizeof(hay));
+                        hay[off + pos] = 'a';
+                        if (off + n < (int)sizeof(hay)) hay[off + n] = 'b';
+                        assert(pion_simd_teddy_find2_bytes(&bh, off, off + n, &bm64) == -1);
+                    }
+                }
+            }
+        }
+    }
+    /* Exact end-of-allocation heap buffer test for ASan overread detection. */
+    pion_simd_teddy_level = top;
+    for (int n = 0; n <= 70; n++) {
+        uint8_t *hp = (uint8_t *)malloc((size_t)n + (n == 0));
+        assert(hp);
+        memset(hp, 'z', (size_t)n);
+        PionBytes h = { n, n, hp };
+        assert(pion_simd_teddy_find1_bytes(&h, 0, n, &bm32) == -1);
+        assert(pion_simd_teddy_find2_bytes(&h, 0, n, &bm64) == -1);
+        if (n >= 2) {
+            hp[n - 2] = 0xFF;
+            hp[n - 1] = 0x00;
+            assert(pion_simd_teddy_find2_bytes(&h, 0, n, &bm64) == n - 2);
+        }
+        free(hp);
+    }
+    pion_simd_teddy_level = -1;
+    printf("simd_teddy_find{1,2}_bytes parity: levels 0..%d OK\n", (int)top);
+}
+
+static void test_simd_csv_parity(void) {
+    uint8_t buf[300];
+    uint32_t seed = 0xC5012345u;
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        uint32_t r = rng_next(&seed) & 15u;
+        buf[i] = r == 0 ? ',' : (r == 1 ? '"' : (r == 2 ? '\n' : (r == 3 ? '\r' : (r == 4 ? 0xFF : (uint8_t)('a' + r)))));
+    }
+    PionBytes db = { sizeof(buf), sizeof(buf), buf };
+    uint64_t gd[8], gq[8], gl[8], gc[8];
+    uint64_t wd[8], wq[8], wl[8], wc[8];
+    PionArray ad = make_arr(gd, 8, 8), aq = make_arr(gq, 8, 8), al = make_arr(gl, 8, 8), ac = make_arr(gc, 8, 8);
+    PionArray empty_u64 = make_arr(NULL, 0, 8);
+
+    pion_simd_csv_level = -1;
+    assert(pion_simd_csv_masks_bytes(&db, 0, 63, ',', '"', &ad, &aq, &al, &ac) == 0);
+    assert(pion_simd_csv_masks_bytes(&db, 0, 128, ',', '"', &empty_u64, &aq, &al, &ac) == 0);
+    assert(pion_simd_csv_masks_bytes(&db, 0, 64, ',', '"', &ad, &aq, &al, &ac) == 1);
+    int32_t top = pion_simd_csv_level < 0 ? 1 : pion_simd_csv_level;
+    for (int32_t lvl = 0; lvl <= top; lvl++) {
+        pion_simd_csv_level = lvl;
+        for (int off = 0; off <= 17; off++) {
+            for (int n = 0; n <= 260; n += (n < 70 ? 1 : 31)) {
+                if (off + n > (int)sizeof(buf)) continue;
+                int want_blk = n / 64;
+                memset(wd, 0, sizeof(wd)); memset(wq, 0, sizeof(wq));
+                memset(wl, 0, sizeof(wl)); memset(wc, 0, sizeof(wc));
+                for (int b = 0; b < want_blk; b++) {
+                    for (int k = 0; k < 64; k++) {
+                        uint8_t ch = buf[off + b * 64 + k];
+                        uint64_t bit = 1ull << k;
+                        if (ch == (uint8_t)',' ) wd[b] |= bit;
+                        if (ch == (uint8_t)'"' ) wq[b] |= bit;
+                        if (ch == 10u) wl[b] |= bit;
+                        if (ch == 13u) wc[b] |= bit;
+                    }
+                }
+                memset(gd, 0xCC, sizeof(gd)); memset(gq, 0xCC, sizeof(gq));
+                memset(gl, 0xCC, sizeof(gl)); memset(gc, 0xCC, sizeof(gc));
+                /* Pass delim/quote with upper bits set to verify `& 255` masking. */
+                int got_blk = pion_simd_csv_masks_bytes(&db, off, off + n, ',' | 0x300, '"' | 0x500, &ad, &aq, &al, &ac);
+                assert(got_blk == want_blk);
+                if (want_blk > 0) {
+                    assert(memcmp(gd, wd, (size_t)want_blk * 8u) == 0);
+                    assert(memcmp(gq, wq, (size_t)want_blk * 8u) == 0);
+                    assert(memcmp(gl, wl, (size_t)want_blk * 8u) == 0);
+                    assert(memcmp(gc, wc, (size_t)want_blk * 8u) == 0);
+                }
+            }
+        }
+        /* Short output array caps blocks written. */
+        PionArray aq2 = make_arr(gq, 2, 8);
+        assert(pion_simd_csv_masks_bytes(&db, 0, 256, ',', '"', &ad, &aq2, &al, &ac) == 2);
+    }
+    pion_simd_csv_level = -1;
+    printf("simd_csv_masks_bytes parity: levels 0..%d OK\n", (int)top);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--oob") == 0) {
         run_oob_case(atoi(argv[2]));
@@ -1813,7 +2216,7 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 97; id++) {
+    for (int id = 1; id <= 116; id++) {
         check_oob_case(argv[0], id);
     }
 
@@ -1826,6 +2229,9 @@ int main(int argc, char **argv) {
     test_simd_count_chars_parity();
     test_simd_count_ones_parity();
     test_crc32c();
-    printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 + strip4 + f32v no-FMA kernels + byte/substring search + OOB/overlap parity)\n");
+    test_simd_blake3_parity();
+    test_simd_teddy_parity();
+    test_simd_csv_parity();
+    printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 + strip4 + f32v no-FMA kernels + byte/substring/block SIMD + OOB/overlap parity)\n");
     return 0;
 }

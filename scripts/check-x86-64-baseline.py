@@ -59,6 +59,19 @@ RUNTIME_ALLOWLIST_BY_MEMBER = {
     "pion_simd_crc32c.o": frozenset({
         "crc32c_hw",
     }),
+    "pion_simd_blake3.o": frozenset({
+        "pion_b3_hash4_ssse3",
+        "pion_b3_hash4_avx2",
+    }),
+    "pion_simd_teddy.o": frozenset({
+        "pion_teddy_find1_ssse3",
+        "pion_teddy_find1_avx2",
+        "pion_teddy_find2_ssse3",
+        "pion_teddy_find2_avx2",
+    }),
+    "pion_simd_csv.o": frozenset({
+        "pion_csv_masks_avx2",
+    }),
     "pion_cli.o": frozenset({
         "pion_cli_sha256_blocks_shani",
     }),

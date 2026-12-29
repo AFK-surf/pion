@@ -1,0 +1,602 @@
+///| Block-level portable SIMD primitives:
+///| - `simd_blake3_hash4_chunks(key, data, off, ctr, flags, out_cvs) -> Unit`
+///| - `simd_teddy_find1_bytes(hay, start, end, masks32) -> Int`
+///| - `simd_teddy_find2_bytes(hay, start, end, masks64) -> Int`
+///| - `simd_csv_masks_bytes(data, start, end, delim, quote, out_delim, out_quote, out_lf, out_cr) -> Int`
+///|
+///| On-demand emission with zero `libpionrt.a` bloat (`+0 B`):
+///| - Native targets: link the `pion_simd_blake3.o`, `pion_simd_teddy.o` and
+///|   `pion_simd_csv.o` members of `libpionrt_simd.a` when available, or emit
+///|   the file-local scalar QBE SSA fallbacks below via `g.extra_fns`.
+///| - Wasm32: fixed-width `+simd128` internal functions emitted by
+///|   `compiler/src/core/wasm_simd_blocks.pion` only when called.
+
+///|
+fn qbe_is_sblocks_sym(sym : String) -> Bool {
+  sym == "pion_simd_blake3_hash4_chunks" ||
+  sym == "pion_simd_teddy_find1_bytes" ||
+  sym == "pion_simd_teddy_find2_bytes" ||
+  sym == "pion_simd_csv_masks_bytes"
+}
+
+///|
+fn qbe_ensure_sblocks_native_helper(g : QbeGen, sym : String) -> Unit {
+  if !qbe_is_sblocks_sym(sym) || g.rgba8_emitted.contains(sym) {
+    return
+  }
+  g.rgba8_emitted.set(sym, true)
+  if sym == "pion_simd_blake3_hash4_chunks" {
+    if !g.rgba8_emitted.contains("__pion_b3_g") {
+      g.rgba8_emitted.set("__pion_b3_g", true)
+      g.extra_fns.push(qbe_simd_b3_g_ssa())
+    }
+    g.extra_fns.push(qbe_simd_blake3_hash4_ssa())
+  } else if sym == "pion_simd_teddy_find1_bytes" {
+    g.extra_fns.push(qbe_simd_teddy_find1_ssa())
+  } else if sym == "pion_simd_teddy_find2_bytes" {
+    g.extra_fns.push(qbe_simd_teddy_find2_ssa())
+  } else {
+    g.extra_fns.push(qbe_simd_csv_masks_ssa())
+  }
+}
+
+///|
+fn qbe_simd_b3_g_ssa() -> String {
+  #|function $__pion_b3_g(l %s, w %ai, w %bi, w %ci, w %di, w %mx, w %my) {
+  #|@entry
+  #|    %ai64 =l extuw %ai
+  #|    %bi64 =l extuw %bi
+  #|    %ci64 =l extuw %ci
+  #|    %di64 =l extuw %di
+  #|    %ao =l shl %ai64, 2
+  #|    %bo =l shl %bi64, 2
+  #|    %co =l shl %ci64, 2
+  #|    %do =l shl %di64, 2
+  #|    %ap =l add %s, %ao
+  #|    %bp =l add %s, %bo
+  #|    %cp =l add %s, %co
+  #|    %dp =l add %s, %do
+  #|    %a0 =w loadw %ap
+  #|    %b0 =w loadw %bp
+  #|    %c0 =w loadw %cp
+  #|    %d0 =w loadw %dp
+  #|    %a1t =w add %a0, %b0
+  #|    %a1 =w add %a1t, %mx
+  #|    %dx1 =w xor %d0, %a1
+  #|    %d1r =w shr %dx1, 16
+  #|    %d1l =w shl %dx1, 16
+  #|    %d1 =w or %d1r, %d1l
+  #|    %c1 =w add %c0, %d1
+  #|    %bx1 =w xor %b0, %c1
+  #|    %b1r =w shr %bx1, 12
+  #|    %b1l =w shl %bx1, 20
+  #|    %b1 =w or %b1r, %b1l
+  #|    %a2t =w add %a1, %b1
+  #|    %a2 =w add %a2t, %my
+  #|    %dx2 =w xor %d1, %a2
+  #|    %d2r =w shr %dx2, 8
+  #|    %d2l =w shl %dx2, 24
+  #|    %d2 =w or %d2r, %d2l
+  #|    %c2 =w add %c1, %d2
+  #|    %bx2 =w xor %b1, %c2
+  #|    %b2r =w shr %bx2, 7
+  #|    %b2l =w shl %bx2, 25
+  #|    %b2 =w or %b2r, %b2l
+  #|    storew %a2, %ap
+  #|    storew %b2, %bp
+  #|    storew %c2, %cp
+  #|    storew %d2, %dp
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_blake3_hash4_ssa() -> String {
+  let sb = StringBuilder()
+  sb.write_string("function $pion_simd_blake3_hash4_chunks(l %key, l %data, w %off, l %ctr, w %flags, l %out_cvs) {\n")
+  sb.write_string("@entry\n")
+  sb.write_string("    %knull =w ceql %key, 0\n    jnz %knull, @oob_knull, @chk_klen\n")
+  sb.write_string("@oob_knull\n    call $pion_panic_oob(l 8, l 0)\n    hlt\n")
+  sb.write_string("@chk_klen\n    %klen =l loadl %key\n    %kbad =w csltl %klen, 8\n    jnz %kbad, @oob_klen, @chk_onull\n")
+  sb.write_string("@oob_klen\n    call $pion_panic_oob(l 8, l %klen)\n    hlt\n")
+  sb.write_string("@chk_onull\n    %onull =w ceql %out_cvs, 0\n    jnz %onull, @oob_onull, @chk_olen\n")
+  sb.write_string("@oob_onull\n    call $pion_panic_oob(l 32, l 0)\n    hlt\n")
+  sb.write_string("@chk_olen\n    %olen =l loadl %out_cvs\n    %obad =w csltl %olen, 32\n    jnz %obad, @oob_olen, @chk_dnull\n")
+  sb.write_string("@oob_olen\n    call $pion_panic_oob(l 32, l %olen)\n    hlt\n")
+  sb.write_string("@chk_dnull\n    %off64 =l extsw %off\n    %dnull =w ceql %data, 0\n    jnz %dnull, @oob_dnull, @chk_dlen\n")
+  sb.write_string("@oob_dnull\n    call $pion_panic_oob(l %off64, l 0)\n    hlt\n")
+  sb.write_string("@chk_dlen\n    %dlen =l loadl %data\n    %neg =w csltw %off, 0\n    jnz %neg, @oob_dlen, @chk_dlen2\n")
+  sb.write_string("@chk_dlen2\n    %short =w csltl %dlen, 4096\n    jnz %short, @oob_dlen, @chk_dlen3\n")
+  sb.write_string("@chk_dlen3\n    %dmax =l sub %dlen, 4096\n    %past =w csgtl %off64, %dmax\n    jnz %past, @oob_dlen, @setup\n")
+  sb.write_string("@oob_dlen\n    call $pion_panic_oob(l %off64, l %dlen)\n    hlt\n")
+  sb.write_string("@setup\n")
+  sb.write_string("    %kdp =l add %key, 24\n    %kp =l loadl %kdp\n")
+  sb.write_string("    %odp =l add %out_cvs, 24\n    %op =l loadl %odp\n")
+  sb.write_string("    %ddp =l add %data, 16\n    %db =l loadl %ddp\n")
+  sb.write_string("    %dp =l add %db, %off64\n")
+  sb.write_string("    %cv =l alloc8 32\n")
+  sb.write_string("    %s =l alloc8 64\n")
+  sb.write_string("    %m =l alloc8 64\n")
+  sb.write_string("    %kc =l alloc8 32\n")
+  let mut i = 0
+  while i < 8 {
+    let bo = (i * 4).to_string()
+    sb.write_string("    %kp" + i.to_string() + " =l add %kp, " + bo + "\n")
+    sb.write_string("    %kw" + i.to_string() + " =w loadw %kp" + i.to_string() + "\n")
+    sb.write_string("    %kcp" + i.to_string() + " =l add %kc, " + bo + "\n")
+    sb.write_string("    storew %kw" + i.to_string() + ", %kcp" + i.to_string() + "\n")
+    i = i + 1
+  }
+  sb.write_string("    jmp @chunk_loop\n")
+  sb.write_string("@chunk_loop\n")
+  sb.write_string("    %c =w phi @setup 0, @chunk_next %c1\n")
+  sb.write_string("    %cmore =w csltw %c, 4\n    jnz %cmore, @chunk_init, @done\n")
+  sb.write_string("@chunk_init\n")
+  i = 0
+  while i < 8 {
+    let bo = (i * 4).to_string()
+    sb.write_string("    %ckp" + i.to_string() + " =l add %kc, " + bo + "\n")
+    sb.write_string("    %ckv" + i.to_string() + " =w loadw %ckp" + i.to_string() + "\n")
+    sb.write_string("    %cvp" + i.to_string() + " =l add %cv, " + bo + "\n")
+    sb.write_string("    storew %ckv" + i.to_string() + ", %cvp" + i.to_string() + "\n")
+    i = i + 1
+  }
+  sb.write_string("    %c64 =l extuw %c\n")
+  sb.write_string("    %t =l add %ctr, %c64\n")
+  sb.write_string("    %tlo =w copy %t\n")
+  sb.write_string("    %thil =l shr %t, 32\n    %thi =w copy %thil\n")
+  sb.write_string("    %coff =l shl %c64, 10\n    %cp =l add %dp, %coff\n")
+  sb.write_string("    jmp @blk_loop\n")
+  sb.write_string("@blk_loop\n")
+  sb.write_string("    %blk =w phi @chunk_init 0, @blk_next %blk1\n")
+  sb.write_string("    %bmore =w csltw %blk, 16\n    jnz %bmore, @blk_body, @chunk_store\n")
+  sb.write_string("@blk_body\n")
+  sb.write_string("    %blk64 =l extuw %blk\n    %boff =l shl %blk64, 6\n    %bp =l add %cp, %boff\n")
+  i = 0
+  while i < 16 {
+    let bo = (i * 4).to_string()
+    sb.write_string("    %mb" + i.to_string() + " =l add %bp, " + bo + "\n")
+    sb.write_string("    %mw" + i.to_string() + " =w loadw %mb" + i.to_string() + "\n")
+    sb.write_string("    %mp" + i.to_string() + " =l add %m, " + bo + "\n")
+    sb.write_string("    storew %mw" + i.to_string() + ", %mp" + i.to_string() + "\n")
+    i = i + 1
+  }
+  i = 0
+  while i < 8 {
+    let bo = (i * 4).to_string()
+    sb.write_string("    %scvp" + i.to_string() + " =l add %cv, " + bo + "\n")
+    sb.write_string("    %scvv" + i.to_string() + " =w loadw %scvp" + i.to_string() + "\n")
+    sb.write_string("    %ssp" + i.to_string() + " =l add %s, " + bo + "\n")
+    sb.write_string("    storew %scvv" + i.to_string() + ", %ssp" + i.to_string() + "\n")
+    i = i + 1
+  }
+  sb.write_string("    %sp8 =l add %s, 32\n    storew 1779033703, %sp8\n")
+  sb.write_string("    %sp9 =l add %s, 36\n    storew -1150833019, %sp9\n")
+  sb.write_string("    %sp10 =l add %s, 40\n    storew 1013904242, %sp10\n")
+  sb.write_string("    %sp11 =l add %s, 44\n    storew -1521486534, %sp11\n")
+  sb.write_string("    %sp12 =l add %s, 48\n    storew %tlo, %sp12\n")
+  sb.write_string("    %sp13 =l add %s, 52\n    storew %thi, %sp13\n")
+  sb.write_string("    %sp14 =l add %s, 56\n    storew 64, %sp14\n")
+  sb.write_string("    %is_s =w ceqw %blk, 0\n    %is_e =w ceqw %blk, 15\n")
+  sb.write_string("    %ef =w shl %is_e, 1\n    %bf0 =w or %flags, %is_s\n    %bf =w or %bf0, %ef\n")
+  sb.write_string("    %sp15 =l add %s, 60\n    storew %bf, %sp15\n")
+  let sched : Array[Array[Int]] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+  ]
+  let g_idx : Array[Array[Int]] = [
+    [0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15],
+    [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14],
+  ]
+  let mut r = 0
+  while r < 7 {
+    let ms = sched[r]
+    let mut g = 0
+    while g < 8 {
+      let ix = g_idx[g]
+      let pfx = "%r" + r.to_string() + "g" + g.to_string()
+      let xoff = (ms[g * 2] * 4).to_string()
+      let yoff = (ms[g * 2 + 1] * 4).to_string()
+      sb.write_string("    " + pfx + "xp =l add %m, " + xoff + "\n")
+      sb.write_string("    " + pfx + "x =w loadw " + pfx + "xp\n")
+      sb.write_string("    " + pfx + "yp =l add %m, " + yoff + "\n")
+      sb.write_string("    " + pfx + "y =w loadw " + pfx + "yp\n")
+      sb.write_string(
+        "    call $__pion_b3_g(l %s, w " + ix[0].to_string() + ", w " + ix[1].to_string() +
+        ", w " + ix[2].to_string() + ", w " + ix[3].to_string() +
+        ", w " + pfx + "x, w " + pfx + "y)\n",
+      )
+      g = g + 1
+    }
+    r = r + 1
+  }
+  i = 0
+  while i < 8 {
+    let bo = (i * 4).to_string()
+    let ho = ((i + 8) * 4).to_string()
+    sb.write_string("    %flp" + i.to_string() + " =l add %s, " + bo + "\n")
+    sb.write_string("    %flv" + i.to_string() + " =w loadw %flp" + i.to_string() + "\n")
+    sb.write_string("    %fhp" + i.to_string() + " =l add %s, " + ho + "\n")
+    sb.write_string("    %fhv" + i.to_string() + " =w loadw %fhp" + i.to_string() + "\n")
+    sb.write_string("    %fxv" + i.to_string() + " =w xor %flv" + i.to_string() + ", %fhv" + i.to_string() + "\n")
+    sb.write_string("    %fcp" + i.to_string() + " =l add %cv, " + bo + "\n")
+    sb.write_string("    storew %fxv" + i.to_string() + ", %fcp" + i.to_string() + "\n")
+    i = i + 1
+  }
+  sb.write_string("@blk_next\n    %blk1 =w add %blk, 1\n    jmp @blk_loop\n")
+  sb.write_string("@chunk_store\n")
+  sb.write_string("    %ocoff =l shl %c64, 5\n    %ocp =l add %op, %ocoff\n")
+  i = 0
+  while i < 8 {
+    let bo = (i * 4).to_string()
+    sb.write_string("    %ocvp" + i.to_string() + " =l add %cv, " + bo + "\n")
+    sb.write_string("    %ocvv" + i.to_string() + " =w loadw %ocvp" + i.to_string() + "\n")
+    sb.write_string("    %odst" + i.to_string() + " =l add %ocp, " + bo + "\n")
+    sb.write_string("    storew %ocvv" + i.to_string() + ", %odst" + i.to_string() + "\n")
+    i = i + 1
+  }
+  sb.write_string("@chunk_next\n    %c1 =w add %c, 1\n    jmp @chunk_loop\n")
+  sb.write_string("@done\n    ret\n}\n\n")
+  sb.to_string()
+}
+
+///|
+fn qbe_simd_teddy_find1_ssa() -> String {
+  #|function w $pion_simd_teddy_find1_bytes(l %hay, w %start, w %end, l %masks32) {
+  #|@entry
+  #|    %hnull =w ceql %hay, 0
+  #|    jnz %hnull, @oob_hnull, @chk_h
+  #|@oob_hnull
+  #|    %s0 =l extsw %start
+  #|    call $pion_panic_oob(l %s0, l 0)
+  #|    hlt
+  #|@chk_h
+  #|    %hlen =l loadl %hay
+  #|    %s64 =l extsw %start
+  #|    %e64 =l extsw %end
+  #|    %sneg =w csltw %start, 0
+  #|    jnz %sneg, @oob_s, @chk_s2
+  #|@chk_s2
+  #|    %sgt =w csgtl %s64, %hlen
+  #|    jnz %sgt, @oob_s, @chk_e
+  #|@oob_s
+  #|    call $pion_panic_oob(l %s64, l %hlen)
+  #|    hlt
+  #|@chk_e
+  #|    %elt =w csltw %end, %start
+  #|    jnz %elt, @oob_e, @chk_e2
+  #|@chk_e2
+  #|    %egt =w csgtl %e64, %hlen
+  #|    jnz %egt, @oob_e, @chk_mnull
+  #|@oob_e
+  #|    call $pion_panic_oob(l %e64, l %hlen)
+  #|    hlt
+  #|@chk_mnull
+  #|    %mnull =w ceql %masks32, 0
+  #|    jnz %mnull, @oob_mnull, @chk_mlen
+  #|@oob_mnull
+  #|    call $pion_panic_oob(l 32, l 0)
+  #|    hlt
+  #|@chk_mlen
+  #|    %mlen =l loadl %masks32
+  #|    %mbad =w csltl %mlen, 32
+  #|    jnz %mbad, @oob_mlen, @setup
+  #|@oob_mlen
+  #|    call $pion_panic_oob(l 32, l %mlen)
+  #|    hlt
+  #|@setup
+  #|    %hdp =l add %hay, 16
+  #|    %hp =l loadl %hdp
+  #|    %mdp =l add %masks32, 16
+  #|    %lo =l loadl %mdp
+  #|    %hi =l add %lo, 16
+  #|    jmp @loop
+  #|@loop
+  #|    %i =w phi @setup %start, @next %i1
+  #|    %more =w csltw %i, %end
+  #|    jnz %more, @step, @miss
+  #|@step
+  #|    %i64 =l extsw %i
+  #|    %bp =l add %hp, %i64
+  #|    %b =w loadub %bp
+  #|    %bl =w and %b, 15
+  #|    %bh =w shr %b, 4
+  #|    %bl64 =l extuw %bl
+  #|    %bh64 =l extuw %bh
+  #|    %lp =l add %lo, %bl64
+  #|    %qp =l add %hi, %bh64
+  #|    %lv =w loadub %lp
+  #|    %hv =w loadub %qp
+  #|    %mv =w and %lv, %hv
+  #|    jnz %mv, @hit, @next
+  #|@hit
+  #|    ret %i
+  #|@next
+  #|    %i1 =w add %i, 1
+  #|    jmp @loop
+  #|@miss
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_teddy_find2_ssa() -> String {
+  #|function w $pion_simd_teddy_find2_bytes(l %hay, w %start, w %end, l %masks64) {
+  #|@entry
+  #|    %hnull =w ceql %hay, 0
+  #|    jnz %hnull, @oob_hnull, @chk_h
+  #|@oob_hnull
+  #|    %s0 =l extsw %start
+  #|    call $pion_panic_oob(l %s0, l 0)
+  #|    hlt
+  #|@chk_h
+  #|    %hlen =l loadl %hay
+  #|    %s64 =l extsw %start
+  #|    %e64 =l extsw %end
+  #|    %sneg =w csltw %start, 0
+  #|    jnz %sneg, @oob_s, @chk_s2
+  #|@chk_s2
+  #|    %sgt =w csgtl %s64, %hlen
+  #|    jnz %sgt, @oob_s, @chk_e
+  #|@oob_s
+  #|    call $pion_panic_oob(l %s64, l %hlen)
+  #|    hlt
+  #|@chk_e
+  #|    %elt =w csltw %end, %start
+  #|    jnz %elt, @oob_e, @chk_e2
+  #|@chk_e2
+  #|    %egt =w csgtl %e64, %hlen
+  #|    jnz %egt, @oob_e, @chk_mnull
+  #|@oob_e
+  #|    call $pion_panic_oob(l %e64, l %hlen)
+  #|    hlt
+  #|@chk_mnull
+  #|    %mnull =w ceql %masks64, 0
+  #|    jnz %mnull, @oob_mnull, @chk_mlen
+  #|@oob_mnull
+  #|    call $pion_panic_oob(l 64, l 0)
+  #|    hlt
+  #|@chk_mlen
+  #|    %mlen =l loadl %masks64
+  #|    %mbad =w csltl %mlen, 64
+  #|    jnz %mbad, @oob_mlen, @setup
+  #|@oob_mlen
+  #|    call $pion_panic_oob(l 64, l %mlen)
+  #|    hlt
+  #|@setup
+  #|    %n =w sub %end, %start
+  #|    %short =w csltw %n, 2
+  #|    jnz %short, @miss, @go
+  #|@go
+  #|    %lim =w sub %end, 1
+  #|    %hdp =l add %hay, 16
+  #|    %hp =l loadl %hdp
+  #|    %mdp =l add %masks64, 16
+  #|    %lo0 =l loadl %mdp
+  #|    %hi0 =l add %lo0, 16
+  #|    %lo1 =l add %lo0, 32
+  #|    %hi1 =l add %lo0, 48
+  #|    jmp @loop
+  #|@loop
+  #|    %i =w phi @go %start, @next %i1
+  #|    %more =w csltw %i, %lim
+  #|    jnz %more, @step, @miss
+  #|@step
+  #|    %i64 =l extsw %i
+  #|    %bp0 =l add %hp, %i64
+  #|    %bp1 =l add %bp0, 1
+  #|    %b0 =w loadub %bp0
+  #|    %b1 =w loadub %bp1
+  #|    %b0l =l extuw %b0
+  #|    %b0ln =l and %b0l, 15
+  #|    %b0hn =l shr %b0l, 4
+  #|    %b1l =l extuw %b1
+  #|    %b1ln =l and %b1l, 15
+  #|    %b1hn =l shr %b1l, 4
+  #|    %p0 =l add %lo0, %b0ln
+  #|    %p1 =l add %hi0, %b0hn
+  #|    %p2 =l add %lo1, %b1ln
+  #|    %p3 =l add %hi1, %b1hn
+  #|    %v0 =w loadub %p0
+  #|    %v1 =w loadub %p1
+  #|    %v2 =w loadub %p2
+  #|    %v3 =w loadub %p3
+  #|    %m01 =w and %v0, %v1
+  #|    %m23 =w and %v2, %v3
+  #|    %mv =w and %m01, %m23
+  #|    jnz %mv, @hit, @next
+  #|@hit
+  #|    ret %i
+  #|@next
+  #|    %i1 =w add %i, 1
+  #|    jmp @loop
+  #|@miss
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_csv_masks_ssa() -> String {
+  #|function w $pion_simd_csv_masks_bytes(l %data, w %start, w %end, w %delim, w %quote, l %od, l %oq, l %ol, l %oc) {
+  #|@entry
+  #|    %dnull =w ceql %data, 0
+  #|    jnz %dnull, @oob_dnull, @chk_d
+  #|@oob_dnull
+  #|    %s0 =l extsw %start
+  #|    call $pion_panic_oob(l %s0, l 0)
+  #|    hlt
+  #|@chk_d
+  #|    %dlen =l loadl %data
+  #|    %s64 =l extsw %start
+  #|    %e64 =l extsw %end
+  #|    %sneg =w csltw %start, 0
+  #|    jnz %sneg, @oob_s, @chk_s2
+  #|@chk_s2
+  #|    %sgt =w csgtl %s64, %dlen
+  #|    jnz %sgt, @oob_s, @chk_e
+  #|@oob_s
+  #|    call $pion_panic_oob(l %s64, l %dlen)
+  #|    hlt
+  #|@chk_e
+  #|    %elt =w csltw %end, %start
+  #|    jnz %elt, @oob_e, @chk_e2
+  #|@chk_e2
+  #|    %egt =w csgtl %e64, %dlen
+  #|    jnz %egt, @oob_e, @chk_onull
+  #|@oob_e
+  #|    call $pion_panic_oob(l %e64, l %dlen)
+  #|    hlt
+  #|@chk_onull
+  #|    %n1 =w ceql %od, 0
+  #|    %n2 =w ceql %oq, 0
+  #|    %n3 =w ceql %ol, 0
+  #|    %n4 =w ceql %oc, 0
+  #|    %na =w or %n1, %n2
+  #|    %nb =w or %n3, %n4
+  #|    %nany =w or %na, %nb
+  #|    jnz %nany, @oob_onull, @calc_blocks
+  #|@oob_onull
+  #|    call $pion_panic_oob(l 0, l 0)
+  #|    hlt
+  #|@calc_blocks
+  #|    %span =l sub %e64, %s64
+  #|    %bl0 =l shr %span, 6
+  #|    %ld =l loadl %od
+  #|    %lq =l loadl %oq
+  #|    %ll =l loadl %ol
+  #|    %lc =l loadl %oc
+  #|    %c1 =w csltl %ld, %bl0
+  #|    jnz %c1, @m1t, @m1f
+  #|@m1t
+  #|    jmp @m2
+  #|@m1f
+  #|    jmp @m2
+  #|@m2
+  #|    %bl1 =l phi @m1t %ld, @m1f %bl0
+  #|    %c2 =w csltl %lq, %bl1
+  #|    jnz %c2, @m2t, @m2f
+  #|@m2t
+  #|    jmp @m3
+  #|@m2f
+  #|    jmp @m3
+  #|@m3
+  #|    %bl2 =l phi @m2t %lq, @m2f %bl1
+  #|    %c3 =w csltl %ll, %bl2
+  #|    jnz %c3, @m3t, @m3f
+  #|@m3t
+  #|    jmp @m4
+  #|@m3f
+  #|    jmp @m4
+  #|@m4
+  #|    %bl3 =l phi @m3t %ll, @m3f %bl2
+  #|    %c4 =w csltl %lc, %bl3
+  #|    jnz %c4, @m4t, @m4f
+  #|@m4t
+  #|    jmp @m5
+  #|@m4f
+  #|    jmp @m5
+  #|@m5
+  #|    %blks =l phi @m4t %lc, @m4f %bl3
+  #|    %zero =w cslel %blks, 0
+  #|    jnz %zero, @ret0, @setup
+  #|@ret0
+  #|    ret 0
+  #|@setup
+  #|    %dbp =l add %data, 16
+  #|    %db =l loadl %dbp
+  #|    %base =l add %db, %s64
+  #|    %adp =l add %od, 24
+  #|    %pd =l loadl %adp
+  #|    %aqp =l add %oq, 24
+  #|    %pq =l loadl %aqp
+  #|    %alp =l add %ol, 24
+  #|    %pl =l loadl %alp
+  #|    %acp =l add %oc, 24
+  #|    %pc =l loadl %acp
+  #|    %dn1 =w ceql %pd, 0
+  #|    %dn2 =w ceql %pq, 0
+  #|    %dn3 =w ceql %pl, 0
+  #|    %dn4 =w ceql %pc, 0
+  #|    %dna =w or %dn1, %dn2
+  #|    %dnb =w or %dn3, %dn4
+  #|    %dnany =w or %dna, %dnb
+  #|    jnz %dnany, @oob_onull, @loop_init
+  #|@loop_init
+  #|    %db8 =w and %delim, 255
+  #|    %qb8 =w and %quote, 255
+  #|    jmp @bloop
+  #|@bloop
+  #|    %b =l phi @loop_init 0, @bnext %b1
+  #|    %bmore =w csltl %b, %blks
+  #|    jnz %bmore, @bbody, @done
+  #|@bbody
+  #|    %boff =l shl %b, 6
+  #|    %bp =l add %base, %boff
+  #|    jmp @kloop
+  #|@kloop
+  #|    %k =w phi @bbody 0, @knext %k1
+  #|    %md =l phi @bbody 0, @knext %mdn
+  #|    %mq =l phi @bbody 0, @knext %mqn
+  #|    %ml =l phi @bbody 0, @knext %mln
+  #|    %mc =l phi @bbody 0, @knext %mcn
+  #|    %kmore =w csltw %k, 64
+  #|    jnz %kmore, @kbody, @bstore
+  #|@kbody
+  #|    %k64 =l extuw %k
+  #|    %kp =l add %bp, %k64
+  #|    %ch =w loadub %kp
+  #|    %bit =l shl 1, %k64
+  #|    %ed =w ceqw %ch, %db8
+  #|    %ed64 =l extuw %ed
+  #|    %nd =l sub 0, %ed64
+  #|    %bd =l and %bit, %nd
+  #|    %mdn =l or %md, %bd
+  #|    %eq =w ceqw %ch, %qb8
+  #|    %eq64 =l extuw %eq
+  #|    %nq =l sub 0, %eq64
+  #|    %bq =l and %bit, %nq
+  #|    %mqn =l or %mq, %bq
+  #|    %el =w ceqw %ch, 10
+  #|    %el64 =l extuw %el
+  #|    %nl =l sub 0, %el64
+  #|    %bl =l and %bit, %nl
+  #|    %mln =l or %ml, %bl
+  #|    %ec =w ceqw %ch, 13
+  #|    %ec64 =l extuw %ec
+  #|    %nc =l sub 0, %ec64
+  #|    %bc =l and %bit, %nc
+  #|    %mcn =l or %mc, %bc
+  #|@knext
+  #|    %k1 =w add %k, 1
+  #|    jmp @kloop
+  #|@bstore
+  #|    %ooff =l shl %b, 3
+  #|    %opd =l add %pd, %ooff
+  #|    %opq =l add %pq, %ooff
+  #|    %opl =l add %pl, %ooff
+  #|    %opc =l add %pc, %ooff
+  #|    storel %md, %opd
+  #|    storel %mq, %opq
+  #|    storel %ml, %opl
+  #|    storel %mc, %opc
+  #|@bnext
+  #|    %b1 =l add %b, 1
+  #|    jmp @bloop
+  #|@done
+  #|    %retw =w copy %blks
+  #|    ret %retw
+  #|}
+  #|
+  #|
+}
