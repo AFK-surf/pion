@@ -1391,6 +1391,9 @@ bench "bench name" {
         It makes no difference whether they are separate arguments or parts of one: `link((v, o))`, `link([v, o])` and `link(Pair::{ a: v, b: o })` are rejected like `link(v, o)`.
         An argument reaches what a closure in it returns, not what the closure only captures.
         Only a closure literal written inside the callback shows what it can reach.
+        A function taken out of a container, a field or a `let mut` variable that was made in the callback counts as the closures stored there, for as long as code that is not shown here cannot get at that place.
+        It can once a called function was given the place, or a closure that stores in it or returns it, or once anything from outside the callback holds one of these: then another function may have been put there, and what is taken out counts as any other function value.
+        So `(c[0])(v.a)` is legal after `let c = [fn(b) { b.n = 1 }]`, and rejected when `KEPT.push(c)` or `keep(fn(f) { c.push(f) })` comes in between.
         Any other function value (a named function used as a value, a parameter, a field, an element of a container), a `dyn Trait` value, a value of a type parameter, and a value of a type that holds one of these, counts as able to reach any object outside the lock and to keep any object it is given.
         One that a call in the callback may have made is the exception: see *Closures*.
         So a call that is given such a value together with a part of the guarded value is rejected: `run(make_sink(o), v)`, `run(Hook::{ f: make_sink(o) }, v)`.
