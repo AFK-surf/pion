@@ -18,6 +18,8 @@ struct DrvTestJob {
   /// Per test index: its source file, relative to the package directory (as
   /// loaded when there is no manifest).
   files : Array[String]
+  /// Negative cross-package lookup dependencies from checking production + test sources.
+  absents : Array[(String, String)]
   run_idx : Array[Int]
   /// Indices served from `testres/` (cached pure-test passes): never linked or
   /// run, reported as passes in test order among `run_idx`.
@@ -44,6 +46,8 @@ struct DrvTestMeta {
   /// Per test index: its source file, relative to the package directory (as
   /// loaded when there is no manifest).
   files : Array[String]
+  /// Negative cross-package lookup dependencies `(dep_pkg, mem)`.
+  absents : Array[(String, String)]
 }
 
 ///|
@@ -77,6 +81,7 @@ fn drv_test_job(
   names : Array[String],
   files : Array[String],
   run_idx : Array[Int],
+  absents~ : Array[(String, String)] = [],
 ) -> Result[DrvTestJob, String] {
   let (job_objs, job_keys) = drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [embed], Some(pin), deps.dep_objs, deps.dep_obj_keys)?
   Ok(DrvTestJob::{
@@ -89,6 +94,7 @@ fn drv_test_job(
     test_src_key: test_src_key,
     names: names,
     files: files,
+    absents: absents,
     run_idx: run_idx,
     cached_idx: [],
     testres_keys: [],
@@ -182,7 +188,13 @@ let DRV_TESTMETA_HEAD : String = "testmeta-v2 "
 /// the key and all lines above (`drv_testmeta_digest`). `files` holds paths
 /// relative to the package directory (the key hashes the same ones), so a
 /// workspace checked out elsewhere reads the entry unchanged.
-fn drv_testmeta_format(test_src_key : String, okey : String, tnames : Array[String], files : Array[String]) -> String {
+fn drv_testmeta_format(
+  test_src_key : String,
+  okey : String,
+  tnames : Array[String],
+  files : Array[String],
+  absents~ : Array[(String, String)] = [],
+) -> String {
   let sb = StringBuilder()
   sb.write_string(DRV_TESTMETA_HEAD)
   sb.write_string(okey)
@@ -202,6 +214,16 @@ fn drv_testmeta_format(test_src_key : String, okey : String, tnames : Array[Stri
       sb.write_char('\n')
       i = i + 1
     }
+  }
+  let mut ai = 0
+  while ai < absents.length() {
+    let (pkg, mem) = absents[ai]
+    sb.write_string("ABSENT\t")
+    sb.write_string(drv_testmeta_escape(pkg))
+    sb.write_char('\t')
+    sb.write_string(drv_testmeta_escape(mem))
+    sb.write_char('\n')
+    ai = ai + 1
   }
   let body = sb.to_string()
   body + drv_testmeta_digest(test_src_key, body) + "\n"
@@ -234,8 +256,29 @@ fn drv_testmeta_parse(test_src_key : String, txt : String) -> Option[DrvTestMeta
     return None
   }
   let okey = slice_str(lines[0], DRV_TESTMETA_HEAD.length(), lines[0].length())
+  let absents : Array[(String, String)] = []
+  let parse_absent_tail = fn(start : Int) -> Bool {
+    let mut j = start
+    while j < nlines {
+      let parts = drv_split_char(lines[j], 9)
+      if parts.length() != 3 || parts[0] != "ABSENT" {
+        return false
+      }
+      let pkg = match drv_testmeta_unescape(parts[1]) {
+        Some(v) if v.length() > 0 => v
+        _ => return false
+      }
+      let mem = match drv_testmeta_unescape(parts[2]) {
+        Some(v) if v.length() > 0 => v
+        _ => return false
+      }
+      absents.push((pkg, mem))
+      j = j + 1
+    }
+    true
+  }
   if okey == "NONE" {
-    return if nlines == 1 { Some(DrvTestMeta::{ okey: okey, names: [], files: [] }) } else { None }
+    return if parse_absent_tail(1) { Some(DrvTestMeta::{ okey: okey, names: [], files: [], absents: absents }) } else { None }
   }
   if nlines < 3 || !cas_is_safe_key("testbin:" + okey + ".o") {
     return None
@@ -244,6 +287,12 @@ fn drv_testmeta_parse(test_src_key : String, txt : String) -> Option[DrvTestMeta
   let files : Array[String] = []
   let mut i = 1
   while i < nlines {
+    if drv_starts_with(lines[i], "ABSENT\t") {
+      if names.length() == 0 || !parse_absent_tail(i) {
+        return None
+      }
+      break
+    }
     let sp = drv_find_substr(lines[i], " ", 0)
     if sp <= 0 {
       return None
@@ -268,7 +317,7 @@ fn drv_testmeta_parse(test_src_key : String, txt : String) -> Option[DrvTestMeta
       i = i + 1
     }
   }
-  Some(DrvTestMeta::{ okey: okey, names: names, files: files })
+  Some(DrvTestMeta::{ okey: okey, names: names, files: files, absents: absents })
 }
 
 ///|
@@ -282,6 +331,7 @@ fn drv_write_testmeta_entry(
   pin : DrvCasPinSession,
   out_keys : Array[String],
   out_sizes : Array[Int64],
+  absents~ : Array[(String, String)] = [],
 ) -> Unit {
   if test_src_key.length() == 0 {
     return
@@ -290,7 +340,7 @@ fn drv_write_testmeta_entry(
   let _ = fs_mkdir_p(world, tm_dir)
   let meta_file = test_src_key + ".tsv"
   let meta_path = tm_dir + "/" + meta_file
-  let body = drv_testmeta_format(test_src_key, okey, tnames, files)
+  let body = drv_testmeta_format(test_src_key, okey, tnames, files, absents=absents)
   if drv_write_cas_text_atomic(world, meta_path, body) {
     let tkey = "testmeta:" + meta_file
     drv_cas_pin_add(pin, tkey)
@@ -3833,7 +3883,7 @@ fn drv_exec_test_jobs(
       if job.test_src_key.length() > 0 {
         let no_keys : Array[String] = []
         let no_sizes : Array[Int64] = []
-        drv_write_testmeta_entry(world, cache_dir, job.test_src_key, okey, job.names, job.files, pin, no_keys, no_sizes)
+        drv_write_testmeta_entry(world, cache_dir, job.test_src_key, okey, job.names, job.files, pin, no_keys, no_sizes, absents=job.absents)
       }
     } else {
       if !obj_hit && has_single_obj {
@@ -4207,7 +4257,7 @@ fn drv_exec_test_jobs(
         let _ = fs_mkdir_p(world, tm_dir)
         let final_p = tm_dir + "/" + job.test_src_key + ".tsv"
         let stage_p = drv_tmp_path(final_p, drv_tmp_tag(world, job.test_src_key + "_" + j.to_string()))
-        if drv_write_cas_text_atomic(world, stage_p, drv_testmeta_format(job.test_src_key, okey, job.names, job.files)) {
+        if drv_write_cas_text_atomic(world, stage_p, drv_testmeta_format(job.test_src_key, okey, job.names, job.files, absents=job.absents)) {
           meta_stage = stage_p
           meta_final = final_p
           meta_stages.push(stage_p)
@@ -5312,6 +5362,7 @@ fn drv_exec_test_jobs(
           pin,
           meta_keys,
           meta_sizes,
+          absents=jobs_list[mj].absents,
         )
       }
       mi = mi + 1
@@ -6504,6 +6555,47 @@ fn drv_sorted_copy(xs : Array[String]) -> Array[String] {
 /// non-`*_test.pion` files against the production imports (`prod_names`) and
 /// production edges, so a production file that reaches a dev-dependency (an
 /// implicit alias another file imported, or a transitive import) fails here.
+fn drv_merge_absent_keys(a : Array[String], b : Array[String]) -> Array[String] {
+  if b.length() == 0 {
+    return a
+  }
+  if a.length() == 0 {
+    return b
+  }
+  let seen : Map[String, Bool] = Map([])
+  for k in a {
+    seen.set(k, true)
+  }
+  for k in b {
+    seen.set(k, true)
+  }
+  let out = seen.keys()
+  drv_sort_strings(out)
+  out
+}
+
+///|
+fn drv_sig_absent_keys_from_file(world : World, sig_path : String) -> Option[Array[String]] {
+  if sig_path.length() == 0 {
+    return None
+  }
+  match fs_read(world, sig_path) {
+    Ok(text) => {
+      let keys : Array[String] = []
+      for pair in sig_parse_absent_deps(text) {
+        let (pkg, spec) = pair
+        if pkg.length() == 0 || spec.length() == 0 {
+          return None
+        }
+        keys.push(pkg + ":" + spec)
+      }
+      Some(keys)
+    }
+    Err(_) => None
+  }
+}
+
+///|
 fn drv_check_prod_sources_only(
   pkg_name : String,
   paths : Array[String],
@@ -6512,7 +6604,7 @@ fn drv_check_prod_sources_only(
   prod_names : Array[String],
   prod_aliases : Array[String],
   prod_targets : Array[String],
-) -> Array[Diagnostic] {
+) -> (Array[Diagnostic], Array[String]) {
   let ppaths : Array[String] = []
   let psources : Array[String] = []
   let mut i = 0
@@ -6538,7 +6630,7 @@ fn drv_check_prod_sources_only(
     i = i + 1
   }
   // (Types only: the test check that calls this resolved the requests.)
-  drv_tc_types(fn() {
+  let pcr = drv_tc_types(fn() {
     check_source_files_with_imports_mapped(
       pkg_name,
       ppaths,
@@ -6549,7 +6641,8 @@ fn drv_check_prod_sources_only(
       true,
       false,
     )
-  }).diagnostics
+  })
+  (pcr.diagnostics, if pcr.diagnostics.length() == 0 { sig_absent_keys(pcr.tc) } else { [] })
 }
 
 ///|
@@ -6559,9 +6652,9 @@ fn drv_check_prod_without_dev(
   sources : Array[String],
   imports : Array[ImportedPkg],
   prod_names : Array[String],
-) -> Array[Diagnostic] {
+) -> (Array[Diagnostic], Array[String]) {
   if node.dev_deps.length() == 0 {
-    return []
+    return ([], [])
   }
   drv_check_prod_sources_only(
     node.name,
@@ -6579,6 +6672,7 @@ struct DrvNeededObjs {
   obj_paths : Array[Array[String]]
   obj_keys : Array[Array[String]]
   stub_paths : Array[String]
+  sig_paths : Array[String]
   sig_hashes : Map[String, String]
   stub_hashes : Map[String, String]
   pkg_keys : Array[String]
@@ -6615,6 +6709,7 @@ fn drv_build_needed_objects(
   let obj_paths : Array[Array[String]] = []
   let obj_keys : Array[Array[String]] = []
   let stub_paths : Array[String] = []
+  let sig_paths : Array[String] = []
   let pkg_keys : Array[String] = []
   let pkg_chunk_keys : Array[Array[String]] = []
   let pkg_reach_paths : Array[Array[String]] = []
@@ -6624,6 +6719,7 @@ fn drv_build_needed_objects(
     obj_paths.push([])
     obj_keys.push([])
     stub_paths.push("")
+    sig_paths.push("")
     pkg_keys.push("")
     pkg_chunk_keys.push([])
     pkg_reach_paths.push([])
@@ -6643,6 +6739,7 @@ fn drv_build_needed_objects(
       obj_paths: obj_paths,
       obj_keys: obj_keys,
       stub_paths: stub_paths,
+      sig_paths: sig_paths,
       sig_hashes: Map([]),
       stub_hashes: Map([]),
       pkg_keys: pkg_keys,
@@ -6749,6 +6846,7 @@ fn drv_build_needed_objects(
         }
       }
       stub_paths[k] = dag.pkg_stub_paths[k]
+      sig_paths[k] = dag.pkg_sig_paths[k]
       if dag.pkg_was_miss[k] {
         if ckeys.length() <= 1 {
           all_miss_ssa_paths.push(dag.pkg_ssa_paths[k])
@@ -6862,6 +6960,7 @@ fn drv_build_needed_objects(
     obj_paths: obj_paths,
     obj_keys: obj_keys,
     stub_paths: stub_paths,
+    sig_paths: sig_paths,
     sig_hashes: dag.sig_hashes,
     stub_hashes: dag.stub_hashes,
     pkg_keys: pkg_keys,
@@ -9942,8 +10041,8 @@ fn drv_prepare_ws_tests_loaded(
       }
       // When `need[tk]` is true, Phase 1 already type-checked this package's
       // exact production sources using only production edges (no `dev_deps`).
-      let prod_diags = if need[tk] {
-        []
+      let (prod_diags, _) = if need[tk] {
+        ([], [])
       } else {
         drv_check_prod_without_dev(node, tpaths, tsources, k_imports, trans.topo_names[tk])
       }
@@ -10382,7 +10481,10 @@ fn drv_prepare_ws_tests_loaded(
   let sel_k0s : Array[String] = []
   let sel_embed : Array[EmbedResolved] = []
   let miss_pkg_roots : Array[String] = []
+  let miss_prod_absents : Array[Array[String]] = []
+  let miss_prod_sig_ok : Array[Bool] = []
   let zero_meta_keys : Array[String] = []
+  let zero_meta_absents : Array[Array[(String, String)]] = []
   let sel_tpaths : Array[Array[String]] = []
   let sel_tsources : Array[Array[String]] = []
   let sel_deps : Array[DrvTestJobDeps] = []
@@ -10605,7 +10707,10 @@ fn drv_prepare_ws_tests_loaded(
       }
       if ok {
         match sel_meta[si] {
-          Some(meta) => {
+          Some(meta) =>
+          if drv_absent_deps_ok(meta.absents, fn(dp : String) {
+            drv_topo_stub_text_ex(world, nodes, topo_order, sel_clos[si], built.stub_paths, None, dp)
+          }) {
             meta_hit = true
             if meta.okey == "NONE" {
               if trace {
@@ -10674,7 +10779,7 @@ fn drv_prepare_ws_tests_loaded(
               }
               if run_idx.length() > 0 {
                 job_slots[si] = Some(
-                  drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, meta.files, run_idx)?,
+                  drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, meta.files, run_idx, absents=meta.absents)?,
                 )
               }
             }
@@ -10703,6 +10808,16 @@ fn drv_prepare_ws_tests_loaded(
       miss_src_keys.push(test_src_key)
       miss_k0s.push(sel_k0s[si])
       miss_pkg_roots.push(sel_pkg_roots[si])
+      let (p_abs, p_ok) = if need[tk] {
+        match (if tk < built.sig_paths.length() { drv_sig_absent_keys_from_file(world, built.sig_paths[tk]) } else { None }) {
+          Some(ks) => (ks, true)
+          None => ([], false)
+        }
+      } else {
+        ([], true)
+      }
+      miss_prod_absents.push(p_abs)
+      miss_prod_sig_ok.push(p_ok)
     }
     si = si + 1
   }
@@ -10801,6 +10916,7 @@ fn drv_prepare_ws_tests_loaded(
           embed_res_pack(sel_embed[cur_si]),
           if sel_need_reach[cur_si] { "1" } else { "0" },
           node.dir,
+          drv_pack_str_list(miss_prod_absents[mi]),
         ]),
       )
       moi = moi + 1
@@ -10910,6 +11026,7 @@ fn drv_prepare_ws_tests_loaded(
             let w_pre = embed_res_unpack(wf[18])
             let w_want_reach = wf[19] == "1"
             let pkg_dir = wf[20]
+            let w_prod_absents = drv_unpack_str_list(wf[21])
             let imports : Array[ImportedPkg] = []
             let mut stub_unloadable = false
             let mut di = 0
@@ -11006,8 +11123,8 @@ fn drv_prepare_ws_tests_loaded(
                 false,
               )
             })
-            let prod_diags = if !has_dev || cr0.diagnostics.length() > 0 {
-              []
+            let (prod_diags, dev_prod_absents) = if !has_dev || cr0.diagnostics.length() > 0 {
+              ([], [])
             } else {
               drv_check_prod_sources_only(
                 pkg_name,
@@ -11019,6 +11136,7 @@ fn drv_prepare_ws_tests_loaded(
                 prod_targets,
               )
             }
+            let merged_abs = drv_merge_absent_keys(sig_absent_keys(cr0.tc), drv_merge_absent_keys(w_prod_absents, dev_prod_absents))
             let cr = if prod_diags.length() > 0 {
               CheckedPackage::{ ..cr0, diagnostics: prod_diags }
             } else {
@@ -11052,7 +11170,7 @@ fn drv_prepare_ws_tests_loaded(
               if w_err.length() > 0 {
                 let _ = res_ch.send(drv_pack_str_list([cur_mi, "E", w_err]))
               } else if tnames.length() == 0 {
-                let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z", w_tkey, drv_pack_str_list(drv_imports_from_sources(imports)), embed_res_pack(w_res)]))
+                let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z", w_tkey, drv_pack_str_list(drv_imports_from_sources(imports)), embed_res_pack(w_res), drv_pack_str_list(merged_abs)]))
               } else if run_idx.length() > 0 {
                 let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, qt, w_rel, w_j2_mask, embed=w_res.table)
                 if test_res.error_json != "" {
@@ -11096,6 +11214,7 @@ fn drv_prepare_ws_tests_loaded(
                       embed_res_pack(w_res),
                       drv_pack_str_list(drv_imports_from_sources(imports)),
                       drv_pack_str_list(tfiles),
+                      drv_pack_str_list(merged_abs),
                     ]),
                   )
                 }
@@ -11164,9 +11283,10 @@ fn drv_prepare_ws_tests_loaded(
           sel_embed[cur_si] = embed_res_unpack(rf[4])
         }
         let fallbacks = drv_test_stub_fallbacks(drv_unpack_str_list(rf[3]), nodes, built.stub_hashes, src_keyed_memo)
-        let meta_key = drv_test_meta_key(world, trace, node.declared_name, rf[2], fallbacks, out_stub_fallbacks)
+        let meta_key = if miss_prod_sig_ok[mi] { drv_test_meta_key(world, trace, node.declared_name, rf[2], fallbacks, out_stub_fallbacks) } else { "" }
         if meta_key.length() > 0 {
           zero_meta_keys.push(meta_key)
+          zero_meta_absents.push(if rf.length() >= 6 { sig_absent_pairs_from_keys(drv_unpack_str_list(rf[5])) } else { [] })
         }
       } else if rf.length() >= 4 && rf[1] == "N" {
         drv_add_test_counts(counts, drv_parse_nonneg_decimal(rf[3]), 0)
@@ -11200,10 +11320,11 @@ fn drv_prepare_ws_tests_loaded(
           }
         }
         let fallbacks = drv_test_stub_fallbacks(drv_unpack_str_list(rf[8]), nodes, built.stub_hashes, src_keyed_memo)
-        let meta_key = drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks)
+        let meta_key = if miss_prod_sig_ok[mi] { drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks) } else { "" }
         let w_emb = embed_res_unpack(rf[7])
         sel_embed[cur_si] = w_emb
-        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], w_emb, okey, spath, meta_key, tnames, tfiles, run_idx) {
+        let w_absents = if rf.length() >= 11 { sig_absent_pairs_from_keys(drv_unpack_str_list(rf[10])) } else { [] }
+        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], w_emb, okey, spath, meta_key, tnames, tfiles, run_idx, absents=w_absents) {
           Err(e) => {
             drv_remove_temp_files(world, created_ssas)
             return Err(e)
@@ -11255,11 +11376,12 @@ fn drv_prepare_ws_tests_loaded(
           false,
         )
       })
-      let prod_diags = if need[tk] || cr0.diagnostics.length() > 0 {
-        []
+      let (prod_diags, dev_prod_absents) = if need[tk] || cr0.diagnostics.length() > 0 {
+        ([], [])
       } else {
         drv_check_prod_without_dev(node, tpaths, tsources, imports, trans.topo_names[tk])
       }
+      let merged_abs = sig_absent_pairs_from_keys(drv_merge_absent_keys(sig_absent_keys(cr0.tc), drv_merge_absent_keys(miss_prod_absents[mi], dev_prod_absents)))
       let cr = if prod_diags.length() > 0 {
         CheckedPackage::{ ..cr0, diagnostics: prod_diags }
       } else {
@@ -11287,10 +11409,11 @@ fn drv_prepare_ws_tests_loaded(
       let (tnames, tfiles) = drv_test_list(cr.pkg, fn(p : String) -> String { drv_test_rel_path(node.dir, p) })
       let run_idx = drv_filter_tests(tnames, filters)
       drv_add_test_counts(counts, tnames.length(), run_idx.length())
-      let meta_key = drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks)
+      let meta_key = if miss_prod_sig_ok[mi] { drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks) } else { "" }
       if tnames.length() == 0 {
         if meta_key.length() > 0 {
           zero_meta_keys.push(meta_key)
+          zero_meta_absents.push(merged_abs)
         }
       } else if run_idx.length() > 0 {
         let scale_out = drv_scale_metrics_path(world)
@@ -11377,7 +11500,7 @@ fn drv_prepare_ws_tests_loaded(
           return Err("failed to write test ssa: " + spath)
         }
         created_ssas.push(spath)
-        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], t_res, okey, spath, meta_key, tnames, tfiles, run_idx) {
+        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], t_res, okey, spath, meta_key, tnames, tfiles, run_idx, absents=merged_abs) {
           Err(e) => {
             drv_remove_temp_files(world, created_ssas)
             return Err(e)
@@ -11403,6 +11526,7 @@ fn drv_prepare_ws_tests_loaded(
         pin,
         zkeys,
         zsizes,
+        absents=zero_meta_absents[zi],
       )
       zi = zi + 1
     }
@@ -13411,6 +13535,7 @@ fn drv_run_tests_cmd(
         test_src_key: "",
         names: tnames,
         files: tfiles,
+        absents: [],
         run_idx: run_idx,
         cached_idx: [],
         testres_keys: [],

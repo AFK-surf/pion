@@ -10,6 +10,11 @@ let NAMES_MARK : String = "// @pion-names "
 let HIDDEN_MARK : String = "// @pion-hidden "
 
 ///|
+/// Negative cross-package lookup dependencies recorded in a `.pionsig` as
+/// `<pkg>:<kind>:<mem>` (`a` for any top-level member, `v` for enum variant only).
+pub let ABSENT_MARK : String = "// @pion-absent "
+
+///|
 /// The `// @pion-` lines at the top of a stub.
 struct StubHead {
   feff : Array[String]
@@ -78,6 +83,56 @@ fn stub_names_add(sb : StringBuilder, kind : String, name : String) -> Unit {
 }
 
 ///|
+/// Names resolved by the compiler before or alongside package declarations
+/// (prelude constructors, builtins, runtime primitives, embeds, reserved types).
+fn stub_is_prelude_name(name : String) -> Bool {
+  if xpkg_is_builtin_fn(name) ||
+    call_is_ctor(name) ||
+    is_world_builtin(name) ||
+    (rt_prim_info(name) is Some(_)) ||
+    embed_builtin_kind(name) >= 0 ||
+    tc_is_reserved_type_name(name) {
+    return true
+  }
+  match reg_builtin_fn(name) {
+    RbUnknown => ()
+    _ => return true
+  }
+  match name {
+    "None" | "Strong" | "Weak" | "assert" | "debug_assert" | "assert_true" |
+      "panic" | "abort" | "ptr_null" | "str_data_ptr" | "sha256_hex" |
+      "fs_mmap_ro" | "slice_str" | "str_code_at" | "math_sqrt" | "math_cbrt" |
+      "math_abs" | "math_floor" | "math_ceil" | "math_sin" | "math_cos" |
+      "math_tan" | "math_asin" | "math_acos" | "math_atan" | "math_exp" |
+      "math_log" | "math_log1p" | "math_round" | "math_trunc" | "math_pow" |
+      "math_atan2" => true
+    _ => false
+  }
+}
+
+///|
+/// Names a package-level private binding or function could collide with outside
+/// `fns`, `consts`, `extern_fns`, and enum variants.
+fn stub_name_reserved(tc : TypeChecker, name : String) -> Bool {
+  tc.import_aliases.contains(name) ||
+  tc.reexports.contains(name) ||
+  tc.structs.contains(name) ||
+  tc.enums.contains(name) ||
+  tc.traits.contains(name) ||
+  stub_is_prelude_name(name)
+}
+
+///|
+/// Decodes a `stub_names` / `stub_hidden` entry (`f:`, `u:`, `l:`, `t:`).
+/// Returns `(0, key)` for an unknown prefix (entered as a private fn), or `(-1, "")` to skip.
+fn stub_name_decode(item : String) -> (Int, String) {
+  if item.length() < 3 || item.code_unit_at(1) != 58 { return (-1, "") }
+  let k = item.code_unit_at(0)
+  let key = slice_str(item, 2, item.length())
+  if k == 102 || k == 117 || k == 108 || k == 116 { (k, key) } else { (0, key) }
+}
+
+///|
 /// Enters the names of `f` as the private `fn() -> Unit` or `Unit` they stand for,
 /// without a declaration to parse and check.
 fn stub_names_enter(tc : TypeChecker, f : SourceFile) -> Unit {
@@ -85,9 +140,8 @@ fn stub_names_enter(tc : TypeChecker, f : SourceFile) -> Unit {
   let unit = TyName("Unit", [], span)
   for names in [f.stub_names, f.stub_hidden] {
     for item in names {
-      if item.length() < 3 || item.code_unit_at(1) != 58 { continue }
-      let kind = item.code_unit_at(0)
-      let key = slice_str(item, 2, item.length())
+      let (kind, key) = stub_name_decode(item)
+      if kind < 0 { continue }
       if kind == 108 || kind == 116 {
         tc.consts.set(key, TUnit)
         tc.const_pub.set(key, false)
