@@ -372,17 +372,32 @@ test "workspace slices report the lowest failing stripe" (w : World) {
 /// Three waves of three units and a last one, made by `n` processes. In wave `at`
 /// one of the others does `how` with the first unit it gets: `exit0`, `exit7` or `err`.
 /// With `kill` it is killed after that wave, before the next has units, and with
-/// `blind` none ever learns anything. Each process holds its first unit of a wave
-/// until all have one, so all of them always work. The result, the process ids of
-/// the others in each wave they came to, and the waves joined.
-fn ws_slice_waves(w : World, n : Int, how : String, at : Int) -> (String, Array[Array[Int]], Array[Int]) {
+/// `blind` none ever learns anything. With `no_fork` no workers are spawned, and with
+/// `early_exit` workers exit 86 before writing `tell`; both exercise bounded handshake
+/// waits (`wait_ms`). Each process holds its first unit of a wave until all have one,
+/// so all of them always work. The result, the process ids of the others in each wave
+/// they came to, and the waves joined.
+fn ws_slice_waves_timeout(
+  w : World, n : Int, how : String, at : Int, wait_ms : Int,
+) -> (String, Array[Array[Int]], Array[Int]) {
   let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/slice-waves") {
     Ok(p) => p
     Err(e) => panic(e)
   }
+  unsafe { c_cli_fork_live_clear() }
   let me = unsafe { c_cli_getpid() }
   let tell = unsafe { c_cli_pipe(0) }
   let back = unsafe { c_cli_pipe(0) }
+  if tell < 0L || back < 0L {
+    for fds in [tell, back] {
+      if fds >= 0L {
+        unsafe { c_cli_fd_close(fds & 4294967295L) }
+        unsafe { c_cli_fd_close(fds >> 32) }
+      }
+    }
+    drv_rm_rf(w, d)
+    return ("ERR\npipe", [], [])
+  }
   let known : Array[Int] = []
   let seen : Array[Array[Int]] = []
   let joined : Array[Int] = []
@@ -390,12 +405,15 @@ fn ws_slice_waves(w : World, n : Int, how : String, at : Int) -> (String, Array[
   let has = fn(si : Int) -> Bool { fs_read(w, drv_ws_requests_path(d + "/", si)) is Ok(_) }
   let zeros = "000000000000000000000000000000000000000000000000000000000000000"
   let write_requests = fn(si : Int) -> Bool { drv_write_text_atomic(w, drv_ws_requests_path(d + "/", si), "0") }
+  let concurrency = if how == "no_fork" { 1 } else { n }
+  let mut handshake_failed = false
   let res = drv_ws_run_slices(
-    w, [[1, 1, 1], [1, 1, 1], [1, 1, 1]], n, d, d, d + "/", unsafe { c_cli_getppid() }, -1L, -1L, -1, 0, "", [],
+    w, [[1, 1, 1], [1, 1, 1], [1, 1, 1]], concurrency, d, d, d + "/", unsafe { c_cli_getppid() }, -1L, -1L, -1, 0, "", [],
     fn(lo, hi, keep) {
       joined.push(lo)
       if how == "nojoin" && lo == 3 * at { return false }
       if how == "kill" && lo == 3 * at {
+        if seen.length() <= at || seen[at].length() == 0 { return false }
         let kpid = seen[at][0]
         assert_true(kpid > 0, "worker pid must be positive")
         assert_eq(drv_exec_env(["sh", "-c", "kill -9 " + kpid.to_string()], "", 2).0, 0)
@@ -414,19 +432,33 @@ fn ws_slice_waves(w : World, n : Int, how : String, at : Int) -> (String, Array[
     },
     fn(_) { None }, fn(_, _, _) { () },
     fn(si, _) {
+      if handshake_failed { return Err("ERR\nslice handshake timeout") }
       let wave = si / 3
       let pid = unsafe { c_cli_getpid() }
       if si < 9 && here.length() <= wave && !(how == "kill" && wave > at) {
         here.push(si)
         if pid != me {
+          if how == "early_exit" && wave == at { unsafe { c_cli_exit_worker(86) } }
           let _ = unsafe { c_cli_pipe_put(tell & 4294967295L, pid.to_int()) }
-          let chosen = (unsafe { c_cli_pipe_get(back >> 32) }) == 1
+          let slot = unsafe { c_cli_pipe_get_watched_timeout(back >> 32, wait_ms) }
+          if slot < 0 {
+            handshake_failed = true
+            return Err("ERR\nslice handshake timeout")
+          }
+          let chosen = slot == 1
           if chosen && wave == at && how == "exit0" { unsafe { c_cli_exit_worker(0) } }
           if chosen && wave == at && how == "exit7" { unsafe { c_cli_exit_worker(7) } }
           if chosen && wave == at && how == "err" { return Err("ERR\nunit " + wave.to_string()) }
         } else {
           let others : Array[Int] = []
-          for _ in 1..<n { others.push(unsafe { c_cli_pipe_get(tell >> 32) }) }
+          for _ in 1..<n {
+            let v = unsafe { c_cli_pipe_get_watched_timeout(tell >> 32, wait_ms) }
+            if v < 0 {
+              handshake_failed = true
+              return Err("ERR\nslice handshake timeout")
+            }
+            others.push(v)
+          }
           for i in 1..<n { let _ = unsafe { c_cli_pipe_put(back & 4294967295L, i) } }
           others.sort()
           seen.push(others)
@@ -448,6 +480,11 @@ fn ws_slice_waves(w : World, n : Int, how : String, at : Int) -> (String, Array[
   drv_rm_rf(w, d)
   let units = fn(st : DrvUnitChunks) -> String { st.keys.join("").replace(zeros, "") }
   (match res { Ok((st, _)) => units(st); Err(e) => e } + (if left.length() > 0 { " left files" } else { "" }), seen, joined)
+}
+
+///|
+fn ws_slice_waves(w : World, n : Int, how : String, at : Int) -> (String, Array[Array[Int]], Array[Int]) {
+  ws_slice_waves_timeout(w, n, how, at, 30000)
 }
 
 ///|
@@ -491,6 +528,36 @@ test "workspace slices: a process makes units of every wave, and its death ends 
     }
     assert_eq(ws_slice_waves(w, n, "blind", 0).0, "ERR\nslice worker failed")
   }
+  assert_eq(ws_free_fds(), fds)
+}
+
+///|
+test "workspace slices: missing or early-exiting workers fail boundedly without leaking fds" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 { return }
+  let fds = ws_free_fds()
+  let eof_pipe = unsafe { c_cli_pipe(0) }
+  assert_true(eof_pipe >= 0L, "eof pipe creation failed")
+  unsafe { c_cli_fork_live_clear() }
+  unsafe { c_cli_fd_close(eof_pipe & 4294967295L) }
+  assert_eq(unsafe { c_cli_pipe_get_watched_timeout(eof_pipe >> 32, 50) }, -1)
+  unsafe { c_cli_fd_close(eof_pipe >> 32) }
+  for n in 2..<4 {
+    let (res, seen, joined) = ws_slice_waves_timeout(w, n, "no_fork", 0, 50)
+    assert_eq(res, "ERR\nslice handshake timeout")
+    assert_eq(seen, [])
+    assert_eq(joined, [0])
+    let (eres, eseen, ejoined) = ws_slice_waves_timeout(w, n, "early_exit", 0, 50)
+    assert_true(
+      eres == "ERR\nslice handshake timeout" || eres == "ERR\nslice worker failed",
+      "unexpected early_exit result: " + eres,
+    )
+    assert_eq(eseen, [])
+    assert_eq(ejoined, [0])
+  }
+  let (kres, kseen, kjoined) = ws_slice_waves_timeout(w, 4, "kill", 0, 50)
+  assert_eq(kres, "ERR\nslice handshake timeout")
+  assert_eq(kseen, [])
+  assert_eq(kjoined, [0])
   assert_eq(ws_free_fds(), fds)
 }
 

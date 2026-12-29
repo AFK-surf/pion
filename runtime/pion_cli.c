@@ -2750,7 +2750,7 @@ int32_t pion_cli_pid_alive(int64_t pid) {
 /* Only the worker's main thread changes the watch, between fork waves. */
 static int g_watch_kq = -1;
 static pthread_t g_watch_th;
-static mach_port_t g_watch_mth = MACH_PORT_NULL;
+static _Atomic mach_port_t g_watch_mth = MACH_PORT_NULL;
 static int g_watch_active;
 
 static int pion_cli_mach_thread_draining(mach_port_t target) {
@@ -2779,15 +2779,20 @@ void pion_cli_unwatch_parent(void) {
         if (errno != EINTR) _exit(1);
     }
     if (pthread_join(g_watch_th, NULL) != 0) _exit(1);
-    mach_port_t mth = g_watch_mth;
-    g_watch_mth = MACH_PORT_NULL;
+    mach_port_t mth = atomic_exchange_explicit(&g_watch_mth, MACH_PORT_NULL, memory_order_acq_rel);
     g_watch_active = 0;
     g_watch_kq = -1;
-    for (int spin = 0; spin < 400 && pion_cli_mach_thread_draining(mth); spin++) {
+    /* Keep the fast path unchanged (32 yields, then 50 us steps to ~18.4 ms),
+     * then back off to 1 ms steps up to ~198 ms so a loaded kernel has time to
+     * unlink the exited watch thread from task_threads() before fork(). */
+    for (int spin = 0; spin < 580 && pion_cli_mach_thread_draining(mth); spin++) {
         if (spin < 32) {
             sched_yield();
-        } else {
+        } else if (spin < 400) {
             struct timespec ts = {0, 50000};
+            nanosleep(&ts, NULL);
+        } else {
+            struct timespec ts = {0, 1000000};
             nanosleep(&ts, NULL);
         }
     }
@@ -2800,7 +2805,7 @@ struct pion_cli_kqueue_watch_arg {
 };
 
 static void *pion_cli_macos_parent_watch_thread(void *raw) {
-    g_watch_mth = mach_thread_self();
+    atomic_store_explicit(&g_watch_mth, mach_thread_self(), memory_order_release);
     struct pion_cli_kqueue_watch_arg *arg = (struct pion_cli_kqueue_watch_arg *)raw;
     int kq = arg->kq;
     int64_t expected_ppid = arg->expected_ppid;
@@ -2852,7 +2857,7 @@ int32_t pion_cli_watch_parent(int64_t expected_ppid) {
     }
     arg->kq = kq;
     arg->expected_ppid = expected_ppid;
-    g_watch_mth = MACH_PORT_NULL;
+    atomic_store_explicit(&g_watch_mth, MACH_PORT_NULL, memory_order_relaxed);
     int rc = pthread_create(&g_watch_th, NULL, pion_cli_macos_parent_watch_thread, arg);
     if (rc != 0) {
         free(arg);
