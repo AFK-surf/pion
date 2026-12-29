@@ -449,6 +449,10 @@ def self_test():
         (["benchmarks/results/x.json", "benchmarks/README.md", "README.md"], False),
         (["benchmarks/go/main.go", "benchmarks/http_service/a/b.rs"], False),
         (["scripts/bench-tables.py"], True),
+        # Pure Lean proof paths are covered by formal-proofs.yml; packages used by bootstrap/TV still run CI.
+        (["lean/PionLean/Audit.lean", "tests/lean/inputs.lock"], False),
+        (["tests/lean/proofs/QbeTv.lean", "tests/lean/models/Qbe.lean", "scripts/test-lean.sh"], False),
+        (["tests/lean/algos/src/lib.pion"], True),
     ]
     for paths, want in cases:
         if code_changed(paths, pats) != want:
