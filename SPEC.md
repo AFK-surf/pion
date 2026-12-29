@@ -5780,6 +5780,22 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     A host must not unload a Pion library while one of its threads runs.
   - CPU and allocation profiles cover these threads with their call stacks, as under `spawn`.
   - On Wasm32, which has one thread, `f` runs to its end inside `start`, as under `spawn`, so a worker that waits for messages sent after `start` finds none and ends.
+  - `Pool` runs many tasks on threads that stay: a fixed number for CPU work, and others started on demand for tasks that wait (files, sockets, locks), so that waiting never holds up CPU work.
+    `Pool::new(workers)` and `Pool::with_blocking(workers, max_blocking)` return `Result[Pool, IoError]` and start the CPU threads at once.
+    Both counts are at least 1, and `new` allows `max(64, workers)` blocking threads.
+    `Err` means the system refused one of the CPU threads, and those already started have ended.
+  - `Pool::submit(self, move f : () -> Unit) -> Bool` queues `f` for the CPU threads, `Pool::submit_blocking(self, move f : () -> Unit) -> Bool` for the blocking ones.
+    What `f` captures must be `Send` (`E_NOT_SEND`), as for `start`.
+    `false` means that `f` will not run and has been released, because the pool is closed or, for `submit_blocking`, because it has no blocking thread and the system refuses one.
+    Neither queue has a limit.
+    A blocking thread is started when the tasks accepted and not yet finished outnumber the blocking threads, up to `max_blocking`, and stays until the pool is closed.
+  - `Pool::close(self)` refuses further tasks without waiting, and those already accepted still run.
+    `Pool::join(self)` closes the pool and waits until every accepted task has run and every thread has ended.
+    Any thread may call either, several at once and again, but a task must not call `join` on its own pool.
+  - `Pool` is `Send`, and copies are the same pool.
+    Every one must reach `join`: after `close` alone, what the system keeps for its threads is never freed, and the threads of a pool let go without `close` wait for ever.
+    When `main` returns, tasks not finished are dropped.
+    On Wasm32 a task runs to its end inside `submit` or `submit_blocking`.
 - **`std/udp`**: IPv4 and IPv6 datagrams, multicast, broadcast and local interface addresses.
   The package supports macOS, iOS, Linux, Android and Windows.
   Its link tables compile `std/udp/csrc/` on demand, with `libpionrt.a` `+0 B` and no native sources in `std/net`.

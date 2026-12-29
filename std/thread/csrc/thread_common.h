@@ -52,4 +52,29 @@ static void thread_fail(int e, char *err) {
     pion_ioerr_set(err, PION_IOERR_RECORD_CAP, pion_ioerr_kind_from_errno(e), e, msg);
 }
 
+/* Freezes a `() -> Unit` closure from a one-element Array slot, retains one
+ * owning reference, and switches to multi-threaded mode so the closure token
+ * can cross a `Channel[Int64]` inside `Pool`. The caller must hand every
+ * packed token to either `pion_thread_run_task` or `pion_thread_drop_task`
+ * exactly once. */
+int64_t pion_thread_pack_task(void *slot) {
+    return (int64_t)(intptr_t)thread_claim(slot);
+}
+
+/* Executes a packed closure token and drops its owning reference. */
+void pion_thread_run_task(int64_t task) {
+    if (task != 0) {
+        void *clo = (void *)(intptr_t)task;
+        (*(void (**)(void *))clo)(clo);
+        pion_rc_dec(clo);
+    }
+}
+
+/* Drops a packed closure token without executing it. */
+void pion_thread_drop_task(int64_t task) {
+    if (task != 0) {
+        pion_rc_dec((void *)(intptr_t)task);
+    }
+}
+
 #endif

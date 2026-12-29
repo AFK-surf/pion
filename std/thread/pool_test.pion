@@ -1,0 +1,286 @@
+// Deterministic Pool tests: all synchronization uses Channel + AtomicInt +
+// Mutex barriers (no sleep).
+
+import "ioerr"
+
+fn must_pool(r : Result[Pool, ioerr::IoError]) -> Pool {
+  match r {
+    Ok(p) => p
+    Err(e) => panic(e.message)
+  }
+}
+
+test "pool: 8 blocked submit_blocking tasks do not starve 200 CPU tasks" {
+  let pool = must_pool(Pool::with_blocking(8, 8))
+  let entered : Channel[Int] = Channel::new(8)
+  let release : Channel[Int] = Channel::new(8)
+  let blk_done = AtomicInt::new(0)
+  let cpu_done = AtomicInt::new(0)
+  let cpu_all : Channel[Int] = Channel::new(1)
+  for _i in 0..8 {
+    assert(
+      pool.submit_blocking(fn() {
+        let _ = entered.send(1)
+        release.recv()
+        let _ = blk_done.fetch_add(1)
+      }),
+      "submit_blocking",
+    )
+  }
+  // Wait until all 8 blocking workers are simultaneously parked on `release`.
+  for _i in 0..8 {
+    assert(entered.recv() is Some(_), "entered")
+  }
+  for _i in 0..200 {
+    assert(
+      pool.submit(fn() {
+        if cpu_done.fetch_add(1) + 1 == 200 {
+          let _ = cpu_all.send(1)
+        }
+      }),
+      "submit",
+    )
+  }
+  // All 200 CPU tasks must finish while all 8 blocking tasks are still parked.
+  assert(cpu_all.recv() is Some(_), "cpu_all")
+  assert(cpu_done.load() == 200, "cpu_done == 200")
+  assert(blk_done.load() == 0, "blk_done == 0")
+  pool.close()
+  assert(!pool.submit(fn() {}), "submit after close")
+  assert(!pool.submit_blocking(fn() {}), "submit_blocking after close")
+  for _i in 0..8 {
+    assert(release.send(1), "release")
+  }
+  pool.join()
+  assert(blk_done.load() == 8, "blk_done == 8")
+}
+
+test "pool: default new clamps workers <= 0 and executes both queues" {
+  let p0 = must_pool(Pool::new(0))
+  let pn = must_pool(Pool::new(-5))
+  let pc = must_pool(Pool::with_blocking(-3, 0))
+  let done = AtomicInt::new(0)
+  assert(p0.submit(fn() { let _ = done.fetch_add(1) }), "p0 submit")
+  assert(p0.submit_blocking(fn() { let _ = done.fetch_add(10) }), "p0 blocking")
+  assert(pn.submit(fn() { let _ = done.fetch_add(100) }), "pn submit")
+  assert(pc.submit_blocking(fn() { let _ = done.fetch_add(1000) }), "pc blocking")
+  p0.join()
+  pn.join()
+  pc.join()
+  assert(done.load() == 1111, "done == 1111")
+}
+
+test "pool: max_blocking caps concurrency and queues excess tasks" {
+  let pool = must_pool(Pool::with_blocking(2, 2))
+  let entered : Channel[Int] = Channel::new(6)
+  let release : Channel[Int] = Channel::new(6)
+  let in_flight = AtomicInt::new(0)
+  let peak = Mutex::new(0)
+  let blk_done = AtomicInt::new(0)
+  let cpu_done = AtomicInt::new(0)
+  let cpu_all : Channel[Int] = Channel::new(1)
+  for _i in 0..6 {
+    assert(
+      pool.submit_blocking(fn() {
+        let cur = in_flight.fetch_add(1) + 1
+        peak.with_lock(fn(p) { if cur > p { peak.set(cur) } })
+        let _ = entered.send(1)
+        release.recv()
+        in_flight.fetch_add(-1)
+        let _ = blk_done.fetch_add(1)
+      }),
+      "submit_blocking",
+    )
+  }
+  assert(entered.recv() is Some(_), "entered 1")
+  assert(entered.recv() is Some(_), "entered 2")
+  assert(in_flight.load() == 2, "in_flight == 2")
+  // While both blocking slots are saturated, CPU workers still drain freely.
+  for _i in 0..20 {
+    assert(
+      pool.submit(fn() {
+        if cpu_done.fetch_add(1) + 1 == 20 {
+          let _ = cpu_all.send(1)
+        }
+      }),
+      "cpu submit",
+    )
+  }
+  assert(cpu_all.recv() is Some(_), "cpu_all")
+  // Release in waves of 2 to exercise queueing and worker reuse.
+  for _w in 0..2 {
+    assert(release.send(1), "release")
+    assert(release.send(1), "release")
+    assert(entered.recv() is Some(_), "next entered")
+    assert(entered.recv() is Some(_), "next entered")
+  }
+  assert(release.send(1), "release final 1")
+  assert(release.send(1), "release final 2")
+  pool.join()
+  assert(blk_done.load() == 6, "blk_done == 6")
+  assert(in_flight.load() == 0, "in_flight == 0")
+  assert(peak.with_lock(fn(p) { p }) == 2, "peak == 2")
+  assert(pool.blocking.with_lock(fn(s) { s.workers.length() }) == 0, "workers drained")
+}
+
+test "pool: sequential blocking tasks reuse a single worker" {
+  let pool = must_pool(Pool::with_blocking(1, 8))
+  let done : Channel[Int64] = Channel::new(1)
+  let first_id = Mutex::new(0L)
+  let same_count = AtomicInt::new(0)
+  assert(
+    pool.submit_blocking(fn() {
+      let id = sys_self()
+      first_id.set(id)
+      let _ = done.send(id)
+    }),
+    "first",
+  )
+  let id0 = done.recv().unwrap_or(0L)
+  assert(id0 != 0L, "id0 != 0")
+  while pool.blocking.with_lock(fn(s) { s.busy }) != 0 {
+    let _ = 0
+  }
+  for _i in 0..10 {
+    assert(
+      pool.submit_blocking(fn() {
+        let id = sys_self()
+        if id == first_id.with_lock(fn(v) { v }) {
+          let _ = same_count.fetch_add(1)
+        }
+        let _ = done.send(id)
+      }),
+      "reuse",
+    )
+    assert(done.recv().unwrap_or(0L) == id0, "reused worker id")
+    while pool.blocking.with_lock(fn(s) { s.busy }) != 0 {
+      let _ = 0
+    }
+  }
+  assert(pool.blocking.with_lock(fn(s) { s.workers.length() }) == 1, "one blocking worker")
+  pool.join()
+  assert(same_count.load() == 10, "same_count == 10")
+}
+
+test "pool: close and join are idempotent and reject subsequent submits" (w : World) {
+  let pool = must_pool(Pool::with_blocking(4, 4))
+  let started = AtomicInt::new(0)
+  let gate : Channel[Int] = Channel::new(1)
+  let entered : Channel[Int] = Channel::new(1)
+  assert(
+    pool.submit_blocking(fn() {
+      let _ = entered.send(1)
+      gate.recv()
+      let _ = started.fetch_add(1)
+    }),
+    "blocking",
+  )
+  assert(entered.recv() is Some(_), "entered")
+  pool.close()
+  pool.close()
+  assert(!pool.submit(fn() { let _ = started.fetch_add(100) }), "submit rejected")
+  assert(!pool.submit_blocking(fn() { let _ = started.fetch_add(100) }), "blocking rejected")
+  let _ = gate.send(1)
+  let joined = AtomicInt::new(0)
+  let late = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    for _i in 0..4 {
+      spawn(s, fn() -> Unit {
+        pool.join()
+        if started.load() != 1 {
+          let _ = late.fetch_add(1)
+        }
+        let _ = joined.fetch_add(1)
+      })
+    }
+  })
+  pool.join()
+  pool.join()
+  assert(started.load() == 1, "started == 1")
+  assert(joined.load() == 4, "joined == 4")
+  assert(late.load() == 0, "late == 0")
+}
+
+test "pool: concurrent submit and close race executes every accepted task" (w : World) {
+  for _round in 0..10 {
+    let pool = must_pool(Pool::with_blocking(4, 4))
+    let accepted = AtomicInt::new(0)
+    let ran = AtomicInt::new(0)
+    let ready : Channel[Int] = Channel::new(6)
+    scope(w, fn(s : Scope) -> Unit {
+      for _t in 0..3 {
+        spawn(s, fn() -> Unit {
+          let _ = ready.send(1)
+          for _i in 0..100 {
+            if pool.submit(fn() { let _ = ran.fetch_add(1) }) {
+              let _ = accepted.fetch_add(1)
+            }
+          }
+        })
+      }
+      for _t in 0..3 {
+        spawn(s, fn() -> Unit {
+          let _ = ready.send(1)
+          for _i in 0..40 {
+            if pool.submit_blocking(fn() { let _ = ran.fetch_add(1) }) {
+              let _ = accepted.fetch_add(1)
+            }
+          }
+        })
+      }
+      for _k in 0..6 {
+        assert(ready.recv() is Some(_), "ready")
+      }
+      pool.close()
+    })
+    assert(!pool.submit(fn() { let _ = ran.fetch_add(1) }), "post-close submit")
+    assert(!pool.submit_blocking(fn() { let _ = ran.fetch_add(1) }), "post-close blocking")
+    pool.join()
+    assert(ran.load() == accepted.load(), "every accepted task ran")
+  }
+}
+
+test "pool: tasks run when created with Pool::new and drop unrun closures on reject" {
+  let pool = must_pool(Pool::new(4))
+  let sum = AtomicInt::new(0)
+  for i in 1..51 {
+    let v = i
+    assert(pool.submit(fn() { let _ = sum.fetch_add(v) }), "submit")
+  }
+  pool.close()
+  let tag = ["dropped payload"].to_imm()
+  assert(!pool.submit(fn() { let _ = sum.fetch_add(tag[0].length()) }), "reject cpu")
+  assert(!pool.submit_blocking(fn() { let _ = sum.fetch_add(tag[0].length()) }), "reject blk")
+  pool.join()
+  assert(sum.load() == 1275, "sum == 1275")
+}
+
+// A submitter that read `closed` before `close` set it: both calls get as far as the queue.
+test "pool: a submitter that passed the first check before close is refused, and starts no worker" {
+  let pool = must_pool(Pool::with_blocking(2, 4))
+  pool.close()
+  pool.closed.store(0)
+  let ran = AtomicInt::new(0)
+  assert(!pool.submit(fn() { let _ = ran.fetch_add(1) }), "submit")
+  assert(!pool.submit_blocking(fn() { let _ = ran.fetch_add(1) }), "submit_blocking")
+  assert(pool.blocking.with_lock(fn(s) { s.workers.length() }) == 0, "no worker started after close")
+  pool.join()
+  assert(ran.load() == 0, "neither ran")
+}
+
+test "pool: join waits for every worker, it does not detach them" {
+  let pool = must_pool(Pool::with_blocking(2, 2))
+  let entered : Channel[Int] = Channel::new(2)
+  let release : Channel[Int] = Channel::new(2)
+  for _i in 0..2 {
+    assert(pool.submit_blocking(fn() { let _ = entered.send(1); release.recv() }), "submit_blocking")
+  }
+  for _i in 0..2 { assert(entered.recv() is Some(_), "entered") }
+  let all : Array[Thread] = []
+  pool.cpu_workers.with_lock(fn(ws) { for t in ws { all.push(t) } })
+  pool.blocking.with_lock(fn(s) { for t in s.workers { all.push(t) } })
+  assert(all.length() == 4, "2 CPU and 2 blocking workers")
+  for _i in 0..2 { assert(release.send(1), "release") }
+  pool.join()
+  for t in all { assert(t.sys.with_lock(fn(h) { h }) == JOINED, "joined") }
+}

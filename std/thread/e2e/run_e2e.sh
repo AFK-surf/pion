@@ -14,10 +14,12 @@ set -eu
 #      holds the stacks of a few hundred (Linux).
 #   4. 1 under ASan (with LSan on Linux) and TSan. A thread neither
 #      joined nor detached is a leak LSan reports.
-#   5. What a thread must not have is E_NOT_SEND, through `thread::start` as
-#      through `spawn`.
+#   5. What a thread must not have is E_NOT_SEND, through `thread::start`,
+#      `spawn`, `Pool::submit` and `Pool::submit_blocking`.
 #   6. `--profile=cpu` shows the samples of such a thread and those of `main`
-#      with their callers (prof/; Linux and macOS).
+#      with their callers (prof/; Linux and macOS); `Pool` host driver
+#      (`pool_host.c`, `lib/pool_lib.pion`) checks `race`, `basic`, `rejected`,
+#      `reuse`, `exit-busy` and thread-refusal under normal, ASan and TSan builds.
 # PION_THREAD_E2E_STRESS=<n> repeats the runs of 1 that end with threads alive
 # or just ended, n times each, checking the exit code and all output
 # (scripts/e2e-stress-env.sh; default 1).
@@ -60,6 +62,68 @@ link() {
     -o "$TMP_DIR/${_name}_refuse.exe"
 }
 
+pool_link() {
+  _name=$1
+  _rt=$2
+  shift 2
+  if [ "$OS" = Linux ]; then
+    # shellcheck disable=SC2086
+    "$CC_BIN" -O1 -g -Wall -Wextra -Werror "$@" \
+      -Wl,--wrap=pthread_create -Wl,--wrap=pion_thread_pack_task \
+      -Wl,--wrap=pion_thread_run_task -Wl,--wrap=pion_thread_drop_task \
+      "$E2E_DIR/pool_host.c" "$TMP_DIR/libhost.a" "$_rt" $SYS_LIBS \
+      -o "$TMP_DIR/pool_${_name}.exe"
+  elif [ "$OS" = Darwin ]; then
+    # shellcheck disable=SC2086
+    "$CC_BIN" -O1 -g -Wall -Wextra -Werror "$@" \
+      "$E2E_DIR/pool_host.c" "$TMP_DIR/libhost.a" "$_rt" $SYS_LIBS \
+      -o "$TMP_DIR/pool_${_name}.exe"
+    # shellcheck disable=SC2086
+    "$CC_BIN" -O1 -g -Wall -Wextra -Werror -DREFUSE "$@" \
+      "$E2E_DIR/pool_host.c" "$TMP_DIR/libhost.a" "$_rt" $SYS_LIBS \
+      -o "$TMP_DIR/pool_${_name}_refuse.exe"
+  fi
+}
+
+pool_ok() {
+  _exe="$TMP_DIR/pool_$1.exe"
+  shift
+  _rc=0
+  _out=$("$_exe" "$@" 2>&1) || _rc=$?
+  [ "$_rc" = 0 ] || fail "$_exe $*: exit $_rc: $_out"
+}
+
+pool_exits3() {
+  _exe="$TMP_DIR/pool_$1.exe"
+  shift
+  _rc=0
+  _out=$("$_exe" "$@" 2>&1) || _rc=$?
+  [ "$_rc" = 3 ] && [ -z "$_out" ] || fail "$_exe $*: exit $_rc: $_out"
+}
+
+pool_modes() {
+  _name=$1
+  _rounds=$2
+  _per=$3
+  if [ "$OS" != Linux ] && [ "$OS" != Darwin ]; then
+    return 0
+  fi
+  pool_ok "$_name" basic 200
+  pool_ok "$_name" rejected 50
+  pool_ok "$_name" race "$_rounds" "$_per"
+  pool_ok "$_name" reuse 20 8
+  pool_exits3 "$_name" exit-busy 4
+  if [ "$OS" = Linux ]; then
+    pool_ok "$_name" refuse 0 20 4 4
+    pool_ok "$_name" refuse 2 20 4 4
+    pool_ok "$_name" refuse 4 20 4 4
+    pool_ok "$_name" refuse 5 20 4 4
+  else
+    _out=$("$TMP_DIR/pool_${_name}_refuse.exe" 2>&1 | tr -d '\r') || true
+    [ "$_out" = "pool refuse ok" ] || fail "pool ${_name} refuse: $_out"
+  fi
+}
+
 # ok <name> <mode> [n]: the mode's own checks pass.
 ok() {
   _exe="$TMP_DIR/$1.exe"
@@ -95,6 +159,8 @@ link plain "$RT"
 # run of `churn`.
 for _ in 1 2 3 4 5 6 7 8 9 10; do ok plain churn 100000; done
 modes plain 100000 200
+pool_link plain "$RT"
+pool_modes plain 33 100
 
 echo "=== [2/6] joins that cannot be ==="
 panics() {
@@ -183,9 +249,10 @@ pub fn go(move f : () -> Unit) -> Unit {
 }
 EOF
 cat > "$REJECT/main.pion" <<'EOF'
-// Every line marked `// no` hands a thread something it must not have, once
-// through `thread::start` and once through `spawn`: `pionc check` must report
-// E_NOT_SEND on each of them and nothing else (run_e2e.sh compares the lines).
+// Every line marked `// no` hands a thread something it must not have, through
+// `thread::start`, `spawn`, `Pool::submit` or `Pool::submit_blocking`:
+// `pionc check` must report E_NOT_SEND on each of them and nothing else
+// (run_e2e.sh compares the lines).
 
 import "dep"
 import "thread"
@@ -265,6 +332,16 @@ fn allowed(world : World) -> Unit {
   let _ = thread::start(tl_touch)
   let tl_clo = fn() { tl_buf.push(2) }
   let _ = thread::start(tl_clo)
+  // `Pool` is `Send`, and `submit`/`submit_blocking` accept `Send` closures.
+  match thread::Pool::new(1) {
+    Ok(p) => {
+      let _ = thread::start(fn() { let _ = p.submit(fn() { n.store(6) }) })
+      let _ = p.submit(fn() { n.store(7) })
+      let _ = p.submit_blocking(fn() { n.store(8) })
+      p.join()
+    }
+    Err(_) => ()
+  }
 }
 
 fn start_array() -> Unit {
@@ -571,6 +648,104 @@ fn tl_into_mutex() -> Unit {
   let _ = thread::start(fn() { m.set(tl_buf) }) // no
 }
 
+fn go_submit(p : thread::Pool, move f : () -> Unit) -> Unit {
+  let _ = p.submit(f)
+}
+
+fn go_submit_blocking(p : thread::Pool, move f : () -> Unit) -> Unit {
+  let _ = p.submit_blocking(f)
+}
+
+fn pool_submit_array(p : thread::Pool) -> Unit {
+  let a = [1]
+  let _ = p.submit(fn() { a.push(1) }) // no
+}
+
+fn pool_blocking_array(p : thread::Pool) -> Unit {
+  let a = [1]
+  let _ = p.submit_blocking(fn() { a.push(1) }) // no
+}
+
+fn pool_submit_map(p : thread::Pool) -> Unit {
+  let m : Map[String, Int] = Map::new()
+  let _ = p.submit(fn() { m.set("a", 1) }) // no
+}
+
+fn pool_blocking_map(p : thread::Pool) -> Unit {
+  let m : Map[String, Int] = Map::new()
+  let _ = p.submit_blocking(fn() { m.set("a", 1) }) // no
+}
+
+fn pool_submit_closure_with_array(p : thread::Pool) -> Unit {
+  let a = [1]
+  let add = fn() { a.push(1) }
+  let _ = p.submit(fn() { add() }) // no
+}
+
+fn pool_blocking_closure_with_array(p : thread::Pool) -> Unit {
+  let a = [1]
+  let add = fn() { a.push(1) }
+  let _ = p.submit_blocking(fn() { add() }) // no
+}
+
+fn pool_submit_global(p : thread::Pool) -> Unit {
+  let _ = p.submit(fn() { hits.push(1) }) // no
+}
+
+fn pool_blocking_global(p : thread::Pool) -> Unit {
+  let _ = p.submit_blocking(fn() { hits.push(1) }) // no
+}
+
+fn pool_submit_global_via_fn(p : thread::Pool) -> Unit {
+  let _ = p.submit(fn() { twice() }) // no
+}
+
+fn pool_blocking_global_via_package(p : thread::Pool) -> Unit {
+  let _ = p.submit_blocking(fn() { dep::touch() }) // no
+}
+
+fn pool_submit_named_fn(p : thread::Pool) -> Unit {
+  let _ = p.submit(work) // no
+}
+
+fn pool_blocking_named_fn_of_package(p : thread::Pool) -> Unit {
+  let _ = p.submit_blocking(dep::touch) // no
+}
+
+fn pool_submit_local_with_array(p : thread::Pool) -> Unit {
+  let a = [1]
+  let f = fn() { a.push(1) }
+  let _ = p.submit(f) // no
+}
+
+fn pool_blocking_local_with_global(p : thread::Pool) -> Unit {
+  let f = fn() { hits.push(1) }
+  let _ = p.submit_blocking(f) // no
+}
+
+fn pool_wrapper_array(p : thread::Pool) -> Unit {
+  let a = [1]
+  go_submit(p, fn() { a.push(1) }) // no
+}
+
+fn pool_blocking_wrapper_global(p : thread::Pool) -> Unit {
+  go_submit_blocking(p, fn() { hits.push(1) }) // no
+}
+
+fn pool_submit_tl_captured_local(p : thread::Pool) -> Unit {
+  let a = tl_buf
+  let _ = p.submit(fn() { a.push(1) }) // no
+}
+
+fn pool_blocking_tl_from_call(p : thread::Pool) -> Unit {
+  let _ = p.submit_blocking(tl_make_clo()) // no
+}
+
+fn pool_submit_tl_into_mutex(p : thread::Pool) -> Unit {
+  let m = Mutex::new([0])
+  let _ = p.submit(fn() { m.set(tl_buf) }) // no
+}
+
 pub fn main(world : World) -> Int {
   allowed(world)
   0
@@ -628,6 +803,8 @@ san() {
   [ "$_rc" = 0 ] || fail "san-rt.sh $1 (exit $_rc)"
   link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
   modes "$1" 20000 50
+  pool_link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
+  pool_modes "$1" 22 40
 }
 if san address "${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}" && [ "$LSAN" = 1 ]; then
   _rc=0
