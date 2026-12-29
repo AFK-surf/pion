@@ -4379,6 +4379,18 @@ fn wasm_ctx_func_sig_idx(ctx : WasmModCtx, fidx : Int) -> Int {
 }
 
 ///|
+fn wasm_ctx_w_arr_kind(ctx : WasmModCtx, sym : String) -> Int {
+  match ctx.frozen {
+    Some(fs) =>
+      match wasm_fmap_int_get(fs.w_arr_kinds, sym) {
+        Some(k) => k
+        None => 0
+      }
+    None => 0
+  }
+}
+
+///|
 fn wasm_intern_sig(ctx : WasmModCtx, param_tys : Array[Int], ret_ty : Int) -> Int {
   let key = wasm_sig_key(param_tys, ret_ty)
   match ctx.sig_map.get(key) {
@@ -5674,6 +5686,137 @@ fn wasm_try_emit_rotate(
 }
 
 ///|
+fn wasm_match_and_mask_const(fctx : WasmFnCtx, inst : WasmInst, mask : Int64) -> Option[String] {
+  if inst.op != "and" || inst.dst_ty != WASM_TY_I32 || inst.args.length() < 2 {
+    return None
+  }
+  match wasm_try_resolve_int_const(fctx, inst.args[1]) {
+    Some(c) if (c & 0xFFFFFFFFL) == mask => return Some(wasm_trim(inst.args[0]))
+    _ => ()
+  }
+  match wasm_try_resolve_int_const(fctx, inst.args[0]) {
+    Some(c) if (c & 0xFFFFFFFFL) == mask => Some(wasm_trim(inst.args[1]))
+    _ => None
+  }
+}
+
+///|
+fn wasm_match_shift_const(fctx : WasmFnCtx, inst : WasmInst, op : String, shift : Int64) -> Option[String] {
+  if inst.op != op || inst.dst_ty != WASM_TY_I32 || inst.args.length() < 2 {
+    return None
+  }
+  match wasm_try_resolve_int_const(fctx, inst.args[1]) {
+    Some(c) if (c & 31L) == shift => Some(wasm_trim(inst.args[0]))
+    _ => None
+  }
+}
+
+///|
+fn wasm_match_bswap_pair(fctx : WasmFnCtx, inst : WasmInst, is_hi : Bool) -> Option[String] {
+  if inst.op != "or" || inst.dst_ty != WASM_TY_I32 || inst.args.length() < 2 {
+    return None
+  }
+  let a = match wasm_fwd_inst_of(fctx, inst.args[0]) {
+    Some(x) => x
+    None => return None
+  }
+  let b = match wasm_fwd_inst_of(fctx, inst.args[1]) {
+    Some(x) => x
+    None => return None
+  }
+  let match_pair = fn(first : WasmInst, second : WasmInst) -> Option[String] {
+    if is_hi {
+      let x0 = match wasm_match_shift_const(fctx, first, "shl", 24L) {
+        Some(v) => v
+        None => return None
+      }
+      let t1 = match wasm_match_shift_const(fctx, second, "shl", 8L) {
+        Some(v) => v
+        None => return None
+      }
+      let t1i = match wasm_fwd_inst_of(fctx, t1) {
+        Some(v) => v
+        None => return None
+      }
+      let x1 = match wasm_match_and_mask_const(fctx, t1i, 65280L) {
+        Some(v) => v
+        None => return None
+      }
+      wasm_same_rot_base(fctx, x0, x1)
+    } else {
+      let t2 = match wasm_match_and_mask_const(fctx, first, 65280L) {
+        Some(v) => v
+        None => return None
+      }
+      let t2i = match wasm_fwd_inst_of(fctx, t2) {
+        Some(v) => v
+        None => return None
+      }
+      let x0 = match wasm_match_shift_const(fctx, t2i, "shr", 8L) {
+        Some(v) => v
+        None => return None
+      }
+      let x1 = match wasm_match_shift_const(fctx, second, "shr", 24L) {
+        Some(v) => v
+        None => return None
+      }
+      wasm_same_rot_base(fctx, x0, x1)
+    }
+  }
+  match match_pair(a, b) {
+    Some(x) => Some(x)
+    None => match_pair(b, a)
+  }
+}
+
+///|
+/// Fold the 9-op Wasm32 `bswap32` tree emitted by `qbe_emit_bswap32` into:
+/// `(rotr(x, 8) & 0xFF00FF00) | (rotl(x, 8) & 0x00FF00FF)` (5 ops, zero extra locals).
+fn wasm_try_emit_bswap32(
+  ctx : WasmModCtx,
+  fctx : WasmFnCtx,
+  code : Array[Int],
+  inst : WasmInst,
+) -> Bool {
+  if inst.dst_ty != WASM_TY_I32 || inst.op != "or" || inst.args.length() < 2 || !fctx.has_fwd {
+    return false
+  }
+  let i0 = match wasm_fwd_inst_of(fctx, inst.args[0]) {
+    Some(x) => x
+    None => return false
+  }
+  let i1 = match wasm_fwd_inst_of(fctx, inst.args[1]) {
+    Some(x) => x
+    None => return false
+  }
+  let matched = match (wasm_match_bswap_pair(fctx, i0, true), wasm_match_bswap_pair(fctx, i1, false)) {
+    (Some(xh), Some(xl)) => wasm_same_rot_base(fctx, xh, xl)
+    _ =>
+      match (wasm_match_bswap_pair(fctx, i1, true), wasm_match_bswap_pair(fctx, i0, false)) {
+        (Some(xh), Some(xl)) => wasm_same_rot_base(fctx, xh, xl)
+        _ => None
+      }
+  }
+  let x_op = match matched {
+    Some(x) if wasm_rot_is_safe_leaf(fctx, x) => x
+    _ => return false
+  }
+  wasm_emit_operand(ctx, fctx, code, x_op, WASM_TY_I32)
+  code.push(0x41); wasm_push_s32(code, 8)
+  code.push(0x78) // i32.rotr
+  code.push(0x41); wasm_push_s32(code, -16711936) // 0xFF00FF00
+  code.push(0x71) // i32.and
+  wasm_emit_operand(ctx, fctx, code, x_op, WASM_TY_I32)
+  code.push(0x41); wasm_push_s32(code, 8)
+  code.push(0x77) // i32.rotl
+  code.push(0x41); wasm_push_s32(code, 16711935) // 0x00FF00FF
+  code.push(0x71) // i32.and
+  code.push(0x72) // i32.or
+  fctx.last_ext_pos = -1
+  true
+}
+
+///|
 fn wasm_emit_pure_expr_stack(
   ctx : WasmModCtx,
   fctx : WasmFnCtx,
@@ -5772,7 +5915,7 @@ fn wasm_emit_pure_expr_stack(
     }
     return
   }
-  if wasm_try_emit_rotate(ctx, fctx, code, inst) {
+  if wasm_try_emit_rotate(ctx, fctx, code, inst) || wasm_try_emit_bswap32(ctx, fctx, code, inst) {
     return
   }
   // Pure integer binop: add/sub/mul/and/or/xor/shl/shr/sar
@@ -6554,6 +6697,104 @@ fn wasm_emit_inst(
         wasm_emit_set_local(fctx, code, inst.dst, WASM_TY_I64)
         fctx.last_set_pos = -1
         return false
+      }
+    }
+    if (tpm & 2) != 0 && callee.code_unit_at(0) == 36 && inst.dst.length() > 0 {
+      let wsym = slice_str(callee, 1, callee.length())
+      let wkind = wasm_ctx_w_arr_kind(ctx, wsym)
+      if wkind > 0 {
+        let want_args = if wkind == 4 { 3 } else { 2 }
+        let want_ret = if wkind == 5 { WASM_TY_I32 } else { WASM_TY_I64 }
+        let mut sig_ok = inst.args.length() == 1 + want_args && inst.arg_tys.length() == want_args && inst.dst_ty == want_ret
+        let mut wai = 0
+        while sig_ok && wai < want_args {
+          if inst.arg_tys[wai] != WASM_TY_I64 { sig_ok = false }
+          wai = wai + 1
+        }
+        if sig_ok {
+          let arr_lidx = if fctx.alloc_tmp_i32 >= 0 {
+            fctx.alloc_tmp_i32
+          } else {
+            let idx = wasm_fn_alloc_local(fctx, WASM_TY_I32)
+            fctx.alloc_tmp_i32 = idx
+            idx
+          }
+          let idx_str = wasm_rt_const_copy_or(fctx, wasm_trim(inst.args[2]))
+          let idx_v = if wkind != 4 { wasm_try_parse_nonneg_i32_const(idx_str) } else { -1L }
+          let elem_sz : Int64 = if wkind == 1 { 1L } else if wkind == 2 || wkind == 5 { 4L } else { 8L }
+          let elem_off : Int64 = if idx_v >= 0L { idx_v * elem_sz } else { -1L }
+          fctx.last_set_pos = -1
+          if idx_v >= 0L && elem_off <= 2147483647L {
+            // Constant non-negative index: fold bounds compare and memarg offset.
+            wasm_emit_operand(ctx, fctx, code, inst.args[1], WASM_TY_I64)
+            code.push(0xA7); code.push(0x22); wasm_push_u32(code, arr_lidx)
+            code.push(0x29); wasm_push_u32(code, 2); wasm_push_u32(code, 0) // len64
+            if idx_v == 0L {
+              code.push(0x50) // i64.eqz
+            } else {
+              code.push(0x42); wasm_push_s64(code, idx_v)
+              code.push(0x58) // i64.le_u
+            }
+            code.push(0x04); code.push(0x40); code.push(0x00); code.push(0x0B)
+            code.push(0x20); wasm_push_u32(code, arr_lidx)
+            code.push(0x29); wasm_push_u32(code, 2); wasm_push_u32(code, 24) // dp64
+            if wkind <= 3 {
+              if elem_off != 0L {
+                code.push(0x42); wasm_push_s64(code, elem_off)
+                code.push(0x7C) // i64.add
+              }
+            } else if wkind == 5 {
+              code.push(0xA7)
+              code.push(0x28); wasm_push_u32(code, 2); wasm_push_u32(code, elem_off.to_int())
+            } else {
+              code.push(0xA7)
+              code.push(0x29); wasm_push_u32(code, 2); wasm_push_u32(code, elem_off.to_int())
+            }
+          } else {
+            let idx_lidx = if fctx.push_tmp_i64 >= 0 {
+              fctx.push_tmp_i64
+            } else {
+              let idx = wasm_fn_alloc_local(fctx, WASM_TY_I64)
+              fctx.push_tmp_i64 = idx
+              idx
+            }
+            wasm_emit_operand(ctx, fctx, code, inst.args[1], WASM_TY_I64)
+            code.push(0xA7); code.push(0x21); wasm_push_u32(code, arr_lidx)
+            wasm_emit_operand(ctx, fctx, code, inst.args[2], WASM_TY_I64)
+            code.push(0x22); wasm_push_u32(code, idx_lidx)
+            code.push(0x20); wasm_push_u32(code, arr_lidx)
+            code.push(0x29); wasm_push_u32(code, 2); wasm_push_u32(code, 0) // len64
+            code.push(0x5A) // i64.ge_u(idx, len)
+            code.push(0x04); code.push(0x40); code.push(0x00); code.push(0x0B)
+            code.push(0x20); wasm_push_u32(code, arr_lidx)
+            code.push(0x29); wasm_push_u32(code, 2); wasm_push_u32(code, 24) // dp64
+            if wkind <= 4 {
+              code.push(0x20); wasm_push_u32(code, idx_lidx)
+              if wkind == 2 {
+                code.push(0x42); wasm_push_s64(code, 2L); code.push(0x86)
+              } else if wkind == 3 {
+                code.push(0x42); wasm_push_s64(code, 3L); code.push(0x86)
+              } else if wkind == 4 {
+                wasm_emit_operand(ctx, fctx, code, inst.args[3], WASM_TY_I64)
+                code.push(0x7E) // i64.mul
+              }
+              code.push(0x7C) // i64.add
+            } else {
+              code.push(0xA7)
+              code.push(0x20); wasm_push_u32(code, idx_lidx); code.push(0xA7)
+              code.push(0x41); wasm_push_s32(code, if wkind == 5 { 2 } else { 3 }); code.push(0x74)
+              code.push(0x6A) // i32.add
+              if wkind == 5 {
+                code.push(0x28); wasm_push_u32(code, 2); wasm_push_u32(code, 0)
+              } else {
+                code.push(0x29); wasm_push_u32(code, 2); wasm_push_u32(code, 0)
+              }
+            }
+          }
+          wasm_emit_set_local(fctx, code, inst.dst, want_ret)
+          fctx.last_set_pos = -1
+          return false
+        }
       }
     }
     if (tpm & 2) != 0 && callee == "$__pion_rtw2_sb_chk" && inst.args.length() == 5 && inst.dst.length() > 0 && inst.dst_ty == WASM_TY_I64 {
@@ -7359,7 +7600,7 @@ fn wasm_emit_inst(
         }
       }
     }
-    if wasm_try_emit_rotate(ctx, fctx, code, inst) {
+    if wasm_try_emit_rotate(ctx, fctx, code, inst) || wasm_try_emit_bswap32(ctx, fctx, code, inst) {
       wasm_emit_set_local(fctx, code, inst.dst, dty)
       return false
     }
@@ -9152,11 +9393,586 @@ fn wasm_compile_func(
 }
 
 ///|
+struct WasmBrCheck {
+  bi : Int
+  check_start : Int
+  n_temps : Int
+  obj : String
+  off : String
+  off_is_slot : Bool
+  load_idx : Int
+  load_sym : String
+  k : Int
+  width : Int
+  oob_lbl : String
+  ok_lbl : String
+  ok_idx : Int
+  len_sym : String
+  has_local_len : Bool
+  len_inst : WasmInst
+}
+
+///|
+fn wasm_unwrap_slot_load(
+  insts : Array[WasmInst],
+  limit : Int,
+  sym : String,
+  alloc_slots : Map[String, Bool],
+) -> (String, Bool, Int, String) {
+  let mut j = limit - 1
+  while j >= 0 {
+    let ins = insts[j]
+    if ins.dst == sym {
+      if ins.op == "loadsw" && ins.args.length() == 1 {
+        let s = wasm_trim(ins.args[0])
+        if alloc_slots.contains(s) {
+          return (s, true, j, sym)
+        }
+      }
+      return (sym, false, -1, sym)
+    }
+    j = j - 1
+  }
+  (sym, false, -1, sym)
+}
+
+///|
+fn wasm_parse_off_plus_k(
+  insts : Array[WasmInst],
+  limit : Int,
+  il_sym : String,
+  alloc_slots : Map[String, Bool],
+) -> Option[(String, Bool, Int, String, Int)] {
+  let mut i = limit - 1
+  while i >= 0 {
+    let ins = insts[i]
+    if ins.dst == il_sym {
+      if ins.op == "extsw" && ins.args.length() == 1 {
+        let src = wasm_trim(ins.args[0])
+        if src.length() > 0 && src.code_unit_at(0) == 37 {
+          let mut j = i - 1
+          while j >= 0 {
+            let ins2 = insts[j]
+            if ins2.dst == src {
+              if ins2.op == "add" && ins2.dst_ty == WASM_TY_I32 && ins2.args.length() == 2 {
+                let a0 = wasm_trim(ins2.args[0])
+                let a1 = wasm_trim(ins2.args[1])
+                let kv1 = wasm_try_parse_nonneg_i32_const(a1)
+                if a0.length() > 0 && a0.code_unit_at(0) == 37 && kv1 >= 0L && kv1 <= 1024L {
+                  let (b, is_slot, lidx, lsym) = wasm_unwrap_slot_load(insts, j, a0, alloc_slots)
+                  return Some((b, is_slot, lidx, lsym, kv1.to_int()))
+                }
+                let kv0 = wasm_try_parse_nonneg_i32_const(a0)
+                if a1.length() > 0 && a1.code_unit_at(0) == 37 && kv0 >= 0L && kv0 <= 1024L {
+                  let (b, is_slot, lidx, lsym) = wasm_unwrap_slot_load(insts, j, a1, alloc_slots)
+                  return Some((b, is_slot, lidx, lsym, kv0.to_int()))
+                }
+              } else if ins2.op == "loadsw" && ins2.args.length() == 1 {
+                let s = wasm_trim(ins2.args[0])
+                if alloc_slots.contains(s) {
+                  return Some((s, true, j, src, 0))
+                }
+              }
+              return Some((src, false, -1, src, 0))
+            }
+            j = j - 1
+          }
+          return Some((src, false, -1, src, 0))
+        }
+      }
+      return None
+    }
+    i = i - 1
+  }
+  None
+}
+
+///|
+fn wasm_match_br_check(
+  f : WasmFunc,
+  block_idx : Map[String, Int],
+  alloc_slots : Map[String, Bool],
+  hoisted_lens : Map[String, (String, WasmInst)],
+  bi : Int,
+) -> Option[WasmBrCheck] {
+  let insts = f.blocks[bi].insts
+  let n = insts.length()
+  if n < 6 {
+    return None
+  }
+  let jnz_i = insts[n - 1]
+  if jnz_i.op != "jnz" || jnz_i.args.length() != 3 {
+    return None
+  }
+  let oob_lbl = jnz_i.args[1]
+  let ok_lbl = jnz_i.args[2]
+  if oob_lbl == ok_lbl {
+    return None
+  }
+  let oob_idx = match block_idx.get(oob_lbl) {
+    Some(x) => x
+    None => return None
+  }
+  let ok_idx = match block_idx.get(ok_lbl) {
+    Some(x) => x
+    None => return None
+  }
+  if oob_idx == bi || ok_idx == bi || oob_idx == ok_idx {
+    return None
+  }
+  let oob_b = f.blocks[oob_idx]
+  if oob_b.insts.length() != 2 || oob_b.insts[1].op != "hlt" {
+    return None
+  }
+  let oc = oob_b.insts[0]
+  if oc.op != "call" || oc.dst.length() != 0 || oc.args.length() != 3 || oc.args[0] != "$pion_panic_oob" {
+    return None
+  }
+  let oob_i = insts[n - 2]
+  let comb_i = insts[n - 3]
+  let c0_i = insts[n - 4]
+  let rem_i = insts[n - 5]
+  let max_i = insts[n - 6]
+  if oob_i.op != "csltl" || oob_i.dst != jnz_i.args[0] || oob_i.args.length() != 2 || oob_i.args[1] != "0" {
+    return None
+  }
+  if comb_i.op != "or" || comb_i.dst_ty != WASM_TY_I64 || comb_i.dst != oob_i.args[0] || comb_i.args.length() != 2 {
+    return None
+  }
+  if c0_i.op != "or" || c0_i.dst_ty != WASM_TY_I64 || c0_i.args.length() != 2 {
+    return None
+  }
+  if rem_i.op != "sub" || rem_i.dst_ty != WASM_TY_I64 || rem_i.args.length() != 2 {
+    return None
+  }
+  let comb_ok = (comb_i.args[0] == c0_i.dst && comb_i.args[1] == rem_i.dst) ||
+    (comb_i.args[1] == c0_i.dst && comb_i.args[0] == rem_i.dst)
+  if !comb_ok {
+    return None
+  }
+  if max_i.op != "sub" || max_i.dst_ty != WASM_TY_I64 || max_i.args.length() != 2 {
+    return None
+  }
+  let w64 = wasm_try_parse_nonneg_i32_const(max_i.args[1])
+  if w64 < 1L || w64 > 8L {
+    return None
+  }
+  let len_sym = max_i.args[0]
+  let mut has_local_len = false
+  let mut obj = ""
+  let mut len_inst = max_i
+  if n >= 7 {
+    let li = insts[n - 7]
+    if li.op == "loadl" && li.dst_ty == WASM_TY_I64 && li.args.length() == 1 && li.dst == len_sym {
+      let o = wasm_trim(li.args[0])
+      if o.length() > 0 && o.code_unit_at(0) == 37 {
+        has_local_len = true
+        obj = o
+        len_inst = li
+      }
+    }
+  }
+  if !has_local_len {
+    match hoisted_lens.get(len_sym) {
+      Some((o, li)) => {
+        obj = o
+        len_inst = li
+      }
+      None => return None
+    }
+  }
+  let il_sym = rem_i.args[1]
+  if rem_i.args[0] != max_i.dst {
+    return None
+  }
+  let c0_ok = (c0_i.args[0] == il_sym && c0_i.args[1] == max_i.dst) ||
+    (c0_i.args[1] == il_sym && c0_i.args[0] == max_i.dst)
+  if !c0_ok || oc.args[1] != il_sym || oc.args[2] != len_sym {
+    return None
+  }
+  let check_start = if has_local_len { n - 7 } else { n - 6 }
+  let n_temps = if has_local_len { 6 } else { 5 }
+  let (off, off_is_slot, load_idx, load_sym, k) = match wasm_parse_off_plus_k(insts, check_start, il_sym, alloc_slots) {
+    Some(res) => res
+    None => return None
+  }
+  Some(WasmBrCheck::{
+    bi: bi,
+    check_start: check_start,
+    n_temps: n_temps,
+    obj: obj,
+    off: off,
+    off_is_slot: off_is_slot,
+    load_idx: load_idx,
+    load_sym: load_sym,
+    k: k,
+    width: w64.to_int(),
+    oob_lbl: oob_lbl,
+    ok_lbl: ok_lbl,
+    ok_idx: ok_idx,
+    len_sym: len_sym,
+    has_local_len: has_local_len,
+    len_inst: len_inst,
+  })
+}
+
+///|
+/// Return true if `[start, end)` of a block contains only pure instructions
+/// and loads (no stores outside non-escaped, non-`off`/`obj` alloc slots,
+/// no calls/blits/phis, and no defs of `obj`/`off`/`guard_sym`).
+fn wasm_br_range_pure(
+  insts : Array[WasmInst],
+  start : Int,
+  end : Int,
+  obj : String,
+  off : String,
+  guard_sym : String,
+  safe_alloc_slots : Map[String, Bool],
+) -> Bool {
+  let mut i = start
+  while i < end {
+    let op = insts[i].op
+    let dst = insts[i].dst
+    if op == "storel" || op == "storew" || op == "storeh" || op == "storeb" ||
+      op == "stores" || op == "stored" {
+      if insts[i].args.length() < 2 {
+        return false
+      }
+      let target = wasm_trim(insts[i].args[1])
+      if !safe_alloc_slots.contains(target) || target == obj || target == off {
+        return false
+      }
+    } else if op == "blit" || op == "call" || op == "phi" ||
+      op == "jmp" || op == "jnz" || op == "jtbl" || op == "ret" || op == "hlt" {
+      return false
+    }
+    if dst == obj || dst == off || (guard_sym.length() > 0 && dst == guard_sym) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Collect entry-block `alloc*` slots that never escape (used only as the
+/// address operand of scalar loads/stores, never passed to calls, blits,
+/// pointer arithmetic, or stored as a value) and are defined once.
+fn wasm_collect_safe_alloc_slots(f : WasmFunc) -> Map[String, Bool] {
+  let slots : Map[String, Bool] = Map([])
+  let def_cnt : Map[String, Int] = Map([])
+  let b0 = f.blocks[0].insts
+  let mut i = 0
+  while i < b0.length() {
+    let ins = b0[i]
+    if (ins.op == "alloc4" || ins.op == "alloc8" || ins.op == "alloc16") && ins.dst.length() > 0 {
+      slots.set(ins.dst, true)
+    }
+    i = i + 1
+  }
+  if slots.length() == 0 {
+    return slots
+  }
+  let mut bi = 0
+  while bi < f.blocks.length() {
+    let ins_arr = f.blocks[bi].insts
+    i = 0
+    while i < ins_arr.length() {
+      let ins = ins_arr[i]
+      if ins.dst.length() > 0 && slots.contains(ins.dst) {
+        let prev = match def_cnt.get(ins.dst) {
+          Some(c) => c
+          None => 0
+        }
+        def_cnt.set(ins.dst, prev + 1)
+      }
+      let op = ins.op
+      let is_scalar_load = op == "loadsw" || op == "loadw" || op == "loaduw" ||
+        op == "loadl" || op == "loads" || op == "loadd"
+      let is_scalar_store = op == "storew" || op == "storel" || op == "stores" || op == "stored"
+      let mut ai = 0
+      while ai < ins.args.length() {
+        let arg = wasm_trim(ins.args[ai])
+        if slots.contains(arg) {
+          let ok = (is_scalar_load && ai == 0) || (is_scalar_store && ai == 1)
+          if !ok {
+            slots.set(arg, false)
+          }
+        }
+        ai = ai + 1
+      }
+      i = i + 1
+    }
+    bi = bi + 1
+  }
+  let safe : Map[String, Bool] = Map([])
+  let keys = slots.keys()
+  let mut ki = 0
+  while ki < keys.length() {
+    let k = keys[ki]
+    let alive = match slots.get(k) {
+      Some(v) => v
+      None => false
+    }
+    let dc = match def_cnt.get(k) {
+      Some(c) => c
+      None => 0
+    }
+    if alive && dc == 1 {
+      safe.set(k, true)
+    }
+    ki = ki + 1
+  }
+  safe
+}
+
+///|
+/// Return true if any of the `n_temps` check temps `[start, start+n_temps)` are referenced
+/// outside the check itself (within `bi` or any other block except dead `oob`).
+fn wasm_br_temps_escape(
+  f : WasmFunc,
+  bi : Int,
+  check_start : Int,
+  n_temps : Int,
+  skip_oob : String,
+) -> Bool {
+  let insts = f.blocks[bi].insts
+  let ts : Array[String] = []
+  let mut ti = 0
+  while ti < n_temps {
+    ts.push(insts[check_start + ti].dst)
+    ti = ti + 1
+  }
+  let mut b = 0
+  while b < f.blocks.length() {
+    let lbl = f.blocks[b].label
+    if lbl != skip_oob {
+      let ins_arr = f.blocks[b].insts
+      let mut i = 0
+      while i < ins_arr.length() {
+        if !(b == bi && i >= check_start) {
+          let ins = ins_arr[i]
+          let mut a = 0
+          while a < ins.args.length() {
+            let arg = ins.args[a]
+            let mut k = 0
+            while k < n_temps {
+              if arg == ts[k] {
+                return true
+              }
+              k = k + 1
+            }
+            a = a + 1
+          }
+        }
+        i = i + 1
+      }
+    }
+    b = b + 1
+  }
+  false
+}
+
+///|
+/// Coalesce maximal linear chains of `Bytes::read_*` bounds checks (same
+/// `obj`, base `off`, and `width`, separated only by pure ops/loads, single
+/// predecessor) into a single overflow-safe bounds check at the chain head.
+fn wasm_coalesce_bytes_read_checks(f : WasmFunc) -> Unit {
+  let nb = f.blocks.length()
+  if nb < 4 {
+    return
+  }
+  let block_idx : Map[String, Int] = Map([])
+  let mut bi = 0
+  while bi < nb {
+    block_idx.set(f.blocks[bi].label, bi)
+    bi = bi + 1
+  }
+  let pred_cnt : Array[Int] = []
+  let visited : Array[Bool] = []
+  bi = 0
+  while bi < nb {
+    pred_cnt.push(if bi == 0 { 1 } else { 0 })
+    visited.push(false)
+    bi = bi + 1
+  }
+  bi = 0
+  while bi < nb {
+    let insts = f.blocks[bi].insts
+    let n = insts.length()
+    if n > 0 {
+      let term = insts[n - 1]
+      if term.op == "jmp" && term.args.length() == 1 {
+        match block_idx.get(term.args[0]) {
+          Some(t) => pred_cnt[t] = pred_cnt[t] + 1
+          None => ()
+        }
+      } else if term.op == "jnz" && term.args.length() == 3 {
+        match block_idx.get(term.args[1]) {
+          Some(t) => pred_cnt[t] = pred_cnt[t] + 1
+          None => ()
+        }
+        match block_idx.get(term.args[2]) {
+          Some(t) => pred_cnt[t] = pred_cnt[t] + 1
+          None => ()
+        }
+      } else if term.op == "jtbl" {
+        let mut ai = 1
+        while ai < term.args.length() {
+          match block_idx.get(term.args[ai]) {
+            Some(t) => pred_cnt[t] = pred_cnt[t] + 1
+            None => ()
+          }
+          ai = ai + 1
+        }
+      }
+    }
+    bi = bi + 1
+  }
+
+  let empty_tys : Array[Int] = []
+  let safe_alloc_slots = wasm_collect_safe_alloc_slots(f)
+  let hoisted_lens : Map[String, (String, WasmInst)] = Map([])
+  let b0_insts = f.blocks[0].insts
+  let mut ai0 = 0
+  while ai0 < b0_insts.length() {
+    let ins0 = b0_insts[ai0]
+    if ins0.op == "loadl" && ins0.dst_ty == WASM_TY_I64 && ins0.args.length() == 1 && ins0.dst.length() > 0 {
+      let o = wasm_trim(ins0.args[0])
+      if o.length() > 0 && o.code_unit_at(0) == 37 {
+        hoisted_lens.set(ins0.dst, (o, ins0))
+      }
+    }
+    ai0 = ai0 + 1
+  }
+  bi = 0
+  while bi < nb {
+    if !visited[bi] {
+      match wasm_match_br_check(f, block_idx, safe_alloc_slots, hoisted_lens, bi) {
+        Some(head) => {
+          let chain : Array[WasmBrCheck] = [head]
+          visited[bi] = true
+          let head_ok = !head.off_is_slot ||
+            (head.load_idx >= 0 &&
+              wasm_br_range_pure(
+                f.blocks[head.bi].insts,
+                head.load_idx + 1,
+                head.check_start,
+                head.obj,
+                head.off,
+                head.load_sym,
+                safe_alloc_slots,
+              ))
+          let mut cur = head
+          while head_ok && pred_cnt[cur.ok_idx] == 1 && !visited[cur.ok_idx] {
+            let nxt_idx = cur.ok_idx
+            match wasm_match_br_check(f, block_idx, safe_alloc_slots, hoisted_lens, nxt_idx) {
+              Some(nxt) if nxt.obj == head.obj && nxt.off == head.off &&
+                nxt.off_is_slot == head.off_is_slot && nxt.width == head.width &&
+                wasm_br_range_pure(
+                  f.blocks[nxt_idx].insts,
+                  0,
+                  nxt.check_start,
+                  head.obj,
+                  head.off,
+                  if head.off_is_slot { head.load_sym } else { "" },
+                  safe_alloc_slots,
+                ) => {
+                chain.push(nxt)
+                visited[nxt_idx] = true
+                cur = nxt
+              }
+              _ => break
+            }
+          }
+          if chain.length() >= 2 {
+            let mut k_min = chain[0].k
+            let mut k_max = chain[0].k
+            let mut ci = 1
+            while ci < chain.length() {
+              let ck = chain[ci].k
+              if ck < k_min { k_min = ck }
+              if ck > k_max { k_max = ck }
+              ci = ci + 1
+            }
+            let diff = k_max - k_min
+            let span = diff + head.width
+            let max_start = 2147483647 - diff
+            if k_min >= 0 && diff > 0 && k_max <= 1024 && max_start >= 0 &&
+              !wasm_br_temps_escape(f, head.bi, head.check_start, head.n_temps, head.oob_lbl) {
+              let mut tails_ok = true
+              ci = 1
+              while ci < chain.length() {
+                if wasm_br_temps_escape(f, chain[ci].bi, chain[ci].check_start, chain[ci].n_temps, chain[ci].oob_lbl) {
+                  tails_ok = false
+                  break
+                }
+                ci = ci + 1
+              }
+              if tails_ok {
+                let hb = f.blocks[head.bi].insts
+                let pfx = "%__wcb_" + head.bi.to_string() + "_"
+                let base_s = if head.off_is_slot { head.load_sym } else { head.off }
+                let om_s = if k_min == 0 { base_s } else { pfx + "om" }
+                let ou_s = pfx + "ou"
+                let end_s = pfx + "end"
+                let lim_s = pfx + "lim"
+                let len_s = pfx + "len"
+                let bad_s = pfx + "bad"
+                let new_h : Array[WasmInst] = []
+                let mut hi = 0
+                while hi < head.check_start {
+                  new_h.push(hb[hi])
+                  hi = hi + 1
+                }
+                if head.has_local_len {
+                  new_h.push(head.len_inst)
+                }
+                if k_min != 0 {
+                  new_h.push(WasmInst::{ dst: om_s, dst_ty: WASM_TY_I32, op: "add", args: [base_s, k_min.to_string()], arg_tys: empty_tys })
+                }
+                new_h.push(WasmInst::{ dst: ou_s, dst_ty: WASM_TY_I64, op: "extuw", args: [om_s], arg_tys: empty_tys })
+                new_h.push(WasmInst::{ dst: end_s, dst_ty: WASM_TY_I64, op: "add", args: [ou_s, span.to_string()], arg_tys: empty_tys })
+                new_h.push(WasmInst::{ dst: lim_s, dst_ty: WASM_TY_I32, op: "cugtw", args: [om_s, max_start.to_string()], arg_tys: empty_tys })
+                new_h.push(WasmInst::{ dst: len_s, dst_ty: WASM_TY_I32, op: "csgtl", args: [end_s, head.len_sym], arg_tys: empty_tys })
+                new_h.push(WasmInst::{ dst: bad_s, dst_ty: WASM_TY_I32, op: "or", args: [lim_s, len_s], arg_tys: empty_tys })
+                new_h.push(WasmInst::{ dst: "", dst_ty: WASM_TY_VOID, op: "jnz", args: [bad_s, head.oob_lbl, head.ok_lbl], arg_tys: empty_tys })
+                f.blocks[head.bi] = WasmBlock::{ label: f.blocks[head.bi].label, insts: new_h }
+
+                ci = 1
+                while ci < chain.length() {
+                  let ch = chain[ci]
+                  let cb = f.blocks[ch.bi].insts
+                  let new_c : Array[WasmInst] = []
+                  let mut ki = 0
+                  while ki < ch.check_start {
+                    new_c.push(cb[ki])
+                    ki = ki + 1
+                  }
+                  new_c.push(WasmInst::{ dst: "", dst_ty: WASM_TY_VOID, op: "jmp", args: [ch.ok_lbl], arg_tys: empty_tys })
+                  f.blocks[ch.bi] = WasmBlock::{ label: f.blocks[ch.bi].label, insts: new_c }
+                  ci = ci + 1
+                }
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    bi = bi + 1
+  }
+}
+
+///|
 fn wasm_compile_func_checked(
   ctx : WasmModCtx,
   f : WasmFunc,
   cached_loop_end : Option[Array[Int]],
 ) -> (Array[Int], String) {
+  if (wasm_ctx_trap_panic_mask(ctx) & 2) != 0 {
+    wasm_coalesce_bytes_read_checks(f)
+  }
   let rt = wasm_rt_new()
   let extra_local_tys : Array[Int] = []
   let n_params = f.param_names.length()
