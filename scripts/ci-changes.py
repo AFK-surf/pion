@@ -44,6 +44,11 @@ WIN_PREFIXES = (
     "benchmarks/example-size.tsv",
 )
 WIN_TOKEN_RE = re.compile(r"(?:^|[^a-z])(?:win(?:32|64|dows)?|coff|msvc|mingw)(?:[^a-z]|$)")
+# Shared csrc/*.h headers (including std/ioerr/csrc/pion_ioerr.h, whose dir has
+# no *_win.c) are included by *_win.c across packages; keep pure path matching
+# so sparse checkouts and `git show <base>:...` give deterministic results.
+CSRC_HEADER_RE = re.compile(r"(?:^|/)csrc/(.*\.h)\Z")
+NON_WIN_HEADER_RE = re.compile(r"(?:^|[^a-z])(?:linux|posix|darwin|macos|android|ios)(?:[^a-z]|$)")
 ARM64_PREFIXES = (
     "runtime/",
     "vendor/qbe/",
@@ -110,6 +115,9 @@ def win_sensitive(paths):
             return True
         low = p.lower()
         if WIN_TOKEN_RE.search(low):
+            return True
+        m = CSRC_HEADER_RE.search(low)
+        if m and not NON_WIN_HEADER_RE.search(m.group(1)):
             return True
     return False
 
@@ -479,6 +487,23 @@ def self_test():
         (["scripts/check-example-size.sh"], True),
         (["benchmarks/example-size.tsv"], True),
         (["std/fs/csrc/fs_win.c"], True),
+        (["std/thread/csrc/thread_common.h"], True),
+        (["std/ioerr/csrc/pion_ioerr.h"], True),
+        (["std/udp/csrc/udp_common.h"], True),
+        (["std/fs/csrc/fs_scratch.h"], True),
+        (["std/dial/csrc/dial_internal.h"], True),
+        (["std/tls/csrc/tls_abi.h"], True),
+        (["std/os/e2e/app/csrc/group_common.h"], True),
+        (["std/foo/csrc/foo_win_linux.h"], True),
+        (["std/foo/csrc/foo_common.H"], True),
+        (["std/foo/csrc/foo_linux.c"], False),
+        (["std/foo/csrc/foo_linux.h"], False),
+        (["std/foo/csrc/foo_posix.h"], False),
+        (["std/foo/csrc/sub/linux/common.h"], False),
+        (["std/os/csrc/os_darwin.h"], False),
+        (["examples/common.h"], False),
+        (["std/foo/my_csrc/common.h"], False),
+        (["std/foo/csrc/common.h\nbar"], False),
         (["tests/e2e/p120_win64_xmm_callee_saved/driver.c"], True),
         (["tests/e2e/p124_arm64_win/driver.c"], True),
         (["compiler/src/core/COFF_emit.pion"], True),
