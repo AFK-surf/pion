@@ -2150,3 +2150,102 @@ test "drv_git_co_has_manifest evicts missing probes from drv_canon_cache" (w : W
   assert_eq(n, 0)
   drv_rm_rf(w, root)
 }
+
+///|
+test "drv_find_prebuilt_simd_rt_lib isolates explicit PION_RT_LIB from host fallback" (w : World) {
+  let root = cas_batch_test_dir(w)
+  let host_target = drv_host_native_target(w)
+  let is_msvc = drv_win_seh(w, host_target)
+  let simd_syms : Array[String] = [
+    "pion_simd_i8_dot",
+    "pion_simd_fill_rgba8",
+    "pion_simd_strip_line4",
+    "pion_simd_lerp_f32",
+    "pion_simd_find_ctrl_or2_bytes",
+    "pion_simd_crc32_ieee_bytes",
+    "pion_simd_crc32c_bytes",
+  ]
+  let fake_simd = nl_test_gnu_symtab_ar("/               ", 4, simd_syms, 0, simd_syms.length(), false)
+  let custom_dir = drv_join_path(root, "custom")
+  let custom_rt = drv_join_path(custom_dir, "libpionrt.a")
+  let sib_dir = drv_join_path(root, "sibling")
+  let sib_rt = drv_join_path(sib_dir, "libpionrt.a")
+  let sib_simd = drv_join_path(sib_dir, "libpionrt_simd.a")
+  let ovr_simd = drv_join_path(root, "override_simd.a")
+  let work_dir = drv_join_path(root, "work")
+  let work_out = drv_join_path(work_dir, "out")
+  let work_simd = drv_join_path(work_out, "libpionrt_simd.a")
+  assert(fs_mkdir_p(w, custom_dir))
+  assert(fs_mkdir_p(w, sib_dir))
+  assert(fs_mkdir_p(w, work_out))
+  assert(fs_write(w, custom_rt, "") is Ok(_))
+  assert(fs_write(w, sib_rt, "") is Ok(_))
+  assert(fs_write_bytes(w, sib_simd, fake_simd) is Ok(_))
+  assert(fs_write_bytes(w, ovr_simd, fake_simd) is Ok(_))
+  assert(fs_write_bytes(w, work_simd, fake_simd) is Ok(_))
+  nl_test_with_env(w, ["PION_RT_LIB", "PION_RT_SIMD_LIB"], ["PION_RT_LIB", "PION_RT_SIMD_LIB"], fn() -> Unit {
+    if !is_msvc {
+      drv_setenv("PION_RT_LIB", custom_rt)
+      assert_eq(drv_find_prebuilt_simd_rt_lib(w, host_target, custom_rt), "")
+      assert_eq(drv_resolve_simd_rt_lib(w, host_target, custom_rt, allow_build=false), "")
+      let st = drv_simd_rt_status(w, host_target, custom_rt, "", true)
+      assert_eq(st.mode, "scalar_fallback")
+      assert(!st.exists)
+      assert(drv_find_substr(st.reason, "host fallback disabled", 0) >= 0)
+      if unsafe { c_cli_is_windows() } == 0 {
+        let pionc = ws_test_pionc(w)
+        if fs_exists(w, pionc) {
+          let doc_out = drv_join_path(root, "doctor.json")
+          let (rc, _detail) = drv_exec_tool(
+            w,
+            [
+              "/bin/sh",
+              "-c",
+              "cd \"$1\" && env -u PION_RT_SIMD_LIB PION_RT_LIB=\"$2\" \"$3\" doctor --json > \"$4\"",
+              "_",
+              work_dir,
+              custom_rt,
+              pionc,
+              doc_out,
+            ],
+            true,
+          )
+          assert_eq(rc, 0)
+          let doc = match fs_read(w, doc_out) {
+            Ok(s) => s
+            Err(_) => ""
+          }
+          assert(doc.length() > 0)
+          assert(drv_find_substr(doc, "\"simd_mode\":\"scalar_fallback\"", 0) >= 0)
+          assert(drv_find_substr(doc, "host fallback disabled", 0) >= 0)
+        }
+      }
+      drv_setenv("PION_RT_LIB", sib_rt)
+      assert_eq(drv_find_prebuilt_simd_rt_lib(w, host_target, sib_rt), sib_simd)
+      assert_eq(drv_resolve_simd_rt_lib(w, host_target, sib_rt, allow_build=false), sib_simd)
+      drv_unsetenv("PION_RT_LIB")
+      if fs_exists(w, "out/libpionrt_simd.a") {
+        assert(drv_find_prebuilt_simd_rt_lib(w, host_target, custom_rt).length() > 0)
+      }
+    }
+    drv_setenv("PION_RT_LIB", sib_rt)
+    drv_setenv("PION_RT_SIMD_LIB", ovr_simd)
+    assert_eq(drv_find_prebuilt_simd_rt_lib(w, host_target, sib_rt), ovr_simd)
+    assert_eq(drv_resolve_simd_rt_lib(w, host_target, sib_rt, allow_build=false), ovr_simd)
+  })
+  drv_rm_rf(w, root)
+}
+
+///|
+test "drv_simd_rt_cflags pins amd64_sysv baseline except zig cc" (_w : World) {
+  let amd64_cf = drv_simd_rt_cflags("amd64_sysv", false, false, "pion_simd_bytes.c")
+  assert(nl_test_has_arg(amd64_cf, "-march=x86-64"))
+  let amd64_zig = drv_simd_rt_cflags("amd64_sysv", false, false, "pion_simd_bytes.c", is_zig_cc=true)
+  assert(!nl_test_has_arg(amd64_zig, "-march=x86-64"))
+  let arm64_cf = drv_simd_rt_cflags("arm64", false, false, "pion_simd_bytes.c")
+  assert(!nl_test_has_arg(arm64_cf, "-march=x86-64"))
+  let apple_cf = drv_simd_rt_cflags("arm64_apple", false, false, "pion_simd_bytes.c")
+  assert(!nl_test_has_arg(apple_cf, "-march=x86-64"))
+  let win_cf = drv_simd_rt_cflags("amd64_win", true, false, "pion_simd_bytes.c")
+  assert(!nl_test_has_arg(win_cf, "-march=x86-64"))
+}
