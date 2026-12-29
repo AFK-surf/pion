@@ -39,7 +39,7 @@ QBE_SAN_PRODUCERS = (
     QBE_SAN + "arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-",
 )
 QBE_SAN_KEY = re.compile(re.escape(QBE_SAN) + r"(x86_64-v2|arm64-v1)-(" + HEX + r")-[0-9a-f]{16}")
-LEAN_TOOLCHAIN = "lean-toolchain-v1-"
+LEAN_TOOLCHAIN = "lean-toolchain-v2-"
 LEAN_TOOLCHAIN_KEY = re.compile(
     re.escape(LEAN_TOOLCHAIN) + HEX
     + r"-([A-Za-z0-9]+-[A-Za-z0-9]+)-v[0-9.]+-[0-9a-f]{40}-(" + HEX + r")")
@@ -62,7 +62,8 @@ RETIRED = re.compile(
     + r"|cross-zig-0\.17\.1-linux-x64-prep-v5-" + HEX + r"-(?:full|part)-[0-9a-f]{16}"
     + r"|pion-site-tc-linux-x64-" + HEX
     + r"|qbe-san-linux-x86_64-v1-" + HEX + r"-[0-9a-f]{16}"
-    + r"|lean-proof-v[34]-" + HEX + "-" + HEX + r"-[A-Za-z0-9]+-[A-Za-z0-9]+-v[0-9.]+-[0-9a-f]{40}-" + HEX)
+    + r"|lean-proof-v[34]-" + HEX + "-" + HEX + r"-[A-Za-z0-9]+-[A-Za-z0-9]+-v[0-9.]+-[0-9a-f]{40}-" + HEX
+    + r"|lean-toolchain-v1-" + HEX + r"-[A-Za-z0-9]+-[A-Za-z0-9]+-v[0-9.]+-[0-9a-f]{40}-" + HEX)
 ROLLING = re.compile(re.escape(ZIG) + "(" + "|".join(LANES) + ")-v5-("
                      + HEX + r")-(?:(full|part)-)?[0-9a-f]{16}")
 
