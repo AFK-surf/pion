@@ -3167,6 +3167,172 @@ fn tc_note_mut_captures(tc : TypeChecker, env : Env, sp : Span, params : Array[P
 }
 
 ///|
+fn closure_param_is_refineable(p : Param, pty : Ty) -> Bool {
+  p.name != "_" &&
+    p.span.line > 0 &&
+    match p.ty {
+      TyMissing(_) =>
+        match pty {
+          TError => false
+          _ => ty_has_unresolved(pty)
+        }
+      _ => false
+    }
+}
+
+///|
+/// Runs one discovery pass over a closure body to refine unannotated parameters
+/// whose initial expected types still contain unresolved holes, leaving outer
+/// `env` fields and scopes balanced. Callers must wrap with
+/// `tc_retry_mark`, `closure_retry_depth + 1`, and `record_types = false` /
+/// `record_analyze = false`, then roll back with `tc_retry_undo` and restore
+/// those flags unconditionally.
+fn check_closure_discover_ptys(
+  tc : TypeChecker,
+  env : Env,
+  params : Array[Param],
+  ptys : Array[Ty],
+  refine_param_idxs : Array[Int],
+  body : Array[Stmt],
+  ret_ty : Ty,
+  clo_soft_ret : Option[Ty],
+  clo_soft_pair : Bool,
+  is_once_clo : Bool,
+  body_exp : Option[Ty],
+  body_soft : Bool,
+  body_soft_pair : Bool,
+) -> Array[Ty] {
+  let saved_ret_ty = env.ret_ty
+  let saved_inferred_ret = env.inferred_ret
+  let saved_soft_ret = env.soft_ret_ty
+  let saved_soft_pair = env.soft_ret_pair
+  let saved_closure_floor = env.closure_scope_floor
+  let saved_loop_depth = env.in_loop_depth
+  let saved_repeat_depth = env.uniq_repeat_depth
+  let saved_in_bench_top = env.in_bench_top
+  let saved_in_bench_loop = env.in_bench_loop
+  let saved_in_def_expr = env.in_default_expr
+  let saved_guard_kind = env.unsafe_guard_kind
+  let saved_guard_span = env.unsafe_guard_span
+  let saved_unsafe = env.in_unsafe
+  let saved_unsafe_hit = env.unsafe_block_hit
+  let saved_store_returns = env.mutex_store_returns
+  let saved_open_rets = env.open_rets
+  let saved_mutex_takes = env.mutex_takes
+  let saved_mutex_ret_fresh = env.mutex_ret_fresh
+  let saved_move_fix_cands = env.move_fix_cands
+  let saved_last_expr_fresh = env.last_expr_fresh
+  let saved_last_expr_send_clo = env.last_expr_send_clo
+  let saved_last_expr_pure_send_clo = env.last_expr_pure_send_clo
+  let saved_children_all_fresh = env.children_all_fresh
+  let saved_children_all_lit_fresh = env.children_all_lit_fresh
+  let saved_pat_bind_fresh = env.pat_bind_fresh
+  let saved_last_ident_move_ok = env.last_ident_move_ok
+  let saved_last_ident_move_sc = env.last_ident_move_sc
+  let saved_branch_depth = env.branch_depth
+  let saved_uniq_last_recv_ty = env.uniq_last_recv_ty
+  let saved_next_clo_immediate = env.next_clo_immediate
+  env.ret_ty = ret_ty
+  env.inferred_ret = None
+  env.soft_ret_ty = clo_soft_ret
+  env.soft_ret_pair = clo_soft_pair
+  env.closure_scope_floor = env_depth(env)
+  env.in_loop_depth = 0
+  if !is_once_clo {
+    env.uniq_repeat_depth = env.uniq_repeat_depth + 1
+  }
+  env.in_bench_top = false
+  env.in_bench_loop = false
+  env.in_default_expr = false
+  env.in_unsafe = false
+  if tc.collect_unsafe_sites {
+    env.unsafe_guard_kind = ""
+    env.unsafe_guard_span = span_empty()
+  }
+  env.unsafe_block_hit = false
+  env.mutex_store_returns = None
+  env.open_rets = []
+  env.move_fix_cands = None
+  env_push(env)
+  let refine_param_keys : Array[Int64] = []
+  let mut ri = 0
+  let mut j = 0
+  while j < params.length() {
+    let mut pty_def = ptys[j]
+    if env.in_no_io && tc_no_io_carries_world(tc, ptys[j]) {
+      pty_def = TError
+    }
+    if ri < refine_param_idxs.length() && refine_param_idxs[ri] == j {
+      if !(pty_def is TError) {
+        let rk = span_idx_intern_base(tc.span_idx, params[j].span)
+        env_define_param_at(env, params[j].name, pty_def, false, params[j].span)
+        tc.closure_param_refine.set(rk, pty_def)
+        refine_param_keys.push(rk)
+      } else {
+        refine_param_keys.push(-1L)
+        env_define_param(env, params[j].name, pty_def, false, params[j].span.line)
+      }
+      ri = ri + 1
+    } else {
+      env_define_param(env, params[j].name, pty_def, false, params[j].span.line)
+    }
+    j = j + 1
+  }
+  if tys_hold_scope(ptys) { tc.scope_live = true }
+  let _ = check_stmts_ex(tc, env, body, body_exp, true, soft_exp=body_soft, soft_pair=body_soft_pair)
+  let next_ptys : Array[Ty] = []
+  let mut ki = 0
+  while ki < refine_param_idxs.length() {
+    let rj = refine_param_idxs[ki]
+    let rk = refine_param_keys[ki]
+    if rk >= 0L {
+      match tc.closure_param_refine.get(rk) {
+        Some(rty) => next_ptys.push(rty)
+        None => next_ptys.push(ptys[rj])
+      }
+      tc.closure_param_refine.remove(rk)
+    } else {
+      next_ptys.push(ptys[rj])
+    }
+    ki = ki + 1
+  }
+  env_pop(env)
+  env.closure_scope_floor = saved_closure_floor
+  env.in_loop_depth = saved_loop_depth
+  env.uniq_repeat_depth = saved_repeat_depth
+  env.in_bench_top = saved_in_bench_top
+  env.in_bench_loop = saved_in_bench_loop
+  env.in_default_expr = saved_in_def_expr
+  env.in_unsafe = saved_unsafe
+  if tc.collect_unsafe_sites {
+    env.unsafe_guard_kind = saved_guard_kind
+    env.unsafe_guard_span = saved_guard_span
+  }
+  env.unsafe_block_hit = saved_unsafe_hit
+  env.ret_ty = saved_ret_ty
+  env.inferred_ret = saved_inferred_ret
+  env.soft_ret_ty = saved_soft_ret
+  env.soft_ret_pair = saved_soft_pair
+  env.mutex_store_returns = saved_store_returns
+  env.open_rets = saved_open_rets
+  env.mutex_takes = saved_mutex_takes
+  env.mutex_ret_fresh = saved_mutex_ret_fresh
+  env.move_fix_cands = saved_move_fix_cands
+  env.last_expr_fresh = saved_last_expr_fresh
+  env.last_expr_send_clo = saved_last_expr_send_clo
+  env.last_expr_pure_send_clo = saved_last_expr_pure_send_clo
+  env.children_all_fresh = saved_children_all_fresh
+  env.children_all_lit_fresh = saved_children_all_lit_fresh
+  env.pat_bind_fresh = saved_pat_bind_fresh
+  env.last_ident_move_ok = saved_last_ident_move_ok
+  env.last_ident_move_sc = saved_last_ident_move_sc
+  env.branch_depth = saved_branch_depth
+  env.uniq_last_recv_ty = saved_uniq_last_recv_ty
+  env.next_clo_immediate = saved_next_clo_immediate
+  next_ptys
+}
+
+///|
 /// `check_expr_inner` arm for `EClosure`, outlined so the dispatcher keeps a small
 /// stack frame (deep `else if` / nested-expression recursion re-enters it per level).
 fn check_closure_expr(
@@ -3191,6 +3357,8 @@ fn check_closure_expr(
   env.next_clo_soft_ret = None
   let next_soft_pair = env.next_clo_soft_pair
   env.next_clo_soft_pair = false
+  let is_once_clo = env.next_clo_once
+  env.next_clo_once = false
   let cl_cache_key = if mutex_callback || env.region_st is Some(_) || next_soft_ret is Some(_) {
     None
   } else {
@@ -3282,13 +3450,111 @@ fn check_closure_expr(
   let saved_soft_pair = env.soft_ret_pair
   let clo_soft_ret = if !has_explicit_ret { next_soft_ret } else { None }
   let clo_soft_pair = clo_soft_ret is Some(_) && next_soft_pair
+  let clo_ret_ty = match ret_opt {
+    Some(r) => r
+    None => TError
+  }
+  let (body_exp, body_soft, body_soft_pair) = match clo_soft_ret {
+    Some(sr) =>
+      if clo_soft_pair {
+        match ret_opt {
+          Some(TTuple(ts)) if ts.length() == 2 => (Some(TTuple([ts[0], sr])), true, true)
+          _ => (ret_opt, false, false)
+        }
+      } else {
+        (Some(sr), true, false)
+      }
+    None => (ret_opt, false, false)
+  }
+  if tc.closure_retry_depth == 0 {
+    let mut has_refine = false
+    let mut rpi = 0
+    while rpi < params.length() {
+      if closure_param_is_refineable(params[rpi], ptys[rpi]) && !(env.in_no_io && tc_no_io_carries_world(tc, ptys[rpi])) {
+        has_refine = true
+        break
+      }
+      rpi = rpi + 1
+    }
+    if has_refine {
+      let discover_idxs : Array[Int] = []
+      while rpi < params.length() {
+        if closure_param_is_refineable(params[rpi], ptys[rpi]) && !(env.in_no_io && tc_no_io_carries_world(tc, ptys[rpi])) {
+          discover_idxs.push(rpi)
+        }
+        rpi = rpi + 1
+      }
+      let mut round = 0
+      let mut cur_refine = discover_idxs
+      while round < 4 && cur_refine.length() > 0 {
+        let saved_region = env.region_st
+        let saved_scope_live = tc.scope_live
+        let saved_record_types = tc.record_types
+        let saved_record_analyze = tc.record_analyze
+        env.region_st = None
+        tc.record_types = false
+        tc.record_analyze = false
+        let rm = tc_retry_mark(tc, env)
+        tc.closure_retry_depth = tc.closure_retry_depth + 1
+        let next_ptys = check_closure_discover_ptys(
+          tc,
+          env,
+          params,
+          ptys,
+          cur_refine,
+          body,
+          clo_ret_ty,
+          clo_soft_ret,
+          clo_soft_pair,
+          is_once_clo,
+          body_exp,
+          body_soft,
+          body_soft_pair,
+        )
+        tc.closure_retry_depth = tc.closure_retry_depth - 1
+        tc_retry_undo(tc, env, rm)
+        tc.record_types = saved_record_types
+        tc.record_analyze = saved_record_analyze
+        env.region_st = saved_region
+        tc.scope_live = saved_scope_live
+        let mut progressed = false
+        let next_refine : Array[Int] = []
+        let mut ri = 0
+        while ri < cur_refine.length() {
+          let rj = cur_refine[ri]
+          let nty = next_ptys[ri]
+          if ty_to_string(nty) != ty_to_string(ptys[rj]) {
+            ptys[rj] = nty
+            progressed = true
+          }
+          if closure_param_is_refineable(params[rj], ptys[rj]) {
+            next_refine.push(rj)
+          }
+          ri = ri + 1
+        }
+        if !progressed || next_refine.length() == 0 {
+          break
+        }
+        cur_refine = next_refine
+        round = round + 1
+      }
+      if tc.in_pass3 && !env.in_default_arg {
+        let mut ri = 0
+        while ri < discover_idxs.length() {
+          let rj = discover_idxs[ri]
+          if ptys[rj] is TPtr {
+            tc_check_pointer_param(tc, params[rj], env.unsafe_enclosing, tc.unsafe_check, tc.forbid_unsafe)
+          }
+          ri = ri + 1
+        }
+      }
+    }
+  }
   env.soft_ret_ty = clo_soft_ret
   env.soft_ret_pair = clo_soft_pair
   let saved_closure_floor = env.closure_scope_floor
   let saved_loop_depth = env.in_loop_depth
   let saved_repeat_depth = env.uniq_repeat_depth
-  let is_once_clo = env.next_clo_once
-  env.next_clo_once = false
   let saved_in_bench_top = env.in_bench_top
   let saved_in_bench_loop = env.in_bench_loop
   let saved_in_def_expr = env.in_default_expr
@@ -3296,10 +3562,7 @@ fn check_closure_expr(
   let saved_guard_span = env.unsafe_guard_span
   let saved_unsafe = env.in_unsafe
   let saved_unsafe_hit = env.unsafe_block_hit
-  env.ret_ty = match ret_opt {
-    Some(r) => r
-    None => TError
-  }
+  env.ret_ty = clo_ret_ty
   env.inferred_ret = None
   env.closure_scope_floor = env_depth(env)
   env.in_loop_depth = 0
@@ -3325,16 +3588,8 @@ fn check_closure_expr(
       tc_no_io_param_err(tc, params[j].span, env.no_io_fn_name, ptys[j])
       pty_def = TError
     }
-    let track_refine = params[j].name != "_" &&
-      params[j].span.line > 0 &&
-      match params[j].ty {
-        TyMissing(_) =>
-          match pty_def {
-            TError => false
-            _ => ty_has_unresolved(pty_def)
-          }
-        _ => false
-      }
+    let track_refine = tc.closure_retry_depth > 0 &&
+      closure_param_is_refineable(params[j], pty_def)
     if track_refine {
       let rk = span_idx_intern_base(tc.span_idx, params[j].span)
       env_define_param_at(env, params[j].name, pty_def, false, params[j].span)
@@ -3379,18 +3634,6 @@ fn check_closure_expr(
   }
   let saved_open_rets = env.open_rets
   env.open_rets = []
-  let (body_exp, body_soft, body_soft_pair) = match clo_soft_ret {
-    Some(sr) =>
-      if clo_soft_pair {
-        match ret_opt {
-          Some(TTuple(ts)) if ts.length() == 2 => (Some(TTuple([ts[0], sr])), true, true)
-          _ => (ret_opt, false, false)
-        }
-      } else {
-        (Some(sr), true, false)
-      }
-    None => (ret_opt, false, false)
-  }
   let body_ty = check_stmts_ex(tc, env, body, body_exp, true, soft_exp=body_soft, soft_pair=body_soft_pair)
   tc_end_body(tc, body, cl_diag_mark, span_key(sp))
   let open_rets = env.open_rets
@@ -5112,6 +5355,8 @@ fn check_package_with_imports_mapped_plan_qt(
     generic_call_sites: [],
     cross_params: Map([]),
     cross_param_keys: [],
+    retry_ob_depth: 0,
+    retry_ob_log: [],
     decl_cross: Map([]),
     cur_fn_key: "",
     cur_send_tparams: [],

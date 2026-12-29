@@ -10250,10 +10250,30 @@ fn closure_cached_capture_names(
 ///|
 /// The state before the first check of a callback that does not know the types of all its
 /// parameters (`tc_retry_undo`).
+enum RetryObUndo {
+  ObEq(String, Int)
+  ObOp(String, Int)
+  ObMapKey(String, Int)
+  ObEqTrait(String, Int)
+  ObCrossPush(String, Int)
+  ObCrossSet(String, Int, CrossParam)
+  ObLockSite(String, Option[Int])
+}
+
+///|
 struct RetryMark {
   lists : CheckMark
+  ob_log_mark : Int
+  eq_keys : Int
   op_keys : Int
-  op_tparams : Int
+  map_key_ob_keys : Int
+  eq_trait_ob_keys : Int
+  cross_param_keys : Int
+  own_ob_dirty : Bool
+  cur_decl_has_mg_boundary : Bool
+  had_lock_sites : Bool
+  record_pir_tys : Bool
+  bench_loop_count : Int
   notes : CheckNotes
   hole_srcs : Array[HoleSrc]
   late_tys : Map[Int64, Ty]
@@ -10261,6 +10281,16 @@ struct RetryMark {
   uc : Option[UcTrack]
   /// The locals, each with a copy of what is known of it.
   locals : Array[(VarBinding, VarBinding)]
+}
+
+///|
+fn tc_ob_log_cross_push(tc : TypeChecker, fn_key : String, old_len : Int) -> Unit {
+  if tc.retry_ob_depth > 0 { tc.retry_ob_log.push(ObCrossPush(fn_key, old_len)) }
+}
+
+///|
+fn tc_ob_log_cross_set(tc : TypeChecker, fn_key : String, idx : Int, old_p : CrossParam) -> Unit {
+  if tc.retry_ob_depth > 0 { tc.retry_ob_log.push(ObCrossSet(fn_key, idx, old_p)) }
 }
 
 ///|
@@ -10276,8 +10306,17 @@ fn tc_retry_mark(tc : TypeChecker, env : Env) -> RetryMark {
   for b in env.sc.binds { locals.push((b, VarBinding::{ ..b })) }
   let m = RetryMark::{
     lists: tc_check_mark(tc),
+    ob_log_mark: tc.retry_ob_log.length(),
+    eq_keys: tc.eq_keys.length(),
     op_keys: tc.op_keys.length(),
-    op_tparams: match tc.op_tparams.get(env.fn_key) { Some(a) => a.length(); None => 0 },
+    map_key_ob_keys: tc.map_key_ob_keys.length(),
+    eq_trait_ob_keys: tc.eq_trait_ob_keys.length(),
+    cross_param_keys: tc.cross_param_keys.length(),
+    own_ob_dirty: tc.own_ob_dirty,
+    cur_decl_has_mg_boundary: tc.cur_decl_has_mg_boundary,
+    had_lock_sites: tc.lock_sites is Some(_),
+    record_pir_tys: env.record_pir_tys,
+    bench_loop_count: env.bench_loop_count,
     notes: tc_notes(tc),
     hole_srcs,
     late_tys: tc.late_tys.copy(),
@@ -10285,6 +10324,7 @@ fn tc_retry_mark(tc : TypeChecker, env : Env) -> RetryMark {
     uc: env.uc,
     locals,
   }
+  tc.retry_ob_depth = tc.retry_ob_depth + 1
   if env.uc is Some(ut) { env.uc = Some(uc_copy(ut)) }
   // Its notes are its own. Of those outside it reads which locals still get their type from a use.
   tc_set_notes(tc, CheckNotes::{
@@ -10302,12 +10342,44 @@ fn tc_retry_mark(tc : TypeChecker, env : Env) -> RetryMark {
 /// a use in it settled about a local outside. The check that stands judges all of it again.
 fn tc_retry_undo(tc : TypeChecker, env : Env, m : RetryMark) -> Unit {
   tc_set_notes(tc, m.notes)
-  tc_undo_check(tc, m.lists, env=Some(env))
-  tc.op_keys.truncate(m.op_keys)
-  if tc.op_tparams.get(env.fn_key) is Some(a) {
-    a.truncate(m.op_tparams)
-    if m.op_tparams == 0 { tc.op_tparams.remove(env.fn_key) }
+  tc.retry_ob_depth = tc.retry_ob_depth - 1
+  let mut li = tc.retry_ob_log.length()
+  while li > m.ob_log_mark {
+    li = li - 1
+    match tc.retry_ob_log[li] {
+      ObEq(k, n) =>
+        if n == 0 { tc.eq_tparams.remove(k) } else if tc.eq_tparams.get(k) is Some(a) { a.truncate(n) }
+      ObOp(k, n) =>
+        if n == 0 { tc.op_tparams.remove(k) } else if tc.op_tparams.get(k) is Some(a) { a.truncate(n) }
+      ObMapKey(k, n) =>
+        if n == 0 { tc.map_key_obligations.remove(k) } else if tc.map_key_obligations.get(k) is Some(a) { a.truncate(n) }
+      ObEqTrait(k, n) =>
+        if n == 0 { tc.eq_trait_obligations.remove(k) } else if tc.eq_trait_obligations.get(k) is Some(a) { a.truncate(n) }
+      ObCrossPush(k, n) =>
+        if n == 0 { tc.cross_params.remove(k) } else if tc.cross_params.get(k) is Some(a) { a.truncate(n) }
+      ObCrossSet(k, idx, old_p) =>
+        if tc.cross_params.get(k) is Some(a) && idx < a.length() { a[idx] = old_p }
+      ObLockSite(k, prev) =>
+        if tc.lock_sites is Some(s) {
+          match prev {
+            Some(v) => s.set(k, v)
+            None => s.remove(k)
+          }
+        }
+    }
   }
+  tc.retry_ob_log.truncate(m.ob_log_mark)
+  tc.eq_keys.truncate(m.eq_keys)
+  tc.op_keys.truncate(m.op_keys)
+  tc.map_key_ob_keys.truncate(m.map_key_ob_keys)
+  tc.eq_trait_ob_keys.truncate(m.eq_trait_ob_keys)
+  tc.cross_param_keys.truncate(m.cross_param_keys)
+  tc.own_ob_dirty = m.own_ob_dirty
+  tc.cur_decl_has_mg_boundary = m.cur_decl_has_mg_boundary
+  if !m.had_lock_sites { tc.lock_sites = None }
+  env.record_pir_tys = m.record_pir_tys
+  env.bench_loop_count = m.bench_loop_count
+  tc_undo_check(tc, m.lists, env=Some(env))
   tc.hole_srcs = m.hole_srcs
   tc.late_tys = m.late_tys
   tc.late_again = m.late_again
