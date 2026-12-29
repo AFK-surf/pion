@@ -1554,14 +1554,37 @@ pub fn cas_format_index(entries : Array[CasEntry]) -> String {
 }
 
 ///|
+/// Same-timestamp tie-break tier during over-budget LRU eviction (smaller is
+/// evicted first):
+/// - `0`: final-linked executables (`cas_is_bin_entry_key`: `nativebin:`,
+///   `provbin:`, `wasmbin:`, `testbin:` excluding `.o`/`.reach`, `benchbin:`
+///   excluding `.o`).
+/// - `1`: large, rebuildable intermediate `ssa/*.pack` bundles (`pack:`).
+/// - `2`: high-reuse compilation caches (`obj/` `.o`/`cstub_*`/`cstub_dep_*`/
+///   `rc_*`, `sig/`, `usig:`, `fsum:`, `testbin:*.o`/`*.reach`, `benchbin:*.o`,
+///   `testmeta:`, `testres:`, `reachfp:`, `lean:`, etc.).
+fn cas_evict_tie_tier(ek : String) -> Int {
+  if cas_is_bin_entry_key(ek) {
+    0
+  } else if cas_starts_with(ek, "pack:") {
+    1
+  } else {
+    2
+  }
+}
+
+///|
+/// Orders CAS entries for eviction: strictly global LRU by `last_access_ms`,
+/// breaking same-timestamp ties by `cas_evict_tie_tier` (final executables ->
+/// intermediate `pack:` -> high-reuse compilation caches), then ASCII key order.
 fn cas_entry_older(a : CasEntry, b : CasEntry) -> Bool {
   if a.last_access_ms != b.last_access_ms {
     a.last_access_ms < b.last_access_ms
   } else {
-    let a_bin = cas_is_bin_entry_key(a.key)
-    let b_bin = cas_is_bin_entry_key(b.key)
-    if a_bin != b_bin {
-      a_bin
+    let a_tier = cas_evict_tie_tier(a.key)
+    let b_tier = cas_evict_tie_tier(b.key)
+    if a_tier != b_tier {
+      a_tier < b_tier
     } else {
       a.key < b.key
     }
@@ -1595,9 +1618,11 @@ pub struct CasEvictResult {
 /// `testbin/` executables, `benchbin/` executables), excluding intermediate
 /// reusable `testbin:<k>.o`, `testbin:<k>.reach`, and `benchbin:<k>.o`
 /// artifacts. On a same-timestamp tie during over-budget LRU eviction,
-/// final-linked executables are evicted before reusable `sig/`, `obj/`,
-/// `testbin:*.o`, `testbin:*.reach`, `testmeta:`, `testres:` and `reachfp:` artifacts
-/// (`testres:` and `reachfp:` are small reusable metadata, never executables).
+/// final-linked executables are evicted first, then intermediate `pack:`
+/// (`ssa/*.pack`) bundles, before reusable `sig/`, `obj/`, `usig:`, `fsum:`,
+/// `testbin:*.o`, `testbin:*.reach`, `benchbin:*.o`, `testmeta:`, `testres:`
+/// and `reachfp:` artifacts (`testres:` and `reachfp:` are small reusable
+/// metadata, never executables).
 pub fn cas_is_bin_entry_key(ek : String) -> Bool {
   if ek.ends_with(".o") || ek.ends_with(".reach") {
     return false
@@ -1666,8 +1691,9 @@ pub fn cas_evict_watermark_bytes(max_bytes : Int64) -> Int64 {
 /// - If `trigger_bytes < 0L || total <= trigger_bytes`, returns immediately
 ///   with 0 evictions.
 /// - Otherwise sorts entries by global LRU (`sort_cas_entries_lru`, breaking
-///   same-timestamp ties by evicting final-linked executables before reusable
-///   `.o`/`sig`/`testmeta` artifacts) and evicts the oldest unprotected
+///   same-timestamp ties by evicting final-linked executables, then
+///   intermediate `pack:` bundles, before reusable `.o`/`sig`/`usig`/`fsum`/
+///   `testmeta`/`testres`/`reachfp` artifacts) and evicts the oldest unprotected
 ///   entries down to `target_bytes`.
 fn cas_evict_budget_to(
   entries : Array[CasEntry],
@@ -1897,7 +1923,8 @@ pub fn cas_touch_and_evict_pinned(
 /// Post-run CAS budget trim: refreshes `last_access_ms = now_ms` on all entries
 /// in `run_keys ∪ protected_keys`, then enforces the total budget via global
 /// LRU down to the 80% watermark (breaking same-timestamp ties by evicting
-/// final-linked executables before reusable `.o`/`sig`/`testmeta` artifacts)
+/// final-linked executables, then intermediate `pack:` bundles, before reusable
+/// `.o`/`sig`/`usig`/`fsum`/`testmeta`/`testres`/`reachfp` artifacts)
 /// while never evicting `protected_keys` (active peer process pins plus
 /// returned output `keep_keys`).
 pub fn cas_evict_post_run(

@@ -419,6 +419,116 @@ test "cas_evict_budget_global_lru_tiebreak_and_pins" {
 }
 
 ///|
+test "cas_evict_tie_tier_three_levels_and_pack_before_obj" {
+  // Tier mapping: 0 (final executables) -> 1 (pack:) -> 2 (reusable caches).
+  assert_eq(cas_evict_tie_tier("nativebin:app_1"), 0)
+  assert_eq(cas_evict_tie_tier("provbin:pv_1"), 0)
+  assert_eq(cas_evict_tie_tier("wasmbin:wb_1"), 0)
+  assert_eq(cas_evict_tie_tier("testbin:tb_1"), 0)
+  assert_eq(cas_evict_tie_tier("benchbin:bb_1"), 0)
+  assert_eq(cas_evict_tie_tier("pack:p00_1.2"), 1)
+  assert_eq(cas_evict_tie_tier("cstub_abc"), 2)
+  assert_eq(cas_evict_tie_tier("cstub_dep_abc"), 2)
+  assert_eq(cas_evict_tie_tier("rc_abc"), 2)
+  assert_eq(cas_evict_tie_tier("p00abc"), 2)
+  assert_eq(cas_evict_tie_tier("testbin:t1.o"), 2)
+  assert_eq(cas_evict_tie_tier("testbin:t1.reach"), 2)
+  assert_eq(cas_evict_tie_tier("benchbin:b1.o"), 2)
+  assert_eq(cas_evict_tie_tier("usig:fp_h"), 2)
+  assert_eq(cas_evict_tie_tier("fsum:fp_h"), 2)
+  assert_eq(cas_evict_tie_tier("testmeta:m1.tsv"), 2)
+  assert_eq(cas_evict_tie_tier("testres:r1"), 2)
+  assert_eq(cas_evict_tie_tier("reachfp:rf1"), 2)
+  assert_eq(cas_evict_tie_tier("lean:l1"), 2)
+
+  // 1. Same-timestamp tie across all three tiers (all ts=50, 13 x 100 = 1300 > 1200,
+  //    80% watermark = 960): evicts tier 0 (`nativebin:`, `testbin:`) then tier 1
+  //    (`pack:`), retaining all tier 2 caches even when ASCII-smaller than `pack:`.
+  let tied = cas_parse_index(
+    "cstub_aaa\t100\t50\ncstub_dep_aaa\t100\t50\nfsum:aaa\t100\t50\nnativebin:app_1\t100\t50\np00abc\t100\t50\npack:p01.1\t100\t50\npack:p02.2\t100\t50\nreachfp:aaa\t100\t50\ntestbin:tb_1\t100\t50\ntestmeta:m1.tsv\t100\t50\ntestres:aaa\t100\t50\nusig:aaa\t100\t50\npacabc\t100\t50\n",
+  )
+  let res_tied = cas_evict_post_run(tied, 50L, 1200L, [], [])
+  assert_eq(
+    res_tied.evicted,
+    ["nativebin:app_1", "testbin:tb_1", "pack:p01.1", "pack:p02.2"],
+  )
+  assert_eq(
+    res_tied.kept.length(),
+    9,
+  )
+  let mut i = 0
+  while i < res_tied.kept.length() {
+    assert_eq(cas_evict_tie_tier(res_tied.kept[i].key), 2)
+    i = i + 1
+  }
+
+  // 2. Monoid Windows scenario: `cstub_*`, `cstub_dep_*`, `p00..pac` objects,
+  //    `pack:*` (346 MiB), and `usig:*` all refreshed to the same `now_ms = 1000`
+  //    with total 616 MiB > 400 MiB budget (80% watermark = 320 MiB).
+  //    Eviction MUST drop `pack:*` first and keep all `cstub_*`, `cstub_dep_*`,
+  //    `p00..pac` objects, and `usig:*`.
+  let mib = 1048576L
+  let win_entries : Array[CasEntry] = [
+    CasEntry::{ key: "cstub_dial_win", bytes: 10L * mib, last_access_ms: 10L },
+    CasEntry::{ key: "cstub_dep_dial_win", bytes: 2L * mib, last_access_ms: 11L },
+    CasEntry::{ key: "p00_a", bytes: 40L * mib, last_access_ms: 12L },
+    CasEntry::{ key: "p01_b", bytes: 40L * mib, last_access_ms: 13L },
+    CasEntry::{ key: "p40_c", bytes: 40L * mib, last_access_ms: 14L },
+    CasEntry::{ key: "p80_d", bytes: 40L * mib, last_access_ms: 15L },
+    CasEntry::{ key: "paa_e", bytes: 38L * mib, last_access_ms: 16L },
+    CasEntry::{ key: "pac_f", bytes: 40L * mib, last_access_ms: 17L },
+    CasEntry::{ key: "pack:p00_s1", bytes: 176L * mib, last_access_ms: 18L },
+    CasEntry::{ key: "pack:p01_s2", bytes: 170L * mib, last_access_ms: 19L },
+    CasEntry::{ key: "usig:host_fp", bytes: 20L * mib, last_access_ms: 20L },
+  ]
+  let run_keys = [
+    "cstub_dial_win", "cstub_dep_dial_win", "p00_a", "p01_b", "p40_c", "p80_d",
+    "paa_e", "pac_f", "pack:p00_s1", "pack:p01_s2", "usig:host_fp",
+  ]
+  let res_win = cas_evict_post_run(win_entries, 1000L, 400L * mib, run_keys, [])
+  assert_eq(res_win.evicted, ["pack:p00_s1", "pack:p01_s2"])
+  assert_eq(res_win.kept.length(), 9)
+  let kept_map : Map[String, Bool] = Map([])
+  i = 0
+  while i < res_win.kept.length() {
+    kept_map.set(res_win.kept[i].key, true)
+    assert_eq(res_win.kept[i].last_access_ms, 1000L)
+    i = i + 1
+  }
+  assert_true(kept_map.contains("cstub_dial_win"), "cstub kept")
+  assert_true(kept_map.contains("cstub_dep_dial_win"), "cstub_dep kept")
+  assert_true(kept_map.contains("p00_a"), "p00_a kept")
+  assert_true(kept_map.contains("p01_b"), "p01_b kept")
+  assert_true(kept_map.contains("p40_c"), "p40_c kept")
+  assert_true(kept_map.contains("p80_d"), "p80_d kept")
+  assert_true(kept_map.contains("paa_e"), "paa_e kept")
+  assert_true(kept_map.contains("pac_f"), "pac_f kept")
+  assert_true(kept_map.contains("usig:host_fp"), "usig kept")
+
+  // 3. Different timestamps strictly follow global LRU: older `cstub_*` and `.o`
+  //    are still evicted before a newer `pack:`, and tied newer entries fall back
+  //    to tier order (`nativebin:` before `pack:`).
+  let lru = cas_parse_index(
+    "cstub_old\t100\t10\np00_old\t100\t20\npack:new_bundle\t300\t100\n",
+  )
+  let res_lru = cas_evict_post_run(lru, 100L, 400L, [], [])
+  assert_eq(res_lru.evicted, ["cstub_old", "p00_old"])
+  assert_eq(res_lru.kept.length(), 1)
+  assert_eq(res_lru.kept[0].key, "pack:new_bundle")
+
+  let lru_and_tie = cas_parse_index(
+    "cstub_old\t100\t10\np00_old\t100\t20\npack:new_bundle\t300\t100\nnativebin:new_app\t300\t100\n",
+  )
+  let res_lru_tie = cas_evict_post_run(lru_and_tie, 100L, 700L, [], [])
+  assert_eq(
+    res_lru_tie.evicted,
+    ["cstub_old", "p00_old", "nativebin:new_app"],
+  )
+  assert_eq(res_lru_tie.kept.length(), 1)
+  assert_eq(res_lru_tie.kept[0].key, "pack:new_bundle")
+}
+
+///|
 test "cas_evict_watermark_overflow_and_retry_to_watermark" {
   // Exact 80% watermark without Int64 overflow near Int64::MAX.
   assert_eq(cas_evict_watermark_bytes(0L), 0L)
