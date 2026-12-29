@@ -1,10 +1,10 @@
 #!/bin/sh
-# A closure whose return type keeps an untyped `None` / `Ok` leaf, used as a value
-# where a refined function type is expected (function parameter, struct field,
-# annotated `let`, erased generic parameter, `Array[Fn]`, returned / merged closure,
-# 4-parameter callback capturing a String, `Option[Int]` / `Option[Struct]` /
-# `Result[Option[String], Int]` returns), is called through a reabstraction thunk
-# that normalizes its result: native dev / --release / ASan+LSan / TSan and Wasm32.
+# A closure whose return type keeps an untyped `Ok`/`Err` leaf (open `Option` returns
+# are rejected at check time and annotated here), used as a value where a refined
+# function type is expected (function parameter, struct field, annotated `let`, erased
+# generic parameter, `Array[Fn]`, returned / merged closure, 4-parameter callback
+# capturing a String, `Option[Int]` / `Option[Struct]` / `Result[Option[String], Int]`
+# returns), is called across native dev / --release / ASan+LSan / TSan and Wasm32.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -97,7 +97,7 @@ pub fn main(world : World) -> Int {
   let z : Option[Int] = None
   let kept : Option[String] = None
   let tag = "t" + z.is_none().to_string()
-  let inner = fn() {
+  let inner = fn() -> (Option[String], Option[Int]) {
     match z {
       Some(_) => (None, Some(1))
       None => (None, None)
@@ -126,28 +126,28 @@ pub fn main(world : World) -> Int {
   let (f1, f2) = pick(true, inner)()
   out = out + "," + so(f1) + io(f2)
   // multi-parameter callbacks, capturing an RC string
-  let s4 = fn(a : Int, d : Double, s : String, q : P) {
+  let s4 = fn(a : Int, d : Double, s : String, q : P) -> Option[String] {
     match z {
       Some(_) => None
       None => if tag.length() + s.length() + a + q.x > 1000 || d > 1000.0 { None } else { None }
     }
   }
   out = out + "," + run_s(s4, P::{ x: 7 })
-  let i1 = fn(a : Int) {
+  let i1 = fn(a : Int) -> Option[Int] {
     match z {
       Some(_) => None
       None => if a > 0 { None } else { None }
     }
   }
   out = out + "," + run_i(i1)
-  let p1 = fn(s : String) {
+  let p1 = fn(s : String) -> Option[P] {
     match z {
       Some(_) => None
       None => if s.length() > 0 { None } else { None }
     }
   }
   out = out + "," + run_p(p1)
-  let r1 = fn(a : Int) {
+  let r1 = fn(a : Int) -> Result[Option[String], Int] {
     match z {
       Some(_) => Err(a)
       None => Ok(None)

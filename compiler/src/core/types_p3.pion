@@ -333,6 +333,7 @@ fn check_variant_ctor(
       }
       match soft_subst_opt {
         Some(ss) => {
+          let mut filled_oo = false
           let mut k = 0
           while k < einfo.decl.type_params.length() {
             let tp = einfo.decl.type_params[k]
@@ -340,12 +341,22 @@ fn check_variant_ctor(
               Some(et) =>
                 match subst.get(tp) {
                   None => { subst.set(tp, et); subst_modes.set(tp, 0) }
-                  Some(prev) if ty_has_unresolved(prev) => subst.set(tp, ty_fill_unresolved(prev, et))
+                  Some(prev) if ty_has_unresolved(prev) => {
+                    if ty_has_open_option(prev) && !ty_has_open_option(et) { filled_oo = true }
+                    subst.set(tp, ty_fill_unresolved(prev, et))
+                  }
                   _ => ()
                 }
               None => ()
             }
             k = k + 1
+          }
+          if filled_oo && tc.open_opt_tys.length() > 0 {
+            let refined_targs : Array[Ty] = []
+            for tp in einfo.decl.type_params {
+              refined_targs.push(subst.get(tp).unwrap_or(TError))
+            }
+            let _ = tc_refine_variant_args(tc, env, vname, args, TEnum(resolved_enum, refined_targs), "variant `" + vname + "` argument type mismatch")
           }
         }
         None => ()
@@ -3260,11 +3271,22 @@ fn tc_refine_fn_values_ex(
   exact : Bool,
 ) -> Bool {
   let hole = tc_hole_ty(tc, e)
-  if !(exp is TError) && !ty_contains_never(exp) && (tc.record_analyze || env.record_pir_tys) {
+  let open_opt = tc_expr_has_open_opt_ty(tc, e)
+  if !(exp is TError) && !ty_contains_never(exp) && (tc.record_analyze || env.record_pir_tys || tc.open_opt_tys.length() > 0) {
     let ek = span_idx_intern_base(tc.span_idx, expr_span(e))
-    match tc.expr_tys.get(ek) {
-      Some(cur) if ty_has_unresolved(cur) => tc.expr_tys.set(ek, if ty_has_unresolved(exp) { ty_fill_unresolved(cur, exp) } else { exp })
-      _ => ()
+    if tc.record_analyze || env.record_pir_tys {
+      match tc.expr_tys.get(ek) {
+        Some(cur) if ty_has_unresolved(cur) && ty_compat(exp, cur) =>
+          tc.expr_tys.set(ek, if ty_has_unresolved(exp) { ty_fill_unresolved(cur, exp) } else { exp })
+        _ => ()
+      }
+    }
+    if tc.open_opt_tys.length() > 0 {
+      match tc.open_opt_tys.get(ek) {
+        Some(cur) if ty_has_unresolved(cur) && ty_compat(exp, cur) =>
+          tc.open_opt_tys.set(ek, if ty_has_unresolved(exp) { ty_fill_unresolved(cur, exp) } else { exp })
+        _ => ()
+      }
     }
   }
   let fnref = match tc_let_infer_get(tc, expr_span(e), LI_TAG_FNREF) {
@@ -3449,7 +3471,7 @@ fn tc_refine_fn_values_ex(
           }
         }
         None =>
-          if hole is Some(_) {
+          if !(exp is TError) && (hole is Some(_) || open_opt) {
             return tc_refine_builtin_call(tc, env, callee, args, exp, call_sp, label)
           }
       }
@@ -3461,9 +3483,9 @@ fn tc_refine_fn_values_ex(
             Some(mi) => return tc_refine_relay(tc, env, mi, Some(obj), args, exp, call_sp, label)
             None => ()
           }
-        _ =>
-          if hole is Some(_) {
-            if (mname == "with_lock" || mname == "replace_with") &&
+        _ => {
+          if hole is Some(_) || open_opt || (tc.open_opt_tys.length() > 0 && (tc_expr_has_open_opt_ty(tc, obj) || mname == "unwrap_or" && args.length() == 1)) {
+            if (hole is Some(_) || open_opt) && (mname == "with_lock" || mname == "replace_with") &&
               args.length() == 1 &&
               rm_get(tc.resolved_method_calls, call_sp, RM_TAG_BARE).unwrap_or("") == "__builtin__::" + mname {
               match args[0] {
@@ -3485,7 +3507,11 @@ fn tc_refine_fn_values_ex(
             if mname == "unwrap_or" && args.length() == 1 {
               ok = tc_refine_fn_values_ex(tc, env, args[0], exp, label, exact)
             }
-            match tc_hole_ty(tc, obj) {
+            let recv_opt = match tc_hole_ty(tc, obj) {
+              Some(rt) => Some(rt)
+              None => if mname == "unwrap_or" && tc.open_opt_tys.length() > 0 { tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(obj))) } else { None }
+            }
+            match recv_opt {
               Some(rt) =>
                 match tc_recv_ty_from_result(rt, mname, exp) {
                   Some(want) => return tc_refine_fn_values_ex(tc, env, obj, want, label, true) && ok
@@ -3494,9 +3520,14 @@ fn tc_refine_fn_values_ex(
               None => if mname == "unwrap_or" { return ok }
             }
           }
+        }
       }
-    EField(obj, fname, _) =>
-      match tc_hole_ty(tc, obj) {
+    EField(obj, fname, _) => {
+      let rt_opt = match tc_hole_ty(tc, obj) {
+        Some(rt) => Some(rt)
+        None => if tc.open_opt_tys.length() > 0 { tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(obj))) } else { None }
+      }
+      match rt_opt {
         Some(rt) =>
           match tc_owner_ty_from_field(tc, rt, fname, exp) {
             Some(want) => return tc_refine_fn_values_ex(tc, env, obj, want, label, true)
@@ -3504,20 +3535,31 @@ fn tc_refine_fn_values_ex(
           }
         None => ()
       }
-    EIndex(obj, _, _) =>
-      match tc_hole_ty(tc, obj) {
+    }
+    EIndex(obj, _, _) => {
+      let rt_opt = match tc_hole_ty(tc, obj) {
+        Some(rt) => Some(rt)
+        None => if tc.open_opt_tys.length() > 0 { tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(obj))) } else { None }
+      }
+      match rt_opt {
         Some(TArray(et)) => return tc_refine_fn_values_ex(tc, env, obj, TArray(ty_fill_unresolved(et, exp)), label, true)
         Some(TFixedArray(et)) => return tc_refine_fn_values_ex(tc, env, obj, TFixedArray(ty_fill_unresolved(et, exp)), label, true)
         Some(TImmArray(et)) => return tc_refine_fn_values_ex(tc, env, obj, TImmArray(ty_fill_unresolved(et, exp)), label, true)
         Some(TMap(kt, vt)) => return tc_refine_fn_values_ex(tc, env, obj, TMap(kt, ty_fill_unresolved(vt, exp)), label, true)
         _ => ()
       }
-    ETry(inner, _) =>
-      match tc_hole_ty(tc, inner) {
+    }
+    ETry(inner, _) => {
+      let it_opt = match tc_hole_ty(tc, inner) {
+        Some(it) => Some(it)
+        None => if tc.open_opt_tys.length() > 0 { tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(inner))) } else { None }
+      }
+      match it_opt {
         Some(TOption(pt)) => return tc_refine_fn_values_ex(tc, env, inner, TOption(ty_fill_unresolved(pt, exp)), label, true)
         Some(TResult(pt, et)) => return tc_refine_fn_values_ex(tc, env, inner, TResult(ty_fill_unresolved(pt, exp), et), label, true)
         _ => ()
       }
+    }
     EScope(_, f, _) => if hole is Some(_) { return tc_refine_fn_values_ex(tc, env, f, TFn([TScope], exp), label, exact) }
     EBlock(stmts, _) => return tc_refine_stmts_tail(tc, env, stmts, exp, label, exact)
     EIf(_, then_stmts, else_opt, isp) => {
@@ -3551,30 +3593,30 @@ fn tc_refine_fn_values_ex(
           let ck = span_idx_intern_base(tc.span_idx, csp)
           let (ptys, cur_r) = match tc.closure_infer.get(ck) { Some(TFn(ps, r)) => (ps, r); _ => ([], TError) }
           let has_open_opt_ret = !ty_has_container_hole(cur_r) &&
-            tc.open_opt_keys.length() > 0 &&
-            tc_closure_has_open_opt(tc, body, csp)
+            ((tc.open_opt_keys.length() > 0 && tc_closure_has_open_opt(tc, body, csp)) ||
+              (ty_has_open_option(cur_r) && !ty_has_open_option(er)))
           // One result may be typed part by part (`p.0.push(1); p.1.push("a")`).
           if !ty_contains_never(er) &&
             (!ty_has_unresolved(er) ||
             (tc.hole_tys.length() > 0 && ty_has_container_hole(cur_r)) ||
             has_open_opt_ret) {
-            if ptys.length() == params.length() && ty_has_unresolved(cur_r) {
-              let next_r = if has_open_opt_ret {
-                ty_fill_open_options(cur_r, er)
-              } else if ty_has_unresolved(er) {
+            let mut body_r = if ty_compat(er, cur_r) { er } else { cur_r }
+            if ptys.length() == params.length() && ty_has_unresolved(cur_r) && ty_compat(er, cur_r) {
+              let next_r = if ty_has_unresolved(er) {
                 ty_fill_unresolved(cur_r, er)
               } else {
                 ty_prefer_concrete(cur_r, er)
               }
               tc.closure_infer.set(ck, TFn(ptys, next_r))
+              body_r = next_r
             }
             env_push(env)
             for i, p in params {
               env_define_param(env, p.name, if i < ptys.length() { ptys[i] } else { TError }, false, p.span.line)
             }
-            ok = tc_refine_stmts_tail(tc, env, body, er, label, false)
+            ok = tc_refine_stmts_tail(tc, env, body, body_r, label, false)
             match tc.hole_rets.get(ck) {
-              Some(rets) => { for r in rets { ok = tc_refine_fn_values_ex(tc, env, r, er, label, false) && ok } }
+              Some(rets) => { for r in rets { ok = tc_refine_fn_values_ex(tc, env, r, body_r, label, false) && ok } }
               None => ()
             }
             env_pop(env)
@@ -3673,7 +3715,10 @@ fn tys_part_as(ts : Array[Ty], from : Ty, to : Ty) -> Array[Ty] {
 /// Remembers `expr`, just checked as `ty`, when it is a container with an unknown
 /// element type, and types what makes it when the context already knows it.
 fn tc_note_hole(tc : TypeChecker, env : Env, expr : Expr, ty : Ty, expected : Option[Ty]) -> Ty {
-  if !ty_has_unresolved_dag(ty) { return ty }
+  if !ty_has_unresolved_dag(ty) {
+    if tc.open_opt_tys.length() > 0 { tc.open_opt_tys.remove(span_idx_lookup_base(tc.span_idx, expr_span(expr))) }
+    return ty
+  }
   let key = span_idx_intern_base(tc.span_idx, expr_span(expr))
   if tc.late_tys.length() > 0 {
     match tc_late_ty(tc, env, key, expr_span(expr)) {
@@ -3803,11 +3848,41 @@ fn tc_expr_has_open_src(tc : TypeChecker, env : Env, e : Expr) -> Bool {
 
 ///|
 fn tc_note_hole_at(tc : TypeChecker, env : Env, expr : Expr, key : Int64, ty : Ty, expected : Option[Ty]) -> Ty {
-  if !ty_has_unresolved(ty) { return ty }
+  if !ty_has_unresolved(ty) {
+    if tc.open_opt_tys.length() > 0 { tc.open_opt_tys.remove(key) }
+    return ty
+  }
+  let has_oo = ty_has_open_option(ty)
+  if has_oo {
+    let dk = match expr {
+      EIdent(n, _) =>
+        match env_lookup(env, n) {
+          Some(b) if b.decl_span.line > 0 && tc_is_infer_pending(tc, b.decl_span) =>
+            span_idx_lookup_base(tc.span_idx, b.decl_span)
+          _ => -1L
+        }
+      _ => -1L
+    }
+    tc.open_opt_tys.set(key, ty)
+    tc.open_opt_exprs.push((key, expr_span(expr), dk))
+  } else if tc.open_opt_tys.length() > 0 {
+    tc.open_opt_tys.remove(key)
+  }
   let elem = tc.hole_tys.length() > 0 && tc_reads_open_elem(tc, env, expr, ty)
-  let has_src = ty_has_open_option(ty) && tc_expr_has_open_src(tc, env, expr)
+  let has_src = has_oo && tc_expr_has_open_src(tc, env, expr)
   let has_ch = ty_has_container_hole(ty)
-  if !elem && !has_src && !has_ch { return ty }
+  if !elem && !has_src && !has_ch {
+    if has_oo {
+      match expected {
+        Some(exp) if !(exp is TError) && !ty_has_open_option(exp) && !ty_contains_never(exp) && ty_compat(exp, ty) => {
+          tc_refine_fn_values(tc, env, expr, exp, "in a value of type `" + ty_to_string(exp) + "`")
+          return ty_fill_unresolved(ty, exp)
+        }
+        _ => ()
+      }
+    }
+    return ty
+  }
   tc.hole_tys.set(key, ty)
   if has_src { tc.open_opt_keys.set(key, true) }
   if elem { tc.hole_tys.set(key | 1L, ty) }
@@ -3980,8 +4055,26 @@ fn tc_hole_err(tc : TypeChecker, e : Expr, exp : Ty) -> Unit {
 ///|
 /// Whether refining `e` once its expected type grew may change anything: it holds a
 /// generic fn value or a container whose element type was unknown.
+fn tc_expr_has_open_opt_ty(tc : TypeChecker, e : Expr) -> Bool {
+  if tc.open_opt_tys.length() == 0 { return false }
+  match tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(e))) {
+    Some(t) => ty_has_open_option(t)
+    None => false
+  }
+}
+
+///|
 fn tc_expr_is_refinable(tc : TypeChecker, env : Env, e : Expr) -> Bool {
-  tc_hole_ty(tc, e) is Some(_) || tc_expr_has_generic_fn_value(tc, env, e)
+  tc_expr_has_open_opt_ty(tc, e) || tc_hole_ty(tc, e) is Some(_) || tc_expr_has_generic_fn_value(tc, env, e) ||
+    match e {
+      ENamedArg(_, _, inner, _) => tc_expr_is_refinable(tc, env, inner)
+      EClosure(_, TyMissing(_), _, csp) =>
+        match tc.closure_infer.get(span_idx_lookup_base(tc.span_idx, csp)) {
+          Some(TFn(_, r)) => ty_has_open_option(r)
+          _ => false
+        }
+      _ => false
+    }
 }
 
 ///|
@@ -8267,6 +8360,8 @@ fn check_fn_call(
               into_hint = ir.available_hint
             }
           }
+        } else if arg_soft && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pty) && ty_compat(pty, aty) {
+          tc_refine_fn_values(tc, env, args[i], pty, fn_arg_mismatch_msg(finfo.decl, i))
         }
         if !into_errored &&
           (!ty_compat(pty, eff_aty) ||
@@ -8602,6 +8697,8 @@ fn check_fn_call(
               into_hint = ir.available_hint
             }
           }
+        } else if arg_soft && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pre_pty) && ty_compat(pre_pty, aty) {
+          tc_refine_fn_values(tc, env, resolved_args[i], pre_pty, fn_arg_mismatch_msg(finfo.decl, i))
         }
         if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         if retry is Some(m) {
@@ -8649,6 +8746,8 @@ fn check_fn_call(
                 into_hint = ir.available_hint
               }
             }
+          } else if arg_soft2 && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pre_pty2) && ty_compat(pre_pty2, aty) {
+            tc_refine_fn_values(tc, env, resolved_args[i], pre_pty2, fn_arg_mismatch_msg(finfo.decl, i))
           }
           if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         }
@@ -8912,11 +9011,18 @@ fn check_unwrap_or_arg(
     res = ty_fill_unresolved(res, aty)
   }
   res = unwrap_or_expected(res, expected)
-  if ty_has_open_option(inner) &&
+  if !ty_contains_never(res) && !ty_has_open_option(res) && tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, args[0]) {
+    tc_refine_fn_values(tc, env, args[0], res, "`unwrap_or` default type mismatch")
+  }
+  if (ty_has_open_option(inner) || (tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, obj))) &&
     !ty_contains_never(res) &&
-    ty_to_string(res) != ty_to_string(inner) &&
-    tc_expr_has_open_src(tc, env, obj) {
-    match tc_hole_ty(tc, obj) {
+    (ty_to_string(res) != ty_to_string(inner) || (tc.open_opt_tys.length() > 0 && !ty_has_open_option(res))) &&
+    (tc_expr_has_open_src(tc, env, obj) || (tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, obj))) {
+    let recv_opt = match tc_hole_ty(tc, obj) {
+      Some(rt) => Some(rt)
+      None => tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(obj)))
+    }
+    match recv_opt {
       Some(rt) =>
         match tc_recv_ty_from_result(rt, "unwrap_or", res) {
           Some(want) => tc_refine_fn_values(tc, env, obj, want, "`unwrap_or` receiver type mismatch")
@@ -9737,13 +9843,13 @@ fn tc_refine_eq_open_options(
   rty : Ty,
   op_desc : String,
 ) -> Unit {
-  if ty_has_open_option(lty) && !ty_contains_never(rty) && tc_expr_has_open_src(tc, env, lhs) {
+  if ty_has_open_option(lty) && !ty_contains_never(rty) && (tc_expr_has_open_src(tc, env, lhs) || (tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, lhs))) {
     let filled = ty_fill_open_options(lty, rty)
     if ty_to_string(filled) != ty_to_string(lty) {
       tc_refine_fn_values(tc, env, lhs, filled, "left operand of " + op_desc + " type mismatch")
     }
   }
-  if ty_has_open_option(rty) && !ty_contains_never(lty) && tc_expr_has_open_src(tc, env, rhs) {
+  if ty_has_open_option(rty) && !ty_contains_never(lty) && (tc_expr_has_open_src(tc, env, rhs) || (tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, rhs))) {
     let filled = ty_fill_open_options(rty, lty)
     if ty_to_string(filled) != ty_to_string(rty) {
       tc_refine_fn_values(tc, env, rhs, filled, "right operand of " + op_desc + " type mismatch")
@@ -13178,7 +13284,14 @@ fn check_expr(
       TInt | TString | TBool | TUnit | TByte | TNever => ty
       TStruct(_, args) | TEnum(_, args) if args.length() == 0 => ty
       TError => if tc.hole_tys.length() > 0 { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
-      _ => if ty_may_have_hole(ty) { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
+      _ => if ty_may_have_hole(ty) {
+        tc_note_hole(tc, env, expr, ty, expected)
+      } else {
+        if tc.open_opt_tys.length() > 0 {
+          tc.open_opt_tys.remove(span_idx_lookup_base(tc.span_idx, expr_span(expr)))
+        }
+        ty
+      }
     }
   }
   if !(expected is Some(TDynTrait(_))) && !tc.record_analyze {
@@ -13243,7 +13356,14 @@ fn check_expr(
     TInt | TString | TBool | TUnit | TByte | TNever => ty
     TStruct(_, args) | TEnum(_, args) if args.length() == 0 => ty
     TError => if tc.hole_tys.length() > 0 { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
-    _ => if ty_may_have_hole(ty) { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
+    _ => if ty_may_have_hole(ty) {
+      tc_note_hole(tc, env, expr, ty, expected)
+    } else {
+      if tc.open_opt_tys.length() > 0 {
+        tc.open_opt_tys.remove(span_idx_lookup_base(tc.span_idx, expr_span(expr)))
+      }
+      ty
+    }
   }
 }
 

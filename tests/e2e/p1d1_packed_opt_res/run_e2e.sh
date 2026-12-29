@@ -121,32 +121,32 @@ fn must(ok : Bool, msg : String) -> Unit {
 }
 
 fn clo_nested_none_int() -> Option[(Int, Option[Int])] {
-  let g = fn(x : Int) { Some((x, None)) }
+  let g = fn(x : Int) -> Option[(Int, Option[Int])] { Some((x, None)) }
   g(1)
 }
 
 fn clo_nested_none_str() -> Option[(Int, Option[String])] {
-  let g = fn(x : Int) { Some((x, None)) }
+  let g = fn(x : Int) -> Option[(Int, Option[String])] { Some((x, None)) }
   g(2)
 }
 
 fn clo_nested_none_boxed_i64() -> Option[(Int, Option[Int64])] {
-  let g = fn(x : Int) { Some((x, None)) }
+  let g = fn(x : Int) -> Option[(Int, Option[Int64])] { Some((x, None)) }
   g(3)
 }
 
 fn clo_some_none_int() -> Option[Option[Int]] {
-  let g = fn() { Some(None) }
+  let g = fn() -> Option[Option[Int]] { Some(None) }
   g()
 }
 
 fn clo_some_none_str() -> Option[Option[String]] {
-  let g = fn() { Some(None) }
+  let g = fn() -> Option[Option[String]] { Some(None) }
   g()
 }
 
 fn clo_deep3_none(b : Bool) -> Option[Option[(Int, Option[Int])]] {
-  let g = fn(x : Int) {
+  let g = fn(x : Int) -> Option[Option[(Int, Option[Int])]] {
     if b {
       Some(Some((x, None)))
     } else {
@@ -157,17 +157,17 @@ fn clo_deep3_none(b : Bool) -> Option[Option[(Int, Option[Int])]] {
 }
 
 fn clo_res_ok_none() -> Result[Option[Int], String] {
-  let g = fn() { Ok(None) }
+  let g = fn() -> Result[Option[Int], String] { Ok(None) }
   g()
 }
 
 fn clo_res_err_none() -> Result[Int, Option[Int]] {
-  let g = fn() { Err(None) }
+  let g = fn() -> Result[Int, Option[Int]] { Err(None) }
   g()
 }
 
 fn clo_res_tuple_both(ok : Bool) -> Result[(Int, Option[Int]), Option[String]] {
-  let g = fn(x : Int) {
+  let g = fn(x : Int) -> Result[(Int, Option[Int]), Option[String]] {
     if ok {
       Ok((x, None))
     } else {
@@ -194,7 +194,7 @@ fn clo_opt_tup_res() -> Option[(Int, Result[Int, CryptoErr])] {
 }
 
 fn clo_both_res_and_opt() -> (Result[Int, CryptoErr], Option[Int]) {
-  let g = fn(x : Int) { (Ok(x), None) }
+  let g = fn(x : Int) { (Ok(x), None as Option[Int]) }
   g(7)
 }
 
@@ -514,20 +514,21 @@ pub fn main(w : World) -> Int {
     (Ok(n), None) => must(n == 7, "clo (Ok(x), None)")
     _ => must(false, "clo (Ok(x), None) mismatch")
   }
-  // Dual packed+boxed coercion from the same unannotated closure
-  let mk_ut = fn(x : Int) { (x, None) }
-  let ut_int : (Int, Option[Int]) = mk_ut(5)
-  let ut_i64 : (Int, Option[Int64]) = mk_ut(5)
-  must(ut_int.0 == 5 && ut_int.1.is_none(), "dual closure tuple Option[Int]")
-  must(ut_i64.0 == 5 && ut_i64.1.is_none(), "dual closure tuple Option[Int64]")
-  // Borrowed nested untyped None flowing into sinks + reused
+  // Separate annotated closures for packed+boxed Option tuples (open Option rejected)
+  let mk_ut_int = fn(x : Int) -> (Int, Option[Int]) { (x, None) }
+  let mk_ut_i64 = fn(x : Int) -> (Int, Option[Int64]) { (x, None) }
+  let ut_int : (Int, Option[Int]) = mk_ut_int(5)
+  let ut_i64 : (Int, Option[Int64]) = mk_ut_i64(5)
+  must(ut_int.0 == 5 && ut_int.1.is_none(), "closure tuple Option[Int]")
+  must(ut_i64.0 == 5 && ut_i64.1.is_none(), "closure tuple Option[Int64]")
+  // Borrowed nested Option flowing into sinks + reused
   let opt_sink_check = fn(v : Option[(Int, Option[Int])], want : Int, tag : String) -> Unit {
     match v {
       Some((k, None)) => must(k == want, "opt sink " + tag)
       _ => must(false, "opt sink bad " + tag)
     }
   }
-  let mk_uo = fn(x : Int) { Some((x, None)) }
+  let mk_uo = fn(x : Int) -> Option[(Int, Option[Int])] { Some((x, None)) }
   let uo6 = mk_uo(6)
   opt_sink_check(uo6, 6, "direct borrow 1")
   opt_sink_check(uo6, 6, "direct borrow 2")
@@ -546,7 +547,7 @@ pub fn main(w : World) -> Int {
   omx.unlock()
   opt_sink_check(omv, 6, "Mutex::new")
   // Borrowed combined (Result, Option)
-  let mk_uboth = fn(x : Int) { (Ok(x), None) }
+  let mk_uboth = fn(x : Int) { (Ok(x), None as Option[Int]) }
   let ub8 = mk_uboth(8)
   let both_check = fn(v : (Result[Int, CryptoErr], Option[Int])) -> Int {
     match v {

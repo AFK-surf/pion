@@ -182,13 +182,13 @@ PY
 # 3. Nothing reads the elements.
 wf > "$TMP_DIR/unread.pion" <<'EOF'
 fn count(t : Bool) -> Int {
-  let mut n = [].length() + [None].length() + Map([]).length() + [[]].copy().length()
-  n = n + (if t { [] } else { [None] }).to_imm().length() + Map([]).keys().length()
+  let mut n = [].length() + [None as Option[Int]].length() + Map([]).length() + [[]].copy().length()
+  n = n + (if t { [] } else { [None as Option[Int]] }).to_imm().length() + Map([]).keys().length()
   for x in [] {
     let _ = x
     n = n + 100
   }
-  if [].is_empty() && [].pop().is_none() && [] == [] && [None] != [] && ![].contains("a") {
+  if [].is_empty() && ([].pop() as Option[Int]).is_none() && [] == [] && [None as Option[Int]] != [] && ![].contains("a") {
     n = n + 10
   }
   let _ = []
@@ -238,7 +238,7 @@ let z = e + 1.5; log(z.to_string())
 let z = 2L * e; log(z.to_string())
 ignore(e == "a" || e < 2L)
 ignore([e, e].length())
-ignore(Some(e).is_some())
+let o : Option[Int] = Some(e); ignore(o.is_some())
 ignore(geq(gid(e), "a"))
 ignore(Bx::{ v: e })
 ignore(P::{ ..e }.n)
@@ -248,7 +248,7 @@ let f = fn() { log(e) }; f()
 let f = fn() -> String { e }; log(f())
 match (e, 1) { t => { let f = fn() { ignore(t) }; f() } }
 scope(w, fn(s) { spawn(s, fn() { ignore(e) }) })
-match None { Some(x) => { let f = fn() { log(x) }; f() }; None => () }
+match (None as Option[String]) { Some(x) => { let f = fn() { log(x) }; f() }; None => () }
 io_println(w, [][0])
 ignore(env_get(w, [][0]))
 io_println(w, [][0] + "a")
@@ -259,7 +259,7 @@ for x in [] { let f = fn() { log(x) }; f() }
 for x in [] { let mut y = x; y += 1.5; log(y.to_string()) }
 for x in [] { let z = x || x; ignore(z) }
 for x in [] { if x is true { return 1 } }
-match Some([][0]) { Some(false) => (); _ => () }
+let o : Option[Bool] = Some([][0]); match o { Some(false) => (); _ => () }
 for xs in [[]] { for x in xs { io_println(w, x) } }
 match Some([]) { Some(xs) => io_println(w, xs[0]); None => () }
 EOF

@@ -228,7 +228,7 @@ pub fn main(w : World) -> Int {
   m.update(fn(v : Array[Int]) { v.push(3); v })
   out = out + m.with_lock(fn(v : Array[Int]) { v.length() }).to_string() + " "
   // The boxed `Option[_]` eq of `None == None` in the same unit as the packed ones.
-  out = out + ob(None == None) + ob(seven() == 7)
+  out = out + ob((None as Option[String]) == None) + ob(seven() == 7)
   let ch = Channel::new(2)
   let _ = ch.try_send(1)
   out = out + " " + ch.recv().unwrap_or(0).to_string()
