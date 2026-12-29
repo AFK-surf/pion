@@ -329,6 +329,16 @@ cli_check_one() {
 # windows-arm64 (and run in local MODE=full) so zero tests are dropped while
 # win_e stays under the 3-minute hard cap. Pass PION_JOBS=2 via env per task
 # so it does not leak into caller steps or the windows-arm64 post command.
+_WIN_EARLY_BG_TASKS=0
+_WIN_EARLY_P144_1=0
+# Start the pionc-free, OUT_DIR-free bg-tasks self-test early at below-normal
+# priority so it drains during QBE/runtime/bootstrap without starving builds.
+# Keep setup_pion_tc at the end of enqueue_win_arch_indep_tests so its 60s
+# deadline is never squeezed under heavy bootstrap contention.
+start_win_early_arch_indep_tests() {
+  _WIN_EARLY_BG_TASKS=1
+  bg_task_low bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
+}
 enqueue_win_arch_indep_tests() {
   _wq_prio="${1:-normal}"
   if [ "$_wq_prio" = low ]; then
@@ -339,33 +349,39 @@ enqueue_win_arch_indep_tests() {
   _wq_pionc_w="$(cygpath -w "$PIONC")"
   _wq_have_py=0
   command -v python3 >/dev/null 2>&1 && _wq_have_py=1
-  if [ "$_wq_have_py" = 1 ]; then
+  mkdir -p "$TMP_DIR/cas_pkg_install" "$TMP_DIR/cas_diag_deps"
+  # Strict LPT order from measured windows-11-arm runs (longest first):
+  # p144_1 (32-45s), [bg_tasks_selftest (28-38s)], p144_0 (18-26s),
+  # cli_diag_compile (17-25s), pkg_install (14-19s), setup_pion_rest (11-16s),
+  # diag_deps (10-15s), cli_docs_docs (8-12s), [setup_pion_tc (2-3s)].
+  if [ "$_wq_have_py" = 1 ] && [ "${_WIN_EARLY_P144_1:-0}" != 1 ]; then
     "$_wq_fn" p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_JOBS=2 PION_SHARD=1/4 \
       sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
   fi
-  "$_wq_fn" bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
-  "$_wq_fn" setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \
-    env PION_JOBS=2 PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$_wq_pionc_w" \
-    sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+  if [ "${_WIN_EARLY_BG_TASKS:-0}" != 1 ]; then
+    "$_wq_fn" bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
+  fi
   if [ "$_wq_have_py" = 1 ]; then
     "$_wq_fn" p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_JOBS=2 PION_SHARD=0/4 \
       sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
   fi
-  "$_wq_fn" cli_docs_docs "pionc CLI check (pionc_docs/check.py)" env PION_JOBS=2 PIONC_W="$_wq_pionc_w" \
-    ROOT_DIR="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cli_docs_docs" \
-    python3 -S "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$_wq_pionc_w"
   "$_wq_fn" cli_diag_compile "pionc CLI check (diag_compile/check.py)" env PION_JOBS=2 PIONC_W="$_wq_pionc_w" \
     ROOT_DIR="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cli_diag_compile" \
     python3 -S "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$_wq_pionc_w"
-  "$_wq_fn" setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain-windows)" \
-    env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
-  mkdir -p "$TMP_DIR/cas_pkg_install" "$TMP_DIR/cas_diag_deps"
   "$_wq_fn" pkg_install "tests/e2e/pkg_install/run_e2e.sh" env PION_JOBS=2 CC="$CC" \
     TMPDIR="$TMP_DIR/cas_pkg_install" PION_CACHE_DIR="$TMP_DIR/cas_pkg_install" \
     sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"
+  "$_wq_fn" setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \
+    env PION_JOBS=2 PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$_wq_pionc_w" \
+    sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
   "$_wq_fn" diag_deps "tests/e2e/diag_deps/run_e2e.sh" env PION_JOBS=2 CC="$CC" \
     TMPDIR="$TMP_DIR/cas_diag_deps" PION_CACHE_DIR="$TMP_DIR/cas_diag_deps" \
     sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC"
+  "$_wq_fn" cli_docs_docs "pionc CLI check (pionc_docs/check.py)" env PION_JOBS=2 PIONC_W="$_wq_pionc_w" \
+    ROOT_DIR="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cli_docs_docs" \
+    python3 -S "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$_wq_pionc_w"
+  "$_wq_fn" setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain-windows)" \
+    env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 }
 
 if [ "$MODE" != "e2e" ]; then
@@ -415,6 +431,9 @@ need_built "[2/5] build-runtime.sh" "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_c
   "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_cli.o"
 
 seg_mark "[2/5] runtime build"
+if [ "$MODE" = full ] || { [ "$MODE" = bootstrap ] && [ "$WIN_QBE_T" = arm64_win ]; }; then
+  start_win_early_arch_indep_tests
+fi
 bg_task_join qbe_build
 need_built "[1/5] build-qbe.sh" "$OUT_DIR/qbe.exe"
 
@@ -681,6 +700,15 @@ PIONC="$OUT_DIR/pionc_win.exe"
 bg_task_join std_c
 rm -rf "$OUT_DIR/std-c-obj"
 mv "$TMP_DIR/std_c/lib/std-c-obj" "$OUT_DIR/std-c-obj"
+
+# p144_1 is the longest Windows ARM64 tail suite (~32s) and only needs the
+# finalized Stage 4 pionc and std-c-obj; start it at below-normal priority
+# ahead of [4.5/5] so it does not wait behind win_par_units or queue slots.
+if [ "$MODE" = bootstrap ] && [ "$WIN_QBE_T" = arm64_win ] && command -v python3 >/dev/null 2>&1; then
+  _WIN_EARLY_P144_1=1
+  bg_task_low p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_JOBS=2 PION_SHARD=1/4 \
+    sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+fi
 
 # The fixed-point compiler is final. Stage privately while required checks
 # and the post command run, leaving the upload decision to the workflow.
