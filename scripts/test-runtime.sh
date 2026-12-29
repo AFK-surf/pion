@@ -345,25 +345,7 @@ fi
 return "$failed"
 }
 
-step_prep() {
-echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
-CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
-need_built build-runtime.sh "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" \
-    "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_io.o" "$OUT_DIR/pion_cli.o"
-_EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
-# No compiler may compete with the benchmark or the functional tests.
-build_tests
-
-echo "=== 2. Run unit + MT + 4-core speedup benchmark (-O2) ==="
-# test_rt links pion_cli.o, whose constructor opts the process into THP as it
-# does pionc: the functional runs take the user-program default
-# (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
-if [ "${PION_SKIP_BENCH:-0}" = "1" ]; then
-    echo "runtime bench skipped (PION_SKIP_BENCH=1)"
-    PION_NO_THP=1 "$OUT_DIR/test_rt_o2"
-else
-    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --bench
-fi
+post_rt_flags() {
 # spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK.
 (ulimit -s 1024 && PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --spawn-stack)
 # #thread_local: a foreign thread in a fresh ST process forces MT without
@@ -397,22 +379,20 @@ if [ "$HOST_OS" = "Linux" ]; then
             ;;
     esac
 fi
-if "$OUT_DIR/test_rt_o2" --tl-reentry 2>"$OUT_DIR/tl_reentry.err" || ! grep -q '#thread_local reentry' "$OUT_DIR/tl_reentry.err"; then
+if "$OUT_DIR/test_rt_o2" --tl-reentry 2>"$POST_DIR/tl_reentry.err" || ! grep -q '#thread_local reentry' "$POST_DIR/tl_reentry.err"; then
     echo "FAIL: recursive #thread_local init did not trap" >&2
     exit 1
 fi
 # pion_str_concat_mix rejects a part count outside 0..64 with the length error.
 for f in --mix-over64 --mix-neg; do
-    if "$OUT_DIR/test_rt_o2" $f 2>"$OUT_DIR/mix_n.err" || ! grep -q 'container length exceeds maximum' "$OUT_DIR/mix_n.err"; then
+    if "$OUT_DIR/test_rt_o2" $f 2>"$POST_DIR/mix_n.err" || ! grep -q 'container length exceeds maximum' "$POST_DIR/mix_n.err"; then
         echo "FAIL: pion_str_concat_mix $f was not rejected" >&2
         exit 1
     fi
 done
-# Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --chan-gaps
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-short-lived
+}
+
+post_misc() {
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
 "$OUT_DIR/test_alloc_hooks"
 # take_imm tells inline Bytes from a separate buffer by drop_fn, not address:
@@ -443,8 +423,6 @@ if [ "$HOST_QBE_TGT" = arm64_apple ] && command -v otool >/dev/null 2>&1; then
     done
 fi
 "$OUT_DIR/test_alloc_hooks_archive"
-# On-demand Native SIMD RGBA8/P75-B/strip4 runtime parity + OOB/overlap gate.
-"$OUT_DIR/test_simd_o2"
 # pion_simd_find_str from libpionrt_cli.a alone, as `pionc` links it.
 "$OUT_DIR/test_cli_simd_link"
 # Single-object runtime build (`-DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB`,
@@ -454,6 +432,100 @@ if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pio
     echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
     exit 1
 fi
+}
+
+run_post_job() {
+    case "$1" in
+        reap_short) PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-short-lived ;;
+        # On-demand Native SIMD RGBA8/P75-B/strip4 runtime parity + OOB/overlap gate.
+        simd)       "$OUT_DIR/test_simd_o2" ;;
+        # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
+        reap_scope) PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap ;;
+        reap_slab)  PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage ;;
+        reap_chan)  PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --chan-gaps ;;
+        misc)       post_misc ;;
+        rt_flags)   post_rt_flags ;;
+        *) echo "FAIL: unknown post-bench job '$1'" >&2; return 2 ;;
+    esac
+}
+
+run_post_bench_checks() {
+    POST_DIR=$(mktemp -d "$OUT_DIR/rt-post.XXXXXX")
+    POST_PIDS=""
+    trap 'trap "" INT TERM HUP; for _p in $POST_PIDS; do kill "$_p" 2>/dev/null || true; done; for _p in $POST_PIDS; do wait "$_p" 2>/dev/null || true; done; rm -rf "$POST_DIR"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    # Longest-first queue keeps --slab-short-lived (dominant) overlapping with every other check.
+    _post_n=0
+    for _name in reap_short simd reap_scope reap_slab misc rt_flags reap_chan; do
+        _post_n=$((_post_n + 1))
+        printf '%s\n' "$_name" > "$POST_DIR/$_post_n.name"
+    done
+    _post_lanes=$(tsan_at_once)
+    [ "$_post_lanes" -le "$_post_n" ] || _post_lanes=$_post_n
+    _post_l=0
+    while [ "$_post_l" -lt "$_post_lanes" ]; do
+        _post_l=$((_post_l + 1))
+        (
+            _jp=""
+            trap 'trap "" INT TERM HUP; [ -z "$_jp" ] || { kill "$_jp" 2>/dev/null || true; wait "$_jp" 2>/dev/null || true; }' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            trap 'exit 129' HUP
+            _k=0
+            while [ "$_k" -lt "$_post_n" ]; do
+                _k=$((_k + 1))
+                mkdir "$POST_DIR/$_k.claim" 2>/dev/null || continue
+                read -r _name < "$POST_DIR/$_k.name"
+                # Keep set -e active inside run_post_job; callers must invoke run_post_bench_checks directly (not under || / && / if, which disables set -e in bash 3.2 subshells).
+                (set -e; run_post_job "$_name") > "$POST_DIR/$_name.log" 2>&1 &
+                _jp=$!
+                _rc=0
+                wait "$_jp" || _rc=$?
+                _jp=""
+                echo "$_rc" > "$POST_DIR/$_name.rc"
+            done
+        ) &
+        POST_PIDS="$POST_PIDS $!"
+    done
+    for _p in $POST_PIDS; do wait "$_p" || true; done
+    POST_PIDS=""
+    _post_bad=0
+    for _name in rt_flags reap_scope reap_chan reap_slab reap_short misc simd; do
+        [ ! -s "$POST_DIR/$_name.log" ] || cat "$POST_DIR/$_name.log"
+        _rc=$(cat "$POST_DIR/$_name.rc" 2>/dev/null || echo "missing")
+        if [ "$_rc" != 0 ]; then
+            echo "FAIL: post-bench runtime check ($_name), exit $_rc" >&2
+            _post_bad=1
+        fi
+    done
+    rm -rf "$POST_DIR"
+    trap - EXIT INT TERM HUP
+    return "$_post_bad"
+}
+
+step_prep() {
+echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
+CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+need_built build-runtime.sh "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" \
+    "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_io.o" "$OUT_DIR/pion_cli.o"
+_EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
+# No compiler may compete with the benchmark or the functional tests.
+build_tests
+
+echo "=== 2. Run unit + MT + 4-core speedup benchmark (-O2) ==="
+# test_rt links pion_cli.o, whose constructor opts the process into THP as it
+# does pionc: the functional runs take the user-program default
+# (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
+if [ "${PION_SKIP_BENCH:-0}" = "1" ]; then
+    echo "runtime bench skipped (PION_SKIP_BENCH=1)"
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2"
+else
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --bench
+fi
+# Functional checks run in a bounded pool only after --bench has finished exclusively.
+run_post_bench_checks
 }
 
 # One process per CPU, at most 4, and 2 GiB of memory for each.
@@ -472,135 +544,263 @@ tsan_at_once() {
     echo "$_n"
 }
 
-# tsan_start <binary> "<PION_NO_THP or -> <flags>"...: run every item in <binary>,
-# at most tsan_at_once together. Item N logs to $TSAN_LOGS/N; N.rc appears when it ends.
-tsan_start() {
-    _bin=$1
-    shift
-    _lanes=$(tsan_at_once)
-    rm -rf "$TSAN_LOGS"
-    mkdir -p "$TSAN_LOGS"
-    _i=0
-    for _item in "$@"; do
-        _i=$((_i + 1))
-        printf '%s\n' "$_item" > "$TSAN_LOGS/$_i.item"
+# par_start <logdir> <lanes> <binary> "<PION_NO_THP or -> <flags>"...
+# Run every item in <binary> across at most <lanes> workers.
+# Item N logs to <logdir>/N; <logdir>/N.rc appears when it ends. Sets PAR_PIDS.
+par_start() {
+    _p_dir=$1
+    _p_lanes=$2
+    _p_bin=$3
+    shift 3
+    rm -rf "$_p_dir"
+    mkdir -p "$_p_dir"
+    _p_i=0
+    for _p_item in "$@"; do
+        _p_i=$((_p_i + 1))
+        printf '%s\n' "$_p_item" > "$_p_dir/$_p_i.item"
     done
-    _lane=0
-    TSAN_LANES=""
-    while [ "$_lane" -lt "$_lanes" ]; do
-        _lane=$((_lane + 1))
-        tsan_lane "$_bin" "$_i" &
-        TSAN_LANES="$TSAN_LANES $!"
+    [ "$_p_lanes" -le "$_p_i" ] || _p_lanes=$_p_i
+    _p_lane=0
+    PAR_PIDS=""
+    while [ "$_p_lane" -lt "$_p_lanes" ]; do
+        _p_lane=$((_p_lane + 1))
+        par_lane "$_p_dir" "$_p_bin" "$_p_i" &
+        PAR_PIDS="$PAR_PIDS $!"
     done
 }
 
 # Take the next free item (mkdir claims it) until none is left.
-tsan_lane() {
-    _k=0
-    while [ "$_k" -lt "$2" ]; do
-        _k=$((_k + 1))
-        mkdir "$TSAN_LOGS/$_k.claim" 2>/dev/null || continue
-        read -r _thp _flags < "$TSAN_LOGS/$_k.item"
-        _rc=0
-        if [ "$_thp" = - ]; then
-            "$1" ${_flags:+"$_flags"} > "$TSAN_LOGS/$_k" 2>&1 || _rc=$?
+par_lane() {
+    _pl_dir=$1
+    _pl_bin=$2
+    _pl_n=$3
+    _pl_k=0
+    while [ "$_pl_k" -lt "$_pl_n" ]; do
+        _pl_k=$((_pl_k + 1))
+        mkdir "$_pl_dir/$_pl_k.claim" 2>/dev/null || continue
+        read -r _pl_thp _pl_flags < "$_pl_dir/$_pl_k.item"
+        _pl_rc=0
+        if [ "$_pl_thp" = - ]; then
+            "$_pl_bin" ${_pl_flags:+"$_pl_flags"} > "$_pl_dir/$_pl_k" 2>&1 || _pl_rc=$?
         else
-            PION_NO_THP=$_thp "$1" ${_flags:+"$_flags"} > "$TSAN_LOGS/$_k" 2>&1 || _rc=$?
+            PION_NO_THP=$_pl_thp "$_pl_bin" ${_pl_flags:+"$_pl_flags"} > "$_pl_dir/$_pl_k" 2>&1 || _pl_rc=$?
         fi
-        echo "$_rc" > "$TSAN_LOGS/$_k.rc"
+        echo "$_pl_rc" > "$_pl_dir/$_pl_k.rc"
     done
 }
 
-# tsan_finish <count>: print every log in order; fail unless <count> items ran and passed.
-tsan_finish() {
-    for _p in $TSAN_LANES; do wait "$_p" || true; done
-    _k=0
-    _passed=0
-    _bad=0
-    while [ -f "$TSAN_LOGS/$((_k + 1)).item" ]; do
-        _k=$((_k + 1))
-        [ ! -f "$TSAN_LOGS/$_k" ] || cat "$TSAN_LOGS/$_k"
-        _rc=$(cat "$TSAN_LOGS/$_k.rc" 2>/dev/null || echo "none: it did not finish")
-        if [ "$_rc" = 0 ]; then
-            _passed=$((_passed + 1))
+# par_finish <logdir> <label> <count>: print every log in order; fail unless <count> items ran and passed.
+par_finish() {
+    _pf_dir=$1
+    _pf_label=$2
+    _pf_want=$3
+    for _pf_p in $PAR_PIDS; do wait "$_pf_p" || true; done
+    PAR_PIDS=""
+    _pf_k=0
+    _pf_passed=0
+    _pf_bad=0
+    while [ -f "$_pf_dir/$((_pf_k + 1)).item" ]; do
+        _pf_k=$((_pf_k + 1))
+        [ ! -f "$_pf_dir/$_pf_k" ] || cat "$_pf_dir/$_pf_k" || _pf_bad=1
+        _pf_rc=$(cat "$_pf_dir/$_pf_k.rc" 2>/dev/null || echo "none: it did not finish")
+        if [ "$_pf_rc" = 0 ]; then
+            _pf_passed=$((_pf_passed + 1))
         else
-            read -r _thp _flags < "$TSAN_LOGS/$_k.item"
-            echo "FAIL: TSan test_rt ${_flags:-(full run)} (PION_NO_THP=$_thp), exit $_rc; its output is above" >&2
-            _bad=1
+            read -r _pf_thp _pf_flags < "$_pf_dir/$_pf_k.item"
+            echo "FAIL: $_pf_label ${_pf_flags:-(full run)} (PION_NO_THP=$_pf_thp), exit $_pf_rc; its output is above" >&2
+            _pf_bad=1
         fi
     done
-    if [ "$_bad" -ne 0 ] || [ "$_passed" -ne "$1" ]; then
-        echo "FAIL: TSan test_rt: $_passed items passed, want $1" >&2
-        exit 1
+    if [ "$_pf_bad" -ne 0 ] || [ "$_pf_passed" -ne "$_pf_want" ]; then
+        echo "FAIL: $_pf_label: $_pf_passed items passed, want $_pf_want" >&2
+        return 1
     fi
-    echo "[PASS] TSan test_rt: $_passed of $1 items"
+    echo "[PASS] $_pf_label: $_pf_passed of $_pf_want items"
+}
+
+# cc_par_link <objdir> <lanes> <out> <incdir> <cflags> <ldflags> <src>...
+# Compile <src> list with -c using up to <lanes> workers, then link <out>.
+# Sets CC_PIDS while compiling so caller traps can reap workers on interrupt.
+cc_par_link() {
+    _cc_dir=$1
+    _cc_lanes=$2
+    _cc_out=$3
+    _cc_inc=$4
+    _cc_cflags=$5
+    _cc_ldflags=$6
+    shift 6
+    rm -rf "$_cc_dir" || return 1
+    mkdir -p "$_cc_dir" || return 1
+    _cc_n=0
+    for _cc_src in "$@"; do
+        _cc_n=$((_cc_n + 1))
+        printf '%s\n' "$_cc_src" > "$_cc_dir/$_cc_n.src" || return 1
+    done
+    [ "$_cc_lanes" -le "$_cc_n" ] || _cc_lanes=$_cc_n
+    _cc_l=0
+    CC_PIDS=""
+    while [ "$_cc_l" -lt "$_cc_lanes" ]; do
+        _cc_l=$((_cc_l + 1))
+        (
+            _k=0
+            while [ "$_k" -lt "$_cc_n" ]; do
+                _k=$((_k + 1))
+                mkdir "$_cc_dir/$_k.claim" 2>/dev/null || continue
+                IFS= read -r _src < "$_cc_dir/$_k.src" || exit 1
+                _rc=0
+                set -f
+                # shellcheck disable=SC2086
+                "$CC" $_cc_cflags -I"$_cc_inc" -c "$_src" -o "$_cc_dir/$_k.o" > "$_cc_dir/$_k.log" 2>&1 || _rc=$?
+                set +f
+                echo "$_rc" > "$_cc_dir/$_k.rc"
+            done
+        ) &
+        CC_PIDS="$CC_PIDS $!"
+    done
+    for _cc_p in $CC_PIDS; do wait "$_cc_p" || true; done
+    CC_PIDS=""
+    _cc_bad=0
+    _cc_k=0
+    while [ "$_cc_k" -lt "$_cc_n" ]; do
+        _cc_k=$((_cc_k + 1))
+        [ ! -s "$_cc_dir/$_cc_k.log" ] || cat "$_cc_dir/$_cc_k.log" || _cc_bad=1
+        _cc_rc=$(cat "$_cc_dir/$_cc_k.rc" 2>/dev/null || echo "missing")
+        if [ "$_cc_rc" != 0 ]; then
+            IFS= read -r _cc_src < "$_cc_dir/$_cc_k.src"
+            echo "FAIL: compile $_cc_src (exit $_cc_rc)" >&2
+            _cc_bad=1
+        fi
+    done
+    [ "$_cc_bad" -eq 0 ] || return 1
+    _cc_k=0
+    set --
+    while [ "$_cc_k" -lt "$_cc_n" ]; do
+        _cc_k=$((_cc_k + 1))
+        set -- "$@" "$_cc_dir/$_cc_k.o"
+    done
+    _cc_link_rc=0
+    set -f
+    # shellcheck disable=SC2086
+    "$CC" $_cc_cflags "$@" $_cc_ldflags -o "$_cc_out" || _cc_link_rc=$?
+    set +f
+    return "$_cc_link_rc"
 }
 
 step_tsan() {
-TSAN_LOGS="$OUT_DIR/tsan-logs"
+TSAN_TMP=$(mktemp -d "$OUT_DIR/rt-tsan.XXXXXX")
+PAR_PIDS=""
+CC_PIDS=""
+trap 'trap "" INT TERM HUP; for _p in $CC_PIDS $PAR_PIDS; do kill "$_p" 2>/dev/null || true; done; for _p in $CC_PIDS $PAR_PIDS; do wait "$_p" 2>/dev/null || true; done; rm -rf "$TSAN_TMP"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+_tsan_lanes=$(tsan_at_once)
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
-"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
+# Put test_rt.c first (dominant compile unit) for LPT scheduling.
+cc_par_link "$TSAN_TMP/obj-rt" "$_tsan_lanes" "$OUT_DIR/test_rt_tsan" "$RT_DIR" \
+    "-std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror" \
+    "-lm -lpthread" \
+    "$RT_DIR/test_rt.c" "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c"
 # The full run and the items below are separate processes and one core each: run
 # them together, or this chain alone decides when the macOS gate ends.
-tsan_start "$OUT_DIR/test_rt_tsan" "1 " \
+par_start "$TSAN_TMP/logs-rt" "$_tsan_lanes" "$OUT_DIR/test_rt_tsan" "1 " \
     "- --tl-st-foreign" "- --tl-st-enter" "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" \
     "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback" \
     "1 --scope-reap" "1 --slab-subpage" "0 --slab-thp" "1 --slab-thp"
-tsan_finish 14
+par_finish "$TSAN_TMP/logs-rt" "TSan test_rt" 14
 _want_children=45
 case "$HOST_OS:$HOST_ARCH" in
     Darwin:arm64|Darwin:aarch64|Linux:x86_64|Linux:amd64) _want_children=49 ;;
 esac
-grep -qF "[PASS] child checks: ${_want_children} of ${_want_children} " "$TSAN_LOGS/1" ||
+grep -qF "[PASS] child checks: ${_want_children} of ${_want_children} " "$TSAN_TMP/logs-rt/1" ||
     { echo "FAIL: TSan test_rt did not report its ${_want_children} child checks" >&2; exit 1; }
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
-            "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
-            tsan_start "$OUT_DIR/test_rt_tpc_tsan" "- --tp-cache" "- --tl-st-foreign" "- --tl-st-enter" \
+            cc_par_link "$TSAN_TMP/obj-tpc" "$_tsan_lanes" "$OUT_DIR/test_rt_tpc_tsan" "$RT_DIR" \
+                "-std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror" \
+                "-lm -lpthread" \
+                "$RT_DIR/test_rt.c" "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c"
+            par_start "$TSAN_TMP/logs-tpc" "$_tsan_lanes" "$OUT_DIR/test_rt_tpc_tsan" "- --tp-cache" "- --tl-st-foreign" "- --tl-st-enter" \
                 "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" "- --tl-seq-handoff"
-            tsan_finish 7
+            par_finish "$TSAN_TMP/logs-tpc" "TSan test_rt_tpc" 7
             ;;
     esac
 fi
-rm -rf "$TSAN_LOGS"
+rm -rf "$TSAN_TMP"
+trap - EXIT INT TERM HUP
+}
+
+run_simd_asan() {
+    "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$RT_DIR" \
+        "$RT_DIR/pion_simd.c" "$RT_DIR/pion_simd_strip.c" "$RT_DIR/pion_simd_f32.c" "$RT_DIR/pion_simd_bytes.c" "$RT_DIR/pion_simd_crc32.c" "$RT_DIR/pion_simd_crc32c.c" "$RT_DIR/pion_simd_blake3.c" "$RT_DIR/pion_simd_teddy.c" "$RT_DIR/pion_simd_csv.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan" &&
+        "$OUT_DIR/test_simd_asan"
 }
 
 step_asan() {
+ASAN_TMP=$(mktemp -d "$OUT_DIR/rt-asan.XXXXXX")
+PAR_PIDS=""
+CC_PIDS=""
+SIMD_PID=""
+trap 'trap "" INT TERM HUP; for _p in $CC_PIDS $PAR_PIDS $SIMD_PID; do kill "$_p" 2>/dev/null || true; done; for _p in $CC_PIDS $PAR_PIDS $SIMD_PID; do wait "$_p" 2>/dev/null || true; done; rm -rf "$ASAN_TMP"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+_asan_lanes=$(tsan_at_once)
+_rt_lanes=$_asan_lanes
+_overlap_simd=0
+if [ "$_asan_lanes" -gt 1 ]; then
+    # Reserve 1 lane for test_simd_asan (compile + run) so total concurrency stays <= tsan_at_once().
+    _rt_lanes=$((_asan_lanes - 1))
+    _overlap_simd=1
+fi
 echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
-"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
-PION_NO_THP=1 "$OUT_DIR/test_rt_asan"
-"$OUT_DIR/test_rt_asan" --tl-st-foreign
-"$OUT_DIR/test_rt_asan" --tl-st-enter
-"$OUT_DIR/test_rt_asan" --mt-switch
-"$OUT_DIR/test_rt_asan" --tl-owner-exit
-"$OUT_DIR/test_rt_asan" --tl-mt-first-exit
-"$OUT_DIR/test_rt_asan" --tl-seq-handoff
-"$OUT_DIR/test_rt_asan" --tp-cache
-"$OUT_DIR/test_rt_asan" --immortal-ascii-mt
-"$OUT_DIR/test_rt_asan" --immortal-ascii-state1-fallback
-PION_NO_THP=0 "$OUT_DIR/test_rt_asan" --slab-thp
-if [ "$HOST_OS" = "Linux" ]; then
+if [ "$_overlap_simd" -eq 1 ]; then
+    (run_simd_asan) > "$ASAN_TMP/simd.log" 2>&1 &
+    SIMD_PID=$!
+fi
+_asan_rc=0
+cc_par_link "$ASAN_TMP/obj-rt" "$_rt_lanes" "$OUT_DIR/test_rt_asan" "$RT_DIR" \
+    "-std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror" \
+    "-lm -lpthread" \
+    "$RT_DIR/test_rt.c" "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" || _asan_rc=1
+if [ "$_asan_rc" -eq 0 ]; then
+    par_start "$ASAN_TMP/logs-rt" "$_rt_lanes" "$OUT_DIR/test_rt_asan" "1 " \
+        "- --tl-st-foreign" "- --tl-st-enter" "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" \
+        "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback" \
+        "0 --slab-thp"
+    par_finish "$ASAN_TMP/logs-rt" "ASan test_rt" 11 || _asan_rc=1
+fi
+if [ "$_asan_rc" -eq 0 ] && [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
-            "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_asan"
-            "$OUT_DIR/test_rt_tpc_asan" --tp-cache
-            "$OUT_DIR/test_rt_tpc_asan" --tl-st-foreign
-            "$OUT_DIR/test_rt_tpc_asan" --tl-st-enter
-            "$OUT_DIR/test_rt_tpc_asan" --mt-switch
-            "$OUT_DIR/test_rt_tpc_asan" --tl-owner-exit
-            "$OUT_DIR/test_rt_tpc_asan" --tl-mt-first-exit
-            "$OUT_DIR/test_rt_tpc_asan" --tl-seq-handoff
+            cc_par_link "$ASAN_TMP/obj-tpc" "$_rt_lanes" "$OUT_DIR/test_rt_tpc_asan" "$RT_DIR" \
+                "-std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror" \
+                "-lm -lpthread" \
+                "$RT_DIR/test_rt.c" "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" || _asan_rc=1
+            if [ "$_asan_rc" -eq 0 ]; then
+                par_start "$ASAN_TMP/logs-tpc" "$_rt_lanes" "$OUT_DIR/test_rt_tpc_asan" "- --tp-cache" "- --tl-st-foreign" "- --tl-st-enter" \
+                    "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" "- --tl-seq-handoff"
+                par_finish "$ASAN_TMP/logs-tpc" "ASan test_rt_tpc" 7 || _asan_rc=1
+            fi
             ;;
     esac
 fi
-"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_simd.c" "$RT_DIR/pion_simd_strip.c" "$RT_DIR/pion_simd_f32.c" "$RT_DIR/pion_simd_bytes.c" "$RT_DIR/pion_simd_crc32.c" "$RT_DIR/pion_simd_crc32c.c" "$RT_DIR/pion_simd_blake3.c" "$RT_DIR/pion_simd_teddy.c" "$RT_DIR/pion_simd_csv.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan"
-"$OUT_DIR/test_simd_asan"
+if [ "$_overlap_simd" -eq 1 ]; then
+    _simd_rc=0
+    wait "$SIMD_PID" || _simd_rc=$?
+    SIMD_PID=""
+    [ ! -s "$ASAN_TMP/simd.log" ] || cat "$ASAN_TMP/simd.log"
+    if [ "$_simd_rc" -ne 0 ]; then
+        echo "FAIL: ASan+UBSan test_simd_asan (exit $_simd_rc)" >&2
+        _asan_rc=1
+    fi
+elif [ "$_asan_rc" -eq 0 ]; then
+    run_simd_asan || _asan_rc=1
+fi
+rm -rf "$ASAN_TMP"
+trap - EXIT INT TERM HUP
+return "$_asan_rc"
 }
 
 check_sqrt() {
