@@ -1879,3 +1879,174 @@ test "from_str trailing whitespace/chars and skip_value/number edge cases" {
   let d2 : Result[Double, DecodeError] = from_str("1E0")
   assert_true(d2.unwrap_or(-1.0) == 1.0, "double 1E0")
 }
+
+fn st_bytes_of(s : String) -> Bytes {
+  let n = s.length()
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = s.code_unit_at(i).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+test "from_bytes and from_bytes_slice match from_str across values, errors, UTF-8, and slices" {
+  // Full document parity (strings, escapes, surrogates, UTF-8, numbers, nested objects/arrays).
+  let raw_doc = st_bytes_of(ST_DOC)
+  let sv : Result[JsonValue, DecodeError] = from_str(ST_DOC)
+  let bv : Result[JsonValue, DecodeError] = from_bytes(raw_doc)
+  assert_true(sv.is_ok() && bv.is_ok(), "full doc ok")
+  match (sv, bv) {
+    (Ok(a), Ok(b)) => assert_true(json_equal(a, b), "full doc json_equal")
+    _ => ()
+  }
+
+  // Every prefix of ST_DOC matches error status and relative offset.
+  let n = ST_DOC.length()
+  let mut i = 0
+  while i <= n {
+    let pre_s = ST_DOC.slice(0, i)
+    let rs : Result[JsonValue, DecodeError] = from_str(pre_s)
+    let rb : Result[JsonValue, DecodeError] = from_bytes_slice(raw_doc, 0, i)
+    assert_true(rs.is_ok() == rb.is_ok(), "prefix status " + i.to_string())
+    match (rs, rb) {
+      (Err(es), Err(eb)) => assert_true(es.kind == eb.kind && es.offset == eb.offset, "prefix err " + i.to_string())
+      _ => ()
+    }
+    i = i + 1
+  }
+
+  // Non-zero slice offsets: bounds clamped like Bytes::slice, error offsets relative to slice.
+  let padded = st_bytes_of("GARBAGE{\"id\":7,\"msg\":\"hi\\n\u{4e2d}\",\"v\":12.5}GARBAGE")
+  let ok_mid : Result[JsonValue, DecodeError] = from_bytes_slice(padded, 7, padded.length() - 7)
+  let ok_str : Result[JsonValue, DecodeError] = from_str("{\"id\":7,\"msg\":\"hi\\n\u{4e2d}\",\"v\":12.5}")
+  match (ok_mid, ok_str) {
+    (Ok(a), Ok(b)) => assert_true(json_equal(a, b), "slice ok parity")
+    _ => assert_true(false, "slice ok failed")
+  }
+  let bad_mid : Result[JsonValue, DecodeError] = from_bytes_slice(padded, 7, padded.length() - 6)
+  match bad_mid {
+    Err(e) => assert_true(e.kind == Syntax && e.offset == padded.length() - 14, "slice trailing offset " + e.to_string())
+    Ok(_) => assert_true(false, "slice trailing accepted")
+  }
+  let clamped : Result[Int, DecodeError] = from_bytes_slice(st_bytes_of("42"), -5, 99)
+  assert_true(clamped.unwrap_or(-1) == 42, "slice clamped")
+  let empty_slice : Result[Int, DecodeError] = from_bytes_slice(st_bytes_of("42"), 2, 1)
+  assert_true(empty_slice.is_err(), "empty slice err")
+
+  // Invalid UTF-8, unpaired surrogates, bad escapes, control chars, out-of-range ints/doubles.
+  let bad_cases : Array[(String, DecodeErrorKind)] = [
+    ("\"\xff\"", Utf8),
+    ("\"\xc0\xaf\"", Utf8),
+    ("\"\xed\xa0\x80\"", Utf8),
+    ("\"\\uD800\"", Utf8),
+    ("\"\\uDC00\"", Utf8),
+    ("\"\\uD800\\u0041\"", Utf8),
+    ("\"\\u12\"", Syntax),
+    ("\"\\u123g\"", Syntax),
+    ("\"\\x\"", Syntax),
+    ("\"\x01\"", Syntax),
+    ("\"unterminated", Syntax),
+    ("01", Syntax),
+    ("1e", Syntax),
+    ("1e400", Range),
+  ]
+  for c in bad_cases {
+    let (txt, want_kind) = c
+    let rs : Result[JsonValue, DecodeError] = from_str(txt)
+    let rb : Result[JsonValue, DecodeError] = from_bytes(st_bytes_of(txt))
+    match (rs, rb) {
+      (Err(es), Err(eb)) =>
+      assert_true(
+        es.kind == want_kind && eb.kind == want_kind && es.offset == eb.offset && es.reason == eb.reason,
+        "bad parity " + txt + ": " + eb.to_string() + " vs " + es.to_string(),
+      )
+      _ => assert_true(false, "bad case accepted: " + txt)
+    }
+  }
+
+  // Range errors on typed ints/uint64 and long decimal fallback (> 64 bytes).
+  let r_i64_ovf : Result[Int64, DecodeError] = from_bytes(st_bytes_of("99999999999999999999"))
+  assert_true(r_i64_ovf is Err(e) && e.kind == Range && e.offset == 0, "int64 range")
+  let r_i8 : Result[Int8, DecodeError] = from_bytes(st_bytes_of("300"))
+  assert_true(r_i8 is Err(e) && e.kind == Range && e.offset == 0, "int8 range")
+  let r_u64 : Result[UInt64, DecodeError] = from_bytes(st_bytes_of("18446744073709551615"))
+  assert_true(r_u64.unwrap_or(0UL) == 18446744073709551615UL, "u64 max")
+  let r_u64_neg : Result[UInt64, DecodeError] = from_bytes(st_bytes_of("-1"))
+  assert_true(r_u64_neg is Err(e) && e.kind == Range, "u64 neg")
+  let long_num = "1.500000000000000000000000000000000000000000000000000000000000000000000"
+  let r_ld : Result[Double, DecodeError] = from_bytes(st_bytes_of(long_num))
+  assert_true(r_ld.unwrap_or(0.0) == 1.5, "long double bytes")
+  let ovf_sb = StringBuilder()
+  ovf_sb.write_string("1.")
+  let mut oi = 0
+  while oi < 70 {
+    ovf_sb.write_char('0')
+    oi = oi + 1
+  }
+  ovf_sb.write_string("e400")
+  let r_ld_ovf : Result[Double, DecodeError] = from_bytes(st_bytes_of(ovf_sb.to_string()))
+  assert_true(r_ld_ovf is Err(e) && e.kind == Range, "long double overflow bytes")
+
+  // Slice boundary stops UTF-8 and string scanning cleanly (must not read past `end`).
+  let over = st_bytes_of("\"abc\"123")
+  let r_cut : Result[String, DecodeError] = from_bytes_slice(over, 0, 4)
+  assert_true(r_cut is Err(e) && e.kind == Syntax && e.offset == 4, "cut string at slice end")
+  let r_ok : Result[String, DecodeError] = from_bytes_slice(over, 0, 5)
+  assert_true(r_ok.unwrap_or("") == "abc", "exact string at slice end")
+  let r_mb = st_bytes_of("\"\u{4e2d}\"")
+  let r_mb_cut : Result[String, DecodeError] = from_bytes_slice(r_mb, 0, 3)
+  assert_true(r_mb_cut is Err(e) && e.kind == Utf8, "cut multibyte utf8 at slice end")
+
+  // Multi-value NDJSON streaming via one Reader + at_end() and derived key loop.
+  let keys = "\x00\x02id\x00\x04name"
+  let req = 3UL
+  let ndjson = st_bytes_of("{\"id\":1,\"name\":\"a\"}\n{\"name\":\"b\\n\",\"extra\":[1,true,null,\"z\"],\"id\":2}\r\n  ")
+  let r = reader_from_bytes(ndjson)
+  let mut count = 0
+  let mut id_sum = 0L
+  while !r.at_end() {
+    let mut cur = 0
+    let mut seen = 0UL
+    let mut err : Option[DecodeError] = None
+    let mut prev = -1
+    let mut id = 0L
+    let mut name = ""
+    while true {
+      let fi = r.next_derived_key(keys, req, prev, mut cur, mut seen, mut err)
+      if fi < 0 {
+        break
+      }
+      prev = fi
+      if fi == 0 {
+        id = r.read_derived_field(mut err, 0L)
+      } else {
+        name = r.read_derived_field(mut err, "")
+      }
+    }
+    assert_true(err.is_none(), "ndjson derived err")
+    id_sum = id_sum + id
+    if count == 0 {
+      assert_true(name == "a", "ndjson row 0")
+    } else {
+      assert_true(name == "b\n", "ndjson row 1")
+    }
+    count = count + 1
+  }
+  assert_true(count == 2 && id_sum == 3L, "ndjson streamed 2 rows")
+  assert_true(r.at_end(), "at_end idempotent")
+
+  // string_is (ASCII + escaped + non-ASCII) and skip_value on Bytes.
+  let rs_esc = reader_from_bytes(st_bytes_of("\"a\\nb\""))
+  assert_true(rs_esc.string_is("a\nb"), "bytes string_is escaped")
+  assert_true(rs_esc.skip_value().is_ok() && rs_esc.at_end(), "bytes skip_value cached")
+  let rs_mb = reader_from_bytes(st_bytes_of("\"\u{4e2d}\""))
+  assert_true(rs_mb.string_is("\u{4e2d}") && rs_mb.skip_value().is_ok(), "bytes string_is utf8")
+  let r_arr_rd = reader_from_bytes(st_bytes_of("[1,2, 3,4]"))
+  let r_arr : Result[Array[Int], DecodeError] = finish(r_arr_rd, read_array(r_arr_rd))
+  match r_arr {
+    Ok(xs) => assert_true(xs.length() == 4 && xs[0] == 1 && xs[3] == 4, "bytes array")
+    Err(e) => assert_true(false, "bytes array err: " + e.to_string())
+  }
+}
