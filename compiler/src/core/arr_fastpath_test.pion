@@ -1,0 +1,519 @@
+///|
+test "arr_fastpath: loop-promoted push and write_byte SSA and negative guards" {
+  let src =
+  #|fn side(n : Int) -> Int { if n <= 0 { 0 } else { side(n - 1) + 1 } }
+  #|pub fn ok_u64(n : Int) -> Array[UInt64] {
+  #|  let out : Array[UInt64] = Array::with_capacity(n)
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    out.push(i.to_int64().reinterpret_as_uint64() * 3UL)
+  #|    i = i + 1
+  #|  }
+  #|  out
+  #|}
+  #|pub fn ok_byte(n : Int) -> Array[Byte] {
+  #|  let out : Array[Byte] = Array::new()
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    out.push((97 + (i & 15)).to_byte())
+  #|    i = i + 1
+  #|  }
+  #|  out
+  #|}
+  #|pub fn ok_sb(n : Int) -> String {
+  #|  let sb = StringBuilder::with_capacity(n)
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    sb.write_byte((65 + (i & 15)).to_byte())
+  #|    i = i + 1
+  #|  }
+  #|  sb.to_string()
+  #|}
+  #|pub fn ok_sb_take(flag : Bool) -> Int {
+  #|  let sb = StringBuilder::with_capacity(200)
+  #|  let mut i = 0
+  #|  while i < 300 {
+  #|    sb.write_byte((65 + (i & 15)).to_byte())
+  #|    i = i + 1
+  #|  }
+  #|  let _ = sb.take_bytes()
+  #|  let mut j = 0
+  #|  while j < 4 {
+  #|    if flag { sb.write_byte(88.to_byte()) }
+  #|    j = j + 1
+  #|  }
+  #|  sb.length()
+  #|}
+  #|pub fn ok_nonloop_push(x : UInt64) -> Array[UInt64] {
+  #|  let a : Array[UInt64] = Array::with_capacity(2)
+  #|  a.push(x)
+  #|  a.push(x + 1UL)
+  #|  a
+  #|}
+  #|pub fn neg_break(n : Int) -> Array[Int] {
+  #|  let out : Array[Int] = Array::new()
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    if i == 5 { break }
+  #|    out.push(i)
+  #|    i = i + 1
+  #|  }
+  #|  out
+  #|}
+  #|pub fn neg_read_len(n : Int) -> Array[Int] {
+  #|  let out : Array[Int] = Array::new()
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    out.push(out.length())
+  #|    i = i + 1
+  #|  }
+  #|  out
+  #|}
+  #|pub fn neg_call(n : Int) -> Array[Int] {
+  #|  let out : Array[Int] = Array::new()
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    let _ = side(i & 1)
+  #|    out.push(i)
+  #|    i = i + 1
+  #|  }
+  #|  out
+  #|}
+  #|pub fn neg_rc_elem(n : Int) -> Array[String] {
+  #|  let out : Array[String] = Array::new()
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    out.push("x")
+  #|    i = i + 1
+  #|  }
+  #|  out
+  #|}
+  #|pub fn neg_alias_pair(a : Array[Int], b : Array[Int], n : Int) -> Unit {
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    a.push(i)
+  #|    b.push(i + 10)
+  #|    i = i + 1
+  #|  }
+  #|}
+  #|pub fn neg_wb_noloop(sb : StringBuilder) -> Unit {
+  #|  sb.write_byte(65.to_byte())
+  #|}
+  let cr = check_source_files_full("af_push", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  for name in ["ok_u64", "ok_byte", "ok_sb", "ok_sb_take"] {
+    let b = pir_t_extract_fn(ssa, name)
+    assert_true(b.contains("@wh_pe_") && b.contains("@wh_pf_"), name + " must hoist:\n" + b)
+  }
+  let sbt = pir_t_extract_fn(ssa, "ok_sb_take")
+  assert_true(sbt.contains("@wh_pfn_") && sbt.contains("cnel "), "ok_sb_take must guard NUL flush:\n" + sbt)
+  let nlp = pir_t_extract_fn(ssa, "ok_nonloop_push")
+  assert_true(nlp.contains("@pir_ap_f_") && nlp.contains("call $pion_arr_push("), "non-loop release push must inline fast path:\n" + nlp)
+  for name in ["neg_break", "neg_read_len", "neg_call", "neg_rc_elem", "neg_alias_pair", "neg_wb_noloop"] {
+    let b = pir_t_extract_fn(ssa, name)
+    assert_true(!b.contains("@wh_pe_") && !b.contains("@wh_pf_"), name + " must not hoist:\n" + b)
+  }
+  let wbn = pir_t_extract_fn(ssa, "neg_wb_noloop")
+  assert_true(!wbn.contains("@sb_fast_") && wbn.contains("call $pion_strbuf_push_byte("), "non-loop write_byte:\n" + wbn)
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wasm_ssa.contains("@wh_pe_") && !wasm_ssa.contains("@wh_pf_"), "wasm32 must not hoist")
+}
+
+///|
+test "arr_fastpath: local unfrozen array adopt elision and negative guards" {
+  let src =
+  #|pub struct Slot { a : Array[UInt64], b : String }
+  #|fn mk(x : UInt64) -> Slot {
+  #|  let a : Array[UInt64] = Array::with_capacity(1)
+  #|  a.push(x)
+  #|  Slot::{ a, b: "k" }
+  #|}
+  #|fn esc(xs : Array[Slot]) -> Int { xs.length() }
+  #|pub fn ok_local(n : Int) -> UInt64 {
+  #|  let ring : Array[Slot] = Array::with_capacity(4)
+  #|  let mut i = 0
+  #|  while i < 4 {
+  #|    ring.push(mk(i.to_int64().reinterpret_as_uint64()))
+  #|    i = i + 1
+  #|  }
+  #|  i = 0
+  #|  while i < n {
+  #|    ring[i & 3] = mk(i.to_int64().reinterpret_as_uint64())
+  #|    i = i + 1
+  #|  }
+  #|  ring[0].a[0]
+  #|}
+  #|pub fn neg_param(ring : Array[Slot], idx : Int, x : UInt64) -> Unit {
+  #|  ring[idx] = mk(x)
+  #|}
+  #|pub fn neg_escape(x : UInt64) -> Int {
+  #|  let ring : Array[Slot] = Array::with_capacity(1)
+  #|  ring.push(mk(x))
+  #|  let n = esc(ring)
+  #|  ring[0] = mk(x + 1UL)
+  #|  n
+  #|}
+  #|pub fn neg_alias(x : UInt64) -> Int {
+  #|  let ring : Array[Slot] = Array::with_capacity(1)
+  #|  ring.push(mk(x))
+  #|  let alias = ring
+  #|  ring[0] = mk(x + 1UL)
+  #|  alias.length()
+  #|}
+  #|pub fn neg_clo(x : UInt64) -> Int {
+  #|  let ring : Array[Slot] = Array::with_capacity(1)
+  #|  ring.push(mk(x))
+  #|  let f = fn() -> Int { ring.length() }
+  #|  ring[0] = mk(x + 1UL)
+  #|  f()
+  #|}
+  #|pub fn neg_shadow(x : UInt64) -> Int {
+  #|  let ring : Array[Slot] = Array::with_capacity(1)
+  #|  ring.push(mk(x))
+  #|  if x > 0UL {
+  #|    let ring : Array[Slot] = Array::with_capacity(1)
+  #|    ring.push(mk(x))
+  #|    ring[0] = mk(x + 1UL)
+  #|  }
+  #|  ring.length()
+  #|}
+  #|pub fn neg_iife(x : UInt64) -> Int {
+  #|  let v : Array[Array[Slot]] = Array::new()
+  #|  let ring : Array[Slot] = Array::with_capacity(1)
+  #|  ring.push(mk(x))
+  #|  (fn() -> Unit { v.push(ring) })()
+  #|  ring[0] = mk(x + 1UL)
+  #|  v.length()
+  #|}
+  let cr = check_source_files_full("af_uf", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let ok_b = pir_t_extract_fn(ssa, "ok_local")
+  assert_true(!ok_b.contains("@adopt_fz_") && !ok_b.contains("call $pion_rc_freeze("), "ok_local must elide adopt_fz:\n" + ok_b)
+  for name in ["neg_param", "neg_escape", "neg_alias", "neg_clo", "neg_shadow", "neg_iife"] {
+    let b = pir_t_extract_fn(ssa, name)
+    assert_true(b.contains("@adopt_fz_") && b.contains("call $pion_rc_freeze("), name + " must keep adopt_fz:\n" + b)
+  }
+}
+
+///|
+test "arr_fastpath: borrowed Map.get get-or-insert SSA and negative guards" {
+  let src =
+  #|pub fn ok_str_map(m : Map[String, Array[UInt64]], k : String, x : UInt64) -> Unit {
+  #|  let v = match m.get(k) {
+  #|    Some(e) => e
+  #|    None => {
+  #|      let nv : Array[UInt64] = Array::new()
+  #|      m.set(k, nv)
+  #|      nv
+  #|    }
+  #|  }
+  #|  v.push(x)
+  #|  if (x & 7UL) == 0UL {
+  #|    v[0] = v[0] + x
+  #|  }
+  #|}
+  #|pub fn ok_int_map(m : Map[Int, Array[UInt64]], k : Int, x : UInt64) -> Unit {
+  #|  let v = match m.get(k) {
+  #|    Some(e) => e
+  #|    None => {
+  #|      let nv : Array[UInt64] = Array::with_capacity(4)
+  #|      m.set(k, nv)
+  #|      nv
+  #|    }
+  #|  }
+  #|  v.push(x)
+  #|}
+  #|pub fn neg_escape(m : Map[String, Array[UInt64]], k : String, sink : Array[Array[UInt64]], x : UInt64) -> Unit {
+  #|  let v = match m.get(k) {
+  #|    Some(e) => e
+  #|    None => {
+  #|      let nv : Array[UInt64] = Array::new()
+  #|      m.set(k, nv)
+  #|      nv
+  #|    }
+  #|  }
+  #|  sink.push(v)
+  #|  v.push(x)
+  #|}
+  #|pub fn neg_mutate_map(m : Map[String, Array[UInt64]], k : String, x : UInt64) -> Unit {
+  #|  let v = match m.get(k) {
+  #|    Some(e) => e
+  #|    None => {
+  #|      let nv : Array[UInt64] = Array::new()
+  #|      m.set(k, nv)
+  #|      nv
+  #|    }
+  #|  }
+  #|  m.remove(k)
+  #|  v.push(x)
+  #|}
+  #|pub fn neg_ret_tail(m : Map[String, Array[UInt64]], k : String) -> Array[UInt64] {
+  #|  let v = match m.get(k) {
+  #|    Some(e) => e
+  #|    None => {
+  #|      let nv : Array[UInt64] = Array::new()
+  #|      m.set(k, nv)
+  #|      nv
+  #|    }
+  #|  }
+  #|  v
+  #|}
+  #|pub fn neg_rc_push(m : Map[String, Array[String]], k : String, s : String) -> Unit {
+  #|  let v = match m.get(k) {
+  #|    Some(e) => e
+  #|    None => {
+  #|      let nv : Array[String] = Array::new()
+  #|      m.set(k, nv)
+  #|      nv
+  #|    }
+  #|  }
+  #|  v.push(s)
+  #|}
+  #|fn flush_sum(xs : Array[UInt64]) -> UInt64 {
+  #|  let mut acc = 0UL
+  #|  for x in xs { acc = acc + x }
+  #|  acc
+  #|}
+  #|pub fn neg_remove_last(pending : Map[String, Array[UInt64]], key : String, x : UInt64) -> UInt64 {
+  #|  let batch = match pending.get(key) {
+  #|    Some(b) => b
+  #|    None => {
+  #|      let nb : Array[UInt64] = Array::new()
+  #|      pending.set(key, nb)
+  #|      nb
+  #|    }
+  #|  }
+  #|  batch.push(x)
+  #|  if batch.length() >= 3 {
+  #|    pending.remove(key)
+  #|    flush_sum(batch)
+  #|  } else {
+  #|    0UL
+  #|  }
+  #|}
+  let cr = check_source_files_full("af_mgi", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  for name in ["ok_str_map", "ok_int_map"] {
+    let b = pir_t_extract_fn(ssa, name)
+    assert_true(!b.contains("call $pion_rc_inc(") && b.contains("@pir_mget_h_") && b.contains("@pir_mget_m_"), name + " must borrow without rc_inc:\n" + b)
+    assert_eq(p58_count_substr(b, "call $pion_rc_dec("), 1)
+  }
+  for name in ["neg_escape", "neg_mutate_map", "neg_ret_tail", "neg_rc_push", "neg_remove_last"] {
+    let b = pir_t_extract_fn(ssa, name)
+    assert_true(b.contains("call $pion_rc_inc("), name + " must keep rc_inc:\n" + b)
+  }
+}
+
+///|
+test "arr_fastpath: runtime correctness across growth, zero-iter, and map rehash" {
+  // 0, 1, exact boundary (79, 80), and grow past 80 bytes on StringBuilder + Arrays.
+  for n in [0, 1, 79, 80, 200] {
+    let sb = StringBuilder::with_capacity(if n < 16 { n } else { 16 })
+    let mut j = 0
+    while j < n {
+      sb.write_byte((65 + (j & 15)).to_byte())
+      j = j + 1
+    }
+    let s = sb.to_string()
+    assert_eq(s.length(), n)
+    if n > 0 {
+      assert_eq(s.code_unit_at(0), 65)
+      assert_eq(s.code_unit_at(n - 1), 65 + ((n - 1) & 15))
+    }
+    let ab : Array[Byte] = Array::new()
+    let ai : Array[Int] = Array::with_capacity(if n > 4 { 4 } else { n })
+    let au : Array[UInt64] = Array::new()
+    let mut k = 0
+    while k < n {
+      ab.push((k & 255).to_byte())
+      ai.push(k * 3)
+      au.push(k.to_int64().reinterpret_as_uint64() * 7UL)
+      k = k + 1
+    }
+    assert_eq(ab.length(), n)
+    assert_eq(ai.length(), n)
+    assert_eq(au.length(), n)
+    if n > 0 {
+      assert_eq(ab[n - 1].to_int(), (n - 1) & 255)
+      assert_eq(ai[n - 1], (n - 1) * 3)
+      assert_eq(au[n - 1], (n - 1).to_int64().reinterpret_as_uint64() * 7UL)
+    }
+  }
+  // Map get-or-insert across misses, hits, map rehashes, and array growth.
+  let ms : Map[String, Array[UInt64]] = Map::new()
+  let mi : Map[Int, Array[UInt64]] = Map::new()
+  let mut i = 0
+  while i < 500 {
+    let ki = i % 50
+    let ks = "k_" + ki.to_string()
+    let elem_v = i.to_int64().reinterpret_as_uint64() + 1UL
+    let vs = match ms.get(ks) {
+      Some(e) => e
+      None => {
+        let nv : Array[UInt64] = Array::new()
+        ms.set(ks, nv)
+        nv
+      }
+    }
+    vs.push(elem_v)
+    if (i & 3) == 0 { vs[0] = vs[0] + elem_v }
+    let vi = match mi.get(ki) {
+      Some(e) => e
+      None => {
+        let nv : Array[UInt64] = Array::with_capacity(2)
+        mi.set(ki, nv)
+        nv
+      }
+    }
+    vi.push(elem_v)
+    i = i + 1
+  }
+  assert_eq(ms.length(), 50)
+  assert_eq(mi.length(), 50)
+  let mut total_s = 0UL
+  let mut total_i = 0UL
+  let mut k = 0
+  while k < 50 {
+    match ms.get("k_" + k.to_string()) {
+      Some(v) => {
+        assert_eq(v.length(), 10)
+        for x in v { total_s = total_s + x }
+      }
+      None => assert_true(false, "missing string key")
+    }
+    match mi.get(k) {
+      Some(v) => {
+        assert_eq(v.length(), 10)
+        for x in v { total_i = total_i + x }
+      }
+      None => assert_true(false, "missing int key")
+    }
+    k = k + 1
+  }
+  assert_true(total_s > total_i, "expected v[0] updates reflected")
+  // Confirm conditional push inside while flushes accurate length when branch skipped on 1st iter.
+  let cond_a : Array[Int] = Array::new()
+  let mut ci = 0
+  while ci < 4 {
+    if ci >= 2 { cond_a.push(ci) }
+    ci = ci + 1
+  }
+  assert_eq(cond_a.length(), 2)
+  assert_eq(cond_a[0], 2)
+  assert_eq(cond_a[1], 3)
+  let cond_sb = StringBuilder::with_capacity(4)
+  let mut cj = 0
+  while cj < 4 {
+    if cj >= 2 { cond_sb.write_byte((65 + cj).to_byte()) }
+    cj = cj + 1
+  }
+  assert_eq(cond_sb.to_string(), "CD")
+  // Same array passed as two parameters must not lose pushes to stale hoisted lengths.
+  let same : Array[Int] = Array::new()
+  let mut ai2 = 0
+  while ai2 < 4 {
+    let a = same
+    let b = same
+    let mut j2 = 0
+    while j2 < 1 {
+      a.push(ai2)
+      b.push(ai2 + 10)
+      j2 = j2 + 1
+    }
+    ai2 = ai2 + 1
+  }
+  assert_eq(same.length(), 8)
+  assert_eq(same[0], 0)
+  assert_eq(same[1], 10)
+  assert_eq(same[6], 3)
+  assert_eq(same[7], 13)
+}
+
+///|
+struct AfSlot { a : Array[UInt64], b : String }
+
+///|
+fn af_mk_slot(x : UInt64) -> AfSlot {
+  let a : Array[UInt64] = Array::with_capacity(1)
+  a.push(x)
+  AfSlot::{ a, b: "k" }
+}
+
+///|
+fn af_flush_sum(xs : Array[UInt64]) -> UInt64 {
+  let mut acc = 0UL
+  for x in xs { acc = acc + x }
+  acc
+}
+
+///|
+fn af_batch_step(pending : Map[String, Array[UInt64]], key : String, x : UInt64) -> UInt64 {
+  let batch = match pending.get(key) {
+    Some(b) => b
+    None => {
+      let nb : Array[UInt64] = Array::new()
+      pending.set(key, nb)
+      nb
+    }
+  }
+  batch.push(x)
+  if batch.length() >= 3 {
+    pending.remove(key)
+    af_flush_sum(batch)
+  } else {
+    0UL
+  }
+}
+
+///|
+test "arr_fastpath: p0 regressions for remove-last, take_bytes empty loop, and IIFE freeze" (w : World) {
+  // P0-1: last statement removes key from map and flushes borrowed batch.
+  let pending : Map[String, Array[UInt64]] = Map::new()
+  assert_eq(af_batch_step(pending, "k", 10UL), 0UL)
+  assert_eq(af_batch_step(pending, "k", 20UL), 0UL)
+  assert_eq(af_batch_step(pending, "k", 30UL), 60UL)
+  assert_eq(pending.length(), 0)
+  // P0-2: take_bytes() on heap StringBuilder (>80) followed by empty hoisted loop, then writing loop.
+  let sb = StringBuilder::with_capacity(200)
+  let mut i = 0
+  while i < 300 {
+    sb.write_byte((65 + (i & 15)).to_byte())
+    i = i + 1
+  }
+  let taken = sb.take_bytes()
+  assert_eq(taken.length(), 300)
+  let mut j = 0
+  while j < 4 {
+    if j < 0 { sb.write_byte(88.to_byte()) }
+    j = j + 1
+  }
+  assert_eq(sb.length(), 0)
+  let mut k = 0
+  while k < 4 {
+    sb.write_byte((65 + k).to_byte())
+    k = k + 1
+  }
+  assert_eq(sb.to_string(), "ABCD")
+  // P0-3: IIFE captures local array before Array::set; must stay frozen across Mutex + scope/spawn.
+  let mu : Mutex[Array[Array[AfSlot]]] = Mutex::new(Array::new())
+  let out = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    mu.with_lock(fn(v : Array[Array[AfSlot]]) -> Unit {
+      let ring : Array[AfSlot] = Array::with_capacity(1)
+      ring.push(af_mk_slot(1UL))
+      (fn() -> Unit { v.push(ring) })()
+      ring[0] = af_mk_slot(2UL)
+    })
+    spawn(s, fn() -> Unit {
+      mu.with_lock(fn(xs : Array[Array[AfSlot]]) -> Unit {
+        let prev = xs[0][0].a[0]
+        xs[0][0] = af_mk_slot(3UL)
+        out.store((prev * 10UL + xs[0][0].a[0]).to_int())
+      })
+    })
+  })
+  assert_eq(out.load(), 23)
+}

@@ -1,0 +1,539 @@
+// ---------------------------------------------------------------------------
+// Native container push/write_byte loop-header promotion, local non-frozen
+// array adopt elision, and borrowed Map.get get-or-insert lowering.
+// ---------------------------------------------------------------------------
+
+///|
+fn af_var_name(e : LExpr) -> String {
+  match e {
+    LVar(n, _) => n
+    _ => ""
+  }
+}
+
+///|
+fn af_is_local_unfrozen(pe : PirEmit, e : LExpr) -> Bool {
+  let n = af_var_name(e)
+  n.length() > 0 && pe.hoisted_arr_hdrs.contains("#uf:" + n)
+}
+
+///|
+fn af_clear_bval(pe : PirEmit, nm : String) -> Unit {
+  let bn = nm.slice(7, nm.length())
+  pe.borrow_anchors.remove(bn)
+  pe.ephemeral_borrows.remove(bn)
+  pe.ssa_vals.remove(bn)
+  pe.slot_tys.remove(bn)
+}
+
+///|
+fn af_alloc_hdr_slot(g : QbeGen) -> String {
+  let s = qbe_tmp(g)
+  g.fn_allocs.write_string("    " + s + " =l alloc8 8\n")
+  s
+}
+
+///|
+fn af_reload_hdr_slots(g : QbeGen, areg : String, dp_off : String, len_s : String, cap_s : String, dat_s : String) -> Unit {
+  let l0 = qbe_tmp(g)
+  let cp = qbe_tmp(g)
+  let c0 = qbe_tmp(g)
+  let dp = qbe_tmp(g)
+  let d0 = qbe_tmp(g)
+  qbe_emit3(g, l0, " =l loadl ", areg)
+  qbe_emit4(g, "storel ", l0, ", ", len_s)
+  qbe_emit4(g, cp, " =l add ", areg, ", 8")
+  qbe_emit3(g, c0, " =l loadl ", cp)
+  qbe_emit4(g, "storel ", c0, ", ", cap_s)
+  qbe_emit4(g, dp, " =l add ", areg, dp_off)
+  qbe_emit3(g, d0, " =l loadl ", dp)
+  qbe_emit4(g, "storel ", d0, ", ", dat_s)
+}
+
+///|
+fn af_emit_arr_push(
+  pe : PirEmit, e0 : LExpr, areg : String, vl : String, elem : Ty, is_rc_elem : Bool, in_loop_push : Bool,
+) -> Unit {
+  let g = pe.g
+  let vname = af_var_name(e0)
+  if !is_rc_elem && vname.length() > 0 {
+    match (pe.hoisted_arr_hdrs.get("#ps:" + vname), pe.hoisted_arr_hdrs.get("#pd:" + vname)) {
+      (Some((len_s, cap_s)), Some((dat_s, "a"))) => {
+        let len = qbe_tmp(g)
+        let cap = qbe_tmp(g)
+        let ok = qbe_tmp(g)
+        let l_fast = qbe_lbl(g, "pir_ap_f")
+        let l_slow = qbe_lbl(g, "pir_ap_s")
+        let l_end = qbe_lbl(g, "pir_ap_e")
+        qbe_emit3(g, len, " =l loadl ", len_s)
+        qbe_emit3(g, cap, " =l loadl ", cap_s)
+        qbe_emit5(g, ok, " =w csltl ", len, ", ", cap)
+        qbe_emit_term_jnz(g, ok, l_fast, l_slow)
+        qbe_emit_lbl(g, l_fast)
+        let dp = qbe_tmp(g)
+        qbe_emit3(g, dp, " =l loadl ", dat_s)
+        let ep = qbe_emit_arr_ep_ty(g, dp, len, elem)
+        if qbe_is_u8_array_elem(g, elem) {
+          qbe_store_arr_u8(g, vl, ep)
+        } else if qbe_is_4b_array_elem(g, elem) {
+          qbe_store_arr_4b_l(g, vl, ep)
+        } else {
+          qbe_emit4(g, "storel ", vl, ", ", ep)
+        }
+        let nlen = qbe_tmp(g)
+        qbe_emit4(g, nlen, " =l add ", len, ", 1")
+        qbe_emit4(g, "storel ", nlen, ", ", len_s)
+        qbe_emit_term2(g, "jmp ", l_end)
+        qbe_emit_lbl(g, l_slow)
+        qbe_emit4(g, "storel ", len, ", ", areg)
+        qbe_emit5(g, "call $pion_arr_push(l ", areg, ", l ", vl, ")")
+        af_reload_hdr_slots(g, areg, ", 24", len_s, cap_s, dat_s)
+        qbe_emit_term2(g, "jmp ", l_end)
+        qbe_emit_lbl(g, l_end)
+        return
+      }
+      _ => ()
+    }
+  }
+  let inline_ok = in_loop_push || (!g.target_wasm && g.release && !is_rc_elem && vname.length() > 0 && pe.hoisted_arr_hdrs.contains("#fa:" + vname))
+  pir_emit_arr_push_val(g, areg, vl, elem, is_rc_elem, inline_ok)
+}
+
+///|
+fn af_emit_sb_write_byte(pe : PirEmit, e0 : LExpr, sb : String, bw : String) -> Unit {
+  let g = pe.g
+  let vname = af_var_name(e0)
+  if vname.length() > 0 {
+    match (pe.hoisted_arr_hdrs.get("#ps:" + vname), pe.hoisted_arr_hdrs.get("#pd:" + vname)) {
+      (Some((len_s, cap_s)), Some((dat_s, "s"))) => {
+        let slen = qbe_tmp(g)
+        let scap = qbe_tmp(g)
+        let nlen = qbe_tmp(g)
+        let ok = qbe_tmp(g)
+        let l_fast = qbe_lbl(g, "sb_fast")
+        let l_slow = qbe_lbl(g, "sb_slow")
+        let l_end = qbe_lbl(g, "sb_end")
+        qbe_emit3(g, slen, " =l loadl ", len_s)
+        qbe_emit3(g, scap, " =l loadl ", cap_s)
+        qbe_emit4(g, nlen, " =l add ", slen, ", 1")
+        qbe_emit5(g, ok, " =w csltl ", nlen, ", ", scap)
+        qbe_emit_term_jnz(g, ok, l_fast, l_slow)
+        qbe_emit_lbl(g, l_fast)
+        let dp = qbe_tmp(g)
+        let p0 = qbe_tmp(g)
+        qbe_emit3(g, dp, " =l loadl ", dat_s)
+        qbe_emit5(g, p0, " =l add ", dp, ", ", slen)
+        qbe_emit4(g, "storeb ", bw, ", ", p0)
+        qbe_emit4(g, "storel ", nlen, ", ", len_s)
+        qbe_emit_term2(g, "jmp ", l_end)
+        qbe_emit_lbl(g, l_slow)
+        qbe_emit4(g, "storel ", slen, ", ", sb)
+        qbe_emit5(g, "call $pion_strbuf_push_byte(l ", sb, ", w ", bw, ")")
+        af_reload_hdr_slots(g, sb, ", 16", len_s, cap_s, dat_s)
+        qbe_emit_term2(g, "jmp ", l_end)
+        qbe_emit_lbl(g, l_end)
+        return
+      }
+      _ => ()
+    }
+  }
+  qbe_emit_strbuf_push_byte_inline(g, sb, bw, in_hot_loop=pe.hot_loop_depth > 0)
+}
+
+///|
+fn af_is_pure_cast(pn : String) -> Bool {
+  pir_is_pure_scalar_builtin(pn) || pn == "Pion.I32.to_byte" || pn == "Pion.I64.to_byte" || pn == "Pion.U32.to_byte" || pn == "Pion.U64.to_byte" || pn == "Pion.Byte.to_uint64" || pn == "Pion.I64.reinterpret_as_uint64" || pn == "Pion.U64.reinterpret_as_int64" || pn == "Pion.I32.reinterpret_as_uint" || pn == "Pion.U32.reinterpret_as_int"
+}
+
+///|
+fn af_expr_pure_no_cand(g : QbeGen, e : LExpr, cands : Map[String, String]) -> Bool {
+  match e {
+    LLit(_, _, _) | LConstRef(_, _) => true
+    LVar(n, _) => !cands.contains(n)
+    LBin(_, l, r, t) =>
+    pir_is_scalar_map_val_ty(g, t) && pir_is_scalar_map_val_ty(g, l_expr_ty(l)) && pir_is_scalar_map_val_ty(g, l_expr_ty(r)) &&
+    af_expr_pure_no_cand(g, l, cands) && af_expr_pure_no_cand(g, r, cands)
+    LUn(_, x, t) => pir_is_scalar_map_val_ty(g, t) && af_expr_pure_no_cand(g, x, cands)
+    LPure(pn, args, _) => {
+      if !af_is_pure_cast(pn) { return false }
+      for a in args { if !af_expr_pure_no_cand(g, a, cands) { return false } }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn af_collect_push_cands(pe : PirEmit, blk : LBlock, cands : Map[String, String], order : Array[String]) -> Unit {
+  let g = pe.g
+  for st in blk.stmts {
+    match st {
+      LSCall("", _, CBuiltin(bn), args, outs, false, _) if outs.length() == 0 && args.length() == 2 =>
+      match pir_arg_expr(args[0]) {
+        LVar(v, aty) if !cands.contains(v) && order.length() < 1 &&
+        !pe.mut_vars.contains(v) && !pe.mut_param_set.contains(v) && !g.boxed_mut_vars.contains(v) &&
+        !pe.str_spans.contains(v) && !pe.borrowed_mut_vars.contains(v) && !pe.ephemeral_borrows.contains(v) &&
+        !pe.pinned_borrow_anchors.contains(v) && !pe.borrow_anchors.contains(v) &&
+        !pe.hoisted_arr_hdrs.contains(v) && !pe.hoisted_arr_hdrs.contains("#ps:" + v) &&
+        pe.ssa_vals.contains(v) => {
+          let aty_s = subst_ty(aty, g.cur_type_subst)
+          let kind = if bn == "Pion.Array.push" {
+            match aty_s {
+              TArray(el) => {
+                let el_s = subst_ty(el, g.cur_type_subst)
+                if !pir_needs_rc(g, el_s) && pir_flat_elem_tys(g, el_s) is None { "a" } else { "" }
+              }
+              _ => ""
+            }
+          } else if bn == "Pion.StringBuilder.write_byte" {
+            if aty_s is TStringBuilder { "s" } else { "" }
+          } else { "" }
+          if kind.length() > 0 { cands.set(v, kind); order.push(v) }
+        }
+        _ => ()
+      }
+      LSIf(_, tb, eb, _, _) => {
+        af_collect_push_cands(pe, tb, cands, order)
+        af_collect_push_cands(pe, eb, cands, order)
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn af_push_hoist_body_ok(g : QbeGen, blk : LBlock, cands : Map[String, String]) -> Bool {
+  if blk.tail is Some(te) && !af_expr_pure_no_cand(g, te, cands) { return false }
+  for st in blk.stmts {
+    let ok = match st {
+      LSLet(nm, lty, le) => {
+        let ts = subst_ty(lty, g.cur_type_subst)
+        !cands.contains(nm) && !pir_needs_rc(g, ts) && af_expr_pure_no_cand(g, le, cands)
+      }
+      LSAssign(nm, le) => {
+        let ts = subst_ty(l_expr_ty(le), g.cur_type_subst)
+        !cands.contains(nm) && !pir_needs_rc(g, ts) && af_expr_pure_no_cand(g, le, cands)
+      }
+      LSCall("", _, CBuiltin(bn), args, outs, false, _) if outs.length() == 0 && args.length() == 2 =>
+      match pir_arg_expr(args[0]) {
+        LVar(v, _) =>
+        match cands.get(v) {
+          Some(k) => ((k == "a" && bn == "Pion.Array.push") || (k == "s" && bn == "Pion.StringBuilder.write_byte")) && af_expr_pure_no_cand(g, pir_arg_expr(args[1]), cands)
+          None => false
+        }
+        _ => false
+      }
+      LSIf(cond, tb, eb, d, _) if d.length() == 0 =>
+      af_expr_pure_no_cand(g, cond, cands) && af_push_hoist_body_ok(g, tb, cands) && af_push_hoist_body_ok(g, eb, cands)
+      _ => false
+    }
+    if !ok { return false }
+  }
+  true
+}
+
+///|
+fn af_try_emit_while_push_hoist(
+  pe : PirEmit, wm : PirWhileMatch, l_body : String, l_cond : String, l_exit : String, is_hot : Bool,
+) -> Bool {
+  let g = pe.g
+  if g.target_wasm || wm.extra_cond_blk is Some(_) || wm.prefix.length() > 0 { return false }
+  let cands : Map[String, String] = Map([])
+  let order : Array[String] = []
+  af_collect_push_cands(pe, wm.wbody, cands, order)
+  if order.length() == 0 { return false }
+  if !af_expr_pure_no_cand(g, wm.cond, cands) || !af_push_hoist_body_ok(g, wm.wbody, cands) { return false }
+  let l_enter = qbe_lbl(g, "wh_pe")
+  let l_flush = qbe_lbl(g, "wh_pf")
+  pir_emit_while_cond(pe, wm, l_enter, l_exit)
+  qbe_emit_lbl(g, l_enter)
+  let slots : Array[(String, String, String, String, String, String)] = []
+  for v in order {
+    let areg = pe.ssa_vals.get(v).unwrap_or("")
+    let kind = cands.get(v).unwrap_or("")
+    let len_s = af_alloc_hdr_slot(g)
+    let cap_s = af_alloc_hdr_slot(g)
+    let dat_s = af_alloc_hdr_slot(g)
+    af_reload_hdr_slots(g, areg, if kind == "s" { ", 16" } else { ", 24" }, len_s, cap_s, dat_s)
+    pe.hoisted_arr_hdrs.set("#ps:" + v, (len_s, cap_s))
+    pe.hoisted_arr_hdrs.set("#pd:" + v, (dat_s, kind))
+    slots.push((v, areg, kind, len_s, cap_s, dat_s))
+  }
+  qbe_emit_term2(g, "jmp ", l_body)
+  qbe_emit_lbl(g, l_body)
+  if is_hot { pe.hot_loop_depth = pe.hot_loop_depth + 1 }
+  pe.loops.push(PirLoopFrame::{ brk: l_flush, cont: l_cond, scope_depth: pe.rc_scopes.length() })
+  let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false)
+  let _ = pe.loops.pop()
+  if is_hot { pe.hot_loop_depth = pe.hot_loop_depth - 1 }
+  if !g.block_term { qbe_emit_term2(g, "jmp ", l_cond) }
+  qbe_emit_lbl(g, l_cond)
+  pir_emit_while_cond(pe, wm, l_body, l_flush)
+  qbe_emit_lbl(g, l_flush)
+  for it in slots {
+    let (v, areg, kind, len_s, cap_s, dat_s) = it
+    let flen = qbe_tmp(g)
+    qbe_emit3(g, flen, " =l loadl ", len_s)
+    qbe_emit4(g, "storel ", flen, ", ", areg)
+    if kind == "s" {
+      let fcap = qbe_tmp(g); let hnz = qbe_tmp(g)
+      let l_nul = qbe_lbl(g, "wh_pfn"); let l_ok = qbe_lbl(g, "wh_pfd")
+      qbe_emit3(g, fcap, " =l loadl ", cap_s)
+      qbe_emit4(g, hnz, " =w cnel ", fcap, ", 0")
+      qbe_emit_term_jnz(g, hnz, l_nul, l_ok)
+      qbe_emit_lbl(g, l_nul)
+      let fdp = qbe_tmp(g); let fp = qbe_tmp(g)
+      qbe_emit3(g, fdp, " =l loadl ", dat_s)
+      qbe_emit5(g, fp, " =l add ", fdp, ", ", flen)
+      qbe_emit2(g, "storeb 0, ", fp)
+      qbe_emit_term2(g, "jmp ", l_ok)
+      qbe_emit_lbl(g, l_ok)
+    }
+    pe.hoisted_arr_hdrs.remove("#ps:" + v)
+    pe.hoisted_arr_hdrs.remove("#pd:" + v)
+  }
+  qbe_emit_term2(g, "jmp ", l_exit)
+  qbe_emit_lbl(g, l_exit)
+  true
+}
+
+///|
+fn af_pat_disq_uf(p : LPat, cands : Map[String, Bool]) -> Unit {
+  match p {
+    LPVar(n, _) => cands.remove(n)
+    LPCtor(_, _, ps) | LPTuple(ps) | LPOr(ps) => { for x in ps { af_pat_disq_uf(x, cands) } }
+    _ => ()
+  }
+}
+
+///|
+fn af_expr_disq_uf(e : LExpr, cands : Map[String, Bool]) -> Unit {
+  match e {
+    LVar(n, _) => cands.remove(n)
+    LBin(_, l, r, _) => { af_expr_disq_uf(l, cands); af_expr_disq_uf(r, cands) }
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => af_expr_disq_uf(x, cands)
+    LPure(_, args, _) | LCtor(_, _, args, _) | LTuple(args, _) | LStruct(_, args, _) | LArrayLit(args, _) => {
+      for a in args { af_expr_disq_uf(a, cands) }
+    }
+    LIte(c, t, f, _) => { af_expr_disq_uf(c, cands); af_expr_disq_uf(t, cands); af_expr_disq_uf(f, cands) }
+    LClosure(_, _, caps, body, _, _) => {
+      for cap in caps { cands.remove(cap.0) }
+      af_block_disq_uf(body, cands, false)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn af_is_uf_safe_arr_op(bn : String) -> Bool {
+  bn == "Pion.Array.push" || bn == "Pion.Array.set" || bn == "Pion.Array.get" ||
+  bn == "Pion.Array.length" || bn == "Pion.Array.clear" || bn == "Pion.Array.is_empty" || bn == "Pion.Array.pop"
+}
+
+///|
+fn af_block_disq_uf(blk : LBlock, cands : Map[String, Bool], is_top : Bool) -> Unit {
+  if blk.tail is Some(te) { af_expr_disq_uf(te, cands) }
+  for st in blk.stmts {
+    match st {
+      LSLet(n, _, e) => {
+        if !is_top || !cands.contains(n) { cands.remove(n) }
+        match e {
+          LPure(pn, args, _) if is_top && (pn == "Pion.Array.new" || pn == "Pion.Array.with_capacity") => {
+            for a in args { af_expr_disq_uf(a, cands) }
+          }
+          _ => af_expr_disq_uf(e, cands)
+        }
+      }
+      LSLetTuple(ns, _, e) => { for n in ns { cands.remove(n) }; af_expr_disq_uf(e, cands) }
+      LSAssign(n, e) => { cands.remove(n); af_expr_disq_uf(e, cands) }
+      LSSetField(n, _, _, _, e) => { cands.remove(n); af_expr_disq_uf(e, cands) }
+      LSReturn(e) | LSAssert(e, _, _) => af_expr_disq_uf(e, cands)
+      LSIf(c, tb, eb, d, _) => { cands.remove(d); af_expr_disq_uf(c, cands); af_block_disq_uf(tb, cands, false); af_block_disq_uf(eb, cands, false) }
+      LSMatch(sc, _, arms, d, _) => {
+        cands.remove(d); af_expr_disq_uf(sc, cands)
+        for arm in arms {
+          af_pat_disq_uf(arm.pat, cands)
+          af_block_disq_uf(arm.body, cands, false)
+        }
+      }
+      LSLoop(b) => af_block_disq_uf(b, cands, false)
+      LSCall(d, _, callee, args, outs, _, _) => {
+        cands.remove(d)
+        for o in outs { cands.remove(o) }
+        let safe_recv = match callee { CBuiltin(bn) => af_is_uf_safe_arr_op(bn) && args.length() >= 1 && outs.length() == 0; CClosure(ce) => { af_expr_disq_uf(ce, cands); false }; _ => false }
+        let mut ai = 0
+        for a in args {
+          let ae = pir_arg_expr(a)
+          if !(safe_recv && ai == 0 && (a is AVal(_)) && af_var_name(ae).length() > 0) { af_expr_disq_uf(ae, cands) }
+          ai = ai + 1
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn af_mark_local_unfrozen(pe : PirEmit) -> Unit {
+  if pe.g.target_wasm { return }
+  let cands : Map[String, Bool] = Map([])
+  let precap : Map[String, Bool] = Map([])
+  let seen : Map[String, Bool] = Map([])
+  for p in pe.lfn.params { seen.set(p.name, true) }
+  for st in pe.lfn.body.stmts {
+    match st {
+      LSLet(n, ty, LPure(pn, _, _)) if (pn == "Pion.Array.new" || pn == "Pion.Array.with_capacity") && (subst_ty(ty, pe.g.cur_type_subst) is TArray(_)) =>
+      if !seen.contains(n) && !pe.mut_vars.contains(n) && !pe.mut_param_set.contains(n) && !pe.g.boxed_mut_vars.contains(n) {
+        cands.set(n, true)
+        if pn == "Pion.Array.with_capacity" { precap.set(n, true) }
+      } else { cands.remove(n); precap.remove(n) }
+      LSLet(n, _, _) => { cands.remove(n); precap.remove(n); seen.set(n, true) }
+      _ => ()
+    }
+    match st { LSLet(n, _, _) => seen.set(n, true); _ => () }
+  }
+  for k in precap.keys() { pe.hoisted_arr_hdrs.set("#fa:" + k, ("", "")) }
+  if cands.length() == 0 { return }
+  af_block_disq_uf(pe.lfn.body, cands, true)
+  for k in cands.keys() { pe.hoisted_arr_hdrs.set("#uf:" + k, ("", "")) }
+}
+
+///|
+fn af_try_emit_map_get_insert(
+  pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr],
+  eph_cleanup : Array[String], mention_cache : Array[Map[String, Int]],
+) -> Int {
+  let g = pe.g
+  if g.target_wasm { return 0 }
+  let mut step = 0
+  let mut map_args : Option[Array[LExpr]] = None
+  let mut mget_ty = TUnit
+  let mut mres_ty = TUnit
+  let mut dest = ""
+  let mut get_arms : Option[Array[LArm]] = None
+  if i + 1 < limit {
+    match (stmts[i], stmts[i + 1]) {
+      (LSLet(tmp, _, LPure("Pion.Map.get", pa, rt)), LSMatch(LVar(sv, _), _, a, d, dt)) if sv == tmp &&
+      d.length() > 0 && pa.length() == 2 && !pe.mut_vars.contains(tmp) &&
+      !pir_stmt_mentions_var(LSMatch(l_unit(), TUnit, a, "", TUnit), tmp) &&
+      pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0 => {
+        step = 2; map_args = Some(pa); mget_ty = rt; mres_ty = dt; dest = d; get_arms = Some(a)
+      }
+      _ => ()
+    }
+  }
+  if step == 0 {
+    match stmts[i] {
+      LSMatch(LPure("Pion.Map.get", pa, rt), _, a, d, dt) if d.length() > 0 && pa.length() == 2 => {
+        step = 1; map_args = Some(pa); mget_ty = rt; mres_ty = dt; dest = d; get_arms = Some(a)
+      }
+      _ => ()
+    }
+  }
+  let (pargs, arms) = match (map_args, get_arms) {
+    (Some(p), Some(a)) if a.length() == 2 => (p, a)
+    _ => return 0
+  }
+  let (mvar, mty, kvar, kty) = match (pargs[0], pargs[1]) {
+    (LVar(m, mt), LVar(k, kt)) if m != k && dest != m && dest != k => (m, mt, k, kt)
+    _ => return 0
+  }
+  if pe.mut_vars.contains(dest) || pe.mut_param_set.contains(dest) || g.boxed_mut_vars.contains(dest) ||
+  pe.slots.contains(dest) || pe.str_spans.contains(dest) || pe.ssa_vals.contains(dest) ||
+  pe.borrow_anchors.contains(dest) || pe.ephemeral_borrows.contains(dest) ||
+  g.boxed_mut_vars.contains(mvar) || g.boxed_mut_vars.contains(kvar) ||
+  pe.str_spans.contains(mvar) || pe.str_spans.contains(kvar) { return 0 }
+  let (kty_u, vty_u) = pir_map_kv_tys(g, subst_ty(mty, g.cur_type_subst))
+  let exp_vty = match subst_ty(mget_ty, g.cur_type_subst) { TOption(e) => e; _ => vty_u }
+  if !ty_compat_eq(subst_ty(mres_ty, g.cur_type_subst), exp_vty) || !ty_compat_eq(vty_u, exp_vty) ||
+  !pir_needs_rc(g, exp_vty) || !qbe_is_obj_ty(g, exp_vty) ||
+  qbe_ty_has_untyped_option(exp_vty) || qbe_ty_has_untyped_result(exp_vty) ||
+  qbe_needs_untyped_val_norm(g, vty_u, exp_vty) { return 0 }
+  let mut hit_ok = false
+  let mut mb_opt : Option[LBlock] = None
+  for arm in arms {
+    match arm.pat {
+      LPCtor("Option", "Some", pats) if pats.length() == 1 && !hit_ok =>
+      match (pats[0], arm.body.stmts.length(), arm.body.tail) {
+        (LPVar(ev, _), 0, Some(LVar(ev2, _))) if ev == ev2 && ev != mvar && ev != kvar => hit_ok = true
+        _ => return 0
+      }
+      LPCtor("Option", "None", pats) if pats.length() == 0 && mb_opt is None => mb_opt = Some(arm.body)
+      LPWild if mb_opt is None => mb_opt = Some(arm.body)
+      _ => return 0
+    }
+  }
+  let mb = match (hit_ok, mb_opt) { (true, Some(b)) if b.stmts.length() == 2 => b; _ => return 0 }
+  let (nv, ne) = match (mb.stmts[0], mb.stmts[1], mb.tail) {
+    (LSLet(n, nt, e), LSCall("", _, CBuiltin("Pion.Map.set"), cargs, cmut, false, _), Some(LVar(n3, _))) if
+    n.length() > 0 && n == n3 && cmut.length() == 0 && cargs.length() == 3 &&
+    n != mvar && n != kvar && n != dest &&
+    !pe.mut_vars.contains(n) && !g.boxed_mut_vars.contains(n) && !pe.slots.contains(n) &&
+    !pe.ssa_vals.contains(n) && !pe.noescape_local_aggs.contains(n) &&
+    ty_compat_eq(subst_ty(nt, g.cur_type_subst), exp_vty) =>
+    match (pir_arg_expr(cargs[0]), pir_arg_expr(cargs[1]), pir_arg_expr(cargs[2])) {
+      (LVar(m2, _), LVar(k2, _), LVar(n2, _)) if m2 == mvar && k2 == kvar && n2 == n => (n, e)
+      _ => return 0
+    }
+    _ => return 0
+  }
+  let fresh_ok = match ne {
+    LPure("Pion.Array.new", args, _) | LPure("Pion.Map.new", args, _) => args.length() == 0
+    LPure("Pion.Array.with_capacity", args, _) => args.length() == 1 && pir_span_walk(pe, Some(args[0]), stmts, 0, 0, None, dest, mvar, 4, [])
+    _ => false
+  }
+  if !fresh_ok || !pir_span_walk(pe, None, stmts, i + step, stmts.length(), tail, dest, mvar, 5, []) { return 0 }
+  let temps : Array[(String, Ty)] = []
+  let mv = pir_emit_expr_borrowed(pe, LVar(mvar, mty), temps)
+  let out_slot = qbe_alloc_slot(g)
+  let hw = qbe_tmp(g)
+  if qbe_is_vmap_key_ty(g, kty_u) {
+    let vm = qbe_ensure_vmap_fns(g, kty_u, vty_u)
+    let vka = pir_emit_vmap_key_args(pe, LVar(kvar, kty), kty_u, temps)
+    qbe_emit(g, hw + " =w call $pion_vmap_try_get_" + vm + "(l " + mv.reg + qbe_vmap_key_call_args(vka) + ", l " + out_slot + ")")
+  } else {
+    let kl = qbe_as_l(g, pir_emit_expr_borrowed(pe, LVar(kvar, kty), temps))
+    qbe_emit(g, hw + " =w call $pion_map_try_get(l " + mv.reg + ", l " + kl + ", l " + out_slot + ")")
+  }
+  pir_clear_oob_cache(pe)
+  let hold_t = temps.length() > 0
+  if hold_t { pir_push_rc_scope(pe); pir_match_hold_temps(pe, temps) }
+  let l_hit = qbe_lbl(g, "pir_mget_h")
+  let l_miss = qbe_lbl(g, "pir_mget_m")
+  let l_end = qbe_lbl(g, "pir_mget_e")
+  qbe_emit_term_jnz(g, hw, l_hit, l_miss)
+  let tl_mark = g.tl_regs.length()
+  qbe_emit_lbl(g, l_hit)
+  let mv_raw = qbe_tmp(g)
+  qbe_emit3(g, mv_raw, " =l loadl ", out_slot)
+  pir_tl_trunc(g, tl_mark)
+  pir_clear_oob_cache(pe)
+  let hit_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_miss)
+  pir_push_rc_scope(pe)
+  pir_emit_stmt(pe, mb.stmts[0])
+  pir_emit_stmt(pe, mb.stmts[1])
+  let nv_reg = qbe_as_l(g, qval(pe.ssa_vals.get(nv).unwrap_or(""), exp_vty))
+  pir_pop_rc_scope_skip(pe, [])
+  pe.ssa_vals.remove(nv)
+  pe.slot_tys.remove(nv)
+  pir_tl_trunc(g, tl_mark)
+  pir_clear_oob_cache(pe)
+  let miss_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  let res = qbe_tmp(g)
+  pir_emit_phi(g, res, "l", hit_pred, mv_raw, miss_pred, nv_reg)
+  if hold_t { pir_pop_rc_scope_skip(pe, []) }
+  pe.ssa_vals.set(dest, res)
+  pe.slot_tys.set(dest, exp_vty)
+  pe.borrow_anchors.set(dest, mvar)
+  pe.ephemeral_borrows.set(dest, true)
+  if !pe.pinned_borrow_anchors.contains(mvar) {
+    pe.pinned_borrow_anchors.set(mvar, true)
+    eph_cleanup.push("__pin:" + mvar)
+  }
+  eph_cleanup.push("__bval:" + dest)
+  step
+}
