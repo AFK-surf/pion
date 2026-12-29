@@ -41,7 +41,19 @@ if [ -s "$OUT_DIR/std-c-obj/built-with" ] &&
    { cc --version; as --version; } 2>/dev/null | cmp -s - "$OUT_DIR/std-c-obj/built-with"; then
   STD_C_OBJS="$(ls -d "$OUT_DIR"/std-c-obj/*/)"
 fi
-PIONC="$PIONC" PION_QBE="$OUT_DIR/qbe" PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_STD_C_OBJS="${STD_C_OBJS%/}" \
+PKG_PIONC="$PIONC"
+PKG_UNSTRIPPED_PIONC=""
+EXPECT_STRIPPED_PAIR=0
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && command -v strip >/dev/null 2>&1 &&
+   LC_ALL=C readelf -sW "$PIONC" 2>/dev/null | grep -q "Symbol table '\.symtab'"; then
+  # Exercise the release path where bin/pionc is stripped and paired with its unstripped copy.
+  PKG_PIONC="$TMP_DIR/pionc_stripped"
+  cp "$PIONC" "$PKG_PIONC"
+  strip "$PKG_PIONC"
+  PKG_UNSTRIPPED_PIONC="$PIONC"
+  EXPECT_STRIPPED_PAIR=1
+fi
+PIONC="$PKG_PIONC" PION_UNSTRIPPED_PIONC="$PKG_UNSTRIPPED_PIONC" PION_QBE="$OUT_DIR/qbe" PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_STD_C_OBJS="${STD_C_OBJS%/}" \
   PION_RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a" PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a" \
   sh "$ROOT_DIR/scripts/package-release.sh" "$TMP_DIR/dist" > "$TMP_DIR/pkg.log" 2>&1 || {
     cat "$TMP_DIR/pkg.log" >&2
@@ -57,6 +69,15 @@ case "$ARCHIVE" in
 esac
 TC="$(ls -d "$TMP_DIR/unpack"/pion-* | head -n 1)"
 [ -x "$TC/bin/pionc" ] || fail "missing packaged pionc in $TC"
+if [ "$EXPECT_STRIPPED_PAIR" -eq 1 ]; then
+  grep -q 'baseline x86-64 OK' "$TMP_DIR/pkg.log" || {
+    cat "$TMP_DIR/pkg.log" >&2
+    fail "package-release.sh did not record baseline x86-64 OK for stripped pionc pair"
+  }
+  if LC_ALL=C readelf -sW "$TC/bin/pionc" 2>/dev/null | grep -q "Symbol table '\.symtab'"; then
+    fail "expected packaged $TC/bin/pionc to be stripped"
+  fi
+fi
 HOST="$("$TC/bin/pionc" --version | sed -n 's/^pionc [^(]*(\([a-z0-9_]*\),.*/\1/p' | head -n 1)"
 OBJ_DIR="$TC/lib/std-c-obj/$HOST"
 [ -s "$OBJ_DIR/manifest.tsv" ] || fail "missing $OBJ_DIR/manifest.tsv"

@@ -438,6 +438,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      the MSVC ABI and `arm64_win` keep `.pdata` / `.xdata` for SEH.
      A MinGW package whose C functions must be unwound through (a crash handler's stack, a C++ exception or a `longjmp` across them) sets `cc_flags = ["-funwind-tables"]`.
      On Linux, Android and OpenHarmony every compile of C, in dev builds too, gets `-fstack-clash-protection`, so that a function with very large variables stops at the guard below its stack (§6).
+     On Linux `x86_64` (`amd64_sysv`), every C/C++ compile other than assembly also gets `-march=x86-64` before user `cc_flags` whenever the selected compiler accepts it, keeping outputs on baseline x86-64 while letting an explicit `-march=...` override it (§6).
      Each of these flags is part of the C object's cache key.
    - **Release backend** (`--release`): the same embedded QBE pipeline (no LLVM, no separate optimizing toolchain) with release-mode IL, stripping `debug_assert`.
    - **Encapsulation, field mutability, enum methods & scoped testing**:
@@ -4455,6 +4456,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     `cc_flags = ["-fno-stack-clash-protection"]` turns it off.
     GCC for ARM64 counts on a guard of 64 KiB, which glibc gives every thread, and GCC for RISC-V before 15 checks only `alloca` and arrays of variable length.
     For macOS and iOS devices Apple's Clang does the like by itself (`___chkstk_darwin`), for Windows every compiler does (`__chkstk`, `___chkstk_ms`); nothing does for the iOS simulator.
+    On Linux `x86_64` (`amd64_sysv`), every source except assembly (`.s`, `.S`) also receives `-march=x86-64` before the package's `cc_flags`, in every mode, dependencies and `[link.test] c_sources` included, whenever the selected compiler accepts `-Werror -march=x86-64` (so compilers that default to `x86-64-v3` stay runnable on baseline x86-64 CPUs, while wrappers such as `zig cc` that reject the flag skip it).
+    Because `-march=x86-64` precedes user `cc_flags`, an explicit `-march=...` in `pion.toml` overrides it.
     `pionc build|run|bench --profile` adds frame pointers and `-DPION_PROF=1` behind the effective `cc_flags` (§4.3).
     Because dependency packages share those defaults across dev and `--release`, they hit the same `cstub` CAS object without recompiling when switching modes, provided the remaining cache inputs match and the object is cacheable.
     Objects are written atomically to `$PION_CACHE_DIR/obj/cstub_<final_key>.o` (LRU-tracked,

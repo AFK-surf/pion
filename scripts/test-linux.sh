@@ -273,6 +273,8 @@ TMP_DIR="$(mktemp -d)"
 P98_PID=""
 FP_ASM_PID=""
 K1X_PID=""
+BASELINE_PID=""
+BASELINE_STD_PID=""
 CORE_PID=""
 SAN_BG_PID=""
 STD_C_PID=""
@@ -290,7 +292,7 @@ CC_ADJ_PID=""
 CC_HOOKS_AR_PID=""
 CC_SIMD_PID=""
 cleanup() {
-  bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID" "$STD_C_PID" \
+  bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$BASELINE_PID" "$BASELINE_STD_PID" "$CORE_PID" "$SAN_BG_PID" "$STD_C_PID" \
     "$QBE_PID" "$CONTRACT_PID" "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
     "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_REAP_TEST_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
   rm -rf "$TMP_DIR"
@@ -355,6 +357,10 @@ if "$CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null
 fi
 if [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; then
   PROF_FP_FLAGS="$PROF_FP_FLAGS -mbranch-protection=none"
+elif [ "$UNAME_M" = "x86_64" ] || [ "$UNAME_M" = "amd64" ]; then
+  if printf 'int x;\n' | "$CC" -Werror -march=x86-64 -x c -c - -o /dev/null 2>/dev/null; then
+    PROF_FP_FLAGS="$PROF_FP_FLAGS -march=x86-64"
+  fi
 fi
 bg_start "$TMP_DIR/rt_prof.log" "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
 RT_PROF_PID="$BG_PID"
@@ -735,6 +741,19 @@ cp "$TMP_DIR/linux_stage${FP_B}.ssa" "$OUT_DIR/linux_stage.ssa"
 # [6/6] must test the compiler built from this tree, not the (possibly older) seed.
 cp "$TMP_DIR/pionc_linux_s4" "$OUT_DIR/pionc_linux"
 PIONC="$OUT_DIR/pionc_linux"
+if [ "$LINUX_ARCH_LABEL" = "x86_64" ]; then
+  # Overlap disassembly verification of the finished binaries/archives with the checks below.
+  bg_start "$TMP_DIR/baseline.log" python3 -S "$ROOT_DIR/scripts/check-x86-64-baseline.py" \
+    "$OUT_DIR/qbe" \
+    "$OUT_DIR/pionc_linux" \
+    "$OUT_DIR/libpionrt.a" \
+    "$OUT_DIR/libpionrt_cli.a" \
+    "$OUT_DIR/libpionrt_simd.a" \
+    "$OUT_DIR/libpionrt_prof.a" \
+    "$OUT_DIR/libpionrt_cli_prof.a"
+  BASELINE_PID="$BG_PID"
+  T_BASELINE_0="$(now_ms)"
+fi
 # The C fixture needs the host assembler when cc is GCC.
 PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-repro.py" "$PIONC"
 PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC"
@@ -743,6 +762,11 @@ sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
 build_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log" SAN_BG_PID
 build_join "$STD_C_PID" "$TMP_DIR/std_c.log" STD_C_PID
 mv "$TMP_DIR/std_c/lib/std-c-obj" "$OUT_DIR/std-c-obj"
+if [ "$LINUX_ARCH_LABEL" = "x86_64" ]; then
+  bg_start "$TMP_DIR/baseline_std.log" python3 -S "$ROOT_DIR/scripts/check-x86-64-baseline.py" \
+    "$OUT_DIR"/std-c-obj/*/*.o
+  BASELINE_STD_PID="$BG_PID"
+fi
 unset PION_ASAN_RT_LIB PION_RT_ASAN_LIB PION_TSAN_RT_LIB PION_QBE_SAN_DIR PION_QBE_SAN
 {
   IFS= read -r _asan
@@ -850,6 +874,25 @@ if [ "$FIXED_CHK" != '{"ok":true,"unformatted":[]}' ]; then
 fi
 
 if [ "$MODE" = "bootstrap" ]; then
+  if [ -n "$BASELINE_STD_PID" ]; then
+    if bg_join "$BASELINE_STD_PID" "$TMP_DIR/baseline_std.log"; then
+      BASELINE_STD_PID=""
+    else
+      BASELINE_STD_PID=""
+      echo "FAIL: x86-64 baseline check (std-c-obj)" >&2
+      exit 1
+    fi
+  fi
+  if [ -n "$BASELINE_PID" ]; then
+    if bg_join "$BASELINE_PID" "$TMP_DIR/baseline.log"; then
+      BASELINE_PID=""
+      echo "[PASS] Linux x86_64 baseline check ($(( $(now_ms) - T_BASELINE_0 )) ms since start, overlapped)"
+    else
+      BASELINE_PID=""
+      echo "FAIL: x86-64 baseline check (binaries/archives)" >&2
+      exit 1
+    fi
+  fi
   if [ -n "$K1X_PID" ]; then
     if bg_join "$K1X_PID" "$TMP_DIR/k1x.log"; then
       K1X_PID=""
@@ -1436,6 +1479,25 @@ if [ "$MODE" = "full" ]; then
   else
     CORE_PID=""
     exit 1
+  fi
+  if [ -n "$BASELINE_STD_PID" ]; then
+    if bg_join "$BASELINE_STD_PID" "$TMP_DIR/baseline_std.log"; then
+      BASELINE_STD_PID=""
+    else
+      BASELINE_STD_PID=""
+      echo "FAIL: x86-64 baseline check (std-c-obj)" >&2
+      exit 1
+    fi
+  fi
+  if [ -n "$BASELINE_PID" ]; then
+    if bg_join "$BASELINE_PID" "$TMP_DIR/baseline.log"; then
+      BASELINE_PID=""
+      echo "[PASS] Linux x86_64 baseline check ($(( $(now_ms) - T_BASELINE_0 )) ms since start, overlapped)"
+    else
+      BASELINE_PID=""
+      echo "FAIL: x86-64 baseline check (binaries/archives)" >&2
+      exit 1
+    fi
   fi
   if [ -n "$K1X_PID" ]; then
     if bg_join "$K1X_PID" "$TMP_DIR/k1x.log"; then

@@ -161,6 +161,19 @@ esac
 if [ "${#QBE_JOBS}" -gt 4 ] || [ "$QBE_JOBS" -gt "$#" ]; then
     QBE_JOBS=$#
 fi
+QBE_ARCH_FLAGS=""
+case "$OS:$ARCH" in
+    Linux:x86_64|Linux:amd64)
+        case "$COMPILE_CC" in
+            *clang-cl*|*cl.exe|*cl) ;;
+            *)
+                if printf 'int x;\n' | "$COMPILE_CC" -Werror -march=x86-64 -x c -c - -o /dev/null 2>/dev/null; then
+                    QBE_ARCH_FLAGS="-march=x86-64"
+                fi
+                ;;
+        esac
+        ;;
+esac
 PIDS=""
 NJOBS=0
 qbe_wait_batch() {
@@ -181,9 +194,11 @@ for s in $SRCS; do
     set -- "$@" "$obj"
     rm -f "$obj"
     if [ "$s" = "main" ] && [ -n "$QBE_ID_DEF" ]; then
-        "$COMPILE_CC" -std=c99 -O2 -fno-ident "$QBE_ID_DEF" -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+        # shellcheck disable=SC2086 # Split the optional baseline arch flag.
+        "$COMPILE_CC" -std=c99 -O2 $QBE_ARCH_FLAGS -fno-ident "$QBE_ID_DEF" -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
     else
-        "$COMPILE_CC" -std=c99 -O2 -fno-ident -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+        # shellcheck disable=SC2086 # Split the optional baseline arch flag.
+        "$COMPILE_CC" -std=c99 -O2 $QBE_ARCH_FLAGS -fno-ident -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
     fi
     PIDS="$PIDS $!:$s"
     NJOBS=$((NJOBS + 1))
@@ -221,8 +236,8 @@ rm -f "$QBE_OUT"
 if [ "$QBE_IS_CL" -eq 1 ]; then
     "$CC" -O2 "$@" "/Fe:$QBE_OUT" /link /Brepro /STACK:16777216
 else
-    # shellcheck disable=SC2086 # Split the fixed list of linker flags.
-    "$CC" -O2 "$@" $QBE_LINK_FLAGS -o "$QBE_OUT"
+    # shellcheck disable=SC2086 # Split the fixed list of compiler/linker flags.
+    "$CC" -O2 $QBE_ARCH_FLAGS "$@" $QBE_LINK_FLAGS -o "$QBE_OUT"
 fi
 [ -s "$QBE_OUT" ] || { echo "FAIL: build-qbe.sh: $QBE_OUT missing after link" >&2; exit 1; }
 

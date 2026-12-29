@@ -40,6 +40,11 @@ if "$CC_BIN" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/
 fi
 case "$UNAME_S:$UNAME_M" in
   Linux:aarch64|Linux:arm64) FLAGS="$FLAGS -mbranch-protection=none" ;;
+  Linux:x86_64|Linux:amd64)
+    if printf 'int x;\n' | "$CC_BIN" -Werror -march=x86-64 -x c -c - -o /dev/null 2>/dev/null; then
+      FLAGS="$FLAGS -march=x86-64"
+    fi
+    ;;
 esac
 case "$UNAME_S" in
   MINGW*|MSYS*|CYGWIN*|*_NT-*) ;;

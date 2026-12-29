@@ -157,7 +157,7 @@ static inline const uint8_t *pion_sb_str(void *obj, int32_t start, int32_t end) 
 
 #if defined(PION_SB_AVX2_RUNTIME)
 __attribute__((target("avx2")))
-static int64_t pion_sb_find1_avx2(const uint8_t *p, int64_t n, uint8_t c) {
+static PION_SB_NOINLINE int64_t pion_sb_find1_avx2(const uint8_t *p, int64_t n, uint8_t c) {
     __m256i vc = _mm256_set1_epi8((char)c);
     int64_t i = 0;
     for (; i + 32 <= n; i += 32) {
@@ -171,7 +171,7 @@ static int64_t pion_sb_find1_avx2(const uint8_t *p, int64_t n, uint8_t c) {
 }
 
 __attribute__((target("avx2")))
-static int64_t pion_sb_find2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+static PION_SB_NOINLINE int64_t pion_sb_find2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
     __m256i v0 = _mm256_set1_epi8((char)c0);
     __m256i v1 = _mm256_set1_epi8((char)c1);
     int64_t i = 0;
@@ -187,7 +187,7 @@ static int64_t pion_sb_find2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8
 }
 
 __attribute__((target("avx2")))
-static int64_t pion_sb_find3_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2) {
+static PION_SB_NOINLINE int64_t pion_sb_find3_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2) {
     __m256i v0 = _mm256_set1_epi8((char)c0);
     __m256i v1 = _mm256_set1_epi8((char)c1);
     __m256i v2 = _mm256_set1_epi8((char)c2);
@@ -206,7 +206,7 @@ static int64_t pion_sb_find3_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8
 }
 
 __attribute__((target("avx2")))
-static int64_t pion_sb_find4_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) {
+static PION_SB_NOINLINE int64_t pion_sb_find4_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) {
     __m256i v0 = _mm256_set1_epi8((char)c0);
     __m256i v1 = _mm256_set1_epi8((char)c1);
     __m256i v2 = _mm256_set1_epi8((char)c2);
@@ -226,7 +226,7 @@ static int64_t pion_sb_find4_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8
 }
 
 __attribute__((target("avx2")))
-static int64_t pion_sb_find_as2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+static PION_SB_NOINLINE int64_t pion_sb_find_as2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
     __m256i v32 = _mm256_set1_epi8(32);
     __m256i v0 = _mm256_set1_epi8((char)c0);
     __m256i v1 = _mm256_set1_epi8((char)c1);
@@ -246,7 +246,7 @@ static int64_t pion_sb_find_as2_avx2(const uint8_t *p, int64_t n, uint8_t c0, ui
 
 /* Unsigned `v < 0x20` is `min(v, 0x1F) == v`: x86 has only signed byte compares, which also take 0x80 .. 0xFF. */
 __attribute__((target("avx2")))
-static int64_t pion_sb_find_co2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+static PION_SB_NOINLINE int64_t pion_sb_find_co2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
     __m256i v1f = _mm256_set1_epi8(0x1F);
     __m256i v0 = _mm256_set1_epi8((char)c0);
     __m256i v1 = _mm256_set1_epi8((char)c1);
@@ -700,7 +700,7 @@ static inline int pion_sb_mid_eq(const uint8_t *h, const uint8_t *nd, int64_t m)
 /* Returns the match, -1, or -2 - pos to hand `[pos, n)` to Two-Way. `*done`
  * receives the first offset not covered by vector blocks. */
 __attribute__((target("avx2")))
-static int64_t pion_sb_sub_avx2(const uint8_t *h, int64_t n, const uint8_t *nd, int64_t m, int64_t *done) {
+static PION_SB_NOINLINE int64_t pion_sb_sub_avx2(const uint8_t *h, int64_t n, const uint8_t *nd, int64_t m, int64_t *done) {
     __m256i vf = _mm256_set1_epi8((char)nd[0]);
     __m256i vl = _mm256_set1_epi8((char)nd[m - 1]);
     int64_t last = n - m; /* last valid start */
@@ -832,7 +832,7 @@ static inline uint64_t pion_sb_le64(const uint8_t *p) {
  */
 #if defined(PION_SB_AVX2_RUNTIME)
 __attribute__((target("avx2")))
-static int64_t pion_sb_mismatch_avx2(const uint8_t *p, const uint8_t *q, int64_t n) {
+static PION_SB_NOINLINE int64_t pion_sb_mismatch_avx2(const uint8_t *p, const uint8_t *q, int64_t n) {
     int64_t i = 0;
     for (;;) {
         __m256i eq = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(p + i)),
@@ -957,7 +957,7 @@ static inline int64_t pion_sb_chars_short(const uint8_t *p, int64_t n) {
 /* As signed bytes, `0x80 .. 0xBF` are the ones up to -65. A lane holds 255 blocks. */
 #if defined(PION_SB_AVX2_RUNTIME)
 __attribute__((target("avx2")))
-static int64_t pion_sb_chars_avx2(const uint8_t *p, int64_t n) {
+static PION_SB_NOINLINE int64_t pion_sb_chars_avx2(const uint8_t *p, int64_t n) {
     const __m256i zero = _mm256_setzero_si256(), last = _mm256_set1_epi8(-65);
     __m256i sum = zero;
     const uint8_t *e = p + n;
@@ -1030,7 +1030,7 @@ PION_SB_NOINLINE static int64_t pion_sb_chars_long(const uint8_t *p, int64_t n) 
 /* ---- set bits of 64-bit words --------------------------------------------- */
 
 #if defined(PION_SB_AVX2_RUNTIME)
-__attribute__((target("popcnt"))) static int64_t pion_sb_ones_popcnt(const uint64_t *p, int64_t n) {
+__attribute__((target("popcnt"))) static PION_SB_NOINLINE int64_t pion_sb_ones_popcnt(const uint64_t *p, int64_t n) {
     int64_t c = 0;
     for (; n >= 4; p += 4, n -= 4) {
         c += __builtin_popcountll(p[0]) + __builtin_popcountll(p[1]) + __builtin_popcountll(p[2]) + __builtin_popcountll(p[3]);

@@ -7468,6 +7468,83 @@ fn drv_cstub_push_stack_probes(
 }
 
 ///|
+/// Pins Linux x86_64 C/C++ compilations to the baseline `x86-64` ISA so
+/// compilers whose default target is `x86-64-v3` (e.g. GCC 15 on Ubuntu 26.04)
+/// stay runnable on older x86_64 CPUs and match `scripts/build-std-c-objs.sh`.
+/// Probes the actual compiler command instead of matching `zig` by filename so
+/// wrapper scripts around `zig cc` skip `-march=x86-64` cleanly. Placed before
+/// `user_cc_flags` so an explicit `-march=...` in `pion.toml` overrides it.
+fn drv_cstub_push_baseline_arch(
+  world : World,
+  cache_dir : String,
+  eff_cc_flags : Array[String],
+  src_path : String,
+  compiler : String,
+  qbe_target : String,
+  ver_cache : Map[String, String],
+) -> Unit {
+  if qbe_target != "amd64_sysv" || drv_ends_with(src_path, ".s") || drv_ends_with(src_path, ".S") {
+    return
+  }
+  let words = drv_cc_words(world, compiler)
+  let exe = words[0]
+  if drv_is_cl_exe_driver(exe) || drv_is_clang_cl_driver(exe) || drv_is_zig_driver(exe) {
+    return
+  }
+  let memo_key = "__cc_march_x86_64__:" + compiler
+  let supported = match ver_cache.get(memo_key) {
+    Some(v) => v == "1"
+    None => {
+      let disk_tag = "cc-march-x86-64-v1"
+      let disk_path = if words.length() == 1 {
+        drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, disk_tag)
+      } else {
+        ""
+      }
+      let cached = match drv_ccver_disk_read(world, disk_path) {
+        Some(txt) =>
+          if txt == "v1\n1\n" {
+            Some(true)
+          } else if txt == "v1\n0\n" {
+            Some(false)
+          } else {
+            None
+          }
+        None => None
+      }
+      match cached {
+        Some(ok) => {
+          ver_cache.set(memo_key, if ok { "1" } else { "0" })
+          ok
+        }
+        None => {
+          let argv : Array[String] = []
+          let mut i = 0
+          while i < words.length() {
+            argv.push(words[i])
+            i = i + 1
+          }
+          let null_dev = if (unsafe { c_cli_is_windows() }) != 0 { "NUL" } else { "/dev/null" }
+          for f in ["-Werror", "-march=x86-64", "-x", "c", "-E", null_dev, "-o", null_dev] {
+            argv.push(f)
+          }
+          let ok = match proc_exec_capture(world, argv) {
+            Ok(_) => true
+            Err(_) => false
+          }
+          drv_ccver_disk_write(world, cache_dir, exe, disk_tag, disk_path, if ok { "v1\n1\n" } else { "v1\n0\n" })
+          ver_cache.set(memo_key, if ok { "1" } else { "0" })
+          ok
+        }
+      }
+    }
+  }
+  if supported {
+    eff_cc_flags.push("-march=x86-64")
+  }
+}
+
+///|
 /// What `build`, `run` and `bench` add to a package's `cc_flags` under
 /// `--profile` (SPEC.md §4.3). Behind a C function a walk goes on only if that
 /// kept a frame pointer (on ARM64 a leaf needs a flag of its own), and C that
@@ -7620,6 +7697,7 @@ fn drv_cstub_queue_group(
       efi = efi + 1
     }
     drv_cstub_push_stack_probes(world, eff_cc_flags, src_path, compiler, qbe_target, family, major, user_cc_flags)
+    drv_cstub_push_baseline_arch(world, cache_dir, eff_cc_flags, src_path, compiler, qbe_target, cc_ver_cache)
     drv_cstub_push_default_opt(world, eff_cc_flags, release, user_has_opt, compiler)
     efi = 0
     while efi < user_cc_flags.length() {

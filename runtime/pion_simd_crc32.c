@@ -14,8 +14,10 @@
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #define CRC_TARGET
+#define CRC_NOINLINE __declspec(noinline)
 #else
 #define CRC_TARGET __attribute__((target("pclmul,sse4.1")))
+#define CRC_NOINLINE __attribute__((noinline))
 #endif
 
 static int crc_detect(void) {
@@ -38,7 +40,7 @@ static inline CRC_TARGET __m128i crc_fold(__m128i x, __m128i k, __m128i next) {
                                             _mm_clmulepi64_si128(x, k, 0x11)));
 }
 
-static CRC_TARGET uint32_t crc_blocks(uint32_t r, const uint8_t *p, size_t n) {
+static CRC_TARGET CRC_NOINLINE uint32_t crc_blocks(uint32_t r, const uint8_t *p, size_t n) {
     const __m128i k512 = _mm_set_epi64x(0x1c6e41596LL, 0x154442bd4LL);
     const __m128i k128 = _mm_set_epi64x(0xccaa009eLL, 0x1751997d0LL);
     __m128i a = _mm_xor_si128(_mm_loadu_si128((const __m128i *)p), _mm_cvtsi32_si128((int)r));

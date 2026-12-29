@@ -407,6 +407,10 @@ def build_package(a):
         })
         if plat == "darwin-arm64":
             e["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINOS
+        unstripped = ""
+        if plat == "linux-x86_64":
+            unstripped = os.path.join(work, "pionc_release_unstripped")
+            e["PION_UNSTRIPPED_OUT"] = sh_path(unstripped)
         run_step("pionc --release build", ["sh", sh_path(os.path.join(ROOT, "scripts", "build-pionc-release.sh")), sh_path(pionc), sh_path(release)],
                  120, cwd=ROOT, env=e)
         rc, out = capture([release, "--version", "--json"], 30)
@@ -435,6 +439,8 @@ def build_package(a):
         if plat == "darwin-arm64":
             pe["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINOS
             pe["PION_MACOS_MINOS_MAX"] = MACOS_MINOS
+        if unstripped:
+            pe["PION_UNSTRIPPED_PIONC"] = sh_path(unstripped)
         run_step("package-release.sh (package + zero-env self-check)",
                  ["sh", sh_path(os.path.join(ROOT, "scripts", "package-release.sh")), sh_path(stage)], 120, cwd=ROOT, env=pe)
         ext = ".zip" if plat.startswith("windows-") else ".tar.gz"

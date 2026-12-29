@@ -215,15 +215,16 @@ class Protection(unittest.TestCase):
 
     def test_qbe_san_linux_generations(self):
         # The two architectures are separate lanes: each keeps its own two newest generations.
-        for base, arch in ((20, "x86_64"), (30, "arm64")):
-            prefix = p.QBE_SAN + arch + "-v1-"
+        for base, arch_ver in ((20, "x86_64-v2"), (30, "arm64-v1")):
+            prefix = p.QBE_SAN + arch_ver + "-"
             for i in range(4):
                 self.rows[base + i] = entry(base + i, prefix + f"{i:064x}-" + "1" * 16,
                                             created_at=f"2026-12-{8 + i:02d}T00:00:00Z")
-        self.rows[40] = entry(40, p.QBE_SAN + "x86_64-v1-" + "0" * 64 + "-" + "2" * 16, ref="refs/pull/1/merge")
+        self.rows[40] = entry(40, p.QBE_SAN + "x86_64-v2-" + "0" * 64 + "-" + "2" * 16, ref="refs/pull/1/merge")
         self.rows[41] = entry(41, p.QBE_SAN + "riscv64-v1-" + "0" * 64 + "-" + "1" * 16)
+        self.rows[42] = entry(42, p.QBE_SAN + "x86_64-v1-" + "0" * 64 + "-" + "1" * 16, last_accessed_at=NEW)
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
-        self.assertEqual(set(candidates), {7, 20, 21, 30, 31})
+        self.assertEqual(set(candidates), {7, 20, 21, 30, 31, 42})
         self.assertTrue({22, 23, 32, 33} <= keep.keys())
         self.assertEqual(keep[40], "other ref")
         self.assertEqual(keep[41], "outside allowlist")

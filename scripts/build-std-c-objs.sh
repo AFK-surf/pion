@@ -137,6 +137,11 @@ PREFIX_FLAG="$MAP_FLAG=$ROOT_DIR=."
 if [ "$IS_LINUX" -eq 1 ] && $CC -Werror -fstack-clash-protection -x c -c - -o "$WORK_DIR/probes.o" </dev/null 2>/dev/null; then
   CFLAGS_BASE="$CFLAGS_BASE -fstack-clash-protection"
 fi
+# Probe -march=x86-64 so wrappers like `zig cc` (which reject x86-64) skip it cleanly.
+# shellcheck disable=SC2086
+if [ "$TARGET" = "amd64_sysv" ] && printf 'int x;\n' | $CC -Werror -march=x86-64 -x c -c - -o "$WORK_DIR/probes.o" 2>/dev/null; then
+  CFLAGS_BASE="$CFLAGS_BASE -march=x86-64"
+fi
 rm -f "$WORK_DIR/probes.o"
 
 STAGE_OBJ_DIR="$WORK_DIR/stage"

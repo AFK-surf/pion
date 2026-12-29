@@ -16,7 +16,7 @@ OUT_DIR="$ROOT_DIR/out"
 mkdir -p "$OUT_DIR"
 
 . "$ROOT_DIR/scripts/toolchain.sh"
-rm -f "$OUT_DIR/.release-rev"
+rm -f "$OUT_DIR/.release-rev" "$OUT_DIR/pionc_release_unstripped"
 start_rev=$(pion_clean_rev) || start_rev=
 
 . "$ROOT_DIR/scripts/python.sh"
@@ -42,6 +42,7 @@ SEED_OBJ=0          # 1: `qbe --obj` emits ELF64 directly (no `as`)
 SEED_ASFLAGS=""
 STAGE1_TARGET=""    # PION_TARGET for the seed-driven stage 1 (seeds may predate host auto-detection)
 STAGE1_SPLIT_LINK=0 # 1: the seed's driver cannot link this host, link stage 1 here
+UNSTRIPPED_PIONC=""
 case "$UNAME_S:$UNAME_M" in
   Darwin:arm64)
     if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
@@ -55,6 +56,7 @@ case "$UNAME_S:$UNAME_M" in
     CC="${CC:-cc}"
     QBE_TARGET="amd64_sysv"
     SEED_OBJ=1
+    UNSTRIPPED_PIONC="$OUT_DIR/pionc_release_unstripped"
     ;;
   Linux:aarch64|Linux:arm64)
     CC="${CC:-cc}"
@@ -151,7 +153,11 @@ echo "=== [5/5] Stage 2: pionc_s1 --release -> out/pionc_release$EXE, then --rel
 # Both builds go through the one official entry (scripts/build-pionc-release.sh): the delivered
 # binary keeps the same objects, hence the same link id, as every other official path.
 T0=$(now_ms)
-sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$S1_BIN" "$RELEASE_BIN" --ssa "$TMP_DIR/release_a.ssa"
+if [ -n "$UNSTRIPPED_PIONC" ]; then
+  PION_UNSTRIPPED_OUT="$UNSTRIPPED_PIONC" sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$S1_BIN" "$RELEASE_BIN" --ssa "$TMP_DIR/release_a.ssa"
+else
+  sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$S1_BIN" "$RELEASE_BIN" --ssa "$TMP_DIR/release_a.ssa"
+fi
 T1=$(now_ms)
 echo "pionc_release (+ its SSA): $(( T1 - T0 )) ms, $(wc -c < "$RELEASE_BIN" | tr -d ' ') bytes"
 "$RELEASE_BIN" --version

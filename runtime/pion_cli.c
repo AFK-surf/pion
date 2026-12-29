@@ -4657,7 +4657,7 @@ static int pion_cli_has_shani(void) {
     return ok;
 }
 
-__attribute__((target("sha,sse4.1,ssse3")))
+__attribute__((target("sha,sse4.1,ssse3"), noinline))
 static void pion_cli_sha256_blocks_shani(uint32_t st[8], const uint8_t *buf, size_t nblocks) {
     const __m128i shuf_mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
     __m128i tmp = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)&st[0]), 0xB1);

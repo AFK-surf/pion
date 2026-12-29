@@ -141,7 +141,7 @@ static inline int pion_f32v_has_avx2(void) {
 }
 
 /* AVX2 8-lane blocks only (target "avx2" never enables FMA). Returns lanes done. */
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 static int32_t pion_f32v_lerp_avx2(
     float *pd, const float *pa, const float *pb, const float *pw, int32_t n) {
     const __m256 sign = _mm256_set1_ps(-0.0f);
@@ -157,7 +157,7 @@ static int32_t pion_f32v_lerp_avx2(
     return i;
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 static int32_t pion_f32v_scaled_avx2(
     float *pd, const float *pbase, const float *pl, const float *pr, float k, int32_t n) {
     const __m256 vk = _mm256_set1_ps(k);
@@ -171,7 +171,7 @@ static int32_t pion_f32v_scaled_avx2(
     return i;
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 static int32_t pion_f32v_floor_avx2(
     float *pd, const float *pbase, const float *pl, const float *pr,
     float eff_bias, float k, uint32_t sub_mask, int32_t n) {
