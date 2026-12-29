@@ -19196,6 +19196,41 @@ static void test_win_ephemeral_port_wrap_65534(int argc, char **argv) {
 }
 #endif
 
+#ifdef __APPLE__
+static int count_open_fds_darwin(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++) {
+        errno = 0;
+        if (fcntl(fd, F_GETFD) != -1 || errno != EBADF) n++;
+    }
+    return n;
+}
+
+static void *darwin_cancel_sleep_worker(void *arg) {
+    (void)arg;
+    assert(pthread_cancel(pthread_self()) == 0);
+    pion_sleep_ms(NULL, 1);
+    return NULL;
+}
+
+static void test_darwin_sleep_ms_no_fd_leak(void) {
+    int fd0 = count_open_fds_darwin();
+    pion_sleep_ms(NULL, 0);
+    pion_sleep_ms(NULL, -5);
+    pion_sleep_ms(NULL, INT32_MIN);
+    assert(count_open_fds_darwin() == fd0);
+    for (int i = 0; i < 50; i++) pion_sleep_ms(NULL, 1);
+    assert(count_open_fds_darwin() == fd0);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, darwin_cancel_sleep_worker, NULL) == 0);
+    void *ret = NULL;
+    assert(pthread_join(th, &ret) == 0);
+    assert(ret == PTHREAD_CANCELED);
+    assert(count_open_fds_darwin() == fd0);
+    printf("[PASS] darwin_sleep_ms_no_fd_leak (0/-5/INT32_MIN, 50x1ms, pthread_cancel)\n");
+}
+#endif
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -19374,6 +19409,9 @@ int main(int argc, char **argv) {
     test_st_frozen_array_med_trim_drop();
     test_st_med32k_cache_cap();
     test_mutex_try_lock("st");
+#ifdef __APPLE__
+    test_darwin_sleep_ms_no_fd_leak();
+#endif
 
     test_st_deferred_immortal_setup();
     test_st_frozen_slab_recycle();
