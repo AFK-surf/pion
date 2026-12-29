@@ -417,3 +417,30 @@ test "pool: parallel_chunks handles INT_MAX count without overflow" {
   assert(covered.load() == max_n, "parallel_chunks covers full INT_MAX range")
   p8.join()
 }
+
+// Directly exercises sleep_ms boundaries (not sleep-based synchronization).
+test "pool: sleep_ms handles non-positive, positive, and concurrent waits" (w : World) {
+  sleep_ms(w, 0)
+  sleep_ms(w, -5)
+  let t0 = clock_monotonic_us()
+  sleep_ms(w, 20)
+  let elapsed_us = clock_monotonic_us() - t0
+  assert(elapsed_us >= 15000L, "sleep_ms(20) returned early")
+  let pool = must_pool(Pool::with_blocking(2, 4))
+  let woke = AtomicInt::new(0)
+  let done : Channel[Int] = Channel::new(1)
+  for _i in 0..4 {
+    assert(
+      pool.submit_blocking(fn() {
+        sleep_ms(w, 20)
+        if woke.fetch_add(1) + 1 == 4 {
+          let _ = done.send(1)
+        }
+      }),
+      "submit_blocking sleep_ms",
+    )
+  }
+  assert(done.recv() is Some(_), "concurrent sleep_ms woke")
+  assert(woke.load() == 4, "woke == 4")
+  pool.join()
+}

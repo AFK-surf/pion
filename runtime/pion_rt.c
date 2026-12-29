@@ -11088,13 +11088,35 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
     (void)w_ptr;
     if (ms <= 0) return;
     pion_slab_idle();
-    struct timespec req;
-    req.tv_sec = (time_t)(ms / 1000);
-    req.tv_nsec = (long)(ms % 1000) * 1000000L;
-    struct timespec rem;
-    while (pion_eintr(nanosleep(&req, &rem))) {
-        req = rem;
+#ifdef __APPLE__
+    uint64_t rem_ns = (uint64_t)ms * 1000000ULL;
+    /* macOS kqueue() creates the descriptor with FD_CLOEXEC | FD_CLOFORK set. */
+    int kq = kqueue();
+    if (kq >= 0) {
+        uint64_t end_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + rem_ns;
+        do {
+            struct kevent ev;
+            EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (intptr_t)rem_ns, NULL);
+            int rc = kevent(kq, &ev, 1, &ev, 1, NULL);
+            if (rc > 0 && !(ev.flags & EV_ERROR)) { rem_ns = 0; break; }
+            int retry = pion_eintr(rc);
+            uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            rem_ns = now_ns < end_ns ? end_ns - now_ns : 0;
+            if (!retry) break;
+        } while (rem_ns > 0);
+        int old_cancel = PTHREAD_CANCEL_ENABLE;
+        (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
+        (void)pion_close(kq);
+        (void)pthread_setcancelstate(old_cancel, NULL);
+        pthread_testcancel();
+        if (!rem_ns) return;
     }
+    struct timespec req = { (time_t)(rem_ns / 1000000000ULL), (long)(rem_ns % 1000000000ULL) };
+#else
+    struct timespec req = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+#endif
+    struct timespec rem;
+    while (pion_eintr(nanosleep(&req, &rem))) req = rem;
 }
 
 #endif /* _WIN32 */
