@@ -2209,38 +2209,79 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   [ "$(cat "$R20_EXIST")" = "caller-data" ]
 fi
 
-# R21-1: Updating an external `-l` archive (even with empty LIBRARY_PATH/LD_RUN_PATH via a CC
-# wrapper or toolchain libdir) must never serve a stale cached test binary under `--no-run`.
+# R21-1: Under the unified `nativebin:` contract (`SPEC.md` §6), `--no-run` matches
+# `pionc build`/`pionc test`: a `CC` wrapper secretly injecting `-L` is outside the
+# contract, while explicit `[link] search_paths` MUST `BYPASS` (`reason=search_paths`)
+# and validated static `[link] objects` MUST cache by content SHA-256 (`MISS -> HIT`,
+# then `MISS` when the archive changes 7 -> 8).
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   R21_LIB_DIR="$TMP/r21_lib"
-  R21_PKG="$R21_LIB_DIR/pkg"
+  R21_SP_PKG="$R21_LIB_DIR/sp_pkg"
+  R21_OBJ_PKG="$R21_LIB_DIR/obj_pkg"
   CAS_R21_LIB="$TMP/cas_r21_lib"
-  mkdir -p "$R21_PKG/src" "$CAS_R21_LIB"
-  wf > "$R21_PKG/pion.toml" <<'EOF'
+  mkdir -p "$R21_SP_PKG/src" "$R21_SP_PKG/lib" "$R21_OBJ_PKG/src" "$R21_OBJ_PKG/lib" "$CAS_R21_LIB"
+  REAL_CC="$(command -v cc)"
+
+  wf > "$R21_SP_PKG/pion.toml" <<'EOF'
 [package]
-name = "r21_libcheck"
+name = "r21_spcheck"
 version = "0.1.0"
+
+[link]
+search_paths = ["lib"]
+libs = ["r21payload"]
 EOF
-  printf 'pub fn one() -> Int { 1 }\n' > "$R21_PKG/src/lib.pion"
-  wf > "$R21_PKG/src/lib_test.pion" <<'EOF'
+  printf 'pub fn one() -> Int { 1 }\n' > "$R21_SP_PKG/src/lib.pion"
+  wf > "$R21_SP_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn r21_sample_val() -> Int
 test "seven" { debug_assert(unsafe { r21_sample_val() } == 7, "val") }
 EOF
-  REAL_CC="$(command -v cc)"
-  R21_CC="$R21_LIB_DIR/wrap-cc"
-  printf '#!/bin/sh\nexec "%s" -L"%s" "$@"\n' "$REAL_CC" "$R21_LIB_DIR" > "$R21_CC"
-  chmod +x "$R21_CC"
-  printf 'long r21_sample_val(void) { return 7; }\n' | "$REAL_CC" -c -x c -o "$R21_LIB_DIR/s.o" -
-  ar rcs "$R21_LIB_DIR/libr21payload.a" "$R21_LIB_DIR/s.o"
-  LIBRARY_PATH="" LD_RUN_PATH="" CC="$R21_CC" PION_CACHE_DIR="$CAS_R21_LIB" \
-    "$PIONC" test --no-run --json -lr21payload -o "$R21_LIB_DIR/out_v1" "$R21_PKG" > "$TMP/r21_lib_v1.json"
-  "$R21_LIB_DIR/out_v1" 0
-  printf 'long r21_sample_val(void) { return 8; }\n' | "$REAL_CC" -c -x c -o "$R21_LIB_DIR/s.o" -
-  ar rcs "$R21_LIB_DIR/libr21payload.a" "$R21_LIB_DIR/s.o"
-  LIBRARY_PATH="" LD_RUN_PATH="" CC="$R21_CC" PION_CACHE_DIR="$CAS_R21_LIB" \
-    "$PIONC" test --no-run --json -lr21payload -o "$R21_LIB_DIR/out_v2" "$R21_PKG" > "$TMP/r21_lib_v2.json"
-  if "$R21_LIB_DIR/out_v2" 0 > /dev/null 2>&1; then
-    echo "FAIL: test --no-run served stale cached binary after -l archive changed (7 -> 8)" >&2
+  printf 'long r21_sample_val(void) { return 7; }\n' | "$REAL_CC" -c -x c -o "$R21_SP_PKG/lib/s.o" -
+  ar rcs "$R21_SP_PKG/lib/libr21payload.a" "$R21_SP_PKG/lib/s.o"
+  LIBRARY_PATH="" LD_RUN_PATH="" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R21_LIB" \
+    "$PIONC" test --no-run --json -o "$R21_LIB_DIR/sp_v1" "$R21_SP_PKG" > "$TMP/r21_sp_v1.json" 2> "$TMP/r21_sp_v1.trace"
+  grep -q '^\[cas\] test=r21_spcheck BYPASS bin=.* reason=search_paths$' "$TMP/r21_sp_v1.trace" || { echo "FAIL: R21-1 search_paths did not BYPASS: $(cat "$TMP/r21_sp_v1.trace")" >&2; exit 1; }
+  "$R21_LIB_DIR/sp_v1" 0
+  printf 'long r21_sample_val(void) { return 8; }\n' | "$REAL_CC" -c -x c -o "$R21_SP_PKG/lib/s.o" -
+  ar rcs "$R21_SP_PKG/lib/libr21payload.a" "$R21_SP_PKG/lib/s.o"
+  LIBRARY_PATH="" LD_RUN_PATH="" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R21_LIB" \
+    "$PIONC" test --no-run --json -o "$R21_LIB_DIR/sp_v2" "$R21_SP_PKG" > "$TMP/r21_sp_v2.json" 2> "$TMP/r21_sp_v2.trace"
+  grep -q '^\[cas\] test=r21_spcheck BYPASS bin=.* obj=HIT reason=search_paths$' "$TMP/r21_sp_v2.trace" || { echo "FAIL: R21-1 search_paths v2 did not reuse obj + BYPASS: $(cat "$TMP/r21_sp_v2.trace")" >&2; exit 1; }
+  if "$R21_LIB_DIR/sp_v2" 0 > /dev/null 2>&1; then
+    echo "FAIL: test --no-run served stale cached binary after search_paths archive changed (7 -> 8)" >&2
+    exit 1
+  fi
+
+  wf > "$R21_OBJ_PKG/pion.toml" <<'EOF'
+[package]
+name = "r21_objcheck"
+version = "0.1.0"
+
+[link]
+objects = ["lib/libr21payload.a"]
+EOF
+  printf 'pub fn one() -> Int { 1 }\n' > "$R21_OBJ_PKG/src/lib.pion"
+  wf > "$R21_OBJ_PKG/src/lib_test.pion" <<'EOF'
+extern "C" fn r21_sample_val() -> Int
+test "seven" { debug_assert(unsafe { r21_sample_val() } == 7, "val") }
+EOF
+  printf 'long r21_sample_val(void) { return 7; }\n' | "$REAL_CC" -c -x c -o "$R21_OBJ_PKG/lib/s.o" -
+  ar rcs "$R21_OBJ_PKG/lib/libr21payload.a" "$R21_OBJ_PKG/lib/s.o"
+  LIBRARY_PATH="" LD_RUN_PATH="" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R21_LIB" \
+    "$PIONC" test --no-run --json -o "$R21_LIB_DIR/obj_v1" "$R21_OBJ_PKG" > "$TMP/r21_obj_v1.json" 2> "$TMP/r21_obj_v1.trace"
+  grep -q '^\[cas\] test=r21_objcheck MISS bin=' "$TMP/r21_obj_v1.trace" || { echo "FAIL: R21-1 objects v1 expected MISS: $(cat "$TMP/r21_obj_v1.trace")" >&2; exit 1; }
+  "$R21_LIB_DIR/obj_v1" 0
+  LIBRARY_PATH="" LD_RUN_PATH="" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R21_LIB" \
+    "$PIONC" test --no-run --json -o "$R21_LIB_DIR/obj_v1b" "$R21_OBJ_PKG" > "$TMP/r21_obj_v1b.json" 2> "$TMP/r21_obj_v1b.trace"
+  grep -q '^\[cas\] test=r21_objcheck HIT bin=' "$TMP/r21_obj_v1b.trace" || { echo "FAIL: R21-1 objects v1b expected HIT: $(cat "$TMP/r21_obj_v1b.trace")" >&2; exit 1; }
+  "$R21_LIB_DIR/obj_v1b" 0
+  printf 'long r21_sample_val(void) { return 8; }\n' | "$REAL_CC" -c -x c -o "$R21_OBJ_PKG/lib/s.o" -
+  ar rcs "$R21_OBJ_PKG/lib/libr21payload.a" "$R21_OBJ_PKG/lib/s.o"
+  LIBRARY_PATH="" LD_RUN_PATH="" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R21_LIB" \
+    "$PIONC" test --no-run --json -o "$R21_LIB_DIR/obj_v2" "$R21_OBJ_PKG" > "$TMP/r21_obj_v2.json" 2> "$TMP/r21_obj_v2.trace"
+  grep -q '^\[cas\] test=r21_objcheck MISS bin=.* obj=HIT$' "$TMP/r21_obj_v2.trace" || { echo "FAIL: R21-1 objects v2 expected MISS obj=HIT: $(cat "$TMP/r21_obj_v2.trace")" >&2; exit 1; }
+  if "$R21_LIB_DIR/obj_v2" 0 > /dev/null 2>&1; then
+    echo "FAIL: test --no-run served stale cached binary after objects archive changed (7 -> 8)" >&2
     exit 1
   fi
 fi
