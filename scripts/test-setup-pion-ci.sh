@@ -4281,6 +4281,20 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             and "!${{ steps.plan.outputs.cas-dir }}/git/**" in save_cas_step,
             save_cas_step,
         )
+        # `actions/cache` hashes the lines of `path` into the version of an entry: a restore that names others than the save never hits,
+        # though the key is there.
+        def cache_paths(step_name, keys):
+            step = act.partition(f"    - name: {step_name}\n")[2].partition("\n    - name:")[0]
+            block = re.search(r"^        path:(?: \|\n((?:          .+\n)+)| (.+)\n)", step, re.M)
+            lines = (block.group(1) or block.group(2)).splitlines() if block else []
+            return [line.strip().replace(f"steps.{keys}.outputs.", "") for line in lines]
+
+        for what, restore_step, save_step_name in (
+            ("cas", "Restore Pion CAS", "Save Pion CAS"),
+            ("git", "Restore Pion git dependency cache", "Save Pion git dependency cache"),
+        ):
+            asked, kept = cache_paths(restore_step, "keys"), cache_paths(save_step_name, "plan")
+            check(f"contract.action.{what}_restore_names_saved_paths", asked and asked == kept, (asked, kept))
         act_outputs = act.partition("\noutputs:\n")[2].partition("\nruns:")[0]
         gc_out_blk = act_outputs.partition("\n  git-cache:\n")[2].partition("\n  ")[0]
         check(
