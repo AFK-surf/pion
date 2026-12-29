@@ -2240,6 +2240,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   `meta` is a constant below `2^14` (one `mov` on ARM64).
 - `void* pion_box<n>_r(uint64_t v0, …, uint32_t meta);` (`n = 2..5`, native only, hidden on ELF and Mach-O): the fast path of the compact constructor with `meta` last, what the compiler calls for `n = 2..5` slots without a constant-meta entry below.
   It pops a slot of its size class in place when `meta < 512`, the program is single-threaded and the class has a free slot, and otherwise tail-calls the one cold slow path shared by every width, the slots still in their argument registers;
+  on Linux x86_64 (`PION_CTX_OPT` with slab and non-profile builds, i.e. `!defined(PION_PROF)`), `pion_box2_r` checks `g_pion_mt` first and, when multi-threaded, tail-calls the pure-C `pion_box2_r_mt` fast path (covering both `rc == 0` and `rc != 0`, and falling back to the shared slow path on a cold thread or empty freelist), while the other widths and platforms keep the single-threaded fast path and shared slow path;
   `pion_box1` is the same fast path for one slot.
   `pion_box2..5` (meta first) stay as C ABI and older-compiler entries (the Stage 0 seed calls them) and only forward to `pion_box<n>_r`.
 - `void* pion_box<n>_m<hex>(uint64_t v0, …);` (native only, hidden on ELF and Mach-O): constant-meta entries, each equal to `pion_box<n>(0x<hex>, v0, …)`, for the 16 most frequent `(n, meta)` pairs: `n = 2` with `0x0004`, `0x0005`, `0x0006`, `0x0014`, `0x0025`, `0x0034`, `0x0426`;
@@ -2248,7 +2249,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   `n = 5` with `0x01e5`, `0x3de6` (4 lowercase hex digits).
   The compiler emits `call $pion_box<n>_m<hex>(l v0, …)` in place of `call $pion_box<n>_r(l v0, …, w <meta>)` for these pairs, which saves the `meta` load and one argument register (Win64 `n = 4, 5`: a stack argument) at each site;
   other pairs, Wasm32 and `--profile` sites are unchanged.
-  Each entry loads `meta` into the register after the slots and branches to `pion_box<n>_r(v0, …, meta)`, whose first test sends `meta >= 512` (a borrowed slot) to the slow path;
+  Each entry loads `meta` into the register after the slots and branches to `pion_box<n>_r(v0, …, meta)`, whose first test sends `meta >= 512` (a borrowed slot) to the slow path — except `pion_box2_r` on Linux x86_64 (`PION_CTX_OPT` with slab and non-profile builds), which tests `g_pion_mt` first and tail-calls `pion_box2_r_mt` when multi-threaded (covering both `rc == 0` and `rc != 0`, falling back to the shared slow path on a cold thread or empty freelist) while the other widths and platforms keep the single-threaded fast path and shared slow path;
   on Win64 `n = 4, 5` and on targets without an asm entry it is a small C function.
   Each is its own section (ELF, COFF) or atom (Mach-O), so a program links only the entries it calls.
 - `void  pion_rc_dec_mask(void *base, uint64_t mask);` (native only — never emitted on Wasm32: batched bitmask RC decrement over 8-byte pointer slots `((void **)base)[i]` for each set bit `i` in `mask`, hoisting thread ID lookup once across the batch;

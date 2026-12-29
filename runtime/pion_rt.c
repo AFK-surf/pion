@@ -3476,6 +3476,21 @@ static PION_NOINLINE PION_HOT void pion_rc_dec_mt(void *obj) {
         }
         if (__builtin_expect(--hdr->local_rc == 0u, 0) &&
             atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
+#if PION_USE_SLAB
+            /* owner_tid != 0 guarantees PION_FLAG_FROZEN is clear. */
+            uint16_t flags = hdr->flags;
+            PionSlabTLS *s = tls->slab;
+            if (__builtin_expect(!hdr->drop_fn && (flags & PION_FLAG_SLAB) != 0 && s != NULL &&
+                                 atomic_load_explicit(&s->trim_pending, memory_order_relaxed) == 0u, 1)) {
+                if (__builtin_expect(obj == tls->map_hint.key, 0)) {
+                    tls->map_hint.map = NULL;
+                }
+                uint32_t cls = (uint32_t)((flags >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
+                pion_slab_set_next(hdr, s->local_free[cls]);
+                s->local_free[cls] = hdr;
+                return;
+            }
+#endif
             pion_destroy_tls(hdr, obj, tls);
         }
         return;
@@ -3744,6 +3759,28 @@ static PION_NOINLINE PION_HOT void pion_rc_mask_tls(
             } else if (__builtin_expect(--hdr->local_rc == 0u, 0)) {
 #if PION_USE_SLAB
                 uint16_t cf = hdr->flags;
+#if defined(__linux__) && defined(__x86_64__)
+                /* Merge ST and MT slab leaf recycling on Linux x86_64; Darwin
+                 * ARM64 stays ST-only to preserve >= 1.5 KB libpionrt headroom
+                 * without regressing borrowed-box paths. */
+                if (__builtin_expect(!hdr->drop_fn && (cf & PION_FLAG_SLAB) != 0, 1)) {
+                    if (!mt || atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
+                        PionSlabTLS *s = mt ? tls->slab : &g_main_slab;
+                        if (__builtin_expect(s != NULL &&
+                                             (!mt || atomic_load_explicit(&s->trim_pending, memory_order_relaxed) == 0u), 1)) {
+                            uint32_t ccls = (uint32_t)((cf >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
+                            pion_slab_set_next(hdr, s->local_free[ccls]);
+                            s->local_free[ccls] = hdr;
+                            if (__builtin_expect(child == tls->map_hint.key, 0)) {
+                                tls->map_hint.map = NULL;
+                            }
+                            continue;
+                        }
+                        pion_destroy_tls(hdr, child, tls);
+                    }
+                    continue;
+                }
+#else
                 if (__builtin_expect(!mt && !hdr->drop_fn && (cf & PION_FLAG_SLAB) != 0, 1)) {
                     uint32_t ccls = (uint32_t)((cf >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
                     pion_slab_set_next(hdr, g_main_slab.local_free[ccls]);
@@ -3751,6 +3788,7 @@ static PION_NOINLINE PION_HOT void pion_rc_mask_tls(
                     g_main_tls.map_hint.map = NULL;
                     continue;
                 }
+#endif
 #endif
                 if (!mt || atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
                     pion_destroy_tls(hdr, child, tls);
@@ -3854,7 +3892,10 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
  * meta) are written as leaves: with no borrowed slot (meta < 512), one thread
  * and a free slot of their constant size class, they pop and fill it in place;
  * anything else tail-calls the one cold pion_box_slow_n with the slots still in
- * their argument registers. A call in the fast path would make every
+ * their argument registers (except Linux x86_64 pion_box2_r under PION_CTX_OPT
+ * + slab + !PION_PROF, which checks g_pion_mt first and, when multi-threaded,
+ * tail-calls pure-C pion_box2_r_mt for rc == 0 and rc != 0 before cold/empty
+ * fallback to pion_box_slow_n). A call in the fast path would make every
  * constructor save callee-saved registers on each allocation.
  * pion_box2..5 (meta first) only forward to pion_box<n>_r: the compiler no
  * longer calls them (SPEC.md §4.2). */
@@ -3933,8 +3974,61 @@ PION_NOINLINE PION_HOT void *pion_box1(uint32_t meta, uint64_t v0) {
     PION_BOX_BODY(1, p[0] = v0, v0, 0u, 0u, 0u, 0u);
 }
 
+#if PION_CTX_OPT && PION_USE_SLAB && !defined(PION_PROF) && defined(__linux__) && defined(__x86_64__)
+/* Pure-C MT fast path for 2-slot boxes (handles both rc == 0 and rc != 0).
+ * Scoped to Linux x86_64 so Darwin ARM64 keeps >= 1.5 KB libpionrt headroom;
+ * pion_box2_r stays a frameless ST leaf and tail-calls here when g_pion_mt != 0. */
+static PION_NOINLINE PION_HOT void *pion_box2_r_mt(uint64_t v0, uint64_t v1, uint32_t meta) {
+    uint32_t cls = pion_slab_cls_for(sizeof(PionHeader) + 16u);
+    PionThreadTLS *tls = PION_TLS_HOT();
+    PionSlabTLS *s = tls->slab;
+    if (__builtin_expect(s == NULL, 0))
+        return pion_box_slow_n(v0, v1, 0u, 0u, 0u, (2u << 16) | meta);
+    PionHeader *hdr = (PionHeader *)s->local_free[cls];
+    if (__builtin_expect(hdr == NULL, 0))
+        return pion_box_slow_n(v0, v1, 0u, 0u, 0u, (2u << 16) | meta);
+    s->local_free[cls] = pion_slab_get_next(hdr);
+    uint32_t dm = (meta >> 4) & 3u, rc = (meta >> 9) & 3u;
+    hdr->owner_tid = tls->tid;
+    hdr->local_rc = 1;
+    atomic_init(&hdr->shared_rc, 0);
+    hdr->type_tag = (uint16_t)(meta & 15u);
+    hdr->flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT) | (dm ? PION_FLAG_DROP_MASK : 0u));
+    hdr->drop_fn = (PionDropFn)(uintptr_t)dm;
+    uint64_t *p = (uint64_t *)(void *)(hdr + 1);
+    p[0] = v0;
+    p[1] = v1;
+    if (__builtin_expect(rc != 0u, 0)) pion_rc_mask_tls(p, rc, 0, tls);
+    return p;
+}
+#endif
+
 PION_BOX_ENTRY PION_HOT void *pion_box2_r(uint64_t v0, uint64_t v1, uint32_t meta) {
+#if PION_CTX_OPT && PION_USE_SLAB && !defined(PION_PROF) && defined(__linux__) && defined(__x86_64__)
+    if (__builtin_expect(atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0u, 0)) {
+        return pion_box2_r_mt(v0, v1, meta);
+    }
+    uint32_t cls = pion_slab_cls_for(sizeof(PionHeader) + 16u);
+    if (__builtin_expect(meta >= 512u, 0))
+        return pion_box_slow_n(v0, v1, 0u, 0u, 0u, (2u << 16) | meta);
+    PionHeader *hdr = (PionHeader *)g_main_slab.local_free[cls];
+    if (__builtin_expect(hdr == NULL, 0))
+        return pion_box_slow_n(v0, v1, 0u, 0u, 0u, (2u << 16) | meta);
+    g_main_slab.local_free[cls] = pion_slab_get_next(hdr);
+    uint32_t dm = (meta >> 4) & 3u;
+    hdr->owner_tid = 1u;
+    hdr->local_rc = 1;
+    atomic_init(&hdr->shared_rc, 0);
+    hdr->type_tag = (uint16_t)(meta & 15u);
+    hdr->flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT) | (dm ? PION_FLAG_DROP_MASK : 0u));
+    hdr->drop_fn = (PionDropFn)(uintptr_t)dm;
+    uint64_t *p = (uint64_t *)(void *)(hdr + 1);
+    p[0] = v0;
+    p[1] = v1;
+    return p;
+#else
     PION_BOX_BODY(2, p[0] = v0; p[1] = v1, v0, v1, 0u, 0u, 0u);
+#endif
 }
 
 PION_BOX_ENTRY PION_HOT void *pion_box3_r(uint64_t v0, uint64_t v1, uint64_t v2, uint32_t meta) {
@@ -3977,7 +4071,10 @@ PION_NOINLINE PION_COLD PION_MINSIZE_WHOLE void *pion_box5(uint32_t meta, uint64
  * below (compiler/src/core/qbe_p2.pion, qbe_box_spec_sym), which saves the
  * meta load and one argument register at each call site. A stub loads meta
  * into the register after the slots and branches to pion_box<n>_r, whose
- * first test sends a borrowed slot (meta >= 512) to the slow path. Each stub
+ * first test sends a borrowed slot (meta >= 512) to the slow path (except
+ * Linux x86_64 pion_box2_r under PION_CTX_OPT + slab + !PION_PROF, which tests
+ * g_pion_mt first and tail-calls pion_box2_r_mt when multi-threaded, covering
+ * rc == 0 and rc != 0 before cold/empty fallback to pion_box_slow_n). Each stub
  * is its own section (ELF, COFF) or atom (Mach-O), so a program links only
  * the ones it calls. X(n, hex, meta, target, meta register on arm64 / x86_64
  * ELF / Win64 when in a register). */
