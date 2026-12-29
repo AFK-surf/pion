@@ -69,6 +69,7 @@ jobs:
       # The qbe-windows-x86_64 line of PION_CACHE_PREFIXES, hashed here once: on Windows the same
       # hashFiles() differs (CRLF checkout, case-insensitive file order), so that job must not hash it.
       qbe_windows_x86_64_prefix: ${{ steps.decide.outputs.qbe_windows_x86_64_prefix }}
+      seed_cache_prefix: ${{ steps.decide.outputs.seed_cache_prefix }}
       reuse_run_id: ${{ steps.decide.outputs.reuse_run_id }}
       reuse_miss_caches: ${{ steps.decide.outputs.reuse_miss_caches }}
       reuse_art_darwin_arm64: ${{ steps.decide.outputs.reuse_art_darwin_arm64 }}
@@ -135,6 +136,17 @@ jobs:
             printf '%s=\n' reuse_run_id reuse_miss_caches reuse_art_darwin_arm64 reuse_art_linux_x86_64 reuse_art_linux_arm64 \
               reuse_art_windows_x86_64 reuse_art_windows_arm64 >> "$GITHUB_OUTPUT"
           }
+          SEED_BLOB=$(git ls-tree HEAD -- bootstrap/pionc-seed.ssa.gz 2>/dev/null | awk '$2 == "blob" && $4 == "bootstrap/pionc-seed.ssa.gz" { print $3 }') || SEED_BLOB=""
+          case "$SEED_BLOB" in
+            *[!0-9a-f]*|'') echo "seed_cache_prefix=" >> "$GITHUB_OUTPUT" ;;
+            *)
+              if [ "${#SEED_BLOB}" -eq 40 ]; then
+                echo "seed_cache_prefix=pion-seed-v1-${SEED_BLOB}-" >> "$GITHUB_OUTPUT"
+              else
+                echo "seed_cache_prefix=" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+          esac
           if [ "$EVENT" = push ]; then
             # push already left out ignored-only changes (on.push.paths-ignore).
             # With the merge queue on, the queue ran the vendor/qbe K1 cross-check
@@ -206,6 +218,267 @@ jobs:
           fi
           cat "$DECIDE_OUT" >> "$GITHUB_OUTPUT"
 
+      # On a main push that reuses a merge_group run and skips linux-x86_64-bootstrap,
+      # promote any seed-cache-linux-x64 artifact staged by that verified merge_group run
+      # into the main Actions cache (single writer: never runs alongside linux-x86_64-bootstrap).
+      - name: Fetch bootstrap seed cache from reused merge_group run (main only, fail-open)
+        id: seed_reuse_prep
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.decide.outputs.reuse_run_id != '' &&
+          steps.decide.outputs.seed_cache_prefix != '' &&
+          !contains(format(',{0},', steps.decide.outputs.reuse_miss_caches), ',x64-e2e,') &&
+          !contains(format(',{0},', steps.decide.outputs.reuse_miss_caches), ',wasmi,') &&
+          !contains(format(',{0},', steps.decide.outputs.reuse_miss_caches), ',qbe-san-linux-x86_64,') &&
+          (vars.PION_TOOLCHAIN_PUBLISH == 'off' || steps.decide.outputs.reuse_art_linux_x86_64 != '')
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REUSE_RUN_ID: ${{ steps.decide.outputs.reuse_run_id }}
+          SEED_PREFIX: ${{ steps.decide.outputs.seed_cache_prefix }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          rm -rf .pion-seed-cache "$RUNNER_TEMP/seed-art.zip"
+          python3 - <<'PY'
+          import gzip, hashlib, io, json, os, re, shutil, signal, stat, struct, subprocess, sys, time, zipfile
+
+          repo = os.environ["REPO"]
+          run_id = os.environ["REUSE_RUN_ID"]
+          want_prefix = os.environ["SEED_PREFIX"]
+          head_sha = os.environ["HEAD_SHA"].lower()
+          out_path = os.environ["GITHUB_OUTPUT"]
+          zip_path = os.path.join(os.environ["RUNNER_TEMP"], "seed-art.zip")
+          cache_dir = ".pion-seed-cache"
+          expected = {"seed.ssa.gz", "seed.ssa.gz.sha256", "seed.prefix"}
+          ARTIFACT_MAX = 64 << 20
+          ARTIFACT_CD_MAX = 4096
+          META_MAX = 4096
+          SSA_MAX = 256 << 20
+          ARTIFACT_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          HEX64 = re.compile(r"[0-9a-fA-F]{64}")
+
+          def emit(val):
+              with open(out_path, "a", encoding="utf-8") as f:
+                  f.write(f"save={val}\n")
+
+          def warn(msg):
+              print(f"::warning title=Bootstrap seed cache promotion::{msg}")
+              shutil.rmtree(cache_dir, ignore_errors=True)
+              if os.path.exists(zip_path):
+                  os.remove(zip_path)
+              emit("false")
+
+          def read_bounded(stream, cap):
+              chunks = []
+              total = 0
+              while True:
+                  chunk = stream.read(min(1 << 20, cap + 1 - total))
+                  if not chunk:
+                      break
+                  total += len(chunk)
+                  if total > cap:
+                      return None
+                  chunks.append(chunk)
+              return b"".join(chunks)
+
+          def check_zip_trailer(path, art_id):
+              size = os.path.getsize(path)
+              if size < 22 or size > ARTIFACT_MAX:
+                  return f"artifact {art_id}: invalid ZIP size {size}"
+              with open(path, "rb") as f:
+                  f.seek(size - 22)
+                  end = f.read(22)
+                  f.seek(max(0, size - 42))
+                  before = f.read(min(20, size - 22))
+              if end[:4] != b"PK\x05\x06":
+                  return f"artifact {art_id}: no ZIP end record in the last 22 bytes"
+              disk, cd_disk, n_disk, n_total, cd_size, cd_off, comment = struct.unpack("<HHHHIIH", end[4:22])
+              if comment:
+                  return f"artifact {art_id}: ZIP end record carries a {comment}-byte comment"
+              if disk or cd_disk or n_disk != n_total:
+                  return f"artifact {art_id}: multi-disk ZIP"
+              if before[:4] == b"PK\x06\x07":
+                  return f"artifact {art_id}: ZIP64 archive"
+              if n_total != len(expected) or cd_size > ARTIFACT_CD_MAX or cd_off + cd_size > size - 22:
+                  return f"artifact {art_id}: ZIP declares {n_total} entries in a {cd_size}-byte directory"
+              return None
+
+          def on_alarm(_signum, _frame):
+              raise TimeoutError("artifact download timed out")
+
+          try:
+              raw = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/artifacts?name=seed-cache-linux-x64&per_page=10"],
+                  timeout=15,
+              )
+              data = json.loads(raw)
+              cands = []
+              for a in data.get("artifacts", []):
+                  wr = a.get("workflow_run")
+                  if not isinstance(wr, dict):
+                      continue
+                  wr_id = wr.get("id")
+                  wr_sha = wr.get("head_sha")
+                  art_id = a.get("id")
+                  if (
+                      a.get("name") == "seed-cache-linux-x64"
+                      and a.get("expired") is False
+                      and isinstance(wr_id, int)
+                      and not isinstance(wr_id, bool)
+                      and str(wr_id) == str(run_id)
+                      and isinstance(wr_sha, str)
+                      and wr_sha.lower() == head_sha
+                      and isinstance(art_id, int)
+                      and not isinstance(art_id, bool)
+                  ):
+                      cands.append(a)
+              if not cands:
+                  print(f"No seed-cache-linux-x64 artifact on merge_group run {run_id}; cache already up to date")
+                  emit("false")
+                  sys.exit(0)
+              art = max(cands, key=lambda a: a["id"])
+              art_id = art["id"]
+              digest = art.get("digest")
+              if not isinstance(digest, str) or not ARTIFACT_DIGEST.fullmatch(digest):
+                  warn(f"artifact {art_id} has no valid sha256 digest in its metadata")
+                  sys.exit(0)
+              want_zip = digest[7:]
+              h = hashlib.sha256()
+              total_zip = 0
+              deadline = time.monotonic() + 30
+              proc = subprocess.Popen(
+                  ["gh", "api", f"repos/{repo}/actions/artifacts/{art_id}/zip"],
+                  stdout=subprocess.PIPE,
+              )
+              old_handler = None
+              has_alarm = hasattr(signal, "SIGALRM")
+              if has_alarm:
+                  old_handler = signal.signal(signal.SIGALRM, on_alarm)
+                  signal.alarm(35)
+              try:
+                  with open(zip_path, "wb") as zf_out:
+                      while True:
+                          if time.monotonic() > deadline:
+                              raise TimeoutError("artifact download deadline exceeded")
+                          chunk = proc.stdout.read(min(1 << 20, ARTIFACT_MAX + 1 - total_zip))
+                          if not chunk:
+                              break
+                          total_zip += len(chunk)
+                          if total_zip > ARTIFACT_MAX:
+                              proc.kill()
+                              proc.wait(timeout=5)
+                              warn(f"artifact {art_id} ZIP exceeds {ARTIFACT_MAX} bytes")
+                              sys.exit(0)
+                          h.update(chunk)
+                          zf_out.write(chunk)
+                  rem = max(1.0, deadline - time.monotonic())
+                  rc = proc.wait(timeout=rem)
+              except BaseException:
+                  if proc.poll() is None:
+                      proc.kill()
+                      try:
+                          proc.wait(timeout=5)
+                      except Exception:
+                          pass
+                  raise
+              finally:
+                  if proc.stdout is not None:
+                      proc.stdout.close()
+                  if has_alarm:
+                      signal.alarm(0)
+                      signal.signal(signal.SIGALRM, old_handler)
+              if rc != 0:
+                  warn(f"artifact {art_id} download exited {rc}")
+                  sys.exit(0)
+              if h.hexdigest() != want_zip:
+                  warn(f"artifact {art_id} digest mismatch")
+                  sys.exit(0)
+              trailer_err = check_zip_trailer(zip_path, art_id)
+              if trailer_err is not None:
+                  warn(trailer_err)
+                  sys.exit(0)
+              limits = {
+                  "seed.prefix": META_MAX,
+                  "seed.ssa.gz.sha256": META_MAX,
+                  "seed.ssa.gz": ARTIFACT_MAX,
+              }
+              entries = {}
+              with zipfile.ZipFile(zip_path) as zf:
+                  infos = zf.infolist()
+                  names = [i.filename for i in infos]
+                  if len(names) != len(expected) or set(names) != expected:
+                      warn(f"unexpected artifact entries: {sorted(names)}")
+                      sys.exit(0)
+                  for info in infos:
+                      mode = (info.external_attr >> 16) & 0o170000
+                      if info.flag_bits & 0x1:
+                          warn(f"artifact entry {info.filename} is encrypted")
+                          sys.exit(0)
+                      if mode and mode != stat.S_IFREG:
+                          warn(f"artifact entry {info.filename} is not a regular file")
+                          sys.exit(0)
+                      cap = limits[info.filename]
+                      if info.file_size > cap:
+                          warn(f"artifact entry {info.filename} declares {info.file_size} bytes (> {cap})")
+                          sys.exit(0)
+                      with zf.open(info) as src:
+                          data_bytes = read_bounded(src, cap)
+                      if data_bytes is None:
+                          warn(f"artifact entry {info.filename} exceeds {cap} bytes")
+                          sys.exit(0)
+                      entries[info.filename] = data_bytes
+              prefix_bytes = entries["seed.prefix"].decode("utf-8", "strict").strip()
+              if prefix_bytes != want_prefix:
+                  warn(f"seed prefix mismatch ({prefix_bytes!r} != {want_prefix!r})")
+                  sys.exit(0)
+              sha_line = entries["seed.ssa.gz.sha256"].decode("utf-8", "strict").strip()
+              parts = sha_line.split()
+              if len(parts) != 2 or parts[1].lstrip("*") != "seed.ssa.gz" or not HEX64.fullmatch(parts[0]):
+                  warn(f"invalid seed.ssa.gz.sha256 line: {sha_line!r}")
+                  sys.exit(0)
+              gz_bytes = entries["seed.ssa.gz"]
+              if not gz_bytes or hashlib.sha256(gz_bytes).hexdigest() != parts[0].lower():
+                  warn("seed.ssa.gz checksum mismatch")
+                  sys.exit(0)
+              total_ssa = 0
+              with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes), mode="rb") as gzf:
+                  while True:
+                      chunk = gzf.read(1 << 20)
+                      if not chunk:
+                          break
+                      total_ssa += len(chunk)
+                      if total_ssa > SSA_MAX:
+                          warn(f"decompressed seed.ssa.gz exceeds {SSA_MAX} bytes")
+                          sys.exit(0)
+              if total_ssa == 0:
+                  warn("seed.ssa.gz decompressed to empty output")
+                  sys.exit(0)
+              os.makedirs(cache_dir, exist_ok=True)
+              with open(os.path.join(cache_dir, "seed.ssa.gz"), "wb") as f:
+                  f.write(gz_bytes)
+              with open(os.path.join(cache_dir, "seed.ssa.gz.sha256"), "w", encoding="utf-8") as f:
+                  f.write(sha_line + "\n")
+              os.remove(zip_path)
+              print(f"Promoted seed-cache-linux-x64 artifact {art_id} from merge_group run {run_id}")
+              emit("true")
+          except Exception as exc:
+              warn(f"failed to promote seed cache ({type(exc).__name__}: {exc})")
+              sys.exit(0)
+          PY
+
+      - name: Save promoted bootstrap seed cache (main queue-reuse only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.seed_reuse_prep.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .pion-seed-cache
+          key: ${{ steps.decide.outputs.seed_cache_prefix }}${{ github.sha }}
+          enableCrossOsArchive: true
+
       - name: Check 60s duration target
         if: always()
         run: |
@@ -233,6 +506,7 @@ jobs:
     with:
       e2e: ${{ !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on') }}
       stress_pkgs: ${{ needs.changes.outputs.stress_pkgs }}
+      seed_cache_prefix: ${{ needs.changes.outputs.seed_cache_prefix }}
 
   stage-ssa-cross-host-parity:
     name: Self-hosting SSA macOS ARM64 == Linux x86_64 (byte-for-byte)
@@ -404,10 +678,53 @@ jobs:
           path: out/qbe-san
           key: qbe-san-linux-x86_64-v2-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
 
+      - name: Restore bootstrap seed cache
+        id: seedcache
+        if: needs.changes.outputs.seed_cache_prefix != ''
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .pion-seed-cache
+          key: ${{ needs.changes.outputs.seed_cache_prefix }}${{ github.sha }}
+          restore-keys: |
+            ${{ needs.changes.outputs.seed_cache_prefix }}
+          enableCrossOsArchive: true
+
+      - name: Validate restored bootstrap seed cache
+        id: seed_valid
+        env:
+          SEED_OUTCOME: ${{ steps.seedcache.outcome }}
+          SEED_MATCHED_KEY: ${{ steps.seedcache.outputs.cache-matched-key }}
+        run: |
+          set -u
+          valid=0
+          stage_dir="$RUNNER_TEMP/pion-seed-cache"
+          rm -rf "$stage_dir"
+          if [ "$SEED_OUTCOME" = "success" ] &&
+             [ -n "$SEED_MATCHED_KEY" ] &&
+             [ -s .pion-seed-cache/seed.ssa.gz ] &&
+             [ -s .pion-seed-cache/seed.ssa.gz.sha256 ]; then
+            if (cd .pion-seed-cache && sha256sum -c --status seed.ssa.gz.sha256) &&
+               gzip -t .pion-seed-cache/seed.ssa.gz; then
+              mkdir -p "$stage_dir"
+              if cp .pion-seed-cache/seed.ssa.gz "$stage_dir/seed.ssa.gz"; then
+                echo "PION_LINUX_SSA=$stage_dir/seed.ssa.gz" >> "$GITHUB_ENV"
+                echo "Using cached bootstrap seed: $SEED_MATCHED_KEY"
+                valid=1
+              fi
+            else
+              echo "::warning title=Invalid bootstrap seed cache::checksum or gzip test failed; falling back to bootstrap/pionc-seed.ssa.gz"
+            fi
+          fi
+          rm -rf .pion-seed-cache
+          echo "valid=$valid" >> "$GITHUB_OUTPUT"
+
       - name: test-linux (--bootstrap-only)
         env:
           PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
           PION_REQUIRE_SANITIZERS: "1"
+          PION_SEED_STATUS_FILE: ${{ runner.temp }}/seed-status.env
           # K1 (SPEC.md "QBE backend contract check"): every qbe run checks the
           # backend contract; arm64_apple over the whole compiler when vendor/qbe
           # changed (unknown counts as changed).
@@ -456,6 +773,7 @@ jobs:
             python3 scripts/spec-linebreak.py --check
             python3 -S scripts/check-x86-64-baseline.py --self-test
             sh scripts/ci-pack-out.sh --self-test
+            sh tests/e2e/bootstrap_seed_cache/run_e2e.sh
           }
           for check in toolchain setup zig csrc policy_docs policy_release policy_repro_unit policy_bg policy; do
             start_check "$check"
@@ -499,6 +817,77 @@ jobs:
           path: out/linux_stage.ssa
           if-no-files-found: error
           retention-days: 7
+
+      - name: Prepare bootstrap seed cache (stale or miss only)
+        id: seed_save_prep
+        if: >-
+          success() &&
+          needs.changes.outputs.seed_cache_prefix != '' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+        continue-on-error: true
+        env:
+          SEED_STATUS_FILE: ${{ runner.temp }}/seed-status.env
+          SEED_PREFIX: ${{ needs.changes.outputs.seed_cache_prefix }}
+          SEED_VALID: ${{ steps.seed_valid.outputs.valid }}
+          SEED_MATCHED_KEY: ${{ steps.seedcache.outputs.cache-matched-key }}
+        run: |
+          set -eu
+          rm -rf .pion-seed-cache "$RUNNER_TEMP/seed-cache-art"
+          used_override=0
+          fp_b=0
+          if [ ! -s "$SEED_STATUS_FILE" ]; then
+            echo "::warning title=Missing bootstrap seed status::${SEED_STATUS_FILE} missing or empty; skipping seed cache save"
+            echo "save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          . "$SEED_STATUS_FILE"
+          need_save=0
+          if [ "$SEED_VALID" != "1" ] || [ -z "$SEED_MATCHED_KEY" ] || [ "$used_override" != "1" ]; then
+            need_save=1
+            reason="cache miss or fallback (valid=$SEED_VALID, matched=${SEED_MATCHED_KEY:-none}, used_override=$used_override)"
+          elif [ "$fp_b" = "5" ]; then
+            need_save=1
+            reason="cached seed stale (ran Stage 5, fp_b=$fp_b)"
+          fi
+          if [ "$need_save" != "1" ]; then
+            echo "Bootstrap seed cache is already up to date (matched=$SEED_MATCHED_KEY, fp_b=$fp_b); skipping save"
+            echo "save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ ! -s out/linux_stage.ssa ]; then
+            echo "::warning title=Missing fixed-point SSA::out/linux_stage.ssa missing or empty; skipping seed cache save"
+            echo "save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Preparing bootstrap seed cache: $reason"
+          mkdir -p .pion-seed-cache "$RUNNER_TEMP/seed-cache-art"
+          gzip -n -6 < out/linux_stage.ssa > .pion-seed-cache/seed.ssa.gz
+          (cd .pion-seed-cache && sha256sum seed.ssa.gz > seed.ssa.gz.sha256 && sha256sum -c --status seed.ssa.gz.sha256)
+          gzip -t .pion-seed-cache/seed.ssa.gz
+          cp .pion-seed-cache/seed.ssa.gz .pion-seed-cache/seed.ssa.gz.sha256 "$RUNNER_TEMP/seed-cache-art/"
+          printf '%s\n' "$SEED_PREFIX" > "$RUNNER_TEMP/seed-cache-art/seed.prefix"
+          echo "save=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save bootstrap seed cache (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.seed_save_prep.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .pion-seed-cache
+          key: ${{ needs.changes.outputs.seed_cache_prefix }}${{ github.sha }}
+          enableCrossOsArchive: true
+
+      - name: Upload bootstrap seed cache for main queue-reuse promotion
+        if: success() && github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') && steps.seed_save_prep.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: seed-cache-linux-x64
+          path: ${{ runner.temp }}/seed-cache-art/
+          compression-level: 0
+          if-no-files-found: warn
+          retention-days: 1
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
@@ -1042,6 +1431,51 @@ jobs:
         with:
           path: out/qbe-san
           key: qbe-san-linux-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
+
+      - name: Restore bootstrap seed cache
+        id: seedcache
+        if: >-
+          needs.changes.outputs.seed_cache_prefix != '' &&
+          github.event_name != 'merge_group' &&
+          (github.event_name != 'pull_request' || vars.PION_MERGE_QUEUE == 'on')
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .pion-seed-cache
+          key: ${{ needs.changes.outputs.seed_cache_prefix }}${{ github.sha }}
+          restore-keys: |
+            ${{ needs.changes.outputs.seed_cache_prefix }}
+          enableCrossOsArchive: true
+
+      - name: Validate restored bootstrap seed cache
+        id: seed_valid
+        env:
+          SEED_OUTCOME: ${{ steps.seedcache.outcome }}
+          SEED_MATCHED_KEY: ${{ steps.seedcache.outputs.cache-matched-key }}
+        run: |
+          set -u
+          valid=0
+          stage_dir="$RUNNER_TEMP/pion-seed-cache"
+          rm -rf "$stage_dir"
+          if [ "$SEED_OUTCOME" = "success" ] &&
+             [ -n "$SEED_MATCHED_KEY" ] &&
+             [ -s .pion-seed-cache/seed.ssa.gz ] &&
+             [ -s .pion-seed-cache/seed.ssa.gz.sha256 ]; then
+            if (cd .pion-seed-cache && sha256sum -c --status seed.ssa.gz.sha256) &&
+               gzip -t .pion-seed-cache/seed.ssa.gz; then
+              mkdir -p "$stage_dir"
+              if cp .pion-seed-cache/seed.ssa.gz "$stage_dir/seed.ssa.gz"; then
+                echo "PION_LINUX_SSA=$stage_dir/seed.ssa.gz" >> "$GITHUB_ENV"
+                echo "Using cached bootstrap seed: $SEED_MATCHED_KEY"
+                valid=1
+              fi
+            else
+              echo "::warning title=Invalid bootstrap seed cache::checksum or gzip test failed; falling back to bootstrap/pionc-seed.ssa.gz"
+            fi
+          fi
+          rm -rf .pion-seed-cache
+          echo "valid=$valid" >> "$GITHUB_OUTPUT"
 
       - name: test-linux (aarch64 --bootstrap-only)
         env:
@@ -1881,6 +2315,48 @@ jobs:
             fi
             echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
           fi
+
+      - name: Restore bootstrap seed cache
+        id: seedcache
+        if: needs.changes.outputs.seed_cache_prefix != ''
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .pion-seed-cache
+          key: ${{ needs.changes.outputs.seed_cache_prefix }}${{ github.sha }}
+          restore-keys: |
+            ${{ needs.changes.outputs.seed_cache_prefix }}
+          enableCrossOsArchive: true
+
+      - name: Validate restored bootstrap seed cache
+        id: seed_valid
+        env:
+          SEED_OUTCOME: ${{ steps.seedcache.outcome }}
+          SEED_MATCHED_KEY: ${{ steps.seedcache.outputs.cache-matched-key }}
+        run: |
+          set -u
+          valid=0
+          stage_dir="$(cygpath -u "$RUNNER_TEMP")/pion-seed-cache"
+          rm -rf "$stage_dir"
+          if [ "$SEED_OUTCOME" = "success" ] &&
+             [ -n "$SEED_MATCHED_KEY" ] &&
+             [ -s .pion-seed-cache/seed.ssa.gz ] &&
+             [ -s .pion-seed-cache/seed.ssa.gz.sha256 ]; then
+            if (cd .pion-seed-cache && sha256sum -c --status seed.ssa.gz.sha256) &&
+               gzip -t .pion-seed-cache/seed.ssa.gz; then
+              mkdir -p "$stage_dir"
+              if cp .pion-seed-cache/seed.ssa.gz "$stage_dir/seed.ssa.gz"; then
+                echo "PION_STAGE0_SSA=$stage_dir/seed.ssa.gz" >> "$GITHUB_ENV"
+                echo "Using cached bootstrap seed: $SEED_MATCHED_KEY"
+                valid=1
+              fi
+            else
+              echo "::warning title=Invalid bootstrap seed cache::checksum or gzip test failed; falling back to bootstrap/pionc-seed.ssa.gz"
+            fi
+          fi
+          rm -rf .pion-seed-cache
+          echo "valid=$valid" >> "$GITHUB_OUTPUT"
 
       - name: test-windows (x86_64 --bootstrap-only)
         env:
@@ -2808,6 +3284,66 @@ jobs:
           $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
           if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
           "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
+
+      - name: Restore bootstrap seed cache
+        id: seedcache
+        if: needs.changes.outputs.seed_cache_prefix != ''
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .pion-seed-cache
+          key: ${{ needs.changes.outputs.seed_cache_prefix }}${{ github.sha }}
+          restore-keys: |
+            ${{ needs.changes.outputs.seed_cache_prefix }}
+          enableCrossOsArchive: true
+
+      - name: Validate restored bootstrap seed cache
+        id: seed_valid
+        shell: pwsh
+        env:
+          SEED_OUTCOME: ${{ steps.seedcache.outcome }}
+          SEED_MATCHED_KEY: ${{ steps.seedcache.outputs.cache-matched-key }}
+        run: |
+          $valid = '0'
+          $stageDir = Join-Path $env:RUNNER_TEMP 'pion-seed-cache'
+          $gz = '.pion-seed-cache\seed.ssa.gz'
+          $shaFile = '.pion-seed-cache\seed.ssa.gz.sha256'
+          $gzipExe = 'C:\msys64\usr\bin\gzip.exe'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir
+          try {
+            if ($env:SEED_OUTCOME -eq 'success' -and -not [string]::IsNullOrWhiteSpace($env:SEED_MATCHED_KEY) -and (Test-Path -LiteralPath $gz) -and (Test-Path -LiteralPath $shaFile) -and (Get-Item -LiteralPath $gz).Length -gt 0 -and (Test-Path -LiteralPath $gzipExe)) {
+              $parts = ((Get-Content -Raw -LiteralPath $shaFile).Trim()) -split '\s+'
+              $ok = $false
+              if ($parts.Length -eq 2 -and $parts[0] -match '^[0-9a-fA-F]{64}$' -and ($parts[1].TrimStart('*') -eq 'seed.ssa.gz')) {
+                $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $gz).Hash.ToLowerInvariant()
+                if ($got -eq $parts[0].ToLowerInvariant()) {
+                  & $gzipExe -t $gz
+                  if ($LASTEXITCODE -eq 0) { $ok = $true }
+                }
+              }
+              if ($ok) {
+                New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+                $dest = Join-Path $stageDir 'seed.ssa.gz'
+                Copy-Item -LiteralPath $gz -Destination $dest -Force
+                $msys = $dest
+                if ($dest -match '^([A-Za-z]):\\(.*)$') {
+                  $msys = '/' + $Matches[1].ToLowerInvariant() + '/' + ($Matches[2] -replace '\\', '/')
+                }
+                "PION_STAGE0_SSA=$msys" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+                "Using cached bootstrap seed: $($env:SEED_MATCHED_KEY)"
+                $valid = '1'
+              } else {
+                "::warning title=Invalid bootstrap seed cache::checksum or gzip test failed; falling back to bootstrap/pionc-seed.ssa.gz"
+              }
+            }
+          } catch {
+            "::warning title=Invalid bootstrap seed cache::$($_.Exception.Message); falling back to bootstrap/pionc-seed.ssa.gz"
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '.pion-seed-cache'
+          }
+          "valid=$valid" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          exit 0
 
       - name: test-windows (ARM64 --bootstrap-only, incl. p124 arm64_win)
         env:

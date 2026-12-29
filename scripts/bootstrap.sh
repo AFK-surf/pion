@@ -171,22 +171,82 @@ need_built "the runtime build" "$PION_RT_LIB" "$PION_RT_CLI_LIB" "$PION_RT_SIMD_
 
 echo "=== [2/9] Stage 0: Bootstrap Seed -> out/pionc0 (zero MoonBit, pure C + QBE) ==="
 T_S0_0=$(now_ms)
+USED_STAGE0_OVERRIDE=0
+SEED_GZ="$ROOT_DIR/bootstrap/pionc-seed.ssa.gz"
+SEED_SSA=""
+load_repo_seed() {
+  if [ ! -f "$SEED_GZ" ]; then
+    echo "FAIL: missing bootstrap seed $SEED_GZ (and PION_STAGE0_BIN / PION_STAGE0_SSA not set)" >&2
+    exit 1
+  fi
+  SEED_SSA="$TMP_DIR/pionc-seed.ssa"
+  gzip -dc "$SEED_GZ" > "$SEED_SSA" || return 1
+  [ -s "$SEED_SSA" ] || return 1
+  USED_STAGE0_OVERRIDE=0
+}
+run_stage0_print() {
+  T_S0_1=$(now_ms) || return 1
+  S0_MS=$((T_S0_1 - T_S0_0))
+  S0_BYTES=$(wc -c < "$OUT_DIR/pionc0" | tr -d ' ') || return 1
+  echo "Stage 0 (pionc0): build=${S0_MS} ms, size=${S0_BYTES} bytes"
+}
+run_stage1() {
+  _cas_s1="$1"
+  rm -rf "$_cas_s1" "$OUT_DIR/stage1.ssa" "$OUT_DIR/pionc1" || return 1
+  mkdir -p "$_cas_s1" || return 1
+  echo "=== [3/9] Stage 1: pionc0 -> out/pionc1 (fresh CAS) ==="
+  T_S1_0=$(now_ms) || return 1
+  PION_RT_LIB="$PION_RT_CLI_LIB" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$_cas_s1" "$OUT_DIR/pionc0" build \
+    --emit-ssa "$OUT_DIR/stage1.ssa" \
+    -o "$OUT_DIR/pionc1" \
+    "$COMPILER_DIR/src/core" \
+    "$COMPILER_DIR/src/cli" || return 1
+  [ -s "$OUT_DIR/stage1.ssa" ] && [ -s "$OUT_DIR/pionc1" ] || return 1
+  T_S1_1=$(now_ms) || return 1
+  S1_MS=$((T_S1_1 - T_S1_0))
+  S1_SSA_LINES=$(wc -l < "$OUT_DIR/stage1.ssa" | tr -d ' ') || return 1
+  S1_SSA_BYTES=$(wc -c < "$OUT_DIR/stage1.ssa" | tr -d ' ') || return 1
+  S1_BYTES=$(wc -c < "$OUT_DIR/pionc1" | tr -d ' ') || return 1
+  echo "Stage 1 (pionc1): build=${S1_MS} ms, stage1.ssa=${S1_SSA_LINES} lines (${S1_SSA_BYTES} bytes), binary=${S1_BYTES} bytes"
+}
+CAS_S1="$TMP_DIR/cas_stage1"
 if [ -n "${PION_STAGE0_BIN:-}" ]; then
   if [ "$PION_STAGE0_BIN" != "$OUT_DIR/pionc0" ]; then
     cp "$PION_STAGE0_BIN" "$OUT_DIR/pionc0"
   fi
   chmod +x "$OUT_DIR/pionc0"
+  run_stage0_print
+  if [ "${PION_STAGE0_ONLY:-0}" = "1" ]; then
+    exit 0
+  fi
+  run_stage1 "$CAS_S1"
 else
   if [ -n "${PION_STAGE0_SSA:-}" ]; then
-    SEED_SSA="$PION_STAGE0_SSA"
-  else
-    SEED_GZ="$ROOT_DIR/bootstrap/pionc-seed.ssa.gz"
-    if [ ! -f "$SEED_GZ" ]; then
-      echo "FAIL: missing bootstrap seed $SEED_GZ (and PION_STAGE0_BIN / PION_STAGE0_SSA not set)" >&2
-      exit 1
+    _s0_cand="$PION_STAGE0_SSA"
+    if [ -f "$_s0_cand" ] && [ -s "$_s0_cand" ]; then
+      case "$_s0_cand" in
+        *.gz)
+          if gzip -dc "$_s0_cand" > "$TMP_DIR/stage0-override.ssa" 2>/dev/null && [ -s "$TMP_DIR/stage0-override.ssa" ]; then
+            SEED_SSA="$TMP_DIR/stage0-override.ssa"
+            USED_STAGE0_OVERRIDE=1
+            echo "Using PION_STAGE0_SSA override: $_s0_cand"
+          else
+            rm -f "$TMP_DIR/stage0-override.ssa"
+          fi
+          ;;
+        *)
+          SEED_SSA="$_s0_cand"
+          USED_STAGE0_OVERRIDE=1
+          echo "Using PION_STAGE0_SSA override: $_s0_cand"
+          ;;
+      esac
     fi
-    SEED_SSA="$TMP_DIR/pionc-seed.ssa"
-    gzip -dc "$SEED_GZ" > "$SEED_SSA"
+    if [ "$USED_STAGE0_OVERRIDE" -eq 0 ]; then
+      echo "WARN: PION_STAGE0_SSA ($_s0_cand) missing, empty, or corrupt; falling back to bootstrap/pionc-seed.ssa.gz" >&2
+      load_repo_seed
+    fi
+  else
+    load_repo_seed
   fi
   UNAME_S=$(uname -s)
   UNAME_M=$(uname -m)
@@ -196,51 +256,66 @@ else
     # Apple ld never warns about minos mismatch on minor OS updates (e.g. 15.8 vs 15.0).
     DARWIN_VER=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$UNAME_M")
   fi
-  if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "x86_64" ]; then
-    "$PION_QBE" -t amd64_apple -o "$TMP_DIR/pionc0.s" "$SEED_SSA"
-    "$CC_BIN" -arch x86_64 "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.s" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
-  elif [ "$UNAME_S" = "Darwin" ]; then
-    # Direct Mach-O .o from QBE: no text assembly through Apple `as`.
-    "$PION_QBE" -t arm64_apple --obj --macos-ver "$DARWIN_VER" -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
-    "$CC_BIN" "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
-  elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
-    "$PION_QBE" -t amd64_sysv --obj -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
-    "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
-  elif [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
-    "$PION_QBE" -t arm64 --obj -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
-    "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
-  elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "riscv64" ]; then
-    "$PION_QBE" -t rv64 -o "$TMP_DIR/pionc0.s" "$SEED_SSA"
-    "$CC_BIN" "$TMP_DIR/pionc0.s" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
-  else
-    echo "FAIL: unsupported host platform $UNAME_S/$UNAME_M for Stage 0 bootstrap" >&2
-    exit 1
+  build_stage0() {
+    _ssa="$1"
+    rm -f "$TMP_DIR/pionc0.s" "$TMP_DIR/pionc0.o" "$OUT_DIR/pionc0" || return 1
+    if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "x86_64" ]; then
+      "$PION_QBE" -t amd64_apple -o "$TMP_DIR/pionc0.s" "$_ssa" &&
+        "$CC_BIN" -arch x86_64 "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.s" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    elif [ "$UNAME_S" = "Darwin" ]; then
+      # Direct Mach-O .o from QBE: no text assembly through Apple `as`.
+      "$PION_QBE" -t arm64_apple --obj --macos-ver "$DARWIN_VER" -o "$TMP_DIR/pionc0.o" "$_ssa" &&
+        "$CC_BIN" "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
+      "$PION_QBE" -t amd64_sysv --obj -o "$TMP_DIR/pionc0.o" "$_ssa" &&
+        "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    elif [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
+      "$PION_QBE" -t arm64 --obj -o "$TMP_DIR/pionc0.o" "$_ssa" &&
+        "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "riscv64" ]; then
+      "$PION_QBE" -t rv64 -o "$TMP_DIR/pionc0.s" "$_ssa" &&
+        "$CC_BIN" "$TMP_DIR/pionc0.s" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    else
+      echo "FAIL: unsupported host platform $UNAME_S/$UNAME_M for Stage 0 bootstrap" >&2
+      exit 1
+    fi
+  }
+  bootstrap_stage0_and_stage1() {
+    _ssa="$1"
+    _cas_s1="$2"
+    T_S0_0=$(now_ms) || return 1
+    build_stage0 "$_ssa" || return 1
+    run_stage0_print || return 1
+    run_stage1 "$_cas_s1" || return 1
+  }
+  if [ "${PION_STAGE0_ONLY:-0}" = "1" ]; then
+    if ! build_stage0 "$SEED_SSA"; then
+      if [ "$USED_STAGE0_OVERRIDE" -eq 1 ]; then
+        echo "WARN: Stage 0 build failed with PION_STAGE0_SSA (${PION_STAGE0_SSA:-}); falling back to bootstrap/pionc-seed.ssa.gz" >&2
+        rm -f "$TMP_DIR/pionc0.s" "$TMP_DIR/pionc0.o" "$OUT_DIR/pionc0"
+        load_repo_seed
+        T_S0_0=$(now_ms)
+        build_stage0 "$SEED_SSA"
+      else
+        exit 1
+      fi
+    fi
+    run_stage0_print
+    exit 0
+  fi
+  if ! bootstrap_stage0_and_stage1 "$SEED_SSA" "$CAS_S1"; then
+    if [ "$USED_STAGE0_OVERRIDE" -eq 1 ]; then
+      echo "WARN: Stage 0/1 bootstrap failed with PION_STAGE0_SSA (${PION_STAGE0_SSA:-}); falling back to bootstrap/pionc-seed.ssa.gz" >&2
+      rm -f "$TMP_DIR/pionc0.s" "$TMP_DIR/pionc0.o" "$OUT_DIR/pionc0" "$OUT_DIR/stage1.ssa" "$OUT_DIR/pionc1"
+      rm -rf "$CAS_S1"
+      CAS_S1="$TMP_DIR/cas_stage1_fallback"
+      load_repo_seed
+      bootstrap_stage0_and_stage1 "$SEED_SSA" "$CAS_S1"
+    else
+      exit 1
+    fi
   fi
 fi
-T_S0_1=$(now_ms)
-S0_MS=$((T_S0_1 - T_S0_0))
-S0_BYTES=$(wc -c < "$OUT_DIR/pionc0" | tr -d ' ')
-echo "Stage 0 (pionc0): build=${S0_MS} ms, size=${S0_BYTES} bytes"
-
-if [ "${PION_STAGE0_ONLY:-0}" = "1" ]; then
-  exit 0
-fi
-
-echo "=== [3/9] Stage 1: pionc0 -> out/pionc1 (fresh CAS) ==="
-CAS_S1="$TMP_DIR/cas_stage1"
-mkdir -p "$CAS_S1"
-T_S1_0=$(now_ms)
-PION_RT_LIB="$PION_RT_CLI_LIB" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$CAS_S1" "$OUT_DIR/pionc0" build \
-  --emit-ssa "$OUT_DIR/stage1.ssa" \
-  -o "$OUT_DIR/pionc1" \
-  "$COMPILER_DIR/src/core" \
-  "$COMPILER_DIR/src/cli"
-T_S1_1=$(now_ms)
-S1_MS=$((T_S1_1 - T_S1_0))
-S1_SSA_LINES=$(wc -l < "$OUT_DIR/stage1.ssa" | tr -d ' ')
-S1_SSA_BYTES=$(wc -c < "$OUT_DIR/stage1.ssa" | tr -d ' ')
-S1_BYTES=$(wc -c < "$OUT_DIR/pionc1" | tr -d ' ')
-echo "Stage 1 (pionc1): build=${S1_MS} ms, stage1.ssa=${S1_SSA_LINES} lines (${S1_SSA_BYTES} bytes), binary=${S1_BYTES} bytes"
 
 echo "=== [4/9] Stage 2: pionc1 -> out/pionc2 (fresh CAS, pure pion native + multicore) ==="
 CAS_S2="$TMP_DIR/cas_stage2"
