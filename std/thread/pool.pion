@@ -1,0 +1,196 @@
+///| Thread pool with a fixed set of CPU workers and a separate on-demand pool
+///| of blocking workers so blocking or I/O tasks cannot starve CPU work.
+///|
+///| Call `Pool::join` to close the queues (if not yet closed) and wait for
+///| every CPU and blocking worker thread to exit. `Pool::close` alone stops
+///| accepting new work without waiting.
+
+import "ioerr"
+
+let DEFAULT_MAX_BLOCKING : Int = 64
+
+struct BlockingState {
+  mut closed : Bool
+  /// Accepted blocking tasks not yet finished (queued plus running).
+  mut busy : Int
+  max_workers : Int
+  workers : Array[Thread]
+}
+
+/// A `Send` handle to a pool with fixed CPU workers and isolated on-demand
+/// blocking workers. Copies refer to the same pool.
+/// Every pool must reach `join`: after `close` alone, what the system keeps for
+/// its threads is never freed, and those of a pool let go without `close` wait
+/// for ever. When `main` returns, tasks not finished are dropped.
+pub struct Pool {
+  priv closed : AtomicInt
+  priv cpu_q : Channel[Int64]
+  priv blocking_q : Channel[Int64]
+  priv cpu_workers : Mutex[Array[Thread]]
+  priv blocking : Mutex[BlockingState]
+  /// Serializes `join` so concurrent callers all wait until every worker exits.
+  priv joining : Mutex[Unit]
+}
+
+/// Creates a pool with `workers` CPU threads (clamped to at least 1) and an
+/// isolated blocking pool of up to `max(64, workers)` threads spawned on demand.
+pub fn Pool::new(workers : Int) -> Result[Pool, ioerr::IoError] {
+  let n_cpu = if workers < 1 { 1 } else { workers }
+  let n_blk = if n_cpu > DEFAULT_MAX_BLOCKING { n_cpu } else { DEFAULT_MAX_BLOCKING }
+  Pool::with_blocking(n_cpu, n_blk)
+}
+
+/// Creates a pool with `workers` CPU threads and at most `max_blocking`
+/// blocking threads spawned on demand. Both counts are clamped to at least 1.
+/// `Err` when the system cannot create one of the CPU threads, with those already
+/// started ended.
+/// On Wasm32, tasks execute inline on the calling thread while the pool is open.
+pub fn Pool::with_blocking(workers : Int, max_blocking : Int) -> Result[Pool, ioerr::IoError] {
+  let n_cpu = if workers < 1 { 1 } else { workers }
+  let cpu_q : Channel[Int64] = Channel::new(0)
+  let pool = Pool::{
+    closed: AtomicInt::new(0),
+    cpu_q,
+    blocking_q: Channel::new(0),
+    cpu_workers: Mutex::new([]),
+    blocking: Mutex::new(BlockingState::{
+      closed: false,
+      busy: 0,
+      max_workers: if max_blocking < 1 { 1 } else { max_blocking },
+      workers: [],
+    }),
+    joining: Mutex::new(()),
+  }
+  if sys_has_threads() {
+    for _i in 0..n_cpu {
+      match start(fn() { run_cpu_worker(cpu_q) }) {
+        Ok(t) => pool.cpu_workers.with_lock(fn(ws) { ws.push(t) })
+        Err(e) => {
+          pool.join()
+          return Err(e)
+        }
+      }
+    }
+  }
+  Ok(pool)
+}
+
+fn run_cpu_worker(q : Channel[Int64]) -> Unit {
+  while true {
+    match q.recv() {
+      Some(task) => sys_run_task(task)
+      None => break
+    }
+  }
+}
+
+fn run_blocking_worker(q : Channel[Int64], state : Mutex[BlockingState]) -> Unit {
+  while true {
+    match q.recv() {
+      Some(task) => {
+        sys_run_task(task)
+        state.with_lock(fn(s) { s.busy = s.busy - 1 })
+      }
+      None => break
+    }
+  }
+}
+
+/// Submits a non-blocking task to the fixed CPU workers. Returns `false` if
+/// the pool is already closed. What `f` captures must be `Send`.
+pub fn Pool::submit(self : Pool, move f : () -> Unit) -> Bool {
+  if !sys_has_threads() {
+    if self.closed.load() != 0 { return false }
+    f()
+    return true
+  }
+  if self.closed.load() != 0 { return false }
+  let task = sys_pack_task(f)
+  if self.cpu_q.send(task) {
+    true
+  } else {
+    sys_drop_task(task)
+    false
+  }
+}
+
+/// Submits a blocking or I/O task to the isolated on-demand blocking workers.
+/// Spawns a new blocking thread only when accepted work exceeds the current
+/// worker count and the pool is below `max_blocking`; idle workers are reused,
+/// though one that has just finished may still count as busy, and none exits
+/// before the pool is closed.
+/// Returns `false` if the pool is closed or no blocking worker can be started.
+/// What `f` captures must be `Send`.
+pub fn Pool::submit_blocking(self : Pool, move f : () -> Unit) -> Bool {
+  if !sys_has_threads() {
+    if self.closed.load() != 0 { return false }
+    f()
+    return true
+  }
+  if self.closed.load() != 0 { return false }
+  let task = sys_pack_task(f)
+  let bq = self.blocking_q
+  let bs = self.blocking
+  let ok = bs.with_lock(fn(s) {
+    if s.closed {
+      false
+    } else {
+      let mut can_run = s.workers.length() > 0
+      if s.workers.length() < s.max_workers && s.busy + 1 > s.workers.length() {
+        match start(fn() { run_blocking_worker(bq, bs) }) {
+          Ok(t) => {
+            s.workers.push(t)
+            can_run = true
+          }
+          Err(_) => ()
+        }
+      }
+      if can_run && bq.send(task) {
+        s.busy = s.busy + 1
+        true
+      } else {
+        false
+      }
+    }
+  })
+  if !ok { sys_drop_task(task) }
+  ok
+}
+
+/// Stops accepting new tasks on both queues without waiting for running tasks.
+/// Idempotent and safe to call from any thread.
+pub fn Pool::close(self : Pool) -> Unit {
+  self.closed.store(1)
+  self.cpu_q.close()
+  let bq = self.blocking_q
+  self.blocking.with_lock(fn(s) {
+    s.closed = true
+    bq.close()
+  })
+}
+
+/// Closes both queues and waits until every CPU and blocking worker thread has
+/// finished all accepted tasks and exited. Idempotent and safe to call from
+/// multiple threads. Do not call `join` from inside a task running on the pool.
+pub fn Pool::join(self : Pool) -> Unit {
+  self.close()
+  self.joining.with_lock(fn(_) {
+    let cpus = self.cpu_workers.replace_with(fn(ws) { ([], ws) })
+    for t in cpus {
+      t.join()
+    }
+    let blks = self.blocking.with_lock(fn(s) {
+      let out : Array[Thread] = []
+      while s.workers.length() > 0 {
+        match s.workers.pop() {
+          Some(t) => out.push(t)
+          None => break
+        }
+      }
+      out
+    })
+    for t in blks {
+      t.join()
+    }
+  })
+}

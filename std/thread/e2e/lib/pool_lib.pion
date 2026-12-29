@@ -1,0 +1,185 @@
+import "ioerr"
+import "thread"
+
+fn must_pool(r : Result[thread::Pool, ioerr::IoError]) -> thread::Pool {
+  match r {
+    Ok(p) => p
+    Err(e) => panic(e.message)
+  }
+}
+
+/// CPU and blocking tasks with heap captures; a third of them submit more work
+/// from inside a task, to both queues. The tasks that ran.
+pub extern "C" fn pl_basic(n : Int) -> Int {
+  let p = must_pool(thread::Pool::with_blocking(4, 6))
+  let ran = AtomicInt::new(0)
+  let left = AtomicInt::new(0)
+  let all : Channel[Int] = Channel::new(1)
+  let total = n * 2 + (n + 2) / 3 * 2
+  let hit = fn() { if left.fetch_add(1) + 1 == total { let _ = all.send(1) } }
+  for i in 0..n {
+    let tag = ["cpu \{i}", "x"].to_imm()
+    let ok = p.submit(fn() {
+      if tag[0].length() > 0 { let _ = ran.fetch_add(1) }
+      if i % 3 == 0 {
+        let inner = ["inner \{i}"].to_imm()
+        if !p.submit(fn() { ran.fetch_add(inner.length()); hit() }) { panic("inner submit") }
+        if !p.submit_blocking(fn() { ran.fetch_add(inner.length()); hit() }) { panic("inner blocking") }
+      }
+      hit()
+    })
+    if !ok { panic("submit") }
+    let ok2 = p.submit_blocking(fn() { if tag[1] == "x" { let _ = ran.fetch_add(1) }; hit() })
+    if !ok2 { panic("blocking") }
+  }
+  all.recv()
+  p.join()
+  ran.load()
+}
+
+/// `n` tasks on each queue of a closed pool: all refused, none may run or leak.
+pub extern "C" fn pl_rejected(n : Int) -> Int {
+  let p = must_pool(thread::Pool::with_blocking(2, 2))
+  let ran = AtomicInt::new(0)
+  p.close()
+  let mut refused = 0
+  for i in 0..n {
+    let tag = ["tag \{i}"].to_imm()
+    if !p.submit(fn() { let _ = ran.fetch_add(tag.length()) }) { refused = refused + 1 }
+    if !p.submit_blocking(fn() { let _ = ran.fetch_add(tag.length()) }) { refused = refused + 1 }
+  }
+  p.join()
+  if ran.load() == 0 { refused } else { -1 }
+}
+
+/// One round: 3 threads submit, 3 submit_blocking, 2 close or join in the middle.
+/// What was accepted minus what had run when `join` returned; 1000000 + k when
+/// `k` accepted tasks ran only after a `join` returned.
+pub extern "C" fn pl_race_round(cpu : Int, blk : Int, per : Int, round : Int) -> Int {
+  let p = must_pool(thread::Pool::with_blocking(cpu, blk))
+  let accepted = AtomicInt::new(0)
+  let ran = AtomicInt::new(0)
+  let sent = AtomicInt::new(0)
+  let ts : Array[thread::Thread] = []
+  for t in 0..3 {
+    ts.push(must(thread::start(fn() {
+      for i in 0..per {
+        let tag = ["c\{t}.\{i}"].to_imm()
+        if p.submit(fn() { let _ = ran.fetch_add(tag.length()) }) { let _ = accepted.fetch_add(1) }
+        sent.fetch_add(1)
+      }
+    })))
+    ts.push(must(thread::start(fn() {
+      for i in 0..per {
+        let tag = ["b\{t}.\{i}"].to_imm()
+        if p.submit_blocking(fn() { let _ = ran.fetch_add(tag.length()) }) { let _ = accepted.fetch_add(1) }
+        sent.fetch_add(1)
+      }
+    })))
+  }
+  // The point of the close moves over the whole run from round to round.
+  let at = per * 6 * (round % 11) / 11
+  ts.push(must(thread::start(fn() {
+    while sent.load() < at { let _ = 0 }
+    p.close()
+  })))
+  ts.push(must(thread::start(fn() {
+    while sent.load() < at { let _ = 0 }
+    p.join()
+  })))
+  while sent.load() < at { let _ = 0 }
+  p.join()
+  let at_join = ran.load()
+  for t in ts { t.join() }
+  let end = ran.load()
+  if at_join != end { return 1000000 + (end - at_join) }
+  accepted.load() - end
+}
+
+/// Closes without joining: `n` pools of `cpu` threads.
+pub extern "C" fn pl_close_only(n : Int, cpu : Int) -> Int {
+  let ran = AtomicInt::new(0)
+  for _i in 0..n {
+    let p = must_pool(thread::Pool::with_blocking(cpu, 1))
+    p.submit(fn() { let _ = ran.fetch_add(1) })
+    p.close()
+  }
+  0
+}
+
+pub extern "C" fn pl_joined(n : Int, cpu : Int) -> Int {
+  let ran = AtomicInt::new(0)
+  for _i in 0..n {
+    let p = must_pool(thread::Pool::with_blocking(cpu, 1))
+    p.submit(fn() { let _ = ran.fetch_add(1) })
+    p.join()
+  }
+  ran.load()
+}
+
+/// Lets go of `n` pools neither closed nor joined, their work done.
+pub extern "C" fn pl_forgotten(n : Int, cpu : Int) -> Int {
+  let done : Channel[Int] = Channel::new(1)
+  for _i in 0..n {
+    let p = must_pool(thread::Pool::with_blocking(cpu, 1))
+    p.submit(fn() { let _ = done.send(1) })
+    done.recv()
+  }
+  0
+}
+
+/// With a system that refuses threads after some: `cpu` asked for, `n` tasks on
+/// each queue; returns -2 if `Pool::with_blocking` returns `Err`, -1 if what
+/// ran is not what was accepted, or accepted CPU * 10000 + accepted blocking.
+pub extern "C" fn pl_refused(cpu : Int, blk : Int, n : Int) -> Int {
+  match thread::Pool::with_blocking(cpu, blk) {
+    Err(_) => -2
+    Ok(p) => {
+      let ran = AtomicInt::new(0)
+      let mut a = 0
+      let mut b = 0
+      for i in 0..n {
+        let tag = ["tag \{i}"].to_imm()
+        if p.submit(fn() { let _ = ran.fetch_add(tag.length()) }) { a = a + 1 }
+        if p.submit_blocking(fn() { let _ = ran.fetch_add(tag.length()) }) { b = b + 1 }
+      }
+      p.join()
+      if ran.load() != a + b { return -1 }
+      a * 10000 + b
+    }
+  }
+}
+
+/// `n` blocking tasks executed sequentially with `blk` max workers.
+pub extern "C" fn pl_reuse(n : Int, blk : Int) -> Int {
+  let p = must_pool(thread::Pool::with_blocking(1, blk))
+  let done : Channel[Int] = Channel::new(1)
+  for i in 0..n {
+    if !p.submit_blocking(fn() { let _ = done.send(i) }) { return -1 }
+    done.recv()
+  }
+  p.join()
+  n
+}
+
+/// Leaves a pool at work on both queues, for `main` to return over it.
+pub extern "C" fn pl_exit_busy(n : Int) -> Unit {
+  let p = must_pool(thread::Pool::with_blocking(n, n))
+  let begun : Channel[Int] = Channel::new(0)
+  let sink : Mutex[Array[String]] = Mutex::new([])
+  for t in 0..n {
+    let work = fn() {
+      let _ = begun.send(1)
+      let mut i = 0
+      while true {
+        i = i + 1
+        sink.with_lock(fn(a) { if a.length() < 64 { a.push("s\{i}") } else { a[(i + t) % 64] = "t\{i}" } })
+        p.submit(fn() { let _ = sink.with_lock(fn(a) { a.length() }) })
+        if i > 200000 { i = 0 }
+      }
+    }
+    p.submit(work)
+    p.submit_blocking(work)
+  }
+  for _i in 0..n * 2 { begun.recv() }
+}
