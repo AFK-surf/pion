@@ -77,6 +77,50 @@ fn drv_absent_deps_ok(
 }
 
 ///|
+/// Formats a sealed `check-tests` `.pionsig` marker bound to `key` so 0 B,
+/// legacy unsealed `check-tests\n`, truncated `@pion-absent` lines, wrong-key
+/// copies, tampered bytes, and trailing garbage all fail validation and MISS.
+fn drv_check_tests_marker_text(key : String, absent_lines : String) -> String {
+  let tail = if absent_lines.length() > 0 && absent_lines.code_unit_at(absent_lines.length() - 1) != 10 {
+    absent_lines + "\n"
+  } else {
+    absent_lines
+  }
+  let body = "check-tests-v2 " + key + "\n" + tail
+  body + "sha256 " + drv_sha256_str(body) + "\n"
+}
+
+///|
+/// Validates a sealed `check-tests-v2` `.pionsig` marker for `key` and returns
+/// its authenticated body (without the trailing `sha256 ...` line), or `None`
+/// on any version mismatch, wrong key, truncation, tamper, or trailing garbage.
+fn drv_check_tests_marker_parse(key : String, text : String) -> Option[String] {
+  if key.length() == 0 || text.length() == 0 {
+    return None
+  }
+  if text.code_unit_at(text.length() - 1) != 10 {
+    return None
+  }
+  let header = "check-tests-v2 " + key + "\n"
+  if !drv_starts_with(text, header) {
+    return None
+  }
+  let mut last_nl = text.length() - 2
+  while last_nl >= 0 && text.code_unit_at(last_nl) != 10 {
+    last_nl = last_nl - 1
+  }
+  if last_nl < header.length() - 1 {
+    return None
+  }
+  let body = slice_str(text, 0, last_nl + 1)
+  let trailer = slice_str(text, last_nl + 1, text.length() - 1)
+  if trailer != "sha256 " + drv_sha256_str(body) {
+    return None
+  }
+  Some(body)
+}
+
+///|
 fn drv_is_fmt_file(name : String) -> Bool {
   if name.length() == 0 {
     return false
@@ -4632,7 +4676,7 @@ fn drv_ws_diagnostics_cached_ex(
             ci = ci + 1
           }
           drv_append_dep_alias_sigs(upstream_sigs, tview)
-          let t_key = cas_compute_key_with(
+          let t_k0 = cas_compute_key_with(
             node.name,
             rel_paths,
             all_sources,
@@ -4642,32 +4686,48 @@ fn drv_ws_diagnostics_cached_ex(
             check_fp,
             drv_sha256_str,
           )
-          let t_sig = cache_dir + "/sig/" + t_key + ".pionsig"
+          // Same two-level `K0.emb` -> `K1` redirect as production `check`:
+          // recorded requests are re-read on every lookup so changed or deleted
+          // embedded files never hit a stale `check-tests` marker.
+          let c_env = fn() { drv_embed_env_node(world, node) }
+          let (t_key0, t_embed_bad, t_pre) = drv_embed_check_key(
+            world,
+            cache_dir,
+            t_k0,
+            c_env,
+            all_paths,
+            pin,
+            k0_sig_present,
+          )
+          let t_sig = cache_dir + "/sig/" + t_key0 + ".pionsig"
           let mut t_hit = false
-          if drv_is_regular_file(t_sig) {
+          if !t_embed_bad && (k0_sig_present.contains(t_sig) || drv_is_regular_file(t_sig)) {
             match fs_read(world, t_sig) {
               Ok(t_sig_text) =>
-                if drv_absent_deps_ok(sig_parse_absent_deps(t_sig_text), fn(dp : String) {
-                  drv_topo_stub_text_ex(world, nodes, topo.order, closure, stub_paths, None, dp)
-                }) {
-                  t_hit = true
+                match drv_check_tests_marker_parse(t_key0, t_sig_text) {
+                  Some(t_body) =>
+                    if drv_absent_deps_ok(sig_parse_absent_deps(t_body), fn(dp : String) {
+                      drv_topo_stub_text_ex(world, nodes, topo.order, closure, stub_paths, None, dp)
+                    }) {
+                      t_hit = true
+                    }
+                  None => ()
                 }
               Err(_) => ()
             }
           }
           if t_hit {
-            drv_cas_pin_add(pin, t_key)
+            drv_cas_pin_add(pin, t_key0)
             if trace_cas {
-              io_eprintln(world, "[cas-check] tests pkg=" + node.declared_name + " HIT key=" + drv_prefix16(t_key))
+              io_eprintln(world, "[cas-check] tests pkg=" + node.declared_name + " HIT key=" + drv_prefix16(t_key0))
             }
           } else {
             if trace_cas {
-              io_eprintln(world, "[cas-check] tests pkg=" + node.declared_name + " MISS key=" + drv_prefix16(t_key))
+              io_eprintln(world, "[cas-check] tests pkg=" + node.declared_name + " MISS key=" + drv_prefix16(t_key0))
             }
             let t_trans = drv_trans_with_closure(trans_dep_topo, k, closure)
-            let c_env = fn() { drv_embed_env_node(world, node) }
             let t_imports = drv_ensure_ws_imports(world, nodes, topo.order, t_trans, stub_paths, loaded_imported, k)
-            let (cr_a, _) = drv_tc(world, Some(c_env), None, fn() {
+            let (cr_a, t_res) = drv_tc(world, Some(c_env), Some(t_pre), fn() {
               check_source_files_with_imports_mapped(
                 node.name,
                 all_paths,
@@ -4683,15 +4743,29 @@ fn drv_ws_diagnostics_cached_ex(
               drv_push_diags(pkg_diags[k], cr_a.diagnostics)
               let _ = drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true)
               pkg_has_err[k] = true
-            } else if !drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true) && cr_a.tc.embed_reqs.length() == 0 {
-              // (Test files with compile-time builtin requests are checked
-              // every time: their files are read again, never remembered.)
-              let marker = "check-tests\n" + sig_absent_lines(cr_a.tc)
-              let (ok_sig, _) = drv_publish_sig_stub(world, t_key, t_key, false, t_sig, marker, "", None)
-              if ok_sig {
-                drv_cas_pin_add(pin, t_key)
-                new_keys.push(t_key)
-                new_sizes.push(marker.length().to_int64())
+            } else {
+              let t_unsafe_warnings = drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true)
+              match drv_embed_compile(world, cache_dir, t_k0, t_key0, t_res, pin=Some(pin)) {
+                Err(e) => {
+                  drv_push_diags(pkg_diags[k], drv_stub_err_diags(node.name, e))
+                  pkg_has_err[k] = true
+                }
+                Ok((ek, res)) => {
+                  if res.diags.length() > 0 {
+                    drv_push_diags(pkg_diags[k], res.diags)
+                    pkg_has_err[k] = true
+                  } else if !t_unsafe_warnings && pin.lock_handle >= 0L {
+                    let t_key = ek
+                    let t_sig = cache_dir + "/sig/" + t_key + ".pionsig"
+                    let marker = drv_check_tests_marker_text(t_key, sig_absent_lines(cr_a.tc))
+                    let (ok_sig, _) = drv_publish_sig_stub(world, t_k0, t_key, cr_a.tc.embed_reqs.length() > 0, t_sig, marker, "", None)
+                    if ok_sig {
+                      drv_cas_pin_add(pin, t_key)
+                      new_keys.push(t_key)
+                      new_sizes.push(marker.length().to_int64())
+                    }
+                  }
+                }
               }
             }
           }
