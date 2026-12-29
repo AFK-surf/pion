@@ -56,6 +56,47 @@ static int dial_win_connect_once(SOCKET s, const struct sockaddr *addr, int len)
     return rc;
 }
 
+/* SIO_TCP_INITIAL_RTO and its parameters (mstcpip.h), spelled out because
+ * headers hide them behind NTDDI_VERSION or lack them. */
+#define DIAL_SIO_TCP_INITIAL_RTO 0x98000011ul /* _WSAIOW(IOC_VENDOR, 17) */
+#define DIAL_NO_SYN_RETRANSMISSIONS ((UCHAR)-2)
+typedef struct {
+    USHORT rtt; /* 0: the system's own */
+    UCHAR max_syn_retransmissions;
+} DialInitialRto;
+
+/* Windows answers a refused connect by sending the SYN again and reports the
+ * refusal only after about 2 s. Nothing gets lost on the way to a loopback
+ * address, so the first answer is the answer there: no retransmission, and a
+ * port where nobody listens is refused at once, as on POSIX (libuv does the
+ * same). "None" is a value that Windows knows from 10 1709 (build 16299) on;
+ * an older one would take it for 254 retransmissions, so its version is asked
+ * first. Where the option cannot be set, the connect goes on without it. */
+static void dial_win_ask_loopback_once(SOCKET s, const DialTarget *t) {
+    if (t->family == AF_INET && t->addr_len >= (int)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)t->addr;
+        if ((ntohl(a->sin_addr.s_addr) >> 24) != 127) return;
+    } else if (t->family == AF_INET6 && t->addr_len >= (int)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)t->addr;
+        if (!IN6_IS_ADDR_LOOPBACK(&a->sin6_addr)) return;
+    } else {
+        return;
+    }
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC proc = ntdll ? GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+    if (!proc) return;
+    LONG(WINAPI *get)(OSVERSIONINFOW *) = (LONG(WINAPI *)(OSVERSIONINFOW *))(void (*)(void))proc;
+    OSVERSIONINFOW v;
+    memset(&v, 0, sizeof(v));
+    v.dwOSVersionInfoSize = sizeof(v);
+    if (get(&v) != 0 || v.dwMajorVersion < 10 || (v.dwMajorVersion == 10 && v.dwBuildNumber < 16299)) return;
+    DialInitialRto p;
+    memset(&p, 0, sizeof(p));
+    p.max_syn_retransmissions = DIAL_NO_SYN_RETRANSMISSIONS;
+    DWORD got = 0;
+    (void)WSAIoctl(s, DIAL_SIO_TCP_INITIAL_RTO, &p, (DWORD)sizeof(p), NULL, 0, &got, NULL, NULL);
+}
+
 /* 1 connected at once, 0 in progress, -1 failed (`*err`). When `from_connect`
  * is non-NULL, `*from_connect` is set to 1 iff `*err` came from connect(). */
 static int dial_win_start_attempt(const DialTarget *t, SOCKET *out, DWORD *err, int *from_connect) {
@@ -92,6 +133,7 @@ static int dial_win_start_attempt(const DialTarget *t, SOCKET *out, DWORD *err, 
         DIAL_WIN_CLOSE_SOCK(s);
         return -1;
     }
+    dial_win_ask_loopback_once(s, t);
     int hook_err = 0;
     (void)hook_err;
     if (DIAL_WIN_HOOK_CONNECT_ATTEMPT(&hook_err)) {
