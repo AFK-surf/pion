@@ -1139,6 +1139,129 @@ PYEOF
   echo "(22) uncached binaries (unprovable LIBRARY_PATH / search_paths / test c_sources / --no-run): testmeta + object HIT, relinked fresh; static-archive LIBRARY_PATH: testbin MISS then HIT -> OK"
 fi
 
+# (23) `pionc test --no-run` reuses `drv_bin_cache_eligible` (same gate as `pionc test` / `pionc build`):
+#   - safe `libs = ["m"]` (and macOS `frameworks = ["Foundation"]`) and validated static `objects`:
+#     MISS then HIT (0 relinks) both without `-o` and with `-o`; mutating `.a` invalidates (MISS);
+#   - unsafe external inputs (`search_paths`, invalid `lib`, invalid `framework`, `-F` / `-Wl,-rpath`):
+#     fail-closed BYPASS with exact `reason=<r>`;
+#   - `out_inputs_incomplete` overwrite guard on `--no-run -o <existing|input>` remains intact.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  NR="$TMP_DIR/nr_bin_cache"
+  mkdir -p "$NR/cas" "$NR/m_pkg/src" "$NR/obj_pkg/src" "$NR/sp_pkg/src" "$NR/sp_pkg/extlib" "$NR/badlib_pkg/src" "$NR/badflag_pkg/src"
+  nr_mk_ar() { # <out_a> <val>
+    printf '#include <stdint.h>\nint64_t nr23_val(void) { return %s; }\n' "$2" > "$NR/nr23.c"
+    ${CC:-cc} -c -o "$NR/nr23.o" "$NR/nr23.c"
+    rm -f "$1"
+    ar rcs "$1" "$NR/nr23.o"
+  }
+  nr_bin_of() {
+    python3 -S -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] and len(d["binaries"]) == 1, d; print(d["binaries"][0]["binary"])' "$1"
+  }
+  printf '[package]\nname = "nr_m"\nversion = "0.1.0"\n\n[link]\nlibs = ["m"]\n' > "$NR/m_pkg/pion.toml"
+  printf 'pub fn v() -> Int64 { 1L }\n' > "$NR/m_pkg/src/lib.pion"
+  printf 'test "ok" { debug_assert(v() == 1L, "ok") }\n' > "$NR/m_pkg/src/m_test.pion"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/m_pkg" > "$NR/m1.json" 2> "$NR/m1.trace" || fail "(23) m1: $(cat "$NR/m1.trace")"
+  grep -q '^\[cas\] test=nr_m MISS bin=' "$NR/m1.trace" || fail "(23) m1 expected MISS: $(cat "$NR/m1.trace")"
+  "$(nr_bin_of "$NR/m1.json")" 0 || fail "(23) m1 bin"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/m_pkg" > "$NR/m2.json" 2> "$NR/m2.trace" || fail "(23) m2: $(cat "$NR/m2.trace")"
+  grep -q '^\[cas\] test=nr_m HIT bin=' "$NR/m2.trace" && grep -q '^\[test\] bins built=0 ' "$NR/m2.trace" || fail "(23) m2 expected HIT bins built=0: $(cat "$NR/m2.trace")"
+  "$(nr_bin_of "$NR/m2.json")" 0 || fail "(23) m2 bin"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json -o "$NR/m_out" "$NR/m_pkg" > "$NR/m3.json" 2> "$NR/m3.trace" || fail "(23) m3: $(cat "$NR/m3.trace")"
+  grep -q '^\[cas\] test=nr_m HIT bin=' "$NR/m3.trace" && grep -q '^\[test\] bins built=0 ' "$NR/m3.trace" || fail "(23) m3 expected HIT bins built=0: $(cat "$NR/m3.trace")"
+  "$NR/m_out" 0 || fail "(23) m3 bin"
+  # Overwrite guards remain intact for packages with `libs = ["m"]`.
+  cp "$NR/m_pkg/src/lib.pion" "$NR/m_lib.orig"
+  if PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json -o "$NR/m_pkg/src/lib.pion" "$NR/m_pkg" > "$NR/m_in.err" 2>&1; then
+    fail "(23) --no-run -o unexpectedly overwrote input src/lib.pion"
+  fi
+  cmp -s "$NR/m_lib.orig" "$NR/m_pkg/src/lib.pion" || fail "(23) input src/lib.pion modified"
+  printf 'keep-me\n' > "$NR/m_existing"
+  if PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json -o "$NR/m_existing" "$NR/m_pkg" > "$NR/m_ex.err" 2>&1; then
+    fail "(23) --no-run -o unexpectedly overwrote existing file with libs=['m']"
+  fi
+  [ "$(cat "$NR/m_existing")" = "keep-me" ] || fail "(23) existing file modified"
+
+  # Safe static archive `objects`: MISS -> HIT (with and without -o), mutate .a -> MISS & new output.
+  printf '[package]\nname = "nr_obj"\nversion = "0.1.0"\n\n[link]\nobjects = ["libnr23.a"]\n' > "$NR/obj_pkg/pion.toml"
+  printf 'extern "C" fn nr23_val() -> Int64\npub fn v() -> Int64 { unsafe { nr23_val() } }\n' > "$NR/obj_pkg/src/lib.pion"
+  printf 'test "seven" { debug_assert(v() == 7L, "seven") }\n' > "$NR/obj_pkg/src/o_test.pion"
+  nr_mk_ar "$NR/obj_pkg/libnr23.a" 7
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/obj_pkg" > "$NR/o1.json" 2> "$NR/o1.trace" || fail "(23) o1: $(cat "$NR/o1.trace")"
+  grep -q '^\[cas\] test=nr_obj MISS bin=' "$NR/o1.trace" || fail "(23) o1 expected MISS: $(cat "$NR/o1.trace")"
+  "$(nr_bin_of "$NR/o1.json")" 0 || fail "(23) o1 bin"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/obj_pkg" > "$NR/o2.json" 2> "$NR/o2.trace" || fail "(23) o2: $(cat "$NR/o2.trace")"
+  grep -q '^\[cas\] test=nr_obj HIT bin=' "$NR/o2.trace" && grep -q '^\[test\] bins built=0 ' "$NR/o2.trace" || fail "(23) o2 expected HIT: $(cat "$NR/o2.trace")"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json -o "$NR/o_out1" "$NR/obj_pkg" > "$NR/o3.json" 2> "$NR/o3.trace" || fail "(23) o3: $(cat "$NR/o3.trace")"
+  grep -q '^\[cas\] test=nr_obj HIT bin=' "$NR/o3.trace" && grep -q '^\[test\] bins built=0 ' "$NR/o3.trace" || fail "(23) o3 expected HIT: $(cat "$NR/o3.trace")"
+  "$NR/o_out1" 0 || fail "(23) o3 bin"
+  nr_mk_ar "$NR/obj_pkg/libnr23.a" 8
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json -o "$NR/o_out2" "$NR/obj_pkg" > "$NR/o4.json" 2> "$NR/o4.trace" || fail "(23) o4: $(cat "$NR/o4.trace")"
+  grep -q '^\[cas\] test=nr_obj MISS bin=.* obj=HIT$' "$NR/o4.trace" || fail "(23) o4 expected MISS obj=HIT after .a change: $(cat "$NR/o4.trace")"
+  if "$NR/o_out2" 0 > /dev/null 2>&1; then fail "(23) o4 served stale binary after libnr23.a changed 7 -> 8"; fi
+
+  # Unsafe `search_paths`, invalid `lib`, and unsafe `flags` MUST fail-closed BYPASS with exact reason.
+  printf '[package]\nname = "nr_sp"\nversion = "0.1.0"\n\n[link]\nsearch_paths = ["extlib"]\n' > "$NR/sp_pkg/pion.toml"
+  printf 'test "ok" { debug_assert(true, "ok") }\n' > "$NR/sp_pkg/src/t_test.pion"
+  PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/sp_pkg" > /dev/null 2>&1 || fail "(23) sp1"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/sp_pkg" > /dev/null 2> "$NR/sp2.trace" || fail "(23) sp2"
+  grep -q '^\[cas\] test=nr_sp BYPASS bin=.* obj=HIT reason=search_paths$' "$NR/sp2.trace" || fail "(23) sp2 expected reason=search_paths: $(cat "$NR/sp2.trace")"
+
+  REAL_CC_NR="$(command -v "${CC:-cc}")"
+  NR_STRIP_CC="$NR/strip_cc.sh"
+  wf > "$NR_STRIP_CC" <<EOF
+#!/bin/sh
+_skip=0
+for _a do
+  shift
+  if [ "\$_skip" = 1 ]; then _skip=0; continue; fi
+  case "\$_a" in
+    '-lfoo.a') continue ;;
+    '-framework') _skip=1; continue ;;
+  esac
+  set -- "\$@" "\$_a"
+done
+exec "$REAL_CC_NR" "\$@"
+EOF
+  chmod +x "$NR_STRIP_CC"
+  printf '[package]\nname = "nr_badlib"\nversion = "0.1.0"\n\n[link]\nlibs = ["foo.a"]\n' > "$NR/badlib_pkg/pion.toml"
+  printf 'test "ok" { debug_assert(true, "ok") }\n' > "$NR/badlib_pkg/src/t_test.pion"
+  CC="$NR_STRIP_CC" PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/badlib_pkg" > /dev/null 2>&1 || fail "(23) badlib1"
+  CC="$NR_STRIP_CC" PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/badlib_pkg" > /dev/null 2> "$NR/badlib2.trace" || fail "(23) badlib2"
+  grep -q '^\[cas\] test=nr_badlib BYPASS bin=.* obj=HIT reason=lib$' "$NR/badlib2.trace" || fail "(23) badlib2 expected reason=lib: $(cat "$NR/badlib2.trace")"
+
+  if [ "$(uname -s)" = "Darwin" ]; then
+    mkdir -p "$NR/fw_pkg/src" "$NR/badfw_pkg/src" "$NR/badfw_comma_pkg/src"
+    printf '[package]\nname = "nr_fw"\nversion = "0.1.0"\n\n[link.macos]\nframeworks = ["Foundation"]\n' > "$NR/fw_pkg/pion.toml"
+    printf 'test "ok" { debug_assert(true, "ok") }\n' > "$NR/fw_pkg/src/t_test.pion"
+    PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/fw_pkg" > "$NR/fw1.json" 2> "$NR/fw1.trace" || fail "(23) fw1: $(cat "$NR/fw1.trace")"
+    grep -q '^\[cas\] test=nr_fw MISS bin=' "$NR/fw1.trace" || fail "(23) fw1 expected MISS: $(cat "$NR/fw1.trace")"
+    PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/fw_pkg" > "$NR/fw2.json" 2> "$NR/fw2.trace" || fail "(23) fw2: $(cat "$NR/fw2.trace")"
+    grep -q '^\[cas\] test=nr_fw HIT bin=' "$NR/fw2.trace" && grep -q '^\[test\] bins built=0 ' "$NR/fw2.trace" || fail "(23) fw2 expected HIT: $(cat "$NR/fw2.trace")"
+    PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json -o "$NR/fw_out" "$NR/fw_pkg" > "$NR/fw3.json" 2> "$NR/fw3.trace" || fail "(23) fw3: $(cat "$NR/fw3.trace")"
+    grep -q '^\[cas\] test=nr_fw HIT bin=' "$NR/fw3.trace" && grep -q '^\[test\] bins built=0 ' "$NR/fw3.trace" || fail "(23) fw3 expected HIT: $(cat "$NR/fw3.trace")"
+    "$NR/fw_out" 0 || fail "(23) fw3 bin"
+
+    for bf_pair in "badfw_pkg:../Evil" "badfw_comma_pkg:Foundation,suffix"; do
+      bf_dir="${bf_pair%%:*}"
+      bf_name="${bf_pair#*:}"
+      printf '[package]\nname = "nr_%s"\nversion = "0.1.0"\n\n[link.macos]\nframeworks = ["%s"]\n' "$bf_dir" "$bf_name" > "$NR/$bf_dir/pion.toml"
+      printf 'test "ok" { debug_assert(true, "ok") }\n' > "$NR/$bf_dir/src/t_test.pion"
+      CC="$NR_STRIP_CC" PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/$bf_dir" > /dev/null 2>&1 || fail "(23) $bf_dir 1"
+      CC="$NR_STRIP_CC" PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/$bf_dir" > /dev/null 2> "$NR/${bf_dir}.trace" || fail "(23) $bf_dir 2"
+      grep -q "^\[cas\] test=nr_${bf_dir} BYPASS bin=.* obj=HIT reason=framework$" "$NR/${bf_dir}.trace" || fail "(23) $bf_dir expected reason=framework: $(cat "$NR/${bf_dir}.trace")"
+    done
+
+    printf '[package]\nname = "nr_badflag"\nversion = "0.1.0"\n\n[link.macos]\nflags = ["-F/nonexistent_pion_fw_dir"]\n' > "$NR/badflag_pkg/pion.toml"
+  else
+    printf '[package]\nname = "nr_badflag"\nversion = "0.1.0"\n\n[link]\nflags = ["-Wl,-rpath,/nonexistent_pion_dir"]\n' > "$NR/badflag_pkg/pion.toml"
+  fi
+  printf 'test "ok" { debug_assert(true, "ok") }\n' > "$NR/badflag_pkg/src/t_test.pion"
+  PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/badflag_pkg" > /dev/null 2>&1 || fail "(23) badflag1"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$NR/cas" "$PIONC" test --no-run --json "$NR/badflag_pkg" > /dev/null 2> "$NR/badflag2.trace" || fail "(23) badflag2"
+  grep -q '^\[cas\] test=nr_badflag BYPASS bin=.* obj=HIT reason=flag$' "$NR/badflag2.trace" || fail "(23) badflag2 expected reason=flag: $(cat "$NR/badflag2.trace")"
+  echo "(23) --no-run bin cache reuse (libs=['m'], macOS frameworks=['Foundation'], static objects MISS->HIT->MISS) + fail-closed BYPASS (search_paths/lib/framework/flag) + overwrite guard -> OK"
+fi
+
 }
 
 # Section 21 (one large package, the longest section) runs after sections
