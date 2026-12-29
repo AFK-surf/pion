@@ -44,11 +44,16 @@ WIN_PREFIXES = (
     "benchmarks/example-size.tsv",
 )
 WIN_TOKEN_RE = re.compile(r"(?:^|[^a-z])(?:win(?:32|64|dows)?|coff|msvc|mingw)(?:[^a-z]|$)")
-# Shared csrc/*.h headers (including std/ioerr/csrc/pion_ioerr.h, whose dir has
-# no *_win.c) are included by *_win.c across packages; keep pure path matching
+# Shared csrc/*.[ch] files (including std/ioerr/csrc/pion_ioerr.h, whose dir has
+# no *_win.c, and cross-platform .c files such as std/fetch/csrc/sysproxy.c and
+# std/fs/csrc/fs_test_barrier.c) and std/*/e2e/*.[ch] files (such as
+# std/fs/e2e/map_peer.c and std/thread/e2e/host.c) are compiled or included on
+# Windows without necessarily carrying a `win` token; keep pure path matching
 # so sparse checkouts and `git show <base>:...` give deterministic results.
-CSRC_HEADER_RE = re.compile(r"(?:^|/)csrc/(.*\.h)\Z")
-NON_WIN_HEADER_RE = re.compile(r"(?:^|[^a-z])(?:linux|posix|darwin|macos|android|ios)(?:[^a-z]|$)")
+SHARED_WIN_C_RE = re.compile(r"(?:(?:^|/)csrc/|^std/[^/]+/e2e/)(.*\.[ch])\Z")
+NON_WIN_C_RE = re.compile(
+    r"(?:^|[^a-z])(?:linux|posix|unix|darwin|macos|android|ios|bsd|kqueue|epoll)(?:[^a-z]|$)"
+)
 ARM64_PREFIXES = (
     "runtime/",
     "vendor/qbe/",
@@ -116,8 +121,8 @@ def win_sensitive(paths):
         low = p.lower()
         if WIN_TOKEN_RE.search(low):
             return True
-        m = CSRC_HEADER_RE.search(low)
-        if m and not NON_WIN_HEADER_RE.search(m.group(1)):
+        m = SHARED_WIN_C_RE.search(low)
+        if m and not NON_WIN_C_RE.search(m.group(1)):
             return True
     return False
 
@@ -494,16 +499,45 @@ def self_test():
         (["std/dial/csrc/dial_internal.h"], True),
         (["std/tls/csrc/tls_abi.h"], True),
         (["std/os/e2e/app/csrc/group_common.h"], True),
+        (["std/fetch/csrc/sysproxy.c"], True),
+        (["std/fs/csrc/fs_test_barrier.c"], True),
+        (["std/fs/e2e/map_peer.c"], True),
+        (["std/thread/e2e/host.c"], True),
+        (["std/ioerr/csrc/ioerr_test_entries.c"], True),
+        (["std/fs/csrc/fs_path_ns_test.c"], True),
+        (["std/tls/e2e/csrc/fd_flags.c"], True),
+        (["std/thread/e2e/pool_host.c"], True),
+        (["std/thread/e2e/prof/csrc/early.c"], True),
+        (["std/tls/csrc/tls_wake_reg.h"], True),
         (["std/foo/csrc/foo_win_linux.h"], True),
         (["std/foo/csrc/foo_common.H"], True),
+        (["std/foo/csrc/foo_shared.C"], True),
+        (["std/foo/e2e/foo_shared.C"], True),
         (["std/foo/csrc/foo_linux.c"], False),
         (["std/foo/csrc/foo_linux.h"], False),
         (["std/foo/csrc/foo_posix.h"], False),
+        (["std/foo/csrc/foo_unix.c"], False),
+        (["std/foo/csrc/foo_ios.h"], False),
+        (["std/foo/csrc/foo_bsd.c"], False),
+        (["std/foo/csrc/foo_kqueue.c"], False),
+        (["std/foo/csrc/foo_epoll.c"], False),
         (["std/foo/csrc/sub/linux/common.h"], False),
         (["std/os/csrc/os_darwin.h"], False),
+        (["std/fs/csrc/fs_posix.c"], False),
+        (["std/os/e2e/app/csrc/group_posix.c"], False),
+        (["std/tls/csrc/tls_macos.c"], False),
+        (["std/tls/csrc/tls_android.c"], False),
+        (["std/foo/e2e/foo_linux.c"], False),
+        (["std/foo/e2e/foo_posix.c"], False),
+        (["std/foo/e2e/foo_darwin.c"], False),
+        (["std/foo/e2e/foo_macos.c"], False),
+        (["std/foo/e2e/foo_unix.c"], False),
         (["examples/common.h"], False),
+        (["examples/common.c"], False),
         (["std/foo/my_csrc/common.h"], False),
+        (["std/foo/my_e2e/common.c"], False),
         (["std/foo/csrc/common.h\nbar"], False),
+        (["std/foo/e2e/common.c\nbar"], False),
         (["tests/e2e/p120_win64_xmm_callee_saved/driver.c"], True),
         (["tests/e2e/p124_arm64_win/driver.c"], True),
         (["compiler/src/core/COFF_emit.pion"], True),
@@ -520,6 +554,25 @@ def self_test():
         if win_sensitive(paths) != want:
             bad += 1
             print("FAIL: ci-changes self-test: win_sensitive(%r) = %s, want %s" % (paths, not want, want))
+    # When the full source tree is present (skipped in sparse checkouts), every
+    # std/ C/H file that includes <windows.h> must classify as win_sensitive.
+    std_dir = os.path.join(ROOT, "std")
+    win_h_checked = 0
+    if os.path.isdir(std_dir):
+        win_inc_re = re.compile(r'^\s*#\s*include\s*[<"]windows\.h[>"]', re.M | re.I)
+        for dirpath, _dirnames, filenames in os.walk(std_dir):
+            for fn in sorted(filenames):
+                if not fn.lower().endswith((".c", ".h")):
+                    continue
+                full = os.path.join(dirpath, fn)
+                text = open(full, encoding="utf-8", errors="replace").read()
+                if not win_inc_re.search(text):
+                    continue
+                win_h_checked += 1
+                rel = os.path.relpath(full, ROOT).replace(os.sep, "/")
+                if not win_sensitive([rel]):
+                    bad += 1
+                    print("FAIL: ci-changes self-test: std file including <windows.h> missed: %r" % (rel,))
     arm64_cases = (
         ([], True),
         (["runtime/pion_rt.c"], True),
@@ -727,7 +780,7 @@ def self_test():
         print("FAIL: ci-changes self-test: pull_request path filter not detected")
     if bad:
         sys.exit(1)
-    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + len(win_cases) + len(arm64_cases) + 3 + 11 + 3 + 2 + len(win_key_cases) + len(shell_cases)))
+    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + len(win_cases) + win_h_checked + len(arm64_cases) + 3 + 11 + 3 + 2 + len(win_key_cases) + len(shell_cases)))
 
 
 def main(argv):
