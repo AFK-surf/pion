@@ -1320,7 +1320,7 @@ fn wasm_emit_cascade_huge_tail(
 /// single shared cascade-shrink + Frontier re-merge (including adjacent huge-hole coalesce at `bp`),
 /// sub-arena LIFO shrink, <=512B shared slab classes, and 528B..196,624B O(1) buckets. Zero JS fallback.
 fn wasm_build_raw_free_body() -> Array[Int] {
-  // 16 i32 locals: 1=base, 2=ctl, 3=alloc_sz, 4=cls (-1 if large), 5=eff_top, 6=slot/hb, 7=rem,
+  // 16 i32 locals: 1=base, 2=ctl, 3=alloc_sz, 4=unused, 5=eff_top, 6=slot/hb, 7=rem/msb,
   // 8=pprev, 9=prev, 10=cur, 11=merged_prev, 12=tmp_sz/mem_end, 13=bp, 14=ht, 15=be, 16=pages
   let body : Array[Int] = [0x01, 0x10, 0x7F]
 
@@ -1343,12 +1343,10 @@ fn wasm_build_raw_free_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 2)
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 280)
   body.push(0x22); wasm_push_u32(body, 14) // ht
+  body.push(0x20); wasm_push_u32(body, 13) // bp
+  body.push(0x20); wasm_push_u32(body, 14) // ht
   body.push(0x20); wasm_push_u32(body, 13); body.push(0x4B) // ht >u bp
-  body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 14); body.push(0x21); wasm_push_u32(body, 5)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 13); body.push(0x21); wasm_push_u32(body, 5)
-  body.push(0x0B)
+  body.push(0x1B); body.push(0x21); wasm_push_u32(body, 5) // select(ht, bp, ht >u bp)
   body.push(0x20); wasm_push_u32(body, 2)
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 44)
   body.push(0x21); wasm_push_u32(body, 6)
@@ -1451,12 +1449,11 @@ fn wasm_build_raw_free_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 1); body.push(0x20); wasm_push_u32(body, 3); body.push(0x6A)
   body.push(0x20); wasm_push_u32(body, 5); body.push(0x46)
   body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 11)
-  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 8)
+  body.push(0x20); wasm_push_u32(body, 9)
+  body.push(0x20); wasm_push_u32(body, 11); body.push(0x1B) // merged_prev ? pprev : prev
+  body.push(0x21); wasm_push_u32(body, 8)
   wasm_emit_huge_relink(body, 2, 8, 10)
-  body.push(0x05)
-  wasm_emit_huge_relink(body, 2, 9, 10)
-  body.push(0x0B)
   body.push(0x0C); wasm_push_u32(body, 2) // br $do_shrink (depth: if_top=0, if_huge=1, $do_shrink=2)
   body.push(0x0B)
   // Link coalesced block into sorted huge list (leave already-mapped Frontier tail intact!)
@@ -1489,100 +1486,45 @@ fn wasm_build_raw_free_body() -> Array[Int] {
   body.push(0x0B)
   body.push(0x0B)
 
-  // Match alloc_sz -> cls in [0..8] ([32..512]), or cls = -1 for large/non-slab blocks
-  body.push(0x41); wasm_push_s32(body, -1); body.push(0x21); wasm_push_u32(body, 4)
+  // Map exact slab classes [32..512] and O(1) medium buckets (>=528) via unified i32.clz formula.
+  // Slab:   off = -40, x = alloc_sz (valid iff (x << (33 - msb)) == 0).
+  // Medium: off = +24, x = alloc_sz - 16.
+  // Both:   slot = ctl + off + ((((msb << 1) | ((x >> (msb - 1)) & 1)) << 2)).
+  body.push(0x20); wasm_push_u32(body, 2) // ctl
   body.push(0x20); wasm_push_u32(body, 3)
-  body.push(0x41); wasm_push_s32(body, 512)
-  body.push(0x4D) // alloc_sz <=u 512
-  body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 96); body.push(0x4D)
-  body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 48); body.push(0x4D)
-  body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 32); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); wasm_push_u32(body, 4)
+  body.push(0x41); wasm_push_s32(body, 512); body.push(0x4D) // alloc_sz <=u 512
+  body.push(0x04); body.push(0x7F) // if (result i32)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 32); body.push(0x49)
+  body.push(0x04); body.push(0x40); body.push(0x0F); body.push(0x0B)
+  body.push(0x41); wasm_push_s32(body, 31); body.push(0x20); wasm_push_u32(body, 3); body.push(0x67); body.push(0x6B)
+  body.push(0x21); wasm_push_u32(body, 7) // msb in [5, 9]
+  body.push(0x20); wasm_push_u32(body, 3)
+  body.push(0x41); wasm_push_s32(body, 33); body.push(0x20); wasm_push_u32(body, 7); body.push(0x6B)
+  body.push(0x74) // i32.shl: non-zero iff bits below (msb - 1) are set
+  body.push(0x04); body.push(0x40); body.push(0x0F); body.push(0x0B)
+  body.push(0x41); wasm_push_s32(body, -40)
   body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 48); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 1); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x0B); body.push(0x0B)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 64); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 2); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 96); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 3); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x0B); body.push(0x0B); body.push(0x0B)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 256); body.push(0x4D)
-  body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 128); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 4); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 192); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 5); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 256); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 6); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x0B); body.push(0x0B); body.push(0x0B)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 384); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 7); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 512); body.push(0x46)
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 8); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x0B); body.push(0x0B); body.push(0x0B); body.push(0x0B); body.push(0x0B)
-
-  // if (cls >= 0): push onto slab[cls], else if (alloc_sz >u 512) push onto O(1) medium bucket at __pion_slab_ctl+96..167
-  body.push(0x20); wasm_push_u32(body, 4)
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x4E) // cls >=s 0
-  body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 2)
-  body.push(0x20); wasm_push_u32(body, 4)
-  body.push(0x41); wasm_push_s32(body, 2); body.push(0x74); body.push(0x6A)
-  body.push(0x22); wasm_push_u32(body, 6) // slot
-  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
-  body.push(0x21); wasm_push_u32(body, 7) // old_head
-  body.push(0x20); wasm_push_u32(body, 1); body.push(0x20); wasm_push_u32(body, 7)
-  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
-  body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 528); body.push(0x4F) // alloc_sz >=u 528 (cls_pay >= 512)
-  body.push(0x04); body.push(0x40)
-  // cls_pay (3) = alloc_sz - 16; msb (7) = 31 - clz(cls_pay); bucket = ((msb - 9) << 1) | ((cls_pay >>> (msb - 1)) & 1)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 528); body.push(0x49)
+  body.push(0x04); body.push(0x40); body.push(0x0F); body.push(0x0B)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 16); body.push(0x6B)
-  body.push(0x21); wasm_push_u32(body, 3)
-  body.push(0x41); wasm_push_s32(body, 31)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x67) // i32.clz
-  body.push(0x6B)
-  body.push(0x22); wasm_push_u32(body, 7) // msb
-  body.push(0x41); wasm_push_s32(body, 9); body.push(0x6B)
-  body.push(0x41); wasm_push_s32(body, 1); body.push(0x74)
+  body.push(0x21); wasm_push_u32(body, 3) // x = alloc_sz - 16
+  body.push(0x41); wasm_push_s32(body, 31); body.push(0x20); wasm_push_u32(body, 3); body.push(0x67); body.push(0x6B)
+  body.push(0x21); wasm_push_u32(body, 7) // msb >= 9
+  body.push(0x41); wasm_push_s32(body, 24)
+  body.push(0x0B)
+  body.push(0x6A) // ctl + off
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 1); body.push(0x74)
   body.push(0x20); wasm_push_u32(body, 3)
   body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6B)
-  body.push(0x76)
-  body.push(0x41); wasm_push_s32(body, 1); body.push(0x71)
-  body.push(0x72) // bucket
+  body.push(0x76); body.push(0x41); wasm_push_s32(body, 1); body.push(0x71)
+  body.push(0x72)
   body.push(0x41); wasm_push_s32(body, 2); body.push(0x74)
-  body.push(0x20); wasm_push_u32(body, 2); body.push(0x6A)
-  body.push(0x41); wasm_push_s32(body, 96); body.push(0x6A)
-  body.push(0x21); wasm_push_u32(body, 6) // slot
+  body.push(0x6A); body.push(0x21); wasm_push_u32(body, 6) // slot
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
-  body.push(0x0B)
-  body.push(0x0B)
   body.push(0x0F) // return after slab/medium push
   // === SINGLE SHARED $do_shrink EXIT (P1-1 loop re-cascade + single mem_end!) ===
   body.push(0x0B) // end block $do_shrink
