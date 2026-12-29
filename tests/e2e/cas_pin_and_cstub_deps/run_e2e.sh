@@ -1024,6 +1024,81 @@ grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/k3.trace" || fail "Scenario K3 exp
 [ "$("$TMP_DIR/k3_bin2")" = "202" ] || fail "Scenario K3 expected 202 after symlink-dir + .. retarget"
 echo "(K) transitive parent shadowing + truncated v3 .deps + symlink-dir/.. retarget -> OK"
 
+# M4 (macOS $TMPDIR parallel mktemp regression): mutating $TMPDIR with sibling
+# temp dirs during compile must NOT trigger false-positive racy-skip of .deps!
+CUSTOM_TMP="$TMP_DIR/custom_tmpdir"
+WS_M4="$CUSTOM_TMP/ws_m4"
+mkdir -p "$WS_M4/pkg/src"
+wf > "$WS_M4/pkg/stub.c" <<'EOF'
+#include <stdint.h>
+int64_t m4_val(void) { return 88; }
+EOF
+wf > "$WS_M4/pkg/pion.toml" <<'EOF'
+[package]
+name = "m4_pkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["stub.c"]
+EOF
+wf > "$WS_M4/pkg/src/main.pion" <<'EOF'
+extern "C" fn m4_val() -> Int64
+fn main(world : World) -> Unit { io_println(world, unsafe { m4_val() }.to_string()) }
+EOF
+SIBLING_TMP_CC="$TMP_DIR/sibling_tmp_cc.sh"
+wf > "$SIBLING_TMP_CC" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  exec "${REAL_CC_BIN}" --version
+fi
+if [ "${TOUCH_TMPDIR:-0}" = "1" ]; then
+  mkdir -p "${TMPDIR}/unrelated_peer_tmp_$$"
+fi
+exec "${REAL_CC_BIN}" "$@"
+EOF
+chmod +x "$SIBLING_TMP_CC"
+CAS_M4="$TMP_DIR/cas_m4"
+mkdir -p "$CAS_M4"
+TMPDIR="$CUSTOM_TMP" REAL_CC_BIN="$REAL_CC_ABS" TOUCH_TMPDIR=1 CC="$SIBLING_TMP_CC" \
+  PION_CACHE_DIR="$CAS_M4" "$PIONC" build -o "$TMP_DIR/m4_bin1" "$WS_M4/pkg"
+[ "$("$TMP_DIR/m4_bin1")" = "88" ] || fail "Scenario M4 cold expected 88"
+TMPDIR="$CUSTOM_TMP" REAL_CC_BIN="$REAL_CC_ABS" TOUCH_TMPDIR=0 CC="$SIBLING_TMP_CC" \
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M4" "$PIONC" build -o "$TMP_DIR/m4_bin2" "$WS_M4/pkg" 2>"$TMP_DIR/m4_hot.trace"
+grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/m4_hot.trace" || fail "Scenario M4 expected warm HIT despite sibling creation in TMPDIR"
+echo "(M4) active sibling creation in \$TMPDIR does not trigger false racy-skip -> OK"
+
+# M5 (Windows MSVC / cross-compile rt_lib inside $PION_CACHE_DIR/obj/ regression):
+# When PION_RT_LIB resides in $PION_CACHE_DIR/obj/, drv_cstub_rt_inc_dirs MUST NOT
+# add $PION_CACHE_DIR/obj as an -I search_dir (otherwise creating cstub_stage_* inside
+# $PION_CACHE_DIR/obj makes it racy, causing 100% warm MISS and obj/ bloat).
+CAS_M5="$TMP_DIR/cas_m5"
+mkdir -p "$CAS_M5/obj"
+cp "$RT_LIB_SRC" "$CAS_M5/obj/libpionrt_sim.a"
+
+PION_RT_LIB="$CAS_M5/obj/libpionrt_sim.a" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M5" \
+  "$PIONC" build -o "$TMP_DIR/m5_bin1" "$WS_M4/pkg" 2>"$TMP_DIR/m5_cold.trace"
+[ "$("$TMP_DIR/m5_bin1")" = "88" ] || fail "Scenario M5 cold expected 88"
+if grep -q "(local:" "$TMP_DIR/m5_cold.trace"; then
+  fail "Scenario M5 cold unexpectedly fell back to local: $(cat "$TMP_DIR/m5_cold.trace")"
+fi
+M5_DEPS_COUNT="$(find "$CAS_M5/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | wc -l | tr -d ' ')"
+M5_OBJS_COLD="$(find "$CAS_M5/obj" -maxdepth 1 -name 'cstub_*.o' | wc -l | tr -d ' ')"
+[ "$M5_DEPS_COUNT" = "1" ] && [ "$M5_OBJS_COLD" = "1" ] || \
+  fail "Scenario M5 expected 1 .deps and 1 cstub_*.o after cold build (got deps=$M5_DEPS_COUNT objs=$M5_OBJS_COLD)"
+
+PION_RT_LIB="$CAS_M5/obj/libpionrt_sim.a" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M5" \
+  "$PIONC" build -o "$TMP_DIR/m5_bin2" "$WS_M4/pkg" 2>"$TMP_DIR/m5_hot.trace"
+[ "$("$TMP_DIR/m5_bin2")" = "88" ] || fail "Scenario M5 warm expected 88"
+grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/m5_hot.trace" || \
+  fail "Scenario M5 expected 100% warm HIT when PION_RT_LIB is in CAS/obj: $(cat "$TMP_DIR/m5_hot.trace")"
+M5_OBJS_HOT="$(find "$CAS_M5/obj" -maxdepth 1 -name 'cstub_*.o' | wc -l | tr -d ' ')"
+[ "$M5_OBJS_HOT" = "$M5_OBJS_COLD" ] || \
+  fail "Scenario M5 warm build bloated CAS/obj cstub_*.o count ($M5_OBJS_COLD -> $M5_OBJS_HOT)"
+echo "(M5) PION_RT_LIB in \$CAS/obj -> cold publish + 100% warm HIT + 0 obj/ bloat -> OK"
+
+}
+
+native_cache() {
 # ============================================================================
 # Scenario L (Round 5): Pre-existing dual headers (#include_next) -> 100% HIT,
 #   quoted external/system header shadowed by new sibling -> MISS,
@@ -1258,81 +1333,6 @@ grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/m3_2.trace" || fail "Scenario M3 e
 
 echo "(M) single-file no-main .o + -isystem/-I order + 2-hop symlink swap -> OK"
 
-# M4 (macOS $TMPDIR parallel mktemp regression): mutating $TMPDIR with sibling
-# temp dirs during compile must NOT trigger false-positive racy-skip of .deps!
-CUSTOM_TMP="$TMP_DIR/custom_tmpdir"
-WS_M4="$CUSTOM_TMP/ws_m4"
-mkdir -p "$WS_M4/pkg/src"
-wf > "$WS_M4/pkg/stub.c" <<'EOF'
-#include <stdint.h>
-int64_t m4_val(void) { return 88; }
-EOF
-wf > "$WS_M4/pkg/pion.toml" <<'EOF'
-[package]
-name = "m4_pkg"
-version = "0.1.0"
-
-[link]
-c_sources = ["stub.c"]
-EOF
-wf > "$WS_M4/pkg/src/main.pion" <<'EOF'
-extern "C" fn m4_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, unsafe { m4_val() }.to_string()) }
-EOF
-SIBLING_TMP_CC="$TMP_DIR/sibling_tmp_cc.sh"
-wf > "$SIBLING_TMP_CC" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = "--version" ]; then
-  exec "${REAL_CC_BIN}" --version
-fi
-if [ "${TOUCH_TMPDIR:-0}" = "1" ]; then
-  mkdir -p "${TMPDIR}/unrelated_peer_tmp_$$"
-fi
-exec "${REAL_CC_BIN}" "$@"
-EOF
-chmod +x "$SIBLING_TMP_CC"
-CAS_M4="$TMP_DIR/cas_m4"
-mkdir -p "$CAS_M4"
-TMPDIR="$CUSTOM_TMP" REAL_CC_BIN="$REAL_CC_ABS" TOUCH_TMPDIR=1 CC="$SIBLING_TMP_CC" \
-  PION_CACHE_DIR="$CAS_M4" "$PIONC" build -o "$TMP_DIR/m4_bin1" "$WS_M4/pkg"
-[ "$("$TMP_DIR/m4_bin1")" = "88" ] || fail "Scenario M4 cold expected 88"
-TMPDIR="$CUSTOM_TMP" REAL_CC_BIN="$REAL_CC_ABS" TOUCH_TMPDIR=0 CC="$SIBLING_TMP_CC" \
-  PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M4" "$PIONC" build -o "$TMP_DIR/m4_bin2" "$WS_M4/pkg" 2>"$TMP_DIR/m4_hot.trace"
-grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/m4_hot.trace" || fail "Scenario M4 expected warm HIT despite sibling creation in TMPDIR"
-echo "(M4) active sibling creation in \$TMPDIR does not trigger false racy-skip -> OK"
-
-# M5 (Windows MSVC / cross-compile rt_lib inside $PION_CACHE_DIR/obj/ regression):
-# When PION_RT_LIB resides in $PION_CACHE_DIR/obj/, drv_cstub_rt_inc_dirs MUST NOT
-# add $PION_CACHE_DIR/obj as an -I search_dir (otherwise creating cstub_stage_* inside
-# $PION_CACHE_DIR/obj makes it racy, causing 100% warm MISS and obj/ bloat).
-CAS_M5="$TMP_DIR/cas_m5"
-mkdir -p "$CAS_M5/obj"
-cp "$RT_LIB_SRC" "$CAS_M5/obj/libpionrt_sim.a"
-
-PION_RT_LIB="$CAS_M5/obj/libpionrt_sim.a" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M5" \
-  "$PIONC" build -o "$TMP_DIR/m5_bin1" "$WS_M4/pkg" 2>"$TMP_DIR/m5_cold.trace"
-[ "$("$TMP_DIR/m5_bin1")" = "88" ] || fail "Scenario M5 cold expected 88"
-if grep -q "(local:" "$TMP_DIR/m5_cold.trace"; then
-  fail "Scenario M5 cold unexpectedly fell back to local: $(cat "$TMP_DIR/m5_cold.trace")"
-fi
-M5_DEPS_COUNT="$(find "$CAS_M5/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | wc -l | tr -d ' ')"
-M5_OBJS_COLD="$(find "$CAS_M5/obj" -maxdepth 1 -name 'cstub_*.o' | wc -l | tr -d ' ')"
-[ "$M5_DEPS_COUNT" = "1" ] && [ "$M5_OBJS_COLD" = "1" ] || \
-  fail "Scenario M5 expected 1 .deps and 1 cstub_*.o after cold build (got deps=$M5_DEPS_COUNT objs=$M5_OBJS_COLD)"
-
-PION_RT_LIB="$CAS_M5/obj/libpionrt_sim.a" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M5" \
-  "$PIONC" build -o "$TMP_DIR/m5_bin2" "$WS_M4/pkg" 2>"$TMP_DIR/m5_hot.trace"
-[ "$("$TMP_DIR/m5_bin2")" = "88" ] || fail "Scenario M5 warm expected 88"
-grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/m5_hot.trace" || \
-  fail "Scenario M5 expected 100% warm HIT when PION_RT_LIB is in CAS/obj: $(cat "$TMP_DIR/m5_hot.trace")"
-M5_OBJS_HOT="$(find "$CAS_M5/obj" -maxdepth 1 -name 'cstub_*.o' | wc -l | tr -d ' ')"
-[ "$M5_OBJS_HOT" = "$M5_OBJS_COLD" ] || \
-  fail "Scenario M5 warm build bloated CAS/obj cstub_*.o count ($M5_OBJS_COLD -> $M5_OBJS_HOT)"
-echo "(M5) PION_RT_LIB in \$CAS/obj -> cold publish + 100% warm HIT + 0 obj/ bloat -> OK"
-
-}
-
-native_cache() {
 # ============================================================================
 # Scenario N1: `pionc build -o <out>` warm `nativebin:` CAS HIT (0 link calls),
 #              exec mode 0755, invalidation (src/hdr/rt_lib/cc --version), and

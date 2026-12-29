@@ -327,6 +327,37 @@ chmod +x "$W/noxz/xz"
 
 out() { nocurl "$PIONC" build --no-provenance "$W/app" -o "$W/out/$1/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "build $1"; }; }
 
+FIX_DIR="$TMP_DIR"
+setup_half() {
+  if [ "$TMP_DIR" = "$FIX_DIR" ]; then
+    TMP_DIR="$FIX_DIR/half_$1"
+    mkdir -p "$TMP_DIR/cas"
+    export PION_CACHE_DIR="$TMP_DIR/cas"
+  fi
+  W="$TMP_DIR/w"
+  P="$W/pk"
+  S="$W/st/zv-1.2"
+  cp -R "$FIX_DIR/w" "$W"
+  cp "$FIX_DIR/full.txz" "$FIX_DIR/stat.tgz" "$FIX_DIR/flat.tgz" "$FIX_DIR/half.txz" "$FIX_DIR/sum.txz" "$FIX_DIR/x86.txz" "$TMP_DIR/"
+  if [ "$WIN" = 1 ]; then
+    URL="file:///$(cygpath -m "$TMP_DIR")"
+  else
+    URL="file://$TMP_DIR"
+  fi
+  printf '#!/bin/sh\necho called >> "%s/curl.log"\nexit 99\n' "$W" > "$W/fake/curl"
+  chmod +x "$W/fake/curl"
+  printf '#!/bin/sh\necho called >> "%s/xz.log"\nexit 99\n' "$W" > "$W/noxz/xz"
+  chmod +x "$W/noxz/xz"
+  LIBS='libs = ["zv"]'
+}
+bad() { # <what> <needle>...: the build fails and says so
+  _w=$1; shift
+  if err="$("$PIONC" build "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "$_w: built"; fi
+  has "$err" "$_w" "$@"
+}
+
+prebuilt_core_cases() (
+  setup_half core
 echo "[1/6] who takes effect"
 app_toml ""
 lib_toml ""
@@ -640,12 +671,117 @@ $_s_stat11"
 has "$(affected)" "only sha256 changed" '"passed":1'
 mv "$TMP_DIR/keep.tgz" "$TMP_DIR/stat.tgz"
 
+echo "[5/6] shared cache"
+section_into _s_full full "$HOST" full.txz "$FULL"
+lib_toml "$LIBS
+$_s_full"
+choose full
+if [ $WIN = 0 ]; then
+  real="$(command -v curl)"
+  printf '#!/bin/sh\necho called >> "%s/curl.log"\nexec "%s" "$@"\n' "$W" "$real" > "$W/fake/curl"
+  rm -f "$W/curl.log"
+  export PION_CACHE_DIR="$TMP_DIR/cas2"
+  nocurl "$PIONC" build "$W/app" -o "$W/out/c1/app" > "$W/c1.log" 2>&1 &
+  a=$!
+  nocurl "$PIONC" build "$W/app" -o "$W/out/c2/app" > "$W/c2.log" 2>&1 || { cat "$W/c2.log" >&2; fail "concurrent build 2"; }
+  wait $a || { cat "$W/c1.log" >&2; fail "concurrent build 1"; }
+  [ "$("$W/out/c1/app")$("$W/out/c2/app")" = 10071007 ] || fail "concurrent builds"
+  [ "$(wc -l < "$W/curl.log" | tr -d ' ')" = 1 ] || fail "two builds at once downloaded twice"
+  mkfifo "$W/ready" "$W/go"
+  # Open for both, so that no side waits for one that is gone.
+  exec 8<> "$W/ready" 9<> "$W/go"
+  {
+    rc=0
+    ZL_READY="$W/ready" ZL_GO="$W/go" "$PIONC" run "$W/app" > "$W/run.log" 2>&1 || rc=$?
+    echo ended >&8
+    exit $rc
+  } &
+  a=$!
+  read -r said <&8
+  [ "$said" = ready ] || { cat "$W/run.log" >&2; fail "run ended early"; }
+  PION_CACHE_MAX_KB=1 "$PIONC" cache prune > /dev/null || fail "prune"
+  [ -d "$PION_CACHE_DIR/prebuilt/$FULL/lib" ] || fail "cache prune removed the package of a running program"
+  echo go >&9
+  wait $a || { cat "$W/run.log" >&2; fail "run after prune"; }
+  exec 8>&- 9>&-
+  grep -q 1007 "$W/run.log" || fail "run after prune: value"
+  # A download makes room; a build without one removes nothing.
+  export PION_CACHE_MAX_KB=1
+  "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build over the budget"
+  [ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "a build without a download emptied the cache"
+  section_into _s_full full "$HOST" full.txz "$FULL"
+  section_into _s_stat stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a
+  lib_toml "$LIBS
+$_s_full
+$_s_stat"
+  choose stat
+  "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build with a download"
+  [ "$(ls "$PION_CACHE_DIR/prebuilt" | grep -c '^[0-9a-f]*$')" = 1 ] && [ -d "$PION_CACHE_DIR/prebuilt/$STAT" ] || fail "a download did not make room: $(ls "$PION_CACHE_DIR/prebuilt")"
+  unset PION_CACHE_MAX_KB
+  # Members that choose differently, one of them nothing, and none of them wrong.
+  "$PIONC" cache clear > /dev/null
+  mkdir -p "$W/ws/a/src" "$W/ws/b/src" "$W/ws/c/src"
+  printf '[workspace]\nmembers = ["a", "b", "c"]\n' > "$W/ws/pion.toml"
+  for m in a:full b:stat c:; do
+    n="${m%%:*}"
+    {
+      printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$n"
+      [ -z "${m#*:}" ] || printf '\n[dependencies]\nzl = { path = "../../zl" }\n\n[link.dep.zl]\nprebuilt = "%s"\n' "${m#*:}"
+    } > "$W/ws/$n/pion.toml"
+    printf 'fn main(world : World) -> Unit { io_println(world, "x") }\n' > "$W/ws/$n/src/main.pion"
+  done
+  "$PIONC" fetch "$W/ws" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "fetch in a workspace"; }
+  [ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] && [ -d "$PION_CACHE_DIR/prebuilt/$STAT" ] || fail "fetch in a workspace left a member out"
+  "$PIONC" cache clear > /dev/null
+  "$PIONC" fetch "$W/ws/c" > /dev/null 2>&1 || fail "fetch in a member"
+  [ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "fetch in a member took another's"
+  section_into _s_full full "$HOST" full.txz "$FULL"
+  lib_toml "$LIBS
+$_s_full"
+  choose full
+fi
+PION_CACHE_MAX_KB=1 "$PIONC" cache prune > /dev/null || fail "prune"
+[ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "cache prune kept an unused package"
+"$PIONC" fetch --json "$W/app" > /dev/null 2>&1 || fail "fetch"
+[ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "fetch did not fill the cache"
+rm -f "$W/curl.log"
+nocurl "$PIONC" build --offline "$W/app" -o "$W/out/off/app" || fail "build --offline after fetch"
+nocurl "$PIONC" build "$W/app" -o "$W/out/off/app" || fail "build after fetch"
+[ $WIN = 1 ] || [ ! -e "$W/curl.log" ] || fail "curl ran for a cached package"
+"$PIONC" cache clear > /dev/null || fail "cache clear"
+[ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "cache clear kept a package"
+
+if [ $WIN = 0 ]; then # the MSYS2 of CI has no git
+  echo "[6/6] authorization"
+  printf 'pub fn value() -> Int64 { 1L }\npub fn wait() -> Unit { () }\n' > "$W/zl/src/lib.pion"
+  wf > "$W/zl/pion.toml" <<EOF
+[package]
+name = "zl"
+version = "0.1.0"
+$(section full "$HOST" full.txz "$FULL")
+EOF
+  git_fixture_init "$W/zl"
+  git -C "$W/zl" add -A
+  git -C "$W/zl" -c user.name=t -c user.email=t@example.com commit -qm init
+  wf > "$W/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+zl = { git = "$URL/w/zl" }
+EOF
+  bad "authorization" 'error[E_EXTERNAL_NATIVE_DENIED]' "[prebuilt.full.$HOST] (prebuilt binary $URL/full.txz)" "[native] allow_deps"
+fi
+)
+
+prebuilt_error_cases() (
+  setup_half err
+  section_into _s_stat stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a
+  lib_toml "$LIBS
+$_s_stat"
+  choose stat
 echo "[4/6] errors"
-bad() { # <what> <needle>...: the build fails and says so
-  _w=$1; shift
-  if err="$("$PIONC" build "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "$_w: built"; fi
-  has "$err" "$_w" "$@"
-}
 if [ "$HOST" = amd64_win ]; then OTHER=android_arm64; else OTHER=amd64_win; fi
 bad_check() { # as `bad`, for `check`, which reads the manifests only
   _w=$1; shift
@@ -863,7 +999,7 @@ EOF
   mkfifo "$W/port"
   python3 -S "$W/net.py" "$TMP_DIR/full.txz" "$W/net.log" "$W/port" &
   NET=$!
-  trap 'kill $NET 2> /dev/null; rm -rf "$TMP_DIR"' EXIT
+  trap 'kill $NET 2> /dev/null || true' EXIT
   read -r port < "$W/port"
   net() { # <kind>: the package at an address of that kind, which nothing else asks
     lib_toml "$LIBS
@@ -893,7 +1029,7 @@ sha256 = \"${2:-$FULL}\""
   asked "cut half way" "/cut/v1/zv.tgz 1 -" "/cut/v1/zv.tgz 2 bytes=$HALF-"
   has "$(cat "$W/log")" "cut half way" "from http://127.0.0.1:$port/cut/v1/zv.tgz" "broke off"
   net busy
-  comes "a server that is busy"
+  (export PION_TEST_PREBUILT_RETRY_MS=0; comes "a server that is busy")
   asked "a server that is busy" "/busy/v1/zv.tgz 1 -" "/busy/v1/zv.tgz 2 -" "/busy/v1/zv.tgz 3 -"
   # A server that cannot go on, and one that had another file the first time.
   for k in whole other; do
@@ -903,7 +1039,7 @@ sha256 = \"${2:-$FULL}\""
   done
   # Given up: what came stays, and the next build goes on there.
   net stop
-  bad "a network that stays away" 'error[E_PREBUILT_FETCH]' "/stop/v1/zv.tgz" "curl exit code" "the next build goes on after"
+  (export PION_TEST_PREBUILT_RETRY_MS=0; bad "a network that stays away" 'error[E_PREBUILT_FETCH]' "/stop/v1/zv.tgz" "curl exit code" "the next build goes on after")
   [ "$(wc -c < "$PART" | tr -d ' ')" = $HALF ] || fail "a network that stays away: nothing was kept"
   comes "the build after that"
   [ "$(tail -n 1 "$W/net.log")" = "/stop/v1/zv.tgz 6 bytes=$HALF-" ] || fail "the build after that: $(cat "$W/net.log")"
@@ -958,7 +1094,7 @@ sha256 = \"${2:-$FULL}\""
   bad "a mirror without https://" 'error[E_PREBUILT_FETCH]' "PION_PREBUILT_MIRROR has to begin with https://"
   unset PION_PREBUILT_MIRROR no_proxy
   kill $NET
-  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap - EXIT
 fi
 # --- what an archive may not do, for a program that uses the library itself
 # (`app`) or gets it through another package (`far`) ---
@@ -1178,104 +1314,8 @@ if [ $WIN = 0 ]; then
 $_s_full"
 fi
 
-echo "[5/6] shared cache"
-choose full
-if [ $WIN = 0 ]; then
-  real="$(command -v curl)"
-  printf '#!/bin/sh\necho called >> "%s/curl.log"\nexec "%s" "$@"\n' "$W" "$real" > "$W/fake/curl"
-  rm -f "$W/curl.log"
-  export PION_CACHE_DIR="$TMP_DIR/cas2"
-  nocurl "$PIONC" build "$W/app" -o "$W/out/c1/app" > "$W/c1.log" 2>&1 &
-  a=$!
-  nocurl "$PIONC" build "$W/app" -o "$W/out/c2/app" > "$W/c2.log" 2>&1 || { cat "$W/c2.log" >&2; fail "concurrent build 2"; }
-  wait $a || { cat "$W/c1.log" >&2; fail "concurrent build 1"; }
-  [ "$("$W/out/c1/app")$("$W/out/c2/app")" = 10071007 ] || fail "concurrent builds"
-  [ "$(wc -l < "$W/curl.log" | tr -d ' ')" = 1 ] || fail "two builds at once downloaded twice"
-  mkfifo "$W/ready" "$W/go"
-  # Open for both, so that no side waits for one that is gone.
-  exec 8<> "$W/ready" 9<> "$W/go"
-  {
-    rc=0
-    ZL_READY="$W/ready" ZL_GO="$W/go" "$PIONC" run "$W/app" > "$W/run.log" 2>&1 || rc=$?
-    echo ended >&8
-    exit $rc
-  } &
-  a=$!
-  read -r said <&8
-  [ "$said" = ready ] || { cat "$W/run.log" >&2; fail "run ended early"; }
-  PION_CACHE_MAX_KB=1 "$PIONC" cache prune > /dev/null || fail "prune"
-  [ -d "$PION_CACHE_DIR/prebuilt/$FULL/lib" ] || fail "cache prune removed the package of a running program"
-  echo go >&9
-  wait $a || { cat "$W/run.log" >&2; fail "run after prune"; }
-  exec 8>&- 9>&-
-  grep -q 1007 "$W/run.log" || fail "run after prune: value"
-  # A download makes room; a build without one removes nothing.
-  export PION_CACHE_MAX_KB=1
-  "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build over the budget"
-  [ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "a build without a download emptied the cache"
-  section_into _s_full full "$HOST" full.txz "$FULL"
-  section_into _s_stat stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a
-  lib_toml "$LIBS
-$_s_full
-$_s_stat"
-  choose stat
-  "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build with a download"
-  [ "$(ls "$PION_CACHE_DIR/prebuilt" | grep -c '^[0-9a-f]*$')" = 1 ] && [ -d "$PION_CACHE_DIR/prebuilt/$STAT" ] || fail "a download did not make room: $(ls "$PION_CACHE_DIR/prebuilt")"
-  unset PION_CACHE_MAX_KB
-  # Members that choose differently, one of them nothing, and none of them wrong.
-  "$PIONC" cache clear > /dev/null
-  mkdir -p "$W/ws/a/src" "$W/ws/b/src" "$W/ws/c/src"
-  printf '[workspace]\nmembers = ["a", "b", "c"]\n' > "$W/ws/pion.toml"
-  for m in a:full b:stat c:; do
-    n="${m%%:*}"
-    {
-      printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$n"
-      [ -z "${m#*:}" ] || printf '\n[dependencies]\nzl = { path = "../../zl" }\n\n[link.dep.zl]\nprebuilt = "%s"\n' "${m#*:}"
-    } > "$W/ws/$n/pion.toml"
-    printf 'fn main(world : World) -> Unit { io_println(world, "x") }\n' > "$W/ws/$n/src/main.pion"
-  done
-  "$PIONC" fetch "$W/ws" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "fetch in a workspace"; }
-  [ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] && [ -d "$PION_CACHE_DIR/prebuilt/$STAT" ] || fail "fetch in a workspace left a member out"
-  "$PIONC" cache clear > /dev/null
-  "$PIONC" fetch "$W/ws/c" > /dev/null 2>&1 || fail "fetch in a member"
-  [ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "fetch in a member took another's"
-  section_into _s_full full "$HOST" full.txz "$FULL"
-  lib_toml "$LIBS
-$_s_full"
-  choose full
-fi
-PION_CACHE_MAX_KB=1 "$PIONC" cache prune > /dev/null || fail "prune"
-[ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "cache prune kept an unused package"
-"$PIONC" fetch --json "$W/app" > /dev/null 2>&1 || fail "fetch"
-[ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "fetch did not fill the cache"
-rm -f "$W/curl.log"
-nocurl "$PIONC" build --offline "$W/app" -o "$W/out/off/app" || fail "build --offline after fetch"
-nocurl "$PIONC" build "$W/app" -o "$W/out/off/app" || fail "build after fetch"
-[ $WIN = 1 ] || [ ! -e "$W/curl.log" ] || fail "curl ran for a cached package"
-"$PIONC" cache clear > /dev/null || fail "cache clear"
-[ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "cache clear kept a package"
+)
 
-if [ $WIN = 0 ]; then # the MSYS2 of CI has no git
-  echo "[6/6] authorization"
-  printf 'pub fn value() -> Int64 { 1L }\npub fn wait() -> Unit { () }\n' > "$W/zl/src/lib.pion"
-  wf > "$W/zl/pion.toml" <<EOF
-[package]
-name = "zl"
-version = "0.1.0"
-$(section full "$HOST" full.txz "$FULL")
-EOF
-  git_fixture_init "$W/zl"
-  git -C "$W/zl" add -A
-  git -C "$W/zl" -c user.name=t -c user.email=t@example.com commit -qm init
-  wf > "$W/app/pion.toml" <<EOF
-[package]
-name = "app"
-version = "0.1.0"
-
-[dependencies]
-zl = { git = "$URL/w/zl" }
-EOF
-  bad "authorization" 'error[E_EXTERNAL_NATIVE_DENIED]' "[prebuilt.full.$HOST] (prebuilt binary $URL/full.txz)" "[native] allow_deps"
-fi
+e2e_pair prebuilt_core_cases prebuilt_error_cases
 
 echo "PASS: prebuilt native libraries"

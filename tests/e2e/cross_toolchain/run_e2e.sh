@@ -16,6 +16,7 @@
 #     both, checks NEEDED, and runs an https:// request / the static-musl
 #     TLS-unsupported error against a local server.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -71,6 +72,38 @@ fn main(w : World) -> Unit {
 }
 EOF
 
+ct_setup_optlvl_drivers() {
+    OL="$TMP_DIR/$1"
+    mkdir -p "$OL/drv" "$OL/own/csrc" "$OL/plain/csrc"
+    # A shell may split a long argument list across writes (at 1024 bytes
+    # on macOS). Give each compiler process its own file, then concatenate
+    # after the build so concurrent C and C++ commands cannot interleave.
+    collect_cc_log() {
+      for part in "$1".part.*; do
+        [ -f "$part" ] || continue
+        cat "$part" >> "$1" && rm "$part" || fail "collect compiler log $part"
+      done
+    }
+    REAL_CC="$(command -v cc)"
+    cat > "$OL/drv/cc" <<CCEOF
+#!/bin/sh
+case " \$* " in *" -c "*) printf '%s\n' "\$*" >> "$OL/log.part.\$\$" ;; esac
+exec "$REAL_CC" "\$@"
+CCEOF
+    # A cl.exe / clang-cl stand-in: answers the version probe, logs a
+    # compile and fails it (the flags are what is checked).
+    for n in cl clang-cl; do
+      cat > "$OL/drv/$n" <<CLEOF
+#!/bin/sh
+[ \$# = 0 ] && { echo "Microsoft (R) C/C++ Optimizing Compiler Version 19.40.0 for x64" >&2; exit 0; }
+printf '%s\n' "\$*" >> "$OL/log.$n.part.\$\$"
+exit 1
+CLEOF
+    done
+    chmod +x "$OL/drv/cc" "$OL/drv/cl" "$OL/drv/clang-cl"
+}
+
+cross_core_cases() {
 # ---------------------------------------------------------------- 1. specs
 EMPTY_BIN="$TMP_DIR/empty_bin"
 mkdir -p "$EMPTY_BIN"
@@ -295,34 +328,7 @@ echo "[PASS] doctor <project> native inputs / link flags; CC with arguments"
 case "$HOST_TARGET" in
   amd64_win|arm64_win) ;;
   *)
-    OL="$TMP_DIR/optlvl"
-    mkdir -p "$OL/drv" "$OL/own/csrc" "$OL/plain/csrc"
-    # A shell may split a long argument list across writes (at 1024 bytes
-    # on macOS). Give each compiler process its own file, then concatenate
-    # after the build so concurrent C and C++ commands cannot interleave.
-    collect_cc_log() {
-      for part in "$1".part.*; do
-        [ -f "$part" ] || continue
-        cat "$part" >> "$1" && rm "$part" || fail "collect compiler log $part"
-      done
-    }
-    REAL_CC="$(command -v cc)"
-    cat > "$OL/drv/cc" <<CCEOF
-#!/bin/sh
-case " \$* " in *" -c "*) printf '%s\n' "\$*" >> "$OL/log.part.\$\$" ;; esac
-exec "$REAL_CC" "\$@"
-CCEOF
-    # A cl.exe / clang-cl stand-in: answers the version probe, logs a
-    # compile and fails it (the flags are what is checked).
-    for n in cl clang-cl; do
-      cat > "$OL/drv/$n" <<CLEOF
-#!/bin/sh
-[ \$# = 0 ] && { echo "Microsoft (R) C/C++ Optimizing Compiler Version 19.40.0 for x64" >&2; exit 0; }
-printf '%s\n' "\$*" >> "$OL/log.$n.part.\$\$"
-exit 1
-CLEOF
-    done
-    chmod +x "$OL/drv/cc" "$OL/drv/cl" "$OL/drv/clang-cl"
+    ct_setup_optlvl_drivers optlvl
     for d in own plain; do
       printf 'int %s_glue(void) { return 7; }\n' "$d" > "$OL/$d/csrc/glue.c"
       printf 'extern "C" fn %s_glue() -> Int\n\nfn main(w : World) -> Unit {\n  io_println(w, unsafe { %s_glue() }.to_string())\n}\n' "$d" "$d" > "$OL/$d/main.pion"
@@ -435,11 +441,41 @@ def check(row):
     return len(seen)
 
 cases = [(t, m) for t in targets for m in modes if t[0] == "host" or "--profile" not in m[1]]
-with ThreadPoolExecutor(max_workers=4) as pool:
+with ThreadPoolExecutor(max_workers=2) as pool:
     rows = sum(pool.map(check, [(i, t, m) for i, (t, m) in enumerate(cases)]))
 print("    unwind-table matrix: %d rows" % rows)
 PYEOF
     echo "[PASS] c_sources defaults: release -Os (/O1 for cl.exe / clang-cl) and no unwind tables, debug neither, the package's -O2 / -funwind-tables win, in the cache key"
+    # Android ELF targets keep per-function and per-data sections in their
+    # resolved runtime C flags (even though they take the legacy fallback in
+    # drv_rt_resolve_cflags); Apple targets do not.
+    for at in android_arm64 android_x64; do
+      ADJ="$(CC="$OL/drv/cc" "$PIONC" doctor --target "$at" --json)"
+      printf '%s' "$ADJ" | python3 -S -c '
+import json, sys
+t = json.load(sys.stdin)["targets"][0]
+fl = t["rt_cflags"]
+assert t["ready"] and "-ffunction-sections" in fl and "-fdata-sections" in fl, (t["target"], fl)
+' || fail "Android runtime flags for $at: $ADJ"
+    done
+    IDJ="$(CC="$OL/drv/cc" "$PIONC" doctor --target ios_arm64 --json)"
+    printf '%s' "$IDJ" | python3 -S -c '
+import json, sys
+t = json.load(sys.stdin)["targets"][0]
+fl = t["rt_cflags"]
+assert t["ready"] and "-ffunction-sections" not in fl and "-fdata-sections" not in fl, (t["target"], fl)
+' || fail "iOS runtime flags unexpectedly got section flags: $IDJ"
+    echo "[PASS] Android runtime flags keep -ffunction-sections -fdata-sections (iOS unchanged)"
+    ;;
+esac
+
+}
+
+cross_dep_defaults_cases() {
+  case "$HOST_TARGET" in
+    amd64_win|arm64_win) return 0 ;;
+  esac
+  ct_setup_optlvl_drivers optlvl_dep
     # 3d. Dependencies (local path deps and external git deps) always share
     # release c_sources defaults across dev and --release so they hit the same
     # CAS key; root/tested packages keep dev defaults; [link.dep.<pkg>] -O0 wins.
@@ -636,28 +672,9 @@ PYEOF
     done
     echo "[PASS] dependency c_sources share release defaults (-Os / /O1 + unwind) and CAS keys across dev, --release, and test; root/tested keep dev; [link.dep.<pkg>] -O0 wins; mixed CC/CXX and cl /nologo handled"
     ) || exit 1
-    # Android ELF targets keep per-function and per-data sections in their
-    # resolved runtime C flags (even though they take the legacy fallback in
-    # drv_rt_resolve_cflags); Apple targets do not.
-    for at in android_arm64 android_x64; do
-      ADJ="$(CC="$OL/drv/cc" "$PIONC" doctor --target "$at" --json)"
-      printf '%s' "$ADJ" | python3 -S -c '
-import json, sys
-t = json.load(sys.stdin)["targets"][0]
-fl = t["rt_cflags"]
-assert t["ready"] and "-ffunction-sections" in fl and "-fdata-sections" in fl, (t["target"], fl)
-' || fail "Android runtime flags for $at: $ADJ"
-    done
-    IDJ="$(CC="$OL/drv/cc" "$PIONC" doctor --target ios_arm64 --json)"
-    printf '%s' "$IDJ" | python3 -S -c '
-import json, sys
-t = json.load(sys.stdin)["targets"][0]
-fl = t["rt_cflags"]
-assert t["ready"] and "-ffunction-sections" not in fl and "-fdata-sections" not in fl, (t["target"], fl)
-' || fail "iOS runtime flags unexpectedly got section flags: $IDJ"
-    echo "[PASS] Android runtime flags keep -ffunction-sections -fdata-sections (iOS unchanged)"
-    ;;
-esac
+}
+
+e2e_pair cross_core_cases cross_dep_defaults_cases
 
 # ---------------------------------------------------------------- 4. Zig
 ZIG="${PION_ZIG:-$(command -v zig 2>/dev/null || true)}"

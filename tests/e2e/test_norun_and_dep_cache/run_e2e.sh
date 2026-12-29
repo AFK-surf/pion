@@ -2548,7 +2548,9 @@ chmod +x "$TMP/wrapped_cc"
   co_run "2 0" "first --no-run with a wrapped compiler" test --no-run --json
   co_run "0 2" "second --no-run with a wrapped compiler" test --no-run --json
 )
+}
 
+late_c_inputs() {
 # A header that `__has_include` did not find turns up in a dependency: made in
 # place, or brought by the next revision of a git dependency.
 late_pkg() { # <dir> <name> <dependency line>
@@ -2632,6 +2634,7 @@ package_cases() {
 
 link_cases() {
   TMP="$TMP_DIR"
+  late_c_inputs
   link_inputs
   link_directives
   link_invalidation
