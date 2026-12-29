@@ -1219,3 +1219,380 @@ test "wasm_opt_par_fallback_w_arr_parity" {
   wo_assert(hi < 0 || wo_find_bytes(w_fb, ms, me, wo_call_bytes(hi)) < 0, "p_t__w_arr_get4 must be inlined in par fallback")
   wo_assert(wo_find_bytes(w_fb, ms, me, [0x28, 0x02, 0x0C]) >= 0, "const idx 3 get4 must fold offset=12 in par fallback")
 }
+
+///|
+fn wo_body_local_count(bs : Bytes, body_start : Int, body_end : Int) -> Int {
+  let (nvec, p0) = wsimd_read_u32(bs, body_start, body_end)
+  let mut p = p0
+  let mut total = 0
+  let mut i = 0
+  while i < nvec && p < body_end {
+    let (cnt, p1) = wsimd_read_u32(bs, p, body_end)
+    total = total + cnt
+    p = p1 + 1
+    i = i + 1
+  }
+  total
+}
+
+///|
+fn wo_count_op_in_range(bs : Bytes, start : Int, end : Int, target : Int) -> Int {
+  let (nvec, q0) = wsimd_read_u32(bs, start, end)
+  let mut p = q0
+  let mut vi = 0
+  while vi < nvec && p < end {
+    let (_, q1) = wsimd_read_u32(bs, p, end)
+    p = q1 + 1
+    vi = vi + 1
+  }
+  let mut hits = 0
+  while p < end {
+    let op = bs[p].to_int()
+    p = p + 1
+    if op == target {
+      hits = hits + 1
+    }
+    if op == 0x02 || op == 0x03 || op == 0x04 {
+      if p < end && bs[p].to_int() >= 0x40 && bs[p].to_int() <= 0x7F {
+        p = p + 1
+      } else {
+        p = wrp_skip_sleb(bs, p, end)
+      }
+    } else if op == 0x0C || op == 0x0D || op == 0x10 || op == 0x20 || op == 0x21 ||
+    op == 0x22 || op == 0x23 || op == 0x24 || op == 0x3F || op == 0x40 {
+      p = wrp_skip_uleb(bs, p, end)
+    } else if op == 0x0E {
+      let (tcnt, qt) = wsimd_read_u32(bs, p, end)
+      p = qt
+      let mut ti = 0
+      while ti <= tcnt && p < end {
+        p = wrp_skip_uleb(bs, p, end)
+        ti = ti + 1
+      }
+    } else if op == 0x11 {
+      p = wrp_skip_uleb(bs, p, end)
+      p = wrp_skip_uleb(bs, p, end)
+    } else if op >= 0x28 && op <= 0x3E {
+      p = wrp_skip_uleb(bs, p, end)
+      p = wrp_skip_uleb(bs, p, end)
+    } else if op == 0x41 || op == 0x42 {
+      p = wrp_skip_sleb(bs, p, end)
+    } else if op == 0x43 {
+      p = p + 4
+    } else if op == 0x44 {
+      p = p + 8
+    } else if op == 0xFC {
+      let (sub, qs) = wsimd_read_u32(bs, p, end)
+      p = qs
+      if sub == 10 {
+        p = wrp_skip_uleb(bs, p, end)
+        p = wrp_skip_uleb(bs, p, end)
+      } else if sub == 11 {
+        p = wrp_skip_uleb(bs, p, end)
+      }
+    }
+  }
+  hits
+}
+
+///|
+fn wo_find_i64_load_local(bs : Bytes, start : Int, end : Int, off : Int) -> Int {
+  let (nvec, q0) = wsimd_read_u32(bs, start, end)
+  let mut p = q0
+  let mut vi = 0
+  while vi < nvec && p < end {
+    let (_, q1) = wsimd_read_u32(bs, p, end)
+    p = q1 + 1
+    vi = vi + 1
+  }
+  let mut last_get = -1
+  while p < end {
+    let op = bs[p].to_int()
+    p = p + 1
+    if op == 0x20 {
+      let (idx, p1) = wsimd_read_u32(bs, p, end)
+      last_get = idx
+      p = p1
+    } else if op == 0xA7 {
+      // Preserve last_get across i32.wrap_i64 before memory load.
+      ()
+    } else if op == 0x29 {
+      let (_, p1) = wsimd_read_u32(bs, p, end)
+      let (m_off, p2) = wsimd_read_u32(bs, p1, end)
+      if m_off == off {
+        return last_get
+      }
+      p = p2
+      last_get = -1
+    } else {
+      last_get = -1
+      if op == 0x02 || op == 0x03 || op == 0x04 {
+        if p < end && bs[p].to_int() >= 0x40 && bs[p].to_int() <= 0x7F {
+          p = p + 1
+        } else {
+          p = wrp_skip_sleb(bs, p, end)
+        }
+      } else if op == 0x0C || op == 0x0D || op == 0x10 || op == 0x21 || op == 0x22 ||
+      op == 0x23 || op == 0x24 || op == 0x3F || op == 0x40 {
+        p = wrp_skip_uleb(bs, p, end)
+      } else if op == 0x0E {
+        let (tcnt, qt) = wsimd_read_u32(bs, p, end)
+        p = qt
+        let mut ti = 0
+        while ti <= tcnt && p < end {
+          p = wrp_skip_uleb(bs, p, end)
+          ti = ti + 1
+        }
+      } else if op == 0x11 {
+        p = wrp_skip_uleb(bs, p, end)
+        p = wrp_skip_uleb(bs, p, end)
+      } else if op >= 0x28 && op <= 0x3E {
+        p = wrp_skip_uleb(bs, p, end)
+        p = wrp_skip_uleb(bs, p, end)
+      } else if op == 0x41 || op == 0x42 {
+        p = wrp_skip_sleb(bs, p, end)
+      } else if op == 0x43 {
+        p = p + 4
+      } else if op == 0x44 {
+        p = p + 8
+      }
+    }
+  }
+  -1
+}
+
+///|
+fn wo_store_local_of_param(bs : Bytes, start : Int, end : Int, param_idx : Int) -> Int {
+  let (nvec, q0) = wsimd_read_u32(bs, start, end)
+  let mut p = q0
+  let mut vi = 0
+  while vi < nvec && p < end {
+    let (_, q1) = wsimd_read_u32(bs, p, end)
+    p = q1 + 1
+    vi = vi + 1
+  }
+  let mut prev_get = -1
+  while p < end {
+    let op = bs[p].to_int()
+    p = p + 1
+    if op == 0x20 {
+      let (idx, p1) = wsimd_read_u32(bs, p, end)
+      prev_get = idx
+      p = p1
+    } else if op == 0x21 || op == 0x22 {
+      let (dst, p1) = wsimd_read_u32(bs, p, end)
+      if prev_get == param_idx {
+        return dst
+      }
+      p = p1
+      prev_get = -1
+    } else {
+      prev_get = -1
+      if op == 0x02 || op == 0x03 || op == 0x04 {
+        if p < end && bs[p].to_int() >= 0x40 && bs[p].to_int() <= 0x7F {
+          p = p + 1
+        } else {
+          p = wrp_skip_sleb(bs, p, end)
+        }
+      } else if op == 0x0C || op == 0x0D || op == 0x10 || op == 0x23 || op == 0x24 ||
+      op == 0x3F || op == 0x40 {
+        p = wrp_skip_uleb(bs, p, end)
+      } else if op == 0x0E {
+        let (tcnt, qt) = wsimd_read_u32(bs, p, end)
+        p = qt
+        let mut ti = 0
+        while ti <= tcnt && p < end {
+          p = wrp_skip_uleb(bs, p, end)
+          ti = ti + 1
+        }
+      } else if op == 0x11 {
+        p = wrp_skip_uleb(bs, p, end)
+        p = wrp_skip_uleb(bs, p, end)
+      } else if op >= 0x28 && op <= 0x3E {
+        p = wrp_skip_uleb(bs, p, end)
+        p = wrp_skip_uleb(bs, p, end)
+      } else if op == 0x41 || op == 0x42 {
+        p = wrp_skip_sleb(bs, p, end)
+      } else if op == 0x43 {
+        p = p + 4
+      } else if op == 0x44 {
+        p = p + 8
+      }
+    }
+  }
+  -1
+}
+
+///|
+test "wasm_opt_slot_alias_soundness" {
+  // Positive: exact-type load with mu == ns aliases straight to the promoted slot local.
+  let ssa_ok =
+    #|export function l $alias_mu_eq_ns(l %a, l %b) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %a, %slot
+    #|  %x =l loadl %slot
+    #|  %y =l add %x, %b
+    #|  storel %y, %slot
+    #|  %z =l loadl %slot
+    #|  ret %z
+    #|}
+    #|export function l $alias_direct_store_same_pos(l %a) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %a, %slot
+    #|  %x =l loadl %slot
+    #|  storel %x, %slot
+    #|  %z =l loadl %slot
+    #|  ret %z
+    #|}
+  let w_ok = emit_wasm_from_ssa_opts(ssa_ok, true)
+  let imp_ok = wo_import_names(w_ok).length()
+  let (s1, e1) = wo_func_body_range(w_ok, wo_func_index_by_name(w_ok, "alias_mu_eq_ns") - imp_ok)
+  let (s2, e2) = wo_func_body_range(w_ok, wo_func_index_by_name(w_ok, "alias_direct_store_same_pos") - imp_ok)
+  wo_assert(wo_body_local_count(w_ok, s1, e1) == 1, "mu == ns via fwd expr must alias to single slot local")
+  wo_assert(wo_body_local_count(w_ok, s2, e2) == 1, "direct mu == ns store must alias to single slot local")
+
+  // Negative (P0): WASM_RF_ADDR_BASE must block aliasing when %q = add %p, 16 is deferred past a store.
+  let ssa_p0 =
+    #|export function l $p0_addr_off_same_blk(l %p1, l %p2) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %p1, %slot
+    #|  %p =l loadl %slot
+    #|  %q =l add %p, 16
+    #|  storel %p2, %slot
+    #|  %v =l loadl %q
+    #|  ret %v
+    #|}
+    #|export function l $p0_addr_off_cross_blk(l %p1, l %p2, w %c) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %p1, %slot
+    #|  %p =l loadl %slot
+    #|  %q =l add %p, 16
+    #|  storel %p2, %slot
+    #|  jnz %c, @use, @alt
+    #|@use
+    #|  %v =l loadl %q
+    #|  ret %v
+    #|@alt
+    #|  %v2 =l loadl %slot
+    #|  ret %v2
+    #|}
+  let w_p0 = emit_wasm_from_ssa_opts(ssa_p0, true)
+  let imp_p0 = wo_import_names(w_p0).length()
+  let (ps1, pe1) = wo_func_body_range(w_p0, wo_func_index_by_name(w_p0, "p0_addr_off_same_blk") - imp_p0)
+  let slot_l1 = wo_store_local_of_param(w_p0, ps1, pe1, 1)
+  let load_l1 = wo_find_i64_load_local(w_p0, ps1, pe1, 16)
+  wo_assert(wo_body_local_count(w_p0, ps1, pe1) >= 2 && slot_l1 >= 0 && load_l1 >= 0 && load_l1 != slot_l1,
+    "P0 same-blk ADDR_OFF load offset=16 must read saved %p local, not overwritten slot")
+  let (ps2, pe2) = wo_func_body_range(w_p0, wo_func_index_by_name(w_p0, "p0_addr_off_cross_blk") - imp_p0)
+  let slot_l2 = wo_store_local_of_param(w_p0, ps2, pe2, 1)
+  let load_l2 = wo_find_i64_load_local(w_p0, ps2, pe2, 16)
+  wo_assert(wo_body_local_count(w_p0, ps2, pe2) >= 2 && slot_l2 >= 0 && load_l2 >= 0 && load_l2 != slot_l2,
+    "P0 cross-blk ADDR_OFF load offset=16 must read saved %p local, not overwritten slot")
+
+  // Negative: fwd_leaf_ext > ns, cross-block use, phi use, and entry-block self-loop use-before-def.
+  let ssa_neg =
+    #|export function l $fwd_ext_past_store(l %a, l %b) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %a, %slot
+    #|  %x =l loadl %slot
+    #|  %t =l add %x, 1
+    #|  storel %b, %slot
+    #|  %r =l add %t, %b
+    #|  ret %r
+    #|}
+    #|export function l $cross_blk_use(l %a, l %b, w %c) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %a, %slot
+    #|  %x =l loadl %slot
+    #|  storel %b, %slot
+    #|  jnz %c, @t, @f
+    #|@t
+    #|  ret %x
+    #|@f
+    #|  %z =l loadl %slot
+    #|  ret %z
+    #|}
+    #|export function l $phi_use(l %a, l %b, w %c) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %a, %slot
+    #|  %x =l loadl %slot
+    #|  storel %b, %slot
+    #|  jnz %c, @l1, @l2
+    #|@l1
+    #|  jmp @m
+    #|@l2
+    #|  jmp @m
+    #|@m
+    #|  %r =l phi @l1 %x, @l2 %b
+    #|  ret %r
+    #|}
+    #|export function l $loop0_ubd(l %a, l %b, w %c) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  %r =l add %x, 1
+    #|  storel %a, %slot
+    #|  %x =l loadl %slot
+    #|  storel %b, %slot
+    #|  jnz %c, @start, @done
+    #|@done
+    #|  ret %r
+    #|}
+  let w_neg = emit_wasm_from_ssa_opts(ssa_neg, true)
+  let imp_neg = wo_import_names(w_neg).length()
+  let (fs, fe) = wo_func_body_range(w_neg, wo_func_index_by_name(w_neg, "fwd_ext_past_store") - imp_neg)
+  wo_assert(wo_body_local_count(w_neg, fs, fe) >= 2 && wo_store_local_of_param(w_neg, fs, fe, 1) >= 0,
+    "fwd_leaf_ext > ns must preserve loaded %x in a separate local")
+  let (cs, ce) = wo_func_body_range(w_neg, wo_func_index_by_name(w_neg, "cross_blk_use") - imp_neg)
+  wo_assert(wo_body_local_count(w_neg, cs, ce) >= 2,
+    "cross-block use must block slot aliasing")
+  let (phs, phe) = wo_func_body_range(w_neg, wo_func_index_by_name(w_neg, "phi_use") - imp_neg)
+  wo_assert(wo_body_local_count(w_neg, phs, phe) >= 2,
+    "phi use must block slot aliasing")
+  let (ls, le) = wo_func_body_range(w_neg, wo_func_index_by_name(w_neg, "loop0_ubd") - imp_neg)
+  wo_assert(wo_body_local_count(w_neg, ls, le) >= 3 && wo_store_local_of_param(w_neg, ls, le, 1) >= 0,
+    "entry-block self-loop use-before-def must keep %x, %slot, and %r in distinct locals")
+
+  // Negative: escaping slot and width/extension mismatches must never alias.
+  let ssa_esc =
+    #|function w $sink(l %p) {
+    #|@start
+    #|  ret 0
+    #|}
+    #|export function l $escaped_slot(l %a) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %a, %slot
+    #|  call $sink(l %slot)
+    #|  %x =l loadl %slot
+    #|  ret %x
+    #|}
+    #|export function w $mismatch_i64_loaduw(l %a) {
+    #|@start
+    #|  %slot =l alloc8 8
+    #|  storel %a, %slot
+    #|  %u =w loaduw %slot
+    #|  ret %u
+    #|}
+    #|export function w $mismatch_i32_loadub(w %a) {
+    #|@start
+    #|  %slot =l alloc4 4
+    #|  storew %a, %slot
+    #|  %b =w loadub %slot
+    #|  ret %b
+    #|}
+  let w_esc = emit_wasm_from_ssa_opts(ssa_esc, true)
+  let imp_esc = wo_import_names(w_esc).length()
+  let (es, ee) = wo_func_body_range(w_esc, wo_func_index_by_name(w_esc, "escaped_slot") - imp_esc)
+  wo_assert(wo_count_op_in_range(w_esc, es, ee, 0x29) == 1, "escaped slot must keep i64.load")
+  let (ms1, me1) = wo_func_body_range(w_esc, wo_func_index_by_name(w_esc, "mismatch_i64_loaduw") - imp_esc)
+  wo_assert(wo_count_op_in_range(w_esc, ms1, me1, 0x28) == 1, "alloc8/loaduw width mismatch must not alias")
+  let (ms2, me2) = wo_func_body_range(w_esc, wo_func_index_by_name(w_esc, "mismatch_i32_loadub") - imp_esc)
+  wo_assert(wo_count_op_in_range(w_esc, ms2, me2, 0x2D) == 1, "alloc4/loadub extension mismatch must not alias")
+}
