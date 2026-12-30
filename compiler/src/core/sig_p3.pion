@@ -125,12 +125,15 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
   let cb_pf_pidx : Array[Int] = []
   let cb_pf_callee : Array[String] = []
   let cb_pf_slot : Array[String] = []
+  let cbarg_raw : Array[(String, String, String, Int, String)] = []
+  let cbarg_active : Array[Bool] = []
   let fn_key_idx : Map[String, Int] = Map([])
   let method_name_to_idxs : Map[String, Array[Int]] = Map([])
   // For `run?:`: the row of each type and `#into` function, and whether the package imports any.
   let type_rows : Map[String, String] = Map([])
   let into_rows : Map[String, String] = Map([])
   let mut has_imports = false
+  let mut has_raw_od = false
   let fdef_fn : Array[String] = []
   let fdef_param_idx : Array[Int] = []
   let fdef_param_name : Array[String] = []
@@ -317,6 +320,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
         }
       }
       if line == "#imports" { has_imports = true }
+      if !has_raw_od && line.contains("$ret_od:") { has_raw_od = true }
       if starts_with_str(line, "#into ") && parse_sig_entry_line(line) is Some(entry) { into_rows.set(entry.name, line) }
       if starts_with_str(line, "#cdep ") {
         let p1 = sig_find_char(line, 124, 6)
@@ -702,6 +706,13 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
               }
             }
           }
+        }
+      } else if starts_with_str(line, "#fcbarg ") {
+        // #fcbarg <owner>|<k_owner>|<k_pidx>|<slot_key>|<d>|<x_owner>|<x_pidx>
+        let ps = line.split("|")
+        if ps.length() == 7 && sig_is_digits(ps[4]) {
+          cbarg_raw.push((slice_str(ps[0], 8, ps[0].length()), ps[1] + "|" + ps[2], ps[3], sig_parse_nonneg_int(ps[4]), ps[5] + "|" + ps[6]))
+          cbarg_active.push(false)
         }
       } else if starts_with_str(line, "#fdef ") {
         // #fdef <fn_key>|<param_idx>|<param_name>|<idents>|<calls>
@@ -2095,6 +2106,27 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
     outer_mw_changed = true
     true
   }
+  let cbarg_by_k : Map[String, Array[(String, Int, String)]] = Map([]); let cbarg_by_x : Map[String, Array[(String, String, Int)]] = Map([])
+  let cbarg_k_pidxs : Map[String, Array[Int]] = Map([]); let cbarg_seen : Map[String, Bool] = Map([])
+  let mut cbarg_callp_dirty = false; let mut cbarg_dirty = false
+  let cbarg_rev_edges : Array[(Int, String)] = []
+  let cbarg_fdef_rev_edges : Array[(Int, String)] = []
+  let cbarg_rev_seen : Map[String, Bool] = Map([])
+  let add_cbarg_edge = fn(u : Int, is_fdef : Bool, rt : String) -> Unit {
+    let ek = (if is_fdef { "d:" } else { "" }) + u.to_string() + "|" + rt
+    if !cbarg_rev_seen.contains(ek) { cbarg_rev_seen.set(ek, true); if is_fdef { cbarg_fdef_rev_edges.push((u, rt)) } else { cbarg_rev_edges.push((u, rt)) }; outer_mw_changed = true }
+  }
+  let add_cbarg = fn(kk : String, slot : String, d : Int, xk : String) -> Unit {
+    let cd = if d > 64 { 65 } else { d }
+    let dk = kk + "|" + slot + "|" + cd.to_string() + "|" + xk
+    if cbarg_seen.contains(dk) { return }
+    cbarg_seen.set(dk, true)
+    match cbarg_by_k.get(kk) { Some(a) => a.push((slot, cd, xk)); None => cbarg_by_k.set(kk, [(slot, cd, xk)]) }
+    match cbarg_by_x.get(xk) { Some(a) => a.push((kk, slot, cd)); None => cbarg_by_x.set(xk, [(kk, slot, cd)]) }
+    let sep = sig_find_char(kk, 124, 0)
+    if sep > 0 && sep + 1 < kk.length() { let ko = slice_str(kk, 0, sep); let kp = sig_parse_nonneg_int(slice_str(kk, sep + 1, kk.length())); match cbarg_k_pidxs.get(ko) { Some(ps) => if !ps.contains(kp) { ps.push(kp) }; None => cbarg_k_pidxs.set(ko, [kp]) } }
+    cbarg_dirty = true; outer_mw_changed = true
+  }
   while outer_mw_changed {
     outer_mw_changed = false
     reach_wl.clear()
@@ -3442,7 +3474,8 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
       cfi2 = cfi2 + 1
     }
     // Activate `#fcbcall` only for closures actually called in the call graph, then re-propagate `#fcallp`
-    let mut cb_callp_added = false
+    let mut cb_callp_added = cbarg_callp_dirty
+    cbarg_callp_dirty = false
     let mut cmci = 0
     while cmci < cb_mc_cb.length() {
       match fn_key_idx.get(cb_mc_cb[cmci]) {
@@ -4125,6 +4158,144 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
       ret_graph_gen = ret_graph_gen + 1
     }
     }
+    if cbarg_raw.length() > 0 {
+      for i in 0..<cbarg_raw.length() {
+        let (own, kk, sk, d, xk) = cbarg_raw[i]
+        if !cbarg_active[i] && fn_key_idx.get(own) is Some(oidx) && is_called_fn(oidx) { cbarg_active[i] = true; add_cbarg(kk, sk, d, xk) }
+      }
+      if cbarg_by_k.length() > 0 {
+        let cbarg_mark_any = fn(bt : String) -> Unit {
+          if bt == "" || bt == "?" || bt == "$fp" { return }
+          if fn_key_idx.get("$ret:" + bt) is Some(ri) { activate_ret_idx(ri) }
+          for tri in sig_get_transitive_ret_targets_cached(bt, fn_keys, fn_key_idx, method_name_to_idxs, fn_calls, fn_aliases, ret_graph_gen, tr_cache_gen, tr_cache) { if mark_called_fn(tri) { outer_mw_changed = true } }
+        }
+        let cbarg_inst = fn(d : Int, bt : String) -> String {
+          if bt == "" || bt == "?" || bt == "$fp" { return "" }
+          if d > 64 {
+            cbarg_mark_any(bt)
+            let hk = if starts_with_str(bt, "$ret_od:") { bt } else { "$ret_od:" + bt }
+            if !fn_key_idx.contains(hk) { let _ = ensure_od_hub(hk); outer_mw_changed = true }
+            return hk
+          }
+          let rt = sig_repeat_ret_prefix(d, bt)
+          let ridx = match fn_key_idx.get(rt) {
+            Some(idx) => idx
+            None => {
+              let idx = fn_keys.length()
+              fn_key_idx.set(rt, idx); fn_keys.push(rt); fn_idents.push([]); fn_calls.push([]); fn_pnames.push([]); fn_called_params.push(Map([])); fn_fwd_edges.push([]); n_fns = fn_keys.length()
+              ret_graph_gen = ret_graph_gen + 1; outer_mw_changed = true; idx
+            }
+          }
+          if starts_with_str(rt, "$ret:") { activate_ret_idx(ridx) }
+          if mark_called_fn(ridx) { outer_mw_changed = true }
+          rt
+        }
+        let apply_call = fn(caller_idx : Int, rev_u : Int, is_fdef : Bool, callee : String, ds_opt : Option[SigCallDesc], fedges : Array[String]) -> Unit {
+          let tidxs : Array[Int] = if starts_with_str(callee, ".") { method_name_to_idxs.get(callee).unwrap_or([]) } else { match fn_key_idx.get(callee) { Some(t) => [t]; None => [] } }
+          if tidxs.length() == 0 { return }
+          eff_slots.clear(); eff_targets.clear()
+          if ds_opt is Some(desc) && sig_call_may_have_cbs(desc, fdef_by_fn, fdef_by_method, has_fdef_cbs) { sig_collect_call_effective_cbs(desc, fdef_by_fn, fdef_by_method, fdef_fn, fdef_param_idx, fdef_param_name, fdef_cb_targets, fdef_pcalls, fn_key_idx, fn_pnames, eff_slots, eff_targets) }
+          let cfn = if caller_idx >= 0 { fn_keys[caller_idx] } else { "" }
+          for tidx in tidxs {
+            let fk = fn_keys[tidx]
+            guard cbarg_k_pidxs.get(fk) is Some(kps) else { continue }
+            let pns = fn_pnames[tidx]
+            let gather = fn(p : Int, out_t : Array[String], out_f : Array[Int]) -> Unit {
+              for bi in 0..<eff_slots.length() { if sig_slot_to_pidx(pns, eff_slots[bi]) == p { sig_push_unique_str(out_t, eff_targets[bi]) } }
+              for fe in fedges {
+                let g1 = sig_find_char(fe, 62, 0); let g2 = if g1 > 0 { sig_find_char(fe, 62, g1 + 1) } else { -1 }
+                if g2 > g1 + 1 && slice_str(fe, g1 + 1, g2) == callee && sig_fwd_edge_target_pidxs(fk, slice_str(fe, g2 + 1, fe.length()), fn_key_idx, fn_pnames, fdef_by_fn, fdef_by_method, fdef_fn, fdef_param_idx, fdef_param_name, fdef_cb_targets, fdef_pcalls).contains(p) { sig_add_unique_int(out_f, sig_parse_nonneg_int(slice_str(fe, 0, g1))) }
+              }
+              if caller_idx >= 0 { for mi in 0..<mut_fwd_fn.length() { if mut_fwd_fn[mi] == cfn && mut_fwd_callee[mi] == callee && sig_slot_to_pidx(pns, mut_fwd_cslot[mi]) == p { sig_add_unique_int(out_f, mut_fwd_pidx[mi]) } } }
+            }
+            for kp in kps {
+              guard cbarg_by_k.get(fk + "|" + kp.to_string()) is Some(rules) else { continue }
+              let k_tgts : Array[String] = []; let k_fwds : Array[Int] = []; gather(kp, k_tgts, k_fwds)
+              if k_tgts.length() == 0 && k_fwds.length() == 0 { continue }
+              for rule in rules {
+                let (slot_k, d, xk) = rule; let x_tgts : Array[String] = []; let x_fwds : Array[Int] = []
+                if starts_with_str(xk, "$lit:") { sig_push_unique_str(x_tgts, slice_str(xk, 5, xk.length())) }
+                else { let xsep = sig_find_char(xk, 124, 0); if xsep > 0 && slice_str(xk, 0, xsep) == fk { gather(sig_parse_nonneg_int(slice_str(xk, xsep + 1, xk.length())), x_tgts, x_fwds) } }
+                if caller_idx >= 0 { for kf in k_fwds { for xf in x_fwds { add_cbarg(cfn + "|" + kf.to_string(), slot_k, d, cfn + "|" + xf.to_string()) }; for xt in x_tgts { add_cbarg(cfn + "|" + kf.to_string(), slot_k, d, "$lit:" + xt) } } }
+                let prop_rd = fn(rd : Int, is_any : Bool) -> Unit {
+                  for xt in x_tgts {
+                    if is_any {
+                      cbarg_mark_any(xt)
+                      let hk = if starts_with_str(xt, "$ret_od:") { xt } else { "$ret_od:" + xt }
+                      if !fn_key_idx.contains(hk) { let _ = ensure_od_hub(hk); outer_mw_changed = true }
+                      add_cbarg_edge(rev_u, is_fdef, hk)
+                    }
+                    else if rd == 0 { if fn_key_idx.get(xt) is Some(xi) { if mark_called_fn(xi) { outer_mw_changed = true }; add_cbarg_edge(rev_u, is_fdef, xt) } }
+                    else { let rt = cbarg_inst(rd, xt); if rt != "" { add_cbarg_edge(rev_u, is_fdef, rt) } }
+                  }
+                  if caller_idx >= 0 { for xf in x_fwds {
+                    let chg = if is_any { rpf_add_ar(cfn + "|" + xf.to_string()) } else if rd == 0 { if !fn_called_params[caller_idx].contains(xf) { fn_called_params[caller_idx].set(xf, true); cbarg_callp_dirty = true; true } else { false } } else { rpf_add_rd(cfn + "|" + xf.to_string(), rd) }
+                    if chg { if rd != 0 || is_any { rdepth_gen = rdepth_gen + 1 }; rwl_cb_gen = rwl_cb_gen + 1; outer_mw_changed = true }
+                  } }
+                }
+                for kt_raw in k_tgts {
+                  let k_idxs = sig_get_transitive_ret_targets_cached(kt_raw, fn_keys, fn_key_idx, method_name_to_idxs, fn_calls, fn_aliases, ret_graph_gen, tr_cache_gen, tr_cache)
+                  if k_idxs.length() == 0 && !starts_with_str(kt_raw, "__builtin__::") && kt_raw != "" { prop_rd(d, false); continue }
+                  for t2 in k_idxs {
+                  let tk = fn_keys[t2]; let tp = sig_slot_to_pidx(fn_pnames[t2], slot_k)
+                  if tp >= 0 {
+                    if cbarg_by_x.get(tk + "|" + tp.to_string()) is Some(xr) { for item in xr {
+                      let (okk, islot, id) = item
+                      if caller_idx >= 0 { for xf in x_fwds { add_cbarg(okk, islot, d + id, cfn + "|" + xf.to_string()) } }
+                      for xt in x_tgts { add_cbarg(okk, islot, d + id, "$lit:" + xt) }
+                    } }
+                    if d == 0 && fn_mut_writes.get(tk + "|" + tp.to_string()) is Some(ws) && ws.length() > 0 {
+                      for xt in x_tgts {
+                        let mut added = false
+                        for fk2 in fn_keys { if fk2 == xt || starts_with_str(fk2, xt + "$f") { if fn_key_idx.get(fk2) is Some(xidx) { for w in ws { if push_fn_call_u(xidx, w + "@0") { added = true } } } } }
+                        if added { rwl_cb_gen = rwl_cb_gen + 1; ret_graph_gen = ret_graph_gen + 1; outer_mw_changed = true }
+                      }
+                      if caller_idx >= 0 { for xf in x_fwds {
+                        let dk = cfn + "|" + xf.to_string()
+                        let dst = match fn_mut_writes.get(dk) { Some(a) => a; None => { let a : Array[String] = []; fn_mut_writes.set(dk, a); a } }
+                        let b = dst.length(); sig_union_str_array(dst, ws); if dst.length() > b { mut_writes_dirty = true; outer_mw_changed = true }
+                      } }
+                    }
+                  }
+                  let calls_s = sig_target_calls_slot(tk, slot_k, fn_keys, fn_key_idx, method_name_to_idxs, fn_pnames, fn_called_params, fn_unknown_callp)
+                  let any_s = sig_target_has_any_ret_depth(tk, slot_k, fn_keys, fn_key_idx, method_name_to_idxs, fn_pnames, fn_any_ret_depth)
+                  let rds : Array[Int] = []; sig_lookup_call_ret_depths(tk, slot_k, fn_keys, fn_key_idx, method_name_to_idxs, fn_pnames, fn_called_ret_depths, rds)
+                  if d == 65 || any_s { if calls_s || any_s || rds.length() > 0 { prop_rd(0, true) } } else { if calls_s { prop_rd(d, false) }; for dt in rds { prop_rd(d + dt, false) } }
+                }
+                }
+              }
+            }
+          }
+        }
+        cbarg_dirty = false
+        for ci3 in 0..<const_descs.length() { for desc in const_descs[ci3] { apply_call(-1, -(ci3 + 1), false, desc.target, Some(desc), []) } }
+        for fi3 in active_fdef_idxs.keys() { for desc in fdef_descs[fi3] { apply_call(-1, fi3, true, desc.target, Some(desc), []) } }
+        for fni3 in called_fn_list {
+          let fed = fn_fwd_edges[fni3]
+          for desc in sig_get_fn_descs(fn_calls, fn_descs, empty_strs, fni3) { apply_call(fni3, fni3, false, desc.target, Some(desc), fed) }
+          if fed.length() > 0 {
+            let seen_c : Map[String, Bool] = Map([])
+            for fe in fed {
+              let g1 = sig_find_char(fe, 62, 0); let g2 = if g1 > 0 { sig_find_char(fe, 62, g1 + 1) } else { -1 }
+              if g2 > g1 + 1 { let cal = slice_str(fe, g1 + 1, g2); if !seen_c.contains(cal) { seen_c.set(cal, true); apply_call(fni3, fni3, false, cal, None, fed) } }
+            }
+          }
+        }
+        if cbarg_dirty { outer_mw_changed = true }
+      }
+    }
+    if has_raw_od {
+      let sod = fn(rc : String) -> Unit {
+        if !rc.contains("$ret_od:") { return }
+        let d = sig_parse_call_desc(rc)
+        if starts_with_str(d.target, "$ret_od:") && !fn_key_idx.contains(d.target) { let _ = ensure_od_hub(d.target); outer_mw_changed = true }
+        for ct in d.cb_targets { if starts_with_str(ct, "$ret_od:") && !fn_key_idx.contains(ct) { let _ = ensure_od_hub(ct); outer_mw_changed = true } }
+      }
+      for fi_od in called_fn_list { for rc in fn_calls[fi_od] { sod(rc) } }
+      for fi_od in active_fdef_idxs.keys() { for rc in fdef_calls[fi_od] { sod(rc) } }
+      for ci_od in 0..<const_calls.length() { for rc in const_calls[ci_od] { sod(rc) } }
+    }
+    if od_hub_wl.length() > 0 && drain_od_hubs() { ret_graph_gen = ret_graph_gen + 1; rwl_cb_gen = rwl_cb_gen + 1; outer_mw_changed = true }
   }
 
   // Allocate shared callback closures before freezing the fdef offset.
@@ -4197,6 +4368,9 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
     for ds in const_descs { seed_any_ret_descs(ds) }
     let _ = drain_od_hubs()
   }
+  for ce in cbarg_rev_edges { if starts_with_str(ce.1, "$ret_od:") && !fn_key_idx.contains(ce.1) { let _ = ensure_od_hub(ce.1) } }
+  for ce in cbarg_fdef_rev_edges { if starts_with_str(ce.1, "$ret_od:") && !fn_key_idx.contains(ce.1) { let _ = ensure_od_hub(ce.1) } }
+  if od_hub_wl.length() > 0 { let _ = drain_od_hubs() }
   let n_nodes = n_fns + n_fdefs
   let fn_reach : Array[Array[Int]] = []
   let fn_ambig : Array[Bool] = []
@@ -4437,6 +4611,8 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
     }
     u = u + 1
   }
+  for ce in cbarg_rev_edges { let (cu, ct) = ce; if cu >= 0 && cu < n_fns && fn_key_idx.get(ct) is Some(ti) { sig_push_rev_edge(rev_edges, edge_stamp, cu, ti) } }
+  for ce in cbarg_fdef_rev_edges { let (fi, ct) = ce; let cu = n_fns + fi; if fi >= 0 && cu < n_nodes && fn_key_idx.get(ct) is Some(ti) { sig_push_rev_edge(rev_edges, edge_stamp, cu, ti) } }
 
   let prop_wl : Array[Int] = []
   let prop_in_wl : Array[Bool] = []
@@ -4839,6 +5015,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
       }
       j = j + 1
     }
+    for ce in cbarg_rev_edges { let (cu, ct) = ce; if cu == -(i + 1) && fn_key_idx.get(ct) is Some(ti) { if fn_ambig[ti] { has_ambiguous_method = true }; for dep_idx in fn_reach[ti] { if !seen.contains(dep_idx) { seen.set(dep_idx, true); deps[i].push(dep_idx); dependents[dep_idx].push(i); in_deg[i] = in_deg[i] + 1 } } } }
     i = i + 1
   }
 
@@ -5578,6 +5755,8 @@ fn sig_demand_const_aux_owner(line : String) -> String {
     if p1 > 12 {
       return slice_str(line, 12, p1)
     }
+  } else if starts_with_str(line, "#fcbarg ") {
+    let p1 = sig_find_char(line, 124, 8); if p1 > 8 { return slice_str(line, 8, p1) }
   } else if starts_with_str(line, "#fieldw ") || starts_with_str(line, "#fieldp ") {
     let p1 = sig_find_char(line, 124, 8)
     if p1 > 8 {
@@ -6376,6 +6555,7 @@ fn sig_demand_fn_uses_slot(
     starts_with_str(line, "#fdeffwd ") ||
     starts_with_str(line, "#fcbcall ") ||
     starts_with_str(line, "#fcbcallfwd ") ||
+    starts_with_str(line, "#fcbarg ") ||
     starts_with_str(line, "#fieldwp ") ||
     starts_with_str(line, "#fieldpp ") {
       let fslot = sig_demand_fdef_slot_of_line(line, fn_key)
@@ -7268,7 +7448,7 @@ pub fn compute_const_init_plan_from_pkg_tc_with_stats(
             }
           }
         }
-      } else if starts_with_str(line, "#fcbcall ") {
+      } else if starts_with_str(line, "#fcbcall ") || starts_with_str(line, "#fcbarg ") {
         ()
       } else if starts_with_str(line, "#fieldw ") || starts_with_str(line, "#fieldp ") {
         // Field writes/puts are only consumed when a reachable `fw:`/`fp:`/`cf?:` call exists,
@@ -7624,6 +7804,7 @@ fn sig_is_known_meta_line(line : String) -> Bool {
   starts_with_str(line, "#fcbfwd ") ||
   starts_with_str(line, "#fcbcall ") ||
   starts_with_str(line, "#fcbcallfwd ") ||
+  starts_with_str(line, "#fcbarg ") ||
   starts_with_str(line, "#fret ") ||
   starts_with_str(line, "#fieldw ") ||
   starts_with_str(line, "#fieldp ") ||
@@ -7651,6 +7832,7 @@ fn sig_is_known_meta_at(s : String, pos : Int, end : Int) -> Bool {
   sig_starts_with_at(s, pos, end, "#fieldw ") ||
   sig_starts_with_at(s, pos, end, "#fcbfwd ") ||
   sig_starts_with_at(s, pos, end, "#fcbcallfwd ") ||
+  sig_starts_with_at(s, pos, end, "#fcbarg ") ||
   sig_starts_with_at(s, pos, end, "#fcbcall ") ||
   sig_starts_with_at(s, pos, end, "#cdep ") ||
   sig_starts_with_at(s, pos, end, "#cfdef ") ||

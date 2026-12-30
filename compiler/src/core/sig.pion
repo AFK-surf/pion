@@ -1174,6 +1174,7 @@ struct SigCbState {
   cb_mut_fwds : Array[String]
   cb_param_calls : Array[String]
   cb_param_fwds : Array[String]
+  cb_param_args : Array[String]
   mut fdep_idx : Int
   mut fcallp_idx : Int
   mut fret_idx : Int
@@ -1226,6 +1227,7 @@ struct SigDepCtx {
   cb_mut_fwds : Array[String]
   cb_param_calls : Array[String]
   cb_param_fwds : Array[String]
+  cb_param_args : Array[String]
   escaped_cbs : Array[String]
   slot_mut_links : Array[String]
   mut slot_mut_links_seen : Map[String, Bool]
@@ -1508,6 +1510,7 @@ fn sig_dep_ctx_new(
     cb_mut_fwds: [],
     cb_param_calls: [],
     cb_param_fwds: [],
+    cb_param_args: [],
     escaped_cbs: [],
     slot_mut_links: [],
     slot_mut_links_seen: Map([]),
@@ -1570,7 +1573,8 @@ fn sig_cb_state_fp(st : SigCbState) -> Int {
     st.mut_param_fwds.length() +
     st.cb_mut_fwds.length() +
     st.cb_param_calls.length() +
-    st.cb_param_fwds.length()
+    st.cb_param_fwds.length() +
+    st.cb_param_args.length()
   let mpkeys = st.mut_param_writes.keys()
   let mut mpi = 0
   while mpi < mpkeys.length() {
@@ -1641,6 +1645,7 @@ fn sig_dep_ctx_reset(
   if ctx.cb_mut_fwds.length() > 0 { ctx.cb_mut_fwds.clear() }
   if ctx.cb_param_calls.length() > 0 { ctx.cb_param_calls.clear() }
   if ctx.cb_param_fwds.length() > 0 { ctx.cb_param_fwds.clear() }
+  if ctx.cb_param_args.length() > 0 { ctx.cb_param_args.clear() }
   if ctx.escaped_cbs.length() > 0 { ctx.escaped_cbs.clear() }
   if ctx.slot_mut_links.length() > 0 { ctx.slot_mut_links.clear() }
   if ctx.slot_mut_links_seen.length() > 32 { ctx.slot_mut_links_seen = Map([]) } else if ctx.slot_mut_links_seen.length() > 0 { ctx.slot_mut_links_seen.clear() }
@@ -1716,6 +1721,7 @@ fn sig_dep_ctx_child_for_cb(
     cb_mut_fwds: st.cb_mut_fwds,
     cb_param_calls: st.cb_param_calls,
     cb_param_fwds: st.cb_param_fwds,
+    cb_param_args: st.cb_param_args,
     escaped_cbs: [],
     slot_mut_links: parent.slot_mut_links,
     slot_mut_links_seen: parent.slot_mut_links_seen,
@@ -2586,6 +2592,37 @@ fn sig_mark_param_srcs_direct_call(psrcs : Array[String], ctx : SigDepCtx) -> Un
       }
     }
     i = i + 1
+  }
+}
+
+///|
+fn sig_record_cb_param_args(ctx : SigDepCtx, k_psrcs : Array[String], args : Array[Expr], bound : Map[String, Int]) -> Unit {
+  if k_psrcs.length() == 0 || args.length() == 0 { return }
+  let mut pos = 0
+  let emit = fn(sk : String, d : Int, xp : String) -> Unit {
+    for ks in k_psrcs { sig_push_unique_str(ctx.cb_param_args, ks + "|" + sk + "|" + sig_small_int_str(d) + "|" + xp) }
+  }
+  for raw_arg in args {
+    let (sk, a0) = match raw_arg { ENamedArg(an, _, e, _) => (an, e); e => { let s = "@c*" + sig_small_int_str(pos); pos = pos + 1; (s, e) } }
+    let inner = match a0 { EMutArg(x, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) => x; x => x }
+    if sig_is_trivial_value_expr(inner) { continue }
+    let xt : Array[String] = []; let xfwd : Array[Int] = []; let xps : Array[String] = []
+    let _ = sig_extract_callable_targets(inner, bound, ctx, xt, xfwd)
+    for xp in xfwd { if !ctx.param_noncallable.contains(xp) { emit(sk, 0, ctx.cur_fn_key + "|" + sig_small_int_str(xp)) } }
+    sig_collect_expr_param_srcs(inner, bound, ctx, xps)
+    for xp in xps {
+      let sep = sig_find_char(xp, 124, 0)
+      if !(sep > 0 && slice_str(xp, 0, sep) == ctx.cur_fn_key && ctx.param_noncallable.contains(sig_parse_nonneg_int(slice_str(xp, sep + 1, xp.length())))) { emit(sk, 0, xp) }
+    }
+    for t in xt {
+      let mut cur = t; let mut d = 0
+      while starts_with_str(cur, "$ret:") { d = d + 1; cur = slice_str(cur, 5, cur.length()) }
+      if starts_with_str(cur, "$retp:") {
+        let rest = slice_str(cur, 6, cur.length())
+        let td = sig_demand_find_last_char(rest, 126)
+        if td > 0 && td + 1 < rest.length() { emit(sk, d + 1, slice_str(rest, 0, td) + "|" + slice_str(rest, td + 1, rest.length())) }
+      }
+    }
   }
 }
 
@@ -4657,6 +4694,7 @@ fn sig_materialize_closure(
         cb_mut_fwds: [],
         cb_param_calls: [],
         cb_param_fwds: [],
+        cb_param_args: [],
         fdep_idx: -1,
         fcallp_idx: -1,
         fret_idx: -1,
@@ -4683,6 +4721,7 @@ fn sig_materialize_closure(
   let v_fwd_n = st.fwd_callp_list.length()
   let v_cb_pc_n = st.cb_param_calls.length()
   let v_cb_pf_n = st.cb_param_fwds.length()
+  let v_cb_pa_n = st.cb_param_args.length()
   let v_mw_n = st.mut_param_writes.length()
   let v_mf_n = st.mut_param_fwds.length()
   let v_cmw_n = st.cb_mut_writes.length()
@@ -4854,6 +4893,7 @@ fn sig_materialize_closure(
       st.fwd_callp_list.length() != v_fwd_n ||
       st.cb_param_calls.length() != v_cb_pc_n ||
       st.cb_param_fwds.length() != v_cb_pf_n ||
+      st.cb_param_args.length() != v_cb_pa_n ||
       st.mut_param_writes.length() != v_mw_n ||
       st.mut_param_fwds.length() != v_mf_n ||
       st.cb_mut_writes.length() != v_cmw_n ||
@@ -5152,6 +5192,9 @@ fn sig_extract_callable_targets(
           }
           EPath(q, m, _) => {
             sig_push_unique_str(out, "$ret:" + sig_path_callee(ctx, q, m, sp))
+            if ctx.has_tc && sig_rm_contains(ctx, sp, RM_TAG_CALL_PKG) {
+              sig_emit_pkg_ret_args(cargs, bound, ctx, out, fwd_params)
+            }
             return false
           }
           _ => ()
@@ -5327,7 +5370,7 @@ fn sig_extract_callable_targets(
       }
       false
     }
-    EMethodCall(recv, mname, _args, sp) => {
+    EMethodCall(recv, mname, cargs, sp) => {
       match sig_rm_get(ctx, sp, RM_TAG_BARE) {
         Some(rk) =>
           if starts_with_str(rk, "@field::") {
@@ -5486,6 +5529,9 @@ fn sig_extract_callable_targets(
             }
           } else {
             sig_push_unique_str(out, "$ret:" + rk)
+            if ctx.has_tc && sig_rm_contains(ctx, sp, RM_TAG_CALL_PKG) {
+              sig_emit_pkg_ret_args(cargs, bound, ctx, out, fwd_params)
+            }
           }
         None => {
           sig_push_unique_str(out, "$ret:." + mname)
@@ -6226,6 +6272,49 @@ fn sig_is_forwarded_param_or_alias_arg(
 }
 
 ///|
+fn sig_emit_pkg_ret_args(cargs : Array[Expr], bound : Map[String, Int], ctx : SigDepCtx, out : Array[String], fwd_params : Array[Int]) -> Unit {
+  for carg in cargs {
+    let at : Array[String] = []; let afwd : Array[Int] = []; let aps : Array[String] = []
+    let _ = sig_extract_callable_targets(carg, bound, ctx, at, afwd)
+    for t in at {
+      sig_push_unique_str(out, "$ret:" + t); sig_push_unique_str(out, t)
+      let mut bt = t
+      while starts_with_str(bt, "$ret:") { bt = slice_str(bt, 5, bt.length()) }
+      if bt != "" && !starts_with_str(bt, "$ret_od:") && !starts_with_str(bt, "$param:") && !starts_with_str(bt, "$retp:") { sig_push_unique_str(out, "$ret_od:" + bt) }
+    }
+    for fp in afwd { sig_push_unique_str(out, "$retp:" + ctx.cur_fn_key + "~" + fp.to_string()); sig_add_unique_int(fwd_params, fp) }
+    sig_collect_expr_param_srcs(carg, bound, ctx, aps)
+    for ps in aps {
+      let sep = sig_find_char(ps, 124, 0)
+      if sep > 0 && sep + 1 < ps.length() {
+        let own = slice_str(ps, 0, sep); let pi = slice_str(ps, sep + 1, ps.length())
+        if !(own == ctx.cur_fn_key && ctx.param_noncallable.contains(sig_parse_nonneg_int(pi))) { sig_push_unique_str(out, "$retp:" + own + "~" + pi) }
+      }
+    }
+  }
+}
+
+///|
+fn sig_is_pure_param_fwd_arg(arg : Expr, bound : Map[String, Int], ctx : SigDepCtx) -> Bool {
+  if sig_is_forwarded_param_arg(arg, bound, ctx.param_idx, ctx.param_depth) { return true }
+  let mut inner = arg
+  while true {
+    match inner {
+      ENamedArg(_, _, x, _) | EMutArg(x, _) | EMove(x, _) => inner = x
+      _ => break
+    }
+  }
+  match inner {
+    EIdent(name, _) if sig_is_bound(bound, name) =>
+      match sig_local_callable_get_entry(bound, ctx, name) {
+        Some(e) => sig_entry_all_param_srcs(e, ctx).length() > 0 && e.targets.length() == 0 && e.cslots.length() == 0 && !e.cslot_unknown && e.slot_key == ""
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
 fn sig_is_no_dep_leaf(e : Expr) -> Bool {
   match e {
     EInt(_, _)
@@ -6654,6 +6743,7 @@ fn sig_collect_expr_deps(
           }
         }
         let mut has_known_target = false
+        let mut cbarg_k = false
         match callee {
           EIdent(cname, _) => {
             let tc_pkg_call = ctx.has_tc &&
@@ -6679,7 +6769,11 @@ fn sig_collect_expr_deps(
               has_known_target = true
             } else if pidx >= 0 {
               match ctx.param_callable.get(pidx) {
-                Some(true) => ctx.direct_callp.set(pidx, true)
+                Some(true) => {
+                  ctx.direct_callp.set(pidx, true)
+                  sig_record_cb_param_args(ctx, [ctx.cur_fn_key + "|" + sig_small_int_str(pidx)], args, bound)
+                  cbarg_k = true
+                }
                 Some(false) => {
                   has_known_target = true
                   let desc = sig_format_call_desc(cname, args, 0, bound, ctx)
@@ -6694,6 +6788,7 @@ fn sig_collect_expr_deps(
                 }
                 None => {
                   ctx.direct_callp.set(pidx, true)
+                  sig_record_cb_param_args(ctx, [ctx.cur_fn_key + "|" + sig_small_int_str(pidx)], args, bound)
                   if !ctx.has_tc {
                     let desc = sig_format_call_desc(cname, args, 0, bound, ctx)
                     if !calls.contains(desc) {
@@ -6730,6 +6825,8 @@ fn sig_collect_expr_deps(
                   let psrcs = sig_entry_all_param_srcs(entry, ctx)
                   if psrcs.length() > 0 {
                     sig_mark_param_srcs_direct_call(psrcs, ctx)
+                    sig_record_cb_param_args(ctx, psrcs, args, bound)
+                    if entry.targets.length() == 0 { cbarg_k = true }
                   }
                   if entry.targets.length() > 0 {
                     if entry.exact || entry.slot_key != "" {
@@ -6824,7 +6921,9 @@ fn sig_collect_expr_deps(
             w_binds.push(empty_binds)
           }
         }
-        if !has_known_target && args.length() > 0 {
+        let mut all_cbarg_fwd = cbarg_k
+        if all_cbarg_fwd { for a in args { if !sig_is_pure_param_fwd_arg(a, bound, ctx) { all_cbarg_fwd = false; break } } }
+        if !has_known_target && args.length() > 0 && !all_cbarg_fwd {
           let desc = sig_format_call_desc("?", args, 0, bound, ctx)
           if !calls.contains(desc) {
             calls.set(desc, true)
@@ -6834,8 +6933,8 @@ fn sig_collect_expr_deps(
         let mut i = args.length() - 1
         while i >= 0 {
           sig_mark_container_alias_dirty(args[i], bound, ctx)
-          if !has_known_target ||
-            !sig_is_forwarded_param_or_alias_arg(args[i], bound, ctx) {
+          if !((has_known_target && sig_is_forwarded_param_or_alias_arg(args[i], bound, ctx)) ||
+            (cbarg_k && sig_is_pure_param_fwd_arg(args[i], bound, ctx))) {
             w_kind.push(0)
             w_expr.push(args[i])
             w_binds.push(empty_binds)
