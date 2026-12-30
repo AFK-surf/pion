@@ -114,26 +114,64 @@ fn qbe_flat_elem_names(g : QbeGen, raw_ty : Ty) -> Array[String] {
 }
 
 ///|
+/// True when a tuple-destructuring binding `nm : ty` may borrow its slot value
+/// without retaining a fresh RC reference.
+fn qbe_pir_tuple_can_borrow(pe : PirEmit, nm : String, ty : Ty) -> Bool {
+  pir_needs_rc(pe.g, ty) &&
+    nm != "_" &&
+    !pe.mut_vars.contains(nm) &&
+    !pe.mut_param_set.contains(nm) &&
+    !pe.g.boxed_mut_vars.contains(nm) &&
+    !qbe_is_mut_pod_var(pe, nm)
+}
+
+///|
 /// Binds `names` from the 8 B slots at `base` (a heap tuple, or a flat array
-/// element read in place), retaining every RC slot it binds.
+/// element read in place), retaining every RC slot it binds unless borrowed
+/// via `borrow_anchor` or `borrow_ephemeral[i]`.
 fn qbe_pir_bind_tuple_slots(
   pe : PirEmit,
   base : String,
   es : Array[Ty],
   names : Array[String],
   tys : Array[Ty],
+  borrow_anchor~ : String = "",
+  borrow_ephemeral~ : Option[Array[Bool]] = None,
+  eph_cleanup~ : Option[Array[String]] = None,
 ) -> Unit {
   let g = pe.g
   let mut i = 0
   while i < names.length() && i < es.length() {
+    let nm = names[i]
+    let ty = tys[i]
     let fp = pir_off_ptr(g, base, i * 8)
     let fval = qbe_load_heap_slot(g, fp, es[i])
-    let (reg, owned) = qbe_coerce_val_ex(g, qval(fval, es[i]), tys[i], false)
-    if !owned && pir_needs_rc(g, tys[i]) {
-      qbe_rc_inc(g, reg, tys[i])
+    let (reg, owned) = qbe_coerce_val_ex(g, qval(fval, es[i]), ty, false)
+    let eph_ok = match (borrow_ephemeral, eph_cleanup) {
+      (Some(flags), Some(_)) => i < flags.length() && flags[i]
+      _ => false
     }
-    pir_bind_var(pe, names[i], tys[i], reg)
-    pir_register_rc_local(pe, names[i], tys[i], reg)
+    let can_borrow = !owned && qbe_pir_tuple_can_borrow(pe, nm, ty)
+    if can_borrow && eph_ok {
+      pir_bind_var(pe, nm, ty, reg)
+      pe.ephemeral_borrows.set(nm, true)
+      match eph_cleanup {
+        Some(cl) => cl.push(nm)
+        None => ()
+      }
+    } else if can_borrow && borrow_anchor.length() > 0 {
+      pir_bind_var(pe, nm, ty, reg)
+      pe.borrow_anchors.set(nm, borrow_anchor)
+      if borrow_anchor != "<const>" && borrow_anchor != "<mutex_borrow>" {
+        pe.pinned_borrow_anchors.set(borrow_anchor, true)
+      }
+    } else {
+      if !owned && pir_needs_rc(g, ty) {
+        qbe_rc_inc(g, reg, ty)
+      }
+      pir_bind_var(pe, nm, ty, reg)
+      pir_register_rc_local(pe, nm, ty, reg)
+    }
     i = i + 1
   }
 }
