@@ -318,10 +318,8 @@ fn pir_elim_early_returns_from(
         return Some(LBlock::{ stmts: out, tail: Some(LVar(rname, ret_ty)) })
       }
       LSMatch(_, _, arms, _, _) => {
-        let mut j = 0
-        while j < arms.length() {
-          if pir_block_any_stmt(arms[j].body, PIR_BLK_HAS_RETURN, "") { return None }
-          j = j + 1
+        for arm in arms {
+          if pir_block_any_stmt(arm.body, PIR_BLK_HAS_RETURN, "") { return None }
         }
         out.push(stmts[i])
       }
@@ -741,14 +739,12 @@ fn pir_ast_pat_has_const(tc : TypeChecker, pat : Pattern, locals : Array[String]
     PWild(_) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) => false
     PIdent(name, _) => { if name != "_" { bound_out.push(name) }; false }
     PTuple(subs, _) => {
-      let mut i = 0
-      while i < subs.length() { if pir_ast_pat_has_const(tc, subs[i], locals, bound_out) { return true }; i = i + 1 }
+      for sub in subs { if pir_ast_pat_has_const(tc, sub, locals, bound_out) { return true } }
       false
     }
     PVariant(en, vn, subs, explicit_ctor, _) => {
       if en == "" && !explicit_ctor && subs.length() == 0 && tc.consts.contains(vn) { return true }
-      let mut i = 0
-      while i < subs.length() { if pir_ast_pat_has_const(tc, subs[i], locals, bound_out) { return true }; i = i + 1 }
+      for sub in subs { if pir_ast_pat_has_const(tc, sub, locals, bound_out) { return true } }
       false
     }
   }
@@ -761,19 +757,16 @@ fn pir_ast_expr_has_const(tc : TypeChecker, e : Expr, locals : Array[String]) ->
     EUnary(_, x, _) | ETry(x, _) | EAs(x, _, _) | EField(x, _, _) | ENamedArg(_, _, x, _) => pir_ast_expr_has_const(tc, x, locals)
     EBinary(_, l, r, _) | EIndex(l, r, _) => pir_ast_expr_has_const(tc, l, locals) || pir_ast_expr_has_const(tc, r, locals)
     EArrayLit(es, _) | ETuple(es, _) => {
-      let mut i = 0
-      while i < es.length() { if pir_ast_expr_has_const(tc, es[i], locals) { return true }; i = i + 1 }
+      for ex in es { if pir_ast_expr_has_const(tc, ex, locals) { return true } }
       false
     }
     EStructLit(_, _, fs, _) => {
-      let mut i = 0
-      while i < fs.length() { if pir_ast_expr_has_const(tc, fs[i].value, locals) { return true }; i = i + 1 }
+      for f in fs { if pir_ast_expr_has_const(tc, f.value, locals) { return true } }
       false
     }
     ECall(c, args, _) | EMethodCall(c, _, args, _) => {
       if pir_ast_expr_has_const(tc, c, locals) { return true }
-      let mut i = 0
-      while i < args.length() { if pir_ast_expr_has_const(tc, args[i], locals) { return true }; i = i + 1 }
+      for a in args { if pir_ast_expr_has_const(tc, a, locals) { return true } }
       false
     }
     EBlock(ss, _) => pir_ast_stmts_has_const(tc, ss, locals)
@@ -782,21 +775,17 @@ fn pir_ast_expr_has_const(tc : TypeChecker, e : Expr, locals : Array[String]) ->
       (match eo { Some(el) => pir_ast_expr_has_const(tc, el, locals); None => false })
     EMatch(sc, arms, _) => {
       if pir_ast_expr_has_const(tc, sc, locals) { return true }
-      let mut i = 0
-      while i < arms.length() {
-        let arm = arms[i]
+      for arm in arms {
         let saved = locals.length()
         let bound : Array[String] = []
         let mut hit = pir_ast_pat_has_const(tc, arm.pat, locals, bound)
-        let mut bi = 0
-        while !hit && bi < bound.length() { locals.push(bound[bi]); bi = bi + 1 }
         if !hit {
+          locals.extend(bound)
           hit = match arm.guard_expr { Some(ge) => pir_ast_expr_has_const(tc, ge, locals); None => false }
         }
         if !hit { hit = pir_ast_expr_has_const(tc, arm.body, locals) }
         xpkg_locals_pop_to(locals, saved)
         if hit { return true }
-        i = i + 1
       }
       false
     }
@@ -807,9 +796,8 @@ fn pir_ast_expr_has_const(tc : TypeChecker, e : Expr, locals : Array[String]) ->
 ///|
 fn pir_ast_stmts_has_const(tc : TypeChecker, stmts : Array[Stmt], locals : Array[String]) -> Bool {
   let saved = locals.length()
-  let mut i = 0
-  while i < stmts.length() {
-    let hit = match stmts[i] {
+  for st in stmts {
+    let hit = match st {
       SLet(n, _, _, init, _) => { let h = pir_ast_expr_has_const(tc, init, locals); locals.push(n); h }
       SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => pir_ast_expr_has_const(tc, l, locals) || pir_ast_expr_has_const(tc, r, locals)
       SExpr(e, _) => pir_ast_expr_has_const(tc, e, locals)
@@ -818,7 +806,6 @@ fn pir_ast_stmts_has_const(tc : TypeChecker, stmts : Array[Stmt], locals : Array
       _ => false
     }
     if hit { xpkg_locals_pop_to(locals, saved); return true }
-    i = i + 1
   }
   xpkg_locals_pop_to(locals, saved)
   false
@@ -1159,11 +1146,7 @@ fn pir_opt_inline_block_in(
           ctx.next_id = ctx.next_id + 1
           let reduced_rest = pir_beta_reduce_block(ctx, rest_blk, local_clo_subst)
           let opt_rest = pir_opt_inline_block_in(ctx, reduced_rest, cur_mut_vars, loop_depth, norm_active)
-          let mut oi = 0
-          while oi < opt_rest.stmts.length() {
-            out.push(opt_rest.stmts[oi])
-            oi = oi + 1
-          }
+          out.extend(opt_rest.stmts)
           return LBlock::{ stmts: out, tail: opt_rest.tail }
         }
         out.push(blk.stmts[i])
@@ -1395,18 +1378,10 @@ fn pir_collect_clo_caps_expr(
       pir_collect_clo_caps_expr(el, mut_vars, if_dest_writes, clo_caps)
     }
     LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
-      let mut i = 0
-      while i < es.length() {
-        pir_collect_clo_caps_expr(es[i], mut_vars, if_dest_writes, clo_caps)
-        i = i + 1
-      }
+      for ex in es { pir_collect_clo_caps_expr(ex, mut_vars, if_dest_writes, clo_caps) }
     }
     LClosure(_, _, caps, cbody, _, _) => {
-      let mut i = 0
-      while i < caps.length() {
-        clo_caps.set(caps[i].0, true)
-        i = i + 1
-      }
+      for cap in caps { clo_caps.set(cap.0, true) }
       pir_collect_mut_vars_block(cbody, mut_vars, if_dest_writes, clo_caps)
     }
   }
@@ -1428,22 +1403,32 @@ fn pir_collect_mut_vars_block(
   body_flags~ : Array[Bool] = [],
 ) -> Unit {
   let has_flags = body_flags.length() >= 3
+  let is_add = fn(e : LExpr) -> Bool { match e { LBin("+", _, _, ty) => match ty { TInt | TInt64 | TUInt | TUInt64 => true; _ => false }; _ => false } }
+  let has_nested_add = fn(e : LExpr) -> Bool {
+    match e { LBin("+", l, r, ty) => match ty { TInt | TInt64 | TUInt | TUInt64 => match l { LBin("+", _, _, _) => true; _ => match r { LBin("+", _, _, _) => true; _ => false } }; _ => false }; _ => false }
+  }
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(_, _, e) => { if has_flags && (e is LTuple(_, _) || e is LTupleGet(_, _, _) || e is LVar(_, _)) { body_flags[2] = true }; pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps) }
+      LSLet(nm, _, e) => {
+        if has_flags {
+          if e is LTuple(_, _) || e is LTupleGet(_, _, _) || e is LVar(_, _) { body_flags[2] = true }
+          let nxt_e = if i + 1 < blk.stmts.length() { match blk.stmts[i + 1] { LSLet(_, _, ne) | LSAssign(_, ne) | LSReturn(ne) => Some(ne); _ => None } } else { blk.tail }
+          if has_nested_add(e) || (nm.length() > 0 && nm != "_" && is_add(e) && (match nxt_e { Some(ne) => is_add(ne) && l_expr_mentions(ne, nm); None => false })) { body_flags[1] = true }
+        }
+        pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
+      }
       LSLetTuple(_, _, e) => { if has_flags { body_flags[2] = true }; pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps) }
       LSAssign(name, e) => {
+        if has_flags && has_nested_add(e) { body_flags[1] = true }
         mut_vars.set(name, true)
         pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
       }
       LSSetField(_, _, _, _, e) => pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
       LSCall(dest, _, callee, args, mut_outs, is_assign, _) => {
         if is_assign && dest.length() > 0 { mut_vars.set(dest, true) }
-        let mut mi = 0
-        while mi < mut_outs.length() {
-          if mut_outs[mi].length() > 0 { mut_vars.set(mut_outs[mi], true) }
-          mi = mi + 1
+        for mo in mut_outs {
+          if mo.length() > 0 { mut_vars.set(mo, true) }
         }
         match callee {
           CItem(_, _, _) => if has_flags { body_flags[0] = true }
@@ -1472,12 +1457,10 @@ fn pir_collect_mut_vars_block(
           _ => ()
         }
         if !inlined_scope {
-          let mut ai = 0
-          while ai < args.length() {
-            match args[ai] {
+          for arg in args {
+            match arg {
               AVal(ae) | AMut(ae) => pir_collect_clo_caps_expr(ae, mut_vars, if_dest_writes, clo_caps)
             }
-            ai = ai + 1
           }
         }
       }
@@ -1498,10 +1481,8 @@ fn pir_collect_mut_vars_block(
           if_dest_writes.set(dest, prev + 1)
           if prev >= 1 { mut_vars.set(dest, true) }
         }
-        let mut j = 0
-        while j < arms.length() {
-          pir_collect_mut_vars_block(arms[j].body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
-          j = j + 1
+        for arm in arms {
+          pir_collect_mut_vars_block(arm.body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
         }
       }
       LSLoop(body) => {
@@ -1510,13 +1491,23 @@ fn pir_collect_mut_vars_block(
         // `if` still use `phi` (each iteration dominates its own uses).
         pir_collect_mut_vars_block(body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
       }
-      LSReturn(e) | LSAssert(e, _, _) =>
+      LSReturn(e) => {
+        if has_flags && has_nested_add(e) { body_flags[1] = true }
+        pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
+      }
+      LSAssert(e, _, _) =>
         pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
       _ => ()
     }
     i = i + 1
   }
-  match blk.tail { Some(te) => pir_collect_clo_caps_expr(te, mut_vars, if_dest_writes, clo_caps); None => () }
+  match blk.tail {
+    Some(te) => {
+      if has_flags && has_nested_add(te) { body_flags[1] = true }
+      pir_collect_clo_caps_expr(te, mut_vars, if_dest_writes, clo_caps)
+    }
+    None => ()
+  }
 }
 
 ///|
@@ -1552,19 +1543,7 @@ fn pir_parse_shift_call(s : LStmt, mut_vars : Map[String, Bool]) -> Option[(Stri
           if mut_vars.contains(xname) {
             None
           } else {
-            Some(
-              (
-                dest,
-                PirShiftInfo::{
-                  is_shl: is_shl,
-                  var_name: xname,
-                  var_ty: ty,
-                  count: cexpr,
-                  bits: bits,
-                  ns: ns,
-                },
-              ),
-            )
+            Some((dest, PirShiftInfo::{ is_shl: is_shl, var_name: xname, var_ty: ty, count: cexpr, bits: bits, ns: ns }))
           }
         _ => None
       }
@@ -1710,6 +1689,35 @@ fn af_opt_cmp3_level(stmts : Array[LStmt], tail : Option[LExpr], mut_vars : Map[
 }
 
 fn pir_opt_rotate_block(blk : LBlock, mut_vars : Map[String, Bool]) -> LBlock {
+  let same_int_ty = fn(a : Ty, b : Ty) -> Bool {
+    match (a, b) { (TInt, TInt) | (TInt64, TInt64) | (TUInt, TUInt) | (TUInt64, TUInt64) => true; _ => false }
+  }
+  let is_atom = fn(x : LExpr) -> Bool { x is LVar(_, _) || x is LLit(_, _, _) }
+  let indep = fn(x : LExpr, dep : LExpr, tgt : String) -> Bool {
+    match x { LLit(_, _, _) => true; LVar(v, _) => v != tgt && !l_expr_mentions(dep, v); _ => false }
+  }
+  // Reassociate wrapping int `(dep + e1) + e2` (and symmetric forms) to `(e1 + e2) + dep`
+  // so `e1 + e2` leaves the dep chain and ARM64 QBE fuses `mul` + outer `add` into `madd`.
+  let reassoc_add = fn(e : LExpr, tgt : String) -> Option[LExpr] {
+    match e {
+      LBin("+", l, r, ty) if same_int_ty(ty, ty) => {
+        let pair = match (l, r) { (LBin("+", a, b, ity), z) | (z, LBin("+", a, b, ity)) if same_int_ty(ty, ity) && is_atom(z) => Some((a, b, z)); _ => None }
+        match pair {
+          Some((a, b, e2)) if same_int_ty(l_expr_ty(a), ty) && same_int_ty(l_expr_ty(b), ty) && same_int_ty(l_expr_ty(e2), ty) => {
+            let ok = fn(d : LExpr, c : LExpr) -> Bool {
+              is_atom(c) && indep(c, d, tgt) && indep(e2, d, tgt) && (!is_atom(d) || (tgt.length() > 0 && (match d { LVar(dv, _) => dv == tgt; _ => false })))
+            }
+            if ok(a, b) { Some(LBin("+", LBin("+", b, e2, ty), a, ty)) } else if ok(b, a) { Some(LBin("+", LBin("+", a, e2, ty), b, ty)) } else { None }
+          }
+          _ => None
+        }
+      }
+      _ => None
+    }
+  }
+  let wrap_stmt = fn(st : LStmt, e : LExpr) -> LStmt {
+    match st { LSLet(v, vt, _) => LSLet(v, vt, e); LSAssign(v, _) => LSAssign(v, e); _ => LSReturn(e) }
+  }
   let out_stmts : Array[LStmt] = []
   let n = blk.stmts.length()
   let mut i = 0
@@ -1718,47 +1726,53 @@ fn pir_opt_rotate_block(blk : LBlock, mut_vars : Map[String, Bool]) -> LBlock {
     // Check adjacent shift pair followed immediately by a fusing consumer.
     if i + 1 < n {
       match (pir_parse_shift_call(blk.stmts[i], mut_vars), pir_parse_shift_call(blk.stmts[i + 1], mut_vars)) {
-        (Some((d0, s0)), Some((d1, s1))) => {
+        (Some((d0, s0)), Some((d1, s1))) =>
           if i + 2 == n {
             match new_tail {
-              Some(te) =>
-                match pir_try_fuse_rotate_expr(te, d0, s0, d1, s1, mut_vars) {
-                  Some(fused) => {
-                    new_tail = Some(fused)
-                    i = i + 2
-                    continue
-                  }
-                  None => ()
-                }
+              Some(te) => if pir_try_fuse_rotate_expr(te, d0, s0, d1, s1, mut_vars) is Some(fused) { new_tail = Some(fused); i = i + 2; continue }
               None => ()
             }
           } else {
             let nxt = blk.stmts[i + 2]
-            let fused_stmt : Option[LStmt] = match nxt {
-              LSLet(v, vt, ve) =>
-                match pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) { Some(fe) => Some(LSLet(v, vt, fe)); None => None }
-              LSAssign(v, ve) =>
-                match pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) { Some(fe) => Some(LSAssign(v, fe)); None => None }
-              LSReturn(ve) =>
-                match pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) { Some(fe) => Some(LSReturn(fe)); None => None }
-              _ => None
-            }
-            match fused_stmt {
-              Some(fs) => {
-                out_stmts.push(fs)
-                i = i + 3
-                continue
-              }
-              None => ()
+            match nxt {
+              LSLet(_, _, ve) | LSAssign(_, ve) | LSReturn(ve) =>
+                if pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) is Some(fe) { out_stmts.push(wrap_stmt(nxt, fe)); i = i + 3; continue }
+              _ => ()
             }
           }
-        }
         _ => ()
       }
     }
-    out_stmts.push(pir_map_blocks(blk.stmts[i], fn(b) { pir_opt_rotate_block(b, mut_vars) }))
+    // Check adjacent single-use ANF wrapping add pair: `let t = dep + e1; dst = t + e2`.
+    match blk.stmts[i] {
+      LSLet(t, lty, te) if t.length() > 0 && t != "_" && !mut_vars.contains(t) && (match te { LBin("+", _, _, ty) => same_int_ty(lty, ty); _ => false }) => {
+        let cons = if i + 1 == n {
+          match new_tail { Some(ve) => Some((ve, "", true)); None => None }
+        } else {
+          match blk.stmts[i + 1] { LSLet(_, _, ve) | LSReturn(ve) => Some((ve, "", false)); LSAssign(v, ve) => Some((ve, v, false)); _ => None }
+        }
+        match cons {
+          Some((ve, tgt, is_tail)) if is_tail || !pir_block_mentions_from(blk.stmts, i + 2, new_tail, t) =>
+            match ve {
+              LBin("+", LVar(tn, lvt), z, vty) | LBin("+", z, LVar(tn, lvt), vty)
+                if tn == t && same_int_ty(lty, lvt) && same_int_ty(lty, vty) && is_atom(z) && (match z { LVar(v2, _) => v2 != t; _ => true }) =>
+                if reassoc_add(LBin("+", te, z, lty), tgt) is Some(fe) {
+                  if is_tail { new_tail = Some(fe); i = i + 1 } else { out_stmts.push(wrap_stmt(blk.stmts[i + 1], fe)); i = i + 2 }
+                  continue
+                }
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+    let st = blk.stmts[i]
+    let rs = match st { LSLet(_, _, ve) | LSReturn(ve) => reassoc_add(ve, ""); LSAssign(v, ve) => reassoc_add(ve, v); _ => None }
+    out_stmts.push(match rs { Some(fe) => wrap_stmt(st, fe); None => pir_map_blocks(st, fn(b) { pir_opt_rotate_block(b, mut_vars) }) })
     i = i + 1
   }
+  match new_tail { Some(te) => if reassoc_add(te, "") is Some(fe) { new_tail = Some(fe) }; None => () }
   new_tail = af_opt_cmp3_level(out_stmts, new_tail, mut_vars)
   LBlock::{ stmts: out_stmts, tail: new_tail }
 }
@@ -1788,12 +1802,10 @@ fn pir_stmt_mentions_var(s : LStmt, v : String) -> Bool {
         CClosure(fe) => if l_expr_mentions(fe, v) { return true }
         _ => ()
       }
-      let mut i = 0
-      while i < args.length() {
-        match args[i] {
+      for arg in args {
+        match arg {
           AVal(e) | AMut(e) => if l_expr_mentions(e, v) { return true }
         }
-        i = i + 1
       }
       false
     }
@@ -1803,10 +1815,8 @@ fn pir_stmt_mentions_var(s : LStmt, v : String) -> Bool {
       pir_block_mentions_from(eb.stmts, 0, eb.tail, v)
     LSMatch(sc, _, arms, _, _) => {
       if l_expr_mentions(sc, v) { return true }
-      let mut i = 0
-      while i < arms.length() {
-        if pir_block_mentions_from(arms[i].body.stmts, 0, arms[i].body.tail, v) { return true }
-        i = i + 1
+      for arm in arms {
+        if pir_block_mentions_from(arm.body.stmts, 0, arm.body.tail, v) { return true }
       }
       false
     }
@@ -1890,10 +1900,8 @@ fn pir_pat_binds_var(p : LPat, v : String) -> Bool {
     LPWild | LPBool(_) => false
     LPVar(n, _) => n == v
     LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
-      let mut i = 0
-      while i < subs.length() {
-        if pir_pat_binds_var(subs[i], v) { return true }
-        i = i + 1
+      for sub in subs {
+        if pir_pat_binds_var(sub, v) { return true }
       }
       false
     }
@@ -2406,11 +2414,7 @@ fn pir_loop_scan_pat_binds(
       if loop_fresh.length() > 0 { loop_fresh.remove(n) }
     }
     LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
-      let mut i = 0
-      while i < subs.length() {
-        pir_loop_scan_pat_binds(subs[i], outer_ssa, shadowed, loop_fresh)
-        i = i + 1
-      }
+      for sub in subs { pir_loop_scan_pat_binds(sub, outer_ssa, shadowed, loop_fresh) }
     }
   }
 }
@@ -2958,10 +2962,8 @@ fn pir_expr_unroll4_safe(g : QbeGen, e : LExpr) -> Bool {
         !starts_with_str(pn, "Pion.I8.") {
         return false
       }
-      let mut i = 0
-      while i < args.length() {
-        if !pir_expr_unroll4_safe(g, args[i]) { return false }
-        i = i + 1
+      for a in args {
+        if !pir_expr_unroll4_safe(g, a) { return false }
       }
       true
     }

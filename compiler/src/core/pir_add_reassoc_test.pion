@@ -1,0 +1,146 @@
+// Unit tests for wrapping integer addition reassociation in `pir_opt_rotate_block`.
+
+///|
+fn reassoc_is_grouped(e : LExpr, e1 : String, e2 : String, dep_is_bin_mul : Bool, ty : Ty) -> Bool {
+  match e {
+    LBin("+", LBin("+", LVar(a, _), LVar(b, _), ity), dep, oty) =>
+    a == e1 && b == e2 && ty_compat_eq(ity, ty) && ty_compat_eq(oty, ty) &&
+    (if dep_is_bin_mul { match dep { LBin("*", _, _, _) => true; _ => false } } else { match dep { LVar(_, _) => true; _ => false } })
+    _ => false
+  }
+}
+
+///|
+test "pir_add_reassoc: nested and symmetric wrapping int types" {
+  let sp = span_empty()
+  let mut_x : Map[String, Bool] = Map([("x", true)])
+  for ty in [TInt, TInt64, TUInt, TUInt64] {
+    let x = LVar("x", ty)
+    let k = LLit(l_lit_kind(ty), "7", ty)
+    let i = LVar("i", ty)
+    let id = LVar("id", ty)
+    let dep = LBin("*", x, k, ty)
+
+    // (dep + i) + id -> (i + id) + dep
+    let b1 = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", dep, i, ty), id, ty))], tail: None }, mut_x)
+    assert_true(match b1.stmts[0] { LSAssign("x", rhs) => reassoc_is_grouped(rhs, "i", "id", true, ty); _ => false }, "nested left-assoc")
+
+    // (i + dep) + id -> (i + id) + dep
+    let b2 = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", i, dep, ty), id, ty))], tail: None }, mut_x)
+    assert_true(match b2.stmts[0] { LSAssign("x", rhs) => reassoc_is_grouped(rhs, "i", "id", true, ty); _ => false }, "nested inner-right")
+
+    // id + (dep + i) -> (i + id) + dep
+    let b3 = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", id, LBin("+", dep, i, ty), ty))], tail: None }, mut_x)
+    assert_true(match b3.stmts[0] { LSAssign("x", rhs) => reassoc_is_grouped(rhs, "i", "id", true, ty); _ => false }, "nested right-assoc")
+
+    // id + (i + dep) -> (i + id) + dep
+    let b4 = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", id, LBin("+", i, dep, ty), ty))], tail: None }, mut_x)
+    assert_true(match b4.stmts[0] { LSAssign("x", rhs) => reassoc_is_grouped(rhs, "i", "id", true, ty); _ => false }, "nested both-right")
+
+    // Loop-carried plain add: x = (x + i) + id -> (i + id) + x, and idempotent second pass.
+    let b5 = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", x, i, ty), id, ty))], tail: None }, mut_x)
+    assert_true(match b5.stmts[0] { LSAssign("x", rhs) => reassoc_is_grouped(rhs, "i", "id", false, ty); _ => false }, "loop-carried var")
+    let b5b = pir_opt_rotate_block(b5, mut_x)
+    assert_true(match b5b.stmts[0] { LSAssign("x", rhs) => reassoc_is_grouped(rhs, "i", "id", false, ty); _ => false }, "idempotent")
+
+    // ANF two-statement single-use: let t = dep + i; x = t + id -> x = (i + id) + dep
+    let anf = pir_opt_rotate_block(LBlock::{ stmts: [LSLet("t", ty, LBin("+", dep, i, ty)), LSAssign("x", LBin("+", LVar("t", ty), id, ty))], tail: None }, mut_x)
+    assert_true(anf.stmts.length() == 1 && (match anf.stmts[0] { LSAssign("x", rhs) => reassoc_is_grouped(rhs, "i", "id", true, ty); _ => false }), "anf assign")
+
+    // ANF symmetric consumer + tail: let t = i + dep; id + t -> (i + id) + dep
+    let anf_t = pir_opt_rotate_block(LBlock::{ stmts: [LSLet("t", ty, LBin("+", i, dep, ty))], tail: Some(LBin("+", id, LVar("t", ty), ty)) }, mut_x)
+    assert_true(anf_t.stmts.length() == 0 && (match anf_t.tail { Some(te) => reassoc_is_grouped(te, "i", "id", true, ty); None => false }), "anf tail")
+
+    // ANF into LSReturn
+    let anf_r = pir_opt_rotate_block(LBlock::{ stmts: [LSLet("t", ty, LBin("+", dep, i, ty)), LSReturn(LBin("+", LVar("t", ty), id, ty))], tail: None }, mut_x)
+    assert_true(anf_r.stmts.length() == 1 && (match anf_r.stmts[0] { LSReturn(re) => reassoc_is_grouped(re, "i", "id", true, ty); _ => false }), "anf return")
+  }
+  let _ = sp
+}
+
+///|
+test "pir_add_reassoc: negative guards (float/double, multi-use, mutation, side effects, target dep)" {
+  let sp = span_empty()
+  let mut_x : Map[String, Bool] = Map([("x", true)])
+
+  // Float / Double must never be reassociated.
+  for ty in [TFloat, TDouble] {
+    let x = LVar("x", ty)
+    let k = LLit(l_lit_kind(ty), "1.5", ty)
+    let i = LVar("i", ty)
+    let id = LVar("id", ty)
+    let dep = LBin("*", x, k, ty)
+    let out = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", dep, i, ty), id, ty))], tail: None }, mut_x)
+    assert_true(match out.stmts[0] { LSAssign("x", LBin("+", LBin("+", LBin("*", _, _, _), LVar("i", _), _), LVar("id", _), _)) => true; _ => false }, "fp untouched")
+  }
+
+  let ty = TUInt64
+  let x = LVar("x", ty)
+  let i = LVar("i", ty)
+  let id = LVar("id", ty)
+  let dep = LBin("*", x, LLit("uint64", "7", ty), ty)
+
+  // Multi-use ANF temp `t` must not be eliminated/reordered.
+  let multi = pir_opt_rotate_block(LBlock::{ stmts: [LSLet("t", ty, LBin("+", dep, i, ty)), LSAssign("x", LBin("+", LVar("t", ty), id, ty)), LSReturn(LVar("t", ty))], tail: None }, mut_x)
+  assert_true(multi.stmts.length() == 3, "multi-use untouched")
+
+  // Intervening mutation of `i` between `let t = ...` and `x = t + id` must not fuse.
+  let inter = pir_opt_rotate_block(LBlock::{ stmts: [LSLet("t", ty, LBin("+", dep, i, ty)), LSAssign("i", LLit("uint64", "9", ty)), LSAssign("x", LBin("+", LVar("t", ty), id, ty))], tail: None }, mut_x)
+  assert_true(inter.stmts.length() == 3, "intervening write untouched")
+
+  // Self-target operand `x` inside `e1` or `e2` must not be pulled into `(e1 + e2)`.
+  let dep_x = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", dep, x, ty), id, ty))], tail: None }, mut_x)
+  assert_true(match dep_x.stmts[0] { LSAssign("x", LBin("+", LBin("+", LBin("*", _, _, _), LVar("x", _), _), LVar("id", _), _)) => true; _ => false }, "target dep untouched")
+
+  // Operand mentioned in `dep` must not be reassociated.
+  let dep_a = LBin("*", LVar("a", ty), LLit("uint64", "3", ty), ty)
+  let mention = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("y", LBin("+", LBin("+", dep_a, LVar("a", ty), ty), id, ty))], tail: None }, Map([("y", true)]))
+  assert_true(match mention.stmts[0] { LSAssign("y", LBin("+", LBin("+", LBin("*", _, _, _), LVar("a", _), _), LVar("id", _), _)) => true; _ => false }, "dep mention untouched")
+
+  // Non-atom / potentially panicking operand (`LPure` / `LField` / `LBin`) must not be reassociated.
+  let div_e = LBin("/", LVar("a", ty), LVar("b", ty), ty)
+  let nonatom = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", dep, div_e, ty), id, ty))], tail: None }, mut_x)
+  assert_true(match nonatom.stmts[0] { LSAssign("x", LBin("+", LBin("+", LBin("*", _, _, _), LBin("/", _, _, _), _), LVar("id", _), _)) => true; _ => false }, "div operand untouched")
+
+  let fld_e = LField(LVar("s", TStruct("S", [])), "f", TStruct("S", []), ty)
+  let nonatom2 = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", dep, i, ty), fld_e, ty))], tail: None }, mut_x)
+  assert_true(match nonatom2.stmts[0] { LSAssign("x", LBin("+", LBin("+", LBin("*", _, _, _), LVar("i", _), _), LField(_, _, _, _), _)) => true; _ => false }, "field operand untouched")
+
+  // Mixed types (outer TUInt64, inner TInt64) must not be reassociated.
+  let mixed = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", LVar("x", TInt64), LVar("i", TInt64), TInt64), id, TUInt64))], tail: None }, mut_x)
+  assert_true(match mixed.stmts[0] { LSAssign("x", LBin("+", LBin("+", _, _, TInt64), LVar("id", TUInt64), TUInt64)) => true; _ => false }, "mixed type untouched")
+
+  // Mutable ANF temp `t` must not be eliminated.
+  let mut_t : Map[String, Bool] = Map([("x", true), ("t", true)])
+  let mt = pir_opt_rotate_block(LBlock::{ stmts: [LSLet("t", ty, LBin("+", dep, i, ty)), LSAssign("x", LBin("+", LVar("t", ty), id, ty))], tail: None }, mut_t)
+  assert_true(mt.stmts.length() == 2, "mut temp untouched")
+
+  // `body_flags[1]` triggers even without shifts.
+  let flags = [false, false, false]
+  pir_collect_mut_vars_block(
+    LBlock::{ stmts: [LSAssign("x", LBin("+", LBin("+", dep, i, ty), id, ty))], tail: None },
+    Map([]), Map([]), Map([]), body_flags=flags,
+  )
+  assert_true(flags[1], "nested add sets body_flags[1]")
+  let flags_anf = [false, false, false]
+  pir_collect_mut_vars_block(
+    LBlock::{ stmts: [LSLet("t", ty, LBin("+", dep, i, ty)), LSAssign("x", LBin("+", LVar("t", ty), id, ty))], tail: None },
+    Map([]), Map([]), Map([]), body_flags=flags_anf,
+  )
+  assert_true(flags_anf[1], "anf add sets body_flags[1]")
+  let flags_simple = [false, false, false]
+  pir_collect_mut_vars_block(
+    LBlock::{ stmts: [LSAssign("i", LBin("+", i, LLit("uint64", "1", ty), ty))], tail: None },
+    Map([]), Map([]), Map([]), body_flags=flags_simple,
+  )
+  assert_true(!flags_simple[1], "simple increment keeps body_flags[1] false")
+
+  // Compile-time check for `LSCall` untouched on `t + t`.
+  let tt = pir_opt_rotate_block(LBlock::{ stmts: [LSLet("t", ty, LBin("+", dep, i, ty)), LSAssign("x", LBin("+", LVar("t", ty), LVar("t", ty), ty))], tail: None }, mut_x)
+  assert_true(tt.stmts.length() == 2, "t + t untouched")
+
+  // Non-wrapping String add must not be reassociated.
+  let str_b = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("s", LBin("+", LBin("+", LBin("+", LVar("a", TString), LVar("b", TString), TString), LVar("c", TString), TString), LVar("d", TString), TString))], tail: None }, Map([("s", true)]))
+  assert_true(match str_b.stmts[0] { LSAssign("s", LBin("+", LBin("+", _, LVar("c", TString), TString), LVar("d", TString), TString)) => true; _ => false }, "string untouched")
+  let _ = sp
+}
