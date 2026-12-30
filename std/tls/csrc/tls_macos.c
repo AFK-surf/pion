@@ -1237,12 +1237,6 @@ static int64_t mac_now_us(void) {
   return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
 }
 
-static int64_t mac_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
-}
-
 static int mac_cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t rem_us) {
   if (rem_us <= 0) {
     return ETIMEDOUT;
@@ -1250,16 +1244,6 @@ static int mac_cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t rem
   struct timespec rel;
   rel.tv_sec = (time_t)(rem_us / 1000000LL);
   rel.tv_nsec = (long)((rem_us % 1000000LL) * 1000LL);
-  return pthread_cond_timedwait_relative_np(cv, mu, &rel);
-}
-
-static int mac_cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t rem_ms) {
-  if (rem_ms <= 0) {
-    return ETIMEDOUT;
-  }
-  struct timespec rel;
-  rel.tv_sec = (time_t)(rem_ms / 1000LL);
-  rel.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL);
   return pthread_cond_timedwait_relative_np(cv, mu, &rel);
 }
 
@@ -2530,12 +2514,12 @@ static PionMacConn *macos_client_connect_endpoint(
   nw_connection_start(c->conn);
 
   int timed_out = 0;
-  int64_t deadline = connect_timeout_ms > 0 ? mac_now_ms() + connect_timeout_ms : 0;
+  int64_t deadline_us = connect_timeout_ms > 0 ? mac_now_us() + (int64_t)connect_timeout_ms * 1000LL : 0;
   pthread_mutex_lock(&c->mu);
   while (!c->hs_done) {
     if (connect_timeout_ms > 0) {
-      int64_t rem = deadline - mac_now_ms();
-      if (rem <= 0 || mac_cond_wait_ms(&c->cv, &c->mu, rem) == ETIMEDOUT) {
+      int64_t rem_us = deadline_us - mac_now_us();
+      if (rem_us <= 0 || mac_cond_wait_us(&c->cv, &c->mu, rem_us) == ETIMEDOUT) {
         if (!c->hs_done) {
           timed_out = 1;
           break;
@@ -2983,12 +2967,12 @@ int32_t pion_tls_write_ex(
       });
 
   int timed_out = 0;
-  int64_t deadline = wtimeout > 0 ? mac_now_ms() + wtimeout : 0;
+  int64_t deadline_us = wtimeout > 0 ? mac_now_us() + (int64_t)wtimeout * 1000LL : 0;
   pthread_mutex_lock(&c->mu);
   while (!st->done) {
     if (wtimeout > 0) {
-      int64_t rem = deadline - mac_now_ms();
-      if (rem <= 0 || mac_cond_wait_ms(&c->cv, &c->mu, rem) == ETIMEDOUT) {
+      int64_t rem_us = deadline_us - mac_now_us();
+      if (rem_us <= 0 || mac_cond_wait_us(&c->cv, &c->mu, rem_us) == ETIMEDOUT) {
         if (!st->done) {
           timed_out = 1;
           st->owner_gone = 1;
@@ -3193,7 +3177,7 @@ int32_t pion_tls_read_ex(
   }
   pthread_mutex_lock(&c->mu);
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
-  int64_t deadline = eff > 0 ? mac_now_ms() + eff : 0;
+  int64_t deadline_us = eff > 0 ? mac_now_us() + (int64_t)eff * 1000LL : 0;
 
   for (;;) {
     size_t avail = c->rx_len - c->rx_off;
@@ -3225,8 +3209,8 @@ int32_t pion_tls_read_ex(
     }
     mac_start_receive_locked(c);
     if (eff > 0) {
-      int64_t rem = deadline - mac_now_ms();
-      if (rem <= 0 || mac_cond_wait_ms(&c->cv, &c->mu, rem) == ETIMEDOUT) {
+      int64_t rem_us = deadline_us - mac_now_us();
+      if (rem_us <= 0 || mac_cond_wait_us(&c->cv, &c->mu, rem_us) == ETIMEDOUT) {
         if (c->rx_len == c->rx_off && !c->rx_err && !c->eof && !c->cancelled) {
           if (c->wake_pending) {
             c->wake_pending = 0;
@@ -4280,12 +4264,12 @@ static void *accept_on(PionMacListener *l, char *sni_buf, int32_t sni_cap, char 
   attach_state_handler(c);
   nw_connection_start(c->conn);
 
-  int64_t deadline = mac_now_ms() + PION_TLS_ACCEPT_HANDSHAKE_MS;
-  int64_t left = PION_TLS_ACCEPT_HANDSHAKE_MS;
+  int64_t left_us = (int64_t)PION_TLS_ACCEPT_HANDSHAKE_MS * 1000LL;
+  int64_t deadline_us = mac_now_us() + left_us;
   pthread_mutex_lock(&c->mu);
-  while (!c->hs_done && !c->hs_stop && left > 0) {
-    mac_cond_wait_ms(&c->cv, &c->mu, left);
-    left = deadline - mac_now_ms();
+  while (!c->hs_done && !c->hs_stop && left_us > 0) {
+    mac_cond_wait_us(&c->cv, &c->mu, left_us);
+    left_us = deadline_us - mac_now_us();
   }
   int ok = c->hs_ok;
   if (!c->hs_done) {
