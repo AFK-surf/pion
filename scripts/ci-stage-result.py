@@ -1,9 +1,23 @@
 """Bound an overlapping optional stage, then recheck the budget just before upload."""
+import os
 import pathlib
 import runpy
 import subprocess
 import sys
 import time
+
+
+def stage_timeout_s(tc=None, now=None):
+    """Outer timeout for `ci-toolchain.py stage`, aligned with its own watchdog."""
+    if tc is None:
+        tc = runpy.run_path("scripts/ci-toolchain.py")
+    start = tc["job_start"]()
+    if start is None:
+        return float(55 + tc["GRACE_S"] + 5)
+    if now is None:
+        now = time.time()
+    rem = (start + tc["handoff_by"](tc["host_platform"]())) - now
+    return max(1.0, rem + tc["GRACE_S"] + 2.0)
 
 
 def handoff():
@@ -23,10 +37,23 @@ def handoff():
     tc["write_output"]("reason", reason)
 
 
+def run_stage(pionc):
+    tc = runpy.run_path("scripts/ci-toolchain.py")
+    out_path = pathlib.Path(os.environ.get("GITHUB_OUTPUT") or "stage.outputs")
+    out_path.write_bytes(b"")
+    timeout = stage_timeout_s(tc)
+    try:
+        return subprocess.run([sys.executable, "scripts/ci-toolchain.py", "stage",
+                               "--pionc", pionc], timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        reason = f"stage timed out after {timeout:.0f}s (outer guard)"
+        out_path.write_text(f"reason={reason}\n", encoding="utf-8")
+        print(f"::warning title=toolchain not staged::{reason}", flush=True)
+        return 124
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         handoff()
     else:
-        pathlib.Path("stage.outputs").write_bytes(b"")
-        sys.exit(subprocess.run([sys.executable, "scripts/ci-toolchain.py", "stage",
-                                 "--pionc", sys.argv[1]], timeout=45).returncode)
+        sys.exit(run_stage(sys.argv[1]))
