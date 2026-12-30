@@ -2668,4 +2668,24 @@ assert aimps == ['import "b"'], f"unexpected a.pion imports: {aimps}\n{asrc}"
 assert bimps == ['import "a"'], f"unexpected b.pion imports: {bimps}\n{bsrc}"
 PYEOF
 
+# Wave 3B: L_IF_ELSE_LITERAL_CHAIN is diagnostic-only (no machine edit).
+W3B_FILE="$TMP_DIR/wave3b_chain.pion"
+wf > "$W3B_FILE" <<'EOF'
+pub fn ch(c : Int) -> String {
+  if c == 1 { "a" } else if c == 2 { "b" } else if c == 3 { "c" } else if c == 4 { "d" } else if c == 5 { "e" } else { "?" }
+}
+EOF
+set +e
+W3B_OUT="$("$PIONC" lint --json "$W3B_FILE")"
+W3B_RC=$?
+set -e
+[ "$W3B_RC" -ne 0 ] || { echo "FAIL: wave3b expected non-zero rc" >&2; exit 1; }
+python3 -S - "$W3B_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+codes = [x["code"] for x in d.get("diagnostics", [])]
+assert codes == ["L_IF_ELSE_LITERAL_CHAIN"], f"expected single L_IF_ELSE_LITERAL_CHAIN, got {d}"
+assert not d["diagnostics"][0].get("edits"), d
+PYEOF
+
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

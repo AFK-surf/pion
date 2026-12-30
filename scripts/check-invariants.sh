@@ -120,6 +120,7 @@ HOTSPOT_LIMITS = {
     "core/lean_sem_split.pion": 320,
     "core/lean_sem_types.pion": 900,
     "core/lint_idioms.pion": 2800,
+    "core/lint_structure.pion": 500,
     "core/mg_edges.pion": 230,
     "core/mut_global*.pion": 6400,
     "core/name_hint.pion": 260,

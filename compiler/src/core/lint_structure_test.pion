@@ -121,3 +121,192 @@ test "lint_structure: L_RAW_HEX_PUSH positives and exemptions" {
   let both16 = "pub fn both(xs : Array[Int]) -> () -> Unit {\n" + ls_test_hex_pushes(16) + "  fn() -> Unit {\n" + ls_test_hex_pushes(16) + "  }\n}\n"
   lt_assert(ls_test_codes(both16).length() == 2, "outer 16 + closure 16 must emit 2 diagnostics")
 }
+
+///|
+fn ls_test_chain_codes(src : String, file~ : String = "sample.pion") -> Array[Diagnostic] {
+  let ds = lint_source_files_with_imports("app", [file], [src], [], false)
+  let out : Array[Diagnostic] = []
+  for d in ds {
+    lt_assert(
+      !(d.code.length() >= 2 && str_code_at(d.code, 0) == 69 && str_code_at(d.code, 1) == 95),
+      "unexpected error diagnostic in L_IF_ELSE_LITERAL_CHAIN fixture: " + check_result_to_json(ds),
+    )
+    if d.code == "L_IF_ELSE_LITERAL_CHAIN" { out.push(d) }
+  }
+  out
+}
+
+///|
+test "lint_structure: L_IF_ELSE_LITERAL_CHAIN positives and exemptions" {
+  // 5 branches on Int (including negative literal and `||`) -> 1 diagnostic, no edit.
+  let pos_int =
+  "pub fn ci(x : Int) -> Int {\n" +
+  "  if x == -1 { 0 } else if x == 0 || 1 == x { 1 } else if x == 2 { 2 } else if x == 3 { 3 } else if x == 4 { 4 } else { 5 }\n" +
+  "}\n"
+  let ds_i = ls_test_chain_codes(pos_int)
+  lt_assert(ds_i.length() == 1 && ds_i[0].edits.length() == 0, "expected 1 L_IF_ELSE_LITERAL_CHAIN for 5 Int branches: " + check_result_to_json(ds_i))
+
+  // String, Char, Int64, UInt, UInt64, Int8, field path, and `*_test.pion` / `test` block.
+  let pos_more =
+  "struct S { tag : String }\n" +
+  "pub fn cs(s : S) -> Int {\n" +
+  "  if s.tag == \"a\" { 1 } else if s.tag == \"b\" { 2 } else if s.tag == \"c\" { 3 } else if s.tag == \"d\" { 4 } else if s.tag == \"e\" { 5 } else { 0 }\n" +
+  "}\n" +
+  "pub fn cc(c : Char) -> Int {\n" +
+  "  if c == 'a' { 1 } else if c == 'b' { 2 } else if c == 'c' { 3 } else if c == 'd' { 4 } else if c == 'e' { 5 } else { 0 }\n" +
+  "}\n" +
+  "pub fn ci64(x : Int64) -> Int {\n" +
+  "  if x == -1L { 0 } else if x == 0L { 1 } else if x == 1L { 2 } else if x == 2L { 3 } else if x == 3L { 4 } else { 5 }\n" +
+  "}\n" +
+  "pub fn cu(x : UInt) -> Int {\n" +
+  "  if x == 1U { 1 } else if x == 2U { 2 } else if x == 3U { 3 } else if x == 4U { 4 } else if x == 5U { 5 } else { 0 }\n" +
+  "}\n" +
+  "pub fn cu64(x : UInt64) -> Int {\n" +
+  "  if x == 1UL { 1 } else if x == 2UL { 2 } else if x == 3UL { 3 } else if x == 4UL { 4 } else if x == 5UL { 5 } else { 0 }\n" +
+  "}\n" +
+  "pub fn ci8(x : Int8) -> Int {\n" +
+  "  if x == -1 { 0 } else if x == 0 { 1 } else if x == 1 { 2 } else if x == 2 { 3 } else if x == 3 { 4 } else { 5 }\n" +
+  "}\n"
+  lt_assert(ls_test_chain_codes(pos_more).length() == 6, "expected 6 L_IF_ELSE_LITERAL_CHAIN across matchable types")
+
+  let pos_test_blk =
+  "test \"t\" {\n" +
+  "  let x = 1\n" +
+  "  let _ = if x == 1 { 1 } else if x == 2 { 2 } else if x == 3 { 3 } else if x == 4 { 4 } else if x == 5 { 5 } else { 0 }\n" +
+  "}\n"
+  lt_assert(ls_test_chain_codes(pos_test_blk).length() == 1, "test block must also trigger L_IF_ELSE_LITERAL_CHAIN")
+  lt_assert(ls_test_chain_codes(pos_int, file="chain_test.pion").length() == 1, "*_test.pion must also trigger L_IF_ELSE_LITERAL_CHAIN")
+
+  // 4 branches do NOT trigger; 3 on `a` followed by 5 on `b` triggers once on the tail chain.
+  let neg4 = "pub fn f4(x : Int) -> Int { if x == 1 { 1 } else if x == 2 { 2 } else if x == 3 { 3 } else if x == 4 { 4 } else { 0 } }\n"
+  lt_assert(ls_test_chain_codes(neg4).length() == 0, "4 branches must not trigger")
+  let tail5 =
+  "pub fn ft(a : Int, b : Int) -> Int {\n" +
+  "  if a == 1 { 1 } else if a == 2 { 2 } else if a == 3 { 3 }\n" +
+  "  else if b == 1 { 10 } else if b == 2 { 20 } else if b == 3 { 30 } else if b == 4 { 40 } else if b == 5 { 50 } else { 0 }\n" +
+  "}\n"
+  let ds_tail = ls_test_chain_codes(tail5)
+  lt_assert(ds_tail.length() == 1 && ds_tail[0].line == 3, "tail 5-branch chain must trigger once at line 3: " + check_result_to_json(ds_tail))
+
+  // Unsigned `-0U` / `-0x0UL` are valid match literals; `-1U` is not.
+  let neg_zero_u =
+  "pub fn cu0(x : UInt) -> Int {\n" +
+  "  if x == -0U { 0 } else if x == 1U { 1 } else if x == 2U { 2 } else if x == 3U { 3 } else if x == 4U { 4 } else { 5 }\n" +
+  "}\n" +
+  "pub fn cu640(x : UInt64) -> Int {\n" +
+  "  if x == -0x0UL { 0 } else if x == 1UL { 1 } else if x == 2UL { 2 } else if x == 3UL { 3 } else if x == 4UL { 4 } else { 5 }\n" +
+  "}\n"
+  lt_assert(ls_test_chain_codes(neg_zero_u).length() == 2, "unsigned -0U / -0x0UL chains must trigger")
+
+  // Exempt: Byte, Float, Double, Bool, StrView, named constant, `#thread_local`, call, `&&`, `else { if ... }`.
+  let neg_all =
+  "let K1 : Int = 1\n" +
+  "#thread_local\nlet TLS_X : Int = 1\n" +
+  "fn g() -> Int { 1 }\n" +
+  "pub fn nb(x : Byte) -> Int { if x == b'a' { 1 } else if x == b'b' { 2 } else if x == b'c' { 3 } else if x == b'd' { 4 } else if x == b'e' { 5 } else { 0 } }\n" +
+  "pub fn nf(x : Float) -> Int { if x == 1.0 { 1 } else if x == 2.0 { 2 } else if x == 3.0 { 3 } else if x == 4.0 { 4 } else if x == 5.0 { 5 } else { 0 } }\n" +
+  "pub fn nd(x : Double) -> Int { if x == 1.0 { 1 } else if x == 2.0 { 2 } else if x == 3.0 { 3 } else if x == 4.0 { 4 } else if x == 5.0 { 5 } else { 0 } }\n" +
+  "pub fn nbl(x : Bool) -> Int { if x == true { 1 } else if x == false { 2 } else if x == true { 3 } else if x == false { 4 } else if x == true { 5 } else { 0 } }\n" +
+  "pub fn nc(x : Int) -> Int { if x == K1 { 1 } else if x == 2 { 2 } else if x == 3 { 3 } else if x == 4 { 4 } else if x == 5 { 5 } else { 0 } }\n" +
+  "pub fn ntls() -> Int { if TLS_X == 1 { 1 } else if TLS_X == 2 { 2 } else if TLS_X == 3 { 3 } else if TLS_X == 4 { 4 } else if TLS_X == 5 { 5 } else { 0 } }\n" +
+  "pub fn ncall() -> Int { if g() == 1 { 1 } else if g() == 2 { 2 } else if g() == 3 { 3 } else if g() == 4 { 4 } else if g() == 5 { 5 } else { 0 } }\n" +
+  "pub fn nand(x : Int, y : Bool) -> Int { if x == 1 && y { 1 } else if x == 2 { 2 } else if x == 3 { 3 } else if x == 4 { 4 } else if x == 5 { 5 } else { 0 } }\n" +
+  "pub fn nblk(x : Int) -> Int { if x == 1 { 1 } else if x == 2 { 2 } else if x == 3 { 3 } else { if x == 4 { 4 } else if x == 5 { 5 } else { 0 } } }\n"
+  lt_assert(ls_test_chain_codes(neg_all).length() == 0, "exempt types/subjects/forms must not trigger: " + check_result_to_json(ls_test_chain_codes(neg_all)))
+
+  // Local parameter shadowing `#thread_local` MUST still trigger, while unshadowed TLS does not.
+  let shadowed_tls =
+  "#thread_local\nlet TLS_X : Int = 1\n" +
+  "pub fn shadowed(TLS_X : Int) -> Int { if TLS_X == 1 { 1 } else if TLS_X == 2 { 2 } else if TLS_X == 3 { 3 } else if TLS_X == 4 { 4 } else if TLS_X == 5 { 5 } else { 0 } }\n" +
+  "pub fn ntls() -> Int { if TLS_X == 1 { 1 } else if TLS_X == 2 { 2 } else if TLS_X == 3 { 3 } else if TLS_X == 4 { 4 } else if TLS_X == 5 { 5 } else { 0 } }\n"
+  let ds_sh = ls_test_chain_codes(shadowed_tls)
+  lt_assert(ds_sh.length() == 1 && ds_sh[0].line == 3, "shadowed #thread_local param must trigger once: " + check_result_to_json(ds_sh))
+
+  // Lowercase `is` pattern bindings in `guard` and `if` shadow `#thread_local` without leaking into `else`.
+  let is_shadow_tls =
+  "#thread_local\nlet tls_x : Int = 1\n" +
+  "pub fn gf(v : Option[Int]) -> Int {\n" +
+  "  guard v is Some(tls_x) else { return 0 }\n" +
+  "  if tls_x == 1 { 1 } else if tls_x == 2 { 2 } else if tls_x == 3 { 3 } else if tls_x == 4 { 4 } else if tls_x == 5 { 5 } else { 0 }\n" +
+  "}\n" +
+  "pub fn iff(v : Option[Int]) -> Int {\n" +
+  "  if v is Some(tls_x) {\n" +
+  "    if tls_x == 1 { 1 } else if tls_x == 2 { 2 } else if tls_x == 3 { 3 } else if tls_x == 4 { 4 } else if tls_x == 5 { 5 } else { 0 }\n" +
+  "  } else {\n" +
+  "    if tls_x == 1 { 1 } else if tls_x == 2 { 2 } else if tls_x == 3 { 3 } else if tls_x == 4 { 4 } else if tls_x == 5 { 5 } else { 0 }\n" +
+  "  }\n" +
+  "}\n"
+  let ds_is = ls_test_chain_codes(is_shadow_tls)
+  lt_assert(ds_is.length() == 2 && ds_is[0].line == 5 && ds_is[1].line == 9, "is-shadowed guard/then must trigger without leaking to else: " + check_result_to_json(ds_is))
+}
+
+///|
+test "lint_purity: bytes read_* methods are trapping bounds checks (no L_UNUSED_RESULT)" {
+  let src =
+  "pub fn probe(b : Bytes, bv : BytesView, ib : ImmBytes, ibv : ImmBytesView, i : Int) -> Int {\n" +
+  "  b.read_u32_le(i)\n" +
+  "  bv.read_i16_be(i)\n" +
+  "  ib.read_u8(i)\n" +
+  "  ibv.read_f64_le(i)\n" +
+  "  1\n" +
+  "}\n" +
+  "pub fn unused_len(b : Bytes) -> Int {\n" +
+  "  b.length()\n" +
+  "  1\n" +
+  "}\n"
+  let ds = lint_source_files_with_imports("app", ["sample.pion"], [src], [], false)
+  let ur : Array[Diagnostic] = []
+  for d in ds {
+    lt_assert(
+      !(d.code.length() >= 2 && str_code_at(d.code, 0) == 69 && str_code_at(d.code, 1) == 95),
+      "unexpected error in bytes read purity fixture: " + check_result_to_json(ds),
+    )
+    if d.code == "L_UNUSED_RESULT" { ur.push(d) }
+  }
+  lt_assert(ur.length() == 1 && ur[0].line == 9, "expected only b.length() L_UNUSED_RESULT at line 9, got: " + check_result_to_json(ur))
+}
+
+///|
+test "builtins: every tc_builtin_method_names entry is accepted by check_method_call" {
+  let recvs : Array[(String, Ty)] = [
+    ("Int", TInt), ("Int64", TInt64), ("UInt", TUInt), ("UInt64", TUInt64),
+    ("Int8", TInt8), ("Byte", TByte), ("Double", TDouble), ("Float", TFloat),
+    ("Bool", TBool), ("Char", TChar), ("String", TString), ("StrView", TStrView),
+    ("Bytes", TBytes), ("BytesView", TBytesView), ("ImmBytes", TImmBytes),
+    ("ImmBytesView", TImmBytesView), ("StringBuilder", TStringBuilder),
+    ("Array[Int]", TArray(TInt)), ("FixedArray[Int]", TFixedArray(TInt)),
+    ("ImmArray[Int]", TImmArray(TInt)), ("Map[String, Int]", TMap(TString, TInt)),
+    ("Option[Int]", TOption(TInt)), ("Result[Int, String]", TResult(TInt, TString)),
+    ("Channel[Int]", TChannel(TInt)), ("Mutex[Int]", TMutex(TInt)),
+    ("AtomicInt", TAtomicInt), ("Strong[Int]", TStrong(TInt)), ("Weak[Int]", TWeak(TInt)),
+  ]
+  let missing : Array[String] = []
+  let sb = StringBuilder()
+  for r in recvs {
+    sb.reset()
+    sb.write_string("pub fn f(x : ")
+    sb.write_string(r.0)
+    sb.write_string(") -> Unit {\n")
+    for m in tc_builtin_method_names(r.1) {
+      sb.write_string("  let _ = x.")
+      sb.write_string(m)
+      sb.write_string("()\n")
+    }
+    sb.write_string("}\n")
+    let cr = check_source_files("app", ["m.pion"], [sb.to_string()])
+    for d in cr.diagnostics {
+      if d.code == "E_TYPE_MISMATCH" && d.message.contains("unknown method ") {
+        missing.push(r.0 + "::" + d.message)
+      }
+    }
+  }
+  lt_assert(missing.length() == 0, "tc_builtin_method_names drift: " + missing.join(" | "))
+
+  // Negative self-check: confirm the sentinel predicate really catches unknown methods.
+  let sent_cr = check_source_files("app", ["m.pion"], ["pub fn f(x : ImmBytesView) -> Unit { let _ = x.__nonexistent_builtin_method_sentinel__() }\n"])
+  let mut caught = false
+  for d in sent_cr.diagnostics {
+    if d.code == "E_TYPE_MISMATCH" && d.message.contains("unknown method ") { caught = true }
+  }
+  lt_assert(caught, "sentinel unknown method was not caught: " + check_result_to_json(sent_cr.diagnostics))
+}

@@ -167,7 +167,7 @@ Immutable, `Send`: `ImmArray::from_array(a)` / `a.to_imm()`.
 ### Map | hashmap,dict | §3.3 | Map[K, V]
 `Map([("a", 1)])`, `Map::new()`; `get(k) -> Option[V]`.
 
-### Bytes | StrView,BytesView | §4.2 | Bytes and views
+### Bytes | StrView,BytesView,ImmBytes,ImmBytesView | §4.2 | Bytes and views
 `Bytes::new(len)`, zero-copy views. On `Bytes` only, `write_*(off: Int, v: T) -> Unit` mirrors `read_*(off) -> T`. Bounds trap before mmap protection.
 
 ### Channel | chan | §3.3 | Channel[T]
@@ -289,7 +289,7 @@ Bad ranges panic; `_bytes` takes ImmBytes.
 `--json`: `code`, `fixit`, `edits`. `--fix` applies `"machine"`, leaves `"maybe"` in output. `--include-tests` checks `*_test.pion` with `[dev-dependencies]`; else `unchecked_test_files` counts them (or source-blocked ones). `--server` rejects `--fix`, `--jobs`, `--json`.
 
 ### lint | - | §5.6 | pionc lint
-39 mandatory `L_*` rules + opt-in diagnostic-only `--rule L_DEBUG_ASSERT_IN_TEST` (no `"machine"` edit). `--fix` applies `"machine"` edits (e.g. `L_MAP_KEYS_LENGTH`). `--fix --wrap-unsafe` only wraps unguarded ops in unsafe blocks and lists remaining errors. See `docs/diagnostics.md`.
+40 mandatory `L_*` rules + opt-in diagnostic-only `--rule L_DEBUG_ASSERT_IN_TEST` (no `"machine"` edit). `--fix` applies `"machine"` edits (e.g. `L_MAP_KEYS_LENGTH`). `--fix --wrap-unsafe` only wraps unguarded ops in unsafe blocks and lists remaining errors. See `docs/diagnostics.md`.
 
 ### audit | unsafe,trust | §5.6.1 | pionc audit
 Unsafe ops/trust boundaries per pkg/file (`--json`: counts, locs). Expands with `--workspace`, `--include-tests`, `--include-deps`. `tests_skipped` lists pkgs blocked by source errors.

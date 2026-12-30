@@ -61,7 +61,8 @@ TY_NAMES = {
     "TInt": "Int", "TInt64": "Int64", "TUInt": "UInt", "TUInt64": "UInt64",
     "TInt8": "Int8", "TByte": "Byte", "TChar": "Char", "TDouble": "Double",
     "TFloat": "Float", "TString": "String", "TStringBuilder": "StringBuilder",
-    "TBytes": "Bytes", "TStrView": "StrView", "TBytesView": "BytesView",
+    "TBytes": "Bytes", "TImmBytes": "ImmBytes", "TStrView": "StrView",
+    "TBytesView": "BytesView", "TImmBytesView": "ImmBytesView",
     "TArray": "Array", "TFixedArray": "FixedArray", "TImmArray": "ImmArray",
     "TMap": "Map", "TChannel": "Channel", "TMutex": "Mutex",
     "TStrong": "Strong", "TWeak": "Weak",
@@ -92,21 +93,38 @@ def fn_body(src: str, name: str, rel: str) -> list[str]:
 
 # ---------------------------------------------------------------- extraction
 
+def _parse_arm_types(line: str) -> list[str] | None:
+    if not re.match(r"^    (?:T[A-Za-z0-9]+|_)\b.*=>", line):
+        return None
+    head = line.split("=>", 1)[0]
+    return [TY_NAMES[t] for t in re.findall(r"T[A-Za-z0-9]+", head) if t in TY_NAMES]
+
+
 def builtin_methods(types_src: str) -> dict[str, list[str]]:
     out: dict[str, set[str]] = {}
-    arm = None
+    readers_src = "\n".join(fn_body(read(QBE_P2), "bytes_read_ret_ty", QBE_P2))
+    read_suffixes = sorted(set(re.findall(r'"read_(\w+)"', readers_src)))
+    arms: list[str] = []
     for line in fn_body(types_src, "check_method_call", TYPES):
-        m = re.match(r"^    (T[A-Za-z0-9]+)\b.*=>", line)
-        if m:
-            arm = TY_NAMES.get(m.group(1))
-        if arm:
+        parsed = _parse_arm_types(line)
+        if parsed is not None:
+            arms = parsed
+        if arms:
             for mm in re.finditer(r'method_name == "(\w+)"', line):
-                out.setdefault(arm, set()).add(mm.group(1))
-            if arm == "Bytes" and "bytes_write_val_ty(method_name)" in line:
+                if "is_imm_bv &&" in line:
+                    if "ImmBytesView" in arms:
+                        out.setdefault("ImmBytesView", set()).add(mm.group(1))
+                else:
+                    for a in arms:
+                        out.setdefault(a, set()).add(mm.group(1))
+            if "bytes_read_ret_ty(method_name)" in line:
+                for a in arms:
+                    for suffix in read_suffixes:
+                        out.setdefault(a, set()).add("read_" + suffix)
+            if "Bytes" in arms and "bytes_write_val_ty(method_name)" in line:
                 # Mirror bytes_write_reader, independent of the completion list.
-                readers = "\n".join(fn_body(read(QBE_P2), "bytes_read_ret_ty", QBE_P2))
-                for suffix in re.findall(r'method_name == "read_(\w+)"', readers):
-                    out[arm].add("write_" + suffix)
+                for suffix in read_suffixes:
+                    out.setdefault("Bytes", set()).add("write_" + suffix)
     bit = set(re.findall(r'method_name == "(\w+)"', "\n".join(fn_body(types_src, "check_int_bitop_method", TYPES))))
     for t in BITOP_TYPES:
         out.setdefault(t, set()).update(bit)
@@ -122,14 +140,15 @@ def builtin_methods(types_src: str) -> dict[str, list[str]]:
 def check_tc_builtin_method_names(types_src: str, expected: dict[str, list[str]]) -> None:
     """Ensure `tc_builtin_method_names` in types.pion never drifts from `check_method_call`."""
     found: dict[str, set[str]] = {}
-    arm = None
+    arms: list[str] = []
     for line in fn_body(types_src, "tc_builtin_method_names", TYPES):
-        m = re.match(r"^    (T[A-Za-z0-9]+)\b.*=>", line)
-        if m:
-            arm = TY_NAMES.get(m.group(1))
-        if arm:
+        parsed = _parse_arm_types(line)
+        if parsed is not None:
+            arms = parsed
+        if arms:
             for mm in re.finditer(r'"(\w+)"', line):
-                found.setdefault(arm, set()).add(mm.group(1))
+                for a in arms:
+                    found.setdefault(a, set()).add(mm.group(1))
     for ty, exp_list in expected.items():
         got = sorted(found.get(ty, set()))
         if got != exp_list:
@@ -410,14 +429,19 @@ def build() -> tuple[str, dict]:
     if stale:
         raise DocsError("documented diagnostic codes the compiler no longer emits: " + ", ".join(stale))
 
-    # builtins: append the generated method lists.
+    # builtins: append the generated method lists (compact identical read_* sets on views/ImmBytes
+    # while keeping every exact read_*/write_* name on Bytes searchable and all 4 types drift-checked).
+    bytes_reads = {m for m in methods.get("Bytes", []) if m.startswith("read_")}
     covered: set[str] = set()
     for e in entries:
         if e.topic != "builtins":
             continue
         for tok in [e.key] + e.aliases:
             if tok in methods:
-                e.body.append(f"methods({tok}): " + " ".join(methods[tok]))
+                ms = methods[tok]
+                if tok != "Bytes" and bytes_reads and bytes_reads.issubset(ms):
+                    ms = sorted((set(ms) - bytes_reads) | {"read_*(as Bytes)"})
+                e.body.append(f"methods({tok}): " + " ".join(ms))
                 covered.add(tok)
     uncovered = sorted(set(methods) - covered)
     if uncovered:
