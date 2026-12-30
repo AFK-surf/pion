@@ -4080,7 +4080,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Nothing is cached: every run translates again.
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 40 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
+- Built-in independent linter enforcing 41 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
@@ -4123,6 +4123,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_SELF_ASSIGN` (no edit): `lhs = rhs` where both sides are syntactically identical pure `EIdent`/`EField` chains (`x = x`, `self.pos = self.pos`);
     excludes compound assignment, indexing, and calls.
   - `L_FILE_TOO_LONG` (no edit): original on-disk `.pion` file exceeds `10000` physical lines (reported at `10001:1`).
+  - `L_UNUSED_UNSAFE` (`"machine"` edit removing the `unsafe` prefix): an `unsafe { ... }` block contains no operation requiring an `unsafe` context.
   - `L_RC_CLOSURE_CYCLE` (no edit): conservative, flow-insensitive RC reference-cycle check for closures stored back into a lexical binding they capture:
     - **Triggers**: storing a closure into a mutable binding (`f = ...`), indexed container slot (`cell[i] = ...`, `run.next[i] = ...`), built-in container method (`Array::push`/`extend`, `FixedArray::fill`, `Map::set`, `Mutex::set` — type-checked via receiver type, never user-defined methods), or single-cell / generic `Ref[T]` box field (`cell.v = ...`, `run.cell.v = ...`, where the struct either has one mutable/container field or is a generic wrapper with one mutable `T` / `Option[T]` payload field and only immutable primitive tag fields) when the closure captures that same lexical binding (including parameters and `_`-prefixed bindings).
     - **Propagation**: tracks closures directly, through enum variant constructors (`Some`/`Ok`/`Err` and verified enum variants, excluding static enum methods), tuples (element-wise for tuple destructuring), arrays, structs, blocks, `if`/`match` tails, transitive local closures, and immutable local aliases (`let b = a`). Respects lexical shadowing across parameters, `let`, `match`, `for`, and `is` bindings (including `&&` chains in any expression), plus branch isolation (`if`/`match`) and `let mut` overwrite clearing.
@@ -4205,6 +4206,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_BOOL_COMPARISON` (`"machine"` edit when comment-free and the inner expression binds no non-`_` variable via `is`): `x == true`, `x == false`, `x != true`, `x != false` (or flipped) where the non-literal side has checked type `Bool`;
     nested chains collapse in a single `--fix` pass (via disjoint wrapper edits) to `x` or `!x` (parenthesizing non-atomic operands).
     Both sides being `Bool` literals are left to `L_SELF_COMPARISON`.
+    Here and in the other comment-free idiom rules below, any rewrite span containing a `#|` raw line string literal likewise emits no `"machine"` edit.
   - `L_DOUBLE_NEGATION` (`"machine"` edit when comment-free and the inner expression binds no non-`_` variable via `is`): any run of two or more `!` operators (`!!...e`) on a checked `Bool` expression collapses in a single `--fix` pass (via disjoint wrapper edits) to `e` (even) or `!e` (odd).
   - `L_REDUNDANT_IF_BOOL` (`"machine"` edit when comment-free and the condition binds no non-`_` variable via `is`): `if c { true } else { false }` simplifies to `c`, and `if c { false } else { true }` simplifies to `!c` (wrapping non-atomic conditions, including `EIs`, in `!(...)`).
     `if let` expressions and identical boolean branches (left to `L_IDENTICAL_BRANCHES`) are exempt.
@@ -4252,7 +4254,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
       `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
-  - Executable `before`/`after` examples for all 40 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 41 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 #### 5.6.1 Unsafe migration and audit
 
