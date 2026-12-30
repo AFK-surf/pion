@@ -3926,13 +3926,17 @@ fn drv_ws_run_dag_ex(
   }
   let pin_and_bind_chunks = fn(idx : Int, key : String, ckeys : Array[String]) -> Unit {
     let c_objs : Array[String] = []
+    let rps : Array[String] = []
     drv_cas_pin_add(pin, key)
     for ck in ckeys {
       drv_cas_pin_add(pin, ck)
       c_objs.push(cache_dir + "/obj/" + ck + ".o")
+      if want_reach && !is_wasm { rps.push(cache_dir + "/ssa/" + ck + ".reach") }
     }
-    if !drv_cas_pin_flush(world, pin) {
-      pkg_unpinned[idx] = true
+    let fl = drv_cas_pin_flush(world, pin)
+    if !fl { pkg_unpinned[idx] = true }
+    if (fl || pin.lock_handle < 0L) && want_reach && !is_wasm && !drv_cas_pin_and_verify(world, cache_dir, pin, ckeys, rps) {
+      pkg_reach_missing[idx] = true
     }
     pkg_chunk_keys[idx] = ckeys
     pkg_obj_lists[idx] = c_objs
@@ -4593,14 +4597,11 @@ fn drv_ws_run_dag_ex(
       if !drv_cas_pin_flush(world, pin) {
         pkg_unpinned[idx] = true
       }
-      if want_reach {
-        let _ = drv_reach_write_unit_sidecar(
-          world,
-          cache_dir + "/ssa/" + key + ".reach",
-          final_ssa,
-          key,
-          cr.tc.exported_c_sym_names,
-        )
+      if want_reach && drv_reach_publish_unit_sidecar_pinned(
+          world, cache_dir, pin, key, cache_dir + "/ssa/" + key + ".reach",
+          final_ssa, key, cr.tc.exported_c_sym_names,
+        ) != 1 {
+        pkg_reach_missing[idx] = true
       }
       pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
       pkg_chunk_keys[idx] = []
@@ -4996,8 +4997,10 @@ fn drv_ws_run_dag_ex(
                 }
               } else {
                 drv_cas_pin_add(pin, key)
-                if !drv_cas_pin_flush(world, pin) {
-                  pkg_unpinned[idx] = true
+                let fl = drv_cas_pin_flush(world, pin)
+                if !fl { pkg_unpinned[idx] = true }
+                if (fl || pin.lock_handle < 0L) && want_reach && !is_wasm && !drv_cas_pin_and_verify(world, cache_dir, pin, [key], [cache_dir + "/ssa/" + key + ".reach"]) {
+                  pkg_reach_missing[idx] = true
                 }
                 pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
                 pkg_chunk_keys[idx] = []

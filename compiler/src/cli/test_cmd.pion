@@ -7393,9 +7393,16 @@ fn drv_build_needed_objects(
             chunk_fp,
             pin,
             trace_cas,
+            no_inline_rc=(prof_mask & 4) != 0,
           ) {
             Ok(_) => ()
-            Err(re) => pkg_reach_errs[k] = re
+            Err(re) => {
+              pkg_reach_errs[k] = re
+              if trace_cas {
+                let (rc, rd) = drv_reach_err_parts(re)
+                io_eprintln(world, "[cas] pkg=" + nodes[order[k]].declared_name + " REACH_ERR code=" + rc + (if rd.length() > 0 { " " + rd } else { "" }))
+              }
+            }
           }
         }
         let rpaths : Array[String] = []
@@ -11237,10 +11244,10 @@ fn drv_prepare_ws_tests_loaded(
     sel_pin_reach_idx.push(p_reach_idx)
     si = si + 1
   }
+  let tm_pin_oks = drv_cas_pin_and_verify_batch(world, cache_dir, pin, tm_pin_keys, tm_pin_paths)
   if tm_osha_keys.length() > 0 && pin.lock_handle >= 0L {
     drv_cas_record_batch_and_evict_pinned(world, cache_dir, [], [], pin, osha=tm_osha_keys)
   }
-  let tm_pin_oks = drv_cas_pin_and_verify_batch(world, cache_dir, pin, tm_pin_keys, tm_pin_paths)
   si = 0
   while si < nsel {
     let node = nodes[selected[si]]
@@ -11325,9 +11332,16 @@ fn drv_prepare_ws_tests_loaded(
                       nat_j2_mask,
                       pin,
                       trace,
+                      prof_mask=prof_mask,
                     ) {
                       Ok(_) => ()
-                      Err(re) => sel_reach_errs[si] = re
+                      Err(re) => {
+                        sel_reach_errs[si] = re
+                        if trace {
+                          let (rc, rd) = drv_reach_err_parts(re)
+                          io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REACH_ERR code=" + rc + (if rd.length() > 0 { " " + rd } else { "" }))
+                        }
+                      }
                     }
                   }
                 }
@@ -11799,11 +11813,21 @@ fn drv_prepare_ws_tests_loaded(
                   drv_sha256_str(cleaned_ssa),
                 )
                 let spath = drv_tmp_path(w_tb_dir + "/" + okey + ".ssa", w_stamp + "_" + cur_si)
+                let mut w_rtmp = ""
+                let mut w_rerr = ""
                 if w_want_reach {
-                  let rpath = w_tb_dir + "/" + okey + ".reach"
-                  let _ = drv_reach_write_unit_sidecar(world, rpath, cleaned_ssa, okey, cr.tc.exported_c_sym_names)
+                  let cand_rtmp = drv_tmp_path(w_tb_dir + "/" + okey + ".reach", w_stamp + "_" + cur_si)
+                  if drv_reach_write_unit_sidecar(world, cand_rtmp, cleaned_ssa, okey, cr.tc.exported_c_sym_names) {
+                    w_rtmp = cand_rtmp
+                  } else {
+                    let _ = fs_remove(world, cand_rtmp)
+                    w_rerr = "test_worker_write"
+                  }
                 }
                 if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
+                  if w_rtmp.length() > 0 {
+                    let _ = fs_remove(world, w_rtmp)
+                  }
                   let _ = res_ch.send(
                     drv_pack_str_list([cur_mi, "E", "failed to write test ssa: " + spath]),
                   )
@@ -11821,6 +11845,8 @@ fn drv_prepare_ws_tests_loaded(
                       drv_pack_str_list(drv_imports_from_sources(imports)),
                       drv_pack_str_list(tfiles),
                       drv_pack_str_list(merged_abs),
+                      w_rtmp,
+                      w_rerr,
                     ]),
                   )
                 }
@@ -11834,6 +11860,12 @@ fn drv_prepare_ws_tests_loaded(
       }
     })
     res_ch.close()
+    if drv_env_str(world, "PION_TEST_REACH_AFTER_WORKERS_PAUSE").length() > 0 {
+      let pause_dir = drv_env_str(world, "PION_TEST_REACH_AFTER_WORKERS_PAUSE")
+      let _ = unsafe { c_cli_unsetenv(drv_cpath("PION_TEST_REACH_AFTER_WORKERS_PAUSE")) }
+      let _ = fs_append(world, pause_dir + "/ready.fifo", unsafe { c_cli_getpid() }.to_string() + "\n")
+      let _ = fs_read(world, pause_dir + "/release.fifo")
+    }
     let results : Array[String] = []
     mi = 0
     while mi < nmiss {
@@ -11872,6 +11904,9 @@ fn drv_prepare_ws_tests_loaded(
         let rf = drv_unpack_str_list(results[mi])
         if rf.length() >= 6 && rf[1] == "O" {
           let _ = fs_remove(world, rf[5])
+          if rf.length() >= 12 && rf[11].length() > 0 {
+            let _ = fs_remove(world, rf[11])
+          }
         }
         mi = mi + 1
       }
@@ -11911,19 +11946,46 @@ fn drv_prepare_ws_tests_loaded(
           sel_cand_idxs[cur_si] = run_idx
           sel_okeys[cur_si] = okey
         }
+        let rtmp = if rf.length() >= 12 { rf[11] } else { "" }
+        let w_rerr = if rf.length() >= 13 { rf[12] } else { "" }
         if sel_need_reach[cur_si] {
           let rpath = tb_dir + "/" + okey + ".reach"
-          if drv_is_nonempty_regular_file(world, rpath) {
-            if pin.lock_handle >= 0L {
-              let rkey = "testbin:" + okey + ".reach"
-              drv_cas_pin_add(pin, rkey)
+          if rtmp.length() == 0 {
+            let st = if w_rerr.length() > 0 { w_rerr } else { "test_worker_write" }
+            sel_reach_errs[cur_si] = drv_reach_fmt_err("reach_unavailable", st, node.declared_name, okey)
+            if trace {
+              io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REACH_ERR code=reach_unavailable stage=" + st + " key=" + drv_prefix16(okey))
+            }
+          } else if pin.lock_handle >= 0L {
+            let rkey = "testbin:" + okey + ".reach"
+            let pst = drv_cas_publish_file_pinned_status(world, cache_dir, pin, [rkey], rtmp, rpath)
+            if pst == 1 {
               let rsz = fs_size(world, rpath)
               reach_new_keys.push(rkey)
               reach_new_sizes.push(if rsz > 0L { rsz } else { 0L })
+            } else {
+              let _ = fs_remove(world, rtmp)
+              let st = if pst == 0 { "test_worker_pin" } else { "test_worker_publish" }
+              sel_reach_errs[cur_si] = drv_reach_fmt_err("reach_unavailable", st, node.declared_name, okey)
+              if trace {
+                io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REACH_ERR code=reach_unavailable stage=" + st + " key=" + drv_prefix16(okey))
+              }
             }
           } else {
-            sel_reach_errs[cur_si] = "reach_unavailable"
+            let renamed = drv_publish_cas_no_clobber(world, rtmp, rpath)
+            if !renamed {
+              let _ = fs_remove(world, rtmp)
+            }
+            let pub_ok = renamed || drv_is_nonempty_regular_file(world, rpath)
+            if !pub_ok {
+              sel_reach_errs[cur_si] = drv_reach_fmt_err("reach_unavailable", "test_worker_publish", node.declared_name, okey)
+              if trace {
+                io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REACH_ERR code=reach_unavailable stage=test_worker_publish key=" + drv_prefix16(okey))
+              }
+            }
           }
+        } else if rtmp.length() > 0 {
+          let _ = fs_remove(world, rtmp)
         }
         let fallbacks = drv_test_stub_fallbacks(drv_unpack_str_list(rf[8]), nodes, built.stub_hashes, src_keyed_memo)
         let meta_key = if miss_prod_sig_ok[mi] { drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks) } else { "" }
@@ -11932,6 +11994,14 @@ fn drv_prepare_ws_tests_loaded(
         let w_absents = if rf.length() >= 11 { sig_absent_pairs_from_keys(drv_unpack_str_list(rf[10])) } else { [] }
         match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], w_emb, okey, spath, meta_key, tnames, tfiles, run_idx, absents=w_absents, use_ext_simd=use_ext_simd) {
           Err(e) => {
+            let mut mi2 = mi + 1
+            while mi2 < nmiss {
+              let rf2 = drv_unpack_str_list(results[mi2])
+              if rf2.length() >= 12 && rf2[1] == "O" && rf2[11].length() > 0 {
+                let _ = fs_remove(world, rf2[11])
+              }
+              mi2 = mi2 + 1
+            }
             drv_remove_temp_files(world, created_ssas)
             return Err(e)
           }
@@ -12135,16 +12205,20 @@ fn drv_prepare_ws_tests_loaded(
         }
         if sel_need_reach[cur_si] {
           let rpath = tb_dir + "/" + okey + ".reach"
-          if drv_reach_write_unit_sidecar(world, rpath, cleaned_ssa, okey, cr.tc.exported_c_sym_names) {
+          let rkey = "testbin:" + okey + ".reach"
+          let pst = drv_reach_publish_unit_sidecar_pinned(world, cache_dir, pin, rkey, rpath, cleaned_ssa, okey, cr.tc.exported_c_sym_names)
+          if pst == 1 {
             if pin.lock_handle >= 0L {
-              let rkey = "testbin:" + okey + ".reach"
-              drv_cas_pin_add(pin, rkey)
               let rsz = fs_size(world, rpath)
               reach_new_keys.push(rkey)
               reach_new_sizes.push(if rsz > 0L { rsz } else { 0L })
             }
           } else {
-            sel_reach_errs[cur_si] = "reach_unavailable"
+            let st = if pst == 0 { "test_serial_pin" } else { "test_serial_write" }
+            sel_reach_errs[cur_si] = drv_reach_fmt_err("reach_unavailable", st, node.declared_name, okey)
+            if trace {
+              io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REACH_ERR code=reach_unavailable stage=" + st + " key=" + drv_prefix16(okey))
+            }
           }
         }
         if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
@@ -13446,7 +13520,7 @@ fn drv_run_tests_cmd(
         let tr_skip = if !want_testres || !info.has_tests {
           "-"
         } else if info.reach_err.length() > 0 {
-          info.reach_err
+          drv_reach_err_parts(info.reach_err).0
         } else if info.link_input_incomplete {
           "link_input_incomplete"
         } else if env_err.length() > 0 || env_fp.length() == 0 {
@@ -13523,6 +13597,16 @@ fn drv_run_tests_cmd(
             }
           }
         }
+        let (cur_fps_code_res, cur_fps_err_detail) = match cur_fps_res {
+          Ok(v) => (Ok(v), "")
+          Err(e) => {
+            let (rc, rd) = drv_reach_err_parts(e)
+            if tr_trace && rd.length() > 0 {
+              io_eprintln(world, "[cas] reach=" + info.pkg_name + " REACH_ERR code=" + rc + " " + rd)
+            }
+            (Err(rc), rd)
+          }
+        }
         let t_diag_diff0 = if diag_test_on { clock_monotonic_us() / 1000L } else { 0L }
         if diag_test_on {
           diag_reachfp_ms = diag_reachfp_ms + (t_diag_diff0 - t_diag_rfp0)
@@ -13535,7 +13619,7 @@ fn drv_run_tests_cmd(
             env_err,
             info.all_test_names,
             info.candidate_indices,
-            if sel_skip && !writing { empty_fps } else { cur_fps_res },
+            if sel_skip && !writing { empty_fps } else { cur_fps_code_res },
             baselines,
             reach_opts.allow_unverified,
             always_filters=reach_opts.always_filters,
@@ -13550,13 +13634,13 @@ fn drv_run_tests_cmd(
                   let _ = fs_remove(world, job.ssa_path)
                 }
               } else {
-                drv_testres_place_job(world, cache_dir, DrvTestJob::{ ..job, run_idx: d.selected_indices }, tr_skip, info, env_fp, cur_fps_res, tr_trace, ordered_native_jobs, testres_done)
+                drv_testres_place_job(world, cache_dir, DrvTestJob::{ ..job, run_idx: d.selected_indices }, tr_skip, info, env_fp, cur_fps_code_res, tr_trace, ordered_native_jobs, testres_done)
               }
             None => ()
           }
         } else {
           match ordered_job_slots[ri] {
-            Some(job) => drv_testres_place_job(world, cache_dir, job, tr_skip, info, env_fp, cur_fps_res, tr_trace, ordered_native_jobs, testres_done)
+            Some(job) => drv_testres_place_job(world, cache_dir, job, tr_skip, info, env_fp, cur_fps_code_res, tr_trace, ordered_native_jobs, testres_done)
             None => ()
           }
         }
@@ -13565,11 +13649,13 @@ fn drv_run_tests_cmd(
           let result : Result[ReachPkgFingerprints, String] = if env_err.length() > 0 {
             Err(env_err)
           } else {
-            cur_fps_res
+            cur_fps_code_res
           }
           match result {
-            Err(re) =>
-              write_reach_err = "cannot write reach snapshot for package `" + info.pkg_name + "`: " + re
+            Err(re) => {
+              let detail = if env_err.length() > 0 { "" } else { cur_fps_err_detail }
+              write_reach_err = "cannot write reach snapshot for package `" + info.pkg_name + "`: " + re + (if detail.length() > 0 { " (" + detail + ")" } else { "" })
+            }
             Ok(fps) => {
               let stests : Array[ReachSnapTest] = Array::with_capacity(fps.test_names.length())
               let mut ti2 = 0
