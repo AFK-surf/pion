@@ -26,8 +26,9 @@ case "$PIONC" in
   /*) ;;
   *) PIONC="$PWD/$PIONC" ;;
 esac
-TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pion fsum e2e.XXXXXX")
-trap 'rm -rf "$TMP_DIR"' EXIT
+BASE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pion fsum e2e.XXXXXX")
+TMP_DIR="$BASE_TMP"
+trap 'rm -rf "$BASE_TMP"' EXIT
 
 export PION_QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 export PION_RT_LIB="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
@@ -72,7 +73,110 @@ PY
 
 # Sections 1-11 and 12-14 have separate fixtures. Keep 12 and 13
 # together: they share the checked-input and diagnostic helpers.
-summary_cases() {
+
+usable_cpus() {
+  if [ "$(uname -s)" = Darwin ]; then
+    _n=$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)
+  else
+    _n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+  fi
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    _cg=$(awk 'NR==1 && $1 != "max" && $2 > 0 { q=int($1/$2); if (q<1) q=1; print q }' /sys/fs/cgroup/cpu.max 2>/dev/null || true)
+    if [ -n "$_cg" ] && [ "$_cg" -lt "$_n" ] 2>/dev/null; then _n="$_cg"; fi
+  fi
+  case "$_n" in ""|*[!0-9]*) _n=1 ;; esac
+  [ "$_n" -ge 1 ] || _n=1
+  printf '%s\n' "$_n"
+}
+
+run_groups() {
+  _rg_cpus=$(usable_cpus)
+  _rg_rc=0
+  if [ "$_rg_cpus" -lt 2 ]; then
+    for _rg_fn in "$@"; do
+      (
+        TMP_DIR="$BASE_TMP/g_$_rg_fn"
+        mkdir -p "$TMP_DIR"
+        "$_rg_fn"
+      ) || _rg_rc=1
+    done
+    return "$_rg_rc"
+  fi
+  _rg_max=4
+  [ "$_rg_cpus" -lt 4 ] && _rg_max=2
+  _rg_pids=""
+  _rg_n=0
+  for _rg_fn in "$@"; do
+    _rg_dir="$BASE_TMP/g_$_rg_fn"
+    _rg_log="$BASE_TMP/g_$_rg_fn.log"
+    mkdir -p "$_rg_dir"
+    (
+      TMP_DIR="$_rg_dir"
+      "$_rg_fn"
+    ) > "$_rg_log" 2>&1 &
+    _rg_pids="$_rg_pids $!"
+    _rg_n=$((_rg_n + 1))
+    if [ "$_rg_n" -ge "$_rg_max" ]; then
+      for _rg_p in $_rg_pids; do
+        wait "$_rg_p" || _rg_rc=1
+      done
+      _rg_pids=""
+      _rg_n=0
+    fi
+  done
+  for _rg_p in $_rg_pids; do
+    wait "$_rg_p" || _rg_rc=1
+  done
+  for _rg_fn in "$@"; do
+    cat "$BASE_TMP/g_$_rg_fn.log"
+  done
+  return "$_rg_rc"
+}
+
+compare_diags() {
+  python3 -S - "$@" <<'PY'
+import json, sys
+
+def rows(path):
+    out = []
+    for line in open(path, encoding="utf-8", errors="replace"):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("diagnostics"), list):
+            for d in doc["diagnostics"]:
+                out.append(tuple(str(d.get(k, "")) for k in ("file", "line", "col", "code", "message")))
+    return sorted(out)
+
+warm, cold, code = rows(sys.argv[1]), rows(sys.argv[2]), sys.argv[3]
+if not warm or warm != cold or not any(r[3] == code for r in warm):
+    print("warm:", warm, file=sys.stderr)
+    print("cold:", cold, file=sys.stderr)
+    sys.exit(1)
+PY
+}
+published_unit() {
+  unit_hash=$(sha256_of "$2")
+  unit_recs_open "$1"
+  set -- "$1.recs/$unit_hash.sig"
+  [ -f "$1" ] && [ -f "${1%.sig}.stub" ] && [ -f "${1%.sig}.sigh" ] &&
+    [ "$(cat "${1%.sig}.sigh")" = "$(sha256_of "$1")" ] || fail "$lbl: missing or inconsistent unit metadata for $unit_hash"
+}
+unpublished_unit() {
+  unit_recs_open "$1"
+  for path in "$1.recs/$(sha256_of "$2")".*; do
+    [ ! -e "$path" ] || fail "$lbl: failed type check published $path"
+  done
+}
+clean_usigs() {
+  grep -q '^\[cas\] usig=[^ ]* dirty=0$' "$1" || { cat "$1" >&2; fail "$lbl: dirty usig"; }
+}
+
+group_a() {
 SRC="$TMP_DIR/pkg"
 CAS="$TMP_DIR/cas"
 mkdir -p "$SRC"
@@ -438,337 +542,70 @@ n_stub4=$(ls "$FCAS4.recs"/*.stub 2>/dev/null | wc -l | tr -d ' ')
 check_usig_sizes "$FCAS4" exact "fork4 big"
 echo "  narrow --jobs 4: <16 KiB stays in-process & >=16 KiB forks + recovers 4/4 sidecars (OK)"
 
-echo "=== fsum/hstat/osha [9/14]: cold build pre-records .fsum for simple/builtin-ctor consts (warm #1 HIT) ==="
-F9="$TMP_DIR/cold_fsum_pkg"
-CAS9="$TMP_DIR/cas_cold_fsum"
-mkdir -p "$F9" "$TMP_DIR/out9a" "$TMP_DIR/out9b"
-cat > "$F9/consts.pion" <<'PION'
-struct SpanLike { file : String, line : Int }
-let K_SPAN : SpanLike = SpanLike::{ file: "", line: 0 }
-let K_BASE : Int = 40
-let K_CHAIN : Int = K_ALIAS
-let K_SUM : Int = K_CHAIN + 2
-let K_ATOM : AtomicInt = AtomicInt::new(0)
-let K_MU : Mutex[Array[Int]] = Mutex::new([])
-PION
-cat > "$F9/main.pion" <<'PION'
-let K_ALIAS : Int = K_BASE
+# Owned mutable-global writer markers (moved from [14/14] to balance e2e_pair).
+# Each writer contributes its own global mark, even if another unit has
+# already written the same table. Keep the array effect in both body variants.
+echo "=== fsum/hstat/osha [14b/14]: owned mutable-global .peff markers ==="
+MG="$TMP_DIR/owned"
+mkdir -p "$MG"
+cat > "$MG/a.pion" <<'PION'
+let TABLE : FixedArray[Int] = [1]
 pub fn main(w : World) -> Unit {
-  let _ = K_ATOM.fetch_add(1)
-  K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
-  io_println(w, "coldfsum=" + (K_SUM + K_SPAN.line).to_string())
+  let tmp : FixedArray[Int] = [0]
+  left(tmp)
+  right(tmp)
+  io_println(w, TABLE[0].to_string())
 }
 PION
-env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a/app.bin" \
-  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9a" || { cat "$TMP_DIR/err9a" >&2; fail "cold fsum cold build failed"; }
-[ "$("$TMP_DIR/out9a/app.bin")" = "coldfsum=42" ] || fail "cold fsum wrong output"
-n_fsum9=$(ls "$CAS9"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsum9" -eq 1 ] || fail "cold build did not pre-record usig/*.fsum (got $n_fsum9)"
-fsum9=$(ls "$CAS9"/usig/*.fsum)
-fk9="fsum:$(basename "$fsum9" .fsum)"
-idx9=$(awk -F '\t' -v k="$fk9" '$1 == k { print $2 }' "$CAS9/index.tsv" | tail -n 1)
-want9=$(python3 -S -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$fsum9")
-[ -n "$idx9" ] && [ "$idx9" -eq "$want9" ] || fail "cold fsum index.tsv size ($idx9) != disk ($want9)"
-env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9b/app.bin" \
-  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "cold fsum warm #1 failed"; }
-grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
-[ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
-unit_recs_open "$CAS9"
-grep -q '^#cfalias K_CHAIN|K_ALIAS$' "$CAS9.recs"/*.sig || fail "missing cross-unit alias"
-echo "  cross-unit data alias chain: first warm fsum HIT under demand verification"
-# Verify Tier-1 lite usig contract: fn-bearing .sig starts with #sig-lite without fn #fdep,
-# and zero .fsig/.fsigh records are materialized on the fast path (even under verify).
-grep -q '^#sig-lite$' "$CAS9.recs"/*.sig || fail "fast-path package did not emit #sig-lite .sig"
-if grep -q '^#fdep main|' "$CAS9.recs"/*.sig; then
-  fail "fast-path package unexpectedly emitted eager fn #fdep in .sig"
-fi
-n_fsig9=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsig9" -eq 0 ] || fail "fast-path package unexpectedly materialized $n_fsig9 .fsig/.fsigh files"
-# Signature edit followed by body edit on a package with a struct-literal const (#cfdef ...|?)
-# must stay on Tier-1 (0 .fsig/.fsigh materialized) and pass PION_SIG_VERIFY_DEMAND=1.
-mkdir -p "$TMP_DIR/out9c" "$TMP_DIR/out9d"
-cat >> "$F9/main.pion" <<'PION'
-pub fn extra_sig(x : Int) -> Int { x + 1 }
-PION
-env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9c/app.bin" \
-  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9c" || { cat "$TMP_DIR/err9c" >&2; fail "cold fsum sig edit failed"; }
-grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9c" || { cat "$TMP_DIR/err9c" >&2; fail "sig edit want MISS"; }
-[ "$("$TMP_DIR/out9c/app.bin")" = "coldfsum=42" ] || fail "sig edit wrong output"
-unit_recs_open "$CAS9"
-n_fsig9_sig=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsig9_sig" -eq 0 ] || fail "sig edit on struct-literal const package unexpectedly escalated ($n_fsig9_sig .fsig/.fsigh)"
-# Follow-up body edit in extra_sig must HIT Tier-1 fsum and still materialize 0 .fsig/.fsigh.
-cat > "$F9/main.pion" <<'PION'
-let K_ALIAS : Int = K_BASE
-pub fn main(w : World) -> Unit {
-  let _ = K_ATOM.fetch_add(1)
-  K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
-  io_println(w, "coldfsum=" + (K_SUM + K_SPAN.line).to_string())
+mg_writer() {
+  printf 'pub fn %s(tmp : FixedArray[Int]) -> Unit { %s[0] = %s }\n' "$1" "$2" "$3" > "$MG/$1.pion"
 }
-pub fn extra_sig(x : Int) -> Int { x + 2 }
-PION
-env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9d/app.bin" \
-  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9d" || { cat "$TMP_DIR/err9d" >&2; fail "cold fsum body edit failed"; }
-grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9d" || { cat "$TMP_DIR/err9d" >&2; fail "body edit after sig edit missed Tier-1 fsum"; }
-unit_recs_open "$CAS9"
-n_fsig9_body=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsig9_body" -eq 0 ] || fail "body edit after sig edit unexpectedly escalated ($n_fsig9_body .fsig/.fsigh)"
-
-# Negative guard 1: local method on whitelisted builtin receiver (`Array::zzz`) stays fail-closed
-F9S="$TMP_DIR/cold_fsum_shadow"
-CAS9S="$TMP_DIR/cas_cold_fsum_shadow"
-mkdir -p "$F9S" "$TMP_DIR/out9s1" "$TMP_DIR/out9s2"
-cat > "$F9S/shadow.pion" <<'PION'
-fn Array::zzz(x : Int) -> Int { x + 1 }
-let S_VAL : Int = Array::zzz(9)
-PION
-cat > "$F9S/main.pion" <<'PION'
-pub fn main(w : World) -> Unit {
-  io_println(w, "shadow=" + S_VAL.to_string())
-}
-PION
-env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9s1/app.bin" \
-  "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s1" || { cat "$TMP_DIR/err9s1" >&2; fail "shadow cold build failed"; }
-[ "$("$TMP_DIR/out9s1/app.bin")" = "shadow=10" ] || fail "shadow wrong output"
-n_fsum9s=$(ls "$CAS9S"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsum9s" -eq 0 ] || fail "local builtin-receiver method const unexpectedly wrote cold .fsum ($n_fsum9s)"
-env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9s2/app.bin" \
-  "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 failed"; }
-grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 should run full planner"; }
-
-# Negative guard 2: indirect call (`pick@0`) and IIFE closure (`$cb_ci_*@0`) with ambiguous method body edit
-# Must NEVER pre-record cold .fsum; editing pick's local receiver One -> Two must output 22 (not 0) and pass verify.
-F9A="$TMP_DIR/cold_fsum_ambig"
-CAS9A="$TMP_DIR/cas_cold_fsum_ambig"
-mkdir -p "$F9A" "$TMP_DIR/out9a1" "$TMP_DIR/out9a2" "$TMP_DIR/out9a3"
-cat > "$F9A/types.pion" <<'PION'
-struct One { n : Int }
-struct Two { n : Int }
-fn One::get(self : One) -> Int { BEFORE + self.n }
-fn Two::get(self : Two) -> Int { AFTER + self.n }
-let BEFORE : Int = [11][0]
-let A_IND : Int = (if true { pick } else { pick })()
-let A_IIFE : Int = (fn() -> Int { let o = One::{ n: 0 }; o.get() })()
-let AFTER : Int = [22][0]
-PION
-cat > "$F9A/pick.pion" <<'PION'
-fn pick() -> Int {
-  let v = One::{ n: 0 }
-  v.get()
-}
-pub fn main(w : World) -> Unit {
-  io_println(w, A_IND.to_string() + ":" + A_IIFE.to_string())
-}
-PION
-env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a1/app.bin" \
-  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a1" || { cat "$TMP_DIR/err9a1" >&2; fail "ambig cold build failed"; }
-[ "$("$TMP_DIR/out9a1/app.bin")" = "11:11" ] || fail "ambig cold output wrong: $("$TMP_DIR/out9a1/app.bin")"
-n_fsum9a=$(ls "$CAS9A"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsum9a" -eq 0 ] || fail "indirect/IIFE const unexpectedly wrote cold .fsum ($n_fsum9a)"
-cat > "$F9A/pick.pion" <<'PION'
-fn pick() -> Int {
-  let v = Two::{ n: 0 }
-  v.get()
-}
-pub fn main(w : World) -> Unit {
-  io_println(w, A_IND.to_string() + ":" + A_IIFE.to_string())
-}
-PION
-env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a2/app.bin" \
-  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a2" || { cat "$TMP_DIR/err9a2" >&2; fail "ambig edit build failed"; }
-[ "$("$TMP_DIR/out9a2/app.bin")" = "22:11" ] || fail "ambig edit output wrong (stale init order?): $("$TMP_DIR/out9a2/app.bin")"
-env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9a3/app.bin" \
-  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a3" || { cat "$TMP_DIR/err9a3" >&2; fail "ambig verify build failed"; }
-[ "$("$TMP_DIR/out9a3/app.bin")" = "22:11" ] || fail "ambig verify output wrong"
-
-# Negative guard 3: an `equal` or `#into` function runs without being named, so the row of a const
-# with a call only says that one may (`run?:`). Its file has no const of its own.
-for kind in equal into; do
-  F9U="$TMP_DIR/cold_fsum_$kind"
-  CAS9U="$TMP_DIR/cas_cold_fsum_$kind"
-  mkdir -p "$F9U" "$TMP_DIR/out9u1$kind" "$TMP_DIR/out9u2$kind"
-  printf 'let U_ATOM : AtomicInt = AtomicInt::new(4)\nlet AFTER : Int = [22][0]\n' > "$F9U/consts.pion"
-  if [ "$kind" = equal ]; then
-    printf 'struct Box { n : Int }\nimpl Eq for Box { fn equal(self : Box, o : Box) -> Bool { self.n + AFTER == o.n + AFTER } }\n'
-  else
-    printf 'struct Box { n : Int }\n#into\nfn Box::of(n : Int) -> Box { Box::{ n: n + AFTER } }\n'
-  fi > "$F9U/box.pion"
-  printf 'pub fn main(w : World) -> Unit { io_println(w, "u=" + U_ATOM.load().to_string()) }\n' > "$F9U/main.pion"
-  for n in 1 2; do
-    env PION_CACHE_DIR="$CAS9U" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9u$n$kind/app.bin" \
-      "$F9U/consts.pion" "$F9U/box.pion" "$F9U/main.pion" 2>"$TMP_DIR/err9u" || { cat "$TMP_DIR/err9u" >&2; fail "$kind build $n failed"; }
-    [ "$("$TMP_DIR/out9u$n$kind/app.bin")" = "u=4" ] || fail "$kind build $n wrong output"
-    n_fsum9u=$(ls "$CAS9U"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
-    [ "$n" -eq 2 ] || [ "$n_fsum9u" -eq 0 ] || fail "package with an unnamed $kind unexpectedly wrote cold .fsum ($n_fsum9u)"
+mg_check() {
+  for cache in warm "cold_$1"; do
+    dst="$MG/$cache"
+    mkdir -p "$dst"
+    env PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$dst/cas" "$PIONC" build --release -o "$dst/app.bin" \
+      "$MG/a.pion" "$MG/left.pion" "$MG/right.pion" || fail "global $1 $cache build"
+    [ "$("$dst/app.bin")" = "$2" ] || fail "global $1 $cache output"
   done
-done
-echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & builtin-shadow/indirect/IIFE/unnamed fail-closed (OK)"
-
-echo "=== fsum/hstat/osha [10/14]: Tier-2 lazy .fsig catches cross-file body-only const cycle ==="
-F10="$TMP_DIR/tier2_cycle_pkg"
-CAS10="$TMP_DIR/cas_tier2_cycle"
-mkdir -p "$F10" "$TMP_DIR/out10a" "$TMP_DIR/out10b" "$TMP_DIR/out10c"
-cat > "$F10/consts.pion" <<'PION'
-let K_FN : () -> Int = helper
-let K_A : Int = K_FN()
-PION
-cat > "$F10/helper.pion" <<'PION'
-fn helper() -> Int { 7 }
-pub fn main(w : World) -> Unit {
-  io_println(w, "t2=" + K_A.to_string())
-}
-PION
-env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10a/app.bin" \
-  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10a" || { cat "$TMP_DIR/err10a" >&2; fail "tier2 cold failed"; }
-[ "$("$TMP_DIR/out10a/app.bin")" = "t2=7" ] || fail "tier2 cold wrong output"
-# The function alias must not be treated as a data-only chain.
-unit_recs_open "$CAS10"
-grep -q '^#cfalias K_FN|helper$' "$CAS10.recs"/*.sig || fail "missing callable alias"
-# Cold build writes lite .sig only (no .fsig yet).
-n_fsig10_cold=$(ls "$CAS10.recs"/*.fsig 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsig10_cold" -eq 0 ] || fail "tier2 cold build eagerly wrote $n_fsig10_cold .fsig files"
-# Warm #1 escalates to Tier 2, materializes .fsig/.fsigh, and records fsum.
-env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10b/app.bin" \
-  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b" >&2; fail "tier2 warm #1 failed"; }
-grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b" >&2; fail "tier2 warm #1 want MISS"; }
-unit_recs_open "$CAS10"
-n_fsig10_w1=$(ls "$CAS10.recs"/*.fsig 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsig10_w1" -ge 1 ] || fail "tier2 warm #1 did not materialize .fsig"
-# Warm #2 hits fsum directly via .fsigh (and trace key matches the Tier-2 .fsum file).
-env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out10c/app.bin" \
-  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 warm #2 failed"; }
-grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 warm #2 want HIT"; }
-t2_fsum_base=$(basename "$(ls "$CAS10"/usig/*.fsum | head -n 1)" .fsum)
-t2_key16=$(printf '%s' "$t2_fsum_base" | cut -c1-16)
-grep -q "HIT key=$t2_key16" "$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 HIT trace key mismatch (want $t2_key16)"; }
-# Crash-recovery: delete .fsigh while keeping .fsig -> next build self-heals .fsigh, build after that HITS.
-unit_recs_open "$CAS10"
-rm -f "$CAS10.recs"/*.fsigh
-unit_recs_close "$CAS10"
-mkdir -p "$TMP_DIR/out10h1" "$TMP_DIR/out10h2"
-env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10h1/app.bin" \
-  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10h1" || { cat "$TMP_DIR/err10h1" >&2; fail "tier2 fsigh self-heal build failed"; }
-grep -q "MISS key=$t2_key16" "$TMP_DIR/err10h1" || { cat "$TMP_DIR/err10h1" >&2; fail "tier2 self-heal MISS trace key mismatch (want $t2_key16)"; }
-unit_recs_open "$CAS10"
-n_fsigh10_healed=$(ls "$CAS10.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsigh10_healed" -ge 1 ] || fail "tier2 did not self-heal missing .fsigh"
-env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10h2/app.bin" \
-  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10h2" || { cat "$TMP_DIR/err10h2" >&2; fail "tier2 post-heal build failed"; }
-grep -q "HIT key=$t2_key16" "$TMP_DIR/err10h2" || { cat "$TMP_DIR/err10h2" >&2; fail "tier2 post-heal did not HIT fsum ($t2_key16)"; }
-# Body-only edit in helper.pion introduces a const cycle (helper() -> K_A): must be caught!
-cat > "$F10/helper.pion" <<'PION'
-fn helper() -> Int { K_A }
-pub fn main(w : World) -> Unit {
-  io_println(w, "t2=" + K_A.to_string())
-}
-PION
-set +e
-env PION_CACHE_DIR="$CAS10" "$PIONC" build -o "$TMP_DIR/out10c/cyc.bin" \
-  "$F10/consts.pion" "$F10/helper.pion" > "$TMP_DIR/err10d" 2>&1
-rc10=$?
-set -e
-[ "$rc10" -ne 0 ] || fail "tier2 body-only const cycle edit unexpectedly succeeded"
-grep -q 'E_CONST_CYCLE' "$TMP_DIR/err10d" || fail "tier2 cycle edit missing E_CONST_CYCLE: $(cat "$TMP_DIR/err10d")"
-echo "  Tier-2 lazy .fsig: cold=0 .fsig -> warm#1 materialize -> warm#2 HIT -> body-only cycle caught (OK)"
-
-echo "=== fsum/hstat/osha [11/14]: #thread_local package never records lite cold .fsum; sibling TL read invalidates ==="
-for MODE in zero_const sigsafe_const; do
-  F11="$TMP_DIR/tl_$MODE"
-  CAS11="$TMP_DIR/cas11_$MODE"
-  mkdir -p "$F11" "$TMP_DIR/out11_${MODE}_a" "$TMP_DIR/out11_${MODE}_b"
-  EXTRA_CONST=""
-  if [ "$MODE" = "sigsafe_const" ]; then
-    EXTRA_CONST="pub let K_SAFE : Int = 7"
+  same_linked_image "$MG/warm/app.bin" "$dst/app.bin" || fail "global $1 warm != cold"
+  unit_recs_open "$dst/cas"
+  unit_recs_open "$MG/warm/cas"
+  for f in "$dst/cas.recs"/*.peff "$dst/cas"/ssa/*.ssa; do
+    cmp "$f" "$MG/warm/${f#"$dst/"}" || fail "global $1 warm != cold for $f"
+  done
+  count=$(grep -hFx '// @pion-mut-global TABLE' "$dst"/cas.recs/*.peff | wc -l | tr -d ' ')
+  [ "$count" = "$3" ] || fail "global $1: found $count writers, want $3"
+  if [ "$3" = 0 ]; then
+    grep -Fq 'data $pion_const_TABLE = align 8 { l $__pion_imm_' "$dst"/cas/ssa/*.ssa || fail "global $1 static table"
+  else
+    grep -Fq 'data $pion_const_TABLE = align 8 { z 16 }' "$dst"/cas/ssa/*.ssa || fail "global $1 owned slot"
+    grep -Fq 'call $pion_rc_mg_load(l $pion_const_TABLE)' "$dst"/cas/ssa/*.ssa || fail "global $1 owned read"
   fi
-  cat > "$F11/c.pion" <<PION
-pub struct BoxS { mut s : String }
-$EXTRA_CONST
-fn init_tl() -> Int { 42 }
-#thread_local pub let SIB_TL : Int = init_tl()
-PION
-  cat > "$F11/b.pion" <<'PION'
-pub fn sib_work() -> Int { 1 }
-PION
-  cat > "$F11/a.pion" <<'PION'
-pub fn caller(h : BoxS) -> Int {
-  let s = h.s
-  let _ = sib_work()
-  s.length()
+  echo "  global $1: $count writers, warm == cold (sidecars, SSA, linked image)"
 }
-pub fn main(w : World) -> Unit {
-  let h = BoxS::{ s: "initial_long_heap_string_1234567890" }
-  io_println(w, "tl=" + caller(h).to_string())
+mg_writer left TABLE 2
+mg_writer right TABLE 3
+mg_check both 3 2
+mg_writer left tmp 2
+mg_check right 3 1
+# Repair a single damaged writer, then a missing reader, from the same inputs.
+writer=$(grep -lFx '// @pion-mut-global TABLE' "$MG"/cold_right/cas.recs/*.peff)
+printf 'peff1\n' > "$MG/warm/cas.recs/${writer##*/}"
+unit_recs_close "$MG/warm/cas"
+mg_check repaired 3 1
+rm "$MG/warm/cas.recs/$(sha256_of "$MG/a.pion").peff"
+unit_recs_close "$MG/warm/cas"
+mg_check missing 3 1
+mg_writer right tmp 3
+mg_check neither 1 0
+mg_writer left TABLE 2
+mg_check left 2 1
+mg_writer right TABLE 3
+mg_check restored 3 2
 }
-PION
-  env PION_CACHE_DIR="$CAS11" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out11_${MODE}_a/app.bin" \
-    "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_${MODE}_a" || { cat "$TMP_DIR/err11_${MODE}_a" >&2; fail "tl $MODE cold failed"; }
-  [ "$("$TMP_DIR/out11_${MODE}_a/app.bin")" = "tl=35" ] || fail "tl $MODE cold wrong output"
-  n_fsum11_cold=$(ls "$CAS11"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
-  [ "$n_fsum11_cold" -eq 0 ] || fail "tl $MODE cold build recorded lite .fsum ($n_fsum11_cold)"
-  # Body-only edit in b.pion adds a read of sibling #thread_local SIB_TL:
-  # incremental build under PION_SIG_VERIFY_DEMAND=1 must escalate, invalidate sigs_hash, and match cold!
-  cat > "$F11/b.pion" <<'PION'
-pub fn sib_work() -> Int { SIB_TL }
-PION
-  env PION_CACHE_DIR="$CAS11" PION_SIG_VERIFY_DEMAND=1 PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out11_${MODE}_b/app.bin" \
-    "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_${MODE}_b" || { cat "$TMP_DIR/err11_${MODE}_b" >&2; fail "tl $MODE inc verify failed"; }
-  grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err11_${MODE}_b" || { cat "$TMP_DIR/err11_${MODE}_b" >&2; fail "tl $MODE inc want MISS"; }
-  [ "$("$TMP_DIR/out11_${MODE}_b/app.bin")" = "tl=35" ] || fail "tl $MODE inc wrong output"
-  # #686 dual-mode check on sigsafe_const: calling sib_work (which reads #thread_local SIB_TL)
-  # during `let s = h.s` borrow must retain RC in default mode just like PION_J2_DISABLE=pir_borrow,
-  # while switching default -> pir_borrow -> default in the same CAS uses a new unit and restores the same linked image.
-  if [ "$MODE" = "sigsafe_const" ]; then
-    CAS11_D="$TMP_DIR/cas11_dual"
-    mkdir -p "$CAS11_D" "$TMP_DIR/out11_d1" "$TMP_DIR/out11_d2" "$TMP_DIR/out11_off"
-    env PION_CACHE_DIR="$CAS11_D" PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release \
-      -o "$TMP_DIR/out11_d1/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_d1"
-    [ "$("$TMP_DIR/out11_d1/app.bin")" = "tl=35" ] || fail "tl dual def1 wrong output"
-    K11_DEF1="$(cas_bin_trace_key MISS "$TMP_DIR/err11_d1")"
-    [ -n "$K11_DEF1" ] || fail "tl dual def1 missing bin MISS key"
-    find "$CAS11_D/ssa" -maxdepth 1 -name '*.ssa' 2>/dev/null | sort > "$TMP_DIR/ssa11_d1.list"
-    [ -s "$TMP_DIR/ssa11_d1.list" ] || fail "tl dual def1 wrote no ssa/*.ssa"
 
-    record_darwin_bin_hit "$CAS11_D" "$TMP_DIR/out11_hit/app.bin" "$K11_DEF1" "tl=35" \
-      "$F11/a.pion" "$F11/b.pion" "$F11/c.pion"
-    env PION_CACHE_DIR="$CAS11_D" PION_J2_DISABLE=pir_borrow PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release \
-      -o "$TMP_DIR/out11_off/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_off"
-    [ "$("$TMP_DIR/out11_off/app.bin")" = "tl=35" ] || fail "tl dual pir_borrow wrong output"
-    # Under #686, default already fails closed on TLS-in-borrow, so pir_borrow compiles new unit
-    # .ssa entries under j2dis=pir_borrow whose emitted .o bytes match default (bin may HIT K11_DEF1).
-    find "$CAS11_D/ssa" -maxdepth 1 -name '*.ssa' 2>/dev/null | sort > "$TMP_DIR/ssa11_after_off.list"
-    comm -13 "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_after_off.list" > "$TMP_DIR/ssa11_off.list"
-    [ -s "$TMP_DIR/ssa11_off.list" ] || fail "tl dual pir_borrow wrote no new ssa/*.ssa"
-
-    python3 -S - "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_off.list" <<'PY'
-import re, sys
-FN_RE = re.compile(r"(?m)^(?:export\s+)?function\b[^\n]*\$pion_fn_caller\([^\n]*\)\s*\{\n(.*?)\n\}(?:\n|$)", re.S)
-def caller_rc(list_path):
-    bodies = []
-    for p in open(list_path, encoding="utf-8").read().splitlines():
-        if not p:
-            continue
-        s = open(p, encoding="utf-8", errors="ignore").read()
-        bodies.extend(FN_RE.findall(s))
-    assert len(bodies) == 1, f"expected unique function def pion_fn_caller in {list_path}, found {len(bodies)}"
-    body = bodies[0]
-    return body.count("$pion_rc_inc("), body.count("$pion_rc_dec(")
-d_inc, d_dec = caller_rc(sys.argv[1])
-o_inc, o_dec = caller_rc(sys.argv[2])
-assert d_inc >= 1 and d_dec >= 1, f"#686 TLS-in-borrow must retain RC in default mode: {d_inc}/{d_dec}"
-assert (d_inc, d_dec) == (o_inc, o_dec), f"default vs pir_borrow caller RC mismatch: {d_inc}/{d_dec} vs {o_inc}/{o_dec}"
-print(f"  #686 TLS-in-borrow dual-mode: caller rc_inc/dec def={d_inc}/{d_dec} == pir_borrow={o_inc}/{o_dec} (PASS)")
-PY
-
-    env PION_CACHE_DIR="$CAS11_D" PION_CAS_TRACE=1 "$PIONC" build --release \
-      -o "$TMP_DIR/out11_d2/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_d2"
-    [ "$("$TMP_DIR/out11_d2/app.bin")" = "tl=35" ] || fail "tl dual switch-back wrong output"
-    K11_DEF2="$(cas_bin_trace_key HIT "$TMP_DIR/err11_d2")"
-    [ "$K11_DEF2" = "$K11_DEF1" ] || fail "tl dual switch-back did not HIT traced bin key ($K11_DEF2 vs $K11_DEF1)"
-    same_bin_after_switch "$TMP_DIR/out11_d1/app.bin" "$TMP_DIR/out11_hit/app.bin" "$TMP_DIR/out11_d2/app.bin" || fail "tl dual switch-back binary differs"
-  fi
-done
-echo "  #thread_local cold=0 .fsum -> sibling TL read edit MISS + PION_SIG_VERIFY_DEMAND=1 OK"
-
+group_b() {
 echo "=== fsum/hstat/osha [14/14]: typed PIR .peff sidecar, leaf-only body edit cold==warm, tamper recovery ==="
 CAS14="$TMP_DIR/cas14"
 F14="$TMP_DIR/peff_pkg"
@@ -1128,252 +965,7 @@ mixed_check generic_back 35
 echo "  generic body and transitive effect edits and reverts cold==warm (OK)"
 }
 
-checked_input_cases() {
-echo "=== fsum/hstat/osha [12/14]: type-checked input sets for C exports and thread boundaries ==="
-# Legal body-only versions keep the package signature, so units built in
-# different builds can all hit for a combination never checked as a whole.
-# The `fsum:` tcset record (compiler + pkg + ordered path/source hashes) must
-# exist before such a build links: a missing or damaged record means a full
-# type check (same verdict as a cold `pionc check`) and a re-record.
-# Compare every diagnostic's file, line, column, code and message as JSON.
-# Keep duplicates and unescape quotes in messages before comparing.
-compare_diags() {
-  python3 -S - "$@" <<'PY'
-import json, sys
-
-def rows(path):
-    out = []
-    for line in open(path, encoding="utf-8", errors="replace"):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            doc = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(doc, dict) and isinstance(doc.get("diagnostics"), list):
-            for d in doc["diagnostics"]:
-                out.append(tuple(str(d.get(k, "")) for k in ("file", "line", "col", "code", "message")))
-    return sorted(out)
-
-warm, cold, code = rows(sys.argv[1]), rows(sys.argv[2]), sys.argv[3]
-if not warm or warm != cold or not any(r[3] == code for r in warm):
-    print("warm:", warm, file=sys.stderr)
-    print("cold:", cold, file=sys.stderr)
-    sys.exit(1)
-PY
-}
-published_unit() {
-  unit_hash=$(sha256_of "$2")
-  unit_recs_open "$1"
-  set -- "$1.recs/$unit_hash.sig"
-  [ -f "$1" ] && [ -f "${1%.sig}.stub" ] && [ -f "${1%.sig}.sigh" ] &&
-    [ "$(cat "${1%.sig}.sigh")" = "$(sha256_of "$1")" ] || fail "$lbl: missing or inconsistent unit metadata for $unit_hash"
-}
-unpublished_unit() {
-  unit_recs_open "$1"
-  for path in "$1.recs/$(sha256_of "$2")".*; do
-    [ ! -e "$path" ] || fail "$lbl: failed type check published $path"
-  done
-}
-clean_usigs() {
-  grep -q '^\[cas\] usig=[^ ]* dirty=0$' "$1" || { cat "$1" >&2; fail "$lbl: dirty usig"; }
-}
-for MODE in plain any_thread; do
-  F12="$TMP_DIR/tcset_$MODE"
-  CAS12="$TMP_DIR/cas12_$MODE"
-  mkdir -p "$F12"
-  ATTR=""
-  [ "$MODE" = any_thread ] && ATTR="#any_thread"
-  ver_e() {
-    printf '%s\npub extern "C" fn ex_entry(k : Int) -> Int = "pion_tcset_entry" {\n  %s\n}\n' "$ATTR" "$1" > "$F12/e.pion"
-  }
-  ver_h() {
-    printf 'pub fn helper() -> Int {\n  %s\n}\n' "$1" > "$F12/h.pion"
-  }
-  # `spawn` -> plain wrapper -> the local bodied export, in both modes.
-  cat > "$F12/m.pion" <<'PION'
-let LOG : Array[Int] = []
-fn wrap() -> Int { unsafe { ex_entry(1) } }
-pub fn main(w : World) -> Unit {
-  LOG.push(1)
-  scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit { let _ = wrap() })
-  })
-  io_println(w, "r=" + unsafe { ex_entry(3) }.to_string() + "," + LOG.length().to_string())
-}
-PION
-  N12=0
-  # b12 <label> [env...]: incremental build of the current sources; stderr in err12.
-  b12() {
-    lbl="$1"
-    shift
-    N12=$((N12 + 1))
-    mkdir -p "$TMP_DIR/out12_${MODE}_$N12"
-    BIN12="$TMP_DIR/out12_${MODE}_$N12/app.bin"
-    set +e
-    env PION_CACHE_DIR="$CAS12" PION_CAS_TRACE=1 "$@" "$PIONC" build --diag-compile="$TMP_DIR/d12.json" -o "$BIN12" \
-      "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/err12" 2>&1
-    RC12=$?
-    set -e
-  }
-  ok12() {
-    [ "$RC12" -eq 0 ] || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: build failed"; }
-    got=$("$BIN12") || fail "tcset $MODE $lbl: run failed"
-    [ "$got" = "$1" ] || fail "tcset $MODE $lbl: output '$got', want '$1'"
-  }
-  want12() {
-    if [ "$1" = none ]; then
-      if grep -q '^\[cas\] tcset=' "$TMP_DIR/err12"; then cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: unexpected tcset lookup"; fi
-    else
-      grep -q "^\[cas\] tcset=[^ ]* $1 " "$TMP_DIR/err12" || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: want tcset $1"; }
-    fi
-  }
-  no12() {
-    if grep -q "^\[cas\] tcset=[^ ]* $1 " "$TMP_DIR/err12"; then cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: unexpected tcset $1"; fi
-  }
-  hits12() {
-    tr ',' '\n' < "$TMP_DIR/d12.json" | grep -q "\"hit\":$1\$" || { cat "$TMP_DIR/d12.json" >&2; fail "tcset $MODE $lbl: want $1 unit hits"; }
-  }
-  # cold check verdict of the current sources (fresh cache)
-  cold_check() {
-    rm -rf "$TMP_DIR/cold12"
-    set +e
-    env PION_CACHE_DIR="$TMP_DIR/cold12" "$PIONC" check "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/chk12" 2>&1
-    CRC=$?
-    set -e
-    if [ "$1" = ok ]; then
-      [ "$CRC" -eq 0 ] || { cat "$TMP_DIR/chk12" >&2; fail "tcset $MODE $lbl: cold check failed"; }
-    else
-      [ "$CRC" -ne 0 ] && grep -q "\"code\":\"$1\"" "$TMP_DIR/chk12" || { cat "$TMP_DIR/chk12" >&2; fail "tcset $MODE $lbl: cold check want $1"; }
-    fi
-  }
-  tcset_files() {
-    grep -l '^tcset-ok-v1$' "$CAS12"/usig/*.fsum 2>/dev/null || true
-  }
-
-  ver_e 'k + helper()'; ver_h '1'
-  b12 "cold X1Y1"; ok12 "r=4,1"; want12 RECORD; cold_check ok
-  [ -n "$(tcset_files)" ] || fail "tcset $MODE: cold build recorded no tcset"
-  b12 "no-op X1Y1"; ok12 "r=4,1"; want12 HIT; no12 RECORD; hits12 3
-  ver_h '2'
-  b12 "partial X2Y1"; ok12 "r=5,1"; want12 MISS; want12 RECORD; cold_check ok
-  ver_h '1'; ver_e 'k * 2 + helper()'
-  b12 "partial X1Y2"; ok12 "r=7,1"; want12 MISS; want12 RECORD; cold_check ok
-  published_unit "$CAS12" "$F12/e.pion"
-  # X2 (built with Y1) + Y2 (built with X1): every unit hits, the set is new.
-  ver_h '2'
-  b12 "all-hit recombined X2Y2"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD; cold_check ok
-  clean_usigs "$TMP_DIR/err12"
-  b12 "all-hit X2Y2 again"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
-  tcset_files | while IFS= read -r f; do printf 'tcset-ok-v1\nnot-this-key\n' > "$f"; done
-  b12 "damaged record"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD
-  b12 "repaired record"; ok12 "r=8,1"; want12 HIT
-  tcset_files | while IFS= read -r f; do rm -f "$f"; done
-  b12 "lost record"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD
-  b12 "forced full (fallback)" PION_SIG_FORCE_FULL=1; ok12 "r=8,1"; want12 MISS
-  # The existing E_NOT_SEND regression: a helper reaching the mutable `LOG`,
-  # through the `#any_thread` entry or through `spawn` -> `wrap()` -> the
-  # plain export. Warm (incremental) and cold diagnostics must agree.
-  ver_h 'LOG.length()'
-  for R in 1 2; do
-    b12 "helper reaches LOG #$R"
-    [ "$RC12" -ne 0 ] && grep -q '"code":"E_NOT_SEND"' "$TMP_DIR/err12" || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE #$R: want E_NOT_SEND"; }
-    no12 RECORD
-    unpublished_unit "$CAS12" "$F12/h.pion"
-    cold_check E_NOT_SEND
-    compare_diags "$TMP_DIR/err12" "$TMP_DIR/chk12" E_NOT_SEND || fail "tcset $MODE #$R: warm diagnostics differ from cold"
-  done
-  # Back to a checked version: reuse without a new check.
-  ver_h '2'
-  b12 "revert to X2Y2"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
-  echo "  $MODE: cold RECORD -> no-op HIT -> partial/recombined all-hit MISS+full check+RECORD -> HIT; damaged/lost -> re-check; spawn->wrapper->export E_NOT_SEND warm == cold (OK)"
-done
-
-# No C export or generic body. Keep syntactic effects stable: the writer
-# changes a global index read to a store and the reader switches tables.
-# Only one combination of the three units crosses a boundary with a mutable table.
-reader12() {
-  printf 'let TABLE : Array[Int] = [1]\nlet OTHER : Array[Int] = [17]\nfn read_table() -> Int { %s }\n' "$1" > "$F12/e.pion"
-}
-writer12() {
-  printf 'fn update_table() -> Unit { %s }\n' "$1" > "$F12/h.pion"
-}
-caller12() {
-  if [ "$MODE" = spawn ]; then
-    boundary="scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = $1() }) })"
-  else
-    boundary="let _ = Mutex::new(fn() -> Unit { let _ = $1() })"
-  fi
-  cat > "$F12/m.pion" <<PION
-fn idle() -> Int { 0 }
-pub fn main(w : World) -> Unit {
-  update_table()
-  $boundary
-  io_println(w, read_table().to_string())
-}
-PION
-}
-artifacts12() {
-  unit_recs_open "$CAS12"
-  { tcset_files; find "$CAS12/obj" -type f -name '*.o'; find "$CAS12.recs" -name '*.objs' -o -name '*.peff'; } | sort
-}
-reject12() {
-  artifacts12 > "$TMP_DIR/before12"
-  if env PION_CACHE_DIR="$TMP_DIR/cold_${MODE}_$1" "$PIONC" build -o "$TMP_DIR/cold_${MODE}_$1.bin" \
-    "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/chk12" 2>&1; then
-    fail "$MODE $1: cold build accepted mutable table"
-  fi
-  for R in 1 2; do
-    b12 "$MODE $1 #$R"
-    [ "$RC12" -ne 0 ] && [ ! -f "$BIN12" ] || fail "$lbl: warm build accepted mutable table"
-    want12 MISS; no12 RECORD
-    compare_diags "$TMP_DIR/err12" "$TMP_DIR/chk12" E_NOT_SEND || fail "$lbl: diagnostics differ"
-    artifacts12 > "$TMP_DIR/after12"
-    cmp "$TMP_DIR/before12" "$TMP_DIR/after12" || fail "$lbl: published a check record or object"
-    if [ "$1" = writer ]; then unpublished_unit "$CAS12" "$F12/h.pion"; else clean_usigs "$TMP_DIR/err12"; fi
-  done
-}
-for MODE in spawn mutex; do
-  F12="$TMP_DIR/tcset_$MODE"
-  CAS12="$TMP_DIR/cas12_$MODE"
-  mkdir -p "$F12"
-  reader12 'TABLE[0]'; writer12 'let _ = TABLE[0]'; caller12 read_table
-  b12 "$MODE read-only"; ok12 1; want12 none
-  b12 "$MODE warm" PION_SIG_VERIFY_DEMAND=1; ok12 1; want12 none; hits12 3
-  writer12 'TABLE[0] = 2'
-  reject12 writer
-  reader12 'OTHER[0]'
-  b12 "$MODE independent reader"; ok12 17; want12 MISS; want12 RECORD
-  reader12 'TABLE[0]'; caller12 idle
-  b12 "$MODE idle"; ok12 2; want12 MISS; want12 RECORD
-  caller12 read_table
-  reject12 recombined
-  caller12 idle
-  b12 "$MODE revert"; ok12 2; want12 HIT; no12 RECORD; hits12 3
-  echo "  $MODE: writer edit and recombined clean units E_NOT_SEND twice == cold, no new record, sidecar or object, revert 3/3 (OK)"
-done
-
-# A class-2 declaration needs no private writer. Its whole-source record
-# must coexist with the generic record, including on the cold build.
-MODE=generic_boundary
-F12="$TMP_DIR/tcset_$MODE"
-CAS12="$TMP_DIR/cas12_$MODE"
-mkdir -p "$F12"
-printf 'pub let PUBLIC_TABLE : Array[Int] = [1]\n' > "$F12/e.pion"
-printf 'fn gid[T](x : T) -> T { x }\n' > "$F12/h.pion"
-cat > "$F12/m.pion" <<'PION'
-pub fn main(w : World) -> Unit {
-  let _ = Mutex::new(1)
-  io_println(w, gid(4).to_string())
-}
-PION
-b12 "generic and boundary cold"; ok12 4; want12 RECORD
-[ "$(tcset_files | wc -l | tr -d ' ')" = 2 ] || fail "expected generic and full records"
-b12 "generic and boundary warm"; ok12 4; no12 RECORD; hits12 3
-[ "$(grep -c '^\[cas\] tcset=[^ ]* HIT ' "$TMP_DIR/err12")" = 2 ] || fail "expected both record hits"
-echo "  class-2 declaration and Mutex.new: generic and full records both hit (OK)"
-
+group_c() {
 echo "=== fsum/hstat/osha [13/14]: generic packages reuse cached units only for a checked generic input set ==="
 # No C export: units with generic bodies (`#generic-body`) form the set, under
 # the whole package signature hash. Only ordinary finite generic code here.
@@ -1648,68 +1240,544 @@ for R in 1 2; do
 done
 echo "  generic: cold RECORD -> HIT; plain-file edit HIT (1 unit re-emitted); signature edit MISS; generic fn/impl/method edit re-emits units, output == cold; G1->G2->G1 reuse; all-hit damaged/lost record MISS -> check -> RECORD -> HIT; forced full MISS; C-export + generic; non-generic package no lookup (OK)"
 
-# Owned mutable-global writer markers (moved from [14/14] to balance e2e_pair).
-# Each writer contributes its own global mark, even if another unit has
-# already written the same table. Keep the array effect in both body variants.
-echo "=== fsum/hstat/osha [14b/14]: owned mutable-global .peff markers ==="
-MG="$TMP_DIR/owned"
-mkdir -p "$MG"
-cat > "$MG/a.pion" <<'PION'
-let TABLE : FixedArray[Int] = [1]
+echo "=== fsum/hstat/osha [10/14]: Tier-2 lazy .fsig catches cross-file body-only const cycle ==="
+F10="$TMP_DIR/tier2_cycle_pkg"
+CAS10="$TMP_DIR/cas_tier2_cycle"
+mkdir -p "$F10" "$TMP_DIR/out10a" "$TMP_DIR/out10b" "$TMP_DIR/out10c"
+cat > "$F10/consts.pion" <<'PION'
+let K_FN : () -> Int = helper
+let K_A : Int = K_FN()
+PION
+cat > "$F10/helper.pion" <<'PION'
+fn helper() -> Int { 7 }
 pub fn main(w : World) -> Unit {
-  let tmp : FixedArray[Int] = [0]
-  left(tmp)
-  right(tmp)
-  io_println(w, TABLE[0].to_string())
+  io_println(w, "t2=" + K_A.to_string())
 }
 PION
-mg_writer() {
-  printf 'pub fn %s(tmp : FixedArray[Int]) -> Unit { %s[0] = %s }\n' "$1" "$2" "$3" > "$MG/$1.pion"
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10a/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10a" || { cat "$TMP_DIR/err10a" >&2; fail "tier2 cold failed"; }
+[ "$("$TMP_DIR/out10a/app.bin")" = "t2=7" ] || fail "tier2 cold wrong output"
+# The function alias must not be treated as a data-only chain.
+unit_recs_open "$CAS10"
+grep -q '^#cfalias K_FN|helper$' "$CAS10.recs"/*.sig || fail "missing callable alias"
+# Cold build writes lite .sig only (no .fsig yet).
+n_fsig10_cold=$(ls "$CAS10.recs"/*.fsig 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig10_cold" -eq 0 ] || fail "tier2 cold build eagerly wrote $n_fsig10_cold .fsig files"
+# Warm #1 escalates to Tier 2, materializes .fsig/.fsigh, and records fsum.
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10b/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b" >&2; fail "tier2 warm #1 failed"; }
+grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b" >&2; fail "tier2 warm #1 want MISS"; }
+unit_recs_open "$CAS10"
+n_fsig10_w1=$(ls "$CAS10.recs"/*.fsig 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig10_w1" -ge 1 ] || fail "tier2 warm #1 did not materialize .fsig"
+# Warm #2 hits fsum directly via .fsigh (and trace key matches the Tier-2 .fsum file).
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out10c/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 warm #2 failed"; }
+grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 warm #2 want HIT"; }
+t2_fsum_base=$(basename "$(ls "$CAS10"/usig/*.fsum | head -n 1)" .fsum)
+t2_key16=$(printf '%s' "$t2_fsum_base" | cut -c1-16)
+grep -q "HIT key=$t2_key16" "$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 HIT trace key mismatch (want $t2_key16)"; }
+# Crash-recovery: delete .fsigh while keeping .fsig -> next build self-heals .fsigh, build after that HITS.
+unit_recs_open "$CAS10"
+rm -f "$CAS10.recs"/*.fsigh
+unit_recs_close "$CAS10"
+mkdir -p "$TMP_DIR/out10h1" "$TMP_DIR/out10h2"
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10h1/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10h1" || { cat "$TMP_DIR/err10h1" >&2; fail "tier2 fsigh self-heal build failed"; }
+grep -q "MISS key=$t2_key16" "$TMP_DIR/err10h1" || { cat "$TMP_DIR/err10h1" >&2; fail "tier2 self-heal MISS trace key mismatch (want $t2_key16)"; }
+unit_recs_open "$CAS10"
+n_fsigh10_healed=$(ls "$CAS10.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsigh10_healed" -ge 1 ] || fail "tier2 did not self-heal missing .fsigh"
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10h2/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10h2" || { cat "$TMP_DIR/err10h2" >&2; fail "tier2 post-heal build failed"; }
+grep -q "HIT key=$t2_key16" "$TMP_DIR/err10h2" || { cat "$TMP_DIR/err10h2" >&2; fail "tier2 post-heal did not HIT fsum ($t2_key16)"; }
+# Body-only edit in helper.pion introduces a const cycle (helper() -> K_A): must be caught!
+cat > "$F10/helper.pion" <<'PION'
+fn helper() -> Int { K_A }
+pub fn main(w : World) -> Unit {
+  io_println(w, "t2=" + K_A.to_string())
 }
-mg_check() {
-  for cache in warm "cold_$1"; do
-    dst="$MG/$cache"
-    mkdir -p "$dst"
-    env PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$dst/cas" "$PIONC" build --release -o "$dst/app.bin" \
-      "$MG/a.pion" "$MG/left.pion" "$MG/right.pion" || fail "global $1 $cache build"
-    [ "$("$dst/app.bin")" = "$2" ] || fail "global $1 $cache output"
-  done
-  same_linked_image "$MG/warm/app.bin" "$dst/app.bin" || fail "global $1 warm != cold"
-  unit_recs_open "$dst/cas"
-  unit_recs_open "$MG/warm/cas"
-  for f in "$dst/cas.recs"/*.peff "$dst/cas"/ssa/*.ssa; do
-    cmp "$f" "$MG/warm/${f#"$dst/"}" || fail "global $1 warm != cold for $f"
-  done
-  count=$(grep -hFx '// @pion-mut-global TABLE' "$dst"/cas.recs/*.peff | wc -l | tr -d ' ')
-  [ "$count" = "$3" ] || fail "global $1: found $count writers, want $3"
-  if [ "$3" = 0 ]; then
-    grep -Fq 'data $pion_const_TABLE = align 8 { l $__pion_imm_' "$dst"/cas/ssa/*.ssa || fail "global $1 static table"
-  else
-    grep -Fq 'data $pion_const_TABLE = align 8 { z 16 }' "$dst"/cas/ssa/*.ssa || fail "global $1 owned slot"
-    grep -Fq 'call $pion_rc_mg_load(l $pion_const_TABLE)' "$dst"/cas/ssa/*.ssa || fail "global $1 owned read"
-  fi
-  echo "  global $1: $count writers, warm == cold (sidecars, SSA, linked image)"
-}
-mg_writer left TABLE 2
-mg_writer right TABLE 3
-mg_check both 3 2
-mg_writer left tmp 2
-mg_check right 3 1
-# Repair a single damaged writer, then a missing reader, from the same inputs.
-writer=$(grep -lFx '// @pion-mut-global TABLE' "$MG"/cold_right/cas.recs/*.peff)
-printf 'peff1\n' > "$MG/warm/cas.recs/${writer##*/}"
-unit_recs_close "$MG/warm/cas"
-mg_check repaired 3 1
-rm "$MG/warm/cas.recs/$(sha256_of "$MG/a.pion").peff"
-unit_recs_close "$MG/warm/cas"
-mg_check missing 3 1
-mg_writer right tmp 3
-mg_check neither 1 0
-mg_writer left TABLE 2
-mg_check left 2 1
-mg_writer right TABLE 3
-mg_check restored 3 2
+PION
+set +e
+env PION_CACHE_DIR="$CAS10" "$PIONC" build -o "$TMP_DIR/out10c/cyc.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" > "$TMP_DIR/err10d" 2>&1
+rc10=$?
+set -e
+[ "$rc10" -ne 0 ] || fail "tier2 body-only const cycle edit unexpectedly succeeded"
+grep -q 'E_CONST_CYCLE' "$TMP_DIR/err10d" || fail "tier2 cycle edit missing E_CONST_CYCLE: $(cat "$TMP_DIR/err10d")"
+echo "  Tier-2 lazy .fsig: cold=0 .fsig -> warm#1 materialize -> warm#2 HIT -> body-only cycle caught (OK)"
+
 }
 
-e2e_pair summary_cases checked_input_cases
+group_d() {
+echo "=== fsum/hstat/osha [12/14]: type-checked input sets for C exports and thread boundaries ==="
+# Legal body-only versions keep the package signature, so units built in
+# different builds can all hit for a combination never checked as a whole.
+# The `fsum:` tcset record (compiler + pkg + ordered path/source hashes) must
+# exist before such a build links: a missing or damaged record means a full
+# type check (same verdict as a cold `pionc check`) and a re-record.
+# Compare every diagnostic's file, line, column, code and message as JSON.
+# Keep duplicates and unescape quotes in messages before comparing.
+for MODE in plain any_thread; do
+  F12="$TMP_DIR/tcset_$MODE"
+  CAS12="$TMP_DIR/cas12_$MODE"
+  mkdir -p "$F12"
+  ATTR=""
+  [ "$MODE" = any_thread ] && ATTR="#any_thread"
+  ver_e() {
+    printf '%s\npub extern "C" fn ex_entry(k : Int) -> Int = "pion_tcset_entry" {\n  %s\n}\n' "$ATTR" "$1" > "$F12/e.pion"
+  }
+  ver_h() {
+    printf 'pub fn helper() -> Int {\n  %s\n}\n' "$1" > "$F12/h.pion"
+  }
+  # `spawn` -> plain wrapper -> the local bodied export, in both modes.
+  cat > "$F12/m.pion" <<'PION'
+let LOG : Array[Int] = []
+fn wrap() -> Int { unsafe { ex_entry(1) } }
+pub fn main(w : World) -> Unit {
+  LOG.push(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { let _ = wrap() })
+  })
+  io_println(w, "r=" + unsafe { ex_entry(3) }.to_string() + "," + LOG.length().to_string())
+}
+PION
+  N12=0
+  # b12 <label> [env...]: incremental build of the current sources; stderr in err12.
+  b12() {
+    lbl="$1"
+    shift
+    N12=$((N12 + 1))
+    mkdir -p "$TMP_DIR/out12_${MODE}_$N12"
+    BIN12="$TMP_DIR/out12_${MODE}_$N12/app.bin"
+    set +e
+    env PION_CACHE_DIR="$CAS12" PION_CAS_TRACE=1 "$@" "$PIONC" build --diag-compile="$TMP_DIR/d12.json" -o "$BIN12" \
+      "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/err12" 2>&1
+    RC12=$?
+    set -e
+  }
+  ok12() {
+    [ "$RC12" -eq 0 ] || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: build failed"; }
+    got=$("$BIN12") || fail "tcset $MODE $lbl: run failed"
+    [ "$got" = "$1" ] || fail "tcset $MODE $lbl: output '$got', want '$1'"
+  }
+  want12() {
+    if [ "$1" = none ]; then
+      if grep -q '^\[cas\] tcset=' "$TMP_DIR/err12"; then cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: unexpected tcset lookup"; fi
+    else
+      grep -q "^\[cas\] tcset=[^ ]* $1 " "$TMP_DIR/err12" || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: want tcset $1"; }
+    fi
+  }
+  no12() {
+    if grep -q "^\[cas\] tcset=[^ ]* $1 " "$TMP_DIR/err12"; then cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: unexpected tcset $1"; fi
+  }
+  hits12() {
+    tr ',' '\n' < "$TMP_DIR/d12.json" | grep -q "\"hit\":$1\$" || { cat "$TMP_DIR/d12.json" >&2; fail "tcset $MODE $lbl: want $1 unit hits"; }
+  }
+  # cold check verdict of the current sources (fresh cache)
+  cold_check() {
+    rm -rf "$TMP_DIR/cold12"
+    set +e
+    env PION_CACHE_DIR="$TMP_DIR/cold12" "$PIONC" check "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/chk12" 2>&1
+    CRC=$?
+    set -e
+    if [ "$1" = ok ]; then
+      [ "$CRC" -eq 0 ] || { cat "$TMP_DIR/chk12" >&2; fail "tcset $MODE $lbl: cold check failed"; }
+    else
+      [ "$CRC" -ne 0 ] && grep -q "\"code\":\"$1\"" "$TMP_DIR/chk12" || { cat "$TMP_DIR/chk12" >&2; fail "tcset $MODE $lbl: cold check want $1"; }
+    fi
+  }
+  tcset_files() {
+    grep -l '^tcset-ok-v1$' "$CAS12"/usig/*.fsum 2>/dev/null || true
+  }
+
+  ver_e 'k + helper()'; ver_h '1'
+  b12 "cold X1Y1"; ok12 "r=4,1"; want12 RECORD; cold_check ok
+  [ -n "$(tcset_files)" ] || fail "tcset $MODE: cold build recorded no tcset"
+  b12 "no-op X1Y1"; ok12 "r=4,1"; want12 HIT; no12 RECORD; hits12 3
+  ver_h '2'
+  b12 "partial X2Y1"; ok12 "r=5,1"; want12 MISS; want12 RECORD; cold_check ok
+  ver_h '1'; ver_e 'k * 2 + helper()'
+  b12 "partial X1Y2"; ok12 "r=7,1"; want12 MISS; want12 RECORD; cold_check ok
+  published_unit "$CAS12" "$F12/e.pion"
+  # X2 (built with Y1) + Y2 (built with X1): every unit hits, the set is new.
+  ver_h '2'
+  b12 "all-hit recombined X2Y2"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD; cold_check ok
+  clean_usigs "$TMP_DIR/err12"
+  b12 "all-hit X2Y2 again"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
+  tcset_files | while IFS= read -r f; do printf 'tcset-ok-v1\nnot-this-key\n' > "$f"; done
+  b12 "damaged record"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD
+  b12 "repaired record"; ok12 "r=8,1"; want12 HIT
+  tcset_files | while IFS= read -r f; do rm -f "$f"; done
+  b12 "lost record"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD
+  b12 "forced full (fallback)" PION_SIG_FORCE_FULL=1; ok12 "r=8,1"; want12 MISS
+  # The existing E_NOT_SEND regression: a helper reaching the mutable `LOG`,
+  # through the `#any_thread` entry or through `spawn` -> `wrap()` -> the
+  # plain export. Warm (incremental) and cold diagnostics must agree.
+  ver_h 'LOG.length()'
+  for R in 1 2; do
+    b12 "helper reaches LOG #$R"
+    [ "$RC12" -ne 0 ] && grep -q '"code":"E_NOT_SEND"' "$TMP_DIR/err12" || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE #$R: want E_NOT_SEND"; }
+    no12 RECORD
+    unpublished_unit "$CAS12" "$F12/h.pion"
+    cold_check E_NOT_SEND
+    compare_diags "$TMP_DIR/err12" "$TMP_DIR/chk12" E_NOT_SEND || fail "tcset $MODE #$R: warm diagnostics differ from cold"
+  done
+  # Back to a checked version: reuse without a new check.
+  ver_h '2'
+  b12 "revert to X2Y2"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
+  echo "  $MODE: cold RECORD -> no-op HIT -> partial/recombined all-hit MISS+full check+RECORD -> HIT; damaged/lost -> re-check; spawn->wrapper->export E_NOT_SEND warm == cold (OK)"
+done
+
+# No C export or generic body. Keep syntactic effects stable: the writer
+# changes a global index read to a store and the reader switches tables.
+# Only one combination of the three units crosses a boundary with a mutable table.
+reader12() {
+  printf 'let TABLE : Array[Int] = [1]\nlet OTHER : Array[Int] = [17]\nfn read_table() -> Int { %s }\n' "$1" > "$F12/e.pion"
+}
+writer12() {
+  printf 'fn update_table() -> Unit { %s }\n' "$1" > "$F12/h.pion"
+}
+caller12() {
+  if [ "$MODE" = spawn ]; then
+    boundary="scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = $1() }) })"
+  else
+    boundary="let _ = Mutex::new(fn() -> Unit { let _ = $1() })"
+  fi
+  cat > "$F12/m.pion" <<PION
+fn idle() -> Int { 0 }
+pub fn main(w : World) -> Unit {
+  update_table()
+  $boundary
+  io_println(w, read_table().to_string())
+}
+PION
+}
+artifacts12() {
+  unit_recs_open "$CAS12"
+  { tcset_files; find "$CAS12/obj" -type f -name '*.o'; find "$CAS12.recs" -name '*.objs' -o -name '*.peff'; } | sort
+}
+reject12() {
+  artifacts12 > "$TMP_DIR/before12"
+  if env PION_CACHE_DIR="$TMP_DIR/cold_${MODE}_$1" "$PIONC" build -o "$TMP_DIR/cold_${MODE}_$1.bin" \
+    "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/chk12" 2>&1; then
+    fail "$MODE $1: cold build accepted mutable table"
+  fi
+  for R in 1 2; do
+    b12 "$MODE $1 #$R"
+    [ "$RC12" -ne 0 ] && [ ! -f "$BIN12" ] || fail "$lbl: warm build accepted mutable table"
+    want12 MISS; no12 RECORD
+    compare_diags "$TMP_DIR/err12" "$TMP_DIR/chk12" E_NOT_SEND || fail "$lbl: diagnostics differ"
+    artifacts12 > "$TMP_DIR/after12"
+    cmp "$TMP_DIR/before12" "$TMP_DIR/after12" || fail "$lbl: published a check record or object"
+    if [ "$1" = writer ]; then unpublished_unit "$CAS12" "$F12/h.pion"; else clean_usigs "$TMP_DIR/err12"; fi
+  done
+}
+for MODE in spawn mutex; do
+  F12="$TMP_DIR/tcset_$MODE"
+  CAS12="$TMP_DIR/cas12_$MODE"
+  mkdir -p "$F12"
+  reader12 'TABLE[0]'; writer12 'let _ = TABLE[0]'; caller12 read_table
+  b12 "$MODE read-only"; ok12 1; want12 none
+  b12 "$MODE warm" PION_SIG_VERIFY_DEMAND=1; ok12 1; want12 none; hits12 3
+  writer12 'TABLE[0] = 2'
+  reject12 writer
+  reader12 'OTHER[0]'
+  b12 "$MODE independent reader"; ok12 17; want12 MISS; want12 RECORD
+  reader12 'TABLE[0]'; caller12 idle
+  b12 "$MODE idle"; ok12 2; want12 MISS; want12 RECORD
+  caller12 read_table
+  reject12 recombined
+  caller12 idle
+  b12 "$MODE revert"; ok12 2; want12 HIT; no12 RECORD; hits12 3
+  echo "  $MODE: writer edit and recombined clean units E_NOT_SEND twice == cold, no new record, sidecar or object, revert 3/3 (OK)"
+done
+
+# A class-2 declaration needs no private writer. Its whole-source record
+# must coexist with the generic record, including on the cold build.
+MODE=generic_boundary
+F12="$TMP_DIR/tcset_$MODE"
+CAS12="$TMP_DIR/cas12_$MODE"
+mkdir -p "$F12"
+printf 'pub let PUBLIC_TABLE : Array[Int] = [1]\n' > "$F12/e.pion"
+printf 'fn gid[T](x : T) -> T { x }\n' > "$F12/h.pion"
+cat > "$F12/m.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  let _ = Mutex::new(1)
+  io_println(w, gid(4).to_string())
+}
+PION
+b12 "generic and boundary cold"; ok12 4; want12 RECORD
+[ "$(tcset_files | wc -l | tr -d ' ')" = 2 ] || fail "expected generic and full records"
+b12 "generic and boundary warm"; ok12 4; no12 RECORD; hits12 3
+[ "$(grep -c '^\[cas\] tcset=[^ ]* HIT ' "$TMP_DIR/err12")" = 2 ] || fail "expected both record hits"
+echo "  class-2 declaration and Mutex.new: generic and full records both hit (OK)"
+
+echo "=== fsum/hstat/osha [9/14]: cold build pre-records .fsum for simple/builtin-ctor consts (warm #1 HIT) ==="
+F9="$TMP_DIR/cold_fsum_pkg"
+CAS9="$TMP_DIR/cas_cold_fsum"
+mkdir -p "$F9" "$TMP_DIR/out9a" "$TMP_DIR/out9b"
+cat > "$F9/consts.pion" <<'PION'
+struct SpanLike { file : String, line : Int }
+let K_SPAN : SpanLike = SpanLike::{ file: "", line: 0 }
+let K_BASE : Int = 40
+let K_CHAIN : Int = K_ALIAS
+let K_SUM : Int = K_CHAIN + 2
+let K_ATOM : AtomicInt = AtomicInt::new(0)
+let K_MU : Mutex[Array[Int]] = Mutex::new([])
+PION
+cat > "$F9/main.pion" <<'PION'
+let K_ALIAS : Int = K_BASE
+pub fn main(w : World) -> Unit {
+  let _ = K_ATOM.fetch_add(1)
+  K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
+  io_println(w, "coldfsum=" + (K_SUM + K_SPAN.line).to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a/app.bin" \
+  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9a" || { cat "$TMP_DIR/err9a" >&2; fail "cold fsum cold build failed"; }
+[ "$("$TMP_DIR/out9a/app.bin")" = "coldfsum=42" ] || fail "cold fsum wrong output"
+n_fsum9=$(ls "$CAS9"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsum9" -eq 1 ] || fail "cold build did not pre-record usig/*.fsum (got $n_fsum9)"
+fsum9=$(ls "$CAS9"/usig/*.fsum)
+fk9="fsum:$(basename "$fsum9" .fsum)"
+idx9=$(awk -F '\t' -v k="$fk9" '$1 == k { print $2 }' "$CAS9/index.tsv" | tail -n 1)
+want9=$(python3 -S -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$fsum9")
+[ -n "$idx9" ] && [ "$idx9" -eq "$want9" ] || fail "cold fsum index.tsv size ($idx9) != disk ($want9)"
+env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9b/app.bin" \
+  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "cold fsum warm #1 failed"; }
+grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
+[ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
+unit_recs_open "$CAS9"
+grep -q '^#cfalias K_CHAIN|K_ALIAS$' "$CAS9.recs"/*.sig || fail "missing cross-unit alias"
+echo "  cross-unit data alias chain: first warm fsum HIT under demand verification"
+# Verify Tier-1 lite usig contract: fn-bearing .sig starts with #sig-lite without fn #fdep,
+# and zero .fsig/.fsigh records are materialized on the fast path (even under verify).
+grep -q '^#sig-lite$' "$CAS9.recs"/*.sig || fail "fast-path package did not emit #sig-lite .sig"
+if grep -q '^#fdep main|' "$CAS9.recs"/*.sig; then
+  fail "fast-path package unexpectedly emitted eager fn #fdep in .sig"
+fi
+n_fsig9=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig9" -eq 0 ] || fail "fast-path package unexpectedly materialized $n_fsig9 .fsig/.fsigh files"
+# Signature edit followed by body edit on a package with a struct-literal const (#cfdef ...|?)
+# must stay on Tier-1 (0 .fsig/.fsigh materialized) and pass PION_SIG_VERIFY_DEMAND=1.
+mkdir -p "$TMP_DIR/out9c" "$TMP_DIR/out9d"
+cat >> "$F9/main.pion" <<'PION'
+pub fn extra_sig(x : Int) -> Int { x + 1 }
+PION
+env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9c/app.bin" \
+  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9c" || { cat "$TMP_DIR/err9c" >&2; fail "cold fsum sig edit failed"; }
+grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9c" || { cat "$TMP_DIR/err9c" >&2; fail "sig edit want MISS"; }
+[ "$("$TMP_DIR/out9c/app.bin")" = "coldfsum=42" ] || fail "sig edit wrong output"
+unit_recs_open "$CAS9"
+n_fsig9_sig=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig9_sig" -eq 0 ] || fail "sig edit on struct-literal const package unexpectedly escalated ($n_fsig9_sig .fsig/.fsigh)"
+# Follow-up body edit in extra_sig must HIT Tier-1 fsum and still materialize 0 .fsig/.fsigh.
+cat > "$F9/main.pion" <<'PION'
+let K_ALIAS : Int = K_BASE
+pub fn main(w : World) -> Unit {
+  let _ = K_ATOM.fetch_add(1)
+  K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
+  io_println(w, "coldfsum=" + (K_SUM + K_SPAN.line).to_string())
+}
+pub fn extra_sig(x : Int) -> Int { x + 2 }
+PION
+env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9d/app.bin" \
+  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9d" || { cat "$TMP_DIR/err9d" >&2; fail "cold fsum body edit failed"; }
+grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9d" || { cat "$TMP_DIR/err9d" >&2; fail "body edit after sig edit missed Tier-1 fsum"; }
+unit_recs_open "$CAS9"
+n_fsig9_body=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig9_body" -eq 0 ] || fail "body edit after sig edit unexpectedly escalated ($n_fsig9_body .fsig/.fsigh)"
+
+# Negative guard 1: local method on whitelisted builtin receiver (`Array::zzz`) stays fail-closed
+F9S="$TMP_DIR/cold_fsum_shadow"
+CAS9S="$TMP_DIR/cas_cold_fsum_shadow"
+mkdir -p "$F9S" "$TMP_DIR/out9s1" "$TMP_DIR/out9s2"
+cat > "$F9S/shadow.pion" <<'PION'
+fn Array::zzz(x : Int) -> Int { x + 1 }
+let S_VAL : Int = Array::zzz(9)
+PION
+cat > "$F9S/main.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  io_println(w, "shadow=" + S_VAL.to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9s1/app.bin" \
+  "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s1" || { cat "$TMP_DIR/err9s1" >&2; fail "shadow cold build failed"; }
+[ "$("$TMP_DIR/out9s1/app.bin")" = "shadow=10" ] || fail "shadow wrong output"
+n_fsum9s=$(ls "$CAS9S"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsum9s" -eq 0 ] || fail "local builtin-receiver method const unexpectedly wrote cold .fsum ($n_fsum9s)"
+env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9s2/app.bin" \
+  "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 failed"; }
+grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 should run full planner"; }
+
+# Negative guard 2: indirect call (`pick@0`) and IIFE closure (`$cb_ci_*@0`) with ambiguous method body edit
+# Must NEVER pre-record cold .fsum; editing pick's local receiver One -> Two must output 22 (not 0) and pass verify.
+F9A="$TMP_DIR/cold_fsum_ambig"
+CAS9A="$TMP_DIR/cas_cold_fsum_ambig"
+mkdir -p "$F9A" "$TMP_DIR/out9a1" "$TMP_DIR/out9a2" "$TMP_DIR/out9a3"
+cat > "$F9A/types.pion" <<'PION'
+struct One { n : Int }
+struct Two { n : Int }
+fn One::get(self : One) -> Int { BEFORE + self.n }
+fn Two::get(self : Two) -> Int { AFTER + self.n }
+let BEFORE : Int = [11][0]
+let A_IND : Int = (if true { pick } else { pick })()
+let A_IIFE : Int = (fn() -> Int { let o = One::{ n: 0 }; o.get() })()
+let AFTER : Int = [22][0]
+PION
+cat > "$F9A/pick.pion" <<'PION'
+fn pick() -> Int {
+  let v = One::{ n: 0 }
+  v.get()
+}
+pub fn main(w : World) -> Unit {
+  io_println(w, A_IND.to_string() + ":" + A_IIFE.to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a1/app.bin" \
+  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a1" || { cat "$TMP_DIR/err9a1" >&2; fail "ambig cold build failed"; }
+[ "$("$TMP_DIR/out9a1/app.bin")" = "11:11" ] || fail "ambig cold output wrong: $("$TMP_DIR/out9a1/app.bin")"
+n_fsum9a=$(ls "$CAS9A"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsum9a" -eq 0 ] || fail "indirect/IIFE const unexpectedly wrote cold .fsum ($n_fsum9a)"
+cat > "$F9A/pick.pion" <<'PION'
+fn pick() -> Int {
+  let v = Two::{ n: 0 }
+  v.get()
+}
+pub fn main(w : World) -> Unit {
+  io_println(w, A_IND.to_string() + ":" + A_IIFE.to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a2/app.bin" \
+  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a2" || { cat "$TMP_DIR/err9a2" >&2; fail "ambig edit build failed"; }
+[ "$("$TMP_DIR/out9a2/app.bin")" = "22:11" ] || fail "ambig edit output wrong (stale init order?): $("$TMP_DIR/out9a2/app.bin")"
+env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9a3/app.bin" \
+  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a3" || { cat "$TMP_DIR/err9a3" >&2; fail "ambig verify build failed"; }
+[ "$("$TMP_DIR/out9a3/app.bin")" = "22:11" ] || fail "ambig verify output wrong"
+
+# Negative guard 3: an `equal` or `#into` function runs without being named, so the row of a const
+# with a call only says that one may (`run?:`). Its file has no const of its own.
+for kind in equal into; do
+  F9U="$TMP_DIR/cold_fsum_$kind"
+  CAS9U="$TMP_DIR/cas_cold_fsum_$kind"
+  mkdir -p "$F9U" "$TMP_DIR/out9u1$kind" "$TMP_DIR/out9u2$kind"
+  printf 'let U_ATOM : AtomicInt = AtomicInt::new(4)\nlet AFTER : Int = [22][0]\n' > "$F9U/consts.pion"
+  if [ "$kind" = equal ]; then
+    printf 'struct Box { n : Int }\nimpl Eq for Box { fn equal(self : Box, o : Box) -> Bool { self.n + AFTER == o.n + AFTER } }\n'
+  else
+    printf 'struct Box { n : Int }\n#into\nfn Box::of(n : Int) -> Box { Box::{ n: n + AFTER } }\n'
+  fi > "$F9U/box.pion"
+  printf 'pub fn main(w : World) -> Unit { io_println(w, "u=" + U_ATOM.load().to_string()) }\n' > "$F9U/main.pion"
+  for n in 1 2; do
+    env PION_CACHE_DIR="$CAS9U" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9u$n$kind/app.bin" \
+      "$F9U/consts.pion" "$F9U/box.pion" "$F9U/main.pion" 2>"$TMP_DIR/err9u" || { cat "$TMP_DIR/err9u" >&2; fail "$kind build $n failed"; }
+    [ "$("$TMP_DIR/out9u$n$kind/app.bin")" = "u=4" ] || fail "$kind build $n wrong output"
+    n_fsum9u=$(ls "$CAS9U"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+    [ "$n" -eq 2 ] || [ "$n_fsum9u" -eq 0 ] || fail "package with an unnamed $kind unexpectedly wrote cold .fsum ($n_fsum9u)"
+  done
+done
+echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & builtin-shadow/indirect/IIFE/unnamed fail-closed (OK)"
+
+echo "=== fsum/hstat/osha [11/14]: #thread_local package never records lite cold .fsum; sibling TL read invalidates ==="
+for MODE in zero_const sigsafe_const; do
+  F11="$TMP_DIR/tl_$MODE"
+  CAS11="$TMP_DIR/cas11_$MODE"
+  mkdir -p "$F11" "$TMP_DIR/out11_${MODE}_a" "$TMP_DIR/out11_${MODE}_b"
+  EXTRA_CONST=""
+  if [ "$MODE" = "sigsafe_const" ]; then
+    EXTRA_CONST="pub let K_SAFE : Int = 7"
+  fi
+  cat > "$F11/c.pion" <<PION
+pub struct BoxS { mut s : String }
+$EXTRA_CONST
+fn init_tl() -> Int { 42 }
+#thread_local pub let SIB_TL : Int = init_tl()
+PION
+  cat > "$F11/b.pion" <<'PION'
+pub fn sib_work() -> Int { 1 }
+PION
+  cat > "$F11/a.pion" <<'PION'
+pub fn caller(h : BoxS) -> Int {
+  let s = h.s
+  let _ = sib_work()
+  s.length()
+}
+pub fn main(w : World) -> Unit {
+  let h = BoxS::{ s: "initial_long_heap_string_1234567890" }
+  io_println(w, "tl=" + caller(h).to_string())
+}
+PION
+  env PION_CACHE_DIR="$CAS11" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out11_${MODE}_a/app.bin" \
+    "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_${MODE}_a" || { cat "$TMP_DIR/err11_${MODE}_a" >&2; fail "tl $MODE cold failed"; }
+  [ "$("$TMP_DIR/out11_${MODE}_a/app.bin")" = "tl=35" ] || fail "tl $MODE cold wrong output"
+  n_fsum11_cold=$(ls "$CAS11"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+  [ "$n_fsum11_cold" -eq 0 ] || fail "tl $MODE cold build recorded lite .fsum ($n_fsum11_cold)"
+  # Body-only edit in b.pion adds a read of sibling #thread_local SIB_TL:
+  # incremental build under PION_SIG_VERIFY_DEMAND=1 must escalate, invalidate sigs_hash, and match cold!
+  cat > "$F11/b.pion" <<'PION'
+pub fn sib_work() -> Int { SIB_TL }
+PION
+  env PION_CACHE_DIR="$CAS11" PION_SIG_VERIFY_DEMAND=1 PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out11_${MODE}_b/app.bin" \
+    "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_${MODE}_b" || { cat "$TMP_DIR/err11_${MODE}_b" >&2; fail "tl $MODE inc verify failed"; }
+  grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err11_${MODE}_b" || { cat "$TMP_DIR/err11_${MODE}_b" >&2; fail "tl $MODE inc want MISS"; }
+  [ "$("$TMP_DIR/out11_${MODE}_b/app.bin")" = "tl=35" ] || fail "tl $MODE inc wrong output"
+  # #686 dual-mode check on sigsafe_const: calling sib_work (which reads #thread_local SIB_TL)
+  # during `let s = h.s` borrow must retain RC in default mode just like PION_J2_DISABLE=pir_borrow,
+  # while switching default -> pir_borrow -> default in the same CAS uses a new unit and restores the same linked image.
+  if [ "$MODE" = "sigsafe_const" ]; then
+    CAS11_D="$TMP_DIR/cas11_dual"
+    mkdir -p "$CAS11_D" "$TMP_DIR/out11_d1" "$TMP_DIR/out11_d2" "$TMP_DIR/out11_off"
+    env PION_CACHE_DIR="$CAS11_D" PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release \
+      -o "$TMP_DIR/out11_d1/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_d1"
+    [ "$("$TMP_DIR/out11_d1/app.bin")" = "tl=35" ] || fail "tl dual def1 wrong output"
+    K11_DEF1="$(cas_bin_trace_key MISS "$TMP_DIR/err11_d1")"
+    [ -n "$K11_DEF1" ] || fail "tl dual def1 missing bin MISS key"
+    find "$CAS11_D/ssa" -maxdepth 1 -name '*.ssa' 2>/dev/null | sort > "$TMP_DIR/ssa11_d1.list"
+    [ -s "$TMP_DIR/ssa11_d1.list" ] || fail "tl dual def1 wrote no ssa/*.ssa"
+
+    record_darwin_bin_hit "$CAS11_D" "$TMP_DIR/out11_hit/app.bin" "$K11_DEF1" "tl=35" \
+      "$F11/a.pion" "$F11/b.pion" "$F11/c.pion"
+    env PION_CACHE_DIR="$CAS11_D" PION_J2_DISABLE=pir_borrow PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release \
+      -o "$TMP_DIR/out11_off/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_off"
+    [ "$("$TMP_DIR/out11_off/app.bin")" = "tl=35" ] || fail "tl dual pir_borrow wrong output"
+    # Under #686, default already fails closed on TLS-in-borrow, so pir_borrow compiles new unit
+    # .ssa entries under j2dis=pir_borrow whose emitted .o bytes match default (bin may HIT K11_DEF1).
+    find "$CAS11_D/ssa" -maxdepth 1 -name '*.ssa' 2>/dev/null | sort > "$TMP_DIR/ssa11_after_off.list"
+    comm -13 "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_after_off.list" > "$TMP_DIR/ssa11_off.list"
+    [ -s "$TMP_DIR/ssa11_off.list" ] || fail "tl dual pir_borrow wrote no new ssa/*.ssa"
+
+    python3 -S - "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_off.list" <<'PY'
+import re, sys
+FN_RE = re.compile(r"(?m)^(?:export\s+)?function\b[^\n]*\$pion_fn_caller\([^\n]*\)\s*\{\n(.*?)\n\}(?:\n|$)", re.S)
+def caller_rc(list_path):
+    bodies = []
+    for p in open(list_path, encoding="utf-8").read().splitlines():
+        if not p:
+            continue
+        s = open(p, encoding="utf-8", errors="ignore").read()
+        bodies.extend(FN_RE.findall(s))
+    assert len(bodies) == 1, f"expected unique function def pion_fn_caller in {list_path}, found {len(bodies)}"
+    body = bodies[0]
+    return body.count("$pion_rc_inc("), body.count("$pion_rc_dec(")
+d_inc, d_dec = caller_rc(sys.argv[1])
+o_inc, o_dec = caller_rc(sys.argv[2])
+assert d_inc >= 1 and d_dec >= 1, f"#686 TLS-in-borrow must retain RC in default mode: {d_inc}/{d_dec}"
+assert (d_inc, d_dec) == (o_inc, o_dec), f"default vs pir_borrow caller RC mismatch: {d_inc}/{d_dec} vs {o_inc}/{o_dec}"
+print(f"  #686 TLS-in-borrow dual-mode: caller rc_inc/dec def={d_inc}/{d_dec} == pir_borrow={o_inc}/{o_dec} (PASS)")
+PY
+
+    env PION_CACHE_DIR="$CAS11_D" PION_CAS_TRACE=1 "$PIONC" build --release \
+      -o "$TMP_DIR/out11_d2/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_d2"
+    [ "$("$TMP_DIR/out11_d2/app.bin")" = "tl=35" ] || fail "tl dual switch-back wrong output"
+    K11_DEF2="$(cas_bin_trace_key HIT "$TMP_DIR/err11_d2")"
+    [ "$K11_DEF2" = "$K11_DEF1" ] || fail "tl dual switch-back did not HIT traced bin key ($K11_DEF2 vs $K11_DEF1)"
+    same_bin_after_switch "$TMP_DIR/out11_d1/app.bin" "$TMP_DIR/out11_hit/app.bin" "$TMP_DIR/out11_d2/app.bin" || fail "tl dual switch-back binary differs"
+  fi
+done
+echo "  #thread_local cold=0 .fsum -> sibling TL read edit MISS + PION_SIG_VERIFY_DEMAND=1 OK"
+
+}
+
+run_groups group_a group_d group_b group_c
 echo "[PASS] fsum_stat_cache"

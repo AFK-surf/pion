@@ -12,584 +12,73 @@ export PION_NO_TEST_CACHE=1
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-CAS_DIR="$TMP_DIR/cas"
-mkdir -p "$CAS_DIR"
+BASE_TMP="$(mktemp -d)"
+TMP_DIR="$BASE_TMP"
+trap 'rm -rf "$BASE_TMP"' EXIT
 
-echo "=== [1/6] CLI validation, bare .pion / wasm32 rejection & zero-intrusion default ==="
-cat > "$TMP_DIR/bare.pion" <<'EOF'
-test "bare" {
-  if 1 + 1 != 2 { panic("bad") }
-}
-EOF
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/b.json" "$TMP_DIR/bare.pion" >/dev/null 2>&1; then
-  echo "FAIL: bare .pion must reject --write-reach" >&2; exit 1
-fi
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/b.json" "$TMP_DIR/bare.pion" >/dev/null 2>&1; then
-  echo "FAIL: bare .pion must reject --affected-from" >&2; exit 1
-fi
 
-# Workspace fixture: root workspace with `dep_lib` and `app_pkg`
-WS="$TMP_DIR/ws"
-mkdir -p "$WS/dep_lib" "$WS/app_pkg"
-cat > "$WS/pion.toml" <<'EOF'
-[workspace]
-members = ["dep_lib", "app_pkg"]
-EOF
-cat > "$WS/dep_lib/pion.toml" <<'EOF'
-[package]
-name = "dep_lib"
-version = "0.1.0"
-EOF
-cat > "$WS/dep_lib/lib.pion" <<'EOF'
-pub fn add_one(x : Int) -> Int {
-  x + 1
+usable_cpus() {
+  if [ "$(uname -s)" = Darwin ]; then
+    _n=$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)
+  else
+    _n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+  fi
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    _cg=$(awk 'NR==1 && $1 != "max" && $2 > 0 { q=int($1/$2); if (q<1) q=1; print q }' /sys/fs/cgroup/cpu.max 2>/dev/null || true)
+    if [ -n "$_cg" ] && [ "$_cg" -lt "$_n" ] 2>/dev/null; then _n="$_cg"; fi
+  fi
+  case "$_n" in ""|*[!0-9]*) _n=1 ;; esac
+  [ "$_n" -ge 1 ] || _n=1
+  printf '%s\n' "$_n"
 }
 
-pub fn mul_two(x : Int) -> Int {
-  x * 2
+run_groups() {
+  _rg_cpus=$(usable_cpus)
+  _rg_rc=0
+  if [ "$_rg_cpus" -lt 2 ]; then
+    for _rg_fn in "$@"; do
+      (
+        TMP_DIR="$BASE_TMP/g_$_rg_fn"
+        mkdir -p "$TMP_DIR"
+        "$_rg_fn"
+      ) || _rg_rc=1
+    done
+    return "$_rg_rc"
+  fi
+  _rg_max=4
+  [ "$_rg_cpus" -lt 4 ] && _rg_max=2
+  _rg_pids=""
+  _rg_n=0
+  for _rg_fn in "$@"; do
+    _rg_dir="$BASE_TMP/g_$_rg_fn"
+    _rg_log="$BASE_TMP/g_$_rg_fn.log"
+    mkdir -p "$_rg_dir"
+    (
+      TMP_DIR="$_rg_dir"
+      "$_rg_fn"
+    ) > "$_rg_log" 2>&1 &
+    _rg_pids="$_rg_pids $!"
+    _rg_n=$((_rg_n + 1))
+    if [ "$_rg_n" -ge "$_rg_max" ]; then
+      for _rg_p in $_rg_pids; do
+        wait "$_rg_p" || _rg_rc=1
+      done
+      _rg_pids=""
+      _rg_n=0
+    fi
+  done
+  for _rg_p in $_rg_pids; do
+    wait "$_rg_p" || _rg_rc=1
+  done
+  for _rg_fn in "$@"; do
+    cat "$BASE_TMP/g_$_rg_fn.log"
+  done
+  return "$_rg_rc"
 }
 
-test "dep_add" {
-  if add_one(1) != 2 { panic("bad") }
-}
-EOF
-cat > "$WS/app_pkg/pion.toml" <<'EOF'
-[package]
-name = "app_pkg"
-version = "0.1.0"
-
-[dependencies]
-dep_lib = { path = "../dep_lib" }
-EOF
-cat > "$WS/app_pkg/main.pion" <<'EOF'
-import "dep_lib"
-
-pub fn use_add(x : Int) -> Int {
-  dep_lib::add_one(x)
-}
-
-pub fn use_mul(x : Int) -> Int {
-  dep_lib::mul_two(x)
-}
-
-test "app_add" {
-  if use_add(4) != 5 { panic("bad") }
-}
-
-test "app_mul" {
-  if use_mul(4) != 8 { panic("bad") }
-}
-EOF
-
-# Reject wasm32 and invalid flag combinations.
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --target wasm32 --write-reach "$TMP_DIR/w.json" "$WS" >/dev/null 2>&1; then
-  echo "FAIL: --target wasm32 must reject --write-reach" >&2; exit 1
-fi
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/w.json" --filter "app" "$WS" >/dev/null 2>&1; then
-  echo "FAIL: --write-reach + --filter must fail" >&2; exit 1
-fi
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --allow-unverified-baseline --write-reach "$TMP_DIR/w.json" "$WS" >/dev/null 2>&1; then
-  echo "FAIL: --allow-unverified-baseline without --affected-from must fail" >&2; exit 1
-fi
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --explain "$WS" >/dev/null 2>&1; then
-  echo "FAIL: --explain without --affected-from must fail" >&2; exit 1
-fi
-
-# Default run (no new flags): 0 `.reach` files in fresh CAS, deterministic JSON.
-CAS_ZERO="$TMP_DIR/cas_zero"
-mkdir -p "$CAS_ZERO"
-DEF_JSON_1="$(PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --json "$WS")"
-DEF_JSON_2="$(PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --json "$WS")"
-[ "$DEF_JSON_1" = "$DEF_JSON_2" ] || { echo "FAIL: default --json non-deterministic" >&2; exit 1; }
-REACH_CNT="$(find "$CAS_ZERO" -name '*.reach' 2>/dev/null | wc -l | tr -d ' ')"
-[ "$REACH_CNT" = "0" ] || { echo "FAIL: default run wrote $REACH_CNT .reach files" >&2; exit 1; }
-case "$DEF_JSON_1" in
-  *'"selection"'*) echo "FAIL: default --json must not contain selection" >&2; exit 1 ;;
-esac
-
-echo "=== [2/6] Overwrite protection & atomic snapshot persistence ==="
-# Refuse pion.toml, source file, symlink alias, -o overlap, active CAS path.
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$WS/app_pkg/pion.toml" "$WS/app_pkg" >/dev/null 2>&1; then
-  echo "FAIL: --write-reach must refuse pion.toml" >&2; exit 1
-fi
-ln -s "$WS/app_pkg/main.pion" "$TMP_DIR/src_alias.pion"
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/src_alias.pion" "$WS/app_pkg" >/dev/null 2>&1; then
-  echo "FAIL: --write-reach must refuse source symlink alias" >&2; exit 1
-fi
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run -o "$TMP_DIR/out_bin" --write-reach "$TMP_DIR/out_bin" "$WS/app_pkg" >/dev/null 2>&1; then
-  echo "FAIL: --write-reach must refuse -o overlap" >&2; exit 1
-fi
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$CAS_DIR/snap.json" "$WS/app_pkg" >/dev/null 2>&1; then
-  echo "FAIL: --write-reach must refuse path inside active CAS" >&2; exit 1
-fi
-
-# Write verified baseline snapshot.
-SNAP="$TMP_DIR/reach-base.json"
-PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
-python3 -SI - "$SNAP" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["format"] == "reach-snap-v2", d
-assert d["hash_mode"] == "noline-v1", d
-assert d["verified"] is True, d
-assert len(d["packages"]) == 2, d
-PY
-
-# Failing run must leave existing snapshot byte-for-byte unchanged.
-cp "$SNAP" "$TMP_DIR/snap_orig.json"
-cat > "$WS/app_pkg/fail_tmp_test.pion" <<'EOF'
-test "boom" {
-  panic("boom")
-}
-EOF
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null 2>&1; then
-  echo "FAIL: expected failing test run" >&2; exit 1
-fi
-cmp -s "$SNAP" "$TMP_DIR/snap_orig.json" || { echo "FAIL: failing run modified existing snapshot" >&2; exit 1; }
-rm -f "$WS/app_pkg/fail_tmp_test.pion"
-
-# Normal replacement of existing snapshot succeeds.
-PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
-
-echo "=== Rolling reach snapshots: single package and workspace ==="
-python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
-import json, os, subprocess, sys
-from pathlib import Path
-
-pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
-
-def run(*args, base="snap.json", out="snap.json", fail=0):
-    cmd = [pionc, "test", "--json", "--affected-from", base, "--write-reach", out, *args, root]
-    p = subprocess.run(cmd, cwd=work, env=dict(os.environ, PION_CACHE_DIR=str(cache)),
-                       capture_output=True, text=True)
-    assert p.returncode == int(fail), (cmd, p.returncode, p.stdout, p.stderr)
-    result = json.loads(p.stdout)
-    if not fail:
-        assert result["ok"] and result["selection"]["baseline"] == base, result
-    return result
-
-def package(name, text):
-    path = root / name if workspace else root
-    path.mkdir(parents=True)
-    (path / "pion.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
-    src = path / "lib.pion"
-    src.write_text(text)
-    return src
-
-for workspace in (False, True):
-    work = tmp / ("multi" if workspace else "single")
-    root, cache, snap = work / "root", work / "cas", work / "snap.json"
-    original = '''pub fn add(x : Int) -> Int { x + 1 }
-test "first" { if add(1) != 2 { panic("bad") } }
-test "second" { if add(2) != 3 { panic("bad") } }
-test "stable" { if 1 != 1 { panic("bad") } }
-'''
-    src = package("alpha", original)
-    sizes = {"alpha": 3}
-    if workspace:
-        (root / "pion.toml").write_text('[workspace]\nmembers = ["alpha", "beta", "empty_pkg"]\n')
-        package("beta", 'test "beta" { if 2 != 2 { panic("bad") } }\n')
-        package("empty_pkg", 'pub fn id(x : Int) -> Int { x }\n')
-        sizes.update(beta=1, empty_pkg=0)
-    cold = run()
-    assert cold["passed"] == sum(sizes.values()), cold
-    assert all(p["fallback_reason"] == "baseline_missing" for p in cold["selection"]["packages"]), cold
-    first = json.loads(snap.read_bytes())
-    assert first["verified"] and {p["package"]: len(p["tests"]) for p in first["packages"]} == sizes, first
-
-    src.write_text(original.replace("x + 1", "x + 2 - 1"))
-    warm = run("--explain")
-    assert warm["passed"] == 2 and [w["name"] for w in warm["selection"]["why"]] == ["first", "second"], warm
-    current = json.loads(snap.read_bytes())
-    assert current["verified"] and current != first, current
-    for f in (cache / "testbin").iterdir():
-        if f.is_file() and f.suffix not in (".o", ".reach"):
-            f.unlink()
-    assert run()["total"] == 0
-    assert not any(f.is_file() and f.suffix not in (".o", ".reach") for f in (cache / "testbin").iterdir())
-    assert json.loads(snap.read_bytes()) == current
-
-    # Both spellings must keep using the same updated file, including through a link.
-    alias = work / "alias.json"
-    alias.symlink_to("snap.json")
-    src.write_text(original)
-    assert run(base="./snap.json", out="alias.json")["passed"] == 2
-    assert alias.is_symlink() and json.loads(snap.read_bytes()) == first
-    assert run(base="alias.json", out="alias.json")["total"] == 0 and alias.is_symlink()
-
-    saved = snap.read_bytes()
-    src.write_text(original.replace("x + 1", "x + 9"))
-    assert run(fail=True)["failed"] == 2 and snap.read_bytes() == saved
-    src.write_text("pub fn broken(")
-    run(fail=True)
-    assert snap.read_bytes() == saved
-    src.write_text(original)
-
-    nr = run("--no-run", out="unverified.json")
-    assert len(nr["binaries"]) == 1 + int(workspace) and all(b["selected"] == [] for b in nr["binaries"]), nr
-    unv = work / "unverified.json"
-    assert json.loads(unv.read_bytes()) == dict(first, verified=False)
-    assert run("--allow-unverified-baseline", base=unv.name, out=unv.name)["total"] == 0
-    assert not json.loads(unv.read_bytes())["verified"]
-    src.write_text(original.replace("x + 1", "x + 2 - 1"))
-    assert run("--allow-unverified-baseline", base=unv.name, out=unv.name)["passed"] == 2
-    assert not json.loads(unv.read_bytes())["verified"]
-    assert run(base=unv.name, out=unv.name)["passed"] == sum(sizes.values())
-    assert json.loads(unv.read_bytes()) == current
-    src.write_text(original)
-
-    if workspace:
-        stale = json.loads(saved)
-        next(p for p in stale["packages"] if p["package"] == "beta")["env_fp"] = "0" * 64
-        snap.write_text(json.dumps(stale))
-        mixed = run()
-        by_pkg = {p["package"]: p for p in mixed["selection"]["packages"]}
-        assert by_pkg["beta"]["fallback_reason"] == "env_changed" and by_pkg["alpha"]["skipped"] == 3, mixed
-        assert mixed["passed"] == 1 and json.loads(snap.read_bytes()) == first
-
-    for path in (root, root / "pion.toml", src, cache / "bad.json"):
-        assert "--write-reach" in run(out=path, fail=True)["error"]
-    assert "--output" in run("--no-run", "-o", "snap.json", fail=True)["error"]
-    assert "--filter" in run("--filter", "first", fail=True)["error"]
-    assert snap.read_bytes() == saved
-
-    dup = json.loads(saved)
-    tests = next(p for p in dup["packages"] if p["package"] == "alpha")["tests"]
-    tests.append(tests[0])
-    snap.write_text(json.dumps(dup))
-    # Duplicate names in the old snapshot force a full run of that package.
-    # A clean current package can repair it, even in place.
-    repaired = run()
-    alpha = next(p for p in repaired["selection"]["packages"] if p["package"] == "alpha")
-    assert alpha["fallback_reason"] == "dup_test_name" and alpha["selected"] == 3, repaired
-    assert repaired["passed"] == 3 and snap.read_bytes() == saved
-    assert run()["total"] == 0
-
-    # Duplicate names in the current sources make the replacement ambiguous:
-    # the tests pass, only the snapshot is refused.
-    src.write_text(original.replace('test "second"', 'test "first"'))
-    assert "dup_test_name" in run(fail=4)["reach_snapshot"]["error"]
-    assert snap.read_bytes() == saved
-PY
-
-echo "=== Unwritten snapshots: full report, exit 4 only when tests and preparation passed ==="
-python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
-import json, os, subprocess, sys
-from pathlib import Path
-
-pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2]) / "unwritten"
-cache, diag = tmp / "cas", tmp / "diag.json"
-old = b'{"old":"snapshot"}\n'
-tmp.mkdir()
-
-def run(root, snap, *args, **env):
-    diag.unlink(missing_ok=True)
-    env = dict(os.environ, PION_CACHE_DIR=str(cache), PION_DIAG_TEST=str(diag), **env)
-    return subprocess.run([pionc, "test", "--write-reach", snap, *args, root], cwd=tmp, env=env,
-                          capture_output=True, text=True)
-
-def package(path, name, text, head=""):
-    path.mkdir(parents=True, exist_ok=True)
-    (path / "pion.toml").write_text(f'{head}[package]\nname = "{name}"\nversion = "0.1.0"\n')
-    (path / "lib.pion").write_text(text)
-
-ok, bad = 'if 1 != 1 { panic("bad") }', 'panic("expected failure")'
-
-# No fingerprints: two tests of one package share a name.
-def fingerprint(root, last):
-    package(root, "fp", f'test "same" {{ {ok} }}\ntest "same" {{ {ok} }}\ntest "last" {{ {last} }}\n')
-
-# Duplicate package ids: a hybrid root named like its member's directory gives
-# both the id `dup`, renamed `#<i>:dup`; the other members already have those.
-def duplicate(root, last):
-    names = ["dup", "#0:dup", "#1:dup", "#2:dup", "#3:dup"]
-    package(root, "dup", f'test "root" {{ {ok} }}\n', f"[workspace]\nmembers = {json.dumps(names)}\n\n")
-    for i, name in enumerate(names):
-        package(root / name, f"m{i}", f'test "m{i}" {{ {last if i == 0 else ok} }}\n')
-
-# The destination becomes a directory while the tests run (no permission bits:
-# root ignores them). The old snapshot is moved next to it.
-def blocked(root, last):
-    snap = json.dumps(str(tmp / "blocked.snap"))
-    package(root, "blocked", f"""test "block" (w : World) {{
-  if fs_exists(w, {snap}) && !fs_is_dir(w, {snap}) {{
-    if !fs_rename(w, {snap}, {snap} + ".moved") || !fs_mkdir_p(w, {snap}) {{
-      panic("cannot replace the snapshot with a directory")
-    }}
-  }}
-}}
-test "last" {{ {last} }}
-""")
-
-def check_kept(snap):
-    if snap.is_dir():
-        assert not list(snap.iterdir()), list(snap.iterdir())
-        snap.rmdir()
-        Path(f"{snap}.moved").rename(snap)
-    assert snap.read_bytes() == old, snap
-    assert not [p for p in tmp.iterdir() if ".tmp" in p.name], list(tmp.iterdir())
-
-# (fixture, its tests in report order, the one that fails in the failing run, reason)
-for make, tests, last_test, why in [
-    (fingerprint, [("fp", "same"), ("fp", "same"), ("fp", "last")], ("fp", "last"), "dup_test_name"),
-    (duplicate, [("dup", "root")] + [(f"m{i}", f"m{i}") for i in (1, 2, 3, 4, 0)], ("m0", "m0"),
-     "duplicate or empty stable_id"),
-    (blocked, [("blocked", "block"), ("blocked", "last")], ("blocked", "last"), "is a directory"),
-]:
-    total = len(tests)
-    root, snap = tmp / make.__name__, tmp / (make.__name__ + ".snap")
-    snap.write_bytes(old)
-    for last, rc in ((ok, 4), (bad, 1)):
-        make(root, last)
-        failed = int(rc == 1)
-        p = run(root, snap, "--json", "--timings", PION_CAS_TRACE="1")
-        d = json.loads(p.stdout)
-        ctx = (make.__name__, p.returncode, d, p.stderr)
-        assert p.returncode == rc and d["ok"] is False and "error" not in d, ctx
-        assert (d["total"], d["passed"], d["failed"]) == (total, total - failed, failed), ctx
-        assert [(t["pkg"], t["name"], t["ok"]) for t in d["tests"]] == [
-            (*t, not (failed and t == last_test)) for t in tests], ctx
-        assert "timings" in d, ctx
-        assert d["reach_snapshot"]["written"] is False, ctx
-        assert ("tests failed" if failed else why) in d["reach_snapshot"]["error"], ctx
-        assert "[test] load=" in p.stderr and "total_ms" in json.loads(diag.read_bytes()), ctx
-        check_kept(snap)
-
-        p = run(root, snap)
-        ctx = (make.__name__, p.returncode, p.stdout, p.stderr)
-        assert p.returncode == rc and f"{total - failed} passed; {failed} failed" in p.stdout, ctx
-        errors = [l for l in p.stderr.splitlines() if l.startswith("error:")]
-        assert len(errors) == 1 and ("tests failed" if failed else why) in errors[0], ctx
-        assert diag.exists(), ctx
-        check_kept(snap)
-
-# The checks accept a destination whose directory does not exist; the write fails.
-root, missing = tmp / "fingerprint", tmp / "missing"
-package(root, "fp", f'test "a" {{ {ok} }}\ntest "b" {{ {ok} }}\n')
-p = run(root, "missing/target", "--json")
-d = json.loads(p.stdout)
-assert p.returncode == 4 and d["ok"] is False and (d["total"], d["passed"], d["failed"]) == (2, 2, 0), (p.returncode, d)
-assert [(t["name"], t["ok"]) for t in d["tests"]] == [("a", True), ("b", True)], d
-assert d["reach_snapshot"] == {"written": False, "error": "failed to write reach snapshot: missing/target"}, d
-assert not missing.exists() and not [p for p in tmp.iterdir() if ".tmp" in p.name], list(tmp.iterdir())
-
-# --no-run still lists every binary it built.
-root, snap = tmp / "fingerprint", tmp / "fingerprint.snap"
-fingerprint(root, ok)
-p = run(root, snap, "--no-run", "--json")
-d = json.loads(p.stdout)
-assert p.returncode == 4 and d["ok"] is False and d["no_run"] is True, (p.returncode, d)
-assert [b["tests"] for b in d["binaries"]] == [["same", "same", "last"]] and diag.exists(), d
-assert all(os.path.isfile(b["binary"]) and os.access(b["binary"], os.X_OK) for b in d["binaries"]), d
-assert d["reach_snapshot"]["written"] is False and "dup_test_name" in d["reach_snapshot"]["error"], d
-check_kept(snap)
-p = run(root, snap, "--no-run")
-assert p.returncode == 4 and p.stdout and p.stderr.count("error:") == 1, (p.returncode, p.stdout, p.stderr)
-check_kept(snap)
-
-package(root, "fp", f'test "only" {{ {ok} }}\n')
-for args in ((), ("--no-run",)):
-    p = run(root, snap, "--json", *args)
-    d = json.loads(p.stdout)
-    assert p.returncode == 0 and d["ok"] is True and d["reach_snapshot"] == {"written": True}, (p.returncode, d)
-    assert json.loads(snap.read_bytes())["verified"] is (not args), args
-    snap.write_bytes(old)
-p = subprocess.run([pionc, "test", "--json", root], env=dict(os.environ, PION_CACHE_DIR=str(cache)),
-                   capture_output=True, text=True)
-assert p.returncode == 0 and "reach_snapshot" not in json.loads(p.stdout), (p.returncode, p.stdout)
-
-# A run that ends before its tests, on a compile error or a refused path, exits 1.
-for text, dest, field in (('test "only" { 1 + "a" }\n', snap, "diagnostics"),
-                          (f'test "only" {{ {ok} }}\n', root / "lib.pion", "error")):
-    package(root, "fp", text)
-    before = dest.read_bytes()
-    p = run(root, dest, "--json")
-    d = json.loads(p.stdout)
-    assert p.returncode == 1 and d["ok"] is False and field in d, (p.returncode, d)
-    assert d["reach_snapshot"]["written"] is False and d["reach_snapshot"]["error"], d
-    assert dest.read_bytes() == before
-PY
-
-echo "=== [3/6] 0-selected link skip, selective diff, --explain, --no-run, --filter & -p ==="
-# Unchanged -> 0 selected, verify no test binary linked in fresh testbin/!
-# First clear linked binaries (keep .o and .reach) to prove 0-selected skips linking!
-for f in "$CAS_DIR/testbin/"*; do
-  case "$f" in
-    *.o|*.reach) ;;
-    *) rm -f "$f" ;;
-  esac
-done
-ZERO_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --explain --json "$WS")"
-python3 -SI - "$ZERO_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True, d
-assert d["total"] == 0 and d["passed"] == 0 and d["failed"] == 0, d
-sel = d["selection"]
-assert sel["mode"] == "affected" and sel["rules"] == "affected-v2" and sel["hash_mode"] == "noline-v1", sel
-assert len(sel["packages"]) == 2, sel
-for p in sel["packages"]:
-    assert p["fallback_reason"] is None and p["selected"] == 0 and p["skipped"] > 0, p
-assert sel["why"] == [], sel
-PY
-LINKED_BINS="$(find "$CAS_DIR/testbin" -maxdepth 1 -type f ! -name '*.o' ! -name '*.reach' ! -name '*.tmp.*' | wc -l | tr -d ' ')"
-[ "$LINKED_BINS" = "0" ] || { echo "FAIL: 0-selected linked $LINKED_BINS test binaries" >&2; exit 1; }
-
-# --no-run --affected-from --json builds binaries and reports selected: [] + top-level selection.
-NORUN_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run --affected-from "$SNAP" --json "$WS")"
-python3 -SI - "$NORUN_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["no_run"] is True, d
-assert len(d["binaries"]) == 2, d
-for b in d["binaries"]:
-    assert b["selected"] == [], b
-assert d["selection"]["mode"] == "affected", d
-PY
-
-# --filter "" matches all; non-empty non-matching --filter yields 0 candidates even on fallback.
-FLT_EMPTY_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/missing.json" --filter "" --json "$WS/app_pkg")"
-FLT_NONE_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/missing.json" --filter "no_such_test_xyz" --json "$WS/app_pkg")"
-python3 -SI - "$FLT_EMPTY_JSON" "$FLT_NONE_JSON" <<'PY'
-import json, sys
-d1 = json.loads(sys.argv[1])
-d2 = json.loads(sys.argv[2])
-p1 = d1["selection"]["packages"][0]
-p2 = d2["selection"]["packages"][0]
-assert p1["fallback_reason"] == "baseline_missing" and p1["candidates"] == 2 and p1["selected"] == 2, p1
-assert p2["fallback_reason"] == "baseline_missing" and p2["candidates"] == 0 and p2["selected"] == 0, p2
-PY
-
-# Edit dep_lib::add_one -> only dep_add and app_add selected (NOT app_mul!).
-cat > "$WS/dep_lib/lib.pion" <<'EOF'
-pub fn add_one(x : Int) -> Int {
-  x + 2 - 1
-}
-
-pub fn mul_two(x : Int) -> Int {
-  x * 2
-}
-
-test "dep_add" {
-  if add_one(1) != 2 { panic("bad") }
-}
-EOF
-CHG_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --explain --json "$WS")"
-python3 -SI - "$CHG_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
-by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
-assert by_pkg["dep_lib"]["selected"] == 1 and by_pkg["dep_lib"]["reasons"]["changed"] == 1, by_pkg
-assert by_pkg["app_pkg"]["selected"] == 1 and by_pkg["app_pkg"]["skipped"] == 1, by_pkg
-why_names = sorted([(w["pkg"], w["name"], w["reason"]) for w in d["selection"]["why"]])
-assert why_names == [("app_pkg", "app_add", "changed"), ("dep_lib", "dep_add", "changed")], why_names
-PY
-
-# -p single-package baseline -> workspace run triggers package_missing only for missing package.
-SNAP_P="$TMP_DIR/snap_dep_only.json"
-PION_CACHE_DIR="$CAS_DIR" "$PIONC" test -p dep_lib --write-reach "$SNAP_P" "$WS" >/dev/null
-PMISS_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_P" --json "$WS")"
-python3 -SI - "$PMISS_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
-assert by_pkg["dep_lib"]["fallback_reason"] is None and by_pkg["dep_lib"]["selected"] == 0, by_pkg
-assert by_pkg["app_pkg"]["fallback_reason"] == "package_missing" and by_pkg["app_pkg"]["selected"] == 2, by_pkg
-PY
-
-# Unverified baseline (--no-run --write-reach) blocked unless --allow-unverified-baseline.
-SNAP_UNV="$TMP_DIR/snap_unv.json"
-PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run --write-reach "$SNAP_UNV" "$WS" >/dev/null
-UNV_BLK="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_UNV" --json "$WS/dep_lib")"
-UNV_OK="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_UNV" --allow-unverified-baseline --json "$WS/dep_lib")"
-python3 -SI - "$UNV_BLK" "$UNV_OK" <<'PY'
-import json, sys
-d1 = json.loads(sys.argv[1])
-d2 = json.loads(sys.argv[2])
-assert d1["selection"]["packages"][0]["fallback_reason"] == "baseline_unverified", d1
-assert d2["selection"]["packages"][0]["fallback_reason"] is None and d2["selection"]["packages"][0]["selected"] == 0, d2
-PY
-
-echo "=== [4/6] Warm testmeta HIT with missing .reach rebuilds via SSA re-emit ONLY (zero QBE) ==="
-# Refresh baseline & warm cache.
-PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
-# Delete all .reach sidecars while keeping .o and testmeta!
-find "$CAS_DIR" -name '*.reach' -delete
-# Run with PION_CAS_TRACE=1: must HIT both dep pkg .o and testmeta, rebuild .reach
-# via SSA re-emit only (reason=reach_missing), and have ZERO CAS MISSes (zero QBE).
-REBUILD_TRACE="$TMP_DIR/rebuild_trace.err"
-REBUILD_JSON="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --json "$WS" 2>"$REBUILD_TRACE")"
-python3 -SI - "$REBUILD_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True, d
-for p in d["selection"]["packages"]:
-    assert p["fallback_reason"] is None and p["selected"] == 0, p
-PY
-grep -q 'reason=reach_missing' "$REBUILD_TRACE" || { echo "FAIL: expected reach_missing in trace: $(cat "$REBUILD_TRACE")" >&2; exit 1; }
-grep -q 'testmeta=app_pkg HIT' "$REBUILD_TRACE" || { echo "FAIL: expected testmeta HIT in trace: $(cat "$REBUILD_TRACE")" >&2; exit 1; }
-if grep -q ' MISS ' "$REBUILD_TRACE"; then
-  echo "FAIL: unexpected CAS MISS (QBE) during reach_missing rebuild: $(cat "$REBUILD_TRACE")" >&2; exit 1
-fi
-
-echo "=== [5/6] [test] build_bin = true negative (env_fp invalidation on binary source edit) ==="
-CMDAPP="$TMP_DIR/cmdtest_app"
-mkdir -p "$CMDAPP"
-cat > "$CMDAPP/pion.toml" <<'EOF'
-[package]
-name = "build_bin_demo"
-version = "0.1.0"
-
-[test]
-build_bin = true
-EOF
-cat > "$CMDAPP/main.pion" <<'EOF'
-pub fn main(w : World) -> Int {
-  io_println(w, "usage: demo v1")
-  0
-}
-EOF
-cat > "$CMDAPP/main_test.pion" <<'EOF'
-test "build_bin_runs_binary" (w : World) {
-  let bin = match env_get(w, "PION_TEST_BIN") {
-    Some(p) => p
-    None => panic("missing PION_TEST_BIN")
-  }
-  match proc_exec_capture(w, [bin]) {
-    Ok(o) => {
-      if o.trim() != "usage: demo v1" {
-        panic("unexpected output: " + o)
-      }
-    }
-    Err(e) => panic("built binary failed: " + e)
-  }
-}
-EOF
-CMD_SNAP="$TMP_DIR/cmd_snap.json"
-PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$CMD_SNAP" "$CMDAPP" >/dev/null
-# Mutate ONLY CLI output string in main.pion -> env_fp MUST change and fail the test.
-python3 -SI - "$CMDAPP/main.pion" <<'PY'
-import sys
-p = sys.argv[1]
-txt = open(p).read()
-new_txt = txt.replace("usage: demo v1", "USAGE_CHANGED: demo v1", 1)
-assert new_txt != txt, txt
-open(p, "w").write(new_txt)
-PY
-CMD_RC=0
-CMD_OUT="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$CMD_SNAP" --json "$CMDAPP")" || CMD_RC=$?
-python3 -SI - "$CMD_OUT" "$CMD_RC" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert int(sys.argv[2]) != 0, (d, sys.argv[2])
-assert d["ok"] is False and d["failed"] == 1, d
-p = d["selection"]["packages"][0]
-assert p["fallback_reason"] == "env_changed" and p["selected"] == 1, (p, sys.argv[2])
-PY
-
+group_a() {
+  CAS_DIR="$TMP_DIR/cas"
+  mkdir -p "$CAS_DIR"
 echo "=== [6/6] Opaque native C callback / export data / link_input_incomplete / dep link.test isolation ==="
 NAT="$TMP_DIR/nat_ws"
 mkdir -p "$NAT/dep_c" "$NAT/app_c"
@@ -1044,6 +533,11 @@ $(nat_depc 30L)"
 fi
 
 # ==============================================================================
+}
+
+group_b() {
+  CAS_DIR="$TMP_DIR/cas"
+  mkdir -p "$CAS_DIR"
 echo "=== [7/7] R1 regressions: C transitive header, include_str embed, -Wl,--whole-archive, duplicate multi-root names ==="
 # ==============================================================================
 
@@ -1603,6 +1097,270 @@ printf '%s\n' '#include <stdint.h>' '#include "../shared/base.h"' 'int64_t gr_an
 gr_pin "$(gr_commit "C source")"
 gr_test c-source env_changed 2 1
 
+}
+
+group_c() {
+  CAS_DIR="$TMP_DIR/cas"
+  mkdir -p "$CAS_DIR"
+echo "=== [1/6] CLI validation, bare .pion / wasm32 rejection & zero-intrusion default ==="
+cat > "$TMP_DIR/bare.pion" <<'EOF'
+test "bare" {
+  if 1 + 1 != 2 { panic("bad") }
+}
+EOF
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/b.json" "$TMP_DIR/bare.pion" >/dev/null 2>&1; then
+  echo "FAIL: bare .pion must reject --write-reach" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/b.json" "$TMP_DIR/bare.pion" >/dev/null 2>&1; then
+  echo "FAIL: bare .pion must reject --affected-from" >&2; exit 1
+fi
+
+# Workspace fixture: root workspace with `dep_lib` and `app_pkg`
+WS="$TMP_DIR/ws"
+mkdir -p "$WS/dep_lib" "$WS/app_pkg"
+cat > "$WS/pion.toml" <<'EOF'
+[workspace]
+members = ["dep_lib", "app_pkg"]
+EOF
+cat > "$WS/dep_lib/pion.toml" <<'EOF'
+[package]
+name = "dep_lib"
+version = "0.1.0"
+EOF
+cat > "$WS/dep_lib/lib.pion" <<'EOF'
+pub fn add_one(x : Int) -> Int {
+  x + 1
+}
+
+pub fn mul_two(x : Int) -> Int {
+  x * 2
+}
+
+test "dep_add" {
+  if add_one(1) != 2 { panic("bad") }
+}
+EOF
+cat > "$WS/app_pkg/pion.toml" <<'EOF'
+[package]
+name = "app_pkg"
+version = "0.1.0"
+
+[dependencies]
+dep_lib = { path = "../dep_lib" }
+EOF
+cat > "$WS/app_pkg/main.pion" <<'EOF'
+import "dep_lib"
+
+pub fn use_add(x : Int) -> Int {
+  dep_lib::add_one(x)
+}
+
+pub fn use_mul(x : Int) -> Int {
+  dep_lib::mul_two(x)
+}
+
+test "app_add" {
+  if use_add(4) != 5 { panic("bad") }
+}
+
+test "app_mul" {
+  if use_mul(4) != 8 { panic("bad") }
+}
+EOF
+
+# Reject wasm32 and invalid flag combinations.
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --target wasm32 --write-reach "$TMP_DIR/w.json" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --target wasm32 must reject --write-reach" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/w.json" --filter "app" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach + --filter must fail" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --allow-unverified-baseline --write-reach "$TMP_DIR/w.json" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --allow-unverified-baseline without --affected-from must fail" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --explain "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --explain without --affected-from must fail" >&2; exit 1
+fi
+
+# Default run (no new flags): 0 `.reach` files in fresh CAS, deterministic JSON.
+CAS_ZERO="$TMP_DIR/cas_zero"
+mkdir -p "$CAS_ZERO"
+DEF_JSON_1="$(PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --json "$WS")"
+DEF_JSON_2="$(PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --json "$WS")"
+[ "$DEF_JSON_1" = "$DEF_JSON_2" ] || { echo "FAIL: default --json non-deterministic" >&2; exit 1; }
+REACH_CNT="$(find "$CAS_ZERO" -name '*.reach' 2>/dev/null | wc -l | tr -d ' ')"
+[ "$REACH_CNT" = "0" ] || { echo "FAIL: default run wrote $REACH_CNT .reach files" >&2; exit 1; }
+case "$DEF_JSON_1" in
+  *'"selection"'*) echo "FAIL: default --json must not contain selection" >&2; exit 1 ;;
+esac
+
+echo "=== [2/6] Overwrite protection & atomic snapshot persistence ==="
+# Refuse pion.toml, source file, symlink alias, -o overlap, active CAS path.
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$WS/app_pkg/pion.toml" "$WS/app_pkg" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach must refuse pion.toml" >&2; exit 1
+fi
+ln -s "$WS/app_pkg/main.pion" "$TMP_DIR/src_alias.pion"
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/src_alias.pion" "$WS/app_pkg" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach must refuse source symlink alias" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run -o "$TMP_DIR/out_bin" --write-reach "$TMP_DIR/out_bin" "$WS/app_pkg" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach must refuse -o overlap" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$CAS_DIR/snap.json" "$WS/app_pkg" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach must refuse path inside active CAS" >&2; exit 1
+fi
+
+# Write verified baseline snapshot.
+SNAP="$TMP_DIR/reach-base.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
+python3 -SI - "$SNAP" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["format"] == "reach-snap-v2", d
+assert d["hash_mode"] == "noline-v1", d
+assert d["verified"] is True, d
+assert len(d["packages"]) == 2, d
+PY
+
+# Failing run must leave existing snapshot byte-for-byte unchanged.
+cp "$SNAP" "$TMP_DIR/snap_orig.json"
+cat > "$WS/app_pkg/fail_tmp_test.pion" <<'EOF'
+test "boom" {
+  panic("boom")
+}
+EOF
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: expected failing test run" >&2; exit 1
+fi
+cmp -s "$SNAP" "$TMP_DIR/snap_orig.json" || { echo "FAIL: failing run modified existing snapshot" >&2; exit 1; }
+rm -f "$WS/app_pkg/fail_tmp_test.pion"
+
+# Normal replacement of existing snapshot succeeds.
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
+
+echo "=== [3/6] 0-selected link skip, selective diff, --explain, --no-run, --filter & -p ==="
+# Unchanged -> 0 selected, verify no test binary linked in fresh testbin/!
+# First clear linked binaries (keep .o and .reach) to prove 0-selected skips linking!
+for f in "$CAS_DIR/testbin/"*; do
+  case "$f" in
+    *.o|*.reach) ;;
+    *) rm -f "$f" ;;
+  esac
+done
+ZERO_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --explain --json "$WS")"
+python3 -SI - "$ZERO_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+assert d["total"] == 0 and d["passed"] == 0 and d["failed"] == 0, d
+sel = d["selection"]
+assert sel["mode"] == "affected" and sel["rules"] == "affected-v2" and sel["hash_mode"] == "noline-v1", sel
+assert len(sel["packages"]) == 2, sel
+for p in sel["packages"]:
+    assert p["fallback_reason"] is None and p["selected"] == 0 and p["skipped"] > 0, p
+assert sel["why"] == [], sel
+PY
+LINKED_BINS="$(find "$CAS_DIR/testbin" -maxdepth 1 -type f ! -name '*.o' ! -name '*.reach' ! -name '*.tmp.*' | wc -l | tr -d ' ')"
+[ "$LINKED_BINS" = "0" ] || { echo "FAIL: 0-selected linked $LINKED_BINS test binaries" >&2; exit 1; }
+
+# --no-run --affected-from --json builds binaries and reports selected: [] + top-level selection.
+NORUN_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run --affected-from "$SNAP" --json "$WS")"
+python3 -SI - "$NORUN_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["no_run"] is True, d
+assert len(d["binaries"]) == 2, d
+for b in d["binaries"]:
+    assert b["selected"] == [], b
+assert d["selection"]["mode"] == "affected", d
+PY
+
+# --filter "" matches all; non-empty non-matching --filter yields 0 candidates even on fallback.
+FLT_EMPTY_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/missing.json" --filter "" --json "$WS/app_pkg")"
+FLT_NONE_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/missing.json" --filter "no_such_test_xyz" --json "$WS/app_pkg")"
+python3 -SI - "$FLT_EMPTY_JSON" "$FLT_NONE_JSON" <<'PY'
+import json, sys
+d1 = json.loads(sys.argv[1])
+d2 = json.loads(sys.argv[2])
+p1 = d1["selection"]["packages"][0]
+p2 = d2["selection"]["packages"][0]
+assert p1["fallback_reason"] == "baseline_missing" and p1["candidates"] == 2 and p1["selected"] == 2, p1
+assert p2["fallback_reason"] == "baseline_missing" and p2["candidates"] == 0 and p2["selected"] == 0, p2
+PY
+
+# Edit dep_lib::add_one -> only dep_add and app_add selected (NOT app_mul!).
+cat > "$WS/dep_lib/lib.pion" <<'EOF'
+pub fn add_one(x : Int) -> Int {
+  x + 2 - 1
+}
+
+pub fn mul_two(x : Int) -> Int {
+  x * 2
+}
+
+test "dep_add" {
+  if add_one(1) != 2 { panic("bad") }
+}
+EOF
+CHG_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --explain --json "$WS")"
+python3 -SI - "$CHG_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
+by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
+assert by_pkg["dep_lib"]["selected"] == 1 and by_pkg["dep_lib"]["reasons"]["changed"] == 1, by_pkg
+assert by_pkg["app_pkg"]["selected"] == 1 and by_pkg["app_pkg"]["skipped"] == 1, by_pkg
+why_names = sorted([(w["pkg"], w["name"], w["reason"]) for w in d["selection"]["why"]])
+assert why_names == [("app_pkg", "app_add", "changed"), ("dep_lib", "dep_add", "changed")], why_names
+PY
+
+# -p single-package baseline -> workspace run triggers package_missing only for missing package.
+SNAP_P="$TMP_DIR/snap_dep_only.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test -p dep_lib --write-reach "$SNAP_P" "$WS" >/dev/null
+PMISS_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_P" --json "$WS")"
+python3 -SI - "$PMISS_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
+assert by_pkg["dep_lib"]["fallback_reason"] is None and by_pkg["dep_lib"]["selected"] == 0, by_pkg
+assert by_pkg["app_pkg"]["fallback_reason"] == "package_missing" and by_pkg["app_pkg"]["selected"] == 2, by_pkg
+PY
+
+# Unverified baseline (--no-run --write-reach) blocked unless --allow-unverified-baseline.
+SNAP_UNV="$TMP_DIR/snap_unv.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run --write-reach "$SNAP_UNV" "$WS" >/dev/null
+UNV_BLK="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_UNV" --json "$WS/dep_lib")"
+UNV_OK="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_UNV" --allow-unverified-baseline --json "$WS/dep_lib")"
+python3 -SI - "$UNV_BLK" "$UNV_OK" <<'PY'
+import json, sys
+d1 = json.loads(sys.argv[1])
+d2 = json.loads(sys.argv[2])
+assert d1["selection"]["packages"][0]["fallback_reason"] == "baseline_unverified", d1
+assert d2["selection"]["packages"][0]["fallback_reason"] is None and d2["selection"]["packages"][0]["selected"] == 0, d2
+PY
+
+echo "=== [4/6] Warm testmeta HIT with missing .reach rebuilds via SSA re-emit ONLY (zero QBE) ==="
+# Refresh baseline & warm cache.
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
+# Delete all .reach sidecars while keeping .o and testmeta!
+find "$CAS_DIR" -name '*.reach' -delete
+# Run with PION_CAS_TRACE=1: must HIT both dep pkg .o and testmeta, rebuild .reach
+# via SSA re-emit only (reason=reach_missing), and have ZERO CAS MISSes (zero QBE).
+REBUILD_TRACE="$TMP_DIR/rebuild_trace.err"
+REBUILD_JSON="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --json "$WS" 2>"$REBUILD_TRACE")"
+python3 -SI - "$REBUILD_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+for p in d["selection"]["packages"]:
+    assert p["fallback_reason"] is None and p["selected"] == 0, p
+PY
+grep -q 'reason=reach_missing' "$REBUILD_TRACE" || { echo "FAIL: expected reach_missing in trace: $(cat "$REBUILD_TRACE")" >&2; exit 1; }
+grep -q 'testmeta=app_pkg HIT' "$REBUILD_TRACE" || { echo "FAIL: expected testmeta HIT in trace: $(cat "$REBUILD_TRACE")" >&2; exit 1; }
+if grep -q ' MISS ' "$REBUILD_TRACE"; then
+  echo "FAIL: unexpected CAS MISS (QBE) during reach_missing rebuild: $(cat "$REBUILD_TRACE")" >&2; exit 1
+fi
+
 echo "=== [8/8] --always-filter union, priority, --filter / --write-reach & validation ==="
 # CLI validation: strictly assert exit 1 and error output for all 4 negative forms.
 AF_REQ_TXT_RC=0
@@ -1724,6 +1482,179 @@ assert d2["total"] == 1 and d2["passed"] == 1 and p2["candidates"] == 1 and p2["
 assert d2["selection"]["why"] == [{"pkg": "app_pkg", "name": "app_add", "reason": "always_filter"}], d2
 PY
 
+echo "=== [5/6] [test] build_bin = true negative (env_fp invalidation on binary source edit) ==="
+CMDAPP="$TMP_DIR/cmdtest_app"
+mkdir -p "$CMDAPP"
+cat > "$CMDAPP/pion.toml" <<'EOF'
+[package]
+name = "build_bin_demo"
+version = "0.1.0"
+
+[test]
+build_bin = true
+EOF
+cat > "$CMDAPP/main.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  io_println(w, "usage: demo v1")
+  0
+}
+EOF
+cat > "$CMDAPP/main_test.pion" <<'EOF'
+test "build_bin_runs_binary" (w : World) {
+  let bin = match env_get(w, "PION_TEST_BIN") {
+    Some(p) => p
+    None => panic("missing PION_TEST_BIN")
+  }
+  match proc_exec_capture(w, [bin]) {
+    Ok(o) => {
+      if o.trim() != "usage: demo v1" {
+        panic("unexpected output: " + o)
+      }
+    }
+    Err(e) => panic("built binary failed: " + e)
+  }
+}
+EOF
+CMD_SNAP="$TMP_DIR/cmd_snap.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$CMD_SNAP" "$CMDAPP" >/dev/null
+# Mutate ONLY CLI output string in main.pion -> env_fp MUST change and fail the test.
+python3 -SI - "$CMDAPP/main.pion" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+new_txt = txt.replace("usage: demo v1", "USAGE_CHANGED: demo v1", 1)
+assert new_txt != txt, txt
+open(p, "w").write(new_txt)
+PY
+CMD_RC=0
+CMD_OUT="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$CMD_SNAP" --json "$CMDAPP")" || CMD_RC=$?
+python3 -SI - "$CMD_OUT" "$CMD_RC" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0, (d, sys.argv[2])
+assert d["ok"] is False and d["failed"] == 1, d
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "env_changed" and p["selected"] == 1, (p, sys.argv[2])
+PY
+
+echo "=== [12/12] Grouped >16-file package: --write-reach, --affected-from, #1855 pure consts, single-chunk .reach self-heal & monolith parity ==="
+python3 -SI - "$PIONC" "$TMP_DIR/s12" <<'PY'
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+pionc = sys.argv[1]
+wdir = Path(sys.argv[2])
+wdir.mkdir(parents=True, exist_ok=True)
+cas = wdir / "cas"
+cas.mkdir()
+
+def run_test(pkg_dir, *extra, trace=False, test_cache=False, check=True):
+    env = dict(os.environ, PION_CACHE_DIR=str(cas))
+    if trace:
+        env["PION_CAS_TRACE"] = "1"
+    else:
+        env.pop("PION_CAS_TRACE", None)
+    if test_cache:
+        env.pop("PION_NO_TEST_CACHE", None)
+    else:
+        env["PION_NO_TEST_CACHE"] = "1"
+    p = subprocess.run([pionc, "test", "--release", "--json", *extra, str(pkg_dir)], env=env, text=True, capture_output=True)
+    if check and p.returncode != 0:
+        raise AssertionError(f"cmd failed ({p.returncode}): {extra}\nstdout={p.stdout}\nstderr={p.stderr}")
+    doc = json.loads(p.stdout)
+    return p, doc
+
+def write_grp_pkg(root: Path, h0_delta: int = 0, pure_extra: str = "", t2_extra: str = ""):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pion.toml").write_text('[package]\nname = "grp_app"\nversion = "0.1.0"\n')
+    for i in range(18):
+        if i == 0:
+            body = f"pub fn gh0(x : Int) -> Int {{ x + {h0_delta} }}\n{pure_extra}\n"
+        elif i == 1:
+            body = 'pub fn gh1(x : Int) -> Int { x + 1 }\ntest "gt_0" { assert(gh0(10) == 10, "0") }\n'
+        elif i == 9:
+            body = 'pub fn gh9(x : Int) -> Int { x + 9 }\ntest "gt_1" { assert(gh1(1) == 2, "1") }\n'
+        elif i == 17:
+            body = f'pub fn gh17(x : Int) -> Int {{ x + 17 }}\ntest "gt_2" {{ assert(gh17(1) == 18, "2"){t2_extra} }}\n'
+        else:
+            body = f"pub fn gh{i}(x : Int) -> Int {{ x + {i} }}\n"
+        (root / f"g{i:02d}.pion").write_text(body)
+
+def write_mono_pkg(root: Path, h0_delta: int = 0, pure_extra: str = "", t2_extra: str = ""):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pion.toml").write_text('[package]\nname = "mono_app"\nversion = "0.1.0"\n')
+    parts = [f"pub fn gh0(x : Int) -> Int {{ x + {h0_delta} }}", pure_extra,
+             'pub fn gh1(x : Int) -> Int { x + 1 }',
+             'pub fn gh17(x : Int) -> Int { x + 17 }',
+             'test "gt_0" { assert(gh0(10) == 10, "0") }',
+             'test "gt_1" { assert(gh1(1) == 2, "1") }',
+             f'test "gt_2" {{ assert(gh17(1) == 18, "2"){t2_extra} }}']
+    (root / "main.pion").write_text("\n".join(parts) + "\n")
+
+grp = wdir / "grp_app"
+mono = wdir / "mono_app"
+base_pure = "pub let PURE_U : Array[Int] = [1, 2, 3]"
+write_grp_pkg(grp, pure_extra=base_pure)
+write_mono_pkg(mono, pure_extra=base_pure)
+
+g_base = wdir / "g_base.json"
+m_base = wdir / "m_base.json"
+pg1, dg1 = run_test(grp, "--write-reach", str(g_base), trace=True, test_cache=True)
+assert dg1["ok"] and dg1["total"] == 3 and dg1["passed"] == 3, dg1
+assert dg1.get("reach_snapshot") == {"written": True}, dg1
+assert list((cas / "obj").glob("*.objs")), "expected grouped .objs manifest"
+assert list((cas / "ssa").glob("*.reach")), "expected grouped chunk ssa/*.reach"
+assert not list((cas / "testbin").glob("*.reach")), "unexpected testbin/*.reach for grouped pkg"
+run_test(mono, "--write-reach", str(m_base), test_cache=True)
+
+# 12a: Warm no-op --affected-from selects 0 tests on both grouped & monolith
+pg0, dg0 = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
+pm0, dm0 = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
+assert dg0["selection"]["packages"][0]["selected"] == 0, dg0
+assert dm0["selection"]["packages"][0]["selected"] == 0, dm0
+assert "testmeta=grp_app HIT" in pg0.stderr, pg0.stderr
+assert "REBUILD_REACH" not in pg0.stderr, pg0.stderr
+
+# 12b: Delete ONE chunk ssa/*.reach -> zero-QBE self-heal via grp=1, NO fallback/MISS
+reaches = sorted((cas / "ssa").glob("*.reach"))
+assert len(reaches) >= 2, f"expected >=2 grouped chunk .reach files, got {reaches}"
+reaches[0].unlink()
+pg_heal, dg_heal = run_test(grp, "--write-reach", str(wdir / "g_heal.json"), trace=True, test_cache=True)
+assert dg_heal["ok"] and dg_heal["total"] == 3, dg_heal
+assert "testmeta=grp_app HIT" in pg_heal.stderr, pg_heal.stderr
+assert "REBUILD_REACH reason=reach_missing grp=1" in pg_heal.stderr, pg_heal.stderr
+assert "REBUILD_REACH_FALLBACK" not in pg_heal.stderr, pg_heal.stderr
+assert "testmeta=grp_app MISS" not in pg_heal.stderr, pg_heal.stderr
+assert reaches[0].is_file() and reaches[0].stat().st_size > 0, "evicted chunk .reach was not restored"
+
+# 12c: Edit 1 test file -> matches monolith (selected == 1, gt_2 only), testres caches unchanged tests
+write_grp_pkg(grp, pure_extra=base_pure, t2_extra="; assert(true, \"ok\")")
+write_mono_pkg(mono, pure_extra=base_pure, t2_extra="; assert(true, \"ok\")")
+pg_e, dg_e = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
+pm_e, dm_e = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
+assert dg_e["selection"]["packages"][0]["selected"] == 1, dg_e
+assert dm_e["selection"]["packages"][0]["selected"] == 1, dm_e
+assert dg_e["selection"]["packages"][0]["selected"] == dm_e["selection"]["packages"][0]["selected"]
+assert "hit=0" in pg_e.stderr or "testmeta=grp_app MISS" in pg_e.stderr, pg_e.stderr
+
+# 12d: Edit detached pure runtime let (#1855) -> BOTH grouped and monolith pick 1 canary!
+write_grp_pkg(grp, pure_extra="pub let PURE_U : Array[Int] = [1, 2, 3, 4]")
+write_mono_pkg(mono, pure_extra="pub let PURE_U : Array[Int] = [1, 2, 3, 4]")
+pg_p, dg_p = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
+pm_p, dm_p = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
+gp = dg_p["selection"]["packages"][0]
+mp = dm_p["selection"]["packages"][0]
+assert gp["selected"] == 1 and gp["reasons"].get("canary") == 1, gp
+assert mp["selected"] == 1 and mp["reasons"].get("canary") == 1, mp
+assert "testres=grp_app hit=0" in pg_p.stderr, pg_p.stderr
+
+# 12e: Unreferenced pure runtime let startup panic is caught by grouped canary
+write_grp_pkg(grp, pure_extra='pub let PURE_U : Array[Int] = [1, 2, 3]\nlet BOOM : Int = { if gh0(1) == 1 { panic("grp boom") }\n 0 }')
+pg_b, dg_b = run_test(grp, "--affected-from", str(g_base), "--explain", check=False, trace=True, test_cache=True)
+assert pg_b.returncode != 0 and dg_b["failed"] >= 1, (pg_b.returncode, dg_b, pg_b.stderr)
+assert dg_b["selection"]["packages"][0]["reasons"].get("canary") == 1, dg_b
+PY
+
 echo "=== [9/9] several --affected-from baselines: each vouches alone ==="
 python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
 import json, os, subprocess, sys
@@ -1818,6 +1749,270 @@ assert ran(d) == ["a"] and d["failed"] == 1 and (tmp / "old_a.json").read_bytes(
 source(3, 2)
 d, err = run("absent.json")
 assert "baselines" not in d["selection"] and "warning" not in err, (d, err)
+PY
+
+}
+
+group_d() {
+  CAS_DIR="$TMP_DIR/cas"
+  mkdir -p "$CAS_DIR"
+echo "=== Rolling reach snapshots: single package and workspace ==="
+python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+
+def run(*args, base="snap.json", out="snap.json", fail=0):
+    cmd = [pionc, "test", "--json", "--affected-from", base, "--write-reach", out, *args, root]
+    p = subprocess.run(cmd, cwd=work, env=dict(os.environ, PION_CACHE_DIR=str(cache)),
+                       capture_output=True, text=True)
+    assert p.returncode == int(fail), (cmd, p.returncode, p.stdout, p.stderr)
+    result = json.loads(p.stdout)
+    if not fail:
+        assert result["ok"] and result["selection"]["baseline"] == base, result
+    return result
+
+def package(name, text):
+    path = root / name if workspace else root
+    path.mkdir(parents=True)
+    (path / "pion.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    src = path / "lib.pion"
+    src.write_text(text)
+    return src
+
+for workspace in (False, True):
+    work = tmp / ("multi" if workspace else "single")
+    root, cache, snap = work / "root", work / "cas", work / "snap.json"
+    original = '''pub fn add(x : Int) -> Int { x + 1 }
+test "first" { if add(1) != 2 { panic("bad") } }
+test "second" { if add(2) != 3 { panic("bad") } }
+test "stable" { if 1 != 1 { panic("bad") } }
+'''
+    src = package("alpha", original)
+    sizes = {"alpha": 3}
+    if workspace:
+        (root / "pion.toml").write_text('[workspace]\nmembers = ["alpha", "beta", "empty_pkg"]\n')
+        package("beta", 'test "beta" { if 2 != 2 { panic("bad") } }\n')
+        package("empty_pkg", 'pub fn id(x : Int) -> Int { x }\n')
+        sizes.update(beta=1, empty_pkg=0)
+    cold = run()
+    assert cold["passed"] == sum(sizes.values()), cold
+    assert all(p["fallback_reason"] == "baseline_missing" for p in cold["selection"]["packages"]), cold
+    first = json.loads(snap.read_bytes())
+    assert first["verified"] and {p["package"]: len(p["tests"]) for p in first["packages"]} == sizes, first
+
+    src.write_text(original.replace("x + 1", "x + 2 - 1"))
+    warm = run("--explain")
+    assert warm["passed"] == 2 and [w["name"] for w in warm["selection"]["why"]] == ["first", "second"], warm
+    current = json.loads(snap.read_bytes())
+    assert current["verified"] and current != first, current
+    for f in (cache / "testbin").iterdir():
+        if f.is_file() and f.suffix not in (".o", ".reach"):
+            f.unlink()
+    assert run()["total"] == 0
+    assert not any(f.is_file() and f.suffix not in (".o", ".reach") for f in (cache / "testbin").iterdir())
+    assert json.loads(snap.read_bytes()) == current
+
+    # Both spellings must keep using the same updated file, including through a link.
+    alias = work / "alias.json"
+    alias.symlink_to("snap.json")
+    src.write_text(original)
+    assert run(base="./snap.json", out="alias.json")["passed"] == 2
+    assert alias.is_symlink() and json.loads(snap.read_bytes()) == first
+    assert run(base="alias.json", out="alias.json")["total"] == 0 and alias.is_symlink()
+
+    saved = snap.read_bytes()
+    src.write_text(original.replace("x + 1", "x + 9"))
+    assert run(fail=True)["failed"] == 2 and snap.read_bytes() == saved
+    src.write_text("pub fn broken(")
+    run(fail=True)
+    assert snap.read_bytes() == saved
+    src.write_text(original)
+
+    nr = run("--no-run", out="unverified.json")
+    assert len(nr["binaries"]) == 1 + int(workspace) and all(b["selected"] == [] for b in nr["binaries"]), nr
+    unv = work / "unverified.json"
+    assert json.loads(unv.read_bytes()) == dict(first, verified=False)
+    assert run("--allow-unverified-baseline", base=unv.name, out=unv.name)["total"] == 0
+    assert not json.loads(unv.read_bytes())["verified"]
+    src.write_text(original.replace("x + 1", "x + 2 - 1"))
+    assert run("--allow-unverified-baseline", base=unv.name, out=unv.name)["passed"] == 2
+    assert not json.loads(unv.read_bytes())["verified"]
+    assert run(base=unv.name, out=unv.name)["passed"] == sum(sizes.values())
+    assert json.loads(unv.read_bytes()) == current
+    src.write_text(original)
+
+    if workspace:
+        stale = json.loads(saved)
+        next(p for p in stale["packages"] if p["package"] == "beta")["env_fp"] = "0" * 64
+        snap.write_text(json.dumps(stale))
+        mixed = run()
+        by_pkg = {p["package"]: p for p in mixed["selection"]["packages"]}
+        assert by_pkg["beta"]["fallback_reason"] == "env_changed" and by_pkg["alpha"]["skipped"] == 3, mixed
+        assert mixed["passed"] == 1 and json.loads(snap.read_bytes()) == first
+
+    for path in (root, root / "pion.toml", src, cache / "bad.json"):
+        assert "--write-reach" in run(out=path, fail=True)["error"]
+    assert "--output" in run("--no-run", "-o", "snap.json", fail=True)["error"]
+    assert "--filter" in run("--filter", "first", fail=True)["error"]
+    assert snap.read_bytes() == saved
+
+    dup = json.loads(saved)
+    tests = next(p for p in dup["packages"] if p["package"] == "alpha")["tests"]
+    tests.append(tests[0])
+    snap.write_text(json.dumps(dup))
+    # Duplicate names in the old snapshot force a full run of that package.
+    # A clean current package can repair it, even in place.
+    repaired = run()
+    alpha = next(p for p in repaired["selection"]["packages"] if p["package"] == "alpha")
+    assert alpha["fallback_reason"] == "dup_test_name" and alpha["selected"] == 3, repaired
+    assert repaired["passed"] == 3 and snap.read_bytes() == saved
+    assert run()["total"] == 0
+
+    # Duplicate names in the current sources make the replacement ambiguous:
+    # the tests pass, only the snapshot is refused.
+    src.write_text(original.replace('test "second"', 'test "first"'))
+    assert "dup_test_name" in run(fail=4)["reach_snapshot"]["error"]
+    assert snap.read_bytes() == saved
+PY
+
+echo "=== Unwritten snapshots: full report, exit 4 only when tests and preparation passed ==="
+python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2]) / "unwritten"
+cache, diag = tmp / "cas", tmp / "diag.json"
+old = b'{"old":"snapshot"}\n'
+tmp.mkdir()
+
+def run(root, snap, *args, **env):
+    diag.unlink(missing_ok=True)
+    env = dict(os.environ, PION_CACHE_DIR=str(cache), PION_DIAG_TEST=str(diag), **env)
+    return subprocess.run([pionc, "test", "--write-reach", snap, *args, root], cwd=tmp, env=env,
+                          capture_output=True, text=True)
+
+def package(path, name, text, head=""):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "pion.toml").write_text(f'{head}[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    (path / "lib.pion").write_text(text)
+
+ok, bad = 'if 1 != 1 { panic("bad") }', 'panic("expected failure")'
+
+# No fingerprints: two tests of one package share a name.
+def fingerprint(root, last):
+    package(root, "fp", f'test "same" {{ {ok} }}\ntest "same" {{ {ok} }}\ntest "last" {{ {last} }}\n')
+
+# Duplicate package ids: a hybrid root named like its member's directory gives
+# both the id `dup`, renamed `#<i>:dup`; the other members already have those.
+def duplicate(root, last):
+    names = ["dup", "#0:dup", "#1:dup", "#2:dup", "#3:dup"]
+    package(root, "dup", f'test "root" {{ {ok} }}\n', f"[workspace]\nmembers = {json.dumps(names)}\n\n")
+    for i, name in enumerate(names):
+        package(root / name, f"m{i}", f'test "m{i}" {{ {last if i == 0 else ok} }}\n')
+
+# The destination becomes a directory while the tests run (no permission bits:
+# root ignores them). The old snapshot is moved next to it.
+def blocked(root, last):
+    snap = json.dumps(str(tmp / "blocked.snap"))
+    package(root, "blocked", f"""test "block" (w : World) {{
+  if fs_exists(w, {snap}) && !fs_is_dir(w, {snap}) {{
+    if !fs_rename(w, {snap}, {snap} + ".moved") || !fs_mkdir_p(w, {snap}) {{
+      panic("cannot replace the snapshot with a directory")
+    }}
+  }}
+}}
+test "last" {{ {last} }}
+""")
+
+def check_kept(snap):
+    if snap.is_dir():
+        assert not list(snap.iterdir()), list(snap.iterdir())
+        snap.rmdir()
+        Path(f"{snap}.moved").rename(snap)
+    assert snap.read_bytes() == old, snap
+    assert not [p for p in tmp.iterdir() if ".tmp" in p.name], list(tmp.iterdir())
+
+# (fixture, its tests in report order, the one that fails in the failing run, reason)
+for make, tests, last_test, why in [
+    (fingerprint, [("fp", "same"), ("fp", "same"), ("fp", "last")], ("fp", "last"), "dup_test_name"),
+    (duplicate, [("dup", "root")] + [(f"m{i}", f"m{i}") for i in (1, 2, 3, 4, 0)], ("m0", "m0"),
+     "duplicate or empty stable_id"),
+    (blocked, [("blocked", "block"), ("blocked", "last")], ("blocked", "last"), "is a directory"),
+]:
+    total = len(tests)
+    root, snap = tmp / make.__name__, tmp / (make.__name__ + ".snap")
+    snap.write_bytes(old)
+    for last, rc in ((ok, 4), (bad, 1)):
+        make(root, last)
+        failed = int(rc == 1)
+        p = run(root, snap, "--json", "--timings", PION_CAS_TRACE="1")
+        d = json.loads(p.stdout)
+        ctx = (make.__name__, p.returncode, d, p.stderr)
+        assert p.returncode == rc and d["ok"] is False and "error" not in d, ctx
+        assert (d["total"], d["passed"], d["failed"]) == (total, total - failed, failed), ctx
+        assert [(t["pkg"], t["name"], t["ok"]) for t in d["tests"]] == [
+            (*t, not (failed and t == last_test)) for t in tests], ctx
+        assert "timings" in d, ctx
+        assert d["reach_snapshot"]["written"] is False, ctx
+        assert ("tests failed" if failed else why) in d["reach_snapshot"]["error"], ctx
+        assert "[test] load=" in p.stderr and "total_ms" in json.loads(diag.read_bytes()), ctx
+        check_kept(snap)
+
+        p = run(root, snap)
+        ctx = (make.__name__, p.returncode, p.stdout, p.stderr)
+        assert p.returncode == rc and f"{total - failed} passed; {failed} failed" in p.stdout, ctx
+        errors = [l for l in p.stderr.splitlines() if l.startswith("error:")]
+        assert len(errors) == 1 and ("tests failed" if failed else why) in errors[0], ctx
+        assert diag.exists(), ctx
+        check_kept(snap)
+
+# The checks accept a destination whose directory does not exist; the write fails.
+root, missing = tmp / "fingerprint", tmp / "missing"
+package(root, "fp", f'test "a" {{ {ok} }}\ntest "b" {{ {ok} }}\n')
+p = run(root, "missing/target", "--json")
+d = json.loads(p.stdout)
+assert p.returncode == 4 and d["ok"] is False and (d["total"], d["passed"], d["failed"]) == (2, 2, 0), (p.returncode, d)
+assert [(t["name"], t["ok"]) for t in d["tests"]] == [("a", True), ("b", True)], d
+assert d["reach_snapshot"] == {"written": False, "error": "failed to write reach snapshot: missing/target"}, d
+assert not missing.exists() and not [p for p in tmp.iterdir() if ".tmp" in p.name], list(tmp.iterdir())
+
+# --no-run still lists every binary it built.
+root, snap = tmp / "fingerprint", tmp / "fingerprint.snap"
+fingerprint(root, ok)
+p = run(root, snap, "--no-run", "--json")
+d = json.loads(p.stdout)
+assert p.returncode == 4 and d["ok"] is False and d["no_run"] is True, (p.returncode, d)
+assert [b["tests"] for b in d["binaries"]] == [["same", "same", "last"]] and diag.exists(), d
+assert all(os.path.isfile(b["binary"]) and os.access(b["binary"], os.X_OK) for b in d["binaries"]), d
+assert d["reach_snapshot"]["written"] is False and "dup_test_name" in d["reach_snapshot"]["error"], d
+check_kept(snap)
+p = run(root, snap, "--no-run")
+assert p.returncode == 4 and p.stdout and p.stderr.count("error:") == 1, (p.returncode, p.stdout, p.stderr)
+check_kept(snap)
+
+package(root, "fp", f'test "only" {{ {ok} }}\n')
+for args in ((), ("--no-run",)):
+    p = run(root, snap, "--json", *args)
+    d = json.loads(p.stdout)
+    assert p.returncode == 0 and d["ok"] is True and d["reach_snapshot"] == {"written": True}, (p.returncode, d)
+    assert json.loads(snap.read_bytes())["verified"] is (not args), args
+    snap.write_bytes(old)
+p = subprocess.run([pionc, "test", "--json", root], env=dict(os.environ, PION_CACHE_DIR=str(cache)),
+                   capture_output=True, text=True)
+assert p.returncode == 0 and "reach_snapshot" not in json.loads(p.stdout), (p.returncode, p.stdout)
+
+# A run that ends before its tests, on a compile error or a refused path, exits 1.
+for text, dest, field in (('test "only" { 1 + "a" }\n', snap, "diagnostics"),
+                          (f'test "only" {{ {ok} }}\n', root / "lib.pion", "error")):
+    package(root, "fp", text)
+    before = dest.read_bytes()
+    p = run(root, dest, "--json")
+    d = json.loads(p.stdout)
+    assert p.returncode == 1 and d["ok"] is False and field in d, (p.returncode, d)
+    assert d["reach_snapshot"]["written"] is False and d["reach_snapshot"]["error"], d
+    assert dest.read_bytes() == before
 PY
 
 echo "=== [10/10] a test that passed only in its isolated rerun is not in the snapshot ==="
@@ -2090,122 +2285,7 @@ p6 = d6["selection"]["packages"][0]
 assert p6["fallback_reason"] == "baseline_corrupt" and p6["selected"] == p6["candidates"], p6
 PY
 
-echo "=== [12/12] Grouped >16-file package: --write-reach, --affected-from, #1855 pure consts, single-chunk .reach self-heal & monolith parity ==="
-python3 -SI - "$PIONC" "$TMP_DIR/s12" <<'PY'
-import json, os, shutil, subprocess, sys
-from pathlib import Path
+}
 
-pionc = sys.argv[1]
-wdir = Path(sys.argv[2])
-wdir.mkdir(parents=True, exist_ok=True)
-cas = wdir / "cas"
-cas.mkdir()
-
-def run_test(pkg_dir, *extra, trace=False, test_cache=False, check=True):
-    env = dict(os.environ, PION_CACHE_DIR=str(cas))
-    if trace:
-        env["PION_CAS_TRACE"] = "1"
-    else:
-        env.pop("PION_CAS_TRACE", None)
-    if test_cache:
-        env.pop("PION_NO_TEST_CACHE", None)
-    else:
-        env["PION_NO_TEST_CACHE"] = "1"
-    p = subprocess.run([pionc, "test", "--release", "--json", *extra, str(pkg_dir)], env=env, text=True, capture_output=True)
-    if check and p.returncode != 0:
-        raise AssertionError(f"cmd failed ({p.returncode}): {extra}\nstdout={p.stdout}\nstderr={p.stderr}")
-    doc = json.loads(p.stdout)
-    return p, doc
-
-def write_grp_pkg(root: Path, h0_delta: int = 0, pure_extra: str = "", t2_extra: str = ""):
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "pion.toml").write_text('[package]\nname = "grp_app"\nversion = "0.1.0"\n')
-    for i in range(18):
-        if i == 0:
-            body = f"pub fn gh0(x : Int) -> Int {{ x + {h0_delta} }}\n{pure_extra}\n"
-        elif i == 1:
-            body = 'pub fn gh1(x : Int) -> Int { x + 1 }\ntest "gt_0" { assert(gh0(10) == 10, "0") }\n'
-        elif i == 9:
-            body = 'pub fn gh9(x : Int) -> Int { x + 9 }\ntest "gt_1" { assert(gh1(1) == 2, "1") }\n'
-        elif i == 17:
-            body = f'pub fn gh17(x : Int) -> Int {{ x + 17 }}\ntest "gt_2" {{ assert(gh17(1) == 18, "2"){t2_extra} }}\n'
-        else:
-            body = f"pub fn gh{i}(x : Int) -> Int {{ x + {i} }}\n"
-        (root / f"g{i:02d}.pion").write_text(body)
-
-def write_mono_pkg(root: Path, h0_delta: int = 0, pure_extra: str = "", t2_extra: str = ""):
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "pion.toml").write_text('[package]\nname = "mono_app"\nversion = "0.1.0"\n')
-    parts = [f"pub fn gh0(x : Int) -> Int {{ x + {h0_delta} }}", pure_extra,
-             'pub fn gh1(x : Int) -> Int { x + 1 }',
-             'pub fn gh17(x : Int) -> Int { x + 17 }',
-             'test "gt_0" { assert(gh0(10) == 10, "0") }',
-             'test "gt_1" { assert(gh1(1) == 2, "1") }',
-             f'test "gt_2" {{ assert(gh17(1) == 18, "2"){t2_extra} }}']
-    (root / "main.pion").write_text("\n".join(parts) + "\n")
-
-grp = wdir / "grp_app"
-mono = wdir / "mono_app"
-base_pure = "pub let PURE_U : Array[Int] = [1, 2, 3]"
-write_grp_pkg(grp, pure_extra=base_pure)
-write_mono_pkg(mono, pure_extra=base_pure)
-
-g_base = wdir / "g_base.json"
-m_base = wdir / "m_base.json"
-pg1, dg1 = run_test(grp, "--write-reach", str(g_base), trace=True, test_cache=True)
-assert dg1["ok"] and dg1["total"] == 3 and dg1["passed"] == 3, dg1
-assert dg1.get("reach_snapshot") == {"written": True}, dg1
-assert list((cas / "obj").glob("*.objs")), "expected grouped .objs manifest"
-assert list((cas / "ssa").glob("*.reach")), "expected grouped chunk ssa/*.reach"
-assert not list((cas / "testbin").glob("*.reach")), "unexpected testbin/*.reach for grouped pkg"
-run_test(mono, "--write-reach", str(m_base), test_cache=True)
-
-# 12a: Warm no-op --affected-from selects 0 tests on both grouped & monolith
-pg0, dg0 = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
-pm0, dm0 = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
-assert dg0["selection"]["packages"][0]["selected"] == 0, dg0
-assert dm0["selection"]["packages"][0]["selected"] == 0, dm0
-assert "testmeta=grp_app HIT" in pg0.stderr, pg0.stderr
-assert "REBUILD_REACH" not in pg0.stderr, pg0.stderr
-
-# 12b: Delete ONE chunk ssa/*.reach -> zero-QBE self-heal via grp=1, NO fallback/MISS
-reaches = sorted((cas / "ssa").glob("*.reach"))
-assert len(reaches) >= 2, f"expected >=2 grouped chunk .reach files, got {reaches}"
-reaches[0].unlink()
-pg_heal, dg_heal = run_test(grp, "--write-reach", str(wdir / "g_heal.json"), trace=True, test_cache=True)
-assert dg_heal["ok"] and dg_heal["total"] == 3, dg_heal
-assert "testmeta=grp_app HIT" in pg_heal.stderr, pg_heal.stderr
-assert "REBUILD_REACH reason=reach_missing grp=1" in pg_heal.stderr, pg_heal.stderr
-assert "REBUILD_REACH_FALLBACK" not in pg_heal.stderr, pg_heal.stderr
-assert "testmeta=grp_app MISS" not in pg_heal.stderr, pg_heal.stderr
-assert reaches[0].is_file() and reaches[0].stat().st_size > 0, "evicted chunk .reach was not restored"
-
-# 12c: Edit 1 test file -> matches monolith (selected == 1, gt_2 only), testres caches unchanged tests
-write_grp_pkg(grp, pure_extra=base_pure, t2_extra="; assert(true, \"ok\")")
-write_mono_pkg(mono, pure_extra=base_pure, t2_extra="; assert(true, \"ok\")")
-pg_e, dg_e = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
-pm_e, dm_e = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
-assert dg_e["selection"]["packages"][0]["selected"] == 1, dg_e
-assert dm_e["selection"]["packages"][0]["selected"] == 1, dm_e
-assert dg_e["selection"]["packages"][0]["selected"] == dm_e["selection"]["packages"][0]["selected"]
-assert "hit=0" in pg_e.stderr or "testmeta=grp_app MISS" in pg_e.stderr, pg_e.stderr
-
-# 12d: Edit detached pure runtime let (#1855) -> BOTH grouped and monolith pick 1 canary!
-write_grp_pkg(grp, pure_extra="pub let PURE_U : Array[Int] = [1, 2, 3, 4]")
-write_mono_pkg(mono, pure_extra="pub let PURE_U : Array[Int] = [1, 2, 3, 4]")
-pg_p, dg_p = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
-pm_p, dm_p = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
-gp = dg_p["selection"]["packages"][0]
-mp = dm_p["selection"]["packages"][0]
-assert gp["selected"] == 1 and gp["reasons"].get("canary") == 1, gp
-assert mp["selected"] == 1 and mp["reasons"].get("canary") == 1, mp
-assert "testres=grp_app hit=0" in pg_p.stderr, pg_p.stderr
-
-# 12e: Unreferenced pure runtime let startup panic is caught by grouped canary
-write_grp_pkg(grp, pure_extra='pub let PURE_U : Array[Int] = [1, 2, 3]\nlet BOOM : Int = { if gh0(1) == 1 { panic("grp boom") }\n 0 }')
-pg_b, dg_b = run_test(grp, "--affected-from", str(g_base), "--explain", check=False, trace=True, test_cache=True)
-assert pg_b.returncode != 0 and dg_b["failed"] >= 1, (pg_b.returncode, dg_b, pg_b.stderr)
-assert dg_b["selection"]["packages"][0]["reasons"].get("canary") == 1, dg_b
-PY
-
+run_groups group_d group_b group_c group_a
 echo "PASS: p_reach_affected_tests (all 12 sections)"

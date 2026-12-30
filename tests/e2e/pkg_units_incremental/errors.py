@@ -356,8 +356,23 @@ def below():
     return fails, trace
 
 
+def usable_cpus():
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:
+        n = os.cpu_count() or 1
+    try:
+        q, p = open("/sys/fs/cgroup/cpu.max").read().split()[:2]
+        if q != "max":
+            n = min(n, max(1, int(q) // int(p)))
+    except (OSError, ValueError):
+        pass
+    return max(1, n)
+
+
 def main():
-    with ThreadPoolExecutor(3) as pool:
+    workers = max(3, min(6, usable_cpus() // 2))
+    with ThreadPoolExecutor(workers) as pool:
         done = list(pool.map(case, range(len(CASES)))) + list(pool.map(believed, [(1, "match"), (1, "type"), (2, "name"), (2, "type"), (8, "match"), (8, "type")])) + list(pool.map(early, (2, 8))) + [below(), stubs()]
     if os.environ.get("PION_UNITS_SHOW"):
         print("".join(t for _, t in done), end="")
