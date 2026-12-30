@@ -36,6 +36,7 @@ struct DrvTestJob {
   dep_ssa_labels : Array[String]
   dep_ssa_paths : Array[String]
   use_ext_simd : Bool
+  pre_chunks : Option[DrvUnitChunks]
 }
 
 ///|
@@ -84,6 +85,7 @@ fn drv_test_job(
   run_idx : Array[Int],
   absents~ : Array[(String, String)] = [],
   use_ext_simd~ : Bool = false,
+  pre_chunks~ : Option[DrvUnitChunks] = None,
 ) -> Result[DrvTestJob, String] {
   let (job_objs, job_keys) = drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [embed], Some(pin), deps.dep_objs, deps.dep_obj_keys)?
   Ok(DrvTestJob::{
@@ -107,6 +109,7 @@ fn drv_test_job(
     dep_ssa_labels: deps.dep_ssa_labels,
     dep_ssa_paths: deps.dep_ssa_paths,
     use_ext_simd: use_ext_simd,
+    pre_chunks: pre_chunks,
   })
 }
 
@@ -3931,7 +3934,7 @@ fn drv_exec_test_jobs(
     // chunk manifest), which the `testmeta` entry written below names: an
     // object evicted alone (LRU) is compiled again (and the binary relinked),
     // never left missing behind an entry that then misses on every run.
-    let has_single_obj = drv_is_nonempty_regular_file(world, obj_path)
+    let has_single_obj = job.pre_chunks is None && drv_is_nonempty_regular_file(world, obj_path)
     let mut bin_hit = false
     let mut obj_hit = false
     let mut hit_chunk_objs : Array[String] = []
@@ -3993,6 +3996,10 @@ fn drv_exec_test_jobs(
       }
     }
     if bin_hit {
+      match job.pre_chunks {
+        Some(st) => drv_remove_files(world, st.ssas, 0)
+        None => ()
+      }
       if trace_cas {
         io_eprintln(world, "[cas] test=" + job.label + " HIT bin=" + drv_prefix16(bkey))
       }
@@ -4008,8 +4015,14 @@ fn drv_exec_test_jobs(
           drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + okey + ".o"], [obj_path])
       }
       let need_qbe = !obj_hit
+      if obj_hit {
+        match job.pre_chunks {
+          Some(st) => drv_remove_files(world, st.ssas, 0)
+          None => ()
+        }
+      }
       let mut ssa_path = job.ssa_path
-      if need_qbe && ssa_path.length() == 0 && job.ssa.length() == 0 {
+      if need_qbe && job.pre_chunks is None && ssa_path.length() == 0 && job.ssa.length() == 0 {
         // A `testmeta` HIT reuses the test object without its SSA: if the
         // object is gone there is nothing to compile, never an empty SSA.
         drv_cleanup_test_job_temps(
@@ -4032,7 +4045,72 @@ fn drv_exec_test_jobs(
       let mut chunk_priv_count = 0
       let mut ssa_sz_hint = 0L
       if need_qbe {
-        let ssa_len_i64 = if job.ssa.length() > 0 {
+        match job.pre_chunks {
+          Some(st) => {
+            let staged_objs : Map[String, Bool] = Map::new()
+            let mut ci = 0
+            while ci < st.objs.length() {
+              staged_objs.set(st.objs[ci], true)
+              ci = ci + 1
+            }
+            let hit_keys : Array[String] = []
+            let hit_objs : Array[String] = []
+            ci = 0
+            while ci < st.keys.length() {
+              let co = cache_dir + "/obj/" + st.keys[ci] + ".o"
+              if !staged_objs.contains(co) {
+                hit_keys.push(st.keys[ci])
+                hit_objs.push(co)
+              }
+              ci = ci + 1
+            }
+            if hit_keys.length() > 0 &&
+              !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
+              drv_cleanup_test_job_temps(
+                world, cache_dir, all_temp_ssa, meta_stages, shared_chunk_ssas,
+                priv_chunk_ssas, test_ssa_stage, priv_chunk_dirs, dedup_dirs,
+              )
+              return Err("grouped test chunk evicted before compile: " + job.label)
+            }
+            is_chunked = true
+            chunk_keys_for_job = st.keys
+            drv_cas_pin_add(pin, okey)
+            let keeps : Array[String] = [okey]
+            ci = 0
+            while ci < st.keys.length() {
+              drv_cas_pin_add(pin, st.keys[ci])
+              keeps.push(st.keys[ci])
+              ci = ci + 1
+            }
+            job_chunk_keep_keys[j] = keeps
+            ci = 0
+            while ci < st.ssas.length() {
+              shared_chunk_ssas.push(st.ssas[ci])
+              shared_chunk_objs.push(st.objs[ci])
+              shared_chunk_sizes.push(st.sizes[ci])
+              ssa_sz_hint = ssa_sz_hint + st.sizes[ci].to_int64()
+              ci = ci + 1
+            }
+            if trace_cas {
+              let n_tot = st.keys.length()
+              let n_miss = st.ssas.length()
+              io_eprintln(
+                world,
+                "[cas] test=" +
+                job.label +
+                " chunks=" +
+                n_tot.to_string() +
+                " hit=" +
+                (n_tot - n_miss).to_string() +
+                " miss=" +
+                n_miss.to_string() +
+                " okey=" +
+                drv_prefix16(okey),
+              )
+            }
+          }
+          None => {
+            let ssa_len_i64 = if job.ssa.length() > 0 {
           job.ssa.length().to_int64()
         } else if ssa_path.length() > 0 && fs_exists(world, ssa_path) {
           fs_size(world, ssa_path)
@@ -4262,6 +4340,8 @@ fn drv_exec_test_jobs(
             }
           }
         }
+        }
+      }
       }
       if !use_priv_tb {
         if !is_chunked && hit_chunk_objs.length() == 0 {
@@ -6917,6 +6997,113 @@ fn drv_check_prod_without_dev(
     node.dep_aliases,
     node.deps,
   )
+}
+
+///| Incremental cached production-only check for large grouped test packages
+/// with `[dev-dependencies]`, keeping `#1821` isolation without re-checking
+/// unchanged production files on every warm test run.
+fn drv_test_check_prod_cached(
+  world : World, cache_dir : String, pin : DrvCasPinSession,
+  node : PkgNodeInput, tpaths : Array[String], tsources : Array[String],
+  imports : Array[ImportedPkg], prod_names : Array[String],
+  sig_hashes : Map[String, String], stub_hashes : Map[String, String],
+  pkg_cwd : String, embed_env : () -> DrvEmbedEnv, no_embed_reqs : Bool,
+  k0 : String, prod_chunk_fp : String, prod_reuse_env : String,
+  compiler_fp : String, chunk_fp : String, qbe_target : String, qbe_macos_ver : String,
+  release : Bool, nat_j2_mask : Int, use_ext_simd : Bool,
+) -> (Array[Diagnostic], Array[String]) {
+  if node.dev_deps.length() == 0 { return ([], []) }
+  if !no_embed_reqs {
+    return drv_check_prod_without_dev(node, tpaths, tsources, imports, prod_names)
+  }
+  let ppaths : Array[String] = []
+  let psources : Array[String] = []
+  for i in 0..<tpaths.length() {
+    if i < tsources.length() && !drv_ends_with(tpaths[i], "_test.pion") {
+      ppaths.push(tpaths[i])
+      psources.push(tsources[i])
+    }
+  }
+  if ppaths.length() == 0 { return ([], []) }
+  let p_env = drv_test_group_env(compiler_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd, node, prod_names, sig_hashes, stub_hashes)
+  let hsb = StringBuilder()
+  hsb.write_string("testprodchk-v1|" + p_env)
+  for i in 0..<ppaths.length() {
+    hsb.write_string("|" + pkg_rebase_rel_path(node.dir, ppaths[i]) + ":" + drv_sha256_str(psources[i]))
+  }
+  let pchk_key = drv_sha256_str(hsb.to_string())
+  let pchk_file = pchk_key + ".tsv"
+  let pchk_path = cache_dir + "/testmeta/" + pchk_file
+  if drv_is_nonempty_regular_file(world, pchk_path) && fs_read(world, pchk_path) is Ok(txt) && txt == "PRODCHK OK\n" {
+    drv_cas_pin_add(pin, "testmeta:" + pchk_file)
+    return ([], [])
+  }
+  let save_pass = fn() -> Unit {
+    let _ = fs_mkdir_p(world, cache_dir + "/testmeta")
+    if drv_write_cas_text_atomic(world, pchk_path, "PRODCHK OK\n") {
+      let nk : Array[String] = []
+      let ns : Array[Int64] = []
+      let seen : Map[String, Bool] = Map::new()
+      drv_cas_pin_add(pin, "testmeta:" + pchk_file)
+      drv_ws_record_unique_key(world, cache_dir, "testmeta:" + pchk_file, seen, nk, ns)
+      drv_cas_record_batch_and_evict_pinned(world, cache_dir, nk, ns, pin)
+    }
+  }
+  if drv_check_prod_sources_inc(world, cache_dir, prod_chunk_fp, prod_reuse_env, node.name, node.declared_name, node.dir, pkg_cwd, tpaths, tsources, imports, prod_names, node.dep_aliases, node.deps, embed_env) {
+    save_pass()
+    return ([], [])
+  }
+  if prod_chunk_fp.length() > 0 && unit_recs_read(world, cache_dir, unit_recs_key(prod_chunk_fp, node.name, ppaths)).order.length() > 0 {
+    return drv_check_prod_without_dev(node, tpaths, tsources, imports, prod_names)
+  }
+  let keep : Map[String, Bool] = Map([])
+  for pn in prod_names { keep.set(pn, true) }
+  let pimports : Array[ImportedPkg] = []
+  for imp in imports { if keep.contains(imp.name) { pimports.push(imp) } }
+  let pnode = PkgNodeInput::{ ..node, paths: ppaths, sources: psources }
+  let p_rec_fp = sha256_hex("prodchk-rec-v1|" + chunk_fp)
+  let p_recs = unit_recs_read(world, cache_dir, unit_recs_key(p_rec_fp, node.name, ppaths))
+  if p_recs.order.length() > 0 {
+    let pnames : Array[String] = []
+    let phashes : Array[String] = []
+    for i in 0..<ppaths.length() {
+      pnames.push(pkg_rebase_rel_path(node.dir, ppaths[i]))
+      phashes.push(drv_sha256_str(psources[i]))
+    }
+    if pkg_old_check_for(world, cache_dir, pnames, phashes, "", p_recs, pkg_name=node.name) is None {
+      return drv_check_prod_without_dev(node, tpaths, tsources, imports, prod_names)
+    }
+  }
+  let p_kept = pkg_kept_new()
+  let (p_cr, p_res, p_stub) = drv_ws_check_for_emit(world, pnode, pimports, pkg_cwd, embed_env, embed_resolved_empty(), "", 0L, [], false, cache_dir, p_rec_fp, p_env, p_kept)
+  if p_cr.diagnostics.length() > 0 { return (p_cr.diagnostics, []) }
+  if p_res.diags.length() > 0 { return (p_res.diags, []) }
+  if p_cr.tc.embed_reqs.length() > 0 {
+    return drv_check_prod_without_dev(node, tpaths, tsources, imports, prod_names)
+  }
+  let abs = sig_absent_keys(p_cr.tc)
+  if abs.length() == 0 && p_kept.lines.length() > 0 && p_stub is Ok(stub) && stub != "" {
+    let p_tsk = sha256_hex("prodchksig-v1|" + pchk_key)
+    let _ = fs_mkdir_p(world, cache_dir + "/sig")
+    let (s_ok, t_ok) = drv_publish_sig_stub(world, k0, p_tsk, false, cache_dir + "/sig/" + p_tsk + ".pionsig", emit_pionsig_tc(p_cr.pkg, p_cr.tc), cache_dir + "/sig/" + p_tsk + ".pionstub", Some(stub))
+    if s_ok && t_ok {
+      let groups = qbe_pkg_groups(p_cr.pkg, p_cr.tc, release, qbe_target, embed_table_empty(), hash=drv_sha256_str, rest=p_kept.rest)
+      let units = pkg_units_new(world, cache_dir, p_rec_fp, p_env, pnode, p_cr, groups, embed_table_empty(), p_kept.digests)
+      let nk : Array[String] = []
+      let ns : Array[Int64] = []
+      let seen : Map[String, Bool] = Map::new()
+      drv_cas_pin_add(pin, p_tsk)
+      drv_ws_record_unique_key(world, cache_dir, p_tsk, seen, nk, ns)
+      pkg_rec_save(world, cache_dir, pin, pkg_rec_text(p_rec_fp, pnode, units, p_kept), p_tsk, nk, ns)
+      let _ = fs_mkdir_p(world, cache_dir + "/testmeta")
+      if drv_write_cas_text_atomic(world, pchk_path, "PRODCHK OK\n") {
+        drv_cas_pin_add(pin, "testmeta:" + pchk_file)
+        drv_ws_record_unique_key(world, cache_dir, "testmeta:" + pchk_file, seen, nk, ns)
+      }
+      drv_cas_record_batch_and_evict_pinned(world, cache_dir, nk, ns, pin)
+    }
+  }
+  ([], abs)
 }
 
 ///|
@@ -11224,15 +11411,30 @@ fn drv_prepare_ws_tests_loaded(
   // Packages checked and emitted on this thread: all of them, or with several
   // workers those a worker sent back (an upstream stub it could not load, whose
   // sources only this thread has).
-  let serial_mis : Array[Int] = []
-  if nmiss > 0 && (nmiss <= 1 || nw_max <= 1) {
-    let mut mi = 0
-    while mi < nmiss {
-      serial_mis.push(mi)
-      mi = mi + 1
-    }
+  let keep_native_ssa = drv_keep_native_ssa(world)
+  let test_chunk_fp = if direct_obj {
+    drv_make_chunk_fp(compiler_fp, qbe_target, qbe_macos_ver, drv_win_seh(world, qbe_target), direct_obj)
+  } else {
+    ""
   }
-  if nmiss > 1 && nw_max > 1 {
+  let par_mis : Array[Int] = []
+  let serial_mis : Array[Int] = []
+  let mut mi_split = 0
+  while mi_split < nmiss {
+    let cur_si = miss_si[mi_split]
+    if nw_max <= 1 || drv_test_pkg_grouped_ok(false, direct_obj, keep_native_ssa, verify_mono_canon, prof_mask, sel_need_reach[cur_si], pin.lock_handle >= 0L, miss_tpaths[mi_split].length()) {
+      serial_mis.push(mi_split)
+    } else {
+      par_mis.push(mi_split)
+    }
+    mi_split = mi_split + 1
+  }
+  if par_mis.length() == 1 {
+    serial_mis.push(par_mis[0])
+    par_mis.clear()
+  }
+  let np = par_mis.length()
+  if np > 1 && nw_max > 1 {
     // Parallel multi-package frontend `check+emit` bounded by `nw_max`.
     // Workers receive the exact in-memory source snapshot hashed into
     // `test_src_key` (preserving `manifest_apply_no_io` injections with zero
@@ -11264,8 +11466,8 @@ fn drv_prepare_ws_tests_loaded(
     let topo_spec = drv_pack_str_list(topo_entries)
     let miss_weights : Array[Int64] = []
     let mut mi = 0
-    while mi < nmiss {
-      let srcs = miss_tsources[mi]
+    while mi < np {
+      let srcs = miss_tsources[par_mis[mi]]
       let mut w = 0L
       let mut si2 = 0
       while si2 < srcs.length() {
@@ -11280,8 +11482,8 @@ fn drv_prepare_ws_tests_loaded(
     let miss_order = drv_sort_idx_desc_i64(miss_weights)
     let work_items : Array[String] = []
     let mut moi = 0
-    while moi < nmiss {
-      let mi = miss_order[moi]
+    while moi < np {
+      let mi = par_mis[miss_order[moi]]
       let cur_si = miss_si[mi]
       let node = nodes[selected[cur_si]]
       let tk = node_to_topo[selected[cur_si]]
@@ -11339,9 +11541,9 @@ fn drv_prepare_ws_tests_loaded(
       ""
     }
     let work_spec = drv_pack_str_list(work_items)
-    let nw = if nmiss < nw_max { nmiss } else { nw_max }
+    let nw = if np < nw_max { np } else { nw_max }
     let cursor = AtomicInt::new(0)
-    let res_ch : Channel[String] = Channel::new(nmiss + 1)
+    let res_ch : Channel[String] = Channel::new(np + 1)
     let filter_spec = drv_pack_str_list(filters)
     let qt = qbe_target
     let qmv = qbe_macos_ver
@@ -11768,6 +11970,45 @@ fn drv_prepare_ws_tests_loaded(
         tk,
       )
       let fallbacks = drv_test_stub_fallbacks(drv_imports_from_sources(imports), nodes, built.stub_hashes, src_keyed_memo)
+      if drv_test_pkg_grouped_ok(false, direct_obj, keep_native_ssa, verify_mono_canon, prof_mask, sel_need_reach[cur_si], pin.lock_handle >= 0L, tpaths.length()) {
+        let check_dev_prod = !need[tk] && !miss_prod_verified[mi] && node.dev_deps.length() > 0
+        let gout = match drv_test_emit_grouped(
+          world, cache_dir, pin, nodes, node, tview, tpaths, tsources, imports,
+          trans.topo_names[tk], drv_topo_names_of(nodes, topo_order, clos),
+          built.sig_hashes, built.stub_hashes, miss_pkg_roots[mi], ws_pkg_cwd,
+          miss_k0s[mi], miss_src_keys[mi], sel_embed[cur_si],
+          check_dev_prod, prod_chunk_fp_val, miss_prod_reuse_env[mi], miss_prod_absents[mi],
+          compiler_fp, test_chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask,
+          use_ext_simd, nw_max, filters,
+        ) {
+          Err(e) => {
+            drv_remove_temp_files(world, created_ssas)
+            return Err(e)
+          }
+          Ok(v) => v
+        }
+        miss_src_keys[mi] = gout.t_key
+        sel_embed[cur_si] = gout.embed
+        drv_add_test_counts(counts, gout.names.length(), gout.run_idx.length())
+        let meta_key = if miss_prod_sig_ok[mi] { drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks) } else { "" }
+        if gout.names.length() == 0 {
+          if meta_key.length() > 0 {
+            zero_meta_keys.push(meta_key)
+            zero_meta_absents.push(gout.absents)
+          }
+        } else if gout.chunks is Some(st) {
+          for sp in st.ssas { created_ssas.push(sp) }
+          match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], gout.embed, gout.okey, "", meta_key, gout.names, gout.files, gout.run_idx, absents=gout.absents, use_ext_simd=use_ext_simd, pre_chunks=Some(st)) {
+            Err(e) => {
+              drv_remove_temp_files(world, created_ssas)
+              return Err(e)
+            }
+            Ok(job) => job_slots[cur_si] = Some(job)
+          }
+        }
+        sj = sj + 1
+        continue
+      }
       let (cr0, t_res0) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(sel_embed[cur_si]), fn() {
         check_source_files_with_imports_mapped(
           node.name,
@@ -13964,6 +14205,7 @@ fn drv_run_tests_cmd(
         dep_ssa_labels: [],
         dep_ssa_paths: [],
         use_ext_simd: test_simd_rt.length() > 0,
+        pre_chunks: None,
       })
     }
     let single_ephemeral_bins : Array[String] = []
