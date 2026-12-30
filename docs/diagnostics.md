@@ -1725,7 +1725,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 20 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 36 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -2240,7 +2240,7 @@ pub fn format_all(xs : Array[String]) -> Int {
   for x in xs {
     let sb = StringBuilder()
     sb.write_string(x)
-    total += sb.to_string().length()
+    total += sb.length()
   }
   total
 }
@@ -2253,7 +2253,7 @@ pub fn format_all(xs : Array[String]) -> Int {
   for x in xs {
     sb.reset()
     sb.write_string(x)
-    total += sb.to_string().length()
+    total += sb.length()
   }
   total
 }
@@ -2275,6 +2275,294 @@ pub fn ignore_err(r : Result[Int, String]) -> Unit {
 ```pion after
 pub fn ignore_err(r : Result[Int, String]) -> Unit {
   let _ = r
+}
+```
+
+### L_BOOL_COMPARISON
+
+Redundant `Bool` comparison with `true`/`false`; use `x` or `!x`.
+
+Both sides being boolean literals are left to `L_SELF_COMPARISON`.
+
+```pion before
+pub fn is_ready(ok : Bool) -> Bool {
+  ok == true
+}
+```
+
+```pion after
+pub fn is_ready(ok : Bool) -> Bool {
+  ok
+}
+```
+
+### L_DOUBLE_NEGATION
+
+Redundant `!!e` on a `Bool` expression; remove both `!`.
+
+```pion before
+pub fn keep(flag : Bool) -> Bool {
+  !!flag
+}
+```
+
+```pion after
+pub fn keep(flag : Bool) -> Bool {
+  flag
+}
+```
+
+### L_REDUNDANT_IF_BOOL
+
+`if c { true } else { false }` simplifies to `c` or `!c`.
+
+```pion before
+pub fn active(cond : Bool) -> Bool {
+  if cond { false } else { true }
+}
+```
+
+```pion after
+pub fn active(cond : Bool) -> Bool {
+  !cond
+}
+```
+
+### L_EMPTY_ELSE
+
+Empty `else {}` on a statement `if`; remove it.
+
+```pion before
+pub fn maybe_log(flag : Bool, w : World) -> Unit {
+  if flag {
+    io_println(w, "on")
+  } else {}
+}
+```
+
+```pion after
+pub fn maybe_log(flag : Bool, w : World) -> Unit {
+  if flag {
+    io_println(w, "on")
+  }
+}
+```
+
+### L_IDENTICAL_BRANCHES
+
+Identical `if`/`else` branches or duplicate pure `else if` guard.
+
+```pion before
+pub fn pick(flag : Bool, x : Int) -> Int {
+  if flag { x + 1 } else { x + 1 }
+}
+```
+
+```pion after
+pub fn pick(flag : Bool, x : Int) -> Int {
+  let _ = flag
+  x + 1
+}
+```
+
+### L_SELF_COMPARISON
+
+Pure expression compared with itself; float `==`/`!=` and test comparisons exempt.
+
+Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are exempt inside `test`/`bench` blocks and `*_test.pion` files; `&&` and `||` remain reported.
+
+```pion before
+pub fn bad_eq(x : Int) -> Bool {
+  x == x
+}
+```
+
+```pion after
+pub fn bad_eq(x : Int) -> Bool {
+  x == 0
+}
+```
+
+### L_MATCH_IS_PREDICATE
+
+2-arm boolean `Option`/`Result` match; use `.is_some()`/`.is_ok()` etc.
+
+```pion before
+pub fn has_value(o : Option[Int]) -> Bool {
+  match o {
+    Some(_) => true
+    None => false
+  }
+}
+```
+
+```pion after
+pub fn has_value(o : Option[Int]) -> Bool {
+  o.is_some()
+}
+```
+
+### L_MANUAL_TRY
+
+Manual `Ok`/`Err` or `Some`/`None` return match; use `e?`.
+
+```pion before
+pub fn inc(r : Result[Int, String]) -> Result[Int, String] {
+  let x = match r {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  Ok(x + 1)
+}
+```
+
+```pion after
+pub fn inc(r : Result[Int, String]) -> Result[Int, String] {
+  let x = r?
+  Ok(x + 1)
+}
+```
+
+### L_MANUAL_UNWRAP_OR
+
+2-arm `Option`/`Result` match with trivial fallback; use `.unwrap_or(d)`.
+
+```pion before
+pub fn or_zero(o : Option[Int]) -> Int {
+  match o {
+    Some(v) => v
+    None => 0
+  }
+}
+```
+
+```pion after
+pub fn or_zero(o : Option[Int]) -> Int {
+  o.unwrap_or(0)
+}
+```
+
+### L_REDUNDANT_TO_STRING
+
+Redundant `.to_string()` on a `String`; remove it.
+
+```pion before
+pub fn same(s : String) -> String {
+  s.to_string()
+}
+```
+
+```pion after
+pub fn same(s : String) -> String {
+  s
+}
+```
+
+### L_SB_TO_STRING_LENGTH
+
+Use `sb.length()`/`sb.is_empty()` instead of `sb.to_string()...`.
+
+```pion before
+pub fn buf_empty(sb : StringBuilder) -> Bool {
+  sb.to_string().is_empty()
+}
+```
+
+```pion after
+pub fn buf_empty(sb : StringBuilder) -> Bool {
+  sb.is_empty()
+}
+```
+
+### L_SB_WRITE_ALLOC
+
+Avoid temp `String` in `sb.write_string(...)`.
+
+Use `sb.write_substring(s, a, b)` for `s.slice(a, b)` (diag-only: `slice` panics OOB while `write_substring` clamps), `sb.write_builder(other)` for `other.to_string()`, and sequential `sb.write_string(...)` for `a + b`.
+
+```pion before
+pub fn push_pair(sb : StringBuilder, a : String, b : String) -> Unit {
+  sb.write_string(a + b)
+}
+```
+
+```pion after
+pub fn push_pair(sb : StringBuilder, a : String, b : String) -> Unit {
+  sb.write_string(a)
+  sb.write_string(b)
+}
+```
+
+### L_SLICE_EQ_ALLOC
+
+Use `s.view(a, b).eq_str(t)` instead of `s.slice(a, b) == t`.
+
+```pion before
+pub fn has_prefix_at(s : String, t : String) -> Bool {
+  s.slice(0, 2) == t
+}
+```
+
+```pion after
+pub fn has_prefix_at(s : String, t : String) -> Bool {
+  s.view(0, 2).eq_str(t)
+}
+```
+
+### L_PUSH_LOOP_EXTEND
+
+Use `dst.extend(src)` instead of `for x in src { dst.push(x) }`.
+
+```pion before
+pub fn append_all(dst : Array[Int], src : Array[Int]) -> Unit {
+  for x in src {
+    dst.push(x)
+  }
+}
+```
+
+```pion after
+pub fn append_all(dst : Array[Int], src : Array[Int]) -> Unit {
+  dst.extend(src)
+}
+```
+
+### L_INDEX_OF_CONTAINS
+
+Use `.contains(...)` instead of `index_of` membership checks.
+
+```pion before
+pub fn has_comma(s : String) -> Bool {
+  s.index_of(",") >= 0
+}
+```
+
+```pion after
+pub fn has_comma(s : String) -> Bool {
+  s.contains(",")
+}
+```
+
+### L_MAP_CONTAINS_THEN_GET
+
+Use `m.get(k)` once instead of `m.contains(k)` then `m.get(k)`.
+
+```pion before
+pub fn fetch_or_zero(m : Map[String, Int], k : String) -> Int {
+  if m.contains(k) {
+    m.get(k).unwrap_or(0) + 1
+  } else {
+    0
+  }
+}
+```
+
+```pion after
+pub fn fetch_or_zero(m : Map[String, Int], k : String) -> Int {
+  match m.get(k) {
+    Some(v) => v + 1
+    None => 0
+  }
 }
 ```
 

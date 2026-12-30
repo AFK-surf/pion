@@ -1,0 +1,819 @@
+///|
+/// Unit tests for `lint_idioms.pion` (Wave 1: 16 mandatory `L_*` rules).
+/// Every rule covers positive hits, negative/exemption boundaries,
+/// `"machine"` `--fix` output, and 2-round idempotency.
+
+///|
+fn li_test_diags(src : String, file~ : String = "sample.pion") -> Array[Diagnostic] {
+  lint_source_files_with_imports("app", [file], [src], [], false)
+}
+
+///|
+fn li_test_codes(diags : Array[Diagnostic], code : String) -> Array[Diagnostic] {
+  let out : Array[Diagnostic] = []
+  for d in diags {
+    if d.code == code {
+      out.push(d)
+    }
+  }
+  out
+}
+
+///|
+fn li_test_line_starts(src : String) -> Array[Int] {
+  let starts : Array[Int] = [0]
+  let mut i = 0
+  while i < src.length() {
+    if str_code_at(src, i) == 10 {
+      starts.push(i + 1)
+    }
+    i = i + 1
+  }
+  starts
+}
+
+///|
+fn li_test_apply_edits(src : String, file : String, edits : Array[TextEdit]) -> String {
+  let starts = li_test_line_starts(src)
+  let items : Array[(Int, Int, String)] = []
+  for e in edits {
+    if e.file == file {
+      let s = starts[e.line - 1] + (e.col - 1)
+      let en = starts[e.end_line - 1] + (e.end_col - 1)
+      items.push((s, en, e.replacement))
+    }
+  }
+  // Sort ascending by start offset (longest first on tie).
+  let mut i = 1
+  while i < items.length() {
+    let cur = items[i]
+    let mut j = i - 1
+    while j >= 0 && (items[j].0 > cur.0 || (items[j].0 == cur.0 && items[j].1 < cur.1)) {
+      items[j + 1] = items[j]
+      j = j - 1
+    }
+    items[j + 1] = cur
+    i = i + 1
+  }
+  let sb = StringBuilder()
+  let mut pos = 0
+  for it in items {
+    if it.0 < pos {
+      continue
+    }
+    sb.write_substring(src, pos, it.0)
+    sb.write_string(it.2)
+    pos = it.1
+  }
+  sb.write_substring(src, pos, src.length())
+  sb.to_string()
+}
+
+///|
+fn li_test_apply_code(src : String, code : String, file~ : String = "sample.pion") -> (String, Int) {
+  let diags = li_test_diags(src, file=file)
+  let edits : Array[TextEdit] = []
+  for d in diags {
+    if d.code == code {
+      for e in d.edits {
+        if e.applicability == "machine" {
+          edits.push(e)
+        }
+      }
+    }
+  }
+  if edits.length() == 0 {
+    return (src, 0)
+  }
+  (li_test_apply_edits(src, file, edits), edits.length())
+}
+
+///|
+fn li_test_fix_idempotent(src : String, code : String, expected : String, file~ : String = "sample.pion") -> Unit {
+  let (after1, n1) = li_test_apply_code(src, code, file=file)
+  lt_assert(n1 > 0, code + ": expected machine edits, got 0 in:\n" + src)
+  lt_assert(after1 == expected, code + ": unexpected fixed source:\n--- got ---\n" + after1 + "\n--- want ---\n" + expected)
+  let cr = check_source_files("app", [file], [after1])
+  lt_assert(cr.diagnostics.length() == 0, code + ": fixed source failed check: " + check_result_to_json(cr.diagnostics) + "\n" + after1)
+  let (after2, n2) = li_test_apply_code(after1, code, file=file)
+  lt_assert(n2 == 0 && after2 == after1, code + ": second round not idempotent (n2=" + n2.to_string() + ")\n" + after2)
+  let rem = li_test_codes(li_test_diags(after1, file=file), code)
+  lt_assert(rem.length() == 0, code + ": remaining diagnostics after fix: " + check_result_to_json(rem))
+}
+
+///|
+test "lint_idioms: L_BOOL_COMPARISON" {
+  let src =
+  "pub fn f(a : Bool, b : Bool) -> Bool {\n" +
+  "  (a == true) && (a == false) && (true != b) && (false != b) && ((a && b) == false)\n" +
+  "}\n"
+  let expected =
+  "pub fn f(a : Bool, b : Bool) -> Bool {\n" +
+  "  (a) && (!a) && (!b) && (b) && (!(a && b))\n" +
+  "}\n"
+  li_test_fix_idempotent(src, "L_BOOL_COMPARISON", expected)
+
+  // Both literals belong to L_SELF_COMPARISON, never L_BOOL_COMPARISON.
+  let lits = "pub fn g() -> Bool { true == true || false != false }\n"
+  lt_assert(li_test_codes(li_test_diags(lits), "L_BOOL_COMPARISON").length() == 0, "bool literals must not trigger L_BOOL_COMPARISON")
+
+  // Comment inside span skips machine edit.
+  let cmt = "pub fn h(x : Bool) -> Bool {\n  x // c\n  == true\n}\n"
+  let ds = li_test_codes(li_test_diags(cmt), "L_BOOL_COMPARISON")
+  lt_assert(ds.length() == 1 && ds[0].edits.length() == 0, "comment must suppress L_BOOL_COMPARISON edit")
+
+  // 4-layer nested chain collapses in a single `--fix` pass (via disjoint wrapper edits).
+  let chain = "pub fn ch(a : Bool) -> Bool { (((a == true) == true) == true) == true }\n"
+  let chain_exp = "pub fn ch(a : Bool) -> Bool { a }\n"
+  li_test_fix_idempotent(chain, "L_BOOL_COMPARISON", chain_exp)
+
+  // `!a == false` folds to `a` while reporting the outermost comparison direction.
+  let neg_cmp = "pub fn nc(a : Bool) -> Bool { !a == false }\n"
+  let ds_nc = li_test_codes(li_test_diags(neg_cmp), "L_BOOL_COMPARISON")
+  lt_assert(ds_nc.length() == 1 && ds_nc[0].expected == "negation (`!x`)", "outer direction expected mismatch: " + check_result_to_json(ds_nc))
+  li_test_fix_idempotent(neg_cmp, "L_BOOL_COMPARISON", "pub fn nc(a : Bool) -> Bool { a }\n")
+
+  // Pattern-binding `is` suppresses edit so binding scope cannot leak.
+  let is_bind = "pub fn ib(o : Option[Int], x : Int) -> Int { if (o is Some(x)) == true { x } else { 0 } }\n"
+  let ds_ib = li_test_codes(li_test_diags(is_bind), "L_BOOL_COMPARISON")
+  lt_assert(ds_ib.length() == 1 && ds_ib[0].edits.length() == 0, "pattern binding must suppress L_BOOL_COMPARISON edit")
+}
+
+///|
+test "lint_idioms: L_DOUBLE_NEGATION" {
+  let src = "pub fn f(a : Bool, b : Bool) -> Bool { !!a && !!(a || b) }\n"
+  let expected = "pub fn f(a : Bool, b : Bool) -> Bool { a && (a || b) }\n"
+  li_test_fix_idempotent(src, "L_DOUBLE_NEGATION", expected)
+
+  let cmt = "pub fn g(a : Bool) -> Bool {\n  !\n  // c\n  !a\n}\n"
+  let ds = li_test_codes(li_test_diags(cmt), "L_DOUBLE_NEGATION")
+  lt_assert(ds.length() == 1 && ds[0].edits.length() == 0, "comment must suppress L_DOUBLE_NEGATION edit")
+
+  // Multi-layer `!` collapses in a single `--fix` pass (via disjoint wrapper edits).
+  let multi = "pub fn m(a : Bool) -> Bool { !!!a && !!!!a }\n"
+  let multi_exp = "pub fn m(a : Bool) -> Bool { !a && a }\n"
+  li_test_fix_idempotent(multi, "L_DOUBLE_NEGATION", multi_exp)
+
+  // Mixed bool wrappers collapse in a single `--fix` pass (via disjoint wrapper edits).
+  let mixed = "pub fn mx(a : Bool) -> Bool { !!(!!(a == true) == true) }\n"
+  let mixed_exp = "pub fn mx(a : Bool) -> Bool { a }\n"
+  li_test_fix_idempotent(mixed, "L_DOUBLE_NEGATION", mixed_exp)
+  let mixed_if = "pub fn mi(a : Bool) -> Bool { if !!(a == false) { true } else { false } }\n"
+  let mixed_if_exp = "pub fn mi(a : Bool) -> Bool { !a }\n"
+  li_test_fix_idempotent(mixed_if, "L_REDUNDANT_IF_BOOL", mixed_if_exp)
+
+  // Pattern-binding `is` suppresses edit so binding scope cannot leak.
+  let is_bind = "pub fn ib(o : Option[Int], x : Int) -> Int { if !!(o is Some(x)) { x } else { 0 } }\n"
+  let ds_ib = li_test_codes(li_test_diags(is_bind), "L_DOUBLE_NEGATION")
+  lt_assert(ds_ib.length() == 1 && ds_ib[0].edits.length() == 0, "pattern binding must suppress L_DOUBLE_NEGATION edit")
+}
+
+///|
+test "lint_idioms: L_REDUNDANT_IF_BOOL" {
+  let src =
+  "pub fn f(a : Bool, b : Bool, o : Option[Int]) -> Bool {\n" +
+  "  let x = if a { true } else { false }\n" +
+  "  let y = if a && b { false } else { true }\n" +
+  "  let z = if o is Some(_) { false } else { true }\n" +
+  "  x && y && z\n" +
+  "}\n"
+  let expected =
+  "pub fn f(a : Bool, b : Bool, o : Option[Int]) -> Bool {\n" +
+  "  let x = a\n" +
+  "  let y = !(a && b)\n" +
+  "  let z = !(o is Some(_))\n" +
+  "  x && y && z\n" +
+  "}\n"
+  li_test_fix_idempotent(src, "L_REDUNDANT_IF_BOOL", expected)
+
+  // `else if c { false } else { true }` must wrap `{ !c }` so `else` stays valid.
+  let eif = "pub fn k(a : Bool, b : Bool) -> Int {\n  let r = if a { false } else if b { false } else { true }\n  if r { 1 } else { 0 }\n}\n"
+  let eif_exp = "pub fn k(a : Bool, b : Bool) -> Int {\n  let r = if a { false } else { !b }\n  if r { 1 } else { 0 }\n}\n"
+  li_test_fix_idempotent(eif, "L_REDUNDANT_IF_BOOL", eif_exp)
+
+  // `if let false = ...` must NOT trigger L_REDUNDANT_IF_BOOL.
+  let iflet = "pub fn il(a : Bool, b : Bool) -> Bool {\n  if let false = a && b { true } else { false }\n}\n"
+  lt_assert(li_test_codes(li_test_diags(iflet), "L_REDUNDANT_IF_BOOL").length() == 0, "if let must not trigger L_REDUNDANT_IF_BOOL")
+
+  // Top-level pipe `|>` must be parenthesized when negated.
+  let piped =
+  "fn id(x : Bool) -> Bool { x }\n" +
+  "pub fn p(a : Bool) -> Bool { if a |> id { false } else { true } }\n"
+  let piped_exp =
+  "fn id(x : Bool) -> Bool { x }\n" +
+  "pub fn p(a : Bool) -> Bool { !(a |> id) }\n"
+  li_test_fix_idempotent(piped, "L_REDUNDANT_IF_BOOL", piped_exp)
+
+  // Same bool values belong to L_IDENTICAL_BRANCHES.
+  let same = "pub fn g(a : Bool) -> Bool { if a { true } else { true } }\n"
+  lt_assert(li_test_codes(li_test_diags(same), "L_REDUNDANT_IF_BOOL").length() == 0, "same bool branches must not trigger L_REDUNDANT_IF_BOOL")
+  lt_assert(li_test_codes(li_test_diags(same), "L_IDENTICAL_BRANCHES").length() == 1, "same bool branches must trigger L_IDENTICAL_BRANCHES")
+
+  // `keep` branch parenthesizes lower-precedence binary exprs (`g && (a || b)`).
+  let prec = "pub fn pr(g : Bool, a : Bool, b : Bool) -> Bool { g && if a || b { true } else { false } }\n"
+  li_test_fix_idempotent(prec, "L_REDUNDANT_IF_BOOL", "pub fn pr(g : Bool, a : Bool, b : Bool) -> Bool { g && (a || b) }\n")
+
+  // `if !a { true } else { false }` keeps `!a` and reports original-condition fixit;
+  // `if !a { false } else { true }` converges to `a`.
+  let neg_if_t = "pub fn nt(a : Bool) -> Bool { if !a { true } else { false } }\n"
+  let ds_nt = li_test_codes(li_test_diags(neg_if_t), "L_REDUNDANT_IF_BOOL")
+  lt_assert(ds_nt.length() == 1 && ds_nt[0].expected == "condition directly", "if !a { true } else { false } expected must name condition directly: " + check_result_to_json(ds_nt))
+  li_test_fix_idempotent(neg_if_t, "L_REDUNDANT_IF_BOOL", "pub fn nt(a : Bool) -> Bool { !a }\n")
+  let neg_if_f = "pub fn nf(a : Bool) -> Bool { if !a { false } else { true } }\n"
+  li_test_fix_idempotent(neg_if_f, "L_REDUNDANT_IF_BOOL", "pub fn nf(a : Bool) -> Bool { a }\n")
+
+  // Postfix base wraps `!` in `(...)` without double-wrapping already-parenthesized expressions.
+  let pf_hdr = "trait Force { fn force(self : Self, b : Bool) -> Bool }\nimpl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n"
+  li_test_fix_idempotent(
+    pf_hdr + "pub fn p1(a : Bool) -> Bool { if !a { true } else { false }.force(true) }\n",
+    "L_REDUNDANT_IF_BOOL",
+    pf_hdr + "pub fn p1(a : Bool) -> Bool { (!a).force(true) }\n",
+  )
+  li_test_fix_idempotent(
+    pf_hdr + "pub fn p2(a : Bool) -> Bool { if a { false } else { true }.force(true) }\n",
+    "L_REDUNDANT_IF_BOOL",
+    pf_hdr + "pub fn p2(a : Bool) -> Bool { (!a).force(true) }\n",
+  )
+  li_test_fix_idempotent(
+    pf_hdr + "pub fn p3(a : Bool) -> Bool { (if a { false } else { true }).force(true) }\n",
+    "L_REDUNDANT_IF_BOOL",
+    pf_hdr + "pub fn p3(a : Bool) -> Bool { (!a).force(true) }\n",
+  )
+
+  // Pattern-binding `is` suppresses edit so binding scope cannot leak.
+  let is_bind = "pub fn ib(o : Option[Int], x : Int) -> Int { if (if o is Some(x) { true } else { false }) { x } else { 0 } }\n"
+  let ds_ib = li_test_codes(li_test_diags(is_bind), "L_REDUNDANT_IF_BOOL")
+  lt_assert(ds_ib.length() == 1 && ds_ib[0].edits.length() == 0, "pattern binding must suppress L_REDUNDANT_IF_BOOL edit")
+}
+
+///|
+test "lint_idioms: L_EMPTY_ELSE" {
+  let src = "pub fn f(c : Bool) -> Unit {\n  if c {\n    let _ = 1\n  } else {}\n}\n"
+  let expected = "pub fn f(c : Bool) -> Unit {\n  if c {\n    let _ = 1\n  }\n}\n"
+  li_test_fix_idempotent(src, "L_EMPTY_ELSE", expected)
+
+  // Both empty belongs to L_IDENTICAL_BRANCHES, not L_EMPTY_ELSE.
+  let both = "pub fn g(c : Bool) -> Unit { if c {} else {} }\n"
+  lt_assert(li_test_codes(li_test_diags(both), "L_EMPTY_ELSE").length() == 0, "both empty must not trigger L_EMPTY_ELSE")
+  lt_assert(li_test_codes(li_test_diags(both), "L_IDENTICAL_BRANCHES").length() == 1, "both empty must trigger L_IDENTICAL_BRANCHES")
+}
+
+///|
+test "lint_idioms: L_IDENTICAL_BRANCHES" {
+  let src =
+  "pub fn f(a : Bool, b : Bool, x : Int) -> Int {\n" +
+  "  let p = if a { x + 1 } else { x + 1 }\n" +
+  "  let q = if a { 1 } else if b { 2 } else if a { 3 } else { 4 }\n" +
+  "  p + q\n" +
+  "}\n"
+  let ds = li_test_codes(li_test_diags(src), "L_IDENTICAL_BRANCHES")
+  lt_assert(ds.length() == 2 && ds[0].edits.length() == 0 && ds[1].edits.length() == 0, check_result_to_json(ds))
+
+  // Impure repeated condition must not fire.
+  let impure =
+  "fn flip() -> Bool { true }\n" +
+  "pub fn g() -> Int { if flip() { 1 } else if flip() { 2 } else { 3 } }\n"
+  lt_assert(li_test_codes(li_test_diags(impure), "L_IDENTICAL_BRANCHES").length() == 0, "impure cond must not trigger")
+
+  // `EIs` binding shadows outer ident; impure middle `else if` resets chain.
+  let shadow = "pub fn s(o : Option[Int], x : Int) -> Int {\n  if o is Some(x) { x } else { x }\n}\n"
+  lt_assert(li_test_codes(li_test_diags(shadow), "L_IDENTICAL_BRANCHES").length() == 0, "EIs binding shadow must not trigger")
+  let mid_impure =
+  "struct S { mut v : Int }\n" +
+  "fn bump(s : S) -> Bool { s.v = s.v + 1; false }\n" +
+  "pub fn m(s : S) -> Int { if s.v == 0 { 1 } else if bump(s) { 2 } else if s.v == 0 { 3 } else { 4 } }\n"
+  lt_assert(li_test_codes(li_test_diags(mid_impure), "L_IDENTICAL_BRANCHES").length() == 0, "impure middle else-if must reset chain")
+
+  // `#thread_local` const, cross-pkg `#thread_local`, and custom `Eq` are not treated as pure conditions.
+  let tl_cond =
+  "#thread_local\nlet INIT : Bool = false\n" +
+  "struct H { flag : Bool }\n" +
+  "pub fn tc(h : H) -> Int { if INIT { 1 } else if h.flag { 2 } else if INIT { 3 } else { 4 } }\n"
+  lt_assert(li_test_codes(li_test_diags(tl_cond), "L_IDENTICAL_BRANCHES").length() == 0, "#thread_local condition must not trigger L_IDENTICAL_BRANCHES")
+  let custom_eq =
+  "struct K { v : Int }\n" +
+  "impl Eq for K { fn equal(self : K, other : K) -> Bool { self.v == other.v } }\n" +
+  "pub fn ce(k : K) -> Int { if k == k { 1 } else if false { 2 } else if k == k { 3 } else { 4 } }\n"
+  lt_assert(li_test_codes(li_test_diags(custom_eq), "L_IDENTICAL_BRANCHES").length() == 0, "custom Eq condition must not trigger L_IDENTICAL_BRANCHES")
+  lt_assert(li_test_codes(li_test_diags(custom_eq), "L_SELF_COMPARISON").length() == 0, "custom Eq must not trigger L_SELF_COMPARISON")
+
+  let dep_src = "#thread_local\npub let INIT : Bool = false\n#thread_local\npub let SRC : Array[Int] = [1]\n"
+  let dep_cr = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  lt_assert(dep_cr.diagnostics.length() == 0, "dep check failed: " + check_result_to_json(dep_cr.diagnostics))
+  let xp_src =
+  "import \"dep\"\n" +
+  "struct Box { dst : Array[Int] }\n" +
+  "pub fn xp(b : Box) -> Int {\n" +
+  "  for x in dep::SRC { b.dst.push(x) }\n" +
+  "  if dep::INIT { 1 } else if false { 2 } else if dep::INIT { 3 } else { 4 }\n" +
+  "}\n"
+  let xp_ds = lint_source_files_with_imports("app", ["app.pion"], [xp_src], [ImportedPkg::{ name: "dep", tc: dep_cr.tc }], true)
+  lt_assert(li_test_codes(xp_ds, "L_IDENTICAL_BRANCHES").length() == 0, "cross-pkg #thread_local EPath must not trigger L_IDENTICAL_BRANCHES")
+  let xp_pl = li_test_codes(xp_ds, "L_PUSH_LOOP_EXTEND")
+  lt_assert(xp_pl.length() == 1 && xp_pl[0].edits.length() == 0, "cross-pkg #thread_local src with field dst must be diag-only: " + check_result_to_json(xp_pl))
+}
+
+///|
+test "lint_idioms: L_SELF_COMPARISON and exemptions" {
+  let src =
+  "pub fn f(x : Int, x8 : Int8, y : Double, z : Float, b : Bool) -> Bool {\n" +
+  "  let _ = x == x\n" +
+  "  let _ = x != x\n" +
+  "  let _ = x < x\n" +
+  "  let _ = x8 == x8\n" +
+  "  let _ = b && b\n" +
+  "  let _ = b || b\n" +
+  "  let _ = y != y\n" +
+  "  let _ = y == y\n" +
+  "  let _ = z != z\n" +
+  "  true\n" +
+  "}\n"
+  let ds = li_test_codes(li_test_diags(src), "L_SELF_COMPARISON")
+  lt_assert(ds.length() == 6 && ds[0].edits.length() == 0, check_result_to_json(ds))
+
+  // Test file exempts eq/ord, keeps && and ||.
+  let tsrc =
+  "pub fn check(x : Int, b : Bool) -> Bool {\n" +
+  "  let _ = x == x\n" +
+  "  let _ = x <= x\n" +
+  "  b && b\n" +
+  "}\n"
+  let tds = li_test_codes(li_test_diags(tsrc, file="eq_test.pion"), "L_SELF_COMPARISON")
+  lt_assert(tds.length() == 1, "test file must exempt eq/ord only: " + check_result_to_json(tds))
+
+  // DTest block exempts eq/ord, keeps ||.
+  let dtest = "test \"eq\" {\n  let x = 1\n  let _ = x == x\n  let _ = (x > 0) || (x > 0)\n}\n"
+  let dds = li_test_codes(li_test_diags(dtest), "L_SELF_COMPARISON")
+  lt_assert(dds.length() == 1, "DTest must exempt eq/ord only: " + check_result_to_json(dds))
+}
+
+///|
+test "lint_idioms: L_MATCH_IS_PREDICATE" {
+  let src =
+  "pub fn f(o : Option[Int], r : Result[Int, String]) -> Bool {\n" +
+  "  let a = match o { Some(_) => true, None => false }\n" +
+  "  let b = match o { None => true, Some(_) => false }\n" +
+  "  let c = match r { Ok(_) => true, _ => false }\n" +
+  "  let d = match r { Err(_) => true, Ok(_) => false }\n" +
+  "  a && b && c && d\n" +
+  "}\n"
+  let expected =
+  "pub fn f(o : Option[Int], r : Result[Int, String]) -> Bool {\n" +
+  "  let a = o.is_some()\n" +
+  "  let b = o.is_none()\n" +
+  "  let c = r.is_ok()\n" +
+  "  let d = r.is_err()\n" +
+  "  a && b && c && d\n" +
+  "}\n"
+  li_test_fix_idempotent(src, "L_MATCH_IS_PREDICATE", expected)
+
+  // User enum must NOT trigger.
+  let uenum =
+  "enum MyOpt { Some(Int), None }\n" +
+  "pub fn g(m : MyOpt) -> Bool { match m { Some(_) => true, None => false } }\n"
+  lt_assert(li_test_codes(li_test_diags(uenum), "L_MATCH_IS_PREDICATE").length() == 0, "user enum must not trigger L_MATCH_IS_PREDICATE")
+
+  // Wildcard in first arm must NOT trigger; piped scrutinee gets parens.
+  let wild_first = "pub fn w(o : Option[Int]) -> Bool { match o { _ => false, Some(_) => true } }\n"
+  lt_assert(li_test_codes(li_test_diags(wild_first), "L_MATCH_IS_PREDICATE").length() == 0, "wildcard in first arm must not trigger L_MATCH_IS_PREDICATE")
+  let piped_m =
+  "fn id(o : Option[Int]) -> Option[Int] { o }\n" +
+  "pub fn pm(o : Option[Int]) -> Bool { match o |> id { Some(_) => true, None => false } }\n"
+  let piped_m_exp =
+  "fn id(o : Option[Int]) -> Option[Int] { o }\n" +
+  "pub fn pm(o : Option[Int]) -> Bool { (o |> id).is_some() }\n"
+  li_test_fix_idempotent(piped_m, "L_MATCH_IS_PREDICATE", piped_m_exp)
+}
+
+///|
+test "lint_idioms: L_MANUAL_TRY" {
+  let src =
+  "pub fn f(r : Result[Int, String]) -> Result[Int, String] {\n" +
+  "  let x = match r {\n    Ok(v) => v\n    Err(e) => return Err(e)\n  }\n" +
+  "  Ok(x + 1)\n" +
+  "}\n" +
+  "pub fn g(o : Option[Int]) -> Option[Int] {\n" +
+  "  let x = match o {\n    None => return None\n    Some(v) => v\n  }\n" +
+  "  Some(x + 1)\n" +
+  "}\n"
+  let expected =
+  "pub fn f(r : Result[Int, String]) -> Result[Int, String] {\n" +
+  "  let x = r?\n" +
+  "  Ok(x + 1)\n" +
+  "}\n" +
+  "pub fn g(o : Option[Int]) -> Option[Int] {\n" +
+  "  let x = o?\n" +
+  "  Some(x + 1)\n" +
+  "}\n"
+  li_test_fix_idempotent(src, "L_MANUAL_TRY", expected)
+
+  // Mismatched error type must NOT trigger; piped scrutinee gets parens.
+  let mis =
+  "pub fn h(r : Result[Int, Int]) -> Result[Int, String] {\n" +
+  "  let _ = match r { Ok(v) => v, Err(_) => return Err(\"bad\") }\n" +
+  "  Ok(0)\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(mis), "L_MANUAL_TRY").length() == 0, "converted err must not trigger L_MANUAL_TRY")
+
+  let piped_t =
+  "fn id(r : Result[Int, String]) -> Result[Int, String] { r }\n" +
+  "pub fn pt(r : Result[Int, String]) -> Result[Int, String] {\n  let x = match r |> id { Ok(v) => v, Err(e) => return Err(e) }\n  Ok(x)\n}\n"
+  let piped_t_exp =
+  "fn id(r : Result[Int, String]) -> Result[Int, String] { r }\n" +
+  "pub fn pt(r : Result[Int, String]) -> Result[Int, String] {\n  let x = (r |> id)?\n  Ok(x)\n}\n"
+  li_test_fix_idempotent(piped_t, "L_MANUAL_TRY", piped_t_exp)
+}
+
+///|
+test "lint_idioms: L_MANUAL_UNWRAP_OR" {
+  let src =
+  "pub fn f(o : Option[Int], r : Result[String, Int], d : String) -> (Int, String) {\n" +
+  "  let a = match o { Some(v) => v, None => 42 }\n" +
+  "  let b = match r { Ok(s) => s, Err(_) => d }\n" +
+  "  (a, b)\n" +
+  "}\n"
+  let expected =
+  "pub fn f(o : Option[Int], r : Result[String, Int], d : String) -> (Int, String) {\n" +
+  "  let a = o.unwrap_or(42)\n" +
+  "  let b = r.unwrap_or(d)\n" +
+  "  (a, b)\n" +
+  "}\n"
+  li_test_fix_idempotent(src, "L_MANUAL_UNWRAP_OR", expected)
+
+  // Non-trivial default, wildcard first arm, and `#thread_local` const must NOT trigger.
+  let calls =
+  "fn mk() -> Int { 7 }\n" +
+  "pub fn g(o : Option[Int]) -> Int { match o { Some(v) => v, None => mk() } }\n"
+  lt_assert(li_test_codes(li_test_diags(calls), "L_MANUAL_UNWRAP_OR").length() == 0, "call default must not trigger L_MANUAL_UNWRAP_OR")
+  let wild_first = "pub fn wf(o : Option[Int]) -> Int { match o { _ => 0, Some(v) => v } }\n"
+  lt_assert(li_test_codes(li_test_diags(wild_first), "L_MANUAL_UNWRAP_OR").length() == 0, "wildcard first arm must not trigger L_MANUAL_UNWRAP_OR")
+  let tl_const =
+  "#thread_local\nlet DEF : Int = 9\n" +
+  "pub fn tl(o : Option[Int]) -> Int { match o { Some(v) => v, None => DEF } }\n"
+  lt_assert(li_test_codes(li_test_diags(tl_const), "L_MANUAL_UNWRAP_OR").length() == 0, "#thread_local const must not trigger L_MANUAL_UNWRAP_OR")
+}
+
+///|
+test "lint_idioms: L_REDUNDANT_TO_STRING" {
+  let src = "pub fn f(s : String) -> String { s.to_string() }\n"
+  let expected = "pub fn f(s : String) -> String { s }\n"
+  li_test_fix_idempotent(src, "L_REDUNDANT_TO_STRING", expected)
+
+  let ok = "pub fn g(n : Int) -> String { n.to_string() }\n"
+  lt_assert(li_test_codes(li_test_diags(ok), "L_REDUNDANT_TO_STRING").length() == 0, "Int.to_string must not trigger")
+}
+
+///|
+test "lint_idioms: L_SB_TO_STRING_LENGTH" {
+  let src = "pub fn f(sb : StringBuilder) -> Bool { sb.to_string().length() > 0 && sb.to_string().is_empty() }\n"
+  let expected = "pub fn f(sb : StringBuilder) -> Bool { sb.length() > 0 && sb.is_empty() }\n"
+  li_test_fix_idempotent(src, "L_SB_TO_STRING_LENGTH", expected)
+}
+
+///|
+test "lint_idioms: L_SB_WRITE_ALLOC" {
+  // (a) slice: diagnostic only (no machine edit because slice panics OOB while write_substring clamps).
+  let s_src = "pub fn fa(sb : StringBuilder, s : String) -> Unit { sb.write_string(s.slice(1, 3)) }\n"
+  let ds_a = li_test_codes(li_test_diags(s_src), "L_SB_WRITE_ALLOC")
+  lt_assert(ds_a.length() == 1 && ds_a[0].edits.length() == 0, "slice sub-pattern must be diag-only: " + check_result_to_json(ds_a))
+
+  // (b) other.to_string() -> write_builder(other) (including self-alias which runtime handles via memmove).
+  let b_src = "pub fn fb(sb : StringBuilder, other : StringBuilder) -> Unit {\n  sb.write_string(other.to_string())\n  sb.write_string(sb.to_string())\n}\n"
+  let b_exp = "pub fn fb(sb : StringBuilder, other : StringBuilder) -> Unit {\n  sb.write_builder(other)\n  sb.write_builder(sb)\n}\n"
+  li_test_fix_idempotent(b_src, "L_SB_WRITE_ALLOC", b_exp)
+
+  // (c) concat chain split with preserved indentation.
+  let c_src = "pub fn fc(sb : StringBuilder, a : String, b : String, c : String) -> Unit {\n  sb.write_string(a + b + c)\n}\n"
+  let c_exp = "pub fn fc(sb : StringBuilder, a : String, b : String, c : String) -> Unit {\n  sb.write_string(a)\n  sb.write_string(b)\n  sb.write_string(c)\n}\n"
+  li_test_fix_idempotent(c_src, "L_SB_WRITE_ALLOC", c_exp)
+
+  // Referencing sb root inside concat chain is exempt; aliased/effectful tail is diag-only.
+  let self_ref = "pub fn fd(sb : StringBuilder, a : String) -> Unit {\n  sb.write_string(a + sb.to_string())\n}\n"
+  lt_assert(li_test_codes(li_test_diags(self_ref), "L_SB_WRITE_ALLOC").length() == 0, "self-ref concat must be exempt")
+  let alias_tail = "pub fn fe(sb : StringBuilder) -> Unit {\n  let t = sb\n  sb.write_string(\"x\" + t.to_string())\n}\n"
+  let ds_fe = li_test_codes(li_test_diags(alias_tail), "L_SB_WRITE_ALLOC")
+  lt_assert(ds_fe.length() == 1 && ds_fe[0].edits.length() == 0, "aliased builder tail must be diag-only: " + check_result_to_json(ds_fe))
+  let try_tail = "pub fn ff(sb : StringBuilder, r : Result[String, String]) -> Result[Unit, String] {\n  sb.write_string(\"x\" + r?)\n  Ok(())\n}\n"
+  let ds_ff = li_test_codes(li_test_diags(try_tail), "L_SB_WRITE_ALLOC")
+  lt_assert(ds_ff.length() == 1 && ds_ff[0].edits.length() == 0, "try tail must be diag-only: " + check_result_to_json(ds_ff))
+  let safe_prim = "pub fn fg(sb : StringBuilder, n : Int) -> Unit {\n  sb.write_string(\"n=\" + n.to_string())\n}\n"
+  let safe_prim_exp = "pub fn fg(sb : StringBuilder, n : Int) -> Unit {\n  sb.write_string(\"n=\")\n  sb.write_string(n.to_string())\n}\n"
+  li_test_fix_idempotent(safe_prim, "L_SB_WRITE_ALLOC", safe_prim_exp)
+  let field_head = "struct W { sb : StringBuilder }\nfn mk() -> String { \"a\" }\npub fn fh(w : W) -> Unit {\n  w.sb.write_string(mk() + \"b\")\n}\n"
+  let ds_fh = li_test_codes(li_test_diags(field_head), "L_SB_WRITE_ALLOC")
+  lt_assert(ds_fh.length() == 1 && ds_fh[0].edits.length() == 0, "field sb + effectful head must be diag-only: " + check_result_to_json(ds_fh))
+  let mut_sb =
+  "pub fn fm() -> Unit {\n" +
+  "  let mut sb = StringBuilder()\n" +
+  "  let swap = fn() -> String { sb = StringBuilder(); \"a\" }\n" +
+  "  sb.write_string(swap() + \"b\")\n" +
+  "}\n"
+  let ds_fm = li_test_codes(li_test_diags(mut_sb), "L_SB_WRITE_ALLOC")
+  lt_assert(ds_fm.length() == 1 && ds_fm[0].edits.length() == 0, "let mut sb + closure swap must be diag-only: " + check_result_to_json(ds_fm))
+}
+
+///|
+test "lint_idioms: L_SLICE_EQ_ALLOC" {
+  let src =
+  "pub fn f(s : String, t : String) -> Bool {\n" +
+  "  (s.slice(1, 4) == t) && (s.slice(0, 2) != \"hi\") && (t == s.slice(0, 1))\n" +
+  "}\n"
+  let expected =
+  "pub fn f(s : String, t : String) -> Bool {\n" +
+  "  (s.view(1, 4).eq_str(t)) && (!s.view(0, 2).eq_str(\"hi\")) && (s.view(0, 1).eq_str(t))\n" +
+  "}\n"
+  li_test_fix_idempotent(src, "L_SLICE_EQ_ALLOC", expected)
+
+  // Effectful left operand, or identifier left with effectful slice, is diag-only.
+  let eff =
+  "fn mk() -> String { \"a\" }\n" +
+  "pub fn g(s : String) -> Bool { mk() == s.slice(0, 1) }\n"
+  let ds = li_test_codes(li_test_diags(eff), "L_SLICE_EQ_ALLOC")
+  lt_assert(ds.length() == 1 && ds[0].edits.length() == 0, "effectful left side must be diag-only: " + check_result_to_json(ds))
+  let eff_slice =
+  "fn mk() -> String { \"ab\" }\n" +
+  "pub fn g2(t : String) -> Bool { t == mk().slice(0, 1) }\n"
+  let ds2 = li_test_codes(li_test_diags(eff_slice), "L_SLICE_EQ_ALLOC")
+  lt_assert(ds2.length() == 1 && ds2[0].edits.length() == 0, "ident == eff.slice must be diag-only: " + check_result_to_json(ds2))
+  let tl_slice = "#thread_local\nlet TAG : String = \"a\"\npub fn g3(s : String) -> Bool { TAG == s.slice(0, 1) }\n"
+  let ds3 = li_test_codes(li_test_diags(tl_slice), "L_SLICE_EQ_ALLOC")
+  lt_assert(ds3.length() == 1 && ds3[0].edits.length() == 0, "#thread_local == s.slice must be diag-only: " + check_result_to_json(ds3))
+}
+
+///|
+test "lint_idioms: L_PUSH_LOOP_EXTEND" {
+  let src = "pub fn f(dst : Array[Int], src : Array[Int]) -> Unit {\n  for x in src {\n    dst.push(x)\n  }\n}\n"
+  let expected = "pub fn f(dst : Array[Int], src : Array[Int]) -> Unit {\n  dst.extend(src)\n}\n"
+  li_test_fix_idempotent(src, "L_PUSH_LOOP_EXTEND", expected)
+
+  // FixedArray, ImmArray, indexed, and self must NOT trigger.
+  let neg =
+  "pub fn g(dst : Array[Int], fa : FixedArray[Int], ia : ImmArray[Int]) -> Unit {\n" +
+  "  for x in fa { dst.push(x) }\n" +
+  "  for x in ia { dst.push(x) }\n" +
+  "  for i, x in dst { let _ = i; dst.push(x) }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(neg), "L_PUSH_LOOP_EXTEND").length() == 0, "FixedArray/ImmArray/indexed/self must not trigger")
+
+  // Field dst with effectful src must be diag-only (no machine edit).
+  let field_eff =
+  "struct H { dst : Array[Int] }\n" +
+  "fn reset(h : H) -> Array[Int] { h.dst.clear(); [1, 2] }\n" +
+  "pub fn k(h : H) -> Unit {\n  for x in reset(h) { h.dst.push(x) }\n}\n"
+  let dsf = li_test_codes(li_test_diags(field_eff), "L_PUSH_LOOP_EXTEND")
+  lt_assert(dsf.length() == 1 && dsf[0].edits.length() == 0, "field dst + effectful src must be diag-only: " + check_result_to_json(dsf))
+
+  // `let mut dst` with effectful `src` is diag-only; `#thread_local` dst is exempt.
+  let mut_dst =
+  "pub fn km() -> Unit {\n" +
+  "  let mut dst : Array[Int] = [9]\n" +
+  "  let reset = fn() -> Array[Int] { dst = []; [1] }\n" +
+  "  for x in reset() { dst.push(x) }\n" +
+  "}\n"
+  let dsm = li_test_codes(li_test_diags(mut_dst), "L_PUSH_LOOP_EXTEND")
+  lt_assert(dsm.length() == 1 && dsm[0].edits.length() == 0, "let mut dst + closure reset must be diag-only: " + check_result_to_json(dsm))
+  let tl_dst =
+  "#thread_local\nlet DST : Array[Int] = []\n" +
+  "pub fn kt(src : Array[Int]) -> Unit { for x in src { DST.push(x) } }\n"
+  lt_assert(li_test_codes(li_test_diags(tl_dst), "L_PUSH_LOOP_EXTEND").length() == 0, "#thread_local dst must not trigger L_PUSH_LOOP_EXTEND")
+}
+
+///|
+test "lint_idioms: L_INDEX_OF_CONTAINS" {
+  let src =
+  "pub fn f(s : String, sub : String, arr : Array[Int], x : Int) -> Bool {\n" +
+  "  (s.index_of(sub) >= 0) && (s.index_of(sub) != -1) && (0 <= s.index_of(sub)) && (-1 != s.index_of(sub)) &&\n" +
+  "  (s.index_of(sub) < 0) && (s.index_of(sub) == -1) && (0 > s.index_of(sub)) && (-1 == s.index_of(sub)) &&\n" +
+  "  arr.index_of(x).is_some() && arr.index_of(x).is_none()\n" +
+  "}\n"
+  let expected =
+  "pub fn f(s : String, sub : String, arr : Array[Int], x : Int) -> Bool {\n" +
+  "  (s.contains(sub)) && (s.contains(sub)) && (s.contains(sub)) && (s.contains(sub)) &&\n" +
+  "  (!s.contains(sub)) && (!s.contains(sub)) && (!s.contains(sub)) && (!s.contains(sub)) &&\n" +
+  "  arr.contains(x) && !arr.contains(x)\n" +
+  "}\n"
+  li_test_fix_idempotent(src, "L_INDEX_OF_CONTAINS", expected)
+
+  let neg = "pub fn g(s : String) -> Bool { s.index_of(\"a\") > 0 || s.index_of(\"a\") == 0 }\n"
+  lt_assert(li_test_codes(li_test_diags(neg), "L_INDEX_OF_CONTAINS").length() == 0, "> 0 and == 0 must not trigger")
+
+  let pf_opt =
+  "trait Force { fn force(self : Self, b : Bool) -> Bool }\n" +
+  "impl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n" +
+  "pub fn pf(arr : Array[Int], x : Int) -> Bool { arr.index_of(x).is_none().force(true) }\n"
+  let pf_opt_exp =
+  "trait Force { fn force(self : Self, b : Bool) -> Bool }\n" +
+  "impl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n" +
+  "pub fn pf(arr : Array[Int], x : Int) -> Bool { (!arr.contains(x)).force(true) }\n"
+  li_test_fix_idempotent(pf_opt, "L_INDEX_OF_CONTAINS", pf_opt_exp)
+
+  // Multi-rule simultaneous edit composition (mirrors tools_cmd.pion desc non-overlapping apply).
+  let hdr = "trait Force { fn force(self : Self, b : Bool) -> Bool }\nimpl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n"
+  let apply_all = fn(src0 : String) -> (String, Int) {
+    let diags = li_test_diags(src0)
+    let edits : Array[TextEdit] = []
+    for d in diags {
+      for ed in d.edits {
+        if ed.applicability == "machine" { edits.push(ed) }
+      }
+    }
+    if edits.length() == 0 { return (src0, 0) }
+    (li_test_apply_edits(src0, "sample.pion", edits), edits.length())
+  }
+  let (c1a, c1n) = apply_all(hdr + "pub fn c1(arr : Array[Int], x : Int) -> Bool { if arr.index_of(x).is_none() { true } else { false }.force(true) }\n")
+  lt_assert(c1n > 0 && c1a == hdr + "pub fn c1(arr : Array[Int], x : Int) -> Bool { (!arr.contains(x)).force(true) }\n", "c1 r1: " + c1a)
+  let (c1b, c1n2) = apply_all(c1a)
+  lt_assert(c1n2 == 0 && c1b == c1a, "c1 r2 not idempotent: " + c1b)
+  let (c2a, c2n) = apply_all(hdr + "pub fn c2(arr : Array[Int], x : Int) -> Bool { (if arr.index_of(x).is_none() { true } else { false }).force(true) }\n")
+  lt_assert(c2n > 0 && c2a == hdr + "pub fn c2(arr : Array[Int], x : Int) -> Bool { (!arr.contains(x)).force(true) }\n", "c2 r1: " + c2a)
+  let (c2b, c2n2) = apply_all(c2a)
+  lt_assert(c2n2 == 0 && c2b == c2a, "c2 r2 not idempotent: " + c2b)
+  let (c3a, c3n1) = apply_all(hdr + "pub fn c3(arr : Array[Int], x : Int) -> Bool { if arr.index_of(x).is_none() { false } else { true }.force(true) }\n")
+  let (c3b, c3n2) = apply_all(c3a)
+  let (c3c, c3n3) = apply_all(c3b)
+  lt_assert(c3n1 > 0 && c3n2 > 0 && c3n3 == 0 && c3b == hdr + "pub fn c3(arr : Array[Int], x : Int) -> Bool { (arr.contains(x)).force(true) }\n" && c3c == c3b, "c3 r2: " + c3b)
+}
+
+///|
+test "lint_idioms: L_MAP_CONTAINS_THEN_GET" {
+  let src =
+  "pub fn f(m : Map[String, Int], k : String) -> Int {\n" +
+  "  let a = if m.contains(k) { m.get(k).unwrap_or(0) } else { 0 }\n" +
+  "  let b = if !m.contains(k) { 0 } else { m.get(k).unwrap_or(0) }\n" +
+  "  a + b\n" +
+  "}\n"
+  let ds = li_test_codes(li_test_diags(src), "L_MAP_CONTAINS_THEN_GET")
+  lt_assert(ds.length() == 2 && ds[0].edits.length() == 0 && ds[1].edits.length() == 0, check_result_to_json(ds))
+
+  // Mutation before get must NOT trigger.
+  let mutated =
+  "pub fn g(m : Map[String, Int], k : String) -> Int {\n" +
+  "  if m.contains(k) {\n    m.set(k, 9)\n    m.get(k).unwrap_or(0)\n  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(mutated), "L_MAP_CONTAINS_THEN_GET").length() == 0, "mutated map before get must not trigger")
+
+  // Receiver method on same root (`self.rehash()`) or passing `m` to a method must NOT trigger.
+  let rehash =
+  "struct Cache { cache : Map[String, Int] }\n" +
+  "fn Cache::rehash(self : Cache) -> Unit { self.cache.clear() }\n" +
+  "pub fn h(self : Cache, k : String) -> Int {\n" +
+  "  if self.cache.contains(k) {\n    self.rehash()\n    self.cache.get(k).unwrap_or(0)\n  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(rehash), "L_MAP_CONTAINS_THEN_GET").length() == 0, "self.rehash() before self.cache.get(k) must not trigger")
+
+  let arg_mut =
+  "struct Helper { n : Int }\n" +
+  "fn Helper::touch(self : Helper, m : Map[String, Int]) -> Unit { m.clear() }\n" +
+  "pub fn h2(h : Helper, m : Map[String, Int], k : String) -> Int {\n" +
+  "  if m.contains(k) {\n    h.touch(m)\n    m.get(k).unwrap_or(0)\n  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(arg_mut), "L_MAP_CONTAINS_THEN_GET").length() == 0, "h.touch(m) before m.get(k) must not trigger")
+
+  // `m.get(k)` inside a loop condition/body with mutation or alias `let t = m` must NOT trigger.
+  let in_loop =
+  "pub fn lp(m : Map[String, Int], k : String, n : Int) -> Int {\n" +
+  "  let mut s = 0\n" +
+  "  if m.contains(k) {\n" +
+  "    let mut i = 0\n" +
+  "    while i < n {\n" +
+  "      s += m.get(k).unwrap_or(0)\n" +
+  "      let _ = m.remove(k)\n" +
+  "      i += 1\n" +
+  "    }\n" +
+  "  }\n" +
+  "  s\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(in_loop), "L_MAP_CONTAINS_THEN_GET").length() == 0, "m.get(k) inside while loop must not trigger")
+
+  let cond_mut =
+  "pub fn cm(m : Map[String, Int], k : String) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    while m.get(k).is_some() {\n" +
+  "      let _ = m.remove(k)\n" +
+  "    }\n" +
+  "  }\n" +
+  "  0\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(cond_mut), "L_MAP_CONTAINS_THEN_GET").length() == 0, "while m.get(k) with remove must not trigger")
+
+  let aliased =
+  "pub fn al(m : Map[String, Int], k : String) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    let t = m\n" +
+  "    t.clear()\n" +
+  "    m.get(k).unwrap_or(0)\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(aliased), "L_MAP_CONTAINS_THEN_GET").length() == 0, "aliased map cleared before get must not trigger")
+
+  // Loop variable shadowing only `k`, compound tuple alias, and `if other is Some(k)` rebinding `k`.
+  let k_shadow =
+  "pub fn ks(m : Map[String, Int], k : String, keys : Array[String]) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    for k in keys { let _ = m.remove(k) }\n" +
+  "    m.get(k).unwrap_or(0)\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(k_shadow), "L_MAP_CONTAINS_THEN_GET").length() == 0, "loop shadowing k while mutating m must not trigger")
+  let tup_alias =
+  "pub fn ta(m : Map[String, Int], k : String) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    let (t, _) = (m, 1)\n" +
+  "    t.clear()\n" +
+  "    m.get(k).unwrap_or(0)\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(tup_alias), "L_MAP_CONTAINS_THEN_GET").length() == 0, "tuple alias cleared before get must not trigger")
+  let if_rebind_k =
+  "pub fn rk(m : Map[String, Int], k : String, other : Option[String]) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    if other is Some(k) { let _ = m.get(k) }\n" +
+  "    0\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(if_rebind_k), "L_MAP_CONTAINS_THEN_GET").length() == 0, "if is Some(k) rebinding k must not trigger")
+  let if_rebind_mut =
+  "pub fn rkm(m : Map[String, Int], k : String, other : Option[String]) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    if other is Some(k) { let _ = m.remove(k) }\n" +
+  "    m.get(k).unwrap_or(0)\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(if_rebind_mut), "L_MAP_CONTAINS_THEN_GET").length() == 0, "if is Some(k) mutating m must not trigger")
+
+  let and_rebind_k =
+  "pub fn ak(m : Map[String, Int], k : String, other : Option[String]) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    let _ = other is Some(k) && m.get(k).is_some()\n" +
+  "    0\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(and_rebind_k), "L_MAP_CONTAINS_THEN_GET").length() == 0, "&& is Some(k) rebinding k must not trigger")
+  let guard_rebind_k =
+  "pub fn gk(m : Map[String, Int], k : String, other : Option[String]) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    guard other is Some(k) else { return 0 }\n" +
+  "    m.get(k).unwrap_or(0)\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(guard_rebind_k), "L_MAP_CONTAINS_THEN_GET").length() == 0, "guard is Some(k) rebinding k must not trigger")
+  let assign_alias =
+  "pub fn aa(m : Map[String, Int], k : String) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    let mut t : Map[String, Int] = Map([])\n" +
+  "    t = m\n" +
+  "    t.clear()\n" +
+  "    m.get(k).unwrap_or(0)\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(assign_alias), "L_MAP_CONTAINS_THEN_GET").length() == 0, "reassigned alias cleared before get must not trigger")
+
+  // Strict pure-prefix whitelist: match guards/arms and pre-existing alias mutation do not trigger.
+  let match_guard_bind =
+  "pub fn mgb(m : Map[String, Int], k : String, other : Option[String]) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    match 0 { _ if other is Some(k) => m.get(k).unwrap_or(0), _ => 0 }\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(match_guard_bind), "L_MAP_CONTAINS_THEN_GET").length() == 0, "match guard binding k must not trigger")
+  let match_guard_clear =
+  "pub fn mgc(m : Map[String, Int], k : String) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    match 0 { _ if { m.clear(); false } => 1, _ => m.get(k).unwrap_or(0) }\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(match_guard_clear), "L_MAP_CONTAINS_THEN_GET").length() == 0, "match guard clearing m must not trigger")
+  let outer_alias =
+  "pub fn oa(m : Map[String, Int], k : String) -> Int {\n" +
+  "  let t = m\n" +
+  "  if m.contains(k) {\n" +
+  "    t.clear()\n" +
+  "    m.get(k).unwrap_or(0)\n" +
+  "  } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(outer_alias), "L_MAP_CONTAINS_THEN_GET").length() == 0, "outer alias cleared before get must not trigger")
+
+  // `#thread_local` key/receiver and nested `if` branch body do not trigger.
+  let tl_key =
+  "struct St { m : Map[String, Int] }\n" +
+  "#thread_local\nlet STATE : St = St::{ m: Map([(\"a\", 1)]) }\n" +
+  "fn reset() -> String { STATE.m.clear(); \"a\" }\n" +
+  "#thread_local\nlet KEY : String = reset()\n" +
+  "pub fn tk() -> Int {\n" +
+  "  if STATE.m.contains(KEY) { STATE.m.get(KEY).unwrap_or(0) } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(tl_key), "L_MAP_CONTAINS_THEN_GET").length() == 0, "#thread_local key/receiver must not trigger")
+  let local_m_tl_k =
+  "#thread_local\nlet KEY2 : String = \"a\"\n" +
+  "pub fn tkl(m : Map[String, Int]) -> Int {\n" +
+  "  if m.contains(KEY2) { m.get(KEY2).unwrap_or(0) } else { 0 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(local_m_tl_k), "L_MAP_CONTAINS_THEN_GET").length() == 0, "local map with #thread_local key must not trigger")
+  let nested_if =
+  "pub fn ni(m : Map[String, Int], k : String, flag : Bool) -> Int {\n" +
+  "  if m.contains(k) {\n" +
+  "    if flag { m.get(k).unwrap_or(0) } else { 0 }\n" +
+  "  } else { -1 }\n" +
+  "}\n"
+  lt_assert(li_test_codes(li_test_diags(nested_if), "L_MAP_CONTAINS_THEN_GET").length() == 0, "m.get(k) inside nested if branch must not trigger")
+}

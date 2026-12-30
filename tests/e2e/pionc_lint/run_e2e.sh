@@ -1701,13 +1701,10 @@ pub fn clean(xs : Array[Int], ys : Array[String], r : Result[Int, String], n : I
   for y in ys {
     sb.reset()
     sb.write_string(y)
-    sum += sb.to_string().length()
+    sum += sb.length()
   }
   let _ = r
-  let ok_val = match r {
-    Ok(v) => v
-    Err(_) => 0
-  }
+  let ok_val = r.unwrap_or(0)
   sum + ok_val
 }
 EOF
@@ -2314,4 +2311,99 @@ printf '%s' "$R6B_OUT" | grep -q '"files":\[\]' || { echo "FAIL: R6 Repro B file
 printf '%s' "$R6B_OUT" | grep -q '"code":"E_UNSAFE_REQUIRED"' || { echo "FAIL: R6 Repro B diag: $R6B_OUT" >&2; exit 1; }
 cmp -s "$R6B_ROOT/shared/sub/t_test.pion" "$TMP_DIR/r6b_orig.pion" || { echo "FAIL: R6 Repro B modified shared/sub/t_test.pion! out=$R6B_OUT" >&2; exit 1; }
 
-echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"
+# Wave 1 idiom rules: diagnostics, --fix, and 2-round idempotency.
+W1_FILE="$TMP_DIR/wave1_idioms.pion"
+wf > "$W1_FILE" <<'EOF'
+pub fn w1(a : Bool, s : String, sb : StringBuilder, other : StringBuilder, dst : Array[Int], src : Array[Int], m : Map[String, Int], k : String, o : Option[Int]) -> (Int, Bool) {
+  let b1 = a == true
+  let b2 = !!a
+  let b3 = if a { false } else { true }
+  if a {
+    let _ = 1
+  } else {}
+  let _ = if a { 1 } else { 1 }
+  let _ = if s == s { 1 } else { 0 }
+  let b4 = match o { Some(_) => true, None => false }
+  let _ = match o { Some(v) => v, None => 7 }
+  let _ = s.to_string()
+  let _ = sb.to_string().length()
+  sb.write_string(other.to_string())
+  sb.write_string(s + "!")
+  let b5 = s.slice(0, 1) == "x"
+  for x in src {
+    dst.push(x)
+  }
+  let b6 = s.index_of("a") >= 0
+  let v = if m.contains(k) {
+    m.get(k).unwrap_or(0)
+  } else {
+    0
+  }
+  (v, b1 && b2 && !b3 && b4 && !b5 && b6)
+}
+pub fn w1_try(r : Result[Int, String]) -> Result[Int, String] {
+  let x = match r { Ok(v) => v, Err(e) => return Err(e) }
+  Ok(x)
+}
+pub fn main(w : World) -> Unit {
+  let sb1 = StringBuilder()
+  let sb2 = StringBuilder()
+  sb2.write_string("B")
+  let dst : Array[Int] = [1]
+  let src : Array[Int] = [2, 3]
+  let m : Map[String, Int] = Map([("k", 9)])
+  let (v, b) = w1(true, "abc", sb1, sb2, dst, src, m, "k", Some(7))
+  let t = w1_try(Ok(5)).unwrap_or(-1)
+  io_println(w, v.to_string() + ":" + b.to_string() + ":" + t.to_string() + ":" + sb1.to_string() + ":" + dst.length().to_string())
+}
+EOF
+set +e
+W1_OUT="$("$PIONC" lint --json "$W1_FILE")"
+W1_RC=$?
+set -e
+[ "$W1_RC" -ne 0 ] || { echo "FAIL: wave1_idioms expected non-zero rc" >&2; exit 1; }
+for W1_CODE in L_BOOL_COMPARISON L_DOUBLE_NEGATION L_REDUNDANT_IF_BOOL L_EMPTY_ELSE L_IDENTICAL_BRANCHES L_SELF_COMPARISON L_MATCH_IS_PREDICATE L_MANUAL_TRY L_MANUAL_UNWRAP_OR L_REDUNDANT_TO_STRING L_SB_TO_STRING_LENGTH L_SB_WRITE_ALLOC L_SLICE_EQ_ALLOC L_PUSH_LOOP_EXTEND L_INDEX_OF_CONTAINS L_MAP_CONTAINS_THEN_GET; do
+  printf '%s' "$W1_OUT" | grep -q "\"code\":\"$W1_CODE\"" || { echo "FAIL: wave1 missing $W1_CODE: $W1_OUT" >&2; exit 1; }
+done
+W1_RUN_BEFORE="$("$PIONC" run "$W1_FILE")"
+set +e
+W1_FIX1="$("$PIONC" lint --fix --json "$W1_FILE")"
+W1_FIX2="$("$PIONC" lint --fix --json "$W1_FILE")"
+set -e
+printf '%s' "$W1_FIX1" | grep -q '"fixed":[1-9]' || { echo "FAIL: wave1 --fix expected fixes: $W1_FIX1" >&2; exit 1; }
+printf '%s' "$W1_FIX2" | grep -q '"fixed":0' || { echo "FAIL: wave1 --fix not idempotent: $W1_FIX2" >&2; exit 1; }
+python3 -S - "$W1_FIX2" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+codes = sorted(x["code"] for x in d.get("diagnostics", []))
+want = ["L_IDENTICAL_BRANCHES", "L_MAP_CONTAINS_THEN_GET", "L_SELF_COMPARISON"]
+if codes != want:
+    sys.exit(f"FAIL: wave1 remaining codes mismatch: got {codes}, want {want}")
+PYEOF
+W1_RUN_AFTER="$("$PIONC" run "$W1_FILE")"
+[ "$W1_RUN_BEFORE" = "$W1_RUN_AFTER" ] || { echo "FAIL: wave1 output changed after --fix: '$W1_RUN_BEFORE' vs '$W1_RUN_AFTER'" >&2; exit 1; }
+"$PIONC" check "$W1_FILE" >/dev/null || { echo "FAIL: wave1 fixed file failed check" >&2; exit 1; }
+
+# Non-overlapping bool wrapper edits: nested `!!` converges in 1 round via real CLI.
+W1_BOOL="$TMP_DIR/wave1_nested_bool.pion"
+wf > "$W1_BOOL" <<'EOF'
+pub fn f(a : Bool, b : Bool, c : Bool, d : Bool) -> Bool {
+  !!(a && !!(b && !!(c && !!d)))
+}
+pub fn main(w : World) -> Unit {
+  io_println(w, f(true, true, true, false).to_string())
+}
+EOF
+W1_BOOL_B="$("$PIONC" run "$W1_BOOL")"
+W1_BOOL_F1="$("$PIONC" lint --fix --json "$W1_BOOL")" || true
+W1_BOOL_F2="$("$PIONC" lint --fix --json "$W1_BOOL")"
+python3 -S - "$W1_BOOL_F1" "$W1_BOOL_F2" <<'PYEOF'
+import json, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert f1.get("fixed", 0) >= 4 and f1.get("diagnostics") == [], f"expected 1-round convergence, got f1={f1}"
+assert f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"expected idempotent f2, got f2={f2}"
+PYEOF
+W1_BOOL_A="$("$PIONC" run "$W1_BOOL")"
+[ "$W1_BOOL_B" = "$W1_BOOL_A" ] || { echo "FAIL: nested bool output changed: '$W1_BOOL_B' vs '$W1_BOOL_A'" >&2; exit 1; }
+
+echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"
