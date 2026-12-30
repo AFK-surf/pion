@@ -19320,3 +19320,117 @@ test "pir_qbe: read-only tuple destructuring borrows elements without redundant 
   let mbody = pir_t_extract_fn(ssa_rel, "neg_mut_local")
   assert_eq(pir_t_count_sub(mbody, "pion_rc_inc"), 2)
 }
+
+///|
+test "unsafe_to_char_inline_check_and_byte_range_elision" {
+  let src =
+    #|pub fn from_const_valid() -> Int {
+    #|  0.unsafe_to_char().to_int() +
+    #|  0x7F.unsafe_to_char().to_int() +
+    #|  0xFF.unsafe_to_char().to_int() +
+    #|  0xD7FF.unsafe_to_char().to_int() +
+    #|  0xE000.unsafe_to_char().to_int() +
+    #|  0x10FFFF.unsafe_to_char().to_int()
+    #|}
+    #|pub fn from_str_cu(s : String, i : Int) -> Char { s.code_unit_at(i).unsafe_to_char() }
+    #|pub fn from_sv_cu(s : String, i : Int) -> Char { s.as_view().code_unit_at(i).unsafe_to_char() }
+    #|pub fn from_bytes_get(bs : Bytes, i : Int) -> Char { bs[i].to_int().unsafe_to_char() }
+    #|pub fn from_imm_bytes_get(bs : ImmBytes, i : Int) -> Char { bs[i].to_int().unsafe_to_char() }
+    #|pub fn from_bv_get(bs : Bytes, i : Int) -> Char { bs.as_view()[i].to_int().unsafe_to_char() }
+    #|pub fn from_arr_byte_get(xs : Array[Byte], i : Int) -> Char { xs[i].to_int().unsafe_to_char() }
+    #|pub fn from_read_u8(bs : Bytes, i : Int) -> Char { bs.read_u8(i).unsafe_to_char() }
+    #|pub fn from_to_byte(x : Int) -> Char { x.to_byte().to_int().unsafe_to_char() }
+    #|pub fn from_mask_ff(x : Int) -> Char { (x & 0xFF).unsafe_to_char() }
+    #|pub fn from_mask_d7ff(x : Int) -> Char { (x & 0xD7FF).unsafe_to_char() }
+    #|pub fn from_cross_fn_after_byte(n : Int) -> Char { n.unsafe_to_char() }
+    #|pub fn from_dyn(n : Int) -> Char { n.unsafe_to_char() }
+    #|pub fn from_mask_d800(x : Int) -> Char { (x & 0xD800).unsafe_to_char() }
+    #|pub fn from_mut_reassigned(s : String, i : Int) -> Char {
+    #|  let mut c = s.code_unit_at(i)
+    #|  c = 0xD800
+    #|  c.unsafe_to_char()
+    #|}
+    #|pub fn from_phi_mixed(s : String, i : Int, flag : Bool) -> Char {
+    #|  let c = if flag { s.code_unit_at(i) } else { 0xD800 }
+    #|  c.unsafe_to_char()
+    #|}
+    #|pub fn from_closure_outer(s : String, i : Int) -> (Int) -> Int {
+    #|  let c = s.code_unit_at(i)
+    #|  let f = fn(x : Int) -> Int { x.unsafe_to_char().to_int() }
+    #|  let _ = c.unsafe_to_char()
+    #|  f
+    #|}
+  let cr = check_source_files_full("u2c_fast", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(ssa.contains("function $__pion_checked_to_char() {"), ssa)
+  assert_true(!ssa.contains("call $__pion_checked_to_char(w"), ssa)
+  assert_true(!ssa.contains("function l $__pion_checked_to_char("), ssa)
+  for name in [
+    "from_const_valid",
+    "from_str_cu",
+    "from_sv_cu",
+    "from_bytes_get",
+    "from_imm_bytes_get",
+    "from_bv_get",
+    "from_arr_byte_get",
+    "from_read_u8",
+    "from_to_byte",
+    "from_mask_ff",
+    "from_mask_d7ff",
+  ] {
+    let body = pir_t_extract_fn(ssa, name)
+    assert_true(body.length() > 0, "missing " + name)
+    assert_true(!body.contains("u2c_bad") && !body.contains("checked_to_char"), name + ":\n" + body)
+  }
+  for name in [
+    "from_cross_fn_after_byte",
+    "from_dyn",
+    "from_mask_d800",
+    "from_mut_reassigned",
+    "from_phi_mixed",
+  ] {
+    let body = pir_t_extract_fn(ssa, name)
+    assert_true(body.length() > 0, "missing " + name)
+    let check_parts = body.split(" =w shr ")
+    let check_tail = if check_parts.length() >= 2 { check_parts[1] } else { "" }
+    assert_true(
+      check_tail.length() > 0 &&
+      check_tail.contains(", 11\n") &&
+      check_tail.contains(" =w cugtw ") &&
+      check_tail.contains(", 543\n") &&
+      check_tail.contains(" =w ceqw ") &&
+      check_tail.contains(", 27\n") &&
+      !check_tail.contains("1114111") &&
+      !check_tail.contains("55296") &&
+      !body.contains("1114111") &&
+      (
+        name == "from_mask_d800" ||
+        name == "from_mut_reassigned" ||
+        name == "from_phi_mixed" ||
+        !body.contains("55296")
+      ) &&
+      body.contains("u2c_mid") &&
+      body.contains("u2c_bad") &&
+      body.contains("call $__pion_checked_to_char()") &&
+      body.contains("hlt"),
+      name + ":\n" + body,
+    )
+  }
+  let outer = pir_t_extract_fn(ssa, "from_closure_outer")
+  assert_true(outer.length() > 0, "missing from_closure_outer")
+  assert_true(!outer.contains("u2c_bad") && !outer.contains("checked_to_char"), outer)
+  let clo_parts = ssa.split("function l $pion_clo_")
+  let clo_body = if clo_parts.length() >= 2 {
+    clo_parts[1].split("\n}")[0]
+  } else {
+    ""
+  }
+  assert_true(
+    clo_body.length() > 0 &&
+    clo_body.contains("u2c_bad") &&
+    clo_body.contains("call $__pion_checked_to_char()") &&
+    clo_body.contains("hlt"),
+    clo_body,
+  )
+}
