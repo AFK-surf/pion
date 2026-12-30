@@ -557,6 +557,7 @@ compiler/
     `-0x1` is the `Int` `-1`, `-0x80000000` the `Int` minimum and `-0xFFFFFFFF` is refused, and an unsigned literal cannot be negative unless it is zero (`-1U` and `-0x1U` are refused, the bit pattern is `0xFFFFFFFFU`;
     `-0U` and `-0x0U` are `0`).
     A hex literal without a `-` is a bit pattern whose digits (leading zeros aside) fit the type's width (`0xFFFFFFFF` is the `Int` `-1`, `0x100000000` is refused).
+    A hex integer literal (`0x...` / `0X...`) must contain at least one hexadecimal digit (empty forms such as `0x`, `0x_`, `0xL`, `0xU`, `0xUL` are rejected with `E_PARSE`).
     A decimal `Int` literal in `2147483648..4294967295` gets a machine edit to the hex literal of the same 32-bit pattern (`2166136261` → `0x811C9DC5`), unless something else than an `Int` is wanted there.
     Any other `Int` literal that does not fit gets a `"maybe"` edit to a literal of the number type that is wanted (`5000000000.0`), or where nothing shows that, of the first of `Int64` and `UInt64` that holds it (`5000000000L`), and is checked as one of that type.
     Where an `Int64` is wanted that it does not fit either, the range of that is told.
@@ -574,12 +575,16 @@ compiler/
     branchless inline lowering on `rv64`;
     and 1-byte `f32`/`f64.{floor,ceil,trunc}` instructions on `wasm32`.
   - `Bool`: `true`, `false`
-  - `Byte`: `b'a'`, `b'\n'`, `b'\x00'` (unsigned 8-bit `0..255`)
+  - `Byte`: `b'a'`, `b'\n'`, `b'\x00'` (unsigned 8-bit `0..255`).
+    A byte literal must contain exactly one ASCII byte (`0x00..=0x7F`) or one byte escape (`\n`, `\r`, `\t`, `\\`, `\'`, `\"`, `\0`, `\xHH` with two hex digits);
+    empty literals (`b''`), multi-byte literals (`b'abc'`), non-ASCII characters (`b'中'`), Unicode escapes (`b'\u{...}'`), truncated/invalid `\x` escapes, and unknown escapes are rejected with `E_PARSE`.
  - `Int8`: signed 8-bit integer `-128..127` (contextual inference from integer literals such as `-128`, `0`, `127`;
    sign-extended in QBE `l`, C ABI `w`;
    two's-complement wrapping arithmetic, signed comparisons, arithmetic `>>`, methods `to_int`/`to_int64`/`to_uint`/`to_uint64`/`to_byte`/`to_float`/`to_double`/`to_string`/`abs`/`min`/`max`/`clamp`;
    inverse `.to_int8()` on all numeric types and `Byte`)
-  - `Char`: `'a'`, `'\n'`, `'\x41'`, `'\u{0C}'`, `'\u{4E2D}'` (`\u{H...}`: 1–6 hex digits, Unicode scalar `0x0..=0x10FFFF` excluding surrogates `0xD800..=0xDFFF`)
+  - `Char`: `'a'`, `'\n'`, `'\x41'`, `'\u{0C}'`, `'\u{4E2D}'` (`\u{H...}`: 1–6 hex digits, Unicode scalar `0x0..=0x10FFFF` excluding surrogates `0xD800..=0xDFFF`).
+    A char literal must contain exactly one Unicode scalar or one valid escape (`\n`, `\r`, `\t`, `\\`, `\'`, `\"`, `\0`, `\xHH` with two hex digits, or `\u{H...}`);
+    empty literals (`''`), multi-character literals (`'abc'`), truncated/invalid `\x` escapes, and unknown escapes are rejected with `E_PARSE`.
   - `String`: UTF-8 bytes (`length()` / `code_unit_at` count bytes);
     `"..."` holds any UTF-8 text kept byte-for-byte, with escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\0`, `\xHH` (exactly the one byte `0xHH`;
     `\x80`..`\xFF` may make the value non-UTF-8), and `\u{H...}` (1–6 hex digits encoded as standard UTF-8 for Unicode scalars `0x0..=0x10FFFF` excluding surrogates);
