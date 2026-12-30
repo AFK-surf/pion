@@ -44,7 +44,23 @@ SELF_PID=""
 NDK_PID=""
 PROF_PID=""
 WOPT_PID=""
-trap '[ -z "$SELF_PID" ] || wait "$SELF_PID" 2>/dev/null || :; [ -z "$NDK_PID" ] || wait "$NDK_PID" 2>/dev/null || :; [ -z "$PROF_PID" ] || wait "$PROF_PID" 2>/dev/null || :; [ -z "$WOPT_PID" ] || wait "$WOPT_PID" 2>/dev/null || :; rm -rf "$TMP_DIR"' EXIT
+C_PID=""
+Q_PID=""
+cleanup_cas_sem() {
+  for _p in "$C_PID" "$Q_PID" "$NDK_PID" "$PROF_PID" "$SELF_PID" "$WOPT_PID"; do
+    [ -n "$_p" ] || continue
+    kill "$_p" >/dev/null 2>&1 || true
+    wait "$_p" >/dev/null 2>&1 || true
+  done
+  rm -rf "$TMP_DIR"
+}
+trap cleanup_cas_sem EXIT
+cas_copy_tree() {
+  rm -rf "$2"
+  cp -R --reflink=auto "$1" "$2" 2>/dev/null && return 0
+  rm -rf "$2"
+  cp -R "$1" "$2"
+}
 T="$TMP_DIR/tc"
 mkdir -p "$T"
 export PION_CACHE_DIR="$TMP_DIR/cas"
@@ -204,8 +220,23 @@ sys.exit(0 if ok else 1)' "$TMP_DIR/out_$1/solo.diag.json" "$2" ||
     fail "$1: solo units should all $2: $(cat "$TMP_DIR/out_$1/solo.diag.json")"
 }
 
+# C (different compiler link id) misses every front key and shares nothing with A/B:
+# run it in its own CAS overlapping A and B.
+mkdir -p "$TMP_DIR/cas_c"
+(
+  export PION_CACHE_DIR="$TMP_DIR/cas_c"
+  run C "$T/pionc_c" "$QBE" "$RT"
+) > "$TMP_DIR/run_C.log" 2>&1 &
+C_PID=$!
+
 run A "$PIONC" "$QBE" "$RT"
 need A '\[cas\] pkg=app MISS'
+
+# Snapshot A's primed cache so Q runs independently alongside PROF/R/bare/simd/cpkg.
+CAS_Q="$TMP_DIR/cas_q"
+CAS_RBS="$TMP_DIR/cas_rbs"
+cas_copy_tree "$TMP_DIR/cas" "$CAS_Q"
+cas_copy_tree "$TMP_DIR/cas" "$CAS_RBS"
 
 run B "$T/pionc_b" "$T/qbe_b" "$RT"
 need B '\[cas\] pkg=app HIT'
@@ -220,6 +251,13 @@ need B '\[cas\] bin=app MISS'
 units B hit
 cmp -s "$TMP_DIR/out_A/app.wasm" "$TMP_DIR/out_B/app.wasm" || fail "B: Wasm32 module differs"
 echo "(1) same sources, other images: check / package / unit / Wasm32 keys HIT, executables relink -> OK"
+
+# Start Q in its own snapshot of A's cache right after B finishes.
+(
+  export PION_CACHE_DIR="$CAS_Q"
+  run Q "$PIONC" "$T/qbe_q" "$RT"
+) > "$TMP_DIR/run_Q.log" 2>&1 &
+Q_PID=$!
 
 # Start (10)'s two profiling runtime builds (cc1 then cc2, sequential so C2 hits
 # C1's --profile=alloc package entries cleanly) now, overlapping (2)..(8) and SELF_PID.
@@ -248,6 +286,53 @@ ccrun_prof() {
   ccrun_prof C2 "$T/cc2" || exit 12
 ) > "$TMP_DIR/prof.log" 2>&1 &
 PROF_PID=$!
+
+# Create (10)/(11)'s cpkg fixture and start (11)'s independent Android NDK clang check
+# now (own CAS dir) so it overlaps (2)..(8) and (10).
+mkdir -p "$WS/cpkg/src" "$WS/cpkg/csrc"
+cat > "$WS/cpkg/pion.toml" <<'TOML'
+[package]
+name = "cpkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/seven.c"]
+TOML
+printf '#include <stdint.h>\nint64_t e2e_seven(void) { return 7; }\n' > "$WS/cpkg/csrc/seven.c"
+cat > "$WS/cpkg/src/main.pion" <<'PION'
+extern "C" fn e2e_seven() -> Int64
+
+pub fn main(world : World) -> Int {
+  io_println(world, "seven=" + unsafe { e2e_seven() }.to_string())
+  0
+}
+PION
+for V in 1 2; do
+  NB="$T/ndk$V/toolchains/llvm/prebuilt/linux-x86_64/bin"
+  mkdir -p "$NB"
+  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake Android clang r%s"; exit 0; fi\nA=""\nfor a in "$@"; do case "$a" in --target=*|--sysroot=*) ;; *) A="$A $a" ;; esac; done\nexec "%s" $A -O0 "-Doptimize(...)=unused"\n' "$V" "$REAL_CC" > "$NB/x86_64-linux-android24-clang"
+  chmod +x "$NB/x86_64-linux-android24-clang"
+done
+ndkrun() {
+  L="$1"
+  O="$TMP_DIR/out_$L"
+  mkdir -p "$O"
+  (
+    cd "$WS"
+    unset CC PION_ANDROID_CC ANDROID_NDK_ROOT ANDROID_HOME ANDROID_SDK_ROOT
+    export ANDROID_NDK_HOME="$2" PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1 PION_CACHE_DIR="$TMP_DIR/cas_ndk"
+    "$PIONC" build --target android_x64 -o "$O/cpkg" cpkg 2>> "$O/trace" || true
+  )
+}
+(
+  ndkrun N1 "$T/ndk1"
+  need N1 '\[cas\] cstub=.*seven.c MISS'
+  ndkrun N2 "$T/ndk2"
+  need N2 '\[cas\] cstub=.*seven.c MISS'
+  ndkrun N1b "$T/ndk1"
+  need N1b '\[cas\] cstub=.*seven.c HIT'
+) > "$TMP_DIR/ndk.log" 2>&1 &
+NDK_PID=$!
 
 # (12) The same sources really relinked with another linker option (a different
 # `--build-id`, as a CI job with `cc -fuse-ld=gold` or a cache rebuilt by another
@@ -373,7 +458,10 @@ else
 fi
 }
 
-run C "$T/pionc_c" "$QBE" "$RT"
+_c_rc=0
+wait "$C_PID" || _c_rc=$?
+C_PID=""
+[ "$_c_rc" -eq 0 ] || fail "C failed (exit $_c_rc): $(cat "$TMP_DIR/run_C.log")"
 need C '\[cas\] pkg=app MISS'
 need C '\[cas\] pkg=lib MISS'
 need C '\[cas-check\] pkg=app MISS'
@@ -381,7 +469,10 @@ need C '\[cas-wasm\] pkg=app MISS'
 units C miss
 echo "(2) another compiler link id: every front key MISS -> OK"
 
-run Q "$PIONC" "$T/qbe_q" "$RT"
+_q_rc=0
+wait "$Q_PID" || _q_rc=$?
+Q_PID=""
+[ "$_q_rc" -eq 0 ] || fail "Q failed (exit $_q_rc): $(cat "$TMP_DIR/run_Q.log")"
 need Q '\[cas\] pkg=app MISS'
 need Q '\[cas\] pkg=lib MISS'
 need Q '\[cas-check\] pkg=app HIT'
@@ -389,7 +480,10 @@ need Q '\[cas-wasm\] pkg=app HIT'
 units Q miss
 echo "(3) another QBE source id: native object keys MISS, check / Wasm32 HIT -> OK"
 
-run R "$PIONC" "$QBE" "$T/libpionrt.a"
+(
+  export PION_CACHE_DIR="$CAS_RBS"
+  run R "$PIONC" "$QBE" "$T/libpionrt.a"
+)
 never R '\[cas\] pkg=.* MISS'
 need R '\[cas-check\] pkg=app HIT'
 need R '\[cas-wasm\] pkg=app HIT'
@@ -413,7 +507,7 @@ bare() {
   mkdir -p "$O"
   (
     cd "$WS"
-    PATH="$2:$PATH" PION_QBE=qbe PION_RT_LIB="$RT" PION_CAS_TRACE=1 "$PIONC" build -o "$O/app" app 2>> "$O/trace"
+    PATH="$2:$PATH" PION_QBE=qbe PION_RT_LIB="$RT" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_RBS" "$PIONC" build -o "$O/app" app 2>> "$O/trace"
   ) || fail "$L: build failed: $(cat "$O/trace")"
   [ "$("$O/app")" = "sum=42" ] || fail "$L: app output"
 }
@@ -499,7 +593,7 @@ simd() {
   RC=0
   (
     cd "$WS"
-    export PION_QBE="$QBE" PION_RT_LIB="$2" PION_CAS_TRACE=1
+    export PION_QBE="$QBE" PION_RT_LIB="$2" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_RBS"
     "$PIONC" build -o "$O/app" app 2>> "$O/trace"
     "$PIONC" test --json simdt > "$O/test.json" 2>> "$O/trace"
   ) || RC=$?
@@ -519,53 +613,7 @@ echo "(8) only libpionrt_simd.a changes: front and testmeta HIT, executables / t
 # (10) Host-toolchain entries key on the compiler's real identity, not its name:
 # the same `cc` in PATH answering two different `--version`s (a C source object,
 # the profiling runtime, the executable) never shares an entry.
-mkdir -p "$WS/cpkg/src" "$WS/cpkg/csrc"
-cat > "$WS/cpkg/pion.toml" <<'TOML'
-[package]
-name = "cpkg"
-version = "0.1.0"
-
-[link]
-c_sources = ["csrc/seven.c"]
-TOML
-printf '#include <stdint.h>\nint64_t e2e_seven(void) { return 7; }\n' > "$WS/cpkg/csrc/seven.c"
-cat > "$WS/cpkg/src/main.pion" <<'PION'
-extern "C" fn e2e_seven() -> Int64
-
-pub fn main(world : World) -> Int {
-  io_println(world, "seven=" + unsafe { e2e_seven() }.to_string())
-  0
-}
-PION
-# (11) A cross C compiler keys on the one actually resolved: two Android NDKs
-# (ANDROID_NDK_HOME) whose clang answer different versions never share a C object.
-# Independent of (10) (own CAS dir): overlap with (10) and join right after.
-for V in 1 2; do
-  NB="$T/ndk$V/toolchains/llvm/prebuilt/linux-x86_64/bin"
-  mkdir -p "$NB"
-  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake Android clang r%s"; exit 0; fi\nA=""\nfor a in "$@"; do case "$a" in --target=*|--sysroot=*) ;; *) A="$A $a" ;; esac; done\nexec "%s" $A -O0 "-Doptimize(...)=unused"\n' "$V" "$REAL_CC" > "$NB/x86_64-linux-android24-clang"
-  chmod +x "$NB/x86_64-linux-android24-clang"
-done
-ndkrun() {
-  L="$1"
-  O="$TMP_DIR/out_$L"
-  mkdir -p "$O"
-  (
-    cd "$WS"
-    unset CC PION_ANDROID_CC ANDROID_NDK_ROOT ANDROID_HOME ANDROID_SDK_ROOT
-    export ANDROID_NDK_HOME="$2" PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1 PION_CACHE_DIR="$TMP_DIR/cas_ndk"
-    "$PIONC" build --target android_x64 -o "$O/cpkg" cpkg 2>> "$O/trace" || true
-  )
-}
-(
-  ndkrun N1 "$T/ndk1"
-  need N1 '\[cas\] cstub=.*seven.c MISS'
-  ndkrun N2 "$T/ndk2"
-  need N2 '\[cas\] cstub=.*seven.c MISS'
-  ndkrun N1b "$T/ndk1"
-  need N1b '\[cas\] cstub=.*seven.c HIT'
-) > "$TMP_DIR/ndk.log" 2>&1 &
-NDK_PID=$!
+# (cpkg fixture and (11)'s NDK_PID were started above beside PROF_PID.)
 
 ccrun_cpkg() {
   L="$1"

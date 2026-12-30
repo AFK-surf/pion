@@ -21,7 +21,16 @@ case "$PIONC" in
 esac
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+PRE_BG_PIDS=""
+cleanup_pre() {
+  for _p in $PRE_BG_PIDS; do
+    [ -n "$_p" ] || continue
+    kill "$_p" >/dev/null 2>&1 || true
+    wait "$_p" >/dev/null 2>&1 || true
+  done
+  rm -rf "$TMP_DIR"
+}
+trap cleanup_pre EXIT
 
 fail() {
   echo "FAIL (prebuilt_std_c_obj): $*" >&2
@@ -218,111 +227,11 @@ run_case() {
   fi
 }
 
-# 2. Clean empty-cache hit (0 cc -c calls).
-run_case clean PREBUILT "$APP"
-echo "(2) clean empty-cache hit: PREBUILT, 0 cc -c on fs_posix.c -> OK"
-
-# 3a..3d: independent read-only fallback cases (bounded 4 workers).
-APP_DEP="$TMP_DIR/app_dep"
-mkdir -p "$APP_DEP/src"
-wf > "$APP_DEP/pion.toml" <<'EOF'
-[package]
-name = "pbappdep"
-version = "0.1.0"
-
-[dependencies]
-fs = { std = true }
-
-[link.dep.fs]
-cc_flags = ["-DPION_TEST_OVERRIDE=1"]
-EOF
-cp "$APP/src/main.pion" "$APP_DEP/src/main.pion"
-
-# Copy std tree via hardlinks and replace only the edited file (never mutate $TC).
-replace_append() {
-  _file="$1"; _extra="$2"
-  { cat "$_file"; printf '%s' "$_extra"; } > "$_file.new"
-  mv -f "$_file.new" "$_file"
-}
-
-STD_MOD="$TMP_DIR/std_mod"
-cp_tree "$TC/share/pion/std" "$STD_MOD"
-replace_append "$STD_MOD/fs/csrc/fs_posix.c" '
-/* edit */
-'
-
-STD_MODPKGH="$TMP_DIR/std_modpkgh"
-cp_tree "$TC/share/pion/std" "$STD_MODPKGH"
-replace_append "$STD_MODPKGH/fs/csrc/fs_list.h" '
-/* pkg hdr edit */
-'
-
-STD_MODH="$TMP_DIR/std_modh"
-cp_tree "$TC/share/pion/std" "$STD_MODH"
-replace_append "$STD_MODH/ioerr/csrc/pion_ioerr.h" '
-/* hdr edit */
-'
-
-STD_MODF="$TMP_DIR/std_modf"
-cp_tree "$TC/share/pion/std" "$STD_MODF"
-sed 's|cc_flags = \["-I../ioerr/csrc"\]|cc_flags = ["-I../ioerr/csrc", "-DPION_STD_FLAG=1"]|' \
-  "$STD_MODF/fs/pion.toml" > "$STD_MODF/fs/pion.toml.new"
-mv -f "$STD_MODF/fs/pion.toml.new" "$STD_MODF/fs/pion.toml"
-
-STD_SUBD="$TMP_DIR/std_subd"
-cp_tree "$TC/share/pion/std" "$STD_SUBD"
-mkdir -p "$STD_SUBD/fs/csrc/sub"
-
-# Run the 13 independent fallback cases in batches of 4.
-FB_PIDS=""
-FB_FAIL="$TMP_DIR/fb.fail"
-: > "$FB_FAIL"
-fb_wait() {
-  for _p in $FB_PIDS; do
-    wait "$_p" || echo 1 >> "$FB_FAIL"
-  done
-  FB_PIDS=""
-}
-fb_spawn() {
-  ( "$@" ) &
-  FB_PIDS="$FB_PIDS $!"
-  _n=0; for _ in $FB_PIDS; do _n=$((_n + 1)); done
-  [ "$_n" -lt 4 ] || fb_wait
-}
-case_depflag() {
-  run_case depflag MISS "$APP_DEP"
-  if grep -q -- '-DPION_PROF' "$TMP_DIR/cc_depflag.log"; then fail "depflag: a plain build got the flags of --profile"; fi
-}
-case_profile() {
-  run_case profile MISS "$APP" "BUILD_FLAGS=--profile"
-  grep -q -- ' -fno-omit-frame-pointer .*-DPION_PROF=1 .*-c .*fs_posix\.c' "$TMP_DIR/cc_profile.log" || {
-    cat "$TMP_DIR/cc_profile.log" >&2
-    fail "profile: fs_posix.c was compiled without the flags of --profile"
-  }
-}
-fb_spawn run_case noenv MISS "$APP" "PION_NO_PREBUILT_STD_C=1"
-fb_spawn run_case cc MISS "$APP" "CC=$TMP_DIR/bin/mycc"
-fb_spawn run_case cflags MISS "$APP" "CFLAGS=-O2"
-fb_spawn run_case cpath MISS "$APP" "CPATH=$TMP_DIR"
-fb_spawn run_case cinc MISS "$APP" "C_INCLUDE_PATH=$TMP_DIR"
-fb_spawn case_depflag
-fb_spawn case_profile
-fb_spawn run_case modc MISS "$APP" "PION_STD_DIR=$STD_MOD"
-fb_spawn run_case modpkgh MISS "$APP" "PION_STD_DIR=$STD_MODPKGH"
-fb_spawn run_case modh MISS "$APP" "PION_STD_DIR=$STD_MODH"
-fb_spawn run_case modf MISS "$APP" "PION_STD_DIR=$STD_MODF"
-fb_spawn run_case hashsys MISS "$APP" "PION_CSTUB_HASH_SYS_HDRS=1"
-fb_spawn run_case subdh MISS "$APP" "PION_STD_DIR=$STD_SUBD"
-fb_wait
-[ ! -s "$FB_FAIL" ] || fail "one or more fallback cases failed"
-
-# 3e. Corrupted prebuilt .o file (mutates $OBJ_DIR temporarily, so run after parallel batch).
-cp "$OBJ_DIR/fs_fs_posix.o" "$TMP_DIR/fs_fs_posix.o.bak"
-printf 'corrupt' >> "$OBJ_DIR/fs_fs_posix.o"
-run_case corrupt MISS "$APP"
-mv "$TMP_DIR/fs_fs_posix.o.bak" "$OBJ_DIR/fs_fs_posix.o"
-echo "(3) all fallback guards (env/CC/CFLAGS/CPATH/C_INCLUDE_PATH/hash_sys/dep.fs/--profile/mod .c/pkg .h/ioerr .h/cc_flags/csrc subdir/corrupt .o) -> OK"
-
+# Start independent sections (4, 5, and Linux readelf/cdylib) alongside 2-3.
+S4_PID=""
+S5_PID=""
+S6_PID=""
+(
 # 4. Byte-identical parity: all 10 production std C `.o` files built live via
 # PION_NO_PREBUILT_STD_C=1 (ordinary executable build, matching
 # scripts/build-std-c-objs.sh) must match lib/std-c-obj/$HOST/*.o byte-for-byte.
@@ -397,6 +306,9 @@ done
 [ "$n_cmp" -eq 10 ] || fail "expected 10 byte-identical std C objects, checked $n_cmp"
 echo "(4) all $n_cmp/$n_cmp prebuilt std C objects are byte-identical to live cc -> OK"
 
+) > "$TMP_DIR/s4.log" 2>&1 &
+S4_PID="$!"
+(
 # 5. Simulated Windows ARM64 host whose default clang targets MSVC vs MinGW.
 MT="$TMP_DIR/win_msvc_repro"
 mkdir -p "$MT/bin" "$MT/app/src"
@@ -456,12 +368,11 @@ for spec in "aarch64-w64-windows-gnu:PREBUILT" "aarch64-pc-windows-msvc:MISS"; d
 done
 echo "(5) simulated arm64_win clang ABI guard (gnu -> PREBUILT, msvc -> MISS) -> OK"
 
-# 6. Linux ELF TLS/NEEDED hygiene and --emit-cdylib PIC fallback:
-#    - prebuilt objects omit __tls_get_addr (and R_X86_64_TLSLD/TLSGD on x86_64)
-#    - a --release std/fs executable hitting PREBUILT omits DT_NEEDED ld-linux-x86-64.so.2
-#      and passes `pionc diag deps` without allowing ld-linux
-#    - --emit-cdylib on Linux skips prebuilt std-c-obj and compiles fs_posix.c with -fPIC
+) > "$TMP_DIR/s5.log" 2>&1 &
+S5_PID="$!"
+PRE_BG_PIDS="$S4_PID $S5_PID"
 if [ "$(uname -s)" = "Linux" ]; then
+  (
   for obj in "$OBJ_DIR"/*.o; do
     if readelf -sW "$obj" | grep -qE 'UND[[:space:]]+__tls_get_addr([[:space:]]|$)'; then
       readelf -sW "$obj" | grep '__tls_get_addr' >&2 || true
@@ -472,17 +383,6 @@ if [ "$(uname -s)" = "Linux" ]; then
       fail "prebuilt object $obj has TLSLD/TLSGD relocation or __tls_get_addr"
     fi
   done
-  run_case rel_fs PREBUILT "$APP" "BUILD_FLAGS=--release"
-  if [ "$HOST" = "amd64_sysv" ]; then
-    if readelf -dW "$TMP_DIR/out_rel_fs" | grep -q 'ld-linux-x86-64\.so\.2'; then
-      readelf -dW "$TMP_DIR/out_rel_fs" | grep NEEDED >&2 || true
-      fail "rel_fs executable unexpectedly has DT_NEEDED ld-linux-x86-64.so.2"
-    fi
-    "$TC/bin/pionc" diag deps --allow libc.so.6,libm.so.6,libpthread.so.0,libdl.so.2 "$TMP_DIR/out_rel_fs" > "$TMP_DIR/diag_deps.out" 2>&1 || {
-      cat "$TMP_DIR/diag_deps.out" >&2
-      fail "pionc diag deps rejected rel_fs executable"
-    }
-  fi
   FS_CDYLIB="$TMP_DIR/fs_cdylib"
   mkdir -p "$FS_CDYLIB/src" "$TMP_DIR/cas_cdylib"
   wf > "$FS_CDYLIB/pion.toml" <<'EOF'
@@ -531,7 +431,159 @@ EOF
     cat "$TMP_DIR/cc_cdylib.log" >&2
     fail "cdylib: expected cc -fPIC -c for fs_posix.c"
   }
+  ) > "$TMP_DIR/s6.log" 2>&1 &
+  S6_PID="$!"
+  PRE_BG_PIDS="$PRE_BG_PIDS $S6_PID"
+fi
+
+# 2. Clean empty-cache hit (0 cc -c calls).
+run_case clean PREBUILT "$APP"
+echo "(2) clean empty-cache hit: PREBUILT, 0 cc -c on fs_posix.c -> OK"
+
+# 3a..3d: independent read-only fallback cases (bounded 4 workers).
+APP_DEP="$TMP_DIR/app_dep"
+mkdir -p "$APP_DEP/src"
+wf > "$APP_DEP/pion.toml" <<'EOF'
+[package]
+name = "pbappdep"
+version = "0.1.0"
+
+[dependencies]
+fs = { std = true }
+
+[link.dep.fs]
+cc_flags = ["-DPION_TEST_OVERRIDE=1"]
+EOF
+cp "$APP/src/main.pion" "$APP_DEP/src/main.pion"
+
+# Copy std tree via hardlinks and replace only the edited file (never mutate $TC).
+replace_append() {
+  _file="$1"; _extra="$2"
+  { cat "$_file"; printf '%s' "$_extra"; } > "$_file.new"
+  mv -f "$_file.new" "$_file"
+}
+
+STD_MOD="$TMP_DIR/std_mod"
+cp_tree "$TC/share/pion/std" "$STD_MOD"
+replace_append "$STD_MOD/fs/csrc/fs_posix.c" '
+/* edit */
+'
+
+STD_MODPKGH="$TMP_DIR/std_modpkgh"
+cp_tree "$TC/share/pion/std" "$STD_MODPKGH"
+replace_append "$STD_MODPKGH/fs/csrc/fs_list.h" '
+/* pkg hdr edit */
+'
+
+STD_MODH="$TMP_DIR/std_modh"
+cp_tree "$TC/share/pion/std" "$STD_MODH"
+replace_append "$STD_MODH/ioerr/csrc/pion_ioerr.h" '
+/* hdr edit */
+'
+
+STD_MODF="$TMP_DIR/std_modf"
+cp_tree "$TC/share/pion/std" "$STD_MODF"
+sed 's|cc_flags = \["-I../ioerr/csrc"\]|cc_flags = ["-I../ioerr/csrc", "-DPION_STD_FLAG=1"]|' \
+  "$STD_MODF/fs/pion.toml" > "$STD_MODF/fs/pion.toml.new"
+mv -f "$STD_MODF/fs/pion.toml.new" "$STD_MODF/fs/pion.toml"
+
+STD_SUBD="$TMP_DIR/std_subd"
+cp_tree "$TC/share/pion/std" "$STD_SUBD"
+mkdir -p "$STD_SUBD/fs/csrc/sub"
+
+# Run the 13 fallback cases + corrupt (on an unlinked copy of $TC) + Linux rel_fs
+# across 3 balanced worker lanes with exact-PID waits (no 4-batch straggler barrier).
+case_depflag() {
+  run_case depflag MISS "$APP_DEP"
+  if grep -q -- '-DPION_PROF' "$TMP_DIR/cc_depflag.log"; then fail "depflag: a plain build got the flags of --profile"; fi
+}
+case_profile() {
+  run_case profile MISS "$APP" "BUILD_FLAGS=--profile"
+  grep -q -- ' -fno-omit-frame-pointer .*-DPION_PROF=1 .*-c .*fs_posix\.c' "$TMP_DIR/cc_profile.log" || {
+    cat "$TMP_DIR/cc_profile.log" >&2
+    fail "profile: fs_posix.c was compiled without the flags of --profile"
+  }
+}
+case_corrupt() {
+  # Hardlinked tree copy: unlink+replace the object (never append in-place).
+  cp_tree "$TC" "$TMP_DIR/tc_corrupt"
+  _cobj="$TMP_DIR/tc_corrupt/lib/std-c-obj/$HOST/fs_fs_posix.o"
+  { cat "$_cobj"; printf 'corrupt'; } > "$_cobj.new"
+  mv -f "$_cobj.new" "$_cobj"
+  (
+    TC="$TMP_DIR/tc_corrupt"
+    run_case corrupt MISS "$APP"
+  )
+}
+case_rel_fs() {
+  [ "$(uname -s)" = "Linux" ] || return 0
+  run_case rel_fs PREBUILT "$APP" "BUILD_FLAGS=--release"
+  if [ "$HOST" = "amd64_sysv" ]; then
+    if readelf -dW "$TMP_DIR/out_rel_fs" | grep -q 'ld-linux-x86-64\.so\.2'; then
+      readelf -dW "$TMP_DIR/out_rel_fs" | grep NEEDED >&2 || true
+      fail "rel_fs executable unexpectedly has DT_NEEDED ld-linux-x86-64.so.2"
+    fi
+    "$TC/bin/pionc" diag deps --allow libc.so.6,libm.so.6,libpthread.so.0,libdl.so.2 "$TMP_DIR/out_rel_fs" > "$TMP_DIR/diag_deps.out" 2>&1 || {
+      cat "$TMP_DIR/diag_deps.out" >&2
+      fail "pionc diag deps rejected rel_fs executable"
+    }
+  fi
+}
+
+(
+  run_case noenv MISS "$APP" "PION_NO_PREBUILT_STD_C=1"
+  run_case cc MISS "$APP" "CC=$TMP_DIR/bin/mycc"
+  run_case cflags MISS "$APP" "CFLAGS=-O2"
+  run_case cpath MISS "$APP" "CPATH=$TMP_DIR"
+  run_case cinc MISS "$APP" "C_INCLUDE_PATH=$TMP_DIR"
+) > "$TMP_DIR/fb1.log" 2>&1 &
+FB1_PID="$!"
+(
+  case_depflag
+  case_profile
+  run_case modc MISS "$APP" "PION_STD_DIR=$STD_MOD"
+  run_case modpkgh MISS "$APP" "PION_STD_DIR=$STD_MODPKGH"
+  run_case modh MISS "$APP" "PION_STD_DIR=$STD_MODH"
+) > "$TMP_DIR/fb2.log" 2>&1 &
+FB2_PID="$!"
+(
+  run_case modf MISS "$APP" "PION_STD_DIR=$STD_MODF"
+  run_case hashsys MISS "$APP" "PION_CSTUB_HASH_SYS_HDRS=1"
+  run_case subdh MISS "$APP" "PION_STD_DIR=$STD_SUBD"
+  case_corrupt
+  case_rel_fs
+) > "$TMP_DIR/fb3.log" 2>&1 &
+FB3_PID="$!"
+PRE_BG_PIDS="$S4_PID $S5_PID ${S6_PID:+$S6_PID }$FB1_PID $FB2_PID $FB3_PID"
+
+_fb_rc=0
+wait "$FB1_PID" || _fb_rc=$?
+wait "$FB2_PID" || _fb_rc=$?
+wait "$FB3_PID" || _fb_rc=$?
+cat "$TMP_DIR/fb1.log" "$TMP_DIR/fb2.log" "$TMP_DIR/fb3.log"
+[ "$_fb_rc" -eq 0 ] || fail "one or more fallback cases failed"
+echo "(3) all fallback guards (env/CC/CFLAGS/CPATH/C_INCLUDE_PATH/hash_sys/dep.fs/--profile/mod .c/pkg .h/ioerr .h/cc_flags/csrc subdir/corrupt .o) -> OK"
+
+_s4_rc=0
+wait "$S4_PID" || _s4_rc=$?
+S4_PID=""
+cat "$TMP_DIR/s4.log"
+[ "$_s4_rc" -eq 0 ] || fail "all10 live parity failed (exit $_s4_rc)"
+
+_s5_rc=0
+wait "$S5_PID" || _s5_rc=$?
+S5_PID=""
+cat "$TMP_DIR/s5.log"
+[ "$_s5_rc" -eq 0 ] || fail "arm64_win clang ABI guard failed (exit $_s5_rc)"
+
+if [ "$(uname -s)" = "Linux" ]; then
+  _s6_rc=0
+  wait "$S6_PID" || _s6_rc=$?
+  S6_PID=""
+  cat "$TMP_DIR/s6.log"
+  [ "$_s6_rc" -eq 0 ] || fail "Linux TLS/NEEDED/cdylib check failed (exit $_s6_rc)"
   echo "(6) Linux TLS/NEEDED hygiene & --emit-cdylib -fPIC fallback -> OK"
 fi
+PRE_BG_PIDS=""
 
 echo "PASS (prebuilt_std_c_obj)"
