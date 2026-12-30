@@ -19733,3 +19733,158 @@ test "unit_impl_leaf_inline_same_and_xpkg_hot_loop" {
   assert_true(!impl_inline_result_ok(miss_fn), "TyMissing must stay false")
   assert_true(impl_inline_result_ok(unit_fn), "TyName(Unit) must be true")
 }
+
+///|
+fn early_ret_bce_rt_cmp_bytes(buf : Bytes, off_a : Int, off_b : Int, len : Int) -> Int {
+  let mut i = 0
+  while i < len {
+    let a = buf[off_a + i].to_int()
+    let b = buf[off_b + i].to_int()
+    if a != b {
+      return if a < b { -1 } else { 1 }
+    }
+    i = i + 1
+  }
+  0
+}
+
+///|
+test "scalar_leaf_inline_cost_and_neg_lit" {
+  assert_eq(pir_expr_cost(LUn("-", LLit("int", "1", TInt), TInt)), 0)
+  assert_eq(pir_expr_cost(LUn("-", LLit("int64", "1", TInt64), TInt64)), 0)
+  assert_eq(pir_expr_cost(LUn("-", LVar("x", TInt), TInt)), 1)
+  let src =
+    #|fn int64_double_cmp(i : Int64, r : Double) -> Int {
+    #|  if r.is_nan() { return 1 }
+    #|  let min_d = Double::from_bits((0xc3e0000000000000UL).to_int64())
+    #|  let max_d = Double::from_bits((0x43e0000000000000UL).to_int64())
+    #|  if r < min_d { return 1 }
+    #|  if r >= max_d { return -1 }
+    #|  let y = r.to_int64()
+    #|  if i < y { return -1 }
+    #|  if i > y { return 1 }
+    #|  let dy = y.to_double()
+    #|  if dy < r { return -1 }
+    #|  if dy > r { return 1 }
+    #|  0
+    #|}
+    #|pub fn bench_cmp(ints : FixedArray[Int64], dbls : FixedArray[Double]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < 16 {
+    #|    acc = acc + int64_double_cmp(ints[i], dbls[i])
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("sc_inl", ["sc_inl.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  qbe_set_pir_enabled(prev)
+  let fb = pir_test_extract_fn_ssa(nat.ssa, "fn_bench_cmp(")
+  assert_true(fb.length() > 0 && !fb.contains("int64_double_cmp"), "int64_double_cmp must inline in hot loop:\n" + fb)
+  let fi = pir_test_find_from(fb, "\n@wh_fast_", 0)
+  let si = pir_test_find_from(fb, "\n@wh_slow_", 0)
+  assert_true(fi >= 0 && si > fi, "bench_cmp must version loop after inlining:\n" + fb)
+  let fast = fb.slice(fi, si)
+  assert_true(!fast.contains("call ") && !fast.contains("arr_oob") && !fast.contains("pion_panic_oob"), "fast loop must have 0 calls/arr_oob:\n" + fast)
+  let g = qbe_new_for_target_name(cr.tc, true, false, false, "")
+  let lg = pir_get_lg(g)
+  let empty_blk = LBlock::{ stmts: [], tail: None }
+  let ctx = PirInlineCtx::{
+    g: g, lg: lg, caller_cost: 100, next_id: 0, budget_used: 500, stack: ["caller"], self_fn_key: "caller",
+    has_async: false, used_init: false, root_body: empty_blk, root_params: [], root_extra: [], used_names: Map([]),
+  }
+  let mk_cand = fn(ty : Ty, cost : Int, has_call : Bool) -> PirInlineCand {
+    let lfn = LFnDef::{ key: "sc_inl::leaf", pkg: "sc_inl", params: [LParam::{ name: "x", ty: ty, is_mut: false }], ret_ty: TInt, body: empty_blk, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None }
+    PirInlineCand::{ lfn: lfn, body: empty_blk, cost: cost, has_call: has_call, has_inl_work: false, is_xpkg: false, is_pub: false, trait_leaf: false, table_wrapper: false }
+  }
+  assert_true(pir_should_inline_cand(ctx, mk_cand(TInt64, 31, false), 1), "scalar cost 31 in loop")
+  assert_true(pir_should_inline_cand(ctx, mk_cand(TInt64, 36, false), 1), "scalar cost 36 in loop")
+  assert_true(!pir_should_inline_cand(ctx, mk_cand(TInt64, 37, false), 1), "scalar cost 37 rejected")
+  assert_true(!pir_should_inline_cand(ctx, mk_cand(TInt64, 31, false), 0), "scalar cost 31 cold rejected")
+  assert_true(!pir_should_inline_cand(ctx, mk_cand(TString, 33, false), 1), "non-scalar cost 33 over 480 rejected")
+  assert_true(!pir_should_inline_cand(ctx, mk_cand(TInt64, 33, true), 1), "has_call rejected")
+}
+
+///|
+test "early_return_multi_base_bce_ssa_and_runtime" {
+  let src =
+    #|pub fn cmp_bytes_same_buf(buf : Bytes, off_a : Int, off_b : Int, len : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < len {
+    #|    let a = buf[off_a + i].to_int()
+    #|    let b = buf[off_b + i].to_int()
+    #|    if a != b { return if a < b { -1 } else { 1 } }
+    #|    i = i + 1
+    #|  }
+    #|  0
+    #|}
+    #|pub fn scan_single_base(buf : Bytes, off : Int, len : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < len {
+    #|    let b = buf[off + i].to_int()
+    #|    if b < 128 { return i + 1 }
+    #|    i = i + 1
+    #|  }
+    #|  0
+    #|}
+    #|pub fn cmp_same_base_two_offs(buf : Bytes, off : Int, len : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < len {
+    #|    let a = buf[off + i].to_int()
+    #|    let b = buf[off + i + 1].to_int()
+    #|    if a != b { return i }
+    #|    i = i + 1
+    #|  }
+    #|  -1
+    #|}
+    #|pub fn cmp_two_containers(a : Bytes, off_a : Int, b : Bytes, off_b : Int, len : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < len {
+    #|    let xa = a[off_a + i].to_int()
+    #|    let xb = b[off_b + i].to_int()
+    #|    if xa != xb { return if xa < xb { -1 } else { 1 } }
+    #|    i = i + 1
+    #|  }
+    #|  0
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("er_bce", ["er_bce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  let fc = pir_test_extract_fn_ssa(nat.ssa, "fn_cmp_bytes_same_buf(")
+  let fi = pir_test_find_from(fc, "\n@wh_fast_", 0)
+  let si = pir_test_find_from(fc, "\n@wh_slow_", 0)
+  assert_true(fc.contains("@wh_vchk_") && fi >= 0 && si > fi, "cmp_bytes_same_buf must version:\n" + fc)
+  let fast = fc.slice(fi, si)
+  let slow = fc.slice(si, fc.length())
+  assert_true(!fast.contains("bytes_oob") && !fast.contains("pion_panic_oob"), "fast loop must have 0 OOB:\n" + fast)
+  assert_true(slow.contains("bytes_oob") && slow.contains("pion_panic_oob"), "slow loop must keep OOB:\n" + slow)
+  for name in ["scan_single_base", "cmp_same_base_two_offs", "cmp_two_containers"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(!f.contains("@wh_vchk_") && !f.contains("@wh_fast_") && f.contains("pion_panic_oob"), name + " must stay unversioned:\n" + f)
+  }
+  for name in ["cmp_bytes_same_buf", "scan_single_base", "cmp_same_base_two_offs", "cmp_two_containers"] {
+    let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
+    assert_true(!wf.contains("@wh_fast_") && !wf.contains("@wh_slow_"), "wasm32 " + name + " must skip versioning:\n" + wf)
+  }
+  // Runtime adversarial checks: OOB tail (`off_b + len > buf.len`) must NOT panic when early-returning before OOB.
+  let buf = Bytes::new(8)
+  buf[0] = 1.to_byte(); buf[1] = 2.to_byte(); buf[2] = 3.to_byte(); buf[3] = 4.to_byte()
+  buf[4] = 1.to_byte(); buf[5] = 2.to_byte(); buf[6] = 9.to_byte(); buf[7] = 5.to_byte()
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 0, 4, 2), 0)
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 0, 4, 4), -1)
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 4, 0, 4), 1)
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 0, 0, 0), 0)
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 0, 0, 8), 0)
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 0, 7, 10), -1)
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 7, 0, 10), 1)
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 2, 6, 10), -1)
+  assert_eq(early_ret_bce_rt_cmp_bytes(buf, 6, 2, 10), 1)
+}

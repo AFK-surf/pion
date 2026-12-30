@@ -8369,15 +8369,14 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
   if candidates.length() == 0 { return false }
   // A rejected base must not disable unrelated proofs. A writable-cap
   // check alone never justifies cloning a loop or removing a range check.
-  let guards : Array[PirBceGuard] = []
+  let mut guards : Array[PirBceGuard] = []
   let mut has_range = false
+  let has_ret = pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_RETURN, "")
   for gd in candidates {
     if (g.target_wasm || has_ecb) && gd.scale == 0L { continue }
     let v = gd.base
     if v != "" {
-      // An early return can cut the scan short before a base guard pays for cloning it.
-      if pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_RETURN, "") ||
-        pe.mut_param_set.contains(v) || g.boxed_mut_vars.contains(v) ||
+      if pe.mut_param_set.contains(v) || g.boxed_mut_vars.contains(v) ||
         pir_count_var_defs_block(wm.wbody, v) != 0 ||
         pir_count_var_defs_block(LBlock::{ stmts: wm.prefix, tail: None }, v) != 0 { continue }
       match wm.extra_cond_blk {
@@ -8390,6 +8389,15 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
     }
     guards.push(gd)
     if gd.width > 0L { has_range = true }
+  }
+  if has_ret {
+    // Keep early-return `base+i` guards only when >=2 distinct valid bases share one container.
+    let mb : Map[String, String] = Map([])
+    for gd in guards { if gd.base != "" && gd.width > 0L { mb.set(gd.arr, match mb.get(gd.arr) { Some(p) if p != gd.base => "*"; Some(p) => p; None => gd.base }) } }
+    let kept : Array[PirBceGuard] = []
+    has_range = false
+    for gd in guards { if gd.base == "" || gd.width == 0L || mb.get(gd.arr) == Some("*") { kept.push(gd); if gd.width > 0L { has_range = true } } }
+    guards = kept
   }
   if !has_range { return false }
   // Prove a safe initializer within 16 straight-line statements (non-negative
