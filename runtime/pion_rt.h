@@ -317,6 +317,7 @@ void     pion_arr_sort_str(void *a);
 /* Hash Map (String or Int/Int64 keys) */
 void*    pion_map_new(int32_t val_is_obj);
 void*    pion_map_new_int(int32_t val_is_obj);
+void*    pion_map_new_cap(int32_t flags, int64_t cap);
 int64_t  pion_map_len(void *m);
 /* Keep one copy of shared fast-path primitives in size-optimized builds.
  * Speed builds retain the optimizer's original inlining policy. */

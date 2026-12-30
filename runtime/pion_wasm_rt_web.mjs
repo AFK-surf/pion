@@ -953,11 +953,17 @@ export function createPionRuntime(opts = {}) {
   };
   const pion_arr_sort_str = (a) => arrSort(a, pion_str_cmp);
 
-  function mapNew(vObj, kInt) {
-    const o = pion_alloc_uninit(32, TAG_MAP, 0n), es = rawZero(16 * 32), p = pNum(o); sync();
-    s64(p, 0); s64(p + 8, 16); s32(p + 16, vObj); s32(p + 20, kInt); s64(p + 24, pBig(es)); return o;
+  function mapNew(vObj, kInt, initCap = 16) {
+    const o = pion_alloc_uninit(32, TAG_MAP, 0n), es = initCap > 0 ? rawZero(initCap * 32) : 0, p = pNum(o); sync();
+    s64(p, 0); s64(p + 8, initCap); s32(p + 16, vObj); s32(p + 20, kInt); s64(p + 24, pBig(es)); return o;
   }
   const pion_map_new = (v) => mapNew(v, 0), pion_map_new_int = (v) => mapNew(v, 1);
+  const pion_map_new_cap = (flags, cap) => {
+    const c = typeof cap === "bigint" ? cap : BigInt(cap | 0);
+    let n = 0;
+    if (c > 0n && c <= 23488102n) { n = 16; const c10 = c * 10n; while (c10 >= BigInt(n) * 7n) n *= 2; }
+    return mapNew(flags & 1, (flags >> 1) & 1, n);
+  };
   const pion_map_len = (m) => { sync(); return g64(pNum(m)); };
   const mHash = (k, kInt) => (kInt ? hashI64(k, hashSeed, hashSeed2) : (sync(), hashBytes(u8, dv, pNum(k) + 8, Number(g64(pNum(k))), hashSeed, hashSeed2)));
   const mEq = (a, b, kInt) => (kInt ? a === b : pion_str_eq(a, b) !== 0);
@@ -1305,7 +1311,7 @@ export function createPionRuntime(opts = {}) {
       pion_arr_set, pion_arr_pop, pion_arr_copy, pion_arr_take_imm, pion_arr_extend, pion_arr_clear, pion_arr_truncate, pion_arr_reverse,
       pion_arr_join, pion_arr_sort_int, pion_arr_sort_str,
       pion_simd_i8_dot, pion_simd_i8_mv, pion_simd_f32,
-      pion_map_new, pion_map_new_int, pion_map_len, pion_map_set, pion_map_has,
+      pion_map_new, pion_map_new_cap, pion_map_new_int, pion_map_len, pion_map_set, pion_map_has,
       pion_map_get, pion_map_try_get, pion_map_remove, pion_map_clear, pion_map_copy, pion_map_keys,
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
       pion_chan_new, pion_chan_send, pion_chan_try_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,

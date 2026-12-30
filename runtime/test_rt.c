@@ -1743,6 +1743,79 @@ static void test_array_and_map(void) {
     printf("[PASS] array_and_map\n");
 }
 
+static void test_map_new_cap(void) {
+    const struct { int64_t cap; int64_t want; } cases[] = {
+        { INT64_MIN, 0 },
+        { -5, 0 },
+        { 0, 0 },
+        { 1, 16 },
+        { 11, 16 },
+        { 12, 32 },
+        { 22, 32 },
+        { 23, 64 },
+        { 1024, 2048 },
+        { 23488103, 0 },
+        { 1LL << 60, 0 },
+        { INT64_MAX, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int32_t flags = 0; flags < 4; flags++) {
+            PionMap *m = (PionMap *)pion_map_new_cap(flags, cases[i].cap);
+            assert(m->cap == cases[i].want);
+            assert(m->len == 0);
+            assert((m->entries != NULL) == (cases[i].want > 0));
+            assert(m->val_is_obj == (flags & 1));
+            assert(m->key_is_int == ((flags >> 1) & 1));
+            pion_rc_dec(m);
+        }
+    }
+    /* Stage-0 wrapper bit masking: non-0/1 val_is_obj must not leak into key_is_int. */
+    PionMap *mw0 = (PionMap *)pion_map_new(2);
+    assert(mw0->val_is_obj == 1 && mw0->key_is_int == 0 && mw0->cap == 0 && mw0->entries == NULL);
+    pion_rc_dec(mw0);
+    PionMap *mw1 = (PionMap *)pion_map_new_int(2);
+    assert(mw1->val_is_obj == 1 && mw1->key_is_int == 1 && mw1->cap == 0 && mw1->entries == NULL);
+    pion_rc_dec(mw1);
+    /* Inserting cap distinct keys into preallocated maps must perform zero reallocations. */
+    const int64_t fit_caps[] = { 11, 12, 22, 23, 1024 };
+    for (size_t ci = 0; ci < sizeof(fit_caps) / sizeof(fit_caps[0]); ci++) {
+        int64_t cap = fit_caps[ci];
+        PionMap *m = (PionMap *)pion_map_new_cap(0, cap);
+        PionMapEntry *orig = m->entries;
+        int64_t orig_cap = m->cap;
+        for (int64_t i = 0; i < cap; i++) {
+            void *k = pion_int_to_str(i);
+            pion_map_set(m, k, i + 1);
+            pion_rc_dec(k);
+        }
+        assert(m->len == cap && m->cap == orig_cap && m->entries == orig);
+        pion_rc_dec(m);
+    }
+    /* Inserting into an oversized-cap (empty fallback) map still grows normally. */
+    PionMap *fb = (PionMap *)pion_map_new_cap(0, 1LL << 60);
+    assert(fb->cap == 0 && fb->entries == NULL);
+    void *kf = pion_str_from_cstr("ok", 2);
+    pion_map_set(fb, kf, 7);
+    assert(fb->len == 1 && fb->cap == 16 && pion_map_get(fb, kf) == 7);
+    pion_rc_dec(kf);
+    pion_rc_dec(fb);
+    /* Object-value preallocated map releases values cleanly on drop. */
+    atomic_store(&g_drop_count, 0);
+    PionMap *om = (PionMap *)pion_map_new_cap(1, 16);
+    PionMapEntry *om_orig = om->entries;
+    for (int64_t i = 0; i < 16; i++) {
+        void *k = pion_int_to_str(i);
+        void *v = test_node_new(i, NULL);
+        pion_map_set(om, k, (int64_t)(uintptr_t)v);
+        pion_rc_dec(k);
+        pion_rc_dec(v);
+    }
+    assert(om->cap == 32 && om->entries == om_orig && om->len == 16);
+    pion_rc_dec(om);
+    assert(atomic_load(&g_drop_count) == 16);
+    printf("[PASS] map_new_cap\n");
+}
+
 static void test_map_try_get_and_100k(void) {
     /* Edge cases: NULL map, NULL key, empty map, NULL out_val */
     int64_t out = -999;
@@ -19475,6 +19548,7 @@ int main(int argc, char **argv) {
     test_short_str_and_hash_edges();
     test_stdlib_string_bytes_math();
     test_array_and_map();
+    test_map_new_cap();
     test_arr_ergonomics_and_double_to_str();
     test_slab_48b_and_arr_growth();
     test_arr_inline_storage();

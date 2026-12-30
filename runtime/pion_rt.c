@@ -7039,16 +7039,27 @@ static PION_NOINLINE PION_MINSIZE void pion_map_grow(PionMap *m, int64_t new_cap
     m->cap = new_cap;
 }
 
-PION_MINSIZE void *pion_map_new(int32_t val_is_obj) {
+PION_MINSIZE void *pion_map_new_cap(int32_t flags, int64_t cap) {
     PionMap *m = (PionMap *)pion_alloc((uint32_t)sizeof(PionMap), PION_TAG_MAP, pion_map_drop);
-    m->val_is_obj = val_is_obj ? 1 : 0;
+    m->val_is_obj = flags & 1;
+    m->key_is_int = (flags >> 1) & 1;
+    /* Cap table at 1 GiB (2^25 * 32 B <= 0x7FFFFFE8); max cap with cap*10 < need*7 is 23488102. */
+    if (cap > 0 && cap <= 23488102) {
+        int64_t need = 16;
+        while ((uint64_t)cap * 10ULL >= (uint64_t)need * 7ULL) {
+            need <<= 1;
+        }
+        pion_map_grow(m, need);
+    }
     return m;
 }
 
+PION_MINSIZE void *pion_map_new(int32_t val_is_obj) {
+    return pion_map_new_cap(val_is_obj ? 1 : 0, 0);
+}
+
 PION_MINSIZE void *pion_map_new_int(int32_t val_is_obj) {
-    PionMap *m = (PionMap *)pion_map_new(val_is_obj);
-    m->key_is_int = 1;
-    return m;
+    return pion_map_new_cap(val_is_obj ? 3 : 2, 0);
 }
 
 PION_MINSIZE_WHOLE int64_t pion_map_len(void *m_ptr) {
