@@ -635,6 +635,184 @@ finally:
         proc.kill()
         proc.wait(timeout=5)
 PYEOF
+    if [ "$(uname -s)" = Linux ]; then
+      _cc="${CC:-cc}"
+      cat > "$work/eagain_shim.c" <<'CEOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static ssize_t (*g_real_write)(int, const void *, size_t);
+static ssize_t (*g_real_send)(int, const void *, size_t, int);
+static _Thread_local int g_remaining_eagain;
+static _Thread_local int g_eagain_hits;
+
+void pion_test_arm_eagain(int n) {
+  g_remaining_eagain = n;
+  g_eagain_hits = 0;
+}
+
+int pion_test_eagain_hits(void) {
+  return g_eagain_hits;
+}
+
+static int should_inject_eagain(int fd, size_t count) {
+  if (g_remaining_eagain <= 0 || count == 0) {
+    return 0;
+  }
+  int fl = fcntl(fd, F_GETFL, 0);
+  int type = 0;
+  socklen_t tlen = sizeof(type);
+  if (fl >= 0 && (fl & O_NONBLOCK) &&
+      getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tlen) == 0 &&
+      type == SOCK_STREAM) {
+    g_remaining_eagain--;
+    g_eagain_hits++;
+    errno = EAGAIN;
+    return 1;
+  }
+  return 0;
+}
+
+ssize_t write(int fd, const void *buf, size_t count) {
+  ssize_t (*fn)(int, const void *, size_t) = __atomic_load_n(&g_real_write, __ATOMIC_ACQUIRE);
+  if (!fn) {
+    fn = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+    __atomic_store_n(&g_real_write, fn, __ATOMIC_RELEASE);
+  }
+  if (should_inject_eagain(fd, count)) {
+    return -1;
+  }
+  return fn(fd, buf, count);
+}
+
+ssize_t send(int fd, const void *buf, size_t count, int flags) {
+  ssize_t (*fn)(int, const void *, size_t, int) = __atomic_load_n(&g_real_send, __ATOMIC_ACQUIRE);
+  if (!fn) {
+    fn = (ssize_t (*)(int, const void *, size_t, int))dlsym(RTLD_NEXT, "send");
+    __atomic_store_n(&g_real_send, fn, __ATOMIC_RELEASE);
+  }
+  if (should_inject_eagain(fd, count)) {
+    return -1;
+  }
+  return fn(fd, buf, count, flags);
+}
+CEOF
+      "$_cc" -std=c11 -Wall -Wextra -Werror -shared -fPIC -O1 "$work/eagain_shim.c" -ldl -o "$work/eagain_shim.so" || {
+        echo "FAIL: std/tls close_notify WANT_WRITE shim compile failed" >&2
+        exit 1
+      }
+      "$_cc" -std=c11 -Wall -Wextra -Werror -shared -fPIC -O1 -pthread \
+        -I"$HERE/../../ioerr/csrc" "$HERE/../csrc/tls_openssl.c" -ldl -o "$work/tls_openssl_test.so" || {
+        echo "FAIL: std/tls tls_openssl.c compile failed" >&2
+        exit 1
+      }
+      _lp="$work/eagain_shim.so"
+      if [ -n "${LD_PRELOAD:-}" ]; then
+        _lp="$_lp:$LD_PRELOAD"
+      fi
+      LD_PRELOAD="$_lp" "$PYTHON" - "$work/eagain_shim.so" "$work/tls_openssl_test.so" \
+        "$TMP/serverclose_cert.pem" "$TMP/serverclose_key.pem" "$TLS_VERSIONS" <<'PYEOF' || { echo "FAIL: std/tls close_notify WANT_WRITE retry regression" >&2; exit 1; }
+import ctypes, socket, ssl, sys, threading, time
+shim_path, so_path, cert_path, key_path, vers_str = sys.argv[1:6]
+shim = ctypes.CDLL(shim_path)
+shim.pion_test_arm_eagain.argtypes = [ctypes.c_int]
+shim.pion_test_arm_eagain.restype = None
+shim.pion_test_eagain_hits.argtypes = []
+shim.pion_test_eagain_hits.restype = ctypes.c_int
+lib = ctypes.CDLL(so_path)
+lib.pion_tls_listen_ex.argtypes = [
+    ctypes.c_char_p, ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32), ctypes.c_char_p, ctypes.c_int32,
+]
+lib.pion_tls_listen_ex.restype = ctypes.c_int64
+lib.pion_tls_accept.argtypes = [
+    ctypes.c_int64, ctypes.POINTER(ctypes.c_int32), ctypes.c_char_p, ctypes.c_int32, ctypes.c_char_p, ctypes.c_int32,
+]
+lib.pion_tls_accept.restype = ctypes.c_void_p
+lib.pion_tls_write_ex.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p, ctypes.c_int32,
+]
+lib.pion_tls_write_ex.restype = ctypes.c_int32
+lib.pion_tls_close.argtypes = [ctypes.c_void_p]
+lib.pion_tls_close.restype = None
+lib.pion_tls_listener_close.argtypes = [ctypes.c_int64]
+lib.pion_tls_listener_close.restype = None
+
+lfd, lport = ctypes.c_int32(-1), ctypes.c_int32(0)
+err = ctypes.create_string_buffer(512)
+lh = lib.pion_tls_listen_ex(b"127.0.0.1", 0, cert_path.encode(), key_path.encode(), None,
+                            ctypes.byref(lfd), ctypes.byref(lport), err, 512)
+if lh <= 0:
+    sys.exit(f"pion_tls_listen_ex failed: {err.value!r}")
+try:
+    cases = []
+    for v in vers_str.split():
+        if v == "1.3":
+            cases.append((ssl.TLSVersion.TLSv1_3, 1))
+            cases.append((ssl.TLSVersion.TLSv1_3, 3))
+        elif v == "1.2":
+            cases.append((ssl.TLSVersion.TLSv1_2, 1))
+    if not cases:
+        sys.exit(f"no TLS versions to test: {vers_str!r}")
+    payload = b"close-notify-want-write"
+    for maxver, eagain_n in cases:
+        res = {}
+        def srv():
+            try:
+                cfd = ctypes.c_int32(-1)
+                sni = ctypes.create_string_buffer(256)
+                serr = ctypes.create_string_buffer(512)
+                h = lib.pion_tls_accept(lh, ctypes.byref(cfd), sni, 256, serr, 512)
+                if not h:
+                    res["err"] = f"accept failed: {serr.value!r}"
+                    return
+                rc = lib.pion_tls_write_ex(h, payload, len(payload), 1000, serr, 512)
+                if rc != len(payload):
+                    lib.pion_tls_close(h)
+                    res["err"] = f"write failed rc={rc}: {serr.value!r}"
+                    return
+                shim.pion_test_arm_eagain(eagain_n)
+                t0 = time.monotonic()
+                lib.pion_tls_close(h)
+                res["close_ms"] = (time.monotonic() - t0) * 1000.0
+                res["hits"] = shim.pion_test_eagain_hits()
+                shim.pion_test_arm_eagain(0)
+            except BaseException as exc:
+                res["err"] = repr(exc)
+        t = threading.Thread(target=srv)
+        t.start()
+        ctx = ssl.create_default_context(cafile=cert_path)
+        ctx.maximum_version = maxver
+        with socket.create_connection(("127.0.0.1", lport.value), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as s:
+                s.settimeout(5)
+                got = b""
+                while True:
+                    chunk = s.recv(1024)
+                    if not chunk:
+                        break
+                    got += chunk
+                neg = s.version()
+        t.join(timeout=5)
+        if t.is_alive():
+            sys.exit(f"server thread hung for {maxver.name} eagain={eagain_n}")
+        if "err" in res:
+            sys.exit(f"{maxver.name} eagain={eagain_n}: {res['err']}")
+        if res.get("hits") != eagain_n:
+            sys.exit(f"{maxver.name} eagain={eagain_n}: expected {eagain_n} EAGAIN injections, got {res.get('hits')}")
+        if got != payload:
+            sys.exit(f"{maxver.name} eagain={eagain_n}: got {len(got)} of {len(payload)} bytes")
+        if res["close_ms"] >= 2000.0:
+            sys.exit(f"{maxver.name} eagain={eagain_n}: close took {res['close_ms']:.1f}ms")
+        print(f"std/tls close_notify WANT_WRITE ({neg}, {eagain_n}x EAGAIN): ok ({res['close_ms']:.1f}ms)")
+finally:
+    lib.pion_tls_listener_close(lh)
+PYEOF
+    fi
     ;;
 esac
 

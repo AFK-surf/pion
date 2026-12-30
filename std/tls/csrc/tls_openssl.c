@@ -1508,7 +1508,32 @@ void pion_tls_close(void *h) {
   int64_t linger_until = pion_linger_now_ms() + PION_TLS_LINGER_MS;
   int linger = c->owns_fd && c->fd >= 0 && !c->io_err && pion_linger_needed(c->fd, c->client);
   if (c->ssl) {
-    SSL_shutdown(c->ssl);
+    if (!c->io_err && c->fd >= 0) {
+      for (;;) {
+        errno = 0;
+        int sh_rc = SSL_shutdown(c->ssl);
+        if (sh_rc >= 0 || SSL_get_error(c->ssl, sh_rc) != SSL_ERROR_WANT_WRITE) {
+          break;
+        }
+        int pr = 0;
+        struct pollfd p = {.fd = c->fd, .events = POLLOUT, .revents = 0};
+        for (;;) {
+          int64_t left = linger_until - pion_linger_now_ms();
+          if (left <= 0) {
+            pr = 0;
+            break;
+          }
+          pr = poll(&p, 1, (int)left);
+          if (pr < 0 && errno == EINTR) {
+            continue;
+          }
+          break;
+        }
+        if (pr <= 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+          break;
+        }
+      }
+    }
     SSL_free(c->ssl);
   }
   if (linger) {
