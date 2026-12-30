@@ -1,0 +1,164 @@
+///|
+// Structural lint rules (Wave 2):
+//   - L_RAW_HEX_PUSH: >= 16 raw `.push(0x..)` calls in one non-test callable.
+
+///|
+let LS_RAW_HEX_PUSH_LIMIT : Int = 15
+
+///|
+fn ls_is_hex_raw(raw : String) -> Bool {
+  raw.length() >= 2 && str_code_at(raw, 0) == 48 && (str_code_at(raw, 1) == 120 || str_code_at(raw, 1) == 88)
+}
+
+///|
+fn ls_is_hex_lit(e : Expr) -> Bool {
+  match e {
+    EInt(raw, _) | EInt64(raw, _) | EUInt(raw, _) | EUInt64(raw, _) => ls_is_hex_raw(raw)
+    EAs(inner, _, _) | ENamedArg(_, _, inner, _) => ls_is_hex_lit(inner)
+    _ => false
+  }
+}
+
+///|
+fn ls_emit_raw_hex(sp : Span, label : String, count : Int, out : Array[Diagnostic]) -> Unit {
+  if count <= LS_RAW_HEX_PUSH_LIMIT { return }
+  out.push(Diagnostic::{
+    file: sp.file,
+    line: sp.line,
+    col: sp.col,
+    code: "L_RAW_HEX_PUSH",
+    message: label + " has " + count.to_string() + " raw hexadecimal `.push(0x..)` calls (limit: " + LS_RAW_HEX_PUSH_LIMIT.to_string() + "); extract named constants or a declarative byte table",
+    expected: "<= " + LS_RAW_HEX_PUSH_LIMIT.to_string() + " raw `.push(0x..)` calls per callable",
+    found: count.to_string() + " raw `.push(0x..)` calls",
+    fixit: "extract named constants or a declarative byte table (e.g. `let TABLE = [0x01, ...]`)",
+    edits: [],
+    mend: "",
+    sources: [],
+    unplaced: [],
+  })
+}
+
+///|
+fn ls_count_expr(e : Expr, count_self : Bool, out : Array[Diagnostic]) -> Int {
+  match e {
+    EClosure(params, _, body, csp) => {
+      for p in params {
+        match p.default_expr { Some(de) => { let _ = ls_count_expr(de, false, out) }; None => () }
+      }
+      let c = ls_count_stmts(body, true, out)
+      ls_emit_raw_hex(csp, "closure", c, out)
+      0
+    }
+    EMethodCall(obj, m, args, _) => {
+      let mut n = ls_count_expr(obj, count_self, out)
+      if count_self && m == "push" && args.length() == 1 && ls_is_hex_lit(args[0]) { n = n + 1 }
+      for a in args { n = n + ls_count_expr(a, count_self, out) }
+      n
+    }
+    ECall(callee, args, _) => {
+      let mut n = ls_count_expr(callee, count_self, out)
+      for a in args { n = n + ls_count_expr(a, count_self, out) }
+      n
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) =>
+    ls_count_expr(x, count_self, out)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+    ls_count_expr(l, count_self, out) + ls_count_expr(r, count_self, out)
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => {
+      let mut n = 0
+      for x in xs { n = n + ls_count_expr(x, count_self, out) }
+      n
+    }
+    EStructLit(_, base, fields, _) => {
+      let mut n = match base { Some(b) => ls_count_expr(b, count_self, out); None => 0 }
+      for f in fields { n = n + ls_count_expr(f.value, count_self, out) }
+      n
+    }
+    EBlock(ss, _) => ls_count_stmts(ss, count_self, out)
+    EIf(c, ts, eo, _) => {
+      let mut n = ls_count_expr(c, count_self, out) + ls_count_stmts(ts, count_self, out)
+      match eo { Some(ee) => n = n + ls_count_expr(ee, count_self, out); None => () }
+      n
+    }
+    EMatch(s, arms, _) => {
+      let mut n = ls_count_expr(s, count_self, out)
+      let mut last_og = 0
+      for a in arms {
+        if a.or_group > 0 && a.or_group == last_og { continue }
+        last_og = a.or_group
+        match a.guard_expr { Some(g) => n = n + ls_count_expr(g, count_self, out); None => () }
+        n = n + ls_count_expr(a.body, count_self, out)
+      }
+      n
+    }
+    _ => 0
+  }
+}
+
+///|
+fn ls_count_stmts(ss : Array[Stmt], count_self : Bool, out : Array[Diagnostic]) -> Int {
+  let mut n = 0
+  for s in ss {
+    match s {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) | SExpr(init, _) | SReturn(Some(init), _) =>
+      n = n + ls_count_expr(init, count_self, out)
+      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) =>
+      n = n + ls_count_expr(l, count_self, out) + ls_count_expr(r, count_self, out)
+      SGuard(c, b, _) | SWhile(c, b, _) =>
+      n = n + ls_count_expr(c, count_self, out) + ls_count_stmts(b, count_self, out)
+      SBenchLoop(b, _) => n = n + ls_count_stmts(b, count_self, out)
+      SFor(init, c, step, b, _) =>
+      n = n + ls_count_stmts([init], count_self, out) + ls_count_expr(c, count_self, out) + ls_count_stmts([step], count_self, out) + ls_count_stmts(b, count_self, out)
+      SForRange(_, a, b, _, body, _) =>
+      n = n + ls_count_expr(a, count_self, out) + ls_count_expr(b, count_self, out) + ls_count_stmts(body, count_self, out)
+      SForIn(_, _, it, body, _) =>
+      n = n + ls_count_expr(it, count_self, out) + ls_count_stmts(body, count_self, out)
+      SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+    }
+  }
+  n
+}
+
+///|
+fn ls_check_fn(fd : FnDecl, out : Array[Diagnostic]) -> Unit {
+  for p in fd.params {
+    match p.default_expr { Some(de) => { let _ = ls_count_expr(de, false, out) }; None => () }
+  }
+  let label = if fd.receiver_type.length() > 0 {
+    "function `" + fd.receiver_type + "::" + fd.name + "`"
+  } else {
+    "function `" + fd.name + "`"
+  }
+  ls_emit_raw_hex(fd.span, label, ls_count_stmts(fd.body, true, out), out)
+}
+
+///|
+pub fn lint_check_structure(pkg : Package, out : Array[Diagnostic]) -> Unit {
+  for f in pkg.files {
+    if irc_ends_with(f.path, "_test.pion") { continue }
+    for decl in f.decls {
+      match decl {
+        DFn(fd) => ls_check_fn(fd, out)
+        DExternFn(ed) =>
+        if ed.has_body {
+          for p in ed.params {
+            match p.default_expr { Some(de) => { let _ = ls_count_expr(de, false, out) }; None => () }
+          }
+          ls_emit_raw_hex(ed.span, "function `" + ed.name + "`", ls_count_stmts(ed.body, true, out), out)
+        }
+        DImpl(id) => { for md in id.methods { ls_check_fn(md, out) } }
+        DConst(cd) => { let _ = ls_count_expr(cd.value, false, out) }
+        DStruct(sd) => {
+          for sf in sd.fields {
+            match sf.json {
+              Some(ja) => match ja.default_expr { Some(de) => { let _ = ls_count_expr(de, false, out) }; None => () }
+              None => ()
+            }
+          }
+        }
+        DTest(_) | DEnum(_) | DTrait(_) => ()
+      }
+    }
+  }
+}

@@ -1,0 +1,123 @@
+///|
+/// Unit tests for `lint_structure.pion` (Wave 2: `L_RAW_HEX_PUSH`).
+
+///|
+fn ls_test_hex_pushes(n : Int, pfx~ : String = "0x", sfx~ : String = "") -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_string("  xs.push(")
+    sb.write_string(pfx)
+    sb.write_string((i % 10).to_string())
+    sb.write_string(sfx)
+    sb.write_string(")\n")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn ls_test_codes(src : String, file~ : String = "sample.pion") -> Array[Diagnostic] {
+  let ds = lint_source_files_with_imports("app", [file], [src], [], false)
+  let out : Array[Diagnostic] = []
+  for d in ds {
+    lt_assert(
+      !(d.code.length() >= 2 && str_code_at(d.code, 0) == 69 && str_code_at(d.code, 1) == 95),
+      "unexpected error diagnostic in lint_structure fixture: " + check_result_to_json(ds),
+    )
+    if d.code == "L_RAW_HEX_PUSH" { out.push(d) }
+  }
+  out
+}
+
+///|
+test "lint_structure: L_RAW_HEX_PUSH positives and exemptions" {
+  // 16 lowercase hex pushes -> 1 diagnostic, no edit.
+  let pos16 = "pub fn emit(xs : Array[Int]) -> Unit {\n" + ls_test_hex_pushes(16) + "}\n"
+  let ds16 = ls_test_codes(pos16)
+  lt_assert(ds16.length() == 1 && ds16[0].edits.length() == 0, "expected 1 L_RAW_HEX_PUSH for 16 calls: " + check_result_to_json(ds16))
+
+  // Uppercase `0X..` and `as Byte` pass through.
+  let pos_up = "pub fn emit_u(xs : Array[Byte]) -> Unit {\n" + ls_test_hex_pushes(16, pfx="0X", sfx=" as Byte") + "}\n"
+  let dsu = ls_test_codes(pos_up)
+  lt_assert(dsu.length() == 1 && dsu[0].edits.length() == 0, "expected 1 L_RAW_HEX_PUSH for 0X.. as Byte: " + check_result_to_json(dsu))
+
+  // Trait impl method (`DImpl`) and inherent method (`DFn` with `receiver_type`).
+  let impl_src = "trait Fill { fn fill(self : Self, xs : Array[Int]) -> Unit }\nstruct Buf { data : Int }\nimpl Fill for Buf {\n  fn fill(self : Buf, xs : Array[Int]) -> Unit {\n    let _ = self\n" + ls_test_hex_pushes(16) + "  }\n}\n"
+  lt_assert(ls_test_codes(impl_src).length() == 1, "expected L_RAW_HEX_PUSH inside trait impl method")
+  let inh_src = "struct Buf2 { data : Int }\npub fn Buf2::fill(self : Buf2, xs : Array[Int]) -> Unit {\n  let _ = self\n" + ls_test_hex_pushes(16) + "}\n"
+  lt_assert(ls_test_codes(inh_src).length() == 1, "expected L_RAW_HEX_PUSH inside inherent method")
+
+  // Standalone closure counts independently.
+  let cls_pos = "pub fn make() -> (Array[Int]) -> Unit {\n  fn(xs : Array[Int]) -> Unit {\n" + ls_test_hex_pushes(16) + "  }\n}\n"
+  lt_assert(ls_test_codes(cls_pos).length() == 1, "expected L_RAW_HEX_PUSH inside closure")
+
+  // Control flow (if / match / while / for) accumulates within same callable.
+  let cf_src =
+  "pub fn cf(xs : Array[Int], flag : Bool) -> Unit {\n" +
+  "  if flag {\n" + ls_test_hex_pushes(4) + "  } else {\n" + ls_test_hex_pushes(4) + "  }\n" +
+  "  match flag { true => {\n" + ls_test_hex_pushes(4) + "  }, false => () }\n" +
+  "  for i in 0..<1 { let _ = i\n" + ls_test_hex_pushes(2) + "  }\n" +
+  "  let mut k = 0\n" +
+  "  while k < 1 { k += 1\n" + ls_test_hex_pushes(2) + "  }\n" +
+  "}\n"
+  lt_assert(ls_test_codes(cf_src).length() == 1, "expected L_RAW_HEX_PUSH across control flow")
+
+  // Boundary: 15 calls do NOT trigger.
+  let neg15 = "pub fn emit15(xs : Array[Int]) -> Unit {\n" + ls_test_hex_pushes(15) + "}\n"
+  lt_assert(ls_test_codes(neg15).length() == 0, "15 calls must not trigger L_RAW_HEX_PUSH")
+
+  // Decimal literals do NOT trigger.
+  let dec20 = "pub fn dec(xs : Array[Int]) -> Unit {\n" + ls_test_hex_pushes(20, pfx="") + "}\n"
+  lt_assert(ls_test_codes(dec20).length() == 0, "decimal pushes must not trigger L_RAW_HEX_PUSH")
+
+  // Named constants do NOT trigger.
+  let sb_c = StringBuilder()
+  sb_c.write_string("let OP_A : Int = 0x01\npub fn nc(xs : Array[Int]) -> Unit {\n")
+  let mut i = 0
+  while i < 20 { sb_c.write_string("  xs.push(OP_A)\n"); i = i + 1 }
+  sb_c.write_string("}\n")
+  lt_assert(ls_test_codes(sb_c.to_string()).length() == 0, "named constant pushes must not trigger")
+
+  // `test` block and `*_test.pion` file are exempt.
+  let tst_blk = "test \"hex\" {\n  let xs : Array[Int] = []\n" + ls_test_hex_pushes(20) + "}\n"
+  lt_assert(ls_test_codes(tst_blk).length() == 0, "test block must be exempt")
+  let tst_file = "pub fn emit_t(xs : Array[Int]) -> Unit {\n" + ls_test_hex_pushes(20) + "}\n"
+  lt_assert(ls_test_codes(tst_file, file="enc_test.pion").length() == 0, "*_test.pion must be exempt")
+
+  // Top-level declarative byte table `DConst` is exempt.
+  let tbl = "let TABLE : Array[Int] = [\n  0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,\n  0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,\n]\npub fn tbl_len() -> Int { TABLE.length() }\n"
+  lt_assert(ls_test_codes(tbl).length() == 0, "top-level DConst byte table must be exempt")
+
+  // Outer 10 + inner closure 10 do NOT add up across closure boundary.
+  let split_cls =
+  "pub fn split(xs : Array[Int]) -> () -> Unit {\n" +
+  ls_test_hex_pushes(10) +
+  "  fn() -> Unit {\n" + ls_test_hex_pushes(10) + "  }\n}\n"
+  lt_assert(ls_test_codes(split_cls).length() == 0, "outer 10 + closure 10 must not sum across boundary")
+
+  // Or-pattern arms sharing a body or guard count only once.
+  let or_pat = "0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15"
+  let og_body = "pub fn ogb(n : Int, xs : Array[Int]) -> Unit {\n  match n {\n    " + or_pat + " => xs.push(0x01)\n    _ => ()\n  }\n}\n"
+  lt_assert(ls_test_codes(og_body).length() == 0, "or-pattern shared body must count once")
+  let og_guard = "pub fn ogg(n : Int, xs : Array[Int]) -> Unit {\n  match n {\n    " + or_pat + " if { xs.push(0x01); true } => ()\n    _ => ()\n  }\n}\n"
+  lt_assert(ls_test_codes(og_guard).length() == 0, "or-pattern shared guard must count once")
+
+  // Two distinct match arms with 8 pushes each sum to 16 -> 1 diagnostic.
+  let arm88 = "pub fn a88(n : Int, xs : Array[Int]) -> Unit {\n  match n {\n    0 => {\n" + ls_test_hex_pushes(8) + "    }\n    _ => {\n" + ls_test_hex_pushes(8) + "    }\n  }\n}\n"
+  lt_assert(ls_test_codes(arm88).length() == 1, "two separate match arms (8+8) must trigger L_RAW_HEX_PUSH")
+
+  // Bodied extern "C" fn with 16 pushes triggers; bodyless extern does not.
+  let ext_body = "pub extern \"C\" fn ext_emit(xs : Array[Int]) -> Unit {\n" + ls_test_hex_pushes(16) + "}\n"
+  lt_assert(ls_test_codes(ext_body).length() == 1, "bodied extern fn with 16 pushes must trigger")
+  let ext_decl = "extern \"C\" fn ext_noop(n : Int) -> Int = \"ext_noop\"\npub fn call_ext() -> Int { unsafe { ext_noop(1) } }\n"
+  lt_assert(ls_test_codes(ext_decl).length() == 0, "bodyless extern fn must not trigger")
+
+  // Explicit closure inside top-level DConst triggers independently.
+  let const_cls = "let EMITTER : (Array[Int]) -> Unit = fn(xs : Array[Int]) -> Unit {\n" + ls_test_hex_pushes(16) + "}\npub fn use_em(xs : Array[Int]) -> Unit { EMITTER(xs) }\n"
+  lt_assert(ls_test_codes(const_cls).length() == 1, "closure inside DConst must trigger L_RAW_HEX_PUSH")
+
+  // Outer 16 + inner closure 16 emit 2 separate diagnostics.
+  let both16 = "pub fn both(xs : Array[Int]) -> () -> Unit {\n" + ls_test_hex_pushes(16) + "  fn() -> Unit {\n" + ls_test_hex_pushes(16) + "  }\n}\n"
+  lt_assert(ls_test_codes(both16).length() == 2, "outer 16 + closure 16 must emit 2 diagnostics")
+}

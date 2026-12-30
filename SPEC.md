@@ -4073,7 +4073,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Nothing is cached: every run translates again.
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 36 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
+- Built-in independent linter enforcing 37 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
@@ -4230,11 +4230,14 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     (b) `arr.index_of(x).is_some()` / `.is_none()` on checked `Array`, `FixedArray`, or `ImmArray` simplify to `arr.contains(x)` / `!arr.contains(x)`.
   - `L_MAP_CONTAINS_THEN_GET` (no edit): `if m.contains(k) { ... m.get(k) ... }` or `if !m.contains(k) { ... } else { ... m.get(k) ... }` on checked `Map[K, V]` with pure path `m` and pure path or literal `k`, reported only when `m.get(k)` is reached along a provably pure, alias-free, unshadowed prefix (stopping at any unknown call, write, `m` escape, branch/match body, guard, loop, or rebinding);
     use `if m.get(k) is Some(v) { ... }` or `match m.get(k) { ... }`.
+  - `L_RAW_HEX_PUSH` (no edit): a non-test function, method, or closure (counted independently across closure boundaries) containing `>= 16` raw `.push(0x..)` / `.push(0X..)` calls (peeling `as` casts and named argument wrappers);
+    `test`/`bench` blocks, `*_test.pion` files, top-level `let` byte tables, and parameter default expressions (excluding explicit closures inside them) are exempt.
+    Extract named constants or a declarative byte table.
   - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
       `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
-  - Executable `before`/`after` examples for all 36 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 37 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 #### 5.6.1 Unsafe migration and audit
 

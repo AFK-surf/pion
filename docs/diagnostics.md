@@ -1725,7 +1725,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 36 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 37 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -2563,6 +2563,42 @@ pub fn fetch_or_zero(m : Map[String, Int], k : String) -> Int {
     Some(v) => v + 1
     None => 0
   }
+}
+```
+
+### L_RAW_HEX_PUSH
+
+Extract named constants or a byte table instead of 16+ `.push(0x..)` calls.
+
+```pion before
+pub fn emit(xs : Array[Int]) -> Unit {
+  xs.push(0x01)
+  xs.push(0x02)
+  xs.push(0x03)
+  xs.push(0x04)
+  xs.push(0x05)
+  xs.push(0x06)
+  xs.push(0x07)
+  xs.push(0x08)
+  xs.push(0x09)
+  xs.push(0x0a)
+  xs.push(0x0b)
+  xs.push(0x0c)
+  xs.push(0x0d)
+  xs.push(0x0e)
+  xs.push(0x0f)
+  xs.push(0x10)
+}
+```
+
+```pion after
+let HEADER : Array[Int] = [
+  0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+  0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+]
+
+pub fn emit(xs : Array[Int]) -> Unit {
+  xs.extend(HEADER)
 }
 ```
 
