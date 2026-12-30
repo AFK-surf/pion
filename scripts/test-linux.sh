@@ -1725,6 +1725,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/extern_fn_value/run_e2e.sh" "$PIONC"  
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p49b_hash_seed/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p50c_xpkg_inline/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p54b_container_overflow/run_e2e.sh" "$PIONC"  # shard 1
+# Non-escaping empty Array 64 B stack header (native, zero heap alloc, MT + ASan/LSan + profile=alloc).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/stack_empty_array/run_e2e.sh" "$PIONC"  # shard 1
 E2E
 export ROOT_DIR PIONC ORIG_PATH OUT_DIR STATION_LIB_PATH
 if [ -n "$E2E_SHARD" ]; then

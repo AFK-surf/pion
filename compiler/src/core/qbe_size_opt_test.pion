@@ -4677,3 +4677,153 @@ test "pir sroa: local mut POD struct scalar replacement and flags=2 stack slot" 
     }
   }
 }
+
+///|
+test "pir sroa: non-escaping empty Array 64 B stack header and escape safety" {
+  let src =
+    #|val struct Pod2 { a : Int; b : Int }
+    #|val struct Rc2 { n : Int; s : String }
+    #|struct BoxObj { x : Int }
+    #|fn take_arr(xs : Array[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut s = 0
+    #|  while i < 40 {
+    #|    xs.push(i)
+    #|    s = s + xs[i]
+    #|    i = i + 1
+    #|  }
+    #|  s + xs.length()
+    #|}
+    #|pub fn stk_int(n : Int) -> Int {
+    #|  let xs : Array[Int] = []
+    #|  let mut i = 0
+    #|  while i < n { xs.push(i); i = i + 1 }
+    #|  xs.length()
+    #|}
+    #|pub fn stk_byte(n : Int) -> Int {
+    #|  let xs : Array[Byte] = Array::new()
+    #|  let mut i = 0
+    #|  while i < n { xs.push((i & 255).to_byte()); i = i + 1 }
+    #|  xs.length()
+    #|}
+    #|pub fn stk_str(n : Int) -> Int {
+    #|  let xs : Array[String] = Array::with_capacity(0)
+    #|  let mut i = 0
+    #|  while i < n { xs.push("ab"); i = i + 1 }
+    #|  xs.length()
+    #|}
+    #|pub fn stk_pod2(n : Int) -> Int {
+    #|  let xs : Array[Pod2] = []
+    #|  let mut i = 0
+    #|  while i < n { xs.push(Pod2::{ a: i, b: i + 1 }); i = i + 1 }
+    #|  xs.length()
+    #|}
+    #|pub fn stk_rc2(n : Int) -> Int {
+    #|  let xs : Array[Rc2] = []
+    #|  let mut i = 0
+    #|  while i < n { xs.push(Rc2::{ n: i, s: "x" }); i = i + 1 }
+    #|  xs.length()
+    #|}
+    #|pub fn stk_loop_hoist(n : Int) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let xs : Array[Int] = []
+    #|    xs.push(i)
+    #|    acc = acc + xs.length()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn stk_early_ret(flag : Bool) -> Int {
+    #|  let xs : Array[String] = []
+    #|  if flag { return 1 }
+    #|  xs.push("ok")
+    #|  xs.length()
+    #|}
+    #|pub fn esc_ret() -> Array[Int] {
+    #|  let xs : Array[Int] = []
+    #|  xs.push(1)
+    #|  xs
+    #|}
+    #|pub fn esc_alias(flag : Bool) -> Int {
+    #|  let xs : Array[Int] = []
+    #|  let ys = xs
+    #|  let zs = if flag { xs } else { ys }
+    #|  zs.push(1)
+    #|  zs.length()
+    #|}
+    #|pub fn esc_nested() -> Int {
+    #|  let xs : Array[Int] = []
+    #|  let outer = [xs]
+    #|  outer.length()
+    #|}
+    #|pub fn esc_push_into(outer : Array[Array[Int]]) -> Int {
+    #|  let xs : Array[Int] = []
+    #|  outer.push(xs)
+    #|  outer.length()
+    #|}
+    #|pub fn stk_outer_heap_inner() -> Int {
+    #|  let xs : Array[Int] = []
+    #|  let outer : Array[Array[Int]] = []
+    #|  outer.push(xs)
+    #|  outer.length()
+    #|}
+    #|pub fn esc_callee() -> Int {
+    #|  let xs : Array[Int] = []
+    #|  take_arr(xs)
+    #|}
+    #|pub fn esc_clo() -> () -> Int {
+    #|  let xs : Array[Int] = []
+    #|  fn() -> Int { xs.length() }
+    #|}
+    #|pub fn esc_mut() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs = [1]
+    #|  xs.length()
+    #|}
+    #|pub fn esc_cap4() -> Int {
+    #|  let xs : Array[Int] = Array::with_capacity(4)
+    #|  xs.length()
+    #|}
+    #|pub fn esc_phys_eq() -> Bool {
+    #|  let xs : Array[Int] = []
+    #|  let ys : Array[Int] = []
+    #|  physical_equal(xs, ys)
+    #|}
+    #|pub fn esc_imm() -> Int {
+    #|  let xs : ImmArray[Int] = ImmArray::new()
+    #|  xs.length()
+    #|}
+    #|pub fn esc_box() -> Int {
+    #|  let xs : Array[BoxObj] = []
+    #|  xs.push(BoxObj::{ x: 1 })
+    #|  xs.length()
+    #|}
+  let app = qso_chk("sarr", src, [], [])
+  let stk_fns = ["stk_int", "stk_byte", "stk_str", "stk_pod2", "stk_rc2", "stk_loop_hoist", "stk_early_ret"]
+  let esc_fns = ["esc_ret", "esc_alias", "esc_nested", "esc_push_into", "esc_callee", "esc_clo", "esc_mut", "esc_cap4", "esc_phys_eq", "esc_imm"]
+  let ssa_n = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, [], false, "", "", false).ssa
+  let ssa_w = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, [], true, "wasm32", "", false).ssa
+  for name in stk_fns {
+    let f = qso_extract_fn(ssa_n, "$pion_pkg_sarr_fn_" + name)
+    assert_true(f.length() > 0, "missing " + name)
+    assert_true(!f.contains("pion_arr_new"), name + " must not call pion_arr_new:\n" + f)
+    assert_true(f.contains("alloc8 64") && f.contains("562962838323201") && f.contains("pion_arr_drop"), name + " must emit 64B stack header + pion_arr_drop:\n" + f)
+    let fw = qso_extract_fn(ssa_w, "$pion_pkg_sarr_fn_" + name)
+    assert_true(fw.contains("pion_arr_new") && !fw.contains("562962838323201"), name + " wasm32 must stay on pion_arr_new:\n" + fw)
+  }
+  let fb = qso_extract_fn(ssa_n, "$pion_pkg_sarr_fn_esc_box")
+  assert_true(!fb.contains("pion_arr_new") && fb.contains("562962838323201"), "non-escaping Array[BoxObj] must use stack header:\n" + fb)
+  let fohi = qso_extract_fn(ssa_n, "$pion_pkg_sarr_fn_stk_outer_heap_inner")
+  assert_true(fohi.contains("pion_arr_new") && fohi.contains("562962838323201"), "outer stack + inner heap expected:\n" + fohi)
+  let fh = qso_extract_fn(ssa_n, "$pion_pkg_sarr_fn_stk_loop_hoist")
+  let first_alloc = fh.index_of("alloc8 64")
+  let first_jmp = fh.index_of("jmp ")
+  assert_true(first_alloc >= 0 && (first_jmp < 0 || first_alloc < first_jmp), "alloc8 64 must be hoisted to entry block:\n" + fh)
+  for name in esc_fns {
+    let f = qso_extract_fn(ssa_n, "$pion_pkg_sarr_fn_" + name)
+    assert_true(f.length() > 0, "missing " + name)
+    assert_true(f.contains("pion_arr_new") && !f.contains("562962838323201"), name + " must stay on pion_arr_new:\n" + f)
+  }
+}

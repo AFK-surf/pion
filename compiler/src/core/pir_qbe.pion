@@ -830,6 +830,27 @@ fn pir_emit_rc_drop_var(pe : PirEmit, rv : PirRcVar, zero_slots : Bool) -> Unit 
   } else if rv.name == "__sstrbuf" {
     pir_ensure_sstrbuf_helper(g, 1)
     qbe_emit3(g, "call $__pion_sb_stack_drop(l ", rv.reg_or_slot, ")")
+  } else if rv.name == "__sarr_pod" || rv.name == "__sarr_obj" {
+    let (dpp, dp, inl, ni, nn, sp) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+    let (l_drop, l_end) = (qbe_lbl(g, "pir_sad"), qbe_lbl(g, "pir_sae"))
+    qbe_emit4(g, dpp, " =l add ", rv.reg_or_slot, ", 24")
+    qbe_emit3(g, dp, " =l loadl ", dpp)
+    qbe_emit4(g, inl, " =l add ", rv.reg_or_slot, ", 32")
+    qbe_emit5(g, ni, " =w cnel ", dp, ", ", inl)
+    qbe_emit4(g, nn, " =w cnel ", dp, ", 0")
+    qbe_emit5(g, sp, " =w and ", ni, ", ", nn)
+    let need = if rv.name == "__sarr_obj" {
+      let (ln, nl, nd) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+      qbe_emit3(g, ln, " =l loadl ", rv.reg_or_slot)
+      qbe_emit4(g, nl, " =w cnel ", ln, ", 0")
+      qbe_emit5(g, nd, " =w or ", nl, ", ", sp)
+      nd
+    } else { sp }
+    qbe_emit_term_jnz(g, need, l_drop, l_end)
+    qbe_emit_lbl(g, l_drop)
+    qbe_emit3(g, "call $pion_arr_drop(l ", rv.reg_or_slot, ")")
+    qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_end)
   } else if rv.name == "__sstrbuf_dyn" {
     if !g.prof_sites {
       pir_ensure_sstrbuf_helper(g, 2)
@@ -4724,7 +4745,7 @@ fn pir_emit_ret_epilogue(pe : PirEmit, ret_reg : String, slot_ret_ty : Ty, moved
     for m in moved {
       if m.0 == 0 && m.1 < share_n { share_n = m.1 }
     }
-    if (share_n >= 2 || (share_n == 1 && (sc0[0].name == "__sstrbuf" || sc0[0].name == "__sstrbuf_dyn"))) && (pe.rc_scopes.length() >= 2 || pe.ret_epis.length() > 0) {
+    if (share_n >= 2 || (share_n == 1 && (sc0[0].name == "__sstrbuf" || sc0[0].name == "__sstrbuf_dyn" || sc0[0].name == "__sarr_pod" || sc0[0].name == "__sarr_obj"))) && (pe.rc_scopes.length() >= 2 || pe.ret_epis.length() > 0) {
       if ret_reg.length() > 0 {
         if pe.ret_slot.length() == 0 {
           pe.ret_slot = qbe_alloc_slot(g)
@@ -6375,6 +6396,13 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
               }
             }
             pir_bind_var(pe, name, ty, sb)
+          }
+          _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_is_stack_empty_arr_expr(g, ty, e) && pe.rc_scopes.length() > 0 => {
+            let el = match subst_ty(ty, g.cur_type_subst) { TArray(e0) => e0; _ => TInt }
+            let (s, has_obj) = pir_emit_stack_empty_arr_init(g, el)
+            g.immortal_regs.set(s, true)
+            pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: if has_obj { "__sarr_obj" } else { "__sarr_pod" }, ty: ty, is_slot: false, reg_or_slot: s })
+            pir_bind_var(pe, name, ty, s)
           }
           _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_can_stack_alloc_agg(g, e) => {
             let av = pir_emit_stack_agg_val(pe, e, false, [])

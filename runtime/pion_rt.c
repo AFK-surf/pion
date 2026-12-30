@@ -3039,7 +3039,7 @@ PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
 }
 
 #ifdef PION_PROF
-static void pion_arr_drop(void *payload);
+void pion_arr_drop(void *payload);
 static void pion_strbuf_drop(void *payload);
 /* An Array is allocated without a drop_fn when empty or holding inline scalars
  * and gains pion_arr_drop when it grows a separate buffer: key every Array by
@@ -6395,7 +6395,7 @@ static PION_NOINLINE PION_MINSIZE void pion_arr_drop_mt(PionArray *a) {
 }
 #endif
 
-static PION_HOT void pion_arr_drop(void *payload) {
+PION_HOT void pion_arr_drop(void *payload) {
     PionArray *a = (PionArray *)payload;
 #if !defined(PION_PROF)
     if (a->elem_is_obj == 1 && a->elem_stride <= 8 && a->len > 0) {
@@ -6489,6 +6489,8 @@ static PION_HOT void pion_arr_drop(void *payload) {
                            (pion_hdr(a)->flags & PION_FLAG_FROZEN) != 0);
     }
     a->data = NULL;
+    a->len = 0;
+    a->cap = 0;
 }
 
 static PION_NOINLINE PION_MINSIZE void pion_arr_reserve(PionArray *a, int64_t min_cap) {

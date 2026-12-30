@@ -31,8 +31,8 @@ struct Item {
 }
 
 fn make_and_drop(n : Int) -> Int {
-  let items : Array[Item] = []
-  let aliases : Array[String] = []
+  let items : Array[Item] = Array::with_capacity(1)
+  let aliases : Array[String] = Array::with_capacity(1)
   let mut i = 0
   while i < n {
     let s = "item_" + i.to_string()
