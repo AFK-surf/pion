@@ -7670,6 +7670,32 @@ static void test_fs_lstat_kind(void) {
             pion_rc_dec(ps);
         }
     }
+    /* pion_cli_sha256_slice_hex: bounds checks, empty EOF, misaligned slices, no aliasing */
+    {
+        extern const char *pion_cli_sha256_slice_hex(const void *data, int64_t data_len,
+                                                     int64_t off, int64_t len);
+        static const char EMPTY_SHA[] = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        const char *s0 = pion_cli_sha256_slice_hex(NULL, 0, 0, 0);
+        assert(s0 && strcmp(s0, EMPTY_SHA) == 0);
+        const char *se = pion_cli_sha256_slice_hex(pat, 10, 10, 0);
+        assert(se && strcmp(se, EMPTY_SHA) == 0);
+        assert(pion_cli_sha256_slice_hex(NULL, 0, 0, 1) == NULL);
+        assert(pion_cli_sha256_slice_hex(pat, -1, 0, 0) == NULL);
+        assert(pion_cli_sha256_slice_hex(pat, 10, -1, 0) == NULL);
+        assert(pion_cli_sha256_slice_hex(pat, 10, 0, -1) == NULL);
+        assert(pion_cli_sha256_slice_hex(pat, 10, 11, 0) == NULL);
+        assert(pion_cli_sha256_slice_hex(pat, 10, 5, 6) == NULL);
+        assert(pion_cli_sha256_slice_hex(pat, 10, INT64_MAX, 1) == NULL);
+        for (size_t off = 0; off <= 7; off++) {
+            size_t sub_len = 4096 + off * 19;
+            void *ref_s = pion_str_from_cstr((const char *)(pat + off), (int64_t)sub_len);
+            void *ref = pion_sha256_hex(ref_s);
+            const char *got_s = pion_cli_sha256_slice_hex(pat, (int64_t)(off + sub_len + 3), (int64_t)off, (int64_t)sub_len);
+            assert(got_s && memcmp(got_s, ((PionString *)ref)->data, 64) == 0 && got_s[64] == '\0');
+            pion_rc_dec(ref);
+            pion_rc_dec(ref_s);
+        }
+    }
     /* pion_cli_sha256_framed_files: empty, single/multi (embedded NUL keys,
      * raw 0x80..0xFF bytes, boundaries 0..65537), and malformed/invalid rejection */
     {

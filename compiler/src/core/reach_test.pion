@@ -3060,3 +3060,50 @@ test "reach: grouped multi-unit lookup, dup/corrupt fail-closed, cross-chunk ini
     Ok(_) => panic("monolith mode must still reject exported/cross-unit test fn")
   }
 }
+
+///|
+test "reach: hash_slice matches hash_str and scc_canon dedups weak copies and preserves purity" {
+  let ssa = "export function $helper() {\n@start\n ret\n}\n"
+  let enc = reach_encode_unit(reach_scan_ssa(ssa, "k_hs"))
+  let mut calls = 0
+  let hs = fn(s : String, a : Int, b : Int) -> String {
+    calls = calls + 1
+    reach_sha256_hex(slice_str(s, a, b))
+  }
+  let d1 = match reach_decode_unit(enc, "k_hs") { Ok(v) => v; Err(e) => panic(e) }
+  let d2 = match reach_decode_unit(enc, "k_hs", hash_slice=Some(hs)) { Ok(v) => v; Err(e) => panic(e) }
+  assert_eq(calls, 1)
+  assert_eq(d1.obj_key, d2.obj_key)
+  assert_eq(d1.nodes.length(), d2.nodes.length())
+  assert_eq(d1.nodes[0].body_hash, d2.nodes[0].body_hash)
+
+  // Three identical weak copies (pure & impure) called from one test must hash identically to one copy.
+  let w_pure = "weak function $wp() {\n@start\n ret\n}\n"
+  let w_imp = "weak function $wi() {\n@start\n call $ext_impure_io()\n ret\n}\n"
+  let t0 = reach_test_fn_sym_single("t0")
+  let t_ssa = "function $" + t0 + "() {\n@start\n call $wp()\n call $wi()\n ret\n}\n"
+  let one = reach_compute_pkg_fingerprints(
+    [
+      ReachBoundUnit::{ stable_pkg_id: "d0", logical_unit_id: "u", chunk_idx: 0, unit: reach_scan_ssa(w_pure + w_imp, "k0") },
+      ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(t_ssa, "kt") },
+    ], 1, ["t0"], false, [], false,
+  )
+  let three = reach_compute_pkg_fingerprints(
+    [
+      ReachBoundUnit::{ stable_pkg_id: "d0", logical_unit_id: "u", chunk_idx: 0, unit: reach_scan_ssa(w_pure + w_imp, "k0") },
+      ReachBoundUnit::{ stable_pkg_id: "d1", logical_unit_id: "u", chunk_idx: 0, unit: reach_scan_ssa(w_pure + w_imp, "k1") },
+      ReachBoundUnit::{ stable_pkg_id: "d2", logical_unit_id: "u", chunk_idx: 0, unit: reach_scan_ssa(w_pure + w_imp, "k2") },
+      ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(t_ssa, "kt") },
+    ], 3, ["t0"], false, [], false,
+  )
+  match (one, three) {
+    (Ok(r1), Ok(r3)) => {
+      assert_eq(r1.test_fps[0], r3.test_fps[0])
+      assert_eq(r1.test_pure[0], false)
+      assert_eq(r3.test_pure[0], false)
+      assert_eq(r1.impure_reason, "ext:ext_impure_io")
+      assert_eq(r3.impure_reason, "ext:ext_impure_io")
+    }
+    _ => panic("weak dedup fingerprint check failed")
+  }
+}
