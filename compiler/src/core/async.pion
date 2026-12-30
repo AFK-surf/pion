@@ -171,7 +171,10 @@ fn check_async_sig(tc : TypeChecker, params : Array[Param], ptys : Array[Ty], re
         TError => true
         _ => false
       }
-      if !ok || p.is_mut || p.is_into || p.is_move || p.label_kind != 0 || p.default_expr is Some(_) {
+      let other = if p.is_mut { "mut" } else if p.is_into { "into" } else if p.is_move { "move" } else { "" }
+      if other != "" {
+        async_err(tc, p.span, "`async " + p.name + "` cannot be `" + other + "` too", "`async " + p.name + " : (R) -> Unit`", "`" + other + "`", "remove `" + other + "`")
+      } else if !ok || p.label_kind != 0 || p.default_expr is Some(_) {
         async_err(tc, p.span, "`async " + p.name + "` must be a required callback taking at most one value", "`async " + p.name + " : (R) -> Unit`", ty_to_string(ptys[i]), "declare `async " + p.name + " : (R) -> Unit`")
       }
       for q in params {
@@ -575,10 +578,12 @@ fn tc_unless_missed(tc : TypeChecker, ty : Ty, sp : Span) -> Ty {
 }
 
 ///|
-/// What the callback of the `.await` that is checked takes: `ty`, and of what that leaves unknown, what is wanted there.
-fn await_filled(tc : TypeChecker, ty : Ty) -> Ty {
-  match tc.await_expected {
-    Some(e) if ty_has_unresolved(ty) && ty_compat(ty, e) => ty_fill_unresolved(ty, e)
+/// The callback of an awaited literal, `ty` by its uses in there: what they leave unknown, the type wanted of the `.await` shows.
+fn await_lit_ty(tc : TypeChecker, ty : Ty) -> Ty {
+  guard tc.await_expected is Some(want) else { return ty }
+  match ty {
+    TFn(ks, TUnit) if ks.length() == 1 => TFn([ty_fill_unresolved(ks[0], want)], TUnit)
+    TError if !(want is TUnit || want is TError) => async_k_ty(want)
     _ => ty
   }
 }
@@ -588,8 +593,7 @@ fn await_filled(tc : TypeChecker, ty : Ty) -> Ty {
 fn await_hole_ty(tc : TypeChecker, sp : Span, expected : Option[Ty]) -> Ty {
   let key = span_idx_intern_base(tc.span_idx, sp)
   let ty = match expected {
-    Some(TFn(ps, TUnit)) if ps.length() == 0 => TFn([], TUnit)
-    Some(TFn(ps, TUnit)) if ps.length() == 1 => TFn([await_filled(tc, ps[0])], TUnit)
+    Some(TFn(ps, TUnit)) if ps.length() <= 1 => TFn(ps, TUnit)
     Some(TError) | None => TError
     Some(t) => {
       async_err(tc, sp, "the awaited callback has type `" + ty_to_string(t) + "`", "`(R) -> Unit` or `() -> Unit`", ty_to_string(t), "await a callback that takes at most one value (pass a tuple or struct for more)")
@@ -646,8 +650,11 @@ fn await_names_field(tc : TypeChecker, ty : Ty, sp : Span, mark : Int) -> Bool {
 /// What else to say where a function that is `found` calls back with nothing and the one `want`ed does with a
 /// value, as for an async closure that gives `Unit` to a generic `f : ((T) -> Unit) -> Unit`.
 fn no_value_hint(found : Ty, want : Ty) -> String {
-  let takes = fn(t : Ty) { if t is TFn(ps, TUnit) && ps.length() > 0 && ps[ps.length() - 1] is TFn(ks, TUnit) { ks.length() } else { -1 } }
-  if takes(found) == 0 && takes(want) == 1 { "; an async closure that gives `Unit` calls back with nothing: let it give a value, as `true`" } else { "" }
+  guard found is TFn(ps, TUnit) && want is TFn(ws, TUnit) && ps.length() == ws.length() && ps.length() > 0 else { return "" }
+  let at = ps.length() - 1
+  guard ps[at] is TFn(gives, TUnit) && ws[at] is TFn(takes, TUnit) && gives.length() == 0 && takes.length() == 1 else { return "" }
+  for i in 0..<at { if !ty_compat(ws[i], ps[i]) { return "" } }
+  "; it calls back with nothing, as an async closure that gives `Unit` does: let it give a value, as `true`"
 }
 
 ///|

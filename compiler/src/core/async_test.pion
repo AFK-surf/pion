@@ -90,7 +90,16 @@ test "async: errors and where they are reported" {
   )
   as_err("`mut` beside an `async` callback", "fn f(mut n : Int, async k : (Int) -> Unit) -> Unit { n = 1; k(n) }\n", 1, 6, "E_ASYNC")
   as_err("a result beside an `async` callback", "fn f(async k : (Int) -> Unit) -> String { k(1); \"\" }\n", 1, 1, "E_ASYNC")
-  as_err("`async into`", "fn f(async into k : (Int) -> Unit) -> Unit { k(1) }\n", 1, 6, "E_ASYNC")
+  for m in ["into", "mut", "move"] {
+    for w in ["async " + m, m + " async"] {
+      let (_, js, ds) = check_one("fn f(" + w + " k : (Int) -> Unit) -> Unit { k(1) }\n")
+      assert_true(ds.length() == 1 && ds[0].code == "E_ASYNC" && ds[0].col == 6 && ds[0].fixit == "remove `" + m + "`", w + ": " + js)
+    }
+  }
+  as_err("two modifiers beside `async`", "fn f(async mut move k : (Int) -> Unit) -> Unit { k(1) }\n", 1, 16, "E_PARSE")
+  as_err("two times `async`", "fn f(mut async async k : (Int) -> Unit) -> Unit { k(1) }\n", 1, 22, "E_PARSE")
+  as_err("`async` on both sides of `mut`", "fn f(async mut async k : (Int) -> Unit) -> Unit { k(1) }\n", 1, 22, "E_PARSE")
+  as_ok("names that are no modifiers", "fn f(async into : (Int) -> Unit) -> Unit { into(1) }\nfn g(async async : (Int) -> Unit) -> Unit { async(1) }\nfn h(mut async : Int) -> Unit { async = 2; ignore(async) }\n")
   as_err("`async into` for an `async fn`", "trait P { async fn f(self : Self) -> Int }\nstruct S { n : Int }\nimpl P for S {\n  fn f(self : S, async into k : (Int) -> Unit) -> Unit { k(self.n) }\n}\n", 4, 18, "E_ASYNC")
   as_err("two `async` callbacks", "fn f(async a : (Int) -> Unit, async b : (Int) -> Unit) -> Unit { a(1); b(1) }\n", 1, 31, "E_ASYNC")
   as_err("`async fn` with an `async` callback", "async fn f(x : Int, async k : (Int) -> Unit) -> Int { k(x); x }\n", 1, 21, "E_ASYNC")
@@ -531,17 +540,24 @@ test "async: no error names the callback an `async fn` hides" {
 
 ///|
 test "async: a hint that writes a call out waits for it" {
-  let head = "struct S { n : Int }\nasync fn S::load(self : S, n : Int, by~ : Int, at? : Int) -> Int { let _ = at  n + by }\nfn S::old(self : S, async k : (Int) -> Unit) -> Unit { k(1) }\nasync fn may(p? : Int) -> Int { p.unwrap_or(0) }\nfn run[T](f : ((T) -> Unit) -> Unit) -> Unit { f(fn(_) { () }) }\n"
+  let head = "struct S { n : Int }\nasync fn S::load(self : S, n : Int, by~ : Int, at? : Int) -> Int { let _ = at  n + by }\nfn S::old(self : S, async k : (Int) -> Unit) -> Unit { k(1) }\nasync fn may(p? : Int) -> Int { p.unwrap_or(0) }\nfn run[T](f : ((T) -> Unit) -> Unit) -> Unit { f(fn(_) { () }) }\nfn two(n : Int, k : () -> Unit) -> Unit { if n > 0 { k() } }\n"
   for c in [
     ("s.load", "`load` is a method: call it, `s.load(n, by=by).await`, or pass on `async fn(n, by) { s.load(n, by=by).await }`"),
     ("s.old", "`old` is a method: call it, `s.old().await`, or pass on `async fn() { s.old().await }`"),
     ("may(p?=4).await", "write `p=...`: `p?=` hands on a value that is an `Option` already"),
-    ("run(async fn() { let _ = s.old().await })", "pass a value of type `((T) -> Unit) -> Unit`; an async closure that gives `Unit` calls back with nothing: let it give a value, as `true`"),
+    ("run(async fn() { let _ = s.old().await })", "pass a value of type `((T) -> Unit) -> Unit`; it calls back with nothing, as an async closure that gives `Unit` does: let it give a value, as `true`"),
+    ("run(fn(k : () -> Unit) { k() })", "pass a value of type `((T) -> Unit) -> Unit`; it calls back with nothing, as an async closure that gives `Unit` does: let it give a value, as `true`"),
+    ("run(two)", "pass a value of type `((T) -> Unit) -> Unit`"),
     // The hidden callback is no name to suggest.
     ("asynck", "declare `asynck` before use"),
   ] {
     let (_, js, ds) = check_one(head + "async fn f(s : S) -> Unit { let _ = " + c.0 + " }\n")
     assert_true(ds.length() == 1 && ds[0].fixit == c.1, c.0 + ": " + js)
+  }
+  // Not where a value would not help: another type comes before the callback, nothing does, or the callback takes two.
+  for c in [("(String, (T) -> Unit)", "two"), ("(String, (T) -> Unit)", "late"), ("((T, T) -> Unit)", "late")] {
+    let (_, js, ds) = check_one("fn on[T](f : " + c.0 + " -> Unit) -> Unit { ignore(f) }\nfn two(n : Int, k : () -> Unit) -> Unit { if n > 0 { k() } }\nfn late(k : () -> Unit) -> Unit { k() }\nfn f() -> Unit { on(" + c.1 + ") }\n")
+    assert_true(ds.length() == 1 && ds[0].fixit == "pass a value of type `" + c.0 + " -> Unit`", c.1 + ": " + js)
   }
   // A method that takes no value is called by its path. That edit is certain where the call waits, or need not, and all else is there.
   for c in [("make().await", "make().await", "machine"), ("make()", "make().await", "maybe"), ("make(1).await", "make().await", "maybe"), ("make(1)", "make().await", "maybe"), ("plain()", "plain()", "machine"), ("plain().await", "plain()", "maybe"), ("one(1).await", "one(...).await", "maybe")] {
@@ -646,6 +662,11 @@ test "async: a forgotten `.await` is seen by the type of an argument" {
   for call in ["opt(s.cb)", "opt(cb())", "opt(if s.x > 1 { s.cb } else { cb() })", "mid(1, s.cb)", "mid(1, cb(), 4)", "opt(s.cb, 2)"] {
     let (_, js, ds) = check_one(head + "fn f(s : S) -> Unit {\n  " + call + "\n}\n")
     if ds.length() != 0 { wrong.push(call + ": " + js) }
+  }
+  // The first check of a closure whose types it is to show takes `x` for the callback. The last one knows better, and says all.
+  for x in ["x", "x : String"] {
+    let (_, js, ds) = check_one(head + "fn same[T](f : (T) -> T) -> Unit { ignore(f) }\nfn f() -> Unit { same(fn(" + x + ") { opt(x); \"\" }) }\n")
+    if ds.length() != 2 || ds[0].code != "E_ASYNC" || ds[1].code != "E_TYPE_MISMATCH" { wrong.push(x + ": " + js) }
   }
   assert_true(wrong.length() == 0, wrong.join("\n"))
 }
@@ -1286,7 +1307,9 @@ test "async: a generic call says what a callback or an async closure that it is 
     #|fn over_now[X, Y](x : X, f : (X) -> Y) -> Y { f(x) }
     #|async fn held[X](x : X) -> X { x }
     #|fn held_now[X](x : X) -> X { x }
+    #|fn send[X](x : X, k : (X) -> Unit) -> Unit { k(x) }
     #|fn take(o : Option[Int]) -> Unit { ignore(o) }
+    #|fn hint(into o : Option[Int]) -> Unit { ignore(o) }
     #|fn run[R](f : ((R) -> Unit) -> Unit) -> R { let xs : Array[R] = []; f(fn(r) { xs.push(r) }); xs[0] }
     #|
   let wrong : Array[String] = []
@@ -1308,11 +1331,26 @@ test "async: a generic call says what a callback or an async closure that it is 
     ("take(@{ fin(k, None) }#)", ""), ("let r : Option[Int] = @{ fin(k, None) }#; take(r)", ""), ("let r = @{ if n > 1 { none(k) } else { k(Some(1)) } }#; take(r)", ""), ("let r = @{ if n > 1 { k(Some(1)) } else { none(k) } }#; take(r)", ""),
     ("let r = @{ if n > 1 { with(k, 1) } else { k((Some(1), 1)) } }#; take(r.0)", ""), ("let r = @{ over_now(1, fn(x) { k(x) }) }#; ignore(r + 1)", ""), ("let r = @{ if n > 1 { none(k) } else { k(1) } }#; ignore(r)", "E_TYPE_MISMATCH"),
     ("let r = @{ fin(k, None) }#; take(r)", "E_MISSING_TYPE"), ("let r = @{ fin(k, Some(1)) }#; take(r)", "E_MISSING_TYPE"), ("let r = @{ let h = k; h(1) }#; ignore(r + 1)", "E_MISSING_TYPE"),
+    // A value that never comes does not say what the callback takes, and one that a call hands on does not either.
+    ("let r = @{ if n > 1 { send(panic(\"\"), k) } else { k(1) } }#; ignore(r + 1)", ""), ("let r = @{ if n > 1 { k(1) } else { send(panic(\"\"), k) } }#; ignore(r + 1)", ""), ("let r = @{ send(panic(\"\"), k) }#; ignore(r)", "E_MISSING_TYPE"),
+    // Under another name it is typed by what is wanted there alone, at a parameter that converts (`into`) too.
+    ("hint(@{ let h = k; h(None) }#)", ""), ("hint(@{ let h = k; let g = h; g(Some(1)) }#)", ""), ("hint(@{ let h = k; fin(h, Some(1)) }#)", ""), ("hint(@{ let hs = [k]; hs[0](Some(1)) }#)", ""), ("hint(@{ let h = k; h(1) }#)", "E_TYPE_MISMATCH"), ("take(@{ let h = k; h(Some(1)) }#)", ""),
   ] {
     for src in ["async fn f(n : Int) -> Unit { " + c.0.replace("@", "(fn(k) ").replace("#", ").await"), "fn f(n : Int) -> Unit { " + c.0.replace("@", "run(fn(k) ").replace("#", ")")] {
       let (_, js, ds) = check_one(head + src + " }\n")
       if (if ds.length() == 0 { "" } else { ds[0].code }) != c.1 { wrong.push(src + ": " + js) }
     }
+  }
+  // At a parameter that converts, what the literal gives comes first.
+  as_ok("an awaited literal that is converted", "struct Key { n : Int }\n#into fn Key::of(n : Int) -> Key { Key::{ n: n } }\nfn key(into k : Key) -> Unit { ignore(k.n) }\nasync fn f() -> Unit { key((fn(k) { k(1) }).await); key((fn(k) { k(Key::{ n: 2 }) }).await); key((async fn() { 3 })().await) }\n")
+  as_ok("one that leaves its callback out", "fn hint(into o : Option[Int]) -> Unit { ignore(o) }\nasync fn f() -> Unit { hint((fn(_) { panic(\"x\") }).await) }\n")
+  // A type that is written stands as it is: one that is unknown is reported, and what the literal does with it is not.
+  as_err("a callback of an unknown type", "async fn f() -> Int { (fn(k : NoSuchType) { k(\"a\") }).await }\n", 1, 31, "E_TYPE_MISMATCH")
+  as_err("one that takes an unknown type", "async fn f() -> Int { (fn(k : (NoSuchType) -> Unit) { k(\"a\") }).await }\n", 1, 32, "E_TYPE_MISMATCH")
+  // Where `Unit` is wanted, that name may take a `Unit` or nothing; where nothing says what is wanted, it is not told what it takes.
+  for c in ["(fn(k) { let h = k; h() }).await", "let r = id_into((fn(k) { let h = k; h() }).await); ignore(r)"] {
+    let (_, js, ds) = check_one("fn id_into[T](into x : T) -> T { x }\nasync fn f() -> Unit { " + c + " }\n")
+    if ds.length() != 1 || ds[0].code != "E_MISSING_TYPE" { wrong.push(js) }
   }
   assert_true(wrong.length() == 0, wrong.join("\n"))
 }
@@ -1372,6 +1410,41 @@ test "async: what a closure gives is known where a plain one's is, and what a ca
       if got != (if waits && c.4 != "" { c.4 } else { c.3 }) { wrong.push(c.1 + " | " + c.2 + ": " + got + (if waits { " awaited: " } else { ": " }) + all.join(" ")) }
     }
   }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: an awaited literal in a closure, and a closure in one or after it" {
+  let head =
+    #|fn both[A](a : A, b : A) -> Unit { ignore((a, b)) }
+    #|fn run[R](f : ((R) -> Unit) -> Unit) -> R { let xs : Array[R] = []; f(fn(r) { xs.push(r) }); xs[0] }
+    #|fn fill[T](f : (Array[T], () -> Unit) -> Unit) -> Unit { let xs : Array[T] = []; f(xs, fn() { () }) }
+    #|fn fill_now[T](f : (Array[T]) -> Unit) -> Unit { let xs : Array[T] = []; f(xs) }
+    #|
+  let wrong : Array[String] = []
+  // The first check of a closure around it, which is there for the types, finds what it gives, too.
+  for c in [
+    ("fill(async fn(x) { both(@{ k([1]) }#, x); x.push(3) })", "fill_now(fn(x) { both(@{ k([1]) }#, x); x.push(3) })"),
+    ("let r = @{ (async fn() { let v = @{ k([1]) }#; if c { k(v) } else { k([]) } })(fn() { () }) }#; ignore(r.length())", "let r = @{ (fn() { let v = @{ k([1]) }#; if c { k(v) } else { k([]) } })() }#; ignore(r.length())"),
+    ("let r = @{ (async fn() { let v = @{ k(1) }#; if c { k(None) } else { k(Some(v)) } })(fn() { () }) }#; ignore(r.unwrap_or(7))", "let r = @{ (fn() { let v = @{ k(1) }#; if c { k(None) } else { k(Some(v)) } })() }#; ignore(r.unwrap_or(7))"),
+  ] {
+    for src in ["async fn f(c : Bool) -> Unit { ignore(c); " + c.0.replace("@", "(fn(k) ").replace("#", ").await"), "fn f(c : Bool) -> Unit { ignore(c); " + c.1.replace("@", "run(fn(k) ").replace("#", ")")] {
+      let (_, js, ds) = check_one(head + src + " }\n")
+      if ds.length() != 0 { wrong.push(src + ": " + js) }
+    }
+  }
+  // Only its own parameter may wait for its first use to be typed.
+  for body in ["let r = (fn(k) { k(1) }).await; let g = fn(x) { x }; r", "(fn(k) { let g = fn(x) { ignore(x) }; k(1) }).await", "(fn(k) { k(1) }).await }\nfn g() -> Int { let g = fn(x) { x(1) }; 1"] {
+    let (_, js, ds) = check_one("async fn f() -> Int { " + body + " }\n")
+    if ds.length() != 1 || ds[0].code != "E_TYPE_MISMATCH" || ds[0].message != "cannot infer type for closure parameter `x`" { wrong.push(body + ": " + js) }
+  }
+  // One in the other, 24 deep, of which none shows what its callback takes: each is said once, and the time does not double with each.
+  let mut deep = "ignore(k)"
+  for _ in 0..<23 { deep = "(async fn() { let v = (fn(k) { " + deep + " }).await; ignore(v) })(fn() { ignore(k) })" }
+  let (_, js, ds) = check_one("async fn f() -> Unit { let v = (fn(k) { " + deep + " }).await; ignore(v) }\n")
+  let mut said = 0
+  for d in ds { if d.code == "E_MISSING_TYPE" { said = said + 1 } }
+  if said != 24 || ds.length() != 24 { wrong.push(js) }
   assert_true(wrong.length() == 0, wrong.join("\n"))
 }
 
