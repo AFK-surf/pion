@@ -280,21 +280,18 @@ SAN_BG_PID=""
 STD_C_PID=""
 QBE_PID=""
 CONTRACT_PID=""
-RT_PROF_PID=""
-PROF_OBJ_PID=""
-MATH_PROF_PID=""
-CC_PROF_PID=""
-CC_RT_PID=""
-CC_REAP_PID=""
-CC_REAP_TEST_PID=""
-CC_HOOKS_PID=""
-CC_ADJ_PID=""
-CC_HOOKS_AR_PID=""
-CC_SIMD_PID=""
+PROF_BUILD_PID=""
+RT_POST_PID=""
+S6_REPRO_PID=""
+S6_PROV_PID=""
+S6_LEAN_PID=""
+S6_NET_PID=""
+S6_HTTP_PID=""
+S6_FMT_PID=""
 cleanup() {
   bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$BASELINE_PID" "$BASELINE_STD_PID" "$CORE_PID" "$SAN_BG_PID" "$STD_C_PID" \
-    "$QBE_PID" "$CONTRACT_PID" "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
-    "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_REAP_TEST_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
+    "$QBE_PID" "$CONTRACT_PID" "$PROF_BUILD_PID" "$RT_POST_PID" \
+    "$S6_REPRO_PID" "$S6_PROV_PID" "$S6_LEAN_PID" "$S6_NET_PID" "$S6_HTTP_PID" "$S6_FMT_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -351,6 +348,7 @@ build_join() {
 }
 
 
+ORIG_PATH="$PATH"
 PROF_FP_FLAGS="-fno-omit-frame-pointer"
 if "$CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
   PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
@@ -362,149 +360,260 @@ elif [ "$UNAME_M" = "x86_64" ] || [ "$UNAME_M" = "amd64" ]; then
     PROF_FP_FLAGS="$PROF_FP_FLAGS -march=x86-64"
   fi
 fi
-bg_start "$TMP_DIR/rt_prof.log" "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
-RT_PROF_PID="$BG_PID"
-bg_start "$TMP_DIR/prof_obj.log" "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_prof.c" -o "$OUT_DIR/pion_prof.o"
-PROF_OBJ_PID="$BG_PID"
-bg_start "$TMP_DIR/math_prof.log" "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_math.c" -o "$OUT_DIR/pion_math_prof.o"
-MATH_PROF_PID="$BG_PID"
+# Build only what Stage 0/3/4 need synchronously; profiler archives, runtime
+# test binaries/functional checks, bench helpers, sanitizers and std-c-obj
+# run overlapped at nice 10 with the real assembler on PATH while the
+# bootstrap critical path gets CPU first.
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 need_built build-runtime.sh "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" \
   "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_cli.o"
-build_join "$RT_PROF_PID" "$TMP_DIR/rt_prof.log" RT_PROF_PID
-build_join "$PROF_OBJ_PID" "$TMP_DIR/prof_obj.log" PROF_OBJ_PID
-build_join "$MATH_PROF_PID" "$TMP_DIR/math_prof.log" MATH_PROF_PID
-rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
-ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
-ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o" "$OUT_DIR/pion_cli.o"
-export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
-export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
 
-build_join "$QBE_PID" "$TMP_DIR/qbe.log" QBE_PID
-need_built build-qbe.sh "$OUT_DIR/qbe"
-
-echo "=== [3/6] Runtime Unit + MT + 4-Core Speedup + P6-A Stdlib (test_rt.c + test_prof.c) ==="
-# The seven test binaries are independent: build them all at once (bounded: 8
-# jobs), join every build, then run the tests in order.
+echo "=== [3/6] Runtime Unit + MT + P6-A Stdlib (overlapped with bootstrap; prof/bench run after join) ==="
 _T3_START="$(now_ms)"
+# Build libpionrt_prof.a, libpionrt_cli_prof.a and test_prof_linux (-O2) off
+# the bootstrap critical path (joined before baseline disassembly checks).
+bg_start "$TMP_DIR/prof_build.log" nice -n 10 env PATH="$ORIG_PATH" CC="$CC" \
+  RT_DIR="$RT_DIR" OUT_DIR="$OUT_DIR" PROF_FP_FLAGS="$PROF_FP_FLAGS" \
+  sh -euc '
+    _p1="" _p2="" _p3=""
+    trap "trap \"\" INT TERM HUP; for _p in \$_p1 \$_p2 \$_p3; do kill \"\$_p\" 2>/dev/null || true; done; for _p in \$_p1 \$_p2 \$_p3; do wait \"\$_p\" 2>/dev/null || true; done" EXIT
+    trap "exit 130" INT
+    trap "exit 143" TERM
+    trap "exit 129" HUP
+    _t0=$(date +%s%3N 2>/dev/null || python3 -S -c "import time; print(int(time.time()*1000))")
+    set -f
+    # shellcheck disable=SC2086
+    "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o" &
+    _p1=$!
+    # shellcheck disable=SC2086
+    "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_prof.c" -o "$OUT_DIR/pion_prof.o" &
+    _p2=$!
+    # shellcheck disable=SC2086
+    "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_math.c" -o "$OUT_DIR/pion_math_prof.o" &
+    _p3=$!
+    set +f
+    _fail=0
+    wait "$_p1" || _fail=1; _p1=""
+    wait "$_p2" || _fail=1; _p2=""
+    wait "$_p3" || _fail=1; _p3=""
+    [ "$_fail" -eq 0 ] || exit 1
+    rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
+    ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
+    ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o" "$OUT_DIR/pion_cli.o"
+    set -f
+    # shellcheck disable=SC2086
+    "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$RT_DIR" \
+      "$RT_DIR/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof_linux"
+    set +f
+    _t1=$(date +%s%3N 2>/dev/null || python3 -S -c "import time; print(int(time.time()*1000))")
+    echo "[prof_build] libpionrt_prof.a + libpionrt_cli_prof.a + test_prof_linux: $((_t1 - _t0))ms"
+  '
+PROF_BUILD_PID="$BG_PID"
+
+# Bounded LPT pool for the remaining runtime test builds and functional checks.
+# Keeps -O2 on libpionrt*.a, test_rt_linux, test_simd_linux and
+# test_alloc_hooks_archive_linux; lowers throwaway/hooked drivers to match
+# test-runtime.sh (test_rt_reap.o/test_chan.o -O0, rt_reap.o -O1,
+# test_alloc_hooks_linux and test_bytes_adjacent_linux -O0).
+# Every job uses PATH="$ORIG_PATH" and an isolated TMPDIR so concurrent runs
+# cannot collide on temp paths or hit the $TMP_DIR/noas shim.
+_RT_POST_LANES="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+_RT_POST_GIB="$(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo 2>/dev/null || echo 4)"
+_RT_POST_MEM_CAP=$((_RT_POST_GIB / 2))
+[ "$_RT_POST_LANES" -le "$_RT_POST_MEM_CAP" ] || _RT_POST_LANES="$_RT_POST_MEM_CAP"
+[ "$_RT_POST_LANES" -le 4 ] || _RT_POST_LANES=4
+[ "$_RT_POST_LANES" -ge 1 ] || _RT_POST_LANES=1
 _EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
-# shellcheck disable=SC2086
-bg_start "$TMP_DIR/cc_prof.log" "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof_linux"
-CC_PROF_PID="$BG_PID"
-bg_start "$TMP_DIR/cc_rt.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_linux"
-CC_RT_PID="$BG_PID"
-# Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
-# Compile the large test and its hooked runtime independently. Keep the
-# same defines on every source and the same object order at link time.
-bg_start "$TMP_DIR/cc_reap_test.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror -I"$RT_DIR" \
-  -c "$RT_DIR/test_rt.c" -o "$TMP_DIR/test_rt_reap.o"
-CC_REAP_TEST_PID="$BG_PID"
-bg_start "$TMP_DIR/cc_reap.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror -I"$RT_DIR" \
-  -c "$RT_DIR/pion_rt.c" -o "$TMP_DIR/rt_reap.o"
-CC_REAP_PID="$BG_PID"
-# Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
-bg_start "$TMP_DIR/cc_hooks.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-  '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
-  -DPION_RT_MALLOC=pion_test_hook_malloc \
-  -DPION_RT_CALLOC=pion_test_hook_calloc \
-  -DPION_RT_REALLOC=pion_test_hook_realloc \
-  -DPION_RT_FREE=pion_test_hook_free \
-  "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_linux"
-CC_HOOKS_PID="$BG_PID"
-# take_imm tells inline Bytes from a separate buffer by drop_fn, not address:
-# no slab + gap-free bump hooks put the buffer right after its PionBytes.
-bg_start "$TMP_DIR/cc_adj.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
-  '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
-  -DPION_RT_MALLOC=pion_test_hook_malloc \
-  -DPION_RT_CALLOC=pion_test_hook_calloc \
-  -DPION_RT_REALLOC=pion_test_hook_realloc \
-  -DPION_RT_FREE=pion_test_hook_free \
-  "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent_linux"
-CC_ADJ_PID="$BG_PID"
-bg_start "$TMP_DIR/cc_hooks_ar.log" env CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" ROOT_DIR="$ROOT_DIR" RT_DIR="$RT_DIR" OUT_DIR="$OUT_DIR" \
-  sh -euc 'sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks_linux.a" --no-size-gate
-    . "$ROOT_DIR/scripts/need-built.sh"; need_built build-runtime.sh "$OUT_DIR/libpionrt_hooks_linux.a"
-    "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-      "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_linux.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive_linux"'
-CC_HOOKS_AR_PID="$BG_PID"
-bg_start "$TMP_DIR/cc_simd.log" "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_linux"
-CC_SIMD_PID="$BG_PID"
-# Barrier: every build is joined before any test runs, so no compiler is left
-# running behind a test or competes with the SIGPROF and MT tests for CPU.
-build_join "$CC_PROF_PID" "$TMP_DIR/cc_prof.log" CC_PROF_PID
-build_join "$CC_RT_PID" "$TMP_DIR/cc_rt.log" CC_RT_PID
-build_join "$CC_REAP_PID" "$TMP_DIR/cc_reap.log" CC_REAP_PID
-build_join "$CC_REAP_TEST_PID" "$TMP_DIR/cc_reap_test.log" CC_REAP_TEST_PID
-"$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$TMP_DIR/rt_reap.o" "$RT_DIR/test_chan.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$TMP_DIR/test_rt_reap.o" -lm -lpthread -Wl,--build-id=none -o "$OUT_DIR/test_rt_reap_linux"
-build_join "$CC_HOOKS_PID" "$TMP_DIR/cc_hooks.log" CC_HOOKS_PID
-build_join "$CC_ADJ_PID" "$TMP_DIR/cc_adj.log" CC_ADJ_PID
-build_join "$CC_HOOKS_AR_PID" "$TMP_DIR/cc_hooks_ar.log" CC_HOOKS_AR_PID
-build_join "$CC_SIMD_PID" "$TMP_DIR/cc_simd.log" CC_SIMD_PID
-"$OUT_DIR/test_prof_linux"
-sh "$RT_DIR/test_prof_signal.sh" "$OUT_DIR/test_prof_linux"
-# test_rt links pion_cli.o, whose constructor opts the process into THP as it
-# does pionc: the functional runs take the user-program default
-# (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
-if ! PION_NO_THP=1 "$OUT_DIR/test_rt_linux" > "$TMP_DIR/test_rt.out" 2>&1; then
-  cat "$TMP_DIR/test_rt.out"
-  exit 1
-fi
-cat "$TMP_DIR/test_rt.out"
-# Linux has no loopback firewall: the runtime test must take the real 4-client TCP path.
-grep -q 'tcp_loopback_mt (4 concurrent TCP clients on 127.0.0.1' "$TMP_DIR/test_rt.out" || {
-  echo "FAIL: tcp_loopback_mt did not run the real 127.0.0.1 TCP loopback on Linux" >&2
-  exit 1
-}
-# spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK
-# (glibc would otherwise size thread stacks from it).
-(ulimit -s 1024 && PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --spawn-stack)
-PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-subpage
-# pion_cli.c's constructor opts test_rt into THP like pionc: cover the advised
-# mappings and the user-program default.
-PION_NO_THP=0 "$OUT_DIR/test_rt_linux" --slab-thp
-PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp
-PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp-rlimit
-python3 -S "$ROOT_DIR/scripts/test-image-id.py" "$OUT_DIR/test_rt_reap_linux"
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --scope-reap
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --chan-gaps
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --slab-subpage
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-mt
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-state1-fallback
-# The whole suite again with the hooks in: test_rt_linux links the shipped
-# runtime, so it skips every check that needs one.
-_HOOK_START="$(now_ms)"
-if ! PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" > "$TMP_DIR/test_rt_hooks.out" 2>&1; then
-  cat "$TMP_DIR/test_rt_hooks.out"
-  exit 1
-fi
-sed 's/^/[hooks] /' "$TMP_DIR/test_rt_hooks.out"
-echo "[hooks] test_rt with test hooks: $(( $(now_ms) - _HOOK_START )) ms"
-"$OUT_DIR/test_alloc_hooks_linux"
-"$OUT_DIR/test_bytes_adjacent_linux"
-"$OUT_DIR/test_alloc_hooks_archive_linux"
-"$OUT_DIR/test_simd_linux"
-if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
-  echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
-  exit 1
-fi
-# The functional suite ran above: --bench-only runs only the benchmarks.
-set +e
-PION_NO_THP=1 stdbuf -oL "$OUT_DIR/test_rt_linux" --bench-only
-BENCH_RC=$?
-set -e
-if [ "$BENCH_RC" -ne 0 ]; then
-  echo "NOTE: test_rt --bench-only returned $BENCH_RC (paravirtualized vCPU jitter); continuing functional & MT checks"
-fi
-echo "[3/6] duration: $(($(now_ms) - _T3_START))ms"
+bg_start "$TMP_DIR/rt_post.log" nice -n 10 env PATH="$ORIG_PATH" CC="$CC" \
+  ROOT_DIR="$ROOT_DIR" RT_DIR="$RT_DIR" OUT_DIR="$OUT_DIR" TMP_DIR="$TMP_DIR" \
+  _EXTRA_HOOK_FLAGS="$_EXTRA_HOOK_FLAGS" _RT_POST_LANES="$_RT_POST_LANES" \
+  sh -euc '
+    _post_dir="$TMP_DIR/rt_post"
+    mkdir -p "$_post_dir"
+    _now_ms() {
+      _ms=$(date +%s%3N 2>/dev/null || true)
+      case "$_ms" in ""|*[!0-9]*) ;; *) echo "$_ms"; return ;; esac
+      python3 -S -c "import time; print(int(time.time()*1000))"
+    }
+    _run_job() {
+      _name="$1"
+      _jtmp="$_post_dir/tmp_$_name"
+      mkdir -p "$_jtmp"
+      export TMPDIR="$_jtmp"
+      _jt0="$(_now_ms)"
+      case "$_name" in
+        rt_o2)
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+            "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_linux"
+          # test_rt links pion_cli.o, whose constructor opts the process into THP as it
+          # does pionc: the functional runs take the user-program default
+          # (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
+          if ! PION_NO_THP=1 "$OUT_DIR/test_rt_linux" > "$_jtmp/test_rt.out" 2>&1; then
+            cat "$_jtmp/test_rt.out"
+            exit 1
+          fi
+          cat "$_jtmp/test_rt.out"
+          # Linux has no loopback firewall: the runtime test must take the real 4-client TCP path.
+          grep -q "tcp_loopback_mt (4 concurrent TCP clients on 127.0.0.1" "$_jtmp/test_rt.out" || {
+            echo "FAIL: tcp_loopback_mt did not run the real 127.0.0.1 TCP loopback on Linux" >&2
+            exit 1
+          }
+          # spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK
+          # (glibc would otherwise size thread stacks from it).
+          (ulimit -s 1024 && PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --spawn-stack)
+          PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-subpage
+          # pion_cli.c constructor opts test_rt into THP like pionc: cover the advised
+          # mappings and the user-program default.
+          PION_NO_THP=0 "$OUT_DIR/test_rt_linux" --slab-thp
+          PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp
+          PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp-rlimit
+          ;;
+        reap)
+          # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
+          # Keep the runtime at -O1 and the large test drivers at -O0 while preserving
+          # the same defines, -Wall -Wextra -Werror, and object order at link time.
+          _reap_dir="$_jtmp/obj"
+          mkdir -p "$_reap_dir"
+          "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+            -I"$RT_DIR" -c "$RT_DIR/pion_rt.c" -o "$_reap_dir/rt_reap.o"
+          "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+            -I"$RT_DIR" -c "$RT_DIR/pion_math.c" -o "$_reap_dir/pion_math.o"
+          "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+            -I"$RT_DIR" -c "$RT_DIR/pion_budget_stub.c" -o "$_reap_dir/pion_budget_stub.o"
+          "$CC" -std=c11 -O0 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+            -I"$RT_DIR" -c "$RT_DIR/test_rt.c" -o "$_reap_dir/test_rt_reap.o"
+          "$CC" -std=c11 -O0 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+            -I"$RT_DIR" -c "$RT_DIR/test_chan.c" -o "$_reap_dir/test_chan.o"
+          "$CC" -std=c11 -O1 \
+            "$_reap_dir/rt_reap.o" "$_reap_dir/test_chan.o" "$_reap_dir/pion_math.o" "$_reap_dir/pion_budget_stub.o" \
+            "$OUT_DIR/pion_cli.o" "$_reap_dir/test_rt_reap.o" -lm -lpthread -Wl,--build-id=none -o "$OUT_DIR/test_rt_reap_linux"
+          python3 -S "$ROOT_DIR/scripts/test-image-id.py" "$OUT_DIR/test_rt_reap_linux"
+          PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --scope-reap
+          PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --chan-gaps
+          PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --slab-subpage
+          PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-mt
+          PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-state1-fallback
+          # The whole suite again with the hooks in: test_rt_linux links the shipped
+          # runtime, so it skips every check that needs one.
+          _hook_start="$(_now_ms)"
+          if ! PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" > "$_jtmp/test_rt_hooks.out" 2>&1; then
+            cat "$_jtmp/test_rt_hooks.out"
+            exit 1
+          fi
+          sed "s/^/[hooks] /" "$_jtmp/test_rt_hooks.out"
+          echo "[hooks] test_rt with test hooks: $(( $(_now_ms) - _hook_start )) ms"
+          ;;
+        hooks_ar)
+          env CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
+            sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks_linux.a" --no-size-gate
+          . "$ROOT_DIR/scripts/need-built.sh"
+          need_built build-runtime.sh "$OUT_DIR/libpionrt_hooks_linux.a"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+            "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_linux.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive_linux"
+          "$OUT_DIR/test_alloc_hooks_archive_linux"
+          ;;
+        simd)
+          "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$RT_DIR" \
+            "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_linux"
+          "$OUT_DIR/test_simd_linux"
+          ;;
+        hooks)
+          # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
+          "$CC" -std=c11 -O0 -Wall -Wextra -Werror -I"$RT_DIR" \
+            "-DPION_RT_ALLOC_HEADER=\"test_alloc_hooks.h\"" \
+            -DPION_RT_MALLOC=pion_test_hook_malloc \
+            -DPION_RT_CALLOC=pion_test_hook_calloc \
+            -DPION_RT_REALLOC=pion_test_hook_realloc \
+            -DPION_RT_FREE=pion_test_hook_free \
+            "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_linux"
+          "$OUT_DIR/test_alloc_hooks_linux"
+          ;;
+        adj)
+          # take_imm tells inline Bytes from a separate buffer by drop_fn, not address:
+          # no slab + gap-free bump hooks put the buffer right after its PionBytes.
+          "$CC" -std=c11 -O0 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
+            "-DPION_RT_ALLOC_HEADER=\"test_alloc_hooks.h\"" \
+            -DPION_RT_MALLOC=pion_test_hook_malloc \
+            -DPION_RT_CALLOC=pion_test_hook_calloc \
+            -DPION_RT_REALLOC=pion_test_hook_realloc \
+            -DPION_RT_FREE=pion_test_hook_free \
+            "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent_linux"
+          "$OUT_DIR/test_bytes_adjacent_linux"
+          ;;
+        syntax)
+          if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
+            echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
+            exit 1
+          fi
+          ;;
+        bench_tools)
+          # The KV load client is plain C: build it while `as` is still reachable.
+          "$CC" -O2 -pthread -o "$OUT_DIR/bench_load" "$ROOT_DIR/examples/http_kv_service/bench_load.c"
+          "$CC" -O2 -o "$OUT_DIR/bench_measure" "$ROOT_DIR/benchmarks/tools/bench_measure.c"
+          ;;
+        *)
+          echo "FAIL: unknown rt_post job $_name" >&2
+          exit 2
+          ;;
+      esac
+      echo "[rt_post] $_name: $(( $(_now_ms) - _jt0 ))ms"
+    }
+    _jobs="rt_o2 reap hooks_ar simd hooks adj syntax bench_tools"
+    _n=0
+    for _j in $_jobs; do
+      _n=$((_n + 1))
+      printf "%s\n" "$_j" > "$_post_dir/$_n.name"
+    done
+    _lanes="$_RT_POST_LANES"
+    [ "$_lanes" -le "$_n" ] || _lanes=$_n
+    _pids=""
+    trap "trap \"\" INT TERM HUP; for _p in \$_pids; do kill \"\$_p\" 2>/dev/null || true; done; for _p in \$_pids; do wait \"\$_p\" 2>/dev/null || true; done" EXIT
+    trap "exit 130" INT
+    trap "exit 143" TERM
+    trap "exit 129" HUP
+    _l=0
+    while [ "$_l" -lt "$_lanes" ]; do
+      _l=$((_l + 1))
+      (
+        _jp=""
+        trap "trap \"\" INT TERM HUP; [ -z \"\$_jp\" ] || { kill \"\$_jp\" 2>/dev/null || true; wait \"\$_jp\" 2>/dev/null || true; }" EXIT
+        trap "exit 130" INT
+        trap "exit 143" TERM
+        trap "exit 129" HUP
+        _k=0
+        while [ "$_k" -lt "$_n" ]; do
+          _k=$((_k + 1))
+          mkdir "$_post_dir/$_k.claim" 2>/dev/null || continue
+          IFS= read -r _name < "$_post_dir/$_k.name"
+          (set -e; _run_job "$_name") > "$_post_dir/$_name.log" 2>&1 &
+          _jp=$!
+          _rc=0
+          wait "$_jp" || _rc=$?
+          _jp=""
+          echo "$_rc" > "$_post_dir/$_name.rc"
+        done
+      ) &
+      _pids="$_pids $!"
+    done
+    for _p in $_pids; do wait "$_p" || true; done
+    _pids=""
+    _bad=0
+    for _j in rt_o2 reap hooks adj hooks_ar simd syntax bench_tools; do
+      [ ! -s "$_post_dir/$_j.log" ] || cat "$_post_dir/$_j.log"
+      _rc=$(cat "$_post_dir/$_j.rc" 2>/dev/null || echo "missing")
+      if [ "$_rc" != "0" ]; then
+        echo "FAIL: rt_post ($_j), exit $_rc" >&2
+        _bad=1
+      fi
+    done
+    exit "$_bad"
+  '
+RT_POST_PID="$BG_PID"
 
 # Build sanitizers with the real assembler while the seed bootstraps.
 # Record only this build's successful probes: an unsupported sanitizer
 # can leave an old archive in out/ from a previous run.
-bg_start "$TMP_DIR/san_rt.log" env ROOT_DIR="$ROOT_DIR" OUT_DIR="$OUT_DIR" CC="$CC" PION_REQUIRE_SANITIZERS="${PION_REQUIRE_SANITIZERS:-0}" \
+bg_start "$TMP_DIR/san_rt.log" nice -n 10 env PATH="$ORIG_PATH" ROOT_DIR="$ROOT_DIR" OUT_DIR="$OUT_DIR" CC="$CC" PION_REQUIRE_SANITIZERS="${PION_REQUIRE_SANITIZERS:-0}" \
   sh -euc '
     . "$ROOT_DIR/scripts/san-rt-env.sh"
     printf "%s\n" "${PION_ASAN_RT_LIB:-}" "${PION_TSAN_RT_LIB:-}" "${PION_QBE_SAN:-}" > "$1"
@@ -517,20 +626,18 @@ SAN_BG_PID="$BG_PID"
 # compares them byte for byte with what pionc compiles, wherever cc and as are still the
 # ones `built-with` names (the E2E job may run on another runner image).
 rm -rf "$OUT_DIR/std-c-obj"
-bg_start "$TMP_DIR/std_c.log" env ROOT_DIR="$ROOT_DIR" CC="$CC" sh -euc '
+bg_start "$TMP_DIR/std_c.log" nice -n 10 env PATH="$ORIG_PATH" ROOT_DIR="$ROOT_DIR" CC="$CC" sh -euc '
     sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$1"
     { "$CC" --version; as --version; } > "$1/lib/std-c-obj/built-with"
   ' std_c "$TMP_DIR/std_c"
 STD_C_PID="$BG_PID"
 
-# The KV load client is plain C: build it while `as` is still reachable.
-"$CC" -O2 -pthread -o "$OUT_DIR/bench_load" "$ROOT_DIR/examples/http_kv_service/bench_load.c"
-"$CC" -O2 -o "$OUT_DIR/bench_measure" "$ROOT_DIR/benchmarks/tools/bench_measure.c"
+build_join "$QBE_PID" "$TMP_DIR/qbe.log" QBE_PID
+need_built build-qbe.sh "$OUT_DIR/qbe"
 
 # On x86_64 (`amd64_sysv`) and aarch64 (`arm64`), every object file comes straight from
 # `qbe --obj` (ELF64): a failing `as` first on PATH proves no step assembles text. On
 # riscv64, QBE emits text assembly and `cc -c` assembles it.
-ORIG_PATH="$PATH"
 if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
   mkdir -p "$TMP_DIR/noas"
   printf '#!/bin/sh\necho "FAIL: as invoked: $*" >&2\nexit 97\n' > "$TMP_DIR/noas/as"
@@ -823,6 +930,10 @@ fi
 # [6/6] must test the compiler built from this tree, not the (possibly older) seed.
 cp "$TMP_DIR/pionc_linux_s4" "$OUT_DIR/pionc_linux"
 PIONC="$OUT_DIR/pionc_linux"
+# Wait for profiler archives before baseline disassembly checks inspect them.
+build_join "$PROF_BUILD_PID" "$TMP_DIR/prof_build.log" PROF_BUILD_PID
+export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
+export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
 if [ "$LINUX_ARCH_LABEL" = "x86_64" ]; then
   # Overlap disassembly verification of the finished binaries/archives with the checks below.
   bg_start "$TMP_DIR/baseline.log" python3 -S "$ROOT_DIR/scripts/check-x86-64-baseline.py" \
@@ -836,12 +947,9 @@ if [ "$LINUX_ARCH_LABEL" = "x86_64" ]; then
   BASELINE_PID="$BG_PID"
   T_BASELINE_0="$(now_ms)"
 fi
-# The C fixture needs the host assembler when cc is GCC.
-PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-repro.py" "$PIONC"
-PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC"
-# What the Lean gate builds on, extracted for real, against tests/lean/inputs.lock.
-sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
-build_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log" SAN_BG_PID
+
+# Ensure prebuilt std-c-obj is in place before [6/6] runs so those pionc runs
+# reuse it instead of racing the rename or recompiling the C helpers.
 build_join "$STD_C_PID" "$TMP_DIR/std_c.log" STD_C_PID
 mv "$TMP_DIR/std_c/lib/std-c-obj" "$OUT_DIR/std-c-obj"
 if [ "$LINUX_ARCH_LABEL" = "x86_64" ]; then
@@ -849,52 +957,41 @@ if [ "$LINUX_ARCH_LABEL" = "x86_64" ]; then
     "$OUT_DIR"/std-c-obj/*/*.o
   BASELINE_STD_PID="$BG_PID"
 fi
-unset PION_ASAN_RT_LIB PION_RT_ASAN_LIB PION_TSAN_RT_LIB PION_QBE_SAN_DIR PION_QBE_SAN
-{
-  IFS= read -r _asan
-  IFS= read -r _tsan
-  IFS= read -r _qbe
-} < "$TMP_DIR/san.paths"
-if [ -n "$_asan" ]; then export PION_ASAN_RT_LIB="$_asan" PION_RT_ASAN_LIB="$_asan"; fi
-if [ -n "$_tsan" ]; then export PION_TSAN_RT_LIB="$_tsan"; fi
-if [ -n "$_qbe" ]; then
-  export PION_QBE_SAN="$_qbe" PION_QBE_SAN_DIR="${_qbe%/*}"
-  _tq0="$(now_ms)"
-  ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:${PION_ASAN_FAST_OPTS}" "$PION_QBE_SAN" -h >/dev/null 2>&1 || true
-  _tq1="$(now_ms)"
-  echo "qbe-san probe (cc=$(cat "${PION_QBE_SAN}.cc" 2>/dev/null || echo unknown)): $((_tq1 - _tq0))ms"
-fi
-if [ "$MODE" = "full" ]; then
-  # Wave K1-A (p98) is the longest E2E suite (two >65,279-section COFF big-obj
-  # assemblies when mingw-w64 is installed). It is independent of everything below
-  # (own mktemp -d + CAS, nothing written to the tree), so it starts now, overlaps
-  # [6/6], and is joined right after the E2E pool, before any wall-clock check.
-  bg_start "$TMP_DIR/p98.log" env PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
-  P98_PID="$BG_PID"
-  T_P98_0="$(now_ms)"
-fi
 
 echo "=== [6/6] Native Linux ${LINUX_ARCH_LABEL} pionc: test / fmt / run / Multi-Benchmark Checksum Verification ==="
-if [ "$MODE" = "full" ]; then
-  # One long single-threaded build: overlapped, joined after the E2E pool.
-  bg_start "$TMP_DIR/core_test.log" env PATH="$ORIG_PATH" PION_CACHE_DIR="$TMP_DIR/cas_core" \
-    sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
-  CORE_PID="$BG_PID"
-fi
-
+# Run post-bootstrap independent checks concurrently (isolated CAS dirs; host
+# assembler kept on PATH only for test-repro.py and test-provenance.py).
+bg_start "$TMP_DIR/s6_repro.log" env PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-repro.py" "$PIONC"
+S6_REPRO_PID="$BG_PID"
+bg_start "$TMP_DIR/s6_prov.log" env PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC"
+S6_PROV_PID="$BG_PID"
+# What the Lean gate builds on, extracted for real, against tests/lean/inputs.lock.
+bg_start "$TMP_DIR/s6_lean.log" env PION_CACHE_DIR="$TMP_DIR/cas_lean" sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
+S6_LEAN_PID="$BG_PID"
 # POSIX TCP + FFI runtime primitives from Pion, over real 127.0.0.1 TCP
-NET_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/net_ffi.pion" --loopback)"
-echo "pionc_linux run net_ffi --loopback -> $(printf '%s' "$NET_OUT" | tr '\n' ' ')"
-if [ "$NET_OUT" != "$(printf 'loopback ok\nnet_ffi ok')" ]; then
-  echo "FAIL: net_ffi loopback output mismatch" >&2
-  exit 1
-fi
-
+bg_start "$TMP_DIR/s6_net.log" env PION_CACHE_DIR="$TMP_DIR/cas_net_ffi" ROOT_DIR="$ROOT_DIR" PIONC="$PIONC" \
+  sh -euc '
+    NET_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/net_ffi.pion" --loopback)"
+    echo "pionc_linux run net_ffi --loopback -> $(printf "%s" "$NET_OUT" | tr "\n" " ")"
+    if [ "$NET_OUT" != "$(printf "loopback ok\nnet_ffi ok")" ]; then
+      echo "FAIL: net_ffi loopback output mismatch" >&2
+      exit 1
+    fi
+  '
+S6_NET_PID="$BG_PID"
 # std/http: in-process request/response over TCP, then http_request against a
 # Python server (its port arrives through a FIFO, no sleeps).
-PORT_FIFO="$TMP_DIR/http_port.fifo"
-mkfifo "$PORT_FIFO"
-python3 -S - "$PORT_FIFO" <<'PYEOF' &
+bg_start "$TMP_DIR/s6_http.log" env PION_CACHE_DIR="$TMP_DIR/cas_http_lo" ROOT_DIR="$ROOT_DIR" PIONC="$PIONC" TMP_DIR="$TMP_DIR" \
+  sh -euc '
+    PORT_FIFO="$TMP_DIR/http_port.fifo"
+    rm -f "$PORT_FIFO"
+    mkfifo "$PORT_FIFO"
+    PY_PID=""
+    trap "if [ -n \"\$PY_PID\" ]; then kill \"\$PY_PID\" 2>/dev/null || true; wait \"\$PY_PID\" 2>/dev/null || true; fi" EXIT
+    trap "exit 130" INT
+    trap "exit 143" TERM
+    trap "exit 129" HUP
+    python3 -S - "$PORT_FIFO" <<'\''PYEOF'\'' &
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -911,88 +1008,164 @@ with open(sys.argv[1], "w") as f:
     f.write("%d\n" % srv.server_address[1])
 srv.handle_request()
 PYEOF
-PY_PID=$!
-read HTTP_PORT < "$PORT_FIFO"
-HTTP_OUT="$("$PIONC" run "$ROOT_DIR/examples/http_loopback" "$HTTP_PORT")"
-wait "$PY_PID"
-echo "pionc_linux run examples/http_loopback $HTTP_PORT -> $(printf '%s' "$HTTP_OUT" | tr '\n' ' ')"
-if [ "$HTTP_OUT" != "$(printf 'http in-process ok\nhttp_request ok: 200 text/plain')" ]; then
-  echo "FAIL: std/http loopback output mismatch" >&2
-  exit 1
-fi
-
+    PY_PID=$!
+    read HTTP_PORT < "$PORT_FIFO"
+    HTTP_OUT="$("$PIONC" run "$ROOT_DIR/examples/http_loopback" "$HTTP_PORT")"
+    wait "$PY_PID"
+    PY_PID=""
+    echo "pionc_linux run examples/http_loopback $HTTP_PORT -> $(printf "%s" "$HTTP_OUT" | tr "\n" " ")"
+    if [ "$HTTP_OUT" != "$(printf "http in-process ok\nhttp_request ok: 200 text/plain")" ]; then
+      echo "FAIL: std/http loopback output mismatch" >&2
+      exit 1
+    fi
+  '
+S6_HTTP_PID="$BG_PID"
 # `fmt --check` on a directory covers every package below it: "$ROOT_DIR/std"
 # is every std package with its e2e apps.
-set +e
-FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std" \
-  "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
-  "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
-  "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/tests/soundness/lean")"
-FMT_RC=$?
-set -e
-echo "pionc_linux fmt --check --json -> rc=$FMT_RC out=$FMT_JSON"
-if [ "$FMT_RC" -ne 0 ] || [ "$FMT_JSON" != '{"ok":true,"unformatted":[]}' ]; then
-  echo "FAIL: fmt --check failed on Linux (rc=$FMT_RC): $FMT_JSON" >&2
+bg_start "$TMP_DIR/s6_fmt.log" env ROOT_DIR="$ROOT_DIR" PIONC="$PIONC" TMP_DIR="$TMP_DIR" \
+  sh -euc '
+    set +e
+    FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std" \
+      "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
+      "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
+      "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/tests/soundness/lean")"
+    FMT_RC=$?
+    set -e
+    echo "pionc_linux fmt --check --json -> rc=$FMT_RC out=$FMT_JSON"
+    if [ "$FMT_RC" -ne 0 ] || [ "$FMT_JSON" != "{\"ok\":true,\"unformatted\":[]}" ]; then
+      echo "FAIL: fmt --check failed on Linux (rc=$FMT_RC): $FMT_JSON" >&2
+      exit 1
+    fi
+    # Verify fmt catches unformatted file, fixes it, and is idempotent
+    MESSY="$TMP_DIR/messy.pion"
+    printf "pub fn f(x : Int) -> Int {\n    let   y = x + 1   \n\n\nreturn y\n}\n" > "$MESSY"
+    set +e
+    MESSY_CHK="$("$PIONC" fmt --check --json "$MESSY")"
+    MESSY_RC=$?
+    set -e
+    echo "pionc_linux fmt --check messy -> rc=$MESSY_RC out=$MESSY_CHK"
+    if [ "$MESSY_RC" -eq 0 ]; then
+      echo "FAIL: expected non-zero rc on unformatted file" >&2
+      exit 1
+    fi
+    "$PIONC" fmt "$MESSY"
+    FIXED_CHK="$("$PIONC" fmt --check --json "$MESSY")"
+    if [ "$FIXED_CHK" != "{\"ok\":true,\"unformatted\":[]}" ]; then
+      echo "FAIL: file still unformatted after pionc fmt: $FIXED_CHK" >&2
+      exit 1
+    fi
+  '
+S6_FMT_PID="$BG_PID"
+
+build_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log" SAN_BG_PID
+unset PION_ASAN_RT_LIB PION_RT_ASAN_LIB PION_TSAN_RT_LIB PION_QBE_SAN_DIR PION_QBE_SAN
+{
+  IFS= read -r _asan
+  IFS= read -r _tsan
+  IFS= read -r _qbe
+} < "$TMP_DIR/san.paths"
+if [ -n "$_asan" ]; then export PION_ASAN_RT_LIB="$_asan" PION_RT_ASAN_LIB="$_asan"; fi
+if [ -n "$_tsan" ]; then export PION_TSAN_RT_LIB="$_tsan"; fi
+if [ -n "$_qbe" ]; then
+  export PION_QBE_SAN="$_qbe" PION_QBE_SAN_DIR="${_qbe%/*}"
+  _tq0="$(now_ms)"
+  ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:${PION_ASAN_FAST_OPTS}" "$PION_QBE_SAN" -h >/dev/null 2>&1 || true
+  _tq1="$(now_ms)"
+  echo "qbe-san probe (cc=$(cat "${PION_QBE_SAN}.cc" 2>/dev/null || echo unknown)): $((_tq1 - _tq0))ms"
+fi
+
+# Join every overlapped check before running CPU/signal-sensitive gates.
+JOIN_FAIL=0
+if ! bg_join "$S6_REPRO_PID" "$TMP_DIR/s6_repro.log"; then
+  JOIN_FAIL=1
+  echo "FAIL: test-repro.py" >&2
+fi
+S6_REPRO_PID=""
+if ! bg_join "$S6_PROV_PID" "$TMP_DIR/s6_prov.log"; then
+  JOIN_FAIL=1
+  echo "FAIL: test-provenance.py" >&2
+fi
+S6_PROV_PID=""
+if ! bg_join "$S6_LEAN_PID" "$TMP_DIR/s6_lean.log"; then
+  JOIN_FAIL=1
+  echo "FAIL: lean-lock.sh --check" >&2
+fi
+S6_LEAN_PID=""
+if ! bg_join "$S6_NET_PID" "$TMP_DIR/s6_net.log"; then
+  JOIN_FAIL=1
+  echo "FAIL: net_ffi --loopback" >&2
+fi
+S6_NET_PID=""
+if ! bg_join "$S6_HTTP_PID" "$TMP_DIR/s6_http.log"; then
+  JOIN_FAIL=1
+  echo "FAIL: examples/http_loopback" >&2
+fi
+S6_HTTP_PID=""
+if ! bg_join "$S6_FMT_PID" "$TMP_DIR/s6_fmt.log"; then
+  JOIN_FAIL=1
+  echo "FAIL: fmt --check" >&2
+fi
+S6_FMT_PID=""
+if [ -n "$BASELINE_STD_PID" ]; then
+  if bg_join "$BASELINE_STD_PID" "$TMP_DIR/baseline_std.log"; then
+    BASELINE_STD_PID=""
+  else
+    BASELINE_STD_PID=""
+    echo "FAIL: x86-64 baseline check (std-c-obj)" >&2
+    JOIN_FAIL=1
+  fi
+fi
+if [ -n "$BASELINE_PID" ]; then
+  if bg_join "$BASELINE_PID" "$TMP_DIR/baseline.log"; then
+    BASELINE_PID=""
+    echo "[PASS] Linux x86_64 baseline check ($(( $(now_ms) - T_BASELINE_0 )) ms since start, overlapped)"
+  else
+    BASELINE_PID=""
+    echo "FAIL: x86-64 baseline check (binaries/archives)" >&2
+    JOIN_FAIL=1
+  fi
+fi
+if [ -n "$K1X_PID" ]; then
+  if bg_join "$K1X_PID" "$TMP_DIR/k1x.log"; then
+    K1X_PID=""
+    echo "[PASS] K1 qbe -K -t arm64_apple over the whole compiler ($(( $(now_ms) - T_K1X_0 )) ms since start, overlapped)"
+  else
+    K1X_PID=""
+    echo "FAIL: K1 qbe -K -t arm64_apple over the whole compiler" >&2
+    JOIN_FAIL=1
+  fi
+fi
+if bg_join "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"; then
+  FP_ASM_PID=""
+  echo "[PASS] Linux ${LINUX_ARCH_LABEL} (${LINUX_TARGET}) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
+else
+  FP_ASM_PID=""
+  echo "FAIL: Stage ${FP_A} and Stage ${FP_B} assembly differ (or QBE failed)" >&2
+  JOIN_FAIL=1
+fi
+if ! bg_join "$RT_POST_PID" "$TMP_DIR/rt_post.log"; then
+  JOIN_FAIL=1
+  echo "FAIL: runtime functional checks (rt_post)" >&2
+fi
+RT_POST_PID=""
+echo "[3/6] overlapped duration: $(($(now_ms) - _T3_START))ms"
+if [ "$JOIN_FAIL" -ne 0 ]; then
   exit 1
 fi
 
-# Verify fmt catches unformatted file, fixes it, and is idempotent
-MESSY="$TMP_DIR/messy.pion"
-printf 'pub fn f(x : Int) -> Int {\n    let   y = x + 1   \n\n\nreturn y\n}\n' > "$MESSY"
+# Run profiling/signal checks and benchmarks with no background CPU load from this gate.
+"$OUT_DIR/test_prof_linux"
+sh "$RT_DIR/test_prof_signal.sh" "$OUT_DIR/test_prof_linux"
+# The functional suite ran above in rt_post: --bench-only runs only the benchmarks.
 set +e
-MESSY_CHK="$("$PIONC" fmt --check --json "$MESSY")"
-MESSY_RC=$?
+PION_NO_THP=1 stdbuf -oL "$OUT_DIR/test_rt_linux" --bench-only
+BENCH_RC=$?
 set -e
-echo "pionc_linux fmt --check messy -> rc=$MESSY_RC out=$MESSY_CHK"
-if [ "$MESSY_RC" -eq 0 ]; then
-  echo "FAIL: expected non-zero rc on unformatted file" >&2
-  exit 1
-fi
-"$PIONC" fmt "$MESSY"
-FIXED_CHK="$("$PIONC" fmt --check --json "$MESSY")"
-if [ "$FIXED_CHK" != '{"ok":true,"unformatted":[]}' ]; then
-  echo "FAIL: file still unformatted after pionc fmt: $FIXED_CHK" >&2
-  exit 1
+if [ "$BENCH_RC" -ne 0 ]; then
+  echo "NOTE: test_rt --bench-only returned $BENCH_RC (paravirtualized vCPU jitter); continuing functional & MT checks"
 fi
 
 if [ "$MODE" = "bootstrap" ]; then
-  if [ -n "$BASELINE_STD_PID" ]; then
-    if bg_join "$BASELINE_STD_PID" "$TMP_DIR/baseline_std.log"; then
-      BASELINE_STD_PID=""
-    else
-      BASELINE_STD_PID=""
-      echo "FAIL: x86-64 baseline check (std-c-obj)" >&2
-      exit 1
-    fi
-  fi
-  if [ -n "$BASELINE_PID" ]; then
-    if bg_join "$BASELINE_PID" "$TMP_DIR/baseline.log"; then
-      BASELINE_PID=""
-      echo "[PASS] Linux x86_64 baseline check ($(( $(now_ms) - T_BASELINE_0 )) ms since start, overlapped)"
-    else
-      BASELINE_PID=""
-      echo "FAIL: x86-64 baseline check (binaries/archives)" >&2
-      exit 1
-    fi
-  fi
-  if [ -n "$K1X_PID" ]; then
-    if bg_join "$K1X_PID" "$TMP_DIR/k1x.log"; then
-      K1X_PID=""
-      echo "[PASS] K1 qbe -K -t arm64_apple over the whole compiler ($(( $(now_ms) - T_K1X_0 )) ms since start, overlapped)"
-    else
-      K1X_PID=""
-      echo "FAIL: K1 qbe -K -t arm64_apple over the whole compiler" >&2
-      exit 1
-    fi
-  fi
-  if bg_join "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"; then
-    FP_ASM_PID=""
-    echo "[PASS] Linux ${LINUX_ARCH_LABEL} (${LINUX_TARGET}) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
-  else
-    FP_ASM_PID=""
-    echo "FAIL: Stage ${FP_A} and Stage ${FP_B} assembly differ (or QBE failed)" >&2
-    exit 1
-  fi
   echo "ALL LINUX ${LINUX_ARCH_LABEL} (${LINUX_TARGET}) BOOTSTRAP GATES PASSED!"
   GATE_ELAPSED_S=$(( ($(now_ms) - T_GATE_START) / 1000 ))
   echo "test-linux.sh --bootstrap-only duration: ${GATE_ELAPSED_S}s"
@@ -1003,6 +1176,19 @@ if [ "$MODE" = "bootstrap" ]; then
     echo "[WARN] test-linux.sh --bootstrap-only (${LINUX_ARCH_LABEL}) took ${GATE_ELAPSED_S}s (> 60s target)"
   fi
   exit 0
+fi
+if [ "$MODE" = "full" ]; then
+  # Wave K1-A (p98) is the longest E2E suite (two >65,279-section COFF big-obj
+  # assemblies when mingw-w64 is installed). It is independent of everything below
+  # (own mktemp -d + CAS, nothing written to the tree), so it starts now, overlaps
+  # [6/6], and is joined right after the E2E pool, before any wall-clock check.
+  bg_start "$TMP_DIR/p98.log" env PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
+  P98_PID="$BG_PID"
+  T_P98_0="$(now_ms)"
+  # One long single-threaded build: overlapped, joined after the E2E pool.
+  bg_start "$TMP_DIR/core_test.log" env PATH="$ORIG_PATH" PION_CACHE_DIR="$TMP_DIR/cas_core" \
+    sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
+  CORE_PID="$BG_PID"
 fi
 else
   # --e2e-only: reuse prebuilt out/ from --bootstrap-only.
@@ -1566,43 +1752,6 @@ if [ "$MODE" = "full" ]; then
     CORE_PID=""
   else
     CORE_PID=""
-    exit 1
-  fi
-  if [ -n "$BASELINE_STD_PID" ]; then
-    if bg_join "$BASELINE_STD_PID" "$TMP_DIR/baseline_std.log"; then
-      BASELINE_STD_PID=""
-    else
-      BASELINE_STD_PID=""
-      echo "FAIL: x86-64 baseline check (std-c-obj)" >&2
-      exit 1
-    fi
-  fi
-  if [ -n "$BASELINE_PID" ]; then
-    if bg_join "$BASELINE_PID" "$TMP_DIR/baseline.log"; then
-      BASELINE_PID=""
-      echo "[PASS] Linux x86_64 baseline check ($(( $(now_ms) - T_BASELINE_0 )) ms since start, overlapped)"
-    else
-      BASELINE_PID=""
-      echo "FAIL: x86-64 baseline check (binaries/archives)" >&2
-      exit 1
-    fi
-  fi
-  if [ -n "$K1X_PID" ]; then
-    if bg_join "$K1X_PID" "$TMP_DIR/k1x.log"; then
-      K1X_PID=""
-      echo "[PASS] K1 qbe -K -t arm64_apple over the whole compiler ($(( $(now_ms) - T_K1X_0 )) ms since start, overlapped)"
-    else
-      K1X_PID=""
-      echo "FAIL: K1 qbe -K -t arm64_apple over the whole compiler" >&2
-      exit 1
-    fi
-  fi
-  if bg_join "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"; then
-    FP_ASM_PID=""
-    echo "[PASS] Linux ${LINUX_ARCH_LABEL} (${LINUX_TARGET}) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
-  else
-    FP_ASM_PID=""
-    echo "FAIL: Stage ${FP_A} and Stage ${FP_B} assembly differ (or QBE failed)" >&2
     exit 1
   fi
 fi
