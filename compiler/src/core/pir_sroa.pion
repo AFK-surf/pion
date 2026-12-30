@@ -140,7 +140,7 @@ fn pir_try_emit_sret_tail_call(
 ///| Return directly from each forwarded branch, writing into the caller's
 ///| buffer for sret. The caller pushes the block scope, each exit drops
 ///| scopes through the root and leaves g.block_term set.
-fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) -> Unit {
+fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false, dom_stmts~ : Array[LStmt] = []) -> Unit {
   let g = pe.g
   let tl_mark = g.tl_regs.length() // `emit_limit` prefixes below keep their `#thread_local` reads
   let n = blk.stmts.length()
@@ -191,7 +191,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) 
     let flat_cleanup : Array[String] = []
     let eph_cleanup : Array[String] = []
     let rvia_ret = pe.is_sret && tail_kind == 3 && n >= 2 && qbe_recv_via_match_parts(g, blk.stmts[n - 2], blk.stmts[n - 1], mut_vars=Some(pe.mut_vars)) is Some(_)
-    let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=if rvia_ret { n - 2 } else { n - 1 })
+    let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=if rvia_ret { n - 2 } else { n - 1 }, dom_stmts=dom_stmts)
     if !g.block_term && rvia_ret {
       if !qbe_try_emit_chan_recv_via_match_into(pe, blk.stmts[n - 2], blk.stmts[n - 1], true, blk.stmts, n, blk.tail, []) {
         panic("pir internal error: rvia_ret fusion failed")
@@ -207,19 +207,29 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) 
         }
         LSIf(cond, tb, eb, _, _) => {
           pir_clear_oob_cache(pe)
+          let (empty_b, exit_b) = (LBlock::{ stmts: [], tail: None }, LBlock::{ stmts: [LSPanic("", EMPTY_SPAN)], tail: None })
+          let mk_rdom = fn(want : Bool) -> Array[LStmt] {
+            if g.target_wasm { return [] }
+            let is_el = cond is LLit("else", _, _)
+            if !want && is_el { return [] }
+            let out : Array[LStmt] = []; let st0 = if n - 1 <= 30 { 0 } else { n - 31 }
+            if st0 == 0 { let mut di = if dom_stmts.length() + (n - 1) > 30 { dom_stmts.length() + (n - 1) - 30 } else { 0 }; while di < dom_stmts.length() { out.push(dom_stmts[di]); di = di + 1 } }
+            let mut si = st0; while si < n - 1 { out.push(blk.stmts[si]); si = si + 1 }
+            if !is_el { out.push(if want { LSIf(cond, empty_b, exit_b, "", TUnit) } else { LSIf(cond, exit_b, empty_b, "", TUnit) }) }; out
+          }
           let l_then = qbe_lbl(g, "pir_then")
           let l_else = qbe_lbl(g, "pir_else")
           pir_emit_cond_branch(pe, cond, l_then, l_else)
           qbe_emit_lbl(g, l_then)
           pir_clear_oob_cache(pe)
           pir_push_rc_scope(pe)
-          pir_emit_block_returning(pe, tb)
+          pir_emit_block_returning(pe, tb, dom_stmts=mk_rdom(true))
           g.block_term = true
           pir_pop_rc_scope_skip(pe, []) // recycles closed stack sret Result slots too
           qbe_emit_lbl(g, l_else)
           pir_clear_oob_cache(pe)
           pir_push_rc_scope(pe)
-          pir_emit_block_returning(pe, eb)
+          pir_emit_block_returning(pe, eb, dom_stmts=mk_rdom(false))
           g.block_term = true
           pir_pop_rc_scope_skip(pe, [])
         }
@@ -244,7 +254,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) 
   }
   let flat_cleanup : Array[String] = []
   let eph_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup)
+  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, dom_stmts=dom_stmts)
   if !g.block_term {
     match tail_flat_opt {
       Some((_, arr_temps)) => {
