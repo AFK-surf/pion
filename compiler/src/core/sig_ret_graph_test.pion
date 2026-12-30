@@ -1,0 +1,102 @@
+///|
+/// The functions that `root` leads to, by the rules alone: the names are looked up in the tables again for each question.
+fn ret_graph_by_rule(
+  root : String,
+  fn_keys : Array[String],
+  fn_calls : Array[Array[String]],
+  fn_aliases : Map[String, String],
+  methods : Map[String, Array[Int]],
+) -> Array[Bool] {
+  let out = Array::make(fn_keys.length(), false)
+  let names = [root]
+  let at_name = fn(name : String) -> Int { fn_keys.index_of(name).unwrap_or(-1) }
+  let calls_all = fn(name : String) -> Bool {
+    for p in ["cf:", "fw:", "fp:", "$slot_", "$cslot_", "$ret:", "$ret_od:"] { if name.starts_with(p) { return true } }
+    false
+  }
+  let follow = fn(call : String) -> Unit {
+    let to = call.split("@")[0].split("?")[0]
+    if to != "" && to != "$fp" && !names.contains(to) { names.push(to) }
+  }
+  let mut at = if root == "" || root == "?" || root == "$fp" { 1 } else { 0 }
+  while at < names.length() {
+    let name = names[at]
+    at = at + 1
+    let own = at_name(name)
+    if own >= 0 { out[own] = true }
+    if own < 0 && name.starts_with("$ret:") { follow(name.slice(5, name.length())) }
+    if own >= 0 && calls_all(name) { for call in fn_calls[own] { follow(call) } }
+    if fn_aliases.get(name) is Some(to) { follow(to) }
+    for f in methods.get(name).unwrap_or([]) { follow(fn_keys[f]) }
+    let ret = at_name("$ret:" + name)
+    if ret >= 0 {
+      out[ret] = true
+      for call in fn_calls[ret] { follow(call) }
+    }
+  }
+  out
+}
+
+///|
+test "what a name leads to is the same by numbers and by the rules, while the tables grow" {
+  let mut seed = 7
+  let pick = fn(n : Int) -> Int { seed = (seed * 1103 + 12345) % 65536; seed / 7 % n }
+  let plain = ["a", "b", "c", "d", "A::m", "B::m", "C::k", "cf:A.f", "fw:A.f", "fp:A.g", "$slot_1", "$cslot_2"]
+  let aliases = ["x", "y", "z", "$param:a~0"]
+  let some_name = fn() -> String {
+    let base = match pick(8) {
+      0 => ".m"
+      1 => ".k"
+      2 => aliases[pick(aliases.length())]
+      3 => ["", "?", "$fp", "lost"][pick(4)]
+      _ => plain[pick(plain.length())]
+    }
+    ["", "", "$ret:", "$ret:$ret:", "$ret_od:"][pick(5)] + base
+  }
+  let mut asked = 0
+  let mut led = 0
+  for _ in 0..<400 {
+    let fn_keys : Array[String] = []
+    let fn_key_idx : Map[String, Int] = Map([])
+    let fn_calls : Array[Array[String]] = []
+    let methods : Map[String, Array[Int]] = Map([])
+    let fn_aliases : Map[String, String] = Map([])
+    for k in plain {
+      if pick(4) == 0 { continue }
+      if k.contains("::") {
+        let m = "." + k.split("::")[1]
+        match methods.get(m) { Some(a) => a.push(fn_keys.length()); None => methods.set(m, [fn_keys.length()]) }
+      }
+      fn_key_idx.set(k, fn_keys.length())
+      fn_keys.push(k)
+      fn_calls.push([])
+    }
+    if fn_keys.is_empty() { continue }
+    for a in aliases { if pick(2) == 0 { fn_aliases.set(a, some_name()) } }
+    let g = ret_graph_new(fn_keys, fn_key_idx, fn_calls, fn_aliases, methods)
+    for gen in 0..<6 {
+      // Several names, one after the other: what one of them led to is not found again.
+      let flags : Array[Bool] = []
+      let called : Array[Int] = []
+      let want = Array::make(fn_keys.length(), false)
+      for _ in 0..<4 {
+        let root = some_name()
+        let mut more = false
+        for f, on in ret_graph_by_rule(root, fn_keys, fn_calls, fn_aliases, methods) { if on && !want[f] { want[f] = true; more = true } }
+        assert_eq(ret_graph_mark_called(g, gen, root, flags, called), more)
+        for f, on in want { assert_true(called.contains(f) == on, "\{root} and \{fn_keys[f]}") }
+        asked = asked + 1
+      }
+      led = led + called.length()
+      // The tables grow: a hub, and calls.
+      let hub = ["$ret:", "$ret:$ret:", "$ret_od:"][pick(3)] + plain[pick(plain.length())]
+      if !fn_keys.contains(hub) {
+        fn_key_idx.set(hub, fn_keys.length())
+        fn_keys.push(hub)
+        fn_calls.push([])
+      }
+      for _ in 0..<3 { fn_calls[pick(fn_keys.length())].push(some_name() + ["", "@1", "@2?0=b", "?1=c"][pick(4)]) }
+    }
+  }
+  assert_true(asked > 9000 && led > 3000, "\{asked} questions, \{led} functions found")
+}

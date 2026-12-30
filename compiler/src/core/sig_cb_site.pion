@@ -1,0 +1,175 @@
+// Callbacks that get a function from the one that calls them. `fn apply(x, k) { k(x) }` does not say whether it calls `x`: what it gets as `k` does. So
+// each such call makes a rule of `apply`, and where `apply` is called, what is there for `k` decides about what is there for `x`.
+//
+// A rule is used only where both are seen together. In every other place what the callback gets counts as called, as it does for a function that nothing is
+// known of: where `k` may be something else than functions whose lines are here, where `apply` is not called but given away, and where something is put
+// into `k`. So a way to reach `apply` that is not foreseen here brings an edge too many, never one too few.
+
+///|
+/// What comes of `depth` calls (65: any number) of a function, or of a parameter (`f|number`).
+struct CbValue {
+  name : String
+  is_param : Bool
+  depth : Int
+}
+
+///|
+/// The parameter `k` of a function is called with `value` as its `slot`. `own`: the parameter of the same function that `value` comes of (-1: of another
+/// one, or of a function). `open`: `value` counts as called wherever the function is reached.
+struct CbRule {
+  k : Int
+  slot : String
+  value : CbValue
+  own : Int
+  mut open : Bool
+}
+
+///|
+/// What a call hands to one parameter: `values`, and of these the functions (and what stands for functions) by their number, the parameters, and whether
+/// it may be something else than functions whose lines are here.
+struct CbGiven {
+  values : Array[CbValue]
+  fns : Array[Int]
+  params : Array[String]
+  mut unknown : Bool
+}
+
+///|
+/// A call of a function with rules, `done` of which were used here. `from`: the caller, or the default of a parameter, or below zero a constant.
+struct CbSite {
+  from : Int
+  is_fdef : Bool
+  desc : SigCallDesc
+  given : Map[Int, CbGiven]
+  mut done : Int
+}
+
+///|
+/// A function with rules, and the calls of it.
+struct CbOwner {
+  key : String
+  f : Int
+  rules : Array[CbRule]
+  sites : Array[CbSite]
+}
+
+///|
+/// What the callback `f` does with one slot: at which `depths` it calls what it gets there, and how many `puts` into that were read. `gets`: what it gets
+/// there and from which call, `done` of which were told all this.
+struct CbUse {
+  f : Int
+  slot : String
+  depths : Array[Int]
+  mut puts : Int
+  gets : Array[(CbSite, CbValue)]
+  mut done : Int
+}
+
+///|
+/// The calls that were read, by their number: the caller (twice its number, one more for the default of a parameter, below zero for a constant), the place
+/// of the call there, what is called, and the last call of the same before it (-1: none). What is called is twice the number of a function, or for a
+/// method name that of the first method and one more.
+struct CbCalls {
+  from : Array[Int]
+  at : Array[Int]
+  what : Array[Int]
+  before : Array[Int]
+  // By what is called: the last call of it, and the functions with rules that it may be.
+  last : Array[Int]
+  owners : Map[Int, Array[Int]]
+  // How many calls were given to the functions with rules.
+  mut given : Int
+}
+
+///|
+fn cb_calls_new() -> CbCalls { CbCalls::{ from: [], at: [], what: [], before: [], last: [], owners: Map([]), given: 0 } }
+
+///|
+fn cb_calls_note(c : CbCalls, what : Int, from : Int, at : Int) -> Unit {
+  while c.last.length() <= what { c.last.push(-1) }
+  c.from.push(from)
+  c.at.push(at)
+  c.what.push(what)
+  c.before.push(c.last[what])
+  c.last[what] = c.what.length() - 1
+}
+
+///|
+/// Gives each call that was noted since the last time to the functions with rules that it may call.
+fn cb_calls_new_of_owned(c : CbCalls, give : (Int, Int) -> Unit) -> Unit {
+  for n in c.given..<c.what.length() { if c.owners.get(c.what[n]) is Some(fs) { for f in fs { give(n, f) } } }
+  c.given = c.what.length()
+}
+
+///|
+/// Takes in that the function `f` with rules may be what is called, and gives it the calls so far.
+fn cb_calls_own(c : CbCalls, what : Int, f : Int, give : (Int, Int) -> Unit) -> Unit {
+  match c.owners.get(what) { Some(fs) => fs.push(f); None => c.owners.set(what, [f]) }
+  let mut n = if what < c.last.length() { c.last[what] } else { -1 }
+  while n >= 0 {
+    give(n, f)
+    n = c.before[n]
+  }
+}
+
+///|
+fn cb_depth(d : Int) -> Int { if d > 64 { 65 } else { d } }
+
+///|
+/// What `name` in a call stands for: `$param:f~1` for a parameter, `$retp:f~1` for what comes of calling it, and `$ret:` before a name for one call more.
+fn cb_value(name : String) -> CbValue {
+  let mut cur = name
+  let mut depth = 0
+  while starts_with_str(cur, "$ret:") {
+    depth = depth + 1
+    cur = slice_str(cur, 5, cur.length())
+  }
+  let called = starts_with_str(cur, "$retp:")
+  if !called && !starts_with_str(cur, "$param:") { return CbValue::{ name: name, is_param: false, depth: 0 } }
+  let of = slice_str(cur, if called { 6 } else { 7 }, cur.length())
+  let cut = sig_demand_find_last_char(of, 126)
+  CbValue::{ name: slice_str(of, 0, cut) + "|" + slice_str(of, cut + 1, of.length()), is_param: true, depth: cb_depth(if called { depth + 1 } else { depth }) }
+}
+
+///|
+fn cb_given(site : CbSite, p : Int) -> CbGiven {
+  if site.given.get(p) is Some(given) { return given }
+  let given = CbGiven::{ values: [], fns: [], params: [], unknown: false }
+  site.given.set(p, given)
+  given
+}
+
+///|
+/// Takes in that the call hands `name` to the parameter `p`. `f`: its number (-1: it has none), and `told`: whether it is a function whose lines are here.
+fn cb_give(site : CbSite, p : Int, name : String, f : Int, told : Bool) -> Unit {
+  let given = cb_given(site, p)
+  if name == "" || name == "?" || name == "$fp" {
+    given.unknown = true
+    return
+  }
+  let v = cb_value(name)
+  given.values.push(v)
+  if v.is_param && v.depth == 0 {
+    sig_push_unique_str(given.params, v.name)
+    return
+  }
+  if f >= 0 { sig_add_unique_int(given.fns, f) }
+  if !told { given.unknown = true }
+}
+
+///|
+/// What the callback of `rule` gets at this call.
+fn cb_values_at(site : CbSite, rule : CbRule) -> Array[CbValue] {
+  if rule.own < 0 { return [rule.value] }
+  let out : Array[CbValue] = []
+  if site.given.get(rule.own) is Some(given) { for v in given.values { out.push(CbValue::{ ..v, depth: cb_depth(v.depth + rule.value.depth) }) } }
+  out
+}
+
+///|
+/// What an alias stands for in the end.
+fn sig_alias_end(fn_aliases : Map[String, String], name : String) -> String {
+  let mut cur = name
+  for _ in 0..<100 { match fn_aliases.get(cur) { Some(to) => cur = to; None => break } }
+  cur
+}
