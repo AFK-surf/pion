@@ -119,6 +119,7 @@ HOTSPOT_LIMITS = {
     "core/lean_sem.pion": 3200,
     "core/lean_sem_split.pion": 320,
     "core/lean_sem_types.pion": 900,
+    "core/lint_idioms.pion": 2800,
     "core/mg_edges.pion": 230,
     "core/mut_global*.pion": 6400,
     "core/name_hint.pion": 260,
@@ -778,7 +779,7 @@ def pionc_build_self_test() -> list:
 # records them. A new one is an error until it is shown to be recorded.
 # Every module of core is looked at but those that only check, format, answer questions
 # or work on another representation: nothing they find reaches a stub or an object.
-BODY_OFFLINE = {"core/lean.pion", "core/lint.pion", "core/lint_antifootgun.pion", "core/mutex_fix.pion",
+BODY_OFFLINE = {"core/lean.pion", "core/lint.pion", "core/lint_antifootgun.pion", "core/lint_idioms.pion", "core/mutex_fix.pion",
                 "core/query.pion", "core/query_types.pion", "core/reexport.pion", "core/stub_pos.pion"}
 # Lowered functions and inline candidates, not declarations; so are the arms of a match,
 # by any name that a loop over `arms` or an index gives them (`BODY_ARM_RE`).

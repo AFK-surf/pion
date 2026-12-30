@@ -421,7 +421,13 @@ let SM_LONG_TABLE : Int = 256
 /// each element of a list literal by itself, which takes minutes for the dictionary of a compressor.
 fn sm_words(ds : Array[String], ty : String, bits : Int) -> String {
   let sb = StringBuilder()
-  sb.write_string("(Rt." + (if ty.starts_with("U") { "words" } else { "swords" }) + " ." + ty + " " + ds.length().to_string() + " 0x")
+  sb.write_string("(Rt.")
+  sb.write_string((if ty.starts_with("U") { "words" } else { "swords" }))
+  sb.write_string(" .")
+  sb.write_string(ty)
+  sb.write_string(" ")
+  sb.write_string(ds.length().to_string())
+  sb.write_string(" 0x")
   for i in 0..<ds.length() {
     let v = qbe_parse_int64_lit(ds[ds.length() - 1 - i])
     for k in 0..<bits / 4 { sb.write_byte(str_code_at("0123456789abcdef", (v >> (bits - 4 - 4 * k)).to_int() & 15).to_byte()) }
@@ -675,9 +681,9 @@ fn sm_c_name(x : SmX, t : Ty) -> String {
   let sb = StringBuilder()
   let mut via = false
   for k, part in ty_to_string(sm_c_names(x.g, t)).split("\u{1}") {
-    if k % 2 == 0 { if part.length() > 0 { sb.write_string((if sb.to_string().length() > 0 { " ++ " } else { "" }) + lean_string_lit(part)) } } else {
+    if k % 2 == 0 { if part.length() > 0 { sb.write_string((if sb.length() > 0 { " ++ " } else { "" }) + lean_string_lit(part)) } } else {
       via = true
-      sb.write_string((if sb.to_string().length() > 0 { " ++ " } else { "" }) + "(← Rt.C.nameVia " + sm_dict(x, sm_c_trait(false), TParam(part)) + ")")
+      sb.write_string((if sb.length() > 0 { " ++ " } else { "" }) + "(← Rt.C.nameVia " + sm_dict(x, sm_c_trait(false), TParam(part)) + ")")
     }
   }
   if via { "do return " + sb.to_string() } else { "pure " + sb.to_string() }
@@ -867,7 +873,7 @@ fn sm_ref_args(it : SmItem, f : LFnDef, t : Ty) -> Array[Ty] {
   let sub : Map[String, Ty] = Map([])
   unify_tparams(TFn(sm_param_tys(f), f.ret_ty), t, sub)
   let args : Array[Ty] = []
-  for p in it.type_params { args.push(match sub.get(p) { Some(a) => a; None => TUnit }) }
+  for p in it.type_params { args.push(sub.get(p).unwrap_or(TUnit)) }
   args
 }
 
@@ -1530,7 +1536,7 @@ fn sm_eq_body(x : SmX, t : Ty) -> Option[LBlock] {
   let (a, b) = (LVar("a", t), LVar("b", t))
   match t {
     TStruct(n, args) | TEnum(n, args) => {
-      let i = match sm_type(x.g, n) { Some(i) => i; None => return None }
+      let i = sm_type(x.g, n)?
       let ty = x.g.types[i]
       if !ty.derive_eq { return None }
       let sub = make_subst(ty.type_params, args)
@@ -1851,7 +1857,7 @@ fn sm_builtin(x : SmX, ind : Int, f : String, a : Array[String], tys : Array[Ty]
     "CFnPtr" =>
       match x.g.csyms.get(m) {
         Some((key, any)) => {
-          let ed = match x.g.items[x.g.idx.get(key).unwrap_or(0)].lower() { Some(l) => l; None => return None }
+          let ed = x.g.items[x.g.idx.get(key).unwrap_or(0)].lower()?
           let of = fn(any : String) -> String { sm_register(x, any, sm_param_tys(ed), ed.ret_ty) + " " + sm_code_of(x, key, []) }
           step("Rt.Ptr.ofCFn [" + of("false") + (if any { ", " + of("true") } else { "" }) + "]")
         }
@@ -1921,7 +1927,7 @@ fn sm_simd(x : SmX, ind : Int, f : String, m : String, a : Array[String], tys : 
   if m.starts_with("simd_find_") || m == "simd_mismatch_bytes" || m == "simd_cmp_bytes" || m == "simd_count_chars_bytes" {
     let args : Array[String] = []
     for i, v in a {
-      args.push(if tys[i] is TInt { v } else { match sm_bytes_of(x, ind, v, tys[i]) { Some(b) => b; None => return None } })
+      args.push(if tys[i] is TInt { v } else { sm_bytes_of(x, ind, v, tys[i])? })
     }
     let op = match m { "simd_find_bytes" | "simd_find_str" => "find"; _ => m.replace("simd_", "").replace("_bytes", "").replace("_str", "") }
     return Some(("Rt.Simd." + op + sm_spaced(args), true))
@@ -2612,7 +2618,9 @@ fn sm_emit_fn(g : SmG, it : SmItem, stubs : Array[String], out : Array[String]) 
   for b in it.bounds {
     let n = b.tparam + " : " + b.trait_key
     names.push(n)
-    ps.write_string(" («" + n + "» : ClosVal)")
+    ps.write_string(" («")
+    ps.write_string(n)
+    ps.write_string("» : ClosVal)")
     encs.push("Rt.dict «" + n + "»")
   }
   for p in lfn.params {
@@ -2621,7 +2629,11 @@ fn sm_emit_fn(g : SmG, it : SmItem, stubs : Array[String], out : Array[String]) 
     names.push(p.name)
     if !it.boxed.contains(p.name) { own.push(p.name) }
     let t = if it.boxed.contains(p.name) { "Addr" } else { sm_ty(x, p.ty) }
-    ps.write_string(" (" + sm_name(p.name) + " : " + t + ")")
+    ps.write_string(" (")
+    ps.write_string(sm_name(p.name))
+    ps.write_string(" : ")
+    ps.write_string(t)
+    ps.write_string(")")
     if p.is_mut { mut_params.push(p.name); rets.push(t) }
   }
   let ret = if rets.length() == 0 { "Unit" } else { "(" + sm_join(rets, " × ") + ")" }
@@ -2652,9 +2664,10 @@ fn sm_emit_fn(g : SmG, it : SmItem, stubs : Array[String], out : Array[String]) 
     let args : Array[String] = []
     for i, v in vs { if i < it.captured { env.push(v) } else { args.push(v) } }
     let f = StringBuilder()
-    f.write_string(it.lean + (if it.recursive { ".body" } else { "" }))
-    for tp in it.type_params { f.write_string(" (" + sm_tparam(tp) + " := Val)") }
-    for n in names { f.write_string(" «a " + n + "»") }
+    f.write_string(it.lean)
+    f.write_string((if it.recursive { ".body" } else { "" }))
+    for tp in it.type_params { f.write_string(" ("); f.write_string(sm_tparam(tp)); f.write_string(" := Val)") }
+    for n in names { f.write_string(" «a "); f.write_string(n); f.write_string("»") }
     out.push("def " + it.lean + ".code : List Val → List Val → Expr")
     out.push("  | " + sm_list_pat(env) + ", " + sm_list_pat(args) + " => do")
     for i, v in vs { out.push("    let «a " + names[i] + "» ← " + (if i < it.bounds.length() { "Rt.dictM " } else { "decodeM _ " }) + v) }

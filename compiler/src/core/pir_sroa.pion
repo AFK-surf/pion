@@ -322,7 +322,7 @@ fn pir_ty_is_stack_agg_param(g : QbeGen, ty : Ty) -> Bool {
           None => false
         }
       }
-    TTuple(es) => es.length() >= 1 && (match pir_packed_val_info(g, ty) { Some(_) => false; None => true })
+    TTuple(es) => es.length() >= 1 && (pir_packed_val_info(g, ty).is_none())
     TOption(inner) => !qbe_is_niche_opt_inner(g, inner) && !qbe_is_packed_opt_inner(g, inner)
     TEnum(_, _) => qbe_ty_is_stack_enum(g, ty)
     TStrView | TBytesView | TImmBytesView => true
@@ -668,7 +668,7 @@ fn pir_ensure_sstrbuf_helper(g : QbeGen, kind : Int) -> Unit {
 fn pir_emit_stack_strbuf_init(g : QbeGen) -> String {
   pir_ensure_sstrbuf_helper(g, 0)
   let (raw, sb) = (qbe_tmp(g), qbe_tmp(g))
-  g.fn_allocs.write_string("    " + raw + " =l alloc8 128\n")
+  g.fn_allocs.write_string("    "); g.fn_allocs.write_string(raw); g.fn_allocs.write_string(" =l alloc8 128\n")
   qbe_emit4(g, sb, " =l call $__pion_sb_stack_init(l ", raw, ")")
   sb
 }
@@ -1869,7 +1869,7 @@ fn pir_fmt_const_scalar(g : QbeGen, ty : Ty, kind : String, raw : String, is_neg
   }
   match (ty, kind, is_neg) {
     (TString, "string", false) =>
-      Some("l $pion_str_" + qbe_intern_string(g, raw).to_string() + "_hdr + 24")
+      Some("l $pion_str_" + qbe_intern_string(g, raw) + "_hdr + 24")
     (TInt, "int", false) =>
       Some((if flat { "l " } else { "w " }) + qbe_parse_int64_lit(raw).to_int().to_string())
     (TInt, "int", true) =>
@@ -1940,10 +1940,7 @@ fn pir_try_emit_const_array_lit(pe : PirEmit, elems : Array[LExpr], ty : Ty) -> 
       // is the only user of arr_copy. Immutable tables need no copy.
       let min_flat = if g.target_wasm { 24 } else { 16 }
       if !is_imm_arr && n_elems < min_flat { return None }
-      let ft = match pir_flat_elem_tys(g, elem_ty) {
-        Some(ts) => ts
-        None => return None
-      }
+      let ft = pir_flat_elem_tys(g, elem_ty)?
       // Use the resolved layout for both the table and its RC mask.
       // Even an initially immortal slot can later hold a heap object.
       let mut mask = 0
@@ -2011,15 +2008,9 @@ fn pir_try_emit_const_array_lit(pe : PirEmit, elems : Array[LExpr], ty : Ty) -> 
     let data = StringBuilder()
     if n_elems > 0 {
       let wsym = qbe_intern_imm_words_sym(g, sym, align_str, is_rodata, words_s, data)
-      data.write_string(
-        "data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l " +
-        n + ", l " + n + ", w " + elem_is_obj + ", w " + stride_str + ", l " + wsym + " }\n",
-      )
+      data.write_string("data "); data.write_string(sym); data.write_string("_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l "); data.write_string(n); data.write_string(", l "); data.write_string(n); data.write_string(", w "); data.write_string(elem_is_obj); data.write_string(", w "); data.write_string(stride_str); data.write_string(", l "); data.write_string(wsym); data.write_string(" }\n")
     } else {
-      data.write_string(
-        "section \".rodata\" data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l 0, l 0, w " +
-        elem_is_obj + ", w " + stride_str + ", l 0 }\n",
-      )
+      data.write_string("section \".rodata\" data "); data.write_string(sym); data.write_string("_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l 0, l 0, w "); data.write_string(elem_is_obj); data.write_string(", w "); data.write_string(stride_str); data.write_string(", l 0 }\n")
     }
     g.i32_literal_tables.push(data.to_string())
     let arr = qbe_tmp(g)
@@ -2033,10 +2024,10 @@ fn pir_try_emit_const_array_lit(pe : PirEmit, elems : Array[LExpr], ty : Ty) -> 
   if is_rodata {
     data.write_string("section \".rodata\" ")
   }
-  data.write_string("data " + sym + "_words = align " + align_str + " { ")
+  data.write_string("data "); data.write_string(sym); data.write_string("_words = align "); data.write_string(align_str); data.write_string(" { ")
   data.write_string(words_s)
   data.write_string(" }\n")
-  data.write_string("data " + sym + " = align 8 { l " + n + ", l " + n + ", w " + elem_is_obj + ", w " + stride_str + ", l " + sym + "_words }\n")
+  data.write_string("data "); data.write_string(sym); data.write_string(" = align 8 { l "); data.write_string(n); data.write_string(", l "); data.write_string(n); data.write_string(", w "); data.write_string(elem_is_obj); data.write_string(", w "); data.write_string(stride_str); data.write_string(", l "); data.write_string(sym); data.write_string("_words }\n")
   g.i32_literal_tables.push(data.to_string())
   let arr = qbe_tmp(g)
   qbe_emit4(g, arr, " =l call $pion_arr_copy(l ", sym, ")")
@@ -3645,7 +3636,7 @@ fn pir_try_emit_array_shift(pe : PirEmit, stmts : Array[LStmt], i : Int, limit :
   let mut key_reg = ""
   if is_flat {
     key_slot = qbe_tmp(g)
-    g.fn_allocs.write_string("    " + key_slot + " =l alloc8 " + flat_stride.to_string() + "\n")
+    g.fn_allocs.write_string("    "); g.fn_allocs.write_string(key_slot); g.fn_allocs.write_string(" =l alloc8 "); g.fn_allocs.write_string(flat_stride.to_string()); g.fn_allocs.write_string("\n")
     let src0 = qbe_emit_arr_elem_addr(g, dp0, il, flat_stride)
     pir_emit_raw_elem_copy(g, src0, key_slot, flat_stride)
     pe.flat_elem_ptrs.set(key, key_slot)

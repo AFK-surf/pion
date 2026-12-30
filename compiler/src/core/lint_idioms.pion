@@ -1,0 +1,2449 @@
+///|
+// =============================================================================
+// Idiom & simplification lint rules (Wave 1, 16 mandatory `L_*` rules):
+//   1.  L_BOOL_COMPARISON       (`x == true`, `x != false`, flipped)
+//   2.  L_DOUBLE_NEGATION       (`!!e`)
+//   3.  L_REDUNDANT_IF_BOOL     (`if c { true } else { false }`)
+//   4.  L_EMPTY_ELSE            (statement-position `if c { ... } else {}`)
+//   5.  L_IDENTICAL_BRANCHES    (identical if/else branches; duplicate else-if cond)
+//   6.  L_SELF_COMPARISON       (`e op e`, exempt float `==`/`!=` & test cmp)
+//   7.  L_MATCH_IS_PREDICATE    (`match opt/res` -> `.is_some()` etc.)
+//   8.  L_MANUAL_TRY            (`match res/opt` -> `e?`)
+//   9.  L_MANUAL_UNWRAP_OR      (`match opt/res` -> `e.unwrap_or(d)`)
+//   10. L_REDUNDANT_TO_STRING   (`s.to_string()` on `String`)
+//   11. L_SB_TO_STRING_LENGTH   (`sb.to_string().length()` / `.is_empty()`)
+//   12. L_SB_WRITE_ALLOC        (`write_string(s.slice/b.to_string/a+b)`)
+//   13. L_SLICE_EQ_ALLOC        (`s.slice(a, b) == t` -> `s.view(a, b).eq_str(t)`)
+//   14. L_PUSH_LOOP_EXTEND      (`for x in src { dst.push(x) }`)
+//   15. L_INDEX_OF_CONTAINS     (`s.index_of(sub) >= 0`, `arr.index_of(x).is_some()`)
+//   16. L_MAP_CONTAINS_THEN_GET (`if m.contains(k) { ... m.get(k) ... }`)
+// =============================================================================
+
+///|
+struct IdiomCtx {
+  tc : TypeChecker
+  file : String
+  mut in_test : Bool
+  ret_stack : Array[Option[Ty]]
+  scopes : Array[Map[String, Bool]]
+  mut ft_opt : Option[QtFileTokens]
+  mut ft_tried : Bool
+  raw_sources : Map[String, String]
+  out : Array[Diagnostic]
+}
+
+///|
+fn li_get_ft(ctx : IdiomCtx) -> Option[QtFileTokens] {
+  if !ctx.ft_tried {
+    ctx.ft_tried = true
+    match ctx.raw_sources.get(ctx.file) {
+      Some(src) => ctx.ft_opt = Some(qt_build_file_tokens(ctx.file, src))
+      None => ()
+    }
+  }
+  ctx.ft_opt
+}
+
+///|
+fn li_push_scope(ctx : IdiomCtx) -> Unit {
+  ctx.scopes.push(Map([]))
+}
+
+///|
+fn li_pop_scope(ctx : IdiomCtx) -> Unit {
+  if ctx.scopes.length() > 0 {
+    let _ = ctx.scopes.pop()
+  }
+}
+
+///|
+fn li_bind(ctx : IdiomCtx, name : String, is_mut : Bool) -> Unit {
+  if ctx.scopes.length() > 0 && name.length() > 0 && name != "_" {
+    ctx.scopes[ctx.scopes.length() - 1].set(name, is_mut)
+  }
+}
+
+///|
+fn li_is_local(ctx : IdiomCtx, name : String) -> Bool {
+  let mut i = ctx.scopes.length() - 1
+  while i >= 0 {
+    if ctx.scopes[i].contains(name) { return true }
+    i = i - 1
+  }
+  false
+}
+
+///|
+fn li_is_immut_local(ctx : IdiomCtx, name : String) -> Bool {
+  let mut i = ctx.scopes.length() - 1
+  while i >= 0 {
+    match ctx.scopes[i].get(name) {
+      Some(is_mut) => return !is_mut
+      None => ()
+    }
+    i = i - 1
+  }
+  false
+}
+
+///|
+fn li_is_builtin_ctor(ctx : IdiomCtx, name : String) -> Bool {
+  !li_is_local(ctx, name) &&
+  !ctx.tc.fns.contains(name) &&
+  !ctx.tc.extern_fns.contains(name) &&
+  !ctx.tc.consts.contains(name)
+}
+
+///|
+fn li_expr_ty(ctx : IdiomCtx, e : Expr) -> Option[Ty] {
+  tc_expr_ty_get(ctx.tc, expr_span(e))
+}
+
+///|
+fn li_is_bool(ctx : IdiomCtx, e : Expr) -> Bool {
+  match li_expr_ty(ctx, e) {
+    Some(TBool) => true
+    _ => false
+  }
+}
+
+///|
+fn li_is_string(ctx : IdiomCtx, e : Expr) -> Bool {
+  match li_expr_ty(ctx, e) {
+    Some(TString) => true
+    _ => false
+  }
+}
+
+///|
+fn li_is_sb(ctx : IdiomCtx, e : Expr) -> Bool {
+  match li_expr_ty(ctx, e) {
+    Some(TStringBuilder) => true
+    _ => false
+  }
+}
+
+///|
+fn li_is_builtin_method(ctx : IdiomCtx, sp : Span, name : String) -> Bool {
+  rm_get(ctx.tc.resolved_method_calls, sp, RM_TAG_BARE) == Some("__builtin__::" + name)
+}
+
+///|
+fn li_range_valid(ft : QtFileTokens, s_ti : Int, e_ti : Int) -> Bool {
+  let max_real = ft.tokens.length() - 2
+  s_ti >= 0 && e_ti >= s_ti && e_ti <= max_real
+}
+
+///|
+fn li_has_comment(ft : QtFileTokens, s_ti : Int, e_ti : Int) -> Bool {
+  let mut t = s_ti + 1
+  while t <= e_ti {
+    if lint_skip_ws(ft.source, ft.ends[t - 1]) != ft.starts[t] {
+      return true
+    }
+    t = t + 1
+  }
+  false
+}
+
+///|
+fn li_range_text(ft : QtFileTokens, s_ti : Int, e_ti : Int) -> String {
+  slice_str(ft.source, ft.starts[s_ti], ft.ends[e_ti])
+}
+
+///|
+fn li_make_replace(
+  ft : QtFileTokens,
+  s_ti : Int,
+  e_ti : Int,
+  replacement : String,
+) -> TextEdit {
+  let lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[s_ti])
+  let hi = lint_offset_to_line_col(ft.line_offsets, ft.ends[e_ti])
+  text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, replacement, "machine")
+}
+
+///|
+fn li_is_wrapped_in_parens(ft : QtFileTokens, s_ti : Int, e_ti : Int) -> Bool {
+  if !li_range_valid(ft, s_ti, e_ti) {
+    return false
+  }
+  match ft.tokens[s_ti].kind {
+    LParen => ft.match_close[s_ti] == e_ti
+    _ => false
+  }
+}
+
+///|
+fn li_needs_parens_for_neg(e : Expr) -> Bool {
+  match e {
+    EIdent(_, _) | EPath(_, _, _) | EBool(_, _) | EField(_, _, _) | EIndex(_, _, _) => false
+    ECall(_, _, _) | EMethodCall(_, _, _, _) | ETuple(_, _) | EBlock(_, _) | ETry(_, _) => false
+    _ => true
+  }
+}
+
+///|
+fn li_range_has_top_level_pipe(ft : QtFileTokens, s_ti : Int, e_ti : Int) -> Bool {
+  let mut depth = 0
+  let mut i = s_ti
+  while i <= e_ti {
+    match ft.tokens[i].kind {
+      LParen | LBracket | LBrace | InterpStart(_) => depth = depth + 1
+      RParen | RBracket | RBrace | InterpEnd(_) => if depth > 0 { depth = depth - 1 }
+      PipeGt if depth == 0 => return true
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn li_wrap_as_val(ft : QtFileTokens, e : Expr, s_ti : Int, e_ti : Int) -> String {
+  let (ws, we) = qt_wrap_parens(ft, s_ti, e_ti)
+  let txt = li_range_text(ft, ws, we)
+  let wrapped = li_is_wrapped_in_parens(ft, ws, we)
+  if !wrapped && (li_needs_parens_as_val(e) || li_range_has_top_level_pipe(ft, ws, we)) { "(" + txt + ")" } else { txt }
+}
+
+///|
+fn li_wrap_for_neg(ft : QtFileTokens, e : Expr, s_ti : Int, e_ti : Int) -> String {
+  let (ws, we) = qt_wrap_parens(ft, s_ti, e_ti)
+  let txt = li_range_text(ft, ws, we)
+  let wrapped = li_is_wrapped_in_parens(ft, ws, we)
+  if !wrapped && (li_needs_parens_for_neg(e) || li_range_has_top_level_pipe(ft, ws, we)) { "!(" + txt + ")" } else { "!" + txt }
+}
+
+///|
+fn li_wrap_for_postfix(ft : QtFileTokens, e : Expr, s_ti : Int, e_ti : Int) -> String {
+  li_wrap_as_val(ft, e, s_ti, e_ti)
+}
+
+///|
+fn li_needs_parens_as_val(e : Expr) -> Bool {
+  match e {
+    EIdent(_, _) | EPath(_, _, _) | EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) => false
+    EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) => false
+    EField(_, _, _) | EIndex(_, _, _) | ECall(_, _, _) | EMethodCall(_, _, _, _) => false
+    ETuple(_, _) | EBlock(_, _) | EArrayLit(_, _) | EInterp(_, _) | EUnit(_) => false
+    _ => true
+  }
+}
+
+///|
+fn li_emit_edits(
+  ctx : IdiomCtx,
+  sp : Span,
+  code : String,
+  msg : String,
+  expected : String,
+  found : String,
+  fixit : String,
+  edits : Array[TextEdit],
+) -> Unit {
+  ctx.out.push(Diagnostic::{
+    file: sp.file,
+    line: sp.line,
+    col: sp.col,
+    code: code,
+    message: msg,
+    expected: expected,
+    found: found,
+    fixit: fixit,
+    edits: edits,
+    mend: "",
+    sources: [],
+    unplaced: [],
+  })
+}
+
+///|
+fn li_emit(
+  ctx : IdiomCtx,
+  sp : Span,
+  code : String,
+  msg : String,
+  expected : String,
+  found : String,
+  fixit : String,
+  edit_opt : Option[TextEdit],
+) -> Unit {
+  let edits : Array[TextEdit] = []
+  match edit_opt { Some(e) => edits.push(e); None => () }
+  li_emit_edits(ctx, sp, code, msg, expected, found, fixit, edits)
+}
+
+///|
+fn li_expr_as_bool_lit(e : Expr) -> Option[Bool] {
+  match e {
+    EBool(b, _) => Some(b)
+    EBlock(ss, _) if ss.length() == 1 =>
+    match ss[0] {
+      SExpr(EBool(b, _), _) => Some(b)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+///|
+fn li_stmts_as_bool_lit(ss : Array[Stmt]) -> Option[Bool] {
+  if ss.length() != 1 {
+    return None
+  }
+  match ss[0] {
+    SExpr(EBool(b, _), _) => Some(b)
+    _ => None
+  }
+}
+
+///|
+fn li_expr_is_pure_lit(e : Expr) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) => true
+    EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn li_is_pure_path(e : Expr) -> Bool {
+  match e {
+    EIdent(_, _) => true
+    EField(base, _, _) => li_is_pure_path(base)
+    _ => false
+  }
+}
+
+///|
+fn li_root_ident(e : Expr) -> Option[String] {
+  match e {
+    EIdent(n, _) => Some(n)
+    EField(base, _, _) | EIndex(base, _, _) => li_root_ident(base)
+    _ => None
+  }
+}
+
+///|
+fn li_expr_is_pure_no_call(ctx : IdiomCtx, e : Expr) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) => true
+    EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) => true
+    EPath(q, n, _) =>
+    match resolve_pkg_for_lookup(ctx.tc, q, false) {
+      Some(ip) => !ip.tc.thread_local_consts.contains(n)
+      None => true
+    }
+    EIdent(n, _) => !ctx.tc.thread_local_consts.contains(n)
+    EField(b, _, _) => li_expr_is_pure_no_call(ctx, b)
+    EIndex(b, idx, _) => li_expr_is_pure_no_call(ctx, b) && li_expr_is_pure_no_call(ctx, idx)
+    ETuple(es, _) | EArrayLit(es, _) | EInterp(es, _) => {
+      for x in es { if !li_expr_is_pure_no_call(ctx, x) { return false } }
+      true
+    }
+    EUnary(op, inner, _) => (op == "-" || op == "!") && li_expr_is_pure_no_call(ctx, inner)
+    EBinary(op, l, r, _) => {
+      if !li_expr_is_pure_no_call(ctx, l) || !li_expr_is_pure_no_call(ctx, r) { return false }
+      if op == "&&" || op == "||" { return true }
+      match li_expr_ty(ctx, l) {
+        Some(t) => li_is_prim_val_ty(t) || (t is TString)
+        None => false
+      }
+    }
+    EAs(inner, _, _) => li_expr_is_pure_no_call(ctx, inner)
+    _ => false
+  }
+}
+
+///|
+fn li_expr_mentions(e : Expr, name : String) -> Bool {
+  match e {
+    EIdent(n, _) => n == name
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) =>
+    li_expr_mentions(x, name)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+    li_expr_mentions(l, name) || li_expr_mentions(r, name)
+    ECall(c, args, _) => li_expr_mentions(c, name) || li_exprs_mention(args, name)
+    EMethodCall(obj, _, args, _) => li_expr_mentions(obj, name) || li_exprs_mention(args, name)
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => li_exprs_mention(xs, name)
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => if li_expr_mentions(b, name) { return true }
+        None => ()
+      }
+      for f in fields {
+        if li_expr_mentions(f.value, name) {
+          return true
+        }
+      }
+      false
+    }
+    EBlock(ss, _) => li_stmts_mention(ss, name)
+    EIf(c, ts, eo, _) =>
+    li_expr_mentions(c, name) ||
+    li_stmts_mention(ts, name) ||
+    (match eo {
+      Some(ee) => li_expr_mentions(ee, name)
+      None => false
+    })
+    EMatch(s, arms, _) => {
+      if li_expr_mentions(s, name) {
+        return true
+      }
+      for a in arms {
+        if li_pat_binds(a.pat, name) {
+          continue
+        }
+        match a.guard_expr {
+          Some(g) => if li_expr_mentions(g, name) { return true }
+          None => ()
+        }
+        if li_expr_mentions(a.body, name) {
+          return true
+        }
+      }
+      false
+    }
+    EClosure(ps, _, body, _) => {
+      for p in ps {
+        if p.name == name {
+          return false
+        }
+      }
+      li_stmts_mention(body, name)
+    }
+    _ => false
+  }
+}
+
+///|
+fn li_exprs_mention(es : Array[Expr], name : String) -> Bool {
+  for x in es {
+    if li_expr_mentions(x, name) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn li_stmts_mention(ss : Array[Stmt], name : String) -> Bool {
+  for s in ss {
+    match s {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(n, _, _, init, _) => {
+        if li_expr_mentions(init, name) { return true }
+        if n == name { return false }
+      }
+      SLetTuple(ns, _, init, _) => {
+        if li_expr_mentions(init, name) { return true }
+        if str_arr_contains(ns, name) { return false }
+      }
+      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => if li_expr_mentions(l, name) || li_expr_mentions(r, name) { return true }
+      SGuard(c, eb, _) | SWhile(c, eb, _) => if li_expr_mentions(c, name) || li_stmts_mention(eb, name) { return true }
+      SBenchLoop(b, _) => if li_stmts_mention(b, name) { return true }
+      SFor(init, c, step, b, _) => if li_stmts_mention([init], name) || li_expr_mentions(c, name) || li_stmts_mention([step], name) || li_stmts_mention(b, name) { return true }
+      SForRange(v, a, b, _, body, _) => {
+        if li_expr_mentions(a, name) || li_expr_mentions(b, name) { return true }
+        if v != name && li_stmts_mention(body, name) { return true }
+      }
+      SForIn(k, v, it, body, _) => {
+        if li_expr_mentions(it, name) { return true }
+        if k != name && v != name && li_stmts_mention(body, name) { return true }
+      }
+      SReturn(Some(e), _) | SExpr(e, _) => if li_expr_mentions(e, name) { return true }
+      SDebugAssert(c, m, _) => if li_expr_mentions(c, name) || li_expr_mentions(m, name) { return true }
+      SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+    }
+  }
+  false
+}
+
+///|
+fn li_pat_binds(p : Pattern, name : String) -> Bool {
+  match p {
+    PIdent(n, _) => n == name
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for q in ps { if li_pat_binds(q, name) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn li_bind_pat(ctx : IdiomCtx, p : Pattern) -> Unit {
+  match p {
+    PIdent(n, _) => li_bind(ctx, n, false)
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => { for q in ps { li_bind_pat(ctx, q) } }
+    _ => ()
+  }
+}
+
+///|
+fn li_ty_expr_eq(a : TypeExpr, b : TypeExpr) -> Bool {
+  match (a, b) {
+    (TyMissing(_), TyMissing(_)) => true
+    (TyDynTrait(n1, _), TyDynTrait(n2, _)) => n1 == n2
+    (TyName(n1, a1, _), TyName(n2, a2, _)) => {
+      if n1 != n2 || a1.length() != a2.length() { return false }
+      for i, x in a1 { if !li_ty_expr_eq(x, a2[i]) { return false } }
+      true
+    }
+    (TyTuple(a1, _), TyTuple(a2, _)) => {
+      if a1.length() != a2.length() { return false }
+      for i, x in a1 { if !li_ty_expr_eq(x, a2[i]) { return false } }
+      true
+    }
+    (TyFn(p1, r1, _), TyFn(p2, r2, _)) => {
+      if p1.length() != p2.length() || !li_ty_expr_eq(r1, r2) { return false }
+      for i, x in p1 { if !li_ty_expr_eq(x, p2[i]) { return false } }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn li_pat_eq(a : Pattern, b : Pattern) -> Bool {
+  match (a, b) {
+    (PWild(_), PWild(_)) => true
+    (PIdent(x, _), PIdent(y, _)) => x == y
+    (PBool(x, _), PBool(y, _)) => x == y
+    (PInt(x, _), PInt(y, _)) => x == y
+    (PString(x, _), PString(y, _)) => x == y
+    (PChar(x, _), PChar(y, _)) => x == y
+    (PTuple(ps1, _), PTuple(ps2, _)) => li_pats_eq(ps1, ps2)
+    (PVariant(q1, n1, ps1, o1, _), PVariant(q2, n2, ps2, o2, _)) =>
+    q1 == q2 && n1 == n2 && o1 == o2 && li_pats_eq(ps1, ps2)
+    _ => false
+  }
+}
+
+///|
+fn li_pats_eq(a : Array[Pattern], b : Array[Pattern]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i, x in a { if !li_pat_eq(x, b[i]) { return false } }
+  true
+}
+
+///|
+fn li_exprs_eq(a : Array[Expr], b : Array[Expr]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i, x in a { if !li_expr_eq(x, b[i]) { return false } }
+  true
+}
+
+///|
+fn li_expr_eq(a : Expr, b : Expr) -> Bool {
+  match (a, b) {
+    (EInt(x, _), EInt(y, _)) | (EInt64(x, _), EInt64(y, _)) | (EUInt(x, _), EUInt(y, _)) | (EUInt64(x, _), EUInt64(y, _)) => x == y
+    (EDouble(x, _), EDouble(y, _)) | (EFloat(x, _), EFloat(y, _)) | (EByte(x, _), EByte(y, _)) | (EChar(x, _), EChar(y, _)) | (EString(x, _), EString(y, _)) => x == y
+    (EBool(x, _), EBool(y, _)) => x == y
+    (EIdent(x, _), EIdent(y, _)) => x == y
+    (EUnit(_), EUnit(_)) => true
+    (EPath(q1, n1, _), EPath(q2, n2, _)) => q1 == q2 && n1 == n2
+    (EDotVariant(n1, a1, _), EDotVariant(n2, a2, _)) => n1 == n2 && li_exprs_eq(a1, a2)
+    (EUnary(o1, x1, _), EUnary(o2, x2, _)) => o1 == o2 && li_expr_eq(x1, x2)
+    (EBinary(o1, l1, r1, _), EBinary(o2, l2, r2, _)) => o1 == o2 && li_expr_eq(l1, l2) && li_expr_eq(r1, r2)
+    (ECall(c1, a1, _), ECall(c2, a2, _)) => li_expr_eq(c1, c2) && li_exprs_eq(a1, a2)
+    (EField(o1, f1, _), EField(o2, f2, _)) => f1 == f2 && li_expr_eq(o1, o2)
+    (EMethodCall(o1, m1, a1, _), EMethodCall(o2, m2, a2, _)) => m1 == m2 && li_expr_eq(o1, o2) && li_exprs_eq(a1, a2)
+    (EIndex(o1, i1, _), EIndex(o2, i2, _)) => li_expr_eq(o1, o2) && li_expr_eq(i1, i2)
+    (EArrayLit(a1, _), EArrayLit(a2, _)) | (ETuple(a1, _), ETuple(a2, _)) | (EInterp(a1, _), EInterp(a2, _)) => li_exprs_eq(a1, a2)
+    (EStructLit(n1, b1, f1, _), EStructLit(n2, b2, f2, _)) => {
+      if n1 != n2 || f1.length() != f2.length() {
+        return false
+      }
+      let base_ok = match (b1, b2) {
+        (None, None) => true
+        (Some(x), Some(y)) => li_expr_eq(x, y)
+        _ => false
+      }
+      if !base_ok {
+        return false
+      }
+      for i, fi in f1 {
+        if fi.name != f2[i].name || !li_expr_eq(fi.value, f2[i].value) {
+          return false
+        }
+      }
+      true
+    }
+    (EBlock(s1, _), EBlock(s2, _)) => li_stmts_eq(s1, s2)
+    (EIf(c1, t1, e1, _), EIf(c2, t2, e2, _)) => {
+      if !li_expr_eq(c1, c2) || !li_stmts_eq(t1, t2) {
+        return false
+      }
+      match (e1, e2) {
+        (None, None) => true
+        (Some(x), Some(y)) => li_expr_eq(x, y)
+        _ => false
+      }
+    }
+    (EMatch(s1, a1, _), EMatch(s2, a2, _)) => {
+      if !li_expr_eq(s1, s2) || a1.length() != a2.length() {
+        return false
+      }
+      for i, arm1 in a1 {
+        let arm2 = a2[i]
+        if !li_pat_eq(arm1.pat, arm2.pat) || !li_expr_eq(arm1.body, arm2.body) {
+          return false
+        }
+        let gok = match (arm1.guard_expr, arm2.guard_expr) {
+          (None, None) => true
+          (Some(g1), Some(g2)) => li_expr_eq(g1, g2)
+          _ => false
+        }
+        if !gok {
+          return false
+        }
+      }
+      true
+    }
+    (EIs(s1, p1, _), EIs(s2, p2, _)) => li_expr_eq(s1, s2) && li_pat_eq(p1, p2)
+    (EClosure(p1, r1, b1, _), EClosure(p2, r2, b2, _)) => {
+      if p1.length() != p2.length() || !li_ty_expr_eq(r1, r2) || !li_stmts_eq(b1, b2) {
+        return false
+      }
+      for i, q in p1 {
+        if q.name != p2[i].name || q.is_mut != p2[i].is_mut || !li_ty_expr_eq(q.ty, p2[i].ty) {
+          return false
+        }
+      }
+      true
+    }
+    (EScope(w1, f1, _), EScope(w2, f2, _)) | (ESpawn(w1, f1, _), ESpawn(w2, f2, _)) => li_expr_eq(w1, w2) && li_expr_eq(f1, f2)
+    (EMove(x1, _), EMove(x2, _)) | (ETry(x1, _), ETry(x2, _)) | (EMutArg(x1, _), EMutArg(x2, _)) => li_expr_eq(x1, x2)
+    (EAs(x1, t1, _), EAs(x2, t2, _)) => li_expr_eq(x1, x2) && li_ty_expr_eq(t1, t2)
+    (ENamedArg(n1, s1, x1, _), ENamedArg(n2, s2, x2, _)) => n1 == n2 && s1 == s2 && li_expr_eq(x1, x2)
+    _ => false
+  }
+}
+
+///|
+fn li_stmt_eq(a : Stmt, b : Stmt) -> Bool {
+  match (a, b) {
+    (SLet(n1, m1, t1, e1, _), SLet(n2, m2, t2, e2, _)) => n1 == n2 && m1 == m2 && li_ty_expr_eq(t1, t2) && li_expr_eq(e1, e2)
+    (SLetTuple(ns1, t1, e1, _), SLetTuple(ns2, t2, e2, _)) => {
+      if ns1.length() != ns2.length() || !li_ty_expr_eq(t1, t2) || !li_expr_eq(e1, e2) {
+        return false
+      }
+      for i, n in ns1 {
+        if n != ns2[i] {
+          return false
+        }
+      }
+      true
+    }
+    (SAssign(l1, r1, _), SAssign(l2, r2, _)) => li_expr_eq(l1, l2) && li_expr_eq(r1, r2)
+    (SCompoundAssign(o1, l1, r1, _), SCompoundAssign(o2, l2, r2, _)) => o1 == o2 && li_expr_eq(l1, l2) && li_expr_eq(r1, r2)
+    (SGuard(c1, e1, _), SGuard(c2, e2, _)) => li_expr_eq(c1, c2) && li_stmts_eq(e1, e2)
+    (SWhile(c1, b1, _), SWhile(c2, b2, _)) => li_expr_eq(c1, c2) && li_stmts_eq(b1, b2)
+    (SBenchLoop(b1, _), SBenchLoop(b2, _)) => li_stmts_eq(b1, b2)
+    (SFor(i1, c1, st1, b1, _), SFor(i2, c2, st2, b2, _)) => li_stmt_eq(i1, i2) && li_expr_eq(c1, c2) && li_stmt_eq(st1, st2) && li_stmts_eq(b1, b2)
+    (SForRange(v1, a1, b1, inc1, bd1, _), SForRange(v2, a2, b2, inc2, bd2, _)) =>
+    v1 == v2 && inc1 == inc2 && li_expr_eq(a1, a2) && li_expr_eq(b1, b2) && li_stmts_eq(bd1, bd2)
+    (SForIn(k1, v1, it1, bd1, _), SForIn(k2, v2, it2, bd2, _)) =>
+    k1 == k2 && v1 == v2 && li_expr_eq(it1, it2) && li_stmts_eq(bd1, bd2)
+    (SReturn(None, _), SReturn(None, _)) => true
+    (SReturn(Some(x), _), SReturn(Some(y), _)) => li_expr_eq(x, y)
+    (SBreak(_), SBreak(_)) | (SContinue(_), SContinue(_)) => true
+    (SDebugAssert(c1, m1, _), SDebugAssert(c2, m2, _)) => li_expr_eq(c1, c2) && li_expr_eq(m1, m2)
+    (SExpr(x, _), SExpr(y, _)) => li_expr_eq(x, y)
+    _ => false
+  }
+}
+
+///|
+fn li_stmts_eq(a : Array[Stmt], b : Array[Stmt]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i, x in a { if !li_stmt_eq(x, b[i]) { return false } }
+  true
+}
+
+///|
+// --- Individual rule checkers ---
+
+///|
+fn li_is_if_let(ctx : IdiomCtx, e : Expr) -> Bool {
+  match li_get_ft(ctx) {
+    Some(ft) => {
+      let (is0, _, _) = qt_expr_tok_range(ft, e)
+      is0 >= 0 && is0 + 1 < ft.tokens.length() && (ft.tokens[is0 + 1].kind is KwLet)
+    }
+    None => false
+  }
+}
+
+///|
+fn li_bool_cmp_step(ctx : IdiomCtx, e : Expr) -> Option[(Expr, Bool, Bool)] {
+  match e {
+    EBinary(op, lhs, rhs, _) if op == "==" || op == "!=" => {
+      let (x, b) = match (lhs, rhs) {
+        (EBool(_, _), EBool(_, _)) => return None
+        (x, EBool(b, _)) => (x, b)
+        (EBool(b, _), x) => (x, b)
+        _ => return None
+      }
+      if !li_is_bool(ctx, x) { return None }
+      Some((x, (op == "==" && !b) || (op == "!=" && b), b))
+    }
+    _ => None
+  }
+}
+
+///|
+fn li_redundant_if_step(ctx : IdiomCtx, e : Expr) -> Option[(Expr, Bool)] {
+  match e {
+    EIf(c, ts, Some(ee), _) => {
+      match li_expr_ty(ctx, c) { Some(TBool) | None => (); _ => return None }
+      match (li_stmts_as_bool_lit(ts), li_expr_as_bool_lit(ee)) {
+        (Some(tv), Some(ev)) if tv != ev && !li_is_if_let(ctx, e) => Some((c, !tv))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn li_is_bool_wrapper(ctx : IdiomCtx, e : Expr) -> Bool {
+  match e {
+    EUnary("!", EUnary("!", _, _), _) => true
+    EBinary(_, _, _, _) => li_bool_cmp_step(ctx, e) is Some(_)
+    EIf(_, _, Some(_), _) => li_redundant_if_step(ctx, e) is Some(_)
+    _ => false
+  }
+}
+
+///|
+fn li_check_bool_simplify(ctx : IdiomCtx, e : Expr, sp : Span, in_postfix_base : Bool) -> Option[(Expr, Bool)] {
+  let (code, bval_s) = match e {
+    EUnary("!", EUnary("!", _, _), _) => ("L_DOUBLE_NEGATION", "")
+    EBinary(_, _, _, _) =>
+    match li_bool_cmp_step(ctx, e) { Some((_, _, b)) => ("L_BOOL_COMPARISON", b.to_string()); None => return None }
+    EIf(_, _, Some(_), _) =>
+    match li_redundant_if_step(ctx, e) { Some((_, _)) => ("L_REDUNDANT_IF_BOOL", ""); None => return None }
+    _ => return None
+  }
+  let mut cur = e
+  let mut neg = false
+  let mut stepped = false
+  let mut first_if_tv = true
+  let mut first_cmp_keep = true
+  while true {
+    match cur {
+      EUnary("!", EUnary("!", inner, _), _) if li_is_bool(ctx, inner) => {
+        cur = inner
+        stepped = true
+      }
+      EUnary("!", inner, _) if li_is_bool(ctx, inner) && (neg || li_is_bool_wrapper(ctx, inner)) => {
+        neg = !neg
+        cur = inner
+        stepped = true
+      }
+      EBinary(_, _, _, _) =>
+      match li_bool_cmp_step(ctx, cur) {
+        Some((x, flip, _)) => {
+          if !stepped { first_cmp_keep = !flip }
+          if flip { neg = !neg }
+          cur = x
+          stepped = true
+        }
+        None => break
+      }
+      EIf(_, _, Some(_), _) =>
+      match li_redundant_if_step(ctx, cur) {
+        Some((c, flip)) => {
+          if !stepped { first_if_tv = !flip }
+          if flip { neg = !neg }
+          cur = c
+          stepped = true
+        }
+        None => break
+      }
+      _ => break
+    }
+  }
+  if !stepped { return None }
+  let keep = !neg
+  let mut child_in_postfix = false
+  let edits : Array[TextEdit] = []
+  if !li_cond_binds_ident(cur) {
+    match li_get_ft(ctx) {
+      Some(ft) => {
+        let (os, oe, _) = qt_expr_tok_range(ft, e)
+        let (xs, xe, _) = qt_expr_tok_range(ft, cur)
+        let (wos, woe) = if code == "L_BOOL_COMPARISON" { qt_wrap_parens(ft, os, oe) } else { (os, oe) }
+        let (wxs, wxe) = qt_wrap_parens(ft, xs, xe)
+        if li_range_valid(ft, wos, woe) && li_range_valid(ft, wxs, wxe) && os <= wxs && wxe <= oe && !li_has_comment(ft, wos, woe) {
+          let (pos, poe) = qt_wrap_parens(ft, os, oe)
+          let need_primary = in_postfix_base && !(pos < os && poe > oe)
+          let already_paren = wxs < xs && wxe > xe
+          let (p0, s0) = if keep {
+            let need_val_p = if need_primary { li_needs_parens_as_val(cur) } else { !(cur is EUnary("!", _, _)) && li_needs_parens_as_val(cur) }
+            if !already_paren && (need_val_p || li_range_has_top_level_pipe(ft, xs, xe)) { ("(", ")") } else { ("", "") }
+          } else {
+            let (p0_raw, s0_raw) = if !already_paren && (li_needs_parens_for_neg(cur) || li_range_has_top_level_pipe(ft, xs, xe)) { ("!(", ")") } else { ("!", "") }
+            if need_primary { ("(" + p0_raw, s0_raw + ")") } else { (p0_raw, s0_raw) }
+          }
+          let after_else = code == "L_REDUNDANT_IF_BOOL" && os > 0 && (ft.tokens[os - 1].kind is KwElse)
+          child_in_postfix = need_primary && keep && p0.length() == 0 && s0.length() == 0 && !after_else
+          let new_prefix = if after_else { "{ " + p0 } else { p0 }
+          let new_suffix = if after_else { s0 + " }" } else { s0 }
+          let os_off = ft.starts[os]
+          let wxs_off = ft.starts[wxs]
+          let wxe_off = ft.ends[wxe]
+          let oe_off = ft.ends[oe]
+          if os_off < wxs_off || new_prefix.length() > 0 {
+            let lo = lint_offset_to_line_col(ft.line_offsets, os_off)
+            let hi = lint_offset_to_line_col(ft.line_offsets, wxs_off)
+            edits.push(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, new_prefix, "machine"))
+          }
+          if wxe_off < oe_off || new_suffix.length() > 0 {
+            let lo = lint_offset_to_line_col(ft.line_offsets, wxe_off)
+            let hi = lint_offset_to_line_col(ft.line_offsets, oe_off)
+            edits.push(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, new_suffix, "machine"))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if code == "L_BOOL_COMPARISON" {
+    li_emit_edits(
+      ctx,
+      sp,
+      code,
+      "redundant comparison with boolean literal `" + bval_s + "`",
+      if first_cmp_keep { "the boolean expression directly" } else { "negation (`!x`)" },
+      "comparison with `" + bval_s + "`",
+      if first_cmp_keep { "use the `Bool` expression directly" } else { "negate the `Bool` expression with `!`" },
+      edits,
+    )
+  } else if code == "L_DOUBLE_NEGATION" {
+    li_emit_edits(
+      ctx,
+      sp,
+      code,
+      "redundant double boolean negation `!!`",
+      if keep { "boolean expression directly" } else { "single negation `!e`" },
+      "!!e",
+      "remove redundant `!` operators",
+      edits,
+    )
+  } else {
+    li_emit_edits(
+      ctx,
+      sp,
+      code,
+      "redundant `if` returning boolean literals",
+      if first_if_tv { "condition directly" } else { "negated condition (`!c`)" },
+      if first_if_tv { "if c { true } else { false }" } else { "if c { false } else { true }" },
+      if first_if_tv { "replace the `if` expression with its condition" } else { "replace the `if` expression with the negated condition" },
+      edits,
+    )
+  }
+  Some((cur, child_in_postfix))
+}
+
+///|
+fn li_check_empty_else(
+  ctx : IdiomCtx,
+  e : Expr,
+  cond : Expr,
+  then_stmts : Array[Stmt],
+  else_expr : Expr,
+  sp : Span,
+  is_stmt_expr : Bool,
+) -> Bool {
+  if !is_stmt_expr || then_stmts.length() == 0 {
+    return false
+  }
+  match else_expr {
+    EBlock(es, esp) if es.length() == 0 => {
+      match li_expr_ty(ctx, e) {
+        Some(TUnit) => ()
+        _ => return false
+      }
+      let mut edit : Option[TextEdit] = None
+      match li_get_ft(ctx) {
+        Some(ft) => {
+          let (cs, ce, _) = qt_expr_tok_range(ft, cond)
+          let (_, wce) = qt_wrap_parens(ft, cs, ce)
+          let max_real = ft.tokens.length() - 2
+          let mut lb = if wce >= 0 { wce + 1 } else { -1 }
+          while lb >= 0 && lb <= max_real {
+            match ft.tokens[lb].kind {
+              LBrace => break
+              _ => lb = lb + 1
+            }
+          }
+          if lb >= 0 && lb <= max_real && ft.match_close[lb] > lb {
+            let then_close = ft.match_close[lb]
+            let else_ti = qt_tok_at_span(ft, esp)
+            if else_ti > then_close && else_ti <= max_real {
+              let else_open = {
+                let mut k = else_ti
+                if !(ft.tokens[k].kind is LBrace) {
+                  let mut found = -1
+                  while k <= max_real {
+                    if ft.tokens[k].kind is LBrace { found = k; break }
+                    k = k + 1
+                  }
+                  found
+                } else {
+                  k
+                }
+              }
+              if else_open > then_close && ft.match_close[else_open] == else_open + 1 {
+                let else_close = else_open + 1
+                if !li_has_comment(ft, then_close, else_close) {
+                  let lo = lint_offset_to_line_col(ft.line_offsets, ft.ends[then_close])
+                  let hi = lint_offset_to_line_col(ft.line_offsets, ft.ends[else_close])
+                  edit = Some(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, "", "machine"))
+                }
+              }
+            }
+          }
+        }
+        None => ()
+      }
+      li_emit(
+        ctx,
+        sp,
+        "L_EMPTY_ELSE",
+        "empty `else {}` branch on statement-position `if`",
+        "omit empty `else {}`",
+        "else {}",
+        "remove the empty `else {}` branch",
+        edit,
+      )
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn li_pat_binds_non_wild(p : Pattern) -> Bool {
+  match p {
+    PIdent(n, _) => n != "_"
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for q in ps {
+        if li_pat_binds_non_wild(q) { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn li_cond_binds_ident(e : Expr) -> Bool {
+  match e {
+    EIs(_, pat, _) => li_pat_binds_non_wild(pat)
+    EBinary("&&", l, r, _) | EBinary("||", l, r, _) => li_cond_binds_ident(l) || li_cond_binds_ident(r)
+    EUnary("!", x, _) => li_cond_binds_ident(x)
+    _ => false
+  }
+}
+
+///|
+fn li_check_identical_branches(
+  ctx : IdiomCtx,
+  cond : Expr,
+  then_stmts : Array[Stmt],
+  else_opt : Option[Expr],
+  sp : Span,
+  in_else_if_chain : Bool,
+) -> Unit {
+  if !li_cond_binds_ident(cond) {
+    match else_opt {
+      Some(else_e) => {
+        let else_stmts = match else_e { EBlock(es, _) => es; other => [SExpr(other, expr_span(other))] }
+        if li_stmts_eq(then_stmts, else_stmts) {
+          li_emit(ctx, sp, "L_IDENTICAL_BRANCHES", "both branches of this `if` are identical", "distinct branches or unconditional code", "identical `then` and `else` bodies", "simplify to the common body or fix the duplicated branch", None)
+        }
+      }
+      None => ()
+    }
+  }
+  if !in_else_if_chain {
+    let conds : Array[Expr] = if li_expr_is_pure_no_call(ctx, cond) { [cond] } else { [] }
+    let mut cur = else_opt
+    while true {
+      match cur {
+        Some(EIf(c2, _, e2, _)) => {
+          if li_expr_is_pure_no_call(ctx, c2) {
+            let mut dup = false
+            for prev in conds { if li_expr_eq(prev, c2) { dup = true; break } }
+            if dup {
+              li_emit(ctx, expr_span(c2), "L_IDENTICAL_BRANCHES", "duplicate condition in `if`/`else if` chain", "distinct branch conditions", "repeated condition", "remove the unreachable duplicate branch or fix its condition", None)
+            }
+            conds.push(c2)
+          } else {
+            conds.clear()
+          }
+          cur = e2
+        }
+        _ => break
+      }
+    }
+  }
+}
+
+///|
+fn li_check_self_cmp(ctx : IdiomCtx, op : String, lhs : Expr, rhs : Expr, sp : Span) -> Unit {
+  let is_logic = op == "&&" || op == "||"
+  let is_eq = op == "==" || op == "!="
+  let is_ord = op == "<" || op == "<=" || op == ">" || op == ">="
+  if (!is_logic && !is_eq && !is_ord) || !li_expr_is_pure_no_call(ctx, lhs) || !li_expr_eq(lhs, rhs) { return }
+  if !is_logic {
+    match li_expr_ty(ctx, lhs) { Some(t) if li_is_prim_val_ty(t) || (t is TString) => (); _ => return }
+  }
+  if is_eq {
+    match li_expr_ty(ctx, lhs) { Some(TFloat) | Some(TDouble) => return; _ => () }
+  }
+  if ctx.in_test && (is_eq || is_ord) { return }
+  li_emit(ctx, sp, "L_SELF_COMPARISON", "expression compared with itself via `" + op + "`", "distinct operands", "x " + op + " x", "verify both sides of `" + op + "` (likely a copy-paste bug or redundant expression)", None)
+}
+
+///|
+/// Classifies a match arm pattern for `L_MATCH_IS_PREDICATE`:
+///   1 = `Some(<discard>)` / `Ok(<discard>)`
+///   2 = `None` / `Err(<discard>)`
+///   3 = wildcard / unused ident
+///   0 = anything else (nested/literal/tuple)
+fn li_pat_pred_kind(p : Pattern, is_option : Bool) -> Int {
+  match p {
+    PWild(_) | PIdent(_, _) => 3
+    PVariant(qual, name, pats, _, _) => {
+      if is_option {
+        if qual != "" && qual != "Option" {
+          return 0
+        }
+        if name == "Some" && pats.length() == 1 {
+          match pats[0] {
+            PWild(_) | PIdent(_, _) => 1
+            _ => 0
+          }
+        } else if name == "None" && pats.length() == 0 {
+          2
+        } else {
+          0
+        }
+      } else {
+        if qual != "" && qual != "Result" {
+          return 0
+        }
+        if name == "Ok" && pats.length() == 1 {
+          match pats[0] {
+            PWild(_) | PIdent(_, _) => 1
+            _ => 0
+          }
+        } else if name == "Err" && pats.length() == 1 {
+          match pats[0] {
+            PWild(_) | PIdent(_, _) => 2
+            _ => 0
+          }
+        } else {
+          0
+        }
+      }
+    }
+    _ => 0
+  }
+}
+
+///|
+fn li_check_match_is_pred(
+  ctx : IdiomCtx,
+  e : Expr,
+  scrut : Expr,
+  arms : Array[MatchArm],
+  sp : Span,
+) -> Bool {
+  if arms.length() != 2 || arms[0].guard_expr is Some(_) || arms[1].guard_expr is Some(_) {
+    return false
+  }
+  let is_option = match li_expr_ty(ctx, scrut) {
+    Some(TOption(_)) => true
+    Some(TResult(_, _)) => false
+    _ => return false
+  }
+  let (b0, b1) = match (li_expr_as_bool_lit(arms[0].body), li_expr_as_bool_lit(arms[1].body)) {
+    (Some(x), Some(y)) if x != y => (x, y)
+    _ => return false
+  }
+  let k0 = li_pat_pred_kind(arms[0].pat, is_option)
+  if k0 == 3 {
+    return false
+  }
+  let k1 = li_pat_pred_kind(arms[1].pat, is_option)
+  let method = if (k0 == 1 && b0 && (k1 == 2 || k1 == 3) && !b1) ||
+  ((k0 == 2 || k0 == 3) && !b0 && k1 == 1 && b1) ||
+  (k0 == 2 && !b0 && (k1 == 1 || k1 == 3) && b1) ||
+  ((k0 == 1 || k0 == 3) && b0 && k1 == 2 && !b1) {
+    if is_option { "is_some" } else { "is_ok" }
+  } else if (k0 == 1 && !b0 && (k1 == 2 || k1 == 3) && b1) ||
+  ((k0 == 2 || k0 == 3) && b0 && k1 == 1 && !b1) ||
+  (k0 == 2 && b0 && (k1 == 1 || k1 == 3) && !b1) ||
+  ((k0 == 1 || k0 == 3) && !b0 && k1 == 2 && b1) {
+    if is_option { "is_none" } else { "is_err" }
+  } else {
+    return false
+  }
+  let mut edit : Option[TextEdit] = None
+  match li_get_ft(ctx) {
+    Some(ft) => {
+      let (ms, me, _) = qt_expr_tok_range(ft, e)
+      let (ss, se, _) = qt_expr_tok_range(ft, scrut)
+      if li_range_valid(ft, ms, me) && li_range_valid(ft, ss, se) && !li_has_comment(ft, ms, me) {
+        let rep = li_wrap_for_postfix(ft, scrut, ss, se) + "." + method + "()"
+        edit = Some(li_make_replace(ft, ms, me, rep))
+      }
+    }
+    None => ()
+  }
+  li_emit(
+    ctx,
+    sp,
+    "L_MATCH_IS_PREDICATE",
+    "match only tests variant presence; use `." + method + "()`",
+    "e." + method + "()",
+    "2-arm boolean match",
+    "replace the `match` with `." + method + "()`",
+    edit,
+  )
+  true
+}
+
+///|
+fn li_unwrap_single_expr(e : Expr) -> Expr {
+  match e {
+    EBlock(ss, _) if ss.length() == 1 =>
+    match ss[0] {
+      SExpr(inner, _) => inner
+      _ => e
+    }
+    _ => e
+  }
+}
+
+///|
+fn li_arm_is_pass_ident(arm : MatchArm, is_option : Bool) -> Option[String] {
+  let qual_want = if is_option { "Option" } else { "Result" }
+  let name_want = if is_option { "Some" } else { "Ok" }
+  match arm.pat {
+    PVariant(qual, name, pats, _, _) if (qual == "" || qual == qual_want) && name == name_want && pats.length() == 1 =>
+    match pats[0] {
+      PIdent(v, _) if v != "_" =>
+      match li_unwrap_single_expr(arm.body) {
+        EIdent(b, _) if b == v => Some(v)
+        _ => None
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+///|
+fn li_arm_is_return_err_or_none(ctx : IdiomCtx, arm : MatchArm, is_option : Bool) -> Bool {
+  let ret_expr = match arm.body {
+    EBlock(ss, _) if ss.length() == 1 =>
+    match ss[0] {
+      SReturn(Some(re), _) => re
+      _ => return false
+    }
+    _ => return false
+  }
+  if is_option {
+    match arm.pat {
+      PVariant(qual, "None", pats, _, _) if (qual == "" || qual == "Option") && pats.length() == 0 =>
+      match ret_expr {
+        EIdent("None", _) => li_is_builtin_ctor(ctx, "None")
+        EPath("Option", "None", _) => true
+        _ => false
+      }
+      _ => false
+    }
+  } else {
+    match arm.pat {
+      PVariant(qual, "Err", pats, _, _) if (qual == "" || qual == "Result") && pats.length() == 1 =>
+      match pats[0] {
+        PIdent(ev, _) if ev != "_" =>
+        match ret_expr {
+          ECall(EIdent("Err", _), args, _) if args.length() == 1 && li_is_builtin_ctor(ctx, "Err") =>
+          match args[0] {
+            EIdent(av, _) => av == ev
+            _ => false
+          }
+          ECall(EPath("Result", "Err", _), args, _) if args.length() == 1 =>
+          match args[0] {
+            EIdent(av, _) => av == ev
+            _ => false
+          }
+          _ => false
+        }
+        _ => false
+      }
+      _ => false
+    }
+  }
+}
+
+///|
+fn li_enclosing_ret_ty(ctx : IdiomCtx) -> Option[Ty] {
+  if ctx.ret_stack.length() == 0 {
+    return None
+  }
+  ctx.ret_stack[ctx.ret_stack.length() - 1]
+}
+
+///|
+fn li_check_manual_try(
+  ctx : IdiomCtx,
+  e : Expr,
+  scrut : Expr,
+  arms : Array[MatchArm],
+  sp : Span,
+) -> Bool {
+  if ctx.in_test || arms.length() != 2 || arms[0].guard_expr is Some(_) || arms[1].guard_expr is Some(_) {
+    return false
+  }
+  let (is_option, scrut_err) = match li_expr_ty(ctx, scrut) {
+    Some(TOption(_)) => (true, TError)
+    Some(TResult(_, err_ty)) => (false, err_ty)
+    _ => return false
+  }
+  match li_enclosing_ret_ty(ctx) {
+    Some(TOption(_)) if is_option => ()
+    Some(TResult(_, fn_err)) if !is_option =>
+    if !ty_compat_eq(fn_err, scrut_err) {
+      return false
+    }
+    _ => return false
+  }
+  let ok_pair = (li_arm_is_pass_ident(arms[0], is_option) is Some(_) && li_arm_is_return_err_or_none(ctx, arms[1], is_option)) ||
+  (li_arm_is_pass_ident(arms[1], is_option) is Some(_) && li_arm_is_return_err_or_none(ctx, arms[0], is_option))
+  if !ok_pair {
+    return false
+  }
+  let mut edit : Option[TextEdit] = None
+  match li_get_ft(ctx) {
+    Some(ft) => {
+      let (ms, me, _) = qt_expr_tok_range(ft, e)
+      let (ss, se, _) = qt_expr_tok_range(ft, scrut)
+      if li_range_valid(ft, ms, me) && li_range_valid(ft, ss, se) && !li_has_comment(ft, ms, me) {
+        let rep = li_wrap_for_postfix(ft, scrut, ss, se) + "?"
+        edit = Some(li_make_replace(ft, ms, me, rep))
+      }
+    }
+    None => ()
+  }
+  li_emit(
+    ctx,
+    sp,
+    "L_MANUAL_TRY",
+    "manual error/none propagation can use `?`",
+    "e?",
+    if is_option { "match e { Some(v) => v, None => return None }" } else { "match e { Ok(v) => v, Err(err) => return Err(err) }" },
+    "replace the `match` with the `?` operator",
+    edit,
+  )
+  true
+}
+
+///|
+fn li_arm_default_expr(
+  ctx : IdiomCtx,
+  arm : MatchArm,
+  is_option : Bool,
+  bound_ok : String,
+  allow_wild : Bool,
+) -> Option[Expr] {
+  let qual_want = if is_option { "Option" } else { "Result" }
+  let name_want = if is_option { "None" } else { "Err" }
+  let mut err_bind = ""
+  let pat_ok = match arm.pat {
+    PWild(_) => allow_wild
+    PVariant(qual, name, pats, _, _) if (qual == "" || qual == qual_want) && name == name_want =>
+    if is_option {
+      pats.length() == 0
+    } else if pats.length() == 1 {
+      match pats[0] {
+        PWild(_) => true
+        PIdent(en, _) => { err_bind = en; true }
+        _ => false
+      }
+    } else {
+      false
+    }
+    _ => false
+  }
+  if !pat_ok {
+    return None
+  }
+  let d = li_unwrap_single_expr(arm.body)
+  let ok_d = if li_expr_is_pure_lit(d) {
+    true
+  } else {
+    match d {
+      EIdent(dn, _) =>
+      dn != bound_ok &&
+      (err_bind == "" || dn != err_bind) &&
+      (li_is_local(ctx, dn) || (ctx.tc.consts.contains(dn) && !ctx.tc.thread_local_consts.contains(dn)))
+      _ => false
+    }
+  }
+  if ok_d { Some(d) } else { None }
+}
+
+///|
+fn li_check_manual_unwrap_or(
+  ctx : IdiomCtx,
+  e : Expr,
+  scrut : Expr,
+  arms : Array[MatchArm],
+  sp : Span,
+) -> Bool {
+  if arms.length() != 2 || arms[0].guard_expr is Some(_) || arms[1].guard_expr is Some(_) {
+    return false
+  }
+  let is_option = match li_expr_ty(ctx, scrut) {
+    Some(TOption(_)) => true
+    Some(TResult(_, _)) => false
+    _ => return false
+  }
+  let def_opt = match li_arm_is_pass_ident(arms[0], is_option) {
+    Some(v) => li_arm_default_expr(ctx, arms[1], is_option, v, true)
+    None =>
+    match li_arm_is_pass_ident(arms[1], is_option) {
+      Some(v) => li_arm_default_expr(ctx, arms[0], is_option, v, false)
+      None => None
+    }
+  }
+  match def_opt {
+    None => false
+    Some(d) => {
+      let mut edit : Option[TextEdit] = None
+      match li_get_ft(ctx) {
+        Some(ft) => {
+          let (ms, me, _) = qt_expr_tok_range(ft, e)
+          let (ss, se, _) = qt_expr_tok_range(ft, scrut)
+          let (ds, de, _) = qt_expr_tok_range(ft, d)
+          let (wds, wde) = qt_wrap_parens(ft, ds, de)
+          if li_range_valid(ft, ms, me) && li_range_valid(ft, ss, se) && li_range_valid(ft, wds, wde) && !li_has_comment(ft, ms, me) {
+            let rep = li_wrap_for_postfix(ft, scrut, ss, se) + ".unwrap_or(" + li_range_text(ft, wds, wde) + ")"
+            edit = Some(li_make_replace(ft, ms, me, rep))
+          }
+        }
+        None => ()
+      }
+      li_emit(
+        ctx,
+        sp,
+        "L_MANUAL_UNWRAP_OR",
+        "manual default fallback can use `.unwrap_or(...)`",
+        "e.unwrap_or(d)",
+        if is_option { "match e { Some(v) => v, None => d }" } else { "match e { Ok(v) => v, Err(_) => d }" },
+        "replace the `match` with `.unwrap_or(d)`",
+        edit,
+      )
+      true
+    }
+  }
+}
+
+///|
+fn li_drop_zero_arg_method_edit(
+  ft : QtFileTokens,
+  call_sp : Span,
+  method_name : String,
+) -> Option[TextEdit] {
+  let k = qt_tok_at_span(ft, call_sp)
+  let max_real = ft.tokens.length() - 2
+  if k < 1 || k + 3 > max_real || ft.tokens[k].raw != "." {
+    return None
+  }
+  let chain = [".", method_name, "(", ")"]
+  let mut j = 0
+  while j < 4 {
+    let t = k + j
+    if ft.tokens[t].raw != chain[j] || lint_skip_ws(ft.source, ft.ends[t - 1]) != ft.starts[t] {
+      return None
+    }
+    j = j + 1
+  }
+  let end = lint_offset_to_line_col(ft.line_offsets, ft.ends[k + 3])
+  Some(text_edit_replace(call_sp.file, call_sp.line, call_sp.col, end.line, end.col, "", "machine"))
+}
+
+///|
+fn li_check_redundant_to_string(
+  ctx : IdiomCtx,
+  obj : Expr,
+  m : String,
+  args : Array[Expr],
+  sp : Span,
+) -> Unit {
+  if m != "to_string" || args.length() != 0 || !li_is_string(ctx, obj) {
+    return
+  }
+  if !li_is_builtin_method(ctx, sp, "to_string") {
+    return
+  }
+  let edit = match li_get_ft(ctx) {
+    Some(ft) => li_drop_zero_arg_method_edit(ft, sp, "to_string")
+    None => None
+  }
+  li_emit(
+    ctx,
+    sp,
+    "L_REDUNDANT_TO_STRING",
+    "redundant `.to_string()` on a `String`",
+    "string expression directly",
+    "s.to_string()",
+    "remove `.to_string()`",
+    edit,
+  )
+}
+
+///|
+fn li_check_sb_to_string_len(
+  ctx : IdiomCtx,
+  obj : Expr,
+  m : String,
+  args : Array[Expr],
+  sp : Span,
+) -> Bool {
+  if args.length() != 0 || (m != "length" && m != "is_empty") {
+    return false
+  }
+  match obj {
+    EMethodCall(sb, "to_string", ts_args, ts_sp) if ts_args.length() == 0 && li_is_sb(ctx, sb) => {
+      if !li_is_builtin_method(ctx, ts_sp, "to_string") || !li_is_builtin_method(ctx, sp, m) {
+        return false
+      }
+      let edit = match li_get_ft(ctx) {
+        Some(ft) => {
+          let k = qt_tok_at_span(ft, ts_sp)
+          let n = qt_tok_at_span(ft, sp)
+          let max_real = ft.tokens.length() - 2
+          if k >= 1 && n == k + 4 && k + 7 <= max_real {
+            let chain = [".", "to_string", "(", ")", ".", m, "(", ")"]
+            let mut j = 0
+            while j < 8 {
+              let t = k + j
+              if ft.tokens[t].raw != chain[j] || lint_skip_ws(ft.source, ft.ends[t - 1]) != ft.starts[t] {
+                break
+              }
+              j = j + 1
+            }
+            if j == 8 {
+              let end = lint_offset_to_line_col(ft.line_offsets, ft.ends[k + 3])
+              Some(text_edit_replace(ts_sp.file, ts_sp.line, ts_sp.col, end.line, end.col, "", "machine"))
+            } else {
+              None
+            }
+          } else {
+            None
+          }
+        }
+        None => None
+      }
+      li_emit(
+        ctx,
+        ts_sp,
+        "L_SB_TO_STRING_LENGTH",
+        "`sb.to_string()." + m + "()` allocates a temporary `String`",
+        "sb." + m + "()",
+        "sb.to_string()." + m + "()",
+        "call `." + m + "()` directly on the `StringBuilder`",
+        edit,
+      )
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn li_flatten_str_concat(ctx : IdiomCtx, e : Expr, out : Array[Expr]) -> Unit {
+  match e {
+    EBinary("+", l, r, _) if li_is_string(ctx, e) && li_is_string(ctx, l) && li_is_string(ctx, r) => {
+      li_flatten_str_concat(ctx, l, out)
+      li_flatten_str_concat(ctx, r, out)
+    }
+    _ => out.push(e)
+  }
+}
+
+///|
+fn li_stmt_line_prefix_if_alone(ft : QtFileTokens, s_ti : Int, e_ti : Int) -> Option[(String, String)] {
+  let s_off = ft.starts[s_ti]
+  let e_off = ft.ends[e_ti]
+  let mut ls = s_off
+  while ls > 0 && str_code_at(ft.source, ls - 1) != 10 {
+    ls = ls - 1
+  }
+  let mut i = ls
+  while i < s_off {
+    let c = str_code_at(ft.source, i)
+    if c != 32 && c != 9 {
+      return None
+    }
+    i = i + 1
+  }
+  let mut j = e_off
+  let len = ft.source.length()
+  let mut eol = "\n"
+  while j < len {
+    let c = str_code_at(ft.source, j)
+    if c == 32 || c == 9 {
+      j = j + 1
+    } else if c == 13 && j + 1 < len && str_code_at(ft.source, j + 1) == 10 {
+      eol = "\r\n"
+      break
+    } else if c == 10 {
+      break
+    } else {
+      return None
+    }
+  }
+  Some((slice_str(ft.source, ls, s_off), eol))
+}
+
+///|
+fn li_is_prim_val_ty(t : Ty) -> Bool {
+  match t {
+    TInt | TInt8 | TInt64 | TUInt | TUInt64 | TFloat | TDouble | TBool | TByte | TChar => true
+    _ => false
+  }
+}
+
+///|
+fn li_is_pure_val_recv(ctx : IdiomCtx, e : Expr, sb_root : String) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) => true
+    EBool(_, _) | EByte(_, _) | EChar(_, _) => true
+    EIdent(n, _) =>
+    (sb_root == "" || n != sb_root) &&
+    (li_is_local(ctx, n) || (ctx.tc.consts.contains(n) && !ctx.tc.thread_local_consts.contains(n)))
+    EField(base, _, _) => li_is_pure_val_recv(ctx, base, sb_root)
+    _ => false
+  }
+}
+
+///|
+fn li_sb_split_arg_safe(ctx : IdiomCtx, e : Expr, sb_root : String) -> Bool {
+  match e {
+    EString(_, _) => true
+    EIdent(n, _) =>
+    (sb_root == "" || n != sb_root) &&
+    li_is_string(ctx, e) &&
+    (li_is_local(ctx, n) || (ctx.tc.consts.contains(n) && !ctx.tc.thread_local_consts.contains(n)))
+    EMethodCall(recv, "to_string", args, sp) if args.length() == 0 && li_is_builtin_method(ctx, sp, "to_string") =>
+    match li_expr_ty(ctx, recv) {
+      Some(t) => li_is_prim_val_ty(t) && li_is_pure_val_recv(ctx, recv, sb_root)
+      None => false
+    }
+    _ => false
+  }
+}
+
+///|
+fn li_check_sb_write_alloc(
+  ctx : IdiomCtx,
+  e : Expr,
+  sb : Expr,
+  m : String,
+  args : Array[Expr],
+  sp : Span,
+  is_stmt_expr : Bool,
+) -> Unit {
+  if m != "write_string" || args.length() != 1 || !li_is_sb(ctx, sb) {
+    return
+  }
+  if !li_is_builtin_method(ctx, sp, "write_string") {
+    return
+  }
+  let arg = args[0]
+  match arg {
+    EMethodCall(s, "slice", sargs, ssp) if sargs.length() == 2 && li_is_string(ctx, s) && li_is_builtin_method(ctx, ssp, "slice") => {
+      li_emit(
+        ctx,
+        sp,
+        "L_SB_WRITE_ALLOC",
+        "`sb.write_string(s.slice(a, b))` allocates a temporary `String`",
+        "sb.write_substring(s, a, b)",
+        "sb.write_string(s.slice(a, b))",
+        "use `sb.write_substring(s, a, b)` (note: `slice` panics on out-of-bounds while `write_substring` clamps)",
+        None,
+      )
+    }
+    EMethodCall(other, "to_string", oargs, osp) if oargs.length() == 0 && li_is_sb(ctx, other) && li_is_builtin_method(ctx, osp, "to_string") => {
+      let mut edit : Option[TextEdit] = None
+      match li_get_ft(ctx) {
+        Some(ft) => {
+          let (cs, ce, _) = qt_expr_tok_range(ft, e)
+          let (os, oe, _) = qt_expr_tok_range(ft, other)
+          let dot_ti = qt_tok_at_span(ft, sp)
+          if li_range_valid(ft, cs, ce) && li_range_valid(ft, os, oe) && dot_ti >= 0 && dot_ti <= ce && !li_has_comment(ft, dot_ti, ce) {
+            let rep = ".write_builder(" + li_range_text(ft, os, oe) + ")"
+            edit = Some(li_make_replace(ft, dot_ti, ce, rep))
+          }
+        }
+        None => ()
+      }
+      li_emit(
+        ctx,
+        sp,
+        "L_SB_WRITE_ALLOC",
+        "`sb.write_string(other.to_string())` allocates a temporary `String`",
+        "sb.write_builder(other)",
+        "sb.write_string(other.to_string())",
+        "call `sb.write_builder(other)` directly",
+        edit,
+      )
+    }
+    EBinary("+", l, r, _) if li_is_string(ctx, arg) && li_is_string(ctx, l) && li_is_string(ctx, r) => {
+      let parts : Array[Expr] = []
+      li_flatten_str_concat(ctx, arg, parts)
+      if parts.length() < 2 {
+        return
+      }
+      let sb_root_s = li_root_ident(sb).unwrap_or("")
+      if sb_root_s != "" {
+        for p in parts {
+          if li_expr_mentions(p, sb_root_s) {
+            return
+          }
+        }
+      }
+      let mut all_tail_safe = true
+      let mut pi = 1
+      while pi < parts.length() {
+        if !li_sb_split_arg_safe(ctx, parts[pi], sb_root_s) {
+          all_tail_safe = false
+          break
+        }
+        pi = pi + 1
+      }
+      let sb_head_ok = match sb {
+        EIdent(n, _) => li_is_immut_local(ctx, n) || li_sb_split_arg_safe(ctx, parts[0], sb_root_s)
+        _ => li_sb_split_arg_safe(ctx, parts[0], sb_root_s)
+      }
+      let mut edit : Option[TextEdit] = None
+      if is_stmt_expr && all_tail_safe && sb_head_ok && li_is_pure_path(sb) {
+        match li_get_ft(ctx) {
+          Some(ft) => {
+            let (cs, ce, _) = qt_expr_tok_range(ft, e)
+            let (sbs, sbe, _) = qt_expr_tok_range(ft, sb)
+            if li_range_valid(ft, cs, ce) && li_range_valid(ft, sbs, sbe) && !li_has_comment(ft, cs, ce) {
+              match li_stmt_line_prefix_if_alone(ft, cs, ce) {
+                Some((indent, eol)) => {
+                  let sb_txt = li_range_text(ft, sbs, sbe)
+                  let out_sb = StringBuilder()
+                  let mut ok = true
+                  let mut i = 0
+                  while i < parts.length() {
+                    let (ps, pe, _) = qt_expr_tok_range(ft, parts[i])
+                    let (wps, wpe) = qt_wrap_parens(ft, ps, pe)
+                    if !li_range_valid(ft, wps, wpe) {
+                      ok = false
+                      break
+                    }
+                    if i > 0 {
+                      out_sb.write_string(eol)
+                      out_sb.write_string(indent)
+                    }
+                    out_sb.write_string(sb_txt)
+                    out_sb.write_string(".write_string(")
+                    out_sb.write_string(li_range_text(ft, wps, wpe))
+                    out_sb.write_string(")")
+                    i = i + 1
+                  }
+                  if ok {
+                    edit = Some(li_make_replace(ft, cs, ce, out_sb.to_string()))
+                  }
+                }
+                None => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      li_emit(
+        ctx,
+        sp,
+        "L_SB_WRITE_ALLOC",
+        "`sb.write_string(a + b)` allocates a concatenated temporary `String`",
+        "separate `sb.write_string(...)` calls",
+        "sb.write_string(a + b)",
+        "split the `+` chain into sequential `sb.write_string(...)` calls",
+        edit,
+      )
+    }
+    _ => ()
+  }
+}
+
+///|
+fn li_check_slice_eq_alloc(
+  ctx : IdiomCtx,
+  e : Expr,
+  op : String,
+  lhs : Expr,
+  rhs : Expr,
+  sp : Span,
+  in_postfix_base : Bool,
+) -> Unit {
+  if op != "==" && op != "!=" {
+    return
+  }
+  let (slice_e, other_e, is_left) = match (lhs, rhs) {
+    (EMethodCall(s, "slice", sa, ssp), t) if sa.length() == 2 && li_is_string(ctx, s) && li_is_string(ctx, t) && li_is_builtin_method(ctx, ssp, "slice") =>
+    (lhs, t, true)
+    (t, EMethodCall(s, "slice", sa, ssp)) if sa.length() == 2 && li_is_string(ctx, s) && li_is_string(ctx, t) && li_is_builtin_method(ctx, ssp, "slice") =>
+    (rhs, t, false)
+    _ => return
+  }
+  let (s_expr, a_expr, b_expr) = match slice_e {
+    EMethodCall(s, "slice", sa, _) => (s, sa[0], sa[1])
+    _ => return
+  }
+  let allow_edit = is_left || match other_e {
+    EString(_, _) => true
+    EIdent(n, _) => (li_is_local(ctx, n) || (ctx.tc.consts.contains(n) && !ctx.tc.thread_local_consts.contains(n))) && li_expr_is_pure_no_call(ctx, s_expr) && li_expr_is_pure_no_call(ctx, a_expr) && li_expr_is_pure_no_call(ctx, b_expr)
+    _ => false
+  }
+  let mut edit : Option[TextEdit] = None
+  if allow_edit {
+    match li_get_ft(ctx) {
+      Some(ft) => {
+        let (bs, be, _) = qt_expr_tok_range(ft, e)
+        let (ss, se, _) = qt_expr_tok_range(ft, s_expr)
+        let (as0, ae0, _) = qt_expr_tok_range(ft, a_expr)
+        let (bs0, be0, _) = qt_expr_tok_range(ft, b_expr)
+        let (ts, te, _) = qt_expr_tok_range(ft, other_e)
+        let (was0, wae0) = qt_wrap_parens(ft, as0, ae0)
+        let (wbs0, wbe0) = qt_wrap_parens(ft, bs0, be0)
+        let (wts, wte) = qt_wrap_parens(ft, ts, te)
+        if li_range_valid(ft, bs, be) &&
+        li_range_valid(ft, ss, se) &&
+        li_range_valid(ft, was0, wae0) &&
+        li_range_valid(ft, wbs0, wbe0) &&
+        li_range_valid(ft, wts, wte) &&
+        !li_has_comment(ft, bs, be) {
+          let pfx = if op == "!=" { "!" } else { "" }
+          let (pbs, pbe) = qt_wrap_parens(ft, bs, be)
+          let need_primary = in_postfix_base && !(pbs < bs && pbe > be)
+          let rep0 = pfx +
+          li_wrap_for_postfix(ft, s_expr, ss, se) +
+          ".view(" +
+          li_range_text(ft, was0, wae0) +
+          ", " +
+          li_range_text(ft, wbs0, wbe0) +
+          ").eq_str(" +
+          li_range_text(ft, wts, wte) +
+          ")"
+          let rep = if op == "!=" && need_primary { "(" + rep0 + ")" } else { rep0 }
+          edit = Some(li_make_replace(ft, bs, be, rep))
+        }
+      }
+      None => ()
+    }
+  }
+  let neg = if op == "!=" { "!" } else { "" }
+  li_emit(
+    ctx,
+    sp,
+    "L_SLICE_EQ_ALLOC",
+    "`s.slice(a, b) " + op + " t` allocates a temporary `String`",
+    neg + "s.view(a, b).eq_str(t)",
+    "s.slice(a, b) " + op + " t",
+    "compare with `" + neg + "s.view(a, b).eq_str(t)` to avoid allocating a copy",
+    edit,
+  )
+}
+
+///|
+fn li_check_push_loop_extend(
+  ctx : IdiomCtx,
+  idx : String,
+  elem : String,
+  src : Expr,
+  body : Array[Stmt],
+  sp : Span,
+) -> Unit {
+  if (idx != "" && idx != "_") || elem == "" || elem == "_" || body.length() != 1 {
+    return
+  }
+  match li_expr_ty(ctx, src) {
+    Some(TArray(_)) => ()
+    _ => return
+  }
+  let (dst, psp) = match body[0] {
+    SExpr(EMethodCall(d, "push", pa, psp), _) if pa.length() == 1 =>
+    match pa[0] {
+      EIdent(an, _) if an == elem => (d, psp)
+      _ => return
+    }
+    _ => return
+  }
+  if !li_is_builtin_method(ctx, psp, "push") || !li_is_pure_path(dst) {
+    return
+  }
+  match li_expr_ty(ctx, dst) {
+    Some(TArray(_)) => ()
+    _ => return
+  }
+  match li_root_ident(dst) {
+    Some(droot) => {
+      if droot == elem || ctx.tc.thread_local_consts.contains(droot) { return }
+      match li_root_ident(src) {
+        Some(sroot) if sroot == droot => return
+        _ => ()
+      }
+    }
+    None => return
+  }
+  let allow_edit = li_expr_is_pure_no_call(ctx, src) || match dst {
+    EIdent(dn, _) => li_is_immut_local(ctx, dn) && !li_expr_mentions(src, dn)
+    _ => false
+  }
+  let mut edit : Option[TextEdit] = None
+  if allow_edit {
+    match li_get_ft(ctx) {
+      Some(ft) => {
+        let f_ti = qt_tok_at_span(ft, sp)
+        let (ds, de, _) = qt_expr_tok_range(ft, dst)
+        let (ss, se, _) = qt_expr_tok_range(ft, src)
+        let (wss, wse) = qt_wrap_parens(ft, ss, se)
+        let max_real = ft.tokens.length() - 2
+        if f_ti >= 0 && f_ti <= max_real && li_range_valid(ft, ds, de) && li_range_valid(ft, wss, wse) {
+          let mut lb = wse + 1
+          while lb <= max_real {
+            if ft.tokens[lb].kind is LBrace {
+              break
+            }
+            lb = lb + 1
+          }
+          if lb <= max_real && ft.match_close[lb] > lb {
+            let rb = ft.match_close[lb]
+            if !li_has_comment(ft, f_ti, rb) {
+              let rep = li_range_text(ft, ds, de) + ".extend(" + li_range_text(ft, wss, wse) + ")"
+              edit = Some(li_make_replace(ft, f_ti, rb, rep))
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  li_emit(
+    ctx,
+    sp,
+    "L_PUSH_LOOP_EXTEND",
+    "loop only pushes each element of an `Array` into another `Array`",
+    "dst.extend(src)",
+    "for x in src { dst.push(x) }",
+    "replace the loop with `dst.extend(src)`",
+    edit,
+  )
+}
+
+///|
+fn li_int_lit_val(e : Expr) -> Option[Int] {
+  match e {
+    EInt("0", _) => Some(0)
+    EInt("-1", _) => Some(-1)
+    EUnary("-", EInt("1", _), _) => Some(-1)
+    _ => None
+  }
+}
+
+///|
+fn li_check_index_of_cmp(
+  ctx : IdiomCtx,
+  e : Expr,
+  op : String,
+  lhs : Expr,
+  rhs : Expr,
+  sp : Span,
+  in_postfix_base : Bool,
+) -> Bool {
+  let (call_e, lit_v, is_left) = match (lhs, rhs) {
+    (EMethodCall(s, "index_of", a, isp), lit) if a.length() == 1 && li_is_string(ctx, s) && li_is_builtin_method(ctx, isp, "index_of") =>
+    match li_int_lit_val(lit) {
+      Some(v) => (lhs, v, true)
+      None => return false
+    }
+    (lit, EMethodCall(s, "index_of", a, isp)) if a.length() == 1 && li_is_string(ctx, s) && li_is_builtin_method(ctx, isp, "index_of") =>
+    match li_int_lit_val(lit) {
+      Some(v) => (rhs, v, false)
+      None => return false
+    }
+    _ => return false
+  }
+  let positive = if is_left {
+    if op == ">=" && lit_v == 0 { 1 }
+    else if op == "!=" && lit_v == -1 { 1 }
+    else if op == "<" && lit_v == 0 { 0 }
+    else if op == "==" && lit_v == -1 { 0 }
+    else { -1 }
+  } else {
+    if op == "<=" && lit_v == 0 { 1 }
+    else if op == "!=" && lit_v == -1 { 1 }
+    else if op == ">" && lit_v == 0 { 0 }
+    else if op == "==" && lit_v == -1 { 0 }
+    else { -1 }
+  }
+  if positive < 0 {
+    return false
+  }
+  let (s_expr, sub_expr) = match call_e {
+    EMethodCall(s, "index_of", a, _) => (s, a[0])
+    _ => return false
+  }
+  let mut edit : Option[TextEdit] = None
+  match li_get_ft(ctx) {
+    Some(ft) => {
+      let (bs, be, _) = qt_expr_tok_range(ft, e)
+      let (ss, se, _) = qt_expr_tok_range(ft, s_expr)
+      let (as0, ae0, _) = qt_expr_tok_range(ft, sub_expr)
+      if li_range_valid(ft, bs, be) && li_range_valid(ft, ss, se) && li_range_valid(ft, as0, ae0) && !li_has_comment(ft, bs, be) {
+        let pfx = if positive == 0 { "!" } else { "" }
+        let (pbs, pbe) = qt_wrap_parens(ft, bs, be)
+        let need_primary = in_postfix_base && !(pbs < bs && pbe > be)
+        let rep0 = pfx + li_wrap_for_postfix(ft, s_expr, ss, se) + ".contains(" + li_range_text(ft, as0, ae0) + ")"
+        let rep = if positive == 0 && need_primary { "(" + rep0 + ")" } else { rep0 }
+        edit = Some(li_make_replace(ft, bs, be, rep))
+      }
+    }
+    None => ()
+  }
+  let want = if positive == 1 { "s.contains(sub)" } else { "!s.contains(sub)" }
+  li_emit(
+    ctx,
+    sp,
+    "L_INDEX_OF_CONTAINS",
+    "membership test via `index_of` can use `contains`",
+    want,
+    "index_of(...) " + op + " " + lit_v.to_string(),
+    "replace with `" + want + "`",
+    edit,
+  )
+  true
+}
+
+///|
+fn li_check_index_of_opt(
+  ctx : IdiomCtx,
+  e : Expr,
+  obj : Expr,
+  m : String,
+  args : Array[Expr],
+  sp : Span,
+  in_postfix_base : Bool,
+) -> Bool {
+  if args.length() != 0 || (m != "is_some" && m != "is_none") {
+    return false
+  }
+  match obj {
+    EMethodCall(arr, "index_of", ia, isp) if ia.length() == 1 && li_is_builtin_method(ctx, isp, "index_of") && li_is_builtin_method(ctx, sp, m) => {
+      match li_expr_ty(ctx, arr) {
+        Some(TArray(_)) | Some(TFixedArray(_)) | Some(TImmArray(_)) => ()
+        _ => return false
+      }
+      let positive = m == "is_some"
+      let mut edit : Option[TextEdit] = None
+      match li_get_ft(ctx) {
+        Some(ft) => {
+          let (cs, ce, _) = qt_expr_tok_range(ft, e)
+          let (as0, ae0, _) = qt_expr_tok_range(ft, arr)
+          let (xs, xe, _) = qt_expr_tok_range(ft, ia[0])
+          if li_range_valid(ft, cs, ce) && li_range_valid(ft, as0, ae0) && li_range_valid(ft, xs, xe) && !li_has_comment(ft, cs, ce) {
+            let pfx = if positive { "" } else { "!" }
+            let (pcs, pce) = qt_wrap_parens(ft, cs, ce)
+            let need_primary = in_postfix_base && !(pcs < cs && pce > ce)
+            let rep0 = pfx + li_wrap_for_postfix(ft, arr, as0, ae0) + ".contains(" + li_range_text(ft, xs, xe) + ")"
+            let rep = if !positive && need_primary { "(" + rep0 + ")" } else { rep0 }
+            edit = Some(li_make_replace(ft, cs, ce, rep))
+          }
+        }
+        None => ()
+      }
+      let want = if positive { "arr.contains(x)" } else { "!arr.contains(x)" }
+      li_emit(
+        ctx,
+        isp,
+        "L_INDEX_OF_CONTAINS",
+        "`arr.index_of(x)." + m + "()` can use `contains`",
+        want,
+        "arr.index_of(x)." + m + "()",
+        "replace with `" + want + "`",
+        edit,
+      )
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Strict execution-order pure prefix scanner for `L_MAP_CONTAINS_THEN_GET`.
+/// Returns: 1 = hit `m.get(k)` along a provably pure, alias-free, unshadowed prefix;
+///          0 = evaluated cleanly with no hit (safe to keep scanning);
+///         -1 = unknown call, write, alias, branch/guard/loop/binding (stop immediately).
+fn li_map_pure_prefix_expr(
+  ctx : IdiomCtx,
+  e : Expr,
+  m_expr : Expr,
+  k_expr : Expr,
+  m_root : String,
+  k_root : String,
+) -> Int {
+  match e {
+    EMethodCall(obj, "get", args, gsp) if args.length() == 1 && li_expr_eq(obj, m_expr) && li_expr_eq(args[0], k_expr) && li_is_builtin_method(ctx, gsp, "get") => 1
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) => 0
+    EIdent(n, _) => if ctx.tc.thread_local_consts.contains(n) { -1 } else { 0 }
+    EPath(q, n, _) =>
+    match resolve_pkg_for_lookup(ctx.tc, q, false) {
+      Some(ip) => if ip.tc.thread_local_consts.contains(n) { -1 } else { 0 }
+      None => 0
+    }
+    EField(b, _, _) | EAs(b, _, _) | EMove(b, _) | ENamedArg(_, _, b, _) =>
+    li_map_pure_prefix_expr(ctx, b, m_expr, k_expr, m_root, k_root)
+    EIndex(b, idx, _) => {
+      let rb = li_map_pure_prefix_expr(ctx, b, m_expr, k_expr, m_root, k_root)
+      if rb != 0 { return rb }
+      li_map_pure_prefix_expr(ctx, idx, m_expr, k_expr, m_root, k_root)
+    }
+    EUnary(op, x, _) => {
+      let rx = li_map_pure_prefix_expr(ctx, x, m_expr, k_expr, m_root, k_root)
+      if rx != 0 { return rx }
+      if op == "-" || op == "!" {
+        match li_expr_ty(ctx, x) { Some(t) if li_is_prim_val_ty(t) => 0; _ => -1 }
+      } else { -1 }
+    }
+    EBinary(op, l, r, _) => {
+      let rl = li_map_pure_prefix_expr(ctx, l, m_expr, k_expr, m_root, k_root)
+      if rl != 0 { return rl }
+      if op != "&&" && op != "||" {
+        match li_expr_ty(ctx, l) { Some(t) if li_is_prim_val_ty(t) || (t is TString) => (); _ => return -1 }
+      }
+      li_map_pure_prefix_expr(ctx, r, m_expr, k_expr, m_root, k_root)
+    }
+    ETuple(xs, _) | EArrayLit(xs, _) | EInterp(xs, _) | EDotVariant(_, xs, _) => {
+      for x in xs { let rx = li_map_pure_prefix_expr(ctx, x, m_expr, k_expr, m_root, k_root); if rx != 0 { return rx } }
+      0
+    }
+    EStructLit(_, base, fields, _) => {
+      match base { Some(b) => { let rb = li_map_pure_prefix_expr(ctx, b, m_expr, k_expr, m_root, k_root); if rb != 0 { return rb } }; None => () }
+      for f in fields { let rf = li_map_pure_prefix_expr(ctx, f.value, m_expr, k_expr, m_root, k_root); if rf != 0 { return rf } }
+      0
+    }
+    EMethodCall(obj, mname, args, msp) => {
+      let r1 = li_map_pure_prefix_expr(ctx, obj, m_expr, k_expr, m_root, k_root)
+      if r1 != 0 { return r1 }
+      for a in args { let ra = li_map_pure_prefix_expr(ctx, a, m_expr, k_expr, m_root, k_root); if ra != 0 { return ra } }
+      if li_expr_eq(obj, m_expr) && li_is_builtin_method(ctx, msp, mname) && (mname == "contains" || mname == "length" || mname == "is_empty") { 0 } else { -1 }
+    }
+    ECall(callee, args, _) => {
+      let rc = li_map_pure_prefix_expr(ctx, callee, m_expr, k_expr, m_root, k_root)
+      if rc != 0 { return rc }
+      for a in args { let ra = li_map_pure_prefix_expr(ctx, a, m_expr, k_expr, m_root, k_root); if ra != 0 { return ra } }
+      -1
+    }
+    EBlock(ss, _) => li_map_pure_prefix_stmts(ctx, ss, m_expr, k_expr, m_root, k_root)
+    EIs(x, _, _) | ETry(x, _) | EMatch(x, _, _) | EIf(x, _, _, _) =>
+    if li_map_pure_prefix_expr(ctx, x, m_expr, k_expr, m_root, k_root) == 1 { 1 } else { -1 }
+    _ => -1
+  }
+}
+
+///|
+fn li_map_pure_prefix_stmts(
+  ctx : IdiomCtx,
+  ss : Array[Stmt],
+  m_expr : Expr,
+  k_expr : Expr,
+  m_root : String,
+  k_root : String,
+) -> Int {
+  for s in ss {
+    match s {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(n, _, _, init, _) => {
+        let ri = li_map_pure_prefix_expr(ctx, init, m_expr, k_expr, m_root, k_root)
+        if ri != 0 { return ri }
+        if n == m_root || (k_root != "" && n == k_root) || li_expr_mentions(init, m_root) { return -1 }
+      }
+      SLetTuple(ns, _, init, _) => {
+        let ri = li_map_pure_prefix_expr(ctx, init, m_expr, k_expr, m_root, k_root)
+        if ri != 0 { return ri }
+        if str_arr_contains(ns, m_root) || (k_root != "" && str_arr_contains(ns, k_root)) || li_expr_mentions(init, m_root) { return -1 }
+      }
+      SExpr(x, _) => {
+        let rx = li_map_pure_prefix_expr(ctx, x, m_expr, k_expr, m_root, k_root)
+        if rx != 0 { return rx }
+      }
+      SReturn(Some(x), _) => return if li_map_pure_prefix_expr(ctx, x, m_expr, k_expr, m_root, k_root) == 1 { 1 } else { -1 }
+      _ => return -1
+    }
+  }
+  0
+}
+
+///|
+fn li_check_map_contains_then_get(
+  ctx : IdiomCtx,
+  cond : Expr,
+  then_stmts : Array[Stmt],
+  else_opt : Option[Expr],
+  sp : Span,
+) -> Unit {
+  let (inner_call, is_neg) = match cond {
+    EUnary("!", inner, _) => (inner, true)
+    _ => (cond, false)
+  }
+  let (m_expr, k_expr, csp) = match inner_call {
+    EMethodCall(m, "contains", args, csp) if args.length() == 1 => (m, args[0], csp)
+    _ => return
+  }
+  if !li_is_builtin_method(ctx, csp, "contains") || !li_is_pure_path(m_expr) { return }
+  match li_expr_ty(ctx, m_expr) { Some(TMap(_, _)) => (); _ => return }
+  if !li_is_pure_path(k_expr) && !li_expr_is_pure_lit(k_expr) { return }
+  if !li_expr_is_pure_no_call(ctx, m_expr) || !li_expr_is_pure_no_call(ctx, k_expr) { return }
+  let m_root = li_root_ident(m_expr).unwrap_or("")
+  let k_root = li_root_ident(k_expr).unwrap_or("")
+  if m_root == "" { return }
+  let hit = if !is_neg {
+    li_map_pure_prefix_stmts(ctx, then_stmts, m_expr, k_expr, m_root, k_root) == 1
+  } else {
+    match else_opt {
+      Some(ee) => li_map_pure_prefix_expr(ctx, ee, m_expr, k_expr, m_root, k_root) == 1
+      None => false
+    }
+  }
+  if hit {
+    li_emit(
+      ctx,
+      sp,
+      "L_MAP_CONTAINS_THEN_GET",
+      "calling `m.contains(k)` followed by `m.get(k)` performs two lookups",
+      "if m.get(k) is Some(v) { ... } or match m.get(k) { ... }",
+      if is_neg { "if !m.contains(k) { ... } else { ... m.get(k) ... }" } else { "if m.contains(k) { ... m.get(k) ... }" },
+      "replace with `if m.get(k) is Some(v) { ... }` or `match m.get(k) { Some(v) => ..., None => ... }`",
+      None,
+    )
+  }
+}
+
+///|
+// --- AST walker ---
+
+///|
+fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool, in_postfix_base~ : Bool = false) -> Unit {
+  match e {
+    EUnary("!", _, sp) =>
+    match li_check_bool_simplify(ctx, e, sp, in_postfix_base) {
+      Some((base, child_pf)) => li_walk_expr(ctx, base, false, false, in_postfix_base=child_pf)
+      None =>
+      match e { EUnary(_, inner, _) => li_walk_expr(ctx, inner, false, false); _ => () }
+    }
+    EUnary("await", inner, _) | ETry(inner, _) | EField(inner, _, _) =>
+    li_walk_expr(ctx, inner, false, false, in_postfix_base=true)
+    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
+    li_walk_expr(ctx, inner, false, false)
+    EBinary(op, lhs, rhs, sp) =>
+    match li_check_bool_simplify(ctx, e, sp, in_postfix_base) {
+      Some((inner, child_pf)) => li_walk_expr(ctx, inner, false, false, in_postfix_base=child_pf)
+      None => {
+        li_check_self_cmp(ctx, op, lhs, rhs, sp)
+        li_check_slice_eq_alloc(ctx, e, op, lhs, rhs, sp, in_postfix_base)
+        li_check_index_of_cmp(ctx, e, op, lhs, rhs, sp, in_postfix_base)
+        li_walk_expr(ctx, lhs, false, false)
+        li_walk_expr(ctx, rhs, false, false)
+      }
+    }
+    ECall(callee, args, _) => {
+      li_walk_expr(ctx, callee, false, false, in_postfix_base=true)
+      for a in args {
+        li_walk_expr(ctx, a, false, false)
+      }
+    }
+    EMethodCall(obj, m, args, sp) => {
+      li_check_redundant_to_string(ctx, obj, m, args, sp)
+      li_check_sb_to_string_len(ctx, obj, m, args, sp)
+      li_check_sb_write_alloc(ctx, e, obj, m, args, sp, is_stmt_expr)
+      li_check_index_of_opt(ctx, e, obj, m, args, sp, in_postfix_base)
+      li_walk_expr(ctx, obj, false, false, in_postfix_base=true)
+      for a in args {
+        li_walk_expr(ctx, a, false, false)
+      }
+    }
+    EIndex(obj, idx, _) => {
+      li_walk_expr(ctx, obj, false, false, in_postfix_base=true)
+      li_walk_expr(ctx, idx, false, false)
+    }
+    EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) | EDotVariant(_, xs, _) => {
+      for x in xs {
+        li_walk_expr(ctx, x, false, false)
+      }
+    }
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => li_walk_expr(ctx, b, false, false)
+        None => ()
+      }
+      for f in fields {
+        li_walk_expr(ctx, f.value, false, false)
+      }
+    }
+    EBlock(ss, _) => {
+      li_push_scope(ctx)
+      li_walk_stmts(ctx, ss)
+      li_pop_scope(ctx)
+    }
+    EIf(cond, then_stmts, else_opt, sp) => {
+      match li_check_bool_simplify(ctx, e, sp, in_postfix_base) {
+        Some((inner, child_pf)) => { li_walk_expr(ctx, inner, false, false, in_postfix_base=child_pf); return }
+        None => ()
+      }
+      let handled = match else_opt {
+        Some(ee) => li_check_empty_else(ctx, e, cond, then_stmts, ee, sp, is_stmt_expr)
+        None => false
+      }
+      if !handled {
+        li_check_identical_branches(ctx, cond, then_stmts, else_opt, sp, in_else_if)
+      }
+      li_check_map_contains_then_get(ctx, cond, then_stmts, else_opt, sp)
+      li_walk_expr(ctx, cond, false, false)
+      li_push_scope(ctx)
+      li_walk_stmts(ctx, then_stmts)
+      li_pop_scope(ctx)
+      match else_opt {
+        Some(ee) => {
+          let next_chain = match ee {
+            EIf(_, _, _, _) => true
+            _ => false
+          }
+          li_walk_expr(ctx, ee, is_stmt_expr, next_chain)
+        }
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, sp) => {
+      if !li_check_match_is_pred(ctx, e, scrut, arms, sp) {
+        if !li_check_manual_try(ctx, e, scrut, arms, sp) {
+          let _ = li_check_manual_unwrap_or(ctx, e, scrut, arms, sp)
+        }
+      }
+      li_walk_expr(ctx, scrut, false, false)
+      for arm in arms {
+        li_push_scope(ctx)
+        li_bind_pat(ctx, arm.pat)
+        match arm.guard_expr {
+          Some(g) => li_walk_expr(ctx, g, false, false)
+          None => ()
+        }
+        li_walk_expr(ctx, arm.body, false, false)
+        li_pop_scope(ctx)
+      }
+    }
+    EIs(scrut, _, _) => li_walk_expr(ctx, scrut, false, false)
+    EClosure(params, _, body, sp) => {
+      let c_ret = match tc_expr_ty_get(ctx.tc, sp) { Some(TFn(_, ret)) => Some(ret); _ => None }
+      ctx.ret_stack.push(c_ret)
+      li_push_scope(ctx)
+      for p in params {
+        match p.default_expr { Some(de) => li_walk_expr(ctx, de, false, false); None => () }
+        li_bind(ctx, p.name, p.is_mut)
+      }
+      li_walk_stmts(ctx, body)
+      li_pop_scope(ctx)
+      let _ = ctx.ret_stack.pop()
+    }
+    EScope(w, f, _) | ESpawn(w, f, _) => {
+      li_walk_expr(ctx, w, false, false)
+      li_walk_expr(ctx, f, false, false)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn li_walk_stmts(ctx : IdiomCtx, ss : Array[Stmt]) -> Unit {
+  for s in ss {
+    match s {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(n, is_mut, _, init, _) => {
+        li_walk_expr(ctx, init, false, false)
+        li_bind(ctx, n, is_mut)
+      }
+      SLetTuple(ns, _, init, _) => {
+        li_walk_expr(ctx, init, false, false)
+        for n in ns { li_bind(ctx, n, false) }
+      }
+      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => {
+        li_walk_expr(ctx, l, false, false)
+        li_walk_expr(ctx, r, false, false)
+      }
+      SGuard(c, eb, _) => {
+        li_walk_expr(ctx, c, false, false)
+        li_push_scope(ctx)
+        li_walk_stmts(ctx, eb)
+        li_pop_scope(ctx)
+      }
+      SWhile(c, b, _) => {
+        li_walk_expr(ctx, c, false, false)
+        li_push_scope(ctx)
+        li_walk_stmts(ctx, b)
+        li_pop_scope(ctx)
+      }
+      SBenchLoop(b, _) => {
+        li_push_scope(ctx)
+        li_walk_stmts(ctx, b)
+        li_pop_scope(ctx)
+      }
+      SFor(init, c, step, b, _) => {
+        li_push_scope(ctx)
+        li_walk_stmts(ctx, [init])
+        li_walk_expr(ctx, c, false, false)
+        li_walk_stmts(ctx, b)
+        li_walk_stmts(ctx, [step])
+        li_pop_scope(ctx)
+      }
+      SForRange(v, a, b, _, bd, _) => {
+        li_walk_expr(ctx, a, false, false)
+        li_walk_expr(ctx, b, false, false)
+        li_push_scope(ctx)
+        li_bind(ctx, v, false)
+        li_walk_stmts(ctx, bd)
+        li_pop_scope(ctx)
+      }
+      SForIn(k, v, it, bd, sp) => {
+        li_check_push_loop_extend(ctx, k, v, it, bd, sp)
+        li_walk_expr(ctx, it, false, false)
+        li_push_scope(ctx)
+        li_bind(ctx, k, false)
+        li_bind(ctx, v, false)
+        li_walk_stmts(ctx, bd)
+        li_pop_scope(ctx)
+      }
+      SReturn(Some(e), _) => li_walk_expr(ctx, e, false, false)
+      SDebugAssert(c, m, _) => {
+        li_walk_expr(ctx, c, false, false)
+        li_walk_expr(ctx, m, false, false)
+      }
+      SExpr(e, _) => li_walk_expr(ctx, e, true, false)
+      SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+    }
+  }
+}
+
+///|
+fn li_fn_ret_ty(tc : TypeChecker, fd : FnDecl) -> Option[Ty] {
+  if fd.receiver_type.length() > 0 {
+    match tc.methods.get(fd.receiver_type + "::" + fd.name) {
+      Some(fi) => return Some(fi.ret_ty)
+      None => ()
+    }
+  } else {
+    match tc.fns.get(fd.name) {
+      Some(fi) => return Some(fi.ret_ty)
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+fn li_check_file(
+  tc : TypeChecker,
+  f : SourceFile,
+  raw_sources : Map[String, String],
+  out : Array[Diagnostic],
+) -> Unit {
+  let is_test_file = irc_ends_with(f.path, "_test.pion")
+  let ctx = IdiomCtx::{
+    tc: tc,
+    file: f.path,
+    in_test: is_test_file,
+    ret_stack: [],
+    scopes: [],
+    ft_opt: None,
+    ft_tried: false,
+    raw_sources: raw_sources,
+    out: out,
+  }
+  for decl in f.decls {
+    match decl {
+      DFn(fd) => {
+        ctx.ret_stack.push(li_fn_ret_ty(tc, fd))
+        li_push_scope(ctx)
+        for p in fd.params {
+          match p.default_expr { Some(de) => li_walk_expr(ctx, de, false, false); None => () }
+          li_bind(ctx, p.name, p.is_mut)
+        }
+        li_walk_stmts(ctx, fd.body)
+        li_pop_scope(ctx)
+        let _ = ctx.ret_stack.pop()
+      }
+      DExternFn(ef) =>
+      if ef.has_body {
+        let ret_opt = match tc.extern_fns.get(ef.name) { Some(info) => Some(info.ret_ty); None => None }
+        ctx.ret_stack.push(ret_opt)
+        li_push_scope(ctx)
+        for p in ef.params {
+          match p.default_expr { Some(de) => li_walk_expr(ctx, de, false, false); None => () }
+          li_bind(ctx, p.name, p.is_mut)
+        }
+        li_walk_stmts(ctx, ef.body)
+        li_pop_scope(ctx)
+        let _ = ctx.ret_stack.pop()
+      }
+      DImpl(id) => {
+        for md in id.methods {
+          let ret_opt = match tc.methods.get(id.target_type + "::" + md.name) { Some(fi) => Some(fi.ret_ty); None => li_fn_ret_ty(tc, md) }
+          ctx.ret_stack.push(ret_opt)
+          li_push_scope(ctx)
+          for p in md.params {
+            match p.default_expr { Some(de) => li_walk_expr(ctx, de, false, false); None => () }
+            li_bind(ctx, p.name, p.is_mut)
+          }
+          li_walk_stmts(ctx, md.body)
+          li_pop_scope(ctx)
+          ctx.ret_stack.pop()
+        }
+      }
+      DConst(cd) => {
+        ctx.ret_stack.push(None)
+        li_push_scope(ctx)
+        li_walk_expr(ctx, cd.value, false, false)
+        li_pop_scope(ctx)
+        let _ = ctx.ret_stack.pop()
+      }
+      DTest(td) => {
+        let prev_test = ctx.in_test
+        ctx.in_test = true
+        ctx.ret_stack.push(None)
+        li_push_scope(ctx)
+        for p in td.params { li_bind(ctx, p.name, p.is_mut) }
+        li_walk_stmts(ctx, td.body)
+        li_pop_scope(ctx)
+        ctx.ret_stack.pop()
+        ctx.in_test = prev_test
+      }
+      DStruct(_) | DEnum(_) | DTrait(_) => ()
+    }
+  }
+}

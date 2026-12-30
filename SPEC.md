@@ -4073,7 +4073,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Nothing is cached: every run translates again.
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 20 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
+- Built-in independent linter enforcing 36 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
@@ -4195,11 +4195,46 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     hoist above the loop and call `reset()`/`clear()` per iteration (`Bytes`, constant trip-count loops, escaping/captured buffers, `return`/`break` paths, and write-only/read-only buffers are exempt).
   - `L_SILENT_TRY_DISCARD` (no edit): a `match` on a `Result` or a `#try` enum with two or more unguarded arms discarding the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and having all-empty bodies (`()` or `{}`), silently swallowing errors;
     handle `Err(e)` explicitly or write `let _ = r` / `r |> ignore`.
+  - `L_BOOL_COMPARISON` (`"machine"` edit when comment-free and the inner expression binds no non-`_` variable via `is`): `x == true`, `x == false`, `x != true`, `x != false` (or flipped) where the non-literal side has checked type `Bool`;
+    nested chains collapse in a single `--fix` pass (via disjoint wrapper edits) to `x` or `!x` (parenthesizing non-atomic operands).
+    Both sides being `Bool` literals are left to `L_SELF_COMPARISON`.
+  - `L_DOUBLE_NEGATION` (`"machine"` edit when comment-free and the inner expression binds no non-`_` variable via `is`): any run of two or more `!` operators (`!!...e`) on a checked `Bool` expression collapses in a single `--fix` pass (via disjoint wrapper edits) to `e` (even) or `!e` (odd).
+  - `L_REDUNDANT_IF_BOOL` (`"machine"` edit when comment-free and the condition binds no non-`_` variable via `is`): `if c { true } else { false }` simplifies to `c`, and `if c { false } else { true }` simplifies to `!c` (wrapping non-atomic conditions, including `EIs`, in `!(...)`).
+    `if let` expressions and identical boolean branches (left to `L_IDENTICAL_BRANCHES`) are exempt.
+  - `L_EMPTY_ELSE` (`"machine"` edit when comment-free): statement-position (`Unit`) `if c { ... } else {}` with a non-empty `then` branch drops the empty `else {}`.
+    Both branches empty is left to `L_IDENTICAL_BRANCHES`.
+  - `L_IDENTICAL_BRANCHES` (no edit): (a) `if c { A } else { A }` with structurally identical branches ignoring spans (exempt when `c` binds a non-`_` variable via `is`), or (b) a duplicate pure side-effect-free condition in an `if`/`else if` chain.
+  - `L_SELF_COMPARISON` (no edit): `e op e` (`==`, `!=`, `<=`, `>=`, `<`, `>`, `&&`, `||`) where `e` is pure and side-effect-free and both sides are structurally identical ignoring spans (non-logical operators apply only to built-in primitive or `String` types).
+    Exempts `==` and `!=` on `Float`/`Double` (IEEE-754 NaN checks), and exempts comparison operators (`==`, `!=`, `<`, `<=`, `>`, `>=`) inside `test`/`bench` blocks and `*_test.pion` files (`&&` and `||` remain reported).
+  - `L_MATCH_IS_PREDICATE` (`"machine"` edit when comment-free): 2-arm unguarded `match` on built-in `Option[T]` or `Result[T, E]` returning opposite `Bool` literals and binding no used variables;
+    simplifies to `e.is_some()`, `e.is_none()`, `e.is_ok()`, or `e.is_err()`.
+    User-defined enums are never reported.
+  - `L_MANUAL_TRY` (`"machine"` edit when comment-free): 2-arm unguarded `match` on built-in `Result[T, E]` (`Ok(v) => v, Err(err) => return Err(err)`) or `Option[T]` (`Some(v) => v, None => return None`) inside a function or closure returning a matching `Result` (compatible error type) or `Option`;
+    simplifies to `e?`.
+    Never fires in `test`/`bench` blocks, outside functions/closures returning `Option`/`Result`, or across closure boundaries.
+  - `L_MANUAL_UNWRAP_OR` (`"machine"` edit when comment-free): 2-arm unguarded `match` on built-in `Option[T]` (`Some(v) => v, None => d`) or `Result[T, E]` (`Ok(v) => v, Err(_) => d`) where `d` is a literal or plain non-`#thread_local` identifier distinct from the matched bindings;
+    simplifies to `e.unwrap_or(d)`.
+  - `L_REDUNDANT_TO_STRING` (`"machine"` edit on direct token chain): zero-argument built-in `.to_string()` on a checked `String`;
+    removes `.to_string()`.
+  - `L_SB_TO_STRING_LENGTH` (`"machine"` edit on direct token chain): `sb.to_string().length()` or `sb.to_string().is_empty()` on a checked `StringBuilder`;
+    removes `.to_string()`.
+  - `L_SB_WRITE_ALLOC`: on a checked `StringBuilder`, flags (a) `sb.write_string(s.slice(a, b))` (diagnostic only, no `"machine"` edit because `slice` panics out of bounds while `write_substring` clamps),
+    (b) `sb.write_string(other.to_string())` for a `StringBuilder` `other` (`"machine"` edit to `sb.write_builder(other)`; runtime handles self-alias via `memmove`),
+    and (c) `sb.write_string(a + b)` for a `String` `+` chain (exempt if any operand mentions `sb`'s root identifier;
+    `"machine"` edit splits into indented sequential `sb.write_string(...)` statements only when standalone on its line with pure `sb` path, no comments, every operand after the first — and the first operand too when `sb` is a `let mut` local or field path — is a `String` literal, a non-`#thread_local` `String` binding, or a built-in `.to_string()` on a pure primitive-value path).
+  - `L_SLICE_EQ_ALLOC` (`"machine"` edit when slice is on the left, or right with `String` literal left operand or non-`#thread_local` identifier left operand with pure `slice` receiver/bounds): `s.slice(a, b) == t` / `!= t` (or flipped) for checked `String`s;
+    simplifies to `s.view(a, b).eq_str(t)` or `!s.view(a, b).eq_str(t)`.
+  - `L_PUSH_LOOP_EXTEND` (`"machine"` edit when comment-free and either `src` is pure side-effect-free or `dst` is an immutable local variable not mentioned in `src`): `for x in src { dst.push(x) }` with no used index variable, `src` strictly `Array[T]` (never `FixedArray` or `ImmArray`), `dst` a pure non-`#thread_local` `Array[T]` path distinct from `x` and `src`'s root, and a single `dst.push(x)` body statement;
+    simplifies to `dst.extend(src)`.
+  - `L_INDEX_OF_CONTAINS` (`"machine"` edit when comment-free): (a) `s.index_of(sub) >= 0`, `!= -1`, `< 0`, `== -1` (and flipped forms) on checked `String` simplify to `s.contains(sub)` / `!s.contains(sub)`;
+    (b) `arr.index_of(x).is_some()` / `.is_none()` on checked `Array`, `FixedArray`, or `ImmArray` simplify to `arr.contains(x)` / `!arr.contains(x)`.
+  - `L_MAP_CONTAINS_THEN_GET` (no edit): `if m.contains(k) { ... m.get(k) ... }` or `if !m.contains(k) { ... } else { ... m.get(k) ... }` on checked `Map[K, V]` with pure path `m` and pure path or literal `k`, reported only when `m.get(k)` is reached along a provably pure, alias-free, unshadowed prefix (stopping at any unknown call, write, `m` escape, branch/match body, guard, loop, or rebinding);
+    use `if m.get(k) is Some(v) { ... }` or `match m.get(k) { ... }`.
   - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
       `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
-  - Executable `before`/`after` examples for all 20 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 36 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 #### 5.6.1 Unsafe migration and audit
 
