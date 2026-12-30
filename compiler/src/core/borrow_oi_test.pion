@@ -2034,3 +2034,179 @@ test "borrow_oi_local_clos_and_physical_equal" {
   let na_res = borrow_oi_local_clos(mk_fn(LBlock::{ stmts: [def_f, nest_assign], tail: None }))
   assert_true(match na_res { Some(m) => !m.contains("f") && m.contains("g"); None => false }, "nested closure LSAssign(f) must drop f")
 }
+
+///|
+test "bo_match_anchor_ephemeral_borrows_and_guards" {
+  // 1. Direct `bo_match_anchor` & `pir_match_anchor` guard matrix.
+  let cr0 = check_source_files_full("bma_eph_g", ["g.pion"], ["pub struct S { mut x : Int }"])
+  assert_true(cr0.diagnostics.length() == 0, check_result_to_json(cr0.diagnostics))
+  let g0 = qbe_new(cr0.tc, false, false)
+  let empty_blk = LBlock::{ stmts: [], tail: None }
+  let lfn = LFnDef::{
+    key: "f", pkg: "bma_eph_g",
+    params: [], ret_ty: TInt, body: empty_blk, var_tys: Map([]), var_spans: Map([]),
+    has_debug_assert: false, async_temps: None,
+  }
+  let mk_pe = fn() {
+    let pe = pir_new_emit(g0, pir_lg_new(g0.tc, false), lfn, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+    pe.ephemeral_borrows.set("r", true)
+    pe.ssa_vals.set("r", "%r")
+    pe
+  }
+  let scrut = LVar("r", TOption(TString))
+  let arms : Array[LArm] = [LArm::{ pat: LPCtor("Option", "Some", [LPVar("a", TString)]), body: empty_blk }]
+  let pe_ok = mk_pe()
+  assert_true(bo_match_anchor(pe_ok, scrut, arms, "d") == Some("r"), "clean ephemeral borrow must anchor")
+  let pins : Array[String] = []
+  assert_eq(pir_match_anchor(pe_ok, Some("r"), "%r", [], pins), "r")
+  assert_true(pins.length() == 0 && !pe_ok.pinned_borrow_anchors.contains("r"), "ephemeral anchor must never be pinned")
+  // Negative flags: each one must reject `bo_match_anchor`.
+  assert_true(bo_match_anchor(mk_pe(), scrut, arms, "r") is None, "dest == r must reject")
+  let pe_mut = mk_pe(); pe_mut.mut_vars.set("r", true)
+  assert_true(bo_match_anchor(pe_mut, scrut, arms, "d") is None, "mut_vars must reject")
+  let pe_mp = mk_pe(); pe_mp.mut_param_set.set("r", true)
+  assert_true(bo_match_anchor(pe_mp, scrut, arms, "d") is None, "mut_param_set must reject")
+  let pe_bx = mk_pe(); pe_bx.g.boxed_mut_vars.set("r", true)
+  assert_true(bo_match_anchor(pe_bx, scrut, arms, "d") is None, "boxed_mut_vars must reject")
+  pe_bx.g.boxed_mut_vars.remove("r")
+  let pe_bm = mk_pe(); pe_bm.borrowed_mut_vars.set("r", true)
+  assert_true(bo_match_anchor(pe_bm, scrut, arms, "d") == Some("<const>"), "borrowed_mut_vars takes pir_borrowable_let_anchor mutex path")
+  let pe_fe = mk_pe(); pe_fe.flat_elem_ptrs.set("r", "%ep")
+  assert_true(bo_match_anchor(pe_fe, scrut, arms, "d") is None, "flat_elem_ptrs must reject")
+  let pe_ss = mk_pe(); pe_ss.str_spans.set("r", PirStrSpan::{ owner_reg: "%o", lo_reg: "0", hi_reg: "1", ptr_reg: "%p", len_reg: "1" })
+  assert_true(bo_match_anchor(pe_ss, scrut, arms, "d") is None, "str_spans must reject")
+  let pe_ba = mk_pe(); pe_ba.borrow_anchors.set("r", "owner")
+  assert_true(bo_match_anchor(pe_ba, scrut, arms, "d") is None, "borrow_anchors must reject")
+  let pe_nossa = mk_pe(); pe_nossa.ssa_vals.remove("r")
+  assert_true(bo_match_anchor(pe_nossa, scrut, arms, "d") is None, "missing ssa_vals must reject")
+  let field_scrut = LField(scrut, "x", TStruct("bma_eph_g::S", []), TInt)
+  assert_true(bo_match_anchor(mk_pe(), field_scrut, arms, "d") is None, "LField(ephemeral) must reject")
+
+  // 2. End-to-end SSA RC assertions for `match arr[i]` / Fusion 4 ephemeral borrows.
+  let src =
+    #|pub struct Inner {
+    #|  text : String
+    #|  mut items : Array[String]
+    #|}
+    #|pub struct Holder {
+    #|  mut cur : Inner
+    #|}
+    #|pub enum Layer {
+    #|  Empty
+    #|  Node(Inner)
+    #|}
+    #|pub struct ImmState {
+    #|  layers : Array[Layer]
+    #|}
+    #|pub struct MutState {
+    #|  mut layers : Array[Layer]
+    #|}
+    #|pub struct FixState {
+    #|  layers : FixedArray[Layer]
+    #|}
+    #|pub struct ImmArrState {
+    #|  layers : ImmArray[Layer]
+    #|}
+    #|pub struct CurState {
+    #|  mut cur : Layer
+    #|}
+    #|pub fn use_inner(n : Inner) -> Int {
+    #|  let mut acc = n.text.length()
+    #|  let mut k = 0
+    #|  while k < n.items.length() {
+    #|    acc = acc + n.items[k].length()
+    #|    if k > 0 && (k & 1) == 0 {
+    #|      acc = acc + use_inner_step(acc, k)
+    #|    }
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|fn use_inner_step(a : Int, k : Int) -> Int {
+    #|  if k <= 0 { a } else { (a ^ k) + (k * 3) }
+    #|}
+    #|fn clear_layers_helper(s : MutState) -> Unit {
+    #|  s.layers.clear()
+    #|}
+    #|pub fn imm_arr_1rc(s : ImmState, i : Int) -> Int {
+    #|  match s.layers[i] { Node(n) => use_inner(n); _ => 0 }
+    #|}
+    #|pub fn mut_arr_1rc(s : MutState, i : Int) -> Int {
+    #|  match s.layers[i] { Node(n) => use_inner(n); _ => 0 }
+    #|}
+    #|pub fn fix_arr_1rc(s : FixState, i : Int) -> Int {
+    #|  match s.layers[i] { Node(n) => use_inner(n); _ => 0 }
+    #|}
+    #|pub fn immarr_1rc(s : ImmArrState, i : Int) -> Int {
+    #|  match s.layers[i] { Node(n) => use_inner(n); _ => 0 }
+    #|}
+    #|pub fn mut_field_eph_1rc(s : CurState) -> Int {
+    #|  let x = s.cur
+    #|  match x { Node(n) => use_inner(n); _ => 0 }
+    #|}
+    #|pub fn neg_clear_layers(s : MutState, i : Int) -> Int {
+    #|  match s.layers[i] {
+    #|    Node(n) => { s.layers.clear(); use_inner(n) }
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn neg_helper_clear_layers(s : MutState, i : Int) -> Int {
+    #|  match s.layers[i] {
+    #|    Node(n) => { clear_layers_helper(s); use_inner(n) }
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn neg_set_layers(s : MutState, i : Int) -> Int {
+    #|  match s.layers[i] {
+    #|    Node(n) => { s.layers[i] = Empty; use_inner(n) }
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn neg_pop_layers(s : MutState, i : Int) -> Int {
+    #|  match s.layers[i] {
+    #|    Node(n) => { let _ = s.layers.pop(); use_inner(n) }
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn neg_ret_binding(s : ImmState, i : Int, fallback : Inner) -> Inner {
+    #|  match s.layers[i] { Node(n) => n; _ => fallback }
+    #|}
+    #|pub fn neg_write_field(s : ImmState, i : Int, h : Holder) -> Int {
+    #|  match s.layers[i] {
+    #|    Node(n) => { h.cur = n; use_inner(h.cur) }
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn neg_push_arr(s : ImmState, i : Int, out : Array[Inner]) -> Int {
+    #|  match s.layers[i] {
+    #|    Node(n) => { out.push(n); out.length() }
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn neg_capture_clo(s : ImmState, i : Int) -> () -> Int {
+    #|  match s.layers[i] {
+    #|    Node(n) => fn() { use_inner(n) }
+    #|    _ => fn() { 0 }
+    #|  }
+    #|}
+  let cr = check_source_files_full("bma_eph", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for rel in [false, true] {
+    let ssa_on = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg, cr.tc, rel, false, [], false, "amd64_sysv", "main", true, 0, false,
+    ).ssa
+    let ssa_off = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg, cr.tc, rel, false, [], false, "amd64_sysv", "main", true, 512, false,
+    ).ssa
+    let mode = if rel { "rel" } else { "dev" }
+    for nm in ["imm_arr_1rc", "mut_arr_1rc", "fix_arr_1rc", "immarr_1rc", "mut_field_eph_1rc"] {
+      let on_rc = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_on, nm))
+      let off_rc = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_off, nm))
+      assert_true(on_rc == 0 && off_rc > 0, mode + " " + nm + ": expected 0 rc ops (off=" + off_rc.to_string() + ", on=" + on_rc.to_string() + ")")
+    }
+    for nm in ["neg_clear_layers", "neg_helper_clear_layers", "neg_set_layers", "neg_pop_layers", "neg_ret_binding", "neg_write_field", "neg_push_arr", "neg_capture_clo"] {
+      let on_inc = borrow_oi_test_count(borrow_oi_test_fn_ssa(ssa_on, nm), "$pion_rc_inc(")
+      assert_true(on_inc > 0, mode + " " + nm + ": must retain rc_inc, got " + on_inc.to_string())
+    }
+  }
+}
