@@ -1,0 +1,69 @@
+///|
+test "grouped REBUILD_REACH reason=reach_missing re-emits only one unit without QBE and keeps test_fps identical" (w : World) {
+  let pionc = ws_test_pionc(w)
+  let root = cas_batch_test_dir(w)
+  let pkg = root + "/grp_heal"
+  let cas = root + "/cas"
+  let _ = fs_mkdir_p(w, pkg)
+  let _ = fs_mkdir_p(w, cas)
+  ws_fixture_write(w, pkg + "/pion.toml", "[package]\nname = \"grp_heal\"\nversion = \"0.1.0\"\n")
+  let mut i = 0
+  while i < 18 {
+    let body = if i == 0 {
+      "pub fn gh0(x : Int) -> Int { x + 0 }\n"
+    } else if i == 1 {
+      "pub fn gh1(x : Int) -> Int { x + 1 }\ntest \"gt_0\" { assert(gh0(10) == 10, \"0\") }\n"
+    } else if i == 9 {
+      "pub fn gh9(x : Int) -> Int { x + 9 }\ntest \"gt_1\" { assert(gh1(1) == 2, \"1\") }\n"
+    } else if i == 17 {
+      "pub fn gh17(x : Int) -> Int { x + 17 }\ntest \"gt_2\" { assert(gh17(1) == 18, \"2\") }\n"
+    } else {
+      "pub fn gh" + i.to_string() + "(x : Int) -> Int { x + " + i.to_string() + " }\n"
+    }
+    let name = if i < 10 { "g0" + i.to_string() + ".pion" } else { "g" + i.to_string() + ".pion" }
+    ws_fixture_write(w, pkg + "/" + name, body)
+    i = i + 1
+  }
+  let base_snap = root + "/g_base.json"
+  let heal_snap = root + "/g_heal.json"
+  let env = drv_nul_blob([
+    "PION_CACHE_DIR=" + cas,
+    "PION_CAS_TRACE=1",
+    "PION_RT_LIB",
+    "PION_NO_TEST_CACHE",
+  ])
+  let (rc0, out0) = drv_exec_env([pionc, "test", "--release", "--no-run", "--write-reach", base_snap, pkg], env, 2)
+  if rc0 != 0 {
+    drv_rm_rf(w, root)
+    panic("initial grouped --write-reach failed: " + out0)
+  }
+  let reaches : Array[String] = []
+  for name in drv_cas_list_bucket_nofollow(cas, "ssa") {
+    if drv_ends_with(name, ".reach") {
+      reaches.push(name)
+    }
+  }
+  drv_sort_strings(reaches)
+  if reaches.length() < 2 {
+    drv_rm_rf(w, root)
+    panic("expected >=2 grouped chunk .reach files, got " + reaches.length().to_string())
+  }
+  let victim = cas + "/ssa/" + reaches[0]
+  if !fs_remove(w, victim) {
+    drv_rm_rf(w, root)
+    panic("failed to remove victim .reach: " + victim)
+  }
+  let (rc1, out1) = drv_exec_env([pionc, "test", "--release", "--no-run", "--write-reach", heal_snap, pkg], env, 2)
+  let base_txt = match fs_read(w, base_snap) { Ok(s) => s; Err(e) => panic(e) }
+  let heal_txt = match fs_read(w, heal_snap) { Ok(s) => s; Err(e) => panic(e) }
+  let restored = drv_is_nonempty_regular_file(w, victim)
+  drv_rm_rf(w, root)
+  if rc1 != 0 { panic("heal run failed: " + out1) }
+  if !out1.contains("testmeta=grp_heal HIT") { panic("expected testmeta HIT: " + out1) }
+  if !out1.contains("REBUILD_REACH reason=reach_missing grp=1") { panic("expected REBUILD_REACH reason=reach_missing grp=1: " + out1) }
+  if out1.contains("REBUILD_REACH_FALLBACK") || out1.contains("testmeta=grp_heal MISS") { panic("unexpected fallback/miss: " + out1) }
+  if !out1.contains("[cas] units=grp_heal made=1/") { panic("expected exactly 1 unit re-emitted: " + out1) }
+  if !out1.contains("[test] bins built=0") { panic("expected zero QBE builds: " + out1) }
+  if !restored { panic("deleted .reach sidecar was not restored") }
+  if heal_txt != base_txt { panic("reach snapshot mismatch after heal:\n" + base_txt + "\n---\n" + heal_txt) }
+}

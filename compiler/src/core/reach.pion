@@ -2242,36 +2242,24 @@ pub fn reach_encode_unit(
 }
 
 ///|
-fn reach_parse_nonneg_int_strict(s : String) -> Option[Int] {
-  if s.length() == 0 || s.length() > 9 {
-    return None
-  }
+fn reach_parse_nonneg_int_slice(s : String, a : Int, b : Int) -> Option[Int] {
+  let n = b - a
+  if n <= 0 || n > 9 { return None }
   let mut acc = 0
-  let mut i = 0
-  while i < s.length() {
+  let mut i = a
+  while i < b {
     let c = s.code_unit_at(i)
-    if !reach_is_digit(c) {
-      return None
-    }
+    if !reach_is_digit(c) { return None }
     acc = acc * 10 + (c - 48)
     i = i + 1
   }
   Some(acc)
 }
 
-///|
-fn reach_split_tab_slice(s : String, start : Int, end_pos : Int) -> Array[String] {
-  let out : Array[String] = []
-  let mut f0 = start
-  let mut i = start
-  while i <= end_pos {
-    if i == end_pos || s.code_unit_at(i) == 9 {
-      out.push(slice_str(s, f0, i))
-      f0 = i + 1
-    }
-    i = i + 1
-  }
-  out
+fn reach_next_tab(s : String, pos : Int, end_pos : Int) -> Int {
+  let mut i = pos
+  while i < end_pos && s.code_unit_at(i) != 9 { i = i + 1 }
+  i
 }
 
 ///|
@@ -2285,231 +2273,138 @@ pub fn reach_decode_unit(
   hash_slice~ : Option[(String, Int, Int) -> String] = None,
 ) -> Result[ReachUnit, String] {
   let slen = text.length()
-  if slen == 0 {
-    return Err("reach_corrupt")
-  }
+  if slen == 0 { return Err("reach_corrupt") }
   let mut pos = 0
-  let next_line = fn() -> Option[(Int, Int)] {
-    if pos >= slen {
-      return None
-    }
-    let s0 = pos
-    let mut s1 = pos
-    while s1 < slen && text.code_unit_at(s1) != 10 {
-      s1 = s1 + 1
-    }
-    if s1 >= slen {
-      // Every valid reach-v2 line is LF-terminated.
-      return None
-    }
-    pos = s1 + 1
-    Some((s0, s1))
-  }
   // Line 1: reach-v2
-  match next_line() {
-    Some((s0, s1)) =>
-      if slice_str(text, s0, s1) != "reach-v2" {
-        return Err("reach_corrupt")
-      }
-    None => return Err("reach_corrupt")
-  }
+  let mut s0 = pos
+  let mut s1 = pos
+  while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
+  if s1 >= slen || s1 - s0 != 8 || !reach_slice_starts_with(text, s0, s1, "reach-v2") { return Err("reach_corrupt") }
+  pos = s1 + 1
   // Line 2: obj\t<key>
-  let obj_key = match next_line() {
-    Some((s0, s1)) =>
-      if reach_slice_starts_with(text, s0, s1, "obj\t") {
-        slice_str(text, s0 + 4, s1)
-      } else {
-        return Err("reach_corrupt")
-      }
-    None => return Err("reach_corrupt")
-  }
+  s0 = pos; s1 = pos
+  while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
+  if s1 >= slen || !reach_slice_starts_with(text, s0, s1, "obj\t") { return Err("reach_corrupt") }
+  let obj_key = slice_str(text, s0 + 4, s1)
+  pos = s1 + 1
   // Line 3: sha\t<64-hex>
-  let expected_sha = match next_line() {
-    Some((s0, s1)) =>
-      if reach_slice_starts_with(text, s0, s1, "sha\t") {
-        slice_str(text, s0 + 4, s1)
-      } else {
-        return Err("reach_corrupt")
-      }
-    None => return Err("reach_corrupt")
-  }
+  s0 = pos; s1 = pos
+  while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
+  if s1 >= slen || s1 - s0 != 68 || !reach_slice_starts_with(text, s0, s1, "sha\t") { return Err("reach_corrupt") }
+  let expected_sha = slice_str(text, s0 + 4, s1)
+  pos = s1 + 1
   // Line 4: ---
-  match next_line() {
-    Some((s0, s1)) =>
-      if slice_str(text, s0, s1) != "---" {
-        return Err("reach_corrupt")
-      }
-    None => return Err("reach_corrupt")
-  }
-  if expected_sha.length() != 64 {
-    return Err("reach_corrupt")
-  }
-  let payload_start = pos
+  s0 = pos; s1 = pos
+  while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
+  if s1 >= slen || s1 - s0 != 3 || !reach_slice_starts_with(text, s0, s1, "---") { return Err("reach_corrupt") }
+  pos = s1 + 1
   let actual_sha = match hash_slice {
-    Some(hf) => hf(text, payload_start, slen)
-    None => hash_str(slice_str(text, payload_start, slen))
+    Some(hf) => hf(text, pos, slen)
+    None => hash_str(slice_str(text, pos, slen))
   }
-  if actual_sha != expected_sha {
-    return Err("reach_corrupt")
-  }
-  if expected_obj_key.length() > 0 && obj_key != expected_obj_key {
-    return Err("reach_mismatch")
-  }
+  if actual_sha != expected_sha { return Err("reach_corrupt") }
+  if expected_obj_key.length() > 0 && obj_key != expected_obj_key { return Err("reach_mismatch") }
 
   let nodes : Array[ReachNode] = []
   let init_roots : Array[String] = []
   let exported_c_syms : Array[String] = []
   while pos < slen {
-    let (s0, s1) = match next_line() {
-      Some(p) => p
-      None => return Err("reach_corrupt")
-    }
-    let cols = reach_split_tab_slice(text, s0, s1)
-    if cols.length() == 0 {
-      return Err("reach_corrupt")
-    }
-    let tag = cols[0]
-    if tag == "N" {
-      if cols.length() != 9 {
-        return Err("reach_corrupt")
-      }
-      let kind = cols[1]
-      if kind != "F" && kind != "D" {
-        return Err("reach_corrupt")
-      }
-      let exp_s = cols[2]
-      if exp_s != "E" && exp_s != "W" && exp_s != "L" {
-        return Err("reach_corrupt")
-      }
-      let sym = cols[3]
-      let bhash = cols[4]
-      if sym.length() == 0 || bhash.length() != 64 {
-        return Err("reach_corrupt")
-      }
-      let ecnt = match reach_parse_nonneg_int_strict(cols[5]) {
-        Some(v) => v
-        None => return Err("reach_corrupt")
-      }
-      let mwg_s = cols[6]
-      if mwg_s != "G" && mwg_s != "P" {
-        return Err("reach_corrupt")
-      }
-      let mg_s = cols[7]
-      if mg_s != "M" && mg_s != "-" {
-        return Err("reach_corrupt")
-      }
-      let init_mode = cols[8]
-      let has_init = init_mode != "-"
+    s0 = pos; s1 = pos
+    while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
+    if s1 >= slen || s1 - s0 < 3 || text.code_unit_at(s0 + 1) != 9 { return Err("reach_corrupt") }
+    pos = s1 + 1
+    let tag_c = text.code_unit_at(s0)
+    if tag_c == 78 {
+      // N\t<F|D>\t<E|W|L>\t<sym>\t<64-hex>\t<ecnt>\t<G|P>\t<M|->\t<-|icnt>
+      let p1 = s0 + 2
+      if p1 + 3 >= s1 || text.code_unit_at(p1 + 1) != 9 || text.code_unit_at(p1 + 3) != 9 { return Err("reach_corrupt") }
+      let kc = text.code_unit_at(p1)
+      if kc != 70 && kc != 68 { return Err("reach_corrupt") }
+      let ec = text.code_unit_at(p1 + 2)
+      if ec != 69 && ec != 87 && ec != 76 { return Err("reach_corrupt") }
+      let sym_a = p1 + 4
+      let sym_b = reach_next_tab(text, sym_a, s1)
+      if sym_b == sym_a || sym_b >= s1 { return Err("reach_corrupt") }
+      let bh_a = sym_b + 1
+      let bh_b = bh_a + 64
+      if bh_b >= s1 || text.code_unit_at(bh_b) != 9 { return Err("reach_corrupt") }
+      let ec_a = bh_b + 1
+      let ec_b = reach_next_tab(text, ec_a, s1)
+      if ec_b + 4 >= s1 { return Err("reach_corrupt") }
+      let ecnt = match reach_parse_nonneg_int_slice(text, ec_a, ec_b) { Some(v) => v; None => return Err("reach_corrupt") }
+      let mwgc = text.code_unit_at(ec_b + 1)
+      if (mwgc != 71 && mwgc != 80) || text.code_unit_at(ec_b + 2) != 9 { return Err("reach_corrupt") }
+      let mgc = text.code_unit_at(ec_b + 3)
+      if (mgc != 77 && mgc != 45) || text.code_unit_at(ec_b + 4) != 9 { return Err("reach_corrupt") }
+      let im_a = ec_b + 5
+      if im_a >= s1 { return Err("reach_corrupt") }
+      let has_init = !(im_a + 1 == s1 && text.code_unit_at(im_a) == 45)
       let icnt = if has_init {
-        match reach_parse_nonneg_int_strict(init_mode) {
-          Some(v) => v
-          None => return Err("reach_corrupt")
-        }
-      } else {
-        0
-      }
-      let edges : Array[String] = Array::with_capacity(ecnt)
+        match reach_parse_nonneg_int_slice(text, im_a, s1) { Some(v) => v; None => return Err("reach_corrupt") }
+      } else { 0 }
+      let sym = slice_str(text, sym_a, sym_b)
+      let bhash = slice_str(text, bh_a, bh_b)
+      let edges : Array[String] = if ecnt > 0 { Array::with_capacity(ecnt) } else { [] }
       let mut ei = 0
       while ei < ecnt {
-        let (es0, es1) = match next_line() {
-          Some(p) => p
-          None => return Err("reach_corrupt")
-        }
-        if !reach_slice_starts_with(text, es0, es1, "E\t") {
-          return Err("reach_corrupt")
-        }
-        let esym = slice_str(text, es0 + 2, es1)
-        if esym.length() == 0 {
-          return Err("reach_corrupt")
-        }
-        edges.push(esym)
+        let es0 = pos; let mut es1 = pos
+        while es1 < slen && text.code_unit_at(es1) != 10 { es1 = es1 + 1 }
+        if es1 >= slen || es0 + 2 >= es1 || text.code_unit_at(es0) != 69 || text.code_unit_at(es0 + 1) != 9 { return Err("reach_corrupt") }
+        pos = es1 + 1
+        edges.push(slice_str(text, es0 + 2, es1))
         ei = ei + 1
       }
-      let init_items : Array[ReachInitItem] = Array::with_capacity(icnt)
+      let init_items : Array[ReachInitItem] = if icnt > 0 { Array::with_capacity(icnt) } else { [] }
       let mut ji = 0
       while ji < icnt {
-        let (is0, is1) = match next_line() {
-          Some(p) => p
-          None => return Err("reach_corrupt")
-        }
-        let icols = reach_split_tab_slice(text, is0, is1)
-        if icols.length() == 2 && icols[0] == "C" && icols[1].length() > 0 {
-          init_items.push(ReachInitItem::{
-            kind: "C",
-            sym: icols[1],
-            self_sym: "",
-            body_hash: "",
-            only_writes_self: false,
-            edges: [],
-          })
-        } else if icols.length() == 6 && icols[0] == "S" && icols[1].length() > 0 && icols[4].length() == 64 &&
-          (icols[3] == "0" || icols[3] == "1") {
-          let kcnt = match reach_parse_nonneg_int_strict(icols[5]) {
-            Some(v) => v
-            None => return Err("reach_corrupt")
-          }
-          let kedges : Array[String] = Array::with_capacity(kcnt)
+        let is0 = pos; let mut is1 = pos
+        while is1 < slen && text.code_unit_at(is1) != 10 { is1 = is1 + 1 }
+        if is1 >= slen || is0 + 2 >= is1 || text.code_unit_at(is0 + 1) != 9 { return Err("reach_corrupt") }
+        pos = is1 + 1
+        let itc = text.code_unit_at(is0)
+        if itc == 67 {
+          if reach_next_tab(text, is0 + 2, is1) != is1 { return Err("reach_corrupt") }
+          init_items.push(ReachInitItem::{ kind: "C", sym: slice_str(text, is0 + 2, is1), self_sym: "", body_hash: "", only_writes_self: false, edges: [] })
+        } else if itc == 83 {
+          let ia = is0 + 2; let ib = reach_next_tab(text, ia, is1)
+          if ib == ia || ib >= is1 { return Err("reach_corrupt") }
+          let sa = ib + 1; let sb = reach_next_tab(text, sa, is1)
+          if sb + 68 >= is1 || text.code_unit_at(sb + 2) != 9 || text.code_unit_at(sb + 67) != 9 { return Err("reach_corrupt") }
+          let owc = text.code_unit_at(sb + 1)
+          if owc != 48 && owc != 49 { return Err("reach_corrupt") }
+          let kc_a = sb + 68
+          let kcnt = match reach_parse_nonneg_int_slice(text, kc_a, is1) { Some(v) => v; None => return Err("reach_corrupt") }
+          let kedges : Array[String] = if kcnt > 0 { Array::with_capacity(kcnt) } else { [] }
           let mut ki = 0
           while ki < kcnt {
-            let (ks0, ks1) = match next_line() {
-              Some(p) => p
-              None => return Err("reach_corrupt")
-            }
-            if !reach_slice_starts_with(text, ks0, ks1, "K\t") {
-              return Err("reach_corrupt")
-            }
-            let ksym = slice_str(text, ks0 + 2, ks1)
-            if ksym.length() == 0 {
-              return Err("reach_corrupt")
-            }
-            kedges.push(ksym)
+            let ks0 = pos; let mut ks1 = pos
+            while ks1 < slen && text.code_unit_at(ks1) != 10 { ks1 = ks1 + 1 }
+            if ks1 >= slen || ks0 + 2 >= ks1 || text.code_unit_at(ks0) != 75 || text.code_unit_at(ks0 + 1) != 9 { return Err("reach_corrupt") }
+            pos = ks1 + 1
+            kedges.push(slice_str(text, ks0 + 2, ks1))
             ki = ki + 1
           }
           init_items.push(ReachInitItem::{
-            kind: "S",
-            sym: icols[1],
-            self_sym: icols[2],
-            body_hash: icols[4],
-            only_writes_self: icols[3] == "1",
-            edges: kedges,
+            kind: "S", sym: slice_str(text, ia, ib), self_sym: slice_str(text, sa, sb),
+            body_hash: slice_str(text, sb + 3, sb + 67), only_writes_self: owc == 49, edges: kedges,
           })
-        } else {
-          return Err("reach_corrupt")
-        }
+        } else { return Err("reach_corrupt") }
         ji = ji + 1
       }
       nodes.push(ReachNode::{
-        kind: kind,
-        is_export: exp_s == "E",
-        is_weak: exp_s == "W",
-        sym: sym,
-        body_hash: bhash,
-        edges: edges,
-        may_write_global: mwg_s == "G",
-        is_mg_imm: mg_s == "M",
-        has_init_items: has_init,
-        init_items: init_items,
+        kind: if kc == 70 { "F" } else { "D" }, is_export: ec == 69, is_weak: ec == 87,
+        sym: sym, body_hash: bhash, edges: edges,
+        may_write_global: mwgc == 71, is_mg_imm: mgc == 77, has_init_items: has_init, init_items: init_items,
       })
-    } else if tag == "I" {
-      if cols.length() != 2 || cols[1].length() == 0 {
-        return Err("reach_corrupt")
-      }
-      init_roots.push(cols[1])
-    } else if tag == "X" {
-      if cols.length() != 2 || cols[1].length() == 0 {
-        return Err("reach_corrupt")
-      }
-      exported_c_syms.push(cols[1])
-    } else {
-      return Err("reach_corrupt")
-    }
+    } else if tag_c == 73 {
+      if reach_next_tab(text, s0 + 2, s1) != s1 { return Err("reach_corrupt") }
+      init_roots.push(slice_str(text, s0 + 2, s1))
+    } else if tag_c == 88 {
+      if reach_next_tab(text, s0 + 2, s1) != s1 { return Err("reach_corrupt") }
+      exported_c_syms.push(slice_str(text, s0 + 2, s1))
+    } else { return Err("reach_corrupt") }
   }
-  Ok(ReachUnit::{
-    obj_key: obj_key,
-    nodes: nodes,
-    init_roots: init_roots,
-    exported_c_syms: exported_c_syms,
-  })
+  Ok(ReachUnit::{ obj_key: obj_key, nodes: nodes, init_roots: init_roots, exported_c_syms: exported_c_syms })
 }
 
 ///|
@@ -2586,11 +2481,13 @@ fn reach_sort_idx_by_key(idxs : Array[Int], keys : Array[String]) -> Unit {
 /// (users cannot bind them: `E_RESERVED_RUNTIME_SYM`); `pion_once_call` only
 /// runs a compiler-emitted initializer, itself an edge, once.
 pub fn reach_is_pure_ext_sym(sym : String) -> Bool {
-  if reach_slice_starts_with(sym, 0, sym.length(), "pion_rc_inc_x") ||
-    reach_slice_starts_with(sym, 0, sym.length(), "pion_rc_dec_x") {
+  let n = sym.length()
+  if n >= 14 && sym.code_unit_at(5) == 114 && sym.code_unit_at(7) == 95 &&
+    (reach_slice_starts_with(sym, 0, n, "pion_rc_inc_x") ||
+      reach_slice_starts_with(sym, 0, n, "pion_rc_dec_x")) {
     return reach_all_digits_from(sym, 13)
   }
-  if reach_slice_starts_with(sym, 0, sym.length(), "pion_box") {
+  if n >= 9 && sym.code_unit_at(5) == 98 && reach_slice_starts_with(sym, 0, n, "pion_box") {
     return reach_is_box_sym(sym)
   }
   match sym {
@@ -2741,6 +2638,12 @@ fn reach_fp_lp2(sb : StringBuilder, a : String, b : String) -> Unit {
 ///|
 /// Fingerprint record count: 8 lowercase hex digits.
 fn reach_fp_u32(sb : StringBuilder, v : Int) -> Unit {
+  if v >= 0 && v < 256 {
+    sb.write_string("000000")
+    sb.write_char(hex_digit((v >> 4) & 15))
+    sb.write_char(hex_digit(v & 15))
+    return
+  }
   let mut shift = 28
   while shift >= 0 {
     sb.write_char(hex_digit(ushr32(v, shift) & 15))
@@ -2822,8 +2725,12 @@ pub fn reach_compute_pkg_fingerprints(
     ti = ti + 1
   }
 
+  // `export_map` stores strong exports as `nid >= 0` and weak-only symbols as `-(weak_idx + 1)`.
   let export_map : Map[String, Int] = Map::new()
-  let weak_map : Map[String, Array[Int]] = Map::new()
+  let weak_lists : Array[Array[Int]] = []
+  let get_exp = fn(sym : String) -> Option[Int] {
+    match export_map.get(sym) { Some(v) if v >= 0 => Some(v); _ => None }
+  }
   let local_maps : Array[Map[String, Int]] = Array::with_capacity(units.length())
   let unit_lpfx_f : Array[String] = Array::with_capacity(units.length())
   let unit_lpfx_d : Array[String] = Array::with_capacity(units.length())
@@ -2855,10 +2762,10 @@ pub fn reach_compute_pkg_fingerprints(
         }
       }
       if nd.is_export {
-        if export_map.contains(nd.sym) {
-          return Err(if is_grouped && reach_is_test_fn_sym(nd.sym) { "reach_corrupt" } else { "dup_export" })
+        match export_map.get(nd.sym) {
+          Some(v) if v >= 0 => return Err(if is_grouped && reach_is_test_fn_sym(nd.sym) { "reach_corrupt" } else { "dup_export" })
+          _ => export_map.set(nd.sym, nid)
         }
-        export_map.set(nd.sym, nid)
         if has_opaque_native &&
           nd.kind == "D" &&
           !reach_is_test_framework_data(nd.sym) &&
@@ -2883,9 +2790,14 @@ pub fn reach_compute_pkg_fingerprints(
             unit_weak_seen = Some(ws)
           }
         }
-        match weak_map.get(nd.sym) {
-          Some(arr) => arr.push(nid)
-          None => weak_map.set(nd.sym, [nid])
+        match export_map.get(nd.sym) {
+          Some(v) if v >= 0 => ()
+          Some(neg) => weak_lists[-neg - 1].push(nid)
+          None => {
+            let wi = weak_lists.length()
+            weak_lists.push([nid])
+            export_map.set(nd.sym, -wi - 1)
+          }
         }
       } else {
         if lmap.contains(nd.sym) {
@@ -3011,7 +2923,7 @@ pub fn reach_compute_pkg_fingerprints(
       let ir = init_root_syms[rii]
       let resolved = match local_maps[ru].get(ir) {
         Some(n) => Some(n)
-        None => export_map.get(ir)
+        None => get_exp(ir)
       }
       match resolved {
         Some(fn_nid) => {
@@ -3032,7 +2944,7 @@ pub fn reach_compute_pkg_fingerprints(
               if it.kind == "C" {
                 let cal_opt = match local_maps[cu].get(it.sym) {
                   Some(n) => Some(n)
-                  None => export_map.get(it.sym)
+                  None => get_exp(it.sym)
                 }
                 match cal_opt {
                   Some(cal_nid) => push_init_fn(cal_nid)
@@ -3083,7 +2995,7 @@ pub fn reach_compute_pkg_fingerprints(
     if it.self_sym.length() > 0 {
       let cand = match local_maps[su].get(it.self_sym) {
         Some(n) => Some(n)
-        None => export_map.get(it.self_sym)
+        None => get_exp(it.self_sym)
       }
       match cand {
         Some(dnid) => {
@@ -3143,7 +3055,7 @@ pub fn reach_compute_pkg_fingerprints(
             }
             None =>
               match export_map.get(esym) {
-                Some(target) => {
+                Some(target) if target >= 0 => {
                   let tnd = units[node_unit[target]].unit.nodes[node_orig_idx[target]]
                   if tnd.kind == "F" {
                     if tnd.may_write_global && !tnd.is_mg_imm {
@@ -3160,27 +3072,25 @@ pub fn reach_compute_pkg_fingerprints(
                     }
                   }
                 }
-                None =>
-                  match weak_map.get(esym) {
-                    Some(targets) => {
-                      let mut ti2 = 0
-                      while ti2 < targets.length() && ok {
-                        let tw = targets[ti2]
-                        let tnd = units[node_unit[tw]].unit.nodes[node_orig_idx[tw]]
-                        if tnd.kind == "F" && tnd.may_write_global {
-                          ok = false
-                        } else if tw != tdnid && !seen_n.contains(tw) {
-                          if tnd.kind == "D" { deps.push(tw) }
-                          seen_n.set(tw, true)
-                          work.push(tw)
-                        }
-                        ti2 = ti2 + 1
-                      }
+                Some(neg) => {
+                  let targets = weak_lists[-neg - 1]
+                  let mut ti2 = 0
+                  while ti2 < targets.length() && ok {
+                    let tw = targets[ti2]
+                    let tnd = units[node_unit[tw]].unit.nodes[node_orig_idx[tw]]
+                    if tnd.kind == "F" && tnd.may_write_global {
+                      ok = false
+                    } else if tw != tdnid && !seen_n.contains(tw) {
+                      if tnd.kind == "D" { deps.push(tw) }
+                      seen_n.set(tw, true)
+                      work.push(tw)
                     }
-                    None =>
-                      if !reach_is_pure_init_ext_sym(esym) {
-                        ok = false
-                      }
+                    ti2 = ti2 + 1
+                  }
+                }
+                None =>
+                  if !reach_is_pure_init_ext_sym(esym) {
+                    ok = false
                   }
               }
           }
@@ -3209,7 +3119,7 @@ pub fn reach_compute_pkg_fingerprints(
               }
               None =>
                 match export_map.get(esym) {
-                  Some(target) => {
+                  Some(target) if target >= 0 => {
                     let tnd = units[node_unit[target]].unit.nodes[node_orig_idx[target]]
                     if (tnd.kind == "F" && tnd.may_write_global) || target == tdnid {
                       ok = false
@@ -3219,27 +3129,25 @@ pub fn reach_compute_pkg_fingerprints(
                       work.push(target)
                     }
                   }
-                  None =>
-                    match weak_map.get(esym) {
-                      Some(targets) => {
-                        let mut ti2 = 0
-                        while ti2 < targets.length() && ok {
-                          let tw = targets[ti2]
-                          let tnd = units[node_unit[tw]].unit.nodes[node_orig_idx[tw]]
-                          if (tnd.kind == "F" && tnd.may_write_global) || tw == tdnid {
-                            ok = false
-                          } else if !seen_n.contains(tw) {
-                            if tnd.kind == "D" { deps.push(tw) }
-                            seen_n.set(tw, true)
-                            work.push(tw)
-                          }
-                          ti2 = ti2 + 1
-                        }
+                  Some(neg) => {
+                    let targets = weak_lists[-neg - 1]
+                    let mut ti2 = 0
+                    while ti2 < targets.length() && ok {
+                      let tw = targets[ti2]
+                      let tnd = units[node_unit[tw]].unit.nodes[node_orig_idx[tw]]
+                      if (tnd.kind == "F" && tnd.may_write_global) || tw == tdnid {
+                        ok = false
+                      } else if !seen_n.contains(tw) {
+                        if tnd.kind == "D" { deps.push(tw) }
+                        seen_n.set(tw, true)
+                        work.push(tw)
                       }
-                      None =>
-                        if !reach_is_pure_init_ext_for_node(cnd, esym) {
-                          ok = false
-                        }
+                      ti2 = ti2 + 1
+                    }
+                  }
+                  None =>
+                    if !reach_is_pure_init_ext_for_node(cnd, esym) {
+                      ok = false
                     }
                 }
             }
@@ -3324,7 +3232,7 @@ pub fn reach_compute_pkg_fingerprints(
       match local_maps[ru].get(ir) {
         Some(nid) => roots.push(nid)
         None =>
-          match export_map.get(ir) {
+          match get_exp(ir) {
             Some(nid) => roots.push(nid)
             None => ()
           }
@@ -3341,7 +3249,7 @@ pub fn reach_compute_pkg_fingerprints(
       if test_sym_dup.contains(tsym) {
         return Err("reach_corrupt")
       }
-      match export_map.get(tsym) {
+      match get_exp(tsym) {
         Some(nid) => {
           let tu = node_unit[nid]
           if !is_test_unit[tu] || units[tu].unit.nodes[node_orig_idx[nid]].kind != "F" {
@@ -3369,7 +3277,7 @@ pub fn reach_compute_pkg_fingerprints(
   if has_opaque_native {
     let mut ci = 0
     while ci < c_export_syms.length() {
-      match export_map.get(c_export_syms[ci]) {
+      match get_exp(c_export_syms[ci]) {
         Some(nid) => roots.push(nid)
         None => ()
       }
@@ -3377,7 +3285,7 @@ pub fn reach_compute_pkg_fingerprints(
     }
     let mut di = 0
     while di < export_data_syms.length() {
-      match export_map.get(export_data_syms[di]) {
+      match get_exp(export_data_syms[di]) {
         Some(nid) => roots.push(nid)
         None => ()
       }
@@ -3399,6 +3307,8 @@ pub fn reach_compute_pkg_fingerprints(
   let call_ei : Array[Int] = []
   let mut cur_index = 0
 
+  let empty_adj : Array[Int] = []
+  let empty_ext : Array[String] = []
   let push_node = fn(nv : Int) {
     let is_vnode = nv >= base_v_cnt
     let u = if is_vnode { vnode_unit[nv - base_v_cnt] } else { node_unit[nv] }
@@ -3408,26 +3318,31 @@ pub fn reach_compute_pkg_fingerprints(
       units[u].unit.nodes[node_orig_idx[nv]].edges
     }
     let lmap = local_maps[u]
-    let v_adj : Array[Int] = []
-    let v_ext : Array[String] = []
-    if !is_vnode && data_to_vnode[nv] >= 0 { v_adj.push(data_to_vnode[nv]) }
-    let mut ei = 0
-    while ei < edge_list.length() {
-      let esym = edge_list[ei]
-      match lmap.get(esym) {
-        Some(target) => v_adj.push(target)
-        None => match export_map.get(esym) {
-          Some(target) => v_adj.push(target)
-          None => match weak_map.get(esym) {
-            Some(targets) => {
+    let has_l = lmap.length() > 0
+    let mut v_adj = empty_adj
+    let mut v_ext = empty_ext
+    if !is_vnode && data_to_vnode[nv] >= 0 { v_adj = [data_to_vnode[nv]] }
+    let elen = edge_list.length()
+    if elen > 0 {
+      let mut ei = 0
+      while ei < elen {
+        let esym = edge_list[ei]
+        let loc = if has_l { lmap.get(esym) } else { None }
+        match loc {
+          Some(target) => { if v_adj.length() == 0 { v_adj = Array::with_capacity(elen) }; v_adj.push(target) }
+          None => match export_map.get(esym) {
+            Some(target) if target >= 0 => { if v_adj.length() == 0 { v_adj = Array::with_capacity(elen) }; v_adj.push(target) }
+            Some(neg) => {
+              let targets = weak_lists[-neg - 1]
+              if v_adj.length() == 0 { v_adj = Array::with_capacity(elen + targets.length()) }
               let mut ti2 = 0
               while ti2 < targets.length() { v_adj.push(targets[ti2]); ti2 = ti2 + 1 }
             }
-            None => v_ext.push(esym)
+            None => { if v_ext.length() == 0 { v_ext = [esym] } else { v_ext.push(esym) } }
           }
         }
+        ei = ei + 1
       }
-      ei = ei + 1
     }
     index[nv] = cur_index
     lowlink[nv] = cur_index
@@ -3584,7 +3499,6 @@ pub fn reach_compute_pkg_fingerprints(
       pure = false; imp_why = "ext:" + imp_exts[0]
     }
     scc_pure.push(pure); scc_impure.push(if pure { "" } else { imp_why })
-    if succ_hashes.length() > 1 { succ_hashes.sort() }
     h.reset()
     if mlen == 1 {
       h.write_string("00000006scc-v100000001")
@@ -3623,10 +3537,15 @@ pub fn reach_compute_pkg_fingerprints(
       }
     }
     let slen = succ_hashes.length()
-    if slen == 0 { h.write_string("00000000") } else {
+    if slen == 0 { h.write_string("00000000") } else if slen == 1 {
+      h.write_string("0000000100000040"); h.write_string(succ_hashes[0])
+    } else {
+      if slen == 2 {
+        if succ_hashes[0] > succ_hashes[1] { let t = succ_hashes[0]; succ_hashes[0] = succ_hashes[1]; succ_hashes[1] = t }
+      } else { succ_hashes.sort() }
       reach_fp_u32(h, slen)
       let mut si = 0
-      while si < slen { reach_fp_lp(h, succ_hashes[si]); si = si + 1 }
+      while si < slen { h.write_string("00000040"); h.write_string(succ_hashes[si]); si = si + 1 }
     }
     let elen = exts.length()
     if elen == 0 { h.write_string("00000000") } else {
@@ -3760,7 +3679,7 @@ pub fn reach_compute_pkg_fingerprints(
           }
         }
         None =>
-          match export_map.get(ir) {
+          match get_exp(ir) {
             Some(nid) => {
               let sc = comp_id[nid]
               reach_fp_lp(h, "N")
@@ -3805,7 +3724,7 @@ pub fn reach_compute_pkg_fingerprints(
     while ci < c_export_syms.length() {
       let cs = c_export_syms[ci]
       reach_fp_lp(h, cs)
-      match export_map.get(cs) {
+      match get_exp(cs) {
         Some(nid) => {
           reach_fp_lp(h, "N")
           reach_fp_lp(h, h_scc[comp_id[nid]])
@@ -3822,7 +3741,7 @@ pub fn reach_compute_pkg_fingerprints(
     while di < export_data_syms.length() {
       let ds = export_data_syms[di]
       reach_fp_lp(h, ds)
-      match export_map.get(ds) {
+      match get_exp(ds) {
         Some(nid) => reach_fp_lp(h, h_scc[comp_id[nid]])
         None => reach_fp_lp(h, "")
       }
