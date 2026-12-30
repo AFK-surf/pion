@@ -320,21 +320,13 @@ case "${FAKE_GIT_MODE:-pass}" in
     exit 128
     ;;
   hang_always)
-    sleep 60 &
-    child_pid=$!
-    if [ -n "${FAKE_GIT_CHILD_PIDS:-}" ]; then
-      printf '%s\n' "$child_pid" >> "$FAKE_GIT_CHILD_PIDS"
-    fi
+    { echo started; exec sleep 20; } > "$FAKE_GIT_CHILDREN" &
     wait
     exit 128
     ;;
   hang_once_then_ok)
     if [ "$count" -eq 1 ]; then
-      sleep 60 &
-      child_pid=$!
-      if [ -n "${FAKE_GIT_CHILD_PIDS:-}" ]; then
-        printf '%s\n' "$child_pid" >> "$FAKE_GIT_CHILD_PIDS"
-      fi
+      { echo started; exec sleep 20; } > "$FAKE_GIT_CHILDREN" &
       wait
       exit 128
     fi
@@ -512,9 +504,25 @@ cnt="$(cat "$S7/count_exhaust")"
 [ "$cnt" = "3" ] || fail "git_resilience_exhaust: expected fetch count 3 (no fallback avalanche), got '$cnt'"
 echo "  [git_resilience] transient exhaustion capped at 3 attempts: OK"
 
+# The child of a hung fetch writes `started` to the FIFO $FAKE_GIT_CHILDREN and
+# holds it open until it is gone. `children_watched` opens the FIFO here, and
+# `children_gone` reads it to its end: at once if all of them were killed, else
+# only after their `sleep 20`, which is over the time limit of the case.
+# (`kill -0` right after the kill may still find one that is about to end.)
+children_watched() {
+  mkfifo "$1"
+  exec 8<>"$1" 9<"$1"
+}
+children_gone() {
+  exec 8>&-
+  children="$(grep -c started <&9 || true)"
+  exec 9<&-
+}
+
 # 7f. Hard wall-clock timeout: hung git + descendant process group killed cleanly
 #     across all 3 attempts within < 5s, with zero orphan child processes left.
 write_app "$S7/app_hang_all" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+children_watched "$S7/children_hang_all"
 t0="$(date +%s)"
 set +e
 err="$(
@@ -525,32 +533,27 @@ err="$(
   export REAL_GIT="$REAL_GIT"
   export FAKE_GIT_MODE=hang_always
   export FAKE_GIT_COUNT_FILE="$S7/count_hang_all"
-  export FAKE_GIT_CHILD_PIDS="$S7/pids_hang_all"
+  export FAKE_GIT_CHILDREN="$S7/children_hang_all"
   export PATH="$S7/fakebin:$PATH"
-  cd "$S7/app_hang_all" && "$PIONC" check 2>&1
+  cd "$S7/app_hang_all" && "$PIONC" check 2>&1 8>&- 9<&-
 )"
 rc=$?
 set -e
+children_gone
 t1="$(date +%s)"
 elapsed=$((t1 - t0))
 [ "$rc" -ne 0 ] || fail "git_timeout_hang_all: expected failure, got rc=0: $err"
-[ "$elapsed" -lt 5 ] || fail "git_timeout_hang_all: took ${elapsed}s (>= 5s): $err"
+[ "$elapsed" -lt 5 ] || fail "git_timeout_hang_all: took ${elapsed}s (>= 5s), or a child of the hung git was left: $err"
 printf '%s' "$err" | grep -q 'timed out after 400ms' ||
   fail "git_timeout_hang_all: expected 'timed out after 400ms' in error: $err"
 cnt="$(cat "$S7/count_hang_all")"
 [ "$cnt" = "3" ] || fail "git_timeout_hang_all: expected fetch count 3, got '$cnt'"
-[ -s "$S7/pids_hang_all" ] || fail "git_timeout_hang_all: child pid file missing/empty"
-while IFS= read -r cpid; do
-  [ -n "$cpid" ] || continue
-  if kill -0 "$cpid" 2>/dev/null; then
-    kill -9 "$cpid" 2>/dev/null || true
-    fail "git_timeout_hang_all: orphan descendant pid $cpid still alive after timeout"
-  fi
-done < "$S7/pids_hang_all"
+[ "$children" -gt 0 ] || fail "git_timeout_hang_all: no hung git had started its child"
 echo "  [git_resilience] hard wall-clock timeout fail-fast + process-group cleanup (${elapsed}s, 3 attempts): OK"
 
 # 7g. Hard wall-clock timeout recovery: attempt 1 hangs and is killed, attempt 2 succeeds.
 write_app "$S7/app_hang_recover" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+children_watched "$S7/children_hang_recover"
 t0="$(date +%s)"
 out="$(
   unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
@@ -560,24 +563,18 @@ out="$(
   export REAL_GIT="$REAL_GIT"
   export FAKE_GIT_MODE=hang_once_then_ok
   export FAKE_GIT_COUNT_FILE="$S7/count_hang_recover"
-  export FAKE_GIT_CHILD_PIDS="$S7/pids_hang_recover"
+  export FAKE_GIT_CHILDREN="$S7/children_hang_recover"
   export PATH="$S7/fakebin:$PATH"
-  cd "$S7/app_hang_recover" && "$PIONC" check --json
+  cd "$S7/app_hang_recover" && "$PIONC" check --json 8>&- 9<&-
 )" || fail "git_timeout_hang_recover: pionc check failed: $out"
+children_gone
 t1="$(date +%s)"
 elapsed=$((t1 - t0))
-[ "$elapsed" -lt 5 ] || fail "git_timeout_hang_recover: took ${elapsed}s (>= 5s)"
+[ "$elapsed" -lt 5 ] || fail "git_timeout_hang_recover: took ${elapsed}s (>= 5s), or a child of the hung git was left"
 printf '%s' "$out" | grep -q '"ok":true' || fail "git_timeout_hang_recover: not ok: $out"
 cnt="$(cat "$S7/count_hang_recover")"
 [ "$cnt" = "2" ] || fail "git_timeout_hang_recover: expected fetch count 2, got '$cnt'"
-[ -s "$S7/pids_hang_recover" ] || fail "git_timeout_hang_recover: child pid file missing/empty"
-while IFS= read -r cpid; do
-  [ -n "$cpid" ] || continue
-  if kill -0 "$cpid" 2>/dev/null; then
-    kill -9 "$cpid" 2>/dev/null || true
-    fail "git_timeout_hang_recover: orphan descendant pid $cpid still alive after retry"
-  fi
-done < "$S7/pids_hang_recover"
+[ "$children" -gt 0 ] || fail "git_timeout_hang_recover: the hung git had not started its child"
 echo "  [git_resilience] hard wall-clock timeout retry recovery (${elapsed}s, 2 attempts): OK"
 
 # 7h. Real git against a local TCP blackhole listener (accepts connection, never
