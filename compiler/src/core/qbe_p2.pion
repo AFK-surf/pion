@@ -574,6 +574,7 @@ fn qbe_emit_bytes_read_at(g : QbeGen, dp : String, method_name : String, il : St
   } else if method_name == "read_u8" {
     let bw = qbe_tmp(g)
     qbe_emit(g, bw + " =w loadub " + ep)
+    g.safe_char_regs.set(bw, true)
     bw
   } else if method_name == "read_i16_le" {
     let vw = qbe_tmp(g)
@@ -1583,6 +1584,7 @@ fn qbe_new_for_target_name(
     cur_file_idx: -1,
     immortal_regs: Map([]),
     inline_pod_regs: Map([]),
+    safe_char_regs: Map([]),
     tl_regs: [],
     sret_res_pool: [],
     cur_lbl: "@start",
@@ -1827,6 +1829,7 @@ fn qbe_clear_block_caches(g : QbeGen) -> Unit {
 fn qbe_reset_fn_state_maps(g : QbeGen) -> Unit {
   if g.immortal_regs.length() > 0 { g.immortal_regs.clear() }
   if g.inline_pod_regs.length() > 0 { g.inline_pod_regs.clear() }
+  if g.safe_char_regs.length() > 0 { g.safe_char_regs.clear() }
   if g.w_to_l_ext.length() > 0 { g.w_to_l_ext.clear() }
   if g.local_w_to_l_ext.length() > 0 { g.local_w_to_l_ext.clear() }
 }
@@ -7582,34 +7585,61 @@ fn qbe_emit_unsafe_to_char(g : QbeGen, rty : Ty, oreg : String) -> QbeVal {
       return qval(oreg, TChar)
     }
   }
+  let is_w = qbe_abi_ty(rty) == "w"
+  let is_reg = oreg.starts_with("%")
+  if is_reg && g.safe_char_regs.contains(oreg) {
+    if is_w {
+      let res = qbe_tmp(g)
+      qbe_emit3(g, res, " =l extuw ", oreg)
+      g.safe_char_regs.set(res, true)
+      return qval(res, TChar)
+    }
+    return qval(oreg, TChar)
+  }
   if !g.need_checked_to_char {
     g.need_checked_to_char = true
     let mid = qbe_intern_cstring(g, "invalid char")
     let fid = qbe_intern_cstring(g, "char")
     g.extra_fns.push(
       qbe_synth_fn_kw(g) +
-      "l $__pion_checked_to_char(w %u) {\n@start\n" +
-      "    %hi =w cugtw %u, 1114111\n" +
-      "    %sd =w sub %u, 55296\n" +
-      "    %sur =w cultw %sd, 2048\n" +
-      "    %bad =w or %hi, %sur\n" +
-      "    jnz %bad, @bad, @ok\n@bad\n" +
+      "$__pion_checked_to_char() {\n@start\n" +
       "    call $pion_panic(l $pion_cstr_" +
       mid +
       ", l $pion_cstr_" +
       fid +
-      ", w 0)\n    hlt\n@ok\n" +
-      "    %res =l extuw %u\n    ret %res\n}\n\n",
+      ", w 0)\n    hlt\n}\n\n",
     )
   }
-  let u = if qbe_abi_ty(rty) == "w" || !oreg.starts_with("%") {
+  let u = if is_w || !is_reg {
     oreg
   } else {
     let wt = qbe_tmp(g)
     qbe_emit3(g, wt, " =w copy ", oreg)
     wt
   }
+  let q = qbe_tmp(g)
+  let hi = qbe_tmp(g)
+  let sur = qbe_tmp(g)
+  let l_bad = qbe_lbl(g, "u2c_bad")
+  let l_mid = qbe_lbl(g, "u2c_mid")
+  let l_ok = qbe_lbl(g, "u2c_ok")
+  qbe_emit4(g, q, " =w shr ", u, ", 11")
+  qbe_emit4(g, hi, " =w cugtw ", q, ", 543")
+  qbe_emit_term_jnz(g, hi, l_bad, l_mid)
+  qbe_emit_lbl(g, l_mid)
+  qbe_emit4(g, sur, " =w ceqw ", q, ", 27")
+  qbe_emit_term_jnz(g, sur, l_bad, l_ok)
+  qbe_emit_lbl(g, l_bad)
+  qbe_emit(g, "call $__pion_checked_to_char()")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, l_ok)
   let res = qbe_tmp(g)
-  qbe_emit3(g, res, " =l call $__pion_checked_to_char(w ", u + ")")
+  if is_reg {
+    qbe_emit3(g, res, " =l extuw ", u)
+  } else {
+    let wt = qbe_tmp(g)
+    qbe_emit3(g, wt, " =w copy ", u)
+    qbe_emit3(g, res, " =l extuw ", wt)
+  }
   qval(res, TChar)
 }
