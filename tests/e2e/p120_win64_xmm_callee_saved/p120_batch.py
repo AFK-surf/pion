@@ -543,6 +543,11 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
         if r.returncode != 0:
             sys.exit(r.returncode)
     f_abi = [pool.submit(abi_build, 'msvc', j('msvc.s')), pool.submit(abi_build, 'mingw', j('mingw.s'))]
+    def run_bigobj_checks():
+        bigobj(qbe, j('amd64_big.ssa'), j('amd64_big.obj'))
+        bigobj_section_boundary(qbe, tmp)
+        addrsig_quoted_and_uleb(qbe, tmp)
+    f_big = pool.submit(run_bigobj_checks)
 
     # 1. Structure of the amd64_win text, default (no unwind directives, what
     # MinGW builds use) and --seh (MSVC / lld-link builds): the same layout.
@@ -604,9 +609,7 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
     if not unwind(check_unwind.check_no_unwind, j('win_dir.obj')):
         fail('direct default amd64_win object has unwind data')
     try:
-        bigobj(qbe, j('amd64_big.ssa'), j('amd64_big.obj'))
-        bigobj_section_boundary(qbe, tmp)
-        addrsig_quoted_and_uleb(qbe, tmp)
+        f_big.result()
     except (AssertionError, subprocess.CalledProcessError) as e:
         sys.stderr.write(f'{e!r}\n')
         fail('amd64_win BigObj section limits / .llvm_addrsig quoted+ULEB128')
@@ -692,12 +695,16 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
             tasks = [(i, inp, opts) for i, (inp, opts) in enumerate((inp, opts) for inp in inputs for opts in SAN_ROUTES)]
             assert len(tasks) == 32, f'expected 32 replay tasks, got {len(tasks)}'
             f_san = [pool.submit(san_one, qbe, san_qbe, tmp, san_env, pre_refs, t) for t in tasks]
-        for ws in bench_s:
-            check_frames.run_args([ws, os.devnull])
+        f_seed_chk = []
         if run_seed:
-            check_frames.run_args([j('seed.winseh.s'), os.devnull, '--seh'])
+            f_seed_chk.append(pool.submit(check_frames.run_args, [j('seed.winseh.s'), os.devnull], True))
+        for ws in bench_s:
+            check_frames.run_args([ws, os.devnull], False)
+        if run_seed:
             f_seed.result()
-            check_frames.run_args([j('seed.win.s'), os.devnull])
+            f_seed_chk.append(pool.submit(check_frames.run_args, [j('seed.win.s'), os.devnull], False))
+            for f in f_seed_chk:
+                f.result()
             if f_clang is not None:
                 f_clang.result()
     except check_frames.CheckError as e:

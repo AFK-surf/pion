@@ -161,8 +161,27 @@ UPPER = """pub fn below{i}(n : Int) -> Int {
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
+    os.replace(tmp, path)
+
+
+def copytree_hl(src, dst):
+    """Copy a read-only snapshot using hard links when possible."""
+    os.makedirs(dst, exist_ok=True)
+    for root, dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        target_root = dst if rel == "." else os.path.join(dst, rel)
+        for d in dirs:
+            os.makedirs(os.path.join(target_root, d), exist_ok=True)
+        for name in files:
+            s = os.path.join(root, name)
+            t = os.path.join(target_root, name)
+            try:
+                os.link(s, t)
+            except OSError:
+                shutil.copyfile(s, t)
 
 
 # A unit is cut into slices by the lines of its functions: comments make these long.
@@ -205,17 +224,32 @@ def build(tree, cache, out, jobs):
     return re.findall(r"^\[cas\] (?:units|checked|slices)=.*", done.stderr, re.M), ""
 
 
-def records(cache):
+_REC_CACHE = {}
+
+
+def records(cache, use_cache=False):
     found = {}
     for path in glob.glob(os.path.join(cache, "usig", "*.rec")):
+        key = None
+        if use_cache:
+            st = os.stat(path)
+            key = (path, st.st_ino, st.st_mtime_ns, st.st_size)
+            cached = _REC_CACHE.get(key)
+            if cached is not None:
+                found.update(cached)
+                continue
         with open(path, "rb") as f:
             data = f.read()
+        parsed = {}
         at = data.index(b"\n") + 1
         while data[at:at + 4] != b"end\n":
             end = data.index(b"\n", at)
             name, size = data[at:end].decode().rsplit(" ", 1)
             at = end + 1 + int(size) + 1
-            found[name] = data[end + 1:at - 1]
+            parsed[name] = data[end + 1:at - 1]
+        if key is not None:
+            _REC_CACHE[key] = parsed
+        found.update(parsed)
     return found
 
 
@@ -274,7 +308,7 @@ def opposite(fact):
 def judge(step, warm):
     """What an empty cache gives for the sources of `step`, against `warm`."""
     tree, cache, out = (os.path.join(TMP, f"{n}{step}") for n in ("tree", "cold", "cold_out"))
-    said, err = build(tree, cache, out, 2)
+    said, err = build(tree, cache, out, 1)
     if said is None:
         return f"does not build from an empty cache: {err[:1500]}"
     bad = []
@@ -297,10 +331,7 @@ def judge(step, warm):
         if not same_record(name, warm["records"].get(name), body):
             bad.append(name)
     # Nothing is kept about a function that is gone.
-    there = set()
-    for path in glob.glob(os.path.join(tree, "**", "*.pion"), recursive=True):
-        with open(path, encoding="utf-8") as f:
-            there |= set(re.findall(r"\bfn (?:\w+::)?(\w+)", f.read()))
+    there = warm["there"]
     for name, body in warm["records"].items():
         if name in now and name.endswith(".asks"):
             of = {re.split(r"[+-]", fact)[0].split(":")[-1] for row in re.findall(rb"(?m)^H.*$", body) for fact in row.decode()[1:].split()}
@@ -348,6 +379,11 @@ def main():
     calls += "".join(f"\n  s = s + lib::locks{i}(w, s % 7) + mid::locks{i}(w, s % 5)" for i in range(FILES) if has_locks(i))
     write(os.path.join(src, "app", "src", "main.pion"),
           f'import "lib"\nimport "mid"\nimport "side"\nimport "other"\n\nfn main(w : World) -> Unit {{\n  let mut s = side::more(1) + other::more(2)\n{calls}\n  io_println(w, s.to_string())\n}}\n')
+    FN_RE = re.compile(r"\bfn (?:\w+::)?(\w+)")
+    there_by_file = {}
+    for path in glob.glob(os.path.join(src, "**", "*.pion"), recursive=True):
+        with open(path, encoding="utf-8") as f:
+            there_by_file[path] = frozenset(FN_RE.findall(f.read()))
     said, err = build(src, WARM, os.path.join(TMP, "warm_out"), 4)
     if said is None:
         sys.exit(f"FAIL: the first build: {err[:2000]}")
@@ -359,6 +395,7 @@ def main():
             what = []
             for _ in range(rng.choice((1, 1, 1, 2, 3))):
                 at = (rng.choice(("lib", "lib", "mid")), rng.randrange(FILES))
+                fpath = os.path.join(src, at[0], "src", f"f{at[1]:02}.pion")
                 if rng.random() < 0.1:
                     blanks[at] += 1
                     what.append(f"{at[0]}/f{at[1]:02} a blank line")
@@ -366,12 +403,16 @@ def main():
                     slot = rng.choice([s for s in FORMS if has_locks(at[1]) or s not in ("locks", "holds")])
                     state[at][slot] = (state[at][slot] + rng.randrange(1, len(FORMS[slot]))) % len(FORMS[slot])
                     what.append(f"{at[0]}/f{at[1]:02} {slot} `{FORMS[slot][state[at][slot]]}`")
-                write(os.path.join(src, at[0], "src", f"f{at[1]:02}.pion"),
-                      ('import "lib"\n' if at[0] == "mid" else "") + source(at[0], at[1], state[at], blanks[at]))
+                ftext = ('import "lib"\n' if at[0] == "mid" else "") + source(at[0], at[1], state[at], blanks[at])
+                write(fpath, ftext)
+                there_by_file[fpath] = frozenset(FN_RE.findall(ftext))
             if rng.random() < 0.3:
                 for p in small:
                     small[p] += 1
-                    write(os.path.join(src, p, "src", "a.pion"), f"pub fn more(n : Int) -> Int {{ n + {small[p]} }}\n{pad}")
+                    fpath = os.path.join(src, p, "src", "a.pion")
+                    ftext = f"pub fn more(n : Int) -> Int {{ n + {small[p]} }}\n{pad}"
+                    write(fpath, ftext)
+                    there_by_file[fpath] = frozenset(FN_RE.findall(ftext))
             jobs = JOBS[step % len(JOBS)]
             said, err = build(src, WARM, os.path.join(TMP, "warm_out"), jobs)
             label = f"edit {step} (seed {SEED}, --jobs {jobs}): " + "; ".join(what)
@@ -384,9 +425,10 @@ def main():
                 slices += int(m[2])
                 spared += int(m[2]) - int(m[1])
             whole += len(re.findall("whole:", " ".join(said)))
-            shutil.copytree(src, os.path.join(TMP, f"tree{step}"))
+            copytree_hl(src, os.path.join(TMP, f"tree{step}"))
+            there = frozenset().union(*there_by_file.values())
             with open(os.path.join(TMP, "warm_out"), "rb") as f:
-                warm = {"program": f.read(), "files": held(WARM), "records": records(WARM)}
+                warm = {"program": f.read(), "files": held(WARM), "records": records(WARM, use_cache=True), "there": there}
             waiting.append((label, said, warm, pool.submit(judge, step, warm)))
         compared = 0
         for label, said, warm, verdict in waiting:

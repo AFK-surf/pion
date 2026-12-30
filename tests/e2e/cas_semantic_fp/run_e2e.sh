@@ -43,29 +43,43 @@ TMP_DIR="$(mktemp -d)"
 SELF_PID=""
 NDK_PID=""
 PROF_PID=""
-trap '[ -z "$SELF_PID" ] || wait "$SELF_PID" 2>/dev/null || :; [ -z "$NDK_PID" ] || wait "$NDK_PID" 2>/dev/null || :; [ -z "$PROF_PID" ] || wait "$PROF_PID" 2>/dev/null || :; rm -rf "$TMP_DIR"' EXIT
+WOPT_PID=""
+trap '[ -z "$SELF_PID" ] || wait "$SELF_PID" 2>/dev/null || :; [ -z "$NDK_PID" ] || wait "$NDK_PID" 2>/dev/null || :; [ -z "$PROF_PID" ] || wait "$PROF_PID" 2>/dev/null || :; [ -z "$WOPT_PID" ] || wait "$WOPT_PID" 2>/dev/null || :; rm -rf "$TMP_DIR"' EXIT
 T="$TMP_DIR/tc"
 mkdir -p "$T"
 export PION_CACHE_DIR="$TMP_DIR/cas"
 
 "$PIONC" doctor --json > "$T/doctor.json"
-MODE="$($PATCH doctor "$T/doctor.json" mode)"
-if [ "$MODE" = "image" ] && [ "$($PATCH doctor "$T/doctor.json" direct_obj)" = "False" ]; then
+eval "$(python3 -S - "$T/doctor.json" <<'PY'
+import json, shlex, sys
+doc = json.load(open(sys.argv[1]))
+cf = doc.get("cache_fp", {})
+vals = {
+    "MODE": cf.get("mode", ""),
+    "DIRECT_OBJ": cf.get("direct_obj", ""),
+    "FRONT_A": cf.get("front", ""),
+    "HOST_A": cf.get("host", ""),
+    "IMG_REASON": cf.get("image_reason", ""),
+    "QBE": doc["qbe"]["path"],
+    "RT": doc["rt_lib"]["path"],
+    "SEMID": cf.get("pionc_semid", ""),
+    "QSRC": cf.get("qbe_src_id", ""),
+    "IMG_A": cf.get("pionc_image", ""),
+}
+for k, v in vals.items():
+    print(f"{k}={shlex.quote(str(v))}")
+PY
+)"
+if [ "$MODE" = "image" ] && [ "$DIRECT_OBJ" = "False" ]; then
   # RV64 (and PION_NO_DIRECT_OBJ=1): objects come from the host assembler, so
   # every key stays image-bound by design.
-  [ "$($PATCH doctor "$T/doctor.json" front)" = "$($PATCH doctor "$T/doctor.json" host)" ] ||
+  [ "$FRONT_A" = "$HOST_A" ] ||
     fail "external-assembler target: front differs from host"
   echo "PASS: cas_semantic_fp (external assembler: image-bound keys, front == host)"
   exit 0
 fi
 [ "$MODE" = "semantic" ] ||
-  fail "gate pionc keys its cache on its image: $($PATCH doctor "$T/doctor.json" image_reason)"
-QBE="$($PATCH doctor "$T/doctor.json" qbe)"
-RT="$($PATCH doctor "$T/doctor.json" rt_lib)"
-SEMID="$($PATCH doctor "$T/doctor.json" pionc_semid)"
-QSRC="$($PATCH doctor "$T/doctor.json" qbe_src_id)"
-FRONT_A="$($PATCH doctor "$T/doctor.json" front)"
-HOST_A="$($PATCH doctor "$T/doctor.json" host)"
+  fail "gate pionc keys its cache on its image: $IMG_REASON"
 LINK_ID="$(printf '%s' "$SEMID" | cut -d: -f2)"
 OTHER_ID="$(printf '%s' "$LINK_ID" | tr '0123456789abcdef' '123456789abcdef0')"
 [ "${#LINK_ID}" -eq 64 ] || fail "unexpected pionc_semid '$SEMID'"
@@ -99,9 +113,16 @@ cp "$T/rt_r.a" "$T/libpionrt.a"
 
 # B's doctor: same front fingerprint, another image-bound one.
 PION_QBE="$T/qbe_b" PION_RT_LIB="$RT" "$T/pionc_b" doctor --json > "$T/doctor_b.json"
-[ "$($PATCH doctor "$T/doctor_b.json" front)" = "$FRONT_A" ] || fail "B front fingerprint differs from A"
-[ "$($PATCH doctor "$T/doctor_b.json" host)" != "$HOST_A" ] || fail "B host fingerprint equals A"
-[ "$($PATCH doctor "$T/doctor_b.json" pionc_image)" != "$($PATCH doctor "$T/doctor.json" pionc_image)" ] ||
+eval "$(python3 -S - "$T/doctor_b.json" <<'PY'
+import json, shlex, sys
+cf = json.load(open(sys.argv[1])).get("cache_fp", {})
+for envk, field in [("FRONT_B", "front"), ("HOST_B", "host"), ("IMG_B", "pionc_image")]:
+    print(f"{envk}={shlex.quote(str(cf.get(field, '')))}")
+PY
+)"
+[ "$FRONT_B" = "$FRONT_A" ] || fail "B front fingerprint differs from A"
+[ "$HOST_B" != "$HOST_A" ] || fail "B host fingerprint equals A"
+[ "$IMG_B" != "$IMG_A" ] ||
   fail "B pionc image id equals A"
 
 WS="$TMP_DIR/ws"
@@ -256,9 +277,14 @@ if [ "$SELF_OK" = 1 ]; then
   ! cmp -s "$T/pionc_k" "$T/pionc_l" || fail "the relinked pionc has the same bytes"
   PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_k" doctor --json > "$T/doctor_k.json"
   PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_l" doctor --json > "$T/doctor_l.json"
-  [ "$($PATCH doctor "$T/doctor_l.json" mode)" = "semantic" ] || fail "relinked pionc is not semantic"
-  [ "$($PATCH doctor "$T/doctor_l.json" front)" = "$($PATCH doctor "$T/doctor_k.json" front)" ] || fail "relinked pionc: front differs"
-  [ "$($PATCH doctor "$T/doctor_l.json" host)" != "$($PATCH doctor "$T/doctor_k.json" host)" ] || fail "relinked pionc: host equal"
+  python3 -S - "$T/doctor_k.json" "$T/doctor_l.json" <<'PY' || fail "relinked pionc cache_fp check failed"
+import json, sys
+k = json.load(open(sys.argv[1]))["cache_fp"]
+l = json.load(open(sys.argv[2]))["cache_fp"]
+assert l["mode"] == "semantic", "relinked pionc is not semantic"
+assert l["front"] == k["front"], "relinked pionc: front differs"
+assert l["host"] != k["host"], "relinked pionc: host equal"
+PY
   GW="$TMP_DIR/gw"
   G="git -c user.name=t -c user.email=t@example.com -c init.defaultBranch=main -c commit.gpgsign=false"
   mkdir -p "$GW/src/glib/src" "$GW/gapp"
@@ -284,21 +310,9 @@ if [ "$SELF_OK" = 1 ]; then
     [ "$("$O/gapp")" = "42" ] || fail "$L: gapp output"
     grep -q '"failed":0' "$O/test.json" || fail "$L: test $(cat "$O/test.json")"
   }
-  grun GA "$T/pionc_k"
-  need GA '\[cas\] pkg=glib MISS'
-  grun GL "$T/pionc_l"
-  need GL '\[cas\] pkg=glib HIT'
-  need GL '\[cas\] pkg=gapp HIT'
-  never GL '\[cas\] pkg=.* MISS'
-  never GL '\[cas-check\].* MISS'
-  need GL '\[cas\] bin=gapp MISS'
-  # `testmeta` is keyed by `front` (it names the test object): it HITs, and the
-  # test binary (keyed by `host`) relinks from the reused test object.
-  need GL '\[cas\] testmeta=gapp HIT okey='
-  need GL '\[cas\] test=gapp MISS bin=.* obj=HIT'
-  echo "(12) same sources relinked with another --build-id: pionc bytes and host differ, front equal; git dependency, package and testmeta keys HIT, executables and test binaries relink -> OK"
   # (13) A module `wasm-opt` shaped is a host tool's product: another pionc image never
   # reuses it, even with the same optimizer path and version; pionc's own raw module does.
+  # Independent of (12)'s `grun` (uses its own cas_w / cas_wc and read-only $WS): run alongside it.
   mkdir -p "$T/wopt"
   cat > "$T/wopt/wasm-opt" <<'PY'
 #!/usr/bin/env python3
@@ -322,17 +336,38 @@ PY
       "$2" build --release --target wasm32 -o "$O/app.wasm" app 2>> "$O/trace"
     ) || fail "$1: wasm32 build failed: $(cat "$O/trace")"
   }
-  wrun WA "$T/pionc_k" "$TMP_DIR/cas_w" A
-  wrun WB "$T/pionc_l" "$TMP_DIR/cas_w" B
-  wrun WC "$T/pionc_l" "$TMP_DIR/cas_wc" B
-  need WB '\[cas-wasm-bin\] MISS'
-  cmp -s "$TMP_DIR/out_WB/app.wasm" "$TMP_DIR/out_WC/app.wasm" || fail "WB: another image reused A's wasm-opt output"
-  ! cmp -s "$TMP_DIR/out_WA/app.wasm" "$TMP_DIR/out_WB/app.wasm" || fail "WA and WB modules equal"
-  wrun RA "$T/pionc_k" "$TMP_DIR/cas_w" A raw
-  wrun RB "$T/pionc_l" "$TMP_DIR/cas_w" B raw
-  need RB '\[cas-wasm-bin\] HIT'
-  cmp -s "$TMP_DIR/out_RA/app.wasm" "$TMP_DIR/out_RB/app.wasm" || fail "raw modules differ"
-  echo "(13) wasm-opt output keyed on the pionc image (another image MISS, same bytes as cold); raw module HIT -> OK"
+  (
+    wrun WA "$T/pionc_k" "$TMP_DIR/cas_w" A
+    wrun WB "$T/pionc_l" "$TMP_DIR/cas_w" B
+    wrun WC "$T/pionc_l" "$TMP_DIR/cas_wc" B
+    need WB '\[cas-wasm-bin\] MISS'
+    cmp -s "$TMP_DIR/out_WB/app.wasm" "$TMP_DIR/out_WC/app.wasm" || fail "WB: another image reused A's wasm-opt output"
+    ! cmp -s "$TMP_DIR/out_WA/app.wasm" "$TMP_DIR/out_WB/app.wasm" || fail "WA and WB modules equal"
+    wrun RA "$T/pionc_k" "$TMP_DIR/cas_w" A raw
+    wrun RB "$T/pionc_l" "$TMP_DIR/cas_w" B raw
+    need RB '\[cas-wasm-bin\] HIT'
+    cmp -s "$TMP_DIR/out_RA/app.wasm" "$TMP_DIR/out_RB/app.wasm" || fail "raw modules differ"
+    echo "(13) wasm-opt output keyed on the pionc image (another image MISS, same bytes as cold); raw module HIT -> OK"
+  ) > "$TMP_DIR/wopt13.log" 2>&1 &
+  WOPT_PID=$!
+  grun GA "$T/pionc_k"
+  need GA '\[cas\] pkg=glib MISS'
+  grun GL "$T/pionc_l"
+  need GL '\[cas\] pkg=glib HIT'
+  need GL '\[cas\] pkg=gapp HIT'
+  never GL '\[cas\] pkg=.* MISS'
+  never GL '\[cas-check\].* MISS'
+  need GL '\[cas\] bin=gapp MISS'
+  # `testmeta` is keyed by `front` (it names the test object): it HITs, and the
+  # test binary (keyed by `host`) relinks from the reused test object.
+  need GL '\[cas\] testmeta=gapp HIT okey='
+  need GL '\[cas\] test=gapp MISS bin=.* obj=HIT'
+  echo "(12) same sources relinked with another --build-id: pionc bytes and host differ, front equal; git dependency, package and testmeta keys HIT, executables and test binaries relink -> OK"
+  _wopt_rc=0
+  wait "$WOPT_PID" || _wopt_rc=$?
+  WOPT_PID=""
+  cat "$TMP_DIR/wopt13.log"
+  [ "$_wopt_rc" = 0 ] || fail "(13) wasm-opt check failed (exit $_wopt_rc)"
 else
   echo "(12) SKIP: no libpionrt_cli.a beside $RT or no compiler sources"
 fi
@@ -572,14 +607,18 @@ NDK_PID=""
 echo "(11) two Android NDK clangs for one target: C objects keyed on the resolved compiler -> OK"
 
 # `doctor --json` `cache_fp`: one `front` across images (their `host` differs), another for another compiler.
-D_A="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$PIONC" doctor --json)"
-D_B="$(PION_QBE="$T/qbe_b" PION_RT_LIB="$T/libpionrt.a" "$T/pionc_b" doctor --json)"
-D_C="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_c" doctor --json)"
-fp() { printf '%s' "$1" | python3 -S -c 'import json,sys; print(json.load(sys.stdin)["cache_fp"][sys.argv[1]])' "$2"; }
-[ "$(fp "$D_A" mode)" = "semantic" ] || fail "doctor A not semantic: $D_A"
-[ "$(fp "$D_A" front)" = "$(fp "$D_B" front)" ] || fail "front differs between images"
-[ "$(fp "$D_A" host)" != "$(fp "$D_B" host)" ] || fail "host equal between images"
-[ "$(fp "$D_A" front)" != "$(fp "$D_C" front)" ] || fail "front equal for another compiler"
+# Reuse A's and B's doctor outputs captured above (same PION_QBE / PION_RT_LIB / PION_CACHE_DIR).
+PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_c" doctor --json > "$T/doctor_c.json"
+python3 -S - "$T/doctor.json" "$T/doctor_b.json" "$T/doctor_c.json" <<'PY' || fail "doctor cache_fp check failed"
+import json, sys
+a = json.load(open(sys.argv[1]))["cache_fp"]
+b = json.load(open(sys.argv[2]))["cache_fp"]
+c = json.load(open(sys.argv[3]))["cache_fp"]
+assert a["mode"] == "semantic", f"doctor A not semantic: {a}"
+assert a["front"] == b["front"], "front differs between images"
+assert a["host"] != b["host"], "host equal between images"
+assert a["front"] != c["front"], "front equal for another compiler"
+PY
 # The CI key is unchanged: it names the toolchain contents, so the images differ there.
 K_A="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$PIONC" cache key --json --slot e2e | tail -n 1)"
 K_B="$(PION_QBE="$T/qbe_b" PION_RT_LIB="$T/libpionrt.a" "$T/pionc_b" cache key --json --slot e2e | tail -n 1)"
