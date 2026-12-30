@@ -23,6 +23,7 @@
 struct IdiomCtx {
   tc : TypeChecker
   file : String
+  has_target_rules : Bool
   mut in_test : Bool
   ret_stack : Array[Option[Ty]]
   scopes : Array[Map[String, Bool]]
@@ -291,7 +292,7 @@ fn li_emit_edits(
     expected: expected,
     found: found,
     fixit: fixit,
-    edits: edits,
+    edits: if ctx.has_target_rules { [] } else { edits },
     mend: "",
     sources: [],
     unplaced: [],
@@ -1550,6 +1551,58 @@ fn li_check_to_bytes_alloc(
 }
 
 ///|
+fn li_pred_chain_edits(
+  ctx : IdiomCtx,
+  e : Expr,
+  recv : Expr,
+  old_m : String,
+  gsp : Span,
+  pred : String,
+  sp : Span,
+  in_postfix_base : Bool,
+) -> Array[TextEdit] {
+  let edits : Array[TextEdit] = []
+  let positive = pred == "is_some"
+  match li_get_ft(ctx) {
+    Some(ft) => {
+      let max_real = ft.tokens.length() - 2
+      let g_dot = qt_tok_at_span(ft, gsp)
+      let g_name = g_dot + 1
+      let lp = g_dot + 2
+      let p_dot = qt_tok_at_span(ft, sp)
+      if g_dot >= 0 && lp <= max_real && lp < ft.match_close.length() && ft.tokens[g_dot].raw == "." && ft.tokens[g_name].raw == old_m && ft.tokens[lp].raw == "(" {
+        let rp = ft.match_close[lp]
+        if rp > lp && rp <= max_real && p_dot == rp + 1 && p_dot + 3 <= max_real &&
+        ft.tokens[p_dot].raw == "." && ft.tokens[p_dot + 1].raw == pred &&
+        ft.tokens[p_dot + 2].raw == "(" && ft.tokens[p_dot + 3].raw == ")" &&
+        !li_has_comment(ft, g_dot, g_dot + 2) && !li_has_comment(ft, rp, p_dot + 3) {
+          let rp_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[rp])
+          let p_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[p_dot + 3])
+          if positive {
+            edits.push(li_make_replace(ft, g_name, g_name, "contains"))
+            edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, p_end.line, p_end.col, "", "machine"))
+          } else {
+            let (cs, ce, _) = qt_expr_tok_range(ft, e)
+            let (rs, re, _) = qt_expr_tok_range(ft, recv)
+            let (wrs, wre) = qt_wrap_parens(ft, rs, re)
+            if li_range_valid(ft, cs, ce) && li_range_valid(ft, wrs, wre) && wre + 1 == g_dot {
+              let (pcs, pce) = qt_wrap_parens(ft, cs, ce)
+              let need_primary = in_postfix_base && !(pcs < cs && pce > ce)
+              let lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[wrs])
+              edits.push(text_edit_replace(ft.path, lo.line, lo.col, lo.line, lo.col, if need_primary { "(!" } else { "!" }, "machine"))
+              edits.push(li_make_replace(ft, g_name, g_name, "contains"))
+              edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, p_end.line, p_end.col, if need_primary { ")" } else { "" }, "machine"))
+            }
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  edits
+}
+
+///|
 fn li_check_map_get_is_some(
   ctx : IdiomCtx,
   e : Expr,
@@ -1563,43 +1616,7 @@ fn li_check_map_get_is_some(
   match obj {
     EMethodCall(mp, "get", gargs, gsp) if gargs.length() == 1 && li_is_map(ctx, mp) && li_is_builtin_method(ctx, gsp, "get") && li_is_builtin_method(ctx, sp, m) => {
       let positive = m == "is_some"
-      let edits : Array[TextEdit] = []
-      match li_get_ft(ctx) {
-        Some(ft) => {
-          let max_real = ft.tokens.length() - 2
-          let g_dot = qt_tok_at_span(ft, gsp)
-          let g_name = g_dot + 1
-          let lp = g_dot + 2
-          let p_dot = qt_tok_at_span(ft, sp)
-          if g_dot >= 0 && lp <= max_real && lp < ft.match_close.length() && ft.tokens[g_dot].raw == "." && ft.tokens[g_name].raw == "get" && ft.tokens[lp].raw == "(" {
-            let rp = ft.match_close[lp]
-            if rp > lp && rp <= max_real && p_dot == rp + 1 && p_dot + 3 <= max_real &&
-            ft.tokens[p_dot].raw == "." && ft.tokens[p_dot + 1].raw == m &&
-            ft.tokens[p_dot + 2].raw == "(" && ft.tokens[p_dot + 3].raw == ")" &&
-            !li_has_comment(ft, g_dot, g_dot + 2) && !li_has_comment(ft, rp, p_dot + 3) {
-              let rp_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[rp])
-              let p_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[p_dot + 3])
-              if positive {
-                edits.push(li_make_replace(ft, g_name, g_name, "contains"))
-                edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, p_end.line, p_end.col, "", "machine"))
-              } else {
-                let (cs, ce, _) = qt_expr_tok_range(ft, e)
-                let (ms, me, _) = qt_expr_tok_range(ft, mp)
-                let (wms, wme) = qt_wrap_parens(ft, ms, me)
-                if li_range_valid(ft, cs, ce) && li_range_valid(ft, wms, wme) && wme + 1 == g_dot {
-                  let (pcs, pce) = qt_wrap_parens(ft, cs, ce)
-                  let need_primary = in_postfix_base && !(pcs < cs && pce > ce)
-                  let lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[wms])
-                  edits.push(text_edit_replace(ft.path, lo.line, lo.col, lo.line, lo.col, if need_primary { "(!" } else { "!" }, "machine"))
-                  edits.push(li_make_replace(ft, g_name, g_name, "contains"))
-                  edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, p_end.line, p_end.col, if need_primary { ")" } else { "" }, "machine"))
-                }
-              }
-            }
-          }
-        }
-        None => ()
-      }
+      let edits = li_pred_chain_edits(ctx, e, mp, "get", gsp, m, sp, in_postfix_base)
       let want = if positive { "m.contains(k)" } else { "!m.contains(k)" }
       li_emit_edits(ctx, gsp, "L_MAP_GET_IS_SOME", "`m.get(k)." + m + "()` can use `contains`", want, "m.get(k)." + m + "()", "replace with `" + want + "`", edits)
     }
@@ -2058,29 +2075,61 @@ fn li_check_index_of_cmp(
   if positive < 0 {
     return false
   }
-  let (s_expr, sub_expr) = match call_e {
-    EMethodCall(s, "index_of", a, _) => (s, a[0])
+  let (s_expr, isp) = match call_e {
+    EMethodCall(s, "index_of", _, s_sp) => (s, s_sp)
     _ => return false
   }
-  let mut edit : Option[TextEdit] = None
+  let edits : Array[TextEdit] = []
   match li_get_ft(ctx) {
     Some(ft) => {
+      let max_real = ft.tokens.length() - 2
       let (bs, be, _) = qt_expr_tok_range(ft, e)
       let (ss, se, _) = qt_expr_tok_range(ft, s_expr)
-      let (as0, ae0, _) = qt_expr_tok_range(ft, sub_expr)
-      if li_range_valid(ft, bs, be) && li_range_valid(ft, ss, se) && li_range_valid(ft, as0, ae0) && !li_has_comment(ft, bs, be) {
-        let pfx = if positive == 0 { "!" } else { "" }
+      let (wss, wse) = qt_wrap_parens(ft, ss, se)
+      let g_dot = qt_tok_at_span(ft, isp)
+      let g_name = g_dot + 1
+      let lp = g_dot + 2
+      if li_range_valid(ft, bs, be) && li_range_valid(ft, wss, wse) && !li_has_line_str(ft, bs, be) &&
+      g_dot >= 0 && lp <= max_real && lp < ft.match_close.length() && wse + 1 == g_dot &&
+      ft.tokens[g_dot].raw == "." && ft.tokens[g_name].raw == "index_of" && ft.tokens[lp].raw == "(" {
+        let rp = ft.match_close[lp]
         let (pbs, pbe) = qt_wrap_parens(ft, bs, be)
         let need_primary = in_postfix_base && !(pbs < bs && pbe > be)
-        let rep0 = pfx + li_wrap_for_postfix(ft, s_expr, ss, se) + ".contains(" + li_range_text(ft, as0, ae0) + ")"
-        let rep = if positive == 0 && need_primary { "(" + rep0 + ")" } else { rep0 }
-        edit = Some(li_make_replace(ft, bs, be, rep))
+        if rp > lp && rp <= max_real && !li_has_comment(ft, g_dot, g_dot + 2) {
+          if is_left {
+            if rp < be && ft.tokens[rp + 1].raw == op && !li_has_comment(ft, rp, be) {
+              let rp_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[rp])
+              let be_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[be])
+              if positive == 0 {
+                let lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[wss])
+                edits.push(text_edit_replace(ft.path, lo.line, lo.col, lo.line, lo.col, if need_primary { "(!" } else { "!" }, "machine"))
+              }
+              edits.push(li_make_replace(ft, g_name, g_name, "contains"))
+              edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, be_end.line, be_end.col, if positive == 0 && need_primary { ")" } else { "" }, "machine"))
+            }
+          } else if bs < wss && rp == be && !li_has_comment(ft, bs, wss) {
+            let bs_lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[bs])
+            let ws_lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[wss])
+            let prev_raw = if bs > 0 && ft.ends[bs - 1] == ft.starts[bs] { ft.tokens[bs - 1].raw } else { "" }
+            let next_raw = ft.tokens[wss].raw
+            let glue = prev_raw.length() > 0 && next_raw.length() > 0 &&
+            lint_is_ident_char(str_code_at(prev_raw, prev_raw.length() - 1)) &&
+            lint_is_ident_char(str_code_at(next_raw, 0))
+            let lead = if positive == 0 { if need_primary { "(!" } else { "!" } } else if glue { " " } else { "" }
+            edits.push(text_edit_replace(ft.path, bs_lo.line, bs_lo.col, ws_lo.line, ws_lo.col, lead, "machine"))
+            edits.push(li_make_replace(ft, g_name, g_name, "contains"))
+            if positive == 0 && need_primary {
+              let rp_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[rp])
+              edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, rp_end.line, rp_end.col, ")", "machine"))
+            }
+          }
+        }
       }
     }
     None => ()
   }
   let want = if positive == 1 { "s.contains(sub)" } else { "!s.contains(sub)" }
-  li_emit(
+  li_emit_edits(
     ctx,
     sp,
     "L_INDEX_OF_CONTAINS",
@@ -2088,7 +2137,7 @@ fn li_check_index_of_cmp(
     want,
     "index_of(...) " + op + " " + lit_v.to_string(),
     "replace with `" + want + "`",
-    edit,
+    edits,
   )
   true
 }
@@ -2113,25 +2162,9 @@ fn li_check_index_of_opt(
         _ => return false
       }
       let positive = m == "is_some"
-      let mut edit : Option[TextEdit] = None
-      match li_get_ft(ctx) {
-        Some(ft) => {
-          let (cs, ce, _) = qt_expr_tok_range(ft, e)
-          let (as0, ae0, _) = qt_expr_tok_range(ft, arr)
-          let (xs, xe, _) = qt_expr_tok_range(ft, ia[0])
-          if li_range_valid(ft, cs, ce) && li_range_valid(ft, as0, ae0) && li_range_valid(ft, xs, xe) && !li_has_comment(ft, cs, ce) {
-            let pfx = if positive { "" } else { "!" }
-            let (pcs, pce) = qt_wrap_parens(ft, cs, ce)
-            let need_primary = in_postfix_base && !(pcs < cs && pce > ce)
-            let rep0 = pfx + li_wrap_for_postfix(ft, arr, as0, ae0) + ".contains(" + li_range_text(ft, xs, xe) + ")"
-            let rep = if !positive && need_primary { "(" + rep0 + ")" } else { rep0 }
-            edit = Some(li_make_replace(ft, cs, ce, rep))
-          }
-        }
-        None => ()
-      }
+      let edits = li_pred_chain_edits(ctx, e, arr, "index_of", isp, m, sp, in_postfix_base)
       let want = if positive { "arr.contains(x)" } else { "!arr.contains(x)" }
-      li_emit(
+      li_emit_edits(
         ctx,
         isp,
         "L_INDEX_OF_CONTAINS",
@@ -2139,7 +2172,7 @@ fn li_check_index_of_opt(
         want,
         "arr.index_of(x)." + m + "()",
         "replace with `" + want + "`",
-        edit,
+        edits,
       )
       true
     }
@@ -2186,9 +2219,8 @@ fn li_map_pure_prefix_expr(
     EBinary(op, l, r, _) => {
       let rl = li_map_pure_prefix_expr(ctx, l, m_expr, k_expr, m_root, k_root)
       if rl != 0 { return rl }
-      if op != "&&" && op != "||" {
-        match li_expr_ty(ctx, l) { Some(t) if li_is_prim_val_ty(t) || (t is TString) => (); _ => return -1 }
-      }
+      if op == "&&" || op == "||" { return -1 }
+      match li_expr_ty(ctx, l) { Some(t) if li_is_prim_val_ty(t) || (t is TString) => (); _ => return -1 }
       li_map_pure_prefix_expr(ctx, r, m_expr, k_expr, m_root, k_root)
     }
     ETuple(xs, _) | EArrayLit(xs, _) | EInterp(xs, _) | EDotVariant(_, xs, _) => {
@@ -2523,12 +2555,14 @@ fn li_check_file(
   tc : TypeChecker,
   f : SourceFile,
   raw_sources : Map[String, String],
+  has_target_rules : Bool,
   out : Array[Diagnostic],
 ) -> Unit {
   let is_test_file = irc_ends_with(f.path, "_test.pion")
   let ctx = IdiomCtx::{
     tc: tc,
     file: f.path,
+    has_target_rules: has_target_rules,
     in_test: is_test_file,
     ret_stack: [],
     scopes: [],

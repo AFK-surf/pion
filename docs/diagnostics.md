@@ -1833,6 +1833,18 @@ Left to fix by hand: `Ptr` parameters of safe functions, functions used as value
 The block contains no operation that needs its unsafe context.
 The machine edit removes the `unsafe` prefix.
 
+```pion before
+pub fn add_one(x : Int) -> Int {
+  unsafe { x + 1 }
+}
+```
+
+```pion after
+pub fn add_one(x : Int) -> Int {
+  { x + 1 }
+}
+```
+
 ### L_UNUSED_MUT
 
 A local `let mut` binding is never reassigned, passed as `mut <place>`, or used as the receiver of a `mut self` method.

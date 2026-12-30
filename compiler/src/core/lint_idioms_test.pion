@@ -872,6 +872,14 @@ test "lint_idioms: L_MAP_CONTAINS_THEN_GET" {
   "  } else { -1 }\n" +
   "}\n"
   lt_assert(li_test_codes(li_test_diags(nested_if), "L_MAP_CONTAINS_THEN_GET").length() == 0, "m.get(k) inside nested if branch must not trigger")
+
+  // Short-circuit `&&`/`||` RHS is conditionally evaluated -> must NOT trigger.
+  let sc_or = "pub fn sco(m : Map[String, Int], k : String) -> Bool {\n  if m.contains(k) { true || m.get(k).unwrap_or(0) > 0 } else { false }\n}\n"
+  lt_assert(li_test_codes(li_test_diags(sc_or), "L_MAP_CONTAINS_THEN_GET").length() == 0, "short-circuit || RHS must not trigger")
+  let sc_and = "pub fn sca(m : Map[String, Int], k : String) -> Bool {\n  if m.contains(k) { false && m.get(k).unwrap_or(0) > 0 } else { false }\n}\n"
+  lt_assert(li_test_codes(li_test_diags(sc_and), "L_MAP_CONTAINS_THEN_GET").length() == 0, "short-circuit && RHS must not trigger")
+  let sc_lhs = "pub fn scl(m : Map[String, Int], k : String, c : Bool) -> Bool {\n  if m.contains(k) { m.get(k).unwrap_or(0) > 0 && c } else { false }\n}\n"
+  lt_assert(li_test_codes(li_test_diags(sc_lhs), "L_MAP_CONTAINS_THEN_GET").length() == 1, "unconditional && LHS must still trigger")
 }
 
 ///|
@@ -988,4 +996,32 @@ test "lint_idioms: negative int patterns and raw line strings" {
   let raw_cond = "pub fn cd(x : String) -> Bool {\n  if x ==\n  #|abc\n  { true } else { false }\n}\n"
   let d_cond = li_test_codes(li_test_diags(raw_cond), "L_REDUNDANT_IF_BOOL")
   lt_assert(d_cond.length() == 1 && d_cond[0].edits.length() == 0, "raw line if-bool must be diag-only: " + check_result_to_json(d_cond))
+
+  // 4-deep nested `index_of(...).is_some()` converges in a single pass via disjoint multi-edits.
+  let n4_src = "pub fn n4(a : Array[Bool], b : Bool) -> Bool {\n  a.index_of(a.index_of(a.index_of(a.index_of(b).is_some()).is_some()).is_some()).is_some()\n}\n"
+  let n4_ds = li_test_codes(li_test_diags(n4_src), "L_INDEX_OF_CONTAINS")
+  lt_assert(n4_ds.length() == 4, "expected 4 nested L_INDEX_OF_CONTAINS diagnostics")
+  let n4_edits : Array[TextEdit] = []
+  for d in n4_ds { for ed in d.edits { if ed.applicability == "machine" { n4_edits.push(ed) } } }
+  let n4_out = li_test_apply_edits(n4_src, "sample.pion", n4_edits)
+  lt_assert(n4_out == "pub fn n4(a : Array[Bool], b : Bool) -> Bool {\n  a.contains(a.contains(a.contains(a.contains(b))))\n}\n", "n4 single-pass mismatch: " + n4_out)
+  lt_assert(li_test_codes(li_test_diags(n4_out), "L_INDEX_OF_CONTAINS").length() == 0, "n4 must converge cleanly in 1 pass")
+
+  // Flipped string `index_of` comparison uses disjoint multi-edits.
+  li_test_fix_idempotent(
+    "pub fn fl(s : String, sub : String) -> (Bool, Bool) { (0 <= s.index_of(sub), -1 == s.index_of(sub)) }\n",
+    "L_INDEX_OF_CONTAINS",
+    "pub fn fl(s : String, sub : String) -> (Bool, Bool) { (s.contains(sub), !s.contains(sub)) }\n",
+  )
+  // Deleting flipped prefix after `return(0)` must insert one space to avoid gluing into `returns`.
+  li_test_fix_idempotent(
+    "pub fn ret_gl(s : String, returns : String) -> Bool { let _ = returns; return(0) <= s.index_of(\"x\") }\n",
+    "L_INDEX_OF_CONTAINS",
+    "pub fn ret_gl(s : String, returns : String) -> Bool { let _ = returns; return s.contains(\"x\") }\n",
+  )
+  li_test_fix_idempotent(
+    "fn idb(b : Bool) -> Bool { b }\npub fn no_sp(s : String) -> Bool { idb(0 <= s.index_of(\"x\")) }\n",
+    "L_INDEX_OF_CONTAINS",
+    "fn idb(b : Bool) -> Bool { b }\npub fn no_sp(s : String) -> Bool { idb(s.contains(\"x\")) }\n",
+  )
 }
