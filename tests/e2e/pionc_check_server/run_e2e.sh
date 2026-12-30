@@ -810,6 +810,978 @@ for layout in ("file", "files", "package"):
 print("  lock checks after an edit of a callee's body: %d steps like a cold check: OK" % n)
 PY
 
+# 1d. Whole-workspace resident incremental checking (`pionc check --server <ws_dir>` without `--package`):
+#     auto-detect, --package backward compat, Level 0 unchanged & live embed re-read,
+#     Level 1 early cut-off trace assertions, leaf/hub/sig-break parity vs cold CLI,
+#     multi-file cross-package edits, removed/full_replace, include_tests + dev-deps + test_only,
+#     include_types + 3-state filter_files, path/security validation, atomic reload add/remove members.
+python3 -S - "$PIONC" "$TMP_DIR" <<'PY'
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+pionc = sys.argv[1]
+root = os.path.abspath(os.path.join(sys.argv[2], "ws_server"))
+os.makedirs(root, exist_ok=True)
+
+
+def write_file(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def norm_diags(diags, d):
+    s = json.dumps(diags, separators=(",", ":"))
+    for prefix in (os.path.realpath(d), d):
+        s = s.replace(prefix + "/", "<WS>/").replace(prefix, "<WS>")
+    return s
+
+
+def parse_ws_traces(stderr_text):
+    out = []
+    for line in stderr_text.splitlines():
+        if not line.startswith("[check-server] ws-"):
+            continue
+        m = re.match(r"^\[check-server\] (ws-\S+)(.*)$", line)
+        assert m, f"unparseable ws trace: {line}"
+        rec = {"path": m.group(1), "raw": line}
+        for k, v in re.findall(r"(\w+)=(\d+)", m.group(2)):
+            rec[k] = int(v)
+        out.append(rec)
+    return out
+
+
+def make_ws(d):
+    if os.path.exists(d):
+        shutil.rmtree(d)
+    write_file(os.path.join(d, "pion.toml"),
+               '[workspace]\nmembers = ["pkg_core", "pkg_mid", "pkg_app"]\n')
+    write_file(os.path.join(d, "pkg_core", "pion.toml"),
+               '[package]\nname = "pkg_core"\nversion = "0.1.0"\n')
+    write_file(os.path.join(d, "pkg_core", "src", "lib.pion"),
+               'fn helper(x : Int) -> Int {\n  x + 1\n}\n'
+               'pub fn core_val(x : Int) -> Int {\n  helper(x) * 2\n}\n')
+    write_file(os.path.join(d, "pkg_core", "tests", "core_test.pion"),
+               'test "core_ok" { debug_assert(core_val(1) == 4, "core") }\n')
+
+    write_file(os.path.join(d, "pkg_mid", "pion.toml"),
+               '[package]\nname = "pkg_mid"\nversion = "0.1.0"\n\n'
+               '[dependencies]\npkg_core = { path = "../pkg_core" }\n')
+    write_file(os.path.join(d, "pkg_mid", "src", "lib.pion"),
+               'import "pkg_core" as core\n'
+               'pub fn mid_val(x : Int) -> Int {\n  core::core_val(x) + 10\n}\n')
+
+    write_file(os.path.join(d, "pkg_dev", "pion.toml"),
+               '[package]\nname = "pkg_dev"\nversion = "0.1.0"\n')
+    write_file(os.path.join(d, "pkg_dev", "src", "lib.pion"),
+               'pub fn dev_expect() -> Int { 14 }\n')
+
+    write_file(os.path.join(d, "pkg_app", "pion.toml"),
+               '[package]\nname = "pkg_app"\nversion = "0.1.0"\n\n'
+               '[dependencies]\npkg_mid = { path = "../pkg_mid" }\n\n'
+               '[dev-dependencies]\npkg_dev = { path = "../pkg_dev" }\n')
+    write_file(os.path.join(d, "pkg_app", "src", "main.pion"),
+               'import "pkg_mid" as mid\n'
+               'pub fn app_val(x : Int) -> Int {\n  mid::mid_val(x)\n}\n'
+               'fn main() -> Int { app_val(2) }\n')
+    write_file(os.path.join(d, "pkg_app", "tests", "app_test.pion"),
+               'import "pkg_dev" as dv\n'
+               'test "app_ok" { debug_assert(app_val(1) == dv::dev_expect(), "app") }\n')
+
+
+def cold_ws(base_files_override, include_tests=False, cas_tag="cold"):
+    d = os.path.join(root, f"cold_{cas_tag}")
+    make_ws(d)
+    for rel, text in base_files_override.items():
+        p = os.path.join(d, rel)
+        if text is None:
+            if os.path.exists(p):
+                os.remove(p)
+        else:
+            write_file(p, text)
+    env = dict(os.environ, PION_CACHE_DIR=os.path.join(root, f"cas_{cas_tag}"))
+    if os.path.exists(env["PION_CACHE_DIR"]):
+        shutil.rmtree(env["PION_CACHE_DIR"])
+    cmd = [pionc, "check", "--workspace", "--json"]
+    if include_tests:
+        cmd.append("--include-tests")
+    p = subprocess.run(cmd, cwd=d, capture_output=True, text=True, env=env)
+    doc = json.loads(p.stdout)
+    res = (doc["ok"], norm_diags(doc["diagnostics"], d))
+    shutil.rmtree(d)
+    return res
+
+
+ws = os.path.join(root, "ws")
+make_ws(ws)
+cas_srv = os.path.join(root, "cas_srv")
+env_srv = dict(os.environ, PION_CACHE_DIR=cas_srv, PION_CHECK_SERVER_TRACE="1")
+
+
+def start_ws_srv(extra=None, cas_dir=None):
+    e = dict(env_srv, PION_CACHE_DIR=cas_dir or cas_srv)
+    return subprocess.Popen(
+        [pionc, "check", "--server"] + (extra or []) + [ws],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=e,
+    )
+
+
+def rpc(proc, obj):
+    proc.stdin.write((obj if isinstance(obj, str) else json.dumps(obj)) + "\n")
+    proc.stdin.flush()
+    raw = proc.stdout.readline()
+    assert raw, f"ws server exited early: {proc.stderr.read()}"
+    return json.loads(raw), raw
+
+
+# (1) Backward compat: explicit `--package pkg_app` stays single-package mode (accepts `src/main.pion`)
+s_single = start_ws_srv(["--package", "pkg_app"], cas_dir=os.path.join(root, "cas_single"))
+r_sp0, _ = rpc(s_single, {"id": "sp0", "include_types": True})
+assert r_sp0["ok"] is True and [f["file"] for f in r_sp0["types"]] == ["src/main.pion"], r_sp0
+rpc(s_single, {"quit": True})
+assert s_single.wait(timeout=15) == 0
+
+# (2) Whole-workspace mode (no `--package`)
+core_base = open(os.path.join(ws, "pkg_core", "src", "lib.pion")).read()
+core_body_ok = 'fn helper(x : Int) -> Int {\n  x + 2\n}\npub fn core_val(x : Int) -> Int {\n  helper(x) * 2\n}\n'
+core_body_err = 'fn helper(x : Int) -> Int {\n  let bad : Int = "oops"\n  bad\n}\npub fn core_val(x : Int) -> Int {\n  helper(x) * 2\n}\n'
+core_sig_break = 'fn helper(x : Int) -> Int {\n  x + 1\n}\npub fn core_val(x : Int, y : Int) -> Int {\n  helper(x) + y\n}\n'
+app_base = open(os.path.join(ws, "pkg_app", "src", "main.pion")).read()
+app_err = 'import "pkg_mid" as mid\npub fn app_val(x : Int) -> Int {\n  let s : String = mid::mid_val(x)\n  0\n}\nfn main() -> Int { app_val(2) }\n'
+app_test_base = open(os.path.join(ws, "pkg_app", "tests", "app_test.pion")).read()
+app_test_err = 'import "pkg_dev" as dv\ntest "app_ok" { debug_assert(app_val("bad") == dv::dev_expect(), "app") }\n'
+dev_sig_break = 'pub fn dev_expect() -> String { "14" }\n'
+
+srv = start_ws_srv()
+expected_traces = []
+
+# Initial check (cold; 3 prod members loaded & checked; `pkg_dev` is loaded lazily only when include_tests=true)
+r0, _ = rpc(srv, {"id": "w0"})
+assert r0["ok"] is True and r0["diagnostics"] == [], r0
+expected_traces.append(("ws-inc", {"pkgs": 3, "dirty": 3, "checked_pkgs": 3}))
+
+# Level 0 zero-change hit
+r1, _ = rpc(srv, {"id": "w1"})
+assert r1["ok"] is True and r1["diagnostics"] == []
+expected_traces.append(("ws-unchanged", {"checked_pkgs": 0, "parse_calls": 0, "checked_files": 0, "body_checked": 0}))
+
+# Level 0 baseline-equivalent overlay hit
+r2, _ = rpc(srv, {"id": "w2", "files": {"pkg_core/src/lib.pion": core_base}})
+assert r2["ok"] is True
+expected_traces.append(("ws-unchanged", {"checked_pkgs": 0, "parse_calls": 0, "checked_files": 0}))
+
+# Leaf error & fix + cold parity
+r_le, _ = rpc(srv, {"id": "le", "files": {"pkg_app/src/main.pion": app_err}})
+assert r_le["ok"] is False and len(r_le["diagnostics"]) > 0
+assert (r_le["ok"], norm_diags(r_le["diagnostics"], ws)) == cold_ws({"pkg_app/src/main.pion": app_err}, cas_tag="le")
+expected_traces.append(("ws-inc", {"dirty": 1, "checked_pkgs": 1}))
+
+r_lf, _ = rpc(srv, {"id": "lf", "files": {"pkg_app/src/main.pion": app_base}})
+assert r_lf["ok"] is True
+expected_traces.append(("ws-unchanged", {"checked_pkgs": 0}))
+
+# Hub internal body edit -> Level 1 early cut-off (downstream NOT rechecked!)
+r_hb, _ = rpc(srv, {"id": "hb", "files": {"pkg_core/src/lib.pion": core_body_ok}})
+assert r_hb["ok"] is True
+expected_traces.append(("ws-inc", {"dirty": 1, "cutoff": 1, "checked_pkgs": 1, "parse_calls": 1}))
+
+# Hub body error -> downstream rechecks cleanly, matches cold CLI
+r_he, _ = rpc(srv, {"id": "he", "files": {"pkg_core/src/lib.pion": core_body_err}})
+assert r_he["ok"] is False
+assert (r_he["ok"], norm_diags(r_he["diagnostics"], ws)) == cold_ws({"pkg_core/src/lib.pion": core_body_err}, cas_tag="he")
+expected_traces.append(("ws-inc", {"dirty": 3, "checked_pkgs": 3}))
+
+# Hub signature break -> transitive downstream errors, matches cold CLI
+r_hs, _ = rpc(srv, {"id": "hs", "files": {"pkg_core/src/lib.pion": core_sig_break}})
+assert r_hs["ok"] is False
+assert (r_hs["ok"], norm_diags(r_hs["diagnostics"], ws)) == cold_ws({"pkg_core/src/lib.pion": core_sig_break}, cas_tag="hs")
+expected_traces.append(("ws-inc", {"dirty": 3, "checked_pkgs": 3}))
+
+# Restore hub signature
+r_hf, _ = rpc(srv, {"id": "hf"})
+assert r_hf["ok"] is True
+expected_traces.append(("ws-unchanged", {"checked_pkgs": 0}))
+
+# Multi-file simultaneous cross-package edits (core body err + app err; core & mid hit cache from `he`, only app rechecks)
+r_multi, _ = rpc(srv, {"id": "multi", "files": {"pkg_core/src/lib.pion": core_body_err, "pkg_app/src/main.pion": app_err}})
+assert r_multi["ok"] is False
+assert (r_multi["ok"], norm_diags(r_multi["diagnostics"], ws)) == cold_ws(
+    {"pkg_core/src/lib.pion": core_body_err, "pkg_app/src/main.pion": app_err}, cas_tag="multi")
+expected_traces.append(("ws-inc", {"dirty": 1, "checked_pkgs": 1}))
+
+# `removed` existing file -> downstream error matches cold CLI
+r_rem, _ = rpc(srv, {"id": "rem", "removed": ["pkg_core/src/lib.pion"]})
+assert r_rem["ok"] is False
+assert (r_rem["ok"], norm_diags(r_rem["diagnostics"], ws)) == cold_ws({"pkg_core/src/lib.pion": None}, cas_tag="rem")
+expected_traces.append(("ws-inc", {"dirty": 3, "checked_pkgs": 3}))
+
+# `removed` test file while include_tests=false -> protocol_error
+r_rem_t, _ = rpc(srv, {"id": "rem_t", "removed": ["pkg_app/tests/app_test.pion"]})
+assert r_rem_t["ok"] is False and "protocol_error" in r_rem_t, r_rem_t
+
+# `full_replace: true` replaces editable workspace files with provided set
+r_fr, _ = rpc(srv, {"id": "fr", "full_replace": True, "files": {"pkg_core/src/lib.pion": core_base}})
+assert r_fr["ok"] is True
+expected_traces.append(("ws-inc", {}))
+
+# `include_tests: true` toggling, test overlay error, dev-dep break, hub body err skipping downstream tests
+r_t0, _ = rpc(srv, {"id": "t0", "include_tests": True})
+assert r_t0["ok"] is True
+expected_traces.append(("ws-inc", {}))
+
+r_te, _ = rpc(srv, {"id": "te", "include_tests": True, "files": {"pkg_app/tests/app_test.pion": app_test_err}})
+assert r_te["ok"] is False
+assert (r_te["ok"], norm_diags(r_te["diagnostics"], ws)) == cold_ws(
+    {"pkg_app/tests/app_test.pion": app_test_err}, include_tests=True, cas_tag="te")
+expected_traces.append(("ws-inc", {}))
+
+r_dv_off, _ = rpc(srv, {"id": "dv_off", "include_tests": False, "files": {"pkg_dev/src/lib.pion": dev_sig_break}})
+assert r_dv_off["ok"] is False and "protocol_error" in r_dv_off, r_dv_off
+
+r_dv_off_ok, _ = rpc(srv, {"id": "dv_off_ok", "include_tests": False})
+assert r_dv_off_ok["ok"] is True, r_dv_off_ok
+expected_traces.append(("ws-unchanged", {"checked_pkgs": 0}))
+
+r_dv_on, _ = rpc(srv, {"id": "dv_on", "include_tests": True, "files": {"pkg_dev/src/lib.pion": dev_sig_break}})
+assert r_dv_on["ok"] is False
+assert (r_dv_on["ok"], norm_diags(r_dv_on["diagnostics"], ws)) == cold_ws(
+    {"pkg_dev/src/lib.pion": dev_sig_break}, include_tests=True, cas_tag="dv")
+expected_traces.append(("ws-inc", {}))
+
+r_he_t, _ = rpc(srv, {"id": "he_t", "include_tests": True, "files": {"pkg_core/src/lib.pion": core_body_err}})
+assert r_he_t["ok"] is False
+assert (r_he_t["ok"], norm_diags(r_he_t["diagnostics"], ws)) == cold_ws(
+    {"pkg_core/src/lib.pion": core_body_err}, include_tests=True, cas_tag="he_t")
+expected_traces.append(("ws-inc", {"dirty": 3, "parse_calls": 1}))
+
+# `include_types: true` + 3-state `filter_files`
+r_ty_all, _ = rpc(srv, {"id": "ty_all", "include_types": True})
+assert r_ty_all["ok"] is True
+ty_files = sorted(f["file"] for f in r_ty_all["types"])
+assert ty_files == ["pkg_app/src/main.pion", "pkg_core/src/lib.pion", "pkg_mid/src/lib.pion"], ty_files
+ty_all_trace_idx = len(expected_traces)
+expected_traces.append(("ws-inc", {}))
+
+r_ty_rep, _ = rpc(srv, {"id": "ty_rep", "include_types": True})
+assert r_ty_rep == r_ty_all or r_ty_rep["types"] == r_ty_all["types"]
+expected_traces.append(("ws-unchanged", {"checked_pkgs": 0}))
+
+r_ty_empty, _ = rpc(srv, {"id": "ty_empty", "include_types": True, "filter_files": []})
+assert r_ty_empty["ok"] is True and r_ty_empty["types"] == []
+expected_traces.append(("ws-inc", {}))
+
+r_ty_one, _ = rpc(srv, {"id": "ty_one", "include_types": True, "filter_files": ["pkg_mid/src/lib.pion"]})
+assert r_ty_one["ok"] is True and [f["file"] for f in r_ty_one["types"]] == ["pkg_mid/src/lib.pion"]
+expected_traces.append(("ws-inc", {}))
+
+# Security & protocol validation
+bad_paths = [
+    "../escape.pion",
+    "/abs/lib.pion",
+    "pkg_core/src/",
+    "C:/pkg_core/src/lib.pion",
+    "pkg_core\\src\\lib.pion",
+    "pkg_core/pion.toml",
+    "pkg_core//src/lib.pion",
+    "unknown_pkg/src/lib.pion",
+]
+for bp in bad_paths:
+    rb, _ = rpc(srv, {"id": "bp", "files": {bp: "fn x() -> Int { 1 }\n"}})
+    assert rb["ok"] is False and "protocol_error" in rb, f"expected protocol_error for {bp}, got {rb}"
+
+# Case-insensitive collisions (prod & test_only when include_tests=true)
+r_ci_p, _ = rpc(srv, {"id": "cip", "files": {"pkg_core/src/LIB.pion": core_base}})
+assert r_ci_p["ok"] is False and "protocol_error" in r_ci_p, r_ci_p
+r_ci_d, _ = rpc(srv, {"id": "cid", "include_tests": True, "files": {"pkg_dev/src/LIB.pion": 'pub fn dev_expect() -> Int { 1 }\n'}})
+assert r_ci_d["ok"] is False and "protocol_error" in r_ci_d, r_ci_d
+
+# Atomic reload: broken pion.toml retains old snapshot
+orig_toml = open(os.path.join(ws, "pion.toml")).read()
+write_file(os.path.join(ws, "pion.toml"), "invalid toml [[[")
+r_rbad, _ = rpc(srv, {"id": "rbad", "reload": True})
+assert r_rbad["ok"] is False and "protocol_error" in r_rbad
+r_after_rbad, _ = rpc(srv, {"id": "after_rbad"})
+assert r_after_rbad["ok"] is True
+expected_traces.append(("ws-unchanged", {"checked_pkgs": 0}))
+
+# Atomic reload: switching virtual workspace -> single package must fail & retain snapshot
+write_file(os.path.join(ws, "pion.toml"), '[package]\nname = "single"\nversion = "0.1.0"\n')
+r_rmode, _ = rpc(srv, {"id": "rmode", "reload": True})
+assert r_rmode["ok"] is False and "protocol_error" in r_rmode, r_rmode
+r_after_rmode, _ = rpc(srv, {"id": "after_rmode"})
+assert r_after_rmode["ok"] is True
+expected_traces.append(("ws-unchanged", {"checked_pkgs": 0}))
+
+# Reload adding member `pkg_extra` with a type error
+write_file(os.path.join(ws, "pkg_extra", "pion.toml"), '[package]\nname = "pkg_extra"\nversion = "0.1.0"\n')
+write_file(os.path.join(ws, "pkg_extra", "src", "lib.pion"), 'pub fn ex() -> Int { "not_int" }\n')
+write_file(os.path.join(ws, "pion.toml"),
+           '[workspace]\nmembers = ["pkg_core", "pkg_mid", "pkg_app", "pkg_extra"]\n')
+r_radd, _ = rpc(srv, {"id": "radd", "reload": True})
+assert r_radd["ok"] is True and r_radd["reloaded"] is True
+r_radd_chk, _ = rpc(srv, {"id": "radd_chk"})
+assert r_radd_chk["ok"] is False and any("pkg_extra" in d.get("file", "") for d in r_radd_chk["diagnostics"]), r_radd_chk
+expected_traces.append(("ws-inc", {"pkgs": 4}))
+
+r_radd_fix, _ = rpc(srv, {"id": "radd_fix", "files": {"pkg_extra/src/lib.pion": "pub fn ex() -> Int { 7 }\n"}})
+assert r_radd_fix["ok"] is True
+expected_traces.append(("ws-inc", {"dirty": 1, "checked_pkgs": 1}))
+
+# Reload removing member `pkg_extra` -> overlay rejected as unknown package
+write_file(os.path.join(ws, "pion.toml"), orig_toml)
+r_rrm, _ = rpc(srv, {"id": "rrm", "reload": True})
+assert r_rrm["ok"] is True and r_rrm["reloaded"] is True
+r_rrm_bad, _ = rpc(srv, {"id": "rrm_bad", "files": {"pkg_extra/src/lib.pion": "pub fn ex() -> Int { 7 }\n"}})
+assert r_rrm_bad["ok"] is False and "protocol_error" in r_rrm_bad, r_rrm_bad
+
+rpc(srv, {"quit": True})
+assert srv.wait(timeout=15) == 0
+traces = parse_ws_traces(srv.stderr.read())
+assert len(traces) == len(expected_traces), f"trace count {len(traces)} != {len(expected_traces)}\n{traces}"
+for idx, (got, (want_path, want_kv)) in enumerate(zip(traces, expected_traces)):
+    assert got["path"] == want_path, f"trace {idx}: expected {want_path}, got {got['raw']}"
+    for k, v in want_kv.items():
+        assert got.get(k) == v, f"trace {idx}: expected {k}={v}, got {got['raw']}"
+# P2-3: `include_types: true` query work must be accounted in trace counts.
+assert traces[ty_all_trace_idx]["checked_files"] >= 3, traces[ty_all_trace_idx]
+assert traces[ty_all_trace_idx]["body_checked"] >= 1, traces[ty_all_trace_idx]
+
+# (3) Live embed_reqs re-read/flip in whole-workspace mode
+emb_ws = os.path.join(root, "emb_ws")
+write_file(os.path.join(emb_ws, "pion.toml"), '[workspace]\nmembers = ["e_core", "e_app"]\n')
+write_file(os.path.join(emb_ws, "e_core", "pion.toml"), '[package]\nname = "e_core"\nversion = "0.1.0"\n')
+write_file(os.path.join(emb_ws, "e_core", "src", "lib.pion"),
+           'let DATA : String = include_str("t.txt")\npub fn dlen() -> Int { DATA.length() }\n')
+write_file(os.path.join(emb_ws, "e_core", "src", "t.txt"), "hello\n")
+write_file(os.path.join(emb_ws, "e_app", "pion.toml"),
+           '[package]\nname = "e_app"\nversion = "0.1.0"\n\n[dependencies]\ne_core = { path = "../e_core" }\n')
+write_file(os.path.join(emb_ws, "e_app", "src", "main.pion"),
+           'import "e_core" as ec\nfn main() -> Int { ec::dlen() }\n')
+
+s_emb = subprocess.Popen(
+    [pionc, "check", "--server", emb_ws],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    text=True, env=dict(os.environ, PION_CACHE_DIR=os.path.join(root, "cas_emb")),
+)
+assert rpc(s_emb, {"id": "e0"})[0]["ok"] is True
+assert rpc(s_emb, {"id": "e1"})[0]["ok"] is True
+os.remove(os.path.join(emb_ws, "e_core", "src", "t.txt"))
+re2, _ = rpc(s_emb, {"id": "e2"})
+assert re2["ok"] is False and len(re2["diagnostics"]) > 0, re2
+# Repeat while still missing -> still returns error
+re3, _ = rpc(s_emb, {"id": "e3"})
+assert re3["ok"] is False and re3["diagnostics"] == re2["diagnostics"], (re2, re3)
+# Compare with cold check
+p_ecold = subprocess.run([pionc, "check", "--workspace", "--json"], cwd=emb_ws,
+                         capture_output=True, text=True,
+                         env=dict(os.environ, PION_CACHE_DIR=os.path.join(root, "cas_emb_cold")))
+assert norm_diags(re2["diagnostics"], emb_ws) == norm_diags(json.loads(p_ecold.stdout)["diagnostics"], emb_ws)
+# Restore t.txt -> ok again
+write_file(os.path.join(emb_ws, "e_core", "src", "t.txt"), "hello again\n")
+assert rpc(s_emb, {"id": "e4"})[0]["ok"] is True
+rpc(s_emb, {"quit": True})
+assert s_emb.wait(timeout=15) == 0
+
+print("  whole-workspace check --server (cutoff, parity, dev-deps, types, reload, embed, security): OK")
+PY
+
+# 1e. Whole-workspace regression matrix: @pion-absent + errored-entry dep-gen invalidation,
+#     test/target/subpkg overlay filtering, lazy dev-dependency loading, test-stage failure
+#     propagation, directory-first source ordering, prebuilt validation, empty-CAS reload pin
+#     cleanup, external path deps under include_types, on-disk baseline case collisions,
+#     hybrid root vs pure virtual workspace boundary, and W_DUPLICATE_PACKAGE split warnings.
+python3 -S - "$PIONC" "$TMP_DIR" <<'PY'
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+pionc = sys.argv[1]
+root = os.path.abspath(os.path.join(sys.argv[2], "ws_server_r2"))
+if os.path.exists(root):
+    shutil.rmtree(root)
+os.makedirs(root, exist_ok=True)
+
+
+def wf(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def norm_obj(obj, d):
+    s = json.dumps(obj, separators=(",", ":"))
+    for prefix in (os.path.realpath(d), d):
+        s = s.replace(prefix + "/", "<WS>/").replace(prefix, "<WS>")
+    return s
+
+
+def start_srv(ws_dir, cas_dir, extra=None, trace=False):
+    env = dict(os.environ, PION_CACHE_DIR=cas_dir)
+    if trace:
+        env["PION_CHECK_SERVER_TRACE"] = "1"
+    return subprocess.Popen(
+        [pionc, "check", "--server"] + (extra or []) + [ws_dir],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+
+
+def parse_ws_traces(stderr_text):
+    out = []
+    for line in stderr_text.splitlines():
+        if line.startswith("[check-server] ws-"):
+            rec = {"raw": line}
+            for k, v in re.findall(r"(\w+)=(\d+)", line):
+                rec[k] = int(v)
+            out.append(rec)
+    return out
+
+
+def rpc(proc, obj):
+    proc.stdin.write(json.dumps(obj) + "\n")
+    proc.stdin.flush()
+    raw = proc.stdout.readline()
+    assert raw, f"server exited early: {proc.stderr.read()}"
+    return json.loads(raw)
+
+
+def cold(ws_dir, cas_dir, include_tests=False):
+    if os.path.exists(cas_dir):
+        shutil.rmtree(cas_dir)
+    cmd = [pionc, "check", "--workspace", "--json"]
+    if include_tests:
+        cmd.append("--include-tests")
+    p = subprocess.run(cmd, cwd=ws_dir, capture_output=True, text=True,
+                       env=dict(os.environ, PION_CACHE_DIR=cas_dir))
+    doc = json.loads(p.stdout)
+    return doc["ok"], norm_obj(doc["diagnostics"], ws_dir), doc.get("warnings", [])
+
+
+def stop_srv(proc):
+    rpc(proc, {"quit": True})
+    assert proc.wait(timeout=15) == 0
+
+
+# P0: @pion-absent revalidation + errored-entry dep-gen invalidation (both prod & test, cold & CAS-warmed).
+for warm in (False, True):
+    tag = "warm" if warm else "cold"
+    p0_ws = os.path.join(root, f"p0_{tag}")
+    p0_cas = os.path.join(root, f"cas_p0_{tag}")
+    dep_clean = "pub fn pad1() -> Int { 1 }\n"
+    dep_inh_1 = dep_clean + "fn m_inh() -> Int { 1 }\n"
+    dep_inh_2 = dep_clean + "\n\nfn m_inh() -> Int { 1 }\n"
+    dep_tst_1 = dep_clean + "fn m_test() -> Int { 1 }\n"
+    dep_tst_2 = dep_clean + "\n\nfn m_test() -> Int { 1 }\n"
+
+    wf(os.path.join(p0_ws, "pion.toml"), '[workspace]\nmembers = ["dep", "client"]\n')
+    wf(os.path.join(p0_ws, "dep", "pion.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\n')
+    wf(os.path.join(p0_ws, "dep", "src", "lib.pion"), dep_clean)
+    wf(os.path.join(p0_ws, "client", "pion.toml"),
+       '[package]\nname = "client"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n')
+    wf(os.path.join(p0_ws, "client", "src", "lib.pion"),
+       'import "dep" as L1\npub struct L1 { n : Int }\npub fn L1::m_inh() -> Int { 7 }\n'
+       'pub fn use_p() -> Int { L1::m_inh() + L1::pad1() }\n')
+    wf(os.path.join(p0_ws, "client", "tests", "t_test.pion"),
+       'import "dep" as LT\npub struct LT { n : Int }\npub fn LT::m_test() -> Int { 7 }\n'
+       'test "t_abs" { debug_assert(LT::m_test() == 7, "ok") }\n')
+
+    if warm:
+        ok_w, _, _ = cold(p0_ws, p0_cas, include_tests=True)
+        assert ok_w is True
+
+    s0 = start_srv(p0_ws, p0_cas, trace=warm)
+    assert rpc(s0, {"id": "a0"})["ok"] is True
+    assert rpc(s0, {"id": "a1", "include_tests": True})["ok"] is True
+
+    # Prod: clean -> add private fn -> move down 2 lines (updates fix-it line!) -> remove recovers
+    for label, src, want_ok in [
+        ("inh1", dep_inh_1, False),
+        ("inh2", dep_inh_2, False),
+        ("inh_clean", dep_clean, True),
+    ]:
+        r = rpc(s0, {"id": label, "files": {"dep/src/lib.pion": src}})
+        assert r["ok"] is want_ok, (tag, label, r)
+        if not want_ok:
+            assert any(d["code"] == "E_PRIVATE_SYMBOL" for d in r["diagnostics"]), (tag, label, r)
+        cw = os.path.join(root, f"p0_cw_{tag}_{label}")
+        shutil.copytree(p0_ws, cw)
+        wf(os.path.join(cw, "dep", "src", "lib.pion"), src)
+        cok, cdiags, _ = cold(cw, os.path.join(root, f"cas_cw_{tag}_{label}"))
+        assert (r["ok"], norm_obj(r["diagnostics"], p0_ws)) == (cok, cdiags), (tag, label, r["diagnostics"], cdiags)
+        shutil.rmtree(cw)
+
+    # Test: clean -> add private fn -> move down 2 lines -> remove recovers
+    for label, src, want_ok in [
+        ("tst1", dep_tst_1, False),
+        ("tst2", dep_tst_2, False),
+        ("tst_clean", dep_clean, True),
+    ]:
+        r = rpc(s0, {"id": label, "include_tests": True, "files": {"dep/src/lib.pion": src}})
+        assert r["ok"] is want_ok, (tag, label, r)
+        if not want_ok:
+            assert any(d["code"] == "E_PRIVATE_SYMBOL" for d in r["diagnostics"]), (tag, label, r)
+        cw = os.path.join(root, f"p0_cw_{tag}_{label}")
+        shutil.copytree(p0_ws, cw)
+        wf(os.path.join(cw, "dep", "src", "lib.pion"), src)
+        cok, cdiags, _ = cold(cw, os.path.join(root, f"cas_cw_{tag}_{label}"), include_tests=True)
+        assert (r["ok"], norm_obj(r["diagnostics"], p0_ws)) == (cok, cdiags), (tag, label, r["diagnostics"], cdiags)
+        shutil.rmtree(cw)
+
+    stop_srv(s0)
+    if warm:
+        p0_traces = parse_ws_traces(s0.stderr.read())
+        assert len(p0_traces) >= 2, p0_traces
+        assert p0_traces[0]["checked_pkgs"] == 0 and p0_traces[0]["parse_calls"] == 0, p0_traces[0]
+print("  P0 @pion-absent & errored dep-gen invalidation (prod+test, cold+CAS): OK")
+
+# P1-1: test overlay misclassification, [targets] filtering, and nested subpackage pion.toml.
+p1_ws = os.path.join(root, "p1_cls")
+wf(os.path.join(p1_ws, "pion.toml"), '[workspace]\nmembers = ["p1"]\n')
+wf(os.path.join(p1_ws, "p1", "pion.toml"),
+   '[package]\nname = "p1"\nversion = "0.1.0"\n\n[targets]\n"src/lib.pion" = ["native"]\n"src/other_os.pion" = ["wasm32"]\n')
+wf(os.path.join(p1_ws, "p1", "src", "lib.pion"), "pub fn ok_fn() -> Int { 1 }\n")
+wf(os.path.join(p1_ws, "p1", "src", "other_os.pion"), "pub fn wasm_only() -> Int { 1 }\n")
+wf(os.path.join(p1_ws, "p1", "src", "plain_file"), "not a directory\n")
+wf(os.path.join(p1_ws, "p1", "src", "sub", "pion.toml"), '[package]\nname = "sub"\nversion = "0.1.0"\n')
+wf(os.path.join(p1_ws, "p1", "src", "sub", "bad.pion"), 'pub fn bad() -> Int { "no" }\n')
+
+s1 = start_srv(p1_ws, os.path.join(root, "cas_p1"))
+assert rpc(s1, {"id": "p1_0"})["ok"] is True
+r_p1_off = rpc(s1, {
+    "id": "p1_off",
+    "include_tests": False,
+    "files": {
+        "p1/tests/extra_test.pion": 'test "bad" { let x : Int = "oops" }\n',
+        "p1/src/extra_test.pion": 'test "bad2" { let y : Int = "oops" }\n',
+        "p1/src/other_os.pion": 'pub fn wrong_target() -> Int { "oops" }\n',
+        "p1/src/plain_file/bad.pion": 'pub fn file_prefix_bad() -> Int { "oops" }\n',
+        "p1/src/sub/bad.pion": 'pub fn sub_bad() -> Int { "oops" }\n',
+    },
+})
+assert r_p1_off["ok"] is True, r_p1_off
+r_p1_on_ign = rpc(s1, {
+    "id": "p1_on_ign",
+    "include_tests": True,
+    "files": {
+        "p1/src/other_os.pion": 'pub fn wrong_target() -> Int { "oops" }\n',
+        "p1/src/sub/bad.pion": 'pub fn sub_bad() -> Int { "oops" }\n',
+    },
+})
+assert r_p1_on_ign["ok"] is True, r_p1_on_ign
+r_p1_on_tst = rpc(s1, {
+    "id": "p1_on_tst",
+    "include_tests": True,
+    "files": {"p1/tests/extra_test.pion": 'test "bad" { let x : Int = "oops" }\n'},
+})
+assert r_p1_on_tst["ok"] is False and len(r_p1_on_tst["diagnostics"]) > 0, r_p1_on_tst
+# P2-2: `removed` on inactive `[targets]` file is rejected; active `[targets]` file removal/omission works.
+r_p1_rem_inact = rpc(s1, {"id": "p1_rem_inact", "removed": ["p1/src/other_os.pion"]})
+assert r_p1_rem_inact["ok"] is False and "protocol_error" in r_p1_rem_inact, r_p1_rem_inact
+assert rpc(s1, {"id": "p1_rem_act", "removed": ["p1/src/lib.pion"]})["ok"] is True
+assert rpc(s1, {"id": "p1_fr_omit", "full_replace": True, "files": {"p1/src/alt.pion": "pub fn alt() -> Int { 2 }\n"}})["ok"] is True
+stop_srv(s1)
+print("  P1-1 test/target/subpackage overlay classification: OK")
+
+# P1-2: mode-0 production load isolates broken [dev-dependencies] to include_tests: true.
+p2_ws = os.path.join(root, "p1_devbroken")
+wf(os.path.join(p2_ws, "pion.toml"), '[workspace]\nmembers = ["m_app"]\n')
+wf(os.path.join(p2_ws, "m_app", "pion.toml"),
+   '[package]\nname = "m_app"\nversion = "0.1.0"\n\n[dev-dependencies]\nmissing_dev = { path = "../does_not_exist" }\n')
+wf(os.path.join(p2_ws, "m_app", "src", "lib.pion"), "pub fn m() -> Int { 42 }\n")
+s2 = start_srv(p2_ws, os.path.join(root, "cas_p2"))
+assert rpc(s2, {"id": "p2_0"})["ok"] is True
+assert rpc(s2, {"id": "p2_rel", "reload": True})["ok"] is True
+r_p2_t = rpc(s2, {"id": "p2_t", "include_tests": True})
+assert r_p2_t["ok"] is False and "protocol_error" in r_p2_t, r_p2_t
+assert rpc(s2, {"id": "p2_after"})["ok"] is True
+stop_srv(s2)
+print("  P1-2 lazy mode-2 test graph (broken dev-deps don't block prod): OK")
+
+# P1-3: test-stage failure propagation (upstream test error skips downstream test).
+p3_ws = os.path.join(root, "p1_tprop")
+u_bad_t = 'test "u_bad" { let x : Int = "bad" }\n'
+u_ok_t = 'test "u_ok" { debug_assert(u_fn() == 1, "u") }\n'
+d_bad_t = 'test "d_bad" { let y : Int = "bad" }\n'
+wf(os.path.join(p3_ws, "pion.toml"), '[workspace]\nmembers = ["u", "d"]\n')
+wf(os.path.join(p3_ws, "u", "pion.toml"), '[package]\nname = "u"\nversion = "0.1.0"\n')
+wf(os.path.join(p3_ws, "u", "src", "lib.pion"), "pub fn u_fn() -> Int { 1 }\n")
+wf(os.path.join(p3_ws, "u", "tests", "u_test.pion"), u_bad_t)
+wf(os.path.join(p3_ws, "d", "pion.toml"),
+   '[package]\nname = "d"\nversion = "0.1.0"\n\n[dependencies]\nu = { path = "../u" }\n')
+wf(os.path.join(p3_ws, "d", "src", "lib.pion"), 'import "u" as u\npub fn d_fn() -> Int { u::u_fn() }\n')
+wf(os.path.join(p3_ws, "d", "tests", "d_test.pion"), d_bad_t)
+s3 = start_srv(p3_ws, os.path.join(root, "cas_p3"))
+assert rpc(s3, {"id": "p3_prod"})["ok"] is True
+c3_ok, c3_diags, _ = cold(p3_ws, os.path.join(root, "cas_p3_cold"), include_tests=True)
+r_p3_miss = rpc(s3, {"id": "p3_miss", "include_tests": True})
+r_p3_hit = rpc(s3, {"id": "p3_hit", "include_tests": True})
+assert r_p3_miss["ok"] is False and (r_p3_miss["ok"], norm_obj(r_p3_miss["diagnostics"], p3_ws)) == (c3_ok, c3_diags), (r_p3_miss, c3_diags)
+assert (r_p3_hit["ok"], norm_obj(r_p3_hit["diagnostics"], p3_ws)) == (c3_ok, c3_diags), (r_p3_hit, c3_diags)
+assert not any("d_test.pion" in d.get("file", "") for d in r_p3_miss["diagnostics"]), r_p3_miss
+# Trigger test cache hit path explicitly and compare full diagnostics with cold CLI.
+r_p3_alt = rpc(s3, {"id": "p3_alt", "include_tests": True, "files": {"d/tests/d_test.pion": d_bad_t + "\n"}})
+assert (r_p3_alt["ok"], norm_obj(r_p3_alt["diagnostics"], p3_ws)) == (c3_ok, c3_diags), (r_p3_alt, c3_diags)
+# Fix upstream test -> downstream test error now surfaces (and matches cold CLI).
+c3_fix_ws = os.path.join(root, "p1_tprop_fix")
+shutil.copytree(p3_ws, c3_fix_ws)
+wf(os.path.join(c3_fix_ws, "u", "tests", "u_test.pion"), u_ok_t)
+c3f_ok, c3f_diags, _ = cold(c3_fix_ws, os.path.join(root, "cas_p3f_cold"), include_tests=True)
+r_p3_fix = rpc(s3, {"id": "p3_fix", "include_tests": True, "files": {"u/tests/u_test.pion": u_ok_t}})
+assert r_p3_fix["ok"] is False and (r_p3_fix["ok"], norm_obj(r_p3_fix["diagnostics"], p3_ws)) == (c3f_ok, c3f_diags), (r_p3_fix, c3f_diags)
+assert any("d_test.pion" in d.get("file", "") for d in r_p3_fix["diagnostics"]), r_p3_fix
+shutil.rmtree(c3_fix_ws)
+stop_srv(s3)
+print("  P1-3 test-stage failure propagation (miss & hit paths): OK")
+
+# P1-4: directory-first recursive file order (`src/z.pion` precedes `src/a/b.pion`).
+p4_ws = os.path.join(root, "p1_order")
+wf(os.path.join(p4_ws, "pion.toml"), '[workspace]\nmembers = ["ord"]\n')
+wf(os.path.join(p4_ws, "ord", "pion.toml"), '[package]\nname = "ord"\nversion = "0.1.0"\n')
+wf(os.path.join(p4_ws, "ord", "src", "z.pion"), "pub struct S { x : Int }\n")
+wf(os.path.join(p4_ws, "ord", "src", "a", "b.pion"), "pub struct S { y : Int }\n")
+c4_ok, c4_diags, _ = cold(p4_ws, os.path.join(root, "cas_p4_cold"))
+s4 = start_srv(p4_ws, os.path.join(root, "cas_p4"))
+r_p4 = rpc(s4, {"id": "p4_0"})
+assert r_p4["ok"] is False and (r_p4["ok"], norm_obj(r_p4["diagnostics"], p4_ws)) == (c4_ok, c4_diags), (r_p4, c4_diags)
+assert any(d["code"] == "E_DUP_DEF" and d.get("file", "").endswith("src/a/b.pion") for d in r_p4["diagnostics"]), r_p4
+stop_srv(s4)
+print("  P1-4 directory-first recursive source order (`src/z.pion` before `src/a/b.pion`): OK")
+
+# P1-5: drv_prebuilt_checked on startup & atomic reload.
+p5_ws = os.path.join(root, "p1_prebuilt")
+wf(os.path.join(p5_ws, "pion.toml"), '[workspace]\nmembers = ["app"]\n')
+wf(os.path.join(p5_ws, "app", "pion.toml"), '[package]\nname = "app"\nversion = "0.1.0"\n')
+wf(os.path.join(p5_ws, "app", "src", "lib.pion"), "pub fn ok() -> Int { 1 }\n")
+s5 = start_srv(p5_ws, os.path.join(root, "cas_p5"))
+assert rpc(s5, {"id": "p5_0"})["ok"] is True
+wf(os.path.join(p5_ws, "app", "pion.toml"),
+   '[package]\nname = "app"\nversion = "0.1.0"\n\n[link.dep.zll]\nprebuilt = "stat"\n')
+r_p5_rel = rpc(s5, {"id": "p5_rel", "reload": True})
+assert r_p5_rel["ok"] is False and "E_PREBUILT_SELECT" in r_p5_rel.get("protocol_error", ""), r_p5_rel
+assert rpc(s5, {"id": "p5_keep"})["ok"] is True
+stop_srv(s5)
+p5_start = subprocess.run([pionc, "check", "--server", p5_ws], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True,
+                          env=dict(os.environ, PION_CACHE_DIR=os.path.join(root, "cas_p5_s")))
+assert p5_start.returncode != 0 and "E_PREBUILT_SELECT" in p5_start.stderr, (p5_start.returncode, p5_start.stderr)
+print("  P1-5 drv_prebuilt_checked on startup and atomic reload: OK")
+
+# P1-6: empty CAS + repeated reload must not leak `.pin.lock` fds.
+p6_ws = os.path.join(root, "p1_pinleak")
+p6_cas = os.path.join(root, "cas_p6_empty")
+wf(os.path.join(p6_ws, "pion.toml"), '[workspace]\nmembers = ["a"]\n')
+wf(os.path.join(p6_ws, "a", "pion.toml"), '[package]\nname = "a"\nversion = "0.1.0"\n')
+wf(os.path.join(p6_ws, "a", "src", "lib.pion"), "pub fn a() -> Int { 1 }\n")
+s6 = start_srv(p6_ws, p6_cas)
+for ri in range(4):
+    assert rpc(s6, {"id": f"r{ri}", "reload": True})["ok"] is True
+fd_dir = f"/proc/{s6.pid}/fd"
+if os.path.isdir(fd_dir):
+    leaked = []
+    for name in os.listdir(fd_dir):
+        try:
+            tgt = os.readlink(os.path.join(fd_dir, name))
+            if ".pin.lock" in tgt:
+                leaked.append(tgt)
+        except OSError:
+            pass
+    assert leaked == [], f"leaked .pin.lock fds: {leaked}"
+stop_srv(s6)
+print("  P1-6 empty-CAS repeated reload closes .pin.lock fd: OK")
+
+# P1-7: two external path deps outside workspace root don't collide in include_types.
+p7_ext1 = os.path.join(root, "ext1")
+p7_ext2 = os.path.join(root, "ext2")
+p7_ws = os.path.join(root, "p1_extws")
+wf(os.path.join(p7_ext1, "pion.toml"), '[package]\nname = "ext1"\nversion = "0.1.0"\n')
+wf(os.path.join(p7_ext1, "src", "lib.pion"), "pub fn e1() -> Int { 1 }\n")
+wf(os.path.join(p7_ext2, "pion.toml"), '[package]\nname = "ext2"\nversion = "0.1.0"\n')
+wf(os.path.join(p7_ext2, "src", "lib.pion"), "pub fn e2() -> Int { 2 }\n")
+wf(os.path.join(p7_ws, "pion.toml"), '[workspace]\nmembers = ["app"]\n')
+wf(os.path.join(p7_ws, "app", "pion.toml"),
+   '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\next1 = { path = "../../ext1" }\next2 = { path = "../../ext2" }\n')
+wf(os.path.join(p7_ws, "app", "src", "main.pion"),
+   'import "ext1" as e1\nimport "ext2" as e2\nfn main() -> Int { e1::e1() + e2::e2() }\n')
+s7 = start_srv(p7_ws, os.path.join(root, "cas_p7"))
+r_p7 = rpc(s7, {"id": "p7_ty", "include_types": True})
+assert r_p7["ok"] is True and [f["file"] for f in r_p7["types"]] == ["app/src/main.pion"], r_p7
+wf(os.path.join(p7_ext1, "src", "lib.pion"), 'pub fn e1() -> Int { "bad" }\n')
+assert rpc(s7, {"id": "p7_rel", "reload": True})["ok"] is True
+r_p7_err = rpc(s7, {"id": "p7_err", "include_types": True})
+assert r_p7_err["ok"] is False and any("ext1" in d.get("file", "") for d in r_p7_err["diagnostics"]), r_p7_err
+assert [f["file"] for f in r_p7_err["types"]] == ["app/src/main.pion"], r_p7_err
+stop_srv(s7)
+print("  P1-7 external path deps excluded from include_types while still checked: OK")
+
+# P1-8 + R3 P1-5 + R4 P1-1: single-file overlay collision runs unconditionally on all volumes;
+# two-file on-disk collision runs when the volume is case-sensitive.
+probe_dir = os.path.join(root, "case_probe")
+os.makedirs(probe_dir, exist_ok=True)
+wf(os.path.join(probe_dir, "A.txt"), "1")
+wf(os.path.join(probe_dir, "a.txt"), "2")
+is_case_sensitive = open(os.path.join(probe_dir, "A.txt")).read() == "1"
+
+p8_one = os.path.join(root, "p1_case_one")
+wf(os.path.join(p8_one, "pion.toml"), '[workspace]\nmembers = ["ci"]\n')
+wf(os.path.join(p8_one, "ci", "pion.toml"), '[package]\nname = "ci"\nversion = "0.1.0"\n')
+wf(os.path.join(p8_one, "ci", "src", "A.pion"), "pub fn a() -> Int { 1 }\n")
+s8o = start_srv(p8_one, os.path.join(root, "cas_p8_one"))
+r_p8o_bad = rpc(s8o, {"id": "p8o_bad", "files": {"ci/src/a.pion": "pub fn b() -> Int { 2 }\n"}})
+assert r_p8o_bad["ok"] is False and "case-insensitive path collision" in r_p8o_bad.get("protocol_error", ""), r_p8o_bad
+# Same-frame `removed` + `files` with colliding spellings must fail with protocol_error (SPEC §5.7).
+r_p8o_both = rpc(s8o, {"id": "p8o_both", "removed": ["ci/src/A.pion"], "files": {"ci/src/a.pion": "pub fn b() -> Int { 2 }\n"}})
+assert r_p8o_both["ok"] is False and "protocol_error" in r_p8o_both, r_p8o_both
+assert rpc(s8o, {"id": "p8o_rem", "removed": ["ci/src/A.pion"]})["ok"] is True
+assert rpc(s8o, {"id": "p8o_fr", "full_replace": True, "files": {"ci/src/a.pion": "pub fn b() -> Int { 2 }\n"}})["ok"] is True
+stop_srv(s8o)
+
+if is_case_sensitive:
+    p8_ws = os.path.join(root, "p1_case")
+    wf(os.path.join(p8_ws, "pion.toml"), '[workspace]\nmembers = ["ci"]\n')
+    wf(os.path.join(p8_ws, "ci", "pion.toml"), '[package]\nname = "ci"\nversion = "0.1.0"\n')
+    wf(os.path.join(p8_ws, "ci", "src", "A.pion"), "pub fn a() -> Int { 1 }\n")
+    wf(os.path.join(p8_ws, "ci", "src", "a.pion"), "pub fn b() -> Int { 2 }\n")
+    s8 = start_srv(p8_ws, os.path.join(root, "cas_p8"))
+    r_p8_bad = rpc(s8, {"id": "p8_bad"})
+    assert r_p8_bad["ok"] is False and "case-insensitive path collision" in r_p8_bad.get("protocol_error", ""), r_p8_bad
+    assert rpc(s8, {"id": "p8_rem", "removed": ["ci/src/A.pion"]})["ok"] is True
+    assert rpc(s8, {"id": "p8_fr", "full_replace": True, "files": {"ci/src/a.pion": "pub fn b() -> Int { 2 }\n"}})["ok"] is True
+    stop_srv(s8)
+print(f"  P1-8 case-insensitive collision (case_sensitive={is_case_sensitive}): OK")
+
+# P2-1: hybrid [package]+[workspace] root keeps single-package mode; virtual workspace covers non-default-members.
+p9_hyb = os.path.join(root, "p2_hybrid")
+wf(os.path.join(p9_hyb, "pion.toml"),
+   '[package]\nname = "hroot"\nversion = "0.1.0"\n\n[workspace]\nmembers = ["m1"]\n')
+wf(os.path.join(p9_hyb, "src", "main.pion"), "fn main() -> Int { 0 }\n")
+wf(os.path.join(p9_hyb, "m1", "pion.toml"), '[package]\nname = "m1"\nversion = "0.1.0"\n')
+wf(os.path.join(p9_hyb, "m1", "src", "lib.pion"), 'pub fn m() -> Int { "bad" }\n')
+s9h = start_srv(p9_hyb, os.path.join(root, "cas_p9h"))
+r_p9h = rpc(s9h, {"id": "h0", "include_types": True})
+assert r_p9h["ok"] is True and [f["file"] for f in r_p9h["types"]] == ["src/main.pion"], r_p9h
+stop_srv(s9h)
+
+p9_dm = os.path.join(root, "p2_defmem")
+wf(os.path.join(p9_dm, "pion.toml"),
+   '[workspace]\nmembers = ["a", "b"]\ndefault-members = ["a"]\n')
+wf(os.path.join(p9_dm, "a", "pion.toml"), '[package]\nname = "a"\nversion = "0.1.0"\n')
+wf(os.path.join(p9_dm, "a", "src", "lib.pion"), "pub fn a() -> Int { 1 }\n")
+wf(os.path.join(p9_dm, "b", "pion.toml"), '[package]\nname = "b"\nversion = "0.1.0"\n')
+wf(os.path.join(p9_dm, "b", "src", "lib.pion"), 'pub fn b() -> Int { "bad" }\n')
+c9_ok, c9_diags, _ = cold(p9_dm, os.path.join(root, "cas_p9dm_cold"))
+s9d = start_srv(p9_dm, os.path.join(root, "cas_p9dm"))
+r_p9d = rpc(s9d, {"id": "dm0"})
+assert r_p9d["ok"] is False and (r_p9d["ok"], norm_obj(r_p9d["diagnostics"], p9_dm)) == (c9_ok, c9_diags), (r_p9d, c9_diags)
+stop_srv(s9d)
+print("  P2-1 hybrid root boundary & default-members parity with --workspace: OK")
+
+# P2-2: W_DUPLICATE_PACKAGE split between prod and test views.
+p10_ws = os.path.join(root, "p2_dupwarn")
+wf(os.path.join(p10_ws, "pion.toml"), '[workspace]\nmembers = ["app"]\n')
+wf(os.path.join(p10_ws, "v1", "pion.toml"), '[package]\nname = "dup"\nversion = "0.1.0"\n')
+wf(os.path.join(p10_ws, "v1", "src", "lib.pion"), "pub fn v() -> Int { 1 }\n")
+wf(os.path.join(p10_ws, "v2", "pion.toml"), '[package]\nname = "dup"\nversion = "0.2.0"\n')
+wf(os.path.join(p10_ws, "v2", "src", "lib.pion"), "pub fn v() -> Int { 2 }\n")
+wf(os.path.join(p10_ws, "sub", "pion.toml"),
+   '[package]\nname = "sub"\nversion = "0.1.0"\n\n[dependencies]\ndup = { path = "../v2" }\n')
+wf(os.path.join(p10_ws, "sub", "src", "lib.pion"), 'import "dup" as d\npub fn s() -> Int { d::v() }\n')
+wf(os.path.join(p10_ws, "helper", "pion.toml"),
+   '[package]\nname = "helper"\nversion = "0.1.0"\n\n[dependencies]\ndup = { path = "../v1" }\nsub = { path = "../sub" }\n')
+wf(os.path.join(p10_ws, "helper", "src", "lib.pion"),
+   'import "dup" as d\nimport "sub" as s\npub fn h() -> Int { d::v() + s::s() }\n')
+wf(os.path.join(p10_ws, "app", "pion.toml"),
+   '[package]\nname = "app"\nversion = "0.1.0"\n\n[dev-dependencies]\nhelper = { path = "../helper" }\n')
+wf(os.path.join(p10_ws, "app", "src", "lib.pion"), "pub fn a() -> Int { 1 }\n")
+wf(os.path.join(p10_ws, "app", "tests", "a_test.pion"),
+   'import "helper" as h\ntest "ok" { debug_assert(a() + h::h() == 4, "ok") }\n')
+_, _, c10_pw = cold(p10_ws, os.path.join(root, "cas_p10_pw"), include_tests=False)
+_, _, c10_tw = cold(p10_ws, os.path.join(root, "cas_p10_tw"), include_tests=True)
+assert not any(w.get("code") == "W_DUPLICATE_PACKAGE" for w in c10_pw), c10_pw
+assert any(w.get("code") == "W_DUPLICATE_PACKAGE" for w in c10_tw), c10_tw
+s10 = start_srv(p10_ws, os.path.join(root, "cas_p10"))
+r_p10_p = rpc(s10, {"id": "p10_p"})
+r_p10_t = rpc(s10, {"id": "p10_t", "include_tests": True})
+assert r_p10_p["ok"] is True and not any(w.get("code") == "W_DUPLICATE_PACKAGE" for w in r_p10_p.get("warnings", [])), r_p10_p
+assert r_p10_t["ok"] is True and any(w.get("code") == "W_DUPLICATE_PACKAGE" for w in r_p10_t.get("warnings", [])), r_p10_t
+assert r_p10_p.get("warnings", []) == c10_pw, (r_p10_p.get("warnings"), c10_pw)
+assert r_p10_t.get("warnings", []) == c10_tw, (r_p10_t.get("warnings"), c10_tw)
+stop_srv(s10)
+print("  P2-2 W_DUPLICATE_PACKAGE prod/test warning split: OK")
+
+# R3 P1-1: lazy mode-2 test graph must not drift from published prod snapshot or bypass mode check.
+r3_p1 = os.path.join(root, "r3_p1_drift")
+wf(os.path.join(r3_p1, "pion.toml"), '[workspace]\nmembers = ["m"]\n')
+wf(os.path.join(r3_p1, "m", "pion.toml"), '[package]\nname = "m"\nversion = "0.1.0"\n')
+wf(os.path.join(r3_p1, "m", "src", "lib.pion"), 'pub fn f() -> Int { "bad" }\n')
+sr3_1 = start_srv(r3_p1, os.path.join(root, "cas_r3_p1"))
+r_d0 = rpc(sr3_1, {"id": "d0"})
+assert r_d0["ok"] is False, r_d0
+# Edit prod source on disk without reload -> include_tests: true refuses drift, `{}` stays consistent.
+wf(os.path.join(r3_p1, "m", "src", "lib.pion"), "pub fn f() -> Int { 1 }\n")
+r_d1 = rpc(sr3_1, {"id": "d1", "include_tests": True})
+assert r_d1["ok"] is False and "reload" in r_d1.get("protocol_error", ""), r_d1
+r_d2 = rpc(sr3_1, {"id": "d2"})
+assert r_d2["ok"] is False and r_d2["diagnostics"] == r_d0["diagnostics"], (r_d2, r_d0)
+# Reload picks up fix cleanly, then both views succeed.
+assert rpc(sr3_1, {"id": "d_rel", "reload": True})["ok"] is True
+assert rpc(sr3_1, {"id": "d_ok_p"})["ok"] is True
+assert rpc(sr3_1, {"id": "d_ok_t", "include_tests": True})["ok"] is True
+stop_srv(sr3_1)
+
+r3_p1m = os.path.join(root, "r3_p1_mode")
+wf(os.path.join(r3_p1m, "pion.toml"), '[workspace]\nmembers = ["m"]\n')
+wf(os.path.join(r3_p1m, "m", "pion.toml"), '[package]\nname = "m"\nversion = "0.1.0"\n')
+wf(os.path.join(r3_p1m, "m", "src", "lib.pion"), "pub fn f() -> Int { 1 }\n")
+sr3_1m = start_srv(r3_p1m, os.path.join(root, "cas_r3_p1m"))
+assert rpc(sr3_1m, {"id": "m0"})["ok"] is True
+wf(os.path.join(r3_p1m, "pion.toml"), '[package]\nname = "single"\nversion = "0.1.0"\n')
+r_m_rel = rpc(sr3_1m, {"id": "m_rel", "reload": True})
+assert r_m_rel["ok"] is False and "protocol_error" in r_m_rel, r_m_rel
+r_m_t = rpc(sr3_1m, {"id": "m_t", "include_tests": True})
+assert r_m_t["ok"] is False and "reload" in r_m_t.get("protocol_error", ""), r_m_t
+assert rpc(sr3_1m, {"id": "m_after"})["ok"] is True
+stop_srv(sr3_1m)
+print("  R3 P1-1 lazy test graph rejects prod drift & failed-reload mode change: OK")
+
+# R3 P1-2: subpackage boundary is frozen at snapshot load time (no live disk read).
+r3_p2 = os.path.join(root, "r3_p2_subpkg")
+wf(os.path.join(r3_p2, "pion.toml"), '[workspace]\nmembers = ["p"]\n')
+wf(os.path.join(r3_p2, "p", "pion.toml"), '[package]\nname = "p"\nversion = "0.1.0"\n')
+wf(os.path.join(r3_p2, "p", "src", "lib.pion"), "pub fn p() -> Int { 1 }\n")
+wf(os.path.join(r3_p2, "p", "src", "g", "f.pion"), "pub fn g() -> Int { 2 }\n")
+sr3_2 = start_srv(r3_p2, os.path.join(root, "cas_r3_p2"))
+bad_ov = {"p/src/g/f.pion": 'pub fn g() -> Int { "bad" }\n'}
+r_s0 = rpc(sr3_2, {"id": "s0", "files": bad_ov})
+assert r_s0["ok"] is False, r_s0
+# Add `p/src/g/pion.toml` on disk without reload -> both check and include_types stay consistent.
+wf(os.path.join(r3_p2, "p", "src", "g", "pion.toml"), '[package]\nname = "g"\nversion = "0.1.0"\n')
+r_s1 = rpc(sr3_2, {"id": "s1", "files": bad_ov})
+r_s2 = rpc(sr3_2, {"id": "s2", "include_types": True, "files": bad_ov})
+assert r_s1["ok"] is False and r_s2["ok"] is False, (r_s1, r_s2)
+assert r_s1["diagnostics"] == r_s2["diagnostics"], (r_s1, r_s2)
+# After reload, `p/src/g/` is frozen as a subpackage and ignored.
+assert rpc(sr3_2, {"id": "s_rel", "reload": True})["ok"] is True
+assert rpc(sr3_2, {"id": "s3", "files": bad_ov})["ok"] is True
+assert rpc(sr3_2, {"id": "s4", "include_types": True, "files": bad_ov})["ok"] is True
+stop_srv(sr3_2)
+print("  R3 P1-2 frozen subpackage boundary across check/include_types/reload: OK")
+
+# R3 P1-3: unreadable test file emits per-package E_INTERNAL_STUB (skipped if prod failed).
+if hasattr(os, "geteuid") and os.geteuid() != 0:
+    r3_p3 = os.path.join(root, "r3_p3_unreadable")
+    wf(os.path.join(r3_p3, "pion.toml"), '[workspace]\nmembers = ["a", "b"]\n')
+    wf(os.path.join(r3_p3, "a", "pion.toml"), '[package]\nname = "a"\nversion = "0.1.0"\n')
+    wf(os.path.join(r3_p3, "a", "src", "lib.pion"), "pub fn a() -> Int { 1 }\n")
+    unr = os.path.join(r3_p3, "a", "src", "a_test.pion")
+    wf(unr, 'test "a" { debug_assert(a() == 1, "a") }\n')
+    wf(os.path.join(r3_p3, "b", "pion.toml"), '[package]\nname = "b"\nversion = "0.1.0"\n')
+    wf(os.path.join(r3_p3, "b", "src", "lib.pion"), 'pub fn b() -> Int { "bad" }\n')
+    os.chmod(unr, 0)
+    try:
+        c_uok, c_udiags, _ = cold(r3_p3, os.path.join(root, "cas_r3_p3_cold"), include_tests=True)
+        sr3_3 = start_srv(r3_p3, os.path.join(root, "cas_r3_p3"))
+        r_u = rpc(sr3_3, {"id": "u0", "include_tests": True})
+        assert "protocol_error" not in r_u, r_u
+        assert r_u["ok"] is False and (r_u["ok"], norm_obj(r_u["diagnostics"], r3_p3)) == (c_uok, c_udiags), (r_u, c_udiags)
+        assert any(d["code"] == "E_INTERNAL_STUB" for d in r_u["diagnostics"]), r_u
+        assert any("b/src/lib.pion" in d.get("file", "") for d in r_u["diagnostics"]), r_u
+        # If `a`'s prod fails via overlay, `a`'s unreadable test read error is skipped (matches cold CLI).
+        r_u_ap = rpc(sr3_3, {"id": "u1", "include_tests": True, "files": {"a/src/lib.pion": 'pub fn a() -> Int { "bad" }\n'}})
+        assert "protocol_error" not in r_u_ap and not any(d["code"] == "E_INTERNAL_STUB" for d in r_u_ap["diagnostics"]), r_u_ap
+        # R4 P1-2: overlaying, removing, or full-replacing the unreadable test clears `E_INTERNAL_STUB`.
+        r_u_ov = rpc(sr3_3, {"id": "u_ov", "include_tests": True, "files": {"a/src/a_test.pion": 'test "a" { debug_assert(a() == 1, "ok") }\n'}})
+        assert "protocol_error" not in r_u_ov and not any(d["code"] == "E_INTERNAL_STUB" for d in r_u_ov["diagnostics"]), r_u_ov
+        r_u_rm = rpc(sr3_3, {"id": "u_rm", "include_tests": True, "removed": ["a/src/a_test.pion"]})
+        assert "protocol_error" not in r_u_rm and not any(d["code"] == "E_INTERNAL_STUB" for d in r_u_rm["diagnostics"]), r_u_rm
+        r_u_fr = rpc(sr3_3, {"id": "u_fr", "include_tests": True, "full_replace": True, "files": {"a/src/lib.pion": "pub fn a() -> Int { 1 }\n"}})
+        assert r_u_fr["ok"] is True, r_u_fr
+        stop_srv(sr3_3)
+    finally:
+        os.chmod(unr, 0o600)
+    # R4 P1-2: non-editable external path dep (`editable=false, test_local=true`) keeps its
+    # unreadable test error even on `full_replace: true` (matches cold CLI).
+    r4_ext = os.path.join(root, "r4_ext1_unreadable")
+    r4_ws = os.path.join(root, "r4_ext1_ws")
+    wf(os.path.join(r4_ext, "pion.toml"), '[package]\nname = "ext1"\nversion = "0.1.0"\n')
+    wf(os.path.join(r4_ext, "src", "lib.pion"), "pub fn e() -> Int { 1 }\n")
+    ext_unr = os.path.join(r4_ext, "src", "ext1_test.pion")
+    wf(ext_unr, 'test "e" { debug_assert(e() == 1, "ok") }\n')
+    wf(os.path.join(r4_ws, "pion.toml"), '[workspace]\nmembers = ["app"]\n')
+    wf(os.path.join(r4_ws, "app", "pion.toml"),
+       '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\next1 = { path = "../../r4_ext1_unreadable" }\n')
+    wf(os.path.join(r4_ws, "app", "src", "lib.pion"), 'import "ext1" as e\npub fn a() -> Int { e::e() }\n')
+    os.chmod(ext_unr, 0)
+    try:
+        c_eok, c_ediags, _ = cold(r4_ws, os.path.join(root, "cas_r4_ext_cold"), include_tests=True)
+        sr4_e = start_srv(r4_ws, os.path.join(root, "cas_r4_ext"))
+        r_e0 = rpc(sr4_e, {"id": "e0", "include_tests": True})
+        r_e1 = rpc(sr4_e, {"id": "e1", "include_tests": True, "full_replace": True, "files": {"app/src/lib.pion": 'import "ext1" as e\npub fn a() -> Int { e::e() }\n'}})
+        assert (r_e0["ok"], norm_obj(r_e0["diagnostics"], r4_ws)) == (c_eok, c_ediags), (r_e0, c_ediags)
+        assert (r_e1["ok"], norm_obj(r_e1["diagnostics"], r4_ws)) == (c_eok, c_ediags), (r_e1, c_ediags)
+        assert any(d["code"] == "E_INTERNAL_STUB" for d in r_e1["diagnostics"]), r_e1
+        stop_srv(sr4_e)
+    finally:
+        os.chmod(ext_unr, 0o600)
+    print("  R3 P1-3 unreadable test source emits per-package E_INTERNAL_STUB (incl. ext1 full_replace): OK")
+
+# R3 P1-4: cross-table case-insensitive collision (`x_TEST.pion` prod vs `x_test.pion` test).
+r3_p4 = os.path.join(root, "r3_p4_cross_case")
+wf(os.path.join(r3_p4, "pion.toml"), '[workspace]\nmembers = ["xc"]\n')
+wf(os.path.join(r3_p4, "xc", "pion.toml"), '[package]\nname = "xc"\nversion = "0.1.0"\n')
+wf(os.path.join(r3_p4, "xc", "src", "x_TEST.pion"), "pub fn x() -> Int { 1 }\n")
+if is_case_sensitive:
+    wf(os.path.join(r3_p4, "xc", "src", "x_test.pion"), 'test "x" { debug_assert(x() == 1, "ok") }\n')
+    sr3_4 = start_srv(r3_p4, os.path.join(root, "cas_r3_p4_cs"))
+    assert rpc(sr3_4, {"id": "xc_off", "include_tests": False})["ok"] is True
+    r_xc_on = rpc(sr3_4, {"id": "xc_on", "include_tests": True})
+    assert r_xc_on["ok"] is False and "case-insensitive path collision" in r_xc_on.get("protocol_error", ""), r_xc_on
+    r_xc_rm1 = rpc(sr3_4, {"id": "xc_rm1", "include_tests": True, "removed": ["xc/src/x_TEST.pion"]})
+    assert "protocol_error" not in r_xc_rm1, r_xc_rm1
+    assert rpc(sr3_4, {"id": "xc_rm2", "include_tests": True, "removed": ["xc/src/x_test.pion"]})["ok"] is True
+    assert rpc(sr3_4, {"id": "xc_fr", "include_tests": True, "full_replace": True, "files": {"xc/src/x_TEST.pion": "pub fn x() -> Int { 1 }\n"}})["ok"] is True
+else:
+    sr3_4 = start_srv(r3_p4, os.path.join(root, "cas_r3_p4"))
+    r_xc_off = rpc(sr3_4, {"id": "xc_off", "include_tests": False, "files": {"xc/src/x_test.pion": 'test "x" { debug_assert(x() == 1, "ok") }\n'}})
+    assert r_xc_off["ok"] is False and "case-insensitive path collision" in r_xc_off.get("protocol_error", ""), r_xc_off
+    r_xc_on = rpc(sr3_4, {"id": "xc_on", "include_tests": True, "files": {"xc/src/x_test.pion": 'test "x" { debug_assert(x() == 1, "ok") }\n'}})
+    assert r_xc_on["ok"] is False and "case-insensitive path collision" in r_xc_on.get("protocol_error", ""), r_xc_on
+    assert rpc(sr3_4, {"id": "xc_fr", "include_tests": True, "full_replace": True, "files": {"xc/src/x_TEST.pion": "pub fn x() -> Int { 1 }\n"}})["ok"] is True
+stop_srv(sr3_4)
+print(f"  R3 P1-4 cross-table case collision (case_sensitive={is_case_sensitive}): OK")
+
+# R3 P2-1 + R4 P2-2: sig-preserving upstream edit -> hit re-recognition `{}` ->
+# 9 consecutive upstream export edits -> back to `{}` retains pinned baseline (`checked_pkgs=0`)
+# for both prod and test views.
+r3_p5 = os.path.join(root, "r3_p5_basepin")
+wf(os.path.join(r3_p5, "pion.toml"), '[workspace]\nmembers = ["up", "dn"]\n')
+wf(os.path.join(r3_p5, "up", "pion.toml"), '[package]\nname = "up"\nversion = "0.1.0"\n')
+wf(os.path.join(r3_p5, "up", "src", "lib.pion"), "pub fn v() -> Int { 0 }\n")
+wf(os.path.join(r3_p5, "dn", "pion.toml"),
+   '[package]\nname = "dn"\nversion = "0.1.0"\n\n[dependencies]\nup = { path = "../up" }\n')
+wf(os.path.join(r3_p5, "dn", "src", "lib.pion"), 'import "up" as u\npub fn d() -> Int { u::v() }\n')
+wf(os.path.join(r3_p5, "dn", "tests", "dn_test.pion"), 'test "dn" { debug_assert(d() == 0, "ok") }\n')
+for inc in (False, True):
+    sr3_5 = start_srv(r3_p5, os.path.join(root, f"cas_r3_p5_{int(inc)}"), trace=True)
+    assert rpc(sr3_5, {"id": "bp_body", "include_tests": inc, "files": {"up/src/lib.pion": "pub fn v() -> Int { 1 }\n"}})["ok"] is True
+    assert rpc(sr3_5, {"id": "bp0", "include_tests": inc})["ok"] is True
+    for i in range(1, 10):
+        src_i = f"pub fn v() -> Int {{ 0 }}\npub fn extra{i}() -> Int {{ {i} }}\n"
+        assert rpc(sr3_5, {"id": f"bp{i}", "include_tests": inc, "files": {"up/src/lib.pion": src_i}})["ok"] is True
+    assert rpc(sr3_5, {"id": "bp_back", "include_tests": inc})["ok"] is True
+    stop_srv(sr3_5)
+    bp_traces = parse_ws_traces(sr3_5.stderr.read())
+    assert len(bp_traces) == 12 and all(t["checked_pkgs"] >= 2 for t in bp_traces[2:11]) and bp_traces[-1]["checked_pkgs"] == 0 and bp_traces[-1]["parse_calls"] == 0, (inc, bp_traces)
+print("  R3 P2-1 pinned baseline retained after sig-keep + 9 export edits (prod+test, checked_pkgs=0): OK")
+PY
+
 # 2. 19-case `for x in arr` adversarial matrix + pipe regression (Native dev/release + Wasm32 dev/release)
 cat > "$TMP_DIR/for_in_matrix.pion" <<'PION'
 fn check(cond : Bool, msg : String) -> Unit {

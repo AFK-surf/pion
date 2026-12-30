@@ -4326,8 +4326,11 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
 
 ### 5.7 `pionc check --server [--target <t>] [--locked] [--offline] [--include-tests] [--package <name>] <target>`
 - It refuses `--fix`, `--jobs` and `--json` (its replies are always JSON, it checks one request at a time and never edits files) instead of ignoring them (exit `1`, `error: ...` on stderr).
-- Long-lived JSON-Lines (NDJSON) checking server for high-frequency agent iteration over a single root package (virtual workspaces require `--package <name>`). Keeps upstream dependencies (`ImportedPkg`s loaded from CAS `.pionsig`/`.pionstub` or source) warm in memory across requests;
-  each check request is a **stateless** overlay over the baseline snapshot and never mutates the baseline.
+- Long-lived JSON-Lines (NDJSON) checking server for high-frequency agent iteration over a single root package or, when invoked on a pure virtual workspace (`[workspace]` without `[package]`) without `--package`, over the entire workspace DAG.
+  With `--package <name>` (or on a hybrid `[package]` + `[workspace]` root without `--package`), keeps that package's upstream dependencies (`ImportedPkg`s loaded from CAS `.pionsig`/`.pionstub` or source) warm in memory across requests;
+  without `--package` on a pure virtual workspace, keeps every workspace member package in topological order warm in memory across requests with workspace-level early cut-off (no `--workspace` flag;
+  equivalent to `pionc check --workspace --json`, including non-`default-members` members).
+  Each check request is a **stateless** overlay over the baseline snapshot and never mutates the baseline.
 - **Framing & limits**:
   - Reads one UTF-8 JSON line per request from `stdin`, hard-capped at **64 MiB** (`67,108,864` bytes) during reading via compiler-only `runtime/pion_cli.c` (`libpionrt.a` unchanged). An oversized line stops buffering immediately, drains through `\n`/EOF, emits `{"ok":false,"protocol_error":"request exceeds 64 MiB limit","diagnostics":[]}`, and continues to the next frame.
   - Blank/whitespace-only lines are ignored. Clean EOF exits `0`; stdin I/O read errors print to stderr and exit `1`. Each response is written in a single `fwrite` + `'\n'` + single `fflush(stdout)`.
@@ -4336,12 +4339,12 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
   `"id"`, when present, must be a JSON scalar and is echoed verbatim preserving big-integer spelling;
   unknown fields or mixing `"quit"`/`"reload"` with check fields return `"protocol_error"`):
   - `{"id": ..., "files": {"src/main.pion": "..."}, "removed": ["src/old.pion"], "full_replace": false, "include_tests": false, "include_types": false, "filter_files": ["src/main.pion"]}`:
-    - All paths in `files`, `removed`, and `filter_files` must be root-relative `.pion` paths with `/` separators (no `\`, NUL, leading/trailing `/`, empty segments, `.`/`..`, drive prefixes, duplicates, case-insensitive collisions within or across `files`/`removed`/`filter_files` and active paths on all platforms, or `files`/`removed` overlap;
-      `removed` paths must exist in the baseline).
+    - All paths in `files`, `removed`, and `filter_files` must be root-relative `.pion` paths (relative to the workspace root in whole-workspace mode, e.g. `pkg_a/src/lib.pion`) with `/` separators (no `\`, NUL, leading/trailing `/`, empty segments, `.`/`..`, drive prefixes, duplicates, case-insensitive collisions within or across `files`/`removed`/`filter_files` and active paths on all platforms, or `files`/`removed` overlap;
+      `removed` paths must exist in the baseline, and in whole-workspace mode paths in `files` and `removed` must map to an editable workspace package via longest directory prefix).
     - `filter_files` is 3-state when `include_types: true`: omitted = all root files, `[]` = zero files, `[...]` = only listed root-relative files.
     - Response: `{"id": ..., "ok": bool, "diagnostics": [...], "warnings": [...], "types": [...]}` (`"types"` included iff `include_types: true`, same schema as `query types` `files`;
       `"warnings"` included iff the root package's dependency closure has `W_STD_DUPLICATE` / `W_DUPLICATE_PACKAGE` warnings (§6), same objects as `pionc check` (§5.1), never affecting `ok`).
-      The `diagnostics` are those of `pionc check --json` (§5.1) for the same sources, with the same `edits`.
+      The `diagnostics` are those of `pionc check --json` (§5.1) for the same sources (or `pionc check --workspace --json`, including non-`default-members` members, in whole-workspace mode), with the same `edits`.
   - `{"id": ..., "reload": true}`: atomically rebuilds the workspace/upstream/baseline snapshot from disk;
     swaps only on success (`{"id": ..., "ok": <upstream_diags==0>, "reloaded": true, "diagnostics": [...]}`, plus the reloaded graph's `"warnings"` when non-empty), retaining the previous snapshot intact on fatal load failure (`protocol_error`).
   - `{"id": ..., "quit": true}`: emits `{"id": ..., "ok": true, "quit": true}` and exits `0`.
@@ -4353,6 +4356,13 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
     The package qualifies only when that full check had no compile-time builtin call, no bodied `extern "C" fn`, and no file pairing a thread boundary with a mutable global (`peff_needs_mg_tcset`), as for a selective unit build.
     The selective answer is used only when it reports nothing, records no compile-time builtin call, gives the answers about function bodies the other files rest on (`fn_facts_selective_ok`), and leaves every changed file's mutable-global rows (`collect_pkg_mg_peff_per_file`) and its signature rows under the new method resolutions (`emit_file_sig_entries_resolved`: the edges of the constant initialization plan) as they were;
     anything else runs the full check, which alone produces diagnostics.
+  - In whole-workspace mode, level 0 caches the last eight request answers by options, `full_replace`, `removed`, and overlay inputs (matching baseline-equivalent overlays too) while still re-resolving any package's compile-time builtin requests live;
+    level 1 caches each package's production and test-view results in topological order (up to four entries each, keeping the baseline entry), re-checks only packages whose files, dependency effective-signature hashes (`drv_effective_sig_hash` over `emit_pionsig_tc`), `@pion-absent` negative dependencies, or error state changed (invalidating errored entries on any dependency generation change), and stops propagating downstream when a re-checked clean package produces the same effective signature hash.
+    Production mode loads with `dev_mode = 0` so broken `[dev-dependencies]` never block `include_tests: false`;
+    the mode-2 test graph is loaded lazily on the first `include_tests: true` request, verifying the on-disk root manifest and production snapshot still match (else rejecting with `protocol_error` requesting `reload`).
+    Overlay paths inside sub-packages (`pion.toml`) or excluded by `[targets]` are ignored against the snapshot's frozen directory boundaries, and `removed` only accepts active baseline paths (inactive `[targets]` files are rejected).
+    Removing or omitting an active `[targets]`-listed file checks the reduced active set without re-validating `[targets]` against disk.
+    `PION_CHECK_SERVER_TRACE=1` prints `[check-server] ws-unchanged pkgs=<n> us=<µs> checked_pkgs=0 parse_calls=<p> checked_files=<c> body_checked=<b>` or `[check-server] ws-inc dirty=<d> cutoff=<cut> pkgs=<n> us=<µs> checked_pkgs=<c> ...` on stderr.
   - `PION_CHECK_SERVER_TRACE=1` prints one line per check request on stderr: `[check-server] unchanged files=<n> us=<µs> parse_calls=<p> checked_files=<c> body_checked=<b>`, `[check-server] selective dirty=<d> files=<n> us=<µs> parse_calls=<p> checked_files=<c> body_checked=<b>` or `[check-server] full (<reason>) files=<n> after_us=<µs spent before the full check> parse_calls=<p> checked_files=<c> body_checked=<b>` (`body_checked` counts Pass 3 `fn`/`impl` method bodies, `const` initializers and `test`/`bench` blocks checked during the request).
 
 ### 5.8 `pionc bench [--json] [--release] [--package|-p <name>] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--target <t>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [path]`
