@@ -1,0 +1,195 @@
+///| Read-only production CAS signature hit and incremental production check
+///| reuse for `pionc test` on packages with `[dev-dependencies]`.
+
+///| Production `pkg_env`/`pkg_reuse_env` matching `ws_dag.pion` (`is_lib_only=true`,
+/// native target); fails closed (`None`) if any eligible `.monos` hash is missing.
+fn drv_prod_cas_env(
+  world : World, cache_dir : String, nodes : Array[PkgNodeInput], topo_order : Array[Int],
+  trans : DrvTrans, tk : Int, sig_hashes : Map[String, String], stub_hashes : Map[String, String],
+  pkg_keys : Array[String], qbe_target : String, release : Bool, prod_fp : String,
+  prod_chunk_fp : String, prod_use_ext_simd : Bool, prod_j2_mask : Int, no_inline_rc : Bool,
+) -> Option[(Array[String], String, String)] {
+  if prod_fp.length() == 0 { return None }
+  let node = nodes[topo_order[tk]]
+  let upstream_sigs : Array[String] = []
+  for un in trans.names[tk] {
+    upstream_sigs.push(un + ":" + sig_hashes.get(un).unwrap_or("") + ":" + stub_hashes.get(un).unwrap_or(""))
+  }
+  if drv_use_up_monos(world, false, false) {
+    let pkg_bytes = Array::make(topo_order.length(), 0L)
+    for u in trans.topo[tk] { pkg_bytes[u] = drv_ws_pkg_source_bytes(nodes[topo_order[u]]) }
+    for eu in drv_monos_eligible(nodes, topo_order, trans.topo[tk], tk, pkg_bytes=pkg_bytes) {
+      if eu < 0 || eu >= pkg_keys.length() || pkg_keys[eu].length() == 0 { return None }
+      let mh = match drv_monos_read_hash(world, drv_monos_path(cache_dir, pkg_keys[eu])) {
+        Some(h) => h
+        None => return None
+      }
+      upstream_sigs.push("__pion_up_mono__:" + nodes[topo_order[eu]].name + ":" + mh)
+    }
+  }
+  drv_append_dep_alias_sigs(upstream_sigs, node)
+  if no_inline_rc { upstream_sigs.push("__pion_no_inline_rc__:1") }
+  if prod_chunk_fp.length() == 0 { upstream_sigs.push("__pion_single_obj__:1") }
+  let mut reuse_env = ""
+  if drv_ws_pkg_grouped(false, prod_chunk_fp.length() > 0, drv_keep_native_ssa(world), prod_chunk_fp, node.paths.length()) {
+    let ru : Array[String] = []
+    for s in upstream_sigs { ru.push(s) }
+    for name in trans.topo_names[tk] { ru.push("__pion_topo__:" + name) }
+    let rk = cas_compute_key_with(node.name, [], [], ru, qbe_target, release, prod_fp, drv_sha256_str)
+    reuse_env = drv_extsimd_key(prod_fp, rk, prod_use_ext_simd) + ":" + rk + ":" + prod_chunk_fp + ":" + prod_j2_mask.to_string()
+  }
+  Some((upstream_sigs, qbe_target, reuse_env))
+}
+
+///| Reads a cached `.pionstub`/`.pionsig`. With `pkg_name != ""`, enforces
+/// non-empty regular files, full `parse_pionsig`, and matching `psig.pkg`.
+fn drv_old_sig_stub(world : World, cache : String, key : String, pkg_name : String) -> Option[String] {
+  let stub_p = cache + "/sig/" + key + ".pionstub"
+  let sig_p = cache + "/sig/" + key + ".pionsig"
+  if pkg_name.length() > 0 && (!drv_is_nonempty_regular_file(world, stub_p) || !drv_is_nonempty_regular_file(world, sig_p)) {
+    return None
+  }
+  match (fs_read(world, stub_p), fs_read(world, sig_p)) {
+    (Ok(stub), Ok(sig)) if stub != "" && sig.length() > 0 && sig.code_unit_at(sig.length() - 1) == 10 && sig_parse_absent_deps(sig).length() == 0 => {
+      if pkg_name.length() > 0 {
+        match parse_pionsig(sig) { Ok(psig) if psig.pkg == pkg_name => (); _ => return None }
+      }
+      Some(stub)
+    }
+    _ => None
+  }
+}
+
+///| Read-only check that `cand_key` has a verified `.o` or `objs-v2` manifest.
+fn drv_prod_artifact_ok(world : World, cache_dir : String, cand_key : String) -> Bool {
+  let sha_memo : Map[String, String] = Map([])
+  let osha_upd : Array[String] = []
+  let obj_path = cache_dir + "/obj/" + cand_key + ".o"
+  if drv_is_nonempty_regular_file(world, obj_path) && drv_verify_cached_chunk_obj(world, cache_dir, cand_key, sha_memo, osha_upd) {
+    return true
+  }
+  match drv_read_unit_manifest(world, cache_dir, cand_key) {
+    Some(man) if man.keys.length() > 0 => {
+      for ck in man.keys {
+        if !drv_is_nonempty_regular_file(world, cache_dir + "/obj/" + ck + ".o") { return false }
+      }
+      let bad : Map[String, Bool] = Map([])
+      drv_verify_manifest_chunks(world, cache_dir, man, sha_memo, osha_upd, bad)
+    }
+    _ => false
+  }
+}
+
+///| Read-only verified prod `.pionsig`/`.pionstub`/artifact CAS hit check.
+fn drv_prod_cas_sig_hit(
+  world : World, cache_dir : String, pin : DrvCasPinSession, nodes : Array[PkgNodeInput],
+  topo_order : Array[Int], trans : DrvTrans, tk : Int, stub_paths : Array[String],
+  upstream_sigs : Array[String], target_key : String, release : Bool, prod_fp : String,
+  prod_use_ext_simd : Bool,
+) -> Option[Array[String]] {
+  let node = nodes[topo_order[tk]]
+  let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
+  let check_sig = fn(cand_key : String) -> (Bool, Option[Array[String]]) {
+    let sig_path = cache_dir + "/sig/" + cand_key + ".pionsig"
+    if drv_lstat_kind(sig_path) == 0 { return (false, None) }
+    let stub_path = cache_dir + "/sig/" + cand_key + ".pionstub"
+    if !drv_is_nonempty_regular_file(world, sig_path) || !drv_is_nonempty_regular_file(world, stub_path) {
+      return (true, None)
+    }
+    let sig_txt = match fs_read(world, sig_path) { Ok(t) => t; Err(_) => return (true, None) }
+    if sig_txt.length() == 0 || sig_txt.code_unit_at(sig_txt.length() - 1) != 10 { return (true, None) }
+    match parse_pionsig(sig_txt) { Ok(psig) if psig.pkg == node.name => (); _ => return (true, None) }
+    let pairs = sig_parse_absent_deps(sig_txt)
+    let keys : Array[String] = []
+    for pair in pairs {
+      let (pkg, spec) = pair
+      if pkg.length() == 0 || spec.length() == 0 { return (true, None) }
+      keys.push(pkg + ":" + spec)
+    }
+    if !drv_absent_deps_ok(pairs, fn(dp : String) {
+      drv_topo_stub_text_ex(world, nodes, topo_order, trans.topo[tk], stub_paths, None, dp)
+    }) || !drv_prod_artifact_ok(world, cache_dir, cand_key) {
+      return (true, None)
+    }
+    if trace { io_eprintln(world, "[cas] test-prod=" + node.declared_name + " HIT key=" + drv_prefix16(cand_key)) }
+    (true, Some(keys))
+  }
+  let k0 = cas_compute_key_with(node.name, drv_cas_rel_paths(node), node.sources, upstream_sigs, target_key, release, prod_fp, drv_sha256_str)
+  let base_key = if drv_lstat_kind(cache_dir + "/sig/" + k0 + ".pionsig") != 0 {
+    k0
+  } else {
+    match drv_embed_redirect(world, cache_dir, k0, drv_embed_env_node(world, node), node.paths, pin=Some(pin)) {
+      Some((k1, res)) if res.diags.length() == 0 => k1
+      Some(_) => return None
+      None => k0
+    }
+  }
+  let (eb, rb) = check_sig(base_key)
+  let res = if eb { rb } else {
+    let mkey = drv_extsimd_key(prod_fp, base_key, prod_use_ext_simd)
+    if mkey != base_key {
+      let (_, rm) = check_sig(mkey)
+      rm
+    } else {
+      None
+    }
+  }
+  match res {
+    None => if trace { io_eprintln(world, "[cas] test-prod=" + node.declared_name + " MISS key=" + base_key) }
+    Some(_) => ()
+  }
+  res
+}
+
+///| Read-only incremental prod check reusing `.rec` via `pkg_check_on_for`.
+fn drv_check_prod_sources_inc(
+  world : World, cache_dir : String, prod_chunk_fp : String, prod_reuse_env : String,
+  pkg_name : String, pkg_declared_name : String, pkg_dir : String, pkg_cwd : String,
+  tpaths : Array[String], tsources : Array[String], imports : Array[ImportedPkg],
+  prod_names : Array[String], prod_aliases : Array[String], prod_targets : Array[String],
+  embed_env : () -> DrvEmbedEnv,
+) -> Bool {
+  if cache_dir.length() == 0 || prod_chunk_fp.length() == 0 || prod_reuse_env.length() == 0 { return false }
+  let ppaths : Array[String] = []
+  let psources : Array[String] = []
+  for i in 0..<tpaths.length() {
+    if i < tsources.length() && !drv_ends_with(tpaths[i], "_test.pion") {
+      ppaths.push(tpaths[i])
+      psources.push(tsources[i])
+    }
+  }
+  if ppaths.length() == 0 { return false }
+  let names : Array[String] = []
+  let hashes : Array[String] = []
+  for i in 0..<ppaths.length() {
+    names.push(pkg_rebase_rel_path(pkg_dir, ppaths[i]))
+    hashes.push(drv_sha256_str(psources[i]))
+  }
+  let recs = unit_recs_read(world, cache_dir, unit_recs_key(prod_chunk_fp, pkg_name, ppaths))
+  let old = match pkg_old_check_for(world, cache_dir, names, hashes, "", recs, pkg_name=pkg_name) { Some(o) => o; None => return false }
+  let mut any_changed = false
+  for ch in old.changed { if ch { any_changed = true; break } }
+  if !any_changed { return false }
+  let rows = pkg_body_rows(old.changed, old.kept.edges)
+  let (pkg, diags) = parse_package_sources(pkg_name, ppaths, psources, rows=rows)
+  if diags.length() > 0 || !skipped_ok(pkg.files) { return false }
+  let known = pkg_kept_rows(old.kept, "P")
+  for j in 0..<known.length() { if j >= rows.length() || rows[j] == "" || known[j].length() < 64 { known[j] = "" } }
+  let of = qbe_pkg_digests(names, pkg.files, psources, drv_sha256_str, hashes=hashes, known=known)
+  let decls = "D" + drv_sha256_str(prod_reuse_env + " " + of.decls + " " + of.inits)
+  if !str_arr_contains(old.kept.lines, decls) { return false }
+  let keep : Map[String, Bool] = Map([])
+  for pn in prod_names { keep.set(pn, true) }
+  let pimports : Array[ImportedPkg] = []
+  for imp in imports { if keep.contains(imp.name) { pimports.push(imp) } }
+  let kept = pkg_kept_new()
+  match pkg_check_on_for(world, pkg_name, pkg_declared_name, pkg_dir, prod_aliases, prod_targets, pimports, pkg_cwd, pkg.files, embed_env, embed_resolved_empty(), old, kept) {
+    Ok((cr, res, _)) => cr.tc.embed_reqs.length() == 0 && res.diags.length() == 0
+    Err(why) => {
+      if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+        io_eprintln(world, "[cas] test-prod=" + pkg_declared_name + " whole: " + why)
+      }
+      false
+    }
+  }
+}

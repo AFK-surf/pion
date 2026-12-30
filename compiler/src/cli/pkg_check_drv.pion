@@ -140,8 +140,9 @@ struct PkgOldCheck {
 ///|
 /// Of the records with the line `decls`, or of all if it is "", the one with the
 /// fewest other files.
-fn pkg_old_check(
-  world : World, cache : String, node : PkgNodeInput, names : Array[String], hashes : Array[String], decls : String, recs : UnitRecs,
+fn pkg_old_check_for(
+  world : World, cache : String, names : Array[String], hashes : Array[String], decls : String, recs : UnitRecs,
+  pkg_name~ : String = "",
 ) -> Option[PkgOldCheck] {
   let head = if decls == "" { "\nD" } else { "\n" + decls + "\n" }
   let sources : Array[String] = []
@@ -188,10 +189,17 @@ fn pkg_old_check(
     }
   }
   if count != said { return None }
-  match (fs_read(world, cache + "/sig/" + key + ".pionstub"), fs_read(world, cache + "/sig/" + key + ".pionsig")) {
-    (Ok(stub), Ok(sig)) if stub != "" && sig_parse_absent_deps(sig).length() == 0 => Some(PkgOldCheck::{ stub, changed, kept })
-    _ => None
+  match drv_old_sig_stub(world, cache, key, pkg_name) {
+    Some(stub) => Some(PkgOldCheck::{ stub, changed, kept })
+    None => None
   }
+}
+
+///|
+fn pkg_old_check(
+  world : World, cache : String, _node : PkgNodeInput, names : Array[String], hashes : Array[String], decls : String, recs : UnitRecs,
+) -> Option[PkgOldCheck] {
+  pkg_old_check_for(world, cache, names, hashes, decls, recs)
 }
 
 ///|
@@ -205,15 +213,16 @@ fn pkg_kept_rows(kept : PkgKept, tag : String) -> Array[String] {
 ///|
 /// The check of `files` that goes on from `old`, and the package's stub, or what calls
 /// for a check of every file.
-fn pkg_check_on(
-  world : World, node : PkgNodeInput, imports : Array[ImportedPkg], pkg_cwd : String, files : Array[SourceFile],
-  embed_env : () -> DrvEmbedEnv, pre : EmbedResolved, old : PkgOldCheck, kept : PkgKept,
+fn pkg_check_on_for(
+  world : World, pkg_name : String, pkg_declared_name : String, pkg_dir : String,
+  dep_aliases : Array[String], deps : Array[String], imports : Array[ImportedPkg], pkg_cwd : String,
+  files : Array[SourceFile], embed_env : () -> DrvEmbedEnv, pre : EmbedResolved, old : PkgOldCheck, kept : PkgKept,
 ) -> Result[(CheckedPackage, EmbedResolved, String), String] {
   let have = pkg_check_files(old.changed, old.kept.edges)
   for i, f in files { if have[i] { bodies_read(f) } }
   let mut found : Option[Array[Array[String]]] = None
   let (cr, res) = drv_tc(world, Some(embed_env), Some(pre), fn() {
-    let (cr, now) = pkg_check_again(node.name, files, imports, node.dep_aliases, node.deps, old.changed, old.kept.edges, stub=Some(old.stub))
+    let (cr, now) = pkg_check_again(pkg_name, files, imports, dep_aliases, deps, old.changed, old.kept.edges, stub=Some(old.stub))
     found = now
     cr
   })
@@ -224,7 +233,7 @@ fn pkg_check_on(
   let order = pkg_kept_rows(old.kept, "O")
   if order.length() != 1 { return Err("order") }
   for name in order[0].split(" ") { if name != "" { cr.tc.const_init_order.push(name) } }
-  cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+  cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, pkg_dir))
   cr.tc.pkg_cwd = pkg_cwd
   let stub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, pkg_cwd) { Ok(s) => s; Err(e) => return Err(e) }
   if stub_inputs_stale(cr.tc) || cr.tc.fn_facts.missing || !skipped_ok(cr.pkg.files) { return Err("masks") }
@@ -239,9 +248,17 @@ fn pkg_check_on(
   if drv_env_str(world, "PION_CAS_TRACE") == "1" {
     let mut n = 0
     for b in have { if b { n = n + 1 } }
-    io_eprintln(world, "[cas] checked=" + node.declared_name + " files=" + n.to_string() + "/" + have.length().to_string())
+    io_eprintln(world, "[cas] checked=" + pkg_declared_name + " files=" + n.to_string() + "/" + have.length().to_string())
   }
   Ok((cr, res, stub))
+}
+
+///|
+fn pkg_check_on(
+  world : World, node : PkgNodeInput, imports : Array[ImportedPkg], pkg_cwd : String, files : Array[SourceFile],
+  embed_env : () -> DrvEmbedEnv, pre : EmbedResolved, old : PkgOldCheck, kept : PkgKept,
+) -> Result[(CheckedPackage, EmbedResolved, String), String] {
+  pkg_check_on_for(world, node.name, node.declared_name, node.dir, node.dep_aliases, node.deps, imports, pkg_cwd, files, embed_env, pre, old, kept)
 }
 
 ///|

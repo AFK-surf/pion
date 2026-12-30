@@ -432,4 +432,287 @@ EOF
 OUT=$(run_fail "$PIONC" check "$W/core_lib")
 printf '%s' "$OUT" | grep -q 'both \[dependencies\] and \[dev-dependencies\]' || fail "duplicate dev/prod dependency: $OUT"
 
+# --- 11. prod CAS sig hit & incremental prod check reuse (dev-dependencies) ---
+RW="$TMP/reuse_ws"
+RCAS="$TMP/reuse_cas"
+RCOLD="$TMP/reuse_cold"
+mkdir -p "$RW/dev_trans/src" "$RW/dev_dep/src" "$RW/base_lib/src" "$RW/big_pkg/src" "$RW/big_pkg2/src" "$RW/big_app/src" "$RCAS" "$RCOLD"
+printf '[package]\nname = "dev_trans"\nversion = "0.1.0"\n' > "$RW/dev_trans/pion.toml"
+printf 'pub fn trans_val() -> Int {\n  7\n}\n' > "$RW/dev_trans/src/lib.pion"
+printf '[package]\nname = "dev_dep"\nversion = "0.1.0"\n\n[dependencies]\ndev_trans = { path = "../dev_trans" }\n' > "$RW/dev_dep/pion.toml"
+printf 'import "dev_trans"\n\npub fn dev_val() -> Int {\n  100 + dev_trans::trans_val()\n}\n' > "$RW/dev_dep/src/lib.pion"
+printf '[package]\nname = "base_lib"\nversion = "0.1.0"\n' > "$RW/base_lib/pion.toml"
+printf 'pub fn base_val() -> Int {\n  10\n}\n' > "$RW/base_lib/src/lib.pion"
+cat > "$RW/big_pkg/pion.toml" <<'EOF'
+[package]
+name = "big_pkg"
+version = "0.1.0"
+
+[dependencies]
+base_lib = { path = "../base_lib" }
+
+[dev-dependencies]
+dev_dep = { path = "../dev_dep" }
+EOF
+{
+  printf 'import "base_lib"\n\npub fn entry_val() -> Int {\n  base_lib::base_val()'
+  for N in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17; do
+    printf ' + f%s()' "$N"
+  done
+  printf '\n}\n'
+} > "$RW/big_pkg/src/lib.pion"
+for N in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17; do
+  NUM=$(printf '%s' "$N" | sed 's/^0//')
+  printf 'import "base_lib"\n\npub fn f%s() -> Int {\n  base_lib::base_val() + %s\n}\n' "$N" "$NUM" > "$RW/big_pkg/src/m${N}.pion"
+done
+cat > "$RW/big_pkg/src/lib_test.pion" <<'EOF'
+import "dev_dep"
+
+test "big_pkg ok" {
+  if entry_val() != 333 || dev_dep::dev_val() != 107 {
+    panic("big_pkg mismatch")
+  }
+}
+EOF
+cat > "$RW/big_pkg2/pion.toml" <<'EOF'
+[package]
+name = "big_pkg2"
+version = "0.1.0"
+
+[dependencies]
+base_lib = { path = "../base_lib" }
+
+[dev-dependencies]
+dev_dep = { path = "../dev_dep" }
+EOF
+printf 'import "base_lib"\n\npub fn p2() -> Int {\n  base_lib::base_val()\n}\n' > "$RW/big_pkg2/src/lib.pion"
+printf 'import "dev_dep"\n\ntest "big_pkg2 ok" {\n  if p2() + dev_dep::dev_val() != 117 {\n    panic("p2")\n  }\n}\n' > "$RW/big_pkg2/src/lib_test.pion"
+cat > "$RW/big_app/pion.toml" <<'EOF'
+[package]
+name = "big_app"
+version = "0.1.0"
+
+[dependencies]
+big_pkg = { path = "../big_pkg" }
+EOF
+printf 'import "big_pkg"\n\nfn main(w : World) -> Unit {\n  io_println(w, big_pkg::entry_val().to_string())\n}\n' > "$RW/big_app/src/main.pion"
+cat > "$RW/pion.toml" <<'EOF'
+[workspace]
+members = ["base_lib", "big_pkg", "big_pkg2", "big_app"]
+EOF
+
+# Populate prod .pionsig + .rec via production build (is_lib_only=true for big_pkg)
+env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" "$PIONC" build -o "$TMP/big_app_bin" "$RW/big_app" >/dev/null || fail "big_app build"
+[ "$("$TMP/big_app_bin")" = "333" ] || fail "big_app output"
+
+# Warm test --no-run must HIT prod .pionsig on both serial (--jobs 1) and worker (--jobs 4)
+OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs 1 -p big_pkg "$RW" 2>&1) || fail "big_pkg test --jobs 1: $OUT"
+printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key=' || fail "expected test-prod=big_pkg HIT (--jobs 1): $OUT"
+rm -rf "$RCAS/testmeta"
+OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs 4 -p big_pkg -p big_pkg2 "$RW" 2>&1) || fail "big_pkg+2 test --jobs 4: $OUT"
+printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key=' || fail "expected test-prod=big_pkg HIT (--jobs 4): $OUT"
+
+# Adversarial leaks: direct dev_dep import, Leak A (dev_trans), Leak B (body alias)
+# under cold cache AND stale prod .pionsig+.rec cache on --jobs 1 and --jobs 4.
+cp "$RW/big_pkg/src/m05.pion" "$TMP/m05.pion.bak"
+for CACHE_DIR in "$RCOLD" "$RCAS"; do
+  for J in 1 4; do
+    printf 'import "base_lib"\nimport "dev_dep"\n\npub fn f05() -> Int {\n  base_lib::base_val() + 5\n}\n' > "$RW/big_pkg/src/m05.pion"
+    OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$CACHE_DIR" "$PIONC" test --jobs "$J" --json -p big_pkg -p big_pkg2 "$RW")
+    printf '%s' "$OUT" | grep -q 'E_DEV_DEPENDENCY_IMPORT' || fail "direct dev-dep leak ($CACHE_DIR J=$J): $OUT"
+    printf 'import "base_lib"\nimport "dev_trans"\n\npub fn f05() -> Int {\n  dev_trans::trans_val()\n}\n' > "$RW/big_pkg/src/m05.pion"
+    OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$CACHE_DIR" "$PIONC" test --jobs "$J" --json -p big_pkg -p big_pkg2 "$RW")
+    printf '%s' "$OUT" | grep -q 'E_UNKNOWN_PACKAGE' || fail "leak A ($CACHE_DIR J=$J): $OUT"
+    printf '%s' "$OUT" | grep -q 'dev_trans' || fail "leak A name ($CACHE_DIR J=$J): $OUT"
+    printf 'import "base_lib"\n\npub fn f05() -> Int {\n  dev_dep::dev_val()\n}\n' > "$RW/big_pkg/src/m05.pion"
+    OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$CACHE_DIR" "$PIONC" test --jobs "$J" --json -p big_pkg -p big_pkg2 "$RW")
+    printf '%s' "$OUT" | grep -q 'm05.pion' || fail "leak B ($CACHE_DIR J=$J): $OUT"
+  done
+done
+
+# Body-only edit with existing prod .rec uses incremental pkg_check_on (files < 18)
+printf 'import "base_lib"\n\npub fn f05() -> Int {\n  base_lib::base_val() + 4 + 1\n}\n' > "$RW/big_pkg/src/m05.pion"
+for J in 1 4; do
+  rm -rf "$RCAS/testmeta"
+  OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs "$J" -p big_pkg -p big_pkg2 "$RW" 2>&1) || fail "body edit test (J=$J): $OUT"
+  CHECKED=$(printf '%s' "$OUT" | sed -n 's/.*\[cas\] checked=big_pkg files=\([0-9]*\)\/18.*/\1/p' | head -n 1)
+  [ -n "$CHECKED" ] && [ "$CHECKED" -lt 18 ] || fail "expected selective prod check <18/18 (J=$J), got '$CHECKED': $OUT"
+done
+cp "$TMP/m05.pion.bak" "$RW/big_pkg/src/m05.pion"
+
+# *_test.pion add / edit / delete keeps prod .pionsig HIT
+printf 'test "extra test" {\n  if f05() != 15 {\n    panic("extra")\n  }\n}\n' > "$RW/big_pkg/src/extra_test.pion"
+OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --json -p big_pkg "$RW" 2>&1) || fail "extra_test add: $OUT"
+printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key=' || fail "extra_test add missed test-prod HIT: $OUT"
+printf '%s' "$OUT" | grep -q '"passed":2' || fail "extra_test add count: $OUT"
+printf 'test "extra test" {\n  panic("edited fail")\n}\n' > "$RW/big_pkg/src/extra_test.pion"
+OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --json -p big_pkg "$RW")
+printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key=' || fail "extra_test edit missed test-prod HIT: $OUT"
+printf '%s' "$OUT" | grep -q '"failed":1' || fail "extra_test edit did not fail: $OUT"
+rm -f "$RW/big_pkg/src/extra_test.pion"
+OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --json -p big_pkg "$RW" 2>&1) || fail "extra_test delete: $OUT"
+printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key=' || fail "extra_test delete missed test-prod HIT: $OUT"
+printf '%s' "$OUT" | grep -q '"passed":1' || fail "extra_test delete count: $OUT"
+
+# Inline test "..." in prod file add / edit / delete + cold vs warm parity
+{ cat "$TMP/m05.pion.bak"; printf '\ntest "inline prod" {\n  if f05() != 15 {\n    panic("inline")\n  }\n}\n'; } > "$RW/big_pkg/src/m05.pion"
+WARM_OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" "$PIONC" test --json -p big_pkg "$RW") || fail "inline prod warm: $WARM_OUT"
+COLD_OUT=$(PION_TEST_CACHE=0 PION_NO_TEST_CACHE=1 PION_CACHE_DIR="$RCOLD" "$PIONC" test --json -p big_pkg "$RW") || fail "inline prod cold: $COLD_OUT"
+printf '%s' "$WARM_OUT" | grep -q '"passed":2' || fail "inline prod warm count: $WARM_OUT"
+printf '%s' "$COLD_OUT" | grep -q '"passed":2' || fail "inline prod cold count: $COLD_OUT"
+{ cat "$TMP/m05.pion.bak"; printf '\ntest "inline prod" {\n  panic("inline fail")\n}\n'; } > "$RW/big_pkg/src/m05.pion"
+OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" "$PIONC" test --json -p big_pkg "$RW")
+printf '%s' "$OUT" | grep -q '"failed":1' || fail "inline prod edit did not fail: $OUT"
+cp "$TMP/m05.pion.bak" "$RW/big_pkg/src/m05.pion"
+OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" "$PIONC" test --json -p big_pkg "$RW") || fail "inline prod delete: $OUT"
+printf '%s' "$OUT" | grep -q '"passed":1' || fail "inline prod delete count: $OUT"
+
+# Canonical @pion-absent checks: unrelated name stays HIT, matching canonical
+# name fails closed, and upstream private fn shadowing fails cold & warm with
+# E_PRIVATE_SYMBOL.
+rm -rf "$RCAS/testmeta"
+HIT_PFX=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs 1 -p big_pkg "$RW" 2>&1 | sed -n 's/.*\[cas\] test-prod=big_pkg HIT key=\([0-9a-z_]*\).*/\1/p' | head -n 1)
+[ -n "$HIT_PFX" ] || fail "failed to capture test-prod HIT prefix"
+HIT_SIG=$(ls "$RCAS/sig/${HIT_PFX}"*.pionsig 2>/dev/null | head -n 1)
+[ -f "$HIT_SIG" ] || fail "missing prod .pionsig for prefix $HIT_PFX"
+HIT_KEY=$(basename "$HIT_SIG" .pionsig)
+HIT_STUB="$RCAS/sig/${HIT_KEY}.pionstub"
+[ -f "$HIT_STUB" ] || fail "missing prod .pionstub for $HIT_KEY"
+BASE_SIG=$(grep -l '^pkg base_lib' "$RCAS/sig/"*.pionsig 2>/dev/null | head -n 1)
+[ -f "$BASE_SIG" ] || fail "missing base_lib .pionsig"
+BASE_CANON=$(sed -n 's/^pkg //p' "$BASE_SIG" | head -n 1)
+[ -n "$BASE_CANON" ] || fail "missing base_lib canonical pkg name"
+cp "$HIT_SIG" "$TMP/hit_sig.bak"
+cp "$HIT_STUB" "$TMP/hit_stub.bak"
+printf '\n// @pion-absent %s:a:no_such_sym\n' "$BASE_CANON" >> "$HIT_SIG"
+rm -rf "$RCAS/testmeta"
+OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs 1 -p big_pkg "$RW" 2>&1) || fail "unrelated absent check: $OUT"
+printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key=' || fail "unrelated @pion-absent should still HIT: $OUT"
+cp "$TMP/hit_sig.bak" "$HIT_SIG"
+printf '\n// @pion-absent %s:a:base_val\n' "$BASE_CANON" >> "$HIT_SIG"
+rm -rf "$RCAS/testmeta"
+OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs 1 -p big_pkg "$RW" 2>&1) || fail "matching absent check: $OUT"
+if printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key='; then
+  fail "matching canonical @pion-absent MUST NOT HIT: $OUT"
+fi
+cp "$TMP/hit_sig.bak" "$HIT_SIG"
+cp "$RW/base_lib/src/lib.pion" "$TMP/base_lib.pion.bak"
+# Real compiler-generated @pion-absent via Local alias shadow: m04 imports
+# base_lib as Local, m05 defines struct Local + Local::fallback(), yielding
+# `// @pion-absent base_lib__<hash>:a:fallback`. Adding private `fn fallback()`
+# upstream MUST fail cold & warm with E_PRIVATE_SYMBOL (including when the
+# trailing 3 bytes of .pionsig are truncated so no trailing LF remains).
+cp "$RW/big_pkg/src/m04.pion" "$TMP/m04.pion.bak"
+printf 'pub fn base_val() -> Int {\n  10\n}\n' > "$RW/base_lib/src/lib.pion"
+for P in 1 2 3 4; do
+  printf 'pub fn pad%s() -> Int { %s }\n' "$P" "$P" >> "$RW/base_lib/src/lib.pion"
+done
+printf 'import "base_lib" as Local\npub fn f04() -> Int { 14 }\n' > "$RW/big_pkg/src/m04.pion"
+printf 'pub struct Local { x : Int }\npub fn Local::fallback() -> Int { 5 }\npub fn f05() -> Int { Local::base_val() + Local::fallback() }\n' > "$RW/big_pkg/src/m05.pion"
+env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" "$PIONC" build -o "$TMP/big_app_bin" "$RW/big_app" >/dev/null || fail "big_app build with Local alias"
+ABS_SIG=$(grep -l '^pkg big_pkg__' "$RCAS/sig/"*.pionsig 2>/dev/null | xargs grep -l "@pion-absent ${BASE_CANON}:a:fallback" 2>/dev/null | head -n 1)
+[ -f "$ABS_SIG" ] || fail "expected real @pion-absent ${BASE_CANON}:a:fallback in big_pkg .pionsig"
+cp "$ABS_SIG" "$TMP/abs_sig.bak"
+printf 'fn fallback() -> Int { 8 }\n' >> "$RW/base_lib/src/lib.pion"
+for CACHE_DIR in "$RCAS" "$RCOLD"; do
+  for J in 1 4; do
+    rm -rf "$CACHE_DIR/testmeta"
+    OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$CACHE_DIR" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs "$J" -p big_pkg "$RW")
+    printf '%s' "$OUT" | grep -q 'E_PRIVATE_SYMBOL' || fail "real @pion-absent ($CACHE_DIR J=$J) expected E_PRIVATE_SYMBOL: $OUT"
+    if printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key='; then
+      fail "real @pion-absent ($CACHE_DIR J=$J) MUST NOT HIT: $OUT"
+    fi
+  done
+done
+# Truncate last 3 bytes (no trailing newline) from ABS_SIG: must not HIT and must report E_PRIVATE_SYMBOL
+python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); b = p.read_bytes(); p.write_bytes(b[:-3])' "$ABS_SIG"
+for J in 1 4; do
+  rm -rf "$RCAS/testmeta"
+  OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs "$J" -p big_pkg "$RW")
+  printf '%s' "$OUT" | grep -q 'E_PRIVATE_SYMBOL' || fail "truncated trailing-3B @pion-absent (J=$J) expected E_PRIVATE_SYMBOL: $OUT"
+  if printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT key='; then
+    fail "truncated trailing-3B @pion-absent (J=$J) MUST NOT HIT: $OUT"
+  fi
+done
+cp "$TMP/abs_sig.bak" "$ABS_SIG"
+cp "$TMP/base_lib.pion.bak" "$RW/base_lib/src/lib.pion"
+cp "$TMP/m04.pion.bak" "$RW/big_pkg/src/m04.pion"
+cp "$TMP/m05.pion.bak" "$RW/big_pkg/src/m05.pion"
+
+# Corrupt / forged cache entries MUST fail closed on BOTH serial (--jobs 1) and
+# parallel (--jobs 4) paths, whether m05.pion steals dev_dep::dev_val() or is
+# unmodified (0 changed files in prod .rec must never yield files=0/18).
+rm -rf "$RCAS/testmeta"
+OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs 1 -p big_pkg "$RW" 2>&1) || fail "restore clean hit: $OUT"
+printf 'import "base_lib"\n\npub fn f05() -> Int {\n  dev_dep::dev_val()\n}\n' > "$RW/big_pkg/src/m05.pion"
+LEAK_KEY=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs 1 -p big_pkg "$RW" | sed -n 's/.*\[cas\] test-prod=big_pkg MISS key=\([0-9a-z_]*\).*/\1/p' | head -n 1)
+[ "${#LEAK_KEY}" -ge 64 ] || fail "failed to capture LEAK_KEY, got '$LEAK_KEY'"
+cp "$TMP/m05.pion.bak" "$RW/big_pkg/src/m05.pion"
+write_bad_sig() {
+  case "$1" in
+    trunc11)
+      printf 'pionsig v1\n' > "$2/sig/$3.pionsig"
+      ;;
+    wrong_pkg)
+      printf 'pionsig v1\npkg other__00000000\n' > "$2/sig/$3.pionsig"
+      printf 'pub fn x() -> Int { 1 }\n' > "$2/sig/$3.pionstub"
+      ;;
+    zero_byte)
+      : > "$2/sig/$3.pionsig"
+      printf 'pub fn x() -> Int { 1 }\n' > "$2/sig/$3.pionstub"
+      ;;
+    symlink)
+      ln -s "$TMP/hit_sig.bak" "$2/sig/$3.pionsig"
+      cp "$TMP/hit_stub.bak" "$2/sig/$3.pionstub"
+      ;;
+    orphan_sig)
+      cp "$TMP/hit_sig.bak" "$2/sig/$3.pionsig"
+      cp "$TMP/hit_stub.bak" "$2/sig/$3.pionstub"
+      ;;
+  esac
+}
+for CASE in trunc11 wrong_pkg zero_byte symlink orphan_sig; do
+  BAD_CAS="$TMP/bad_${CASE}"
+  rm -rf "$BAD_CAS"
+  cp -R "$RCAS" "$BAD_CAS"
+  rm -f "$BAD_CAS/sig/${LEAK_KEY}"* "$BAD_CAS/obj/${LEAK_KEY}"*
+  write_bad_sig "$CASE" "$BAD_CAS" "$LEAK_KEY"
+  printf 'import "base_lib"\n\npub fn f05() -> Int {\n  dev_dep::dev_val()\n}\n' > "$RW/big_pkg/src/m05.pion"
+  for J in 1 4; do
+    rm -rf "$BAD_CAS/testmeta"
+    OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$BAD_CAS" PION_CAS_TRACE=1 "$PIONC" test --jobs "$J" --json -p big_pkg -p big_pkg2 "$RW")
+    printf '%s' "$OUT" | grep -q 'm05.pion' || fail "bad cache $CASE (leak J=$J) missed m05.pion error: $OUT"
+    if printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT'; then
+      fail "bad cache $CASE (leak J=$J) MUST NOT HIT: $OUT"
+    fi
+    if printf '%s' "$OUT" | grep -q 'files=0/18'; then
+      fail "bad cache $CASE (leak J=$J) MUST NOT skip files=0/18: $OUT"
+    fi
+  done
+  cp "$TMP/m05.pion.bak" "$RW/big_pkg/src/m05.pion"
+  rm -f "$BAD_CAS/sig/${HIT_KEY}"* "$BAD_CAS/obj/${HIT_KEY}"*
+  write_bad_sig "$CASE" "$BAD_CAS" "$HIT_KEY"
+  for J in 1 4; do
+    rm -rf "$BAD_CAS/testmeta"
+    OUT=$(env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$BAD_CAS" PION_CAS_TRACE=1 "$PIONC" test --no-run --jobs "$J" -p big_pkg -p big_pkg2 "$RW" 2>&1) || fail "bad cache $CASE (clean J=$J): $OUT"
+    if printf '%s' "$OUT" | grep -q '\[cas\] test-prod=big_pkg HIT'; then
+      fail "bad cache $CASE (clean J=$J) MUST NOT HIT: $OUT"
+    fi
+    if printf '%s' "$OUT" | grep -q 'files=0/18'; then
+      fail "bad cache $CASE (clean J=$J) MUST NOT skip files=0/18: $OUT"
+    fi
+  done
+done
+
+# Prod fn signature change & cross-pkg dep .pionsig change
+printf 'import "base_lib"\n\npub fn f05(x : Int) -> Int {\n  base_lib::base_val() + x\n}\n' > "$RW/big_pkg/src/m05.pion"
+OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" "$PIONC" test --json -p big_pkg "$RW")
+printf '%s' "$OUT" | grep -q 'f05' || fail "prod sig change should fail caller: $OUT"
+cp "$TMP/m05.pion.bak" "$RW/big_pkg/src/m05.pion"
+
+printf 'pub fn base_val(x : Int) -> Int {\n  10 + x\n}\n' > "$RW/base_lib/src/lib.pion"
+OUT=$(run_fail env -u PION_NO_TEST_CACHE PION_CACHE_DIR="$RCAS" "$PIONC" test --json -p big_pkg "$RW")
+printf '%s' "$OUT" | grep -q 'base_val' || fail "cross-pkg dep sig change should fail: $OUT"
+cp "$TMP/base_lib.pion.bak" "$RW/base_lib/src/lib.pion"
+
 echo "p_dev_dependencies: OK"

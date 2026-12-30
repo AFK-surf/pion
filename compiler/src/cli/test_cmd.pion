@@ -6935,6 +6935,10 @@ struct DrvNeededObjs {
   /// `PION_VERIFY_MONO_CANON=1`: each needed package's kept SSA (`""` for one
   /// not needed); empty otherwise.
   pkg_ssa_paths : Array[String]
+  prod_compiler_fp : String
+  prod_chunk_fp : String
+  prod_use_ext_simd : Bool
+  prod_j2_mask : Int
 }
 
 ///|
@@ -7000,6 +7004,10 @@ fn drv_build_needed_objects(
       pkg_reach_errs: pkg_reach_errs,
       pkg_embed: [],
       pkg_ssa_paths: [],
+      prod_compiler_fp: "",
+      prod_chunk_fp: "",
+      prod_use_ext_simd: false,
+      prod_j2_mask: 0,
     })
   }
   let cache_dir = drv_resolve_cache_dir(world)
@@ -7175,8 +7183,8 @@ fn drv_build_needed_objects(
         Some(mask) => mask[k]
         None => want_reach
       }
+      pkg_keys[k] = dag.pkg_keys[k]
       if pkg_want_reach {
-        pkg_keys[k] = dag.pkg_keys[k]
         let p_ckeys = if ckeys.length() > 1 { ckeys } else { [dag.pkg_keys[k]] }
         pkg_chunk_keys[k] = p_ckeys
         if dag.pkg_reach_missing[k] {
@@ -7227,6 +7235,10 @@ fn drv_build_needed_objects(
     pkg_reach_errs: pkg_reach_errs,
     pkg_embed: dag.pkg_embed,
     pkg_ssa_paths: pkg_ssa_paths,
+    prod_compiler_fp: compiler_fp,
+    prod_chunk_fp: if direct_obj { chunk_fp } else { "" },
+    prod_use_ext_simd: use_ext_simd,
+    prod_j2_mask: drv_j2_disable_mask(world) | (if use_ext_simd { 256 } else { 0 }),
   })
 }
 
@@ -10854,6 +10866,13 @@ fn drv_prepare_ws_tests_loaded(
   let miss_pkg_roots : Array[String] = []
   let miss_prod_absents : Array[Array[String]] = []
   let miss_prod_sig_ok : Array[Bool] = []
+  let miss_prod_verified : Array[Bool] = []
+  let miss_prod_reuse_env : Array[String] = []
+  let mut prod_fp_init = built.prod_compiler_fp.length() > 0
+  let mut prod_fp_val = built.prod_compiler_fp
+  let mut prod_chunk_fp_val = built.prod_chunk_fp
+  let mut prod_use_ext_simd_val = built.prod_use_ext_simd
+  let mut prod_j2_mask_val = built.prod_j2_mask
   let zero_meta_keys : Array[String] = []
   let zero_meta_absents : Array[Array[(String, String)]] = []
   let sel_deps : Array[DrvTestJobDeps] = []
@@ -11157,16 +11176,40 @@ fn drv_prepare_ws_tests_loaded(
       miss_src_keys.push(test_src_key)
       miss_k0s.push(sel_k0s[si])
       miss_pkg_roots.push(sel_pkg_roots[si])
-      let (p_abs, p_ok) = if need[tk] {
+      let (p_abs, p_ok, p_ver, p_renv) = if need[tk] {
         match (if tk < built.sig_paths.length() { drv_sig_absent_keys_from_file(world, built.sig_paths[tk]) } else { None }) {
-          Some(ks) => (ks, true)
-          None => ([], false)
+          Some(ks) => (ks, true, true, "")
+          None => ([], false, false, "")
+        }
+      } else if node.dev_deps.length() > 0 && !verify_mono_canon {
+        if !prod_fp_init {
+          prod_fp_init = true
+          let p_ext = drv_resolve_simd_rt_lib_if_needed(world, qbe_target, rt_lib, pin, drv_ws_mentions_simd(world, nodes)).length() > 0
+          prod_use_ext_simd_val = p_ext
+          prod_j2_mask_val = j2_mask | (if p_ext { 256 } else { 0 })
+          match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=p_ext) {
+            Ok(pf) => {
+              prod_fp_val = pf.front
+              prod_chunk_fp_val = if direct_obj { drv_make_chunk_fp(pf.front, qbe_target, qbe_macos_ver, drv_win_seh(world, qbe_target), direct_obj) } else { "" }
+            }
+            Err(_) => ()
+          }
+        }
+        match drv_prod_cas_env(world, cache_dir, nodes, topo_order, trans, tk, built.sig_hashes, built.stub_hashes, built.pkg_keys, qbe_target, release, prod_fp_val, prod_chunk_fp_val, prod_use_ext_simd_val, prod_j2_mask_val, (prof_mask & 4) != 0) {
+          Some((up_sigs, tkey, renv)) =>
+            match drv_prod_cas_sig_hit(world, cache_dir, pin, nodes, topo_order, trans, tk, built.stub_paths, up_sigs, tkey, release, prod_fp_val, prod_use_ext_simd_val) {
+              Some(ks) => (ks, true, true, "")
+              None => ([], true, false, renv)
+            }
+          None => ([], true, false, "")
         }
       } else {
-        ([], true)
+        ([], true, false, "")
       }
       miss_prod_absents.push(p_abs)
       miss_prod_sig_ok.push(p_ok)
+      miss_prod_verified.push(p_ver)
+      miss_prod_reuse_env.push(p_renv)
     }
     si = si + 1
   }
@@ -11258,7 +11301,7 @@ fn drv_prepare_ws_tests_loaded(
           drv_pack_str_list(trans.topo_names[tk]),
           drv_pack_str_list(node.dep_aliases),
           drv_pack_str_list(node.deps),
-          if !need[tk] && node.dev_deps.length() > 0 { "1" } else { "0" },
+          if !need[tk] && !miss_prod_verified[mi] && node.dev_deps.length() > 0 { "1" } else { "0" },
           miss_k0s[mi],
           miss_src_keys[mi],
           drv_embed_env_pack(drv_embed_env_node(world, node)),
@@ -11266,6 +11309,8 @@ fn drv_prepare_ws_tests_loaded(
           if sel_need_reach[cur_si] { "1" } else { "0" },
           node.dir,
           drv_pack_str_list(miss_prod_absents[mi]),
+          miss_prod_reuse_env[mi],
+          node.declared_name,
         ]),
       )
       moi = moi + 1
@@ -11307,6 +11352,7 @@ fn drv_prepare_ws_tests_loaded(
     let w_prof_mask = prof_mask
     let w_j2_mask = nat_j2_mask
     let w_cache_dir = cache_dir
+    let w_prod_chunk_fp = prod_chunk_fp_val
     let w_can_publish_emb = pin.lock_handle >= 0L
     scope(world, fn(s : Scope) -> Unit {
       let mut wi = 0
@@ -11376,6 +11422,8 @@ fn drv_prepare_ws_tests_loaded(
             let w_want_reach = wf[19] == "1"
             let pkg_dir = wf[20]
             let w_prod_absents = drv_unpack_str_list(wf[21])
+            let w_prod_reuse_env = wf[22]
+            let w_declared_name = wf[23]
             let imports : Array[ImportedPkg] = []
             let mut stub_unloadable = false
             let mut di = 0
@@ -11473,6 +11521,13 @@ fn drv_prepare_ws_tests_loaded(
               )
             })
             let (prod_diags, dev_prod_absents) = if !has_dev || cr0.diagnostics.length() > 0 {
+              ([], [])
+            } else if cr0.tc.embed_reqs.length() == 0 && drv_check_prod_sources_inc(
+              world, w_cache_dir, w_prod_chunk_fp, w_prod_reuse_env,
+              pkg_name, w_declared_name, pkg_dir, ws_pkg_cwd,
+              tpaths, tsources, imports, prod_names, prod_aliases, prod_targets,
+              fn() { drv_embed_env_unpack(w_env) },
+            ) {
               ([], [])
             } else {
               drv_check_prod_sources_only(
@@ -11725,7 +11780,14 @@ fn drv_prepare_ws_tests_loaded(
           false,
         )
       })
-      let (prod_diags, dev_prod_absents) = if need[tk] || cr0.diagnostics.length() > 0 {
+      let (prod_diags, dev_prod_absents) = if need[tk] || miss_prod_verified[mi] || cr0.diagnostics.length() > 0 {
+        ([], [])
+      } else if cr0.tc.embed_reqs.length() == 0 && drv_check_prod_sources_inc(
+        world, cache_dir, prod_chunk_fp_val, miss_prod_reuse_env[mi],
+        node.name, node.declared_name, node.dir, ws_pkg_cwd,
+        tpaths, tsources, imports, trans.topo_names[tk], node.dep_aliases, node.deps,
+        fn() { drv_embed_env_node(world, node) },
+      ) {
         ([], [])
       } else {
         drv_check_prod_without_dev(node, tpaths, tsources, imports, trans.topo_names[tk])
