@@ -2776,6 +2776,7 @@ pub fn reach_compute_pkg_fingerprints(
   has_opaque_native : Bool,
   extra_exported_c_syms : Array[String],
   opaque_exports_incomplete : Bool,
+  test_unit_idxs~ : Array[Int] = [],
   cstub_ref_internal~ : Bool = false,
   out_stats~ : Array[Int] = [],
   hash_str~ : (String) -> String = reach_sha256_hex,
@@ -2785,6 +2786,22 @@ pub fn reach_compute_pkg_fingerprints(
   }
   if test_unit_idx < 0 || test_unit_idx >= units.length() {
     return Err("reach_corrupt")
+  }
+  let is_grouped = test_unit_idxs.length() > 0
+  let is_test_unit : Array[Bool] = Array::make(units.length(), false)
+  if is_grouped {
+    let mut tui = 0
+    while tui < test_unit_idxs.length() {
+      let idx = test_unit_idxs[tui]
+      if idx < 0 || idx >= units.length() || is_test_unit[idx] {
+        return Err("reach_corrupt")
+      }
+      is_test_unit[idx] = true
+      tui = tui + 1
+    }
+    is_test_unit[test_unit_idx] = true
+  } else {
+    is_test_unit[test_unit_idx] = true
   }
   // Validate test display name uniqueness within the package.
   let tname_seen : Map[String, Bool] = Map::new()
@@ -2805,6 +2822,8 @@ pub fn reach_compute_pkg_fingerprints(
   let export_data_syms : Array[String] = []
   let c_export_seen : Map[String, Bool] = Map::new()
   let c_export_syms : Array[String] = []
+  let test_sym_seen : Map[String, Bool] = Map::new()
+  let test_sym_dup : Map[String, Bool] = Map::new()
   let mut dropped_internal_data = 0
 
   // Validate symbol uniqueness across every unit (including unreachable ones)
@@ -2818,9 +2837,16 @@ pub fn reach_compute_pkg_fingerprints(
     while ni < bu.unit.nodes.length() {
       let nd = bu.unit.nodes[ni]
       let nid = node_unit.length()
+      if is_grouped && reach_is_test_fn_sym(nd.sym) {
+        if nd.is_weak || test_sym_seen.contains(nd.sym) {
+          test_sym_dup.set(nd.sym, true)
+        } else {
+          test_sym_seen.set(nd.sym, true)
+        }
+      }
       if nd.is_export {
         if export_map.contains(nd.sym) {
-          return Err("dup_export")
+          return Err(if is_grouped && reach_is_test_fn_sym(nd.sym) { "reach_corrupt" } else { "dup_export" })
         }
         export_map.set(nd.sym, nid)
         if has_opaque_native &&
@@ -2890,6 +2916,39 @@ pub fn reach_compute_pkg_fingerprints(
   let base_v_cnt = node_unit.length()
   let test_unit = units[test_unit_idx].unit
   let test_lmap = local_maps[test_unit_idx]
+  let init_root_units : Array[Int] = []
+  let init_root_syms : Array[String] = []
+  if is_grouped {
+    let mut tui = 0
+    while tui < test_unit_idxs.length() {
+      let u_idx = test_unit_idxs[tui]
+      let irs = units[u_idx].unit.init_roots
+      let mut iri = 0
+      while iri < irs.length() {
+        init_root_units.push(u_idx)
+        init_root_syms.push(irs[iri])
+        iri = iri + 1
+      }
+      tui = tui + 1
+    }
+    if !test_unit_idxs.contains(test_unit_idx) {
+      let irs = test_unit.init_roots
+      let mut iri = 0
+      while iri < irs.length() {
+        init_root_units.push(test_unit_idx)
+        init_root_syms.push(irs[iri])
+        iri = iri + 1
+      }
+    }
+  } else {
+    let irs = test_unit.init_roots
+    let mut iri = 0
+    while iri < irs.length() {
+      init_root_units.push(test_unit_idx)
+      init_root_syms.push(irs[iri])
+      iri = iri + 1
+    }
+  }
 
   // Expand `test_unit.init_roots` through clean compiler init wrappers / bodies /
   // chunks to flatten `init_chunk_*` boundaries into one ordered sequence of:
@@ -2934,9 +2993,10 @@ pub fn reach_compute_pkg_fingerprints(
       }
     }
     let mut rii = 0
-    while rii < test_unit.init_roots.length() && !init_cycle {
-      let ir = test_unit.init_roots[rii]
-      let resolved = match test_lmap.get(ir) {
+    while rii < init_root_syms.length() && !init_cycle {
+      let ru = init_root_units[rii]
+      let ir = init_root_syms[rii]
+      let resolved = match local_maps[ru].get(ir) {
         Some(n) => Some(n)
         None => export_map.get(ir)
       }
@@ -2986,7 +3046,7 @@ pub fn reach_compute_pkg_fingerprints(
         }
         None => {
           ie_kind.push(2)
-          ie_unit.push(test_unit_idx)
+          ie_unit.push(ru)
           ie_nid.push(-1)
           ie_sym.push(ir)
           ie_seg_idx.push(-1)
@@ -3013,12 +3073,15 @@ pub fn reach_compute_pkg_fingerprints(
         None => export_map.get(it.self_sym)
       }
       match cand {
-        Some(dnid) =>
-          if node_unit[dnid] == su && units[su].unit.nodes[node_orig_idx[dnid]].kind == "D" {
+        Some(dnid) => {
+          let tu = node_unit[dnid]
+          let same_owner = tu == su || (is_grouped && is_test_unit[su] && is_test_unit[tu])
+          if same_owner && units[tu].unit.nodes[node_orig_idx[dnid]].kind == "D" {
             tdnid = dnid
             let prev = target_counts.get(dnid).unwrap_or(0)
             target_counts.set(dnid, prev + 1)
           }
+        }
         None => ()
       }
     }
@@ -3242,9 +3305,10 @@ pub fn reach_compute_pkg_fingerprints(
       ii = ii + 1
     }
   } else {
-    while ii < test_unit.init_roots.length() {
-      let ir = test_unit.init_roots[ii]
-      match test_lmap.get(ir) {
+    while ii < init_root_syms.length() {
+      let ru = init_root_units[ii]
+      let ir = init_root_syms[ii]
+      match local_maps[ru].get(ir) {
         Some(nid) => roots.push(nid)
         None =>
           match export_map.get(ir) {
@@ -3260,14 +3324,30 @@ pub fn reach_compute_pkg_fingerprints(
   ti = 0
   while ti < test_names.length() {
     let tsym = test_syms[ti]
-    let tnid = match test_lmap.get(tsym) {
-      Some(nid) => {
-        if test_unit.nodes[node_orig_idx[nid]].kind != "F" {
-          return Err("reach_corrupt")
-        }
-        nid
+    let tnid = if is_grouped {
+      if test_sym_dup.contains(tsym) {
+        return Err("reach_corrupt")
       }
-      None => return Err("reach_corrupt")
+      match export_map.get(tsym) {
+        Some(nid) => {
+          let tu = node_unit[nid]
+          if !is_test_unit[tu] || units[tu].unit.nodes[node_orig_idx[nid]].kind != "F" {
+            return Err("reach_corrupt")
+          }
+          nid
+        }
+        None => return Err("reach_corrupt")
+      }
+    } else {
+      match test_lmap.get(tsym) {
+        Some(nid) => {
+          if test_unit.nodes[node_orig_idx[nid]].kind != "F" {
+            return Err("reach_corrupt")
+          }
+          nid
+        }
+        None => return Err("reach_corrupt")
+      }
     }
     test_nids.push(tnid)
     roots.push(tnid)
@@ -3670,11 +3750,12 @@ pub fn reach_compute_pkg_fingerprints(
   } else {
     h.reset()
     reach_fp_lp(h, "init-order-v2")
-    reach_fp_u32(h, test_unit.init_roots.length())
+    reach_fp_u32(h, init_root_syms.length())
     ii = 0
-    while ii < test_unit.init_roots.length() {
-      let ir = test_unit.init_roots[ii]
-      match test_lmap.get(ir) {
+    while ii < init_root_syms.length() {
+      let ru = init_root_units[ii]
+      let ir = init_root_syms[ii]
+      match local_maps[ru].get(ir) {
         Some(nid) => {
           let sc = comp_id[nid]
           reach_fp_lp(h, "N")

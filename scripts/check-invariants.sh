@@ -104,6 +104,7 @@ HOTSPOT_LIMITS = {
     "cli/pkg_check_drv.pion": 360,
     "cli/pkg_pack.pion": 380,
     "cli/pkg_rec.pion": 290,
+    "cli/test_grouped.pion": 460,
     "cli/test_split.pion": 255,
     "cli/unit_recs.pion": 300,
     "cli/ws_dag*.pion": 8210,

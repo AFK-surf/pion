@@ -75,6 +75,8 @@ struct DrvReachPkgInfo {
   candidate_indices : Array[Int]
   test_okey : String
   test_reach_path : String
+  test_chunk_keys : Array[String]
+  test_chunk_reach_paths : Array[String]
   dep_sids : Array[String]
   dep_lids : Array[String]
   dep_cidxs : Array[Int]
@@ -103,6 +105,8 @@ fn drv_reach_pkg_info_empty(pkg_name : String, stable_id : String, pkg_dir : Str
     candidate_indices: [],
     test_okey: "",
     test_reach_path: "",
+    test_chunk_keys: [],
+    test_chunk_reach_paths: [],
     dep_sids: [],
     dep_lids: [],
     dep_cidxs: [],
@@ -1315,32 +1319,79 @@ fn drv_reach_eval_pkg_fingerprints(
     })
     i = i + 1
   }
-  let tck = info.test_reach_path + "|" + info.test_okey
-  let tu_res = match unit_cache.get(tck) {
-    Some(cached) => cached
-    None => {
-      let computed = match fs_read(world, info.test_reach_path) {
-        Ok(s) => reach_decode_unit(s, info.test_okey, hash_str=drv_sha256_str)
-        Err(_) => Err("reach_unavailable")
+  let test_unit_idxs : Array[Int] = []
+  let mut test_unit_idx = -1
+  if info.test_chunk_keys.length() > 0 {
+    if info.test_chunk_keys.length() != info.test_chunk_reach_paths.length() {
+      return Err(drv_reach_fmt_err("reach_corrupt", "bad_test_chunks", info.pkg_name, info.test_okey))
+    }
+    let mut tci = 0
+    while tci < info.test_chunk_keys.length() {
+      let tk = info.test_chunk_keys[tci]
+      let trp = info.test_chunk_reach_paths[tci]
+      let tck = trp + "|" + tk
+      let tu_res = match unit_cache.get(tck) {
+        Some(cached) => cached
+        None => {
+          let computed = match fs_read(world, trp) {
+            Ok(s) => reach_decode_unit(s, tk, hash_str=drv_sha256_str)
+            Err(_) => Err("reach_unavailable")
+          }
+          unit_cache.set(tck, computed)
+          computed
+        }
       }
-      unit_cache.set(tck, computed)
-      computed
+      let tu = match tu_res {
+        Ok(v) => v
+        Err(e) => {
+          let st = if e == "reach_unavailable" { "read_test_reach" } else { "decode_test_reach" }
+          return Err(drv_reach_fmt_err(e, st, info.pkg_name, tk))
+        }
+      }
+      let uidx = units.length()
+      if tu.init_roots.length() > 0 && test_unit_idx < 0 {
+        test_unit_idx = uidx
+      }
+      test_unit_idxs.push(uidx)
+      units.push(ReachBoundUnit::{
+        stable_pkg_id: info.stable_id,
+        logical_unit_id: "testobj",
+        chunk_idx: tci,
+        unit: tu,
+      })
+      tci = tci + 1
     }
-  }
-  let tu = match tu_res {
-    Ok(v) => v
-    Err(e) => {
-      let st = if e == "reach_unavailable" { "read_test_reach" } else { "decode_test_reach" }
-      return Err(drv_reach_fmt_err(e, st, info.pkg_name, info.test_okey))
+    if test_unit_idx < 0 {
+      test_unit_idx = test_unit_idxs[test_unit_idxs.length() - 1]
     }
+  } else {
+    let tck = info.test_reach_path + "|" + info.test_okey
+    let tu_res = match unit_cache.get(tck) {
+      Some(cached) => cached
+      None => {
+        let computed = match fs_read(world, info.test_reach_path) {
+          Ok(s) => reach_decode_unit(s, info.test_okey, hash_str=drv_sha256_str)
+          Err(_) => Err("reach_unavailable")
+        }
+        unit_cache.set(tck, computed)
+        computed
+      }
+    }
+    let tu = match tu_res {
+      Ok(v) => v
+      Err(e) => {
+        let st = if e == "reach_unavailable" { "read_test_reach" } else { "decode_test_reach" }
+        return Err(drv_reach_fmt_err(e, st, info.pkg_name, info.test_okey))
+      }
+    }
+    test_unit_idx = units.length()
+    units.push(ReachBoundUnit::{
+      stable_pkg_id: info.stable_id,
+      logical_unit_id: "testobj",
+      chunk_idx: 0,
+      unit: tu,
+    })
   }
-  let test_unit_idx = units.length()
-  units.push(ReachBoundUnit::{
-    stable_pkg_id: info.stable_id,
-    logical_unit_id: "testobj",
-    chunk_idx: 0,
-    unit: tu,
-  })
   let stats : Array[Int] = if drv_reach_trace_exports(world) { [0, 0, 0] } else { [] }
   let res = reach_compute_pkg_fingerprints(
     units,
@@ -1349,6 +1400,7 @@ fn drv_reach_eval_pkg_fingerprints(
     info.has_opaque_native,
     [],
     info.opaque_exports_incomplete,
+    test_unit_idxs=test_unit_idxs,
     cstub_ref_internal=info.cstub_ref_internal,
     out_stats=stats,
     hash_str=drv_sha256_bytes_str,
@@ -1389,10 +1441,12 @@ fn drv_reachfp_key(info : DrvReachPkgInfo) -> String {
     return ""
   }
   let ndep = info.dep_keys.length()
+  let ntck = info.test_chunk_keys.length()
   if info.host_fp.length() == 0 ||
     info.stable_id.length() == 0 ||
     info.test_okey.length() == 0 ||
-    info.test_reach_path.length() == 0 ||
+    (ntck == 0 && info.test_reach_path.length() == 0) ||
+    (ntck > 0 && info.test_chunk_reach_paths.length() != ntck) ||
     info.all_test_names.length() == 0 ||
     info.dep_sids.length() != ndep ||
     info.dep_lids.length() != ndep ||
@@ -1404,7 +1458,20 @@ fn drv_reachfp_key(info : DrvReachPkgInfo) -> String {
   drv_reachfp_lp(sb, "reachfp-v5")
   drv_reachfp_lp(sb, info.host_fp)
   drv_reachfp_lp(sb, info.stable_id)
-  drv_reachfp_lp(sb, "testobj")
+  if ntck > 0 {
+    drv_reachfp_lp(sb, "testobj_grp_v1")
+    drv_reachfp_lp(sb, ntck.to_string())
+    let mut tci = 0
+    while tci < ntck {
+      if info.test_chunk_keys[tci].length() == 0 {
+        return ""
+      }
+      drv_reachfp_lp(sb, info.test_chunk_keys[tci])
+      tci = tci + 1
+    }
+  } else {
+    drv_reachfp_lp(sb, "testobj")
+  }
   drv_reachfp_lp(sb, info.test_okey)
   drv_reachfp_lp(sb, ndep.to_string())
   let mut i = 0

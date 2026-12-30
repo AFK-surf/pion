@@ -11017,6 +11017,12 @@ fn drv_prepare_ws_tests_loaded(
   }
   let tm_dir = cache_dir + "/testmeta"
   let verify_mono_canon = drv_verify_mono_canon(world)
+  let keep_native_ssa = drv_keep_native_ssa(world)
+  let test_chunk_fp = if direct_obj {
+    drv_make_chunk_fp(compiler_fp, qbe_target, qbe_macos_ver, drv_win_seh(world, qbe_target), direct_obj)
+  } else {
+    ""
+  }
   let _ = fs_mkdir_p(world, tb_dir)
   let ws_pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
   let link_cc_ver_cache : Map[String, String] = match shared_cc_ver_cache {
@@ -11028,15 +11034,12 @@ fn drv_prepare_ws_tests_loaded(
   let sel_all_names : Array[Array[String]] = []
   let sel_cand_idxs : Array[Array[Int]] = []
   let sel_okeys : Array[String] = []
+  let sel_reach_keys : Array[Array[String]] = []
   let reach_new_keys : Array[String] = []
   let reach_new_sizes : Array[Int64] = []
   si = 0
   while si < nsel {
-    job_slots.push(None)
-    sel_reach_errs.push("")
-    sel_all_names.push([])
-    sel_cand_idxs.push([])
-    sel_okeys.push("")
+    job_slots.push(None); sel_reach_errs.push(""); sel_all_names.push([]); sel_cand_idxs.push([]); sel_okeys.push(""); sel_reach_keys.push([])
     si = si + 1
   }
   let miss_si : Array[Int] = []
@@ -11067,6 +11070,7 @@ fn drv_prepare_ws_tests_loaded(
   let sel_pin_start : Array[Int] = []
   let sel_pin_cnt : Array[Int] = []
   let sel_pin_reach_idx : Array[Int] = []
+  let sel_pin_reach_cnt : Array[Int] = []
   let tm_pin_keys : Array[String] = []
   let tm_pin_paths : Array[String] = []
   let tm_sha_memo : Map[String, String] = Map::new()
@@ -11165,6 +11169,8 @@ fn drv_prepare_ws_tests_loaded(
     let mut p_start = -1
     let mut p_cnt = 0
     let mut p_reach_idx = -1
+    let mut p_reach_cnt = 0
+    let mut man_keys : Array[String] = []
     // `PION_VERIFY_MONO_CANON=1` compiles the test package again (no `testmeta`
     // HIT): its SSA is checked against its dependencies' before linking.
     if !verify_mono_canon && pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
@@ -11208,17 +11214,14 @@ fn drv_prepare_ws_tests_loaded(
                       tm_pin_paths.push(cache_dir + "/obj/" + man.keys[mci] + ".o")
                       mci = mci + 1
                     }
+                    man_keys = man.keys
                   }
                 None => ()
               }
             }
             if parsed_meta is Some(_) && sel_need_reach[si] {
-              let rpath = tb_dir + "/" + meta.okey + ".reach"
-              if drv_is_nonempty_regular_file(world, rpath) {
-                p_reach_idx = tm_pin_keys.length()
-                tm_pin_keys.push("testbin:" + meta.okey + ".reach")
-                tm_pin_paths.push(rpath)
-              }
+              let (ri, rc) = drv_test_grp_pin_meta_reach(world, cache_dir, tb_dir, meta.okey, man_keys, sel_reach_keys[si], tm_pin_keys, tm_pin_paths)
+              p_reach_idx = ri; p_reach_cnt = rc
             }
           }
           None => ()
@@ -11233,6 +11236,7 @@ fn drv_prepare_ws_tests_loaded(
     sel_pin_start.push(p_start)
     sel_pin_cnt.push(p_cnt)
     sel_pin_reach_idx.push(p_reach_idx)
+    sel_pin_reach_cnt.push(p_reach_cnt)
     si = si + 1
   }
   let tm_pin_oks = drv_cas_pin_and_verify_batch(world, cache_dir, pin, tm_pin_keys, tm_pin_paths)
@@ -11247,6 +11251,7 @@ fn drv_prepare_ws_tests_loaded(
     let p_start = sel_pin_start[si]
     let p_cnt = sel_pin_cnt[si]
     let p_reach_idx = sel_pin_reach_idx[si]
+    let p_reach_cnt = sel_pin_reach_cnt[si]
     let mut meta_hit = false
     if p_start >= 0 && p_cnt > 0 {
       let mut ok = true
@@ -11289,54 +11294,13 @@ fn drv_prepare_ws_tests_loaded(
               }
               let run_idx = drv_filter_tests(meta.names, filters)
               if collect_reach_info && sel_need_reach[si] && run_idx.length() > 0 {
-                let rpath = tb_dir + "/" + meta.okey + ".reach"
-                let r_ok = if pin.lock_handle < 0L {
-                  drv_is_nonempty_regular_file(world, rpath)
-                } else {
-                  p_reach_idx >= 0 && tm_pin_oks[p_reach_idx]
-                }
-                if !r_ok {
-                  match drv_reach_rebuild_test_no_qbe(
-                    world,
-                    cache_dir,
-                    tb_dir,
-                    nodes,
-                    topo_order,
-                    trans,
-                    built.stub_paths,
-                    tk,
-                    sel_clos[si],
-                    node,
-                    sel_tpaths[si],
-                    sel_tsources[si],
-                    sel_embed[si],
-                    meta.okey,
-                    compiler_fp,
-                    qbe_target,
-                    qbe_macos_ver,
-                    release,
-                    nat_j2_mask,
-                    pin,
-                    trace,
-                    prof_mask=prof_mask,
-                  ) {
-                    Ok(_) => ()
-                    Err(re) => {
-                      let (rc, rd) = drv_reach_err_parts(re)
-                      if rc == "reach_mismatch" {
-                        meta_hit = false
-                        if trace {
-                          io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REBUILD_REACH_FALLBACK reason=reach_mismatch" + (if rd.length() > 0 { " " + rd } else { "" }) + " okey=" + drv_prefix16(meta.okey))
-                        }
-                      } else {
-                        sel_reach_errs[si] = re
-                        if trace {
-                          io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REACH_ERR code=" + rc + (if rd.length() > 0 { " " + rd } else { "" }))
-                        }
-                      }
-                    }
-                  }
-                }
+                meta_hit = drv_test_grp_hit_reach_check(
+                  world, cache_dir, tb_dir, nodes, topo_order, trans, built.stub_paths, tk,
+                  sel_clos[si], node, sel_tpaths[si], sel_tsources[si], sel_embed[si], meta.okey,
+                  compiler_fp, test_chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask,
+                  pin, trace, prof_mask, direct_obj, keep_native_ssa, verify_mono_canon,
+                  p_reach_idx, p_reach_cnt, tm_pin_oks, si, sel_reach_keys, sel_reach_errs,
+                )
               }
               if meta_hit {
                 drv_add_test_counts(counts, meta.names.length(), run_idx.length())
@@ -11425,18 +11389,12 @@ fn drv_prepare_ws_tests_loaded(
   // Packages checked and emitted on this thread: all of them, or with several
   // workers those a worker sent back (an upstream stub it could not load, whose
   // sources only this thread has).
-  let keep_native_ssa = drv_keep_native_ssa(world)
-  let test_chunk_fp = if direct_obj {
-    drv_make_chunk_fp(compiler_fp, qbe_target, qbe_macos_ver, drv_win_seh(world, qbe_target), direct_obj)
-  } else {
-    ""
-  }
   let par_mis : Array[Int] = []
   let serial_mis : Array[Int] = []
   let mut mi_split = 0
   while mi_split < nmiss {
     let cur_si = miss_si[mi_split]
-    if nw_max <= 1 || drv_test_pkg_grouped_ok(false, direct_obj, keep_native_ssa, verify_mono_canon, prof_mask, sel_need_reach[cur_si], pin.lock_handle >= 0L, miss_tpaths[mi_split].length()) {
+    if nw_max <= 1 || drv_test_pkg_grouped_ok(false, direct_obj, keep_native_ssa, verify_mono_canon, prof_mask, pin.lock_handle >= 0L, miss_tpaths[mi_split].length()) {
       serial_mis.push(mi_split)
     } else {
       par_mis.push(mi_split)
@@ -12040,7 +11998,7 @@ fn drv_prepare_ws_tests_loaded(
         tk,
       )
       let fallbacks = drv_test_stub_fallbacks(drv_imports_from_sources(imports), nodes, built.stub_hashes, src_keyed_memo)
-      if drv_test_pkg_grouped_ok(false, direct_obj, keep_native_ssa, verify_mono_canon, prof_mask, sel_need_reach[cur_si], pin.lock_handle >= 0L, tpaths.length()) {
+      if drv_test_pkg_grouped_ok(false, direct_obj, keep_native_ssa, verify_mono_canon, prof_mask, pin.lock_handle >= 0L, tpaths.length()) {
         let check_dev_prod = !need[tk] && !miss_prod_verified[mi] && node.dev_deps.length() > 0
         let gout = match drv_test_emit_grouped(
           world, cache_dir, pin, nodes, node, tview, tpaths, tsources, imports,
@@ -12049,7 +12007,7 @@ fn drv_prepare_ws_tests_loaded(
           miss_k0s[mi], miss_src_keys[mi], sel_embed[cur_si],
           check_dev_prod, prod_chunk_fp_val, miss_prod_reuse_env[mi], miss_prod_absents[mi],
           compiler_fp, test_chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask,
-          use_ext_simd, nw_max, filters,
+          use_ext_simd, nw_max, filters, sel_need_reach[cur_si],
         ) {
           Err(e) => {
             drv_remove_temp_files(world, created_ssas)
@@ -12059,6 +12017,7 @@ fn drv_prepare_ws_tests_loaded(
         }
         miss_src_keys[mi] = gout.t_key
         sel_embed[cur_si] = gout.embed
+        if collect_reach_info { drv_test_grp_set_reach(cur_si, gout, sel_all_names, sel_cand_idxs, sel_okeys, sel_reach_keys) }
         drv_add_test_counts(counts, gout.names.length(), gout.run_idx.length())
         let meta_key = if miss_prod_sig_ok[mi] { drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks) } else { "" }
         if gout.names.length() == 0 {
@@ -12424,7 +12383,9 @@ fn drv_prepare_ws_tests_loaded(
         all_test_names: sel_all_names[si],
         candidate_indices: sel_cand_idxs[si],
         test_okey: sel_okeys[si],
-        test_reach_path: if sel_okeys[si].length() > 0 { tb_dir + "/" + sel_okeys[si] + ".reach" } else { "" },
+        test_reach_path: if sel_okeys[si].length() > 0 && sel_reach_keys[si].length() == 0 { tb_dir + "/" + sel_okeys[si] + ".reach" } else { "" },
+        test_chunk_keys: sel_reach_keys[si],
+        test_chunk_reach_paths: drv_test_grp_reach_paths(cache_dir, sel_reach_keys[si]),
         dep_sids: dep_sids,
         dep_lids: dep_lids,
         dep_cidxs: dep_cidxs,
