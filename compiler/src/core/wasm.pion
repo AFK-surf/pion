@@ -9608,6 +9608,1945 @@ fn wasm_compute_hot_blocks(
 }
 
 ///|
+fn wasm_ctx_sig_arity(ctx : WasmModCtx, sidx : Int) -> (Int, Int) {
+  match ctx.frozen {
+    Some(fs) =>
+    if sidx >= 0 && sidx < fs.sig_param_lens.length() {
+      (fs.sig_param_lens[sidx], if fs.sig_ret_tys[sidx] == WASM_TY_VOID { 0 } else { 1 })
+    } else {
+      (-1, -1)
+    }
+    None =>
+    if sidx >= 0 && sidx < ctx.sigs.length() {
+      (ctx.sigs[sidx].param_tys.length(), if ctx.sigs[sidx].ret_ty == WASM_TY_VOID { 0 } else { 1 })
+    } else {
+      (-1, -1)
+    }
+  }
+}
+
+///|
+fn wasm_bc_read_u32(code : Array[Int], pos : Int, end : Int) -> (Int, Int) {
+  let mut v = 0
+  let mut sh = 0
+  let mut p = pos
+  while p < end && sh < 35 {
+    let b = code[p] & 0xFF
+    p = p + 1
+    v = v | ((b & 0x7F) << sh)
+    if (b & 0x80) == 0 {
+      return (v, p)
+    }
+    sh = sh + 7
+  }
+  (-1, end + 1)
+}
+
+///|
+fn wasm_bc_skip_sleb(code : Array[Int], pos : Int, end : Int) -> Int {
+  let mut p = pos
+  let mut n = 0
+  while p < end && n < 10 {
+    let b = code[p] & 0xFF
+    p = p + 1
+    n = n + 1
+    if (b & 0x80) == 0 {
+      return p
+    }
+  }
+  end + 1
+}
+
+///|
+fn wasm_bc_bs_set(bs : Array[Int64], base : Int, idx : Int) -> Unit {
+  let w = idx >> 6
+  let bit = idx & 63
+  bs[base + w] = bs[base + w] | (1L << bit)
+}
+
+///|
+fn wasm_bc_bs_clr(bs : Array[Int64], base : Int, idx : Int) -> Unit {
+  let w = idx >> 6
+  let bit = idx & 63
+  bs[base + w] = bs[base + w] & ((1L << bit) ^ -1L)
+}
+
+///|
+fn wasm_bc_bs_get(bs : Array[Int64], base : Int, idx : Int) -> Bool {
+  let w = idx >> 6
+  let bit = idx & 63
+  (bs[base + w] & (1L << bit)) != 0L
+}
+
+///|
+fn wasm_bc_bs_overlaps(a : Array[Int64], ab : Int, b : Array[Int64], bb : Int, nw : Int) -> Bool {
+  let mut w = 0
+  while w < nw {
+    if (a[ab + w] & b[bb + w]) != 0L {
+      return true
+    }
+    w = w + 1
+  }
+  false
+}
+
+///|
+fn wasm_bc_bs_or_into(dst : Array[Int64], db : Int, src : Array[Int64], sb : Int, nw : Int) -> Unit {
+  let mut w = 0
+  while w < nw {
+    dst[db + w] = dst[db + w] | src[sb + w]
+    w = w + 1
+  }
+}
+
+///|
+fn wasm_bc_bs_zero(bs : Array[Int64], base : Int, nw : Int) -> Unit {
+  let mut w = 0
+  while w < nw {
+    bs[base + w] = 0L
+    w = w + 1
+  }
+}
+
+///|
+fn wasm_bc_bs_copy(dst : Array[Int64], db : Int, src : Array[Int64], sb : Int, nw : Int) -> Unit {
+  let mut w = 0
+  while w < nw {
+    dst[db + w] = src[sb + w]
+    w = w + 1
+  }
+}
+
+///|
+struct WasmBcCfgLive {
+  nb : Int
+  bb_start : Array[Int]
+  bb_end : Array[Int]
+  reach : Array[Bool]
+  lin_bs : Array[Int64]
+  lout_bs : Array[Int64]
+}
+
+///|
+fn wasm_bc_build_cfg_liveness(
+  ops : Array[Int],
+  imm0 : Array[Int],
+  opt_len : Int,
+  nw : Int,
+) -> Option[WasmBcCfgLive] {
+  let bb_start : Array[Int] = []
+  let bb_end : Array[Int] = []
+  let bb_succ : Array[Array[Int]] = []
+  let bb_term : Array[Bool] = []
+  let mut cur = 0
+  bb_start.push(0); bb_end.push(0); bb_succ.push([]); bb_term.push(false)
+  let stk_kind : Array[Int] = [] // 0=block, 1=loop, 2=if
+  let stk_hdr : Array[Int] = []
+  let stk_exit : Array[Int] = []
+  let stk_if_bb : Array[Int] = []
+  let stk_has_else : Array[Bool] = []
+  // Function frame
+  let fn_exit = 1
+  bb_start.push(opt_len); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(true)
+  stk_kind.push(0); stk_hdr.push(-1); stk_exit.push(fn_exit); stk_if_bb.push(-1); stk_has_else.push(false)
+
+  let mut i = 0
+  while i < opt_len {
+    let op = ops[i]
+    if op == -1 {
+      i = i + 1
+      continue
+    }
+    if op == WASM_OP_BLOCK {
+      let ex = bb_start.length()
+      bb_start.push(opt_len); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(false)
+      stk_kind.push(0); stk_hdr.push(-1); stk_exit.push(ex); stk_if_bb.push(-1); stk_has_else.push(false)
+    } else if op == WASM_OP_LOOP {
+      bb_end[cur] = i
+      let hdr = bb_start.length()
+      bb_start.push(i + 1); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(false)
+      let ex = bb_start.length()
+      bb_start.push(opt_len); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(false)
+      if !bb_term[cur] { bb_succ[cur].push(hdr) }
+      cur = hdr
+      stk_kind.push(1); stk_hdr.push(hdr); stk_exit.push(ex); stk_if_bb.push(-1); stk_has_else.push(false)
+    } else if op == WASM_OP_IF {
+      bb_end[cur] = i
+      let then_bb = bb_start.length()
+      bb_start.push(i + 1); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(false)
+      let ex = bb_start.length()
+      bb_start.push(opt_len); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(false)
+      if !bb_term[cur] {
+        bb_succ[cur].push(then_bb)
+        bb_succ[cur].push(ex)
+      }
+      stk_kind.push(2); stk_hdr.push(-1); stk_exit.push(ex); stk_if_bb.push(cur); stk_has_else.push(false)
+      cur = then_bb
+    } else if op == WASM_OP_ELSE {
+      let top = stk_kind.length() - 1
+      if top < 1 || stk_kind[top] != 2 || stk_has_else[top] {
+        return None
+      }
+      bb_end[cur] = i
+      let ex = stk_exit[top]
+      if !bb_term[cur] { bb_succ[cur].push(ex) }
+      let else_bb = bb_start.length()
+      bb_start.push(i + 1); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(false)
+      let sc = bb_succ[stk_if_bb[top]]
+      let mut si = 0
+      while si < sc.length() {
+        if sc[si] == ex { sc[si] = else_bb }
+        si = si + 1
+      }
+      stk_has_else[top] = true
+      cur = else_bb
+    } else if op == WASM_OP_END {
+      let top = stk_kind.length() - 1
+      if top < 0 { return None }
+      bb_end[cur] = i
+      let ex = stk_exit[top]
+      if !bb_term[cur] { bb_succ[cur].push(ex) }
+      let _ = stk_kind.pop(); let _ = stk_hdr.pop(); let _ = stk_exit.pop()
+      let _ = stk_if_bb.pop(); let _ = stk_has_else.pop()
+      bb_start[ex] = i + 1
+      bb_end[ex] = opt_len
+      cur = ex
+    } else if op == WASM_OP_BR {
+      let tgt_idx = stk_kind.length() - 1 - imm0[i]
+      if tgt_idx < 0 { return None }
+      let tgt = if stk_kind[tgt_idx] == 1 { stk_hdr[tgt_idx] } else { stk_exit[tgt_idx] }
+      if !bb_term[cur] { bb_succ[cur].push(tgt) }
+      bb_term[cur] = true
+      bb_end[cur] = i + 1
+      let dead_bb = bb_start.length()
+      bb_start.push(i + 1); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(true)
+      cur = dead_bb
+    } else if op == WASM_OP_BR_IF {
+      let tgt_idx = stk_kind.length() - 1 - imm0[i]
+      if tgt_idx < 0 { return None }
+      let tgt = if stk_kind[tgt_idx] == 1 { stk_hdr[tgt_idx] } else { stk_exit[tgt_idx] }
+      bb_end[cur] = i + 1
+      let nxt = bb_start.length()
+      bb_start.push(i + 1); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(false)
+      if !bb_term[cur] {
+        bb_succ[cur].push(tgt)
+        bb_succ[cur].push(nxt)
+      }
+      cur = nxt
+    } else if op == WASM_OP_RETURN {
+      if !bb_term[cur] { bb_succ[cur].push(fn_exit) }
+      bb_term[cur] = true
+      bb_end[cur] = i + 1
+      let dead_bb = bb_start.length()
+      bb_start.push(i + 1); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(true)
+      cur = dead_bb
+    } else if op == WASM_OP_UNREACHABLE {
+      bb_term[cur] = true
+      bb_end[cur] = i + 1
+      let dead_bb = bb_start.length()
+      bb_start.push(i + 1); bb_end.push(opt_len); bb_succ.push([]); bb_term.push(true)
+      cur = dead_bb
+    }
+    i = i + 1
+  }
+  if stk_kind.length() != 0 {
+    return None
+  }
+
+  let nb = bb_start.length()
+  let reach = Array::make(nb, false)
+  let rq : Array[Int] = [0]
+  reach[0] = true
+  let mut rh = 0
+  while rh < rq.length() {
+    let b = rq[rh]
+    rh = rh + 1
+    let sc = bb_succ[b]
+    let mut si = 0
+    while si < sc.length() {
+      let nx = sc[si]
+      if nx >= 0 && nx < nb && !reach[nx] {
+        reach[nx] = true
+        rq.push(nx)
+      }
+      si = si + 1
+    }
+  }
+
+  let use_bs : Array[Int64] = Array::make(nb * nw, 0L)
+  let def_bs : Array[Int64] = Array::make(nb * nw, 0L)
+  let lin_bs : Array[Int64] = Array::make(nb * nw, 0L)
+  let lout_bs : Array[Int64] = Array::make(nb * nw, 0L)
+  let mut b = 0
+  if nw == 1 {
+    while b < nb {
+      if reach[b] && bb_start[b] < bb_end[b] {
+        let mut use0 = 0L
+        let mut def0 = 0L
+        let mut k = bb_end[b] - 1
+        let bs = bb_start[b]
+        while k >= bs {
+          let ok = ops[k]
+          if ok == WASM_OP_LOCAL_SET || ok == WASM_OP_LOCAL_TEE {
+            let bit = 1L << imm0[k]
+            use0 = use0 & (bit ^ -1L)
+            def0 = def0 | bit
+          } else if ok == WASM_OP_LOCAL_GET {
+            use0 = use0 | (1L << imm0[k])
+          }
+          k = k - 1
+        }
+        use_bs[b] = use0
+        def_bs[b] = def0
+      }
+      b = b + 1
+    }
+  } else {
+    while b < nb {
+      if reach[b] && bb_start[b] < bb_end[b] {
+        let base = b * nw
+        let mut k = bb_end[b] - 1
+        while k >= bb_start[b] {
+          let ok = ops[k]
+          if ok == WASM_OP_LOCAL_SET || ok == WASM_OP_LOCAL_TEE {
+            let x = imm0[k]
+            wasm_bc_bs_clr(use_bs, base, x)
+            wasm_bc_bs_set(def_bs, base, x)
+          } else if ok == WASM_OP_LOCAL_GET {
+            wasm_bc_bs_set(use_bs, base, imm0[k])
+          }
+          k = k - 1
+        }
+      }
+      b = b + 1
+    }
+  }
+  let mut lchg = true
+  let mut lit = 0
+  while lchg && lit < 64 {
+    lchg = false
+    lit = lit + 1
+    b = nb - 1
+    while b >= 0 {
+      if reach[b] {
+        let base = b * nw
+        let sc = bb_succ[b]
+        let nsc = sc.length()
+        if nw == 1 {
+          let mut nout = 0L
+          let mut si = 0
+          while si < nsc {
+            let nx = sc[si]
+            if reach[nx] { nout = nout | lin_bs[nx] }
+            si = si + 1
+          }
+          let nin = use_bs[base] | (nout & (def_bs[base] ^ -1L))
+          if nout != lout_bs[base] || nin != lin_bs[base] {
+            lout_bs[base] = nout
+            lin_bs[base] = nin
+            lchg = true
+          }
+        } else {
+          let mut w = 0
+          while w < nw {
+            let mut nout = 0L
+            let mut si = 0
+            while si < nsc {
+              let nx = sc[si]
+              if reach[nx] { nout = nout | lin_bs[nx * nw + w] }
+              si = si + 1
+            }
+            let nin = use_bs[base + w] | (nout & (def_bs[base + w] ^ -1L))
+            if nout != lout_bs[base + w] || nin != lin_bs[base + w] {
+              lout_bs[base + w] = nout
+              lin_bs[base + w] = nin
+              lchg = true
+            }
+            w = w + 1
+          }
+        }
+      }
+      b = b - 1
+    }
+  }
+  // Bail out cleanly if backward liveness does not converge within 64 iterations.
+  if lchg {
+    return None
+  }
+  Some(WasmBcCfgLive::{
+    nb: nb,
+    bb_start: bb_start,
+    bb_end: bb_end,
+    reach: reach,
+    lin_bs: lin_bs,
+    lout_bs: lout_bs,
+  })
+}
+
+///|
+fn wasm_bc_sink_retire_at(
+  sink_active : Array[Int],
+  sink_ea : Array[Int],
+  sink_pos : Array[Int],
+  idx : Int,
+) -> Unit {
+  let y = sink_active[idx]
+  sink_ea[y] = -1
+  sink_pos[y] = -1
+  let last = sink_active.length() - 1
+  if idx < last {
+    let mv = sink_active[last]
+    sink_active[idx] = mv
+    sink_pos[mv] = idx
+  }
+  let _ = sink_active.pop()
+}
+
+///|
+fn wasm_bc_sink_retire_local(
+  sink_active : Array[Int],
+  sink_ea : Array[Int],
+  sink_pos : Array[Int],
+  x : Int,
+) -> Unit {
+  let idx = sink_pos[x]
+  if idx >= 0 {
+    wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, idx)
+  }
+}
+
+///|
+fn wasm_bc_sink_clear(
+  sink_active : Array[Int],
+  sink_ea : Array[Int],
+  sink_pos : Array[Int],
+) -> Unit {
+  let mut i = 0
+  while i < sink_active.length() {
+    let y = sink_active[i]
+    sink_ea[y] = -1
+    sink_pos[y] = -1
+    i = i + 1
+  }
+  sink_active.clear()
+}
+
+///|
+fn wasm_bc_sink_conflict(
+  expr_eff : Int,
+  mid_eff : Int,
+  expr_use : Array[Int64],
+  ebase : Int,
+  expr_def : Array[Int64],
+  mid_use : Array[Int64],
+  mid_def : Array[Int64],
+  nw : Int,
+  has_def : Bool,
+) -> Bool {
+  // EFF_READ_MEM=1, EFF_WRITE_MEM=2, EFF_READ_GLOB=4, EFF_WRITE_GLOB=8, EFF_CALL=16, EFF_TRAP=32, EFF_CTRL=64
+  if (expr_eff & 64) != 0 || (mid_eff & 64) != 0 {
+    return true
+  }
+  if wasm_bc_bs_overlaps(expr_use, ebase, mid_def, 0, nw) {
+    return true
+  }
+  if has_def {
+    if wasm_bc_bs_overlaps(expr_def, ebase, mid_use, 0, nw) ||
+    wasm_bc_bs_overlaps(expr_def, ebase, mid_def, 0, nw) {
+      return true
+    }
+    if (mid_eff & 32) != 0 {
+      return true
+    }
+  }
+  if (expr_eff & (2 | 8 | 16)) != 0 {
+    return mid_eff != 0
+  }
+  if (expr_eff & 32) != 0 {
+    return (mid_eff & (2 | 8 | 16 | 32)) != 0
+  }
+  if (expr_eff & 1) != 0 && (mid_eff & (2 | 16)) != 0 {
+    return true
+  }
+  if (expr_eff & 4) != 0 && (mid_eff & (8 | 16)) != 0 {
+    return true
+  }
+  false
+}
+
+///|
+fn wasm_bc_bs_add_sym_edges(
+  interf : Array[Int64],
+  nw : Int,
+  src_base : Int,
+  keep : Int,
+  is_alive_rep : Array[Bool],
+  n_locals : Int,
+) -> Unit {
+  let mut w = 0
+  while w < nw {
+    let bits = interf[src_base + w]
+    if bits != 0L {
+      let mut bi = 0
+      while bi < 8 {
+        let byte = (bits >> (bi << 3)) & 0xFFL
+        if byte != 0L {
+          let base_idx = (w << 6) + (bi << 3)
+          let mut b0 = 0
+          while b0 < 8 {
+            if (byte & (1L << b0)) != 0L {
+              let z = base_idx + b0
+              if z < n_locals && is_alive_rep[z] {
+                wasm_bc_bs_set(interf, z * nw, keep)
+              }
+            }
+            b0 = b0 + 1
+          }
+        }
+        bi = bi + 1
+      }
+    }
+    w = w + 1
+  }
+}
+
+///|
+/// Fail-safe post-emit Wasm bytecode local optimizer:
+///   1. Structured CFG backward liveness + dead local.set/tee/drop elimination + copy propagation.
+///   2. Single-pass straight-line `local.set` sinking into first `local.get` (or `local.tee`).
+///   3. Interference-graph local coalescing (move-affinity first, then greedy pack), self-copy
+///      deletion, unused local removal, and frequency-ordered renumbering (type-grouped RLE).
+/// Bails out cleanly with original `code` and `extra_local_tys` on any unsupported opcode,
+/// `br_table`, multi-value blocktype, or oversized function (> 16384 insts / > 512 locals).
+fn wasm_opt_locals_pass(
+  ctx : WasmModCtx,
+  param_tys : Array[Int],
+  extra_local_tys : Array[Int],
+  code : Array[Int],
+) -> Array[Int] {
+  let clen = code.length()
+  let n_params = param_tys.length()
+  let n_extra = extra_local_tys.length()
+  let n_locals = n_params + n_extra
+  if clen < 2 || n_locals == 0 || n_locals > 512 {
+    return code
+  }
+
+  let ops : Array[Int] = []
+  let raw_a : Array[Int] = []
+  let raw_b : Array[Int] = []
+  let imm0 : Array[Int] = []
+  // Packed instruction metadata: eff(0..6) | npush(7) | npop(8..19)
+  let meta : Array[Int] = []
+  let mut has_set_or_tee = false
+  let mut has_drop = false
+  let mut p = 0
+  while p < clen {
+    if ops.length() >= 16384 {
+      return code
+    }
+    let a = p
+    let op = code[p] & 0xFF
+    p = p + 1
+    let mut i0 = 0
+    let mut pp = 0
+    let mut ps = 0
+    let mut ef = 0
+    if op == WASM_OP_UNREACHABLE {
+      ef = 64 | 32
+    } else if op == 0x01 {
+      // nop
+    } else if op == WASM_OP_BLOCK || op == WASM_OP_LOOP || op == WASM_OP_IF {
+      if p >= clen { return code }
+      let bt = code[p] & 0xFF
+      p = p + 1
+      if bt == WASM_BLK_EMPTY {
+        i0 = 0
+      } else if bt == 0x7F || bt == 0x7E || bt == 0x7D || bt == 0x7C || bt == 0x7B {
+        i0 = 1
+      } else {
+        return code
+      }
+      if op == WASM_OP_IF { pp = 1 }
+      ef = 64
+    } else if op == WASM_OP_ELSE || op == WASM_OP_END || op == WASM_OP_RETURN {
+      ef = 64
+    } else if op == WASM_OP_BR || op == WASM_OP_BR_IF {
+      let (d, q) = wasm_bc_read_u32(code, p, clen)
+      if d < 0 || q > clen { return code }
+      i0 = d
+      p = q
+      if op == WASM_OP_BR_IF { pp = 1 }
+      ef = 64
+    } else if op == WASM_OP_CALL {
+      let (fidx, q) = wasm_bc_read_u32(code, p, clen)
+      if fidx < 0 || q > clen { return code }
+      let sidx = wasm_ctx_func_sig_idx(ctx, fidx)
+      let (na, nr) = wasm_ctx_sig_arity(ctx, sidx)
+      if na < 0 || na > 4095 || nr < 0 || nr > 1 { return code }
+      i0 = fidx
+      p = q
+      pp = na
+      ps = nr
+      ef = 1 | 2 | 4 | 8 | 16 | 32
+    } else if op == WASM_OP_CALL_INDIRECT {
+      let (sidx, q0) = wasm_bc_read_u32(code, p, clen)
+      let (tidx, q1) = wasm_bc_read_u32(code, q0, clen)
+      if sidx < 0 || tidx < 0 || q1 > clen { return code }
+      let (na, nr) = wasm_ctx_sig_arity(ctx, sidx)
+      if na < 0 || na >= 4095 || nr < 0 || nr > 1 { return code }
+      i0 = sidx
+      p = q1
+      pp = na + 1
+      ps = nr
+      ef = 1 | 2 | 4 | 8 | 16 | 32
+    } else if op == WASM_OP_DROP {
+      pp = 1
+      has_drop = true
+    } else if op == WASM_OP_SELECT {
+      pp = 3; ps = 1
+    } else if op == WASM_OP_LOCAL_GET {
+      let (li, q) = wasm_bc_read_u32(code, p, clen)
+      if li < 0 || li >= n_locals || q > clen { return code }
+      i0 = li; p = q; ps = 1
+    } else if op == WASM_OP_LOCAL_SET {
+      let (li, q) = wasm_bc_read_u32(code, p, clen)
+      if li < 0 || li >= n_locals || q > clen { return code }
+      i0 = li; p = q; pp = 1
+      has_set_or_tee = true
+    } else if op == WASM_OP_LOCAL_TEE {
+      let (li, q) = wasm_bc_read_u32(code, p, clen)
+      if li < 0 || li >= n_locals || q > clen { return code }
+      i0 = li; p = q; pp = 1; ps = 1
+      has_set_or_tee = true
+    } else if op == WASM_OP_GLOBAL_GET {
+      let (gi, q) = wasm_bc_read_u32(code, p, clen)
+      if gi < 0 || q > clen { return code }
+      i0 = gi; p = q; ps = 1; ef = 4
+    } else if op == WASM_OP_GLOBAL_SET {
+      let (gi, q) = wasm_bc_read_u32(code, p, clen)
+      if gi < 0 || q > clen { return code }
+      i0 = gi; p = q; pp = 1; ef = 8
+    } else if op >= 0x28 && op <= 0x35 {
+      let (al, q0) = wasm_bc_read_u32(code, p, clen)
+      let (of, q1) = wasm_bc_read_u32(code, q0, clen)
+      if al < 0 || of < 0 || q1 > clen { return code }
+      p = q1; pp = 1; ps = 1; ef = 1 | 32
+    } else if op >= 0x36 && op <= 0x3E {
+      let (al, q0) = wasm_bc_read_u32(code, p, clen)
+      let (of, q1) = wasm_bc_read_u32(code, q0, clen)
+      if al < 0 || of < 0 || q1 > clen { return code }
+      p = q1; pp = 2; ps = 0; ef = 2 | 32
+    } else if op == WASM_OP_MEMORY_SIZE {
+      let (mi, q) = wasm_bc_read_u32(code, p, clen)
+      if mi < 0 || q > clen { return code }
+      p = q; ps = 1; ef = 1
+    } else if op == WASM_OP_MEMORY_GROW {
+      let (mi, q) = wasm_bc_read_u32(code, p, clen)
+      if mi < 0 || q > clen { return code }
+      p = q; pp = 1; ps = 1; ef = 1 | 2
+    } else if op == WASM_OP_I32_CONST || op == WASM_OP_I64_CONST {
+      let q = wasm_bc_skip_sleb(code, p, clen)
+      if q > clen { return code }
+      p = q; ps = 1
+    } else if op == WASM_OP_F32_CONST {
+      if p + 4 > clen { return code }
+      p = p + 4; ps = 1
+    } else if op == WASM_OP_F64_CONST {
+      if p + 8 > clen { return code }
+      p = p + 8; ps = 1
+    } else if op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) ||
+    (op >= 0x79 && op <= 0x7B) || (op >= 0x8B && op <= 0x91) ||
+    (op >= 0x99 && op <= 0x9F) || (op >= 0xA7 && op <= 0xC4) {
+      pp = 1; ps = 1
+      if (op >= 0xA8 && op <= 0xAB) || (op >= 0xAE && op <= 0xB1) { ef = 32 }
+    } else if (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x66) ||
+    (op >= 0x6A && op <= 0x78) || (op >= 0x7C && op <= 0x8A) ||
+    (op >= 0x92 && op <= 0x98) || (op >= 0xA0 && op <= 0xA6) {
+      pp = 2; ps = 1
+      if (op >= 0x6D && op <= 0x70) || (op >= 0x7F && op <= 0x82) { ef = 32 }
+    } else if op == WASM_OP_MISC_PREFIX {
+      let (sub, q0) = wasm_bc_read_u32(code, p, clen)
+      if sub < 0 || q0 > clen { return code }
+      if sub <= 7 {
+        p = q0; pp = 1; ps = 1
+      } else if sub == 10 {
+        let (m0, q1) = wasm_bc_read_u32(code, q0, clen)
+        let (m1, q2) = wasm_bc_read_u32(code, q1, clen)
+        if m0 < 0 || m1 < 0 || q2 > clen { return code }
+        p = q2; pp = 3; ps = 0; ef = 1 | 2 | 32
+      } else if sub == 11 {
+        let (m0, q1) = wasm_bc_read_u32(code, q0, clen)
+        if m0 < 0 || q1 > clen { return code }
+        p = q1; pp = 3; ps = 0; ef = 2 | 32
+      } else {
+        return code
+      }
+    } else {
+      return code
+    }
+    ops.push(op)
+    raw_a.push(a)
+    raw_b.push(p)
+    imm0.push(i0)
+    meta.push(ef | (ps << 7) | (pp << 8))
+  }
+
+  if !has_set_or_tee && !has_drop && n_extra == 0 {
+    return code
+  }
+
+  let nw = (n_locals + 63) >> 6
+  let local_tys : Array[Int] = []
+  let mut li = 0
+  while li < n_params { local_tys.push(param_tys[li]); li = li + 1 }
+  li = 0
+  while li < n_extra { local_tys.push(extra_local_tys[li]); li = li + 1 }
+
+  let mut opt_len = ops.length()
+  let mut ever_chg = false
+  let mut saved_cfg : Option[WasmBcCfgLive] = None
+
+  // Run up to 2 rounds of dead local.set/tee/drop + copy prop + straight-line sinking.
+  if has_set_or_tee || has_drop {
+    let cur_live : Array[Int64] = Array::make(nw, 0L)
+    let copy_of : Array[Int] = Array::make(n_locals, -1)
+    let copy_refs : Array[Int] = Array::make(n_locals, 0)
+    let copy_in_active : Array[Bool] = Array::make(n_locals, false)
+    let copy_active : Array[Int] = []
+    let expr_use : Array[Int64] = Array::make(nw, 0L)
+    let expr_def : Array[Int64] = Array::make(nw, 0L)
+    let mid_use : Array[Int64] = Array::make(nw, 0L)
+    let mid_def : Array[Int64] = Array::make(nw, 0L)
+    let sink_ea : Array[Int] = Array::make(n_locals, -1)
+    let sink_eb : Array[Int] = Array::make(n_locals, -1)
+    let sink_sp : Array[Int] = Array::make(n_locals, -1)
+    let sink_eff : Array[Int] = Array::make(n_locals, 0)
+    let sink_has_def : Array[Bool] = Array::make(n_locals, false)
+    let sink_pos : Array[Int] = Array::make(n_locals, -1)
+    let sink_use : Array[Int64] = Array::make(n_locals * nw, 0L)
+    let sink_def : Array[Int64] = Array::make(n_locals * nw, 0L)
+    let sink_active : Array[Int] = []
+    let live_after_get : Array[Bool] = []
+    let new_ops : Array[Int] = []
+    let new_ra : Array[Int] = []
+    let new_rb : Array[Int] = []
+    let new_i0 : Array[Int] = []
+    let new_meta : Array[Int] = []
+    let b_order : Array[Int] = []
+
+    let mut round = 0
+    while round < 2 {
+      let cfg_opt = wasm_bc_build_cfg_liveness(ops, imm0, opt_len, nw)
+      let cfg = match cfg_opt {
+        Some(c) => c
+        None => return code
+      }
+      let nb = cfg.nb
+      let bb_start = cfg.bb_start
+      let bb_end = cfg.bb_end
+      let reach = cfg.reach
+      let lout_bs = cfg.lout_bs
+
+      let mut any_chg = false
+      let mut any_sunk = false
+      new_ops.clear(); new_ra.clear(); new_rb.clear()
+      new_i0.clear(); new_meta.clear()
+      b_order.clear()
+      let mut cursor = 0
+      let mut bi0 = 0
+      while bi0 < nb {
+        if reach[bi0] && bb_start[bi0] < bb_end[bi0] {
+          b_order.push(bi0)
+        }
+        bi0 = bi0 + 1
+      }
+      let mut boi = 1
+      while boi < b_order.length() {
+        let kb = b_order[boi]
+        let ks = bb_start[kb]
+        let mut boj = boi - 1
+        while boj >= 0 && bb_start[b_order[boj]] > ks {
+          b_order[boj + 1] = b_order[boj]
+          boj = boj - 1
+        }
+        b_order[boj + 1] = kb
+        boi = boi + 1
+      }
+
+      boi = 0
+      while boi < b_order.length() {
+        let b = b_order[boi]
+        boi = boi + 1
+        let bs = bb_start[b]
+        let be = bb_end[b]
+        if bs < cursor {
+          return code
+        }
+        while cursor < bs {
+          let oc = ops[cursor]
+          if oc != -1 {
+            new_ops.push(oc); new_ra.push(raw_a[cursor]); new_rb.push(raw_b[cursor])
+            new_i0.push(imm0[cursor]); new_meta.push(meta[cursor])
+          }
+          cursor = cursor + 1
+        }
+
+        // 2a. Backward dead local.set / dead local.tee / pure drop inside [bs, be)
+        let mut blk_has_live_set = false
+        let mut blk_has_live_tee = false
+        if nw == 1 {
+          let mut cur_live0 = lout_bs[b]
+          let mut k = be - 1
+          while k >= bs {
+            let ok = ops[k]
+            if ok == WASM_OP_LOCAL_TEE {
+              let x = imm0[k]
+              let bit = 1L << x
+              if (cur_live0 & bit) == 0L {
+                ops[k] = -1
+                any_chg = true
+              } else {
+                cur_live0 = cur_live0 & (bit ^ -1L)
+                blk_has_live_tee = true
+              }
+            } else if ok == WASM_OP_LOCAL_SET {
+              let x = imm0[k]
+              let bit = 1L << x
+              if (cur_live0 & bit) == 0L {
+                let mut need = 1
+                let mut q = k - 1
+                let mut pure_ok = true
+                while need > 0 && q >= bs {
+                  let oq = ops[q]
+                  if oq == -1 { q = q - 1; continue }
+                  let mq = meta[q]
+                  let qps = (mq >> 7) & 1
+                  if (mq & 0x7F) != 0 || qps == 0 || oq == WASM_OP_LOCAL_TEE || oq == WASM_OP_LOCAL_SET {
+                    pure_ok = false
+                    break
+                  }
+                  need = need - qps + ((mq >> 8) & 0xFFF)
+                  if need < 0 { pure_ok = false; break }
+                  q = q - 1
+                }
+                if pure_ok && need == 0 {
+                  let mut r = q + 1
+                  while r <= k {
+                    ops[r] = -1
+                    r = r + 1
+                  }
+                } else {
+                  ops[k] = WASM_OP_DROP
+                  raw_a[k] = -1
+                  raw_b[k] = -1
+                  imm0[k] = 0
+                  meta[k] = 1 << 8
+                }
+                any_chg = true
+              } else {
+                cur_live0 = cur_live0 & (bit ^ -1L)
+                blk_has_live_set = true
+              }
+            } else if ok == WASM_OP_LOCAL_GET {
+              cur_live0 = cur_live0 | (1L << imm0[k])
+            } else if ok == WASM_OP_DROP {
+              let mut need = 1
+              let mut q = k - 1
+              let mut pure_ok = true
+              while need > 0 && q >= bs {
+                let oq = ops[q]
+                if oq == -1 { q = q - 1; continue }
+                let mq = meta[q]
+                let qps = (mq >> 7) & 1
+                if (mq & 0x7F) != 0 || qps == 0 || oq == WASM_OP_LOCAL_TEE || oq == WASM_OP_LOCAL_SET {
+                  pure_ok = false; break
+                }
+                need = need - qps + ((mq >> 8) & 0xFFF)
+                if need < 0 { pure_ok = false; break }
+                q = q - 1
+              }
+              if pure_ok && need == 0 {
+                let mut r = q + 1
+                while r <= k {
+                  ops[r] = -1
+                  r = r + 1
+                }
+                any_chg = true
+              }
+            }
+            k = k - 1
+          }
+        } else {
+          wasm_bc_bs_copy(cur_live, 0, lout_bs, b * nw, nw)
+          let mut k = be - 1
+          while k >= bs {
+            let ok = ops[k]
+            if ok == WASM_OP_LOCAL_TEE {
+              let x = imm0[k]
+              if !wasm_bc_bs_get(cur_live, 0, x) {
+                ops[k] = -1
+                any_chg = true
+              } else {
+                wasm_bc_bs_clr(cur_live, 0, x)
+                blk_has_live_tee = true
+              }
+            } else if ok == WASM_OP_LOCAL_SET {
+              let x = imm0[k]
+              if !wasm_bc_bs_get(cur_live, 0, x) {
+                let mut need = 1
+                let mut q = k - 1
+                let mut pure_ok = true
+                while need > 0 && q >= bs {
+                  let oq = ops[q]
+                  if oq == -1 { q = q - 1; continue }
+                  let mq = meta[q]
+                  let qps = (mq >> 7) & 1
+                  if (mq & 0x7F) != 0 || qps == 0 || oq == WASM_OP_LOCAL_TEE || oq == WASM_OP_LOCAL_SET {
+                    pure_ok = false
+                    break
+                  }
+                  need = need - qps + ((mq >> 8) & 0xFFF)
+                  if need < 0 { pure_ok = false; break }
+                  q = q - 1
+                }
+                if pure_ok && need == 0 {
+                  let mut r = q + 1
+                  while r <= k {
+                    ops[r] = -1
+                    r = r + 1
+                  }
+                } else {
+                  ops[k] = WASM_OP_DROP
+                  raw_a[k] = -1
+                  raw_b[k] = -1
+                  imm0[k] = 0
+                  meta[k] = 1 << 8
+                }
+                any_chg = true
+              } else {
+                wasm_bc_bs_clr(cur_live, 0, x)
+                blk_has_live_set = true
+              }
+            } else if ok == WASM_OP_LOCAL_GET {
+              wasm_bc_bs_set(cur_live, 0, imm0[k])
+            } else if ok == WASM_OP_DROP {
+              let mut need = 1
+              let mut q = k - 1
+              let mut pure_ok = true
+              while need > 0 && q >= bs {
+                let oq = ops[q]
+                if oq == -1 { q = q - 1; continue }
+                let mq = meta[q]
+                let qps = (mq >> 7) & 1
+                if (mq & 0x7F) != 0 || qps == 0 || oq == WASM_OP_LOCAL_TEE || oq == WASM_OP_LOCAL_SET {
+                  pure_ok = false; break
+                }
+                need = need - qps + ((mq >> 8) & 0xFFF)
+                if need < 0 { pure_ok = false; break }
+                q = q - 1
+              }
+              if pure_ok && need == 0 {
+                let mut r = q + 1
+                while r <= k {
+                  ops[r] = -1
+                  r = r + 1
+                }
+                any_chg = true
+              }
+            }
+            k = k - 1
+          }
+        }
+
+        // Skip 2b/2c on blocks with no surviving local.set/local.tee.
+        if !blk_has_live_set && !blk_has_live_tee {
+          let mut k = bs
+          while k < be {
+            let ok = ops[k]
+            if ok != -1 {
+              new_ops.push(ok); new_ra.push(raw_a[k]); new_rb.push(raw_b[k])
+              new_i0.push(imm0[k]); new_meta.push(meta[k])
+            }
+            k = k + 1
+          }
+          cursor = be
+          continue
+        }
+
+        // 2b. Forward copy propagation inside [bs, be) with O(1) active tracking
+        let mut k = bs
+        let mut prev_live = -1
+        while k < be {
+          let ok = ops[k]
+          if ok == -1 {
+            k = k + 1
+            continue
+          }
+          if ok == WASM_OP_LOCAL_GET {
+            let x = imm0[k]
+            let c = copy_of[x]
+            if c >= 0 && c != x && local_tys[c] == local_tys[x] {
+              imm0[k] = c
+              any_chg = true
+            }
+          } else if ok == WASM_OP_LOCAL_SET || ok == WASM_OP_LOCAL_TEE {
+            let x = imm0[k]
+            let mut src = -1
+            if prev_live >= 0 && ops[prev_live] == WASM_OP_LOCAL_GET {
+              src = imm0[prev_live]
+            }
+            let old_x = copy_of[x]
+            if old_x >= 0 {
+              copy_refs[old_x] = copy_refs[old_x] - 1
+              copy_of[x] = -1
+            }
+            if copy_refs[x] > 0 {
+              let mut cai = 0
+              while cai < copy_active.length() {
+                let v = copy_active[cai]
+                if copy_of[v] == x {
+                  copy_of[v] = -1
+                  copy_refs[x] = copy_refs[x] - 1
+                }
+                cai = cai + 1
+              }
+            }
+            if src >= 0 && src != x && local_tys[src] == local_tys[x] {
+              let root = if copy_of[src] >= 0 { copy_of[src] } else { src }
+              if root != x {
+                copy_of[x] = root
+                copy_refs[root] = copy_refs[root] + 1
+                if !copy_in_active[x] {
+                  copy_in_active[x] = true
+                  copy_active.push(x)
+                }
+              }
+            }
+            if src == x {
+              if ok == WASM_OP_LOCAL_SET {
+                ops[prev_live] = -1
+                ops[k] = -1
+                any_chg = true
+                prev_live = -1
+                k = k + 1
+                continue
+              } else {
+                ops[k] = -1
+                any_chg = true
+                k = k + 1
+                continue
+              }
+            }
+          }
+          prev_live = k
+          k = k + 1
+        }
+        if copy_active.length() > 0 {
+          let mut cai = 0
+          while cai < copy_active.length() {
+            let v = copy_active[cai]
+            let r = copy_of[v]
+            if r >= 0 {
+              copy_refs[r] = copy_refs[r] - 1
+              copy_of[v] = -1
+            }
+            copy_in_active[v] = false
+            cai = cai + 1
+          }
+          copy_active.clear()
+        }
+
+        // Skip live_after_get and 2c sinking when the block has no surviving local.set.
+        if !blk_has_live_set {
+          k = bs
+          while k < be {
+            let ok = ops[k]
+            if ok != -1 {
+              new_ops.push(ok); new_ra.push(raw_a[k]); new_rb.push(raw_b[k])
+              new_i0.push(imm0[k]); new_meta.push(meta[k])
+            }
+            k = k + 1
+          }
+          cursor = be
+          continue
+        }
+
+        // Recompute exact live_after_get AFTER 2b copy propagation (so rewritten reads are tracked)
+        let blen = be - bs
+        while live_after_get.length() < blen {
+          live_after_get.push(true)
+        }
+        if nw == 1 {
+          let mut cur_live0 = lout_bs[b]
+          k = be - 1
+          while k >= bs {
+            let ok = ops[k]
+            if ok == WASM_OP_LOCAL_SET || ok == WASM_OP_LOCAL_TEE {
+              cur_live0 = cur_live0 & ((1L << imm0[k]) ^ -1L)
+            } else if ok == WASM_OP_LOCAL_GET {
+              let bit = 1L << imm0[k]
+              live_after_get[k - bs] = (cur_live0 & bit) != 0L
+              cur_live0 = cur_live0 | bit
+            }
+            k = k - 1
+          }
+        } else {
+          wasm_bc_bs_copy(cur_live, 0, lout_bs, b * nw, nw)
+          k = be - 1
+          while k >= bs {
+            let ok = ops[k]
+            if ok == WASM_OP_LOCAL_SET || ok == WASM_OP_LOCAL_TEE {
+              wasm_bc_bs_clr(cur_live, 0, imm0[k])
+            } else if ok == WASM_OP_LOCAL_GET {
+              let x = imm0[k]
+              live_after_get[k - bs] = wasm_bc_bs_get(cur_live, 0, x)
+              wasm_bc_bs_set(cur_live, 0, x)
+            }
+            k = k - 1
+          }
+        }
+
+        // 2c. Straight-line `local.set` sinking into first `local.get` inside [bs, be)
+        let seg_base = new_ops.length()
+        if sink_active.length() > 0 {
+          wasm_bc_sink_clear(sink_active, sink_ea, sink_pos)
+        }
+
+        k = bs
+        while k < be {
+          let ok = ops[k]
+          if ok == -1 {
+            k = k + 1
+            continue
+          }
+          let km = meta[k]
+          let kef = km & 0x7F
+          if (kef & 64) != 0 {
+            if sink_active.length() > 0 {
+              wasm_bc_sink_clear(sink_active, sink_ea, sink_pos)
+            }
+            new_ops.push(ok); new_ra.push(raw_a[k]); new_rb.push(raw_b[k])
+            new_i0.push(imm0[k]); new_meta.push(km)
+            k = k + 1
+            continue
+          }
+          if ok == WASM_OP_LOCAL_GET {
+            let x = imm0[k]
+            let ea = sink_ea[x]
+            if ea >= 0 {
+              let eb = sink_eb[x]
+              let sp = sink_sp[x]
+              let seff = sink_eff[x]
+              let sdef = sink_has_def[x]
+              let mut mid_eff = 0
+              let mut m = sp + 1
+              let m_end = new_ops.length()
+              let mut conflict = false
+              if nw == 1 {
+                let mut mu0 = 0L
+                let mut md0 = 0L
+                while m < m_end {
+                  let om = new_ops[m]
+                  if om != -1 {
+                    mid_eff = mid_eff | (new_meta[m] & 0x7F)
+                    if om == WASM_OP_LOCAL_GET {
+                      mu0 = mu0 | (1L << new_i0[m])
+                    } else if om == WASM_OP_LOCAL_SET || om == WASM_OP_LOCAL_TEE {
+                      md0 = md0 | (1L << new_i0[m])
+                    }
+                  }
+                  m = m + 1
+                }
+                if (seff & 64) != 0 || (mid_eff & 64) != 0 || (sink_use[x] & md0) != 0L {
+                  conflict = true
+                } else if sdef && ((sink_def[x] & (mu0 | md0)) != 0L || (mid_eff & 32) != 0) {
+                  conflict = true
+                } else if (seff & (2 | 8 | 16)) != 0 {
+                  conflict = mid_eff != 0
+                } else if (seff & 32) != 0 {
+                  conflict = (mid_eff & (2 | 8 | 16 | 32)) != 0
+                } else if (seff & 1) != 0 && (mid_eff & (2 | 16)) != 0 {
+                  conflict = true
+                } else if (seff & 4) != 0 && (mid_eff & (8 | 16)) != 0 {
+                  conflict = true
+                }
+              } else {
+                wasm_bc_bs_zero(mid_use, 0, nw)
+                wasm_bc_bs_zero(mid_def, 0, nw)
+                while m < m_end {
+                  let om = new_ops[m]
+                  if om != -1 {
+                    mid_eff = mid_eff | (new_meta[m] & 0x7F)
+                    if om == WASM_OP_LOCAL_GET {
+                      wasm_bc_bs_set(mid_use, 0, new_i0[m])
+                    } else if om == WASM_OP_LOCAL_SET || om == WASM_OP_LOCAL_TEE {
+                      wasm_bc_bs_set(mid_def, 0, new_i0[m])
+                    }
+                  }
+                  m = m + 1
+                }
+                conflict = wasm_bc_sink_conflict(seff, mid_eff, sink_use, x * nw, sink_def, mid_use, mid_def, nw, sdef)
+              }
+              if !conflict {
+                let mut r = ea
+                while r <= eb {
+                  let or_op = new_ops[r]
+                  if or_op != -1 {
+                    new_ops.push(or_op); new_ra.push(new_ra[r]); new_rb.push(new_rb[r])
+                    new_i0.push(new_i0[r]); new_meta.push(new_meta[r])
+                    new_ops[r] = -1
+                  }
+                  r = r + 1
+                }
+                new_ops[sp] = -1
+                let live_after = live_after_get[k - bs]
+                if live_after {
+                  new_ops.push(WASM_OP_LOCAL_TEE); new_ra.push(-1); new_rb.push(-1)
+                  new_i0.push(x); new_meta.push((1 << 7) | (1 << 8))
+                }
+                wasm_bc_sink_retire_local(sink_active, sink_ea, sink_pos, x)
+                if live_after && sink_active.length() > 0 {
+                  let mut sai = sink_active.length() - 1
+                  while sai >= 0 {
+                    let y = sink_active[sai]
+                    if nw == 1 {
+                      let bit = 1L << x
+                      if (sink_use[y] & bit) != 0L || (sink_has_def[y] && (sink_def[y] & bit) != 0L) {
+                        wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, sai)
+                      }
+                    } else if wasm_bc_bs_get(sink_use, y * nw, x) ||
+                    (sink_has_def[y] && wasm_bc_bs_get(sink_def, y * nw, x)) {
+                      wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, sai)
+                    }
+                    sai = sai - 1
+                  }
+                }
+                any_chg = true
+                any_sunk = true
+                k = k + 1
+                continue
+              }
+              wasm_bc_sink_retire_local(sink_active, sink_ea, sink_pos, x)
+            }
+            if sink_active.length() > 0 {
+              let mut sai = sink_active.length() - 1
+              while sai >= 0 {
+                let y = sink_active[sai]
+                if sink_has_def[y] &&
+                (if nw == 1 { (sink_def[y] & (1L << x)) != 0L } else { wasm_bc_bs_get(sink_def, y * nw, x) }) {
+                  wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, sai)
+                }
+                sai = sai - 1
+              }
+            }
+            new_ops.push(ok); new_ra.push(raw_a[k]); new_rb.push(raw_b[k])
+            new_i0.push(x); new_meta.push(km)
+            k = k + 1
+            continue
+          }
+          if ok == WASM_OP_LOCAL_SET {
+            let x = imm0[k]
+            wasm_bc_sink_retire_local(sink_active, sink_ea, sink_pos, x)
+            if sink_active.length() > 0 {
+              let mut sai = sink_active.length() - 1
+              while sai >= 0 {
+                let y = sink_active[sai]
+                if nw == 1 {
+                  let bit = 1L << x
+                  if (sink_use[y] & bit) != 0L || (sink_has_def[y] && (sink_def[y] & bit) != 0L) {
+                    wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, sai)
+                  }
+                } else if wasm_bc_bs_get(sink_use, y * nw, x) ||
+                (sink_has_def[y] && wasm_bc_bs_get(sink_def, y * nw, x)) {
+                  wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, sai)
+                }
+                sai = sai - 1
+              }
+            }
+            let eb = new_ops.length() - 1
+            let mut need = 1
+            let mut q = eb
+            let mut ok_expr = true
+            let mut e_eff = 0
+            let mut e_has_def = false
+            if nw == 1 {
+              let mut eu0 = 0L
+              let mut ed0 = 0L
+              while need > 0 && q >= seg_base {
+                let oq = new_ops[q]
+                if oq == -1 { q = q - 1; continue }
+                let mq = new_meta[q]
+                let qef = mq & 0x7F
+                let qps = (mq >> 7) & 1
+                if (qef & 64) != 0 || qps == 0 || oq == WASM_OP_LOCAL_SET {
+                  ok_expr = false; break
+                }
+                if oq == WASM_OP_LOCAL_GET {
+                  eu0 = eu0 | (1L << new_i0[q])
+                } else if oq == WASM_OP_LOCAL_TEE {
+                  if new_i0[q] == x { ok_expr = false; break }
+                  ed0 = ed0 | (1L << new_i0[q])
+                  e_has_def = true
+                }
+                e_eff = e_eff | qef
+                need = need - qps + ((mq >> 8) & 0xFFF)
+                if need < 0 { ok_expr = false; break }
+                q = q - 1
+              }
+              let sp = new_ops.length()
+              new_ops.push(ok); new_ra.push(raw_a[k]); new_rb.push(raw_b[k])
+              new_i0.push(x); new_meta.push(km)
+              if ok_expr && need == 0 && (sp - (q + 1)) <= 64 {
+                sink_ea[x] = q + 1
+                sink_eb[x] = eb
+                sink_sp[x] = sp
+                sink_eff[x] = e_eff
+                sink_has_def[x] = e_has_def
+                sink_use[x] = eu0
+                sink_def[x] = ed0
+                sink_pos[x] = sink_active.length()
+                sink_active.push(x)
+              }
+            } else {
+              wasm_bc_bs_zero(expr_use, 0, nw)
+              wasm_bc_bs_zero(expr_def, 0, nw)
+              while need > 0 && q >= seg_base {
+                let oq = new_ops[q]
+                if oq == -1 { q = q - 1; continue }
+                let mq = new_meta[q]
+                let qef = mq & 0x7F
+                let qps = (mq >> 7) & 1
+                if (qef & 64) != 0 || qps == 0 || oq == WASM_OP_LOCAL_SET {
+                  ok_expr = false; break
+                }
+                if oq == WASM_OP_LOCAL_GET {
+                  wasm_bc_bs_set(expr_use, 0, new_i0[q])
+                } else if oq == WASM_OP_LOCAL_TEE {
+                  if new_i0[q] == x { ok_expr = false; break }
+                  wasm_bc_bs_set(expr_def, 0, new_i0[q])
+                  e_has_def = true
+                }
+                e_eff = e_eff | qef
+                need = need - qps + ((mq >> 8) & 0xFFF)
+                if need < 0 { ok_expr = false; break }
+                q = q - 1
+              }
+              let sp = new_ops.length()
+              new_ops.push(ok); new_ra.push(raw_a[k]); new_rb.push(raw_b[k])
+              new_i0.push(x); new_meta.push(km)
+              if ok_expr && need == 0 && (sp - (q + 1)) <= 64 {
+                sink_ea[x] = q + 1
+                sink_eb[x] = eb
+                sink_sp[x] = sp
+                sink_eff[x] = e_eff
+                sink_has_def[x] = e_has_def
+                wasm_bc_bs_copy(sink_use, x * nw, expr_use, 0, nw)
+                wasm_bc_bs_copy(sink_def, x * nw, expr_def, 0, nw)
+                sink_pos[x] = sink_active.length()
+                sink_active.push(x)
+              }
+            }
+            k = k + 1
+            continue
+          }
+          if ok == WASM_OP_LOCAL_TEE {
+            let x = imm0[k]
+            wasm_bc_sink_retire_local(sink_active, sink_ea, sink_pos, x)
+            if sink_active.length() > 0 {
+              let mut sai = sink_active.length() - 1
+              while sai >= 0 {
+                let y = sink_active[sai]
+                if nw == 1 {
+                  let bit = 1L << x
+                  if (sink_use[y] & bit) != 0L || (sink_has_def[y] && (sink_def[y] & bit) != 0L) {
+                    wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, sai)
+                  }
+                } else if wasm_bc_bs_get(sink_use, y * nw, x) ||
+                (sink_has_def[y] && wasm_bc_bs_get(sink_def, y * nw, x)) {
+                  wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, sai)
+                }
+                sai = sai - 1
+              }
+            }
+          }
+          if kef != 0 && sink_active.length() > 0 {
+            let mut sai = sink_active.length() - 1
+            while sai >= 0 {
+              let y = sink_active[sai]
+              let ye = sink_eff[y]
+              let bad = ((ye & (2 | 8 | 16)) != 0) ||
+              ((ye & 32) != 0 && (kef & (2 | 8 | 16 | 32)) != 0) ||
+              ((ye & 1) != 0 && (kef & (2 | 16)) != 0) ||
+              ((ye & 4) != 0 && (kef & (8 | 16)) != 0) ||
+              (sink_has_def[y] && (kef & 32) != 0)
+              if bad {
+                wasm_bc_sink_retire_at(sink_active, sink_ea, sink_pos, sai)
+              }
+              sai = sai - 1
+            }
+          }
+          new_ops.push(ok); new_ra.push(raw_a[k]); new_rb.push(raw_b[k])
+          new_i0.push(imm0[k]); new_meta.push(km)
+          k = k + 1
+        }
+        if sink_active.length() > 0 {
+          wasm_bc_sink_clear(sink_active, sink_ea, sink_pos)
+        }
+        cursor = be
+      }
+
+      if !any_chg {
+        saved_cfg = Some(cfg)
+        break
+      }
+      ever_chg = true
+      if any_sunk {
+        while cursor < opt_len {
+          let oc = ops[cursor]
+          if oc != -1 {
+            new_ops.push(oc); new_ra.push(raw_a[cursor]); new_rb.push(raw_b[cursor])
+            new_i0.push(imm0[cursor]); new_meta.push(meta[cursor])
+          }
+          cursor = cursor + 1
+        }
+        ops.clear(); raw_a.clear(); raw_b.clear(); imm0.clear(); meta.clear()
+        let mut ni = 0
+        while ni < new_ops.length() {
+          let on = new_ops[ni]
+          if on != -1 {
+            ops.push(on); raw_a.push(new_ra[ni]); raw_b.push(new_rb[ni])
+            imm0.push(new_i0[ni]); meta.push(new_meta[ni])
+          }
+          ni = ni + 1
+        }
+        opt_len = ops.length()
+      } else {
+        // In-place compaction when no sink moved instructions across positions.
+        let mut dst = 0
+        let mut src_i = 0
+        while src_i < opt_len {
+          let os = ops[src_i]
+          if os != -1 {
+            if dst != src_i {
+              ops[dst] = os
+              raw_a[dst] = raw_a[src_i]
+              raw_b[dst] = raw_b[src_i]
+              imm0[dst] = imm0[src_i]
+              meta[dst] = meta[src_i]
+            }
+            dst = dst + 1
+          }
+          src_i = src_i + 1
+        }
+        opt_len = dst
+      }
+      round = round + 1
+    }
+  }
+
+  // Pass 3: Exact CFG interference-graph local coalescing + self-copy cleanup + renumbering
+  let rep : Array[Int] = []
+  li = 0
+  while li < n_locals { rep.push(li); li = li + 1 }
+  let mut coalesced = false
+
+  if has_set_or_tee && n_extra > 0 {
+    let cfg_opt = match saved_cfg {
+      Some(c) => Some(c)
+      None => wasm_bc_build_cfg_liveness(ops, imm0, opt_len, nw)
+    }
+    match cfg_opt {
+      Some(cfg) => {
+        let nb = cfg.nb
+        let bb_start = cfg.bb_start
+        let bb_end = cfg.bb_end
+        let reach = cfg.reach
+        let lin_bs = cfg.lin_bs
+        let lout_bs = cfg.lout_bs
+
+        let interf : Array[Int64] = Array::make(n_locals * nw, 0L)
+        let freq : Array[Int] = Array::make(n_locals, 0)
+        let used_any : Array[Bool] = Array::make(n_locals, false)
+        let mut j = 0
+        while j < opt_len {
+          let oj = ops[j]
+          if oj == WASM_OP_LOCAL_GET || oj == WASM_OP_LOCAL_SET || oj == WASM_OP_LOCAL_TEE {
+            let x = imm0[j]
+            used_any[x] = true
+            freq[x] = freq[x] + 1
+          }
+          j = j + 1
+        }
+
+        // Distinct parameters always interfere with each other.
+        let mut p1 = 0
+        while p1 < n_params {
+          let mut p2 = p1 + 1
+          while p2 < n_params {
+            wasm_bc_bs_set(interf, p1 * nw, p2)
+            wasm_bc_bs_set(interf, p2 * nw, p1)
+            p2 = p2 + 1
+          }
+          p1 = p1 + 1
+        }
+
+        // Build exact interference graph over reachable blocks (scalar Int64 when nw == 1).
+        let move_u : Array[Int] = []
+        let move_v : Array[Int] = []
+        let move_w : Array[Int] = []
+        let mut move_map : Option[Map[Int, Int]] = None
+        if nw == 1 {
+          let mut b = 0
+          while b < nb {
+            if reach[b] && bb_start[b] < bb_end[b] {
+              let bs = bb_start[b]
+              let mut cur_live0 = lout_bs[b]
+              let mut k = bb_end[b] - 1
+              while k >= bs {
+                let ok = ops[k]
+                if ok == WASM_OP_LOCAL_SET || ok == WASM_OP_LOCAL_TEE {
+                  let x = imm0[k]
+                  let xbit = 1L << x
+                  let bits = cur_live0 & (xbit ^ -1L)
+                  if bits != 0L {
+                    interf[x] = interf[x] | bits
+                    let mut bi = 0
+                    while bi < 8 {
+                      let byte = (bits >> (bi << 3)) & 0xFFL
+                      if byte != 0L {
+                        let base_idx = bi << 3
+                        let mut b0 = 0
+                        while b0 < 8 {
+                          if (byte & (1L << b0)) != 0L {
+                            let y = base_idx + b0
+                            if y < n_locals {
+                              interf[y] = interf[y] | xbit
+                            }
+                          }
+                          b0 = b0 + 1
+                        }
+                      }
+                      bi = bi + 1
+                    }
+                  }
+                  cur_live0 = bits
+                  if k > bs && ops[k - 1] == WASM_OP_LOCAL_GET {
+                    let y = imm0[k - 1]
+                    if y != x && local_tys[y] == local_tys[x] {
+                      let lo = if x < y { x } else { y }
+                      let hi = if x < y { y } else { x }
+                      let mut found = false
+                      match move_map {
+                        Some(mm) => {
+                          let key = (lo << 10) | hi
+                          match mm.get(key) {
+                            Some(mi) => {
+                              move_w[mi] = move_w[mi] + 1
+                              found = true
+                            }
+                            None => {
+                              mm.set(key, move_u.length())
+                              move_u.push(lo); move_v.push(hi); move_w.push(1)
+                              found = true
+                            }
+                          }
+                        }
+                        None => {
+                          let mut mi = 0
+                          while mi < move_u.length() {
+                            if move_u[mi] == lo && move_v[mi] == hi {
+                              move_w[mi] = move_w[mi] + 1
+                              found = true
+                              break
+                            }
+                            mi = mi + 1
+                          }
+                        }
+                      }
+                      if !found {
+                        move_u.push(lo); move_v.push(hi); move_w.push(1)
+                        if move_u.length() == 8 {
+                          let mm : Map[Int, Int] = Map([])
+                          let mut mi = 0
+                          while mi < move_u.length() {
+                            mm.set((move_u[mi] << 10) | move_v[mi], mi)
+                            mi = mi + 1
+                          }
+                          move_map = Some(mm)
+                        }
+                      }
+                    }
+                  }
+                } else if ok == WASM_OP_LOCAL_GET {
+                  cur_live0 = cur_live0 | (1L << imm0[k])
+                }
+                k = k - 1
+              }
+            }
+            b = b + 1
+          }
+        } else {
+          let cur_live : Array[Int64] = Array::make(nw, 0L)
+          let mut b = 0
+          while b < nb {
+            if reach[b] && bb_start[b] < bb_end[b] {
+              let bs = bb_start[b]
+              wasm_bc_bs_copy(cur_live, 0, lout_bs, b * nw, nw)
+              let mut k = bb_end[b] - 1
+              while k >= bs {
+                let ok = ops[k]
+                if ok == WASM_OP_LOCAL_SET || ok == WASM_OP_LOCAL_TEE {
+                  let x = imm0[k]
+                  let xbase = x * nw
+                  let mut w = 0
+                  while w < nw {
+                    let bits = cur_live[w]
+                    if bits != 0L {
+                      let mut bi = 0
+                      while bi < 8 {
+                        let byte = (bits >> (bi << 3)) & 0xFFL
+                        if byte != 0L {
+                          let base_idx = (w << 6) + (bi << 3)
+                          let mut b0 = 0
+                          while b0 < 8 {
+                            if (byte & (1L << b0)) != 0L {
+                              let y = base_idx + b0
+                              if y < n_locals && y != x {
+                                wasm_bc_bs_set(interf, xbase, y)
+                                wasm_bc_bs_set(interf, y * nw, x)
+                              }
+                            }
+                            b0 = b0 + 1
+                          }
+                        }
+                        bi = bi + 1
+                      }
+                    }
+                    w = w + 1
+                  }
+                  wasm_bc_bs_clr(cur_live, 0, x)
+                  if k > bs && ops[k - 1] == WASM_OP_LOCAL_GET {
+                    let y = imm0[k - 1]
+                    if y != x && local_tys[y] == local_tys[x] {
+                      let lo = if x < y { x } else { y }
+                      let hi = if x < y { y } else { x }
+                      let mut found = false
+                      match move_map {
+                        Some(mm) => {
+                          let key = (lo << 10) | hi
+                          match mm.get(key) {
+                            Some(mi) => {
+                              move_w[mi] = move_w[mi] + 1
+                              found = true
+                            }
+                            None => {
+                              mm.set(key, move_u.length())
+                              move_u.push(lo); move_v.push(hi); move_w.push(1)
+                              found = true
+                            }
+                          }
+                        }
+                        None => {
+                          let mut mi = 0
+                          while mi < move_u.length() {
+                            if move_u[mi] == lo && move_v[mi] == hi {
+                              move_w[mi] = move_w[mi] + 1
+                              found = true
+                              break
+                            }
+                            mi = mi + 1
+                          }
+                        }
+                      }
+                      if !found {
+                        move_u.push(lo); move_v.push(hi); move_w.push(1)
+                        if move_u.length() == 8 {
+                          let mm : Map[Int, Int] = Map([])
+                          let mut mi = 0
+                          while mi < move_u.length() {
+                            mm.set((move_u[mi] << 10) | move_v[mi], mi)
+                            mi = mi + 1
+                          }
+                          move_map = Some(mm)
+                        }
+                      }
+                    }
+                  }
+                } else if ok == WASM_OP_LOCAL_GET {
+                  wasm_bc_bs_set(cur_live, 0, imm0[k])
+                }
+                k = k - 1
+              }
+            }
+            b = b + 1
+          }
+        }
+
+        // Extra locals live-in at entry rely on implicit zero-init; prevent merging into params.
+        let mut e = n_params
+        while e < n_locals {
+          if wasm_bc_bs_get(lin_bs, 0, e) {
+            let mut p0 = 0
+            while p0 < n_params {
+              wasm_bc_bs_set(interf, e * nw, p0)
+              wasm_bc_bs_set(interf, p0 * nw, e)
+              p0 = p0 + 1
+            }
+          }
+          e = e + 1
+        }
+
+        let is_alive_rep = Array::make(n_locals, true)
+        // 3a. Coalesce move-related pairs first (highest weight first).
+        let morder : Array[Int] = []
+        let mut mi = 0
+        while mi < move_u.length() { morder.push(mi); mi = mi + 1 }
+        let mut oi = 1
+        while oi < morder.length() {
+          let km = morder[oi]
+          let kw = move_w[km]
+          let mut oj = oi - 1
+          while oj >= 0 && move_w[morder[oj]] < kw {
+            morder[oj + 1] = morder[oj]
+            oj = oj - 1
+          }
+          morder[oj + 1] = km
+          oi = oi + 1
+        }
+        oi = 0
+        while oi < morder.length() {
+          let idx = morder[oi]
+          let mut a = rep[move_u[idx]]
+          while rep[a] != a { a = rep[a] }
+          let mut c = rep[move_v[idx]]
+          while rep[c] != c { c = rep[c] }
+          if a != c && local_tys[a] == local_tys[c] && !(a < n_params && c < n_params) &&
+          !wasm_bc_bs_get(interf, a * nw, c) {
+            let keep = if a < c { a } else { c }
+            let drop = if a < c { c } else { a }
+            rep[drop] = keep
+            is_alive_rep[drop] = false
+            wasm_bc_bs_or_into(interf, keep * nw, interf, drop * nw, nw)
+            wasm_bc_bs_add_sym_edges(interf, nw, drop * nw, keep, is_alive_rep, n_locals)
+            freq[keep] = freq[keep] + freq[drop]
+            coalesced = true
+            ever_chg = true
+          }
+          oi = oi + 1
+        }
+
+        // 3b. Greedy pack remaining extra locals into non-interfering lower-index reps of same type.
+        let eorder : Array[Int] = []
+        e = n_params
+        while e < n_locals {
+          if is_alive_rep[e] && used_any[e] {
+            eorder.push(e)
+          }
+          e = e + 1
+        }
+        oi = 1
+        while oi < eorder.length() {
+          let ke = eorder[oi]
+          let kf = freq[ke]
+          let mut oj = oi - 1
+          while oj >= 0 && freq[eorder[oj]] < kf {
+            eorder[oj + 1] = eorder[oj]
+            oj = oj - 1
+          }
+          eorder[oj + 1] = ke
+          oi = oi + 1
+        }
+        let active_reps : Array[Int] = []
+        let mut p0 = 0
+        while p0 < n_params { active_reps.push(p0); p0 = p0 + 1 }
+        oi = 0
+        while oi < eorder.length() {
+          let x = eorder[oi]
+          let xty = local_tys[x]
+          let mut merged = false
+          let mut ai = 0
+          while ai < active_reps.length() {
+            let r = active_reps[ai]
+            if local_tys[r] == xty && !wasm_bc_bs_get(interf, r * nw, x) {
+              rep[x] = r
+              is_alive_rep[x] = false
+              wasm_bc_bs_or_into(interf, r * nw, interf, x * nw, nw)
+              wasm_bc_bs_add_sym_edges(interf, nw, x * nw, r, is_alive_rep, n_locals)
+              freq[r] = freq[r] + freq[x]
+              coalesced = true
+              ever_chg = true
+              merged = true
+              break
+            }
+            ai = ai + 1
+          }
+          if !merged {
+            active_reps.push(x)
+          }
+          oi = oi + 1
+        }
+      }
+      None => ()
+    }
+  }
+
+  let mut final_len = opt_len
+  let mut final_ops = ops
+  let mut final_ra = raw_a
+  let mut final_rb = raw_b
+  let mut final_i0 = imm0
+  if coalesced {
+    // Flatten union-find representatives
+    li = 0
+    while li < n_locals {
+      let mut r = rep[li]
+      while rep[r] != r { r = rep[r] }
+      rep[li] = r
+      li = li + 1
+    }
+    // Apply representatives & delete any self-copies (`local.get x; local.set x` or `local.get x; local.tee x`)
+    let fops : Array[Int] = []
+    let fra : Array[Int] = []
+    let frb : Array[Int] = []
+    let fi0 : Array[Int] = []
+    let mut i = 0
+    while i < opt_len {
+      let op = ops[i]
+      if op == WASM_OP_LOCAL_GET || op == WASM_OP_LOCAL_SET || op == WASM_OP_LOCAL_TEE {
+        let x = rep[imm0[i]]
+        if op == WASM_OP_LOCAL_SET && fops.length() > 0 &&
+        fops[fops.length() - 1] == WASM_OP_LOCAL_GET &&
+        fi0[fops.length() - 1] == x {
+          let _ = fops.pop(); let _ = fra.pop(); let _ = frb.pop(); let _ = fi0.pop()
+          ever_chg = true
+          i = i + 1
+          continue
+        }
+        if op == WASM_OP_LOCAL_TEE && fops.length() > 0 &&
+        fops[fops.length() - 1] == WASM_OP_LOCAL_GET &&
+        fi0[fops.length() - 1] == x {
+          ever_chg = true
+          i = i + 1
+          continue
+        }
+        fops.push(op); fra.push(raw_a[i]); frb.push(raw_b[i]); fi0.push(x)
+      } else {
+        fops.push(op); fra.push(raw_a[i]); frb.push(raw_b[i]); fi0.push(imm0[i])
+      }
+      i = i + 1
+    }
+    final_ops = fops
+    final_ra = fra
+    final_rb = frb
+    final_i0 = fi0
+    final_len = fops.length()
+  }
+
+  // Recompute used/freq after self-copy deletion, drop unused extra locals, renumber hot<128 type-grouped
+  let final_freq = Array::make(n_locals, 0)
+  let mut i = 0
+  while i < final_len {
+    let op = final_ops[i]
+    if op == WASM_OP_LOCAL_GET || op == WASM_OP_LOCAL_SET || op == WASM_OP_LOCAL_TEE {
+      let x = final_i0[i]
+      final_freq[x] = final_freq[x] + 1
+    }
+    i = i + 1
+  }
+  let keep_extras : Array[Int] = []
+  let mut e = n_params
+  while e < n_locals {
+    if final_freq[e] > 0 { keep_extras.push(e) }
+    e = e + 1
+  }
+  let mut oi = 1
+  while oi < keep_extras.length() {
+    let ke = keep_extras[oi]
+    let kf = final_freq[ke]
+    let mut oj = oi - 1
+    while oj >= 0 && final_freq[keep_extras[oj]] < kf {
+      keep_extras[oj + 1] = keep_extras[oj]
+      oj = oj - 1
+    }
+    keep_extras[oj + 1] = ke
+    oi = oi + 1
+  }
+  let hot_budget = if n_params < 128 { 128 - n_params } else { 0 }
+  let hot_n = if hot_budget < keep_extras.length() { hot_budget } else { keep_extras.length() }
+  let ordered_extras : Array[Int] = []
+  let ty_list : Array[Int] = [WASM_TY_I32, WASM_TY_I64, WASM_TY_F32, WASM_TY_F64, WASM_TY_V128]
+  let mut ti = 0
+  while ti < ty_list.length() {
+    let t = ty_list[ti]
+    let mut k = 0
+    while k < hot_n {
+      if local_tys[keep_extras[k]] == t { ordered_extras.push(keep_extras[k]) }
+      k = k + 1
+    }
+    ti = ti + 1
+  }
+  ti = 0
+  while ti < ty_list.length() {
+    let t = ty_list[ti]
+    let mut k = hot_n
+    while k < keep_extras.length() {
+      if local_tys[keep_extras[k]] == t { ordered_extras.push(keep_extras[k]) }
+      k = k + 1
+    }
+    ti = ti + 1
+  }
+
+  let mut id_extras = ordered_extras.length() == n_extra
+  if id_extras {
+    let mut idx = 0
+    while idx < n_extra {
+      if ordered_extras[idx] != n_params + idx {
+        id_extras = false
+        break
+      }
+      idx = idx + 1
+    }
+  }
+  if !ever_chg && id_extras {
+    return code
+  }
+
+  let remap : Array[Int] = Array::make(n_locals, -1)
+  let mut p0 = 0
+  while p0 < n_params { remap[p0] = p0; p0 = p0 + 1 }
+  extra_local_tys.clear()
+  oi = 0
+  while oi < ordered_extras.length() {
+    let old_li = ordered_extras[oi]
+    remap[old_li] = n_params + oi
+    extra_local_tys.push(local_tys[old_li])
+    oi = oi + 1
+  }
+
+  let out : Array[Int] = []
+  i = 0
+  while i < final_len {
+    let op = final_ops[i]
+    if op == WASM_OP_LOCAL_GET || op == WASM_OP_LOCAL_SET || op == WASM_OP_LOCAL_TEE {
+      out.push(op)
+      wasm_push_u32(out, remap[final_i0[i]])
+    } else if op == WASM_OP_DROP && final_ra[i] < 0 {
+      out.push(WASM_OP_DROP)
+    } else {
+      let mut q = final_ra[i]
+      let qb = final_rb[i]
+      while q < qb {
+        out.push(code[q])
+        q = q + 1
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
 fn wasm_compile_func(
   ctx : WasmModCtx,
   f : WasmFunc,
@@ -11072,7 +13011,7 @@ fn wasm_compile_func_checked(
         let hot_budget = if n_params < 128 { 128 - n_params } else { 0 }
         let hot_n = if hot_budget < n_extra { hot_budget } else { n_extra }
         let new_order : Array[Int] = []
-        let ty_list : Array[Int] = [WASM_TY_I32, WASM_TY_I64, WASM_TY_F32, WASM_TY_F64]
+        let ty_list : Array[Int] = [WASM_TY_I32, WASM_TY_I64, WASM_TY_F32, WASM_TY_F64, WASM_TY_V128]
         let mut ti = 0
         while ti < ty_list.length() {
           let t = ty_list[ti]
@@ -11202,7 +13141,7 @@ fn wasm_compile_func_checked(
     err: "",
   }
 
-  let code : Array[Int] = []
+  let mut code : Array[Int] = []
   // Function prologue: allocate shadow stack frame
   if frame_size < 0 || frame_size > WASM_STACK_BASE - WASM_STACK_GUARD {
     wasm_emit_sp_alloc(code, frame_size, fp_local)
@@ -11314,6 +13253,10 @@ fn wasm_compile_func_checked(
     }
   }
   code.push(WASM_OP_END) // end function
+  }
+
+  if fctx.err == "" {
+    code = wasm_opt_locals_pass(ctx, f.param_tys, extra_local_tys, code)
   }
 
   // Encode local declarations (run-length encoded) + code

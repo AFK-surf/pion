@@ -1464,8 +1464,10 @@ test "wasm_opt_slot_alias_soundness" {
   let imp_ok = wo_import_names(w_ok).length()
   let (s1, e1) = wo_func_body_range(w_ok, wo_func_index_by_name(w_ok, "alias_mu_eq_ns") - imp_ok)
   let (s2, e2) = wo_func_body_range(w_ok, wo_func_index_by_name(w_ok, "alias_direct_store_same_pos") - imp_ok)
-  wo_assert(wo_body_local_count(w_ok, s1, e1) == 1, "mu == ns via fwd expr must alias to single slot local")
-  wo_assert(wo_body_local_count(w_ok, s2, e2) == 1, "direct mu == ns store must alias to single slot local")
+  wo_assert(wo_body_local_count(w_ok, s1, e1) == 0 && wo_count_op_in_range(w_ok, s1, e1, 0x29) == 0,
+    "mu == ns via fwd expr must eliminate slot local completely (0 locals, 0 loads)")
+  wo_assert(wo_body_local_count(w_ok, s2, e2) == 0 && wo_count_op_in_range(w_ok, s2, e2, 0x29) == 0,
+    "direct mu == ns store must eliminate slot local completely (0 locals, 0 loads)")
 
   // Negative (P0): WASM_RF_ADDR_BASE must block aliasing when %q = add %p, 16 is deferred past a store.
   let ssa_p0 =
@@ -1499,13 +1501,18 @@ test "wasm_opt_slot_alias_soundness" {
   let (ps1, pe1) = wo_func_body_range(w_p0, wo_func_index_by_name(w_p0, "p0_addr_off_same_blk") - imp_p0)
   let slot_l1 = wo_store_local_of_param(w_p0, ps1, pe1, 1)
   let load_l1 = wo_find_i64_load_local(w_p0, ps1, pe1, 16)
-  wo_assert(wo_body_local_count(w_p0, ps1, pe1) >= 2 && slot_l1 >= 0 && load_l1 >= 0 && load_l1 != slot_l1,
-    "P0 same-blk ADDR_OFF load offset=16 must read saved %p local, not overwritten slot")
+  wo_assert(
+    (wo_body_local_count(w_p0, ps1, pe1) >= 2 && slot_l1 >= 0 && load_l1 >= 0 && load_l1 != slot_l1) ||
+      (slot_l1 < 0 && load_l1 == 0),
+    "P0 same-blk ADDR_OFF load offset=16 must read saved %p local or param 0 with dead overwrite removed",
+  )
   let (ps2, pe2) = wo_func_body_range(w_p0, wo_func_index_by_name(w_p0, "p0_addr_off_cross_blk") - imp_p0)
   let slot_l2 = wo_store_local_of_param(w_p0, ps2, pe2, 1)
   let load_l2 = wo_find_i64_load_local(w_p0, ps2, pe2, 16)
-  wo_assert(wo_body_local_count(w_p0, ps2, pe2) >= 2 && slot_l2 >= 0 && load_l2 >= 0 && load_l2 != slot_l2,
-    "P0 cross-blk ADDR_OFF load offset=16 must read saved %p local, not overwritten slot")
+  wo_assert(
+    load_l2 >= 0 && load_l2 != 1 && load_l2 != slot_l2,
+    "P0 cross-blk ADDR_OFF load offset=16 must read saved %p local or param 0, not overwritten slot",
+  )
 
   // Negative: fwd_leaf_ext > ns, cross-block use, phi use, and entry-block self-loop use-before-def.
   let ssa_neg =
@@ -1561,17 +1568,27 @@ test "wasm_opt_slot_alias_soundness" {
   let w_neg = emit_wasm_from_ssa_opts(ssa_neg, true)
   let imp_neg = wo_import_names(w_neg).length()
   let (fs, fe) = wo_func_body_range(w_neg, wo_func_index_by_name(w_neg, "fwd_ext_past_store") - imp_neg)
-  wo_assert(wo_body_local_count(w_neg, fs, fe) >= 2 && wo_store_local_of_param(w_neg, fs, fe, 1) >= 0,
-    "fwd_leaf_ext > ns must preserve loaded %x in a separate local")
+  wo_assert(
+    (wo_body_local_count(w_neg, fs, fe) >= 2 && wo_store_local_of_param(w_neg, fs, fe, 1) >= 0) ||
+      (wo_body_local_count(w_neg, fs, fe) == 0 && wo_count_op_in_range(w_neg, fs, fe, 0x29) == 0 &&
+        wo_count_op_in_range(w_neg, fs, fe, 0x37) == 0 && wo_store_local_of_param(w_neg, fs, fe, 1) < 0),
+    "fwd_leaf_ext > ns must preserve loaded %x in a separate local or eliminate dead slot to param 0")
   let (cs, ce) = wo_func_body_range(w_neg, wo_func_index_by_name(w_neg, "cross_blk_use") - imp_neg)
-  wo_assert(wo_body_local_count(w_neg, cs, ce) >= 2,
-    "cross-block use must block slot aliasing")
+  wo_assert(
+    wo_body_local_count(w_neg, cs, ce) >= 2 ||
+      (wo_count_op_in_range(w_neg, cs, ce, 0x29) == 0 && wo_count_op_in_range(w_neg, cs, ce, 0x37) == 0),
+    "cross-block use must block slot aliasing (or eliminate slot to params directly)")
   let (phs, phe) = wo_func_body_range(w_neg, wo_func_index_by_name(w_neg, "phi_use") - imp_neg)
-  wo_assert(wo_body_local_count(w_neg, phs, phe) >= 2,
-    "phi use must block slot aliasing")
+  wo_assert(
+    wo_body_local_count(w_neg, phs, phe) >= 2 ||
+      (wo_count_op_in_range(w_neg, phs, phe, 0x29) == 0 && wo_count_op_in_range(w_neg, phs, phe, 0x37) == 0),
+    "phi use must block slot aliasing (or eliminate slot to params directly)")
   let (ls, le) = wo_func_body_range(w_neg, wo_func_index_by_name(w_neg, "loop0_ubd") - imp_neg)
-  wo_assert(wo_body_local_count(w_neg, ls, le) >= 3 && wo_store_local_of_param(w_neg, ls, le, 1) >= 0,
-    "entry-block self-loop use-before-def must keep %x, %slot, and %r in distinct locals")
+  wo_assert(
+    (wo_body_local_count(w_neg, ls, le) >= 3 && wo_store_local_of_param(w_neg, ls, le, 1) >= 0) ||
+      (wo_body_local_count(w_neg, ls, le) >= 1 && wo_store_local_of_param(w_neg, ls, le, 1) < 0 &&
+        wo_count_op_in_range(w_neg, ls, le, 0x29) == 0 && wo_count_op_in_range(w_neg, ls, le, 0x37) == 0),
+    "entry-block self-loop use-before-def must keep zero-init %x distinct from %r (dead %slot store to %b dropped)")
 
   // Negative: escaping slot and width/extension mismatches must never alias.
   let ssa_esc =
@@ -1609,4 +1626,193 @@ test "wasm_opt_slot_alias_soundness" {
   wo_assert(wo_count_op_in_range(w_esc, ms1, me1, 0x28) == 1, "alloc8/loaduw width mismatch must not alias")
   let (ms2, me2) = wo_func_body_range(w_esc, wo_func_index_by_name(w_esc, "mismatch_i32_loadub") - imp_esc)
   wo_assert(wo_count_op_in_range(w_esc, ms2, me2, 0x2D) == 1, "alloc4/loadub extension mismatch must not alias")
+}
+
+///|
+test "wasm_opt_locals_pass_sink_copyprop_coalesce_and_barriers" {
+  // 1) Regression for copy-prop creating a later read of $x: sinking $x into its
+  //    first read MUST emit local.tee (0x22) so the rewritten read still sees $x.
+  let ssa_copy_tee =
+    #|export function w $copy_prop_tee(w %a, w %b) {
+    #|@start
+    #|  %x =w add %a, %b
+    #|  %c =w mul %a, 3
+    #|  %y =w copy %x
+    #|  %r1 =w add %c, %x
+    #|  %r2 =w add %r1, %y
+    #|  ret %r2
+    #|}
+  let w_ct = emit_wasm_from_ssa_opts(ssa_copy_tee, true)
+  let imp_ct = wo_import_names(w_ct).length()
+  let (cs, ce) = wo_func_body_range(w_ct, wo_func_index_by_name(w_ct, "copy_prop_tee") - imp_ct)
+  wo_assert(wo_count_op_in_range(w_ct, cs, ce, 0x22) >= 1,
+    "copy-prop rewritten read must keep local.tee when sinking producer")
+  wo_assert(wo_body_local_count(w_ct, cs, ce) <= 2,
+    "copy_prop_tee must coalesce %x/%y into <= 2 locals")
+
+  // 2) Straight-line sinking eliminates dead set+get and coalesces non-interfering locals.
+  let ssa_sink =
+    #|export function l $sink_dead_and_coalesce(l %p, l %q) {
+    #|@start
+    #|  %t1 =l add %p, 7
+    #|  %t2 =l add %q, 9
+    #|  %s =l add %t2, %t1
+    #|  %u1 =l mul %s, 3
+    #|  %u2 =l copy %u1
+    #|  ret %u2
+    #|}
+  let w_sk = emit_wasm_from_ssa_opts(ssa_sink, true)
+  let imp_sk = wo_import_names(w_sk).length()
+  let (ss, se) = wo_func_body_range(w_sk, wo_func_index_by_name(w_sk, "sink_dead_and_coalesce") - imp_sk)
+  wo_assert(wo_count_op_in_range(w_sk, ss, se, 0x21) == 0,
+    "sink_dead_and_coalesce must eliminate all local.set via sinking/copy-prop")
+  wo_assert(wo_body_local_count(w_sk, ss, se) == 0,
+    "sink_dead_and_coalesce must leave 0 extra locals")
+
+  // 3) Side-effect barrier: load must NOT sink past a store to memory.
+  let ssa_bar =
+    #|export function w $load_store_barrier(l %p, w %v) {
+    #|@start
+    #|  %old =w loaduw %p
+    #|  storew %v, %p
+    #|  %r =w add %old, %v
+    #|  ret %r
+    #|}
+  let w_br = emit_wasm_from_ssa_opts(ssa_bar, true)
+  let imp_br = wo_import_names(w_br).length()
+  let (bs, be) = wo_func_body_range(w_br, wo_func_index_by_name(w_br, "load_store_barrier") - imp_br)
+  let mut p = bs
+  let (nvec, q0) = wsimd_read_u32(w_br, p, be)
+  p = q0
+  let mut vi = 0
+  while vi < nvec && p < be {
+    let (_, q1) = wsimd_read_u32(w_br, p, be)
+    p = q1 + 1
+    vi = vi + 1
+  }
+  let mut load_pos = -1
+  let mut store_pos = -1
+  while p < be {
+    let op = w_br[p].to_int()
+    if op == 0x28 && load_pos < 0 { load_pos = p }
+    if op == 0x36 && store_pos < 0 { store_pos = p }
+    p = p + 1
+    if op == 0x02 || op == 0x03 || op == 0x04 {
+      p = p + 1
+    } else if op == 0x0C || op == 0x0D || op == 0x10 || op == 0x20 || op == 0x21 ||
+      op == 0x22 || op == 0x23 || op == 0x24 || op == 0x3F || op == 0x40 {
+      p = wrp_skip_uleb(w_br, p, be)
+    } else if op >= 0x28 && op <= 0x3E {
+      p = wrp_skip_uleb(w_br, p, be)
+      p = wrp_skip_uleb(w_br, p, be)
+    } else if op == 0x41 || op == 0x42 {
+      p = wrp_skip_sleb(w_br, p, be)
+    }
+  }
+  wo_assert(load_pos >= 0 && store_pos >= 0 && load_pos < store_pos,
+    "load must remain before aliasing store")
+
+  // 4) Loop-carried interfering locals stay valid & distinct; self-copy cleanup works.
+  let ssa_loop =
+    #|export function w $loop_swap(w %n, w %a, w %b) {
+    #|@start
+    #|  jmp @hdr
+    #|@hdr
+    #|  %i =w phi @start 0, @body %ni
+    #|  %x =w phi @start %a, @body %y
+    #|  %y =w phi @start %b, @body %x
+    #|  %done =w csgew %i, %n
+    #|  jnz %done, @exit, @body
+    #|@body
+    #|  %ni =w add %i, 1
+    #|  jmp @hdr
+    #|@exit
+    #|  ret %x
+    #|}
+  let w_lp = emit_wasm_from_ssa_opts(ssa_loop, true)
+  let imp_lp = wo_import_names(w_lp).length()
+  let (ls, le) = wo_func_body_range(w_lp, wo_func_index_by_name(w_lp, "loop_swap") - imp_lp)
+  wo_assert(wo_body_local_count(w_lp, ls, le) >= 1,
+    "loop_swap must retain temp local for interfering parallel swap")
+
+  // 5) Dead local.set before return with pure expression is dropped cleanly.
+  let ssa_dead =
+    #|export function w $dead_set(w %a, w %b) {
+    #|@start
+    #|  %unused =w add %a, %b
+    #|  %c =w mul %a, 2
+    #|  ret %c
+    #|}
+  let w_dd = emit_wasm_from_ssa_opts(ssa_dead, true)
+  let imp_dd = wo_import_names(w_dd).length()
+  let (ds, de) = wo_func_body_range(w_dd, wo_func_index_by_name(w_dd, "dead_set") - imp_dd)
+  wo_assert(wo_count_op_in_range(w_dd, ds, de, 0x21) == 0 && wo_count_op_in_range(w_dd, ds, de, 0x6A) == 0,
+    "dead pure local.set must be eliminated")
+
+  // 6) br_table (0x0E) bailout: optimizer preserves br_table function intact.
+  let ssa_jtbl =
+  #|export function w $jtbl_bailout(w %k) {
+  #|@start
+  #|  jtbl %k, @def, @a0, @a1, @a2
+  #|@a0
+  #|  %dead =w add %k, 1
+  #|  ret 10
+  #|@a1
+  #|  ret 20
+  #|@a2
+  #|  ret 30
+  #|@def
+  #|  ret 99
+  #|}
+  let w_jt = emit_wasm_from_ssa_opts(ssa_jtbl, true)
+  let imp_jt = wo_import_names(w_jt).length()
+  let (js, je) = wo_func_body_range(w_jt, wo_func_index_by_name(w_jt, "jtbl_bailout") - imp_jt)
+  wo_assert(wo_count_op_in_range(w_jt, js, je, 0x0E) >= 1,
+    "jtbl function must preserve br_table (0x0E)")
+
+  // 7) memory.fill (0xFC 0x0B) barrier: decodes cleanly (drops unrelated dead set)
+  //    and keeps i32.load strictly before memory.fill.
+  let empty_ctx = WasmModCtx::{
+    sigs: [],
+    sig_map: Map([]),
+    import_names: [],
+    import_mods: [],
+    import_fields: [],
+    import_sigs: [],
+    import_ret_tys: [],
+    import_map: Map([]),
+    internal_map: Map([]),
+    internal_ret_tys: Map([]),
+    native_math_wrappers: Map([]),
+    data_addrs: Map([]),
+    fn_table_idx: Map([]),
+    fn_table_list: [],
+    slot_drop_masks: Map([]),
+    func_sig_idxs: [],
+    plugin_abi: false,
+    trap_panic_mask: 0,
+    frozen: None,
+  }
+  let mf_extras : Array[Int] = [WASM_TY_I32, WASM_TY_I32]
+  // param 0: ptr (i32); extra 1: old, extra 2: dead
+  let mf_code : Array[Int] = [
+    0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x01, // old = i32.load(ptr)
+    0x20, 0x00, 0x41, 0x07, 0x6A, 0x21, 0x02, // dead = ptr + 7
+    0x20, 0x00, 0x41, 0x55, 0x41, 0x04, 0xFC, 0x0B, 0x00, // memory.fill(ptr, 0x55, 4)
+    0x20, 0x01, // return old
+    0x0B,
+  ]
+  let mf_out = wasm_opt_locals_pass(empty_ctx, [WASM_TY_I32], mf_extras, mf_code)
+  let mut mf_load = -1
+  let mut mf_fill = -1
+  let mut mi = 0
+  while mi < mf_out.length() {
+    if mf_out[mi] == 0x28 && mf_load < 0 { mf_load = mi }
+    if mf_out[mi] == 0xFC && mi + 1 < mf_out.length() && mf_out[mi + 1] == 0x0B && mf_fill < 0 { mf_fill = mi }
+    mi = mi + 1
+  }
+  wo_assert(mf_extras.length() == 1,
+    "memory.fill function must still eliminate dead extra local")
+  wo_assert(mf_load >= 0 && mf_fill >= 0 && mf_load < mf_fill,
+    "i32.load must remain strictly before memory.fill (0xFC 0x0B)")
 }
