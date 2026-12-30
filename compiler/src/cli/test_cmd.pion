@@ -6975,15 +6975,12 @@ fn drv_test_check_prod_cached(
   node : PkgNodeInput, tpaths : Array[String], tsources : Array[String],
   imports : Array[ImportedPkg], prod_names : Array[String],
   sig_hashes : Map[String, String], stub_hashes : Map[String, String],
-  pkg_cwd : String, embed_env : () -> DrvEmbedEnv, no_embed_reqs : Bool,
+  pkg_cwd : String, embed_env : () -> DrvEmbedEnv, p_embed : EmbedResolved,
   k0 : String, prod_chunk_fp : String, prod_reuse_env : String,
   compiler_fp : String, chunk_fp : String, qbe_target : String, qbe_macos_ver : String,
   release : Bool, nat_j2_mask : Int, use_ext_simd : Bool,
 ) -> (Array[Diagnostic], Array[String]) {
   if node.dev_deps.length() == 0 { return ([], []) }
-  if !no_embed_reqs {
-    return drv_check_prod_without_dev(node, tpaths, tsources, imports, prod_names)
-  }
   let ppaths : Array[String] = []
   let psources : Array[String] = []
   for i in 0..<tpaths.length() {
@@ -6993,9 +6990,10 @@ fn drv_test_check_prod_cached(
     }
   }
   if ppaths.length() == 0 { return ([], []) }
-  let p_env = drv_test_group_env(compiler_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd, node, prod_names, sig_hashes, stub_hashes)
+  let p_env0 = drv_test_group_env(compiler_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd, node, prod_names, sig_hashes, stub_hashes)
+  let p_env = if p_embed.digest.length() > 0 { drv_sha256_str(p_env0 + "|embed:" + p_embed.digest) } else { p_env0 }
   let hsb = StringBuilder()
-  hsb.write_string("testprodchk-v1|")
+  hsb.write_string("testprodchk-v2|")
   hsb.write_string(p_env)
   for i in 0..<ppaths.length() {
     hsb.write_string("|")
@@ -7007,6 +7005,7 @@ fn drv_test_check_prod_cached(
   let pchk_file = pchk_key + ".tsv"
   let pchk_path = cache_dir + "/testmeta/" + pchk_file
   if drv_is_nonempty_regular_file(world, pchk_path) && fs_read(world, pchk_path) is Ok(txt) && txt == "PRODCHK OK\n" {
+    if drv_env_str(world, "PION_CAS_TRACE") == "1" { io_eprintln(world, "[cas] test-prodchk=" + node.declared_name + " HIT key=" + drv_prefix16(pchk_key)) }
     drv_cas_pin_add(pin, "testmeta:" + pchk_file)
     return ([], [])
   }
@@ -7047,20 +7046,17 @@ fn drv_test_check_prod_cached(
     }
   }
   let p_kept = pkg_kept_new()
-  let (p_cr, p_res, p_stub) = drv_ws_check_for_emit(world, pnode, pimports, pkg_cwd, embed_env, embed_resolved_empty(), "", 0L, [], false, cache_dir, p_rec_fp, p_env, p_kept)
+  let (p_cr, p_res, p_stub) = drv_ws_check_for_emit(world, pnode, pimports, pkg_cwd, embed_env, p_embed, "", 0L, [], false, cache_dir, p_rec_fp, p_env, p_kept)
   if p_cr.diagnostics.length() > 0 { return (p_cr.diagnostics, []) }
   if p_res.diags.length() > 0 { return (p_res.diags, []) }
-  if p_cr.tc.embed_reqs.length() > 0 {
-    return drv_check_prod_without_dev(node, tpaths, tsources, imports, prod_names)
-  }
   let abs = sig_absent_keys(p_cr.tc)
-  if abs.length() == 0 && p_kept.lines.length() > 0 && p_stub is Ok(stub) && stub != "" {
+  if abs.length() == 0 && p_kept.lines.length() > 0 && p_stub is Ok(stub) && stub != "" && p_res.digest == p_embed.digest {
     let p_tsk = sha256_hex("prodchksig-v1|" + pchk_key)
     let _ = fs_mkdir_p(world, cache_dir + "/sig")
-    let (s_ok, t_ok) = drv_publish_sig_stub(world, k0, p_tsk, false, cache_dir + "/sig/" + p_tsk + ".pionsig", emit_pionsig_tc(p_cr.pkg, p_cr.tc), cache_dir + "/sig/" + p_tsk + ".pionstub", Some(stub))
+    let (s_ok, t_ok) = drv_publish_sig_stub(world, k0, p_tsk, p_cr.tc.embed_reqs.length() > 0, cache_dir + "/sig/" + p_tsk + ".pionsig", emit_pionsig_tc(p_cr.pkg, p_cr.tc), cache_dir + "/sig/" + p_tsk + ".pionstub", Some(stub))
     if s_ok && t_ok {
-      let groups = qbe_pkg_groups(p_cr.pkg, p_cr.tc, release, qbe_target, embed_table_empty(), hash=drv_sha256_str, rest=p_kept.rest)
-      let units = pkg_units_new(world, cache_dir, p_rec_fp, p_env, pnode, p_cr, groups, embed_table_empty(), p_kept.digests)
+      let groups = qbe_pkg_groups(p_cr.pkg, p_cr.tc, release, qbe_target, p_res.table, hash=drv_sha256_str, rest=p_kept.rest)
+      let units = pkg_units_new(world, cache_dir, p_rec_fp, p_env, pnode, p_cr, groups, p_res.table, p_kept.digests)
       let nk : Array[String] = []
       let ns : Array[Int64] = []
       let seen : Map[String, Bool] = Map::new()
