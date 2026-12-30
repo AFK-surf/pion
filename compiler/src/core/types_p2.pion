@@ -2810,11 +2810,11 @@ fn ty_has_unresolved(t : Ty) -> Bool {
 /// generic type whose runtime layout / drop mask is fixed inside the producer
 /// (`Array`, `FixedArray`, `ImmArray`, `Map`, `Channel`, `Mutex`, `Strong`, `Weak`, generic
 /// `TStruct`, generic `TEnum`, `TFn`, or bare `TError`) and therefore cannot
-/// be normalized post-hoc across a closure boundary. Top-level or nested
-/// `TOption` / `TResult` / `TTuple` whose only unresolved leaves are
-/// `TResult(TError, _)` / `TResult(_, TError)` remain allowed because `qbe.pion`
-/// normalizes them recursively; escaping `TOption(TError)` is rejected separately
-/// via `ty_has_open_option` / `open_opt_exprs`.
+/// be normalized post-hoc across a closure boundary. Bare `TOption(TError)`,
+/// `TResult(TError, _)`, and `TResult(_, TError)` (and tuples containing only
+/// those unresolved leaves) stay excluded here so container-hole defaulting does
+/// not turn them into `Int`; escaping open `Option`/`Result` values are
+/// rejected separately via `ty_has_open_option` / `open_opt_exprs`.
 fn ty_has_unnormalizable_unresolved(t : Ty) -> Bool {
   match t {
     TError => true
@@ -8862,7 +8862,7 @@ fn tc_refine_compound(tc : TypeChecker, env : Env, op : String, lhs : Expr, rhs 
 fn ty_has_open_option(t : Ty) -> Bool {
   match t {
     TOption(e) => e is TError || ty_has_open_option(e)
-    TResult(o, e) => ty_has_open_option(o) || ty_has_open_option(e)
+    TResult(o, e) => o is TError || e is TError || ty_has_open_option(o) || ty_has_open_option(e)
     TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       ty_has_open_option(e)
     TMap(k, v) => ty_has_open_option(k) || ty_has_open_option(v)
@@ -8885,7 +8885,11 @@ fn ty_fill_open_options(cur : Ty, exp : Ty) -> Ty {
   match (cur, exp) {
     (TOption(TError), TOption(ee)) => if ee is TError { cur } else { TOption(ee) }
     (TOption(a), TOption(b)) => TOption(ty_fill_open_options(a, b))
-    (TResult(ao, ae), TResult(bo, be)) => TResult(ty_fill_open_options(ao, bo), ty_fill_open_options(ae, be))
+    (TResult(ao, ae), TResult(bo, be)) => {
+      let no = if ao is TError && !(bo is TError) { bo } else { ty_fill_open_options(ao, bo) }
+      let ne = if ae is TError && !(be is TError) { be } else { ty_fill_open_options(ae, be) }
+      TResult(no, ne)
+    }
     (TArray(a), TArray(b)) => TArray(ty_fill_open_options(a, b))
     (TFixedArray(a), TFixedArray(b)) => TFixedArray(ty_fill_open_options(a, b))
     (TImmArray(a), TImmArray(b)) => TImmArray(ty_fill_open_options(a, b))
@@ -9214,12 +9218,13 @@ fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
     tc.open_fn_values = None
     // Another error may be why a type is unknown: then that is the only report.
     let at = tc_unknown_at(tc)
-    if at >= 0 && tc.diagnostics[at].expected == "known type" &&
-      (tc.diagnostics.length() > m.diags + 1 || tc_hole_explained(tc, span_empty())) {
+    let explained_hole = at >= 0 && tc.diagnostics[at].expected == "known type" &&
+      (tc.diagnostics.length() > m.diags + 1 || tc_hole_explained(tc, span_empty()))
+    if explained_hole {
       ignore(tc.diagnostics.remove(at))
     }
     tc_settle_holes(tc)
-    if !want_again && !open && !tc.decl_missing_ret && tc.diagnostics.length() == m.diags && !tc.import_errs {
+    if !want_again && !open && !explained_hole && !tc.decl_missing_ret && tc.diagnostics.length() == m.diags && !tc.import_errs {
       tc_check_open_opt_exprs(tc, m.open_opt_exprs)
     }
     if want_again && !open && tc.diagnostics.length() == m.diags {
@@ -9317,6 +9322,39 @@ fn tc_fmt_open_opt_ty(t : Ty) -> String {
 }
 
 ///|
+fn tc_open_opt_kind(t : Ty) -> String {
+  match t {
+    TResult(TError, _) | TResult(_, TError) => "Result"
+    TOption(TError) => "Option"
+    TResult(o, e) => {
+      let ok = tc_open_opt_kind(o)
+      if ok != "" { ok } else { tc_open_opt_kind(e) }
+    }
+    TOption(e) | TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      tc_open_opt_kind(e)
+    TMap(k, v) => {
+      let kk = tc_open_opt_kind(k)
+      if kk != "" { kk } else { tc_open_opt_kind(v) }
+    }
+    TTuple(es) | TStruct(_, es) | TEnum(_, es) => {
+      for e in es {
+        let ek = tc_open_opt_kind(e)
+        if ek != "" { return ek }
+      }
+      ""
+    }
+    TFn(ps, r) => {
+      for p in ps {
+        let pk = tc_open_opt_kind(p)
+        if pk != "" { return pk }
+      }
+      tc_open_opt_kind(r)
+    }
+    _ => ""
+  }
+}
+
+///|
 fn tc_check_open_opt_exprs(tc : TypeChecker, from : Int) -> Unit {
   let n = tc.open_opt_exprs.length()
   if n <= from { return }
@@ -9338,15 +9376,27 @@ fn tc_check_open_opt_exprs(tc : TypeChecker, from : Int) -> Unit {
       match tc.open_opt_tys.get(ek) {
         Some(t) if ty_has_open_option(t) => {
           let ts = tc_fmt_open_opt_ty(t)
-          tc_err(
-            tc,
-            sp,
-            "E_MISSING_TYPE",
-            "cannot infer the inner type of `Option` expression (`" + ts + "`)",
-            "concrete Option type",
-            ts,
-            "annotate the binding/context or write `None as Option[T]`",
-          )
+          if tc_open_opt_kind(t) == "Result" {
+            tc_err(
+              tc,
+              sp,
+              "E_MISSING_TYPE",
+              "cannot infer the missing type parameter of `Result` expression (`" + ts + "`)",
+              "concrete Result type",
+              ts,
+              "annotate the binding/context or write `Ok(x) as Result[T, E]` / `Err(e) as Result[T, E]`",
+            )
+          } else {
+            tc_err(
+              tc,
+              sp,
+              "E_MISSING_TYPE",
+              "cannot infer the inner type of `Option` expression (`" + ts + "`)",
+              "concrete Option type",
+              ts,
+              "annotate the binding/context or write `None as Option[T]`",
+            )
+          }
           return
         }
         _ => ()

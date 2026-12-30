@@ -342,8 +342,9 @@ fn check_variant_ctor(
                 match subst.get(tp) {
                   None => { subst.set(tp, et); subst_modes.set(tp, 0) }
                   Some(prev) if ty_has_unresolved(prev) => {
-                    if ty_has_open_option(prev) && !ty_has_open_option(et) { filled_oo = true }
-                    subst.set(tp, ty_fill_unresolved(prev, et))
+                    let next = ty_fill_unresolved(prev, et)
+                    if ty_has_open_option(prev) && ty_to_string(ty_fill_open_options(prev, et)) != ty_to_string(prev) { filled_oo = true }
+                    subst.set(tp, next)
                   }
                   _ => ()
                 }
@@ -3657,7 +3658,7 @@ fn tc_refine_fn_values_ex(
           let cur_r = async_ret_ty(params, ptys).unwrap_or(cur_r)
           let has_open_opt_ret = !ty_has_container_hole(cur_r) &&
             ((tc.open_opt_keys.length() > 0 && tc_closure_has_open_opt(tc, body, csp)) ||
-              (ty_has_open_option(cur_r) && !ty_has_open_option(er)))
+              (ty_has_open_option(cur_r) && ty_to_string(ty_fill_open_options(cur_r, er)) != ty_to_string(cur_r)))
           // One result may be typed part by part (`p.0.push(1); p.1.push("a")`).
           if !ty_contains_never(er) &&
             (!ty_has_unresolved(er) ||
@@ -3939,9 +3940,12 @@ fn tc_note_hole_at(tc : TypeChecker, env : Env, expr : Expr, key : Int64, ty : T
   if !elem && !has_src && !has_ch {
     if has_oo {
       match expected {
-        Some(exp) if !(exp is TError) && !ty_has_open_option(exp) && !ty_contains_never(exp) && ty_compat(exp, ty) => {
-          tc_refine_fn_values(tc, env, expr, exp, "in a value of type `" + ty_to_string(exp) + "`")
-          return ty_fill_unresolved(ty, exp)
+        Some(exp) if !(exp is TError) && !ty_contains_never(exp) && ty_compat(exp, ty) => {
+          let filled = ty_fill_open_options(ty, exp)
+          if ty_to_string(filled) != ty_to_string(ty) {
+            tc_refine_fn_values(tc, env, expr, filled, "in a value of type `" + ty_to_string(filled) + "`")
+            return filled
+          }
         }
         _ => ()
       }
@@ -8448,8 +8452,11 @@ fn check_fn_call(
               into_hint = ir.available_hint
             }
           }
-        } else if arg_soft && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pty) && ty_compat(pty, aty) {
-          tc_refine_fn_values(tc, env, args[i], pty, fn_arg_mismatch_msg(finfo.decl, args, i))
+        } else if arg_soft && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_contains_never(pty) && ty_compat(pty, aty) {
+          let filled = ty_fill_open_options(aty, pty)
+          if ty_to_string(filled) != ty_to_string(aty) {
+            tc_refine_fn_values(tc, env, args[i], filled, fn_arg_mismatch_msg(finfo.decl, args, i))
+          }
         }
         if !into_errored &&
           (!ty_compat(pty, eff_aty) ||
@@ -8788,8 +8795,11 @@ fn check_fn_call(
               into_hint = ir.available_hint
             }
           }
-        } else if arg_soft && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pre_pty) && ty_compat(pre_pty, aty) {
-          tc_refine_fn_values(tc, env, resolved_args[i], pre_pty, fn_arg_mismatch_msg(finfo.decl, resolved_args, i))
+        } else if arg_soft && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_contains_never(pre_pty) && ty_compat(pre_pty, aty) {
+          let filled = ty_fill_open_options(aty, pre_pty)
+          if ty_to_string(filled) != ty_to_string(aty) {
+            tc_refine_fn_values(tc, env, resolved_args[i], filled, fn_arg_mismatch_msg(finfo.decl, resolved_args, i))
+          }
         }
         if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         if retry is Some(m) {
@@ -8837,8 +8847,11 @@ fn check_fn_call(
                 into_hint = ir.available_hint
               }
             }
-          } else if arg_soft2 && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pre_pty2) && ty_compat(pre_pty2, aty) {
-            tc_refine_fn_values(tc, env, resolved_args[i], pre_pty2, fn_arg_mismatch_msg(finfo.decl, resolved_args, i))
+          } else if arg_soft2 && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_contains_never(pre_pty2) && ty_compat(pre_pty2, aty) {
+            let filled = ty_fill_open_options(aty, pre_pty2)
+            if ty_to_string(filled) != ty_to_string(aty) {
+              tc_refine_fn_values(tc, env, resolved_args[i], filled, fn_arg_mismatch_msg(finfo.decl, resolved_args, i))
+            }
           }
           if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         }
@@ -9105,12 +9118,20 @@ fn check_unwrap_or_arg(
     res = ty_fill_unresolved(res, aty)
   }
   res = unwrap_or_expected(res, expected)
-  if !ty_contains_never(res) && !ty_has_open_option(res) && tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, args[0]) {
-    tc_refine_fn_values(tc, env, args[0], res, "`unwrap_or` default type mismatch")
+  if !ty_contains_never(res) && tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, args[0]) {
+    match tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(args[0]))) {
+      Some(at) => {
+        let filled = ty_fill_open_options(at, res)
+        if ty_to_string(filled) != ty_to_string(at) {
+          tc_refine_fn_values(tc, env, args[0], filled, "`unwrap_or` default type mismatch")
+        }
+      }
+      None => ()
+    }
   }
   if (ty_has_open_option(inner) || (tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, obj))) &&
     !ty_contains_never(res) &&
-    (ty_to_string(res) != ty_to_string(inner) || (tc.open_opt_tys.length() > 0 && !ty_has_open_option(res))) &&
+    (ty_to_string(res) != ty_to_string(inner) || (tc.open_opt_tys.length() > 0 && (match tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(obj))) { Some(rt) => ty_to_string(ty_fill_open_options(rt, match tc_recv_ty_from_result(rt, "unwrap_or", res) { Some(w) => w; None => rt })) != ty_to_string(rt); None => false }))) &&
     (tc_expr_has_open_src(tc, env, obj) || (tc.open_opt_tys.length() > 0 && tc_expr_has_open_opt_ty(tc, obj))) {
     let recv_opt = match tc_hole_ty(tc, obj) {
       Some(rt) => Some(rt)

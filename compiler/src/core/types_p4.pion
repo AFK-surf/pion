@@ -2708,11 +2708,11 @@ fn check_struct_lit_expr(
                     None => { subst.set(tp, et); subst_modes.set(tp, 0) }
                     Some(prev) if ty_has_unresolved(prev) => {
                       let next = ty_fill_unresolved(prev, et)
-                      if tc.open_opt_tys.length() > 0 && ty_has_open_option(prev) && !ty_has_open_option(next) {
+                      if tc.open_opt_tys.length() > 0 && ty_has_open_option(prev) && ty_to_string(ty_fill_open_options(prev, et)) != ty_to_string(prev) {
                         for ri, fidx in checked_fidxs {
                           if ty_has_open_option(checked_vtys[ri]) {
-                            let fexp = subst_ty(sinfo.field_tys[fidx], ss)
-                            if !ty_has_open_option(fexp) {
+                            let fexp = ty_fill_open_options(checked_vtys[ri], subst_ty(sinfo.field_tys[fidx], ss))
+                            if ty_to_string(fexp) != ty_to_string(checked_vtys[ri]) {
                               tc_refine_fn_values(tc, env, checked_fexprs[ri], fexp, "field `" + checked_fnames[ri] + "` type mismatch in `" + resolved_name + "`")
                             }
                           }
@@ -3842,7 +3842,13 @@ fn check_closure_expr(
     let results = open_rets.copy()
     match mutex_tail_expr(body) { Some(e) => results.push(e); None => () }
     for r in results {
-      if tc_hole_ty(tc, r) is Some(_) || (!(final_ret is TUnit) && !ty_has_open_option(final_ret) && tc_expr_has_open_opt_ty(tc, r)) {
+      if tc_hole_ty(tc, r) is Some(_) ||
+        (!(final_ret is TUnit) && tc_expr_has_open_opt_ty(tc, r) &&
+          (!ty_has_open_option(final_ret) ||
+            (match tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(r))) {
+              Some(rt) => ty_to_string(ty_fill_open_options(rt, final_ret)) != ty_to_string(rt)
+              None => false
+            }))) {
         tc_refine_fn_values(tc, env, r, final_ret, "closure return type mismatch")
       }
     }
@@ -4331,12 +4337,18 @@ fn check_try_expr(
     TResult(ok_ty, err_ty) =>
       match env.ret_ty {
         TResult(_, fn_err_ty) => {
+          let want_ok = match inner_exp {
+            Some(TResult(eo, _)) if ok_ty is TError => eo
+            _ => if exp_is_unit && ok_ty is TError { TUnit } else { ok_ty }
+          }
+          let mut refined_ok = false
           if !ty_compat(fn_err_ty, err_ty) {
             let ir = resolve_into_conversion(tc, env, err_ty, fn_err_ty, sp, sp)
             match ir.conv {
               Some(conv) => {
                 if ty_has_unresolved(err_ty) {
-                  tc_refine_fn_values(tc, env, inner, TResult(ok_ty, into_source_ty(tc, err_ty, conv)), "in `?` expression")
+                  tc_refine_fn_values(tc, env, inner, TResult(want_ok, into_source_ty(tc, err_ty, conv)), "in `?` expression")
+                  refined_ok = ok_ty is TError && !(want_ok is TError)
                 }
                 tc_set_try_into(tc, sp, conv)
                 // The function returns what this gives. The value of `?` may hold function values as well.
@@ -4351,9 +4363,11 @@ fn check_try_expr(
           } else {
             check_try_failure(tc, env, inner, ity, TResult(ok_ty, fn_err_ty), sp)
           }
-          if exp_is_unit && ok_ty is TError {
-            tc_refine_fn_values(tc, env, inner, TResult(TUnit, err_ty), "in `?` expression")
-            TUnit
+          if ok_ty is TError && !(want_ok is TError) {
+            if !refined_ok {
+              tc_refine_fn_values(tc, env, inner, TResult(want_ok, err_ty), "in `?` expression")
+            }
+            want_ok
           } else {
             ok_ty
           }
@@ -5113,10 +5127,9 @@ fn tc_check_dup_trait_methods(tc : TypeChecker, td : TraitDecl) -> Unit {
 }
 
 ///|
-/// Whether a closure literal returning `r` may be stored through a
-/// reabstraction thunk (`qbe_needs_untyped_val_norm`, a heap closure) rather
-/// than as its static singleton: any `Option` / `Result` in `r`, through
-/// tuples and nested function returns.
+/// Whether a closure literal returning `r` stays off the static singleton table
+/// when its return type contains an `Option` / `Result` (through tuples and
+/// nested function returns).
 fn clo_ret_may_reabstract(r : Ty) -> Bool {
   match r {
     TOption(_) | TResult(_, _) => true

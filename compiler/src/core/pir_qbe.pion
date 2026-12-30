@@ -926,7 +926,6 @@ fn pir_try_move_rc_var(
 ) -> Option[String] {
   if min_depth < 0 ||
     !pir_needs_rc(pe.g, ty) ||
-    qbe_ty_has_untyped_result(ty) ||
     pe.mut_param_set.contains(name) ||
     pe.g.boxed_mut_vars.contains(name) ||
     pir_is_pinned_owner(pe, name) {
@@ -950,7 +949,7 @@ fn pir_try_move_rc_var(
             None => false
           }
         }
-        if matched && !qbe_ty_has_untyped_result(rv.ty) {
+        if matched {
           if pir_moved_contains(moved, d, i) { return None }
           moved.push((d, i))
           if rv.is_slot { return Some(pir_load_slot(pe.g, rv.reg_or_slot, ty)) }
@@ -1227,11 +1226,7 @@ fn pir_emit_cmp_values_w(pe : PirEmit, op : String, lv : QbeVal, rv : QbeVal) ->
       pir_emit_str_relop_w(g, op, lreg, rreg)
     }
     _ => {
-      let target = if qbe_ty_has_untyped_result(lv.ty) {
-        rv.ty
-      } else {
-        lv.ty
-      }
+      let target = lv.ty
       let ty = pir_unqual_local_ty(g, target)
       let temps : Array[(String, Ty)] = []
       let lreg = pir_coerce_borrowed(pe, lv, target, temps)
@@ -1457,11 +1452,7 @@ fn pir_emit_arith_values(
       qval(r, TString)
     }
     _ => {
-      let target_cmp_ty = if qbe_ty_has_untyped_result(lv.ty) {
-        rv.ty
-      } else {
-        lv.ty
-      }
+      let target_cmp_ty = lv.ty
       let cmp_temps : Array[(String, Ty)] = []
       let lreg = pir_coerce_borrowed(pe, lv, target_cmp_ty, cmp_temps)
       let rreg = pir_coerce_borrowed(pe, rv, target_cmp_ty, cmp_temps)
@@ -4209,8 +4200,6 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
         if pir_needs_rc(g, elem) {
           let elem_s = subst_ty(elem, g.cur_type_subst)
           let move_ok = !g.target_wasm && qbe_is_obj_ty(g, elem_s) &&
-            !qbe_ty_has_untyped_result(elem_s) &&
-            !qbe_needs_untyped_val_norm(g, l_expr_ty(e2), elem_s) &&
             (mv is Some(_) || (match e2 { LStruct(_, _, _) | LCtor(_, _, _, _) | LTuple(_, _) | LArrayLit(_, _) => true; _ => false }))
           if move_ok {
             let vv = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e2, d, m); None => pir_emit_expr_owned(pe, e2) }
@@ -6226,7 +6215,7 @@ fn pir_emit_stmts_seq(
                       let (base_kind, ety) = match l_expr_ty(ae) {
                         TArray(e) => (1, e); TFixedArray(e) => (2, e); TImmArray(e) => (3, e); _ => (0, flat_ty)
                       }
-                      if base_kind != 0 && !qbe_needs_untyped_val_norm(g, ety, flat_ty) && pir_flat_pod_stride(g, ety) == 0 {
+                      if base_kind != 0 && pir_flat_pod_stride(g, ety) == 0 {
                         let last_u = pir_block_last_mention_cached(stmts, i + 1, tail, tmp, mention_cache)
                         let is_single = (last_u == i + 1 && i + 1 < stmts.length() && match stmts[i + 1] { LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => false; _ => true }) ||
                           (last_u == stmts.length() && i + 1 == stmts.length()) || last_u < 0
@@ -6245,7 +6234,7 @@ fn pir_emit_stmts_seq(
                     }
                     if (cert_ety is None) && borrow_oi_enabled() {
                       match l_expr_ty(ae) {
-                        TArray(ety) | TFixedArray(ety) | TImmArray(ety) if !qbe_needs_untyped_val_norm(g, ety, flat_ty) =>
+                        TArray(ety) | TFixedArray(ety) | TImmArray(ety) =>
                           if borrow_oi_ptr_region(pe, stmts, i, tail, tmp, ae, ety, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs)) > i {
                             cert_ety = Some(ety)
                           }
@@ -6272,7 +6261,7 @@ fn pir_emit_stmts_seq(
         // Fusion 4: block-scoped zero-RC borrowed `mut`-field / `mut`-local read
         // (e.g. `let d = alphas.data`) across regions that do not overwrite `mut_field`.
         if pir_borrow_enabled && tmp.length() > 0 && !pe.mut_vars.contains(tmp) && !g.boxed_mut_vars.contains(tmp) &&
-          pir_needs_rc(g, ty) && !qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) &&
+          pir_needs_rc(g, ty) &&
           (match e { LField(_, _, _, _) | LTupleGet(_, _, _) | LVar(_, _) | LIte(_, _, _, _) => true; _ => false }) &&
           (pir_borrowable_let_anchor(pe, e) is None) {
           let (anchor, has_mut_field, mut_root, single_only, mut_field) = pir_arr_borrow_anchor(pe, e)
@@ -6393,9 +6382,7 @@ fn pir_emit_stmts_seq(
 fn pir_expr_can_defer_rc_inc(pe : PirEmit, e : LExpr, ty : Ty, pat : LPat, root~ : Bool = false, depth~ : Int = 0) -> Bool {
   let g = pe.g
   let ety = l_expr_ty(e)
-  if !root && (pe.pin_mut_fields || !pir_needs_rc(g, ty) ||
-    qbe_ty_has_untyped_result(ty) || !pir_needs_rc(g, ety) ||
-    qbe_ty_has_untyped_result(ety) || qbe_needs_untyped_val_norm(g, ety, ty)) { return false }
+  if !root && (pe.pin_mut_fields || !pir_needs_rc(g, ty) || !pir_needs_rc(g, ety)) { return false }
   match e {
     LLit("string", _, _) => true
     LConstRef(key, _) => pir_const_sym(g, key) is Some(_)
@@ -6428,11 +6415,11 @@ fn pir_blk_can_defer_rc_inc(pe : PirEmit, b : LBlock, ty : Ty, pat~ : LPat = LPW
   if depth > 4 { return false }
   let g = pe.g
   if b.stmts.length() == 0 { return match b.tail { Some(LLit(_, _, _)) => false; Some(e) => pir_expr_can_defer_rc_inc(pe, e, ty, pat); None => false } }
-  if b.stmts.length() != 1 || !pir_needs_rc(g, ty) || qbe_ty_has_untyped_result(ty) { return false }
+  if b.stmts.length() != 1 || !pir_needs_rc(g, ty) { return false }
   match (b.stmts[0], b.tail) {
     (LSIf(_, tb, eb, d, t), Some(LVar(n, _))) =>
       d == n && !pe.mut_vars.contains(d) && !g.boxed_mut_vars.contains(d) &&
-      qbe_match_pod_stk_slot(pe, d, t, false).1 == 0 && !qbe_needs_untyped_val_norm(g, t, ty) &&
+      qbe_match_pod_stk_slot(pe, d, t, false).1 == 0 &&
       pir_blk_can_defer_rc_inc(pe, tb, t, pat=pat, depth=depth + 1) && pir_blk_can_defer_rc_inc(pe, eb, t, pat=pat, depth=depth + 1)
     _ => false
   }
@@ -6550,10 +6537,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       if qbe_is_mut_pod_var(pe, name) { if pe.bce_lin_env.length() > 0 { pir_invalidate_bce_lin(pe, name) }; qbe_emit_mut_pod_store(pe, name, ty, e); return }
       let mut borrowed_anchor = ""
       let is_immut = !pe.mut_vars.contains(name)
-      let let_et = l_expr_ty(e)
-      if is_immut &&
-        pir_needs_rc(g, ty) &&
-        !qbe_needs_untyped_val_norm(g, let_et, ty) {
+      if is_immut && pir_needs_rc(g, ty) {
         match pir_borrowable_let_anchor(pe, e) {
           Some(anchor) => borrowed_anchor = anchor
           None => ()
@@ -6574,7 +6558,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           LClosure(ps, rt, caps, body, sp, fty) if is_immut && !g.boxed_mut_vars.contains(name) => {
             let clo_info = pe.local_clos.get(name)
             let clo_mask = match clo_info { Some((m, _)) => m; None => 0L }
-            let is_noesc = (clo_mask & PIR_CLO_SELF_NOESC) != 0L && !qbe_needs_untyped_val_norm(g, let_et, ty)
+            let is_noesc = (clo_mask & PIR_CLO_SELF_NOESC) != 0L
             let (cv, fn_sym) = pir_emit_closure_val_sym(pe, ps, rt, caps, body, sp, fty, is_noesc)
             let reg = if is_noesc { cv.reg } else { qbe_coerce_val(g, cv, ty) }
             pir_bind_var(pe, name, ty, reg)
@@ -6585,10 +6569,10 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
               pe.local_clos.set(name, (clo_mask, fn_sym))
             }
           }
-          _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_is_stack_strbuf_expr(g, e) && pe.rc_scopes.length() > 0 && !qbe_needs_untyped_val_norm(g, let_et, ty) => {
+          _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_is_stack_strbuf_expr(g, e) && pe.rc_scopes.length() > 0 => {
             pir_bind_var(pe, name, ty, pir_emit_stack_strbuf_val(pe, e))
           }
-          _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_can_stack_alloc_agg(g, e) && !qbe_needs_untyped_val_norm(g, let_et, ty) => {
+          _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_can_stack_alloc_agg(g, e) => {
             let av = pir_emit_stack_agg_val(pe, e, false, [])
             pir_bind_var(pe, name, ty, av.reg)
           }

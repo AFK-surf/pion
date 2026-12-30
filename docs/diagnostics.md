@@ -1030,15 +1030,15 @@ fn names() -> Array[String] {
 
 An operation on an element (`xs[0] + xs[1]`, `xs[0].name`, `xs[0].to_string()`) needs the element type at that point, so it is reported there when only a later line would show it: annotate the container.
 
-An `Option` whose element type nothing fixes (`None`, `Option::None`, `(None, 1)`, `Some(None)`, `Ok(None)`, `[None]`, `Map([(k, None)])`, or an unannotated closure/callback returning `None`, including when discarded in a `Unit` closure or via `Some(None)?` / `Ok(None)?`) is reported directly with `E_MISSING_TYPE`. Write the element type where the context fixes it:
+An `Option` or `Result` whose missing type parameter nothing fixes (`None`, `Option::None`, `Ok(1)`, `Err("e")`, `(None, 1)`, `Some(None)`, `Some(Ok(1))`, `Ok(None)`, `[None]`, `Map([(k, None)])`, or an unannotated closure/callback returning `None`, `Ok(x)`, or `Err(e)`, including when discarded in a `Unit` closure or via `Some(None)?` / `Ok(None)?`) is reported directly with `E_MISSING_TYPE`. Write the missing type where the context fixes it:
 
-- Binding: `let x : Option[Int] = None` (or `None as Option[Int]`).
+- Binding: `let x : Option[Int] = None` (or `None as Option[Int]`), `let r : Result[Int, String] = Ok(1)` (or `Ok(1) as Result[Int, String]` / `Err("e") as Result[Int, String]`).
 - Discarded value or `Unit` closure: `let _ : Option[Int] = None` (including inside `fn() -> Unit { let _ : Option[Int] = None }` or before an early `return ()`).
-- Function, closure, or callback return: `fn() -> Option[Int] { None }`, `fn(x : Int) -> (Option[String], Option[Int]) { (None, Some(x)) }`, or annotate the receiving parameter or binding.
+- Function, closure, or callback return: `fn() -> Option[Int] { None }`, `fn() -> Result[Int, String] { Ok(1) }`, `fn(x : Int) -> (Option[String], Option[Int]) { (None, Some(x)) }`, or annotate the receiving parameter or binding.
 - Tuple, container, or `Result` wrapper: `let p : (Option[Int], Int) = (None, 1)`, `let xs : Array[Option[Int]] = [None]`, `let r : Result[Option[Int], String] = Ok(None)`.
-- Discarded `?` statement: bind or annotate the inner `Option` before applying `?` (for example `let inner : Option[Int] = None; Some(inner)?;`); bare `None?` in an `Option`-returning function still refines to `Option[Unit]`.
+- Discarded `?` statement: bind or annotate the inner `Option` before applying `?` (for example `let inner : Option[Int] = None; Some(inner)?;`); bare `None?` in an `Option`-returning function still refines to `Option[Unit]`, and `Ok(x)?` / `Err(e)?` in a `Result`-returning function refine the missing half from the enclosing return type (or `Unit` for `Err(e)?`).
 
-For `Result`, the half that nothing shows, such as the error of `Ok(1)`, may still be passed on, captured, or used at a known type (`log(e)`). An operation that depends on its type (`e.length()`, `e.code`, `e(1)`, `e == e`, `"\{e}"`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait) is reported: write the type where the value is made. If `e(1)` means a function called `e`, rename the local.
+When a name is bound to an open `Result` half that is later used at a conflicting type or in an operation that depends on its type (`e.length()`, `e.code`, `e(1)`, `e == e`, `"\{e}"`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait), write the type where the value is made. If `e(1)` means a function called `e`, rename the local.
 
 ```pion before
 fn size(n : Int) -> Int {

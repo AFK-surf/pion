@@ -454,7 +454,6 @@ fn pir_try_emit_flat_get_stack_agg(pe : PirEmit, callee : LCallee, args : Array[
     _ => ty
   }
   let ftys = match pir_flat_elem_tys(g, elem) { Some(fs) => fs; None => return false }
-  if qbe_needs_untyped_val_norm(g, elem, ty) { return false }
   let mut has_rc = false
   for ft in ftys { if qbe_is_obj_ty(g, ft) { has_rc = true } }
   if has_rc && pe.rc_scopes.length() == 0 { return false }
@@ -541,8 +540,7 @@ fn pir_try_emit_pop_opt_stack_agg(
   }
   if pir_needs_rc(g, elem) ||
     (if is_chan { elem is TUnit || elem is TStrView || elem is TBytesView || elem is TImmBytesView }
-     else { pir_flat_elem_tys(g, elem) is Some(_) || qbe_is_u8_array_elem(g, elem) || qbe_is_4b_array_elem(g, elem) }) ||
-    qbe_needs_untyped_val_norm(g, TOption(elem), sty) { return false }
+     else { pir_flat_elem_tys(g, elem) is Some(_) || qbe_is_u8_array_elem(g, elem) || qbe_is_4b_array_elem(g, elem) }) { return false }
   let obj = pir_alloc_stack_headerless_obj(g, 16, 5, 11)
   g.immortal_regs.set(obj, true)
   let temps : Array[(String, Ty)] = []
@@ -986,8 +984,8 @@ fn pir_collect_agg_cands_pass1(
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(n, ty, e) =>
-        if n.length() > 0 && !mut_vars.contains(n) && (pir_can_stack_alloc_agg(g, e) || pir_is_stack_strbuf_expr(g, e)) && !qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) && !cand_set.contains(n) {
+      LSLet(n, _ty, e) =>
+        if n.length() > 0 && !mut_vars.contains(n) && (pir_can_stack_alloc_agg(g, e) || pir_is_stack_strbuf_expr(g, e)) && !cand_set.contains(n) {
           cand_set.set(n, true)
           cand_order.push(n)
         }
@@ -2888,8 +2886,6 @@ fn pir_try_emit_seq_opts(
                 if !dry_run && get_arms is Some(_) && pir_needs_rc(g, exp_vty) && qbe_is_obj_ty(g, exp_vty) &&
                   !g.boxed_mut_vars.contains(mvar) && !g.boxed_mut_vars.contains(kvar) &&
                   !pe.str_spans.contains(mvar) && !pe.str_spans.contains(kvar) && !pe.str_spans.contains(some_var) && !pe.slots.contains(some_var) &&
-                  !qbe_ty_has_untyped_result(exp_vty) &&
-                  !qbe_needs_untyped_val_norm(g, vty_u, exp_vty) &&
                   pir_span_walk(pe, None, hb.stmts, 0, hb.stmts.length(), hb.tail, some_var, mvar, 5, []) {
                   let temps : Array[(String, Ty)] = []
                   let mv = pir_emit_expr_borrowed(pe, LVar(mvar, mty), temps)
@@ -3100,18 +3096,11 @@ fn pir_try_emit_seq_opts(
       }
       let flat_tys = pir_flat_elem_tys(g, elem)
       let flat_fs = match (flat_tys, e1) {
-        (Some(ft), LTuple(fs, _)) | (Some(ft), LStruct(_, fs, _)) if fs.length() == ft.length() => {
-          let mut k = 0
-          while k < fs.length() {
-            if qbe_needs_untyped_val_norm(g, l_expr_ty(fs[k]), ft[k]) { return qbe_pir_push_fallback(pe, step, push_st) }
-            k = k + 1
-          }
-          fs
-        }
+        (Some(ft), LTuple(fs, _)) | (Some(ft), LStruct(_, fs, _)) if fs.length() == ft.length() => fs
         (Some(_), _) => return qbe_pir_push_fallback(pe, step, push_st)
         _ => []
       }
-      if !pir_needs_rc(g, elem) || qbe_needs_untyped_val_norm(g, l_expr_ty(e1), elem) {
+      if !pir_needs_rc(g, elem) {
         return qbe_pir_push_fallback(pe, step, push_st)
       }
       let cands : Array[String] = []
@@ -3216,7 +3205,7 @@ fn pir_slot_call_noesc(pe : PirEmit, s : LStmt, tmp : String, flat_ty : Ty) -> B
               (TStruct(_, _), TStruct(_, _)) | (TTuple(_), TTuple(_)) => true
               _ => false
             }
-            if !same_kind || qbe_abi_ty(pabi) != "l" || qbe_needs_untyped_val_norm(g, vty, pabi) || qbe_needs_untyped_val_norm(g, flat_ty, pabi) {
+            if !same_kind || qbe_abi_ty(pabi) != "l" {
               return false
             }
             saw_tmp = true

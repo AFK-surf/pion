@@ -4039,19 +4039,19 @@ test "pir_black_box_and_physical_equal_dyn_boxing" {
     #|pub fn peq_dd(d : dyn Show) -> Bool { physical_equal(d, d) }
     #|pub fn peq_tup_ds(t : (dyn Show, Int), s : Dog) -> Bool { physical_equal(t, (s, 1)) }
     #|pub fn peq_ok_tup(d : dyn Show, s : Dog) -> Bool {
-    #|  let t = (Ok(1), d)
+    #|  let t = (Ok(1) as Result[Int, Int], d)
     #|  physical_equal(t, (Ok(1), s))
     #|}
     #|pub fn peq_bad_partial(d : dyn Show) -> Bool {
-    #|  let t = (Ok(1), Ok(1), d)
+    #|  let t = (Ok(1) as Result[Int, Int], Ok(1) as Result[Int, Int], d)
     #|  physical_equal(t, (Err(7), Ok(1), d))
     #|}
     #|pub fn peq_bad_if(c : Bool, d : dyn Show) -> Bool {
-    #|  let t = (Ok(1), Ok(1), d)
+    #|  let t = (Ok(1) as Result[Int, Int], Ok(1) as Result[Int, Int], d)
     #|  physical_equal(t, if c { (Err(7), Ok(1), d) } else { (Ok(2), Ok(1), d) })
     #|}
     #|pub fn peq_res_unres_err(d : dyn Show) -> Bool {
-    #|  let t = (Ok(d), Ok(1))
+    #|  let t = (Ok(d) as Result[dyn Show, Int], Ok(1) as Result[Int, Int])
     #|  physical_equal(t, (Ok(7), Err(9)))
     #|}
     #|pub fn peq_snap(c : Bool, t : ((dyn Show, Int), Int)) -> Bool {
@@ -4143,17 +4143,19 @@ test "pir_black_box_and_physical_equal_dyn_boxing" {
     _ => assert_true(false, "bb_snap missing vtable or jnz:\n" + bb_snap_ssa)
   }
   assert_eq(p58_count_substr(pir_t_extract_fn(ssa, "peq_dd"), "$pion_vtable_Show__"), 0)
-  // Partially unresolved Result slots must keep concrete packed Err(7)/Ok(2)/Err(9) out of RC boxes.
+  // Resolved Result slots keep concrete packed Err(7)/Ok(2)/Err(9) out of RC boxes without mixed untyped layouts.
   let bad_ssa = pir_t_extract_fn(ssa, "peq_bad_partial")
   let bad_if_ssa = pir_t_extract_fn(ssa, "peq_bad_if")
   let res_err_ssa = pir_t_extract_fn(ssa, "peq_res_unres_err")
-  assert_eq(p58_count_substr(bad_ssa, "call $pion_box3_m0074("), 1)
-  assert_true(bad_ssa.contains("4294967296") && bad_ssa.contains("call $pion_box3_r(") && bad_ssa.contains(", w 100)"), "peq_bad_partial must box packed Err(7) with non-RC slot 0 (w 100):\n" + bad_ssa)
-  assert_eq(p58_count_substr(bad_if_ssa, "call $pion_box3_m0074("), 1)
-  assert_eq(p58_count_substr(bad_if_ssa, "call $pion_box3_r("), 2)
-  assert_true(bad_if_ssa.contains("4294967296") && bad_if_ssa.contains(", w 100)"), "peq_bad_if must keep packed Err(7)/Ok(2) with non-RC slot 0:\n" + bad_if_ssa)
-  assert_eq(p58_count_substr(res_err_ssa, "call $pion_box2_m0034("), 1)
-  assert_true(res_err_ssa.contains("4294967296") && res_err_ssa.contains("call $pion_box2_m0014("), "peq_res_unres_err must keep packed Err(9) with non-RC slot 1:\n" + res_err_ssa)
+  assert_eq(p58_count_substr(bad_ssa, "call $pion_box3_m0074("), 0)
+  assert_eq(p58_count_substr(bad_ssa, "call $pion_box3_r("), 2)
+  assert_true(bad_ssa.contains("4294967296") && bad_ssa.contains(", w 68)"), "peq_bad_partial must box packed Err(7) with non-RC slot 0 (w 68):\n" + bad_ssa)
+  assert_eq(p58_count_substr(bad_if_ssa, "call $pion_box3_m0074("), 0)
+  assert_eq(p58_count_substr(bad_if_ssa, "call $pion_box3_r("), 3)
+  assert_true(bad_if_ssa.contains("4294967296") && bad_if_ssa.contains(", w 68)"), "peq_bad_if must keep packed Err(7)/Ok(2) with non-RC slot 0 (w 68):\n" + bad_if_ssa)
+  assert_eq(p58_count_substr(res_err_ssa, "call $pion_box2_m0034("), 0)
+  assert_eq(p58_count_substr(res_err_ssa, "call $pion_box2_m0014("), 2)
+  assert_true(res_err_ssa.contains("4294967296"), "peq_res_unres_err must keep packed Err(9) with non-RC slot 1:\n" + res_err_ssa)
   assert_true(!pir_t_extract_fn(ssa, "peq_ds_int").contains(", 7"), "peq_ds_int compared raw 7:\n" + pir_t_extract_fn(ssa, "peq_ds_int"))
   assert_true(pir_t_extract_fn(ssa, "peq_none_opt").contains("ceql"), "peq_none_opt ceql")
   assert_true(pir_t_extract_fn(ssa, "peq_empty_arr").contains("ceql"), "peq_empty_arr ceql")
@@ -10211,7 +10213,6 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
   let pair = TStruct("Pair", [])
   let val_pair = TStruct("ValPair", [])
   let val_dup = TStruct("ValDup", [])
-  let val_opt = TStruct("ValOpt", [])
   let tup_ty = TTuple([TString, TInt])
   let s = LVar("s", TString)
   let live = LVar("live", TString)
@@ -10219,12 +10220,10 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
   let farr_vp = LVar("farr", TFixedArray(val_pair))
   let arr_vd = LVar("vdarr", TArray(val_dup))
   let farr_vd = LVar("vdfarr", TFixedArray(val_dup))
-  let arr_vo = LVar("voarr", TArray(val_opt))
   let arr_tup = LVar("tarr", TArray(tup_ty))
   let farr_tup = LVar("tfarr", TFixedArray(tup_ty))
   let idx = LVar("idx", TInt)
   let s_len = LPure("Pion.String.length", [s], TInt)
-  let res_untyped = LCtor("Result", "Ok", [s], TResult(TString, TError))
   let inc = "call $pion_rc_inc"
   let dec = "call $pion_rc_dec"
   for mode in [
@@ -10234,7 +10233,6 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
     "flat_push_tuple", "flat_set_tuple", "flat_fset_tuple",
     "flat_set_idx_mention_neg", "flat_set_field_mention_neg", "flat_push_field_mention_neg",
     "flat_push_dup_neg", "flat_set_dup_neg", "flat_fset_dup_neg",
-    "flat_push_untyped_res_neg", "flat_set_untyped_res_neg",
     "flat_push_var_neg", "flat_push_arr_mention_neg",
     "pin_let_mut_neg", "pin_assign_neg", "pin_flat_push_neg", "pin_flat_set_neg",
   ] {
@@ -10298,10 +10296,6 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
         LSCall("", TUnit, CBuiltin("Pion.Array.set"), [AVal(arr_vd), AVal(idx), AVal(LStruct("ValDup", [s, s], val_dup))], [], false, EMPTY_SPAN)
       "flat_fset_dup_neg" =>
         LSCall("", TUnit, CBuiltin("Pion.FixedArray.set"), [AVal(farr_vd), AVal(idx), AVal(LStruct("ValDup", [s, s], val_dup))], [], false, EMPTY_SPAN)
-      "flat_push_untyped_res_neg" =>
-        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(arr_vo), AVal(LStruct("ValOpt", [s, res_untyped], val_opt))], [], false, EMPTY_SPAN)
-      "flat_set_untyped_res_neg" =>
-        LSCall("", TUnit, CBuiltin("Pion.Array.set"), [AVal(arr_vo), AVal(idx), AVal(LStruct("ValOpt", [s, res_untyped], val_opt))], [], false, EMPTY_SPAN)
       "flat_push_var_neg" =>
         LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(arr_vp), AVal(LVar("vp", val_pair))], [], false, EMPTY_SPAN)
       _ =>
@@ -10309,11 +10303,9 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
     }
     if mode == "assign_self_neg" || mode == "flat_push_var_neg" || mode == "flat_push_arr_mention_neg" ||
       mode == "flat_push_dup_neg" || mode == "flat_set_dup_neg" || mode == "flat_fset_dup_neg" ||
-      mode == "flat_push_untyped_res_neg" || mode == "flat_set_untyped_res_neg" ||
       mode == "pin_let_mut_neg" || mode == "pin_assign_neg" || mode == "pin_flat_push_neg" || mode == "pin_flat_set_neg" {
       assert_true(qbe_let_move_plan(pe, st, [st], 1, None, []) is None, mode)
-      if mode != "flat_push_dup_neg" && mode != "flat_set_dup_neg" && mode != "flat_fset_dup_neg" &&
-        mode != "flat_push_untyped_res_neg" && mode != "flat_set_untyped_res_neg" { continue }
+      if mode != "flat_push_dup_neg" && mode != "flat_set_dup_neg" && mode != "flat_fset_dup_neg" { continue }
     }
     let tail = if mode == "assign_agg_mixed" { Some(live) } else { None }
     let _ = pir_emit_stmts_seq(pe, [st], tail, [], [])
@@ -10333,8 +10325,7 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
       // `qbe_let_move_plan` refuses duplicate slots (asserted above); `pir_sroa` moves slot 0 and retains slot 1.
       assert_true(code.contains(inc + "(l %s)") && !code.contains(dec + "(l %s)"), mode + code)
     } else if mode == "flat_set_idx_mention_neg" || mode == "flat_set_field_mention_neg" || mode == "flat_push_field_mention_neg" ||
-      mode == "flat_set_dup_neg" || mode == "flat_fset_dup_neg" ||
-      mode == "flat_push_untyped_res_neg" || mode == "flat_set_untyped_res_neg" {
+      mode == "flat_set_dup_neg" || mode == "flat_fset_dup_neg" {
       assert_true(code.contains(inc + "(l %s)"), mode + code)
       assert_true(code.contains(dec + "(l %s)"), mode + code)
     } else {
@@ -17258,7 +17249,7 @@ test "Map.get coerces half-open stored value layouts to expected Option element 
     #|  None
     #|}
     #|pub fn smap_stk_res(i : Int) -> Int {
-    #|  for m in [Map([("a", Ok(i))])] {
+    #|  for m in [Map([("a", Ok(i) as Result[Int, Int])])] {
     #|    return match m.get("a") { Some(Ok(x)) => x; Some(Err(e)) => e; None => -1 }
     #|  }
     #|  -2
@@ -17306,16 +17297,16 @@ test "Map.get coerces half-open stored value layouts to expected Option element 
       let lbl = target + (if rel { " rel" } else { " dev" })
       for fn_name in ["vmap_res", "smap_res", "vmap_idx_assign", "vmap_idx_match", "arr_idx_assign", "arr_pop_assign"] {
         let f = pir_t_extract_fn(ssa, fn_name)
-        assert_true(f.contains("@res_upk_ok_"), lbl + " " + fn_name + " must unbox packed Result:\n" + f)
+        assert_true(!f.contains("@res_upk_ok_"), lbl + " " + fn_name + " must not unbox untyped Result:\n" + f)
       }
       for fn_name in ["vmap_opt", "smap_opt", "vmap_opt_str", "direct_vmap_opt", "direct_smap_opt", "direct_vmap_opt_str"] {
         let f = pir_t_extract_fn(ssa, fn_name)
         assert_true(!f.contains("$pion_none_hdr") && !f.contains("@opt_zn_"), lbl + " " + fn_name + " must refine open Option before lowering:\n" + f)
       }
       let fn_nested = pir_t_extract_fn(ssa, "vmap_nested")
-      assert_true(fn_nested.contains("@res_upk_ok_"), lbl + " vmap_nested must normalize inner Result:\n" + fn_nested)
+      assert_true(!fn_nested.contains("@res_upk_ok_"), lbl + " vmap_nested must not emit untyped Result norm:\n" + fn_nested)
       let fn_tup = pir_t_extract_fn(ssa, "vmap_tup_rs")
-      assert_true(fn_tup.contains("@res_upk_ok_"), lbl + " vmap_tup_rs must normalize tuple Result:\n" + fn_tup)
+      assert_true(!fn_tup.contains("@res_upk_ok_"), lbl + " vmap_tup_rs must not emit untyped Result norm:\n" + fn_tup)
       let fn_stk = pir_t_extract_fn(ssa, "smap_stk_res")
       assert_true(fn_stk.contains("$pion_map_try_get(") && fn_stk.contains("@pir_mget_h_") && fn_stk.contains("call $pion_rc_dec(") && !fn_stk.contains("$pion_map_get("), lbl + " smap_stk_res must use try_get and drop Result:\n" + fn_stk)
       let fn_heap = pir_t_extract_fn(ssa, "smap_heap_opt")

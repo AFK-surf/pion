@@ -373,12 +373,8 @@ fn qbe_collect_mut_pod_cands(
       Some(cur) => {
         for st in cur.stmts {
           match st {
-            LSLet(n, ty, e) =>
-              if qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) { bad.set(n, true) } else { check_w(n, ty, true) }
-            LSAssign(n, e) => {
-              let ty = var_tys.get(n).unwrap_or(l_expr_ty(e))
-              if qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) { bad.set(n, true) } else { check_w(n, ty, false) }
-            }
+            LSLet(n, ty, _e) => check_w(n, ty, true)
+            LSAssign(n, e) => check_w(n, var_tys.get(n).unwrap_or(l_expr_ty(e)), false)
             LSLetTuple(ns, _, _) => { for nm in ns { bad.set(nm, true) } }
             LSSetField(root, _, _, _, _) => bad.set(root, true)
             LSCall(dest, ty, _, args, mut_outs, is_assign, _) => {
@@ -797,8 +793,8 @@ fn qbe_emit_map_get(
   qbe_emit_lbl(g, l_hit)
   let mv_raw = qbe_tmp(g)
   qbe_emit3(g, mv_raw, " =l loadl ", out_slot)
-  let (mv, coerced_owned) = if qbe_needs_untyped_val_norm(g, vty_u, exp_vty) { qbe_coerce_val_ex(g, qval(mv_raw, vty_u), exp_vty, false) } else { (mv_raw, false) }
-  if !coerced_owned { qbe_rc_inc(g, mv, exp_vty) }
+  let mv = mv_raw
+  qbe_rc_inc(g, mv, exp_vty)
   let rc_val = pir_needs_rc(g, exp_vty)
   if sret_dst.length() > 0 { // tail `m.get(k)` of a sret `Option` fn: `(1, +1 value)` or `(0, _)`
     qbe_emit3(g, "storel 1, ", sret_dst, "")
@@ -2363,14 +2359,7 @@ fn qbe_let_move_plan(
       other.push(arr)
       match qbe_flat_elem_field_tys(pe.g, elem) {
         Some(ftys) => match rhs {
-          LStruct(_, fs, _) | LTuple(fs, _) if fs.length() == ftys.length() => {
-            let mut k = 0
-            while k < fs.length() {
-              if qbe_needs_untyped_val_norm(pe.g, l_expr_ty(fs[k]), ftys[k]) { return None }
-              k = k + 1
-            }
-            (rhs, true, elem, false)
-          }
+          LStruct(_, fs, _) | LTuple(fs, _) if fs.length() == ftys.length() => (rhs, true, elem, false)
           _ => return None
         }
         None => (rhs, true, elem, true)
@@ -2384,11 +2373,6 @@ fn qbe_let_move_plan(
       match qbe_flat_elem_field_tys(pe.g, elem) {
         Some(ftys) => match rhs {
           LStruct(_, fs, _) | LTuple(fs, _) if fs.length() == ftys.length() => {
-            let mut k = 0
-            while k < fs.length() {
-              if qbe_needs_untyped_val_norm(pe.g, l_expr_ty(fs[k]), ftys[k]) { return None }
-              k = k + 1
-            }
             other.push(arr)
             other.push(idx)
             (rhs, true, elem, false)
@@ -2396,8 +2380,7 @@ fn qbe_let_move_plan(
           _ => return None
         }
         None =>
-          if !pe.g.target_wasm && qbe_is_obj_ty(pe.g, subst_ty(elem, pe.g.cur_type_subst)) &&
-            !qbe_ty_has_untyped_result(elem) {
+          if !pe.g.target_wasm && qbe_is_obj_ty(pe.g, subst_ty(elem, pe.g.cur_type_subst)) {
             other.push(arr)
             other.push(idx)
             (rhs, true, elem, true)
@@ -2414,8 +2397,7 @@ fn qbe_let_move_plan(
     _ => return None
   }
   if check_target {
-    if !pir_needs_rc(pe.g, target) ||
-      qbe_ty_has_untyped_result(target) || qbe_needs_untyped_val_norm(pe.g, l_expr_ty(e), target) { return None }
+    if !pir_needs_rc(pe.g, target) { return None }
   }
   let direct : Map[String, Int] = Map([])
   qbe_move_slots(e, direct, other)
@@ -2429,8 +2411,7 @@ fn qbe_let_move_plan(
     let mut ok = !rv.is_slot && direct.get(n).unwrap_or(0) == 1 &&
       pe.ssa_vals.get(n).unwrap_or("") == rv.reg_or_slot &&
       !pe.mut_vars.contains(n) && !pe.mut_param_set.contains(n) && !pe.g.boxed_mut_vars.contains(n) &&
-      !pir_is_pinned_owner(pe, n) && !pe.ephemeral_borrows.contains(n) && !anchors.contains(n) &&
-      !qbe_ty_has_untyped_result(rv.ty)
+      !pir_is_pinned_owner(pe, n) && !pe.ephemeral_borrows.contains(n) && !anchors.contains(n)
     for x in other { if ok && l_expr_mentions(x, n) { ok = false } }
     if ok && pir_block_last_mention_cached(stmts, next_i, tail, n, mc) < 0 { any = true } else { moved.push((d, i)) }
   }

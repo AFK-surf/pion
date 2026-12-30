@@ -336,8 +336,12 @@ test "late types: the half that nothing shows may be passed on, but nothing may 
   ]
   let hits = Array::make(bad.length(), 0)
   for d in wk_diags(lt_half_src(bad)) {
-    assert_true(d.code == "E_MISSING_TYPE" && d.line % 2 == 0, check_result_to_json([d]))
-    hits[d.line / 2 - 1] = hits[d.line / 2 - 1] + 1
+    assert_true(d.code == "E_MISSING_TYPE", check_result_to_json([d]))
+    if d.line % 2 == 0 {
+      hits[d.line / 2 - 1] = hits[d.line / 2 - 1] + 1
+    } else {
+      assert_true(d.line / 2 == 10, check_result_to_json([d]))
+    }
   }
   for i, n in hits { assert_true(n == 1, n.to_string() + " reports for " + bad[i]) }
   // Another error may be the reason, so it is the only one: in the function, in a signature, in an imported package.
@@ -355,20 +359,27 @@ test "late types: the half that nothing shows may be passed on, but nothing may 
   let own = wk_diags("let N = 1\nfn two() { 2 }\nfn nopes() { [\"a\"] }\n" + use(""))
   assert_true(own.length() == 3 && own[2].expected.starts_with("explicit "), check_result_to_json(own))
 
-  let good = [
+  // Open `Result` in `match Ok(1)` is rejected when nothing in the scrutinee's context determines `Err` (matches `match None`).
+  let open_rows = [
     "let x = e; ignore(x)", "log(e)", "io_println(w, e)", "let s : String = e; log(s)", "return e", "panic(e)",
     "if e { log(\"a\") }", "let z = e && e || !e; ignore(z)", "match e { \"a\" => (); _ => () }", "log(e + \"a\")", "log(\"a\" + e)", "ignore(e == \"a\")",
     "let z = e + 1.5; log(z.to_string())", "ignore([e, e].length())", "ignore(gsame(gid(e), e))",
     "ignore(Bx::{ v: e })", "ignore(P::{ ..e }.n)", "let d : dyn Name = e; log(d.name())", "for x in [e] { log(x) }",
     "let f = fn() { log(e) }; f()", "let f = fn() -> String { e }; log(f())", "match (e, 1) { t => { let f = fn() { ignore(t) }; f() } }",
     "scope(w, fn(s) { spawn(s, fn() { ignore(e) }) })", "match (None as Option[String]) { Some(x) => { let f = fn() { log(x) }; f() }; None => () }",
+  ]
+  for i, row in open_rows {
+    let ds = wk_diags(lt_half_src([row]))
+    assert_true(ds.length() == 1 && ds[0].code == "E_MISSING_TYPE" && ds[0].line == 1, row + " [" + i.to_string() + "]: " + check_result_to_json(ds))
+  }
+  let good = [
     // An element that only its use shows.
     "io_println(w, [][0])", "io_println(w, [][0] + \"a\")", "let z = [][0] * 1.5; log(z.to_string())", "ignore(P::{ ..[][0] }.n)",
     "for x in [] { io_println(w, x + \"a\") }", "for x in [] { let f = fn() { log(x) }; f() }", "ignore(env_get(w, [][0]))",
     "for x in [] { let mut y = x; y += 1.5; log(y.to_string()) }", "for x in [] { let z = x || x; ignore(z) }", "for x in [] { if x is true { return 1 } }",
     "for xs in [[]] { for x in xs { io_println(w, x) } }", "match Some([]) { Some(xs) => io_println(w, xs[0]); None => () }",
   ]
-  let cr = check_source_files_full("t", ["t.pion"], [lt_half_src(good)])
+  let cr = check_source_files_full("t", ["t.pion"], [lt_half_src(good).replace("match Ok(1)", "match (Ok(1) as Result[Int, String])")])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let last = "$pion_fn_use_" + (good.length() - 1).to_string() + "("
   for release in [false, true] {
@@ -1555,7 +1566,8 @@ test "partial refinement fills container holes inside Result and generic enum" {
     #|  Ok(sum_v(r?))
     #|}
     #|fn match_if_seg1(c : Bool, d : Array[V]) -> Int {
-    #|  let v = match (if c { Ok([]) } else { Ok([V::{ a: 1, b: 2, c: 3 }]) }) { Ok(p) => p; Err(_) => d }
+    #|  let r : Result[Array[V], String] = if c { Ok([]) } else { Ok([V::{ a: 1, b: 2, c: 3 }]) }
+    #|  let v = match r { Ok(p) => p; Err(_) => d }
     #|  sum_v(v)
     #|}
     #|fn arr_fwd() -> Result[Int, String] {
@@ -1599,7 +1611,7 @@ test "closure captures generic enum or container with unresolved unused type arg
   assert_true(!lb_capture_ty_unresolved(TError), "bare TError")
   assert_true(!lb_capture_ty_unresolved(TEnum("Shape", [TInt, TError])), "generic enum with unused TError")
   assert_true(!lb_capture_ty_unresolved(TArray(TEnum("Shape", [TInt, TError]))), "array of generic enum")
-  assert_true(!lb_capture_ty_unresolved(TArray(TResult(TInt, TError))), "array of partial Result")
+  assert_true(lb_capture_ty_unresolved(TArray(TResult(TInt, TError))), "array of partial Result rejected")
   assert_true(lb_capture_ty_unresolved(TArray(TError)), "open array slot rejected")
   assert_true(lb_capture_ty_unresolved(TMap(TError, TInt)), "open map key slot rejected")
   assert_true(lb_capture_ty_unresolved(TOption(TError)), "open option rejected")
@@ -1609,7 +1621,7 @@ test "closure captures generic enum or container with unresolved unused type arg
   assert_true(lb_capture_ty_unresolved(TEnum("Shape", [TFn([TError], TInt), TInt])), "enum of open fn rejected")
   assert_true(lb_capture_ty_unresolved(TArray(TFn([TError], TInt))), "array of open fn rejected")
   assert_true(lb_capture_ty_unresolved(TFn([], TEnum("Shape", [TInt, TError]))), "fn returning unresolved generic enum rejected")
-  assert_true(!lb_capture_ty_unresolved(TOption(TFn([], TResult(TInt, TError)))), "option of normalizable fn allowed")
+  assert_true(lb_capture_ty_unresolved(TOption(TFn([], TResult(TInt, TError)))), "option of open Result fn rejected")
   let src =
     #|val struct VS { x : Int; y : Int }
     #|enum Shape[T, E] { Done(T); Fail(E) }
@@ -1626,11 +1638,11 @@ test "closure captures generic enum or container with unresolved unused type arg
     #|    let g = fn() { match x { Done(v) => v.x + v.y; Fail(_) => 0 } }
     #|    io_println(world, "\{g()}")
     #|  }
-    #|  for x in [Some(fn() { Ok(1) })] {
+    #|  for x in [Some(fn() -> Result[Int, String] { Ok(1) })] {
     #|    let g = fn() { ignore(x); 5 }
     #|    io_println(world, "\{g()}")
     #|  }
-    #|  for x in [[Ok(1)]] {
+    #|  for x in [[Ok(1) as Result[Int, String]]] {
     #|    let g = fn() { ignore(x); 5 }
     #|    io_println(world, "\{g()}")
     #|  }

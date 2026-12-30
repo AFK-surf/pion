@@ -309,15 +309,15 @@ fn {fn_name}(w : World) -> Int {{
             call_lines.append(f"  digest = mix(digest, {fn_name}(w))\n  count = count + 1")
             continue
         elif fam == 2:
-            # Family C: structurally varied unannotated Ok/Err/None dual-flow across sinks
+            # Family C: structurally varied typed Ok/Err/None flowing across sinks
             ok_v = rng.randint(1, 90)
             err_v = rng.randint(1, 90)
             err_tag = rng.choice(["SmallErr::E0", "SmallErr::E1", "SmallErr::E2"])
             blocks = [
                 f"""  // Direct inlined callees (c49 & d07 class)
-  acc = mix(acc, ti_res(u_ok))
-  acc = mix(acc, te_res(u_ok))
-  acc = mix(acc, ts_res(u_ok))
+  acc = mix(acc, ti_res(u_ok_i))
+  acc = mix(acc, te_res(u_ok_e))
+  acc = mix(acc, ts_res(u_ok_s))
   acc = mix(acc, ti_res(u_err_i))
   acc = mix(acc, ts_res(u_err_s))
   acc = mix(acc, opt_i(u_none_i))
@@ -326,22 +326,22 @@ fn {fn_name}(w : World) -> Int {{
   let g_ti : (Result[Int, Int]) -> Int = ti_res
   let g_ts : (Result[Int, String]) -> Int = ts_res
   let g_te : (Result[Int, SmallErr]) -> Int = te_res
-  acc = mix(acc, g_ti(u_ok) + g_ts(u_ok) + g_te(u_ok) + g_ti(u_err_i) + g_ts(u_err_s))""",
-                f"""  // Escaping heap closures capturing unannotated Ok, Err(Int), Err(String), None, Ok(Payload)
+  acc = mix(acc, g_ti(u_ok_i) + g_ts(u_ok_s) + g_te(u_ok_e) + g_ti(u_err_i) + g_ts(u_err_s))""",
+                f"""  // Escaping heap closures capturing typed Ok, Err(Int), Err(String), None, Ok(Payload)
   let f_ok : () -> Int = fn() -> Int {{
-    let p_arr : Array[Result[Int, SmallErr]] = [u_ok, Err({err_tag})]
-    let b_arr : Array[Result[Int, String]] = [u_ok]
-    ti_res(u_ok) + ts_res(u_ok) + te_res(p_arr[0]) + te_res(p_arr[1]) + ts_res(b_arr[0])
+    let p_arr : Array[Result[Int, SmallErr]] = [u_ok_e, Err({err_tag})]
+    let b_arr : Array[Result[Int, String]] = [u_ok_s]
+    ti_res(u_ok_i) + ts_res(u_ok_s) + te_res(p_arr[0]) + te_res(p_arr[1]) + ts_res(b_arr[0])
   }}
   let f_err_i : () -> Int = fn() -> Int {{
     let ia : Array[Result[Int, Int]] = [u_err_i]
-    let ba : Array[Result[String, Int]] = [u_err_i]
+    let ba : Array[Result[String, Int]] = [u_err_si]
     let bv = match ba[0] {{ Ok(s) => s.length(); Err(e) => e }}
     ti_res(u_err_i) + ti_res(ia[0]) + bv
   }}
   let f_err_s : () -> Int = fn() -> Int {{
     let sa : Array[Result[Int, String]] = [u_err_s]
-    let sb : Array[Result[Payload, String]] = [u_err_s]
+    let sb : Array[Result[Payload, String]] = [u_err_ps]
     let sv = match sb[0] {{ Ok(p) => p.code; Err(e) => e.length() }}
     ts_res(u_err_s) + ts_res(sa[0]) + sv
   }}
@@ -353,11 +353,12 @@ fn {fn_name}(w : World) -> Int {{
   let pr = match f_pay(false) {{ Some(Ok(p)) => p.code + p.msg.length(); _ => -1 }}
   let pr2 = match f_pay(true) {{ None => 11; _ => -2 }}
   acc = mix(acc, pr + pr2)""",
-                f"""  // Closure beta-reduction & tail-return forwarding of unannotated Ok/Err
+                f"""  // Closure beta-reduction & tail-return forwarding of typed Ok/Err
   let r_beta = apply_hof({ok_v}, fn(x : Int) -> Int {{
-    let inner_ok = Ok(x)
-    let inner_err = Err(x + 2)
-    ti_res(inner_ok) + ts_res(inner_ok) + ti_res(inner_err)
+    let inner_ok_i : Result[Int, Int] = Ok(x)
+    let inner_ok_s : Result[Int, String] = Ok(x)
+    let inner_err : Result[Int, Int] = Err(x + 2)
+    ti_res(inner_ok_i) + ts_res(inner_ok_s) + ti_res(inner_err)
   }})
   let r_tail = ti_res(ret_untyped_ok({ok_v})) + ti_res(ret_untyped_err({err_v})) + apply_res_hof({ok_v}, fn(x : Int) -> Result[Int, Int] {{
     let inner_r = if (x & 1) == 0 {{ Ok(x + 1) }} else {{ Err(x + 3) }}
@@ -371,12 +372,16 @@ fn {fn_name}(w : World) -> Int {{
             joined_blocks = "\n".join(blocks)
             bindings = []
             for bname, bstmt in [
-                ("u_ok", f"  let u_ok = Ok({ok_v})"),
-                ("u_err_i", f"  let u_err_i = Err({err_v})"),
-                ("u_err_s", f'  let u_err_s = Err(make_fresh_str("boom", {err_v}))'),
+                ("u_ok_i", f"  let u_ok_i : Result[Int, Int] = Ok({ok_v})"),
+                ("u_ok_e", f"  let u_ok_e : Result[Int, SmallErr] = Ok({ok_v})"),
+                ("u_ok_s", f"  let u_ok_s : Result[Int, String] = Ok({ok_v})"),
+                ("u_err_i", f"  let u_err_i : Result[Int, Int] = Err({err_v})"),
+                ("u_err_si", f"  let u_err_si : Result[String, Int] = Err({err_v})"),
+                ("u_err_s", f'  let u_err_s : Result[Int, String] = Err(make_fresh_str("boom", {err_v}))'),
+                ("u_err_ps", f'  let u_err_ps : Result[Payload, String] = Err(make_fresh_str("boom", {err_v}))'),
                 ("u_none_i", "  let u_none_i = None"),
                 ("u_none_s", "  let u_none_s = None"),
-                ("u_pay", f"  let u_pay = Ok(make_payload({ok_v}))"),
+                ("u_pay", f"  let u_pay : Result[Payload, String] = Ok(make_payload({ok_v}))"),
             ]:
                 if bname in joined_blocks:
                     bindings.append(bstmt)
@@ -645,9 +650,10 @@ pub fn main(w : World) -> Int {{
     s.length() + s.code_unit_at(0)
   }})
   digest = core_types::mix_core(digest, r_mut + st.label.length() + guarded_match(digest & 1))
-  let u_ok = Ok({bias})
+  let u_ok_p : Result[Int, core_types::CoreErr] = Ok({bias})
+  let u_ok_b : Result[Int, String] = Ok({bias})
   let cap_fn : () -> Int = fn() -> Int {{
-    mid_ops::read_packed(u_ok) + mid_ops::read_boxed(u_ok)
+    mid_ops::read_packed(u_ok_p) + mid_ops::read_boxed(u_ok_b)
   }}
   digest = core_types::mix_core(digest, cap_fn() + mid_ops::small_priv_wrap(st.label, {bias}))
   let bx = core_types::box_val(digest, "done")
