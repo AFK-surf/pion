@@ -1,4 +1,4 @@
-///| Driver integration helpers for Track 48 (`reach-v1`, `--write-reach`,
+///| Driver integration helpers for Track 48 (`reach-v2`, `--write-reach`,
 ///| `--affected-from`, `--explain`, `--allow-unverified-baseline`).
 
 ///|
@@ -293,7 +293,7 @@ fn drv_reach_err_parts(err : String) -> (String, String) {
 }
 
 ///|
-/// Scans `ssa` in one pass and writes a verified `reach-v1` sidecar atomically.
+/// Scans `ssa` in one pass and writes a verified `reach-v2` sidecar atomically.
 fn drv_reach_write_unit_sidecar(
   world : World,
   reach_path : String,
@@ -307,7 +307,7 @@ fn drv_reach_write_unit_sidecar(
 }
 
 ///|
-/// Writes a `reach-v1` sidecar to a private temp file and publishes it under
+/// Writes a `reach-v2` sidecar to a private temp file and publishes it under
 /// `index.tsv.lock` after pinning and flushing `rkey` (returns `1` published
 /// or verified non-empty peer file, `0` pin/lock unavailable, `-1` write/publish
 /// failure; removes the temp file on every non-`1` path).
@@ -1276,6 +1276,7 @@ fn drv_reach_eval_pkg_fingerprints(
       test_pure: [],
       impure_reason: "",
       init_order_fp: "",
+      pure_inits_fp: "",
       opaque_exports_fp: "",
     })
   }
@@ -1400,7 +1401,7 @@ fn drv_reachfp_key(info : DrvReachPkgInfo) -> String {
     return ""
   }
   let sb = StringBuilder()
-  drv_reachfp_lp(sb, "reachfp-v4")
+  drv_reachfp_lp(sb, "reachfp-v5")
   drv_reachfp_lp(sb, info.host_fp)
   drv_reachfp_lp(sb, info.stable_id)
   drv_reachfp_lp(sb, "testobj")
@@ -1440,12 +1441,17 @@ fn drv_reachfp_format(fps : ReachPkgFingerprints) -> String {
   if fps.init_order_fp.length() > 0 && !drv_reachfp_is_hex64(fps.init_order_fp) {
     return ""
   }
+  if fps.pure_inits_fp.length() > 0 && !drv_reachfp_is_hex64(fps.pure_inits_fp) {
+    return ""
+  }
   if fps.opaque_exports_fp.length() > 0 && !drv_reachfp_is_hex64(fps.opaque_exports_fp) {
     return ""
   }
   let sb = StringBuilder()
-  sb.write_string("reachfp-v4\n")
+  sb.write_string("reachfp-v5\n")
   sb.write_string(fps.init_order_fp)
+  sb.write_char('\n')
+  sb.write_string(fps.pure_inits_fp)
   sb.write_char('\n')
   sb.write_string(fps.opaque_exports_fp)
   sb.write_char('\n')
@@ -1470,7 +1476,7 @@ fn drv_reachfp_format(fps : ReachPkgFingerprints) -> String {
 }
 
 ///|
-/// Parses and strictly validates a `reachfp-v4` entry against `expected_names`.
+/// Parses and strictly validates a `reachfp-v5` entry against `expected_names`.
 fn drv_reachfp_parse(
   txt : String,
   expected_names : Array[String],
@@ -1497,19 +1503,23 @@ fn drv_reachfp_parse(
     nlines = nlines - 1
   }
   let n = expected_names.length()
-  if nlines != 5 + n || lines[0] != "reachfp-v4" {
+  if nlines != 6 + n || lines[0] != "reachfp-v5" {
     return None
   }
   let init_order_fp = lines[1]
   if init_order_fp.length() > 0 && !drv_reachfp_is_hex64(init_order_fp) {
     return None
   }
-  let opaque_exports_fp = lines[2]
+  let pure_inits_fp = lines[2]
+  if pure_inits_fp.length() > 0 && !drv_reachfp_is_hex64(pure_inits_fp) {
+    return None
+  }
+  let opaque_exports_fp = lines[3]
   if opaque_exports_fp.length() > 0 && !drv_reachfp_is_hex64(opaque_exports_fp) {
     return None
   }
-  let impure_reason = drv_testmeta_unescape(lines[3])?
-  if lines[4] != n.to_string() {
+  let impure_reason = drv_testmeta_unescape(lines[4])?
+  if lines[5] != n.to_string() {
     return None
   }
   let test_names : Array[String] = Array::with_capacity(n)
@@ -1517,7 +1527,7 @@ fn drv_reachfp_parse(
   let test_pure : Array[Bool] = Array::with_capacity(n)
   let mut i = 0
   while i < n {
-    let line = lines[5 + i]
+    let line = lines[6 + i]
     if line.length() < 67 || str_code_at(line, 1) != 9 || str_code_at(line, 66) != 9 {
       return None
     }
@@ -1544,6 +1554,7 @@ fn drv_reachfp_parse(
     test_pure: test_pure,
     impure_reason: impure_reason,
     init_order_fp: init_order_fp,
+    pure_inits_fp: pure_inits_fp,
     opaque_exports_fp: opaque_exports_fp,
   })
 }
@@ -1607,16 +1618,18 @@ struct DrvTestresDone {
 ///|
 /// The `testres/` key of a pure test (`SPEC.md` §5.3): every input of its
 /// verdict, the host toolchain and runtime (`host_fp`), the target, the build
-/// mode, the link environment (`env_fp`) and its reachability closure (`test_fp`).
+/// mode, the link environment (`env_fp`), detached pure initializer digest
+/// (`pure_inits_fp`), and its reachability closure (`test_fp`).
 fn drv_testres_key(
   host_fp : String,
   qbe_target : String,
   release : Bool,
   env_fp : String,
+  pure_inits_fp : String,
   test_fp : String,
 ) -> String {
   drv_sha256_str(
-    "testres-v1|" +
+    "testres-v2|" +
     host_fp +
     "|" +
     qbe_target +
@@ -1624,6 +1637,8 @@ fn drv_testres_key(
     (if release { "1" } else { "0" }) +
     "|" +
     env_fp +
+    "|" +
+    pure_inits_fp +
     "|" +
     test_fp,
   )
@@ -1702,7 +1717,7 @@ fn drv_testres_place_job(
   while ki < n {
     keys.push(
       if fps.test_pure[ki] {
-        drv_testres_key(info.host_fp, info.qbe_target, info.release, env_fp, fps.test_fps[ki])
+        drv_testres_key(info.host_fp, info.qbe_target, info.release, env_fp, fps.pure_inits_fp, fps.test_fps[ki])
       } else {
         ""
       },

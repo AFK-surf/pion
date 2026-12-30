@@ -2,7 +2,7 @@
 # E2E: per-package reachability fingerprint CAS cache (`reachfp/`).
 # Verifies:
 #   1. Cold miss writes `reachfp/<64 hex>` and records `reachfp:<64 hex>` in `index.tsv`.
-#   2. Warm hit reports `hit=1` and emits byte-identical `reach-snap-v1` JSON.
+#   2. Warm hit reports `hit=1` and emits byte-identical `reach-snap-v2` JSON.
 #   3. Corrupt, truncated, and symlinked `reachfp/` entries fail closed as misses and self-heal.
 #   4. Dependency edits and test-name edits miss and invalidate the old entry key.
 #   5. `cache pack-ci` keeps `reachfp/` by default, `--drop-reachfp` removes it,
@@ -99,7 +99,7 @@ ENTRY1="$(find "$CAS/reachfp" -maxdepth 1 -type f)"
 NAME1="$(basename "$ENTRY1")"
 grep -F "reachfp:$NAME1" "$CAS/index.tsv" > /dev/null || fail "missing reachfp:$NAME1 in index.tsv"
 
-echo "=== [2/6] Warm hit produces identical reach-snap-v1 JSON ==="
+echo "=== [2/6] Warm hit produces identical reach-snap-v2 JSON ==="
 SNAP2="$TMP_DIR/snap2.json"
 PION_CACHE_DIR="$CAS" PION_CAS_TRACE=1 "$PIONC" test --write-reach "$SNAP2" "$WS/app" > /dev/null 2> "$TMP_DIR/t2.err" || fail "warm write-reach"
 expect_line "$TMP_DIR/t2.err" "[cas] reachfp=app hit=1" "warm hit"

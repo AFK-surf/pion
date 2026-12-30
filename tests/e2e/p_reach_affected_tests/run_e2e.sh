@@ -1,6 +1,6 @@
 #!/bin/sh
 # Track 48 E2E suite:
-# `reach-v1` sidecars, `--write-reach`, `--affected-from`, `--explain`,
+# `reach-v2` sidecars, `--write-reach`, `--affected-from`, `--explain`,
 # `--allow-unverified-baseline`, overwrite protection, `env_fp` fail-closed
 # negatives, opaque native C callback/export-data roots, 0-selected link skip,
 # and warm `testmeta` HIT `reach_missing` rebuild without QBE.
@@ -131,7 +131,7 @@ PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
 python3 -SI - "$SNAP" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["format"] == "reach-snap-v1", d
+assert d["format"] == "reach-snap-v2", d
 assert d["hash_mode"] == "noline-v1", d
 assert d["verified"] is True, d
 assert len(d["packages"]) == 2, d
@@ -428,7 +428,7 @@ d = json.loads(sys.argv[1])
 assert d["ok"] is True, d
 assert d["total"] == 0 and d["passed"] == 0 and d["failed"] == 0, d
 sel = d["selection"]
-assert sel["mode"] == "affected" and sel["rules"] == "affected-v1" and sel["hash_mode"] == "noline-v1", sel
+assert sel["mode"] == "affected" and sel["rules"] == "affected-v2" and sel["hash_mode"] == "noline-v1", sel
 assert len(sel["packages"]) == 2, sel
 for p in sel["packages"]:
     assert p["fallback_reason"] is None and p["selected"] == 0 and p["skipped"] > 0, p
@@ -981,8 +981,10 @@ pub let CB_K : Int64 = 43L
 pub fn dep_val() -> Int { 7 }"
 nat_check nonzero 2 "t_cb,t_other"
 
-# (l) Clean stub, edit a constant read only by another top-level `let`'s run-time
-# initializer (no test reads either) -> the init order root selects every test.
+# (l) Clean stub (`cstub_ref_internal == false`), edit a constant read only by
+# another pure unreferenced top-level `let`'s run-time initializer (no test or
+# callback reads either) -> detaches from `init_order_fp` into `pure_inits_fp`
+# and selects only 1 deterministic canary test (`t_cb`).
 NAT_MAIN_PURE='import "depc"
 
 extern "C" fn c_call_pion() -> Int64 = "c_call_pion"
@@ -1005,7 +1007,13 @@ pub fn dep_val() -> Int { 7 }" "$NAT_MAIN_PURE" "pub let LAYER_K : Int64 = 5L
 let INIT_K : Int64 = 4L
 let INIT_TABLE : Array[Int64] = [INIT_K, 2L]
 pub fn dep_val() -> Int { 7 }"
-nat_check 0 2 "t_cb,t_other"
+nat_check 0 1 "t_cb"
+python3 -SI - "$NAT_CASE" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+p = d["selection"]["packages"][0]
+assert p["reasons"]["canary"] == 1 and p["skipped"] == 1, p
+PY
 
 # (m) Clean stub, but a `[link].objects` archive holds a GCC slim LTO object
 # (`-flto`) that names the symbol only in a string. The string is compressed, so
@@ -1143,13 +1151,14 @@ python3 -SI - "$TMP_DIR/reg_arc_base.json" <<'PY'
 import json, sys
 with open(sys.argv[1], "w") as f:
     json.dump({
-        "format": "reach-snap-v1",
+        "format": "reach-snap-v2",
         "hash_mode": "noline-v1",
         "verified": True,
         "packages": [{
             "package": "reg_arc",
             "stable_id": "reg_arc",
             "env_fp": "0" * 64,
+            "pure_inits_fp": "0" * 64,
             "tests": [{"name": "answer", "fp": "0" * 64}],
         }],
     }, f)
@@ -1241,13 +1250,14 @@ EOF
 import json, sys
 with open(sys.argv[1], "w") as f:
     json.dump({
-        "format": "reach-snap-v1",
+        "format": "reach-snap-v2",
         "hash_mode": "noline-v1",
         "verified": True,
         "packages": [{
             "package": "reg_ldscript",
             "stable_id": "reg_ldscript",
             "env_fp": "0" * 64,
+            "pure_inits_fp": "0" * 64,
             "tests": [{"name": "answer", "fp": "0" * 64}],
         }],
     }, f)
@@ -1350,13 +1360,14 @@ EOF
 import json, sys
 with open(sys.argv[1], "w") as f:
     json.dump({
-        "format": "reach-snap-v1",
+        "format": "reach-snap-v2",
         "hash_mode": "noline-v1",
         "verified": True,
         "packages": [{
             "package": "reg_obj_script",
             "stable_id": "reg_obj_script",
             "env_fp": "0" * 64,
+            "pure_inits_fp": "0" * 64,
             "tests": [{"name": "answer", "fp": "0" * 64}],
         }],
     }, f)
@@ -1411,13 +1422,14 @@ EOF
 import json, sys
 with open(sys.argv[1], "w") as f:
     json.dump({
-        "format": "reach-snap-v1",
+        "format": "reach-snap-v2",
         "hash_mode": "noline-v1",
         "verified": True,
         "packages": [{
             "package": "reg_obj_thin",
             "stable_id": "reg_obj_thin",
             "env_fp": "0" * 64,
+            "pure_inits_fp": "0" * 64,
             "tests": [{"name": "answer", "fp": "0" * 64}],
         }],
     }, f)
@@ -1772,7 +1784,7 @@ for pair in (("other_env.json", "stale.json"), ("stale.json", "other_env.json"))
 assert ran(run("stale.json", "now.json")[0]) == [] and ran(run("now.json", "stale.json")[0]) == []
 
 # Unusable files are left out with a warning; when none is left, everything runs.
-(tmp / "corrupt.json").write_text('{"format":"reach-snap-v1"')
+(tmp / "corrupt.json").write_text('{"format":"reach-snap-v2"')
 edit("now.json", "format.json", lambda d: d.update(format="reach-snap-v0"))
 edit("now.json", "unverified.json", lambda d: d.update(verified=False))
 edit("now.json", "no_packages.json", lambda d: d.update(packages=[]))
@@ -1866,4 +1878,216 @@ for bases in (("dirty.json", "base.json"), ("base.json", "dirty.json")):
     assert run(*bases)[0] == ["needs_clean"], bases
 PY
 
-echo "PASS: p_reach_affected_tests (all 10 sections)"
+echo "=== Section 11: per-const pure-init detachment, canary, chunk shift, fail-closed, and testres anti-miss ==="
+python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+pionc, root_tmp = sys.argv[1], Path(sys.argv[2])
+wdir = root_tmp / "pure_const_detach"
+if wdir.exists():
+    shutil.rmtree(wdir)
+cas = wdir / "cas"
+ws = wdir / "ws"
+(ws / "dep").mkdir(parents=True)
+(ws / "app").mkdir(parents=True)
+(ws / "pion.toml").write_text('[workspace]\nmembers = ["dep", "app"]\n')
+(ws / "dep" / "pion.toml").write_text('[package]\nname = "dep"\nversion = "0.1.0"\n')
+(ws / "app" / "pion.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n')
+
+env = dict(os.environ, PION_CACHE_DIR=str(cas))
+
+def run_test(pkg_path, *args, check=True, trace=False, test_cache=False):
+    e = dict(env)
+    if trace:
+        e["PION_CAS_TRACE"] = "1"
+    if test_cache:
+        e.pop("PION_NO_TEST_CACHE", None)
+    p = subprocess.run([pionc, "test", "--json", *args, str(pkg_path)], cwd=ws, env=e, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise AssertionError(f"rc={p.returncode}\nstdout={p.stdout}\nstderr={p.stderr}")
+    return p, json.loads(p.stdout)
+
+# 1 & 2: Unused Mutex::new(0) canary + chained pure A -> B propagation (no pion_rc_freeze)
+(ws / "dep" / "lib.pion").write_text(
+    'pub fn id_int(x : Int) -> Int { x }\n'
+    'pub let B : Int = id_int(1)\n'
+    'pub let A : Mutex[Int] = Mutex::new(B)\n'
+    'pub let C : Map[String, Int] = Map::new()\n'
+    'pub fn val_c() -> Int { C.length() }\n'
+)
+(ws / "app" / "app_test.pion").write_text(
+    'import "dep"\n'
+    'test "uses_a" { assert(dep::A.with_lock(fn(v) { v }) >= 1, "a") }\n'
+    'test "uses_c" { assert(dep::val_c() == 0, "c") }\n'
+    'test "uses_none" { assert(1 + 1 == 2, "none") }\n'
+)
+base1 = wdir / "base1.json"
+run_test(ws / "app", "--write-reach", str(base1))
+
+# 1a: Add unused Mutex::new(0) -> exactly 1 canary selected, 2 skipped
+(ws / "dep" / "lib.pion").write_text(
+    'pub let UNUSED_MU : Mutex[Int] = Mutex::new(0)\n'
+    'pub fn id_int(x : Int) -> Int { x }\n'
+    'pub let B : Int = id_int(1)\n'
+    'pub let A : Mutex[Int] = Mutex::new(B)\n'
+    'pub let C : Map[String, Int] = Map::new()\n'
+    'pub fn val_c() -> Int { C.length() }\n'
+)
+_, d1a = run_test(ws / "app", "--affected-from", str(base1), "--explain")
+p1a = d1a["selection"]["packages"][0]
+assert p1a["fallback_reason"] is None and p1a["selected"] == 1 and p1a["skipped"] == 2, p1a
+assert p1a["reasons"] == {"changed": 0, "added": 0, "fallback": 0, "canary": 1}, p1a
+assert d1a["selection"]["why"] == [{"pkg": "app", "name": "uses_a", "reason": "canary"}], d1a["selection"]
+
+# 1b: Unused Mutex::new(0) + edit val_c -> only uses_c runs, canary == 0
+(ws / "dep" / "lib.pion").write_text(
+    'pub let UNUSED_MU : Mutex[Int] = Mutex::new(0)\n'
+    'pub fn id_int(x : Int) -> Int { x }\n'
+    'pub let B : Int = id_int(1)\n'
+    'pub let A : Mutex[Int] = Mutex::new(B)\n'
+    'pub let C : Map[String, Int] = Map::new()\n'
+    'pub fn val_c() -> Int { C.length() + 0 }\n'
+)
+_, d1b = run_test(ws / "app", "--affected-from", str(base1), "--explain")
+p1b = d1b["selection"]["packages"][0]
+assert p1b["selected"] == 1 and p1b["reasons"] == {"changed": 1, "added": 0, "fallback": 0}, p1b
+assert [w["name"] for w in d1b["selection"]["why"]] == ["uses_c"], d1b["selection"]
+
+# 2: Modify B -> only uses_a (via A -> B chain) selected
+(ws / "dep" / "lib.pion").write_text(
+    'pub fn id_int(x : Int) -> Int { x }\n'
+    'pub let B : Int = id_int(2)\n'
+    'pub let A : Mutex[Int] = Mutex::new(B)\n'
+    'pub let C : Map[String, Int] = Map::new()\n'
+    'pub fn val_c() -> Int { C.length() }\n'
+)
+_, d2 = run_test(ws / "app", "--affected-from", str(base1), "--explain")
+p2 = d2["selection"]["packages"][0]
+assert p2["selected"] == 1 and p2["reasons"] == {"changed": 1, "added": 0, "fallback": 0}, p2
+assert [w["name"] for w in d2["selection"]["why"]] == ["uses_a"], d2["selection"]
+
+# 3: Crossing init_chunk_* boundary (>16 pure runtime consts) -> no chunk-shift cascade
+chunk_lines = [f"pub let K{i:02d} : Mutex[Int] = Mutex::new({i})" for i in range(18)]
+(ws / "dep" / "lib.pion").write_text("\n".join(chunk_lines) + "\n")
+(ws / "app" / "app_test.pion").write_text(
+    'import "dep"\n'
+    'test "uses_k00" { assert(dep::K00.with_lock(fn(v) { v }) == 0, "k00") }\n'
+    'test "uses_k17" { assert(dep::K17.with_lock(fn(v) { v }) == 17, "k17") }\n'
+)
+base3 = wdir / "base3.json"
+run_test(ws / "app", "--write-reach", str(base3))
+(ws / "dep" / "lib.pion").write_text("pub let NEW_FIRST : Mutex[Int] = Mutex::new(99)\n" + "\n".join(chunk_lines) + "\n")
+_, d3 = run_test(ws / "app", "--affected-from", str(base3), "--explain")
+p3 = d3["selection"]["packages"][0]
+assert p3["selected"] == 1 and p3["skipped"] == 1 and p3["reasons"].get("canary") == 1, p3
+
+# 4: Impure (clock/extern), cross-global write, and #thread_local stay fail-closed in init_order_fp
+(ws / "dep" / "lib.pion").write_text(
+    'pub let BASE_ARR : Array[Int] = [1, 2, 3]\n'
+    'pub let SAFE_VAL : Int = 10\n'
+)
+(ws / "app" / "app_test.pion").write_text(
+    'import "dep"\n'
+    'test "t_one" { assert(1 == 1, "1") }\n'
+    'test "t_two" { assert(2 == 2, "2") }\n'
+    'test "t_three" { assert(3 == 3, "3") }\n'
+)
+base4 = wdir / "base4.json"
+run_test(ws / "app", "--write-reach", str(base4))
+
+# 4a: cross-global write
+(ws / "dep" / "lib.pion").write_text(
+    'pub let BASE_ARR : Array[Int] = [1, 2, 3]\n'
+    'pub let SAFE_VAL : Int = 10\n'
+    'let MUT_OTHER : Int = { BASE_ARR.push(4); 1 }\n'
+)
+_, d4a = run_test(ws / "app", "--affected-from", str(base4), "--explain")
+p4a = d4a["selection"]["packages"][0]
+assert p4a["selected"] == 3 and p4a["reasons"]["changed"] == 3 and "canary" not in p4a["reasons"], p4a
+
+# 4b: impure clock/extern call
+(ws / "dep" / "lib.pion").write_text(
+    'extern "C" fn getpid() -> Int\n'
+    'pub let BASE_ARR : Array[Int] = [1, 2, 3]\n'
+    'pub let SAFE_VAL : Int = 10\n'
+    'let IMP_PID : Int = unsafe { getpid() }\n'
+)
+_, d4b = run_test(ws / "app", "--affected-from", str(base4), "--explain")
+p4b = d4b["selection"]["packages"][0]
+assert p4b["selected"] == 3 and p4b["reasons"]["changed"] == 3 and "canary" not in p4b["reasons"], p4b
+
+# 4c: #thread_local access in runtime let
+(ws / "dep" / "lib.pion").write_text(
+    'pub let BASE_ARR : Array[Int] = [1, 2, 3]\n'
+    'pub let SAFE_VAL : Int = 10\n'
+    '#thread_local\n'
+    'let TL_BOX : Array[Int] = [7]\n'
+    'let READS_TL : Int = TL_BOX.length()\n'
+)
+_, d4c = run_test(ws / "app", "--affected-from", str(base4), "--explain")
+p4c = d4c["selection"]["packages"][0]
+assert p4c["selected"] == 3 and p4c["reasons"]["changed"] == 3 and "canary" not in p4c["reasons"], p4c
+
+# 4d: pion_rc_freeze on a non-fresh global handle fails closed in init_order_fp
+(ws / "dep" / "lib.pion").write_text(
+    'pub let BASE_ARR : Array[Int] = [1, 2, 3]\n'
+    'pub let SAFE_VAL : Int = 10\n'
+    'let REF_A : AtomicInt = AtomicInt::new(1)\n'
+    'let MU_REF : Mutex[AtomicInt] = Mutex::new(REF_A)\n'
+)
+_, d4d = run_test(ws / "app", "--affected-from", str(base4), "--explain")
+p4d = d4d["selection"]["packages"][0]
+assert p4d["selected"] == 3 and p4d["reasons"]["changed"] == 3 and "canary" not in p4d["reasons"], p4d
+
+# 5: Startup panic / div-by-zero / OOB in unreferenced pure let + testres anti-miss!
+(ws / "dep" / "lib.pion").write_text(
+    'pub fn id_int(x : Int) -> Int { x }\n'
+    'pub let PURE_UNUSED : Array[Int] = [1, 2, 3]\n'
+)
+(ws / "app" / "app_test.pion").write_text(
+    'import "dep"\n'
+    'test "t_first" { assert(dep::id_int(1) == 1, "1") }\n'
+    'test "t_second" { assert(dep::id_int(2) == 2, "2") }\n'
+)
+base5 = wdir / "base5.json"
+p5w, _ = run_test(ws / "app", "--write-reach", str(base5), trace=True, test_cache=True)
+# Confirm warm testres cache hit before mutating pure unused const.
+p5h, _ = run_test(ws / "app", "--filter", "t_second", trace=True, test_cache=True)
+assert "testres=app hit=1" in p5h.stderr, p5h.stderr
+
+panic_cases = [
+    ("panic", 'let BOOM : Int = { if id_int(1) == 1 { panic("init boom") }\n 0 }\n', True),
+    # AArch64 `sdiv` returns 0 on divide-by-zero (traps on x86_64/Wasm32); verify canary/filter execute without stale testres hit.
+    ("div0", 'fn z() -> Int { id_int(0) }\nlet BOOM : Int = 10 / z()\n', False),
+    ("oob", 'let BOOM : Int = { let xs : Array[Int] = [1, 2]\n xs[id_int(5)] }\n', True),
+]
+for label, snippet, must_fail in panic_cases:
+    (ws / "dep" / "lib.pion").write_text('pub fn id_int(x : Int) -> Int { x }\npub let PURE_UNUSED : Array[Int] = [1, 2, 3]\n' + snippet)
+    pa, da = run_test(ws / "app", "--affected-from", str(base5), "--explain", check=False, trace=True, test_cache=True)
+    if must_fail:
+        assert pa.returncode != 0 and da["failed"] >= 1, (label, pa.returncode, da, pa.stderr)
+    p5a = da["selection"]["packages"][0]
+    assert p5a["selected"] == 1 and p5a["reasons"].get("canary") == 1, (label, p5a)
+    assert "testres=app hit=0" in pa.stderr, (label, pa.stderr)
+
+    pf, df = run_test(ws / "app", "--filter", "t_second", check=False, trace=True, test_cache=True)
+    if must_fail:
+        assert pf.returncode != 0 and df["failed"] >= 1, (label, pf.returncode, df, pf.stderr)
+    assert "testres=app hit=0" in pf.stderr, (label, pf.stderr)
+
+# 6: Legacy reach-snap-v1 baseline fails closed (baseline_corrupt)
+(ws / "dep" / "lib.pion").write_text('pub fn id_int(x : Int) -> Int { x }\npub let PURE_UNUSED : Array[Int] = [1, 2, 3]\n')
+old_snap = wdir / "old_v1.json"
+old_snap.write_text(json.dumps({
+    "format": "reach-snap-v1",
+    "hash_mode": "noline-v1",
+    "verified": True,
+    "packages": [{"package": "app", "stable_id": "app", "env_fp": "0" * 64, "tests": []}],
+}))
+_, d6 = run_test(ws / "app", "--affected-from", str(old_snap))
+p6 = d6["selection"]["packages"][0]
+assert p6["fallback_reason"] == "baseline_corrupt" and p6["selected"] == p6["candidates"], p6
+PY
+
+echo "PASS: p_reach_affected_tests (all 11 sections)"
