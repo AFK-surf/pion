@@ -9,7 +9,7 @@
 #   5. Flip the sole `World` test (`world_sig` false -> true -> false).
 #   6. Production file referencing a `[dev-dependencies]` crate fails with E_TYPE_MISMATCH.
 #   7. Test symbol conflicting with an `extern "C"` symbol fails with E_DUP_DEF.
-#   8. Corrupt/missing cached chunk `.o` automatically falls back and rebuilds.
+#   8. Corrupt chunk `.o` and single-package `.o` both self-heal cleanly.
 #   9. `--jobs 1` and `--jobs 4` produce identical test results.
 #
 # Usage: sh tests/e2e/test_grouped_incremental/run_e2e.sh <pionc>
@@ -246,7 +246,7 @@ if "$PIONC" test --json app > "$OUT" 2>&1; then
 fi
 grep -q "E_TYPE_MISMATCH" "$OUT" || { cat "$OUT" >&2; fail "expected E_TYPE_MISMATCH for prod dev_dep leak"; }
 mv "$TMP_DIR/m3.bak" "$WS/app/src/m3.pion"
-"$PIONC" test app > "$TMP_DIR/out6_ok.txt" 2>&1 || { cat "$TMP_DIR/out6_ok.txt" >&2; fail "restore after dev_dep leak failed"; }
+PION_CAS_TRACE=1 "$PIONC" test app > "$TMP_DIR/out6_ok.txt" 2>&1 || { cat "$TMP_DIR/out6_ok.txt" >&2; fail "restore after dev_dep leak failed"; }
 
 echo "=== 7. test_syms vs extern C conflict must fail with E_DUP_DEF ==="
 EX_NAME="boom"
@@ -270,19 +270,64 @@ fi
 grep -q "E_DUP_DEF" "$OUT" || { cat "$OUT" >&2; fail "expected E_DUP_DEF for extern C conflict"; }
 rm -f "$WS/app/src/ext_conflict_test.pion"
 
-echo "=== 8. Corrupt/missing chunk .o falls back and rebuilds cleanly ==="
-OBJ_ONE="$(find "$CAS/obj" -name '*.o' -type f | head -n 1)"
-[ -n "$OBJ_ONE" ] || fail "no cached chunk .o found"
-printf 'corrupt' > "$OBJ_ONE"
-python3 - "$WS/app/src/m7.pion" <<'PY'
-import sys
-p = sys.argv[1]
-s = open(p).read().replace("let mut acc = x + 7", "let mut acc = x + 7\n  let _touch = 1\n  if _touch == 0 { return 0 }", 1)
-open(p, "w").write(s)
+echo "=== 8. Corrupt chunk .o and single-package .o both self-heal cleanly ==="
+OBJ_SEL="$(python3 - "$CAS/obj" "$TMP_DIR/out1.txt" "$TMP_DIR/out6_ok.txt" <<'PY'
+import glob, os, re, sys
+obj_dir, out1, out6 = sys.argv[1], sys.argv[2], sys.argv[3]
+all_chunk_keys = set()
+mans = sorted(glob.glob(os.path.join(obj_dir, "*.objs")))
+assert mans, f"no .objs manifest in {obj_dir}"
+for m in mans:
+  for ln in open(m, encoding="utf-8").read().splitlines()[1:]:
+    if ln.strip():
+      all_chunk_keys.add(ln.split("\t", 1)[0])
+m_ok = re.search(r"okey=([0-9a-f]+)", open(out6, encoding="utf-8").read())
+assert m_ok, f"missing active okey in {out6}"
+active_mans = [m for m in mans if os.path.basename(m).startswith(m_ok.group(1))]
+assert len(active_mans) == 1, f"expected 1 active manifest for okey={m_ok.group(1)}, got {active_mans}"
+active_chunk_keys = [
+  ln.split("\t", 1)[0]
+  for ln in open(active_mans[0], encoding="utf-8").read().splitlines()[1:]
+  if ln.strip()
+]
+chunk_o = ""
+for ck in active_chunk_keys:
+  p = os.path.join(obj_dir, ck + ".o")
+  if os.path.isfile(p) and os.path.getsize(p) >= 64:
+    chunk_o = p
+    break
+m_dep = re.search(r"\[cas\] pkg=dep MISS key=(\S+)", open(out1, encoding="utf-8").read())
+assert m_dep, f"missing dep key in {out1}"
+dep_prefix = m_dep.group(1)
+single_matches = [
+  p for p in sorted(glob.glob(os.path.join(obj_dir, dep_prefix + "*.o")))
+  if os.path.basename(p)[:-2] not in all_chunk_keys
+]
+assert len(single_matches) == 1, f"expected 1 dep single-package .o for {dep_prefix}, got {single_matches}"
+single_o = single_matches[0]
+assert chunk_o and os.path.getsize(chunk_o) >= 64, f"no valid active chunk .o in {obj_dir}"
+assert os.path.getsize(single_o) >= 64, f"dep .o not valid: {single_o}"
+print(f"{chunk_o}\n{single_o}")
 PY
-OUT="$TMP_DIR/out8.txt"
-"$PIONC" test app > "$OUT" 2>&1 || { cat "$OUT" >&2; fail "corrupt chunk fallback failed"; }
+)"
+CHUNK_O="$(printf '%s\n' "$OBJ_SEL" | sed -n '1p')"
+SINGLE_O="$(printf '%s\n' "$OBJ_SEL" | sed -n '2p')"
+[ -n "$CHUNK_O" ] && [ -n "$SINGLE_O" ] || fail "failed to select chunk and single-package .o"
+printf 'corrupt' > "$CHUNK_O"
+OUT="$TMP_DIR/out8a.txt"
+PION_CAS_TRACE=1 "$PIONC" test app > "$OUT" 2>&1 || { cat "$OUT" >&2; fail "corrupt chunk fallback failed"; }
 grep -q "7 passed; 0 failed" "$OUT" || { cat "$OUT" >&2; fail "corrupt chunk count mismatch"; }
+grep -q "\[cas\] testmeta=app MISS" "$OUT" || { cat "$OUT" >&2; fail "corrupt chunk .o did not trigger testmeta=app MISS"; }
+CHUNK_SZ="$(wc -c < "$CHUNK_O" | tr -d ' ')"
+[ "$CHUNK_SZ" -ge 64 ] || fail "corrupt chunk .o not healed ($CHUNK_SZ B): $CHUNK_O"
+
+printf 'corrupt' > "$SINGLE_O"
+OUT="$TMP_DIR/out8b.txt"
+PION_CAS_TRACE=1 "$PIONC" test app > "$OUT" 2>&1 || { cat "$OUT" >&2; fail "corrupt single-package .o fallback failed"; }
+grep -q "7 passed; 0 failed" "$OUT" || { cat "$OUT" >&2; fail "corrupt single-package .o count mismatch"; }
+grep -q "\[cas\] pkg=dep MISS" "$OUT" || { cat "$OUT" >&2; fail "corrupt single-package .o did not trigger pkg=dep MISS"; }
+SINGLE_SZ="$(wc -c < "$SINGLE_O" | tr -d ' ')"
+[ "$SINGLE_SZ" -ge 64 ] || fail "corrupt single-package .o not healed ($SINGLE_SZ B): $SINGLE_O"
 
 echo "=== 9. --jobs 1 vs --jobs 4 produce identical test results ==="
 rm -rf "$TMP_DIR/cas_j1" "$TMP_DIR/cas_j4"

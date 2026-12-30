@@ -684,3 +684,35 @@ test "a testmeta entry keeps each test's file and rejects damaged entries" {
     None => panic("NONE entry with ABSENT not read back")
   }
 }
+
+///|
+test "plausible cached obj rejects truncated files and self-heals via atomic publish" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let obj_dir = d + "/obj"
+  assert(fs_mkdir_p(w, obj_dir), "mkdir obj dir")
+  let key = "p" + sha256_hex("plausible-obj-single-unit")
+  let obj = obj_dir + "/" + key + ".o"
+  let cmeta = obj_dir + "/" + key + ".cmeta"
+  let tmp = obj + ".tmp.heal"
+  let corrupt = "corrupt"
+  let payload = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  assert(!drv_is_plausible_cached_obj(w, obj), "missing obj must not hit")
+  assert(fs_write(w, obj, corrupt) is Ok(_), "write corrupt obj")
+  assert(!drv_is_plausible_cached_obj(w, obj), "7-byte corrupt obj must not hit")
+  let csha = sha256_hex(corrupt)
+  let csum = sha256_hex("cmeta-v1|" + key + "|7|" + csha)
+  assert(fs_write(w, cmeta, "cmeta-v1\t" + key + "\t7\t" + csha + "\t" + csum + "\n") is Ok(_), "write matching corrupt cmeta")
+  assert(!drv_prod_artifact_ok(w, d, key), "single-package <64B obj must fail drv_prod_artifact_ok even with matching cmeta")
+  assert(!drv_test_bin_ready(w, obj, obj), "drv_test_bin_ready must reject <64B obj")
+  assert(fs_write(w, obj, slice_str(payload, 0, 63)) is Ok(_), "write 63-byte obj")
+  assert(!drv_is_plausible_cached_obj(w, obj), "63-byte obj must not hit")
+  assert(fs_write(w, tmp, payload) is Ok(_), "write 64-byte replacement tmp")
+  assert(drv_publish_cas_no_clobber(w, tmp, obj), "atomic publish must replace corrupt obj")
+  assert(drv_is_plausible_cached_obj(w, obj), "healed 64-byte obj must hit")
+  assert(drv_write_chunk_meta_at(w, cmeta, key, 64L, sha256_hex(payload)), "write healed cmeta")
+  assert(drv_prod_artifact_ok(w, d, key), "healed 64-byte obj must pass drv_prod_artifact_ok")
+  match fs_read(w, obj) {
+    Ok(got) => assert_eq(got, payload)
+    Err(e) => panic("read healed obj failed: " + e)
+  }
+}
