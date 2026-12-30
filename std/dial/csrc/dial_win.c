@@ -290,8 +290,7 @@ int64_t pion_dial_local_accept(int64_t listener_handle, int32_t timeout_ms,
                             wr = WAIT_TIMEOUT;
                             break;
                         }
-                        int64_t rem_ms = (deadline - now + 999) / 1000;
-                        wait_ms = rem_ms > 0x7fffffff ? 0x7fffffff : (DWORD)rem_ms;
+                        wait_ms = (DWORD)dial_wait_ms_ceil(deadline - now);
                     }
                     wr = WaitForSingleObject(ev, wait_ms);
                     if (wr == WAIT_TIMEOUT && deadline && now_us() < deadline) {
@@ -407,7 +406,7 @@ int64_t pion_dial_local_connect(const char *endpoint, int32_t endpoint_len, int3
                              "local_connect timed out after %d ms", (int)timeout_ms);
                     return -1;
                 }
-                int64_t rem_ms = (deadline - now + 999) / 1000;
+                int rem_ms = dial_wait_ms_ceil(deadline - now);
                 wait_slice = rem_ms > 1000 ? 1000 : (DWORD)rem_ms;
                 /* 1 equals NMPWAIT_NOWAIT in Win32; clamp to >= 2 to avoid busy-spin. */
                 if (wait_slice < 2) wait_slice = 2;
@@ -494,8 +493,7 @@ int32_t pion_dial_local_read(int64_t conn_handle, void *buf, int32_t max_bytes, 
                     wr = WAIT_TIMEOUT;
                     break;
                 }
-                int64_t rem_ms = (deadline - now + 999) / 1000;
-                wait_ms = rem_ms > 0x7fffffff ? 0x7fffffff : (DWORD)rem_ms;
+                wait_ms = (DWORD)dial_wait_ms_ceil(deadline - now);
             }
             wr = WaitForSingleObject(ev, wait_ms);
             if (wr == WAIT_TIMEOUT && deadline && now_us() < deadline) {

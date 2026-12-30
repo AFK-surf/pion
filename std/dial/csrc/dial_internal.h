@@ -66,6 +66,14 @@ void pion_dial_interleave(const DialTarget *in, size_t n, DialTarget *out);
 /* The monotonic clock deadlines are kept in, microseconds. */
 int64_t pion_dial_now_us(void);
 
+/* A wait in microseconds as a millisecond timeout, rounded up (never early),
+ * clamped to [0, INT32_MAX] without overflowing near INT64_MAX. */
+static inline int dial_wait_ms_ceil(int64_t us) {
+    if (us <= 0) return 0;
+    int64_t ms = 1 + (us - 1) / 1000;
+    return ms > 0x7fffffff ? 0x7fffffff : (int)ms;
+}
+
 /* Connects to the first of `t` (already ordered) that answers, starting the
  * next one DIAL_FALLBACK_MS after the previous or as soon as one fails, every
  * attempt bounded only by `deadline_us` (pion_dial_now_us() time; 0 = none).

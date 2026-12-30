@@ -740,6 +740,27 @@ static void test_simd_p75b_no_fma_golden(void) {
     assert(pion_simd_i8_dot(&bw, 1, 0, &ax, 0, cols) == want_dot_i8);
     assert(pion_simd_i8_dot(&aw, 0, 0, &ax, 0, 0) == 0);
 
+    /* Mod-2^32 wrapping parity across SIMD and scalar tail paths (no signed int32 overflow UB). */
+    {
+        const int32_t ov_n = 131073;
+        int8_t *oa = (int8_t *)malloc((size_t)ov_n);
+        int8_t *ob = (int8_t *)malloc((size_t)ov_n);
+        assert(oa && ob);
+        memset(oa, -128, (size_t)ov_n);
+        memset(ob, -128, (size_t)ov_n);
+        PionArray aoa = make_arr((uint8_t *)oa, ov_n, 1);
+        PionArray aob = make_arr((uint8_t *)ob, ov_n, 1);
+        /* 131073 * 16384 = 2^31 + 16384 -> wraps to -2147467264. */
+        int32_t want_all = (int32_t)((uint32_t)ov_n * 16384u);
+        assert(pion_simd_i8_dot(&aoa, 0, 0, &aob, 0, ov_n) == want_all);
+        /* Vector part = 131071 * 16384 = 2147467264, tail (1 elem) = 16384 -> wraps to INT32_MIN. */
+        oa[0] = 0;
+        int32_t want_tail = (int32_t)((uint32_t)(ov_n - 1) * 16384u);
+        assert(pion_simd_i8_dot(&aoa, 0, 0, &aob, 0, ov_n) == want_tail);
+        free(oa);
+        free(ob);
+    }
+
     const float xs = 0.031793f;
     pion_simd_i8_mv(&ao, 0, &aw, 0, 0, &ax, 0, &asc, 0, xs, rows, cols);
     for (int32_t r = 0; r < rows; r++) {

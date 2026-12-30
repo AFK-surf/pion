@@ -8542,8 +8542,12 @@ PION_MINSIZE void *pion_world_read_line(void *w_ptr, int32_t *ok_out) {
         if (nl && !acc) {
             line = p;
         } else {
+            /* One more than a String holds: a trailing '\r' is dropped below. */
+            const size_t max_len = (size_t)PION_MAX_CONTAINER_LEN + 1;
+            if (take > max_len - n) pion_die_len();
             if (n + take > cap) {
-                cap = 2 * (n + take);
+                size_t need = n + take;
+                cap = need > max_len / 2 ? max_len : 2 * need;
                 acc = (char *)pion_rt_chk(PION_RT_REALLOC(acc, cap));
             }
             memcpy(acc + n, p, take);
