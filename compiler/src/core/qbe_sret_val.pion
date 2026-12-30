@@ -1966,13 +1966,15 @@ fn qbe_wide_alias_escapes(cands : Map[String, Bool], escaped : Map[String, Bool]
   }
 }
 
-///| Names and types of a `mut` wide `Option` local split by `qbe_sret_wide_mut_sroa`.
+///| Names and types of a `mut` wide `Option` local or POD `mut` struct local split by `qbe_sret_wide_mut_sroa`.
 struct QbeWideMut {
   name : String
   ty : Ty
   es : Array[Ty]
   tag : String
   elems : Array[String]
+  fnames : Array[String]
+  fmuts : Array[Bool]
   bad : Array[Bool]
 }
 
@@ -1988,31 +1990,46 @@ fn qbe_wm_value(w : QbeWideMut) -> LExpr {
 }
 
 ///|
-fn qbe_wm_exprs(es : Array[LExpr], w : QbeWideMut) -> Array[LExpr] {
+fn qbe_wm_exprs(g : QbeGen, es : Array[LExpr], w : QbeWideMut) -> Array[LExpr] {
   let out : Array[LExpr] = []
   for e in es {
-    out.push(qbe_wm_expr(e, w))
+    out.push(qbe_wm_expr(g, e, w))
   }
   out
 }
 
 ///|
-fn qbe_wm_expr(e : LExpr, w : QbeWideMut) -> LExpr {
+fn qbe_wm_expr(g : QbeGen, e : LExpr, w : QbeWideMut) -> LExpr {
   if !l_expr_mentions(e, w.name) {
     return e
   }
   match e {
-    LVar(_, _) => qbe_wm_value(w)
-    LBin(op, a, b, t) => LBin(op, qbe_wm_expr(a, w), qbe_wm_expr(b, w), t)
-    LUn(op, a, t) => LUn(op, qbe_wm_expr(a, w), t)
-    LField(o, f, st, ft) => LField(qbe_wm_expr(o, w), f, st, ft)
-    LTupleGet(o, i, t) => LTupleGet(qbe_wm_expr(o, w), i, t)
-    LCtor(k, v, es, t) => LCtor(k, v, qbe_wm_exprs(es, w), t)
-    LStruct(k, es, t) => LStruct(k, qbe_wm_exprs(es, w), t)
-    LTuple(es, t) => LTuple(qbe_wm_exprs(es, w), t)
-    LArrayLit(es, t) => LArrayLit(qbe_wm_exprs(es, w), t)
-    LPure(f, es, t) => LPure(f, qbe_wm_exprs(es, w), t)
-    LIte(c, a, b, t) => LIte(qbe_wm_expr(c, w), qbe_wm_expr(a, w), qbe_wm_expr(b, w), t)
+    LField(LVar(vn, _), fname, sty, _) if w.fnames.length() > 0 && vn == w.name => {
+      let mut fi = 0
+      while fi < w.fnames.length() && w.fnames[fi] != fname { fi = fi + 1 }
+      if fi >= w.fnames.length() || !ty_compat_eq(subst_ty(sty, g.cur_type_subst), subst_ty(w.ty, g.cur_type_subst)) {
+        w.bad[0] = true
+        return e
+      }
+      LVar(w.elems[fi], w.es[fi])
+    }
+    LVar(_, _) =>
+      if w.fnames.length() > 0 {
+        w.bad[0] = true
+        e
+      } else {
+        qbe_wm_value(w)
+      }
+    LBin(op, a, b, t) => LBin(op, qbe_wm_expr(g, a, w), qbe_wm_expr(g, b, w), t)
+    LUn(op, a, t) => LUn(op, qbe_wm_expr(g, a, w), t)
+    LField(o, f, st, ft) => LField(qbe_wm_expr(g, o, w), f, st, ft)
+    LTupleGet(o, i, t) => LTupleGet(qbe_wm_expr(g, o, w), i, t)
+    LCtor(k, v, es, t) => LCtor(k, v, qbe_wm_exprs(g, es, w), t)
+    LStruct(k, es, t) => LStruct(k, qbe_wm_exprs(g, es, w), t)
+    LTuple(es, t) => LTuple(qbe_wm_exprs(g, es, w), t)
+    LArrayLit(es, t) => LArrayLit(qbe_wm_exprs(g, es, w), t)
+    LPure(f, es, t) => LPure(f, qbe_wm_exprs(g, es, w), t)
+    LIte(c, a, b, t) => LIte(qbe_wm_expr(g, c, w), qbe_wm_expr(g, a, w), qbe_wm_expr(g, b, w), t)
     _ => {
       w.bad[0] = true // a closure capturing `x`
       e
@@ -2095,40 +2112,74 @@ fn qbe_wm_pat(p : LPat, n : Int) -> Option[LPat] {
 }
 
 ///|
-fn qbe_wm_block(b : LBlock, w : QbeWideMut) -> LBlock {
+fn qbe_wm_block(g : QbeGen, b : LBlock, w : QbeWideMut) -> LBlock {
   let out : Array[LStmt] = []
   for s in b.stmts {
     if w.bad[0] {
       return b
     }
-    qbe_wm_stmt(s, w, out)
+    qbe_wm_stmt(g, s, w, out)
   }
   let tail = match b.tail {
-    Some(te) => Some(qbe_wm_expr(te, w))
+    Some(te) => Some(qbe_wm_expr(g, te, w))
     None => None
   }
   LBlock::{ stmts: out, tail: tail }
 }
 
 ///|
-fn qbe_wm_stmt(s : LStmt, w : QbeWideMut, out : Array[LStmt]) -> Unit {
+fn qbe_wm_stmt(g : QbeGen, s : LStmt, w : QbeWideMut, out : Array[LStmt]) -> Unit {
   let n = w.name
+  let is_st = w.fnames.length() > 0
   match s {
-    LSLet(x, _, v) if x == n => qbe_wm_store(v, w, true, out)
-    LSAssign(x, v) if x == n => qbe_wm_store(v, w, false, out)
-    LSLet(x, t, v) => out.push(LSLet(x, t, qbe_wm_expr(v, w)))
+    LSLet(x, _, v) if x == n =>
+      if is_st {
+        match v {
+          LStruct(_, fvals, _) if fvals.length() == w.es.length() => {
+            let mut i = 0
+            while i < fvals.length() {
+              if l_expr_mentions(fvals[i], n) { w.bad[0] = true; return }
+              i = i + 1
+            }
+            i = 0
+            while i < fvals.length() {
+              out.push(LSLet(w.elems[i], w.es[i], fvals[i]))
+              i = i + 1
+            }
+          }
+          _ => w.bad[0] = true
+        }
+      } else {
+        qbe_wm_store(v, w, true, out)
+      }
+    LSAssign(x, v) if x == n =>
+      if is_st { w.bad[0] = true } else { qbe_wm_store(v, w, false, out) }
+    LSLet(x, t, v) => out.push(LSLet(x, t, qbe_wm_expr(g, v, w)))
     LSLetTuple(xs, ts, v) => {
       if xs.contains(n) {
         w.bad[0] = true
       }
-      out.push(LSLetTuple(xs, ts, qbe_wm_expr(v, w)))
+      out.push(LSLetTuple(xs, ts, qbe_wm_expr(g, v, w)))
     }
-    LSAssign(x, v) => out.push(LSAssign(x, qbe_wm_expr(v, w)))
+    LSAssign(x, v) => out.push(LSAssign(x, qbe_wm_expr(g, v, w)))
     LSSetField(r, rt, path, tys, v) => {
+      let nv = qbe_wm_expr(g, v, w)
       if r == n {
-        w.bad[0] = true
+        if !is_st || path.length() != 1 || tys.length() != 1 ||
+          !ty_compat_eq(subst_ty(tys[0], g.cur_type_subst), subst_ty(w.ty, g.cur_type_subst)) {
+          w.bad[0] = true
+          return
+        }
+        let mut fi = 0
+        while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+        if fi >= w.fnames.length() || !w.fmuts[fi] {
+          w.bad[0] = true
+          return
+        }
+        out.push(LSAssign(w.elems[fi], nv))
+      } else {
+        out.push(LSSetField(r, rt, path, tys, nv))
       }
-      out.push(LSSetField(r, rt, path, tys, qbe_wm_expr(v, w)))
     }
     LSCall(d, t, callee, args, mo, asg, sp) => {
       if d == n || mo.contains(n) {
@@ -2137,7 +2188,7 @@ fn qbe_wm_stmt(s : LStmt, w : QbeWideMut, out : Array[LStmt]) -> Unit {
       let nargs : Array[LArg] = []
       for a in args {
         match a {
-          AVal(e) => nargs.push(AVal(qbe_wm_expr(e, w)))
+          AVal(e) => nargs.push(AVal(qbe_wm_expr(g, e, w)))
           AMut(e) => {
             if l_expr_mentions(e, n) {
               w.bad[0] = true
@@ -2147,12 +2198,12 @@ fn qbe_wm_stmt(s : LStmt, w : QbeWideMut, out : Array[LStmt]) -> Unit {
         }
       }
       let ncallee = match callee {
-        CClosure(ce) => CClosure(qbe_wm_expr(ce, w))
+        CClosure(ce) => CClosure(qbe_wm_expr(g, ce, w))
         _ => callee
       }
       out.push(LSCall(d, t, ncallee, nargs, mo, asg, sp))
     }
-    LSIf(c, tb, eb, d, t) if d != n => out.push(LSIf(qbe_wm_expr(c, w), qbe_wm_block(tb, w), qbe_wm_block(eb, w), d, t))
+    LSIf(c, tb, eb, d, t) if d != n => out.push(LSIf(qbe_wm_expr(g, c, w), qbe_wm_block(g, tb, w), qbe_wm_block(g, eb, w), d, t))
     LSMatch(sc, st, arms, d, t) if d != n => {
       for a in arms {
         let vs : Array[String] = []
@@ -2162,17 +2213,19 @@ fn qbe_wm_stmt(s : LStmt, w : QbeWideMut, out : Array[LStmt]) -> Unit {
         }
       }
       let pats : Array[LPat] = []
-      for a in arms {
-        match qbe_wm_pat(a.pat, w.es.length()) {
-          Some(p) => pats.push(p)
-          None => break
+      if !is_st {
+        for a in arms {
+          match qbe_wm_pat(a.pat, w.es.length()) {
+            Some(p) => pats.push(p)
+            None => break
+          }
         }
       }
-      let direct = sc is LVar(_, _) && l_expr_mentions(sc, n) && pats.length() == arms.length()
+      let direct = !is_st && sc is LVar(_, _) && l_expr_mentions(sc, n) && pats.length() == arms.length()
       let narms : Array[LArm] = []
       let mut i = 0
       while i < arms.length() {
-        narms.push(LArm::{ pat: if direct { pats[i] } else { arms[i].pat }, body: qbe_wm_block(arms[i].body, w) })
+        narms.push(LArm::{ pat: if direct { pats[i] } else { arms[i].pat }, body: qbe_wm_block(g, arms[i].body, w) })
         i = i + 1
       }
       if direct {
@@ -2187,34 +2240,60 @@ fn qbe_wm_stmt(s : LStmt, w : QbeWideMut, out : Array[LStmt]) -> Unit {
         let tty = TTuple(ets)
         out.push(LSMatch(LTuple(xs, tty), tty, narms, d, t))
       } else {
-        out.push(LSMatch(qbe_wm_expr(sc, w), st, narms, d, t))
+        out.push(LSMatch(qbe_wm_expr(g, sc, w), st, narms, d, t))
       }
     }
-    LSLoop(b) => out.push(LSLoop(qbe_wm_block(b, w)))
-    LSReturn(e) => out.push(LSReturn(qbe_wm_expr(e, w)))
-    LSAssert(e, m, sp) => out.push(LSAssert(qbe_wm_expr(e, w), m, sp))
+    LSLoop(b) => out.push(LSLoop(qbe_wm_block(g, b, w)))
+    LSReturn(e) => out.push(LSReturn(qbe_wm_expr(g, e, w)))
+    LSAssert(e, m, sp) => out.push(LSAssert(qbe_wm_expr(g, e, w), m, sp))
     LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => out.push(s)
     _ => w.bad[0] = true // an `if` / `match` assigning `x` as its destination
   }
 }
 
 ///|
-fn qbe_wm_find(b : LBlock, g : QbeGen, mut_vars : Map[String, Bool], out : Array[(String, Ty)]) -> Unit {
+fn qbe_wm_struct_info(g : QbeGen, ty : Ty) -> Option[(Ty, StructInfo, Array[Ty])] {
+  let rt = subst_ty(ty, g.cur_type_subst)
+  match rt {
+    TStruct(sn, sargs) if !ty_has_unresolved(rt) && !qbe_ty_has_param(rt) && pir_packed_val_info(g, rt) is None =>
+      match pir_lookup_struct_info_inst(g, sn, sargs) {
+        Some(si) if si.field_names.length() >= 1 && si.field_names.length() <= 8 &&
+          pir_struct_has_mut_field(si) && !qbe_struct_has_inline_field(g, if sargs.length() == 0 { qbe_struct_inline_si(g, sn, si) } else { si }) => {
+          let ftys : Array[Ty] = []
+          for ft in si.field_tys {
+            let f = subst_ty(ft, g.cur_type_subst)
+            if !(l_is_int_ty(f) || f is TBool || f is TChar || f is TFloat || f is TDouble) { return None }
+            ftys.push(f)
+          }
+          Some((rt, si, ftys))
+        }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_wm_find(b : LBlock, g : QbeGen, mut_vars : Map[String, Bool], do_opt : Bool, out : Array[(String, Ty, Bool)]) -> Unit {
   for s in b.stmts {
     match s {
-      LSLet(x, t, _) if mut_vars.contains(x) && !g.boxed_mut_vars.contains(x) &&
+      LSLet(x, t, LStruct(_, fvals, _)) if x.length() > 0 && x != "_" &&
+        !mut_vars.contains(x) && !g.boxed_mut_vars.contains(x) &&
+        (match qbe_wm_struct_info(g, t) { Some((_, si, _)) => fvals.length() == si.field_names.length(); None => false }) =>
+        out.push((x, t, true))
+      LSLet(x, t, _) if do_opt && mut_vars.contains(x) && !g.boxed_mut_vars.contains(x) &&
         (match subst_ty(t, g.cur_type_subst) { TOption(TTuple(_)) => true; _ => false }) &&
-        qbe_sret_wide_tuple_elems(g, t) is Some(_) => out.push((x, t))
+        qbe_sret_wide_tuple_elems(g, t) is Some(_) => out.push((x, t, false))
       LSIf(_, tb, eb, _, _) => {
-        qbe_wm_find(tb, g, mut_vars, out)
-        qbe_wm_find(eb, g, mut_vars, out)
+        qbe_wm_find(tb, g, mut_vars, do_opt, out)
+        qbe_wm_find(eb, g, mut_vars, do_opt, out)
       }
       LSMatch(_, _, arms, _, _) => {
         for a in arms {
-          qbe_wm_find(a.body, g, mut_vars, out)
+          qbe_wm_find(a.body, g, mut_vars, do_opt, out)
         }
       }
-      LSLoop(lb) => qbe_wm_find(lb, g, mut_vars, out)
+      LSLoop(lb) => qbe_wm_find(lb, g, mut_vars, do_opt, out)
       _ => ()
     }
   }
@@ -2232,18 +2311,15 @@ fn qbe_wm_fresh(base : String, used : Map[String, Bool]) -> String {
   name
 }
 
-///| In a wide-`sret` `Option` function, a `let mut x : Option[(A, B[, C])]` (integer / `Bool` /
-///| `Char` elements) that is only set to `None` / `Some(..)` becomes a `Bool` tag plus one `mut`
-///| local per element: a `match x` with tuple / wildcard payload patterns matches the scalars, every
-///| other read (`return x` included) rebuilds the value, so reassignments box no tuple.
-fn qbe_sret_wide_mut_sroa(g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Map[String, Bool]) -> LBlock {
+///| Splits non-escaping local `mut` POD structs (1..=8 scalar fields, `LField`/`LSSetField` only)
+///| and (in wide-`sret` `Option` functions) `let mut x : Option[(A, B[, C])]` into scalar locals.
+fn qbe_sret_wide_mut_sroa(g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Map[String, Bool], is_sret : Bool) -> LBlock {
   let ret_ty = lfn.ret_ty
-  if mut_vars.length() == 0 || !(match subst_ty(ret_ty, g.cur_type_subst) { TOption(TTuple(_)) => true; _ => false }) ||
-    qbe_sret_wide_tuple_elems(g, ret_ty) is None {
-    return body
-  }
-  let cands : Array[(String, Ty)] = []
-  qbe_wm_find(body, g, mut_vars, cands)
+  let do_opt = is_sret && mut_vars.length() > 0 &&
+    (match subst_ty(ret_ty, g.cur_type_subst) { TOption(TTuple(_)) => true; _ => false }) &&
+    qbe_sret_wide_tuple_elems(g, ret_ty) is Some(_)
+  let cands : Array[(String, Ty, Bool)] = []
+  qbe_wm_find(body, g, mut_vars, do_opt, cands)
   if cands.length() == 0 {
     return body
   }
@@ -2253,38 +2329,69 @@ fn qbe_sret_wide_mut_sroa(g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Ma
   for p in lfn.params {
     used.set(p.name, true)
   }
+  let decl_cnt : Map[String, Int] = Map([])
+  for d in cands {
+    decl_cnt.set(d.0, decl_cnt.get(d.0).unwrap_or(0) + 1)
+  }
   let mut cur = body
+  let mut applied = 0
   for c in cands {
-    let es = qbe_sret_wide_tuple_elems(g, c.1).unwrap_or([])
-    let mut ok = true
-    let mut decls = 0
-    for d in cands {
-      if d.0 == c.0 {
-        decls = decls + 1
-      }
+    if applied >= 32 {
+      break
     }
-    if decls > 1 {
-      ok = false // declared twice: not the function-unique shape this split relies on
+    if decl_cnt.get(c.0).unwrap_or(0) > 1 {
+      continue // declared twice: not the function-unique shape this split relies on
     }
-    for t in es {
-      if !(l_is_int_ty(t) || t is TBool || t is TChar) {
-        ok = false
+    if c.2 {
+      let mut is_param = false
+      for p in lfn.params { if p.name == c.0 { is_param = true; break } }
+      if is_param { continue }
+      match qbe_wm_struct_info(g, c.1) {
+        Some((rt, si, es)) => {
+          let elems : Array[String] = []
+          let mut i = 0
+          while i < es.length() {
+            elems.push(qbe_wm_fresh(c.0 + "__sf" + i.to_string(), used))
+            i = i + 1
+          }
+          let w = QbeWideMut::{ name: c.0, ty: rt, es: es, tag: "", elems: elems, fnames: si.field_names, fmuts: si.field_muts, bad: [false] }
+          let nb = qbe_wm_block(g, cur, w)
+          if !w.bad[0] {
+            cur = nb
+            applied = applied + 1
+            i = 0
+            while i < elems.length() {
+              if w.fmuts[i] { mut_vars.set(elems[i], true) }
+              i = i + 1
+            }
+          }
+        }
+        None => ()
       }
-    }
-    if ok {
-      let elems : Array[String] = []
-      let mut i = 0
-      while i < es.length() {
-        elems.push(qbe_wm_fresh(c.0 + "__w" + i.to_string(), used))
-        i = i + 1
+    } else {
+      let es = qbe_sret_wide_tuple_elems(g, c.1).unwrap_or([])
+      let mut ok = true
+      for t in es {
+        if !(l_is_int_ty(t) || t is TBool || t is TChar) {
+          ok = false
+        }
       }
-      let w = QbeWideMut::{ name: c.0, ty: c.1, es: es, tag: qbe_wm_fresh(c.0 + "__wt", used), elems: elems, bad: [false] }
-      let nb = qbe_wm_block(cur, w)
-      if !w.bad[0] {
-        cur = nb
-        mut_vars.set(w.tag, true)
-        for e in elems {
-          mut_vars.set(e, true)
+      if ok {
+        let elems : Array[String] = []
+        let mut i = 0
+        while i < es.length() {
+          elems.push(qbe_wm_fresh(c.0 + "__w" + i.to_string(), used))
+          i = i + 1
+        }
+        let w = QbeWideMut::{ name: c.0, ty: c.1, es: es, tag: qbe_wm_fresh(c.0 + "__wt", used), elems: elems, fnames: [], fmuts: [], bad: [false] }
+        let nb = qbe_wm_block(g, cur, w)
+        if !w.bad[0] {
+          cur = nb
+          applied = applied + 1
+          mut_vars.set(w.tag, true)
+          for e in elems {
+            mut_vars.set(e, true)
+          }
         }
       }
     }

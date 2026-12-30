@@ -4387,3 +4387,293 @@ test "wide_sret_pod_val_struct_5_to_8_fields" {
     assert_true(ssa.contains("wide_opt8"), "wide_opt8 helper")
   }
 }
+
+///|
+test "pir sroa: local mut POD struct scalar replacement and flags=2 stack slot" {
+  let lib_src =
+    #|pub struct LibPair {
+    #|  pub mut x : Int
+    #|  pub mut y : Int
+    #|}
+    #|pub fn lib_touch(p : LibPair) -> Int {
+    #|  let mut i = 0
+    #|  while i < 12 {
+    #|    if (i & 1) == 0 { p.x = p.x + i } else { p.y = p.y + i }
+    #|    i = i + 1
+    #|  }
+    #|  p.x + p.y
+    #|}
+    #|pub fn lib_inc_inline(p : LibPair) -> Unit {
+    #|  p.x = p.x + 1
+    #|  p.y = p.y + 2
+    #|}
+  let app_src =
+    #|import "mlib"
+    #|struct Sink {
+    #|  mut rows : Int
+    #|  mut fields : Int
+    #|  mut bytes : Int
+    #|  mut hash : Int64
+    #|}
+    #|struct All8 {
+    #|  mut i : Int
+    #|  mut i64 : Int64
+    #|  mut u : UInt
+    #|  mut u64 : UInt64
+    #|  mut b : Bool
+    #|  mut c : Char
+    #|  mut f : Float
+    #|  mut d : Double
+    #|}
+    #|struct Mixed {
+    #|  id : Int
+    #|  mut count : Int
+    #|  mut acc : Int64
+    #|}
+    #|struct Big9 {
+    #|  mut f0 : Int
+    #|  mut f1 : Int
+    #|  mut f2 : Int
+    #|  mut f3 : Int
+    #|  mut f4 : Int
+    #|  mut f5 : Int
+    #|  mut f6 : Int
+    #|  mut f7 : Int
+    #|  mut f8 : Int
+    #|}
+    #|struct Cell[T] {
+    #|  mut v : T
+    #|}
+    #|struct RcSink {
+    #|  mut n : Int
+    #|  mut s : String
+    #|}
+    #|struct Outer {
+    #|  mut inner : Sink
+    #|}
+    #|fn on_field(s : Sink, n : Int, h : Int64) -> Unit {
+    #|  s.fields = s.fields + 1
+    #|  s.bytes = s.bytes + n
+    #|  s.hash = s.hash + h
+    #|}
+    #|fn on_row(s : Sink) -> Unit {
+    #|  s.rows = s.rows + 1
+    #|}
+    #|fn big_mutate(s : Sink, n : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let v = (i * 3 + 1) ^ (i >> 1)
+    #|    s.fields = s.fields + 1
+    #|    if (v & 1) == 0 {
+    #|      s.bytes = s.bytes + v
+    #|      s.hash = s.hash + v.to_int64()
+    #|    } else {
+    #|      s.rows = s.rows + 1
+    #|      s.hash = s.hash - v.to_int64()
+    #|    }
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|fn alias_mutate(a : Sink, b : Sink) -> Int {
+    #|  let mut i = 0
+    #|  while i < 20 {
+    #|    let v = (i * 3 + 1) ^ (i >> 1)
+    #|    a.rows = a.rows + 1
+    #|    if (v & 1) == 0 { b.fields = b.fields + a.rows } else { b.bytes = b.bytes + a.rows }
+    #|    i = i + 1
+    #|  }
+    #|  a.rows + b.fields + b.bytes
+    #|}
+    #|fn esc_sink_ret(s : Sink) -> Sink {
+    #|  let mut i = 0
+    #|  while i < 10 {
+    #|    if (i & 1) == 0 { s.rows = s.rows + i } else { s.fields = s.fields + i }
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|fn big_mutate9(s : Big9, n : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    s.f0 = s.f0 + 1
+    #|    s.f1 = s.f1 + s.f0
+    #|    s.f2 = s.f2 + 2
+    #|    s.f3 = s.f3 + 3
+    #|    s.f4 = s.f4 + 4
+    #|    s.f5 = s.f5 + 5
+    #|    s.f6 = s.f6 + 6
+    #|    s.f7 = s.f7 + 7
+    #|    s.f8 = s.f8 + i
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn sink_loop(n : Int) -> Int64 {
+    #|  let s = Sink::{ rows: 0, fields: 0, bytes: 0, hash: 0L }
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    on_field(s, i, i.to_int64())
+    #|    if (i & 3) == 3 { on_row(s) }
+    #|    i = i + 1
+    #|  }
+    #|  s.hash + s.rows.to_int64() + s.fields.to_int64() + s.bytes.to_int64()
+    #|}
+    #|pub fn churn_loop(n : Int) -> Int {
+    #|  let mut total = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let s = Sink::{ rows: i, fields: 1, bytes: 2, hash: 3L }
+    #|    on_field(s, i, 7L)
+    #|    total = total + s.bytes + s.fields
+    #|    i = i + 1
+    #|  }
+    #|  total
+    #|}
+    #|pub fn all8_loop(n : Int) -> Int64 {
+    #|  let s = All8::{ i: n, i64: 1L, u: 2U, u64: 3UL, b: false, c: 'A', f: 1.5.to_float(), d: 2.5 }
+    #|  let mut k = 0
+    #|  while k < 4 {
+    #|    s.i = s.i + k
+    #|    s.i64 = s.i64 + s.i.to_int64()
+    #|    s.u = s.u + 1U
+    #|    s.u64 = s.u64 + 2UL
+    #|    s.b = !s.b
+    #|    if s.b { s.c = 'Z'; s.f = s.f + 0.5.to_float(); s.d = s.d + 1.0 }
+    #|    k = k + 1
+    #|  }
+    #|  s.i.to_int64() + s.i64 + s.u.to_int().to_int64() + s.u64.to_int64() + s.c.to_int().to_int64() + s.f.to_int().to_int64() + s.d.to_int().to_int64()
+    #|}
+    #|pub fn mixed_ctrl(n : Int) -> Int64 {
+    #|  let m = Mixed::{ id: 7, count: 0, acc: 0L }
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    if i == 2 { i = i + 1; continue }
+    #|    if i == 9 { break }
+    #|    m.acc = m.acc + (m.id + i).to_int64()
+    #|    m.count = m.count + 1
+    #|    if m.count == 5 { return m.acc }
+    #|    i = i + 1
+    #|  }
+    #|  m.acc + m.count.to_int64()
+    #|}
+    #|pub fn two_sinks(n : Int) -> Int {
+    #|  let a = Sink::{ rows: 1, fields: 2, bytes: 3, hash: 4L }
+    #|  let b = Sink::{ rows: 5, fields: 6, bytes: 7, hash: 8L }
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let t = a.rows
+    #|    a.rows = b.fields + i
+    #|    b.fields = t + 1
+    #|    i = i + 1
+    #|  }
+    #|  a.rows + b.fields + a.bytes + b.bytes
+    #|}
+    #|pub fn generic_cells(n : Int) -> Int {
+    #|  let ci = Cell::{ v: n }
+    #|  ci.v = ci.v + 1
+    #|  let cs = Cell::{ v: "a" }
+    #|  cs.v = cs.v + "b"
+    #|  ci.v + cs.v.length()
+    #|}
+    #|pub fn level2_call(n : Int) -> Int64 {
+    #|  let s = Sink::{ rows: 0, fields: 0, bytes: 0, hash: 0L }
+    #|  big_mutate(s, n)
+    #|  s.hash + s.rows.to_int64()
+    #|}
+    #|pub fn level2_alias(n : Int) -> Int {
+    #|  let s = Sink::{ rows: n, fields: 1, bytes: 0, hash: 0L }
+    #|  alias_mutate(s, s)
+    #|}
+    #|pub fn level2_big9(n : Int) -> Int {
+    #|  let s = Big9::{ f0: 0, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8 }
+    #|  big_mutate9(s, n)
+    #|  s.f0 + s.f8
+    #|}
+    #|pub fn esc_ret(n : Int) -> Sink {
+    #|  let s = Sink::{ rows: n, fields: 0, bytes: 0, hash: 0L }
+    #|  s.rows = s.rows + 1
+    #|  s
+    #|}
+    #|pub fn esc_arr(n : Int) -> Int {
+    #|  let xs : Array[Sink] = []
+    #|  let s = Sink::{ rows: n, fields: 0, bytes: 0, hash: 0L }
+    #|  xs.push(s)
+    #|  s.rows = 9
+    #|  xs[0].rows
+    #|}
+    #|pub fn esc_map(n : Int) -> Int {
+    #|  let m : Map[Int, Sink] = Map([])
+    #|  let s = Sink::{ rows: n, fields: 0, bytes: 0, hash: 0L }
+    #|  m.set(1, s)
+    #|  match m.get(1) { Some(v) => v.rows; None => -1 }
+    #|}
+    #|pub fn esc_clo(n : Int) -> () -> Int {
+    #|  let s = Sink::{ rows: n, fields: 0, bytes: 0, hash: 0L }
+    #|  fn() -> Int { s.rows = s.rows + 1; s.rows }
+    #|}
+    #|pub fn esc_callee(n : Int) -> Int {
+    #|  let s = Sink::{ rows: n, fields: 0, bytes: 0, hash: 0L }
+    #|  let r = esc_sink_ret(s)
+    #|  r.rows
+    #|}
+    #|pub fn esc_rc_field(n : Int) -> Int {
+    #|  let r = RcSink::{ n: n, s: "x" }
+    #|  r.s = r.s + "y"
+    #|  r.n + r.s.length()
+    #|}
+    #|pub fn esc_nested() -> Int {
+    #|  let o = Outer::{ inner: Sink::{ rows: 1, fields: 2, bytes: 3, hash: 4L } }
+    #|  o.inner.rows = 5
+    #|  o.inner.rows
+    #|}
+    #|pub fn esc_xpkg(n : Int) -> Int {
+    #|  let p = mlib::LibPair::{ x: n, y: 2 }
+    #|  mlib::lib_touch(p)
+    #|}
+    #|pub fn xpkg_inline_sroa(n : Int) -> Int {
+    #|  let p = mlib::LibPair::{ x: n, y: 2 }
+    #|  let mut i = 0
+    #|  while i < 10 {
+    #|    mlib::lib_inc_inline(p)
+    #|    i = i + 1
+    #|  }
+    #|  p.x + p.y
+    #|}
+    #|pub fn esc_phys_eq() -> Bool {
+    #|  let a = Sink::{ rows: 1, fields: 0, bytes: 0, hash: 0L }
+    #|  let b = Sink::{ rows: 1, fields: 0, bytes: 0, hash: 0L }
+    #|  physical_equal(a, b)
+    #|}
+  let lib = qso_chk("mlib", lib_src, [], [])
+  let app = qso_chk("mapp", app_src, [lib], ["mlib"])
+  let sroa_fns = ["sink_loop", "churn_loop", "all8_loop", "mixed_ctrl", "two_sinks", "xpkg_inline_sroa"]
+  let lvl2_fns = ["level2_call", "level2_alias", "level2_big9"]
+  let esc_fns = ["esc_ret", "esc_arr", "esc_map", "esc_clo", "esc_callee", "esc_rc_field", "esc_nested", "esc_xpkg", "esc_phys_eq"]
+  for wasm in [false, true] {
+    let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, ["mlib"], wasm, if wasm { "wasm32" } else { "" }, "", false).ssa
+    for name in sroa_fns {
+      let f = qso_extract_fn(ssa, "$pion_pkg_mapp_fn_" + name)
+      assert_true(f.length() > 0, "missing " + name)
+      assert_true(!f.contains("pion_alloc") && !f.contains("$pion_box") && !f.contains("$__pion_rtw2_box") && !f.contains("$__pion_rtw2_stk_") && !f.contains("pion_rc_dec"), name + " must scalarize:\n" + f)
+      assert_true(!f.contains("562967133290497") && !f.contains("131076"), name + " must not allocate stack header:\n" + f)
+    }
+    let f_gc = qso_extract_fn(ssa, "$pion_pkg_mapp_fn_generic_cells")
+    assert_true(f_gc.contains("pion_box1") || f_gc.contains("$__pion_rtw2_box1"), "Cell[String] must heap-allocate:\n" + f_gc)
+    assert_true(!(f_gc.contains("pion_box1(w 4,") || f_gc.contains("$__pion_rtw2_box1(w 4,")), "Cell[Int] must scalarize:\n" + f_gc)
+    for name in lvl2_fns {
+      let f = qso_extract_fn(ssa, "$pion_pkg_mapp_fn_" + name)
+      assert_true(f.length() > 0, "missing " + name)
+      assert_true(!f.contains("pion_alloc") && !f.contains("$pion_box") && !f.contains("$__pion_rtw2_box") && !f.contains("pion_rc_dec"), name + " must stack-allocate:\n" + f)
+      if wasm {
+        assert_true(f.contains("131076") && (f.contains("__pion_rtw2_stk_box") || f.contains("__pion_rtw2_stk_hdr")), name + " wasm32 must emit flags=2 stack header:\n" + f)
+      } else {
+        assert_true(f.contains("562967133290497"), name + " native must emit flags=2 stack header:\n" + f)
+      }
+    }
+    for name in esc_fns {
+      let f = qso_extract_fn(ssa, "$pion_pkg_mapp_fn_" + name)
+      assert_true(f.length() > 0, "missing " + name)
+      assert_true(f.contains("pion_alloc") || f.contains("$pion_box") || f.contains("$__pion_rtw2_box"), name + " must heap-allocate:\n" + f)
+      assert_true(!f.contains("562967133290497") && !f.contains("131076"), name + " must not emit flags=2 stack header:\n" + f)
+    }
+  }
+}
