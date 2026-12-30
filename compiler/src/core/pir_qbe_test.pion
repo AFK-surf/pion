@@ -19799,7 +19799,7 @@ test "scalar_leaf_inline_cost_and_neg_lit" {
   }
   let mk_cand = fn(ty : Ty, cost : Int, has_call : Bool) -> PirInlineCand {
     let lfn = LFnDef::{ key: "sc_inl::leaf", pkg: "sc_inl", params: [LParam::{ name: "x", ty: ty, is_mut: false }], ret_ty: TInt, body: empty_blk, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None }
-    PirInlineCand::{ lfn: lfn, body: empty_blk, cost: cost, has_call: has_call, has_inl_work: false, is_xpkg: false, is_pub: false, trait_leaf: false, table_wrapper: false }
+    PirInlineCand::{ lfn: lfn, body: empty_blk, cost: cost, has_call: has_call, has_loop: false, has_inl_work: false, is_xpkg: false, is_pub: false, trait_leaf: false, table_wrapper: false }
   }
   assert_true(pir_should_inline_cand(ctx, mk_cand(TInt64, 31, false), 1), "scalar cost 31 in loop")
   assert_true(pir_should_inline_cand(ctx, mk_cand(TInt64, 36, false), 1), "scalar cost 36 in loop")
@@ -19887,4 +19887,238 @@ test "early_return_multi_base_bce_ssa_and_runtime" {
   assert_eq(early_ret_bce_rt_cmp_bytes(buf, 7, 0, 10), 1)
   assert_eq(early_ret_bce_rt_cmp_bytes(buf, 2, 6, 10), -1)
   assert_eq(early_ret_bce_rt_cmp_bytes(buf, 6, 2, 10), 1)
+}
+
+///|
+fn loop_inl_rt_brk_cont(xs : FixedArray[Int], lim : Int, target : Int, post_add : Int) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < xs.length() {
+    let v = xs[i]
+    i = i + 1
+    if v < 0 { continue }
+    if v == target { return acc + 1000 }
+    if v > lim { break }
+    acc = acc + v
+  }
+  acc + post_add
+}
+
+///|
+fn loop_inl_rt_str(items : Array[String], needle : String, fallback : String) -> String {
+  let mut i = 0
+  while i < items.length() {
+    let s = items[i]
+    i = i + 1
+    if s == "" { continue }
+    if s == needle { return s + "!" }
+    if s == "STOP" { break }
+  }
+  fallback + "?"
+}
+
+///|
+fn loop_inl_rt_unit(out : FixedArray[Int], stop : Int) -> Unit {
+  let mut i = 0
+  while i < out.length() {
+    if i == stop { return }
+    out[i] = i + 1
+    i = i + 1
+  }
+  out[0] = 99
+}
+
+///|
+test "small_leaf_loop_inline_semantics_and_gates" {
+  let src =
+    #|fn cmp_bytes_binary(buf : Bytes, off_a : Int, off_b : Int, len : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < len {
+    #|    let a = buf[off_a + i].to_int()
+    #|    let b = buf[off_b + i].to_int()
+    #|    if a != b { return if a < b { -1 } else { 1 } }
+    #|    i = i + 1
+    #|  }
+    #|  0
+    #|}
+    #|fn get_varint(buf : Bytes, off : Int, out : FixedArray[UInt64]) -> Int {
+    #|  let b0 = buf[off].to_int()
+    #|  if b0 < 0x80 { out[0] = b0.to_int64().to_uint64(); return 1 }
+    #|  let b1 = buf[off + 1].to_int()
+    #|  if b1 < 0x80 { out[0] = (((b0 & 0x7f) << 7) | b1).to_int64().to_uint64(); return 2 }
+    #|  let mut v = (((b0 & 0x7f) << 7) | (b1 & 0x7f)).to_int64().to_uint64()
+    #|  let mut i = 2
+    #|  while i < 8 {
+    #|    let b = buf[off + i].to_int()
+    #|    v = (v << 7) | (b & 0x7f).to_int64().to_uint64()
+    #|    if b < 0x80 { out[0] = v; return i + 1 }
+    #|    i = i + 1
+    #|  }
+    #|  v = (v << 8) | buf[off + 8].to_int().to_int64().to_uint64()
+    #|  out[0] = v
+    #|  9
+    #|}
+    #|fn brk_cont(xs : FixedArray[Int], lim : Int, target : Int, post_add : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < xs.length() {
+    #|    let v = xs[i]
+    #|    i = i + 1
+    #|    if v < 0 { continue }
+    #|    if v == target { return acc + 1000 }
+    #|    if v > lim { break }
+    #|    acc = acc + v
+    #|  }
+    #|  acc + post_add
+    #|}
+    #|fn str_find(items : Array[String], needle : String, fallback : String) -> String {
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let s = items[i]
+    #|    i = i + 1
+    #|    if s == "" { continue }
+    #|    if s == needle { return s + "!" }
+    #|    if s == "STOP" { break }
+    #|  }
+    #|  fallback + "?"
+    #|}
+    #|fn unit_fill(out : FixedArray[Int], stop : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < out.length() {
+    #|    if i == stop { return }
+    #|    out[i] = i + 1
+    #|    i = i + 1
+    #|  }
+    #|  out[0] = 99
+    #|}
+    #|fn nested_loop(n : Int) -> Int {
+    #|  let mut i = 0; let mut s = 0
+    #|  while i < n { let mut j = 0; while j < n { s = s + j; j = j + 1 }; i = i + 1 }
+    #|  s
+    #|}
+    #|fn two_loops(n : Int) -> Int {
+    #|  let mut i = 0; let mut s = 0
+    #|  while i < n { s = s + i; i = i + 1 }
+    #|  while i > 0 { i = i - 1; s = s + i }
+    #|  s
+    #|}
+    #|fn rd_hex4_big(src : String, i : Int, n : Int) -> Int {
+    #|  if i + 4 > n { return -1 }
+    #|  let mut v = 0; let mut k = 0
+    #|  while k < 4 {
+    #|    let c = src.code_unit_at(i + k)
+    #|    let h = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return -2 - k }
+    #|    v = v * 16 + h; k = k + 1
+    #|  }
+    #|  v
+    #|}
+    #|fn rc_arr_write(arr : FixedArray[String], n : Int, s : String) -> Int {
+    #|  let mut i = 0
+    #|  while i < n { arr[i] = s; i = i + 1 }
+    #|  i
+    #|}
+    #|struct Box { v : Int }
+    #|fn ret_box(n : Int) -> Box {
+    #|  let mut i = 0
+    #|  while i < n { if i == 3 { return Box::{ v: i } }; i = i + 1 }
+    #|  Box::{ v: -1 }
+    #|}
+    #|fn no_ret_loop(a : Int, b : Int) -> Int {
+    #|  let mut x = a ^ (b * 31)
+    #|  let mut k = 0
+    #|  while k < 3 { x = (x * 17) ^ (b + k); k = k + 1 }
+    #|  x
+    #|}
+    #|pub fn call_hot(buf : Bytes, out : FixedArray[UInt64], xs : FixedArray[Int], items : Array[String], dst : FixedArray[Int], rounds : Int) -> Int {
+    #|  let mut r = 0; let mut acc = 0
+    #|  while r < rounds {
+    #|    acc = acc + cmp_bytes_binary(buf, 0, 8, 8)
+    #|    acc = acc + get_varint(buf, 0, out)
+    #|    acc = acc + brk_cont(xs, 10, 7, 5)
+    #|    let s = str_find(items, "hit", "miss")
+    #|    acc = acc + s.length()
+    #|    unit_fill(dst, r)
+    #|    r = r + 1
+    #|  }
+    #|  acc + dst[0]
+    #|}
+    #|pub fn call_cold(buf : Bytes) -> Int {
+    #|  cmp_bytes_binary(buf, 0, 8, 8)
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("lci", ["lci.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let rel_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let dev_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "")
+  let rel_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  // Release native hot loop inlines all 5 small single-loop leaves.
+  let hot = pir_test_extract_fn_ssa(rel_nat.ssa, "fn_call_hot(")
+  for cal in ["fn_cmp_bytes_binary(", "fn_get_varint(", "fn_brk_cont(", "fn_str_find(", "fn_unit_fill("] {
+    assert_true(hot.length() > 0 && !hot.contains(cal), "release hot loop must inline " + cal + ":\n" + hot)
+  }
+  // Cold call site, dev mode, and wasm32 must NOT inline loop leaves.
+  let cold = pir_test_extract_fn_ssa(rel_nat.ssa, "fn_call_cold(")
+  assert_true(cold.contains("fn_cmp_bytes_binary("), "cold call site must not inline loop leaf:\n" + cold)
+  let dev_hot = pir_test_extract_fn_ssa(dev_nat.ssa, "fn_call_hot(")
+  assert_true(dev_hot.contains("fn_cmp_bytes_binary(") && dev_hot.contains("fn_get_varint("), "dev mode must not inline loop leaves")
+  let wasm_hot = pir_test_extract_fn_ssa(rel_wasm.ssa, "fn_call_hot(")
+  assert_true(wasm_hot.contains("fn_cmp_bytes_binary(") && wasm_hot.contains("fn_get_varint("), "wasm32 must not inline loop leaves")
+  // Candidate gate checks: nested, sibling, over-body-cost, RC array write, non-scalar/String return.
+  let g = qbe_new_for_target_name(cr.tc, true, false, false, "")
+  let lg = pir_get_lg(g)
+  let mk_ctx = fn(target_g : QbeGen, stack : Array[String]) -> PirInlineCtx {
+    PirInlineCtx::{
+      g: target_g, lg: pir_get_lg(target_g), caller_cost: 0, next_id: 0, budget_used: 0, stack: stack, self_fn_key: "caller",
+      has_async: false, used_init: false, root_body: LBlock::{ stmts: [], tail: None }, root_params: [], root_extra: [], used_names: Map([]),
+    }
+  }
+  let empty_lfn = LFnDef::{ key: "lci::loop", pkg: "lci", params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None }
+  let loop_cand = PirInlineCand::{ lfn: empty_lfn, body: empty_lfn.body, cost: 48, has_call: false, has_loop: true, has_inl_work: false, is_xpkg: false, is_pub: false, trait_leaf: false, table_wrapper: false }
+  assert_true(pir_should_inline_cand(mk_ctx(g, ["caller"]), loop_cand, 1), "release native hot loop must accept loop_cand")
+  assert_true(!pir_should_inline_cand(mk_ctx(g, ["caller"]), loop_cand, 0), "cold call site must reject loop_cand")
+  assert_true(!pir_should_inline_cand(mk_ctx(g, ["caller", "mid"]), loop_cand, 1), "stack depth > 1 must reject loop_cand")
+  let wg = qbe_new_for_target_name(cr.tc, true, false, true, "")
+  assert_true(!pir_should_inline_cand(mk_ctx(wg, ["caller"]), loop_cand, 1), "wasm32 must reject loop_cand")
+  let dg = qbe_new_for_target_name(cr.tc, false, false, false, "")
+  assert_true(!pir_should_inline_cand(mk_ctx(dg, ["caller"]), loop_cand, 1), "dev mode must reject loop_cand")
+  for rej in ["nested_loop", "two_loops", "rd_hex4_big", "rc_arr_write", "ret_box", "no_ret_loop"] {
+    let ok = match cr.tc.fns.get(rej) {
+      Some(fi) => match pir_lower_fn_cached(lg, cr.tc, fi.decl, fi, rej) {
+        Some(lfn) => {
+          let ls = [0, 0]
+          pir_ast_single_loop_ok(body_at(fi.decl), fi.decl.name) &&
+            pir_check_single_loop_blk(lfn.body, false, ls) && ls[0] == 1 && ls[1] == 1 &&
+            (match pir_elim_early_returns_from(lfn.body.stmts, 0, lfn.body.tail, lfn.ret_ty, [0], Map([]), allow_loop_ret=true) {
+              Some(nb) => {
+                let lbs = [0, 0, -1]
+                let _ = pir_check_single_loop_blk(nb, false, lbs)
+                lbs[2] >= 0 && lbs[2] <= PIR_LOOP_INLINE_MAX_BODY_COST && pir_block_cost(nb) <= PIR_LOOP_INLINE_MAX_TOTAL_COST
+              }
+              None => false
+            })
+        }
+        None => false
+      }
+      None => true
+    }
+    assert_true(!ok, "expected loop candidate rejected: " + rej)
+  }
+  // Verify runtime semantics of break/continue/early-return/post-loop/String RC/Unit.
+  let xs : FixedArray[Int] = [-5, 3, -1, 4, 7, 99]
+  assert_eq(loop_inl_rt_brk_cont(xs, 10, 7, 5), 1007)
+  let xs_brk : FixedArray[Int] = [2, -3, 15, 7]
+  assert_eq(loop_inl_rt_brk_cont(xs_brk, 10, 7, 5), 7)
+  let xs_end : FixedArray[Int] = [2, -3, 4]
+  assert_eq(loop_inl_rt_brk_cont(xs_end, 10, 7, 5), 11)
+  assert_eq(loop_inl_rt_str(["", "a", "hit", "STOP"], "hit", "fb"), "hit!")
+  assert_eq(loop_inl_rt_str(["", "a", "STOP", "hit"], "hit", "fb"), "fb?")
+  assert_eq(loop_inl_rt_str(["", "a"], "hit", "fb"), "fb?")
+  let dst : FixedArray[Int] = [0, 0, 0, 0]
+  loop_inl_rt_unit(dst, 2)
+  assert_true(dst[0] == 1 && dst[1] == 2 && dst[2] == 0, "unit early return must skip post-loop store")
+  let dst2 : FixedArray[Int] = [0, 0, 0, 0]
+  loop_inl_rt_unit(dst2, 99)
+  assert_true(dst2[0] == 99 && dst2[1] == 2 && dst2[2] == 3 && dst2[3] == 4, "unit normal exit must run post-loop store")
 }
