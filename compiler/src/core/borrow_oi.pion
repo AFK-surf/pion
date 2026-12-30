@@ -2271,12 +2271,14 @@ fn bo_pin_field_hit(g : QbeGen, sty : Ty, f : String) -> Bool {
 
 ///|
 /// Anchor for the pattern bindings of `match scrut` (and `if scrut is ..`):
-/// `pir_borrowable_let_anchor`, else `bo_match_mut_field_anchor`, else a plain
-/// owned `let mut` local `r` (no closure cell, `mut` parameter, flat/ephemeral
-/// borrow or own anchor) that no arm can reassign or hand out as `mut`, and that
-/// is not the match's own `dest`. `r` keeps its `+1` for every arm, and the pin
-/// on the returned anchor stops moves out of it, so bindings borrow its payload
-/// with no retain.
+/// `pir_borrowable_let_anchor`, else `bo_match_mut_field_anchor`, else an
+/// immutable ephemeral borrow `r` certified across the whole `LSMatch`, else a
+/// plain owned `let mut` local `r` (no closure cell, `mut` parameter,
+/// flat/ephemeral borrow or own anchor) that no arm can reassign or hand out
+/// as `mut`, and that is not the match's own `dest`. `r` keeps its `+1` (or
+/// outer borrow certificate) for every arm, and the pin on a non-ephemeral
+/// returned anchor stops moves out of it, so bindings borrow its payload with
+/// no retain.
 fn bo_match_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], dest : String) -> Option[String] {
   match pir_borrowable_let_anchor(pe, scrut) {
     Some(a) => return Some(a)
@@ -2290,9 +2292,18 @@ fn bo_match_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], dest : Strin
     LVar(v, _) => v
     _ => return None
   }
-  if r == dest || !pe.mut_vars.contains(r) || pe.mut_param_set.contains(r) || pe.g.boxed_mut_vars.contains(r) ||
-    pe.borrowed_mut_vars.contains(r) || pe.flat_elem_ptrs.contains(r) || pe.ephemeral_borrows.contains(r) ||
-    pe.borrow_anchors.contains(r) || !(pe.slots.contains(r) || pe.ssa_vals.contains(r)) {
+  if r == dest || pe.mut_param_set.contains(r) || pe.g.boxed_mut_vars.contains(r) ||
+    pe.borrowed_mut_vars.contains(r) || pe.flat_elem_ptrs.contains(r) || pe.str_spans.contains(r) ||
+    pe.borrow_anchors.contains(r) {
+    return None
+  }
+  if pe.ephemeral_borrows.contains(r) {
+    if !pe.mut_vars.contains(r) && pe.ssa_vals.contains(r) {
+      return Some(r)
+    }
+    return None
+  }
+  if !pe.mut_vars.contains(r) || !(pe.slots.contains(r) || pe.ssa_vals.contains(r)) {
     return None
   }
   let budget = [BORROW_OI_MAX_REGION_STMTS]
