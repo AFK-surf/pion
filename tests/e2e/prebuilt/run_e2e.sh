@@ -1316,6 +1316,97 @@ fi
 
 )
 
-e2e_pair prebuilt_core_cases prebuilt_error_cases
+run_groups() {
+  _rg_suite="$1"
+  shift
+  if [ -n "${PION_E2E_GROUP_JOBS:-}" ]; then
+    _rg_max="$PION_E2E_GROUP_JOBS"
+  elif [ "$(uname -s)" = Darwin ]; then
+    _rg_cpus="$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)"
+    _rg_max=2
+    [ "$_rg_cpus" -lt "$_rg_max" ] && _rg_max="$_rg_cpus"
+  else
+    _rg_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    _rg_max=2
+    [ "$_rg_cpus" -lt "$_rg_max" ] && _rg_max="$_rg_cpus"
+  fi
+  [ "$_rg_max" -ge 1 ] || _rg_max=1
+  if [ "$_rg_max" -eq 1 ]; then
+    for _rg_fn in "$@"; do
+      _rg_dir="$TMP_DIR/grp_${_rg_fn}"
+      mkdir -p "$_rg_dir/cas"
+      (
+        TMP_DIR="$_rg_dir"
+        export PION_CACHE_DIR="$_rg_dir/cas"
+        "$_rg_fn"
+      )
+    done
+    return 0
+  fi
+  _rg_pids=""
+  _rg_names=""
+  _rg_running=0
+  _rg_rc=0
+  _rg_cleanup() {
+    for _p in $_rg_pids; do
+      kill "$_p" 2>/dev/null || true
+    done
+    for _p in $_rg_pids; do
+      wait "$_p" 2>/dev/null || true
+    done
+  }
+  trap '_rg_cleanup; rm -rf "$TMP_DIR"' EXIT
+  trap '_rg_cleanup; exit 1' HUP INT TERM
+  _rg_reap_one() {
+    set -- $_rg_pids
+    _r_pid="$1"
+    shift
+    _rg_pids="$*"
+    set -- $_rg_names
+    _r_name="$1"
+    shift
+    _rg_names="$*"
+    _r_st=0
+    wait "$_r_pid" || _r_st=$?
+    _rg_running=$((_rg_running - 1))
+    if [ -f "$TMP_DIR/grp_${_r_name}.log" ]; then
+      cat "$TMP_DIR/grp_${_r_name}.log"
+    fi
+    _r_code="$(cat "$TMP_DIR/grp_${_r_name}.rc" 2>/dev/null || echo missing)"
+    if [ "$_r_st" -ne 0 ] || [ "$_r_code" != "0" ]; then
+      echo "FAIL: $_rg_suite group $_r_name (wait=$_r_st, status=$_r_code)" >&2
+      _rg_rc=1
+    fi
+  }
+  for _rg_fn in "$@"; do
+    while [ "$_rg_running" -ge "$_rg_max" ]; do
+      _rg_reap_one
+    done
+    _rg_dir="$TMP_DIR/grp_${_rg_fn}"
+    mkdir -p "$_rg_dir/cas"
+    (
+      set -eu
+      _grc=0
+      (
+        TMP_DIR="$_rg_dir"
+        export PION_CACHE_DIR="$_rg_dir/cas"
+        "$_rg_fn"
+      ) >"$TMP_DIR/grp_${_rg_fn}.log" 2>&1 || _grc=$?
+      echo "$_grc" >"$TMP_DIR/grp_${_rg_fn}.rc"
+      exit "$_grc"
+    ) &
+    _rg_pids="${_rg_pids:+$_rg_pids }$!"
+    _rg_names="${_rg_names:+$_rg_names }$_rg_fn"
+    _rg_running=$((_rg_running + 1))
+  done
+  while [ "$_rg_running" -gt 0 ]; do
+    _rg_reap_one
+  done
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap - HUP INT TERM
+  return "$_rg_rc"
+}
+
+run_groups prebuilt prebuilt_core_cases prebuilt_error_cases
 
 echo "PASS: prebuilt native libraries"
