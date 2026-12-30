@@ -6071,11 +6071,11 @@ test "pir_rc_inc_mask_closure_and_tuple_batch" {
   assert_true(st.contains("call $pion_rc_inc_mask(l %__sret, l 3)"), st)
   let bt = pir_test_extract_fn_ssa(nat, "$pion_fn_branch_tup(")
   assert_true(bt.contains("call $pion_rc_inc_mask(l %") && bt.contains(", l 3)"), bt)
-  // Regression guard: local-drop tuple destructuring stays per-slot so `cleanup_native_rc_ssa` can eliminate pairs.
+  // Regression guard: read-only borrowed tuple destructuring emits zero rc_inc_mask / rc_inc / rc_dec.
   let td = pir_test_extract_fn_ssa(nat, "$pion_fn_tup_destr(")
-  assert_true(!td.contains("rc_inc_mask"), td)
+  assert_true(!td.contains("rc_inc_mask") && !td.contains("call $pion_rc_inc(") && !td.contains("call $pion_rc_dec("), td)
   let td_opt = pir_test_extract_fn_ssa(nat_opt, "$pion_fn_tup_destr(")
-  assert_true(!td_opt.contains("rc_inc_mask") && td_opt.split("call $pion_rc_inc(").length() < td.split("call $pion_rc_inc(").length(), td + "\n---OPT---\n" + td_opt)
+  assert_true(!td_opt.contains("rc_inc_mask") && !td_opt.contains("call $pion_rc_inc(") && !td_opt.contains("call $pion_rc_dec("), td + "\n---OPT---\n" + td_opt)
   assert_true(emit_wasm_from_ssa(wasm).length() > 8, "Wasm32 binary must build")
 }
 
@@ -19108,4 +19108,117 @@ test "pir_qbe: Never call passed to trait-bounded generic emits hlt without mono
   }
   assert_eq(llbc_div_use_genl(true), 1)
   assert_eq(llbc_div_genl(42, 6), 48)
+}
+
+///|
+fn pir_t_count_sub(hay : String, needle : String) -> Int {
+  let mut cnt = 0
+  let mut pos = 0
+  let nlen = needle.length()
+  while pos + nlen <= hay.length() {
+    if hay.slice(pos, pos + nlen) == needle {
+      cnt = cnt + 1
+      pos = pos + nlen
+    } else {
+      pos = pos + 1
+    }
+  }
+  cnt
+}
+
+///|
+test "pir_qbe: read-only tuple destructuring borrows elements without redundant rc_inc/rc_dec" {
+  let src =
+    #|struct Hold { pair : (String, String), mut tag : String }
+    #|pub fn get_pair(arr : Array[(String, String)], i : Int) -> (String, String) { arr[i] }
+    #|pub fn scan_idx(arr : Array[(String, String)]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < arr.length() {
+    #|    let (k, v) = arr[i]
+    #|    acc = acc + k.length() + v.length()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn scan_forin(arr : Array[(String, String)]) -> Int {
+    #|  let mut acc = 0
+    #|  for item in arr {
+    #|    let (k, v) = item
+    #|    acc = acc + k.length() + v.length()
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn scan_getpair(arr : Array[(String, String)]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < arr.length() {
+    #|    let (k, v) = get_pair(arr, i)
+    #|    acc = acc + k.length() + v.length()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn scan_triple(arr : Array[(String, String, String)]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < arr.length() {
+    #|    let (a, b, c) = arr[i]
+    #|    acc = acc + a.length() + b.length() + c.length()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn scan_param(p : (String, String)) -> Int {
+    #|  let (k, v) = p
+    #|  k.length() + v.length()
+    #|}
+    #|pub fn scan_field(h : Hold) -> Int {
+    #|  let (k, v) = h.pair
+    #|  h.tag = "updated"
+    #|  k.length() + v.length() + h.tag.length()
+    #|}
+    #|pub fn neg_partial_clear(arr : Array[(String, String)]) -> Int {
+    #|  let (k, v) = arr[0]
+    #|  let kl = k.length()
+    #|  arr.clear()
+    #|  kl + v.length()
+    #|}
+    #|pub fn neg_both_clear(arr : Array[(String, String)]) -> Int {
+    #|  let (k, v) = arr[0]
+    #|  arr.clear()
+    #|  k.length() + v.length()
+    #|}
+    #|pub fn neg_alias_clear(arr : Array[(String, String)]) -> Int {
+    #|  let (k, v) = arr[0]
+    #|  let k2 = k
+    #|  let vl = v.length()
+    #|  arr.clear()
+    #|  k2.length() + vl
+    #|}
+    #|pub fn neg_mut_local(flag : Bool) -> Int {
+    #|  let mut p : (String, String) = ("first_k", "first_v")
+    #|  let (k, v) = p
+    #|  if flag { p = ("second_k", "second_v") }
+    #|  k.length() + v.length() + p.0.length()
+    #|}
+  let cr = check_source_files_full("tuple_borrow_rc", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa_rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  for name in ["scan_idx", "scan_forin", "scan_getpair", "scan_triple", "scan_param", "scan_field"] {
+    let body = pir_t_extract_fn(ssa_rel, name)
+    assert_true(body.length() > 0, "missing " + name)
+    assert_eq(pir_t_count_sub(body, "pion_rc_inc"), 0)
+    assert_eq(pir_t_count_sub(body, "pion_rc_dec"), 0)
+    assert_eq(pir_t_count_sub(body, "_rci_nn_"), 0)
+    assert_eq(pir_t_count_sub(body, "_rcd_nn_"), 0)
+  }
+  let pbody = pir_t_extract_fn(ssa_rel, "neg_partial_clear")
+  assert_eq(pir_t_count_sub(pbody, "pion_rc_inc"), 1)
+  let bbody = pir_t_extract_fn(ssa_rel, "neg_both_clear")
+  assert_eq(pir_t_count_sub(bbody, "pion_rc_inc"), 2)
+  let abody = pir_t_extract_fn(ssa_rel, "neg_alias_clear")
+  assert_eq(pir_t_count_sub(abody, "pion_rc_inc"), 1)
+  let mbody = pir_t_extract_fn(ssa_rel, "neg_mut_local")
+  assert_eq(pir_t_count_sub(mbody, "pion_rc_inc"), 2)
 }

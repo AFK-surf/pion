@@ -6073,7 +6073,21 @@ fn pir_emit_stmts_seq(
                   // `let (a, b) = arr[i]`: bind straight from the element slots (0 `flat_unbox`).
                   LSLetTuple(names, tys, LVar(vn, _)) if vn == tmp && names.length() == ftys.length() && tys.length() == ftys.length() => {
                     let arr_temps : Array[(String, Ty)] = []
-                    qbe_pir_bind_tuple_slots(pe, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps), ftys, names, tys)
+                    let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps)
+                    let eph_flags : Array[Bool] = []
+                    if arr_temps.length() == 0 {
+                      match args[0] {
+                        AVal(ae) => {
+                          let ety = Some(l_elem_ty(l_expr_ty(ae)))
+                          for k in 0..<names.length() {
+                            eph_flags.push(qbe_pir_tuple_can_borrow(pe, names[k], tys[k]) &&
+                              borrow_cert_pin_and_verify(pe, stmts, i + 1, stmts.length(), tail, names[k], ae, ArrElemObj(0), ety, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve)
+                          }
+                        }
+                        AMut(_) => ()
+                      }
+                    }
+                    qbe_pir_bind_tuple_slots(pe, ep, ftys, names, tys, borrow_ephemeral=Some(eph_flags), eph_cleanup=Some(eph_cleanup))
                     pir_drop_temps(pe, arr_temps)
                     did_flat_peep = true; i = i + 2
                   }
@@ -6637,8 +6651,12 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         }
         _ => ()
       }
+      let anc_opt = pir_borrowable_let_anchor(pe, e)
       let temps : Array[(String, Ty)] = []
-      let v = pir_emit_expr_borrowed(pe, e, temps)
+      let v = match anc_opt {
+        Some(_) => pir_emit_expr_borrowed_pin(pe, e, temps, false)
+        None => pir_emit_expr_borrowed(pe, e, temps)
+      }
       match pir_packed_val_info(g, v.ty) {
         Some(info) => {
           let mut i = 0
@@ -6653,7 +6671,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         None =>
           match v.ty {
             TTuple(es) => {
-              qbe_pir_bind_tuple_slots(pe, v.reg, es, names, tys)
+              let b_anc = match anc_opt { Some(anc) if temps.length() == 0 => anc; _ => "" }
+              qbe_pir_bind_tuple_slots(pe, v.reg, es, names, tys, borrow_anchor=b_anc)
               pir_drop_temps(pe, temps)
             }
             // `let (a, b) : (A, B) = diverges()` (a `Never` call lowers to a
