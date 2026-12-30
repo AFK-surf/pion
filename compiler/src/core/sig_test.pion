@@ -4294,3 +4294,110 @@ test "const_init_order: #1817 Part B R2 P0 and cross-package return flow" {
   assert_const_plan_xpkg("r2_p1_call2_cyc", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn mk2() -> () -> Int { read_a }\nfn mk3() -> () -> () -> Int { mk2 }\nfn go() -> Int { let f = xlib::call2(mk3); f() }\n", true, "")
   assert_const_plan_xpkg("r2_p1_call2_safe_neg", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn safe() -> Int { 5 }\nfn mk_safe() -> () -> Int { let _unused = read_a; safe }\nfn mk3_safe() -> () -> () -> Int { mk_safe }\nfn go() -> Int { let f = xlib::call2(mk3_safe); f() }\n", false, "A")
 }
+
+///|
+test "const_init_order: a function handed on through several others is followed to the end" {
+  let through =
+    #|fn call0(f : () -> () -> Int) -> () -> Int { f() }
+    #|fn then_do(x : () -> Int, k : (() -> Int) -> Int) -> Int { k(x) }
+    #|fn read_it(g : () -> Int) -> Int { g() }
+    #|fn give(g : () -> Int) -> Int { then_do(g, read_it) }
+    #|fn run_with(g : () -> Int) -> Int { give(g) }
+  let mut hands = through + "\nfn h1(g : () -> Int) -> Int { run_with(g) }\n"
+  for i in 2..<9 { hands = hands + "fn h\{i}(g : () -> Int) -> Int { h\{i - 1}(g) }\n" }
+  for by in ["give", "run_with", "h1", "h2", "h5", "h8"] {
+    for from in ["call0(fn() -> () -> Int { fn() -> Int { @ } })", "fn() -> Int { @ }"] {
+      let head = "let A : Int = go()\nlet B : Array[Int] = [1, 2, 3]\n" + hands + "fn go() -> Int { " + by + "(" + from + ") }\n"
+      assert_const_plan_case("handed_on_" + by, head.replace("@", "B.length()"), false, "B,A")
+      assert_const_plan_case("handed_on_cycle_" + by, head.replace("@", "A"), true, "")
+    }
+  }
+}
+
+///|
+test "const_init_order: what a callback gets counts wherever it may be called" {
+  let head =
+    #|let A : Int = go()
+    #|fn read_it() -> Int { @ }
+    #|fn run_it(g : () -> Int) -> Int { g() }
+    #|fn skip_it(_g : () -> Int) -> Int { 7 }
+    #|fn same[X](x : X) -> X { x }
+    #|fn maybe() -> Option[(() -> Int) -> Int] { Some(run_it) }
+    #|fn apply(x : () -> Int, k : (() -> Int) -> Int) -> Int { k(x) }
+  let b = "\nlet B : Array[Int] = [1, 2, 3]\n"
+  let counts = [
+    // The callback is given by what a call returns, for certain or in one of two cases, or by a name.
+    "fn go() -> Int { apply(read_it, same(run_it)) }",
+    "fn go() -> Int { apply(read_it, if true { skip_it } else { maybe().unwrap_or(skip_it) }) }",
+    "fn f(k~ : (() -> Int) -> Int, x~ : () -> Int) -> Int { k(x) }\nfn go() -> Int { f(x=read_it, k=maybe().unwrap_or(skip_it)) }",
+    // The function that calls it is in a variable, or is itself given to another one.
+    "fn go() -> Int { let mut f = apply; f(read_it, run_it) }",
+    "fn via(f : (() -> Int, (() -> Int) -> Int) -> Int, x : () -> Int, k : (() -> Int) -> Int) -> Int { f(x, k) }\nfn go() -> Int { via(apply, read_it, run_it) }",
+    // A closure calls the callback of the function around it, or hands it on.
+    "fn f(k : (() -> Int) -> Int) -> Int { let c = fn(y : () -> Int) -> Int { k(y) }; c(read_it) }\nfn go() -> Int { f(run_it) }",
+    "fn f(x : () -> Int, k : (() -> Int) -> Int) -> Int { let c = fn() -> Int { apply(x, k) }; c() }\nfn go() -> Int { f(read_it, run_it) }",
+    // It is left out, and its default is not known or known in one of two cases. The default of another parameter calls it.
+    "fn f(x : () -> Int, k~ : (() -> Int) -> Int = maybe().unwrap_or(skip_it)) -> Int { k(x) }\nfn go() -> Int { f(read_it) }",
+    "fn f(x : () -> Int, k~ : (() -> Int) -> Int = if true { skip_it } else { maybe().unwrap_or(skip_it) }) -> Int { k(x) }\nfn go() -> Int { f(read_it) }",
+    "fn f(x : () -> Int, k : (() -> Int) -> Int, v~ : Int = k(x)) -> Int { v }\nfn go() -> Int { f(read_it, run_it) }",
+    // It is put into the array that the parameter is.
+    "fn add(ks : Array[(() -> Int) -> Int]) -> Unit { ks.push(run_it) }\nfn f(x : () -> Int, ks : Array[(() -> Int) -> Int]) -> Int { add(ks); ks[1](x) + ks[0](x) }\nfn go() -> Int { f(read_it, [skip_it]) }",
+    // Two calls of one function get the same, except that one hands on a parameter where the other has something unknown.
+    "fn f(k : (() -> Int) -> Int) -> Int { apply(read_it, k) + apply(read_it, maybe().unwrap_or(skip_it)) }\nfn go() -> Int { f(skip_it) }",
+    "fn f(x : () -> Int, k : (() -> Int) -> Int) -> Int { let c = fn() -> Int { apply(x, maybe().unwrap_or(skip_it)) + apply(x, k) }; c() }\nfn go() -> Int { f(read_it, skip_it) }",
+    "fn apply2(x : () -> Int, k~ : (() -> Int) -> Int) -> Int { k(x) }\nfn f(k : (() -> Int) -> Int) -> Int { let h = apply2; apply2(read_it, k=k) + h(read_it, maybe().unwrap_or(skip_it)) }\nfn go() -> Int { f(skip_it) }",
+    // It gets what a call of the parameter returns.
+    "fn mk() -> () -> Int { read_it }\nfn f(x : () -> () -> Int, k : (() -> Int) -> Int) -> Int { k(x()) }\nfn go() -> Int { f(mk, same(run_it)) }",
+  ]
+  for i, src in counts {
+    assert_const_plan_case("counts \{i}", head.replace("@", "B.length()") + b + src, false, "B,A")
+    assert_const_plan_case("counts \{i} cycle", head.replace("@", "A") + "\n" + src, true, "")
+  }
+  // Where the callback is known and does not call what it gets, that does not count.
+  let not = [
+    "fn go() -> Int { apply(read_it, skip_it) }",
+    "fn go() -> Int { let k = if true { skip_it } else { fn(_g : () -> Int) -> Int { 8 } }; apply(read_it, k) }",
+    "fn f(x : () -> Int, k~ : (() -> Int) -> Int = skip_it) -> Int { apply(x, k) }\nfn go() -> Int { f(read_it) }",
+    "fn f(x : () -> Int, k? : (() -> Int) -> Int) -> Int { match k { Some(g) => g(x); None => 0 } }\nfn go() -> Int { f(read_it) }",
+    "fn f(k : (() -> Int) -> Int) -> Int { let c = fn(y : () -> Int) -> Int { k(y) }; c(read_it) }\nfn go() -> Int { f(skip_it) }",
+  ]
+  for i, src in not { assert_const_plan_case("does not count \{i}", head.replace("@", "A") + "\n" + src, false, "A") }
+  // A callback of another package.
+  let lib =
+    #|pub fn run_it(g : () -> Int) -> Int { g() }
+    #|pub fn get_cb() -> (() -> Int) -> Int { run_it }
+  let app = "import \"xlib\"\nlet A : Int = apply(read_it, @)\nlet B : Array[Int] = [1, 2, 3]\nfn read_it() -> Int { $ }\nfn apply(x : () -> Int, k : (() -> Int) -> Int) -> Int { k(x) }\n"
+  for k in ["xlib::run_it", "xlib::get_cb()"] {
+    assert_const_plan_xpkg("of another package " + k, lib, app.replace("@", k).replace("$", "B.length()"), false, "B,A")
+    assert_const_plan_xpkg("of another package, cycle " + k, lib, app.replace("@", k).replace("$", "A"), true, "")
+  }
+}
+
+///|
+test "const_init_order: a callback that has no lines counts, however late its name comes up" {
+  let lines =
+    #|const A: Int
+    #|#cdep A|go|go@0
+    #|const B: Int
+    #|#cdep B|ga|ga@0
+    #|fn ga() -> Int
+    #|#fdep ga|A|
+    #|#fcallp ga|||
+    #|fn read_b() -> Int
+    #|#fdep read_b|B|
+    #|#fcallp read_b|||
+    #|fn apply(x: () -> Int, k: (() -> Int) -> Int) -> Int
+    #|#fdep apply||
+    #|#fcallp apply|x,k|1|
+    #|#fcbarg apply|apply|1|@c*0|0|apply|0
+    #|fn go() -> Int
+    #|#fdep go|apply,read_b|apply@2?0=read_b?1=@
+    #|#fcallp go|||
+    #|fn other() -> Int
+    #|#fdep other|apply,mkk,read_b|apply@2?0=read_b?1=$ret:$ret:mkk
+    #|#fcallp other|||
+  for k in ["ext_fn", "$ret:ext_fn", "$ret_od:ext_fn", "$ret_od:$ret:ext_fn", "$fp"] {
+    let plan = compute_const_init_plan_from_sigs([lines.replace("=@", "=" + k)])
+    assert_true(plan.has_cycle, "\{k}: \{plan.order.join(",")}")
+  }
+}

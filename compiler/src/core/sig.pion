@@ -1147,6 +1147,8 @@ struct SigLocalCallable {
   loop_level : Int
   targets : Array[String]
   mut exact : Bool
+  /// Whether what is said here is all that the local may be.
+  mut whole : Bool
   slot_key : String
   cslots : Array[String]
   mut cslot_unknown : Bool
@@ -1262,6 +1264,10 @@ struct SigDepCtx {
   /// In the statements of a block that are walked for the value of the block. The walk for
   /// what they run analyses the closures in them, once.
   mut value_walk : Bool
+  /// For the expression whose targets are looked up: whether it may be something that is not among them, and whether it is, or holds, a parameter of a
+  /// function around this closure. That one is not among them either, and told by the call.
+  mut lost : Bool
+  mut outer_param : Bool
 }
 
 ///|
@@ -1542,6 +1548,8 @@ fn sig_dep_ctx_new(
     slot_birth: Map([]),
     outer_slot_watermark: 1000000000,
     value_walk: false,
+    lost: false,
+    outer_param: false,
   }
 }
 
@@ -1753,6 +1761,8 @@ fn sig_dep_ctx_child_for_cb(
     slot_birth: parent.slot_birth,
     outer_slot_watermark: parent.slot_birth.length(),
     value_walk: false,
+    lost: false,
+    outer_param: false,
   }
 }
 
@@ -2588,8 +2598,9 @@ fn sig_mark_param_srcs_direct_call(psrcs : Array[String], ctx : SigDepCtx) -> Un
 }
 
 ///|
-fn sig_record_cb_param_args(ctx : SigDepCtx, k_psrcs : Array[String], args : Array[Expr], bound : Map[String, Int]) -> Unit {
-  if k_psrcs.length() == 0 || args.length() == 0 { return }
+/// Notes what the callbacks `k_psrcs` get of the parameters. Says whether that is written: the default of a parameter has no place for it.
+fn sig_record_cb_param_args(ctx : SigDepCtx, k_psrcs : Array[String], args : Array[Expr], bound : Map[String, Int]) -> Bool {
+  if starts_with_str(ctx.cur_fn_key, "@fdef:") { return false }
   let mut pos = 0
   let emit = fn(sk : String, d : Int, xp : String) -> Unit {
     for ks in k_psrcs { sig_push_unique_str(ctx.cb_param_args, ks + "|" + sk + "|" + sig_small_int_str(d) + "|" + xp) }
@@ -2616,6 +2627,7 @@ fn sig_record_cb_param_args(ctx : SigDepCtx, k_psrcs : Array[String], args : Arr
       }
     }
   }
+  true
 }
 
 ///|
@@ -2656,6 +2668,7 @@ fn sig_is_fresh_container_ctor(callee : Expr, bound : Map[String, Int]) -> Bool 
 struct SigLocalLetEval {
   targets : Array[String]
   exact : Bool
+  whole : Bool
   cslots : Array[String]
   cslot_unknown : Bool
   param_srcs : Array[String]
@@ -2680,6 +2693,7 @@ fn sig_eval_local_let_rhs(
     return SigLocalLetEval::{
       targets: ctx.empty_strs,
       exact: false,
+      whole: true,
       cslots: ctx.empty_strs,
       cslot_unknown: false,
       param_srcs: ctx.empty_strs,
@@ -2748,6 +2762,8 @@ fn sig_eval_local_let_rhs(
       }
     _ => ()
   }
+  let was_lost = ctx.lost
+  ctx.lost = false
   let lt : Array[String] = []
   let lfwd : Array[Int] = []
   let mut cslots : Array[String] = []
@@ -2918,6 +2934,7 @@ fn sig_eval_local_let_rhs(
           cslot_unknown = true
         }
         sig_union_str_array(param_srcs, aev.param_srcs)
+        if !aev.whole { ctx.lost = true }
         ai = ai + 1
       }
       false
@@ -2937,6 +2954,7 @@ fn sig_eval_local_let_rhs(
             cslot_unknown = true
           }
           sig_union_str_array(param_srcs, aev.param_srcs)
+          if !aev.whole { ctx.lost = true }
           ai = ai + 1
         }
         false
@@ -2985,9 +3003,12 @@ fn sig_eval_local_let_rhs(
       ex
     }
   }
+  let whole = !ctx.lost
+  ctx.lost = was_lost
   SigLocalLetEval::{
     targets: lt,
     exact: is_exact,
+    whole: whole,
     cslots: cslots,
     cslot_unknown: cslot_unknown,
     param_srcs: param_srcs,
@@ -3062,6 +3083,7 @@ fn sig_commit_local_let(
         loop_level: ctx.loop_fp_dirty.length(),
         targets: [slot_key],
         exact: false,
+        whole: ev.whole,
         slot_key: slot_key,
         cslots: entry_cslots,
         cslot_unknown: ev.cslot_unknown,
@@ -3092,6 +3114,7 @@ fn sig_commit_local_let(
         loop_level: ctx.loop_fp_dirty.length(),
         targets: entry_targets,
         exact: ev.exact,
+        whole: ev.whole,
         slot_key: "",
         cslots: entry_cslots,
         cslot_unknown: ev.cslot_unknown,
@@ -3175,6 +3198,7 @@ fn sig_assign_local(
           sig_mut_slot_merge(ctx, entry.slot_key, ctx.empty_strs, false, ctx.empty_strs)
         } else {
           entry.exact = false
+          entry.whole = false
         }
       }
       None => ()
@@ -3278,6 +3302,7 @@ fn sig_assign_local(
           sig_bump_fp_from(ctx, entry.loop_level)
         }
         entry.exact = entry.exact && rhs_exact
+        entry.whole = false
       }
     }
     None => ()
@@ -3316,6 +3341,7 @@ fn sig_assign_container_elem(
         loop_level: ctx.loop_fp_dirty.length(),
         targets: [ck],
         exact: false,
+        whole: false,
         slot_key: "",
         cslots: [ck],
         cslot_unknown: false,
@@ -4739,6 +4765,7 @@ fn sig_materialize_closure(
             loop_level: cb_loop_level,
             targets: [],
             exact: false,
+            whole: true,
             slot_key: "",
             cslots: [],
             cslot_unknown: false,
@@ -4782,6 +4809,7 @@ fn sig_materialize_closure(
                   loop_level: cb_loop_level,
                   targets: dst_t,
                   exact: src_e.exact,
+                  whole: src_e.whole,
                   slot_key: src_e.slot_key,
                   cslots: dst_cslots,
                   cslot_unknown: src_e.cslot_unknown,
@@ -4954,6 +4982,8 @@ fn sig_extract_callable_targets(
                   fwd_params,
                   sig_parse_nonneg_int(slice_str(psrc, sep + 1, psrc.length())),
                 )
+              } else {
+                ctx.outer_param = true
               }
               pi = pi + 1
             }
@@ -4962,9 +4992,13 @@ fn sig_extract_callable_targets(
               sig_push_unique_str(out, entry.targets[i])
               i = i + 1
             }
+            if !entry.whole && entry.slot_key == "" { ctx.lost = true }
             entry.exact || entry.slot_key != ""
           }
-          None => false
+          None => {
+            ctx.lost = true
+            false
+          }
         }
       } else {
         sig_push_unique_str(out, name)
@@ -5107,6 +5141,7 @@ fn sig_extract_callable_targets(
         let _ = sig_extract_callable_targets(xs[i], bound, ctx, out, fwd_params)
         i = i + 1
       }
+      if ctx.outer_param { ctx.lost = true }
       false
     }
     EDotVariant(_, cargs, _) => {
@@ -5135,6 +5170,7 @@ fn sig_extract_callable_targets(
                 add_pkg_ret = true
                 stop_after_pkg = true
               } else if sig_rm_contains(ctx, sp, RM_TAG_CALL_NONLOCAL) {
+                if cname != "panic" && cname != "abort" { ctx.lost = true }
                 return false
               }
             } else {
@@ -5207,6 +5243,7 @@ fn sig_extract_callable_targets(
           }
           pi = pi + 1
         }
+        if ct.length() == 0 && cfwd.length() == 0 && cps.length() == 0 { ctx.lost = true }
       }
       false
     }
@@ -5509,6 +5546,8 @@ fn sig_extract_callable_targets(
               mname == "values" ||
               mname == "keys" {
               let _ = sig_extract_callable_targets(recv, bound, ctx, out, fwd_params)
+            } else {
+              ctx.lost = true
             }
           } else {
             sig_push_unique_str(out, "$ret:" + rk)
@@ -5529,7 +5568,10 @@ fn sig_extract_callable_targets(
       }
       false
     }
-    _ => false
+    _ => {
+      if !sig_is_trivial_value_leaf(e) { ctx.lost = true }
+      false
+    }
   }
 }
 
@@ -5543,6 +5585,20 @@ fn sig_format_call_desc(
 ) -> String {
   sig_format_call_desc_mode(target, args, pos_base, bound, ctx, 0)
 }
+
+///|
+/// Takes in that a call hands a parameter to `place` (what is called, and the slot), or something that nothing is known of (`lost`). Calls that read the
+/// same are one, and a parameter that is handed on does not show in them. So where both happen, one parameter more than there are says it of all of them.
+fn sig_note_handed(ctx : SigDepCtx, target : String, slot : String, call_tail : String, lost : Bool) -> Unit {
+  let place = target + ">" + slot
+  let (here, there) = if lost { ("?>", ">>") } else { (">>", "?>") }
+  if ctx.fwd_callp.contains(here + place) { return }
+  ctx.fwd_callp.set(here + place, true)
+  if ctx.fwd_callp.contains(there + place) { ctx.fwd_callp_list.push(SIG_NO_PARAM.to_string() + ">" + place + call_tail) }
+}
+
+///|
+let SIG_NO_PARAM : Int = 9999
 
 ///|
 fn sig_format_call_desc_mode(
@@ -5565,6 +5621,7 @@ fn sig_format_call_desc_mode(
   let mut pending_fwd_pidx_opt : Option[Array[Int]] = None
   let mut pending_fwd_slot_opt : Option[Array[String]] = None
   let mut pending_aux_opt : Option[Array[(Int, String, String)]] = None
+  let mut lost_slots_opt : Option[Array[String]] = None
   let push_aux = fn(ak : Int, lhs : String, sk : String) -> Unit {
     match pending_aux_opt {
       Some(a) => a.push((ak, lhs, sk))
@@ -5732,10 +5789,17 @@ fn sig_format_call_desc_mode(
     } else if sig_is_trivial_value_expr(inner) {
       skip_callable_extract = true
     }
+    ctx.lost = skip_callable_extract && !sig_is_trivial_value_expr(inner)
     if !skip_callable_extract {
       let ctargets : Array[String] = []
       let cfwd : Array[Int] = []
+      ctx.outer_param = false
       let _ = sig_extract_callable_targets(inner, bound, ctx, ctargets, cfwd)
+      // Known in part: `$fp` stands for the rest.
+      if ctx.lost && (ctargets.length() > 0 || cfwd.length() > 0) {
+        ctx.lost = false
+        ctargets.push("$fp")
+      }
       let mut fi = 0
       while fi < cfwd.length() {
         match pending_fwd_pidx_opt {
@@ -5758,6 +5822,7 @@ fn sig_format_call_desc_mode(
         ti = ti + 1
       }
     }
+    if ctx.lost { match lost_slots_opt { Some(ls) => ls.push(slot_key); None => lost_slots_opt = Some([slot_key]) } }
     i = i + 1
   }
   let pos_str = sig_small_int_str(pos_count)
@@ -5781,7 +5846,7 @@ fn sig_format_call_desc_mode(
     }
     None => ()
   }
-  if named_opt is None && cb_bindings_opt is None && pending_fwd_pidx_opt is None {
+  if named_opt is None && cb_bindings_opt is None && pending_fwd_pidx_opt is None && lost_slots_opt is None && pending_aux_opt is None {
     return target + "@" + pos_str
   }
   let call_tail = match named_opt {
@@ -5799,6 +5864,11 @@ fn sig_format_call_desc_mode(
       }
       tail_sb.to_string()
     }
+  }
+  if target != "?" && (ctx.param_idx.length() > 0 || ctx.local_callables.length() > 0) {
+    if pending_aux_opt is Some(aux) { for item in aux { if item.0 <= 2 { sig_note_handed(ctx, target, item.2, call_tail, false) } } }
+    if pending_fwd_slot_opt is Some(slots) { for slot in slots { sig_note_handed(ctx, target, slot, call_tail, false) } }
+    if lost_slots_opt is Some(slots) { for slot in slots { sig_note_handed(ctx, target, slot, call_tail, true) } }
   }
   match pending_fwd_pidx_opt {
     Some(pending_fwd_pidx) =>
@@ -6742,8 +6812,7 @@ fn sig_collect_expr_deps(
               match ctx.param_callable.get(pidx) {
                 Some(true) => {
                   ctx.direct_callp.set(pidx, true)
-                  sig_record_cb_param_args(ctx, [ctx.cur_fn_key + "|" + sig_small_int_str(pidx)], args, bound)
-                  cbarg_k = true
+                  cbarg_k = sig_record_cb_param_args(ctx, [ctx.cur_fn_key + "|" + sig_small_int_str(pidx)], args, bound)
                 }
                 Some(false) => {
                   has_known_target = true
@@ -6796,8 +6865,7 @@ fn sig_collect_expr_deps(
                   let psrcs = sig_entry_all_param_srcs(entry, ctx)
                   if psrcs.length() > 0 {
                     sig_mark_param_srcs_direct_call(psrcs, ctx)
-                    sig_record_cb_param_args(ctx, psrcs, args, bound)
-                    if entry.targets.length() == 0 { cbarg_k = true }
+                    cbarg_k = sig_record_cb_param_args(ctx, psrcs, args, bound) && entry.targets.length() == 0 && entry.whole
                   }
                   if entry.targets.length() > 0 {
                     if entry.exact || entry.slot_key != "" {
@@ -7007,6 +7075,7 @@ fn sig_collect_expr_deps(
                       loop_level: ctx.loop_fp_dirty.length(),
                       targets: [ck],
                       exact: false,
+                      whole: false,
                       slot_key: "",
                       cslots: [ck],
                       cslot_unknown: false,
@@ -7544,6 +7613,7 @@ fn sig_empty_local_let_eval() -> SigLocalLetEval {
   SigLocalLetEval::{
     targets: [],
     exact: false,
+    whole: false,
     cslots: [],
     cslot_unknown: false,
     param_srcs: [],
@@ -7563,6 +7633,7 @@ fn sig_unpack_fallback_eval(ev : SigLocalLetEval, ctx : SigDepCtx) -> SigLocalLe
   SigLocalLetEval::{
     targets: targets,
     exact: false,
+    whole: ev.whole,
     cslots: [],
     cslot_unknown: true,
     param_srcs: sig_writable_strs(ev.param_srcs, ctx.empty_strs),
@@ -7826,6 +7897,7 @@ fn sig_merge_local_let_eval(a : SigLocalLetEval, b : SigLocalLetEval) -> SigLoca
   SigLocalLetEval::{
     targets: targets,
     exact: a.exact && b.exact,
+    whole: a.whole && b.whole,
     cslots: cslots,
     cslot_unknown: a.cslot_unknown || b.cslot_unknown,
     param_srcs: param_srcs,
@@ -8083,6 +8155,7 @@ fn sig_collect_and_eval_tuple_rhs(
             SigLocalLetEval::{
               targets: fb.targets,
               exact: false,
+              whole: fb.whole,
               cslots: [],
               cslot_unknown: true,
               param_srcs: ps,
