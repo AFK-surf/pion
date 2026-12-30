@@ -1392,6 +1392,15 @@ EOF
     exit 1
   fi
 fi
+# R18-3: On Linux/macOS, `[link.test] search_paths=["lib"], libs=["payload"]` must NOT reject
+# creating a NEW output with a non-existent foreign-platform name like `lib/payload.lib`.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  if [ ! -e "$LIB_PKG/lib/payload.lib" ]; then
+    PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run --json -o "$LIB_PKG/lib/payload.lib" "$LIB_PKG" > "$TMP/lib_foreign_new.json"
+    [ -x "$LIB_PKG/lib/payload.lib" ]
+    rm -f "$LIB_PKG/lib/payload.lib"
+  fi
+fi
 }
 
 shared_cache() {
@@ -2083,16 +2092,6 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   cmp -s "$TMP/bare_libfixture.a.orig" "$BARE_LIB_DIR/libfixture.a"
 fi
 
-# R18-3: On Linux/macOS, `[link.test] search_paths=["lib"], libs=["payload"]` must NOT reject
-# creating a NEW output with a non-existent foreign-platform name like `lib/payload.lib`.
-if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
-  if [ ! -e "$LIB_PKG/lib/payload.lib" ]; then
-    PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run --json -o "$LIB_PKG/lib/payload.lib" "$LIB_PKG" > "$TMP/lib_foreign_new.json"
-    [ -x "$LIB_PKG/lib/payload.lib" ]
-    rm -f "$LIB_PKG/lib/payload.lib"
-  fi
-fi
-
 # R16-3: Macro-constructed `.incbin` (`#define GAS_OP(x) "." #x`) must also be caught via
 # `cc -E` adjacent-string folding so updating the embedded blob invalidates warm CAS builds.
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
@@ -2612,7 +2611,7 @@ late_value() { # <dep> <want>: `run`, `build` and `test` see it
     # Each command has a cache of its own, so none uses what another compiled.
     export PION_CACHE_DIR="$TMP/cas_late_$1_$_cmd"
     case $_cmd in
-      build) "$PIONC" build -o "$TMP/late_bin" "$TMP/late_$1_app" > "$TMP/late.out" 2>&1 && "$TMP/late_bin" >> "$TMP/late.out" ;;
+      build) "$PIONC" build -o "$TMP/late_bin_$1_$_cmd" "$TMP/late_$1_app" > "$TMP/late.out" 2>&1 && "$TMP/late_bin_$1_$_cmd" >> "$TMP/late.out" ;;
       *) "$PIONC" $_cmd "$TMP/late_$1_app" > "$TMP/late.out" 2>&1 ;;
     esac || { cat "$TMP/late.out" >&2; exit 1; }
     grep -q "opt $2" "$TMP/late.out" || {
@@ -2622,14 +2621,20 @@ late_value() { # <dep> <want>: `run`, `build` and `test` see it
     }
   done
 }
-(
+late_path_case() (
+  TMP="$TMP_DIR/late_path"
+  mkdir -p "$TMP"
   export PION_DEP_CACHE_DIR="$TMP/late_deps"
   late_lib "$TMP/late_lib" path_dep
   late_app path_dep 'path_dep = { path = "../late_lib" }'
   late_value path_dep 7
   printf '#define OPT 5\n' > "$TMP/late_lib/opt.h"
   late_value path_dep 5
-
+)
+late_git_case() (
+  TMP="$TMP_DIR/late_git"
+  mkdir -p "$TMP"
+  export PION_DEP_CACHE_DIR="$TMP/late_deps"
   late_git() { git -c user.email=test@example.com -c user.name=Test -C "$TMP/late_repo" "$@"; }
   late_lib "$TMP/late_repo" git_dep
   late_git init -q
@@ -2643,12 +2648,12 @@ allow_deps = [\"git_dep\"]"
     late_value git_dep "$_opt"
   done
 )
-
-# The compiler, not `pionc`, says where it looks: a header that turns up in an
-# earlier directory of `CPATH` is seen too.
-(
-  export CPATH="$TMP/cpath1:$TMP/cpath2"
+late_env_case() (
+  # The compiler, not `pionc`, says where it looks: a header that turns up in an
+  # earlier directory of `CPATH` is seen too.
+  TMP="$TMP_DIR/late_env_tmp"
   mkdir -p "$TMP/cpath1" "$TMP/cpath2"
+  export CPATH="$TMP/cpath1:$TMP/cpath2"
   late_lib "$TMP/late_env" env_dep
   printf '#include <opt_env.h>\nint c_env_dep(void) { return OPT; }\n' > "$TMP/late_env/opt.c"
   late_app env_dep 'env_dep = { path = "../late_env" }'
@@ -2657,24 +2662,163 @@ allow_deps = [\"git_dep\"]"
   printf '#define OPT 5\n' > "$TMP/cpath1/opt_env.h"
   late_value env_dep 5
 )
+run_late_subcases() (
+  _lc_max="$(nr_group_max)"
+  if [ "$_lc_max" -le 1 ]; then
+    late_path_case
+    late_git_case
+    late_env_case
+    return 0
+  fi
+  _lc_pids=""
+  _lc_names=""
+  _lc_running=0
+  _lc_rc=0
+  _lc_cleanup() {
+    for _p in $_lc_pids; do kill "$_p" 2>/dev/null || true; done
+    for _p in $_lc_pids; do wait "$_p" 2>/dev/null || true; done
+  }
+  _lc_reap_one() {
+    set -- $_lc_pids
+    _p="$1"
+    shift
+    _lc_pids="$*"
+    set -- $_lc_names
+    _n="$1"
+    shift
+    _lc_names="$*"
+    _st=0
+    wait "$_p" || _st=$?
+    _lc_running=$((_lc_running - 1))
+    [ -f "$TMP_DIR/${_n}.log" ] && cat "$TMP_DIR/${_n}.log"
+    _code="$(cat "$TMP_DIR/${_n}.rc" 2>/dev/null || echo missing)"
+    if [ "$_st" -ne 0 ] || [ "$_code" != "0" ]; then
+      echo "FAIL: test_norun_and_dep_cache $_n (wait=$_st, status=$_code)" >&2
+      _lc_rc=1
+    fi
+  }
+  trap '_lc_cleanup' EXIT
+  trap '_lc_cleanup; exit 1' HUP INT TERM
+  for _lc_fn in late_git_case late_path_case late_env_case; do
+    while [ "$_lc_running" -ge "$_lc_max" ]; do
+      _lc_reap_one
+    done
+    (
+      set -eu
+      _lc_rc_file="$TMP_DIR/${_lc_fn}.rc"
+      trap 'echo $? > "$_lc_rc_file"' EXIT
+      trap 'exit 1' HUP INT TERM
+      ( "$_lc_fn" )
+    ) >"$TMP_DIR/${_lc_fn}.log" 2>&1 &
+    _lc_pids="${_lc_pids:+$_lc_pids }$!"
+    _lc_names="${_lc_names:+$_lc_names }$_lc_fn"
+    _lc_running=$((_lc_running + 1))
+  done
+  while [ "$_lc_running" -gt 0 ]; do
+    _lc_reap_one
+  done
+  trap - EXIT HUP INT TERM
+  return "$_lc_rc"
+)
+run_late_subcases
 }
 
-# Keep every cold/warm sequence together. The first group uses PKG1 and
-# the git fixture. The second reuses LIB_PKG and the two payload objects.
-package_cases() {
-  TMP="$TMP_DIR"
+nr_group_max() {
+  if [ -n "${PION_E2E_GROUP_JOBS:-}" ]; then
+    echo "$PION_E2E_GROUP_JOBS"
+    return 0
+  fi
+  if [ "$(uname -s)" = Darwin ]; then
+    _n="$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)"
+    _m=3
+  else
+    _n="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    _m=2
+  fi
+  [ "$_n" -lt "$_m" ] && _m="$_n"
+  [ "$_m" -ge 1 ] || _m=1
+  echo "$_m"
+}
+
+run_groups() {
+  _rg_max="$(nr_group_max)"
+  if [ "$_rg_max" -le 1 ]; then
+    for _rg_fn in "$@"; do
+      _rg_dir="$TMP_DIR/grp_${_rg_fn}"
+      mkdir -p "$_rg_dir/cas"
+      (
+        TMP_DIR="$_rg_dir"
+        TMP="$_rg_dir"
+        export PION_CACHE_DIR="$_rg_dir/cas"
+        "$_rg_fn"
+      )
+    done
+    return 0
+  fi
+  _rg_pids=""
+  _rg_names=""
+  _rg_running=0
+  _rg_rc=0
+  _rg_cleanup() {
+    for _p in $_rg_pids; do kill "$_p" 2>/dev/null || true; done
+    for _p in $_rg_pids; do wait "$_p" 2>/dev/null || true; done
+  }
+  trap '_rg_cleanup; rm -rf "$TMP_DIR"' EXIT
+  trap '_rg_cleanup; exit 1' HUP INT TERM
+  _rg_reap_one() {
+    set -- $_rg_pids
+    _r_pid="$1"
+    shift
+    _rg_pids="$*"
+    set -- $_rg_names
+    _r_name="$1"
+    shift
+    _rg_names="$*"
+    _r_st=0
+    wait "$_r_pid" || _r_st=$?
+    _rg_running=$((_rg_running - 1))
+    [ -f "$TMP_DIR/grp_${_r_name}.log" ] && cat "$TMP_DIR/grp_${_r_name}.log"
+    _r_code="$(cat "$TMP_DIR/grp_${_r_name}.rc" 2>/dev/null || echo missing)"
+    if [ "$_r_st" -ne 0 ] || [ "$_r_code" != "0" ]; then
+      echo "FAIL: test_norun_and_dep_cache group $_r_name (wait=$_r_st, status=$_r_code)" >&2
+      _rg_rc=1
+    fi
+  }
+  for _rg_fn in "$@"; do
+    while [ "$_rg_running" -ge "$_rg_max" ]; do
+      _rg_reap_one
+    done
+    _rg_dir="$TMP_DIR/grp_${_rg_fn}"
+    mkdir -p "$_rg_dir/cas"
+    (
+      set -eu
+      TMP_DIR="$_rg_dir"
+      TMP="$_rg_dir"
+      export PION_CACHE_DIR="$_rg_dir/cas"
+      _rg_rc_file="${_rg_dir}.rc"
+      trap 'echo $? > "$_rg_rc_file"' EXIT
+      trap 'exit 1' HUP INT TERM
+      ( "$_rg_fn" )
+    ) >"$TMP_DIR/grp_${_rg_fn}.log" 2>&1 &
+    _rg_pids="${_rg_pids:+$_rg_pids }$!"
+    _rg_names="${_rg_names:+$_rg_names }$_rg_fn"
+    _rg_running=$((_rg_running + 1))
+  done
+  while [ "$_rg_running" -gt 0 ]; do
+    _rg_reap_one
+  done
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap - HUP INT TERM
+  return "$_rg_rc"
+}
+
+# Keep every cold/warm sequence together:
+# - pkg_core_group: no_run -> shared_cache -> testbin_restore (shares PKG1, WS, APP_GIT, REG_REPO, P_GOOD, P_BAD)
+# - link_inputs (now incl. R18-3), link_invalidation, c_objects, link_directives, late_c_inputs are independent.
+pkg_core_group() {
   no_run
   shared_cache
   testbin_restore
-  link_directives
-  c_objects
-}
-
-link_cases() {
-  TMP="$TMP_DIR"
-  late_c_inputs
-  link_inputs
-  link_invalidation
 }
 
 PAYLOAD_DIR="$TMP_DIR/payload"
@@ -2683,5 +2827,5 @@ printf 'int payload_val(void) { return 7; }\n' > "$PAYLOAD_DIR/payload7.c"
 printf 'int payload_val(void) { return 8; }\n' > "$PAYLOAD_DIR/payload8.c"
 cc -c "$PAYLOAD_DIR/payload7.c" -o "$PAYLOAD_DIR/payload7.o"
 cc -c "$PAYLOAD_DIR/payload8.c" -o "$PAYLOAD_DIR/payload8.o"
-e2e_pair package_cases link_cases
+run_groups pkg_core_group link_invalidation link_inputs c_objects link_directives late_c_inputs
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
