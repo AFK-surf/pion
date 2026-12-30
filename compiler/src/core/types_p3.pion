@@ -280,7 +280,11 @@ fn check_variant_ctor(
       if env.in_default_arg && has_qual_sep(resolved_enum) {
         let qpe = split_qual_name(resolved_enum)
         match lookup_imported_pkg_transitive(tc, qpe.prefix) {
-          Some(ipkg) => ipkg.tc.enums.get(qpe.name)
+          Some(ipkg) =>
+            match ipkg.tc.enums.get(qpe.name) {
+              Some(ei) => Some(qualify_enum_info_cached(ipkg.tc, ipkg.name, qpe.name, ei))
+              None => None
+            }
           None => None
         }
       } else {
@@ -6350,20 +6354,7 @@ fn into_ty_has_variant(tc : TypeChecker, t : Ty, vname : String) -> Bool {
     TOption(_) => vname == "Some" || vname == "None"
     TResult(_, _) => vname == "Ok" || vname == "Err"
     TEnum(ename, _) => {
-      let einfo_opt : Option[EnumInfo] = match tc.enums.get(ename) {
-        Some(ei) => Some(ei)
-        None =>
-          if has_qual_sep(ename) {
-            let qpe = split_qual_name(ename)
-            match lookup_imported_pkg_transitive(tc, qpe.prefix) {
-              Some(ipkg) => ipkg.tc.enums.get(qpe.name)
-              None => None
-            }
-          } else {
-            None
-          }
-      }
-      match einfo_opt {
+      match tc_lookup_enum_info_qualified(tc, ename) {
         Some(einfo) => {
           let mut vi = 0
           while vi < einfo.variants.length() {
@@ -14283,6 +14274,22 @@ fn check_expr_dyn_coerce(
     Some(TDynTrait(tname)) =>
       match ty {
         TDynTrait(_) | TError | TNever => ty
+        TParam(tp) => {
+          tc_err(
+            tc,
+            expr_span(expr),
+            "E_TRAIT_NOT_IMPLEMENTED",
+            "type parameter `" +
+            tp +
+            "` cannot be coerced to `dyn " +
+            tname +
+            "`",
+            "concrete type implementing `" + tname + "`",
+            tp,
+            "use a concrete type implementing `" + tname + "` or accept `dyn " + tname + "` directly",
+          )
+          TError
+        }
         _ if ty_holds_scope(ty) => {
           tc_err_scope_escape(tc, expr_span(expr), "`dyn " + tname + "` cannot hold a `Scope`", ty_to_string(ty), SCOPE_ESCAPE_CARRY_FIX)
           TError
@@ -14312,7 +14319,7 @@ fn check_expr_dyn_coerce(
               add_missing_impl_edit(tc, tname, ty)
             }
             let held = match ty { TOption(t) | TResult(t, _) => t; _ => TError }
-            if tc.impls.contains(impl_key_of(tname, ty_base_name(held))) { tc_sources(tc, env, expr, held, had=ty) }
+            if !(held is TParam(_)) && tc.impls.contains(impl_key_of(tname, ty_base_name(held))) { tc_sources(tc, env, expr, held, had=ty) }
             TError
           }
         }

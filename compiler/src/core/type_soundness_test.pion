@@ -1,0 +1,519 @@
+///|
+/// Regression tests for type system soundness and cross-package visibility invariants:
+/// 1. Trait `impl` parameter and return type invariance (no `Never` unsoundness).
+/// 2. `dyn TraitA` vs `dyn TraitB` vtable separation (`Array`/`FixedArray`/`ImmArray`/`as`).
+/// 3. Generic type parameter `T` never colliding with same-named `struct T` in `dyn` coercion.
+/// 4. Cross-package private `enum` qualification and visibility in `.Variant` and `match`.
+/// 5. Structural `Eq` signature check (type parameter named `Bool` cannot spoof `Bool`).
+/// 6. Cross-package private function-typed struct field call rejected with `E_PRIVATE_FIELD`.
+
+///|
+fn ts_check(src : String) -> CheckedPackage {
+  check_source_files_with_imports("app", ["main.pion"], [src], [], true)
+}
+
+///|
+fn ts_has_code(diags : Array[Diagnostic], code : String) -> Bool {
+  let mut i = 0
+  while i < diags.length() {
+    if diags[i].code == code {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+test "soundness 1: trait impl param and return types are invariant (no Never transmute)" {
+  // 1a. Parameter variance: `Never` must not match `UserId` (would allow safe transmute).
+  let bad_param =
+  "struct UserId { raw : Int }\n" +
+  "struct OrderId { raw : Int }\n" +
+  "trait Conv { convert(self : Self, u : UserId) -> OrderId }\n" +
+  "struct Bad {}\n" +
+  "impl Conv for Bad {\n" +
+  "  fn convert(self : Bad, u : Never) -> OrderId { u }\n" +
+  "}\n"
+  let r1a = ts_check(bad_param)
+  assert_true(
+    ts_has_code(r1a.diagnostics, "E_TRAIT_METHOD_SIGNATURE"),
+    "impl Never param must fail E_TRAIT_METHOD_SIGNATURE: " + check_result_to_json(r1a.diagnostics),
+  )
+
+  // 1b. Nested parameter variance: `ImmArray[Never]` must not match `ImmArray[Int]`.
+  let bad_nested_param =
+  "trait TakeArr { take(self : Self, xs : ImmArray[Int]) -> Int }\n" +
+  "struct S {}\n" +
+  "impl TakeArr for S {\n" +
+  "  fn take(self : S, xs : ImmArray[Never]) -> Int { xs.length() }\n" +
+  "}\n"
+  let r1b = ts_check(bad_nested_param)
+  assert_true(
+    ts_has_code(r1b.diagnostics, "E_TRAIT_METHOD_SIGNATURE"),
+    "impl ImmArray[Never] param must fail E_TRAIT_METHOD_SIGNATURE: " + check_result_to_json(r1b.diagnostics),
+  )
+
+  // 1c. Function-typed parameter variance: `() -> Never` must not match `() -> Int`.
+  let bad_fn_param =
+  "trait TakeFn { run(self : Self, f : () -> Int) -> Int }\n" +
+  "struct S {}\n" +
+  "impl TakeFn for S {\n" +
+  "  fn run(self : S, f : () -> Never) -> Int { f() }\n" +
+  "}\n"
+  let r1c = ts_check(bad_fn_param)
+  assert_true(
+    ts_has_code(r1c.diagnostics, "E_TRAIT_METHOD_SIGNATURE"),
+    "impl () -> Never param must fail E_TRAIT_METHOD_SIGNATURE: " + check_result_to_json(r1c.diagnostics),
+  )
+
+  // 1d. Return type variance: `Never` must not match `Double` (vtable/ABI mismatch).
+  let bad_ret_double =
+  "trait Calc { calc(self : Self) -> Double }\n" +
+  "struct S {}\n" +
+  "impl Calc for S {\n" +
+  "  fn calc(self : S) -> Never { panic(\"boom\") }\n" +
+  "}\n"
+  let r1d = ts_check(bad_ret_double)
+  assert_true(
+    ts_has_code(r1d.diagnostics, "E_TRAIT_METHOD_SIGNATURE"),
+    "impl Never return for Double must fail E_TRAIT_METHOD_SIGNATURE: " + check_result_to_json(r1d.diagnostics),
+  )
+
+  // 1e. Return type variance: `Never` must not match large sret struct.
+  let bad_ret_struct =
+  "struct Big { a : Int; b : Int; c : Int; d : Int }\n" +
+  "trait MakeBig { make(self : Self) -> Big }\n" +
+  "struct S {}\n" +
+  "impl MakeBig for S {\n" +
+  "  fn make(self : S) -> Never { panic(\"boom\") }\n" +
+  "}\n"
+  let r1e = ts_check(bad_ret_struct)
+  assert_true(
+    ts_has_code(r1e.diagnostics, "E_TRAIT_METHOD_SIGNATURE"),
+    "impl Never return for Big struct must fail E_TRAIT_METHOD_SIGNATURE: " + check_result_to_json(r1e.diagnostics),
+  )
+
+  // 1f. Positive: exact matching signatures (including Never matching Never) pass.
+  let ok_src =
+  "struct UserId { raw : Int }\n" +
+  "struct OrderId { raw : Int }\n" +
+  "trait Conv {\n" +
+  "  convert(self : Self, u : UserId) -> OrderId\n" +
+  "  abort(self : Self) -> Never\n" +
+  "}\n" +
+  "struct Good {}\n" +
+  "impl Conv for Good {\n" +
+  "  fn convert(self : Good, u : UserId) -> OrderId { OrderId::{ raw: u.raw } }\n" +
+  "  fn abort(self : Good) -> Never { panic(\"halt\") }\n" +
+  "}\n"
+  let r1_ok = ts_check(ok_src)
+  assert_true(
+    r1_ok.diagnostics.length() == 0,
+    "exact trait impl should pass: " + check_result_to_json(r1_ok.diagnostics),
+  )
+}
+
+///|
+test "soundness 2: dyn TraitA cannot coerce to dyn TraitB in arrays or as-casts" {
+  let base =
+  "trait TraitA { a(self : Self) -> Int }\n" +
+  "trait TraitB { b(self : Self) -> String }\n" +
+  "struct ImplA { n : Int }\n" +
+  "struct ImplB { s : String }\n" +
+  "impl TraitA for ImplA { fn a(self : ImplA) -> Int { self.n } }\n" +
+  "impl TraitB for ImplB { fn b(self : ImplB) -> String { self.s } }\n"
+
+  // 2a. Array[dyn TraitB] = [x] where x : dyn TraitA
+  let r2a = ts_check(
+    base +
+    "fn bad_arr(x : dyn TraitA) -> Array[dyn TraitB] {\n" +
+    "  let xs : Array[dyn TraitB] = [x]\n" +
+    "  xs\n" +
+    "}\n",
+  )
+  assert_true(
+    ts_has_code(r2a.diagnostics, "E_TYPE_MISMATCH"),
+    "Array[dyn TraitB] = [dyn TraitA] must fail E_TYPE_MISMATCH: " + check_result_to_json(r2a.diagnostics),
+  )
+
+  // 2b. FixedArray[dyn TraitB] = [x]
+  let r2b = ts_check(
+    base +
+    "fn bad_fixed(x : dyn TraitA) -> FixedArray[dyn TraitB] {\n" +
+    "  let xs : FixedArray[dyn TraitB] = [x]\n" +
+    "  xs\n" +
+    "}\n",
+  )
+  assert_true(
+    ts_has_code(r2b.diagnostics, "E_TYPE_MISMATCH"),
+    "FixedArray[dyn TraitB] = [dyn TraitA] must fail E_TYPE_MISMATCH: " + check_result_to_json(r2b.diagnostics),
+  )
+
+  // 2c. ImmArray[dyn TraitB] = [x]
+  let r2c = ts_check(
+    base +
+    "fn bad_imm(x : dyn TraitA) -> ImmArray[dyn TraitB] {\n" +
+    "  let xs : ImmArray[dyn TraitB] = [x]\n" +
+    "  xs\n" +
+    "}\n",
+  )
+  assert_true(
+    ts_has_code(r2c.diagnostics, "E_TYPE_MISMATCH"),
+    "ImmArray[dyn TraitB] = [dyn TraitA] must fail E_TYPE_MISMATCH: " + check_result_to_json(r2c.diagnostics),
+  )
+
+  // 2d. x as dyn TraitB where x : dyn TraitA
+  let r2d = ts_check(
+    base +
+    "fn bad_as(x : dyn TraitA) -> String {\n" +
+    "  let y = x as dyn TraitB\n" +
+    "  y.b()\n" +
+    "}\n",
+  )
+  assert_true(
+    ts_has_code(r2d.diagnostics, "E_TYPE_MISMATCH"),
+    "dyn TraitA as dyn TraitB must fail E_TYPE_MISMATCH: " + check_result_to_json(r2d.diagnostics),
+  )
+
+  // 2e. Direct let binding `let y : dyn TraitB = x`
+  let r2e = ts_check(
+    base +
+    "fn bad_let(x : dyn TraitA) -> dyn TraitB {\n" +
+    "  let y : dyn TraitB = x\n" +
+    "  y\n" +
+    "}\n",
+  )
+  assert_true(
+    ts_has_code(r2e.diagnostics, "E_TYPE_MISMATCH"),
+    "let y : dyn TraitB = dyn TraitA must fail E_TYPE_MISMATCH: " + check_result_to_json(r2e.diagnostics),
+  )
+
+  // 2f. Positive: same trait and concrete impls still work in Array/FixedArray/ImmArray/as.
+  let r2_ok = ts_check(
+    base +
+    "fn good(x : dyn TraitA, y : dyn TraitB) -> Int {\n" +
+    "  let a1 : Array[dyn TraitA] = [x, ImplA::{ n: 1 }]\n" +
+    "  let a2 : FixedArray[dyn TraitB] = [y, ImplB::{ s: \"hi\" }]\n" +
+    "  let a3 : ImmArray[dyn TraitB] = [ImplB::{ s: \"ok\" }, y]\n" +
+    "  let z = y as dyn TraitB\n" +
+    "  a1[0].a() + a2[0].b().length() + a3[0].b().length() + z.b().length()\n" +
+    "}\n",
+  )
+  assert_true(
+    r2_ok.diagnostics.length() == 0,
+    "valid dyn coercions should pass: " + check_result_to_json(r2_ok.diagnostics),
+  )
+}
+
+///|
+test "soundness 3: generic T must not collide with same-named struct T in dyn coercion" {
+  let base =
+  "trait Show { show(self : Self) -> String }\n" +
+  "struct T { s : String }\n" +
+  "impl Show for T { fn show(self : T) -> String { self.s } }\n"
+
+  // 3a. Direct return coercion
+  let r3a = ts_check(
+    base +
+    "fn coerce[T](x : T) -> dyn Show { x }\n",
+  )
+  assert_true(
+    ts_has_code(r3a.diagnostics, "E_TRAIT_NOT_IMPLEMENTED"),
+    "generic T -> dyn Show must fail E_TRAIT_NOT_IMPLEMENTED: " + check_result_to_json(r3a.diagnostics),
+  )
+
+  // 3b. Explicit `as dyn Show`
+  let r3b = ts_check(
+    base +
+    "fn coerce_as[T](x : T) -> dyn Show { x as dyn Show }\n",
+  )
+  assert_true(
+    ts_has_code(r3b.diagnostics, "E_TRAIT_NOT_IMPLEMENTED"),
+    "generic T as dyn Show must fail E_TRAIT_NOT_IMPLEMENTED: " + check_result_to_json(r3b.diagnostics),
+  )
+
+  // 3c. Array literal element coercion
+  let r3c = ts_check(
+    base +
+    "fn coerce_arr[T](x : T) -> Array[dyn Show] { [x] }\n",
+  )
+  assert_true(
+    ts_has_code(r3c.diagnostics, "E_TRAIT_NOT_IMPLEMENTED"),
+    "[generic T] as Array[dyn Show] must fail E_TRAIT_NOT_IMPLEMENTED: " + check_result_to_json(r3c.diagnostics),
+  )
+
+  // 3d. Positive: concrete struct T still coerces to dyn Show.
+  let r3_ok = ts_check(
+    base +
+    "fn concrete_ok(x : T) -> dyn Show { x }\n",
+  )
+  assert_true(
+    r3_ok.diagnostics.length() == 0,
+    "concrete struct T -> dyn Show should pass: " + check_result_to_json(r3_ok.diagnostics),
+  )
+}
+
+///|
+test "soundness 4: cross-package private enum visibility and payload qualification (cold + stub)" {
+  let dep_src =
+  "pub struct Payload { pub secret : Int }\n" +
+  "enum Secret { Wrap(Payload); Empty }\n" +
+  "pub struct Carrier { pub s : Secret }\n" +
+  "enum Align { Center }\n" +
+  "pub struct Live { pub code : Int }\n" +
+  "#into pub fn Live::of_align(a : Align) -> Live { match a { Center => Live::{ code: 1 } } }\n" +
+  "pub fn hold(into l : Live) -> Live { l }\n" +
+  "pub fn show(l : Live = hold(.Center)) -> Int { l.code }\n" +
+  "pub enum PubWrap { Hold(Payload) }\n" +
+  "pub fn leak() -> Secret { Secret::Wrap(Payload::{ secret: 42 }) }\n" +
+  "pub fn leak_opt() -> Option[Secret] { Some(Secret::Wrap(Payload::{ secret: 42 })) }\n" +
+  "pub fn make_carrier() -> Carrier { Carrier::{ s: Secret::Wrap(Payload::{ secret: 42 }) } }\n" +
+  "pub fn take(s : Secret) -> Int { match s { Wrap(p) => p.secret; Empty => 0 } }\n" +
+  "pub fn take_default(s : Secret = .Wrap(Payload::{ secret: 7 })) -> Int { match s { Wrap(p) => p.secret; Empty => 0 } }\n" +
+  "pub fn make_pub() -> PubWrap { PubWrap::Hold(Payload::{ secret: 99 }) }\n"
+
+  let dep_cr = check_source_files_with_imports("dep", ["lib.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, "dep clean: " + check_result_to_json(dep_cr.diagnostics))
+
+  let stub_txt = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  assert_true(stub_txt.length() > 0, "dep stub non-empty")
+  let stub_cr = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_txt], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, "dep stub clean: " + check_result_to_json(stub_cr.diagnostics))
+
+  let imp_list : Array[(String, CheckedPackage)] = [("cold", dep_cr), ("stub", stub_cr)]
+  let mut ii = 0
+  while ii < imp_list.length() {
+    let (mode, imp_cr) = imp_list[ii]
+    let imp = [ImportedPkg::{ name: "dep", tc: imp_cr.tc }]
+
+    // 4a. Leading-dot `.Wrap(...)` constructing cross-package private enum must fail E_PRIVATE_SYMBOL.
+    let bad_dot =
+    "import \"dep\"\n" +
+    "struct Payload { name : String }\n" +
+    "fn main() -> Int { dep::take(.Wrap(Payload::{ name: \"fake\" })) }\n"
+    let r4a = check_source_files_with_imports("app", ["main.pion"], [bad_dot], imp, true)
+    assert_true(
+      ts_has_code(r4a.diagnostics, "E_PRIVATE_SYMBOL"),
+      mode + " .Wrap on private enum must fail E_PRIVATE_SYMBOL: " + check_result_to_json(r4a.diagnostics),
+    )
+
+    // 4b. Unqualified `match` destructuring cross-package private enum must fail E_PRIVATE_SYMBOL
+    //     and must NOT confuse `dep::Payload` with local `Payload`.
+    let bad_match =
+    "import \"dep\"\n" +
+    "struct Payload { name : String }\n" +
+    "fn main() -> String {\n" +
+    "  match dep::leak() {\n" +
+    "    Wrap(p) => p.name\n" +
+    "    Empty => \"\"\n" +
+    "  }\n" +
+    "}\n"
+    let r4b = check_source_files_with_imports("app", ["main.pion"], [bad_match], imp, true)
+    assert_true(
+      ts_has_code(r4b.diagnostics, "E_PRIVATE_SYMBOL"),
+      mode + " match Wrap on private enum must fail E_PRIVATE_SYMBOL: " + check_result_to_json(r4b.diagnostics),
+    )
+    assert_true(
+      ts_has_code(r4b.diagnostics, "E_TYPE_MISMATCH") &&
+      str_contains(check_result_to_json(r4b.diagnostics), "dep::Payload"),
+      mode + " match Wrap payload must stay dep::Payload (no .name field): " + check_result_to_json(r4b.diagnostics),
+    )
+
+    // 4c. Public enum variant payload must stay qualified (`dep::Payload`, never local `Payload`).
+    let bad_pub_mix =
+    "import \"dep\"\n" +
+    "struct Payload { name : String }\n" +
+    "fn main() -> String {\n" +
+    "  match dep::make_pub() {\n" +
+    "    Hold(p) => p.name\n" +
+    "  }\n" +
+    "}\n"
+    let r4c = check_source_files_with_imports("app", ["main.pion"], [bad_pub_mix], imp, true)
+    assert_true(
+      ts_has_code(r4c.diagnostics, "E_TYPE_MISMATCH") &&
+      str_contains(check_result_to_json(r4c.diagnostics), "dep::Payload"),
+      mode + " public enum payload must stay dep::Payload: " + check_result_to_json(r4c.diagnostics),
+    )
+
+    // 4d. `is`, `if let`, or-pattern, and nested pattern on cross-package private enum must fail E_PRIVATE_SYMBOL.
+    let bad_is =
+    "import \"dep\"\n" +
+    "fn main() -> Bool { dep::leak() is Empty }\n"
+    let r4d_is = check_source_files_with_imports("app", ["main.pion"], [bad_is], imp, true)
+    assert_true(
+      ts_has_code(r4d_is.diagnostics, "E_PRIVATE_SYMBOL"),
+      mode + " `is` pattern on private enum must fail E_PRIVATE_SYMBOL: " + check_result_to_json(r4d_is.diagnostics),
+    )
+
+    let bad_iflet =
+    "import \"dep\"\n" +
+    "fn main() -> Int { if let Wrap(p) = dep::leak() { p.secret } else { 0 } }\n"
+    let r4d_iflet = check_source_files_with_imports("app", ["main.pion"], [bad_iflet], imp, true)
+    assert_true(
+      ts_has_code(r4d_iflet.diagnostics, "E_PRIVATE_SYMBOL"),
+      mode + " `if let` pattern on private enum must fail E_PRIVATE_SYMBOL: " + check_result_to_json(r4d_iflet.diagnostics),
+    )
+
+    let bad_or =
+    "import \"dep\"\n" +
+    "fn main() -> Int { match dep::leak() { Wrap(_) | Empty => 1 } }\n"
+    let r4d_or = check_source_files_with_imports("app", ["main.pion"], [bad_or], imp, true)
+    assert_true(
+      ts_has_code(r4d_or.diagnostics, "E_PRIVATE_SYMBOL"),
+      mode + " or-pattern on private enum must fail E_PRIVATE_SYMBOL: " + check_result_to_json(r4d_or.diagnostics),
+    )
+
+    let bad_nested =
+    "import \"dep\"\n" +
+    "fn main() -> Int { match dep::leak_opt() { Some(Wrap(p)) => p.secret; _ => 0 } }\n"
+    let r4d_nested = check_source_files_with_imports("app", ["main.pion"], [bad_nested], imp, true)
+    assert_true(
+      ts_has_code(r4d_nested.diagnostics, "E_PRIVATE_SYMBOL"),
+      mode + " nested pattern on private enum must fail E_PRIVATE_SYMBOL: " + check_result_to_json(r4d_nested.diagnostics),
+    )
+
+    // 4e. Direct caller calling `dep::hold(.Center)` through `#into` on private enum must fail E_PRIVATE_SYMBOL.
+    let bad_into_dot =
+    "import \"dep\"\n" +
+    "fn main() -> Int { dep::hold(.Center).code }\n"
+    let r4e = check_source_files_with_imports("app", ["main.pion"], [bad_into_dot], imp, true)
+    assert_true(
+      ts_has_code(r4e.diagnostics, "E_PRIVATE_SYMBOL"),
+      mode + " dep::hold(.Center) must fail E_PRIVATE_SYMBOL: " + check_result_to_json(r4e.diagnostics),
+    )
+
+    // 4f. Transitive dependency (`mid` -> `dep`, `app` imports only `mid`): qualified pattern `dep::Secret::Wrap(p)`
+    //     must still fail E_PRIVATE_SYMBOL (cold + stub).
+    let mid_src =
+    "import \"dep\"\n" +
+    "pub fn get() -> dep::Carrier { dep::make_carrier() }\n"
+    let mid_cr = check_source_files_with_imports("mid", ["mid.pion"], [mid_src], imp, true)
+    assert_true(mid_cr.diagnostics.length() == 0, mode + " mid clean: " + check_result_to_json(mid_cr.diagnostics))
+    let mid_imp_tc = if mode == "stub" {
+      let mid_stub = emit_pion_stub_ex_tc(mid_cr.pkg, mid_cr.tc, "", "")
+      assert_true(mid_stub.length() > 0, "mid stub non-empty")
+      let mid_stub_cr = check_source_files_with_imports("mid", ["mid.pionstub"], [mid_stub], imp, true)
+      assert_true(mid_stub_cr.diagnostics.length() == 0, "mid stub clean: " + check_result_to_json(mid_stub_cr.diagnostics))
+      mid_stub_cr.tc
+    } else {
+      mid_cr.tc
+    }
+    let bad_trans =
+    "import \"mid\"\n" +
+    "fn main() -> Int {\n" +
+    "  match mid::get().s {\n" +
+    "    dep::Secret::Wrap(p) => p.secret\n" +
+    "    _ => 0\n" +
+    "  }\n" +
+    "}\n"
+    let r4f = check_source_files_with_imports(
+      "app",
+      ["main.pion"],
+      [bad_trans],
+      [ImportedPkg::{ name: "mid", tc: mid_imp_tc }],
+      true,
+    )
+    assert_true(
+      ts_has_code(r4f.diagnostics, "E_PRIVATE_SYMBOL"),
+      mode + " transitive dep::Secret::Wrap(p) must fail E_PRIVATE_SYMBOL: " + check_result_to_json(r4f.diagnostics),
+    )
+
+    // 4g. Positive: wildcard match on opaque private enum, default arg (including `#into` + `.Center`), and public enum pass.
+    let ok_app =
+    "import \"dep\"\n" +
+    "fn main() -> Int {\n" +
+    "  let a = match dep::leak() { _ => 1 }\n" +
+    "  let b = dep::take_default()\n" +
+    "  let c = dep::show()\n" +
+    "  let d = match dep::make_pub() { Hold(p) => p.secret }\n" +
+    "  a + b + c + d\n" +
+    "}\n"
+    let r4_ok = check_source_files_with_imports("app", ["main.pion"], [ok_app], imp, true)
+    assert_true(
+      r4_ok.diagnostics.length() == 0,
+      mode + " valid cross-pkg enum usage should pass: " + check_result_to_json(r4_ok.diagnostics),
+    )
+    ii = ii + 1
+  }
+}
+
+///|
+test "soundness 5: impl[Bool] Eq cannot spoof Bool return type via type parameter name" {
+  let bad_eq =
+  "struct Box[T] { v : T }\n" +
+  "impl[Bool] Eq for Box[Bool] {\n" +
+  "  fn equal(self : Box[Bool], other : Box[Bool]) -> Bool { self.v }\n" +
+  "}\n"
+  let r5a = ts_check(bad_eq)
+  assert_true(
+    ts_has_code(r5a.diagnostics, "E_TRAIT_METHOD_SIGNATURE"),
+    "impl[Bool] Eq returning TParam(Bool) must fail E_TRAIT_METHOD_SIGNATURE: " + check_result_to_json(r5a.diagnostics),
+  )
+
+  let ok_eq =
+  "struct Box[T] { v : T }\n" +
+  "impl[T : Eq] Eq for Box[T] {\n" +
+  "  fn equal(self : Box[T], other : Box[T]) -> Bool { self.v == other.v }\n" +
+  "}\n"
+  let r5_ok = ts_check(ok_eq)
+  assert_true(
+    r5_ok.diagnostics.length() == 0,
+    "valid generic Eq impl should pass: " + check_result_to_json(r5_ok.diagnostics),
+  )
+}
+
+///|
+test "soundness 6: cross-package private function-typed struct field call fails E_PRIVATE_FIELD (cold + stub)" {
+  let dep_src =
+  "pub struct Hooks {\n" +
+  "  priv secret_cb : () -> Int\n" +
+  "  pub pub_cb : () -> Int\n" +
+  "}\n" +
+  "pub fn make_hooks() -> Hooks {\n" +
+  "  Hooks::{ secret_cb: fn() -> Int { 1 }, pub_cb: fn() -> Int { 2 } }\n" +
+  "}\n" +
+  "pub fn internal_call(h : Hooks) -> Int { h.secret_cb() }\n"
+
+  let dep_cr = check_source_files_with_imports("dep", ["lib.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, "dep hooks clean: " + check_result_to_json(dep_cr.diagnostics))
+
+  let stub_txt = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  assert_true(stub_txt.length() > 0, "dep hooks stub non-empty")
+  let stub_cr = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_txt], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, "dep hooks stub clean: " + check_result_to_json(stub_cr.diagnostics))
+
+  let imp_list : Array[(String, CheckedPackage)] = [("cold", dep_cr), ("stub", stub_cr)]
+  let mut ii = 0
+  while ii < imp_list.length() {
+    let (mode, imp_cr) = imp_list[ii]
+    let imp = [ImportedPkg::{ name: "dep", tc: imp_cr.tc }]
+
+    // 6a. Calling private closure field from another package must fail E_PRIVATE_FIELD.
+    let bad_call =
+    "import \"dep\"\n" +
+    "fn main() -> Int {\n" +
+    "  let h = dep::make_hooks()\n" +
+    "  h.secret_cb()\n" +
+    "}\n"
+    let r6a = check_source_files_with_imports("app", ["main.pion"], [bad_call], imp, true)
+    assert_true(
+      ts_has_code(r6a.diagnostics, "E_PRIVATE_FIELD"),
+      mode + " cross-pkg h.secret_cb() must fail E_PRIVATE_FIELD: " + check_result_to_json(r6a.diagnostics),
+    )
+
+    // 6b. Calling public closure field from another package passes.
+    let ok_call =
+    "import \"dep\"\n" +
+    "fn main() -> Int {\n" +
+    "  let h = dep::make_hooks()\n" +
+    "  h.pub_cb() + dep::internal_call(h)\n" +
+    "}\n"
+    let r6_ok = check_source_files_with_imports("app", ["main.pion"], [ok_call], imp, true)
+    assert_true(
+      r6_ok.diagnostics.length() == 0,
+      mode + " cross-pkg h.pub_cb() should pass: " + check_result_to_json(r6_ok.diagnostics),
+    )
+    ii = ii + 1
+  }
+}

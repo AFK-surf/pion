@@ -24,19 +24,7 @@ fn check_dot_variant_expr(
 ) -> Ty {
   match expected {
     Some(TEnum(ename, eargs)) => {
-      let einfo_opt : Option[EnumInfo] = match tc.enums.get(ename) {
-        Some(ei) => Some(ei)
-        None =>
-          if has_qual_sep(ename) {
-            let qpe = split_qual_name(ename)
-            match lookup_imported_pkg_transitive(tc, qpe.prefix) {
-              Some(ipkg) => ipkg.tc.enums.get(qpe.name)
-              None => None
-            }
-          } else {
-            None
-          }
-      }
+      let einfo_opt = tc_lookup_enum_info_qualified(tc, ename)
       match einfo_opt {
         None => {
           tc_err(
@@ -51,6 +39,11 @@ fn check_dot_variant_expr(
           TError
         }
         Some(einfo) => {
+          if has_qual_sep(ename) && !env.in_default_arg && !einfo.decl.is_pub {
+            let qpe = split_qual_name(ename)
+            emit_private_err(tc, sp, "enum", qpe.prefix, qpe.name)
+            return TError
+          }
           let mut found_idx = -1
           let mut vi = 0
           while vi < einfo.variants.length() {
@@ -2358,7 +2351,20 @@ fn check_array_lit_expr(
   }
   let first_ty = check_expr_soft(tc, env, elems[0], exp_elem, soft_exp)
   let mut target_elem = match exp_elem {
-    Some(TDynTrait(tn)) => TDynTrait(tn)
+    Some(TDynTrait(tn)) => {
+      if !ty_compat(TDynTrait(tn), first_ty) {
+        tc_err_ty(
+          tc,
+          env,
+          elems[0],
+          "array element type mismatch: expected `dyn " + tn + "`, found `" + ty_to_string(first_ty) + "`",
+          TDynTrait(tn),
+          first_ty,
+          "provide a value of type `dyn " + tn + "`",
+        )
+      }
+      TDynTrait(tn)
+    }
     _ => first_ty
   }
   // The element that says what the others are.
@@ -4216,8 +4222,23 @@ fn check_as_expr(
   match rty {
     TDynTrait(_) => {
       let ity = check_expr(tc, env, inner, Some(rty))
-      if ity is TError { tc_need_elem_ty(tc, inner, "convert this value") }
-      ity
+      if ity is TError {
+        tc_need_elem_ty(tc, inner, "convert this value")
+        TError
+      } else if !(ity is TNever) && !ty_compat(rty, ity) {
+        tc_err_ty(
+          tc,
+          env,
+          inner,
+          "cannot cast `" + ty_to_string(ity) + "` to `" + ty_to_string(rty) + "`",
+          rty,
+          ity,
+          "provide a value of type `" + ty_to_string(rty) + "`",
+        )
+        TError
+      } else {
+        ity
+      }
     }
     _ => {
       // To a number or `Ptr` it converts; any other type is the value's own, which `as` names.
@@ -6716,9 +6737,9 @@ fn check_package_with_imports_mapped_plan_qt(
                     let sig_ok = params_valid &&
                       !ret_missing &&
                       ptys.length() == 2 &&
-                      ty_to_string(ptys[0]) == ty_to_string(target_ty) &&
-                      ty_to_string(ptys[1]) == ty_to_string(target_ty) &&
-                      ty_to_string(rty) == "Bool"
+                      ty_compat_eq(ptys[0], target_ty) &&
+                      ty_compat_eq(ptys[1], target_ty) &&
+                      ty_compat_eq(rty, TBool)
                     if !sig_ok && header_ok {
                       tc_err(
                         tc,
@@ -7195,11 +7216,11 @@ fn check_package_with_imports_mapped_plan_qt(
                       mq = mq + 1
                     }
                     let mut sig_ok = impl_fi.param_tys.length() == exp_ptys.length() &&
-                      ty_compat(exp_rty, impl_fi.ret_ty)
+                      ty_compat_eq(exp_rty, impl_fi.ret_ty)
                     if sig_ok {
                       let mut k = 0
                       while k < exp_ptys.length() {
-                        if !ty_compat(exp_ptys[k], impl_fi.param_tys[k]) {
+                        if !ty_compat_eq(exp_ptys[k], impl_fi.param_tys[k]) {
                           sig_ok = false
                           break
                         }
@@ -7233,7 +7254,7 @@ fn check_package_with_imports_mapped_plan_qt(
                         exp_ptys.length()
                       let mut k2 = 0
                       while params_ok && k2 < exp_ptys.length() {
-                        if !ty_compat(exp_ptys[k2], impl_fi.param_tys[k2]) {
+                        if !ty_compat_eq(exp_ptys[k2], impl_fi.param_tys[k2]) {
                           params_ok = false
                         }
                         k2 = k2 + 1

@@ -314,20 +314,7 @@ fn qualify_imported_enum_info(pkg_name : String, ei : EnumInfo) -> EnumInfo {
 
 ///|
 fn tc_lookup_enum_info(tc : TypeChecker, ename : String) -> Option[EnumInfo] {
-  match tc.enums.get(ename) {
-    Some(ei) => Some(ei)
-    None => {
-      let (q_prefix, q_name) = qual_pair(ename)
-      if q_prefix.length() > 0 {
-        match lookup_imported_pkg_transitive(tc, q_prefix) {
-          Some(ipkg) => ipkg.tc.enums.get(q_name)
-          None => None
-        }
-      } else {
-        None
-      }
-    }
-  }
+  tc_lookup_enum_info_qualified(tc, ename)
 }
 
 ///|
@@ -10493,32 +10480,33 @@ fn check_method_call(
             }
           }
           // Fallback: callable function-typed struct field (`d.refresh()`, `d.set_dpi(v, lod)`)
-          let sinfo_opt : Option[StructInfo] = match tc.structs.get(sname) {
-            Some(si) => Some(si)
-            None =>
-              if canon_pkg.length() > 0 {
-                match lookup_imported_pkg_transitive(tc, canon_pkg) {
-                  Some(ipkg) => ipkg.tc.structs.get(st_name)
-                  None => None
-                }
-              } else {
-                None
-              }
-          }
-          match sinfo_opt {
+          match tc_lookup_struct_info(tc, sname) {
             Some(sinfo) => {
               let subst = make_subst(sinfo.decl.type_params, sargs)
               let mut fi = 0
               while fi < sinfo.field_names.length() {
                 if sinfo.field_names[fi] == method_name {
-                  let raw_fty = if !tc.structs.contains(sname) && canon_pkg.length() > 0 {
-                    qualify_imported_ty(canon_pkg, sinfo.field_tys[fi])
-                  } else {
-                    sinfo.field_tys[fi]
-                  }
-                  let fty = subst_ty(raw_fty, subst)
+                  let fty = subst_ty(sinfo.field_tys[fi], subst)
                   match fty {
                     TFn(ptys, rty) => {
+                      if has_qual_sep(sname) &&
+                        !env.in_default_arg &&
+                        fi < sinfo.field_privs.length() &&
+                        sinfo.field_privs[fi] {
+                        tc_err(
+                          tc,
+                          sp,
+                          "E_PRIVATE_FIELD",
+                          "cannot access private field `" +
+                          method_name +
+                          "` of `" +
+                          sname +
+                          "` outside its defining package",
+                          "public field",
+                          "private field `" + method_name + "`",
+                          "use a public method on `" + sname + "` instead",
+                        )
+                      }
                       let mark = tc.diagnostics.length()
                       let mut ai = if args.length() == ptys.length() { 0 } else {
                         tc_err_arity(tc, env, sp, "field `" + sname + "." + method_name + "`", sname + "." + method_name, [], ptys, args, dot=true)
