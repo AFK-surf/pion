@@ -5876,3 +5876,129 @@ test "drv_msvc_lib_tool_id caches native exe digest on disk and invalidates on c
     }
   })
 }
+
+///|
+test "cstub: drv_finish_ws_c_sources parallel determinism and slot ordering" (w : World) {
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/pion-cstub-par") {
+    Ok(p) => p
+    Err(e) => { panic("mktemp failed: " + e) }
+  }
+  let src_dir = d + "/pkg/csrc"
+  let inc_dir = d + "/inc"
+  let _ = fs_mkdir_p(w, src_dir)
+  let _ = fs_mkdir_p(w, inc_dir)
+  let _ = fs_write(w, inc_dir + "/shared.h", "#ifndef SHARED_H\n#define SHARED_H\n#include <stdint.h>\n#include <stdio.h>\nstatic inline int64_t sh_add(int64_t x) { return x + 7; }\n#endif\n")
+  let srcs : Array[String] = []
+  for i in 0..<12 {
+    let rel = "csrc/u" + i.to_string() + ".c"
+    srcs.push(rel)
+    let _ = fs_write(w, d + "/pkg/" + rel, "#include \"shared.h\"\nint64_t fn_u" + i.to_string() + "(int64_t x) { return sh_add(x) + " + i.to_string() + "; }\n")
+  }
+  let tgt = drv_host_native_target(w)
+  let run_with_jobs = fn(cas_name : String, j : Int) -> (Array[String], Array[String]) {
+    let cas = d + "/" + cas_name
+    let _ = fs_mkdir_p(w, cas)
+    let base = pkg_node_input_new("par_pkg", d + "/pkg", [], [], [])
+    let spec = LinkSpec::{ ..link_spec_empty(), c_sources: srcs.copy(), cc_flags: ["-I" + inc_dir] }
+    let node = PkgNodeInput::{ ..base, declared_name: "par_pkg", link_common: spec }
+    let pin = drv_cas_pin_open(w, cas)
+    let plan = match drv_plan_ws_c_sources(w, [node], [0], tgt, "", false, false, false, "", cas, false, Map([]), Map([]), Map([]), pin) {
+      Ok(p) => p
+      Err(e) => { drv_cas_pin_close(w, pin); drv_rm_rf(w, d); panic("plan failed: " + e) }
+    }
+    match drv_exec_ws_c_sources(w, plan, j) {
+      Ok(_) => ()
+      Err(e) => { drv_cas_pin_close(w, pin); drv_rm_rf(w, d); panic("exec failed: " + e) }
+    }
+    let objs : Array[String] = []
+    let keys : Array[String] = []
+    let nk : Array[String] = []
+    let ns : Array[Int64] = []
+    match drv_finish_ws_c_sources(w, plan, cas, false, objs, keys, nk, ns, pin, jobs=j) {
+      Ok(_) => ()
+      Err(e) => { drv_cas_pin_close(w, pin); drv_rm_rf(w, d); panic("finish failed: " + e) }
+    }
+    drv_cas_pin_close(w, pin)
+    (objs, keys)
+  }
+  let (objs1, keys1) = run_with_jobs("cas1", 1)
+  let (objs2, keys2) = run_with_jobs("cas2", 4)
+  drv_rm_rf(w, d)
+  assert_eq(objs1.length(), 12)
+  assert_eq(objs2.length(), 12)
+  assert_eq(keys1.length(), 12)
+  assert_eq(keys2, keys1)
+}
+
+///|
+test "cstub: racy_* reports triggering path and snapshot normalizes dotdot search dirs" (w : World) {
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/pion-racy-path") {
+    Ok(p) => p
+    Err(e) => { panic("mktemp failed: " + e) }
+  }
+  let pkg_dir = d + "/pkg/csrc"
+  let inc_dir = d + "/pkg/inc"
+  let _ = fs_mkdir_p(w, pkg_dir)
+  let _ = fs_mkdir_p(w, inc_dir)
+  let src_p = pkg_dir + "/a.c"
+  let _ = fs_write(w, src_p, "int a(void) { return 1; }\n")
+  let dotdot_inc = d + "/pkg/csrc/../inc"
+  let snap = drv_cstub_snapshot_pre(w, src_p, [dotdot_inc])
+  let has_canon_inc = snap.contains(drv_cstub_snap_key(drv_cstub_canon_path(w, inc_dir)))
+  // Unseen missing search_dir
+  let unseen = d + "/never_seen/sub"
+  let unseen_lex = drv_cstub_abs_lexical_path(w, unseen)
+  let r_unseen = drv_cstub_racy_search_dir(w, unseen, 1L, snap, Map([]))
+  // Deleted search_dir
+  let del_snap : Map[String, String] = Map([])
+  let deleted = d + "/was_there"
+  let deleted_lex = drv_cstub_abs_lexical_path(w, deleted)
+  del_snap.set(drv_cstub_snap_key(deleted_lex), "d:1:2")
+  let r_deleted = drv_cstub_racy_search_dir(w, deleted, 1L, del_snap, Map([]))
+  // Directory identity mismatch
+  let id_snap : Map[String, String] = Map([])
+  let inc_dir_lex = drv_cstub_abs_lexical_path(w, inc_dir)
+  id_snap.set(drv_cstub_snap_key(inc_dir_lex), "d:dead:beef")
+  let r_dir_id = drv_cstub_racy_file(w, inc_dir, 9999999999999L, id_snap, Map([]))
+  // File timestamp racy (start_ms = 0)
+  let src_p_lex = drv_cstub_abs_lexical_path(w, src_p)
+  let r_ts = drv_cstub_racy_file(w, src_p, 0L, Map([]), Map([]))
+  drv_rm_rf(w, d)
+  assert_true(has_canon_inc, "expected snapshot to include canonical path of ../inc")
+  assert_true(drv_starts_with(r_unseen, unseen_lex) && r_unseen.contains("unseen"), "bad unseen diag: " + r_unseen)
+  assert_true(drv_starts_with(r_deleted, deleted_lex) && r_deleted.contains("deleted"), "bad deleted diag: " + r_deleted)
+  assert_true(drv_starts_with(r_dir_id, inc_dir_lex) && r_dir_id.contains("dir_id"), "bad dir_id diag: " + r_dir_id)
+  assert_true(drv_starts_with(r_ts, src_p_lex) && r_ts.contains("(ts)"), "bad ts diag: " + r_ts)
+}
+
+///|
+test "cstub: drv_cstub_sys_hdr_sha256 isolates workspace headers and validates stat_fp" (w : World) {
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/pion-syshdr-memo") {
+    Ok(p) => p
+    Err(e) => { panic("mktemp failed: " + e) }
+  }
+  let ws_hdr = d + "/local.h"
+  let _ = fs_write(w, ws_hdr, "#define X 1\n")
+  let sm : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let h_ws = drv_cstub_sys_hdr_sha256(w, ws_hdr, "", sm).unwrap_or("")
+  let want_ws = drv_cas_sha256_file_uncached(ws_hdr).unwrap_or("x")
+  let ws_cached = sm.with_lock(fn(m) { m.contains(ws_hdr) })
+  let mut sys_ok = true
+  let sys_p = "/usr/include/stdint.h"
+  if (unsafe { c_cli_is_windows() }) == 0 && drv_is_regular_file(sys_p) {
+    let want_sys = drv_cas_sha256_file_uncached(sys_p).unwrap_or("y")
+    // Wrong stat_fp entry must be bypassed and replaced with valid hash.
+    let bad_fp = "s:0:0:0:0:0"
+    sm.with_lock(fn(m) { m.set(sys_p, bad_fp + "|" + "0000000000000000000000000000000000000000000000000000000000000000") })
+    let h1 = drv_cstub_sys_hdr_sha256(w, sys_p, "", sm).unwrap_or("")
+    // Prefix inside map_root must bypass memo even for system path.
+    let sm2 : Mutex[Map[String, String]] = Mutex::new(Map::new())
+    let h2 = drv_cstub_sys_hdr_sha256(w, sys_p, "/usr/include/", sm2).unwrap_or("")
+    let bypassed = !sm2.with_lock(fn(m) { m.contains(sys_p) })
+    sys_ok = h1 == want_sys && h2 == want_sys && bypassed
+  }
+  drv_rm_rf(w, d)
+  assert_eq(h_ws, want_ws)
+  assert_true(!ws_cached, "workspace header must never be cached in sys_fp_memo")
+  assert_true(sys_ok, "system header hash or bypass check failed")
+}
