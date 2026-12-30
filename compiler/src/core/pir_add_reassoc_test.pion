@@ -142,5 +142,62 @@ test "pir_add_reassoc: negative guards (float/double, multi-use, mutation, side 
   // Non-wrapping String add must not be reassociated.
   let str_b = pir_opt_rotate_block(LBlock::{ stmts: [LSAssign("s", LBin("+", LBin("+", LBin("+", LVar("a", TString), LVar("b", TString), TString), LVar("c", TString), TString), LVar("d", TString), TString))], tail: None }, Map([("s", true)]))
   assert_true(match str_b.stmts[0] { LSAssign("s", LBin("+", LBin("+", _, LVar("c", TString), TString), LVar("d", TString), TString)) => true; _ => false }, "string untouched")
+
+  // Coupled loop-carried mutable recurrences (e.g. wal_checksum / ARX loops):
+  // `s0 = (s0 + x0) + s1; s1 = (s1 + x1) + s0` must keep their original grouping.
+  let mut_s : Map[String, Bool] = Map([("s0", true), ("s1", true)])
+  let s0 = LVar("s0", TUInt)
+  let s1 = LVar("s1", TUInt)
+  let x0 = LVar("x0", TUInt)
+  let x1 = LVar("x1", TUInt)
+  let coupled = pir_opt_rotate_block(
+    LBlock::{
+      stmts: [
+        LSAssign("s0", LBin("+", LBin("+", s0, x0, TUInt), s1, TUInt)),
+        LSAssign("s1", LBin("+", LBin("+", s1, x1, TUInt), s0, TUInt)),
+      ],
+      tail: None,
+    },
+    mut_s,
+  )
+  assert_true(
+    coupled.stmts.length() == 2 &&
+    (match coupled.stmts[0] { LSAssign("s0", LBin("+", LBin("+", LVar("s0", _), LVar("x0", _), _), LVar("s1", _), _)) => true; _ => false }) &&
+    (match coupled.stmts[1] { LSAssign("s1", LBin("+", LBin("+", LVar("s1", _), LVar("x1", _), _), LVar("s0", _), _)) => true; _ => false }),
+    "coupled mut recurrence untouched",
+  )
+
+  // Symmetric coupled case (`c` is mutable) and ANF two-statement coupled form.
+  let coupled_c = pir_opt_rotate_block(
+    LBlock::{ stmts: [LSAssign("s0", LBin("+", LBin("+", s0, s1, TUInt), x0, TUInt))], tail: None },
+    mut_s,
+  )
+  assert_true(match coupled_c.stmts[0] { LSAssign("s0", LBin("+", LBin("+", LVar("s0", _), LVar("s1", _), _), LVar("x0", _), _)) => true; _ => false }, "coupled mut inner operand untouched")
+  let coupled_anf = pir_opt_rotate_block(
+    LBlock::{
+      stmts: [
+        LSLet("t0", TUInt, LBin("+", s0, x0, TUInt)),
+        LSAssign("s0", LBin("+", LVar("t0", TUInt), s1, TUInt)),
+        LSLet("t1", TUInt, LBin("+", s1, x1, TUInt)),
+        LSAssign("s1", LBin("+", LVar("t1", TUInt), s0, TUInt)),
+      ],
+      tail: None,
+    },
+    mut_s,
+  )
+  assert_true(
+    coupled_anf.stmts.length() == 4 &&
+    (match coupled_anf.stmts[1] { LSAssign("s0", LBin("+", LVar("t0", _), LVar("s1", _), _)) => true; _ => false }) &&
+    (match coupled_anf.stmts[3] { LSAssign("s1", LBin("+", LVar("t1", _), LVar("s0", _), _)) => true; _ => false }),
+    "coupled mut anf untouched",
+  )
+
+  // Non-atom `d` (`mul` for madd fusion) keeps reassociating even when `c` or `e2` is mutable.
+  let dep_mul_mut = LBin("*", LVar("s0", TUInt), LLit("uint", "7", TUInt), TUInt)
+  let mul_mut = pir_opt_rotate_block(
+    LBlock::{ stmts: [LSAssign("s0", LBin("+", LBin("+", dep_mul_mut, s1, TUInt), x0, TUInt))], tail: None },
+    mut_s,
+  )
+  assert_true(match mul_mut.stmts[0] { LSAssign("s0", rhs) => reassoc_is_grouped(rhs, "s1", "x0", true, TUInt); _ => false }, "non-atom mul still reassociates with mut operand")
   let _ = sp
 }
