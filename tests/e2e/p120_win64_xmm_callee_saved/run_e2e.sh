@@ -204,7 +204,67 @@ if [ -n "$CLANG_BIN" ]; then
   "$CLANG_BIN" -target x86_64-pc-windows-msvc -c "$TMP_DIR/winseh.s" -o "$TMP_DIR/winseh.obj" || fail "clang assemble winseh.s"
 fi
 
-# 2. Execute on x86-64 hosts.
+# 2. Execute on x86-64 hosts; overlap section 6 (dumpmachine) with sections
+# 2/2b/2c/5 on POSIX hosts where process spawning is cheap (same outputs and
+# verify checks collected in order before p120_batch.py verify).
+DM="$TMP_DIR/dumpmachine"
+DM_NAT="${TMP_NAT}${NAT_SEP}dumpmachine"
+DM_CAS="$TMP_DIR/dm_cas"
+DM_CAS_NAT="${TMP_NAT}${NAT_SEP}dm_cas"
+DM_CC=cc
+case "$HOST_S" in MINGW*|MSYS*|CYGWIN*) DM_CC=cc.exe ;; esac
+mkdir -p "$DM_CAS"
+run_dumpmachine() {
+  (
+    unset PION_WIN_ABI
+    "$CC_BIN" -std=c99 "$DIR/dm_cc.c" -o "$DM/$DM_CC"
+    printf 'pub fn main(world : World) -> Int {\n  io_println(world, p120_dm_msg())\n  0\n}\n' > "$DM/pkg/main.pion"
+    printf 'fn p120_dm_msg() -> String {\n  "dm"\n}\n' > "$DM/pkg/msg.pion"
+    dm_run() { # <want calls> <triple> <label> <emit flag> <output name> <native input> [PION_WIN_ABI]
+      want=$1 label=$3
+      : > "$DM/calls"
+      if [ -n "${7-}" ]; then
+        PION_WIN_ABI=$7 CC="${DM_NAT}${NAT_SEP}$DM_CC" P120_DM_LOG="${DM_NAT}${NAT_SEP}calls" P120_DM_TRIPLE="$2" \
+          PION_NO_DIRECT_OBJ=0 PION_CACHE_DIR="$DM_CAS_NAT" \
+          "$PIONC" build --target amd64_win "$4" "${DM_NAT}${NAT_SEP}$5" "$6" > "$DM/out.log" 2>&1 \
+          || { cat "$DM/out.log" >&2; fail "dumpmachine: $label build failed"; }
+      else
+        CC="${DM_NAT}${NAT_SEP}$DM_CC" P120_DM_LOG="${DM_NAT}${NAT_SEP}calls" P120_DM_TRIPLE="$2" \
+          PION_NO_DIRECT_OBJ=0 PION_CACHE_DIR="$DM_CAS_NAT" \
+          "$PIONC" build --target amd64_win "$4" "${DM_NAT}${NAT_SEP}$5" "$6" > "$DM/out.log" 2>&1 \
+          || { cat "$DM/out.log" >&2; fail "dumpmachine: $label build failed"; }
+      fi
+      got=0
+      while IFS= read -r _l; do got=$((got + 1)); done < "$DM/calls"
+      [ "$got" -eq "$want" ] || fail "dumpmachine: $label ran -dumpmachine $got times, want $want"
+    }
+    dm_noseh() { [ -s "$1" ] || fail "dumpmachine: $2 missing assembly"; }
+    msvc=x86_64-pc-windows-msvc
+    gnu=x86_64-w64-windows-gnu
+    single="${TMP_NAT}${NAT_SEP}seh_main.pion"
+    pkg="${DM_NAT}${NAT_SEP}pkg"
+    dm_run 1 "$msvc" "msvc --emit-asm" --emit-asm m1.s "$single"
+    dm_run 1 "$msvc" "msvc --emit-obj" --emit-obj m1.o "$single"
+    dm_run 1 "$msvc" "msvc multi-file --emit-asm" --emit-asm pkg.s "$pkg"
+    dm_run 1 "$gnu" "gnu --emit-asm, same CC and CAS" --emit-asm g1.s "$single"
+    dm_noseh "$DM/g1.s" "gnu --emit-asm"
+    dm_run 1 "$gnu" "gnu --emit-obj, same CC and CAS" --emit-obj g1.o "$single"
+    dm_run 1 "$gnu" "gnu multi-file --emit-asm" --emit-asm pkg_g.s "$pkg"
+    dm_noseh "$DM/pkg_g.s" "gnu multi-file --emit-asm"
+    dm_run 1 "$msvc" "msvc again, same CC and CAS" --emit-asm m2.s "$single"
+    dm_run 0 "$gnu" "PION_WIN_ABI=msvc" --emit-asm e1.s "$pkg" msvc
+    dm_run 0 "$msvc" "PION_WIN_ABI=mingw" --emit-asm e2.s "$pkg" mingw
+    dm_noseh "$DM/e2.s" "PION_WIN_ABI=mingw"
+  )
+}
+DM_PID=""
+DM_RC=0
+if [ "$RUN" != pe ]; then
+  trap 'if [ -n "${DM_PID:-}" ]; then kill "$DM_PID" 2>/dev/null || true; wait "$DM_PID" 2>/dev/null || true; fi; rm -rf "$TMP_DIR"' EXIT
+  run_dumpmachine > "$DM/lane.log" 2>&1 &
+  DM_PID=$!
+fi
+
 if [ -n "$RUN" ]; then
   # shellcheck disable=SC2086
   "$CC_BIN" -std=c99 -O1 -Wall -Wextra -Werror $DRV_SAN -I"$F" -c "$DIR/driver.c" -o "$TMP_DIR/driver.o"
@@ -393,58 +453,23 @@ fi
 # next process must probe again even with the same driver path and CAS.
 # Use a host executable because native Windows cannot launch a shell script.
 # (No PION_WIN_ABI from the environment: each build below sets its own.)
-unset PION_WIN_ABI
-DM="$TMP_DIR/dumpmachine"
-DM_NAT="${TMP_NAT}${NAT_SEP}dumpmachine"
-DM_CC=cc
-case "$HOST_S" in MINGW*|MSYS*|CYGWIN*) DM_CC=cc.exe ;; esac
-"$CC_BIN" -std=c99 "$DIR/dm_cc.c" -o "$DM/$DM_CC"
-printf 'pub fn main(world : World) -> Int {\n  io_println(world, p120_dm_msg())\n  0\n}\n' > "$DM/pkg/main.pion"
-printf 'fn p120_dm_msg() -> String {\n  "dm"\n}\n' > "$DM/pkg/msg.pion"
-dm_run() { # <want calls> <triple> <label> <emit flag> <output name> <native input> [PION_WIN_ABI]
-  want=$1 label=$3
-  : > "$DM/calls"
-  if [ -n "${7-}" ]; then
-    PION_WIN_ABI=$7 CC="${DM_NAT}${NAT_SEP}$DM_CC" P120_DM_LOG="${DM_NAT}${NAT_SEP}calls" P120_DM_TRIPLE="$2" \
-      PION_NO_DIRECT_OBJ=0 PION_CACHE_DIR="${TMP_NAT}${NAT_SEP}cas" \
-      "$PIONC" build --target amd64_win "$4" "${DM_NAT}${NAT_SEP}$5" "$6" > "$DM/out.log" 2>&1 \
-      || { cat "$DM/out.log" >&2; fail "dumpmachine: $label build failed"; }
-  else
-    CC="${DM_NAT}${NAT_SEP}$DM_CC" P120_DM_LOG="${DM_NAT}${NAT_SEP}calls" P120_DM_TRIPLE="$2" \
-      PION_NO_DIRECT_OBJ=0 PION_CACHE_DIR="${TMP_NAT}${NAT_SEP}cas" \
-      "$PIONC" build --target amd64_win "$4" "${DM_NAT}${NAT_SEP}$5" "$6" > "$DM/out.log" 2>&1 \
-      || { cat "$DM/out.log" >&2; fail "dumpmachine: $label build failed"; }
-  fi
-  got=0
-  while IFS= read -r _l; do got=$((got + 1)); done < "$DM/calls"
-  [ "$got" -eq "$want" ] || fail "dumpmachine: $label ran -dumpmachine $got times, want $want"
-}
-dm_noseh() { [ -s "$1" ] || fail "dumpmachine: $2 missing assembly"; }
+if [ -n "$DM_PID" ]; then
+  wait "$DM_PID" || DM_RC=$?
+  DM_PID=""
+  cat "$DM/lane.log"
+  [ "$DM_RC" -eq 0 ] || fail "dumpmachine lane failed (exit $DM_RC)"
+else
+  run_dumpmachine
+fi
 SEH_PROC_RE='^[ \t\r\f\v]*\.seh_proc '
-msvc=x86_64-pc-windows-msvc
-gnu=x86_64-w64-windows-gnu
-single="${TMP_NAT}${NAT_SEP}seh_main.pion"
-pkg="${DM_NAT}${NAT_SEP}pkg"
-dm_run 1 "$msvc" "msvc --emit-asm" --emit-asm m1.s "$single"
 set -- "$@" grep "$DM/m1.s" "$SEH_PROC_RE" dm_m1
-dm_run 1 "$msvc" "msvc --emit-obj" --emit-obj m1.o "$single"
 set -- "$@" coff "$DM/m1.s" "$DM/m1.o" dm_m1o
-dm_run 1 "$msvc" "msvc multi-file --emit-asm" --emit-asm pkg.s "$pkg"
 set -- "$@" grep "$DM/pkg.s" "$SEH_PROC_RE" dm_pkg
-dm_run 1 "$gnu" "gnu --emit-asm, same CC and CAS" --emit-asm g1.s "$single"
-dm_noseh "$DM/g1.s" "gnu --emit-asm"
 set -- "$@" nogrep "$DM/g1.s" .seh_ dm_g1
-dm_run 1 "$gnu" "gnu --emit-obj, same CC and CAS" --emit-obj g1.o "$single"
 set -- "$@" nounwind "$DM/g1.o" dm_g1o
-dm_run 1 "$gnu" "gnu multi-file --emit-asm" --emit-asm pkg_g.s "$pkg"
-dm_noseh "$DM/pkg_g.s" "gnu multi-file --emit-asm"
 set -- "$@" nogrep "$DM/pkg_g.s" .seh_ dm_pkg_g
-dm_run 1 "$msvc" "msvc again, same CC and CAS" --emit-asm m2.s "$single"
 set -- "$@" same "$DM/m1.s" "$DM/m2.s" dm_m2
-dm_run 0 "$gnu" "PION_WIN_ABI=msvc" --emit-asm e1.s "$pkg" msvc
 set -- "$@" grep "$DM/e1.s" "$SEH_PROC_RE" dm_e1
-dm_run 0 "$msvc" "PION_WIN_ABI=mingw" --emit-asm e2.s "$pkg" mingw
-dm_noseh "$DM/e2.s" "PION_WIN_ABI=mingw"
 set -- "$@" nogrep "$DM/e2.s" .seh_ dm_e2
 
 # 5. (native half) Mixed alloc4 + alloc8 (+ alloc16) frames executed: the
