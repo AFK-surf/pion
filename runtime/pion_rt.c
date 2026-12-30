@@ -6056,23 +6056,38 @@ PION_MINSIZE_BULK void pion_bytes_copy_to_ptr(void *b_ptr, int64_t src_off, void
     }
 }
 
-PION_MINSIZE void pion_bytes_blit(
-    const uint8_t *src_data, int64_t src_len, int64_t src_off,
-    void *dst_ptr, int64_t dst_off, int64_t len) {
+static PION_NOINLINE PION_MINSIZE void pion_bytes_write_range(
+    void *dst_ptr, int64_t dst_off, int64_t len, int32_t val,
+    const uint8_t *src_data, int64_t src_off) {
     PionBytes *dst = (PionBytes *)dst_ptr;
-    int64_t dlen = dst ? dst->len : 0;
-    if (__builtin_expect(len < 0 || (uint64_t)src_off > (uint64_t)src_len || (uint64_t)len > (uint64_t)(src_len - src_off), 0)) {
-        pion_panic_oob(src_off < 0 ? src_off : (len < 0 ? len : src_off + len), src_len);
-    }
-    if (__builtin_expect(!dst || (uint64_t)dst_off > (uint64_t)dlen || (uint64_t)len > (uint64_t)(dlen - dst_off), 0)) {
-        pion_panic_oob(dst_off < 0 ? dst_off : dst_off + len, dlen);
+    int64_t dlen = 0;
+    if (__builtin_expect(!dst, 0)) goto oob;
+    dlen = dst->len;
+    if (__builtin_expect(len < 0 || (uint64_t)dst_off > (uint64_t)dlen || (uint64_t)len > (uint64_t)(dlen - dst_off), 0)) {
+oob:
+        pion_panic_oob(dst_off < 0 ? dst_off : (len < 0 ? len : (int64_t)((uint64_t)dst_off + (uint64_t)len)), dlen);
     }
     if (__builtin_expect(dst->cap < 0, 0)) {
         PION_FAIL(mmap_write);
     }
     if (len > 0) {
-        memmove(dst->data + dst_off, src_data + src_off, (size_t)len);
+        if (src_data) memmove(dst->data + dst_off, src_data + src_off, (size_t)len);
+        else memset(dst->data + dst_off, (int)(uint8_t)val, (size_t)len);
     }
+}
+
+PION_MINSIZE void pion_bytes_blit(
+    const uint8_t *src_data, int64_t src_len, int64_t src_off,
+    void *dst_ptr, int64_t dst_off, int64_t len) {
+    if (__builtin_expect(len < 0 || (uint64_t)src_off > (uint64_t)src_len || (uint64_t)len > (uint64_t)(src_len - src_off), 0)) {
+        pion_panic_oob(src_off < 0 ? src_off : (len < 0 ? len : src_off + len), src_len);
+    }
+    pion_bytes_write_range(dst_ptr, dst_off, len, 0, src_data, src_off);
+}
+
+PION_MINSIZE void pion_bytes_fill(
+    void *dst_ptr, int64_t dst_off, int64_t len, int32_t val) {
+    pion_bytes_write_range(dst_ptr, dst_off, len, val, NULL, 0);
 }
 
 /* ============================================================================

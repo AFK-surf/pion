@@ -2094,6 +2094,22 @@ export function createPionRuntime(options = {}) {
     }
   }
 
+  function pion_bytes_fill(dstObj, dstOff, len, val) {
+    const doff = BigInt(dstOff), n = BigInt(len);
+    const pd = pNum(dstObj);
+    syncViews();
+    const dl = pd ? dv.getBigInt64(pd, true) : 0n;
+    if (!pd || n < 0n || doff < 0n || doff > dl || n > dl - doff) {
+      pion_panic_oob(doff < 0n ? doff : (n < 0n ? n : doff + n), dl);
+    }
+    if (dv.getBigInt64(pd + 8, true) < 0n) pionDie("cannot mutate read-only mmap Bytes");
+    const ni = Number(n);
+    if (ni > 0) {
+      const dst = Number(dv.getBigInt64(pd + 16, true)) + Number(doff);
+      u8.fill(val & 0xff, dst, dst + ni);
+    }
+  }
+
   // --- StringBuilder ---
   function pion_strbuf_new(cap) {
     const c = Math.max(Number(cap), 64);
@@ -3530,7 +3546,7 @@ export function createPionRuntime(options = {}) {
 
       // Bytes
       pion_bytes_new, pion_bytes_len, pion_bytes_get, pion_bytes_set,
-      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_to_imm, pion_bytes_take_imm, pion_bytes_copy_to_ptr, pion_bytes_blit,
+      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_to_imm, pion_bytes_take_imm, pion_bytes_copy_to_ptr, pion_bytes_blit, pion_bytes_fill,
 
       // StringBuilder
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte,
