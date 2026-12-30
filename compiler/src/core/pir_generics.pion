@@ -52,25 +52,13 @@ fn pir_inst_tys(g : QbeGen, tparams : Array[String], targs : Array[Ty], tys : Ar
 ///|
 /// Builds a non-polymorphic `PirCalleeSpec` whose return ABI type is `rt`.
 fn pir_plain_callee_spec(
-  sym : String,
-  ptys : Array[Ty],
-  p_abi_tys : Array[Ty],
-  pmuts : Array[Bool],
-  rt : Ty,
-  is_extern_void : Bool,
-  is_sret : Bool,
+  sym : String, ptys : Array[Ty], p_abi_tys : Array[Ty], pmuts : Array[Bool],
+  rt : Ty, is_extern_void : Bool, is_sret : Bool,
 ) -> PirCalleeSpec {
   PirCalleeSpec::{
-    sym: sym,
-    param_tys: ptys,
-    param_abi_tys: p_abi_tys,
-    param_is_mut: pmuts,
-    ret_ty: rt,
-    ret_abi_ty: rt,
-    poly_tp_flags: [],
-    is_extern_void: is_extern_void,
-    is_sret: is_sret,
-    is_poly_ret: false,
+    sym: sym, param_tys: ptys, param_abi_tys: p_abi_tys, param_is_mut: pmuts,
+    ret_ty: rt, ret_abi_ty: rt, poly_tp_flags: [],
+    is_extern_void: is_extern_void, is_sret: is_sret, is_poly_ret: false,
   }
 }
 
@@ -78,53 +66,28 @@ fn pir_plain_callee_spec(
 /// `PirCalleeSpec` of a non-generic callee `fi` with signature types
 /// package-qualified as seen from `pkg`.
 fn pir_gq_callee_spec(sym : String, pkg : String, fi : FnInfo, is_sret : Bool) -> PirCalleeSpec {
-  let fd = fi.decl
   let ptys : Array[Ty] = []
   let pmuts : Array[Bool] = []
   for i, pt in fi.param_tys {
     ptys.push(l_gq_ty(pkg, pt))
-    pmuts.push(fd.params[i].is_mut)
+    pmuts.push(fi.decl.params[i].is_mut)
   }
-  let rt = l_gq_ty(pkg, fi.ret_ty)
-  PirCalleeSpec::{
-    sym: sym,
-    param_tys: ptys,
-    param_abi_tys: ptys,
-    param_is_mut: pmuts,
-    ret_ty: rt,
-    ret_abi_ty: rt,
-    poly_tp_flags: [],
-    is_extern_void: false,
-    is_sret: is_sret,
-    is_poly_ret: false,
-  }
+  pir_plain_callee_spec(sym, ptys, ptys, pmuts, l_gq_ty(pkg, fi.ret_ty), false, is_sret)
 }
 
 ///|
 /// Instantiates `StructInfo` field types for concrete `TStruct(name, targs)`.
 /// Fast-paths `targs.length() == 0` with zero allocation.
-fn pir_lookup_struct_info_inst(
-  g : QbeGen,
-  name : String,
-  targs : Array[Ty],
-) -> Option[StructInfo] {
-  if targs.length() == 0 {
-    return pir_lookup_struct_info(g, name)
-  }
+fn pir_lookup_struct_info_inst(g : QbeGen, name : String, targs : Array[Ty]) -> Option[StructInfo] {
+  if targs.length() == 0 { return pir_lookup_struct_info(g, name) }
   match pir_lookup_struct_info(g, name) {
-    Some(si) => {
-      if si.decl.type_params.length() != targs.length() {
-        return None
-      }
+    Some(si) if si.decl.type_params.length() == targs.length() =>
       Some(StructInfo::{
-        decl: si.decl,
-        field_names: si.field_names,
+        decl: si.decl, field_names: si.field_names,
         field_tys: pir_inst_tys(g, si.decl.type_params, targs, si.field_tys),
-        field_muts: si.field_muts,
-        field_privs: si.field_privs,
+        field_muts: si.field_muts, field_privs: si.field_privs,
       })
-    }
-    None => None
+    _ => None
   }
 }
 
@@ -133,28 +96,15 @@ fn pir_lookup_struct_info_inst(
 /// `TStruct(name, targs)`, returning `(field_index, field_ty)` in O(1) extra
 /// allocations (avoiding O(W) full-struct substitution on `LSSetField` writes
 /// to wide generic structs).
-fn pir_lookup_struct_field_inst(
-  g : QbeGen,
-  name : String,
-  targs : Array[Ty],
-  fname : String,
-) -> Option[(Int, Ty)] {
+fn pir_lookup_struct_field_inst(g : QbeGen, name : String, targs : Array[Ty], fname : String) -> Option[(Int, Ty)] {
   match pir_lookup_struct_info(g, name) {
     Some(si) => {
       let fidx = l_field_index(si, fname)
-      if fidx < 0 || fidx >= si.field_tys.length() {
-        return None
-      }
-      if targs.length() == 0 {
-        return Some((fidx, si.field_tys[fidx]))
-      }
-      if si.decl.type_params.length() != targs.length() {
-        return None
-      }
-      let utargs = pir_unqual_targs(g, targs)
-      let subst = make_subst(si.decl.type_params, utargs)
-      let fty = subst_ty(si.field_tys[fidx], subst)
-      Some((fidx, fty))
+      if fidx < 0 || fidx >= si.field_tys.length() { return None }
+      if targs.length() == 0 { return Some((fidx, si.field_tys[fidx])) }
+      if si.decl.type_params.length() != targs.length() { return None }
+      let subst = make_subst(si.decl.type_params, pir_unqual_targs(g, targs))
+      Some((fidx, subst_ty(si.field_tys[fidx], subst)))
     }
     None => None
   }
@@ -163,30 +113,12 @@ fn pir_lookup_struct_field_inst(
 ///|
 /// Instantiates enum variant field types for concrete `TEnum(ename, eargs)`.
 /// Fast-paths `eargs.length() == 0` with zero allocation.
-fn pir_lookup_enum_variant_inst(
-  g : QbeGen,
-  ek : String,
-  eargs : Array[Ty],
-  vname : String,
-) -> Option[(EnumInfo, Int, VariantInfo)] {
-  if eargs.length() == 0 {
-    return pir_lookup_enum_variant(g, ek, vname)
-  }
+fn pir_lookup_enum_variant_inst(g : QbeGen, ek : String, eargs : Array[Ty], vname : String) -> Option[(EnumInfo, Int, VariantInfo)] {
+  if eargs.length() == 0 { return pir_lookup_enum_variant(g, ek, vname) }
   match pir_lookup_enum_variant(g, ek, vname) {
-    Some((einfo, tag, vi)) => {
-      if einfo.decl.type_params.length() != eargs.length() {
-        return None
-      }
-      Some((
-        einfo,
-        tag,
-        VariantInfo::{
-          name: vi.name,
-          field_tys: pir_inst_tys(g, einfo.decl.type_params, eargs, vi.field_tys),
-        },
-      ))
-    }
-    None => None
+    Some((einfo, tag, vi)) if einfo.decl.type_params.length() == eargs.length() =>
+      Some((einfo, tag, VariantInfo::{ name: vi.name, field_tys: pir_inst_tys(g, einfo.decl.type_params, eargs, vi.field_tys) }))
+    _ => None
   }
 }
 
@@ -196,13 +128,8 @@ fn pir_lookup_enum_variant_inst(
 /// never enqueues monomorphizations into `g.mono_queue` (note: `qbe_call_needs_mono`
 /// may still lazily populate read-only analysis caches on `QbeGen`).
 fn pir_resolve_citem(
-  g : QbeGen,
-  lg : LG,
-  key : String,
-  targs : Array[Ty],
-  dicts : Array[LDict],
-  emit_mono~ : Bool = false,
-  probe~ : Bool = false,
+  g : QbeGen, lg : LG, key : String, targs : Array[Ty], dicts : Array[LDict],
+  emit_mono~ : Bool = false, probe~ : Bool = false,
 ) -> Option[PirCalleeSpec] {
   if starts_with_str(key, "fn:") {
     if targs.length() == 0 && dicts.length() == 0 && !probe {
@@ -332,20 +259,11 @@ fn pir_resolve_citem(
         }
         let tp_flags : Array[String] = []
         for ut in utargs { tp_flags.push(qbe_is_obj_flag(g, ut)) }
-        return Some(
-          PirCalleeSpec::{
-            sym: base_sym,
-            param_tys: ptys,
-            param_abi_tys: p_abi_tys,
-            param_is_mut: pmuts,
-            ret_ty: rt,
-            ret_abi_ty: pir_unqual_local_ty(g, gq_r),
-            poly_tp_flags: tp_flags,
-            is_extern_void: false,
-            is_sret: false,
-            is_poly_ret: true,
-          },
-        )
+        return Some(PirCalleeSpec::{
+          sym: base_sym, param_tys: ptys, param_abi_tys: p_abi_tys, param_is_mut: pmuts,
+          ret_ty: rt, ret_abi_ty: pir_unqual_local_ty(g, gq_r), poly_tp_flags: tp_flags,
+          is_extern_void: false, is_sret: false, is_poly_ret: true,
+        })
       }
       None => return None
     }
@@ -400,13 +318,7 @@ fn pir_resolve_citem(
 }
 
 ///|
-fn pir_find_impl_in_tc(
-  tc : TypeChecker,
-  tname : String,
-  m : String,
-  bound_tk : String,
-  need_recv : Bool,
-) -> Option[(TypeChecker, ImplInfo, FnInfo)] {
+fn pir_find_impl_in_tc(tc : TypeChecker, tname : String, m : String, bound_tk : String, need_recv : Bool) -> Option[(TypeChecker, ImplInfo, FnInfo)] {
   let qp = split_qual_name(tname)
   let local_tname = if qp.prefix == tc.pkg_name { qp.name } else { tname }
   let cands = match tc.impls_by_target.get(local_tname) {
@@ -415,21 +327,16 @@ fn pir_find_impl_in_tc(
   }
   match cands {
     Some(keys) => {
-      let mut i = 0
-      while i < keys.length() {
-        match tc.impls.get(keys[i]) {
-          Some(ii) =>
-            if ii.target_type == local_tname || ii.target_type == tname {
-              if bound_tk.length() == 0 || l_gq(tc.pkg_name, ii.trait_name) == bound_tk || l_gq(ii.pkg_name, ii.trait_name) == bound_tk {
-                match ii.methods.get(m) {
-                  Some(fi) if !need_recv || impl_method_has_recv(tc, ii, m, fi) => return Some((tc, ii, fi))
-                  _ => ()
-                }
-              }
+      for key in keys {
+        match tc.impls.get(key) {
+          Some(ii) if (ii.target_type == local_tname || ii.target_type == tname) &&
+            (bound_tk.length() == 0 || l_gq(tc.pkg_name, ii.trait_name) == bound_tk || l_gq(ii.pkg_name, ii.trait_name) == bound_tk) =>
+            match ii.methods.get(m) {
+              Some(fi) if !need_recv || impl_method_has_recv(tc, ii, m, fi) => return Some((tc, ii, fi))
+              _ => ()
             }
-          None => ()
+          _ => ()
         }
-        i = i + 1
       }
       None
     }
@@ -438,38 +345,19 @@ fn pir_find_impl_in_tc(
 }
 
 ///|
-fn pir_find_impl_for_method(
-  b : LB,
-  raw_rt : Ty,
-  m : String,
-  bound_tk : String,
-  need_recv : Bool,
-) -> Option[(TypeChecker, ImplInfo, FnInfo)] {
+fn pir_find_impl_for_method(b : LB, raw_rt : Ty, m : String, bound_tk : String, need_recv : Bool) -> Option[(TypeChecker, ImplInfo, FnInfo)] {
   let tname = ty_base_name(raw_rt)
-  match pir_find_impl_in_tc(b.tc, tname, m, bound_tk, need_recv) {
-    Some(hit) => return Some(hit)
-    None => ()
-  }
+  if pir_find_impl_in_tc(b.tc, tname, m, bound_tk, need_recv) is Some(hit) { return Some(hit) }
   if b.g.inputs.length() > 0 && b.g.inputs[0].tc.pkg_name != b.tc.pkg_name {
-    match pir_find_impl_in_tc(b.g.inputs[0].tc, tname, m, bound_tk, need_recv) {
-      Some(hit) => return Some(hit)
-      None => ()
-    }
+    if pir_find_impl_in_tc(b.g.inputs[0].tc, tname, m, bound_tk, need_recv) is Some(hit) { return Some(hit) }
   }
   let qp = split_qual_name(tname)
   if qp.prefix.length() > 0 && qp.prefix != b.tc.pkg_name {
-    match lg_tc(b.g, qp.prefix) {
-      Some(otc) => return pir_find_impl_in_tc(otc, tname, m, bound_tk, need_recv)
-      None => ()
-    }
+    if lg_tc(b.g, qp.prefix) is Some(otc) { return pir_find_impl_in_tc(otc, tname, m, bound_tk, need_recv) }
   }
   for inp in b.g.inputs {
-    let itc = inp.tc
-    if itc.pkg_name != b.tc.pkg_name {
-      match pir_find_impl_in_tc(itc, tname, m, bound_tk, need_recv) {
-        Some(hit) => return Some(hit)
-        None => ()
-      }
+    if inp.tc.pkg_name != b.tc.pkg_name {
+      if pir_find_impl_in_tc(inp.tc, tname, m, bound_tk, need_recv) is Some(hit) { return Some(hit) }
     }
   }
   None
