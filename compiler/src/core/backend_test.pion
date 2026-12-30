@@ -15760,14 +15760,14 @@ test "pending tuple/Result inference runtime equality: niche Option::None matche
     li = li + 1
   }
 
-  // Non-pending Ok(concrete) + match / is Ok(_) compatibility
-  let r_ok = Ok(1)
+  // Concrete Result + match / is Ok(_) compatibility
+  let r_ok : Result[Int, String] = Ok(1)
   let r_val = match r_ok {
     Ok(x) => x
     Err(_) => 0
   }
   assert_eq(r_val, 1)
-  let r_tag = Ok(3)
+  let r_tag : Result[Int, String] = Ok(3)
   assert_true(r_tag is Ok(_), "Ok(3) is Ok(_)")
 
   assert_true(pending_tuple_ret_helper() == (42, None), "forward tail hint tuple")
@@ -18531,7 +18531,7 @@ test "p1d1: open Option closures are rejected and Result closures normalize recu
     #|  g()
     #|}
     #|pub fn clo_opt_res_packed(x : Int) -> Option[Result[Int, Int]] {
-    #|  let g = fn(v : Int) { Some(Ok(v)) }
+    #|  let g = fn(v : Int) -> Option[Result[Int, Int]] { Some(Ok(v)) }
     #|  g(x)
     #|}
   let cr = check_source_files_full("p1d1_nested_norm", ["p1d1_nested_norm.pion"], [src])
@@ -18544,7 +18544,7 @@ test "p1d1: open Option closures are rejected and Result closures normalize recu
   let f3 = j2_extract_fn(ssa, "export function $pion_fn_clo_res_opt_none(")
   assert_true(!f3.contains("@opt_zn") && f3.contains("storel 0, %__sret"), f3)
   let f4 = j2_extract_fn(ssa, "export function $pion_fn_clo_opt_res_packed(")
-  assert_true(f4.contains("@res_upk_ok") && f4.contains("storel 1, %__sret"), f4)
+  assert_true(!f4.contains("@res_upk_ok") && f4.contains("storel 1, %__sret"), f4)
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   let wasm_bin = emit_wasm_from_ssa(wasm_ssa)
   assert_true(wasm_bin.length() >= 8 && wasm_bin[0].to_int() == 0x00, "nested norm wasm32 valid")
@@ -20616,7 +20616,7 @@ test "pir closure capture: unannotated Result Ok/Err captured in closure (dual-f
     #|  }
     #|}
     #|pub fn unconstrained_in_closure() -> Int {
-    #|  let r = Ok(42)
+    #|  let r : Result[Int, String] = Ok(42)
     #|  let f : () -> Int = fn() -> Int {
     #|    match r {
     #|      Ok(v) => v
@@ -20633,10 +20633,11 @@ test "pir closure capture: unannotated Result Ok/Err captured in closure (dual-f
     #|}
     #|pub enum SmallErr { Bad }
     #|pub fn dual_flow_in_closure() -> Int {
-    #|  let r = Ok(1)
+    #|  let r1 : Result[Int, SmallErr] = Ok(1)
+    #|  let r2 : Result[Int, String] = Ok(1)
     #|  let f : () -> Int = fn() -> Int {
-    #|    let p : Array[Result[Int, SmallErr]] = [r]
-    #|    let b : Array[Result[Int, String]] = [r]
+    #|    let p : Array[Result[Int, SmallErr]] = [r1]
+    #|    let b : Array[Result[Int, String]] = [r2]
     #|    let a = match p[0] { Ok(v) => v; Err(_) => 0 }
     #|    let c = match b[0] { Ok(v) => v; Err(_) => 0 }
     #|    a + c
@@ -20654,6 +20655,19 @@ test "pir closure capture: unannotated Result Ok/Err captured in closure (dual-f
   assert_true(res.ssa.contains("export function w $pion_fn_unconstrained_in_closure("), "unconstrained_in_closure must lower cleanly")
   assert_true(res.ssa.contains("export function w $pion_fn_mut_arr_in_closure("), "mut_arr_in_closure must lower cleanly")
   assert_true(res.ssa.contains("export function w $pion_fn_dual_flow_in_closure("), "dual_flow_in_closure must lower cleanly")
+
+  let unres_cr = check_source_files_full(
+    "closure_res_unres",
+    ["main.pion"],
+    ["pub fn f() -> Int { let r = Ok(42); let g : () -> Int = fn() -> Int { match r { Ok(v) => v; Err(_) => 0 } }; g() }\n"],
+  )
+  assert_true(unres_cr.diagnostics.length() >= 1 && unres_cr.diagnostics[0].code == "E_MISSING_TYPE", check_result_to_json(unres_cr.diagnostics))
+  let dual_cr = check_source_files_full(
+    "closure_res_dual",
+    ["main.pion"],
+    ["pub enum SmallErr { Bad }\npub fn f() -> Int { let r = Ok(1); let g : () -> Int = fn() -> Int { let p : Array[Result[Int, SmallErr]] = [r]; let b : Array[Result[Int, String]] = [r]; match p[0] { Ok(v) => v; Err(_) => 0 } + match b[0] { Ok(v) => v; Err(_) => 0 } }; g() }\n"],
+  )
+  assert_true(dual_cr.diagnostics.length() >= 1 && dual_cr.diagnostics[0].code == "E_TYPE_MISMATCH", check_result_to_json(dual_cr.diagnostics))
 }
 
 ///|
@@ -23754,8 +23768,8 @@ test "p1c_2c_tuple_proj_alias_dce_sroa" {
   assert_eq(se_t.1.a, 10)
   assert_eq(se_box.v, 5)
 
-  // Neg 5: borrowed combined (Ok, None) reuse (untyped Result norm guard on stack-agg LSLet)
-  let mk_uboth = fn(x : Int) { (Ok(x), None as Option[Int]) }
+  // Neg 5: concrete combined (Ok, None) closure return
+  let mk_uboth = fn(x : Int) -> (Result[Int, P1c2cErr], Option[Int]) { (Ok(x), None) }
   let ub8 : (Result[Int, P1c2cErr], Option[Int]) = mk_uboth(8)
   let ub_check = fn(p : (Result[Int, P1c2cErr], Option[Int])) -> Int {
     match (p.0, p.1) {

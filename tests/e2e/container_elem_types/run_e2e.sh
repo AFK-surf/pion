@@ -208,8 +208,8 @@ for MODE in "" --release; do
   [ "$("$PIONC" run $MODE "$TMP_DIR/unread.pion")" = "12 13" ] || fail "unread containers ${MODE:-dev}"
 done
 
-# 4. One use per line, in the arm that names the open half of `Ok(1)` `e`: no value of it
-# exists, so the other arm runs, but the code for this one has to be valid.
+# 4. Open `Result` in `match Ok(1)` is rejected when nothing fixes `Err`, while
+# containers with inferred element types still build under a concrete `Result`.
 {
   wf <<'EOF'
 struct P { mut n : Int }
@@ -220,9 +220,7 @@ fn log(s : String) -> Unit { ignore(s) }
 fn gid[T](x : T) -> T { x }
 fn geq[T : Eq](x : T, y : T) -> Bool { x == y }
 EOF
-  awk '{ printf "fn use_%d(w : World) -> Int {\n  match Ok(1) {\n    Ok(q) => q\n    Err(e) => {\n      %s\n      0\n    }\n  }\n}\n", NR, $0
-         sum = sum " + use_" NR "(world)" }
-    END { print "fn main(world : World) -> Int {\n  io_println(world, (0" sum " - " NR ").to_string())\n  0\n}" }' <<'EOF'
+  awk '{ printf "fn use_%d(w : World) -> Int {\n  match Ok(1) {\n    Ok(q) => q\n    Err(e) => {\n      %s\n      0\n    }\n  }\n}\n", NR, $0 }' <<'EOF'
 let x = e; ignore(x)
 log(e)
 io_println(w, e)
@@ -249,6 +247,23 @@ let f = fn() -> String { e }; log(f())
 match (e, 1) { t => { let f = fn() { ignore(t) }; f() } }
 scope(w, fn(s) { spawn(s, fn() { ignore(e) }) })
 match (None as Option[String]) { Some(x) => { let f = fn() { log(x) }; f() }; None => () }
+EOF
+} > "$TMP_DIR/half_open.pion"
+"$PIONC" check --json "$TMP_DIR/half_open.pion" > "$TMP_DIR/half_open.json" && fail "accepted half_open.pion"
+python3 - "$TMP_DIR/half_open.json" <<'PY'
+import json, sys
+ds = json.load(open(sys.argv[1]))["diagnostics"]
+assert ds and all(d["code"] == "E_MISSING_TYPE" for d in ds), ds
+print("container_elem_types: %d open Result match uses rejected" % len(ds))
+PY
+{
+  wf <<'EOF'
+struct P { mut n : Int }
+fn log(s : String) -> Unit { ignore(s) }
+EOF
+  awk '{ printf "fn use_%d(w : World) -> Int {\n  match (Ok(1) as Result[Int, String]) {\n    Ok(q) => q\n    Err(e) => {\n      ignore(e)\n      %s\n      0\n    }\n  }\n}\n", NR, $0
+         sum = sum " + use_" NR "(world)" }
+    END { print "fn main(world : World) -> Int {\n  io_println(world, (0" sum " - " NR ").to_string())\n  0\n}" }' <<'EOF'
 io_println(w, [][0])
 ignore(env_get(w, [][0]))
 io_println(w, [][0] + "a")

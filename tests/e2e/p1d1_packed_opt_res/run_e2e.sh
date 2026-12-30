@@ -178,7 +178,7 @@ fn clo_res_tuple_both(ok : Bool) -> Result[(Int, Option[Int]), Option[String]] {
 }
 
 fn clo_opt_res_packed(ok : Bool) -> Option[Result[Int, CryptoErr]] {
-  let g = fn(x : Int) {
+  let g = fn(x : Int) -> Option[Result[Int, CryptoErr]] {
     if ok {
       Some(Ok(x))
     } else {
@@ -189,12 +189,12 @@ fn clo_opt_res_packed(ok : Bool) -> Option[Result[Int, CryptoErr]] {
 }
 
 fn clo_opt_tup_res() -> Option[(Int, Result[Int, CryptoErr])] {
-  let g = fn(x : Int) { Some((x, Ok(x * 2))) }
+  let g = fn(x : Int) -> Option[(Int, Result[Int, CryptoErr])] { Some((x, Ok(x * 2))) }
   g(21)
 }
 
 fn clo_both_res_and_opt() -> (Result[Int, CryptoErr], Option[Int]) {
-  let g = fn(x : Int) { (Ok(x), None as Option[Int]) }
+  let g = fn(x : Int) -> (Result[Int, CryptoErr], Option[Int]) { (Ok(x), None) }
   g(7)
 }
 
@@ -423,29 +423,31 @@ pub fn main(w : World) -> Int {
   mt_arr.push(mixed_t)
   sink_check(mt_arr[0].0, 1, "mixed tuple slot 0")
   sink_check(mt_arr[0].1, 14, "mixed tuple slot 1")
-  // Dual flow: same unannotated `ur1` flows into BOTH packed Result[Int, CryptoErr] AND boxed Result[Int, String]
+  // Separate bindings: packed Result[Int, CryptoErr] and boxed Result[Int, String]
+  let ur1_s : Result[Int, String] = Ok(1)
   let dual_packed : Array[Result[Int, CryptoErr]] = [ur1]
-  let dual_boxed : Array[Result[Int, String]] = [ur1]
+  let dual_boxed : Array[Result[Int, String]] = [ur1_s]
   sink_check(dual_packed[0], 1, "dual packed")
   must(dual_boxed[0] == Ok(1), "dual boxed")
-  // Closure capturing unannotated `ur1` and flowing into BOTH packed & boxed Result (escaping heap closure)
+  // Closure capturing concrete `ur1` and `ur1_s` (escaping heap closure)
   let cap_dual : (Bool) -> Option[Result[Int, String]] = fn(packed : Bool) -> Option[Result[Int, String]] {
     if packed {
       let dp : Array[Result[Int, CryptoErr]] = [ur1]
       sink_check(dp[0], 1, "closure captured dual packed")
       None
     } else {
-      Some(ur1)
+      Some(ur1_s)
     }
   }
   must(cap_dual(true).is_none(), "closure captured dual packed branch")
   must(cap_dual(false) == Some(Ok(1)), "closure captured dual boxed branch")
-  // Unannotated Result passed to an inlined callee expecting packed Result[Int, Int]
-  // (both directly and captured inside a closure flowing into packed + boxed callees).
-  let ur3 = Ok(3)
-  must(sink_int_res(ur3) == 3, "direct inlined packed Result[Int, Int] from untyped Ok")
-  let cap_int_dual : () -> Int = fn() -> Int { sink_int_res(ur3) + sink_str_res(ur3) }
-  must(cap_int_dual() == 6, "closure captured untyped Ok into packed Result[Int, Int] + boxed Result[Int, String]")
+  // Result passed to an inlined callee expecting packed Result[Int, Int]
+  // (both directly and captured inside a closure with separate boxed Result[Int, String]).
+  let ur3_i : Result[Int, Int] = Ok(3)
+  let ur3_s : Result[Int, String] = Ok(3)
+  must(sink_int_res(ur3_i) == 3, "direct inlined packed Result[Int, Int] from Ok")
+  let cap_int_dual : () -> Int = fn() -> Int { sink_int_res(ur3_i) + sink_str_res(ur3_s) }
+  must(cap_int_dual() == 6, "closure captured Ok into packed Result[Int, Int] + boxed Result[Int, String]")
   // Unannotated array literal refined by second element (must not double-free element 0)
   let unann_arr = [ur1, Err(CryptoErr::BadTag)]
   sink_check(unann_arr[0], 1, "unann arr[0]")
@@ -547,7 +549,7 @@ pub fn main(w : World) -> Int {
   omx.unlock()
   opt_sink_check(omv, 6, "Mutex::new")
   // Borrowed combined (Result, Option)
-  let mk_uboth = fn(x : Int) { (Ok(x), None as Option[Int]) }
+  let mk_uboth = fn(x : Int) -> (Result[Int, CryptoErr], Option[Int]) { (Ok(x), None) }
   let ub8 = mk_uboth(8)
   let both_check = fn(v : (Result[Int, CryptoErr], Option[Int])) -> Int {
     match v {

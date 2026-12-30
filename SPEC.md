@@ -1102,18 +1102,19 @@ bench "bench name" {
     A use at a known type that cannot reach where the container is created is `E_MISSING_TYPE`, as for what a stored closure returns (`let f = fn() { [] }`): give the container a typed binding.
     So is an operation on an element whose type is not known yet (`xs[0] + xs[1]`, `xs[0].name`).
     A container whose elements nothing reads needs no type (`[].length()`, `for x in []`, `let _ = Map([])`): its element type is `Int`.
-    The unconstructed half of a `Result` (the error type of `Ok(4)`, the ok type of `Err(e)`) may stay open in a value.
-    That value can then be read at several types (`for r in [Ok(4)]`); a container inside it cannot.
-    An open `Option` (`None`, including inside `Ok(None)`, `Err(None)`, tuples, arrays, structs, blocks, and `==`/`!=`/`physical_equal` comparisons) settles its `Option` slot on the binding's first concrete use, while leaving any unconstructed `Result` half open.
-    A name for an open `Result` half (`match Ok(4) { Ok(n) => n; Err(e) => .. }`) may be passed on, captured, or used at a known type (`log(e)`, `e + "!"`), each time at another one.
-    An operation that picks its code by the type of such a name (`e.length()`, `e.code`, `e[0]`, `e(1)`, `e == e`, `"\{e}"`, `e?`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait other than `Eq` or `Send`) is `E_MISSING_TYPE`, unless a later assignment shows the type (`r = Err("a")` for `let mut r = Ok(4)`).
+    The unconstructed half of a `Result` (the error type of `Ok(4)`, the ok type of `Err(e)`) must be determined before it escapes type checking, like an open `Option` (`None`).
+    An open `Option` or `Result` (`None`, `Ok(4)`, `Err(e)`, including inside `Ok(None)`, `Err(None)`, `Some(Ok(4))`, tuples, arrays, structs, blocks, and `==`/`!=`/`physical_equal` comparisons) settles its missing type parameter on the binding's first concrete use;
+    if nothing fixes it before the enclosing scope or unannotated closure ends, it is rejected with `E_MISSING_TYPE`.
+    Within the scope where a `let mut` binding is still unrefined, a later assignment (`r = Err("a")` for `let mut r = Ok(4)`) or concrete use of the binding fixes the missing half;
+    for a name bound to an open `Result` half in a `match` arm (`match Ok(4) { Ok(n) => n; Err(e) => .. }`),
+    an operation that picks its code by the type of such a name (`e.length()`, `e.code`, `e[0]`, `e(1)`, `e == e`, `"\{e}"`, `e?`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait other than `Eq` or `Send`) is `E_MISSING_TYPE`,
+    and otherwise the unrefined `Result` expression itself is rejected with `E_MISSING_TYPE`.
     `e(1)` is such an operation even where a function is called `e`: a call passes over a local that is no function, so what it calls depends on the type.
     All of this is decided by the type checker: code generation never picks a layout for an unknown element type and stops the build instead.
   - An unannotated empty collection (`let xs = []`, `Array::new()`, `Array::with_capacity(cap)`, `ImmArray::new()`, `let m = Map([])`, `Map()`, `Map::new()`, `Map::with_capacity(cap)`,
     including when placed as the tail expression of a block `{ ...; [] }`) or an unannotated binding initialized by an under-constrained generic call or generic struct/container/tuple initializer returning a generic `struct`,
-    `enum`, `Option`, `Array`, `FixedArray`, `ImmArray`, `Map`, tuple containing materialized unresolved polymorphic elements (`let b = (0, [1, 2, 3], Option::None)` — excluding the unconstructed arm of a `Result` or unannotated `Channel`/`Mutex` such as `(1, Ok(2))` or `(1, Channel::new(1))`),
-    or `Result` whose constructed payload itself contains a materialized unresolved nested type (`let r = Ok(Option::None)`;
-    a plain `let r = Ok(1)` whose only unresolved side is the unconstructed arm is not pending) (`let m = make_box()`, `let c = Cell::{ item: None }`) takes its concrete type, within its own block,
+    `enum`, `Option`, `Array`, `FixedArray`, `ImmArray`, `Map`, tuple containing materialized unresolved polymorphic elements (`let b = (0, [1, 2, 3], Option::None)` — excluding unannotated `Channel`/`Mutex` such as `(1, Channel::new(1))`),
+    or `Result` whose constructed payload itself contains a materialized unresolved nested type (`let r = Ok(Option::None)` or `let r = Ok(1)` when no later use fixes the missing half) (`let m = make_box()`, `let c = Cell::{ item: None }`) takes its concrete type, within its own block,
     from (1) a concrete expected-type use — including directly or nested inside a struct literal, tuple, `Some`/`Ok`/`Err` constructor, block, `if`,
     or `match` in the block's tail expression or a later `return` (forward hint applies only to empty collections, generic/container initializers including `Mutex::new([])` / `Channel::new(n)` / `Strong::new([])` / `Weak::empty()`, and tuples containing polymorphic elements,
     never to scalar `let` bindings), a typed parameter/field/annotation/assignment (including generic function/method arguments where a pending identifier is deferred to pass 1 so sibling arguments can bind the shared type parameter first),

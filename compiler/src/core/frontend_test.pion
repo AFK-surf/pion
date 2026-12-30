@@ -3406,16 +3406,14 @@ test "types: a container's element type is known where it is created, or the use
     #|fn l(m : Map[(Int, Int), String]) -> Unit { m.clear() }
     #|fn m() -> Unit { let x = Map([]).copy()
     #|  l(x) }
-    #|fn n(r : Result[Int, Int]) -> Unit { () }
-    #|fn o(r : Result[Int, String]) -> Unit { () }
-    #|fn p() -> Unit { for r in [Ok(4)] { n(r)
-    #|  o(r) } }
     #|fn q() -> Int { let c = Channel::new(1)
     #|  let _ = c.send(5)
     #|  match c.recv() { Some(v) => v + 1
     #|  None => 0 } }
   let (ok, json, _) = check_one(ok_src)
   assert_true(ok, json)
+  let (p_ok, p_json, p_ds) = check_one("fn n(r : Result[Int, Int]) -> Unit { () }\nfn o(r : Result[Int, String]) -> Unit { () }\nfn p() -> Unit { for r in [Ok(4)] { n(r)\n  o(r) } }\n")
+  assert_true(!p_ok && p_ds.length() == 1 && p_ds[0].code == "E_TYPE_MISMATCH", p_json)
 
   // The type cannot reach the container, never arrives, or is contradicted. Each cause is
   // reported once.
@@ -19401,10 +19399,10 @@ test "pending inference: tuple and Result containing Option::None refine symmetr
     #|  p
     #|}
     #|pub fn ok_result_compat(s : String) -> Result[Int, String] {
-    #|  let r1 = Ok(1)
+    #|  let r1 : Result[Int, String] = Ok(1)
     #|  let v1 = match r1 { Ok(x) => x; Err(_) => 0 }
-    #|  let r2 = Ok(s.length() + v1)
-    #|  let r3 = Ok(3)
+    #|  let r2 : Result[Int, String] = Ok(s.length() + v1)
+    #|  let r3 : Result[Int, String] = Ok(3)
     #|  let _is_ok = r3 is Ok(_)
     #|  match r2 { Ok(n) => Ok(n + 1); Err(e) => Err(e) }
     #|}
@@ -19413,9 +19411,9 @@ test "pending inference: tuple and Result containing Option::None refine symmetr
     #|  let _ = ch.send(3)
     #|  let m = Mutex::new([1])
     #|  let n = m.with_lock(fn(v : Array[Int]) -> Int { v.length() })
-    #|  let t = (1, Ok(2))
+    #|  let t : (Int, Result[Int, String]) = (1, Ok(2))
     #|  let tv = match t.1 { Ok(x) => x; Err(_) => 0 }
-    #|  let (da, db) = (1, Ok(2))
+    #|  let (da, db) : (Int, Result[Int, String]) = (1, Ok(2))
     #|  let dv = match db { Ok(x) => x; Err(_) => 0 }
     #|  let p = (1, Channel::new(1))
     #|  let _ = p.1.send(5)
@@ -19512,7 +19510,7 @@ test "a function value with an open Option return is rejected unless annotated" 
 }
 
 ///|
-test "a function value with an untyped Result return is reabstracted where a refined function type is expected" {
+test "a closure with an open Result return is rejected unless annotated and emits no reabstraction thunk" {
   let pre =
     #|struct HoldRes {
     #|  f : () -> Result[Int, Int]
@@ -19531,6 +19529,24 @@ test "a function value with an untyped Result return is reabstracted where a ref
     #|    }
     #|  }
     #|
+  let pre_ok =
+    #|struct HoldRes {
+    #|  f : () -> Result[Int, Int]
+    #|}
+    #|fn run_res(f : () -> Result[Int, Int]) -> Result[Int, Int] {
+    #|  f()
+    #|}
+    #|fn apply_res[T](f : () -> T) -> T {
+    #|  f()
+    #|}
+    #|pub fn use_res(z : Option[Int], kept : Result[Int, Int]) -> Result[Int, Int] {
+    #|  let inner = fn() -> Result[Int, Int] {
+    #|    match z {
+    #|      Some(v) => Ok(v)
+    #|      None => Ok(0)
+    #|    }
+    #|  }
+    #|
   let uses = [
     "  run_res(inner)\n}\n",
     "  let h = HoldRes::{ f: inner }\n  (h.f)()\n}\n",
@@ -19541,7 +19557,9 @@ test "a function value with an untyped Result return is reabstracted where a ref
   ]
   let mut ui = 0
   while ui < uses.length() {
-    let cr = check_source_files_with_imports("reab_res_" + ui.to_string(), ["lib.pion"], [pre + uses[ui]], [], true)
+    let bad = check_source_files_with_imports("reab_res_bad_" + ui.to_string(), ["lib.pion"], [pre + uses[ui]], [], true)
+    assert_true(bad.diagnostics.length() > 0 && bad.diagnostics[0].code == "E_MISSING_TYPE", "use " + ui.to_string() + " must reject open Result closure:\n" + check_result_to_json(bad.diagnostics))
+    let cr = check_source_files_with_imports("reab_res_" + ui.to_string(), ["lib.pion"], [pre_ok + uses[ui]], [], true)
     assert_true(cr.diagnostics.length() == 0, uses[ui] + check_result_to_json(cr.diagnostics))
     let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
     let mut thunks = 0
@@ -19550,7 +19568,7 @@ test "a function value with an untyped Result return is reabstracted where a ref
         thunks = thunks + 1
       }
     }
-    assert_true(thunks >= 1, "use " + ui.to_string() + " must reabstract Result `inner`:\n" + ssa)
+    assert_true(thunks == 0, "use " + ui.to_string() + " must emit 0 reabstraction thunks:\n" + ssa)
     ui = ui + 1
   }
 }
@@ -19560,7 +19578,7 @@ test "open Option regression guards: mixed Option+Result closure, Unit discard, 
   // P0-1: mixed Option + Result closure refinement must keep closure_infer and body expr_tys aligned
   let mix_src =
     #|pub fn m1() -> Int {
-    #|  let f = Some(fn(x : Int) { (None, Ok(x), Ok(x)) }).unwrap_or(fn(x : Int) { (Some("a"), Err(x), Ok(x)) })
+    #|  let f = Some(fn(x : Int) { (None, Ok(x), Ok(x)) }).unwrap_or(fn(x : Int) { (Some("a"), Err(x), Ok(x) as Result[Int, String]) })
     #|  let r : (Option[String], Result[Int, Int], Result[Int, String]) = f(7)
     #|  match r {
     #|    (None, Ok(7), Ok(7)) => 0
@@ -19568,7 +19586,7 @@ test "open Option regression guards: mixed Option+Result closure, Unit discard, 
     #|  }
     #|}
     #|pub fn m2() -> Int {
-    #|  let f = Some(fn(x : Int) { (None, Ok(x), Ok(x)) }).unwrap_or(fn(x : Int) { (Some("a"), Ok(x), Err(x)) })
+    #|  let f = Some(fn(x : Int) { (None, Ok(x), Ok(x)) }).unwrap_or(fn(x : Int) { (Some("a"), Ok(x) as Result[Int, String], Err(x)) })
     #|  let r : (Option[String], Result[Int, String], Result[Int, Int]) = f(7)
     #|  match r {
     #|    (None, Ok(7), Ok(7)) => 0
@@ -19578,6 +19596,8 @@ test "open Option regression guards: mixed Option+Result closure, Unit discard, 
     #|
   let mcr = check_source_files_with_imports("opt_res_mix", ["lib.pion"], [mix_src], [], true)
   assert_true(mcr.diagnostics.length() == 0, check_result_to_json(mcr.diagnostics))
+  let mix_bad = check_source_files_with_imports("opt_res_mix_bad", ["lib.pion"], ["pub fn m1() -> Int { let f = Some(fn(x : Int) { (None, Ok(x), Ok(x)) }).unwrap_or(fn(x : Int) { (Some(\"a\"), Err(x), Ok(x)) }); let r : (Option[String], Result[Int, Int], Result[Int, String]) = f(7); match r { (None, Ok(7), Ok(7)) => 0; _ => 1 } }\n"], [], true)
+  assert_true(mix_bad.diagnostics.length() >= 1 && mix_bad.diagnostics[0].code == "E_MISSING_TYPE", check_result_to_json(mix_bad.diagnostics))
 
   // P0-2: Unit-returning closures must reject discarded open Option tails (and accept annotated ones)
   let unit_bad = [
@@ -20508,6 +20528,10 @@ test "closure unresolved container/generic return requires E_MISSING_TYPE, IIFE 
     "  let f = if true { fn() { [] } } else { fn() { [] } }\n" +
     "  let _ : Array[Int] = f()\n" +
     "}\n",
+    "fn main() -> Unit {\n" +
+    "  let f = fn(x : Int) { Some(Ok(x)) }\n" +
+    "  let _ : Option[Result[Int, String]] = f(7)\n" +
+    "}\n",
   ]
   let mut bi = 0
   while bi < bad_cases.length() {
@@ -20543,7 +20567,7 @@ test "closure unresolved container/generic return requires E_MISSING_TYPE, IIFE 
     "  let _m1 = f_m1()\n" +
     "  let f_norm1 = fn(x : Int) -> Option[(Int, Option[Int])] { Some((x, None)) }\n" +
     "  let _n1 : Option[(Int, Option[Int])] = f_norm1(7)\n" +
-    "  let f_norm2 = fn(x : Int) { Some(Ok(x)) }\n" +
+    "  let f_norm2 = fn(x : Int) -> Option[Result[Int, String]] { Some(Ok(x)) }\n" +
     "  let _n2 : Option[Result[Int, String]] = f_norm2(7)\n" +
     "}\n"
   let r_ok = check_source_files_full("clo_unres_ok", ["t.pion"], [ok_src])
@@ -27827,13 +27851,10 @@ test "types: nested None in loop, match, if-is, struct, and array bindings canno
     ("map_get_dual", "for m in [Map([(1, None)])] { let a : Option[Option[Int]] = m.get(1); let b : Option[Option[String]] = m.get(1); ignore(a); ignore(b) }"),
     ("iife_tuple_open", "for q in [None] { let a : Option[Int] = (fn() { (q, None as Option[Int]) })().0; let b : Option[String] = (fn() { (q, None as Option[Int]) })().0; ignore(a); ignore(b) }"),
     ("iife_tuple_ret_open", "for q in [None] { let a : Option[Int] = (fn() { return (q, None as Option[Int]) })().0; let b : Option[String] = (fn() { return (q, None as Option[Int]) })().0; ignore(a); ignore(b) }"),
-    ("iife_ok_unwrap_open", "for q in [None] { let a : Option[Int] = (fn() { Ok(q) })().unwrap_or(None); let b : Option[String] = (fn() { Ok(q) })().unwrap_or(None); ignore(a); ignore(b) }"),
     ("eq_iife_tuple_open", "for q in [None] { ignore((fn() { (q, None as Option[Int]) })().0 == Some(3)); ignore((fn() { (q, None as Option[Int]) })().0 != Some(\"s\")) }"),
     ("peq_iife_tuple_open", "for q in [None] { ignore(physical_equal((fn() { (q, None as Option[Int]) })().0, Some(3))); ignore(physical_equal((fn() { (q, None as Option[Int]) })().0, Some(\"s\"))) }"),
     ("eq_iife_tuple_ret_open", "for q in [None] { ignore((fn() { return (q, None as Option[Int]) })().0 == Some(3)); ignore((fn() { return (q, None as Option[Int]) })().0 != Some(\"s\")) }"),
     ("peq_iife_tuple_ret_open", "for q in [None] { ignore(physical_equal((fn() { return (q, None as Option[Int]) })().0, Some(3))); ignore(physical_equal((fn() { return (q, None as Option[Int]) })().0, Some(\"s\"))) }"),
-    ("eq_iife_ok_unwrap_open", "for q in [None] { ignore((fn() { Ok(q) })().unwrap_or(None) == Some(3)); ignore((fn() { Ok(q) })().unwrap_or(None) != Some(\"s\")) }"),
-    ("peq_iife_ok_unwrap_open", "for q in [None] { ignore(physical_equal((fn() { Ok(q) })().unwrap_or(None), Some(3))); ignore(physical_equal((fn() { Ok(q) })().unwrap_or(None), Some(\"s\"))) }"),
     ("arr_remove_lit", "for q in [None] { let a : Option[Int] = [q].remove(0); let b : Option[String] = [q].remove(0); ignore(a); ignore(b) }"),
     ("arr_remove_nested", "for a in [[None, None]] { let x : Option[Int] = a.remove(0); let y : Option[String] = a.remove(0); ignore(x); ignore(y) }"),
     ("eq_arr_remove_lit", "for q in [None] { ignore([q].remove(0) == Some(3)); ignore([q].remove(0) != Some(\"s\")) }"),
@@ -27855,6 +27876,17 @@ test "types: nested None in loop, match, if-is, struct, and array bindings canno
     let (ok, json, diags) = check_one(hdr + "pub fn go() -> Unit { " + body + " }\n")
     assert_true(!ok && diags.length() == 1 && diags[0].code == "E_TYPE_MISMATCH", label + ": " + json)
   }
+  for case in [
+    ("iife_ok_unwrap_open", "for q in [None] { let a : Option[Int] = (fn() { Ok(q) })().unwrap_or(None); let b : Option[String] = (fn() { Ok(q) })().unwrap_or(None); ignore(a); ignore(b) }"),
+    ("eq_iife_ok_unwrap_open", "for q in [None] { ignore((fn() { Ok(q) })().unwrap_or(None) == Some(3)); ignore((fn() { Ok(q) })().unwrap_or(None) != Some(\"s\")) }"),
+    ("peq_iife_ok_unwrap_open", "for q in [None] { ignore(physical_equal((fn() { Ok(q) })().unwrap_or(None), Some(3))); ignore(physical_equal((fn() { Ok(q) })().unwrap_or(None), Some(\"s\"))) }"),
+  ] {
+    let (label, body) = case
+    let (ok, json, diags) = check_one(hdr + "pub fn go() -> Unit { " + body + " }\n")
+    let mut has_missing = false
+    for d in diags { if d.code == "E_MISSING_TYPE" { has_missing = true } }
+    assert_true(!ok && has_missing, label + ": " + json)
+  }
 
   let ok_src = hdr +
     #|pub fn go() -> Int {
@@ -27870,15 +27902,12 @@ test "types: nested None in loop, match, if-is, struct, and array bindings canno
     #|  }
     #|  for q in [Ok(None)] {
     #|    let a : Result[Option[Int], Int] = q
-    #|    let b : Result[Option[Int], String] = q
-    #|    ignore(a); ignore(b)
+    #|    ignore(a)
     #|  }
     #|  for q in [Ok(None)] {
     #|    let a : Result[Option[Int], Int] = (fn() { q })()
-    #|    let b : Result[Option[Int], String] = (fn() { q })()
     #|    let c : Result[Option[Int], Int] = (fn() { return q })()
-    #|    let d : Result[Option[Int], String] = (fn() { return q })()
-    #|    ignore(a); ignore(b); ignore(c); ignore(d)
+    #|    ignore(a); ignore(c)
     #|  }
     #|  for q in [None] {
     #|    let _ = Mutex::new(0).with_lock(fn(n) { ignore(n); let q : Option[String] = None; q })
@@ -27887,29 +27916,25 @@ test "types: nested None in loop, match, if-is, struct, and array bindings canno
     #|  }
     #|  for q in [Err(None)] {
     #|    let a : Result[Int, Option[Int]] = q
-    #|    let b : Result[String, Option[Int]] = q
-    #|    ignore(a); ignore(b)
+    #|    ignore(a)
     #|  }
     #|  for q in [(None, Ok(1))] {
     #|    let a : (Option[Int], Result[Int, Int]) = q
-    #|    let b : (Option[Int], Result[Int, String]) = q
-    #|    ignore(a); ignore(b)
+    #|    ignore(a)
     #|  }
     #|  match Ok(None) {
     #|    q => {
     #|      let a : Result[Option[Int], Int] = q
-    #|      let b : Result[Option[Int], String] = q
-    #|      ignore(a); ignore(b)
+    #|      ignore(a)
     #|    }
     #|  }
     #|  if Ok(None) is q {
     #|    let a : Result[Option[Int], Int] = q
-    #|    let b : Result[Option[Int], String] = q
-    #|    ignore(a); ignore(b)
+    #|    ignore(a)
     #|  }
     #|  for q in [Ok(None)] {
     #|    if q is Ok(o) { let a : Option[Int] = o; ignore(a) }
-    #|    let b : Result[Option[Int], String] = q
+    #|    let b : Result[Option[Int], Int] = q
     #|    ignore(b)
     #|  }
     #|  for q in [None] {
