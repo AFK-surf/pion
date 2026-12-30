@@ -26350,3 +26350,84 @@ test "qbe_scan_stmts_eq_arith covers fn values, index_of, and omitted defaults w
     }
   }
 }
+
+test "map_string_with_capacity_prealloc" {
+  let src =
+    #|fn mk_si() -> Map[String, Int] { Map::with_capacity(1024) }
+    #|fn mk_ss() -> Map[String, String] { Map::with_capacity(1024) }
+    #|fn mk_zero() -> Map[String, Int] { Map::with_capacity(0) }
+    #|fn mk_empty() -> Map[String, Int] { Map::new() }
+    #|fn mk_gen[V](n : Int) -> Map[String, V] { Map::with_capacity(n) }
+    #|pub fn main() -> Int {
+    #|  let _ = mk_si()
+    #|  let _ = mk_ss()
+    #|  let _ = mk_zero()
+    #|  let _ = mk_empty()
+    #|  let _ : Map[String, Int] = mk_gen(16)
+    #|  let _ : Map[String, String] = mk_gen(16)
+    #|  0
+    #|}
+  let cr = check_source_files_full("mcap", ["mcap.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let ssa_dev = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let parts = ssa.split("function ")
+  let fn_body = fn(nm : String) -> String {
+    let mut i = 0
+    while i < parts.length() {
+      if parts[i].starts_with("l $pion_fn_" + nm + "(") {
+        return parts[i]
+      }
+      i = i + 1
+    }
+    ""
+  }
+  let f_si = fn_body("mk_si")
+  let f_ss = fn_body("mk_ss")
+  let f_zero = fn_body("mk_zero")
+  let f_empty = fn_body("mk_empty")
+  assert_true(f_si.contains("call $pion_map_new_cap(w 0, l 1024)"), f_si)
+  assert_true(f_ss.contains("call $pion_map_new_cap(w 1, l 1024)"), f_ss)
+  assert_true(f_zero.contains("call $pion_map_new(w 0)"), f_zero)
+  assert_true(f_empty.contains("call $pion_map_new(w 0)"), f_empty)
+  let dev_parts = ssa_dev.split("function ")
+  let mut gen_w0 = 0
+  let mut gen_w1 = 0
+  let mut gen_seen = 0
+  let mut i = 0
+  while i < dev_parts.length() {
+    if dev_parts[i].starts_with("l $pion_fn_mk_gen__mono_") {
+      gen_seen = gen_seen + 1
+      assert_true(!dev_parts[i].contains("call $pion_map_new("), dev_parts[i])
+      if dev_parts[i].contains("call $pion_map_new_cap(w 0, l %t") {
+        gen_w0 = gen_w0 + 1
+      }
+      if dev_parts[i].contains("call $pion_map_new_cap(w 1, l %t") {
+        gen_w1 = gen_w1 + 1
+      }
+    }
+    i = i + 1
+  }
+  assert_true(gen_seen == 2 && gen_w0 == 1 && gen_w1 == 1, ssa_dev)
+  assert_true(
+    ssa.contains("call $pion_map_new_cap(w 0, l 16)") &&
+    ssa.contains("call $pion_map_new_cap(w 1, l 16)"),
+    ssa,
+  )
+  let wt = wasm_rt_ssa_template("pion_map_new_cap")
+  assert_true(wt.contains("function l $pion_map_new_cap(w %flags, l %cap)") && wt.contains("23488102"), wt)
+  // Runtime check (Native + ASan + Wasm32 host/pure).
+  let m : Map[String, Int] = Map::with_capacity(1024)
+  for i in 0..1024 { m.set("k" + i.to_string(), i) }
+  let ms : Map[String, String] = Map::with_capacity(1024)
+  for i in 0..1024 { ms.set("s" + i.to_string(), "v" + i.to_string()) }
+  let mn : Map[String, Int] = Map::with_capacity(-5)
+  let mz : Map[String, Int] = Map::with_capacity(0)
+  let mb : Map[String, Int] = Map::with_capacity(1 << 60)
+  mn.set("a", 1)
+  mz.set("b", 2)
+  mb.set("c", 3)
+  assert_eq(m.length(), 1024)
+  assert_eq(ms.length(), 1024)
+  assert_eq(mn.length() + mz.length() + mb.length(), 3)
+}

@@ -1144,7 +1144,8 @@ bench "bench name" {
     and `?` in statement position—`if cond { fail()? }`, non-tail `fail()?; next()`, or loop bodies—refines an unresolved `Ok`/`Some` type parameter to `Unit` while checking trait bounds, whereas value-position `let x = fail()?` remains fail-closed `E_MISSING_TYPE` and typed `let x : T = fail()?` propagates `Result[T, _]` / `Option[T]`). In array literals whose leading element is under-specified (such as `[None, Some(x)]`), the first concrete element refines the array's element type and rechecks subsequent elements against it.
     A callback that leaves out the types of its parameters settles nothing about such a binding before they are known (`fold(ns, None, fn(acc, n) { if acc is Some(v) { xs.push(v) }; Some(n) })`): it means the same as one that writes them.
     Codegen reuses the checker's inferred type, so heap elements are always owned (`pion_arr_new(n, 1)`). `Array::with_capacity(cap)` clamps negative `cap` to `0` and preallocates backing storage (`pion_arr_new`);
-    `Map::with_capacity(cap)` validates `cap : Int` and preallocates backing storage for monomorphized value-key maps (`next_pow2(max(16, cap * 4 / 3 + 1))`) when `cap` is positive and the table byte size does not exceed `0x7FFFFFE8`, or constructs an empty map otherwise.
+    `Map::with_capacity(cap)` validates `cap : Int` and preallocates backing storage when `cap` is positive and the table byte size does not exceed `0x7FFFFFE8` (for monomorphized value-key maps: `next_pow2(max(16, cap * 4 / 3 + 1))`;
+    for `String`-keyed maps via `pion_map_new_cap`: smallest power of 2 `>= 16` satisfying `cap * 10 < slots * 7`, max `23488102` entries / `1 GiB`), or constructs an empty map otherwise.
  - **Map Key Types & Monomorphized Value-Key Storage (P76 / Wave L0)**: `Map[K, V]` supports `String`, all 10 scalar types (`Int`, `Int64`, `UInt`, `UInt64`, `Double`, `Float`, `Bool`, `Byte`, `Int8`,
    `Char`) and unit enums without custom `impl Eq`, plus compile-time monomorphized composite value keys: tuples `(T0, ..., Tk)` (`2..6` fields) and immutable pure-scalar POD structs (`1..6` non-`mut` fields) without custom `impl Eq` whose fields are all from those hashable scalar types (mutable/heap-field keys and any type transitively carrying a custom built-in `impl Eq` are rejected with `E_MAP_KEY_TYPE`). Floating-point keys (`Double` and `Float`,
    both standalone and inside composite tuple/struct keys) normalize `-0.0` to `+0.0` (`0`) before hashing and compare with IEEE-754 equality (`ceqd`/`ceqs`),
@@ -2866,6 +2867,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 
 **String-Keyed Hash Map (`PionMap` — open addressing FNV-1a, 64-bit value slots):**
 - `void*   pion_map_new(int32_t val_is_obj);`
+- `void*   pion_map_new_int(int32_t val_is_obj);`
+- `void*   pion_map_new_cap(int32_t flags, int64_t cap);` (`flags & 1`: `val_is_obj`, `flags & 2`: `key_is_int`; preallocates when `0 < cap <= 23488102`, otherwise returns an empty map)
 - `int64_t pion_map_len(void *m);`
 - `void    pion_map_set(void *m, void *key_str, int64_t val);` (freezes the key and object value first when the map itself is frozen)
 - `int32_t pion_map_has(void *m, void *key_str);`

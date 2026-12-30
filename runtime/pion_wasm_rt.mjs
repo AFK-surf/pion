@@ -2617,10 +2617,9 @@ export function createPionRuntime(options = {}) {
     return rawAllocZero(cap * 32, false, backingTag);
   }
 
-  function pion_map_new_common(valIsObj, keyIsInt) {
-    const initCap = 16;
+  function mapNewWithCap(valIsObj, keyIsInt, initCap) {
     const obj = pion_alloc_uninit(32, TAG_MAP, 0n);
-    const entries = mapAllocEntries(initCap);
+    const entries = initCap > 0 ? mapAllocEntries(initCap) : 0;
     const p = pNum(obj);
     syncViews();
     dv.setBigInt64(p + 0, 0n, true);
@@ -2631,6 +2630,17 @@ export function createPionRuntime(options = {}) {
     return obj;
   }
 
+  function mapCapSlots(cap) {
+    const c = typeof cap === "bigint" ? cap : BigInt(cap | 0);
+    if (c <= 0n || c > 23488102n) return 0;
+    let need = 16;
+    const c10 = c * 10n;
+    while (c10 >= BigInt(need) * 7n) need *= 2;
+    return need;
+  }
+
+  function pion_map_new_common(valIsObj, keyIsInt) { return mapNewWithCap(valIsObj, keyIsInt, 16); }
+  function pion_map_new_cap(flags, cap) { return mapNewWithCap(flags & 1, (flags >> 1) & 1, mapCapSlots(cap)); }
   function pion_map_new(valIsObj) { return pion_map_new_common(valIsObj, 0); }
   function pion_map_new_int(valIsObj) { return pion_map_new_common(valIsObj, 1); }
 
@@ -3560,7 +3570,7 @@ export function createPionRuntime(options = {}) {
       pion_simd_i8_dot, pion_simd_i8_mv, pion_simd_f32,
 
       // Map
-      pion_map_new, pion_map_new_int, pion_map_len, pion_map_set,
+      pion_map_new, pion_map_new_cap, pion_map_new_int, pion_map_len, pion_map_set,
       pion_map_has, pion_map_get, pion_map_try_get, pion_map_remove,
       pion_map_clear, pion_map_copy, pion_map_keys,
 

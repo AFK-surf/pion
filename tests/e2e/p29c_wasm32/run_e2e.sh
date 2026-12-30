@@ -106,6 +106,30 @@ R.pion_map_set(m, k, 0n);
 ok(R.pion_map_get(m, k) === 0n, "map_get present key");
 traps(() => R.pion_map_get(m, k2), /map key not found/, "map_get missing key");
 
+// map_new_cap: boundary sizing, empty fallback on non-positive or oversized cap, and 0 grows on fit.
+for (const [cap, want] of [[-5n, 0n], [0n, 0n], [1n, 16n], [11n, 16n], [12n, 32n], [22n, 32n], [23n, 64n], [1024n, 2048n], [23488103n, 0n], [1n << 60n, 0n], [I64_MAX, 0n]]) {
+  for (let fl = 0; fl < 4; fl++) {
+    const mc = R.pion_map_new_cap(fl, cap);
+    const mp = Number(mc);
+    ok(dv().getBigInt64(mp + 8, true) === want, "map_new_cap cap=" + cap + " fl=" + fl + " wrong cap");
+    ok((dv().getBigInt64(mp + 24, true) !== 0n) === (want > 0n), "map_new_cap cap=" + cap + " fl=" + fl + " entries");
+    ok(dv().getInt32(mp + 16, true) === (fl & 1) && dv().getInt32(mp + 20, true) === ((fl >> 1) & 1), "map_new_cap flags");
+    R.pion_rc_dec(mc);
+  }
+}
+{
+  const mp = R.pion_map_new_cap(0, 1024n);
+  const p = Number(mp), origE = dv().getBigInt64(p + 24, true);
+  for (let i = 0; i < 1024; i++) {
+    const ki = R.pion_int_to_str(BigInt(i));
+    R.pion_map_set(mp, ki, BigInt(i));
+    R.pion_rc_dec(ki);
+  }
+  ok(dv().getBigInt64(p, true) === 1024n && dv().getBigInt64(p + 8, true) === 2048n && dv().getBigInt64(p + 24, true) === origE,
+    "map_new_cap(1024) rehashed during 1024 inserts");
+  R.pion_rc_dec(mp);
+}
+
 // str_from_cstr: a negative length gives "" and never reaches the header of the
 // new object or a neighbour.
 for (const len of [-1n, -9n, -32n, -1000n]) {
