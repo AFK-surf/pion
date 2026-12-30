@@ -1726,7 +1726,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 39 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 40 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -2632,6 +2632,29 @@ pub fn buf_bytes(sb : StringBuilder, s : String) -> (Bytes, Int) {
 ```pion after
 pub fn buf_bytes(sb : StringBuilder, s : String) -> (Bytes, Int) {
   (sb.to_bytes(), s.length())
+}
+```
+
+### L_IF_ELSE_LITERAL_CHAIN
+
+Use `match` instead of 5+ `if/else if` literal equality branches on one value.
+
+```pion before
+pub fn code_name(c : Int) -> String {
+  if c == 1 { "a" } else if c == 2 { "b" } else if c == 3 { "c" } else if c == 4 { "d" } else if c == 5 { "e" } else { "?" }
+}
+```
+
+```pion after
+pub fn code_name(c : Int) -> String {
+  match c {
+    1 => "a"
+    2 => "b"
+    3 => "c"
+    4 => "d"
+    5 => "e"
+    _ => "?"
+  }
 }
 ```
 

@@ -4080,7 +4080,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Nothing is cached: every run translates again.
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 39 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
+- Built-in independent linter enforcing 40 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
@@ -4180,7 +4180,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_UNUSED_RESULT` (no edit;
     the fix-it says to assign the value or discard it with `let _ = ...`): an expression statement, or a tail whose value is dropped (the positions of `L_IGNORED_MUST_CHECK`), whose value is dead: its checked type is not `Unit`, `Never`, an error type or unresolved, it is not must-check, and evaluating it is observationally pure, so the statement does nothing.
     Pure expressions: literals, locals, field reads, operators on built-in types (except `/` and `%`, which may be kept to trap), struct / tuple / array / variant literals and `T::{ ..base, f: v }`, closure literals, string interpolation, the read-only methods of the receiver's own built-in method table (`length`, `copy`, `get`, `contains`, `to_string`, `is_some`, `unwrap_or`, ... — never a mutating one such as `push`, `pop`, `set`, `remove`, nor `blit_to` / `take_*` / `copy_from_*`), and calls of pure functions and methods.
-    Indexing (`xs[i]`) and the trapping built-ins `code_unit_at` / `slice` / `subview` / `unsafe_to_char` are kept as bounds checks;
+    Indexing (`xs[i]`) and the trapping built-ins `code_unit_at` / `slice` / `subview` / `unsafe_to_char` / `read_*` are kept as bounds checks;
     a dropped `f()?`, or an expression containing an assignment, `return`, `break` or `continue`, is never dead.
     A function is pure (`P`) when it has no `mut` or `World` parameter, is not `extern`, calls no `panic` / `abort` / `assert` / `debug_assert`, no function value (any name bound in the body) and no `scope` / `spawn`, writes no global and no object it did not create, and every callee is pure.
     An `async fn` calls its callback, so it is not pure.
@@ -4245,11 +4245,14 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_MAP_GET_IS_SOME` (`"machine"` edit on direct token chain when comment-free): `m.get(k).is_some()` / `m.get(k).is_none()` on checked `Map[K, V]` with built-in `.get()` and `.is_some()` / `.is_none()`;
     direct `.get(...).is_some()` / `.get(...).is_none()` chains emit `"machine"` edits leaving the key source untouched and simplify to `m.contains(k)` / `!m.contains(k)` (parenthesizing `!` in postfix-base positions), while parenthesized forms such as `(m.get(k)).is_some()` are diagnostic-only with no `"machine"` edit.
   - `L_TO_BYTES_ALLOC` (`"machine"` edit on direct token chain): `sb.to_string().to_bytes()` on checked `StringBuilder` simplifies to `sb.to_bytes()`, and `s.to_bytes().length()` / `s.to_bytes().is_empty()` on checked `String` simplify to `s.length()` / `s.is_empty()`.
+  - `L_IF_ELSE_LITERAL_CHAIN` (no edit): flags `>= 5` consecutive direct `if` / `else if` branches comparing the same pure non-`#thread_local` identifier or field path against compile-time literals (including `||` combinations) whose checked type is `match`-supported.
+    Supported types are `Int`, `Int64`, `UInt`, `UInt64`, `Int8`, `Char`, and `String` (excluding `Byte`, `Float`, `Double`, `Bool`, `StrView`, custom `Eq`, named constants, `EPath`, `EIndex`, calls, `&&`, and `else { if ... }`).
+    Applies to all files including `*_test.pion` and `test`/`bench` blocks; rewrite as `match`.
   - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
       `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
-  - Executable `before`/`after` examples for all 39 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 40 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 #### 5.6.1 Unsafe migration and audit
 

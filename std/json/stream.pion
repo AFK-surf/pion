@@ -299,22 +299,21 @@ fn rd_found(r : Reader) -> String {
   let c = rd_peek(r)
   if c < 0 {
     "end of input"
-  } else if c == 34 {
-    "string"
-  } else if c == 123 {
-    "object"
-  } else if c == 91 {
-    "array"
-  } else if c == 116 || c == 102 {
-    "boolean"
-  } else if c == 110 {
-    "null"
-  } else if c == 45 || (c >= 48 && c <= 57) {
-    "number"
-  } else if c >= 32 && c < 127 {
-    "character '" + r.src.slice(r.pos, r.pos + 1) + "'"
   } else {
-    "byte " + c.to_string()
+    match c {
+      34 => "string"
+      123 => "object"
+      91 => "array"
+      116 | 102 => "boolean"
+      110 => "null"
+      _ => if c == 45 || (c >= 48 && c <= 57) {
+        "number"
+      } else if c >= 32 && c < 127 {
+        "character '" + r.src.slice(r.pos, r.pos + 1) + "'"
+      } else {
+        "byte " + c.to_string()
+      }
+    }
   }
 }
 
@@ -532,7 +531,14 @@ fn rd_unescape(sb : StringBuilder, src : String, start : Int, end : Int) -> Stri
       }
       sb.write_char(cp.unsafe_to_char())
     } else {
-      let ch = if e == 98 { 8 } else if e == 102 { 12 } else if e == 110 { 10 } else if e == 114 { 13 } else if e == 116 { 9 } else { e }
+      let ch = match e {
+        98 => 8
+        102 => 12
+        110 => 10
+        114 => 13
+        116 => 9
+        _ => e
+      }
       sb.write_byte(ch.to_byte())
     }
     run = i
@@ -2084,73 +2090,80 @@ impl WriteJson for JsonValue {
 impl FromJson for JsonValue {
   fn read_json(r : Reader) -> Result[JsonValue, DecodeError] {
     let c = rd_next(r)
-    if c == 123 {
-      r.begin_object()?
-      if !r.next_key()? {
-        return Ok(JObj([]))
-      }
-      // A non-empty object keeps up to 8 entries inside the array object
-      // itself: one allocation where growing from empty takes up to three
-      // (inline 1, then 4, then 8). Empty ones stay unallocated above.
-      let fields : Array[JsonField] = Array::with_capacity(8)
-      while true {
-        let k = r.key()
-        // No path segments here: `parse` reports `<reason> at offset <n>`
-        // and a dynamic `JsonValue` field rarely needs more than the offset.
-        let v : JsonValue = JsonValue::read_json(r)?
-        fields.push(JsonField::{ key: k, value: v })
+    match c {
+      123 => {
+        r.begin_object()?
         if !r.next_key()? {
-          break
+          return Ok(JObj([]))
         }
+        // A non-empty object keeps up to 8 entries inside the array object
+        // itself: one allocation where growing from empty takes up to three
+        // (inline 1, then 4, then 8). Empty ones stay unallocated above.
+        let fields : Array[JsonField] = Array::with_capacity(8)
+        while true {
+          let k = r.key()
+          // No path segments here: `parse` reports `<reason> at offset <n>`
+          // and a dynamic `JsonValue` field rarely needs more than the offset.
+          let v : JsonValue = JsonValue::read_json(r)?
+          fields.push(JsonField::{ key: k, value: v })
+          if !r.next_key()? {
+            break
+          }
+        }
+        Ok(JObj(fields))
       }
-      Ok(JObj(fields))
-    } else if c == 91 {
-      r.begin_array()?
-      if !r.next_element()? {
-        return Ok(JArr([]))
-      }
-      let items : Array[JsonValue] = Array::with_capacity(8)
-      while true {
-        let v : JsonValue = JsonValue::read_json(r)?
-        items.push(v)
+      91 => {
+        r.begin_array()?
         if !r.next_element()? {
-          break
+          return Ok(JArr([]))
+        }
+        let items : Array[JsonValue] = Array::with_capacity(8)
+        while true {
+          let v : JsonValue = JsonValue::read_json(r)?
+          items.push(v)
+          if !r.next_element()? {
+            break
+          }
+        }
+        Ok(JArr(items))
+      }
+      34 => {
+        let s = r.read_string()?
+        Ok(JStr(s))
+      }
+      116 | 102 => {
+        let b = r.read_bool()?
+        Ok(JBool(b))
+      }
+      110 => {
+        if rd_word_after_first(r, "null") {
+          Ok(JNull)
+        } else {
+          Err(rd_err(r, Syntax, "invalid literal"))
         }
       }
-      Ok(JArr(items))
-    } else if c == 34 {
-      let s = r.read_string()?
-      Ok(JStr(s))
-    } else if c == 116 || c == 102 {
-      let b = r.read_bool()?
-      Ok(JBool(b))
-    } else if c == 110 {
-      if rd_word_after_first(r, "null") {
-        Ok(JNull)
+      _ => if c == 45 || (c >= 48 && c <= 57) {
+        let start = r.pos
+        num_scan(r, r.src, start)
+        r.pos = r.ns_end
+        if r.ns_err.length() != 0 {
+          return Err(rd_err(r, Syntax, r.ns_err))
+        }
+        if r.ns_is_int && !r.ns_mag_overflow {
+          if !r.ns_neg && r.ns_mag <= 9223372036854775807UL {
+            return Ok(JInt(r.ns_mag.reinterpret_as_int64()))
+          }
+          if r.ns_neg && r.ns_mag <= 9223372036854775808UL {
+            return Ok(JInt(0L - r.ns_mag.reinterpret_as_int64()))
+          }
+        }
+        let d = rd_double_at(r, start, r.ns_end)?
+        Ok(JFloat(d))
+      } else if c < 0 {
+        Err(rd_err(r, Syntax, "unexpected end of input"))
       } else {
-        Err(rd_err(r, Syntax, "invalid literal"))
+        Err(rd_err(r, Syntax, "unexpected " + rd_found(r)))
       }
-    } else if c == 45 || (c >= 48 && c <= 57) {
-      let start = r.pos
-      num_scan(r, r.src, start)
-      r.pos = r.ns_end
-      if r.ns_err.length() != 0 {
-        return Err(rd_err(r, Syntax, r.ns_err))
-      }
-      if r.ns_is_int && !r.ns_mag_overflow {
-        if !r.ns_neg && r.ns_mag <= 9223372036854775807UL {
-          return Ok(JInt(r.ns_mag.reinterpret_as_int64()))
-        }
-        if r.ns_neg && r.ns_mag <= 9223372036854775808UL {
-          return Ok(JInt(0L - r.ns_mag.reinterpret_as_int64()))
-        }
-      }
-      let d = rd_double_at(r, start, r.ns_end)?
-      Ok(JFloat(d))
-    } else if c < 0 {
-      Err(rd_err(r, Syntax, "unexpected end of input"))
-    } else {
-      Err(rd_err(r, Syntax, "unexpected " + rd_found(r)))
     }
   }
 }
