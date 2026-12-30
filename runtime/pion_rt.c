@@ -144,6 +144,12 @@ extern char **environ;
 #define PION_COLD_INLINE_CLANG PION_NOINLINE PION_COLD PION_MINSIZE
 #endif
 
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(PION_MODEL_CHECK)
+#define PION_PIN_PTR(p) __asm__("" : "+r"(p))
+#else
+#define PION_PIN_PTR(p) ((void)(p))
+#endif
+
 /* PE/COFF pads every section to 16 bytes, so a function with a section of its own
  * (-ffunction-sections) carries 7 bytes of padding on average. Cold functions that are
  * always linked together share one section instead: BASE for those every program
@@ -453,8 +459,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE uint64_t pion_heap_max
     /* The host threading contract serializes ST allocation with enter_mt.
      * Concurrent first charges in MT all clear the same bits. */
     if (((max - 1u) >> 34) == 0) {
-        uint32_t key = atomic_load_explicit(&pion_rc_key, memory_order_relaxed);
-        atomic_store_explicit(&pion_rc_key, key & 1u, memory_order_relaxed);
+        (void)atomic_fetch_and_explicit(&pion_rc_key, 1u, memory_order_relaxed);
     }
     return max;
 }
@@ -712,10 +717,11 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_darwin_tsd_attach(PionThre
 static void pion_tl_key_init(void);
 
 static PION_COLD PION_MINSIZE void pion_darwin_tsd_probe(PionThreadTLS *attach_tls) {
+    __typeof__(g_darwin_tsd) *dt = &g_darwin_tsd; PION_PIN_PTR(dt);
     pthread_once(&g_tl.key_once, pion_tl_key_init);
     if (!g_tl.key_ok) return;
-    if (pthread_key_create(&g_darwin_tsd.key, NULL) != 0) return;
-    pthread_key_t k = g_darwin_tsd.key;
+    if (pthread_key_create(&dt->key, NULL) != 0) return;
+    pthread_key_t k = dt->key;
     uintptr_t tp = pion_darwin_hw_tp();
     size_t off = (size_t)k * sizeof(void *);
     void *volatile const *slot = (void *volatile const *)(tp + off);
@@ -729,8 +735,8 @@ static PION_COLD PION_MINSIZE void pion_darwin_tsd_probe(PionThreadTLS *attach_t
     }
     (void)pthread_setspecific(k, NULL);
     if (ok) {
-        atomic_store_explicit(&g_darwin_tsd.tsd_off, (uint32_t)off, memory_order_release);
-        atomic_store_explicit(&g_darwin_tsd.attach_fn, pion_darwin_tsd_attach, memory_order_release);
+        atomic_store_explicit(&dt->tsd_off, (uint32_t)off, memory_order_release);
+        atomic_store_explicit(&dt->attach_fn, pion_darwin_tsd_attach, memory_order_release);
         if (attach_tls && (uintptr_t)attach_tls->tl != 1u) {
             pion_darwin_tsd_attach(attach_tls);
         }
@@ -1332,6 +1338,7 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
     /* Two 3840x2160 RGBA buffers fit the same cache as four smaller ones.
      * Count the whole mapping, including the size prefix and rounding. */
     const size_t slot_max = (size_t)32u << 20;
+    _Atomic(int64_t) *ll = &g_lvm_live; PION_PIN_PTR(ll);
     if ((uintptr_t)ptr > (uintptr_t)PION_LVM_OP_ALLOC_ZERO) {
         char *base = (char *)ptr - PION_LVM_PREFIX;
         size_t sz = ((PionLvmHdr *)base)->sz;
@@ -1339,7 +1346,7 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
         int cache = sz <= slot_max;
         /* Move live bytes into the cache under the stats lock. */
         if (cache) slab_pages_lock();
-        atomic_fetch_sub_explicit(&g_lvm_live, (int64_t)sz, memory_order_relaxed);
+        atomic_fetch_sub_explicit(ll, (int64_t)sz, memory_order_relaxed);
         if (cache) {
             /* Insert at the front. Once the prefix exceeds either limit,
              * detach the rest of the LRU and unmap it outside the lock. */
@@ -1394,7 +1401,7 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
         }
         if (best >= 0) {
             /* Cached -> live under the lock. */
-            atomic_fetch_add_explicit(&g_lvm_live, (int64_t)best_sz, memory_order_relaxed);
+            atomic_fetch_add_explicit(ll, (int64_t)best_sz, memory_order_relaxed);
             base = (char *)g_lvm[best].p;
             memmove(&g_lvm[best], &g_lvm[best + 1],
                     (PION_LVM_SLOTS - 1u - (uint32_t)best) * sizeof(g_lvm[0]));
@@ -1412,7 +1419,7 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
         if (p == MAP_FAILED) pion_oom();
         base = (char *)p;
         ((PionLvmHdr *)base)->sz = need;
-        atomic_fetch_add_explicit(&g_lvm_live, (int64_t)need, memory_order_relaxed);
+        atomic_fetch_add_explicit(ll, (int64_t)need, memory_order_relaxed);
 #ifdef PION_PROF
         pion_prof_on_reserved_add(need);
 #endif
@@ -1488,6 +1495,7 @@ fail_unmap:
 /* Under slab_pages_lock(): maps a fresh page of cls owned by `owner`. */
 static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE PionSlabPage *pion_slab_map_page(uint32_t cls, PionSlabTLS *owner) {
     PionSlabPage *page;
+    __typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
     pion_heap_charge(PION_SLAB_CHUNK_BYTES);
 #ifdef _WIN32
     page = VirtualAlloc(NULL, PION_SLAB_CHUNK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1496,7 +1504,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE PionSlabPage *pion_sla
     pion_prof_on_reserved_add(PION_SLAB_CHUNK_BYTES);
 #endif
 #else
-    if (g_slab_vm.map_cur == g_slab_vm.map_end) {
+    if (vm->map_cur == vm->map_end) {
         char *base = mmap(NULL, PION_SLAB_MAP_BYTES + PION_SLAB_CHUNK_BYTES,
                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (base == MAP_FAILED) pion_oom();
@@ -1510,22 +1518,22 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE PionSlabPage *pion_sla
 #ifdef MADV_NOHUGEPAGE
         (void)madvise(aligned, PION_SLAB_MAP_BYTES, MADV_NOHUGEPAGE);
 #endif
-        g_slab_vm.map_cur = aligned;
-        g_slab_vm.map_end = end;
+        vm->map_cur = aligned;
+        vm->map_end = end;
 #ifdef PION_PROF
         pion_prof_on_reserved_add(PION_SLAB_MAP_BYTES);
 #endif
     }
-    page = (void *)g_slab_vm.map_cur;
-    g_slab_vm.map_cur += PION_SLAB_CHUNK_BYTES;
+    page = (void *)vm->map_cur;
+    vm->map_cur += PION_SLAB_CHUNK_BYTES;
 #endif
     uint32_t size = pion_slab_sizes[cls];
     uint32_t offset = pion_slab_first(cls);
     page->free_cls = (uint16_t)(cls << 11);
     page->capacity = (PION_SLAB_CHUNK_BYTES - offset) / size;
-    page->next = g_slab_vm.pages;
-    g_slab_vm.pages = page;
-    g_slab_vm.mapped_pages++;
+    page->next = vm->pages;
+    vm->pages = page;
+    vm->mapped_pages++;
     pion_page_put_owner(page, (uintptr_t)owner);
     return page;
 }
@@ -1822,8 +1830,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM uint32_t pion_slab_adv
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     pion_test_slab_advise_scans++;
 #endif
-    static uint64_t bits[PION_SLAB_CHUNK_BYTES / 32u / 64u]; /* under slab_pages_lock() */
-    memset(bits, 0, sizeof(bits));
+    static uint64_t bits_buf[PION_SLAB_CHUNK_BYTES / 32u / 64u]; /* under slab_pages_lock() */
+    uint64_t *bits = bits_buf; PION_PIN_PTR(bits);
+    memset(bits, 0, sizeof(bits_buf));
     uint32_t size = pion_slab_sizes[pion_page_cls(page)];
     uint32_t lo = pion_slab_first_cold(pion_page_cls(page));
     uint32_t old = page->advised_mask, busy = 1u, cover = 0;
@@ -1960,9 +1969,10 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM PionHeader *pion_slab_
             continue;
         }
         if (in) continue; /* its pages have a thread again: the next batch */
-        size_t threshold = g_slab_vm.auto_trim_at ? g_slab_vm.auto_trim_at : PION_SLAB_AUTO_TRIM_MIN;
+        __typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
+        size_t threshold = vm->auto_trim_at ? vm->auto_trim_at : PION_SLAB_AUTO_TRIM_MIN;
         /* Only when no trim runs (trim lock before slab lock: try it here). */
-        if (__builtin_expect(g_slab_vm.mapped_pages >= threshold, 0)) {
+        if (__builtin_expect(vm->mapped_pages >= threshold, 0)) {
             slab_pages_unlock();
             int ran = pion_slab_trim_run(s, 0);
             slab_pages_lock();
@@ -2161,6 +2171,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE PionSlabTLS *pion_slab
 static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(PionSlabTLS *s) {
     int exits = s != NULL;
 #ifdef PION_SLAB_VM
+    PionSlabTLS *orph = &g_orphans; PION_PIN_PTR(orph);
     if (exits) {
         pion_slab_clear_med(s);
         (void)pion_slab_put_back(s, s);
@@ -2173,7 +2184,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
          * move together under trim). */
         for (PionSlabPage *p = g_slab_vm.pages; p; p = p->next) {
             if (pion_page_owner(p) != s) continue;
-            pion_page_put_owner(p, (uintptr_t)&g_orphans | ((uintptr_t)p->owner & PION_SLAB_DIRTY));
+            pion_page_put_owner(p, (uintptr_t)orph | ((uintptr_t)p->owner & PION_SLAB_DIRTY));
             if (p->head || p->advised_mask ||
                 atomic_load_explicit(&p->issued, memory_order_relaxed) < p->capacity) {
                 pion_slab_list(p, 1);
@@ -2181,7 +2192,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
         }
 #if defined(PION_MODEL_CHECK) && MC_MUTANT == 10
         if (s != &g_main_slab) {
-            g_orphans.tls_next = s->tls_next;
+            orph->tls_next = s->tls_next;
             slab_pages_unlock();
             pion_rt_free(s);
             return NULL;
@@ -2195,13 +2206,13 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
     } else {
         slab_pages_lock();
         s = pion_slab_all()->dead;
-        g_orphans.dead = s->dead;
-        if (s == &g_orphans) {
+        orph->dead = s->dead;
+        if (s == orph) {
             slab_pages_unlock();
             s = (PionSlabTLS *)pion_rt_chk(PION_RT_CALLOC(1, sizeof(PionSlabTLS)));
             slab_pages_lock();
-            s->tls_next = g_orphans.tls_next;
-            __atomic_store_n(&g_orphans.tls_next, s, __ATOMIC_RELEASE);
+            s->tls_next = orph->tls_next;
+            __atomic_store_n(&orph->tls_next, s, __ATOMIC_RELEASE);
         }
         s->dead = NULL;
     }
@@ -2376,7 +2387,8 @@ static PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32_t mcls, int i
     if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed) || !is_frozen, 1)) {
         PionSlabTLS *s = pion_slab_cur_checked();
         /* Reuse the 16-slot tier for 32 KiB (512 KiB, matching 128K/256K): 0 branch cost, +0 B (ST med cap 1856 -> 2240 KiB); pion_rt_trim drains it. */
-        uint8_t max_c = (mcls < 4u) ? 16u : ((mcls < 6u) ? 4u : 2u);
+        _Static_assert(PION_MED_CLASSES == 7u, "med_free max_c table");
+        uint8_t max_c = (uint8_t)(1u << ((0x1224444u >> (mcls * 4u)) & 7u));
         if (__builtin_expect(s != NULL, 1)) {
             uint8_t cnt = atomic_load_explicit(&s->med_count[mcls], memory_order_relaxed);
             if (__builtin_expect(cnt < max_c, 1)) {
@@ -2425,16 +2437,17 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_add_liv
     if (issued > nfree) live[pion_page_cls(p)] += issued - nfree;
 }
 static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run(PionSlabTLS *s, int wait) {
+__typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
 #ifdef _WIN32
     if (!wait) {
-        if (!TryAcquireSRWLockExclusive(&g_slab_vm.trim_lock)) return 0;
+        if (!TryAcquireSRWLockExclusive(&vm->trim_lock)) return 0;
     } else {
-        AcquireSRWLockExclusive(&g_slab_vm.trim_lock);
+        AcquireSRWLockExclusive(&vm->trim_lock);
     }
 #else
-    if ((wait ? pthread_mutex_lock : pthread_mutex_trylock)(&g_slab_vm.trim_lock)) return 0;
+    if (wait) { pthread_mutex_lock(&vm->trim_lock); } else if (pthread_mutex_trylock(&vm->trim_lock)) return 0;
 #endif
-    atomic_store_explicit(&g_slab_vm.trim_flush_fn, pion_slab_maybe_flush_cold, memory_order_release);
+    atomic_store_explicit(&vm->trim_flush_fn, pion_slab_maybe_flush_cold, memory_order_release);
     pion_slab_arm();
     PionSlabPage *unmap_head = NULL;
 #if defined(__clang__)
@@ -2452,11 +2465,11 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
 #if !defined(_WIN32) && !defined(__x86_64__) && !defined(__APPLE__)
     /* Pages larger than a slab page, or of an unknown size (-1), leave no
      * granule to release. */
-    g_slab_vm.gran_shift = (uint8_t)__builtin_ctzl((((unsigned long)sysconf(_SC_PAGESIZE) + 1ul) & ~4095ul) | PION_SLAB_CHUNK_BYTES);
+    vm->gran_shift = (uint8_t)__builtin_ctzl((((unsigned long)sysconf(_SC_PAGESIZE) + 1ul) & ~4095ul) | PION_SLAB_CHUNK_BYTES);
 #endif
-    /* Chunked walk over g_slab_vm.pages. Only trim_run unlinks pages (under
+    /* Chunked walk over vm->pages. Only trim_run unlinks pages (under
      * trim_lock), and new pages are always prepended at head. */
-    PionSlabPage **link = &g_slab_vm.pages, *cur, *first_kept = NULL;
+    PionSlabPage **link = &vm->pages, *cur, *first_kept = NULL;
     while ((cur = *link) != NULL) {
         uint32_t scanned = 256u, adv_n = 0;
 #if defined(__clang__)
@@ -2470,7 +2483,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
             if (pion_page_owner(cur)->dead && nfree == issued) cur->capacity = (uint16_t)issued;
             if (nfree == cur->capacity) {
                 *link = cur->next;
-                g_slab_vm.mapped_pages--;
+                vm->mapped_pages--;
                 cur->head = NULL;
                 cur->capacity = 0;
                 cur->advised_mask = PION_SLAB_ADVISING;
@@ -2502,7 +2515,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
             slab_pages_yield();
         }
         if (!cur) break;
-        if (link == &g_slab_vm.pages)
+        if (link == &vm->pages)
             while (*link && *link != cur) link = &(*link)->next;
     }
     /* Phase B: scrub dead-page pointers (capacity == 0) before unmapping. */
@@ -2518,7 +2531,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
     }
     /* Phase C: count pages mapped during Phase A, publish live counts, drain
      * cached large blocks, notify threads. */
-    for (PionSlabPage *p = g_slab_vm.pages; p != first_kept; p = p->next) {
+    for (PionSlabPage *p = vm->pages; p != first_kept; p = p->next) {
         pion_slab_add_live(live, p);
     }
     memcpy(g_slab_trim_live, live, sizeof(live));
@@ -2532,11 +2545,11 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
         g_lvm[i].p = NULL;
     }
 #endif
-    size_t next_at = 2u * g_slab_vm.mapped_pages;
+    size_t next_at = 2u * vm->mapped_pages;
     if (next_at < PION_SLAB_AUTO_TRIM_MIN) next_at = PION_SLAB_AUTO_TRIM_MIN;
-    g_slab_vm.auto_trim_at = next_at;
-    uint64_t new_ep = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed) + 1u;
-    atomic_store_explicit(&g_slab_vm.trim_epoch, new_ep, memory_order_release);
+    vm->auto_trim_at = next_at;
+    uint64_t new_ep = atomic_load_explicit(&vm->trim_epoch, memory_order_relaxed) + 1u;
+    atomic_store_explicit(&vm->trim_epoch, new_ep, memory_order_release);
     for (PionSlabTLS *u = all; u; u = u->tls_next) {
         atomic_store_explicit(&u->trim_pending, 1u, memory_order_release); /* s: cleared below */
     }
@@ -2549,18 +2562,18 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
     /* Phase D: unmap dead pages (coalesced ascending runs) and large blocks. */
     while (unmap_head) {
         PionSlabPage *first = unmap_head, *next = first->next;
-#ifdef PION_LARGE_VM
-        size_t bytes = first->capacity ? (size_t)(uintptr_t)first->link[1] : PION_SLAB_CHUNK_BYTES;
-#else
         size_t bytes = PION_SLAB_CHUNK_BYTES;
+#ifdef PION_LARGE_VM
+        if (first->capacity) bytes = (size_t)(uintptr_t)first->link[1];
+        else
 #endif
 #ifndef _WIN32
-        while (!first->capacity && next && !next->capacity &&
-               (uintptr_t)first + bytes == (uintptr_t)next) {
+        while (next && !next->capacity && (uintptr_t)first + bytes == (uintptr_t)next) {
             next = next->next;
             bytes += PION_SLAB_CHUNK_BYTES;
         }
 #endif
+        (void)0;
         unmap_head = next;
 #ifdef _WIN32
         if (!VirtualFree(first, 0, MEM_RELEASE)) {
@@ -2576,9 +2589,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
 #endif
     }
 #ifdef _WIN32
-    ReleaseSRWLockExclusive(&g_slab_vm.trim_lock);
+    ReleaseSRWLockExclusive(&vm->trim_lock);
 #else
-    pthread_mutex_unlock(&g_slab_vm.trim_lock);
+    pthread_mutex_unlock(&vm->trim_lock);
 #endif
     if (s) pion_slab_clear_med(s);
     return 1;
@@ -2638,10 +2651,12 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim_thread(void) {
  * the lock is released. */
 static int64_t g_slab_scan[(PION_SLAB_CLASSES + 1u) * 5u];
 static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_class_scan(void) {
-    int64_t *acc = g_slab_scan;
-    int trimmed = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed) != 0;
+    int64_t *acc = g_slab_scan; PION_PIN_PTR(acc);
+    __typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
+    size_t *tlive = g_slab_trim_live; PION_PIN_PTR(tlive);
+    int trimmed = atomic_load_explicit(&vm->trim_epoch, memory_order_relaxed) != 0;
     memset(acc, 0, sizeof(g_slab_scan));
-    for (PionSlabPage *p = g_slab_vm.pages; p; p = p->next) {
+    for (PionSlabPage *p = vm->pages; p; p = p->next) {
         int64_t *a = acc + pion_page_cls(p) * 5u;
         uint32_t issued = atomic_load_explicit(&p->issued, memory_order_relaxed);
         a[1]++;
@@ -2652,7 +2667,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_class_scan(void) {
     for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
         int64_t *a = acc + cls * 5u;
         if (trimmed) {
-            int64_t lv = (int64_t)g_slab_trim_live[cls];
+            int64_t lv = (int64_t)tlive[cls];
             a[3] = lv < a[4] ? lv : a[4];
         }
         a[0] = pion_slab_sizes[cls];
@@ -2718,24 +2733,30 @@ done:
 PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, int32_t count) {
     if (!out || count <= 0) return;
 #if PION_USE_SLAB
-    int64_t vals[15];
+    if (count < 15) {
+        int64_t tmp[15];
+        pion_rt_allocator_stats(tmp, 15);
+        memcpy(out, tmp, (size_t)count * sizeof(int64_t));
+        return;
+    }
+    memset(out, 0, (size_t)count * sizeof(int64_t));
+    PionSlabTLS *ms = &g_main_slab; PION_PIN_PTR(ms);
     slab_pages_lock();
-    memset(vals, 0, sizeof(vals));
     int main_active = 0;
-    int is_main = (pion_slab_cur() == &g_main_slab);
+    int is_main = (pion_slab_cur() == ms);
 #ifndef PION_SLAB_VM
-    if (is_main) main_active = g_main_slab.chunk_cur != NULL;
+    if (is_main) main_active = ms->chunk_cur != NULL;
 #endif
 #ifdef PION_SLAB_VM
-    vals[0] = (int64_t)g_slab_vm.mapped_pages;
-    vals[1] = (int64_t)PION_SLAB_CHUNK_BYTES;
+    out[0] = (int64_t)g_slab_vm.mapped_pages;
+    out[1] = (int64_t)PION_SLAB_CHUNK_BYTES;
 #endif
     if (is_main) {
         for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
-            if ((uintptr_t)g_main_slab.local_free[cls] |
-                (uintptr_t)g_main_slab.remote_head[cls]
+            if ((uintptr_t)ms->local_free[cls] |
+                (uintptr_t)ms->remote_head[cls]
 #ifdef PION_SLAB_VM
-                | (uintptr_t)g_main_slab.bump[cls]
+                | (uintptr_t)ms->bump[cls]
 #endif
                 ) { main_active = 1; break; }
         }
@@ -2744,7 +2765,7 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
     for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
         for (void *h = atomic_load_explicit(&g_slab_vm.remote[cls], memory_order_relaxed);
              h; h = pion_slab_get_list_next(h)) {
-            vals[3]++;
+            out[3]++;
         }
     }
 #endif
@@ -2752,49 +2773,46 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
 #ifdef PION_SLAB_VM
     for (PionSlabTLS *u = pion_slab_all(); u; u = u->tls_next) {
         for (uint32_t i = 0; i < 2u * PION_SLAB_CLASSES; ++i) {
-            vals[3] += atomic_load_explicit(&u->inbox[i], memory_order_relaxed) != NULL;
+            out[3] += atomic_load_explicit(&u->inbox[i], memory_order_relaxed) != NULL;
         }
         if (u->dead) continue;
 #else
-    for (PionSlabTLS *u = g_slab_vm.tls_head ? g_slab_vm.tls_head : &g_main_slab; u;
-         u = u == &g_main_slab ? NULL : u->tls_next ? u->tls_next : &g_main_slab) {
+    for (PionSlabTLS *u = g_slab_vm.tls_head ? g_slab_vm.tls_head : ms; u;
+         u = u == ms ? NULL : u->tls_next ? u->tls_next : ms) {
 #endif
         int64_t u_med = 0;
         for (uint32_t m = 0; m < PION_MED_CLASSES; ++m) {
             u_med += (int64_t)atomic_load_explicit(&u->med_count[m], memory_order_relaxed) << m;
         }
-        vals[4] += u_med * PION_MED_BASE_BYTES;
-        if (u != &g_main_slab || main_active || u_med || (vals[5] == 0 && vals[0] > 0)) {
-            vals[5]++;
-            vals[13] += atomic_load_explicit(&u->trim_pending, memory_order_relaxed) != 0u;
+        out[4] += u_med * PION_MED_BASE_BYTES;
+        if (u != ms || main_active || u_med || (out[5] == 0 && out[0] > 0)) {
+            out[5]++;
+            out[13] += atomic_load_explicit(&u->trim_pending, memory_order_relaxed) != 0u;
         }
     }
 #ifdef PION_SLAB_VM
     if (count > 7) {
         pion_slab_class_scan();
         const int64_t *sum = g_slab_scan + PION_SLAB_CLASSES * 5u;
-        vals[7] = sum[2]; /* advised bytes */
-        vals[8] = sum[4]; /* live bytes */
-        vals[9] = sum[3]; /* live objects */
+        out[7] = sum[2]; /* advised bytes */
+        out[8] = sum[4]; /* live bytes */
+        out[9] = sum[3]; /* live objects */
     }
 #endif
     /* Same critical section as the live counts: trim advances it under the lock. */
-    vals[6] = (int64_t)atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
+    out[6] = (int64_t)atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
     uint64_t big = atomic_load_explicit(&g_med_live, memory_order_relaxed);
-    vals[10] = (int64_t)(big & (PION_LIVE_BIG_ONE - 1u)) * PION_MED_BASE_BYTES;
-    vals[14] = (int64_t)(big / PION_LIVE_BIG_ONE);
+    out[10] = (int64_t)(big & (PION_LIVE_BIG_ONE - 1u)) * PION_MED_BASE_BYTES;
+    out[14] = (int64_t)(big / PION_LIVE_BIG_ONE);
 #ifdef PION_LARGE_VM
-    vals[11] = atomic_load_explicit(&g_lvm_live, memory_order_relaxed);
+    out[11] = atomic_load_explicit(&g_lvm_live, memory_order_relaxed);
     int64_t lvm_c = 0;
     for (uint32_t i = 0; i < PION_LVM_SLOTS && g_lvm[i].p; i++) {
         lvm_c += (int64_t)g_lvm[i].sz;
     }
-    vals[12] = lvm_c;
+    out[12] = lvm_c;
 #endif
     slab_pages_unlock();
-    for (int32_t i = 0; i < count; ++i) {
-        out[i] = i < 15 ? vals[i] : 0;
-    }
 #else
     memset(out, 0, (size_t)count * sizeof(int64_t));
 #endif
@@ -2855,10 +2873,11 @@ int pion_test_slab_tls_is_null(void) {
 
 static PION_NOINLINE PION_MINSIZE PION_SEC_BASE void *pion_slab_raw_alloc_slow(size_t bytes, int zero) {
 #if PION_USE_SLAB
+    _Atomic(uint64_t) *ml = &g_med_live; PION_PIN_PTR(ml);
     if (bytes <= PION_MED_MAX_BYTES) {
         return pion_med_alloc(pion_med_cls_for(bytes));
     }
-    atomic_fetch_add_explicit(&g_med_live, PION_LIVE_BIG_ONE, memory_order_relaxed);
+    atomic_fetch_add_explicit(ml, PION_LIVE_BIG_ONE, memory_order_relaxed);
 #endif
 #ifdef PION_LARGE_VM
     void *p = pion_large_vm_op(zero ? PION_LVM_OP_ALLOC_ZERO : PION_LVM_OP_ALLOC, bytes);
@@ -4442,8 +4461,7 @@ PION_MINSIZE void pion_enter_mt(void) {
         pion_darwin_tsd_probe(own ? tls : NULL);
 #endif
         atomic_store_explicit(&pion_mt_flag, 1u, memory_order_release);
-        uint32_t key = atomic_load_explicit(&pion_rc_key, memory_order_relaxed);
-        atomic_store_explicit(&pion_rc_key, key & ~1u, memory_order_relaxed);
+        (void)atomic_fetch_and_explicit(&pion_rc_key, ~1u, memory_order_relaxed);
         void **roots = g_imm_roots.q;
         uint32_t n = g_imm_roots.len;
         g_imm_roots.q = NULL;
@@ -4554,11 +4572,12 @@ __attribute__((section(".CRT$XLB"), used)) const PIMAGE_TLS_CALLBACK pion_tls_ca
 #endif
 
 static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_tl_slow(uint32_t *id_cell, uint64_t (*init_fn)(void), int32_t is_obj) {
+    __typeof__(g_tl) *gtl = &g_tl; PION_PIN_PTR(gtl);
     PionThreadTLS *tls = pion_tls_raw();
     _Atomic uint32_t *cell = (_Atomic uint32_t *)id_cell;
     uint32_t id = atomic_load_explicit(cell, memory_order_relaxed);
     if (!id) {
-        uint32_t fresh = atomic_fetch_add_explicit(&g_tl.next_id, 1u, memory_order_relaxed);
+        uint32_t fresh = atomic_fetch_add_explicit(&gtl->next_id, 1u, memory_order_relaxed);
         if (atomic_compare_exchange_strong_explicit(cell, &id, fresh, memory_order_relaxed, memory_order_relaxed)) id = fresh;
     }
     PionTlSlot *s = tls->tl;
@@ -4570,7 +4589,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_tl_slow(uint32_t *id_c
          * pion_tls_mt installs the exit hook and assigns a tid if needed. */
         if (!s) {
             if (!atomic_load_explicit(&g_pion_mt, memory_order_acquire) &&
-                !atomic_exchange_explicit(&g_tl.st_bound, 1u, memory_order_acq_rel)) {
+                !atomic_exchange_explicit(&gtl->st_bound, 1u, memory_order_acq_rel)) {
                 tls->tid = 1u;
 #if PION_USE_SLAB
                 atomic_store_explicit(&g_slab_vm.tls_op_fn, pion_slab_tls_op_cold, memory_order_release);
@@ -4712,14 +4731,15 @@ static PION_NOINLINE PION_MINSIZE void pion_freeze_children(
     uint16_t cf = flags;
     int ci = immortal;
     for (;;) {
+        PionDropFn df = ch->drop_fn;
         if (ch->type_tag == PION_TAG_MAP) {
             pion_map_foreach_obj((PionMap *)cur, PION_RC_OP_FREEZE + ci);
         } else if (ch->type_tag == PION_TAG_ARRAY) {
             pion_arr_foreach_obj((PionArray *)cur, PION_RC_OP_FREEZE + ci);
-        } else if ((cf & PION_FLAG_DROP_MASK) && ch->drop_fn) {
-            pion_slots_freeze(cur, (uint64_t)(uintptr_t)ch->drop_fn);
-        } else if ((cf & PION_FLAG_DROP_OPS) && ch->drop_fn) {
-            PionDropFn fz = ((const PionTypeOps *)(const void *)ch->drop_fn)->freeze;
+        } else if (df && (cf & PION_FLAG_DROP_MASK)) {
+            pion_slots_freeze(cur, (uint64_t)(uintptr_t)df);
+        } else if (df && (cf & PION_FLAG_DROP_OPS)) {
+            PionDropFn fz = ((const PionTypeOps *)(const void *)df)->freeze;
             if (fz) fz(cur);
         } else if (cf & PION_FLAG_CLO_FREEZE) {
             ((PionDropFn *)cur)[1](cur);
@@ -5302,14 +5322,17 @@ static inline int pion_clz64(uint64_t x) {
 /* Exact floor(5^q * 2^s) normalized to [2^127, 2^128) for q in [-348, 324].
  * Uses one 192-bit floor seed (5^-348, 24 B; 0 is 2^191) multiplied by 5 per
  * step so no lookup table or power-batching loop is emitted. */
-static PION_NOINLINE PION_MINSIZE PionU128 pion_pow5_128_floor(int32_t q) {
+static PION_NOINLINE PION_MINSIZE PionU128 pion_pow5_128_floor(int32_t *q_e2) {
+    int32_t q = *q_e2;
+    *q_e2 = (int32_t)(((int64_t)q * 1741647LL) >> 19);
     static const uint64_t kSeed[3] = {
         0xfa8fd5a0081c0288ULL, 0x1732c869cd60e453ULL, 0xb03a73cf2ab376f2ULL /* 5^-348 */
     };
     uint64_t w[3] = { 1ULL << 63, 0ULL, 0ULL };
     uint32_t r = (uint32_t)q;
     if (q < 0) {
-        memcpy(w, kSeed, sizeof(w));
+        const uint64_t *ks = kSeed; PION_PIN_PTR(ks);
+        memcpy(w, ks, sizeof(w));
         r = (uint32_t)(q + 348);
     }
     while (r--) {
@@ -5347,11 +5370,14 @@ static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
     uint32_t exp = (uint32_t)(abs_bits >> 52);
     uint64_t sig = abs_bits & ((1ULL << 52) - 1ULL);
 
-    if (exp == 0x7ffu && sig != 0) { memcpy(buf, "nan", 4); return 3; }
     char *out = buf;
     if (neg) *out++ = '-';
-    if (exp == 0x7ffu) { memcpy(out, "inf", 4); return (int)neg + 3; }
-    if (abs_bits == 0) { memcpy(out, "0", 2); return (int)neg + 1; }
+    if (exp == 0x7ffu) {
+        if (sig) { memcpy(buf, "nan", 4); return 3; }
+        memcpy(out, "inf", 4);
+        return (int)(out - buf) + 3;
+    }
+    if (!abs_bits) { memcpy(out, "0", 2); return (int)(out - buf) + 1; }
 
     uint64_t c = exp ? ((1ULL << 52) | sig) : sig;
     int32_t q = exp ? (int32_t)exp - 1075 : -1074;
@@ -5365,11 +5391,12 @@ static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
     /* ((q * 315653) >> 20) == ((q * 1262611) >> 22) for all q in [-1074, 971]. */
     int32_t k = (int32_t)(((int64_t)q * 1262611 - (is_irregular ? 524031 : 0)) >> 22);
     int32_t mk = -k;
-    PionU128 g = pion_pow5_128_floor(mk);
-    if (mk < 0 || mk > 55) {
-        if (++g.lo == 0) g.hi++;
+    int32_t e2 = mk;
+    PionU128 g = pion_pow5_128_floor(&e2);
+    if ((unsigned)mk > 55u) {
+        g.hi += (++g.lo == 0);
     }
-    int32_t h = q + (int32_t)(((int64_t)mk * 1741647) >> 19) + 1;
+    int32_t h = q + e2 + 1;
 
     uint64_t vb = pion_schubfach_rop(g, cb << h);
     uint64_t vbl = pion_schubfach_rop(g, vb_lo << h);
@@ -5380,28 +5407,19 @@ static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
     uint64_t s = vb >> 2;
     uint64_t digits;
     int32_t exp10 = k;
-    int decided = 0;
-    if (s >= 10ULL) {
-        uint64_t q10 = s / 10ULL;
-        uint64_t vp = q10 * 10ULL;
-        uint64_t wp = vp + 10ULL;
-        int u_in = (vp << 2) >= lower;
-        int w_in = (wp << 2) <= upper;
+    for (int try10 = (s >= 10ULL); ; try10 = 0) {
+        uint64_t sc = try10 ? 40ULL : 4ULL;
+        uint64_t u = vb / sc;
+        int u_in = u * sc >= lower;
+        int w_in = (u + 1ULL) * sc <= upper;
         if (u_in != w_in) {
-            digits = u_in ? q10 : (q10 + 1ULL);
-            exp10 = k + 1;
-            decided = 1;
+            digits = u + (uint64_t)w_in;
+            exp10 = k + try10;
+            break;
         }
-    }
-    if (!decided) {
-        uint64_t t = s + 1ULL;
-        int u_in = (s << 2) >= lower;
-        int w_in = (t << 2) <= upper;
-        if (u_in != w_in) {
-            digits = u_in ? s : t;
-        } else {
-            int64_t cmp = (int64_t)vb - (int64_t)((s + t) << 1);
-            digits = (cmp < 0 || (cmp == 0 && (s & 1ULL) == 0)) ? s : t;
+        if (!try10) {
+            digits = u + (uint64_t)(((vb & 3ULL) + (u & 1ULL)) >= 3ULL);
+            break;
         }
     }
 
@@ -5486,71 +5504,60 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
     if (!p || len == 0) return 0.0;
 
     size_t i = 0;
-    int neg = 0;
-    if (p[i] == '-') { neg = 1; i++; }
-    else if (p[i] == '+') { i++; }
-    if (i >= len) return 0.0;
-
-    uint64_t w = 0;
-    int truncated = 0;
+    uint64_t acc[2] = {0, 0};
     int64_t exp_adj = 0;
-    int saw_digit = 0;
-    for (int frac = 0; frac < 2; frac++) {
-        if (frac) {
-            if (i >= len || p[i] != '.') break;
-            i++;
-        }
-        while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
-            saw_digit = 1;
-            uint32_t d = (uint32_t)(p[i] - '0');
-            if (w < 1000000000000000000ULL) {
-                w = w * 10ULL + d;
-                exp_adj -= frac;
+    int signs = 0, truncated = 0, phase = 0, saw = 0, sign_ok = 1;
+    while (i < len) {
+        char ch = p[i++];
+        uint32_t d = (uint32_t)(unsigned char)(ch - '0');
+        if (d <= 9u) {
+            saw = 1;
+            sign_ok = 0;
+            uint64_t *vp = &acc[phase == 2];
+            uint64_t lim = phase < 2 ? 1000000000000000000ULL : 1000000ULL;
+            if (*vp < lim) {
+                *vp = *vp * 10ULL + d;
+                if (phase == 1) exp_adj--;
             } else {
-                if (d != 0) truncated = 1;
-                exp_adj += !frac;
+                if (d || phase == 2) truncated = 1;
+                if (phase == 0) exp_adj++;
             }
-            i++;
+        } else if (sign_ok && (ch == '-' || ch == '+')) {
+            if (ch == '-') signs |= (phase >> 1) + 1;
+            sign_ok = 0;
+        } else if (ch == '.' && phase == 0) {
+            phase = 1;
+            sign_ok = 0;
+        } else if ((ch | 32) == 'e' && phase < 2 && saw) {
+            phase = 2;
+            saw = 0;
+            sign_ok = 1;
+        } else {
+            return 0.0;
         }
     }
-
-    if (!saw_digit) return 0.0;
-
-    int64_t exp_val = 0;
-    if (i < len && (p[i] | 32) == 'e') {
-        i++;
-        int exp_neg = 0;
-        if (i < len && (p[i] == '+' || p[i] == '-')) {
-            exp_neg = (p[i] == '-');
-            i++;
-        }
-        if (i >= len || (unsigned char)(p[i] - '0') > 9u) return 0.0;
-        while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
-            if (exp_val < 1000000LL) exp_val = exp_val * 10LL + (int64_t)(p[i] - '0');
-            else truncated = 1;
-            i++;
-        }
-        if (exp_neg) exp_val = -exp_val;
-    }
-
-    if (i != len) return 0.0;
+    if (!saw) return 0.0;
+    int neg = signs & 1;
+    uint64_t w = acc[0], exp_u = acc[1];
+    int64_t exp_val = (signs & 2) ? -(int64_t)exp_u : (int64_t)exp_u;
 
     double out;
     uint64_t bits;
     int64_t q = exp_val + exp_adj;
     if (exp_adj < -1000000LL || exp_adj > 1000000LL) truncated = 1;
+    bits = (uint64_t)neg << 63;
     if (w == 0 || (!truncated && q < -342LL)) {
-        bits = (uint64_t)neg << 63;
         goto ok_bits;
     }
     if (!truncated) {
         if (q > 308LL) {
-            bits = ((uint64_t)neg << 63) | 0x7ff0000000000000ULL;
+            bits |= 0x7ff0000000000000ULL;
             goto ok_bits;
         }
         int lz = pion_clz64(w);
         uint64_t wn = w << lz;
-        PionU128 p5 = pion_pow5_128_floor((int32_t)q);
+        int32_t e2 = (int32_t)q;
+        PionU128 p5 = pion_pow5_128_floor(&e2);
         PionU128 hi = pion_umul128(wn, p5.hi);
         PionU128 lo = pion_umul128(wn, p5.lo);
         hi.lo += lo.hi;
@@ -5558,15 +5565,13 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
         if (hi.lo < UINT64_MAX - 1ULL) {
             int upperbit = (int)(hi.hi >> 63);
             int shift = upperbit + 9;
-            int32_t power2 = (int32_t)((q * 1741647LL) >> 19) + 63 - lz + upperbit + 1023;
+            int32_t power2 = e2 + 63 - lz + upperbit + 1023;
             if (power2 > 0 && power2 < 2047) {
                 uint64_t mant = hi.hi >> shift;
-                uint64_t rem = hi.hi & ((1ULL << shift) - 1ULL);
-                if (!((mant & 1ULL) == 1ULL && rem == 0ULL)) {
-                    mant = (mant + 1ULL) >> 1;
-                    if (mant == (1ULL << 53)) power2++;
-                    if (power2 < 2047) {
-                        bits = ((uint64_t)neg << 63) | ((uint64_t)power2 << 52) | (mant & ((1ULL << 52) - 1ULL));
+                if ((mant & 1ULL) == 0ULL || (hi.hi & ((1ULL << shift) - 1ULL)) != 0ULL) {
+                    uint64_t packed = ((uint64_t)(power2 - 1) << 52) + ((mant + 1ULL) >> 1);
+                    if (packed < 0x7ff0000000000000ULL) {
+                        bits |= packed;
                         goto ok_bits;
                     }
                 }
@@ -5832,21 +5837,21 @@ PION_MINSIZE void *pion_str_replace(void *s, void *from, void *to) {
     int64_t grow = (to ? ((PionString *)to)->len : 0) - fl;
     /* Count first only when the result could pass the limit at all, so that an over-long one
      * is refused before anything is written. Hits and lengths are < 2^31: no overflow. */
+    const char *end = ss->data + sl;
     if (grow > 0 && sl / fl * grow > rem) {
-        for (const char *p = hit; p; p = pion_memmem(p + fl, (int64_t)(ss->data + sl - p - fl), sf->data, fl)) {
+        for (const char *p = hit; p; p = pion_memmem(p + fl, (int64_t)(end - (p + fl)), sf->data, fl)) {
             if ((rem -= grow) < 0) pion_die_len();
         }
     }
     void *sb = pion_strbuf_new(sl);
-    int64_t pos = 0;
-    do {
-        int64_t off = (int64_t)(hit - ss->data);
-        pion_strbuf_append_raw(sb, ss->data + pos, off - pos);
+    const char *cur = ss->data;
+    for (;;) {
+        pion_strbuf_append_raw(sb, cur, (int64_t)((hit ? hit : end) - cur));
+        if (!hit) break;
         pion_strbuf_push_str(sb, to);
-        pos = off + fl;
-        hit = pion_memmem(ss->data + pos, sl - pos, sf->data, fl);
-    } while (hit);
-    pion_strbuf_append_raw(sb, ss->data + pos, sl - pos);
+        cur = hit + fl;
+        hit = pion_memmem(cur, (int64_t)(end - cur), sf->data, fl);
+    }
     void *out = pion_strbuf_to_str(sb);
     pion_rc_dec(sb);
     return out;
@@ -8477,11 +8482,12 @@ static struct {
  * the program did not take, where the next process of `(a; b) < file` starts. A
  * reader holding the lock may never return, so this never waits for it. */
 static PION_MINSIZE void pion_stdin_unread(void) {
-    if (pthread_mutex_trylock(&g_stdin.mu)) return;
-    if (g_stdin.pos < g_stdin.len) (void)lseek(0, -(off_t)(g_stdin.len - g_stdin.pos), SEEK_CUR);
-    g_stdin.pos = g_stdin.len;
-    g_stdin.eof = -1;
-    pthread_mutex_unlock(&g_stdin.mu);
+    __typeof__(g_stdin) *in = &g_stdin; PION_PIN_PTR(in);
+    if (pthread_mutex_trylock(&in->mu)) return;
+    if (in->pos < in->len) (void)lseek(0, -(off_t)(in->len - in->pos), SEEK_CUR);
+    in->pos = in->len;
+    in->eof = -1;
+    pthread_mutex_unlock(&in->mu);
 }
 #endif
 
@@ -8517,16 +8523,17 @@ static PION_NOINLINE PION_MINSIZE int64_t pion_stdin_fill(void *buf, size_t max,
  * end, -1 on an error (errno). With `sticky`, an end already seen is not read past.
  * The caller keeps 0 < max <= INT_MAX. */
 PION_MINSIZE int64_t pion_world_stdin_read(void *buf, int64_t max, int32_t sticky) {
-    pion_mu_lock(&g_stdin.mu);
-    int64_t n = (int64_t)(g_stdin.len - g_stdin.pos);
+    __typeof__(g_stdin) *in = &g_stdin; PION_PIN_PTR(in);
+    pion_mu_lock(&in->mu);
+    int64_t n = (int64_t)(in->len - in->pos);
     if (n > 0) {
         if (n > max) n = max;
-        memcpy(buf, g_stdin.buf + g_stdin.pos, (size_t)n);
-        g_stdin.pos += (size_t)n;
-    } else if (!(sticky && g_stdin.eof)) {
+        memcpy(buf, in->buf + in->pos, (size_t)n);
+        in->pos += (size_t)n;
+    } else if (!(sticky && in->eof)) {
         n = pion_stdin_fill(buf, (size_t)max, sticky);
     }
-    pion_mu_unlock(&g_stdin.mu);
+    pion_mu_unlock(&in->mu);
     return n;
 }
 
@@ -8535,25 +8542,26 @@ PION_MINSIZE void *pion_world_read_line(void *w_ptr, int32_t *ok_out) {
     char *acc = NULL; /* a line that spans reads; one inside the buffer is not copied */
     size_t n = 0, cap = 0;
     const char *line = "", *nl = NULL;
-    pion_mu_lock(&g_stdin.mu);
-    if (!g_stdin.buf) {
-        g_stdin.buf = (char *)pion_rt_chk(PION_RT_MALLOC(PION_STDIN_CAP));
+    __typeof__(g_stdin) *in = &g_stdin; PION_PIN_PTR(in);
+    pion_mu_lock(&in->mu);
+    if (!in->buf) {
+        in->buf = (char *)pion_rt_chk(PION_RT_MALLOC(PION_STDIN_CAP));
 #ifndef _WIN32
         atexit(pion_stdin_unread);
 #endif
     }
     while (!nl) {
-        if (g_stdin.pos == g_stdin.len) {
-            int64_t got = g_stdin.eof ? 0 : pion_stdin_fill(g_stdin.buf, PION_STDIN_CAP, 1);
+        if (in->pos == in->len) {
+            int64_t got = in->eof ? 0 : pion_stdin_fill(in->buf, PION_STDIN_CAP, 1);
             if (got <= 0) break; /* a last line without '\n', or none */
-            g_stdin.pos = 0;
-            g_stdin.len = (size_t)got;
+            in->pos = 0;
+            in->len = (size_t)got;
         }
-        const char *p = g_stdin.buf + g_stdin.pos;
-        size_t take = g_stdin.len - g_stdin.pos;
+        const char *p = in->buf + in->pos;
+        size_t take = in->len - in->pos;
         nl = (const char *)memchr(p, '\n', take);
         if (nl) take = (size_t)(nl - p);
-        g_stdin.pos += take + (nl != NULL);
+        in->pos += take + (nl != NULL);
         if (nl && !acc) {
             line = p;
         } else {
@@ -8573,7 +8581,7 @@ PION_MINSIZE void *pion_world_read_line(void *w_ptr, int32_t *ok_out) {
     if (ok_out) *ok_out = nl || n;
     if (n && line[n - 1] == '\r') n--;
     void *out = pion_str_from_cstr(line, (int64_t)n);
-    pion_mu_unlock(&g_stdin.mu);
+    pion_mu_unlock(&in->mu);
     pion_rt_free(acc);
     return out;
 }
@@ -9182,7 +9190,7 @@ PION_IO_FN void *pion_world_fs_remove_strict(void *w_ptr, void *path_str, int32_
     const char *cpath = pion_path_cstr(path_str);
     if (cpath) {
         if (unlink(cpath) == 0) st = 1;
-        else if ((err = pion_errno()) == ENOENT) st = 0;
+        else st = ((err = pion_errno()) == ENOENT) ? 0 : -1;
     }
 #endif
     if (status_out) *status_out = st;
@@ -9384,13 +9392,14 @@ fail:
             err = ENOMEM;
         } else {
             ssize_t n = readlink(cpath, buf, cap);
-            err = n < 0 ? pion_errno() : ENAMETOOLONG;
-            void *out = (size_t)n < cap ? pion_str_from_cstr(buf, (int64_t)n) : NULL;
-            pion_rt_free(buf);
-            if (out) {
+            if ((size_t)n < cap) {
+                void *out = pion_str_from_cstr(buf, (int64_t)n);
+                pion_rt_free(buf);
                 if (ok_out) *ok_out = 1;
                 return out;
             }
+            err = n < 0 ? pion_errno() : ENAMETOOLONG;
+            pion_rt_free(buf);
         }
     }
     return pion_errno_str(err);
@@ -9776,18 +9785,16 @@ static PION_IO_FN int pion_darwin_spawnp(
     rc = posix_spawn_file_actions_init(&actions);
     if (rc != 0) goto out_attr;
     for (int fd = 0; fd <= 2; fd++) {
-        if ((fd == STDOUT_FILENO && out_fd >= 0) ||
-            (fd == STDERR_FILENO && silence_stderr)) continue;
-        int fl = fcntl(fd, F_GETFD);
-        if (fl >= 0 && !(fl & FD_CLOEXEC)) {
+        if (fd == STDERR_FILENO && silence_stderr) continue;
+        if (fd == STDOUT_FILENO && out_fd >= 0) {
+            rc = out_fd == STDOUT_FILENO
+                     ? posix_spawn_file_actions_addinherit_np(&actions, out_fd)
+                     : posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
+        } else {
+            int fl = fcntl(fd, F_GETFD);
+            if (fl < 0 || (fl & FD_CLOEXEC)) continue;
             rc = posix_spawn_file_actions_addinherit_np(&actions, fd);
-            if (rc != 0) goto out_act;
         }
-    }
-    if (out_fd >= 0) {
-        rc = out_fd == STDOUT_FILENO
-                 ? posix_spawn_file_actions_addinherit_np(&actions, out_fd)
-                 : posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
         if (rc != 0) goto out_act;
     }
     if (silence_stderr) {
@@ -10927,11 +10934,8 @@ PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t f
     } while (pion_eintr(n));
     if (n < 0) return 0;
     for (int i = 0; i < n; i++) {
-        if ((ch[i].flags & EV_ERROR) && ch[i].data != 0 &&
-            !(op == 3 && ch[i].data == ENOENT)) {
-            errno = (int)ch[i].data;
-            return 0;
-        }
+        intptr_t e = (ch[i].flags & EV_ERROR) ? ch[i].data : 0;
+        if (e && !(op == 3 && e == ENOENT)) return pion_net_fail((int)e, 0);
     }
     return 1;
 #elif defined(__linux__)
@@ -10981,12 +10985,11 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
         while (j < m && pion_arr_get(out_fds, j * step) != fd) j++;
         if (j == m) {
             pion_arr_push(out_fds, fd);
-            pion_arr_push(out_events, mask);
+            pion_arr_push(out_events, 0);
             m++;
-        } else {
-            int64_t ei = j * step + (step - 1);
-            pion_arr_set(out_events, ei, pion_arr_get(out_events, ei) | mask);
         }
+        int64_t ei = j * step + (step - 1);
+        pion_arr_set(out_events, ei, pion_arr_get(out_events, ei) | mask);
     }
     return (int32_t)m;
 #elif defined(__linux__)
@@ -11113,16 +11116,14 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
     int kq = kqueue();
     if (kq >= 0) {
         uint64_t end_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + rem_ns;
-        do {
-            struct kevent ev;
-            EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (intptr_t)rem_ns, NULL);
+        for (;;) {
+            struct kevent ev = {1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (intptr_t)rem_ns, NULL};
             int rc = kevent(kq, &ev, 1, &ev, 1, NULL);
             if (rc > 0 && !(ev.flags & EV_ERROR)) { rem_ns = 0; break; }
-            int retry = pion_eintr(rc);
             uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             rem_ns = now_ns < end_ns ? end_ns - now_ns : 0;
-            if (!retry) break;
-        } while (rem_ns > 0);
+            if (!rem_ns || !pion_eintr(rc)) break;
+        }
         int old_cancel = PTHREAD_CANCEL_ENABLE;
         (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
         (void)pion_close(kq);
