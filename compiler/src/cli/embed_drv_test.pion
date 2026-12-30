@@ -1323,3 +1323,137 @@ test "check-tests rejects damaged sealed K0 marker without false HIT" (w : World
 test "check-tests rejects damaged sealed K1 marker without false HIT" (w : World) {
   embed_test_check_marker_corruption(w, true)
 }
+
+///|
+fn embed_test_run_lint(
+  pionc : String,
+  cas_dir : String,
+  pkg_dir : String,
+) -> (Int, String) {
+  let envs : Array[String] = [
+    "PION_CACHE_DIR=" + cas_dir,
+    "PION_RT_LIB",
+  ]
+  drv_exec_env(
+    [pionc, "lint", "--json", pkg_dir],
+    drv_nul_blob(envs),
+    2,
+  )
+}
+
+///|
+fn embed_test_sig_entries(w : World, cas_dir : String) -> Map[String, String] {
+  let out : Map[String, String] = Map([])
+  match drv_list_dir_checked_nofollow(w, cas_dir + "/sig") {
+    Some(names) => {
+      for nm in names {
+        let p = cas_dir + "/sig/" + nm
+        let content = match fs_read(w, p) {
+          Ok(s) => s
+          Err(_) => ""
+        }
+        out.set(nm, content)
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+///|
+test "lint under negative CAS lock writes no sig files and keeps read-only HIT" (w : World) {
+  let pionc = ws_test_pionc(w)
+  let d = cas_batch_test_dir(w)
+  let ws = d + "/ws"
+  let cas_neg = d + "/cas_neg"
+  let cas_warm = d + "/cas_warm"
+  let _ = fs_mkdir_p(w, ws + "/dep/src")
+  let _ = fs_mkdir_p(w, ws + "/app/src")
+  let _ = fs_mkdir_p(w, cas_neg)
+  let _ = fs_mkdir_p(w, cas_warm)
+  embed_test_write_file(w, ws + "/pion.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\n")
+  embed_test_write_file(w, ws + "/dep/pion.toml", "[package]\nname = \"lint_neg_dep\"\nversion = \"0.1.0\"\n")
+  embed_test_write_file(w, ws + "/dep/src/lib.pion", "pub fn dep_val() -> Int { 7 }\n")
+  embed_test_write_file(
+    w,
+    ws + "/app/pion.toml",
+    "[package]\nname = \"lint_neg_app\"\nversion = \"0.1.0\"\n[dependencies]\nlint_neg_dep = { path = \"../dep\" }\n",
+  )
+  embed_test_write_file(
+    w,
+    ws + "/app/src/lib.pion",
+    "import \"lint_neg_dep\"\npub fn app_val() -> Int { lint_neg_dep::dep_val() }\n",
+  )
+
+  // Cold negative lock: regular file at pins/ forces drv_cas_pin_open lock_handle < 0.
+  embed_test_write_file(w, cas_neg + "/pins", "not-a-dir")
+  let (rc_neg, out_neg) = embed_test_run_lint(pionc, cas_neg, ws + "/app")
+  let neg_sig_map = embed_test_sig_entries(w, cas_neg)
+
+  // Warm populate with writable lock so dep has a valid cached .pionsig/.pionstub pair.
+  let (rc_w1, out_w1) = embed_test_run_lint(pionc, cas_warm, ws + "/app")
+  let warm_before = embed_test_sig_entries(w, cas_warm)
+  let mut dep_key = ""
+  let mut dep_sig = ""
+  let mut dep_stub = ""
+  for nm in warm_before.keys() {
+    if embed_test_ends_with(nm, ".pionsig") {
+      let stem = slice_str(nm, 0, nm.length() - 8)
+      let sp = cas_warm + "/sig/" + stem + ".pionsig"
+      let stp = cas_warm + "/sig/" + stem + ".pionstub"
+      if fs_exists(w, stp) {
+        dep_key = stem
+        dep_sig = sp
+        dep_stub = stp
+      }
+    }
+  }
+
+  // Switch cas_warm to negative lock and verify read-only HIT + no new writes for dep2.
+  drv_rm_rf(w, cas_warm + "/pins")
+  embed_test_write_file(w, cas_warm + "/pins", "not-a-dir")
+  let neg_pin = drv_cas_pin_open(w, cas_warm)
+  let neg_pin_locked = neg_pin.lock_handle >= 0L
+  let ro_hit_ok = if dep_key.length() > 0 {
+    drv_cas_pin_and_verify(w, cas_warm, neg_pin, [dep_key], [dep_sig, dep_stub])
+  } else {
+    false
+  }
+  drv_cas_pin_close(w, neg_pin)
+
+  let _ = fs_mkdir_p(w, ws + "/dep2/src")
+  embed_test_write_file(w, ws + "/pion.toml", "[workspace]\nmembers = [\"dep\", \"dep2\", \"app\"]\n")
+  embed_test_write_file(w, ws + "/dep2/pion.toml", "[package]\nname = \"lint_neg_dep2\"\nversion = \"0.1.0\"\n")
+  embed_test_write_file(w, ws + "/dep2/src/lib.pion", "pub fn dep2_val() -> Int { 11 }\n")
+  embed_test_write_file(
+    w,
+    ws + "/app/pion.toml",
+    "[package]\nname = \"lint_neg_app\"\nversion = \"0.1.0\"\n[dependencies]\nlint_neg_dep = { path = \"../dep\" }\nlint_neg_dep2 = { path = \"../dep2\" }\n",
+  )
+  embed_test_write_file(
+    w,
+    ws + "/app/src/lib.pion",
+    "import \"lint_neg_dep\"\nimport \"lint_neg_dep2\"\npub fn app_val() -> Int { lint_neg_dep::dep_val() + lint_neg_dep2::dep2_val() }\n",
+  )
+  let (rc_w2, out_w2) = embed_test_run_lint(pionc, cas_warm, ws + "/app")
+  let warm_after = embed_test_sig_entries(w, cas_warm)
+  let mut warm_same = warm_before.length() == warm_after.length()
+  if warm_same {
+    for nm in warm_before.keys() {
+      match (warm_before.get(nm), warm_after.get(nm)) {
+        (Some(a), Some(b)) => if a != b { warm_same = false }
+        _ => { warm_same = false }
+      }
+    }
+  }
+  drv_rm_rf(w, d)
+
+  assert_true(rc_neg == 0 && out_neg.contains("\"ok\":true"), "cold neg-lock lint failed: " + out_neg)
+  assert_eq(neg_sig_map.length(), 0)
+  assert_true(rc_w1 == 0 && out_w1.contains("\"ok\":true"), "warm populate lint failed: " + out_w1)
+  assert_true(dep_key.length() > 0, "expected dep .pionsig/.pionstub cached during writable lint")
+  assert_true(!neg_pin_locked, "expected negative lock handle when pins is a regular file")
+  assert_true(ro_hit_ok, "expected read-only CAS HIT verification to succeed under negative lock")
+  assert_true(rc_w2 == 0 && out_w2.contains("\"ok\":true"), "warm neg-lock lint with dep2 failed: " + out_w2)
+  assert_true(warm_same, "warm neg-lock lint must not write new or modify existing cache_dir/sig files")
+}
