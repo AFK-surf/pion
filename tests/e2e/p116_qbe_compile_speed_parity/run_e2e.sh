@@ -157,10 +157,75 @@ if [ "$ASAN" = 1 ] && printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -f
 elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
   fail "needs ASan+UBSan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
 fi
-if [ "$HOST_CHECKS" = 1 ] && [ "$ASAN" = 1 ]; then
-  PRE_ASAN="${PION_ASAN_RT_LIB:-${PION_RT_ASAN_LIB:-}}"
-  PION_ASAN_RT_LIB="$PRE_ASAN" CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$FIX_DIR/libpionrt_asan.a"
-fi
+usable_cpus() {
+  if [ "$(uname -s)" = Darwin ]; then
+    _n=$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)
+  else
+    _n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+  fi
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    _cg=$(awk 'NR==1 && $1 != "max" && $2 > 0 { q=int($1/$2); if (q<1) q=1; print q }' /sys/fs/cgroup/cpu.max 2>/dev/null || true)
+    if [ -n "$_cg" ] && [ "$_cg" -lt "$_n" ] 2>/dev/null; then _n="$_cg"; fi
+  fi
+  case "$_n" in ""|*[!0-9]*) _n=1 ;; esac
+  [ "$_n" -ge 1 ] || _n=1
+  printf '%s\n' "$_n"
+}
+
+run_groups() {
+  _rg_base="$1"
+  shift
+  _rg_cpus=$(usable_cpus)
+  _rg_rc=0
+  if [ "$_rg_cpus" -lt 2 ]; then
+    for _rg_fn in "$@"; do
+      (
+        TMP_DIR="$_rg_base/g_$_rg_fn"
+        mkdir -p "$TMP_DIR/cas"
+        export PION_CACHE_DIR="$TMP_DIR/cas"
+        "$_rg_fn"
+      ) || _rg_rc=1
+    done
+    return "$_rg_rc"
+  fi
+  _rg_max=4
+  [ "$_rg_cpus" -lt 4 ] && _rg_max=2
+  _rg_pids=""
+  _rg_n=0
+  for _rg_fn in "$@"; do
+    _rg_dir="$_rg_base/g_$_rg_fn"
+    _rg_log="$_rg_base/g_$_rg_fn.log"
+    mkdir -p "$_rg_dir/cas"
+    (
+      TMP_DIR="$_rg_dir"
+      export PION_CACHE_DIR="$_rg_dir/cas"
+      "$_rg_fn"
+    ) > "$_rg_log" 2>&1 &
+    _rg_pids="$_rg_pids $!"
+    _rg_n=$((_rg_n + 1))
+    if [ "$_rg_n" -ge "$_rg_max" ]; then
+      for _rg_p in $_rg_pids; do
+        wait "$_rg_p" || _rg_rc=1
+      done
+      _rg_pids=""
+      _rg_n=0
+    fi
+  done
+  for _rg_p in $_rg_pids; do
+    wait "$_rg_p" || _rg_rc=1
+  done
+  for _rg_fn in "$@"; do
+    cat "$_rg_base/g_$_rg_fn.log"
+  done
+  return "$_rg_rc"
+}
+
+build_asan_rt() {
+  if [ "$HOST_CHECKS" = 1 ] && [ "$ASAN" = 1 ]; then
+    PRE_ASAN="${PION_ASAN_RT_LIB:-${PION_RT_ASAN_LIB:-}}"
+    PION_ASAN_RT_LIB="$PRE_ASAN" CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$FIX_DIR/libpionrt_asan.a"
+  fi
+}
 
 check_prog() { # $1 label, $2 output
   if ! cmp -s "$FIX_DIR/prog.want" "$2"; then
@@ -233,11 +298,17 @@ run_prog_mode() {
   else
     echo "NOTE: node unavailable; skipping p116 Wasm32 $MODE check"
   fi
-  if [ "$ASAN" = 1 ]; then
-    "$PIONC" build $FLAG --emit-obj "$TMP_DIR/prog.o" "$PROG"
-    "$CC_BIN" -fsanitize=address "$TMP_DIR/prog.o" "$FIX_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/prog_asan"
-    ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/prog_asan" > "$TMP_DIR/prog_asan.out"
-    check_prog "ASan $MODE" "$TMP_DIR/prog_asan.out"
+}
+
+run_prog_asan() {
+  MODE="$1"
+  FLAG=""
+  [ "$MODE" = release ] && FLAG="--release"
+  if [ "$HOST_CHECKS" = 1 ] && [ "$ASAN" = 1 ]; then
+    "$PIONC" build $FLAG --emit-obj "$TMP_DIR/prog_$MODE.o" "$PROG"
+    "$CC_BIN" -fsanitize=address "$TMP_DIR/prog_$MODE.o" "$FIX_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/prog_${MODE}_asan"
+    ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/prog_${MODE}_asan" > "$TMP_DIR/prog_${MODE}_asan.out"
+    check_prog "ASan $MODE" "$TMP_DIR/prog_${MODE}_asan.out"
     echo "p116 prog ASan $MODE: output == ref.py"
   fi
 }
@@ -479,17 +550,28 @@ total 14772 bad 0"
       echo "NOTE: no QBE target for $HOST_S/$HOST_M; skipping host execution"
     fi
   fi
+}
+
+p116_group_a_and_dev() {
+  p116_group_a
   run_prog_mode dev
 }
 
-p116_group_b() {
+p116_rel_main() {
   run_prog_mode release
+}
+
+p116_group_cq() {
   build_checking_qbe
 }
 
-TMP_DIR="$FIX_DIR/p1"
-mkdir -p "$TMP_DIR"
-e2e_pair p116_group_a p116_group_b
+p116_asan_both() {
+  run_prog_asan dev
+  run_prog_asan release
+}
+
+mkdir -p "$FIX_DIR/p1"
+run_groups "$FIX_DIR/p1" p116_group_a_and_dev p116_rel_main p116_group_cq build_asan_rt
 
 # 3. The checking QBE's non-Apple target replays are host independent.
 # Keep the complete Mach-O oracle, both liveness paths, and the system
@@ -719,11 +801,11 @@ print(f"p116 assembled {len(asm_tasks)} text outputs")
 PYEOF
 }
 
-TMP_DIR="$FIX_DIR/p2"
-mkdir -p "$TMP_DIR"
+mkdir -p "$FIX_DIR/p2"
 if [ "$HOST_CHECKS" = 1 ]; then
-  e2e_pair p116_sec3 p116_sec4
+  run_groups "$FIX_DIR/p2" p116_sec3 p116_sec4 p116_asan_both
 else
+  TMP_DIR="$FIX_DIR/p2"
   p116_sec3
 fi
 

@@ -32,7 +32,69 @@ case "$PIONC" in
 esac
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+BASE_TMP="$TMP_DIR"
+trap 'rm -rf "$BASE_TMP"' EXIT
+
+usable_cpus() {
+  if [ "$(uname -s)" = Darwin ]; then
+    _n=$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)
+  else
+    _n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+  fi
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    _cg=$(awk 'NR==1 && $1 != "max" && $2 > 0 { q=int($1/$2); if (q<1) q=1; print q }' /sys/fs/cgroup/cpu.max 2>/dev/null || true)
+    if [ -n "$_cg" ] && [ "$_cg" -lt "$_n" ] 2>/dev/null; then _n="$_cg"; fi
+  fi
+  case "$_n" in ""|*[!0-9]*) _n=1 ;; esac
+  [ "$_n" -ge 1 ] || _n=1
+  printf '%s\n' "$_n"
+}
+
+run_groups() {
+  _rg_cpus=$(usable_cpus)
+  _rg_rc=0
+  if [ "$_rg_cpus" -lt 2 ]; then
+    for _rg_fn in "$@"; do
+      (
+        TMP_DIR="$BASE_TMP/g_$_rg_fn"
+        mkdir -p "$TMP_DIR/cas"
+        export PION_CACHE_DIR="$TMP_DIR/cas"
+        "$_rg_fn"
+      ) || _rg_rc=1
+    done
+    return "$_rg_rc"
+  fi
+  _rg_max=4
+  [ "$_rg_cpus" -lt 4 ] && _rg_max=2
+  _rg_pids=""
+  _rg_n=0
+  for _rg_fn in "$@"; do
+    _rg_dir="$BASE_TMP/g_$_rg_fn"
+    _rg_log="$BASE_TMP/g_$_rg_fn.log"
+    mkdir -p "$_rg_dir/cas"
+    (
+      TMP_DIR="$_rg_dir"
+      export PION_CACHE_DIR="$_rg_dir/cas"
+      "$_rg_fn"
+    ) > "$_rg_log" 2>&1 &
+    _rg_pids="$_rg_pids $!"
+    _rg_n=$((_rg_n + 1))
+    if [ "$_rg_n" -ge "$_rg_max" ]; then
+      for _rg_p in $_rg_pids; do
+        wait "$_rg_p" || _rg_rc=1
+      done
+      _rg_pids=""
+      _rg_n=0
+    fi
+  done
+  for _rg_p in $_rg_pids; do
+    wait "$_rg_p" || _rg_rc=1
+  done
+  for _rg_fn in "$@"; do
+    cat "$BASE_TMP/g_$_rg_fn.log"
+  done
+  return "$_rg_rc"
+}
 
 fail() {
   echo "FAIL (testmeta_cas): $*" >&2
@@ -571,7 +633,7 @@ echo "(11) --jobs 1 vs --jobs 4 parity + cli_libs relink (testmeta HIT) -> OK"
 
 }
 
-zero_stub_and_dot_cases() {
+zero_stub_cases() {
 # ----------------------------------------------------------------------------
 # 12. 0-byte `.pionstub` dependencies (empty `lib.pion` + small generic pkg)
 #     under cold parallel `--jobs 4` (nmiss >= 2) vs `--jobs 1` JSON parity
@@ -671,6 +733,9 @@ zero_stubs = [s for s in stubs if os.path.getsize(s) == 0]
 assert len(zero_stubs) >= 2, f"expected >=2 zero-byte .pionstub files, found {len(zero_stubs)} in {stubs}"
 PYEOF
 echo "(12) 0-byte .pionstub (empty lib + small generic pkg) cold --jobs 4 vs --jobs 1 parity -> OK"
+}
+
+dot_lib_cases() {
 
 # 13. Versioned dotted `-l` stems (e.g. glib-2.0, pango-1.0, charset.1, c++.1) HIT testmeta/testbin,
 #     while file extensions / colon-prefixed / response-file / traversal forms still BYPASS fail-closed (#538).
@@ -756,10 +821,9 @@ for name in sys.argv[2:]:
     assert "[test] bins built=1" in tr, (name, tr)
 PYEOF
 echo "(13) versioned dotted -l stems HIT testmeta/testbin while file/colon/rsp/traversal forms HIT testmeta and relink (bin BYPASS) -> OK"
-
 }
 
-independent_cases() {
+win_dot_cases() {
 # 14. Windows targets (`amd64_win`) must NOT cache dotted or CWD-local `.lib` archives:
 #     replacing `probe.1.lib` (or `probe_local.lib`) in CWD must produce updated output on warm build,
 #     while a non-dotted system lib (`user32`, absent in CWD) still hits `nativebin` cache (proving
@@ -865,6 +929,9 @@ EOF
   )
 done
 echo "(14) Windows amd64_win dotted & CWD-local .lib archives BYPASS bin cache on replacement -> OK"
+}
+
+embed_and_stub_cases() {
 
 # (15) A test file's own compile-time data (`include_bytes` in `*_test.pion`):
 # the `testmeta` HIT relinks the reused test object with the same data objects
@@ -951,6 +1018,9 @@ grep -q '^\[cas\] test=app MISS bin=.* obj=MISS' "$EV/r2.trace" || fail "(17) ru
 PION_CAS_TRACE=1 PION_CACHE_DIR="$EV/cas" "$PIONC" test "$EV/app" > /dev/null 2> "$EV/r3.trace" || fail "(17) run 3: $(cat "$EV/r3.trace")"
 grep -q '^\[cas\] testmeta=app HIT okey=' "$EV/r3.trace" || fail "(17) run 3 must HIT testmeta: $(cat "$EV/r3.trace")"
 echo "(17) test object evicted alone: compiled again once, then testmeta HIT -> OK"
+}
+
+none_fb_and_embed_none_cases() {
 
 # (18) A package without tests over an upstream whose stub does not load gets
 # no entry either (a `NONE` entry also says its test view checked clean, and
@@ -1011,6 +1081,9 @@ mv "$EB/mid/vendor/up/src/renamed.pion" "$EB/mid/vendor/up/src/note.pion"
 rm "$EB/mid/src/own.txt"
 embed_fails own_deleted
 echo "(19) entries keyed by what builtins read: valid HIT, renamed upstream file / deleted own file fail warm and cold -> OK"
+}
+
+rtlink_and_extlink_and_prodchk_cases() {
 
 # (20) The `testmeta` key hashes what the test object is compiled from, not the
 # link: another runtime library (its content is in the test binary's key)
@@ -1772,7 +1845,6 @@ _P21H=$!
 
 _sub_fail=0
 for _pair in "21j:$_P21J:$QC/sub_j.log" "21f:$_P21F:$QC/sub_f.log" "21g:$_P21G:$QC/sub_g.log" "21h:$_P21H:$QC/sub_h.log"; do
-  _lbl="${_pair%%:*}"
   _rest="${_pair#*:}"
   _pid="${_rest%%:*}"
   _log="${_rest#*:}"
@@ -1786,15 +1858,27 @@ echo "(21) large test/bench QBE chunking + objs-v2 reuse + self-heal + --jobs 1<
 
 }
 
-pair_half_a() {
-  chunk_cases
-  zero_stub_and_dot_cases
-}
-
-pair_half_b() {
+# Four balanced independent groups (~6.5-6.9s each on M5 Pro, vs 16.5s macOS
+# pair / 26.5s Linux serial): every group gets its own TMP_DIR & PION_CACHE_DIR.
+tm_group_1() {
   workspace_cases
-  independent_cases
 }
 
-e2e_pair pair_half_a pair_half_b
+tm_group_2() {
+  win_dot_cases
+  none_fb_and_embed_none_cases
+  chunk_cases
+}
+
+tm_group_3() {
+  zero_stub_cases
+  dot_lib_cases
+  embed_and_stub_cases
+}
+
+tm_group_4() {
+  rtlink_and_extlink_and_prodchk_cases
+}
+
+run_groups tm_group_1 tm_group_2 tm_group_3 tm_group_4
 echo "PASS: testmeta_cas"
