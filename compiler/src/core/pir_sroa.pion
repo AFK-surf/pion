@@ -315,10 +315,30 @@ fn pir_ty_is_stack_agg_param(g : QbeGen, ty : Ty) -> Bool {
 }
 
 ///|
+fn pir_is_mut_pod_struct_ty(g : QbeGen, ty : Ty) -> Bool {
+  let rt = subst_ty(ty, g.cur_type_subst)
+  match rt {
+    TStruct(sn, sargs) if !ty_has_unresolved(rt) && !qbe_ty_has_param(rt) && pir_packed_val_info(g, rt) is None =>
+      match pir_lookup_struct_info_inst(g, sn, sargs) {
+        Some(si) if si.field_names.length() >= 1 && pir_struct_has_mut_field(si) &&
+          !qbe_struct_has_inline_field(g, if sargs.length() == 0 { qbe_struct_inline_si(g, sn, si) } else { si }) => {
+          for ft in si.field_tys {
+            if pir_needs_rc(g, subst_ty(ft, g.cur_type_subst)) { return false }
+          }
+          true
+        }
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
 fn pir_fn_has_stack_agg_param(g : QbeGen, finfo : FnInfo) -> Bool {
   let mut i = 0
   while i < finfo.param_tys.length() {
-    if i < finfo.decl.params.length() && !finfo.decl.params[i].is_mut && pir_ty_is_stack_agg_param(g, finfo.param_tys[i]) { return true }
+    if i < finfo.decl.params.length() && !finfo.decl.params[i].is_mut &&
+      (pir_ty_is_stack_agg_param(g, finfo.param_tys[i]) || pir_is_mut_pod_struct_ty(g, finfo.param_tys[i])) { return true }
     i = i + 1
   }
   false
@@ -592,7 +612,7 @@ fn pir_can_stack_alloc_agg(
   match e {
     LTuple(_, ty) if !pod_only => pir_ty_is_stack_agg_param(g, ty)
     LStruct(_, fields, ty) if !pod_only =>
-      pir_ty_is_stack_agg_param(g, ty) &&
+      (pir_ty_is_stack_agg_param(g, ty) || pir_is_mut_pod_struct_ty(g, ty)) &&
       !(match ty {
         TStruct(sn, sargs) => match pir_lookup_struct_info_inst(g, sn, sargs) {
           Some(si) => pir_const_val_struct_sym(g, si, fields, ty, false) is Some(_)
@@ -729,7 +749,9 @@ fn pir_agg_var_noescape_in_block(
           LVar(vn, _) if vn == v => true
           _ => !pir_mark_agg_escapes_expr(g, e, g.empty_str_bool, g.empty_str_bool, single=v)
         }
-      LSSetField(root, _, _, _, e) => root != v && !pir_mark_agg_escapes_expr(g, e, g.empty_str_bool, g.empty_str_bool, single=v)
+      LSSetField(root, rty, path, _, e) =>
+        (root != v || (path.length() == 1 && pir_is_mut_pod_struct_ty(g, rty))) &&
+        !pir_mark_agg_escapes_expr(g, e, g.empty_str_bool, g.empty_str_bool, single=v)
       LSCall(_, _, callee, args, mut_outs, _, _) => {
         let mut cok = !str_arr_contains(mut_outs, v)
         match callee {
@@ -904,7 +926,7 @@ fn pir_get_agg_noescape_mask_in(
           let mut pi = 0
           while pi < lfn.params.length() && pi < 62 {
             let p = lfn.params[pi]
-            if !p.is_mut && pir_ty_is_stack_agg_param(g, p.ty) {
+            if !p.is_mut && (pir_ty_is_stack_agg_param(g, p.ty) || pir_is_mut_pod_struct_ty(g, p.ty)) {
               let body = pir_agg_param_body(g, lfn, p.name, ret_copy)
               if pir_agg_var_noescape_in_block(g, lg, body, p.name, depth, visiting, local_inc, ret_copy=ret_copy, self_key=key, self_pi=pi) {
                 mask = mask | (1L << pi.to_int64())
@@ -1171,8 +1193,8 @@ fn pir_mark_agg_escapes_block(
           LVar(_, _) => ()
           _ => { let _ = pir_mark_agg_escapes_expr(g, e, cands, escaped) }
         }
-      LSSetField(root, _, _, _, e) => {
-        if cands.contains(root) { escaped.set(root, true) }
+      LSSetField(root, rty, path, _, e) => {
+        if cands.contains(root) && !(path.length() == 1 && pir_is_mut_pod_struct_ty(g, rty)) { escaped.set(root, true) }
         let _ = pir_mark_agg_escapes_expr(g, e, cands, escaped)
       }
       LSCall(_, _, callee, args, mut_outs, _, _) => {
@@ -1395,7 +1417,23 @@ fn pir_emit_stack_agg_val(
             vals.push(pir_emit_stack_agg_field(pe, exprs[i], ftys[i], use_call_temps, call_temps))
             i = i + 1
           }
-          let obj = pir_emit_stack_fields_obj(g, 4, if is_pod { 11 } else { 3 }, vals, ftys)
+          let obj = if pir_is_mut_pod_struct_ty(g, out_ty) {
+            // Non-escaping mutable POD struct: 24 B header with PION_FLAG_IMMORTAL (2),
+            // intentionally without PION_FLAG_FROZEN (1), owner_tid = 0, shared_rc = 1.
+            if g.target_wasm && ftys.length() >= 2 && ftys.length() <= 4 {
+              let lvals : Array[String] = []
+              let mut j = 0
+              while j < ftys.length() { lvals.push(qbe_as_l(g, qval(vals[j], ftys[j]))); j = j + 1 }
+              pir_emit_wasm_stk_box(g, 4, 2, lvals)
+            } else {
+              let o = pir_alloc_stack_immortal_obj(g, ftys.length() * 8, 4, 2)
+              let mut j = 0
+              while j < ftys.length() { qbe_store_heap_slot(g, vals[j], pir_off_ptr(g, o, j * 8), ftys[j]); j = j + 1 }
+              o
+            }
+          } else {
+            pir_emit_stack_fields_obj(g, 4, if is_pod { 11 } else { 3 }, vals, ftys)
+          }
           g.immortal_regs.set(obj, true)
           qval(obj, out_ty)
         }

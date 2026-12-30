@@ -1637,3 +1637,184 @@ for MODE in "" "--release"; do
   fi
 done
 echo "p96 Case 9 OK (ret_copy noescape vs inline: mode 1/2, early-return, method, trait impl, xpkg)"
+
+# Case 10: local mutable POD struct SROA & flags=2 stack slot soundness:
+# - P2-2: RC-free insertion sort with loop-bearing mutable-struct comparator
+# - P2-3: f(s, s) aliasing, 9-field Level 2, Byte/Int8 wraparound, loop continue/break/early-return.
+mkdir -p "$TMP_DIR/c10"
+cat <<'P10T' > "$TMP_DIR/c10/pion.toml"
+[package]
+name = "c10"
+version = "0.1.0"
+entry = "main.pion"
+P10T
+cat <<'P10A' > "$TMP_DIR/c10/main.pion"
+struct Item {
+  mut v : Int
+  mut hits : Int
+}
+
+fn less_item(a : Item, b : Item) -> Bool {
+  let mut k = 0
+  while k < 3 {
+    a.hits = a.hits + 1
+    k = k + 1
+  }
+  a.v < b.v
+}
+
+fn insertion_sort_items(xs : Array[Item]) -> Int {
+  let mut i = 1
+  while i < xs.length() {
+    let key = xs[i]
+    let mut j = i - 1
+    while j >= 0 && less_item(key, xs[j]) {
+      xs[j + 1] = xs[j]
+      j = j - 1
+    }
+    xs[j + 1] = key
+    i = i + 1
+  }
+  let mut total_hits = 0
+  for it in xs { total_hits = total_hits + it.hits }
+  total_hits
+}
+
+struct AliasPair {
+  mut a : Int
+  mut b : Int
+  mut c : Int
+}
+
+fn alias_step(x : AliasPair, y : AliasPair, n : Int) -> Int {
+  let mut i = 0
+  while i < n {
+    x.a = x.a + 1
+    if (i & 1) == 0 { y.b = y.b + x.a } else { y.c = y.c + x.a }
+    i = i + 1
+  }
+  x.a + y.b + y.c
+}
+
+struct Big9 {
+  mut f0 : Int
+  mut f1 : Int
+  mut f2 : Int
+  mut f3 : Int
+  mut f4 : Int
+  mut f5 : Int
+  mut f6 : Int
+  mut f7 : Int
+  mut f8 : Int
+}
+
+fn big_step9(s : Big9, n : Int) -> Unit {
+  let mut i = 0
+  while i < n {
+    s.f0 = s.f0 + 1
+    s.f1 = s.f1 + s.f0
+    s.f2 = s.f2 + 2
+    s.f3 = s.f3 + 3
+    s.f4 = s.f4 + 4
+    s.f5 = s.f5 + 5
+    s.f6 = s.f6 + 6
+    s.f7 = s.f7 + 7
+    s.f8 = s.f8 + i
+    i = i + 1
+  }
+}
+
+struct Narrow {
+  mut b : Byte
+  mut i8 : Int8
+}
+
+fn narrow_wrap(n : Int) -> Int {
+  let s = Narrow::{ b: 250.to_byte(), i8: 120.to_int8() }
+  let mut i = 0
+  while i < n {
+    s.b = s.b + 3.to_byte()
+    s.i8 = s.i8 + 5.to_int8()
+    i = i + 1
+  }
+  s.b.to_int() * 1000 + s.i8.to_int()
+}
+
+struct Acc {
+  id : Int
+  mut count : Int
+  mut sum : Int64
+}
+
+fn loop_ctrl(n : Int, stop_at : Int) -> Int64 {
+  let a = Acc::{ id: 7, count: 0, sum: 0L }
+  let mut i = 0
+  while i < n {
+    if i == 2 { i = i + 1; continue }
+    if i == 9 { break }
+    a.sum = a.sum + (a.id + i).to_int64()
+    a.count = a.count + 1
+    if a.count == stop_at { return a.sum }
+    i = i + 1
+  }
+  a.sum + a.count.to_int64()
+}
+
+fn main(w : World) -> Unit {
+  let xs : Array[Item] = [
+    Item::{ v: 5, hits: 0 },
+    Item::{ v: 2, hits: 0 },
+    Item::{ v: 9, hits: 0 },
+    Item::{ v: 1, hits: 0 },
+    Item::{ v: 4, hits: 0 },
+    Item::{ v: 3, hits: 0 },
+  ]
+  let hits = insertion_sort_items(xs)
+  let mut order = ""
+  for it in xs { order = order + it.v.to_string() + "," }
+
+  let ap = AliasPair::{ a: 1, b: 2, c: 3 }
+  let ar = alias_step(ap, ap, 10)
+
+  let b9 = Big9::{ f0: 0, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8 }
+  big_step9(b9, 10)
+  let b9_sum = b9.f0 + b9.f1 + b9.f2 + b9.f3 + b9.f4 + b9.f5 + b9.f6 + b9.f7 + b9.f8
+
+  let nw = narrow_wrap(6)
+  let lc1 = loop_ctrl(15, 5)
+  let lc2 = loop_ctrl(15, 99)
+
+  io_println(w, "c10 ord=" + order + " hits=" + hits.to_string()
+    + " ar=" + ar.to_string() + " b9=" + b9_sum.to_string()
+    + " nw=" + nw.to_string() + " lc=" + lc1.to_string() + "/" + lc2.to_string())
+}
+P10A
+CAS_C10="$TMP_DIR/cas_c10"
+EXP_C10="c10 ord=1,2,3,4,5,9, hits=36 ar=81 b9=416 nw=11894 lc=48/98"
+for MODE in "" "--release"; do
+  TAG="${MODE#--}"
+  TAG="${TAG:-dev}"
+  PION_CACHE_DIR="$CAS_C10" "$PIONC" build $MODE -o "$TMP_DIR/c10_$TAG" "$TMP_DIR/c10"
+  OUT_C10=$("$TMP_DIR/c10_$TAG")
+  echo "p96 Case 10 native $TAG -> $OUT_C10"
+  test "$OUT_C10" = "$EXP_C10"
+  if [ -f "$TMP_DIR/libpionrt_asan.a" ]; then
+    PION_CACHE_DIR="$CAS_C10" "$PIONC" build $MODE --emit-staticlib "$TMP_DIR/libc10_$TAG.a" "$TMP_DIR/c10"
+    "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libc10_$TAG.a" -Wl,--no-whole-archive "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c10_asan_$TAG" 2>/dev/null \
+      || "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libc10_$TAG.a" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c10_asan_$TAG"
+    ASAN_C10_OPTS="detect_leaks=1:free_fill_byte=221:max_free_fill_size=65536"
+    if [ "$(uname -s)" = "Darwin" ]; then
+      ASAN_C10_OPTS="detect_leaks=0:free_fill_byte=221:max_free_fill_size=65536"
+    fi
+    ASAN_C10=$(ASAN_OPTIONS="$ASAN_C10_OPTS" "$TMP_DIR/c10_asan_$TAG")
+    echo "p96 Case 10 ASan/LSan $TAG -> $ASAN_C10"
+    test "$ASAN_C10" = "$EXP_C10"
+  fi
+  if command -v node >/dev/null 2>&1; then
+    PION_CACHE_DIR="$CAS_C10" "$PIONC" build $MODE --target wasm32 -o "$TMP_DIR/c10_$TAG.wasm" "$TMP_DIR/c10"
+    WASM_C10=$(node "$WASM_RT" "$TMP_DIR/c10_$TAG.wasm")
+    echo "p96 Case 10 wasm32 $TAG -> $WASM_C10"
+    test "$WASM_C10" = "$EXP_C10"
+  fi
+done
+echo "p96 Case 10 OK (local mut POD SROA, RC-free insertion sort, alias/Big9/Byte/Int8/ctrl)"
