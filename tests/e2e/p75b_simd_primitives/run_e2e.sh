@@ -356,6 +356,167 @@ fn test_f32_ops() -> Unit {
     assert_near(got_adb, want_adb, 1e-2f, "ov_axpy_dot_bwd")
     si += 1
   }
+
+  // 9. Exact same-slice aliasing (sh = 0): dst == b, dst == a, dst == a == b.
+  //    Per SPEC, dst[i] = v happens before reading b[i], so dst == b multiplies v by v.
+  //    Exact dyadic inputs ensure zero rounding error across scalar and SIMD trees (bit-exact).
+  let alias_lens : Array[Int] = [1, 3, 4, 7, 8, 17]
+  let mut ali = 0
+  while ali < alias_lens.length() {
+    let alen = alias_lens[ali]
+    let cap = alen + 1
+    let aa : Array[Float] = Array::make(cap, 0.0f)
+    let ab : Array[Float] = Array::make(cap, 0.0f)
+    let base_d : Array[Float] = Array::make(cap, 0.0f)
+    k = 0
+    while k < alen {
+      base_d[k] = Float::from_int((k % 5) + 1) * 0.5f
+      aa[k] = Float::from_int((k % 4) + 3) * 0.5f
+      ab[k] = Float::from_int((k % 3) + 1) * 0.5f
+      k += 1
+    }
+    base_d[alen] = -7.5f
+    aa[alen] = -7.5f
+    ab[alen] = -7.5f
+    let alpha_a = 0.5f
+
+    // (a) dst == b
+    let mdb1 = base_d.copy()
+    let mdb2 = base_d.copy()
+    let got_mdb0 = simd_mul_dot_f32(mdb1, 0, aa, 0, mdb1, 0, alen)
+    let mut want_mdb0 = 0.0f
+    k = 0
+    while k < alen {
+      let v = mdb2[k] * aa[k]
+      mdb2[k] = v
+      want_mdb0 += v * mdb2[k]
+      k += 1
+    }
+    if got_mdb0.to_bits() != want_mdb0.to_bits() {
+      panic("alias_sh0_mul_dot_dst_eq_b_sum len=" + alen.to_string() + ": got=" + got_mdb0.to_string() + " want=" + want_mdb0.to_string())
+    }
+    k = 0
+    while k < cap {
+      if mdb1[k].to_bits() != mdb2[k].to_bits() {
+        panic("alias_sh0_mul_dot_dst_eq_b_dst len=" + alen.to_string())
+      }
+      k += 1
+    }
+
+    let adb1 = base_d.copy()
+    let adb2 = base_d.copy()
+    let got_adb0 = simd_axpy_dot_f32(adb1, 0, aa, 0, alpha_a, adb1, 0, alen)
+    let mut want_adb0 = 0.0f
+    k = 0
+    while k < alen {
+      let v = adb2[k] + alpha_a * aa[k]
+      adb2[k] = v
+      want_adb0 += v * adb2[k]
+      k += 1
+    }
+    if got_adb0.to_bits() != want_adb0.to_bits() {
+      panic("alias_sh0_axpy_dot_dst_eq_b_sum len=" + alen.to_string() + ": got=" + got_adb0.to_string() + " want=" + want_adb0.to_string())
+    }
+    k = 0
+    while k < cap {
+      if adb1[k].to_bits() != adb2[k].to_bits() {
+        panic("alias_sh0_axpy_dot_dst_eq_b_dst len=" + alen.to_string())
+      }
+      k += 1
+    }
+
+    // (b) dst == a
+    let mda1 = base_d.copy()
+    let mda2 = base_d.copy()
+    let got_mda0 = simd_mul_dot_f32(mda1, 0, mda1, 0, ab, 0, alen)
+    let mut want_mda0 = 0.0f
+    k = 0
+    while k < alen {
+      let v = mda2[k] * mda2[k]
+      mda2[k] = v
+      want_mda0 += v * ab[k]
+      k += 1
+    }
+    if got_mda0.to_bits() != want_mda0.to_bits() {
+      panic("alias_sh0_mul_dot_dst_eq_a_sum len=" + alen.to_string() + ": got=" + got_mda0.to_string() + " want=" + want_mda0.to_string())
+    }
+    k = 0
+    while k < cap {
+      if mda1[k].to_bits() != mda2[k].to_bits() {
+        panic("alias_sh0_mul_dot_dst_eq_a_dst len=" + alen.to_string())
+      }
+      k += 1
+    }
+
+    let ada1 = base_d.copy()
+    let ada2 = base_d.copy()
+    let got_ada0 = simd_axpy_dot_f32(ada1, 0, ada1, 0, alpha_a, ab, 0, alen)
+    let mut want_ada0 = 0.0f
+    k = 0
+    while k < alen {
+      let v = ada2[k] + alpha_a * ada2[k]
+      ada2[k] = v
+      want_ada0 += v * ab[k]
+      k += 1
+    }
+    if got_ada0.to_bits() != want_ada0.to_bits() {
+      panic("alias_sh0_axpy_dot_dst_eq_a_sum len=" + alen.to_string() + ": got=" + got_ada0.to_string() + " want=" + want_ada0.to_string())
+    }
+    k = 0
+    while k < cap {
+      if ada1[k].to_bits() != ada2[k].to_bits() {
+        panic("alias_sh0_axpy_dot_dst_eq_a_dst len=" + alen.to_string())
+      }
+      k += 1
+    }
+
+    // (c) dst == a == b
+    let mdab1 = base_d.copy()
+    let mdab2 = base_d.copy()
+    let got_mdab0 = simd_mul_dot_f32(mdab1, 0, mdab1, 0, mdab1, 0, alen)
+    let mut want_mdab0 = 0.0f
+    k = 0
+    while k < alen {
+      let v = mdab2[k] * mdab2[k]
+      mdab2[k] = v
+      want_mdab0 += v * mdab2[k]
+      k += 1
+    }
+    if got_mdab0.to_bits() != want_mdab0.to_bits() {
+      panic("alias_sh0_mul_dot_dst_eq_ab_sum len=" + alen.to_string() + ": got=" + got_mdab0.to_string() + " want=" + want_mdab0.to_string())
+    }
+    k = 0
+    while k < cap {
+      if mdab1[k].to_bits() != mdab2[k].to_bits() {
+        panic("alias_sh0_mul_dot_dst_eq_ab_dst len=" + alen.to_string())
+      }
+      k += 1
+    }
+
+    let adab1 = base_d.copy()
+    let adab2 = base_d.copy()
+    let got_adab0 = simd_axpy_dot_f32(adab1, 0, adab1, 0, alpha_a, adab1, 0, alen)
+    let mut want_adab0 = 0.0f
+    k = 0
+    while k < alen {
+      let v = adab2[k] + alpha_a * adab2[k]
+      adab2[k] = v
+      want_adab0 += v * adab2[k]
+      k += 1
+    }
+    if got_adab0.to_bits() != want_adab0.to_bits() {
+      panic("alias_sh0_axpy_dot_dst_eq_ab_sum len=" + alen.to_string() + ": got=" + got_adab0.to_string() + " want=" + want_adab0.to_string())
+    }
+    k = 0
+    while k < cap {
+      if adab1[k].to_bits() != adab2[k].to_bits() {
+        panic("alias_sh0_axpy_dot_dst_eq_ab_dst len=" + alen.to_string())
+      }
+      k += 1
+    }
+
+    ali += 1
+  }
 }
 
 fn test_med_cache_f32_copy() -> Unit {
