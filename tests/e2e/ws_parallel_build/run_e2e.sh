@@ -1011,6 +1011,20 @@ wait "$PID_C5_2"
 assert_ssa_empty "C.5-concurrent-race" "$CAS_C5"
 test "$("$TMP_DIR/c5_p1")" = "$("$TMP_DIR/c5_p2")"
 
+echo "Contract C.1-C.5 (Native zero-byte ssa/ cleanup, PION_KEEP_NATIVE_SSA=1, Wasm32 ssa/ retention, concurrent temp-SSA race): OK"
+
+# --- Contract D.1: Overlapped background QBE workers build parity ---
+CAS_QOV1="$TMP_DIR/cas_qov_1"
+CAS_QOV4="$TMP_DIR/cas_qov_4"
+mkdir -p "$CAS_QOV1" "$CAS_QOV4"
+PION_CACHE_DIR="$CAS_QOV1" "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_j1" "$WS_D/app"
+PION_CACHE_DIR="$CAS_QOV4" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/qov_j4" "$WS_D/app"
+assert_cas_parity "D.1-qbe-overlap-build" "$CAS_QOV1" "$CAS_QOV4"
+test "$("$TMP_DIR/qov_j4")" = "diamond=119"
+}
+
+# C.10, C.10b, C.10c, D.2, and D.3 build their own workspaces and share no CAS with workspace_cases.
+c10_and_d23_cases() {
 # C.10: `pionc test` parallel DAG + 0-test package skip (--jobs 1 vs --jobs 4 CAS & test parity,
 # comment/string/interp/raw-string false-positive immunity, inline test + _test.pion + raw test name,
 # and unskipped leaf package error detection)
@@ -1241,17 +1255,9 @@ T_POISON="$(PION_CACHE_DIR="$CAS_POISON_TEST" PION_WS_PAR_MIN_PKG_BYTES=0 "$PION
 printf '%s' "$T_POISON" | grep -q '"ok":true'
 printf '%s' "$T_POISON" | grep -q '"passed":3'
 
-echo "Contract C.1-C.5, C.10 (Native zero-byte ssa/ cleanup, PION_KEEP_NATIVE_SSA=1, Wasm32 ssa/ retention, concurrent temp-SSA race, test-dag/priv-diag/stub-fallback parity + orphan reap): OK"
+echo "Contract C.10 (test-dag/priv-diag/stub-fallback parity + orphan reap): OK"
 
-# --- Contract D: Overlapped background QBE workers (CAS parity + error cleanup + SIGCHLD fallback) ---
-CAS_QOV1="$TMP_DIR/cas_qov_1"
-CAS_QOV4="$TMP_DIR/cas_qov_4"
-mkdir -p "$CAS_QOV1" "$CAS_QOV4"
-PION_CACHE_DIR="$CAS_QOV1" "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_j1" "$WS_D/app"
-PION_CACHE_DIR="$CAS_QOV4" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/qov_j4" "$WS_D/app"
-assert_cas_parity "D.1-qbe-overlap-build" "$CAS_QOV1" "$CAS_QOV4"
-test "$("$TMP_DIR/qov_j4")" = "diamond=119"
-
+# --- Contract D.2 & D.3: Overlapped background QBE workers (test parity + error cleanup) ---
 CAS_QOV_T1="$TMP_DIR/cas_qov_t1"
 CAS_QOV_T4="$TMP_DIR/cas_qov_t4"
 mkdir -p "$CAS_QOV_T1" "$CAS_QOV_T4"
@@ -1296,7 +1302,6 @@ if QOV_ERR_OUT=$(PION_CACHE_DIR="$CAS_QOV_ERR" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "
 fi
 printf '%s' "$QOV_ERR_OUT" | grep -q '"code":"E_TYPE_MISMATCH"' || { echo "FAIL [D.3]: not the expected type error: $QOV_ERR_OUT" >&2; exit 1; }
 test "$(find "$CAS_QOV_ERR/obj" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')" = "0"
-
 }
 
 # D.5 through D.8 build their own workspaces and share no CAS or FIFOs
@@ -2784,6 +2789,38 @@ PY
 assert_cas_parity "D.4-qbe-overlap-livelock-j2" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j2_1"
 assert_cas_parity "D.4-qbe-overlap-livelock-j4" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j4_1"
 if [ "$(uname -s)" = "Darwin" ]; then
+  # Overlap the three independent build-runtime.sh invocations with the D.4 macOS checks.
+  CC_NO_ENV="$TMP_DIR/cc_no_deploy_env.sh"
+  wf > "$CC_NO_ENV" <<'EOF'
+#!/bin/sh
+unset MACOSX_DEPLOYMENT_TARGET
+exec /usr/bin/clang "$@"
+EOF
+  chmod +x "$CC_NO_ENV"
+  RT_MAC14="$TMP_DIR/libpionrt_mac14.a"
+  RT_MAC1351_A="$TMP_DIR/libpionrt_mac1351_a.a"
+  RT_MAC1351_B="$TMP_DIR/libpionrt_mac1351_b.a"
+  RT_PIDS=""
+  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC14" >"$TMP_DIR/rt_mac14.log" 2>&1 &
+  RT_PID_14=$!
+  RT_PIDS="$RT_PID_14"
+  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_A" >"$TMP_DIR/rt_mac1351_a.log" 2>&1 &
+  RT_PID_A=$!
+  RT_PIDS="$RT_PIDS $RT_PID_A"
+  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_B" >"$TMP_DIR/rt_mac1351_b.log" 2>&1 &
+  RT_PID_B=$!
+  RT_PIDS="$RT_PIDS $RT_PID_B"
+  rt_cleanup() {
+    for _rp in $RT_PIDS; do
+      kill "$_rp" 2>/dev/null || true
+    done
+    for _rp in $RT_PIDS; do
+      wait "$_rp" 2>/dev/null || true
+    done
+  }
+  trap 'rt_cleanup; rm -rf "$TMP_DIR"' EXIT
+  trap 'rt_cleanup; exit 1' HUP INT TERM
+
   CAS_MAC_N1="$TMP_DIR/cas_mac_nodir_nolib"
   CAS_MAC_N2="$TMP_DIR/cas_mac_nodir_lib"
   mkdir -p "$CAS_MAC_N1" "$CAS_MAC_N2"
@@ -2881,15 +2918,12 @@ PY
   fi
   # Use a CC wrapper that clears MACOSX_DEPLOYMENT_TARGET in the child compiler
   # so this check genuinely catches omitting `-mmacosx-version-min` in build-runtime.sh.
-  CC_NO_ENV="$TMP_DIR/cc_no_deploy_env.sh"
-  wf > "$CC_NO_ENV" <<'EOF'
-#!/bin/sh
-unset MACOSX_DEPLOYMENT_TARGET
-exec /usr/bin/clang "$@"
-EOF
-  chmod +x "$CC_NO_ENV"
-  RT_MAC14="$TMP_DIR/libpionrt_mac14.a"
-  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC14" >/dev/null
+  RT_RC=0
+  wait "$RT_PID_14" || RT_RC=$?
+  if [ "$RT_RC" -ne 0 ]; then
+    cat "$TMP_DIR/rt_mac14.log" >&2
+    exit "$RT_RC"
+  fi
   if ! otool -l "$RT_MAC14" | grep -Eq "minos 14\.0($|[[:space:]])"; then
     echo "FAIL [D.4-macos-rt-deploy-target]: expected minos 14.0 in $RT_MAC14" >&2
     otool -l "$RT_MAC14" | grep -A 4 LC_BUILD_VERSION >&2 || true
@@ -2899,10 +2933,19 @@ EOF
   # to clean value (proving whole-string normalization and normalized flag probes).
   # Use real /usr/bin/clang (without clearing MACOSX_DEPLOYMENT_TARGET) so this
   # catches any unnormalized env leak into compiler flag probes as well.
-  RT_MAC1351_A="$TMP_DIR/libpionrt_mac1351_a.a"
-  RT_MAC1351_B="$TMP_DIR/libpionrt_mac1351_b.a"
-  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_A" >/dev/null
-  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_B" >/dev/null
+  RT_RC=0
+  wait "$RT_PID_A" || RT_RC=$?
+  if [ "$RT_RC" -ne 0 ]; then
+    cat "$TMP_DIR/rt_mac1351_a.log" >&2
+    exit "$RT_RC"
+  fi
+  RT_RC=0
+  wait "$RT_PID_B" || RT_RC=$?
+  if [ "$RT_RC" -ne 0 ]; then
+    cat "$TMP_DIR/rt_mac1351_b.log" >&2
+    exit "$RT_RC"
+  fi
+  RT_PIDS=""
   if ! cmp -s "$RT_MAC1351_A" "$RT_MAC1351_B"; then
     echo "FAIL [D.4-macos-rt-ws-parity]: padded/multiline MACOSX_DEPLOYMENT_TARGET diverged from clean 13.5.1" >&2
     ls -l "$RT_MAC1351_A" "$RT_MAC1351_B" >&2
@@ -2922,14 +2965,101 @@ fi
 
 }
 
-second_half_cases() {
-  d4_cases
+c_and_fork_cases() {
   c_sources_and_ssa_cases
-  hermetic_cases
   fork_pool_cases
 }
 
-e2e_pair workspace_cases second_half_cases
+# Run independent fixture groups with bounded concurrency (each gets its own
+# TMP_DIR and PION_CACHE_DIR). POSIX sh only; strict exit-code & log collection.
+run_groups() {
+  if [ -n "${PION_E2E_GROUP_JOBS:-}" ]; then
+    _rg_max="$PION_E2E_GROUP_JOBS"
+  elif [ "$(uname -s)" = Darwin ]; then
+    _rg_cpus="$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)"
+    _rg_max=2
+    [ "$_rg_cpus" -lt "$_rg_max" ] && _rg_max="$_rg_cpus"
+  else
+    _rg_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    _rg_max=2
+    [ "$_rg_cpus" -lt "$_rg_max" ] && _rg_max="$_rg_cpus"
+  fi
+  [ "$_rg_max" -ge 1 ] || _rg_max=1
+  if [ "$_rg_max" -eq 1 ]; then
+    for _rg_fn in "$@"; do
+      _rg_dir="$TMP_DIR/grp_${_rg_fn}"
+      mkdir -p "$_rg_dir/cas"
+      (
+        TMP_DIR="$_rg_dir"
+        export PION_CACHE_DIR="$_rg_dir/cas"
+        "$_rg_fn"
+      )
+    done
+    return 0
+  fi
+  _rg_pids=""
+  _rg_names=""
+  _rg_running=0
+  _rg_rc=0
+  _rg_cleanup() {
+    for _p in $_rg_pids; do
+      kill "$_p" 2>/dev/null || true
+    done
+    for _p in $_rg_pids; do
+      wait "$_p" 2>/dev/null || true
+    done
+  }
+  trap '_rg_cleanup; rm -rf "$TMP_DIR"' EXIT
+  trap '_rg_cleanup; exit 1' HUP INT TERM
+  _rg_reap_one() {
+    set -- $_rg_pids
+    _r_pid="$1"
+    shift
+    _rg_pids="$*"
+    set -- $_rg_names
+    _r_name="$1"
+    shift
+    _rg_names="$*"
+    _r_st=0
+    wait "$_r_pid" || _r_st=$?
+    _rg_running=$((_rg_running - 1))
+    if [ -f "$TMP_DIR/grp_${_r_name}.log" ]; then
+      cat "$TMP_DIR/grp_${_r_name}.log"
+    fi
+    _r_code="$(cat "$TMP_DIR/grp_${_r_name}.rc" 2>/dev/null || echo missing)"
+    if [ "$_r_st" -ne 0 ] || [ "$_r_code" != "0" ]; then
+      echo "FAIL: ws_parallel_build group $_r_name (wait=$_r_st, status=$_r_code)" >&2
+      _rg_rc=1
+    fi
+  }
+  for _rg_fn in "$@"; do
+    while [ "$_rg_running" -ge "$_rg_max" ]; do
+      _rg_reap_one
+    done
+    _rg_dir="$TMP_DIR/grp_${_rg_fn}"
+    mkdir -p "$_rg_dir/cas"
+    (
+      set -eu
+      TMP_DIR="$_rg_dir"
+      export PION_CACHE_DIR="$_rg_dir/cas"
+      _rg_rc_file="${_rg_dir}.rc"
+      trap 'echo $? > "$_rg_rc_file"' EXIT
+      trap 'exit 1' HUP INT TERM
+      ( "$_rg_fn" )
+    ) >"$TMP_DIR/grp_${_rg_fn}.log" 2>&1 &
+    _rg_pids="${_rg_pids:+$_rg_pids }$!"
+    _rg_names="${_rg_names:+$_rg_names }$_rg_fn"
+    _rg_running=$((_rg_running + 1))
+  done
+  while [ "$_rg_running" -gt 0 ]; do
+    _rg_reap_one
+  done
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap - HUP INT TERM
+  return "$_rg_rc"
+}
+
+run_groups workspace_cases d4_cases hermetic_cases c_and_fork_cases c10_and_d23_cases
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation + dynamic non-direct-obj work-stealing + multi-process cold CAS & cwd-agnostic Wasm32 parity): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C, Contract D & Contract E)"
