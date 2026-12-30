@@ -48,8 +48,13 @@ QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 TMP_DIR=$(mktemp -d)
 # P124_KEEP_DIR=<dir>: keep the generated text / objects / images there.
 seed_pid=
+hello_pid=
 cleanup() {
   trap '' HUP INT TERM
+  if [ -n "$hello_pid" ]; then
+    kill -TERM "$hello_pid" 2>/dev/null || true
+    wait "$hello_pid" 2>/dev/null || true
+  fi
   if [ -n "$seed_pid" ]; then
     kill -TERM "$seed_pid" 2>/dev/null || true
     wait "$seed_pid" 2>/dev/null || true
@@ -91,6 +96,30 @@ if [ "$HOST_S" = Linux ] && { [ "$HOST_M" = aarch64 ] || [ "$HOST_M" = arm64 ]; 
   LINUX_A64=1
 fi
 
+usable_cpus() {
+  if [ "$(uname -s)" = Darwin ]; then
+    _n=$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)
+  else
+    _n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-1}")
+  fi
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    _cg=$(awk 'NR==1 && $1 != "max" && $2 > 0 { q=int($1/$2); if (q<1) q=1; print q }' /sys/fs/cgroup/cpu.max 2>/dev/null || true)
+    if [ -n "$_cg" ] && [ "$_cg" -lt "$_n" ] 2>/dev/null; then _n="$_cg"; fi
+  fi
+  case "$_n" in ""|*[!0-9]*) _n=1 ;; esac
+  [ "$_n" -ge 1 ] || _n=1
+  printf '%s\n' "$_n"
+}
+P124_CPUS=$(usable_cpus)
+P124_JOBS=1
+if [ "$P124_CPUS" -ge 4 ]; then
+  P124_JOBS=4
+elif [ "$P124_CPUS" -ge 2 ]; then
+  P124_JOBS=2
+fi
+P124_COFF_JOBS="$P124_JOBS"
+[ "$P124_COFF_JOBS" -gt 3 ] && P124_COFF_JOBS=3
+
 # ---------------------------------------------------------------------------
 # 1. QBE arm64_win text
 # ---------------------------------------------------------------------------
@@ -107,8 +136,139 @@ if [ "${P124_SKIP_SEED:-0}" != 1 ]; then
     gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$TMP_DIR/seed.ssa"
     # (--seh checks a superset: the same frames plus one directive per frame
     # instruction; the instruction stream does not depend on --seh, see above)
-    "$QBE" --seh -t arm64_win -o "$TMP_DIR/seedseh.s" "$TMP_DIR/seed.ssa"
-    $CHK asm "$TMP_DIR/seedseh.s" --seh
+    if [ "$P124_JOBS" -le 1 ]; then
+      "$QBE" --seh -t arm64_win -o "$TMP_DIR/seedseh.s" "$TMP_DIR/seed.ssa"
+      $CHK asm "$TMP_DIR/seedseh.s" --seh
+    else
+      python3 -E - "$TMP_DIR/seed.ssa" "$TMP_DIR" "$QBE" "$DIR/check_arm64_win.py" "$P124_JOBS" <<'PY'
+import os, re, signal, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+ssa_path, outdir, qbe, chk, k = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+data = open(ssa_path, "rb").read()
+# Split strictly at top-level declarations; keep any `type` defs in every chunk,
+# `data`/`section` defs in chunk 0 once, and balance functions by byte length.
+type_parts = []
+data_parts = []
+fn_parts = []
+n = len(data)
+pos = 0
+while pos < n:
+    # Skip blank/comment lines at top level.
+    while pos < n and data[pos] in (10, 13):
+        pos += 1
+    if pos >= n:
+        break
+    line_end = data.find(b"\n", pos)
+    if line_end == -1:
+        line_end = n
+    if data[pos:pos + 1] == b"#":
+        pos = line_end + 1
+        continue
+    is_fn = data.startswith(b"function ", pos) or data.startswith(b"export function ", pos)
+    is_type = data.startswith(b"type ", pos)
+    if b"{" in data[pos:line_end]:
+        # Advance to matching closing '}' at column 0 (newline + '}').
+        end = pos
+        depth = 0
+        while end < n:
+            le = data.find(b"\n", end)
+            if le == -1:
+                le = n
+            chunk = data[end:le]
+            depth += chunk.count(b"{") - chunk.count(b"}")
+            end = le + 1
+            if depth == 0:
+                break
+        if depth != 0:
+            raise SystemExit(f"FAIL: p124 seed.ssa unclosed block near byte {pos}")
+        blk = data[pos:end]
+        pos = end
+    else:
+        blk = data[pos:min(n, line_end + 1)]
+        pos = line_end + 1
+    if is_fn:
+        fn_parts.append(blk)
+    elif is_type:
+        type_parts.append(blk)
+    else:
+        data_parts.append(blk)
+
+if len(fn_parts) < k:
+    k = max(1, len(fn_parts))
+data_bytes = b"".join(data_parts)
+type_bytes = b"".join(type_parts)
+sizes = [0] * k
+chunks = [[] for _ in range(k)]
+if data_bytes:
+    sizes[0] = len(data_bytes) // 2
+for blk in sorted(fn_parts, key=len, reverse=True):
+    idx = min(range(k), key=sizes.__getitem__)
+    chunks[idx].append(blk)
+    sizes[idx] += len(blk)
+
+ssa_paths = []
+for i in range(k):
+    p = os.path.join(outdir, f"seed_{i}.ssa")
+    with open(p, "wb") as wf:
+        if type_bytes:
+            wf.write(type_bytes)
+        if i == 0 and data_bytes:
+            wf.write(data_bytes)
+        for blk in chunks[i]:
+            wf.write(blk)
+    ssa_paths.append((i, p))
+del data, fn_parts, data_parts, data_bytes, chunks
+
+active = set()
+def handle_term(_sig, _frm):
+    for p in list(active):
+        try:
+            p.terminate()
+        except OSError:
+            pass
+    for p in list(active):
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+    sys.exit(143)
+signal.signal(signal.SIGTERM, handle_term)
+
+def run_chunk(item):
+    i, sp = item
+    out_s = os.path.join(outdir, f"seed_{i}.s")
+    p1 = subprocess.Popen([qbe, "--seh", "-t", "arm64_win", "-o", out_s, sp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    active.add(p1)
+    try:
+        o1, e1 = p1.communicate()
+    finally:
+        active.discard(p1)
+    if p1.returncode != 0:
+        raise RuntimeError(f"FAIL: p124 qbe seed chunk {i} exit {p1.returncode}: {e1}{o1}")
+    p2 = subprocess.Popen([sys.executable, "-E", chk, "asm", out_s, "--seh"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    active.add(p2)
+    try:
+        o2, e2 = p2.communicate()
+    finally:
+        active.discard(p2)
+    if p2.returncode != 0:
+        raise RuntimeError(f"FAIL: p124 check seed chunk {i} exit {p2.returncode}: {e2}{o2}")
+    return o2.strip()
+
+with ThreadPoolExecutor(max_workers=k) as pool:
+    outs = list(pool.map(run_chunk, ssa_paths))
+tot_fn = 0
+tot_probe = 0
+for o in outs:
+    m = re.search(r": (\d+) arm64_win functions \((\d+) probed frames\), seh=1$", o)
+    if not m:
+        raise SystemExit(f"FAIL: p124 unexpected seed chunk check output: {o}")
+    tot_fn += int(m.group(1))
+    tot_probe += int(m.group(2))
+print(f"[ok] {outdir}/seedseh.s: {tot_fn} arm64_win functions ({tot_probe} probed frames), seh=1")
+PY
+    fi
   ) >"$TMP_DIR/seed.log" 2>&1 &
   seed_pid=$!
 fi
@@ -141,6 +301,29 @@ sed -n '/^p124_bigoff:/,/end function p124_bigoff/p' "$TMP_DIR/fix.s" | grep -q 
 grep -B14 'bl'"$T"'p124_vmix' "$TMP_DIR/fix.s" | grep -q 'fmov'"$T"'x0, d' || fail "named double of a variadic call not in x0"
 sed -n '/^p124_vmix:/,/end function p124_vmix/p' "$TMP_DIR/fix.s" | grep -q 'fmov'"$T"'d[0-9]*, x0' || fail "p124_vmix: named double parameter not read from x0"
 
+# pionc: --target arm64_win --emit-asm needs no Windows toolchain
+# Overlap hello.pion compilation with the 6 mutant checks when multiple CPUs are available.
+cat > "$TMP_DIR/hello.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  let mut acc = 0L
+  let mut i = 0L
+  while i < 1000L {
+    acc = acc + i * 3L
+    i = i + 1L
+  }
+  io_println(world, "hello arm64_win " + acc.to_string())
+  0
+}
+EOF
+hello_pid=
+if [ "$P124_JOBS" -ge 2 ]; then
+  (
+    "$PIONC" build --target arm64_win --emit-asm "$TMP_DIR/hello.s" "$TMP_DIR/hello.pion"
+    $CHK asm "$TMP_DIR/hello.s"
+  ) > "$TMP_DIR/hello.log" 2>&1 &
+  hello_pid=$!
+fi
+
 # mutants: each must be rejected (POSIX awk via ENVIRON; avoids GNU-only sed 0,/pat/)
 mutant() {
   name="$1"
@@ -169,115 +352,136 @@ mutant no-probe delall 'ldr'"$T"'xzr, \[x17\]'
 mutant lost-restore del1 'ldp'"$T"'x21, x22, \[sp, #32\]'
 mutant short-epilogue sub1 'add'"$T"'sp, sp, #17, lsl #12' 'add'"$T"'sp, sp, #16, lsl #12'
 
-# pionc: --target arm64_win --emit-asm needs no Windows toolchain
-cat > "$TMP_DIR/hello.pion" <<'EOF'
-pub fn main(world : World) -> Int {
-  let mut acc = 0L
-  let mut i = 0L
-  while i < 1000L {
-    acc = acc + i * 3L
-    i = i + 1L
-  }
-  io_println(world, "hello arm64_win " + acc.to_string())
-  0
-}
-EOF
-"$PIONC" build --target arm64_win --emit-asm "$TMP_DIR/hello.s" "$TMP_DIR/hello.pion"
-$CHK asm "$TMP_DIR/hello.s"
+if [ -n "$hello_pid" ]; then
+  hrc=0
+  wait "$hello_pid" || hrc=$?
+  hello_pid=
+  cat "$TMP_DIR/hello.log"
+  [ "$hrc" -eq 0 ] || exit "$hrc"
+else
+  "$PIONC" build --target arm64_win --emit-asm "$TMP_DIR/hello.s" "$TMP_DIR/hello.pion"
+  $CHK asm "$TMP_DIR/hello.s"
+fi
 
 # 1b. Direct PE/COFF object emission (`qbe --obj [--seh] -t arm64_win`), zero assembler needed
 echo "=== P124 [1b/3] direct arm64_win PE/COFF (--obj / --obj-batch / SEH / BIGOBJ) ==="
-"$QBE" -t arm64_win --obj -o "$TMP_DIR/fix_direct.obj" "$DIR/fixture.il"
-"$QBE" --seh -t arm64_win --obj -o "$TMP_DIR/fixseh_direct.obj" "$DIR/fixture.il"
-$CHK obj "$TMP_DIR/fixseh_direct.obj" "$TMP_DIR/fixseh.s"
-python3 -SE - "$DIR" "$TMP_DIR/fix_direct.obj" "$QBE" "$TMP_DIR" <<'PY'
+python3 -SE - "$DIR" "$QBE" "$TMP_DIR" "$P124_COFF_JOBS" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
 import struct, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import check_arm64_win as chk
 
-# Without --seh, direct COFF emits zero .pdata / .xdata / .llvm_addrsig sections (MinGW GC contract)
-co_noseh = chk.Coff(open(sys.argv[2], "rb").read())
-assert not [s for s in co_noseh.secs if s["name"] in (".pdata", ".xdata", ".llvm_addrsig")], "unexpected .pdata/.xdata/.llvm_addrsig without --seh"
+qbe, tmp, jobs = sys.argv[2], sys.argv[3], int(sys.argv[4])
 
-qbe, tmp = sys.argv[3], sys.argv[4]
-# 0-epilogue (hlt-only) + multi-file --obj-batch verification
-ext_il = f"{tmp}/edge_epi.il"
-with open(ext_il, "w") as f:
-    f.write("export function w $p124_noreturn() {\n@start\n\thlt\n}\n")
-    f.write("export function w $p124_branch_ret(w %x, l %p) {\n@start\n")
-    for i in range(4):
-        f.write(f"\t%c{i} =w ceqw %x, {i}\n\tjnz %c{i}, @r{i}, @n{i}\n@r{i}\n\tstorew {i + 1}, %p\n\tret {i}\n@n{i}\n")
-    f.write("\tstorew 99, %p\n\tret 99\n}\n")
-subprocess.run([qbe, "--seh", "-t", "arm64_win", "-o", f"{tmp}/edge_epi.s", ext_il], check=True)
-subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj-batch", ext_il, f"{tmp}/edge_epi.obj"], check=True)
-chk.cmd_obj(f"{tmp}/edge_epi.obj", f"{tmp}/edge_epi.s")
+def check_fix_direct():
+    subprocess.run([qbe, "-t", "arm64_win", "--obj", "-o", f"{tmp}/fix_direct.obj", f"{sys.argv[1]}/fixture.il"], check=True)
+    co_noseh = chk.Coff(open(f"{tmp}/fix_direct.obj", "rb").read())
+    assert not [s for s in co_noseh.secs if s["name"] in (".pdata", ".xdata", ".llvm_addrsig")], "unexpected .pdata/.xdata/.llvm_addrsig without --seh"
+    return None
 
-# BIGOBJ (>65,279 sections: 22,000 fns * 3 secs + 1 .llvm_addrsig = 66,001 secs)
-big_il = f"{tmp}/bigobj.il"
-with open(big_il, "w") as f:
-    for i in range(22000):
-        f.write(f"export function w $bf_{i}(w %x) {{\n@start\n\tret %x\n}}\n")
-subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/bigobj.obj", big_il], check=True)
-co_big = chk.Coff(open(f"{tmp}/bigobj.obj", "rb").read())
-assert co_big.bigobj and len(co_big.secs) == 66001 and len(co_big.syms) == 22000 * 7 + 2
-assert [s for s in co_big.secs if s["name"] == ".llvm_addrsig"], "missing .llvm_addrsig in BIGOBJ"
+def check_fixseh_direct():
+    subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/fixseh_direct.obj", f"{sys.argv[1]}/fixture.il"], check=True)
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        chk.cmd_obj(f"{tmp}/fixseh_direct.obj", f"{tmp}/fixseh.s")
+    return buf.getvalue().rstrip("\n")
 
-# >1 MB function with --seh splits into 2 .pdata/.xdata fragments (2nd starts with 0xE5 end_c)
-huge_il = f"{tmp}/huge_seh.il"
-with open(huge_il, "w") as f:
-    f.write("export function w $p124_over_1mb(w %x, l %p) {\n@start\n")
-    # 270,000 stores = 1,080,000+ bytes (> 1,048,572 B ARM64 .xdata single-fragment cap)
-    f.write("\tstorew %x, %p\n" * 270000)
-    f.write("\tret %x\n}\n")
-subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/huge_seh.obj", huge_il], check=True)
-co_h = chk.Coff(open(f"{tmp}/huge_seh.obj", "rb").read())
-pds = [s for s in co_h.secs if s["name"] == ".pdata"]
-xds = [s for s in co_h.secs if s["name"] == ".xdata"]
-assert len(pds) == 1 and pds[0]["size"] == 16 and len(xds) == 1
-pb = co_h.body(pds[0])
-w0_a, w1_a, w0_b, w1_b = struct.unpack_from("<IIII", pb, 0)
-assert w0_a == 0 and w1_a == 0 and w0_b == 0xFFFFC and w1_b > 0, (w0_a, w1_a, hex(w0_b), w1_b)
-xb = co_h.body(xds[0])
-h_b = struct.unpack_from("<I", xb, w1_b)[0]
-nep_b = (h_b >> 22) & 0x1F
-assert nep_b == 1 and xb[w1_b + 8] == 0xE5, (nep_b, hex(xb[w1_b + 8]))
-# Verify DTYPE_FUNCTION (0x20) on function symbol
-fn_syms = [s for s in co_h.syms if s and s["name"] == "p124_over_1mb"]
-assert len(fn_syms) == 1 and fn_syms[0]["type"] == 0x20, fn_syms
+def check_edge_epi():
+    ext_il = f"{tmp}/edge_epi.il"
+    with open(ext_il, "w") as f:
+        f.write("export function w $p124_noreturn() {\n@start\n\thlt\n}\n")
+        f.write("export function w $p124_branch_ret(w %x, l %p) {\n@start\n")
+        for i in range(4):
+            f.write(f"\t%c{i} =w ceqw %x, {i}\n\tjnz %c{i}, @r{i}, @n{i}\n@r{i}\n\tstorew {i + 1}, %p\n\tret {i}\n@n{i}\n")
+        f.write("\tstorew 99, %p\n\tret 99\n}\n")
+    subprocess.run([qbe, "--seh", "-t", "arm64_win", "-o", f"{tmp}/edge_epi.s", ext_il], check=True)
+    subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj-batch", ext_il, f"{tmp}/edge_epi.obj"], check=True)
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        chk.cmd_obj(f"{tmp}/edge_epi.obj", f"{tmp}/edge_epi.s")
+    return buf.getvalue().rstrip("\n")
 
-# Verify quoted symbols in text .addrsig and multi-byte ULEB128 (>=128) in direct COFF .llvm_addrsig
-qu_il = f"{tmp}/addrsig_qu.il"
-with open(qu_il, "w") as f:
-    for i in range(60):
-        f.write(f"export function w $qfn_{i}(w %x) {{\n@start\n\t%r =w add %x, {i}\n\tret %r\n}}\n")
-    f.write('data $qp = { l $"foo bar" }\n')
-    f.write('export function w $"foo bar"(w %x) {\n@start\n\t%r =w add %x, 42\n\tret %r\n}\n')
-    f.write('export function w $"code addr"(w %x) {\n@start\n\t%r =w add %x, 43\n\tret %r\n}\n')
-    f.write('export function l $qentry() {\n@start\n\t%p =l copy $qp\n\t%c =l copy $"code addr"\n\t%r =l add %p, %c\n\tret %r\n}\n')
-subprocess.run([qbe, "--seh", "-t", "arm64_win", "-o", f"{tmp}/addrsig_qu.s", qu_il], check=True)
-qu_asm = open(f"{tmp}/addrsig_qu.s").read()
-for want in ('.addrsig_sym "foo bar"', '.addrsig_sym "code addr"', '.addrsig_sym qp'):
-    assert want in qu_asm, (want, qu_asm[-400:])
-subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/addrsig_qu.obj", qu_il], check=True)
-co_qu = chk.Coff(open(f"{tmp}/addrsig_qu.obj", "rb").read())
-as_sec = [s for s in co_qu.secs if s["name"] == ".llvm_addrsig"]
-assert len(as_sec) == 1 and as_sec[0]["chars"] == 0x00100800, as_sec
-raw = co_qu.body(as_sec[0])
-assert any(x >= 0x80 for x in raw), raw
-idxs, pos = [], 0
-while pos < len(raw):
-    v, sh = 0, 0
-    while True:
-        c = raw[pos]; pos += 1
-        v |= (c & 0x7F) << sh
-        if not (c & 0x80):
-            break
-        sh += 7
-    idxs.append(v)
-as_names = {co_qu.syms[k]["name"] for k in idxs}
-assert any(k >= 128 for k in idxs), idxs
-for want in ("foo bar", "code addr", "qp"):
-    assert want in as_names, (want, as_names)
+def check_bigobj():
+    big_il = f"{tmp}/bigobj.il"
+    with open(big_il, "w") as f:
+        for i in range(22000):
+            f.write(f"export function w $bf_{i}(w %x) {{\n@start\n\tret %x\n}}\n")
+    subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/bigobj.obj", big_il], check=True)
+    co_big = chk.Coff(open(f"{tmp}/bigobj.obj", "rb").read())
+    assert co_big.bigobj and len(co_big.secs) == 66001 and len(co_big.syms) == 22000 * 7 + 2
+    assert [s for s in co_big.secs if s["name"] == ".llvm_addrsig"], "missing .llvm_addrsig in BIGOBJ"
+    return None
+
+def check_huge_seh():
+    huge_il = f"{tmp}/huge_seh.il"
+    with open(huge_il, "w") as f:
+        f.write("export function w $p124_over_1mb(w %x, l %p) {\n@start\n")
+        # 270,000 stores = 1,080,000+ bytes (> 1,048,572 B ARM64 .xdata single-fragment cap)
+        f.write("\tstorew %x, %p\n" * 270000)
+        f.write("\tret %x\n}\n")
+    subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/huge_seh.obj", huge_il], check=True)
+    co_h = chk.Coff(open(f"{tmp}/huge_seh.obj", "rb").read())
+    pds = [s for s in co_h.secs if s["name"] == ".pdata"]
+    xds = [s for s in co_h.secs if s["name"] == ".xdata"]
+    assert len(pds) == 1 and pds[0]["size"] == 16 and len(xds) == 1
+    pb = co_h.body(pds[0])
+    w0_a, w1_a, w0_b, w1_b = struct.unpack_from("<IIII", pb, 0)
+    assert w0_a == 0 and w1_a == 0 and w0_b == 0xFFFFC and w1_b > 0, (w0_a, w1_a, hex(w0_b), w1_b)
+    xb = co_h.body(xds[0])
+    h_b = struct.unpack_from("<I", xb, w1_b)[0]
+    nep_b = (h_b >> 22) & 0x1F
+    assert nep_b == 1 and xb[w1_b + 8] == 0xE5, (nep_b, hex(xb[w1_b + 8]))
+    # Verify DTYPE_FUNCTION (0x20) on function symbol
+    fn_syms = [s for s in co_h.syms if s and s["name"] == "p124_over_1mb"]
+    assert len(fn_syms) == 1 and fn_syms[0]["type"] == 0x20, fn_syms
+    return None
+
+def check_addrsig_qu():
+    qu_il = f"{tmp}/addrsig_qu.il"
+    with open(qu_il, "w") as f:
+        for i in range(60):
+            f.write(f"export function w $qfn_{i}(w %x) {{\n@start\n\t%r =w add %x, {i}\n\tret %r\n}}\n")
+        f.write('data $qp = { l $"foo bar" }\n')
+        f.write('export function w $"foo bar"(w %x) {\n@start\n\t%r =w add %x, 42\n\tret %r\n}\n')
+        f.write('export function w $"code addr"(w %x) {\n@start\n\t%r =w add %x, 43\n\tret %r\n}\n')
+        f.write('export function l $qentry() {\n@start\n\t%p =l copy $qp\n\t%c =l copy $"code addr"\n\t%r =l add %p, %c\n\tret %r\n}\n')
+    subprocess.run([qbe, "--seh", "-t", "arm64_win", "-o", f"{tmp}/addrsig_qu.s", qu_il], check=True)
+    qu_asm = open(f"{tmp}/addrsig_qu.s").read()
+    for want in ('.addrsig_sym "foo bar"', '.addrsig_sym "code addr"', '.addrsig_sym qp'):
+        assert want in qu_asm, (want, qu_asm[-400:])
+    subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/addrsig_qu.obj", qu_il], check=True)
+    co_qu = chk.Coff(open(f"{tmp}/addrsig_qu.obj", "rb").read())
+    as_sec = [s for s in co_qu.secs if s["name"] == ".llvm_addrsig"]
+    assert len(as_sec) == 1 and as_sec[0]["chars"] == 0x00100800, as_sec
+    raw = co_qu.body(as_sec[0])
+    assert any(x >= 0x80 for x in raw), raw
+    idxs, pos = [], 0
+    while pos < len(raw):
+        v, sh = 0, 0
+        while True:
+            c = raw[pos]; pos += 1
+            v |= (c & 0x7F) << sh
+            if not (c & 0x80):
+                break
+            sh += 7
+        idxs.append(v)
+    as_names = {co_qu.syms[k]["name"] for k in idxs}
+    assert any(k >= 128 for k in idxs), idxs
+    for want in ("foo bar", "code addr", "qp"):
+        assert want in as_names, (want, as_names)
+    return None
+
+fns = [check_fixseh_direct, check_edge_epi, check_fix_direct, check_bigobj, check_huge_seh, check_addrsig_qu]
+if jobs <= 1:
+    outs = [fn() for fn in fns]
+else:
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        outs = list(pool.map(lambda f: f(), fns))
+for o in outs:
+    if o:
+        print(o)
 print("[ok] direct arm64_win COFF: no-SEH 0 .pdata/.llvm_addrsig, 0-epi noreturn, --obj-batch, BIGOBJ 66,001 sections, >1MB split SEH (0xE5 end_c), DTYPE_FUNCTION 0x20, .llvm_addrsig quoted+ULEB128")
 PY
 

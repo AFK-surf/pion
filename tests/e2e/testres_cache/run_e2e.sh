@@ -25,11 +25,73 @@ case "$PIONC" in
   *) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
 esac
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+BASE_TMP="$(mktemp -d)"
+trap 'rm -rf "$BASE_TMP"' EXIT
+TMP_DIR="$BASE_TMP"
 CAS="$TMP_DIR/cas"
-mkdir -p "$CAS"
-export PION_CACHE_DIR="$CAS"
+
+usable_cpus() {
+  if [ "$(uname -s)" = Darwin ]; then
+    _n=$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)
+  else
+    _n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+  fi
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    _cg=$(awk 'NR==1 && $1 != "max" && $2 > 0 { q=int($1/$2); if (q<1) q=1; print q }' /sys/fs/cgroup/cpu.max 2>/dev/null || true)
+    if [ -n "$_cg" ] && [ "$_cg" -lt "$_n" ] 2>/dev/null; then _n="$_cg"; fi
+  fi
+  case "$_n" in ""|*[!0-9]*) _n=1 ;; esac
+  [ "$_n" -ge 1 ] || _n=1
+  printf '%s\n' "$_n"
+}
+
+run_groups() {
+  _rg_cpus=$(usable_cpus)
+  _rg_rc=0
+  if [ "$_rg_cpus" -lt 2 ]; then
+    for _rg_fn in "$@"; do
+      (
+        TMP_DIR="$BASE_TMP/g_$_rg_fn"
+        CAS="$TMP_DIR/cas"
+        mkdir -p "$CAS"
+        export PION_CACHE_DIR="$CAS"
+        "$_rg_fn"
+      ) || _rg_rc=1
+    done
+    return "$_rg_rc"
+  fi
+  _rg_max=4
+  [ "$_rg_cpus" -lt 4 ] && _rg_max=2
+  _rg_pids=""
+  _rg_n=0
+  for _rg_fn in "$@"; do
+    _rg_dir="$BASE_TMP/g_$_rg_fn"
+    _rg_log="$BASE_TMP/g_$_rg_fn.log"
+    mkdir -p "$_rg_dir/cas"
+    (
+      TMP_DIR="$_rg_dir"
+      CAS="$_rg_dir/cas"
+      export PION_CACHE_DIR="$CAS"
+      "$_rg_fn"
+    ) > "$_rg_log" 2>&1 &
+    _rg_pids="$_rg_pids $!"
+    _rg_n=$((_rg_n + 1))
+    if [ "$_rg_n" -ge "$_rg_max" ]; then
+      for _rg_p in $_rg_pids; do
+        wait "$_rg_p" || _rg_rc=1
+      done
+      _rg_pids=""
+      _rg_n=0
+    fi
+  done
+  for _rg_p in $_rg_pids; do
+    wait "$_rg_p" || _rg_rc=1
+  done
+  for _rg_fn in "$@"; do
+    cat "$BASE_TMP/g_$_rg_fn.log"
+  done
+  return "$_rg_rc"
+}
 
 fail() {
   echo "FAIL (testres_cache): $*" >&2
@@ -58,6 +120,303 @@ n_entries() {
   find "$CAS/testres" -type f 2> /dev/null | grep -E '/[0-9a-f]{64}$' | wc -l | tr -d ' '
 }
 
+no_sidecars() {
+  [ -z "$(find "$PION_CACHE_DIR" -name '*.reach' -print)" ] || fail "unexpected reach sidecars: $1"
+}
+
+check_reach_written() {
+  _j="$1"
+  _label="$2"
+  python3 -SI - "$_j" "$_label" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("ok") is True and doc.get("reach_snapshot") == {"written": True}, (sys.argv[2], doc)
+PY
+}
+
+# Zero-sleep FIFO handshake helpers with strict wall-clock deadlines.
+rp_wait_fifo() {
+  python3 -SI - "$1" "$2" <<'PY'
+import errno, os, select, sys, time
+fifo, pid = sys.argv[1], int(sys.argv[2])
+deadline = time.monotonic() + 30.0
+fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+try:
+    buf = b""
+    while time.monotonic() < deadline:
+        rem = max(0.05, min(0.25, deadline - time.monotonic()))
+        r, _, _ = select.select([fd], [], [], rem)
+        if r:
+            chunk = os.read(fd, 4096)
+            if chunk:
+                buf += chunk
+                if b"\n" in buf:
+                    sys.exit(0)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            sys.stderr.write(f"process {pid} exited before signaling {fifo}\n")
+            sys.exit(1)
+    sys.stderr.write(f"timed out waiting on {fifo}\n")
+    sys.exit(1)
+finally:
+    os.close(fd)
+PY
+}
+
+rp_release_fifo() {
+  python3 -SI - "$1" <<'PY'
+import errno, os, select, sys, time
+fifo = sys.argv[1]
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline:
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno == errno.ENXIO:
+            select.select([], [], [], 0.02)
+            continue
+        raise
+    try:
+        os.write(fd, b"go\n")
+        sys.exit(0)
+    finally:
+        os.close(fd)
+sys.stderr.write(f"timed out releasing {fifo}\n")
+sys.exit(1)
+PY
+}
+
+rp_age_index() {
+  python3 -SI - "$1" "$2" <<'PY'
+import sys
+idx, match_sub = sys.argv[1], sys.argv[2]
+lines = open(idx).read().splitlines()
+out = []
+changed = 0
+for ln in lines:
+    cols = ln.split("\t")
+    if len(cols) >= 3 and match_sub in cols[0]:
+        cols[2] = "1"
+        changed += 1
+        out.append("\t".join(cols))
+    else:
+        out.append(ln)
+assert changed > 0, f"no index rows matched {match_sub!r}"
+open(idx, "w").write("\n".join(out) + "\n")
+PY
+}
+
+rp_assert_no_reach_tmp() {
+  _tdir="$1"
+  _lbl="$2"
+  _left="$(find "$_tdir" -maxdepth 1 -name '*.reach.tmp.*' -print 2>/dev/null || true)"
+  [ -z "$_left" ] || fail "$_lbl left temp files: $_left"
+}
+
+rp_lock_assert_blocked() {
+  # Zero-sleep lock-linearization check: waits for pause after private tmp write,
+  # acquires index.tsv.lock exclusively, releases pause, confirms pin flush lands
+  # while target .reach stays unpublished until lock release (wrote_under_lock=False).
+  python3 -SI - "$@" <<'PY'
+import errno, fcntl, glob, os, re, select, sys, time
+cas, ready_fifo, release_fifo, pid_s, pin_re_s, tdir, ext, label = sys.argv[1:9]
+pid = int(pid_s)
+pin_re = re.compile(pin_re_s)
+deadline = time.monotonic() + 30.0
+
+def wait_dt(dt):
+    select.select([], [], [], max(0.005, dt))
+
+def release():
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(release_fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno == errno.ENXIO:
+                wait_dt(0.02)
+                continue
+            raise
+        try:
+            os.write(fd, b"go\n")
+            return
+        finally:
+            os.close(fd)
+    raise RuntimeError(f"{label}: timed out releasing {release_fifo}")
+
+def alive():
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+def targets():
+    return sorted(glob.glob(os.path.join(tdir, "*" + ext)))
+
+def pin_matched():
+    for pf in glob.glob(os.path.join(cas, "pins", "*.pin")):
+        try:
+            txt = open(pf).read()
+        except OSError:
+            continue
+        for ln in txt.splitlines():
+            if pin_re.search(ln):
+                return ln
+    return ""
+
+fd = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+try:
+    buf = b""
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            chunk = os.read(fd, 4096)
+            if chunk:
+                buf += chunk
+                if b"\n" in buf:
+                    break
+        if not alive():
+            raise RuntimeError(f"{label}: pid {pid} exited before {ready_fifo}")
+    else:
+        raise RuntimeError(f"{label}: timed out waiting for {ready_fifo}")
+finally:
+    os.close(fd)
+
+cur_t = targets()
+if cur_t:
+    release()
+    raise RuntimeError(f"{label}: target .reach existed before publish: {cur_t}")
+tmps = sorted(glob.glob(os.path.join(tdir, "*.reach.tmp.*")))
+if not tmps:
+    release()
+    raise RuntimeError(f"{label}: expected private .reach.tmp.* before publish in {tdir}")
+
+lock_fd = os.open(os.path.join(cas, "index.tsv.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    release()
+    matched = ""
+    while time.monotonic() < deadline:
+        cur_t = targets()
+        if cur_t:
+            raise RuntimeError(f"{label}: wrote_under_lock=True published {cur_t}")
+        matched = pin_matched()
+        if matched:
+            break
+        if not alive():
+            raise RuntimeError(f"{label}: pid {pid} exited while index.tsv.lock held")
+        wait_dt(0.02)
+    if not matched:
+        raise RuntimeError(f"{label}: pin matching {pin_re_s!r} not flushed before lock wait")
+    hold_until = time.monotonic() + 0.30
+    while time.monotonic() < hold_until:
+        cur_t = targets()
+        if cur_t:
+            raise RuntimeError(f"{label}: wrote_under_lock=True after pin flush: {cur_t}")
+        if not alive():
+            raise RuntimeError(f"{label}: pid {pid} exited while index.tsv.lock held")
+        wait_dt(0.02)
+finally:
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    os.close(lock_fd)
+PY
+}
+
+# Build read-only fixtures shared across parallel groups once before spawning.
+SHARED_S="$BASE_TMP/shared_sliced_8k"
+mkdir -p "$SHARED_S/ws/sdep" "$SHARED_S/ws/sapp"
+printf '[workspace]\nmembers = ["sdep", "sapp"]\n' > "$SHARED_S/ws/pion.toml"
+printf '[package]\nname = "sdep"\nversion = "0.1.0"\n' > "$SHARED_S/ws/sdep/pion.toml"
+printf '[package]\nname = "sapp"\nversion = "0.1.0"\n[dependencies]\nsdep = { path = "../sdep" }\n' > "$SHARED_S/ws/sapp/pion.toml"
+wf > "$SHARED_S/ws/sapp/main.pion" <<'EOF'
+import "sdep"
+pub fn main() -> Int { sdep::f0(1) + sdep::wrap_len("a") - 2 }
+test "ok" {
+  if sdep::f0(1) != 1 { panic("bad") }
+  if sdep::wrap_len("a") != 1 { panic("bad-gen") }
+}
+EOF
+python3 -SI - "$SHARED_S/ws/sdep" <<'PY'
+from pathlib import Path
+import sys
+d = Path(sys.argv[1])
+# 18 files (> PKG_GROUP_THRESHOLD=16, single group) x ~504 lines (~9,072 >= 8,000).
+# Includes a non-exported RC helper (`weak function` closure / array literal)
+# called inside a loop (catches slice=false inline_rc planning) and a generic
+# helper called across files/units (catches dropped mono requests).
+for i in range(18):
+    if i == 0:
+        lines = [
+            "pub fn wrap[T](x : T) -> Array[T] { [x] }",
+            "pub fn wrap_len(s : String) -> Int { wrap(s).length() }",
+            "pub fn apply_s(s : String, f : (String) -> Int) -> Int { f(s) }",
+            "fn rc_loop(s : String, n : Int) -> Int {",
+            "  let mut acc = 0",
+            "  let mut k = 0",
+            "  let g = fn(x : String) -> Int { let xs = [x]; xs.length() }",
+            "  while k < n {",
+            "    let a = [(s, k)]",
+            "    let b = [s, s + k.to_string()]",
+            "    acc = acc + a.length() + b.length() - 2 + g(s) + apply_s(s, g) - 2",
+            "    k = k + 1",
+            "  }",
+            "  acc",
+            "}",
+            "pub fn f0(x : Int) -> Int {",
+            "  let mut acc = x",
+        ]
+    else:
+        lines = [f"pub fn f{i}(x : Int) -> Int {{", "  let mut acc = x"]
+    for j in range(500):
+        lines.append(f"  acc = acc + {1 if j % 2 == 0 else -1}")
+    if i == 0:
+        lines.append("  acc = acc + rc_loop(\"hi\", 2) - 2 + wrap(acc).length() - 1")
+    lines.extend(["  acc", "}"])
+    (d / f"m{i:02d}.pion").write_text("\n".join(lines) + "\n")
+PY
+
+SHARED_P="$BASE_TMP/shared_reach_pin"
+mkdir -p "$SHARED_P/ws/pa" "$SHARED_P/ws/pb" "$SHARED_P/peer"
+wf > "$SHARED_P/ws/pion.toml" <<'EOF'
+[workspace]
+members = ["pa", "pb"]
+EOF
+wf > "$SHARED_P/ws/pa/pion.toml" <<'EOF'
+[package]
+name = "pa"
+version = "0.1.0"
+EOF
+wf > "$SHARED_P/ws/pa/lib.pion" <<'EOF'
+pub fn pa_val(x : Int) -> Int { x + 11 }
+test "pa_ok" {
+  if pa_val(3) != 14 { panic("pa") }
+}
+EOF
+wf > "$SHARED_P/ws/pb/pion.toml" <<'EOF'
+[package]
+name = "pb"
+version = "0.1.0"
+EOF
+wf > "$SHARED_P/ws/pb/lib.pion" <<'EOF'
+pub fn pb_val(x : Int) -> Int { x + 22 }
+test "pb_ok" {
+  if pb_val(3) != 25 { panic("pb") }
+}
+EOF
+wf > "$SHARED_P/peer/pion.toml" <<'EOF'
+[package]
+name = "peer"
+version = "0.1.0"
+EOF
+wf > "$SHARED_P/peer/lib.pion" <<'EOF'
+pub fn peer_val(x : Int) -> Int { x * 3 + 7 }
+test "peer_ok" {
+  if peer_val(5) != 22 { panic("peer") }
+}
+EOF
+
+tr_group_1() {
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/core" "$WS/app" "$WS/mixed"
 wf > "$WS/pion.toml" <<'EOF'
@@ -421,9 +780,6 @@ while [ "$i" -lt 120 ]; do
 done
 unset PION_KEEP_NATIVE_SSA PION_VERIFY_MONO_CANON
 log="$TMP_DIR/rebuild.log"
-no_sidecars() {
-  [ -z "$(find "$PION_CACHE_DIR" -name '*.reach' -print)" ] || fail "unexpected reach sidecars: $1"
-}
 trace_release() {
   run_trace "$log" --release "$@" || { cat "$log" >&2; fail "test $*"; }
   reject_line "$log" reach_mismatch "$*"
@@ -617,82 +973,26 @@ EOF
 trace_release "$R/raw_ptr_impure"
 expect_line "$log" "testres=raw_ptr_impure hit=0 miss=0 impure=1" raw-ptr-impure
 expect_line "$log" "[cas] testres-impure=raw_ptr_impure reason=ext:pion_ptr_alloc" raw-ptr-impure-reason
+}
 
+tr_group_2() {
 echo "=== [9/9] >=8k-line sliced unit reach rebuild and unsliced fallback ==="
 # A grouped unit with >=8,000 emit-weight lines triggers `pkg_emit_sliced`.
 # Rebuilding missing `.reach` sidecars must match sliced release/dev manifests
 # without touching `.pack`/`.rec`, and fall back to unsliced when a prior
 # `syms=true` (`--profile=alloc`) or `PION_KEEP_NATIVE_SSA=1` build left one.
 S="$TMP_DIR/sliced_8k"
-mkdir -p "$S/ws/sdep" "$S/ws/sapp"
-printf '[workspace]\nmembers = ["sdep", "sapp"]\n' > "$S/ws/pion.toml"
-printf '[package]\nname = "sdep"\nversion = "0.1.0"\n' > "$S/ws/sdep/pion.toml"
-printf '[package]\nname = "sapp"\nversion = "0.1.0"\n[dependencies]\nsdep = { path = "../sdep" }\n' > "$S/ws/sapp/pion.toml"
-wf > "$S/ws/sapp/main.pion" <<'EOF'
-import "sdep"
-pub fn main() -> Int { sdep::f0(1) + sdep::wrap_len("a") - 2 }
-test "ok" {
-  if sdep::f0(1) != 1 { panic("bad") }
-  if sdep::wrap_len("a") != 1 { panic("bad-gen") }
-}
-EOF
-python3 -SI - "$S/ws/sdep" <<'PY'
-from pathlib import Path
-import sys
-d = Path(sys.argv[1])
-# 18 files (> PKG_GROUP_THRESHOLD=16, single group) x ~504 lines (~9,072 >= 8,000).
-# Includes a non-exported RC helper (`weak function` closure / array literal)
-# called inside a loop (catches slice=false inline_rc planning) and a generic
-# helper called across files/units (catches dropped mono requests).
-for i in range(18):
-    if i == 0:
-        lines = [
-            "pub fn wrap[T](x : T) -> Array[T] { [x] }",
-            "pub fn wrap_len(s : String) -> Int { wrap(s).length() }",
-            "pub fn apply_s(s : String, f : (String) -> Int) -> Int { f(s) }",
-            "fn rc_loop(s : String, n : Int) -> Int {",
-            "  let mut acc = 0",
-            "  let mut k = 0",
-            "  let g = fn(x : String) -> Int { let xs = [x]; xs.length() }",
-            "  while k < n {",
-            "    let a = [(s, k)]",
-            "    let b = [s, s + k.to_string()]",
-            "    acc = acc + a.length() + b.length() - 2 + g(s) + apply_s(s, g) - 2",
-            "    k = k + 1",
-            "  }",
-            "  acc",
-            "}",
-            "pub fn f0(x : Int) -> Int {",
-            "  let mut acc = x",
-        ]
-    else:
-        lines = [f"pub fn f{i}(x : Int) -> Int {{", "  let mut acc = x"]
-    for j in range(500):
-        lines.append(f"  acc = acc + {1 if j % 2 == 0 else -1}")
-    if i == 0:
-        lines.append("  acc = acc + rc_loop(\"hi\", 2) - 2 + wrap(acc).length() - 1")
-    lines.extend(["  acc", "}"])
-    (d / f"m{i:02d}.pion").write_text("\n".join(lines) + "\n")
-PY
-check_reach_written() {
-  _j="$1"
-  _label="$2"
-  python3 -SI - "$_j" "$_label" <<'PY'
-import json, sys
-doc = json.load(open(sys.argv[1]))
-assert doc.get("ok") is True and doc.get("reach_snapshot") == {"written": True}, (sys.argv[2], doc)
-PY
-}
+mkdir -p "$S"
 # Release sliced build -> rebuild with --jobs 1 and --jobs 4 (no .pack/.rec written).
 for jobs in 1 4; do
   export PION_CACHE_DIR="$S/cas_rel_j$jobs"
   mkdir -p "$PION_CACHE_DIR"
-  PION_CAS_TRACE=1 "$PIONC" build --release --jobs "$jobs" -o "$S/sapp_rel" "$S/ws/sapp" > "$S/build_rel_j$jobs.log" 2>&1 ||
+  PION_CAS_TRACE=1 "$PIONC" build --release --jobs "$jobs" -o "$S/sapp_rel" "$SHARED_S/ws/sapp" > "$S/build_rel_j$jobs.log" 2>&1 ||
     { cat "$S/build_rel_j$jobs.log" >&2; fail "sliced release build j=$jobs"; }
   expect_line "$S/build_rel_j$jobs.log" "[cas] slices=sdep__" "sliced-rel-build-j$jobs"
   no_sidecars "sliced-rel-build-j$jobs"
   find "$PION_CACHE_DIR" \( -name '*.pack' -o -name '*.rec' \) -delete
-  PION_CAS_TRACE=1 "$PIONC" test --release --jobs "$jobs" --json --write-reach "$S/snap_rel_j$jobs.json" "$S/ws/sapp" > "$S/rel_j$jobs.json" 2> "$S/rel_j$jobs.log" ||
+  PION_CAS_TRACE=1 "$PIONC" test --release --jobs "$jobs" --json --write-reach "$S/snap_rel_j$jobs.json" "$SHARED_S/ws/sapp" > "$S/rel_j$jobs.json" 2> "$S/rel_j$jobs.log" ||
     { cat "$S/rel_j$jobs.log" "$S/rel_j$jobs.json" >&2; fail "sliced release test j=$jobs"; }
   reject_line "$S/rel_j$jobs.log" reach_mismatch "sliced-rel-j$jobs"
   expect_line "$S/rel_j$jobs.log" "pkg=sdep HIT" "sliced-rel-j$jobs-hit"
@@ -707,11 +1007,11 @@ done
 # Dev sliced build -> rebuild.
 export PION_CACHE_DIR="$S/cas_dev"
 mkdir -p "$PION_CACHE_DIR"
-PION_CAS_TRACE=1 "$PIONC" build -o "$S/sapp_dev" "$S/ws/sapp" > "$S/build_dev.log" 2>&1 ||
+PION_CAS_TRACE=1 "$PIONC" build -o "$S/sapp_dev" "$SHARED_S/ws/sapp" > "$S/build_dev.log" 2>&1 ||
   { cat "$S/build_dev.log" >&2; fail "sliced dev build"; }
 expect_line "$S/build_dev.log" "[cas] slices=sdep__" "sliced-dev-build"
 no_sidecars "sliced-dev-build"
-PION_CAS_TRACE=1 "$PIONC" test --json --write-reach "$S/snap_dev.json" "$S/ws/sapp" > "$S/dev.json" 2> "$S/dev.log" ||
+PION_CAS_TRACE=1 "$PIONC" test --json --write-reach "$S/snap_dev.json" "$SHARED_S/ws/sapp" > "$S/dev.json" 2> "$S/dev.log" ||
   { cat "$S/dev.log" "$S/dev.json" >&2; fail "sliced dev test"; }
 reject_line "$S/dev.log" reach_mismatch "sliced-dev"
 expect_line "$S/dev.log" "pkg=sdep HIT" "sliced-dev-hit"
@@ -722,11 +1022,11 @@ check_reach_written "$S/dev.json" "sliced-dev"
 # reach rebuild tries slicing, detects mismatch, and falls back to unsliced.
 export PION_CACHE_DIR="$S/cas_syms"
 mkdir -p "$PION_CACHE_DIR"
-PION_CAS_TRACE=1 "$PIONC" build --release --profile=alloc -o "$S/sapp_prof" "$S/ws/sapp" > "$S/build_syms.log" 2>&1 ||
+PION_CAS_TRACE=1 "$PIONC" build --release --profile=alloc -o "$S/sapp_prof" "$SHARED_S/ws/sapp" > "$S/build_syms.log" 2>&1 ||
   { cat "$S/build_syms.log" >&2; fail "syms release build"; }
 reject_line "$S/build_syms.log" '\[cas\] slices=sdep__' "syms-build-unsliced"
 no_sidecars "syms-build"
-PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$S/snap_syms.json" "$S/ws/sapp" > "$S/syms.json" 2> "$S/syms.log" ||
+PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$S/snap_syms.json" "$SHARED_S/ws/sapp" > "$S/syms.json" 2> "$S/syms.log" ||
   { cat "$S/syms.log" "$S/syms.json" >&2; fail "syms fallback test"; }
 reject_line "$S/syms.log" reach_mismatch "syms-fallback"
 expect_line "$S/syms.log" "pkg=sdep HIT" "syms-fallback-hit"
@@ -736,11 +1036,11 @@ check_reach_written "$S/syms.json" "syms-fallback"
 # Ungrouped PION_KEEP_NATIVE_SSA=1 build -> normal reach rebuild falls back to sc=1.
 export PION_CACHE_DIR="$S/cas_keep"
 mkdir -p "$PION_CACHE_DIR"
-PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release -o "$S/sapp_keep" "$S/ws/sapp" > "$S/build_keep.log" 2>&1 ||
+PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release -o "$S/sapp_keep" "$SHARED_S/ws/sapp" > "$S/build_keep.log" 2>&1 ||
   { cat "$S/build_keep.log" >&2; fail "keep_native_ssa build"; }
 reject_line "$S/build_keep.log" '\[cas\] slices=sdep__' "keep-build-unsliced"
 no_sidecars "keep-build"
-PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$S/snap_keep.json" "$S/ws/sapp" > "$S/keep.json" 2> "$S/keep.log" ||
+PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$S/snap_keep.json" "$SHARED_S/ws/sapp" > "$S/keep.json" 2> "$S/keep.log" ||
   { cat "$S/keep.log" "$S/keep.json" >&2; fail "keep_native_ssa fallback test"; }
 reject_line "$S/keep.log" reach_mismatch "keep-fallback"
 expect_line "$S/keep.log" "pkg=sdep HIT" "keep-fallback-hit"
@@ -749,240 +1049,14 @@ check_reach_written "$S/keep.json" "keep-fallback"
 
 echo "=== [10/10] .reach pin-before-publish, osha HIT order, profile rebuild & diagnostics ==="
 P="$TMP_DIR/reach_pin"
-mkdir -p "$P/ws/pa" "$P/ws/pb" "$P/peer" "$P/osha_ws/obig" "$P/osha_ws/osmall"
-wf > "$P/ws/pion.toml" <<'EOF'
-[workspace]
-members = ["pa", "pb"]
-EOF
-wf > "$P/ws/pa/pion.toml" <<'EOF'
-[package]
-name = "pa"
-version = "0.1.0"
-EOF
-wf > "$P/ws/pa/lib.pion" <<'EOF'
-pub fn pa_val(x : Int) -> Int { x + 11 }
-test "pa_ok" {
-  if pa_val(3) != 14 { panic("pa") }
-}
-EOF
-wf > "$P/ws/pb/pion.toml" <<'EOF'
-[package]
-name = "pb"
-version = "0.1.0"
-EOF
-wf > "$P/ws/pb/lib.pion" <<'EOF'
-pub fn pb_val(x : Int) -> Int { x + 22 }
-test "pb_ok" {
-  if pb_val(3) != 25 { panic("pb") }
-}
-EOF
-wf > "$P/peer/pion.toml" <<'EOF'
-[package]
-name = "peer"
-version = "0.1.0"
-EOF
-wf > "$P/peer/lib.pion" <<'EOF'
-pub fn peer_val(x : Int) -> Int { x * 3 + 7 }
-test "peer_ok" {
-  if peer_val(5) != 22 { panic("peer") }
-}
-EOF
-
-# Zero-sleep FIFO handshake helpers with strict wall-clock deadlines.
-rp_wait_fifo() {
-  python3 -SI - "$1" "$2" <<'PY'
-import errno, os, select, sys, time
-fifo, pid = sys.argv[1], int(sys.argv[2])
-deadline = time.monotonic() + 30.0
-fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-try:
-    buf = b""
-    while time.monotonic() < deadline:
-        rem = max(0.05, min(0.25, deadline - time.monotonic()))
-        r, _, _ = select.select([fd], [], [], rem)
-        if r:
-            chunk = os.read(fd, 4096)
-            if chunk:
-                buf += chunk
-                if b"\n" in buf:
-                    sys.exit(0)
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            sys.stderr.write(f"process {pid} exited before signaling {fifo}\n")
-            sys.exit(1)
-    sys.stderr.write(f"timed out waiting on {fifo}\n")
-    sys.exit(1)
-finally:
-    os.close(fd)
-PY
-}
-
-rp_release_fifo() {
-  python3 -SI - "$1" <<'PY'
-import errno, os, select, sys, time
-fifo = sys.argv[1]
-deadline = time.monotonic() + 30.0
-while time.monotonic() < deadline:
-    try:
-        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError as e:
-        if e.errno == errno.ENXIO:
-            select.select([], [], [], 0.02)
-            continue
-        raise
-    try:
-        os.write(fd, b"go\n")
-        sys.exit(0)
-    finally:
-        os.close(fd)
-sys.stderr.write(f"timed out releasing {fifo}\n")
-sys.exit(1)
-PY
-}
-
-rp_age_index() {
-  python3 -SI - "$1" "$2" <<'PY'
-import sys
-idx, match_sub = sys.argv[1], sys.argv[2]
-lines = open(idx).read().splitlines()
-out = []
-changed = 0
-for ln in lines:
-    cols = ln.split("\t")
-    if len(cols) >= 3 and match_sub in cols[0]:
-        cols[2] = "1"
-        changed += 1
-        out.append("\t".join(cols))
-    else:
-        out.append(ln)
-assert changed > 0, f"no index rows matched {match_sub!r}"
-open(idx, "w").write("\n".join(out) + "\n")
-PY
-}
-
-rp_assert_no_reach_tmp() {
-  _tdir="$1"
-  _lbl="$2"
-  _left="$(find "$_tdir" -maxdepth 1 -name '*.reach.tmp.*' -print 2>/dev/null || true)"
-  [ -z "$_left" ] || fail "$_lbl left temp files: $_left"
-}
-
-rp_lock_assert_blocked() {
-  # Zero-sleep lock-linearization check: waits for pause after private tmp write,
-  # acquires index.tsv.lock exclusively, releases pause, confirms pin flush lands
-  # while target .reach stays unpublished until lock release (wrote_under_lock=False).
-  python3 -SI - "$@" <<'PY'
-import errno, fcntl, glob, os, re, select, sys, time
-cas, ready_fifo, release_fifo, pid_s, pin_re_s, tdir, ext, label = sys.argv[1:9]
-pid = int(pid_s)
-pin_re = re.compile(pin_re_s)
-deadline = time.monotonic() + 30.0
-
-def wait_dt(dt):
-    select.select([], [], [], max(0.005, dt))
-
-def release():
-    while time.monotonic() < deadline:
-        try:
-            fd = os.open(release_fifo, os.O_WRONLY | os.O_NONBLOCK)
-        except OSError as e:
-            if e.errno == errno.ENXIO:
-                wait_dt(0.02)
-                continue
-            raise
-        try:
-            os.write(fd, b"go\n")
-            return
-        finally:
-            os.close(fd)
-    raise RuntimeError(f"{label}: timed out releasing {release_fifo}")
-
-def alive():
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-
-def targets():
-    return sorted(glob.glob(os.path.join(tdir, "*" + ext)))
-
-def pin_matched():
-    for pf in glob.glob(os.path.join(cas, "pins", "*.pin")):
-        try:
-            txt = open(pf).read()
-        except OSError:
-            continue
-        for ln in txt.splitlines():
-            if pin_re.search(ln):
-                return ln
-    return ""
-
-fd = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
-try:
-    buf = b""
-    while time.monotonic() < deadline:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            chunk = os.read(fd, 4096)
-            if chunk:
-                buf += chunk
-                if b"\n" in buf:
-                    break
-        if not alive():
-            raise RuntimeError(f"{label}: pid {pid} exited before {ready_fifo}")
-    else:
-        raise RuntimeError(f"{label}: timed out waiting for {ready_fifo}")
-finally:
-    os.close(fd)
-
-cur_t = targets()
-if cur_t:
-    release()
-    raise RuntimeError(f"{label}: target .reach existed before publish: {cur_t}")
-tmps = sorted(glob.glob(os.path.join(tdir, "*.reach.tmp.*")))
-if not tmps:
-    release()
-    raise RuntimeError(f"{label}: expected private .reach.tmp.* before publish in {tdir}")
-
-lock_fd = os.open(os.path.join(cas, "index.tsv.lock"), os.O_CREAT | os.O_RDWR, 0o644)
-try:
-    fcntl.flock(lock_fd, fcntl.LOCK_EX)
-    release()
-    matched = ""
-    while time.monotonic() < deadline:
-        cur_t = targets()
-        if cur_t:
-            raise RuntimeError(f"{label}: wrote_under_lock=True published {cur_t}")
-        matched = pin_matched()
-        if matched:
-            break
-        if not alive():
-            raise RuntimeError(f"{label}: pid {pid} exited while index.tsv.lock held")
-        wait_dt(0.02)
-    if not matched:
-        raise RuntimeError(f"{label}: pin matching {pin_re_s!r} not flushed before lock wait")
-    hold_until = time.monotonic() + 0.30
-    while time.monotonic() < hold_until:
-        cur_t = targets()
-        if cur_t:
-            raise RuntimeError(f"{label}: wrote_under_lock=True after pin flush: {cur_t}")
-        if not alive():
-            raise RuntimeError(f"{label}: pid {pid} exited while index.tsv.lock held")
-        wait_dt(0.02)
-finally:
-    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-    os.close(lock_fd)
-PY
-}
+mkdir -p "$P/osha_ws/obig" "$P/osha_ws/osmall"
 
 # 10a: P0-1 parallel multi-pkg testmeta MISS writes private .reach.tmp.* and
 # survives concurrent eviction before main thread pins, flushes, and publishes.
 CAS10A="$P/cas10a"
 mkdir -p "$CAS10A" "$P/bar1"
 mkfifo "$P/bar1/ready.fifo" "$P/bar1/release.fifo"
-PION_CACHE_DIR="$CAS10A" "$PIONC" test --jobs 2 --json --write-reach "$P/a_snap1.json" "$P/ws" > "$P/a1.json" 2> "$P/a1.log" ||
+PION_CACHE_DIR="$CAS10A" "$PIONC" test --jobs 2 --json --write-reach "$P/a_snap1.json" "$SHARED_P/ws" > "$P/a1.json" 2> "$P/a1.log" ||
   { cat "$P/a1.log" "$P/a1.json" >&2; fail "10a warm"; }
 check_reach_written "$P/a1.json" "10a-warm"
 A_OKEYS="$(find "$CAS10A/testbin" -maxdepth 1 -name '*.reach' -exec basename {} .reach \; | sort)"
@@ -990,12 +1064,12 @@ A_OKEYS="$(find "$CAS10A/testbin" -maxdepth 1 -name '*.reach' -exec basename {} 
 rp_age_index "$CAS10A/index.tsv" ".reach"
 rm -f "$CAS10A/testmeta"/*.tsv
 PION_CACHE_DIR="$CAS10A" PION_CAS_TRACE=1 PION_TEST_REACH_AFTER_WORKERS_PAUSE="$P/bar1" \
-  "$PIONC" test --jobs 2 --json --write-reach "$P/a_snap2.json" "$P/ws" > "$P/a2.json" 2> "$P/a2.log" &
+  "$PIONC" test --jobs 2 --json --write-reach "$P/a_snap2.json" "$SHARED_P/ws" > "$P/a2.json" 2> "$P/a2.log" &
 A2_PID=$!
 rp_wait_fifo "$P/bar1/ready.fifo" "$A2_PID" || fail "10a wait fifo"
 N_TMP="$(find "$CAS10A/testbin" -maxdepth 1 -name '*.reach.tmp.*' | wc -l | tr -d ' ')"
 [ "$N_TMP" = "2" ] || { rp_release_fifo "$P/bar1/release.fifo" || true; wait "$A2_PID" || true; fail "10a expected 2 private .reach.tmp.*, got $N_TMP"; }
-PION_CACHE_DIR="$CAS10A" PION_CACHE_MAX_KB=1 "$PIONC" test --no-run "$P/peer" > "$P/peer.log" 2>&1 ||
+PION_CACHE_DIR="$CAS10A" PION_CACHE_MAX_KB=1 "$PIONC" test --no-run "$SHARED_P/peer" > "$P/peer.log" 2>&1 ||
   { rp_release_fifo "$P/bar1/release.fifo" || true; wait "$A2_PID" || true; cat "$P/peer.log" >&2; fail "10a peer evict"; }
 for ok in $A_OKEYS; do
   [ ! -e "$CAS10A/testbin/$ok.reach" ] || { rp_release_fifo "$P/bar1/release.fifo" || true; wait "$A2_PID" || true; fail "10a peer failed to evict pre-existing $ok.reach"; }
@@ -1015,7 +1089,7 @@ CAS10B="$P/cas10b"
 mkdir -p "$CAS10B" "$P/bar2"
 mkfifo "$P/bar2/ready.fifo" "$P/bar2/release.fifo"
 PION_CACHE_DIR="$CAS10B" PION_TEST_REACH_BEFORE_SIDECAR_WRITE_PAUSE="$P/bar2" \
-  "$PIONC" test --jobs 1 --json --write-reach "$P/b_snap.json" "$P/ws/pa" > "$P/b1.json" 2> "$P/b1.log" &
+  "$PIONC" test --jobs 1 --json --write-reach "$P/b_snap.json" "$SHARED_P/ws/pa" > "$P/b1.json" 2> "$P/b1.log" &
 B1_PID=$!
 rp_lock_assert_blocked "$CAS10B" "$P/bar2/ready.fifo" "$P/bar2/release.fifo" "$B1_PID" '^testbin:[0-9a-f]{64}\.reach$' "$CAS10B/testbin" ".reach" "10b" ||
   { wait "$B1_PID" || true; fail "10b lock-serialized publish"; }
@@ -1103,19 +1177,23 @@ expect_line "$P/c2.log" "testmeta=obig HIT" "10c-obig-hit"
 expect_line "$P/c2.log" "testmeta=osmall HIT" "10c-osmall-hit"
 reject_line "$P/c2.log" "REBUILD_REACH" "10c-no-self-evict-reach"
 rp_assert_no_reach_tmp "$CAS10C/testbin" "10c"
+}
 
+tr_group_3() {
+P="$TMP_DIR/reach_pin"
+mkdir -p "$P"
 # 10d: P0-4 reach_drv rebuild pin-before-write, prof_mask parity, and P1 diagnostics.
 CAS10D="$P/cas10d"
 mkdir -p "$CAS10D" "$P/bar3"
 mkfifo "$P/bar3/ready.fifo" "$P/bar3/release.fifo"
-PION_CACHE_DIR="$CAS10D" "$PIONC" test --release --profile=alloc --json --write-reach "$P/d_snap1.json" "$P/ws/pa" > "$P/d1.json" 2> "$P/d1.log" ||
+PION_CACHE_DIR="$CAS10D" "$PIONC" test --release --profile=alloc --json --write-reach "$P/d_snap1.json" "$SHARED_P/ws/pa" > "$P/d1.json" 2> "$P/d1.log" ||
   { cat "$P/d1.log" "$P/d1.json" >&2; fail "10d alloc warm"; }
 check_reach_written "$P/d1.json" "10d-alloc-warm"
 D_OKEY="$(find "$CAS10D/testbin" -maxdepth 1 -name '*.reach' -exec basename {} .reach \;)"
 [ "$(printf '%s\n' "$D_OKEY" | grep -c .)" = "1" ] || fail "10d expected 1 .reach, got: $D_OKEY"
 rm -f "$CAS10D/testbin/$D_OKEY.reach"
 PION_CACHE_DIR="$CAS10D" PION_CAS_TRACE=1 PION_TEST_REACH_BEFORE_SIDECAR_WRITE_PAUSE="$P/bar3" \
-  "$PIONC" test --release --profile=alloc --json --write-reach "$P/d_snap2.json" "$P/ws/pa" > "$P/d2.json" 2> "$P/d2.log" &
+  "$PIONC" test --release --profile=alloc --json --write-reach "$P/d_snap2.json" "$SHARED_P/ws/pa" > "$P/d2.json" 2> "$P/d2.log" &
 D2_PID=$!
 rp_lock_assert_blocked "$CAS10D" "$P/bar3/ready.fifo" "$P/bar3/release.fifo" "$D2_PID" "^testbin:${D_OKEY}\.reach$" "$CAS10D/testbin" ".reach" "10d" ||
   { wait "$D2_PID" || true; fail "10d lock-serialized rebuild_test publish"; }
@@ -1168,14 +1246,14 @@ rp_assert_no_reach_tmp "$CAS10D_RC/testbin" "10d-rc"
 CAS10E="$P/cas10e"
 mkdir -p "$CAS10E" "$P/bar4"
 mkfifo "$P/bar4/ready.fifo" "$P/bar4/release.fifo"
-PION_CACHE_DIR="$CAS10E" "$PIONC" test --release --json --write-reach "$P/e_snap1.json" "$S/ws/sapp" > "$P/e1.json" 2> "$P/e1.log" ||
+PION_CACHE_DIR="$CAS10E" "$PIONC" test --release --json --write-reach "$P/e_snap1.json" "$SHARED_S/ws/sapp" > "$P/e1.json" 2> "$P/e1.log" ||
   { cat "$P/e1.log" "$P/e1.json" >&2; fail "10e dep warm"; }
 check_reach_written "$P/e1.json" "10e-dep-warm"
 E_RKEYS="$(find "$CAS10E/ssa" -maxdepth 1 -name '*.reach' -exec basename {} .reach \; | sort)"
 [ -n "$E_RKEYS" ] || fail "10e expected warm ssa/*.reach sidecars"
 rm -f "$CAS10E/ssa"/*.reach
 PION_CACHE_DIR="$CAS10E" PION_CAS_TRACE=1 PION_TEST_REACH_BEFORE_SIDECAR_WRITE_PAUSE="$P/bar4" \
-  "$PIONC" test --release --json --write-reach "$P/e_snap2.json" "$S/ws/sapp" > "$P/e2.json" 2> "$P/e2.log" &
+  "$PIONC" test --release --json --write-reach "$P/e_snap2.json" "$SHARED_S/ws/sapp" > "$P/e2.json" 2> "$P/e2.log" &
 E2_PID=$!
 E_PIN_RE="^($(printf '%s\n' "$E_RKEYS" | paste -sd'|' -))$"
 rp_lock_assert_blocked "$CAS10E" "$P/bar4/ready.fifo" "$P/bar4/release.fifo" "$E2_PID" "$E_PIN_RE" "$CAS10E/ssa" ".reach" "10e" ||
@@ -1185,22 +1263,6 @@ check_reach_written "$P/e2.json" "10e-dep-rebuild"
 expect_line "$P/e2.log" "pkg=sdep REBUILD_REACH" "10e-dep-rebuild-trace"
 
 rp_assert_no_reach_tmp "$CAS10E/ssa" "10e"
-
-# 10f: Chunked RC dependency package (sdep rc_loop + closures) under --release --profile=rc
-# rebuilds missing ssa/*.reach via drv_reach_rebuild_pkg_no_qbe(no_inline_rc=true) without reach_mismatch.
-CAS10F="$P/cas10f"
-mkdir -p "$CAS10F"
-PION_CACHE_DIR="$CAS10F" "$PIONC" test --release --profile=rc --json --write-reach "$P/f_snap1.json" "$S/ws/sapp" > "$P/f1.json" 2> "$P/f1.log" ||
-  { cat "$P/f1.log" "$P/f1.json" >&2; fail "10f sdep rc warm"; }
-check_reach_written "$P/f1.json" "10f-sdep-rc-warm"
-[ -n "$(find "$CAS10F/obj" -maxdepth 1 -name '*.objs' -print 2>/dev/null || true)" ] || fail "10f expected chunked manifest .objs for sdep"
-rm -f "$CAS10F/ssa"/*.reach
-PION_CACHE_DIR="$CAS10F" PION_CAS_TRACE=1 "$PIONC" test --release --profile=rc --json --write-reach "$P/f_snap2.json" "$S/ws/sapp" > "$P/f2.json" 2> "$P/f2.log" ||
-  { cat "$P/f2.log" "$P/f2.json" >&2; fail "10f sdep rc rebuild"; }
-check_reach_written "$P/f2.json" "10f-sdep-rc-rebuild"
-expect_line "$P/f2.log" "pkg=sdep REBUILD_REACH" "10f-sdep-rc-rebuild-trace"
-reject_line "$P/f2.log" "reach_mismatch" "10f-sdep-rc-no-mismatch"
-rp_assert_no_reach_tmp "$CAS10F/ssa" "10f"
 
 # P1 exact diagnostic propagation, short fallback_reason contract, and zero tmp leaks.
 rm -f "$CAS10D/testbin"/*.reach
@@ -1224,7 +1286,7 @@ if chk_fb:
 PY
 }
 set +e
-PION_CACHE_DIR="$CAS10D" "$PIONC" test --release --profile=alloc --affected-from "$P/d_snap1.json" --json --write-reach "$P/d_err1.json" "$P/ws/pa" > "$P/derr1.json" 2> "$P/derr1.log"
+PION_CACHE_DIR="$CAS10D" "$PIONC" test --release --profile=alloc --affected-from "$P/d_snap1.json" --json --write-reach "$P/d_err1.json" "$SHARED_P/ws/pa" > "$P/derr1.json" 2> "$P/derr1.log"
 DERR1_RC=$?
 set -e
 check_diag_err "$DERR1_RC" "$P/derr1.json" "rebuild_test_write" "$D_OKEY" 1
@@ -1232,7 +1294,7 @@ rp_assert_no_reach_tmp "$CAS10D/testbin" "10d-err-rebuild"
 
 rm -f "$CAS10D/testmeta"/*.tsv
 set +e
-PION_CACHE_DIR="$CAS10D" "$PIONC" test --jobs 2 --release --profile=alloc --json --write-reach "$P/d_err2.json" "$P/ws" > "$P/derr2.json" 2> "$P/derr2.log"
+PION_CACHE_DIR="$CAS10D" "$PIONC" test --jobs 2 --release --profile=alloc --json --write-reach "$P/d_err2.json" "$SHARED_P/ws" > "$P/derr2.json" 2> "$P/derr2.log"
 DERR2_RC=$?
 set -e
 check_diag_err "$DERR2_RC" "$P/derr2.json" "test_worker_publish" "$D_OKEY" 0
@@ -1240,12 +1302,32 @@ rp_assert_no_reach_tmp "$CAS10D/testbin" "10d-err-worker"
 
 rm -f "$CAS10D/testmeta"/*.tsv
 set +e
-PION_CACHE_DIR="$CAS10D" "$PIONC" test --jobs 1 --release --profile=alloc --json --write-reach "$P/d_err3.json" "$P/ws/pa" > "$P/derr3.json" 2> "$P/derr3.log"
+PION_CACHE_DIR="$CAS10D" "$PIONC" test --jobs 1 --release --profile=alloc --json --write-reach "$P/d_err3.json" "$SHARED_P/ws/pa" > "$P/derr3.json" 2> "$P/derr3.log"
 DERR3_RC=$?
 set -e
 check_diag_err "$DERR3_RC" "$P/derr3.json" "test_serial_write" "$D_OKEY" 0
 rp_assert_no_reach_tmp "$CAS10D/testbin" "10d-err-serial"
 rmdir "$CAS10D/testbin/$D_OKEY.reach"
+}
+
+tr_group_4() {
+P="$TMP_DIR/reach_pin"
+mkdir -p "$P"
+# 10f: Chunked RC dependency package (sdep rc_loop + closures) under --release --profile=rc
+# rebuilds missing ssa/*.reach via drv_reach_rebuild_pkg_no_qbe(no_inline_rc=true) without reach_mismatch.
+CAS10F="$P/cas10f"
+mkdir -p "$CAS10F"
+PION_CACHE_DIR="$CAS10F" "$PIONC" test --release --profile=rc --json --write-reach "$P/f_snap1.json" "$SHARED_S/ws/sapp" > "$P/f1.json" 2> "$P/f1.log" ||
+  { cat "$P/f1.log" "$P/f1.json" >&2; fail "10f sdep rc warm"; }
+check_reach_written "$P/f1.json" "10f-sdep-rc-warm"
+[ -n "$(find "$CAS10F/obj" -maxdepth 1 -name '*.objs' -print 2>/dev/null || true)" ] || fail "10f expected chunked manifest .objs for sdep"
+rm -f "$CAS10F/ssa"/*.reach
+PION_CACHE_DIR="$CAS10F" PION_CAS_TRACE=1 "$PIONC" test --release --profile=rc --json --write-reach "$P/f_snap2.json" "$SHARED_S/ws/sapp" > "$P/f2.json" 2> "$P/f2.log" ||
+  { cat "$P/f2.log" "$P/f2.json" >&2; fail "10f sdep rc rebuild"; }
+check_reach_written "$P/f2.json" "10f-sdep-rc-rebuild"
+expect_line "$P/f2.log" "pkg=sdep REBUILD_REACH" "10f-sdep-rc-rebuild-trace"
+reject_line "$P/f2.log" "reach_mismatch" "10f-sdep-rc-no-mismatch"
+rp_assert_no_reach_tmp "$CAS10F/ssa" "10f"
 
 echo "=== [11/11] mixed-unit reach rebuild, mismatch self-heal & grouped testmeta fallback ==="
 M="$TMP_DIR/mismatch_heal"
@@ -1405,7 +1487,7 @@ reject_line "$M/a1.log" "reach_mismatch" "11a1-no-mismatch"
 # A2: Foreign/reordered valid objs-v2 manifest missing .reach self-heals via fallback.
 M_CAS_FB="$M/cas_fb"
 mkdir -p "$M_CAS_FB"
-PION_CACHE_DIR="$M_CAS_FB" "$PIONC" build --release -o "$M/sapp_fb" "$S/ws/sapp" > "$M/fb_b.log" 2>&1 ||
+PION_CACHE_DIR="$M_CAS_FB" "$PIONC" build --release -o "$M/sapp_fb" "$SHARED_S/ws/sapp" > "$M/fb_b.log" 2>&1 ||
   { cat "$M/fb_b.log" >&2; fail "11a2 build"; }
 rm -f "$M_CAS_FB/ssa"/*.reach
 python3 -SI - "$M_CAS_FB" <<'PY'
@@ -1425,11 +1507,11 @@ for p in mans:
         swapped += 1
 assert swapped >= 1, "expected multi-chunk .objs manifest for sdep"
 PY
-PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a2_snap1.json" "$S/ws/sapp" > "$M/a2_1.json" 2> "$M/a2_1.log" ||
+PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a2_snap1.json" "$SHARED_S/ws/sapp" > "$M/a2_1.json" 2> "$M/a2_1.log" ||
   { cat "$M/a2_1.log" "$M/a2_1.json" >&2; fail "11a2 fallback heal"; }
 check_reach_written "$M/a2_1.json" "11a2-fallback"
 expect_line "$M/a2_1.log" "pkg=sdep REBUILD_REACH_FALLBACK reason=reach_mismatch" "11a2-fallback-trace"
-PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a2_snap2.json" "$S/ws/sapp" > "$M/a2_2.json" 2> "$M/a2_2.log" ||
+PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a2_snap2.json" "$SHARED_S/ws/sapp" > "$M/a2_2.json" 2> "$M/a2_2.log" ||
   { cat "$M/a2_2.log" "$M/a2_2.json" >&2; fail "11a2 warm after heal"; }
 check_reach_written "$M/a2_2.json" "11a2-warm-healed"
 expect_line "$M/a2_2.log" "pkg=sdep HIT" "11a2-healed-hit"
@@ -1442,7 +1524,7 @@ A3_KEY="$(find "$M_CAS_FB/ssa" -maxdepth 1 -name '*.reach' -exec basename {} .re
 cp "$M_CAS_FB/ssa/$A3_KEY.reach" "$M/a3.reach.bak"
 printf 'reach-v2\ncorrupt\n' > "$M_CAS_FB/ssa/$A3_KEY.reach"
 set +e
-PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a3_c.json" "$S/ws/sapp" > "$M/a3_corrupt.json" 2> "$M/a3_corrupt.log"
+PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a3_c.json" "$SHARED_S/ws/sapp" > "$M/a3_corrupt.json" 2> "$M/a3_corrupt.log"
 A3C_RC=$?
 set -e
 python3 -SI - "$A3C_RC" "$M/a3_corrupt.json" "$A3_KEY" <<'PY'
@@ -1460,7 +1542,7 @@ rm -rf "$M_CAS_FB/reachfp"
 rm -f "$M_CAS_FB/ssa/$A3_KEY.reach"
 mkdir "$M_CAS_FB/ssa/$A3_KEY.reach"
 set +e
-PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a3_w.json" "$S/ws/sapp" > "$M/a3_write.json" 2> "$M/a3_write.log"
+PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a3_w.json" "$SHARED_S/ws/sapp" > "$M/a3_write.json" 2> "$M/a3_write.log"
 A3W_RC=$?
 set -e
 python3 -SI - "$A3W_RC" "$M/a3_write.json" "$A3_KEY" <<'PY'
@@ -1576,5 +1658,7 @@ expect_line "$M/b3.log" "testmeta=gpkg HIT" "11b-healed-hit"
 reject_line "$M/b3.log" "REBUILD_REACH" "11b-healed-no-rebuild"
 [ -n "$(find "$M_CAS_GRP/ssa" -maxdepth 1 -name '*.reach' -print 2>/dev/null || true)" ] || fail "11b expected grouped chunk ssa/*.reach"
 [ -z "$(find "$M_CAS_GRP/testbin" -maxdepth 1 -name '*.reach' -print 2>/dev/null || true)" ] || fail "11b unexpected testbin .reach after heal"
+}
 
+run_groups tr_group_1 tr_group_2 tr_group_3 tr_group_4
 echo "testres_cache: all checks passed"
