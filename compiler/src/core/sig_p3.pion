@@ -2254,7 +2254,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
               while dj < didxs.length() {
                 let d_id = didxs[dj]
                 if !active_fdef_idxs.contains(d_id) &&
-                  sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+                  sig_fdef_triggered_for(desc, fdef_fn[d_id], fdef_param_idx[d_id], fdef_param_name[d_id], fn_key_idx, fn_pnames) {
                   active_fdef_idxs.set(d_id, true)
                   outer_mw_changed = true
                 }
@@ -4333,7 +4333,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
             let mut dj = 0
             while dj < didxs.length() {
               let d_id = didxs[dj]
-              if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+              if sig_fdef_triggered_for(desc, fdef_fn[d_id], fdef_param_idx[d_id], fdef_param_name[d_id], fn_key_idx, fn_pnames) {
                 sig_push_rev_edge(rev_edges, edge_stamp, u, n_fns + d_id)
               }
               dj = dj + 1
@@ -4351,7 +4351,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
             let mut dj = 0
             while dj < didxs.length() {
               let d_id = didxs[dj]
-              if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+              if sig_fdef_triggered_for(desc, fdef_fn[d_id], fdef_param_idx[d_id], fdef_param_name[d_id], fn_key_idx, fn_pnames) {
                 sig_push_rev_edge(rev_edges, edge_stamp, u, n_fns + d_id)
               }
               dj = dj + 1
@@ -4645,7 +4645,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
             let mut dj = 0
             while dj < didxs.length() {
               let d_id = didxs[dj]
-              if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+              if sig_fdef_triggered_for(desc, fdef_fn[d_id], fdef_param_idx[d_id], fdef_param_name[d_id], fn_key_idx, fn_pnames) {
                 if fdef_ambig[d_id] {
                   has_ambiguous_method = true
                 }
@@ -4693,7 +4693,7 @@ fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstI
             let mut dj = 0
             while dj < didxs.length() {
               let d_id = didxs[dj]
-              if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+              if sig_fdef_triggered_for(desc, fdef_fn[d_id], fdef_param_idx[d_id], fdef_param_name[d_id], fn_key_idx, fn_pnames) {
                 if fdef_ambig[d_id] {
                   has_ambiguous_method = true
                 }
@@ -5259,6 +5259,157 @@ fn sig_demand_bare_method_of(fn_key : String) -> String {
 }
 
 ///|
+fn sig_fcallp_pname(p : Param) -> String { if p.label_kind != 0 { p.name + "~" } else { p.name } }
+///|
+fn sig_fcallp_pnames_of_fn(fd : FnDecl) -> Array[String] {
+  let out : Array[String] = []
+  for p in fd.params { out.push(sig_fcallp_pname(p)) }
+  out
+}
+///|
+fn sig_pname_is_labeled(pn : String) -> Bool { pn.length() > 0 && pn.code_unit_at(pn.length() - 1) == 126 }
+///|
+fn sig_pname_base(pn : String) -> String { if sig_pname_is_labeled(pn) { slice_str(pn, 0, pn.length() - 1) } else { pn } }
+///|
+fn sig_unwrap_m_slot(tgt : String, slot : String) -> (String, String) {
+  if starts_with_str(slot, "@m|") {
+    let b = sig_find_char(slot, 124, 3)
+    if b > 3 && b + 1 < slot.length() { return (slice_str(slot, 3, b), slice_str(slot, b + 1, slot.length())) }
+  }
+  (tgt, slot)
+}
+///|
+fn sig_desc_call_mode(desc : SigCallDesc, pnames : Array[String]) -> Int {
+  let mut has_caret = false; let mut has_real = false
+  for na in desc.named_args {
+    if na == "*" { return 1 } else if na == "^" { has_caret = true } else { has_real = true }
+  }
+  if !has_real && desc.has_at && pnames.length() > 0 {
+    let mut n_pos = if has_caret { 1 } else { 0 }
+    for i in (if has_caret { 1 } else { 0 })..<pnames.length() { if !sig_pname_is_labeled(pnames[i]) { n_pos = n_pos + 1 } }
+    if desc.pos_count > n_pos { return 1 }
+  }
+  if has_caret { 2 } else { 0 }
+}
+///|
+fn sig_slot_to_pidx_mode(pnames : Array[String], slot_key : String, mode : Int) -> Int {
+  if sig_is_digits(slot_key) {
+    let want = sig_parse_nonneg_int(slot_key)
+    if pnames.length() == 0 || mode == 1 { return want }
+    if mode == 2 && want == 0 { return 0 }
+    let mut pos = if mode == 2 { 1 } else { 0 }
+    for i in (if mode == 2 { 1 } else { 0 })..<pnames.length() {
+      if !sig_pname_is_labeled(pnames[i]) { if pos == want { return i }; pos = pos + 1 }
+    }
+    return -1
+  }
+  let key = sig_pname_base(slot_key)
+  for i in 0..<pnames.length() { if sig_pname_base(pnames[i]) == key { return i } }
+  -1
+}
+///|
+fn sig_encode_c_slot(desc : SigCallDesc, slot_key : String) -> String {
+  let mut has_c = false; let mut has_r = false
+  for na in desc.named_args {
+    if na == "*" { return "@c*" + slot_key } else if na == "^" { has_c = true } else { has_r = true }
+  }
+  if has_c { return (if !has_r && desc.has_at { "@c^" + desc.pos_count.to_string() + ":" } else { "@c^" }) + slot_key }
+  slot_key
+}
+///|
+fn sig_desc_cb_slot_key(desc : SigCallDesc, slot_key : String, fn_key_idx : Map[String, Int], fn_pnames : Array[Array[String]]) -> String {
+  if !sig_is_digits(slot_key) { return slot_key }
+  if starts_with_str(desc.target, ".") { return sig_encode_c_slot(desc, slot_key) }
+  if fn_key_idx.get(desc.target) is Some(tidx) && fn_pnames[tidx].length() > 0 {
+    let p = sig_desc_slot_to_pidx(fn_pnames[tidx], desc, slot_key)
+    if p >= 0 && p < fn_pnames[tidx].length() { return fn_pnames[tidx][p] }
+  }
+  slot_key
+}
+///|
+fn sig_slot_to_pidx_impl(pnames : Array[String], slot_key : String) -> Int {
+  if starts_with_str(slot_key, "@c") && slot_key.length() >= 4 {
+    let mch = slot_key.code_unit_at(2)
+    if mch == 42 { return sig_slot_to_pidx_mode(pnames, slice_str(slot_key, 3, slot_key.length()), 1) }
+    if mch == 94 {
+      let col = sig_find_char(slot_key, 58, 3)
+      if col < 0 { return sig_slot_to_pidx_mode(pnames, slice_str(slot_key, 3, slot_key.length()), 2) }
+      let mut n_pos = 1
+      for i in 1..<pnames.length() { if !sig_pname_is_labeled(pnames[i]) { n_pos = n_pos + 1 } }
+      let mode = if pnames.length() > 0 && sig_parse_nonneg_int(slice_str(slot_key, 3, col)) > n_pos { 1 } else { 2 }
+      return sig_slot_to_pidx_mode(pnames, slice_str(slot_key, col + 1, slot_key.length()), mode)
+    }
+    if mch == 48 {
+      let col = sig_find_char(slot_key, 58, 3)
+      if col < 0 { return sig_slot_to_pidx_mode(pnames, slice_str(slot_key, 3, slot_key.length()), 0) }
+      let mut n_pos = 0
+      for i in 0..<pnames.length() { if !sig_pname_is_labeled(pnames[i]) { n_pos = n_pos + 1 } }
+      let mode = if pnames.length() > 0 && sig_parse_nonneg_int(slice_str(slot_key, 3, col)) > n_pos { 1 } else { 0 }
+      return sig_slot_to_pidx_mode(pnames, slice_str(slot_key, col + 1, slot_key.length()), mode)
+    }
+  }
+  sig_slot_to_pidx_mode(pnames, slot_key, 0)
+}
+///|
+fn sig_desc_slot_to_pidx(pnames : Array[String], desc : SigCallDesc, slot_key : String) -> Int {
+  sig_slot_to_pidx_mode(pnames, slot_key, sig_desc_call_mode(desc, pnames))
+}
+///|
+fn sig_fwd_edge_slot_key(tgt : String, slot_and_args : String, fn_key_idx : Map[String, Int], fn_pnames : Array[Array[String]]) -> String {
+  let at = sig_find_arity_at(slot_and_args)
+  let slot = if at >= 0 { slice_str(slot_and_args, 0, at) } else { slot_and_args }
+  if at >= 0 && sig_is_digits(slot) {
+    return sig_desc_cb_slot_key(sig_parse_call_desc(tgt + slice_str(slot_and_args, at, slot_and_args.length())), slot, fn_key_idx, fn_pnames)
+  }
+  slot
+}
+///|
+fn sig_slot_matches_pidx_impl(fkey : String, slot_key : String, want_pidx : Int, fn_key_idx : Map[String, Int], fn_pnames : Array[Array[String]]) -> Bool {
+  if starts_with_str(slot_key, "@m|") {
+    let (m_fn, m_s) = sig_unwrap_m_slot(fkey, slot_key)
+    if m_fn != fkey { return false }
+    return sig_slot_matches_pidx_impl(fkey, m_s, want_pidx, fn_key_idx, fn_pnames)
+  }
+  match fn_key_idx.get(fkey) {
+    Some(tidx) => sig_slot_to_pidx_impl(fn_pnames[tidx], slot_key) == want_pidx
+    None => want_pidx >= 0 && sig_slot_to_pidx_impl([], slot_key) == want_pidx
+  }
+}
+///|
+fn sig_fdef_slot_key(pidx_s : String, pname : String, fkey : String, fn_key_idx : Map[String, Int], fn_pnames : Array[Array[String]], is_bare_m : Bool) -> String {
+  let base = if pname != "" {
+    match fn_key_idx.get(fkey) { Some(tidx) => if fn_pnames[tidx].length() > 0 { pname } else { pidx_s }; None => pidx_s }
+  } else { pidx_s }
+  if is_bare_m { "@m|" + fkey + "|" + base } else { base }
+}
+///|
+fn sig_fdef_triggered_pnames(desc : SigCallDesc, param_idx : Int, param_name : String, pnames : Array[String]) -> Bool {
+  if !desc.has_at { return false }
+  let mode = sig_desc_call_mode(desc, pnames)
+  if mode == 1 { return false }
+  if mode == 2 && param_idx == 0 { return false }
+  let is_labeled = sig_pname_is_labeled(param_name) || (param_idx >= 0 && param_idx < pnames.length() && sig_pname_is_labeled(pnames[param_idx]))
+  if !is_labeled {
+    let pos_rank = if param_idx >= 0 && param_idx < pnames.length() {
+      let mut pr = if mode == 2 { 1 } else { 0 }
+      for k in (if mode == 2 { 1 } else { 0 })..<param_idx { if !sig_pname_is_labeled(pnames[k]) { pr = pr + 1 } }
+      pr
+    } else { param_idx }
+    if pos_rank < desc.pos_count { return false }
+  }
+  let base_name = sig_pname_base(param_name)
+  for na in desc.named_args { if na != "*" && na != "^" && na == base_name { return false } }
+  true
+}
+///|
+fn sig_fdef_triggered_for(desc : SigCallDesc, fkey : String, param_idx : Int, param_name : String, fn_key_idx : Map[String, Int], fn_pnames : Array[Array[String]]) -> Bool {
+  match fn_key_idx.get(fkey) {
+    Some(tidx) => sig_fdef_triggered_pnames(desc, param_idx, param_name, fn_pnames[tidx])
+    None => sig_fdef_triggered_pnames(desc, param_idx, param_name, [])
+  }
+}
+
+///|
 fn sig_demand_slot_matches_pidx(
   fn_key : String,
   pidx_s : String,
@@ -5266,26 +5417,24 @@ fn sig_demand_slot_matches_pidx(
   fn_by_key : Map[String, Array[Int]],
   fn_decl_arr : Array[FnDecl],
 ) -> Bool {
-  if slot_k == pidx_s {
-    return true
-  }
-  if sig_is_digits(slot_k) {
-    return false
-  }
   match fn_by_key.get(fn_key) {
     Some(idxs) => {
+      if idxs.length() == 0 {
+        let p0 = sig_parse_nonneg_int(pidx_s)
+        return p0 >= 0 && sig_slot_to_pidx_impl([], slot_k) == p0
+      }
       let pidx = sig_parse_nonneg_int(pidx_s)
       let mut i = 0
       while i < idxs.length() {
-        let fd = fn_decl_arr[idxs[i]]
-        if pidx >= 0 && pidx < fd.params.length() && fd.params[pidx].name == slot_k {
+        let pnames = sig_fcallp_pnames_of_fn(fn_decl_arr[idxs[i]])
+        if sig_slot_to_pidx_impl(pnames, slot_k) == pidx {
           return true
         }
         i = i + 1
       }
       false
     }
-    None => false
+    None => sig_is_digits(pidx_s) && sig_slot_to_pidx_impl([], slot_k) == sig_parse_nonneg_int(pidx_s)
   }
 }
 
@@ -5609,11 +5758,12 @@ fn sig_demand_apply_call_desc_to_fdefs(
     return
   }
   let fd = fn_decl_arr[fidx]
+  let pnames = sig_fcallp_pnames_of_fn(fd)
   let mut pi = 0
   while pi < fd.params.length() {
     match fd.params[pi].default_expr {
       Some(_) =>
-        if sig_fdef_triggered(desc, pi, fd.params[pi].name) {
+        if sig_fdef_triggered_pnames(desc, pi, pnames[pi], pnames) {
           sig_demand_activate_fdef_slot(
             fkey + "|" + pi.to_string(),
             fdef_active_slots,
@@ -6016,9 +6166,22 @@ fn sig_demand_enqueue_call_desc(
     }
   }
   let mut i = 0
+  let cb_tidxs = if starts_with_str(desc.target, ".") { method_by_bare.get(desc.target) } else { fn_by_key.get(desc.target) }
   while i < desc.cb_targets.length() && fallback_ref[0].length() == 0 {
     let cbt = desc.cb_targets[i]
-    let slot_k = if i < desc.cb_slots.length() { desc.cb_slots[i] } else { "" }
+    let raw_sk = if i < desc.cb_slots.length() { desc.cb_slots[i] } else { "" }
+    let slot_k = if starts_with_str(desc.target, ".") && sig_is_digits(raw_sk) {
+      sig_encode_c_slot(desc, raw_sk)
+    } else if sig_is_digits(raw_sk) {
+      match cb_tidxs {
+        Some(ts) => if ts.length() == 1 {
+          let pns = sig_fcallp_pnames_of_fn(fn_decl_arr[ts[0]])
+          let p = sig_desc_slot_to_pidx(pns, desc, raw_sk)
+          if p >= 0 && p < pns.length() { pns[p] } else { raw_sk }
+        } else { raw_sk }
+        None => raw_sk
+      }
+    } else { raw_sk }
     if slot_k.length() > 0 && cbt.length() > 0 {
       sig_demand_map_push_unique(ret_state.call_cb_args, desc.target, slot_k + "|" + cbt)
       if ret_state.retp_needed.length() > 0 {
@@ -6309,28 +6472,28 @@ fn sig_demand_enqueue_fwd_edges(
       if g2 > g1 + 1 && g2 + 1 < edge.length() {
         let my_pidx_s = slice_str(edge, 0, g1)
         let tgt = slice_str(edge, g1 + 1, g2)
-        let slot = slice_str(edge, g2 + 1, edge.length())
+        let slot_raw = slice_str(edge, g2 + 1, edge.length())
+        let slot = sig_fwd_slot_only(slot_raw)
+        let at_p = sig_find_arity_at(slot_raw)
         if owner.length() > 0 && my_pidx_s.length() > 0 {
           let src_k = owner + "|" + my_pidx_s
-          sig_demand_map_push_unique(ret_state.rev_fwd, tgt + "|" + slot, src_k)
+          if at_p < 0 || !sig_is_digits(slot) || (!starts_with_str(tgt, ".") && !fn_by_key.contains(tgt)) {
+            sig_demand_map_push_unique(ret_state.rev_fwd, tgt + "|" + slot, src_k)
+          }
           if starts_with_str(tgt, ".") {
             match method_by_bare.get(tgt) {
               Some(idxs) => {
                 let mut mi = 0
                 while mi < idxs.length() {
                   let tfk = fn_key_arr[idxs[mi]]
-                  sig_demand_map_push_unique(ret_state.rev_fwd, tfk + "|" + slot, src_k)
+                  if at_p < 0 || !sig_is_digits(slot) { sig_demand_map_push_unique(ret_state.rev_fwd, tfk + "|" + slot, src_k) }
                   let fd = fn_decl_arr[idxs[mi]]
-                  let mut pi = 0
-                  while pi < fd.params.length() {
-                    if fd.params[pi].name == slot || pi.to_string() == slot {
-                      let tk = tfk + "|" + pi.to_string()
-                      sig_demand_map_push_unique(ret_state.rev_fwd, tk, src_k)
-                      if ret_state.retp_needed.contains(tk) {
-                        sig_demand_push_retp(ret_state, src_k, ret_state.retp_trans.contains(tk))
-                      }
-                    }
-                    pi = pi + 1
+                  let pns = sig_fcallp_pnames_of_fn(fd)
+                  let tpidx = if at_p >= 0 { sig_desc_slot_to_pidx(pns, sig_parse_call_desc(tgt + slice_str(slot_raw, at_p, slot_raw.length())), slot) } else { sig_slot_to_pidx_impl(pns, slot) }
+                  if tpidx >= 0 && tpidx < fd.params.length() {
+                    let tk = tfk + "|" + tpidx.to_string()
+                    sig_demand_map_push_unique(ret_state.rev_fwd, tk, src_k)
+                    if ret_state.retp_needed.contains(tk) { sig_demand_push_retp(ret_state, src_k, ret_state.retp_trans.contains(tk)) }
                   }
                   mi = mi + 1
                 }
@@ -6339,24 +6502,18 @@ fn sig_demand_enqueue_fwd_edges(
             }
           } else {
             let tk0 = tgt + "|" + slot
-            if ret_state.retp_needed.contains(tk0) {
-              sig_demand_push_retp(ret_state, src_k, ret_state.retp_trans.contains(tk0))
-            }
+            if (at_p < 0 || !sig_is_digits(slot) || !fn_by_key.contains(tgt)) && ret_state.retp_needed.contains(tk0) { sig_demand_push_retp(ret_state, src_k, ret_state.retp_trans.contains(tk0)) }
             match fn_by_key.get(tgt) {
               Some(idxs) => {
                 let mut fi2 = 0
                 while fi2 < idxs.length() {
                   let fd = fn_decl_arr[idxs[fi2]]
-                  let mut pi = 0
-                  while pi < fd.params.length() {
-                    if fd.params[pi].name == slot || pi.to_string() == slot {
-                      let tk = tgt + "|" + pi.to_string()
-                      sig_demand_map_push_unique(ret_state.rev_fwd, tk, src_k)
-                      if ret_state.retp_needed.contains(tk) {
-                        sig_demand_push_retp(ret_state, src_k, ret_state.retp_trans.contains(tk))
-                      }
-                    }
-                    pi = pi + 1
+                  let pns = sig_fcallp_pnames_of_fn(fd)
+                  let tpidx = if at_p >= 0 { sig_desc_slot_to_pidx(pns, sig_parse_call_desc(tgt + slice_str(slot_raw, at_p, slot_raw.length())), slot) } else { sig_slot_to_pidx_impl(pns, slot) }
+                  if tpidx >= 0 && tpidx < fd.params.length() {
+                    let tk = tgt + "|" + tpidx.to_string()
+                    sig_demand_map_push_unique(ret_state.rev_fwd, tk, src_k)
+                    if ret_state.retp_needed.contains(tk) { sig_demand_push_retp(ret_state, src_k, ret_state.retp_trans.contains(tk)) }
                   }
                   fi2 = fi2 + 1
                 }

@@ -4073,3 +4073,124 @@ test "sig: a parameter's default is shown as it is written" {
     "fn f(a~: Int = GAP, b~: Tone = Tone::Plain, c~: Int = GAP * 2, d~: (Int) -> Unit = fn(v) { ... }, e~: Array[Int] = [1, 2], g~: String = \"x\", h~: () -> Bool = fn() { false }, i~: () -> Unit = fn() { () }) -> Unit",
   )
 }
+
+///|
+fn assert_const_plan_case(
+  name : String,
+  src : String,
+  expect_cycle : Bool,
+  expect_order : String,
+) -> Unit {
+  let cr = check_source_files_full("p", ["p.pion"], [src])
+  let full = compute_const_init_plan_from_pkg_tc_full(cr.pkg, cr.tc)
+  let dem = compute_const_init_plan_from_pkg_tc_with_stats(cr.pkg, cr.tc)
+  assert_true(
+    sig_const_init_plans_equal(full, dem.plan),
+    name + ": demand != full (stage=" + dem.stage.to_string() + ")",
+  )
+  if expect_cycle {
+    assert_true(full.has_cycle, name + ": expected cycle, got order=" + full.order.join(","))
+    let mut has_e = false
+    for d in cr.diagnostics {
+      if d.code == "E_CONST_CYCLE" {
+        has_e = true
+      }
+    }
+    assert_true(has_e, name + ": missing E_CONST_CYCLE diagnostic")
+    return
+  }
+  assert_true(cr.diagnostics.length() == 0, name + ": " + check_result_to_json(cr.diagnostics))
+  assert_true(!full.has_cycle, name + ": unexpected cycle " + full.cycle_path.join("->"))
+  if expect_order != "" {
+    assert_eq(full.order.join(","), expect_order)
+  }
+}
+
+///|
+test "const_init_order: labeled/optional params and positional call-mode slot mapping" {
+  let mk = "fn mk() -> Array[Int] { [1, 2, 3] }\n"
+  let mk5 = "fn mk(n : Int) -> Array[Int] { let a : Array[Int] = []; for i in 0..<n { a.push(i) }; a }\n"
+  // Helper compatibility: empty pnames, legacy un-suffixed pnames, `~`-suffixed pnames, and `@c` encoding (no `|`)
+  assert_eq(sig_slot_to_pidx([], "0"), 0)
+  assert_eq(sig_slot_to_pidx(["a", "b"], "1"), 1)
+  assert_eq(sig_slot_to_pidx(["by~", "n"], "0"), 1)
+  assert_eq(sig_slot_to_pidx(["by~", "n"], "by"), 0)
+  assert_eq(sig_slot_to_pidx(["by~", "n"], "by~"), 0)
+  assert_eq(sig_slot_to_pidx(["by~", "n"], "1"), -1)
+  assert_eq(sig_slot_to_pidx(["self", "by~", "f"], "1"), 2)
+  assert_eq(sig_slot_to_pidx(["self", "by~", "f"], "@c^2:1"), 2)
+  assert_eq(sig_slot_to_pidx(["self", "by~", "f"], "@c^3:2"), 2)
+  assert_eq(sig_slot_to_pidx(["f~"], "@c*0"), 0)
+  assert_eq(sig_slot_to_pidx(["self", "f~"], "@c^2:1"), 1)
+  assert_true(sig_fdef_triggered_pnames(sig_parse_call_desc("more@1"), 0, "by~", ["by~", "n"]), "by~ omitted")
+  assert_true(!sig_fdef_triggered_pnames(sig_parse_call_desc("more@1;by"), 0, "by~", ["by~", "n"]), "by~ supplied")
+  assert_true(!sig_fdef_triggered_pnames(sig_parse_call_desc("f@1"), 1, "b", ["a~", "b"]), "b supplied pos 0")
+  assert_true(sig_fdef_triggered_pnames(sig_parse_call_desc("f@0;a"), 1, "b", ["a~", "b"]), "b omitted")
+  assert_true(!sig_fdef_triggered_pnames(sig_parse_call_desc("f@1"), 0, "a", []), "legacy positional")
+  // Labeled/optional params before and after positional params
+  assert_const_plan_case("default_after_label", "let A : Int = go()\nlet B : Array[Int] = mk()\n" + mk + "fn more(by~ : Int = B.length(), n : Int) -> Int { n + by }\nfn go() -> Int { more(4) }\n", false, "B,A")
+  assert_const_plan_case("cycle_after_label", "let A : Int = go()\nfn more(by~ : Int = A, n : Int) -> Int { n + by }\nfn go() -> Int { more(4) }\n", true, "")
+  assert_const_plan_case("function_after_label", "let A : Int = go()\nlet B : Array[Int] = mk()\n" + mk + "fn run(by~ : Int, f : () -> Int) -> Int { f() + by }\nfn go() -> Int { run(by=1, fn() { B.length() }) }\n", false, "B,A")
+  assert_const_plan_case("fal_noby", "let A : Int = go()\nlet B : Array[Int] = mk()\n" + mk + "fn run(by~ : Int, f : () -> Int) -> Int { f() }\nfn go() -> Int { run(by=1, fn() { B.length() }) }\n", false, "B,A")
+  assert_const_plan_case("fal_cycle", "let A : Int = run(by=1, fn() { A })\nfn run(by~ : Int, f : () -> Int) -> Int { f() }\n", true, "")
+  assert_const_plan_case("opt_def_some_b", "let A : Int = more(4)\nlet B : Array[Int] = mk()\n" + mk + "fn more(w? : Int = Some(B.length()), n : Int) -> Int { n + w.unwrap_or(0) }\n", false, "B,A")
+  assert_const_plan_case("opt_def_some_cycle", "let A : Int = more(4)\nfn more(w? : Int = Some(A), n : Int) -> Int { n + w.unwrap_or(0) }\n", true, "")
+  assert_const_plan_case("opt_def_cb_some_b", "let A : Int = more(4)\nlet B : Array[Int] = mk()\n" + mk + "fn more(w? : () -> Int = Some(fn() { B.length() }), n : Int) -> Int { match w { Some(f) => f() + n; None => n } }\n", false, "B,A")
+  assert_const_plan_case("opt_def_cb_sup", "let A : Int = more(w?=None, 4)\nfn more(w? : () -> Int = Some(fn() { A }), n : Int) -> Int { match w { Some(f) => f() + n; None => n } }\n", false, "A")
+  assert_const_plan_case("opt_fn_after", "let A : Int = run(fn() { B.length() })\nlet B : Array[Int] = mk()\n" + mk + "fn run(w? : Int, f : () -> Int) -> Int { let _ = w; f() }\n", false, "B,A")
+  assert_const_plan_case("pos_def_after_label_omitted", "let A : Int = f()\nlet B : Array[Int] = mk()\n" + mk + "fn f(a~ : Int = 0, b : Int = B.length()) -> Int { a + b }\n", false, "B,A")
+  assert_const_plan_case("pos_def_after_label_named_only", "let A : Int = f(a=5)\nfn f(a~ : Int = 0, b : Int = A) -> Int { a + b }\n", true, "")
+  assert_const_plan_case("pos_def_after_label_pos_supplied", "let A : Int = f(5)\nfn f(a~ : Int = 0, b : Int = A) -> Int { a + b }\n", false, "A")
+  assert_const_plan_case("pos_def_after_label_both", "let A : Int = f(a=5, 6)\nfn f(a~ : Int = 0, b : Int = A) -> Int { a + b }\n", false, "A")
+  assert_const_plan_case("multi_label_sup", "let A : Int = m(a=1, 2)\nfn m(a~ : Int = A, b~ : Int = 0, c : Int = A) -> Int { a + b + c }\n", false, "A")
+  assert_const_plan_case("multi_label_a_omitted", "let A : Int = m(b=1, 2)\nfn m(a~ : Int = A, b~ : Int = 0, c : Int = A) -> Int { a + b + c }\n", true, "")
+  assert_const_plan_case("multi_label_c_omitted", "let A : Int = m(a=1)\nfn m(a~ : Int = A, b~ : Int = 0, c : Int = A) -> Int { a + b + c }\n", true, "")
+  assert_const_plan_case("method_label_def", "struct S { v : Int }\nfn S::md(self : S, by~ : Int = B.length(), n : Int) -> Int { self.v + n + by }\nlet A : Int = S::{ v: 1 }.md(4)\nlet B : Array[Int] = mk()\n" + mk, false, "B,A")
+  assert_const_plan_case("method_label_fn_after", "struct S { v : Int }\nfn S::m(self : S, by~ : Int = 0, f : () -> Int) -> Int { f() }\nlet A : Int = S::{ v: 1 }.m(by=1, fn() { B.length() })\nlet B : Array[Int] = mk()\n" + mk, false, "B,A")
+  assert_const_plan_case("label_def_cb_omitted", "let A : Int = f(4)\nlet B : Array[Int] = mk()\n" + mk + "fn f(k~ : () -> Int = fn() { B.length() }, n : Int) -> Int { k() + n }\n", false, "B,A")
+  assert_const_plan_case("label_def_cb_supplied", "let A : Int = f(k=fn() { 1 }, 4)\nfn f(k~ : () -> Int = fn() { A }, n : Int) -> Int { k() + n }\n", false, "A")
+  assert_const_plan_case("label_fwd_param", "let A : Int = wrap(fn() { B.length() })\nlet B : Array[Int] = mk()\n" + mk + "fn g(by~ : Int = 0, f : () -> Int) -> Int { f() }\nfn wrap(f : () -> Int) -> Int { g(by=1, f) }\n", false, "B,A")
+  assert_const_plan_case("label_fdef_p_fwd", "let A : Int = h(fn() { B.length() })\nlet B : Array[Int] = mk()\n" + mk + "fn h(by~ : Int = 0, x : () -> Int, y : () -> Int = x) -> Int { y() }\n", false, "B,A")
+  assert_const_plan_case("label_fdef_p_fwd_sup", "let A : Int = h(by=1, fn() { A }, y=fn() { 1 })\nfn h(by~ : Int = 0, x : () -> Int, y : () -> Int = x) -> Int { y() }\n", false, "A")
+  assert_const_plan_case("label_def_cb_after_pos", "let A : Int = g(0)\nlet B : Array[Int] = mk()\n" + mk + "fn read_b() -> Int { B.length() }\nfn g(a : Int, f~ : () -> Int = read_b) -> Int { a + f() }\n", false, "B,A")
+  assert_const_plan_case("label_def_cb_after_pos_cycle", "let A : Int = g(0)\nfn read_a() -> Int { A }\nfn g(a : Int, f~ : () -> Int = read_a) -> Int { a + f() }\n", true, "")
+  assert_const_plan_case("label_def_cb_after_pos_sup", "let A : Int = g(0, f=fn() { 1 })\nfn read_a() -> Int { A }\nfn g(a : Int, f~ : () -> Int = read_a) -> Int { a + f() }\n", false, "A")
+  assert_const_plan_case("label_def_cb_after_pos_p_fwd", "let A : Int = g(0, fn() { B.length() })\nlet B : Array[Int] = mk()\n" + mk + "fn g(a : Int, x : () -> Int, f~ : () -> Int = x) -> Int { a + f() }\n", false, "B,A")
+  assert_const_plan_case("label_def_cb_after_pos_p_fwd_cycle", "let A : Int = g(0, fn() { A })\nfn g(a : Int, x : () -> Int, f~ : () -> Int = x) -> Int { a + f() }\n", true, "")
+  assert_const_plan_case("label_def_cb_after_pos_p_fwd_sup", "let A : Int = g(0, fn() { A }, f=fn() { 1 })\nfn g(a : Int, x : () -> Int, f~ : () -> Int = x) -> Int { a + f() }\n", false, "A")
+  assert_const_plan_case("method_label_def_cb_after_pos", "struct S { v : Int }\nfn read_b() -> Int { B.length() }\nfn S::g(self : S, a : Int, f~ : () -> Int = read_b) -> Int { self.v + a + f() }\nlet A : Int = S::{ v: 1 }.g(0)\nlet B : Array[Int] = mk()\n" + mk, false, "B,A")
+  // fn-value, self~, trait positional calls, same-name methods, and generic trait `@c` encoding (no `|`)
+  assert_const_plan_case("p01_label_alias", "let A : Int = { let r = run; r(fn() { A }) }\nfn run(f~ : () -> Int) -> Int { f() }\n", true, "")
+  assert_const_plan_case("p02_label_override", "let A : Int = { let r = run; r(fn() { 1 }) }\nfn run(f~ : () -> Int = fn() { A }) -> Int { f() }\n", false, "A")
+  assert_const_plan_case("p03_label_array", "let A : Int = go()\nlet B : Array[Int] = mk(5)\n" + mk5 + "fn read() -> Int { B.length() }\nfn run(f~ : () -> Int) -> Int { f() }\nfn go() -> Int { let r = run; r(read) }\n", false, "B,A")
+  assert_const_plan_case("p04_optional_array", "let A : Int = go()\nlet B : Array[Int] = mk(5)\n" + mk5 + "fn read() -> Int { B.length() }\nfn run(x? : Int, f : () -> Int) -> Int { f() }\nfn go() -> Int { let r = run; r(None, read) }\n", false, "B,A")
+  assert_const_plan_case("p05_self_label", "let A : Int = go()\nlet B : Array[Int] = mk(5)\n" + mk5 + "fn read() -> Int { B.length() }\nstruct S { x : Int }\nfn S::run(self~ : S, f : () -> Int) -> Int { f() }\nfn go() -> Int { S::{ x: 0 }.run(read) }\n", false, "B,A")
+  assert_const_plan_case("p06_trait_pos", "let A : Int = go()\nlet B : Array[Int] = mk(5)\n" + mk5 + "fn read() -> Int { B.length() }\ntrait Go { fn run(self : Self, by~ : Int, f : () -> Int) -> Int }\nstruct S { x : Int }\nimpl Go for S { fn run(self : S, by~ : Int, f : () -> Int) -> Int { f() } }\nfn go() -> Int { S::{ x: 0 }.run(1, read) }\n", false, "B,A")
+  assert_const_plan_case("generic_trait_pos", "trait Go { fn run(self : Self, by~ : Int, f : () -> Int) -> Int }\nstruct S { x : Int }\nimpl Go for S { fn run(self : S, by~ : Int, f : () -> Int) -> Int { f() } }\nfn read() -> Int { A }\nfn[T : Go] gen(x : T) -> Int { x.run(1, read) }\nlet A : Int = gen(S::{ x: 1 })\n", true, "")
+  assert_const_plan_case("plain_generic_retp", "trait Go { fn run(self : Self, by~ : Int, f : () -> Int) -> Int }\nstruct S { x : Int }\nimpl Go for S { fn run(self : S, by~ : Int, f : () -> Int) -> Int { f() } }\nfn read() -> Int { A }\nfn reader() -> () -> Int { read }\nfn[T : Go] gen(x : T) -> Int { x.run(1, reader()) }\nlet A : Int = gen(S::{ x: 1 })\n", true, "")
+  assert_const_plan_case("p19_same_name", "let A : Int = gen(Z::{ n: 1 })\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\ntrait Go { fn run(self : Self) -> Int }\nstruct Z { n : Int }\nimpl Go for Z { fn run(self : Z) -> Int { 0 } }\nfn[T : Go] gen(x : T) -> Int { x.run() }\nstruct S { n : Int }\nfn S::run(self : S, f~ : () -> Int = read) -> Int { 1 }\nstruct U { n : Int }\nfn U::run(self : U, bias~ : Int = 2, f~ : () -> Int = safe) -> Int { f() }\n", false, "A")
+  assert_const_plan_case("p40_optional_named", "let A : Int = Z::{ n: 1 }.run(a=3, read)\nfn read() -> Int { A }\ntrait Go { fn run(self : Self, a? : Int, k : () -> Int) -> Int }\nstruct Z { n : Int }\nimpl Go for Z { fn run(self : Z, a? : Int, k : () -> Int) -> Int { k() } }\n", true, "")
+  assert_const_plan_case("p41_optional_pos", "let A : Int = Z::{ n: 1 }.run(None, read)\nfn read() -> Int { A }\ntrait Go { fn run(self : Self, a? : Int, k : () -> Int) -> Int }\nstruct Z { n : Int }\nimpl Go for Z { fn run(self : Z, a? : Int, k : () -> Int) -> Int { k() } }\n", true, "")
+  // Aux forwarding records (`#fmutlink`, `#fmutfwd`, `#fcbcallfwd`, `#fcbfwd`) and `sig_fwd_edge_is_called` call-mode encoding
+  assert_const_plan_case("array_short2_cycle", "let A : Int = trigger()\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn put(a~ : Array[() -> Int]) -> Unit { a[0] = read }\nfn trigger() -> Int { let a = [safe]; let r = put; r(a); a[0]() }\n", true, "")
+  assert_const_plan_case("array_short2_array", "let A : Int = trigger()\nlet B : Array[Int] = mk(5)\n" + mk5 + "fn read() -> Int { B.length() }\nfn safe() -> Int { 1 }\nfn put(a~ : Array[() -> Int]) -> Unit { a[0] = read }\nfn trigger() -> Int { let a = [safe]; let r = put; r(a); a[0]() }\n", false, "B,A")
+  assert_const_plan_case("capture_alias_cycle", "let A : Int = outer(read)\nfn read() -> Int { A }\nfn run(f~ : () -> Int) -> Int { f() }\nfn outer(x : () -> Int) -> Int { let c = fn() { let r = run; r(x) }; c() }\n", true, "")
+  assert_const_plan_case("capture_alias_array", "let A : Int = outer(read)\nlet B : Array[Int] = mk(5)\n" + mk5 + "fn read() -> Int { B.length() }\nfn run(f~ : () -> Int) -> Int { f() }\nfn outer(x : () -> Int) -> Int { let c = fn() { let r = run; r(x) }; c() }\n", false, "B,A")
+  assert_const_plan_case("alias_first_g_f_direct", "let A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn run(f~ : () -> Int, g : () -> Int) -> Int { g() }\nfn outer(x : () -> Int) -> Int { let r = run; r(x, safe) }\n", false, "A")
+  assert_const_plan_case("alias_first_g_f_fdef", "let A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn run(f~ : () -> Int, g : () -> Int) -> Int { g() }\nfn outer(x : () -> Int, q : Int = { let r = run; r(x, safe) }) -> Int { q }\n", false, "A")
+  // Labeled `self~` receiver forwarding preserves `^` call mode in `sig_record_recv_fwd_callp`
+  assert_const_plan_case("self_label_recv_fwd_cycle", "struct S { f : () -> Int }\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn S::go(self~ : S, g : () -> Int = safe) -> Int { let fnv = self.f; fnv() }\nfn via(x : S) -> Int { x.go() }\nlet A : Int = via(S::{ f: read })\n", true, "")
+  assert_const_plan_case("self_label_recv_fwd_g_only", "struct S { f : () -> Int }\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn S::go(self~ : S, g : () -> Int = safe) -> Int { g() }\nfn via(x : S) -> Int { x.go() }\nlet A : Int = via(S::{ f: read })\n", false, "A")
+  assert_const_plan_case("self_label_recv_fwd_named_g", "struct S { f : () -> Int }\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn S::go(self~ : S, g : () -> Int = safe) -> Int { g() }\nfn via(x : S) -> Int { x.go(g=safe) }\nlet A : Int = via(S::{ f: read })\n", false, "A")
+  assert_const_plan_case("self_label_recv_fwd_named_g_cycle", "struct S { f : () -> Int }\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn S::go(self~ : S, g : () -> Int = safe) -> Int { let fnv = self.f; fnv() }\nfn via(x : S) -> Int { x.go(g=safe) }\nlet A : Int = via(S::{ f: read })\n", true, "")
+  // R7: fdef_triggered_for, top-level fn alias & callable field positional calls, callsite param writes
+  assert_const_plan_case("fdef_after_label_supplied_no_cycle", "let A : Int = h(1)\nfn take(f : () -> Int) -> Int { f() }\nfn read() -> Int { A }\nfn helper() -> Int { take(read) }\nfn h(a~ : Int = 0, b : Int = helper()) -> Int { a + b }\n", false, "A")
+  assert_const_plan_case("top_alias_label_cycle", "let A : Int = outer(read)\nfn read() -> Int { A }\nfn run(f~ : () -> Int) -> Int { f() }\nlet F : (() -> Int) -> Int = run\nfn outer(x : () -> Int) -> Int { let c = fn() { F(x) }; c() }\n", true, "")
+  assert_const_plan_case("top_alias_label_array", "let A : Int = outer(read)\nlet B : Array[Int] = mk(5)\n" + mk5 + "fn read() -> Int { B.length() }\nfn run(f~ : () -> Int) -> Int { f() }\nlet F : (() -> Int) -> Int = run\nfn outer(x : () -> Int) -> Int { let c = fn() { F(x) }; c() }\n", false, "B,F,A")
+  assert_const_plan_case("field_callable_label_cycle", "struct Box { run : (() -> Int) -> Int }\nlet A : Int = outer(read)\nfn read() -> Int { A }\nfn run(f~ : () -> Int) -> Int { f() }\nlet BOX : Box = Box::{ run: run }\nfn outer(x : () -> Int) -> Int { let c = fn() { BOX.run(x) }; c() }\n", true, "")
+  assert_const_plan_case("field_callable_label_array", "struct Box { run : (() -> Int) -> Int }\nlet A : Int = outer(read)\nlet B : Array[Int] = mk(5)\n" + mk5 + "fn read() -> Int { B.length() }\nfn run(f~ : () -> Int) -> Int { f() }\nlet BOX : Box = Box::{ run: run }\nfn outer(x : () -> Int) -> Int { let c = fn() { BOX.run(x) }; c() }\n", false, "B,BOX,A")
+  assert_const_plan_case("callsite_write_fnval_label_no_false_cycle", "let A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn put(f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit { a[0] = g }\nfn outer(x : () -> Int) -> Int { let a = [safe]; let r = put; r(x, safe, a); a[0]() }\n", false, "A")
+  assert_const_plan_case("callsite_write_fnval_label_cycle", "let A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn put(f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit { a[0] = f }\nfn outer(x : () -> Int) -> Int { let a = [safe]; let r = put; r(x, safe, a); a[0]() }\n", true, "")
+  assert_const_plan_case("callsite_write_trait_pos_label_no_false_cycle", "trait Put { fn put(self : Self, f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit }\nstruct S { n : Int }\nimpl Put for S { fn put(self : S, f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit { a[0] = g } }\nlet A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn outer(x : () -> Int) -> Int { let a = [safe]; let s = S::{ n: 0 }; s.put(x, safe, a); a[0]() }\n", false, "A")
+  assert_const_plan_case("callsite_write_trait_pos_label_cycle", "trait Put { fn put(self : Self, f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit }\nstruct S { n : Int }\nimpl Put for S { fn put(self : S, f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit { a[0] = f } }\nlet A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn outer(x : () -> Int) -> Int { let a = [safe]; let s = S::{ n: 0 }; s.put(x, safe, a); a[0]() }\n", true, "")
+}

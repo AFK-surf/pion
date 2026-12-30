@@ -349,7 +349,7 @@ fn sig_emit_fn_dep_line(
         sb.write_string(
           sig_format_dep_line(
             "#fdef ",
-            fn_key + "|" + pi.to_string() + "|" + fd.params[pi].name,
+            fn_key + "|" + pi.to_string() + "|" + sig_fcallp_pname(fd.params[pi]),
             d_ident_list,
             d_call_list,
           ),
@@ -431,7 +431,7 @@ fn sig_emit_fn_dep_line(
   sig_write_dep_line(sb, "#fdep ", fn_key, ident_list, call_list)
   pi = 0
   while pi < fd.params.length() {
-    pnames.push(fd.params[pi].name)
+    pnames.push(sig_fcallp_pname(fd.params[pi]))
     pi = pi + 1
   }
   sig_emit_fcallp_line(sb, fn_key, pnames, ctx)
@@ -7922,8 +7922,19 @@ fn sig_parse_call_desc(raw : String) -> SigCallDesc {
 }
 
 ///|
+fn sig_find_arity_at(raw : String) -> Int {
+  let mut p = sig_find_char(raw, 64, 0)
+  while p >= 0 && p + 1 < raw.length() {
+    let c = raw.code_unit_at(p + 1)
+    if c >= 48 && c <= 57 { return p }
+    p = sig_find_char(raw, 64, p + 1)
+  }
+  -1
+}
+
+///|
 fn sig_parse_call_desc_empty(raw : String, empty_strs : Array[String]) -> SigCallDesc {
-  let at_i = sig_find_char(raw, 64, 0)
+  let at_i = sig_find_arity_at(raw)
   if at_i < 0 {
     return SigCallDesc::{
       target: raw,
@@ -7999,17 +8010,7 @@ fn sig_parse_call_desc_empty(raw : String, empty_strs : Array[String]) -> SigCal
 
 ///|
 fn sig_slot_to_pidx(pnames : Array[String], slot_key : String) -> Int {
-  if sig_is_digits(slot_key) {
-    return sig_parse_nonneg_int(slot_key)
-  }
-  let mut i = 0
-  while i < pnames.length() {
-    if pnames[i] == slot_key {
-      return i
-    }
-    i = i + 1
-  }
-  -1
+  sig_slot_to_pidx_impl(pnames, slot_key)
 }
 
 ///|
@@ -8044,6 +8045,7 @@ fn sig_target_calls_slot(
   if slot_key == "@fdefcall" {
     return true
   }
+  let (target, slot_key) = sig_unwrap_m_slot(target, slot_key)
   if starts_with_str(target, "__builtin__::") &&
     sig_is_noncalling_builtin_method(slice_str(target, 13, target.length())) {
     return false
@@ -8094,28 +8096,6 @@ fn sig_target_calls_slot(
       None => !(starts_with_str(target, "fw:") || starts_with_str(target, "fp:"))
     }
   }
-}
-
-///|
-fn sig_fdef_triggered(
-  desc : SigCallDesc,
-  param_idx : Int,
-  param_name : String,
-) -> Bool {
-  if !desc.has_at {
-    return false
-  }
-  if param_idx < desc.pos_count {
-    return false
-  }
-  let mut i = 0
-  while i < desc.named_args.length() {
-    if desc.named_args[i] == param_name {
-      return false
-    }
-    i = i + 1
-  }
-  true
 }
 
 ///|
@@ -8360,7 +8340,7 @@ fn sig_count_ret_prefix(s : String) -> Int {
 
 ///|
 fn sig_fwd_slot_only(slot_and_args : String) -> String {
-  let at = sig_find_char(slot_and_args, 64, 0)
+  let at = sig_find_arity_at(slot_and_args)
   if at >= 0 { slice_str(slot_and_args, 0, at) } else { slot_and_args }
 }
 
@@ -8381,9 +8361,13 @@ fn sig_fwd_edge_target_pidxs(
   let out : Array[Int] = []
   match fn_key_idx.get(tgt) {
     Some(tidx) => {
-      let at = sig_find_char(slot_and_args, 64, 0)
+      let at = sig_find_arity_at(slot_and_args)
       let slot = sig_fwd_slot_only(slot_and_args)
-      let p0 = sig_slot_to_pidx(fn_pnames[tidx], slot)
+      let p0 = if at >= 0 {
+        sig_desc_slot_to_pidx(fn_pnames[tidx], sig_parse_call_desc(tgt + slice_str(slot_and_args, at, slot_and_args.length())), slot)
+      } else {
+        sig_slot_to_pidx(fn_pnames[tidx], slot)
+      }
       if p0 >= 0 {
         out.push(p0)
       }
@@ -8548,9 +8532,9 @@ fn sig_collect_callsite_param_writes(
           let tgt = slice_str(edge, g1 + 1, g2)
           if tgt == callee_raw || tgt == callee_fn {
             let tail = slice_str(edge, g2 + 1, edge.length())
-            let at = sig_find_char(tail, 64, 0)
+            let at = sig_find_arity_at(tail)
             let slot_s = if at >= 0 { slice_str(tail, 0, at) } else { tail }
-            if sig_slot_to_pidx(callee_pnames, slot_s) == want_pidx {
+            if (if at >= 0 { sig_desc_slot_to_pidx(callee_pnames, sig_parse_call_desc(tgt + slice_str(tail, at, tail.length())), slot_s) } else { sig_slot_to_pidx(callee_pnames, slot_s) }) == want_pidx {
               let my_p = slice_str(edge, 0, g1)
               sig_push_unique_str(out, "$param:" + caller_fn + "~" + my_p)
             }
@@ -8580,11 +8564,12 @@ fn sig_fwd_edge_is_called(
   fdef_cb_targets : Map[String, Array[String]],
   fdef_pcalls : Map[String, Array[Int]],
 ) -> Bool {
-  let at = sig_find_char(slot_and_args, 64, 0)
+  let at = sig_find_arity_at(slot_and_args)
   let slot = if at >= 0 { slice_str(slot_and_args, 0, at) } else { slot_and_args }
+  let eff_slot = sig_fwd_edge_slot_key(tgt, slot_and_args, fn_key_idx, fn_pnames)
   if sig_target_calls_slot(
     tgt,
-    slot,
+    eff_slot,
     fn_keys,
     fn_key_idx,
     method_name_to_idxs,
@@ -8642,13 +8627,7 @@ fn sig_slot_matches_pidx(
   fn_key_idx : Map[String, Int],
   fn_pnames : Array[Array[String]],
 ) -> Bool {
-  if slot_key == want_pidx.to_string() {
-    return true
-  }
-  match fn_key_idx.get(fkey) {
-    Some(tidx) => sig_slot_to_pidx(fn_pnames[tidx], slot_key) == want_pidx
-    None => false
-  }
+  sig_slot_matches_pidx_impl(fkey, slot_key, want_pidx, fn_key_idx, fn_pnames)
 }
 
 ///|
@@ -8668,7 +8647,7 @@ fn sig_collect_call_effective_cbs(
 ) -> Unit {
   let mut i = 0
   while i < desc.cb_slots.length() {
-    out_slots.push(desc.cb_slots[i])
+    out_slots.push(sig_desc_cb_slot_key(desc, desc.cb_slots[i], fn_key_idx, fn_pnames))
     out_targets.push(desc.cb_targets[i])
     i = i + 1
   }
@@ -8682,9 +8661,10 @@ fn sig_collect_call_effective_cbs(
       let mut di = 0
       while di < didxs.length() {
         let d_id = didxs[di]
-        if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+        if sig_fdef_triggered_for(desc, fdef_fn[d_id], fdef_param_idx[d_id], fdef_param_name[d_id], fn_key_idx, fn_pnames) {
           let p_s = fdef_param_idx[d_id].to_string()
           let dkey = fdef_fn[d_id] + "|" + p_s
+          let slot_k = sig_fdef_slot_key(p_s, fdef_param_name[d_id], fdef_fn[d_id], fn_key_idx, fn_pnames, starts_with_str(desc.target, "."))
           let snap_len = out_slots.length()
           match fdef_cb_targets.get(dkey) {
             Some(dts) => {
@@ -8696,13 +8676,13 @@ fn sig_collect_call_effective_cbs(
                   let mut k = 0
                   while k < snap_len {
                     if sig_slot_matches_pidx(fdef_fn[d_id], out_slots[k], src_idx, fn_key_idx, fn_pnames) {
-                      out_slots.push(p_s)
+                      out_slots.push(slot_k)
                       out_targets.push(out_targets[k])
                     }
                     k = k + 1
                   }
                 } else {
-                  out_slots.push(p_s)
+                  out_slots.push(slot_k)
                   out_targets.push(dt)
                 }
                 j = j + 1
@@ -8749,6 +8729,7 @@ fn sig_target_has_any_ret_depth(
   if fn_any_ret_depth.length() == 0 {
     return false
   }
+  let (cname, slot) = sig_unwrap_m_slot(cname, slot)
   if starts_with_str(cname, ".") {
     match method_name_to_idxs.get(cname) {
       Some(tidxs) => {
@@ -8780,7 +8761,7 @@ fn sig_target_has_any_ret_depth(
 
 ///|
 fn sig_call_desc_target(raw : String) -> String {
-  let at_p = sig_find_char(raw, 64, 0)
+  let at_p = sig_find_arity_at(raw)
   let q_p = sig_find_char(raw, 63, 0)
   let end_p = if at_p >= 0 && (q_p < 0 || at_p < q_p) {
     at_p
@@ -9111,6 +9092,7 @@ fn sig_lookup_call_ret_depths(
   out_depths : Array[Int],
 ) -> Unit {
   let seen : Map[Int, Bool] = Map([])
+  let (cname, slot) = sig_unwrap_m_slot(cname, slot)
   if starts_with_str(cname, ".") {
     match method_name_to_idxs.get(cname) {
       Some(tidxs) => {

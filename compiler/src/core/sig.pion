@@ -5512,11 +5512,36 @@ fn sig_format_call_desc(
   bound : Map[String, Int],
   ctx : SigDepCtx,
 ) -> String {
+  sig_format_call_desc_mode(target, args, pos_base, bound, ctx, 0)
+}
+
+///|
+fn sig_format_call_desc_mode(
+  target : String,
+  args : Array[Expr],
+  pos_base : Int,
+  bound : Map[String, Int],
+  ctx : SigDepCtx,
+  pos_mode : Int,
+) -> String {
   let mut pos_count = pos_base
-  let mut named_opt : Option[Array[String]] = None
+  let mut named_opt : Option[Array[String]] = if pos_mode == 1 {
+    Some(["*"])
+  } else if pos_mode == 2 {
+    Some(["^"])
+  } else {
+    None
+  }
   let mut cb_bindings_opt : Option[Array[String]] = None
   let mut pending_fwd_pidx_opt : Option[Array[Int]] = None
   let mut pending_fwd_slot_opt : Option[Array[String]] = None
+  let mut pending_aux_opt : Option[Array[(Int, String, String)]] = None
+  let push_aux = fn(ak : Int, lhs : String, sk : String) -> Unit {
+    match pending_aux_opt {
+      Some(a) => a.push((ak, lhs, sk))
+      None => pending_aux_opt = Some([(ak, lhs, sk)])
+    }
+  }
   let mut i = 0
   while i < args.length() {
     let mut slot_key = ""
@@ -5578,10 +5603,7 @@ fn sig_format_call_desc(
                   }
                 }
                 if my_pidx >= 0 {
-                  sig_add_mut_param_fwd(
-                    ctx,
-                    sig_small_int_str(my_pidx) + "|" + target + "|" + slot_key,
-                  )
+                  push_aux(0, sig_small_int_str(my_pidx), slot_key)
                 } else if ctx.local_callables.length() == 0 {
                   skip_callable_extract = true
                 } else {
@@ -5598,30 +5620,27 @@ fn sig_format_call_desc(
                     Some(entry) => {
                       let psrcs = sig_entry_all_param_srcs(entry, ctx)
                       if psrcs.length() > 0 {
-                        sig_record_param_srcs_fwd(ctx, psrcs, target, slot_key)
                         let mut pi2 = 0
                         while pi2 < psrcs.length() {
                           let psrc = psrcs[pi2]
+                          push_aux(2, psrc, slot_key)
                           let sep = sig_find_char(psrc, 124, 0)
                           if sep > 0 && slice_str(psrc, 0, sep) != ctx.cur_fn_key {
-                            sig_push_unique_str(
-                              ctx.cb_param_fwds,
-                              psrc + "|" + target + "|" + slot_key,
-                            )
+                            push_aux(1, psrc, slot_key)
                           }
                           pi2 = pi2 + 1
                         }
                       }
                       if is_mut_arg && entry.slot_key != "" {
-                        sig_add_slot_mut_link(ctx, entry.slot_key + "|" + target + "|" + slot_key)
+                        push_aux(3, entry.slot_key, slot_key)
                       }
                       let mut ci2 = 0
                       while ci2 < entry.cslots.length() {
-                        sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|" + slot_key)
+                        push_aux(3, entry.cslots[ci2], slot_key)
                         ci2 = ci2 + 1
                       }
                       if entry.cslot_unknown {
-                        sig_link_all_cslots_mut(ctx, target, slot_key, false)
+                        push_aux(4, "0", slot_key)
                       }
                     }
                     None => skip_callable_extract = true
@@ -5639,27 +5658,22 @@ fn sig_format_call_desc(
             if rname != "" {
               let r_pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, rname)
               if r_pidx >= 0 {
-                sig_add_mut_param_fwd(
-                  ctx,
-                  sig_small_int_str(r_pidx) + "|" + target + "|" + slot_key,
-                )
+                push_aux(0, sig_small_int_str(r_pidx), slot_key)
               } else if ctx.local_callables.length() > 0 && sig_is_bound(bound, rname) {
                 match sig_local_callable_get_entry(bound, ctx, rname) {
                   Some(entry) => {
                     let psrcs = sig_entry_all_param_srcs(entry, ctx)
-                    if psrcs.length() > 0 {
-                      sig_record_param_srcs_fwd(ctx, psrcs, target, slot_key)
-                    }
+                    for ps in psrcs { push_aux(2, ps, slot_key) }
                     if is_mut_arg && entry.slot_key != "" {
-                      sig_add_slot_mut_link(ctx, entry.slot_key + "|" + target + "|" + slot_key)
+                      push_aux(3, entry.slot_key, slot_key)
                     }
                     let mut ci2 = 0
                     while ci2 < entry.cslots.length() {
-                      sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|" + slot_key)
+                      push_aux(3, entry.cslots[ci2], slot_key)
                       ci2 = ci2 + 1
                     }
                     if entry.cslot_unknown {
-                      sig_link_all_cslots_mut(ctx, target, slot_key, false)
+                      push_aux(4, "0", slot_key)
                     }
                   }
                   None => ()
@@ -5674,17 +5688,15 @@ fn sig_format_call_desc(
                 EClosure(_, _, _, _) => ()
                 _ => {
                   let aev = sig_eval_local_let_rhs(inner, bound, ctx)
-                  if aev.param_srcs.length() > 0 {
-                    sig_record_param_srcs_fwd(ctx, aev.param_srcs, target, slot_key)
-                  }
+                  for ps in aev.param_srcs { push_aux(2, ps, slot_key) }
                   let mut ci2 = 0
                   while ci2 < aev.cslots.length() {
                     sig_cslot_mark_dirty(ctx, aev.cslots[ci2])
-                    sig_add_slot_mut_link(ctx, aev.cslots[ci2] + "|" + target + "|" + slot_key)
+                    push_aux(3, aev.cslots[ci2], slot_key)
                     ci2 = ci2 + 1
                   }
                   if aev.cslot_unknown {
-                    sig_link_all_cslots_mut(ctx, target, slot_key, true)
+                    push_aux(4, "1", slot_key)
                   }
                 }
               }
@@ -5723,6 +5735,26 @@ fn sig_format_call_desc(
     i = i + 1
   }
   let pos_str = sig_small_int_str(pos_count)
+  match pending_aux_opt {
+    Some(aux) => {
+      let mut has_r = false
+      if pos_mode == 0 || pos_mode == 2 {
+        if named_opt is Some(ns) {
+          for na in ns { if na != "*" && na != "^" { has_r = true; break } }
+        }
+      }
+      for item in aux {
+        let (ak, lhs, sk) = item
+        let esk = if !sig_is_digits(sk) { sk } else if pos_mode == 1 { "@c*" + sk } else if pos_mode == 2 { if has_r { "@c^" + sk } else { "@c^" + pos_str + ":" + sk } } else if !has_r { "@c0" + pos_str + ":" + sk } else { sk }
+        if ak == 0 { sig_add_mut_param_fwd(ctx, lhs + "|" + target + "|" + esk) }
+        else if ak == 1 { sig_push_unique_str(ctx.cb_param_fwds, lhs + "|" + target + "|" + esk) }
+        else if ak == 2 { sig_record_param_src_fwd(ctx, lhs, target, esk) }
+        else if ak == 3 { sig_add_slot_mut_link(ctx, lhs + "|" + target + "|" + esk) }
+        else { sig_link_all_cslots_mut(ctx, target, esk, lhs == "1") }
+      }
+    }
+    None => ()
+  }
   if named_opt is None && cb_bindings_opt is None && pending_fwd_pidx_opt is None {
     return target + "@" + pos_str
   }
@@ -6008,7 +6040,7 @@ fn sig_record_recv_fwd_callp(
     return
   }
   let mut pos_count = 1
-  let mut named_opt : Option[Array[String]] = None
+  let mut named_opt : Option[Array[String]] = Some(["^"])
   let mut i = 0
   while i < args.length() {
     match args[i] {
@@ -6705,7 +6737,7 @@ fn sig_collect_expr_deps(
                     }
                     let mut lti = 0
                     while lti < entry.targets.length() {
-                      let desc = sig_format_call_desc(entry.targets[lti], args, 0, bound, ctx)
+                      let desc = sig_format_call_desc_mode(entry.targets[lti], args, 0, bound, ctx, 1)
                       if !calls.contains(desc) {
                         calls.set(desc, true)
                         call_list.push(desc)
@@ -6780,7 +6812,7 @@ fn sig_collect_expr_deps(
             }
             let mut cti = 0
             while cti < ctargets.length() {
-              let desc = sig_format_call_desc(ctargets[cti], args, 0, bound, ctx)
+              let desc = sig_format_call_desc_mode(ctargets[cti], args, 0, bound, ctx, 1)
               if !calls.contains(desc) {
                 calls.set(desc, true)
                 call_list.push(desc)
@@ -6862,7 +6894,7 @@ fn sig_collect_expr_deps(
             if !is_builtin_target && !ctx.param_noncallable.contains(recv_pidx) {
               sig_add_mut_param_fwd(
                 ctx,
-                sig_small_int_str(recv_pidx) + "|" + target + "|0",
+                sig_small_int_str(recv_pidx) + "|" + target + (if is_field_call { "|0" } else { "|@c^0" }),
               )
             }
             if blind_recv_write && !ctx.param_noncallable.contains(recv_pidx) {
@@ -6962,7 +6994,7 @@ fn sig_collect_expr_deps(
                 let mut has_outer_psrc = false
                 if psrcs.length() > 0 {
                   if !is_builtin_target {
-                    sig_record_param_srcs_fwd(ctx, psrcs, target, "0")
+                    sig_record_param_srcs_fwd(ctx, psrcs, target, if is_field_call { "0" } else { "@c^0" })
                     if !is_field_call {
                       let mut pi = 0
                       while pi < psrcs.length() {
@@ -6994,16 +7026,17 @@ fn sig_collect_expr_deps(
                   }
                 }
                 if !is_builtin_target {
+                  let rslot = if is_field_call { "0" } else { "@c^0" }
                   if entry.slot_key != "" {
-                    sig_add_slot_mut_link(ctx, entry.slot_key + "|" + target + "|0")
+                    sig_add_slot_mut_link(ctx, entry.slot_key + "|" + target + "|" + rslot)
                   }
                   let mut ci2 = 0
                   while ci2 < entry.cslots.length() {
-                    sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|0")
+                    sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|" + rslot)
                     ci2 = ci2 + 1
                   }
                   if entry.cslot_unknown {
-                    sig_link_all_cslots_mut(ctx, target, "0", true)
+                    sig_link_all_cslots_mut(ctx, target, rslot, true)
                   }
                 }
                 if !is_field_call &&
@@ -7046,7 +7079,7 @@ fn sig_collect_expr_deps(
                     sig_mark_param_srcs_direct_call(fp, ctx)
                     let mut fti = 0
                     while fti < ft.length() {
-                      let fdesc = sig_format_call_desc(ft[fti], args, 0, bound, ctx)
+                      let fdesc = sig_format_call_desc_mode(ft[fti], args, 0, bound, ctx, 1)
                       if !calls.contains(fdesc) {
                         calls.set(fdesc, true)
                         call_list.push(fdesc)
@@ -7069,7 +7102,7 @@ fn sig_collect_expr_deps(
                         Some(ft) => {
                           let mut fti = 0
                           while fti < ft.length() {
-                            let fdesc = sig_format_call_desc(ft[fti], args, 0, bound, ctx)
+                            let fdesc = sig_format_call_desc_mode(ft[fti], args, 0, bound, ctx, 1)
                             if !calls.contains(fdesc) {
                               calls.set(fdesc, true)
                               call_list.push(fdesc)
@@ -7088,12 +7121,13 @@ fn sig_collect_expr_deps(
                 }
               } else if sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, rname) < 0 {
                 exact_field_hit = true
-                let cf_desc = sig_format_call_desc(
+                let cf_desc = sig_format_call_desc_mode(
                   "cf?:" + rname + "." + mname + "#" + field_tf_key,
                   args,
                   0,
                   bound,
                   ctx,
+                  1,
                 )
                 if !calls.contains(cf_desc) {
                   calls.set(cf_desc, true)
@@ -7103,13 +7137,13 @@ fn sig_collect_expr_deps(
             _ => ()
           }
           if exact_field_hit {
-            let fw_desc = sig_format_call_desc("fw:" + field_tf_key, args, 0, bound, ctx)
+            let fw_desc = sig_format_call_desc_mode("fw:" + field_tf_key, args, 0, bound, ctx, 1)
             if !calls.contains(fw_desc) {
               calls.set(fw_desc, true)
               call_list.push(fw_desc)
             }
           } else {
-            let fp_desc = sig_format_call_desc("fp:" + field_tf_key, args, 0, bound, ctx)
+            let fp_desc = sig_format_call_desc_mode("fp:" + field_tf_key, args, 0, bound, ctx, 1)
             if !calls.contains(fp_desc) {
               calls.set(fp_desc, true)
               call_list.push(fp_desc)
@@ -7124,7 +7158,7 @@ fn sig_collect_expr_deps(
             }
             let mut rti = 0
             while rti < rtargets.length() {
-              let rdesc = sig_format_call_desc(rtargets[rti], args, 0, bound, ctx)
+              let rdesc = sig_format_call_desc_mode(rtargets[rti], args, 0, bound, ctx, 1)
               if !calls.contains(rdesc) {
                 calls.set(rdesc, true)
                 call_list.push(rdesc)
@@ -7146,12 +7180,12 @@ fn sig_collect_expr_deps(
         }
         if !exact_field_hit {
           let desc = if is_field_call {
-            sig_format_call_desc(target, args, 0, bound, ctx)
+            sig_format_call_desc_mode(target, args, 0, bound, ctx, 1)
           } else if is_builtin_target {
             sig_format_call_desc(target, args, 1, bound, ctx)
           } else {
             sig_append_recv_slot_bindings(
-              sig_format_call_desc(target, args, 1, bound, ctx),
+              sig_format_call_desc_mode(target, args, 1, bound, ctx, 2),
               recv,
               bound,
               ctx,
