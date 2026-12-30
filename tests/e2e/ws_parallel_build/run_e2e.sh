@@ -87,15 +87,6 @@ assert_ssa_empty() {
 }
 
 workspace_cases() {
-LOCK_HOLDER_PID=""
-cleanup() {
-  if [ -n "$LOCK_HOLDER_PID" ]; then
-    kill "$LOCK_HOLDER_PID" 2>/dev/null || true
-    wait "$LOCK_HOLDER_PID" 2>/dev/null || true
-  fi
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
 
 # --- Build diamond workspace fixture ---
 WS_D="$TMP_DIR/ws_diamond"
@@ -289,6 +280,166 @@ test "$("$TMP_DIR/a4_j1")" = "diamond=119"
 test "$("$TMP_DIR/a4_j4")" = "diamond=119"
 echo "Contract A.4 (public interface change): OK"
 
+# --- Contract A.10: Wasm32 PION_CACHE_MAX_KB=1 tight-budget regression (cold & partial-hit) ---
+if command -v node >/dev/null 2>&1; then
+  CAS_WM1="$TMP_DIR/cas_wmax1_j1"
+  CAS_WM4="$TMP_DIR/cas_wmax1_j4"
+  mkdir -p "$CAS_WM1" "$CAS_WM4"
+  PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/wm1_cold.wasm" "$WS_D/app"
+  PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/wm4_cold.wasm" "$WS_D/app"
+  cmp "$TMP_DIR/wm1_cold.wasm" "$TMP_DIR/wm4_cold.wasm"
+  test "$(node "$WASM_RT" "$TMP_DIR/wm4_cold.wasm")" = "diamond=119"
+  # Second build against the 1KB-evicted CAS (partial-hit / re-eviction path)
+  PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/wm1_re.wasm" "$WS_D/app"
+  PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/wm4_re.wasm" "$WS_D/app"
+  cmp "$TMP_DIR/wm1_re.wasm" "$TMP_DIR/wm4_re.wasm"
+  test "$(node "$WASM_RT" "$TMP_DIR/wm4_re.wasm")" = "diamond=119"
+  echo "Contract A.10 (Wasm32 PION_CACHE_MAX_KB=1 cold & partial-hit parity): OK"
+fi
+
+# --- Contract A.11: UTF-8 non-ASCII cache directory path parity ---
+CAS_U1="$TMP_DIR/同一目录/cas_utf8_1"
+CAS_U4="$TMP_DIR/同一目录/cas_utf8_4"
+mkdir -p "$CAS_U1" "$CAS_U4"
+PION_CACHE_DIR="$CAS_U1" "$PIONC" build --jobs 1 -o "$TMP_DIR/u_j1" "$WS_D/app"
+PION_CACHE_DIR="$CAS_U4" "$PIONC" build --jobs 4 -o "$TMP_DIR/u_j4" "$WS_D/app"
+assert_cas_parity "A.11-utf8-cache-dir" "$CAS_U1" "$CAS_U4"
+test "$("$TMP_DIR/u_j1")" = "diamond=119"
+test "$("$TMP_DIR/u_j4")" = "diamond=119"
+echo "Contract A.11 (UTF-8 non-ASCII cache dir parity): OK"
+
+# --- Contract A.12: SIGCHLD=SIG_IGN regression (graceful serial fallback, byte-identical Wasm32) ---
+if command -v node >/dev/null 2>&1; then
+  CAS_SIG4="$TMP_DIR/cas_sigchld_4"
+  mkdir -p "$CAS_SIG4"
+  # Reuse wm1_cold.wasm from A.10 (same mutated WS_D/app, --jobs 1 --target wasm32).
+  python3 -S - "$PIONC" "$CAS_SIG4" "$TMP_DIR/sig4.wasm" "$WS_D/app" <<'PY'
+import os, signal, subprocess, sys
+pionc, cas_dir, out_wasm, app_dir = sys.argv[1:5]
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas_dir
+p = subprocess.run([pionc, "build", "--jobs", "4", "--target", "wasm32", "-o", out_wasm, app_dir], env=env, capture_output=True, text=True)
+assert p.returncode == 0, f"FAIL [A.12 SIGCHLD=SIG_IGN]: rc={p.returncode}\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}"
+PY
+  cmp "$TMP_DIR/wm1_cold.wasm" "$TMP_DIR/sig4.wasm"
+  test "$(node "$WASM_RT" "$TMP_DIR/sig4.wasm")" = "diamond=119"
+  echo "Contract A.12 (SIGCHLD=SIG_IGN graceful fallback parity): OK"
+fi
+
+# --- Contract B.3: .gc.lock fail-closed (both stage creation and GC fail closed when .gc.lock is a directory) ---
+# Reuse CAS_U1 (read-only) from A.11 (same mutated WS_D/app, cold --jobs 1).
+CAS_FC4="$TMP_DIR/cas_gc_fc4"
+mkdir -p "$CAS_FC4/ws_stage/.gc.lock" "$CAS_FC4/ws_stage/.pion_ws.999999.0"
+: > "$CAS_FC4/ws_stage/.pion_ws.999999.0/.lock"
+printf 'preserve_me\n' > "$CAS_FC4/ws_stage/.pion_ws.999999.0/keep.txt"
+PION_CACHE_DIR="$CAS_FC4" "$PIONC" build --jobs 4 -o "$TMP_DIR/fc_j4" "$WS_D/app"
+assert_cas_parity "B.3-gc-lock-fail-closed" "$CAS_U1" "$CAS_FC4"
+test "$("$TMP_DIR/fc_j4")" = "diamond=119"
+test -f "$CAS_FC4/ws_stage/.pion_ws.999999.0/keep.txt"
+echo "Contract B.3 (.gc.lock fail-closed on stage create & GC, serial fallback parity): OK"
+
+# --- Contract C: Native CAS zero-byte ssa/ cleanup, Wasm32 ssa/ retention, concurrent temp-SSA safety & parallel c_sources ---
+
+# C.1: Native workspace cold build leaves 0 bytes in cas/ssa/ and hot rebuild hits 100% obj/
+CAS_C1="$TMP_DIR/cas_c1_nat"
+mkdir -p "$CAS_C1"
+PION_CACHE_DIR="$CAS_C1" "$PIONC" build --jobs 4 -o "$TMP_DIR/c1_cold" "$WS_D/app"
+assert_ssa_empty "C.1-native-ws-cold" "$CAS_C1"
+test "$(ls -1 "$CAS_C1/obj/"*.o | wc -l | tr -d ' ')" -ge 4
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_C1" "$PIONC" build --jobs 4 -o "$TMP_DIR/c1_hot" "$WS_D/app" 2>"$TMP_DIR/c1_hot.trace"
+assert_ssa_empty "C.1-native-ws-hot" "$CAS_C1"
+if grep -q '\[cas\] pkg=.* MISS ' "$TMP_DIR/c1_hot.trace"; then
+  echo "FAIL [C.1]: expected 100% CAS HIT on hot Native rebuild, got MISS:" >&2
+  cat "$TMP_DIR/c1_hot.trace" >&2
+  exit 1
+fi
+grep -q '\[cas\] pkg=app HIT ' "$TMP_DIR/c1_hot.trace"
+test "$("$TMP_DIR/c1_cold")" = "$("$TMP_DIR/c1_hot")"
+
+# C.2: Single-package single-file & multi-file Native builds leave 0 bytes in cas/ssa/
+CAS_C2S="$TMP_DIR/cas_c2_single"
+mkdir -p "$CAS_C2S"
+wf > "$TMP_DIR/c2_single.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  io_println(w, "c2_single_ok")
+  0
+}
+EOF
+PION_CACHE_DIR="$CAS_C2S" "$PIONC" build -o "$TMP_DIR/c2_single_bin" "$TMP_DIR/c2_single.pion"
+assert_ssa_empty "C.2-single-cold" "$CAS_C2S"
+PION_CACHE_DIR="$CAS_C2S" "$PIONC" build -o "$TMP_DIR/c2_single_bin2" "$TMP_DIR/c2_single.pion"
+assert_ssa_empty "C.2-single-hot" "$CAS_C2S"
+test "$("$TMP_DIR/c2_single_bin2")" = "c2_single_ok"
+
+CAS_C2M="$TMP_DIR/cas_c2_multi"
+mkdir -p "$CAS_C2M" "$TMP_DIR/c2_multi"
+wf > "$TMP_DIR/c2_multi/a.pion" <<'EOF'
+pub fn helper_a(x : Int) -> Int { x + 40 }
+EOF
+wf > "$TMP_DIR/c2_multi/b.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  io_println(w, "c2_multi=" + helper_a(2).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$CAS_C2M" "$PIONC" build --jobs 2 -o "$TMP_DIR/c2_multi_bin" "$TMP_DIR/c2_multi/a.pion" "$TMP_DIR/c2_multi/b.pion"
+assert_ssa_empty "C.2-multi-cold" "$CAS_C2M"
+PION_CACHE_DIR="$CAS_C2M" "$PIONC" build --jobs 2 -o "$TMP_DIR/c2_multi_bin2" "$TMP_DIR/c2_multi/a.pion" "$TMP_DIR/c2_multi/b.pion"
+assert_ssa_empty "C.2-multi-hot" "$CAS_C2M"
+test "$("$TMP_DIR/c2_multi_bin2")" = "c2_multi=42"
+
+# C.3: PION_KEEP_NATIVE_SSA=1 retains .ssa in cas/ssa/
+CAS_C3="$TMP_DIR/cas_c3_keep"
+mkdir -p "$CAS_C3"
+PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_C3" "$PIONC" build --jobs 4 -o "$TMP_DIR/c3_bin" "$WS_D/app"
+test "$(ls -1 "$CAS_C3/ssa/"*.ssa | wc -l | tr -d ' ')" -ge 4
+
+# C.4: Wasm32 still writes and hits cas/ssa/
+if command -v node >/dev/null 2>&1; then
+  CAS_C4="$TMP_DIR/cas_c4_wasm"
+  mkdir -p "$CAS_C4"
+  PION_CACHE_DIR="$CAS_C4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/c4_cold.wasm" "$WS_D/app"
+  test "$(ls -1 "$CAS_C4/ssa/"*.ssa | wc -l | tr -d ' ')" -ge 4
+  PION_TRACE_CAS=1 PION_CACHE_DIR="$CAS_C4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/c4_hot.wasm" "$WS_D/app" 2>"$TMP_DIR/c4_hot.trace"
+  grep -q '\[cas-wasm\] pkg=app HIT ' "$TMP_DIR/c4_hot.trace"
+  test "$(node "$WASM_RT" "$TMP_DIR/c4_hot.wasm")" = "$("$TMP_DIR/c1_cold")"
+fi
+
+# C.5: Two concurrent cold Native builds on the same shared CAS never delete each other's temp .ssa
+CAS_C5="$TMP_DIR/cas_c5_race"
+mkdir -p "$CAS_C5"
+PION_CACHE_DIR="$CAS_C5" "$PIONC" build --jobs 4 -o "$TMP_DIR/c5_p1" "$WS_D/app" &
+PID_C5_1=$!
+PION_CACHE_DIR="$CAS_C5" "$PIONC" build --jobs 4 -o "$TMP_DIR/c5_p2" "$WS_D/app" &
+PID_C5_2=$!
+wait "$PID_C5_1"
+wait "$PID_C5_2"
+assert_ssa_empty "C.5-concurrent-race" "$CAS_C5"
+test "$("$TMP_DIR/c5_p1")" = "$("$TMP_DIR/c5_p2")"
+
+echo "Contract C.1-C.5 (Native zero-byte ssa/ cleanup, PION_KEEP_NATIVE_SSA=1, Wasm32 ssa/ retention, concurrent temp-SSA race): OK"
+
+# --- Contract D.1: Overlapped background QBE workers build parity ---
+CAS_QOV1="$TMP_DIR/cas_qov_1"
+CAS_QOV4="$TMP_DIR/cas_qov_4"
+mkdir -p "$CAS_QOV1" "$CAS_QOV4"
+PION_CACHE_DIR="$CAS_QOV1" "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_j1" "$WS_D/app"
+PION_CACHE_DIR="$CAS_QOV4" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/qov_j4" "$WS_D/app"
+assert_cas_parity "D.1-qbe-overlap-build" "$CAS_QOV1" "$CAS_QOV4"
+test "$("$TMP_DIR/qov_j4")" = "diamond=119"
+}
+
+ws_aux_cases() {
+LOCK_HOLDER_PID=""
+cleanup() {
+  if [ -n "$LOCK_HOLDER_PID" ]; then
+    kill "$LOCK_HOLDER_PID" 2>/dev/null || true
+    wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 # --- Contract A.5: Legitimate empty .pionstub (pub generic fn) + empty .pionsig ---
 WS_E="$TMP_DIR/ws_empty_stub"
 mkdir -p "$WS_E/g1/src" "$WS_E/g2/src" "$WS_E/nopub/src" "$WS_E/app/src"
@@ -550,53 +701,6 @@ fi
 printf '%s' "$ERR_J4" | grep -q "aa_first"
 echo "Contract A.9 (dual error minimum topo-index arbitration): OK"
 
-# --- Contract A.10: Wasm32 PION_CACHE_MAX_KB=1 tight-budget regression (cold & partial-hit) ---
-if command -v node >/dev/null 2>&1; then
-  CAS_WM1="$TMP_DIR/cas_wmax1_j1"
-  CAS_WM4="$TMP_DIR/cas_wmax1_j4"
-  mkdir -p "$CAS_WM1" "$CAS_WM4"
-  PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/wm1_cold.wasm" "$WS_D/app"
-  PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/wm4_cold.wasm" "$WS_D/app"
-  cmp "$TMP_DIR/wm1_cold.wasm" "$TMP_DIR/wm4_cold.wasm"
-  test "$(node "$WASM_RT" "$TMP_DIR/wm4_cold.wasm")" = "diamond=119"
-  # Second build against the 1KB-evicted CAS (partial-hit / re-eviction path)
-  PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/wm1_re.wasm" "$WS_D/app"
-  PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/wm4_re.wasm" "$WS_D/app"
-  cmp "$TMP_DIR/wm1_re.wasm" "$TMP_DIR/wm4_re.wasm"
-  test "$(node "$WASM_RT" "$TMP_DIR/wm4_re.wasm")" = "diamond=119"
-  echo "Contract A.10 (Wasm32 PION_CACHE_MAX_KB=1 cold & partial-hit parity): OK"
-fi
-
-# --- Contract A.11: UTF-8 non-ASCII cache directory path parity ---
-CAS_U1="$TMP_DIR/同一目录/cas_utf8_1"
-CAS_U4="$TMP_DIR/同一目录/cas_utf8_4"
-mkdir -p "$CAS_U1" "$CAS_U4"
-PION_CACHE_DIR="$CAS_U1" "$PIONC" build --jobs 1 -o "$TMP_DIR/u_j1" "$WS_D/app"
-PION_CACHE_DIR="$CAS_U4" "$PIONC" build --jobs 4 -o "$TMP_DIR/u_j4" "$WS_D/app"
-assert_cas_parity "A.11-utf8-cache-dir" "$CAS_U1" "$CAS_U4"
-test "$("$TMP_DIR/u_j1")" = "diamond=119"
-test "$("$TMP_DIR/u_j4")" = "diamond=119"
-echo "Contract A.11 (UTF-8 non-ASCII cache dir parity): OK"
-
-# --- Contract A.12: SIGCHLD=SIG_IGN regression (graceful serial fallback, byte-identical Wasm32) ---
-if command -v node >/dev/null 2>&1; then
-  CAS_SIG4="$TMP_DIR/cas_sigchld_4"
-  mkdir -p "$CAS_SIG4"
-  # Reuse wm1_cold.wasm from A.10 (same mutated WS_D/app, --jobs 1 --target wasm32).
-  python3 -S - "$PIONC" "$CAS_SIG4" "$TMP_DIR/sig4.wasm" "$WS_D/app" <<'PY'
-import os, signal, subprocess, sys
-pionc, cas_dir, out_wasm, app_dir = sys.argv[1:5]
-signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-env = os.environ.copy()
-env["PION_CACHE_DIR"] = cas_dir
-p = subprocess.run([pionc, "build", "--jobs", "4", "--target", "wasm32", "-o", out_wasm, app_dir], env=env, capture_output=True, text=True)
-assert p.returncode == 0, f"FAIL [A.12 SIGCHLD=SIG_IGN]: rc={p.returncode}\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}"
-PY
-  cmp "$TMP_DIR/wm1_cold.wasm" "$TMP_DIR/sig4.wasm"
-  test "$(node "$WASM_RT" "$TMP_DIR/sig4.wasm")" = "diamond=119"
-  echo "Contract A.12 (SIGCHLD=SIG_IGN graceful fallback parity): OK"
-fi
-
 # --- Contract B.1: Dual external processes racing on shared CAS (FIFO start gate, zero sleep) ---
 CAS_RACE="$TMP_DIR/cas_race"
 mkdir -p "$CAS_RACE"
@@ -778,18 +882,6 @@ wait "$LOCK_HOLDER_PID" 2>/dev/null || true
 LOCK_HOLDER_PID=""
 echo "Contract B.2 (parent SIGKILL barrier, zero partial CAS, .lock-based stale stage GC + active kept): OK"
 
-# --- Contract B.3: .gc.lock fail-closed (both stage creation and GC fail closed when .gc.lock is a directory) ---
-# Reuse CAS_U1 (read-only) from A.11 (same mutated WS_D/app, cold --jobs 1).
-CAS_FC4="$TMP_DIR/cas_gc_fc4"
-mkdir -p "$CAS_FC4/ws_stage/.gc.lock" "$CAS_FC4/ws_stage/.pion_ws.999999.0"
-: > "$CAS_FC4/ws_stage/.pion_ws.999999.0/.lock"
-printf 'preserve_me\n' > "$CAS_FC4/ws_stage/.pion_ws.999999.0/keep.txt"
-PION_CACHE_DIR="$CAS_FC4" "$PIONC" build --jobs 4 -o "$TMP_DIR/fc_j4" "$WS_D/app"
-assert_cas_parity "B.3-gc-lock-fail-closed" "$CAS_U1" "$CAS_FC4"
-test "$("$TMP_DIR/fc_j4")" = "diamond=119"
-test -f "$CAS_FC4/ws_stage/.pion_ws.999999.0/keep.txt"
-echo "Contract B.3 (.gc.lock fail-closed on stage create & GC, serial fallback parity): OK"
-
 # --- Default threshold check: tiny packages stay in-process (no ws_stage created) and stay byte-identical ---
 CAS_DEF1="$TMP_DIR/cas_def1"
 CAS_DEF4="$TMP_DIR/cas_def4"
@@ -932,95 +1024,6 @@ test "$STUB_COLD_OUT" = "$(printf 'field=6 nl=10,esc=27,sq=39,bs=92,ds=27,ss=27,
 test "$STUB_COLD_OUT" = "$STUB_HOT_OUT"
 echo "Contract A.13 (cold vs hot .pionstub fidelity: ECall(EField), escapes, SForIn, SLetTuple, generic method & impl): OK"
 
-# --- Contract C: Native CAS zero-byte ssa/ cleanup, Wasm32 ssa/ retention, concurrent temp-SSA safety & parallel c_sources ---
-
-# C.1: Native workspace cold build leaves 0 bytes in cas/ssa/ and hot rebuild hits 100% obj/
-CAS_C1="$TMP_DIR/cas_c1_nat"
-mkdir -p "$CAS_C1"
-PION_CACHE_DIR="$CAS_C1" "$PIONC" build --jobs 4 -o "$TMP_DIR/c1_cold" "$WS_D/app"
-assert_ssa_empty "C.1-native-ws-cold" "$CAS_C1"
-test "$(ls -1 "$CAS_C1/obj/"*.o | wc -l | tr -d ' ')" -ge 4
-PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_C1" "$PIONC" build --jobs 4 -o "$TMP_DIR/c1_hot" "$WS_D/app" 2>"$TMP_DIR/c1_hot.trace"
-assert_ssa_empty "C.1-native-ws-hot" "$CAS_C1"
-if grep -q '\[cas\] pkg=.* MISS ' "$TMP_DIR/c1_hot.trace"; then
-  echo "FAIL [C.1]: expected 100% CAS HIT on hot Native rebuild, got MISS:" >&2
-  cat "$TMP_DIR/c1_hot.trace" >&2
-  exit 1
-fi
-grep -q '\[cas\] pkg=app HIT ' "$TMP_DIR/c1_hot.trace"
-test "$("$TMP_DIR/c1_cold")" = "$("$TMP_DIR/c1_hot")"
-
-# C.2: Single-package single-file & multi-file Native builds leave 0 bytes in cas/ssa/
-CAS_C2S="$TMP_DIR/cas_c2_single"
-mkdir -p "$CAS_C2S"
-wf > "$TMP_DIR/c2_single.pion" <<'EOF'
-pub fn main(w : World) -> Int {
-  io_println(w, "c2_single_ok")
-  0
-}
-EOF
-PION_CACHE_DIR="$CAS_C2S" "$PIONC" build -o "$TMP_DIR/c2_single_bin" "$TMP_DIR/c2_single.pion"
-assert_ssa_empty "C.2-single-cold" "$CAS_C2S"
-PION_CACHE_DIR="$CAS_C2S" "$PIONC" build -o "$TMP_DIR/c2_single_bin2" "$TMP_DIR/c2_single.pion"
-assert_ssa_empty "C.2-single-hot" "$CAS_C2S"
-test "$("$TMP_DIR/c2_single_bin2")" = "c2_single_ok"
-
-CAS_C2M="$TMP_DIR/cas_c2_multi"
-mkdir -p "$CAS_C2M" "$TMP_DIR/c2_multi"
-wf > "$TMP_DIR/c2_multi/a.pion" <<'EOF'
-pub fn helper_a(x : Int) -> Int { x + 40 }
-EOF
-wf > "$TMP_DIR/c2_multi/b.pion" <<'EOF'
-pub fn main(w : World) -> Int {
-  io_println(w, "c2_multi=" + helper_a(2).to_string())
-  0
-}
-EOF
-PION_CACHE_DIR="$CAS_C2M" "$PIONC" build --jobs 2 -o "$TMP_DIR/c2_multi_bin" "$TMP_DIR/c2_multi/a.pion" "$TMP_DIR/c2_multi/b.pion"
-assert_ssa_empty "C.2-multi-cold" "$CAS_C2M"
-PION_CACHE_DIR="$CAS_C2M" "$PIONC" build --jobs 2 -o "$TMP_DIR/c2_multi_bin2" "$TMP_DIR/c2_multi/a.pion" "$TMP_DIR/c2_multi/b.pion"
-assert_ssa_empty "C.2-multi-hot" "$CAS_C2M"
-test "$("$TMP_DIR/c2_multi_bin2")" = "c2_multi=42"
-
-# C.3: PION_KEEP_NATIVE_SSA=1 retains .ssa in cas/ssa/
-CAS_C3="$TMP_DIR/cas_c3_keep"
-mkdir -p "$CAS_C3"
-PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_C3" "$PIONC" build --jobs 4 -o "$TMP_DIR/c3_bin" "$WS_D/app"
-test "$(ls -1 "$CAS_C3/ssa/"*.ssa | wc -l | tr -d ' ')" -ge 4
-
-# C.4: Wasm32 still writes and hits cas/ssa/
-if command -v node >/dev/null 2>&1; then
-  CAS_C4="$TMP_DIR/cas_c4_wasm"
-  mkdir -p "$CAS_C4"
-  PION_CACHE_DIR="$CAS_C4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/c4_cold.wasm" "$WS_D/app"
-  test "$(ls -1 "$CAS_C4/ssa/"*.ssa | wc -l | tr -d ' ')" -ge 4
-  PION_TRACE_CAS=1 PION_CACHE_DIR="$CAS_C4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/c4_hot.wasm" "$WS_D/app" 2>"$TMP_DIR/c4_hot.trace"
-  grep -q '\[cas-wasm\] pkg=app HIT ' "$TMP_DIR/c4_hot.trace"
-  test "$(node "$WASM_RT" "$TMP_DIR/c4_hot.wasm")" = "$("$TMP_DIR/c1_cold")"
-fi
-
-# C.5: Two concurrent cold Native builds on the same shared CAS never delete each other's temp .ssa
-CAS_C5="$TMP_DIR/cas_c5_race"
-mkdir -p "$CAS_C5"
-PION_CACHE_DIR="$CAS_C5" "$PIONC" build --jobs 4 -o "$TMP_DIR/c5_p1" "$WS_D/app" &
-PID_C5_1=$!
-PION_CACHE_DIR="$CAS_C5" "$PIONC" build --jobs 4 -o "$TMP_DIR/c5_p2" "$WS_D/app" &
-PID_C5_2=$!
-wait "$PID_C5_1"
-wait "$PID_C5_2"
-assert_ssa_empty "C.5-concurrent-race" "$CAS_C5"
-test "$("$TMP_DIR/c5_p1")" = "$("$TMP_DIR/c5_p2")"
-
-echo "Contract C.1-C.5 (Native zero-byte ssa/ cleanup, PION_KEEP_NATIVE_SSA=1, Wasm32 ssa/ retention, concurrent temp-SSA race): OK"
-
-# --- Contract D.1: Overlapped background QBE workers build parity ---
-CAS_QOV1="$TMP_DIR/cas_qov_1"
-CAS_QOV4="$TMP_DIR/cas_qov_4"
-mkdir -p "$CAS_QOV1" "$CAS_QOV4"
-PION_CACHE_DIR="$CAS_QOV1" "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_j1" "$WS_D/app"
-PION_CACHE_DIR="$CAS_QOV4" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/qov_j4" "$WS_D/app"
-assert_cas_parity "D.1-qbe-overlap-build" "$CAS_QOV1" "$CAS_QOV4"
-test "$("$TMP_DIR/qov_j4")" = "diamond=119"
 }
 
 # C.10, C.10b, C.10c, D.2, and D.3 build their own workspaces and share no CAS with workspace_cases.
@@ -2205,8 +2208,8 @@ echo "Contract C.6-C.9 (parallel c_sources, downstream type error, pionc test an
 # ==============================================================================
 # Contract E: Persistent CoW fork() DAG worker pool (default thresholds, < 16 KB pkgs)
 # ==============================================================================
-WS_FP="$TMP_DIR/ws_fork_pool"
 fork_pool_cases() {
+WS_FP="$TMP_DIR/ws_fork_pool"
 mkdir -p "$WS_FP"
 python3 -S - "$WS_FP" <<'PY'
 import os, sys
@@ -2965,23 +2968,37 @@ fi
 
 }
 
-c_and_fork_cases() {
-  c_sources_and_ssa_cases
-  fork_pool_cases
-}
-
 # Run independent fixture groups with bounded concurrency (each gets its own
 # TMP_DIR and PION_CACHE_DIR). POSIX sh only; strict exit-code & log collection.
+usable_cpus() {
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    _cg=$(awk 'NR==1 && $1 != "max" && $2 > 0 { q=int($1/$2); if (q<1) q=1; print q }' /sys/fs/cgroup/cpu.max 2>/dev/null || true)
+    if [ -n "$_cg" ]; then
+      echo "$_cg"
+      return
+    fi
+  fi
+  if [ "$(uname -s)" = Darwin ]; then
+    /usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1
+  else
+    nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1
+  fi
+}
+
 run_groups() {
   if [ -n "${PION_E2E_GROUP_JOBS:-}" ]; then
     _rg_max="$PION_E2E_GROUP_JOBS"
   elif [ "$(uname -s)" = Darwin ]; then
-    _rg_cpus="$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)"
-    _rg_max=2
+    _rg_cpus="$(usable_cpus)"
+    _rg_max=4
     [ "$_rg_cpus" -lt "$_rg_max" ] && _rg_max="$_rg_cpus"
   else
-    _rg_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
-    _rg_max=2
+    _rg_cpus="$(usable_cpus)"
+    if [ "$_rg_cpus" -ge 6 ]; then
+      _rg_max=3
+    else
+      _rg_max=2
+    fi
     [ "$_rg_cpus" -lt "$_rg_max" ] && _rg_max="$_rg_cpus"
   fi
   [ "$_rg_max" -ge 1 ] || _rg_max=1
@@ -3059,7 +3076,7 @@ run_groups() {
   return "$_rg_rc"
 }
 
-run_groups workspace_cases d4_cases hermetic_cases c_and_fork_cases c10_and_d23_cases
+run_groups workspace_cases hermetic_cases d4_cases ws_aux_cases fork_pool_cases c10_and_d23_cases c_sources_and_ssa_cases
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation + dynamic non-direct-obj work-stealing + multi-process cold CAS & cwd-agnostic Wasm32 parity): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C, Contract D & Contract E)"

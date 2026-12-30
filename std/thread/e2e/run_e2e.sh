@@ -48,6 +48,68 @@ esac
 RT="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 [ -s "$RT" ] || fail "no runtime archive at $RT (set PION_RT_LIB)"
 
+usable_cpus() {
+  if [ -n "${PION_E2E_GROUP_JOBS:-}" ]; then
+    echo "$PION_E2E_GROUP_JOBS"
+    return
+  fi
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    _cg=$(awk 'NR==1 && $1 != "max" && $2 > 0 { q=int($1/$2); if (q<1) q=1; print q }' /sys/fs/cgroup/cpu.max 2>/dev/null || true)
+    if [ -n "$_cg" ]; then
+      echo "$_cg"
+      return
+    fi
+  fi
+  if [ "$OS" = Darwin ]; then
+    /usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1
+  else
+    nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-1}"
+  fi
+}
+
+# bg_pool_run <tag> <max_jobs> <cmd...>: bounded background execution with
+# per-task log and explicit exit-code file (POSIX sh; never swallows set -e).
+_bp_pids=""
+_bp_tags=""
+_bp_running=0
+_bp_rc=0
+_bp_reap_one() {
+  set -- $_bp_pids
+  _b_pid=$1; shift; _bp_pids="$*"
+  set -- $_bp_tags
+  _b_tag=$1; shift; _bp_tags="$*"
+  _b_st=0
+  wait "$_b_pid" || _b_st=$?
+  _bp_running=$((_bp_running - 1))
+  _b_code=$(cat "$TMP_DIR/bp_${_b_tag}.rc" 2>/dev/null || echo missing)
+  if [ "$_b_st" -ne 0 ] || [ "$_b_code" != 0 ]; then
+    cat "$TMP_DIR/bp_${_b_tag}.log" >&2 2>/dev/null || true
+    _bp_rc=1
+  fi
+}
+_bp_cleanup() {
+  for _p in $_bp_pids; do kill "$_p" 2>/dev/null || true; done
+  for _p in $_bp_pids; do wait "$_p" 2>/dev/null || true; done
+}
+bg_pool_run() {
+  _b_tag=$1; _b_max=$2; shift 2
+  while [ "$_bp_running" -ge "$_b_max" ]; do _bp_reap_one; done
+  (
+    set -eu
+    _rcf="$TMP_DIR/bp_${_b_tag}.rc"
+    trap 'echo $? > "$_rcf"' EXIT
+    trap 'exit 1' HUP INT TERM
+    "$@"
+  ) >"$TMP_DIR/bp_${_b_tag}.log" 2>&1 &
+  _bp_pids="${_bp_pids:+$_bp_pids }$!"
+  _bp_tags="${_bp_tags:+$_bp_tags }$_b_tag"
+  _bp_running=$((_bp_running + 1))
+}
+bg_pool_wait() {
+  while [ "$_bp_running" -gt 0 ]; do _bp_reap_one; done
+  [ "$_bp_rc" -eq 0 ] || fail "parallel step failed"
+}
+
 "$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libhost.a" "$E2E_DIR/lib"
 
 # link <name> <runtime archive> <cc flags...>: <name>.exe and <name>_refuse.exe
@@ -143,6 +205,16 @@ exits3() {
   [ "$_rc" = 3 ] && [ -z "$_out" ] || fail "$_exe $*: exit $_rc: $_out"
 }
 
+refuse_ok() {
+  _out=$("$TMP_DIR/$1_refuse.exe" 2>&1 | tr -d '\r') || true
+  [ "$_out" = "refused ok" ] || fail "$1 refuse: $_out"
+}
+
+pool_refuse_ok() {
+  _out=$("$TMP_DIR/pool_$1_refuse.exe" 2>&1 | tr -d '\r') || true
+  [ "$_out" = "pool refuse ok" ] || fail "pool $1 refuse: $_out"
+}
+
 # Everything but the panics, with n threads or rounds.
 modes() {
   ok "$1" churn "$2"
@@ -150,18 +222,28 @@ modes() {
   ok "$1" detached "$3"
   exits3 "$1" running
   exits3 "$1" busy 4
-  _out=$("$TMP_DIR/$1_refuse.exe" 2>&1 | tr -d '\r') || true
-  [ "$_out" = "refused ok" ] || fail "$1 refuse: $_out"
+  refuse_ok "$1"
 }
 
 run_host_tests() {
 echo "=== [1/6] a C host ==="
-link plain "$RT"
+_ht_cpus=$(usable_cpus)
+if [ "$_ht_cpus" -ge 2 ] && { [ "$OS" = Linux ] || [ "$OS" = Darwin ]; }; then
+  (
+    _bp_pids=""; _bp_tags=""; _bp_running=0; _bp_rc=0
+    trap '_bp_cleanup' HUP INT TERM
+    bg_pool_run plain_link 2 link plain "$RT"
+    bg_pool_run plain_pool_link 2 pool_link plain "$RT"
+    bg_pool_wait
+  )
+else
+  link plain "$RT"
+  pool_link plain "$RT"
+fi
 # A start that leaves the switch to the new thread fails about every second
 # run of `churn`.
 for _ in 1 2 3 4 5 6 7 8 9 10; do ok plain churn 100000; done
 modes plain 100000 200
-pool_link plain "$RT"
 pool_modes plain 33 100
 
 echo "=== [2/6] joins that cannot be ==="
@@ -896,27 +978,85 @@ san() {
     return 1
   fi
   [ "$_rc" = 0 ] || fail "san-rt.sh $1 (exit $_rc)"
-  link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
-  modes "$1" 20000 50
-  pool_link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
-  pool_modes "$1" 22 40
+  _sn_cpus=$(usable_cpus)
+  _sn_jobs=4
+  [ "$_sn_cpus" -lt "$_sn_jobs" ] && _sn_jobs="$_sn_cpus"
+  [ "$_sn_jobs" -ge 1 ] || _sn_jobs=1
+  if [ "$_sn_jobs" -ge 2 ] && { [ "$OS" = Linux ] || [ "$OS" = Darwin ]; }; then
+    (
+      _bp_pids=""; _bp_tags=""; _bp_running=0; _bp_rc=0
+      trap '_bp_cleanup' HUP INT TERM
+      bg_pool_run "${1}_link" 2 link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
+      bg_pool_run "${1}_pool_link" 2 pool_link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
+      bg_pool_wait
+    )
+    # Run the three ~2s exit=3 checks first alongside the fast checks so TSan
+    # exit waits overlap instead of stacking serially.
+    (
+      _bp_pids=""; _bp_tags=""; _bp_running=0; _bp_rc=0
+      trap '_bp_cleanup' HUP INT TERM
+      bg_pool_run "${1}_running" "$_sn_jobs" exits3 "$1" running
+      bg_pool_run "${1}_busy" "$_sn_jobs" exits3 "$1" busy 4
+      bg_pool_run "${1}_pool_exitbusy" "$_sn_jobs" pool_exits3 "$1" exit-busy 4
+      bg_pool_run "${1}_churn" "$_sn_jobs" ok "$1" churn 20000
+      bg_pool_run "${1}_restart" "$_sn_jobs" ok "$1" restart
+      bg_pool_run "${1}_detached" "$_sn_jobs" ok "$1" detached 50
+      bg_pool_run "${1}_refuse" "$_sn_jobs" refuse_ok "$1"
+      bg_pool_run "${1}_pool_basic" "$_sn_jobs" pool_ok "$1" basic 200
+      bg_pool_run "${1}_pool_rejected" "$_sn_jobs" pool_ok "$1" rejected 50
+      bg_pool_run "${1}_pool_race" "$_sn_jobs" pool_ok "$1" race 22 40
+      bg_pool_run "${1}_pool_reuse" "$_sn_jobs" pool_ok "$1" reuse 20 8
+      if [ "$OS" = Linux ]; then
+        bg_pool_run "${1}_pool_ref0" "$_sn_jobs" pool_ok "$1" refuse 0 20 4 4
+        bg_pool_run "${1}_pool_ref2" "$_sn_jobs" pool_ok "$1" refuse 2 20 4 4
+        bg_pool_run "${1}_pool_ref4" "$_sn_jobs" pool_ok "$1" refuse 4 20 4 4
+        bg_pool_run "${1}_pool_ref5" "$_sn_jobs" pool_ok "$1" refuse 5 20 4 4
+      else
+        bg_pool_run "${1}_pool_ref" "$_sn_jobs" pool_refuse_ok "$1"
+      fi
+      bg_pool_wait
+    )
+  else
+    link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
+    modes "$1" 20000 50
+    pool_link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
+    pool_modes "$1" 22 40
+  fi
 }
 
-# Start TSan alone immediately (often builds libpionrt_thread.a from scratch) alongside
-# host/pool/panics/ulimit/stress, Send/private checks, CPU profile, and ASan/LSan.
-# All outputs and temp files are disjoint; ulimit -v stays confined to lane 1.
+# Start independent lanes after building read-only libhost.a:
+# - TSan (link+pool_link and modes/pool_modes overlapped internally)
+# - host/pool/panics/ulimit/stress + Send/private checks (isolated CAS)
+# - CPU profile (main + early sharing its own CAS) + ASan/LSan
+# All outputs and temp files are disjoint; ulimit -v stays confined to lane_host.
+_th_cpus=$(usable_cpus)
+_lane_pids=""
+_lane_rc=0
+_lane_cleanup() {
+  for _p in $_lane_pids; do kill "$_p" 2>/dev/null || true; done
+  for _p in $_lane_pids; do wait "$_p" 2>/dev/null || true; done
+}
+trap '_lane_cleanup; rm -rf "$TMP_DIR"' EXIT
+trap '_lane_cleanup; exit 1' HUP INT TERM
+
 (
+  set -eu
   echo "=== [6/6a] TSan ==="
   san thread "${PION_RT_TSAN_LIB:-${PION_TSAN_RT_LIB:-}}" || true
 ) > "$TMP_DIR/lane_tsan.log" 2>&1 &
 _lane_tsan=$!
+_lane_pids="$_lane_tsan"
+
 (
+  set -eu
+  mkdir -p "$TMP_DIR/cas_check"
   run_host_tests
-  run_check_tests
-  echo "=== [6/6b] CPU profile, ASan ==="
-  prof "started in main" main
-  # The main thread is in multi-threaded mode before the profiler starts.
-  PROF_EARLY=1 prof "switched by a constructor" early
+  PION_CACHE_DIR="$TMP_DIR/cas_check" run_check_tests
+) > "$TMP_DIR/lane_host.log" 2>&1 &
+_lane_host=$!
+_lane_pids="$_lane_pids $_lane_host"
+
+run_asan_lane() {
   if san address "${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}" && [ "$LSAN" = 1 ]; then
     _rc=0
     _out=$("$TMP_DIR/address.exe" dropped 10 2>&1) || _rc=$?
@@ -926,12 +1066,50 @@ _lane_tsan=$!
       *) fail "dropped: exit $_rc: $_out" ;;
     esac
   fi
-) > "$TMP_DIR/lane_main.log" 2>&1 &
-_lane_main=$!
-_lanes_rc=0
-wait "$_lane_main" || _lanes_rc=1
-wait "$_lane_tsan" || _lanes_rc=1
-cat "$TMP_DIR/lane_main.log" "$TMP_DIR/lane_tsan.log"
-[ "$_lanes_rc" = 0 ] || exit 1
+}
+
+if [ "$_th_cpus" -ge 3 ]; then
+  (
+    set -eu
+    echo "=== [6/6b] CPU profile ==="
+    prof "started in main" main
+    # The main thread is in multi-threaded mode before the profiler starts.
+    PROF_EARLY=1 prof "switched by a constructor" early
+  ) > "$TMP_DIR/lane_prof.log" 2>&1 &
+  _lane_prof=$!
+  _lane_pids="$_lane_pids $_lane_prof"
+  (
+    set -eu
+    echo "=== [6/6c] ASan ==="
+    run_asan_lane
+  ) > "$TMP_DIR/lane_asan.log" 2>&1 &
+  _lane_asan=$!
+  _lane_pids="$_lane_pids $_lane_asan"
+  wait "$_lane_host" || _lane_rc=1
+  wait "$_lane_prof" || _lane_rc=1
+  wait "$_lane_asan" || _lane_rc=1
+  wait "$_lane_tsan" || _lane_rc=1
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap - HUP INT TERM
+  cat "$TMP_DIR/lane_host.log" "$TMP_DIR/lane_prof.log" "$TMP_DIR/lane_asan.log" "$TMP_DIR/lane_tsan.log"
+else
+  (
+    set -eu
+    echo "=== [6/6b] CPU profile, ASan ==="
+    prof "started in main" main
+    # The main thread is in multi-threaded mode before the profiler starts.
+    PROF_EARLY=1 prof "switched by a constructor" early
+    run_asan_lane
+  ) > "$TMP_DIR/lane_main.log" 2>&1 &
+  _lane_main=$!
+  _lane_pids="$_lane_pids $_lane_main"
+  wait "$_lane_host" || _lane_rc=1
+  wait "$_lane_main" || _lane_rc=1
+  wait "$_lane_tsan" || _lane_rc=1
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap - HUP INT TERM
+  cat "$TMP_DIR/lane_host.log" "$TMP_DIR/lane_main.log" "$TMP_DIR/lane_tsan.log"
+fi
+[ "$_lane_rc" = 0 ] || exit 1
 
 echo "std/thread e2e ok"

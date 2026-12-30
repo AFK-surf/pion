@@ -37,7 +37,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -474,17 +474,41 @@ def cases_ncalls(header):
 SEH_PROC = re.compile(rb'^[ \t\v\f\r]*\.seh_proc ', re.M)
 
 
+def usable_cpus():
+    if os.environ.get('PION_E2E_GROUP_JOBS'):
+        try:
+            return max(1, int(os.environ['PION_E2E_GROUP_JOBS']))
+        except ValueError:
+            pass
+    n = os.cpu_count() or 1
+    if hasattr(os, 'sched_getaffinity'):
+        try:
+            n = min(n, len(os.sched_getaffinity(0)))
+        except OSError:
+            pass
+    try:
+        with open('/sys/fs/cgroup/cpu.max', 'r') as f:
+            parts = f.readline().split()
+            if len(parts) == 2 and parts[0] != 'max':
+                quota, period = int(parts[0]), int(parts[1])
+                if period > 0:
+                    n = min(n, max(1, quota // period))
+    except (OSError, ValueError):
+        pass
+    return max(1, n)
+
+
 def static(p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, run):
-    jobs = min(os.cpu_count() or 1, 4)
+    jobs = min(usable_cpus(), 4)
     pool = ThreadPoolExecutor(max_workers=jobs)
     try:
-        _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, run)
+        _static(pool, jobs, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, run)
     finally:
         # A failure leaves no queued QBE / pionc run behind (running ones finish).
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, run):
+def _static(pool, jobs, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, run):
     j = lambda *a: os.path.join(tmp, *a)  # noqa: E731
 
     def q(args, label):
@@ -667,15 +691,13 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
     # 3. joined: every amd64_win function of the benchmarks and the seed passes
     # check_frames.py, and pionc's MSVC / MinGW text. Start section 4's
     # sanitized QBE replay as soon as its 4 inputs are ready so it overlaps
-    # with seed check_frames and clang assembly.
+    # with seed check_frames and clang assembly. Run the two large seed
+    # check_frames.py checks as separate OS processes (bypassing Python's GIL)
+    # as soon as each qbe seed run finishes.
     f_san = []
+    seed_procs = []
     try:
         f_clang = None
-        if run_seed:
-            f_seed_seh.result()
-            if clang:
-                f_clang = pool.submit(proc, [clang, '-target', 'x86_64-pc-windows-msvc', '-c', j('seed.winseh.s'),
-                                             '-o', j('seed.winseh.obj')], 'clang assemble seed.winseh.s')
         bench_s = [f.result() for f in f_benches]
         if san_qbe:
             san_env = dict(os.environ,
@@ -695,18 +717,44 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
             tasks = [(i, inp, opts) for i, (inp, opts) in enumerate((inp, opts) for inp in inputs for opts in SAN_ROUTES)]
             assert len(tasks) == 32, f'expected 32 replay tasks, got {len(tasks)}'
             f_san = [pool.submit(san_one, qbe, san_qbe, tmp, san_env, pre_refs, t) for t in tasks]
-        f_seed_chk = []
         if run_seed:
-            f_seed_chk.append(pool.submit(check_frames.run_args, [j('seed.winseh.s'), os.devnull], True))
+            pending_seeds = {f_seed_seh: (j('seed.winseh.s'), True), f_seed: (j('seed.win.s'), False)}
+            def spawn_seed_chk(asm_path, seh):
+                cmd = [sys.executable, '-SE', os.path.join(HERE, 'check_frames.py'), asm_path, os.devnull]
+                if seh:
+                    cmd.append('--seh')
+                return (asm_path, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            if jobs >= 2:
+                while pending_seeds:
+                    done_futs, _ = futures_wait(pending_seeds.keys(), return_when=FIRST_COMPLETED)
+                    for df in done_futs:
+                        asm_path, seh = pending_seeds.pop(df)
+                        df.result()
+                        if seh and clang:
+                            f_clang = pool.submit(proc, [clang, '-target', 'x86_64-pc-windows-msvc', '-c', asm_path,
+                                                         '-o', j('seed.winseh.obj')], 'clang assemble seed.winseh.s')
+                        seed_procs.append(spawn_seed_chk(asm_path, seh))
+            else:
+                f_seed_seh.result()
+                if clang:
+                    f_clang = pool.submit(proc, [clang, '-target', 'x86_64-pc-windows-msvc', '-c', j('seed.winseh.s'),
+                                                 '-o', j('seed.winseh.obj')], 'clang assemble seed.winseh.s')
+                check_frames.run_args([j('seed.winseh.s'), os.devnull], True)
+                f_seed.result()
+                check_frames.run_args([j('seed.win.s'), os.devnull], False)
         for ws in bench_s:
             check_frames.run_args([ws, os.devnull], False)
-        if run_seed:
-            f_seed.result()
-            f_seed_chk.append(pool.submit(check_frames.run_args, [j('seed.win.s'), os.devnull], False))
-            for f in f_seed_chk:
-                f.result()
-            if f_clang is not None:
-                f_clang.result()
+        for asm_path, sp in seed_procs:
+            out, err = sp.communicate()
+            if sp.returncode != 0:
+                if out:
+                    sys.stderr.write(out)
+                if err:
+                    sys.stderr.write(err)
+                fail(f'seed amd64_win check_frames failed for {os.path.basename(asm_path)}')
+        seed_procs.clear()
+        if f_clang is not None:
+            f_clang.result()
     except check_frames.CheckError as e:
         sys.stderr.write(f'{e}\n')
         fail('benchmarks + seed amd64_win checks')
@@ -714,6 +762,14 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
         if e.code not in (0, None):
             fail('benchmarks + seed amd64_win checks')
         raise
+    finally:
+        for _asm_path, sp in seed_procs:
+            if sp.poll() is None:
+                try:
+                    sp.kill()
+                except OSError:
+                    pass
+                sp.wait()
     for f in f_abi:
         f.result()
     if not SEH_PROC.search(read(j('msvc.s'))):
