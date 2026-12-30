@@ -824,7 +824,7 @@ BODY_READS = {
               "check_async_decl": 2},
     # `body_skip.pion`: the way to a body that was left out, and the row it is left out by,
     # which follows from the text of its file.
-    "door": {"body_at": 5, "body_size": 3, "body_row": 1, "body_may_skip": 3, "bodies_read": 2},
+    "door": {"body_at": 5, "test_body_at": 5, "body_size": 3, "body_row": 3, "body_may_skip": 3, "bodies_read": 3},
     # Only for Lean.
     "lean": {"sm_collect": 1, "lg_lower_fn": 1, "llbc_build": 2, "lg_propagate_all_eq_tparams": 1},
 }
@@ -878,7 +878,7 @@ def check_body_reads(files: dict) -> list:
                 n -= len(re.findall(rf"(?<![\w.]){arm}\.body\b", body))
             if n and fn in allowed and fn not in BODY_FIELD:
                 errs.append(f"[body-reads] {path}: {fn} reads the field `body`, which a build may have left out; call body_at")
-            n += len(re.findall(r"\bbody_at\(", body))
+            n += len(re.findall(r"\b(?:test_)?body_at\(", body))
             if n:
                 reads[fn] = reads.get(fn, 0) + n
             n = len(BODY_CACHE_RE.findall(body))

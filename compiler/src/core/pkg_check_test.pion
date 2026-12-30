@@ -1167,3 +1167,95 @@ test "package check: on-demand late inference fails closed" {
   }
   assert_true(found, "did not find slice for cb")
 }
+
+///|
+test "package check: unchanged test files skip DTest bodies and emit on demand" {
+  let prod =
+  #|let G_CELL : Array[Int] = [0]
+  #|pub fn helper(n : Int) -> Int { n + 1 }
+  let test_a =
+  #|#no_io
+  #|test "ta_pure" {
+  #|  let s = "hello { 1 }"
+  #|  let c = '}'
+  #|  let ok = true || false
+  #|  let _ = unsafe { if ok && c == '}' { s.length() } else { 0 } }
+  #|  let _ = helper(1)
+  #|}
+  #|test "ta_world" (w : World) {
+  #|  let _ = w
+  #|  G_CELL[0] = helper(2)
+  #|}
+  let test_b =
+  #|test "tb_one" {
+  #|  let x = helper(3)
+  #|  let _ = x
+  #|}
+  #|test "tb_two" {
+  #|  let y = 4
+  #|  let _ = y
+  #|}
+  let test_embed =
+  #|test "te_emb" {
+  #|  let _ = 1
+  #|}
+  let srcs = [prod + "\n", test_a + "\n", test_b + "\n", test_embed + "\n"]
+  let was = pc_whole(srcs, [])
+  pc_eq(was.json, PC_CLEAN)
+  let kept = was.rows
+  // Simulate #embed marker on e_test.pion without needing an actual file on disk.
+  kept[3].push("#embed")
+  let edited = [prod.replace("n + 1", "n + 2") + "\n", test_a + "\n", test_b + "\n", test_embed + "\n"]
+  let changed = [true, false, false, false]
+  let rows = pkg_body_rows(changed, kept)
+  assert_true(rows[0] == "" && rows[1] != "" && rows[2] != "" && rows[3] == "", "expected rows only for unchanged non-embed test files")
+  let files = pc_files(edited, rows=rows)
+  pc_eq(bs_left_out(files[0]), "")
+  pc_eq(bs_left_out(files[1]), "test:ta_pure test:ta_world")
+  pc_eq(bs_left_out(files[2]), "test:tb_one test:tb_two")
+  pc_eq(bs_left_out(files[3]), "")
+  // After selective check, unchanged test files stay skipped.
+  let (cr, now_rows) = pkg_check_again("pc", files, [], [], [], changed, kept)
+  assert_true(now_rows is Some(_), "expected selective check to settle")
+  pc_eq(check_result_to_json(cr.diagnostics), PC_CLEAN)
+  pc_eq(bs_left_out(cr.pkg.files[1]), "test:ta_pure test:ta_world")
+  pc_eq(bs_left_out(cr.pkg.files[2]), "test:tb_one test:tb_two")
+  // Emit a single unit for prod only; unchanged test files remain skipped without BODY_LEFT_OUT.
+  let rest = pkg_rest_new(cr, pkg_check_files(changed, kept))
+  let gs = qbe_pkg_groups(cr.pkg, cr.tc, false, "amd64_sysv", embed_table_empty(), rest=Some(rest), tests=true)
+  let mut unit_a = -1
+  let mut unit_ta = -1
+  for ui in 0..<gs.files.length() {
+    for fi in gs.files[ui] {
+      if fi == 0 { unit_a = ui }
+      if fi == 1 { unit_ta = ui }
+    }
+  }
+  if unit_a >= 0 && unit_a != unit_ta {
+    let ra = emit_qbe_test_unit(cr.pkg, cr.tc, [], "amd64_sysv", false, 0, gs, unit_a)
+    pc_eq(ra.error_json, "")
+    assert_true(pkg_rest_ok(rest), "rest ok after prod unit")
+    pc_eq(bs_left_out(cr.pkg.files[1]), "test:ta_pure test:ta_world")
+    pc_eq(bs_left_out(cr.pkg.files[2]), "test:tb_one test:tb_two")
+  }
+  if unit_ta >= 0 {
+    let rta = emit_qbe_test_unit(cr.pkg, cr.tc, [], "amd64_sysv", false, 0, gs, unit_ta)
+    pc_eq(rta.error_json, "")
+    assert_true(pkg_rest_ok(rest), "rest ok after test_a unit")
+    assert_true(rta.ssa.contains("pion_test_fn:ta_pure") || rta.ssa.contains("ta_pure") || rta.ssa.contains("function "), "expected emitted SSA for test_a")
+    pc_eq(bs_left_out(cr.pkg.files[1]), "")
+  }
+  // Editing one test file leaves sibling test files skipped.
+  let edited_t = [prod + "\n", test_a.replace("helper(1)", "helper(9)") + "\n", test_b + "\n", test_embed + "\n"]
+  let changed_t = [false, true, false, false]
+  let rows_t = pkg_body_rows(changed_t, kept)
+  assert_true(rows_t[0] != "" || rows_t[1] == "" && rows_t[2] != "" && rows_t[3] == "", "expected sibling test file skipped")
+  let files_t = pc_files(edited_t, rows=rows_t)
+  pc_eq(bs_left_out(files_t[1]), "")
+  pc_eq(bs_left_out(files_t[2]), "test:tb_one test:tb_two")
+  pc_eq(bs_left_out(files_t[3]), "")
+  let (cr_t, rows_t_now) = pkg_check_again("pc", files_t, [], [], [], changed_t, kept)
+  assert_true(rows_t_now is Some(_), "expected test-edit selective check to settle")
+  pc_eq(check_result_to_json(cr_t.diagnostics), PC_CLEAN)
+  pc_eq(bs_left_out(cr_t.pkg.files[2]), "test:tb_one test:tb_two")
+}

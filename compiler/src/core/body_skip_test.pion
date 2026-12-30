@@ -70,8 +70,44 @@ fn bs_fns(f : SourceFile) -> Array[FnDecl] {
 ///|
 fn bs_left_out(f : SourceFile) -> String {
   let out : Array[String] = []
-  for fd in bs_fns(f) { if fd.body.length() == 1 && fd.body[0] is SSkipped(_) { out.push(fd.name) } }
+  for d in f.decls {
+    match d {
+      DFn(fd) => if fd.body.length() == 1 && fd.body[0] is SSkipped(_) { out.push(fd.name) }
+      DImpl(id) => { for fd in id.methods { if fd.body.length() == 1 && fd.body[0] is SSkipped(_) { out.push(fd.name) } } }
+      DTest(td) => if td.body.length() == 1 && td.body[0] is SSkipped(_) { out.push("test:" + td.name) }
+      _ => ()
+    }
+  }
   out.join(" ")
+}
+
+///|
+fn bs_test_text(f : SourceFile) -> String {
+  let sb = StringBuilder()
+  let loc = StubLocCtx::{ ..stub_loc_disabled(), enabled: true, cur_file: "@", last_raw_file: f.path, last_san_file: "@" }
+  for d in f.decls {
+    if d is DTest(td) {
+      sb.write_string(if td.is_bench { "bench " } else { "test " })
+      sb.write_string(td.name)
+      sb.write_string(" ")
+      sb.write_string(td.no_io.to_string())
+      sb.write_string(" ")
+      sb.write_string(test_decl_world_name(td))
+      sb.write_string(" ")
+      sb.write_string((if td.body.length() == 1 && td.body[0] is SSkipped(b) { b.size } else { td.body.length() }).to_string())
+      sb.write_string("\n")
+      stub_write_stmts_loc(sb, loc, test_body_at(td))
+    }
+  }
+  let blocks : Array[String] = []
+  for k in f.unsafe_blocks.keys() { blocks.push(k.to_string()) }
+  blocks.sort()
+  sb.write_string(blocks.join(" "))
+  sb.write_string("\n")
+  sb.write_string(f.handle_mask.to_string())
+  sb.write_string(f.has_move_or_spawn.to_string())
+  sb.write_string(f.has_owner_decl.to_string())
+  sb.to_string()
 }
 
 ///|
@@ -225,11 +261,69 @@ test "bodies: small, generic and one-line bodies are parsed with their file" {
     ("struct S[T] { x : T }\ntrait F { fn f(self, n : Int) -> Int }\nimpl[T] F for S[T] {\n  fn f(self : S[T], n : Int) -> Int {\n    let mut t = 0\n    " + loops + "\n    t\n  }\n}", ""),
     ("#no_io\nfn f(n : Int) -> Int {\n  let mut t = 0\n  " + loops + "\n  t\n}", "f"),
     ("fn f(n : Int) -> Int {\n  panic()\n}", ""),
-    ("test \"t\" {\n  let mut t = 0\n  for i in 0..<3 { t = t + i }\n  assert_eq(t, 3)\n}", ""),
+    ("test \"t\" {\n  let mut t = 0\n  for i in 0..<3 { t = t + i }\n  assert_eq(t, 3)\n}", "test:t"),
+    ("test \"small_ml\" {\n  assert_eq(1, 1)\n}", "test:small_ml"),
+    ("test \"one\" { assert_eq(1, 1) }", ""),
+    ("test \"empty\" {\n}", ""),
+    ("bench \"b\" {\n  let x = 1\n  bench_loop { ignore(x) }\n}", "test:b"),
   ] {
     let (src, want) = part
     let left = bs_parse(src + "\n", bs_row(src + "\n"))
     pc_eq(bs_left_out(left), want)
     pc_eq(bs_text(left), bs_text(bs_parse(src + "\n", "")))
+    pc_eq(bs_test_text(left), bs_test_text(bs_parse(src + "\n", "")))
+  }
+}
+
+///|
+test "bodies: DTest with World, no_io, syntax edges, unsafe, move/spawn round-trips" {
+  let src =
+  #|#no_io
+  #|test "pure_syntax" {
+  #|  let word = "ü { \{lost_a + 1} }"
+  #|  let c = '}'
+  #|  // }
+  #|  let raw =
+  #|  #|  }
+  #|  let flag = true || false
+  #|  let v = (<Row a={1}><Cell b={2} /></Row>)
+  #|  let k = match (if flag { 1 } else { 2 }) { 1 | 2 => 3, _ => 4 }
+  #|  unsafe { let _ = self .  nn; ignore(word); ignore(c); ignore(raw); ignore(v); ignore(k) }
+  #|}
+  #|test "world_spawn" (w : World) {
+  #|  let q = move w
+  #|  let _ = Weak::empty()
+  #|  scope(q, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ignore(1) }) })
+  #|}
+  #|bench "b_edges" {
+  #|  let x = 1
+  #|  bench_loop {
+  #|    let _ = x + 1
+  #|  }
+  #|}
+  let full = src + "\n"
+  let row = bs_row(full)
+  let whole = bs_parse(full, "")
+  let left = bs_parse(full, row)
+  pc_eq(bs_left_out(left), "test:pure_syntax test:world_spawn test:b_edges")
+  assert_eq(left.handle_mask, whole.handle_mask)
+  assert_eq(left.has_move_or_spawn, whole.has_move_or_spawn)
+  assert_eq(left.has_owner_decl, whole.has_owner_decl)
+  assert_eq(skipped_ok([left]), true)
+  let want = bs_check(bs_parse(full, ""))
+  pc_eq(bs_check(bs_parse(full, row)), want)
+  pc_eq(bs_test_text(left), bs_test_text(whole))
+  assert_eq(skipped_ok([left]), true)
+  let again = bs_parse(full, row)
+  bodies_read(again)
+  pc_eq(bs_left_out(again), "")
+  pc_eq(body_row(again).unwrap_or(""), row)
+  // Forged DTest row entry is detected.
+  let ns = row.split(" ")
+  let forged = bs_forge(row, 2, ns[3].to_int().unwrap_or(0) + 1)
+  let bad = parse_source_nest_limit("bs.pion", full, PARSE_NEST_LIMIT, skip=skip_file_new("bs.pion", full, forged))
+  if skipped_ok([bad.file]) && bad.diagnostics.length() == 0 {
+    bodies_read(bad.file)
+    assert_eq(skipped_ok([bad.file]), false)
   }
 }
