@@ -179,17 +179,11 @@ fn send_big(w : World, fd : Int, n : Int64, chunked : Bool, piece : String) -> U
 }
 
 fn q(req : http::HttpRequest, k : String) -> String {
-  match http::query_params(req.query).get(k) {
-    Some(v) => v
-    None => ""
-  }
+  http::query_params(req.query).get(k).unwrap_or("")
 }
 
 fn hdr(req : http::HttpRequest, k : String) -> String {
-  match req.headers.get(k) {
-    Some(v) => v
-    None => ""
-  }
+  req.headers.get(k).unwrap_or("")
 }
 
 fn parse_i64(s : String) -> Int64 {
@@ -213,142 +207,118 @@ fn handle_origin(w : World, fd : Int, piece : String, s : Scope, conns : Conns) 
   }
   let p = req.path
   let mut out = ""
-  if p == "/quit" {
-    let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
-    conn_close(w, fd, conns)
-    return false
-  } else if p == "/cl" {
-    out = http_resp("200 OK", "Content-Type: text/plain\r\n", "hello-cl")
-  } else if p == "/chunked" {
-    out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1;ext=1\r\n-\r\n7\r\nchunked\r\n0\r\nX-Trailer: t\r\n\r\n"
-  } else if p == "/close" {
-    out = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nuntil-close-body"
-  } else if p == "/headers" {
-    out = "HTTP/1.1 200 OK\r\nX-Multi: a\r\nx-multi: b\r\nSet-Cookie: c=1\r\nSet-Cookie: d=2\r\nX-CASE: Up\r\nContent-Length: 0\r\n\r\n"
-  } else if p == "/continue" {
-    out = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n" + http_resp("200 OK", "", "after-1xx")
-  } else if p == "/echo" {
-    let body = req.method + "|" + hdr(req, "authorization") + "|" + hdr(req, "content-type") + "|" +
-    hdr(req, "cookie") + "|" + req.body + "|" + hdr(req, "host")
-    out = http_resp("200 OK", "", body)
-  } else if p == "/r" {
-    out = http_resp(q(req, "code") + " Redirect", "Location: " + q(req, "to") + "\r\n", "")
-  } else if p == "/loop/a" {
-    out = http_resp("302 Found", "Location: /loop/b\r\n", "")
-  } else if p == "/loop/b" {
-    out = http_resp("302 Found", "Location: /loop/a\r\n", "")
-  } else if p.starts_with("/many/") {
-    let n = parse_i64(p.slice(6, p.length()))
-    out = http_resp("302 Found", "Location: /many/" + (n + 1L).to_string() + "\r\n", "")
-  } else if p == "/stall" {
-    let counted = q(req, "count") == "1"
-    spawn(s, fn() -> Unit {
-      if counted {
-        let _ = STALLS.fetch_add(1)
-      }
-      wait_eof(w, fd)
+  match p {
+    "/quit" => {
+      let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
       conn_close(w, fd, conns)
-    })
-    return true
-  } else if p == "/stall-body" {
-    let counted = q(req, "count") == "1"
-    spawn(s, fn() -> Unit {
-      let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
-      if counted {
-        let _ = STALLS.fetch_add(1)
-      }
-      wait_eof(w, fd)
-      conn_close(w, fd, conns)
-    })
-    return true
-  } else if p == "/big" || p == "/bigchunked" {
-    send_big(w, fd, parse_i64(q(req, "n")), p == "/bigchunked", piece)
-    conn_close(w, fd, conns)
-    return true
-  } else if p == "/allbytes" || p == "/allbytes-chunked" {
-    let body = all_bytes(parse_i64(q(req, "n")).to_int()).to_string()
-    if p == "/allbytes" {
+      return false
+    }
+    "/cl" => out = http_resp("200 OK", "Content-Type: text/plain\r\n", "hello-cl")
+    "/chunked" => out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1;ext=1\r\n-\r\n7\r\nchunked\r\n0\r\nX-Trailer: t\r\n\r\n"
+    "/close" => out = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nuntil-close-body"
+    "/headers" => out = "HTTP/1.1 200 OK\r\nX-Multi: a\r\nx-multi: b\r\nSet-Cookie: c=1\r\nSet-Cookie: d=2\r\nX-CASE: Up\r\nContent-Length: 0\r\n\r\n"
+    "/continue" => out = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n" + http_resp("200 OK", "", "after-1xx")
+    "/echo" => {
+      let body = req.method + "|" + hdr(req, "authorization") + "|" + hdr(req, "content-type") + "|" +
+      hdr(req, "cookie") + "|" + req.body + "|" + hdr(req, "host")
       out = http_resp("200 OK", "", body)
-    } else {
-      out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + body.length().to_string(radix=16) + "\r\n" + body + "\r\n0\r\n\r\n"
     }
-  } else if p == "/te-gzip" {
-    out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\nnot-chunked-until-close"
-  } else if p.starts_with("/gz/") {
-    out = gz_route(p, req)
-  } else if p == "/range" {
-    // the second half of a 2n-byte file (send_stream_head)
-    let n = parse_i64(q(req, "n"))
-    let range = "Content-Range: bytes " + n.to_string() + "-" + (2L * n - 1L).to_string() + "/" + (2L * n).to_string() + "\r\n"
-    out = http_resp("206 Partial Content", "ETag: \"r1\"\r\n" + range, filler(n.to_int()))
-  } else if p == "/short-etag" {
-    out = "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: 10\r\n\r\nabc"
-  } else if p == "/416" {
-    out = http_resp("416 Range Not Satisfiable", "Content-Range: bytes */100\r\nRetry-After: 5\r\n", "")
-  } else if p == "/304" {
-    out = "HTTP/1.1 304 Not Modified\r\nETag: \"r1\"\r\n\r\n"
-  } else if p == "/404" {
-    out = http_resp("404 Not Found", "", "nope")
-  } else if p.starts_with("/ctl/") {
-    // control bytes from the peer (an OSC sequence that would retitle a
-    // terminal, DEL): refused, and never repeated in the error message
-    let esc = "\u{1b}]0;owned\u{7}"
-    out = if p == "/ctl/value" {
-      http_resp("200 OK", "Content-Encoding: gzip" + esc + "\r\n", "x")
-    } else if p == "/ctl/del" {
-      http_resp("200 OK", "X-A: a\u{7f}\r\n", "x")
-    } else if p == "/ctl/reason" {
-      http_resp("200 OK" + esc, "", "x")
-    } else if p == "/ctl/cr-last" {
-      // a stray CR at the end of the last header line, then the CRLF
-      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-A: v\r\r\n\r\nx"
-    } else if p == "/ctl/cr-status" {
-      "HTTP/1.1 204 No Content\r\r\n\r\n"
-    } else if p == "/ctl/location" {
-      http_resp("302 Found", "Location: /cl" + esc + "\r\n", "")
-    } else {
-      "HTTP/1.1 200 OK\r\n" + esc + filler(300) + "\r\nContent-Length: 1\r\n\r\nx"
+    "/r" => out = http_resp(q(req, "code") + " Redirect", "Location: " + q(req, "to") + "\r\n", "")
+    "/loop/a" => out = http_resp("302 Found", "Location: /loop/b\r\n", "")
+    "/loop/b" => out = http_resp("302 Found", "Location: /loop/a\r\n", "")
+    _ if p.starts_with("/many/") => {
+      let n = parse_i64(p.slice(6, p.length()))
+      out = http_resp("302 Found", "Location: /many/" + (n + 1L).to_string() + "\r\n", "")
     }
-  } else if p == "/bad/status" {
-    out = "HTTP/1.1 2x0 OK\r\n\r\n"
-  } else if req.method == "CONNECT" && p.starts_with("garbage.") {
+    "/stall" => {
+      let counted = q(req, "count") == "1"
+      spawn(s, fn() -> Unit {
+        if counted {
+          let _ = STALLS.fetch_add(1)
+        }
+        wait_eof(w, fd)
+        conn_close(w, fd, conns)
+      })
+      return true
+    }
+    "/stall-body" => {
+      let counted = q(req, "count") == "1"
+      spawn(s, fn() -> Unit {
+        let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+        if counted {
+          let _ = STALLS.fetch_add(1)
+        }
+        wait_eof(w, fd)
+        conn_close(w, fd, conns)
+      })
+      return true
+    }
+    "/big" | "/bigchunked" => {
+      send_big(w, fd, parse_i64(q(req, "n")), p == "/bigchunked", piece)
+      conn_close(w, fd, conns)
+      return true
+    }
+    "/allbytes" | "/allbytes-chunked" => {
+      let body = all_bytes(parse_i64(q(req, "n")).to_int()).to_string()
+      if p == "/allbytes" {
+        out = http_resp("200 OK", "", body)
+      } else {
+        out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + body.length().to_string(radix=16) + "\r\n" + body + "\r\n0\r\n\r\n"
+      }
+    }
+    "/te-gzip" => out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\nnot-chunked-until-close"
+    _ if p.starts_with("/gz/") => out = gz_route(p, req)
+    "/range" => {
+      // the second half of a 2n-byte file (send_stream_head)
+      let n = parse_i64(q(req, "n"))
+      let range = "Content-Range: bytes " + n.to_string() + "-" + (2L * n - 1L).to_string() + "/" + (2L * n).to_string() + "\r\n"
+      out = http_resp("206 Partial Content", "ETag: \"r1\"\r\n" + range, filler(n.to_int()))
+    }
+    "/short-etag" => out = "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: 10\r\n\r\nabc"
+    "/416" => out = http_resp("416 Range Not Satisfiable", "Content-Range: bytes */100\r\nRetry-After: 5\r\n", "")
+    "/304" => out = "HTTP/1.1 304 Not Modified\r\nETag: \"r1\"\r\n\r\n"
+    "/404" => out = http_resp("404 Not Found", "", "nope")
+    _ if p.starts_with("/ctl/") => {
+      // control bytes from the peer (an OSC sequence that would retitle a
+      // terminal, DEL): refused, and never repeated in the error message
+      let esc = "\u{1b}]0;owned\u{7}"
+      out = match p {
+        "/ctl/value" => http_resp("200 OK", "Content-Encoding: gzip" + esc + "\r\n", "x")
+        "/ctl/del" => http_resp("200 OK", "X-A: a\u{7f}\r\n", "x")
+        "/ctl/reason" => http_resp("200 OK" + esc, "", "x")
+        // a stray CR at the end of the last header line, then the CRLF
+        "/ctl/cr-last" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-A: v\r\r\n\r\nx"
+        "/ctl/cr-status" => "HTTP/1.1 204 No Content\r\r\n\r\n"
+        "/ctl/location" => http_resp("302 Found", "Location: /cl" + esc + "\r\n", "")
+        _ => "HTTP/1.1 200 OK\r\n" + esc + filler(300) + "\r\nContent-Length: 1\r\n\r\nx"
+      }
+    }
+    "/bad/status" => out = "HTTP/1.1 2x0 OK\r\n\r\n"
     // Used as a proxy: a CONNECT answer that is not HTTP.
-    out = "garbage\r\n\r\n"
-  } else if p == "/bad/garbage" {
-    out = "garbage\r\n\r\n"
-  } else if p == "/bad/chunk" {
-    out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"
-  } else if p == "/bad/short" {
-    out = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"
-  } else if p == "/bad/chunk-eof" {
-    out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
-  } else if p == "/bad/conflict" {
-    out = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd"
-  } else if p == "/bad/fold" {
-    out = "HTTP/1.1 200 OK\r\nX-A: a\r\n b\r\nContent-Length: 0\r\n\r\n"
-  } else if p == "/bad/empty" {
-    out = ""
-  } else if p == "/bad/head-eof" {
-    out = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-  } else if p == "/bad/huge-head" {
-    out = "HTTP/1.1 200 OK\r\nX-Big: " + filler(300000) + "\r\n\r\n"
-  } else if p == "/bad/head-270k" {
+    _ if req.method == "CONNECT" && p.starts_with("garbage.") => out = "garbage\r\n\r\n"
+    "/bad/garbage" => out = "garbage\r\n\r\n"
+    "/bad/chunk" => out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"
+    "/bad/short" => out = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"
+    "/bad/chunk-eof" => out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
+    "/bad/conflict" => out = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd"
+    "/bad/fold" => out = "HTTP/1.1 200 OK\r\nX-A: a\r\n b\r\nContent-Length: 0\r\n\r\n"
+    "/bad/empty" => out = ""
+    "/bad/head-eof" => out = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+    "/bad/huge-head" => out = "HTTP/1.1 200 OK\r\nX-Big: " + filler(300000) + "\r\n\r\n"
     // One write: the blank line arrives in the same read that crosses 256 KiB.
-    out = "HTTP/1.1 200 OK\r\nX-Big: " + filler(262144 + 200) + "\r\nContent-Length: 2\r\n\r\nok"
-  } else if p == "/bad/1xx-flood" {
-    let sb = StringBuilder()
-    let mut k = 0
-    while k < 20 {
-      sb.write_string("HTTP/1.1 100 Continue\r\n\r\n")
-      k = k + 1
+    "/bad/head-270k" => out = "HTTP/1.1 200 OK\r\nX-Big: " + filler(262144 + 200) + "\r\nContent-Length: 2\r\n\r\nok"
+    "/bad/1xx-flood" => {
+      let sb = StringBuilder()
+      let mut k = 0
+      while k < 20 {
+        sb.write_string("HTTP/1.1 100 Continue\r\n\r\n")
+        k = k + 1
+      }
+      out = sb.to_string() + http_resp("200 OK", "", "late")
     }
-    out = sb.to_string() + http_resp("200 OK", "", "late")
-  } else if p == "/bad/101" {
-    out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n"
-  } else if p == "/bad/location" {
-    out = http_resp("302 Found", "Location: ftp://x/\r\n", "")
-  } else {
-    out = http_resp("404 Not Found", "", "no route " + p)
+    "/bad/101" => out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n"
+    "/bad/location" => out = http_resp("302 Found", "Location: ftp://x/\r\n", "")
+    _ => out = http_resp("404 Not Found", "", "no route " + p)
   }
   if out.length() > 0 {
     let _ = tcp_write(w, fd, out)
@@ -484,7 +454,7 @@ fn serve_socks_case(w : World, fd : Int, endpoint : String, port : Int, auth : S
   if addr.length() != 3 + endpoint.length() + 2 {
     return
   }
-  check(addr.slice(0, 3 + endpoint.length()) == "\x05\x01\x00" + endpoint, "SOCKS CONNECT destination bytes")
+  check(addr.view(0, 3 + endpoint.length()).eq_str("\x05\x01\x00" + endpoint), "SOCKS CONNECT destination bytes")
   check(addr.code_unit_at(addr.length() - 2) * 256 + addr.code_unit_at(addr.length() - 1) == port, "SOCKS CONNECT destination port")
   let up = tcp_connect(w, "127.0.0.1", port)
   check(up >= 0, "SOCKS upstream")
@@ -772,115 +742,99 @@ fn gz_bomb() -> String {
 fn gz_route(p : String, req : http::HttpRequest) -> String {
   let g = gz_hello()
   let ce = "Content-Encoding: gzip\r\n"
-  if p == "/gz/hello" {
-    http_resp("200 OK", ce, g)
-  } else if p == "/gz/hello-x" {
-    http_resp("200 OK", "Content-Encoding: x-gzip\r\n", g)
-  } else if p == "/gz/hello-upper" {
-    http_resp("200 OK", "Content-Encoding:  GZip \r\n", g)
-  } else if p == "/gz/chunked" {
-    // in pieces of 3 bytes
-    let sb = StringBuilder()
-    sb.write_string("HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n")
-    let mut i = 0
-    while i < g.length() {
-      let n = if g.length() - i < 3 { g.length() - i } else { 3 }
-      sb.write_string(n.to_string() + "\r\n" + g.slice(i, i + n) + "\r\n")
-      i = i + n
+  match p {
+    "/gz/hello" => http_resp("200 OK", ce, g)
+    "/gz/hello-x" => http_resp("200 OK", "Content-Encoding: x-gzip\r\n", g)
+    "/gz/hello-upper" => http_resp("200 OK", "Content-Encoding:  GZip \r\n", g)
+    "/gz/chunked" => {
+      // in pieces of 3 bytes
+      let sb = StringBuilder()
+      sb.write_string("HTTP/1.1 200 OK\r\n")
+      sb.write_string(ce)
+      sb.write_string("Transfer-Encoding: chunked\r\n\r\n")
+      let mut i = 0
+      while i < g.length() {
+        let n = if g.length() - i < 3 { g.length() - i } else { 3 }
+        sb.write_string(n.to_string())
+        sb.write_string("\r\n")
+        sb.write_substring(g, i, i + n)
+        sb.write_string("\r\n")
+        i = i + n
+      }
+      sb.write_string("0\r\n\r\n")
+      sb.to_string()
     }
-    sb.write_string("0\r\n\r\n")
-    sb.to_string()
-  } else if p == "/gz/close" {
-    "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + g
-  } else if p == "/gz/two" {
-    http_resp("200 OK", ce, gz_two())
-  } else if p == "/gz/bomb" {
-    http_resp("200 OK", ce, gz_bomb())
-  } else if p == "/gz/close-25" {
-    "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + g.slice(0, 25)
-  } else if p == "/gz/chunked-25" {
-    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n19\r\n" + g.slice(0, 25) + "\r\n0\r\n\r\n"
-  } else if p == "/gz/bomb-chunked" {
-    let b = gz_bomb()
-    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n" + b.length().to_string(radix=16) + "\r\n" + b + "\r\n0\r\n\r\n"
-  } else if p == "/gz/ce-empty1" {
-    http_resp("200 OK", "Content-Encoding: \r\n", "plain")
-  } else if p == "/gz/ce-empty2" {
-    http_resp("200 OK", "Content-Encoding: \r\nContent-Encoding:\r\n", "plain")
-  } else if p == "/gz/ce-gzip-empty" {
-    http_resp("200 OK", ce + "Content-Encoding: \r\n", g)
-  } else if p == "/gz/bad-crc" {
-    let at = g.length() - 8
-    let flipped = (g.code_unit_at(at) ^ 90).to_byte()
-    let b = Bytes::new(1)
-    b[0] = flipped
-    http_resp("200 OK", ce, g.slice(0, at) + b.to_string() + g.slice(at + 1, g.length()))
-  } else if p == "/gz/cut" {
-    http_resp("200 OK", ce, g.slice(0, g.length() - 1))
-  } else if p == "/gz/short" {
+    "/gz/close" => "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + g
+    "/gz/two" => http_resp("200 OK", ce, gz_two())
+    "/gz/bomb" => http_resp("200 OK", ce, gz_bomb())
+    "/gz/close-25" => "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + g.slice(0, 25)
+    "/gz/chunked-25" => "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n19\r\n" + g.slice(0, 25) + "\r\n0\r\n\r\n"
+    "/gz/bomb-chunked" => {
+      let b = gz_bomb()
+      "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n" + b.length().to_string(radix=16) + "\r\n" + b + "\r\n0\r\n\r\n"
+    }
+    "/gz/ce-empty1" => http_resp("200 OK", "Content-Encoding: \r\n", "plain")
+    "/gz/ce-empty2" => http_resp("200 OK", "Content-Encoding: \r\nContent-Encoding:\r\n", "plain")
+    "/gz/ce-gzip-empty" => http_resp("200 OK", ce + "Content-Encoding: \r\n", g)
+    "/gz/bad-crc" => {
+      let at = g.length() - 8
+      let flipped = (g.code_unit_at(at) ^ 90).to_byte()
+      let b = Bytes::new(1)
+      b[0] = flipped
+      http_resp("200 OK", ce, g.slice(0, at) + b.to_string() + g.slice(at + 1, g.length()))
+    }
+    "/gz/cut" => http_resp("200 OK", ce, g.slice(0, g.length() - 1))
     // Content-Length promises the whole stream; the connection closes 5 bytes early.
-    "HTTP/1.1 200 OK\r\n" + ce + "Content-Length: " + g.length().to_string() + "\r\n\r\n" + g.slice(0, g.length() - 5)
-  } else if p == "/gz/trailing" {
-    http_resp("200 OK", ce, g + "XYZ")
-  } else if p == "/gz/br" {
-    http_resp("200 OK", "Content-Encoding: br\r\n", "brotli")
-  } else if p == "/gz/double" {
-    http_resp("200 OK", "Content-Encoding: gzip, gzip\r\n", g)
-  } else if p == "/gz/gzip-br" {
-    http_resp("200 OK", "Content-Encoding: gzip, br\r\n", g)
-  } else if p == "/gz/two-fields" {
-    http_resp("200 OK", ce + ce, g)
-  } else if p == "/gz/identity" {
-    http_resp("200 OK", "Content-Encoding: identity\r\n", "plain")
-  } else if p == "/gz/404" {
-    http_resp("404 Not Found", ce, g)
-  } else if p == "/gz/204" {
-    "HTTP/1.1 204 No Content\r\n" + ce + "\r\n"
-  } else if p == "/gz/205" {
-    http_resp("205 Reset Content", ce, "")
-  } else if p == "/gz/chunked-empty" {
-    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
-  } else if p == "/gz/close-empty" {
-    "HTTP/1.1 200 OK\r\n" + ce + "\r\n"
-  } else if p == "/gz/range" {
-    http_resp("206 Partial Content", ce + "Content-Range: bytes 0-" + (g.length() - 1).to_string() + "/" + g.length().to_string() + "\r\n", g)
-  } else if p == "/gz/long-fname" || p == "/gz/empty-blocks" || p == "/gz/empty-members" {
-    // about 100 KB that decode to nothing (or nothing yet)
-    let sb = StringBuilder()
-    if p == "/gz/empty-members" {
-      let m = unhex("1f8b08000000000002ff03000000000000000000")
-      let mut i = 0
-      while i < 5000 {
-        sb.write_string(m)
-        i = i + 1
+    "/gz/short" => "HTTP/1.1 200 OK\r\n" + ce + "Content-Length: " + g.length().to_string() + "\r\n\r\n" + g.slice(0, g.length() - 5)
+    "/gz/trailing" => http_resp("200 OK", ce, g + "XYZ")
+    "/gz/br" => http_resp("200 OK", "Content-Encoding: br\r\n", "brotli")
+    "/gz/double" => http_resp("200 OK", "Content-Encoding: gzip, gzip\r\n", g)
+    "/gz/gzip-br" => http_resp("200 OK", "Content-Encoding: gzip, br\r\n", g)
+    "/gz/two-fields" => http_resp("200 OK", ce + ce, g)
+    "/gz/identity" => http_resp("200 OK", "Content-Encoding: identity\r\n", "plain")
+    "/gz/404" => http_resp("404 Not Found", ce, g)
+    "/gz/204" => "HTTP/1.1 204 No Content\r\n" + ce + "\r\n"
+    "/gz/205" => http_resp("205 Reset Content", ce, "")
+    "/gz/chunked-empty" => "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    "/gz/close-empty" => "HTTP/1.1 200 OK\r\n" + ce + "\r\n"
+    "/gz/range" => http_resp("206 Partial Content", ce + "Content-Range: bytes 0-" + (g.length() - 1).to_string() + "/" + g.length().to_string() + "\r\n", g)
+    "/gz/long-fname" | "/gz/empty-blocks" | "/gz/empty-members" => {
+      // about 100 KB that decode to nothing (or nothing yet)
+      let sb = StringBuilder()
+      if p == "/gz/empty-members" {
+        let m = unhex("1f8b08000000000002ff03000000000000000000")
+        let mut i = 0
+        while i < 5000 {
+          sb.write_string(m)
+          i = i + 1
+        }
+      } else {
+        sb.write_string(unhex(if p == "/gz/long-fname" { "1f8b08080000000002ff" } else { "1f8b08000000000002ff" }))
+        let piece = if p == "/gz/long-fname" { "nnnnn" } else { unhex("000000ffff") }
+        let mut i = 0
+        while i < 20000 {
+          sb.write_string(piece)
+          i = i + 1
+        }
       }
-    } else {
-      sb.write_string(unhex(if p == "/gz/long-fname" { "1f8b08080000000002ff" } else { "1f8b08000000000002ff" }))
-      let piece = if p == "/gz/long-fname" { "nnnnn" } else { unhex("000000ffff") }
-      let mut i = 0
-      while i < 20000 {
-        sb.write_string(piece)
-        i = i + 1
+      let body = sb.to_string()
+      if p == "/gz/empty-blocks" {
+        "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + body
+      } else {
+        "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n" + body.length().to_string(radix=16) + "\r\n" + body + "\r\n0\r\n\r\n"
       }
     }
-    let body = sb.to_string()
-    if p == "/gz/empty-blocks" {
-      "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + body
-    } else {
-      "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n" + body.length().to_string(radix=16) + "\r\n" + body + "\r\n0\r\n\r\n"
+    "/gz/echo" => http_resp("200 OK", "", "ae=" + hdr(req, "accept-encoding"))
+    "/gz/r302" => {
+      // A hop of a redirect chain: it must have been asked for gzip too; its
+      // own body, labelled gzip, is not gzip and must not be decoded.
+      if hdr(req, "accept-encoding") != "gzip" {
+        http_resp("400 Bad Request", "", "no Accept-Encoding on the redirect hop")
+      } else {
+        http_resp("302 Found", ce + "Location: " + q(req, "to") + "\r\n", "not gzip at all")
+      }
     }
-  } else if p == "/gz/echo" {
-    http_resp("200 OK", "", "ae=" + hdr(req, "accept-encoding"))
-  } else if p == "/gz/r302" {
-    // A hop of a redirect chain: it must have been asked for gzip too; its
-    // own body, labelled gzip, is not gzip and must not be decoded.
-    if hdr(req, "accept-encoding") != "gzip" {
-      http_resp("400 Bad Request", "", "no Accept-Encoding on the redirect hop")
-    } else {
-      http_resp("302 Found", ce + "Location: " + q(req, "to") + "\r\n", "not gzip at all")
-    }
-  } else {
-    http_resp("404 Not Found", "", "no such gzip route")
+    _ => http_resp("404 Not Found", "", "no such gzip route")
   }
 }
 
@@ -1855,7 +1809,7 @@ fn https_resume_after_drop(w : World, port : Int) -> Unit {
     Ok(())
   }, fn(b : Bytes) -> Result[Unit, String] {
     check(heads.load() == 1, "interrupted HTTPS body arrived before the head")
-    body.write_string(b.to_string())
+    body.write_bytes(b)
     if body.length() == 11 {
       let release = ok(fetch::send(w, direct("GET", base + "/release")), "release interrupted TLS connection")
       check(release.status == 204, "interrupt trigger")
@@ -1878,7 +1832,7 @@ fn https_resume_after_drop(w : World, port : Int) -> Unit {
     check(fetch::headers_get(h.headers, "Content-Range") == Some("bytes 11-21/22"), "HTTPS resume Content-Range")
     Ok(())
   }, fn(b : Bytes) -> Result[Unit, String] {
-    body.write_string(b.to_string())
+    body.write_bytes(b)
     Ok(())
   })
   check(ok(resumed, "HTTPS resume after interrupted TLS").received == 11L, "HTTPS resumed byte count")
@@ -1977,22 +1931,21 @@ fn refused_cases(w : World) -> Unit {
 /// One step of a CLI that returns `ioerr::IoError` and mixes `?` over
 /// `std/fs`, `std/os` and `std/fetch` (FetchError's second `#into`).
 fn io_step(w : World, step : Int, dir : String, base : String) -> Result[String, ioerr::IoError] {
-  if step == 0 {
-    let _ = fs::open_read(w, dir + "/no-such-file")?
-  } else if step == 1 {
-    os::chdir(w, dir + "/no-such-dir")?
-  } else if step == 2 {
-    let _ = fetch::get(w, "http://no-such-host.invalid/")?
-  } else if step == 3 {
-    let r = fetch::request("GET", base + "/stall")
-    fetch::allow_http(r)
-    r.read_timeout_ms = 100
-    let _ = fetch::send(w, r)?
-  } else if step == 4 {
-    let _ = fetch::get(w, "ftp://example.com/")?
-  } else {
-    let resp = fetch::get(w, base + "/cl")?
-    return Ok(fetch::text(resp))
+  match step {
+    0 => { let _ = fs::open_read(w, dir + "/no-such-file")? }
+    1 => os::chdir(w, dir + "/no-such-dir")?
+    2 => { let _ = fetch::get(w, "http://no-such-host.invalid/")? }
+    3 => {
+      let r = fetch::request("GET", base + "/stall")
+      fetch::allow_http(r)
+      r.read_timeout_ms = 100
+      let _ = fetch::send(w, r)?
+    }
+    4 => { let _ = fetch::get(w, "ftp://example.com/")? }
+    _ => {
+      let resp = fetch::get(w, base + "/cl")?
+      return Ok(fetch::text(resp))
+    }
   }
   Ok("")
 }

@@ -1726,7 +1726,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 40 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 41 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 

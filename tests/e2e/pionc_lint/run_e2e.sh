@@ -1143,8 +1143,17 @@ python3 -S - "$PIONC" "$ROOT_DIR" "$TMP_DIR/core_lint.json" "$CORE_LINT_RC" "$DA
 import concurrent.futures, glob, json, os, subprocess, sys
 pionc, root, core_json, core_rc, neg = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
 CODE = "L_DEBUG_ASSERT_SIDE_EFFECT"
+NEW_RULES = {
+    "L_BOOL_COMPARISON", "L_DOUBLE_NEGATION", "L_REDUNDANT_IF_BOOL",
+    "L_EMPTY_ELSE", "L_IDENTICAL_BRANCHES", "L_SELF_COMPARISON",
+    "L_MATCH_IS_PREDICATE", "L_MANUAL_TRY", "L_MANUAL_UNWRAP_OR",
+    "L_REDUNDANT_TO_STRING", "L_SB_TO_STRING_LENGTH", "L_SB_WRITE_ALLOC",
+    "L_SLICE_EQ_ALLOC", "L_PUSH_LOOP_EXTEND", "L_INDEX_OF_CONTAINS",
+    "L_MAP_CONTAINS_THEN_GET", "L_RAW_HEX_PUSH", "L_MAP_GET_IS_SOME",
+    "L_TO_BYTES_ALLOC", "L_IF_ELSE_LITERAL_CHAIN",
+}
 
-def hits(label, rc, text):
+def load_diags(label, rc, text):
     if rc not in (0, 1):
         sys.exit(f"FAIL: pionc lint {label} exited {rc}: {text[:2000]}")
     try:
@@ -1158,31 +1167,78 @@ def hits(label, rc, text):
     if errs:
         # E_* stops lint before its rules run, so 0 hits would prove nothing.
         sys.exit(f"FAIL: pionc lint {label} reported E_* (rules did not run): {errs[:5]}")
-    return [x for x in diags if x.get("code") == CODE]
+    return diags
 
-def lint(path):
-    p = subprocess.run([pionc, "lint", "--json", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def lint(args):
+    path, offline = args
+    env = os.environ.copy()
+    cmd = [pionc, "lint", "--json"]
+    if offline:
+        env["PION_SRC"] = root
+        cmd.append("--offline")
+    cmd.append(path)
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     return path, p.returncode, p.stdout + p.stderr
 
 pkgs = sorted(os.path.dirname(t) for t in glob.glob(os.path.join(root, "std", "**", "pion.toml"), recursive=True))
 if len(pkgs) < 10 or os.path.join(root, "std", "fs", "e2e", "app") not in pkgs:
     sys.exit(f"FAIL: expected std packages including nested E2E apps, got {pkgs}")
+# Exclude examples requiring external git dependencies unavailable in cold offline CI caches.
+# tools/qbe_tv is locked by tests/lean/extract-pkgs.txt and tests/lean/inputs.lock and handled separately.
+GIT_OFFLINE_SKIP = {
+    "examples/cli-guide",
+    "examples/relman",
+    "examples/relman-min",
+    "examples/relman/packages/relcore",
+}
+extra_pkgs = (
+    sorted(
+        d for t in glob.glob(os.path.join(root, "examples", "**", "pion.toml"), recursive=True)
+        for d in (os.path.dirname(t),)
+        if os.path.relpath(d, root).replace(os.sep, "/") not in GIT_OFFLINE_SKIP
+    )
+    + [os.path.join(root, p) for p in ("site", "tools/qbe_tv_cli")]
+)
+jobs = [(p, False) for p in pkgs] + [(p, True) for p in extra_pkgs] + [(neg, False)]
 with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 8)) as ex:
-    results = list(ex.map(lint, pkgs + [neg]))
+    results = list(ex.map(lint, jobs))
 neg_res = results.pop()
+extra_res = results[len(pkgs):]
+std_res = results[:len(pkgs)]
 with open(core_json) as f:
-    results.append(("compiler/src/{core,cli}", core_rc, f.read()))
+    core_res = ("compiler/src/{core,cli}", core_rc, f.read())
+
 found = []
-for label, rc, text in results:
-    found += hits(os.path.relpath(label, root) if label.startswith(root) else label, rc, text)
+new_found = []
+for label, rc, text in std_res:
+    rel = os.path.relpath(label, root) if label.startswith(root) else label
+    ds = load_diags(rel, rc, text)
+    found += [x for x in ds if x.get("code") == CODE]
+    new_found += [x for x in ds if x.get("code") in NEW_RULES]
+# compiler/src/{core,cli}: enforce 0 hits on production sources (existing *_test.pion tracked separately).
+core_ds = load_diags(core_res[0], core_res[1], core_res[2])
+found += [x for x in core_ds if x.get("code") == CODE]
+new_found += [
+    x for x in core_ds
+    if x.get("code") in NEW_RULES and not str(x.get("file", "")).endswith("_test.pion")
+]
+for label, rc, text in extra_res:
+    rel = os.path.relpath(label, root) if label.startswith(root) else label
+    ds = load_diags(rel, rc, text)
+    new_found += [x for x in ds if x.get("code") in NEW_RULES]
+
 if found:
     for x in found:
         print(f"FAIL: {CODE} {os.path.relpath(x.get('file', ''), root)}:{x.get('line')}: {x.get('message', '')}", file=sys.stderr)
     sys.exit(f"FAIL: {len(found)} {CODE} hit(s) in std/* or compiler/src: bind the side effect with `let` before the debug_assert")
-neg_lines = sorted(x.get("line") for x in hits("da_neg", neg_res[1], neg_res[2]))
+if new_found:
+    for x in new_found:
+        print(f"FAIL: {x.get('code')} {os.path.relpath(x.get('file', ''), root)}:{x.get('line')}: {x.get('message', '')}", file=sys.stderr)
+    sys.exit(f"FAIL: {len(new_found)} new-rule hit(s) in std/*, examples/*, site, tools/qbe_tv*, or compiler/src")
+neg_lines = sorted(x.get("line") for x in load_diags("da_neg", neg_res[1], neg_res[2]) if x.get("code") == CODE)
 if neg_res[1] != 1 or neg_lines != [3, 5]:
     sys.exit(f"FAIL: expected {CODE} on da_neg lib_test.pion lines 3 and 5, got {neg_lines} (rc={neg_res[1]}): {neg_res[2][:2000]}")
-print(f"[PASS] {CODE}: 0 hits in {len(pkgs)} std packages + compiler/src/{{core,cli}}; injected write and mutation caught")
+print(f"[PASS] {CODE}: 0 hits in {len(pkgs)} std packages + compiler/src/{{core,cli}}; 0 hits across {len(NEW_RULES)} new rules in {len(pkgs) + len(extra_pkgs) + 1} targets; injected write and mutation caught")
 PYEOF
 
 # 13b. The same rule follows dependency bodies. A warm cache gives lint `.pionstub`s
@@ -2711,6 +2767,76 @@ d = json.loads(sys.argv[1])
 codes = [x["code"] for x in d.get("diagnostics", [])]
 assert codes == ["L_IF_ELSE_LITERAL_CHAIN"], f"expected single L_IF_ELSE_LITERAL_CHAIN, got {d}"
 assert not d["diagnostics"][0].get("edits"), d
+PYEOF
+
+# Hardening regression: negative integer patterns and raw `#|` line strings.
+BADFIX_FILE="$TMP_DIR/badfix.pion"
+wf > "$BADFIX_FILE" <<'EOF'
+pub fn negative(x : Int) -> Bool { if x is -1 { true } else { false } }
+pub fn flipped(x : Int) -> Bool { if x is -1 { false } else { true } }
+pub fn contains_bool(a : Array[Bool], x : Int) -> Bool { a.index_of(x is -1).is_some() }
+pub fn is_equal(x : Int) -> Bool { x is -1 == true }
+pub fn contains_raw(s : String) -> Bool {
+  s.index_of(
+    #|abc
+  ) >= 0
+}
+pub fn fallback(x : Option[String]) -> String {
+  match x {
+    Some(v) => v
+    None =>
+      #|hello
+  }
+}
+pub fn conditional(x : String) -> Bool {
+  if x ==
+  #|abc
+  { true } else { false }
+}
+EOF
+set +e
+BF_FIX="$("$PIONC" lint --fix --json "$BADFIX_FILE")"
+BF_RC=$?
+set -e
+[ "$BF_RC" -eq 1 ] || { echo "FAIL: badfix expected rc 1 (3 diag-only remaining), got $BF_RC: $BF_FIX" >&2; exit 1; }
+"$PIONC" check "$BADFIX_FILE" >/dev/null
+python3 -S - "$BF_FIX" "$BADFIX_FILE" <<'PYEOF'
+import json, pathlib, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed", 0) >= 4, f"expected >= 4 fixes in badfix.pion, got {d}"
+diags = d.get("diagnostics", [])
+codes = [(x.get("line"), x.get("code")) for x in diags]
+assert codes == [
+    (8, "L_INDEX_OF_CONTAINS"),
+    (11, "L_MANUAL_UNWRAP_OR"),
+    (18, "L_REDUNDANT_IF_BOOL"),
+], f"unexpected remaining diagnostics in badfix.pion: {d}"
+for x in diags:
+    assert not x.get("edits"), f"raw line string diag must not carry edits: {x}"
+src = pathlib.Path(sys.argv[2]).read_text()
+assert "pub fn negative(x : Int) -> Bool { (x is -1) }" in src, src
+assert "pub fn flipped(x : Int) -> Bool { !(x is -1) }" in src, src
+assert "pub fn contains_bool(a : Array[Bool], x : Int) -> Bool { a.contains(x is -1) }" in src, src
+assert "pub fn is_equal(x : Int) -> Bool { (x is -1) }" in src, src
+want_raw_tail = """pub fn contains_raw(s : String) -> Bool {
+  s.index_of(
+    #|abc
+  ) >= 0
+}
+pub fn fallback(x : Option[String]) -> String {
+  match x {
+    Some(v) => v
+    None =>
+      #|hello
+  }
+}
+pub fn conditional(x : String) -> Bool {
+  if x ==
+  #|abc
+  { true } else { false }
+}
+"""
+assert src.endswith(want_raw_tail), f"raw line string bodies were altered:\n{src!r}"
 PYEOF
 
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

@@ -64,7 +64,7 @@ Consult `pionc docs` before guessing syntax or error codes, and always close the
 ```sh
 pionc docs <topic|symbol>        # built-in offline quick reference (or `pionc docs search <words>`)
 pionc check --json <path>        # compact diagnostics with stable `code`, `fixit`, and machine-applicable `edits`
-pionc lint --json <path>         # 40 mandatory `L_*` rules (`--fix` applies safe machine edits; `L_RAW_HEX_PUSH`: prefer named constants/byte tables)
+pionc lint --json <path>         # 41 mandatory `L_*` rules (`--fix` applies safe machine edits; `L_RAW_HEX_PUSH`: prefer named constants/byte tables)
 pionc query defs --json <path>   # inspect symbols/signatures across a package or workspace
 pionc query callers --json <path># inspect call graph before refactoring
 pionc fmt --check <path>         # verify canonical formatting
