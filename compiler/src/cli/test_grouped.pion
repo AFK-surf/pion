@@ -88,6 +88,8 @@ fn drv_test_grp_rebuild_no_qbe(
   embed_res : EmbedResolved, expected_okey : String, expected_chunk_keys : Array[String],
   compiler_fp : String, chunk_fp : String, qbe_target : String, qbe_macos_ver : String,
   release : Bool, nat_j2_mask : Int, pin : DrvCasPinSession, trace : Bool,
+  sig_hashes : Map[String, String], stub_hashes : Map[String, String],
+  use_ext_simd : Bool, pkg_cwd : String,
 ) -> Result[Unit, String] {
   if trace {
     io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REBUILD_REACH reason=reach_missing grp=1 okey=" + drv_prefix16(expected_okey))
@@ -97,65 +99,86 @@ fn drv_test_grp_rebuild_no_qbe(
   let dep_names = drv_topo_names_of(nodes, topo_order, clos)
   let imports = drv_ensure_ws_imports(world, nodes, topo_order, drv_trans_with_closure(trans.topo, tk, clos), stub_paths, loaded, tk)
   let tview = drv_node_test_view(node)
-  let (cr, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(embed_res), fn() {
-    check_source_files_with_imports_mapped(node.name, tpaths, tsources, imports, tview.dep_aliases, tview.deps, true, false)
-  })
-  if cr.diagnostics.length() > 0 {
-    return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_test_tc", node.declared_name, expected_okey))
+  let tnode = PkgNodeInput::{ ..node, paths: tpaths, sources: tsources, dep_aliases: tview.dep_aliases, deps: tview.deps }
+  let test_rec_fp = sha256_hex("testrec-v1|" + chunk_fp)
+  let test_env = drv_test_group_env(compiler_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd, tview, dep_names, sig_hashes, stub_hashes)
+  let make_env = fn() { drv_embed_env_node(world, node) }
+  let mut kept = pkg_kept_new()
+  let (cr0, _, _) = drv_ws_check_for_emit(world, tnode, imports, pkg_cwd, make_env, embed_res, "", 0L, [], false, cache_dir, test_rec_fp, test_env, kept)
+  let mut cr = cr0
+  if cr.diagnostics.length() > 0 { return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_test_tc", node.declared_name, expected_okey)) }
+  let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+  cr.tc.pkg_root = pkg_root; cr.tc.pkg_cwd = pkg_cwd
+  let exp_set : Map[String, Bool] = Map::new(); let exist_k : Array[String] = []; let exist_p : Array[String] = []
+  for ck in expected_chunk_keys {
+    exp_set.set(ck, true); let rp = cache_dir + "/ssa/" + ck + ".reach"
+    if drv_is_nonempty_regular_file(world, rp) { exist_k.push(ck); exist_p.push(rp) }
   }
-  cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
-  cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
-  let groups = qbe_pkg_groups(cr.pkg, cr.tc, release, qbe_target, embed_res.table, hash=drv_sha256_str, rest=None, tests=true)
-  let count = qbe_pkg_unit_count(groups)
-  let rebuilt_keys : Array[String] = []
-  let rec_keys : Array[String] = []
-  let rec_sizes : Array[Int64] = []
-  for si in 0..<count {
-    let make = fn(slice : Option[PkgSlice]) -> Result[QbeEmitResult, String] {
-      let res = emit_qbe_test_unit(cr.pkg, cr.tc, dep_names, qbe_target, release, nat_j2_mask, groups, si, embed=embed_res.table, slice=slice)
-      if res.error_json != "" { return Err("DIAG\n" + res.error_json) }
-      Ok(res)
-    }
-    let finish = fn(ssa : String, slice : Bool) -> String {
-      if release { inline_pion_native_rc_ssa_opts_metrics(ssa, nat_j2_mask, [], slice=slice) } else { drv_cleanup_ssa(world, ssa, nat_j2_mask, 1) }
-    }
-    let (res, _, _) = match pkg_unit_emit(world, Some(groups), None, si, count, false, cache_dir, tsources, true, make, finish) {
-      Ok(v) => v
-      Err(_) => return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_test_emit", node.declared_name, expected_okey))
-    }
-    let plan = drv_ssa_chunk_plan(res.ssa)
-    let prefix = drv_chunk_prefix("test:" + node.name, si)
-    for c in 0..<plan.n_chunks {
-      let ctext = drv_ssa_chunk_text(res.ssa, plan, c, prefix)
-      let ck = drv_chunk_key(chunk_fp, ctext)
-      let ci = rebuilt_keys.length()
-      if ci >= expected_chunk_keys.length() || expected_chunk_keys[ci] != ck {
-        return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_test_grp_okey", node.declared_name, expected_okey))
+  let exist_ok = if exist_k.length() > 0 { drv_cas_pin_and_verify_batch(world, cache_dir, pin, exist_k, exist_p) } else { [] }
+  let r_pinned : Map[String, Bool] = Map::new()
+  for i in 0..<exist_k.length() { if i < exist_ok.length() && exist_ok[i] { r_pinned.set(exist_k[i], true) } }
+  let usable = fn(key : String) -> Bool { r_pinned.contains(key) }
+  let rec_keys : Array[String] = []; let rec_sizes : Array[Int64] = []
+  let mut attempt = 0
+  while attempt < 2 {
+    let groups = qbe_pkg_groups(cr.pkg, cr.tc, release, qbe_target, embed_res.table, hash=drv_sha256_str, rest=kept.rest, tests=true)
+    let count = qbe_pkg_unit_count(groups)
+    let units = pkg_units_new(world, cache_dir, test_rec_fp, test_env, tnode, cr, groups, embed_res.table, kept.digests)
+    let unit_keys : Array[Array[String]] = []
+    for _ in 0..<count { unit_keys.push([]) }
+    let mut taken = 0; let mut recheck = false; let mut emit_err = ""
+    for si in 0..<count {
+      if pkg_unit_reuse(units, si, usable) is Some((keys, _)) { unit_keys[si] = keys; taken = taken + 1; continue }
+      let make = fn(slice : Option[PkgSlice]) -> Result[QbeEmitResult, String] {
+        let res = emit_qbe_test_unit(cr.pkg, cr.tc, dep_names, qbe_target, release, nat_j2_mask, groups, si, embed=embed_res.table, slice=slice)
+        if kept.rest is Some(r) && !pkg_rest_ok(r) { return Err(PKG_RECHECK) }
+        if res.error_json != "" { return Err(if kept.rest is Some(_) { PKG_RECHECK } else { "DIAG\n" + res.error_json }) }
+        Ok(res)
       }
-      rebuilt_keys.push(ck)
-      let rpath = cache_dir + "/ssa/" + ck + ".reach"
-      let r_ok = pin.lock_handle >= 0L && drv_cas_pin_and_verify(world, cache_dir, pin, [ck], [rpath])
-      if !r_ok {
-        let pst = drv_reach_publish_unit_sidecar_pinned(world, cache_dir, pin, ck, rpath, ctext, ck, cr.tc.exported_c_sym_names)
-        if pst != 1 {
-          let st = if pst == 0 { "rebuild_test_pin" } else { "rebuild_test_write" }
-          return Err(drv_reach_fmt_err("reach_unavailable", st, node.declared_name, ck))
-        }
-        if pin.lock_handle >= 0L {
-          let rsz = fs_size(world, rpath)
-          rec_keys.push(ck)
-          rec_sizes.push(if rsz > 0L { rsz } else { 0L })
+      let finish = fn(ssa : String, slice : Bool) -> String { if release { inline_pion_native_rc_ssa_opts_metrics(ssa, nat_j2_mask, [], slice=slice) } else { drv_cleanup_ssa(world, ssa, nat_j2_mask, 1) } }
+      let (res, _, _) = match pkg_unit_emit(world, Some(groups), Some(units), si, count, false, cache_dir, tsources, true, make, finish) {
+        Ok(v) => v
+        Err(e) => if e == PKG_RECHECK { recheck = true; break } else { emit_err = drv_reach_fmt_err("reach_unavailable", "rebuild_test_emit", node.declared_name, expected_okey); break }
+      }
+      let plan = drv_ssa_chunk_plan(res.ssa); let prefix = drv_chunk_prefix("test:" + node.name, si); let ukeys : Array[String] = []
+      for c in 0..<plan.n_chunks {
+        let ctext = drv_ssa_chunk_text(res.ssa, plan, c, prefix); let ck = drv_chunk_key(chunk_fp, ctext)
+        if !exp_set.contains(ck) { emit_err = drv_reach_fmt_err("reach_mismatch", "rebuild_test_grp_okey", node.declared_name, expected_okey); break }
+        ukeys.push(ck)
+        if !r_pinned.contains(ck) {
+          let rpath = cache_dir + "/ssa/" + ck + ".reach"
+          let pst = drv_reach_publish_unit_sidecar_pinned(world, cache_dir, pin, ck, rpath, ctext, ck, cr.tc.exported_c_sym_names)
+          if pst != 1 { emit_err = drv_reach_fmt_err("reach_unavailable", if pst == 0 { "rebuild_test_pin" } else { "rebuild_test_write" }, node.declared_name, ck); break }
+          r_pinned.set(ck, true)
+          if pin.lock_handle >= 0L { let rsz = fs_size(world, rpath); rec_keys.push(ck); rec_sizes.push(if rsz > 0L { rsz } else { 0L }) }
         }
       }
+      if emit_err.length() > 0 { break }
+      pkg_unit_made(units, si, ukeys, res.used_ext_simd); unit_keys[si] = ukeys
     }
+    if !recheck && emit_err.length() == 0 && kept.rest is Some(r) && !pkg_rest_ok(r) { recheck = true }
+    if recheck && attempt == 0 && kept.rest is Some(_) {
+      kept = pkg_kept_new()
+      let (cr1, _, _) = drv_test_full_check_kept(world, tnode, imports, pkg_cwd, make_env, embed_res, test_env, kept)
+      if cr1.diagnostics.length() > 0 { return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_test_tc", node.declared_name, expected_okey)) }
+      cr1.tc.pkg_root = pkg_root; cr1.tc.pkg_cwd = pkg_cwd; cr = cr1; attempt = attempt + 1; continue
+    }
+    if recheck { return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_test_grp_okey", node.declared_name, expected_okey)) }
+    if emit_err.length() > 0 { return Err(emit_err) }
+    let rebuilt_keys : Array[String] = []
+    for si in 0..<count {
+      for ck in unit_keys[si] {
+        let ci = rebuilt_keys.length()
+        if ci >= expected_chunk_keys.length() || expected_chunk_keys[ci] != ck { return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_test_grp_okey", node.declared_name, expected_okey)) }
+        rebuilt_keys.push(ck)
+      }
+    }
+    if rebuilt_keys.length() != expected_chunk_keys.length() || drv_test_grp_okey(compiler_fp, qbe_target, qbe_macos_ver, release, rebuilt_keys) != expected_okey { return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_test_grp_okey", node.declared_name, expected_okey)) }
+    if rec_keys.length() > 0 && pin.lock_handle >= 0L { drv_cas_record_batch_and_evict_pinned(world, cache_dir, rec_keys, rec_sizes, pin) }
+    pkg_units_trace(world, node.declared_name, taken, count)
+    return Ok(())
   }
-  if rebuilt_keys.length() != expected_chunk_keys.length() || drv_test_grp_okey(compiler_fp, qbe_target, qbe_macos_ver, release, rebuilt_keys) != expected_okey {
-    return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_test_grp_okey", node.declared_name, expected_okey))
-  }
-  if rec_keys.length() > 0 && pin.lock_handle >= 0L {
-    drv_cas_record_batch_and_evict_pinned(world, cache_dir, rec_keys, rec_sizes, pin)
-  }
-  Ok(())
+  Err(drv_reach_fmt_err("reach_mismatch", "rebuild_test_grp_okey", node.declared_name, expected_okey))
 }
 
 fn drv_test_grp_hit_reach_check(
@@ -167,6 +190,8 @@ fn drv_test_grp_hit_reach_check(
   pin : DrvCasPinSession, trace : Bool, prof_mask : Int, direct_obj : Bool,
   keep_native_ssa : Bool, verify_mono_canon : Bool, p_reach_idx : Int, p_reach_cnt : Int,
   tm_pin_oks : Array[Bool], si : Int, sel_reach_keys : Array[Array[String]], sel_reach_errs : Array[String],
+  sig_hashes : Map[String, String], stub_hashes : Map[String, String],
+  use_ext_simd : Bool, pkg_cwd : String,
 ) -> Bool {
   let gkeys = sel_reach_keys[si]
   let is_grp = gkeys.length() > 0
@@ -202,6 +227,7 @@ fn drv_test_grp_hit_reach_check(
       world, cache_dir, nodes, topo_order, trans, stub_paths, tk, clos, node,
       tpaths, tsources, embed_res, okey, gkeys, compiler_fp, chunk_fp,
       qbe_target, qbe_macos_ver, release, nat_j2_mask, pin, trace,
+      sig_hashes, stub_hashes, use_ext_simd, pkg_cwd,
     ) {
       Ok(()) => Ok(())
       Err(ge) => if drv_reach_err_parts(ge).0 == "reach_mismatch" { try_single() } else { Err(ge) }
@@ -301,25 +327,17 @@ fn drv_test_emit_grouped(
   let mut cr = cr0
   let mut stub_out = stub0
   if cr.diagnostics.length() > 0 { return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))) }
-  let (prod_diags, dev_prod_absents) = if !check_dev_prod { ([], []) } else {
-    let prod_reqs : Array[EmbedReq] = []
-    for r in cr.tc.embed_reqs {
-      if !drv_ends_with(r.span.file, "_test.pion") { prod_reqs.push(r) }
-    }
-    let p_embed = if prod_reqs.length() > 0 { drv_embed_resolve(world, embed_env(), prod_reqs) } else { embed_resolved_empty() }
-    if p_embed.diags.length() > 0 { (p_embed.diags, []) } else {
-      drv_test_check_prod_cached(world, cache_dir, pin, node, tpaths, tsources, imports, topo_names, sig_hashes, stub_hashes, pkg_cwd, embed_env, p_embed, k0, prod_chunk_fp, prod_reuse_env, compiler_fp, chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd)
-    }
-  }
-  if prod_diags.length() > 0 { return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, prod_diags))) }
-  let merged_abs = sig_absent_pairs_from_keys(drv_merge_absent_keys(sig_absent_keys(cr.tc), drv_merge_absent_keys(prod_absents, dev_prod_absents)))
-  cr.tc.pkg_root = pkg_root
-  cr.tc.pkg_cwd = pkg_cwd
-  let (t_key, t_res) = drv_embed_compile(world, cache_dir, k0, src_key, t_res0, pin=Some(pin))?
-  if t_res.diags.length() > 0 { return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, t_res.diags))) }
+  let pjob = drv_test_grp_prodchk_start(world, cache_dir, pin, nodes, node, cr, tpaths, tsources, imports, topo_names, sig_hashes, stub_hashes, pkg_cwd, embed_env, k0, prod_chunk_fp, prod_reuse_env, compiler_fp, chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd, check_dev_prod, nw_max > 1)
+  let wait_pjob = fn() -> (String, Array[String]) { drv_test_grp_prodchk_wait(world, pjob, cache_dir, pin, nodes, node, tpaths, tsources, imports, topo_names, sig_hashes, stub_hashes, pkg_cwd, embed_env, k0, prod_chunk_fp, prod_reuse_env, compiler_fp, chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd) }
+  cr.tc.pkg_root = pkg_root; cr.tc.pkg_cwd = pkg_cwd
+  let (t_key, t_res) = match drv_embed_compile(world, cache_dir, k0, src_key, t_res0, pin=Some(pin)) { Ok(v) => v; Err(e) => { let _ = wait_pjob(); return Err(e) } }
+  if t_res.diags.length() > 0 { let _ = wait_pjob(); return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, t_res.diags))) }
   let (tnames, tfiles) = drv_test_list(cr.pkg, fn(p : String) -> String { drv_test_rel_path(node.dir, p) })
   let run_idx = drv_filter_tests(tnames, filters)
   if tnames.length() == 0 || run_idx.length() == 0 {
+    let (p_err, dev_prod_absents) = wait_pjob()
+    if p_err.length() > 0 { return Err(p_err) }
+    let merged_abs = sig_absent_pairs_from_keys(drv_merge_absent_keys(sig_absent_keys(cr.tc), drv_merge_absent_keys(prod_absents, dev_prod_absents)))
     return Ok(DrvTestGroupedOut::{ t_key, embed: t_res, names: tnames, files: tfiles, run_idx, absents: merged_abs, okey: "", chunks: None })
   }
   let mut attempt = 0
@@ -377,14 +395,11 @@ fn drv_test_emit_grouped(
       if staged is Ok((st, _)) { drv_remove_files(world, st.ssas, 0) }
       kept = pkg_kept_new()
       let (cr1, _, stub1) = drv_test_full_check_kept(world, tnode, imports, pkg_cwd, embed_env, pre_embed, test_env, kept)
-      if cr1.diagnostics.length() > 0 { return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr1.diagnostics))) }
-      cr = cr1
-      stub_out = stub1
-      attempt = attempt + 1
-      continue
+      if cr1.diagnostics.length() > 0 { let _ = wait_pjob(); return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr1.diagnostics))) }
+      cr = cr1; stub_out = stub1; attempt = attempt + 1; continue
     }
     match staged {
-      Err(e) => return Err(if drv_starts_with(e, "DIAG\n") { slice_str(e, 5, e.length()) } else if drv_starts_with(e, "ERR\n") { slice_str(e, 4, e.length()) } else { e })
+      Err(e) => { let _ = wait_pjob(); return Err(if drv_starts_with(e, "DIAG\n") { slice_str(e, 5, e.length()) } else if drv_starts_with(e, "ERR\n") { slice_str(e, 4, e.length()) } else { e }) }
       Ok((st, _)) => {
         for ck in st.keys { drv_cas_pin_add(pin, ck) }
         let (hkeys, hobjs) = drv_test_grp_pin_targets(cache_dir, st.keys, st.objs, need_reach)
@@ -397,17 +412,19 @@ fn drv_test_emit_grouped(
             }
             attempt = attempt + 1; continue
           }
+          let _ = wait_pjob()
           return Err("grouped test chunk evicted before compile")
         }
+        let (p_err, dev_prod_absents) = wait_pjob()
+        if p_err.length() > 0 { drv_remove_files(world, st.ssas, 0); return Err(p_err) }
+        let merged_abs = sig_absent_pairs_from_keys(drv_merge_absent_keys(sig_absent_keys(cr.tc), drv_merge_absent_keys(prod_absents, dev_prod_absents)))
         let okey = drv_test_grp_okey(compiler_fp, qbe_target, qbe_macos_ver, release, st.keys)
         if kept.lines.length() > 0 && stub_out is Ok(stub) && stub != "" && cr.tc.pkg_absent_deps.length() == 0 {
           let tsk = sha256_hex("testsig-v1|" + t_key)
           let _ = fs_mkdir_p(world, cache_dir + "/sig")
           let (s_ok, t_ok) = drv_publish_sig_stub(world, k0, tsk, false, cache_dir + "/sig/" + tsk + ".pionsig", emit_pionsig_tc(cr.pkg, cr.tc), cache_dir + "/sig/" + tsk + ".pionstub", Some(stub))
           if s_ok && t_ok {
-            let nk : Array[String] = []
-            let ns : Array[Int64] = []
-            let seen : Map[String, Bool] = Map::new()
+            let nk : Array[String] = []; let ns : Array[Int64] = []; let seen : Map[String, Bool] = Map::new()
             drv_cas_pin_add(pin, tsk)
             drv_ws_record_unique_key(world, cache_dir, tsk, seen, nk, ns)
             pkg_rec_save(world, cache_dir, pin, pkg_rec_text(test_rec_fp, tnode, units, kept), tsk, nk, ns)
@@ -419,5 +436,6 @@ fn drv_test_emit_grouped(
       }
     }
   }
+  let _ = wait_pjob()
   Err("grouped test emit exhausted retry")
 }

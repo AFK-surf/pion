@@ -1941,3 +1941,103 @@ fn drv_testres_record(
     drv_cas_record_batch_and_evict_pinned(world, cache_dir, rec, sizes, pin)
   }
 }
+
+///|
+struct DrvProdchkJob {
+  mut pid : Int64
+  out_path : String
+  p_embed : EmbedResolved
+  mut done : Bool
+  mut err_json : String
+  mut absents : Array[String]
+}
+
+///|
+fn drv_test_grp_prodchk_start(
+  world : World, cache_dir : String, pin : DrvCasPinSession, nodes : Array[PkgNodeInput],
+  node : PkgNodeInput, cr : CheckedPackage, tpaths : Array[String], tsources : Array[String],
+  imports : Array[ImportedPkg], topo_names : Array[String], sig_hashes : Map[String, String],
+  stub_hashes : Map[String, String], pkg_cwd : String, embed_env : () -> DrvEmbedEnv,
+  k0 : String, prod_chunk_fp : String, prod_reuse_env : String, compiler_fp : String,
+  chunk_fp : String, qbe_target : String, qbe_macos_ver : String, release : Bool,
+  nat_j2_mask : Int, use_ext_simd : Bool, check_dev_prod : Bool, can_fork : Bool,
+) -> DrvProdchkJob {
+  if !check_dev_prod || node.dev_deps.length() == 0 {
+    return DrvProdchkJob::{ pid: -1L, out_path: "", p_embed: embed_resolved_empty(), done: true, err_json: "", absents: [] }
+  }
+  let prod_reqs : Array[EmbedReq] = []
+  for r in cr.tc.embed_reqs {
+    if !drv_ends_with(r.span.file, "_test.pion") { prod_reqs.push(r) }
+  }
+  let p_embed = if prod_reqs.length() > 0 { drv_embed_resolve(world, embed_env(), prod_reqs) } else { embed_resolved_empty() }
+  if p_embed.diags.length() > 0 {
+    return DrvProdchkJob::{ pid: -1L, out_path: "", p_embed, done: true, err_json: check_result_to_json(drv_annotate_split_pkg_diags(nodes, p_embed.diags)), absents: [] }
+  }
+  if can_fork && (unsafe { c_cli_is_windows() }) == 0 {
+    let _ = fs_mkdir_p(world, cache_dir + "/testmeta")
+    let parent_pid = unsafe { c_cli_getpid() }
+    let out_path = cache_dir + "/testmeta/" + drv_tmp_path("prodchk", drv_tmp_tag(world, k0))
+    let pid = unsafe { c_cli_fork_worker() }
+    if pid == 0L {
+      if (unsafe { c_cli_watch_parent(parent_pid) }) < 0 { unsafe { c_cli_exit_worker(86) } }
+      let cpin = drv_cas_pin_open(world, cache_dir)
+      let (p_diags, p_abs) = drv_test_check_prod_cached(world, cache_dir, cpin, node, tpaths, tsources, imports, topo_names, sig_hashes, stub_hashes, pkg_cwd, embed_env, p_embed, k0, prod_chunk_fp, prod_reuse_env, compiler_fp, chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd)
+      drv_cas_pin_close(world, cpin)
+      let body = if p_diags.length() > 0 {
+        "DIAG\n" + check_result_to_json(drv_annotate_split_pkg_diags(nodes, p_diags))
+      } else {
+        let sb = StringBuilder()
+        sb.write_string("OK")
+        for a in p_abs { sb.write_string("\n"); sb.write_string(a) }
+        sb.to_string()
+      }
+      unsafe { c_cli_exit_worker(if drv_ws_write_worker_result(world, out_path, body) { 0 } else { 1 }) }
+    }
+    if pid > 0L {
+      return DrvProdchkJob::{ pid, out_path, p_embed, done: false, err_json: "", absents: [] }
+    }
+  }
+  let (p_diags, p_abs) = drv_test_check_prod_cached(world, cache_dir, pin, node, tpaths, tsources, imports, topo_names, sig_hashes, stub_hashes, pkg_cwd, embed_env, p_embed, k0, prod_chunk_fp, prod_reuse_env, compiler_fp, chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd)
+  let ej = if p_diags.length() > 0 { check_result_to_json(drv_annotate_split_pkg_diags(nodes, p_diags)) } else { "" }
+  DrvProdchkJob::{ pid: -1L, out_path: "", p_embed, done: true, err_json: ej, absents: p_abs }
+}
+
+///|
+fn drv_test_grp_prodchk_wait(
+  world : World, job : DrvProdchkJob, cache_dir : String, pin : DrvCasPinSession,
+  nodes : Array[PkgNodeInput], node : PkgNodeInput, tpaths : Array[String], tsources : Array[String],
+  imports : Array[ImportedPkg], topo_names : Array[String], sig_hashes : Map[String, String],
+  stub_hashes : Map[String, String], pkg_cwd : String, embed_env : () -> DrvEmbedEnv,
+  k0 : String, prod_chunk_fp : String, prod_reuse_env : String, compiler_fp : String,
+  chunk_fp : String, qbe_target : String, qbe_macos_ver : String, release : Bool,
+  nat_j2_mask : Int, use_ext_simd : Bool,
+) -> (String, Array[String]) {
+  if job.done { return (job.err_json, job.absents) }
+  let pid = job.pid
+  job.pid = -1L
+  job.done = true
+  let rc = if pid > 0L { unsafe { c_cli_wait_worker(pid) } } else { -1 }
+  let txt = fs_read(world, job.out_path).unwrap_or("")
+  let _ = fs_remove(world, job.out_path)
+  if rc == 0 && txt == "OK" {
+    return ("", [])
+  }
+  if rc == 0 && drv_starts_with(txt, "OK\n") {
+    let abs : Array[String] = []
+    for l in slice_str(txt, 3, txt.length()).split("\n") {
+      if l != "" { abs.push(l) }
+    }
+    job.absents = abs
+    return ("", abs)
+  }
+  if rc == 0 && drv_starts_with(txt, "DIAG\n") {
+    let ej = slice_str(txt, 5, txt.length())
+    job.err_json = ej
+    return (ej, [])
+  }
+  let (p_diags, p_abs) = drv_test_check_prod_cached(world, cache_dir, pin, node, tpaths, tsources, imports, topo_names, sig_hashes, stub_hashes, pkg_cwd, embed_env, job.p_embed, k0, prod_chunk_fp, prod_reuse_env, compiler_fp, chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, use_ext_simd)
+  let ej = if p_diags.length() > 0 { check_result_to_json(drv_annotate_split_pkg_diags(nodes, p_diags)) } else { "" }
+  job.err_json = ej
+  job.absents = p_abs
+  (ej, p_abs)
+}
