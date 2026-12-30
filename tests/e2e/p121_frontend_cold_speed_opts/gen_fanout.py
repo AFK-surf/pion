@@ -50,7 +50,7 @@ def fanout(out):
                 k = (j * 5 + d) % k_inst
                 lines.append("  install_%d(mut f%d)" % (k, j))
                 final[j] = b_val if k % 2 == 0 else c_val
-                row = "#fmutlink $slot_fn_go_%d|install_%d|0" % (j, k)
+                row = "#fmutlink $slot_fn_go_%d|install_%d|@c01:0" % (j, k)
                 if row not in links:
                     links.append(row)
     lines.append("  let cb = fn() -> Int { " + " + ".join("f%d()" % j for j in range(m_locals)) + " }")
