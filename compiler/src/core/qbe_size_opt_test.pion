@@ -4225,3 +4225,165 @@ test "qbe_size_opt_rc_slot_set_closure_still_folds" {
   let nw = qso_count_substr(s, "weak function l $pion_clo_h")
   assert_true(nb == 1 && nw == 1, "bodies=" + nb.to_string() + " weak=" + nw.to_string() + "\n" + s)
 }
+
+///|
+fn qso_gen_unit_enum(name : String, n : Int) -> String {
+  let sb = StringBuilder()
+  sb.write_string("enum ")
+  sb.write_string(name)
+  sb.write_string(" {\n")
+  let mut i = 0
+  while i < n {
+    sb.write_string("  V")
+    sb.write_string(i.to_string())
+    sb.write_string("\n")
+    i = i + 1
+  }
+  sb.write_string("}\n")
+  sb.to_string()
+}
+
+///|
+test "packed_unit_enum_1b_layout_and_boundaries" {
+  let e255_src = qso_gen_unit_enum("E255", 255)
+  let e256_src = qso_gen_unit_enum("E256", 256)
+  let src =
+    #|enum TagClass { Universal; Application; ContextSpecific; Private }
+    #|#derive(Eq)
+    #|val struct Tag { tag_class : TagClass; constructed : Bool; number : Int }
+    #|val struct Wrap1 { c : TagClass }
+    #|val struct Pair2 { a : TagClass; b : Bool }
+    #|#derive(Eq)
+    #|val struct FloatTag { c : TagClass; x : Float }
+    #|
+    + e255_src + e256_src +
+    #|val struct W255 { e : E255; b : Bool; n : Int }
+    #|val struct W256 { e : E256; b : Bool }
+    #|pub fn mk_tag(c : TagClass, con : Bool, n : Int) -> Tag { Tag::{ tag_class: c, constructed: con, number: n } }
+    #|pub fn get_tc(t : Tag) -> TagClass { t.tag_class }
+    #|pub fn mk_255(e : E255, b : Bool, n : Int) -> W255 { W255::{ e: e, b: b, n: n } }
+    #|pub fn get_255(w : W255) -> E255 { w.e }
+    #|pub fn mk_256(e : E256, b : Bool) -> W256 { W256::{ e: e, b: b } }
+    #|pub fn get_256(w : W256) -> E256 { w.e }
+    #|pub fn map_keys(m : Map[Tag, Int]) -> Array[Tag] { m.keys() }
+    #|pub fn float_eq(a : FloatTag, b : FloatTag) -> Bool { a == b }
+    #|pub fn tag_eq(a : Tag, b : Tag) -> Bool { a == b }
+  let cr = qso_chk("penum", src, [], [])
+  for wasm in [false, true] {
+    let g = qbe_new_for_target_name(cr.tc, false, false, wasm, "")
+    let tc = TEnum("TagClass", [])
+    let tag_ty = TStruct("Tag", [])
+    let wrap1_ty = TStruct("Wrap1", [])
+    let pair2_ty = TStruct("Pair2", [])
+    let w255_ty = TStruct("W255", [])
+    let w256_ty = TStruct("W256", [])
+    let tag_info = match qbe_packed_val_info(g, tag_ty) { Some(v) => v; None => { assert_true(false, "Tag info"); return } }
+    assert_eq(tag_info.byte_size, 8)
+    assert_eq(tag_info.max_align, 4)
+    assert_true(tag_info.field_offs == [0, 1, 4], "tag offs")
+    assert_true(tag_info.field_sizes == [1, 1, 4], "tag sizes")
+    assert_true(qbe_is_packed_val_ty(g, tag_ty), "Tag packed")
+    assert_true(!qbe_is_obj_ty(g, tag_ty), "Tag non-obj")
+    assert_true(qbe_packed_val_is_hashable_scalar(g, tag_ty), "Tag hashable")
+    let w1_info = match qbe_packed_val_info(g, wrap1_ty) { Some(v) => v; None => { assert_true(false, "Wrap1 info"); return } }
+    assert_eq(w1_info.byte_size, 1)
+    assert_eq(w1_info.max_align, 1)
+    assert_true(qbe_is_u8_array_elem(g, wrap1_ty), "Wrap1 u8 elem")
+    let p2_info = match qbe_packed_val_info(g, pair2_ty) { Some(v) => v; None => { assert_true(false, "Pair2 info"); return } }
+    assert_eq(p2_info.byte_size, 2)
+    assert_eq(p2_info.max_align, 1)
+    assert_true(qbe_is_4b_array_elem(g, pair2_ty), "Pair2 4b elem")
+    assert_true(qbe_is_packed32_scalar(g, pair2_ty), "Pair2 packed32")
+    assert_true(!qbe_tuple_never_packs([tc, tc, tc]), "triple unit enum can pack")
+    assert_eq(qbe_packed_val_bytes(g, TTuple([tc, tc, tc])), 3)
+    let info255 = match qbe_packed_val_info(g, w255_ty) { Some(v) => v; None => { assert_true(false, "W255 info"); return } }
+    assert_eq(info255.byte_size, 8)
+    assert_true(info255.field_offs == [0, 1, 4] && info255.field_sizes == [1, 1, 4], "W255 1B enum")
+    let info256 = match qbe_packed_val_info(g, w256_ty) { Some(v) => v; None => { assert_true(false, "W256 info"); return } }
+    assert_eq(info256.byte_size, 8)
+    assert_true(info256.field_offs == [0, 4] && info256.field_sizes == [4, 1], "W256 4B enum fallback")
+    let ssa = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, true, false, [], wasm).ssa
+    let f_mk255 = qso_extract_fn(ssa, "$pion_pkg_penum_fn_mk_255")
+    assert_true(f_mk255.contains("and ") && f_mk255.contains(", 255"), f_mk255)
+    let f_get255 = qso_extract_fn(ssa, "$pion_pkg_penum_fn_get_255")
+    assert_true(f_get255.contains("and ") && f_get255.contains(", 255") && !f_get255.contains("extuw"), f_get255)
+    let f_get256 = qso_extract_fn(ssa, "$pion_pkg_penum_fn_get_256")
+    assert_true(f_get256.contains("extuw"), f_get256)
+    assert_true(ssa.contains("=l and %a, 255") && ssa.contains("=l and %b, 255"), "packed eq mask 1B enum")
+    assert_true(ssa.contains("pion_vmap_keys_"), "vmap keys emitted")
+  }
+}
+
+///|
+test "wide_sret_pod_val_struct_5_to_8_fields" {
+  let src =
+    #|enum TagClass { Universal; Application; ContextSpecific; Private }
+    #|enum Asn1Err { Eof(Int); Bad(String) }
+    #|val struct Tag { tag_class : TagClass; constructed : Bool; number : Int }
+    #|val struct Pod5 { tag : Tag; a : Int; b : Int; c : Int; d : Int }
+    #|val struct Pod6 { tag : Tag; a : Int; b : Int; c : Int; d : Int; e : Int }
+    #|val struct Pod7 { tag : Tag; a : Int; b : Int; c : Int; d : Int; e : Int; f : Int }
+    #|val struct Pod8 { tag : Tag; a : Int; b : Int; c : Int; d : Int; e : Int; f : Int; g : Int }
+    #|val struct Pod9 { tag : Tag; a : Int; b : Int; c : Int; d : Int; e : Int; f : Int; g : Int; h : Int }
+    #|val struct Rc5 { tag : Tag; a : Int; b : Int; c : Int; s : String }
+    #|pub fn make_pod5(n : Int) -> Result[Pod5, Asn1Err] {
+    #|  if n < 0 { return Err(Asn1Err::Eof(n)) }
+    #|  Ok(Pod5::{ tag: Tag::{ tag_class: TagClass::Universal, constructed: true, number: n }, a: 1, b: 2, c: 3, d: 4 })
+    #|}
+    #|pub fn make_pod8(n : Int) -> Result[Pod8, Asn1Err] {
+    #|  if n < 0 { return Err(Asn1Err::Eof(n)) }
+    #|  Ok(Pod8::{ tag: Tag::{ tag_class: TagClass::Private, constructed: false, number: n }, a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 })
+    #|}
+    #|pub fn make_opt8(n : Int) -> Option[Pod8] {
+    #|  if n < 0 { return None }
+    #|  Some(Pod8::{ tag: Tag::{ tag_class: TagClass::ContextSpecific, constructed: true, number: n }, a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 })
+    #|}
+    #|pub fn use_pod5(n : Int) -> Int {
+    #|  match make_pod5(n) {
+    #|    Ok(h) => h.tag.number + h.d
+    #|    Err(_) => -1
+    #|  }
+    #|}
+    #|pub fn esc_pod5(n : Int, out : Array[Result[Pod5, Asn1Err]]) -> Unit {
+    #|  out.push(make_pod5(n))
+    #|}
+    #|pub fn esc_opt8(n : Int, out : Array[Option[Pod8]]) -> Unit {
+    #|  out.push(make_opt8(n))
+    #|}
+    #|pub fn br_pod5(flag : Bool, n : Int) -> Int {
+    #|  let r = if flag {
+    #|    let m = n + 1
+    #|    Ok(Pod5::{ tag: Tag::{ tag_class: TagClass::Application, constructed: false, number: m }, a: 10, b: 20, c: 30, d: 40 })
+    #|  } else {
+    #|    Err(Asn1Err::Eof(n))
+    #|  }
+    #|  match r {
+    #|    Ok(h) => h.tag.number + h.a + h.d
+    #|    Err(_) => -2
+    #|  }
+    #|}
+  let cr = qso_chk("ws8", src, [], [])
+  let err_ty = TEnum("Asn1Err", [])
+  for wasm in [false, true] {
+    let g = qbe_new_for_target_name(cr.tc, false, false, wasm, "")
+    assert_eq(qbe_sret_wide_payload_words(g, TResult(TStruct("Pod5", []), err_ty)), 5)
+    assert_eq(qbe_sret_wide_payload_words(g, TResult(TStruct("Pod6", []), err_ty)), 6)
+    assert_eq(qbe_sret_wide_payload_words(g, TResult(TStruct("Pod7", []), err_ty)), 7)
+    assert_eq(qbe_sret_wide_payload_words(g, TResult(TStruct("Pod8", []), err_ty)), 8)
+    assert_eq(qbe_sret_wide_payload_words(g, TOption(TStruct("Pod5", []))), 5)
+    assert_eq(qbe_sret_wide_payload_words(g, TOption(TStruct("Pod8", []))), 8)
+    assert_eq(qbe_sret_wide_payload_words(g, TResult(TStruct("Pod9", []), err_ty)), 0)
+    assert_eq(qbe_sret_wide_payload_words(g, TResult(TStruct("Rc5", []), err_ty)), 0)
+    let ssa = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, false, false, [], wasm).ssa
+    let f_mk5 = qso_extract_fn(ssa, "$pion_pkg_ws8_fn_make_pod5")
+    assert_true(f_mk5.contains("%__sret") && !f_mk5.contains("pion_alloc_uninit(w 40"), f_mk5)
+    let f_mk8 = qso_extract_fn(ssa, "$pion_pkg_ws8_fn_make_pod8")
+    assert_true(f_mk8.contains("%__sret") && !f_mk8.contains("pion_alloc_uninit(w 64"), f_mk8)
+    let f_use5 = qso_extract_fn(ssa, "$pion_pkg_ws8_fn_use_pod5")
+    assert_true(f_use5.contains("alloc8 48") && !f_use5.contains("pion_alloc_uninit"), f_use5)
+    let f_br5 = qso_extract_fn(ssa, "$pion_pkg_ws8_fn_br_pod5")
+    assert_true(f_br5.contains("alloc8 48") && !f_br5.contains("pion_alloc_uninit"), f_br5)
+    assert_true(ssa.contains("wide_tup5"), "wide_tup5 helper")
+    assert_true(ssa.contains("wide_opt8"), "wide_opt8 helper")
+  }
+}
