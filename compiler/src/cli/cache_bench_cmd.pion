@@ -4473,6 +4473,9 @@ struct DrvServerSnapshot {
   mut cs_answers : Array[DrvCsAnswer]
   mut cs_bases : Array[DrvCsBase]
   mut cs_iface : Map[String, DrvCsIface]
+  /// Non-`None` when running in whole-workspace mode (virtual workspace
+  /// opened without `--package`).
+  ws_state : Option[DrvWsServerState]
 }
 
 ///|
@@ -4494,17 +4497,30 @@ fn drv_server_write_warnings(sb : StringBuilder, warnings : Array[String]) -> Un
 }
 
 ///|
-/// Lowers the root package's manifest switches onto a `check --server` `files`
+/// Lowers a package's manifest switches onto a `check --server` `files`
 /// overlay exactly as the loader does for on-disk sources: production files get
 /// the production policy, and test files get the test-specific unsafe policy.
-fn drv_server_overlay_src(snap : DrvServerSnapshot, rel : String, src : String) -> String {
+fn drv_server_overlay_src_for(
+  no_io_enabled : Bool,
+  unsafe_policy : UnsafePolicy,
+  rel : String,
+  src : String,
+) -> String {
   if drv_ends_with(rel, "_test.pion") {
-    return src + manifest_unsafe_suffix(snap.unsafe_policy, true)
+    return src + manifest_unsafe_suffix(unsafe_policy, true)
   }
-  manifest_apply_unsafe(manifest_apply_no_io([src], snap.no_io_enabled), snap.unsafe_policy)[0]
+  manifest_apply_unsafe(manifest_apply_no_io([src], no_io_enabled), unsafe_policy)[0]
 }
 
 ///|
+fn drv_server_overlay_src(snap : DrvServerSnapshot, rel : String, src : String) -> String {
+  drv_server_overlay_src_for(snap.no_io_enabled, snap.unsafe_policy, rel, src)
+}
+
+///|
+/// `expect_ws`: 0 = auto (virtual workspace enters whole-workspace mode when
+/// `pkg_filter` is empty), 1 = reload of an existing whole-workspace snapshot,
+/// 2 = reload of an existing single-package snapshot.
 fn drv_load_server_snapshot(
   world : World,
   target : String,
@@ -4515,6 +4531,7 @@ fn drv_load_server_snapshot(
   require_manifest : Int,
   pinned_manifest_dir : String,
   pinned_pkg_dir : String,
+  expect_ws~ : Int = 0,
 ) -> Result[DrvServerSnapshot, String] {
   let detected_mf = if require_manifest == 1 {
     let mf_file = drv_join_path(pinned_manifest_dir, "pion.toml")
@@ -4531,20 +4548,34 @@ fn drv_load_server_snapshot(
     Some(root_dir) => {
       let root_abs = drv_canon_dir(world, root_dir)
       let root_mf_path = drv_join_path(root_abs, "pion.toml")
+      let mut is_virtual_ws = false
       if fs_exists(world, root_mf_path) {
         match fs_read(world, root_mf_path) {
           Ok(mf_txt) =>
             match parse_pion_toml(mf_txt) {
-              Ok(mf) =>
-                if mf.is_workspace && pkg_filter.length() == 0 {
-                  return Err("virtual workspace requires `--package <name>`")
-                }
+              Ok(mf) => is_virtual_ws = mf.is_workspace && mf.name.length() == 0
               Err(e) => return Err("invalid `pion.toml`: " + e)
             }
           Err(e) => return Err("failed to read `pion.toml`: " + e)
         }
       } else if require_manifest == 1 {
         return Err("missing `pion.toml` in `" + root_abs + "`")
+      }
+      if is_virtual_ws && pkg_filter.length() == 0 {
+        if expect_ws == 2 {
+          return Err("virtual workspace requires `--package <name>`")
+        }
+        return drv_load_ws_server_snapshot(
+          world,
+          root_dir,
+          root_abs,
+          locked,
+          offline,
+          active_target,
+        )
+      }
+      if expect_ws == 1 {
+        return Err("workspace root mode changed on reload (expected virtual workspace)")
       }
       let ws = drv_load_workspace_opts_target(
         world,
@@ -4668,9 +4699,13 @@ fn drv_load_server_snapshot(
         cs_answers: [],
         cs_bases: [],
         cs_iface: cs_iface,
+        ws_state: None,
       })
     }
     None => {
+      if expect_ws == 1 {
+        return Err("workspace root mode changed on reload (expected virtual workspace)")
+      }
       if pkg_filter.length() > 0 {
         return Err("`--package` requires a `pion.toml` workspace/package target")
       }
@@ -4742,6 +4777,7 @@ fn drv_load_server_snapshot(
         cs_answers: [],
         cs_bases: [],
         cs_iface: cs_iface,
+        ws_state: None,
       })
     }
   }
@@ -5541,6 +5577,2329 @@ fn drv_cs_check_against(
 }
 
 ///|
+/// Whole-workspace resident state for `pionc check --server <ws_dir>` (no
+/// `--package`). Stores every package in topological order with its baseline
+/// files, parsed ASTs, dependency edges, and bounded per-package prod/test
+/// early cut-off caches (`DrvWsPkgProd` / `DrvWsPkgTest`), plus a bounded
+/// level-0 answer cache (`DrvWsAnswer`).
+struct DrvWsEmbedGroup {
+  pkg_idx : Int
+  had_err : Bool
+  reqs : Array[EmbedReq]
+}
+
+///|
+struct DrvWsAnswer {
+  include_tests : Bool
+  include_types : Bool
+  filter_mode : Int
+  filters : Array[String]
+  full_replace : Bool
+  overlay_rels : Array[String]
+  overlay_srcs : Array[String]
+  removed_rels : Array[String]
+  is_baseline : Bool
+  embeds : Array[DrvWsEmbedGroup]
+  tc_diags : Array[Diagnostic]
+  warnings : Array[String]
+  types_json : String
+}
+
+///|
+struct DrvWsPkgProd {
+  gen : Int64
+  rels : Array[String]
+  srcs : Array[String]
+  dep_sig_hashes : Array[String]
+  dep_has_errs : Array[Bool]
+  dep_gens : Array[Int64]
+  absent_deps : Array[(String, String)]
+  any_dep_err : Bool
+  has_err : Bool
+  tc_diags : Array[Diagnostic]
+  unsafe_warnings : Array[Diagnostic]
+  eff_sig_hash : String
+  embed_reqs : Array[EmbedReq]
+  mut pkg_opt : Option[Package]
+  mut stub_text : String
+  mut imported : Option[ImportedPkg]
+  mut stub_path : String
+  from_cas : Bool
+  mut is_baseline : Bool
+}
+
+///|
+struct DrvWsPkgTest {
+  rels : Array[String]
+  srcs : Array[String]
+  dep_sig_hashes : Array[String]
+  dep_has_errs : Array[Bool]
+  dep_gens : Array[Int64]
+  absent_deps : Array[(String, String)]
+  has_err : Bool
+  tc_diags : Array[Diagnostic]
+  unsafe_warnings : Array[Diagnostic]
+  embed_reqs : Array[EmbedReq]
+  mut is_baseline : Bool
+}
+
+///|
+struct DrvWsServerPkg {
+  node : PkgNodeInput
+  pkg_abs : String
+  ws_prefix : String
+  mf_text : String
+  editable : Bool
+  test_local : Bool
+  test_only : Bool
+  test_err_rels : Array[String]
+  test_read_errs : Map[String, String]
+  blocked_dirs : Map[String, Bool]
+  blocked_list : Array[String]
+  trans_topo : Array[Int]
+  trans_names : Array[String]
+  test_closure_topo : Array[Int]
+  base_rels : Array[String]
+  base_paths : Array[String]
+  base_sources : Array[String]
+  base_src_by_rel : Map[String, String]
+  base_parsed : Map[String, ParseResult]
+  test_rels : Array[String]
+  test_paths : Array[String]
+  test_sources : Array[String]
+  test_src_by_rel : Map[String, String]
+  test_parsed : Map[String, ParseResult]
+  mut prod_cache : Array[DrvWsPkgProd]
+  mut test_cache : Array[DrvWsPkgTest]
+}
+
+///|
+struct DrvWsServerState {
+  root_dir : String
+  root_abs : String
+  root_mf_text : String
+  cwd : String
+  locked : Bool
+  offline : Bool
+  active_target : String
+  is_test_graph : Bool
+  mut test_state : Option[DrvWsServerState]
+  nodes : Array[PkgNodeInput]
+  topo_order : Array[Int]
+  pkgs : Array[DrvWsServerPkg]
+  /// Lowercased workspace-relative baseline paths -> all exact baseline spellings,
+  /// plus lowercase keys that collide on disk, for O(1) collision checks when clean.
+  /// `base_all_lower` unions prod + test files so cross-table collisions
+  /// (e.g. `x_TEST.pion` vs `x_test.pion`) are caught when `include_tests: true`.
+  base_prod_lower : Map[String, Array[String]]
+  base_all_lower : Map[String, Array[String]]
+  dup_prod_keys : Array[String]
+  dup_all_keys : Array[String]
+  warnings : Array[String]
+  mut next_gen : Int64
+  mut answers : Array[DrvWsAnswer]
+}
+
+///|
+let DRV_WS_PKG_CACHE_MAX : Int = 4
+
+///|
+/// Matches `drv_load_pkg_dir_sources_for` + `drv_walk_src_dirs_rec` ordering:
+/// files in a directory precede files in subdirectories (recursive byte order).
+fn drv_ws_path_order_lt(a : String, b : String) -> Bool {
+  let na = a.length()
+  let nb = b.length()
+  let mut ia = 0
+  let mut ib = 0
+  while ia < na && ib < nb {
+    let mut ea = ia
+    while ea < na && str_code_at(a, ea) != 47 {
+      ea = ea + 1
+    }
+    let mut eb = ib
+    while eb < nb && str_code_at(b, eb) != 47 {
+      eb = eb + 1
+    }
+    let a_dir = ea < na
+    let b_dir = eb < nb
+    let sa = slice_str(a, ia, ea)
+    let sb = slice_str(b, ib, eb)
+    if sa != sb || a_dir != b_dir {
+      if a_dir != b_dir {
+        return !a_dir
+      }
+      return drv_str_lt(sa, sb)
+    }
+    ia = ea + 1
+    ib = eb + 1
+  }
+  ia >= na && ib < nb
+}
+
+///|
+fn drv_ws_sort_indices_by_str(arr : Array[String], tree_order : Bool) -> Array[Int] {
+  let n = arr.length()
+  let idx : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    idx.push(i)
+    i = i + 1
+  }
+  drv_ws_merge_sort_idx(arr, idx, tree_order)
+}
+
+///|
+fn drv_ws_merge_sort_idx(arr : Array[String], idx : Array[Int], tree_order : Bool) -> Array[Int] {
+  let n = idx.length()
+  if n <= 1 {
+    return idx
+  }
+  let mid = n / 2
+  let left : Array[Int] = []
+  let right : Array[Int] = []
+  let mut i = 0
+  while i < mid {
+    left.push(idx[i])
+    i = i + 1
+  }
+  while i < n {
+    right.push(idx[i])
+    i = i + 1
+  }
+  let sl = drv_ws_merge_sort_idx(arr, left, tree_order)
+  let sr = drv_ws_merge_sort_idx(arr, right, tree_order)
+  let out : Array[Int] = []
+  let mut li = 0
+  let mut ri = 0
+  while li < sl.length() && ri < sr.length() {
+    let less = if tree_order {
+      drv_ws_path_order_lt(arr[sl[li]], arr[sr[ri]])
+    } else {
+      drv_str_lt(arr[sl[li]], arr[sr[ri]])
+    }
+    if less {
+      out.push(sl[li])
+      li = li + 1
+    } else {
+      out.push(sr[ri])
+      ri = ri + 1
+    }
+  }
+  while li < sl.length() {
+    out.push(sl[li])
+    li = li + 1
+  }
+  while ri < sr.length() {
+    out.push(sr[ri])
+    ri = ri + 1
+  }
+  out
+}
+
+///|
+fn drv_ws_sort_triples(
+  rels_in : Array[String],
+  paths_in : Array[String],
+  srcs_in : Array[String],
+) -> (Array[String], Array[String], Array[String]) {
+  let order = drv_ws_sort_indices_by_str(rels_in, true)
+  let rels : Array[String] = []
+  let paths : Array[String] = []
+  let srcs : Array[String] = []
+  let mut i = 0
+  while i < order.length() {
+    let j = order[i]
+    rels.push(rels_in[j])
+    paths.push(paths_in[j])
+    srcs.push(srcs_in[j])
+    i = i + 1
+  }
+  (rels, paths, srcs)
+}
+
+///|
+fn drv_ws_sort_pairs(
+  rels_in : Array[String],
+  srcs_in : Array[String],
+) -> (Array[String], Array[String]) {
+  let order = drv_ws_sort_indices_by_str(rels_in, false)
+  let rels : Array[String] = []
+  let srcs : Array[String] = []
+  let mut i = 0
+  while i < order.length() {
+    let j = order[i]
+    rels.push(rels_in[j])
+    srcs.push(srcs_in[j])
+    i = i + 1
+  }
+  (rels, srcs)
+}
+
+///|
+fn drv_ws_rel_prefix(root : String, pkg_dir : String) -> Option[String] {
+  if !drv_path_within(pkg_dir, root) {
+    return None
+  }
+  if pkg_dir == root {
+    return Some("")
+  }
+  let skip = if drv_ends_with(root, "/") { root.length() } else { root.length() + 1 }
+  Some(slice_str(pkg_dir, skip, pkg_dir.length()) + "/")
+}
+
+///|
+fn drv_ws_embed_env(world : World, pkg : DrvWsServerPkg) -> DrvEmbedEnv {
+  let env = drv_embed_env_pkg_dir(world, pkg.pkg_abs, pkg.node.embed_defines)
+  drv_embed_env(pkg.node.dir, env.root, env.version, env.defines, pkg.node.embed_inline)
+}
+
+///|
+fn drv_ws_map_rel_path(ws : DrvWsServerState, ws_rel : String) -> Option[(Int, String)] {
+  let mut best_k = -1
+  let mut best_len = -1
+  let mut k = 0
+  while k < ws.pkgs.length() {
+    let p = ws.pkgs[k]
+    if p.editable {
+      let pref = p.ws_prefix
+      if pref.length() == 0 {
+        if best_len < 0 {
+          best_k = k
+          best_len = 0
+        }
+      } else if drv_starts_with(ws_rel, pref) && pref.length() > best_len && ws_rel.length() > pref.length() {
+        best_k = k
+        best_len = pref.length()
+      }
+    }
+    k = k + 1
+  }
+  if best_k < 0 {
+    return None
+  }
+  let pref = ws.pkgs[best_k].ws_prefix
+  let pkg_rel = if pref.length() == 0 { ws_rel } else { slice_str(ws_rel, pref.length(), ws_rel.length()) }
+  Some((best_k, pkg_rel))
+}
+
+///|
+fn drv_ws_remember_answer(ws : DrvWsServerState, a : DrvWsAnswer) -> Unit {
+  let out : Array[DrvWsAnswer] = [a]
+  for b in ws.answers {
+    if out.length() < DRV_CS_ANSWERS_MAX && !physical_equal(b, a) {
+      out.push(b)
+    }
+  }
+  ws.answers = out
+}
+
+///|
+fn drv_ws_remember_prod(pkg : DrvWsServerPkg, entry : DrvWsPkgProd) -> Unit {
+  let out : Array[DrvWsPkgProd] = [entry]
+  let mut kept_base = entry.is_baseline
+  for old in pkg.prod_cache {
+    if physical_equal(old, entry) {
+      continue
+    }
+    if old.is_baseline && !kept_base {
+      out.push(old)
+      kept_base = true
+    } else if out.length() < DRV_WS_PKG_CACHE_MAX - (if !kept_base { 1 } else { 0 }) {
+      out.push(old)
+    }
+  }
+  // Ensure an existing baseline entry is never evicted by non-baseline edits.
+  if !kept_base {
+    for old in pkg.prod_cache {
+      if old.is_baseline && !physical_equal(old, entry) {
+        out.push(old)
+        break
+      }
+    }
+  }
+  pkg.prod_cache = out
+}
+
+///|
+fn drv_ws_remember_test(pkg : DrvWsServerPkg, entry : DrvWsPkgTest) -> Unit {
+  let out : Array[DrvWsPkgTest] = [entry]
+  let mut kept_base = entry.is_baseline
+  for old in pkg.test_cache {
+    if physical_equal(old, entry) {
+      continue
+    }
+    if old.is_baseline && !kept_base {
+      out.push(old)
+      kept_base = true
+    } else if out.length() < DRV_WS_PKG_CACHE_MAX - (if !kept_base { 1 } else { 0 }) {
+      out.push(old)
+    }
+  }
+  if !kept_base {
+    for old in pkg.test_cache {
+      if old.is_baseline && !physical_equal(old, entry) {
+        out.push(old)
+        break
+      }
+    }
+  }
+  pkg.test_cache = out
+}
+
+///|
+/// Records sub-packages (`pion.toml`) and non-real directories (e.g. symlink
+/// dirs) under `src/` and `tests/` once at snapshot load time so overlay
+/// classification never reads disk after snapshot publication.
+fn drv_ws_snapshot_dirs_rec(
+  world : World,
+  cur_abs : String,
+  rel_prefix : String,
+  is_root : Bool,
+  blocked : Map[String, Bool],
+  blocked_list : Array[String],
+) -> Unit {
+  let kind = drv_lstat_kind(cur_abs)
+  if kind == 0 {
+    return
+  }
+  if is_root {
+    if !fs_is_dir(world, cur_abs) {
+      blocked.set(rel_prefix, true)
+      blocked_list.push(rel_prefix)
+      return
+    }
+  } else if kind != 2 {
+    blocked.set(rel_prefix, true)
+    blocked_list.push(rel_prefix)
+    return
+  }
+  let entries = fs_list_dir(world, cur_abs)
+  if drv_str_arr_contains(entries, "pion.toml") {
+    blocked.set(rel_prefix, true)
+    blocked_list.push(rel_prefix)
+    return
+  }
+  for name in entries {
+    if name.length() == 0 || str_code_at(name, 0) == 46 {
+      continue
+    }
+    let full = drv_join_path(cur_abs, name)
+    let child_kind = drv_lstat_kind(full)
+    let child_rel = rel_prefix + name + "/"
+    if child_kind == 2 {
+      drv_ws_snapshot_dirs_rec(world, full, child_rel, false, blocked, blocked_list)
+    } else if child_kind != 0 {
+      // Block symlink dirs and existing regular files used as dir prefixes.
+      blocked.set(child_rel, true)
+      blocked_list.push(child_rel)
+    }
+  }
+}
+
+///|
+fn drv_ws_snapshot_blocked_dirs(
+  world : World,
+  pkg_dir : String,
+) -> (Map[String, Bool], Array[String]) {
+  let blocked : Map[String, Bool] = Map([])
+  let blocked_list : Array[String] = []
+  drv_ws_snapshot_dirs_rec(world, drv_join_path(pkg_dir, "src"), "src/", true, blocked, blocked_list)
+  drv_ws_snapshot_dirs_rec(world, drv_join_path(pkg_dir, "tests"), "tests/", true, blocked, blocked_list)
+  (blocked, drv_merge_sort_strs(blocked_list))
+}
+
+///|
+/// Looks up manifest bytes strictly from `ws.manifest_texts` (never re-reading disk).
+fn drv_ws_lookup_manifest(
+  manifest_texts : Map[String, String],
+  dir_abs : String,
+  dir_norm : String,
+  dir_raw : String,
+) -> Result[String, String] {
+  let c1 = drv_join_path(dir_norm, "pion.toml")
+  match manifest_texts.get(c1) {
+    Some(t) => return Ok(t)
+    None => ()
+  }
+  let c2 = drv_join_path(dir_abs, "pion.toml")
+  if c2 != c1 {
+    match manifest_texts.get(c2) {
+      Some(t) => return Ok(t)
+      None => ()
+    }
+  }
+  let c3 = drv_join_path(drv_normalize_path(dir_raw), "pion.toml")
+  if c3 != c1 && c3 != c2 {
+    match manifest_texts.get(c3) {
+      Some(t) => return Ok(t)
+      None => ()
+    }
+  }
+  let c4 = drv_join_path(dir_raw, "pion.toml")
+  if c4 != c1 && c4 != c2 && c4 != c3 {
+    match manifest_texts.get(c4) {
+      Some(t) => return Ok(t)
+      None => ()
+    }
+  }
+  Err("missing cached manifest text for `" + dir_abs + "`")
+}
+
+///|
+/// Discovers all active `*_test.pion` files for a package without aborting on
+/// the first unreadable file, returning ok `(rels, paths, srcs)` plus per-file
+/// read errors keyed by package-relative path (sorted in tree order).
+fn drv_ws_load_test_files(
+  world : World,
+  dir : String,
+  target_rules : Map[String, Array[String]],
+  active_target : String,
+  pre_opt : Option[(Bool, Array[String])],
+  unsafe_policy : UnsafePolicy,
+) -> (Array[String], Array[String], Array[String], Array[String], Map[String, String]) {
+  let unsafe_suffix = manifest_unsafe_suffix(unsafe_policy, true)
+  let discovered : Array[String] = []
+  match pre_opt {
+    Some((has_tdir, pre_paths)) => {
+      discovered.extend(pre_paths)
+      if has_tdir {
+        let test_dirs = drv_walk_src_dirs(world, drv_join_path(dir, "tests"), rel_prefix="tests/")
+        for sd in test_dirs {
+          for name in sd.entries {
+            if drv_is_test_source_file(name) &&
+              manifest_target_file_active(target_rules, sd.rel_prefix + name, active_target) {
+              discovered.push(drv_join_path(sd.abs_dir, name))
+            }
+          }
+        }
+      }
+    }
+    None => {
+      let root_entries = fs_list_dir(world, dir)
+      let scan_dirs : Array[DrvSrcDir] = [
+        DrvSrcDir::{ abs_dir: dir, rel_prefix: "", entries: root_entries },
+      ]
+      drv_push_src_dirs(scan_dirs, drv_walk_src_dirs(world, drv_join_path(dir, "src")))
+      drv_push_src_dirs(
+        scan_dirs,
+        drv_walk_src_dirs(world, drv_join_path(dir, "tests"), rel_prefix="tests/"),
+      )
+      for sd in scan_dirs {
+        for name in sd.entries {
+          if drv_is_test_source_file(name) &&
+            manifest_target_file_active(target_rules, sd.rel_prefix + name, active_target) {
+            discovered.push(drv_join_path(sd.abs_dir, name))
+          }
+        }
+      }
+    }
+  }
+  let raw_trels : Array[String] = []
+  let raw_tpaths : Array[String] = []
+  let raw_tsrcs : Array[String] = []
+  let raw_err_rels : Array[String] = []
+  let err_map : Map[String, String] = Map([])
+  for fpath in discovered {
+    let rel = pkg_rebase_rel_path(dir, fpath)
+    match fs_read(world, fpath) {
+      Ok(content) => {
+        raw_trels.push(rel)
+        raw_tpaths.push(fpath)
+        raw_tsrcs.push(content + unsafe_suffix)
+      }
+      Err(msg) => {
+        raw_err_rels.push(rel)
+        err_map.set(rel, "failed to read " + fpath + ": " + msg)
+      }
+    }
+  }
+  let (trels, tpaths, tsrcs) = drv_ws_sort_triples(raw_trels, raw_tpaths, raw_tsrcs)
+  let err_order = drv_ws_sort_indices_by_str(raw_err_rels, true)
+  let err_rels : Array[String] = []
+  for idx in err_order {
+    err_rels.push(raw_err_rels[idx])
+  }
+  (trels, tpaths, tsrcs, err_rels, err_map)
+}
+
+///|
+fn drv_ws_prod_matches(base : DrvWsServerState, cand : DrvWsServerState) -> Bool {
+  if base.root_mf_text != cand.root_mf_text {
+    return false
+  }
+  let base_map : Map[String, DrvWsServerPkg] = Map([])
+  for p in base.pkgs {
+    if !p.test_only {
+      base_map.set(p.node.name, p)
+    }
+  }
+  let mut cand_count = 0
+  for cp in cand.pkgs {
+    if cp.test_only {
+      continue
+    }
+    cand_count = cand_count + 1
+    match base_map.get(cp.node.name) {
+      None => return false
+      Some(bp) => {
+        if cp.pkg_abs != bp.pkg_abs ||
+          cp.ws_prefix != bp.ws_prefix ||
+          cp.editable != bp.editable ||
+          cp.mf_text != bp.mf_text ||
+          !drv_cs_same_strs(cp.node.deps, bp.node.deps) ||
+          !drv_cs_same_strs(cp.node.dep_aliases, bp.node.dep_aliases) ||
+          !drv_cs_same_strs(cp.base_rels, bp.base_rels) ||
+          !drv_cs_same_strs(cp.base_sources, bp.base_sources) ||
+          !drv_cs_same_strs(cp.blocked_list, bp.blocked_list) {
+          return false
+        }
+      }
+    }
+  }
+  cand_count == base_map.length()
+}
+
+///|
+/// Matches `drv_load_pkg_dir_sources_for` and `drv_append_test_sources_for`
+/// using snapshot-frozen `blocked_dirs`: returns `1` (prod), `2` (test), or
+/// `0` (ignored: hidden, sub-package/symlink dir, non-root/`src`/`tests`,
+/// non-test in `tests/`, or excluded by `[targets]`).
+fn drv_ws_classify_rel_path(
+  pkg : DrvWsServerPkg,
+  pkg_rel : String,
+  active_target : String,
+) -> Int {
+  let n = pkg_rel.length()
+  if n == 0 {
+    return 0
+  }
+  let mut start = 0
+  let mut last_slash = -1
+  let mut i = 0
+  while i < n {
+    if str_code_at(pkg_rel, i) == 47 {
+      let seg = slice_str(pkg_rel, start, i)
+      if seg.length() == 0 || str_code_at(seg, 0) == 46 {
+        return 0
+      }
+      let dir_pref = slice_str(pkg_rel, 0, i + 1)
+      if pkg.blocked_dirs.contains(dir_pref) {
+        return 0
+      }
+      last_slash = i
+      start = i + 1
+    }
+    i = i + 1
+  }
+  let base = slice_str(pkg_rel, start, n)
+  if base.length() == 0 || str_code_at(base, 0) == 46 {
+    return 0
+  }
+  let in_root = last_slash < 0
+  let in_src = drv_starts_with(pkg_rel, "src/")
+  let in_tests = drv_starts_with(pkg_rel, "tests/")
+  if !in_root && !in_src && !in_tests {
+    return 0
+  }
+  if !manifest_target_file_active(pkg.node.target_rules, pkg_rel, active_target) {
+    return 0
+  }
+  if drv_is_test_source_file(base) {
+    return 2
+  }
+  if (in_root || in_src) && drv_is_source_file(base) {
+    return 1
+  }
+  0
+}
+
+///|
+fn drv_ws_add_base_lower(
+  map : Map[String, Array[String]],
+  dups : Array[String],
+  dup_seen : Map[String, Bool],
+  ws_r : String,
+) -> Unit {
+  let lwr = drv_ascii_lower(ws_r)
+  match map.get(lwr) {
+    Some(arr) => {
+      arr.push(ws_r)
+      if arr.length() == 2 && !dup_seen.contains(lwr) {
+        dup_seen.set(lwr, true)
+        dups.push(lwr)
+      }
+    }
+    None => map.set(lwr, [ws_r])
+  }
+}
+
+///|
+fn drv_ws_dep_stub_text(
+  world : World,
+  ws : DrvWsServerState,
+  dep_idx : Array[Int],
+  req_prod_entries : Array[Option[DrvWsPkgProd]],
+  dep_pkg : String,
+) -> Option[String] {
+  for u in dep_idx {
+    if ws.pkgs[u].node.name != dep_pkg {
+      continue
+    }
+    match req_prod_entries[u] {
+      Some(pe) => {
+        if pe.stub_text.length() > 0 {
+          return Some(pe.stub_text)
+        }
+        if pe.stub_path.length() > 0 {
+          return match fs_read(world, pe.stub_path) {
+            Ok(t) if t.length() > 0 => {
+              pe.stub_text = t
+              Some(t)
+            }
+            _ => None
+          }
+        }
+        if pe.has_err {
+          return None
+        }
+        match (pe.pkg_opt, pe.imported) {
+          (Some(pkg), Some(ipkg)) =>
+            return match drv_emit_pion_stub(world, pkg, ipkg.tc, ws.pkgs[u].pkg_abs, ws.cwd) {
+              Ok(st) => {
+                pe.stub_text = st
+                pe.pkg_opt = None
+                Some(st)
+              }
+              Err(_) => None
+            }
+          _ => return None
+        }
+      }
+      None => return None
+    }
+  }
+  None
+}
+
+///|
+fn drv_ws_absent_deps_ok(
+  world : World,
+  ws : DrvWsServerState,
+  dep_idx : Array[Int],
+  req_prod_entries : Array[Option[DrvWsPkgProd]],
+  absents : Array[(String, String)],
+) -> Bool {
+  drv_absent_deps_ok(absents, fn(dp : String) {
+    drv_ws_dep_stub_text(world, ws, dep_idx, req_prod_entries, dp)
+  })
+}
+
+///|
+fn drv_ws_deps_match(
+  dep_idx : Array[Int],
+  want_sigs : Array[String],
+  want_errs : Array[Bool],
+  want_gens : Array[Int64],
+  entry_has_err : Bool,
+  cur_sigs : Array[String],
+  cur_errs : Array[Bool],
+  cur_gens : Array[Int64],
+) -> Bool {
+  if dep_idx.length() != want_sigs.length() {
+    return false
+  }
+  let mut i = 0
+  while i < dep_idx.length() {
+    let u = dep_idx[i]
+    if cur_errs[u] != want_errs[i] {
+      return false
+    }
+    if cur_sigs[u] != want_sigs[i] {
+      return false
+    }
+    if (cur_errs[u] || entry_has_err) && cur_gens[u] != want_gens[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn drv_ws_parse_file(
+  pkg : DrvWsServerPkg,
+  is_overlay : Bool,
+  is_test : Bool,
+  rel : String,
+  path : String,
+  src : String,
+  stats : Option[DrvCsStats],
+) -> ParseResult {
+  if is_overlay {
+    return drv_cs_parse_source(stats, path, src)
+  }
+  if is_test {
+    match pkg.test_parsed.get(rel) {
+      Some(cached) => cached
+      None => {
+        let pr = drv_cs_parse_source(stats, path, src)
+        pkg.test_parsed.set(rel, pr)
+        pr
+      }
+    }
+  } else {
+    match pkg.base_parsed.get(rel) {
+      Some(cached) => cached
+      None => {
+        let pr = drv_cs_parse_source(stats, path, src)
+        pkg.base_parsed.set(rel, pr)
+        pr
+      }
+    }
+  }
+}
+
+///|
+fn drv_ws_resolve_live_embed(
+  world : World,
+  pkg : DrvWsServerPkg,
+  reqs : Array[EmbedReq],
+) -> Array[Diagnostic] {
+  if reqs.length() == 0 {
+    return []
+  }
+  drv_embed_resolve_once(world, drv_ws_embed_env(world, pkg), None, reqs).diags
+}
+
+///|
+fn drv_ws_server_write_json(
+  id_raw : String,
+  diags : Array[Diagnostic],
+  warnings : Array[String],
+  include_types : Bool,
+  types_json : String,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{")
+  if id_raw.length() > 0 {
+    sb.write_string("\"id\":")
+    sb.write_string(id_raw)
+    sb.write_string(",")
+  }
+  sb.write_string("\"ok\":")
+  sb.write_string(if diags.length() == 0 { "true" } else { "false" })
+  sb.write_string(",\"diagnostics\":")
+  sb.write_string(diagnostics_array_to_json(diags))
+  drv_server_write_warnings(sb, warnings)
+  if include_types {
+    sb.write_string(",\"types\":")
+    sb.write_string(types_json)
+  }
+  sb.write_string("}")
+  sb.to_string()
+}
+
+///|
+fn drv_load_ws_server_state(
+  world : World,
+  root_dir : String,
+  root_abs : String,
+  locked : Bool,
+  offline : Bool,
+  active_target : String,
+  dev_mode : Int,
+) -> Result[DrvWsServerState, String] {
+  let loaded = drv_load_workspace_roots_target(
+    world,
+    root_dir,
+    [],
+    locked,
+    offline,
+    "",
+    active_target,
+    dev_mode,
+    all_ws_members=true,
+  )
+  let ws = drv_prebuilt_checked(world, loaded, root_dir, [])?
+  let nodes = ws.nodes
+  if nodes.length() == 0 {
+    return Err("workspace contains no packages")
+  }
+  let names : Array[String] = []
+  let dep_lists : Array[Array[String]] = []
+  let mut ni = 0
+  while ni < nodes.length() {
+    names.push(nodes[ni].name)
+    dep_lists.push(nodes[ni].deps)
+    ni = ni + 1
+  }
+  let topo = topo_sort_packages(names, dep_lists)
+  if topo.diagnostics.length() > 0 {
+    return Err("cyclic package dependency in workspace")
+  }
+  let trans = drv_trans_deps(nodes, topo.order)
+  let n = topo.order.length()
+  let root_norm = drv_normalize_path(drv_abs_path(world, root_dir))
+  let root_mf_text = drv_ws_lookup_manifest(ws.manifest_texts, root_abs, root_norm, root_dir)?
+  match parse_pion_toml(root_mf_text) {
+    Ok(mf) if mf.is_workspace && mf.name.length() == 0 => ()
+    _ =>
+      return Err(
+        if dev_mode == 2 {
+          "workspace manifest changed on disk; send `{\"reload\": true}` before `include_tests: true`"
+        } else {
+          "workspace manifest changed on disk; reload requires a virtual workspace root"
+        },
+      )
+  }
+  let cwd = drv_normalize_path(drv_abs_path(world, "."))
+  let pkgs : Array[DrvWsServerPkg] = []
+  let base_prod_lower : Map[String, Array[String]] = Map([])
+  let base_all_lower : Map[String, Array[String]] = Map([])
+  let dup_prod_keys : Array[String] = []
+  let dup_all_keys : Array[String] = []
+  let dup_prod_seen : Map[String, Bool] = Map([])
+  let dup_all_seen : Map[String, Bool] = Map([])
+
+  let mut k = 0
+  while k < n {
+    let node = nodes[topo.order[k]]
+    let pkg_abs = drv_canon_dir(world, node.dir)
+    let pkg_norm = drv_normalize_path(drv_abs_path(world, node.dir))
+    let mf_text = drv_ws_lookup_manifest(ws.manifest_texts, pkg_abs, pkg_norm, node.dir)?
+    let (blocked_dirs, blocked_list) = drv_ws_snapshot_blocked_dirs(world, node.dir)
+    let is_git = drv_is_git_source_id(node.source_id)
+    let ws_pref_opt = if is_git {
+      None
+    } else {
+      match drv_ws_rel_prefix(root_abs, pkg_abs) {
+        Some(p) => Some(p)
+        None => drv_ws_rel_prefix(root_norm, drv_normalize_path(drv_abs_path(world, node.dir)))
+      }
+    }
+    let (editable, ws_prefix) = match ws_pref_opt {
+      Some(p) => (true, p)
+      None => (false, "")
+    }
+
+    let raw_brels : Array[String] = []
+    let raw_bpaths : Array[String] = []
+    let raw_bsrcs : Array[String] = []
+    let mut bi = 0
+    while bi < node.paths.length() && bi < node.sources.length() {
+      raw_brels.push(pkg_rebase_rel_path(node.dir, node.paths[bi]))
+      raw_bpaths.push(node.paths[bi])
+      raw_bsrcs.push(node.sources[bi])
+      bi = bi + 1
+    }
+    let (base_rels, base_paths, base_sources) = drv_ws_sort_triples(raw_brels, raw_bpaths, raw_bsrcs)
+    let base_src_by_rel : Map[String, String] = Map([])
+    bi = 0
+    while bi < base_rels.length() {
+      let r = base_rels[bi]
+      base_src_by_rel.set(r, base_sources[bi])
+      if editable {
+        let ws_r = ws_prefix + r
+        drv_ws_add_base_lower(base_all_lower, dup_all_keys, dup_all_seen, ws_r)
+        if !node.test_only {
+          drv_ws_add_base_lower(base_prod_lower, dup_prod_keys, dup_prod_seen, ws_r)
+        }
+      }
+      bi = bi + 1
+    }
+
+    let test_local = dev_mode == 2 && drv_check_pkg_tests_local(node)
+    let (test_rels, test_paths, test_sources, test_err_rels, test_read_errs) = if test_local {
+      drv_ws_load_test_files(
+        world,
+        node.dir,
+        node.target_rules,
+        active_target,
+        ws.src_test_files.get(active_target + "\n" + node.dir),
+        node.unsafe_policy,
+      )
+    } else {
+      ([], [], [], [], Map([]))
+    }
+    let test_src_by_rel : Map[String, String] = Map([])
+    let mut ti = 0
+    while ti < test_rels.length() {
+      let r = test_rels[ti]
+      test_src_by_rel.set(r, test_sources[ti])
+      if editable {
+        let ws_r = ws_prefix + r
+        drv_ws_add_base_lower(base_all_lower, dup_all_keys, dup_all_seen, ws_r)
+      }
+      ti = ti + 1
+    }
+    if editable {
+      for er in test_err_rels {
+        drv_ws_add_base_lower(base_all_lower, dup_all_keys, dup_all_seen, ws_prefix + er)
+      }
+    }
+
+    pkgs.push(DrvWsServerPkg::{
+      node: node,
+      pkg_abs: pkg_abs,
+      ws_prefix: ws_prefix,
+      mf_text: mf_text,
+      editable: editable,
+      test_local: test_local,
+      test_only: node.test_only,
+      test_err_rels: test_err_rels,
+      test_read_errs: test_read_errs,
+      blocked_dirs: blocked_dirs,
+      blocked_list: blocked_list,
+      trans_topo: trans.topo[k],
+      trans_names: trans.names[k],
+      test_closure_topo: if dev_mode == 2 { drv_test_closure(nodes, topo.order, trans, k) } else { [] },
+      base_rels: base_rels,
+      base_paths: base_paths,
+      base_sources: base_sources,
+      base_src_by_rel: base_src_by_rel,
+      base_parsed: Map([]),
+      test_rels: test_rels,
+      test_paths: test_paths,
+      test_sources: test_sources,
+      test_src_by_rel: test_src_by_rel,
+      test_parsed: Map([]),
+      prod_cache: [],
+      test_cache: [],
+    })
+    k = k + 1
+  }
+
+  let graph_warnings : Array[String] = []
+  let w_deps : Array[Array[String]] = []
+  let w_roots : Array[Int] = []
+  ni = 0
+  while ni < nodes.length() {
+    w_deps.push(nodes[ni].deps)
+    if dev_mode == 2 || !nodes[ni].test_only {
+      w_roots.push(ni)
+    }
+    ni = ni + 1
+  }
+  let graph_dup : Array[String] = []
+  drv_pkg_graph_warnings(nodes, w_deps, [], w_roots, graph_warnings, graph_dup)
+  graph_warnings.extend(graph_dup)
+  graph_warnings.extend(ws.warnings)
+
+  let ws_state = DrvWsServerState::{
+    root_dir: root_dir,
+    root_abs: root_abs,
+    root_mf_text: root_mf_text,
+    cwd: cwd,
+    locked: locked,
+    offline: offline,
+    active_target: active_target,
+    is_test_graph: dev_mode == 2,
+    test_state: None,
+    nodes: nodes,
+    topo_order: topo.order,
+    pkgs: pkgs,
+    base_prod_lower: base_prod_lower,
+    base_all_lower: base_all_lower,
+    dup_prod_keys: dup_prod_keys,
+    dup_all_keys: dup_all_keys,
+    warnings: graph_warnings,
+    next_gen: 1L,
+    answers: [],
+  }
+
+  // Warm clean non-embed baseline entries from CAS `.pionsig`/`.pionstub` so
+  // starting over an already-checked workspace avoids re-checking on request 1.
+  let cache_dir = drv_resolve_cache_dir(world)
+  let check_fp = drv_compute_self_fp(world, "check-v1")
+  let pin = drv_cas_pin_open(world, cache_dir)
+  let warmed : Array[Bool] = Array::make(n, false)
+  let stub_paths : Array[String] = Array::make(n, "")
+  let sig_hashes : Map[String, String] = Map([])
+  let eff_by_k : Array[String] = Array::make(n, "")
+  let gen_by_k : Array[Int64] = Array::make(n, 0L)
+  let mut any_warm = false
+  k = 0
+  while k < n {
+    let pkg = pkgs[k]
+    let node = pkg.node
+    let mut deps_ok = true
+    for u in pkg.trans_topo {
+      if !warmed[u] {
+        deps_ok = false
+        break
+      }
+    }
+    if deps_ok {
+      let upstream_sigs : Array[String] = []
+      for un in pkg.trans_names {
+        upstream_sigs.push(un + ":" + sig_hashes.get(un).unwrap_or(""))
+      }
+      drv_append_dep_alias_sigs(upstream_sigs, node)
+      let k0 = cas_compute_key_with(
+        node.name,
+        drv_cas_rel_paths(node),
+        node.sources,
+        upstream_sigs,
+        "check",
+        false,
+        check_fp,
+        drv_sha256_str,
+      )
+      let k0_sig = cache_dir + "/sig/" + k0 + ".pionsig"
+      let k0_stub = cache_dir + "/sig/" + k0 + ".pionstub"
+      if drv_is_regular_file(k0_sig) && drv_is_regular_file(k0_stub) {
+        match fs_read(world, k0_sig) {
+          Ok(sig_text) => {
+            let absents = sig_parse_absent_deps(sig_text)
+            if drv_absent_deps_ok(absents, fn(dp : String) {
+              drv_topo_stub_text_ex(world, nodes, topo.order, pkg.trans_topo, stub_paths, None, dp)
+            }) {
+              let eff = drv_effective_sig_hash(sig_text, node, sig_hashes)
+              sig_hashes.set(node.name, eff)
+              eff_by_k[k] = eff
+              stub_paths[k] = k0_stub
+              warmed[k] = true
+              any_warm = true
+              drv_cas_pin_add(pin, k0)
+              let dep_sigs : Array[String] = []
+              let dep_errs : Array[Bool] = []
+              let dep_gens : Array[Int64] = []
+              for u in pkg.trans_topo {
+                dep_sigs.push(eff_by_k[u])
+                dep_errs.push(false)
+                dep_gens.push(gen_by_k[u])
+              }
+              let gen = ws_state.next_gen
+              ws_state.next_gen = gen + 1L
+              gen_by_k[k] = gen
+              pkg.prod_cache.push(DrvWsPkgProd::{
+                gen: gen,
+                rels: pkg.base_rels,
+                srcs: pkg.base_sources,
+                dep_sig_hashes: dep_sigs,
+                dep_has_errs: dep_errs,
+                dep_gens: dep_gens,
+                absent_deps: absents,
+                any_dep_err: false,
+                has_err: false,
+                tc_diags: [],
+                unsafe_warnings: [],
+                eff_sig_hash: eff,
+                embed_reqs: [],
+                pkg_opt: None,
+                stub_text: "",
+                imported: None,
+                stub_path: k0_stub,
+                from_cas: true,
+                is_baseline: true,
+              })
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+    k = k + 1
+  }
+  if any_warm {
+    let _ = drv_cas_pin_flush(world, pin)
+  }
+  // Always release the pin handle even when `any_warm` is false (no `.pin.lock` leak).
+  drv_cas_post_run_evict(world, cache_dir, pin, [])
+  Ok(ws_state)
+}
+
+///|
+fn drv_load_ws_server_snapshot(
+  world : World,
+  root_dir : String,
+  root_abs : String,
+  locked : Bool,
+  offline : Bool,
+  active_target : String,
+) -> Result[DrvServerSnapshot, String] {
+  let ws_state = drv_load_ws_server_state(
+    world,
+    root_dir,
+    root_abs,
+    locked,
+    offline,
+    active_target,
+    0,
+  )?
+  Ok(DrvServerSnapshot::{
+    pkg_name: "",
+    root_dir: root_dir,
+    manifest_mode: true,
+    manifest_dir: root_abs,
+    pinned_pkg_dir: "",
+    multi_pkg: true,
+    dep_aliases: [],
+    deps: [],
+    root_imports: [],
+    upstream_diags: [],
+    warnings: ws_state.warnings,
+    base_rels: [],
+    base_paths: [],
+    base_sources: [],
+    base_parsed: Map([]),
+    test_rels: [],
+    test_paths: [],
+    test_sources: [],
+    test_parsed: Map([]),
+    no_io_enabled: false,
+    unsafe_policy: unsafe_policy_default(),
+    cs_answers: [],
+    cs_bases: [],
+    cs_iface: Map([]),
+    ws_state: Some(ws_state),
+  })
+}
+
+///|
+fn drv_ws_server_handle_check(
+  world : World,
+  ws : DrvWsServerState,
+  id_raw : String,
+  include_tests : Bool,
+  include_types : Bool,
+  filter_mode : Int,
+  filter_list : Array[String],
+  filter_rel_set : Map[String, Bool],
+  full_replace : Bool,
+  overlay_rels : Array[String],
+  overlay_srcs : Array[String],
+  removed_list : Array[String],
+) -> Result[String, String] {
+  // Lazy mode-2 test graph: broken `[dev-dependencies]` never block `include_tests: false`,
+  // while refusing to mix drifted production sources/manifests or bypass root mode checks.
+  if include_tests && !ws.is_test_graph {
+    let ts = match ws.test_state {
+      Some(s) => s
+      None => {
+        let loaded = drv_load_ws_server_state(
+          world,
+          ws.root_dir,
+          ws.root_abs,
+          ws.locked,
+          ws.offline,
+          ws.active_target,
+          2,
+        )?
+        if !drv_ws_prod_matches(ws, loaded) {
+          return Err("workspace production snapshot changed on disk; send `{\"reload\": true}` before `include_tests: true`")
+        }
+        ws.test_state = Some(loaded)
+        loaded
+      }
+    }
+    return drv_ws_server_handle_check(
+      world,
+      ts,
+      id_raw,
+      include_tests,
+      include_types,
+      filter_mode,
+      filter_list,
+      filter_rel_set,
+      full_replace,
+      overlay_rels,
+      overlay_srcs,
+      removed_list,
+    )
+  }
+
+  let n = ws.pkgs.length()
+  let cs_trace = drv_env_str(world, "PION_CHECK_SERVER_TRACE") == "1"
+  let cs_t0 = if cs_trace { clock_monotonic_us() } else { 0L }
+  let cs_stats : Option[DrvCsStats] = if cs_trace { Some(drv_cs_stats_new()) } else { None }
+
+  // 1. Validate `removed` and `files` against workspace package prefixes and baseline.
+  let pkg_rem_prod : Array[Array[String]] = []
+  let pkg_rem_test : Array[Array[String]] = []
+  let pkg_ov_prod_rels : Array[Array[String]] = []
+  let pkg_ov_prod_srcs : Array[Array[String]] = []
+  let pkg_ov_test_rels : Array[Array[String]] = []
+  let pkg_ov_test_srcs : Array[Array[String]] = []
+  let pkg_dirty_hint : Array[Bool] = Array::make(n, false)
+  let pkg_test_dirty_hint : Array[Bool] = Array::make(n, false)
+  let mut k = 0
+  while k < n {
+    pkg_rem_prod.push([])
+    pkg_rem_test.push([])
+    pkg_ov_prod_rels.push([])
+    pkg_ov_prod_srcs.push([])
+    pkg_ov_test_rels.push([])
+    pkg_ov_test_srcs.push([])
+    k = k + 1
+  }
+
+  let removed_exact : Map[String, Bool] = Map([])
+  let mut ri = 0
+  while ri < removed_list.length() {
+    let ws_rel = removed_list[ri]
+    if full_replace {
+      return Err("`removed` path `" + ws_rel + "` does not exist in workspace")
+    }
+    match drv_ws_map_rel_path(ws, ws_rel) {
+      None => return Err("`removed` path `" + ws_rel + "` does not belong to any workspace package")
+      Some((pk, pkg_rel)) => {
+        let p = ws.pkgs[pk]
+        if p.base_src_by_rel.contains(pkg_rel) {
+          pkg_rem_prod[pk].push(pkg_rel)
+          pkg_dirty_hint[pk] = true
+          removed_exact.set(ws_rel, true)
+        } else if include_tests && p.test_local &&
+          (p.test_src_by_rel.contains(pkg_rel) || p.test_read_errs.contains(pkg_rel)) {
+          pkg_rem_test[pk].push(pkg_rel)
+          pkg_test_dirty_hint[pk] = true
+          removed_exact.set(ws_rel, true)
+        } else {
+          return Err("`removed` path `" + ws_rel + "` does not exist in workspace")
+        }
+      }
+    }
+    ri = ri + 1
+  }
+
+  // Detect any surviving case-insensitive collision among on-disk baseline files.
+  let check_base_dups = fn(dups : Array[String], map : Map[String, Array[String]]) -> Result[Unit, String] {
+    for lwr in dups {
+      match map.get(lwr) {
+        Some(arr) => {
+          let mut first = ""
+          for s in arr {
+            if !removed_exact.contains(s) {
+              if first.length() == 0 {
+                first = s
+              } else if first != s {
+                return Err("case-insensitive path collision between `" + first + "` and `" + s + "`")
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    Ok(())
+  }
+  if !full_replace {
+    if include_tests {
+      check_base_dups(ws.dup_all_keys, ws.base_all_lower)?
+    } else {
+      check_base_dups(ws.dup_prod_keys, ws.base_prod_lower)?
+    }
+  }
+
+  let check_ov_vs_base = fn(map : Map[String, Array[String]], lwr : String, ws_rel : String, is_filter : Bool) -> Result[Unit, String] {
+    match map.get(lwr) {
+      Some(arr) => {
+        for prev in arr {
+          if !removed_exact.contains(prev) && prev != ws_rel {
+            if is_filter {
+              return Err("case-insensitive path collision between active file `" + prev + "` and `filter_files` (`" + ws_rel + "`)")
+            }
+            return Err("case-insensitive path collision between `" + prev + "` and `" + ws_rel + "`")
+          }
+        }
+      }
+      None => ()
+    }
+    Ok(())
+  }
+
+  let mut all_ov_match_base = !full_replace && removed_list.length() == 0
+  let mut oi = 0
+  while oi < overlay_rels.length() {
+    let ws_rel = overlay_rels[oi]
+    let lwr = drv_ascii_lower(ws_rel)
+    if !full_replace {
+      if include_tests {
+        check_ov_vs_base(ws.base_all_lower, lwr, ws_rel, false)?
+      } else {
+        check_ov_vs_base(ws.base_prod_lower, lwr, ws_rel, false)?
+      }
+    }
+    match drv_ws_map_rel_path(ws, ws_rel) {
+      None => return Err("path `" + ws_rel + "` does not belong to any workspace package")
+      Some((pk, pkg_rel)) => {
+        let p = ws.pkgs[pk]
+        let cls = drv_ws_classify_rel_path(p, pkg_rel, ws.active_target)
+        if cls == 2 {
+          if include_tests && p.test_local {
+            let eff_src = drv_server_overlay_src_for(
+              p.node.no_io_enabled,
+              p.node.unsafe_policy,
+              pkg_rel,
+              overlay_srcs[oi],
+            )
+            pkg_ov_test_rels[pk].push(pkg_rel)
+            pkg_ov_test_srcs[pk].push(eff_src)
+            match p.test_src_by_rel.get(pkg_rel) {
+              Some(bs) if bs == eff_src => ()
+              _ => {
+                all_ov_match_base = false
+                pkg_test_dirty_hint[pk] = true
+              }
+            }
+          }
+        } else if cls == 1 {
+          let eff_src = drv_server_overlay_src_for(
+            p.node.no_io_enabled,
+            p.node.unsafe_policy,
+            pkg_rel,
+            overlay_srcs[oi],
+          )
+          pkg_ov_prod_rels[pk].push(pkg_rel)
+          pkg_ov_prod_srcs[pk].push(eff_src)
+          match p.base_src_by_rel.get(pkg_rel) {
+            Some(bs) if bs == eff_src => ()
+            _ => {
+              all_ov_match_base = false
+              pkg_dirty_hint[pk] = true
+            }
+          }
+        }
+      }
+    }
+    oi = oi + 1
+  }
+
+  // Validate `filter_files` case-insensitive collisions against active baseline paths.
+  if filter_mode == 2 && !full_replace {
+    for fr in filter_list {
+      let lfr = drv_ascii_lower(fr)
+      if include_tests {
+        check_ov_vs_base(ws.base_all_lower, lfr, fr, true)?
+      } else {
+        check_ov_vs_base(ws.base_prod_lower, lfr, fr, true)?
+      }
+    }
+  }
+
+  let filter_sorted = if filter_mode == 2 { drv_merge_sort_strs(filter_list) } else { [] }
+  let (ov_rels_sorted, ov_srcs_sorted) = drv_ws_sort_pairs(overlay_rels, overlay_srcs)
+  let rem_sorted = drv_merge_sort_strs(removed_list)
+
+  // 2. Early cut-off level 0: exact same request (or overlays identical to baseline).
+  let mut matched_ans : Option[DrvWsAnswer] = None
+  for a in ws.answers {
+    if a.include_tests != include_tests ||
+      a.include_types != include_types ||
+      a.filter_mode != filter_mode ||
+      !drv_cs_same_strs(a.filters, filter_sorted) {
+      continue
+    }
+    if (all_ov_match_base && a.is_baseline) ||
+      (a.full_replace == full_replace &&
+        drv_cs_same_strs(a.overlay_rels, ov_rels_sorted) &&
+        drv_cs_same_strs(a.overlay_srcs, ov_srcs_sorted) &&
+        drv_cs_same_strs(a.removed_rels, rem_sorted)) {
+      matched_ans = Some(a)
+      break
+    }
+  }
+  match matched_ans {
+    Some(a) => {
+      let mut embed_flip = false
+      let mut any_new = false
+      if a.embeds.length() > 0 {
+        for g in a.embeds {
+          let ed = drv_ws_resolve_live_embed(world, ws.pkgs[g.pkg_idx], g.reqs)
+          if (ed.length() > 0) != g.had_err {
+            embed_flip = true
+            break
+          }
+          if ed.length() > 0 {
+            any_new = true
+            break
+          }
+        }
+      }
+      if !embed_flip && !any_new {
+        drv_ws_remember_answer(ws, a)
+        if cs_trace {
+          io_eprintln(
+            world,
+            "[check-server] ws-unchanged pkgs=" +
+            n.to_string() +
+            " us=" +
+            (clock_monotonic_us() - cs_t0).to_string() +
+            " checked_pkgs=0" +
+            drv_cs_stats_suffix(cs_stats),
+          )
+        }
+        return Ok(drv_ws_server_write_json(id_raw, a.tc_diags, a.warnings, include_types, a.types_json))
+      }
+    }
+    None => ()
+  }
+
+  // 3. Level 1: topological package-level incremental check with interface early cut-off.
+  let eff_sigs : Array[String] = Array::make(n, "")
+  let has_errs : Array[Bool] = Array::make(n, false)
+  let err_gens : Array[Int64] = Array::make(n, 0L)
+  let req_imported : Array[Option[ImportedPkg]] = Array::make(n, None)
+  let req_stub_paths : Array[String] = Array::make(n, "")
+  let req_prod_entries : Array[Option[DrvWsPkgProd]] = Array::make(n, None)
+  let req_prod_is_base : Array[Bool] = Array::make(n, false)
+  let req_pkg_diags : Array[Array[Diagnostic]] = []
+  let req_pkg_tc_diags : Array[Array[Diagnostic]] = []
+  let req_pkg_warns : Array[Array[Diagnostic]] = []
+  let req_embeds : Array[DrvWsEmbedGroup] = []
+  let pkg_active_prod_rels : Array[Array[String]] = []
+  let pkg_active_prod_paths : Array[Array[String]] = []
+  let pkg_active_prod_srcs : Array[Array[String]] = []
+  let pkg_prod_ov_set : Array[Map[String, Bool]] = []
+  let pkg_prod_is_base : Array[Bool] = Array::make(n, false)
+  let types_parts : Array[String] = []
+  let mut checked_pkgs = 0
+  let mut dirty_pkgs = 0
+  let mut cutoff_pkgs = 0
+  let mut types_checked_pkgs = 0
+  let sig_map : Map[String, String] = Map([])
+
+  k = 0
+  while k < n {
+    req_pkg_diags.push([])
+    req_pkg_tc_diags.push([])
+    req_pkg_warns.push([])
+    pkg_active_prod_rels.push([])
+    pkg_active_prod_paths.push([])
+    pkg_active_prod_srcs.push([])
+    pkg_prod_ov_set.push(Map([]))
+    k = k + 1
+  }
+
+  // Build active prod files for each package (only copying/sorting when modified or full_replace).
+  k = 0
+  while k < n {
+    let pkg = ws.pkgs[k]
+    let need_prod = !pkg.test_only || include_tests
+    if !need_prod {
+      k = k + 1
+      continue
+    }
+    let replace_pkg = pkg.editable && full_replace
+    let has_mod = replace_pkg ||
+      pkg_rem_prod[k].length() > 0 ||
+      pkg_ov_prod_rels[k].length() > 0
+    if !has_mod || (!replace_pkg && pkg_rem_prod[k].length() == 0 && !pkg_dirty_hint[k]) {
+      pkg_active_prod_rels[k] = pkg.base_rels
+      pkg_active_prod_paths[k] = pkg.base_paths
+      pkg_active_prod_srcs[k] = pkg.base_sources
+      pkg_prod_is_base[k] = true
+    } else {
+      let rem_set : Map[String, Bool] = Map([])
+      for r in pkg_rem_prod[k] {
+        rem_set.set(r, true)
+      }
+      let ov_set : Map[String, Bool] = Map([])
+      let f_src : Map[String, String] = Map([])
+      let f_path : Map[String, String] = Map([])
+      let rels_raw : Array[String] = []
+      if !replace_pkg {
+        let mut bi = 0
+        while bi < pkg.base_rels.length() {
+          let r = pkg.base_rels[bi]
+          if !rem_set.contains(r) {
+            f_src.set(r, pkg.base_sources[bi])
+            f_path.set(r, pkg.base_paths[bi])
+            rels_raw.push(r)
+          }
+          bi = bi + 1
+        }
+      }
+      let mut j = 0
+      while j < pkg_ov_prod_rels[k].length() {
+        let r = pkg_ov_prod_rels[k][j]
+        let s = pkg_ov_prod_srcs[k][j]
+        match pkg.base_src_by_rel.get(r) {
+          Some(bs) if bs == s && !rem_set.contains(r) && !replace_pkg => ()
+          _ => ov_set.set(r, true)
+        }
+        if !f_src.contains(r) {
+          rels_raw.push(r)
+        }
+        f_src.set(r, s)
+        if !f_path.contains(r) {
+          f_path.set(r, drv_join_path(pkg.node.dir, r))
+        }
+        j = j + 1
+      }
+      let paths_raw : Array[String] = []
+      let srcs_raw : Array[String] = []
+      for r in rels_raw {
+        paths_raw.push(f_path.get(r).unwrap_or(r))
+        srcs_raw.push(f_src.get(r).unwrap_or(""))
+      }
+      let (s_rels, s_paths, s_srcs) = drv_ws_sort_triples(rels_raw, paths_raw, srcs_raw)
+      pkg_active_prod_rels[k] = s_rels
+      pkg_active_prod_paths[k] = s_paths
+      pkg_active_prod_srcs[k] = s_srcs
+      pkg_prod_ov_set[k] = ov_set
+      pkg_prod_is_base[k] = !replace_pkg &&
+        pkg_rem_prod[k].length() == 0 &&
+        ov_set.length() == 0
+    }
+    k = k + 1
+  }
+
+  // Helper: does workspace-internal package `k` have any active file matching `filter_files`?
+  let pkg_wants_types = fn(k : Int, t_rels : Array[String]) -> Bool {
+    if !include_types || filter_mode == 1 {
+      return false
+    }
+    if !ws.pkgs[k].editable || ws.pkgs[k].test_only {
+      return false
+    }
+    if filter_mode == 0 {
+      return true
+    }
+    let pref = ws.pkgs[k].ws_prefix
+    for r in pkg_active_prod_rels[k] {
+      if filter_rel_set.contains(pref + r) {
+        return true
+      }
+    }
+    for r in t_rels {
+      if filter_rel_set.contains(pref + r) {
+        return true
+      }
+    }
+    false
+  }
+
+  let build_pkg_imports = fn(cur : Int, trans_override : Option[Array[Array[Int]]]) -> Array[ImportedPkg] {
+    let fallback_diags : Array[Diagnostic] = []
+    let trans_arr = match trans_override {
+      Some(ov) => ov
+      None => {
+        let arr : Array[Array[Int]] = []
+        let mut ti = 0
+        while ti < n {
+          arr.push(ws.pkgs[ti].trans_topo)
+          ti = ti + 1
+        }
+        arr
+      }
+    }
+    let had_imp : Array[Bool] = Array::make(n, false)
+    let mut hi = 0
+    while hi < n {
+      had_imp[hi] = req_imported[hi] is Some(_)
+      hi = hi + 1
+    }
+    let imps = drv_ensure_ws_imports_ex(
+      world,
+      ws.nodes,
+      ws.topo_order,
+      trans_arr,
+      req_stub_paths,
+      req_imported,
+      cur,
+      Some(fallback_diags),
+    )
+    // Cache newly parsed CAS `.pionstub` `ImportedPkg`s back onto clean entries.
+    if fallback_diags.length() == 0 {
+      for u in trans_arr[cur] {
+        if !had_imp[u] && req_imported[u] is Some(_) {
+          match req_prod_entries[u] {
+            Some(pe) if pe.from_cas && !pe.has_err => pe.imported = req_imported[u]
+            _ => ()
+          }
+        }
+      }
+    }
+    imps
+  }
+
+  // Track which packages had their `prod` entry's `eff_sig_hash` or `has_err` change
+  // relative to their most recent prior cached entry (for trace `cutoff=` counting).
+  k = 0
+  while k < n {
+    let pkg = ws.pkgs[k]
+    if pkg.test_only && !include_tests {
+      k = k + 1
+      continue
+    }
+    let act_rels = pkg_active_prod_rels[k]
+    let act_paths = pkg_active_prod_paths[k]
+    let act_srcs = pkg_active_prod_srcs[k]
+    let ov_set = pkg_prod_ov_set[k]
+    let is_base = pkg_prod_is_base[k]
+    let mut any_dep_err = false
+    let mut all_deps_base = true
+    for u in pkg.trans_topo {
+      if has_errs[u] {
+        any_dep_err = true
+      }
+      if !req_prod_is_base[u] {
+        all_deps_base = false
+      }
+    }
+    let prod_is_req_base = is_base && !any_dep_err && all_deps_base
+    req_prod_is_base[k] = prod_is_req_base
+
+    let mut hit_entry : Option[DrvWsPkgProd] = None
+    let mut live_embed_diags : Array[Diagnostic] = []
+    for entry in pkg.prod_cache {
+      if entry.any_dep_err != any_dep_err {
+        continue
+      }
+      if !drv_ws_deps_match(
+        pkg.trans_topo,
+        entry.dep_sig_hashes,
+        entry.dep_has_errs,
+        entry.dep_gens,
+        entry.has_err,
+        eff_sigs,
+        has_errs,
+        err_gens,
+      ) {
+        continue
+      }
+      if !(is_base && entry.is_baseline) &&
+        !(drv_cs_same_strs(entry.rels, act_rels) && drv_cs_same_strs(entry.srcs, act_srcs)) {
+        continue
+      }
+      if !drv_ws_absent_deps_ok(world, ws, pkg.trans_topo, req_prod_entries, entry.absent_deps) {
+        continue
+      }
+      let ed = drv_ws_resolve_live_embed(world, pkg, entry.embed_reqs)
+      let live_has_err = entry.tc_diags.length() > 0 || ed.length() > 0
+      if live_has_err != entry.has_err {
+        continue
+      }
+      live_embed_diags = ed
+      hit_entry = Some(entry)
+      break
+    }
+
+    match hit_entry {
+      Some(entry) => {
+        if prod_is_req_base && !entry.is_baseline {
+          entry.is_baseline = true
+          drv_ws_remember_prod(pkg, entry)
+        }
+        eff_sigs[k] = entry.eff_sig_hash
+        sig_map.set(pkg.node.name, entry.eff_sig_hash)
+        has_errs[k] = entry.has_err
+        err_gens[k] = entry.gen
+        req_imported[k] = entry.imported
+        req_stub_paths[k] = entry.stub_path
+        req_prod_entries[k] = Some(entry)
+        for d in entry.tc_diags {
+          req_pkg_diags[k].push(d)
+          req_pkg_tc_diags[k].push(d)
+        }
+        if live_embed_diags.length() > 0 {
+          let merged = drv_embed_merge_diags(entry.tc_diags, live_embed_diags)
+          req_pkg_diags[k] = []
+          for d in merged {
+            req_pkg_diags[k].push(d)
+          }
+        }
+        for d in entry.unsafe_warnings {
+          req_pkg_warns[k].push(d)
+        }
+        if entry.embed_reqs.length() > 0 {
+          req_embeds.push(DrvWsEmbedGroup::{
+            pkg_idx: k,
+            had_err: live_embed_diags.length() > 0,
+            reqs: entry.embed_reqs,
+          })
+        }
+      }
+      None => {
+        dirty_pkgs = dirty_pkgs + 1
+        checked_pkgs = checked_pkgs + 1
+        let k_imports = build_pkg_imports(k, None)
+        let parsed_files : Array[SourceFile] = []
+        let parse_diags : Array[Diagnostic] = []
+        let mut fi = 0
+        while fi < act_rels.length() {
+          let r = act_rels[fi]
+          let pr = drv_ws_parse_file(pkg, ov_set.contains(r), false, r, act_paths[fi], act_srcs[fi], cs_stats)
+          parse_diags.extend(pr.diagnostics)
+          parsed_files.push(pr.file)
+          fi = fi + 1
+        }
+        let tc_diags : Array[Diagnostic] = []
+        let (cr, _) = drv_tc(world, Some(fn() { drv_ws_embed_env(world, pkg) }), None, fn() {
+          let c = check_parsed_files_with_imports_mapped(
+            pkg.node.name,
+            parsed_files,
+            act_srcs,
+            parse_diags,
+            k_imports,
+            pkg.node.dep_aliases,
+            pkg.node.deps,
+            true,
+            false,
+          )
+          tc_diags.extend(c.diagnostics)
+          c
+        })
+        match cs_stats {
+          Some(s) => {
+            s.checked_files = s.checked_files + act_rels.length()
+            s.body_checked = s.body_checked + cr.tc.scale_p3_bodies.to_int()
+          }
+          None => ()
+        }
+        cr.tc.pkg_root = pkg.pkg_abs
+        cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
+        let unsafe_w : Array[Diagnostic] = []
+        let _ = drv_append_unsafe_warnings(unsafe_w, cr.tc)
+        let has_err = cr.diagnostics.length() > 0
+        let embed_had_err = cr.diagnostics.length() > tc_diags.length()
+        let pionsig = if has_err { "" } else { emit_pionsig_tc(cr.pkg, cr.tc) }
+        let eff_sig = if has_err {
+          ""
+        } else {
+          drv_effective_sig_hash(pionsig, pkg.node, sig_map)
+        }
+        if pkg.prod_cache.length() > 0 {
+          let prev = pkg.prod_cache[0]
+          if !has_err && !prev.has_err && !any_dep_err && !prev.any_dep_err && eff_sig == prev.eff_sig_hash {
+            cutoff_pkgs = cutoff_pkgs + 1
+          }
+        }
+        let dep_sigs : Array[String] = []
+        let dep_errs : Array[Bool] = []
+        let dep_gens : Array[Int64] = []
+        for u in pkg.trans_topo {
+          dep_sigs.push(eff_sigs[u])
+          dep_errs.push(has_errs[u])
+          dep_gens.push(err_gens[u])
+        }
+        let gen = ws.next_gen
+        ws.next_gen = gen + 1L
+        let ipkg = ImportedPkg::{ name: pkg.node.name, tc: cr.tc }
+        let entry = DrvWsPkgProd::{
+          gen: gen,
+          rels: act_rels,
+          srcs: act_srcs,
+          dep_sig_hashes: dep_sigs,
+          dep_has_errs: dep_errs,
+          dep_gens: dep_gens,
+          absent_deps: if has_err { [] } else { sig_absent_pairs(cr.tc) },
+          any_dep_err: any_dep_err,
+          has_err: has_err,
+          tc_diags: tc_diags,
+          unsafe_warnings: unsafe_w,
+          eff_sig_hash: eff_sig,
+          embed_reqs: cr.tc.embed_reqs,
+          pkg_opt: if has_err { None } else { Some(cr.pkg) },
+          stub_text: "",
+          imported: Some(ipkg),
+          stub_path: "",
+          from_cas: false,
+          is_baseline: prod_is_req_base,
+        }
+        drv_ws_remember_prod(pkg, entry)
+        eff_sigs[k] = eff_sig
+        sig_map.set(pkg.node.name, eff_sig)
+        has_errs[k] = has_err
+        err_gens[k] = gen
+        req_imported[k] = Some(ipkg)
+        req_stub_paths[k] = ""
+        req_prod_entries[k] = Some(entry)
+        for d in cr.diagnostics {
+          req_pkg_diags[k].push(d)
+        }
+        for d in tc_diags {
+          req_pkg_tc_diags[k].push(d)
+        }
+        for d in unsafe_w {
+          req_pkg_warns[k].push(d)
+        }
+        if cr.tc.embed_reqs.length() > 0 {
+          req_embeds.push(DrvWsEmbedGroup::{
+            pkg_idx: k,
+            had_err: embed_had_err,
+            reqs: cr.tc.embed_reqs,
+          })
+        }
+      }
+    }
+    k = k + 1
+  }
+
+  // 4. Test-view checking (when `include_tests: true`) & optional `include_types`.
+  if include_tests || (include_types && filter_mode != 1) {
+    let test_has_errs = has_errs.copy()
+    let trans_all : Array[Array[Int]] = []
+    let mut ti = 0
+    while ti < n {
+      trans_all.push(ws.pkgs[ti].trans_topo)
+      ti = ti + 1
+    }
+    k = 0
+    while k < n {
+      let pkg = ws.pkgs[k]
+      let replace_pkg = pkg.editable && full_replace
+      let mut t_rels : Array[String] = []
+      let mut t_paths : Array[String] = []
+      let mut t_srcs : Array[String] = []
+      let t_ov_set : Map[String, Bool] = Map([])
+      let mut t_is_base = true
+      if include_tests && pkg.test_local {
+        let has_tmod = replace_pkg ||
+          pkg_rem_test[k].length() > 0 ||
+          pkg_ov_test_rels[k].length() > 0
+        if !has_tmod || (!replace_pkg && pkg_rem_test[k].length() == 0 && !pkg_test_dirty_hint[k]) {
+          t_rels = pkg.test_rels
+          t_paths = pkg.test_paths
+          t_srcs = pkg.test_sources
+        } else {
+          t_is_base = false
+          let rem_set : Map[String, Bool] = Map([])
+          for r in pkg_rem_test[k] {
+            rem_set.set(r, true)
+          }
+          let f_src : Map[String, String] = Map([])
+          let f_path : Map[String, String] = Map([])
+          let rels_raw : Array[String] = []
+          if !replace_pkg {
+            let mut ti = 0
+            while ti < pkg.test_rels.length() {
+              let r = pkg.test_rels[ti]
+              if !rem_set.contains(r) {
+                f_src.set(r, pkg.test_sources[ti])
+                f_path.set(r, pkg.test_paths[ti])
+                rels_raw.push(r)
+              }
+              ti = ti + 1
+            }
+          }
+          let mut j = 0
+          while j < pkg_ov_test_rels[k].length() {
+            let r = pkg_ov_test_rels[k][j]
+            let s = pkg_ov_test_srcs[k][j]
+            match pkg.test_src_by_rel.get(r) {
+              Some(bs) if bs == s && !rem_set.contains(r) && !replace_pkg => ()
+              _ => t_ov_set.set(r, true)
+            }
+            if !f_src.contains(r) {
+              rels_raw.push(r)
+            }
+            f_src.set(r, s)
+            if !f_path.contains(r) {
+              f_path.set(r, drv_join_path(pkg.node.dir, r))
+            }
+            j = j + 1
+          }
+          let paths_raw : Array[String] = []
+          let srcs_raw : Array[String] = []
+          for r in rels_raw {
+            paths_raw.push(f_path.get(r).unwrap_or(r))
+            srcs_raw.push(f_src.get(r).unwrap_or(""))
+          }
+          let (sr, sp, ss) = drv_ws_sort_triples(rels_raw, paths_raw, srcs_raw)
+          t_rels = sr
+          t_paths = sp
+          t_srcs = ss
+          if !replace_pkg && pkg_rem_test[k].length() == 0 && t_ov_set.length() == 0 {
+            t_is_base = true
+          }
+        }
+      }
+
+      // Match cold `pionc check --include-tests`: report the first surviving
+      // unreadable active test source as per-package `E_INTERNAL_STUB` (skipped
+      // if prod failed, or if replaced/removed by `files`/`removed`/`full_replace`).
+      if include_tests && pkg.test_local && !has_errs[k] && !replace_pkg && pkg.test_err_rels.length() > 0 {
+        let rem_t : Map[String, Bool] = Map([])
+        for r in pkg_rem_test[k] {
+          rem_t.set(r, true)
+        }
+        let ov_t : Map[String, Bool] = Map([])
+        for r in pkg_ov_test_rels[k] {
+          ov_t.set(r, true)
+        }
+        for er in pkg.test_err_rels {
+          if !rem_t.contains(er) && !ov_t.contains(er) {
+            match pkg.test_read_errs.get(er) {
+              Some(msg) => {
+                let stub_ds = drv_stub_err_diags(pkg.node.name, msg)
+                req_pkg_diags[k].extend(stub_ds)
+                req_pkg_tc_diags[k].extend(stub_ds)
+                test_has_errs[k] = true
+              }
+              None => ()
+            }
+            break
+          }
+        }
+      }
+
+      let mut closure_err = test_has_errs[k]
+      if include_tests && pkg.test_local && !closure_err {
+        for u in pkg.test_closure_topo {
+          if test_has_errs[u] {
+            closure_err = true
+            break
+          }
+        }
+      }
+
+      // Check test view when `include_tests && test_local && t_rels.length() > 0 && !closure_err`.
+      if include_tests && pkg.test_local && t_rels.length() > 0 && !closure_err {
+        let p_rels = pkg_active_prod_rels[k]
+        let p_paths = pkg_active_prod_paths[k]
+        let p_srcs = pkg_active_prod_srcs[k]
+        let p_ov_set = pkg_prod_ov_set[k]
+        let comb_is_base = pkg_prod_is_base[k] && t_is_base
+        let mut t_all_deps_base = true
+        for u in pkg.test_closure_topo {
+          if !req_prod_is_base[u] {
+            t_all_deps_base = false
+            break
+          }
+        }
+        let t_is_req_base = comb_is_base && t_all_deps_base
+        let mut all_rels = p_rels
+        let mut all_srcs = p_srcs
+        let mut built_comb = false
+        let ensure_comb = fn() -> Unit {
+          if built_comb {
+            return
+          }
+          built_comb = true
+          let rr : Array[String] = []
+          let rs : Array[String] = []
+          let mut ci = 0
+          while ci < p_rels.length() {
+            rr.push(p_rels[ci])
+            rs.push(p_srcs[ci])
+            ci = ci + 1
+          }
+          ci = 0
+          while ci < t_rels.length() {
+            rr.push(t_rels[ci])
+            rs.push(t_srcs[ci])
+            ci = ci + 1
+          }
+          all_rels = rr
+          all_srcs = rs
+        }
+
+        let mut t_hit : Option[DrvWsPkgTest] = None
+        let mut t_live_embed : Array[Diagnostic] = []
+        for entry in pkg.test_cache {
+          if !drv_ws_deps_match(
+            pkg.test_closure_topo,
+            entry.dep_sig_hashes,
+            entry.dep_has_errs,
+            entry.dep_gens,
+            entry.has_err,
+            eff_sigs,
+            has_errs,
+            err_gens,
+          ) {
+            continue
+          }
+          if !(comb_is_base && entry.is_baseline) {
+            ensure_comb()
+            if !(drv_cs_same_strs(entry.rels, all_rels) && drv_cs_same_strs(entry.srcs, all_srcs)) {
+              continue
+            }
+          }
+          if !drv_ws_absent_deps_ok(world, ws, pkg.test_closure_topo, req_prod_entries, entry.absent_deps) {
+            continue
+          }
+          let ed = drv_ws_resolve_live_embed(world, pkg, entry.embed_reqs)
+          let live_has_err = entry.tc_diags.length() > 0 || ed.length() > 0
+          if live_has_err != entry.has_err {
+            continue
+          }
+          t_live_embed = ed
+          t_hit = Some(entry)
+          break
+        }
+
+        match t_hit {
+          Some(entry) => {
+            if t_is_req_base && !entry.is_baseline {
+              entry.is_baseline = true
+              drv_ws_remember_test(pkg, entry)
+            }
+            if entry.tc_diags.length() > 0 || t_live_embed.length() > 0 {
+              test_has_errs[k] = true
+            }
+            for d in entry.tc_diags {
+              req_pkg_diags[k].push(d)
+              req_pkg_tc_diags[k].push(d)
+            }
+            if t_live_embed.length() > 0 {
+              let merged = drv_embed_merge_diags(entry.tc_diags, t_live_embed)
+              req_pkg_diags[k] = []
+              req_pkg_diags[k].extend(merged)
+            }
+            for d in entry.unsafe_warnings {
+              req_pkg_warns[k].push(d)
+            }
+            if entry.embed_reqs.length() > 0 {
+              req_embeds.push(DrvWsEmbedGroup::{
+                pkg_idx: k,
+                had_err: t_live_embed.length() > 0,
+                reqs: entry.embed_reqs,
+              })
+            }
+          }
+          None => {
+            ensure_comb()
+            checked_pkgs = checked_pkgs + 1
+            let tview = drv_node_test_view(pkg.node)
+            let t_trans = drv_trans_with_closure(trans_all, k, pkg.test_closure_topo)
+            let t_imports = build_pkg_imports(k, Some(t_trans))
+            let parsed_files : Array[SourceFile] = []
+            let parse_diags : Array[Diagnostic] = []
+            let mut fi = 0
+            while fi < p_rels.length() {
+              let r = p_rels[fi]
+              // Fresh parse for overlaid prod files; cached baseline parse is fine
+              // only if never mutated (we always re-parse baseline for test view when
+              // sharing with prod could carry expansions).
+              let pr = drv_ws_parse_file(pkg, p_ov_set.contains(r), false, r, p_paths[fi], p_srcs[fi], cs_stats)
+              parse_diags.extend(pr.diagnostics)
+              parsed_files.push(pr.file)
+              fi = fi + 1
+            }
+            fi = 0
+            while fi < t_rels.length() {
+              let r = t_rels[fi]
+              let pr = drv_ws_parse_file(pkg, t_ov_set.contains(r), true, r, t_paths[fi], t_srcs[fi], cs_stats)
+              parse_diags.extend(pr.diagnostics)
+              parsed_files.push(pr.file)
+              fi = fi + 1
+            }
+            let tc_diags : Array[Diagnostic] = []
+            let (cr_t, _) = drv_tc(world, Some(fn() { drv_ws_embed_env(world, pkg) }), None, fn() {
+              let c = check_parsed_files_with_imports_mapped(
+                pkg.node.name,
+                parsed_files,
+                all_srcs,
+                parse_diags,
+                t_imports,
+                tview.dep_aliases,
+                tview.deps,
+                true,
+                false,
+              )
+              tc_diags.extend(c.diagnostics)
+              c
+            })
+            match cs_stats {
+              Some(s) => {
+                s.checked_files = s.checked_files + all_rels.length()
+                s.body_checked = s.body_checked + cr_t.tc.scale_p3_bodies.to_int()
+              }
+              None => ()
+            }
+            let unsafe_w : Array[Diagnostic] = []
+            let _ = drv_append_unsafe_warnings(unsafe_w, cr_t.tc, tests_only=true)
+            let t_has_err = cr_t.diagnostics.length() > 0
+            if t_has_err {
+              test_has_errs[k] = true
+            }
+            let t_embed_had_err = cr_t.diagnostics.length() > tc_diags.length()
+            let dep_sigs : Array[String] = []
+            let dep_errs : Array[Bool] = []
+            let dep_gens : Array[Int64] = []
+            for u in pkg.test_closure_topo {
+              dep_sigs.push(eff_sigs[u])
+              dep_errs.push(has_errs[u])
+              dep_gens.push(err_gens[u])
+            }
+            let entry = DrvWsPkgTest::{
+              rels: all_rels,
+              srcs: all_srcs,
+              dep_sig_hashes: dep_sigs,
+              dep_has_errs: dep_errs,
+              dep_gens: dep_gens,
+              absent_deps: if t_has_err { [] } else { sig_absent_pairs(cr_t.tc) },
+              has_err: t_has_err,
+              tc_diags: tc_diags,
+              unsafe_warnings: unsafe_w,
+              embed_reqs: cr_t.tc.embed_reqs,
+              is_baseline: t_is_req_base,
+            }
+            drv_ws_remember_test(pkg, entry)
+            for d in cr_t.diagnostics {
+              req_pkg_diags[k].push(d)
+            }
+            for d in tc_diags {
+              req_pkg_tc_diags[k].push(d)
+            }
+            for d in unsafe_w {
+              req_pkg_warns[k].push(d)
+            }
+            if cr_t.tc.embed_reqs.length() > 0 {
+              req_embeds.push(DrvWsEmbedGroup::{
+                pkg_idx: k,
+                had_err: t_embed_had_err,
+                reqs: cr_t.tc.embed_reqs,
+              })
+            }
+          }
+        }
+      }
+
+      // Optional `include_types`: run typed query for matching packages.
+      if pkg_wants_types(k, t_rels) {
+        types_checked_pkgs = types_checked_pkgs + 1
+        let use_tests = include_tests && pkg.test_local && t_rels.length() > 0 && !closure_err
+        let p_rels = pkg_active_prod_rels[k]
+        let p_paths = pkg_active_prod_paths[k]
+        let p_srcs = pkg_active_prod_srcs[k]
+        let p_ov_set = pkg_prod_ov_set[k]
+        let q_view = if use_tests { drv_node_test_view(pkg.node) } else { pkg.node }
+        let q_imports = if use_tests {
+          let t_trans = drv_trans_with_closure(trans_all, k, pkg.test_closure_topo)
+          build_pkg_imports(k, Some(t_trans))
+        } else {
+          build_pkg_imports(k, None)
+        }
+        let parsed_files : Array[SourceFile] = []
+        let parse_diags : Array[Diagnostic] = []
+        let disp_rels : Array[String] = []
+        let q_srcs : Array[String] = []
+        let qt_filter : Map[String, Bool] = Map([])
+        let pref = pkg.ws_prefix
+        let mut fi = 0
+        while fi < p_rels.length() {
+          let r = p_rels[fi]
+          let pr = drv_ws_parse_file(pkg, p_ov_set.contains(r), false, r, p_paths[fi], p_srcs[fi], cs_stats)
+          parse_diags.extend(pr.diagnostics)
+          parsed_files.push(pr.file)
+          disp_rels.push(pref + r)
+          q_srcs.push(p_srcs[fi])
+          if filter_mode == 2 && filter_rel_set.contains(pref + r) {
+            qt_filter.set(p_paths[fi], true)
+          }
+          fi = fi + 1
+        }
+        if use_tests {
+          fi = 0
+          while fi < t_rels.length() {
+            let r = t_rels[fi]
+            let pr = drv_ws_parse_file(pkg, t_ov_set.contains(r), true, r, t_paths[fi], t_srcs[fi], cs_stats)
+            parse_diags.extend(pr.diagnostics)
+            parsed_files.push(pr.file)
+            disp_rels.push(pref + r)
+            q_srcs.push(t_srcs[fi])
+            if filter_mode == 2 && filter_rel_set.contains(pref + r) {
+              qt_filter.set(t_paths[fi], true)
+            }
+            fi = fi + 1
+          }
+        }
+        let (cr_q, _) = drv_tc(world, Some(fn() { drv_ws_embed_env(world, pkg) }), None, fn() {
+          check_parsed_files_with_imports_types(
+            pkg.node.name,
+            parsed_files,
+            q_srcs,
+            parse_diags,
+            q_imports,
+            q_view.dep_aliases,
+            q_view.deps,
+            true,
+            filter_mode,
+            qt_filter,
+          )
+        })
+        match cs_stats {
+          Some(s) => {
+            s.checked_files = s.checked_files + disp_rels.length()
+            s.body_checked = s.body_checked + cr_q.tc.scale_p3_bodies.to_int()
+          }
+          None => ()
+        }
+        let tsb = StringBuilder()
+        query_types_files_json_into(tsb, cr_q.pkg, q_srcs, disp_rels, cr_q.tc, filter_mode, qt_filter)
+        let part = tsb.to_string()
+        if part.length() > 2 {
+          types_parts.push(slice_str(part, 1, part.length() - 1))
+        }
+      }
+      k = k + 1
+    }
+  }
+
+  // 5. Assemble deterministic topo-ordered diagnostics & warnings.
+  let all_diags : Array[Diagnostic] = []
+  let all_tc_diags : Array[Diagnostic] = []
+  let all_warnings = ws.warnings.copy()
+  k = 0
+  while k < n {
+    if req_pkg_diags[k].length() > 0 {
+      all_diags.extend(drv_annotate_split_pkg_diags(ws.nodes, req_pkg_diags[k]))
+    }
+    if req_pkg_tc_diags[k].length() > 0 {
+      all_tc_diags.extend(drv_annotate_split_pkg_diags(ws.nodes, req_pkg_tc_diags[k]))
+    }
+    for wd in req_pkg_warns[k] {
+      all_warnings.push(diagnostic_to_json(wd))
+    }
+    k = k + 1
+  }
+  let types_json = if include_types {
+    let sb = StringBuilder()
+    sb.write_string("[")
+    let mut ti = 0
+    while ti < types_parts.length() {
+      if ti > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(types_parts[ti])
+      ti = ti + 1
+    }
+    sb.write_string("]")
+    sb.to_string()
+  } else {
+    ""
+  }
+
+  let ans = DrvWsAnswer::{
+    include_tests: include_tests,
+    include_types: include_types,
+    filter_mode: filter_mode,
+    filters: filter_sorted,
+    full_replace: full_replace,
+    overlay_rels: ov_rels_sorted,
+    overlay_srcs: ov_srcs_sorted,
+    removed_rels: rem_sorted,
+    is_baseline: all_ov_match_base,
+    embeds: req_embeds,
+    tc_diags: all_tc_diags,
+    warnings: all_warnings,
+    types_json: types_json,
+  }
+  drv_ws_remember_answer(ws, ans)
+  if cs_trace {
+    io_eprintln(
+      world,
+      "[check-server] ws-inc dirty=" +
+      dirty_pkgs.to_string() +
+      " cutoff=" +
+      cutoff_pkgs.to_string() +
+      " pkgs=" +
+      n.to_string() +
+      " us=" +
+      (clock_monotonic_us() - cs_t0).to_string() +
+      " checked_pkgs=" +
+      checked_pkgs.to_string() +
+      (if types_checked_pkgs > 0 { " types_pkgs=" + types_checked_pkgs.to_string() } else { "" }) +
+      drv_cs_stats_suffix(cs_stats),
+    )
+  }
+  Ok(drv_ws_server_write_json(id_raw, all_diags, all_warnings, include_types, types_json))
+}
+
+///|
 fn drv_run_check_server_cmd(
   world : World,
   target : String,
@@ -5827,6 +8186,7 @@ fn drv_run_check_server_cmd(
         if snap.manifest_mode { 1 } else { 2 },
         snap.manifest_dir,
         snap.pinned_pkg_dir,
+        expect_ws=if snap.ws_state is Some(_) { 1 } else { 2 },
       ) {
         Err(msg) => {
           // Atomic: retain previous `snap` intact on reload failure!
@@ -6006,6 +8366,47 @@ fn drv_run_check_server_cmd(
         Some(_) => req_err = "`filter_files` must be an array of strings"
         None => filter_mode = 0
       }
+    }
+
+    // Whole-workspace mode: map workspace-relative `files`/`removed`/`filter_files`
+    // across the in-memory workspace DAG with two-level early cut-off.
+    match snap.ws_state {
+      Some(ws) => {
+        if req_err.length() > 0 {
+          if !drv_write_server_line(drv_server_proto_err(id_raw, req_err)) {
+            exit_code = 1
+            break
+          }
+          continue
+        }
+        match drv_ws_server_handle_check(
+          world,
+          ws,
+          id_raw,
+          include_tests,
+          include_types,
+          filter_mode,
+          filter_list,
+          filter_rel_set,
+          full_replace,
+          overlay_rels,
+          overlay_srcs,
+          removed_list,
+        ) {
+          Err(msg) =>
+            if !drv_write_server_line(drv_server_proto_err(id_raw, msg)) {
+              exit_code = 1
+              break
+            }
+          Ok(resp) =>
+            if !drv_write_server_line(resp) {
+              exit_code = 1
+              break
+            }
+        }
+        continue
+      }
+      None => ()
     }
 
     // Build stateless active file map in O(F)
