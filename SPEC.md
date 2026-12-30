@@ -820,6 +820,7 @@ bench "bench name" {
   - **Wasm32**: one thread, so each binding is a static slot (`<sym>_state`, `<sym>_val`) with the same lazy initialization and recursive-init panic (through the standard `pion_panic` import);
     `spawn` workers run on that thread and therefore share it.
 - `pub` marks items exported in `.pionsig` and accessible from downstream packages via `alias::symbol`. Referencing a non-`pub` symbol from an imported package is a compile-time error (`E_PRIVATE_SYMBOL`).
+  Variants of a private enum cannot be constructed (including via leading-dot `.Variant`) or matched outside its defining package (`E_PRIVATE_SYMBOL`), except when expanding a default argument from that package.
 - **Re-exports (`pub use alias::Symbol [as ExportName]`)**: a package may re-export one `pub` top-level symbol (`fn` / `extern fn`, `struct`, `enum`, `trait`, top-level `let`) of a package that the same file imports, under `ExportName` (default: `Symbol`). `use` is a contextual keyword (only `use <ident>` at the top level, after `pub`;
   `use` stays a valid identifier everywhere else).
   - **One explicit symbol per declaration**: glob re-exports (`pub use pkg::*`), nested paths (`pub use pkg::Type::method`), a bare `use pkg::Symbol` (no `pub`) and attributes (`#no_io`, ...) on a `pub use` are parse errors (`E_PARSE`). Methods, variants, fields and `impl`s are never re-exported separately: they belong to the re-exported type.
@@ -902,6 +903,7 @@ bench "bench name" {
   an omitted default would be an expression re-evaluated at each call site, through every impl, bound and `dyn`, in another package's context, so every analysis of a caller's body would have to see through it.
   A fallback is an `opt? : T` the impl resolves (`opt.unwrap_or(d)`), or the caller's argument.
   An `impl` method must declare each parameter with the trait's label or `?`, and a labeled or optional one with the trait's name, since named arguments bind by the trait's names (`E_TRAIT_METHOD_SIGNATURE`).
+  An `impl` method's parameter and return types must match the trait declaration invariantly (including `Never`, which does not substitute for another type; `E_TRAIT_METHOD_SIGNATURE`).
   A positional parameter may be renamed.
   No method of an `impl Trait for T` block takes a default, a method the trait does not declare included (`E_TRAIT_METHOD_SIGNATURE`).
   The receiver `self` of a trait method and of its impl is a plain parameter: `self~` / `self?`, typed or not, is `E_TRAIT_METHOD_SIGNATURE`.
@@ -1076,6 +1078,7 @@ bench "bench name" {
     `pionc fmt`, `lint`, `query defs` / `analyze`, `doc` and stubs see the declarations as written (`SourceFile.user_decls` hides the expansion, which is idempotent when `check --server` re-checks a file). `extract-lean` translates the generated functions like any other.
 - **Trait objects (`dyn Trait`)**: `dyn Trait` / `dyn pkg::Trait` is a type usable anywhere a type is (parameters, returns, locals, struct fields, `Array[dyn T]`, `Option[dyn T]`). A value of any type with an `impl Trait for Type` (structs, enums, `Int`, `String`, ...) converts to `dyn Trait` implicitly where that type is expected (`let d : dyn Describe = Dog::{ ... }`, arguments, returns, array literal elements, `push`, `Some(...)`) or explicitly with `expr as dyn Trait`;
   a type without the impl is `E_TRAIT_NOT_IMPLEMENTED` (with an `impl` skeleton edit). Method calls on a `dyn Trait` value dispatch dynamically and are type-checked against the trait's signatures.
+  A type parameter `T` cannot be coerced to `dyn Trait` (`E_TRAIT_NOT_IMPLEMENTED`), and a `dyn OtherTrait` value cannot be coerced or cast to `dyn Trait` (`E_TYPE_MISMATCH`).
   - **Object safety**: every method of the trait must take the receiver `self : Self` as its first parameter (a static `fn take(v : Self)` has none), must not mention `Self` in any other parameter and must not return `Self`;
     otherwise `dyn Trait` is `E_TYPE_MISMATCH` ("trait `T` is not object-safe ..."). An unknown trait name is `E_UNKNOWN_TRAIT`;
     a private trait of an imported package is `E_PRIVATE_SYMBOL`.
