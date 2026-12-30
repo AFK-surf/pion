@@ -913,10 +913,29 @@ struct UnicodeEscapeRes {
 }
 
 ///|
+fn lex_upper_hex_digit(n : Int) -> Char {
+  if n < 10 {
+    (48 + n).unsafe_to_char()
+  } else {
+    (55 + n).unsafe_to_char()
+  }
+}
+
+///|
+fn lex_byte_hex_escape(v : Int) -> String {
+  let sb = StringBuilder()
+  sb.write_string("\\x")
+  sb.write_char(lex_upper_hex_digit((v >> 4) & 15))
+  sb.write_char(lex_upper_hex_digit(v & 15))
+  sb.to_string()
+}
+
+///|
 fn parse_unicode_escape(
   source : String,
   len : Int,
   start_pos : Int,
+  utf8 : Bool,
 ) -> UnicodeEscapeRes {
   if start_pos + 2 >= len || source.code_unit_at(start_pos + 2) != 123 {
     return UnicodeEscapeRes::{
@@ -969,7 +988,7 @@ fn parse_unicode_escape(
       return UnicodeEscapeRes::{
         ok: false,
         cp: 0,
-        next_pos: p + 1,
+        next_pos: p + str_scalar_len(source, p, utf8),
         err_msg: "invalid hex digit in `\\u{...}` unicode escape",
       }
     }
@@ -1527,8 +1546,12 @@ fn lex_number(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_co
     (source.code_unit_at(pos + 1) == 120 || source.code_unit_at(pos + 1) == 88) {
     pos = pos + 2
     col = col + 2
+    let mut hex_digits = 0
     while pos < len &&
       (is_hex_digit(source.code_unit_at(pos)) || source.code_unit_at(pos) == 95) {
+      if is_hex_digit(source.code_unit_at(pos)) {
+        hex_digits = hex_digits + 1
+      }
       pos = pos + 1
       col = col + 1
     }
@@ -1551,6 +1574,18 @@ fn lex_number(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_co
       col = col + 1
     }
     let raw = source.slice(start_pos, pos)
+    if hex_digits == 0 {
+      cx.diags.push(
+        diag_new(
+          span_new(cx.file, start_line, start_col),
+          "E_PARSE",
+          "empty hex literal `" + raw + "`",
+          "at least one hex digit after `0x`",
+          raw,
+          "write at least one hexadecimal digit after `0x`, e.g. `0x0` or `0xFF`",
+        ),
+      )
+    }
     let tag = if is_u64 {
       TUInt64Lit
     } else if is_u32 {
@@ -1718,6 +1753,8 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
     col = col + 2
     let sb = StringBuilder()
     let mut closed = false
+    let mut count = 0
+    let mut had_err = false
     while pos < len {
       let c = source.code_unit_at(pos)
       if c == 10 {
@@ -1739,39 +1776,168 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
           break
         }
         if next_c == 117 {
-          let ures = parse_unicode_escape(source, len, pos)
-          if ures.ok {
-            let mut ui = pos
-            while ui < ures.next_pos {
-              sb.write_char(source.code_unit_at(ui).unsafe_to_char())
-              ui = ui + 1
-            }
+          let ures = parse_unicode_escape(source, len, pos, utf8)
+          let d = diag_new(
+            span_new(file, line, col),
+            "E_PARSE",
+            "unicode escape `\\u{...}` is not allowed in byte literal",
+            "ASCII byte or byte escape (`\\n`, `\\r`, `\\t`, `\\\\`, `\\'`, `\\\"`, `\\0`, `\\xHH`)",
+            source.slice(pos, ures.next_pos),
+            "use `\\xHH` for a byte (0x00..0xFF), or a char literal `'...'` for a Unicode scalar",
+          )
+          if ures.ok &&
+            ures.cp >= 0 &&
+            ures.cp <= 0xFF &&
+            count == 0 &&
+            ures.next_pos < len &&
+            source.code_unit_at(ures.next_pos) == 39 {
+            d.edits.push(
+              text_edit_replace(
+                file,
+                line,
+                col,
+                line,
+                col + (ures.next_pos - pos),
+                lex_byte_hex_escape(ures.cp),
+                "machine",
+              ),
+            )
+          }
+          diags.push(d)
+          had_err = true
+          count = count + 1
+          col = col + (ures.next_pos - pos)
+          pos = ures.next_pos
+        } else if next_c == 120 {
+          let hi = if pos + 2 < len {
+            hex_digit_val(source.code_unit_at(pos + 2))
+          } else {
+            -1
+          }
+          let lo = if pos + 3 < len {
+            hex_digit_val(source.code_unit_at(pos + 3))
+          } else {
+            -1
+          }
+          if hi >= 0 && lo >= 0 {
+            sb.write_char(c.unsafe_to_char())
+            sb.write_char(next_c.unsafe_to_char())
+            sb.write_char(source.code_unit_at(pos + 2).unsafe_to_char())
+            sb.write_char(source.code_unit_at(pos + 3).unsafe_to_char())
+            pos = pos + 4
+            col = col + 4
           } else {
             diags.push(
               diag_new(
                 span_new(file, line, col),
                 "E_PARSE",
-                ures.err_msg,
-                "valid unicode scalar escape `\\u{H...}`",
-                "\\u",
-                "write 1 to 6 hex digits inside `\\u{...}`, e.g. `\\u{0C}` or `\\u{4E2D}`",
+                "invalid hex escape in byte literal",
+                "two hex digits after `\\x`",
+                "\\x",
+                "write two hexadecimal digits after `\\x`, e.g. `\\x41` or `\\xFF`",
               ),
             )
+            had_err = true
+            pos = pos + 2
+            col = col + 2
           }
-          col = col + (ures.next_pos - pos)
-          pos = ures.next_pos
+          count = count + 1
+        } else if next_c == 110 ||
+          next_c == 114 ||
+          next_c == 116 ||
+          next_c == 92 ||
+          next_c == 39 ||
+          next_c == 34 ||
+          next_c == 48 {
+          sb.write_char(c.unsafe_to_char())
+          sb.write_char(next_c.unsafe_to_char())
+          pos = pos + 2
+          col = col + 2
+          count = count + 1
         } else {
           let un = str_scalar_len(source, pos + 1, utf8)
+          let sc = str_scalar_at(source, pos + 1, utf8)
+          let esc = source.slice(pos, pos + 1 + un)
+          let d = diag_new(
+            span_new(file, line, col),
+            "E_PARSE",
+            "unknown escape `" + esc + "` in byte literal",
+            "`\\n`, `\\r`, `\\t`, `\\\\`, `\\'`, `\\\"`, `\\0`, or `\\xHH`",
+            esc,
+            "use a valid byte escape (`\\n`, `\\r`, `\\t`, `\\\\`, `\\'`, `\\\"`, `\\0`, `\\xHH`) or a single ASCII character",
+          )
+          if count == 0 &&
+            pos + 1 + un < len &&
+            source.code_unit_at(pos + 1 + un) == 39 {
+            if sc <= 0x7F {
+              d.edits.push(
+                text_edit_replace(
+                  file,
+                  line,
+                  col,
+                  line,
+                  col + 1 + un,
+                  source.slice(pos + 1, pos + 1 + un),
+                  "machine",
+                ),
+              )
+            } else if sc <= 0xFF {
+              d.edits.push(
+                text_edit_replace(
+                  file,
+                  line,
+                  col,
+                  line,
+                  col + 1 + un,
+                  lex_byte_hex_escape(sc),
+                  "machine",
+                ),
+              )
+            }
+          }
+          diags.push(d)
+          had_err = true
           sb.write_char(c.unsafe_to_char())
-          sb.write_char(str_scalar_at(source, pos + 1, utf8).unsafe_to_char())
+          sb.write_char(sc.unsafe_to_char())
           pos = pos + 1 + un
           col = col + 1 + un
+          count = count + 1
         }
       } else {
         let un = str_scalar_len(source, pos, utf8)
-        sb.write_char(str_scalar_at(source, pos, utf8).unsafe_to_char())
+        let sc = str_scalar_at(source, pos, utf8)
+        if sc > 0x7F && !had_err {
+          let d = diag_new(
+            span_new(file, line, col),
+            "E_PARSE",
+            "non-ASCII character in byte literal",
+            "ASCII byte (0x00..=0x7F) or `\\xHH` escape",
+            source.slice(pos, pos + un),
+            "use `\\xHH` for a byte value 0x80..0xFF, or a char literal `'...'` for a Unicode character",
+          )
+          if sc <= 0xFF &&
+            count == 0 &&
+            pos + un < len &&
+            source.code_unit_at(pos + un) == 39 {
+            d.edits.push(
+              text_edit_replace(
+                file,
+                line,
+                col,
+                line,
+                col + un,
+                lex_byte_hex_escape(sc),
+                "machine",
+              ),
+            )
+          }
+          diags.push(d)
+          had_err = true
+        }
+        sb.write_char(sc.unsafe_to_char())
         pos = pos + un
         col = col + un
+        count = count + 1
       }
     }
     lex_push(cx, TByteLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
@@ -1787,6 +1953,30 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
           "close the byte literal with `'`",
         ),
       )
+    } else if !had_err {
+      if count == 0 {
+        diags.push(
+          diag_new(
+            span_new(file, start_line, start_col),
+            "E_PARSE",
+            "empty byte literal",
+            "single ASCII byte or byte escape",
+            "b''",
+            "write a single ASCII byte or escape inside `b'...'`, e.g. `b'a'` or `b'\\x00'`",
+          ),
+        )
+      } else if count > 1 {
+        diags.push(
+          diag_new(
+            span_new(file, start_line, start_col),
+            "E_PARSE",
+            "byte literal may only contain one byte",
+            "single ASCII byte or byte escape",
+            source.slice(start_pos, pos),
+            "use a single byte in `b'...'`, or a string/bytes literal for multiple bytes",
+          ),
+        )
+      }
     }
     return lex_done(cx, pos, line, col)
   }
@@ -1797,6 +1987,8 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
     col = col + 1
     let sb = StringBuilder()
     let mut closed = false
+    let mut count = 0
+    let mut had_err = false
     while pos < len {
       let c = source.code_unit_at(pos)
       if c == 10 {
@@ -1818,7 +2010,7 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
           break
         }
         if next_c == 117 {
-          let ures = parse_unicode_escape(source, len, pos)
+          let ures = parse_unicode_escape(source, len, pos, utf8)
           if ures.ok {
             let mut ui = pos
             while ui < ures.next_pos {
@@ -1836,21 +2028,97 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
                 "write 1 to 6 hex digits inside `\\u{...}`, e.g. `\\u{0C}` or `\\u{4E2D}`",
               ),
             )
+            had_err = true
           }
           col = col + (ures.next_pos - pos)
           pos = ures.next_pos
+          count = count + 1
+        } else if next_c == 120 {
+          let hi = if pos + 2 < len {
+            hex_digit_val(source.code_unit_at(pos + 2))
+          } else {
+            -1
+          }
+          let lo = if pos + 3 < len {
+            hex_digit_val(source.code_unit_at(pos + 3))
+          } else {
+            -1
+          }
+          if hi >= 0 && lo >= 0 {
+            sb.write_char(c.unsafe_to_char())
+            sb.write_char(next_c.unsafe_to_char())
+            sb.write_char(source.code_unit_at(pos + 2).unsafe_to_char())
+            sb.write_char(source.code_unit_at(pos + 3).unsafe_to_char())
+            pos = pos + 4
+            col = col + 4
+          } else {
+            diags.push(
+              diag_new(
+                span_new(file, line, col),
+                "E_PARSE",
+                "invalid hex escape in char literal",
+                "two hex digits after `\\x`",
+                "\\x",
+                "write two hexadecimal digits after `\\x`, e.g. `\\x41`",
+              ),
+            )
+            had_err = true
+            pos = pos + 2
+            col = col + 2
+          }
+          count = count + 1
+        } else if next_c == 110 ||
+          next_c == 114 ||
+          next_c == 116 ||
+          next_c == 92 ||
+          next_c == 39 ||
+          next_c == 34 ||
+          next_c == 48 {
+          sb.write_char(c.unsafe_to_char())
+          sb.write_char(next_c.unsafe_to_char())
+          pos = pos + 2
+          col = col + 2
+          count = count + 1
         } else {
           let un = str_scalar_len(source, pos + 1, utf8)
+          let esc = source.slice(pos, pos + 1 + un)
+          let d = diag_new(
+            span_new(file, line, col),
+            "E_PARSE",
+            "unknown escape `" + esc + "` in char literal",
+            "`\\n`, `\\r`, `\\t`, `\\\\`, `\\'`, `\\\"`, `\\0`, `\\xHH`, or `\\u{...}`",
+            esc,
+            "use a valid char escape (`\\n`, `\\r`, `\\t`, `\\\\`, `\\'`, `\\\"`, `\\0`, `\\xHH`, `\\u{...}`) or remove the `\\`",
+          )
+          if count == 0 &&
+            pos + 1 + un < len &&
+            source.code_unit_at(pos + 1 + un) == 39 {
+            d.edits.push(
+              text_edit_replace(
+                file,
+                line,
+                col,
+                line,
+                col + 1 + un,
+                source.slice(pos + 1, pos + 1 + un),
+                "machine",
+              ),
+            )
+          }
+          diags.push(d)
+          had_err = true
           sb.write_char(c.unsafe_to_char())
           sb.write_char(str_scalar_at(source, pos + 1, utf8).unsafe_to_char())
           pos = pos + 1 + un
           col = col + 1 + un
+          count = count + 1
         }
       } else {
         let un = str_scalar_len(source, pos, utf8)
         sb.write_char(str_scalar_at(source, pos, utf8).unsafe_to_char())
         pos = pos + un
         col = col + un
+        count = count + 1
       }
     }
     lex_push(cx, TCharLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
@@ -1866,6 +2134,30 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
           "close the char literal with `'`",
         ),
       )
+    } else if !had_err {
+      if count == 0 {
+        diags.push(
+          diag_new(
+            span_new(file, start_line, start_col),
+            "E_PARSE",
+            "empty char literal",
+            "single character or escape sequence",
+            "''",
+            "write a single character or escape inside `'...'`, e.g. `'a'` or `'\\n'`",
+          ),
+        )
+      } else if count > 1 {
+        diags.push(
+          diag_new(
+            span_new(file, start_line, start_col),
+            "E_PARSE",
+            "char literal may only contain one character",
+            "single character or escape sequence",
+            source.slice(start_pos, pos),
+            "use a single character in `'...'`, or double quotes `\"...\"` for a string",
+          ),
+        )
+      }
     }
     return lex_done(cx, pos, line, col)
   }
@@ -1989,7 +2281,7 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
             col = col + 2
           }
         } else if next_c == 117 {
-          let ures = parse_unicode_escape(source, len, pos)
+          let ures = parse_unicode_escape(source, len, pos, utf8)
           if ures.ok {
             sb.write_char(ures.cp.unsafe_to_char())
           } else {
@@ -2139,7 +2431,7 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
               col = col + 2
             }
           } else if next_c == 117 {
-            let ures = parse_unicode_escape(source, len, pos)
+            let ures = parse_unicode_escape(source, len, pos, utf8)
             if ures.ok {
               sb.write_char(ures.cp.unsafe_to_char())
             } else {

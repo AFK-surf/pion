@@ -1,0 +1,451 @@
+///|
+fn lb_expect_parse_err(
+  src : String,
+  label : String,
+  msg_sub : String,
+  want_col : Int,
+) -> Diagnostic {
+  let lr = lex("lit.pion", src)
+  assert_eq(lr.diagnostics.length(), 1)
+  let d = lr.diagnostics[0]
+  assert_eq(d.code, "E_PARSE")
+  assert_true(
+    d.message.contains(msg_sub),
+    label + ": expected message containing `" + msg_sub + "`, got `" + d.message + "`",
+  )
+  assert_eq(d.col, want_col)
+  d
+}
+
+///|
+fn lb_expect_machine_edit(
+  d : Diagnostic,
+  want_col : Int,
+  want_end_col : Int,
+  want_repl : String,
+  label : String,
+) -> Unit {
+  assert_eq(d.edits.length(), 1)
+  let e = d.edits[0]
+  assert_eq(e.applicability, "machine")
+  assert_eq(e.line, 1)
+  assert_eq(e.end_line, 1)
+  assert_eq(e.col, want_col)
+  assert_eq(e.end_col, want_end_col)
+  assert_true(
+    e.replacement == want_repl,
+    label + ": expected replacement `" + want_repl + "`, got `" + e.replacement + "`",
+  )
+}
+
+///|
+fn lb_expect_no_edit(d : Diagnostic, label : String) -> Unit {
+  assert_true(
+    d.edits.length() == 0,
+    label + ": expected no automatic edit, got " + d.edits.length().to_string(),
+  )
+}
+
+///|
+fn lb_expect_clean_lex(src : String, label : String) -> Unit {
+  let lr = lex("lit.pion", src)
+  assert_eq(lr.diagnostics.length(), 0)
+  assert_true(lr.tokens.length() > 0, label + ": expected tokens")
+}
+
+///|
+test "literal bounds: invalid byte literals are rejected with E_PARSE" {
+  // Unicode escapes in byte literals (including > 255 BCE bypass vectors)
+  let d_u1234 = lb_expect_parse_err(
+    "let b = b'\\u{1234}'\n",
+    "byte unicode 1234",
+    "not allowed in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_u1234, "byte unicode 1234")
+
+  let d_u10ffff = lb_expect_parse_err(
+    "let b = b'\\u{10FFFF}'\n",
+    "byte unicode 10FFFF",
+    "not allowed in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_u10ffff, "byte unicode 10FFFF")
+
+  let d_u41 = lb_expect_parse_err(
+    "let b = b'\\u{41}'\n",
+    "byte unicode ascii",
+    "not allowed in byte literal",
+    11,
+  )
+  lb_expect_machine_edit(d_u41, 11, 17, "\\x41", "byte unicode 41")
+
+  let d_uff = lb_expect_parse_err(
+    "let b = b'\\u{FF}'\n",
+    "byte unicode FF",
+    "not allowed in byte literal",
+    11,
+  )
+  lb_expect_machine_edit(d_uff, 11, 17, "\\xFF", "byte unicode FF")
+
+  let d_uempty = lb_expect_parse_err(
+    "let b = b'\\u{}'\n",
+    "byte unicode empty",
+    "not allowed in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_uempty, "byte unicode empty")
+
+  // Non-ASCII multi-byte UTF-8 characters
+  let d_cjk = lb_expect_parse_err(
+    "let b = b'中'\n",
+    "byte non-ascii CJK",
+    "non-ASCII character in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_cjk, "byte non-ascii CJK")
+
+  let d_latin1 = lb_expect_parse_err(
+    "let b = b'é'\n",
+    "byte non-ascii latin1",
+    "non-ASCII character in byte literal",
+    11,
+  )
+  lb_expect_machine_edit(d_latin1, 11, 13, "\\xE9", "byte non-ascii latin1")
+
+  let d_emoji = lb_expect_parse_err(
+    "let b = b'😀'\n",
+    "byte non-ascii emoji",
+    "non-ASCII character in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_emoji, "byte non-ascii emoji")
+
+  // Empty and multi-byte literals
+  let d_empty = lb_expect_parse_err(
+    "let b = b''\n",
+    "empty byte literal",
+    "empty byte literal",
+    9,
+  )
+  lb_expect_no_edit(d_empty, "empty byte literal")
+
+  let d_multi2 = lb_expect_parse_err(
+    "let b = b'ab'\n",
+    "multi-byte literal 2",
+    "may only contain one byte",
+    9,
+  )
+  lb_expect_no_edit(d_multi2, "multi-byte literal 2")
+
+  let d_multi3 = lb_expect_parse_err(
+    "let b = b'abc'\n",
+    "multi-byte literal 3",
+    "may only contain one byte",
+    9,
+  )
+  lb_expect_no_edit(d_multi3, "multi-byte literal 3")
+
+  let d_hex_plus = lb_expect_parse_err(
+    "let b = b'\\x41a'\n",
+    "byte hex escape plus char",
+    "may only contain one byte",
+    9,
+  )
+  lb_expect_no_edit(d_hex_plus, "byte hex escape plus char")
+
+  // Invalid / truncated hex escapes
+  let d_xgg = lb_expect_parse_err(
+    "let b = b'\\xGG'\n",
+    "byte hex GG",
+    "invalid hex escape in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_xgg, "byte hex GG")
+
+  let d_x1 = lb_expect_parse_err(
+    "let b = b'\\x1'\n",
+    "byte hex truncated 1",
+    "invalid hex escape in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_x1, "byte hex truncated 1")
+
+  let d_x0 = lb_expect_parse_err(
+    "let b = b'\\x'\n",
+    "byte hex truncated 0",
+    "invalid hex escape in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_x0, "byte hex truncated 0")
+
+  let d_x4g = lb_expect_parse_err(
+    "let b = b'\\x4G'\n",
+    "byte hex 4G",
+    "invalid hex escape in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_x4g, "byte hex 4G")
+
+  // Unknown escapes
+  let d_bd = lb_expect_parse_err(
+    "let b = b'\\d'\n",
+    "byte unknown escape d",
+    "unknown escape `\\d` in byte literal",
+    11,
+  )
+  lb_expect_machine_edit(d_bd, 11, 13, "d", "byte unknown escape d")
+
+  let d_bq = lb_expect_parse_err(
+    "let b = b'\\q'\n",
+    "byte unknown escape q",
+    "unknown escape `\\q` in byte literal",
+    11,
+  )
+  lb_expect_machine_edit(d_bq, 11, 13, "q", "byte unknown escape q")
+
+  let d_be = lb_expect_parse_err(
+    "let b = b'\\é'\n",
+    "byte unknown escape latin1",
+    "unknown escape `\\é` in byte literal",
+    11,
+  )
+  lb_expect_machine_edit(d_be, 11, 14, "\\xE9", "byte unknown escape latin1")
+
+  let d_bcjk = lb_expect_parse_err(
+    "let b = b'\\中'\n",
+    "byte unknown escape cjk",
+    "unknown escape `\\中` in byte literal",
+    11,
+  )
+  lb_expect_no_edit(d_bcjk, "byte unknown escape cjk")
+}
+
+///|
+test "literal bounds: invalid char literals are rejected with E_PARSE" {
+  // Empty and multi-char literals
+  let d_empty = lb_expect_parse_err(
+    "let c = ''\n",
+    "empty char literal",
+    "empty char literal",
+    9,
+  )
+  lb_expect_no_edit(d_empty, "empty char literal")
+
+  let d_multi2 = lb_expect_parse_err(
+    "let c = 'ab'\n",
+    "multi-char literal 2",
+    "may only contain one character",
+    9,
+  )
+  lb_expect_no_edit(d_multi2, "multi-char literal 2")
+
+  let d_multi3 = lb_expect_parse_err(
+    "let c = 'abc'\n",
+    "multi-char literal 3",
+    "may only contain one character",
+    9,
+  )
+  lb_expect_no_edit(d_multi3, "multi-char literal 3")
+
+  let d_hex_plus = lb_expect_parse_err(
+    "let c = '\\x41a'\n",
+    "char hex escape plus char",
+    "may only contain one character",
+    9,
+  )
+  lb_expect_no_edit(d_hex_plus, "char hex escape plus char")
+
+  // Invalid / truncated hex escapes
+  let d_xgg = lb_expect_parse_err(
+    "let c = '\\xGG'\n",
+    "char hex GG",
+    "invalid hex escape in char literal",
+    10,
+  )
+  lb_expect_no_edit(d_xgg, "char hex GG")
+
+  let d_x1 = lb_expect_parse_err(
+    "let c = '\\x1'\n",
+    "char hex truncated 1",
+    "invalid hex escape in char literal",
+    10,
+  )
+  lb_expect_no_edit(d_x1, "char hex truncated 1")
+
+  let d_x0 = lb_expect_parse_err(
+    "let c = '\\x'\n",
+    "char hex truncated 0",
+    "invalid hex escape in char literal",
+    10,
+  )
+  lb_expect_no_edit(d_x0, "char hex truncated 0")
+
+  let d_x4g = lb_expect_parse_err(
+    "let c = '\\x4G'\n",
+    "char hex 4G",
+    "invalid hex escape in char literal",
+    10,
+  )
+  lb_expect_no_edit(d_x4g, "char hex 4G")
+
+  // Unknown escapes
+  let d_cq = lb_expect_parse_err(
+    "let c = '\\q'\n",
+    "char unknown escape q",
+    "unknown escape `\\q` in char literal",
+    10,
+  )
+  lb_expect_machine_edit(d_cq, 10, 12, "q", "char unknown escape q")
+
+  let d_ccjk = lb_expect_parse_err(
+    "let c = '\\中'\n",
+    "char unknown escape non-ascii",
+    "unknown escape `\\中` in char literal",
+    10,
+  )
+  lb_expect_machine_edit(d_ccjk, 10, 14, "中", "char unknown escape non-ascii")
+
+  // Invalid unicode escapes
+  let d_uempty = lb_expect_parse_err(
+    "let c = '\\u{}'\n",
+    "char unicode empty",
+    "empty unicode escape",
+    10,
+  )
+  lb_expect_no_edit(d_uempty, "char unicode empty")
+
+  let d_usurr = lb_expect_parse_err(
+    "let c = '\\u{D800}'\n",
+    "char unicode surrogate",
+    "out of valid scalar range",
+    10,
+  )
+  lb_expect_no_edit(d_usurr, "char unicode surrogate")
+
+  let d_uoob = lb_expect_parse_err(
+    "let c = '\\u{110000}'\n",
+    "char unicode out of range",
+    "out of valid scalar range",
+    10,
+  )
+  lb_expect_no_edit(d_uoob, "char unicode out of range")
+}
+
+///|
+test "literal bounds: empty hex integer literals are rejected with E_PARSE" {
+  let d0 = lb_expect_parse_err("let x = 0x\n", "empty 0x", "empty hex literal `0x`", 9)
+  lb_expect_no_edit(d0, "empty 0x")
+  let d1 = lb_expect_parse_err("let x = 0X\n", "empty 0X", "empty hex literal `0X`", 9)
+  lb_expect_no_edit(d1, "empty 0X")
+  let d2 = lb_expect_parse_err("let x = 0xL\n", "empty 0xL", "empty hex literal `0xL`", 9)
+  lb_expect_no_edit(d2, "empty 0xL")
+  let d3 = lb_expect_parse_err("let x = 0xU\n", "empty 0xU", "empty hex literal `0xU`", 9)
+  lb_expect_no_edit(d3, "empty 0xU")
+  let d4 = lb_expect_parse_err("let x = 0xUL\n", "empty 0xUL", "empty hex literal `0xUL`", 9)
+  lb_expect_no_edit(d4, "empty 0xUL")
+  let d5 = lb_expect_parse_err("let x = 0x_\n", "empty 0x_", "empty hex literal `0x_`", 9)
+  lb_expect_no_edit(d5, "empty 0x_")
+  let d6 = lb_expect_parse_err("let x = 0x__L\n", "empty 0x__L", "empty hex literal `0x__L`", 9)
+  lb_expect_no_edit(d6, "empty 0x__L")
+  let d7 = lb_expect_parse_err("let x = 0x_U\n", "empty 0x_U", "empty hex literal `0x_U`", 9)
+  lb_expect_no_edit(d7, "empty 0x_U")
+  let d8 = lb_expect_parse_err("let x = 0x_UL\n", "empty 0x_UL", "empty hex literal `0x_UL`", 9)
+  lb_expect_no_edit(d8, "empty 0x_UL")
+}
+
+///|
+test "literal bounds: b'\\u{中}' keeps UTF-8 intact in diagnostic, JSON, and columns" {
+  // `let b = b'\u{中}'; let a = 1`
+  // `b'\u{中}'` starts at col 9 (`b` 9, `'` 10, `\` 11, `u` 12, `{` 13, `中` 14..16, `}` 17, `'` 18), `;` at 19, `let` at 21, `a` at 25.
+  let src = "let b = b'\\u{中}'; let a = 1\n"
+  let lr = lex("utf8_u.pion", src)
+  assert_eq(lr.diagnostics.length(), 1)
+  let d = lr.diagnostics[0]
+  assert_eq(d.code, "E_PARSE")
+  assert_eq(d.col, 11)
+  assert_eq(d.found, "\\u{中")
+  lb_expect_no_edit(d, "byte unicode CJK")
+  // Verify JSON serialization contains valid UTF-8 and exact escaped text.
+  let js = diagnostic_to_json(d)
+  assert_true(js.contains("\"found\":\"\\\\u{中\""), "JSON must keep UTF-8 scalar whole")
+  // Verify following token byte columns stay exact.
+  let mut found_a = false
+  let mut i = 0
+  while i < lr.tokens.length() {
+    if lr.tokens[i].raw == "a" {
+      assert_eq(lr.tokens[i].span.line, 1)
+      assert_eq(lr.tokens[i].span.col, 25)
+      found_a = true
+    }
+    i = i + 1
+  }
+  assert_true(found_a, "must recover token `a` after b'\\u{中}'")
+}
+
+///|
+test "literal bounds: valid byte, char, and hex literals compile and match values" {
+  // Byte literals
+  assert_eq(b'\x00'.to_int(), 0)
+  assert_eq(b'\x7F'.to_int(), 127)
+  assert_eq(b'\x80'.to_int(), 128)
+  assert_eq(b'\xFF'.to_int(), 255)
+  assert_eq(b'\''.to_int(), 39)
+  assert_eq(b'\"'.to_int(), 34)
+  assert_eq(b'\\'.to_int(), 92)
+  assert_eq(b'\0'.to_int(), 0)
+  assert_eq(b'\n'.to_int(), 10)
+  assert_eq(b'\r'.to_int(), 13)
+  assert_eq(b'\t'.to_int(), 9)
+  assert_eq(b'a'.to_int(), 97)
+  assert_eq(b'~'.to_int(), 126)
+
+  // Char literals
+  assert_eq('a'.to_int(), 97)
+  assert_eq('中'.to_int(), 0x4E2D)
+  assert_eq('😀'.to_int(), 0x1F600)
+  assert_eq('\''.to_int(), 39)
+  assert_eq('\"'.to_int(), 34)
+  assert_eq('\\'.to_int(), 92)
+  assert_eq('\0'.to_int(), 0)
+  assert_eq('\n'.to_int(), 10)
+  assert_eq('\r'.to_int(), 13)
+  assert_eq('\t'.to_int(), 9)
+  assert_eq('\x00'.to_int(), 0)
+  assert_eq('\x7F'.to_int(), 127)
+  assert_eq('\x80'.to_int(), 128)
+  assert_eq('\xFF'.to_int(), 255)
+  assert_eq('\u{0C}'.to_int(), 12)
+  assert_eq('\u{4E2D}'.to_int(), 0x4E2D)
+  assert_eq('\u{10FFFF}'.to_int(), 0x10FFFF)
+
+  // Hex literals (including underscores)
+  assert_eq(0x0, 0)
+  assert_eq(0X0, 0)
+  assert_eq(0xFF, 255)
+  assert_eq(0xFF_U, 255U)
+  assert_eq(0x1_0L, 16L)
+  assert_eq(0x_FF, 255)
+  assert_eq(0xDEAD_BEEFUL, 3735928559UL)
+
+  lb_expect_clean_lex(
+    "let a = b'\\x00'\nlet b = b'\\xFF'\nlet c = '\\u{10FFFF}'\nlet d = 0x1_0L\n",
+    "clean valid lex",
+  )
+}
+
+///|
+test "literal bounds: b'\\u{10FFFF}' BCE bypass repro is rejected at compile time" {
+  let repro =
+  "pub fn main() -> Int {\n" +
+  "  let arr = FixedArray::make(256, 0)\n" +
+  "  let b : Byte = b'\\u{10FFFF}'\n" +
+  "  arr[b.to_int()]\n" +
+  "}\n"
+  let pr = parse_source("bce_repro.pion", repro)
+  assert_eq(pr.diagnostics.length(), 1)
+  assert_eq(pr.diagnostics[0].code, "E_PARSE")
+  assert_eq(pr.diagnostics[0].line, 3)
+  assert_eq(pr.diagnostics[0].col, 20)
+  lb_expect_no_edit(pr.diagnostics[0], "bce repro")
+}

@@ -1643,6 +1643,19 @@ A backslash before an ASCII character that no escape has used to be dropped: `"\
 - For a backslash in the text, write `\\`: `"\\d+"`.
 - For the text as it was, leave the backslash out: `"d+"`, `"Hello (name)"`.
 
+### Invalid byte, char, and hex literals (`E_PARSE`)
+
+Byte literals (`b'...'`), char literals (`'...'`), and hex integer literals (`0x...`) are validated strictly by the lexer (`SPEC.md` §3.1).
+Where a single rewrite preserves the previous value, the diagnostic attaches a `"machine"` edit:
+
+- **Unknown escape in a char literal** (`'\q'`, `'\中'`): write the character without the backslash (`'q'`, `'中'`), or use a valid escape (`\n`, `\r`, `\t`, `\\`, `\'`, `\"`, `\0`, `\xHH`, `\u{H...}`). Single-character literals carry a `"machine"` edit removing the `\`.
+- **Unknown escape in a byte literal** (`b'\d'`, `b'\é'`): for a single ASCII character, remove the backslash (`b'd'`); for a single Latin-1 scalar `0x80..=0xFF`, write `\xHH` (`b'\xE9'`). Both carry a `"machine"` edit. Non-ASCII scalars above `0xFF` (such as `b'\中'`) carry no automatic edit — use a char literal `'...'` or an explicit byte sequence.
+- **Unicode escape in a byte literal** (`b'\u{...}'`): byte literals hold one 8-bit byte (`0x00..=0xFF`). When the escape is a valid scalar in `0x00..=0xFF` (such as `b'\u{41}'`), a `"machine"` edit rewrites it to `\xHH` (`b'\x41'`). Values above `0xFF` (such as `b'\u{1234}'` or `b'\u{10FFFF}'`) and malformed escapes carry no automatic edit — use `\xHH` for a byte or `'...'` for a `Char`.
+- **Non-ASCII character in a byte literal** (`b'é'`, `b'中'`): a single Latin-1 scalar `0x80..=0xFF` (`b'é'`) carries a `"machine"` edit rewriting it to `\xHH` (`b'\xE9'`). Scalars above `0xFF` (`b'中'`, `b'😀'`) carry no automatic edit — use `'...'` for a `Char` or UTF-8 string/bytes literals.
+- **Empty or multi-item byte/char literals** (`b''`, `b'abc'`, `''`, `'abc'`): no automatic edit; write a single byte/character, or use `"..."` / `Bytes` for multiple items.
+- **Truncated or invalid `\x` escapes** (`b'\x1'`, `b'\xGG'`, `'\x1'`, `'\xGG'`): no automatic edit; write two hexadecimal digits after `\x` (e.g. `\x01`, `\x41`).
+- **Empty hex integer literals** (`0x`, `0X`, `0x_`, `0xL`, `0xU`, `0xUL`): no automatic edit; write at least one hexadecimal digit after `0x` (e.g. `0x0`, `0x0L`, `0x0U`, `0x0UL`).
+
 ### Reserved keyword used as a name (`E_PARSE`)
 
 `scope`, `type`, `match`, `guard`, `val` and the other keywords of `SPEC.md` §3.1 cannot name a parameter, a local, a loop variable or a field.

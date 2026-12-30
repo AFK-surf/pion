@@ -86,6 +86,7 @@ The images of two builds differ when only their `-o` basename differs (the Darwi
 | Types | `check` accepted a function of a type that has no parameters (`fn P::make() -> P`) where it is called on a value (`p.make()`), and the compiler crashed | `compiler/src/core/type_mistakes_test.pion` |
 | Types | a closure with a `return` could end in a value of another type that is known only in part (`fn(x : Int) -> Int { if x > 1 { return x }; None }`): it was taken for a value of the type that the `return` gives, and the program went on with a wrong value or crashed | `compiler/src/core/type_mistakes_test.pion` |
 | Parser | `#[derive(Eq)` without its `]` took all it met up to the next `]` for a part of the attribute, so the functions and tests in between were gone, and `check` reported nothing; what is no name in `#derive(...)` was ignored | `compiler/src/core/parse_mistakes_test.pion` |
+| Lexer | byte literals accepted `\u{...}` and multi-byte UTF-8 scalars, and `llbc.pion` lowered `EByte` without `& 255`, letting a `Byte` hold values `> 255` and bypass array bounds-check elimination (`pir_opt.pion`) | `compiler/src/core/literal_bounds_test.pion` |
 | Borrows | `mut` RC fields not pinned across closure calls (#479); `Bytes::take_imm` borrow elision across `Mutex::update` (#510) | `tests/e2e/p31a_ergonomics`, `tests/e2e/p94_imm_array` |
 | Lean | extracted names / types shadowed or lost (#332, #354, #361, #520) | `tests/lean/pr3_soundness`, `tests/lean/diff` (in `scripts/test-lean.sh`) |
 
