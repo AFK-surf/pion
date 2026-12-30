@@ -73,19 +73,19 @@ case "$TARGET" in
   amd64_sysv)
     CC="${CC:-cc}"
     OS_KEY="linux"; ABI="gnu"; IS_LINUX=1
-    CFLAGS_BASE="-std=gnu11 -Os -fPIC -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -g0"
+    CFLAGS_BASE="-std=gnu11 -Os -fPIE -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -g0"
     ;;
   arm64)
     CC="${CC:-cc}"
     OS_KEY="linux"; ABI="gnu"; IS_LINUX=1
     # Match pionc's own Linux ARM64 compiles (no -mbranch-protection=none / -fno-stack-protector)
     # so bundled .o files stay byte-identical to live cc compiles.
-    CFLAGS_BASE="-std=gnu11 -Os -fPIC -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -g0"
+    CFLAGS_BASE="-std=gnu11 -Os -fPIE -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -g0"
     ;;
   rv64)
     CC="${CC:-cc}"
     OS_KEY="linux"; ABI="gnu"; IS_LINUX=1
-    CFLAGS_BASE="-std=gnu11 -Os -fPIC -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -g0"
+    CFLAGS_BASE="-std=gnu11 -Os -fPIE -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -g0"
     ;;
   arm64_apple)
     CC="${CC:-clang}"

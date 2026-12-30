@@ -324,7 +324,7 @@ mv "$TMP_DIR/fs_fs_posix.o.bak" "$OBJ_DIR/fs_fs_posix.o"
 echo "(3) all fallback guards (env/CC/CFLAGS/CPATH/C_INCLUDE_PATH/hash_sys/dep.fs/--profile/mod .c/pkg .h/ioerr .h/cc_flags/csrc subdir/corrupt .o) -> OK"
 
 # 4. Byte-identical parity: all 10 production std C `.o` files built live via
-# PION_NO_PREBUILT_STD_C=1 (--emit-cdylib passes -fPIC on POSIX, matching
+# PION_NO_PREBUILT_STD_C=1 (ordinary executable build, matching
 # scripts/build-std-c-objs.sh) must match lib/std-c-obj/$HOST/*.o byte-for-byte.
 ALL10="$TMP_DIR/all10"
 mkdir -p "$ALL10/src" "$TMP_DIR/byte_out" "$TMP_DIR/cas_all10"
@@ -345,7 +345,7 @@ thread = { std = true }
 tls = { std = true }
 udp = { std = true }
 EOF
-wf > "$ALL10/src/lib.pion" <<'EOF'
+wf > "$ALL10/src/main.pion" <<'EOF'
 import "dial"
 import "fetch"
 import "fs"
@@ -357,7 +357,7 @@ import "thread"
 import "tls"
 import "udp"
 
-pub fn touch(world : World) -> Unit {
+fn main(world : World) -> Unit {
   let _ = dial::local_listen
   let _ = fetch::abort_new()
   let _ = match fs::open_dir(world, ".") { Ok(d) => { let _ = fs::dir_close(world, d); 1 } Err(_) => 0 }
@@ -383,7 +383,7 @@ EOF
   export PION_NO_PREBUILT_STD_C=1
   export BYTE_OUT_DIR="$TMP_DIR/byte_out"
   export PATH="$TMP_DIR/bin:$PATH"
-  "$TC/bin/pionc" build --release --emit-cdylib "$TMP_DIR/liball10.so" "$ALL10"
+  "$TC/bin/pionc" build --release -o "$TMP_DIR/out_all10" "$ALL10"
 ) > "$TMP_DIR/all10.out" 2> "$TMP_DIR/all10.err" || {
   cat "$TMP_DIR/all10.out" "$TMP_DIR/all10.err" >&2
   fail "all10 live build failed"
@@ -455,5 +455,83 @@ for spec in "aarch64-w64-windows-gnu:PREBUILT" "aarch64-pc-windows-msvc:MISS"; d
   }
 done
 echo "(5) simulated arm64_win clang ABI guard (gnu -> PREBUILT, msvc -> MISS) -> OK"
+
+# 6. Linux ELF TLS/NEEDED hygiene and --emit-cdylib PIC fallback:
+#    - prebuilt objects omit __tls_get_addr (and R_X86_64_TLSLD/TLSGD on x86_64)
+#    - a --release std/fs executable hitting PREBUILT omits DT_NEEDED ld-linux-x86-64.so.2
+#      and passes `pionc diag deps` without allowing ld-linux
+#    - --emit-cdylib on Linux skips prebuilt std-c-obj and compiles fs_posix.c with -fPIC
+if [ "$(uname -s)" = "Linux" ]; then
+  for obj in "$OBJ_DIR"/*.o; do
+    if readelf -sW "$obj" | grep -qE 'UND[[:space:]]+__tls_get_addr([[:space:]]|$)'; then
+      readelf -sW "$obj" | grep '__tls_get_addr' >&2 || true
+      fail "prebuilt object $obj references __tls_get_addr"
+    fi
+    if [ "$HOST" = "amd64_sysv" ] && readelf -rW "$obj" | grep -qE 'R_X86_64_TLS(LD|GD)|__tls_get_addr'; then
+      readelf -rW "$obj" | grep -E 'R_X86_64_TLS(LD|GD)|__tls_get_addr' >&2 || true
+      fail "prebuilt object $obj has TLSLD/TLSGD relocation or __tls_get_addr"
+    fi
+  done
+  run_case rel_fs PREBUILT "$APP" "BUILD_FLAGS=--release"
+  if [ "$HOST" = "amd64_sysv" ]; then
+    if readelf -dW "$TMP_DIR/out_rel_fs" | grep -q 'ld-linux-x86-64\.so\.2'; then
+      readelf -dW "$TMP_DIR/out_rel_fs" | grep NEEDED >&2 || true
+      fail "rel_fs executable unexpectedly has DT_NEEDED ld-linux-x86-64.so.2"
+    fi
+    "$TC/bin/pionc" diag deps --allow libc.so.6,libm.so.6,libpthread.so.0,libdl.so.2 "$TMP_DIR/out_rel_fs" > "$TMP_DIR/diag_deps.out" 2>&1 || {
+      cat "$TMP_DIR/diag_deps.out" >&2
+      fail "pionc diag deps rejected rel_fs executable"
+    }
+  fi
+  FS_CDYLIB="$TMP_DIR/fs_cdylib"
+  mkdir -p "$FS_CDYLIB/src" "$TMP_DIR/cas_cdylib"
+  wf > "$FS_CDYLIB/pion.toml" <<'EOF'
+[package]
+name = "fscdylib"
+version = "0.1.0"
+
+[dependencies]
+fs = { std = true }
+EOF
+  wf > "$FS_CDYLIB/src/lib.pion" <<'EOF'
+import "fs"
+pub fn probe(world : World) -> Int {
+  match fs::open_dir(world, ".") {
+    Ok(d) => { let _ = fs::dir_close(world, d); 1 }
+    Err(_) => 0
+  }
+}
+EOF
+  : > "$TMP_DIR/cc_cdylib.log"
+  (
+    unset CC PION_CC PION_ZIG CFLAGS CPATH C_INCLUDE_PATH OBJC_INCLUDE_PATH \
+      INCLUDE EXTERNAL_INCLUDE COMPILER_PATH SDKROOT GCC_EXEC_PREFIX \
+      CCC_OVERRIDE_OPTIONS CL _CL_ MACOSX_DEPLOYMENT_TARGET PION_CSTUB_HASH_SYS_HDRS \
+      PION_NO_PREBUILT_STD_C PION_QBE PION_RT_LIB \
+      PION_RT_SIMD_LIB PION_RT_PROF_LIB PION_SRC PION_STD_DIR PION_TARGET || true
+    export PION_CACHE_DIR="$TMP_DIR/cas_cdylib"
+    export PION_CAS_TRACE=1
+    export CC_LOG="$TMP_DIR/cc_cdylib.log"
+    export PATH="$TMP_DIR/bin:$PATH"
+    "$TC/bin/pionc" build --release --emit-cdylib "$TMP_DIR/libfscd.so" "$FS_CDYLIB"
+  ) > "$TMP_DIR/cdylib.out" 2> "$TMP_DIR/cdylib.trace" || {
+    cat "$TMP_DIR/cdylib.out" "$TMP_DIR/cdylib.trace" >&2
+    fail "cdylib build failed"
+  }
+  [ -s "$TMP_DIR/libfscd.so" ] || fail "missing $TMP_DIR/libfscd.so"
+  grep -q 'fs_posix\.c MISS ' "$TMP_DIR/cdylib.trace" || {
+    cat "$TMP_DIR/cdylib.trace" >&2
+    fail "cdylib: expected MISS for fs_posix.c on Linux"
+  }
+  if grep -q 'fs_posix\.c PREBUILT ' "$TMP_DIR/cdylib.trace"; then
+    cat "$TMP_DIR/cdylib.trace" >&2
+    fail "cdylib: unexpected PREBUILT hit on Linux"
+  fi
+  grep -qE -- '(^| )-fPIC( |.*)-c .*fs_posix\.c' "$TMP_DIR/cc_cdylib.log" || {
+    cat "$TMP_DIR/cc_cdylib.log" >&2
+    fail "cdylib: expected cc -fPIC -c for fs_posix.c"
+  }
+  echo "(6) Linux TLS/NEEDED hygiene & --emit-cdylib -fPIC fallback -> OK"
+fi
 
 echo "PASS (prebuilt_std_c_obj)"
