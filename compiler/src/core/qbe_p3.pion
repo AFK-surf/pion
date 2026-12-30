@@ -4568,7 +4568,7 @@ fn qbe_write_const_data_decls(
     let cname = g.const_order[kci]
     let sym = if unit { "$pion_const_" + cname } else { qbe_local_const_sym(g, cname) }
     let shared = tc.const_pub.get(cname) == Some(true) || tc.exports_internals || g.export_internals || (g.release && tc.xpkg_tables.get(cname) == Some(true))
-    let export = unit || (pub_export && tc.multi_pkg && shared)
+    let export = unit || (pub_export && (tc.multi_pkg || g.export_internals) && shared)
     qbe_emit_const_data_decl(out, g, tc, cname, sym, export, static_rhs.get(cname))
     kci = kci + 1
   }
@@ -7111,99 +7111,57 @@ fn qbe_emit_pkg_init_and_fns(
 }
 
 ///|
-pub fn emit_qbe_test_package_target_release_opts(
+fn qbe_write_test_runner(
+  out : StringBuilder,
+  g : QbeGen,
   pkg : Package,
   tc : TypeChecker,
   dep_pkg_names : Array[String],
-  target_name : String,
-  release : Bool,
-  j2_disable_mask : Int,
-  embed~ : EmbedTable = embed_table_empty(),
-) -> QbeTestEmitResult {
-  let g = qbe_new_for_target_name(tc, release, false, target_name == "wasm32", target_name)
-  g.embed = embed
-  let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
-  g.j2_disable_mask = j2_disable_mask
-  let const_decls : Array[ConstDecl] = []
-  let tl_decls : Array[ConstDecl] = []
-  let test_decls : Array[TestDecl] = []
-  let test_names : Array[String] = []
-
-  qbe_scan_pkg_decls(g, pkg, tc, const_decls, tl_decls, test_decls, 1)
-  for td in test_decls {
-    test_names.push(td.name)
-  }
-  let test_syms = reach_test_fn_syms(test_names)
-  let ext_ci = reach_find_test_sym_conflict(test_syms, qbe_extern_c_syms(g))
-  if ext_ci >= 0 {
-    qbe_release_pools(g)
-    return QbeTestEmitResult::{ error_json: check_result_to_json([diag_new(test_decls[ext_ci].span, "E_DUP_DEF", "test `" + test_decls[ext_ci].name + "` symbol `" + test_syms[ext_ci] + "` conflicts with an `extern \"C\"` symbol", "", "", "rename the test or the `extern \"C\"` symbol")]), ssa: "", test_names: [] }
-  }
-
-  let fns_buf = StringBuilder()
-  let (init_consts_code, init_guard_sym, const_static_rhs, has_runtime_consts, needs_guard, init_sym, has_init) =
-    qbe_emit_pkg_init_and_fns(g, pkg, tc, const_decls, tl_decls, dep_pkg_names, fns_buf)
-  if g.mono_error != "" {
-    qbe_release_pools(g)
-    return QbeTestEmitResult::{ error_json: g.mono_error, ssa: "", test_names: [] }
-  }
-
-  let tests_buf = StringBuilder()
-  // Wasm32 `call_indirect` checks signatures: one World test makes every
-  // table entry `(l %p0)`; World-free packages keep the 0-ary table.
-  let mut world_sig = false
-  for wtd in test_decls { if test_decl_world_name(wtd) != "" { world_sig = true } }
+  const_static_rhs : Map[String, String],
+  has_init : Bool,
+  needs_guard : Bool,
+  has_runtime_consts : Bool,
+  init_sym : String,
+  init_guard_sym : String,
+  init_consts_code : String,
+  test_syms : Array[String],
+  world_sig : Bool,
+  export_guard : Bool,
+  pub_consts : Bool,
+  fns_buf : StringBuilder,
+  tests_buf : StringBuilder,
+) -> Unit {
   let call_args = if world_sig { "(l %w)" } else { "()" }
-  let mut ti = 0
-  while ti < test_decls.length() {
-    let td = test_decls[ti]
-    if !pir_try_emit_test_fn(g, td, test_syms[ti], world_sig, tests_buf) {
-      panic("ICE: PIR failed to lower test " + td.name)
-    }
-    ti = ti + 1
-  }
-  qbe_drain_mono_queue(g, fns_buf)
-  qbe_release_pools(g)
-  if g.mono_error != "" {
-    return QbeTestEmitResult::{ error_json: g.mono_error, ssa: "", test_names: [] }
-  }
-
-  let emit_native_timed = test_decls.length() > 0 && !g.target_wasm
+  let emit_native_timed = test_syms.length() > 0 && !g.target_wasm
   let emit_claims = emit_native_timed && !g.target_name.ends_with("_win")
   let sid_tab_s = if emit_native_timed {
     qbe_intern_string(g, "\t").to_string()
   } else {
     ""
   }
-
   let wrap_buf = StringBuilder()
   qbe_emit_fn_wrappers(g, wrap_buf)
-  let out = StringBuilder()
   qbe_write_unit_header(out, g, pkg, -1, "QBE test runner backend")
-
   if has_init && needs_guard {
+    if export_guard { out.write_string("export ") }
     qbe_write_guard_data(out, init_guard_sym)
   }
-
-  qbe_write_const_data_decls(out, g, tc, const_static_rhs, false, false)
+  qbe_write_const_data_decls(out, g, tc, const_static_rhs, false, pub_consts)
   out.write_string("\n")
-
   qbe_write_support_fns(g, out, wrap_buf)
-
   out.write_string(init_consts_code)
   out.write_builder(fns_buf)
   out.write_builder(tests_buf)
-
-  if test_decls.length() > 0 {
+  if test_syms.length() > 0 {
     out.write_string("data $__pion_test_fns = align 8 {\n")
-    ti = 0
-    while ti < test_decls.length() {
+    let mut ti = 0
+    while ti < test_syms.length() {
       if ti % 8 == 0 {
         out.write_string("    ")
       }
       out.write_string("l $")
       out.write_string(test_syms[ti])
-      if ti + 1 < test_decls.length() {
+      if ti + 1 < test_syms.length() {
         if ti % 8 == 7 {
           out.write_string(",\n")
         } else {
@@ -7273,10 +7231,9 @@ pub fn emit_qbe_test_package_target_release_opts(
       #|
     )
   }
-
   out.write_string("export function w $main(w %argc, l %argv) {\n@start\n")
   out.write_string("    %ok_slot =l alloc4 4\n")
-  if test_decls.length() > 0 {
+  if test_syms.length() > 0 {
     out.write_string("    %ai_slot =l alloc8 8\n")
     out.write_string("    %tok_slot =l alloc8 8\n")
     if emit_native_timed {
@@ -7288,7 +7245,7 @@ pub fn emit_qbe_test_package_target_release_opts(
   }
   out.write_string("    %w =l call $pion_world_init(w %argc, l %argv)\n")
   qbe_write_main_inits(out, dep_pkg_names, has_init && (g.target_wasm || has_runtime_consts), init_sym)
-  if test_decls.length() > 0 {
+  if test_syms.length() > 0 {
     out.write_string("    storel 0, %tok_slot\n")
     if emit_native_timed {
       out.write_string("    storel 0, %tm_s\n")
@@ -7351,7 +7308,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     out.write_string("    %req_argc =l loadl %all_argc_slot\n")
     out.write_string("    %is_all_argc =w ceql %argc_l, %req_argc\n")
     out.write_string("    jnz %is_all_argc, @run_all, @fail\n")
-    let n_tests_s = test_decls.length().to_string()
+    let n_tests_s = test_syms.length().to_string()
     out.write_string("@run_all\n")
     out.write_string("    storel 0, %ti_slot\n")
     out.write_string("    jmp @run_all_hdr\n")
@@ -7446,6 +7403,161 @@ pub fn emit_qbe_test_package_target_release_opts(
   }
   out.write_string("    call $pion_rc_dec(l %w)\n")
   out.write_string("    ret 0\n}\n")
+}
+
+///|
+pub fn emit_qbe_test_unit(
+  pkg : Package,
+  tc : TypeChecker,
+  dep_pkg_names : Array[String],
+  target_name : String,
+  release : Bool,
+  j2_disable_mask : Int,
+  groups : QbePkgGroups,
+  unit : Int,
+  embed~ : EmbedTable = embed_table_empty(),
+  slice~ : Option[PkgSlice] = None,
+) -> QbeEmitResult {
+  let g = qbe_new_for_target_name(tc, release, false, target_name == "wasm32", target_name)
+  g.embed = embed
+  let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
+  g.j2_disable_mask = j2_disable_mask
+  let group : Array[Int] = if unit < groups.files.length() { groups.files[unit] } else { [] }
+  let is_owner = unit == groups.files.length()
+  let is_last = unit == qbe_pkg_unit_count(groups) - 1
+  g.mono_defer = !g.target_wasm && !g.prof_sites && !g.verify_mono_canon && !is_last
+  g.export_internals = true
+  let const_decls : Array[ConstDecl] = []
+  let tl_decls : Array[ConstDecl] = []
+  let test_decls : Array[TestDecl] = []
+  let test_names : Array[String] = []
+  let void_unit = QbeEmitResult::{ emitted_monos: [], mono_requests: [], error_json: "", ssa: "", has_main: false, syms_sidecar: "", used_ext_simd: false }
+  qbe_pkg_unit_begin(g, pkg, groups, unit, slice)
+  if pkg_unit_void(pir_get_lg(g)) { return void_unit }
+  qbe_scan_pkg_decls(g, pkg, tc, const_decls, tl_decls, test_decls, 1, scalars=false)
+  for td in test_decls { test_names.push(td.name) }
+  let test_syms = reach_test_fn_syms(test_names)
+  let ext_ci = reach_find_test_sym_conflict(test_syms, qbe_extern_c_syms(g))
+  if ext_ci >= 0 {
+    qbe_release_pools(g)
+    return QbeEmitResult::{ ..void_unit, error_json: check_result_to_json([diag_new(test_decls[ext_ci].span, "E_DUP_DEF", "test `" + test_decls[ext_ci].name + "` symbol `" + test_syms[ext_ci] + "` conflicts with an `extern \"C\"` symbol", "", "", "rename the test or the `extern \"C\"` symbol")]) }
+  }
+  let mut world_sig = false
+  for wtd in test_decls { if test_decl_world_name(wtd) != "" { world_sig = true } }
+  if unit > groups.files.length() { qbe_load_mono_requests(g, groups, unit) }
+  let init_sym = "$pion_" + g.pkg_prefix + "init_consts"
+  let init_guard_sym = "$pion_" + g.pkg_prefix + "consts_inited"
+  let has_init = const_decls.length() > 0 || tc.multi_pkg
+  let (init_consts_code, const_static_rhs, has_runtime_consts, needs_guard) = if is_owner && has_init {
+    qbe_emit_init_consts_block(g, tc, const_decls, dep_pkg_names, init_sym, init_guard_sym, true)
+  } else {
+    if !is_owner && tc.pkg_no_runtime_init {
+      for cd in const_decls {
+        g.const_static_syms.set("const:" + tc.pkg_name + "::" + cd.name, true)
+      }
+    }
+    ("", Map([]), false, false)
+  }
+  let ext_init_sym = if has_init { init_sym } else { "" }
+  let ext_guard_sym = if has_init { init_guard_sym } else { "" }
+  let fns_buf = StringBuilder::with_capacity(if pkg.files.length() > 16 { 524288 } else { 32768 })
+  let tests_buf = StringBuilder()
+  let mut ti = 0
+  for fi, f in pkg.files {
+    let in_grp = unit < groups.files.length() && group.contains(fi)
+    if in_grp {
+      g.cur_file_idx = fi
+      qbe_emit_file_fns(g, f, ext_init_sym, ext_guard_sym, [], "", fns_buf)
+    }
+    for d in f.decls {
+      if d is DTest(td) && !td.is_bench {
+        if in_grp && !pir_try_emit_test_fn(g, td, test_syms[ti], world_sig, tests_buf) {
+          panic("ICE: PIR failed to lower test " + td.name)
+        }
+        ti = ti + 1
+      }
+    }
+  }
+  if is_owner { qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, true) }
+  qbe_drain_mono_queue(g, fns_buf)
+  qbe_release_pools(g)
+  if pkg_unit_void(pir_get_lg(g)) { return void_unit }
+  if g.mono_error != "" { return QbeEmitResult::{ ..void_unit, error_json: g.mono_error } }
+  let out = StringBuilder::with_capacity(fns_buf.length() + tests_buf.length() + 65536)
+  if is_owner {
+    qbe_write_test_runner(out, g, pkg, tc, dep_pkg_names, const_static_rhs, has_init, needs_guard, has_runtime_consts, init_sym, init_guard_sym, init_consts_code, test_syms, world_sig, true, true, fns_buf, tests_buf)
+  } else {
+    let wrap_buf = StringBuilder()
+    qbe_emit_fn_wrappers(g, wrap_buf)
+    qbe_write_unit_header(out, g, pkg, -1, "QBE test unit backend")
+    out.write_string("\n")
+    qbe_write_support_fns(g, out, wrap_buf)
+    out.write_builder(fns_buf)
+    out.write_builder(tests_buf)
+  }
+  qbe_pkg_unit_end(g, groups, unit)
+  QbeEmitResult::{ emitted_monos: g.emitted_monos, mono_requests: g.mono_requests, error_json: "", ssa: out.to_string(), has_main: is_owner, syms_sidecar: "", used_ext_simd: g.used_ext_simd }
+}
+
+///|
+pub fn emit_qbe_test_package_target_release_opts(
+  pkg : Package,
+  tc : TypeChecker,
+  dep_pkg_names : Array[String],
+  target_name : String,
+  release : Bool,
+  j2_disable_mask : Int,
+  embed~ : EmbedTable = embed_table_empty(),
+) -> QbeTestEmitResult {
+  let g = qbe_new_for_target_name(tc, release, false, target_name == "wasm32", target_name)
+  g.embed = embed
+  let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
+  g.j2_disable_mask = j2_disable_mask
+  let const_decls : Array[ConstDecl] = []
+  let tl_decls : Array[ConstDecl] = []
+  let test_decls : Array[TestDecl] = []
+  let test_names : Array[String] = []
+
+  qbe_scan_pkg_decls(g, pkg, tc, const_decls, tl_decls, test_decls, 1)
+  for td in test_decls {
+    test_names.push(td.name)
+  }
+  let test_syms = reach_test_fn_syms(test_names)
+  let ext_ci = reach_find_test_sym_conflict(test_syms, qbe_extern_c_syms(g))
+  if ext_ci >= 0 {
+    qbe_release_pools(g)
+    return QbeTestEmitResult::{ error_json: check_result_to_json([diag_new(test_decls[ext_ci].span, "E_DUP_DEF", "test `" + test_decls[ext_ci].name + "` symbol `" + test_syms[ext_ci] + "` conflicts with an `extern \"C\"` symbol", "", "", "rename the test or the `extern \"C\"` symbol")]), ssa: "", test_names: [] }
+  }
+
+  let fns_buf = StringBuilder()
+  let (init_consts_code, init_guard_sym, const_static_rhs, has_runtime_consts, needs_guard, init_sym, has_init) =
+    qbe_emit_pkg_init_and_fns(g, pkg, tc, const_decls, tl_decls, dep_pkg_names, fns_buf)
+  if g.mono_error != "" {
+    qbe_release_pools(g)
+    return QbeTestEmitResult::{ error_json: g.mono_error, ssa: "", test_names: [] }
+  }
+
+  let tests_buf = StringBuilder()
+  // Wasm32 `call_indirect` checks signatures: one World test makes every
+  // table entry `(l %p0)`; World-free packages keep the 0-ary table.
+  let mut world_sig = false
+  for wtd in test_decls { if test_decl_world_name(wtd) != "" { world_sig = true } }
+  let mut ti = 0
+  while ti < test_decls.length() {
+    let td = test_decls[ti]
+    if !pir_try_emit_test_fn(g, td, test_syms[ti], world_sig, tests_buf) {
+      panic("ICE: PIR failed to lower test " + td.name)
+    }
+    ti = ti + 1
+  }
+  qbe_drain_mono_queue(g, fns_buf)
+  qbe_release_pools(g)
+  if g.mono_error != "" {
+    return QbeTestEmitResult::{ error_json: g.mono_error, ssa: "", test_names: [] }
+  }
+
+  let out = StringBuilder()
+  qbe_write_test_runner(out, g, pkg, tc, dep_pkg_names, const_static_rhs, has_init, needs_guard, has_runtime_consts, init_sym, init_guard_sym, init_consts_code, test_syms, world_sig, false, false, fns_buf, tests_buf)
 
   QbeTestEmitResult::{ error_json: "", ssa: out.to_string(), test_names: test_names }
 }
