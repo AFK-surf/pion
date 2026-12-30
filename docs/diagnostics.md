@@ -1725,7 +1725,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 37 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 39 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -2599,6 +2599,38 @@ let HEADER : Array[Int] = [
 
 pub fn emit(xs : Array[Int]) -> Unit {
   xs.extend(HEADER)
+}
+```
+
+### L_MAP_GET_IS_SOME
+
+Use `m.contains(k)` / `!m.contains(k)` instead of `m.get(k).is_some()` / `.is_none()`.
+
+```pion before
+pub fn has_key(m : Map[String, Int], k : String) -> Bool {
+  m.get(k).is_some()
+}
+```
+
+```pion after
+pub fn has_key(m : Map[String, Int], k : String) -> Bool {
+  m.contains(k)
+}
+```
+
+### L_TO_BYTES_ALLOC
+
+Skip `String`/`Bytes` hop in `.to_string().to_bytes()` or `.to_bytes().length()`.
+
+```pion before
+pub fn buf_bytes(sb : StringBuilder, s : String) -> (Bytes, Int) {
+  (sb.to_string().to_bytes(), s.to_bytes().length())
+}
+```
+
+```pion after
+pub fn buf_bytes(sb : StringBuilder, s : String) -> (Bytes, Int) {
+  (sb.to_bytes(), s.length())
 }
 ```
 

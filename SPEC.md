@@ -4073,7 +4073,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Nothing is cached: every run translates again.
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 37 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
+- Built-in independent linter enforcing 39 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
@@ -4219,11 +4219,13 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_SB_TO_STRING_LENGTH` (`"machine"` edit on direct token chain): `sb.to_string().length()` or `sb.to_string().is_empty()` on a checked `StringBuilder`;
     removes `.to_string()`.
   - `L_SB_WRITE_ALLOC`: on a checked `StringBuilder`, flags (a) `sb.write_string(s.slice(a, b))` (diagnostic only, no `"machine"` edit because `slice` panics out of bounds while `write_substring` clamps),
-    (b) `sb.write_string(other.to_string())` for a `StringBuilder` `other` (`"machine"` edit to `sb.write_builder(other)`; runtime handles self-alias via `memmove`),
+    (b) `sb.write_string(x.to_string())` for a `StringBuilder` (`write_builder`), `Bytes`/`ImmBytes` (`write_bytes`), `Char` (`write_char`), or `Double` (`write_double`) with a `"machine"` edit (runtime handles builder self-alias via `memmove`),
     and (c) `sb.write_string(a + b)` for a `String` `+` chain (exempt if any operand mentions `sb`'s root identifier;
-    `"machine"` edit splits into indented sequential `sb.write_string(...)` statements only when standalone on its line with pure `sb` path, no comments, every operand after the first — and the first operand too when `sb` is a `let mut` local or field path — is a `String` literal, a non-`#thread_local` `String` binding, or a built-in `.to_string()` on a pure primitive-value path).
-  - `L_SLICE_EQ_ALLOC` (`"machine"` edit when slice is on the left, or right with `String` literal left operand or non-`#thread_local` identifier left operand with pure `slice` receiver/bounds): `s.slice(a, b) == t` / `!= t` (or flipped) for checked `String`s;
-    simplifies to `s.view(a, b).eq_str(t)` or `!s.view(a, b).eq_str(t)`.
+    `"machine"` edit splits into indented sequential `sb.write_*` calls — emitting `write_builder`/`write_bytes`/`write_char`/`write_double`/`write_string` directly for zero-argument built-in `.to_string()` parts — only when standalone on its line with pure `sb` path, no comments, every operand after the first — and the first operand too when `sb` is a `let mut` local or field path — is a `String` literal, a non-`#thread_local` `String` binding, or a built-in `.to_string()` on a pure primitive-value path).
+    When the generated edit would place `)` directly after a `#|` raw line string, it is emitted as diagnostic-only with no `"machine"` edit.
+  - `L_SLICE_EQ_ALLOC` (`"machine"` edit when slice/view is on the left, or right with `String` literal left operand or non-`#thread_local` identifier left operand with pure receiver/bounds): `s.slice(a, b) == t` / `!= t` or `v.to_string() == t` / `!= t` (or flipped) for checked `String` / `StrView`;
+    simplifies to `s.view(a, b).eq_str(t)` / `v.eq_str(t)` (or negated with `!`).
+    When the generated edit would place `)` directly after a `#|` raw line string, it is emitted as diagnostic-only with no `"machine"` edit.
   - `L_PUSH_LOOP_EXTEND` (`"machine"` edit when comment-free and either `src` is pure side-effect-free or `dst` is an immutable local variable not mentioned in `src`): `for x in src { dst.push(x) }` with no used index variable, `src` strictly `Array[T]` (never `FixedArray` or `ImmArray`), `dst` a pure non-`#thread_local` `Array[T]` path distinct from `x` and `src`'s root, and a single `dst.push(x)` body statement;
     simplifies to `dst.extend(src)`.
   - `L_INDEX_OF_CONTAINS` (`"machine"` edit when comment-free): (a) `s.index_of(sub) >= 0`, `!= -1`, `< 0`, `== -1` (and flipped forms) on checked `String` simplify to `s.contains(sub)` / `!s.contains(sub)`;
@@ -4233,11 +4235,14 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_RAW_HEX_PUSH` (no edit): a non-test function, method, or closure (counted independently across closure boundaries) containing `>= 16` raw `.push(0x..)` / `.push(0X..)` calls (peeling `as` casts and named argument wrappers);
     `test`/`bench` blocks, `*_test.pion` files, top-level `let` byte tables, and parameter default expressions (excluding explicit closures inside them) are exempt.
     Extract named constants or a declarative byte table.
+  - `L_MAP_GET_IS_SOME` (`"machine"` edit on direct token chain when comment-free): `m.get(k).is_some()` / `m.get(k).is_none()` on checked `Map[K, V]` with built-in `.get()` and `.is_some()` / `.is_none()`;
+    direct `.get(...).is_some()` / `.get(...).is_none()` chains emit `"machine"` edits leaving the key source untouched and simplify to `m.contains(k)` / `!m.contains(k)` (parenthesizing `!` in postfix-base positions), while parenthesized forms such as `(m.get(k)).is_some()` are diagnostic-only with no `"machine"` edit.
+  - `L_TO_BYTES_ALLOC` (`"machine"` edit on direct token chain): `sb.to_string().to_bytes()` on checked `StringBuilder` simplifies to `sb.to_bytes()`, and `s.to_bytes().length()` / `s.to_bytes().is_empty()` on checked `String` simplify to `s.length()` / `s.is_empty()`.
   - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
       `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
-  - Executable `before`/`after` examples for all 37 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 39 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 #### 5.6.1 Unsafe migration and audit
 
