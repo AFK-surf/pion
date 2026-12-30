@@ -1440,7 +1440,7 @@ rm -rf "$M_CAS_FB/reachfp"
 A3_KEY="$(find "$M_CAS_FB/ssa" -maxdepth 1 -name '*.reach' -exec basename {} .reach \; | sort | head -1)"
 [ -n "$A3_KEY" ] || fail "11a3 missing ssa/*.reach"
 cp "$M_CAS_FB/ssa/$A3_KEY.reach" "$M/a3.reach.bak"
-printf 'reach-v1\ncorrupt\n' > "$M_CAS_FB/ssa/$A3_KEY.reach"
+printf 'reach-v2\ncorrupt\n' > "$M_CAS_FB/ssa/$A3_KEY.reach"
 set +e
 PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a3_c.json" "$S/ws/sapp" > "$M/a3_corrupt.json" 2> "$M/a3_corrupt.log"
 A3C_RC=$?
