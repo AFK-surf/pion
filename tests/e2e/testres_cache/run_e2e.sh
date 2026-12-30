@@ -1247,4 +1247,329 @@ check_diag_err "$DERR3_RC" "$P/derr3.json" "test_serial_write" "$D_OKEY" 0
 rp_assert_no_reach_tmp "$CAS10D/testbin" "10d-err-serial"
 rmdir "$CAS10D/testbin/$D_OKEY.reach"
 
+echo "=== [11/11] mixed-unit reach rebuild, mismatch self-heal & grouped testmeta fallback ==="
+M="$TMP_DIR/mismatch_heal"
+mkdir -p "$M/mix_ws/mdep" "$M/mix_ws/mapp" "$M/gpkg"
+printf '[workspace]\nmembers = ["mdep", "mapp"]\n' > "$M/mix_ws/pion.toml"
+printf '[package]\nname = "mdep"\nversion = "0.1.0"\n' > "$M/mix_ws/mdep/pion.toml"
+printf '[package]\nname = "mapp"\nversion = "0.1.0"\n[dependencies]\nmdep = { path = "../mdep" }\n' > "$M/mix_ws/mapp/pion.toml"
+wf > "$M/mix_ws/mapp/main.pion" <<'EOF'
+import "mdep"
+pub fn main() -> Int { mdep::g0_0(1) + mdep::g1_0(1) - 2 }
+test "mix_ok" {
+  if mdep::g0_0(1) != 1 { panic("bad-g0") }
+  if mdep::g1_0(1) != 1 { panic("bad-g1") }
+}
+EOF
+python3 -SI - "$M/mix_ws/mdep" <<'PY'
+from pathlib import Path
+import sys
+
+def fnv_cuts(name: str) -> bool:
+    h = 14695981039346656037
+    for ch in name:
+        h = ((h ^ ord(ch)) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return ((h >> 32) & 7) == 0
+
+d = Path(sys.argv[1])
+# Pick 23 non-cutting files followed by 1 cutting file for group 0, then 24
+# non-cutting files for group 1 (48 files total -> exactly 2 file groups).
+g0_names, g1_names = [], []
+idx = 0
+while len(g0_names) < 23:
+    nm = f"a_{idx:03d}.pion"
+    idx += 1
+    if not fnv_cuts(nm):
+        g0_names.append(nm)
+while len(g0_names) < 24:
+    nm = f"a_{idx:03d}.pion"
+    idx += 1
+    if fnv_cuts(nm):
+        g0_names.append(nm)
+while len(g1_names) < 24:
+    nm = f"b_{idx:03d}.pion"
+    idx += 1
+    if not fnv_cuts(nm):
+        g1_names.append(nm)
+
+def write_group(prefix: str, names: list[str]) -> None:
+    for gi, nm in enumerate(names):
+        if gi == 0:
+            lines = [
+                f"pub fn {prefix}_apply(s : String, f : (String) -> Int) -> Int {{ f(s) }}",
+                f"fn {prefix}_rc_loop(s : String, n : Int) -> Int {{",
+                "  let mut acc = 0",
+                "  let mut k = 0",
+                "  let g = fn(x : String) -> Int { let xs = [x]; xs.length() }",
+                "  while k < n {",
+                "    let a = [(s, k)]",
+                "    let b = [s, s + k.to_string()]",
+                f"    acc = acc + a.length() + b.length() - 2 + g(s) + {prefix}_apply(s, g) - 2",
+                "    k = k + 1",
+                "  }",
+                "  acc",
+                "}",
+                f"pub fn {prefix}_0(x : Int) -> Int {{",
+                "  let mut acc = x",
+            ]
+        else:
+            lines = [f"pub fn {prefix}_{gi}(x : Int) -> Int {{", "  let mut acc = x"]
+        for j in range(360):
+            lines.append(f"  acc = acc + {1 if j % 2 == 0 else -1}")
+        if gi == 0:
+            lines.append(f"  acc = acc + {prefix}_rc_loop(\"hi\", 2) - 2")
+        lines.extend(["  acc", "}"])
+        (d / nm).write_text("\n".join(lines) + "\n")
+
+write_group("g0", g0_names)
+write_group("g1", g1_names)
+PY
+
+# A1: Mixed manifest with unsliced unit 0 + sliced unit 1 (zero .reach).
+M_CAS_SLICE="$M/cas_slice"
+M_CAS_UNSLICE="$M/cas_unslice"
+M_CAS_MIX="$M/cas_mix"
+mkdir -p "$M_CAS_SLICE" "$M_CAS_UNSLICE" "$M_CAS_MIX"
+PION_CACHE_DIR="$M_CAS_SLICE" PION_CAS_TRACE=1 "$PIONC" build --release -o "$M/mapp_s" "$M/mix_ws/mapp" > "$M/mb_s.log" 2>&1 ||
+  { cat "$M/mb_s.log" >&2; fail "11a1 sliced build"; }
+PION_CACHE_DIR="$M_CAS_UNSLICE" PION_CAS_TRACE=1 "$PIONC" build --release --profile=alloc -o "$M/mapp_u" "$M/mix_ws/mapp" > "$M/mb_u.log" 2>&1 ||
+  { cat "$M/mb_u.log" >&2; fail "11a1 unsliced build"; }
+grep -E '^\[cas\] slices=mdep__[0-9a-f]+\.0 ' "$M/mb_s.log" > /dev/null || { cat "$M/mb_s.log" >&2; fail "11a1-u0-sliced"; }
+grep -E '^\[cas\] slices=mdep__[0-9a-f]+\.1 ' "$M/mb_s.log" > /dev/null || { cat "$M/mb_s.log" >&2; fail "11a1-u1-sliced"; }
+reject_line "$M/mb_u.log" '\[cas\] slices=mdep__' "11a1-unsliced-build"
+cp -R "$M_CAS_SLICE"/. "$M_CAS_MIX"/
+rm -f "$M_CAS_MIX/ssa"/*.reach
+python3 -SI - "$M_CAS_SLICE" "$M_CAS_UNSLICE" "$M_CAS_MIX" <<'PY'
+import hashlib, pathlib, shutil, sys
+cs, cu, cm = map(pathlib.Path, sys.argv[1:4])
+
+def parse_man(path: pathlib.Path):
+    lines = path.read_text().splitlines()
+    hdr = lines[0].split("\t")
+    assert hdr[0] == "objs-v2", hdr
+    return hdr[1], [ln.split("\t") for ln in lines[1:]]
+
+def classify_chunk(cas: pathlib.Path, ck: str) -> str:
+    data = (cas / "obj" / f"{ck}.o").read_bytes()
+    has0 = b"g0_0" in data
+    has1 = b"g1_0" in data
+    if has0 and not has1:
+        return "g0"
+    if has1 and not has0:
+        return "g1"
+    return "other"
+
+target_man = None
+for p in sorted((cs / "obj").glob("*.objs")):
+    uk, rows = parse_man(p)
+    tags = {classify_chunk(cs, r[0]) for r in rows}
+    if "g0" in tags and "g1" in tags:
+        target_man = (p.name, uk, rows)
+        break
+assert target_man is not None, "no mdep multi-group manifest found"
+mname, uk, s_rows = target_man
+u_uk, u_rows = parse_man(cu / "obj" / mname)
+assert u_uk == uk, (u_uk, uk)
+
+# Replace unit 0 (g0) chunk(s) with unsliced ones while keeping unit 1 (g1) sliced.
+u_g0 = [r for r in u_rows if classify_chunk(cu, r[0]) == "g0"]
+s_g0 = [r for r in s_rows if classify_chunk(cs, r[0]) == "g0"]
+assert u_g0 and s_g0 and [r[0] for r in u_g0] != [r[0] for r in s_g0], (u_g0, s_g0)
+for r in u_g0:
+    ck = r[0]
+    for sub, ext in [("obj", ".o"), ("obj", ".cmeta"), ("obj", ".osha")]:
+        src = cu / sub / f"{ck}{ext}"
+        if src.exists():
+            shutil.copy2(src, cm / sub / f"{ck}{ext}")
+out_rows = []
+inserted = False
+for r in s_rows:
+    if classify_chunk(cs, r[0]) == "g0":
+        if not inserted:
+            out_rows.extend(u_g0)
+            inserted = True
+    else:
+        out_rows.append(r)
+body = "".join("\t".join(r) + "\n" for r in out_rows)
+csum = hashlib.sha256(f"objs-v2|{uk}|{body}".encode()).hexdigest()
+(cm / "obj" / mname).write_text(f"objs-v2\t{uk}\t{csum}\n{body}")
+PY
+PION_CACHE_DIR="$M_CAS_MIX" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a1_snap.json" "$M/mix_ws/mapp" > "$M/a1.json" 2> "$M/a1.log" ||
+  { cat "$M/a1.log" "$M/a1.json" >&2; fail "11a1 mixed-unit reach rebuild"; }
+check_reach_written "$M/a1.json" "11a1-mixed-unit"
+expect_line "$M/a1.log" "pkg=mdep REBUILD_REACH" "11a1-rebuild"
+expect_line "$M/a1.log" "pkg=mdep REBUILD_REACH_UNIT_UNSLICE unit=0" "11a1-u0-unslice"
+reject_line "$M/a1.log" "REBUILD_REACH_FALLBACK" "11a1-no-fallback"
+reject_line "$M/a1.log" "reach_mismatch" "11a1-no-mismatch"
+
+# A2: Foreign/reordered valid objs-v2 manifest missing .reach self-heals via fallback.
+M_CAS_FB="$M/cas_fb"
+mkdir -p "$M_CAS_FB"
+PION_CACHE_DIR="$M_CAS_FB" "$PIONC" build --release -o "$M/sapp_fb" "$S/ws/sapp" > "$M/fb_b.log" 2>&1 ||
+  { cat "$M/fb_b.log" >&2; fail "11a2 build"; }
+rm -f "$M_CAS_FB/ssa"/*.reach
+python3 -SI - "$M_CAS_FB" <<'PY'
+import hashlib, pathlib, sys
+cas = pathlib.Path(sys.argv[1])
+mans = sorted((cas / "obj").glob("*.objs"))
+swapped = 0
+for p in mans:
+    lines = p.read_text().splitlines()
+    hdr = lines[0].split("\t")
+    rows = lines[1:]
+    if len(rows) >= 2:
+        rows[0], rows[1] = rows[1], rows[0]
+        body = "\n".join(rows) + "\n"
+        csum = hashlib.sha256(f"objs-v2|{hdr[1]}|{body}".encode()).hexdigest()
+        p.write_text(f"objs-v2\t{hdr[1]}\t{csum}\n{body}")
+        swapped += 1
+assert swapped >= 1, "expected multi-chunk .objs manifest for sdep"
+PY
+PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a2_snap1.json" "$S/ws/sapp" > "$M/a2_1.json" 2> "$M/a2_1.log" ||
+  { cat "$M/a2_1.log" "$M/a2_1.json" >&2; fail "11a2 fallback heal"; }
+check_reach_written "$M/a2_1.json" "11a2-fallback"
+expect_line "$M/a2_1.log" "pkg=sdep REBUILD_REACH_FALLBACK reason=reach_mismatch" "11a2-fallback-trace"
+PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a2_snap2.json" "$S/ws/sapp" > "$M/a2_2.json" 2> "$M/a2_2.log" ||
+  { cat "$M/a2_2.log" "$M/a2_2.json" >&2; fail "11a2 warm after heal"; }
+check_reach_written "$M/a2_2.json" "11a2-warm-healed"
+expect_line "$M/a2_2.log" "pkg=sdep HIT" "11a2-healed-hit"
+reject_line "$M/a2_2.log" "REBUILD_REACH" "11a2-healed-no-rebuild"
+
+# A3: Real corrupt/unwritable dep .reach stays strictly fail-closed (rc=4).
+rm -rf "$M_CAS_FB/reachfp"
+A3_KEY="$(find "$M_CAS_FB/ssa" -maxdepth 1 -name '*.reach' -exec basename {} .reach \; | sort | head -1)"
+[ -n "$A3_KEY" ] || fail "11a3 missing ssa/*.reach"
+cp "$M_CAS_FB/ssa/$A3_KEY.reach" "$M/a3.reach.bak"
+printf 'reach-v1\ncorrupt\n' > "$M_CAS_FB/ssa/$A3_KEY.reach"
+set +e
+PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a3_c.json" "$S/ws/sapp" > "$M/a3_corrupt.json" 2> "$M/a3_corrupt.log"
+A3C_RC=$?
+set -e
+python3 -SI - "$A3C_RC" "$M/a3_corrupt.json" "$A3_KEY" <<'PY'
+import json, sys
+rc, d, key = int(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3]
+assert rc == 4, (rc, d)
+rs = d.get("reach_snapshot") or {}
+err = rs.get("error", "")
+assert rs.get("written") is False, d
+for needle in ("reach_corrupt", "stage=decode_dep_reach", f"key={key[:16]}"):
+    assert needle in err, (needle, err, d)
+PY
+reject_line "$M/a3_corrupt.log" "REBUILD_REACH_FALLBACK" "11a3-corrupt-no-fallback"
+rm -rf "$M_CAS_FB/reachfp"
+rm -f "$M_CAS_FB/ssa/$A3_KEY.reach"
+mkdir "$M_CAS_FB/ssa/$A3_KEY.reach"
+set +e
+PION_CACHE_DIR="$M_CAS_FB" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a3_w.json" "$S/ws/sapp" > "$M/a3_write.json" 2> "$M/a3_write.log"
+A3W_RC=$?
+set -e
+python3 -SI - "$A3W_RC" "$M/a3_write.json" "$A3_KEY" <<'PY'
+import json, sys
+rc, d, key = int(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3]
+assert rc == 4, (rc, d)
+rs = d.get("reach_snapshot") or {}
+err = rs.get("error", "")
+assert rs.get("written") is False, d
+for needle in ("reach_unavailable", "stage=rebuild_pkg_chunk_write", f"key={key[:16]}"):
+    assert needle in err, (needle, err, d)
+PY
+reject_line "$M/a3_write.log" "REBUILD_REACH_FALLBACK" "11a3-unwritable-no-fallback"
+rmdir "$M_CAS_FB/ssa/$A3_KEY.reach"
+cp "$M/a3.reach.bak" "$M_CAS_FB/ssa/$A3_KEY.reach"
+
+# A4: Single-chunk fallback (PION_KEEP_NATIVE_SSA=1 over a 2-chunk .objs manifest)
+# must bind its single emitted object and .reach sidecar to pkg_key so the next
+# run with the same flags is a warm HIT instead of repeating REBUILD_REACH_FALLBACK.
+mkdir -p "$M/s18_ws/s18dep" "$M/s18_ws/s18app"
+printf '[workspace]\nmembers = ["s18dep", "s18app"]\n' > "$M/s18_ws/pion.toml"
+printf '[package]\nname = "s18dep"\nversion = "0.1.0"\n' > "$M/s18_ws/s18dep/pion.toml"
+printf '[package]\nname = "s18app"\nversion = "0.1.0"\n[dependencies]\ns18dep = { path = "../s18dep" }\n' > "$M/s18_ws/s18app/pion.toml"
+python3 -SI - "$M/s18_ws/s18dep" <<'PY'
+from pathlib import Path
+import sys
+d = Path(sys.argv[1])
+for i in range(18):
+    (d / f"d{i:02d}.pion").write_text(f"pub fn dv{i}(x : Int) -> Int {{ x + {i} }}\n")
+PY
+wf > "$M/s18_ws/s18app/main.pion" <<'EOF'
+import "s18dep"
+pub fn main() -> Int { s18dep::dv0(1) + s18dep::dv17(1) - 19 }
+test "s18_ok" {
+  if s18dep::dv0(1) != 1 { panic("bad-0") }
+  if s18dep::dv17(1) != 18 { panic("bad-17") }
+}
+EOF
+M_CAS_SINGLE="$M/cas_single"
+mkdir -p "$M_CAS_SINGLE"
+PION_CACHE_DIR="$M_CAS_SINGLE" PION_KEEP_NATIVE_SSA=1 "$PIONC" build --release -o "$M/s18_k" "$M/s18_ws/s18app" > "$M/a4_bk.log" 2>&1 ||
+  { cat "$M/a4_bk.log" >&2; fail "11a4 keep build"; }
+S18_PK="$(python3 -SI - "$M_CAS_SINGLE" <<'PY'
+import pathlib, sys
+cas = pathlib.Path(sys.argv[1])
+found = [p.stem for p in sorted((cas / "obj").glob("*.o")) if b"dv17" in p.read_bytes() and (cas / "ssa" / f"{p.stem}.ssa").is_file()]
+assert len(found) == 1, found
+print(found[0])
+PY
+)"
+rm -f "$M_CAS_SINGLE/obj/$S18_PK.o" "$M_CAS_SINGLE/obj/$S18_PK.cmeta" "$M_CAS_SINGLE/obj/$S18_PK.osha" "$M_CAS_SINGLE/ssa"/*.reach
+PION_CACHE_DIR="$M_CAS_SINGLE" "$PIONC" build --release -o "$M/s18_g" "$M/s18_ws/s18app" > "$M/a4_bg.log" 2>&1 ||
+  { cat "$M/a4_bg.log" >&2; fail "11a4 grouped build"; }
+[ -s "$M_CAS_SINGLE/obj/$S18_PK.objs" ] || fail "11a4 expected 2-chunk .objs manifest for s18dep"
+[ ! -e "$M_CAS_SINGLE/obj/$S18_PK.o" ] || fail "11a4 unexpected obj/<pkg_key>.o before fallback"
+PION_CACHE_DIR="$M_CAS_SINGLE" PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a4_snap1.json" "$M/s18_ws/s18app" > "$M/a4_1.json" 2> "$M/a4_1.log" ||
+  { cat "$M/a4_1.log" "$M/a4_1.json" >&2; fail "11a4 single-chunk fallback"; }
+check_reach_written "$M/a4_1.json" "11a4-fallback"
+expect_line "$M/a4_1.log" "pkg=s18dep REBUILD_REACH_FALLBACK reason=reach_mismatch" "11a4-fallback-trace"
+[ -s "$M_CAS_SINGLE/obj/$S18_PK.o" ] || fail "11a4 missing healed obj/<pkg_key>.o"
+[ -s "$M_CAS_SINGLE/ssa/$S18_PK.reach" ] || fail "11a4 missing healed ssa/<pkg_key>.reach"
+PION_CACHE_DIR="$M_CAS_SINGLE" PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/a4_snap2.json" "$M/s18_ws/s18app" > "$M/a4_2.json" 2> "$M/a4_2.log" ||
+  { cat "$M/a4_2.log" "$M/a4_2.json" >&2; fail "11a4 warm after single-chunk heal"; }
+check_reach_written "$M/a4_2.json" "11a4-warm"
+expect_line "$M/a4_2.log" "pkg=s18dep HIT" "11a4-warm-hit"
+reject_line "$M/a4_2.log" "REBUILD_REACH" "11a4-warm-no-rebuild"
+
+# B: >16-file package run with --no-test-cache writes |testobj_grp_v1| testmeta;
+# subsequent --write-reach falls back cleanly to testmeta MISS without doubling counts.
+wf > "$M/gpkg/pion.toml" <<'EOF'
+[package]
+name = "gpkg"
+version = "0.1.0"
+EOF
+python3 -SI - "$M/gpkg" <<'PY'
+from pathlib import Path
+import sys
+d = Path(sys.argv[1])
+for i in range(18):
+    lines = [f"pub fn gv{i}(x : Int) -> Int {{ x + {i} }}"]
+    if i in (0, 8, 17):
+        lines.append(f'test "gt_{i}" {{ if gv{i}(10) != {10 + i} {{ panic("gt_{i}") }} }}')
+    (d / f"g{i:02d}.pion").write_text("\n".join(lines) + "\n")
+PY
+M_CAS_GRP="$M/cas_grp"
+mkdir -p "$M_CAS_GRP"
+PION_CACHE_DIR="$M_CAS_GRP" PION_CAS_TRACE=1 "$PIONC" test --release --no-test-cache --json "$M/gpkg" > "$M/b1.json" 2> "$M/b1.log" ||
+  { cat "$M/b1.log" "$M/b1.json" >&2; fail "11b grouped --no-test-cache"; }
+[ -n "$(find "$M_CAS_GRP/testmeta" -maxdepth 1 -name '*.tsv' -print 2>/dev/null || true)" ] || fail "11b missing testmeta"
+[ -n "$(find "$M_CAS_GRP/obj" -maxdepth 1 -name '*.objs' -print 2>/dev/null || true)" ] || fail "11b expected grouped .objs manifest"
+[ -z "$(find "$M_CAS_GRP/testbin" -maxdepth 1 -name '*.reach' -print 2>/dev/null || true)" ] || fail "11b unexpected testbin .reach"
+check_counts() {
+  python3 -SI - "$1" "$2" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("ok") is True, (sys.argv[2], doc)
+assert doc.get("total") == 3 and doc.get("passed") == 3 and doc.get("failed") == 0, (sys.argv[2], doc)
+assert doc.get("reach_snapshot") == {"written": True}, (sys.argv[2], doc)
+PY
+}
+PION_CACHE_DIR="$M_CAS_GRP" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/b2_snap.json" "$M/gpkg" > "$M/b2.json" 2> "$M/b2.log" ||
+  { cat "$M/b2.log" "$M/b2.json" >&2; fail "11b grouped->write-reach fallback"; }
+check_counts "$M/b2.json" "11b-fallback"
+expect_line "$M/b2.log" "testmeta=gpkg REBUILD_REACH_FALLBACK reason=reach_mismatch" "11b-fallback-trace"
+expect_line "$M/b2.log" "testmeta=gpkg MISS" "11b-miss-trace"
+PION_CACHE_DIR="$M_CAS_GRP" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/b3_snap.json" "$M/gpkg" > "$M/b3.json" 2> "$M/b3.log" ||
+  { cat "$M/b3.log" "$M/b3.json" >&2; fail "11b warm write-reach after fallback"; }
+check_counts "$M/b3.json" "11b-warm"
+expect_line "$M/b3.log" "testmeta=gpkg HIT" "11b-healed-hit"
+reject_line "$M/b3.log" "REBUILD_REACH" "11b-healed-no-rebuild"
+
 echo "testres_cache: all checks passed"

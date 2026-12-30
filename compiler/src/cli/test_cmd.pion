@@ -7358,14 +7358,6 @@ fn drv_build_needed_objects(
         obj_keys[k] = [dag.pkg_keys[k]]
         obj_paths[k] = [dag.pkg_obj_paths[k]]
       }
-      // Data objects of the package's compile-time blobs (`embed_drv.pion`).
-      match drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [dag.pkg_embed[k]], Some(pin), obj_paths[k], obj_keys[k]) {
-        Err(e) => return Err(e)
-        Ok((po, pk)) => {
-          obj_paths[k] = po
-          obj_keys[k] = pk
-        }
-      }
       let pkg_want_reach = match need_reach {
         Some(mask) => mask[k]
         None => want_reach
@@ -7374,6 +7366,7 @@ fn drv_build_needed_objects(
       if pkg_want_reach {
         let p_ckeys = if ckeys.length() > 1 { ckeys } else { [dag.pkg_keys[k]] }
         pkg_chunk_keys[k] = p_ckeys
+        let mut rpaths : Array[String] = []
         if dag.pkg_reach_missing[k] {
           let j2_eff = drv_j2_disable_mask(world) | (if use_ext_simd { 256 } else { 0 })
           match drv_reach_rebuild_pkg_no_qbe(
@@ -7394,24 +7387,84 @@ fn drv_build_needed_objects(
             pin,
             trace_cas,
             no_inline_rc=(prof_mask & 4) != 0,
+            emit_syms=false,
           ) {
             Ok(_) => ()
             Err(re) => {
-              pkg_reach_errs[k] = re
-              if trace_cas {
-                let (rc, rd) = drv_reach_err_parts(re)
-                io_eprintln(world, "[cas] pkg=" + nodes[order[k]].declared_name + " REACH_ERR code=" + rc + (if rd.length() > 0 { " " + rd } else { "" }))
+              let (rc, rd) = drv_reach_err_parts(re)
+              if rc == "reach_mismatch" {
+                if trace_cas {
+                  io_eprintln(
+                    world,
+                    "[cas] pkg=" + nodes[order[k]].declared_name + " REBUILD_REACH_FALLBACK reason=reach_mismatch" + (if rd.length() > 0 { " " + rd } else { "" }) + " key=" + drv_prefix16(dag.pkg_keys[k]),
+                  )
+                }
+                match drv_reach_fallback_reemit_pkg(
+                  world,
+                  cache_dir,
+                  nodes,
+                  order,
+                  trans,
+                  stub_paths,
+                  k,
+                  dag.pkg_keys,
+                  dag.pkg_embed[k],
+                  qbe_bin,
+                  qbe_target,
+                  apple_tools,
+                  direct_obj,
+                  qbe_macos_ver,
+                  cc1as_triple,
+                  jobs,
+                  quiet,
+                  release,
+                  j2_eff,
+                  chunk_fp,
+                  keep_native_ssa,
+                  pin,
+                  trace_cas,
+                  no_inline_rc=(prof_mask & 4) != 0,
+                  emit_syms=false,
+                ) {
+                  Ok((fb_ckeys, fb_objs, fb_rpaths)) => {
+                    obj_keys[k] = fb_ckeys
+                    obj_paths[k] = fb_objs
+                    pkg_chunk_keys[k] = fb_ckeys
+                    rpaths = fb_rpaths
+                  }
+                  Err(fre) => {
+                    pkg_reach_errs[k] = fre
+                    if trace_cas {
+                      let (frc, frd) = drv_reach_err_parts(fre)
+                      io_eprintln(world, "[cas] pkg=" + nodes[order[k]].declared_name + " REACH_ERR code=" + frc + (if frd.length() > 0 { " " + frd } else { "" }))
+                    }
+                  }
+                }
+              } else {
+                pkg_reach_errs[k] = re
+                if trace_cas {
+                  io_eprintln(world, "[cas] pkg=" + nodes[order[k]].declared_name + " REACH_ERR code=" + rc + (if rd.length() > 0 { " " + rd } else { "" }))
+                }
               }
             }
           }
         }
-        let rpaths : Array[String] = []
-        let mut rci = 0
-        while rci < p_ckeys.length() {
-          rpaths.push(cache_dir + "/ssa/" + p_ckeys[rci] + ".reach")
-          rci = rci + 1
+        if rpaths.length() == 0 {
+          let mut rci = 0
+          while rci < p_ckeys.length() {
+            rpaths.push(cache_dir + "/ssa/" + p_ckeys[rci] + ".reach")
+            rci = rci + 1
+          }
         }
         pkg_reach_paths[k] = rpaths
+      }
+      // Data objects of the package's compile-time blobs (`embed_drv.pion`).
+      match drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [dag.pkg_embed[k]], Some(pin), obj_paths[k], obj_keys[k]) {
+        Err(e) => return Err(e)
+        Ok((po, pk)) => {
+          obj_paths[k] = po
+          obj_keys[k] = pk
+        }
       }
     }
     k = k + 1
@@ -11297,48 +11350,49 @@ fn drv_prepare_ws_tests_loaded(
                 )
               }
               let run_idx = drv_filter_tests(meta.names, filters)
-              drv_add_test_counts(counts, meta.names.length(), run_idx.length())
-              if collect_reach_info {
-                sel_all_names[si] = meta.names
-                sel_cand_idxs[si] = run_idx
-                sel_okeys[si] = meta.okey
-                if sel_need_reach[si] && run_idx.length() > 0 {
-                  let rpath = tb_dir + "/" + meta.okey + ".reach"
-                  let r_ok = if pin.lock_handle < 0L {
-                    drv_is_nonempty_regular_file(world, rpath)
-                  } else {
-                    p_reach_idx >= 0 && tm_pin_oks[p_reach_idx]
-                  }
-                  if !r_ok {
-                    match drv_reach_rebuild_test_no_qbe(
-                      world,
-                      cache_dir,
-                      tb_dir,
-                      nodes,
-                      topo_order,
-                      trans,
-                      built.stub_paths,
-                      tk,
-                      sel_clos[si],
-                      node,
-                      sel_tpaths[si],
-                      sel_tsources[si],
-                      sel_embed[si],
-                      meta.okey,
-                      compiler_fp,
-                      qbe_target,
-                      qbe_macos_ver,
-                      release,
-                      nat_j2_mask,
-                      pin,
-                      trace,
-                      prof_mask=prof_mask,
-                    ) {
-                      Ok(_) => ()
-                      Err(re) => {
+              if collect_reach_info && sel_need_reach[si] && run_idx.length() > 0 {
+                let rpath = tb_dir + "/" + meta.okey + ".reach"
+                let r_ok = if pin.lock_handle < 0L {
+                  drv_is_nonempty_regular_file(world, rpath)
+                } else {
+                  p_reach_idx >= 0 && tm_pin_oks[p_reach_idx]
+                }
+                if !r_ok {
+                  match drv_reach_rebuild_test_no_qbe(
+                    world,
+                    cache_dir,
+                    tb_dir,
+                    nodes,
+                    topo_order,
+                    trans,
+                    built.stub_paths,
+                    tk,
+                    sel_clos[si],
+                    node,
+                    sel_tpaths[si],
+                    sel_tsources[si],
+                    sel_embed[si],
+                    meta.okey,
+                    compiler_fp,
+                    qbe_target,
+                    qbe_macos_ver,
+                    release,
+                    nat_j2_mask,
+                    pin,
+                    trace,
+                    prof_mask=prof_mask,
+                  ) {
+                    Ok(_) => ()
+                    Err(re) => {
+                      let (rc, rd) = drv_reach_err_parts(re)
+                      if rc == "reach_mismatch" {
+                        meta_hit = false
+                        if trace {
+                          io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REBUILD_REACH_FALLBACK reason=reach_mismatch" + (if rd.length() > 0 { " " + rd } else { "" }) + " okey=" + drv_prefix16(meta.okey))
+                        }
+                      } else {
                         sel_reach_errs[si] = re
                         if trace {
-                          let (rc, rd) = drv_reach_err_parts(re)
                           io_eprintln(world, "[cas] testmeta=" + node.declared_name + " REACH_ERR code=" + rc + (if rd.length() > 0 { " " + rd } else { "" }))
                         }
                       }
@@ -11346,10 +11400,18 @@ fn drv_prepare_ws_tests_loaded(
                   }
                 }
               }
-              if run_idx.length() > 0 {
-                job_slots[si] = Some(
-                  drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, meta.files, run_idx, absents=meta.absents, use_ext_simd=use_ext_simd)?,
-                )
+              if meta_hit {
+                drv_add_test_counts(counts, meta.names.length(), run_idx.length())
+                if collect_reach_info {
+                  sel_all_names[si] = meta.names
+                  sel_cand_idxs[si] = run_idx
+                  sel_okeys[si] = meta.okey
+                }
+                if run_idx.length() > 0 {
+                  job_slots[si] = Some(
+                    drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, meta.files, run_idx, absents=meta.absents, use_ext_simd=use_ext_simd)?,
+                  )
+                }
               }
             }
           }
