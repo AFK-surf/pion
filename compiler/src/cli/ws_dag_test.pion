@@ -1601,3 +1601,44 @@ test "drv_ws_dedup_pion_groups deduplicates canonical blob basename across share
     Err(e) => panic("drv_prov_layer1_files failed: " + e)
   }
 }
+
+///|
+test "drv_fork_slice_cap bounds slice workers by cpus and memory headroom" {
+  // req <= 1 always serial.
+  assert_eq(drv_fork_slice_cap(1, 18, 1600L, 40000L), 1)
+  assert_eq(drv_fork_slice_cap(0, 18, 1600L, 40000L), 1)
+  assert_eq(drv_fork_slice_cap(-2, 18, 1600L, 40000L), 1)
+  // macOS 3 vCPU, ~5 GiB usable minus heap leaving ~3 GiB / ~2 GiB free.
+  assert_eq(drv_fork_slice_cap(8, 3, 1600L, 3000L), 2)
+  assert_eq(drv_fork_slice_cap(8, 3, 1600L, 2000L), 1)
+  // Linux CI 4 vCPU, 13 GiB free: capped at CPU count.
+  assert_eq(drv_fork_slice_cap(8, 4, 1600L, 13000L), 4)
+  // Large workstation 18 vCPU, 40 GiB free: keeps full requested concurrency.
+  assert_eq(drv_fork_slice_cap(8, 18, 1600L, 40000L), 8)
+  // Small RSS (< 64 MiB): skips memory cap, uses CPU count.
+  assert_eq(drv_fork_slice_cap(8, 3, 40L, 3000L), 3)
+  // Medium RSS (>= 64 MiB, < 256 MiB): charges conservative 256 MiB per extra child.
+  assert_eq(drv_fork_slice_cap(8, 3, 64L, 1000L), 3)
+  assert_eq(drv_fork_slice_cap(8, 3, 64L, 682L), 2)
+  assert_eq(drv_fork_slice_cap(8, 3, 64L, 340L), 1)
+  // Fail-open when probes return 0.
+  assert_eq(drv_fork_slice_cap(8, 3, 1600L, 0L), 3)
+  assert_eq(drv_fork_slice_cap(8, 3, 0L, 2000L), 3)
+  assert_eq(drv_fork_slice_cap(8, 0, 1600L, 40000L), 8)
+  assert_eq(drv_fork_slice_cap(8, 0, 0L, 0L), 8)
+  // Single CPU and huge avail_mb (no Int64 overflow in 3/4 headroom).
+  assert_eq(drv_fork_slice_cap(8, 1, 1600L, 100L), 1)
+  assert_eq(drv_fork_slice_cap(8, 18, 256L, 4000000000000000000L), 8)
+}
+
+///|
+test "cli memory probes report positive MiB on macOS and Linux" {
+  let rss = unsafe { c_cli_rss_mb() }
+  let avail = unsafe { c_cli_avail_mem_mb() }
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    assert_true(rss >= 0L && avail >= 0L, "windows memory probes must be non-negative")
+  } else {
+    assert_true(rss > 0L, "expected positive rss_mb on POSIX host, got " + rss.to_string())
+    assert_true(avail > 0L, "expected positive avail_mem_mb on POSIX host, got " + avail.to_string())
+  }
+}
