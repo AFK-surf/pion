@@ -83,13 +83,27 @@ OBJ_DIR="$TC/lib/std-c-obj/$HOST"
 [ -s "$OBJ_DIR/manifest.tsv" ] || fail "missing $OBJ_DIR/manifest.tsv"
 echo "(1) packaged and unpacked $HOST prebuilt std C objects -> OK"
 
+# Hardlink / CoW tree copy helper (fallback to plain cp -R).
+cp_tree() {
+  _src="${1%/.}"; _dst="${2%/}"
+  rm -rf "$_dst"
+  if cp -al "$_src" "$_dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -rf "$_dst"
+  if cp -cR "$_src" "$_dst" 2>/dev/null; then
+    return 0
+  fi
+  cp -R "$_src" "$_dst"
+}
+
 # Fake cc wrapper that logs every `-c` invocation for std C sources.
 CC_LOG="$TMP_DIR/cc.log"
 mkdir -p "$TMP_DIR/bin"
 REAL_CC="$(command -v cc)"
 cat > "$TMP_DIR/bin/cc" <<EOF
 #!/bin/sh
-echo "\$*" >> "$CC_LOG"
+echo "\$*" >> "\${CC_LOG:-$CC_LOG}"
 case " \$* " in *" -c "*) [ -z "\${LAST_C_OPT:-}" ] || set -- "\$@" "\$LAST_C_OPT" ;; esac
 "$REAL_CC" "\$@"
 rc=\$?
@@ -143,12 +157,16 @@ run_case() {
   _app="${3:-$APP}"
   shift 3
   _cas="$TMP_DIR/cas_$_tag"
-  mkdir -p "$_cas"
+  _cc_log="$TMP_DIR/cc_$_tag.log"
   # The first case has an empty cache; the others start from what it left, the Pion
   # packages and an executable with the prebuilt object, neither of which may be used
   # in place of the C compile each of them expects.
-  [ "$_tag" = clean ] || cp -R "$TMP_DIR/cas_clean/." "$_cas/"
-  : > "$CC_LOG"
+  if [ "$_tag" = clean ]; then
+    mkdir -p "$_cas"
+  else
+    cp_tree "$TMP_DIR/cas_clean" "$_cas"
+  fi
+  : > "$_cc_log"
   (
     unset CC PION_CC PION_ZIG CFLAGS CPATH C_INCLUDE_PATH OBJC_INCLUDE_PATH \
       INCLUDE EXTERNAL_INCLUDE COMPILER_PATH SDKROOT GCC_EXEC_PREFIX \
@@ -157,6 +175,7 @@ run_case() {
       PION_RT_SIMD_LIB PION_RT_PROF_LIB PION_SRC PION_STD_DIR PION_TARGET || true
     export PION_CACHE_DIR="$_cas"
     export PION_CAS_TRACE=1
+    export CC_LOG="$_cc_log"
     export PATH="$TMP_DIR/bin:$PATH"
     # Whether pionc compiles is decided before the wrapper runs, and no case looks at
     # the machine code: skip the optimizer, most of the cost of the fallback compiles.
@@ -179,8 +198,8 @@ run_case() {
       cat "$TMP_DIR/$_tag.trace" >&2
       fail "$_tag: unexpected MISS for fs_posix.c"
     fi
-    if grep -q ' -c .*fs_posix\.c' "$CC_LOG"; then
-      cat "$CC_LOG" >&2
+    if grep -q ' -c .*fs_posix\.c' "$_cc_log"; then
+      cat "$_cc_log" >&2
       fail "$_tag: cc -c was called on fs_posix.c"
     fi
   else
@@ -192,8 +211,8 @@ run_case() {
       cat "$TMP_DIR/$_tag.trace" >&2
       fail "$_tag: unexpected PREBUILT hit"
     fi
-    grep -q ' -c .*fs_posix\.c' "$CC_LOG" || {
-      cat "$CC_LOG" >&2
+    grep -q ' -c .*fs_posix\.c' "$_cc_log" || {
+      cat "$_cc_log" >&2
       fail "$_tag: expected cc -c invocation on fallback"
     }
   fi
@@ -203,14 +222,7 @@ run_case() {
 run_case clean PREBUILT "$APP"
 echo "(2) clean empty-cache hit: PREBUILT, 0 cc -c on fs_posix.c -> OK"
 
-# 3a. PION_NO_PREBUILT_STD_C=1, CC, CFLAGS, CPATH, C_INCLUDE_PATH.
-run_case noenv MISS "$APP" "PION_NO_PREBUILT_STD_C=1"
-run_case cc MISS "$APP" "CC=$TMP_DIR/bin/mycc"
-run_case cflags MISS "$APP" "CFLAGS=-O2"
-run_case cpath MISS "$APP" "CPATH=$TMP_DIR"
-run_case cinc MISS "$APP" "C_INCLUDE_PATH=$TMP_DIR"
-
-# 3b. [link.dep.fs] override flags.
+# 3a..3d: independent read-only fallback cases (bounded 4 workers).
 APP_DEP="$TMP_DIR/app_dep"
 mkdir -p "$APP_DEP/src"
 wf > "$APP_DEP/pion.toml" <<'EOF'
@@ -225,48 +237,86 @@ fs = { std = true }
 cc_flags = ["-DPION_TEST_OVERRIDE=1"]
 EOF
 cp "$APP/src/main.pion" "$APP_DEP/src/main.pion"
-run_case depflag MISS "$APP_DEP"
-if grep -q -- '-DPION_PROF' "$CC_LOG"; then fail "depflag: a plain build got the flags of --profile"; fi
 
-# --profile: frame pointers and PION_PROF.
-run_case profile MISS "$APP" "BUILD_FLAGS=--profile"
-grep -q -- ' -fno-omit-frame-pointer .*-DPION_PROF=1 .*-c .*fs_posix\.c' "$CC_LOG" || {
-  cat "$CC_LOG" >&2
-  fail "profile: fs_posix.c was compiled without the flags of --profile"
+# Copy std tree via hardlinks and replace only the edited file (never mutate $TC).
+replace_append() {
+  _file="$1"; _extra="$2"
+  { cat "$_file"; printf '%s' "$_extra"; } > "$_file.new"
+  mv -f "$_file.new" "$_file"
 }
 
-# 3c. Modified std .c, package header, std/ioerr header, and std pion.toml cc_flags.
 STD_MOD="$TMP_DIR/std_mod"
-cp -R "$TC/share/pion/std" "$STD_MOD"
-printf '\n/* edit */\n' >> "$STD_MOD/fs/csrc/fs_posix.c"
-run_case modc MISS "$APP" "PION_STD_DIR=$STD_MOD"
+cp_tree "$TC/share/pion/std" "$STD_MOD"
+replace_append "$STD_MOD/fs/csrc/fs_posix.c" '
+/* edit */
+'
 
 STD_MODPKGH="$TMP_DIR/std_modpkgh"
-cp -R "$TC/share/pion/std" "$STD_MODPKGH"
-printf '\n/* pkg hdr edit */\n' >> "$STD_MODPKGH/fs/csrc/fs_list.h"
-run_case modpkgh MISS "$APP" "PION_STD_DIR=$STD_MODPKGH"
+cp_tree "$TC/share/pion/std" "$STD_MODPKGH"
+replace_append "$STD_MODPKGH/fs/csrc/fs_list.h" '
+/* pkg hdr edit */
+'
 
 STD_MODH="$TMP_DIR/std_modh"
-cp -R "$TC/share/pion/std" "$STD_MODH"
-printf '\n/* hdr edit */\n' >> "$STD_MODH/ioerr/csrc/pion_ioerr.h"
-run_case modh MISS "$APP" "PION_STD_DIR=$STD_MODH"
+cp_tree "$TC/share/pion/std" "$STD_MODH"
+replace_append "$STD_MODH/ioerr/csrc/pion_ioerr.h" '
+/* hdr edit */
+'
 
 STD_MODF="$TMP_DIR/std_modf"
-cp -R "$TC/share/pion/std" "$STD_MODF"
+cp_tree "$TC/share/pion/std" "$STD_MODF"
 sed 's|cc_flags = \["-I../ioerr/csrc"\]|cc_flags = ["-I../ioerr/csrc", "-DPION_STD_FLAG=1"]|' \
   "$STD_MODF/fs/pion.toml" > "$STD_MODF/fs/pion.toml.new"
-mv "$STD_MODF/fs/pion.toml.new" "$STD_MODF/fs/pion.toml"
-run_case modf MISS "$APP" "PION_STD_DIR=$STD_MODF"
-
-# 3d. PION_CSTUB_HASH_SYS_HDRS=1 and subdirectory under csrc/.
-run_case hashsys MISS "$APP" "PION_CSTUB_HASH_SYS_HDRS=1"
+mv -f "$STD_MODF/fs/pion.toml.new" "$STD_MODF/fs/pion.toml"
 
 STD_SUBD="$TMP_DIR/std_subd"
-cp -R "$TC/share/pion/std" "$STD_SUBD"
+cp_tree "$TC/share/pion/std" "$STD_SUBD"
 mkdir -p "$STD_SUBD/fs/csrc/sub"
-run_case subdh MISS "$APP" "PION_STD_DIR=$STD_SUBD"
 
-# 3e. Corrupted prebuilt .o file.
+# Run the 13 independent fallback cases in batches of 4.
+FB_PIDS=""
+FB_FAIL="$TMP_DIR/fb.fail"
+: > "$FB_FAIL"
+fb_wait() {
+  for _p in $FB_PIDS; do
+    wait "$_p" || echo 1 >> "$FB_FAIL"
+  done
+  FB_PIDS=""
+}
+fb_spawn() {
+  ( "$@" ) &
+  FB_PIDS="$FB_PIDS $!"
+  _n=0; for _ in $FB_PIDS; do _n=$((_n + 1)); done
+  [ "$_n" -lt 4 ] || fb_wait
+}
+case_depflag() {
+  run_case depflag MISS "$APP_DEP"
+  if grep -q -- '-DPION_PROF' "$TMP_DIR/cc_depflag.log"; then fail "depflag: a plain build got the flags of --profile"; fi
+}
+case_profile() {
+  run_case profile MISS "$APP" "BUILD_FLAGS=--profile"
+  grep -q -- ' -fno-omit-frame-pointer .*-DPION_PROF=1 .*-c .*fs_posix\.c' "$TMP_DIR/cc_profile.log" || {
+    cat "$TMP_DIR/cc_profile.log" >&2
+    fail "profile: fs_posix.c was compiled without the flags of --profile"
+  }
+}
+fb_spawn run_case noenv MISS "$APP" "PION_NO_PREBUILT_STD_C=1"
+fb_spawn run_case cc MISS "$APP" "CC=$TMP_DIR/bin/mycc"
+fb_spawn run_case cflags MISS "$APP" "CFLAGS=-O2"
+fb_spawn run_case cpath MISS "$APP" "CPATH=$TMP_DIR"
+fb_spawn run_case cinc MISS "$APP" "C_INCLUDE_PATH=$TMP_DIR"
+fb_spawn case_depflag
+fb_spawn case_profile
+fb_spawn run_case modc MISS "$APP" "PION_STD_DIR=$STD_MOD"
+fb_spawn run_case modpkgh MISS "$APP" "PION_STD_DIR=$STD_MODPKGH"
+fb_spawn run_case modh MISS "$APP" "PION_STD_DIR=$STD_MODH"
+fb_spawn run_case modf MISS "$APP" "PION_STD_DIR=$STD_MODF"
+fb_spawn run_case hashsys MISS "$APP" "PION_CSTUB_HASH_SYS_HDRS=1"
+fb_spawn run_case subdh MISS "$APP" "PION_STD_DIR=$STD_SUBD"
+fb_wait
+[ ! -s "$FB_FAIL" ] || fail "one or more fallback cases failed"
+
+# 3e. Corrupted prebuilt .o file (mutates $OBJ_DIR temporarily, so run after parallel batch).
 cp "$OBJ_DIR/fs_fs_posix.o" "$TMP_DIR/fs_fs_posix.o.bak"
 printf 'corrupt' >> "$OBJ_DIR/fs_fs_posix.o"
 run_case corrupt MISS "$APP"
@@ -349,9 +399,9 @@ echo "(4) all $n_cmp/$n_cmp prebuilt std C objects are byte-identical to live cc
 
 # 5. Simulated Windows ARM64 host whose default clang targets MSVC vs MinGW.
 MT="$TMP_DIR/win_msvc_repro"
-mkdir -p "$MT"
-cp -R "$TC" "$MT/tc"
-mkdir -p "$MT/tc/lib/std-c-obj/arm64_win" "$MT/bin" "$MT/app/src"
+mkdir -p "$MT/bin" "$MT/app/src"
+cp_tree "$TC" "$MT/tc"
+mkdir -p "$MT/tc/lib/std-c-obj/arm64_win"
 python3 -S - "$MT/tc" <<'PY'
 import hashlib, os, sys
 tc = sys.argv[1]

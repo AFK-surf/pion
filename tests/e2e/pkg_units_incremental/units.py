@@ -76,20 +76,36 @@ def build(cache, out, jobs):
         return f.read(), int(units[1]), int(units[2]), int(checked[1]) if checked else FILES
 
 
-def records(cache):
+_REC_CACHE = {}
+
+
+def records(cache, use_cache=False):
     """The `.asks` records of a cache by package key, with the package's objects."""
     found = {}
-    for path in glob.glob(os.path.join(TMP, cache, "usig", "*.rec")):
+    base = cache if os.path.isabs(cache) else os.path.join(TMP, cache)
+    for path in glob.glob(os.path.join(base, "usig", "*.rec")):
+        key = None
+        if use_cache:
+            st = os.stat(path)
+            key = (path, st.st_ino, st.st_mtime_ns, st.st_size)
+            cached = _REC_CACHE.get(key)
+            if cached is not None:
+                found.update(cached)
+                continue
         with open(path, "rb") as f:
             data = f.read()
+        parsed = {}
         at = data.index(b"\n") + 1
         while data[at:at + 4] != b"end\n":
             end = data.index(b"\n", at)
             name, size = data[at:end].decode().rsplit(" ", 1)
             at = end + 1 + int(size) + 1
             if name.endswith(".asks"):
-                with open(os.path.join(TMP, cache, "obj", name[:-5] + ".objs"), "rb") as f:
-                    found[name] = (data[end + 1:at - 1], f.read())
+                with open(os.path.join(base, "obj", name[:-5] + ".objs"), "rb") as f:
+                    parsed[name] = (data[end + 1:at - 1], f.read())
+        if key is not None:
+            _REC_CACHE[key] = parsed
+        found.update(parsed)
     return found
 
 
@@ -136,7 +152,7 @@ def known(v):
     path = os.path.join(LIB, "src", "f05.pion")
 
     def facts(name, step):
-        have = set(records("warm"))
+        have = set(records("warm", use_cache=True))
         write(path, source(5, v[5]) + f"""pub fn list(n : Int) -> Array[Int] {{ let mut i = n; while i > 9 {{ i = i / 3 }}; if i > {step} {{ {name}(i) }} else {{ other(i) }} }}
 fn {name}(n : Int) -> Array[Int] {{ [n] }}
 fn other(n : Int) -> Array[Int] {{ [n, n] }}
@@ -144,7 +160,7 @@ fn other(n : Int) -> Array[Int] {{ [n, n] }}
         warm, _, _, checked = build("warm", "warm_out", 4)
         if step in (3, 9) and warm != build(f"known{step}", "cold_out", 4)[0]:
             sys.exit(f"FAIL (seed {SEED}): another program after {step} edits of one body")
-        new = [body for key, (body, _) in records("warm").items() if key not in have]
+        new = [body for key, (body, _) in records("warm", use_cache=True).items() if key not in have]
         if len(new) != 1:
             sys.exit(f"FAIL (seed {SEED}): {len(new)} new records of the package")
         return checked, re.findall(rb"(?m)^H.*$", new[0])
@@ -203,7 +219,7 @@ def main():
         at = f"(seed {SEED}, edit {step} of kind {kind} in f{i:02}, --jobs {jobs})"
         if warm != cold:
             sys.exit(f"FAIL {at}: another program than from an empty cache")
-        have = records("warm")
+        have = records("warm", use_cache=True)
         for name, want in records(f"cold{step}").items():
             if have.get(name) != want:
                 sys.exit(f"FAIL {at}: another record or other objects for {name}")
@@ -245,7 +261,7 @@ def main():
         warm, _, _, checked = build("warm", "warm_out", 4)
         if checked != FILES or warm != build(f"hurt_{what}", "cold_out", 4)[0]:
             sys.exit(f"FAIL (seed {SEED}): {checked} files checked with wrong {what}, or another program")
-        have = records("warm")
+        have = records("warm", use_cache=True)
         for name, want in records(f"hurt_{what}").items():
             if have.get(name) != want:
                 sys.exit(f"FAIL (seed {SEED}): another record or other objects for {name} after wrong {what}")

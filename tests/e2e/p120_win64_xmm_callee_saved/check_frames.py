@@ -69,68 +69,88 @@ def fail(fn, msg):
 
 def functions(path):
     cur, body = None, []
+    fn_match = FN_LABEL_RE.match
     with open(path) as f:
         for raw in f:
             line = raw.strip()
+            if not line:
+                continue
+            c = line[0]
             if cur is None:
-                if line.endswith(':') and not line.startswith('L'):
-                    m = FN_LABEL_RE.match(line)
+                if c != 'L' and c != '/' and c != '.' and line[-1] == ':':
+                    m = fn_match(line)
                     if m:
                         cur, body = m.group(1), []
                 continue
-            if line.startswith('/* end function'):
-                yield cur, body
-                cur = None
-            elif line.startswith('/* end data'):
-                cur = None
-            elif line and not line.startswith('/*'):
+            if c == '/':
+                if line.startswith('/* end function'):
+                    yield cur, body
+                    cur = None
+                elif line.startswith('/* end data'):
+                    cur = None
+                elif line.startswith('/*'):
+                    continue
+                else:
+                    body.append(line)
+            else:
                 body.append(line)
 
 
+_WIDTH_CACHE = {}
+_SUFFIX_WIDTH = {'b': 1, 'w': 2, 'l': 4, 'q': 8}
+_MOVSZ_WIDTH = {'b': 1, 'w': 2, 'l': 4}
+
+
 def width(op):
+    w = _WIDTH_CACHE.get(op)
+    if w is not None:
+        return w
     if op.endswith(('ups', 'aps', 'dqu', 'dqa')):
-        return 16
-    if op.endswith('sd') or op in ('ucomisd', 'comisd'):
-        return 8
-    if op.endswith('ss') or op in ('ucomiss', 'comiss'):
-        return 4
-    m = MOVSZ_RE.match(op)
-    if m:
-        return {'b': 1, 'w': 2, 'l': 4}[m.group(1)]
-    if op.startswith('cvt'):
-        return 8 if op.endswith('q') or op.endswith('sd') else 4
-    return {'b': 1, 'w': 2, 'l': 4, 'q': 8}.get(op[-1], 8)
+        w = 16
+    elif op.endswith('sd') or op in ('ucomisd', 'comisd'):
+        w = 8
+    elif op.endswith('ss') or op in ('ucomiss', 'comiss'):
+        w = 4
+    else:
+        m = MOVSZ_RE.match(op)
+        if m:
+            w = _MOVSZ_WIDTH[m.group(1)]
+        elif op.startswith('cvt'):
+            w = 8 if op.endswith('q') or op.endswith('sd') else 4
+        else:
+            w = _SUFFIX_WIDTH.get(op[-1], 8)
+    _WIDTH_CACHE[op] = w
+    return w
 
 
 def accesses(line, base):
     op = line.split()[0]
     w = width(op)
+    fp = FP if base == 'rbp' else 0
     for disp, b in MEM.findall(line):
         if b != base:
             continue
-        d = (int(disp, 0) if disp else 0) + (FP if base == 'rbp' else 0)
+        d = (int(disp, 0) if disp else 0) + fp
         yield d, d + w
 
 
 SEH = False
 
 
-def check(fn, ins, need):
+def check(fn, ins, need, seh_mode=None):
+    use_seh = SEH if seh_mode is None else seh_mode
+
     def at(k):
         return ins[k] if k < len(ins) else ''
 
     def seh(k, text, msg):
         # the directive at k with --seh (k + 1), none without (k)
-        if not SEH:
+        if not use_seh:
             return k
         if at(k) != text:
             fail(fn, msg)
         return k + 1
 
-    if not SEH:
-        for line in ins:
-            if line.startswith('.seh_'):
-                fail(fn, f'{line!r} without --seh')
     k = 0
     framed = at(0) == f'.seh_proc {fn}'
     if framed:
@@ -142,7 +162,7 @@ def check(fn, ins, need):
         vararg = True
         k += 1
     base, pushes = 'rsp', []
-    if (framed or not SEH) and at(k) == 'pushq %rbp':
+    if (framed or not use_seh) and at(k) == 'pushq %rbp':
         base = 'rbp'
         k = seh(k + 1, '.seh_pushreg %rbp', 'pushq %rbp without .seh_pushreg')
     while PUSH_RE.match(at(k)):
@@ -179,12 +199,19 @@ def check(fn, ins, need):
             fail(fn, f'rbp frame without leaq {FP}(%rsp), %rbp')
         k = seh(k + 1, f'.seh_setframe %rbp, {FP}', 'leaq to %rbp without .seh_setframe')
     saves = []
-    while SAVE.match(at(k)):
-        r, off = (int(x) for x in SAVE.match(at(k)).groups())
+    save_match = SAVE.match
+    while True:
+        sm = save_match(at(k))
+        if not sm:
+            break
+        r, off = int(sm.group(1)), int(sm.group(2))
         saves.append((r, off))
         k = seh(k + 1, f'.seh_savexmm %xmm{r}, {off}',
                 f'xmm{r} save without matching .seh_savexmm')
-    if not SEH:
+    if not use_seh:
+        for line in ins[:k]:
+            if line[0] == '.' and line.startswith('.seh_'):
+                fail(fn, f'{line!r} without --seh')
         framed = bool(base == 'rbp' or pushes or fsz or saves)
         body = ins[k:]
     elif framed:
@@ -196,9 +223,6 @@ def check(fn, ins, need):
         body = ins[k:-1]
     else:
         body = ins[k:]
-    for line in body:
-        if line.startswith('.seh_'):
-            fail(fn, f'stray {line!r}')
     npush = len(pushes) + (base == 'rbp')
     if not framed:
         if vararg:
@@ -222,7 +246,10 @@ def check(fn, ins, need):
         if not (0 <= o and o + 16 <= fsz):
             fail(fn, f'xmm{r} save {o} outside [0, {fsz})')
     cells = [(o, o + 16) for _, o in saves]
-    base_tok = f'%{base}'
+    has_cells = bool(cells)
+    is_rsp_base = base == 'rsp'
+    base_tok = '%rsp' if is_rsp_base else '%rbp'
+    fp_off = 0 if is_rsp_base else FP
     add_fsz = f'addq ${fsz}, %rsp'
     used = set()
     dyn = False
@@ -230,29 +257,52 @@ def check(fn, ins, need):
     nload = 0
     rets = []
     stray_movups = None
+    load_match = LOAD.match
+    xre_findall = XRE.findall
+    dyn_match = DYN_RE.match
+    rsp_move_match = RSP_MOVE_RE.match
+    mem_findall = MEM.findall
+    rets_append = rets.append
+    used_update = used.update
+    w_cache = _WIDTH_CACHE
     for idx, line in enumerate(body):
-        if line == 'ret':
-            rets.append(idx)
+        c = line[0]
+        if c == '.':
+            if line.startswith('.seh_'):
+                fail(fn, f'{line!r} without --seh' if not use_seh else f'stray {line!r}')
+        elif c == 'r' and line == 'ret':
+            rets_append(idx)
             continue
-        if line.startswith('movups ') and LOAD.match(line):
+        elif c == 'm' and line.startswith('movups ') and load_match(line):
             nload += 1
             continue
         if '%xmm' in line:
-            xs = [int(x) for x in XRE.findall(line)]
-            used.update(xs)
-            if line.startswith('movups') and stray_movups is None and (set(xs) & HI):
-                stray_movups = line
-        if line.startswith('callq '):
+            xs = [int(x) for x in xre_findall(line)]
+            used_update(xs)
+            if c == 'm' and stray_movups is None and line.startswith('movups'):
+                for x in xs:
+                    if x >= 6:
+                        stray_movups = line
+                        break
+        elif c == 'c' and line.startswith('callq '):
             has_call = True
         if '%rsp' in line:
-            if DYN_RE.match(line):
+            if c == 's' and dyn_match(line):
                 dyn = True
-            if base == 'rsp' and RSP_MOVE_RE.match(line) and line != add_fsz:
+            if is_rsp_base and line != add_fsz and (c == 's' or c == 'a') and rsp_move_match(line):
                 fail(fn, f'%rsp moved in an %rsp frame: {line!r}')
-        if cells and base_tok in line:
-            for lo, hi in accesses(line, base):
+        if has_cells and base_tok in line:
+            op = line.split(None, 1)[0]
+            w = w_cache.get(op)
+            if w is None:
+                w = width(op)
+            for disp, b in mem_findall(line):
+                if b != base:
+                    continue
+                d = (int(disp, 0) if disp else 0) + fp_off
+                hi = d + w
                 for clo, chi in cells:
-                    if lo < chi and clo < hi:
+                    if d < chi and clo < hi:
                         fail(fn, f'body access {line!r} overlaps the xmm save area')
     used &= HI
     if set(regs) != used:
@@ -336,7 +386,7 @@ def check(fn, ins, need):
     return f'{fn} {base if framed else "none"} {npush} {len(pushes)} {fsz} {len(saves)}'
 
 
-def run_args(argv):
+def run_args(argv, seh=None):
     args = list(argv)
     report = None
     if '--report' in args:
@@ -344,8 +394,10 @@ def run_args(argv):
         del args[args.index('--report'):args.index('--report') + 2]
     path = args[0]
     allno = '--all-nosave' in args
-    global SEH
-    SEH = '--seh' in args
+    use_seh = '--seh' in args if seh is None else seh
+    if seh is None:
+        global SEH
+        SEH = use_seh
     args = [a for a in args if a != '--seh']
     need = {}
     if len(args) > 1 and args[1] != '--all-nosave':
@@ -356,7 +408,7 @@ def run_args(argv):
                     need[p[0]] = p[1:]
     rows = []
     for fn, ins in functions(path):
-        rows.append(check(fn, ins, ['nosave'] if allno else need.get(fn, [])))
+        rows.append(check(fn, ins, ['nosave'] if allno else need.get(fn, []), seh_mode=use_seh))
         need.pop(fn, None)
     if need:
         fail(' '.join(need), 'missing from the assembly')
