@@ -303,8 +303,29 @@ PYEOF
 # assertions; each task still uses at most PION_JOBS=2 internal workers (explicit
 # --jobs flags override it, and diag_compile/check.py pops PION_JOBS itself).
 PION_WIN_MAX_BG="${PION_WIN_MAX_BG:-6}"
+# Reap background tasks whose command already wrote .t1 so finished steps
+# never hog PION_WIN_MAX_BG slots or stall wait -n under load. Goes through
+# bg_task_join so logs, [BG_TIME], registry removal and fail-closed status match.
+bg_task_reap_done() {
+  _rd_ids=""
+  while IFS="$TAB" read -r _rd_i _rd_p _rd_l; do
+    [ -n "$_rd_i" ] || continue
+    if [ -s "$TMP_DIR/$_rd_i.log.t1" ]; then
+      _rd_ids="${_rd_ids:+$_rd_ids }$_rd_i"
+    fi
+  done <<RDEOF
+$BG_TASKS
+RDEOF
+  for _rd_i in $_rd_ids; do
+    bg_task_join "$_rd_i"
+  done
+}
 bg_queue_task() {
   bg_task_count
+  if [ "$BG_TASK_COUNT" -ge "$PION_WIN_MAX_BG" ]; then
+    bg_task_reap_done
+    bg_task_count
+  fi
   while [ "$BG_TASK_COUNT" -ge "$PION_WIN_MAX_BG" ]; do
     bg_task_wait_any
     bg_task_count
@@ -313,6 +334,10 @@ bg_queue_task() {
 }
 bg_queue_task_low() {
   bg_task_count
+  if [ "$BG_TASK_COUNT" -ge "$PION_WIN_MAX_BG" ]; then
+    bg_task_reap_done
+    bg_task_count
+  fi
   while [ "$BG_TASK_COUNT" -ge "$PION_WIN_MAX_BG" ]; do
     bg_task_wait_any
     bg_task_count
@@ -330,7 +355,6 @@ cli_check_one() {
 # win_e stays under the 3-minute hard cap. Pass PION_JOBS=2 via env per task
 # so it does not leak into caller steps or the windows-arm64 post command.
 _WIN_EARLY_BG_TASKS=0
-_WIN_EARLY_P144_1=0
 # Start the pionc-free, OUT_DIR-free bg-tasks self-test early at below-normal
 # priority so it drains during QBE/runtime/bootstrap without starving builds.
 # Keep setup_pion_tc at the end of enqueue_win_arch_indep_tests so its 60s
@@ -339,8 +363,79 @@ start_win_early_arch_indep_tests() {
   _WIN_EARLY_BG_TASKS=1
   bg_task_low bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
 }
+start_fp_asm() {
+  # The text assembly of both stages must be identical too: two more QBE runs over
+  # the whole compiler, overlapped with [4.5/5] / [5/5] and joined before exit.
+  "$1" fp_asm "Stage ${FP_A} == Stage ${FP_B} assembly" sh -euc '
+    "$1" -t "$4" -o "$2.s" "$2.ssa" &
+    PA=$!
+    "$1" -t "$4" -o "$3.s" "$3.ssa" &
+    PB=$!
+    wait "$PA"
+    wait "$PB"
+    test -s "$2.s"
+    cmp "$2.s" "$3.s"
+  ' fp_asm "$OUT_DIR/qbe.exe" "$TMP_DIR/win_stage${FP_A}" "$TMP_DIR/win_stage${FP_B}" "$WIN_QBE_T"
+}
+start_s4_repro() {
+  "$1" s4_repro "Stage 4 reproducibility" python3 -S "$ROOT_DIR/scripts/test-repro.py" "$TMP_DIR/pionc_win_s4.exe"
+}
+start_s4_prov() {
+  "$1" s4_prov "Stage 4 provenance" env CC="$CC" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$TMP_DIR/pionc_win_s4.exe"
+}
+write_win_par_units_script() {
+  cat > "$TMP_DIR/win_par_units.sh" <<'EOF'
+set -eu
+PIONC="$1"
+WIN_PAR_DIR="$2"
+TMP_DIR="$3"
+WIN_ARCH="$4"
+WIN_QBE_T="$5"
+echo "=== [4.5/5] Windows Multi-Unit Parallel direct_obj build --release (no --emit-ssa) ==="
+# Exercises the parallel `direct_obj && jobs > 1` `ssa_tmp/.pion_ws.*` write + concurrent
+# `qbe.exe --obj-batch` path on Windows (caught by monoid#10057 when `_wfopen` leaked
+# inheritable handles into sibling `CreateProcessA` children).
+mkdir -p "$WIN_PAR_DIR/src"
+WIN_PAR_EXPECTED="$(python3 -S - "$WIN_PAR_DIR/src" <<'PY'
+import os, sys
+src_dir = sys.argv[1]
+tot = 0
+for u in range(16):
+    lines = []
+    for k in range(30):
+        lines.append(f"fn u{u}_f{k}(x : Int) -> Int {{ (x + {u * 31 + k}) * 3 - {k} }}\n")
+        tot += ((2 + k) + (u * 31 + k)) * 3 - k
+    lines.append(f"pub fn unit_sum_{u}(x : Int) -> Int {{\n  let mut s = 0\n")
+    for k in range(30):
+        lines.append(f"  s = s + u{u}_f{k}(x + {k})\n")
+    lines.append("  s\n}\n")
+    with open(os.path.join(src_dir, f"u{u:02d}.pion"), "w", encoding="utf-8") as f:
+        f.write("".join(lines))
+main_lines = ["pub fn main(world : World) -> Int {\n  let mut tot = 0\n"]
+for u in range(16):
+    main_lines.append(f"  tot = tot + unit_sum_{u}(2)\n")
+main_lines.append('  io_println(world, "win_par_units=" + tot.to_string())\n  0\n}\n')
+with open(os.path.join(src_dir, "main.pion"), "w", encoding="utf-8") as f:
+    f.write("".join(main_lines))
+print(tot)
+PY
+)"
+for _round in 1 2; do
+  PION_STRICT_PARALLEL=1 PION_CACHE_DIR="$TMP_DIR/cas_win_par_${_round}" "$PIONC" build --release --jobs 4 \
+    -o "$WIN_PAR_DIR/app_${_round}.exe" "$WIN_PAR_DIR/src"
+  WIN_PAR_OUT="$("$WIN_PAR_DIR/app_${_round}.exe" | tr -d '\r')"
+  echo "  win_par_units round ${_round}: $WIN_PAR_OUT (expected win_par_units=$WIN_PAR_EXPECTED)"
+  if [ "$WIN_PAR_OUT" != "win_par_units=$WIN_PAR_EXPECTED" ]; then
+    echo "FAIL: win_par_units round ${_round} mismatch: got '$WIN_PAR_OUT', expected 'win_par_units=$WIN_PAR_EXPECTED'" >&2
+    exit 1
+  fi
+done
+echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) multi-unit parallel direct_obj build --release (2/2 fresh CAS)"
+EOF
+}
 enqueue_win_arch_indep_tests() {
   _wq_prio="${1:-normal}"
+  _wq_with_s4="${2:-0}"
   if [ "$_wq_prio" = low ]; then
     _wq_fn=bg_queue_task_low
   else
@@ -350,17 +445,20 @@ enqueue_win_arch_indep_tests() {
   _wq_have_py=0
   command -v python3 >/dev/null 2>&1 && _wq_have_py=1
   mkdir -p "$TMP_DIR/cas_pkg_install" "$TMP_DIR/cas_diag_deps"
-  # Strict LPT order from measured windows-11-arm runs (longest first):
-  # p144_1 (32-45s), [bg_tasks_selftest (28-38s)], p144_0 (18-26s),
-  # cli_diag_compile (17-25s), pkg_install (14-19s), setup_pion_rest (11-16s),
-  # diag_deps (10-15s), cli_docs_docs (8-12s), [setup_pion_tc (2-3s)].
-  if [ "$_wq_have_py" = 1 ] && [ "${_WIN_EARLY_P144_1:-0}" != 1 ]; then
+  # Strict LPT order from measured windows-11-arm MQ 52855928820 (longest first):
+  # p144_1 (36s), pkg_install (34s), p144_0 (33s), cli_diag_compile (33s),
+  # diag_deps (22s), [s4_prov (21s)], setup_pion_rest (16s), cli_docs_docs (15s),
+  # [fp_asm (10s), s4_repro (10s), win_par_units (5.6s)], [setup_pion_tc (3s)].
+  if [ "$_wq_have_py" = 1 ]; then
     "$_wq_fn" p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_JOBS=2 PION_SHARD=1/4 \
       sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
   fi
   if [ "${_WIN_EARLY_BG_TASKS:-0}" != 1 ]; then
     "$_wq_fn" bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
   fi
+  "$_wq_fn" pkg_install "tests/e2e/pkg_install/run_e2e.sh" env PION_JOBS=2 CC="$CC" \
+    TMPDIR="$TMP_DIR/cas_pkg_install" PION_CACHE_DIR="$TMP_DIR/cas_pkg_install" \
+    sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"
   if [ "$_wq_have_py" = 1 ]; then
     "$_wq_fn" p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_JOBS=2 PION_SHARD=0/4 \
       sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
@@ -368,18 +466,25 @@ enqueue_win_arch_indep_tests() {
   "$_wq_fn" cli_diag_compile "pionc CLI check (diag_compile/check.py)" env PION_JOBS=2 PIONC_W="$_wq_pionc_w" \
     ROOT_DIR="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cli_diag_compile" \
     python3 -S "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$_wq_pionc_w"
-  "$_wq_fn" pkg_install "tests/e2e/pkg_install/run_e2e.sh" env PION_JOBS=2 CC="$CC" \
-    TMPDIR="$TMP_DIR/cas_pkg_install" PION_CACHE_DIR="$TMP_DIR/cas_pkg_install" \
-    sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"
-  "$_wq_fn" setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \
-    env PION_JOBS=2 PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$_wq_pionc_w" \
-    sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
   "$_wq_fn" diag_deps "tests/e2e/diag_deps/run_e2e.sh" env PION_JOBS=2 CC="$CC" \
     TMPDIR="$TMP_DIR/cas_diag_deps" PION_CACHE_DIR="$TMP_DIR/cas_diag_deps" \
     sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC"
+  if [ "$_wq_with_s4" = with_s4 ]; then
+    start_s4_prov "$_wq_fn"
+  fi
+  "$_wq_fn" setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \
+    env PION_JOBS=2 PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$_wq_pionc_w" \
+    sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
   "$_wq_fn" cli_docs_docs "pionc CLI check (pionc_docs/check.py)" env PION_JOBS=2 PIONC_W="$_wq_pionc_w" \
     ROOT_DIR="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cli_docs_docs" \
     python3 -S "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$_wq_pionc_w"
+  if [ "$_wq_with_s4" = with_s4 ]; then
+    start_fp_asm "$_wq_fn"
+    start_s4_repro "$_wq_fn"
+    write_win_par_units_script
+    "$_wq_fn" win_par_units "[4.5/5] multi-unit parallel build" \
+      sh "$TMP_DIR/win_par_units.sh" "$PIONC" "$TMP_DIR/win_par_units" "$TMP_DIR" "$WIN_ARCH" "$WIN_QBE_T"
+  fi
   "$_wq_fn" setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain-windows)" \
     env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 }
@@ -701,13 +806,12 @@ bg_task_join std_c
 rm -rf "$OUT_DIR/std-c-obj"
 mv "$TMP_DIR/std_c/lib/std-c-obj" "$OUT_DIR/std-c-obj"
 
-# p144_1 is the longest Windows ARM64 tail suite (~32s) and only needs the
-# finalized Stage 4 pionc and std-c-obj; start it at below-normal priority
-# ahead of [4.5/5] so it does not wait behind win_par_units or queue slots.
-if [ "$MODE" = bootstrap ] && [ "$WIN_QBE_T" = arm64_win ] && command -v python3 >/dev/null 2>&1; then
-  _WIN_EARLY_P144_1=1
-  bg_task_low p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_JOBS=2 PION_SHARD=1/4 \
-    sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+# Reap already-finished early tasks (bg_tasks_selftest, test_rt, s3_smoke, p124)
+# before filling the ARM64 bootstrap queue so dead tasks never hold slots or
+# stall wait -n under load.
+if [ "$MODE" = bootstrap ] && [ "$WIN_QBE_T" = arm64_win ]; then
+  bg_task_reap_done
+  seg_mark "reap finished early tasks"
 fi
 
 # The fixed-point compiler is final. Stage privately while required checks
@@ -718,71 +822,23 @@ if [ "$MODE" = "bootstrap" ] && [ "${STAGE_TOOLCHAIN:-}" = true ]; then
   start_stage "$OUT_DIR/pionc_win.exe"
 fi
 
-# The text assembly of both stages must be identical too: two more QBE runs over
-# the whole compiler, overlapped with [4.5/5] / [5/5] and joined before exit.
-bg_task fp_asm "Stage ${FP_A} == Stage ${FP_B} assembly" sh -euc '
-  "$1" -t "$4" -o "$2.s" "$2.ssa" &
-  PA=$!
-  "$1" -t "$4" -o "$3.s" "$3.ssa" &
-  PB=$!
-  wait "$PA"
-  wait "$PB"
-  test -s "$2.s"
-  cmp "$2.s" "$3.s"
-' fp_asm "$OUT_DIR/qbe.exe" "$TMP_DIR/win_stage${FP_A}" "$TMP_DIR/win_stage${FP_B}" "$WIN_QBE_T"
-
-# Both Stage 4 checks run in isolated temporary directories with private caches,
-# so overlap them with private staging, fp_asm and [4.5/5] (joined before exit).
-bg_task s4_repro "Stage 4 reproducibility" python3 -S "$ROOT_DIR/scripts/test-repro.py" "$TMP_DIR/pionc_win_s4.exe"
-bg_task s4_prov "Stage 4 provenance" env CC="$CC" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$TMP_DIR/pionc_win_s4.exe"
-
-echo "=== [4.5/5] Windows Multi-Unit Parallel direct_obj build --release (no --emit-ssa) ==="
-# Exercises the parallel `direct_obj && jobs > 1` `ssa_tmp/.pion_ws.*` write + concurrent
-# `qbe.exe --obj-batch` path on Windows (caught by monoid#10057 when `_wfopen` leaked
-# inheritable handles into sibling `CreateProcessA` children).
-WIN_PAR_DIR="$TMP_DIR/win_par_units"
-mkdir -p "$WIN_PAR_DIR/src"
-WIN_PAR_EXPECTED="$(python3 -S - "$WIN_PAR_DIR/src" <<'PY'
-import os, sys
-src_dir = sys.argv[1]
-tot = 0
-for u in range(16):
-    lines = []
-    for k in range(30):
-        lines.append(f"fn u{u}_f{k}(x : Int) -> Int {{ (x + {u * 31 + k}) * 3 - {k} }}\n")
-        tot += ((2 + k) + (u * 31 + k)) * 3 - k
-    lines.append(f"pub fn unit_sum_{u}(x : Int) -> Int {{\n  let mut s = 0\n")
-    for k in range(30):
-        lines.append(f"  s = s + u{u}_f{k}(x + {k})\n")
-    lines.append("  s\n}\n")
-    with open(os.path.join(src_dir, f"u{u:02d}.pion"), "w", encoding="utf-8") as f:
-        f.write("".join(lines))
-main_lines = ["pub fn main(world : World) -> Int {\n  let mut tot = 0\n"]
-for u in range(16):
-    main_lines.append(f"  tot = tot + unit_sum_{u}(2)\n")
-main_lines.append('  io_println(world, "win_par_units=" + tot.to_string())\n  0\n}\n')
-with open(os.path.join(src_dir, "main.pion"), "w", encoding="utf-8") as f:
-    f.write("".join(main_lines))
-print(tot)
-PY
-)"
-for _round in 1 2; do
-  PION_STRICT_PARALLEL=1 PION_CACHE_DIR="$TMP_DIR/cas_win_par_${_round}" "$PIONC" build --release --jobs 4 \
-    -o "$WIN_PAR_DIR/app_${_round}.exe" "$WIN_PAR_DIR/src"
-  WIN_PAR_OUT="$("$WIN_PAR_DIR/app_${_round}.exe" | tr -d '\r')"
-  echo "  win_par_units round ${_round}: $WIN_PAR_OUT (expected win_par_units=$WIN_PAR_EXPECTED)"
-  if [ "$WIN_PAR_OUT" != "win_par_units=$WIN_PAR_EXPECTED" ]; then
-    echo "FAIL: win_par_units round ${_round} mismatch: got '$WIN_PAR_OUT', expected 'win_par_units=$WIN_PAR_EXPECTED'" >&2
-    exit 1
-  fi
-done
-echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) multi-unit parallel direct_obj build --release (2/2 fresh CAS)"
-seg_mark "[4.5/5] multi-unit parallel build"
+if [ "$MODE" = bootstrap ] && [ "$WIN_QBE_T" = arm64_win ]; then
+  # Schedule all post-Stage-4 checks together in LPT order at below-normal
+  # priority within PION_WIN_MAX_BG so long suites start immediately without
+  # waiting behind [4.5/5] or dead early slots, and without starving stage_pid.
+  enqueue_win_arch_indep_tests low with_s4
+else
+  start_fp_asm bg_task
+  # Both Stage 4 checks run in isolated temporary directories with private caches,
+  # so overlap them with private staging, fp_asm and [4.5/5] (joined before exit).
+  start_s4_repro bg_task
+  start_s4_prov bg_task
+  write_win_par_units_script
+  sh "$TMP_DIR/win_par_units.sh" "$PIONC" "$TMP_DIR/win_par_units" "$TMP_DIR" "$WIN_ARCH" "$WIN_QBE_T"
+  seg_mark "[4.5/5] multi-unit parallel build"
+fi
 
 if [ "$MODE" = "bootstrap" ]; then
-  if [ "$WIN_QBE_T" = arm64_win ]; then
-    enqueue_win_arch_indep_tests low
-  fi
   bg_task_join test_rt
   seg_mark "test_rt join"
   bg_task_join s3_smoke
