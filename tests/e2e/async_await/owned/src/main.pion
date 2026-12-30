@@ -1,0 +1,106 @@
+// `move` parameters and arguments around waits, and a `Scope` that is not in scope
+// at any wait.
+
+struct Sched { mut parked : Array[() -> Unit]; every : Int; mut n : Int }
+
+fn Sched::nap(self : Sched, async k : () -> Unit) -> Unit {
+  self.n = self.n + 1
+  if self.every > 0 && self.n % self.every == 0 { self.parked.push(k) } else { k() }
+}
+
+fn Sched::run(self : Sched) -> Unit {
+  while self.parked.length() > 0 {
+    let k = self.parked.remove(0)
+    k()
+  }
+}
+
+fn total(m : Mutex[Array[Int]]) -> Int {
+  m.with_lock(fn(a : Array[Int]) -> Int {
+    let mut sum = 0
+    for x in a { sum += x }
+    a.push(sum)
+    sum
+  })
+}
+
+// moved on before the first wait
+async fn guard_it(t : Sched, move xs : Array[Int]) -> Mutex[Array[Int]] {
+  let m = Mutex::new(move xs)
+  t.nap().await
+  total(m)
+  t.nap().await
+  m
+}
+
+// only read, on both sides of a wait
+async fn read_it(t : Sched, move xs : Array[Int]) -> Int {
+  let before = xs.length()
+  t.nap().await
+  before * 100 + xs[0]
+}
+
+// made and moved between two waits, round after round
+async fn rounds(t : Sched, ch : Channel[Mutex[Array[Int]]]) -> Int {
+  let mut sum = 0
+  for i in 0..<4 {
+    t.nap().await
+    let xs = [i, i + 1]
+    xs.push(i + 2)
+    let _ = ch.send(guard_it(t, move xs).await)
+    t.nap().await
+    sum += total(ch.recv().unwrap_or(Mutex::new([])))
+  }
+  sum
+}
+
+async fn callback(t : Sched, move f : () -> Int) -> Int {
+  t.nap().await
+  f() + f()
+}
+
+// moved in the branch that does not wait
+async fn either(t : Sched, ch : Channel[Mutex[Array[Int]]], waits : Bool) -> Int {
+  let xs = [1, 2]
+  let n = if waits { t.nap().await; xs.length() } else { let _ = ch.send(Mutex::new(move xs)); 10 }
+  t.nap().await
+  n + (if ch.try_recv() is Ok(Some(_)) { 1 } else { 0 })
+}
+
+fn in_threads(world : World, xs : ImmArray[Int]) -> Int {
+  let sum = AtomicInt::new(0)
+  scope(world, fn(s) {
+    for x in xs {
+      let _ = spawn(s, fn() { let _ = sum.fetch_add(x) })
+    }
+  })
+  sum.load()
+}
+
+async fn threads(world : World, t : Sched) -> Int {
+  t.nap().await
+  let a = in_threads(world, [1, 2, 3].to_imm())
+  t.nap().await
+  a + in_threads(world, [4, a].to_imm())
+}
+
+async fn all(world : World, t : Sched) -> Int {
+  let m = guard_it(t, [1, 2, 3]).await
+  let xs = [7, 8]
+  let mut sum = total(m) + read_it(t, move xs).await
+  sum += rounds(t, Channel::new(4)).await
+  let count = AtomicInt::new(5)
+  sum += callback(t, fn() -> Int { count.fetch_add(1) }).await
+  let ch : Channel[Mutex[Array[Int]]] = Channel::new(4)
+  sum += either(t, ch, true).await * 1000 + either(t, ch, false).await * 1000
+  sum + threads(world, t).await
+}
+
+pub fn main(world : World) -> Int {
+  for every in 0..<4 {
+    let t = Sched::{ parked: [], every, n: 0 }
+    all(world, t, fn(n) { io_println(world, "every " + every.to_string() + ": " + n.to_string()) })
+    t.run()
+  }
+  0
+}

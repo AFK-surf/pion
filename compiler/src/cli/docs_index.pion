@@ -26,11 +26,22 @@ fn docs_index_text() -> String {
   #|@E match pattern,patterns,is,exhaustive §3.3 match, patterns, `is`
   #|`match v { Some(s) if s != "" => 1, _ => 0 }`, exhaustive (`E_NON_EXHAUSTIVE`); `if v is Some(x) { }` binds.
   #|@E ? try,question_mark,error_propagation §3.3 Postfix `?`
-  #|`r?`: `Result[T, E]` in `Result[_, E2]` fn (single-hop `#into` on `E`), `Option[T]` in `Option[_]`. Discarded `Result`: `E_UNHANDLED_RESULT` (`let _ = r`).
+  #|`r?`: `Result[T, E]` in `Result[_, E2]` fn (single-hop `#into` on `E`), `Option[T]` in `Option[_]`, `#try` enum in the same enum (§3.8). Discarded `Result`: `E_UNHANDLED_RESULT` (`let _ = r`).
   #|@E closures closure,lambda,fn_value §3.3 Closures and function values
   #|`fn(x : Int) -> Int { x + 1 }`; `(Int) -> Int`; captures immutable bindings by value, shares a `let mut` and so the `i` of `for i = 0; ...`: `for i in 0..<n` has one a round. Cannot call itself: write a top-level `fn`.
   #|@E tags jsx,element,component,attribute §3.3 `<Tag ... />`
   #|`<Card title="a" n={2} open on_press=>{ save() }>...</Card>` calls `Card(parent, title="a", n=2, open=true, on_press=fn() { save() }, children=fn(p) { ... })`; `in={v}` names another `parent`.
+  #|@E async await,callback,continuation,async_fn §3.8 `async fn`, `async k`, `.await`
+  #|Straight code over callbacks; no future type, no runtime.
+  #|  fn Timer::sleep(self : Timer, ms : Int, async k : () -> Unit) -> Unit { ... } // calls `k` once, now or later
+  #|  async fn load(t : Timer, n : Int) -> Int { t.sleep(5).await; n + 1 }          // is fn load(t, n, k : (Int) -> Unit) -> Unit
+  #|  load(t, 1, fn(r) { ... })                                                     // start it from plain code
+  #|- `.await` only in `async fn` / `async fn(x : T) -> R { ... }` bodies, on a direct async call (`E_ASYNC`). Unmarked callback: `(fn(k) { old(a, k) }).await`.
+  #|- No `mut` parameter; no `Scope`, bare `lock()` or later `move x` across a wait. Retry with a loop, not self-await.
+  #|- A named `Strong` lives at least to the end of its block, maybe until the next wait.
+  #|- More ways out than `Err`: `?` on a `#try` enum (`pionc docs '#try'`).
+  #|@E #try try_enum,exit §3.8 `#try` enums
+  #|`#try enum Exit[X] { Done(X), Failed(String), Stopped }`: `e?` gives the first variant's value and returns the others as they are. Discarding one is `E_UNHANDLED_RESULT`.
   #|@E mut_params mut,inout,mut_self §3.4 `mut` (in-out) parameters
   #|  fn bump(mut c : Counter, by : Int) -> Unit { c.n = c.n + by }
   #|  bump(mut c, 2) // place at `let mut`: x, x.f, a[i]
@@ -241,6 +252,7 @@ fn docs_index_text() -> String {
   #|@E_NOT_SEND A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` state, and a mutex must keep `!Send` values inside the lock.
   #|@E_SCOPE_ESCAPE A `Scope` is only valid until its `scope(world, fn(s) { ... })` callback returns, so it can be passed down but not stored, returned, or captured by a closure that may run later.
   #|@E_USE_AFTER_MOVE A local is used after `move` gave its value away, so another thread or owner may already be changing it.
+  #|@E_ASYNC A rule of `async` code is broken: the message names the rule, and the fix-it says what to write.
   #|@E_UNHANDLED_RESULT A `Result[T, E]` value is silently discarded as a statement.
   #|@E_CAPABILITY_MISSING Calling an IO builtin or `World`-gated function without a `World` capability in scope.
   #|@E_PREBUILT_SELECT No such `[prebuilt.*]` here.
@@ -285,14 +297,14 @@ fn docs_index_text() -> String {
   #|@L_MUTEX_LOCK_UNBALANCED A bare `m.lock()` is not matched by `m.unlock()` / `m.unlock(v)` on every path, is re-locked while held, or is unlocked without holding `m`.
   #|@L_STRING_CONCAT_IN_LOOP A `String` local declared outside a loop is grown with `s = s + e`, `s = e + s` or `s += e` inside it.
   #|@L_RC_STRUCT_CYCLE A write closes a cycle of strong references between heap objects named in one body, so reference counting never frees them (Pion has no cycle collector).
-  #|@L_IGNORED_MUST_CHECK An expression statement drops a must-check value (`Channel::send`'s `Bool`, `Channel::send_via`'s `Int64` or an uncovered `Result`).
+  #|@L_IGNORED_MUST_CHECK An expression statement drops a must-check value (`Channel::send`'s `Bool`, `Channel::send_via`'s `Int64`, or an uncovered `Result` or `#try` enum).
   #|@L_DEBUG_ASSERT_SIDE_EFFECT `--release` drops a write or IO inside `debug_assert`.
   #|@L_UNUSED_RESULT An expression statement or dropped tail computes a pure value with no side effect, so the statement does nothing.
   #|@L_MAP_KEYS_LENGTH Replace built-in `m.keys().length()` with `m.length()` to count Map entries in O(1) without allocating a key array.
   #|@L_BUILTIN_METHOD_SHADOW A `trait` implementation for a built-in type defines a method whose name collides with a built-in method on that type.
   #|@L_REMOVE_FRONT_IN_LOOP Calling `xs.remove(0)` (literal `0`) inside a non-fixed loop on an `Array[T]` declared outside that loop shifts every remaining element on each iteration, costing O(N^2) in total.
   #|@L_LOOP_TRANSIENT_BUFFER A `StringBuilder`, `Array`, or `Map` created empty inside a non-fixed loop body is written and read only inside that iteration without escaping the loop.
-  #|@L_SILENT_TRY_DISCARD A `match` on a `Result` has two or more unguarded arms whose patterns discard the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and whose bodies are all empty (`()` or `{}`).
+  #|@L_SILENT_TRY_DISCARD A `match` on a `Result` (or on a `#try` enum, `SPEC.md` §3.8) has two or more unguarded arms whose patterns discard the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and whose bodies are all empty (`()` or `{}`).
   #|@L_DEBUG_ASSERT_IN_TEST Opt-in (`--rule L_DEBUG_ASSERT_IN_TEST`): `debug_assert` in a test block or `*_test.pion` helper is silently stripped in `--release`.
   #|@E_DUP_DEF A name or definition is declared more than once in the same scope or package (such as duplicate parameters, fields, variants, functions, constants, or user-trait `impl` blocks).
   #|@S cli

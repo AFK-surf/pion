@@ -615,6 +615,7 @@ compiler/
     `#derive(...)` attributes remain unaffected).
 - Keywords: `fn`, `pub`, `struct`, `enum`, `let`, `mut`, `if`, `else`, `match`, `while`, `for`, `in`, `break`, `continue`, `return`, `true`, `false`, `as`, `val`, `move`, `scope`, `spawn`, `debug_assert`, `type`, `import` (and contextual top-level `test` / `bench` and `use` after `pub` (`pub use`, §3.2), plus the contextual statement keyword `bench_loop`, valid only directly inside a `bench` block;
   existing identifiers and functions named `bench` / `bench_loop` keep working).
+  `async` before `fn` or a parameter's name, and `await` after a `.`, are contextual too (§3.8).
 
 ### 3.2 Top-Level Declarations
 ```
@@ -657,6 +658,7 @@ pub use alias::Symbol [as ExportName]   // explicit single-symbol re-export (see
 [pub] fn name(mut p1 : Type1, p2 : Type2) -> RetType { ... }
 // `mut p : T` (also `mut self : Self`/`mut self : T`): second-class in-out parameter (§3.4);
 // call sites pass `mut <place>`: `f(mut x)`, `f(mut s.field)`, `f(mut arr[i])`.
+// `async fn name(...)` and `async k : (R) -> Unit`: code that waits for a callback (§3.8).
 // `move p : T` / `move w~ : T` / `move opt? : T`: the caller hands over a uniquely owned or `Send` value (§3.4), so the body may put it in a `Mutex`.
 
 #![no_io]                                // file-level (alias `#![render_thread]`): every fn / method / impl method #no_io; lowering of `[no_io] enabled = true` (§6)
@@ -729,7 +731,9 @@ impl Name for TypeName {
 // also where a generic function of another package compares (a comparison of a
 // type parameter counts as every `equal` of the package), and the `#into`
 // function that converts an argument or the error of `?`, as if the source called
-// it there; a function returns the error of each `?` in it; `dyn`/FFI/cross-package
+// it there; a function returns the error of each `?` in it; an `async` body (§3.8)
+// calls its callback with what it returns, and an `.await` is a call with a callback,
+// what follows it being run by the function that waits; `dyn`/FFI/cross-package
 // callbacks, and trait methods called by a generic function of another package,
 // follow source order). Cycles in
 // this static dependency graph are rejected at type-check time with
@@ -757,7 +761,7 @@ bench "bench name" {
 }
 ```
 - Optional trailing commas and optional semicolons (newline-terminated statements, matching MoonBit).
-- **Attributes fail closed**: the only declaration attributes are `#derive(...)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import(...)` and `#thread_local` (each also as `#[...]`), and the only file-level inner attributes are `#![no_io]` and `#![render_thread]` (also written `#!no_io`, `#!render_thread`).
+- **Attributes fail closed**: the only declaration attributes are `#derive(...)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#try` (§3.8), `#wasm_import(...)` and `#thread_local` (each also as `#[...]`), and the only file-level inner attributes are `#![no_io]` and `#![render_thread]` (also written `#!no_io`, `#!render_thread`).
   The removed `#verify`, `#verify_opaque`, `#verify impl` and `#![verify]` are `E_VERIFY_REMOVED`, whose `"machine"` edit deletes the attribute (no edit when `(` follows it or its `]` is missing).
   `#any_thread` / `#[any_thread]` is only allowed on bodied `extern "C" fn` declarations (`#![any_thread]`, `#any_thread(...)`, bodyless `extern "C" fn` imports, `pub use`, `import`, end of file, methods, and any other declaration are `E_PARSE`).
   An attribute the compiler would not apply is never ignored: an unknown name without brackets (`#foo`, `#foo(...)`, `#!foo`, `#!foo(...)`;
@@ -916,6 +920,7 @@ bench "bench name" {
   The trait decides which methods have a receiver: an impl method names its first parameter `self` exactly when the trait method does (`E_TRAIT_METHOD_SIGNATURE`;
   no edit, since renaming the parameter alone could leave or rebind the body's uses of the old name), so `Type::m(...)`, `T::m(...)` and `x.m(...)` classify every impl's method alike.
   `into` is not allowed on trait method parameters (`E_TRAIT_METHOD_SIGNATURE`).
+  An `impl` method marks a callback `async` exactly where the trait does, and `async fn` counts as marking its hidden one (`E_TRAIT_METHOD_SIGNATURE`, §3.8).
   As for functions this costs nothing at run time: every call site passes every argument (Native, Wasm32 and `pionc extract-lean` alike).
 - **Which trait a call means**: `x.m(...)` and `Type::m(...)` name no trait, and impls of several traits may give the type of `x`, or `Type`, an `m`.
   A built-in or inherent `m` goes before all of them.
@@ -1172,6 +1177,7 @@ bench "bench name" {
        if the loop exits early via `break` or `return` before reading past `live_len`, no trap occurs.
     4. The lowering to the IR of code generation (`compiler/src/core/llbc.pion`) hoists `nn = length(arr)` before `LSLoop` and keeps the per-iteration `get` inside the loop, for place and non-place iterables alike.
   - Error propagation: postfix `expr?` on `Result[T, E]` (enclosing function returns `Result[_, E2]`, applying a single-hop `#into` conversion when `E != E2`) and `Option[T]` (enclosing function returns `Option[_]`)
+    On a `#try` enum (§3.8), it returns every variant but the first as it is.
   - `match scrutinee { Pat [if guard_cond] => expr, ... }` (supports arbitrarily nested tuple, variant, literal, constant, and wildcard patterns such as `Some((a, b))`, `Ok((a, (b, c)))`, `(Some((a, b)), None)`, `Some((1, b))`, `MATCH`, `pkg::MATCH`;
     bare uppercase `NAME` and two-segment `pkg::NAME` without parentheses resolve as package-level constant patterns when not matching an enum variant — for `Option`/`Result` scrutinees variants always apply, for `enum` scrutinees variants take precedence over same-typed unit-enum constants, and for other concrete scrutinees constant patterns are allowed for `Int`/`Int64`/`UInt`/`UInt64`/`Byte`/`Int8`/`Char`/`Bool`/`String`/`StrView`/unit `enum` while `.NAME`, `NAME()`, `A::B::C`, `Double`/`Float`, `TParam` scrutinees, non-scalar constants, or undefined uppercase names fail closed with `E_TYPE_MISMATCH`;
     constant patterns are treated as refutable non-exhaustive literals (compile-time scalar `Int`/`Byte`/`Char`/`Int8` constants and `UInt` constants in `0..=2147483647` — literals, same-scope constant chains, and `Int` expressions over `+`, `-`, `*`, `|`, `&`, `^`, `<<`, `>>`, and unary `-` — defined in the same compilation unit, or same package in whole-package builds, participate in integer switch lowering: dense Native `jtbl` up to span 256 at >=50% density and BST otherwise or on Wasm32, while cross-unit and cross-package constants load their global symbol to preserve unit-stub CAS isolation);
@@ -1274,6 +1280,7 @@ bench "bench name" {
         There are two exceptions.
         The closure literal written directly as the callback of `scope(world, fn(s2) { ... })` may use the enclosing `Scope`s, because it runs before that `scope` call returns.
         The closure literal of `spawn(s, fn() { ... })` may use `s` itself (named by an identifier, and no other `Scope`), because `scope` waits for that task, so `s` stays valid while it runs.
+      - in `async` code, a parameter, result or callback value that holds one, and a local that does at a `.await` (§3.8).
   - `Channel::new(cap)`, `ch.send(v)`, `ch.recv() -> Option[T]`, `ch.close()`
     - Without an element type from context, `Channel::new(cap)` defaults to `Channel[Int]`.
       The type checker decides it at the first `send`, `try_send`, `recv`, `try_recv` or `recv_timeout`, unless a use at a known type came before (a `Channel[String]` parameter, or `try_drain` into an `Array[String]`).
@@ -1388,6 +1395,7 @@ bench "bench name" {
         from then on it counts as guarded, so what is stored into it later is checked too.
         A function that gets into the guarded value, by itself or in an object, must not reach an object outside the lock that it captured.
         Nor may it use mutable top-level state that is not `Send`, or share a non-`Send` object with `#thread_local` state, as for `Mutex::new`.
+        Nor may it wait (§3.8) for a call that can keep what follows the `.await` in either kind of state, C included: that has what the function was given, and may run after the lock is released.
         Later callbacks call it, so what it returns counts as part of the guarded value and must not be held outside the lock as well: `v.make = fn() { let b = new_bag(); LAST.push(b); b }` is rejected.
         A function that it is given counts as holding part of the guarded value: calling it is legal, and keeping it outside is not.
         What the given function returns is part of the guarded value as well, so nothing from outside may be stored there: `v.fill = fn(f) { f().kids.push(KEPT[0]) }` is rejected.
@@ -1422,6 +1430,8 @@ bench "bench name" {
         A package that has an impl which the asking one does not know, or that imports both, checks that impl, and reports it at the method of the impl or at the import.
         What a function value returns counts as outside the lock, and so does any object it was given, from that call on, unless the function is a closure written inside the callback.
       - *Closures*: a closure that captures a guarded value may be called or passed to a named function, but not stored outside, returned or spawned.
+        An `async` closure (§3.8) can neither capture nor be given a part of the guarded value, or a value that one is stored in, whether it waits or not: what follows a `.await` may run when the lock is released.
+        It counts as a function value that is not written in the callback, and cannot be put into the guarded value there.
         What a parameter of a closure refers to counts as outside the lock, whatever its type: `o.with(fn(b) { b.m = v })` is rejected like `o.m = v`.
         A parameter that is itself a function is what the calls of the closure pass for it, since its type does not say what it captured.
         What the closure does with it, in that call or in a later one, is checked for each of them: after `let h = fn(k : () -> Unit) { q.push(k) }`, `h(fn() { show(n) })` is legal, and `h(fn() { v.clear() })` is rejected.
@@ -1460,8 +1470,10 @@ bench "bench name" {
     in a plain `if` / `while` / `guard` condition it is released before the branch runs, and when `e is P` fails, the temporaries of `e` and everything earlier patterns of the `&&` chain bound are released before the `else` branch runs.
     This covers every value that may keep a `Strong` alive: types that contain one, and closures, `dyn Trait` values and type parameters, which may hide one.
     The step of a C-style `for` still runs before the locals of the body are released.
+    In an `async` body the end of the block is the earliest point, not the exact one (§3.8).
     In a package that uses the handles or imports one that does, the name of a generic instance starts its type arguments with `_ZG` (`observe__mono__ZG_Int`), since its body may hold closures and temporaries of its own: a weak instance of the same name built by another package never mixes bodies with and without these release points.
     There a type argument that may keep a `Strong` alive also gets `_ZH` before its tag (`observe__mono__ZG__ZH_ZD`), so no canonical class mixes them either.
+    Elsewhere such an argument of a function that is `async` or contains an `async` closure gets `_ZK` instead (`hold__mono__ZK_ZO`), since that body keeps values of the type longer than others (§3.8) and its plain closures still differ from those built with the handles.
     Packages that neither use the handles nor import a package that does are compiled exactly as if they did not exist;
     `.pionsig`, `.pionstub` and the per-file stubs of incremental builds record the use as a `// @pion-uses-handles <mask>` comment line.
   - Both types are `!Send`, and since every handle of a cell reads the same unsynchronized block, `move` does not lift that (`E_NOT_SEND`):
@@ -1690,6 +1702,7 @@ bench "bench name" {
     dynamic/indirect runtime calls and generic `impl`-header methods without method-level type parameters are outside this call-site graph.
 - Must-use `Result` & `-> Unit` implicit tail discard: when a function, closure, block, `if`, or `match` arm expects `Unit`, a non-`Result` tail expression is implicitly discarded (with RC release for heap values) so builder chains and side-effect calls do not require `let _ = ...`. An expression statement whose type is `Result[T, E]` and whose value is discarded — any non-tail statement of a block, or the tail statement of a `-> Unit` body, loop, or `test` body — is still a compile-time error (`E_UNHANDLED_RESULT`, fix-it "handle it with `match`, or drop the error with `let _ = ...`", and "or write `?` behind" it in a function that can return the error). `let _ = expr` discards explicitly;
   a block's tail value returned to a non-`Unit` function or branch is not discarded.
+  A value of a `#try` enum (§3.8) is treated the same, except that the fix-it never offers `let _ =`, which would drop an interruption too.
 - A block or list that requires `}`, `)` or `]` must close explicitly, even after a trailing separator.
   A delimiter that is missing or too many is `E_PARSE` where the indentation says that it belongs or does not (§5.1).
 - Nesting budget: the parser recurses at most 256 units deep in one file (`PARSE_NEST_LIMIT`, `compiler/src/core/parser.pion`).
@@ -1808,6 +1821,7 @@ this ABI is part of `PION_COMPILER_ABI_REV` `pionc-v0.17`.
   `f(p=x)` for `move p? : T` checks `x`.
 - **Body**: `p` is a uniquely owned immutable local, so `move p` is accepted once where an owned value is required (`Mutex::new`, `m.set`, `ch.send`, a `spawn` capture, another `move` parameter);
   any alias made before that takes the ownership away as for a local.
+  After a `.await`, no local made before it is owned any more (§3.8).
   It is not owned when a later parameter's default mentions it, or when its type can hide a `Ptr`, a function value or a `dyn Trait`.
 - A `move f : (A) -> R` parameter may be run on several threads: the caller passes a named function or a closure (literal or immutable local bound to one) whose captures are all `Send` (including `move` function parameters and other `Send`-only closures);
   the body may capture `f` inside `spawn` or pass it to another `move` function parameter without `move`.
@@ -1994,6 +2008,162 @@ Ordinary compilation never runs it.
   `--update` rewrites the lock with `status pending`.
   A new lock only records the inputs: it says nothing about whether they build or prove.
   `scripts/test-lean.sh` prints the fingerprint it built, and with `PION_LEAN_STAMP=1` marks a matching lock `status verified`.
+
+### 3.8 `async fn`, `.await` and `#try`
+```
+[pub] async fn name[T](p1 : Type1, w~ : Type2 = def) -> R { ... }     // also `async fn Type::method(self : Type, ...)`
+[pub] fn name(p1 : Type1, async k : (R) -> Unit) -> Unit { ... }      // a callback `.await` can stand for
+
+trait Name { async fn method(self : Self, p1 : Type1) -> R }
+impl Name for TypeName { async fn method(self : TypeName, p1 : Type1) -> R { ... } }
+
+async fn(p1 : Type1) -> R { ... }        // async closure
+name(a).await                            // awaited call; also `x.method(a).await`, `(fn(k) { old_style(a, k) }).await`
+
+#try
+[pub] enum Name[X] { Success(X), Failure1, Failure2(Type1) }          // `expr?` on it
+```
+`.await` writes a callback as straight code.
+There is no future type, no scheduler and no runtime support: an `async fn` is a function that takes a callback, and everything after a wait is the body of that callback.
+`docs/async-await.md` is a tutorial with examples; this section is the rule.
+
+**Declarations.**
+- `async fn f(a : A) -> R` declares the function `fn f(a : A, k : (R) -> Unit) -> Unit`.
+  Its body returns `R`, with `return` and its tail, and `k` receives that value.
+  With `R = Unit`, the callback is `k : () -> Unit`.
+- The hidden callback comes after the last required parameter, before the parameters with a default or a label.
+- It has no name: the body cannot call it, and no diagnostic or query shows one.
+  An interface (`.pionstub`, `.pionsig`) writes it `async _`, which is `E_PARSE` in a source file.
+- `async` is allowed on top-level functions, methods, trait methods and `impl` methods, and on closures.
+  `async fn(p : P) -> R { ... }` has type `(P, (R) -> Unit) -> Unit`.
+  Without `-> R` it returns what a plain closure would (§3.3): what the type wanted where it is given says, or, for one called in place, what is wanted of the `.await`, or else what its body gives.
+  What that leaves unknown (`None`, `[]`) is found where it is for a plain closure in the same place, for one called in place also by a later use (`let xs = (async fn() { [] })().await; xs.push(1)`), or has to be written (`E_MISSING_TYPE`).
+  Here both halves of a `Result` have to be known, also the one that the body never gives (`async fn() { Ok(1) }`), since what an async closure returns is an argument of its callback.
+- An `async fn` takes no `mut` parameter, `mut self` included, since the caller's place may be gone when it resumes.
+  It has no `async` callback of its own, and `main` cannot be `async`.
+  Each of these is `E_ASYNC`.
+- Calling `f(a, fn(r) { ... })` from any code starts it.
+  It runs on the caller's stack up to its first wait that is not answered at once.
+- `async` is a contextual keyword: directly before `fn`, or before a parameter's name, on the same line.
+  `await` is one only after a `.`: a field named `await` can be built (`S::{ await: v }`) but not read or written as `x.await` (`E_ASYNC`).
+
+**`async` callbacks.**
+- `async k : (R) -> Unit` or `async k : () -> Unit` marks a required parameter that the function calls exactly once, now or later.
+  That it does so is the author's promise, not something the compiler proves.
+  A body that never mentions `k` is `E_ASYNC`.
+- Such a function has one `async` callback, without another modifier, returns `Unit` and takes no `mut` parameter (`E_ASYNC`).
+  A closure cannot mark a parameter `async` (`E_PARSE`).
+  The default of a parameter does not use the callback (`E_ASYNC`), since an awaited call has none yet when its defaults are worked out.
+- The callback may be called on another task than the one that made the call.
+  The parts of one async body run one after the other, never at the same time, and never on another thread.
+- An `impl` method marks the callback its trait marks, in the same place (`E_TRAIT_METHOD_SIGNATURE`).
+  `async fn f(a : A) -> R` and `fn f(a : A, async k : (R) -> Unit) -> Unit` are two ways to write one signature, so either implements the other.
+
+**`.await`.**
+- `call.await` is an expression of type `R` (`Unit` for a callback `() -> Unit`).
+  The call takes its other arguments, and infers its types, as one that returns `R` does.
+  Where `R` is `Never` it does not come back, like any call that gives `Never` (§3.3): it can end the `else` of a `guard` or the body of an `async fn` that gives `Never`.
+  It is allowed in the body of an `async fn` or async closure, except in a `match` guard, and does not reach into a plain closure inside that body (`E_ASYNC`).
+- What is awaited is one of these, and anything else is `E_ASYNC`:
+  - a direct call of an `async fn`, or of a function or method with an `async` callback, that leaves the callback out;
+  - a direct call of an async closure, bound by an immutable `let` or written in place: `(async fn() -> R { ... })().await`;
+  - a closure literal that takes the callback and returns `Unit`: `(fn(k) { old_style(a, k) }).await`.
+    When it is not written, the type of `k` comes from what is wanted of the `.await`, or, where that is nothing or `Unit`, from what the literal gives `k`.
+    It is found as for a closure given to a generic call (§3.3): what the literal does not show has to be written, whatever is done later with the awaited value (`(fn(k : (Option[Int]) -> Unit) { k(None) }).await`).
+- A function value of any other origin (a parameter, a field, a `let mut`) is awaited through such a literal, since its type does not say that the callback is called once.
+- An async call with neither `.await` nor an explicit callback is `E_ASYNC` at the call.
+- `.await` binds as tightly as a method call: `f(a).await?` applies `?` to the result.
+- Operands are evaluated left to right, and what was evaluated before a wait keeps its value across it.
+- At most 1,000 waits follow one another on a path through one body, and a closure in it goes on counting where it is written (`E_ASYNC`).
+  What follows a wait is a closure inside the one of the wait before, and code generation goes as deep as they are nested.
+
+**Control flow.**
+- Sequences, `if`, `match`, `&&`, `||`, `while`, `for`, `break`, `continue`, `return` and `?` mean what they mean without waits.
+- A `let` in a loop body is a new variable in each round, also when a closure captures it.
+- A local changes only by the body's own assignments.
+  A call may change anything reachable by reference while it waits.
+- `return`, `break` and the end of the body go on at once, inside the callback that got them there.
+  What a callee still does after it calls its callback therefore comes after that code.
+- **Order in a loop.** While every wait of a round so far was answered at once, the next round begins only after the callee has finished what it does after its answer.
+  In a round that has really waited, a later call that answers at once runs the next rounds, the code after the loop and the function's own callback before its callee goes on.
+  A callee puts what must come before the next round before its callback, not after it.
+- A loop whose waits are all answered at once runs in constant stack.
+  It does not yield to other tasks and does not notice a cancellation, like any loop that never waits.
+  An `async fn` that awaits itself uses stack for each call answered at once, so a retry is written as a loop.
+
+**What may not be held across a wait.**
+- A `Scope` (`E_SCOPE_ESCAPE`), since the function may go on after the `scope` callback that lent it has returned.
+  An `async fn` or async closure has no parameter and no result that holds one, an `async` callback is given none, and no local that holds one is in scope at a `.await`, used after it or not.
+  "Holds" is as in §3.3, so an `Option` or tuple of one is no different.
+- Ownership for `move`: a local made, or a `move` parameter received, before a `.await` cannot be handed over with `move` after it (`E_NOT_SEND`), as a callback cannot give away what it captured.
+  "After" is in the order the code runs in: operands from left to right, the condition of a `guard` before its `else`.
+  A wait in one branch does not count in the other branches;
+  it counts after them, unless the branch leaves by `return`, `break` or `continue` or ends in a call that never comes back (`panic`, `abort`, a function that gives `Never`, awaited if it is `async`).
+  A wait in a loop counts after the loop and in all of its next round, unless the function always leaves between that wait and the end of the round; before a `break` it counts after the loop.
+  A local that a statement of the body itself (not of a branch or loop) assigns as a whole is made there.
+  What a `.await` gives cannot be handed over either (`E_NOT_SEND`), since what answered may still hold it, as with what a callback is called with: wait for `Send` data, and make the value from it.
+  `f(move x).await` hands `x` over before the wait and is allowed.
+  An operand that is evaluated before a `.await` in a later one is in the same position as a local: neither `f(move x, g().await)` nor `Mutex::new(P::{ xs: [1], n: g().await })` gives it away.
+  Bind what is waited for first.
+- A bare `m.lock()` (`L_MUTEX_LOCK_UNBALANCED`, §5.6).
+- A part of a value guarded by a `Mutex` (`E_NOT_SEND`, §3.3): inside a callback of the lock, an `async` closure can neither use one nor be given one.
+  Take what it needs out as `Send` data first, or start it after the callback and lock again after its `.await`.
+  An async function that is in the guarded value itself would be called under the lock and go on without it.
+  Guard `Send` data that says what to call, and call it after the lock is released.
+
+**Release points.** They follow §3.3, with these differences.
+- A named local, parameter or pattern variable of an async body that may keep a `Strong` alive (a type that contains one, a closure, a `dyn Trait` value or a type parameter) lives **at least** to the end of its block, whether or not the code after a wait mentions it.
+  What an async closure captured counts as a local of its body, since the closure itself may be gone once it waits.
+  This holds in every async body, also in a package that uses no handle, since what it is given may hide one, and it holds in `--release` too.
+  A plain closure or function follows the rules of its package for its own locals and parameters, also when an async body holds or calls it.
+  In a package that uses no handle, nothing says when those are dropped.
+- It lives **at most** to the next wait that really waits after its block has ended.
+  Where there is none, it lives until the function has given its result, every call that led there has returned, and the caller has let go of the callback.
+- Between the two, whether it is still alive is not specified.
+  What has to end at a given point is ended by a call, not by the last `Strong` going away.
+- In the body of an `unsafe async fn`, and in an async body that does something `unsafe` (§1), itself or in a closure in it, a wait keeps the named values in scope there, whatever their type, at least to the end of their blocks.
+  An address taken from one of them (`bytes_data_ptr(b)`, `s.as_cstr()`) is then as good after the wait as it is in code that does not wait.
+  A callback written by hand keeps only what it mentions.
+- A value without a name is not kept for a wait, unless the rest of its statement uses it.
+  What a call that is not awaited gives is dropped at once, in every package, if nothing uses it.
+  What a wait gives, and any other value without a name, may live as long as a local whose block ends there: the function awaited may still hold what it answered with.
+- A waiting function holds its locals, so a callback kept by an object that the function itself holds is a reference cycle until the callback is taken out.
+
+**`#try` enums.** `#try` is an attribute of an `enum` (`E_PARSE` elsewhere).
+- The first variant is the success and has at most one value.
+  There is at least one other variant, and none of them mentions a type parameter that the first one uses.
+  Any other shape is `E_ASYNC` at the declaration.
+- `e?` gives the value of the first variant (`Unit` when it has none) and returns any other variant from the enclosing function or closure.
+  That one returns the same enum, whose success type may differ and whose other type arguments may not (`E_TYPE_MISMATCH`).
+  As with `Result`, a closure says so with `-> Name[...]` or by the type wanted where it is given; its body alone does not.
+  There is no `#into` conversion.
+- Its type arguments are inferred like those of any enum, so what a value does not show may have to be written where a `Result` does without (`let r = Failed("e")`, `E_MISSING_TYPE`).
+- A `#try` value may not be discarded silently, like a `Result` (`E_UNHANDLED_RESULT`).
+- `#try` does not depend on `async`: `?` works on such an enum in any function.
+
+**Lowering.**
+- The body is lowered to PIR as if it did not wait, with each awaited call marked by a placeholder argument.
+  One pass (`compiler/src/core/async_lower.pion`), before every other PIR pass and both back ends, replaces the placeholders by closures that hold the rest of the code.
+  Nothing after it knows of `async`, except that what moves code or ends values asks whether it works on a function with an async body.
+  Such a function is never inlined, and nothing that may hold a `Strong` in a name of its own is inlined into one.
+  In it, the end of a block counts as a use of every name that the block binds and that may hold a `Strong`, so the name keeps what it was given until then.
+- Code after an `if` or `match` that waits is emitted once, and all loops that wait share one driver.
+- Outside `--release`, a callback called a second time panics with the position of its `.await`.
+  In release builds the code after that `.await` runs again, which in a loop is one more round.
+- A program without `async` compiles to the same bytes as if the feature did not exist.
+
+**Known limits.**
+- A function that mentions its `async` callback may still not call it on some path.
+  Nothing reports that, and its caller waits forever.
+- An async closure that gives `Unit` takes a `() -> Unit`, which is no `(T) -> Unit`: a generic `f : ((T) -> Unit) -> Unit` does not take it (`E_TYPE_MISMATCH`).
+  Let it give a value, as `true`, or write `fn(k) { ... k(()) }`.
+- Naming what `Weak::upgrade()` gives, in an async body, holds that object across the waits of the block, `self` included.
+  Nothing reports the cycle this can make.
+- An async body is analysed as if it kept every argument.
+  A closure passed to it is therefore allocated on the heap, and what was passed to it cannot be handed over with `move` later (`E_NOT_SEND`), also where the body only reads it.
+- What follows a wait counts as run by the function that waits (§1), also where the answer comes later.
+  A top-level `let` whose initializer starts such a function is therefore `E_CONST_CYCLE` when that code uses the binding itself, though a callback written by hand that is only stored then is accepted.
+- What follows a wait is a closure that holds every name in scope that may keep a `Strong`, so code grows with the number of waits times the number of such names: 20 waits with a `Strong` local each take 11 KB, 200 take 850 KB.
 
 ---
 
@@ -2956,6 +3126,7 @@ Process `argv`, `env_get`, and subprocesses (`CreateProcessW` for `proc_exec*`;
 - Zero-copy data pointers (inline QBE IR, 0 runtime bytes): `str_data_ptr(s : String) -> Ptr` (`s + 8`, NUL-terminated UTF-8), `bytes_data_ptr(b : Bytes) -> Ptr` (`*(b + 16)`), `array_data_ptr(a : Array[T] | FixedArray[T]) -> Ptr` (`*(a + 24)`), and `fixed_array_data_ptr(a : FixedArray[T]) -> Ptr` (`*(a + 24)`, contiguous slots: 1-byte compact slots for `Bool`/`Byte`/`Int8` and `1 B` packed `val struct`s/tuples, 4-byte compact slots for `Int`/`UInt`/`Char`/`Float` and `2..=4 B` packed `val struct`s/tuples, flat inline slots for eligible `> 8 B` / RC-bearing `val struct`s per §4.1 `Array`, and 64-bit slots — including `5..=8 B` packed `val struct`s/tuples and heap object pointers for plain `struct`s — otherwise).
   - **Static temporary-argument guard (`E_TEMP_DATA_PTR`) & slot pinning**: arguments to `*_data_ptr` must be a local variable or parameter, a recursive field-access chain rooted at one (e.g. `x.a.b`), an immortal string literal (for `str_data_ptr`), or a package/imported global constant.
     Passing any temporary expression (concatenation `a + b`, `make().field`, function call return value, array index `arr[i]`, string interpolation) is a compile-time error (`E_TEMP_DATA_PTR`, with a fix-it to bind to a local variable first). When a local binding's slot is passed (directly or via a field chain) to `*_data_ptr` anywhere in its lexical scope (including nested blocks, branches, loops, and expressions, respecting inner-scope shadowing), codegen pins that binding slot through the end of its owning scope, excluding it from Perceus-lite last-use early drop and move-out optimizations.
+    In an `async` body that holds across waits too (§3.8).
   - **`Bool` slots**: every byte C writes into an `Array[Bool]` or a `FixedArray[Bool]` must be `0` or `1`.
     Reads do not check it: with any other byte the program stays memory-safe, but tests of that element may disagree (`if v` against `v == true`), and `v.to_int()` gives the byte.
   - **Remaining caller responsibilities**: `*_data_ptr` returns an untracked raw `Ptr`;
@@ -3320,7 +3491,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_NOT_SEND` (`"maybe"`) — a captured non-`Send` local: wraps its declaration in `Mutex::new(...)` (and its type annotation in `Mutex[...]`), or prefixes the capture with `move` where ownership transfer fits.
     Uses of the binding inside the closure are left as they are and may need a second step (e.g. `with_lock`).
   - `E_UNHANDLED_RESULT` (`"maybe"`) — writes `?` behind the value in a function that can return the error, else `let _ = ` before the statement, which drops the error as well.
-    No `let _ = ` for a `match` arm without braces, where it needs `{ }` round it.
+    No `let _ = ` for a `match` arm without braces, where it needs `{ }` round it, nor for a `#try` enum.
+  - `E_ASYNC` — rules of `async` code and of `#try` declarations (§3.8; fix-its).
+    Only an `.await` of what takes no callback, such as a built-in method, has an edit (`"machine"`), which removes it.
   - `E_CAPABILITY_MISSING` (`"maybe"`) — inserts `world : World` as the first parameter of the enclosing function; its call sites then report the arity and need a second step passing `world`.
   - `E_NO_IO_VIOLATION` — emitted (with no `edits`) when a `#no_io` / `#render_thread` function, `impl` method, or nested closure accepts/references `World` or calls any `World`-gated IO builtin, runtime primitive, `scope`, or library-mode filesystem IO primitive (`fs_mmap_ro`, `fs_write_atomic_bytes`).
   - `E_GUARD_ELSE_NOT_DIVERGE` — emitted (with advisory `fixit`, no semantic-changing `edits`) when a `guard ... else { ... }` block can fall through without diverging.
@@ -3355,6 +3528,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - `--package <name>` belongs to `query types` only, and `--include-tests` belongs to `query types` and `query analyze` only: every other kind refuses them (exit `1`, `{"ok":false,"error":"..."}` under `--json`) rather than ignoring them.
 - `defs`: `{"defs":[{"pkg":"...","name":"...","kind":"fn|struct|enum","pub":true,"file":"...","line":10,"sig":"..."}]}`
 - `sig`: compact `.pionsig` export table in JSON
+  `defs` shows an `async fn` as it is written, and `sig` shows its hidden callback as `async _` (§3.8).
 - `callers`: `{"callers":[{"fn":"...","calls":["..."]}]}` (workspace targets add `"pkg"` to every entry)
 - `deps`: `{"packages":[{"name":"...","deps":["..."],"sig_hash":"..."}]}`
 - `analyze`: `pionc query analyze [--include-tests] [--target <t>] [--locked] [--offline] [--json] <path>` — runs the real `TypeChecker` (in analysis mode, zero overhead on normal `check`/`build`) and exports a typed call graph, functions used as values, struct/enum mutability metadata, closure capture/call records, `extern` declarations, `test`/`bench` blocks, and top-level `let`/`#thread_local` initializers in deterministic declaration order for external static auditors (such as `invar audit`):
@@ -3885,15 +4059,15 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     - **Exemptions & conservatism**: multi-field non-cell lifecycle structs (`owner.cb = ...`, `owner.waiters.push(...)`, `owner.reopen[0] = ...`) and non-constructor call results (`after(10, cb)`) are exempt uniformly across `=`, `[i] =`, and container methods.
       Because the check is flow-insensitive without a fixpoint loop pass, later-drained queues or self-clearing one-shot callbacks are still reported, while loop-carried back-edges or mutable aliases may be missed.
   - `L_REDUNDANT_DISCARD` (`"machine"` edit deleting `let _ = ` or ` |> ignore`;
-    reported only where that edit exists): a statement `let _ = <call>` (no type annotation, initializer an `ECall`/`EMethodCall` whose source starts with a plain identifier/path, no comment inside `let _ =`) or `<expr> |> ignore` (builtin `ignore`, `<expr>` not an identifier, block, `if`, `match`, `scope`, `spawn` or closure) whose discarded value has a checker-recorded, fully resolved static type other than `Never` or an error type, and that is not must-check (`Result`, `Channel::send`, `Channel::send_via`;
+    reported only where that edit exists): a statement `let _ = <call>` (no type annotation, initializer an `ECall`/`EMethodCall` whose source starts with a plain identifier/path, no comment inside `let _ =`) or `<expr> |> ignore` (builtin `ignore`, `<expr>` not an identifier, block, `if`, `match`, `scope`, `spawn` or closure) whose discarded value has a checker-recorded, fully resolved static type other than `Never` or an error type, and that is not must-check (`Result`, a `#try` enum, `Channel::send`, `Channel::send_via`;
     the predicate shared with `L_IGNORED_MUST_CHECK`), and that is not a dead value `L_UNUSED_RESULT` reports (`lint_is_dead_value`: the bare statement would be reported there, so its explicit discard stays and two `--fix` rounds never disagree).
     Expression statements already drop such values, so the discard is redundant.
-    `let _ = <ident>` / `<ident> |> ignore` (used to silence `L_UNUSED_LOCAL`), `let _ : T = ...` (static type assertions) and must-check discards (`Result`, required by `E_UNHANDLED_RESULT`;
+    `let _ = <ident>` / `<ident> |> ignore` (used to silence `L_UNUSED_LOCAL`), `let _ : T = ...` (static type assertions) and must-check discards (`Result` and `#try` enums, required by `E_UNHANDLED_RESULT`;
     `Channel::send` / `Channel::send_via`, required by `L_IGNORED_MUST_CHECK`) are exempt.
     Only non-tail statements are reported, plus tail statements of the blocks the checker checks with no expected type and a dropped tail (`while`/`for`/`bench_loop` bodies and `test` bodies), so the fix never changes a block's type or the expected type a call is checked against (the tail of a `-> Unit` fn body is checked against `Unit`, which can re-bind a generic call's return type). `|> ignore` is removed together with the whitespace before it when `|>` follows code on its line, or as a whole line when `|>` starts the line and nothing but whitespace follows `ignore`;
     any other layout, and a binding named `ignore` anywhere in scope (including `is`-pattern bindings), gets no diagnostic.
   - `L_MUTEX_LOCK_UNBALANCED` (no edit): path-sensitive check (through `if` / `match` / loops, without a fixpoint) of bare `m.lock()` / `m.unlock(...)` on a receiver whose checked type is `Mutex[T]`, keyed by its place (`m`, `self.m`, `p.1`;
-    aliases are not followed). Within one function, method, test or closure body it reports (1) a `return`, `?` or body end reached while a lock taken there is still held, and a `continue` or loop-body end while a lock taken in that iteration is held (the next iteration locks it again;
+    aliases are not followed). Within one function, method, test or closure body it reports (1) a `return`, `?`, `.await` or body end reached while a lock taken there is still held, and a `continue` or loop-body end while a lock taken in that iteration is held (the next iteration locks it again;
     `break` carries the lock out of the loop);
     (2) `m.lock()` / `m.with_lock(...)` / `m.update(...)` / `m.replace(...)` / `m.replace_with(...)` while `m` is already held on that path, including inside a `with_lock` / `update` / `replace_with` callback of the same `m` (self-deadlock: `Mutex` is not reentrant);
     (3) a use of a `let v = m.lock()` binding of a non-`Send` value after `m.unlock(...)` (`m.unlock(v)` itself is fine). Paths ending in `panic` / `abort` / other `Never` calls are not reported;
@@ -3919,7 +4093,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     a loop body starts with no edges and after the loop every drop the body performed is applied to the pre-loop edges.
     Same-field cycles among parameters (`a.next = b; b.next = a`) are therefore not reported (`b` may be `a`). Edges are deduplicated and a body tracks at most 256 of them (later edges are dropped, failing open), so long generated bodies stay linear.
     The fix-it moves the back edge to `Weak[T]` (`Strong::new` + `.downgrade()`).
-  - `L_IGNORED_MUST_CHECK` (no edit): an expression statement, or a tail whose value is dropped (a `-> Unit` function / closure body, a loop or `test` body, an `if` without `else`, branches of a dropped `if` / `match`), whose value is must-check: `ch.send(v)` on a receiver of checked type `Channel[T]` (`false`: the channel is closed and `v` was dropped), `ch.send_via(c_fn_ptr(f), ctx, v)` on such a receiver (non-zero: `v` was not delivered), or any `Result[T, E]` (normally already `E_UNHANDLED_RESULT`). `let _ = <must-check>` and `<must-check> |> ignore` are the explicit discards: the one predicate (`lint_is_must_check_expr`) makes `L_REDUNDANT_DISCARD` skip exactly those, so the two rules are complementary.
+  - `L_IGNORED_MUST_CHECK` (no edit): an expression statement, or a tail whose value is dropped (a `-> Unit` function / closure body, a loop or `test` body, an `if` without `else`, branches of a dropped `if` / `match`), whose value is must-check: `ch.send(v)` on a receiver of checked type `Channel[T]` (`false`: the channel is closed and `v` was dropped), `ch.send_via(c_fn_ptr(f), ctx, v)` on such a receiver (non-zero: `v` was not delivered), or any `Result[T, E]` or `#try` enum (normally already `E_UNHANDLED_RESULT`). `let _ = <must-check>` and `<must-check> |> ignore` are the explicit discards: the one predicate (`lint_is_must_check_expr`) makes `L_REDUNDANT_DISCARD` skip exactly those, so the two rules are complementary.
   - `L_DEBUG_ASSERT_SIDE_EFFECT` (no edit) reports once when either argument of `debug_assert` writes outer state or performs IO that `--release` skips.
     It checks assignments, `mut` arguments, built-in mutations and effectful `World` primitives, following calls up to 16 levels, into the functions and methods of dependency packages (path, git and workspace) too.
     A `World` parameter alone does not imply a write, so read-only queries such as `clock_now_ms`, `fs_exists` and `proc::pid_alive` are allowed.
@@ -3939,6 +4113,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Indexing (`xs[i]`) and the trapping built-ins `code_unit_at` / `slice` / `subview` / `unsafe_to_char` are kept as bounds checks;
     a dropped `f()?`, or an expression containing an assignment, `return`, `break` or `continue`, is never dead.
     A function is pure (`P`) when it has no `mut` or `World` parameter, is not `extern`, calls no `panic` / `abort` / `assert` / `debug_assert`, no function value (any name bound in the body) and no `scope` / `spawn`, writes no global and no object it did not create, and every callee is pure.
+    An `async fn` calls its callback, so it is not pure.
     Writes (`x = v`) are allowed only to a `let` / loop variable in scope at the write;
     field / index writes and mutating built-in methods only on a local declared once in the body, in scope at the write, whose every binding holds a fresh object (a literal, `[]`, `Map([])`, `StringBuilder()`, `xs.copy()`, or the result of a function whose every return value — tail, nested `return`s included — is fresh, `R`).
     User functions shadow the built-in `min` / `max` / `panic` names;
@@ -3955,7 +4130,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     constant trip-count loops, paths followed by unconditional `return`/`break`, non-zero/dynamic indices, and loop-local arrays are exempt.
   - `L_LOOP_TRANSIENT_BUFFER` (no edit): an empty `StringBuilder`, `Array`, or `Map` created inside a non-fixed loop body that is written and read only within that iteration without escaping;
     hoist above the loop and call `reset()`/`clear()` per iteration (`Bytes`, constant trip-count loops, escaping/captured buffers, `return`/`break` paths, and write-only/read-only buffers are exempt).
-  - `L_SILENT_TRY_DISCARD` (no edit): a `match` on a `Result` with two or more unguarded arms discarding the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and having all-empty bodies (`()` or `{}`), silently swallowing errors;
+  - `L_SILENT_TRY_DISCARD` (no edit): a `match` on a `Result` or a `#try` enum with two or more unguarded arms discarding the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and having all-empty bodies (`()` or `{}`), silently swallowing errors;
     handle `Err(e)` explicitly or write `let _ = r` / `r |> ignore`.
   - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
@@ -4238,7 +4413,7 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
 - **`pionc run -e '<code>'` / `pionc run --eval '<code>'` / `pionc run -` (stdin)**: compiles and runs inline Pion code or stdin through the standard QBE + global CAS pipeline (zero interpreter, zero worktree temporary files;
   works with `--release`, `--target wasm32`, and `--profile`, and hits the global CAS on repeated runs). Arguments after `-e <code>` or `-` (with or without `--`) are passed directly to the script via `world_args(world)`. `-e` / `-` cannot be combined with `--package`. `pionc run -` reads stdin up to EOF (capped at 64 MiB, rejecting NUL bytes) so the executed program observes EOF on stdin;
   `pionc run -e` leaves stdin untouched for the program.
-- **Auto-wrapping**: when a `-e` or `-` snippet does not declare a top-level `fn main`, `pionc` hoists any leading top-level declarations (`#![...]`, `#attr`, `import`, `struct`, `enum`, `trait`, `impl`, `extern`, named `fn`) above a synthesized `fn main(world : World) -> Unit { ... }` (keeping any line-1 `#!` shebang at byte 0, keeping `world : World` in scope, and preserving exact 1-based diagnostic line numbers;
+- **Auto-wrapping**: when a `-e` or `-` snippet does not declare a top-level `fn main`, `pionc` hoists any leading top-level declarations (`#![...]`, `#attr`, `import`, `struct`, `enum`, `trait`, `impl`, `extern`, named `fn`, `async fn` or `unsafe fn`) above a synthesized `fn main(world : World) -> Unit { ... }` (keeping any line-1 `#!` shebang at byte 0, keeping `world : World` in scope, and preserving exact 1-based diagnostic line numbers;
   on the first wrapped body line, column numbers are offset by the 33-character `fn main(world : World) -> Unit { ` wrapper prefix, while subsequent lines keep exact line and column;
   snippets that interleave item declarations after executable statements should declare `fn main` explicitly). If the trailing expression has type `String` or implements `.to_string()`, `pionc` auto-prints it via `io_println(world, ...)`;
   other non-`Unit` trailing values (such as `Array`, `Option`, or `Map` without `.to_string()`) evaluate and are discarded unless printed explicitly.
@@ -4986,7 +5161,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   and so does a stub that does not type-check as dependents load it (the package's own imports, `.pionstub` path), which without it every dependent would silently drop for the package's source;
   `PION_STRICT_STUB=1` checks freshly emitted stubs without altering normal CAS keys, so gate runs should use a fresh `PION_CACHE_DIR`.
   Position directives: a `.pionstub` carries a `/*@loc <line> ["<file>"]*/` directive in front of the nodes whose source position non-`--profile` code generation can write:
-  `panic` / `abort` / `assert` / `debug_assert` calls and `debug_assert` statements.
+  `panic` / `abort` / `assert` / `debug_assert` calls, `debug_assert` statements and `.await` (a second answer is reported there).
   In a multi-file package the calls `x.m(...)` and `Type::m(...)` get one too when some type has an `m` from impls of several traits that are not all the package's own.
   Of the positions an importer takes from an upstream's `.pionstub` into non-`--profile` code, code generation is the only reader, through one function (`qbe_resolve_loc`): a node of an upstream stub maps through its directive (a `#derive`-synthesized span through its origin column), and a stub node without one is the compiler error `E_INTERNAL_STUB_LOC`, never its stub line (a lowering-synthesized node without a source span, such as a dead `panic("unreachable")` branch, reads none);
   a node of an upstream read from its sources (cold builds, `--profile`) is named after its most specific owning package root, matching its directive.
@@ -5078,9 +5253,11 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `qsha`/`rsha` are streaming content SHA-256 digests of `qbe_bin` and `rt_lib` via `pion_cli_sha256_file` (`qbe_bin` resolved once: `$PION_QBE` or the default `qbe` as a bare name is looked up in `PATH`, and every `qbe` run uses that same file;
   fail-closed: a file that exists but cannot be read stops the build with `E_CACHE_FP`, one that does not exist becomes `|qbe:absent:<path>` / `|rt:absent:<path>`, under which no `qbe` run or link can produce an entry, and an unreadable linked `libpionrt_simd.a` is `E_CACHE_FP` too)) using the running `pionc` binary's image identity (`pion_cli_self_image_id`: Mach-O `LC_UUID` on macOS, ELF `NT_GNU_BUILD_ID` on Linux, or PE headers + CodeView GUID and age on Windows;
   without a UUID, build ID or CodeView record, hash the executable once per process as `macho:sha256:<hex>`, `proc-exe:sha256:<hex>` or `pe-img:<timestamp>:<image-size>:<checksum>:sha256:<hex>`, retaining the metadata fallback if hashing fails;
-  falling back to `self:<pionc_size>:<pionc_mtime_ms>` only when no image identity is available, plus target assembly policy flags such as `-Wa,-mbig-obj` on `amd64_win`) and `PION_COMPILER_ABI_REV` is currently `pionc-v0.53`.
-  This revision removes `#verify`: signatures and stubs carry no verify marks, and `/ % << >>` have no panic position of their own.
-  Previous revisions include `pionc-v0.52` (escapes the name of a function, method, type or trait that would bring a `__mono_` or a `_M<digit>` of its own into a symbol (§4.1): an object of an earlier revision knows such a function by another name),
+  falling back to `self:<pionc_size>:<pionc_mtime_ms>` only when no image identity is available, plus target assembly policy flags such as `-Wa,-mbig-obj` on `amd64_win`) and `PION_COMPILER_ABI_REV` is currently `pionc-v0.54`.
+  This revision adds `async fn`, `async` callbacks and `.await` (§3.8): an interface marks such a callback `async`, and a function that has one is lowered to closures;
+  what a program without them compiles to is unchanged, with 0 B C runtime delta.
+  Previous revisions include `pionc-v0.53` (removes `#verify`: signatures and stubs carry no verify marks, and `/ % << >>` have no panic position of their own),
+  `pionc-v0.52` (escapes the name of a function, method, type or trait that would bring a `__mono_` or a `_M<digit>` of its own into a symbol (§4.1): an object of an earlier revision knows such a function by another name),
   `pionc-v0.51` (extends wide 3-word `%__sret` to concrete `Result[Option[T], E]` where `Option[T]` uses the 2-word boxed layout and `T` is a non-RC, non-`Unit`, non-view scalar (e.g. `UInt64`, `Int64`, `Double`, `Ptr`, a 5..8 B packed `val struct`, or a single-word packed `Option[Int]`, `Result[Int, Int]`, or `(Int, Int)`) and `E` is non-view, using the layout `[res_tag (0=Ok, 1=Err), opt_tag (0=None, 1=Some), val]` with no `tag == 2` (`None` and `Err` write `0` at `+16`);
   copies from arbitrary `Option[T]` pointers check `opt_tag != 0` before loading `+8` (preventing out-of-bounds reads on 32 B `$pion_none_hdr`), escaping or narrowed paths reuse `qbe_box_inline_opt8`, and non-escaping `Channel::recv` / `Channel::try_recv` / `Channel::recv_timeout` on such element types write directly into stack `Option` slots or 3-word wide stack buffers while `Ok(v)` return forwarding keeps `v` unescaped, with 0 B C runtime delta);
   `pionc-v0.50` (lets the text of a `val struct` function decide who allocates a result that escapes:

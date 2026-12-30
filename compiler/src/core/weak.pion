@@ -695,6 +695,7 @@ fn check_mutex_value(
   if same_guard { return false }
   if !(t is TError) && !is_send_ty(tc, t, []) &&
     !(env.track_unique && (uc_settle_expr(tc, env) || env.last_expr_send_clo)) {
+    note_wait_reason(tc, env, e)
     tc_err(
       tc,
       expr_span(e),
@@ -2381,15 +2382,10 @@ fn region_returns(st : RegionState, r : Option[Int]) -> Unit {
 /// `e`, which is `x?`, may return the error of `x` from the closure too, or what an `#into` function makes
 /// of that: it runs here, like one that is called.
 fn region_try(tc : TypeChecker, env : Env, st : RegionState, x : Expr, e : Expr) -> Unit {
-  let err = match reg_val(tc, env, st, x) {
-    Some(v) => match v.ty {
-      TOption(_) => None
-      TResult(_, t) if reg_is_send(tc, st, t) => None
-      TResult(_, t) => Some(RegVal::{ at: reg_part(v.at), ty: t })
-      // Its type is not settled yet.
-      t => Some(RegVal::{ at: reg_part(v.at), ty: t })
-    }
-    None => None
+  let mut err : Option[RegVal] = None
+  if reg_val(tc, env, st, x) is Some(v) {
+    // (one whose type is not settled yet too)
+    for t in try_failure_tys(tc, v.ty) { if !reg_is_send(tc, st, t) { err = Some(RegVal::{ at: reg_part(v.at), ty: t }); break } }
   }
   let sp = expr_span(e)
   if tc_implicit_call_get(tc, sp, IC_TAG_TRY) is Some(IcTryInto(c)) {
@@ -2462,6 +2458,7 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
       for a in arms { refs.push(reg_of(tc, env, st, a.body)) }
       reg_either(st, refs)
     }
+    EClosure(params, _, body, _) if async_k_index(params) >= 0 => region_async_closure(tc, env, st, params, body)
     EClosure(params, _, body, sp) => {
       let refs : Array[Int] = []
       for name in closure_cached_capture_names(tc, sp, params, body) {
@@ -2537,7 +2534,7 @@ fn region_link_store(
   let held = if held >= 0 { held } else if slot { rhs } else { reg_as(tc, st, rhs, t) }
   if ok { for id in targets { ok = reg_edge(st, id * 8, held) && ok } }
   region_debts(tc, st, expr_span(value))
-  if !ok { region_out_err(tc, st, expr_span(value), rhs / 8, ty_to_string(t)) }
+  if !ok { if locks != 0 && reg_has_async(st, rhs) { async_put_err(tc, value, t) } else { region_out_err(tc, st, expr_span(value), rhs / 8, ty_to_string(t)) } }
   ok
 }
 
@@ -2964,6 +2961,18 @@ fn lg_uses_handles(g : LG) -> Bool {
 }
 
 ///|
+/// Whether code gets the release points below: where handles are in use, and in `async`
+/// bodies, whose locals live as long whoever calls them. Lowering asks this of a body
+/// (`LB.is_async`), and what may move code later of the function it ends up in
+/// (`LFnDef.async_temps`): a plain closure next to an `async` body is not taken apart either.
+fn lg_keeps_releases(g : LG, is_async : Bool) -> Bool {
+  is_async || lg_uses_handles(g)
+}
+
+///|
+fn lb_handles(b : LB) -> Bool { lg_keeps_releases(b.g, b.is_async) }
+
+///|
 /// Scans `t` (as written in package `pkg`) for something that may keep a `Strong`
 /// alive: a `Strong`, or a closure, `dyn Trait` or type parameter that may hide one.
 /// Collects the structs and enums `t` mentions. Inside a declaration type parameters
@@ -3084,14 +3093,14 @@ fn lg_ty_holds_strong(g : LG, t : Ty) -> Bool {
 }
 
 ///|
-/// The variables `s` binds to values that may keep a `Strong` alive.
-fn lg_strong_bindings(g : LG, s : LStmt, temps : Option[Map[String, Bool]]) -> Array[(String, Ty)] {
+/// The variables `s` binds to values that may keep a `Strong` alive, or to any (`all`).
+fn lg_strong_bindings(g : LG, s : LStmt, temps : Option[Map[String, Bool]], all~ : Bool = false) -> Array[(String, Ty)] {
   let out : Array[(String, Ty)] = []
   match s {
     LSLet(n, t, _) | LSIf(_, _, _, n, t) | LSMatch(_, _, _, n, t) =>
-      if n.length() > 0 && lg_ty_holds_strong(g, t) { out.push((n, t)) }
+      if n.length() > 0 && (all || lg_ty_holds_strong(g, t)) { out.push((n, t)) }
     LSCall(n, t, _, args, outs, is_assign, _) => {
-      if !is_assign && n.length() > 0 && lg_ty_holds_strong(g, t) { out.push((n, t)) }
+      if !is_assign && n.length() > 0 && (all || lg_ty_holds_strong(g, t)) { out.push((n, t)) }
       let mut mi = 0
       for a in args { if a is AMut(ae) {
         if mi < outs.length() && (match temps { Some(ts) => ts.contains(outs[mi]); None => true }) && lg_ty_holds_strong(g, l_expr_ty(ae)) { out.push((outs[mi], l_expr_ty(ae))) }
@@ -3101,7 +3110,7 @@ fn lg_strong_bindings(g : LG, s : LStmt, temps : Option[Map[String, Bool]]) -> A
     LSLetTuple(ns, ts, _) => {
       let mut i = 0
       while i < ns.length() && i < ts.length() {
-        if lg_ty_holds_strong(g, ts[i]) { out.push((ns[i], ts[i])) }
+        if all || lg_ty_holds_strong(g, ts[i]) { out.push((ns[i], ts[i])) }
         i = i + 1
       }
     }
@@ -3114,7 +3123,7 @@ fn lg_strong_bindings(g : LG, s : LStmt, temps : Option[Map[String, Bool]]) -> A
 /// Temporaries (and `_` bindings) bound since `mark` that may keep a `Strong` alive.
 fn lb_strong_temps(b : LB, mark : Int) -> Array[(String, Ty)] {
   let out : Array[(String, Ty)] = []
-  if !lg_uses_handles(b.g) {
+  if !lb_handles(b) {
     return out
   }
   let cur = lb_cur(b)
@@ -3138,9 +3147,8 @@ fn lb_emit_releases(b : LB, rel : Array[(String, Ty)]) -> Unit {
 ///|
 /// Drops the temporaries bound since `mark` that may keep a `Strong` alive.
 fn lb_release_temps(b : LB, mark : Int) -> Unit {
-  if lb_diverged(b) {
-    return
-  }
+  // (an `async` body never clears a variable: `async_lower.pion`)
+  if b.is_async || lb_diverged(b) { return }
   let rel = lb_strong_temps(b, mark)
   lb_emit_releases(b, rel)
   let mut i = 0
@@ -3188,7 +3196,7 @@ fn l_else_releasing(code : LCode, rel : Array[(String, Ty)], depth : Int) -> LCo
 /// fails the variables `P` bound (scopes from `depth` on) are out of scope too.
 fn l_then_releasing(b : LB, code : LCode, rel : Array[(String, Ty)], depth : Int) -> LCode {
   match code {
-    LCCond(c, t, e) if lg_uses_handles(b.g) =>
+    LCCond(c, t, e) if lb_handles(b) =>
       LCCond(c, l_then_releasing(b, t, rel, depth), l_else_releasing(e, rel, depth))
     _ => code
   }
@@ -3203,7 +3211,7 @@ fn lb_released_code(
   ty : Ty,
 ) -> Option[LExpr] {
   lb_emit_releases(b, rel)
-  if lg_uses_handles(b.g) {
+  if lb_handles(b) {
     let mut d = depth
     while d < b.scopes.length() {
       let names = b.scopes[d].keys()
@@ -3251,7 +3259,7 @@ fn lb_block_expr(b : LB, stmts : Array[Stmt], ty : Ty) -> Option[LExpr] {
 /// something that may keep a `Strong` alive they move into an `if true { ... }`,
 /// which has its own RC scope; otherwise they stay flattened.
 fn lb_scoped(b : LB, mark : Int, tail : Option[LExpr], ty : Ty) -> Option[LExpr] {
-  if b.aborted || !lg_uses_handles(b.g) || lb_diverged(b) {
+  if b.aborted || !lb_handles(b) || lb_diverged(b) {
     return tail
   }
   let tail_var = match tail {
@@ -3266,10 +3274,11 @@ fn lb_scoped(b : LB, mark : Int, tail : Option[LExpr], ty : Ty) -> Option[LExpr]
     let mut j = 0
     while j < bs.length() && !scoped {
       // The value itself may stay: from here on it is a temporary of the outer
-      // statement, provided nothing after its definition touches it.
+      // statement, provided nothing after its definition touches it. In an `async`
+      // body only names are kept for a wait (`async_lower.pion`): there it needs its own.
       scoped = bs[j].0 != tail_var ||
         b.mut_locals.contains(tail_var) ||
-        !l_is_single_def(cur[i]) ||
+        !l_is_single_def(cur[i]) || b.is_async && !b.temps.contains(tail_var) ||
         l_stmts_touch(cur, i + 1, tail_var)
       j = j + 1
     }
@@ -3365,32 +3374,19 @@ fn lg_block_binds_strong(g : LG, blk : LBlock) -> Bool {
 }
 
 ///|
-fn lg_fn_binds_strong(g : LG, f : LFnDef) -> Bool {
-  if !lg_uses_handles(g) {
-    return false
-  }
-  let mut i = 0
-  while i < f.params.length() {
-    if lg_ty_holds_strong(g, f.params[i].ty) {
-      return true
-    }
-    i = i + 1
-  }
-  lg_block_binds_strong(g, f.body)
+/// Whether a function or closure binds what may keep a `Strong` alive, so that taking it
+/// apart where `lg_keeps_releases` holds would change when that ends.
+fn lg_fn_binds_strong(g : LG, params : Array[LParam], body : LBlock) -> Bool {
+  for p in params { if lg_ty_holds_strong(g, p.ty) { return true } }
+  lg_block_binds_strong(g, body)
 }
 
 ///|
-fn lg_closure_binds_strong(g : LG, clo : LExpr) -> Bool {
+fn pir_keeps_closure(ctx : PirInlineCtx, clo : LExpr) -> Bool {
   match clo {
-    LClosure(params, _, _, body, _, _) if lg_uses_handles(g) => {
-      let mut i = 0
-      while i < params.length() {
-        if lg_ty_holds_strong(g, params[i].1) {
-          return true
-        }
-        i = i + 1
-      }
-      lg_block_binds_strong(g, body)
+    LClosure(params, _, _, body, _, _) if lg_keeps_releases(ctx.lg, ctx.has_async) => {
+      for p in params { if lg_ty_holds_strong(ctx.lg, p.1) { return true } }
+      lg_block_binds_strong(ctx.lg, body)
     }
     _ => false
   }

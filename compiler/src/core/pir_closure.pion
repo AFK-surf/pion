@@ -544,12 +544,12 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : I
 /// Exact shared eligibility gate for HOF `clo_subst` beta-reduction of `ae`
 /// (either an `LClosure` literal or a canonical `LFnRef`) bound to parameter
 /// `pname` in `body`. Guarantees every substituted call will reduce cleanly.
-fn pir_clo_subst_eligible(lg : LG, body : LBlock, pname : String, ae : LExpr) -> Bool {
+fn pir_clo_subst_eligible(ctx : PirInlineCtx, body : LBlock, pname : String, ae : LExpr) -> Bool {
   match ae {
     LFnRef(_, _, TFn(ps, _)) => pir_count_direct_clo_calls_block(body, pname, ps.length()) >= 1
     LClosure(cparams, crty, ccaps, cbody, _, _) => {
       let ncalls = pir_count_direct_clo_calls_block(body, pname, cparams.length())
-      if ncalls < 1 || (ncalls > 1 && pir_block_cost(cbody) > 20) || lg_closure_binds_strong(lg, ae) { return false }
+      if ncalls < 1 || (ncalls > 1 && pir_block_cost(cbody) > 20) || pir_keeps_closure(ctx, ae) { return false }
       match pir_elim_early_returns_from(cbody.stmts, 0, cbody.tail, crty, [0], Map([])) {
         Some(norm_body) => {
           for cc in ccaps {
@@ -568,7 +568,7 @@ fn pir_clo_subst_eligible(lg : LG, body : LBlock, pname : String, ae : LExpr) ->
 /// Returns true iff inlining `cand` at this call site will actually beta-reduce
 /// at least one closure or named-fn argument (prevents cold-path HOF bloat when
 /// `clo_subst` would not fire).
-fn pir_can_hof_beta_reduce_cand(lg : LG, cand : PirInlineCand, args : Array[LArg]) -> Bool {
+fn pir_can_hof_beta_reduce_cand(ctx : PirInlineCtx, cand : PirInlineCand, args : Array[LArg]) -> Bool {
   let params = cand.lfn.params
   if params.length() != args.length() { return false }
   for i, arg in args {
@@ -576,7 +576,7 @@ fn pir_can_hof_beta_reduce_cand(lg : LG, cand : PirInlineCand, args : Array[LArg
       AVal(ae) =>
         match ae {
           LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) =>
-            if pir_clo_subst_eligible(lg, cand.body, params[i].name, ae) { return true }
+            if pir_clo_subst_eligible(ctx, cand.body, params[i].name, ae) { return true }
           _ => ()
         }
       AMut(_) => ()
@@ -593,7 +593,7 @@ fn pir_try_beta_reduce_call(
   ctx : PirInlineCtx, dest : String, ty : Ty, clo : LExpr, args : Array[LArg], is_assign : Bool, out : Array[LStmt],
 ) -> Bool {
   let (cparams, crty, ccaps, cbody) = match clo {
-    LClosure(_, _, _, _, _, _) if lg_closure_binds_strong(ctx.lg, clo) => return false
+    LClosure(_, _, _, _, _, _) if pir_keeps_closure(ctx, clo) => return false
     LClosure(ps, rt, caps, b, _, _) => (ps, rt, caps, b)
     _ => return false
   }
@@ -925,7 +925,7 @@ fn pir_emit_closure_body(
     if cap_boxed.contains(cap.0) { pre_mut_vars.set(cap.0, true) }
   }
   let inl_ctx = PirInlineCtx::{
-    g: g, lg: pe.lg, caller_cost: pir_block_cost(body), next_id: 0, budget_used: 0, stack: [pe.lfn.key], self_fn_key: "",
+    g: g, lg: pe.lg, caller_cost: pir_block_cost(body), next_id: 0, budget_used: 0, stack: [pe.lfn.key], self_fn_key: "", has_async: pe.lfn.async_temps is Some(_),
     used_init: false, root_body: body, root_params: [], root_extra: clo_extra_names, used_names: g.empty_str_bool,
   }
   let inlined_body = pir_opt_inline_block_in(inl_ctx, body, pre_mut_vars, 0, Map([]))
@@ -956,7 +956,7 @@ fn pir_emit_closure_body(
     body: opt_body,
     var_tys: pe.lfn.var_tys,
     var_spans: pe.lfn.var_spans,
-    has_debug_assert: pe.lfn.has_debug_assert,
+    has_debug_assert: pe.lfn.has_debug_assert, async_temps: pe.lfn.async_temps,
   }
   let saved_sres_pool = g.sret_res_pool
   let cpe = pir_new_emit(g, pe.lg, c_lfn, false, true, local_clos, noesc_aggs, mut_vars, Map([]), Map([]), sp, [])

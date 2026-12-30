@@ -1,0 +1,534 @@
+// A named `Strong` lives at least to the end of the block that declares it, and at
+// most to the next wait after that, or to the end of the function's last answer,
+// wherever the waits fall. Each function below reports the objects it makes:
+//   live(w)   still inside the block: must be alive
+//   left(w)   the block has ended: must be gone once a wait has unwound the stack
+// and when everything has answered, every object must be gone.
+
+struct Data { n : Int }
+
+struct Sched {
+  mut parked : Array[() -> Unit]
+  every : Int
+  mut n : Int
+  mut out : String
+  ended : Array[Weak[Data]]
+  all : Array[Weak[Data]]
+}
+
+fn Sched::nap(self : Sched, async k : () -> Unit) -> Unit {
+  self.n = self.n + 1
+  if self.every > 0 && self.n % self.every == 0 { self.parked.push(k) } else { k() }
+}
+
+fn Sched::unwound(self : Sched) -> Unit {
+  for w in self.ended {
+    if w.is_alive() { self.out = self.out + "late " }
+  }
+  self.ended.clear()
+}
+
+fn Sched::step(self : Sched) -> Unit {
+  let k = self.parked.remove(0)
+  k()
+}
+
+fn Sched::run(self : Sched) -> Unit {
+  self.unwound()
+  while self.parked.length() > 0 {
+    self.step()
+    self.unwound()
+  }
+}
+
+fn Sched::see(self : Sched, s : Strong[Data]) -> Weak[Data] {
+  let w = s.downgrade()
+  self.all.push(w)
+  w
+}
+
+fn Sched::live(self : Sched, w : Weak[Data], what : String) -> Unit {
+  if !w.is_alive() { self.out = self.out + "early:" + what + " " }
+}
+
+fn Sched::gone(self : Sched, what : String) -> Unit {
+  if self.all[self.all.length() - 1].is_alive() { self.out = self.out + "kept:" + what + " " }
+}
+
+fn Sched::left(self : Sched, w : Weak[Data]) -> Unit { self.ended.push(w) }
+
+fn mk(n : Int) -> Strong[Data] { Strong::new(Data::{ n: n }) }
+
+// to the end of the function, not to its last mention
+async fn whole(t : Sched) -> Weak[Data] {
+  let s = mk(1)
+  let w = t.see(s)
+  t.nap().await
+  t.live(w, "whole")
+  t.nap().await
+  t.live(w, "whole2")
+  w
+}
+
+async fn param(t : Sched, _unused : Int, s : Strong[Data], o : Option[(Int, Strong[Data])]) -> Unit {
+  let w = s.downgrade()
+  let w2 = match o { Some((_, p)) => p.downgrade(); None => w }
+  t.nap().await
+  t.live(w, "param")
+  t.live(w2, "param in a tuple")
+}
+
+async fn inner(t : Sched, c : Bool) -> Unit {
+  let mut w : Weak[Data] = Weak::empty()
+  if c {
+    let s = mk(2)
+    w = t.see(s)
+    t.nap().await
+    t.live(w, "if")
+  } else {
+    t.nap().await
+  }
+  t.left(w)
+  t.nap().await
+  t.nap().await
+}
+
+async fn rounds(t : Sched) -> Unit {
+  for i in 0..<5 {
+    let s = mk(i)
+    let w = t.see(s)
+    t.nap().await
+    t.live(w, "round")
+    if i == 1 {
+      t.left(w)
+      continue
+    }
+    if i == 3 {
+      t.left(w)
+      break
+    }
+    t.nap().await
+    t.live(w, "round2")
+    t.left(w)
+  }
+  t.nap().await
+}
+
+fn seen(t : Sched) -> Strong[Data] {
+  let s = mk(9)
+  t.see(s)
+  s
+}
+
+// a result that nothing uses ends with its statement, whether a wait follows or not
+async fn ignored(t : Sched) -> Unit {
+  seen(t)
+  t.gone("ignored")
+  t.nap().await
+  seen(t)
+  t.gone("ignored2")
+  let g = fn() -> Unit {
+    seen(t)
+    t.gone("ignored in a closure")
+  }
+  g()
+}
+
+// patterns, a branch's value, reassignment, early return
+async fn moves(t : Sched, o : Option[Strong[Data]], early : Bool) -> Int {
+  match o {
+    Some(s) => {
+      let w = t.see(s)
+      t.nap().await
+      t.live(w, "pattern")
+    }
+    None => ()
+  }
+  let mut cur = if early { t.nap().await; mk(5) } else { t.nap().await; mk(6) }
+  let w1 = t.see(cur)
+  t.nap().await
+  t.live(w1, "branch value")
+  cur = mk(7)
+  let w2 = t.see(cur)
+  t.left(w1)
+  t.nap().await
+  t.live(w2, "assigned")
+  if early { return cur.get().n }
+  t.nap().await
+  t.live(w2, "assigned2")
+  cur.get().n + 1
+}
+
+async fn make(t : Sched, n : Int) -> Strong[Data] {
+  t.nap().await
+  mk(n)
+}
+
+async fn awaited(t : Sched) -> Int {
+  let got = make(t, 4).await
+  let w = t.see(got)
+  t.nap().await
+  t.live(w, "awaited")
+  got.get().n
+}
+
+fn find(t : Sched, n : Int) -> Option[Strong[Data]] {
+  if n > 0 {
+    let s = mk(n)
+    t.see(s)
+    Some(s)
+  } else { None }
+}
+
+async fn matched(t : Sched, n : Int) -> Int {
+  match find(t, n) {
+    Some(s) => {
+      let w = s.downgrade()
+      if n == 2 { return s.get().n }
+      t.nap().await
+      t.live(w, "matched")
+    }
+    None => ()
+  }
+  t.nap().await
+  0
+}
+
+async fn chained(t : Sched, c : Bool) -> Int {
+  if find(t, 3) is Some(s) && c {
+    let w = s.downgrade()
+    t.nap().await
+    t.live(w, "chained")
+    s.get().n
+  } else {
+    t.nap().await
+    t.nap().await
+    0
+  }
+}
+
+fn put(keep : Array[() -> Int], f : () -> Int, said : Bool) -> Bool {
+  keep.push(f)
+  said
+}
+
+// the condition hands `s` to a closure, then says no
+async fn refused(t : Sched, keep : Array[() -> Int]) -> Int {
+  if find(t, 5) is Some(s) && put(keep, fn() { s.get().n }, false) {
+    t.nap().await
+    1
+  } else {
+    t.nap().await
+    2
+  }
+}
+
+async fn said(t : Sched, v : Bool) -> Bool {
+  t.nap().await
+  v
+}
+
+// the condition binds `s`, waits, then says no: the other branch runs after the wait
+async fn refused_late(t : Sched) -> Int {
+  if find(t, 5) is Some(s) && said(t, s.get().n == 0).await {
+    1
+  } else {
+    t.nap().await
+    2
+  }
+}
+
+// only one way out of the branch goes on
+async fn one_way(t : Sched, c : Bool) -> Int {
+  let s = if c { return 0 } else { t.nap().await; mk(6) }
+  let w = t.see(s)
+  t.nap().await
+  t.live(w, "one way")
+  1
+}
+
+// nothing after the waits mentions them
+async fn unused(t : Sched) -> Unit {
+  let got = make(t, 4).await
+  let w1 = t.see(got)
+  t.nap().await
+  t.live(w1, "awaited, unused")
+  let either = if t.n % 2 == 0 { t.nap().await; mk(1) } else { mk(2) }
+  let w2 = t.see(either)
+  t.nap().await
+  t.live(w1, "awaited, unused 2")
+  t.live(w2, "branch value, unused")
+}
+
+// a block gives its own local away: it is alive to the end of the block, whoever drops it then
+async fn given_away(t : Sched) -> Unit {
+  ignore({
+    let s = mk(16)
+    let w = t.see(s)
+    t.nap().await
+    t.live(w, "given away")
+    s
+  })
+  ignore({
+    let s = seen(t)
+    t.live(t.all[t.all.length() - 1], "given away without a wait")
+    s
+  })
+}
+
+// kept by a closure, a trait object, a type parameter: nothing says `Strong` here
+trait Named { fn name(self : Self) -> Int }
+
+struct Holder { s : Strong[Data] }
+
+impl Named for Holder { fn name(self : Holder) -> Int { self.s.get().n } }
+
+fn reader(t : Sched, n : Int) -> (() -> Int, Weak[Data]) {
+  let s = mk(n)
+  let w = t.see(s)
+  (fn() -> Int { s.get().n }, w)
+}
+
+async fn hidden_fn(t : Sched) -> Unit {
+  let (f, w) = reader(t, 8)
+  t.nap().await
+  t.live(w, "closure")
+  let g = f
+  t.nap().await
+  t.live(w, "closure2")
+  let _ = g()
+}
+
+async fn hidden_dyn(t : Sched) -> Unit {
+  let s = mk(9)
+  let w = t.see(s)
+  let d = Holder::{ s: s } as dyn Named
+  dyn_only(t, d, w).await
+}
+
+async fn dyn_only(t : Sched, _d : dyn Named, w : Weak[Data]) -> Unit {
+  t.nap().await
+  t.live(w, "dyn")
+}
+
+async fn generic[T](t : Sched, _x : T, w : Weak[Data]) -> Unit {
+  let _y = _x
+  t.nap().await
+  t.live(w, "type parameter")
+}
+
+async fn hidden_param(t : Sched) -> Unit {
+  let made = [mk(10)]
+  let w = t.see(made[0])
+  generic(t, made, w).await
+  t.nap().await
+  t.live(w, "array")
+}
+
+// a user's closure over a local outlives the function
+async fn hands_out(t : Sched, keep : Array[() -> Int]) -> Unit {
+  let mut s = mk(11)
+  t.see(s)
+  keep.push(fn() -> Int { s.get().n })
+  t.nap().await
+  s = mk(12)
+  let _ = t.see(s)
+}
+
+async fn nested(t : Sched) -> Unit {
+  let outer = mk(13)
+  let w = t.see(outer)
+  let run = async fn(n : Int) -> Int {
+    let own = mk(n)
+    let w1 = t.see(own)
+    for _ in 0..<2 {
+      let each = mk(n)
+      let w2 = t.see(each)
+      t.nap().await
+      t.live(w2, "closure's round")
+      t.live(w1, "closure's local")
+    }
+    t.nap().await
+    t.live(w1, "closure's local 2")
+    n
+  }
+  run(14).await
+  t.live(w, "around the closure")
+}
+
+// `s` belongs to the closure alone, and nobody holds the closure once it waits
+fn owner(t : Sched) -> ((Int, (Int) -> Unit) -> Unit) {
+  let s = mk(15)
+  t.see(s)
+  async fn(n : Int) -> Int {
+    let w = s.downgrade()
+    t.nap().await
+    t.live(w, "captured")
+    t.nap().await
+    t.live(w, "captured 2")
+    n
+  }
+}
+
+async fn captured(t : Sched) -> Int { (fn(k : (Int) -> Unit) { owner(t)(5, k) }).await }
+
+// where a `Strong` lies while a name was given it, too, until all of them hold others
+struct Places {
+  mut s : Strong[Data]
+  xs : Array[Strong[Data]]
+  ps : Array[(Int, Strong[Data])]
+  mut o : Option[Strong[Data]]
+}
+
+/// Puts a new one everywhere.
+fn Places::fill(self : Places, t : Sched) -> Weak[Data] {
+  self.s = mk(17)
+  self.xs.push(self.s)
+  self.ps.push((1, self.s))
+  self.o = Some(self.s)
+  t.see(self.s)
+}
+
+fn Places::get(self : Places) -> Strong[Data] { self.s }
+
+fn Places::find(self : Places) -> Option[Strong[Data]] { self.o }
+
+fn Places::clear(self : Places) -> Unit {
+  self.s = mk(0)
+  self.xs.clear()
+  self.ps.clear()
+  self.o = None
+}
+
+fn glance(_s : Strong[Data]) -> Unit { () }
+
+// nothing reads the `Strong` in `s`, and there is no wait to keep it
+async fn in_tuple(t : Sched, p : Places) -> Unit {
+  let w = p.fill(t)
+  let s = (p.get(), 1)
+  let u = (s, 2)
+  let (_, n) = u
+  p.clear()
+  if n == 2 { t.live(w, "tuple") }
+}
+
+// the name holds what it was given, used again or not
+async fn from_places(t : Sched) -> Unit {
+  let p = Places::{ s: mk(0), xs: [], ps: [], o: None }
+  in_tuple(t, p).await
+  for way in 0..<8 {
+    let w = p.fill(t)
+    if way == 0 {
+      let _s = p.s
+      p.clear()
+      t.live(w, "field")
+    } else if way == 1 {
+      t.nap().await
+      let s = p.xs[0]
+      glance(s)
+      p.clear()
+      t.live(w, "element")
+    } else if way == 2 {
+      let e = p.ps[0]
+      p.clear()
+      if e.0 == 1 { t.live(w, "pair") }
+    } else if way == 3 {
+      for e in p.ps {
+        p.clear()
+        if e.0 == 1 { t.live(w, "each pair") }
+        break
+      }
+    } else if way == 4 {
+      if p.o is Some(_s) {
+        p.clear()
+        t.live(w, "matched")
+        t.nap().await
+      }
+    } else if way == 5 {
+      let s = p.s
+      p.xs.push(s)
+      p.clear()
+      t.live(w, "handed on")
+    } else if way == 6 {
+      let s = p.s
+      let mut o = Some(s)
+      p.clear()
+      o = None
+      if o is None { t.live(w, "handed to a variable") }
+    } else {
+      let o = p.find()
+      p.clear()
+      match o {
+        Some(_) => ()
+        None => ()
+      }
+      t.live(w, "matched by name")
+    }
+    t.left(w)
+    t.nap().await
+    t.nap().await
+  }
+}
+
+/// What is given first is empty, and what goes into it shows only after that: it lets go of that too.
+async fn shown_late(t : Sched, empty : Bool) -> Int {
+  let made = fn(n : Int) { let s = mk(n); t.see(s); s }
+  let xs = (fn(k) { if empty { k([]) } else { k([made(5)]) } }).await
+  let m = (fn(k) { if empty { t.nap(fn() { k((1, Map([]))) }) } else { k((2, Map([(1, made(6))]))) } }).await
+  let ys = (async fn() { if empty { return [] }; t.nap().await; [] })().await
+  let s = made(7)
+  xs.push(s)
+  m.1.set(2, s)
+  ys.push(s)
+  t.nap().await
+  m.0 + xs.length() + m.1.length() + ys[0].get().n
+}
+
+async fn all(t : Sched) -> Int {
+  t.left(whole(t).await)
+  let kept = mk(3)
+  t.see(kept)
+  param(t, 0, mk(3), Some((1, kept))).await
+  inner(t, true).await
+  inner(t, false).await
+  rounds(t).await
+  ignored(t).await
+  let mut sum = moves(t, Some(mk(4)), true).await
+  sum += moves(t, Some(mk(4)), false).await
+  sum += awaited(t).await
+  for n in 0..<3 { sum += matched(t, n).await }
+  sum += chained(t, true).await + chained(t, false).await
+  let asked : Array[() -> Int] = []
+  sum += refused(t, asked).await + asked[0]()
+  sum += refused_late(t).await
+  sum += one_way(t, true).await + one_way(t, false).await
+  unused(t).await
+  given_away(t).await
+  hidden_fn(t).await
+  hidden_dyn(t).await
+  hidden_param(t).await
+  let keep : Array[() -> Int] = []
+  hands_out(t, keep).await
+  sum += keep[0]()
+  nested(t).await
+  sum += captured(t).await
+  from_places(t).await
+  sum += shown_late(t, true).await + shown_late(t, false).await
+  sum
+}
+
+pub fn main(world : World) -> Int {
+  for every in 0..<6 {
+    let t = Sched::{ parked: [], every, n: 0, out: "", ended: [], all: [] }
+    let mut sum = 0
+    all(t, fn(n) { sum = n })
+    t.run()
+    let mut kept = 0
+    for w in t.all {
+      if w.is_alive() { kept += 1 }
+    }
+    let line = "every " + every.to_string() + ": sum " + sum.to_string() + ", " + t.all.length().to_string() + " objects, " + kept.to_string() + " left " + t.out
+    io_println(world, line.trim())
+  }
+  0
+}

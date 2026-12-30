@@ -1,0 +1,2244 @@
+///|
+/// Asserts that `src` has exactly one error, `code` at `line`:`col`.
+fn as_err(label : String, src : String, line : Int, col : Int, code : String) -> Unit {
+  let (_, _, ds) = check_one(src)
+  let js = check_result_to_json(ds)
+  assert_true(ds.length() == 1, label + " expects one diagnostic: " + js)
+  assert_true(ds[0].code == code && ds[0].line == line && ds[0].col == col, label + ": " + js)
+}
+
+///|
+test "async: errors and where they are reported" {
+  as_err(
+    "forgotten `.await`, statement",
+    "async fn f(n : Int) -> Int { n }\n" +
+    "async fn g() -> Int { f(1); 2 }\n",
+    2, 24, "E_ASYNC",
+  )
+  as_err(
+    "forgotten `.await`, operand",
+    "async fn f(n : Int) -> Int { n }\n" +
+    "async fn g() -> Int { let x = f(1) + 1; x }\n",
+    2, 32, "E_ASYNC",
+  )
+  as_err(
+    "forgotten `.await`, plain caller",
+    "async fn f(n : Int) -> Int { n }\n" +
+    "fn g() -> Unit { f(1) }\n",
+    2, 19, "E_ASYNC",
+  )
+  as_err(
+    "forgotten `.await`, method",
+    "struct S { n : Int }\n" +
+    "fn S::get(self : S, async k : (Int) -> Unit) -> Unit { k(self.n) }\n" +
+    "async fn g(s : S) -> Int { let x = s.get(); 1 }\n",
+    3, 37, "E_ASYNC",
+  )
+  as_err(
+    "`.await` outside async",
+    "async fn f(n : Int) -> Int { n }\n" +
+    "fn g() -> Int { f(1).await }\n",
+    2, 21, "E_ASYNC",
+  )
+  as_err(
+    "`.await` in a plain closure of an async body",
+    "async fn f(n : Int) -> Int { n }\n" +
+    "async fn g() -> Int { let h = fn() -> Int { f(1).await }; h() }\n",
+    2, 49, "E_ASYNC",
+  )
+  as_err(
+    "`.await` in a match guard",
+    "async fn f(n : Int) -> Int { n }\n" +
+    "async fn g(a : Int) -> Int { match a { x if f(x).await > 1 => 1; _ => 2 } }\n",
+    2, 49, "E_ASYNC",
+  )
+  as_err(
+    "await of a function that is not marked",
+    "fn f(n : Int, k : (Int) -> Unit) -> Unit { k(n) }\n" +
+    "async fn g() -> Int { f(1).await }\n",
+    2, 27, "E_ASYNC",
+  )
+  as_err(
+    "await of a value",
+    "async fn g(x : Int) -> Int { x.await }\n",
+    1, 31, "E_ASYNC",
+  )
+  as_err(
+    "`async fn main`",
+    "fn g(async k : (Int) -> Unit) -> Unit { k(1) }\n" +
+    "pub async fn main(world : World) -> Int { g().await }\n",
+    2, 1, "E_ASYNC",
+  )
+  as_err("a function without `-> R` that is awaited", "async fn f() { [\"a\"] }\nasync fn g() -> Int { f().await.length() }\n", 1, 14, "E_MISSING_TYPE")
+  as_err(
+    "`main` with a callback",
+    "fn main(world : World, async k : (Int) -> Unit) -> Unit { k(1) }\n",
+    1, 1, "E_ASYNC",
+  )
+  let field = "struct A { mut await : Int }\nfn mk() -> A { A::{ await: 1 } }\n"
+  as_err("field `await` read", field + "fn f(a : A) -> Int { a.await }\n", 3, 23, "E_ASYNC")
+  as_err("field `await` read in an async body", field + "async fn f(a : A) -> Int { a.await }\n", 3, 29, "E_ASYNC")
+  as_err("field `await` of a call", field + "async fn f() -> Int { mk().await }\n", 3, 27, "E_ASYNC")
+  as_err("field `await` written", field + "fn f(a : A) -> Unit { a.await = 4 }\n", 3, 24, "E_ASYNC")
+  let (_, _, ds) = check_one(field + "fn f(a : A) -> Int { a.await }\n")
+  assert_true(ds[0].message.contains("the field `await` of `A`"), ds[0].message)
+  as_err(
+    "`mut self` beside an `async` callback",
+    "struct C { mut n : Int }\n" +
+    "fn C::inc(mut self : C, async k : (Int) -> Unit) -> Unit { self = C::{ n: 1 }; k(1) }\n",
+    2, 11, "E_ASYNC",
+  )
+  as_err("`mut` beside an `async` callback", "fn f(mut n : Int, async k : (Int) -> Unit) -> Unit { n = 1; k(n) }\n", 1, 6, "E_ASYNC")
+  as_err("a result beside an `async` callback", "fn f(async k : (Int) -> Unit) -> String { k(1); \"\" }\n", 1, 1, "E_ASYNC")
+  as_err("`async into`", "fn f(async into k : (Int) -> Unit) -> Unit { k(1) }\n", 1, 6, "E_ASYNC")
+  as_err("`async into` for an `async fn`", "trait P { async fn f(self : Self) -> Int }\nstruct S { n : Int }\nimpl P for S {\n  fn f(self : S, async into k : (Int) -> Unit) -> Unit { k(self.n) }\n}\n", 4, 18, "E_ASYNC")
+  as_err("two `async` callbacks", "fn f(async a : (Int) -> Unit, async b : (Int) -> Unit) -> Unit { a(1); b(1) }\n", 1, 31, "E_ASYNC")
+  as_err("`async fn` with an `async` callback", "async fn f(x : Int, async k : (Int) -> Unit) -> Int { k(x); x }\n", 1, 21, "E_ASYNC")
+  as_err("trait: `mut self`", "trait T { async fn a(mut self : Self) -> Int }\n", 1, 22, "E_ASYNC")
+  as_err("trait: callback type", "trait T { fn a(self : Self, async k : Int) -> Unit }\n", 1, 29, "E_ASYNC")
+  as_err("trait: callback result", "trait T { fn a(self : Self, async k : (Int) -> Int) -> Unit }\n", 1, 29, "E_ASYNC")
+  as_err("trait: a result", "trait T { fn a(self : Self, async k : (Int) -> Unit) -> String }\n", 1, 11, "E_ASYNC")
+  as_err("trait: two callbacks", "trait T { async fn a(self : Self, async k : (Int) -> Unit) -> Int }\n", 1, 35, "E_ASYNC")
+  as_err("awaited literal with two values", "async fn g() -> Int { (fn(k) { k(1, 2) }).await; 1 }\n", 1, 43, "E_ASYNC")
+  as_err(
+    "forgotten `.await`, async closure",
+    "async fn g() -> Int { let f = async fn(x : Int) -> Int { x }; f(5) }\n",
+    1, 64, "E_ASYNC",
+  )
+  as_err("an `async` callback without a name", "fn f(async _ : (Int) -> Unit) -> Unit { () }\n", 1, 6, "E_PARSE")
+  as_err("the hidden callback has no name to call", "async fn f() -> Int { __async_k(1); 2 }\n", 1, 32, "E_TYPE_MISMATCH")
+  as_err("a callback the body never mentions", "fn f(n : Int, async k : (Int) -> Unit) -> Unit { let _ = n }\n", 1, 15, "E_ASYNC")
+  as_err("a callback hidden by a local", "fn f(async k : (Int) -> Unit) -> Unit { let k = fn(n : Int) { let _ = n }; k(1) }\n", 1, 6, "E_ASYNC")
+  as_err("awaited literal that returns a `Result`", "async fn g() -> Int { (fn(k : (Int) -> Unit) -> Result[Int, String] { k(3); Err(\"lost\") }).await }\n", 1, 24, "E_ASYNC")
+  as_err("awaited literal that returns a value", "async fn g() -> Int { (fn(k : (Int) -> Unit) -> Int { k(3); 5 }).await }\n", 1, 24, "E_ASYNC")
+  as_err("awaited literal that returns a `#try` value", "#try enum Exit[X] { Done(X); Cancel }\nasync fn g() -> Int { (fn(k : (Int) -> Unit) -> Exit[Int] { k(3); Exit::Cancel }).await }\n", 2, 24, "E_ASYNC")
+  as_err(
+    "`mut` parameter",
+    "async fn f(mut n : Int) -> Unit { n = n + 1 }\n",
+    1, 12, "E_ASYNC",
+  )
+  as_err(
+    "`async` parameter that is not a callback",
+    "fn f(async k : Int) -> Unit { let _ = k }\n",
+    1, 6, "E_ASYNC",
+  )
+  as_err(
+    "unhandled failure",
+    "#try enum Exit[X] { Done(X); Failed(String) }\n" +
+    "async fn f(n : Int) -> Exit[Unit] { if n > 1 { Exit::Failed(\"big\") } else { Exit::Done(()) } }\n" +
+    "async fn g() -> Int { f(1).await; 2 }\n",
+    3, 23, "E_UNHANDLED_RESULT",
+  )
+  as_err(
+    "`?` in a function that returns something else",
+    "#try enum Exit[X] { Done(X); Failed(String) }\n" +
+    "async fn f(n : Int) -> Exit[Int] { Exit::Done(n) }\n" +
+    "async fn g() -> Int { f(1).await? }\n",
+    3, 33, "E_TYPE_MISMATCH",
+  )
+  as_err(
+    "`#try` enum whose failure mentions the success type",
+    "#try enum Exit[X] { Done(X); Failed(X) }\n",
+    1, 30, "E_ASYNC",
+  )
+  as_err(
+    "result type",
+    "async fn f(n : Int) -> Int { n }\n" +
+    "async fn g() -> String { f(1).await }\n",
+    2, 1, "E_TYPE_MISMATCH",
+  )
+}
+
+///|
+test "async: a syntax error does not hide that the next function is one" {
+  for rest in ["", "pub ", "#no_io\n"] {
+    let src = "fn w(v : Int, async k : (Int) -> Unit) -> Unit { k(v) }\n" +
+      "fn bad(a : Int) -> Int { match a { Int::{ x } => x } }\n" + rest +
+      "async fn f(a : Int) -> Int { w(a).await }\nasync fn g() -> Int { f(1).await }"
+    let (_, json, ds) = check_one(src)
+    assert_true(ds.length() > 0, json)
+    for d in ds { assert_true(d.code == "E_PARSE" && d.line == 2, json) }
+  }
+}
+
+///|
+test "async: a `#try` enum without a fitting first variant is told what it has" {
+  for c in [
+    ("Exit[X] { Done(X) }", "1 variant(s)"),
+    ("Exit[X, Y] { Done(X, Y); Stopped }", "`Done` with 2 values"),
+    ("Exit { Done(Int, Int, Int); Failed(String) }", "`Done` with 3 values"),
+  ] {
+    let (_, _, ds) = check_one("#try enum " + c.0 + "\n")
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_ASYNC", c.0 + ": " + js)
+    assert_eq(ds[0].found, c.1)
+    assert_true(ds[0].fixit.contains("a tuple holds several values"), js)
+  }
+  for ok in ["Exit[X] { Done(X); Stopped }", "Exit { Done; Stopped }", "Exit[X] { Done((X, Int)); Failed(String, Int) }"] {
+    let (_, js, ds) = check_one("#try enum " + ok + "\n")
+    assert_true(ds.length() == 0, ok + ": " + js)
+  }
+}
+
+///|
+test "async: a dropped `#try` enum is offered `?`, never `let _ =`" {
+  let head =
+    "#try enum Exit[X] { Done(X); Failed(String) }\n" +
+    "async fn f() -> Exit[Unit] { Exit::Failed(\"big\") }\n"
+  let (_, _, same) = check_one(head + "async fn g() -> Exit[Int] {\n  f().await\n  Exit::Done(1)\n}\n")
+  let js = check_result_to_json(same)
+  assert_true(same.length() == 1 && same[0].code == "E_UNHANDLED_RESULT" && same[0].edits.length() == 1, js)
+  let e = same[0].edits[0]
+  assert_eq(e.replacement, "?")
+  assert_eq(e.applicability, "maybe")
+  assert_eq((e.line, e.col), (4, 12))
+  // Elsewhere there is nothing safe to write for the author.
+  let (_, _, other) = check_one(head + "async fn g() -> Int {\n  f().await\n  1\n}\n")
+  assert_eq(other.length(), 1)
+  assert_eq(other[0].edits.length(), 0)
+  // In a `match` arm too, and for a value that was not awaited.
+  let (_, _, arm) = check_one(head + "async fn g(b : Bool) -> Unit {\n  match b {\n    true => ()\n    false => f().await\n  }\n}\n")
+  assert_true(arm.length() == 1 && arm[0].code == "E_UNHANDLED_RESULT" && arm[0].edits.length() == 0, check_result_to_json(arm))
+  let (_, _, plain) = check_one("#try enum Exit[X] { Done(X); Failed(String) }\nfn h() -> Exit[Int] { Exit::Done(1) }\nfn g() -> Exit[Int] {\n  h()\n  Exit::Done(1)\n}\n")
+  assert_true(plain.length() == 1 && plain[0].edits.length() == 1 && plain[0].edits[0].replacement == "?", check_result_to_json(plain))
+  // `?` would not compile where the failures of the two types differ.
+  let two = "#try enum Res[X, E] { Done(X); Failed(E) }\nasync fn f() -> Res[Unit, String] { Res::Failed(\"big\") }\n"
+  for c in [("Int, String", 1), ("Int, Int", 0)] {
+    let (_, _, ds) = check_one(two + "async fn g() -> Res[" + c.0 + "] {\n  f().await\n  Res::Done(1)\n}\n")
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_UNHANDLED_RESULT" && ds[0].edits.length() == c.1, js)
+    assert_true(ds[0].fixit.contains("`?`") == (c.1 == 1), js)
+  }
+}
+
+///|
+test "async: awaiting a plain function with default arguments is one error" {
+  for call in ["plain(5)", "plain(5, 6)", "plain(5, 6, 7)", "plain(5, z=7)"] {
+    let (_, _, ds) = check_one("fn plain(x : Int, y : Int = 10, z~ : Int = 1) -> Int { x + y + z }\nasync fn run() -> Int {\n  " + call + ".await\n}\n")
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && ds[0].code == "E_ASYNC", call + ": " + js)
+    if !call.contains("7") { assert_true(ds.length() == 1, call + ": " + js) }
+  }
+}
+
+///|
+test "async: `?` returns a failed `#try` value as it is only where the types agree" {
+  let src =
+    #|#try enum Exit[X] { Done(X); Failed(String); Stopped }
+    #|fn half(n : Int) -> Exit[Int] { if n > 1 { Exit::Done(n / 2) } else { Exit::Failed("odd") } }
+    #|fn same(n : Int) -> Exit[Int] { let h = half(n)?; Exit::Done(h + 1) }
+    #|fn other(n : Int) -> Exit[String] { let h = half(n)?; Exit::Done(h.to_string()) }
+    #|fn[Int] named() -> Exit[Int] { let _ = half(4)?; Exit::Stopped }
+  let cr = check_source_files_full("p_try_same", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let lg = pir_lg_new(cr.tc, true)
+  // The arms of the `?` of `name`, and how many of them return the operand itself.
+  let arms = fn(name : String) -> (Int, Int) {
+    for f in cr.pkg.files {
+      for d in f.decls {
+        if d is DFn(fd) && fd.name == name && cr.tc.fns.get(name) is Some(fi) && pir_lower_fn(lg, cr.tc, fd, fi) is Some(lf) {
+          for st in lf.body.stmts {
+            if st is LSMatch(LVar(v, _), _, xs, _, _) {
+              let mut kept = 0
+              for x in xs {
+                if x.body.stmts.length() == 1 && x.body.stmts[0] is LSReturn(LVar(r, _)) && r == v { kept = kept + 1 }
+              }
+              return (xs.length(), kept)
+            }
+          }
+        }
+      }
+    }
+    panic("no `?` in " + name)
+  }
+  assert_eq(arms("same"), (2, 1))
+  assert_eq(arms("other"), (3, 0))
+  // A type parameter called `Int` is not `Int`.
+  assert_eq(arms("named"), (3, 0))
+}
+
+///|
+test "async: `?` on a `#try` enum is refused where it is on a `Result`" {
+  // Each is written with both: `Rz` is `Result` under another name.
+  let own = fn(s : String) -> String { "#try enum Rz[T, E] { Okz(T); Errz(E) }\n" + s.replace("Result[", "Rz[").replace("Ok(", "Rz::Okz(").replace("Err(", "Rz::Errz(") }
+  let head =
+    #|fn mk() -> Result[Int, Int] { Err(1) }
+    #|fn list() -> Result[Int, Array[Int]] { Err([1]) }
+    #|fn empty[T](n : Int) -> Result[Array[T], Int] { if n > 0 { Ok([]) } else { Err(n) } }
+    #|async fn slow[T](n : Int) -> Result[Array[T], Int] { empty(n) }
+    #|fn stop[T](n : Int) -> Result[T, Int] { Err(n) }
+    #|fn same(v : Array[Int]) -> Result[Array[Int], Int] { Ok(v) }
+    #|fn back(v : Array[Int]) -> Result[Int, Array[Int]] { Err(v) }
+    #|fn any[T](g : () -> T) -> T { g() }
+    #|fn keep[T](x : T) -> T { x }
+    #|async fn held[T](x : T) -> T { x }
+    #|fn fresh(v : Array[Int]) -> Result[Array[Int], Int] { let n = mk()?; Ok([n, v.length()]) }
+    #|fn stale(v : Array[Int]) -> Result[Array[Int], Int] { let a = same(v)?; Ok(a) }
+    #|fn taken(v : Array[Int]) -> Result[Array[Int], Array[Int]] { let n = back(v)?; Ok([n]) }
+    #|fn res(g : () -> Result[Int, Int]) -> Unit { let _ = g() }
+    #|fn int(g : () -> Int) -> Unit { let _ = g() }
+    #|fn unit(g : () -> Unit) -> Unit { g() }
+    #|fn later(g : (Int, (Result[Int, Int]) -> Unit) -> Unit) -> Unit { g(1, fn(_r) { () }) }
+    #|
+  let wrong : Array[String] = []
+  for c in [
+    // A closure that does not say what it returns, or says it, or is asked for it.
+    ("let g = fn() { let v = mk()?; [v] }; let _ = g()", "E_TYPE_MISMATCH"),
+    ("let g = fn() { let v = mk()?; Ok(v) }; let _ = g()", "E_TYPE_MISMATCH"),
+    ("let g = fn(b : Bool) { if b { return mk() }; let v = mk()?; Ok(v) }; let _ = g(true)", "E_TYPE_MISMATCH"),
+    ("let _ = any(fn() { let v = mk()?; v })", "E_TYPE_MISMATCH"),
+    ("let g = fn() -> Result[Int, Int] { let v = mk()?; Ok(v) }; let _ = g()", ""),
+    ("res(fn() { let v = mk()?; Ok(v) })", ""),
+    ("int(fn() { mk()? })", "E_TYPE_MISMATCH"),
+    ("unit(fn() { let _ = mk()? })", "E_TYPE_MISMATCH"),
+    ("let g = async fn() { let v = mk()?; [v] }; g(fn(_v) { () })", "E_TYPE_MISMATCH"),
+    ("let g = async fn() -> Result[Int, Int] { let v = mk()?; Ok(v) }; g(fn(_v) { () })", ""),
+    ("later(async fn(n) { let v = mk()?; Ok(v + n) })", ""),
+    // What is wanted of `e?` says what `e` is.
+    ("let g = fn() -> Result[Int, Int] { let v : Array[Int] = empty(1)?; Ok(v.length()) }; let _ = g()", ""),
+    ("let g = fn() -> Result[Int, Int] { let v = empty(1)?; v.push(1); Ok(v.length()) }; let _ = g()", ""),
+    ("let g = fn() -> Result[Array[Int], Int] { Ok(empty(1)?) }; let _ = g()", ""),
+    ("let g = async fn() -> Result[Int, Int] { let v : Array[Int] = slow(1).await?; Ok(v.length()) }; g(fn(_v) { () })", ""),
+    ("let g = fn() -> Result[Int, Int] { stop(1)?; Ok(1) }; let _ = g()", ""),
+    ("let g = fn() -> Result[Int, Int] { let _ = empty(1)?; Ok(1) }; let _ = g()", "E_MISSING_TYPE"),
+    // What the function returns says what a failure holds.
+    ("let g = fn() -> Result[Int, Option[Int]] { let v : Int = Err(None)?; Ok(v) }; let _ = g()", ""),
+    ("let g = fn() -> Result[Int, Array[Int]] { let v : Int = keep(Err([]))?; Ok(v) }; let _ = g()", ""),
+    ("let g = fn() -> Result[Int, Int] { let v = keep(Ok(2))?; Ok(v) }; let _ = g()", ""),
+    ("let g = async fn() -> Result[Int, Int] { let v = held(Ok(2)).await?; Ok(v) }; g(fn(_v) { () })", ""),
+    ("let g = fn() { let v : Int = Err(None)?; Ok(v) }; let _ : Result[Int, Option[Int]] = g()", "E_TYPE_MISMATCH"),
+    // Only what a failure holds leaves a lock with it.
+    ("let m = Mutex::new([1]); let _ = m.with_lock(fn(v) -> Result[Array[Int], Int] { let a = same(v)?; Ok([a.length()]) })", ""),
+    ("let m = Mutex::new([1]); let _ = m.with_lock(fn(v) -> Result[Array[Int], Int] { let a = same(v)?; Ok(a) })", "E_NOT_SEND"),
+    ("let m = Mutex::new([1]); let _ = m.with_lock(fn(v) -> Result[Int, Array[Int]] { let a = back(v)?; Ok(a) })", "E_NOT_SEND"),
+    // What it returns from an `update` callback goes into the lock.
+    ("let m : Mutex[Result[Int, Array[Int]]] = Mutex::new(Ok(1)); m.update(fn(_v) { let n = list()?; Ok(n + 1) })", ""),
+    ("let m : Mutex[Result[Int, Array[Int]]] = Mutex::new(Ok(1)); let r = list(); m.update(fn(v) { let _ = r?; v })", "E_NOT_SEND"),
+    ("let m : Mutex[Result[Int, Int]] = Mutex::new(Ok(1)); m.update(fn(_v) { let n = mk()?; Ok(n + 1) })", ""),
+    ("let m : Mutex[Result[Array[Int], Int]] = Mutex::new(Ok([1])); m.update(fn(_v) { let n = mk()?; Ok([n]) })", ""),
+    ("let m : Mutex[Result[Int, Option[Int]]] = Mutex::new(Ok(1)); m.update(fn(_v) { let n : Int = Err(None)?; Ok(n) })", ""),
+    // What a function with a `?` makes is its caller's alone where a failure holds nothing that is shared.
+    ("let xs = [1]; let _ : Mutex[Result[Array[Int], Int]] = Mutex::new(fresh(xs)); xs.push(2)", ""),
+    ("let xs = [1]; let _ : Mutex[Result[Array[Int], Int]] = Mutex::new(stale(xs)); xs.push(2)", "E_NOT_SEND"),
+    ("let xs = [1]; let _ : Mutex[Result[Array[Int], Array[Int]]] = Mutex::new(taken(xs)); xs.push(2)", "E_NOT_SEND"),
+  ] {
+    let src = head + "fn f() -> Unit { " + c.0 + " }\n"
+    for s in [src, own(src)] {
+      let (_, js, ds) = check_one(s)
+      if ds.length() != (if c.1 == "" { 0 } else { 1 }) || c.1 != "" && ds[0].code != c.1 { wrong.push(c.0 + ": " + js) }
+    }
+  }
+  // Written with too few or too many type arguments, that is all that is said, whatever is asked of it.
+  for c in [
+    ("x : Rz) -> Unit { let _ = fn() -> Rz[Int, Int] { let v : Int = x?; Rz::Okz(v) } }", "`Rz` expects 2 type arguments, found 0"), ("x : Rz[Int]) -> Rz[Int, Int] { x?; Rz::Okz(1) }", "`Rz` expects 2 type arguments, found 1"),
+    ("x : Rz[Int, Int]) -> Rz { let _ = x?; Rz::Okz(1) }", "`Rz` expects 2 type arguments, found 0"), ("x : Rz[Int, Int]) -> Rz[Int, Int, Int] { let _ = x?; x }", "`Rz` expects 2 type arguments, found 3"),
+    ("x : Flip[Int]) -> Unit { let _ = fn() { let v : Array[Int] = x?; [v] } }", "`Flip` expects 2 type arguments, found 1"),
+  ] {
+    let (_, js, ds) = check_one("#try enum Rz[T, E] { Okz(T); Errz(E) }\n#try enum Flip[E, T] { Okf(T); Errf(E) }\nfn f(" + c.0 + "\n")
+    if ds.length() != 1 || ds[0].message != c.1 { wrong.push(c.0 + ": " + js) }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: `?` gives what the first variant of a `#try` enum holds, whatever that is" {
+  let head =
+    #|#try enum Opt[T, E] { Has(Option[T]); NoHas(E) }
+    #|#try enum Two[A, B, E] { Both((A, B)); NoBoth(E) }
+    #|#try enum Num[E] { Num(Int); NoNum(E) }
+    #|#try enum Fine[E] { Fine; NotFine(E) }
+    #|#try enum List[T, E] { Items(Array[T]); NoItems(E) }
+    #|#try enum One[T, E] { One(T); NoOne(E); Stopped }
+    #|fn keep[X](x : X) -> X { x }
+    #|async fn held[X](x : X) -> X { x }
+    #|
+  let wrong : Array[String] = []
+  for c in [
+    ("Opt[Int, String]", "let x : Option[Int] = Has(None)?; Has(x)", ""), ("Opt[Int, String]", "let x = Has(None)?; Has(x)", ""), ("Opt[Int, String]", "NoHas(\"e\")?; Has(None)", ""), ("Opt[Int, String]", "let x : Int = Has(Some(1))?; Has(Some(x))", "E_TYPE_MISMATCH"),
+    ("Two[Option[Int], Option[Int], String]", "let p : (Option[Int], Option[Int]) = Both((None, None))?; Both(p)", ""), ("Two[Int, Int, String]", "NoBoth(\"e\")?; Both((1, 2))", ""), ("Two[Int, Int, String]", "let p : (Int, Int) = keep(Both((1, 2)))?; Both(p)", ""),
+    ("Num[String]", "let x : Int = Num(1)?; Num(x)", ""), ("Num[String]", "let x = Num(1)?; Num(x)", ""), ("Num[String]", "let x : Int = .Num(1)?; Num(x)", ""), ("Num[String]", "let x : String = Num(1)?; NoNum(x)", "E_TYPE_MISMATCH"), ("Num[String]", "NoNum(1)?; Num(1)", "E_TYPE_MISMATCH"),
+    ("Fine[String]", "Fine?; let u : Unit = Fine?; u; NotFine(\"e\")?; Fine", ""), ("Fine[String]", "let x : Int = Fine?; ignore(x); Fine", "E_TYPE_MISMATCH"),
+    ("List[Int, String]", "let xs : Array[Int] = Items([])?; Items(xs)", ""), ("List[Int, String]", "let xs = Items([1])?; xs.push(2); Items(xs)", ""),
+    // What it gives, or fails with, is known from the function, the name, or the call around it.
+    ("One[Option[Int], String]", "let x = keep(One(None))?; One(x)", ""), ("One[Option[Int], String]", "let x = held(One(None)).await?; One(x)", ""), ("One[Int, Option[Int]]", "let x : Int = keep(NoOne(None))?; One(x)", ""),
+    ("One[Int, String]", "let r = One(1); let x = r?; One(x)", ""), ("One[Int, String]", "let r = One(1); let x : Int = r?; One(x)", ""), ("One[Int, String]", "let r = NoOne(\"e\"); r?; One(1)", ""), ("One[Int, String]", "let r = Stopped; r?; One(1)", ""),
+    ("One[Int, String]", "let r = One(1); r?; ignore(r is Stopped); One(1)", ""), ("One[Int, String]", "let r = NoOne(\"e\"); ignore(r)\n One(1)", "E_MISSING_TYPE"), ("One[Int, Int]", "let r = NoOne(\"e\"); r?; One(1)", "E_MISSING_TYPE"),
+    // What takes no `?` is told with the type that is to be returned.
+    ("One[Int, String]", "let x = 1?; One(x)", "`?` operator requires `One`"), ("Fine[String]", "let x = keep(\"a\")?; NotFine(x)", "apply `?` only to `Fine`, which this function returns"),
+    // What it can never give is refused once, where it is wanted.
+    ("Two[Int, Int, String]", "let s : String = keep(NoBoth(\"e\"))?; NoBoth(s)", "type mismatch in `let s`"), ("Two[Int, Int, String]", "let p : (Int, Int, Int) = held(NoBoth(\"e\")).await?; Both((p.0, p.1))", "type mismatch in `let p`"),
+  ] {
+    let (_, js, ds) = check_one(head + "async fn f() -> " + c.0 + " { " + c.1 + " }\n")
+    if ds.length() != (if c.2 == "" { 0 } else { 1 }) || c.2 != "" && ds[0].code != c.2 && ds[0].message != c.2 && ds[0].fixit != c.2 { wrong.push(c.1 + ": " + js) }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: a closure without `-> R` gives what a plain one would" {
+  let both =
+    #|fn mk(n : Int) -> Result[Int, String] { if n > 0 { Ok(n) } else { Err("no") } }
+    #|trait Sh { fn show(self : Self) -> String }
+    #|struct P { x : Int }
+    #|impl Sh for P { fn show(self : P) -> String { self.x.to_string() } }
+    #|val struct Tens { n : Int }
+    #|#into fn Tens::of(n : Int) -> Tens { Tens::{ n: n * 10 } }
+    #|fn tens(into t : Tens) -> Int { t.n }
+    #|
+  let plain =
+    #|fn any[A, T](f : (A) -> T, a : A) -> T { f(a) }
+    #|fn unit(f : () -> Unit) -> Unit { f() }
+    #|fn int(f : () -> Int) -> Int { f() }
+    #|fn sh(f : () -> dyn Sh) -> String { f().show() }
+    #|
+  let waits =
+    #|async fn any[A, T](f : (A, (T) -> Unit) -> Unit, a : A) -> T { (fn(k) { f(a, k) }).await }
+    #|async fn unit(f : (() -> Unit) -> Unit) -> Unit { (fn(k) { f(k) }).await }
+    #|async fn int(f : ((Int) -> Unit) -> Unit) -> Int { (fn(k) { f(k) }).await }
+    #|async fn sh(f : ((dyn Sh) -> Unit) -> Unit) -> String { (fn(k : (dyn Sh) -> Unit) { f(k) }).await.show() }
+    #|
+  let wrong : Array[String] = []
+  // `@fn` is `fn` or `async fn`, `@.` is nothing or `.await`.
+  for c in [
+    // From the body.
+    ("let f = @fn(n : Int) { n + 1 }; let _ : Int = f(2)@.", ""),
+    ("let f = @fn(n : Int) { n + 1 }; let _ : String = f(2)@.", "E_TYPE_MISMATCH"),
+    ("let f = @fn(n : Int) { let _ = n }; f(2)@.", ""),
+    ("let f = @fn(n : Int) { if n > 1 { return 1 }; 2 }; let _ : Int = f(1)@.", ""),
+    ("let f = @fn(n : Int) { if n > 1 { return \"a\" }; 2 }; let _ = f(1)@.", "E_TYPE_MISMATCH"),
+    ("let f = @fn(n : Int) { if n > 0 { return Some(1) }; None }; let _ : Option[Int] = f(1)@.", ""),
+    ("let f = @fn(n : Int) { if n > 0 { n } else { panic(\"\") } }; let _ : Int = f(1)@.", ""),
+    ("let f = @fn() { fn(n : Int) { n + 1 } }; let g = f()@.; let _ : Int = g(1)", ""),
+    ("let f = @fn() { mk(1) }; f()@.", "E_UNHANDLED_RESULT"),
+    ("let f = @fn() { let a = mk(1)?; Ok(a) }; let _ = f()@.", "E_TYPE_MISMATCH"),
+    ("let f = @fn() { nope }; let _ = f()@.", "E_TYPE_MISMATCH"),
+    ("let _ : Int = (@fn() { 5 })()@.", ""),
+    // From where it goes, or what is wanted of its call.
+    ("let _ : Option[Int] = (@fn() { None })()@.", ""),
+    ("let _ : Result[Int, String] = (@fn(n : Int) { Ok(n) })(1)@.", ""),
+    ("let _ : Int = (@fn() { \"a\" })()@.", "E_TYPE_MISMATCH"),
+    ("let _ : Int = 1 + any(@fn(o : Option[Int]) { match o { Some(n) => n; None => 0 } }, (@fn() { None })()@.)@.", ""),
+    ("let x : Unit = (@fn() { 5 })()@.; x", ""),
+    ("let _ : Option[Never] = (@fn() { None })()@.", ""),
+    ("let _ = tens((@fn() { 5 })()@.)", ""),
+    ("let _ : Int = Some((@fn() { 5 })()@.).unwrap_or((@fn() { \"a\" })()@.)", "E_TYPE_MISMATCH"),
+    ("let _ : Int = any(@fn(n) { n * 2 }, 4)@.", ""),
+    ("let _ : String = any(@fn(n) { n * 2 }, 4)@.", "E_TYPE_MISMATCH"),
+    ("let _ : Array[Int] = any(@fn(_n : Int) { [] }, 4)@.", ""),
+    ("let _ = int(@fn() { \"a\" })@.", "E_TYPE_MISMATCH"),
+    ("let _ = sh(@fn() { P::{ x: 1 } })@.", ""),
+    ("unit(@fn() { let _ = 1 })@.", ""),
+    ("unit(@fn() { mk(1) })@.", "E_UNHANDLED_RESULT"),
+  ] {
+    for s in [both + plain + "fn t() -> Unit { " + c.0.replace("@fn", "fn").replace("@.", "") + " }\n", both + waits + "async fn t() -> Unit { " + c.0.replace("@fn", "async fn").replace("@.", ".await") + " }\n"] {
+      let (_, js, ds) = check_one(s)
+      if ds.length() != (if c.1 == "" { 0 } else { 1 }) || c.1 != "" && ds[0].code != c.1 { wrong.push(c.0 + ": " + js) }
+    }
+  }
+  // A literal that takes the callback gives it what is wanted, or what the callback is first given.
+  for s in [
+    "let _ : Option[Int] = (fn(k) { k(None) }).await", "let _ : Option[Never] = (fn(k) { k(None) }).await", "let _ = tens((fn(k) { k(5) }).await)",
+    "let _ : Int = (fn(k) { k(Some(5)) }).await.unwrap_or(4)", "let _ : Int = Some(4).unwrap_or((fn(k) { k(5) }).await)", "(fn(k) { k(5) }).await",
+  ] {
+    let (_, js, ds) = check_one(both + "async fn t() -> Unit { " + s + " }\n")
+    if ds.length() != 0 { wrong.push(s + ": " + js) }
+  }
+  // Nothing says it, or not all of it: what to write is said, not that there is a callback. (Of a `Result`,
+  // a half that neither the `.await` nor a `?` on it shows is to be written: a name for it does not show it.)
+  for c in [("let f = async fn() { [] }; ignore(f().await)", 1), ("let r = (async fn() { Ok(1) })().await; let _ : Result[Int, String] = r", 1), ("let f = async fn() { Err(1) }; let _ = f().await", 1)] {
+    let (_, js, ds) = check_one("async fn t() -> Unit { " + c.0 + " }\n")
+    if ds.length() != c.1 || ds[c.1 - 1].code != "E_MISSING_TYPE" || ds[c.1 - 1].message.contains("<error>") || !ds[c.1 - 1].fixit.contains("`async fn(...) -> R { ... }`") { wrong.push(js) }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+/// The errors of `impl P for S` (line 3) against `trait P`, as `code@line:col`.
+fn as_impl(tm : String, im : String) -> String {
+  let (_, _, ds) = check_one("trait P { " + tm + " }\nstruct S { n : Int }\nimpl P for S { " + im + " }\n")
+  let out : Array[String] = []
+  for d in ds { out.push(d.code + "@" + d.line.to_string() + ":" + d.col.to_string()) }
+  out.join(" ")
+}
+
+///|
+test "async: an implementation marks the callback its trait marks" {
+  let cb = "(Int) -> Unit"
+  let two = "fn take(self : Self, note : " + cb + ", async k : " + cb + ") -> Unit"
+  let bad = "E_TRAIT_METHOD_SIGNATURE"
+  assert_eq(as_impl(two, "fn take(self : S, note : " + cb + ", async k : " + cb + ") -> Unit { note(1); k(4) }"), "")
+  assert_eq(as_impl(two, "async fn take(self : S, note : " + cb + ") -> Int { note(1); 4 }"), "")
+  // on another parameter, on none, on one too many
+  assert_eq(as_impl(two, "fn take(self : S, async k : " + cb + ", note : " + cb + ") -> Unit { note(1); k(4) }"), bad + "@3:34 " + bad + "@3:59")
+  assert_eq(as_impl(two, "fn take(self : S, note : " + cb + ", k : " + cb + ") -> Unit { note(1); k(4) }"), bad + "@3:56")
+  let one = "fn take(self : Self, k : " + cb + ") -> Unit"
+  assert_eq(as_impl(one, "fn take(self : S, async k : " + cb + ") -> Unit { k(4) }"), bad + "@3:34")
+  assert_eq(as_impl(one, "async fn take(self : S) -> Int { self.n }"), bad + "@3:16")
+  // the two ways to write one signature, either way round
+  // `mut`, `move` or a label on the trait's plain callback is not news about a hidden one
+  for p in ["mut k : ", "move k : ", "k~ : "] {
+    let tm = "fn take(self : Self, " + p + cb + ") -> Unit"
+    assert_eq(as_impl(tm, "async fn take(self : S) -> Int { self.n }"), bad + "@3:16")
+    let (_, _, ds) = check_one("trait P { " + tm + " }\nstruct S { n : Int }\nimpl P for S { async fn take(self : S) -> Int { self.n } }\n")
+    let js = check_result_to_json(ds)
+    assert_true(!js.contains("async.k") && js.contains("the callback of the `async fn`"), js)
+  }
+  let hidden = "async fn take(self : Self, n : Int) -> Int"
+  for p in ["mut k : ", "move k : ", "k~ : "] {
+    let (_, _, ds) = check_one("trait P { " + hidden + " }\nstruct S { n : Int }\nimpl P for S { fn take(self : S, n : Int, " + p + cb + ") -> Unit { k(n) } }\n")
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && !js.contains("async.k"), js)
+  }
+  assert_eq(as_impl(hidden, "fn take(self : S, n : Int, async k : " + cb + ") -> Unit { k(n) }"), "")
+  assert_eq(as_impl(hidden, "async fn take(self : S, n : Int) -> Int { n }"), "")
+  assert_eq(as_impl(hidden, "fn take(self : S, n : Int, k : " + cb + ") -> Unit { k(n) }"), bad + "@3:43")
+}
+
+///|
+test "async: no error names the callback an `async fn` hides" {
+  let src =
+    #|struct S { n : Int }
+    #|async fn f(n : Int, s : String) -> Int { n }
+    #|async fn S::m(self : S, n : Int) -> Int { n }
+    #|async fn g(s : S) -> Int {
+    #|  let _ = f(1).await
+    #|  let _ = f(1, "a", 3).await
+    #|  let _ = f(n=1).await
+    #|  let _ = f("x", "y").await
+    #|  let _ = s.m("q").await
+    #|  s.m(1, fn(x : String) { () })
+    #|  let _ : Int = f
+    #|  f(1, "z", 4)
+    #|  let _ = fn() { async.k }
+    #|  1
+    #|}
+    #|trait T { async fn t(self : Self, n : Int) -> Int }
+    #|impl T for S { async fn t(self : S, n : String) -> Int { 1 } }
+    #|impl T for Int { fn t(self : Int) -> Int { 1 } }
+  let (_, _, ds) = check_one(src)
+  let js = check_result_to_json(ds)
+  assert_true(ds.length() > 10, js)
+  assert_true(!js.contains("async.k"), js)
+  // Nor counts it, nor shows its type.
+  let (_, tj, tds) = check_one("fn same[A](a : A, b : A) -> Int { if a == b { 1 } else { 2 } }\nasync fn g[T](n : Int) -> Int { let o : Option[T] = None; same(o, o) + n }\nasync fn f() -> Int { g(1).await }\n")
+  assert_true(tds.length() == 1 && tds[0].fixit.contains("since `(Int) -> Int` does not mention it"), tj)
+  let bag = "struct Bag { mut n : Int }\nlet SEEN : Array[Bag] = []\nasync fn Bag::take(move b : Bag) -> Int { b.n }\nasync fn Bag::put(move b : Bag, n : Int) -> Int { b.n + n }\n"
+  for c in [("take()", "`Bag::take(move b)`"), ("put(1)", "`Bag::put(move b, ...)`")] {
+    let (_, mj, mds) = check_one(bag + "async fn f() -> Int { let b = Bag::{ n: 1 }; SEEN.push(b); b." + c.0 + ".await }\n")
+    assert_true(mds.length() == 1 && mds[0].fixit.contains("call " + c.1), mj)
+  }
+}
+
+///|
+test "async: a hint that writes a call out waits for it" {
+  let head = "struct S { n : Int }\nasync fn S::load(self : S, n : Int, by~ : Int, at? : Int) -> Int { let _ = at  n + by }\nfn S::old(self : S, async k : (Int) -> Unit) -> Unit { k(1) }\nasync fn may(p? : Int) -> Int { p.unwrap_or(0) }\nfn run[T](f : ((T) -> Unit) -> Unit) -> Unit { f(fn(_) { () }) }\n"
+  for c in [
+    ("s.load", "`load` is a method: call it, `s.load(n, by=by).await`, or pass on `async fn(n, by) { s.load(n, by=by).await }`"),
+    ("s.old", "`old` is a method: call it, `s.old().await`, or pass on `async fn() { s.old().await }`"),
+    ("may(p?=4).await", "write `p=...`: `p?=` hands on a value that is an `Option` already"),
+    ("run(async fn() { let _ = s.old().await })", "pass a value of type `((T) -> Unit) -> Unit`; an async closure that gives `Unit` calls back with nothing: let it give a value, as `true`"),
+    // The hidden callback is no name to suggest.
+    ("asynck", "declare `asynck` before use"),
+  ] {
+    let (_, js, ds) = check_one(head + "async fn f(s : S) -> Unit { let _ = " + c.0 + " }\n")
+    assert_true(ds.length() == 1 && ds[0].fixit == c.1, c.0 + ": " + js)
+  }
+  // A method that takes no value is called by its path. That edit is certain where the call waits, or need not, and all else is there.
+  for c in [("make().await", "make().await", "machine"), ("make()", "make().await", "maybe"), ("make(1).await", "make().await", "maybe"), ("make(1)", "make().await", "maybe"), ("plain()", "plain()", "machine"), ("plain().await", "plain()", "maybe"), ("one(1).await", "one(...).await", "maybe")] {
+    let (_, js, ds) = check_one(head + "async fn S::make() -> S { S::{ n: 1 } }\nfn S::plain() -> S { S::{ n: 1 } }\nasync fn S::one(n : Int) -> S { S::{ n: n } }\nasync fn f(s : S) -> Unit { let _ = s." + c.0 + " }\n")
+    let ok = ds.length() == 1 && ds[0].fixit == "call it by path: `S::" + c.1 + "`" && ds[0].message.ends_with("(it has no parameters)") == !c.1.contains("...")
+    assert_true(ok && ds[0].edits.length() == 1 && ds[0].edits[0].applicability == c.2, c.0 + ": " + js)
+  }
+  // A plain function can only pass it on; what it is told to write compiles, also where the type is asked for.
+  let (_, js, ds) = check_one(head + "fn f(s : S) -> Unit { let _ = s.load }\n")
+  assert_true(ds.length() == 1 && ds[0].fixit == "`load` is a method: pass on `async fn(n, by) { s.load(n, by=by).await }`, or call it in an async body: `s.load(n, by=by).await`", js)
+  as_ok("passed on", head + "fn f(s : S) -> Unit { let _ : (Int, Int, (Int) -> Unit) -> Unit = async fn(n, by) { s.load(n, by=by).await }; let _ : ((Int) -> Unit) -> Unit = async fn() { s.old().await } }\n")
+  let mut got = ""
+  match parse_source("m.pion", "fn f(d~ : (Int, () -> Unit) -> Unit = async fn(v) { g(v).await }) -> Unit { d(1, fn() { () }) }").file.decls[0] {
+    DFn(fd) => got = format_fn_sig(fd)
+    _ => ()
+  }
+  assert_eq(got, "fn f(d~: (Int, () -> Unit) -> Unit = async fn(v) { g(v).await }) -> Unit")
+}
+
+///|
+test "async: what other languages write is told how it is written here" {
+  let head =
+    #|async fn add(x : Int, y : Int) -> Int { x + y }
+    #|async fn may(x : Int, y : Int) -> Result[Int, String] { Ok(x + y) }
+    #|fn half(x : Int, y : Int) -> Result[Int, String] { Ok(x / y) }
+    #|struct S { n : Int }
+    #|async fn S::add(self : S, x : Int, y : Int) -> Int { self.n + x + y }
+    #|
+  for c in [
+    ("let _ = await add(1, 2)", "`.await` stands behind the call: `f(x).await`"),
+    ("let _ = async { 1 }", "a function or closure is `async`, no block: `async fn() -> T { ... }`"),
+    // What stands behind a `|>` is called as a whole, unless it is a call.
+    ("let _ = n |> add(2).await", "`x |> f(...).await` calls what `f(...).await` gives: write `(x |> f(...)).await`"),
+    ("let _ = n + 1\n    |> may(2).await?", "`x |> f(...).await?` calls what `f(...).await?` gives: write `(x |> f(...)).await?`"),
+    ("let _ = n |> S::{ n: 1 }.add(2).await", "`x |> f(...).await` calls what `f(...).await` gives: write `(x |> f(...)).await`"),
+    ("let _ = n |> half(2)?", "`x |> f(...)?` calls what `f(...)?` gives: write `(x |> f(...))?`"),
+    ("let _ = (add(1, 2).await)(n)", "call a function or closure value"),
+    ("let _ = n |> 1", "call a function or closure value"),
+  ] {
+    let (_, js, ds) = check_one(head + "async fn f(n : Int) -> Result[Int, String] { " + c.0 + "; Ok(1) }\n")
+    let mut told = 0
+    for d in ds { if d.fixit == c.1 { told += 1 } }
+    assert_true(told == 1, c.0 + ": " + js)
+  }
+  as_ok("a function that a wait gives", "async fn twice() -> (Int) -> Int { fn(n) { n * 2 } }\nasync fn f(n : Int) -> Int { (n |> twice().await) + (twice().await)(n) }\n")
+  // The order that Rust has.
+  let rust = "pub async  unsafe fn load(n : Int) -> Int { n }\ntrait Tr { async unsafe fn go(self : Self) -> Int }\nimpl Tr for Int { async unsafe fn go(self : Int) -> Int { unsafe { load(self).await } } }\n"
+  let (_, js, ds) = check_one(rust)
+  assert_true(ds.length() == 3 && ds[0].line == 1 && ds[0].col == 5 && ds[0].fixit == "write `unsafe async fn`", js)
+  let mended = apply_edits(rust, "test.pion", all_edits(ds))
+  assert_eq(mended, rust.replace("async  unsafe", "async unsafe").replace("async unsafe", "unsafe async"))
+  as_ok("the order it is given", mended)
+}
+
+///|
+test "async: a missing method is shown as it is written" {
+  let (_, js, ds) = check_one(
+    #|trait G {
+    #|  async fn greet(self : Self, n : Int) -> Int
+    #|  fn old(self : Self, async k : (Int) -> Unit) -> Unit
+    #|}
+    #|struct A { id : Int }
+    #|impl G for A {}
+    #|struct B { id : Int }
+    #|impl G for B {
+    #|  async fn greet(self : B, n : Int) -> String { n.to_string() }
+    #|  fn old(self : B, async k : (String) -> Unit) -> Unit { k("") }
+    #|}
+  )
+  let want = ["async fn greet(A, Int) -> Int", "fn old(A, async (Int) -> Unit) -> Unit", "async fn greet(B, Int) -> Int", "fn old(B, async (Int) -> Unit) -> Unit"]
+  assert_true(ds.length() == want.length(), js)
+  for i in 0..<want.length() { assert_true(ds[i].expected == want[i], want[i] + ": " + js) }
+  assert_eq(ds[2].found, "async fn greet(B, Int) -> String")
+}
+
+///|
+test "async: a parameter's default has no callback" {
+  let two = "fn two(f : (Int) -> Unit) -> Int { let _ = f; 2 }\n"
+  as_err("after it", two + "fn f(async k : (Int) -> Unit, b~ : Int = two(k)) -> Unit { k(b) }\n", 2, 31, "E_ASYNC")
+  as_err("in a closure", two + "fn f(async k : (Int) -> Unit, b~ : Int = two(fn(n) { k(n + 1) })) -> Unit { k(b) }\n", 2, 31, "E_ASYNC")
+  as_err("method", "struct S { x : Int }\nfn S::f(self : S, async k : (Int) -> Unit, b~ : Int = { let _ = k; 1 }) -> Unit { k(b) }\n", 2, 44, "E_ASYNC")
+  as_ok("another `k`", two + "fn f(async k : (Int) -> Unit, b~ : Int = two(fn(k) { let _ = k })) -> Unit { k(b) }\n")
+  as_ok("another parameter", "fn f(a : Int, async k : (Int) -> Unit, b~ : Int = a + 1) -> Unit { k(b) }\n")
+}
+
+///|
+test "async: a forgotten `.await` is seen by the type of an argument" {
+  // `opt(x)` may give `x` for `n`, and lack its `.await`, or for the callback.
+  let head =
+    #|struct S { x : Int, cb : (Int) -> Unit }
+    #|let LIMIT : Int = 7
+    #|fn num() -> Int { 1 }
+    #|fn cb() -> (Int) -> Unit { fn(_n) { () } }
+    #|async fn opt(n : Int = 1) -> Int { n }
+    #|fn mid(a : Int, async k : (Int) -> Unit, b : Int = 1) -> Unit { k(a + b) }
+    #|
+  let wrong : Array[String] = []
+  for call in ["opt(num())", "opt(s.x)", "opt(xs[0])", "opt(LIMIT)", "opt(-s.x)", "opt(if s.x > 1 { 1 } else { 2 })", "mid(1, num())", "mid(1, s.x)"] {
+    let (_, js, ds) = check_one(head + "fn f(s : S, xs : Array[Int]) -> Unit {\n  let _ = xs\n  " + call + "\n}\n")
+    if ds.length() != 1 || ds[0].code != "E_ASYNC" || ds[0].line != 9 || ds[0].col != 6 || js.contains("-> Unit") { wrong.push(call + ": " + js) }
+  }
+  for call in ["opt(s.cb)", "opt(cb())", "opt(if s.x > 1 { s.cb } else { cb() })", "mid(1, s.cb)", "mid(1, cb(), 4)", "opt(s.cb, 2)"] {
+    let (_, js, ds) = check_one(head + "fn f(s : S) -> Unit {\n  " + call + "\n}\n")
+    if ds.length() != 0 { wrong.push(call + ": " + js) }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: a forgotten `.await` is one error, whatever is around the call" {
+  let head =
+    #|struct C { x : Int }
+    #|trait Tr { async fn tr(self : Self, a~ : Int, b? : Int) -> Int; async fn by(self : Self, f~ : (Int) -> Int, b? : Int) -> Int }
+    #|fn num() -> Int { 1 }
+    #|fn cb() -> (Int) -> Unit { fn(_n) { () } }
+    #|fn conv() -> (Int) -> Int { fn(n) { n } }
+    #|fn C::conv(self : C) -> (Int) -> Int { fn(n) { n + self.x } }
+    #|fn C::cb(self : C) -> (Int) -> Unit { fn(_n) { ignore(self.x) } }
+    #|fn id[T](x : T) -> T { x }
+    #|fn list() -> Array[() -> Unit] { [] }
+    #|fn maybe() -> Option[() -> Unit] { None }
+    #|fn pair() -> (Int, () -> Unit) { (1, fn() { () }) }
+    #|async fn opt(n : Int = 1) -> Int { n }
+    #|async fn req(n : Int) -> Int { n }
+    #|async fn two(a : Int, b : Int) -> Int { a + b }
+    #|async fn to_fn(f : (Int) -> Int = fn(n) { n }) -> Int { f(1) }
+    #|async fn to_list(xs : Array[() -> Unit] = []) -> Int { xs.length() }
+    #|async fn to_maybe(o : Option[() -> Unit] = None) -> Int { if o is None { 0 } else { 1 } }
+    #|async fn to_pair(p : (Int, () -> Unit) = (1, fn() { () })) -> Int { p.0 }
+    #|fn before(async k : (Int) -> Unit, f : (Int) -> Int) -> Unit { k(f(1)) }
+    #|fn mid(a : Int, async k : (Int) -> Unit, b : Int) -> Unit { k(a + b) }
+    #|async fn C::go(self : C, n : Int) -> C { C::{ x: self.x + n } }
+    #|
+  let wrong : Array[String] = []
+  let missed = fn(body : String, n : Int) {
+    let (_, js, ds) = check_one(head + "fn f(c : C, d : dyn Tr) -> Unit { " + body + " }\n")
+    let mut good = ds.length() == n
+    for d in ds { if d.code != "E_ASYNC" || !d.message.contains("never runs what follows it") { good = false } }
+    if !good { wrong.push(body + ": " + js) }
+  }
+  // An argument that holds a function, or is one of another kind, is no callback.
+  for c in [
+    "to_fn(conv())", "to_list(list())", "to_maybe(maybe())", "to_pair(pair())", "before(conv())", "d.tr(num(), None)", "d.tr(c.x, None)",
+    "to_fn(c.conv())", "to_fn(if c.x > 1 { conv() } else { c.conv() })", "to_fn(fn(n : Int) -> Int { n + 1 })", "d.by(fn(n : Int) -> Int { n }, None)",
+  ] { missed("let _ = " + c, 1) }
+  // What it gives is not known, so nothing else is said about it.
+  for c in [("req(1 + num())", 1), ("opt(1 + num())", 1), ("opt(num())", 1), ("two(num(), req(2))", 2), ("req(req(num()))", 2), ("opt(opt(num()))", 2), ("c.go(num()).x", 1), ("c.go(1).go(num()).x", 1)] {
+    missed("let n : Int = " + c.0 + "; let _ = n + 1", c.1)
+  }
+  for c in [
+    "to_fn(cb())", "to_list(cb())", "to_maybe(fn(_n) { () })", "to_pair(cb(), pair())", "before(cb(), conv())", "d.tr(cb(), a=1)", "d.tr(cb(), a=1, b=2)", "mid(1, cb(), 2)",
+    "to_fn(c.cb())", "to_fn(id(cb()))", "to_fn(if c.x > 1 { cb() } else { c.cb() })", "to_fn(fn(_n : Int) -> Unit { () })", "to_fn(fn(n : Int) -> Never { panic(n.to_string()) })", "to_fn(cb(), conv())", "d.by(cb(), f=conv())", "mid(1, c.cb(), 2)",
+  ] {
+    let (_, js, ds) = check_one(head + "fn f(c : C, d : dyn Tr) -> Unit { ignore(c); " + c + " }\n")
+    if ds.length() != 0 { wrong.push(c + ": " + js) }
+  }
+  // The callback is there, and something else is not.
+  let (_, js, ds) = check_one(head + "fn f() -> Unit { mid(1, cb()) }\n")
+  if ds.length() != 1 || ds[0].code == "E_ASYNC" { wrong.push(js) }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: a callback written after a parameter with a default is shown where it goes" {
+  let head =
+    #|async fn conn(host : String, port : Int = 80) -> Int { host.length() + port }
+    #|async fn work(n : Int = 1) -> Unit { let _ = n }
+    #|async fn each(f : (Int) -> Int = fn(n) { n }, g : (Int) -> Int = fn(n) { n }) -> Int { f(g(1)) }
+    #|struct C { n : Int }
+    #|async fn C::go(self : C, by : Int = 1, at~ : Int = 2) -> Int { self.n + by + at }
+    #|
+  let wrong : Array[String] = []
+  for c in [
+    ("conn(\"a\", 80, fn(_r) { () })", "conn(host, fn(r) { ... }, port)"), ("conn(\"a\", 80, on)", "conn(host, fn(r) { ... }, port)"), ("work(2, fn() { () })", "work(fn() { ... }, n)"),
+    ("c.go(3, fn(_r) { () })", "x.go(fn(r) { ... }, by)"), ("C::go(c, 3, fn(_r) { () })", "C::go(self, fn(r) { ... }, by)"), ("c.go(3, fn(_r) { () }, at=1)", "x.go(fn(r) { ... }, by)"),
+  ] {
+    let (_, js, ds) = check_one(head + "fn f(c : C, on : (Int) -> Unit) -> Unit { " + c.0 + " }\n")
+    if ds.length() != 1 || ds[0].code != "E_ASYNC" || !ds[0].message.contains(" goes before `") || !ds[0].fixit.contains("write `" + c.1 + "`") { wrong.push(c.0 + ": " + js) }
+  }
+  for c in ["conn(\"a\", fn(_r) { () }, 80)", "conn(\"a\", on)", "work(fn() { () }, 2)", "c.go(fn(_r) { () }, 3, at=1)", "each(on, fn(n) { n })", "each(on, fn(n) { n }, fn(n) { n })"] {
+    let (_, js, ds) = check_one(head + "fn f(c : C, on : (Int) -> Unit) -> Unit { " + c + " }\n")
+    if ds.length() != 0 { wrong.push(c + ": " + js) }
+  }
+  // Beside one too many it is two errors, and where only labeled ones come after it, none of its own.
+  for c in [("conn(\"a\", 80, 99, fn(_r) { () })", "2"), ("c.go(1, 2, on)", "1"), ("work(1, 2, 3, fn() { () })", "1")] {
+    let (_, js, ds) = check_one(head + "fn f(c : C, on : (Int) -> Unit) -> Unit { " + c.0 + " }\n")
+    if ds.length() != 2 || ds[0].code != "E_ASYNC" || !ds[1].message.starts_with("too many positional arguments") || ds[1].expected != c.1 + " positional arg(s)" { wrong.push(c.0 + ": " + js) }
+  }
+  for c in ["lab(1, 2, 3, on)", "lab(1, 2, 3, fn(_r) { () })"] {
+    let (_, js, ds) = check_one(head + "fn lab(a : Int = 1, b : Int = 2, async k : (Int) -> Unit, c~ : Int = 3) -> Unit { k(a + b + c) }\nfn f(on : (Int) -> Unit) -> Unit { " + c + " }\n")
+    if ds.length() == 0 || js.contains("E_ASYNC") { wrong.push(c + ": " + js) }
+  }
+  // Where nothing comes after it, what is wrong is the number of arguments.
+  for c in ["one(1, 2, on)", "w.wait(1, 2, on)", "d.wait(1, 2, on)"] {
+    let (_, js, ds) = check_one(head + "async fn one(n : Int) -> Int { n }\ntrait W { fn wait(self : Self, by~ : Int, async k : (Int) -> Unit) -> Unit }\nimpl W for C { async fn wait(self : C, by~ : Int) -> Int { by } }\nfn f(w : C, d : dyn W, on : (Int) -> Unit) -> Unit { " + c + " }\n")
+    if ds.length() == 0 || js.contains("E_ASYNC") { wrong.push(c + ": " + js) }
+  }
+  let (_, js, ds) = check_one(head + "async fn f() -> Int { conn(port=1).await }\n")
+  if ds.length() != 1 || ds[0].message != "missing required argument `host` in call to `conn`" { wrong.push(js) }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: `#no_io` does not take the callback of an async function for its `World`" {
+  let head = "#no_io\n"
+  as_err("result", head + "async fn f(w : World) -> World { w }\n", 2, 12, "E_NO_IO_VIOLATION")
+  as_err("closure", head + "fn f(w : World) -> Unit { let _ = async fn() -> World { w } }\n", 2, 6, "E_NO_IO_VIOLATION")
+  as_err("written out", head + "fn f(k : (World) -> Unit) -> Unit { let _ = k }\n", 2, 6, "E_NO_IO_VIOLATION")
+}
+
+///|
+test "async: an automatic edit changes the same text as in a plain function" {
+  let fixed = fn(src : String) -> String {
+    let (_, _, ds) = check_one(src)
+    apply_edits(src, "test.pion", all_edits(ds))
+  }
+  let wrong : Array[String] = []
+  for src in [
+    // The return type as written, and the one that is missing.
+    "fn f(a : Array[Int]) -> Int { a.push(1) }", "fn f() -> Array[Int] { 1 }", "struct S { x : Int }\npub fn S::f(self : S, n : Int) -> String { self.x + n }",
+    "fn f(a : Array[Int]) { a.length() }", "fn f() { [1] }", "fn f(n : Int) { let _ = n }",
+    // A first parameter, alone or before others.
+    "fn f() -> Unit { io_println(world, \"a\") }", "fn f(n : Int) -> Int { io_println(world, \"a\"); n }",
+  ] {
+    let (plain, got) = (fixed(src), fixed(src.replace("fn ", "async fn ")))
+    if plain == src || got != plain.replace("fn ", "async fn ") { wrong.push(got + "  (want " + plain + ")") }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: arguments are counted as the caller writes them" {
+  let head =
+    #|struct S { x : Int }
+    #|async fn zero() -> Int { 1 }
+    #|async fn two(a : Int, b : Int) -> Int { a + b }
+    #|async fn named(a : Int, b~ : Int = 2) -> Int { a + b }
+    #|fn plain(async k : (Int) -> Unit, n : Int) -> Unit { k(n) }
+    #|fn mid(a : Int, async k : (Int) -> Unit, b : Int, c : Int = 3) -> Unit { k(a + b + c) }
+    #|fn show(n : Int) -> Unit { () }
+    #|async fn gen[T](x : T, n : Int) -> (T, Int) { (x, n) }
+    #|async fn S::one(self : S, n : Int) -> Int { n }
+    #|trait Tr { async fn tr(self : Self, n : Int) -> Int }
+    #|impl Tr for S { async fn tr(self : S, n : Int) -> Int { n } }
+    #|
+  let wrong : Array[String] = []
+  // Each is told as the same call of a plain function is, in the same place and with the same edits.
+  let plain = fn(src : String) -> String { src.replace("async fn", "fn").replace("async k : (Int) -> Unit, ", "").replace(") -> Unit { k(", ") -> Int { (").replace(".await", "") }
+  for c in [
+    "two()", "two(1)", "two(1, 2, 3)", "two(1, 2, 3, 4)", "two(nope)", "zero(1)", "named()", "named(1, 2)", "named(b=1)", "named(1, 2, 3)", "named(1, c=2)", "plain()", "plain(1, 2)",
+    "mid()", "mid(1)", "mid(1, 2, 3, 4)", "mid(c=1)", "mix(1, 2)", "mix(\"a\", 2)", "mix(1, \"a\")", "mix(1, 2, \"a\")", "mix(1, \"a\", 2, 3)",
+    "gen()", "gen(1)", "gen([1], 2, 3)", "s.one()", "s.one(1, 2)", "S::one(s)", "s.tr()", "s.tr(1, 2)", "d.tr()", "d.tr(1, 2)", "h()", "h(1, 2)", "h(\"a\", 2)", "two(two(1), 2)",
+    // With a name in it.
+    "zero(m=1)", "zero(1, m=2)", "two(m=1)", "two(1, m=2)", "two(1, 2, m=3)", "two(1, 2, 3, m=4)", "two(m=1, 1, 2, 3, 4)", "named(1, 2, c=3)", "plain(1, m=2)", "plain(1, 2, m=3)", "mid(1, d=2)", "mid(1, 2, d=3)",
+    "mid(1, 2, 3, 4, d=5)", "mix(1, m=2)", "mix(1, \"a\", 2, 3, m=4)", "gen(1, 2, 3, m=4)", "s.one(1, 2, m=3)", "S::one(s, 1, 2, m=3)", "s.tr(1, 2, m=3)", "d.tr(1, 2, m=3)", "h(1, 2, m=3)",
+  ] {
+    let src = head + "fn mix(a : Int, s : String, async k : (Int) -> Unit, b : Int) -> Unit { k(a + b + s.length()) }\nasync fn f(s : S, d : dyn Tr) -> Unit {\n  let h = async fn(n : Int) -> Int { n }\n  let _ = " + c.replace("two(1),", "two(1).await,") + ".await\n  let _ = h\n}\n"
+    let (_, js, ds) = check_one(src)
+    let (_, want, _) = check_one(plain(src))
+    if ds.length() == 0 || js != want { wrong.push(c + ": " + js + "\n  plain: " + want) }
+  }
+  let (_, cj, cds) = check_one(head + "async fn f() -> Unit { let _ = (async fn(n : Int) -> Int { n })().await }\n")
+  if cds.length() != 1 || cds[0].message != "closure expects 1 argument(s), found 0" { wrong.push(cj) }
+  let head = head + "fn same[T](a : T, async k : (T) -> Unit, b : T) -> Unit { k(b) }\n"
+  // The same count beside a missing `.await`.
+  for c in ["two(1)", "h()", "s.one()"] {
+    let (_, js, ds) = check_one(head + "async fn f(s : S) -> Unit {\n  let h = async fn(n : Int) -> Int { n }\n  " + c + "\n  let _ = h\n}\n")
+    if ds.length() != 2 || ds[0].code != "E_ASYNC" || !ds[1].message.contains(if c == "two(1)" { "expects 2 argument(s), found 1" } else { "expects 1 argument(s), found 0" }) { wrong.push(c + ": " + js) }
+  }
+  // Which argument has another type: `%k` goes before the labeled ones, or between two.
+  for c in [("named(1, b=\"x\")", "`b`"), ("named(\"x\")", "1"), ("plain(\"x\")", "1"), ("mid(\"x\", 1)", "1"), ("mid(1, \"x\")", "2"), ("mid(1, 2, \"x\")", "3"), ("same(1, \"x\")", "2"), ("gen(1, \"x\")", "2")] {
+    let (_, js, ds) = check_one(head + "async fn f() -> Unit { let _ = " + c.0 + ".await }\n")
+    if ds.length() != 1 || !ds[0].message.starts_with("argument " + c.1 + " type mismatch") { wrong.push(c.0 + ": " + js) }
+  }
+  // A missing `.await` where the callback is not the last parameter, and a callback that is there.
+  let near = fn(call : String) -> (String, Array[Diagnostic]) {
+    let (_, js, ds) = check_one(head + "fn f(s : S, h : (Int) -> Unit, n : Int) -> Unit {\n  " + call + "\n}\n")
+    (js, ds)
+  }
+  for c in ["mid(1, 2)", "mid(1, n)", "mid(1, n + 1)", "mid(1, 2, 3)", "mid(1, n, c=3)", "plain(1)", "plain(n)", "same(1, 2)", "same(\"a\", \"b\")", "named(1, b=2)"] {
+    let (js, ds) = near(c)
+    if ds.length() != 1 || ds[0].code != "E_ASYNC" { wrong.push(c + ": " + js) }
+  }
+  for c in ["mid(1, h, 2)", "mid(1, show, 2, 3)", "mid(1, fn(x) { h(x) }, n)", "plain(h, 1)", "same(1, show, 2)", "named(1, h, b=2)"] {
+    let (js, ds) = near(c)
+    if ds.length() != 0 { wrong.push(c + ": " + js) }
+  }
+  for c in ["mid(1, h)", "mid(1, show)", "mid(1, fn(x) { h(x) })", "plain(h)", "same(1, h)"] {
+    let (js, ds) = near(c)
+    if ds.length() == 0 || js.contains("E_ASYNC") { wrong.push(c + ": " + js) }
+  }
+  let (_, dj, dds) = check_one("trait Dup { async fn dup(self : Self) -> Self }\nfn f(d : dyn Dup) -> Unit { () }\n")
+  if dds.length() == 0 || !dds[0].message.ends_with("method `dup` returns `Self`") { wrong.push(dj) }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: awaiting what takes no callback is one error with its edit" {
+  let wrong : Array[String] = []
+  for c in ["m.keys()", "m.contains(\"a\")", "m.set(\"a\", 1)", "xs.push(1)", "xs.length()", "xs[0].to_string()", "l.with_lock(fn(v) { v + 1 })", "AtomicInt::new(1)", "Map::new()", "xs\n    .length()"] {
+    let body = "async fn f(m : Map[String, Int], xs : Array[Int], l : Mutex[Int]) -> Unit {\n  let _ = m\n  let _ : "
+    let ty = match c { "m.keys()" => "Array[String]"; "m.contains(\"a\")" => "Bool"; "xs.length()" | "xs\n    .length()" | "l.with_lock(fn(v) { v + 1 })" => "Int"; "xs[0].to_string()" => "String"; "AtomicInt::new(1)" => "AtomicInt"; "Map::new()" => "Map[Int, Int]"; _ => "Unit" }
+    let src = body + ty + " = " + c + ".await\n}\n"
+    let (_, js, ds) = check_one(src)
+    let one = ds.length() == 1 && ds[0].code == "E_ASYNC" && ds[0].message.contains(" cannot be awaited: it takes no callback, ")
+    if !one || apply_edits(src, "test.pion", all_edits(ds)) != src.replace(".await", "") { wrong.push(c + ": " + js) }
+  }
+  let (_, tj, tds) = check_one("async fn may() -> Result[Int, Int] { Ok(1) }\nasync fn f() -> Result[Int, Int] { Ok(may()?.await) }\n")
+  if !(tds.length() > 0 && tds[tds.length() - 1].fixit.contains("`f(...).await?`")) { wrong.push(tj) }
+  // A function that takes one without saying that it calls it once is told how to wait for it.
+  let head =
+    #|struct S { on : (Int) -> Int; later : (Int, (Int) -> Unit) -> Unit }
+    #|trait Tr { fn tr(self : Self) -> Int; async fn wait(self : Self, n : Int) -> Int }
+    #|impl Tr for S { fn tr(self : S) -> Int { 1 }  async fn wait(self : S, n : Int) -> Int { n } }
+    #|fn S::m(self : S, n : Int) -> Int { n }
+    #|fn two(a : Int, b : Int) -> Int { a + b }
+    #|fn old(n : Int, k : (Int) -> Unit) -> Unit { k(n) }
+    #|
+  for c in ["g(1)", "(fn(n : Int) -> Int { n })(1)", "s.on(1)", "two(1, 2)", "s.m(1)", "S::m(s, 1)", "s.tr()", "Tr::tr(s)"] {
+    let src = head + "async fn f(s : S, g : (Int) -> Int) -> Int { let _ = s  let _ = g\n" + c + ".await }\n"
+    let (_, js, ds) = check_one(src)
+    if ds.length() != 1 || !ds[0].message.contains(" cannot be awaited: it takes no callback, ") || apply_edits(src, "test.pion", all_edits(ds)) != src.replace(".await", "") { wrong.push(c + ": " + js) }
+  }
+  for c in [("old(1)", "`(fn(k) { old(..., k) }).await`"), ("s.later(1)", "`(fn(k) { f(..., k) }).await`"), ("h(1)", "`(fn(k) { f(..., k) }).await`"), ("h()", "`(fn(k) { f(..., k) }).await`")] {
+    let (_, js, ds) = check_one(head + "async fn f(s : S, h : (Int, (Int) -> Unit) -> Unit) -> Int { let _ = s  let _ = h  " + c.0 + ".await }\n")
+    if ds.length() != 1 || ds[0].code != "E_ASYNC" || !ds[0].fixit.ends_with(c.1) || ds[0].edits.length() != 0 { wrong.push(c.0 + ": " + js) }
+  }
+  // `Tr::m(x, ..)` waits like `x.m(..)`, and is written out as it is there.
+  as_ok("through the trait", head + "async fn f(s : S) -> Int { Tr::wait(s, 1).await }\nasync fn g[X : Tr](x : X) -> Int { Tr::wait(x, 1).await }\n")
+  for c in [
+    ("Tr::wait().await", "`Tr::wait` is called without the value whose type has the impl"), ("Tr::wait(s).await", "trait method `Tr::S::wait` expects 2 argument(s), found 1"),
+    ("Tr::wait(s, 1)", "`Tr::S::wait` is async: this call never runs what follows it without `.await`"), ("Tr::wait(x, 1)", "`Tr::wait` is async: this call never runs what follows it without `.await`"),
+  ] {
+    let (_, js, ds) = check_one(head + "async fn f[X : Tr](s : S, x : X) -> Unit { let _ = s  let _ = x  let _ = " + c.0 + " }\n")
+    if ds.length() != 1 || ds[0].message != c.1 || ds[0].code == "E_ASYNC" && ds[0].fixit != "write `Tr::wait(...).await`, or pass its callback where the result is not awaited: `Tr::wait(self, n, fn(r) { ... })`" { wrong.push(c.0 + ": " + js) }
+  }
+  // Nothing is said of what an unknown type has: where that comes from is the error.
+  for c in ["t.go(3)", "t.part.go(3)", "t(3)", "t.go(1).go(2)"] {
+    let (_, js, ds) = check_one("async fn f() -> Unit { let t = nowhere(1)  let _ = " + c + ".await }\n")
+    if ds.length() != 1 || !ds[0].message.contains("`nowhere`") { wrong.push(c + ": " + js) }
+  }
+  // What does not exist is not built in.
+  let (_, js, ds) = check_one("async fn f(xs : Array[Int]) -> Unit { xs.shove(1).await; none(1).await }\n")
+  if ds.length() != 2 || !ds[0].message.contains("`shove`") || !ds[1].message.contains("`none`") { wrong.push(js) }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+/// Asserts that `src` checks without a diagnostic.
+fn as_ok(label : String, src : String) -> Unit {
+  let (_, _, ds) = check_one(src)
+  assert_true(ds.length() == 0, label + ": " + check_result_to_json(ds))
+}
+
+///|
+test "async: no `Scope` goes into an async body" {
+  let head =
+    "async fn nap(q : Array[() -> Unit]) -> Unit { let _ = q.length() }\n" +
+    "fn work(s : Scope) -> Int { let _ = spawn(s, fn() { () }); 1 }\n"
+  let refused = fn(label : String, params : String, body : String) -> Unit {
+    as_err(label, head + "async fn run(" + params + "q : Array[() -> Unit]) -> Int {\n" + body + "\n}\n", 3, 14, "E_SCOPE_ESCAPE")
+  }
+  refused("used after a wait", "s : Scope, ", "  nap(q).await; work(s)")
+  refused("used before it", "s : Scope, ", "  let n = work(s); nap(q).await; n")
+  refused("no wait", "s : Scope, ", "  work(s) + q.length()")
+  refused("option", "o : Option[Scope], ", "  nap(q).await; if o is Some(s) { work(s) } else { 0 }")
+  refused("tuple", "p : (Int, Scope), ", "  nap(q).await; let (n, _) = p; n")
+  refused("nested", "p : Option[(Int, Option[Scope])], ", "  nap(q).await; if p is Some((n, _)) { n } else { 0 }")
+  as_err("trait", "trait T { async fn f(self : Self, s : Scope) -> Int }\n", 1, 35, "E_SCOPE_ESCAPE")
+  as_err("async closure's parameter", head + "fn run(w : World, q : Array[() -> Unit]) -> Unit {\n  scope(w, fn(s) { (async fn(s2 : Scope) -> Unit { nap(q).await })(s, fn() { () }) }) }\n", 4, 30, "E_SCOPE_ESCAPE")
+  as_err("async closure's capture", head + "fn run(w : World, q : Array[() -> Unit]) -> Unit {\n  scope(w, fn(s) { (async fn() -> Int { nap(q).await; work(s) })(fn(n) { let _ = n }) }) }\n", 4, 60, "E_SCOPE_ESCAPE")
+  as_err("local", head + "async fn run(q : Array[() -> Unit]) -> Int {\n  let o : Option[Scope] = None; nap(q).await; if o is Some(s) { work(s) } else { 0 }\n}\n", 4, 39, "E_SCOPE_ESCAPE")
+  let late = head + "fn some(o : Option[Scope]) -> Int { if o is Some(s) { work(s) } else { 0 } }\nfn num(o : Option[Int]) -> Int { o.unwrap_or(0) }\n"
+  as_err("local, its type known after the wait", late + "async fn run(q : Array[() -> Unit]) -> Int {\n  let o = None; nap(q).await; some(o)\n}\n", 6, 23, "E_SCOPE_ESCAPE")
+  as_ok("another type known after the wait", late + "async fn run(q : Array[() -> Unit]) -> Int { let o = None; nap(q).await; num(o) }\n")
+  as_ok("between waits", head + "async fn run(w : World, q : Array[() -> Unit]) -> Unit { nap(q).await; scope(w, fn(s) { let _ = work(s) }); nap(q).await }\n")
+  as_ok("a function that takes one", head + "async fn run(w : World, q : Array[() -> Unit], f : (Scope) -> Int) -> Unit { nap(q).await; scope(w, fn(s) { let _ = f(s) }) }\n")
+  as_ok("around an async closure that leaves it alone", head + "fn run(w : World, q : Array[() -> Unit]) -> Unit { scope(w, fn(s) { let f = async fn() -> Int { nap(q).await; 1 }; f(fn(n) { let _ = n }); let _ = work(s) }) }\n")
+}
+
+///|
+test "async: no `Scope` comes out of a wait" {
+  // Handed to an `async` callback, one would outlive the `scope` that lends it here.
+  let give = fn(t : String, v : String) -> String {
+    "fn give(w : World, async k : (" + t + ") -> Unit) -> Unit { scope(w, fn(s) { k(" + v + ") }) }\nasync fn nap() -> Unit { () }\nfn two(s : Scope, _x : Unit) -> Unit { let _ = spawn(s, fn() { () }) }\n"
+  }
+  let run = fn(body : String) -> String { "async fn run(w : World) -> Unit {\n  " + body + "\n}\n" }
+  // What a name is bound to counts whichever way it is bound: the later wait says so too.
+  let both = fn(label : String, src : String, col : Int) -> Unit {
+    let (_, _, ds) = check_one(src)
+    let at = fn(i : Int, line : Int, col : Int) -> Bool { ds[i].code == "E_SCOPE_ESCAPE" && ds[i].line == line && ds[i].col == col }
+    assert_true(ds.length() == 2 && at(0, 1, 20) && at(1, 5, col), label + ": " + check_result_to_json(ds))
+  }
+  as_err("a value without a name", give("Scope", "s") + run("two(give(w).await, nap().await)"), 1, 20, "E_SCOPE_ESCAPE")
+  both("`match`", give("Option[Scope]", "Some(s)") + run("match give(w).await { Some(s) => { nap().await; two(s, ()) }; None => () }"), 43)
+  both("`let (a, b)`", give("(Scope, Int)", "(s, 1)") + run("let (s, _) = give(w).await; nap().await; two(s, ())"), 36)
+  both("`is`", give("Option[Scope]", "Some(s)") + run("if give(w).await is Some(s) { nap().await; two(s, ()) }"), 38)
+  as_err("an awaited literal", give("Int", "1") + run("(fn(k) { scope(w, fn(s) { k(s) }) }).await; ()"), 5, 39, "E_SCOPE_ESCAPE")
+  as_err("an awaited literal, typed", give("Int", "1") + run("(fn(k : (Option[Scope]) -> Unit) { k(None) }).await; ()"), 5, 48, "E_SCOPE_ESCAPE")
+  as_err("trait callback", "trait T { fn f(self : Self, async k : ((Int, Scope)) -> Unit) -> Unit }\n", 1, 29, "E_SCOPE_ESCAPE")
+  // `async fn` hands its result to such a callback
+  for t in ["Scope", "Option[Scope]", "(Scope, Int)"] {
+    as_err("async fn -> " + t, "async fn f(w : World) -> " + t + " { panic(\"\") }\n", 1, 11, "E_SCOPE_ESCAPE")
+    as_err("trait async fn -> " + t, "trait T { async fn f(self : Self) -> " + t + " }\n", 1, 11, "E_SCOPE_ESCAPE")
+    as_err("async closure -> " + t, "fn f() -> Unit {\n  let _g = async fn() -> " + t + " { panic(\"\") }\n}\n", 2, 12, "E_SCOPE_ESCAPE")
+  }
+}
+
+///|
+test "async: an `async` closure in a `Mutex` callback has no part of the value" {
+  // What follows a wait may run when the lock is released, whoever makes the call.
+  let head =
+    #|#thread_local
+    #|let Q : Array[() -> Unit] = []
+    #|#thread_local
+    #|let KEPT : Array[Array[Int]] = []
+    #|fn keep(w : Array[Int]) -> Unit { KEPT.push(w) }
+    #|struct Step { go : (() -> Unit) -> Unit }
+    #|fn later(async k : () -> Unit) -> Unit { Q.push(k) }
+    #|fn now(async k : () -> Unit) -> Unit { k() }
+    #|fn pass(w : Array[Int], async k : (Array[Int]) -> Unit) -> Unit { k(w) }
+    #|async fn named(w : Array[Int]) -> Unit { later().await; w[0] = 9 }
+    #|fn run(f : (() -> Unit) -> Unit, k : () -> Unit) -> Unit { f(k) }
+    #|fn give(f : (Array[Int], () -> Unit) -> Unit, w : Array[Int]) -> Unit { f(w, fn() { () }) }
+    #|fn wrap(f : (() -> Unit) -> Unit, w : Array[Int]) -> Unit { f(fn() { w[0] = 9 }) }
+    #|
+  let wrong : Array[String] = []
+  let judge = fn(ty : String, body : String, ok : Bool) -> Unit {
+    let (_, js, ds) = check_one(head + "fn t(g : Mutex[" + ty + "], h : Mutex[Array[Int]], cell : Array[Int], out : Array[Array[Int]]) -> Unit {\n  g.with_lock(fn(v) {\n    " + body + "\n    ()\n  })\n  h.with_lock(fn(v) { v.push(cell.length()) })\n}\n")
+    let mut lock = ds.length() > 0
+    for d in ds { lock = lock && d.code == "E_NOT_SEND" }
+    if (if ok { ds.length() > 0 } else { !lock }) { wrong.push(body + ": " + js) }
+  }
+  let end = "(fn() { () })"
+  for body in [
+    "(async fn() -> Unit { later().await; v[0] = 9 })" + end,
+    "(async fn() -> Unit { now().await; v[0] = 9 })" + end,
+    "let _f = async fn() -> Unit { later().await; v[0] = 9 }",
+    "let set = fn() { v[0] = 9 }; (async fn() -> Unit { later().await; set() })" + end,
+    "let xs = [v]; (async fn() -> Unit { later().await; xs[0][0] = 9 })" + end,
+    "(async fn() -> Unit { (async fn() -> Unit { later().await; v[0] = 9 })().await })" + end,
+    "let f = fn() { (async fn() -> Unit { later().await; v[0] = 9 })" + end + " }; f()",
+    "(async fn() -> Unit { let w = pass(v).await; later().await; w[0] = 9 })" + end,
+    // A lock taken in it is checked by itself.
+    "(async fn() -> Unit { later().await; h.with_lock(fn(w) { out.push(w) }) })" + end,
+    // The callback, and what it is given.
+    "(async fn() -> Unit { later().await })(fn() { v[0] = 9 })",
+    "let go = async fn() -> Unit { later().await }; let k = fn() { v[0] = 9 }; go(k)",
+    "run(async fn() -> Unit { later().await }, fn() { v[0] = 9 })",
+    "wrap(async fn() -> Unit { later().await }, v)",
+    "(async fn() -> Array[Int] { v })(fn(w) { w[0] = 9 })",
+    // A parameter.
+    "(async fn(w : Array[Int]) -> Unit { later().await; w[0] = 9 })(v, fn() { () })",
+    "give(async fn(w : Array[Int]) -> Unit { later().await; w[0] = 9 }, v)",
+    "named(v, fn() { () })",
+    // What a closure of the callback is given.
+    "let h = fn(k : () -> Unit) { (async fn() -> Unit { later().await; k() })" + end + " }; h(fn() { v[0] = 9 })",
+    "run(fn(k) { (async fn() -> Unit { later().await; k() })" + end + " }, fn() { v[0] = 9 })",
+    "let h = fn(k : () -> Unit) { (async fn() -> Unit { later().await })(k) }; h(fn() { v[0] = 9 })",
+    "let h = fn(k : () -> Unit) { later(k) }; h(fn() { v[0] = 9 })",
+    // The value is put in later.
+    "let a : Array[Array[Int]] = []; (async fn() -> Unit { later().await; a[0][0] = 9 })" + end + "; a.push(v)",
+    "let mut a : Array[Int] = []; (async fn() -> Unit { later().await; a[0] = 9 })" + end + "; a = v",
+    "let a : Array[Array[Int]] = []; for i in 0..<2 { if i == 1 { a.push(v) }; (async fn() -> Unit { later().await; a[0][0] = 9 })" + end + " }",
+    // A function that it puts in a container or a variable may keep the value.
+    "let fs : Array[(Array[Int]) -> Unit] = []; (async fn() -> Unit { fs.push(keep) })" + end + "; (fs[0])(v)",
+    "let mut f = fn(_w : Array[Int]) { () }; (async fn() -> Unit { f = keep })" + end + "; f(v)",
+    "let mut f = fn(_w : Array[Int]) { () }; (async fn() -> Unit { later().await; let put = fn() { f = keep }; put() })" + end + "; let h = f; h(v)",
+    "let mut f : Option[(Array[Int]) -> Unit] = None; (async fn() -> Unit { f = Some(keep) })" + end + "; if f is Some(h) { h(v) }",
+    "let mut f = fn(_w : Array[Int]) { () }; for _i in 0..<2 { f(v); (async fn() -> Unit { f = keep })" + end + " }",
+  ] {
+    judge("Array[Int]", body, false)
+  }
+  judge("Array[Array[Int]]", "let a = [1]; (async fn() -> Unit { later().await; a[0] = 9 })" + end + "; v.push(a)", false)
+  judge("Array[() -> Unit]", "(async fn() -> Unit { later().await })(v[0])", false)
+  // It would be called under the lock, with parts of the value.
+  for body in [
+    "v.push(Step::{ go: async fn() -> Unit { later().await; cell[0] = 1 } })",
+    "let n = v.length(); v.push(Step::{ go: async fn() -> Unit { later().await; black_box(n) } })",
+    "v[0] = Step::{ go: async fn() -> Unit { later().await } }",
+    "let f = async fn() -> Unit { later().await }; v.push(Step::{ go: f })",
+    "let xs = [Step::{ go: async fn() -> Unit { later().await } }]; for x in xs { v.push(x) }",
+  ] {
+    judge("Array[Step]", body, false)
+  }
+  // Nothing of it: `Send` data, what is new, a lock of its own, a job for a queue behind a lock.
+  for body in [
+    "v[0] = 1; (async fn() -> Unit { later().await; cell[0] = 2 })" + end,
+    "let n = v[0]; (async fn() -> Unit { later().await; cell[0] = n })" + end + "; v[0] = 2",
+    "let c = v.to_imm(); (async fn() -> Unit { later().await; cell[0] = c.length() })" + end,
+    "(async fn() -> Unit { let a = [1]; later().await; a[0] = 9 })" + end + "; v[0] = 2",
+    "(async fn(w : Array[Int]) -> Unit { later().await; w[0] = 9 })([1, 2], fn() { () })",
+    "(async fn() -> Unit { later().await; g.with_lock(fn(w) { w[0] = 9 }) })" + end + "; v.push(1)",
+    // What its closures are given comes from outside the lock.
+    "let n = v[0]; (async fn() -> Unit { later().await; let put = fn(k : () -> Unit) { later(k) }; put(fn() { cell[0] = n }) })" + end,
+    "(async fn() -> Unit { later().await; let put = fn(w : Array[Int]) { out.push(w) }; put([1]) })" + end,
+    "named([1], fn() { () })",
+    "(async fn(k : () -> Unit) -> Unit { later().await; Q.push(k) })(fn() { () }, fn() { () }); v[0] = 2",
+    // It puts something in a variable, but nothing that gets the value.
+    "let mut n = 0; (async fn() -> Unit { n = n + 1 })" + end + "; v[0] = n",
+    "let mut f = fn(w : Array[Int]) { w[0] = 1 }; f(v); (async fn() -> Unit { f = keep })" + end + "; f([1])",
+  ] {
+    judge("Array[Int]", body, true)
+  }
+  judge("Array[() -> Unit]", "v.push(fn() { (async fn() -> Unit { later().await })" + end + " })", true)
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: a function that gets into a `Mutex` waits only for what answers at once" {
+  // Callbacks call it under the lock, and what follows a wait has what they gave it.
+  let head =
+    #|#thread_local
+    #|let Q : Array[(Int) -> Unit] = []
+    #|struct Step { go : (() -> Unit) -> Unit, n : Array[Int] }
+    #|struct Wk { k : Int }
+    #|trait Waits { fn at_later(self : Self, async k : (Int) -> Unit) -> Unit; fn at_now(self : Self, async k : (Int) -> Unit) -> Unit }
+    #|impl Waits for Wk { fn at_later(self : Wk, async k : (Int) -> Unit) -> Unit { Q.push(k) }; fn at_now(self : Wk, async k : (Int) -> Unit) -> Unit { k(self.k) } }
+    #|fn later(async k : (Int) -> Unit) -> Unit { Q.push(k) }
+    #|fn now(async k : (Int) -> Unit) -> Unit { k(1) }
+    #|fn later_with(_n : Int, async k : (Int) -> Unit) -> Unit { Q.push(k) }
+    #|fn now_with(n : Int, async k : (Int) -> Unit) -> Unit { k(n) }
+    #|fn Wk::later(self : Wk, async k : (Int) -> Unit) -> Unit { Q.push(k) }
+    #|fn Wk::now(self : Wk, async k : (Int) -> Unit) -> Unit { k(self.k) }
+    #|async fn hop_later() -> Int { later().await }
+    #|async fn hop_now() -> Int { now().await }
+    #|async fn far_later() -> Int { hop_later().await + 1 }
+    #|async fn far_now() -> Int { hop_now().await + 1 }
+    #|fn gen_later[T : Waits](t : T, async k : (Int) -> Unit) -> Unit { t.at_later(k) }
+    #|fn gen_now[T : Waits](t : T, async k : (Int) -> Unit) -> Unit { t.at_now(k) }
+    #|fn call(f : () -> Unit) -> Unit { f() }
+    #|
+  let waits = ["later().await", "later_with(3).await", "Wk::{ k: 1 }.later().await", "Wk::{ k: 1 }.at_later().await", "hop_later().await", "far_later().await", "gen_later(Wk::{ k: 1 }).await"]
+  let spots = [
+    "let _ = A", "let x = A; black_box(x)", "if A > 0 { () }", "if A > 0 && A < 100 { () }", "match A { 0 => (); _ => () }", "guard A > 0 else { return }",
+    "black_box(A + 1)", "black_box(\"\\{A}\")", "let xs = [A, 2]; black_box(xs[0])", "let (a, b) = (A, 2); black_box(a + b)", "let w = Wk::{ k: A }; black_box(w.k)",
+    "for i in 0..<1 { black_box(A + i) }", "let mut i = 0; while i < 1 { i = i + A }", "let mut i = 0; while i + A < 2 { i = i + 1 }", "let mut x = 0; x += A; black_box(x)",
+    "{ { let _ = A } }", "black_box([1, 2][A])", "if Some(A) is Some(n) { black_box(n) }", "for x in [A] { black_box(x) }", "if Q.length() > 9 { () } else { let _ = A }",
+  ]
+  let fns = [
+    "async fn() -> Unit { B }", "fn(k : () -> Unit) { (async fn() -> Unit { B; k() })(fn() { () }) }", "fn(k : () -> Unit) { let h = async fn() -> Unit { B; k() }; h(fn() { () }) }",
+    "fn(k : () -> Unit) { call(fn() { (async fn() -> Unit { B; k() })(fn() { () }) }) }", "fn(k : () -> Unit) { (async fn() -> Unit { B })(k) }",
+  ]
+  let ways = [
+    "let g = Mutex::new([Step::{ go: F, n: [1] }]); black_box(g)", "let f = F; let g = Mutex::new([Step::{ go: move f, n: [1] }]); black_box(g)",
+    "let fs = [F]; let g = Mutex::new(move fs); black_box(g)", "let g = Mutex::new({ let xs = [Step::{ go: F, n: [1] }]; xs }); black_box(g)",
+    "let g : Mutex[Array[Step]] = Mutex::new([]); g.set([Step::{ go: F, n: [1] }])", "let g : Mutex[Array[Step]] = Mutex::new([]); let s = Step::{ go: F, n: [1] }; g.with_lock(fn(v) { v.push(move s) })",
+    "let o = Some(F); let g = Mutex::new(move o); black_box(g)",
+  ]
+  let bodies : Array[String] = []
+  for i, f in fns {
+    for j, spot in spots { bodies.push(ways[(i + j) % ways.length()].replace("F", f.replace("B", spot.replace("A", waits[j % waits.length()])))) }
+    for j, way in ways { for w in waits { bodies.push(way.replace("F", f.replace("B", spots[j].replace("A", w)))) } }
+  }
+  // The rows that are refused for another reason, or, by `want`, for this one or not at all.
+  let wrong = fn(rows : Array[String], want : Bool) -> Array[String] {
+    let sb = StringBuilder::new()
+    sb.write_string(head)
+    for i, b in rows { sb.write_string("fn t" + i.to_string() + "() -> Unit { " + b + " }\n") }
+    let (_, _, ds) = check_one(sb.to_string())
+    let why : Map[Int, String] = Map([])
+    for d in ds { why.set(d.line, if d.code == "E_NOT_SEND" && d.message.contains("what follows this `.await` may run after the lock is released") { "refused" } else { d.message }) }
+    let first = head.split("\n").length()
+    let out : Array[String] = []
+    for i, b in rows { let got = why.get(first + i).unwrap_or("accepted"); if got != (if want { "accepted" } else { "refused" }) { out.push(b + ": " + got) } }
+    for line in why.keys() { if line < first { out.push(why.get(line).unwrap_or("")) } }
+    out
+  }
+  let bad = wrong(bodies, false)
+  assert_true(bad.length() == 0, bad.join("\n"))
+  let good : Array[String] = []
+  for b in bodies { good.push(b.replace("later", "now")) }
+  let bad = wrong(good, true)
+  assert_true(bad.length() == 0, bad.join("\n"))
+}
+
+///|
+test "async: a continuation captures only what is set" {
+  // The branch for "no arm matches" has no value to give; one of a counted type
+  // would be captured as an empty slot without any error.
+  let src =
+    #|async fn nop() -> Unit { () }
+    #|async fn text(x : Option[String]) -> String { nop().await; match x { Some(s) if s == "a" => "A"; Some(s) => s; None => "" } }
+    #|async fn num(x : Option[Int]) -> Int { nop().await; match x { Some(0) => 1; Some(v) => v; None => 0 } }
+    #|async fn arm(x : Option[String]) -> String { match x { Some(s) if s == "a" => { nop().await; s }; Some(s) => s; None => "" } }
+    #|async fn after(x : Option[String]) -> String { let r = match x { Some(s) if s == "a" => { nop().await; s }; Some(s) => s; None => "" }; nop().await; r }
+    #|async fn left(c : Bool) -> String { nop().await; let r : String = if c { return "a" } else { return "b" }; r }
+    #|async fn dead(c : Bool, o : Option[String]) -> String { nop().await; if c { let r : String = match o { Some(s) if s == "q" => return "q"; Some(s) => return s; None => return "n" }; let g = fn() -> String { r + "g" }; return g() }; nop().await; "z" }
+    #|async fn dead2(o : Result[String, String]) -> String { nop().await; let r : String = match o { Ok(v) => { nop().await; return v }; Err(e) => { let t : String = if e == "x" { return "x" } else { return e }; t } }; let g = fn() -> String { r + "g" }; nop().await; g() }
+    #|// What `f(mut p.x)` hands back goes through a temporary of the body it is in.
+    #|struct Pt { mut a : Int; mut b : Int }
+    #|fn bump(mut n : Int) -> Int { n = n + 1; n }
+    #|fn Pt::inc(mut self : Pt) -> Unit { self = Pt::{ a: self.a + 1, b: self.b } }
+    #|async fn place(a : Int) -> Int { let mut p = Pt::{ a, b: a }; let mut xs = [a]; nop().await; let mut r = bump(mut p.a); r = bump(mut xs[0]); let mut n = r; r + bump(mut n) }
+    #|async fn place2(c : Bool) -> Int { let mut ps = [Pt::{ a: 1, b: 2 }, Pt::{ a: 3, b: 4 }]; if c { nop().await } else { ps[0].inc() }; ps[1].inc(); for i in 0..<2 { let _ = bump(mut ps[i].b); nop().await }; ps[0].b }
+    #|async fn place3(a : Int) -> Int { let mut p = Pt::{ a, b: a }; let f = async fn() -> Int { nop().await; bump(mut p.b) }; f().await + p.b }
+    #|// The callback of an awaited call is found whatever its other arguments write.
+    #|async fn named(a~ : Int, b~ : Int = { let t = a; t + 1 }) -> Int { a - b }
+    #|fn first(async k : (Int) -> Unit, n : Int) -> Unit { k(n) }
+    #|async fn args(a : Int) -> Int { let mut n = a; let x = named(b=bump(mut n), a=bump(mut n)).await; let y = named(a=x).await; x + y + first(bump(mut n)).await + first(named(a=bump(mut n)).await).await }
+    #|// Every named value is captured where there is something `unsafe`.
+    #|async fn raw(n : Int, c : Bool, o : Option[Bytes]) -> Int { let b = Bytes::new(n); let p = unsafe { bytes_data_ptr(b) }; let (x, y) = (n, b); nop().await; let z = match o { Some(q) if c => { nop().await; q }; Some(q) => q; None => return x }; let w = if c { z } else { nop().await; y }; for i in 0..<2 { let mut t = w[i].to_int(); if t > 3 { continue }; t = bump(mut t); nop().await }; let v = if c { return 2 } else { return 3 }; unsafe { ptr_read_u8(p, 1L) } + v }
+  let cr = check_source_files_full("p_caps", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let lg = pir_lg_new(cr.tc, true)
+  let mut seen = 0
+  let left : Array[String] = []
+  for f in cr.pkg.files {
+    for d in f.decls {
+      if d is DFn(fd) && cr.tc.fns.get(fd.name) is Some(fi) && pir_lower_fn(lg, cr.tc, fd, fi) is Some(lf) {
+        let have : Map[String, Bool] = Map([])
+        for p in lf.params { have.set(p.name, true) }
+        seen = seen + as_caps_set(fd.name, lf.body, have, [])
+      } else if d is DFn(fd) && fd.receiver_type == "" { left.push(fd.name) }
+    }
+  }
+  assert_true(seen > 6 && left.length() == 0, "closures seen: " + seen.to_string() + ", not lowered: " + left.join(" "))
+}
+
+///|
+test "async: a profile finds each part of a body at one of its waits" {
+  // Not where the function begins, nor at a plain call: `generic_body_digest`, which
+  // keys the symbols of an instance, does not hold where that is.
+  let src =
+    #|fn two(n : Int) -> Int { n * 2 }
+    #|async fn nap(n : Int) -> Int { n }
+    #|pub async fn f(c : Bool, n : Int) -> Int {
+    #|  let mut r = 0
+    #|  if c {
+    #|    r = nap(1).await
+    #|  }
+    #|  r = two(r)
+    #|  for i in 0..<n {
+    #|    if two(i) > 7 { break }
+    #|    r = r + nap(i).await
+    #|  }
+    #|  r = two(r)
+    #|  if c { r = nap(2).await } else { r = two(r) }
+    #|  two(r)
+    #|}
+  let cr = check_source_files_full("p_lines", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let out = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true)
+  let at : Array[String] = []
+  for row in out.syms_sidecar.split("\n") {
+    let c = row.split("\t")
+    if c.length() > 5 && c[2] == "closure" && !at.contains(c[5]) { at.push(c[5]) }
+  }
+  at.sort()
+  assert_true(at.join(" ") == "11 14 6", "closures at " + at.join(" "))
+}
+
+///|
+test "async: an awaited call takes its arguments and infers its types as a plain one" {
+  let head =
+    #|trait Area { async fn area(self : Self, w~ : Int, h? : Int) -> Int; fn size(self : Self, async k : (Int) -> Unit, by~ : Int) -> Unit; fn left(self : Self, by~ : Int, async k : (Int) -> Unit) -> Unit; async fn more(self : Self, n : Int, h? : Int) -> Int; fn past(self : Self, h? : Int, n : Int, async k : (Int) -> Unit) -> Unit }
+    #|struct R { s : Int }
+    #|impl Area for R { async fn area(self : R, w~ : Int, h? : Int) -> Int { self.s * w + h.unwrap_or(0) }; fn size(self : R, async k : (Int) -> Unit, by~ : Int) -> Unit { k(self.s + by) }; fn left(self : R, by~ : Int, async k : (Int) -> Unit) -> Unit { k(self.s - by) }; async fn more(self : R, n : Int, h? : Int) -> Int { n + h.unwrap_or(0) }; fn past(self : R, h? : Int, n : Int, async k : (Int) -> Unit) -> Unit { k(n - h.unwrap_or(0)) } }
+    #|enum L[T] { Nil; Cons(T, L[T]) }
+    #|async fn push[T](l : L[T], x : T) -> L[T] { Cons(x, l) }
+    #|fn R::pick[T](self : R, async k : (T) -> Unit, x : T) -> Unit { k(x) }
+    #|fn spaced(a : Int, b : Int = 2, async k : (Int) -> Unit, c : Int = 3) -> Unit { k(a + b + c) }
+    #|
+  // A trait method takes every parameter in order, labels or not, with or without its callback.
+  as_ok("in order", head + "async fn f(r : R, d : dyn Area) -> Int { r.area(1, None).await + d.area(1, Some(2)).await + d.area(h=2, w=1).await + d.size(4).await }\nasync fn g[T : Area](t : T) -> Int { t.area(1, None).await + t.size(3).await + t.left(3).await }\nfn h(d : dyn Area) -> Unit { d.area(fn(_) { () }, 1, None); d.size(fn(_) { () }, 4); d.left(4, fn(_) { () }) }")
+  // As many arguments as parameters, the callback one of them.
+  as_ok("optional left out", head + "async fn f(r : R, d : dyn Area) -> Int { (fn(k) { r.more(1, k) }).await + (fn(k) { d.more(1, k) }).await + (fn(k) { r.past(1, k) }).await + (fn(k) { d.past(1, k, h=2) }).await + r.more(1, None).await }\nasync fn g[T : Area](t : T) -> Int { (fn(k) { t.more(1, k) }).await + (fn(k) { t.past(Some(2), 1, k) }).await }")
+  // A parameter with a default may be left out or named, also one before the callback.
+  as_ok("defaults", head + "async fn f() -> Int { spaced(1).await + spaced(1, b=5).await + spaced(c=6, 1).await + spaced(1, 5, 6).await }")
+  // The count of a shift has a type of its own, whatever gives a part of it.
+  as_ok("shift count", head + "async fn n32() -> Int { 3 }\nfn w64(n : UInt64) -> Unit { ignore(n) }\nasync fn f() -> Unit { let c = async fn() -> Int { 3 }  w64(1UL << (1 + n32().await)); w64(1UL << (1 + c().await)); w64(1UL << (1 + spaced(1).await)) }")
+  // A generic function that went through a wait gets its types from a later argument.
+  let gen = "trait Name { fn name(self : Self) -> String }\nimpl Name for Int { fn name(self : Int) -> String { \"int\" } }\nfn named[T : Name](x : T) -> String { x.name() }\nasync fn first[Q](p : Q, q : Q) -> Q { ignore(q); p }\nasync fn R::first[Q](self : R, p : Q) -> Q { ignore(self); p }\nfn ap[A, B](f : (A) -> B, a : A) -> B { f(a) }\nasync fn aap[A, B](f : (A) -> B, a : A) -> B { f(a) }\nfn apo[A, B](f : Option[(A) -> B], a : A) -> Option[B] { ignore((f, a)); None }\n"
+  let v = "first(named, fn(x) { x.name() }).await"
+  as_ok("generic function", head + gen + "async fn f(r : R, n : Int) -> String { ap(" + v + ", n) + aap(" + v + ", n).await + ap(r.first(named).await, n) + ap(if n > 1 { " + v + " } else { named }, n) }\nasync fn g(n : Int) -> Option[String] { apo(Some(" + v + "), n) }")
+  as_err("no `Name`", head + gen + "async fn f(r : R, s : String) -> String { ap(r.first(named).await, s) }", 16, 54, "E_TRAIT_NOT_IMPLEMENTED")
+  // What the `.await` is to give reaches the arguments, waits among them too.
+  as_ok("expected type", head + "async fn f() -> L[Option[Int]] { push(push(push(Nil, None).await, Some(1)).await, None).await }\nasync fn g(r : R) -> Option[Int] { r.pick(r.pick(None).await).await }")
+}
+
+///|
+test "async: a later use shows what an awaited call gives, as for a plain one" {
+  let head =
+    #|trait Show2 { fn show2(self : Self) -> String }
+    #|impl Show2 for Int { fn show2(self : Int) -> String { "int" } }
+    #|fn shw[T : Show2](y : T) -> String { y.show2() }
+    #|struct S { v : Int }
+    #|async fn S::any[T](self : S, a : Int) -> Option[T] { ignore(a); None }
+    #|async fn keep[X](x : X) -> X { x }
+    #|async fn none[X]() -> Option[X] { None }
+    #|fn take(x : Option[Int]) -> Unit { ignore(x) }
+    #|fn soft(into x : Option[Int]) -> Unit { ignore(x) }
+    #|struct B[X] { b : X }
+    #|
+  let wrong : Array[String] = []
+  for c in [
+    ("let x = none().await; take(x)", 0), ("let x = s.any(1).await; take(x)", 0), ("let x = keep([]).await; x.push(s.v)", 0), ("let mut x = none().await; x = Some(1); take(x)", 0),
+    ("let x = none().await; ignore(x == Some(1))", 0), ("let xs = [none().await, Some(1)]; ignore(xs)", 0), ("take(if s.v > 1 { none().await } else { Some(1) })", 0),
+    ("let x = keep(keep(None).await).await; take(x)", 0), ("let f : (Int) -> String = keep(shw).await; ignore(f(1))", 0), ("let x = keep(()).await; x", 0),
+    // What reads a part of it shows that part.
+    ("let x : Option[Int] = keep((None, 1)).await.0; take(x)", 0), ("take(keep(B::{ b: None }).await.b)", 0), ("take(keep([None]).await[0])", 0), ("ignore(keep(None).await == Some(1))", 0),
+    ("ignore(Some(\"a\") == none().await)", 0), ("ignore([none().await].contains(Some(1)))", 0), ("ignore(keep(None).await.unwrap_or(5))", 0), ("take(keep(Some(None)).await.unwrap_or(None))", 0),
+    ("soft(keep(None).await)", 0), ("take(B::{ b: none().await }.b)", 0), ("for x in keep([None]).await { take(x) }", 0), ("if s.v > 1 { take(keep(None).await) } else { take(Some(1)) }", 0),
+    // Nothing shows it: the function used as a value, the name or the call is asked for it, once.
+    ("let f = keep(shw).await; ignore(f(1))", 1), ("ignore(keep(shw).await)", 1), ("let x = keep(None).await; ignore(x)", 1), ("ignore(keep(None).await)", 2), ("let x = s.any(1).await; ignore(x)", 1),
+    // A `None` that nothing completes is told as well.
+    ("ignore(Some(keep(None).await))", 2), ("let _ = keep(None).await", 2), ("let p = B::{ b: none().await }; take(p.b)", 2), ("ignore(keep(None).await.is_none())", 2), ("for x in keep([None]).await { ignore(x) }", 2), ("let f = async fn() -> Unit { None }; f().await", 1),
+  ] {
+    let src = head + "async fn f(s : S) -> Unit { " + c.0 + " }\n"
+    let said : Array[String] = []
+    for text in [src, src.replace("async fn", "fn").replace(".await", "")] {
+      let cr = check_source_files_full("p", ["t.pion"], [text])
+      let ds = cr.diagnostics
+      if ds.length() == 0 { ignore(emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true)) }
+      let all : Array[String] = []
+      for d in ds { all.push(d.code + ": " + d.message + " | " + d.fixit) }
+      if ds.length() != c.1 { all.push("(" + c.1.to_string() + " expected)") }
+      said.push(all.join("\n"))
+    }
+    if said[0] != said[1] || said[0].contains(" expected)") { wrong.push(c.0 + "\n" + said.join("\nand plain\n")) }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n\n"))
+  // What a closure gives is asked for where it is written, too, and where nothing is known of it, only there.
+  for c in [("let x = (fn(k) { k([]) }).await; ignore(x)", "43,12"), ("let x = (async fn() { [] })().await; ignore(x)", "47,12"), ("let g = async fn() { [] }; let x = g().await; ignore(x)", "56,11"), ("let x = (fn(k) { ignore(k) }).await; ignore(x)", "12"), ("(fn(k) { k(panic(\"\")) }).await", "")] {
+    let (_, js, ds) = check_one("async fn f() -> Unit {\n  " + c.0 + "\n}\n")
+    let at : Array[String] = []
+    for d in ds { at.push(if d.code == "E_MISSING_TYPE" && d.line == 2 { d.col.to_string() } else { d.code }) }
+    assert_true(at.join(",") == c.1, c.0 + ": " + at.join(",") + ": " + js)
+  }
+}
+
+///|
+test "async: a generic call says what a callback or an async closure that it is given takes" {
+  let head =
+    #|fn fin[T](k : (T) -> Unit, v : T) -> Unit { k(v) }
+    #|fn none[T](k : (Option[T]) -> Unit) -> Unit { k(None) }
+    #|fn with[T, U](k : ((Option[T], U)) -> Unit, u : U) -> Unit { k((None, u)) }
+    #|fn both[T](f : ((Option[T]) -> Unit) -> Unit, x : T, async k : (T) -> Unit) -> Unit { f(fn(r) { k(r.unwrap_or(x)) }) }
+    #|struct S { n : Int }
+    #|async fn S::over[X, Y](self : S, x : X, f : (X) -> Y) -> Y { ignore(self.n); f(x) }
+    #|async fn over[X, Y](x : X, f : (X) -> Y) -> Y { f(x) }
+    #|fn over_now[X, Y](x : X, f : (X) -> Y) -> Y { f(x) }
+    #|async fn held[X](x : X) -> X { x }
+    #|fn held_now[X](x : X) -> X { x }
+    #|fn take(o : Option[Int]) -> Unit { ignore(o) }
+    #|fn run[R](f : ((R) -> Unit) -> Unit) -> R { let xs : Array[R] = []; f(fn(r) { xs.push(r) }); xs[0] }
+    #|
+  let wrong : Array[String] = []
+  // In a local that is overwritten, what is in it is the closure's alone again.
+  let again = "fn(x) { let mut a = [x]; let b = a; a = [3]; let m = Mutex::new(move a); m.with_lock(fn(v) { v.length() }) + b.length() }"
+  for c in [
+    ("let r = both(async fn() { None }, 5).await; ignore(r + n)", ""), ("let r = both(async fn() { if n > 1 { return None }; Some(1) }, 5).await; ignore(r + n)", ""), ("ignore(both(async fn() { Some(\"a\") }, 5).await)", "E_TYPE_MISMATCH"),
+    ("let r = over(4, " + again + ").await; ignore(r)", ""), ("let r = S::{ n }.over(4, " + again + ").await; ignore(r)", ""), ("let r = over_now(4, " + again + "); ignore(r)", ""),
+    // It was told in the last check, and still is not known: that is said, and not that there were too many checks.
+    ("let mut r = fn(_ : Int) { None }; r = held(fn(m : Int) { Some(m) }).await; take(r(3))", "E_MISSING_TYPE,E_MISSING_TYPE,E_MISSING_TYPE"), ("let mut r = fn(_ : Int) { None }; r = held_now(fn(m : Int) { Some(m) }); take(r(3))", "E_MISSING_TYPE,E_MISSING_TYPE,E_MISSING_TYPE"),
+  ] {
+    let (_, js, ds) = check_one(head + "async fn f(n : Int) -> Unit { " + c.0 + " }\n")
+    let codes : Array[String] = []
+    for d in ds { codes.push(d.code) }
+    if codes.join(",") != c.1 { wrong.push(c.0 + ": " + js) }
+  }
+  // An awaited literal may hand its callback on where a closure given to `run` may.
+  for c in [
+    ("take(@{ fin(k, None) }#)", ""), ("let r : Option[Int] = @{ fin(k, None) }#; take(r)", ""), ("let r = @{ if n > 1 { none(k) } else { k(Some(1)) } }#; take(r)", ""), ("let r = @{ if n > 1 { k(Some(1)) } else { none(k) } }#; take(r)", ""),
+    ("let r = @{ if n > 1 { with(k, 1) } else { k((Some(1), 1)) } }#; take(r.0)", ""), ("let r = @{ over_now(1, fn(x) { k(x) }) }#; ignore(r + 1)", ""), ("let r = @{ if n > 1 { none(k) } else { k(1) } }#; ignore(r)", "E_TYPE_MISMATCH"),
+    ("let r = @{ fin(k, None) }#; take(r)", "E_MISSING_TYPE"), ("let r = @{ fin(k, Some(1)) }#; take(r)", "E_MISSING_TYPE"), ("let r = @{ let h = k; h(1) }#; ignore(r + 1)", "E_MISSING_TYPE"),
+  ] {
+    for src in ["async fn f(n : Int) -> Unit { " + c.0.replace("@", "(fn(k) ").replace("#", ").await"), "fn f(n : Int) -> Unit { " + c.0.replace("@", "run(fn(k) ").replace("#", ")")] {
+      let (_, js, ds) = check_one(head + src + " }\n")
+      if (if ds.length() == 0 { "" } else { ds[0].code }) != c.1 { wrong.push(src + ": " + js) }
+    }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: what a closure gives is known where a plain one's is, and what a callback takes where a generic call knows it" {
+  let head =
+    #|#try enum Mt[T, E] { Done(T); Fail(E) }
+    #|val struct Wide { o : Option[Int] }
+    #|#into fn Wide::of(o : Option[Int]) -> Wide { Wide::{ o } }
+    #|fn soft(into w : Wide) -> Unit { ignore(w.o) }
+    #|fn hint(into o : Option[Int]) -> Unit { ignore(o) }
+    #|fn hints(into a : Array[Int]) -> Unit { ignore(a) }
+    #|fn take(o : Option[Int]) -> Unit { ignore(o) }
+    #|fn arr(a : Array[Int]) -> Unit { ignore(a) }
+    #|fn res(r : Result[Int, String]) -> Unit { ignore(r) }
+    #|fn mt(r : Mt[Int, String]) -> Unit { ignore(r) }
+    #|fn run[R](f : ((R) -> Unit) -> Unit) -> R { let xs : Array[R] = []; f(fn(r) { xs.push(r) }); xs[0] }
+    #|
+  // `V` is given in each of these ways, and `@` is what the call gives.
+  let ways = [
+    ("", "(fn() { V })()", "(async fn() { V })().await"), ("", "(fn(b : Bool) { if b { return V }; V })(true)", "(async fn(b : Bool) { if b { return V }; V })(true).await"), ("let g = fn(_n : Int) { V }; ", "g(1)", "g(1).await"),
+    ("", "run(fn(k) { k(V) })", "(fn(k) { k(V) }).await"), ("", "run(fn(k) { let h = fn() { k(V) }; h() })", "(fn(k) { let h = fn() { k(V) }; h() }).await"), ("", "run(fn(k) { if n > 1 { k(V) } else { k(V) } })", "(fn(k) { if n > 1 { k(V) } else { k(V) } }).await"),
+  ]
+  let wrong : Array[String] = []
+  // For each way, `y`: no error, `n`: only `E_MISSING_TYPE`, `x`: another one. Then the same of what is awaited, where that differs.
+  for c in [
+    ("Unit", "take(@)", "None", "yynyyy", ""), ("Unit", "let x = @; take(x)", "None", "yynnnn", ""), ("Unit", "ignore(@.unwrap_or(5))", "None", "yynnnn", ""), ("Option[Int]", "let x = @; x", "None", "yynyyy", ""), ("Option[Int]", "let x : Int = @?; Some(x)", "None", "yynyyy", ""),
+    ("Unit", "let mut x = @; x = Some(1); take(x)", "None", "yynnnn", ""), ("Unit", "let mut x = Some(1); x = @; take(x)", "None", "yynyyy", ""), ("Unit", "let xs = [Some(1), @]; take(xs[0])", "None", "yynyyy", ""), ("Unit", "take(if n > 1 { Some(1) } else { @ })", "None", "yynyyy", ""),
+    ("Unit", "arr(@)", "[]", "yynyyy", ""), ("Unit", "let x = @; arr(x)", "[]", "yynnnn", ""), ("Unit", "let x = @; x.push(1)", "[]", "yynnnn", ""), ("Unit", "let x = @; x.set(\"a\", n)", "Map([])", "yynnnn", ""), ("Unit", "let x = @; x.push(1); x.push(\"a\")", "[]", "xxxxxx", ""), ("Unit", "let a = @; arr(a); let b = @; b.push(2)", "[]", "yynnnn", ""),
+    ("Unit", "mt(@)", "Done(1)", "yynyyy", ""), ("Mt[Int, String]", "@", "Fail(\"e\")", "yynyyy", ""), ("Unit", "let x = @; mt(x)", "Fail(\"e\")", "yynnnn", ""), ("Mt[Int, String]", "let x = @?; Done(x)", "Done(1)", "yynnnn", ""), ("Mt[Int, String]", "@?; Done(1)", "Fail(\"e\")", "yynnnn", ""),
+    // What gives it is a name that a pattern binds, and the check that knows its type is not the first.
+    ("Unit", "let x = @; take(x)", "match Some(None) { Some(p) => p; None => None }", "yynnnn", ""), ("Unit", "let x = @; let _ : Option[Option[Int]] = x", "match Ok(None) { Ok(p) => p; Err(_) => Some(None) }", "yynnnn", ""),
+    // A parameter that converts (`into`) says it as well. What an awaited literal gives is converted there.
+    ("Unit", "hint(@)", "None", "yynyyy", ""), ("Unit", "hints(@)", "[]", "yynyyy", ""), ("Unit", "soft(@)", "None", "yxnxxx", "yxnnnn"), ("Unit", "soft(@)", "Some(1)", "yxyxxx", "yxyyyy"), ("Unit", "let r = @; ignore(r)", "Some(1)", "yyyyyy", ""),
+    // Of a `Result`, an async closure has to know both halves.
+    ("Unit", "res(@)", "Ok(1)", "yyyyyy", "yynyyy"), ("Unit", "res(@)", "Err(\"e\")", "yyyyyy", "yynyyy"), ("Result[Int, String]", "@", "Err(\"e\")", "yyyyyy", "yynyyy"), ("Result[Int, String]", "let x = @?; Ok(x)", "Ok(1)", "yyynnn", "yynnnn"), ("Result[Int, String]", "@?; Ok(1)", "Err(\"e\")", "yyynnn", "yynnnn"),
+    ("Unit", "let r = @; res(r)", "Ok(1)", "yyynnn", "nnnnnn"), ("Result[Int, String]", "let r = @; let x = r?; Ok(x)", "Ok(1)", "yyynnn", "nnnnnn"), ("Unit", "match @ { Ok(x) => ignore(x + 1); Err(_) => () }", "Err(\"e\")", "yyynnn", "nnnnnn"),
+  ] {
+    for waits in [false, true] {
+      let mut got = ""
+      let all : Array[String] = []
+      for w in ways {
+        let body = w.0.replace("V", c.2) + c.1.replace("@", if waits { w.2 } else { w.1 }.replace("V", c.2))
+        let cr = check_source_files_full("p", ["t.pion"], [head + (if waits { "async fn" } else { "fn" }) + " f(n : Int) -> " + c.0 + " { " + (if waits { body.replace("let g = fn", "let g = async fn") } else { body }) + " }\n"])
+        let js = check_result_to_json(cr.diagnostics)
+        let mut said = "y"
+        for d in cr.diagnostics { if said != "x" { said = if d.code == "E_MISSING_TYPE" { "n" } else { "x" } } }
+        // What is accepted has a type wherever code is made of it.
+        if waits && said == "y" {
+          let out = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true)
+          if out.error_json != "" { wrong.push(body + ": " + out.error_json) }
+        }
+        got = got + said
+        all.push(js)
+      }
+      if got != (if waits && c.4 != "" { c.4 } else { c.3 }) { wrong.push(c.1 + " | " + c.2 + ": " + got + (if waits { " awaited: " } else { ": " }) + all.join(" ")) }
+    }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: a query shows one type for each part of an awaited literal, which is checked twice" {
+  let src =
+    #|async fn f(n : Int) -> Int {
+    #|  let r = (fn(k) { if n > 1 { k([]) } else { k([n]) } }).await
+    #|  r.length()
+    #|}
+    #|
+  let (cr, col, json) = qt_test_run(src)
+  assert_true(cr.diagnostics.length() == 0 && !json.contains("\"ambiguous\":true"), json)
+  for c in [("[]", "Array[Int]"), ("k", "(Array[Int]) -> Unit")] {
+    assert_true(qt_test_find_expr(col, src, c.0) is Some(e) && ty_to_string(e.rec.ty) == c.1, c.0 + ": " + json)
+  }
+  // Also where something in it is wrong: that alone is unknown.
+  let (bad, _, bj) = qt_test_run(src.replace("k([n])", "k([n]); ignore(lost)"))
+  assert_true(bad.diagnostics.length() == 1 && !bj.contains("\"ambiguous\":true") && bj.split("<error>").length() == 2, bj)
+}
+
+///|
+/// Asserts that every closure in `blk` captures only names of `have` or set before it
+/// there, adds those to `names`, and returns how many closures there are.
+fn as_caps_set(name : String, blk : LBlock, have : Map[String, Bool], names : Array[String]) -> Int {
+  let mut n = 0
+  let clo = fn(e : LExpr) {
+    if e is LClosure(ps, _, caps, body, _, _) {
+      n = n + 1
+      let inner : Map[String, Bool] = Map([])
+      for c in caps {
+        assert_true(have.contains(c.0), name + ": `" + c.0 + "` is captured and never set")
+        inner.set(c.0, true)
+        names.push(c.0)
+      }
+      for p in ps { inner.set(p.0, true) }
+      n = n + as_caps_set(name, body, inner, names)
+    }
+  }
+  for s in blk.stmts {
+    match s {
+      LSLet(v, _, e) => { clo(e); have.set(v, true) }
+      LSLetTuple(vs, _, _) => {
+        for v in vs { have.set(v, true) }
+      }
+      LSCall(v, _, c, args, outs, _, _) => {
+        if c is CClosure(f) { clo(f) }
+        for a in args { if a is AVal(e) { clo(e) } }
+        have.set(v, true)
+        for o in outs { have.set(o, true) }
+      }
+      LSIf(_, tb, eb, v, _) => {
+        n = n + as_caps_set(name, tb, have.copy(), names) + as_caps_set(name, eb, have.copy(), names)
+        have.set(v, true)
+      }
+      LSMatch(_, _, arms, v, _) => {
+        for a in arms {
+          let h = have.copy()
+          let vs : Array[String] = []
+          pir_collect_pat_vars(a.pat, vs)
+          for x in vs { h.set(x, true) }
+          n = n + as_caps_set(name, a.body, h, names)
+        }
+        have.set(v, true)
+      }
+      LSLoop(b) => n = n + as_caps_set(name, b, have.copy(), names)
+      _ => ()
+    }
+  }
+  n
+}
+
+///|
+/// How many closures of the function `f` of `src` capture its variable `held`.
+fn as_holders(src : String) -> Int {
+  let cr = check_source_files_full("p_raw", ["t.pion"], ["async fn nop() -> Unit { () }\nfn at(b : Bytes) -> Ptr { unsafe { bytes_data_ptr(b) } }\n" + src])
+  assert_true(cr.diagnostics.length() == 0, src + check_result_to_json(cr.diagnostics))
+  let names : Array[String] = []
+  for d in cr.pkg.files[0].decls {
+    if d is DFn(fd) && fd.name == "f" && cr.tc.fns.get("f") is Some(fi) && pir_lower_fn(pir_lg_new(cr.tc, true), cr.tc, fd, fi) is Some(lf) {
+      let have : Map[String, Bool] = Map([])
+      for p in lf.params { have.set(p.name, true) }
+      assert_true(as_caps_set("f", lf.body, have, names) > 0, src)
+    }
+  }
+  let mut n = 0
+  for x in names { if x == "held" { n = n + 1 } }
+  n
+}
+
+///|
+test "async: what follows a branch is lowered once" {
+  // In two of the branches it would double at every such `if` after it.
+  let head = "async fn die(n : Int) -> Never { nop().await; panic(n.to_string()) }\nfn stop(n : Int) -> Never { panic(n.to_string()) }\n"
+  for end in ["0", "return 0", "panic(\"x\")", "panic(\"\\{n}\")", "abort()", "stop(n)", "die(n).await", "{ while true { nop().await }; 0 }", "if n == 2 { panic(\"\\{n}\") } else { return 0 }"] {
+    let rest = "; let held = v + n; nop().await; held }"
+    assert_eq(as_holders(head + "async fn f(n : Int) -> Int { let v = if n == 1 { nop().await; " + end + " } else { 3 }" + rest), 1)
+    assert_eq(as_holders(head + "async fn f(n : Int) -> Int { let v = match n { 1 => { nop().await; " + end + " }; 2 => 3; _ => { nop().await; " + end + " } }" + rest), 1)
+  }
+}
+
+///|
+test "async: a wait for `Never` does not come back" {
+  let head =
+    #|async fn nop() -> Unit { () }
+    #|async fn die(n : Int) -> Never { nop().await; panic(n.to_string()) }
+    #|fn old(n : Int, async k : (Never) -> Unit) -> Unit { let _ = k; panic(n.to_string()) }
+    #|fn keep(move xs : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move xs) }
+    #|
+  for end in ["die(1).await", "old(1).await"] {
+    as_ok("guard", head + "async fn f(o : Option[Int]) -> Int { guard o is Some(v) else { " + end + " }; v }")
+    as_ok("body", head + "async fn f(n : Int) -> Never { if n == 1 { panic(\"\") }; " + end + " }")
+    as_ok("moved in that branch", head + "async fn f(n : Int, move xs : Array[Int]) -> Mutex[Array[Int]] { if n == 1 { let _ = keep(move xs); " + end + " }; keep(move xs) }")
+    as_ok("waited in that branch", head + "async fn f(n : Int, move xs : Array[Int]) -> Mutex[Array[Int]] { if n == 1 { nop().await; " + end + " }; keep(move xs) }")
+  }
+  as_err("one that comes back", head + "async fn f(o : Option[Int]) -> Int { guard o is Some(v) else { nop().await }; v }", 5, 38, "E_GUARD_ELSE_NOT_DIVERGE")
+}
+
+///|
+test "async: what a method or function value gives says that it does not come back" {
+  let head =
+    #|async fn nop() -> Unit { () }
+    #|trait Die { async fn die(self : Self) -> Never }
+    #|struct S { stop : () -> Never }
+    #|impl Die for S { async fn die(self : S) -> Never { nop().await; panic("t") } }
+    #|async fn S::end(self : S) -> Never { nop().await; panic("s") }
+    #|fn S::now(self : S) -> Never { panic("n") }
+    #|fn keep(move xs : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move xs) }
+    #|
+  let run = fn(end : String, params : String) -> String {
+    head + "async fn f(n : Int, s : S" + params + ", move xs : Array[Int]) -> Mutex[Array[Int]] {\n  let c = async fn() -> Never { nop().await; panic(\"c\") }\n  let p = fn() -> Never { panic(\"p\") }\n  let _ = (c, p)\n  if n == 1 { nop().await; " + end + " }\n  keep(move xs)\n}\n"
+  }
+  for end in [
+    "s.end().await", "S::end(s).await", "s.die().await", "s.now()", "(s.stop)()", "p()", "c().await",
+    "(async fn() -> Never { nop().await; panic(\"i\") })().await", "(fn(k : (Never) -> Unit) { let _ = k; panic(\"l\") }).await",
+    "match n { 1 => s.now(); _ => s.end().await }", "if n == 2 { nop().await; s.now() }; p()",
+  ] {
+    as_ok(end, run(end, ""))
+  }
+  as_ok("dyn", run("d.die().await", ", d : dyn Die"))
+  as_ok("parameter", run("q()", ", q : () -> Never"))
+  as_ok("type parameter", run("t.die().await", ", t : T").replace("async fn f(", "async fn f[T : Die]("))
+  as_err("only one of two branches", run("if n == 2 { s.now() }", ""), 13, 8, "E_NOT_SEND")
+  as_err("only one of two", run("nop().await }\n  if n == 2 { nop().await; s.end().await", ""), 14, 8, "E_NOT_SEND")
+  // The same in a condition, a subject or a guard.
+  for end in ["if { nop().await; s.end().await; true } { () }", "match { nop().await; s.end().await; 1 } { _ => () }", "match n { k if { s.now(); k > 0 } => (); _ => s.now() }", "for _ in 0..<{ s.end().await; 1 } { () }"] {
+    as_ok(end, run(end, ""))
+  }
+  let after = fn(stmts : String) -> String {
+    head + "async fn top() -> Never { nop().await; panic(\"\") }\nasync fn f(n : Int, s : S, move xs : Array[Int]) -> Mutex[Array[Int]] {\n  " + stmts + "\n  keep(move xs)\n}\n"
+  }
+  // What comes after it in its block does not run, a wait or a `break` neither.
+  as_ok("dead `break`", after("for i in 0..<n { if i == 1 { nop().await; s.end().await; nop().await; break } }"))
+  as_err("live `break`", after("for i in 0..<n { if i == 1 { nop().await; break; s.end().await } }"), 11, 8, "E_NOT_SEND")
+  // So it is behind each part of a statement that may be the one that ends.
+  let ends = "{ nop().await; s.end().await; true }"
+  for leave in ["break", "continue"] {
+    for c in [
+      "if " + ends + " { " + leave + " }", "if " + ends + " { () } else { " + leave + " }", "match " + ends + " { _ => " + leave + " }", "guard " + ends + " else { " + leave + " }",
+      "nop().await; match i { k if { s.now(); k > 0 } => " + leave + "; _ => s.now() }", "let _ = (" + ends + ", { " + leave + " })", "let _ = " + ends + " || { " + leave + " }",
+      "let _ = [1, { nop().await; s.end().await }, { " + leave + " }]", "keep_two(" + ends + ", { " + leave + " })", "let _ = " + ends + "; if n == 3 { " + leave + " }", "for _ in [" + ends + "] { () }; " + leave,
+    ] {
+      let src = "fn keep_two(a : Bool, b : Int) -> Unit { ignore((a, b)) }\n" + after("for i in 0..<n { if i == 1 { " + c + " } }")
+      as_ok(leave + " in " + c, src)
+      // Not so where that part comes back.
+      as_err(leave + " in the live " + c, src.replace("s.end().await", "nop().await").replace("nop().await }, {", "nop().await; 1 }, {").replace("s.now()", "ignore(k)").replace("_ => ignore(k)", "_ => ()"), 12, 8, "E_NOT_SEND")
+    }
+  }
+  for c in ["while " + ends + " { () }", "for let mut i = 0; { nop().await; s.end().await; i < 2 }; i = i + 1 { () }", "for let mut i = { nop().await; s.end().await; 0 }; i < 2; i = i + 1 { () }", "for x in { nop().await; s.end().await; [1] } { ignore(x) }"] {
+    as_ok(c, after("if n == 1 { " + c + " }"))
+    as_err("the live " + c, after("if n == 1 { " + c.replace("s.end().await", "nop().await") + " }"), 11, 8, "E_NOT_SEND")
+  }
+  // A name stands for what it is where it is called, not for a local of the block being checked.
+  let shadow = "guard { if n == 1 { nop().await; top().await }; true } else { let top = 1; ignore(top); return keep(move xs) }; let xs = [1]"
+  as_ok("another `top`", after(shadow))
+  as_ok("another `top`, with one more to look up", after("if n == 0 { nop().await; s.end().await }; " + shadow))
+}
+
+///|
+test "async: named values outlive their waits" {
+  let holders = as_holders // of `held`, which nothing mentions after the wait
+  // A type that may hide a `Strong`, or any where `unsafe` may have taken an address.
+  assert_eq(holders("async fn f(held : Bytes) -> Int { let n = held.length(); nop().await; n }"), 0)
+  assert_eq(holders("async fn f(held : Strong[Int]) -> Bool { let w = held.downgrade(); nop().await; w.is_alive() }"), 1)
+  assert_eq(holders("async fn f(held : Bytes) -> Int { let p = unsafe { bytes_data_ptr(held) }; nop().await; unsafe { ptr_read_u8(p, 0L) } }"), 1)
+  assert_eq(holders("async fn f(n : Int) -> Int { let held = Bytes::new(n); let p = at(held); nop().await; unsafe { ptr_read_u8(p, 0L) } }"), 1)
+  assert_eq(holders("async fn f(n : Int) -> Bool { let held = \"a\" + n.to_string(); let g = fn(s : String) -> Ptr { unsafe { s.as_cstr() } }; let p = g(held); nop().await; ptr_is_null(p) }"), 1)
+  assert_eq(holders("unsafe async fn f(held : Bytes) -> Int { let p = bytes_data_ptr(held); nop().await; ptr_read_u8(p, 0L) }"), 1)
+  // The body is an async closure's, which captured `held` itself.
+  let around = fn(ty : String, body : String) -> String { "fn f(held : " + ty + ", k : (Int) -> Unit) -> Unit { (async fn() -> Int { " + body + " })(k) }" }
+  assert_eq(holders(around("Bytes", "let n = held.length(); nop().await; n")), 1)
+  assert_eq(holders(around("Strong[Int]", "let w = held.downgrade(); nop().await; if w.is_alive() { 1 } else { 0 }")), 2)
+  assert_eq(holders(around("Bytes", "let p = unsafe { bytes_data_ptr(held) }; nop().await; unsafe { ptr_read_u8(p, 0L) }")), 2)
+  // The local of an async closure in an async body.
+  assert_eq(holders("async fn f(n : Int) -> Int { let run = async fn(m : Int) -> Int { let held = Bytes::new(m); let p = unsafe { bytes_data_ptr(held) }; nop().await; unsafe { ptr_read_u8(p, 0L) } }; run(n).await }"), 1)
+  // What another async body does, or the function around an async closure, is not this one's.
+  assert_eq(holders("unsafe async fn g(p : Ptr) -> Int { nop().await; ptr_read_u8(p, 0L) }\nasync fn f(held : Bytes) -> Int { let n = held.length(); nop().await; n }"), 0)
+  assert_eq(holders("fn f(n : Int, k : (Int) -> Unit) -> Unit { let q = unsafe { ptr_alloc(8L) }; unsafe { ptr_free(q) }; (async fn() -> Int { let held = Bytes::new(n); let m = held.length(); nop().await; m })(k) }"), 0)
+}
+
+///|
+test "async: what a pattern binds is held to the end of its block" {
+  // The code counts as often up and down whether or not the block of `s` ends with a use of it.
+  let counts = fn(bind : (String, String), use_s : String, last : String) -> String {
+    let src = "fn last(_f : () -> Int) -> Unit { () }\npub async fn f(mk : () -> (() -> Int), check : () -> Bool) -> Bool {\n" +
+      "  let lock = Mutex::new(0)\n  let xs : Array[() -> Int] = []\n  let mut o = Some(mk())\n  " +
+      bind.0 + "o = None; " + use_s + "; let r = check(); " + last + "r" + bind.1 + "\n}\n"
+    let cr = check_source_files_full("main", ["main.pion"], [src])
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + src)
+    let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+    let code = ssa.split("$pion_fn_f(")[1].split("\n}")[0]
+    (code.split("$pion_rc_inc(").length() - 1).to_string() + " up, " + (code.split("$pion_rc_dec(").length() - 1).to_string() + " down"
+  }
+  for bind in [
+    ("match o { Some(s) => { ", " }; None => false }"),
+    ("if o is Some(s) { ", " } else { false }"),
+    ("while o is Some(s) { return { ", " } }; false"),
+    ("guard o is Some(s) else { return false }; ", ""),
+  ] {
+    for use_s in ["ignore(s())", "xs.push(s); xs.clear()", "lock.with_lock(fn(n) { n + s() })", "match Some(s) { Some(_) => (); None => () }"] {
+      let (got, want) = (counts(bind, use_s, ""), counts(bind, use_s, "last(s); "))
+      assert_true(got == want, bind.0 + use_s + ": " + got + ", with a use at the end " + want)
+    }
+  }
+}
+
+///|
+test "async: `move` parameters" {
+  let head = "async fn nap() -> Unit { () }\nfn take(move xs : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move xs) }\nasync fn give(move xs : Array[Int]) -> Mutex[Array[Int]] { nap().await; let n = xs.length(); Mutex::new([n]) }\n"
+  let codes = fn(body : String) -> String {
+    let (_, _, ds) = check_one(head + "async fn f(move p : Array[Int]) -> Int {\n" + body + "\n}\n")
+    let sb = StringBuilder::new()
+    for d in ds { sb.write_string(d.code + "@" + d.line.to_string() + " ") }
+    sb.to_string()
+  }
+  assert_eq(codes("  let m = take(move p); nap().await; let _ = m; 1"), "")
+  assert_eq(codes("  let m = give(move p).await; let _ = m; 1"), "")
+  assert_eq(codes("  let a = [1]; let m = give(move a).await; let _ = m; 1"), "")
+  assert_eq(codes("  nap().await; let a = [1]; let m = take(move a); let _ = m; 1"), "")
+  assert_eq(codes("  for i in 0..<2 { nap().await; let a = [i]; let _ = give(move a).await }; 1"), "")
+  // as in the callback written out: made before the wait, moved after it
+  assert_eq(codes("  nap().await; let m = take(move p); let _ = m; 1"), "E_NOT_SEND@5 ")
+  assert_eq(codes("  let a = [1]; nap().await; let m = take(move a); let _ = m; 1"), "E_NOT_SEND@5 ")
+  assert_eq(codes("  let a = [1]; if p.length() > 1 { nap().await }; let m = take(move a); let _ = m; 1"), "E_NOT_SEND@5 ")
+  // a wait in one branch says nothing about another, but does about what follows both
+  let yes = "nap().await; a.length()"
+  let no = "let m = take(move a); let _ = m; 2"
+  assert_eq(codes("  let a = [1]; if p.length() > 1 { " + yes + " } else { " + no + " }"), "")
+  assert_eq(codes("  let a = [1]; if p.length() > 1 { " + yes + " } else if p.length() > 0 { nap().await; 3 } else { " + no + " }"), "")
+  assert_eq(codes("  let a = [1]; match p.length() { 0 => { " + yes + " }; 1 => { " + no + " }; _ => 4 }"), "")
+  assert_eq(codes("  let a = [1]; if p.length() > 1 { nap().await; " + no + " } else { 0 }"), "E_NOT_SEND@5 ")
+  assert_eq(codes("  let a = [1]; if p.length() > 1 { nap().await; 0 } else { 1 }; " + no), "E_NOT_SEND@5 ")
+  assert_eq(codes("  let a = [1]; if p.length() > 1 { 0 } else { nap().await; 1 }; " + no), "E_NOT_SEND@5 ")
+  assert_eq(codes("  let a = [1]; match p.length() { 0 => { nap().await }; _ => () }; " + no), "E_NOT_SEND@5 ")
+  assert_eq(codes("  let a = [1]; match p.length() { 0 => (); _ => { nap().await } }; " + no), "E_NOT_SEND@5 ")
+  assert_eq(codes("  let a = [1]; match give([2]).await.with_lock(fn(x : Array[Int]) -> Int { x.length() }) { 0 => 0; _ => { " + no + " } }"), "E_NOT_SEND@5 ")
+  // an `async fn` that got it without `move` may still hold it
+  assert_eq(codes("  let a = [1]; hold(a, fn() { () }); let m = take(move a); let _ = m; 1\n}\nasync fn hold(a : Array[Int]) -> Unit { nap().await; let _ = a.length()"), "E_NOT_SEND@5 ")
+  assert_eq(codes("  let a = [1]; let m = take(move a); let _ = m; a.length()"), "E_USE_AFTER_MOVE@5 ")
+}
+
+///|
+test "async: what a wait gives is owned by nobody here, and a literal is as fresh as its parts" {
+  let wrong : Array[String] = []
+  let same = fn(got : String, want : String) { if got != want { wrong.push(got + "  (want " + want + ")") } }
+  let head =
+    #|struct S { m : Mutex[Int]; xs : Array[Int] }
+    #|enum W { Item(Mutex[Int], Array[Int]) }
+    #|async fn lock() -> Mutex[Int] { Mutex::new(1) }
+    #|async fn list() -> Array[Int] { [1] }
+    #|async fn some() -> Option[Array[Int]] { Some([1]) }
+    #|fn take(move xs : Array[Int]) -> Unit { let _ = xs }
+    #|
+  let codes = fn(body : String) -> String {
+    let (_, _, ds) = check_one(head + "\nasync fn f(m : Mutex[Int]) -> Unit {\n" + body + "\n}\n")
+    let sb = StringBuilder::new()
+    for d in ds {
+      sb.write_string(d.code + " ")
+      for e in d.edits { sb.write_string(e.applicability + ":" + e.replacement + " ") }
+    }
+    sb.to_string()
+  }
+  // A `Send` part may be shared, whether a parameter or what a wait gave.
+  for part in ["m", "lock().await"] {
+    for lit in ["S::{ m: " + part + ", xs: [1] }", "(" + part + ", [1])", "[" + part + "]", "W::Item(" + part + ", [1])"] {
+      same(lit + ": " + codes("  let _ = Mutex::new(" + lit + ")"), lit + ": ")
+      same(lit + ": " + codes("  let v = " + lit + "; let _ = Mutex::new(move v)"), lit + ": ")
+    }
+    let dot = "  let v : W = .Item(" + part + ", [1]); let _ = Mutex::new(move v)"
+    same(dot + codes(dot), dot)
+  }
+  // The callee may still hold an `Array` it gave: neither it nor a literal around it is fresh.
+  for v in ["list().await", "S::{ m: m, xs: list().await }", "(m, list().await)", "[list().await]", "W::Item(m, list().await)"] {
+    same(v + ": " + codes("  let _ = Mutex::new(" + v + ")"), v + ": E_NOT_SEND ")
+    same(v + ": " + codes("  let v = " + v + "; let _ = Mutex::new(move v)"), v + ": E_NOT_SEND ")
+  }
+  same(codes("  if some().await is Some(x) { take(move x) }"), "E_NOT_SEND ")
+  // The missing `move` is written for the author only where it would compile.
+  same(codes("  let a = [1]; take(a); lock().await; ()"), "E_NOT_SEND machine:move  ")
+  same(codes("  let _ = lock().await; let a = [1]; take(a)"), "E_NOT_SEND machine:move  ")
+  same(codes("  let a = [1]; let _ = lock().await; take(a)"), "E_NOT_SEND ")
+  same(codes("  let a = [1]; take(a); let _ = lock().await; let _ = a.length()"), "E_NOT_SEND ")
+  same(codes("  let a = [1]; guard a.length() > 0 else { let _ = lock().await; return }; take(a)"), "E_NOT_SEND machine:move  ")
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: what a wait gives can hold a pointer as what a call gives can" {
+  let wrong : Array[String] = []
+  let head =
+    #|#![allow_unsafe]
+    #|extern "C" fn c_open() -> Ptr
+    #|extern "C" fn c_use(p : Ptr) -> Int
+    #|struct H { p : Ptr; id : Int }
+    #|struct K { p : Ptr }
+    #|struct W { p : Ptr }
+    #|let KEPT : Array[Ptr] = []
+    #|impl Eq for K { fn equal(self : K, other : K) -> Bool { KEPT.push(self.p); true } }
+    #|#into
+    #|fn W::of(k : K) -> W { KEPT.push(k.p); W::{ p: k.p } }
+    #|fn takes(into w : W) -> Unit { ignore(w.p == ptr_null()) }
+    #|fn part(h : H, async k : (K) -> Unit) -> Unit { k(K::{ p: h.p }) }
+    #|fn raw(h : H, async k : (Ptr) -> Unit) -> Unit { k(h.p) }
+    #|fn list(h : H, async k : (Array[Ptr]) -> Unit) -> Unit { k([h.p]) }
+    #|fn id(h : H, async k : (Int) -> Unit) -> Unit { k(h.id) }
+    #|
+  for c in [
+    ("ignore(part(h).await == part(h).await)", 1), ("let x = part(h).await; ignore(x == x)", 1), ("ignore(raw(h).await as Int64)", 1),
+    ("let xs = list(h).await; ignore(c_use(array_data_ptr(xs)))", 1), ("takes(part(h).await)", 1), ("ignore(id(h).await + 1)", 0), ("let n = id(h).await; ignore(n == n)", 0),
+  ] {
+    let src = head + "fn look(h : H) -> Unit { (async fn() -> Unit { " + c.0 + " })(fn() { () }) }\nfn f() -> Mutex[H] { let h = H::{ p: unsafe { c_open() }, id: 1 }  look(h); Mutex::new(move h) }\n"
+    let plain = src.replace("async k : (K) -> Unit) -> Unit { k(", ") -> K { (").replace("async k : (Ptr) -> Unit) -> Unit { k(", ") -> Ptr { (").replace("async k : (Array[Ptr]) -> Unit) -> Unit { k(", ") -> Array[Ptr] { (").replace("async k : (Int) -> Unit) -> Unit { k(", ") -> Int { (").replace("async fn", "fn").replace(".await", "").replace("})(fn() { () })", "})()")
+    for s in [src, plain] {
+      let (_, js, ds) = check_one(s)
+      if ds.length() != c.1 || ds.length() == 1 && ds[0].code != "E_NOT_SEND" { wrong.push(s + js) }
+    }
+  }
+  // The callback nobody wrote is not what is said to hold it.
+  let (_, js, ds) = check_one(head + "async fn give(h : H) -> K { K::{ p: h.p } }\nfn f(ch : Channel[H]) -> Unit { let h = H::{ p: unsafe { c_open() }, id: 1 }  give(h, fn(_k) { () }); ignore(ch.send(move h)) }\n")
+  if ds.length() != 1 || !ds[0].fixit.ends_with("it is passed to `give`: it returns a `K`, which can hold a pointer made from it") { wrong.push(js) }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: `move` and waits follow the order code runs in, in every form with two parts" {
+  let wrong : Array[String] = []
+  let same = fn(got : String, want : String) { if got != want { wrong.push(got + "  (want " + want + ")") } }
+  let head =
+    #|struct P { mut v : Int; w : Int }
+    #|enum E { Two(Int, Int) }
+    #|struct Q { xs : Array[Int]; n : Int }
+    #|fn P::plus(self : P, n : Int, m : Int) -> Int { self.v + n + m }
+    #|fn pt(v : Int) -> P { P::{ v: v, w: 0 } }
+    #|fn two(x : Int, y : Int) -> Int { x + y }
+    #|fn named(x~ : Int, y~ : Int) -> Int { x + y }
+    #|fn arr(n : Int) -> Array[Int] { [n] }
+    #|fn opt(n : Int) -> Result[Int, Int] { Ok(n) }
+    #|fn take(move xs : Array[Int]) -> Int { Mutex::new(move xs).with_lock(fn(ys : Array[Int]) -> Int { ys.length() }) }
+    #|fn with(move xs : Array[Int], n : Int) -> Int { take(move xs) + n }
+    #|fn after(n : Int, move xs : Array[Int]) -> Int { take(move xs) + n }
+    #|fn hold(xs : Array[Int]) -> Int { xs.length() }
+    #|async fn num() -> Int { 1 }
+    #|fn die() -> Never { panic("x") }
+  let codes = fn(body : String) -> String {
+    let (_, _, ds) = check_one(head + "\nasync fn f(p : Array[Int]) -> Result[Int, Int] {\n" + body + "\n}\n")
+    let sb = StringBuilder::new()
+    for d in ds { sb.write_string(d.code + "@" + d.line.to_string() + " ") }
+    sb.to_string()
+  }
+  // `$1` runs before `$2`.
+  let forms = [
+    "two($1, $2)", "named(x=$1, y=$2)", "named(y=$1, x=$2)", "$1 |> two($2)", "pt($1).plus($2, 1)", "pt(1).plus($1, $2)", "$1.max($2)",
+    "(fn(x : Int, y : Int) -> Int { x + y })($1, $2)", "$1 + $2", "$1 - $2", "1 + $1 + $2", "$1 + (1 + $2)",
+    "$1 == $2", "$1 != $2", "$1 < $2", "$1 >= $2", "arr($1) == arr($2)", "arr($1) != arr($2)", "arr($1)[0] == $2", "[] == arr(two($1, $2))",
+    "$1 == 1 && $2 == 1", "$1 == 1 || $2 == 1", "$1 is 1 && $2 is 1", "[$1, $2]", "($1, $2)", "E::Two($1, $2)", "P::{ v: $1, w: $2 }", "P::{ w: $1, v: $2 }",
+    "P::{ ..pt($1), w: $2 }", "arr($1)[$2]", "\"\\{$1} \\{$2}\"", "{ let _ = $1; $2 }", "if $1 == 1 { $2 } else { 0 }", "if $1 == 1 { 0 } else { $2 }", "if $1 is 1 { $2 } else { 0 }",
+    "match $1 { 0 => 0; _ => $2 }", "match ($1, $2) { (a, b) => a + b }", "opt($1)? + $2", "($1).to_int64() + ($2).to_int64()",
+  ]
+  let whole = [
+    "let q : E = .Two($1, $2); let _ = q", "let (a, b) = ($1, $2); let _ = a + b", "let mut z = $1; z = $2; let _ = z", "let mut z = $1; z += $2; let _ = z",
+    "let ys = arr(1); ys[$1 - 1] = $2", "let ys = arr(1); ys[$1 - 1] += $2", "pt($1).v = $2", "pt($1).v += $2", "guard $1 == 1 else { return Ok(0) }; let _ = $2",
+    "guard $1 == 1 else { return Ok($2) }", "guard $1 is 1 && $2 is 1 else { return Ok(0) }", "guard opt($1) is Ok(z) else { return Ok(0) }; let _ = z + $2",
+    "for i in $1..<$2 { let _ = i }", "for i in 0..<$1 { let _ = i }; let _ = $2", "for x in arr($1) { let _ = x }; let _ = $2", "for let mut i = $1; i < 1; i = i + 1 { () }; let _ = $2",
+    "while num().await == 0 { let _ = p }; let _ = $1; let _ = $2", "debug_assert($1 == 1, \"\\{$2}\")", "if p.length() > 0 { return Ok(two($1, $2)) }", "if $1 == 1 { return Ok($2) }",
+  ]
+  for i, f in forms { whole.push("let _ = " + f) }
+  let fill = fn(f : String, x : String, y : String) -> String { f.replace("$1", x).replace("$2", y) }
+  for f in whole {
+    let made = if f.starts_with("while num") { ("let _ = num().await; ", "E_NOT_SEND@17 ") } else { ("", "") }
+    // First the move, then the wait: the array has left before it.
+    same(f + ": " + codes("  let a = [1]; " + fill(f, "take(move a)", "num().await") + "; Ok(1)"), f + ": " + made.1)
+    same(f + ": " + codes("  let a = [1]; " + fill(f, "num().await", "take(move a)") + "; Ok(1)"), f + ": E_NOT_SEND@17 ")
+    // Without a wait in between, the form alone refuses nothing.
+    same(f + ": " + codes("  " + made.0 + (if made.0 == "" { "let a = [1]; " } else { "" }) + fill(f, "1", if made.0 == "" { "take(move a)" } else { "2" }) + "; Ok(1)"), f + ": ")
+  }
+  // Branches that leave do not reach what follows; a loop's every exit does.
+  for ok in [
+    "guard p.length() > 0 else { let _ = num().await; return Ok(0) }; let _ = take(move a)", "if p.length() > 0 { let _ = num().await; return Ok(0) }; let _ = take(move a)",
+    "match p.length() { 0 => { return Ok(num().await) }; _ => () }; let _ = take(move a)", "let n = if p.length() > 0 { return Ok(num().await) } else { 1 }; let _ = after(n, move a)",
+    "for i in 0..<2 { let b = [i]; if i == 0 { let _ = num().await; continue }; let _ = take(move b) }; let _ = a", "while num().await == 0 { let b = [1]; let _ = take(move b) }; let _ = a",
+    "while true { let b = [1]; let _ = take(move b); if num().await == 1 { break } }; let _ = a", "if num().await is n { let b = [n]; let _ = take(move b) }; let _ = a",
+    "let b = { let _ = num().await; let c = [1]; c }; let _ = take(move b); let _ = a",
+    "for i in 0..<2 { if i == 1 { let _ = num().await; return Ok(0) } }; let _ = take(move a)", "while p.length() > 5 { let _ = num().await; return Ok(0) }; let _ = take(move a)",
+    "for let mut i = 0; i < 1; i = i + 1 { if i == 3 { let _ = num().await; die() } }; let _ = take(move a)",
+    "for i in 0..<2 { let b = [i]; for j in 0..<2 { if j == 5 { let _ = num().await; return Ok(0) } }; let _ = take(move b) }; let _ = a",
+    "guard p.length() > 0 else { let _ = num().await; die() }; let _ = take(move a)", "guard p.length() > 0 else { let _ = num().await; panic(\"x\") }; let _ = take(move a)",
+    "if p.length() > 5 { let _ = num().await; die() }; let _ = take(move a)", "let n = if p.length() > 5 { let _ = num().await; panic(\"x\") } else { 1 }; let _ = after(n, move a)",
+    "let mut b = [1]; let _ = num().await; b = [2]; let _ = take(move b); let _ = a",
+    "let g = async fn() -> Int { let mut b = [1]; let _ = num().await; b = [2]; take(move b) }; let _ = g().await; let _ = a",
+    "let g = fn() { let h = async fn() -> Int { let mut b = [1]; let _ = num().await; b = [2]; take(move b) }; h(fn(_n) { () }) }; g(); let _ = a",
+    "let _ = num().await; let a = [2]; let _ = take(move a)", "let g = async fn() -> Int { num().await }; let _ = g().await; let b = [1]; let _ = take(move b); let _ = a",
+    "let g = async fn(b : Array[Int]) -> Int { let c = [b.length()]; let n = take(move c); num().await + n }; let _ = take(move a); let _ = g([1]).await",
+    // An `assert` always tests, and says its message only where nothing follows.
+    "assert(p.length() == 0, \"\\{num().await}\"); let _ = take(move a)",
+    "if p.length() > 5 { let _ = num().await; assert({ return Ok(1) }, \"m\") }; let _ = take(move a)", "if p.length() > 5 { let _ = num().await; assert(die(), \"m\") }; let _ = take(move a)",
+  ] { same(ok + ": " + codes("  let a = [1]; " + ok + "; Ok(1)"), ok + ": ") }
+  for no in [
+    "while true { if num().await == 1 { break } }; let _ = take(move a)", "for i in 0..<2 { if i == 0 { let _ = num().await; continue } }; let _ = take(move a)",
+    "for i in 0..<2 { let b = [i]; if i == 0 { let _ = num().await }; let _ = take(move b) }",
+    "for i in 0..<2 { let b = [i]; let mut j = 0; while j < 1 { j = j + num().await; if j > 0 { break } }; let _ = take(move b) }",
+    "for let mut i = 0; i < 1; i = i + num().await { () }; let _ = take(move a)", "guard num().await == 1 else { return Ok(0) }; let _ = take(move a)",
+    "guard p.length() > 0 else { let _ = num().await; return Ok(take(move a)) }", "guard num().await is a1 && p.length() > 0 else { return Ok(take(move a) + 0) }; let _ = a1",
+    "if num().await == 0 || num().await == 1 { let _ = take(move a) }", "let g = async fn() -> Int { let b = [1]; let n = num().await; take(move b) + n }; let _ = g().await; let _ = a",
+    "let _ = num().await; if p.length() > 0 { let a = [1]; let _ = a }; let _ = take(move a)",
+    "for i in 0..<2 { if i == 1 { let _ = num().await; break } }; let _ = take(move a)", "for i in 0..<2 { if i == 0 { let _ = num().await; continue }; return Ok(0) }; let _ = take(move a)",
+    "for i in 0..<2 { if i == 1 { let _ = num().await; if p.length() > 0 { return Ok(0) } } }; let _ = take(move a)",
+    "for i in 0..<2 { if i == 1 { let _ = num().await; break }; for j in 0..<2 { let _ = j } }; let _ = take(move a)",
+    "for i in 0..<2 { if i == 0 { let _ = num().await; continue }; for j in 0..<2 { let _ = j }; return Ok(0) }; let _ = take(move a)",
+    "for _ in 0..<2 { for j in 0..<2 { if j == 1 { let _ = num().await; break } } }; let _ = take(move a)",
+    "let die = fn() { () }; if p.length() > 0 { let _ = num().await; die() }; let _ = take(move a)",
+    "let mut b = [1]; let _ = num().await; if p.length() > 0 { b = [2] }; let _ = take(move b); let _ = a", "let mut b = [1]; b = [2]; let _ = num().await; let _ = take(move b); let _ = a",
+    "let mut b = [1]; let _ = num().await; for i in 0..<1 { b = [i] }; let _ = take(move b); let _ = a",
+    "let g = async fn() -> Int { let mut b = [1]; b = [2]; let _ = num().await; take(move b) }; let _ = g().await; let _ = a",
+    "let g = async fn(c : Bool) -> Int { let mut b = [1]; let _ = num().await; if c { b = [2] }; take(move b) }; let _ = g(true).await; let _ = a",
+    // A block does not make what it made before its wait new.
+    "let b = { let c = [1]; let _ = num().await; c }; let _ = take(move b); let _ = a", "let b = if num().await == 1 { let c = [1]; let _ = num().await; c } else { [2] }; let _ = take(move b); let _ = a",
+    "let b = match p.length() { 0 => [1]; _ => { let c = [1]; let _ = num().await; c } }; let _ = take(move b); let _ = a",
+    // What an `assert` says, and all of a `debug_assert`, may not have run: neither leaves the function nor makes a value new.
+    "assert(num().await == 1, \"m\"); let _ = take(move a)", "if p.length() > 0 { let _ = num().await; assert(true, { return Ok(1) }) }; let _ = take(move a)",
+    "if p.length() > 0 { let _ = num().await; assert(true, panic(\"x\")) }; let _ = take(move a)", "let mut b = [1]; let _ = num().await; assert(true, { b = [2]; \"m\" }); let _ = take(move b); let _ = a",
+    "debug_assert(num().await == 1, \"m\"); let _ = take(move a)", "if p.length() > 0 { let _ = num().await; debug_assert({ return Ok(1) }, \"m\") }; let _ = take(move a)",
+    "if p.length() > 0 { let _ = num().await; debug_assert(true, { return Ok(1) }) }; let _ = take(move a)",
+    "let mut b = [1]; let _ = num().await; debug_assert({ b = [2]; true }, \"m\"); let _ = take(move b); let _ = a",
+    "let mut b = [1]; let _ = num().await; let _ = debug_assert({ b = [2]; true }, \"m\"); let _ = take(move b); let _ = a",
+  ] { same(no + ": " + codes("  let a = [1]; " + no + "; Ok(1)"), no + ": E_NOT_SEND@17 ") }
+  same(codes("  let a = [1]; for i in 0..<2 { let _ = i; let _ = take(move a); let _ = num().await }; Ok(1)"), "E_NOT_SEND@17 E_USE_AFTER_MOVE@17 ")
+  // An operand waiting for a later one is held by the code after the wait, like a name.
+  for v in ["move a", "[1]", "arr(1)", "{ let b = [1]; b }"] {
+    same(v + ": " + codes("  let a = [1]; let _ = with(" + v + ", num().await); Ok(1)"), v + ": E_NOT_SEND@17 ")
+    if v != "arr(1)" { same(v + ": " + codes("  let a = [1]; let _ = with(" + v + ", 1); Ok(num().await)"), v + ": ") }
+  }
+  same(codes("  let _ = after(num().await, [1]); let _ = Mutex::new(Q::{ n: num().await, xs: [1] }); Ok(1)"), "")
+  same(codes("  let _ = Mutex::new(Q::{ xs: [1], n: num().await }); Ok(1)"), "E_NOT_SEND@17 ")
+  same(codes("  let _ = Mutex::new([[1], [num().await]]); Ok(1)"), "E_NOT_SEND@17 ")
+  // The same in an async closure of a function that is not `async`.
+  let clo = fn(body : String) -> String { codes("  Ok(1)\n}\nfn g() -> Unit {\n  let h = async fn() -> Int { let a = [1]; " + body + " }; h(fn(_n : Int) { () })") }
+  same(clo("take(move a) == num().await; 1"), "")
+  same(clo("let _ = num().await == take(move a); 1"), "E_NOT_SEND@20 ")
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: a `Scope` parameter is refused however its type is found" {
+  let head = "fn on(w : World, f : (Scope, (Int) -> Unit) -> Unit) -> Unit { scope(w, fn(s) { f(s, fn(_) { () }) }) }\nstruct R { f : (Scope, (Int) -> Unit) -> Unit }\nfn pair(f : (Option[(Scope, Int)], () -> Unit) -> Unit) -> Unit { let _ = f }\nfn use1(s : Scope) -> Unit { let _ = spawn(s, fn() { () }) }\nasync fn nap() -> Unit { () }\n"
+  as_err("from the call", head + "fn go(w : World) -> Unit { on(w, async fn(s) -> Int { nap().await; let _ = spawn(s, fn() { () }); 1 }) }\n", 6, 43, "E_SCOPE_ESCAPE")
+  as_err("never waiting", head + "fn go() -> R { R::{ f: async fn(s) -> Int { let _ = spawn(s, fn() { () }); 7 } } }\n", 6, 33, "E_SCOPE_ESCAPE")
+  as_err("in a tuple", head + "fn go() -> Unit { pair(async fn(o) { nap().await; let _ = o }) }\n", 6, 33, "E_SCOPE_ESCAPE")
+  as_err("written", head + "fn go() -> Unit { let _g = async fn(s : Scope) -> Int { nap().await; nap().await; use1(s); 1 } }\n", 6, 37, "E_SCOPE_ESCAPE")
+  as_err("of an `async fn`", head + "async fn go(s : Scope) -> Int { nap().await; nap().await; use1(s); 1 }\n", 6, 13, "E_SCOPE_ESCAPE")
+}
+
+///|
+test "async: what a wait took is said with its line" {
+  let head =
+    #|struct P { x : Array[Int]; n : Int }
+    #|fn take(move b : Array[Int]) -> Unit { let _ = b }
+    #|fn pair(move b : Array[Int], n : Int) -> Unit { let _ = (b, n) }
+    #|async fn num() -> Int { 1 }
+    #|fn keeps(all : Array[Array[Int]], b : Array[Int]) -> Unit { all.push(b) }
+    #|
+  let wrong : Array[String] = []
+  let more = "async fn arr() -> Array[Int] { [1] }\nasync fn opt() -> Option[Array[Int]] { Some([1]) }\n"
+  let check = fn(body : String) { check_one(head + "async fn f(c : Bool, s : Array[Int], move q : Array[Int]) -> Unit {\n" + body + "\n}\n" + more) }
+  let says = fn(body : String, why : String) {
+    let (_, js, ds) = check(body)
+    let got = if ds.length() == 1 && ds[0].code == "E_NOT_SEND" { ds[0].fixit } else { js }
+    if !got.ends_with(why) { wrong.push(body + ": " + got + " (want " + why + ")") }
+  }
+  let made = fn(name : String, line : Int) -> String {
+    "`" + name + "` was made before the `.await` on line " + line.to_string() + ", and the code that waits may still hold it; make it after that wait, or hand it over before it"
+  }
+  let held = fn(line : Int) -> String {
+    "; the value may be reachable elsewhere: it is worked out before the `.await` on line " + line.to_string() +
+    ", later in the same expression, and the code that waits may still hold it; put what that `.await` gives in a variable first"
+  }
+  let of = fn(name : String) -> String { held(8).replace("the value", "`" + name + "`") }
+  let same = fn(why : String) -> String { why.replace(", and the code", ", later in the same expression, and the code") }
+  let at_b = "; `b` may be reachable elsewhere: " + made("b", 8)
+  says("let b = [1]\nlet n = num().await\ntake(move b); let _ = n", at_b)
+  says("let b = [1]\nlet n = num().await\npair(move b, n)", at_b)
+  says("let b = [1]\nlet n = num().await\nlet m = Mutex::new(move b); let _ = (m, n)", at_b)
+  says("let b = [1]\nlet n = num().await\nlet ch : Channel[Array[Int]] = Channel::new(1); let _ = ch.send(move b); let _ = n", at_b)
+  // The nearest wait on the way here, not one of another branch or of the end of the body.
+  says("let b = [1]; if c {\nlet _ = num().await } else {\n() }; take(move b);\nlet _ = num().await", at_b)
+  says("let b = [1]; let _ = num().await;\nif c { take(move b) } else {\nlet _ = num().await }", "; `b` may be reachable elsewhere: " + made("b", 7))
+  says("let b = [1]; let mut i = 0; while i < 2 { i += 1; take(b.copy()); let n = b.length();\nlet _ = num().await; let _ = n };\nlet a = [1]; take(move a); take(move b)", at_b)
+  // Through another name.
+  says("let d = { let b = [1]\nlet _ = num().await\nb }; take(move d)", "; `d` may be reachable elsewhere: " + made("b", 8))
+  says("let d = if c { let b = [1]\nlet _ = num().await\nb } else { [2] }; take(move d)", "; `d` may be reachable elsewhere: " + made("b", 8))
+  says("let m = Mutex::new({ let b = [1]\nlet _ = num().await\nb }); let _ = m", "; the value may be reachable elsewhere: " + made("b", 8))
+  // Operands of one expression.
+  says("let b = [1]\npair(move b, num().await)", same(at_b))
+  says("pair([1],\nnum().await)", held(8))
+  says("let m = Mutex::new(P::{ x: [1],\nn: num().await }); let _ = m", held(8))
+  says("let p = P::{ x: [1],\nn: num().await }; let m = Mutex::new(move p); let _ = m", of("p"))
+  says("let b = [1]\nlet _ = num().await\nlet p = P::{ x: move b, n: 1 }; let m = Mutex::new(move p); let _ = m", "; `p` may be reachable elsewhere: " + made("b", 8))
+  says("let b = [1]\nlet _ = num().await\nlet d = match c { true => [2], false => { let e = move b; e } }; take(move d)", "; `d` may be reachable elsewhere: " + made("b", 8))
+  says("let b = [1]\nlet _ = num().await\nlet m = Mutex::new(b); let _ = m", at_b)
+  // A parameter cannot be made later.
+  let at_q = "; `q` may be reachable elsewhere: `q` was received before the `.await` on line 7, and the code that waits may still hold it; hand it over before that wait"
+  says("let _ = num().await\ntake(move q)", at_q)
+  says("pair(move q, num().await)", same(at_q))
+  // What a wait gave, whatever is done with it.
+  let given = fn(name : String) -> String {
+    "; " + name + " may be reachable elsewhere: the `.await` on line 7 gave it, and what answered there may still hold it; wait for `Send` data, and make the value from it after the wait"
+  }
+  for body in [
+    "let b = arr().await\ntake(move b)",
+    "let b = arr().await; ignore(b.length()); take(move b)",
+    "let b = arr().await; keeps([[0]], b); take(move b)",
+    "let b = arr().await\nlet _ = num().await\ntake(move b)",
+    "let b = if c { arr().await } else { [2] }; take(move b)",
+    "if opt().await is Some(b) { take(move b) }",
+    "match opt().await { Some(b) => take(move b); None => () }",
+  ] {
+    says(body, given("`b`"))
+  }
+  says("take(arr().await)", given("the value"))
+  says("let m = Mutex::new(P::{ x: arr().await,\nn: 1 }); let _ = m", given("the value"))
+  let (_, js, ds) = check("let mut b = arr().await; b = [2]; take(move b)")
+  assert_true(ds.length() == 0, js)
+  // Another reason, and no wait.
+  says("let _ = num().await; let b = [1]; let all = [[0]]; keeps(all, b); take(move b)", "`b` may be reachable elsewhere: it is passed to `keeps` on line 7, which stores it in `all`")
+  // Not a word of a wait where the same code is refused without it.
+  for wait in ["", "let _ = num().await; "] {
+    for body in [
+      "let n = 3; @let p = P::{ x: s, n: n }; let m = Mutex::new(move p); let _ = m",
+      "let b = [1]; let all = [[0]]; all.push(b); @take(move b)",
+      "let b = [1]; let all = [[0]]; all.push(b); @let p = P::{ x: b, n: 1 }; let m = Mutex::new(move p); let _ = m",
+      "let b = [1]; @let p = P::{ x: b, n: 1 }; let m = Mutex::new(move p); let _ = m",
+      "let b = [1]; @let d = b; take(move d); let _ = b",
+      "let b = [1]; @let m = Mutex::new(P::{ x: b, n: 1 }); let _ = m",
+      "let b = [1]; @let d = if c { b } else { [2] }; take(move d)",
+      "let b = [1]; @let d = match c { true => b, false => [2] }; take(move d)",
+      "let b = [1]; @let d = if c { move b } else { s }; take(move d)",
+      "let b = [1]; @let d = if c { s } else { move b }; take(move d)",
+      "let b = [1]; @let d = (move b, s); let m = Mutex::new(move d); let _ = m",
+      "let b = [1]; @let d = move b; let all = [[0]]; all.push(d); take(move d)",
+      "let b = [1]; @pair(b.copy(), 1); take(s); let _ = b",
+    ] {
+      let (_, js, ds) = check(body.replace("@", wait))
+      if ds.length() != 1 || ds[0].code != "E_NOT_SEND" || ds[0].fixit.contains(".await") { wrong.push(wait + body + ": " + js) }
+    }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: a wait beside code the checker visits before what runs first" {
+  let head =
+    #|struct Box { mut n : Int }
+    #|fn alias(keep : Array[Box], b : Box) -> Int { keep.push(b); 0 }
+    #|fn put(out : Array[Mutex[Box]], move b : Box) -> Result[Int, String] { out.push(Mutex::new(move b)); Ok(0) }
+    #|fn put_at(n : Int, out : Array[Mutex[Box]], move b : Box) -> Result[Int, String] { ignore(n); put(out, move b) }
+    #|fn clo(m : Mutex[() -> Int]) -> Result[Int, String] { ignore(m); Ok(1) }
+    #|fn run[T](f : (T) -> Unit, x : T, m : Mutex[Box]) -> Unit { f(x); ignore(m) }
+    #|struct Runner {}
+    #|fn Runner::run[T](self : Runner, f : (T) -> Unit, x : T, m : Mutex[Box]) -> Unit { ignore(self); f(x); ignore(m) }
+    #|async fn num() -> Int { 1 }
+    #|
+  let wrong : Array[String] = []
+  // Refused (`why`: "wait", or "other" where no wait may be named) or accepted ("").
+  let check = fn(body : String, why : String) {
+    let (_, js, ds) = check_one(head + "async fn f(keep : Array[Box], out : Array[Mutex[Box]], r : Runner, ch : Channel[Box], w : World) -> Unit {\n" + body + "\n}\n")
+    let got = if ds.length() == 0 { "" } else if ds.length() > 1 || ds[0].code != "E_NOT_SEND" { js } else if ds[0].fixit.contains("before the `.await`") { "wait" } else { "other" }
+    if got != why { wrong.push(body + ": " + got + " (want " + why + ") " + js) }
+  }
+  let b = "let b = Box::{ n: 1 }; "
+  let w = "let _ = num().await; "
+  // `Ok(_) == call`: the right side is checked first and runs last.
+  for eq in [("ignore(", " == ", ")"), ("ignore(", " != ", ")"), ("ignore(physical_equal(", ", ", "))")] {
+    let cmp = fn(l : String, r : String) -> String { eq.0 + l + eq.1 + r + eq.2 }
+    check(b + cmp("Ok(b.n)", "put(out, move b)"), "")
+    check(w + b + cmp("Ok(b.n)", "put(out, move b)"), "")
+    check(b + cmp("Ok(b.n)", "put(out, move b)") + "; " + w, "")
+    check(b + w + cmp("Ok(b.n)", "put(out, move b)"), "wait")
+    // The wait on either side of it.
+    check(b + cmp("Ok(num().await)", "put(out, move b)"), "wait")
+    check(b + cmp("Ok(1)", "put_at(num().await, out, move b)"), "wait")
+    check(cmp("Ok(num().await)", "{ " + b + "put(out, move b) }"), "")
+    check(b + cmp("Ok(b.n)", "{ let r = put(out, move b); " + w + "r }"), "")
+    // The left side makes another owner: refused with a wait and without, and not because of it.
+    check(b + cmp("Ok(alias(keep, b))", "put(out, move b)"), "other")
+    check(w + b + cmp("Ok(alias(keep, b))", "put(out, move b)"), "other")
+    check(b + w + cmp("Ok(alias(keep, b))", "put(out, move b)"), "other")
+    check(b + cmp("Ok(alias(keep, b) + num().await)", "put(out, move b)"), "other")
+    check(b + w + cmp("Ok(alias(keep, b))", "{ let c = b; put(out, move c) }"), "other")
+    check(b + w + cmp("Ok(alias(keep, b))", "{ let c = move b; put(out, move c) }"), "other")
+    // The missing `move` is written for the author only where it would compile.
+    for left in [("Ok(b.n)", "", true), ("Ok(b.n)", w, false), ("Ok(alias(keep, b))", "", false), ("Ok(alias(keep, b))", w, false), ("Ok(num().await)", "", false)] {
+      let body = b + left.1 + cmp(left.0, "put(out, b)")
+      let (_, js, ds) = check_one(head + "async fn f(keep : Array[Box], out : Array[Mutex[Box]]) -> Unit {\n" + body + "\n}\n")
+      if ds.length() != 1 || js.contains("\"machine\"") != left.2 { wrong.push(body + ": " + js) }
+    }
+    // Every other way to hand `b` over.
+    for hand in ["{ let _ = ch.send(move b); Ok(0) }", "clo(Mutex::new(fn() { let c = move b; c.n }))"] {
+      check(b + cmp("Ok(b.n)", hand), "")
+      check(b + cmp("Ok(alias(keep, b))", hand), "other")
+      check(b + w + cmp("Ok(alias(keep, b))", hand), "other")
+      // For a closure, it is not said that the wait is why.
+      check(b + w + cmp("Ok(b.n)", hand), if hand.contains("send") { "wait" } else { "other" })
+    }
+    for hand in ["let _ = spawn(s, fn() { let c = move b; ignore(c.n) })", "let g = fn() { let c = move b; ignore(c.n) }; let _ = spawn(s, move g)"] {
+      let on = fn(left : String) -> String { "scope(w, fn(s) { " + b + cmp(left, "{ " + hand + "; Ok(0) }") + " })" }
+      check(on("Ok(b.n)"), "")
+      check(on("Ok(alias(keep, b))"), "other")
+      check(w + on("Ok(alias(keep, b))"), "other")
+      // `scope` runs its callback once, so it may take what is made around it: not after a wait.
+      check(b + "scope(w, fn(s) { " + hand + " })", "")
+      check(b + w + "scope(w, fn(s) { " + hand + " })", if hand.contains("move g") { "other" } else { "wait" })
+      check(w + b + "scope(w, fn(s) { " + hand + " })", "")
+    }
+    check(b + "let g = fn() { let c = move b; ignore(c.n) }; " + w + "scope(w, fn(s) { let _ = spawn(s, move g) })", "wait")
+    let on = fn(left : String) -> String { "scope(w, fn(s) { " + b + "let g = fn() { let c = move b; ignore(c.n) }; let hs = [fn() { () }]; " + cmp(left, "{ let _ = spawn(s, move g); Ok(0) }") + " })" }
+    check(on("Ok(hs.length())"), "")
+    check(on("Ok({ hs.push(g); 0 })"), "other")
+    // After it, what it read is free again and what it shared is not.
+    check(b + cmp("Ok(b.n)", "Ok(num().await)") + "; ignore(put(out, move b))", "wait")
+    check(b + cmp("Ok(b.n)", "Ok(b.n + 1)") + "; ignore(put(out, move b))", "")
+  }
+  // A closure whose parameter needs the other arguments is checked last and runs first.
+  for call in ["run", "r.run"] {
+    check(b + call + "(fn(x) { ignore(x) }, 1, Mutex::new(move b))", "")
+    check(w + b + call + "(fn(x) { ignore(x) }, 1, Mutex::new(move b))", "")
+    check(b + w + call + "(fn(x) { ignore(x) }, 1, Mutex::new(move b))", "wait")
+    check(b + call + "(fn(x) { ignore(x) }, num().await, Mutex::new(move b))", "wait")
+    check(call + "(fn(x) { ignore(x) }, num().await, { " + b + "Mutex::new(move b) })", "")
+    check(b + call + "(fn(x) { b.n = x }, 1, Mutex::new(move b))", "other")
+    check(b + call + "(fn(x) { b.n = x }, num().await, Mutex::new(move b))", "other")
+    check(b + w + call + "(fn(x) { b.n = x }, 1, Mutex::new(move b))", "other")
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: what an `.await` in a plain closure is told to do" {
+  let head =
+    #|async fn num() -> Int { 1 }
+    #|fn on(f : (Int) -> Int) -> Int { f(1) }
+    #|fn later(f : (Int, (Int) -> Unit) -> Unit) -> Unit { f(1, fn(_n) { () }) }
+    #|
+  let wrong : Array[String] = []
+  for c in [
+    ("let _ = m.with_lock(fn(_v) { num().await })", true), ("scope(w, fn(_s) { let _ = num().await })", true), ("let _ = on(fn(x) { x + num().await })", true),
+    ("let f = fn(x : Int) -> Int { x + num().await }; let _ = f(1)", false), ("let f : (Int) -> Int = fn(x) { x + num().await }; let _ = f(1)", false),
+    ("later(fn(x, k) { k(x + num().await) })", false),
+  ] {
+    for kind in ["async fn", "fn"] {
+      let (_, js, ds) = check_one(head + kind + " f(w : World, m : Mutex[Int]) -> Unit { " + c.0 + " }\n")
+      let ok = ds.length() > 0 && ds[0].code == "E_ASYNC" && ds[0].fixit.contains(if c.1 { "`.await` after it, in an `async fn` or an async closure" } else { "`async fn(...) -> R { ... }`" })
+      if !ok { wrong.push(kind + " " + c.0 + ": " + js) }
+    }
+  }
+  assert_true(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "async: where a plain function is wanted, the fix-it starts the async part in it" {
+  let head =
+    #|async fn num(n : Int) -> Int { n }
+    #|struct B { mut on : (Int) -> Unit; calc : (Int) -> Int }
+    #|fn on(f : (Int) -> Unit) -> Unit { f(1) }
+    #|fn opt(f? : () -> Unit) -> Unit { let _ = f }
+    #|fn later(f : (Int, (Int) -> Unit) -> Unit) -> Unit { f(1, fn(_n) { () }) }
+    #|
+  let start = "(async fn() -> Unit { ... })(fn() { })"
+  let hint = fn(src : String) -> String {
+    let (_, js, ds) = check_one(head + src + "\n")
+    if ds.length() == 1 { ds[0].fixit } else { js }
+  }
+  for c in [
+    ("on(async fn(x) { let _ = num(x).await })", "x"), ("opt(f=async fn() -> Unit { let _ = num(1).await })", ""),
+    ("let f : () -> Unit = async fn() { let _ = num(1).await }; f()", ""), ("b.on = async fn(n) { let _ = num(n).await }", "n"),
+    ("let _ = B::{ on: async fn(n) { let _ = num(n).await }, calc: b.calc }", "n"),
+  ] {
+    let got = hint("fn f(b : B) -> Unit { " + c.0 + " }")
+    assert_true(got == "nothing waits for an async closure here: start it in a plain one, `fn(" + c.1 + ") { " + start + " }`", c.0 + ": " + got)
+  }
+  // A result is wanted at once, and a function that takes a callback is an async one.
+  for c in ["let _ = B::{ on: b.on, calc: async fn(n) { num(n).await } }", "let _ = l.with_lock(async fn(v) -> Int { v })", "let _ : (Int) -> Int = async fn(n) { num(n).await }"] {
+    let got = hint("fn f(b : B, l : Mutex[Int]) -> Unit { let _ = l\n" + c + " }")
+    assert_true(got.starts_with("what calls this closure needs its result at once: "), c + ": " + got)
+  }
+  assert_eq(hint("fn f() -> Unit { later(async fn(s : String) -> Int { s.length() }) }"), "pass a value of type `(Int, (Int) -> Unit) -> Unit`")
+  // The parameters are counted without the callback, and too many or too few are the one error there is.
+  for c in [
+    ("later(async fn(a, b) -> Int { a + b })", "this closure takes 2 parameter(s), but it is called with 1"), ("later(async fn(a, b) -> Int { a })", "this closure takes 2 parameter(s), but it is called with 1"),
+    ("later(async fn() -> Int { 1 })", "this closure takes 0 parameter(s), but it is called with 1"), ("later0(async fn(a) -> Int { a })", "this closure takes 1 parameter(s), but it is called with 0"),
+    ("on(async fn(a, b) -> Int { a + b })", "an async closure is given where a plain one is called"), ("opt(f=async fn(a) -> Unit { let _ = num(a).await })", "an async closure is given where a plain one is called"),
+  ] {
+    let (_, js, ds) = check_one(head + "fn later0(f : ((Int) -> Unit) -> Unit) -> Unit { f(fn(_n) { () }) }\nfn f() -> Unit { " + c.0 + " }\n")
+    assert_true(ds.length() == 1 && ds[0].message == c.1, c.0 + ": " + js)
+  }
+  // Nothing is said of a parameter whose type the call works out.
+  as_ok("inferred", head + "fn both[A, B, R](f : (A, B) -> R, a : A, b : B) -> R { f(a, b) }\nfn f() -> Unit { both(async fn(n : Int) -> Int { num(n).await }, 1, fn(_n : Int) { () }) }\n")
+  for src in ["test \"t\" { let _ = num(1).await }", "fn f() -> Unit { on(fn(x) { let _ = num(x).await }) }"] {
+    let got = hint(src)
+    assert_true(got.contains(" starts the part that waits: `" + start + "`"), src + ": " + got)
+  }
+  as_ok("started", head + "fn f() -> Unit { on(fn(x) { (async fn() -> Unit { let _ = num(x).await })(fn() { }) }) }\ntest \"t\" { (async fn() -> Unit { let _ = num(1).await })(fn() { }) }\n")
+}
+
+///|
+test "async: one body waits at most 1,000 times in a row" {
+  let head = "async fn one(n : Int) -> Int { n }\nasync fn f(n : Int) -> Int {\n  let mut t = n\n"
+  let row = fn(n : Int) -> String { Array::make(n, "  t = t + one(t).await\n").join("") }
+  // The deepest that code generation has to go.
+  let cr = check_source_files_full("aslimit", ["a.pion"], [head + row(1000) + "  t\n}\n"])
+  assert_true(cr.diagnostics.length() == 0 && emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa.contains("$pion_fn_f"), check_result_to_json(cr.diagnostics))
+  as_err("in a row", head + row(1001) + row(5) + "  t\n}\n", 1004, 17, "E_ASYNC")
+  as_err("of a closure in it", head + row(999) + "  let g = async fn() -> Int { one(1).await + one(2).await }\n  g().await\n}\n", 1003, 52, "E_ASYNC")
+  as_ok("on different paths", head + row(990) + "  match t {\n" + Array::make(50, "    1 => one(1).await\n").join("") + "    _ => { while t > 9 { t = one(3).await }; t }\n  }\n}\n")
+}
+
+///|
+test "async: an `#into` converter is plain" {
+  let first = fn(src : String) -> String {
+    let (_, js, ds) = check_one("async fn num(n : Int) -> Int { n }\nstruct A { n : Int }\nstruct B { n : Int }\n" + src + "\n")
+    if ds.length() > 0 { ds[0].code + ": " + ds[0].message } else { js }
+  }
+  assert_eq(first("#into\nasync fn B::of(a : A) -> B { B::{ n: num(a.n).await } }"), "E_INVALID_INTO: `#into` converter `B::of` cannot be `async`: it gives its value at once")
+  assert_eq(first("#into\nfn B::of(a : A, async k : (B) -> Unit) -> Unit { k(B::{ n: a.n }) }"), "E_INVALID_INTO: `#into` converter `B::of` must take exactly 1 parameter, found 2")
+}
+
+///|
+test "async: a converted argument has the place that the source shows" {
+  let src =
+    #|struct S { n : Int }
+    #|struct B { n : Int }
+    #|#into
+    #|fn B::of(s : S) -> B { B::{ n: s.n + LATER } }
+    #|async fn first(into b~ : B) -> Int { b.n }
+    #|async fn some(a : Int, into b : B, into c~ : B, into d? : B) -> Int { a + b.n + c.n + (if d is Some(x) { x.n } else { 0 }) }
+    #|async fn S::by[T](self : S, into b : B, x : T, into c~ : B) -> T { ignore((self, b, c)); x }
+    #|async fn g(s : S) -> Int { first(b=s).await + some(1, s, d=s, c=s).await + some(c=B::{ n: 1 }, 1, s).await + s.by(c=s, B::{ n: 1 }, 2).await }
+    #|let START : Int = { let r = [0]; g(S::{ n: 1 }, fn(n) { r[0] = n }); r[0] }
+    #|let LATER : Int = 1
+    #|
+  // `b=s`; `s`, `d=s` and `c=s`; `s`; `c=s`.
+  for text in [src, src.replace("async ", "").replace(".await", "").replace("{ let r = [0]; g(S::{ n: 1 }, fn(n) { r[0] = n }); r[0] }", "g(S::{ n: 1 })")] {
+    let cr = check_source_files_full("main", ["main.pion"], [text])
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let at : Array[String] = []
+    for k in cr.tc.implicit_calls.keys() {
+      if cr.tc.implicit_calls.get(k) is Some(IcIntoArgs(arr)) { at.push(""); for p in arr { at[at.length() - 1] = at[at.length() - 1] + p.0.to_string() } }
+    }
+    at.sort()
+    assert_true(at.join(" ") == "0 0 123 2", at.join(" "))
+  }
+}
+
+///|
+test "async: an instance shares no code with one whose type argument lives for less long" {
+  let decls =
+    #|struct Hidden { f : () -> Int }
+    #|async fn hold[T](mk : () -> T, check : () -> Bool, o : Option[T]) -> Bool { if o is Some(_) { return false }; let v = mk(); check() }
+    #|fn later[T](mk : () -> T, o : Option[T], k : (Int) -> Unit) -> Unit { let g = async fn() -> Int { let v = mk(); if o is Some(_) { 1 } else { 2 } }; g(k) }
+    #|fn through[T](mk : () -> T, check : () -> Bool, o : Option[T], k : (Bool) -> Unit) -> Unit { hold(mk, check, o, k) }
+    #|fn plain[T](mk : () -> T, o : Option[T]) -> Int { let v = mk(); if o is Some(_) { 1 } else { 2 } }
+    #|
+  let two = fn(call : (String) -> String, arrays_first : Bool) -> String {
+    let (a, h) = (call("fn() { [1] }"), call("fn() { Hidden::{ f: fn() { 1 } } }"))
+    if arrays_first { a + h } else { h + a }
+  }
+  for first in [true, false] {
+    let body = two(fn(mk) { "  hold(" + mk + ", fn() { true }, None, fn(_b) { () })\n" }, first) +
+      two(fn(mk) { "  later(" + mk + ", None, fn(_n) { () })\n" }, first) +
+      two(fn(mk) { "  through(" + mk + ", fn() { true }, None, fn(_b) { () })\n" }, first) +
+      two(fn(mk) { "  let _ = plain(" + mk + ", None)\n" }, first)
+    let ssa = wk_canon_ssa("asinst", decls + "pub fn main(world : World) -> Int {\n" + body + "  0\n}\n")
+    for name in ["hold", "later"] {
+      assert_true(ssa.contains("$pion_fn_" + name + "__mono__ZO") && ssa.contains("$pion_fn_" + name + "__mono__ZK_ZO"), name + ": " + ssa)
+    }
+    assert_true(!ssa.contains("plain__mono__ZK") && !ssa.contains("through__mono__ZK"), ssa)
+    // It holds nothing itself, but calls two different instances.
+    let mut calls = 0
+    for line in ssa.split("\n") { if line.contains("function") && line.contains("$pion_fn_through__mono__ZO_ZC") { calls = calls + 1 } }
+    assert_true(calls == 2, "through: " + calls.to_string())
+  }
+}
+
+///|
+/// The order in which the constants of `src` are worked out, or `cycle`. What an incremental build finds
+/// before it knows the types is the same, or it says that it needs them.
+fn consts_order(name : String, src : String) -> String {
+  let cr = check_source_files_full("main", ["main.pion"], [src])
+  let hot = compute_const_init_plan_from_sigs([emit_file_sig_entries(parse_source("main.pion", src).file)])
+  if cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_CONST_CYCLE" {
+    assert_true(hot.has_cycle || hot.has_ambiguous_method, name + ": the cycle is not seen without types")
+    return "cycle"
+  }
+  assert_true(cr.diagnostics.length() == 0, name + ": " + check_result_to_json(cr.diagnostics))
+  let order = compute_const_init_plan_from_pkg_tc(cr.pkg, cr.tc).order.join(" ")
+  assert_true(hot.has_ambiguous_method || hot.order.join(" ") == order, name + ": without types " + hot.order.join(" ") + ", with them " + order)
+  order
+}
+
+///|
+test "async: constants are worked out before the callback that reads them runs" {
+  // `A` runs `go`. What each does with a function that reads `B`, a constant declared after `A`.
+  let head =
+    #|let A : Int = go()
+    #|let B : Array[Int] = mk()
+    #|fn mk() -> Array[Int] { [1, 2] }
+    #|
+  let by_hand = "fn go() -> Int { let mut r = 0; "
+  let waits = "fn go() -> Int { let mut r = 0; (async fn() -> Unit { "
+  let tried =
+    #|#try enum Rz[T, E] { Okz(T); Errz(E) }
+    #|fn load() -> Rz[Int, () -> Int] { Rz::Okz(stop()? + 1) }
+    #|fn go() -> Int { match load() { Rz::Okz(n) => n; Rz::Errz(h) => h() } }
+    #|
+  let cases = [
+    ("the callback of an async function", "async fn load() -> Int { 1 }\n" + by_hand + "load(fn(n) { r = n + B.length() }); r }\n", "B A"),
+    ("the callback of one without a last value", "async fn load() -> Unit { let _ = 1 }\n" + by_hand + "load(fn() { r = B.length() }); r }\n", "B A"),
+    ("the callback of an async method", "struct S { n : Int }\nasync fn S::load(self : S) -> Int { self.n }\n" + by_hand + "S::{ n: 1 }.load(fn(n) { r = n + B.length() }); r }\n", "B A"),
+    ("the callback of an async closure", by_hand + "(async fn() -> Int { 1 })(fn(n) { r = n + B.length() }); r }\n", "B A"),
+    ("the callback of a constant that is one", "let C : ((Int) -> Unit) -> Unit = async fn() -> Int { 1 }\n" + by_hand + "C(fn(n) { r = n + B.length() }); r }\n", "B C A"),
+    ("a function that is returned", "async fn load() -> () -> Int { fn() -> Int { B.length() } }\n" + by_hand + "load(fn(h) { r = h() }); r }\n", "B A"),
+    ("one that is returned early", "async fn load(n : Int) -> () -> Int { if n > 0 { return fn() -> Int { B.length() } }; fn() -> Int { 0 } }\n" + waits + "let h = load(1).await; r = h() })(fn() { }); r }\n", "B A"),
+    ("one that a `?` returns", "async fn load() -> Result[Int, () -> Int] { let r : Result[Int, () -> Int] = Err(fn() -> Int { B.length() }); let n = r?; Ok(n) }\n" + waits + "r = match load().await { Ok(n) => n; Err(h) => h() } })(fn() { }); r }\n", "B A"),
+    ("one that a `?` on a `#try` enum returns", tried + "fn stop() -> Rz[Int, () -> Int] { Rz::Errz(fn() -> Int { B.length() }) }\n", "B A"),
+    ("one that reads `A`", tried + "fn stop() -> Rz[Int, () -> Int] { Rz::Errz(fn() -> Int { A }) }\n", "cycle"),
+    ("a parameter that is returned", "async fn same(h : () -> Int) -> () -> Int { h }\n" + waits + "let h = same(fn() -> Int { B.length() }).await; r = h() })(fn() { }); r }\n", "B A"),
+    ("a parameter that a closure returns", "async fn same(h : () -> Int) -> () -> Int { (async fn() -> () -> Int { h })().await }\n" + waits + "let h = same(fn() -> Int { B.length() }).await; r = h() })(fn() { }); r }\n", "B A"),
+    ("a literal that is awaited", waits + "r = (fn(k : (Int) -> Unit) { k(B.length()) }).await })(fn() { }); r }\n", "B A"),
+    ("a literal that is awaited in a sum", waits + "r = 1 + (fn(k : (Int) -> Unit) { k(B.length()) }).await })(fn() { }); r }\n", "B A"),
+    ("an argument after the callback", "fn load(async k : (Int) -> Unit, no : () -> Int, h : () -> Int) -> Unit { k(h()) }\n" + waits + "r = load(fn() -> Int { 0 }, fn() -> Int { B.length() }).await })(fn() { }); r }\n", "B A"),
+    ("the same in a sum", "fn load(async k : (Int) -> Unit, no : () -> Int, h : () -> Int) -> Unit { k(h()) }\n" + waits + "r = 1 + load(fn() -> Int { 0 }, fn() -> Int { B.length() }).await })(fn() { }); r }\n", "B A"),
+    ("an argument that nothing calls", "fn load(async k : (Int) -> Unit, no : () -> Int, h : () -> Int) -> Unit { k(h()) }\n" + waits + "r = load(fn() -> Int { B.length() }, fn() -> Int { 0 }).await })(fn() { }); r }\n", "A B"),
+    ("a default that is used", "async fn load(n : Int, more : Int = B.length()) -> Int { n + more }\n" + waits + "r = load(1).await })(fn() { }); r }\n", "B A"),
+    ("a default that is not used", "async fn load(n : Int, more : Int = A) -> Int { n + more }\n" + waits + "r = load(1, 2).await })(fn() { }); r }\n", "A B"),
+    ("a default before the callback", "fn load(n : Int = B.length(), async k : (Int) -> Unit) -> Unit { k(n) }\n" + waits + "r = load().await })(fn() { }); r }\n", "B A"),
+    ("one with a label", "fn load(n : Int, by~ : Int = B.length(), async k : (Int) -> Unit) -> Unit { k(n + by) }\n" + waits + "r = load(1).await })(fn() { }); r }\n", "B A"),
+    ("one of a method", "struct S { n : Int }\nfn S::load(self : S, by : Int = B.length(), async k : (Int) -> Unit) -> Unit { k(self.n + by) }\n" + waits + "r = S::{ n: 1 }.load().await })(fn() { }); r }\n", "B A"),
+    ("one before the callback that is not used", "fn load(n : Int = A, by~ : Int = A, async k : (Int) -> Unit) -> Unit { k(n + by) }\n" + waits + "r = load(1, by=2).await })(fn() { }); r }\n", "A B"),
+    ("an argument after the callback and a default", "fn load(n : Int = 1, async k : (Int) -> Unit, h : () -> Int) -> Unit { k(n + h()) }\n" + waits + "r = load(2, fn() -> Int { B.length() }).await })(fn() { }); r }\n", "B A"),
+    ("a default before the callback that reads `A`", "fn load(n : Int = 1, by~ : Int = A, async k : (Int) -> Unit) -> Unit { k(n + by) }\n" + waits + "r = load().await })(fn() { }); r }\n", "cycle"),
+    ("a callback that reads `A`", "async fn load() -> Int { 1 }\n" + by_hand + "load(fn(n) { r = n + A }); r }\n", "cycle"),
+    ("a wait before `A` is read", "async fn load() -> Int { 1 }\n" + waits + "let n = load().await; r = n + A })(fn() { }); r }\n", "cycle"),
+    ("a literal that reads `A`", waits + "r = (fn(k : (Int) -> Unit) { k(A) }).await })(fn() { }); r }\n", "cycle"),
+  ]
+  let wrong : Array[String] = []
+  for case in cases {
+    let (name, rest, want) = case
+    let got = consts_order(name, head + rest)
+    if got != want { wrong.push(name + ": " + got + ", not " + want) }
+  }
+  assert_true(wrong.is_empty(), wrong.join("; "))
+}

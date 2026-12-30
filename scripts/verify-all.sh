@@ -1168,6 +1168,9 @@ sh "$ROOT_DIR/tests/e2e/for_init_scoping/run_e2e.sh" "$PIONC2"
 # C of packages under `--profile`: callers behind a C function, a stack that C switches to, and C objects with cache keys of their own.
 # offload S: the flags and keys that pionc gives this C and what the report says of incomplete stacks (run_e2e.sh:2-14); how macOS samples and walks such a stack is what runtime/test_prof.c checks above
 sh "$ROOT_DIR/tests/e2e/profile_c_stacks/run_e2e.sh" "$PIONC2"
+# `async fn` and `.await` (SPEC.md §3.8): programs over waits answered at once, later and mixed, release points of handles, async generics across packages, edits on a used cache.
+# offload S: what async code prints, native == Wasm32 (run_e2e.sh:67-76); ASan is a by-the-way memory check (:77-83); a used cache against an empty one is compared as SSA text and output, no native file (:112-116)
+sh "$ROOT_DIR/tests/e2e/async_await/run_e2e.sh" "$PIONC2"
 E2E
 unset PION_OFFLOAD_ONLY
 case "$MODE" in

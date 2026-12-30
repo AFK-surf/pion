@@ -578,6 +578,7 @@ struct PirInlineCtx {
   mut budget_used : Int
   stack : Array[String]
   self_fn_key : String
+  has_async : Bool // of the function the code goes into (`LFnDef`)
   mut used_init : Bool
   root_body : LBlock
   root_params : Array[LParam]
@@ -679,7 +680,7 @@ fn pir_ensure_used_names(ctx : PirInlineCtx) -> Unit {
 fn pir_new_inline_ctx_for_fn(g : QbeGen, lg : LG, lfn : LFnDef, self_key : String) -> PirInlineCtx {
   PirInlineCtx::{
     g: g, lg: lg, caller_cost: pir_block_cost(lfn.body), next_id: 0, budget_used: 0,
-    stack: [self_key], self_fn_key: lfn.key, used_init: false, root_body: lfn.body,
+    stack: [self_key], self_fn_key: lfn.key, has_async: lfn.async_temps is Some(_), used_init: false, root_body: lfn.body,
     root_params: lfn.params, root_extra: [], used_names: g.empty_str_bool,
   }
 }
@@ -985,7 +986,8 @@ fn pir_get_inline_cand_in(
           Some(clfn) =>
             if pir_block_any_stmt(clfn.body, PIR_BLK_HAS_LOOP, "") ||
               pir_block_any_stmt(clfn.body, PIR_BLK_CALLS_KEY, key) ||
-              lg_fn_binds_strong(ctx.lg, clfn) ||
+              clfn.async_temps is Some(_) || // (what an `async` body keeps, it keeps in a function of its own)
+              (lg_uses_handles(ctx.lg) && lg_fn_binds_strong(ctx.lg, clfn.params, clfn.body)) ||
               (!is_gen && qbe_lfn_uses_ret_copy_param(ctx.g, key, clfn)) ||
               (bounded && pir_block_scan_flag(ctx.g, ctx.lg, clfn.body)) {
               None
@@ -1004,7 +1006,7 @@ fn pir_get_inline_cand_in(
                   let norm_body = if (!is_gen || bounded) && ctx.g.release && !is_xpkg && cost0 <= 16 && pir_block_any_stmt(norm_body0, PIR_BLK_REAL_CALL, "") {
                     let norm_ctx = PirInlineCtx::{
                       g: ctx.g, lg: ctx.lg, caller_cost: cost0, next_id: 0, budget_used: 0, stack: [key],
-                      self_fn_key: "", used_init: false, root_body: norm_body0, root_params: clfn.params, root_extra: [], used_names: ctx.g.empty_str_bool,
+                      self_fn_key: "", has_async: false, used_init: false, root_body: norm_body0, root_params: clfn.params, root_extra: [], used_names: ctx.g.empty_str_bool,
                     }
                     let nmv : Map[String, Bool] = Map([])
                     let niw : Map[String, Int] = Map([])
@@ -1154,7 +1156,7 @@ fn pir_opt_inline_block_in(
           }
           _ => () // A named function reference has no captures.
         }
-        if captures_safe && pir_clo_subst_eligible(ctx.lg, rest_blk, fname, clo_expr) {
+        if captures_safe && pir_clo_subst_eligible(ctx, rest_blk, fname, clo_expr) {
           let local_clo_subst : Map[String, LExpr] = Map([])
           local_clo_subst.set(fname, clo_expr)
           ctx.next_id = ctx.next_id + 1
@@ -1186,10 +1188,10 @@ fn pir_opt_inline_block_in(
                   ctx.stack.length() <= 2 &&
                   cand.cost <= (if cand.is_xpkg { 28 } else { 40 }) &&
                   ctx.caller_cost + ctx.budget_used + cand.cost <= (if ctx.g.target_wasm { 600 } else { 1200 }) &&
-                  pir_can_hof_beta_reduce_cand(ctx.lg, cand, args)
+                  pir_can_hof_beta_reduce_cand(ctx, cand, args)
                 hof_ok || pir_should_inline_cand(ctx, cand, loop_depth)
               }
-              if cand.lfn.params.length() == args.length() && should_inl {
+              if cand.lfn.params.length() == args.length() && should_inl && !(ctx.has_async && lg_fn_binds_strong(ctx.lg, cand.lfn.params, cand.body)) {
                 let mut mut_ok = true
                 let mut mi = 0
                 let mut pi0 = 0
@@ -1269,13 +1271,13 @@ fn pir_opt_inline_block_in(
                           for cap in caps {
                             if str_arr_contains(mut_outs, cap.0) { cap_safe = false; break }
                           }
-                          if cap_safe && pir_clo_subst_eligible(ctx.lg, body_opt, p.name, ae) {
+                          if cap_safe && pir_clo_subst_eligible(ctx, body_opt, p.name, ae) {
                             clo_param_idxs.push(pi)
                             substituted = true
                           }
                         }
                         LFnRef(fk, _, _) =>
-                          if pir_fn_ref_is_nongeneric(ctx.g, ctx.lg, fk) && pir_clo_subst_eligible(ctx.lg, body_opt, p.name, ae) {
+                          if pir_fn_ref_is_nongeneric(ctx.g, ctx.lg, fk) && pir_clo_subst_eligible(ctx, body_opt, p.name, ae) {
                             clo_param_idxs.push(pi)
                             substituted = true
                           }

@@ -1,0 +1,219 @@
+// What an answer given at once, inside the call, may still touch; when a loop goes
+// on; and callbacks kept by the object the function itself holds.
+
+struct Data { n : Int }
+
+struct Log { mut text : String }
+
+fn Log::add(self : Log, s : String) -> Unit { self.text = self.text + s }
+
+fn nap(async k : () -> Unit) -> Unit { k() }
+
+fn park(q : Array[() -> Unit], async k : () -> Unit) -> Unit { q.push(k) }
+
+// the closure over `x` is returned past a wait answered at once
+async fn reads() -> (Weak[Data], () -> Int) {
+  let x = Strong::new(Data::{ n: 9 })
+  let w = x.downgrade()
+  let f = fn() -> Int { x.get().n }
+  nap().await
+  (w, f)
+}
+
+async fn reads_mut(q : Array[() -> Unit]) -> (Weak[Data], () -> Int) {
+  let mut x = Strong::new(Data::{ n: 7 })
+  x = Strong::new(Data::{ n: 8 })
+  let w = x.downgrade()
+  let f = fn() -> Int { x.get().n }
+  park(q).await
+  (w, f)
+}
+
+// no `Strong` in sight, but `g` could hold one
+async fn wraps(g : () -> Int) -> () -> Int {
+  let f = fn() -> Int { g() + 1 }
+  nap().await
+  f
+}
+
+async fn later(q : Array[() -> Unit], s : Strong[Data], log : Log) -> Unit {
+  nap().await
+  q.push(fn() { log.add(s.get().n.to_string()) })
+}
+
+// what the callee still does after it answered comes after the rest of the block
+fn call(f : () -> Unit, async k : () -> Unit) -> Unit { k(); f() }
+
+async fn after_call() -> String {
+  let mut log = ""
+  call(fn() { log = log + "A" }).await
+  log = log + "B"
+  log
+}
+
+// `return`, `break` and the end of the body all go on inside the callback; only the
+// next round waits for it to return
+fn act(s : Log, async k : () -> Unit) -> Unit {
+  k()
+  s.add("a")
+}
+
+async fn by_return(s : Log) -> Unit { while true { act(s).await; return } }
+
+async fn by_break(s : Log) -> Unit { while true { act(s).await; break } }
+
+async fn by_end(s : Log) -> Unit { act(s).await }
+
+async fn two_rounds(s : Log) -> Unit {
+  for _ in 0..<2 {
+    s.add("r")
+    act(s).await
+  }
+}
+
+// In a round that really waited, a later call answered at once runs the rest first.
+async fn mixed(q : Array[() -> Unit], s : Log) -> Unit {
+  for i in 0..<3 {
+    if i == 1 { park(q).await }
+    s.add(" r" + i.to_string())
+    act(s).await
+  }
+  s.add(" end")
+}
+
+// A callback kept by an object the waiting function holds is a cycle until it is
+// taken out. `token` tells whether the object itself is still in memory.
+struct Hub {
+  waiters : Array[() -> Unit]
+  token : Strong[Data]
+}
+
+fn Hub::wait(self : Hub, async k : () -> Unit) -> Unit { self.waiters.push(k) }
+
+fn hub(waiters : Array[() -> Unit], tokens : Array[Weak[Data]]) -> Strong[Hub] {
+  let token = Strong::new(Data::{ n: 0 })
+  tokens.push(token.downgrade())
+  Strong::new(Hub::{ waiters, token })
+}
+
+async fn holds(log : Log, waiters : Array[() -> Unit], tokens : Array[Weak[Data]]) -> Unit {
+  let h = hub(waiters, tokens)
+  h.get().wait().await
+  log.add("resumed, ")
+}
+
+// The way out: keep a `Weak`, and name the upgraded object only where it is called.
+fn wait_weak(w : Weak[Hub], async k : () -> Unit) -> Unit {
+  match w.upgrade() {
+    Some(h) => h.wait(k)
+    None => k()
+  }
+}
+
+async fn by_helper(w : Weak[Hub], log : Log) -> Unit {
+  wait_weak(w).await
+  log.add("resumed, ")
+}
+
+async fn in_place(w : Weak[Hub], log : Log) -> Unit {
+  (match w.upgrade() { Some(h) => h; None => return }).wait().await
+  log.add("resumed, ")
+}
+
+// A name for the upgraded object holds it for its whole block.
+async fn named(w : Weak[Hub], log : Log) -> Unit {
+  guard w.upgrade() is Some(h) else { return }
+  h.wait().await
+  log.add("resumed, ")
+}
+
+// The owner goes away while the function still waits.
+fn owner(log : Log, f : (Weak[Hub], Log, () -> Unit) -> Unit, waiters : Array[() -> Unit], tokens : Array[Weak[Data]]) -> Unit {
+  let h = hub(waiters, tokens)
+  f(h.downgrade(), log, fn() { log.add("ended, ") })
+}
+
+fn state(tokens : Array[Weak[Data]]) -> String { if tokens[0].is_alive() { "alive, " } else { "gone, " } }
+
+pub fn main(world : World) -> Int {
+  let q : Array[() -> Unit] = []
+  let log = Log::{ text: "" }
+  let mut got : Option[(Weak[Data], () -> Int)] = None
+  reads(fn(t) { got = Some(t) })
+  match got {
+    Some((w, f)) => io_println(world, "answered at once: " + w.is_alive().to_string() + " " + f().to_string())
+    None => ()
+  }
+  reads_mut(q, fn(t) { got = Some(t) })
+  q.remove(0)()
+  match got {
+    Some((w, f)) => io_println(world, "answered later: " + w.is_alive().to_string() + " " + f().to_string())
+    None => ()
+  }
+  let mut fun : Option[() -> Int] = None
+  let base = 40
+  wraps(fn() -> Int { base + 1 }, fn(f) { fun = Some(f) })
+  match fun {
+    Some(f) => io_println(world, "closure over a closure: " + f().to_string())
+    None => ()
+  }
+  later(q, Strong::new(Data::{ n: 7 }), log, fn() { log.add("done ") })
+  q.remove(0)()
+  io_println(world, "used after the answer: " + log.text)
+  after_call(fn(s) { io_println(world, "rest of the block, then the callee: " + s) })
+  let s = Log::{ text: "" }
+  by_return(s, fn() { s.add("k") })
+  s.add(" ")
+  by_break(s, fn() { s.add("k") })
+  s.add(" ")
+  by_end(s, fn() { s.add("k") })
+  s.add(" ")
+  two_rounds(s, fn() { s.add("k") })
+  io_println(world, "order: " + s.text)
+  let s = Log::{ text: "" }
+  mixed(q, s, fn() { s.add("k") })
+  q.remove(0)()
+  io_println(world, "a wait, then an answer at once:" + s.text)
+
+  let start = fn(what : String) -> (Array[() -> Unit], Array[Weak[Data]]) {
+    log.text = what + ": "
+    ([], [])
+  }
+  let done = fn() { log.add("ended, ") }
+  let (ws, ts) = start("own object, taken out and called")
+  holds(log, ws, ts, done)
+  log.add(state(ts))
+  ws.remove(0)()
+  log.add(state(ts))
+  io_println(world, log.text.trim())
+  let (ws, ts) = start("own object, called and then removed")
+  holds(log, ws, ts, done)
+  ws[0]()
+  log.add(state(ts))
+  ws.clear()
+  log.add(state(ts))
+  io_println(world, log.text.trim())
+  let (ws, ts) = start("own object, never answered")
+  holds(log, ws, ts, done)
+  log.add(state(ts))
+  ws.clear()
+  log.add("dropped by hand, " + state(ts))
+  io_println(world, log.text.trim())
+  for i, f in [by_helper, in_place, named] {
+    let name = ["weak, through a helper", "weak, in place", "upgraded into a name"][i]
+    let (ws, ts) = start(name)
+    owner(log, f, ws, ts)
+    log.add(state(ts))
+    if i == 2 { ws.clear() } else { ws.remove(0)() }
+    log.add(state(ts))
+    io_println(world, log.text.trim())
+  }
+  // Nobody ever answers, and only the object knows of the callback: nothing leaks.
+  for f in [by_helper, in_place] {
+    let (_, ts) = start("weak, never answered")
+    owner(log, f, [], ts)
+    log.add(state(ts))
+    io_println(world, log.text.trim())
+  }
+  0
+}

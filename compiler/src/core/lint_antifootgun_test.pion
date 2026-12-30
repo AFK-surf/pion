@@ -313,6 +313,62 @@ test "lint: L_RC_STRUCT_CYCLE zero false positives on trees, lists, Weak and cle
 }
 
 ///|
+test "lint: L_IGNORED_MUST_CHECK knows what an `async` body drops" {
+  let src =
+    #|async fn drops(ch : Channel[Int]) -> Unit { ch.send(1) }
+    #|async fn gives(ch : Channel[Int]) -> Bool { ch.send(2) }
+    #|fn go(f : (() -> Unit) -> Unit) -> Unit { f(fn() { () }) }
+    #|async fn closures(ch : Channel[Int]) -> Unit {
+    #|  let said = async fn() -> Unit { ch.send(3) }
+    #|  let unsaid = async fn() { ch.send(4) }
+    #|  go(async fn() { ch.send(5) })
+    #|  said().await
+    #|  if !unsaid().await { ch.close() }
+    #|}
+  let ds = lt_lint_one(src)
+  let at : Array[Int] = []
+  for d in ds { if d.code == "L_IGNORED_MUST_CHECK" { at.push(d.line) } }
+  lt_assert(at == [1, 5, 7], check_result_to_json(ds))
+}
+
+///|
+test "lint: what drops a `#try` enum stays, as for a `Result`" {
+  let src =
+    #|#try enum Exit[X] { Done(X); Stopped }
+    #|async fn slow(xs : Array[Int]) -> Exit[Int] { xs.push(1); Exit::Done(1) }
+    #|fn fast(xs : Array[Int]) -> Exit[Int] { xs.push(1); Exit::Stopped }
+    #|fn bare(n : Int) -> Exit[Int] { if n > 1 { Exit::Stopped } else { Exit::Done(n) } }
+    #|async fn drops(xs : Array[Int]) -> Unit {
+    #|  let _ = slow(xs).await
+    #|  let _ = fast(xs)
+    #|  let _ = bare(1)
+    #|  ignore(fast(xs))
+    #|  fast(xs) |> ignore
+    #|}
+  let ds = lt_lint_one(src)
+  for d in ds { lt_assert(d.code != "L_REDUNDANT_DISCARD" && d.code != "L_UNUSED_RESULT", check_result_to_json(ds)) }
+}
+
+///|
+test "lint: a call that starts an `async` body is not without effect" {
+  let src =
+    #|async fn double(n : Int) -> Int { n * 2 }
+    #|fn double_cb(n : Int, k : (Int) -> Unit) -> Unit { k(n * 2) }
+    #|fn twice(n : Int) -> Int { n * 2 }
+    #|fn start(n : Int, k : (Int) -> Unit) -> Int { double(n, k); n }
+    #|fn start_cb(n : Int, k : (Int) -> Unit) -> Int { double_cb(n, k); n }
+    #|fn use_it(k : (Int) -> Unit) -> Unit {
+    #|  start(1, k)
+    #|  start_cb(2, k)
+    #|  twice(3)
+    #|}
+  let ds = lt_lint_one(src)
+  let at : Array[Int] = []
+  for d in ds { if d.code == "L_UNUSED_RESULT" { at.push(d.line) } }
+  lt_assert(at == [9], check_result_to_json(ds))
+}
+
+///|
 test "lint: L_IGNORED_MUST_CHECK and L_REDUNDANT_DISCARD are complementary on Channel::send" {
   let src =
   #|struct Out { ch : Channel[Int] }
@@ -688,6 +744,20 @@ test "lint: debug_assert follows writes through one and two dependency packages"
   let loads : Array[String] = []
   let ds = lt_da_lint([("disk", [disk + lt_da_pad()]), ("store", [store + lt_da_pad()]), ("app", [app])], loads)
   lt_da_expect(ds, [4, 5, 6, 7])
+  // A `#try` enum whose `?` gives nothing is as `Result[Unit, E]`.
+  let store =
+  #|pub struct Store { mut n : Int }
+  #|#try pub enum Wiped { Wiped; Locked }
+  #|#try pub enum Took { Took(Int); Empty }
+  #|pub fn Store::wipe(self : Store) -> Wiped { self.n = 0; Wiped }
+  #|pub fn Store::take(self : Store) -> Took { self.n = 0; Took(1) }
+  let app =
+  #|import "store"
+  #|pub fn run(s : store::Store) -> Unit {
+  #|  debug_assert(s.wipe() is Wiped)
+  #|  debug_assert(s.take() is Took(1))
+  #|}
+  lt_da_expect(lt_da_lint([("store", [store + lt_da_pad()]), ("app", [app])], []), [3])
 }
 
 ///|
@@ -1363,6 +1433,39 @@ test "lint: L_SILENT_TRY_DISCARD flags empty Result match without conflicting wi
   #|}
   let lines = af_test_lines(src, "L_SILENT_TRY_DISCARD")
   lt_assert(lines == [2, 8], "expected [2, 8], got " + af_test_fmt(lines))
+  // A `#try` enum is as a `Result`; one that is not marked is read with `match`, whatever its variants are called.
+  let own =
+  #|#try enum Exit[X] { Done(X); Failed(String); Stopped }
+  #|enum Seen { Ok(Int); Err(String) }
+  #|fn swallow(r : Exit[Int]) -> Unit {
+  #|  match r {
+  #|    Done(_) => ()
+  #|    Failed(_) => {}
+  #|    Stopped => ()
+  #|  }
+  #|}
+  #|fn swallow_rest(r : Exit[Int]) -> Unit {
+  #|  match r {
+  #|    Done(_v) => ()
+  #|    _ => ()
+  #|  }
+  #|}
+  #|fn valid_cases(r : Exit[Int], s : Seen) -> Int {
+  #|  let _ = r
+  #|  let mut n = 0
+  #|  match r {
+  #|    Done(_) => ()
+  #|    Failed(e) => n = e.length()
+  #|    Stopped => ()
+  #|  }
+  #|  match s {
+  #|    Ok(_) => ()
+  #|    Err(_) => ()
+  #|  }
+  #|  n
+  #|}
+  let lines = af_test_lines(own, "L_SILENT_TRY_DISCARD")
+  lt_assert(lines == [4, 11], "expected [4, 11], got " + af_test_fmt(lines))
 }
 
 ///|

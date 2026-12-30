@@ -72,7 +72,7 @@ fn nh_value_names(tc : TypeChecker, env : Env, name : String) -> Array[String] {
   names.extend(tc.consts.keys())
   if !nh_is_lower(name) { names.extend(tc.variant_to_enum.keys()) }
   for b in env.sc.binds {
-    if !names.contains(b.name) { names.push(b.name) }
+    if b.name != ASYNC_K && !names.contains(b.name) { names.push(b.name) }
   }
   names
 }
@@ -91,6 +91,8 @@ fn tc_unknown_ident_hint(tc : TypeChecker, env : Env, name : String) -> String {
     "this" => return "write `self`, the first parameter of a method"
     "True" | "TRUE" => return "write `true`"
     "False" | "FALSE" => return "write `false`"
+    "await" => return "`.await` stands behind the call: `f(x).await`"
+    "async" => return "a function or closure is `async`, no block: `async fn() -> T { ... }`"
     _ => ()
   }
   nh_did_you_mean(name, nh_value_names(tc, env, name), "").unwrap_or("declare `" + name + "` before use")
@@ -216,7 +218,7 @@ fn tc_arg_hint(args : Array[Expr], raw : Int, found : Ty, want : Ty, into_hint :
   if raw >= 0 && args[raw] is ENamedArg(name, true, _, _) && want is TOption(elem) && ty_compat(elem, found) {
     return "write `" + name + "=...`: `" + name + "?=` hands on a value that is an `Option` already"
   }
-  "pass a value of type `" + ty_to_string(want) + "`" + into_hint
+  "pass a value of type `" + ty_to_string(want) + "`" + into_hint + no_value_hint(found, want)
 }
 
 ///|
@@ -226,21 +228,28 @@ fn tc_method_value_hint(tc : TypeChecker, env : Env, ty : Ty, obj : Expr, name :
     EIdent(n, _) => n
     _ => "x"
   }
-  let call = "`" + name + "` is a method: call it, `" + recv + "." + name
+  let is_a = "`" + name + "` is a method: "
+  let call = is_a + "call it, `" + recv + "." + name
   match method_params_for(tc, env, ty, name, expr_span(obj)) {
     Some(params) if params.length() > 0 && params[0].name == "self" => {
       let names : Array[String] = []
       let values : Array[String] = []
+      let mut waits = false
       for i in 1..<params.length() {
         let p = params[i]
         // What may be left out is left out; `v~` is passed by its name.
-        if p.label_kind != 2 && p.default_expr is None {
+        if p.async_k > 0 {
+          waits = true
+        } else if p.label_kind != 2 && p.default_expr is None {
           names.push(p.name)
           values.push(if p.label_kind == 1 { p.name + "=" + p.name } else { p.name })
         }
       }
-      let list = values.join(", ")
-      Some(call + "(" + list + ")`, or pass on `fn(" + names.join(", ") + ") { " + recv + "." + name + "(" + list + ") }`")
+      let list = "(" + values.join(", ") + (if waits { ").await" } else { ")" })
+      let kw = if waits { "async fn(" } else { "fn(" }
+      let pass = "pass on `" + kw + names.join(", ") + ") { " + recv + "." + name + list + " }`"
+      // Only an async body can wait for it on the spot.
+      Some(if waits && env.async_state != 1 { is_a + pass + ", or call it in an async body: `" + recv + "." + name + list + "`" } else { call + list + "`, or " + pass })
     }
     Some(_) => None
     None => if tc_builtin_method_names(ty).contains(name) { Some(call + "(...)`") } else { None }

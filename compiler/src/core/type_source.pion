@@ -85,6 +85,7 @@ fn src_from(w : Sources, e : Expr, want : Ty) -> Unit {
   match e {
     EMove(x, _) | EMutArg(x, _) => src_from(w, x, want)
     ENamedArg(_, _, x, _) => src_expr(w, x, want)
+    EUnary("await", x, sp) => if awaited_call(w.tc, x, sp) is Some(call) { src_from(w, call, want) }
     EUnary(op, x, _) if op != "!" && op_ty_satisfies(w.tc, op_kind(op), want) => src_expr(w, x, want)
     // Both are of the type of the whole, but for the count of a shift. A number takes the type of the other one.
     EBinary(op, a, b, _) if !op_gives_bool(op) && op_ty_satisfies(w.tc, op_kind(op), want) =>
@@ -101,7 +102,7 @@ fn src_from(w : Sources, e : Expr, want : Ty) -> Unit {
     ETry(x, _) => match src_ty(w, x) {
       TOption(_) => src_expr(w, x, TOption(want))
       TResult(_, err) => src_expr(w, x, TResult(want, err))
-      _ => ()
+      t => if try_enum_giving(w.tc, t, want) is Some(to) { src_expr(w, x, to) }
     }
     EBlock(ss, _) => if ss.length() > 0 && ss[ss.length() - 1] is SExpr(x, _) { src_expr(w, x, want) }
     // No `?` can be behind an `else if`: it would be behind the whole.
@@ -109,7 +110,12 @@ fn src_from(w : Sources, e : Expr, want : Ty) -> Unit {
     EMatch(_, arms, _) => { let all : Array[(Expr, Ty)] = []; for a in arms { all.push((a.body, want)) }; src_all(w, all) }
     ETuple(es, _) => if want is TTuple(ts) && ts.length() == es.length() { src_parts(w, es, ts) }
     EArrayLit(es, _) => if uc_elem_ty(want) is Some(t) { src_parts(w, es, Array::make(es.length(), t)) }
-    EClosure(_, _, body, sp) => if want is TFn(_, t) { let ret = w.ret; w.ret = t; src_expr(w, EBlock(body, sp), t); w.ret = ret }
+    EClosure(ps, _, body, sp) => if want is TFn(ts, t) {
+      let ret = w.ret
+      w.ret = async_ret_ty(ps, ts).unwrap_or(t)
+      src_expr(w, EBlock(body, sp), w.ret)
+      w.ret = ret
+    }
     ECall(c, args, _) => match src_callee(w, e) {
       Some(cal) => src_result(w, cal, args, want)
       None => if args.length() == 1 && src_part(want, wrapper_called(c)) is Some(t) { src_expr(w, args[0], t) }
@@ -171,11 +177,12 @@ fn src_parts(w : Sources, es : Array[Expr], ts : Array[Ty]) -> Unit {
 ///|
 /// What `cal` returns for `args` would have to be a `want`: by its declaration, or by what the arguments are.
 fn src_result(w : Sources, cal : UcCallee, args : Array[Expr], want : Ty) -> Unit {
-  let ret = src_here(cal, cal.fi.ret_ty)
+  let ret = src_here(cal, given_ty(cal.fi, args))
   let subst : Map[String, Ty] = Map([])
   unify_tparams(ret, want, subst)
   if subst.length() == 0 || !ty_compat(want, src_masked(ret, subst)) {
-    return src_decl(w.tc, w.out, SrcRet, "`" + uc_name(w.tc, cal) + "`", cal.fi.decl.ret_ty, cal.ip is None, ret, want, fits=Some(true))
+    let (kind, what, te) = given_by(cal.fi.decl, args, "`" + uc_name(w.tc, cal) + "`")
+    return src_decl(w.tc, w.out, kind, what, te, cal.ip is None, ret, want, fits=Some(true))
   }
   for i, k in args_params(cal.fi, args) {
     let t = if k < 0 || args[i] is ENamedArg(_, _, _, _) { TError } else { src_here(cal, cal.fi.param_tys[k]) }

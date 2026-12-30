@@ -1,0 +1,534 @@
+// Straight-line `async` code against timers that answer at once or later. Every
+// scenario runs under several schedules and must log the same text each time.
+
+struct Sched {
+  mut parked : Array[() -> Unit]
+  /// Every `every`-th wait is parked (0: never, 1: always).
+  every : Int
+  mut n : Int
+  mut log : String
+}
+
+fn Sched::new(every : Int) -> Sched {
+  Sched::{ parked: [], every, n: 0, log: "" }
+}
+
+fn Sched::say(self : Sched, s : String) -> Unit {
+  self.log = self.log + s + " "
+}
+
+fn Sched::later(self : Sched, go : () -> Unit) -> Unit {
+  self.n = self.n + 1
+  if self.every > 0 && self.n % self.every == 0 { self.parked.push(go) } else { go() }
+}
+
+fn Sched::run(self : Sched) -> Unit {
+  let mut i = 0
+  while i < self.parked.length() {
+    let go = self.parked[i]
+    self.parked[i] = fn() -> Unit { () }
+    i = i + 1
+    go()
+  }
+  self.parked = []
+}
+
+/// Answers `v`, now or later.
+fn Sched::get(self : Sched, v : Int, async k : (Int) -> Unit) -> Unit {
+  self.later(fn() -> Unit { k(v) })
+}
+
+async fn Sched::nap(self : Sched) -> Unit {
+  let _ = self.get(0).await
+}
+
+fn Sched::pause(self : Sched, async k : () -> Unit) -> Unit {
+  self.later(k)
+}
+
+#try
+enum Exit[X] {
+  Done(X)
+  Failed(String)
+  Stopped
+}
+
+async fn Sched::fetch(self : Sched, v : Int) -> Exit[Int] {
+  let n = self.get(v).await
+  if n < 0 { return Exit::Failed("neg" + n.to_string()) }
+  if n == 99 { return Exit::Stopped }
+  Exit::Done(n)
+}
+
+// sequence, operators, evaluation order
+async fn seq(s : Sched, a : Int, b : Int) -> Int {
+  let x = s.get(a).await
+  s.say("x" + x.to_string())
+  s.nap().await
+  s.pause().await
+  let y = s.get(b).await + s.get(x).await * 2
+  s.say("y" + y.to_string())
+  s.get(x).await + y
+}
+
+// if / match / short circuit
+async fn branch(s : Sched, n : Int) -> String {
+  let mut out = "b"
+  let v = if n > 2 { s.get(n * 10).await } else { n }
+  if n == 1 { s.nap().await; out = out + "one" }
+  if n == 4 { return out + "early" }
+  if n > 2 && s.get(n).await > 4 || s.get(n).await == 0 { out = out + "sc" }
+  let w = match n {
+    0 => "zero"
+    1 | 2 => {
+      let q = s.get(n + 100).await
+      if q == 102 { return "ret" + q.to_string() }
+      q.to_string()
+    }
+    _ => "many"
+  }
+  out + v.to_string() + w
+}
+
+// loops: break / continue / return, nested, and with loops that do not await
+async fn loops(s : Sched, n : Int, m : Int, stop : Int) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < n {
+    i = i + 1
+    let mut j = 0
+    while j < m {
+      j = j + 1
+      let v = s.get(i * m + j).await
+      if v % 5 == 0 { continue }
+      if v % 11 == 0 { break }
+      if v == stop { return 0 - sum }
+      for q in 0..<3 {
+        if q == 1 { continue }
+        if v == 0 - 1 { return 7 }
+        sum = sum + q
+      }
+      sum = (sum + v) & 0xffffff
+    }
+    if i % 7 == 0 { continue }
+    sum = sum + 1
+  }
+  sum
+}
+
+fn loops_plain(n : Int, m : Int, stop : Int) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < n {
+    i = i + 1
+    let mut j = 0
+    while j < m {
+      j = j + 1
+      let v = i * m + j
+      if v % 5 == 0 { continue }
+      if v % 11 == 0 { break }
+      if v == stop { return 0 - sum }
+      sum = sum + 2
+      sum = (sum + v) & 0xffffff
+    }
+    if i % 7 == 0 { continue }
+    sum = sum + 1
+  }
+  sum
+}
+
+async fn each(s : Sched, xs : Array[Int]) -> Int {
+  let mut sum = 0
+  for i, x in xs {
+    if x == 2 { continue }
+    sum = sum + s.get(x).await * (i + 1)
+  }
+  for i in 0..<3 { sum = sum + s.get(i).await }
+  while s.get(sum).await < 100 { sum = sum + 40 }
+  while true {
+    sum = sum + 1
+    if s.get(sum).await % 10 == 0 { break }
+  }
+  sum
+}
+
+// a `let mut` declared in the loop body is a new variable each round
+async fn cells(s : Sched) -> String {
+  let fs : Array[() -> Int] = []
+  for i in 0..<3 {
+    let mut x = i * 10
+    s.nap().await
+    fs.push(fn() -> Int { x = x + 1; x })
+    s.nap().await
+    x = x + 1
+  }
+  let o : Array[String] = []
+  for f in fs { o.push(f().to_string() + ",") }
+  for f in fs { o.push(f().to_string() + ",") }
+  o.join("")
+}
+
+// `?`
+async fn twice(s : Sched, a : Int, b : Int) -> Exit[String] {
+  let x = s.fetch(a).await?
+  s.say("got" + x.to_string())
+  let mut t = 0
+  for i in 0..<2 { t = t + s.fetch(b + i).await? }
+  Exit::Done(x.to_string() + "/" + t.to_string())
+}
+
+fn show(e : Exit[String]) -> String {
+  match e {
+    Exit::Done(v) => "done:" + v
+    Exit::Failed(m) => "failed:" + m
+    Exit::Stopped => "stopped"
+  }
+}
+
+fn half(n : Int) -> Exit[Int] {
+  if n % 2 == 0 { Exit::Done(n / 2) } else { Exit::Failed("odd") }
+}
+
+// `?` on a `#try` enum needs no async
+fn quarter(n : Int) -> Exit[String] {
+  let h = half(n)?
+  Exit::Done(half(h)?.to_string())
+}
+
+#try
+enum Step[T, E] {
+  Went(T)
+  Held(E)
+}
+
+// A failure type that the operand leaves open is the one of the function
+async fn held(s : Sched, n : Int) -> Step[Int, Option[String]] {
+  if n > 5 { Step::Held(None)? }
+  if n > 3 { Step::Held(Some(id(s, "held").await))? }
+  let v = id(s, Step::Went(n)).await?
+  Step::Went(v + 1)
+}
+
+async fn holds(s : Sched) -> String {
+  let out : Array[String] = []
+  for n in [1, 4, 7] {
+    out.push(match held(s, n).await { Step::Went(v) => v.to_string(); Step::Held(Some(t)) => t; Step::Held(None) => "nothing" })
+  }
+  out.join("")
+}
+
+async fn res(s : Sched, n : Int) -> Result[Int, String] {
+  let v = parse(s, n).await?
+  Ok(v + 1)
+}
+
+async fn parse(s : Sched, n : Int) -> Result[Int, String] {
+  let v = s.get(n).await
+  if v > 5 { Err("big") } else { Ok(v) }
+}
+
+// closures, unmarked callbacks, generics, traits, tail calls, labeled arguments
+fn old_style(s : Sched, v : Int, k : (Int, Int) -> Unit) -> Unit {
+  s.later(fn() -> Unit { k(v, v + 1) })
+}
+
+async fn id[T](s : Sched, v : T) -> T {
+  s.nap().await
+  v
+}
+
+async fn map_all[T, U](s : Sched, xs : Array[T], f : (T, (U) -> Unit) -> Unit) -> Array[U] {
+  let out : Array[U] = []
+  for x in xs {
+    let y : U = (fn(k : (U) -> Unit) { f(x, k) }).await
+    out.push(y)
+  }
+  s.get(0).await
+  out
+}
+
+trait Source {
+  async fn pull(self : Self, n : Int) -> Int
+}
+
+impl Source for Sched {
+  async fn pull(self : Sched, n : Int) -> Int {
+    self.get(n).await + 1
+  }
+}
+
+async fn drain[S : Source](src : S, n : Int) -> Int {
+  let a = src.pull(n).await
+  a + src.pull(a).await
+}
+
+async fn tail(s : Sched, n : Int, step~ : Int = 1) -> Int {
+  if n >= 5 { return s.get(n).await }
+  tail(s, n + step, step=step).await
+}
+
+async fn misc(s : Sched) -> String {
+  let sq = async fn(n : Int) -> Int { s.get(n).await * n }
+  let a = sq(4).await
+  let b = (fn(k) { old_style(s, 7, fn(x, y) { k(x * y) }) }).await
+  let c = (async fn() -> Int { if a > 3 { return s.get(1).await }; 2 })().await
+  let d = map_all(s, [1, 2, 3], async fn(n : Int) -> String { s.get(n).await.to_string() }).await
+  let mut total = 0
+  let bump = async fn(n : Int) { total = total + s.get(n).await }
+  bump(5).await
+  bump(6).await
+  let g = id(s, "gen").await + id(s, 3).await.to_string()
+  [a.to_string(), b.to_string(), c.to_string(), d.join(""), total.to_string(), g, drain(s, 10).await.to_string(), tail(s, 0).await.to_string(), tail(s, 0, step=3).await.to_string()].join(",")
+}
+
+async fn word(s : Sched, n : Int) -> String {
+  "w" + s.get(n).await.to_string()
+}
+
+// a `let mut` that starts as an awaited value or a branch's value, then changes
+async fn texts(s : Sched, n : Int) -> String {
+  let mut a = word(s, n).await
+  let mut b = if n > 1 { word(s, 8).await } else { s.nap().await; "z" }
+  let add = fn() { b = b + "!" }
+  a = a + b
+  add()
+  s.nap().await
+  add()
+  a + b
+}
+
+val struct Span2 { lo : Int; hi : Int }
+
+// `match` with a guard or a literal and no last arm for "anything else": the code for
+// "none matched" sets nothing
+async fn lit(s : Sched, x : Option[Int]) -> Int {
+  s.nap().await
+  match x {
+    Some(0) => 1
+    Some(v) => v
+    None => 0
+  }
+}
+
+async fn guarded(s : Sched, x : Option[Int]) -> Int {
+  match x {
+    Some(v) if v > 5 => { s.nap().await; v }
+    Some(v) => 0 - v
+    None => 7
+  }
+}
+
+async fn guarded_text(s : Sched, x : Option[String]) -> String {
+  s.nap().await
+  let r = match x {
+    Some(v) if v == "a" => { s.nap().await; "A" }
+    Some(v) => v
+    None => "-"
+  }
+  s.nap().await
+  r + "."
+}
+
+async fn guarded_span(s : Sched, x : Option[Int]) -> Span2 {
+  s.nap().await
+  match x {
+    Some(v) if v > 0 => Span2::{ lo: 0, hi: v }
+    Some(v) => Span2::{ lo: v, hi: 0 }
+    None => { s.nap().await; Span2::{ lo: 1, hi: 1 } }
+  }
+}
+
+async fn arms(s : Sched) -> String {
+  let out : Array[String] = []
+  for x in [None, Some(0), Some(3), Some(9), Some(0 - 2)] {
+    let p = guarded_span(s, x).await
+    out.push(lit(s, x).await.to_string() + "/" + guarded(s, x).await.to_string() + "/" + p.lo.to_string() + ":" + p.hi.to_string() + ",")
+  }
+  for x in [None, Some("a"), Some("b")] { out.push(guarded_text(s, x).await) }
+  out.join("")
+}
+
+/// Async closures that do not say what they give: it is what is wanted there, or what the body gives.
+async fn unsaid(s : Sched) -> String {
+  let twice_of = async fn(n : Int) { s.get(n).await * 2 }
+  let early = async fn(n : Int) { if n > 3 { return "big" }; s.nap().await; "small" }
+  let first = async fn(xs : Array[Int]) { if xs.length() == 0 { return None }; Some(s.get(xs[0]).await) }
+  let none : (Int, (Option[String]) -> Unit) -> Unit = async fn(_n) { s.nap().await; None }
+  let made = map_all(s, [1, 2], async fn(n) { s.get(n).await.to_string() + "!" }).await
+  let out = [(twice_of(4).await + 1).to_string(), early(4).await, early(1).await, made[0], made[1]]
+  for xs in [[], [5]] { out.push(match first(xs).await { Some(n) => n.to_string(); None => "-" }) }
+  let given = (fn(k) { none(1, k) }).await
+  out.push(if given is None { "none" } else { "some" })
+  let told : Option[String] = (fn(k) { s.later(fn() { k(None) }) }).await
+  let here : Result[String, Int] = (async fn(n : Int) { s.nap().await; Err(n) })(4).await
+  out.push(match (told, here) { (None, Err(n)) => n.to_string(); _ => "?" })
+  out.join("")
+}
+
+val struct Tens { n : Int }
+
+#into
+fn Tens::of(n : Int) -> Tens { Tens::{ n: n * 10 } }
+
+async fn tens(s : Sched, a : Int, into b : Tens, into c~ : Tens, into d? : Tens) -> String {
+  s.nap().await
+  a.to_string() + "/" + b.n.to_string() + "/" + c.n.to_string() + "/" + (match d { Some(x) => x.n; None => 0 }).to_string() + ","
+}
+
+async fn Sched::tens(self : Sched, into b~ : Tens, k~ : Int = 4) -> Int { self.get(b.n).await + k }
+
+/// What is converted is the argument written there, on either side of where the callback goes.
+async fn converted(s : Sched) -> String {
+  let mut at = 0
+  let next = fn() { at = at + 1; at }
+  let one = tens(s, next(), next(), c=next()).await + tens(s, d=next(), next(), c=next(), next()).await
+  one + (s.tens(b=s.get(next()).await).await + s.tens(k=next(), b=next()).await).to_string()
+}
+
+async fn kept[X](s : Sched, x : X) -> X { s.nap().await; x }
+
+async fn no[X](s : Sched) -> Option[X] { s.nap().await; None }
+
+fn both[X](s : Sched, a : X, async k : (Array[X]) -> Unit, b : X) -> Unit { s.later(fn() { k([a, b]) }) }
+
+fn same[X](x : X) -> X { x }
+
+fn text(x : Option[Int]) -> String { match x { Some(n) => n.to_string(); None => "-" } }
+
+/// What the call alone does not say is what a later use needs.
+async fn later_known(s : Sched) -> String {
+  let a = no(s).await
+  let xs = kept(s, []).await
+  xs.push(3)
+  let mut b = kept(s, None).await
+  let was = text(b)
+  b = Some(xs[0])
+  let pair = both(s, None, None).await
+  pair[1] = Some(xs.length())
+  let r = if xs.length() > 5 { Err("none") } else { kept(s, Ok(7)).await }
+  let f : (Int) -> Int = kept(s, same).await
+  let deep = kept(s, kept(s, [None]).await).await
+  let c = if xs.length() > 1 { no(s).await } else { Some(4) }
+  let n = match r { Ok(n) => n.to_string(); Err(e) => e }
+  text(a) + was + text(b) + text(pair[0]) + text(pair[1]) + n + f(8).to_string() + text(deep[0]) + text(c)
+}
+
+/// Nor what a closure without `-> R` gives that is called in place. What a callback without a type takes shows
+/// where it is wanted, or in another call of it.
+async fn used_later(s : Sched) -> String {
+  let five = (async fn(n : Int) { if n > 3 { return [] }; s.nap().await; [] })(4).await
+  five.push(5)
+  let none = (async fn() { s.nap().await; None })().await
+  let xs = (fn(k) { if s.every > 1 { s.later(fn() { k([]) }) } else if five.length() > 1 { k([text(none)]) } else { k([]) } }).await
+  let mut last = none
+  xs.push(text(last))
+  last = (fn(k) { s.later(fn() { k(None) }) }).await
+  xs.push(text(last) + text((fn(k) { if last is None { s.later(fn() { k(Some(five[0])) }) } else { k(None) } }).await))
+  xs.join("") + five.length().to_string()
+}
+
+/// `?` gives what the first variant holds, whatever that is.
+#try
+enum Found[K, V, E] {
+  At((K, Option[V]))
+  Lost(E)
+  Closed
+}
+
+#try
+enum Saved[E] {
+  Saved
+  Refused(E)
+}
+
+async fn find(s : Sched, n : Int) -> Found[Int, String, Option[String]] {
+  if n == 0 { Lost(None)? }
+  let (k, v) : (Int, Option[String]) = kept(s, At((n, None))).await?
+  let late = Lost(Some("late"))
+  if s.get(n).await == 1 { late? }
+  if k == 2 { Closed? }
+  At((k + 1, v))
+}
+
+async fn save(s : Sched, n : Int) -> Saved[String] {
+  kept(s, Saved).await?
+  if n > 1 { (fn(k) { s.later(fn() { k(Refused(n.to_string())) }) }).await? }
+  Saved
+}
+
+async fn finds(s : Sched) -> String {
+  let mut out = ""
+  for n in 0..<4 {
+    out = out + (match find(s, n).await { At((k, v)) => k.to_string() + v.unwrap_or("-"); Lost(e) => e.unwrap_or("lost"); Closed => "closed" })
+    out = out + (match save(s, n).await { Saved => "+"; Refused(e) => e }) + ";"
+  }
+  out
+}
+
+trait Jar {
+  async fn take(self : Self, n : Int) -> Int
+  fn put(self : Self, n : Int, async k : (Int) -> Unit) -> Unit
+  async fn some(self : Self, n~ : Int, m? : Int) -> Int
+}
+
+trait Pot { async fn take(self : Self, n : Int) -> Int }
+
+impl Jar for Sched {
+  async fn take(self : Sched, n : Int) -> Int { self.get(n).await + 1 }
+  fn put(self : Sched, n : Int, async k : (Int) -> Unit) -> Unit { self.get(n * n, k) }
+  async fn some(self : Sched, n~ : Int, m? : Int) -> Int { self.get(n).await + m.unwrap_or(100) }
+}
+
+impl Pot for Sched { async fn take(self : Sched, n : Int) -> Int { self.get(n).await + 50 } }
+
+/// Two traits with one name: the call says which.
+async fn by_trait[X : Jar + Pot](x : X) -> Int {
+  Jar::take(x, 1).await + Pot::take(x, Jar::put(x, 3).await).await * 1000 + Jar::some(x, m=2, n=1).await + Jar::some(x, n=1).await
+}
+
+async fn all(s : Sched) -> Unit {
+  s.say("seq=" + seq(s, 3, 4).await.to_string())
+  for i in 0..<5 { s.say(branch(s, i).await) }
+  for stop in [0, 13, 57, 5000] {
+    let got = loops(s, 30, 9, stop).await
+    s.say(if got == loops_plain(30, 9, stop) { "loop-ok" } else { "LOOP " + got.to_string() + " want " + loops_plain(30, 9, stop).to_string() })
+  }
+  s.say("each=" + each(s, [1, 2, 3]).await.to_string())
+  s.say("cells=" + cells(s).await)
+  s.say(show(twice(s, 1, 2).await))
+  s.say(show(twice(s, 0 - 1, 2).await))
+  s.say(show(twice(s, 1, 0 - 1).await))
+  s.say(show(twice(s, 1, 98).await))
+  match res(s, 4).await { Ok(v) => s.say("ok" + v.to_string()); Err(e) => s.say(e) }
+  match res(s, 9).await { Ok(v) => s.say("ok" + v.to_string()); Err(e) => s.say(e) }
+  s.say(holds(s).await)
+  s.say(misc(s).await)
+  s.say(texts(s, 1).await)
+  s.say(texts(s, 2).await)
+  s.say(arms(s).await)
+  s.say(unsaid(s).await)
+  s.say(converted(s).await)
+  s.say(used_later(s).await + "," + finds(s).await)
+  s.say(later_known(s).await + "," + by_trait(s).await.to_string() + "," + Pot::take(s, 1).await.to_string())
+}
+
+pub fn main(world : World) -> Int {
+  let mut first = ""
+  for every in [0, 1, 2, 3, 5] {
+    let s = Sched::new(every)
+    let mut ended = 0
+    all(s, fn() { ended = ended + 1 })
+    s.run()
+    if ended != 1 { s.say("ENDED " + ended.to_string()) }
+    if every == 0 { first = s.log; io_println(world, first.trim()) } else if s.log != first {
+      io_println(world, "every " + every.to_string() + " differs: " + s.log)
+    }
+  }
+  io_println(world, show(quarter(12)) + " " + show(quarter(6)) + " " + show(quarter(3)))
+  // Many rounds, answered at once: the stack must not grow.
+  let s = Sched::new(0)
+  let mut deep = 0
+  loops(s, 3000, 100, 0 - 1, fn(v) { deep = v })
+  io_println(world, if deep == loops_plain(3000, 100, 0 - 1) { "deep ok" } else { "deep differs" })
+  0
+}

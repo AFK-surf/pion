@@ -5,17 +5,17 @@
 ///|
 /// Whether `?` on a `t` is in a function whose result type is missing or not there, which is reported
 /// at its signature. A closure that does not say what it returns is not meant: `?` needs that there.
-fn try_tells_ret(env : Env, t : Ty) -> Bool {
+fn try_tells_ret(tc : TypeChecker, env : Env, t : Ty) -> Bool {
   if env.closure_scope_floor > 0 { return false }
   let tells = env.ret_ty is TError
-  if tells || env.inferred_ret is None { env_hands_back(env, t) }
+  if tells || env.inferred_ret is None { env_hands_back(tc, env, t) }
   tells
 }
 
 ///|
 /// `?` on a `t` hands back what that holds instead of a value: the function returns such a thing.
-fn env_hands_back(env : Env, t : Ty) -> Unit {
-  let back = try_gives(t)
+fn env_hands_back(tc : TypeChecker, env : Env, t : Ty) -> Unit {
+  let back = try_gives(tc, t)
   env.inferred_ret = Some(match env.inferred_ret {
     None => back
     Some(r) if ty_compat(r, back) => ty_prefer_concrete(r, back)
@@ -27,26 +27,26 @@ fn env_hands_back(env : Env, t : Ty) -> Unit {
 
 ///|
 /// What `?` on a `t` hands back when it has no value.
-fn try_gives(t : Ty) -> Ty { if t is TResult(_, e) { TResult(TError, e) } else { TOption(TError) } }
+fn try_gives(tc : TypeChecker, t : Ty) -> Ty { match t { TResult(_, e) => TResult(TError, e); TOption(_) => TOption(TError); _ => try_enum_open(tc, t).unwrap_or(TError) } }
 
 ///|
 /// What `?` is for in a function that returns a `ret`, as far as that shows.
-fn try_takes(ret : Ty) -> Ty { match ret { TResult(_, _) => TResult(TError, TError); TOption(_) => TOption(TError); _ => TError } }
+fn try_takes(tc : TypeChecker, ret : Ty) -> Ty { if ret is TResult(_, _) { TResult(TError, TError) } else { try_gives(tc, ret) } }
 
 ///|
 /// `x?` at `sp`, with an `x` of type `t`, though the function around it, or the closure, does not return such a thing.
 fn tc_err_no_try(tc : TypeChecker, env : Env, sp : Span, x : Expr, t : Ty) -> Unit {
-  let kind = if t is TResult(_, _) { "Result" } else { "Option" }
-  let want = if t is TResult(_, e) { "Result[_, " + ty_to_string(e) + "]" } else { "Option[_]" }
+  let back = try_gives(tc, t)
+  let (want, takes) = (ty_shown(back), try_takes(tc, env.ret_ty))
   let closure = env.closure_scope_floor > 0
-  tc_err(tc, sp, "E_TYPE_MISMATCH", "`?` on `" + kind + "` requires enclosing " + (if closure { "closure" } else { "function" }) + " to return `" + want + "`",
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "`?` on `" + ty_base_name(t) + "` requires enclosing " + (if closure { "closure" } else { "function" }) + " to return `" + want + "`",
     want, if env.ret_ty is TError { "a closure that does not say what it returns" } else { ty_to_string(env.ret_ty) },
-    if closure { "say that it does, `fn(...) -> " + want + " { ... }`, or handle with `match`" } else { "handle it with `match`" })
+    if closure { "say that it does, `" + (if env.async_state == 1 { "async " } else { "" }) + "fn(...) -> " + want + " { ... }`, or handle with `match`" } else { "handle it with `match`" })
   tc_mend_given(tc, sp, "ret", env.ret_ty, t)
-  if !(try_takes(env.ret_ty) is TError) { tc_sources(tc, env, x, try_takes(env.ret_ty)) }
+  if !(takes is TError) { tc_sources(tc, env, x, takes) }
   if closure { return }
-  env_hands_back(env, t)
-  if tc.decl is Some(DFn(fd)) && tc_last_sources(tc, sp) is Some(out) { src_ret(tc, out, fd, env.ret_ty, try_gives(t), fits=Some(false)) }
+  env_hands_back(tc, env, t)
+  if tc.decl is Some(DFn(fd)) && tc_last_sources(tc, sp) is Some(out) { src_ret(tc, out, fd, env.ret_ty, back, fits=Some(false)) }
 }
 
 ///|
@@ -74,7 +74,7 @@ fn tc_check_result(tc : TypeChecker, env : Env, kind : String, of : String, fd :
   tc_sources(tc, env, EBlock(body, fd.span), want)
   // A trait says what its methods return.
   if of == "" && !(found is TUnit && ret_elsewhere(tc, env, body, hint != base)) && tc_last_sources(tc, fd.span) is Some(out) {
-    src_ret(tc, out, fd, want, ret_shown(env, found).0, fits=src_misfit(want, found))
+    src_ret(tc, out, fd, want, ret_shown(tc, env, found).0, fits=src_misfit(want, found))
   }
   tc_mend_given(tc, fd.span, "ret", want, found)
 }
@@ -97,13 +97,13 @@ fn ret_elsewhere(tc : TypeChecker, env : Env, body : Array[Stmt], no_else : Bool
 /// The function at hand, `fd`, which is to return a `had`, would have to return a `want`.
 fn src_ret(tc : TypeChecker, out : Array[TypeSource], fd : FnDecl, had : Ty, want : Ty, fits~ : Option[Bool] = None) -> Unit {
   let name = (if fd.receiver_type == "" { "" } else { fd.receiver_type + "::" }) + fd.name
-  src_add(tc, out, SrcRet, "`" + name + "`", fd.ret_ty, true, had, want, fits=fits)
+  src_add(tc, out, SrcRet, "`" + name + "`", written_ret(fd.params, fd.ret_ty), true, had, want, fits=fits)
 }
 
 ///|
 /// The function at hand does not say what it returns, which was reported: the report gets the type that its body shows.
 fn tc_tell_ret(tc : TypeChecker, env : Env, ret : TypeExpr, found : Ty) -> Unit {
-  let (ty, sure) = ret_shown(env, found)
+  let (ty, sure) = ret_shown(tc, env, found)
   let text = ty_to_string(ty)
   if ty is TNever || ty_has_unresolved(ty) || has_qual_sep(text) || tc.open_fn_values is Some(o) && o.asks is None { return }
   let sp = type_expr_span(ret)
@@ -114,26 +114,31 @@ fn tc_tell_ret(tc : TypeChecker, env : Env, ret : TypeExpr, found : Ty) -> Unit 
 ///|
 /// What the body of the function at hand shows that it returns, and whether that is certain. It ends in a `found`, and
 /// `return` and `?` hand back something before.
-fn ret_shown(env : Env, found : Ty) -> (Ty, Bool) {
+fn ret_shown(tc : TypeChecker, env : Env, found : Ty) -> (Ty, Bool) {
   match env.inferred_ret {
     None => (found, true)
     Some(r) if ty_compat(r, found) => (ty_prefer_concrete(found, r), true)
     // The last value lacks its `Ok(...)`.
     Some(TResult(_, e)) if !(found is TResult(_, _)) => (TResult(found, e), false)
     Some(TOption(_)) if !(found is TOption(_)) => (TOption(found), false)
-    Some(_) => (found, false)
+    Some(r) => (if ty_base_name(r) == ty_base_name(found) { found } else { try_enum_giving(tc, r, found).unwrap_or(found) }, false)
   }
 }
 
 ///|
-/// The closure at `sp` takes `n` parameters and is given a `tys`: what was reported in it, from
+/// The closure at `sp` takes the `params` and is given a `tys`: what was reported in it, from
 /// the `mark`-th on, may only be so for that.
-fn tc_err_closure_arity(tc : TypeChecker, sp : Span, mark : Int, n : Int, tys : Array[Ty]) -> Ty {
+fn tc_err_closure_arity(tc : TypeChecker, sp : Span, mark : Int, params : Array[Param], tys : Array[Ty]) -> Ty {
   tc_drop_diags(tc, mark)
+  // (neither counts the callback of an async closure)
+  let hidden = if async_k_index(params) >= 0 { 1 } else { 0 }
+  let n = params.length() - hidden
+  let tys = if hidden > 0 { tys.copy() } else { tys }
+  if hidden > 0 { ignore(tys.pop()) }
   let given = tys.length().to_string()
   tc_err(tc, sp, "E_TYPE_MISMATCH", "this closure takes " + n.to_string() + " parameter(s), but it is called with " + given,
     given + " parameter(s)", n.to_string(), if tys.length() == 0 {
-      "write `fn() { ... }`: it gets no arguments, but it can use values from outside, such as the `World`"
+      "write `" + (if hidden > 0 { "async " } else { "" }) + "fn() { ... }`: it gets no arguments, but it can use values from outside, such as the `World`"
     } else { "give it one parameter for each of `" + ty_to_string(TTuple(tys)) + "`; `_` for one it does not need" })
   TError
 }
@@ -153,8 +158,9 @@ fn tc_err_static_method(tc : TypeChecker, env : Env, sp : Span, obj : Expr, recv
   let here = tc_render_ty_for_file(tc, match recv { TStruct(n, _) => TStruct(n, []); TEnum(n, _) => TEnum(n, []); t => t }, sp.file)
   let (pkg, name) = qual_pair(ty_base_name(recv))
   let qual = here.unwrap_or(tc_strip_canon_hash(pkg) + "::" + name)
-  let bare = info.param_tys.length() == 0
-  let args_shown = if bare { "()`" } else { "(...)`" }
+  let waits = async_k_index(info.decl.params) >= 0
+  let bare = info.param_tys.length() == (if waits { 1 } else { 0 })
+  let args_shown = (if bare { "()" } else { "(...)" }) + (if waits { ".await`" } else { "`" })
   // A field of that name with a function in it may be meant as well.
   let field = recv is TStruct(n, targs) && agg_field_ty(tc, n, targs, m) is Some(TFn(_, _))
   let call = (if here is None { ", with an `import` of its package" } else { "" }) + ": `" + qual + "::" + m + args_shown +
@@ -167,7 +173,7 @@ fn tc_err_static_method(tc : TypeChecker, env : Env, sp : Span, obj : Expr, recv
   // `(p).make()` has a `)` between the two, which the tree does not show.
   if by_path && here is Some(_) && nh_is_lower(m) && obj is EIdent(n, o) && o.col > 0 && o.line == at.line && o.line == sp.line && o.col + n.length() == sp.col {
     // By path the call is right, but for what it lacks besides: arguments, a type or an `unsafe`.
-    let whole = bare && args.length() == 0 && info.decl.type_params.length() == 0 && !info.decl.is_unsafe && !field
+    let whole = bare && written_at(args, args.length()) == 0 && args.length() == info.param_tys.length() && info.decl.type_params.length() == 0 && !info.decl.is_unsafe && !field
     tc_add_edit(tc, text_edit_replace(sp.file, o.line, o.col, at.line, at.col, qual + "::", if whole { "machine" } else { "maybe" }))
   }
   let _ = check_args_alone(tc, env, args)

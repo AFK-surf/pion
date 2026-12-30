@@ -1401,3 +1401,93 @@ fn clause_names(given : Int, requires : Int, ensures : Option[Int], throws : Opt
 pub fn c_clause_names() -> String {
   "\{clause_names(1, 2, Some(3), Some((4, 5)))} \{clause_names(1, 2, Some(3), None)} \{clause_names(1, 2, None, None)}"
 }
+
+///| `async` code is closures here too. Who waits is answered at once, or by `run`.
+struct Later { mut parked : Array[() -> Unit] }
+fn Later::give(self : Later, n : Int, async k : (Int) -> Unit) -> Unit {
+  if n % 2 == 0 { k(n) } else { self.parked.push(fn() { k(n) }) }
+}
+fn Later::run(self : Later) -> Unit {
+  while self.parked.length() > 0 {
+    let ks = self.parked
+    self.parked = []
+    for k in ks { k() }
+  }
+}
+async fn wait_in_loops(q : Later, sb : StringBuilder, n : Int) -> Int {
+  let mut sum = 0
+  for i in 0..<n {
+    if i == 3 { continue }
+    let mut j = 0
+    while q.give(j).await < i {
+      j = j + 1
+      if i + j == 9 { return sum }
+      if j == 4 { break }
+      sum = sum + q.give(i * j).await * (if q.give(j).await > 1 { 10 } else { 1 })
+    }
+    sb.write_string("\{i}:\{sum} ")
+  }
+  -sum
+}
+async fn wait_in_parts(q : Later, a : Array[Int]) -> (Int, Array[Int]) {
+  let mut m = 1
+  let add = async fn(by : Int) -> Int { m = m + q.give(by).await; m }
+  let xs = [m, add(3).await, m, if add(4).await > 7 && q.give(1).await == 1 { m } else { -m }]
+  a[q.give(0).await] = match (q.give(5).await, a.pop()) {
+    (5, Some(x)) if x > 0 => q.give(x).await + m
+    (_, _) => add(100).await
+  }
+  (m, xs)
+}
+#try enum Reply { Got(Int); Failed(String); Stopped }
+async fn ask(q : Later, n : Int) -> Reply {
+  match q.give(n).await { 5 => Reply::Stopped; x => if x > 6 { Reply::Failed("no \{x}") } else { Reply::Got(x) } }
+}
+async fn ask_twice(q : Later, n : Int) -> Reply {
+  let a = ask(q, n).await?
+  Reply::Got(a * 10 + ask(q, a + 3).await?)
+}
+fn counter(from : Int) -> () -> Int {
+  let mut n = from
+  fn() { n = n + 1; n }
+}
+/// A named value that nothing uses, where no wait follows.
+async fn wait_then_name(q : Later, n : Int) -> Int {
+  if n > 2 {
+    let _first = counter(n)
+    return n
+  }
+  let x = q.give(n).await
+  let _second = counter(x)
+  x * 10
+}
+pub fn c_async() -> String {
+  let q = Later::{ parked: [] }
+  let sb = StringBuilder::new()
+  for n in 3..<8 { wait_in_loops(q, sb, n, fn(sum) { sb.write_string("=\{sum};") }) }
+  for x in [-1, 0, 2, 3] {
+    let a = [10, x]
+    wait_in_parts(q, a, fn(r) { sb.write_string("\{r.0}/\{show(r.1)}/\{show(a)};") })
+  }
+  for n in 0..<8 {
+    ask_twice(q, n, fn(r) {
+      sb.write_string(match r { Reply::Got(x) => "\{x};"; Reply::Failed(s) => s + ";"; Reply::Stopped => "-;" })
+    })
+  }
+  for n in 0..<4 { wait_then_name(q, n, fn(x) { sb.write_string("\{x},") }) }
+  sb.write_string("run;")
+  q.run()
+  sb.to_string()
+}
+fn answer_twice(async k : (Int) -> Unit) -> Unit { k(1); k(2) }
+async fn wait_for_two(sb : StringBuilder) -> Unit {
+  for i in 0..<2 { sb.write_string("\{i}:\{answer_twice().await},") }
+  sb.write_string("\{answer_twice().await};")
+}
+/// A dev build stops at the second answer, a release build runs what follows the wait again.
+pub fn c_async_twice() -> String {
+  let sb = StringBuilder::new()
+  wait_for_two(sb, fn() { sb.write_string("done;") })
+  sb.to_string()
+}
+pub fn c_dev_async_twice() -> String { c_async_twice() }

@@ -3,10 +3,11 @@
 
 usage: oracle.py <pionc> <work dir>   (run through run_e2e.sh)
 
-A self-contained workspace (package `lib`: core.pion + shapes.pion + an
-include_str data file; package `app`: main.pion + util.pion + kernel.pion +
-app_test.pion, and an optional extra.pion) is rendered from templates with
-named edit sites. Every site belongs to one of eight edit classes:
+A self-contained workspace (package `lib`: core.pion + shapes.pion +
+waits.pion + an include_str data file; package `app`: main.pion + util.pion +
+kernel.pion + later.pion + app_test.pion, and an optional extra.pion) is
+rendered from templates with named edit sites. Every site belongs to one of
+nine edit classes:
 
   body     a function body (same signature, same effects)
   sig      a function signature (parameter / return types)
@@ -16,6 +17,8 @@ named edit sites. Every site belongs to one of eight edit classes:
   generic  a generic function body or one of its instantiation points
   attr     `#no_io` / `#derive` attributes
   data     an include_str data file, its path, or a constant dependency chain
+  async    a generic `async fn` of `lib`, the `async` mark of what it waits for,
+           and the `async fn` of `app` that waits for it
   trivia   comments and blank lines only
 
 A seeded RNG (PION_ORACLE_SEED, default 20261218) draws one edit per round:
@@ -31,8 +34,8 @@ empty CAS. `ok` and the diagnostics (workspace path prefix replaced by `<WS>`,
 nothing else touched) must be byte-identical.
 
 Layer 2, build: one workspace edited in place and one warm CAS build every
-round (native executable and wasm32 module, release); each round is also built
-in its own copy with an empty CAS. Per round:
+round (native executable, release and dev, and wasm32 module, release); each
+round is also built in its own copy with an empty CAS. Per round:
   - the warm and the cold executables are the same image (byte-identical, or on
     Darwin the same LC_UUID and segment bytes outside __LINKEDIT, since a cache
     HIT is re-signed), the .wasm modules are byte-identical;
@@ -41,7 +44,7 @@ in its own copy with an empty CAS. Per round:
   - every .pionsig / .pionstub / .o / .ssa / .wasm entry the cold build wrote
     into its empty CAS exists in the warm CAS under the same key with the same
     bytes (the warm build looked up exactly the keys a cold build derives).
-Build rounds draw only variants that compile (all eight classes, twice).
+Build rounds draw only variants that compile (all nine classes, twice).
 
 Exit status 0 when both layers agree on every round; 1 with the first
 disagreement and a reproducer (seed, round, edit history) otherwise.
@@ -65,13 +68,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 WASM_RT = os.path.join(ROOT, "runtime", "pion_wasm_rt.mjs")
 DEFAULT_WITNESS_FILE = os.path.join(HERE, "witnesses.json")
 SEED = int(os.environ.get("PION_ORACLE_SEED", "20261218"))
-CHECK_ROUNDS = int(os.environ.get("PION_ORACLE_CHECK_ROUNDS", "56"))
-BUILD_ROUNDS = int(os.environ.get("PION_ORACLE_BUILD_ROUNDS", "16"))
+CHECK_ROUNDS = int(os.environ.get("PION_ORACLE_CHECK_ROUNDS", "63"))
+BUILD_ROUNDS = int(os.environ.get("PION_ORACLE_BUILD_ROUNDS", "18"))
 SHRINK = os.environ.get("PION_ORACLE_SHRINK", "1") != "0"
 SHRINK_MAX_STEPS = int(os.environ.get("PION_ORACLE_SHRINK_MAX_STEPS", "48"))
 WITNESS_FILE = os.environ.get("PION_ORACLE_WITNESS_FILE", DEFAULT_WITNESS_FILE)
 SAVE_WITNESS = os.environ.get("PION_ORACLE_SAVE_WITNESS", "")
-CLASSES = ("body", "sig", "decl", "effect", "generic", "attr", "data", "trivia")
+CLASSES = ("body", "sig", "decl", "effect", "generic", "attr", "data", "async", "trivia")
 NODE = shutil.which("node")
 JOBS = max(1, min(os.cpu_count() or 1, 8))
 # Self-test of the oracle itself (run_e2e.sh): a known-bad warm side must be caught.
@@ -130,6 +133,35 @@ pub fn area(s : Shape) -> Int {
   }
 }
 """,
+    "lib/src/waits.pion": """#try
+pub enum Got[T] {
+  Val(T)
+  Gone(String)
+}
+
+pub struct Later {
+  parked : Array[() -> Unit]
+}
+
+pub fn Later::new() -> Later {
+  Later::{ parked: [] }
+}
+
+pub fn Later::nap(self : Later, @@lib_async_mark@@ : () -> Unit) -> Unit {
+  self.parked.push(k)
+}
+
+pub fn Later::run(self : Later) -> Unit {
+  while self.parked.length() > 0 {
+    let k = self.parked.remove(0)
+    k()
+  }
+}
+
+pub async fn made[T](t : Later, make : () -> T, ok : Bool) -> Got[T] {
+@@lib_async_body@@
+}
+""",
     "app/src/main.pion": """import "lib" as l
 @@app_head@@
 pub fn main(world : World) -> Int {
@@ -141,6 +173,7 @@ pub fn main(world : World) -> Int {
   io_println(world, "helper=" + helper(3).to_string())
   io_println(world, "tbl=" + l::table_len().to_string() + " step=" + l::count().to_string())
   io_println(world, "clamp=" + clamp(9, 0, 5).to_string() + " k=" + K.to_string())
+  io_println(world, "later=" + later())
   scope(world, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       let _ = @@app_spawn@@
@@ -164,6 +197,31 @@ pub fn clamp(x : Int, lo : Int, hi : Int) -> Int {
 
 fn plain(x : Int) -> Int {
   x + 1
+}
+""",
+    "app/src/later.pion": """import "lib" as l
+
+struct Kept {
+  f : () -> Int
+}
+
+async fn both(t : l::Later) -> l::Got[Int] {
+  let xs = l::made(t, fn() { [4] }, true).await?
+  let k = l::made(t, fn() { Kept::{ f: fn() { xs.length() } } }, @@app_async@@).await?
+  l::Got::Val(xs[0] + (k.f)())
+}
+
+fn later() -> String {
+  let t = l::Later::new()
+  let mut out = "never"
+  both(t, fn(r) {
+    out = match r {
+      l::Got::Val(v) => v.to_string()
+      l::Got::Gone(why) => why
+    }
+  })
+  t.run()
+  out
 }
 """,
     "app/src/app_test.pion": """test "clamp" {
@@ -229,6 +287,13 @@ SITES = {
     "lib_embed": ("data", [("table.txt", True), ("missing.txt", False)]),
     "lib_base": ("data", [("40", True), ("41", True), ("-7", True)]),
     "app_k": ("data", [("1", True), ("2", True), ("STEP_K * 2", False)]),
+    # async
+    "lib_async_body": ("async", [
+        ('  let v = make()\n  t.nap().await\n  if ok { Got::Val(v) } else { Got::Gone("no") }', True),
+        ('  t.nap().await\n  t.nap().await\n  if ok { Got::Val(make()) } else { Got::Gone("no") }', True),
+        ('  let again = async fn() -> T { t.nap().await; make() }\n  let v = again().await\n  if ok { Got::Val(v) } else { Got::Gone("no") }', True)]),
+    "lib_async_mark": ("async", [("async k", True), ("k", False)]),
+    "app_async": ("async", [("true", True), ("false", True), ("t.parked.length() == 0", True)]),
     # trivia
     "app_head": ("trivia", [("", True), ("// a comment line\n", True), ("\n\n// after blank lines\n", True)]),
     "lib_head": ("trivia", [("", True), ("// lib: a comment\n\n", True), ("\n", True)]),
@@ -241,7 +306,7 @@ SITES = {
 EFFECT_HELPER = "HITS.push(x)\n  x * 2 + K + HITS.length() - 1"
 del SITES["app_helper_body_eff"]
 
-LIB_FILES = ("lib/src/core.pion", "lib/src/shapes.pion", "lib/src/table.txt")
+LIB_FILES = ("lib/src/core.pion", "lib/src/shapes.pion", "lib/src/waits.pion", "lib/src/table.txt")
 
 
 def render(state):
@@ -632,17 +697,25 @@ def check_layer(pool):
 
 # ---------------------------------------------------------------- layer 2
 
+def dev_of(exe):
+    """The dev build beside the release build `exe`."""
+    return os.path.join(os.path.dirname(exe), "dev", os.path.basename(exe))
+
+
 def build_pair(ws, cas, tag):
-    """Native + wasm32 release builds of `app` in `ws` with CAS `cas`, side by side."""
+    """Native (release and dev) + wasm32 builds of `app` in `ws` with CAS `cas`, side by side."""
     # One basename for every build: a Darwin link signs with it (and its LC_UUID
     # follows), so only the directory names the round.
     out_dir = os.path.join(WORK, "bo", tag)
     os.makedirs(out_dir, exist_ok=True)
     exe = os.path.join(out_dir, "app")
+    dev = dev_of(exe)
+    os.makedirs(os.path.dirname(dev), exist_ok=True)
     wasm = os.path.join(out_dir, "app.wasm")
     e = env_for(cas)
     procs = [(argv, subprocess.Popen(argv, cwd=ws, env=e, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
              for argv in ([PIONC, "build", "--release", "-o", exe, "app"],
+                          [PIONC, "build", "--dev", "-o", dev, "app"],
                           [PIONC, "build", "--release", "--target", "wasm32", "-o", wasm, "app"])]
     err = None
     for argv, p in procs:
@@ -716,10 +789,11 @@ def run_build_sequence(steps, pool, tag):
                 raise Mismatch("%s\n  cold: %s" % (where, c["err"]),
                                cause="build:cold-build-fail", history_ops=h_ops,
                                layer="build", round_idx=i)
-            if not same_image(wexe, c["exe"]):
-                raise Mismatch("%s\n  native executables differ: %s vs %s" % (where, wexe, c["exe"]),
-                               cause="build:native-image-diff", history_ops=h_ops,
-                               layer="build", round_idx=i)
+            for w, k in ((wexe, c["exe"]), (dev_of(wexe), dev_of(c["exe"]))):
+                if not same_image(w, k):
+                    raise Mismatch("%s\n  native executables differ: %s vs %s" % (where, w, k),
+                                   cause="build:native-image-diff", history_ops=h_ops,
+                                   layer="build", round_idx=i)
             if open(wwasm, "rb").read() != open(c["wasm"], "rb").read():
                 raise Mismatch("%s\n  wasm32 modules differ: %s vs %s" % (where, wwasm, c["wasm"]),
                                cause="build:wasm-diff", history_ops=h_ops,

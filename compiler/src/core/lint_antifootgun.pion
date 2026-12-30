@@ -45,7 +45,7 @@
 /// Must-check values: dropping one silently loses an outcome.
 /// - `ch.send(v)` / `ch.send_via(fp, ctx, v)` on a `Channel[T]`: `false` /
 ///   non-zero means the value was never delivered;
-/// - any `Result[T, E]`.
+/// - any `Result[T, E]` or `#try` enum.
 /// Shared by L_IGNORED_MUST_CHECK (reports the bare statement) and
 /// L_REDUNDANT_DISCARD (keeps `let _ = ...` / `|> ignore` of such a value), so
 /// the two rules never disagree on one statement.
@@ -68,8 +68,8 @@ fn lint_is_must_check_expr(tc : TypeChecker, e : Expr) -> Bool {
     _ => ()
   }
   match tc_expr_ty_get(tc, expr_span(e)) {
-    Some(TResult(_, _)) => true
-    _ => false
+    Some(t) => ty_may_fail(tc, t)
+    None => false
   }
 }
 
@@ -1277,7 +1277,7 @@ fn af_is_discard_result_pat(p : Pattern) -> Bool {
   match p {
     PWild(_) => true
     PIdent(n, _) => n.length() > 0 && n.code_unit_at(0) == 95
-    PVariant(_, vname, ps, _, _) if vname == "Ok" || vname == "Err" => {
+    PVariant(_, _, ps, _, _) => {
       for q in ps {
         if !af_is_discard_subpat(q) { return false }
       }
@@ -1301,10 +1301,7 @@ fn af_check_silent_try_discard(ctx : AfCtx, scrut : Expr, arms : Array[MatchArm]
   if arms.length() < 2 {
     return
   }
-  match tc_expr_ty_get(ctx.tc, expr_span(scrut)) {
-    Some(TResult(_, _)) => ()
-    _ => return
-  }
+  guard tc_expr_ty_get(ctx.tc, expr_span(scrut)) is Some(t) && ty_may_fail(ctx.tc, t) else { return }
   for arm in arms {
     if arm.guard_expr is Some(_) || !af_is_discard_result_pat(arm.pat) || !af_is_empty_unit_expr(arm.body) {
       return
@@ -1315,14 +1312,15 @@ fn af_check_silent_try_discard(ctx : AfCtx, scrut : Expr, arms : Array[MatchArm]
     return
   }
   ctx.reported.set(key, true)
+  let (of, bad, all) = if t is TResult(_, _) { ("`Result`", "`Err`", "empty `Result` match (`Ok(_) => (); Err(_) => ()`)") } else { ("`#try` enum", "failure", "empty match on `" + ty_to_string(t) + "`") }
   ctx.out.push(
     diag_new(
       sp,
       "L_SILENT_TRY_DISCARD",
-      "this `match` on a `Result` has only empty discarding arms, silently swallowing errors and bypassing `L_IGNORED_MUST_CHECK`",
-      "handled `Err` branch or explicit `let _ = ...`",
-      "empty `Result` match (`Ok(_) => (); Err(_) => ()`)",
-      "handle `Err(e)` explicitly, or replace the empty `match` with `let _ = <expr>` if discarding is intentional",
+      "this `match` on a " + of + " has only empty discarding arms, silently swallowing errors and bypassing `L_IGNORED_MUST_CHECK`",
+      "handled " + bad + " branch or explicit `let _ = ...`",
+      all,
+      "handle " + (if t is TResult(_, _) { "`Err(e)`" } else { "every failure" }) + " explicitly, or replace the empty `match` with `let _ = <expr>` if discarding is intentional",
     ),
   )
 }
@@ -1355,6 +1353,18 @@ fn af_unit_ret(t : TypeExpr) -> Bool {
     TyName("Unit", _, _) => true
     TyTuple(ts, _) => ts.length() == 0
     _ => false
+  }
+}
+
+///|
+/// Whether a body with these parameters and return type drops its tail value; an
+/// `async` one hands it to the hidden callback.
+fn af_drops_tail(params : Array[Param], ret : TypeExpr) -> Bool {
+  let i = async_k_index(params)
+  if i < 0 { return af_unit_ret(ret) }
+  match params[i].ty {
+    TyFn(ps, _, _) => ps.length() == 0 || af_unit_ret(ps[0])
+    _ => true
   }
 }
 
@@ -1520,10 +1530,10 @@ fn af_walk_closure(ctx : AfCtx, params : Array[Param], ret : TypeExpr, body : Ar
   let tail_dropped = match ret {
     TyMissing(_) =>
     match tc_expr_ty_get(ctx.tc, sp) {
-      Some(TFn(_, TUnit)) => true
+      Some(TFn(ps, r)) => async_ret_ty(params, ps).unwrap_or(r) is TUnit
       _ => false
     }
-    _ => af_unit_ret(ret)
+    _ => af_drops_tail(params, ret)
   }
   af_walk_body(ctx.tc, ctx.da, ctx.out, ctx.reported, params, body, tail_dropped)
 }
@@ -1855,7 +1865,7 @@ fn lint_check_antifootguns(
   body : Array[Stmt],
   out : Array[Diagnostic],
 ) -> Unit {
-  af_walk_body(tc, da, out, Map([]), params, body, af_unit_ret(ret))
+  af_walk_body(tc, da, out, Map([]), params, body, af_drops_tail(params, ret))
 }
 
 ///|
@@ -2105,9 +2115,9 @@ fn da_find_impl(tc : TypeChecker, ty : String, m : String, tr : String) -> Optio
 }
 
 ///|
-/// `f() -> Unit` or `-> Result[Unit, E]`: nothing to read but success.
-fn da_returns_nothing(t : Ty) -> Bool {
-  t is TUnit || t is TResult(TUnit, _)
+/// `f() -> Unit` or `-> Result[Unit, E]`, or a `#try` enum that is as that: nothing to read but success.
+fn da_returns_nothing(tc : TypeChecker, t : Ty) -> Bool {
+  t is TUnit || ty_may_fail(tc, t) && try_value_ty(tc, t) is Some(TUnit)
 }
 
 ///|
@@ -2119,8 +2129,9 @@ fn da_takes_world(tc : TypeChecker, fi : FnInfo) -> Bool {
 }
 
 ///|
-fn da_sees_memory(d : DaCtx, ret : Ty) -> Bool {
-  da_returns_nothing(ret) && (!d.env.in_fn || d.env.tc.pkg_name != d.shared.root)
+/// Of a callee that gives `ret`, a type named as in `tc`.
+fn da_sees_memory(d : DaCtx, tc : TypeChecker, ret : Ty) -> Bool {
+  da_returns_nothing(tc, ret) && (!d.env.in_fn || d.env.tc.pkg_name != d.shared.root)
 }
 
 ///|
@@ -2130,8 +2141,8 @@ fn da_sees_memory(d : DaCtx, ret : Ty) -> Bool {
 /// `Url::parse(s) -> Result[Url, E]`) that fills a cache, a scratch buffer or a
 /// private global looks exactly like a mutator here, and losing that write in
 /// `--release` changes nothing. A dependency judges its own callees in full.
-fn da_visible(d : DaCtx, all : Map[Int, Bool], ret : Ty) -> Map[Int, Bool] {
-  let memory = da_sees_memory(d, ret)
+fn da_visible(d : DaCtx, tc : TypeChecker, all : Map[Int, Bool], ret : Ty) -> Map[Int, Bool] {
+  let memory = da_sees_memory(d, tc, ret)
   let out : Map[Int, Bool] = Map([])
   for i in all.keys() {
     let io = all.get(i) == Some(true)
@@ -2147,7 +2158,7 @@ fn da_visible(d : DaCtx, all : Map[Int, Bool], ret : Ty) -> Map[Int, Bool] {
 fn da_dep_writes(
   d : DaCtx, tc : TypeChecker, fi : FnInfo, pkg : String, key : String, find : (TypeChecker) -> Option[FnInfo],
 ) -> Map[Int, Bool] {
-  if !da_sees_memory(d, fi.ret_ty) && !da_takes_world(tc, fi) {
+  if !da_sees_memory(d, tc, fi.ret_ty) && !da_takes_world(tc, fi) {
     return Map([])
   }
   match d.shared.dep_tc {
@@ -2157,7 +2168,7 @@ fn da_dep_writes(
     match load(pkg) {
       Some(tc) =>
       match find(tc) {
-        Some(fi) if !fi.is_imported => return da_visible(d, da_fn_mutates(d, tc, key, fi), fi.ret_ty)
+        Some(fi) if !fi.is_imported => return da_visible(d, tc, da_fn_mutates(d, tc, key, fi), fi.ret_ty)
         _ => ()
       }
       None => ()

@@ -1272,6 +1272,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/channel_try_drain/run_e2e.sh" "$PIONC"
 PION_SHARD=0/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"  # shard 1
 # Track P4: `Strong[T]` / `Weak[T]` deterministic weak references (every `T` representation, release points, cycles, re-entrant drops, erased generics, 3 packages; Native + Wasm32 dev / --release, ASan/LSan, incremental).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_weak_ref/run_e2e.sh" "$PIONC"  # shard 0
+# `async fn` and `.await` (SPEC.md §3.8): app programs over waits answered at once, later and mixed, release points of handles, async generics across packages, edits on a used cache (native + Wasm32, dev + --release, ASan/LSan).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/async_await/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=4/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"  # shard 1
 # Workspace `c_sources` compiled beside the package DAG (`--jobs` 1 vs 4 parity, warm hits, Pion error first with no compiler left running, C error parity).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_c_sources/run_e2e.sh" "$PIONC"  # shard 0

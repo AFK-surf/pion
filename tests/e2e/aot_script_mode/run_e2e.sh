@@ -59,6 +59,13 @@ OUT_HOIST_GEN_STR="$("$PIONC" run -e 'fn id[T](x : T) -> T { x }
 id("ok")')"
 [ "$OUT_HOIST_GEN_STR" = "ok" ] || { echo "FAIL -e generic trailing String: '$OUT_HOIST_GEN_STR'" >&2; exit 1; }
 
+OUT_HOIST_ASYNC="$("$PIONC" run -e 'fn nap(async k : () -> Unit) -> Unit { k() }
+async fn sq(n : Int) -> Int { nap().await; n * n }
+unsafe fn seven() -> Int { 7 }
+unsafe async fn go() -> Int { sq(seven()).await }
+unsafe { go(fn(v) { io_println(world, v.to_string()) }) }')"
+[ "$OUT_HOIST_ASYNC" = "49" ] || { echo "FAIL -e hoisted async / unsafe fn: '$OUT_HOIST_ASYNC'" >&2; exit 1; }
+
 OUT_HOIST_STRUCT="$("$PIONC" run -e 'struct Pair { a : Int, b : Int }
 fn Pair::sum(self : Pair) -> Int { self.a + self.b }
 let p = Pair::{ a: 19, b: 23 }
