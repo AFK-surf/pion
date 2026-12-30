@@ -800,6 +800,134 @@ printf '%s' "$CT3_OUT" | grep -q '"ok":true' || { echo "FAIL: CT3 cross-target m
 "$PIONC" check "$CT3_DIR/app" >/dev/null
 "$PIONC" check --target wasm32 "$CT3_DIR/app" >/dev/null
 
+# Case 4a: own [targets] where host returns StringBuilder and wasm returns Int — idiom edits suppressed.
+CT4A_DIR="$TMP_DIR/ct4a"
+mkdir -p "$CT4A_DIR/src"
+wf > "$CT4A_DIR/pion.toml" <<'EOF'
+[package]
+name = "ct4a"
+version = "0.1.0"
+
+[targets]
+"src/host.pion" = ["native"]
+"src/wasm.pion" = ["wasm32"]
+EOF
+wf > "$CT4A_DIR/src/host.pion" <<'EOF'
+pub fn make() -> StringBuilder { StringBuilder() }
+EOF
+wf > "$CT4A_DIR/src/wasm.pion" <<'EOF'
+pub fn make() -> Int { 7 }
+EOF
+wf > "$CT4A_DIR/src/shared.pion" <<'EOF'
+pub fn size() -> Int { make().to_string().length() }
+EOF
+"$PIONC" check "$CT4A_DIR" >/dev/null
+"$PIONC" check --target wasm32 "$CT4A_DIR" >/dev/null
+set +e
+CT4A_OUT="$("$PIONC" lint --fix --json "$CT4A_DIR")"
+CT4A_RC=$?
+set -e
+[ "$CT4A_RC" -eq 1 ] || { echo "FAIL: CT4A expected rc 1 (diag-only), got $CT4A_RC: $CT4A_OUT" >&2; exit 1; }
+python3 -S - "$CT4A_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 0, f"CT4A must not auto-fix cross-target idiom: {d}"
+ds = [x for x in d.get("diagnostics", []) if x.get("code") == "L_SB_TO_STRING_LENGTH"]
+assert len(ds) == 1 and not ds[0].get("edits"), f"CT4A expected diag-only L_SB_TO_STRING_LENGTH: {d}"
+PYEOF
+"$PIONC" check "$CT4A_DIR" >/dev/null
+"$PIONC" check --target wasm32 "$CT4A_DIR" >/dev/null
+
+# Case 4b: dependency [targets] where dep returns StringBuilder on host and Int on wasm — idiom edits suppressed.
+CT4B_DIR="$TMP_DIR/ct4b"
+mkdir -p "$CT4B_DIR/dep/src" "$CT4B_DIR/app/src"
+wf > "$CT4B_DIR/dep/pion.toml" <<'EOF'
+[package]
+name = "dep"
+version = "0.1.0"
+
+[targets]
+"src/host.pion" = ["native"]
+"src/wasm.pion" = ["wasm32"]
+EOF
+wf > "$CT4B_DIR/dep/src/host.pion" <<'EOF'
+pub fn make() -> StringBuilder { StringBuilder() }
+EOF
+wf > "$CT4B_DIR/dep/src/wasm.pion" <<'EOF'
+pub fn make() -> Int { 7 }
+EOF
+wf > "$CT4B_DIR/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+dep = { path = "../dep" }
+EOF
+wf > "$CT4B_DIR/app/src/caller.pion" <<'EOF'
+import "dep"
+
+pub fn size() -> Int { dep::make().to_string().length() }
+EOF
+"$PIONC" check "$CT4B_DIR/app" >/dev/null
+"$PIONC" check --target wasm32 "$CT4B_DIR/app" >/dev/null
+set +e
+CT4B_OUT="$("$PIONC" lint --fix --json "$CT4B_DIR/app")"
+CT4B_RC=$?
+set -e
+[ "$CT4B_RC" -eq 1 ] || { echo "FAIL: CT4B expected rc 1 (diag-only), got $CT4B_RC: $CT4B_OUT" >&2; exit 1; }
+python3 -S - "$CT4B_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 0, f"CT4B must not auto-fix dep cross-target idiom: {d}"
+ds = [x for x in d.get("diagnostics", []) if x.get("code") == "L_SB_TO_STRING_LENGTH"]
+assert len(ds) == 1 and not ds[0].get("edits"), f"CT4B expected diag-only L_SB_TO_STRING_LENGTH: {d}"
+PYEOF
+"$PIONC" check "$CT4B_DIR/app" >/dev/null
+"$PIONC" check --target wasm32 "$CT4B_DIR/app" >/dev/null
+
+# Case 4c: own [targets] where native returns Unit and wasm32 returns Result — L_REDUNDANT_DISCARD edits suppressed.
+CT4C_DIR="$TMP_DIR/ct4c"
+mkdir -p "$CT4C_DIR/src"
+wf > "$CT4C_DIR/pion.toml" <<'EOF'
+[package]
+name = "ct4c"
+version = "0.1.0"
+
+[targets]
+"src/host.pion" = ["native"]
+"src/wasm.pion" = ["wasm32"]
+EOF
+wf > "$CT4C_DIR/src/host.pion" <<'EOF'
+pub fn make() -> Unit { () }
+EOF
+wf > "$CT4C_DIR/src/wasm.pion" <<'EOF'
+pub fn make() -> Result[Int, String] { Ok(7) }
+EOF
+wf > "$CT4C_DIR/src/shared.pion" <<'EOF'
+pub fn run() -> Unit {
+  let _ = make()
+  make() |> ignore
+  ()
+}
+EOF
+"$PIONC" check "$CT4C_DIR" >/dev/null
+"$PIONC" check --target wasm32 "$CT4C_DIR" >/dev/null
+set +e
+CT4C_OUT="$("$PIONC" lint --fix --json "$CT4C_DIR")"
+CT4C_RC=$?
+set -e
+[ "$CT4C_RC" -eq 1 ] || { echo "FAIL: CT4C expected rc 1 (diag-only), got $CT4C_RC: $CT4C_OUT" >&2; exit 1; }
+python3 -S - "$CT4C_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 0, f"CT4C must not auto-fix cross-target L_REDUNDANT_DISCARD: {d}"
+ds = [x for x in d.get("diagnostics", []) if x.get("code") == "L_REDUNDANT_DISCARD"]
+assert len(ds) == 2 and all(not x.get("edits") for x in ds), f"CT4C expected 2 diag-only L_REDUNDANT_DISCARD: {d}"
+PYEOF
+"$PIONC" check "$CT4C_DIR" >/dev/null
+"$PIONC" check --target wasm32 "$CT4C_DIR" >/dev/null
+
 # Lockfile read-only guarantee: `pionc lint` and `pionc lint --fix` must NEVER create or modify `pion.lock`.
 GIT_DEP="$TMP_DIR/git_dep_repo"
 mkdir -p "$GIT_DEP/src"
@@ -1215,13 +1343,10 @@ for label, rc, text in std_res:
     ds = load_diags(rel, rc, text)
     found += [x for x in ds if x.get("code") == CODE]
     new_found += [x for x in ds if x.get("code") in NEW_RULES]
-# compiler/src/{core,cli}: enforce 0 hits on production sources (existing *_test.pion tracked separately).
+# compiler/src/{core,cli}: enforce 0 hits on all production and test sources.
 core_ds = load_diags(core_res[0], core_res[1], core_res[2])
 found += [x for x in core_ds if x.get("code") == CODE]
-new_found += [
-    x for x in core_ds
-    if x.get("code") in NEW_RULES and not str(x.get("file", "")).endswith("_test.pion")
-]
+new_found += [x for x in core_ds if x.get("code") in NEW_RULES]
 for label, rc, text in extra_res:
     rel = os.path.relpath(label, root) if label.startswith(root) else label
     ds = load_diags(rel, rc, text)
@@ -1234,7 +1359,7 @@ if found:
 if new_found:
     for x in new_found:
         print(f"FAIL: {x.get('code')} {os.path.relpath(x.get('file', ''), root)}:{x.get('line')}: {x.get('message', '')}", file=sys.stderr)
-    sys.exit(f"FAIL: {len(new_found)} new-rule hit(s) in std/*, examples/*, site, tools/qbe_tv*, or compiler/src")
+    sys.exit(f"FAIL: {len(new_found)} new-rule hit(s) in std/*, examples/*, site, tools/qbe_tv_cli, or compiler/src")
 neg_lines = sorted(x.get("line") for x in load_diags("da_neg", neg_res[1], neg_res[2]) if x.get("code") == CODE)
 if neg_res[1] != 1 or neg_lines != [3, 5]:
     sys.exit(f"FAIL: expected {CODE} on da_neg lib_test.pion lines 3 and 5, got {neg_lines} (rc={neg_res[1]}): {neg_res[2][:2000]}")
@@ -2837,6 +2962,25 @@ pub fn conditional(x : String) -> Bool {
 }
 """
 assert src.endswith(want_raw_tail), f"raw line string bodies were altered:\n{src!r}"
+assert pathlib.Path(sys.argv[2]).read_bytes().endswith(want_raw_tail.encode("utf-8")), "raw line string bytes altered"
+PYEOF
+
+# Wave 4A: 4-deep nested `index_of(...).is_some()` converges in 1 `--fix` pass.
+IO4_FILE="$TMP_DIR/io4_nested.pion"
+wf > "$IO4_FILE" <<'EOF'
+pub fn n4(a : Array[Bool], b : Bool) -> Bool {
+  a.index_of(a.index_of(a.index_of(a.index_of(b).is_some()).is_some()).is_some()).is_some()
+}
+EOF
+IO4_F1="$("$PIONC" lint --fix --json "$IO4_FILE")"
+IO4_F2="$("$PIONC" lint --fix --json "$IO4_FILE")"
+python3 -S - "$IO4_F1" "$IO4_F2" "$IO4_FILE" <<'PYEOF'
+import json, pathlib, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert f1.get("ok") is True and f1.get("fixed") == 8 and f1.get("diagnostics") == [], f"expected 8-edit (4-diag) 1-pass io4, got {f1}"
+assert f2.get("ok") is True and f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"expected idempotent io4 f2, got {f2}"
+src = pathlib.Path(sys.argv[3]).read_text()
+assert "a.contains(a.contains(a.contains(a.contains(b))))" in src, src
 PYEOF
 
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

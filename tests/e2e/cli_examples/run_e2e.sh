@@ -93,4 +93,34 @@ if ! fetch_all; then
 fi
 "$pionc" test --locked --offline --deps "$root/examples/relman"
 "$pionc" test --locked --offline "$root/examples/cli-guide"
+python3 -S - "$pionc" "$root" <<'PYEOF'
+import json, os, subprocess, sys
+pionc, root = sys.argv[1], sys.argv[2]
+NEW_RULES = {
+    "L_BOOL_COMPARISON", "L_DOUBLE_NEGATION", "L_REDUNDANT_IF_BOOL",
+    "L_EMPTY_ELSE", "L_IDENTICAL_BRANCHES", "L_SELF_COMPARISON",
+    "L_MATCH_IS_PREDICATE", "L_MANUAL_TRY", "L_MANUAL_UNWRAP_OR",
+    "L_REDUNDANT_TO_STRING", "L_SB_TO_STRING_LENGTH", "L_SB_WRITE_ALLOC",
+    "L_SLICE_EQ_ALLOC", "L_PUSH_LOOP_EXTEND", "L_INDEX_OF_CONTAINS",
+    "L_MAP_CONTAINS_THEN_GET", "L_RAW_HEX_PUSH", "L_MAP_GET_IS_SOME",
+    "L_TO_BYTES_ALLOC", "L_IF_ELSE_LITERAL_CHAIN",
+}
+env = os.environ.copy()
+env["PION_SRC"] = root
+for rel in ("examples/cli-guide", "examples/relman", "examples/relman-min", "examples/relman/packages/relcore"):
+    p = subprocess.run([pionc, "lint", "--locked", "--offline", "--json", os.path.join(root, rel)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    if p.returncode not in (0, 1):
+        sys.exit(f"FAIL: pionc lint {rel} exited {p.returncode}: {(p.stdout + p.stderr)[:2000]}")
+    d = json.loads(p.stdout)
+    diags = d.get("diagnostics")
+    if not isinstance(diags, list):
+        sys.exit(f"FAIL: pionc lint {rel} missing diagnostics: {p.stdout[:2000]}")
+    errs = [x for x in diags if str(x.get("code", "")).startswith("E_")]
+    if errs:
+        sys.exit(f"FAIL: pionc lint {rel} reported E_*: {errs[:5]}")
+    hits = [x for x in diags if x.get("code") in NEW_RULES]
+    if hits:
+        sys.exit(f"FAIL: {len(hits)} new-rule lint hit(s) in {rel}: {hits[:5]}")
+print("[PASS] cli_examples lint: 0 hits across 20 new rules in 4 online examples")
+PYEOF
 echo "[PASS] cli examples (examples/relman + relcore, examples/cli-guide)"
