@@ -3247,6 +3247,67 @@ def publisher_run_tests(tmp, mock):
     late = py_run([PY, PUBLISHER, "stage", "--pionc", "/nonexistent/pionc"], env=publisher_env(JOB_START_EPOCH=str(int(time.time()) - 200)), timeout=30)
     check("tc.stage.late_skip", late.returncode == 1 and "toolchain not staged" in late.stdout, late.stdout + late.stderr)
 
+    # P10b. Overlapping stage outer timeout (scripts/ci-stage-result.py): derived from the same
+    # handoff_by/GRACE_S budget as ci-toolchain.py instead of a fixed 45 s cap.
+    sr_path = os.path.join(REPO, "scripts", "ci-stage-result.py")
+    sr = load_module(sr_path, "ci_stage_result")
+
+    def fake_tc(start, plat):
+        return {"job_start": lambda: start, "host_platform": lambda: plat,
+                "handoff_by": ct.handoff_by, "GRACE_S": ct.GRACE_S}
+
+    budget_cases = (
+        ("win_arm64_early", 1000, "windows-arm64", 1069, 88.0),
+        ("win_arm64_late", 1000, "windows-arm64", 1125, 32.0),
+        ("darwin_arm64", 1000, "darwin-arm64", 1145, 17.0),
+        ("past_handoff_by", 1000, "windows-arm64", 1160, 1.0),
+        ("no_job_start", None, "windows-arm64", 1100, 63.0),
+    )
+    got_t = {name: sr.stage_timeout_s(fake_tc(start, plat), now)
+             for name, start, plat, now, _ in budget_cases}
+    want_t = {name: want for name, _, _, _, want in budget_cases}
+    all_capped = all(
+        60 + sr.stage_timeout_s(fake_tc(1000, plat), 1060) == ct.handoff_by(plat) + ct.GRACE_S + 2.0 < ct.JOB_CAP
+        for plat in ct.PLATFORMS
+    )
+    check("tc.stage_result.timeout_budget", got_t == want_t and all_capped, (got_t, want_t, all_capped))
+
+    # Outer timeout backstop: a child that hangs (even after writing a stale handoff=true) is
+    # stopped cleanly without a traceback, writes a clear reason, and handoff() stays fail-open.
+    sdir = tempfile.mkdtemp(dir=tmp, prefix="stage-result-timeout-")
+    os.mkdir(os.path.join(sdir, "scripts"))
+    write(os.path.join(sdir, "scripts", "ci-toolchain.py"), (
+        "import os, time\n"
+        f"GRACE_S = {ct.GRACE_S}\n"
+        "def job_start(): return int(os.environ['JOB_START_EPOCH'])\n"
+        "def host_platform(): return 'windows-arm64'\n"
+        f"def handoff_by(p): return {ct.handoff_by('windows-arm64')}\n"
+        "def handoff_ok(e, p): return True\n"
+        "def write_output(k, v): write_outputs({k: v})\n"
+        "def write_outputs(d):\n"
+        "    with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:\n"
+        "        f.write(''.join(f'{k}={v}\\n' for k, v in d.items()))\n"
+        "if __name__ == '__main__':\n"
+        "    write_outputs({'handoff': 'true', 'reason': 'stale'})\n"
+        "    time.sleep(10)\n"
+    ).encode("utf-8"))
+    s_out = os.path.join(sdir, "stage.outputs")
+    h_out = os.path.join(sdir, "handoff.outputs")
+    t0 = time.time()
+    r_run = subprocess.run([PY, sr_path, "fake-pionc"], cwd=sdir, capture_output=True, text=True, timeout=10,
+                           env=dict(os.environ, JOB_START_EPOCH=str(int(time.time()) - 200), GITHUB_OUTPUT=s_out))
+    dt = time.time() - t0
+    s_txt = open(s_out, encoding="utf-8").read() if os.path.exists(s_out) else ""
+    write(os.path.join(sdir, "stage.status"), f"{r_run.returncode}\n".encode("utf-8"))
+    r_hand = subprocess.run([PY, sr_path], cwd=sdir, capture_output=True, text=True, timeout=10,
+                            env=dict(os.environ, JOB_START_EPOCH=str(int(time.time()) - 200), GITHUB_OUTPUT=h_out))
+    h_txt = open(h_out, encoding="utf-8").read() if os.path.exists(h_out) else ""
+    check("tc.stage_result.timeout_fail_open",
+          r_run.returncode == 124 and dt < 5.0 and "Traceback" not in r_run.stdout + r_run.stderr
+          and s_txt == "reason=stage timed out after 1s (outer guard)\n"
+          and r_hand.returncode == 0 and h_txt == "reason=stage timed out after 1s (outer guard)\n",
+          (r_run.returncode, round(dt, 2), r_run.stdout, r_run.stderr, s_txt, r_hand.returncode, h_txt))
+
 
 def fetch_tests(tmp, mock):
     """setup-pion `mode: fetch` on this host's own platform (Windows: zip + a real pionc.exe)."""
@@ -3708,6 +3769,7 @@ def finish():
 TOOLCHAIN_INPUTS = (
     ".github/actions/setup-pion/",
     "scripts/ci-toolchain.py",
+    "scripts/ci-stage-result.py",
     "scripts/package-release.sh",   # the per-commit archive layout
     "scripts/build-release.sh",     # the --release step ci-toolchain.py mirrors
     "scripts/build-pionc-release.sh",  # the one official --release build `stage` runs
@@ -3736,6 +3798,7 @@ TOOLCHAIN_CODE = (
     ".github/actions/setup-pion/setup-pion-ci.py",
     ".github/actions/setup-pion/action.yml",
     "scripts/ci-toolchain.py",
+    "scripts/ci-stage-result.py",
     "scripts/test-setup-pion-ci.sh",
 )
 REPO = os.path.dirname(os.path.dirname(PUBLISHER))
