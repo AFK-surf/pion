@@ -299,6 +299,87 @@ test "cas pinned publication leaves staged file intact on directory conflict" (w
 }
 
 ///|
+test "cas pinned replace=true fails closed on unreplaceable destination and cleans manifest tmp" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  // 1. Directory conflict with replace=true returns -1L and preserves src_tmp.
+  let dst_dir = d + "/entry_dir"
+  let _ = fs_mkdir_p(w, dst_dir)
+  if fs_write(w, tmp, "ours") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_locked(w, tmp, dst_dir, replace=true) != -1L {
+    panic("expected replace=true directory conflict to return -1L")
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_dir"], tmp, dst_dir, replace=true) != -1 ||
+    drv_lstat_kind(dst_dir) != 2 {
+    panic("expected replace=true pinned status -1 on directory conflict")
+  }
+  match fs_read(w, tmp) {
+    Ok(content) => if content != "ours" { panic("staged content changed") }
+    Err(e) => panic(e)
+  }
+  // 2. drv_write_unit_manifest(..., replace=true) removes man_tmp on failure.
+  let obj_dir = d + "/obj"
+  let _ = fs_mkdir_p(w, obj_dir)
+  let ck = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let uk = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+  let mut payload = ""
+  while payload.length() < 80 { payload = payload + "0123456789" }
+  if fs_write(w, obj_dir + "/" + ck + ".o", payload) is Err(e) {
+    panic(e)
+  }
+  let _ = fs_mkdir_p(w, obj_dir + "/" + uk + ".objs")
+  let sha_memo : Map[String, String] = Map::new()
+  let osha_upd : Array[String] = []
+  if drv_write_unit_manifest(w, d, pin, uk, [ck], sha_memo, osha_upd, replace=true) is Ok(_) {
+    panic("expected drv_write_unit_manifest replace=true to fail on directory conflict")
+  }
+  for name in fs_list_dir(w, obj_dir) {
+    if name.contains(".tmp.") {
+      panic("leftover manifest temp file: " + name)
+    }
+  }
+  // 3. Existing regular file in read-only POSIX dir must fail closed (not return old file size).
+  if (unsafe { c_cli_is_windows() }) == 0 {
+    let ro = d + "/ro"
+    let ro_dst = ro + "/entry"
+    let _ = fs_mkdir_p(w, ro)
+    if fs_write(w, ro_dst, "old") is Err(e) {
+      panic(e)
+    }
+    let _ = proc_exec_capture(w, ["chmod", "0555", ro])
+    let non_root = fs_write(w, ro + "/probe", "x") is Err(_)
+    if non_root {
+      if fs_write(w, tmp, "new") is Err(e) {
+        let _ = proc_exec_capture(w, ["chmod", "0755", ro])
+        panic(e)
+      }
+      if drv_cas_publish_locked(w, tmp, ro_dst, replace=true) != -1L {
+        let _ = proc_exec_capture(w, ["chmod", "0755", ro])
+        panic("replace=true returned old file size when rename failed")
+      }
+      if drv_cas_publish_file_pinned_status(w, d, pin, ["entry"], tmp, ro_dst, replace=true) != -1 {
+        let _ = proc_exec_capture(w, ["chmod", "0755", ro])
+        panic("replace=true pinned status succeeded when rename failed")
+      }
+      match fs_read(w, ro_dst) {
+        Ok(content) => if content != "old" { let _ = proc_exec_capture(w, ["chmod", "0755", ro]); panic("destination changed") }
+        Err(e) => { let _ = proc_exec_capture(w, ["chmod", "0755", ro]); panic(e) }
+      }
+      match fs_read(w, tmp) {
+        Ok(content) => if content != "new" { let _ = proc_exec_capture(w, ["chmod", "0755", ro]); panic("src_tmp was removed on failed replace") }
+        Err(e) => { let _ = proc_exec_capture(w, ["chmod", "0755", ro]); panic(e) }
+      }
+    }
+    let _ = proc_exec_capture(w, ["chmod", "0755", ro])
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
 test "cas pinned publication allow_empty accepts empty files only when requested and stays fail-closed" (w : World) {
   let d = cas_batch_test_dir(w)
   let pin = drv_cas_pin_open(w, d)

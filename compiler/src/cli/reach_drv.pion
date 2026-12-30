@@ -746,11 +746,13 @@ fn drv_reach_rebuild_pkg_no_qbe(
   pin : DrvCasPinSession,
   trace : Bool,
   no_inline_rc~ : Bool = false,
+  emit_syms~ : Bool = false,
 ) -> Result[Unit, String] {
   let node = nodes[order[pkg_idx]]
   let pkg_key = pkg_keys[pkg_idx]
   let paths : Array[String] = []
-  if drv_use_up_monos(world, false, false) {
+  let prof_sites = emit_syms && no_inline_rc
+  if drv_use_up_monos(world, false, prof_sites) {
     for u in drv_monos_eligible(nodes, order, trans.topo[pkg_idx], pkg_idx) {
       paths.push(drv_monos_path(cache_dir, pkg_keys[u]))
     }
@@ -758,6 +760,11 @@ fn drv_reach_rebuild_pkg_no_qbe(
   let upstream = match drv_monos_load_paths(world, paths, Map([])) {
     Ok(m) => m
     Err(_) => return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_monos", node.declared_name, pkg_key))
+  }
+  if node.sources.length() < node.paths.length() {
+    if drv_ws_ensure_node_sources(world, node) is Err(_) {
+      return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_src", node.declared_name, pkg_key))
+    }
   }
   if trace {
     io_eprintln(
@@ -813,7 +820,7 @@ fn drv_reach_rebuild_pkg_no_qbe(
   let generate = fn(si : Int, sc : Int, slice : Option[PkgSlice]) -> Result[QbeEmitResult, String] {
     let res = emit_qbe_package_multi_entry_target_opts_syms(
       cr.pkg, cr.tc, release, false, trans.topo_names[pkg_idx], false,
-      qbe_target, "main", false, j2_mask, false,
+      qbe_target, "main", false, j2_mask, emit_syms, prof_sites=prof_sites,
       upstream_monos=upstream, embed=embed_res.table, groups=if sc > 1 { groups } else { None }, unit=si, slice=slice,
     )
     if res.error_json != "" { return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_emit", node.declared_name, pkg_key)) }
@@ -861,19 +868,23 @@ fn drv_reach_rebuild_pkg_no_qbe(
     if chunk_keys.length() < sc { sc = 1 }
     let mut global_ci = 0
     let mut si = 0
-    let mut try_slice = true
     while si < sc {
       let ckeys : Array[String] = []
       let (res, ok, slice_miss) = pkg_unit_emit(
-        world, if sc > 1 { groups } else { None }, units, si, sc, sc > 1 && try_slice,
+        world, if sc > 1 { groups } else { None }, units, si, sc, sc > 1,
         cache_dir, node.sources, true, fn(slice) { generate(si, sc, slice) }, finish,
         accept=Some(fn(ssa) { match_unit(si, ssa, global_ci, ckeys) }),
       )?
-      // `syms=true` builds (e.g. --profile=alloc/cpu) skip `pkg_emit_sliced`,
-      // so once a unit falls back, keep later units unsliced too.
-      if slice_miss { try_slice = false }
+      // Decide slicing per unit: an unsliced unit reused from a prior `syms=true`
+      // build must not disable slicing for later units in a mixed manifest.
+      if slice_miss && trace {
+        io_eprintln(
+          world,
+          "[cas] pkg=" + node.declared_name + " REBUILD_REACH_UNIT_UNSLICE unit=" + si.to_string() + " key=" + drv_prefix16(pkg_key),
+        )
+      }
       if !ok {
-        if sc > 1 && si == 0 && global_ci == 0 { sc = 1; try_slice = false; continue }
+        if sc > 1 && si == 0 && global_ci == 0 { sc = 1; continue }
         return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_pkg_chunk_key", node.declared_name, pkg_key))
       }
       let plan = drv_ssa_chunk_plan(res.ssa)
@@ -900,6 +911,240 @@ fn drv_reach_rebuild_pkg_no_qbe(
     drv_cas_record_batch_and_evict_pinned(world, cache_dir, rec_keys, rec_sizes, pin)
   }
   Ok(())
+}
+
+///|
+/// Re-emits and compiles a dependency package after `drv_reach_rebuild_pkg_no_qbe`
+/// returned `reach_mismatch`, binding every emitted chunk `.o` and `.reach` sidecar
+/// under `pin` + `index.tsv.lock` and atomically replacing `obj/<pkg_key>.objs`
+/// when multi-chunk publication succeeds.
+fn drv_reach_fallback_reemit_pkg(
+  world : World,
+  cache_dir : String,
+  nodes : Array[PkgNodeInput],
+  order : Array[Int],
+  trans : DrvTrans,
+  stub_paths : Array[String],
+  pkg_idx : Int,
+  pkg_keys : Array[String],
+  embed_res : EmbedResolved,
+  qbe_bin : String,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  direct_obj : Bool,
+  qbe_macos_ver : String,
+  cc1as_triple : String,
+  jobs : Int,
+  quiet : Bool,
+  release : Bool,
+  j2_mask : Int,
+  chunk_fp : String,
+  keep_native_ssa : Bool,
+  pin : DrvCasPinSession,
+  trace : Bool,
+  no_inline_rc~ : Bool = false,
+  emit_syms~ : Bool = false,
+) -> Result[(Array[String], Array[String], Array[String]), String] {
+  let node = nodes[order[pkg_idx]]
+  let pkg_key = pkg_keys[pkg_idx]
+  let paths : Array[String] = []
+  let prof_sites = emit_syms && no_inline_rc
+  if drv_use_up_monos(world, false, prof_sites) {
+    for u in drv_monos_eligible(nodes, order, trans.topo[pkg_idx], pkg_idx) {
+      paths.push(drv_monos_path(cache_dir, pkg_keys[u]))
+    }
+  }
+  let upstream = match drv_monos_load_paths(world, paths, Map([])) {
+    Ok(m) => m
+    Err(_) => return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_fb_monos", node.declared_name, pkg_key))
+  }
+  if node.sources.length() < node.paths.length() {
+    if drv_ws_ensure_node_sources(world, node) is Err(_) {
+      return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_fb_src", node.declared_name, pkg_key))
+    }
+  }
+  let loaded : Array[Option[ImportedPkg]] = []
+  let mut i = 0
+  while i < order.length() {
+    loaded.push(None)
+    i = i + 1
+  }
+  let imports = drv_ensure_ws_imports(
+    world,
+    nodes,
+    order,
+    trans.topo,
+    stub_paths,
+    loaded,
+    pkg_idx,
+  )
+  let (cr, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(embed_res), fn() {
+    check_source_files_with_imports_mapped(
+      node.name,
+      node.paths,
+      node.sources,
+      imports,
+      node.dep_aliases,
+      node.deps,
+      true,
+      false,
+    )
+  })
+  if cr.diagnostics.length() > 0 {
+    return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_fb_tc", node.declared_name, pkg_key))
+  }
+  cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+  cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
+  let groups = if drv_ws_pkg_grouped(
+    false, true, keep_native_ssa, chunk_fp, cr.pkg.files.length(),
+  ) {
+    Some(qbe_pkg_groups(cr.pkg, cr.tc, release, qbe_target, embed_res.table, hash=drv_sha256_str))
+  } else {
+    None
+  }
+  let units = match groups {
+    Some(gs) => Some(pkg_units_new(world, cache_dir, chunk_fp, "", node, cr, gs, embed_res.table, None))
+    None => None
+  }
+  let sc = match groups { Some(gs) => qbe_pkg_unit_count(gs); None => 1 }
+  let generate = fn(si : Int, slice : Option[PkgSlice]) -> Result[QbeEmitResult, String] {
+    let res = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg, cr.tc, release, false, trans.topo_names[pkg_idx], false,
+      qbe_target, "main", false, j2_mask, emit_syms, prof_sites=prof_sites,
+      upstream_monos=upstream, embed=embed_res.table, groups=if sc > 1 { groups } else { None }, unit=si, slice=slice,
+    )
+    if res.error_json != "" { return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_fb_emit", node.declared_name, pkg_key)) }
+    Ok(res)
+  }
+  let finish = fn(ssa : String, slice : Bool) -> String {
+    if release && !no_inline_rc {
+      inline_pion_native_rc_ssa_opts_metrics(ssa, j2_mask, [], slice=slice)
+    } else {
+      let cleaned = cleanup_native_rc_ssa_opts(ssa, j2_mask)
+      if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
+    }
+  }
+  let ssa_stage = drv_open_temp_ssa_stage(world, cache_dir)
+  let tag = drv_tmp_tag(world, "reach_fb_" + pkg_key)
+  let new_ckeys : Array[String] = []
+  let new_objs : Array[String] = []
+  let new_rpaths : Array[String] = []
+  let miss_ssas : Array[String] = []
+  let miss_objs : Array[String] = []
+  let miss_staged : Map[String, Bool] = Map::new()
+  let sha_memo : Map[String, String] = Map::new()
+  let osha_upd : Array[String] = []
+  let mut si = 0
+  while si < sc {
+    let (res, _, _) = match pkg_unit_emit(
+      world, if sc > 1 { groups } else { None }, units, si, sc, sc > 1,
+      cache_dir, node.sources, true, fn(slice) { generate(si, slice) }, finish,
+    ) {
+      Ok(v) => v
+      Err(_) => {
+        drv_remove_files(world, miss_ssas, 0)
+        drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
+        return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_fb_emit", node.declared_name, pkg_key))
+      }
+    }
+    if keep_native_ssa && sc == 1 && !drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + pkg_key + ".ssa", res.ssa) {
+      drv_remove_files(world, miss_ssas, 0)
+      drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
+      return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_fb_ssa", node.declared_name, pkg_key))
+    }
+    let plan = drv_ssa_chunk_plan(res.ssa)
+    let prefix = drv_chunk_prefix(node.name, si)
+    let is_single_pkg = sc == 1 && plan.n_chunks == 1
+    let mut ci = 0
+    while ci < plan.n_chunks {
+      let ctext = if is_single_pkg { res.ssa } else { drv_ssa_chunk_text(res.ssa, plan, ci, prefix) }
+      let ck = if is_single_pkg { pkg_key } else { drv_chunk_key(chunk_fp, ctext) }
+      let c_obj = cache_dir + "/obj/" + ck + ".o"
+      let c_reach = cache_dir + "/ssa/" + ck + ".reach"
+      let obj_reusable = pin.lock_handle >= 0L &&
+        drv_cas_pin_and_verify(world, cache_dir, pin, [ck], [c_obj]) &&
+        drv_verify_cached_chunk_obj(world, cache_dir, ck, sha_memo, osha_upd)
+      if !obj_reusable && !miss_staged.contains(ck) {
+        let base = drv_tmp_path(ck + ".o.ssa", tag + "_" + si.to_string() + "_" + ci.to_string())
+        let sp = if ssa_stage.dir.length() > 0 { ssa_stage.dir + "/" + base } else { cache_dir + "/ssa/" + base }
+        if fs_write(world, sp, ctext) is Err(_) {
+          let _ = fs_remove(world, sp)
+          drv_remove_files(world, miss_ssas, 0)
+          drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
+          return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_fb_stage", node.declared_name, ck))
+        }
+        miss_staged.set(ck, true)
+        miss_ssas.push(sp)
+        miss_objs.push(c_obj)
+      }
+      let reach_ok = pin.lock_handle >= 0L &&
+        drv_cas_pin_and_verify(world, cache_dir, pin, [ck], [c_reach])
+      if !reach_ok {
+        let pst = drv_reach_publish_unit_sidecar_pinned(world, cache_dir, pin, ck, c_reach, ctext, ck, cr.tc.exported_c_sym_names)
+        if pst != 1 {
+          drv_remove_files(world, miss_ssas, 0)
+          drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
+          let st = if pst == 0 { "rebuild_pkg_fb_pin" } else { "rebuild_pkg_fb_write" }
+          return Err(drv_reach_fmt_err("reach_unavailable", st, node.declared_name, ck))
+        }
+      }
+      new_ckeys.push(ck)
+      new_objs.push(c_obj)
+      new_rpaths.push(c_reach)
+      ci = ci + 1
+    }
+    si = si + 1
+  }
+  let mut any_unpinned = pin.lock_handle < 0L
+  if miss_ssas.length() > 0 {
+    let priv_objs : Map[String, String] = Map::new()
+    let qbe_res = drv_compile_missed(
+      world, qbe_bin, qbe_target, apple_tools, direct_obj, qbe_macos_ver, cc1as_triple, "",
+      miss_ssas, miss_objs, jobs, quiet, pin=Some(pin), sha_memo=Some(sha_memo), priv_objs_out=Some(priv_objs),
+    )
+    drv_remove_files(world, miss_ssas, 0)
+    drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
+    if qbe_res is Err(_) {
+      return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_fb_qbe", node.declared_name, pkg_key))
+    }
+    let mut oi = 0
+    while oi < new_objs.length() {
+      match priv_objs.get(new_objs[oi]) {
+        Some(priv_p) => {
+          new_objs[oi] = priv_p
+          any_unpinned = true
+        }
+        None => ()
+      }
+      oi = oi + 1
+    }
+  } else {
+    drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
+  }
+  if pin.lock_handle >= 0L && !any_unpinned {
+    let rec_keys : Array[String] = []
+    let rec_sizes : Array[Int64] = []
+    let seen_key : Map[String, Bool] = Map::new()
+    for ck in new_ckeys {
+      drv_ws_record_unique_key(world, cache_dir, ck, seen_key, rec_keys, rec_sizes)
+    }
+    if new_ckeys.length() > 1 && drv_cas_pin_flush(world, pin) {
+      match drv_write_unit_manifest(world, cache_dir, pin, pkg_key, new_ckeys, sha_memo, osha_upd, replace=true) {
+        Ok(mp) =>
+          if mp.length() > 0 {
+            drv_ws_record_unique_key(world, cache_dir, pkg_key, seen_key, rec_keys, rec_sizes)
+          }
+        Err(me) =>
+          if trace {
+            io_eprintln(world, "[cas] pkg=" + node.declared_name + " REBUILD_REACH_MANIFEST_WARN " + me)
+          }
+      }
+    }
+    if rec_keys.length() > 0 || osha_upd.length() > 0 {
+      drv_cas_record_batch_and_evict_pinned(world, cache_dir, rec_keys, rec_sizes, pin, osha=osha_upd)
+    }
+  }
+  Ok((new_ckeys, new_objs, new_rpaths))
 }
 
 ///|
