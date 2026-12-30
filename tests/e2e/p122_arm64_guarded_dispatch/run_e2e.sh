@@ -48,7 +48,16 @@ DIR="$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch"
 QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 CC_BIN="${CC:-cc}"
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
+P122_BG_PIDS=""
+cleanup_p122() {
+  for _p in $P122_BG_PIDS; do
+    [ -n "$_p" ] || continue
+    kill "$_p" >/dev/null 2>&1 || true
+    wait "$_p" >/dev/null 2>&1 || true
+  done
+  rm -rf "$TMP_DIR"
+}
+trap cleanup_p122 EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 fail() {
@@ -58,27 +67,97 @@ fail() {
 [ -x "$QBE" ] || fail "QBE binary not found at $QBE"
 
 F="$TMP_DIR/fix"
-python3 -SE "$DIR/gen_il.py" "$F"
-[ "$(wc -l < "$F/expect.txt" | tr -d ' ')" -eq 14 ] || fail "expect.txt length"
 TARGETS="arm64_apple arm64 amd64_sysv amd64_win amd64_apple rv64"
 
-# 1. Dispatch sites per target; arm64_apple text == --obj.
+# 1. Dispatch sites per target; arm64_apple text == --obj (bounded parallel qbe).
 check_targets() { # input SSA, output prefix, expectations
-  for T in $TARGETS; do
-    "$QBE" -t "$T" -o "${2}_$T.s" "$1"
-  done
-  "$QBE" -t arm64_apple --obj -o "$2.o" "$1"
-  python3 -SEB - "$DIR" "$2" "$3" $TARGETS <<'PYEOF'
-import sys
-directory, prefix, expect = sys.argv[1:4]
+  python3 -SEB - "$QBE" "$DIR" "$1" "$2" "$3" $TARGETS <<'PYEOF'
+from concurrent.futures import ThreadPoolExecutor
+import os, subprocess, sys
+qbe, directory, inp, prefix, expect = sys.argv[1:6]
+targets = sys.argv[6:]
+tasks = [(["-t", t, "-o", f"{prefix}_{t}.s", inp], t) for t in targets]
+tasks.append((["-t", "arm64_apple", "--obj", "-o", f"{prefix}.o", inp], "arm64_apple_obj"))
+def run_qbe(item):
+    opts, label = item
+    r = subprocess.run([qbe, *opts])
+    if r.returncode != 0:
+        raise SystemExit(f"FAIL: p122 qbe {label} exited {r.returncode}")
+jobs = min(os.cpu_count() or 1, 3)
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    list(pool.map(run_qbe, tasks))
 sys.path.insert(0, directory)
 from check_sites import check
-
-for target in sys.argv[4:]:
+for target in targets:
     print(check(expect, target, f"{prefix}_{target}.s"))
 print(check(expect, "arm64_apple", prefix + "_arm64_apple.s", prefix + ".o"))
 PYEOF
 }
+
+# Start section 4 (bytecode_vm dev/release + check_targets) early: independent of 1-3.
+mkdir -p "$F" "$TMP_DIR/cas_vm"
+SRC="$ROOT_DIR/benchmarks/v2/pion/bytecode_vm.pion"
+HOST="$(uname -s)/$(uname -m)"
+(
+  "$CC_BIN" -O2 -o "$TMP_DIR/c_vm" "$ROOT_DIR/benchmarks/v2/c/bytecode_vm.c" -lm
+  "$TMP_DIR/c_vm" > "$TMP_DIR/c_vm.out"
+  [ -s "$TMP_DIR/c_vm.out" ] || fail "C bytecode_vm printed nothing"
+  for MODE in dev release; do
+    FLAG=""
+    [ "$MODE" = release ] && FLAG="--release"
+    PION_CACHE_DIR="$TMP_DIR/cas_vm" "$PIONC" build $FLAG --emit-ssa "$F/vm_$MODE.ssa" -o "$TMP_DIR/vm_$MODE" "$SRC"
+    "$TMP_DIR/vm_$MODE" > "$TMP_DIR/vm_$MODE.out"
+    cmp "$TMP_DIR/c_vm.out" "$TMP_DIR/vm_$MODE.out" || fail "bytecode_vm $MODE output differs from C"
+    echo "p122 bytecode_vm $MODE ($HOST): output == C"
+  done
+  IN="$F/vm_release.ssa"
+  VM=$(sed -n 's/^.*function .*\$\([A-Za-z0-9_.]*run_vm[A-Za-z0-9_.]*\)(.*/\1/p' "$IN")
+  [ "$(printf '%s\n' "$VM" | wc -l | tr -d ' ')" -eq 1 ] && [ -n "$VM" ] || fail "bytecode_vm: run_vm is '$VM'"
+  NT=$(awk -v f="\$$VM(" '/^(export |weak )?function /{on = index($0, f) > 0} on && $1 == "jtbl" {n++} END {print n + 0}' "$IN")
+  [ "$NT" -eq 1 ] || fail "bytecode_vm: $VM has $NT jump tables, want 1"
+  echo "$VM 1 24" > "$TMP_DIR/vm_expect.txt"
+  check_targets "$IN" "$TMP_DIR/vm" "$TMP_DIR/vm_expect.txt"
+) > "$TMP_DIR/sec4.log" 2>&1 &
+VM_PID=$!
+P122_BG_PIDS="$VM_PID"
+
+# When PION_QBE_SAN_DIR is prebuilt, compile/link qbe_mutants beside section 1.
+SAN=""
+Q_CC="$CC_BIN"
+Q="$TMP_DIR/sanq"
+mkdir -p "$Q"
+export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
+export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
+MUT_BUILD_PID=""
+MUTS=""
+qbe_with() { # $1 main.c source, $2 output binary
+  "$Q_CC" -std=c99 -O0 -g -w $SAN -fno-omit-frame-pointer -I "$Q_INC_DIR" -I "$ROOT_DIR/vendor/qbe" -c "$1" -o "$2.o"
+  binary=$2
+  set --
+  for o in "$Q_OBJ_DIR"/*.o; do
+    case "$o" in
+      */main.c.o) continue ;;
+    esac
+    set -- "$@" "$o"
+  done
+  "$Q_CC" $SAN "$@" "$binary.o" -o "$binary"
+}
+if [ -n "${PION_QBE_SAN_DIR:-}" ] && [ -x "$PION_QBE_SAN_DIR/qbe" ] && [ -d "$PION_QBE_SAN_DIR/obj" ]; then
+  SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
+  Q_OBJ_DIR="$PION_QBE_SAN_DIR/obj"
+  Q_INC_DIR="$PION_QBE_SAN_DIR"
+  Q_BIN="$PION_QBE_SAN_DIR/qbe"
+  [ -f "$PION_QBE_SAN_DIR/qbe.cc" ] && Q_CC="$(cat "$PION_QBE_SAN_DIR/qbe.cc")"
+  (
+    python3 -SE "$DIR/mk_mutants.py" "$ROOT_DIR/vendor/qbe/main.c" "$Q" > "$TMP_DIR/muts.txt"
+    qbe_with "$Q/main_mutants.c" "$Q/qbe_mutants"
+  ) > "$TMP_DIR/mut_build.log" 2>&1 &
+  MUT_BUILD_PID=$!
+  P122_BG_PIDS="$P122_BG_PIDS $MUT_BUILD_PID"
+fi
+
+python3 -SE "$DIR/gen_il.py" "$F"
+[ "$(wc -l < "$F/expect.txt" | tr -d ' ')" -eq 14 ] || fail "expect.txt length"
 check_targets "$F/dispatch.ssa" "$TMP_DIR/d" "$F/expect.txt"
 "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/d_sysv.o" "$F/dispatch.ssa"
 # The checker must reject tampered output.
@@ -136,18 +215,13 @@ PYEOF
 echo "p122 site checker rejects 5 mutations"
 
 # Sanitized QBE objects (2 and 5); reuse prebuilt $PION_QBE_SAN_DIR when available.
-SAN=""
-Q_CC="$CC_BIN"
-Q="$TMP_DIR/sanq"
-mkdir -p "$Q"
-export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
-export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
-if [ -n "${PION_QBE_SAN_DIR:-}" ] && [ -x "$PION_QBE_SAN_DIR/qbe" ] && [ -d "$PION_QBE_SAN_DIR/obj" ]; then
-  SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
-  Q_OBJ_DIR="$PION_QBE_SAN_DIR/obj"
-  Q_INC_DIR="$PION_QBE_SAN_DIR"
-  Q_BIN="$PION_QBE_SAN_DIR/qbe"
-  [ -f "$PION_QBE_SAN_DIR/qbe.cc" ] && Q_CC="$(cat "$PION_QBE_SAN_DIR/qbe.cc")"
+if [ -n "$MUT_BUILD_PID" ]; then
+  _mb_rc=0
+  wait "$MUT_BUILD_PID" || _mb_rc=$?
+  MUT_BUILD_PID=""
+  P122_BG_PIDS="$VM_PID"
+  [ "$_mb_rc" -eq 0 ] || { cat "$TMP_DIR/mut_build.log" >&2; fail "qbe_mutants build failed (exit $_mb_rc)"; }
+  MUTS="$(cat "$TMP_DIR/muts.txt")"
 else
   SAN_RC=0
   CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-qbe-san.sh" "$Q" || SAN_RC=$?
@@ -188,27 +262,15 @@ PYEOF
   else
     fail "sanitized QBE build failed (exit $SAN_RC)"
   fi
-fi
-qbe_with() { # $1 main.c source, $2 output binary
-  "$Q_CC" -std=c99 -O0 -g -w $SAN -fno-omit-frame-pointer -I "$Q_INC_DIR" -I "$ROOT_DIR/vendor/qbe" -c "$1" -o "$2.o"
-  binary=$2
-  set --
-  for o in "$Q_OBJ_DIR"/*.o; do
-    case "$o" in
-      */main.c.o) continue ;;
-    esac
-    set -- "$@" "$o"
-  done
-  "$Q_CC" $SAN "$@" "$binary.o" -o "$binary"
-}
-if [ ! -x "$Q_BIN" ]; then
-  qbe_with "$ROOT_DIR/vendor/qbe/main.c" "$Q_BIN"
+  if [ ! -x "$Q_BIN" ]; then
+    qbe_with "$ROOT_DIR/vendor/qbe/main.c" "$Q_BIN"
+  fi
+  MUTS=$(python3 -SE "$DIR/mk_mutants.py" "$ROOT_DIR/vendor/qbe/main.c" "$Q")
+  qbe_with "$Q/main_mutants.c" "$Q/qbe_mutants"
 fi
 [ "$(ls "$Q_OBJ_DIR"/*.o | wc -l | tr -d ' ')" -ge 20 ] || fail "sanitized QBE: objects missing"
 
-# 2. Compile once, then run each mutation in its own process.
-MUTS=$(python3 -SE "$DIR/mk_mutants.py" "$ROOT_DIR/vendor/qbe/main.c" "$Q")
-qbe_with "$Q/main_mutants.c" "$Q/qbe_mutants"
+# 2. Run each mutation in its own process (already compiled once above).
 python3 -SEB - "$DIR" "$Q/qbe_mutants" "$TMP_DIR" "$F" $MUTS <<'PYEOF'
 import os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -291,28 +353,13 @@ else
   echo "NOTE: no direct-object QBE target for $HOST; skipping host execution"
 fi
 
-# 4. bytecode_vm against C; run_vm dispatch sites.
-SRC="$ROOT_DIR/benchmarks/v2/pion/bytecode_vm.pion"
-"$CC_BIN" -O2 -o "$TMP_DIR/c_vm" "$ROOT_DIR/benchmarks/v2/c/bytecode_vm.c" -lm
-"$TMP_DIR/c_vm" > "$TMP_DIR/c_vm.out"
-[ -s "$TMP_DIR/c_vm.out" ] || fail "C bytecode_vm printed nothing"
-for MODE in dev release; do
-  FLAG=""
-  [ "$MODE" = release ] && FLAG="--release"
-  "$PIONC" build $FLAG --emit-ssa "$F/vm_$MODE.ssa" -o "$TMP_DIR/vm_$MODE" "$SRC"
-  "$TMP_DIR/vm_$MODE" > "$TMP_DIR/vm_$MODE.out"
-  cmp "$TMP_DIR/c_vm.out" "$TMP_DIR/vm_$MODE.out" || fail "bytecode_vm $MODE output differs from C"
-  echo "p122 bytecode_vm $MODE ($HOST): output == C"
-done
-IN="$F/vm_release.ssa"
-VM=$(sed -n 's/^.*function .*\$\([A-Za-z0-9_.]*run_vm[A-Za-z0-9_.]*\)(.*/\1/p' "$IN")
-[ "$(printf '%s\n' "$VM" | wc -l | tr -d ' ')" -eq 1 ] && [ -n "$VM" ] || fail "bytecode_vm: run_vm is '$VM'"
-NT=$(awk -v f="\$$VM(" '/^(export |weak )?function /{on = index($0, f) > 0} on && $1 == "jtbl" {n++} END {print n + 0}' "$IN")
-[ "$NT" -eq 1 ] || fail "bytecode_vm: $VM has $NT jump tables, want 1"
-# 24 = the table and one copy for each of its 23 loop-internal predecessors
-# (under the 24-copy limit, which cap31 checks).
-echo "$VM 1 24" > "$TMP_DIR/vm_expect.txt"
-check_targets "$IN" "$TMP_DIR/vm" "$TMP_DIR/vm_expect.txt"
+# 4. Join bytecode_vm check started alongside sections 1-3.
+_vm_rc=0
+wait "$VM_PID" || _vm_rc=$?
+VM_PID=""
+P122_BG_PIDS=""
+cat "$TMP_DIR/sec4.log"
+[ "$_vm_rc" -eq 0 ] || fail "bytecode_vm section failed (exit $_vm_rc)"
 
 # 5. ASan + UBSan QBE replay (bounded parallel).
 if [ -n "$SAN" ]; then

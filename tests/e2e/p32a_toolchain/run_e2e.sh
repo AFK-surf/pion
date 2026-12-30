@@ -22,12 +22,41 @@ fi
 TREE_BEFORE=$(tree_state)
 
 W=$(mktemp -d)
-trap 'chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"' EXIT
+PKG_PID=""
+cleanup_w() {
+  if [ -n "$PKG_PID" ]; then
+    kill "$PKG_PID" >/dev/null 2>&1 || true
+    wait "$PKG_PID" >/dev/null 2>&1 || true
+  fi
+  chmod -R u+w "$W" 2>/dev/null || true
+  rm -rf "$W"
+}
+trap cleanup_w EXIT
 
 fail() { echo "FAIL (p32a_toolchain): $*" >&2; exit 1; }
 expect() {
   printf '%s' "$1" | grep -q -- "$2" || fail "$3: expected '$2' in '$1'"
 }
+
+# --- 7) Start scripts/package-release.sh archive + self-check early -----------
+# Independent of sections 1-6: writes only to $W/dist and its own temp dir.
+# Reuse prebuilt out/std-c-obj when cc and as match built-with (same check as
+# prebuilt_std_c_obj); standalone runs without built-with still compile them.
+PKG_STD_C_OBJS=""
+if [ -s "$OUT_DIR/std-c-obj/built-with" ] &&
+   { cc --version; as --version; } 2>/dev/null | cmp -s - "$OUT_DIR/std-c-obj/built-with"; then
+  for _d in "$OUT_DIR"/std-c-obj/*/; do
+    [ -d "$_d" ] && PKG_STD_C_OBJS="${_d%/}" && break
+  done
+fi
+(
+  export PIONC="$PIONC_ABS"
+  if [ -n "$PKG_STD_C_OBJS" ]; then
+    export PION_STD_C_OBJS="$PKG_STD_C_OBJS"
+  fi
+  sh "$ROOT_DIR/scripts/package-release.sh" "$W/dist"
+) > "$W/pkg.log" 2>&1 &
+PKG_PID=$!
 
 # --- 1) Assemble relocatable prefix in /tmp -----------------------------------
 PREFIX="$W/prefix"
@@ -61,6 +90,7 @@ mkdir -p "$WORK"
   # Exercise the installed driver with isolated caches. Ask for every public
   # command in the banner, including every usage line of multi-form commands.
   python3 -S - <<'PY'
+from concurrent.futures import ThreadPoolExecutor
 import json, os, pathlib, re, subprocess
 
 root = pathlib.Path("help").resolve()
@@ -76,6 +106,45 @@ def run(*args, ok=True):
         assert p.returncode == 1 and not p.stdout.startswith("usage:"), (args, p)
     return p.stdout
 
+def check_cmd(item):
+    cmd, lines = item
+    usage = run(cmd, "--help").rstrip("\n")
+    if cmd in ("profile", "bench"):
+        assert "examples:" in usage and "pionc " + cmd + " " in usage, usage
+    else:
+        assert usage == ("usage: " + lines[0] if len(lines) == 1 else "usage:\n  " + "\n  ".join(lines)), usage
+    assert json.loads(run(cmd, "--json", "-h")) == {"ok": True, "usage": usage}, cmd
+
+def check_spec(spec):
+    args = spec.split()
+    usage = run(*args, "-h").rstrip("\n")
+    assert "pionc " + args[0] + " " in usage, usage
+    assert json.loads(run(*args, "--help", "--json")) == {"ok": True, "usage": usage}, spec
+
+def check_bad(spec):
+    run(*spec.split(), "--help", ok=False)
+
+def check_diag_flags(flags):
+    run("diag", "native-size", *flags, ok=False)
+
+def check_extra(kind):
+    if kind == "test":
+        test_usage = run("test", "--filter", "--json", "-h")
+        for opt in ("--write-reach", "--affected-from", "--explain", "--allow-unverified-baseline"):
+            assert opt in re.split(r"[\s\[\]|]+", test_usage), opt
+        assert test_usage.startswith("usage:")
+    elif kind == "query":
+        assert "query types " in run("query", "types", "-h")
+    elif kind == "cache":
+        assert "cache key " in run("cache", "key", "-h")
+    elif kind == "deps":
+        assert run("diag", "deps", "--allow", "--json", "-h").startswith("usage:")
+    elif kind == "install":
+        assert run("install", "--root", "--json", "-h").startswith("usage: pionc install ")
+    elif kind == "search":
+        assert run("search", "--offline", "--", "--help", "--json", ok=False) == ""
+
+workers = min(os.cpu_count() or 1, 3)
 banner = run("--help")
 assert banner == run("help") == run("-h")
 commands = {}
@@ -83,13 +152,8 @@ for line in banner.splitlines():
     if line.startswith("  pionc ") and not line.startswith("  pionc -"):
         commands.setdefault(line.split()[1], []).append(line.strip())
 assert {"test", "fmt", "build", "query", "init", "cache", "run"} <= commands.keys()
-for cmd, lines in commands.items():
-    usage = run(cmd, "--help").rstrip("\n")
-    if cmd in ("profile", "bench"):
-        assert "examples:" in usage and "pionc " + cmd + " " in usage, usage
-    else:
-        assert usage == ("usage: " + lines[0] if len(lines) == 1 else "usage:\n  " + "\n  ".join(lines)), usage
-    assert json.loads(run(cmd, "--json", "-h")) == {"ok": True, "usage": usage}, cmd
+with ThreadPoolExecutor(max_workers=workers) as pool:
+    list(pool.map(check_cmd, commands.items()))
 assert not list(root.iterdir()), list(root.iterdir())
 
 # A broken manifest must not be consulted, fixed, or replaced. Cache cleanup
@@ -102,28 +166,21 @@ def snapshot():
     return {p: (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None for p in root.rglob("*")}
 
 before = snapshot()
-for spec in ("test --release", "init --template cli", "fetch --offline", "check --fix", "fmt app.pion",
-             "build -o out", "cache clear", "cache key", "cache pack-ci", "clean --all", "query types",
-             "query analyze", "query defs", "diag wasm-size", "diag deps", "diag native-size",
-             "profile summary", "profile diff", "bench --release", "run --release", "search --offline"):
-    args = spec.split()
-    usage = run(*args, "-h").rstrip("\n")
-    assert "pionc " + args[0] + " " in usage, usage
-    assert json.loads(run(*args, "--help", "--json")) == {"ok": True, "usage": usage}, spec
-test_usage = run("test", "--filter", "--json", "-h")
-for opt in ("--write-reach", "--affected-from", "--explain", "--allow-unverified-baseline"):
-    assert opt in re.split(r"[\s\[\]|]+", test_usage), opt
-assert test_usage.startswith("usage:")
-assert "query types " in run("query", "types", "-h")
-assert "cache key " in run("cache", "key", "-h")
-for spec in ("bogus", "query bogus", "cache bogus", "diag bogus", "profile bogus",
-             "query defs --include-tests", "query analyze --package x", "test --unknown"):
-    run(*spec.split(), "--help", ok=False)
-for flags in (("-h", "--unknown"), ("--unknown", "-h"), ("--diff", "--help"), ("--diff", "-h")):
-    run("diag", "native-size", *flags, ok=False)
-assert run("diag", "deps", "--allow", "--json", "-h").startswith("usage:")
-assert run("install", "--root", "--json", "-h").startswith("usage: pionc install ")
-assert run("search", "--offline", "--", "--help", "--json", ok=False) == ""
+specs = ("test --release", "init --template cli", "fetch --offline", "check --fix", "fmt app.pion",
+         "build -o out", "cache clear", "cache key", "cache pack-ci", "clean --all", "query types",
+         "query analyze", "query defs", "diag wasm-size", "diag deps", "diag native-size",
+         "profile summary", "profile diff", "bench --release", "run --release", "search --offline")
+bad_specs = ("bogus", "query bogus", "cache bogus", "diag bogus", "profile bogus",
+             "query defs --include-tests", "query analyze --package x", "test --unknown")
+diag_flags = (("-h", "--unknown"), ("--unknown", "-h"), ("--diff", "--help"), ("--diff", "-h"))
+extras = ("test", "query", "cache", "deps", "install", "search")
+with ThreadPoolExecutor(max_workers=workers) as pool:
+    futs = [pool.submit(check_spec, s) for s in specs]
+    futs += [pool.submit(check_bad, s) for s in bad_specs]
+    futs += [pool.submit(check_diag_flags, fl) for fl in diag_flags]
+    futs += [pool.submit(check_extra, k) for k in extras]
+    for fut in futs:
+        fut.result()
 assert snapshot() == before
 PY
 
@@ -249,8 +306,12 @@ EOF
   expect "$STATS2" '"total_bytes":0' "cache bytes zero after clean"
 )
 
-# --- 7) scripts/package-release.sh archive + self-check -----------------------
-PIONC="$PIONC_ABS" sh "$ROOT_DIR/scripts/package-release.sh" "$W/dist"
+# --- 7) Join scripts/package-release.sh archive + self-check ----------------
+_pkg_rc=0
+wait "$PKG_PID" || _pkg_rc=$?
+PKG_PID=""
+cat "$W/pkg.log"
+[ "$_pkg_rc" -eq 0 ] || fail "package-release.sh failed (exit $_pkg_rc)"
 # The archive ships the standard library (`{ std = true }`, resolved from
 # share/pion/std by the self-check's `pionc init` + `run`) with each package's
 # pion.toml and csrc/, and without e2e/ or *_test.pion.

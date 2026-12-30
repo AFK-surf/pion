@@ -97,6 +97,19 @@ TMP_DIR="$(mktemp -d)"
 FIX_DIR="$TMP_DIR"
 ACTIVE_FIFO_RELEASE=""
 ACTIVE_BG_PID=""
+EXTRA_BG_PIDS=""
+p144_copy_tree() {
+  _ct_src="${1%/.}"
+  _ct_dst="${2%/}"
+  rm -rf "$_ct_dst"
+  if [ "$IS_WIN" -eq 0 ]; then
+    cp -cR "$_ct_src" "$_ct_dst" 2>/dev/null && return 0
+    rm -rf "$_ct_dst"
+    cp -R --reflink=auto "$_ct_src" "$_ct_dst" 2>/dev/null && return 0
+    rm -rf "$_ct_dst"
+  fi
+  cp -R "$_ct_src" "$_ct_dst"
+}
 release_fifo_nonblock() {
   _rf="$1"
   [ -n "$_rf" ] && [ -p "$_rf" ] || return 0
@@ -150,6 +163,12 @@ p144_sub_cleanup() {
     kill "$ACTIVE_BG_PID" >/dev/null 2>&1 || true
     wait "$ACTIVE_BG_PID" >/dev/null 2>&1 || true
   fi
+  for _ebg_p in $EXTRA_BG_PIDS; do
+    [ -n "$_ebg_p" ] || continue
+    kill "$_ebg_p" >/dev/null 2>&1 || true
+    wait "$_ebg_p" >/dev/null 2>&1 || true
+  done
+  EXTRA_BG_PIDS=""
 }
 cleanup_tmp() {
   p144_sub_cleanup
@@ -804,6 +823,15 @@ WS_CHUNKS=""; WS_N1=""; PREV_BIG_A_MAN=""
 WS_CHUNKS="${WS_CHUNKS%"$CR"}"; WS_N1="${WS_N1%"$CR"}"; PREV_BIG_A_MAN="${PREV_BIG_A_MAN%"$CR"}"
 echo "ws cold: $WS_OUT4, $WS_N1 objects (2 split deps, >= $WS_CHUNKS chunks each + 1 app)"
 
+# Snapshot post-6 state so 6b-6d overlap 6e-6g without mutating shared CAS/workspace.
+S6B_CAS="$TMP_DIR/cas_ws4_6b"
+S6B_WS="$TMP_DIR/ws_6b"
+S6B_LOG="$TMP_DIR/s6b.log"
+p144_copy_tree "$WS_CAS4" "$S6B_CAS"
+p144_copy_tree "$WS_DIR" "$S6B_WS"
+(
+  WS_CAS4="$S6B_CAS"
+  WS_DIR="$S6B_WS"
 # 6b. Warm workspace rebuild reuses 100% with ZERO QBE invocations.
 PION_CAS_TRACE=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_warm" "$WS_DIR/app" 2>"$TMP_DIR/ws_warm.trace"
 WS_OUT_WARM="$("$TMP_DIR/ws_app4_warm")"
@@ -885,6 +913,9 @@ assert len(ssas) >= 3, f"expected >= 3 persisted .ssa files under PION_KEEP_NATI
 bad_obj_tmps = [f for f in os.listdir(os.path.join(cas, "obj")) if ".ssa.tmp." in f]
 assert not bad_obj_tmps, f"found leaked chunk temp files in obj/: {bad_obj_tmps}"
 PY
+) > "$S6B_LOG" 2>&1 &
+S6B_PID="$!"
+EXTRA_BG_PIDS="$S6B_PID"
 
 # 6e. Late edit in `big_a`: only changed chunk(s) of `big_a` recompile; save
 #     previous manifest to test stale-manifest swap rejection in 6f.
@@ -968,6 +999,29 @@ WS_VICTIM="${WS_VICTIM%"$CR"}"
 echo "ws early edit: $WS_OUT_EARLY, $WS_NEW_EARLY new chunks in big_a"
 [ "$WS_NEW_EARLY" -ge 1 ] && [ "$WS_NEW_EARLY" -le 2 ] || fail "ws early edit recompiled $WS_NEW_EARLY chunks, expected 1..2"
 
+# Join 6b-6d before cloning post-6g state for 6h/6h2/6h3/6i.
+_s6b_rc=0
+wait "$S6B_PID" || _s6b_rc=$?
+EXTRA_BG_PIDS=""
+cat "$S6B_LOG"
+[ "$_s6b_rc" -eq 0 ] || fail "ws 6b-6d checks failed (exit $_s6b_rc)"
+
+# Snapshot post-6g state into 3 balanced isolated lanes (zero shared mutable CAS):
+#   W1 (bg): 6h evicted chunk + 6i test/prune
+#   W2 (bg): 6h 12B truncation + 6h bit-flip & warm HIT trace
+#   W3 (fg): 6h2 coexisting missing+bit-flip & warm HIT + 6h3 cross-pkg-key 128B trunc
+S6W1_CAS="$TMP_DIR/cas_ws4_w1"
+S6W2_CAS="$TMP_DIR/cas_ws4_w2"
+S6W1_LOG="$TMP_DIR/s6w1.log"
+S6W2_LOG="$TMP_DIR/s6w2.log"
+S6W3_WS="$TMP_DIR/ws_6h3"
+p144_copy_tree "$WS_CAS4" "$S6W1_CAS"
+p144_copy_tree "$WS_CAS4" "$S6W2_CAS"
+p144_copy_tree "$WS_DIR" "$S6W3_WS"
+
+# 6h (part 1) + 6i in isolated W1 (read-only $WS_DIR).
+(
+  WS_CAS4="$S6W1_CAS"
 # 6h. Evicted chunk, 12-byte truncated chunk, AND same-size 1-byte bit-flipped
 #     chunk MUST all self-heal on the very first rebuild!
 rm -f "$WS_CAS4/obj/$WS_VICTIM.o"
@@ -975,6 +1029,15 @@ PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_evict" "$
 [ "$("$TMP_DIR/ws_app4_evict" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "ws rebuild after evicted chunk changed output"
 [ -s "$WS_CAS4/obj/$WS_VICTIM.o" ] || fail "ws evicted chunk $WS_VICTIM.o was not rebuilt"
 
+# 6i. `pionc test` and `pionc cache prune` work cleanly with split workspaces.
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" test --jobs 4 "$WS_DIR/app" > /dev/null
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" cache prune > /dev/null
+) > "$S6W1_LOG" 2>&1 &
+S6W1_PID="$!"
+
+# 6h (part 2): 12-byte truncation + same-size 1-byte bit-flip + warm HIT trace in isolated W2.
+(
+  WS_CAS4="$S6W2_CAS"
 # 12-byte truncation self-heal:
 printf '123456789012' > "$WS_CAS4/obj/$WS_VICTIM.o"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_trunc" "$WS_DIR/app"
@@ -1012,7 +1075,13 @@ WARM_AFTER_FLIP="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --j
 echo "$WARM_AFTER_FLIP" | grep -q 'pkg=big_a HIT' || fail "expected big_a HIT immediately after bit-flip heal, got: $WARM_AFTER_FLIP"
 echo "$WARM_AFTER_FLIP" | grep -q 'pkg=big_b HIT' || fail "expected big_b HIT immediately after bit-flip heal, got: $WARM_AFTER_FLIP"
 ! echo "$WARM_AFTER_FLIP" | grep -q 'pkg=.*MISS' || fail "unexpected pkg MISS after bit-flip heal: $WARM_AFTER_FLIP"
+) > "$S6W2_LOG" 2>&1 &
+S6W2_PID="$!"
+EXTRA_BG_PIDS="$S6W1_PID $S6W2_PID"
 
+# Run 6h2 + 6h3 on $WS_CAS4 with its own $S6W3_WS copy so 6h3 never mutates $WS_DIR under W1/W2.
+_ORIG_WS_DIR="$WS_DIR"
+WS_DIR="$S6W3_WS"
 # 6h2. Coexisting missing chunk + same-size bit-flipped chunk under the SAME
 #      package key MUST both self-heal in a single rebuild (no `all_ok &&` short-circuit).
 python3 -S - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
@@ -1085,10 +1154,14 @@ PY
 echo "ws cross-pkg-key 128B truncated chunk self-heal: PASS"
 # Restore big_a to (12345, 77) for the remaining sections expecting WS_OUT_EARLY.
 mv "$TMP_DIR/big_a_12345_77.pion" "$WS_DIR/big_a/src/lib.pion"
+WS_DIR="$_ORIG_WS_DIR"
 
-# 6i. `pionc test` and `pionc cache prune` work cleanly with split workspaces.
-PION_CACHE_DIR="$WS_CAS4" "$PIONC" test --jobs 4 "$WS_DIR/app" > /dev/null
-PION_CACHE_DIR="$WS_CAS4" "$PIONC" cache prune > /dev/null
+_s6w_rc=0
+wait "$S6W1_PID" || _s6w_rc=$?
+wait "$S6W2_PID" || _s6w_rc=$?
+EXTRA_BG_PIDS=""
+cat "$S6W1_LOG" "$S6W2_LOG"
+[ "$_s6w_rc" -eq 0 ] || fail "ws 6h/6i checks failed (exit $_s6w_rc)"
 fi # shard_has 1
 
 if shard_has 2; then
