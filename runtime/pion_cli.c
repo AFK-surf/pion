@@ -428,6 +428,14 @@ int32_t pion_cli_cpu_count(void) {
     return (int32_t)n;
 }
 
+int64_t pion_cli_rss_mb(void) {
+    return 0;
+}
+
+int64_t pion_cli_avail_mem_mb(void) {
+    return 0;
+}
+
 int32_t pion_cli_pid_alive(int64_t pid) {
     if (pid <= 0 || pid > (int64_t)UINT32_MAX) return 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
@@ -2735,6 +2743,132 @@ int32_t pion_cli_cpu_count(void) {
     if (n < 1) return 1;
     if (n > 1024) return 1024;
     return (int32_t)n;
+}
+
+#ifdef __linux__
+static int64_t pion_cli_read_small_file(const char *path, char *buf, size_t cap) {
+    if (!buf || cap < 2) return -1;
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    size_t total = 0;
+    while (total + 1 < cap) {
+        ssize_t n = read(fd, buf + total, cap - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    return (int64_t)total;
+}
+
+static int pion_cli_parse_u64(const char *p, uint64_t *out) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return 0;
+        v = v * 10ULL + d;
+        p++;
+    }
+    *out = v;
+    return 1;
+}
+#endif
+
+/* Current process physical memory footprint in MiB (0 if unavailable). */
+int64_t pion_cli_rss_mb(void) {
+#ifdef __APPLE__
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    if (count < TASK_VM_INFO_REV1_COUNT) return 0;
+    return (int64_t)(info.phys_footprint / (1024ULL * 1024ULL));
+#elif defined(__linux__)
+    char buf[256];
+    if (pion_cli_read_small_file("/proc/self/statm", buf, sizeof(buf)) <= 0) return 0;
+    const char *p = buf;
+    while (*p >= '0' && *p <= '9') p++;
+    if (p == buf || (*p != ' ' && *p != '\t')) return 0;
+    uint64_t rss_pages = 0;
+    if (!pion_cli_parse_u64(p, &rss_pages)) return 0;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return 0;
+    uint64_t psz = (uint64_t)ps;
+    if (rss_pages > UINT64_MAX / psz) return 0;
+    uint64_t mb = (rss_pages * psz) / (1024ULL * 1024ULL);
+    return mb > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)mb;
+#else
+    return 0;
+#endif
+}
+
+/* Host available memory in MiB (0 if unavailable; fail-open). */
+int64_t pion_cli_avail_mem_mb(void) {
+#ifdef __APPLE__
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    kern_return_t kr1 = host_page_size(host, &page_size);
+    kern_return_t kr2 = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr1 != KERN_SUCCESS || kr2 != KERN_SUCCESS || page_size == 0 || count < 4) return 0;
+    /* XNU accounts speculative pages inside free_count and overlaps purgeable_count
+     * with active/inactive; sum free_count + inactive_count to avoid double counting
+     * while excluding wire_count (e.g. wired RAM disks) and active_count. */
+    uint64_t avail_pages = (uint64_t)vm.free_count + (uint64_t)vm.inactive_count;
+    uint64_t psz = (uint64_t)page_size;
+    if (avail_pages > UINT64_MAX / psz) return 0;
+    uint64_t mb = (avail_pages * psz) / (1024ULL * 1024ULL);
+    if (mb == 0) return 1;
+    return mb > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)mb;
+#elif defined(__linux__)
+    int has_avail = 0;
+    uint64_t avail_mb = 0;
+    char buf[4096];
+    if (pion_cli_read_small_file("/proc/meminfo", buf, sizeof(buf)) > 0) {
+        const char *p = buf;
+        while (*p != '\0') {
+            if (strncmp(p, "MemAvailable:", 13) == 0) {
+                uint64_t kb = 0;
+                if (pion_cli_parse_u64(p + 13, &kb)) {
+                    avail_mb = kb / 1024ULL;
+                    if (avail_mb == 0) avail_mb = 1;
+                    has_avail = 1;
+                }
+                break;
+            }
+            while (*p != '\0' && *p != '\n') p++;
+            if (*p == '\n') p++;
+        }
+    }
+    char cg_max_buf[64], cg_cur_buf[64];
+    if (pion_cli_read_small_file("/sys/fs/cgroup/memory.max", cg_max_buf, sizeof(cg_max_buf)) > 0 &&
+        pion_cli_read_small_file("/sys/fs/cgroup/memory.current", cg_cur_buf, sizeof(cg_cur_buf)) > 0) {
+        uint64_t cg_max = 0, cg_cur = 0;
+        if (pion_cli_parse_u64(cg_max_buf, &cg_max) && pion_cli_parse_u64(cg_cur_buf, &cg_cur) && cg_max > 0) {
+            uint64_t cg_mb = cg_cur >= cg_max ? 1ULL : ((cg_max - cg_cur) / (1024ULL * 1024ULL));
+            if (cg_mb == 0) cg_mb = 1ULL;
+            if (!has_avail || cg_mb < avail_mb) {
+                avail_mb = cg_mb;
+                has_avail = 1;
+            }
+        }
+    }
+    if (!has_avail) return 0;
+    return avail_mb > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)avail_mb;
+#else
+    return 0;
+#endif
 }
 
 int32_t pion_cli_pid_alive(int64_t pid) {

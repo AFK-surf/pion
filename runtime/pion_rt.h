@@ -427,6 +427,8 @@ int32_t  pion_cli_is_windows(void);
 char    *pion_cli_uname_sm(void);
 int32_t  pion_cli_linux_host_arch(void);
 int32_t  pion_cli_cpu_count(void);
+int64_t  pion_cli_rss_mb(void);
+int64_t  pion_cli_avail_mem_mb(void);
 int32_t  pion_cli_pid_alive(int64_t pid);
 void     pion_cli_unwatch_parent(void);
 int32_t  pion_cli_watch_parent(int64_t expected_ppid);

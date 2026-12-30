@@ -1018,6 +1018,20 @@ fn drv_ws_heaviest_first(weights : Array[Int]) -> Array[Int] {
 }
 
 ///|
+/// Caps `drv_ws_run_slices` worker processes by online CPUs and memory headroom.
+fn drv_fork_slice_cap(req : Int, host_cpus : Int, rss_mb : Int64, avail_mb : Int64) -> Int {
+  if req <= 1 { return 1 }
+  let mut cap = if host_cpus > 0 && req > host_cpus { host_cpus } else { req }
+  if cap > 1 && rss_mb >= 64L && avail_mb > 0L {
+    let per_child = if rss_mb > 256L { rss_mb } else { 256L }
+    let safe_avail = avail_mb / 4L * 3L + (avail_mb % 4L) * 3L / 4L
+    let extra = safe_avail / per_child
+    if extra < (cap - 1).to_int64() { cap = 1 + extra.to_int() }
+  }
+  cap
+}
+
+///|
 /// Emits each wave of units, then the last unit. `join(lo, hi, tell)` collects what
 /// the units of a wave requested, which the next ones need. Up to `concurrency`
 /// processes, this one included, take a wave's units from its pipe, heaviest first,
@@ -1060,9 +1074,12 @@ fn drv_ws_run_slices(
       }
     }
   }
+  let eff_conc = if concurrency > 1 {
+    drv_fork_slice_cap(concurrency, unsafe { c_cli_cpu_count() }, unsafe { c_cli_rss_mb() }, unsafe { c_cli_avail_mem_mb() })
+  } else { 1 }
   // A pipe of units for each wave, made before any process that reads it.
   let queues : Array[Int64] = []
-  for _ in waves { queues.push(if concurrency > 1 { unsafe { c_cli_pipe(1) } } else { -1L }) }
+  for _ in waves { queues.push(if eff_conc > 1 { unsafe { c_cli_pipe(1) } } else { -1L }) }
   let pids : Array[Int64] = []
   let dones : Array[Int64] = []
   let mut begun = 0
@@ -1086,7 +1103,7 @@ fn drv_ws_run_slices(
       while queued < count && (unsafe { c_cli_pipe_put(queue & 4294967295L, order[queued]) }) == 0 { queued = queued + 1 }
       // No writer is left, so an empty queue reads as its end.
       unsafe { c_cli_fd_close(queue & 4294967295L) }
-      let want = (if concurrency < count { concurrency } else { count }) - 1
+      let want = (if eff_conc < count { eff_conc } else { count }) - 1
       if pids.length() < want {
         unsafe { c_cli_unwatch_parent() }
         while pids.length() < want {
