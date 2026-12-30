@@ -1518,3 +1518,180 @@ test "late types: non-top-level closure_param_refine keeps query_types and analy
   }
   assert_eq(c2_cap_hits, 1)
 }
+
+///|
+test "partial refinement fills container holes inside Result and generic enum" {
+  let empty_res = TResult(TArray(TError), TError)
+  let elem_res = TResult(TArray(TInt), TError)
+  let full_res = TResult(TArray(TInt), TString)
+  assert_true(ty_says_more(elem_res, empty_res), "elem_res fills array hole in empty_res")
+  assert_true(!ty_says_more(elem_res, elem_res), "elem_res adds nothing to itself")
+  assert_true(ty_says_more(full_res, elem_res), "full_res fills err hole in elem_res")
+  assert_true(!ty_says_more(empty_res, elem_res), "empty_res adds nothing to elem_res")
+  let src =
+    #|val struct V { a : Int; b : Int; c : Int }
+    #|enum PairE[A, B] { Left(A); Right(B) }
+    #|fn sum_v(v : Array[V]) -> Int {
+    #|  for i in 0..<4 { v.push(V::{ a: i, b: 2, c: 3 }) }
+    #|  let mut n = 0
+    #|  for x in v { n += x.a + x.b + x.c }
+    #|  n
+    #|}
+    #|fn if_fwd(empty : Bool) -> Result[Int, String] {
+    #|  let r = if empty { Ok([]) } else { Ok([V::{ a: 1, b: 2, c: 3 }]) }
+    #|  Ok(sum_v(r?))
+    #|}
+    #|fn if_rev(empty : Bool) -> Result[Int, String] {
+    #|  let r = if !empty { Ok([V::{ a: 1, b: 2, c: 3 }]) } else { Ok([]) }
+    #|  Ok(sum_v(r?))
+    #|}
+    #|fn match_fwd(k : Int) -> Result[Int, String] {
+    #|  let r = match k { 0 => Ok([]); _ => Ok([V::{ a: 1, b: 2, c: 3 }]) }
+    #|  Ok(sum_v(r?))
+    #|}
+    #|fn match_3arm(k : Int) -> Result[Int, String] {
+    #|  let r = match k { 0 => Ok([]); 1 => Ok([V::{ a: 1, b: 2, c: 3 }]); _ => Err("e") }
+    #|  Ok(sum_v(r?))
+    #|}
+    #|fn match_if_seg1(c : Bool, d : Array[V]) -> Int {
+    #|  let v = match (if c { Ok([]) } else { Ok([V::{ a: 1, b: 2, c: 3 }]) }) { Ok(p) => p; Err(_) => d }
+    #|  sum_v(v)
+    #|}
+    #|fn arr_fwd() -> Result[Int, String] {
+    #|  let mut acc = 0
+    #|  for r in [Ok([]), Ok([V::{ a: 1, b: 2, c: 3 }])] { acc += sum_v(r?) }
+    #|  Ok(acc)
+    #|}
+    #|fn arr_rev() -> Result[Int, String] {
+    #|  let mut acc = 0
+    #|  for r in [Ok([V::{ a: 1, b: 2, c: 3 }]), Ok([])] { acc += sum_v(r?) }
+    #|  Ok(acc)
+    #|}
+    #|fn enum_if(empty : Bool) -> Int {
+    #|  match (if empty { Left([]) } else { Left([V::{ a: 1, b: 2, c: 3 }]) }) { Left(v) => sum_v(v); Right(s) => { ignore(s); -1 } }
+    #|}
+    #|fn enum_match(k : Int) -> Int {
+    #|  match (match k { 0 => Left([]); _ => Left([V::{ a: 1, b: 2, c: 3 }]) }) { Left(v) => sum_v(v); Right(s) => { ignore(s); -1 } }
+    #|}
+    #|fn enum_arr() -> Int {
+    #|  let mut acc = 0
+    #|  for r in [Left([]), Left([V::{ a: 1, b: 2, c: 3 }])] {
+    #|    match r { Left(v) => acc += sum_v(v); Right(s) => { ignore(s); acc += -1 } }
+    #|  }
+    #|  acc
+    #|}
+    #|fn main(world : World) -> Unit {
+    #|  ignore(world)
+    #|  ignore(if_fwd(true)); ignore(if_rev(true)); ignore(match_fwd(0)); ignore(match_3arm(0))
+    #|  ignore(match_if_seg1(true, [])); ignore(arr_fwd()); ignore(arr_rev())
+    #|  ignore(enum_if(true)); ignore(enum_match(0)); ignore(enum_arr())
+    #|}
+  let cr = check_source_files_with_imports("t", ["main.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_true(str_contains(ssa, "pion_arr_new(l 0, w 24)"), "expected 24B empty array init")
+  assert_true(!str_contains(ssa, "pion_arr_new(l 0, w 4)"), "empty array must not lower as 4B non-RC")
+}
+
+///|
+test "closure captures generic enum or container with unresolved unused type arg" {
+  assert_true(!lb_capture_ty_unresolved(TError), "bare TError")
+  assert_true(!lb_capture_ty_unresolved(TEnum("Shape", [TInt, TError])), "generic enum with unused TError")
+  assert_true(!lb_capture_ty_unresolved(TArray(TEnum("Shape", [TInt, TError]))), "array of generic enum")
+  assert_true(!lb_capture_ty_unresolved(TArray(TResult(TInt, TError))), "array of partial Result")
+  assert_true(lb_capture_ty_unresolved(TArray(TError)), "open array slot rejected")
+  assert_true(lb_capture_ty_unresolved(TMap(TError, TInt)), "open map key slot rejected")
+  assert_true(lb_capture_ty_unresolved(TOption(TError)), "open option rejected")
+  assert_true(lb_capture_ty_unresolved(TFn([TError], TInt)), "open fn param rejected")
+  assert_true(lb_capture_ty_unresolved(TOption(TFn([TError], TInt))), "option of open fn rejected")
+  assert_true(lb_capture_ty_unresolved(TStruct("Wrap", [TFn([TError], TInt)])), "struct of open fn rejected")
+  assert_true(lb_capture_ty_unresolved(TEnum("Shape", [TFn([TError], TInt), TInt])), "enum of open fn rejected")
+  assert_true(lb_capture_ty_unresolved(TArray(TFn([TError], TInt))), "array of open fn rejected")
+  assert_true(lb_capture_ty_unresolved(TFn([], TEnum("Shape", [TInt, TError]))), "fn returning unresolved generic enum rejected")
+  assert_true(!lb_capture_ty_unresolved(TOption(TFn([], TResult(TInt, TError)))), "option of normalizable fn allowed")
+  let src =
+    #|val struct VS { x : Int; y : Int }
+    #|enum Shape[T, E] { Done(T); Fail(E) }
+    #|struct Wrap[T, E] { a : T; b : E }
+    #|fn call_any(f : () -> Int) -> Int { f() }
+    #|fn main(world : World) -> Unit {
+    #|  for x in [Done(1)] {
+    #|    let n = (fn() { ignore(x); 5 })()
+    #|    let g = fn() { ignore(x); 5 }
+    #|    let m = fn() { match x { Done(v) => v; Fail(_) => 0 } }
+    #|    io_println(world, "\{n + g() + m() + call_any(g)}")
+    #|  }
+    #|  for x in [Done(VS::{ x: 1, y: 2 })] {
+    #|    let g = fn() { match x { Done(v) => v.x + v.y; Fail(_) => 0 } }
+    #|    io_println(world, "\{g()}")
+    #|  }
+    #|  for x in [Some(fn() { Ok(1) })] {
+    #|    let g = fn() { ignore(x); 5 }
+    #|    io_println(world, "\{g()}")
+    #|  }
+    #|  for x in [[Ok(1)]] {
+    #|    let g = fn() { ignore(x); 5 }
+    #|    io_println(world, "\{g()}")
+    #|  }
+    #|  for x in [Wrap::{ a: 1, b: Done(2) }] {
+    #|    let g = fn() { ignore(x); 5 }
+    #|    io_println(world, "\{g()}")
+    #|  }
+    #|  match Done(1) {
+    #|    x => {
+    #|      let g = fn() { ignore(x); 5 }
+    #|      io_println(world, "\{g()}")
+    #|    }
+    #|  }
+    #|}
+  let cr = check_source_files_with_imports("t", ["main.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let dev = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  let rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true)
+  assert_true(str_contains(dev.ssa, "main"), "dev SSA missing main: len=" + dev.ssa.length().to_string())
+  assert_true(str_contains(rel.ssa, "main"), "release SSA missing main: len=" + rel.ssa.length().to_string())
+}
+
+///|
+test "partial refinement updates LI_TAG_MAP for Map literals in if, match, and array" {
+  let src =
+    #|val struct V { a : Int; b : Int; c : Int }
+    #|fn sum_v(v : Array[V]) -> Int {
+    #|  v.push(V::{ a: 4, b: 5, c: 6 })
+    #|  let mut s = 0
+    #|  for x in v { s += x.a + x.b + x.c }
+    #|  s
+    #|}
+    #|fn map_if(k : Int) -> Result[Int, String] {
+    #|  match (if k == 0 { Map([(1, Ok([]))]) } else { Map([(1, Ok([V::{ a: 1, b: 2, c: 3 }]))]) }).get(1) {
+    #|    Some(r) => Ok(sum_v(r?))
+    #|    None => Ok(-1)
+    #|  }
+    #|}
+    #|fn map_match(k : Int) -> Result[Int, String] {
+    #|  match (match k { 0 => Map([(1, Ok([]))]); _ => Map([(1, Ok([V::{ a: 1, b: 2, c: 3 }]))]) }).get(1) {
+    #|    Some(r) => Ok(sum_v(r?))
+    #|    None => Ok(-1)
+    #|  }
+    #|}
+    #|fn map_arr() -> Result[Int, String] {
+    #|  let mut acc = 0
+    #|  for m in [Map([(1, Ok([]))]), Map([(1, Ok([V::{ a: 1, b: 2, c: 3 }]))])] {
+    #|    match m.get(1) {
+    #|      Some(r) => acc += sum_v(r?)
+    #|      None => ()
+    #|    }
+    #|  }
+    #|  Ok(acc)
+    #|}
+    #|fn main(world : World) -> Unit {
+    #|  io_println(world, "\{map_if(0).unwrap_or(-1)}")
+    #|  io_println(world, "\{map_match(0).unwrap_or(-1)}")
+    #|  io_println(world, "\{map_arr().unwrap_or(-1)}")
+    #|}
+  let cr = check_source_files_with_imports("t", ["main.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_true(str_contains(ssa, "pion_arr_new(l 0, w 24)"), "expected 24B empty array inside Map")
+  assert_true(!str_contains(ssa, "pion_arr_new(l 0, w 4)"), "empty array inside Map must not lower as 4B non-RC")
+}
