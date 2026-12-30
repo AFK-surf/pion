@@ -156,15 +156,8 @@ fn pir_is_mutex_scoped(bname : String) -> Bool {
 /// With `pair_slots`, `res_ty` is a pair whose items go to those slots instead: no tuple
 /// is built.
 fn pir_emit_inline_clo_body(
-  pe : PirEmit,
-  p0_name : String,
-  p0_ty : Ty,
-  p0_reg : String,
-  borrow_p0 : Bool,
-  cbody : LBlock,
-  res_ty : Ty,
-  lbl_pfx : String,
-  pair_slots~ : Array[String] = [],
+  pe : PirEmit, p0_name : String, p0_ty : Ty, p0_reg : String, borrow_p0 : Bool,
+  cbody : LBlock, res_ty : Ty, lbl_pfx : String, pair_slots~ : Array[String] = [],
 ) -> String {
   let g = pe.g
   let cbody = if pir_block_any_stmt(cbody, PIR_BLK_HAS_DISPATCH, "") { pir_share_elses(cbody, Map([])) } else { cbody }
@@ -252,20 +245,14 @@ fn pir_emit_inline_clo_body(
 }
 
 ///|
-fn pir_emit_pinned_args(
-  pe : PirEmit,
-  args : Array[LArg],
-) -> (Array[(String, Ty)], Array[String], Array[Ty]) {
+fn pir_emit_pinned_args(pe : PirEmit, args : Array[LArg]) -> (Array[(String, Ty)], Array[String], Array[Ty]) {
   let call_temps : Array[(String, Ty)] = []
   let arg_vals : Array[String] = []
   let arg_tys : Array[Ty] = []
-  let mut i = 0
-  while i < args.length() {
-    let ae = pir_arg_expr(args[i])
-    let av = pir_emit_expr_borrowed_pin(pe, ae, call_temps, true)
+  for a in args {
+    let av = pir_emit_expr_borrowed_pin(pe, pir_arg_expr(a), call_temps, true)
     arg_vals.push(av.reg)
     arg_tys.push(av.ty)
-    i = i + 1
   }
   (call_temps, arg_vals, arg_tys)
 }
@@ -273,19 +260,12 @@ fn pir_emit_pinned_args(
 ///|
 fn pir_is_view_ctor_builtin(bname : String, argc : Int) -> Bool {
   if argc == 1 {
-    bname == "Pion.String.as_view" ||
-    bname == "Pion.Bytes.as_view" ||
-    bname == "Pion.ImmBytes.as_view" ||
-    bname == "Pion.StrView.trim"
+    bname == "Pion.String.as_view" || bname == "Pion.Bytes.as_view" || bname == "Pion.ImmBytes.as_view" || bname == "Pion.StrView.trim"
   } else if argc == 2 {
     bname == "Pion.StrView.trim"
   } else if argc == 3 {
-    bname == "Pion.String.view" ||
-    bname == "Pion.Bytes.view" ||
-    bname == "Pion.ImmBytes.view" ||
-    bname == "Pion.StrView.subview" ||
-    bname == "Pion.BytesView.subview" ||
-    bname == "Pion.ImmBytesView.subview"
+    bname == "Pion.String.view" || bname == "Pion.Bytes.view" || bname == "Pion.ImmBytes.view" ||
+    bname == "Pion.StrView.subview" || bname == "Pion.BytesView.subview" || bname == "Pion.ImmBytesView.subview"
   } else {
     false
   }
@@ -295,38 +275,19 @@ fn pir_is_view_ctor_builtin(bname : String, argc : Int) -> Bool {
 /// Emits a proven non-escaping view derivation (`String`/`Bytes` `as_view`/`view`,
 /// `StrView`/`BytesView` `subview`, `StrView::trim`) directly into a headerless
 /// native (`alloc8 24`) or 24 B immortal Wasm32 stack buffer (0 heap allocs / 0 RC).
-fn pir_try_emit_view_stack_agg(
-  pe : PirEmit,
-  callee : LCallee,
-  args : Array[LArg],
-  dest : String,
-  ty : Ty,
-) -> Bool {
-  let bname = match callee {
-    CBuiltin(n) => n
-    _ => return false
-  }
-  let is_view = pir_is_view_ctor_builtin(bname, args.length())
-  if !is_view {
-    return false
-  }
+fn pir_try_emit_view_stack_agg(pe : PirEmit, callee : LCallee, args : Array[LArg], dest : String, ty : Ty) -> Bool {
+  let bname = match callee { CBuiltin(n) => n; _ => return false }
+  if !pir_is_view_ctor_builtin(bname, args.length()) { return false }
   let e0 = pir_arg_expr(args[0])
   let g = pe.g
   let is_str = bname == "Pion.String.as_view" || bname == "Pion.String.view"
   let is_bytes = bname == "Pion.Bytes.as_view" || bname == "Pion.Bytes.view" || bname == "Pion.ImmBytes.as_view" || bname == "Pion.ImmBytes.view"
-  let recv_ty = if is_str {
-    TString
-  } else if bname == "Pion.ImmBytes.as_view" || bname == "Pion.ImmBytes.view" {
-    TImmBytes
-  } else if is_bytes {
-    TBytes
-  } else if bname == "Pion.BytesView.subview" {
-    TBytesView
-  } else if bname == "Pion.ImmBytesView.subview" {
-    TImmBytesView
-  } else {
-    TStrView
-  }
+  let recv_ty = if is_str { TString }
+    else if bname == "Pion.ImmBytes.as_view" || bname == "Pion.ImmBytes.view" { TImmBytes }
+    else if is_bytes { TBytes }
+    else if bname == "Pion.BytesView.subview" { TBytesView }
+    else if bname == "Pion.ImmBytesView.subview" { TImmBytesView }
+    else { TStrView }
   let recv = pir_emit_stack_agg_field(pe, e0, recv_ty, false, [])
   let (owner, base_ptr, base_len) = if is_str {
     let blen = qbe_tmp(g)
@@ -485,59 +446,35 @@ fn lb_nonplace_container_temp(b : LB, obj : Expr, for_field : Bool) -> Option[LP
 ///|
 /// Wraps a local or imported `extern "C" fn` passed as a first-class function
 /// value in a 0-capture `.rodata` `LClosure` calling `CItem("ext:...")`.
-fn lb_extern_fn_as_closure(
-  b : LB,
-  q : String,
-  n : String,
-  ptys : Array[Ty],
-  ty : Ty,
-  sp : Span,
-) -> Option[LExpr] {
+fn lb_extern_fn_as_closure(b : LB, q : String, n : String, ptys : Array[Ty], ty : Ty, sp : Span) -> Option[LExpr] {
   let ext_opt : Option[(String, ExternFnInfo)] = if q.length() == 0 {
-    match b.tc.extern_fns.get(n) {
-      Some(ei) => Some((b.pkg, ei))
-      None => None
-    }
+    match b.tc.extern_fns.get(n) { Some(ei) => Some((b.pkg, ei)); None => None }
   } else {
     match resolve_pkg_for_lookup(b.tc, q, true) {
-      Some(ip) =>
-        match ip.tc.extern_fns.get(n) {
-          Some(ei) => Some((ip.name, ei))
-          None => None
-        }
+      Some(ip) => match ip.tc.extern_fns.get(n) { Some(ei) => Some((ip.name, ei)); None => None }
       None => None
     }
   }
   match ext_opt {
     Some((epkg, ei)) => {
-      let rty = match ty {
-        TFn(_, r) => r
-        _ => return None
-      }
+      let rty = match ty { TFn(_, r) => r; _ => return None }
       let key = "ext:" + epkg + "::" + ei.decl.name
       let lps : Array[(String, Ty)] = []
       let args : Array[LArg] = []
-      let mut i = 0
-      while i < ptys.length() {
+      for pt in ptys {
         let pn = lb_fresh(b, "__ep")
-        b.var_tys.set(pn, ptys[i])
-        lps.push((pn, ptys[i]))
-        args.push(AVal(LVar(pn, ptys[i])))
-        i = i + 1
+        b.var_tys.set(pn, pt)
+        lps.push((pn, pt))
+        args.push(AVal(LVar(pn, pt)))
       }
-      let body = if l_wants_value(rty) {
+      let (rn, tail) = if l_wants_value(rty) {
         let rn = lb_fresh(b, "__er")
         b.var_tys.set(rn, rty)
-        LBlock::{
-          stmts: [LSCall(rn, rty, CItem(key, [], []), args, [], false, sp)],
-          tail: Some(LVar(rn, rty)),
-        }
+        (rn, Some(LVar(rn, rty)))
       } else {
-        LBlock::{
-          stmts: [LSCall("", TUnit, CItem(key, [], []), args, [], false, sp)],
-          tail: None,
-        }
+        ("", None)
       }
+      let body = LBlock::{ stmts: [LSCall(rn, rty, CItem(key, [], []), args, [], false, sp)], tail: tail }
       Some(LClosure(lps, rty, [], body, sp, ty))
     }
     None => None
@@ -622,15 +559,8 @@ fn lb_collect_lcode_idents(used : Map[String, Bool], code : LCode) -> Unit {
 ///|
 /// Unwraps only the active `is`-binding slots referenced by `used` into the
 /// current scope via flat 1-arm `LSMatch` (O(1) nesting depth).
-fn lb_cond_flat_unwrap_used(
-  b : LB,
-  slot_order : Array[String],
-  slot_map : Map[String, (String, Ty)],
-  used : Map[String, Bool],
-) -> Unit {
-  let mut i = 0
-  while i < slot_order.length() {
-    let bn = slot_order[i]
+fn lb_cond_flat_unwrap_used(b : LB, slot_order : Array[String], slot_map : Map[String, (String, Ty)], used : Map[String, Bool]) -> Unit {
+  for bn in slot_order {
     if used.contains(bn) {
       match slot_map.get(bn) {
         Some((slot_v, bt)) =>
@@ -638,50 +568,22 @@ fn lb_cond_flat_unwrap_used(
             let dest_b = lb_declare(b, bn, bt)
             let vn = lb_fresh(b, "__and_u")
             b.var_tys.set(vn, bt)
-            let uarms : Array[LArm] = [
-              LArm::{
-                pat: LPCtor("Option", "Some", [LPVar(vn, bt)]),
-                body: LBlock::{ stmts: [], tail: Some(LVar(vn, bt)) },
-              },
-            ]
+            let uarms : Array[LArm] = [LArm::{ pat: LPCtor("Option", "Some", [LPVar(vn, bt)]), body: LBlock::{ stmts: [], tail: Some(LVar(vn, bt)) } }]
             lb_emit(b, LSMatch(LVar(slot_v, TOption(bt)), TOption(bt), uarms, dest_b, bt))
           } else {
-            let dest_b = lb_declare(b, bn, bt)
-            lb_emit(b, LSLet(dest_b, bt, l_unit()))
+            lb_emit(b, LSLet(lb_declare(b, bn, bt), bt, l_unit()))
           }
         None => ()
       }
     }
-    i = i + 1
   }
-}
-
-///|
-fn lb_cond_flat_record_slot(
-  slot_order : Array[String],
-  slot_map : Map[String, (String, Ty)],
-  bn : String,
-  slot_v : String,
-  bt : Ty,
-) -> Unit {
-  if !slot_map.contains(bn) {
-    slot_order.push(bn)
-  }
-  slot_map.set(bn, (slot_v, bt))
 }
 
 ///|
 /// Emits a single bounded chunk (up to 32 pure terms) of consecutive non-`is`
 /// terms starting at `start_k` (`start_k < end_idx`), returning the next index
 /// after the last consumed term.
-fn lb_cond_flat_emit_chunk_body(
-  b : LB,
-  terms : Array[Expr],
-  start_k : Int,
-  end_idx : Int,
-  fail_blk : LBlock,
-  empty_blk : LBlock,
-) -> Int {
+fn lb_cond_flat_emit_chunk_body(b : LB, terms : Array[Expr], start_k : Int, end_idx : Int, fail_blk : LBlock, empty_blk : LBlock) -> Int {
   let mut k = start_k
   let mut acc = lb_expr(b, terms[k])
   let first_div = lb_diverged(b)
@@ -722,15 +624,7 @@ fn lb_cond_flat_next_is(terms : Array[Expr], start : Int) -> Int {
 }
 
 ///|
-fn lb_cond_flat_unwrap_range(
-  b : LB,
-  slot_order : Array[String],
-  slot_map : Map[String, (String, Ty)],
-  terms : Array[Expr],
-  start : Int,
-  end_idx : Int,
-  skip : String,
-) -> Unit {
+fn lb_cond_flat_unwrap_range(b : LB, slot_order : Array[String], slot_map : Map[String, (String, Ty)], terms : Array[Expr], start : Int, end_idx : Int, skip : String) -> Unit {
   if slot_order.length() == 0 { return }
   let used : Map[String, Bool] = Map([])
   let mut ui = start
@@ -759,13 +653,7 @@ fn lb_is_arms(pat : Pattern, code : LCode, wild_sp : Span, none_mty : Option[Ty]
 /// `is`-pattern bindings without duplicating `else_c`, nesting `LSMatch` per
 /// `is` item (which overflows `wasm-opt` on 200+ `is` items), or wrapping
 /// `then_c` in a synthetic loop.
-fn lb_cond_branch_flat(
-  b : LB,
-  terms : Array[Expr],
-  then_c : LCode,
-  else_c : LCode,
-  ty : Ty,
-) -> LExpr {
+fn lb_cond_branch_flat(b : LB, terms : Array[Expr], then_c : LCode, else_c : LCode, ty : Ty) -> LExpr {
   let want = l_wants_value(ty)
   let ok_v = lb_fresh(b, "__and_ok")
   b.var_tys.set(ok_v, TBool)
@@ -902,7 +790,8 @@ fn lb_cond_branch_flat(
           lb_emit(b, LSIf(LVar(ok_v, TBool), step_blk, empty_blk, "", TUnit))
         }
         for nb in new_binds {
-          lb_cond_flat_record_slot(slot_order, slot_map, nb.0, nb.1, nb.2)
+          if !slot_map.contains(nb.0) { slot_order.push(nb.0) }
+          slot_map.set(nb.0, (nb.1, nb.2))
         }
         idx = next_idx
       }

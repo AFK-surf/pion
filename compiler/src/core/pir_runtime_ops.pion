@@ -108,12 +108,7 @@ fn pir_emit_ptr_addr(g : QbeGen, p_reg : String, p_ty : Ty, off_reg : String, of
 ///|
 /// Lowers raw `Ptr` offset/read/write primitives directly to inline QBE SSA
 /// (`libpionrt.a +0 B`; `$pion_ptr_*` symbols remain exported for `c_fn_ptr`).
-fn pir_try_emit_inline_ptr_prim(
-  g : QbeGen,
-  pname : String,
-  arg_vals : Array[String],
-  arg_tys : Array[Ty],
-) -> Option[QbeVal] {
+fn pir_try_emit_inline_ptr_prim(g : QbeGen, pname : String, arg_vals : Array[String], arg_tys : Array[Ty]) -> Option[QbeVal] {
   if pname == "ptr_offset" {
     let pl = qbe_coerce_val(g, qval(arg_vals[0], arg_tys[0]), TPtr)
     let ol = qbe_coerce_val(g, qval(arg_vals[1], arg_tys[1]), TInt64)
@@ -209,11 +204,7 @@ fn pir_emit_bench_prof_toggle(g : QbeGen, cond : String, on : Bool) -> Unit {
 
 ///|
 fn pir_emit_runtime_op_builtin(
-  pe : PirEmit,
-  bname : String,
-  args : Array[LArg],
-  ret_ty : Ty,
-  sp : Span,
+  pe : PirEmit, bname : String, args : Array[LArg], ret_ty : Ty, sp : Span,
   pre_unlock_drops~ : Option[Array[String]] = None,
 ) -> QbeVal {
   if pir_is_view_conc_builtin(bname, args.length()) {
@@ -233,19 +224,13 @@ fn pir_emit_runtime_op_builtin(
   if bname == "Pion.Panic" {
     let call_temps : Array[(String, Ty)] = []
     let (file_id, p_line) = qbe_panic_loc(g, sp, "panic")
-    let msg_arg = if args.length() >= 1 {
-      let ae = pir_arg_expr(args[0])
-      let mv = pir_emit_expr_borrowed(pe, ae, call_temps)
-      match mv.ty {
-        TString => {
-          let mp = qbe_tmp(g)
-          qbe_emit3(g, mp, " =l add ", mv.reg + ", 8")
-          mp
-        }
-        _ => "$pion_cstr_" + qbe_intern_cstring(g, "panic")
+    let msg_arg = match (if args.length() >= 1 { Some(pir_emit_expr_borrowed(pe, pir_arg_expr(args[0]), call_temps)) } else { None }) {
+      Some(mv) if mv.ty is TString => {
+        let mp = qbe_tmp(g)
+        qbe_emit3(g, mp, " =l add ", mv.reg + ", 8")
+        mp
       }
-    } else {
-      "$pion_cstr_" + qbe_intern_cstring(g, "panic")
+      _ => "$pion_cstr_" + qbe_intern_cstring(g, "panic")
     }
     qbe_emit(g, "call $pion_panic(l " + msg_arg + ", l $pion_cstr_" + file_id + ", w " + p_line.to_string() + ")")
     qbe_emit_term(g, "hlt")
@@ -298,37 +283,33 @@ fn pir_emit_runtime_op_builtin(
   } else {
     match bname {
       "Pion.PhysicalEqual" => {
-    let lv = qval(arg_vals[0], arg_tys[0])
-    let rv2 = qval(arg_vals[1], arg_tys[1])
-    let raw_ty = match lv.ty {
-      TError | TNever => rv2.ty
-      _ => lv.ty
-    }
-    let rty = pir_unqual_local_ty(g, raw_ty)
-    qbe_emit_physical_equal_vals(g, lv, rv2, rty)
+        let lv = qval(arg_vals[0], arg_tys[0])
+        let rv2 = qval(arg_vals[1], arg_tys[1])
+        let raw_ty = match lv.ty { TError | TNever => rv2.ty; _ => lv.ty }
+        qbe_emit_physical_equal_vals(g, lv, rv2, pir_unqual_local_ty(g, raw_ty))
       }
       "Pion.Sha256Hex" => {
-    let r = qbe_tmp(g)
-    qbe_emit(g, r + " =l call $pion_sha256_hex(l " + arg_vals[0] + ")")
-    qval(r, TString)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l call $pion_sha256_hex(l " + arg_vals[0] + ")")
+        qval(r, TString)
       }
       "Pion.FsMmapRo" => {
-    let ok_slot = qbe_alloc_slot4(g)
-    let raw = qbe_tmp(g)
-    qbe_emit(g, raw + " =l call $pion_fs_mmap_ro(l " + arg_vals[0] + ", l " + ok_slot + ")")
-    let ok_w = qbe_tmp(g)
-    qbe_emit(g, ok_w + " =w loadw " + ok_slot)
-    pir_emit_fs_result(g, ok_w, "mmap", raw, TBytes, "")
+        let ok_slot = qbe_alloc_slot4(g)
+        let raw = qbe_tmp(g)
+        qbe_emit(g, raw + " =l call $pion_fs_mmap_ro(l " + arg_vals[0] + ", l " + ok_slot + ")")
+        let ok_w = qbe_tmp(g)
+        qbe_emit(g, ok_w + " =w loadw " + ok_slot)
+        pir_emit_fs_result(g, ok_w, "mmap", raw, TBytes, "")
       }
       "Pion.FsWriteAtomicBytes" => {
-    let ok_w = qbe_tmp(g)
-    qbe_emit(g, ok_w + " =w call $pion_fs_write_atomic_bytes(l " + arg_vals[0] + ", l " + arg_vals[1] + ")")
-    pir_emit_fs_result(g, ok_w, "fwa", "0", TUnit, "fs_write_atomic_bytes failed")
+        let ok_w = qbe_tmp(g)
+        qbe_emit(g, ok_w + " =w call $pion_fs_write_atomic_bytes(l " + arg_vals[0] + ", l " + arg_vals[1] + ")")
+        pir_emit_fs_result(g, ok_w, "fwa", "0", TUnit, "fs_write_atomic_bytes failed")
       }
       "Pion.Ptr.str_data_ptr" => {
-    let r = qbe_tmp(g)
-    qbe_emit(g, r + " =l add " + arg_vals[0] + ", 8")
-    qval(r, TPtr)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l add " + arg_vals[0] + ", 8")
+        qval(r, TPtr)
       }
       "Pion.Ptr.bytes_data_ptr" | "Pion.Ptr.array_data_ptr" | "Pion.Ptr.fixed_array_data_ptr" => {
         let (p, r) = (qbe_tmp(g), qbe_tmp(g))
@@ -377,15 +358,9 @@ fn pir_emit_runtime_op_builtin(
     qval(r, TDouble)
   } else if starts_with_str(bname, "Pion.Dyn.call:") {
     let rest = slice_str(bname, 14, bname.length())
-    let mut bar = -1
     let mut bi = 0
-    while bi < rest.length() {
-      if rest.code_unit_at(bi) == 124 {
-        bar = bi
-        break
-      }
-      bi = bi + 1
-    }
+    while bi < rest.length() && rest.code_unit_at(bi) != 124 { bi = bi + 1 }
+    let bar = if bi < rest.length() { bi } else { -1 }
     let raw_tname = if bar >= 0 { slice_str(rest, 0, bar) } else { rest }
     let mname = if bar >= 0 { slice_str(rest, bar + 1, rest.length()) } else { "" }
     let tname = qbe_local_unqual_target(g, raw_tname)
