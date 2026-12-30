@@ -30,11 +30,11 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 
-# Two halves of about the same length: sections 1 to C3 plus p160 and p162,
-# then C4 to the end with p161 and p163 to p165. On Darwin e2e_pair runs them
-# side by side, each with its own work and cache directory (serially elsewhere);
-# they share no files.
-p100_first_half() {
+# Split sections 1 to C3, C4 to the end, and each independent sub-suite (p160-p165)
+# into balanced static lanes: 3 lanes on Darwin, 2 lanes on Linux (respecting
+# PION_E2E_GROUP_JOBS). Each lane gives every unit its own TMP_DIR and
+# PION_CACHE_DIR; no files or caches are shared.
+p100_core_1() {
 # 1. QBE-1 from pure Pion: `p & (p | 1)` of a phi, then `& 65535`.
 wf > "$TMP_DIR/mask.pion" <<'PION'
 fn mask16(c : Bool, x : Int, y : Int) -> Int {
@@ -1045,12 +1045,17 @@ for run in "dev:$TMP_DIR/umulh_dev" "release:$TMP_DIR/umulh_rel" "wasm32:node $W
   fi
   echo "p100 umulh Pion $label -> $OUT ok"
 done
-
-sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
-PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p162_qbe_leaf_tco/run_e2e.sh"
 }
 
-p100_second_half() {
+p100_run_p160() {
+  sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
+}
+
+p100_run_p162() {
+  PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p162_qbe_leaf_tco/run_e2e.sh"
+}
+
+p100_core_2() {
 # C4: QBE `ctz` / `clz` (defined at 0: 32 / 64) on every target: baseline
 # x86-64 bsf/bsr + cmov (no BMI1 tzcnt / ABM lzcnt), ARMv8.0 rbit/clz, RV64GC
 # SWAR (no Zbb); text + --obj encodings, constant folding, register pressure,
@@ -1806,11 +1811,112 @@ for bad_flt in "d_f" "d_1.0e" "d_0x" "d_+" "d_infx" "d_nan(abc" "d_," "d_  foo";
   fi
 done
 echo "p100 parse_bad_float_literals (8 negative cases): OK"
-PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p161_qbe_weak_rodata/run_e2e.sh"
-PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p163_qbe_tail_merge_tbz/run_e2e.sh"
-PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p164_qbe_arm64_rc_stubs_bti/run_e2e.sh"
-PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p165_qbe_amd64_rc_stubs/run_e2e.sh"
 }
 
-e2e_pair p100_first_half p100_second_half
+p100_run_p161() {
+  PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p161_qbe_weak_rodata/run_e2e.sh"
+}
+
+p100_run_p163() {
+  PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p163_qbe_tail_merge_tbz/run_e2e.sh"
+}
+
+p100_run_p164() {
+  PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p164_qbe_arm64_rc_stubs_bti/run_e2e.sh"
+}
+
+p100_run_p165() {
+  PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p165_qbe_amd64_rc_stubs/run_e2e.sh"
+}
+
+p100_group_max() {
+  if [ -n "${PION_E2E_GROUP_JOBS:-}" ]; then
+    echo "$PION_E2E_GROUP_JOBS"
+    return 0
+  fi
+  if [ "$(uname -s)" = Darwin ]; then
+    _n="$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)"
+    _m=3
+  else
+    _n="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    _m=2
+  fi
+  [ "$_n" -lt "$_m" ] && _m="$_n"
+  [ "$_m" -ge 1 ] || _m=1
+  echo "$_m"
+}
+
+p100_run_unit() {
+  _u_fn="$1"
+  _u_dir="$TMP_DIR/grp_${_u_fn}"
+  mkdir -p "$_u_dir/cas"
+  (
+    TMP_DIR="$_u_dir"
+    export PION_CACHE_DIR="$_u_dir/cas"
+    "$_u_fn"
+  )
+}
+
+p100_run_lanes() {
+  _pl_max="$(p100_group_max)"
+  if [ "$_pl_max" -le 1 ]; then
+    for _pl_fn in p100_core_1 p100_run_p160 p100_run_p162 p100_core_2 p100_run_p161 p100_run_p163 p100_run_p164 p100_run_p165; do
+      p100_run_unit "$_pl_fn"
+    done
+    return 0
+  fi
+  _pl_pids=""
+  _pl_names=""
+  _pl_idx=0
+  _pl_rc=0
+  _pl_cleanup() {
+    for _p in $_pl_pids; do kill "$_p" 2>/dev/null || true; done
+    for _p in $_pl_pids; do wait "$_p" 2>/dev/null || true; done
+  }
+  trap '_pl_cleanup; rm -rf "$TMP_DIR"' EXIT
+  trap '_pl_cleanup; exit 1' HUP INT TERM
+  _pl_launch() {
+    _pl_idx=$((_pl_idx + 1))
+    _pl_name="lane_${_pl_idx}"
+    _pl_list="$1"
+    (
+      set -eu
+      _pl_rc_file="$TMP_DIR/${_pl_name}.rc"
+      trap 'echo $? > "$_pl_rc_file"' EXIT
+      trap 'exit 1' HUP INT TERM
+      for _pl_fn in $_pl_list; do
+        p100_run_unit "$_pl_fn"
+      done
+    ) >"$TMP_DIR/${_pl_name}.log" 2>&1 &
+    _pl_pids="${_pl_pids:+$_pl_pids }$!"
+    _pl_names="${_pl_names:+$_pl_names }$_pl_name"
+  }
+  if [ "$_pl_max" -ge 3 ]; then
+    _pl_launch "p100_run_p160 p100_run_p165"
+    _pl_launch "p100_core_1 p100_core_2 p100_run_p164"
+    _pl_launch "p100_run_p162 p100_run_p163 p100_run_p161"
+  else
+    _pl_launch "p100_run_p160 p100_run_p161 p100_run_p163"
+    _pl_launch "p100_core_1 p100_core_2 p100_run_p162 p100_run_p164 p100_run_p165"
+  fi
+  for _pl_pid in $_pl_pids; do
+    set -- $_pl_names
+    _pl_name="$1"
+    shift
+    _pl_names="$*"
+    _pl_st=0
+    wait "$_pl_pid" || _pl_st=$?
+    [ -f "$TMP_DIR/${_pl_name}.log" ] && cat "$TMP_DIR/${_pl_name}.log"
+    _pl_code="$(cat "$TMP_DIR/${_pl_name}.rc" 2>/dev/null || echo missing)"
+    if [ "$_pl_st" -ne 0 ] || [ "$_pl_code" != "0" ]; then
+      echo "FAIL: p100_qbe_soundness $_pl_name (wait=$_pl_st, status=$_pl_code)" >&2
+      _pl_rc=1
+    fi
+  done
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap - HUP INT TERM
+  return "$_pl_rc"
+}
+
+p100_run_lanes
 echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color + p161_weak_rodata + p162_leaf_tco + p163_tail_merge_tbz + p164_arm64_rc_stubs_bti + p165_amd64_rc_stubs)"

@@ -45,7 +45,20 @@ P114="$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill"
 QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 CC_BIN="${CC:-cc}"
 FIX_DIR=$(mktemp -d)
-trap 'rm -rf "$FIX_DIR"' EXIT
+_P118_PIDS=""
+cleanup_p118() {
+  _rc=$?
+  for _p in $_P118_PIDS; do
+    kill "$_p" >/dev/null 2>&1 || true
+  done
+  for _p in $_P118_PIDS; do
+    wait "$_p" >/dev/null 2>&1 || true
+  done
+  rm -rf "$FIX_DIR"
+  exit "$_rc"
+}
+trap cleanup_p118 EXIT
+trap 'exit 1' HUP INT TERM
 TMP_DIR="$FIX_DIR"
 export PION_CACHE_DIR="$FIX_DIR/cas"
 mkdir -p "$PION_CACHE_DIR" "$FIX_DIR/pre"
@@ -92,12 +105,19 @@ if [ "$HOST_S/$HOST_M" = "Darwin/arm64" ]; then
     CROSS=0
   fi
 fi
+p118_cross_1ab() {
 if [ "$CROSS" = 1 ]; then
 
 # 1a. Dispatch forms: amd64_sysv text == --obj, amd64_win text.
-"$QBE" -t amd64_sysv -o "$PRE_DIR/jt.s" "$F/jtbl.ssa"
-"$QBE" -t amd64_sysv --obj -o "$PRE_DIR/jt.o" "$F/jtbl.ssa"
-"$QBE" -t amd64_win -o "$PRE_DIR/jt_win.s" "$F/jtbl.ssa"
+"$QBE" -t amd64_sysv -o "$PRE_DIR/jt.s" "$F/jtbl.ssa" &
+_p_jt_s=$!
+"$QBE" -t amd64_sysv --obj -o "$PRE_DIR/jt.o" "$F/jtbl.ssa" &
+_p_jt_o=$!
+"$QBE" -t amd64_win -o "$PRE_DIR/jt_win.s" "$F/jtbl.ssa" &
+_p_jt_w=$!
+wait "$_p_jt_s"
+wait "$_p_jt_o"
+wait "$_p_jt_w"
 # Positive checks, checker mutation rejections, and instruction-boundary checks in one Python process.
 python3 -S -EB - "$DIR" "$F/jtbl_expect.txt" "$PRE_DIR/jt.s" "$PRE_DIR/jt.o" "$PRE_DIR/jt_win.s" "$FIX_DIR" <<'PYEOF'
 import re, sys
@@ -231,8 +251,17 @@ rejects() { # $1 label, $2 text the report must contain, then the checker comman
 }
 
 # 1b. GVN folds exactly the constant comparisons.
+_g_pids=""
 for T in amd64_sysv amd64_win arm64 arm64_apple; do
-  "$QBE" -t "$T" -d G -o /dev/null "$F/bounds.ssa" 2> "$FIX_DIR/g_$T.txt"
+  "$QBE" -t "$T" -d G -o /dev/null "$F/bounds.ssa" 2> "$FIX_DIR/g_$T.txt" &
+  _g_pids="${_g_pids:+$_g_pids }$!"
+done
+_g_rc=0
+for _gp in $_g_pids; do
+  wait "$_gp" || _g_rc=$?
+done
+[ "$_g_rc" -eq 0 ] || fail "bounds.ssa -d G failed"
+for T in amd64_sysv amd64_win arm64 arm64_apple; do
   python3 -S -E "$DIR/check_gvn.py" "$F/bounds_expect.txt" "$FIX_DIR/g_$T.txt"
 done
 # The checker must reject another relation and an unused result.
@@ -253,6 +282,7 @@ done
 echo "p118 gvn checker rejects 2 mutations"
 
 fi # CROSS (1a, 1b)
+}
 
 # Hoist C driver sanitizer probe so paired host/benchmark sections share the result.
 DRV_SAN=""
@@ -264,6 +294,25 @@ if [ "$HOST_CHECKS" = 1 ]; then
     fail "needs UBSan for the C driver (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
   fi
   echo "p118 C driver sanitizers: ${DRV_SAN:-<none>}"
+fi
+
+# Start ASan+UBSan QBE build early when no prebuilt PION_QBE_SAN is provided.
+SAN_QBE=""
+_SAN_BUILD_PID=""
+if [ "$CROSS" = 1 ]; then
+  if [ -n "${PION_QBE_SAN:-}" ] && [ -x "$PION_QBE_SAN" ]; then
+    SAN_QBE="$PION_QBE_SAN"
+  else
+    mkdir -p "$FIX_DIR/sanq"
+    (
+      _src=0
+      CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-qbe-san.sh" "$FIX_DIR/sanq" >"$FIX_DIR/san_build.log" 2>&1 || _src=$?
+      echo "$_src" >"$FIX_DIR/san_build.rc"
+      exit "$_src"
+    ) &
+    _SAN_BUILD_PID=$!
+    _P118_PIDS="${_P118_PIDS:+$_P118_PIDS }$_SAN_BUILD_PID"
+  fi
 fi
 
 # 1c + 2. Host execution against C oracles and p114 loop tables.
@@ -336,8 +385,16 @@ total 198144 bad 0"
   for x in $LOOPS; do
     echo "$x direct 9"
   done > "$TMP_DIR/loops.txt"
-  "$QBE" -t amd64_sysv -o "$PRE_DIR/sysv.s" "$CFG_DIR/cfg.ssa"
-  "$QBE" -t amd64_sysv --obj -o "$PRE_DIR/sysv.o" "$CFG_DIR/cfg.ssa"
+  if [ "$HT" = amd64_sysv ] && [ -f "$PRE_DIR/cfg_h.s" ]; then
+    cp "$PRE_DIR/cfg_h.s" "$PRE_DIR/sysv.s"
+  else
+    "$QBE" -t amd64_sysv -o "$PRE_DIR/sysv.s" "$CFG_DIR/cfg.ssa"
+  fi
+  if [ "$HT" = amd64_sysv ] && [ "$OBJ" = 1 ] && [ -f "$PRE_DIR/cfg_h.o" ]; then
+    cp "$PRE_DIR/cfg_h.o" "$PRE_DIR/sysv.o"
+  else
+    "$QBE" -t amd64_sysv --obj -o "$PRE_DIR/sysv.o" "$CFG_DIR/cfg.ssa"
+  fi
   python3 -S -E "$DIR/check_dispatch.py" "$TMP_DIR/loops.txt" both "$PRE_DIR/sysv.s" "$PRE_DIR/sysv.o"
   "$QBE" -t amd64_sysv -d R -o /dev/null "$CFG_DIR/cfg.ssa" 2> "$TMP_DIR/r.txt"
   python3 -S -E - "$TMP_DIR/r.txt" $LOOPS <<'PYEOF'
@@ -353,67 +410,134 @@ PYEOF
 }
 
 # 3. Real programs against C.
-p118_benchmarks() {
-  for NAME in bytecode_vm fannkuchredux; do
-    case "$NAME" in
-      bytecode_vm) SRC="$ROOT_DIR/benchmarks/v2/pion/$NAME.pion"; CSRC="$ROOT_DIR/benchmarks/v2/c/$NAME.c" ;;
-      *) SRC="$ROOT_DIR/benchmarks/pion/$NAME.pion"; CSRC="$ROOT_DIR/benchmarks/c/$NAME.c" ;;
-    esac
-    if [ "$HOST_CHECKS" = 0 ]; then
-      "$PIONC" build --emit-ssa "$F/${NAME}_dev.ssa" -o "$TMP_DIR/${NAME}_dev" "$SRC"
-      "$PIONC" build --release --emit-ssa "$F/${NAME}_release.ssa" -o "$TMP_DIR/${NAME}_release" "$SRC"
-      continue
-    fi
-    "$CC_BIN" -O2 -o "$TMP_DIR/c_$NAME" "$CSRC" -lm
-    "$TMP_DIR/c_$NAME" > "$TMP_DIR/c_$NAME.out"
-    [ -s "$TMP_DIR/c_$NAME.out" ] || fail "C $NAME printed nothing"
-    for MODE in dev release; do
-      FLAG=""
-      [ "$MODE" = release ] && FLAG="--release"
-      "$PIONC" build $FLAG --emit-ssa "$F/${NAME}_$MODE.ssa" -o "$TMP_DIR/${NAME}_$MODE" "$SRC"
-      "$TMP_DIR/${NAME}_$MODE" > "$TMP_DIR/${NAME}_$MODE.out"
-      cmp "$TMP_DIR/c_$NAME.out" "$TMP_DIR/${NAME}_$MODE.out" || fail "$NAME $MODE output differs from C"
-      echo "p118 $NAME $MODE: output == C"
-    done
+p118_bench_one() {
+  NAME="$1"
+  _bdir="$TMP_DIR/bench_$NAME"
+  mkdir -p "$_bdir/cas"
+  case "$NAME" in
+    bytecode_vm) SRC="$ROOT_DIR/benchmarks/v2/pion/$NAME.pion"; CSRC="$ROOT_DIR/benchmarks/v2/c/$NAME.c" ;;
+    *) SRC="$ROOT_DIR/benchmarks/pion/$NAME.pion"; CSRC="$ROOT_DIR/benchmarks/c/$NAME.c" ;;
+  esac
+  if [ "$HOST_CHECKS" = 0 ]; then
+    PION_CACHE_DIR="$_bdir/cas" "$PIONC" build --emit-ssa "$F/${NAME}_dev.ssa" -o "$_bdir/${NAME}_dev" "$SRC"
+    PION_CACHE_DIR="$_bdir/cas" "$PIONC" build --release --emit-ssa "$F/${NAME}_release.ssa" -o "$_bdir/${NAME}_release" "$SRC"
+    return 0
+  fi
+  "$CC_BIN" -O2 -o "$_bdir/c_$NAME" "$CSRC" -lm &
+  _p_cc=$!
+  PION_CACHE_DIR="$_bdir/cas" "$PIONC" build --emit-ssa "$F/${NAME}_dev.ssa" -o "$_bdir/${NAME}_dev" "$SRC"
+  PION_CACHE_DIR="$_bdir/cas" "$PIONC" build --release --emit-ssa "$F/${NAME}_release.ssa" -o "$_bdir/${NAME}_release" "$SRC"
+  wait "$_p_cc"
+  "$_bdir/c_$NAME" > "$_bdir/c_$NAME.out"
+  [ -s "$_bdir/c_$NAME.out" ] || fail "C $NAME printed nothing"
+  for MODE in dev release; do
+    "$_bdir/${NAME}_$MODE" > "$_bdir/${NAME}_$MODE.out"
+    cmp "$_bdir/c_$NAME.out" "$_bdir/${NAME}_$MODE.out" || fail "$NAME $MODE output differs from C"
+    echo "p118 $NAME $MODE: output == C"
   done
-  if [ "$HOST_CHECKS" = 1 ]; then
+  if [ "$NAME" = bytecode_vm ]; then
     for MODE in dev release; do
       IN="$F/bytecode_vm_$MODE.ssa"
       VM=$(sed -n 's/^.*function .*\$\([A-Za-z0-9_.]*run_vm[A-Za-z0-9_.]*\)(.*/\1/p' "$IN")
       [ "$(printf '%s\n' "$VM" | wc -l | tr -d ' ')" -eq 1 ] && [ -n "$VM" ] || fail "bytecode_vm $MODE: run_vm is '$VM'"
-      # Entries = the targets after the default in its only jtbl.
       NT=$(awk -v f="\$$VM(" '/^(export |weak )?function /{on = index($0, f) > 0} on && $1 == "jtbl" {print NF - 3}' "$IN")
-      echo "$VM direct $NT" > "$TMP_DIR/vm_expect.txt"
-      "$QBE" -t amd64_sysv -o "$TMP_DIR/vm.s" "$IN"
-      "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/vm.o" "$IN"
-      python3 -S -E "$DIR/check_dispatch.py" "$TMP_DIR/vm_expect.txt" both "$TMP_DIR/vm.s" "$TMP_DIR/vm.o"
+      echo "$VM direct $NT" > "$_bdir/vm_expect_$MODE.txt"
+      "$QBE" -t amd64_sysv -o "$_bdir/vm_$MODE.s" "$IN"
+      "$QBE" -t amd64_sysv --obj -o "$_bdir/vm_$MODE.o" "$IN"
+      python3 -S -E "$DIR/check_dispatch.py" "$_bdir/vm_expect_$MODE.txt" both "$_bdir/vm_$MODE.s" "$_bdir/vm_$MODE.o"
+    done
+  else
+    for MODE in dev release; do
       IN="$F/fannkuchredux_$MODE.ssa"
-      "$QBE" -d G -o /dev/null "$IN" 2> "$TMP_DIR/fann.g"
-      grep -q '> After GVN:' "$TMP_DIR/fann.g" || fail "fannkuchredux $MODE: no GVN dump"
-      A=$(grep -c 'cslel .*, 2147483648$' "$TMP_DIR/fann.g" || true)
+      "$QBE" -d G -o /dev/null "$IN" 2> "$_bdir/fann_$MODE.g"
+      grep -q '> After GVN:' "$_bdir/fann_$MODE.g" || fail "fannkuchredux $MODE: no GVN dump"
+      A=$(grep -c 'cslel .*, 2147483648$' "$_bdir/fann_$MODE.g" || true)
       [ "$A" -eq 0 ] || fail "fannkuchredux $MODE: $A widened bounds left after GVN"
       echo "p118 fannkuchredux $MODE: 0 widened bounds after GVN"
     done
   fi
 }
 
-if [ "$HOST_CHECKS" = 1 ]; then
-  e2e_pair p118_host_and_cfg p118_benchmarks
-else
-  p118_benchmarks
-fi
+p118_run_all() {
+  _lane1_dir="$FIX_DIR/l1"
+  _lane2_dir="$FIX_DIR/l2"
+  mkdir -p "$_lane1_dir/cas" "$_lane2_dir/cas"
+  if [ "$HOST_CHECKS" = 1 ]; then
+    (
+      set -eu
+      TMP_DIR="$_lane1_dir"
+      export PION_CACHE_DIR="$_lane1_dir/cas"
+      p118_cross_1ab
+      p118_host_and_cfg
+    ) >"$FIX_DIR/lane1.log" 2>&1 &
+    _l1_pid=$!
+    _P118_PIDS="${_P118_PIDS:+$_P118_PIDS }$_l1_pid"
+    (
+      set -eu
+      TMP_DIR="$_lane2_dir"
+      export PION_CACHE_DIR="$_lane2_dir/cas"
+      p118_bench_one bytecode_vm
+    ) >"$FIX_DIR/lane2.log" 2>&1 &
+    _l2_pid=$!
+    _P118_PIDS="${_P118_PIDS:+$_P118_PIDS }$_l2_pid"
+    _l3_dir="$FIX_DIR/l3"
+    mkdir -p "$_l3_dir/cas"
+    (
+      set -eu
+      TMP_DIR="$_l3_dir"
+      export PION_CACHE_DIR="$_l3_dir/cas"
+      p118_bench_one fannkuchredux
+    ) >"$FIX_DIR/lane3.log" 2>&1 &
+    _l3_pid=$!
+    _P118_PIDS="${_P118_PIDS:+$_P118_PIDS }$_l3_pid"
+    _rc1=0; _rc2=0; _rc3=0
+    wait "$_l1_pid" || _rc1=$?
+    wait "$_l2_pid" || _rc2=$?
+    wait "$_l3_pid" || _rc3=$?
+    _P118_PIDS="$_SAN_BUILD_PID"
+    cat "$FIX_DIR/lane1.log" "$FIX_DIR/lane2.log" "$FIX_DIR/lane3.log"
+    [ "$_rc1" -eq 0 ] && [ "$_rc2" -eq 0 ] && [ "$_rc3" -eq 0 ] || fail "parallel lanes failed (l1=$_rc1 l2=$_rc2 l3=$_rc3)"
+  else
+    (
+      set -eu
+      TMP_DIR="$_lane1_dir"
+      export PION_CACHE_DIR="$_lane1_dir/cas"
+      p118_cross_1ab
+    ) >"$FIX_DIR/lane1.log" 2>&1 &
+    _l1_pid=$!
+    _P118_PIDS="${_P118_PIDS:+$_P118_PIDS }$_l1_pid"
+    (
+      set -eu
+      TMP_DIR="$_lane2_dir"
+      export PION_CACHE_DIR="$_lane2_dir/cas"
+      p118_bench_one bytecode_vm
+      p118_bench_one fannkuchredux
+    ) >"$FIX_DIR/lane2.log" 2>&1 &
+    _l2_pid=$!
+    _P118_PIDS="${_P118_PIDS:+$_P118_PIDS }$_l2_pid"
+    _rc1=0; _rc2=0
+    wait "$_l1_pid" || _rc1=$?
+    wait "$_l2_pid" || _rc2=$?
+    _P118_PIDS="$_SAN_BUILD_PID"
+    cat "$FIX_DIR/lane1.log" "$FIX_DIR/lane2.log"
+    [ "$_rc1" -eq 0 ] && [ "$_rc2" -eq 0 ] || fail "parallel offload lanes failed (l1=$_rc1 l2=$_rc2)"
+  fi
+}
+
+p118_run_all
 
 if [ "$CROSS" = 1 ]; then
 # 4. ASan + UBSan QBE (bounded parallel replay).
-SAN_QBE=""
-if [ -n "${PION_QBE_SAN:-}" ] && [ -x "$PION_QBE_SAN" ]; then
-  SAN_QBE="$PION_QBE_SAN"
-else
-  SAN_RC=0
-  CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-qbe-san.sh" "$FIX_DIR/sanq" || SAN_RC=$?
+if [ -n "$_SAN_BUILD_PID" ]; then
+  _san_wait_rc=0
+  wait "$_SAN_BUILD_PID" || _san_wait_rc=$?
+  _SAN_BUILD_PID=""
+  _P118_PIDS=""
+  SAN_RC="$(cat "$FIX_DIR/san_build.rc" 2>/dev/null || echo "$_san_wait_rc")"
   if [ "$SAN_RC" -eq 0 ]; then
     SAN_QBE="$FIX_DIR/sanq/qbe"
   elif [ "$SAN_RC" -ne 77 ]; then
+    [ -f "$FIX_DIR/san_build.log" ] && cat "$FIX_DIR/san_build.log" >&2
     fail "ASan+UBSan QBE build failed (exit $SAN_RC)"
   fi
 fi

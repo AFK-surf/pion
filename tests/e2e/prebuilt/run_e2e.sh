@@ -328,16 +328,25 @@ chmod +x "$W/noxz/xz"
 out() { nocurl "$PIONC" build --no-provenance "$W/app" -o "$W/out/$1/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "build $1"; }; }
 
 FIX_DIR="$TMP_DIR"
+pb_copy_tree() {
+  rm -rf "$2"
+  cp -cR "$1" "$2" 2>/dev/null && return 0
+  rm -rf "$2"
+  cp -R --reflink=auto "$1" "$2" 2>/dev/null && return 0
+  rm -rf "$2"
+  cp -R "$1" "$2"
+}
 setup_half() {
   if [ "$TMP_DIR" = "$FIX_DIR" ]; then
     TMP_DIR="$FIX_DIR/half_$1"
     mkdir -p "$TMP_DIR/cas"
     export PION_CACHE_DIR="$TMP_DIR/cas"
   fi
+  mkdir -p "$TMP_DIR"
   W="$TMP_DIR/w"
   P="$W/pk"
   S="$W/st/zv-1.2"
-  cp -R "$FIX_DIR/w" "$W"
+  pb_copy_tree "$FIX_DIR/w" "$W"
   cp "$FIX_DIR/full.txz" "$FIX_DIR/stat.tgz" "$FIX_DIR/flat.tgz" "$FIX_DIR/half.txz" "$FIX_DIR/sum.txz" "$FIX_DIR/x86.txz" "$TMP_DIR/"
   if [ "$WIN" = 1 ]; then
     URL="file:///$(cygpath -m "$TMP_DIR")"
@@ -356,8 +365,8 @@ bad() { # <what> <needle>...: the build fails and says so
   has "$err" "$_w" "$@"
 }
 
-prebuilt_core_cases() (
-  setup_half core
+prebuilt_core_1() (
+  setup_half core1
 echo "[1/6] who takes effect"
 app_toml ""
 lib_toml ""
@@ -398,7 +407,10 @@ prebuilt = \"none\"
 [link.dep.zl.$HOST]
 prebuilt = \"flat\""
 [ "$("$PIONC" run "$W/app" 2> "$W/log")" = 1009 ] || { cat "$W/log" >&2; fail "the exact target does not win over the plain section, or an archive of one file"; }
+)
 
+prebuilt_core_2() (
+  setup_half core2
 echo "[2/6] build, run and test"
 section_into _s_full full "$HOST" full.txz "$FULL"
 lib_toml "$LIBS
@@ -645,7 +657,10 @@ $SHIP" ] || fail "bundle: $(find "$B")"
   codesign -f -s - "$W/out/T.app" 2> "$W/log" && codesign --verify --strict "$W/out/T.app" 2>> "$W/log" || { cat "$W/log" >&2; fail "codesign"; }
   [ "$("$B/MacOS/app")" = 1007 ] || fail "the signed bundle does not run"
 fi
+)
 
+prebuilt_core_356() (
+  setup_half core356
 echo "[3/6] objects"
 section_into _s_stat stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a
 lib_toml "$LIBS
@@ -775,8 +790,8 @@ EOF
 fi
 )
 
-prebuilt_error_cases() (
-  setup_half err
+prebuilt_err_early() (
+  setup_half err_early
   section_into _s_stat stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a
   lib_toml "$LIBS
 $_s_stat"
@@ -947,6 +962,13 @@ sha256 = \"$Z\""
   [ "$(grep -A1 '^--proto-redir$' "$W/curl.args" | tail -n 1)" = "=https" ] || fail "curl may follow a redirect to http"
   [ "$(grep -A1 '^--speed-time$' "$W/curl.args" | tail -n 1)" = 20 ] || fail "curl may wait for ever"
   [ "$(grep -A1 '^--connect-timeout$' "$W/curl.args" | tail -n 1)" = 10 ] || fail "curl may wait long for a connection"
+fi
+)
+
+prebuilt_net() (
+  setup_half err_net
+  Z="$(printf '%064d' 0)"
+  if [ $WIN = 0 ]; then
   # The network, played by a server: its answer goes by the first directory of
   # the address, and by how often that address was asked. A mirror reaches it.
   echo "  a download that breaks off, a mirror"
@@ -999,7 +1021,7 @@ EOF
   mkfifo "$W/port"
   python3 -S "$W/net.py" "$TMP_DIR/full.txz" "$W/net.log" "$W/port" &
   NET=$!
-  trap 'kill $NET 2> /dev/null || true' EXIT
+  trap 'kill "$NET" 2> /dev/null || true; wait "$NET" 2> /dev/null || true' EXIT
   read -r port < "$W/port"
   net() { # <kind>: the package at an address of that kind, which nothing else asks
     lib_toml "$LIBS
@@ -1023,13 +1045,13 @@ sha256 = \"${2:-$FULL}\""
   choose full
   PART="$PION_CACHE_DIR/prebuilt/$FULL.part"
   HALF=$(($(wc -c < "$TMP_DIR/full.txz") / 2))
-  export no_proxy=127.0.0.1 PION_PREBUILT_MIRROR="http://127.0.0.1:$port"
+  export no_proxy=127.0.0.1 PION_PREBUILT_MIRROR="http://127.0.0.1:$port" PION_TEST_PREBUILT_RETRY_MS=0
   net cut
   comes "cut half way"
   asked "cut half way" "/cut/v1/zv.tgz 1 -" "/cut/v1/zv.tgz 2 bytes=$HALF-"
   has "$(cat "$W/log")" "cut half way" "from http://127.0.0.1:$port/cut/v1/zv.tgz" "broke off"
   net busy
-  (export PION_TEST_PREBUILT_RETRY_MS=0; comes "a server that is busy")
+  comes "a server that is busy"
   asked "a server that is busy" "/busy/v1/zv.tgz 1 -" "/busy/v1/zv.tgz 2 -" "/busy/v1/zv.tgz 3 -"
   # A server that cannot go on, and one that had another file the first time.
   for k in whole other; do
@@ -1039,7 +1061,7 @@ sha256 = \"${2:-$FULL}\""
   done
   # Given up: what came stays, and the next build goes on there.
   net stop
-  (export PION_TEST_PREBUILT_RETRY_MS=0; bad "a network that stays away" 'error[E_PREBUILT_FETCH]' "/stop/v1/zv.tgz" "curl exit code" "the next build goes on after")
+  bad "a network that stays away" 'error[E_PREBUILT_FETCH]' "/stop/v1/zv.tgz" "curl exit code" "the next build goes on after"
   [ "$(wc -c < "$PART" | tr -d ' ')" = $HALF ] || fail "a network that stays away: nothing was kept"
   comes "the build after that"
   [ "$(tail -n 1 "$W/net.log")" = "/stop/v1/zv.tgz 6 bytes=$HALF-" ] || fail "the build after that: $(cat "$W/net.log")"
@@ -1092,10 +1114,16 @@ sha256 = \"${2:-$FULL}\""
   net plain
   PION_PREBUILT_MIRROR="mirror.example"
   bad "a mirror without https://" 'error[E_PREBUILT_FETCH]' "PION_PREBUILT_MIRROR has to begin with https://"
-  unset PION_PREBUILT_MIRROR no_proxy
-  kill $NET
+  unset PION_PREBUILT_MIRROR no_proxy PION_TEST_PREBUILT_RETRY_MS
+  kill "$NET" 2> /dev/null || true
+  wait "$NET" 2> /dev/null || true
   trap - EXIT
 fi
+)
+
+prebuilt_err_archive() (
+  setup_half err_arc
+  Z="$(printf '%064d' 0)"
 # --- what an archive may not do, for a program that uses the library itself
 # (`app`) or gets it through another package (`far`) ---
 wf > "$W/mid/pion.toml" <<'EOF'
@@ -1316,14 +1344,14 @@ fi
 
 )
 
-run_groups() {
+run_lanes() {
   _rg_suite="$1"
   shift
   if [ -n "${PION_E2E_GROUP_JOBS:-}" ]; then
     _rg_max="$PION_E2E_GROUP_JOBS"
   elif [ "$(uname -s)" = Darwin ]; then
     _rg_cpus="$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)"
-    _rg_max=2
+    _rg_max=3
     [ "$_rg_cpus" -lt "$_rg_max" ] && _rg_max="$_rg_cpus"
   else
     _rg_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
@@ -1332,20 +1360,22 @@ run_groups() {
   fi
   [ "$_rg_max" -ge 1 ] || _rg_max=1
   if [ "$_rg_max" -eq 1 ]; then
-    for _rg_fn in "$@"; do
-      _rg_dir="$TMP_DIR/grp_${_rg_fn}"
-      mkdir -p "$_rg_dir/cas"
-      (
-        TMP_DIR="$_rg_dir"
-        export PION_CACHE_DIR="$_rg_dir/cas"
-        "$_rg_fn"
-      )
+    _rg_cas="$TMP_DIR/serial_cas"
+    mkdir -p "$_rg_cas"
+    for _lane in "$@"; do
+      for _rg_fn in $_lane; do
+        _rg_dir="$TMP_DIR/grp_${_rg_fn}"
+        (
+          TMP_DIR="$_rg_dir"
+          export PION_CACHE_DIR="$_rg_cas"
+          "$_rg_fn"
+        )
+      done
     done
     return 0
   fi
   _rg_pids=""
   _rg_names=""
-  _rg_running=0
   _rg_rc=0
   _rg_cleanup() {
     for _p in $_rg_pids; do
@@ -1357,56 +1387,62 @@ run_groups() {
   }
   trap '_rg_cleanup; rm -rf "$TMP_DIR"' EXIT
   trap '_rg_cleanup; exit 1' HUP INT TERM
-  _rg_reap_one() {
-    set -- $_rg_pids
-    _r_pid="$1"
-    shift
-    _rg_pids="$*"
-    set -- $_rg_names
-    _r_name="$1"
-    shift
-    _rg_names="$*"
-    _r_st=0
-    wait "$_r_pid" || _r_st=$?
-    _rg_running=$((_rg_running - 1))
-    if [ -f "$TMP_DIR/grp_${_r_name}.log" ]; then
-      cat "$TMP_DIR/grp_${_r_name}.log"
-    fi
-    _r_code="$(cat "$TMP_DIR/grp_${_r_name}.rc" 2>/dev/null || echo missing)"
-    if [ "$_r_st" -ne 0 ] || [ "$_r_code" != "0" ]; then
-      echo "FAIL: $_rg_suite group $_r_name (wait=$_r_st, status=$_r_code)" >&2
-      _rg_rc=1
-    fi
-  }
-  for _rg_fn in "$@"; do
-    while [ "$_rg_running" -ge "$_rg_max" ]; do
-      _rg_reap_one
-    done
-    _rg_dir="$TMP_DIR/grp_${_rg_fn}"
-    mkdir -p "$_rg_dir/cas"
+  _rg_idx=0
+  for _lane in "$@"; do
+    _rg_idx=$((_rg_idx + 1))
+    _rg_lfile="$TMP_DIR/lane_${_rg_idx}.log"
+    _rg_rfile="$TMP_DIR/lane_${_rg_idx}.rc"
+    _rg_cas="$TMP_DIR/lane_${_rg_idx}_cas"
+    mkdir -p "$_rg_cas"
     (
       set -eu
       _grc=0
       (
-        TMP_DIR="$_rg_dir"
-        export PION_CACHE_DIR="$_rg_dir/cas"
-        "$_rg_fn"
-      ) >"$TMP_DIR/grp_${_rg_fn}.log" 2>&1 || _grc=$?
-      echo "$_grc" >"$TMP_DIR/grp_${_rg_fn}.rc"
+        for _rg_fn in $_lane; do
+          _rg_dir="$TMP_DIR/grp_${_rg_fn}"
+          (
+            TMP_DIR="$_rg_dir"
+            export PION_CACHE_DIR="$_rg_cas"
+            "$_rg_fn"
+          )
+        done
+      ) >"$_rg_lfile" 2>&1 || _grc=$?
+      echo "$_grc" >"$_rg_rfile"
       exit "$_grc"
     ) &
     _rg_pids="${_rg_pids:+$_rg_pids }$!"
-    _rg_names="${_rg_names:+$_rg_names }$_rg_fn"
-    _rg_running=$((_rg_running + 1))
+    _rg_names="${_rg_names:+$_rg_names }$_rg_idx"
   done
-  while [ "$_rg_running" -gt 0 ]; do
-    _rg_reap_one
+  for _r_name in $_rg_names; do
+    set -- $_rg_pids
+    _r_pid="$1"
+    shift
+    _rg_pids="$*"
+    _r_st=0
+    wait "$_r_pid" || _r_st=$?
+    if [ -f "$TMP_DIR/lane_${_r_name}.log" ]; then
+      cat "$TMP_DIR/lane_${_r_name}.log"
+    fi
+    _r_code="$(cat "$TMP_DIR/lane_${_r_name}.rc" 2>/dev/null || echo missing)"
+    if [ "$_r_st" -ne 0 ] || [ "$_r_code" != "0" ]; then
+      echo "FAIL: $_rg_suite lane $_r_name (wait=$_r_st, status=$_r_code)" >&2
+      _rg_rc=1
+    fi
   done
   trap 'rm -rf "$TMP_DIR"' EXIT
   trap - HUP INT TERM
   return "$_rg_rc"
 }
 
-run_groups prebuilt prebuilt_core_cases prebuilt_error_cases
+if [ "$(uname -s)" = Darwin ] && [ "${PION_E2E_GROUP_JOBS:-3}" -ge 3 ] && [ "$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)" -ge 3 ]; then
+  run_lanes prebuilt \
+    "prebuilt_core_1 prebuilt_core_2" \
+    "prebuilt_core_356 prebuilt_err_early prebuilt_err_archive" \
+    "prebuilt_net"
+else
+  run_lanes prebuilt \
+    "prebuilt_core_1 prebuilt_core_2 prebuilt_core_356" \
+    "prebuilt_err_early prebuilt_err_archive prebuilt_net"
+fi
 
 echo "PASS: prebuilt native libraries"
