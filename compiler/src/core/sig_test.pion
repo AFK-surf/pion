@@ -4193,4 +4193,104 @@ test "const_init_order: labeled/optional params and positional call-mode slot ma
   assert_const_plan_case("callsite_write_fnval_label_cycle", "let A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn put(f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit { a[0] = f }\nfn outer(x : () -> Int) -> Int { let a = [safe]; let r = put; r(x, safe, a); a[0]() }\n", true, "")
   assert_const_plan_case("callsite_write_trait_pos_label_no_false_cycle", "trait Put { fn put(self : Self, f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit }\nstruct S { n : Int }\nimpl Put for S { fn put(self : S, f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit { a[0] = g } }\nlet A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn outer(x : () -> Int) -> Int { let a = [safe]; let s = S::{ n: 0 }; s.put(x, safe, a); a[0]() }\n", false, "A")
   assert_const_plan_case("callsite_write_trait_pos_label_cycle", "trait Put { fn put(self : Self, f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit }\nstruct S { n : Int }\nimpl Put for S { fn put(self : S, f~ : () -> Int, g : () -> Int, a : Array[() -> Int]) -> Unit { a[0] = f } }\nlet A : Int = outer(read)\nfn read() -> Int { A }\nfn safe() -> Int { 1 }\nfn outer(x : () -> Int) -> Int { let a = [safe]; let s = S::{ n: 0 }; s.put(x, safe, a); a[0]() }\n", true, "")
+  // #1817 Part B: higher-order callback parameter flow (`alias_h`, `p21_array_method`, `fn_from_fn`) & negatives
+  let b5 = "let B : Array[Int] = [1, 2, 3, 4, 5]\n"
+  let id_fn = "fn id(x : Array[() -> Int], k : (Array[() -> Int]) -> Unit) -> Unit { k(x) }\n"
+  let go_ah = "fn go() -> Int { let ys : Array[() -> Int] = []; let mut r = 0; id(ys, fn(zs) { zs.push(fn() -> Int { B.length() }); r = (ys[0])() }); r }\n"
+  assert_const_plan_case("partb_alias_h", "let A : Int = go()\n" + b5 + id_fn + go_ah, false, "B,A")
+  assert_const_plan_case("partb_alias_h_cycle", "let A : Int = go()\n" + id_fn + "fn go() -> Int { let ys : Array[() -> Int] = []; let mut r = 0; id(ys, fn(zs) { zs.push(fn() -> Int { A }); r = (ys[0])() }); r }\n", true, "")
+  assert_const_plan_case("partb_alias_h_cross_cycle", "let A : Int = go()\nlet B : Int = A + 1\n" + id_fn + "fn go() -> Int { let ys : Array[() -> Int] = []; let mut r = 0; id(ys, fn(zs) { zs.push(fn() -> Int { B }); r = (ys[0])() }); r }\n", true, "")
+  assert_const_plan_case("partb_alias_h_2hop", "let A : Int = go()\n" + b5 + id_fn + "fn id2(x : Array[() -> Int], k : (Array[() -> Int]) -> Unit) -> Unit { id(x, k) }\nfn go() -> Int { let ys : Array[() -> Int] = []; let mut r = 0; id2(ys, fn(zs) { zs.push(fn() -> Int { B.length() }); r = (ys[0])() }); r }\n", false, "B,A")
+  assert_const_plan_case("partb_alias_h_local_alias", "let A : Int = go()\n" + b5 + "fn id(x : Array[() -> Int], k : (Array[() -> Int]) -> Unit) -> Unit { let f = k; f(x) }\n" + go_ah, false, "B,A")
+  assert_const_plan_case("partb_alias_h_via_closure", "let A : Int = go()\n" + b5 + "fn id(x : Array[() -> Int], k : (Array[() -> Int]) -> Unit) -> Unit { let c = fn() -> Unit { k(x) }; c() }\n" + go_ah, false, "B,A")
+  assert_const_plan_case("partb_alias_h_labeled", "let A : Int = go()\n" + b5 + "fn id(x : Array[() -> Int], k~ : (Array[() -> Int]) -> Unit) -> Unit { k(x) }\nfn go() -> Int { let ys : Array[() -> Int] = []; let mut r = 0; id(ys, k=fn(zs) { zs.push(fn() -> Int { B.length() }); r = (ys[0])() }); r }\n", false, "B,A")
+  assert_const_plan_case("partb_alias_h_in_const", "let A : Int = { let ys : Array[() -> Int] = []; let mut r = 0; id(ys, fn(zs) { zs.push(fn() -> Int { B.length() }); r = (ys[0])() }); r }\n" + b5 + id_fn, false, "B,A")
+  assert_const_plan_case("partb_alias_h_fn_fwd", "let A : Int = go()\n" + b5 + "fn idf(x : () -> Int, k : (() -> Int) -> Unit) -> Unit { k(x) }\nfn go() -> Int { let mut r = 0; idf(fn() -> Int { B.length() }, fn(f) { r = f() }); r }\n", false, "B,A")
+  assert_const_plan_case("partb_alias_h_fn_fwd_unused", "let A : Int = go()\nfn idf(x : () -> Int, k : (() -> Int) -> Unit) -> Unit { k(x) }\nfn go() -> Int { idf(fn() -> Int { A }, fn(_f) { () }); 0 }\n", false, "A")
+  assert_const_plan_case("partb_p17_disjoint_array", "let A : Int = go()\n" + id_fn + "fn go() -> Int { let ys : Array[() -> Int] = []; let ws : Array[() -> Int] = []; ws.push(fn() -> Int { 5 }); id(ys, fn(zs) { zs.push(fn() -> Int { A }) }); (ws[0])() }\n", false, "A")
+  assert_const_plan_case("partb_p18_idle_alias", "let A : Int = go()\n" + id_fn + "fn go() -> Int { let ys : Array[() -> Int] = []; id(ys, fn(zs) { zs.push(fn() -> Int { A }) }); 0 }\n", false, "A")
+  assert_const_plan_case("partb_p21_array_method", "let A : Int = go()\nlet B : Array[Int] = mk()\nfn mk() -> Array[Int] { [1,2,3,4,5] }\nfn read() -> Int { B.length() }\nstruct S { x : Int }\nfn hit(z : Array[() -> Int]) -> Unit { z.push(read) }\nfn S::id(self : S, w? : Int, a~ : Int=2, x : Array[() -> Int], k : (Array[() -> Int]) -> Unit) -> Unit { k(x) }\nfn go() -> Int { let y : Array[() -> Int] = []; S::{ x:1 }.id(y, a=3, hit); (y[0])() }\n", false, "B,A")
+  let fff_h = "fn read_b() -> Int { B.length() }\nfn reader() -> () -> Int { read_b }\nfn give(g : () -> () -> Int, k : (() -> Int) -> Unit) -> Unit { k(g()) }\n"
+  assert_const_plan_case("partb_fn_from_fn", "let A : Int = go()\n" + b5 + fff_h + "fn go() -> Int { let mut r = 0; give(reader, fn(h) { r = h() }); r }\n", false, "B,A")
+  assert_const_plan_case("partb_fff_cycle", "let A : Int = go()\nfn read_a() -> Int { A }\nfn reader() -> () -> Int { read_a }\nfn give(g : () -> () -> Int, k : (() -> Int) -> Unit) -> Unit { k(g()) }\nfn go() -> Int { let mut r = 0; give(reader, fn(h) { r = h() }); r }\n", true, "")
+  assert_const_plan_case("partb_fff_2hop", "let A : Int = go()\n" + b5 + fff_h + "fn give2(g : () -> () -> Int, k : (() -> Int) -> Unit) -> Unit { give(g, k) }\nfn go() -> Int { let mut r = 0; give2(reader, fn(h) { r = h() }); r }\n", false, "B,A")
+  assert_const_plan_case("partb_fff_deep", "let A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn reader() -> () -> Int { read_b }\nfn reader2() -> () -> () -> Int { reader }\nfn give(g : () -> () -> () -> Int, k : (() -> Int) -> Unit) -> Unit { k((g())()) }\nfn go() -> Int { let mut r = 0; give(reader2, fn(h) { r = h() }); r }\n", false, "B,A")
+  assert_const_plan_case("partb_fff_generic", "let A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn reader() -> () -> Int { read_b }\nfn give_g[R](g : () -> R, k : (R) -> Unit) -> Unit { k(g()) }\nfn go() -> Int { let mut r = 0; give_g(reader, fn(h) { r = h() }); r }\n", false, "B,A")
+  assert_const_plan_case("partb_fff_in_const", "let A : Int = { let mut r = 0; give(reader, fn(h) { r = h() }); r }\n" + b5 + fff_h, false, "B,A")
+  assert_const_plan_case("partb_fff_nested_fn_ret", "let A : Int = go()\n" + b5 + fff_h + "fn apply(k : (() -> Int) -> Unit) -> Unit { give(reader, k) }\nfn go() -> Int { let mut r = 0; apply(fn(h) { r = h() }); r }\n", false, "B,A")
+  assert_const_plan_case("partb_fff_unused_cb", "let A : Int = go()\nfn read_a() -> Int { A }\nfn reader() -> () -> Int { read_a }\nfn give(g : () -> () -> Int, k : (() -> Int) -> Unit) -> Unit { k(g()) }\nfn go() -> Int { give(reader, fn(_h) { () }); 0 }\n", false, "A")
+}
+
+///|
+fn assert_const_plan_xpkg(
+  name : String,
+  lib_src : String,
+  app_src : String,
+  expect_cycle : Bool,
+  expect_order : String,
+) -> Unit {
+  let dep_cr = check_source_files_with_imports("xlib", ["lib.pion"], [lib_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, name + " lib: " + check_result_to_json(dep_cr.diagnostics))
+  let cr = check_source_files_with_imports("xapp", ["main.pion"], [app_src], [ImportedPkg::{ name: "xlib", tc: dep_cr.tc }], false)
+  let full = compute_const_init_plan_from_pkg_tc_full(cr.pkg, cr.tc)
+  let dem = compute_const_init_plan_from_pkg_tc_with_stats(cr.pkg, cr.tc)
+  assert_true(sig_const_init_plans_equal(full, dem.plan), name + ": demand != full")
+  if expect_cycle {
+    assert_true(full.has_cycle, name + ": expected cycle, got order=" + full.order.join(","))
+    let mut has_e = false
+    for d in cr.diagnostics { if d.code == "E_CONST_CYCLE" { has_e = true } }
+    assert_true(has_e, name + ": missing E_CONST_CYCLE")
+    return
+  }
+  assert_true(cr.diagnostics.length() == 0, name + ": " + check_result_to_json(cr.diagnostics))
+  assert_true(!full.has_cycle, name + ": unexpected cycle " + full.cycle_path.join("->"))
+  assert_eq(full.order.join(","), expect_order)
+}
+
+///|
+test "const_init_order: #1817 Part B R2 P0 and cross-package return flow" {
+  let b5 = "let B : Array[Int] = [1, 2, 3, 4, 5]\n"
+  // P0-1: positional cbarg slot encoding (@c*) with labeled params
+  assert_const_plan_case("r2_p0_1_use_f_cyc", "let A : Int = go()\nfn read_a() -> Int { A }\nfn use_f(f~ : () -> Int) -> Int { f() }\nfn id_f(x : () -> Int, k : (() -> Int) -> Int) -> Int { k(x) }\nfn go() -> Int { id_f(read_a, use_f) }\n", true, "")
+  assert_const_plan_case("r2_p0_1_use_f_b", "let A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn use_f(f~ : () -> Int) -> Int { f() }\nfn id_f(x : () -> Int, k : (() -> Int) -> Int) -> Int { k(x) }\nfn go() -> Int { id_f(read_b, use_f) }\n", false, "B,A")
+  assert_const_plan_case("r2_p0_1_pick_f_cyc", "let A : Int = go()\nfn read_a() -> Int { A }\nfn safe() -> Int { 1 }\nfn pick(f~ : () -> Int, g : () -> Int) -> Int { f() }\nfn id2(x : () -> Int, y : () -> Int, k : (() -> Int, () -> Int) -> Int) -> Int { k(x, y) }\nfn go() -> Int { id2(read_a, safe, pick) }\n", true, "")
+  assert_const_plan_case("r2_p0_1_pick_g_no_false", "let A : Int = go()\nfn read_a() -> Int { A }\nfn safe() -> Int { 1 }\nfn pick(f~ : () -> Int, g : () -> Int) -> Int { g() }\nfn id2(x : () -> Int, y : () -> Int, k : (() -> Int, () -> Int) -> Int) -> Int { k(x, y) }\nfn go() -> Int { id2(read_a, safe, pick) }\n", false, "A")
+  // P0-2: local closure var and mixed mutable param alias not skipped under cbarg_k
+  assert_const_plan_case("r2_p0_2_local_clo_cyc", "let A : Int = go()\nfn idf(x : () -> Int, k : (() -> Int) -> Unit) -> Unit { k(x) }\nfn go() -> Int { let c = fn() -> Int { A }; let mut r = 0; idf(c, fn(f) { r = f() }); r }\n", true, "")
+  assert_const_plan_case("r2_p0_2_local_clo_b", "let A : Int = go()\n" + b5 + "fn idf(x : () -> Int, k : (() -> Int) -> Unit) -> Unit { k(x) }\nfn go() -> Int { let c = fn() -> Int { B.length() }; let mut r = 0; idf(c, fn(f) { r = f() }); r }\n", false, "B,A")
+  assert_const_plan_case("r2_p0_2_pair_clo_cyc", "let A : Int = go()\nfn safe() -> Int { 1 }\nfn id2(x : () -> Int, c : () -> Int, k : (() -> Int, () -> Int) -> Unit) -> Unit { k(x, c) }\nfn go() -> Int { let c = fn() -> Int { A }; let mut r = 0; id2(safe, c, fn(_a, b) { r = b() }); r }\n", true, "")
+  assert_const_plan_case("r2_p0_2_mut_alias_cyc", "let A : Int = go(safe, true)\nfn safe() -> Int { 1 }\nfn read_a() -> Int { A }\nfn idf(x : () -> Int, k : (() -> Int) -> Unit) -> Unit { k(x) }\nfn go(p : () -> Int, flag : Bool) -> Int { let mut f = p; if flag { f = read_a }; let mut r = 0; idf(f, fn(g) { r = g() }); r }\n", true, "")
+  // P0-3 & P0-4: #fdef cbarg index stability under n_fns growth + depth-66 $ret_od: hub
+  let mut f66 = "fn d0() -> () -> Int { read_t }\n"
+  for i in 1..<67 { f66 = f66 + "fn d" + i.to_string() + "() -> () -> Int { d" + (i - 1).to_string() + "() }\n" }
+  let trig_od = "fn trig_od() -> Int { let mut g = fn() -> Int { 1 }; let mut i = 0; while i < 66 { g = fn() -> Int { g() }; i = i + 1 }; g() }\n"
+  assert_const_plan_case("r2_p0_3_fdef_od_order", "let A : Int = helper()\n" + b5 + "let C : Int = trig_od()\nfn read_b() -> Int { B.length() }\nfn id(x : Array[() -> Int], k : (Array[() -> Int]) -> Unit) -> Unit { k(x) }\nfn helper(v : Int = { let ys : Array[() -> Int] = []; let mut r = 0; id(ys, fn(zs) { zs.push(read_b); r = (ys[0])() }); r }) -> Int { v }\n" + trig_od, false, "B,A,C")
+  assert_const_plan_case("r2_p0_3_fdef_od_cyc", "let A : Int = helper()\nlet C : Int = trig_od()\nfn read_a() -> Int { A }\nfn id(x : Array[() -> Int], k : (Array[() -> Int]) -> Unit) -> Unit { k(x) }\nfn helper(v : Int = { let ys : Array[() -> Int] = []; let mut r = 0; id(ys, fn(zs) { zs.push(read_a); r = (ys[0])() }); r }) -> Int { v }\n" + trig_od, true, "")
+  assert_const_plan_case("r2_p0_4_od_d66_cyc", "let A : Int = go()\nfn read_t() -> Int { A }\n" + f66 + "fn call66(g : () -> () -> Int) -> Int { (g())() }\nfn idg(x : () -> () -> Int, k : (() -> () -> Int) -> Int) -> Int { k(x) }\nfn go() -> Int { idg(d66, call66) }\n", true, "")
+  assert_const_plan_case("r2_p0_4_od_d66_b", "let A : Int = go()\n" + b5 + "fn read_t() -> Int { B.length() }\n" + f66 + "fn call66(g : () -> () -> Int) -> Int { (g())() }\nfn idg(x : () -> () -> Int, k : (() -> () -> Int) -> Int) -> Int { k(x) }\nfn go() -> Int { idg(d66, call66) }\n", false, "B,A")
+  // P1-1: cross-package return flow (all 5 forms + m2 originals + cycle + negative)
+  let xlib =
+    #|pub struct S { pub x : Int }
+    #|pub fn call[X, E](f : () -> Result[X, E]) -> Result[X, E] { let v = f()?; Ok(v) }
+    #|pub fn call0[X](f : () -> X) -> X { let v = f(); v }
+    #|pub fn call1[X](f : () -> X) -> X { f() }
+    #|pub fn call2[X](f : () -> () -> X) -> X { (f())() }
+    #|pub fn S::call1[X](f : () -> X) -> X { f() }
+    #|pub fn S::mcall1[X](self : S, f : () -> X) -> X { let _ = self.x; f() }
+    #|pub let CALL1 : (() -> (() -> Int)) -> (() -> Int) = fn(f) { f() }
+  assert_const_plan_xpkg("r2_p1_m2_call1_mk1", xlib, "import \"xlib\"\nlet A : Int = go().unwrap_or(0)\n" + b5 + "fn read_b() -> Int { B.length() }\nfn mk1() -> Result[() -> Int, Int] { Ok(read_b) }\nfn go() -> Result[Int, Int] { let f = xlib::call1(mk1)?; Ok(f()) }\n", false, "B,A")
+  assert_const_plan_xpkg("r2_p1_m2_call_mk1_cyc", xlib, "import \"xlib\"\nlet A : Int = go().unwrap_or(0)\nfn read_a() -> Int { A }\nfn mk1() -> Result[() -> Int, Int] { Ok(read_a) }\nfn go() -> Result[Int, Int] { let f = xlib::call(mk1)?; Ok(f()) }\n", true, "")
+  assert_const_plan_xpkg("r2_p1_m2_call0_mk2", xlib, "import \"xlib\"\nlet A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn mk2() -> () -> Int { read_b }\nfn go() -> Int { let f = xlib::call0(mk2); f() }\n", false, "B,A")
+  assert_const_plan_xpkg("r2_p1_m2_unused_neg", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn mk2() -> () -> Int { read_a }\nfn go() -> Int { let _f = xlib::call1(mk2); 0 }\n", false, "A")
+  assert_const_plan_xpkg("r2_p1_assoc_b", xlib, "import \"xlib\"\nlet A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn mk2() -> () -> Int { read_b }\nfn go() -> Int { let f = xlib::S::call1(mk2); f() }\n", false, "B,A")
+  assert_const_plan_xpkg("r2_p1_assoc_cyc", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn mk2() -> () -> Int { read_a }\nfn go() -> Int { let f = xlib::S::call1(mk2); f() }\n", true, "")
+  assert_const_plan_xpkg("r2_p1_const_b", xlib, "import \"xlib\"\nlet A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn mk2() -> () -> Int { read_b }\nfn go() -> Int { let f = xlib::CALL1(mk2); f() }\n", false, "B,A")
+  assert_const_plan_xpkg("r2_p1_const_cyc", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn mk2() -> () -> Int { read_a }\nfn go() -> Int { let f = xlib::CALL1(mk2); f() }\n", true, "")
+  assert_const_plan_xpkg("r2_p1_method_b", xlib, "import \"xlib\"\nlet A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn mk2() -> () -> Int { read_b }\nfn go() -> Int { let f = xlib::S::{ x: 0 }.mcall1(mk2); f() }\n", false, "B,A")
+  assert_const_plan_xpkg("r2_p1_method_cyc", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn mk2() -> () -> Int { read_a }\nfn go() -> Int { let f = xlib::S::{ x: 0 }.mcall1(mk2); f() }\n", true, "")
+  assert_const_plan_xpkg("r2_p1_clo_cap_b", xlib, "import \"xlib\"\nlet A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn mk2() -> () -> Int { read_b }\nfn wrap_cb(f : () -> () -> Int) -> () -> Int { let c = fn() -> () -> Int { xlib::call1(f) }; c() }\nfn go() -> Int { let h = wrap_cb(mk2); h() }\n", false, "B,A")
+  assert_const_plan_xpkg("r2_p1_clo_cap_cyc", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn mk2() -> () -> Int { read_a }\nfn wrap_cb(f : () -> () -> Int) -> () -> Int { let c = fn() -> () -> Int { xlib::call1(f) }; c() }\nfn go() -> Int { let h = wrap_cb(mk2); h() }\n", true, "")
+  assert_const_plan_xpkg("r2_p1_call2_b", xlib, "import \"xlib\"\nlet A : Int = go()\n" + b5 + "fn read_b() -> Int { B.length() }\nfn mk2() -> () -> Int { read_b }\nfn mk3() -> () -> () -> Int { mk2 }\nfn go() -> Int { let f = xlib::call2(mk3); f() }\n", false, "B,A")
+  assert_const_plan_xpkg("r2_p1_call2_cyc", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn mk2() -> () -> Int { read_a }\nfn mk3() -> () -> () -> Int { mk2 }\nfn go() -> Int { let f = xlib::call2(mk3); f() }\n", true, "")
+  assert_const_plan_xpkg("r2_p1_call2_safe_neg", xlib, "import \"xlib\"\nlet A : Int = go()\nfn read_a() -> Int { A }\nfn safe() -> Int { 5 }\nfn mk_safe() -> () -> Int { let _unused = read_a; safe }\nfn mk3_safe() -> () -> () -> Int { mk_safe }\nfn go() -> Int { let f = xlib::call2(mk3_safe); f() }\n", false, "A")
 }
