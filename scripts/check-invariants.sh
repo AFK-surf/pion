@@ -149,6 +149,10 @@ HOTSPOT_LIMITS = {
 # (or pir_*/qbe*/llbc.pion/borrow_cert_bridge.pion). Any new or newly split file
 # exceeding MAX_UNGATED_NEW_FILE_LOC must be registered in HOTSPOT_LIMITS instead.
 MAX_UNGATED_NEW_FILE_LOC = 200
+# Aggregate ceilings for unregistered non-test compiler/src/{core,cli}/*.pion
+# micro-files (<= MAX_UNGATED_NEW_FILE_LOC and not in LEGACY_UNGATED_PION_FILES).
+MAX_UNGATED_MICRO_FILES = 53
+MAX_UNGATED_MICRO_LOC = 8700
 LEGACY_UNGATED_PION_FILES = frozenset({
     "cli/cache_bench_cmd.pion",
     "cli/cross.pion",
@@ -1475,11 +1479,16 @@ def check_ungated_new_files(
     file_locs: dict[str, int],
     present_subs: set[str],
     legacy: frozenset[str] = LEGACY_UNGATED_PION_FILES,
+    max_micro_files: int = MAX_UNGATED_MICRO_FILES,
+    max_micro_loc: int = MAX_UNGATED_MICRO_LOC,
 ) -> tuple[list[str], list[str]]:
     """Reject unregistered non-test compiler/src/{core,cli}/*.pion files over MAX_UNGATED_NEW_FILE_LOC,
+    cap the total count and LOC of unregistered <= MAX_UNGATED_NEW_FILE_LOC micro-files,
     and warn on stale LEGACY_UNGATED_PION_FILES entries (deleted, shrunk, or now budgeted)."""
     errs: list[str] = []
     warns: list[str] = []
+    micro_count = 0
+    micro_loc = 0
     for rel, n_loc in sorted(file_locs.items()):
         sub, fname = rel.split("/", 1)
         if not fname.endswith(".pion") or fname.endswith("_test.pion"):
@@ -1492,6 +1501,23 @@ def check_ungated_new_files(
                 f"(limit <= {MAX_UNGATED_NEW_FILE_LOC} for unregistered files); "
                 f"add it (or its family glob) to HOTSPOT_LIMITS in scripts/check-invariants.sh"
             )
+        else:
+            micro_count += 1
+            micro_loc += n_loc
+    if micro_count > max_micro_files:
+        errs.append(
+            f"[ungated-micro-budget] {micro_count} unregistered non-test micro-files "
+            f"(<= {MAX_UNGATED_NEW_FILE_LOC} LOC) in compiler/src/{{core,cli}} "
+            f"(limit <= {max_micro_files}); register the file/family in HOTSPOT_LIMITS "
+            f"or fold it into an existing budgeted module instead of splitting into <= {MAX_UNGATED_NEW_FILE_LOC}-LOC micro-files"
+        )
+    if micro_loc > max_micro_loc:
+        errs.append(
+            f"[ungated-micro-budget] {micro_loc} total LOC across {micro_count} unregistered "
+            f"non-test micro-files (<= {MAX_UNGATED_NEW_FILE_LOC} LOC) in compiler/src/{{core,cli}} "
+            f"(limit <= {max_micro_loc}); register the file/family in HOTSPOT_LIMITS "
+            f"or fold it into an existing budgeted module instead of splitting into <= {MAX_UNGATED_NEW_FILE_LOC}-LOC micro-files"
+        )
     for rel in sorted(legacy):
         sub, fname = rel.split("/", 1)
         if _is_loc_budgeted_pion(sub, fname):
@@ -1554,6 +1580,63 @@ def ungated_new_files_self_test() -> list[str]:
     )
     if len(got_warns) != len(want_warns) or any(not any(w in gw for gw in got_warns) for w in want_warns):
         errs.append(f"ungated new files self-test: unexpected stale warnings: {got_warns}")
+
+    # Micro-file aggregate budget boundary checks:
+    # Only unregistered non-test <= MAX_UNGATED_NEW_FILE_LOC files count.
+    micro_legacy = frozenset({"core/old_micro.pion", "cli/old_big.pion"})
+    micro_locs = {
+        "core/m1.pion": 150,
+        "cli/m2.pion": 200,
+        # Excluded: > MAX_UNGATED_NEW_FILE_LOC (handled by [ungated-new-file])
+        "core/over_new.pion": 201,
+        # Excluded: *_test.pion
+        "core/m_test.pion": 180,
+        "cli/m_test.pion": 180,
+        # Excluded: covered by HOTSPOT_LIMITS / pir_* / qbe* / llbc / borrow_cert_bridge
+        "core/region_micro.pion": 120,
+        "cli/unit_recs.pion": 120,
+        "core/pir_micro.pion": 120,
+        "core/qbe_micro.pion": 120,
+        "core/llbc.pion": 120,
+        "core/borrow_cert_bridge.pion": 120,
+        # Excluded: legacy
+        "core/old_micro.pion": 120,
+        "cli/old_big.pion": 250,
+    }
+    # Exact boundary: 2 micro-files, 350 LOC -> 0 [ungated-micro-budget] errors, 0 micro warnings.
+    m_errs, m_warns = check_ungated_new_files(
+        micro_locs, {"cli", "core"}, legacy=micro_legacy, max_micro_files=2, max_micro_loc=350
+    )
+    if any(e.startswith("[ungated-micro-budget]") for e in m_errs):
+        errs.append(f"ungated micro budget self-test: exact boundary failed: {m_errs}")
+    if any("[ungated-micro-budget]" in w for w in m_warns):
+        errs.append(f"ungated micro budget self-test: unexpected micro warning at boundary: {m_warns}")
+
+    # +1 micro-file (count=3 > 2, loc=351 <= 400) -> count error only.
+    m_plus_file = dict(micro_locs, **{"core/m3.pion": 1})
+    m_errs, _ = check_ungated_new_files(
+        m_plus_file, {"cli", "core"}, legacy=micro_legacy, max_micro_files=2, max_micro_loc=400
+    )
+    mb = [e for e in m_errs if e.startswith("[ungated-micro-budget]")]
+    if len(mb) != 1 or "3 unregistered non-test micro-files" not in mb[0] or "limit <= 2" not in mb[0]:
+        errs.append(f"ungated micro budget self-test: +1 file case unexpected errors: {m_errs}")
+
+    # Count within limit, +1 LOC (count=2 <= 2, loc=351 > 350) -> LOC error only.
+    m_plus_loc = dict(micro_locs, **{"core/m1.pion": 151})
+    m_errs, _ = check_ungated_new_files(
+        m_plus_loc, {"cli", "core"}, legacy=micro_legacy, max_micro_files=2, max_micro_loc=350
+    )
+    mb = [e for e in m_errs if e.startswith("[ungated-micro-budget]")]
+    if len(mb) != 1 or "351 total LOC" not in mb[0] or "limit <= 350" not in mb[0]:
+        errs.append(f"ungated micro budget self-test: +1 LOC case unexpected errors: {m_errs}")
+
+    # Both exceeded (count=3 > 2, loc=351 > 350) -> both errors.
+    m_errs, _ = check_ungated_new_files(
+        m_plus_file, {"cli", "core"}, legacy=micro_legacy, max_micro_files=2, max_micro_loc=350
+    )
+    mb = [e for e in m_errs if e.startswith("[ungated-micro-budget]")]
+    if len(mb) != 2:
+        errs.append(f"ungated micro budget self-test: both-exceeded case unexpected errors: {m_errs}")
     return errs
 
 
