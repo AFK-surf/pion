@@ -743,6 +743,14 @@ export function createPionRuntime(opts = {}) {
     const ni = Number(n);
     if (ni > 0) u8.copyWithin(Number(g64(pd + 16)) + Number(doff), pNum(srcData) + Number(so), pNum(srcData) + Number(so) + ni);
   }
+  function pion_bytes_fill(dstObj, dstOff, len, val) {
+    const doff = BigInt(dstOff), n = BigInt(len), pd = pNum(dstObj); sync();
+    const dl = pd ? g64(pd) : 0n;
+    if (!pd || n < 0n || doff < 0n || doff > dl || n > dl - doff) pion_panic_oob(doff < 0n ? doff : (n < 0n ? n : doff + n), dl);
+    if (g64(pd + 8) < 0n) pionDie("cannot mutate read-only mmap Bytes");
+    const ni = Number(n);
+    if (ni > 0) { const d = Number(g64(pd + 16)) + Number(doff); u8.fill(val & 0xff, d, d + ni); }
+  }
 
   function pion_strbuf_new(cap) {
     const c = Math.max(Number(cap), 64), o = pion_alloc_uninit(24, TAG_STRBUF, 0n), dp = rawAlloc(c), p = pNum(o);
@@ -1288,7 +1296,7 @@ export function createPionRuntime(opts = {}) {
       pion_str_starts_with, pion_str_ends_with, pion_str_contains, pion_str_index_of,
       pion_str_trim, pion_str_split, pion_str_replace, pion_str_to_bytes, pion_bytes_to_str,
       pion_bytes_new, pion_bytes_len, pion_bytes_get, pion_bytes_set,
-      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_to_imm, pion_bytes_take_imm, pion_bytes_copy_to_ptr, pion_bytes_blit,
+      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_to_imm, pion_bytes_take_imm, pion_bytes_copy_to_ptr, pion_bytes_blit, pion_bytes_fill,
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte, pion_strbuf_push_char,
       pion_strbuf_push_int, pion_strbuf_push_double, pion_strbuf_reset, pion_strbuf_to_str, pion_strbuf_to_bytes, pion_strbuf_take_bytes, pion_strbuf_push_buf,
       pion_arr_new, pion_arr_len, pion_arr_push, pion_arr_push_owned, pion_arr_push_flat_grow, pion_arr_get,

@@ -297,6 +297,10 @@ fn check_blit_and_copy() -> Unit {
   let empty_fa : FixedArray[Byte] = FixedArray::make(0, b'\x00')
   empty.copy_from_fixed_array(0, empty_fa, 0, 0)
   fb.copy_from_fixed_array(10, fa, 12, 0)
+  fb.fill(1, 3, b'Z')
+  fb.fill(10, 0, b'!')
+  empty.fill(0, 0, b'!')
+  must(fb.slice(0, 5).to_string() == "\x00ZZZ5", "Bytes::fill partial")
 
   // FixedArray::blit_to overlap right & left (memmove on Native + memory.copy on Wasm32)
   let fa_ov = FixedArray::makei(10, fn(i : Int) -> Byte { (48 + i).to_byte() })
@@ -642,6 +646,13 @@ fn case_copy_fa(ro_path : String) -> Unit {
   }
 }
 
+fn case_fill_ro(ro_path : String) -> Unit {
+  match fs_mmap_ro(ro_path) {
+    Ok(ro) => ro.fill(0, 4, b'A')
+    Err(e) => panic("mmap failed: " + e)
+  }
+}
+
 fn case_fill_rgba8_simd(ro_path : String) -> Unit {
   match fs_mmap_ro(ro_path) {
     Ok(ro) => simd_fill_rgba8_bytes(ro, 0, 0, 0U)
@@ -656,6 +667,7 @@ pub fn main(w : World) -> Int {
   if kind == "trap" { case_trap(ro_path) }
   else if kind == "write" { case_write(ro_path) }
   else if kind == "copy_fa" { case_copy_fa(ro_path) }
+  else if kind == "fill_ro" { case_fill_ro(ro_path) }
   else if kind == "fill_rgba8_simd" { case_fill_rgba8_simd(ro_path) }
   else { panic("unknown mmap case: " + kind) }
   0
@@ -664,7 +676,7 @@ EOF
 "$PIONC" build -o "$TMP_DIR/mmap_cases" "$TMP_DIR/mmap_cases.pion"
 
 MMAP_RC=0
-for kind in trap write copy_fa fill_rgba8_simd; do
+for kind in trap write copy_fa fill_ro fill_rgba8_simd; do
   set +e
   MERR="$("$TMP_DIR/mmap_cases" "$kind" "$RO_PATH" 2>&1)"
   MRC=$?
@@ -717,6 +729,10 @@ fn case_blit_imax() -> Unit { let a = Bytes::new(8); let b = Bytes::new(8); a.bl
 fn case_blit_dst_oob() -> Unit { let a = Bytes::new(8); let b = Bytes::new(4); a.blit_to(b, 0, 1, 4) }
 fn case_cstr_oob() -> Unit { let b = Bytes::new(8); b.copy_from_string(0, "abc", 1, 3) }
 fn case_cfa_oob() -> Unit { let b = Bytes::new(8); let a = FixedArray::make(3, b'x'); b.copy_from_fixed_array(0, a, 1, 3) }
+fn case_fill_neg_off() -> Unit { Bytes::new(8).fill(-1, 1, b'x') }
+fn case_fill_neg_len() -> Unit { Bytes::new(8).fill(0, -1, b'x') }
+fn case_fill_oob() -> Unit { Bytes::new(8).fill(5, 4, b'x') }
+fn case_fill_imax() -> Unit { Bytes::new(8).fill(4, 2147483647, b'x') }
 fn case_fa_blit_neg() -> Unit { let a = FixedArray::make(8, b'x'); a.blit_to(a, len=-1) }
 fn case_fa_blit_src_oob() -> Unit { let a = FixedArray::make(4, 0); let b = FixedArray::make(8, 0); a.blit_to(b, len=3, src_offset=2) }
 fn case_fa_blit_dst_oob() -> Unit { let a = FixedArray::make(8, 0); let b = FixedArray::make(4, 0); a.blit_to(b, len=3, dst_offset=2) }
@@ -735,6 +751,10 @@ pub fn main(w : World) -> Int {
   else if label == "blit_dst_oob" { case_blit_dst_oob() }
   else if label == "cstr_oob" { case_cstr_oob() }
   else if label == "cfa_oob" { case_cfa_oob() }
+  else if label == "fill_neg_off" { case_fill_neg_off() }
+  else if label == "fill_neg_len" { case_fill_neg_len() }
+  else if label == "fill_oob" { case_fill_oob() }
+  else if label == "fill_imax" { case_fill_imax() }
   else if label == "fa_blit_neg" { case_fa_blit_neg() }
   else if label == "fa_blit_src_oob" { case_fa_blit_src_oob() }
   else if label == "fa_blit_dst_oob" { case_fa_blit_dst_oob() }
@@ -744,7 +764,7 @@ pub fn main(w : World) -> Int {
 }
 EOF
 "$PIONC" build -o "$TMP_DIR/oob_cases" "$TMP_DIR/oob_cases.pion"
-OOB_LABELS="u16_neg u16_short u32_imax u64_tail f64_view_tail blit_neg_len blit_imax blit_dst_oob cstr_oob cfa_oob fa_blit_neg fa_blit_src_oob fa_blit_dst_oob simd_fill_bytes_oob"
+OOB_LABELS="u16_neg u16_short u32_imax u64_tail f64_view_tail blit_neg_len blit_imax blit_dst_oob cstr_oob cfa_oob fill_neg_off fill_neg_len fill_oob fill_imax fa_blit_neg fa_blit_src_oob fa_blit_dst_oob simd_fill_bytes_oob"
 for LABEL in $OOB_LABELS; do
   set +e
   NERR="$("$TMP_DIR/oob_cases" "$LABEL" 2>&1)"

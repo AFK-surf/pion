@@ -5894,6 +5894,11 @@ static void test_p22a_systems_io(int argc, char **argv) {
         assert(memcmp(z->data, src, (size_t)n) == 0);
         pion_bytes_blit(z->data, z->len, 0, z, 1, n - 1); /* overlapping: memmove semantics */
         assert(z->data[0] == src[0] && memcmp(z->data + 1, src, (size_t)(n - 1)) == 0);
+        pion_bytes_fill(z, 0, n, 0x15a);
+        for (int64_t i = 0; i < n; i++) assert(z->data[i] == 0x5a);
+        pion_bytes_fill(z, 17, 123, -1);
+        assert(z->data[16] == 0x5a && z->data[17] == 0xff && z->data[139] == 0xff && z->data[140] == 0x5a);
+        pion_bytes_fill(z, n, 0, 0x77);
         pion_bytes_copy_to_ptr(cat, n, out, n);
         assert(memcmp(out, src, (size_t)n) == 0);
         pion_rc_dec(cat);
@@ -5901,6 +5906,96 @@ static void test_p22a_systems_io(int argc, char **argv) {
         pion_rc_dec(z);
         free(out);
         free(src);
+    }
+
+    /* pion_bytes_fill: inline normal/partial/val-mask/zero-len, OOB, NULL, and read-only mmap trap */
+    {
+        PionBytes *bf = (PionBytes *)pion_bytes_new(10);
+        pion_bytes_fill(bf, 0, 10, 0x41);
+        assert(memcmp(bf->data, "AAAAAAAAAA", 10) == 0);
+        pion_bytes_fill(bf, 2, 5, 0x142);
+        assert(memcmp(bf->data, "AABBBBBAAA", 10) == 0);
+        pion_bytes_fill(bf, 10, 0, 0x58);
+        pion_bytes_fill(bf, 0, 0, 0x58);
+        assert(memcmp(bf->data, "AABBBBBAAA", 10) == 0);
+        PionBytes *be = (PionBytes *)pion_bytes_new(0);
+        pion_bytes_fill(be, 0, 0, 0x59);
+        assert(be->len == 0);
+#ifndef _WIN32
+        struct { void *p; int64_t off, len; const char *msg; } fill_cases[] = {
+            { bf, -1, 1, "out of bounds" },
+            { bf, 0, -1, "out of bounds" },
+            { bf, 11, 0, "out of bounds" },
+            { bf, 6, 5, "out of bounds" },
+            { bf, 4, INT64_MAX, "out of bounds" },
+            { bf, INT64_MAX, 1, "out of bounds" },
+            { be, 1, 0, "out of bounds" },
+            { NULL, 0, 0, "out of bounds" },
+        };
+        for (size_t ci = 0; ci < sizeof(fill_cases) / sizeof(fill_cases[0]); ci++) {
+            int ep[2];
+            assert(pipe(ep) == 0);
+            fflush(stdout);
+            fflush(stderr);
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                close(ep[0]);
+                if (dup2(ep[1], 2) < 0) _exit(90);
+                pion_bytes_fill(fill_cases[ci].p, fill_cases[ci].off, fill_cases[ci].len, 0x5a);
+                _exit(0);
+            }
+            close(ep[1]);
+            char eb[512];
+            size_t en = 0;
+            for (;;) {
+                ssize_t r = read(ep[0], eb + en, sizeof(eb) - 1 - en);
+                if (r > 0) { en += (size_t)r; if (en == sizeof(eb) - 1) break; }
+                else if (r < 0 && errno == EINTR) continue;
+                else break;
+            }
+            eb[en] = 0;
+            close(ep[0]);
+            int st = 0;
+            assert(waitpid(pid, &st, 0) == pid);
+            assert(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT && strstr(eb, fill_cases[ci].msg));
+        }
+        for (int big = 0; big < 2; big++) {
+            for (int flen = 0; flen < 2; flen++) {
+                PionBytes *ro = (PionBytes *)pion_bytes_new(big ? 8192 : 32);
+                ro->cap = -ro->len;
+                int ep[2];
+                assert(pipe(ep) == 0);
+                fflush(stdout);
+                fflush(stderr);
+                pid_t pid = fork();
+                assert(pid >= 0);
+                if (pid == 0) {
+                    close(ep[0]);
+                    if (dup2(ep[1], 2) < 0) _exit(90);
+                    pion_bytes_fill(ro, 0, flen ? 4 : 0, 0x5a);
+                    _exit(0);
+                }
+                close(ep[1]);
+                char eb[512];
+                size_t en = 0;
+                for (;;) {
+                    ssize_t r = read(ep[0], eb + en, sizeof(eb) - 1 - en);
+                    if (r > 0) { en += (size_t)r; if (en == sizeof(eb) - 1) break; }
+                    else if (r < 0 && errno == EINTR) continue;
+                    else break;
+                }
+                eb[en] = 0;
+                close(ep[0]);
+                int st = 0;
+                assert(waitpid(pid, &st, 0) == pid);
+                assert(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT && strstr(eb, "cannot mutate read-only mmap Bytes"));
+                pion_rc_dec(ro);
+            }
+        }
+#endif
+        pion_rc_dec(be);
+        pion_rc_dec(bf);
     }
 
     /* 2. fs_symlink / fs_lstat / fs_readlink / fs_chmod / fs_read_range_nofollow */

@@ -279,6 +279,7 @@ void*    pion_bytes_to_imm(void *b);
 void*    pion_bytes_take_imm(void *b);
 void     pion_bytes_copy_to_ptr(void *b_ptr, int64_t src_off, void *dst, int64_t len);
 void     pion_bytes_blit(const uint8_t *src_data, int64_t src_len, int64_t src_off, void *dst_ptr, int64_t dst_off, int64_t len);
+void     pion_bytes_fill(void *dst_ptr, int64_t dst_off, int64_t len, int32_t val);
 
 /* StringBuilder */
 void*    pion_strbuf_new(int64_t cap);
