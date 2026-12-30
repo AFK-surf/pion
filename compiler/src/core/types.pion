@@ -4880,101 +4880,6 @@ fn tc_is_infer_pending(tc : TypeChecker, sp : Span) -> Bool {
 }
 
 ///|
-/// Column just past a single-line expression, or -1 when it cannot be located
-/// exactly.
-fn expr_end_col(e : Expr) -> Int {
-  match e {
-    EInt(raw, sp)
-    | EInt64(raw, sp)
-    | EUInt(raw, sp)
-    | EUInt64(raw, sp)
-    | EDouble(raw, sp)
-    | EFloat(raw, sp)
-    | EIdent(raw, sp) =>
-      sp.col + raw.length()
-    EBool(b, sp) => sp.col + (if b { 4 } else { 5 })
-    EString(s, sp) => {
-      let mut i = 0
-      while i < s.length() {
-        let ch = str_code_at(s, i)
-        if ch == 34 || ch == 92 || ch == 10 || ch == 13 || ch == 9 || ch < 32 {
-          return -1
-        }
-        i = i + 1
-      }
-      sp.col + s.length() + 2
-    }
-    EChar(s, sp) => sp.col + s.length() + 2
-    EByte(s, sp) => sp.col + s.length() + 3
-    EUnit(sp) => sp.col + 2
-    EPath(q, m, sp) => if starts_with_str(q, "@") { -1 } else { sp.col + q.length() + 2 + m.length() }
-    EDotVariant(vname, args, sp) =>
-      if args.length() == 0 {
-        sp.col + 1 + vname.length()
-      } else {
-        -1
-      }
-    EField(obj, fname, sp) =>
-      if expr_span(obj).line == sp.line {
-        sp.col + 1 + fname.length()
-      } else {
-        -1
-      }
-    EUnary("await", _, sp) => sp.col + 6
-    EUnary(_, inner, sp) | EMove(inner, sp) | EBinary(_, _, inner, sp) =>
-      // An operand with operands of its own may be in parentheses, which are not in the tree.
-      if expr_span(inner).line == sp.line && !(inner is EBinary(_, _, _, _)) {
-        expr_end_col(inner)
-      } else {
-        -1
-      }
-    ETry(inner, sp) =>
-      if expr_span(inner).line == sp.line {
-        sp.col + 1
-      } else {
-        -1
-      }
-    EArrayLit(elems, sp) =>
-      if elems.length() == 0 {
-        sp.col + 2
-      } else {
-        let last = elems[elems.length() - 1]
-        if expr_span(last).line == sp.line {
-          let ec = expr_end_col(last)
-          if ec > 0 { ec + 1 } else { -1 }
-        } else {
-          -1
-        }
-      }
-    ECall(_, args, sp) =>
-      if args.length() == 0 {
-        sp.col + 2
-      } else {
-        let last = args[args.length() - 1]
-        if expr_span(last).line == sp.line {
-          let ec = expr_end_col(last)
-          if ec > 0 { ec + 1 } else { -1 }
-        } else {
-          -1
-        }
-      }
-    EMethodCall(_, mname, args, sp) =>
-      if args.length() == 0 {
-        sp.col + 1 + mname.length() + 2
-      } else {
-        let last = args[args.length() - 1]
-        if expr_span(last).line == sp.line {
-          let ec = expr_end_col(last)
-          if ec > 0 { ec + 1 } else { -1 }
-        } else {
-          -1
-        }
-      }
-    _ => -1
-  }
-}
-
-///|
 fn levenshtein_dist(a : String, b : String) -> Int {
   let m = a.length()
   let n = b.length()
@@ -9346,11 +9251,11 @@ fn check_method_call(
           let av = check_expr(tc, env, args[1], Some(vty))
           check_mutex_store(tc, env, obj, args[1], av)
           if !ty_compat(kty, ak) {
-            tc_err_ty(tc, env, args[0], "`Map::set` key type mismatch", kty, ak, "use a key of type `" + ty_to_string(kty) + "`", at=sp)
+            tc_err_ty(tc, env, args[0], "`Map::set` key type mismatch", kty, ak, "use a key of type `" + ty_to_string(kty) + "`")
             tc_key_source(tc, env, obj, ak, vty)
           }
           if !ty_compat(vty, av) {
-            tc_err_ty(tc, env, args[1], "`Map::set` value type mismatch", vty, av, "use a value of type `" + ty_to_string(vty) + "`", at=sp)
+            tc_err_ty(tc, env, args[1], "`Map::set` value type mismatch", vty, av, "use a value of type `" + ty_to_string(vty) + "`")
             tc_sources(tc, env, obj, TMap(kty, av))
           }
           if ty_has_unresolved(kty) || ty_has_unresolved(vty) {
@@ -9823,7 +9728,6 @@ fn check_method_call(
               i = i + 1
             }
             tc_args_wanted(tc, mark, minfo, 1, args)
-            tc_args_swapped(tc, mark, args)
             if minfo.param_tys.length() > 0 {
               let self_pty = minfo.param_tys[0]
               if !ty_compat(self_pty, recv_ty) ||
@@ -9908,6 +9812,7 @@ fn check_method_call(
             default_flags = res.from_default
             raw_indices = res.raw_idx
             opt_wrapped_flags = res.opt_wrapped
+            tc_edit_named(tc, env, call_diag_mark, sp, key, minfo.decl.params, minfo.param_tys, 1, args)
           } else if !takes_args(minfo.param_tys, 1, args) {
             ignore(tc_err_arity(tc, env, sp, "method `" + key + "`", key, minfo.decl.params, minfo.param_tys, args, offset=1, dot=true))
             resolved_args = []
@@ -10383,7 +10288,6 @@ fn check_method_call(
             }
           }
           tc_args_wanted(tc, call_diag_mark, minfo, 1, resolved_args)
-          tc_args_swapped(tc, call_diag_mark, args)
           tc_check_type_bounds(tc, env, minfo.decl, subst, sp)
           rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, sname + "::" + method_name)
           if has_qual_sep(sname) && qual_pair(sname).0 != tc.pkg_name { rm_set_flag(tc.resolved_method_calls, sp, RM_TAG_CALL_PKG) }
@@ -10496,7 +10400,6 @@ fn check_method_call(
                           "use a public method on `" + sname + "` instead",
                         )
                       }
-                      let mark = tc.diagnostics.length()
                       let mut ai = if args.length() == ptys.length() { 0 } else {
                         tc_err_arity(tc, env, sp, "field `" + sname + "." + method_name + "`", sname + "." + method_name, [], ptys, args, dot=true)
                       }
@@ -10512,7 +10415,6 @@ fn check_method_call(
                         }
                         ai = ai + 1
                       }
-                      tc_args_swapped(tc, mark, args)
                       match rty {
                         TNever => tc_mark_never_call(tc, sp)
                         _ => ()

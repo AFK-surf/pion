@@ -1,0 +1,159 @@
+///|
+// A call with two arguments in the place of each other. Whether they are is tried: the types that a call expects of a closure, or finds out
+// from the other arguments, are those of the call as it is.
+
+///|
+/// The call `e` was checked as `ty`, and what there is to say of it and its `args` begins at the `mark`-th report. If two of them do not fit,
+/// and the call is right once each stands where the other is, they are one mistake.
+fn tc_args_swapped(
+  tc : TypeChecker, env : Env, e : Expr, args : Array[Expr], expected : Option[Ty], mark : Int, ty : Ty, soft_exp~ : Bool,
+) -> Ty {
+  let ds = tc.diagnostics
+  // Nothing is tried in a trial.
+  if tc.retry_ob_depth > 0 { return ty }
+  let told = args_told(args, ds, mark)
+  let n = told.length()
+  // Where a function is wanted, the closure may stand where anything does.
+  for k, a in args { if (a is EClosure(_, _, _, _) || a is ENamedArg(_, _, EClosure(_, _, _, _), _)) && !told.contains(k) { told.push(k) } }
+  for i in 0..<n {
+    for j in (i + 1)..<told.length() {
+      let (x, y) = (told[i], told[j])
+      if i + j >= 8 { continue }
+      let (gives, found) = call_tried(tc, env, call_with(e, args_with(args, x, y)), expected, mark, soft_exp~)
+      if !swap_mends(args, ds, mark, x, y, found) { continue }
+      tc_err_swapped(tc, expr_span(e), args, mark, x, y, found)
+      return gives
+    }
+  }
+  ty
+}
+
+///|
+/// The `args` with the values of the `x`-th and the `y`-th in each other's place.
+fn args_with(args : Array[Expr], x : Int, y : Int) -> Array[Expr] {
+  let put = fn(at : Int, from : Int) -> Expr {
+    let value = match args[from] { ENamedArg(_, _, v, _) => v; a => a }
+    match args[at] { ENamedArg(n, opt, _, sp) => ENamedArg(n, opt, value, sp); _ => value }
+  }
+  let out = args.copy()
+  out[x] = put(x, y)
+  out[y] = put(y, x)
+  out
+}
+
+///|
+/// The call `e` with other `args`.
+fn call_with(e : Expr, args : Array[Expr]) -> Expr {
+  match e {
+    ECall(f, _, sp) => ECall(f, args, sp)
+    EMethodCall(obj, name, _, sp) => EMethodCall(obj, name, args, sp)
+    EDotVariant(name, _, sp) => EDotVariant(name, args, sp)
+    _ => e
+  }
+}
+
+///|
+/// Checks the call `e` as if it stood where one does that was told of from the `mark`-th report on: what it gives, and what is wrong with it.
+/// Nothing else that is found out stays. What was told does not count, for some things are told only once.
+fn call_tried(tc : TypeChecker, env : Env, e : Expr, expected : Option[Ty], mark : Int, soft_exp~ : Bool) -> (Ty, Array[Diagnostic]) {
+  let ds = tc.diagnostics
+  let told : Array[Diagnostic] = []
+  for k in mark..<ds.length() { told.push(ds[k]) }
+  ds.truncate(mark)
+  let own = Env::{ ..env, open_rets: [], move_fix_cands: None, region_st: None }
+  let (scope_live, types, analyze) = (tc.scope_live, tc.record_types, tc.record_analyze)
+  tc.record_types = false
+  tc.record_analyze = false
+  let m = tc_retry_mark(tc, own)
+  let gives = check_expr_inner(tc, own, e, expected, soft_exp~)
+  let found : Array[Diagnostic] = []
+  for k in mark..<ds.length() { found.push(ds[k]) }
+  tc_retry_undo(tc, own, m)
+  tc.scope_live = scope_live
+  tc.record_types = types
+  tc.record_analyze = analyze
+  ds.extend(told)
+  (gives, found)
+}
+
+///|
+/// Whether the `x`-th and the `y`-th of the `args` are wrong where they stand: of what was told of each from the `mark`-th report on, something is
+/// not in `found`, what is wrong once they stand in each other's place, and nothing new is told of them there.
+fn swap_mends(args : Array[Expr], ds : Array[Diagnostic], mark : Int, x : Int, y : Int, found : Array[Diagnostic]) -> Bool {
+  // What is wrong, and with which of the two. A `mut` is asked for by the place, so it may be missing before the one, and then before the other.
+  let wrong = fn(d : Diagnostic) -> String {
+    let k = reported_arg(args, d)
+    if k != x && k != y { "" } else if d.found.ends_with(" argument") { d.found } else { [k.to_string(), d.expected, d.found].join(" ") }
+  }
+  let before : Map[String, Bool] = Map([])
+  for i in mark..<ds.length() { before.set(wrong(ds[i]), true) }
+  let still : Map[String, Bool] = Map([])
+  for d in found {
+    let w = wrong(d)
+    if w == "" { continue }
+    if !before.contains(w) { return false }
+    still.set(w, true)
+  }
+  for k in [x, y] {
+    let mut stays = false
+    let mut gone = false
+    for i in mark..<ds.length() { if reported_arg(args, ds[i]) == k { if still.contains(wrong(ds[i])) { stays = true } else { gone = true } } }
+    if stays && !gone { return false }
+  }
+  true
+}
+
+///|
+/// The `x`-th and the `y`-th of the `args` of the call at `sp` are in each other's place, and `found` is what is wrong with it once they are not.
+/// What was told of its types from the `mark`-th report on and is not in there is one mistake.
+fn tc_err_swapped(tc : TypeChecker, sp : Span, args : Array[Expr], mark : Int, x : Int, y : Int, found : Array[Diagnostic]) -> Unit {
+  let ds = tc.diagnostics
+  let still : Map[String, Bool] = Map([])
+  for d in found { still.set(diag_here(d), true) }
+  let goes = fn(d : Diagnostic) -> Bool { is_about_types(d) && !still.contains(diag_here(d)) }
+  // The last of them is about the argument, and not about a part of it.
+  let mut at = ds.length() - 1
+  while reported_arg(args, ds[at]) != x || !goes(ds[at]) { at = at - 1 }
+  let which = fn(k : Int) -> String { if args[k] is ENamedArg(n, _, _, _) { "`" + n + "`" } else { "argument " + (k + 1).to_string() } }
+  let one = Diagnostic::{ ..ds[at], fixit: which(x.min(y)) + " and " + which(x.max(y)) + " are in each other's place: swap them" }
+  // Two reports may write something at one place, so nothing changes its place in which another may write.
+  let mut only = true
+  for k in mark..<ds.length() {
+    let d = ds[k]
+    if goes(d) {
+      for e in d.edits { tc.edit_keys.remove(tc_edit_key(e)) }
+      ds[k] = Diagnostic::{ ..one, edits: [], sources: [], unplaced: [] }
+    } else { only = only && d.edits.is_empty() && d.unplaced.is_empty() && d.sources.is_empty() }
+  }
+  if !only { return }
+  let list : Array[String] = []
+  for k, a in args { if !(a is EIdent(n, _) && n == AWAIT_K) { list.push("$" + ((if k == x { y } else if k == y { x } else { k }) + 1).to_string()) } }
+  tc_edit_args(tc, at, sp, list.length(), list)
+}
+
+///|
+/// Which of the `args` do not fit, of the reports `ds` from the `mark`-th on.
+fn args_told(args : Array[Expr], ds : Array[Diagnostic], mark : Int) -> Array[Int] {
+  let told : Array[Int] = []
+  for i in mark..<ds.length() {
+    let k = reported_arg(args, ds[i])
+    if k >= 0 && !told.contains(k) { told.push(k) }
+  }
+  told
+}
+
+///|
+/// Which of the `args` does not fit as `d` says, or -1.
+fn reported_arg(args : Array[Expr], d : Diagnostic) -> Int {
+  if !is_about_types(d) { return -1 }
+  for k, a in args {
+    let sp = expr_span(if a is ENamedArg(_, _, x, _) { x } else { a })
+    if sp.line == d.line && sp.col == d.col { return k }
+  }
+  -1
+}
+
+///|
+/// Whether `d` says that something is not of the type that is wanted there. Other reports are not taken for a part of another mistake: what they
+/// say may be told only once, so that they are not in a second check says nothing.
+fn is_about_types(d : Diagnostic) -> Bool { d.code == "E_TYPE_MISMATCH" || d.code == "E_CAPABILITY_MISSING" }

@@ -1,0 +1,147 @@
+///|
+// The edits of the arguments of a call: some are too many or missing, or two stand in the place of each other. No expression says where it
+// begins and ends, so what is written between the parentheses is read again.
+
+///|
+/// An argument as it is written, from `start` to `end`: the value in it begins at `value` (-1 for `a~`), the `,` behind it is at `comma`
+/// (-1 for none).
+struct ArgPlace {
+  start : Int
+  end : Int
+  value : Int
+  comma : Int
+}
+
+///|
+/// The report at `i` makes the arguments of the call at `sp`, `n` as they are written, those of `list`: `$1` is the first of them, `x=$1` that
+/// one with a name, and all else a value.
+fn tc_edit_args(tc : TypeChecker, i : Int, sp : Span, n : Int, list : Array[String]) -> Unit {
+  tc.diagnostics[i].unplaced.push(TextEdit::{
+    file: sp.file, line: sp.line, col: sp.col, end_line: 0, end_col: n, replacement: list.join("\n"), applicability: "maybe",
+  })
+}
+
+///|
+/// The edits that make the arguments of the call `r` those that `x` lists (`tc_edit_args`). Its `(` is at `from`, or the `.` before its name.
+fn edit_args(src : String, r : ParseEditRange, from : Int, x : TextEdit, edit : (Int, Int, String) -> TextEdit) -> Array[TextEdit] {
+  let list : Array[String] = if x.replacement == "" { [] } else { x.replacement.split("\n") }
+  if src.code_unit_at(from) == 124 {
+    // `x |> f` has no parentheses.
+    let end = if list.length() > 0 && list[0] == "$1" { piped_name_end(src, from, r.end) } else { -1 }
+    return if end < 0 { [] } else { [edit(end, end, "(" + list.join(", ").replace("$1, ", "") + ")")] }
+  }
+  guard arg_places(src, from, r.end) is Some(places) else { return [] }
+  let (open, at) = places
+  // What goes into a pipe is the first, and stands before it. A callback in a place where none goes is not counted.
+  let piped = if r.piped && src.code_unit_at(from) == 40 { 1 } else { 0 }
+  if x.end_col != at.length() + piped || piped == 1 && (list.length() == 0 || list[0] != "$1") { return [] }
+  let place = fn(i : Int) -> Int { let x = list[i].split("$"); if x.length() == 2 { x[1].to_int().unwrap_or(0) - 1 - piped } else { -1 } }
+  let out : Array[TextEdit] = []
+  if list.length() == x.end_col {
+    // As many as there are: each value goes where it is listed.
+    for i in piped..<list.length() {
+      let (to, of) = (at[i - piped], at[place(i)])
+      if place(i) == i - piped {
+        let name = list[i].split("$")[0]
+        if name != "" { out.push(edit(to.start, to.start, name)) }
+        continue
+      }
+      if to.value.min(of.value) < 0 || arg_is_raw(src, to) { return [] }
+      out.push(edit(to.value, to.end, slice_str(src, of.value, of.end)))
+    }
+    return out
+  }
+  let new : Array[String] = []
+  let mut last = -1
+  for i in piped..<list.length() {
+    let k = place(i)
+    if k < 0 { new.push(list[i]); continue }
+    args_between(src, open, at, last, k, new.join(", "), edit, out)
+    new.clear()
+    last = k
+  }
+  args_between(src, open, at, last, at.length(), new.join(", "), edit, out)
+  out
+}
+
+///|
+/// Where `f` ends in the `x |> f` whose `|>` is at `from`, which may stand in parentheses. -1 if that is more than a name (`f` or `a::f`): what
+/// is written behind a field or a call is about what that gives.
+fn piped_name_end(src : String, from : Int, end : Int) -> Int {
+  let lexed = lex_raw_impl("", slice_str(src, from + 2, end), true)
+  let tag = fn(k : Int) -> TokTag { lexed.tokens[k].tag }
+  let mut k = 0
+  while tag(k + 1) is TColonColon { k = k + 2 }
+  let mut behind = k + 1
+  while tag(behind) is TRParen { behind = behind + 1 }
+  if tag(behind) is TEof { from + 2 + lexed.ends[k] } else { -1 }
+}
+
+///|
+/// Takes away what stands between the `i`-th and the `k`-th argument, and writes `new` there.
+fn args_between(src : String, open : Int, at : Array[ArgPlace], i : Int, k : Int, new : String, edit : (Int, Int, String) -> TextEdit, out : Array[TextEdit]) -> Unit {
+  if k > i + 1 {
+    let (first, last) = (at[i + 1], at[k - 1])
+    if i < 0 {
+      out.push(edit(first.start, if k < at.length() { at[k].start } else if last.comma >= 0 { last.comma + 1 } else { last.end }, ""))
+    } else if slice_str(src, at[i].comma + 1, first.start).trim() == "" { out.push(edit(at[i].comma, last.end, "")) } else {
+      // A comment there is about what stays.
+      out.push(edit(at[i].comma, at[i].comma + 1, ""))
+      out.push(edit(first.start, last.end, ""))
+    }
+  }
+  if new == "" { return }
+  if i >= 0 { out.push(edit(at[i].end, at[i].end, (if arg_is_raw(src, at[i]) { "\n" } else { "" }) + ", " + new)) } else {
+    let to = if at.length() > 0 { at[0].start } else { open + 1 }
+    out.push(edit(to, to, if at.length() > 0 { new + ", " } else { new }))
+  }
+}
+
+///|
+/// Whether `#|` lines may be in the argument at `a`: nothing can be written behind one.
+fn arg_is_raw(src : String, a : ArgPlace) -> Bool {
+  slice_str(src, a.start, a.end).contains("#|")
+}
+
+///|
+/// Where the `(` of a call is, and each of its arguments. It ends at `end`, and `from` is at the `(`, or at the `.` before its name.
+fn arg_places(src : String, from : Int, end : Int) -> Option[(Int, Array[ArgPlace])] {
+  let lexed = lex_raw_impl("", slice_str(src, from, end), true)
+  let toks = lexed.tokens
+  let open = if toks[0].tag is TDot { 2 } else { 0 }
+  guard open < toks.length() && toks[open].tag is TLParen else { return None }
+  let out : Array[ArgPlace] = []
+  let mut first = -1
+  let mut depth = 0
+  for i in (open + 1)..<toks.length() {
+    let tag = toks[i].tag
+    if depth == 0 && (tag is TComma || tag is TRParen) {
+      if first >= 0 {
+        let next = fn(k : Int) -> TokTag { toks[first + k].tag }
+        let value = match toks[first].tag {
+          TIdent if next(1) is TTilde => -1
+          TIdent if next(1) is TEq => lexed.starts[first + 2]
+          TIdent if next(1) is TQuestion && next(2) is TEq => lexed.starts[first + 3]
+          _ => lexed.starts[first]
+        }
+        let end = from + lexed.ends[i - 1]
+        out.push(ArgPlace::{
+          start: from + lexed.starts[first],
+          // A `#|` text has the `\r` of its line in it.
+          end: if src.code_unit_at(end - 1) == 13 { end - 1 } else { end },
+          value: if value < 0 { -1 } else { from + value },
+          comma: if tag is TComma { from + lexed.starts[i] } else { -1 },
+        })
+      }
+      if tag is TRParen { return Some((from + lexed.starts[open], out)) }
+      first = -1
+      continue
+    } else if first < 0 { first = i }
+    match tag {
+      TLParen | TLBracket | TLBrace | TInterpStart => depth = depth + 1
+      TRParen | TRBracket | TRBrace | TInterpEnd => depth = depth - 1
+      _ => ()
+    }
+  }
+  None
+}
