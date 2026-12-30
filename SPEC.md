@@ -2044,7 +2044,7 @@ There is no future type, no scheduler and no runtime support: an `async fn` is a
   Each of these is `E_ASYNC`.
 - Calling `f(a, fn(r) { ... })` from any code starts it.
   It runs on the caller's stack up to its first wait that is not answered at once.
-- `async` is a contextual keyword: directly before `fn`, or before a parameter's name, on the same line.
+- `async` is a contextual keyword: directly before `fn`, or before a parameter's name or a modifier of it, on the same line.
   `await` is one only after a `.`: a field named `await` can be built (`S::{ await: v }`) but not read or written as `x.await` (`E_ASYNC`).
 
 **`async` callbacks.**
@@ -2069,6 +2069,7 @@ There is no future type, no scheduler and no runtime support: an `async fn` is a
   - a direct call of an async closure, bound by an immutable `let` or written in place: `(async fn() -> R { ... })().await`;
   - a closure literal that takes the callback and returns `Unit`: `(fn(k) { old_style(a, k) }).await`.
     When it is not written, the type of `k` comes from what is wanted of the `.await`, or, where that is nothing or `Unit`, from what the literal gives `k`.
+    At an `into` parameter (§3.4) what the literal gives `k` comes first and is converted: `take((fn(k) { k(1) }).await)`.
     It is found as for a closure given to a generic call (§3.3): what the literal does not show has to be written, whatever is done later with the awaited value (`(fn(k : (Option[Int]) -> Unit) { k(None) }).await`).
 - A function value of any other origin (a parameter, a field, a `let mut`) is awaited through such a literal, since its type does not say that the callback is called once.
 - An async call with neither `.await` nor an explicit callback is `E_ASYNC` at the call.
