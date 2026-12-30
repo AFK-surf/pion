@@ -427,15 +427,16 @@ cmp sibling.pion "$TMP/sibling"
 cmp good.pion "$TMP/want"
 echo "mutex: restored failed preview, kept sibling diagnostic and fixed quoted slashes"
 
-# 16. Recursive `src/**/*.pion` grouping within one flat package namespace:
+# 16. Recursive `src/**/*.pion` and `tests/**/*_test.pion` grouping within one flat package namespace:
 #     nested dirs (including same-basename files) are read together, nested
 #     `pion.toml` sub-packages / hidden dirs / symlink loops are skipped,
 #     `[targets]` rules match full relative paths, `unchecked_test_files` /
-#     `check --include-tests` / `test` / `bench` agree on nested `*_test.pion`,
-#     single-file errors name the enclosing package root, and `lint --fix`
-#     works on nested files without emitting `unread_dirs`.
-mkdir -p "$TMP/deep/app/src/parts" "$TMP/deep/app/src/a" "$TMP/deep/app/src/b/deep" "$TMP/deep/app/src/own" "$TMP/deep/app/src/.hidden" "$TMP/deep/app/src/sub" "$TMP/deep/app/src/img" "$TMP/deep/dep/src"
-printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n\n[targets]\n"src/sub/wasm_only.pion" = ["wasm32"]\n' > "$TMP/deep/app/pion.toml"
+#     `check --include-tests` / `test` / `bench` / `query` agree on nested
+#     `*_test.pion`, single-file errors name the enclosing package root, and
+#     `lint --fix` works on nested files without emitting `unread_dirs` or
+#     tripping on non-test `tests/fixtures/*.pion`.
+mkdir -p "$TMP/deep/app/src/parts" "$TMP/deep/app/src/a" "$TMP/deep/app/src/b/deep" "$TMP/deep/app/src/own" "$TMP/deep/app/src/.hidden" "$TMP/deep/app/src/sub" "$TMP/deep/app/src/img" "$TMP/deep/app/tests/a/b" "$TMP/deep/app/tests/subpkg" "$TMP/deep/app/tests/.hidden" "$TMP/deep/app/tests/fixtures" "$TMP/deep/dep/src"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n\n[targets]\n"src/sub/wasm_only.pion" = ["wasm32"]\n"tests/a/b/wasm_only_test.pion" = ["wasm32"]\n' > "$TMP/deep/app/pion.toml"
 printf '[package]\nname = "dep"\nversion = "0.1.0"\n' > "$TMP/deep/dep/pion.toml"
 printf 'pub fn one() -> Int { 1 }\n' > "$TMP/deep/dep/src/dep.pion"
 printf 'import "dep"\npub fn a() -> Int { dep::one() + x() + y() }\npub fn main(w : World) -> Int {\n  io_println(w, a().to_string())\n  0\n}\n' > "$TMP/deep/app/src/a.pion"
@@ -446,6 +447,13 @@ printf 'pub fn x() -> Int { ua() + y() }\n' > "$TMP/deep/app/src/a/x.pion"
 printf 'pub fn y() -> Int { ub() }\n' > "$TMP/deep/app/src/b/deep/y.pion"
 printf 'import "dep"\npub fn deep_need_dep() -> Int { dep::one() }\n' > "$TMP/deep/app/src/b/deep/dep_user.pion"
 printf 'test "nested x" { assert(x() == 30, "x") }\n' > "$TMP/deep/app/src/a/x_test.pion"
+printf 'test "nested tests x" { assert(x() == 30, "tx") }\n' > "$TMP/deep/app/tests/a/b/deep_test.pion"
+printf 'test "wasm only test" { let z : Int = "wasm-test-err"; ignore(z) }\n' > "$TMP/deep/app/tests/a/b/wasm_only_test.pion"
+printf '[package]\nname = "tsub"\nversion = "0.1.0"\n' > "$TMP/deep/app/tests/subpkg/pion.toml"
+printf 'invalid syntax !!!\n' > "$TMP/deep/app/tests/subpkg/bad_test.pion"
+printf 'invalid syntax !!!\n' > "$TMP/deep/app/tests/.hidden/bad_test.pion"
+printf 'invalid syntax !!!\n' > "$TMP/deep/app/tests/fixtures/bad.pion"
+ln -s .. "$TMP/deep/app/tests/loop"
 printf 'pub fn wasm_only() -> Int { "wasm-err" }\n' > "$TMP/deep/app/src/sub/wasm_only.pion"
 printf 'pub fn lint_me() -> Int {\n  let mut v = 1\n  v\n}\n' > "$TMP/deep/app/src/sub/lint_me.pion"
 printf '[package]\nname = "own"\nversion = "0.1.0"\n' > "$TMP/deep/app/src/own/pion.toml"
@@ -461,25 +469,36 @@ hasnt "$OUT" 'unread_dirs'
 hasnt "$ERR" 'are not read'
 printf 'pub fn b() -> Int { 2 }\n' > "$TMP/deep/app/src/parts/b.pion"
 run 0 "$PIONC" check --json app
-[ "$OUT" = '{"ok":true,"diagnostics":[],"unchecked_test_files":1}' ] || fail "check clean nested: $OUT"
+[ "$OUT" = '{"ok":true,"diagnostics":[],"unchecked_test_files":2}' ] || fail "check clean nested: $OUT"
 [ -z "$ERR" ] || fail "--json prints a note: $ERR"
 run 1 "$PIONC" check --target wasm32 app
 has "$OUT" 'src/sub/wasm_only.pion'
 has "$OUT" 'E_TYPE_MISMATCH'
+printf 'pub fn wasm_only() -> Int { 3 }\n' > "$TMP/deep/app/src/sub/wasm_only.pion"
+run 1 "$PIONC" check --include-tests --target wasm32 app
+has "$OUT" 'tests/a/b/wasm_only_test.pion'
+has "$OUT" 'E_TYPE_MISMATCH'
 run 1 "$PIONC" check app/src/b/deep/dep_user.pion
 has "$OUT" '`pionc check app`: a file checked by itself has no dependencies'
-# Nested `*_test.pion` consistency across check / check --include-tests / test / bench.
-printf 'test "nested x" { let z : Int = "bad"; ignore(z) }\n' > "$TMP/deep/app/src/a/x_test.pion"
+# Nested `*_test.pion` consistency across check / check --include-tests / test / bench / query.
+printf 'test "nested tests x" { let z : Int = "bad"; ignore(z) }\n' > "$TMP/deep/app/tests/a/b/deep_test.pion"
 run 1 "$PIONC" check --include-tests app
-has "$OUT" 'src/a/x_test.pion'
+has "$OUT" 'tests/a/b/deep_test.pion'
 has "$OUT" 'E_TYPE_MISMATCH'
-printf 'test "nested x" { assert(x() == 30, "x") }\n' > "$TMP/deep/app/src/a/x_test.pion"
+printf 'test "nested tests x" { assert(x() == 30, "tx") }\n' > "$TMP/deep/app/tests/a/b/deep_test.pion"
 run 0 "$PIONC" check --include-tests app
 [ "$OUT" = '{"ok":true,"diagnostics":[]}' ] || fail "check --include-tests nested: $OUT"
 run 0 "$PIONC" test --json app
-has "$OUT" '"passed":1'
+has "$OUT" '"passed":2'
+run 0 "$PIONC" query analyze --include-tests --json app
+has "$OUT" 'tests/a/b/deep_test.pion'
 run 0 "$PIONC" bench app
-has "$ERR" '1 *_test.pion file(s) skipped by pionc bench'
+has "$ERR" '2 *_test.pion file(s) skipped by pionc bench'
+# Running a nested test file directly works.
+mkdir -p "$TMP/solo/tests/a/b"
+printf 'test "solo" { assert(1 + 1 == 2, "ok") }\n' > "$TMP/solo/tests/a/b/solo_test.pion"
+run 0 "$PIONC" test --json "$TMP/solo/tests/a/b/solo_test.pion"
+has "$OUT" '"passed":1'
 # Same-basename files build, run (cold + warm CAS hit), query, doc, and pass lint --fix.
 run 0 "$PIONC" query defs --json app
 has "$OUT" 'src/a/util.pion'
@@ -498,20 +517,23 @@ has "$OUT" '"fixed":1'
 has "$OUT" 'src/sub/lint_me.pion'
 run 0 "$PIONC" lint --json app
 [ "$OUT" = '{"ok":true,"diagnostics":[]}' ] || fail "lint after fix: $OUT"
-# `src/` itself follows a symlink to a directory, while nested symlink dirs under
-# `src/` remain skipped.
-mkdir -p "$TMP/symsrc/real_src/sub" "$TMP/symsrc/app"
+# `src/` and `tests/` themselves follow a symlink to a directory, while nested symlink dirs under
+# them remain skipped.
+mkdir -p "$TMP/symsrc/real_src/sub" "$TMP/symsrc/real_tests/sub" "$TMP/symsrc/app"
 printf '[package]\nname = "symsrc_app"\nversion = "0.1.0"\n' > "$TMP/symsrc/app/pion.toml"
 printf 'pub fn top() -> Int { sub_val() }\n' > "$TMP/symsrc/real_src/lib.pion"
 printf 'pub fn sub_val() -> Int { 7 }\n' > "$TMP/symsrc/real_src/sub/val.pion"
 printf 'test "symsrc" { assert(top() == 7, "ok") }\n' > "$TMP/symsrc/real_src/sub/val_test.pion"
+printf 'test "symtests" { assert(top() == 7, "ok") }\n' > "$TMP/symsrc/real_tests/sub/t_test.pion"
 ln -s .. "$TMP/symsrc/real_src/sub/loop"
+ln -s .. "$TMP/symsrc/real_tests/sub/loop"
 ln -s "$TMP/symsrc/real_src" "$TMP/symsrc/app/src"
+ln -s "$TMP/symsrc/real_tests" "$TMP/symsrc/app/tests"
 cd "$TMP/symsrc"
 run 0 "$PIONC" check --include-tests app
-[ "$OUT" = '{"ok":true,"diagnostics":[]}' ] || fail "check symlink src: $OUT"
+[ "$OUT" = '{"ok":true,"diagnostics":[]}' ] || fail "check symlink src/tests: $OUT"
 run 0 "$PIONC" test --json app
-has "$OUT" '"passed":1'
-echo "recursive src/**/*.pion, stop boundaries, symlink src/, same-basename files, targets, tests, fixit, and lint --fix verified"
+has "$OUT" '"passed":2'
+echo "recursive src/**/*.pion + tests/**/*_test.pion, stop boundaries, symlink src/tests/, same-basename files, targets, tests, fixit, and lint --fix verified"
 
 echo "PASS: check_include_tests"
