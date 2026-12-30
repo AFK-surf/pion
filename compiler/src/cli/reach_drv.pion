@@ -275,6 +275,24 @@ fn drv_reach_stable_pkg_id(
 }
 
 ///|
+/// Formats an internal reach error carrying both its stable `SPEC.md` short
+/// code (before `\t`) and diagnostic context (after `\t`).
+fn drv_reach_fmt_err(code : String, stage : String, pkg : String, key : String) -> String {
+  code + "\tstage=" + stage + " pkg=" + pkg + " key=" + drv_prefix16(key)
+}
+
+///|
+/// Splits an internal `"<code>\t<detail>"` reach error into `(code, detail)`.
+fn drv_reach_err_parts(err : String) -> (String, String) {
+  let pos = drv_find_substr(err, "\t", 0)
+  if pos >= 0 {
+    (slice_str(err, 0, pos), slice_str(err, pos + 1, err.length()))
+  } else {
+    (err, "")
+  }
+}
+
+///|
 /// Scans `ssa` in one pass and writes a verified `reach-v1` sidecar atomically.
 fn drv_reach_write_unit_sidecar(
   world : World,
@@ -286,6 +304,46 @@ fn drv_reach_write_unit_sidecar(
   let unit = reach_scan_ssa(ssa, obj_key, exported_c_syms=exported_c_syms, fast_hash_str=Some(drv_sha256_bytes_str))
   let encoded = reach_encode_unit(unit, hash_str=drv_sha256_str)
   drv_write_cas_text_atomic(world, reach_path, encoded)
+}
+
+///|
+/// Writes a `reach-v1` sidecar to a private temp file and publishes it under
+/// `index.tsv.lock` after pinning and flushing `rkey` (returns `1` published
+/// or verified non-empty peer file, `0` pin/lock unavailable, `-1` write/publish
+/// failure; removes the temp file on every non-`1` path).
+fn drv_reach_publish_unit_sidecar_pinned(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  rkey : String,
+  rpath : String,
+  ssa : String,
+  obj_key : String,
+  exported_c_syms : Array[String],
+) -> Int {
+  let tmp = drv_tmp_path(rpath, drv_tmp_tag(world, rkey))
+  if !drv_reach_write_unit_sidecar(world, tmp, ssa, obj_key, exported_c_syms) {
+    let _ = fs_remove(world, tmp)
+    return -1
+  }
+  if drv_env_str(world, "PION_TEST_REACH_BEFORE_SIDECAR_WRITE_PAUSE").length() > 0 {
+    let pause_dir = drv_env_str(world, "PION_TEST_REACH_BEFORE_SIDECAR_WRITE_PAUSE")
+    let _ = unsafe { c_cli_unsetenv(drv_cpath("PION_TEST_REACH_BEFORE_SIDECAR_WRITE_PAUSE")) }
+    let _ = fs_append(world, pause_dir + "/ready.fifo", unsafe { c_cli_getpid() }.to_string() + "\n")
+    let _ = fs_read(world, pause_dir + "/release.fifo")
+  }
+  if pin.lock_handle >= 0L {
+    let pst = drv_cas_publish_file_pinned_status(world, cache_dir, pin, [rkey], tmp, rpath)
+    if pst != 1 {
+      let _ = fs_remove(world, tmp)
+    }
+    return pst
+  }
+  let renamed = drv_publish_cas_no_clobber(world, tmp, rpath)
+  if !renamed {
+    let _ = fs_remove(world, tmp)
+  }
+  if renamed || drv_is_nonempty_regular_file(world, rpath) { 1 } else { -1 }
 }
 
 ///|
@@ -687,6 +745,7 @@ fn drv_reach_rebuild_pkg_no_qbe(
   chunk_fp : String,
   pin : DrvCasPinSession,
   trace : Bool,
+  no_inline_rc~ : Bool = false,
 ) -> Result[Unit, String] {
   let node = nodes[order[pkg_idx]]
   let pkg_key = pkg_keys[pkg_idx]
@@ -698,7 +757,7 @@ fn drv_reach_rebuild_pkg_no_qbe(
   }
   let upstream = match drv_monos_load_paths(world, paths, Map([])) {
     Ok(m) => m
-    Err(_) => return Err("reach_unavailable")
+    Err(_) => return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_monos", node.declared_name, pkg_key))
   }
   if trace {
     io_eprintln(
@@ -734,7 +793,7 @@ fn drv_reach_rebuild_pkg_no_qbe(
     )
   })
   if cr.diagnostics.length() > 0 {
-    return Err("reach_unavailable")
+    return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_tc", node.declared_name, pkg_key))
   }
   cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
   cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
@@ -757,14 +816,15 @@ fn drv_reach_rebuild_pkg_no_qbe(
       qbe_target, "main", false, j2_mask, false,
       upstream_monos=upstream, embed=embed_res.table, groups=if sc > 1 { groups } else { None }, unit=si, slice=slice,
     )
-    if res.error_json != "" { return Err("reach_unavailable") }
+    if res.error_json != "" { return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_pkg_emit", node.declared_name, pkg_key)) }
     Ok(res)
   }
   let finish = fn(ssa : String, slice : Bool) -> String {
-    if release {
+    if release && !no_inline_rc {
       inline_pion_native_rc_ssa_opts_metrics(ssa, j2_mask, [], slice=slice)
     } else {
-      cleanup_native_rc_ssa_opts(ssa, j2_mask)
+      let cleaned = cleanup_native_rc_ssa_opts(ssa, j2_mask)
+      if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
     }
   }
   let match_unit = fn(si : Int, ssa : String, global_ci : Int, ckeys : Array[String]) -> Bool {
@@ -786,10 +846,11 @@ fn drv_reach_rebuild_pkg_no_qbe(
   if chunk_keys.length() <= 1 {
     let (res, _, _) = pkg_unit_emit(world, None, None, 0, 1, false, cache_dir, node.sources, true, fn(slice) { generate(0, 1, slice) }, finish)?
     let rpath = cache_dir + "/ssa/" + pkg_key + ".reach"
-    if !drv_reach_write_unit_sidecar(world, rpath, res.ssa, pkg_key, cr.tc.exported_c_sym_names) {
-      return Err("reach_unavailable")
+    let pst = drv_reach_publish_unit_sidecar_pinned(world, cache_dir, pin, pkg_key, rpath, res.ssa, pkg_key, cr.tc.exported_c_sym_names)
+    if pst != 1 {
+      let st = if pst == 0 { "rebuild_pkg_pin" } else { "rebuild_pkg_write" }
+      return Err(drv_reach_fmt_err("reach_unavailable", st, node.declared_name, pkg_key))
     }
-    drv_cas_pin_add(pin, pkg_key)
     rec_keys.push(pkg_key)
     rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, pkg_key))
   } else {
@@ -813,7 +874,7 @@ fn drv_reach_rebuild_pkg_no_qbe(
       if slice_miss { try_slice = false }
       if !ok {
         if sc > 1 && si == 0 && global_ci == 0 { sc = 1; try_slice = false; continue }
-        return Err("reach_mismatch")
+        return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_pkg_chunk_key", node.declared_name, pkg_key))
       }
       let plan = drv_ssa_chunk_plan(res.ssa)
       let prefix = drv_chunk_prefix(node.name, si)
@@ -821,10 +882,11 @@ fn drv_reach_rebuild_pkg_no_qbe(
         let rpath = cache_dir + "/ssa/" + ckey + ".reach"
         if !drv_is_nonempty_regular_file(world, rpath) {
           let ctext = drv_ssa_chunk_text(res.ssa, plan, ci, prefix)
-          if !drv_reach_write_unit_sidecar(world, rpath, ctext, ckey, cr.tc.exported_c_sym_names) {
-            return Err("reach_unavailable")
+          let pst = drv_reach_publish_unit_sidecar_pinned(world, cache_dir, pin, ckey, rpath, ctext, ckey, cr.tc.exported_c_sym_names)
+          if pst != 1 {
+            let st = if pst == 0 { "rebuild_pkg_chunk_pin" } else { "rebuild_pkg_chunk_write" }
+            return Err(drv_reach_fmt_err("reach_unavailable", st, node.declared_name, ckey))
           }
-          drv_cas_pin_add(pin, ckey)
           rec_keys.push(ckey)
           rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ckey))
         }
@@ -832,10 +894,9 @@ fn drv_reach_rebuild_pkg_no_qbe(
       global_ci = global_ci + ckeys.length()
       si = si + 1
     }
-    if global_ci != chunk_keys.length() { return Err("reach_mismatch") }
+    if global_ci != chunk_keys.length() { return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_pkg_chunk_count", node.declared_name, pkg_key)) }
   }
   if pin.lock_handle >= 0L && rec_keys.length() > 0 {
-    let _ = drv_cas_pin_flush(world, pin)
     drv_cas_record_batch_and_evict_pinned(world, cache_dir, rec_keys, rec_sizes, pin)
   }
   Ok(())
@@ -866,6 +927,7 @@ fn drv_reach_rebuild_test_no_qbe(
   nat_j2_mask : Int,
   pin : DrvCasPinSession,
   trace : Bool,
+  prof_mask~ : Int = 0,
 ) -> Result[Unit, String] {
   if trace {
     io_eprintln(
@@ -902,7 +964,7 @@ fn drv_reach_rebuild_test_no_qbe(
     )
   })
   if cr.diagnostics.length() > 0 {
-    return Err("reach_unavailable")
+    return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_test_tc", node.declared_name, expected_okey))
   }
   cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
   cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
@@ -916,9 +978,9 @@ fn drv_reach_rebuild_test_no_qbe(
     embed=embed_res.table,
   )
   if test_res.error_json != "" {
-    return Err("reach_unavailable")
+    return Err(drv_reach_fmt_err("reach_unavailable", "rebuild_test_emit", node.declared_name, expected_okey))
   }
-  let cleaned_ssa = if release {
+  let cleaned_ssa = if release && (prof_mask & 4) == 0 {
     inline_pion_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
   } else {
     cleanup_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
@@ -930,19 +992,20 @@ fn drv_reach_rebuild_test_no_qbe(
     "|" +
     qbe_macos_ver +
     (if release { "|rel|" } else { "|" }) +
+    (if prof_mask != 0 { "prof:" + prof_mask.to_string() + "|" } else { "" }) +
     drv_sha256_str(cleaned_ssa),
   )
   if rebuilt_okey != expected_okey {
-    return Err("reach_mismatch")
+    return Err(drv_reach_fmt_err("reach_mismatch", "rebuild_test_okey", node.declared_name, expected_okey))
   }
   let rpath = tb_dir + "/" + expected_okey + ".reach"
-  if !drv_reach_write_unit_sidecar(world, rpath, cleaned_ssa, expected_okey, cr.tc.exported_c_sym_names) {
-    return Err("reach_unavailable")
+  let rkey = "testbin:" + expected_okey + ".reach"
+  let pst = drv_reach_publish_unit_sidecar_pinned(world, cache_dir, pin, rkey, rpath, cleaned_ssa, expected_okey, cr.tc.exported_c_sym_names)
+  if pst != 1 {
+    let st = if pst == 0 { "rebuild_test_pin" } else { "rebuild_test_write" }
+    return Err(drv_reach_fmt_err("reach_unavailable", st, node.declared_name, expected_okey))
   }
   if pin.lock_handle >= 0L {
-    let rkey = "testbin:" + expected_okey + ".reach"
-    drv_cas_pin_add(pin, rkey)
-    let _ = drv_cas_pin_flush(world, pin)
     let rsz = fs_size(world, rpath)
     drv_cas_record_batch_and_evict_pinned(
       world,
@@ -996,7 +1059,10 @@ fn drv_reach_eval_pkg_fingerprints(
     }
     let u = match u_res {
       Ok(v) => v
-      Err(e) => return Err(e)
+      Err(e) => {
+        let st = if e == "reach_unavailable" { "read_dep_reach" } else { "decode_dep_reach" }
+        return Err(drv_reach_fmt_err(e, st, info.pkg_name, dk))
+      }
     }
     units.push(ReachBoundUnit::{
       stable_pkg_id: info.dep_sids[i],
@@ -1020,7 +1086,10 @@ fn drv_reach_eval_pkg_fingerprints(
   }
   let tu = match tu_res {
     Ok(v) => v
-    Err(e) => return Err(e)
+    Err(e) => {
+      let st = if e == "reach_unavailable" { "read_test_reach" } else { "decode_test_reach" }
+      return Err(drv_reach_fmt_err(e, st, info.pkg_name, info.test_okey))
+    }
   }
   let test_unit_idx = units.length()
   units.push(ReachBoundUnit::{
