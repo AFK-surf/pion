@@ -1262,6 +1262,206 @@ EOF
   echo "(23) --no-run bin cache reuse (libs=['m'], macOS frameworks=['Foundation'], static objects MISS->HIT->MISS) + fail-closed BYPASS (search_paths/lib/framework/flag) + overwrite guard -> OK"
 fi
 
+# (24) Grouped test package with [dev-dependencies] + build_define + include_str:
+#   a) Cold run -DFLAG=a writes PRODCHK OK (K_A).
+#   b) Editing only *_test.pion hits PRODCHK OK (0 prod recheck).
+#   c) Editing one prod function body takes prodchk-rec-v1 incremental pkg_check_on (checked < total).
+#   d) Switching -DFLAG=a -> -DFLAG=b changes pchk_key and never hits stale PRODCHK OK.
+#   e) include_str("missing.txt") and deleted data.txt return E_EMBED_NOT_FOUND and write 0 new PRODCHK OK.
+#   f) Editing a prod file after warm PRODCHK OK to import [dev-dependencies] fails and writes 0 new PRODCHK OK.
+#   g) After a prod build writes prod_chunk_fp .rec, editing a prod body still checks incrementally via drv_check_prod_sources_inc, and dev-dep misuse still fails.
+PE="$TMP_DIR/prodchk_embed"
+mkdir -p "$PE/devdep/src" "$PE/pkg/src" "$PE/app/src"
+wf > "$PE/devdep/pion.toml" <<'EOF'
+[package]
+name = "pe_devdep"
+version = "0.1.0"
+EOF
+wf > "$PE/devdep/src/lib.pion" <<'EOF'
+pub fn dev_only_secret() -> Int { 99 }
+EOF
+wf > "$PE/pkg/pion.toml" <<'EOF'
+[package]
+name = "pe_pkg"
+version = "0.1.0"
+
+[dev-dependencies]
+pe_devdep = { path = "../devdep" }
+EOF
+wf > "$PE/app/pion.toml" <<'EOF'
+[package]
+name = "pe_app"
+version = "0.1.0"
+
+[dependencies]
+pe_pkg = { path = "../pkg" }
+EOF
+printf 'hello' > "$PE/pkg/src/data.txt"
+wf > "$PE/pkg/src/embed.pion" <<'EOF'
+let flag_val : Option[String] = build_define("FLAG")
+let data_txt : String = include_str("data.txt")
+pub fn embed_flag() -> Option[String] { flag_val }
+pub fn embed_data() -> String { data_txt }
+EOF
+python3 -S - "$PE/pkg/src" <<'PY'
+import os, sys
+src = sys.argv[1]
+for i in range(20):
+    with open(os.path.join(src, f"p{i:02d}.pion"), "w", encoding="utf-8") as f:
+        f.write(f"pub fn pf_{i:02d}(x : Int) -> Int {{ x + {i} }}\n")
+PY
+wf > "$PE/pkg/src/lib.pion" <<'EOF'
+pub fn pe_sum(x : Int) -> Int {
+  pf_00(x) + pf_01(x) + pf_02(x) + pf_03(x) + embed_data().length()
+}
+EOF
+wf > "$PE/app/src/main.pion" <<'EOF'
+import "pe_pkg"
+fn main() -> Unit {
+  if pe_pkg::pe_sum(1) <= 0 { panic("bad") }
+}
+EOF
+write_pe_test() {
+  _expect="$1"
+  _note="$2"
+  wf > "$PE/pkg/src/t_test.pion" <<EOF
+import "pe_devdep"
+test "pe_check" {
+  // $_note
+  debug_assert(pe_devdep::dev_only_secret() == 99, "devdep")
+  debug_assert(embed_data() == "hello", "data")
+  match embed_flag() {
+    Some(v) => debug_assert(v == "$_expect", "flag")
+    None => debug_assert(false, "missing flag")
+  }
+  debug_assert(pe_sum(1) > 0, "sum")
+}
+EOF
+}
+list_prodchk_keys() {
+  python3 -S - "$1" <<'PY'
+import os, sys
+d = os.path.join(sys.argv[1], "testmeta")
+out = []
+if os.path.isdir(d):
+    for name in sorted(os.listdir(d)):
+        if name.endswith(".tsv"):
+            p = os.path.join(d, name)
+            try:
+                if open(p, "r", encoding="utf-8").read() == "PRODCHK OK\n":
+                    out.append(name[:-4])
+            except OSError:
+                pass
+print("\n".join(out))
+PY
+}
+PE_CAS="$PE/cas"
+write_pe_test "a" "cold"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=a --jobs 4 --json "$PE/pkg" > "$PE/a0.json" 2> "$PE/a0.trace" || fail "(24a) cold -DFLAG=a failed: $(cat "$PE/a0.json" "$PE/a0.trace")"
+grep -q '"passed":1' "$PE/a0.json" && grep -q '"failed":0' "$PE/a0.json" || fail "(24a) expected 1 pass: $(cat "$PE/a0.json")"
+PE_KEYS_A0="$(list_prodchk_keys "$PE_CAS")"
+[ "$(printf '%s\n' "$PE_KEYS_A0" | grep -c .)" -eq 1 ] || fail "(24a) expected 1 PRODCHK OK file, got: $PE_KEYS_A0"
+PE_KA="$PE_KEYS_A0"
+PE_KA16="$(printf '%.16s' "$PE_KA")"
+
+# (24b) Test-only edit hits PRODCHK OK (0 prod recheck)
+write_pe_test "a" "test_only_edit"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=a --jobs 4 --json "$PE/pkg" > "$PE/b.json" 2> "$PE/b.trace" || fail "(24b) test-only edit failed: $(cat "$PE/b.json" "$PE/b.trace")"
+grep -q "^\[cas\] test-prodchk=pe_pkg HIT key=$PE_KA16$" "$PE/b.trace" || fail "(24b) expected PRODCHK HIT key=$PE_KA16: $(cat "$PE/b.trace")"
+[ "$(grep -c '^\[cas\] checked=pe_pkg files=' "$PE/b.trace" || true)" -le 1 ] || fail "(24b) unexpected prod recheck on test-only edit: $(cat "$PE/b.trace")"
+
+# (24c) Prod body edit takes prodchk-rec-v1 incremental pkg_check_on (checked < total)
+wf > "$PE/pkg/src/p00.pion" <<'EOF'
+pub fn pf_00(x : Int) -> Int { x + 10 - 10 }
+EOF
+PION_CAS_TRACE=1 PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=a --jobs 4 --json "$PE/pkg" > "$PE/c.json" 2> "$PE/c.trace" || fail "(24c) prod body edit failed: $(cat "$PE/c.json" "$PE/c.trace")"
+if grep -q '^\[cas\] test-prodchk=pe_pkg HIT' "$PE/c.trace"; then fail "(24c) must miss PRODCHK on prod edit: $(cat "$PE/c.trace")"; fi
+python3 -S - "$PE/c.trace" <<'PY' || fail "(24c) expected incremental prodchk-rec-v1 pkg_check_on"
+import re, sys
+tr = open(sys.argv[1], "r", encoding="utf-8").read()
+hits = re.findall(r'^\[cas\] checked=pe_pkg files=(\d+)/(\d+)$', tr, re.M)
+prod = [(int(a), int(b)) for a, b in hits if int(b) == 22]
+assert prod, f"expected prod check trace (*/22), got {hits}\n{tr}"
+assert all(a < b for a, b in prod), f"expected incremental checked < total, got {prod}\n{tr}"
+PY
+PE_KEYS_A1="$(list_prodchk_keys "$PE_CAS")"
+[ "$(printf '%s\n' "$PE_KEYS_A1" | grep -c .)" -eq 2 ] || fail "(24c) expected 2 PRODCHK OK files, got: $PE_KEYS_A1"
+
+# (24d) Switching -DFLAG=a -> -DFLAG=b changes pchk_key and never hits stale PRODCHK OK
+write_pe_test "b" "flag_b"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=b --jobs 4 --json "$PE/pkg" > "$PE/d.json" 2> "$PE/d.trace" || fail "(24d) -DFLAG=b failed: $(cat "$PE/d.json" "$PE/d.trace")"
+if grep -q '^\[cas\] test-prodchk=pe_pkg HIT' "$PE/d.trace"; then fail "(24d) must not hit stale PRODCHK across -DFLAG change: $(cat "$PE/d.trace")"; fi
+PE_KEYS_B="$(list_prodchk_keys "$PE_CAS")"
+[ "$(printf '%s\n' "$PE_KEYS_B" | grep -c .)" -eq 3 ] || fail "(24d) expected 3 distinct PRODCHK OK files, got: $PE_KEYS_B"
+PE_KB="$(printf '%s\n' "$PE_KEYS_B" | grep -vxF "$PE_KEYS_A1" | head -n 1)"
+PE_KB16="$(printf '%.16s' "$PE_KB")"
+write_pe_test "b" "flag_b_warm"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=b --jobs 4 --json "$PE/pkg" > "$PE/d2.json" 2> "$PE/d2.trace" || fail "(24d) warm -DFLAG=b failed: $(cat "$PE/d2.json" "$PE/d2.trace")"
+grep -q "^\[cas\] test-prodchk=pe_pkg HIT key=$PE_KB16$" "$PE/d2.trace" || fail "(24d) expected PRODCHK HIT key=$PE_KB16: $(cat "$PE/d2.trace")"
+
+# (24e) include_str("missing.txt") and deleted data.txt fail and write 0 new PRODCHK OK
+cp "$PE/pkg/src/p01.pion" "$PE/p01.pion.orig"
+printf 'let bad_missing : String = include_str("missing.txt")\n' >> "$PE/pkg/src/p01.pion"
+set +e
+PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=b --jobs 4 --json "$PE/pkg" > "$PE/e1.json" 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ] && grep -q 'E_EMBED_NOT_FOUND' "$PE/e1.json" || fail "(24e1) expected E_EMBED_NOT_FOUND (rc=$rc): $(cat "$PE/e1.json")"
+[ "$(list_prodchk_keys "$PE_CAS")" = "$PE_KEYS_B" ] || fail "(24e1) missing.txt wrote PRODCHK OK"
+mv "$PE/p01.pion.orig" "$PE/pkg/src/p01.pion"
+
+rm "$PE/pkg/src/data.txt"
+set +e
+PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=b --jobs 4 --json "$PE/pkg" > "$PE/e2.json" 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ] && grep -q 'E_EMBED_NOT_FOUND' "$PE/e2.json" || fail "(24e2) expected E_EMBED_NOT_FOUND on deleted data.txt (rc=$rc): $(cat "$PE/e2.json")"
+[ "$(list_prodchk_keys "$PE_CAS")" = "$PE_KEYS_B" ] || fail "(24e2) deleted data.txt wrote PRODCHK OK"
+printf 'hello' > "$PE/pkg/src/data.txt"
+
+# (24f) Warm PRODCHK OK -> prod illegally references [dev-dependencies] -> must fail and write 0 new PRODCHK OK
+cp "$PE/pkg/src/p02.pion" "$PE/p02.pion.orig"
+wf > "$PE/pkg/src/p02.pion" <<'EOF'
+import "pe_devdep"
+pub fn pf_02(x : Int) -> Int { x + 2 + pe_devdep::dev_only_secret() }
+EOF
+set +e
+PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=b --jobs 4 --json "$PE/pkg" > "$PE/f.json" 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "(24f) prod referencing [dev-dependencies] must fail: $(cat "$PE/f.json")"
+[ "$(list_prodchk_keys "$PE_CAS")" = "$PE_KEYS_B" ] || fail "(24f) dev-dep violation wrote PRODCHK OK"
+mv "$PE/p02.pion.orig" "$PE/pkg/src/p02.pion"
+
+# (24g) prod_chunk_fp .rec exists (from prod build) -> prod body edit still checks incrementally via drv_check_prod_sources_inc
+PION_CACHE_DIR="$PE_CAS" "$PIONC" build -DFLAG=a -o "$PE/pe_app_bin" "$PE/app" > /dev/null 2>&1 || fail "(24g) prod build failed"
+write_pe_test "a" "after_prod_build"
+wf > "$PE/pkg/src/p03.pion" <<'EOF'
+pub fn pf_03(x : Int) -> Int { x + 13 - 10 }
+EOF
+PION_CAS_TRACE=1 PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=a --jobs 4 --json "$PE/pkg" > "$PE/g.json" 2> "$PE/g.trace" || fail "(24g) incremental after prod build failed: $(cat "$PE/g.json" "$PE/g.trace")"
+python3 -S - "$PE/g.trace" <<'PY' || fail "(24g) expected incremental drv_check_prod_sources_inc"
+import re, sys
+tr = open(sys.argv[1], "r", encoding="utf-8").read()
+hits = re.findall(r'^\[cas\] checked=pe_pkg files=(\d+)/(\d+)$', tr, re.M)
+prod = [(int(a), int(b)) for a, b in hits if int(b) == 22]
+assert prod and all(a < b for a, b in prod), f"expected incremental prod check (*/22), got {hits}\n{tr}"
+PY
+PE_KEYS_G="$(list_prodchk_keys "$PE_CAS")"
+cp "$PE/pkg/src/p04.pion" "$PE/p04.pion.orig"
+wf > "$PE/pkg/src/p04.pion" <<'EOF'
+import "pe_devdep"
+pub fn pf_04(x : Int) -> Int { x + 4 + pe_devdep::dev_only_secret() }
+EOF
+set +e
+PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=a --jobs 4 --json "$PE/pkg" > "$PE/g2.json" 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "(24g2) prod referencing [dev-dependencies] after prod build must fail: $(cat "$PE/g2.json")"
+[ "$(list_prodchk_keys "$PE_CAS")" = "$PE_KEYS_G" ] || fail "(24g2) dev-dep violation after prod build wrote PRODCHK OK"
+mv "$PE/p04.pion.orig" "$PE/pkg/src/p04.pion"
+echo "(24) grouped dev-dep pkg with build_define + include_str: PRODCHK HIT, incremental prodchk-rec-v1 & prod_reuse, -DFLAG isolation, missing/deleted embed & dev-dep rejection -> OK"
+
 }
 
 # Section 21 (one large package, the longest section) runs after sections
