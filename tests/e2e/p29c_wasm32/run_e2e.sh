@@ -11814,6 +11814,196 @@ for (const [label, p] of [["pure", wasmPath], ["js-rt", profWasmPath]]) {
 console.log("  parity_check (" + rtLabel + "): OK");
 ' "$PAR_WASM" "$PAR_PROF_WASM" "@RT@"
 
+echo "=== Wasm32 bytecode local optimizer execution parity (loop_swap, call_indirect, memory.copy, SIMD) ==="
+cat > "$TMP_DIR/opt_exec_reg.pion" << 'EOF'
+pub extern "C" fn opt_loop_swap(n : Int, a : Int, b : Int) -> Int {
+  let mut i = 0
+  let mut x = a
+  let mut y = b
+  while i < n {
+    let nx = y
+    let ny = x + i
+    x = nx
+    y = ny
+    i = i + 1
+  }
+  x * 1000 + y
+}
+
+pub extern "C" fn opt_pure_swap(n : Int, a : Int, b : Int) -> Int {
+  let mut i = 0
+  let mut x = a
+  let mut y = b
+  while i < n {
+    let t = x
+    x = y
+    y = t
+    i = i + 1
+  }
+  x * 1000 + y
+}
+
+pub extern "C" fn opt_copy_prop_tee(a : Int, b : Int) -> Int {
+  let x = a + b
+  let c = a * 3
+  let y = x
+  let r1 = c + x
+  r1 + y
+}
+
+pub extern "C" fn opt_sink_and_barrier(v : Int) -> Int {
+  let bs = "ABCD".to_bytes()
+  let old = bs[0].to_int()
+  bs[0] = v.to_byte()
+  let cur = bs[0].to_int()
+  old * 1000 + cur
+}
+
+fn ind_add1(x : Int) -> Int { x + 1 }
+fn ind_mul3(x : Int) -> Int { x * 3 }
+fn ind_sub7(x : Int) -> Int { x - 7 }
+
+pub extern "C" fn opt_indirect_dispatch(k : Int, x : Int) -> Int {
+  let f : (Int) -> Int = match k {
+    0 => ind_add1
+    1 => ind_mul3
+    _ => ind_sub7
+  }
+  f(x) + f(x + 2)
+}
+
+pub extern "C" fn opt_mem_copy(dst_off : Int) -> Int {
+  let bs = "abcdef".to_bytes()
+  bs[0] = b'Z'
+  bs.blit_to(bs, 0, dst_off, 4)
+  bs[0].to_int() * 10000 + bs[dst_off].to_int() * 100 + bs[dst_off + 3].to_int()
+}
+
+pub extern "C" fn opt_simd_check() -> Int {
+  let a : Array[Int8] = [(2).to_int8(), (-3).to_int8(), (4).to_int8(), (5).to_int8()]
+  let b : Array[Int8] = [(3).to_int8(), (4).to_int8(), (-2).to_int8(), (1).to_int8()]
+  let d = simd_dot_i8(a, 0, b, 0, 4) // 6 - 12 - 8 + 5 = -9
+  let fa : Array[Float] = [1.0f, 2.0f, 3.0f, 4.0f]
+  let fb : Array[Float] = [2.0f, 3.0f, 4.0f, 5.0f]
+  let fdot = simd_dot_f32(fa, 0, fb, 0, 4) // 40.0
+  let fsum : Array[Float] = [0.0f, 0.0f, 0.0f, 0.0f]
+  simd_add_f32(fsum, 0, fa, 0, fb, 0, 4) // [3, 5, 7, 9]
+  simd_scale_f32(fsum, 0, fsum, 0, 2.0f, 4) // [6, 10, 14, 18]
+  d * 1000 + fdot.to_int() * 10 + fsum[3].to_int()
+}
+
+pub fn main() -> Int { 0 }
+EOF
+OPT_REG_DEV="$TMP_DIR/opt_exec_reg_dev.wasm"
+OPT_REG_REL="$TMP_DIR/opt_exec_reg_rel.wasm"
+"$PIONC" build --target wasm32 --no-wasm-opt -o "$OPT_REG_DEV" "$TMP_DIR/opt_exec_reg.pion"
+"$PIONC" build --release --target wasm32 --no-wasm-opt -o "$OPT_REG_REL" "$TMP_DIR/opt_exec_reg.pion"
+node_each_rt '
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [devPath, relPath, rtPath] = process.argv.slice(1);
+const rtLabel = path.basename(rtPath);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+
+function scanCodeOpcodes(buf) {
+  let i = 8;
+  const readUleb = () => {
+    let v = 0, s = 0;
+    while (true) {
+      const b = buf[i++];
+      v |= (b & 0x7f) << s;
+      if ((b & 0x80) === 0) return v >>> 0;
+      s += 7;
+    }
+  };
+  const skipSleb = () => { while ((buf[i++] & 0x80) !== 0) {} };
+  const found = { call_indirect: 0, memory_copy: 0, simd_v128: 0 };
+  while (i < buf.length) {
+    const sid = buf[i++];
+    const sz = readUleb();
+    const end = i + sz;
+    if (sid !== 10) { i = end; continue; }
+    const nf = readUleb();
+    for (let fi = 0; fi < nf; fi++) {
+      const bsz = readUleb();
+      const fend = i + bsz;
+      const nloc = readUleb();
+      for (let li = 0; li < nloc; li++) { readUleb(); i++; }
+      while (i < fend) {
+        const op = buf[i++];
+        if (op === 0x02 || op === 0x03 || op === 0x04) {
+          if ((buf[i] & 0x80) !== 0 && buf[i] !== 0x40) skipSleb();
+          else i++;
+        } else if (op === 0x0e) {
+          const n = readUleb();
+          for (let k = 0; k <= n; k++) readUleb();
+        } else if (op === 0x11) {
+          found.call_indirect++;
+          readUleb(); readUleb();
+        } else if (op === 0x0c || op === 0x0d || op === 0x10 || op === 0x20 || op === 0x21 ||
+          op === 0x22 || op === 0x23 || op === 0x24 || op === 0x3f || op === 0x40) {
+          readUleb();
+        } else if (op >= 0x28 && op <= 0x3e) {
+          readUleb(); readUleb();
+        } else if (op === 0x41 || op === 0x42) {
+          skipSleb();
+        } else if (op === 0x43) {
+          i += 4;
+        } else if (op === 0x44) {
+          i += 8;
+        } else if (op === 0xfc) {
+          const sub = readUleb();
+          if (sub === 10) { found.memory_copy++; readUleb(); readUleb(); }
+          else if (sub === 11) { readUleb(); }
+        } else if (op === 0xfd) {
+          found.simd_v128++;
+          const sub = readUleb();
+          if (sub <= 11) { readUleb(); readUleb(); }
+          else if (sub === 12 || sub === 13) { i += 16; }
+          else if ((sub >= 21 && sub <= 34) || (sub >= 84 && sub <= 93)) { i++; }
+        }
+      }
+      i = fend;
+    }
+    i = end;
+  }
+  return found;
+}
+
+for (const [label, p] of [["dev", devPath], ["release", relPath]]) {
+  const buf = fs.readFileSync(p);
+  const ops = scanCodeOpcodes(buf);
+  assert(ops.call_indirect > 0, label + " must emit call_indirect (0x11), got " + JSON.stringify(ops));
+  assert(ops.memory_copy > 0, label + " must emit memory.copy (0xFC 0x0A), got " + JSON.stringify(ops));
+  assert(ops.simd_v128 > 0, label + " must emit SIMD v128 (0xFD), got " + JSON.stringify(ops));
+
+  const rt = createPionRuntime({ print: () => {}, println: () => {}, eprintln: () => {} });
+  const { instance } = await WebAssembly.instantiate(buf, rt.imports);
+  rt.bindExports(instance.exports);
+  const ex = instance.exports;
+
+  for (const n of [0, 1, 2, 3, 7, 100]) {
+    let x = 13, y = 29;
+    for (let i = 0; i < n; i++) { const nx = y, ny = x + i; x = nx; y = ny; }
+    assert.equal(ex.opt_loop_swap(n, 13, 29), x * 1000 + y, label + " opt_loop_swap n=" + n);
+    const px = (n % 2 === 0) ? 13 : 29;
+    const py = (n % 2 === 0) ? 29 : 13;
+    assert.equal(ex.opt_pure_swap(n, 13, 29), px * 1000 + py, label + " opt_pure_swap n=" + n);
+  }
+  assert.equal(ex.opt_copy_prop_tee(5, 7), 5 * 3 + 2 * (5 + 7));
+  assert.equal(ex.opt_sink_and_barrier(88), 65 * 1000 + 88);
+  assert.equal(ex.opt_indirect_dispatch(0, 10), 11 + 13);
+  assert.equal(ex.opt_indirect_dispatch(1, 10), 30 + 36);
+  assert.equal(ex.opt_indirect_dispatch(2, 10), 3 + 5);
+  assert.equal(ex.opt_mem_copy(2), 90 * 10000 + 90 * 100 + 100);
+  assert.equal(ex.opt_simd_check(), -8582);
+}
+console.log("  opt_exec_reg (" + rtLabel + "): OK");
+' "$OPT_REG_DEV" "$OPT_REG_REL" "@RT@"
+
 flush_each_rt
 ) > "$TMP_DIR/seg8.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
