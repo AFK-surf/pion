@@ -70,22 +70,103 @@ fn tc_err_surplus(tc : TypeChecker, at : Span, f : String, params : Array[Param]
 }
 
 ///|
-/// The call at `sp` of `f` gives no value to those of its `params` from the `offset`-th on that are
-/// `missing`. Those that its unknown names or its surplus values stand for (`meant`) are told there.
+/// The call at `sp` of `f` gives no value to those of its `params` from the `offset`-th on that are `missing`. Those that its unknown names
+/// or its surplus values stand for (`meant`) are told there: if it is open which one that is (`""`), it may be any that takes a name.
 /// Calls that lack the same are one report: the declaration (`owner`) may be what is wrong.
 fn tc_err_no_value(
   tc : TypeChecker, sp : Span, f : String, owner : String, params : Array[Param], offset : Int,
   missing : Array[Bool], meant : Array[String],
 ) -> Unit {
-  let lacks : Array[Int] = []
-  for k, gone in missing { if gone && !meant.contains(params[offset + k].name) { lacks.push(offset + k) } }
   let mut others = 0
   for name in meant { if name == "" { others = others + 1 } }
-  if lacks.length() <= others { return }
+  let lacks : Array[Int] = []
+  let mut n = 0
+  for k, gone in missing {
+    let p = params[offset + k]
+    if !gone || meant.contains(p.name) { continue }
+    n = n + 1
+    if others == 0 || p.label_kind == 0 { lacks.push(offset + k) }
+  }
+  if n <= others || lacks.is_empty() { return }
+  let names : Array[String] = []
+  let how : Array[String] = []
   for k in lacks {
-    let name = params[k].name
-    tc_err(tc, sp, "E_TYPE_MISMATCH", "missing required argument `" + name + "` in call to `" + f + "`", "argument `" + name + "`", "missing",
-      if params[k].label_kind == 1 { "pass `" + name + "=...`" } else { "provide required argument `" + name + "`" })
-    tc_mend(tc, sp, ["value", if owner == "" { f } else { owner }, name].join(" "))
+    names.push(params[k].name)
+    how.push("`" + params[k].name + (if params[k].label_kind == 1 { "=...`" } else { "`" }))
+  }
+  let what = (if lacks.length() == 1 { "argument `" } else { "arguments `" }) + names.join("`, `") + "`"
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "missing required " + what + " in call to `" + f + "`", what, "missing",
+    if lacks.length() == 1 && params[lacks[0]].label_kind != 1 { "provide required " + what } else { "pass " + how.join(", ") })
+  tc_mend(tc, sp, ["value", if owner == "" { f } else { owner }, names.join(" ")].join(" "))
+}
+
+///|
+/// The call at `sp` of `f` was told of from the `mark`-th report on: writes what its `args` lack, the name of a value that is one more than
+/// it takes by their place, if the types show which of its `params` from the `offset`-th on (of the `ptys`) that is, and a value for those
+/// that have none.
+fn tc_edit_named(
+  tc : TypeChecker, env : Env, mark : Int, sp : Span, f : String, params : Array[Param], ptys : Array[Ty], offset : Int, args : Array[Expr],
+) -> Unit {
+  if tc.diagnostics.length() == mark { return }
+  let given : Map[String, Bool] = Map([])
+  let mut places = 0
+  for k in offset..<params.length() { if params[k].label_kind == 0 { places = places + 1 } }
+  // The arguments as they are written, how many up to the last without a name, and which are too many.
+  let list : Array[String] = []
+  let mut last = 0
+  let over : Array[Expr] = []
+  let over_at : Array[Int] = []
+  for a in args {
+    let hole = a is EIdent(n, _) && n == AWAIT_K
+    if !hole { list.push("$" + (list.length() + 1).to_string()) }
+    if a is ENamedArg(n, _, _, _) { given.set(n, true); continue }
+    places = places - 1
+    if !hole { last = list.length() }
+    if places < 0 { over.push(a); over_at.push(list.length() - 1) }
+  }
+  let n = list.length()
+  for i in mark..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    if d.message.starts_with("missing required argument") {
+      let named = list.copy()
+      let mut at = last
+      // `value p::f a b` (`tc_err_no_value`): a parameter may be called `value`.
+      let lacks : Map[String, Bool] = Map([])
+      for k, name in d.mend.split(" ") { if k > 0 { lacks.set(name, true) } }
+      for k in offset..<params.length() {
+        if !lacks.contains(params[k].name) { continue }
+        let value = default_val_for_ty(ty_at(ptys, k))
+        if params[k].label_kind == 0 { named.insert(at, value); at = at + 1 } else { named.push(params[k].name + "=" + value) }
+      }
+      tc_edit_args(tc, i, sp, n, named)
+    }
+    if !d.message.starts_with("too many positional arguments") { continue }
+    let free : Array[Int] = []
+    for k in offset..<params.length() { if params[k].label_kind != 0 && !given.contains(params[k].name) { free.push(k) } }
+    if free.is_empty() {
+      let takes : Array[String] = []
+      for k, x in list { if !over_at.contains(k) { takes.push(x) } }
+      tc_edit_args(tc, i, sp, n, takes)
+    }
+    // Nothing is said of what is in those that have to go.
+    if over.length() > free.length() { continue }
+    let calls = tc.pending_gcalls.length()
+    let tys = check_args_alone(tc, env, over)
+    tc.pending_gcalls.truncate(calls)
+    let fits = fn(x : Int, k : Int) -> Bool {
+      ty_compat(match ty_at(ptys, free[k]) { TOption(t) if params[free[k]].label_kind == 2 => t; ty => ty }, tys[x])
+    }
+    if only_fit(over.length(), free.length(), fits) is Some(fit) {
+      let names : Array[String] = []
+      for x, k in fit {
+        names.push(params[free[k]].name + "=")
+        list[over_at[x]] = names[x] + list[over_at[x]]
+      }
+      tc.diagnostics[i] = Diagnostic::{
+        ..d, fixit: "write `" + names.join("` and `") + "` before " + (if names.length() == 1 { "it" } else { "those that are too many" }),
+        mend: ["unnamed", f, names.join(" ")].join(" "),
+      }
+      tc_edit_args(tc, i, sp, n, list)
+    }
   }
 }

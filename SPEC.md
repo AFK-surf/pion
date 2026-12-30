@@ -3407,9 +3407,13 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Every other declaration is.
   - Where a call has more or fewer arguments than there are parameters, none is compared with a parameter.
     If their types allow only one way to pair them, the `fixit` names the parameters without an argument, or the arguments that are too much.
-    Two arguments that each fit only in the place of the other are one report.
-    So is a closure with more or fewer parameters than it is called with: nothing is said of its body.
+    Two arguments are one report if they do not fit where they are, but do in the place of each other: the call is checked once more with the two swapped, and what was reported of its types and is not then follows from this one mistake.
+    Reports of any other kind stay.
+    An argument that does not fit is tried in the place of each closure among the arguments as well, since a parameter of any type takes a closure too: `fold(xs, fn(s, x) { s + x }, 0)` for `fold[A, B](xs : Array[A], init : B, f : (B, A) -> B)`.
+    A closure with more or fewer parameters than it is called with is one report, and nothing is said of its body.
   - A field or a named argument that is not there stands for a missing one, and so does a value without the name that its parameter asks for: the missing one is not reported as well.
+    Where it is not clear which one is meant, no parameter that takes a name is reported as missing.
+    All arguments that one call lacks are one report.
   - A pattern that does not fit binds its names all the same.
     If it has fewer parts than there are, as many lower-case names in its scope that are not there are taken for those of the missing parts.
   - Of the branches of an `if` and the elements of an array literal, the one that does not fit the wanted type is reported, where its value is written.
@@ -3520,7 +3524,10 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Nor is there one where the `fixit` does not name the declaration.
   - `E_TYPE_MISMATCH` (arity, `"maybe"`) — too many arguments: deletes those that the types show to be too much, else the last ones;
     too few: writes a type-default placeholder (`0`, `""`, `false`, ...) in the place of each missing one, if the types show it, else for the last parameters.
-  - `E_TYPE_MISMATCH` (two arguments in each other's place, `"maybe"`) — writes each in the place of the other where both are a name, a number, a path or a field of one.
+    For a parameter `name~` it writes `name=""`, and before a value that lacks the name its parameter asks for that name, `name=`, if the types leave only one.
+    An argument is deleted with its `,`, but without a comment about one that stays, and an `x |> f` that lacks one becomes `x |> f("")`.
+  - `E_TYPE_MISMATCH` (two arguments in each other's place, `"maybe"`) — writes each value in the place of the other.
+    There is none where another report of the call has an edit, for `x~`, for a `#|` text, for the value that goes into a pipe and for the attributes of an element.
   - `E_TYPE_MISMATCH` (static method called on a value that is a name) — `p.make()` → `P::make()`, with the name that this file has for the type, and none if it has no name for it.
     It is `"machine"` if that call is right, and `"maybe"` if the method has parameters or type parameters or is `unsafe`, if there are arguments, or if a field of that name holds a function.
   - `E_TYPE_MISMATCH` (a type without `Eq`, `"maybe"`) — inserts `#derive(Eq)` before its declaration, if that is all it lacks.

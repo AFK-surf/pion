@@ -174,6 +174,7 @@ What to change depends on what is wrong, the one declaration or all its uses:
 - `cannot assign to immutable variable`: `let mut x` at its declaration. A parameter is copied first, `let mut n = n`.
 - `expects 3 argument(s), found 2`: the fix-it says which one is missing if the types show it. If all calls have one more than the declaration, the declaration may lack a parameter.
 - `argument 1 and argument 2 are in each other's place`: swap them.
+- `too many positional arguments`: a parameter declared `name~` or `name?` takes its value only as `name=value`.
 - `unknown named argument`, `unknown field`: write the name that is meant. The one that has no value because of it is not reported.
 - `variant ... expects 2 pattern argument(s), found 1`: a pattern for each, `_` for what is not needed. The names that the missing ones would bind are not reported.
 - `enum Result has no variant Some`: the value is another kind than the `match` takes it for, so every arm changes.
