@@ -2406,4 +2406,41 @@ PYEOF
 W1_BOOL_A="$("$PIONC" run "$W1_BOOL")"
 [ "$W1_BOOL_B" = "$W1_BOOL_A" ] || { echo "FAIL: nested bool output changed: '$W1_BOOL_B' vs '$W1_BOOL_A'" >&2; exit 1; }
 
+# Wave 2: L_RAW_HEX_PUSH (>= 16 triggers, 15 and test block exempt).
+W2_FILE="$TMP_DIR/wave2_raw_hex.pion"
+wf > "$W2_FILE" <<'EOF'
+pub fn bad(xs : Array[Int]) -> Unit {
+  xs.push(0x01); xs.push(0x02); xs.push(0x03); xs.push(0x04)
+  xs.push(0x05); xs.push(0x06); xs.push(0x07); xs.push(0x08)
+  xs.push(0x09); xs.push(0x0a); xs.push(0x0b); xs.push(0x0c)
+  xs.push(0x0d); xs.push(0x0e); xs.push(0x0f); xs.push(0x10)
+}
+pub fn ok15(xs : Array[Int]) -> Unit {
+  xs.push(0x01); xs.push(0x02); xs.push(0x03); xs.push(0x04)
+  xs.push(0x05); xs.push(0x06); xs.push(0x07); xs.push(0x08)
+  xs.push(0x09); xs.push(0x0a); xs.push(0x0b); xs.push(0x0c)
+  xs.push(0x0d); xs.push(0x0e); xs.push(0x0f)
+}
+test "raw hex allowed in tests" {
+  let xs : Array[Int] = []
+  xs.push(0x01); xs.push(0x02); xs.push(0x03); xs.push(0x04)
+  xs.push(0x05); xs.push(0x06); xs.push(0x07); xs.push(0x08)
+  xs.push(0x09); xs.push(0x0a); xs.push(0x0b); xs.push(0x0c)
+  xs.push(0x0d); xs.push(0x0e); xs.push(0x0f); xs.push(0x10)
+  let _ = xs.length()
+}
+EOF
+set +e
+W2_OUT="$("$PIONC" lint --json "$W2_FILE")"
+W2_RC=$?
+set -e
+[ "$W2_RC" -ne 0 ] || { echo "FAIL: wave2 expected non-zero rc" >&2; exit 1; }
+python3 -S - "$W2_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+codes = [x["code"] for x in d.get("diagnostics", [])]
+assert codes == ["L_RAW_HEX_PUSH"], f"expected single L_RAW_HEX_PUSH, got {d}"
+assert d["diagnostics"][0]["line"] == 1 and not d["diagnostics"][0].get("edits"), d
+PYEOF
+
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

@@ -779,7 +779,7 @@ def pionc_build_self_test() -> list:
 # records them. A new one is an error until it is shown to be recorded.
 # Every module of core is looked at but those that only check, format, answer questions
 # or work on another representation: nothing they find reaches a stub or an object.
-BODY_OFFLINE = {"core/lean.pion", "core/lint.pion", "core/lint_antifootgun.pion", "core/lint_idioms.pion", "core/mutex_fix.pion",
+BODY_OFFLINE = {"core/lean.pion", "core/lint.pion", "core/lint_antifootgun.pion", "core/lint_idioms.pion", "core/lint_structure.pion", "core/mutex_fix.pion",
                 "core/query.pion", "core/query_types.pion", "core/reexport.pion", "core/stub_pos.pion"}
 # Lowered functions and inline candidates, not declarations; so are the arms of a match,
 # by any name that a loop over `arms` or an index gives them (`BODY_ARM_RE`).
