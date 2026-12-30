@@ -1,10 +1,20 @@
 import PionLean.Refine
 import Models.QbeTv
-import Px.QbeTv
+import Pt.QbeTv
 import PionProofs.QbeTvSem
 /-! How the values of `tools/qbe_tv` stand for those of its model. -/
 open PionLean.Sem Aeneas.Std
 set_option maxHeartbeats 1000000
+
+theorem PionProofs.QbeTvP.hasCode_of_subset {Γ : Ctx}
+    {cs ds : List (ClosId × (List Val → List Val → Expr))}
+    [h : Γ.HasCode ds] (hsub : ∀ c ∈ cs, c ∈ ds) : Γ.HasCode cs where
+  out := by
+    intro hlc GF _
+    refine Iris.BI.Entails.trans h.out ?_
+    iintro %hds
+    ipureintro
+    exact fun c hc => hds c (hsub c hc)
 
 instance : Plain Pt.qbe_tv.Cls := {}
 instance : Plain Pt.qbe_tv.UnOp := {}
@@ -65,11 +75,184 @@ theorem Pt.qbe_tv.ValGraph.closeNew {H : Heap} {x : _root_.qbe_tv.ValGraph} {a :
       · exact r0.dom l h
       · exact r1.dom l h⟩
 macro_rules | `(tactic| pobj_open $h) => `(tactic| replace $h := Pt.qbe_tv.ValGraph.open $h)
-macro "pclose_qbe_tv_ValGraph" : tactic => `(tactic| first
-  | exact Pt.qbe_tv.ValGraph.close (by assumption) (by prep) (by prep) (by assumption) (by assumption) (by assumption)
-  | exact Pt.qbe_tv.ValGraph.close1 (by assumption) (by prep) (by prep) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.ValGraph.close2 (by assumption) (by prep) (by prep) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.ValGraph.closeNew (by assumption) (by prep) (by prep) (by heap_disj) (by heap_disj) (by heap_disj))
+section FastPclose
+open Lean Elab Tactic Meta PionLean.Sem
+
+private def solveObjClose
+    (ctorName : Name)
+    (allSpec : Array (Bool × Nat × Name × Name)) -- (isPlain, idxOrPlainSlot, px, pc)
+    (closeName : Name)
+    (closeKNames : Array (Nat × Name))
+    (closeNewName : Name) : TacticM Unit := do
+  let g ← getMainGoal
+  g.withContext do
+    let t ← whnfR (← instantiateMVars (← g.getType))
+    unless t.isAppOfArity ``Heap.rep 7 do throwError "pclose: not Heap.rep"
+    let H := t.getArg! 0
+    let x := t.getArg! 5
+    let a := t.getArg! 6
+    let xIsMVar := x.getAppFn.isMVar
+    let lctx ← getLCtx
+    let mut ats : Array (FVarId × Lean.Expr) := #[]
+    let mut mems : Std.HashMap Lean.Expr FVarId := {}
+    let mut zeros : Std.HashMap Lean.Expr FVarId := {}
+    let mut hass : Std.HashMap Lean.Expr FVarId := {}
+    let mut eqByRhs : Std.HashMap Lean.Expr (FVarId × Lean.Expr) := {}
+    let mut repsByHY : Std.HashMap Lean.Expr (Array LocalDecl) := {}
+    for d in lctx do
+      if d.isImplementationDetail then continue
+      let dt := (← instantiateMVars d.type).consumeMData
+      if dt.isAppOfArity ``Heap.at 5 && dt.getArg! 0 == H && dt.getArg! 3 == a then
+        ats := ats.push (d.fvarId, dt.getArg! 4)
+      else if dt.isAppOfArity ``Heap.rep 7 && dt.getArg! 0 == H then
+        let yk := dt.getArg! 6
+        repsByHY := repsByHY.insert yk ((repsByHY.getD yk #[]).push (d.setType dt))
+      else if dt.isAppOfArity ``Heap.Has 2 && dt.getArg! 0 == H then
+        hass := hass.insert (dt.getArg! 1) d.fvarId
+      else if dt.isAppOfArity ``Eq 3 then
+        let lhs := dt.getArg! 1
+        let rhs := dt.getArg! 2
+        if rhs.nat? == some 0 && lhs.isApp && lhs.appArg!.isAppOfArity ``Addr.loc 1 && lhs.appArg!.appArg! == a then
+          zeros := zeros.insert lhs.appFn! d.fvarId
+        if !eqByRhs.contains rhs then eqByRhs := eqByRhs.insert rhs (d.fvarId, lhs)
+      else if dt.isApp && dt.appArg!.isAppOfArity ``Addr.loc 1 && dt.appArg!.appArg! == a && !dt.isAppOf ``Not && !dt.isAppOf ``Locs.one then
+        mems := mems.insert dt.appFn! d.fvarId
+    if ats.isEmpty then throwError "pclose: no H.at for cell"
+    let mut lastErr : Option Exception := none
+    for (h0Fid, c) in ats do
+      let s ← saveState
+      try
+        let mut pPfs : Array Lean.Expr := #[]
+        let mut fData : Array (Nat × Lean.Expr × Lean.Expr) := #[]
+        let mut ctorArgs : Array Lean.Expr := #[]
+        for (isPlain, idx, px, pc) in allSpec do
+          let rhs ← mkProjection c pc
+          if isPlain then
+            if xIsMVar then
+              match eqByRhs[rhs]? with
+              | some (fid, lhs) =>
+                pPfs := pPfs.push (.fvar fid)
+                ctorArgs := ctorArgs.push lhs
+              | none =>
+                pPfs := pPfs.push (← mkEqRefl rhs)
+                ctorArgs := ctorArgs.push rhs
+            else
+              let lhs ← mkProjection x px
+              let eqTy ← mkEq lhs rhs
+              let pm ← mkFreshExprMVar eqTy .syntheticOpaque
+              setGoals [pm.mvarId!]
+              evalTactic (← `(tactic| first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)))
+              pPfs := pPfs.push (← instantiateMVars pm)
+              ctorArgs := ctorArgs.push lhs
+          else
+            if xIsMVar then
+              let cands := repsByHY.getD rhs #[]
+              let mut picked : Option (Lean.Expr × Lean.Expr × Lean.Expr) := none
+              for d in cands do
+                picked := some (d.type.getArg! 1, d.type.getArg! 5, .fvar d.fvarId)
+                break
+              if let some (Fi, vi, ri) := picked then
+                fData := fData.push (idx, Fi, ri)
+                ctorArgs := ctorArgs.push vi
+              else
+                let lhs ← mkProjection x px
+                let mF ← mkFreshExprMVar (mkConst ``Locs)
+                let repTy ← mkAppM ``Heap.rep #[H, mF, lhs, rhs]
+                let rm ← mkFreshExprMVar repTy .syntheticOpaque
+                setGoals [rm.mvarId!]
+                evalTactic (← `(tactic| prep))
+                fData := fData.push (idx, ← instantiateMVars mF, ← instantiateMVars rm)
+                ctorArgs := ctorArgs.push (← instantiateMVars lhs)
+            else
+              let lhs ← mkProjection x px
+              let mF ← mkFreshExprMVar (mkConst ``Locs)
+              let repTy ← mkAppM ``Heap.rep #[H, mF, lhs, rhs]
+              let rm ← mkFreshExprMVar repTy .syntheticOpaque
+              setGoals [rm.mvarId!]
+              evalTactic (← `(tactic| prep))
+              fData := fData.push (idx, ← instantiateMVars mF, ← instantiateMVars rm)
+              ctorArgs := ctorArgs.push lhs
+        let xVal := if xIsMVar then mkAppN (mkConst ctorName) ctorArgs else x
+        let mut counts : Array ((Lean.Expr × Lean.Expr) × Nat) := #[]
+        for (idx, Fi, _) in fData do
+          if Fi.isAppOfArity ``Locs.Part 3 && (Fi.getArg! 2).nat? == some idx then
+            let key := (Fi.getArg! 0, Fi.getArg! 1)
+            match counts.findIdx? (fun (k, _) => k == key) with
+            | some j =>
+              let (k, n) := counts[j]!
+              counts := counts.set! j (k, n + 1)
+            | none => counts := counts.push (key, 1)
+        let bestBase : Option (Lean.Expr × Lean.Expr) :=
+          (counts.foldl (init := none) fun acc (k, n) =>
+            match acc with
+            | none => some (k, n)
+            | some (_, bn) => if n > bn then some (k, n) else acc).map (·.1)
+        let sf ← SetFacts.get
+        let tryAssign (pf : Lean.Expr) : MetaM Bool := do
+          let pf ← instantiateMVars pf
+          let pty ← inferType pf
+          if ← withReducible (isDefEq pty t) then
+            g.assign pf; return true
+          return false
+        let mut done := false
+        if let some (Fbase, tbase) := bestBase then
+          if let (some h1Fid, some htFid, some hFFid) := (mems[Fbase]?, zeros[tbase]?, hass[Fbase]?) then
+            let changed := fData.filter fun (idx, Fi, _) =>
+              !(Fi.isAppOfArity ``Locs.Part 3 && Fi.getArg! 0 == Fbase && Fi.getArg! 1 == tbase && (Fi.getArg! 2).nat? == some idx)
+            if changed.isEmpty then
+              let impl : Array (Option Lean.Expr) := #[some H, some Fbase, some xVal, some a, some tbase, some c]
+              let rs : Array Lean.Expr := fData.map (fun d => d.2.2)
+              let args : Array (Option Lean.Expr) := impl ++ (#[Lean.Expr.fvar h0Fid] ++ rs ++ pPfs ++ #[Lean.Expr.fvar h1Fid, Lean.Expr.fvar htFid, Lean.Expr.fvar hFFid]).map some
+              let pf ← mkAppOptM closeName args
+              done ← tryAssign pf
+            else if changed.size == 1 then
+              let (k, Fk, rk) := changed[0]!
+              if let some (_, ckName) := closeKNames.find? (·.1 == k) then
+                if let some hd ← sf.disj? Fk Fbase then
+                  let same := (fData.filter (·.1 != k)).map (·.2.2)
+                  let impl : Array (Option Lean.Expr) := #[some H, some Fbase, some xVal, some a, some Fk, some tbase, some c]
+                  let args : Array (Option Lean.Expr) := impl ++ (#[Lean.Expr.fvar h0Fid] ++ same ++ #[rk] ++ pPfs ++ #[Lean.Expr.fvar h1Fid, Lean.Expr.fvar htFid, hd, Lean.Expr.fvar hFFid]).map some
+                  let pf ← mkAppOptM ckName args
+                  done ← tryAssign pf
+        if !done then
+          let oneA := mkApp (mkConst ``Locs.one) a
+          let mut disjs : Array Lean.Expr := #[]
+          let mut ok := true
+          for (_, Fi, _) in fData do
+            match ← sf.disj? oneA Fi with
+            | some p => disjs := disjs.push p
+            | none => ok := false; break
+          if ok then
+            for i in [0:fData.size] do
+              for j in [i+1:fData.size] do
+                match ← sf.disj? fData[i]!.2.1 fData[j]!.2.1 with
+                | some p => disjs := disjs.push p
+                | none => ok := false; break
+              if !ok then break
+          if ok then
+            let impl : Array (Option Lean.Expr) := #[some H, some xVal, some a] ++ (fData.map (fun (_, Fi, _) => some Fi)) ++ #[some c]
+            let rs : Array Lean.Expr := fData.map (fun d => d.2.2)
+            let args : Array (Option Lean.Expr) := impl ++ (#[Lean.Expr.fvar h0Fid] ++ rs ++ pPfs ++ disjs).map some
+            let pf ← mkAppOptM closeNewName args
+            done ← tryAssign pf
+        if done then
+          setGoals []
+          return
+        s.restore
+      catch e =>
+        lastErr := some e
+        s.restore
+    match lastErr with
+    | some e => throw e
+    | none => throwError "pclose: could not close{indentExpr t}"
+
+elab "pclose_qbe_tv_ValGraph" : tactic =>
+  solveObjClose
+    ``_root_.qbe_tv.ValGraph.mk
+    #[(false, 1, `nodes, `nodes), (false, 2, `buckets, `buckets)]
+    ``Pt.qbe_tv.ValGraph.close
+    #[(1, ``Pt.qbe_tv.ValGraph.close1), (2, ``Pt.qbe_tv.ValGraph.close2)]
+    ``Pt.qbe_tv.ValGraph.closeNew
 
 instance : Rep _root_.qbe_tv.Phi Pt.qbe_tv.Phi where
   rel H F x y := match x, y with
@@ -428,28 +611,29 @@ theorem Pt.qbe_tv.TgtState.closeNew {H : Heap} {x : _root_.qbe_tv.TgtState} {a :
       · exact r18.dom l h
       · exact r20.dom l h⟩
 macro_rules | `(tactic| pobj_open $h) => `(tactic| replace $h := Pt.qbe_tv.TgtState.open $h)
-macro "pclose_qbe_tv_TgtState" : tactic => `(tactic| first
-  | exact Pt.qbe_tv.TgtState.close (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close1 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close2 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close3 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close4 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close5 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close6 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close7 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close8 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close9 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close10 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close11 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close12 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close13 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close14 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close15 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close16 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close17 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close18 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.close19 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
-  | exact Pt.qbe_tv.TgtState.closeNew (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj) (by heap_disj))
+elab "pclose_qbe_tv_TgtState" : tactic =>
+  solveObjClose
+    ``_root_.qbe_tv.TgtState.mk
+    #[(false, 1, `tvid, `tvid), (false, 2, `ps, `ps), (false, 3, `pt, `pt), (false, 4, `pe, `pe),
+      (false, 5, `e_sp, `e_sp), (false, 6, `e_tp, `e_tp), (false, 7, `e_sh, `e_sh), (false, 8, `e_th, `e_th),
+      (false, 9, `e_fs, `e_fs), (false, 10, `cur_cf, `cur_cf), (true, 0, `phi_facts, `phi_facts),
+      (false, 11, `bm_t, `bm_t), (false, 12, `bm_s, `bm_s), (false, 13, `bm_head, `bm_head), (false, 14, `bm_next, `bm_next),
+      (false, 15, `pq_head, `pq_head), (false, 16, `pq_next, `pq_next), (false, 17, `trace, `trace),
+      (false, 18, `cur_steps, `cur_steps), (true, 1, `cur_fin, `cur_fin), (false, 19, `pcs, `pcs)]
+    ``Pt.qbe_tv.TgtState.close
+    #[(1, ``Pt.qbe_tv.TgtState.close1), (2, ``Pt.qbe_tv.TgtState.close2),
+      (3, ``Pt.qbe_tv.TgtState.close3), (4, ``Pt.qbe_tv.TgtState.close4),
+      (5, ``Pt.qbe_tv.TgtState.close5), (6, ``Pt.qbe_tv.TgtState.close6),
+      (7, ``Pt.qbe_tv.TgtState.close7), (8, ``Pt.qbe_tv.TgtState.close8),
+      (9, ``Pt.qbe_tv.TgtState.close9), (10, ``Pt.qbe_tv.TgtState.close10),
+      (11, ``Pt.qbe_tv.TgtState.close11), (12, ``Pt.qbe_tv.TgtState.close12),
+      (13, ``Pt.qbe_tv.TgtState.close13), (14, ``Pt.qbe_tv.TgtState.close14),
+      (15, ``Pt.qbe_tv.TgtState.close15), (16, ``Pt.qbe_tv.TgtState.close16),
+      (17, ``Pt.qbe_tv.TgtState.close17), (18, ``Pt.qbe_tv.TgtState.close18),
+      (19, ``Pt.qbe_tv.TgtState.close19)]
+    ``Pt.qbe_tv.TgtState.closeNew
+
+end FastPclose
 
 instance : Rep _root_.qbe_tv.Cert Pt.qbe_tv.Cert where
   rel H F x y := match x, y with

@@ -18,6 +18,8 @@ on:
       - 'lean/PionLean/**'
       - 'tests/lean/inputs.lock'
       - 'runtime/**'
+      - 'scripts/build-runtime.sh'
+      - 'benchmarks/example-size.tsv'
       - 'scripts/build-qbe.sh'
       - 'vendor/qbe/**'
   workflow_dispatch:
@@ -217,11 +219,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     env:
-      LEAN_LAKE_JOBS: "2"
+      LEAN_LAKE_JOBS: "4"
       AENEAS_REV: 2e3d4488280bb8a95411db81019a7854a784861f
       ELAN_VERSION: v4.4.0
       LEAN_SEED_SHA256: 51c6864dc0c77f8b399bf322d9029abb1fbe7f19f81a5c0504dce3637da9ba55
-      LEAN_PROOFS_SEED_SHA256: 36adfe9fa7f28ecdb6ecfb30cd4a5527f7d916b82764415acf9ca25c192de30c
+      LEAN_PROOFS_SEED_SHA256: 39255fb9f628c01c058cd291d3ef5e486688bb443cab5abc96bb90a1dc6c5346
     steps:
       - name: Record job start
         run: |
@@ -393,6 +395,36 @@ jobs:
             echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
           fi
 
+      - name: Restore Linux x86_64 runtime cache
+        if: steps.changes.outputs.run == 'true'
+        id: rtcache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/lean-pion/lib/libpionrt.a
+            ${{ runner.temp }}/lean-pion/lib/libpionrt_cli.a
+            ${{ runner.temp }}/lean-pion/lib/libpionrt_simd.a
+          key: rt-linux-x86_64-v1-${{ hashFiles('runtime/**', 'scripts/build-runtime.sh', 'benchmarks/example-size.tsv') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Validate restored Linux runtime cache
+        if: steps.changes.outputs.run == 'true'
+        env:
+          CACHE_HIT: ${{ steps.rtcache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ] &&
+             [ -s "$RUNNER_TEMP/lean-pion/lib/libpionrt.a" ] &&
+             [ -s "$RUNNER_TEMP/lean-pion/lib/libpionrt_cli.a" ] &&
+             [ -s "$RUNNER_TEMP/lean-pion/lib/libpionrt_simd.a" ]; then
+            echo "runtime cache hit validated; skipping build-runtime.sh"
+            echo "PION_SKIP_RT_BUILD=1" >> "$GITHUB_ENV"
+          else
+            if [ "$CACHE_HIT" = true ]; then
+              echo "::warning title=Invalid runtime cache::restored libpionrt archives incomplete; rebuilding"
+              rm -f "$RUNNER_TEMP/lean-pion/lib/libpionrt.a" "$RUNNER_TEMP/lean-pion/lib/libpionrt_cli.a" "$RUNNER_TEMP/lean-pion/lib/libpionrt_simd.a"
+            fi
+            echo "PION_SKIP_RT_BUILD=0" >> "$GITHUB_ENV"
+          fi
+
       - name: Restore Lean toolchain and dependencies
         if: steps.changes.outputs.run == 'true'
         id: lean-seed
@@ -445,14 +477,16 @@ jobs:
           }
 
           fetch_lean_baseline() {
-            curl -fsSL --retry 1 "$releases/lean-seed-v19/$baseline" -o "$RUNNER_TEMP/$baseline"
+            curl -fsSL --retry 1 "$releases/lean-seed-v20/$baseline" -o "$RUNNER_TEMP/$baseline"
             echo "$LEAN_PROOFS_SEED_SHA256  $RUNNER_TEMP/$baseline" | sha256sum -c -
           }
 
           build_candidate() {
             mkdir -p "$bin"
             PION_QBE_BUILD_DIR="$RUNNER_TEMP/lean-qbe-build" sh scripts/build-qbe.sh "$bin/qbe"
-            sh scripts/build-runtime.sh --out-dir "$lib" --cli
+            if [ "${PION_SKIP_RT_BUILD:-0}" != "1" ]; then
+              sh scripts/build-runtime.sh --out-dir "$lib" --cli
+            fi
             . scripts/need-built.sh
             need_built build-qbe.sh "$bin/qbe"
             need_built build-runtime.sh "$lib/libpionrt.a" "$lib/libpionrt_cli.a" "$lib/libpionrt_simd.a"
@@ -529,6 +563,16 @@ jobs:
             ${{ runner.temp }}/lean-pion/bin/qbe
             ${{ runner.temp }}/lean-qbe-build
           key: qbe-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Save Linux x86_64 runtime cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.rtcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/lean-pion/lib/libpionrt.a
+            ${{ runner.temp }}/lean-pion/lib/libpionrt_cli.a
+            ${{ runner.temp }}/lean-pion/lib/libpionrt_simd.a
+          key: rt-linux-x86_64-v1-${{ hashFiles('runtime/**', 'scripts/build-runtime.sh', 'benchmarks/example-size.tsv') }}-${{ steps.qbe_key.outputs.h }}
 
       - name: Collect the warmed toolchain cache
         if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-seed.outputs.cache-hit != 'true'
