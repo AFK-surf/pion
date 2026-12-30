@@ -2090,4 +2090,122 @@ p6 = d6["selection"]["packages"][0]
 assert p6["fallback_reason"] == "baseline_corrupt" and p6["selected"] == p6["candidates"], p6
 PY
 
-echo "PASS: p_reach_affected_tests (all 11 sections)"
+echo "=== [12/12] Grouped >16-file package: --write-reach, --affected-from, #1855 pure consts, single-chunk .reach self-heal & monolith parity ==="
+python3 -SI - "$PIONC" "$TMP_DIR/s12" <<'PY'
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+pionc = sys.argv[1]
+wdir = Path(sys.argv[2])
+wdir.mkdir(parents=True, exist_ok=True)
+cas = wdir / "cas"
+cas.mkdir()
+
+def run_test(pkg_dir, *extra, trace=False, test_cache=False, check=True):
+    env = dict(os.environ, PION_CACHE_DIR=str(cas))
+    if trace:
+        env["PION_CAS_TRACE"] = "1"
+    else:
+        env.pop("PION_CAS_TRACE", None)
+    if test_cache:
+        env.pop("PION_NO_TEST_CACHE", None)
+    else:
+        env["PION_NO_TEST_CACHE"] = "1"
+    p = subprocess.run([pionc, "test", "--release", "--json", *extra, str(pkg_dir)], env=env, text=True, capture_output=True)
+    if check and p.returncode != 0:
+        raise AssertionError(f"cmd failed ({p.returncode}): {extra}\nstdout={p.stdout}\nstderr={p.stderr}")
+    doc = json.loads(p.stdout)
+    return p, doc
+
+def write_grp_pkg(root: Path, h0_delta: int = 0, pure_extra: str = "", t2_extra: str = ""):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pion.toml").write_text('[package]\nname = "grp_app"\nversion = "0.1.0"\n')
+    for i in range(18):
+        if i == 0:
+            body = f"pub fn gh0(x : Int) -> Int {{ x + {h0_delta} }}\n{pure_extra}\n"
+        elif i == 1:
+            body = 'pub fn gh1(x : Int) -> Int { x + 1 }\ntest "gt_0" { assert(gh0(10) == 10, "0") }\n'
+        elif i == 9:
+            body = 'pub fn gh9(x : Int) -> Int { x + 9 }\ntest "gt_1" { assert(gh1(1) == 2, "1") }\n'
+        elif i == 17:
+            body = f'pub fn gh17(x : Int) -> Int {{ x + 17 }}\ntest "gt_2" {{ assert(gh17(1) == 18, "2"){t2_extra} }}\n'
+        else:
+            body = f"pub fn gh{i}(x : Int) -> Int {{ x + {i} }}\n"
+        (root / f"g{i:02d}.pion").write_text(body)
+
+def write_mono_pkg(root: Path, h0_delta: int = 0, pure_extra: str = "", t2_extra: str = ""):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pion.toml").write_text('[package]\nname = "mono_app"\nversion = "0.1.0"\n')
+    parts = [f"pub fn gh0(x : Int) -> Int {{ x + {h0_delta} }}", pure_extra,
+             'pub fn gh1(x : Int) -> Int { x + 1 }',
+             'pub fn gh17(x : Int) -> Int { x + 17 }',
+             'test "gt_0" { assert(gh0(10) == 10, "0") }',
+             'test "gt_1" { assert(gh1(1) == 2, "1") }',
+             f'test "gt_2" {{ assert(gh17(1) == 18, "2"){t2_extra} }}']
+    (root / "main.pion").write_text("\n".join(parts) + "\n")
+
+grp = wdir / "grp_app"
+mono = wdir / "mono_app"
+base_pure = "pub let PURE_U : Array[Int] = [1, 2, 3]"
+write_grp_pkg(grp, pure_extra=base_pure)
+write_mono_pkg(mono, pure_extra=base_pure)
+
+g_base = wdir / "g_base.json"
+m_base = wdir / "m_base.json"
+pg1, dg1 = run_test(grp, "--write-reach", str(g_base), trace=True, test_cache=True)
+assert dg1["ok"] and dg1["total"] == 3 and dg1["passed"] == 3, dg1
+assert dg1.get("reach_snapshot") == {"written": True}, dg1
+assert list((cas / "obj").glob("*.objs")), "expected grouped .objs manifest"
+assert list((cas / "ssa").glob("*.reach")), "expected grouped chunk ssa/*.reach"
+assert not list((cas / "testbin").glob("*.reach")), "unexpected testbin/*.reach for grouped pkg"
+run_test(mono, "--write-reach", str(m_base), test_cache=True)
+
+# 12a: Warm no-op --affected-from selects 0 tests on both grouped & monolith
+pg0, dg0 = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
+pm0, dm0 = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
+assert dg0["selection"]["packages"][0]["selected"] == 0, dg0
+assert dm0["selection"]["packages"][0]["selected"] == 0, dm0
+assert "testmeta=grp_app HIT" in pg0.stderr, pg0.stderr
+assert "REBUILD_REACH" not in pg0.stderr, pg0.stderr
+
+# 12b: Delete ONE chunk ssa/*.reach -> zero-QBE self-heal via grp=1, NO fallback/MISS
+reaches = sorted((cas / "ssa").glob("*.reach"))
+assert len(reaches) >= 2, f"expected >=2 grouped chunk .reach files, got {reaches}"
+reaches[0].unlink()
+pg_heal, dg_heal = run_test(grp, "--write-reach", str(wdir / "g_heal.json"), trace=True, test_cache=True)
+assert dg_heal["ok"] and dg_heal["total"] == 3, dg_heal
+assert "testmeta=grp_app HIT" in pg_heal.stderr, pg_heal.stderr
+assert "REBUILD_REACH reason=reach_missing grp=1" in pg_heal.stderr, pg_heal.stderr
+assert "REBUILD_REACH_FALLBACK" not in pg_heal.stderr, pg_heal.stderr
+assert "testmeta=grp_app MISS" not in pg_heal.stderr, pg_heal.stderr
+assert reaches[0].is_file() and reaches[0].stat().st_size > 0, "evicted chunk .reach was not restored"
+
+# 12c: Edit 1 test file -> matches monolith (selected == 1, gt_2 only), testres caches unchanged tests
+write_grp_pkg(grp, pure_extra=base_pure, t2_extra="; assert(true, \"ok\")")
+write_mono_pkg(mono, pure_extra=base_pure, t2_extra="; assert(true, \"ok\")")
+pg_e, dg_e = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
+pm_e, dm_e = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
+assert dg_e["selection"]["packages"][0]["selected"] == 1, dg_e
+assert dm_e["selection"]["packages"][0]["selected"] == 1, dm_e
+assert dg_e["selection"]["packages"][0]["selected"] == dm_e["selection"]["packages"][0]["selected"]
+assert "hit=0" in pg_e.stderr or "testmeta=grp_app MISS" in pg_e.stderr, pg_e.stderr
+
+# 12d: Edit detached pure runtime let (#1855) -> BOTH grouped and monolith pick 1 canary!
+write_grp_pkg(grp, pure_extra="pub let PURE_U : Array[Int] = [1, 2, 3, 4]")
+write_mono_pkg(mono, pure_extra="pub let PURE_U : Array[Int] = [1, 2, 3, 4]")
+pg_p, dg_p = run_test(grp, "--affected-from", str(g_base), "--explain", trace=True, test_cache=True)
+pm_p, dm_p = run_test(mono, "--affected-from", str(m_base), "--explain", test_cache=True)
+gp = dg_p["selection"]["packages"][0]
+mp = dm_p["selection"]["packages"][0]
+assert gp["selected"] == 1 and gp["reasons"].get("canary") == 1, gp
+assert mp["selected"] == 1 and mp["reasons"].get("canary") == 1, mp
+assert "testres=grp_app hit=0" in pg_p.stderr, pg_p.stderr
+
+# 12e: Unreferenced pure runtime let startup panic is caught by grouped canary
+write_grp_pkg(grp, pure_extra='pub let PURE_U : Array[Int] = [1, 2, 3]\nlet BOOM : Int = { if gh0(1) == 1 { panic("grp boom") }\n 0 }')
+pg_b, dg_b = run_test(grp, "--affected-from", str(g_base), "--explain", check=False, trace=True, test_cache=True)
+assert pg_b.returncode != 0 and dg_b["failed"] >= 1, (pg_b.returncode, dg_b, pg_b.stderr)
+assert dg_b["selection"]["packages"][0]["reasons"].get("canary") == 1, dg_b
+PY
+
+echo "PASS: p_reach_affected_tests (all 12 sections)"

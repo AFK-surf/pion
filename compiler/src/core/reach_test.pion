@@ -2916,3 +2916,147 @@ test "reach: out-ptr str parsers, self passed to calls, transitive self-read, an
   )
   assert_true(f_memcpy_dp.init_order_fp != empty.init_order_fp, "memcpy must clear fresh_arr_dp_regs")
 }
+
+///|
+test "reach: grouped multi-unit lookup, dup/corrupt fail-closed, cross-chunk init_roots and #1855 pure consts" {
+  let t0 = reach_test_fn_sym_single("t0")
+  let t1 = reach_test_fn_sym_single("t1")
+  let owner_ssa =
+    "export data $pion_const_PURE = align 8 { z 8 }\n" +
+    "export data $pion_consts_inited = align 4 { z 4 }\n" +
+    "export function $pion_init_consts__body() {\n@start\n" +
+    "# pion-init-begin $pion_const_PURE\n" +
+    " %v =l call $pure_helper(l 1)\n" +
+    " storel %v, $pion_const_PURE\n" +
+    "# pion-init-end\n" +
+    " ret\n}\n" +
+    "export function $pion_init_consts() {\n@start\n" +
+    " call $pion_once_call(l $pion_consts_inited, l $pion_init_consts__body)\n" +
+    " ret\n}\n" +
+    "export function w $main(w %argc, l %argv) {\n@start\n" +
+    " call $pion_init_consts()\n" +
+    " ret 0\n}\n"
+  let chunk0_ssa =
+    "export function l $pure_helper(l %x) {\n@start\n %r =l add %x, 41\n ret %r\n}\n" +
+    "export function $" + t0 + "() {\n@start\n %p =l loadl $pion_const_PURE\n ret\n}\n"
+  let chunk1_ssa =
+    "export function $" + t1 + "() {\n@start\n ret\n}\n"
+  let mk_grp = fn(c0 : String, c1 : String, ow : String, k : String) -> Array[ReachBoundUnit] {
+    [
+      ReachBoundUnit::{ stable_pkg_id: "g", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(c0, k + "0") },
+      ReachBoundUnit::{ stable_pkg_id: "g", logical_unit_id: "testobj", chunk_idx: 1, unit: reach_scan_ssa(c1, k + "1") },
+      ReachBoundUnit::{ stable_pkg_id: "g", logical_unit_id: "testobj", chunk_idx: 2, unit: reach_scan_ssa(ow, k + "2") },
+    ]
+  }
+  let g1 = match reach_compute_pkg_fingerprints(mk_grp(chunk0_ssa, chunk1_ssa, owner_ssa, "a"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Ok(v) => v
+    Err(e) => panic("grouped ok failed: " + e)
+  }
+  // Editing pure helper of detached pure const must NOT disturb t1 or init_order_fp,
+  // but MUST change pure_inits_fp and t0 (which reads $pion_const_PURE).
+  let chunk0_ssa_v2 =
+    "export function l $pure_helper(l %x) {\n@start\n %r =l add %x, 42\n ret %r\n}\n" +
+    "export function $" + t0 + "() {\n@start\n %p =l loadl $pion_const_PURE\n ret\n}\n"
+  let g2 = match reach_compute_pkg_fingerprints(mk_grp(chunk0_ssa_v2, chunk1_ssa, owner_ssa, "b"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Ok(v) => v
+    Err(e) => panic("grouped v2 failed: " + e)
+  }
+  assert_eq(g1.init_order_fp, g2.init_order_fp)
+  assert_true(g1.pure_inits_fp != g2.pure_inits_fp, "pure_inits_fp must change on detached pure const helper edit")
+  assert_true(g1.test_fps[0] != g2.test_fps[0], "t0 reading detached pure const must change")
+  assert_eq(g1.test_fps[1], g2.test_fps[1])
+
+  // Split owner chunk: data $pion_const_PURE in chunk 0, init_consts in chunk 2.
+  let owner_no_data =
+    "export data $pion_consts_inited = align 4 { z 4 }\n" +
+    "export function $pion_init_consts__body() {\n@start\n" +
+    "# pion-init-begin $pion_const_PURE\n" +
+    " %v =l call $pure_helper(l 1)\n" +
+    " storel %v, $pion_const_PURE\n" +
+    "# pion-init-end\n" +
+    " ret\n}\n" +
+    "export function $pion_init_consts() {\n@start\n" +
+    " call $pion_once_call(l $pion_consts_inited, l $pion_init_consts__body)\n" +
+    " ret\n}\n" +
+    "export function w $main(w %argc, l %argv) {\n@start\n" +
+    " call $pion_init_consts()\n" +
+    " ret 0\n}\n"
+  let c0_with_data = "export data $pion_const_PURE = align 8 { z 8 }\n" + chunk0_ssa
+  let c0_with_data_v2 = "export data $pion_const_PURE = align 8 { z 8 }\n" + chunk0_ssa_v2
+  let gs1 = match reach_compute_pkg_fingerprints(mk_grp(c0_with_data, chunk1_ssa, owner_no_data, "s1"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Ok(v) => v
+    Err(e) => panic("split owner ok failed: " + e)
+  }
+  let gs2 = match reach_compute_pkg_fingerprints(mk_grp(c0_with_data_v2, chunk1_ssa, owner_no_data, "s2"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Ok(v) => v
+    Err(e) => panic("split owner v2 failed: " + e)
+  }
+  assert_eq(gs1.init_order_fp, gs2.init_order_fp)
+  assert_true(gs1.pure_inits_fp != gs2.pure_inits_fp, "split-owner pure_inits_fp must change")
+  assert_eq(gs1.test_fps[1], gs2.test_fps[1])
+
+  // Non-owner chunk init_roots must also be collected.
+  let c1_extra_u = reach_scan_ssa(
+    "export function $pion_extra_init_consts() {\n@start\n call $pion_impure_side()\n ret\n}\n" +
+    "export function $" + t1 + "() {\n@start\n ret\n}\n",
+    "ni1",
+  )
+  let c1_with_extra_init = ReachUnit::{ ..c1_extra_u, init_roots: ["pion_extra_init_consts"] }
+  let bu_non_owner_init = [
+    ReachBoundUnit::{ stable_pkg_id: "g", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(chunk0_ssa, "ni0") },
+    ReachBoundUnit::{ stable_pkg_id: "g", logical_unit_id: "testobj", chunk_idx: 1, unit: c1_with_extra_init },
+    ReachBoundUnit::{ stable_pkg_id: "g", logical_unit_id: "testobj", chunk_idx: 2, unit: reach_scan_ssa(owner_ssa, "ni2") },
+  ]
+  let g_non_owner_init = match reach_compute_pkg_fingerprints(bu_non_owner_init, 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Ok(v) => v
+    Err(e) => panic("non-owner init_roots failed: " + e)
+  }
+  assert_true(g_non_owner_init.init_order_fp != g1.init_order_fp, "non-owner init_roots must affect init_order_fp")
+  assert_true(!g_non_owner_init.test_pure[1], "impure non-owner init_root must taint purity")
+
+  // Duplicate export pion_test_fn_* in grouped mode -> reach_corrupt.
+  let dup_exp = "export function $" + t0 + "() {\n@start\n ret\n}\n" + chunk1_ssa
+  match reach_compute_pkg_fingerprints(mk_grp(chunk0_ssa, dup_exp, owner_ssa, "de"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("duplicate export test fn in grouped mode must return reach_corrupt")
+  }
+  // Export + local shadow pion_test_fn_* in grouped mode -> reach_corrupt.
+  let dup_loc = "function $" + t0 + "() {\n@start\n ret\n}\n" + chunk1_ssa
+  match reach_compute_pkg_fingerprints(mk_grp(chunk0_ssa, dup_loc, owner_ssa, "dl"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("export+local test fn in grouped mode must return reach_corrupt")
+  }
+  // Weak + export pion_test_fn_* in grouped mode -> reach_corrupt.
+  let dup_weak = "weak function $" + t0 + "() {\n@start\n ret\n}\n" + chunk1_ssa
+  match reach_compute_pkg_fingerprints(mk_grp(chunk0_ssa, dup_weak, owner_ssa, "dw"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("weak+export test fn in grouped mode must return reach_corrupt")
+  }
+  // Local-only (non-exported) pion_test_fn_* in grouped mode -> reach_corrupt.
+  let loc_only = "function $" + t1 + "() {\n@start\n ret\n}\n"
+  match reach_compute_pkg_fingerprints(mk_grp(chunk0_ssa, loc_only, owner_ssa, "lo"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 2]) {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("local-only test fn in grouped mode must return reach_corrupt")
+  }
+  // Exported pion_test_fn_* in a non-test (dep) unit -> reach_corrupt.
+  let dep_with_t = ReachBoundUnit::{ stable_pkg_id: "dep", logical_unit_id: "pkg", chunk_idx: 0, unit: reach_scan_ssa("export function $" + t1 + "() {\n@start\n ret\n}\n", "kd") }
+  let bu_dep = [
+    dep_with_t,
+    ReachBoundUnit::{ stable_pkg_id: "g", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(chunk0_ssa, "k0") },
+    ReachBoundUnit::{ stable_pkg_id: "g", logical_unit_id: "testobj", chunk_idx: 1, unit: reach_scan_ssa(owner_ssa, "k1") },
+  ]
+  match reach_compute_pkg_fingerprints(bu_dep, 2, ["t0", "t1"], false, [], false, test_unit_idxs=[1, 2]) {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("test fn exported by non-test unit must return reach_corrupt")
+  }
+  // Duplicate / out-of-range test_unit_idxs -> reach_corrupt.
+  match reach_compute_pkg_fingerprints(mk_grp(chunk0_ssa, chunk1_ssa, owner_ssa, "du"), 2, ["t0", "t1"], false, [], false, test_unit_idxs=[0, 1, 1]) {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("duplicate test_unit_idxs must return reach_corrupt")
+  }
+  // Monolith mode (test_unit_idxs=[]) MUST still reject exported pion_test_fn_*!
+  match reach_compute_pkg_fingerprints(mk_grp(chunk0_ssa, chunk1_ssa, owner_ssa, "mo"), 2, ["t0", "t1"], false, [], false) {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("monolith mode must still reject exported/cross-unit test fn")
+  }
+}

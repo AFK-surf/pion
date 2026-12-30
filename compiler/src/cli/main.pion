@@ -8618,6 +8618,7 @@ fn drv_stage_unit_chunks(
   want_reach~ : Bool = false,
   exported_c_syms~ : Array[String] = [],
   known~ : String = "",
+  pin~ : Option[DrvCasPinSession] = None,
 ) -> Result[DrvUnitChunks, String] {
   let plan = if allow_split {
     drv_ssa_chunk_plan(ssa)
@@ -8629,6 +8630,7 @@ fn drv_stage_unit_chunks(
     return Ok(out)
   }
   let tag = drv_tmp_tag(world, prefix + "|" + unsafe { c_cli_next_seq() }.to_string())
+  let mut local_pin : Option[DrvCasPinSession] = None
   let mut c = 0
   while c < plan.n_chunks {
     let text = drv_ssa_chunk_text(ssa, plan, c, prefix)
@@ -8636,8 +8638,35 @@ fn drv_stage_unit_chunks(
     out.keys.push(key)
     if want_reach {
       let rpath = cache_dir + "/ssa/" + key + ".reach"
-      if !drv_is_nonempty_regular_file(world, rpath) {
-        let _ = drv_reach_write_unit_sidecar(world, rpath, text, key, exported_c_syms)
+      let use_pin = match pin {
+        Some(p) => p
+        None =>
+          match local_pin {
+            Some(lp) => lp
+            None => {
+              let opened = drv_cas_pin_open(world, cache_dir)
+              local_pin = Some(opened)
+              opened
+            }
+          }
+      }
+      let r_ok = if !drv_is_nonempty_regular_file(world, rpath) {
+        false
+      } else if use_pin.lock_handle >= 0L {
+        drv_cas_pin_and_verify(world, cache_dir, use_pin, [key], [rpath])
+      } else {
+        true
+      }
+      if !r_ok {
+        let pst = drv_reach_publish_unit_sidecar_pinned(world, cache_dir, use_pin, key, rpath, text, key, exported_c_syms)
+        if pst != 1 {
+          match local_pin {
+            Some(lp) => drv_cas_pin_close(world, lp)
+            None => ()
+          }
+          drv_remove_files(world, out.ssas, 0)
+          return Err("failed to publish CAS chunk reach sidecar: " + rpath)
+        }
       }
     }
     let obj = cache_dir + "/obj/" + key + ".o"
@@ -8653,6 +8682,10 @@ fn drv_stage_unit_chunks(
       }
       match fs_write(world, sp, text) {
         Err(_) => {
+          match local_pin {
+            Some(lp) => drv_cas_pin_close(world, lp)
+            None => ()
+          }
           let _ = fs_remove(world, sp)
           drv_remove_files(world, out.ssas, 0)
           return Err("failed to write CAS chunk ssa: " + sp)
@@ -8666,6 +8699,10 @@ fn drv_stage_unit_chunks(
       out.miss_names.push(basename)
     }
     c = c + 1
+  }
+  match local_pin {
+    Some(lp) => drv_cas_pin_close(world, lp)
+    None => ()
   }
   Ok(out)
 }

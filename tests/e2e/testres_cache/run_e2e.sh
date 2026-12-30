@@ -1528,8 +1528,9 @@ check_reach_written "$M/a4_2.json" "11a4-warm"
 expect_line "$M/a4_2.log" "pkg=s18dep HIT" "11a4-warm-hit"
 reject_line "$M/a4_2.log" "REBUILD_REACH" "11a4-warm-no-rebuild"
 
-# B: >16-file package run with --no-test-cache writes |testobj_grp_v1| testmeta;
-# subsequent --write-reach falls back cleanly to testmeta MISS without doubling counts.
+# B: >16-file package run with --no-test-cache writes |testobj_grp_v1| testmeta
+# without chunk .reach sidecars; subsequent --write-reach heals missing .reach
+# sidecars in place with ZERO QBE rebuild and testmeta HIT.
 wf > "$M/gpkg/pion.toml" <<'EOF'
 [package]
 name = "gpkg"
@@ -1562,14 +1563,18 @@ assert doc.get("reach_snapshot") == {"written": True}, (sys.argv[2], doc)
 PY
 }
 PION_CACHE_DIR="$M_CAS_GRP" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/b2_snap.json" "$M/gpkg" > "$M/b2.json" 2> "$M/b2.log" ||
-  { cat "$M/b2.log" "$M/b2.json" >&2; fail "11b grouped->write-reach fallback"; }
-check_counts "$M/b2.json" "11b-fallback"
-expect_line "$M/b2.log" "testmeta=gpkg REBUILD_REACH_FALLBACK reason=reach_mismatch" "11b-fallback-trace"
-expect_line "$M/b2.log" "testmeta=gpkg MISS" "11b-miss-trace"
+  { cat "$M/b2.log" "$M/b2.json" >&2; fail "11b grouped->write-reach heal"; }
+check_counts "$M/b2.json" "11b-heal"
+expect_line "$M/b2.log" "testmeta=gpkg HIT" "11b-heal-hit"
+expect_line "$M/b2.log" "testmeta=gpkg REBUILD_REACH reason=reach_missing grp=1" "11b-heal-trace"
+reject_line "$M/b2.log" "REBUILD_REACH_FALLBACK" "11b-heal-no-fallback"
+reject_line "$M/b2.log" "testmeta=gpkg MISS" "11b-heal-no-miss"
 PION_CACHE_DIR="$M_CAS_GRP" PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$M/b3_snap.json" "$M/gpkg" > "$M/b3.json" 2> "$M/b3.log" ||
-  { cat "$M/b3.log" "$M/b3.json" >&2; fail "11b warm write-reach after fallback"; }
+  { cat "$M/b3.log" "$M/b3.json" >&2; fail "11b warm write-reach after heal"; }
 check_counts "$M/b3.json" "11b-warm"
 expect_line "$M/b3.log" "testmeta=gpkg HIT" "11b-healed-hit"
 reject_line "$M/b3.log" "REBUILD_REACH" "11b-healed-no-rebuild"
+[ -n "$(find "$M_CAS_GRP/ssa" -maxdepth 1 -name '*.reach' -print 2>/dev/null || true)" ] || fail "11b expected grouped chunk ssa/*.reach"
+[ -z "$(find "$M_CAS_GRP/testbin" -maxdepth 1 -name '*.reach' -print 2>/dev/null || true)" ] || fail "11b unexpected testbin .reach after heal"
 
 echo "testres_cache: all checks passed"
