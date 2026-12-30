@@ -290,47 +290,6 @@ fn pir_lower_stmts_fn(
 }
 
 ///|
-fn pir_emit_extern_init_prologue(
-  g : QbeGen,
-  ext_init_sym : String,
-  ext_init_guard : String,
-  ext_init_units : Array[String],
-  ext_init_unit_guard : String,
-) -> Unit {
-  if ext_init_sym != "" && ext_init_guard != "" {
-    if !g.target_wasm {
-      qbe_emit(g, "call " + ext_init_sym + "()")
-    } else {
-      let t_done = qbe_tmp(g)
-      let l_do = qbe_lbl(g, "ex_init")
-      let l_ok = qbe_lbl(g, "ex_ready")
-      qbe_emit(g, t_done + " =w loaduw " + ext_init_guard)
-      qbe_emit_term(g, "jnz " + t_done + ", " + l_ok + ", " + l_do)
-      qbe_emit_lbl(g, l_do)
-      qbe_emit(g, "call " + ext_init_sym + "()")
-      qbe_emit_term(g, "jmp " + l_ok)
-      qbe_emit_lbl(g, l_ok)
-    }
-  } else if ext_init_units.length() > 0 && (!g.target_wasm || ext_init_unit_guard != "") {
-    let mut l_ok = ""
-    if g.target_wasm {
-      let t_done = qbe_tmp(g)
-      let l_do = qbe_lbl(g, "ex_uinit")
-      l_ok = qbe_lbl(g, "ex_uready")
-      qbe_emit(g, t_done + " =w loaduw " + ext_init_unit_guard)
-      qbe_emit_term(g, "jnz " + t_done + ", " + l_ok + ", " + l_do)
-      qbe_emit_lbl(g, l_do)
-      qbe_emit(g, "storew 1, " + ext_init_unit_guard)
-    }
-    for u in ext_init_units { qbe_emit(g, "call " + u + "()") }
-    if g.target_wasm {
-      qbe_emit_term(g, "jmp " + l_ok)
-      qbe_emit_lbl(g, l_ok)
-    }
-  }
-}
-
-///|
 /// Shared PIR optimization & QBE emission core for all function-shaped
 /// declarations (`DFn`, `DImpl`, `QbeMonoReq`, `DExternFn`, `DTest`, `DBench`).
 fn pir_emit_lfn_into_buffers(
@@ -493,7 +452,23 @@ fn pir_emit_lfn_into_buffers(
     pi = pi + 1
   }
 
-  pir_emit_extern_init_prologue(g, ext_init_sym, ext_init_guard, ext_init_units, ext_init_unit_guard)
+  if ext_init_sym != "" && ext_init_guard != "" {
+    if !g.target_wasm {
+      qbe_emit(g, "call " + ext_init_sym + "()")
+    } else {
+      let l_ok = pir_emit_wasm_init_guard(g, ext_init_guard, "ex_init", "ex_ready", false)
+      qbe_emit(g, "call " + ext_init_sym + "()")
+      qbe_emit_term(g, "jmp " + l_ok)
+      qbe_emit_lbl(g, l_ok)
+    }
+  } else if ext_init_units.length() > 0 && (!g.target_wasm || ext_init_unit_guard != "") {
+    let l_ok = if g.target_wasm { pir_emit_wasm_init_guard(g, ext_init_unit_guard, "ex_uinit", "ex_uready", true) } else { "" }
+    for u in ext_init_units { qbe_emit(g, "call " + u + "()") }
+    if g.target_wasm {
+      qbe_emit_term(g, "jmp " + l_ok)
+      qbe_emit_lbl(g, l_ok)
+    }
+  }
   g.bench_loop_mode = bench_mode
   pir_emit_block_returning(pe, opt_body, is_top=true)
   g.bench_loop_mode = 0
@@ -502,6 +477,18 @@ fn pir_emit_lfn_into_buffers(
   g.boxed_mut_vars = g.empty_str_bool
   g.cur_fn_void = false
   pe.rc_slot_zeros
+}
+
+///|
+fn pir_emit_wasm_init_guard(
+  g : QbeGen, guard_sym : String, do_stem : String, ok_stem : String, store_one : Bool,
+) -> String {
+  let (t_done, l_do, l_ok) = (qbe_tmp(g), qbe_lbl(g, do_stem), qbe_lbl(g, ok_stem))
+  qbe_emit(g, t_done + " =w loaduw " + guard_sym)
+  qbe_emit_term(g, "jnz " + t_done + ", " + l_ok + ", " + l_do)
+  qbe_emit_lbl(g, l_do)
+  if store_one { qbe_emit(g, "storew 1, " + guard_sym) }
+  l_ok
 }
 
 ///|

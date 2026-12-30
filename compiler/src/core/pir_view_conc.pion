@@ -271,6 +271,27 @@ fn pir_emit_pinned_args(
 }
 
 ///|
+fn pir_is_view_ctor_builtin(bname : String, argc : Int) -> Bool {
+  if argc == 1 {
+    bname == "Pion.String.as_view" ||
+    bname == "Pion.Bytes.as_view" ||
+    bname == "Pion.ImmBytes.as_view" ||
+    bname == "Pion.StrView.trim"
+  } else if argc == 2 {
+    bname == "Pion.StrView.trim"
+  } else if argc == 3 {
+    bname == "Pion.String.view" ||
+    bname == "Pion.Bytes.view" ||
+    bname == "Pion.ImmBytes.view" ||
+    bname == "Pion.StrView.subview" ||
+    bname == "Pion.BytesView.subview" ||
+    bname == "Pion.ImmBytesView.subview"
+  } else {
+    false
+  }
+}
+
+///|
 /// Emits a proven non-escaping view derivation (`String`/`Bytes` `as_view`/`view`,
 /// `StrView`/`BytesView` `subview`, `StrView::trim`) directly into a headerless
 /// native (`alloc8 24`) or 24 B immortal Wasm32 stack buffer (0 heap allocs / 0 RC).
@@ -285,20 +306,8 @@ fn pir_try_emit_view_stack_agg(
     CBuiltin(n) => n
     _ => return false
   }
-  let is_unary = (bname == "Pion.String.as_view" ||
-    bname == "Pion.Bytes.as_view" ||
-    bname == "Pion.ImmBytes.as_view" ||
-    bname == "Pion.StrView.trim") &&
-    args.length() == 1
-  let is_trim_chars = bname == "Pion.StrView.trim" && args.length() == 2
-  let is_slice = (bname == "Pion.String.view" ||
-    bname == "Pion.Bytes.view" ||
-    bname == "Pion.ImmBytes.view" ||
-    bname == "Pion.StrView.subview" ||
-    bname == "Pion.BytesView.subview" ||
-    bname == "Pion.ImmBytesView.subview") &&
-    args.length() == 3
-  if !is_unary && !is_trim_chars && !is_slice {
+  let is_view = pir_is_view_ctor_builtin(bname, args.length())
+  if !is_view {
     return false
   }
   let e0 = pir_arg_expr(args[0])
@@ -346,7 +355,7 @@ fn pir_try_emit_view_stack_agg(
     qbe_emit(g, blen + " =l loadl " + lp)
     (ow, bptr, blen)
   }
-  let (fptr, flen) = if is_slice {
+  let (fptr, flen) = if args.length() == 3 {
     let btemps : Array[(String, Ty)] = []
     let e1 = pir_arg_expr(args[1])
     let e2 = pir_arg_expr(args[2])
@@ -356,7 +365,7 @@ fn pir_try_emit_view_stack_agg(
     let bl = qbe_as_l(g, bv)
     pir_drop_temps(pe, btemps)
     qbe_emit_view_slice_parts(g, base_ptr, base_len, al, bl)
-  } else if is_trim_chars {
+  } else if args.length() == 2 {
     let btemps : Array[(String, Ty)] = []
     let e1 = pir_arg_expr(args[1])
     let cv = pir_emit_expr_borrowed(pe, e1, btemps)
@@ -460,15 +469,9 @@ fn lb_nonplace_container_temp(b : LB, obj : Expr, for_field : Bool) -> Option[LP
   let ov = lb_expr(b, obj)
   let bt = l_expr_ty(ov)
   let ok = if for_field {
-    match bt {
-      TStruct(_, _) => true
-      _ => false
-    }
+    bt is TStruct(_, _)
   } else {
-    match bt {
-      TArray(_) | TFixedArray(_) | TBytes | TMap(_, _) => true
-      _ => false
-    }
+    bt is TArray(_) || bt is TFixedArray(_) || bt is TBytes || bt is TMap(_, _)
   }
   if ok {
     let tn = lb_temp(b, bt)
@@ -803,10 +806,7 @@ fn lb_cond_branch_flat(
             // Direct `opt is Some(bn)` fast path avoids rebuilding `Some(bn)`.
             let direct_opt = match (st, pat) {
               (TOption(_), PVariant(q, vn, sub, _, _)) if (q == "" || q == "Option") && vn == "Some" && sub.length() == 1 =>
-                match sub[0] {
-                  PIdent(_, _) => true
-                  _ => false
-                }
+                sub[0] is PIdent(_, _)
               _ => false
             }
             let src_opt = if direct_opt {

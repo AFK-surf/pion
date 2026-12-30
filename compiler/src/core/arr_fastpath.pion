@@ -53,93 +53,61 @@ fn af_reload_hdr_slots(g : QbeGen, areg : String, dp_off : String, len_s : Strin
 }
 
 ///|
+fn af_emit_hoisted_push(
+  pe : PirEmit, vname : String, kind : String, dp_off : String, obj : String, v : String,
+  elem : Ty, slow_sym : String, val_abi : String,
+) -> Bool {
+  let g = pe.g
+  if vname.length() == 0 { return false }
+  let (len_s, cap_s, dat_s) = match (pe.hoisted_arr_hdrs.get("#ps:" + vname), pe.hoisted_arr_hdrs.get("#pd:" + vname)) {
+    (Some((ls, cs)), Some((ds, dk))) if dk == kind => (ls, cs, ds)
+    _ => return false
+  }
+  let (len, cap, ok, dp, nlen) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+  let (l_fast, l_slow, l_end) = (qbe_lbl(g, if kind == "s" { "sb_fast" } else { "pir_ap_f" }), qbe_lbl(g, if kind == "s" { "sb_slow" } else { "pir_ap_s" }), qbe_lbl(g, if kind == "s" { "sb_end" } else { "pir_ap_e" }))
+  qbe_emit3(g, len, " =l loadl ", len_s)
+  qbe_emit3(g, cap, " =l loadl ", cap_s)
+  qbe_emit4(g, nlen, " =l add ", len, ", 1")
+  qbe_emit5(g, ok, " =w csltl ", if kind == "s" { nlen } else { len }, ", ", cap)
+  qbe_emit_term_jnz(g, ok, l_fast, l_slow)
+  qbe_emit_lbl(g, l_fast)
+  qbe_emit3(g, dp, " =l loadl ", dat_s)
+  if kind == "s" {
+    let p0 = qbe_tmp(g)
+    qbe_emit5(g, p0, " =l add ", dp, ", ", len)
+    qbe_emit4(g, "storeb ", v, ", ", p0)
+  } else {
+    let ep = qbe_emit_arr_ep_ty(g, dp, len, elem)
+    if qbe_is_u8_array_elem(g, elem) { qbe_store_arr_u8(g, v, ep) }
+    else if qbe_is_4b_array_elem(g, elem) { qbe_store_arr_4b_l(g, v, ep) }
+    else { qbe_emit4(g, "storel ", v, ", ", ep) }
+  }
+  qbe_emit4(g, "storel ", nlen, ", ", len_s)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_slow)
+  qbe_emit4(g, "storel ", len, ", ", obj)
+  qbe_emit(g, "call $" + slow_sym + "(l " + obj + ", " + val_abi + " " + v + ")")
+  af_reload_hdr_slots(g, obj, dp_off, len_s, cap_s, dat_s)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  true
+}
+
+///|
 fn af_emit_arr_push(
   pe : PirEmit, e0 : LExpr, areg : String, vl : String, elem : Ty, is_rc_elem : Bool, in_loop_push : Bool,
 ) -> Unit {
   let g = pe.g
   let vname = af_var_name(e0)
-  if !is_rc_elem && vname.length() > 0 {
-    match (pe.hoisted_arr_hdrs.get("#ps:" + vname), pe.hoisted_arr_hdrs.get("#pd:" + vname)) {
-      (Some((len_s, cap_s)), Some((dat_s, "a"))) => {
-        let len = qbe_tmp(g)
-        let cap = qbe_tmp(g)
-        let ok = qbe_tmp(g)
-        let l_fast = qbe_lbl(g, "pir_ap_f")
-        let l_slow = qbe_lbl(g, "pir_ap_s")
-        let l_end = qbe_lbl(g, "pir_ap_e")
-        qbe_emit3(g, len, " =l loadl ", len_s)
-        qbe_emit3(g, cap, " =l loadl ", cap_s)
-        qbe_emit5(g, ok, " =w csltl ", len, ", ", cap)
-        qbe_emit_term_jnz(g, ok, l_fast, l_slow)
-        qbe_emit_lbl(g, l_fast)
-        let dp = qbe_tmp(g)
-        qbe_emit3(g, dp, " =l loadl ", dat_s)
-        let ep = qbe_emit_arr_ep_ty(g, dp, len, elem)
-        if qbe_is_u8_array_elem(g, elem) {
-          qbe_store_arr_u8(g, vl, ep)
-        } else if qbe_is_4b_array_elem(g, elem) {
-          qbe_store_arr_4b_l(g, vl, ep)
-        } else {
-          qbe_emit4(g, "storel ", vl, ", ", ep)
-        }
-        let nlen = qbe_tmp(g)
-        qbe_emit4(g, nlen, " =l add ", len, ", 1")
-        qbe_emit4(g, "storel ", nlen, ", ", len_s)
-        qbe_emit_term2(g, "jmp ", l_end)
-        qbe_emit_lbl(g, l_slow)
-        qbe_emit4(g, "storel ", len, ", ", areg)
-        qbe_emit5(g, "call $pion_arr_push(l ", areg, ", l ", vl, ")")
-        af_reload_hdr_slots(g, areg, ", 24", len_s, cap_s, dat_s)
-        qbe_emit_term2(g, "jmp ", l_end)
-        qbe_emit_lbl(g, l_end)
-        return
-      }
-      _ => ()
-    }
-  }
+  if !is_rc_elem && af_emit_hoisted_push(pe, vname, "a", ", 24", areg, vl, elem, "pion_arr_push", "l") { return }
   let inline_ok = in_loop_push || (!g.target_wasm && g.release && !is_rc_elem && vname.length() > 0 && pe.hoisted_arr_hdrs.contains("#fa:" + vname))
   pir_emit_arr_push_val(g, areg, vl, elem, is_rc_elem, inline_ok)
 }
 
 ///|
 fn af_emit_sb_write_byte(pe : PirEmit, e0 : LExpr, sb : String, bw : String) -> Unit {
-  let g = pe.g
-  let vname = af_var_name(e0)
-  if vname.length() > 0 {
-    match (pe.hoisted_arr_hdrs.get("#ps:" + vname), pe.hoisted_arr_hdrs.get("#pd:" + vname)) {
-      (Some((len_s, cap_s)), Some((dat_s, "s"))) => {
-        let slen = qbe_tmp(g)
-        let scap = qbe_tmp(g)
-        let nlen = qbe_tmp(g)
-        let ok = qbe_tmp(g)
-        let l_fast = qbe_lbl(g, "sb_fast")
-        let l_slow = qbe_lbl(g, "sb_slow")
-        let l_end = qbe_lbl(g, "sb_end")
-        qbe_emit3(g, slen, " =l loadl ", len_s)
-        qbe_emit3(g, scap, " =l loadl ", cap_s)
-        qbe_emit4(g, nlen, " =l add ", slen, ", 1")
-        qbe_emit5(g, ok, " =w csltl ", nlen, ", ", scap)
-        qbe_emit_term_jnz(g, ok, l_fast, l_slow)
-        qbe_emit_lbl(g, l_fast)
-        let dp = qbe_tmp(g)
-        let p0 = qbe_tmp(g)
-        qbe_emit3(g, dp, " =l loadl ", dat_s)
-        qbe_emit5(g, p0, " =l add ", dp, ", ", slen)
-        qbe_emit4(g, "storeb ", bw, ", ", p0)
-        qbe_emit4(g, "storel ", nlen, ", ", len_s)
-        qbe_emit_term2(g, "jmp ", l_end)
-        qbe_emit_lbl(g, l_slow)
-        qbe_emit4(g, "storel ", slen, ", ", sb)
-        qbe_emit5(g, "call $pion_strbuf_push_byte(l ", sb, ", w ", bw, ")")
-        af_reload_hdr_slots(g, sb, ", 16", len_s, cap_s, dat_s)
-        qbe_emit_term2(g, "jmp ", l_end)
-        qbe_emit_lbl(g, l_end)
-        return
-      }
-      _ => ()
-    }
-  }
-  qbe_emit_strbuf_push_byte_inline(g, sb, bw, in_hot_loop=pe.hot_loop_depth > 0)
+  if af_emit_hoisted_push(pe, af_var_name(e0), "s", ", 16", sb, bw, TByte, "pion_strbuf_push_byte", "w") { return }
+  qbe_emit_strbuf_push_byte_inline(pe.g, sb, bw, in_hot_loop=pe.hot_loop_depth > 0)
 }
 
 ///|
@@ -483,24 +451,8 @@ fn af_try_emit_map_get_insert(
     _ => false
   }
   if !fresh_ok || !pir_span_walk(pe, None, stmts, i + step, stmts.length(), tail, dest, mvar, 5, []) { return 0 }
-  let temps : Array[(String, Ty)] = []
-  let mv = pir_emit_expr_borrowed(pe, LVar(mvar, mty), temps)
-  let out_slot = qbe_alloc_slot(g)
-  let hw = qbe_tmp(g)
-  if qbe_is_vmap_key_ty(g, kty_u) {
-    let vm = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-    let vka = pir_emit_vmap_key_args(pe, LVar(kvar, kty), kty_u, temps)
-    qbe_emit(g, hw + " =w call $pion_vmap_try_get_" + vm + "(l " + mv.reg + qbe_vmap_key_call_args(vka) + ", l " + out_slot + ")")
-  } else {
-    let kl = qbe_as_l(g, pir_emit_expr_borrowed(pe, LVar(kvar, kty), temps))
-    qbe_emit(g, hw + " =w call $pion_map_try_get(l " + mv.reg + ", l " + kl + ", l " + out_slot + ")")
-  }
-  pir_clear_oob_cache(pe)
-  let hold_t = temps.length() > 0
-  if hold_t { pir_push_rc_scope(pe); pir_match_hold_temps(pe, temps) }
-  let l_hit = qbe_lbl(g, "pir_mget_h")
-  let l_miss = qbe_lbl(g, "pir_mget_m")
-  let l_end = qbe_lbl(g, "pir_mget_e")
+  let (out_slot, hw, hold_t) = pir_emit_map_try_get(pe, mvar, mty, kvar, kty, kty_u, vty_u)
+  let (l_hit, l_miss, l_end) = (qbe_lbl(g, "pir_mget_h"), qbe_lbl(g, "pir_mget_m"), qbe_lbl(g, "pir_mget_e"))
   qbe_emit_term_jnz(g, hw, l_hit, l_miss)
   let tl_mark = g.tl_regs.length()
   qbe_emit_lbl(g, l_hit)
