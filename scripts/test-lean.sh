@@ -39,6 +39,8 @@ set -eu
 #        LEAN_SEED_OVERRIDES Lake paths for a seed distributed without Git metadata
 #        LEAN_MOVE_SEED      move disposable package and build seeds when set to 1
 #        LEAN_LAKE_JOBS      number of Lake build worker threads, if set
+#        LEAN_THREADS_PER_JOB per-process `lean -j` threads when LEAN_LAKE_JOBS
+#                            is set (default: 1, avoiding N×N oversubscription)
 #        LEAN_WORK            work directory (default: a fresh temporary one,
 #                             removed on exit)
 
@@ -200,6 +202,23 @@ cp -R "$ROOT_DIR/tests/lean/proofs" "$PROJ/PionProofs"
 for lib in $LIBS; do
   printf '\nlean_lib %s where\n  globs := #[.submodules `%s]\n' "$lib" "$lib" >> "$PROJ/lakefile.lean"
 done
+if [ -n "${LEAN_LAKE_JOBS:-}" ]; then
+  lean_threads="${LEAN_THREADS_PER_JOB:-1}"
+  case "$lean_threads" in
+    ''|*[!0-9]*|0) echo "FAIL: invalid LEAN_THREADS_PER_JOB: $lean_threads" >&2; exit 1 ;;
+  esac
+  # Pass -j via weakLeanArgs (excluded from Lake traces) so each child `lean`
+  # caps its own thread pool without invalidating cached .olean artifacts.
+  python3 -I - "$PROJ/lakefile.lean" "$lean_threads" <<'PYEOF'
+import sys
+path, thr = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+needle = "package «pionlean» where\n"
+assert needle in txt, "package «pionlean» where not found in lakefile.lean"
+txt = txt.replace(needle, needle + f'  weakLeanArgs := #["-j", "{thr}"]\n', 1)
+open(path, "w").write(txt)
+PYEOF
+fi
 if grep -rnwE "sorry|admit|bv_decide|native_decide" "$PROJ/PionProofs" >/dev/null; then
   echo "FAIL: tests/lean/proofs must not use sorry / admit / bv_decide / native_decide" >&2
   exit 1
@@ -211,7 +230,8 @@ mv "$PROJ/PionProofs/CheckAxioms.lean" "$PROJ/CheckAxioms.lean"
 echo "=== [2/7] lake build PionLean $LIBS ==="
 : > "$WORK/build.status"
 (
-  # This Lake release uses Lean's task manager and does not accept -j.
+  # Lake uses Lean's thread pool (LEAN_NUM_THREADS) for parallel module builds;
+  # child `lean` processes are capped separately via weakLeanArgs -j above.
   if [ -n "${LEAN_LAKE_JOBS:-}" ]; then
     export LEAN_NUM_THREADS="$LEAN_LAKE_JOBS"
   fi

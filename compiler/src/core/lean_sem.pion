@@ -23,6 +23,7 @@ struct SmUse {
 struct SmItem {
   key : String
   pkg : Int
+  file : String
   lean : String
   type_params : Array[String]
   lower : () -> Option[LFnDef]
@@ -84,6 +85,8 @@ struct SmG {
   /// The items of the declarations that have a name in the source: `pkg::name`, `pkg::Type::name`,
   /// `pkg::Trait::Type::name`. A function and a constant can have the same.
   decls : Map[String, Array[Int]]
+  /// Source file group assigned to newly added items (`""` for shared synthetic helpers).
+  mut cur_file : String
 }
 
 ///|
@@ -957,7 +960,9 @@ fn sm_closure(x : SmX, params : Array[(String, Ty)], ret : Ty, caps : Array[(Str
       key: key, pkg: "", params: ps, ret_ty: sm_ret_ty(body, ret),
       body: body, var_tys: x.vars, var_spans: Map([]), has_debug_assert: false, async_temps: None,
     }
+    x.g.cur_file = x.item.file
     sm_add(x.g, key, x.item.pkg, lean, x.item.type_params, x.item.bounds, caps.length(), boxed, fn() { Some(f) })
+    x.g.cur_file = ""
   }
   let env : Array[String] = []
   for b in x.item.bounds { env.push("Rt.dict " + sm_dict_name(b.tparam, b.trait_key)) }
@@ -2687,7 +2692,7 @@ fn sm_add(g : SmG, key : String, pkg : Int, lean : String, tps : Array[String], 
   if g.idx.contains(key) { return }
   g.idx.set(key, g.items.length())
   g.items.push(SmItem::{
-    key: key, pkg: pkg, lean: lean, type_params: tps, lower: lower, use: SmUse::{ why: [], tys: [] }, bounds: bounds,
+    key: key, pkg: pkg, file: g.cur_file, lean: lean, type_params: tps, lower: lower, use: SmUse::{ why: [], tys: [] }, bounds: bounds,
     cell: false, exported: None, soft: [], calls_c: false, coded: false, captured: bounds.length() + captured, boxed: boxed, lfn: None, deps: [], scc: -1, recursive: false, closed: false, dropped: false, needs: "",
   })
 }
@@ -2732,6 +2737,16 @@ fn sm_decl(g : SmG, key : String, pkg : String, name : String) -> Unit {
 }
 
 ///|
+/// Host-independent relative source file key for deterministic module grouping.
+fn sm_rel_file(path : String) -> String {
+  let p = path.replace("\\", "/")
+  let sp = p.split("/src/")
+  if sp.length() > 1 { return sp[sp.length() - 1] }
+  let bp = p.split("/")
+  bp[bp.length() - 1]
+}
+
+///|
 /// Every function, method and constant with a body.
 fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
   for pi, inp in inputs {
@@ -2740,6 +2755,7 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
     lg.for_lean = true
     g.lgs.push(lg)
     for f in inp.pkg.files {
+      g.cur_file = sm_rel_file(f.path)
       for d in f.decls {
         match d {
           DFn(fd) => {
@@ -2811,6 +2827,7 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
           _ => ()
         }
       }
+      g.cur_file = ""
     }
   }
 }
@@ -2820,7 +2837,7 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
 /// (as in `SmG.decls`) the functions and constants that are wanted: what these do not reach is left out, also of what
 /// the program starts with, and all that they reach has to have a Lean form.
 pub fn lean_sem_extract(inputs : Array[LlbcInput], only~ : Array[String]) -> LeanSemResult {
-  let g = SmG::{ inputs: inputs, items: [], idx: Map([]), types: [], type_idx: Map([]), lgs: [], impls: Map([]), csyms: Map([]), decls: Map([]) }
+  let g = SmG::{ inputs: inputs, items: [], idx: Map([]), types: [], type_idx: Map([]), lgs: [], impls: Map([]), csyms: Map([]), decls: Map([]), cur_file: "" }
   sm_collect(g, inputs)
   sm_add_bounds(g)
   sm_const_cells(g)
@@ -2943,32 +2960,68 @@ fn sm_layout(g : SmG, sccs : Array[Array[Int]]) -> Array[Array[LeanSemModule]] {
   }
   for u in units { if u.level >= top { top = u.level + 1 } }
   let out : Array[Array[LeanSemModule]] = []
-  for _ in g.inputs { out.push([]) }
-  // Per package, the units of the module being filled and their number of lines.
-  let open : Array[Array[Int]] = []
-  let size = Array::make(g.inputs.length(), 0)
-  for _ in g.inputs { open.push([]) }
   let by_level : Array[Array[Int]] = []
+  for _ in g.inputs { out.push([]) }
   for _ in 0..<top { by_level.push([]) }
   for i, u in units { by_level[u.level].push(i) }
-  let close = fn(p : Int) -> Unit {
-    if open[p].length() == 0 { return }
-    out[p].push(sm_module(g, units, p, out[p].length(), open[p]))
-    open[p] = []
-    size[p] = 0
-  }
-  for level in by_level {
-    for i in level {
-      let p = g.items[units[i].item].pkg
-      if size[p] > 0 && size[p] + units[i].lines.length() > SM_MODULE_LINES { close(p) }
+  let emit_chunk = fn(p : Int, pus : Array[Int], in_fc : Map[Int, Bool], fidx : Map[String, Int], by_file : Bool) -> Unit {
+    let mut open : Array[Int] = []
+    let mut sz = 0
+    for i in pus {
+      if by_file && !in_fc.contains(fidx[g.items[units[i].item].file]) { continue }
+      if sz > 0 && sz + units[i].lines.length() > SM_MODULE_LINES {
+        out[p].push(sm_module(g, units, p, out[p].length(), open))
+        open = []
+        sz = 0
+      }
       units[i].module = out[p].length()
-      open[p].push(i)
-      size[p] = size[p] + units[i].lines.length()
+      open.push(i)
+      sz = sz + units[i].lines.length()
     }
-    // A small rest goes on with the next level.
-    for p in 0..<out.length() { if size[p] > SM_MODULE_LINES / 4 { close(p) } }
+    if open.length() > 0 { out[p].push(sm_module(g, units, p, out[p].length(), open)) }
   }
-  for p in 0..<out.length() { close(p) }
+  for p in 0..<out.length() {
+    let pus : Array[Int] = []
+    let mut total = 0
+    let files : Array[String] = []
+    let fseen : Map[String, Bool] = Map([])
+    for level in by_level {
+      for i in level {
+        if g.items[units[i].item].pkg != p { continue }
+        pus.push(i)
+        total = total + units[i].lines.length()
+        let fn_ = g.items[units[i].item].file
+        if !fseen.contains(fn_) { fseen.set(fn_, true); files.push(fn_) }
+      }
+    }
+    if total <= SM_MODULE_LINES || files.length() <= 1 {
+      emit_chunk(p, pus, Map([]), Map([]), false)
+    } else {
+      // Insertion sort keeps file-SCC ordering deterministic without extra std deps.
+      for i in 1..<files.length() {
+        let cur = files[i]
+        let mut j = i
+        while j > 0 && files[j - 1] > cur { files[j] = files[j - 1]; j = j - 1 }
+        files[j] = cur
+      }
+      let fidx : Map[String, Int] = Map([])
+      let fadj : Array[Array[Int]] = []
+      for fi, fn_ in files { fidx.set(fn_, fi); fadj.push([]) }
+      for i in pus {
+        let fa = fidx[g.items[units[i].item].file]
+        for d in units[i].deps {
+          if g.items[units[d].item].pkg != p { continue }
+          let fb = fidx[g.items[units[d].item].file]
+          if fa != fb && !fadj[fa].contains(fb) { fadj[fa].push(fb) }
+        }
+      }
+      for fc in ln_sccs(fadj) {
+        let in_fc : Map[Int, Bool] = Map([])
+        for fi in fc { in_fc.set(fi, true) }
+        emit_chunk(p, pus, in_fc, fidx, true)
+      }
+    }
+  }
   out
 }
 

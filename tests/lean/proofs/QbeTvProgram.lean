@@ -1,3 +1,4 @@
+import Px.QbeTv
 import PionProofs.QbeTvRefine
 import PionProofs.QbeTvProofs
 import PionProofs.QbeTvLoadProofs
@@ -13,6 +14,9 @@ theorem validate_fn_program (hs : H.rep S src s) (ht : H.rep T tgt t) :
     Triple Γ (Px.qbe_tv.validate_fn s t) H fun b H' => Heap.To .none H H' ∧ (b = true →
       ∀ {W : Type} (oracle : WorldOracle W) (args : List (BitVec 64)) (w0 : W) (fuel : Nat) (res : TermOutcome W),
         evalFunc src oracle args w0 fuel = some res → ∃ fuel', evalFunc tgt oracle args w0 fuel' = some res) := by
+  haveI : Γ.HasCode Px.qbe_tv.«codes 1» :=
+    PionProofs.QbeTvP.hasCode_of_subset (ds := Px.qbe_tv.codes) (by
+      intro c hc; simp [Px.qbe_tv.codes, hc])
   refine Triple.mono (Px.qbe_tv.validate_fn.ref hs ht).same ?_
   rintro b H' ⟨h, hb⟩
   exact ⟨h, fun e _ oracle args w0 fuel res => validate_fn_sound src tgt oracle args w0 fuel res (e ▸ hb)⟩
@@ -26,6 +30,9 @@ theorem validate_load_fn_program (hs : H.rep S src s) (ht : H.rep T tgt t) :
       ∀ {W : Type} (oracle : WorldOracle W), MemCoherentOracle oracle →
         ∀ (args : List (BitVec 64)) (w0 : W) (fuel : Nat) (res : TermOutcome W),
         evalFunc src oracle args w0 fuel = some res → ∃ fuel', evalFunc tgt oracle args w0 fuel' = some res) := by
+  haveI : Γ.HasCode Px.qbe_tv.«codes 1» :=
+    PionProofs.QbeTvP.hasCode_of_subset (ds := Px.qbe_tv.codes) (by
+      intro c hc; simp [Px.qbe_tv.codes, hc])
   refine Triple.mono (Px.qbe_tv.validate_load_fn.ref hs ht).same ?_
   rintro b H' ⟨h, hb⟩
   exact ⟨h, fun e _ oracle hm args w0 fuel res => validate_load_fn_sound src tgt oracle hm args w0 fuel res (e ▸ hb)⟩

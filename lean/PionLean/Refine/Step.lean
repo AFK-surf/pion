@@ -260,79 +260,99 @@ elab "heap_step" : tactic => do
       let n ← IO.monoMsNow
       if n - (← t0.get) > 60 then IO.eprintln s!"      heap_step {w} {n - (← t0.get)}ms"
       t0.set n
-  let tos ← findHyps fun d => do
-    let t ← whnfR (← instantiateMVars d.type)
-    return if t.isAppOfArity ``Heap.To 3 then some (d.fvarId, t.getArg! 1, t.getArg! 2) else none
-  let some (h', H, _) := tos.back? | throwError "no step"
-  let some (ht, H0, _) := tos.find? (fun (f, _, b) => b == H && f != h') | throwError "no history"
-  let stx (f : FVarId) : TacticM (TSyntax `term) := withMainContext do
-    return ⟨← Term.exprToSyntax (.fvar f)⟩
-  let froms ← findHyps fun d => do
-    let t ← instantiateMVars d.type
-    return if t.isAppOfArity ``Heap.From 3 && t.getArg! 0 == H && H != H0 then some d.fvarId else none
-  let froms ← if H == H0 then findHyps fun d => do
+  let (tos, fromAll, reps, cells, hass) ← withMainContext do
+    let mut tos := #[]
+    let mut fromAll := #[]
+    let mut reps := #[]
+    let mut cells := #[]
+    let mut hass := #[]
+    for d in ← getLCtx do
+      if d.isImplementationDetail then continue
       let t ← instantiateMVars d.type
-      return if t.isAppOfArity ``Heap.From 3 && t.getArg! 0 == H then some d.fvarId else none
-    else pure froms
-  let reps ← findHyps fun d => do
-    let t ← instantiateMVars d.type
-    return if t.isAppOf ``Heap.rep && t.getArg! 0 == H then some d.fvarId else none
-  let cells ← findHyps fun d => do
-    let t ← instantiateMVars d.type
-    return if t.isAppOf ``Heap.at && t.getArg! 0 == H then some d.fvarId else none
-  let hass ← findHyps fun d => do
-    let t ← instantiateMVars d.type
-    return if t.isAppOfArity ``Heap.Has 2 && t.getArg! 0 == H then some d.fvarId else none
+      let tc := t.consumeMData
+      if tc.isAppOfArity ``Heap.From 3 then
+        fromAll := fromAll.push (d.fvarId, d.userName, tc.getArg! 0, tc.getArg! 1, tc.getArg! 2)
+      else if tc.isAppOf ``Heap.rep then
+        reps := reps.push (d.fvarId, d.userName, tc.getArg! 0, tc.getArg! 1)
+      else if tc.isAppOf ``Heap.at then
+        cells := cells.push (d.fvarId, d.userName, tc.getArg! 0, tc.getArg! 3)
+      else if tc.isAppOfArity ``Heap.Has 2 then
+        hass := hass.push (d.fvarId, d.userName, tc.getArg! 0, tc.getArg! 1)
+      else
+        let tw ← whnfR tc
+        if tw.isAppOfArity ``Heap.To 3 then
+          tos := tos.push (d.fvarId, d.userName, tw.getArg! 0, tw.getArg! 1, tw.getArg! 2)
+    return (tos, fromAll, reps, cells, hass)
+  let some (h', _, S, H, _) := tos.back? | throwError "no step"
+  let some (ht, htName, _, H0, _) := tos.find? (fun (f, _, _, _, b) => b == H && f != h') | throwError "no history"
+  let froms := fromAll.filter fun (_, _, Hf, _, _) => Hf == H
+  let reps := reps.filter fun (_, _, Hr, _) => Hr == H
+  let cells := cells.filter fun (_, _, Hc, _) => Hc == H
+  let hass := hass.filter fun (_, _, Hh, _) => Hh == H
   lap "find"
   let mut old := #[h', ht]
-  let arg (f : FVarId) (i : Nat) : TacticM Lean.Expr := withMainContext do return (← instantiateMVars (← f.getType)).consumeMData.getArg! i
   let facts0 ← withMainContext SetFacts.get
   let mut seen : Std.HashSet (Lean.Expr × Lean.Expr) := {}
-  for f in froms do
-    let T ← arg f 1; let F ← arg f 2
-    for r in reps do
-      let G ← arg r 1
-      if facts0.disj.contains (F, G) || seen.contains (F, G) then continue
-      seen := seen.insert (F, G)
-      let p? ← withMainContext do facts0.disj? T G
-      if let some p := p? then discard <| addPf ``Heap.From.disj #[.fvar f, .fvar r, p] `hd
+  let mut hdHyps : Array Hypothesis := #[]
+  let hasDisj (F G : Lean.Expr) : Bool :=
+    facts0.disj.contains (F, G) || facts0.disj.contains (G, F) || seen.contains (F, G) || seen.contains (G, F)
+  let mkHyp (nm : Name) (xs : Array Lean.Expr) (fn : Name) : TacticM (Option Hypothesis) := withMainContext do
+    try
+      let v ← instantiateMVars (← mkAppM fn xs)
+      if v.hasExprMVar then return none
+      let ty ← instantiateMVars (← inferType v)
+      return some { userName := nm, type := ty, value := v }
+    catch _ => return none
+  for (f, _, _, T, F) in froms do
+    for (r, _, _, G) in reps do
+      if hasDisj F G then continue
+      seen := (seen.insert (F, G)).insert (G, F)
+      if let some p ← withMainContext (facts0.disj? T G) then
+        if let some h ← mkHyp `hd #[.fvar f, .fvar r, p] ``Heap.From.disj then hdHyps := hdHyps.push h
     -- an object that is opened has no `rep` of its own, only its parts and cell do
-    for r in hass do
-      let G ← arg r 1
-      if facts0.disj.contains (F, G) || seen.contains (F, G) then continue
-      seen := seen.insert (F, G)
-      let p? ← withMainContext do facts0.disj? T G
-      if let some p := p? then discard <| addPf ``Heap.Had.disj #[.fvar r, .fvar f, p] `hd
-    for c in cells do
-      let p? ← withMainContext do facts0.notin? T (← arg c 3)
-      if let some p := p? then discard <| addPf ``Heap.From.disjAt #[.fvar f, .fvar c, p] `hd
+    for (r, _, _, G) in hass do
+      if hasDisj F G then continue
+      seen := (seen.insert (F, G)).insert (G, F)
+      if let some p ← withMainContext (facts0.disj? T G) then
+        if let some h ← mkHyp `hd #[.fvar r, .fvar f, p] ``Heap.Had.disj then hdHyps := hdHyps.push h
+    for (c, _, _, addr) in cells do
+      if let some p ← withMainContext (facts0.notin? T addr) then
+        if let some h ← mkHyp `hd #[.fvar f, .fvar c, p] ``Heap.From.disjAt then hdHyps := hdHyps.push h
+  if !hdHyps.isEmpty then
+    let (_, g') ← (← getMainGoal).assertHypotheses hdHyps
+    replaceMainGoal [g']
   lap "new"
-  let hypName (f : FVarId) : TacticM Name := withMainContext f.getUserName
+  let mut stepHyps : Array Hypothesis := #[]
   if H != H0 then
-    for f in froms do
-      if ← addFact (← `(Heap.To.from_ $(← stx ht) $(← stx f))) (← hypName f) then old := old.push f
+    for (f, nm, _, _, _) in froms do
+      if let some h ← mkHyp nm #[.fvar ht, .fvar f] ``Heap.To.from_ then
+        stepHyps := stepHyps.push h; old := old.push f
   lap "froms"
-  for r in hass do
-    if ← addFact (← `(Heap.To.has $(← stx h') $(← stx r))) (← hypName r) then old := old.push r
+  for (r, nm, _, _) in hass do
+    if let some h ← mkHyp nm #[.fvar h', .fvar r] ``Heap.To.has then
+      stepHyps := stepHyps.push h; old := old.push r
   lap "has"
   let facts ← withMainContext SetFacts.get
-  let S ← arg h' 0
-  for r in reps do
-    let p? ← withMainContext do facts.disj? (← arg r 1) S
-    if let some p := p? then
-      if ← addPf ``Heap.To.rep #[.fvar h', .fvar r, p] (← hypName r) then old := old.push r
+  for (r, nm, _, G) in reps do
+    if let some p ← withMainContext (facts.disj? G S) then
+      if let some h ← mkHyp nm #[.fvar h', .fvar r, p] ``Heap.To.rep then
+        stepHyps := stepHyps.push h; old := old.push r
   lap "reps"
-  for c in cells do
-    let p? ← withMainContext do facts.notin? S (← arg c 3)
-    if let some p := p? then
-      if ← addPf ``Heap.To.at_ #[.fvar h', .fvar c, p] (← hypName c) then old := old.push c
+  for (c, nm, _, addr) in cells do
+    if let some p ← withMainContext (facts.notin? S addr) then
+      if let some h ← mkHyp nm #[.fvar h', .fvar c, p] ``Heap.To.at_ then
+        stepHyps := stepHyps.push h; old := old.push c
   lap "cells"
-  unless ← addFact (← `(Heap.To.step $(← stx ht) $(← stx h') (by heap_from))) (← hypName ht) do
-    throwError "heap_step: the step writes to cells outside the set of the goal"
-  lap "to"
-  let mut g ← getMainGoal
-  for f in old do g ← g.tryClear f
+  let htGoal := (tos.find? (fun (f, _, _, _, b) => b == H && f != h')).get!.2.2.1
+  let some pFrom ← withMainContext (facts.from? H0 htGoal S)
+    | throwError "heap_step: the step writes to cells outside the set of the goal"
+  let some toHyp ← mkHyp htName #[.fvar ht, .fvar h', pFrom] ``Heap.To.step
+    | throwError "heap_step: the step writes to cells outside the set of the goal"
+  stepHyps := stepHyps.push toHyp
+  let (_, g) ← (← getMainGoal).assertHypotheses stepHyps
+  let g ← g.tryClearMany old
   replaceMainGoal [g]
+  lap "to"
 
 /-- Steps over a call whose result has no heap part, by its refinement theorem. -/
 macro "rcall " t:term : tactic => `(tactic| (refine Refines.callP $t fun _ _ _ hs => ?_; heap_step))
