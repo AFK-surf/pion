@@ -462,26 +462,41 @@ while [ $# -gt 0 ]; do
   esac
 done
 RT_LOG_DIR=$(mktemp -d)
+HELLO_TMP=""
+POST_PID=""
 TSAN_PID=""
 ASAN_PID=""
 SMOKE_PID=""
 PROF_PID=""
 STD_C_PID=""
+S3_FMT_PID=""
+S3_REPRO_PID=""
+S3_PROV_PID=""
+S3_SIZES_PID=""
 cleanup_verify() {
-  bg_kill "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$PROF_PID" "$STD_C_PID"
+  bg_kill "$POST_PID" "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$PROF_PID" "$STD_C_PID" \
+    "$S3_FMT_PID" "$S3_REPRO_PID" "$S3_PROV_PID" "$S3_SIZES_PID"
   rm -rf "$RT_LOG_DIR"
+  [ -z "$HELLO_TMP" ] || rm -rf "$HELLO_TMP"
 }
 trap cleanup_verify EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ "$MODE" != "e2e" ] && [ "$MODE" != "e2e-offloaded" ]; then
-echo "=== [1/6] Runtime Gate (libpionrt.a + MT bench; TSan + ASan + QBE smoke + profiler build overlapped with bootstrap) ==="
+echo "=== [1/6] Runtime Gate (libpionrt.a + QBE; functional checks + TSan + ASan + smoke + profiler overlapped with bootstrap) ==="
 sh "$ROOT_DIR/scripts/test-runtime.sh" --prep-only
+# Start runtime test builds and functional checks alongside bootstrap.sh so
+# Stage 0 is not blocked by non-bootstrap C compilations or test runs.
+# Run background runtime gates at nice 10 so bootstrap.sh's single-threaded
+# critical path (Stage 0 qbe, Stage 1/2/3 frontend & link) always gets CPU first
+# while background builds and sanitizers absorb idle cores.
+bg_start "$RT_LOG_DIR/post.log" nice -n 10 sh "$ROOT_DIR/scripts/test-runtime.sh" --step post
+POST_PID="$BG_PID"
 # Bootstrap needs only the normal runtime. Chain sanitizer prebuilds after
 # the profiler build to bound compiler concurrency. Full mode sources the
 # same script in the parent later to export its environment for E2E.
-bg_start "$RT_LOG_DIR/prof.log" sh -eu -c '
+bg_start "$RT_LOG_DIR/prof.log" nice -n 10 sh -eu -c '
   ROOT_DIR=$1
   OUT_DIR=$2
   PROF_CC="${CC:-cc}"
@@ -501,17 +516,17 @@ bg_start "$RT_LOG_DIR/prof.log" sh -eu -c '
   fi
 ' prof "$ROOT_DIR" "$OUT_DIR" "$MODE"
 PROF_PID="$BG_PID"
-bg_start "$RT_LOG_DIR/tsan.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step tsan
+bg_start "$RT_LOG_DIR/tsan.log" nice -n 10 sh "$ROOT_DIR/scripts/test-runtime.sh" --step tsan
 TSAN_PID="$BG_PID"
-bg_start "$RT_LOG_DIR/asan.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step asan
+bg_start "$RT_LOG_DIR/asan.log" nice -n 10 sh "$ROOT_DIR/scripts/test-runtime.sh" --step asan
 ASAN_PID="$BG_PID"
-bg_start "$RT_LOG_DIR/smoke.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step smoke
+bg_start "$RT_LOG_DIR/smoke.log" nice -n 10 sh "$ROOT_DIR/scripts/test-runtime.sh" --step smoke
 SMOKE_PID="$BG_PID"
 # Build std C objects once beside libpionrt.a (as a released toolchain carries them)
 # so E2E suites reuse them instead of recompiling them in every fresh cache.
 # scripts/ci-toolchain.py also reuses them via PION_STD_C_OBJS during staging.
 rm -rf "$OUT_DIR/std-c-obj"
-bg_start "$RT_LOG_DIR/std_c.log" env ROOT_DIR="$ROOT_DIR" CC="${CC:-clang}" \
+bg_start "$RT_LOG_DIR/std_c.log" nice -n 10 env ROOT_DIR="$ROOT_DIR" CC="${CC:-clang}" \
   MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}" sh -euc '
   sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$1"
   { "$CC" --version; as --version 2>/dev/null || true; } > "$1/lib/std-c-obj/built-with"
@@ -526,58 +541,106 @@ PIONC2="$OUT_DIR/pionc2"
 export PION_QBE="$OUT_DIR/qbe"
 export PION_RT_LIB="$OUT_DIR/libpionrt.a"
 
-echo "=== [3/6] Standalone pionc2 Formatter Check ==="
-# `fmt --check` on a directory covers every package below it: "$ROOT_DIR/std"
-# is every std package with its e2e apps.
-FMT_OUT=$("$PIONC2" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" \
-  "$ROOT_DIR/examples/http_loopback" \
-  "$ROOT_DIR/tests/e2e/net_ffi.pion" "$ROOT_DIR/tests/e2e/link_z" "$ROOT_DIR/examples/http_kv_service" \
-  "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/sqlite_indexer" \
-  "$ROOT_DIR/tests/e2e/utf8_text.pion" "$ROOT_DIR/std" \
-  "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" "$ROOT_DIR/examples/https_server" \
-  "$ROOT_DIR/tests/e2e/dyn_trait.pion" "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" \
-  "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" \
-  "$ROOT_DIR/examples/pion_station")
-printf 'pionc2 fmt --check --json -> %s\n' "$FMT_OUT"
-if ! printf '%s' "$FMT_OUT" | grep -q '"ok":true'; then
-  echo "FAIL: pionc2 fmt --check --json reported unformatted files" >&2
-  exit 1
-fi
-
-# Non-ASCII UTF-8 (strings, comments) survives formatting byte-for-byte and stays idempotent.
-UTF8_TMP=$(mktemp -d)
-printf '// \344\270\255\346\226\207  \346\263\250\351\207\212\nfn f() -> String {\n      let   s = "\344\275\240\345\245\275"  +  "\360\237\232\200"   // \342\234\223\n  s\n}\n' > "$UTF8_TMP/u.pion"
-printf '// \344\270\255\346\226\207  \346\263\250\351\207\212\nfn f() -> String {\n  let s = "\344\275\240\345\245\275" + "\360\237\232\200" // \342\234\223\n  s\n}\n' > "$UTF8_TMP/want.pion"
-"$PIONC2" fmt "$UTF8_TMP/u.pion"
-if ! cmp "$UTF8_TMP/u.pion" "$UTF8_TMP/want.pion"; then
-  echo "FAIL: pionc2 fmt changed non-ASCII UTF-8 text" >&2
-  exit 1
-fi
-"$PIONC2" fmt --check --json "$UTF8_TMP/u.pion" | grep -q '"ok":true'
-rm -rf "$UTF8_TMP"
-echo "pionc2 fmt keeps UTF-8 text byte-for-byte: OK"
-
-# Size ratchet (benchmarks/example-size.tsv): the floor every program pays on
-# this platform (a hello build is ~1 s warm).
+echo "=== [3/6] Standalone pionc2 Formatter Check & Size Ratchets ==="
+S3_LOG_DIR="$RT_LOG_DIR/s3"
 HELLO_TMP=$(mktemp -d)
-"$PIONC2" build --release -o "$HELLO_TMP/hello" "$ROOT_DIR/benchmarks/pion/hello.pion"
-python3 -S "$ROOT_DIR/scripts/test-repro.py" "$PIONC2"
-python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC2"
-sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$HELLO_TMP/hello"
-for _ws_spec in \
-  "hello:benchmarks/pion/hello.pion" \
-  "json_query:benchmarks/v2/pion/json_query.pion" \
-  "bytecode_vm:benchmarks/v2/pion/bytecode_vm.pion" \
-  "hashmap_str:benchmarks/pion/hashmap_str.pion"; do
-  _ws_name="${_ws_spec%%:*}"
-  _ws_src="${_ws_spec#*:}"
-  "$PIONC2" build --release --no-provenance --target wasm32 --no-wasm-opt -o "$HELLO_TMP/${_ws_name}.wasm" "$ROOT_DIR/${_ws_src}"
-  sh "$ROOT_DIR/scripts/check-example-size.sh" "$_ws_name" "$HELLO_TMP/${_ws_name}.wasm"
-done
-rm -rf "$HELLO_TMP"
+mkdir -p "$S3_LOG_DIR"
+# fmt --check, UTF-8 fmt idempotency, test-repro.py, test-provenance.py, and
+# the native + Wasm32 size ratchets are orthogonal; run them concurrently.
+bg_start "$S3_LOG_DIR/fmt.log" sh -euc '
+  ROOT_DIR=$1
+  PIONC2=$2
+  # `fmt --check` on a directory covers every package below it: "$ROOT_DIR/std"
+  # is every std package with its e2e apps.
+  FMT_OUT=$("$PIONC2" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" \
+    "$ROOT_DIR/examples/http_loopback" \
+    "$ROOT_DIR/tests/e2e/net_ffi.pion" "$ROOT_DIR/tests/e2e/link_z" "$ROOT_DIR/examples/http_kv_service" \
+    "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/sqlite_indexer" \
+    "$ROOT_DIR/tests/e2e/utf8_text.pion" "$ROOT_DIR/std" \
+    "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" "$ROOT_DIR/examples/https_server" \
+    "$ROOT_DIR/tests/e2e/dyn_trait.pion" "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" \
+    "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" \
+    "$ROOT_DIR/examples/pion_station")
+  printf "pionc2 fmt --check --json -> %s\n" "$FMT_OUT"
+  if ! printf "%s" "$FMT_OUT" | grep -q "\"ok\":true"; then
+    echo "FAIL: pionc2 fmt --check --json reported unformatted files" >&2
+    exit 1
+  fi
+  # Non-ASCII UTF-8 (strings, comments) survives formatting byte-for-byte and stays idempotent.
+  UTF8_TMP=$(mktemp -d)
+  trap "rm -rf \"\$UTF8_TMP\"" EXIT
+  printf "// \344\270\255\346\226\207  \346\263\250\351\207\212\nfn f() -> String {\n      let   s = \"\344\275\240\345\245\275\"  +  \"\360\237\232\200\"   // \342\234\223\n  s\n}\n" > "$UTF8_TMP/u.pion"
+  printf "// \344\270\255\346\226\207  \346\263\250\351\207\212\nfn f() -> String {\n  let s = \"\344\275\240\345\245\275\" + \"\360\237\232\200\" // \342\234\223\n  s\n}\n" > "$UTF8_TMP/want.pion"
+  "$PIONC2" fmt "$UTF8_TMP/u.pion"
+  if ! cmp "$UTF8_TMP/u.pion" "$UTF8_TMP/want.pion"; then
+    echo "FAIL: pionc2 fmt changed non-ASCII UTF-8 text" >&2
+    exit 1
+  fi
+  "$PIONC2" fmt --check --json "$UTF8_TMP/u.pion" | grep -q "\"ok\":true"
+  echo "pionc2 fmt keeps UTF-8 text byte-for-byte: OK"
+' s3_fmt "$ROOT_DIR" "$PIONC2"
+S3_FMT_PID="$BG_PID"
+bg_start "$S3_LOG_DIR/repro.log" python3 -S "$ROOT_DIR/scripts/test-repro.py" "$PIONC2"
+S3_REPRO_PID="$BG_PID"
+bg_start "$S3_LOG_DIR/prov.log" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC2"
+S3_PROV_PID="$BG_PID"
+# Size ratchet (benchmarks/example-size.tsv): isolated CAS prevents lock contention
+# and avoids polluting the host cache.
+bg_start "$S3_LOG_DIR/sizes.log" sh -euc '
+  ROOT_DIR=$1
+  PIONC2=$2
+  HELLO_TMP=$3
+  export PION_CACHE_DIR="$HELLO_TMP/cas"
+  mkdir -p "$PION_CACHE_DIR"
+  "$PIONC2" build --release -o "$HELLO_TMP/hello" "$ROOT_DIR/benchmarks/pion/hello.pion"
+  sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$HELLO_TMP/hello"
+  for _ws_spec in \
+    "hello:benchmarks/pion/hello.pion" \
+    "json_query:benchmarks/v2/pion/json_query.pion" \
+    "bytecode_vm:benchmarks/v2/pion/bytecode_vm.pion" \
+    "hashmap_str:benchmarks/pion/hashmap_str.pion"; do
+    _ws_name="${_ws_spec%%:*}"
+    _ws_src="${_ws_spec#*:}"
+    "$PIONC2" build --release --no-provenance --target wasm32 --no-wasm-opt -o "$HELLO_TMP/${_ws_name}.wasm" "$ROOT_DIR/${_ws_src}"
+    sh "$ROOT_DIR/scripts/check-example-size.sh" "$_ws_name" "$HELLO_TMP/${_ws_name}.wasm"
+  done
+' s3_sizes "$ROOT_DIR" "$PIONC2" "$HELLO_TMP"
+S3_SIZES_PID="$BG_PID"
 
-echo "=== Joining async runtime gates (TSan + ASan + QBE smoke + profiler build) ==="
+S3_FAIL=0
+if ! bg_join "$S3_FMT_PID" "$S3_LOG_DIR/fmt.log"; then
+  S3_FAIL=1
+  echo "FAIL: pionc2 fmt check" >&2
+fi
+S3_FMT_PID=""
+if ! bg_join "$S3_REPRO_PID" "$S3_LOG_DIR/repro.log"; then
+  S3_FAIL=1
+  echo "FAIL: test-repro.py" >&2
+fi
+S3_REPRO_PID=""
+if ! bg_join "$S3_PROV_PID" "$S3_LOG_DIR/prov.log"; then
+  S3_FAIL=1
+  echo "FAIL: test-provenance.py" >&2
+fi
+S3_PROV_PID=""
+if ! bg_join "$S3_SIZES_PID" "$S3_LOG_DIR/sizes.log"; then
+  S3_FAIL=1
+  echo "FAIL: example size ratchets" >&2
+fi
+S3_SIZES_PID=""
+rm -rf "$HELLO_TMP"
+HELLO_TMP=""
+if [ "$S3_FAIL" -ne 0 ]; then
+  exit 1
+fi
+
+echo "=== Joining async runtime gates (post + TSan + ASan + QBE smoke + profiler build) ==="
 RT_FAIL=0
+if ! bg_join "$POST_PID" "$RT_LOG_DIR/post.log"; then
+  RT_FAIL=1
+  echo "FAIL: runtime functional checks (post)" >&2
+fi
+POST_PID=""
 if ! bg_join "$TSAN_PID" "$RT_LOG_DIR/tsan.log"; then
   RT_FAIL=1
   echo "FAIL: runtime ThreadSanitizer step" >&2
@@ -619,6 +682,7 @@ if [ -s "$OUT_DIR/libpionrt_cli_prof.a" ]; then
 fi
 
 # Run sampling and multicore measurements without background CPU load.
+sh "$ROOT_DIR/scripts/test-runtime.sh" --step bench
 "$OUT_DIR/test_prof"
 if [ "${PION_SKIP_BENCH:-0}" != "1" ]; then
   PION_BENCH_ONLY=1 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 sh "$ROOT_DIR/scripts/bootstrap.sh"

@@ -55,9 +55,9 @@ if [ "${1:-}" = "--prep-only" ]; then
     MODE="prep"
 elif [ "${1:-}" = "--step" ]; then
     MODE="step"
-    STEP_NAME="${2:?usage: test-runtime.sh --step tsan|asan|smoke}"
+    STEP_NAME="${2:?usage: test-runtime.sh --step tsan|asan|smoke|post|bench}"
 elif [ $# -gt 0 ]; then
-    echo "usage: test-runtime.sh [--prep-only | --step tsan|asan|smoke]" >&2
+    echo "usage: test-runtime.sh [--prep-only | --step tsan|asan|smoke|post|bench]" >&2
     exit 2
 fi
 
@@ -135,13 +135,15 @@ printf '#!/bin/sh\nexit 99\n' > "$_GLOB_DIR/fake_stage0"
 chmod +x "$_GLOB_DIR/repo/out/qbe" "$_GLOB_DIR/fake_stage0"
 (
     cd "$_GLOB_DIR"
-    CC="$CC" PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h' \
+    # -O0 keeps the glob-expansion and warning checks intact while cutting CPU
+    # cost on the throwaway archives (never used outside this check).
+    CC="$CC" PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h -O0' \
         sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$_GLOB_DIR/repo/out/libpionrt.a" --no-size-gate
     need_built build-runtime.sh "$_GLOB_DIR/repo/out/libpionrt.a"
     set +e
     CC="$CC" PION_SKIP_QBE_BUILD=1 PION_SKIP_RT_TEST=1 \
         PION_STAGE0_BIN="$_GLOB_DIR/fake_stage0" \
-        PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h' \
+        PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h -O0' \
         sh "$_GLOB_DIR/repo/scripts/bootstrap.sh" >/dev/null 2>&1
     _BS_RC=$?
     set -e
@@ -281,67 +283,134 @@ prep_start() {
     PREP_JOBS="$PREP_JOBS $!:$name"
 }
 
+# Keep the runtime at -O1 and the large test drivers at -O0: functional hook
+# checks keep full coverage and -Wall -Wextra -Werror (test_rt.c is also built
+# at -O2 in test_rt_o2) while cutting test_rt_reap compile CPU by ~70%.
+build_reap() {
+    _reap_dir="$PREP_DIR/obj-reap"
+    mkdir -p "$_reap_dir"
+    "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+        -I"$RT_DIR" -c "$RT_DIR/pion_rt.c" -o "$_reap_dir/pion_rt.o"
+    "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+        -I"$RT_DIR" -c "$RT_DIR/pion_math.c" -o "$_reap_dir/pion_math.o"
+    "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+        -I"$RT_DIR" -c "$RT_DIR/pion_budget_stub.c" -o "$_reap_dir/pion_budget_stub.o"
+    "$CC" -std=c11 -O0 -DPION_TEST_SCOPE_REAP_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+        -I"$RT_DIR" -c "$RT_DIR/test_rt.c" -o "$_reap_dir/test_rt.o"
+    "$CC" -std=c11 -O0 -DPION_TEST_SCOPE_REAP_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror \
+        -I"$RT_DIR" -c "$RT_DIR/test_chan.c" -o "$_reap_dir/test_chan.o"
+    "$CC" -std=c11 -O1 "$_reap_dir/pion_rt.o" "$_reap_dir/pion_math.o" "$_reap_dir/pion_budget_stub.o" \
+        "$OUT_DIR/pion_cli.o" "$_reap_dir/test_rt.o" "$_reap_dir/test_chan.o" \
+        -lm -lpthread -o "$OUT_DIR/test_rt_reap"
+}
+
+run_prep_job() {
+    case "$1" in
+        rt_o2)
+            "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
+                "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_o2"
+            ;;
+        glob) check_glob ;;
+        tpc)
+            "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
+            ;;
+        cli_simd) check_cli_simd ;;
+        reap) build_reap ;;
+        simd)
+            "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
+                "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_o2"
+            ;;
+        archive) build_hooks_archive ;;
+        single_obj_budget) check_single_obj_budget ;;
+        hooks)
+            "$CC" -std=c11 -O0 -Wall -Wextra -Werror -I"$RT_DIR" \
+                '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
+                -DPION_RT_MALLOC=pion_test_hook_malloc \
+                -DPION_RT_CALLOC=pion_test_hook_calloc \
+                -DPION_RT_REALLOC=pion_test_hook_realloc \
+                -DPION_RT_FREE=pion_test_hook_free \
+                "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks"
+            ;;
+        adjacent)
+            "$CC" -std=c11 -O0 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
+                '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
+                -DPION_RT_MALLOC=pion_test_hook_malloc \
+                -DPION_RT_CALLOC=pion_test_hook_calloc \
+                -DPION_RT_REALLOC=pion_test_hook_realloc \
+                -DPION_RT_FREE=pion_test_hook_free \
+                "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent"
+            ;;
+        hello_no_io) check_hello_no_io ;;
+        darwin) check_darwin ;;
+        *) echo "FAIL: unknown runtime prep job '$1'" >&2; return 2 ;;
+    esac
+}
+
 build_tests() {
 PREP_DIR=$(mktemp -d "$OUT_DIR/rt-prep.XXXXXX")
-trap 'trap "" INT TERM HUP; wait || true; rm -rf "$PREP_DIR"' EXIT
+PREP_PIDS=""
+trap 'trap "" INT TERM HUP; for _p in $PREP_PIDS; do kill "$_p" 2>/dev/null || true; done; for _p in $PREP_PIDS; do wait "$_p" 2>/dev/null || true; done; rm -rf "$PREP_DIR"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-PREP_JOBS=""
-if [ "$MODE" = prep ]; then
-    prep_start qbe sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
-fi
-prep_start glob check_glob
-prep_start cli_simd check_cli_simd
-prep_start single_obj_budget check_single_obj_budget
-prep_start hello_no_io check_hello_no_io
-prep_start archive build_hooks_archive
-if [ "$HOST_OS" = Darwin ]; then
-    prep_start darwin check_darwin
-fi
-prep_start rt "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
-    "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_o2"
+# LPT order inside a bounded pool so post-prep builds do not spawn a compiler
+# storm alongside bootstrap.sh / TSan / ASan on 3-core runners.
+_prep_list="rt_o2 glob cli_simd reap simd archive single_obj_budget hooks adjacent hello_no_io"
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
-            prep_start tpc "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
+            _prep_list="rt_o2 glob tpc cli_simd reap simd archive single_obj_budget hooks adjacent hello_no_io"
             ;;
     esac
 fi
-prep_start reap "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" "$RT_DIR/test_chan.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
-prep_start hooks "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-    '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
-    -DPION_RT_MALLOC=pion_test_hook_malloc \
-    -DPION_RT_CALLOC=pion_test_hook_calloc \
-    -DPION_RT_REALLOC=pion_test_hook_realloc \
-    -DPION_RT_FREE=pion_test_hook_free \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks"
-prep_start adjacent "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
-    '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
-    -DPION_RT_MALLOC=pion_test_hook_malloc \
-    -DPION_RT_CALLOC=pion_test_hook_calloc \
-    -DPION_RT_REALLOC=pion_test_hook_realloc \
-    -DPION_RT_FREE=pion_test_hook_free \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent"
-prep_start simd "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
-    "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_o2"
-
+if [ "$HOST_OS" = Darwin ]; then
+    _prep_list="$_prep_list darwin"
+fi
+_prep_n=0
+for _name in $_prep_list; do
+    _prep_n=$((_prep_n + 1))
+    printf '%s\n' "$_name" > "$PREP_DIR/$_prep_n.name"
+done
+_prep_lanes=$(tsan_at_once)
+[ "$_prep_lanes" -le "$_prep_n" ] || _prep_lanes=$_prep_n
+_prep_l=0
+while [ "$_prep_l" -lt "$_prep_lanes" ]; do
+    _prep_l=$((_prep_l + 1))
+    (
+        _jp=""
+        trap 'trap "" INT TERM HUP; [ -z "$_jp" ] || { kill "$_jp" 2>/dev/null || true; wait "$_jp" 2>/dev/null || true; }' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+        _k=0
+        while [ "$_k" -lt "$_prep_n" ]; do
+            _k=$((_k + 1))
+            mkdir "$PREP_DIR/$_k.claim" 2>/dev/null || continue
+            read -r _name < "$PREP_DIR/$_k.name"
+            (set -e; run_prep_job "$_name") > "$PREP_DIR/$_name.log" 2>&1 &
+            _jp=$!
+            _rc=0
+            wait "$_jp" || _rc=$?
+            _jp=""
+            echo "$_rc" > "$PREP_DIR/$_name.rc"
+        done
+    ) &
+    PREP_PIDS="$PREP_PIDS $!"
+done
+for _p in $PREP_PIDS; do wait "$_p" || true; done
+PREP_PIDS=""
 failed=0
-for job in $PREP_JOBS; do
-    name=${job#*:}
-    if ! wait "${job%%:*}"; then
-        echo "FAIL: runtime preparation ($name)" >&2
+for _name in $_prep_list; do
+    [ ! -s "$PREP_DIR/$_name.log" ] || cat "$PREP_DIR/$_name.log"
+    _rc=$(cat "$PREP_DIR/$_name.rc" 2>/dev/null || echo "missing")
+    if [ "$_rc" != 0 ]; then
+        echo "FAIL: runtime preparation ($_name), exit $_rc" >&2
         failed=1
     fi
-    cat "$PREP_DIR/$name.log"
 done
 rm -rf "$PREP_DIR"
 trap - EXIT INT TERM HUP
-if [ "$failed" -eq 0 ] && [ "$MODE" = prep ]; then
-    need_built build-qbe.sh "$OUT_DIR/qbe"
-fi
 return "$failed"
 }
 
@@ -436,6 +505,10 @@ fi
 
 run_post_job() {
     case "$1" in
+        # test_rt links pion_cli.o, whose constructor opts the process into THP as it
+        # does pionc: the functional runs take the user-program default
+        # (PION_NO_THP=1); the --slab-thp runs cover both THP states.
+        rt_full)    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" ;;
         reap_short) PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-short-lived ;;
         # On-demand Native SIMD RGBA8/P75-B/strip4 runtime parity + OOB/overlap gate.
         simd)       "$OUT_DIR/test_simd_o2" ;;
@@ -457,9 +530,9 @@ run_post_bench_checks() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    # Longest-first queue keeps --slab-short-lived (dominant) overlapping with every other check.
+    # Longest-first queue keeps rt_full (dominant) and --slab-short-lived overlapping with every other check.
     _post_n=0
-    for _name in reap_short simd reap_scope reap_slab misc rt_flags reap_chan reap_dtsd; do
+    for _name in rt_full reap_short simd reap_scope reap_slab misc rt_flags reap_chan reap_dtsd; do
         _post_n=$((_post_n + 1))
         printf '%s\n' "$_name" > "$POST_DIR/$_post_n.name"
     done
@@ -493,7 +566,7 @@ run_post_bench_checks() {
     for _p in $POST_PIDS; do wait "$_p" || true; done
     POST_PIDS=""
     _post_bad=0
-    for _name in rt_flags reap_scope reap_chan reap_dtsd reap_slab reap_short misc simd; do
+    for _name in rt_full rt_flags reap_scope reap_chan reap_dtsd reap_slab reap_short misc simd; do
         [ ! -s "$POST_DIR/$_name.log" ] || cat "$POST_DIR/$_name.log"
         _rc=$(cat "$POST_DIR/$_name.rc" 2>/dev/null || echo "missing")
         if [ "$_rc" != 0 ]; then
@@ -507,26 +580,52 @@ run_post_bench_checks() {
 }
 
 step_prep() {
-echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
-CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+echo "=== 1. Build libpionrt.a / libpionrt_cli.a + QBE ==="
+PREP_DIR=$(mktemp -d "$OUT_DIR/rt-prep.XXXXXX")
+PREP_JOBS=""
+trap 'trap "" INT TERM HUP; for _job in $PREP_JOBS; do kill "${_job%%:*}" 2>/dev/null || true; done; for _job in $PREP_JOBS; do wait "${_job%%:*}" 2>/dev/null || true; done; rm -rf "$PREP_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+# Build only what bootstrap.sh needs so Stage 0 starts immediately; test
+# binaries and functional checks run in --step post (overlapped with bootstrap),
+# and timing-sensitive benchmarks run in --step bench after background work ends.
+prep_start rt env CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+prep_start qbe sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
+failed=0
+for job in $PREP_JOBS; do
+    name=${job#*:}
+    if ! wait "${job%%:*}"; then
+        echo "FAIL: runtime/QBE preparation ($name)" >&2
+        failed=1
+    fi
+    cat "$PREP_DIR/$name.log"
+done
+PREP_JOBS=""
+rm -rf "$PREP_DIR"
+trap - EXIT INT TERM HUP
+[ "$failed" -eq 0 ] || return 1
+need_built build-runtime.sh "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" \
+    "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_io.o" "$OUT_DIR/pion_cli.o"
+need_built build-qbe.sh "$OUT_DIR/qbe"
+}
+
+step_post() {
 need_built build-runtime.sh "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" \
     "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_io.o" "$OUT_DIR/pion_cli.o"
 _EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
-# No compiler may compete with the benchmark or the functional tests.
 build_tests
+echo "=== 2. Run runtime unit & functional checks ==="
+run_post_bench_checks
+}
 
-echo "=== 2. Run unit + MT + 4-core speedup benchmark (-O2) ==="
-# test_rt links pion_cli.o, whose constructor opts the process into THP as it
-# does pionc: the functional runs take the user-program default
-# (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
+step_bench() {
+echo "=== 2b. Run slab + 4-core speedup benchmark (-O2) ==="
 if [ "${PION_SKIP_BENCH:-0}" = "1" ]; then
     echo "runtime bench skipped (PION_SKIP_BENCH=1)"
-    PION_NO_THP=1 "$OUT_DIR/test_rt_o2"
-else
-    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --bench
+    return 0
 fi
-# Functional checks run in a bounded pool only after --bench has finished exclusively.
-run_post_bench_checks
+PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --bench-only
 }
 
 # One process per CPU, at most 4, and 2 GiB of memory for each.
@@ -648,10 +747,17 @@ cc_par_link() {
                 _k=$((_k + 1))
                 mkdir "$_cc_dir/$_k.claim" 2>/dev/null || continue
                 IFS= read -r _src < "$_cc_dir/$_k.src" || exit 1
+                _src_opt=""
+                case "$_src" in
+                    -O[0-3s]:*)
+                        _src_opt="${_src%%:*}"
+                        _src="${_src#*:}"
+                        ;;
+                esac
                 _rc=0
                 set -f
                 # shellcheck disable=SC2086
-                "$CC" $_cc_cflags -I"$_cc_inc" -c "$_src" -o "$_cc_dir/$_k.o" > "$_cc_dir/$_k.log" 2>&1 || _rc=$?
+                "$CC" $_cc_cflags $_src_opt -I"$_cc_inc" -c "$_src" -o "$_cc_dir/$_k.o" > "$_cc_dir/$_k.log" 2>&1 || _rc=$?
                 set +f
                 echo "$_rc" > "$_cc_dir/$_k.rc"
             done
@@ -697,17 +803,19 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 _tsan_lanes=$(tsan_at_once)
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
-# Put test_rt.c first (dominant compile unit) for LPT scheduling.
+# Keep the runtime at -O1 and compile the large test_rt.c harness at -O0:
+# measured on macOS ARM64 to halve compile CPU with unchanged TSan/ASan runtime
+# and full -Wall -Wextra -Werror coverage (test_rt.c is also built at -O2 in test_rt_o2).
 cc_par_link "$TSAN_TMP/obj-rt" "$_tsan_lanes" "$OUT_DIR/test_rt_tsan" "$RT_DIR" \
     "-std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror" \
     "-lm -lpthread" \
-    "$RT_DIR/test_rt.c" "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c"
-# The full run and the items below are separate processes and one core each: run
-# them together, or this chain alone decides when the macOS gate ends.
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "-O0:$RT_DIR/test_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c"
+# LPT order: full run, --scope-reap and --slab-subpage dominate on 3-core runners.
 par_start "$TSAN_TMP/logs-rt" "$_tsan_lanes" "$OUT_DIR/test_rt_tsan" "1 " \
+    "1 --scope-reap" "1 --slab-subpage" \
     "- --tl-st-foreign" "- --tl-st-enter" "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" \
     "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback" \
-    "1 --scope-reap" "1 --slab-subpage" "0 --slab-thp" "1 --slab-thp"
+    "0 --slab-thp" "1 --slab-thp"
 par_finish "$TSAN_TMP/logs-rt" "TSan test_rt" 14
 _want_children=45
 case "$HOST_OS:$HOST_ARCH" in
@@ -721,7 +829,7 @@ if [ "$HOST_OS" = "Linux" ]; then
             cc_par_link "$TSAN_TMP/obj-tpc" "$_tsan_lanes" "$OUT_DIR/test_rt_tpc_tsan" "$RT_DIR" \
                 "-std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror" \
                 "-lm -lpthread" \
-                "$RT_DIR/test_rt.c" "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c"
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "-O0:$RT_DIR/test_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c"
             par_start "$TSAN_TMP/logs-tpc" "$_tsan_lanes" "$OUT_DIR/test_rt_tpc_tsan" "- --tp-cache" "- --tl-st-foreign" "- --tl-st-enter" \
                 "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" "- --tl-seq-handoff"
             par_finish "$TSAN_TMP/logs-tpc" "TSan test_rt_tpc" 7
@@ -764,7 +872,7 @@ _asan_rc=0
 cc_par_link "$ASAN_TMP/obj-rt" "$_rt_lanes" "$OUT_DIR/test_rt_asan" "$RT_DIR" \
     "-std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror" \
     "-lm -lpthread" \
-    "$RT_DIR/test_rt.c" "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" || _asan_rc=1
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "-O0:$RT_DIR/test_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" || _asan_rc=1
 if [ "$_asan_rc" -eq 0 ]; then
     par_start "$ASAN_TMP/logs-rt" "$_rt_lanes" "$OUT_DIR/test_rt_asan" "1 " \
         "- --tl-st-foreign" "- --tl-st-enter" "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" \
@@ -778,7 +886,7 @@ if [ "$_asan_rc" -eq 0 ] && [ "$HOST_OS" = "Linux" ]; then
             cc_par_link "$ASAN_TMP/obj-tpc" "$_rt_lanes" "$OUT_DIR/test_rt_tpc_asan" "$RT_DIR" \
                 "-std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror" \
                 "-lm -lpthread" \
-                "$RT_DIR/test_rt.c" "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" || _asan_rc=1
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "-O0:$RT_DIR/test_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" || _asan_rc=1
             if [ "$_asan_rc" -eq 0 ]; then
                 par_start "$ASAN_TMP/logs-tpc" "$_rt_lanes" "$OUT_DIR/test_rt_tpc_asan" "- --tp-cache" "- --tl-st-foreign" "- --tl-st-enter" \
                     "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" "- --tl-seq-handoff"
@@ -912,6 +1020,8 @@ elif [ "$MODE" = "step" ]; then
         tsan)  step_tsan ;;
         asan)  step_asan ;;
         smoke) step_smoke ;;
+        post)  step_post ;;
+        bench) step_bench ;;
         *) echo "FAIL: unknown test-runtime.sh --step '$STEP_NAME'" >&2; exit 2 ;;
     esac
     exit 0
@@ -919,14 +1029,16 @@ fi
 
 step_prep
 
-# Steps 3-5 are independent (own binaries and outputs): run them concurrently,
-# after the 4-core speedup benchmark above, and print their logs in order.
+# Post-prep functional tests and steps 3-5 are independent (own binaries and
+# outputs): run them concurrently, print their logs in order, then run the
+# timing-sensitive benchmarks once the CPU is idle.
 LOG_DIR="$(mktemp -d)"
+POST_PID=""
 TSAN_PID=""
 ASAN_PID=""
 SMOKE_PID=""
 cleanup() {
-    for P in $TSAN_PID $ASAN_PID $SMOKE_PID; do
+    for P in $POST_PID $TSAN_PID $ASAN_PID $SMOKE_PID; do
         kill "$P" 2>/dev/null || true
         wait "$P" 2>/dev/null || true
     done
@@ -937,6 +1049,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # `set -e` stays in force inside each background subshell (unlike in `step || ...`).
+(step_post) > "$LOG_DIR/post.log" 2>&1 &
+POST_PID=$!
 (step_tsan) > "$LOG_DIR/tsan.log" 2>&1 &
 TSAN_PID=$!
 (step_asan) > "$LOG_DIR/asan.log" 2>&1 &
@@ -945,11 +1059,14 @@ ASAN_PID=$!
 SMOKE_PID=$!
 
 STEP_RC=0
+wait "$POST_PID" || { STEP_RC=1; echo "FAIL: runtime functional checks (post)" >&2; }
+POST_PID=""
 wait "$TSAN_PID" || { STEP_RC=1; echo "FAIL: runtime ThreadSanitizer step" >&2; }
 TSAN_PID=""
 wait "$ASAN_PID" || { STEP_RC=1; echo "FAIL: runtime AddressSanitizer step" >&2; }
 ASAN_PID=""
 wait "$SMOKE_PID" || { STEP_RC=1; echo "FAIL: QBE smoke step" >&2; }
 SMOKE_PID=""
-cat "$LOG_DIR/tsan.log" "$LOG_DIR/asan.log" "$LOG_DIR/smoke.log"
-exit "$STEP_RC"
+cat "$LOG_DIR/post.log" "$LOG_DIR/tsan.log" "$LOG_DIR/asan.log" "$LOG_DIR/smoke.log"
+[ "$STEP_RC" -eq 0 ] || exit "$STEP_RC"
+step_bench
