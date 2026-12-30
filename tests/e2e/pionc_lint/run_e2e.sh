@@ -1948,9 +1948,10 @@ paths = sorted(x["file"].split("/da_ws/")[-1] for x in diags)
 assert paths == ["m1/src/lib.pion", "m2/src/lib_test.pion"], paths
 PYEOF
 
-# Positive case: manifestless directory without nested `pion.toml` discovers `src/*_test.pion` and `tests/*_test.pion`.
+# Positive case: manifestless directory without nested `pion.toml` discovers `src/**/*_test.pion` and `tests/**/*_test.pion`
+# while skipping nested `tests/subpkg/pion.toml`, `tests/.hidden/`, `tests/loop`, and non-test `tests/fixtures/*.pion`.
 DA_DIR_POS="$TMP_DIR/da_dir_plain"
-mkdir -p "$DA_DIR_POS/src" "$DA_DIR_POS/tests"
+mkdir -p "$DA_DIR_POS/src" "$DA_DIR_POS/tests/a/b" "$DA_DIR_POS/tests/subpkg/inner" "$DA_DIR_POS/tests/.hidden" "$DA_DIR_POS/tests/fixtures"
 wf > "$DA_DIR_POS/root.pion" <<'EOF'
 pub fn ok() -> Bool { true }
 EOF
@@ -1964,6 +1965,30 @@ test "tests test" {
   debug_assert(ok(), "from_tests")
 }
 EOF
+wf > "$DA_DIR_POS/tests/a/b/deep_test.pion" <<'EOF'
+test "nested tests test" {
+  debug_assert(ok(), "from_nested_tests")
+}
+EOF
+wf > "$DA_DIR_POS/tests/subpkg/pion.toml" <<'EOF'
+[package]
+name = "da_tsub"
+version = "0.1.0"
+EOF
+wf > "$DA_DIR_POS/tests/subpkg/inner/skip_test.pion" <<'EOF'
+test "skip subpkg" {
+  debug_assert(false, "skip")
+}
+EOF
+wf > "$DA_DIR_POS/tests/.hidden/skip_test.pion" <<'EOF'
+test "skip hidden" {
+  debug_assert(false, "skip")
+}
+EOF
+wf > "$DA_DIR_POS/tests/fixtures/bad.pion" <<'EOF'
+invalid syntax !!!
+EOF
+ln -s .. "$DA_DIR_POS/tests/loop"
 set +e
 DA_DIR_POS_OUT="$("$PIONC" lint --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_DIR_POS")"
 DA_DIR_POS_RC=$?
@@ -1973,9 +1998,9 @@ python3 -S - "$DA_DIR_POS_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 diags = d.get("diagnostics", [])
-assert len(diags) == 2 and all(x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits") for x in diags), d
+assert len(diags) == 3 and all(x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits") for x in diags), d
 paths = sorted(x["file"].split("/da_dir_plain/")[-1] for x in diags)
-assert paths == ["src/s_test.pion", "tests/t_test.pion"], paths
+assert paths == ["src/s_test.pion", "tests/a/b/deep_test.pion", "tests/t_test.pion"], paths
 PYEOF
 
 # Lock-synchronized concurrent modification guard for manifestless extra test files:

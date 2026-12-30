@@ -1610,14 +1610,26 @@ test "drv_walk_src_dirs recursively collects src subdirs with stop boundaries an
   ws_fixture_write(w, drv_join_path(src, "subpkg/inner/bad_test.pion"), "invalid syntax !!!\n")
   ws_fixture_write(w, drv_join_path(src, ".hidden/bad.pion"), "invalid syntax !!!\n")
   ws_fixture_write(w, drv_join_path(src, ".hidden/bad_test.pion"), "invalid syntax !!!\n")
+  let _ = fs_mkdir_p(w, drv_join_path(pkg, "tests/a/b"))
+  let _ = fs_mkdir_p(w, drv_join_path(pkg, "tests/fixtures"))
+  let _ = fs_mkdir_p(w, drv_join_path(pkg, "tests/subpkg/inner"))
+  let _ = fs_mkdir_p(w, drv_join_path(pkg, "tests/.hidden"))
   ws_fixture_write(w, drv_join_path(pkg, "tests/t_test.pion"), "test \"t\" { assert(true, \"ok\") }\n")
+  ws_fixture_write(w, drv_join_path(pkg, "tests/a/b/deep_test.pion"), "test \"d\" { assert(true, \"ok\") }\n")
+  ws_fixture_write(w, drv_join_path(pkg, "tests/fixtures/bad.pion"), "invalid syntax !!!\n")
+  ws_fixture_write(w, drv_join_path(pkg, "tests/subpkg/pion.toml"), "[package]\nname = \"tsub\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(pkg, "tests/subpkg/inner/bad_test.pion"), "invalid syntax !!!\n")
+  ws_fixture_write(w, drv_join_path(pkg, "tests/.hidden/bad_test.pion"), "invalid syntax !!!\n")
   let has_symlink = if (unsafe { c_cli_is_windows() }) == 0 {
-    fs_symlink(w, "..", drv_join_path(src, "loop"))
+    let s1 = fs_symlink(w, "..", drv_join_path(src, "loop"))
+    let s2 = fs_symlink(w, "..", drv_join_path(pkg, "tests/loop"))
+    s1 && s2
   } else {
     false
   }
   if has_symlink {
     assert_eq(drv_lstat_kind(drv_join_path(src, "loop")), 3)
+    assert_eq(drv_lstat_kind(drv_join_path(pkg, "tests/loop")), 3)
   }
 
   let snaps : Array[(String, String)] = []
@@ -1663,7 +1675,7 @@ test "drv_walk_src_dirs recursively collects src subdirs with stop boundaries an
   }
   assert_eq(native_rels.join(","), "root.pion,src/top.pion,src/a/util.pion,src/b/util.pion")
 
-  // Test discovery, snapshot, and counting agree on nested `src/**/*_test.pion`.
+  // Test discovery, snapshot, and counting agree on nested `src/**/*_test.pion` and `tests/**/*_test.pion`.
   let tpaths : Array[String] = []
   let tsrcs : Array[String] = []
   match drv_append_test_sources_for(w, pkg, Map([]), "", tpaths, tsrcs) {
@@ -1677,33 +1689,71 @@ test "drv_walk_src_dirs recursively collects src subdirs with stop boundaries an
   for p in tpaths {
     trels.push(pkg_rebase_rel_path(pkg, p))
   }
-  assert_eq(trels.join(","), "src/a/a_test.pion,src/b/deep/y_test.pion,tests/t_test.pion")
-  assert_eq(drv_count_test_sources_for(w, pkg, Map([]), ""), 3)
+  assert_eq(trels.join(","), "src/a/a_test.pion,src/b/deep/y_test.pion,tests/t_test.pion,tests/a/b/deep_test.pion")
+  assert_eq(drv_count_test_sources_for(w, pkg, Map([]), ""), 4)
+  // Target filtering matches full relative path under `tests/`.
+  let trules : Map[String, Array[String]] = Map([])
+  trules.set("tests/a/b/deep_test.pion", ["wasm32"])
+  let tp_filt : Array[String] = []
+  let ts_filt : Array[String] = []
+  match drv_append_test_sources_for(w, pkg, trules, "arm64_apple", tp_filt, ts_filt) {
+    Ok(_) => ()
+    Err(e) => { drv_rm_rf(w, tmp); panic("filtered test load failed: " + e) }
+  }
+  assert_eq(tp_filt.length(), 3)
+  assert_eq(drv_count_test_sources_for(w, pkg, trules, "arm64_apple"), 3)
+  let t_pre_loaded = match drv_load_pkg_dir_sources_for(w, pkg, trules, "arm64_apple", false) {
+    Ok(v) => v
+    Err(e) => { drv_rm_rf(w, tmp); panic("filtered pkg load failed: " + e) }
+  }
+  let tp_pre : Array[String] = []
+  let ts_pre : Array[String] = []
+  match drv_append_test_sources_from_pre(w, pkg, trules, "arm64_apple", t_pre_loaded.has_tests_dir, t_pre_loaded.test_paths, tp_pre, ts_pre) {
+    Ok(_) => ()
+    Err(e) => { drv_rm_rf(w, tmp); panic("from_pre failed: " + e) }
+  }
+  assert_eq(tp_pre.length(), tp_filt.length())
+  for i in 0..<tp_pre.length() {
+    assert_eq(tp_pre[i], tp_filt[i])
+  }
+  let t_cache : Map[String, Int] = Map([])
+  t_cache.set("arm64_apple\n" + pkg, t_pre_loaded.test_count_root_src)
+  assert_eq(drv_count_test_sources_cached(w, pkg, trules, "arm64_apple", t_cache), 3)
   let t_scanned : Array[String] = []
   let t_snaps : Map[String, String] = Map([])
+  let t_rec_scanned : Array[String] = []
+  let t_rec_snaps : Map[String, String] = Map([])
   let tpaths2 : Array[String] = []
   let tsrcs2 : Array[String] = []
-  match drv_append_test_sources_for_snap(w, pkg, Map([]), "", tpaths2, tsrcs2, t_scanned, t_snaps) {
+  match drv_append_test_sources_for_snap(w, pkg, Map([]), "", tpaths2, tsrcs2, t_scanned, t_snaps, rec_scanned_dirs=Some(t_rec_scanned), rec_dir_snapshots=Some(t_rec_snaps)) {
     Ok(_) => ()
     Err(e) => {
       drv_rm_rf(w, tmp)
       panic("drv_append_test_sources_for_snap failed: " + e)
     }
   }
-  assert_eq(tpaths2.length(), 3)
-  assert(t_snaps.contains(drv_join_path(src, "b/deep")), "expected snapshot for src/b/deep")
+  assert_eq(tpaths2.length(), 4)
+  for i in 0..<tpaths.length() {
+    assert_eq(tpaths2[i], tpaths[i])
+  }
+  assert(t_rec_snaps.contains(drv_join_path(src, "b/deep")), "expected snapshot for src/b/deep")
+  assert(t_rec_snaps.contains(drv_join_path(pkg, "tests/a/b")), "expected snapshot for tests/a/b")
+  assert(t_rec_snaps.contains(drv_join_path(pkg, "tests/subpkg")), "expected stop snapshot for tests/subpkg")
 
-  // Ownership rejects files beneath any ancestor `pion.toml` inside `src/`.
+  // Ownership rejects files beneath any ancestor `pion.toml` inside `src/` or `tests/`.
   let pkg_canon = drv_canon_dir(w, pkg)
   assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(src, "b/deep/y.pion"), pkg, pkg_canon, [pkg_canon]), true)
   assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(src, "subpkg/bad.pion"), pkg, pkg_canon, [pkg_canon]), false)
   assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(src, "subpkg/inner/bad_test.pion"), pkg, pkg_canon, [pkg_canon]), false)
+  assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(pkg, "tests/a/b/deep_test.pion"), pkg, pkg_canon, [pkg_canon]), true)
+  assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(pkg, "tests/subpkg/inner/bad_test.pion"), pkg, pkg_canon, [pkg_canon]), false)
 
-  // `drv_name_package_of_file` walks upward across nested `src/` subdirectories,
-  // and stays empty outside package-owned paths (`examples/`, `tests/sub/`,
-  // `src/.hidden/`, `src/<symlink>/`).
+  // `drv_name_package_of_file` walks upward across nested `src/` and `tests/` subdirectories
+  // (for `*_test.pion` under `tests/`), and stays empty outside package-owned paths
+  // (`examples/`, non-test `tests/sub/x.pion`, `src/.hidden/`, `tests/.hidden/`, symlink loops).
   let _ = fs_mkdir_p(w, drv_join_path(pkg, "tests/sub"))
   ws_fixture_write(w, drv_join_path(pkg, "tests/sub/x.pion"), "pub fn ts() -> Int { 1 }\n")
+  ws_fixture_write(w, drv_join_path(pkg, "tests/sub/x_test.pion"), "import \"dep\"\n")
   ws_fixture_write(w, drv_join_path(src, ".hidden/x.pion"), "pub fn hx() -> Int { 1 }\n")
   let mk_unk = fn(path : String) -> Diagnostic {
     Diagnostic::{
@@ -1725,18 +1775,26 @@ test "drv_walk_src_dirs recursively collects src subdirs with stop boundaries an
     mk_unk(drv_join_path(src, "b/deep/y.pion")),
     mk_unk(drv_join_path(pkg, "examples/ex.pion")),
     mk_unk(drv_join_path(pkg, "tests/sub/x.pion")),
+    mk_unk(drv_join_path(pkg, "tests/sub/x_test.pion")),
+    mk_unk(drv_join_path(pkg, "tests/subpkg/inner/bad_test.pion")),
+    mk_unk(drv_join_path(pkg, "tests/.hidden/bad_test.pion")),
     mk_unk(drv_join_path(src, ".hidden/x.pion")),
   ]
   if has_symlink {
     diags.push(mk_unk(drv_join_path(src, "loop/x.pion")))
+    diags.push(mk_unk(drv_join_path(pkg, "tests/loop/x_test.pion")))
   }
   drv_name_package_of_file(w, diags)
   assert(diags[0].fixit.contains("pionc check " + pkg), "diags[0] fixit: " + diags[0].fixit)
   assert(diags[1].fixit == "", "diags[1] examples fixit: " + diags[1].fixit)
-  assert(diags[2].fixit == "", "diags[2] tests/sub fixit: " + diags[2].fixit)
-  assert(diags[3].fixit == "", "diags[3] .hidden fixit: " + diags[3].fixit)
+  assert(diags[2].fixit == "", "diags[2] tests/sub non-test fixit: " + diags[2].fixit)
+  assert(diags[3].fixit.contains("pionc check " + pkg), "diags[3] tests/sub/*_test fixit: " + diags[3].fixit)
+  assert(diags[4].fixit == "", "diags[4] tests/subpkg fixit: " + diags[4].fixit)
+  assert(diags[5].fixit == "", "diags[5] tests/.hidden fixit: " + diags[5].fixit)
+  assert(diags[6].fixit == "", "diags[6] .hidden fixit: " + diags[6].fixit)
   if has_symlink {
-    assert(diags[4].fixit == "", "diags[4] loop symlink fixit: " + diags[4].fixit)
+    assert(diags[7].fixit == "", "diags[7] src/loop symlink fixit: " + diags[7].fixit)
+    assert(diags[8].fixit == "", "diags[8] tests/loop symlink fixit: " + diags[8].fixit)
   }
 
   // Snapshot: flat snapshot ignores subdirs (so `d/cache/` cannot abort lint --fix),
@@ -1852,11 +1910,13 @@ test "drv_walk_src_dirs recursively collects src subdirs with stop boundaries an
 }
 
 ///|
-test "standalone_extra_tests collects nested src test files and detects subdir change" (w : World) {
+test "standalone_extra_tests collects nested src and tests files and detects subdir change" (w : World) {
   let d = tools_cmd_test_dir(w)
   let _ = fs_mkdir_p(w, drv_join_path(d, "src/sub"))
+  let _ = fs_mkdir_p(w, drv_join_path(d, "tests/sub"))
   ws_fixture_write(w, drv_join_path(d, "root.pion"), "pub fn ok() -> Bool { true }\n")
   ws_fixture_write(w, drv_join_path(d, "src/sub/a_test.pion"), "test \"ok\" { assert(ok(), \"ok\") }\n")
+  ws_fixture_write(w, drv_join_path(d, "tests/sub/b_test.pion"), "test \"ok2\" { assert(ok(), \"ok2\") }\n")
   let scanned_dirs : Array[String] = []
   let dir_snapshots : Map[String, String] = Map([])
   match drv_load_targets_with_snaps(w, [d], scanned_dirs, dir_snapshots) {
@@ -1872,8 +1932,9 @@ test "standalone_extra_tests collects nested src test files and detects subdir c
       panic("expected Ok for nested standalone test, got: " + e)
     }
     Ok((paths, _)) => {
-      assert_eq(paths.length(), 1)
+      assert_eq(paths.length(), 2)
       assert_eq(pkg_rebase_rel_path(d, paths[0]), "src/sub/a_test.pion")
+      assert_eq(pkg_rebase_rel_path(d, paths[1]), "tests/sub/b_test.pion")
     }
   }
   let _ = fs_mkdir_p(w, drv_join_path(d, "src/sub/newdir"))
@@ -1881,6 +1942,16 @@ test "standalone_extra_tests collects nested src test files and detects subdir c
     Ok(_) => {
       drv_rm_rf(w, d)
       panic("expected Err after creating src/sub/newdir")
+    }
+    Err(msg) => assert(msg.contains("directory contents changed"), "unexpected error: " + msg)
+  }
+  // Reset src/sub/newdir and verify creating tests/sub/newdir is also caught.
+  drv_rm_rf(w, drv_join_path(d, "src/sub/newdir"))
+  let _ = fs_mkdir_p(w, drv_join_path(d, "tests/sub/newdir"))
+  match drv_lint_collect_standalone_extra_tests(w, [d], scanned_dirs, dir_snapshots) {
+    Ok(_) => {
+      drv_rm_rf(w, d)
+      panic("expected Err after creating tests/sub/newdir")
     }
     Err(msg) => assert(msg.contains("directory contents changed"), "unexpected error: " + msg)
   }
