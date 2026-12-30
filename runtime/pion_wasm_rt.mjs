@@ -1667,11 +1667,10 @@ export function createPionRuntime(options = {}) {
   function pion_str_slice(s, start, end) {
     const ps = pNum(s);
     syncViews();
-    const len = Number(dv.getBigInt64(ps, true));
-    let a = Number(start), b = Number(end);
-    if (a < 0) a = 0;
-    if (b > len) b = len;
-    if (b < a) b = a;
+    const len = ps ? dv.getBigInt64(ps, true) : 0n;
+    const st = BigInt(start), en = BigInt(end);
+    if (!ps || st < 0n || st > en || en > len) pionDie("slice out of bounds");
+    const a = Number(st), b = Number(en);
     const n = b - a;
     const obj = pion_alloc_uninit(8 + n + 1, TAG_STRING, 0n);
     const dst = pNum(obj);

@@ -1232,13 +1232,13 @@ pub fn main(world : World) -> Int {
   sb.write_string("ok")
   must(sb.to_string() == "ok", "sb reset")
 
-  // 3. String::slice (normal, negative, OOB, reversed) + cmp + starts_with + ends_with
+  // 3. String::slice (normal, boundary, empty) + cmp + starts_with + ends_with
   let base = "abcdef"
   must(base.slice(1, 4) == "bcd", "slice mid")
-  must(base.slice(-5, 2) == "ab", "slice neg start")
-  must(base.slice(4, 100) == "ef", "slice oob end")
-  must(base.slice(5, 2) == "", "slice reversed")
-  must(base.slice(10, 20) == "", "slice past end")
+  must(base.slice(0, 2) == "ab", "slice start")
+  must(base.slice(4, 6) == "ef", "slice end")
+  must(base.slice(2, 2) == "", "slice empty mid")
+  must(base.slice(6, 6) == "", "slice empty end")
   must("abc" < "abd" && "abd" > "abc" && "ab" < "abc" && "abc" <= "abc", "str cmp")
   must(base.starts_with("abc") && !base.starts_with("abd") && base.starts_with(""), "starts_with")
   must(base.ends_with("def") && !base.ends_with("cef") && base.ends_with(""), "ends_with")
@@ -3133,7 +3133,7 @@ pub fn main(world : World) -> Int {
     j = j + 1
   }
 
-  // 3. str.slice(a, b) for lengths 0..20 + clamping
+  // 3. str.slice(a, b) for lengths 0..20 + boundaries
   let src = "0123456789abcdefghijklmno"
   let expect_prefix = "23456789abcdefghijklmno"
   let mut slice_sum = 0
@@ -3145,9 +3145,9 @@ pub fn main(world : World) -> Int {
     slice_sum = slice_sum + sub.length()
     sl = sl + 1
   }
-  must(src.slice(-5, 3) == "012", "slice clamp neg")
-  must(src.slice(22, 100) == "mno", "slice clamp end")
-  must(src.slice(10, 5) == "", "slice empty")
+  must(src.slice(0, 3) == "012", "slice start")
+  must(src.slice(22, 25) == "mno", "slice end")
+  must(src.slice(10, 10) == "", "slice empty")
 
   // 4. sb.write_substring + write_string + write_string(int.to_string()) (short 0..16B + >16B + grow)
   let sb = StringBuilder::with_capacity(8)
@@ -3690,12 +3690,12 @@ pub fn main(world : World) -> Int {
   let dag_root = P52Node::{ left: Some(shared_mid), right: Some(shared_mid) }
   let dag_cnt = count_nodes(dag_root) // 1 + 2*(1 + 2*15) = 63
 
-  // 4. Mixed leaf/non-leaf Array[P52Val] + flat struct Array[P52Pair] + arr_push_owned growth + str.slice short/long/clamp
+  // 4. Mixed leaf/non-leaf Array[P52Val] + flat struct Array[P52Pair] + arr_push_owned growth + str.slice short/long/full
   let src = "abcdefghijklmno"
   let s_short = src.slice(1, 5)   // "bcde" (4B, cls=1 fast path)
   let s_empty = src.slice(3, 3)   // "" (0B, cls=1 fast path)
   let s_long = src.slice(0, 12)   // "abcdefghijkl" (12B)
-  let s_clamp = src.slice(-5, 99) // "abcdefghijklmno" (clamped)
+  let s_full = src.slice(0, 15)   // "abcdefghijklmno" (full)
 
   let vals : Array[P52Val] = []
   let pairs : Array[P52Pair] = []
@@ -3711,7 +3711,7 @@ pub fn main(world : World) -> Int {
     } else {
       let inner : Array[P52Val] = [VStr(s_short), VInt(7L)]
       vals.push(VArr(inner))
-      pairs.push(P52Pair::{ k: s_clamp, v: VArr([VStr(s_empty), VStr(s_short)]) })
+      pairs.push(P52Pair::{ k: s_full, v: VArr([VStr(s_empty), VStr(s_short)]) })
     }
     i = i + 1
   }
@@ -3724,7 +3724,7 @@ pub fn main(world : World) -> Int {
     panic("non-slab double-drop corrupted shared string")
   }
 
-  io_println(world, "p52a_ok:" + b12.to_string() + ":" + spine72.to_string() + ":" + chain_ok.to_string() + ":" + dag_cnt.to_string() + ":" + vals.length().to_string() + ":" + pairs.length().to_string() + ":" + s_short + ":" + s_clamp.length().to_string() + ":" + big_res.to_string() + ":" + keep_big + ":" + churn.length().to_string())
+  io_println(world, "p52a_ok:" + b12.to_string() + ":" + spine72.to_string() + ":" + chain_ok.to_string() + ":" + dag_cnt.to_string() + ":" + vals.length().to_string() + ":" + pairs.length().to_string() + ":" + s_short + ":" + s_full.length().to_string() + ":" + big_res.to_string() + ":" + keep_big + ":" + churn.length().to_string())
   0
 }
 EOF
@@ -4042,7 +4042,7 @@ pub fn main(world : World) -> Int {
   let s32 = "0123456789abcdef" + "fedcba9876543210"
   must(s32.length() == 32 && s32 == "0123456789abcdeffedcba9876543210", "c32")
 
-  // 4. str_slice: 0B, 1B, 7B (cls=1), 8B, 10B, 15B (cls=2), 16B, out-of-bounds/negative clamp
+  // 4. str_slice: 0B, 1B, 7B (cls=1), 8B, 10B, 15B (cls=2), 16B, start/end boundaries
   let base = "0123456789abcdefghijklmnopqrstuvwxyz"
   must(base.slice(5, 5) == "", "sl0")
   must(base.slice(3, 4) == "3", "sl1")
@@ -4051,8 +4051,8 @@ pub fn main(world : World) -> Int {
   must(base.slice(0, 10) == "0123456789", "sl10")
   must(base.slice(5, 20) == "56789abcdefghij", "sl15")
   must(base.slice(0, 16) == "0123456789abcdef", "sl16")
-  must(base.slice(-10, 4) == "0123", "sl_neg")
-  must(base.slice(32, 999) == "wxyz", "sl_oob")
+  must(base.slice(0, 4) == "0123", "sl_start")
+  must(base.slice(32, 36) == "wxyz", "sl_end")
 
   // 5. strbuf_push_str: 1B fast path repeated + grow trigger
   let sb = StringBuilder::new()
@@ -11731,6 +11731,64 @@ for (const mode of [1, 2]) {
 
 console.log("  shadow_stack_guard: guardedAllocs=" + guardedAllocs + " recMaxOk=" + lo + " fmtMaxOk=" + flo + " (unreachable, guard=0): OK");
 ' "$SPG_WASM"
+
+echo "=== Lean/Native/Wasm32 parity (unsafe_to_char, String::slice OOB, Map::with_capacity) ==="
+cat > "$TMP_DIR/parity_check.pion" << 'EOF'
+pub extern "C" fn p_char(n : Int) -> Int { n.unsafe_to_char().to_int() }
+pub extern "C" fn p_slice(lo : Int, hi : Int) -> Int { "abc".slice(lo, hi).length() }
+pub extern "C" fn p_map_cap(n : Int) -> Int {
+  let ms : Map[String, Int] = Map::with_capacity(n)
+  ms.set("k", 7)
+  let mi : Map[Int, Int] = Map::with_capacity(n)
+  mi.set(9, 42)
+  ms["k"] + mi[9]
+}
+pub fn main() -> Int { 0 }
+EOF
+PAR_WASM="$TMP_DIR/parity_check.wasm"
+PAR_PROF_WASM="$TMP_DIR/parity_check_prof.wasm"
+"$PIONC" build --target wasm32 -o "$PAR_WASM" "$TMP_DIR/parity_check.pion"
+"$PIONC" build --target wasm32 --profile=alloc -o "$PAR_PROF_WASM" "$TMP_DIR/parity_check.pion"
+node_each_rt '
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [wasmPath, profWasmPath, rtPath] = process.argv.slice(1);
+const rtLabel = path.basename(rtPath);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+
+async function load(p) {
+  const rt = createPionRuntime({ print: () => {}, println: () => {}, eprintln: () => {} });
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), rt.imports);
+  rt.bindExports(instance.exports);
+  return instance.exports;
+}
+
+for (const [label, p] of [["pure", wasmPath], ["js-rt", profWasmPath]]) {
+  const ex = await load(p);
+  assert.equal(ex.p_char(0), 0);
+  assert.equal(ex.p_char(0xD7FF), 0xD7FF);
+  assert.equal(ex.p_char(0xE000), 0xE000);
+  assert.equal(ex.p_char(0x10FFFF), 0x10FFFF);
+  for (const bad of [-1, 0xD800, 0xDFFF, 0x110000]) {
+    const e2 = await load(p);
+    assert.throws(() => e2.p_char(bad), "expected p_char(" + bad + ") to trap (" + label + "/" + rtLabel + ")");
+  }
+  assert.equal(ex.p_slice(0, 3), 3);
+  assert.equal(ex.p_slice(1, 1), 0);
+  assert.equal(ex.p_slice(3, 3), 0);
+  for (const [lo, hi] of [[-5, 2], [1, 10], [2, 1]]) {
+    const e2 = await load(p);
+    assert.throws(() => e2.p_slice(lo, hi), "expected p_slice(" + lo + "," + hi + ") to trap (" + label + "/" + rtLabel + ")");
+  }
+  assert.equal(ex.p_map_cap(-1), 49);
+  assert.equal(ex.p_map_cap(16), 49);
+  assert.equal(ex.p_map_cap(2147483647), 49);
+}
+console.log("  parity_check (" + rtLabel + "): OK");
+' "$PAR_WASM" "$PAR_PROF_WASM" "@RT@"
 
 flush_each_rt
 ) > "$TMP_DIR/seg8.log" 2>&1 &

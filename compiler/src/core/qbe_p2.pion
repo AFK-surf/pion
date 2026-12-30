@@ -1664,6 +1664,7 @@ fn qbe_new_for_target_name(
     need_bb_d: false,
     need_int_to_str_radix: false,
     need_nx_trap: false,
+    need_checked_to_char: false,
     mg_imm_sym: "",
     collect_syms: false,
     syms_sidecar: StringBuilder(),
@@ -7626,4 +7627,56 @@ fn qbe_build_int_to_str_radix_fn(msg_id : String, file_id : String) -> String {
   sb.write_string("    ret %res\n")
   sb.write_string("}\n\n")
   sb.to_string()
+}
+
+///|
+fn qbe_emit_unsafe_to_char(g : QbeGen, rty : Ty, oreg : String) -> QbeVal {
+  let n = oreg.length()
+  if n >= 1 && n <= 7 {
+    let mut i = 0
+    let mut ok = true
+    let mut v = 0
+    while i < n {
+      let c = oreg.code_unit_at(i)
+      if c < 48 || c > 57 {
+        ok = false
+        break
+      }
+      v = v * 10 + (c - 48)
+      i = i + 1
+    }
+    if ok && v <= 1114111 && (v < 55296 || v > 57343) {
+      return qval(oreg, TChar)
+    }
+  }
+  if !g.need_checked_to_char {
+    g.need_checked_to_char = true
+    let mid = qbe_intern_cstring(g, "invalid char")
+    let fid = qbe_intern_cstring(g, "char")
+    g.extra_fns.push(
+      qbe_synth_fn_kw(g) +
+      "l $__pion_checked_to_char(w %u) {\n@start\n" +
+      "    %hi =w cugtw %u, 1114111\n" +
+      "    %sd =w sub %u, 55296\n" +
+      "    %sur =w cultw %sd, 2048\n" +
+      "    %bad =w or %hi, %sur\n" +
+      "    jnz %bad, @bad, @ok\n@bad\n" +
+      "    call $pion_panic(l $pion_cstr_" +
+      mid.to_string() +
+      ", l $pion_cstr_" +
+      fid.to_string() +
+      ", w 0)\n    hlt\n@ok\n" +
+      "    %res =l extuw %u\n    ret %res\n}\n\n",
+    )
+  }
+  let u = if qbe_abi_ty(rty) == "w" || !oreg.starts_with("%") {
+    oreg
+  } else {
+    let wt = qbe_tmp(g)
+    qbe_emit3(g, wt, " =w copy ", oreg)
+    wt
+  }
+  let res = qbe_tmp(g)
+  qbe_emit3(g, res, " =l call $__pion_checked_to_char(w ", u + ")")
+  qval(res, TChar)
 }

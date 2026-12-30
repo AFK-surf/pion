@@ -547,9 +547,11 @@ export function createPionRuntime(opts = {}) {
     return la < lb ? -1 : (la > lb ? 1 : 0);
   }
   function pion_str_slice(s, st, en) {
-    const ps = pNum(s); sync(); const len = Number(g64(ps));
-    let a = Math.max(0, Number(st)), b = Math.min(len, Number(en)); if (b < a) b = a;
-    const n = b - a, o = pion_alloc_uninit(9 + n, TAG_STRING, 0n), d = pNum(o); sync();
+    const ps = pNum(s); sync(); const len = ps ? g64(ps) : 0n;
+    const a0 = BigInt(st), b0 = BigInt(en);
+    if (!ps || a0 < 0n || a0 > b0 || b0 > len) pionDie("slice out of bounds");
+    const a = Number(a0), b = Number(b0), n = b - a;
+    const o = pion_alloc_uninit(9 + n, TAG_STRING, 0n), d = pNum(o); sync();
     s64(d, n); if (n) u8.copyWithin(d + 8, ps + 8 + a, ps + 8 + b); u8[d + 8 + n] = 0; return o;
   }
   const pion_int_to_str = (v) => mkStr(BigInt(v).toString(10));
