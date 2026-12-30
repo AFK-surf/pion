@@ -503,7 +503,7 @@ pub fn reach_find_test_sym_conflict(
 pub fn reach_is_test_fn_sym(sym : String) -> Bool {
   let pfx = "pion_test_fn_"
   let n = sym.length()
-  if n <= pfx.length() || !reach_slice_starts_with(sym, 0, n, pfx) {
+  if n <= 13 || sym.code_unit_at(5) != 116 || !reach_slice_starts_with(sym, 0, n, pfx) {
     return false
   }
   let mut i = pfx.length()
@@ -2282,6 +2282,7 @@ pub fn reach_decode_unit(
   text : String,
   expected_obj_key : String,
   hash_str~ : (String) -> String = reach_sha256_hex,
+  hash_slice~ : Option[(String, Int, Int) -> String] = None,
 ) -> Result[ReachUnit, String] {
   let slen = text.length()
   if slen == 0 {
@@ -2344,7 +2345,10 @@ pub fn reach_decode_unit(
     return Err("reach_corrupt")
   }
   let payload_start = pos
-  let actual_sha = hash_str(slice_str(text, payload_start, slen))
+  let actual_sha = match hash_slice {
+    Some(hf) => hf(text, payload_start, slen)
+    None => hash_str(slice_str(text, payload_start, slen))
+  }
   if actual_sha != expected_sha {
     return Err("reach_corrupt")
   }
@@ -2726,8 +2730,12 @@ fn reach_is_box_sym(sym : String) -> Bool {
 /// Fingerprint record field: 8 lowercase hex digits of the byte length, then the
 /// bytes, so adjacent fields never collide whatever they hold.
 fn reach_fp_lp(sb : StringBuilder, s : String) -> Unit {
-  reach_fp_u32(sb, s.length())
+  let n = s.length()
+  if n == 64 { sb.write_string("00000040") } else { reach_fp_u32(sb, n) }
   sb.write_string(s)
+}
+fn reach_fp_lp2(sb : StringBuilder, a : String, b : String) -> Unit {
+  reach_fp_u32(sb, a.length() + b.length()); sb.write_string(a); sb.write_string(b)
 }
 
 ///|
@@ -2817,6 +2825,8 @@ pub fn reach_compute_pkg_fingerprints(
   let export_map : Map[String, Int] = Map::new()
   let weak_map : Map[String, Array[Int]] = Map::new()
   let local_maps : Array[Map[String, Int]] = Array::with_capacity(units.length())
+  let unit_lpfx_f : Array[String] = Array::with_capacity(units.length())
+  let unit_lpfx_d : Array[String] = Array::with_capacity(units.length())
   let node_unit : Array[Int] = []
   let node_orig_idx : Array[Int] = []
   let export_data_syms : Array[String] = []
@@ -2888,6 +2898,9 @@ pub fn reach_compute_pkg_fingerprints(
       ni = ni + 1
     }
     local_maps.push(lmap)
+    let lpfx = "L\t" + bu.stable_pkg_id + "\t" + bu.logical_unit_id + "\t" + bu.chunk_idx.to_string() + "\t"
+    unit_lpfx_f.push(lpfx + "F\t")
+    unit_lpfx_d.push(lpfx + "D\t")
     if has_opaque_native {
       let mut xi = 0
       while xi < bu.unit.exported_c_syms.length() {
@@ -3397,29 +3410,22 @@ pub fn reach_compute_pkg_fingerprints(
     let lmap = local_maps[u]
     let v_adj : Array[Int] = []
     let v_ext : Array[String] = []
-    if !is_vnode && data_to_vnode[nv] >= 0 {
-      v_adj.push(data_to_vnode[nv])
-    }
+    if !is_vnode && data_to_vnode[nv] >= 0 { v_adj.push(data_to_vnode[nv]) }
     let mut ei = 0
     while ei < edge_list.length() {
       let esym = edge_list[ei]
       match lmap.get(esym) {
         Some(target) => v_adj.push(target)
-        None =>
-          match export_map.get(esym) {
-            Some(target) => v_adj.push(target)
-            None =>
-              match weak_map.get(esym) {
-                Some(targets) => {
-                  let mut ti2 = 0
-                  while ti2 < targets.length() {
-                    v_adj.push(targets[ti2])
-                    ti2 = ti2 + 1
-                  }
-                }
-                None => v_ext.push(esym)
-              }
+        None => match export_map.get(esym) {
+          Some(target) => v_adj.push(target)
+          None => match weak_map.get(esym) {
+            Some(targets) => {
+              let mut ti2 = 0
+              while ti2 < targets.length() { v_adj.push(targets[ti2]); ti2 = ti2 + 1 }
+            }
+            None => v_ext.push(esym)
           }
+        }
       }
       ei = ei + 1
     }
@@ -3489,6 +3495,8 @@ pub fn reach_compute_pkg_fingerprints(
   // Compute canonical H_scc[c] in reverse topological order (0..num_sccs-1).
   let num_sccs = scc_members.length()
   let h_scc : Array[String] = Array::with_capacity(num_sccs)
+  let scc_canon : Array[Int] = Array::with_capacity(num_sccs)
+  let h_scc_canon : Map[String, Int] = Map::new()
   // Bottom-up static purity: successors precede `cid` in Tarjan order.
   let scc_pure : Array[Bool] = Array::with_capacity(num_sccs)
   let scc_impure : Array[String] = Array::with_capacity(num_sccs)
@@ -3496,167 +3504,151 @@ pub fn reach_compute_pkg_fingerprints(
   // Each digest hashes one text record (`reach_fp_lp` / `reach_fp_u32` fields)
   // in a single `hash_str` call, so a native SHA-256 serves the whole package.
   let h = StringBuilder()
+  let succ_hashes : Array[String] = []
+  let exts : Array[String] = []
+  let imp_exts : Array[String] = []
+  let m_canons : Array[String] = []
   let mut cid = 0
   while cid < num_sccs {
     let members = scc_members[cid]
     let mlen = members.length()
-    let m_canons : Array[String] = Array::with_capacity(mlen)
-    let member_canon = fn(mv : Int) -> String {
-      if mv >= base_v_cnt {
-        seg_canon[vnode_seg[mv - base_v_cnt]]
-      } else {
-        let u = node_unit[mv]
-        reach_node_canon(units[u], units[u].unit.nodes[node_orig_idx[mv]])
-      }
-    }
-    if mlen == 1 {
-      m_canons.push(member_canon(members[0]))
-    } else {
-      let raw_canons : Array[String] = Array::with_capacity(mlen)
-      let tmp_idx : Array[Int] = Array::with_capacity(mlen)
-      let mut k = 0
-      while k < mlen {
-        raw_canons.push(member_canon(members[k]))
-        tmp_idx.push(k)
-        k = k + 1
-      }
-      reach_sort_idx_by_key(tmp_idx, raw_canons)
-      let old_m : Array[Int] = Array::with_capacity(mlen)
-      k = 0
-      while k < mlen {
-        old_m.push(members[k])
-        k = k + 1
-      }
-      k = 0
-      while k < mlen {
-        members[k] = old_m[tmp_idx[k]]
-        m_canons.push(raw_canons[tmp_idx[k]])
-        k = k + 1
-      }
-    }
-
     let stamp = cid + 1
-    let succ_hashes : Array[String] = []
+    succ_hashes.clear(); exts.clear(); imp_exts.clear()
     let mut pure = true
     let mut imp_why = ""
-    let exts : Array[String] = []
-    let imp_exts : Array[String] = []
+    if mlen > 1 {
+      m_canons.clear()
+      let raw_canons : Array[String] = Array::with_capacity(mlen)
+      let tmp_idx : Array[Int] = Array::with_capacity(mlen)
+      let old_m : Array[Int] = Array::with_capacity(mlen)
+      let mut k = 0
+      while k < mlen {
+        let mv = members[k]
+        raw_canons.push(if mv >= base_v_cnt { seg_canon[vnode_seg[mv - base_v_cnt]] } else { reach_node_canon(units[node_unit[mv]], units[node_unit[mv]].unit.nodes[node_orig_idx[mv]]) })
+        tmp_idx.push(k); old_m.push(mv); k = k + 1
+      }
+      reach_sort_idx_by_key(tmp_idx, raw_canons)
+      k = 0
+      while k < mlen { members[k] = old_m[tmp_idx[k]]; m_canons.push(raw_canons[tmp_idx[k]]); k = k + 1 }
+    }
     let mut mi = 0
     while mi < mlen {
       let mv = members[mi]
-      let is_vn = mv >= base_v_cnt
       let rid = index[mv]
       let m_adj = adj[rid]
       let mut ai = 0
       while ai < m_adj.length() {
         let sc = comp_id[m_adj[ai]]
-        if sc != cid && succ_stamp[sc] != stamp {
-          succ_stamp[sc] = stamp
-          if pure && !scc_pure[sc] {
-            pure = false
-            imp_why = scc_impure[sc]
+        if sc != cid {
+          let cs = scc_canon[sc]
+          if succ_stamp[cs] != stamp {
+            succ_stamp[cs] = stamp
+            if pure && !scc_pure[cs] { pure = false; imp_why = scc_impure[cs] }
+            succ_hashes.push(h_scc[cs])
           }
-          succ_hashes.push(h_scc[sc])
         }
         ai = ai + 1
       }
       let m_ext = ext_leaves[rid]
-      let mut xi = 0
-      while xi < m_ext.length() {
-        let ext = m_ext[xi]
-        exts.push(ext)
-        let is_p = if is_vn {
-          reach_is_pure_ext_sym(ext)
+      if m_ext.length() > 0 {
+        let mut xi = 0
+        if mv >= base_v_cnt {
+          while xi < m_ext.length() {
+            let ext = m_ext[xi]; exts.push(ext)
+            if !reach_is_pure_ext_sym(ext) { imp_exts.push(ext) }
+            xi = xi + 1
+          }
         } else {
           let nd = units[node_unit[mv]].unit.nodes[node_orig_idx[mv]]
-          reach_is_pure_ext_for_node(nd, ext)
+          while xi < m_ext.length() {
+            let ext = m_ext[xi]; exts.push(ext)
+            if !reach_is_pure_ext_for_node(nd, ext) { imp_exts.push(ext) }
+            xi = xi + 1
+          }
         }
-        if !is_p {
-          imp_exts.push(ext)
-        }
-        xi = xi + 1
       }
       mi = mi + 1
     }
     if exts.length() > 1 {
-      sig_sort_strs_fast(exts)
+      exts.sort()
       let mut eu = 0
       let mut ei2 = 0
       while ei2 < exts.length() {
-        if eu == 0 || exts[eu - 1] != exts[ei2] {
-          exts[eu] = exts[ei2]
-          eu = eu + 1
-        }
+        if eu == 0 || exts[eu - 1] != exts[ei2] { exts[eu] = exts[ei2]; eu = eu + 1 }
         ei2 = ei2 + 1
       }
-      while exts.length() > eu {
-        let _ = exts.pop()
-      }
+      exts.truncate(eu)
     }
-    let mut direct_imp = ""
     if imp_exts.length() > 0 {
-      if imp_exts.length() > 1 {
-        sig_sort_strs_fast(imp_exts)
-      }
-      direct_imp = "ext:" + imp_exts[0]
+      if imp_exts.length() > 1 { imp_exts.sort() }
+      pure = false; imp_why = "ext:" + imp_exts[0]
     }
-    if direct_imp.length() > 0 {
-      pure = false
-      imp_why = direct_imp
-    }
-    scc_pure.push(pure)
-    scc_impure.push(if pure { "" } else { imp_why })
-    sig_sort_strs_fast(succ_hashes)
-    // Identical copies of one weak symbol in several units (content-named
-    // literals, weak monomorphs) hash alike: count each digest once, so adding
-    // or removing an identical copy elsewhere never changes this SCC.
-    let mut uniq = 0
-    let mut di = 0
-    while di < succ_hashes.length() {
-      if uniq == 0 || succ_hashes[uniq - 1] != succ_hashes[di] {
-        succ_hashes[uniq] = succ_hashes[di]
-        uniq = uniq + 1
-      }
-      di = di + 1
-    }
-    while succ_hashes.length() > uniq {
-      let _ = succ_hashes.pop()
-    }
-
+    scc_pure.push(pure); scc_impure.push(if pure { "" } else { imp_why })
+    if succ_hashes.length() > 1 { succ_hashes.sort() }
     h.reset()
-    reach_fp_lp(h, "scc-v1")
-    reach_fp_u32(h, mlen)
-    mi = 0
-    while mi < mlen {
-      let mv = members[mi]
+    if mlen == 1 {
+      h.write_string("00000006scc-v100000001")
+      let mv = members[0]
       if mv >= base_v_cnt {
-        let sit = seg_items[vnode_seg[mv - base_v_cnt]]
-        reach_fp_lp(h, "I")
-        reach_fp_lp(h, "V")
-        reach_fp_lp(h, m_canons[mi])
-        reach_fp_lp(h, sit.body_hash)
+        let sidx = vnode_seg[mv - base_v_cnt]
+        h.write_string("00000001I00000001V"); reach_fp_lp(h, seg_canon[sidx]); reach_fp_lp(h, seg_items[sidx].body_hash)
       } else {
-        let nd = units[node_unit[mv]].unit.nodes[node_orig_idx[mv]]
-        reach_fp_lp(h, nd.kind)
-        reach_fp_lp(h, if nd.is_export { "E" } else { "L" })
-        reach_fp_lp(h, m_canons[mi])
+        let mu = node_unit[mv]
+        let nd = units[mu].unit.nodes[node_orig_idx[mv]]
+        let is_f = nd.kind == "F"
+        if nd.is_export {
+          h.write_string(if is_f { "00000001F00000001E" } else { "00000001D00000001E" })
+          reach_fp_lp2(h, if is_f { "E\tF\t" } else { "E\tD\t" }, nd.sym)
+        } else if nd.is_weak {
+          h.write_string(if is_f { "00000001F00000001L" } else { "00000001D00000001L" })
+          reach_fp_lp2(h, if is_f { "W\tF\t" } else { "W\tD\t" }, nd.sym)
+        } else {
+          h.write_string(if is_f { "00000001F00000001L" } else { "00000001D00000001L" })
+          reach_fp_lp2(h, if is_f { unit_lpfx_f[mu] } else { unit_lpfx_d[mu] }, if reach_is_test_fn_sym(nd.sym) { "pion_test_fn_N" } else { nd.sym })
+        }
         reach_fp_lp(h, nd.body_hash)
       }
-      mi = mi + 1
+    } else {
+      h.write_string("00000006scc-v1"); reach_fp_u32(h, mlen)
+      mi = 0
+      while mi < mlen {
+        let mv = members[mi]
+        if mv >= base_v_cnt {
+          h.write_string("00000001I00000001V"); reach_fp_lp(h, m_canons[mi]); reach_fp_lp(h, seg_items[vnode_seg[mv - base_v_cnt]].body_hash)
+        } else {
+          let nd = units[node_unit[mv]].unit.nodes[node_orig_idx[mv]]
+          reach_fp_lp(h, nd.kind); h.write_string(if nd.is_export { "00000001E" } else { "00000001L" }); reach_fp_lp(h, m_canons[mi]); reach_fp_lp(h, nd.body_hash)
+        }
+        mi = mi + 1
+      }
     }
-    reach_fp_u32(h, succ_hashes.length())
-    let mut si = 0
-    while si < succ_hashes.length() {
-      reach_fp_lp(h, succ_hashes[si])
-      si = si + 1
+    let slen = succ_hashes.length()
+    if slen == 0 { h.write_string("00000000") } else {
+      reach_fp_u32(h, slen)
+      let mut si = 0
+      while si < slen { reach_fp_lp(h, succ_hashes[si]); si = si + 1 }
     }
-    reach_fp_u32(h, exts.length())
-    let mut xi = 0
-    while xi < exts.length() {
-      reach_fp_lp(h, exts[xi])
-      xi = xi + 1
+    let elen = exts.length()
+    if elen == 0 { h.write_string("00000000") } else {
+      reach_fp_u32(h, elen)
+      let mut xi = 0
+      while xi < elen { reach_fp_lp(h, exts[xi]); xi = xi + 1 }
     }
-    h_scc.push(hash_str(h.to_string()))
+    let dig = hash_str(h.to_string())
+    h_scc.push(dig)
+    // Only multi-member, virtual, weak, or local test-fn SCCs can share a digest.
+    let dup_cand = mlen > 1 || members[0] >= base_v_cnt || {
+      let nd = units[node_unit[members[0]]].unit.nodes[node_orig_idx[members[0]]]
+      nd.is_weak || (!nd.is_export && reach_is_test_fn_sym(nd.sym))
+    }
+    if dup_cand {
+      match h_scc_canon.get(dig) {
+        Some(cs) => scc_canon.push(cs)
+        None => { h_scc_canon.set(dig, cid); scc_canon.push(cid) }
+      }
+    } else {
+      scc_canon.push(cid)
+    }
     cid = cid + 1
   }
 

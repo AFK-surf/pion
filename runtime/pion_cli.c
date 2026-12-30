@@ -4970,6 +4970,26 @@ char *pion_cli_sha256_bytes(const void *data, int64_t len) {
     return pion_cli_sha256_finish_hex(&ctx);
 }
 
+/* SHA-256 (64 lowercase hex + NUL) of data[off..off+len) into a thread-local
+ * buffer without heap allocation or slice copying. Returns NULL on bad bounds. */
+const char *pion_cli_sha256_slice_hex(const void *data, int64_t data_len,
+                                      int64_t off, int64_t len) {
+    static _Thread_local char tls_hex[65];
+    if (data_len < 0 || off < 0 || len < 0 ||
+        (uint64_t)off > (uint64_t)data_len ||
+        (uint64_t)len > (uint64_t)data_len - (uint64_t)off ||
+        (!data && len > 0)) {
+        return NULL;
+    }
+    PionCliSha256Ctx ctx;
+    pion_cli_sha256_init(&ctx);
+    if (len > 0) {
+        pion_cli_sha256_update(&ctx, (const uint8_t *)data + (size_t)off, (size_t)len);
+    }
+    pion_cli_sha256_finish_hex_buf(&ctx, tls_hex);
+    return tls_hex;
+}
+
 void *pion_cli_sha256_new(void) {
     PionCliSha256Ctx *ctx = (PionCliSha256Ctx *)malloc(sizeof(*ctx));
     if (!ctx) return NULL;
