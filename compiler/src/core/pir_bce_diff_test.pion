@@ -582,3 +582,291 @@ test "pir_bce_diff: direct LStmt P0-2, len_roots, and bdefs invalidation" {
   ]
   assert_true(!prove(time_travel, "hi", "", gd_a), "bdefs LSIf later-defined same-name d must not be expanded")
 }
+
+///|
+test "pir_bce_diff: Array len invariance, outer dom guards, and monotonic cursor" {
+  let src =
+    #|fn cmp_u64(a : UInt64, b : UInt64) -> Int { (a > b).to_int() - (a < b).to_int() }
+    #|fn ext_mut(a : Array[Int]) -> Unit { a.clear() }
+    #|pub fn arr_set_swap_keep(a : Array[Int], b : Array[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  if a.length() < 2 { return 0 }
+    #|  a.swap(0, 1)
+    #|  b[0] = 7
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { b[i] = a[i]; acc = acc + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn arr_set_in_dom_if(a : Array[Int], hi : Int) -> Int {
+    #|  if hi <= a.length() {
+    #|    let mut i = 0
+    #|    while i < hi { a[i] = i; i = i + 1 }
+    #|  }
+    #|  0
+    #|}
+    #|pub fn arr_nested_if_dom(a : Array[Int], lo : Int, hi : Int) -> Int {
+    #|  if hi <= a.length() {
+    #|    if lo >= 0 {
+    #|      let mut i = lo
+    #|      let mut acc = 0
+    #|      while i < hi { acc = acc + a[i]; a[i] = acc; i = i + 1 }
+    #|      return acc
+    #|    }
+    #|  }
+    #|  0
+    #|}
+    #|pub fn arr_else_dom(a : Array[Int], hi : Int) -> Int {
+    #|  if hi > a.length() {
+    #|    return 0
+    #|  } else {
+    #|    let mut i = 0
+    #|    while i < hi { a[i] = i; i = i + 1 }
+    #|    return i
+    #|  }
+    #|}
+    #|pub fn arr_outer_while_dom(a : Array[Int], lo : Int, hi : Int, m : Int) -> Int {
+    #|  if lo < 0 || hi > a.length() { return 0 }
+    #|  let mut k = 0
+    #|  let mut acc = 0
+    #|  while k < m {
+    #|    let mut i = lo
+    #|    while i < hi { a[i] = i; acc = acc + a[i]; i = i + 1 }
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn arr_val_if_dom(a : Array[Int], hi : Int) -> Int {
+    #|  let r = if hi <= a.length() {
+    #|    let mut i = 0
+    #|    let mut s = 0
+    #|    while i < hi { s = s + a[i]; i = i + 1 }
+    #|    s
+    #|  } else {
+    #|    0
+    #|  }
+    #|  r
+    #|}
+    #|pub fn lomuto_cursor(a : Array[UInt64], start : Int, hi : Int, pivot : UInt64) -> Int {
+    #|  let mut w = start
+    #|  let mut r = start
+    #|  let hi1 = hi - 1
+    #|  while r < hi1 {
+    #|    let lt0 = (cmp_u64(a[r], pivot).reinterpret_as_uint() >> 31).reinterpret_as_int()
+    #|    a.swap(r, w)
+    #|    w = w + lt0
+    #|    let r1 = r + 1
+    #|    let lt1 = (cmp_u64(a[r1], pivot).reinterpret_as_uint() >> 31).reinterpret_as_int()
+    #|    a.swap(r1, w)
+    #|    w = w + lt1
+    #|    r = r + 2
+    #|  }
+    #|  w
+    #|}
+    #|pub fn neg_arr_push_between(a : Array[Int], b : Array[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  b.push(1)
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i] + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_arr_clear_between(a : Array[Int], b : Array[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  b.clear()
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i] + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_arr_trunc_between(a : Array[Int], b : Array[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  b.truncate(0)
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i] + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_arr_call_alias(a : Array[Int], b : Array[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  ext_mut(b)
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i] + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_arr_clo_alias(a : Array[Int], b : Array[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  let f = fn() -> Unit { b.clear() }
+    #|  f()
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i] + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_non_dom_if(a : Array[Int], hi : Int, fl : Bool) -> Int {
+    #|  if fl { if hi > a.length() { return 0 } }
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < hi { acc = acc + a[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_outer_while_pop(a : Array[Int], hi : Int, m : Int) -> Int {
+    #|  if hi > a.length() { return 0 }
+    #|  let mut k = 0
+    #|  let mut acc = 0
+    #|  while k < m {
+    #|    let mut i = 0
+    #|    while i < hi { acc = acc + a[i]; i = i + 1 }
+    #|    let _ = a.pop()
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_outer_while_mut_hi(a : Array[Int], hi0 : Int, m : Int) -> Int {
+    #|  let mut hi = hi0
+    #|  if hi > a.length() { return 0 }
+    #|  let mut k = 0
+    #|  let mut acc = 0
+    #|  while k < m {
+    #|    let mut i = 0
+    #|    while i < hi { acc = acc + a[i]; i = i + 1 }
+    #|    hi = hi + 1
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_dom_i32_wrap(a : Array[Int], hi : Int) -> Int {
+    #|  if hi <= a.length() {
+    #|    let mut i = 0
+    #|    while i + 2 < hi { a[i] = i; i = i + 2 }
+    #|  }
+    #|  0
+    #|}
+    #|pub fn neg_lomuto_bad_step(a : Array[Int], start : Int, hi : Int) -> Int {
+    #|  let mut w = start
+    #|  let mut r = start
+    #|  let hi1 = hi - 1
+    #|  while r < hi1 {
+    #|    let x = a[r]
+    #|    a.swap(r, w)
+    #|    w = w + 1
+    #|    let r1 = r + 1
+    #|    let _ = a[r1] + x
+    #|    a.swap(r1, w)
+    #|    w = w + 2
+    #|    r = r + 2
+    #|  }
+    #|  w
+    #|}
+    #|pub fn neg_lomuto_bad_init(a : Array[Int], start : Int, hi : Int) -> Int {
+    #|  let mut w = start + 1
+    #|  let mut r = start
+    #|  let hi1 = hi - 1
+    #|  while r < hi1 {
+    #|    let x0 = a[r]
+    #|    let b0 = x0 & 1
+    #|    a.swap(r, w)
+    #|    w = w + b0
+    #|    let r1 = r + 1
+    #|    let x1 = a[r1]
+    #|    let b1 = x1 & 1
+    #|    a.swap(r1, w)
+    #|    w = w + b1
+    #|    r = r + 2
+    #|  }
+    #|  w
+    #|}
+    #|pub fn neg_lomuto_bad_delta(a : Array[Int], start : Int, hi : Int) -> Int {
+    #|  let mut w = start
+    #|  let mut r = start
+    #|  let hi1 = hi - 1
+    #|  while r < hi1 {
+    #|    let _ = a[r]
+    #|    w = w + 1
+    #|    a.swap(r, w)
+    #|    let r1 = r + 1
+    #|    let _ = a[r1]
+    #|    w = w + 1
+    #|    a.swap(r1, w)
+    #|    r = r + 2
+    #|  }
+    #|  w
+    #|}
+    #|pub fn neg_match_guard_clear(xs : Array[Int], o : Option[Int]) -> Int {
+    #|  let n = xs.length()
+    #|  let mut s = 0
+    #|  match o {
+    #|    Some(v) if { xs.clear(); false } => { s = v }
+    #|    _ => {
+    #|      let mut i = 0
+    #|      while i < n { s = s + xs[i]; i = i + 1 }
+    #|    }
+    #|  }
+    #|  s
+    #|}
+    #|pub fn neg_while_ecb_pop(xs : Array[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut s = 0
+    #|  while i < xs.length() && { let _ = xs.pop(); true } {
+    #|    let mut j = 0
+    #|    while j <= i { s = s + xs[j]; j = j + 1 }
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|pub fn neg_arr_drop_after_16(a : Array[Int], b : Array[Int], fl : Bool) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  if fl {
+    #|    b.clear()
+    #|    let c0 = 1; let c1 = c0 + 1; let c2 = c1 + 1; let c3 = c2 + 1
+    #|    let c4 = c3 + 1; let c5 = c4 + 1; let c6 = c5 + 1; let c7 = c6 + 1
+    #|    let c8 = c7 + 1; let c9 = c8 + 1; let c10 = c9 + 1; let c11 = c10 + 1
+    #|    let c12 = c11 + 1; let c13 = c12 + 1; let c14 = c13 + 1; let c15 = c14 + 1
+    #|    let c16 = c15 + 1; let c17 = c16 + 1; let c18 = c17 + 1; let c19 = c18 + 1
+    #|    let c20 = c19 + 1; let c21 = c20 + 1; let c22 = c21 + 1; let c23 = c22 + 1
+    #|    let c24 = c23 + 1; let c25 = c24 + 1; let c26 = c25 + 1; let c27 = c26 + 1
+    #|    let c28 = c27 + 1; let c29 = c28 + 1; let c30 = c29 + 1; let c31 = c30 + 1
+    #|    if c31 > 0 {
+    #|      let mut i = 0
+    #|      let mut acc = 0
+    #|      while i < a.length() { acc = acc + a[i] + b[i]; i = i + 1 }
+    #|      return acc
+    #|    }
+    #|  }
+    #|  0
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("bce_dom", ["bce_dom.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  qbe_set_pir_enabled(prev)
+
+  for name in ["arr_set_swap_keep", "arr_set_in_dom_if", "arr_nested_if_dom", "arr_else_dom", "arr_outer_while_dom", "arr_val_if_dom"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    let fi = f.index_of("\n@wh_fast_")
+    let f_loop = if fi >= 0 { f.slice(fi, f.length()) } else { f }
+    assert_true(f.contains("\n@wh_fast_") && !f.contains("\n@wh_slow_") && !f.contains("\n@wh_vchk_") && !f_loop.contains("pion_panic_oob"), "native " + name + " must be static_proven zero-OOB:\n" + f)
+  }
+  let fl = pir_test_extract_fn_ssa(nat.ssa, "fn_lomuto_cursor(")
+  assert_true(fl.contains("\n@wh_fast_") && fl.contains("\n@wh_slow_") && fl.contains("\n@wh_vchk_") && fl.contains("culel"), "lomuto_cursor must version loop with unsigned w0<=iv0:\n" + fl)
+  let fi0 = fl.index_of("\n@wh_fast_")
+  let fi1 = fl.index_of("\n@wh_slow_")
+  let fl_fast = fl.slice(if fi0 >= 0 { fi0 } else { 0 }, if fi1 >= 0 { fi1 } else { fl.length() })
+  assert_true(!fl_fast.contains("pion_panic_oob"), "lomuto_cursor @wh_fast must have zero OOB checks:\n" + fl_fast)
+
+  for name in ["neg_arr_push_between", "neg_arr_clear_between", "neg_arr_trunc_between", "neg_arr_call_alias", "neg_arr_clo_alias", "neg_non_dom_if", "neg_outer_while_pop", "neg_outer_while_mut_hi", "neg_dom_i32_wrap", "neg_arr_drop_after_16", "neg_match_guard_clear", "neg_while_ecb_pop"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(!f.contains("\n@wh_fast_") || (f.contains("\n@wh_slow_") && f.contains("pion_panic_oob")), "native " + name + " must NOT become static_proven:\n" + f)
+  }
+  for name in ["neg_lomuto_bad_step", "neg_lomuto_bad_delta"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    let p0 = f.index_of("\n@wh_fast_")
+    let p1 = f.index_of("\n@wh_slow_")
+    let fast_part = if p0 >= 0 { f.slice(p0, if p1 >= 0 { p1 } else { f.length() }) } else { f }
+    assert_true(fast_part.contains("pion_panic_oob"), "native " + name + " must keep OOB check on w:\n" + fast_part)
+  }
+  let fbi = pir_test_extract_fn_ssa(nat.ssa, "fn_neg_lomuto_bad_init(")
+  assert_true(fbi.contains("\n@wh_vchk_") && fbi.contains("\n@wh_slow_") && fbi.contains("culel") && fbi.contains("pion_panic_oob"), "neg_lomuto_bad_init must guard w0<=iv0 via culel and keep @wh_slow:\n" + fbi)
+}

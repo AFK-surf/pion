@@ -423,4 +423,186 @@ for i, c in enumerate(cases):
 PYEOF
   echo "4. wasm32 --release Node parity & 13 OOB trap cases -> OK"
 fi
+
+# --- 5. Runtime OOB regressions for guard-match else, while && rhs, and cursor init ---
+cat > "$TMP_DIR/p0_app.pion" <<'EOF'
+fn shrink(xs : Array[Int]) -> Bool { xs.clear(); false }
+fn shrink_s(xs : Array[String], other : Array[String]) -> Bool {
+  xs.clear()
+  let mut k = 0
+  while k < 8 { other.push("SECRET-" + k.to_string()); k = k + 1 }
+  false
+}
+fn drop_buf(xs : Array[Int]) -> Bool { xs.truncate(1); false }
+fn pred(xs : Array[Int]) -> Bool { let _ = xs.pop(); true }
+fn pred_s(xs : Array[String], other : Array[String]) -> Bool {
+  let _ = xs.pop()
+  other.push("SECRET-" + other.length().to_string())
+  other.push("SECRET-" + other.length().to_string())
+  true
+}
+fn back_off(mut h : Int, by : Int) -> Unit { h = h - by }
+
+fn p0_1a(xs : Array[Int], o : Option[Int]) -> Int {
+  let n = xs.length(); let mut s = 0
+  match o { Some(v) if shrink(xs) => { s = v }; _ => { let mut i = 0; while i < n { s = s + xs[i]; i = i + 1 } } }
+  s
+}
+fn p0_1b(xs : Array[String], other : Array[String], o : Option[Int]) -> String {
+  let n = xs.length(); let mut s = ""
+  match o { Some(v) if shrink_s(xs, other) => { s = v.to_string() }; _ => { let mut i = 0; while i < n { s = s + xs[i] + ","; i = i + 1 } } }
+  s
+}
+fn p0_1c(xs : Array[Int], o : Option[Int]) -> Int {
+  let n = xs.length(); let mut s = 0
+  match o { Some(v) if drop_buf(xs) => { s = v }; _ => { let mut i = 0; while i < n { xs[i] = i * 3; i = i + 1 } } }
+  s + xs.length()
+}
+fn p0_1d(xs : Array[Int], o : Option[Int]) -> Int {
+  let n = xs.length()
+  match o { Some(v) if shrink(xs) => v; _ => { let mut i = 0; let mut s = 0; while i < n { s = s + xs[i]; i = i + 1 }; s } }
+}
+fn p0_1e(xs : Array[Int], o : Option[Int]) -> Int {
+  let n = xs.length(); let mut s = 0
+  if o is Some(v) && xs.pop() is Some(x) && x < v { s = x } else { let mut i = 0; while i < n { s = s + xs[i]; i = i + 1 } }
+  s
+}
+fn p0_1f(xs : FixedArray[Int], o : Option[Int], k : Int) -> Int {
+  let mut hi = xs.length(); let mut s = 0
+  match o { Some(v) if { hi = hi + k; false } => { s = v }; _ => { let mut i = 0; while i < hi { s = s + xs[i]; i = i + 1 } } }
+  s
+}
+fn p0_2a(xs : Array[Int]) -> Int {
+  let mut i = 0; let mut s = 0
+  while i < xs.length() && pred(xs) { let mut j = 0; while j <= i { s = s + xs[j]; j = j + 1 }; i = i + 1 }
+  s
+}
+fn p0_2b(xs : Array[String], other : Array[String]) -> String {
+  let mut i = 0; let mut s = ""
+  while i < xs.length() && pred_s(xs, other) { let mut j = 0; while j <= i { s = s + xs[j] + ","; j = j + 1 }; i = i + 1 }
+  s
+}
+fn p0_2c(xs : FixedArray[Int], k : Int) -> Int {
+  let n = xs.length(); let mut i = 0; let mut s = 0
+  while i < n && { i = i + k; true } { let mut j = 0; while j <= i { s = s + xs[j]; j = j + 1 }; i = i + 1 }
+  s
+}
+fn p0_3a(xs : FixedArray[Int], n : Int, start : Int, back : Int, p : Int) -> Int {
+  let mut i = 0; while i < start { i = i + 1 }
+  if back > 0 {
+    let mut w = i; i = i - back
+    while i < n { let lt = (xs[i] < p).to_int(); xs.swap(i, w); w = w + lt; i = i + 1 }
+    return w
+  }
+  i
+}
+fn p0_3b(xs : Array[Int], n : Int, seed : Int, gap : Int, p : Int) -> Int {
+  let mut w = 0; while w < seed { w = w + 1 }
+  if gap > 0 {
+    let mut i = w; w = w + gap
+    while i < n { let lt = (xs[i] < p).to_int(); xs.swap(i, w); w = w + lt; i = i + 1 }
+    return w
+  }
+  w
+}
+fn p0_3c(xs : FixedArray[Int], n : Int, start : Int, fwd : Int, p : Int) -> Int {
+  let mut i = 0; while i > start { i = i - 1 }
+  if fwd > 0 {
+    let mut w = i; i = i + fwd
+    while i < n { let lt = (xs[i] < p).to_int(); xs.swap(i, w); w = w + lt; i = i + 1 }
+    return w
+  }
+  i
+}
+fn p0_3d(xs : Array[Int], n : Int, rounds : Int, skip : Int, p : Int) -> Int {
+  let mut i = 0; let mut w = 0; let mut r = 0
+  while r < rounds {
+    w = i; i = r * skip
+    while i < n { let lt = (xs[i] < p).to_int(); xs.swap(i, w); w = w + lt; i = i + 1 }
+    r = r + 1
+  }
+  w
+}
+fn p0_3e(xs : FixedArray[Int], n : Int, back : Int, p : Int) -> Int {
+  let mut i = 0; while i < n { if xs[i] < 0 { break }; i = i + 1 }
+  if n > 0 {
+    let mut w = i; back_off(mut i, back)
+    while i < n { let lt = (xs[i] < p).to_int(); xs.swap(i, w); w = w + lt; i = i + 1 }
+    return w
+  }
+  0
+}
+fn p0_3f(xs : Array[Int], n : Int, start : Int, p : Int) -> Int {
+  let mut w = 0; while w < start { if xs[w] < 0 { break }; w = w + 1 }
+  if n > 0 {
+    let mut i = w; w = -6
+    while i < n { let lt = (xs[i] < p).to_int(); xs.swap(i, w); w = w + lt; i = i + 1 }
+    return w
+  }
+  0
+}
+fn ok_lomuto(xs : Array[Int], n : Int, p : Int) -> Int {
+  let mut w = 0; let mut i = 0
+  while i < n { let lt = (xs[i] < p).to_int(); xs.swap(i, w); w = w + lt; i = i + 1 }
+  w
+}
+fn ok_compact(xs : Array[Int], n : Int) -> Int {
+  let mut w = 0; let mut i = 0
+  while i < n { let v = xs[i]; xs[w] = v; w = w + 1; i = i + 1 }
+  w
+}
+fn ok_retain(xs : Array[Int], go : Bool) -> Int {
+  let n = xs.length(); let mut i = 0
+  while i < n { if xs[i] < 0 { break }; i = i + 1 }
+  if go {
+    let mut w = i; i = i + 1
+    while i < n { let keep = (xs[i] >= 0).to_int(); xs.swap(i, w); w = w + keep; i = i + 1 }
+    return w
+  }
+  n
+}
+fn mk_ints() -> Array[Int] { let xs : Array[Int] = []; let mut k = 0; while k < 8 { xs.push(100 + k); k = k + 1 }; xs }
+fn mk_strs() -> Array[String] { let xs : Array[String] = []; let mut k = 0; while k < 8 { xs.push("public-" + k.to_string()); k = k + 1 }; xs }
+
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  let c = args.length() - 1
+  let mode = if args.length() > 1 { args[1] } else { "ok" }
+  let o : Option[Int] = if c > 99 { None } else { Some(c) }
+  if mode == "ok" {
+    let r = [3, 1, -4, 1, -5, 9, -2, 6]
+    let rw = ok_retain(r, c > 0)
+    io_println(world, ok_lomuto(mk_ints(), 7 + c, 104 + c).to_string() + "," + ok_compact(mk_ints(), 7 + c).to_string() + "," + rw.to_string())
+  } else if mode == "p0_1a" { io_println(world, p0_1a(mk_ints(), o).to_string())
+  } else if mode == "p0_1b" { let other : Array[String] = []; io_println(world, p0_1b(mk_strs(), other, o))
+  } else if mode == "p0_1c" { io_println(world, p0_1c(mk_ints(), o).to_string())
+  } else if mode == "p0_1d" { io_println(world, p0_1d(mk_ints(), o).to_string())
+  } else if mode == "p0_1e" { io_println(world, p0_1e(mk_ints(), o).to_string())
+  } else if mode == "p0_1f" { io_println(world, p0_1f(FixedArray::make(4, 1), o, c + 7).to_string())
+  } else if mode == "p0_2a" { let xs : Array[Int] = []; xs.push(40 + c); io_println(world, p0_2a(xs).to_string())
+  } else if mode == "p0_2b" { let xs : Array[String] = []; let other : Array[String] = []; xs.push("public-" + c.to_string()); io_println(world, p0_2b(xs, other))
+  } else if mode == "p0_2c" { io_println(world, p0_2c(FixedArray::make(4, 1), c + 7).to_string())
+  } else if mode == "p0_3a" { io_println(world, p0_3a(FixedArray::make(64, 7), 64, 63 + c, 63 + c, 1000000000).to_string())
+  } else if mode == "p0_3b" { io_println(world, p0_3b(mk_ints(), 7 + c, c - 1, c * 3, 1000000000).to_string())
+  } else if mode == "p0_3c" { io_println(world, p0_3c(FixedArray::make(8, 7), 8, 0 - 5 - c, 5 + c, 0).to_string())
+  } else if mode == "p0_3d" { io_println(world, p0_3d(mk_ints(), 7 + c, 1 + c, c, 1000000000).to_string())
+  } else if mode == "p0_3e" { io_println(world, p0_3e(FixedArray::make(64, 7), 63 + c, 31 + c, 1000000000).to_string())
+  } else if mode == "p0_3f" { io_println(world, p0_3f(mk_ints(), 7 + c, c, 5).to_string())
+  } else { panic("unknown mode: " + mode) }
+  0
+}
+EOF
+"$PIONC" build --release -o "$TMP_DIR/p0_rel" "$TMP_DIR/p0_app.pion"
+P0_OK="$("$TMP_DIR/p0_rel" ok)"
+[ "$P0_OK" = "5,8,5" ] || fail "p0 ok='$P0_OK', want '5,8,5'"
+for c in p0_1a p0_1b p0_1c p0_1d p0_1e p0_1f p0_2a p0_2b p0_2c p0_3a p0_3b p0_3c p0_3d p0_3e p0_3f; do
+  set +e
+  err="$("$TMP_DIR/p0_rel" "$c" 2>&1)"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] || ! printf '%s' "$err" | grep -qF "out of bounds"; then
+    fail "native $c: rc=$rc output='$err' (want non-zero OOB panic)"
+  fi
+done
+echo "5. 15 guard-match/ecb/cursor P0 regressions panicked with OOB + 3 cursor controls passed -> OK"
 echo "=== bce_diff: ALL PASSED ==="
