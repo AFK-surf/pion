@@ -5669,6 +5669,97 @@ fn drv_sort_byte_edits_desc(edits : Array[DrvByteEdit]) -> Unit {
 }
 
 ///|
+struct DrvLintEditGroup {
+  code : String
+  diag_line : Int
+  diag_col : Int
+  edits : Array[DrvByteEdit]
+  edit_lines : Array[Int]
+}
+
+///|
+fn drv_sort_byte_edits_asc(edits : Array[DrvByteEdit]) -> Unit {
+  let n = edits.length()
+  let mut i = 1
+  while i < n {
+    let cur = edits[i]
+    let mut j = i - 1
+    while j >= 0 &&
+      (edits[j].start > cur.start ||
+      (edits[j].start == cur.start && edits[j].end > cur.end)) {
+      edits[j + 1] = edits[j]
+      j = j - 1
+    }
+    edits[j + 1] = cur
+    i = i + 1
+  }
+}
+
+///|
+fn drv_lint_edit_group_eq(a : DrvLintEditGroup, b : DrvLintEditGroup) -> Bool {
+  if a.code != b.code ||
+    a.diag_line != b.diag_line ||
+    a.diag_col != b.diag_col ||
+    a.edits.length() != b.edits.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.edits.length() {
+    if a.edits[i].start != b.edits[i].start ||
+      a.edits[i].end != b.edits[i].end ||
+      a.edits[i].replacement != b.edits[i].replacement {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn drv_lint_is_line_insert_group(g : DrvLintEditGroup) -> Bool {
+  g.edits.length() == 1 &&
+    g.edits[0].start == g.edits[0].end &&
+    g.edits[0].replacement.ends_with("\n")
+}
+
+///|
+fn drv_lint_edit_groups_conflict(
+  a : DrvLintEditGroup,
+  b : DrvLintEditGroup,
+) -> Bool {
+  let both_line_ins = drv_lint_is_line_insert_group(a) &&
+    drv_lint_is_line_insert_group(b)
+  let mut i = 0
+  while i < a.edits.length() {
+    let ae = a.edits[i]
+    let a_empty = ae.start == ae.end
+    let mut j = 0
+    while j < b.edits.length() {
+      let be = b.edits[j]
+      let b_empty = be.start == be.end
+      if !a_empty && !b_empty {
+        if ae.start < be.end && be.start < ae.end {
+          return true
+        }
+      } else if a_empty && b_empty {
+        if ae.start == be.start && !both_line_ins {
+          return true
+        }
+      } else if a_empty {
+        if be.start <= ae.start && ae.start <= be.end {
+          return true
+        }
+      } else if ae.start <= be.start && be.start <= ae.end {
+        return true
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 fn drv_check_pkg_selected(
   node : PkgNodeInput,
   only_pkgs : Array[String],
@@ -9126,7 +9217,6 @@ fn drv_run_lint_fix_cmd(
       break
     }
     let files : Array[String] = []
-    let raw_edits : Array[TextEdit] = []
     let mut di = 0
     while di < ev.diagnostics.length() {
       let d = ev.diagnostics[di]
@@ -9136,25 +9226,16 @@ fn drv_run_lint_fix_cmd(
           let e = d.edits[ei]
           if e.file.length() > 0 &&
             e.applicability == "machine" &&
-            ev.allowed_files.contains(e.file) {
-            raw_edits.push(e)
-            if wrap_unsafe && d.line != e.line {
-              let block = e.file + "\n" + e.line.to_string()
-              match moved.get(block) {
-                Some(lines) => lines.push(d.line)
-                None => moved.set(block, [d.line])
-              }
-            }
-            if !drv_str_arr_contains(files, e.file) {
-              files.push(e.file)
-            }
+            ev.allowed_files.contains(e.file) &&
+            !drv_str_arr_contains(files, e.file) {
+            files.push(e.file)
           }
           ei = ei + 1
         }
       }
       di = di + 1
     }
-    if raw_edits.length() == 0 {
+    if files.length() == 0 {
       break
     }
     let mut round_applied = 0
@@ -9173,57 +9254,156 @@ fn drv_run_lint_fix_cmd(
           }
       }
       let starts = drv_line_starts(src)
-      let bedits : Array[DrvByteEdit] = []
-      let mut ri = 0
-      while ri < raw_edits.length() {
-        let re = raw_edits[ri]
-        if re.file == path {
-          let s_off = drv_line_col_to_offset(src, starts, re.line, re.col)
-          let e_off = drv_line_col_to_offset(
-            src,
-            starts,
-            re.end_line,
-            re.end_col,
-          )
-          if s_off >= 0 && e_off >= s_off && e_off <= src.length() {
+      let groups : Array[DrvLintEditGroup] = []
+      let mut gdi = 0
+      while gdi < ev.diagnostics.length() {
+        let d = ev.diagnostics[gdi]
+        if drv_starts_with(d.code, "L_") {
+          let g_edits : Array[DrvByteEdit] = []
+          let g_lines : Array[Int] = []
+          let mut g_ok = true
+          let mut ei = 0
+          while ei < d.edits.length() {
+            let e = d.edits[ei]
+            if e.applicability == "machine" {
+              if e.file != path || !ev.allowed_files.contains(e.file) {
+                g_ok = false
+                break
+              }
+              let s_off = drv_line_col_to_offset(src, starts, e.line, e.col)
+              let e_off = drv_line_col_to_offset(
+                src,
+                starts,
+                e.end_line,
+                e.end_col,
+              )
+              if s_off < 0 || e_off < s_off || e_off > src.length() {
+                g_ok = false
+                break
+              }
+              g_edits.push(DrvByteEdit::{
+                start: s_off,
+                end: e_off,
+                replacement: e.replacement,
+              })
+              g_lines.push(e.line)
+            }
+            ei = ei + 1
+          }
+          if g_ok && g_edits.length() > 0 {
+            drv_sort_byte_edits_asc(g_edits)
+            let mut k = 1
+            while k < g_edits.length() {
+              let prev = g_edits[k - 1]
+              let cur = g_edits[k]
+              if prev.end > cur.start ||
+                (prev.start == prev.end &&
+                cur.start == cur.end &&
+                prev.start == cur.start) {
+                g_ok = false
+                break
+              }
+              k = k + 1
+            }
+          }
+          if g_ok && g_edits.length() > 0 {
+            let grp = DrvLintEditGroup::{
+              code: d.code,
+              diag_line: d.line,
+              diag_col: d.col,
+              edits: g_edits,
+              edit_lines: g_lines,
+            }
             let mut dup = false
-            let mut bi = 0
-            while bi < bedits.length() {
-              if bedits[bi].start == s_off &&
-                bedits[bi].end == e_off &&
-                bedits[bi].replacement == re.replacement {
+            let mut gi = 0
+            while gi < groups.length() {
+              if drv_lint_edit_group_eq(groups[gi], grp) {
                 dup = true
                 break
               }
-              bi = bi + 1
+              gi = gi + 1
             }
             if !dup {
-              bedits.push(DrvByteEdit::{
-                start: s_off,
-                end: e_off,
-                replacement: re.replacement,
-              })
+              groups.push(grp)
             }
           }
         }
-        ri = ri + 1
+        gdi = gdi + 1
+      }
+      let accepted : Array[DrvLintEditGroup] = []
+      let bedits : Array[DrvByteEdit] = []
+      let mut pass = 0
+      while pass < 2 {
+        let mut gi = 0
+        while gi < groups.length() {
+          let grp = groups[gi]
+          let is_line_ins = drv_lint_is_line_insert_group(grp)
+          if (pass == 0 && is_line_ins) || (pass == 1 && !is_line_ins) {
+            let mut conflicts = false
+            let mut ai = 0
+            while ai < accepted.length() {
+              if drv_lint_edit_groups_conflict(grp, accepted[ai]) {
+                conflicts = true
+                break
+              }
+              ai = ai + 1
+            }
+            if !conflicts {
+              accepted.push(grp)
+              let mut bi = 0
+              while bi < grp.edits.length() {
+                bedits.push(grp.edits[bi])
+                bi = bi + 1
+              }
+              if wrap_unsafe {
+                let mut li = 0
+                while li < grp.edit_lines.length() {
+                  let eline = grp.edit_lines[li]
+                  if grp.diag_line != eline {
+                    let block = path + "\n" + eline.to_string()
+                    match moved.get(block) {
+                      Some(lines) => lines.push(grp.diag_line)
+                      None => moved.set(block, [grp.diag_line])
+                    }
+                  }
+                  li = li + 1
+                }
+              }
+            }
+          }
+          gi = gi + 1
+        }
+        pass = pass + 1
       }
       if bedits.length() > 0 {
         drv_sort_byte_edits_desc(bedits)
         let mut cur = src
-        let mut last_start = src.length() + 1
         let mut file_applied = 0
         let mut bi = 0
         while bi < bedits.length() {
           let be = bedits[bi]
-          if be.end <= last_start {
+          if be.start == be.end {
+            let mut run = 1
+            let sb = StringBuilder()
+            sb.write_string(be.replacement)
+            while bi + run < bedits.length() &&
+              bedits[bi + run].start == be.start &&
+              bedits[bi + run].end == be.end {
+              sb.write_string(bedits[bi + run].replacement)
+              run = run + 1
+            }
+            cur = slice_str(cur, 0, be.start) +
+              sb.to_string() +
+              slice_str(cur, be.end, cur.length())
+            file_applied = file_applied + run
+            bi = bi + run
+          } else {
             cur = slice_str(cur, 0, be.start) +
               be.replacement +
               slice_str(cur, be.end, cur.length())
-            last_start = be.start
             file_applied = file_applied + 1
+            bi = bi + 1
           }
-          bi = bi + 1
         }
         if file_applied > 0 && cur != src {
           acc_overrides.set(path, cur)

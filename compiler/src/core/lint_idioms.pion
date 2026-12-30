@@ -124,6 +124,22 @@ fn li_is_sb(ctx : IdiomCtx, e : Expr) -> Bool {
 }
 
 ///|
+fn li_is_map(ctx : IdiomCtx, e : Expr) -> Bool {
+  match li_expr_ty(ctx, e) {
+    Some(TMap(_, _)) => true
+    _ => false
+  }
+}
+
+///|
+fn li_is_strview(ctx : IdiomCtx, e : Expr) -> Bool {
+  match li_expr_ty(ctx, e) {
+    Some(TStrView) => true
+    _ => false
+  }
+}
+
+///|
 fn li_is_builtin_method(ctx : IdiomCtx, sp : Span, name : String) -> Bool {
   rm_get(ctx.tc.resolved_method_calls, sp, RM_TAG_BARE) == Some("__builtin__::" + name)
 }
@@ -149,6 +165,15 @@ fn li_has_comment(ft : QtFileTokens, s_ti : Int, e_ti : Int) -> Bool {
 ///|
 fn li_range_text(ft : QtFileTokens, s_ti : Int, e_ti : Int) -> String {
   slice_str(ft.source, ft.starts[s_ti], ft.ends[e_ti])
+}
+
+///|
+fn li_tok_is_raw_line_str(ft : QtFileTokens, ti : Int) -> Bool {
+  if ti < 0 || ti >= ft.starts.length() {
+    return false
+  }
+  let s = ft.starts[ti]
+  s + 1 < ft.source.length() && str_code_at(ft.source, s) == 35 && str_code_at(ft.source, s + 1) == 124
 }
 
 ///|
@@ -1414,6 +1439,43 @@ fn li_check_redundant_to_string(
 }
 
 ///|
+fn li_delete_zero_arg_chain_edit(
+  ctx : IdiomCtx,
+  inner_sp : Span,
+  inner_m : String,
+  outer_sp : Span,
+  outer_m : String,
+) -> Option[TextEdit] {
+  match li_get_ft(ctx) {
+    Some(ft) => {
+      let k = qt_tok_at_span(ft, inner_sp)
+      let n = qt_tok_at_span(ft, outer_sp)
+      let max_real = ft.tokens.length() - 2
+      if k >= 1 && n == k + 4 && k + 7 <= max_real {
+        let chain = [".", inner_m, "(", ")", ".", outer_m, "(", ")"]
+        let mut j = 0
+        while j < 8 {
+          let t = k + j
+          if ft.tokens[t].raw != chain[j] || lint_skip_ws(ft.source, ft.ends[t - 1]) != ft.starts[t] {
+            break
+          }
+          j = j + 1
+        }
+        if j == 8 {
+          let end = lint_offset_to_line_col(ft.line_offsets, ft.ends[k + 3])
+          Some(text_edit_replace(inner_sp.file, inner_sp.line, inner_sp.col, end.line, end.col, "", "machine"))
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+///|
 fn li_check_sb_to_string_len(
   ctx : IdiomCtx,
   obj : Expr,
@@ -1421,41 +1483,11 @@ fn li_check_sb_to_string_len(
   args : Array[Expr],
   sp : Span,
 ) -> Bool {
-  if args.length() != 0 || (m != "length" && m != "is_empty") {
-    return false
-  }
+  if args.length() != 0 || (m != "length" && m != "is_empty") { return false }
   match obj {
     EMethodCall(sb, "to_string", ts_args, ts_sp) if ts_args.length() == 0 && li_is_sb(ctx, sb) => {
-      if !li_is_builtin_method(ctx, ts_sp, "to_string") || !li_is_builtin_method(ctx, sp, m) {
-        return false
-      }
-      let edit = match li_get_ft(ctx) {
-        Some(ft) => {
-          let k = qt_tok_at_span(ft, ts_sp)
-          let n = qt_tok_at_span(ft, sp)
-          let max_real = ft.tokens.length() - 2
-          if k >= 1 && n == k + 4 && k + 7 <= max_real {
-            let chain = [".", "to_string", "(", ")", ".", m, "(", ")"]
-            let mut j = 0
-            while j < 8 {
-              let t = k + j
-              if ft.tokens[t].raw != chain[j] || lint_skip_ws(ft.source, ft.ends[t - 1]) != ft.starts[t] {
-                break
-              }
-              j = j + 1
-            }
-            if j == 8 {
-              let end = lint_offset_to_line_col(ft.line_offsets, ft.ends[k + 3])
-              Some(text_edit_replace(ts_sp.file, ts_sp.line, ts_sp.col, end.line, end.col, "", "machine"))
-            } else {
-              None
-            }
-          } else {
-            None
-          }
-        }
-        None => None
-      }
+      if !li_is_builtin_method(ctx, ts_sp, "to_string") || !li_is_builtin_method(ctx, sp, m) { return false }
+      let edit = li_delete_zero_arg_chain_edit(ctx, ts_sp, "to_string", sp, m)
       li_emit(
         ctx,
         ts_sp,
@@ -1469,6 +1501,94 @@ fn li_check_sb_to_string_len(
       true
     }
     _ => false
+  }
+}
+
+///|
+fn li_check_to_bytes_alloc(
+  ctx : IdiomCtx,
+  obj : Expr,
+  m : String,
+  args : Array[Expr],
+  sp : Span,
+) -> Unit {
+  if args.length() != 0 { return }
+  if m == "to_bytes" {
+    match obj {
+      EMethodCall(sb, "to_string", ts_args, ts_sp) if ts_args.length() == 0 && li_is_sb(ctx, sb) =>
+      if li_is_builtin_method(ctx, ts_sp, "to_string") && li_is_builtin_method(ctx, sp, "to_bytes") {
+        let edit = li_delete_zero_arg_chain_edit(ctx, ts_sp, "to_string", sp, "to_bytes")
+        li_emit(ctx, ts_sp, "L_TO_BYTES_ALLOC", "`sb.to_string().to_bytes()` allocates an intermediate `String`", "sb.to_bytes()", "sb.to_string().to_bytes()", "call `.to_bytes()` directly on the `StringBuilder`", edit)
+      }
+      _ => ()
+    }
+  } else if m == "length" || m == "is_empty" {
+    match obj {
+      EMethodCall(s, "to_bytes", tb_args, tb_sp) if tb_args.length() == 0 && li_is_string(ctx, s) =>
+      if li_is_builtin_method(ctx, tb_sp, "to_bytes") && li_is_builtin_method(ctx, sp, m) {
+        let edit = li_delete_zero_arg_chain_edit(ctx, tb_sp, "to_bytes", sp, m)
+        li_emit(ctx, tb_sp, "L_TO_BYTES_ALLOC", "`s.to_bytes()." + m + "()` copies the string just to query its size", "s." + m + "()", "s.to_bytes()." + m + "()", "call `." + m + "()` directly on the `String`", edit)
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn li_check_map_get_is_some(
+  ctx : IdiomCtx,
+  e : Expr,
+  obj : Expr,
+  m : String,
+  args : Array[Expr],
+  sp : Span,
+  in_postfix_base : Bool,
+) -> Unit {
+  if args.length() != 0 || (m != "is_some" && m != "is_none") { return }
+  match obj {
+    EMethodCall(mp, "get", gargs, gsp) if gargs.length() == 1 && li_is_map(ctx, mp) && li_is_builtin_method(ctx, gsp, "get") && li_is_builtin_method(ctx, sp, m) => {
+      let positive = m == "is_some"
+      let edits : Array[TextEdit] = []
+      match li_get_ft(ctx) {
+        Some(ft) => {
+          let max_real = ft.tokens.length() - 2
+          let g_dot = qt_tok_at_span(ft, gsp)
+          let g_name = g_dot + 1
+          let lp = g_dot + 2
+          let p_dot = qt_tok_at_span(ft, sp)
+          if g_dot >= 0 && lp <= max_real && lp < ft.match_close.length() && ft.tokens[g_dot].raw == "." && ft.tokens[g_name].raw == "get" && ft.tokens[lp].raw == "(" {
+            let rp = ft.match_close[lp]
+            if rp > lp && rp <= max_real && p_dot == rp + 1 && p_dot + 3 <= max_real &&
+            ft.tokens[p_dot].raw == "." && ft.tokens[p_dot + 1].raw == m &&
+            ft.tokens[p_dot + 2].raw == "(" && ft.tokens[p_dot + 3].raw == ")" &&
+            !li_has_comment(ft, g_dot, g_dot + 2) && !li_has_comment(ft, rp, p_dot + 3) {
+              let rp_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[rp])
+              let p_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[p_dot + 3])
+              if positive {
+                edits.push(li_make_replace(ft, g_name, g_name, "contains"))
+                edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, p_end.line, p_end.col, "", "machine"))
+              } else {
+                let (cs, ce, _) = qt_expr_tok_range(ft, e)
+                let (ms, me, _) = qt_expr_tok_range(ft, mp)
+                let (wms, wme) = qt_wrap_parens(ft, ms, me)
+                if li_range_valid(ft, cs, ce) && li_range_valid(ft, wms, wme) && wme + 1 == g_dot {
+                  let (pcs, pce) = qt_wrap_parens(ft, cs, ce)
+                  let need_primary = in_postfix_base && !(pcs < cs && pce > ce)
+                  let lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[wms])
+                  edits.push(text_edit_replace(ft.path, lo.line, lo.col, lo.line, lo.col, if need_primary { "(!" } else { "!" }, "machine"))
+                  edits.push(li_make_replace(ft, g_name, g_name, "contains"))
+                  edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, p_end.line, p_end.col, if need_primary { ")" } else { "" }, "machine"))
+                }
+              }
+            }
+          }
+        }
+        None => ()
+      }
+      let want = if positive { "m.contains(k)" } else { "!m.contains(k)" }
+      li_emit_edits(ctx, gsp, "L_MAP_GET_IS_SOME", "`m.get(k)." + m + "()` can use `contains`", want, "m.get(k)." + m + "()", "replace with `" + want + "`", edits)
+    }
+    _ => ()
   }
 }
 
@@ -1557,6 +1677,17 @@ fn li_sb_split_arg_safe(ctx : IdiomCtx, e : Expr, sb_root : String) -> Bool {
 }
 
 ///|
+fn li_sb_write_method_for_ty(t : Ty) -> Option[String] {
+  match t {
+    TStringBuilder => Some("write_builder")
+    TBytes | TImmBytes => Some("write_bytes")
+    TChar => Some("write_char")
+    TDouble => Some("write_double")
+    _ => None
+  }
+}
+
+///|
 fn li_check_sb_write_alloc(
   ctx : IdiomCtx,
   e : Expr,
@@ -1586,30 +1717,26 @@ fn li_check_sb_write_alloc(
         None,
       )
     }
-    EMethodCall(other, "to_string", oargs, osp) if oargs.length() == 0 && li_is_sb(ctx, other) && li_is_builtin_method(ctx, osp, "to_string") => {
-      let mut edit : Option[TextEdit] = None
-      match li_get_ft(ctx) {
-        Some(ft) => {
-          let (cs, ce, _) = qt_expr_tok_range(ft, e)
-          let (os, oe, _) = qt_expr_tok_range(ft, other)
-          let dot_ti = qt_tok_at_span(ft, sp)
-          if li_range_valid(ft, cs, ce) && li_range_valid(ft, os, oe) && dot_ti >= 0 && dot_ti <= ce && !li_has_comment(ft, dot_ti, ce) {
-            let rep = ".write_builder(" + li_range_text(ft, os, oe) + ")"
-            edit = Some(li_make_replace(ft, dot_ti, ce, rep))
-          }
-        }
+    EMethodCall(other, "to_string", oargs, osp) if oargs.length() == 0 && li_is_builtin_method(ctx, osp, "to_string") => {
+      let wm_opt = match li_expr_ty(ctx, other) { Some(t) => li_sb_write_method_for_ty(t); None => None }
+      match wm_opt {
         None => ()
+        Some(wm) => {
+          let mut edit : Option[TextEdit] = None
+          match li_get_ft(ctx) {
+            Some(ft) => {
+              let (cs, ce, _) = qt_expr_tok_range(ft, e)
+              let (os, oe, _) = qt_expr_tok_range(ft, other)
+              let dot_ti = qt_tok_at_span(ft, sp)
+              if li_range_valid(ft, cs, ce) && li_range_valid(ft, os, oe) && dot_ti >= 0 && dot_ti <= ce && !li_has_comment(ft, dot_ti, ce) {
+                edit = Some(li_make_replace(ft, dot_ti, ce, "." + wm + "(" + li_range_text(ft, os, oe) + ")"))
+              }
+            }
+            None => ()
+          }
+          li_emit(ctx, sp, "L_SB_WRITE_ALLOC", "`sb.write_string(x.to_string())` allocates a temporary `String`", "sb." + wm + "(x)", "sb.write_string(x.to_string())", "call `sb." + wm + "(x)` directly", edit)
+        }
       }
-      li_emit(
-        ctx,
-        sp,
-        "L_SB_WRITE_ALLOC",
-        "`sb.write_string(other.to_string())` allocates a temporary `String`",
-        "sb.write_builder(other)",
-        "sb.write_string(other.to_string())",
-        "call `sb.write_builder(other)` directly",
-        edit,
-      )
     }
     EBinary("+", l, r, _) if li_is_string(ctx, arg) && li_is_string(ctx, l) && li_is_string(ctx, r) => {
       let parts : Array[Expr] = []
@@ -1652,18 +1779,27 @@ fn li_check_sb_write_alloc(
                   let mut ok = true
                   let mut i = 0
                   while i < parts.length() {
-                    let (ps, pe, _) = qt_expr_tok_range(ft, parts[i])
+                    let (wm, pe_expr) = match parts[i] {
+                      EMethodCall(inner, "to_string", ia, isp) if ia.length() == 0 && li_is_builtin_method(ctx, isp, "to_string") =>
+                      match li_expr_ty(ctx, inner) {
+                        Some(TString) => ("write_string", inner)
+                        Some(t) =>
+                        match li_sb_write_method_for_ty(t) {
+                          Some(wm2) => (wm2, inner)
+                          None => ("write_string", parts[i])
+                        }
+                        None => ("write_string", parts[i])
+                      }
+                      _ => ("write_string", parts[i])
+                    }
+                    let (ps, pe, _) = qt_expr_tok_range(ft, pe_expr)
                     let (wps, wpe) = qt_wrap_parens(ft, ps, pe)
-                    if !li_range_valid(ft, wps, wpe) {
-                      ok = false
-                      break
-                    }
-                    if i > 0 {
-                      out_sb.write_string(eol)
-                      out_sb.write_string(indent)
-                    }
+                    if !li_range_valid(ft, wps, wpe) || li_tok_is_raw_line_str(ft, wpe) { ok = false; break }
+                    if i > 0 { out_sb.write_string(eol); out_sb.write_string(indent) }
                     out_sb.write_string(sb_txt)
-                    out_sb.write_string(".write_string(")
+                    out_sb.write_string(".")
+                    out_sb.write_string(wm)
+                    out_sb.write_string("(")
                     out_sb.write_string(li_range_text(ft, wps, wpe))
                     out_sb.write_string(")")
                     i = i + 1
@@ -1704,23 +1840,30 @@ fn li_check_slice_eq_alloc(
   sp : Span,
   in_postfix_base : Bool,
 ) -> Unit {
-  if op != "==" && op != "!=" {
-    return
-  }
-  let (slice_e, other_e, is_left) = match (lhs, rhs) {
+  if op != "==" && op != "!=" { return }
+  let (target_e, other_e, is_left, is_slice) = match (lhs, rhs) {
     (EMethodCall(s, "slice", sa, ssp), t) if sa.length() == 2 && li_is_string(ctx, s) && li_is_string(ctx, t) && li_is_builtin_method(ctx, ssp, "slice") =>
-    (lhs, t, true)
+    (lhs, t, true, true)
+    (EMethodCall(v, "to_string", va, vsp), t) if va.length() == 0 && li_is_strview(ctx, v) && li_is_string(ctx, t) && li_is_builtin_method(ctx, vsp, "to_string") =>
+    (lhs, t, true, false)
     (t, EMethodCall(s, "slice", sa, ssp)) if sa.length() == 2 && li_is_string(ctx, s) && li_is_string(ctx, t) && li_is_builtin_method(ctx, ssp, "slice") =>
-    (rhs, t, false)
+    (rhs, t, false, true)
+    (t, EMethodCall(v, "to_string", va, vsp)) if va.length() == 0 && li_is_strview(ctx, v) && li_is_string(ctx, t) && li_is_builtin_method(ctx, vsp, "to_string") =>
+    (rhs, t, false, false)
     _ => return
   }
-  let (s_expr, a_expr, b_expr) = match slice_e {
-    EMethodCall(s, "slice", sa, _) => (s, sa[0], sa[1])
+  let (recv_expr, a_opt, b_opt) = match target_e {
+    EMethodCall(s, "slice", sa, _) => (s, Some(sa[0]), Some(sa[1]))
+    EMethodCall(v, "to_string", _, _) => (v, None, None)
     _ => return
+  }
+  let args_pure = match (a_opt, b_opt) {
+    (Some(ae), Some(be)) => li_expr_is_pure_no_call(ctx, ae) && li_expr_is_pure_no_call(ctx, be)
+    _ => true
   }
   let allow_edit = is_left || match other_e {
     EString(_, _) => true
-    EIdent(n, _) => (li_is_local(ctx, n) || (ctx.tc.consts.contains(n) && !ctx.tc.thread_local_consts.contains(n))) && li_expr_is_pure_no_call(ctx, s_expr) && li_expr_is_pure_no_call(ctx, a_expr) && li_expr_is_pure_no_call(ctx, b_expr)
+    EIdent(n, _) => (li_is_local(ctx, n) || (ctx.tc.consts.contains(n) && !ctx.tc.thread_local_consts.contains(n))) && li_expr_is_pure_no_call(ctx, recv_expr) && args_pure
     _ => false
   }
   let mut edit : Option[TextEdit] = None
@@ -1728,49 +1871,41 @@ fn li_check_slice_eq_alloc(
     match li_get_ft(ctx) {
       Some(ft) => {
         let (bs, be, _) = qt_expr_tok_range(ft, e)
-        let (ss, se, _) = qt_expr_tok_range(ft, s_expr)
-        let (as0, ae0, _) = qt_expr_tok_range(ft, a_expr)
-        let (bs0, be0, _) = qt_expr_tok_range(ft, b_expr)
+        let (ss, se, _) = qt_expr_tok_range(ft, recv_expr)
         let (ts, te, _) = qt_expr_tok_range(ft, other_e)
-        let (was0, wae0) = qt_wrap_parens(ft, as0, ae0)
-        let (wbs0, wbe0) = qt_wrap_parens(ft, bs0, be0)
         let (wts, wte) = qt_wrap_parens(ft, ts, te)
-        if li_range_valid(ft, bs, be) &&
-        li_range_valid(ft, ss, se) &&
-        li_range_valid(ft, was0, wae0) &&
-        li_range_valid(ft, wbs0, wbe0) &&
-        li_range_valid(ft, wts, wte) &&
-        !li_has_comment(ft, bs, be) {
+        if li_range_valid(ft, bs, be) && li_range_valid(ft, ss, se) && li_range_valid(ft, wts, wte) && !li_has_comment(ft, bs, be) && !li_tok_is_raw_line_str(ft, wte) {
           let pfx = if op == "!=" { "!" } else { "" }
           let (pbs, pbe) = qt_wrap_parens(ft, bs, be)
           let need_primary = in_postfix_base && !(pbs < bs && pbe > be)
-          let rep0 = pfx +
-          li_wrap_for_postfix(ft, s_expr, ss, se) +
-          ".view(" +
-          li_range_text(ft, was0, wae0) +
-          ", " +
-          li_range_text(ft, wbs0, wbe0) +
-          ").eq_str(" +
-          li_range_text(ft, wts, wte) +
-          ")"
-          let rep = if op == "!=" && need_primary { "(" + rep0 + ")" } else { rep0 }
-          edit = Some(li_make_replace(ft, bs, be, rep))
+          let view_opt = match (a_opt, b_opt) {
+            (Some(a_expr), Some(b_expr)) => {
+              let (as0, ae0, _) = qt_expr_tok_range(ft, a_expr)
+              let (bs0, be0, _) = qt_expr_tok_range(ft, b_expr)
+              let (was0, wae0) = qt_wrap_parens(ft, as0, ae0)
+              let (wbs0, wbe0) = qt_wrap_parens(ft, bs0, be0)
+              if li_range_valid(ft, was0, wae0) && li_range_valid(ft, wbs0, wbe0) {
+                Some(".view(" + li_range_text(ft, was0, wae0) + ", " + li_range_text(ft, wbs0, wbe0) + ")")
+              } else { None }
+            }
+            _ => Some("")
+          }
+          match view_opt {
+            Some(vs) => {
+              let rep0 = pfx + li_wrap_for_postfix(ft, recv_expr, ss, se) + vs + ".eq_str(" + li_range_text(ft, wts, wte) + ")"
+              edit = Some(li_make_replace(ft, bs, be, if op == "!=" && need_primary { "(" + rep0 + ")" } else { rep0 }))
+            }
+            None => ()
+          }
         }
       }
       None => ()
     }
   }
   let neg = if op == "!=" { "!" } else { "" }
-  li_emit(
-    ctx,
-    sp,
-    "L_SLICE_EQ_ALLOC",
-    "`s.slice(a, b) " + op + " t` allocates a temporary `String`",
-    neg + "s.view(a, b).eq_str(t)",
-    "s.slice(a, b) " + op + " t",
-    "compare with `" + neg + "s.view(a, b).eq_str(t)` to avoid allocating a copy",
-    edit,
-  )
+  let want = if is_slice { neg + "s.view(a, b).eq_str(t)" } else { neg + "v.eq_str(t)" }
+  let found = if is_slice { "s.slice(a, b) " + op + " t" } else { "v.to_string() " + op + " t" }
+  li_emit(ctx, sp, "L_SLICE_EQ_ALLOC", "`" + found + "` allocates a temporary `String`", want, found, "compare with `" + want + "` to avoid allocating a copy", edit)
 }
 
 ///|
@@ -2183,8 +2318,10 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
     EMethodCall(obj, m, args, sp) => {
       li_check_redundant_to_string(ctx, obj, m, args, sp)
       li_check_sb_to_string_len(ctx, obj, m, args, sp)
+      li_check_to_bytes_alloc(ctx, obj, m, args, sp)
       li_check_sb_write_alloc(ctx, e, obj, m, args, sp, is_stmt_expr)
       li_check_index_of_opt(ctx, e, obj, m, args, sp, in_postfix_base)
+      li_check_map_get_is_some(ctx, e, obj, m, args, sp, in_postfix_base)
       li_walk_expr(ctx, obj, false, false, in_postfix_base=true)
       for a in args {
         li_walk_expr(ctx, a, false, false)

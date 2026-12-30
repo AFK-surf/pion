@@ -12,6 +12,10 @@ fn li_test_diags(src : String, file~ : String = "sample.pion") -> Array[Diagnost
 fn li_test_codes(diags : Array[Diagnostic], code : String) -> Array[Diagnostic] {
   let out : Array[Diagnostic] = []
   for d in diags {
+    lt_assert(
+      !(d.code.length() >= 2 && str_code_at(d.code, 0) == 69 && str_code_at(d.code, 1) == 95),
+      "unexpected error diagnostic in lint_idioms fixture: " + check_result_to_json(diags),
+    )
     if d.code == code {
       out.push(d)
     }
@@ -510,6 +514,32 @@ test "lint_idioms: L_SB_WRITE_ALLOC" {
   "}\n"
   let ds_fm = li_test_codes(li_test_diags(mut_sb), "L_SB_WRITE_ALLOC")
   lt_assert(ds_fm.length() == 1 && ds_fm[0].edits.length() == 0, "let mut sb + closure swap must be diag-only: " + check_result_to_json(ds_fm))
+
+  // Wave 3A: Bytes / ImmBytes / Char / Double single-call and 1-round split convergence.
+  let w3_src =
+  "pub fn fw3(sb : StringBuilder, bs : Bytes, ib : ImmBytes, ch : Char, d : Double, s : String) -> Unit {\n" +
+  "  sb.write_string(bs.to_string())\n" +
+  "  sb.write_string(ib.to_string())\n" +
+  "  sb.write_string(ch.to_string())\n" +
+  "  sb.write_string(d.to_string())\n" +
+  "  sb.write_string(\"x=\" + d.to_string())\n" +
+  "  sb.write_string(s.to_string() + \"!\")\n" +
+  "}\n"
+  let w3_exp =
+  "pub fn fw3(sb : StringBuilder, bs : Bytes, ib : ImmBytes, ch : Char, d : Double, s : String) -> Unit {\n" +
+  "  sb.write_bytes(bs)\n" +
+  "  sb.write_bytes(ib)\n" +
+  "  sb.write_char(ch)\n" +
+  "  sb.write_double(d)\n" +
+  "  sb.write_string(\"x=\")\n" +
+  "  sb.write_double(d)\n" +
+  "  sb.write_string(s)\n" +
+  "  sb.write_string(\"!\")\n" +
+  "}\n"
+  li_test_fix_idempotent(w3_src, "L_SB_WRITE_ALLOC", w3_exp)
+  let raw_concat = "pub fn fr(sb : StringBuilder) -> Unit {\n  sb.write_string(\"a\" +\n  #|b\n  )\n}\n"
+  let ds_fr = li_test_codes(li_test_diags(raw_concat), "L_SB_WRITE_ALLOC")
+  lt_assert(ds_fr.length() == 1 && ds_fr[0].edits.length() == 0, "raw line string concat must be diag-only: " + check_result_to_json(ds_fr))
 }
 
 ///|
@@ -538,6 +568,32 @@ test "lint_idioms: L_SLICE_EQ_ALLOC" {
   let tl_slice = "#thread_local\nlet TAG : String = \"a\"\npub fn g3(s : String) -> Bool { TAG == s.slice(0, 1) }\n"
   let ds3 = li_test_codes(li_test_diags(tl_slice), "L_SLICE_EQ_ALLOC")
   lt_assert(ds3.length() == 1 && ds3[0].edits.length() == 0, "#thread_local == s.slice must be diag-only: " + check_result_to_json(ds3))
+
+  // Wave 3A: StrView.to_string() == t / != t, flipped, eval-order guard, and dual-StrView left priority.
+  let sv_src =
+  "pub fn sv(v : StrView, v2 : StrView, t : String) -> Bool {\n" +
+  "  (v.to_string() == t) && (v.to_string() != \"hi\") && (t == v.to_string()) && (v.to_string() == v2.to_string())\n" +
+  "}\n"
+  let sv_exp =
+  "pub fn sv(v : StrView, v2 : StrView, t : String) -> Bool {\n" +
+  "  (v.eq_str(t)) && (!v.eq_str(\"hi\")) && (v.eq_str(t)) && (v.eq_str(v2.to_string()))\n" +
+  "}\n"
+  li_test_fix_idempotent(sv_src, "L_SLICE_EQ_ALLOC", sv_exp)
+  let sv_raw = "pub fn svr(v : StrView) -> Bool {\n  v.to_string() ==\n  #|abc\n}\n"
+  let dsr = li_test_codes(li_test_diags(sv_raw), "L_SLICE_EQ_ALLOC")
+  lt_assert(dsr.length() == 1 && dsr[0].edits.length() == 0, "raw line string eq must be diag-only: " + check_result_to_json(dsr))
+  let sv_eff = "fn mk() -> String { \"a\" }\npub fn sve(v : StrView) -> Bool { mk() != v.to_string() }\n"
+  let dse = li_test_codes(li_test_diags(sv_eff), "L_SLICE_EQ_ALLOC")
+  lt_assert(dse.length() == 1 && dse[0].edits.length() == 0, "effectful left == StrView.to_string() must be diag-only: " + check_result_to_json(dse))
+  let sv_pf =
+  "trait Force { fn force(self : Self, b : Bool) -> Bool }\n" +
+  "impl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n" +
+  "pub fn svp(v : StrView, t : String) -> Bool { (v.to_string() != t).force(true) }\n"
+  let sv_pf_exp =
+  "trait Force { fn force(self : Self, b : Bool) -> Bool }\n" +
+  "impl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n" +
+  "pub fn svp(v : StrView, t : String) -> Bool { (!v.eq_str(t)).force(true) }\n"
+  li_test_fix_idempotent(sv_pf, "L_SLICE_EQ_ALLOC", sv_pf_exp)
 }
 
 ///|
@@ -744,7 +800,7 @@ test "lint_idioms: L_MAP_CONTAINS_THEN_GET" {
   let and_rebind_k =
   "pub fn ak(m : Map[String, Int], k : String, other : Option[String]) -> Int {\n" +
   "  if m.contains(k) {\n" +
-  "    let _ = other is Some(k) && m.get(k).is_some()\n" +
+  "    let _ = other is Some(k) && m.get(k).unwrap_or(0) > 0\n" +
   "    0\n" +
   "  } else { 0 }\n" +
   "}\n"
@@ -816,4 +872,81 @@ test "lint_idioms: L_MAP_CONTAINS_THEN_GET" {
   "  } else { -1 }\n" +
   "}\n"
   lt_assert(li_test_codes(li_test_diags(nested_if), "L_MAP_CONTAINS_THEN_GET").length() == 0, "m.get(k) inside nested if branch must not trigger")
+}
+
+///|
+test "lint_idioms: L_MAP_GET_IS_SOME" {
+  let src = "pub fn f(m : Map[String, Int], k : String) -> Bool {\n  m.get(k).is_some() && m.get(k).is_none()\n}\n"
+  let exp = "pub fn f(m : Map[String, Int], k : String) -> Bool {\n  m.contains(k) && !m.contains(k)\n}\n"
+  li_test_fix_idempotent(src, "L_MAP_GET_IS_SOME", exp)
+
+  // User-defined `.get()` must NOT trigger.
+  let user = "struct Bag { v : Int }\nfn Bag::get(self : Bag, k : Int) -> Option[Int] { Some(self.v + k) }\npub fn g(b : Bag) -> Bool { b.get(1).is_some() }\n"
+  lt_assert(li_test_codes(li_test_diags(user), "L_MAP_GET_IS_SOME").length() == 0, "user Bag::get must not trigger")
+
+  // Postfix base and combined `if ... { true } else { false }.force(true)`.
+  let hdr = "trait Force { fn force(self : Self, b : Bool) -> Bool }\nimpl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n"
+  li_test_fix_idempotent(
+    hdr + "pub fn pf(m : Map[String, Int], k : String) -> Bool { m.get(k).is_none().force(true) }\n",
+    "L_MAP_GET_IS_SOME",
+    hdr + "pub fn pf(m : Map[String, Int], k : String) -> Bool { (!m.contains(k)).force(true) }\n",
+  )
+  let apply_all = fn(src0 : String) -> (String, Int) {
+    let diags = li_test_diags(src0)
+    let edits : Array[TextEdit] = []
+    for d in diags {
+      for ed in d.edits {
+        if ed.applicability == "machine" { edits.push(ed) }
+      }
+    }
+    if edits.length() == 0 { return (src0, 0) }
+    (li_test_apply_edits(src0, "sample.pion", edits), edits.length())
+  }
+  let (c1, n1) = apply_all(hdr + "pub fn cb(m : Map[String, Int], k : String) -> Bool { if m.get(k).is_none() { true } else { false }.force(true) }\n")
+  lt_assert(n1 > 0 && c1 == hdr + "pub fn cb(m : Map[String, Int], k : String) -> Bool { (!m.contains(k)).force(true) }\n", "combined map_get_is_some r1: " + c1)
+  let (c2, n2) = apply_all(c1)
+  lt_assert(n2 == 0 && c2 == c1, "combined map_get_is_some r2: " + c2)
+
+  // Preserves `x is -1`, `#|key` raw line strings, and converges 4-level nesting in 1 round.
+  li_test_fix_idempotent(
+    "pub fn isneg(m : Map[Bool, Int], x : Int) -> Bool { m.get(x is -1).is_some() }\n",
+    "L_MAP_GET_IS_SOME",
+    "pub fn isneg(m : Map[Bool, Int], x : Int) -> Bool { m.contains(x is -1) }\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn rawk(m : Map[String, Int]) -> Bool {\n  m.get(\n  #|key\n  ).is_some()\n}\n",
+    "L_MAP_GET_IS_SOME",
+    "pub fn rawk(m : Map[String, Int]) -> Bool {\n  m.contains(\n  #|key\n  )\n}\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn n4(m : Map[Bool, Int], x : Bool) -> Bool {\n  m.get(m.get(m.get(m.get(x).is_some()).is_some()).is_some()).is_some()\n}\n",
+    "L_MAP_GET_IS_SOME",
+    "pub fn n4(m : Map[Bool, Int], x : Bool) -> Bool {\n  m.contains(m.contains(m.contains(m.contains(x))))\n}\n",
+  )
+  // Grouped receiver/call `(m.get(k)).is_some()` is diag-only (no machine edit).
+  let grp = li_test_codes(li_test_diags("pub fn gm(m : Map[String, Int], k : String) -> Bool { (m.get(k)).is_some() }\n"), "L_MAP_GET_IS_SOME")
+  lt_assert(grp.length() == 1 && grp[0].edits.length() == 0, "grouped map.get must be diag-only: " + check_result_to_json(grp))
+}
+
+///|
+test "lint_idioms: L_TO_BYTES_ALLOC" {
+  let src =
+  "pub fn f(sb : StringBuilder, s : String) -> (Bytes, Int, Bool) {\n" +
+  "  (sb.to_string().to_bytes(), s.to_bytes().length(), (s + \"x\").to_bytes().is_empty())\n" +
+  "}\n"
+  let exp =
+  "pub fn f(sb : StringBuilder, s : String) -> (Bytes, Int, Bool) {\n" +
+  "  (sb.to_bytes(), s.length(), (s + \"x\").is_empty())\n" +
+  "}\n"
+  li_test_fix_idempotent(src, "L_TO_BYTES_ALLOC", exp)
+
+  // Grouping parens between calls -> diagnostic only, no machine edit.
+  let grouped = "pub fn g(sb : StringBuilder) -> Bytes { (sb.to_string()).to_bytes() }\n"
+  let dsg = li_test_codes(li_test_diags(grouped), "L_TO_BYTES_ALLOC")
+  lt_assert(dsg.length() == 1 && dsg[0].edits.length() == 0, "grouped chain must be diag-only: " + check_result_to_json(dsg))
+
+  // Comment between calls -> diagnostic only, no machine edit.
+  let cmt = "pub fn h(s : String) -> Int {\n  s.to_bytes() // c\n  .length()\n}\n"
+  let dsc = li_test_codes(li_test_diags(cmt), "L_TO_BYTES_ALLOC")
+  lt_assert(dsc.length() == 1 && dsc[0].edits.length() == 0, "commented chain must be diag-only: " + check_result_to_json(dsc))
 }

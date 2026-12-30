@@ -2443,4 +2443,229 @@ assert codes == ["L_RAW_HEX_PUSH"], f"expected single L_RAW_HEX_PUSH, got {d}"
 assert d["diagnostics"][0]["line"] == 1 and not d["diagnostics"][0].get("edits"), d
 PYEOF
 
+# Wave 3A: L_MAP_GET_IS_SOME, L_TO_BYTES_ALLOC, extended L_SB_WRITE_ALLOC & L_SLICE_EQ_ALLOC.
+W3A_FILE="$TMP_DIR/wave3a_idioms.pion"
+wf > "$W3A_FILE" <<'EOF'
+pub fn w3(m : Map[String, Int], k : String, sb : StringBuilder, s : String, v : StrView, d : Double, ch : Char, bs : Bytes) -> (Bool, Bool, Bytes, Int) {
+  sb.write_string("d=" + d.to_string())
+  sb.write_string(ch.to_string())
+  sb.write_string(bs.to_string())
+  (m.get(k).is_some(), v.to_string() == "a", sb.to_string().to_bytes(), s.to_bytes().length())
+}
+pub fn main(w : World) -> Unit {
+  let m : Map[String, Int] = Map([("k", 7)])
+  let sb = StringBuilder()
+  let bs = "Z".to_bytes()
+  let (has, eq, out, n) = w3(m, "k", sb, "abc", "a".view(0, 1), 1.5, '!', bs)
+  io_println(w, has.to_string() + ":" + eq.to_string() + ":" + out.to_string() + ":" + n.to_string())
+}
+EOF
+W3A_B="$("$PIONC" run "$W3A_FILE")"
+[ "$W3A_B" = "true:true:d=1.5!Z:3" ] || { echo "FAIL: wave3a before output unexpected: '$W3A_B'" >&2; exit 1; }
+set +e
+W3A_F1="$("$PIONC" lint --fix --json "$W3A_FILE")"
+W3A_F2="$("$PIONC" lint --fix --json "$W3A_FILE")"
+set -e
+python3 -S - "$W3A_F1" "$W3A_F2" <<'PYEOF'
+import json, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert f1.get("fixed", 0) >= 6 and f1.get("diagnostics") == [], f"expected 1-round Wave 3A fix, got {f1}"
+assert f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"expected idempotent Wave 3A f2, got {f2}"
+PYEOF
+W3A_A="$("$PIONC" run "$W3A_FILE")"
+[ "$W3A_B" = "$W3A_A" ] || { echo "FAIL: wave3a output changed: '$W3A_B' vs '$W3A_A'" >&2; exit 1; }
+
+# Wave 3A R3: atomic per-diagnostic edit groups prevent cross-diagnostic zero-width dedup bugs.
+W3A_R3A="$TMP_DIR/wave3a_r3_bool.pion"
+wf > "$W3A_R3A" <<'EOF'
+pub fn f(m : Map[String, Int], k : String) -> (Bool, Bool) {
+  (m.get(k).is_none() == false, m.get(k).is_none() != true)
+}
+pub fn main(w : World) -> Unit {
+  let empty : Map[String, Int] = Map([])
+  let full : Map[String, Int] = Map([("k", 1)])
+  let (e1, e2) = f(empty, "k")
+  let (f1, f2) = f(full, "k")
+  io_println(w, e1.to_string() + ":" + e2.to_string() + ":" + f1.to_string() + ":" + f2.to_string())
+}
+EOF
+R3A_B="$("$PIONC" run "$W3A_R3A")"
+[ "$R3A_B" = "false:false:true:true" ] || { echo "FAIL: wave3a r3a before unexpected: '$R3A_B'" >&2; exit 1; }
+set +e
+R3A_F1="$("$PIONC" lint --fix --json "$W3A_R3A")"
+R3A_F2="$("$PIONC" lint --fix --json "$W3A_R3A")"
+set -e
+python3 -S - "$R3A_F1" "$R3A_F2" "$W3A_R3A" <<'PYEOF'
+import json, pathlib, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+src = pathlib.Path(sys.argv[3]).read_text()
+assert f1.get("fixed", 0) > 0 and f1.get("diagnostics") == [], f"expected clean r3a f1, got {f1}"
+assert f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"expected idempotent r3a f2, got {f2}"
+assert "(m.contains(k), m.contains(k))" in src and "!m.contains(k)" not in src, f"unexpected r3a fixed source:\n{src}"
+PYEOF
+R3A_A="$("$PIONC" run "$W3A_R3A")"
+[ "$R3A_B" = "$R3A_A" ] || { echo "FAIL: wave3a r3a output changed: '$R3A_B' vs '$R3A_A'" >&2; exit 1; }
+
+W3A_R3B="$TMP_DIR/wave3a_r3_chain.pion"
+wf > "$W3A_R3B" <<'EOF'
+trait Back {
+  fn back(self : Self, m : Map[String, Int]) -> Map[String, Int]
+}
+impl Back for Bool {
+  fn back(self : Bool, m : Map[String, Int]) -> Map[String, Int] {
+    if self { Map([]) } else { m }
+  }
+}
+pub fn g(m : Map[String, Int], k : String) -> String {
+  m.get(k).is_none().back(m).get(k).is_none().to_string()
+}
+pub fn main(w : World) -> Unit {
+  let empty : Map[String, Int] = Map([])
+  let full : Map[String, Int] = Map([("k", 1)])
+  io_println(w, g(empty, "k") + ":" + g(full, "k"))
+}
+EOF
+R3B_B="$("$PIONC" run "$W3A_R3B")"
+[ "$R3B_B" = "true:false" ] || { echo "FAIL: wave3a r3b before unexpected: '$R3B_B'" >&2; exit 1; }
+set +e
+R3B_F1="$("$PIONC" lint --fix --json "$W3A_R3B")"
+R3B_F2="$("$PIONC" lint --fix --json "$W3A_R3B")"
+set -e
+python3 -S - "$R3B_F1" "$R3B_F2" "$W3A_R3B" <<'PYEOF'
+import json, pathlib, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+src = pathlib.Path(sys.argv[3]).read_text()
+assert f1.get("fixed", 0) > 0 and f1.get("diagnostics") == [], f"expected clean r3b f1, got {f1}"
+assert f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"expected idempotent r3b f2, got {f2}"
+assert "(!(!m.contains(k)).back(m).contains(k)).to_string()" in src, f"unexpected r3b fixed source:\n{src}"
+PYEOF
+R3B_A="$("$PIONC" run "$W3A_R3B")"
+[ "$R3B_B" = "$R3B_A" ] || { echo "FAIL: wave3a r3b output changed: '$R3B_B' vs '$R3B_A'" >&2; exit 1; }
+
+# Wave 3A R4: 4 co-located L_IMPLICIT_IMPORT line inserts apply together in one pass.
+R4_IMP="$TMP_DIR/wave3a_r4_imp"
+mkdir -p "$R4_IMP/a/src" "$R4_IMP/b/src" "$R4_IMP/c/src" "$R4_IMP/d/src" "$R4_IMP/app/src"
+for dp in a b c d; do
+  wf > "$R4_IMP/$dp/pion.toml" <<EOF
+[package]
+name = "$dp"
+version = "0.1.0"
+EOF
+  wf > "$R4_IMP/$dp/src/lib.pion" <<'EOF'
+pub fn n() -> Int { 1 }
+EOF
+done
+wf > "$R4_IMP/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+a = { path = "../a" }
+b = { path = "../b" }
+c = { path = "../c" }
+d = { path = "../d" }
+EOF
+wf > "$R4_IMP/app/src/a.pion" <<'EOF'
+import "a"
+import "b"
+import "c"
+import "d"
+
+pub fn fa() -> Int { a::n() + b::n() + c::n() + d::n() }
+EOF
+wf > "$R4_IMP/app/src/b.pion" <<'EOF'
+pub fn fb() -> Int { a::n() + b::n() + c::n() + d::n() }
+EOF
+R4I_F1="$("$PIONC" lint --fix --json "$R4_IMP/app")"
+R4I_F2="$("$PIONC" lint --fix --json "$R4_IMP/app")"
+python3 -S - "$R4I_F1" "$R4I_F2" "$R4_IMP/app/src/b.pion" <<'PYEOF'
+import json, pathlib, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+bsrc = pathlib.Path(sys.argv[3]).read_text()
+assert f1.get("ok") is True and f1.get("fixed") == 4 and f1.get("diagnostics") == [], f"expected 4-import r4 f1, got {f1}"
+assert f2.get("ok") is True and f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"expected idempotent r4 f2, got {f2}"
+for dep in ("a", "b", "c", "d"):
+    assert f'import "{dep}"' in bsrc, f"missing import {dep} in:\n{bsrc}"
+PYEOF
+
+# Wave 3A R4: 8 adjacent `.to_string()` deletions and `sb.to_string().to_bytes().{length,is_empty}()`.
+R4_ADJ="$TMP_DIR/wave3a_r4_adj.pion"
+wf > "$R4_ADJ" <<'EOF'
+pub fn t8(s : String) -> String {
+  s.to_string().to_string().to_string().to_string().to_string().to_string().to_string().to_string()
+}
+pub fn sb_len(sb : StringBuilder) -> (Int, Bool) {
+  (sb.to_string().to_bytes().length(), sb.to_string().to_bytes().is_empty())
+}
+pub fn main(w : World) -> Unit {
+  let sb = StringBuilder()
+  sb.write_string(t8("hi"))
+  let (n, empty) = sb_len(sb)
+  io_println(w, n.to_string() + ":" + empty.to_string())
+}
+EOF
+R4A_B="$("$PIONC" run "$R4_ADJ")"
+[ "$R4A_B" = "2:false" ] || { echo "FAIL: wave3a r4 adj before unexpected: '$R4A_B'" >&2; exit 1; }
+R4A_F1="$("$PIONC" lint --fix --json "$R4_ADJ")"
+R4A_F2="$("$PIONC" lint --fix --json "$R4_ADJ")"
+python3 -S - "$R4A_F1" "$R4A_F2" "$R4_ADJ" <<'PYEOF'
+import json, pathlib, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+src = pathlib.Path(sys.argv[3]).read_text()
+assert f1.get("ok") is True and f1.get("fixed") >= 12 and f1.get("diagnostics") == [], f"expected clean r4 adj f1, got {f1}"
+assert f2.get("ok") is True and f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"expected idempotent r4 adj f2, got {f2}"
+assert "pub fn t8(s : String) -> String {\n  s\n}" in src, f"unexpected t8:\n{src}"
+assert "sb.length(), sb.is_empty()" in src, f"unexpected sb_len:\n{src}"
+assert "sb.to_bytes().length()" not in src and "sb.to_bytes().is_empty()" not in src, f"leftover to_bytes:\n{src}"
+PYEOF
+R4A_A="$("$PIONC" run "$R4_ADJ")"
+[ "$R4A_B" = "$R4A_A" ] || { echo "FAIL: wave3a r4 adj output changed: '$R4A_B' vs '$R4A_A'" >&2; exit 1; }
+
+# Wave 3A R5: line-insert groups (L_IMPLICIT_IMPORT) run before deleting L_UNUSED_IMPORT.
+R5_DIR="$TMP_DIR/wave3a_r5_imp"
+mkdir -p "$R5_DIR/a/src" "$R5_DIR/b/src" "$R5_DIR/c/src" "$R5_DIR/app/src"
+for dp in a b c; do
+  wf > "$R5_DIR/$dp/pion.toml" <<EOF
+[package]
+name = "$dp"
+version = "0.1.0"
+EOF
+  wf > "$R5_DIR/$dp/src/lib.pion" <<'EOF'
+pub fn n() -> Int { 1 }
+EOF
+done
+wf > "$R5_DIR/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+a = { path = "../a" }
+b = { path = "../b" }
+c = { path = "../c" }
+EOF
+wf > "$R5_DIR/app/src/a.pion" <<'EOF'
+import "a"
+pub fn fa() -> Int { b::n() }
+EOF
+wf > "$R5_DIR/app/src/b.pion" <<'EOF'
+import "b"
+import "c"
+pub fn fb() -> Int { a::n() }
+EOF
+R5_F1="$("$PIONC" lint --fix --json "$R5_DIR/app")"
+R5_F2="$("$PIONC" lint --fix --json "$R5_DIR/app")"
+python3 -S - "$R5_F1" "$R5_F2" "$R5_DIR/app/src/a.pion" "$R5_DIR/app/src/b.pion" <<'PYEOF'
+import json, pathlib, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+asrc, bsrc = pathlib.Path(sys.argv[3]).read_text(), pathlib.Path(sys.argv[4]).read_text()
+assert f1.get("ok") is True and f1.get("fixed") == 5 and f1.get("diagnostics") == [], f"expected 5-fix r5 f1, got {f1}"
+assert f2.get("ok") is True and f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"expected idempotent r5 f2, got {f2}"
+aimps = [l.strip() for l in asrc.splitlines() if l.strip().startswith("import ")]
+bimps = [l.strip() for l in bsrc.splitlines() if l.strip().startswith("import ")]
+assert aimps == ['import "b"'], f"unexpected a.pion imports: {aimps}\n{asrc}"
+assert bimps == ['import "a"'], f"unexpected b.pion imports: {bimps}\n{bsrc}"
+PYEOF
+
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"
