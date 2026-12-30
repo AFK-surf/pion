@@ -104,10 +104,24 @@ typedef struct PionArray {
 
 typedef struct PionMapEntry {
     PionString *key;
-    uint64_t hash;
+    uint64_t hash; /* 0 = empty, nonzero = occupied */
     int64_t val;
-    uint8_t state; /* 0 = empty, 1 = occupied */
+    uint64_t _pad; /* keeps 32-byte power-of-two stride (idx << 5) */
 } PionMapEntry;
+
+#ifdef __cplusplus
+static_assert(sizeof(PionMapEntry) == 32 &&
+              offsetof(PionMapEntry, key) == 0 &&
+              offsetof(PionMapEntry, hash) == 8 &&
+              offsetof(PionMapEntry, val) == 16,
+              "PionMapEntry layout must match SPEC");
+#else
+_Static_assert(sizeof(PionMapEntry) == 32 &&
+               offsetof(PionMapEntry, key) == 0 &&
+               offsetof(PionMapEntry, hash) == 8 &&
+               offsetof(PionMapEntry, val) == 16,
+               "PionMapEntry layout must match SPEC");
+#endif
 
 typedef struct PionMap {
     int64_t len;

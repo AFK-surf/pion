@@ -9113,7 +9113,7 @@ static void test_w1_string_span_map_entry(void) {
     int64_t *slot = pion_map_scalar_entry(m, mid, 4, NULL);
     assert(slot && *slot == 7);
     PionMapEntry *entry = (PionMapEntry *)(void *)((char *)slot - 16);
-    assert(entry->key == stored && entry->state == 1 && w1_rc(stored) == 2);
+    assert(entry->key == stored && entry->hash != 0 && w1_rc(stored) == 2);
     PionString *same = (PionString *)pion_str_from_cstr(mid, 4);
     assert(pion_map_scalar_entry(m, NULL, 0, same) == slot);
     assert(pion_map_scalar_entry(m, NULL, 0, stored) == slot);
@@ -9183,6 +9183,141 @@ static void test_w1_string_span_map_entry(void) {
     for (int b = 0; b < 2; b++) w1_check_read(path, b, 0, "", 0);
     pion_rc_dec(path);
     printf("  string spans, scalar map entries and managed String reads: OK\n");
+}
+
+static void assert_map_slots_zero_clean(const PionMap *m, int64_t expected_len) {
+    int64_t live = 0;
+    for (int64_t i = 0; i < m->cap; i++) {
+        const PionMapEntry *e = &m->entries[i];
+        if (e->hash == 0) {
+            assert(e->key == NULL && e->val == 0 && e->_pad == 0);
+        } else {
+            live++;
+        }
+    }
+    assert(live == expected_len && m->len == expected_len);
+}
+
+static void test_map_nostate_and_edges(void) {
+    assert(sizeof(PionMapEntry) == 32);
+    assert(offsetof(PionMapEntry, key) == 0);
+    assert(offsetof(PionMapEntry, hash) == 8);
+    assert(offsetof(PionMapEntry, val) == 16);
+
+    /* 1. Int key 0 with empty-slot hash == 0 sentinel, hint paths, keys, copy, remove, clear */
+    PionMap *im = (PionMap *)pion_map_new_int(0);
+    assert(pion_map_has(im, (void *)0) == 0);
+    int64_t out = -1;
+    assert(pion_map_try_get(im, (void *)0, &out) == 0);
+    pion_map_set(im, (void *)0, 1234);
+    assert(pion_map_has(im, (void *)0) == 1 && pion_map_get(im, (void *)0) == 1234);
+    assert(pion_map_try_get(im, (void *)0, &out) == 1 && out == 1234);
+    pion_map_set(im, (void *)0, 5678);
+    assert(pion_map_get(im, (void *)0) == 5678 && im->len == 1);
+    for (int64_t i = 1; i <= 40; i++) {
+        pion_map_set(im, (void *)(uintptr_t)i, i * 10);
+    }
+    assert_map_slots_zero_clean(im, 41);
+    assert(pion_map_has(im, (void *)0) == 1 && pion_map_get(im, (void *)0) == 5678);
+    void *ikeys = pion_map_keys(im);
+    int saw_zero = 0;
+    assert(pion_arr_len(ikeys) == 41);
+    for (int64_t i = 0; i < pion_arr_len(ikeys); i++) {
+        if (pion_arr_get(ikeys, i) == 0) saw_zero = 1;
+    }
+    assert(saw_zero == 1);
+    pion_rc_dec(ikeys);
+
+    PionMap *icp = (PionMap *)pion_map_copy(im);
+    assert_map_slots_zero_clean(icp, 41);
+    assert(pion_map_get(icp, (void *)0) == 5678);
+    pion_map_remove(icp, (void *)0);
+    assert(pion_map_has(icp, (void *)0) == 0);
+    assert_map_slots_zero_clean(icp, 40);
+    for (int64_t i = 1; i <= 40; i++) {
+        assert(pion_map_get(icp, (void *)(uintptr_t)i) == i * 10);
+    }
+    /* Remove half to trigger backward-shift deletions, then re-verify key 0 and survivors */
+    for (int64_t i = 2; i <= 40; i += 2) {
+        pion_map_remove(im, (void *)(uintptr_t)i);
+    }
+    assert_map_slots_zero_clean(im, 21);
+    assert(pion_map_get(im, (void *)0) == 5678);
+    pion_map_clear(im);
+    assert_map_slots_zero_clean(im, 0);
+    assert(pion_map_has(im, (void *)0) == 0);
+    pion_rc_dec(icp);
+    pion_rc_dec(im);
+
+    /* 2. String keys of lengths 0..40 with distinct pointers and single-byte diffs */
+    PionMap *sm = (PionMap *)pion_map_new(0);
+    void *empty_a = pion_str_from_cstr("", 0);
+    void *empty_b = pion_str_from_cstr("", 0);
+    pion_map_set(sm, empty_a, 99);
+    assert(pion_map_has(sm, empty_b) == 1 && pion_map_get(sm, empty_b) == 99);
+    char buf[48], mut[48];
+    for (int n = 1; n <= 40; n++) {
+        for (int j = 0; j < n; j++) buf[j] = (char)('a' + ((j + n) % 26));
+        void *ka = pion_str_from_cstr(buf, n);
+        void *kb = pion_str_from_cstr(buf, n);
+        pion_map_set(sm, ka, 1000 + n);
+        assert(pion_map_try_get(sm, kb, &out) == 1 && out == 1000 + n);
+        /* Flip each byte position (covers head, middle, overlapping tail, last byte) */
+        for (int pos = 0; pos < n; pos++) {
+            memcpy(mut, buf, (size_t)n);
+            mut[pos] ^= 1;
+            void *km = pion_str_from_cstr(mut, n);
+            assert(pion_map_has(sm, km) == 0);
+            pion_rc_dec(km);
+        }
+        pion_rc_dec(ka);
+        pion_rc_dec(kb);
+    }
+    assert_map_slots_zero_clean(sm, 41);
+
+    /* 3. Hint invalidation across miss->other-insert->insert, remove, grow, and clear */
+    void *hk = pion_str_from_cstr("hint_missing_12", 15);
+    void *ok = pion_str_from_cstr("hint_other_1234", 15);
+    assert(pion_map_has(sm, hk) == 0);
+    pion_map_set(sm, ok, 777);
+    pion_map_set(sm, hk, 888);
+    assert(pion_map_get(sm, hk) == 888 && pion_map_get(sm, ok) == 777);
+    pion_map_remove(sm, hk);
+    assert(pion_map_has(sm, hk) == 0);
+    pion_map_set(sm, hk, 999);
+    assert(pion_map_get(sm, hk) == 999);
+    /* Force multiple grows and backward-shift wraps */
+    char kbuf[32];
+    for (int i = 0; i < 200; i++) {
+        int l = snprintf(kbuf, sizeof(kbuf), "sym_%04d_abc", i);
+        void *k = pion_str_from_cstr(kbuf, l);
+        pion_map_set(sm, k, i + 1);
+        pion_rc_dec(k);
+    }
+    for (int i = 0; i < 200; i += 3) {
+        int l = snprintf(kbuf, sizeof(kbuf), "sym_%04d_abc", i);
+        void *k = pion_str_from_cstr(kbuf, l);
+        pion_map_remove(sm, k);
+        pion_rc_dec(k);
+    }
+    assert_map_slots_zero_clean(sm, sm->len);
+    for (int i = 0; i < 200; i++) {
+        int l = snprintf(kbuf, sizeof(kbuf), "sym_%04d_abc", i);
+        void *k = pion_str_from_cstr(kbuf, l);
+        int32_t present = pion_map_try_get(sm, k, &out);
+        assert(present == (i % 3 != 0));
+        if (present) assert(out == i + 1);
+        pion_rc_dec(k);
+    }
+    pion_map_clear(sm);
+    assert_map_slots_zero_clean(sm, 0);
+    assert(pion_map_has(sm, empty_b) == 0 && pion_map_has(sm, hk) == 0);
+    pion_rc_dec(hk);
+    pion_rc_dec(ok);
+    pion_rc_dec(empty_a);
+    pion_rc_dec(empty_b);
+    pion_rc_dec(sm);
+    printf("  map nostate/zero-key/byte-eq/wrap/hint edges: OK\n");
 }
 
 extern int32_t pion_cli_read_line_bounded_fp(FILE *fp, int64_t max_bytes,
@@ -19636,6 +19771,7 @@ int main(int argc, char **argv) {
     test_large_vm_reclaim_and_mt(argc, argv);
     test_bytes_new_zero_page_and_dirty_recycle();
     test_arr_new_zero_flag();
+    test_map_nostate_and_edges();
     test_mt_local_map_hint();
     test_mt_arr_drop_map_hint_sibling_finalizer();
     test_mt_ctx_opt_box_and_leaf_dec();
