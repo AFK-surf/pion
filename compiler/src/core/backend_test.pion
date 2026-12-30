@@ -12972,26 +12972,27 @@ test "w1c: flat array 7..16 fields, RC caps, wide reverse, and stack-SRA" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let fn10 = j2_extract_fn(ssa, "function w $pion_fn_use_node10(")
-  // 10-field pure-scalar struct: elem_flags = 80 (stride=80, rc_mask=0), zero heap struct alloc, inline wide reverse
-  assert_true(fn10.contains("call $pion_arr_new(l 0, w 80)"), fn10)
+  // 10-field pure-scalar struct: stack header flags_word = 80<<32 (stride=80, rc_mask=0), zero heap struct alloc, inline wide reverse
+  assert_true(!fn10.contains("call $pion_arr_new(") && pir_test_stack_arr_reg(fn10, "343597383680").length() > 1, fn10)
   assert_true(!fn10.contains("call $pion_alloc") && !fn10.contains("call $pion_box"), fn10)
   assert_true(!fn10.contains("call $pion_arr_reverse"), fn10)
   assert_true(fn10.contains("@frev_out_"), fn10)
-  // 8-field struct with 3 RC fields (slots 1,2,3 -> mask = 2+4+8 = 14): flags = 64 + 14*256 = 3648
+  // 8-field struct with 3 RC fields (slots 1,2,3 -> mask = 2+4+8 = 14): flags_word = 14 | (64<<32) = 274877906958
   let fn8 = j2_extract_fn(ssa, "function w $pion_fn_use_link8(")
-  assert_true(fn8.contains("call $pion_arr_new(l 0, w 3648)"), fn8)
+  assert_true(!fn8.contains("call $pion_arr_new(") && pir_test_stack_arr_reg(fn8, "274877906958").length() > 1, fn8)
   assert_true(fn8.contains("call $pion_arr_reverse("), fn8)
-  // 16-field pure-scalar struct: flags = 128, power-of-2 shift `shl ..., 7`, inline wide reverse
+  // 16-field pure-scalar struct: flags_word = 128<<32 = 549755813888, power-of-2 shift `shl ..., 7`, inline wide reverse
   let fn16 = j2_extract_fn(ssa, "function w $pion_fn_use_big16(")
-  assert_true(fn16.contains("call $pion_arr_new(l 0, w 128)"), fn16)
+  assert_true(!fn16.contains("call $pion_arr_new(") && pir_test_stack_arr_reg(fn16, "549755813888").length() > 1, fn16)
   assert_true(!fn16.contains("call $pion_arr_reverse"), fn16)
   assert_true(fn16.contains("shl ") && fn16.contains(", 7\n"), fn16)
-  // Ineligible structs remain pointer-stored (flags = 1)
+  // Ineligible structs remain pointer-stored (flags_word = 1, stride = 0)
   let fn_inel = j2_extract_fn(ssa, "function w $pion_fn_use_ineligible(")
-  assert_true(!fn_inel.contains("call $pion_arr_new(l 0, w 72)"), fn_inel)
-  assert_true(!fn_inel.contains("call $pion_arr_new(l 0, w 56)"), fn_inel)
-  assert_true(!fn_inel.contains("call $pion_arr_new(l 0, w 48)"), fn_inel)
-  assert_true(!fn_inel.contains("call $pion_arr_new(l 0, w 16)"), fn_inel)
+  assert_true(!fn_inel.contains("call $pion_arr_new(") && pir_test_stack_arr_reg(fn_inel, "1").length() > 1, fn_inel)
+  assert_true(pir_test_stack_arr_reg(fn_inel, "309237645313").length() == 0, fn_inel)
+  assert_true(pir_test_stack_arr_reg(fn_inel, "240518168591").length() == 0, fn_inel)
+  assert_true(pir_test_stack_arr_reg(fn_inel, "206158430208").length() == 0, fn_inel)
+  assert_true(pir_test_stack_arr_reg(fn_inel, "68719476736").length() == 0, fn_inel)
   // Wasm32 codegen & binary emission
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   let wasm_bin = emit_wasm_from_ssa(wasm_ssa)
@@ -14012,13 +14013,15 @@ test "val_struct_only_flat_arrays_ssa_and_identity" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f_plain = j2_extract_fn(ssa, "export function w $pion_fn_mk_plain(")
-  assert_true(f_plain.contains("call $pion_arr_new(l 0, w 1)"), f_plain)
-  assert_true(!f_plain.contains(", w 16)"), f_plain)
-  assert_true(!f_plain.contains(", w 32)"), f_plain)
+  // Non-escaping empty Array[Entry[Int]] / Array[Pair] use stack header (elem_is_obj=1, stride=0)
+  assert_true(!f_plain.contains("call $pion_arr_new(l 0,") && pir_test_stack_arr_reg(f_plain, "1").length() > 1, f_plain)
+  assert_true(pir_test_stack_arr_reg(f_plain, "68719476736").length() == 0, f_plain)
+  assert_true(pir_test_stack_arr_reg(f_plain, "137438953472").length() == 0, f_plain)
   let f_val = j2_extract_fn(ssa, "export function w $pion_fn_mk_val(")
-  assert_true(f_val.contains("call $pion_arr_new(l 0, w 16)"), f_val)
-  assert_true(f_val.contains("call $pion_arr_new(l 0, w 0)"), f_val)
-  assert_true(f_val.contains("call $pion_arr_new(l 0, w 784)"), f_val)
+  // FlatPod -> stride=16 (16<<32), PackedPod -> 0, FlatRc -> rc_mask=3 | (16<<32)
+  assert_true(!f_val.contains("call $pion_arr_new(") && pir_test_stack_arr_reg(f_val, "68719476736").length() > 1, f_val)
+  assert_true(pir_test_stack_arr_reg(f_val, "0").length() > 1, f_val)
+  assert_true(pir_test_stack_arr_reg(f_val, "68719476739").length() > 1, f_val)
 
   // 2. Runtime identity: plain generic RC struct Entry[Int] & pure-scalar Pair preserve physical_equal in Array/FixedArray/ImmArray
   let e0 = PhysEntry::{ a: PhysHandle::{ id: 1 }, b: [10, 20], c: PhysBox::{ tag: 7 }, d: "one" }
@@ -18298,11 +18301,12 @@ test "p1_packed_val_and_compact_arr_ssa" {
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f_arr = j2_extract_fn(ssa, "export function w $pion_fn_arr_strides(")
   assert_true(f_arr.length() > 0, ssa)
-  // Flag -> w 2 (1B), PairB/Rgb/NodeId/Color -> w 4 (4B), Vec2f/(Int,Int) -> w 0 (8B non-obj), PlainNodeId -> w 1 (obj ptr)
-  assert_true(f_arr.contains("call $pion_arr_new(l 0, w 2)"), f_arr)
-  assert_true(f_arr.contains("call $pion_arr_new(l 0, w 4)"), f_arr)
-  assert_true(f_arr.contains("call $pion_arr_new(l 0, w 0)"), f_arr)
-  assert_true(f_arr.contains("call $pion_arr_new(l 0, w 1)"), f_arr)
+  // Flag -> 1<<32 (1B), PairB/Rgb/NodeId/Color -> 4<<32 (4B), Vec2f/(Int,Int) -> 0 (8B non-obj), PlainNodeId -> 1 (obj ptr)
+  assert_true(!f_arr.contains("call $pion_arr_new(") && f_arr.contains("alloc8 64"), f_arr)
+  assert_true(pir_test_stack_arr_reg(f_arr, "4294967296").length() > 1, f_arr)
+  assert_true(pir_test_stack_arr_reg(f_arr, "17179869184").length() > 1, f_arr)
+  assert_true(pir_test_stack_arr_reg(f_arr, "0").length() > 1, f_arr)
+  assert_true(pir_test_stack_arr_reg(f_arr, "1").length() > 1, f_arr)
   let f_eq = j2_extract_fn(ssa, "export function l $pion_fn_pack_and_eq(")
   assert_true(f_eq.length() > 0, ssa)
   // Zero heap allocation and zero RC traffic across packed val struct, Option[NodeId], Result[NodeId, Color], and (Int, Int)

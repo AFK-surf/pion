@@ -708,6 +708,143 @@ fn pir_emit_stack_strbuf_init(g : QbeGen) -> String {
 }
 
 ///|
+fn pir_is_stack_empty_arr_expr(g : QbeGen, ty : Ty, e : LExpr) -> Bool {
+  if g.target_wasm { return false }
+  let el = match subst_ty(ty, g.cur_type_subst) {
+    TArray(e0) => subst_ty(e0, g.cur_type_subst)
+    _ => return false
+  }
+  if ty_has_unresolved(el) || qbe_ty_has_param(el) { return false }
+  match e {
+    LArrayLit(es, rty) => es.length() == 0 && subst_ty(rty, g.cur_type_subst) is TArray(_)
+    LPure("Pion.Array.new", args, rty) => args.length() == 0 && subst_ty(rty, g.cur_type_subst) is TArray(_)
+    LPure("Pion.Array.with_capacity", args, rty) =>
+      args.length() == 1 && (args[0] is LLit("int", "0", _)) && subst_ty(rty, g.cur_type_subst) is TArray(_)
+    _ => false
+  }
+}
+
+///|
+fn pir_emit_stack_empty_arr_init(g : QbeGen, raw_el : Ty) -> (String, Bool) {
+  let el = subst_ty(raw_el, g.cur_type_subst)
+  qbe_need_known_ty(g, "array", TArray(el))
+  let (elem_stride, elem_is_obj, icap) = if qbe_is_u8_array_elem(g, el) {
+    (1, 0, 8)
+  } else if qbe_is_4b_array_elem(g, el) {
+    (4, 0, 2)
+  } else {
+    let fl = qbe_flat_struct_flags(g, el)
+    if fl > 0 {
+      let s = fl & 255
+      (s, fl >> 8, if s <= 8 { 8 / s } else { 0 })
+    } else {
+      (0, if qbe_is_obj_ty(g, el) { 1 } else { 0 }, 1)
+    }
+  }
+  let raw = qbe_tmp(g)
+  g.fn_allocs.write_string("    ")
+  g.fn_allocs.write_string(raw)
+  g.fn_allocs.write_string(" =l alloc8 64\n")
+  let (p_meta, p_drp, a, p_cap, p_flags, p_data) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+  let flags_word : Int64 = elem_is_obj.to_int64() | (elem_stride.to_int64() << 32)
+  // PionHeader: owner_tid=1 (prevents premature freeze on push/extend), local_rc=0,
+  // shared_rc=1, type_tag=PION_TAG_ARRAY(3), flags=PION_FLAG_IMMORTAL(2), drop_fn=NULL.
+  qbe_emit2(g, "storel 1, ", raw)
+  qbe_emit4(g, p_meta, " =l add ", raw, ", 8")
+  qbe_emit2(g, "storel 562962838323201, ", p_meta)
+  qbe_emit4(g, p_drp, " =l add ", raw, ", 16")
+  qbe_emit2(g, "storel 0, ", p_drp)
+  qbe_emit4(g, a, " =l add ", raw, ", 24")
+  qbe_emit2(g, "storel 0, ", a)
+  qbe_emit4(g, p_cap, " =l add ", a, ", 8")
+  qbe_emit4(g, "storel ", icap.to_string(), ", ", p_cap)
+  qbe_emit4(g, p_flags, " =l add ", a, ", 16")
+  qbe_emit4(g, "storel ", flags_word.to_string(), ", ", p_flags)
+  qbe_emit4(g, p_data, " =l add ", a, ", 24")
+  if icap > 0 {
+    let inl = qbe_tmp(g)
+    qbe_emit4(g, inl, " =l add ", a, ", 32")
+    qbe_emit4(g, "storel ", inl, ", ", p_data)
+  } else {
+    qbe_emit2(g, "storel 0, ", p_data)
+  }
+  (a, elem_is_obj != 0)
+}
+
+///|
+fn pir_sarr_escapes_expr(e : LExpr, cands : Map[String, Bool]) -> Unit {
+  if cands.length() == 0 { return }
+  match e {
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
+    LVar(vn, _) => cands.remove(vn)
+    LField(o, _, _, _) | LTupleGet(o, _, _) | LUn(_, o, _) => pir_sarr_escapes_expr(o, cands)
+    LBin(_, l, r, _) => { pir_sarr_escapes_expr(l, cands); pir_sarr_escapes_expr(r, cands) }
+    LIte(c, t, el, _) => { pir_sarr_escapes_expr(c, cands); pir_sarr_escapes_expr(t, cands); pir_sarr_escapes_expr(el, cands) }
+    LPure(pn, args, _) => {
+      let safe0 = args.length() >= 1 && (pn == "Pion.Array.length" || pn == "Pion.Array.is_empty" || pn == "Pion.Array.copy")
+      for i, a in args {
+        if !(safe0 && i == 0 && (a is LVar(_, _))) { pir_sarr_escapes_expr(a, cands) }
+      }
+    }
+    LStruct(_, es, _) | LTuple(es, _) | LCtor(_, _, es, _) | LArrayLit(es, _) => {
+      for ee in es { pir_sarr_escapes_expr(ee, cands) }
+    }
+    LClosure(_, _, caps, body, _, _) => {
+      for cap in caps { cands.remove(cap.0) }
+      pir_sarr_escapes_block(body, cands)
+    }
+  }
+}
+
+///|
+fn pir_sarr_escapes_block(blk : LBlock, cands : Map[String, Bool]) -> Unit {
+  if cands.length() == 0 { return }
+  for st in blk.stmts {
+    if cands.length() == 0 { return }
+    match st {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
+        pir_sarr_escapes_expr(e, cands)
+      LSSetField(root, _, _, _, e) => { cands.remove(root); pir_sarr_escapes_expr(e, cands) }
+      LSCall(_, _, callee, args, mut_outs, _, _) => {
+        for mo in mut_outs { cands.remove(mo) }
+        let bn = match callee {
+          CBuiltin(b) if mut_outs.length() == 0 => b
+          CClosure(ce) => { pir_sarr_escapes_expr(ce, cands); "" }
+          _ => ""
+        }
+        let safe0 = bn == "Pion.Array.push" || bn == "Pion.Array.pop" || bn == "Pion.Array.get" ||
+          bn == "Pion.Array.set" || bn == "Pion.Array.length" || bn == "Pion.Array.is_empty" ||
+          bn == "Pion.Array.clear" || bn == "Pion.Array.truncate" || bn == "Pion.Array.reverse" ||
+          bn == "Pion.Array.swap" || bn == "Pion.Array.insert" || bn == "Pion.Array.remove" ||
+          bn == "Pion.Array.copy" || bn == "Pion.Array.take_imm" || bn == "Pion.Array.sort" ||
+          bn == "Pion.Array.join" || bn == "Pion.Array.contains" || bn == "Pion.Array.index_of" ||
+          bn == "Pion.Array.extend"
+        let safe1 = bn == "Pion.Array.extend" && args.length() == 2
+        for ai, a in args {
+          match a {
+            AVal(LVar(_, _)) if (safe0 && ai == 0) || (safe1 && ai == 1) => ()
+            AVal(ae) => pir_sarr_escapes_expr(ae, cands)
+            AMut(ae) => pir_sarr_escapes_expr(ae, cands)
+          }
+        }
+      }
+      LSIf(c, tb, eb, _, _) => {
+        pir_sarr_escapes_expr(c, cands)
+        pir_sarr_escapes_block(tb, cands)
+        pir_sarr_escapes_block(eb, cands)
+      }
+      LSMatch(sc, _, arms, _, _) => {
+        pir_sarr_escapes_expr(sc, cands)
+        for arm in arms { pir_sarr_escapes_block(arm.body, cands) }
+      }
+      LSLoop(body) => pir_sarr_escapes_block(body, cands)
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
+    }
+  }
+  match blk.tail { Some(te) => pir_sarr_escapes_expr(te, cands); None => () }
+}
+
+///|
 /// Returns true iff `p` binds a variable at the top level (which would alias
 /// the scrutinized stack aggregate pointer itself rather than its fields).
 fn pir_pat_binds_top_var(p : LPat) -> Bool {
@@ -968,14 +1105,21 @@ fn pir_collect_agg_cands_pass1(
   bv_cands : Array[String],
   cand_order : Array[String],
   cand_set : Map[String, Bool],
+  sarr_order : Array[String],
+  sarr_raw : Map[String, Bool],
 ) -> Unit {
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(n, _ty, e) =>
-        if n.length() > 0 && !mut_vars.contains(n) && (pir_can_stack_alloc_agg(g, e) || pir_is_stack_strbuf_expr(g, e)) && !cand_set.contains(n) {
-          cand_set.set(n, true)
-          cand_order.push(n)
+      LSLet(n, ty, e) =>
+        if n.length() > 0 && !mut_vars.contains(n) {
+          if (pir_can_stack_alloc_agg(g, e) || pir_is_stack_strbuf_expr(g, e)) && !cand_set.contains(n) {
+            cand_set.set(n, true)
+            cand_order.push(n)
+          } else if pir_is_stack_empty_arr_expr(g, ty, e) && !sarr_raw.contains(n) {
+            sarr_raw.set(n, true)
+            sarr_order.push(n)
+          }
         }
       LSCall(dest, ty, callee, args, _, is_assign, _) =>
         if !is_assign &&
@@ -1026,8 +1170,8 @@ fn pir_collect_agg_cands_pass1(
             cand_order.push(dest)
           }
         }
-        pir_collect_agg_cands_pass1(g, lg, tb, mut_vars, bv_cands, cand_order, cand_set)
-        pir_collect_agg_cands_pass1(g, lg, eb, mut_vars, bv_cands, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, lg, tb, mut_vars, bv_cands, cand_order, cand_set, sarr_order, sarr_raw)
+        pir_collect_agg_cands_pass1(g, lg, eb, mut_vars, bv_cands, cand_order, cand_set, sarr_order, sarr_raw)
       }
       LSMatch(_, sty, arms, mdest, mty) => {
         if mdest.length() > 0 && !mut_vars.contains(mdest) && !cand_set.contains(mdest) {
@@ -1040,12 +1184,12 @@ fn pir_collect_agg_cands_pass1(
           let pv : Array[String] = []
           qbe_pat_inline_pod_vars(g, arms[j].pat, sty, pv) // stack copies of inline enum fields
           for n in pv { if !mut_vars.contains(n) && !cand_set.contains(n) { cand_set.set(n, true); cand_order.push(n) } }
-          pir_collect_agg_cands_pass1(g, lg, arms[j].body, mut_vars, bv_cands, cand_order, cand_set)
+          pir_collect_agg_cands_pass1(g, lg, arms[j].body, mut_vars, bv_cands, cand_order, cand_set, sarr_order, sarr_raw)
           j = j + 1
         }
       }
       LSLoop(body) =>
-        pir_collect_agg_cands_pass1(g, lg, body, mut_vars, bv_cands, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, lg, body, mut_vars, bv_cands, cand_order, cand_set, sarr_order, sarr_raw)
       _ => ()
     }
     i = i + 1
@@ -1291,14 +1435,22 @@ fn pir_collect_noescape_local_aggs(
   let cand_order : Array[String] = []
   let raw_cands : Map[String, Bool] = Map([])
   let bv_cands : Array[String] = []
-  pir_collect_agg_cands_pass1(g, lg, blk, mut_vars, bv_cands, cand_order, raw_cands)
+  let sarr_order : Array[String] = []
+  let sarr_raw : Map[String, Bool] = Map([])
+  pir_collect_agg_cands_pass1(g, lg, blk, mut_vars, bv_cands, cand_order, raw_cands, sarr_order, sarr_raw)
   qbe_collect_mut_pod_cands(g, blk, mut_vars, excl_mut_pod, mut_var_tys, cand_order, raw_cands)
   if bv_cands.length() > 0 && !pir_arr_borrow_scan_stmts(g, lg, blk.stmts, 0, blk.stmts.length(), blk.tail, "", "", 32, TUnit, "", [], [0, 4096, 0]) {
     for bv in bv_cands { raw_cands.remove(bv) }
   }
-  if raw_cands.length() == 0 { return g.empty_str_bool }
+  if raw_cands.length() == 0 && sarr_raw.length() == 0 { return g.empty_str_bool }
   let def_counts : Map[String, Int] = Map([])
-  pir_count_defs_block(blk, def_counts, raw_cands, false)
+  let def_filter : Map[String, Bool] = if sarr_raw.length() == 0 { raw_cands } else {
+    let m : Map[String, Bool] = Map([])
+    for k in raw_cands.keys() { m.set(k, true) }
+    for k in sarr_raw.keys() { m.set(k, true) }
+    m
+  }
+  pir_count_defs_block(blk, def_counts, def_filter, false)
   let cands : Map[String, Bool] = Map([])
   let active_order : Array[String] = []
   let mut i = 0
@@ -1310,29 +1462,45 @@ fn pir_collect_noescape_local_aggs(
     }
     i = i + 1
   }
-  if active_order.length() == 0 { return g.empty_str_bool }
   let mut out = g.empty_str_bool
-  let escaped : Map[String, Bool] = Map([])
-  if copy_ret {
-    // A sret `Result` function copies `return r` / tail `r` word-wise into `%__sret` (+1 payload).
-    cands.set("", true)
-  }
-  pir_mark_agg_escapes_block(g, lg, blk, cands, escaped, mut_vars, in_ret=copy_ret, ret_ty=ret_ty)
-  qbe_wide_alias_escapes(cands, escaped, mut_vars)
-  i = 0
-  while i < active_order.length() {
-    let aname = active_order[i]
-    if !escaped.contains(aname) {
-      if out.length() == 0 { out = Map([]) }
-      out.set(aname, !escaped.contains(" " + aname)) // `false`: a wide sret buffer narrowed (`qbe_wide_narrow`)
+  if active_order.length() > 0 {
+    let escaped : Map[String, Bool] = Map([])
+    if copy_ret {
+      // A sret `Result` function copies `return r` / tail `r` word-wise into `%__sret` (+1 payload).
+      cands.set("", true)
     }
-    i = i + 1
+    pir_mark_agg_escapes_block(g, lg, blk, cands, escaped, mut_vars, in_ret=copy_ret, ret_ty=ret_ty)
+    qbe_wide_alias_escapes(cands, escaped, mut_vars)
+    i = 0
+    while i < active_order.length() {
+      let aname = active_order[i]
+      if !escaped.contains(aname) {
+        if out.length() == 0 { out = Map([]) }
+        out.set(aname, !escaped.contains(" " + aname)) // `false`: a wide sret buffer narrowed (`qbe_wide_narrow`)
+      }
+      i = i + 1
+    }
+    if out.length() > 0 && copy_ret {
+      let rf : Map[String, Bool] = Map([]); let rd : Map[String, Int] = Map([])
+      for k in cands.keys() { if starts_with_str(k, "!") { rf.set(slice_str(k, 1, k.length()), true) } }
+      if rf.length() > 0 { pir_count_defs_block(blk, rd, rf, true) }
+      for d in rf.keys() { if rd.get(d).unwrap_or(0) == 1 { out.set("!" + d, true) } }
+    }
   }
-  if out.length() > 0 && copy_ret {
-    let rf : Map[String, Bool] = Map([]); let rd : Map[String, Int] = Map([])
-    for k in cands.keys() { if starts_with_str(k, "!") { rf.set(slice_str(k, 1, k.length()), true) } }
-    if rf.length() > 0 { pir_count_defs_block(blk, rd, rf, true) }
-    for d in rf.keys() { if rd.get(d).unwrap_or(0) == 1 { out.set("!" + d, true) } }
+  if sarr_raw.length() > 0 {
+    let sarr_active : Map[String, Bool] = Map([])
+    for n in sarr_order {
+      if !mut_vars.contains(n) && !raw_cands.contains(n) && def_counts.get(n).unwrap_or(0) == 1 {
+        sarr_active.set(n, true)
+      }
+    }
+    if sarr_active.length() > 0 {
+      pir_sarr_escapes_block(blk, sarr_active)
+      for n in sarr_active.keys() {
+        if out.length() == 0 { out = Map([]) }
+        out.set(n, true)
+      }
+    }
   }
   out
 }

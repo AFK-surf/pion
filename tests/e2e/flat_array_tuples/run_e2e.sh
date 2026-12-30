@@ -55,9 +55,19 @@ def body(name):
     m = re.search(r"function [^\n]*\$[^\s(]*%s\([^\n]*\)\s*\{(.*?)\n\}" % re.escape(name), ssa, re.S)
     assert m, "function %s not found" % name
     return m.group(1)
+def has_stack_arr_flags(b, flags_word):
+    lines = b.splitlines()
+    for i in range(2, len(lines) - 1):
+        m = re.match(r" (%t\d+) =l add %t\d+, 16$", lines[i])
+        if m and lines[i - 2].endswith(", 8") and lines[i - 1].startswith(" storel ") and not lines[i - 1].startswith(" storel 562962838323201,"):
+            if lines[i + 1] == f" storel {flags_word}, {m.group(1)}":
+                return True
+    return False
 for fn, flags in (("rc_pairs", 16 + 2 * 256), ("scalar_pairs", 16)):
     b = body(fn)
-    assert "$pion_arr_new(l 0, w %d)" % flags in b, "%s: no flat Array[(..)] (flags %d)" % (fn, flags)
+    stride, rc_mask = flags & 255, flags >> 8
+    flags_word = rc_mask | (stride << 32)
+    assert "call $pion_arr_new(" not in b and "alloc8 64" in b and has_stack_arr_flags(b, flags_word), "%s: no stack flat Array[(..)] (flags_word %d):\n%s" % (fn, flags_word, b)
     assert "$pion_alloc_uninit" not in b and "$pion_box" not in b, "%s still boxes a tuple:\n%s" % (fn, b)
 print("flat_array_tuples SSA: flat flags and 0 tuple boxes ok")
 PY
@@ -89,8 +99,8 @@ PY
   python3 -S - "$TMP_DIR/cache.prof.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))["managed"]
-assert m["alloc_count"] == 404 and m["inuse_count"] == 0, "cache.pion: expected 404 allocations, 0 in use: %s" % m
-print("flat_array_tuples cache: 404 allocs (each fused push evaluated once) ok")
+assert m["alloc_count"] == 402 and m["inuse_count"] == 0, "cache.pion: expected 402 allocations, 0 in use: %s" % m
+print("flat_array_tuples cache: 402 allocs (stack empty arrays, each fused push evaluated once) ok")
 PY
 else
   echo "NOTE: no libpionrt_prof.a; skipping --profile=alloc,rc"
@@ -104,8 +114,17 @@ import re, sys
 ssa = open(sys.argv[1]).read()
 m = re.search(r"function [^\n]*\$[^\s(]*boxed\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
 assert m, "function boxed not found"
-flags = re.findall(r"\$pion_arr_new\(l 0, w (\d+)\)", m.group(1))
-assert flags == ["1", "1"], "boxed(): expected two pointer arrays, got flags %s" % flags
+b = m.group(1)
+assert "call $pion_arr_new(" not in b, "boxed(): unexpected pion_arr_new:\n%s" % b
+lines = b.splitlines()
+flags = []
+for i in range(2, len(lines) - 1):
+    mm = re.match(r" (%t\d+) =l add %t\d+, 16$", lines[i])
+    if mm and lines[i - 2].endswith(", 8") and lines[i - 1].startswith(" storel ") and not lines[i - 1].startswith(" storel 562962838323201,"):
+        fm = re.match(r" storel (\d+), " + re.escape(mm.group(1)) + r"$", lines[i + 1])
+        if fm:
+            flags.append(fm.group(1))
+assert flags == ["1", "1"], "boxed(): expected two stack pointer arrays, got flags %s" % flags
 print("flat_array_tuples SSA: >8-slot and dyn tuples stay boxed ok")
 PY
 "$PIONC" run "$SRC" > "$TMP_DIR/dev.out"
