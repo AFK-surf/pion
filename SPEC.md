@@ -7396,13 +7396,13 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     a `write_atomic` past `RLIMIT_FSIZE` (`ulimit -f` with `SIGXFSZ` ignored: `file_too_large`, nothing left in the directory), `read_file` of a FIFO, and `copy_all` / `remove_all` of a 100-level tree under `ulimit -n 64` (`other`, code `EMFILE`, no descriptor leaked, the copied part kept with its unfinished directories at `0o700`) (POSIX;
     Windows prints a `SKIPPED` line).
 - **`std/rand`**: the operating system's CSPRNG with `libpionrt.a` `+0 B` (`std/rand/csrc/rand_posix.c` for macOS / iOS / Linux / Android, `std/rand/csrc/rand_win.c` for Windows, linked only when `rand` is imported). A package of its own (as in Go and Rust), and with no DLL import of its own on Windows: a program importing `os` + `rand` imports exactly the DLLs of one importing only `os`. Every function takes `World` and fails with an `ioerr::IoError`: `InvalidInput` for a bad argument (code `0`), `Unsupported` when Windows has neither CSPRNG to load, otherwise the OS error's kind, code and text:
-  - `random_bytes(w, n : Int) -> Result[Bytes, IoError]` (`n == 0` → empty, `n < 0` → `InvalidInput`): Linux / Android the `getrandom` syscall (`SYS_getrandom`, flags `0`: blocks only until the kernel pool is first initialized;
+  - `random_bytes(w, n : Int) -> Result[Bytes, IoError]` (`n == 0` → empty, `n < 0` or `n > 2147483631` → `InvalidInput`): Linux / Android the `getrandom` syscall (`SYS_getrandom`, flags `0`: blocks only until the kernel pool is first initialized;
     ≤ 1 MiB per call, `EINTR` / short reads retried), falling back to reading `/dev/urandom` (`O_CLOEXEC`) on `ENOSYS` (kernels before 3.17) or `EPERM` (seccomp);
     macOS / iOS `arc4random_buf` (cannot fail);
     Windows `ProcessPrng` from `bcryptprimitives.dll` (Windows 10+, as Go and Rust use;
     cannot fail), else `RtlGenRandom` (`advapi32!SystemFunction036`, ≤ 1 GiB per call) on older systems — both resolved once at run time with `LoadLibraryExW(…, LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress` (no import-table entry);
     `Err` when neither can be loaded.
-  - `random_hex(w, n_bytes : Int) -> Result[String, IoError]`: `2 * n_bytes` lowercase hex digits (`n_bytes >= 2^30` is `InvalidInput`: the length would overflow `Int`). `random_u64(w) -> Result[UInt64, IoError]`: 8 bytes, big-endian.
+  - `random_hex(w, n_bytes : Int) -> Result[String, IoError]`: `2 * n_bytes` lowercase hex digits (`n_bytes < 0` or `n_bytes > 1073741815` is `InvalidInput`: the result would exceed the container length limit `2147483631`). `random_u64(w) -> Result[UInt64, IoError]`: 8 bytes, big-endian.
     `random_below64(w, n : Int64) -> Result[Int64, IoError]` / `random_below(w, n : Int) -> Result[Int, IoError]`: uniform in `[0, n)` without modulo bias — 64-bit draws below `2^64 mod n` are rejected (OpenBSD `arc4random_uniform`), fewer than half of all draws in the worst case;
     `n <= 0` is `InvalidInput`.
   - Wasm32: as `std/os` — `pion_rand_fill` is a host import the standard bridges do not provide.

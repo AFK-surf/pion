@@ -554,4 +554,8 @@ out:
     return rc;
 }
 
+int32_t pion_dial_test_wait_ms_ceil(int64_t us) {
+    return (int32_t)dial_wait_ms_ceil(us);
+}
+
 #endif /* _WIN32 */

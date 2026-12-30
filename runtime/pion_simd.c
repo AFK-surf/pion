@@ -884,9 +884,9 @@ static PION_SIMD_NOINLINE void *pion_simd_slice(
 }
 
 static PION_SIMD_NOINLINE int32_t pion_dot_i8_scalar(const int8_t *a, const int8_t *b, int32_t n) {
-    int32_t sum = 0;
-    for (int32_t k = 0; k < n; k++) sum += (int32_t)a[k] * (int32_t)b[k];
-    return sum;
+    uint32_t sum = 0;
+    for (int32_t k = 0; k < n; k++) sum += (uint32_t)((int32_t)a[k] * (int32_t)b[k]);
+    return (int32_t)sum;
 }
 
 #if defined(PION_SIMD_NEON) || defined(PION_SIMD_SSE2)
@@ -937,7 +937,7 @@ static PION_SIMD_NOINLINE int32_t pion_dot_i8_sdot(
         k += 16;
     }
     int32_t sum = vaddvq_s32(vaddq_s32(acc0, acc1));
-    if (k < n) sum += pion_dot_i8_scalar(a + k, b + k, n - k);
+    if (k < n) sum = (int32_t)((uint32_t)sum + (uint32_t)pion_dot_i8_scalar(a + k, b + k, n - k));
     return sum;
 }
 
@@ -1009,7 +1009,7 @@ static PION_SIMD_NOINLINE int32_t pion_dot_i8_neon(const int8_t *a, const int8_t
         acc1 = vpadalq_s16(acc1, vmull_s8(vget_high_s8(va), vget_high_s8(vb)));
     }
     int32_t sum = vaddvq_s32(vaddq_s32(acc0, acc1));
-    if (n16 < n) sum += pion_dot_i8_scalar(a + n16, b + n16, n - n16);
+    if (n16 < n) sum = (int32_t)((uint32_t)sum + (uint32_t)pion_dot_i8_scalar(a + n16, b + n16, n - n16));
     return sum;
 }
 
@@ -1115,7 +1115,7 @@ static PION_SIMD_NOINLINE int32_t pion_dot_i8_avx2(
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
     int32_t sum = _mm_cvtsi128_si32(s);
-    if (k < n) sum += pion_dot_i8_scalar(a + k, b + k, n - k);
+    if (k < n) sum = (int32_t)((uint32_t)sum + (uint32_t)pion_dot_i8_scalar(a + k, b + k, n - k));
     return sum;
 }
 
@@ -1191,7 +1191,7 @@ static PION_SIMD_NOINLINE int32_t pion_dot_i8_sse2(
     __m128i s = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4E));
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
     int32_t sum = _mm_cvtsi128_si32(s);
-    if (n16 < n) sum += pion_dot_i8_scalar(a + n16, b + n16, n - n16);
+    if (n16 < n) sum = (int32_t)((uint32_t)sum + (uint32_t)pion_dot_i8_scalar(a + n16, b + n16, n - n16));
     return sum;
 }
 

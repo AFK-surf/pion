@@ -58,13 +58,6 @@ static int64_t net_now_us(void) {
     return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
 }
 
-/* A wait in microseconds as a `poll` timeout, rounded up (never early). */
-static int wait_ms_ceil(int64_t us) {
-    if (us <= 0) return 0;
-    int64_t ms = (us + 999) / 1000;
-    return ms > 0x7fffffff ? 0x7fffffff : (int)ms;
-}
-
 static int net_set_nonblock(int fd, int on) {
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl < 0) return -1;
@@ -252,9 +245,9 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
             break;
         }
         int wait_ms = -1;
-        if (next < n && active < DIAL_MAX_INFLIGHT) wait_ms = wait_ms_ceil(next_start - now);
+        if (next < n && active < DIAL_MAX_INFLIGHT) wait_ms = dial_wait_ms_ceil(next_start - now);
         if (deadline) {
-            int w = wait_ms_ceil(deadline - now);
+            int w = dial_wait_ms_ceil(deadline - now);
             if (wait_ms < 0 || w < wait_ms) wait_ms = w;
         }
         struct pollfd pfd[DIAL_MAX_INFLIGHT];
@@ -419,7 +412,7 @@ int32_t pion_dial_unix_accept(int32_t listen_fd, int32_t timeout_ms,
             pfd.fd = listen_fd;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            int pr = poll(&pfd, 1, wait_ms_ceil(deadline - now));
+            int pr = poll(&pfd, 1, dial_wait_ms_ceil(deadline - now));
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 int e = errno;
@@ -625,7 +618,7 @@ int64_t pion_dial_local_accept(int64_t listener_handle, int32_t timeout_ms,
                          "local_accept timed out after %d ms", (int)timeout_ms);
                 return -1;
             }
-            wait_ms = wait_ms_ceil(deadline - now);
+            wait_ms = dial_wait_ms_ceil(deadline - now);
         }
         struct pollfd pfd;
         pfd.fd = listen_fd;
@@ -729,7 +722,7 @@ int32_t pion_dial_local_read(int64_t conn_handle, void *buf, int32_t max_bytes, 
             pfd.fd = fd;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            int pr = poll(&pfd, 1, wait_ms_ceil(deadline - now));
+            int pr = poll(&pfd, 1, dial_wait_ms_ceil(deadline - now));
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 int e = errno;
