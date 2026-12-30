@@ -2552,6 +2552,7 @@ fn mg_find_taint_in_expr(
       if mg_find_pat(tc, pat, tainted, tainted_locals) is Some(hit) { return Some(hit) }
       mg_find_taint_in_expr(tc, sub, sh, tainted, tainted_locals, deferred)
     }
+    EUnary("await", _, _) if into == 2 && !deferred => mg_find_share(tc, e, sh, tainted, tainted_locals)
     EUnary(_, sub, _) | EField(sub, _, _) | EMove(sub, _) | EAs(sub, _, _) | ENamedArg(_, _, sub, _) | EMutArg(sub, _) =>
     mg_find_taint_in_expr(tc, sub, sh, tainted, tainted_locals, deferred)
     EBinary(op, l, r, sp) => {
@@ -3042,15 +3043,21 @@ fn mg_called_fn(tc : TypeChecker, f : Expr, sp : Span, sh : Map[String, Int]) ->
 }
 
 ///|
+/// Stands for the state in what `mg_find_share` finds at an `.await`.
+let MG_WAITS : String = "await"
+
+///|
 /// Where a function that callbacks of a `Mutex` call shares an object with thread-local state in
 /// `e`, of which only something `Send` is used, or nothing: what such a function is given and returns
 /// is guarded. A call shares what it is given, with state that can hold it, and what one that is given
 /// both can put into the other. So does a value that has both. Reading a `Send` value is fine.
 fn mg_find_share(
-  tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals,
+  tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals, waits~ : Option[Span] = None,
 ) -> Option[(String, Span)] {
   let edges : Array[String] = []
   let (given, info) = match e {
+    // The awaited call is also given what follows, which has all that the function has and was given.
+    EUnary("await", c, dot) => return mg_find_share(tc, c, sh, tainted, tl, waits=Some(dot))
     EIdent(_, _) | EPath(_, _, _) => return None
     EField(o, _, _) | EIs(o, _, _) | ENamedArg(_, _, o, _) | EMutArg(o, _) => return mg_find_share(tc, o, sh, tainted, tl)
     EClosure(_, _, _, sp) => {
@@ -3078,12 +3085,12 @@ fn mg_find_share(
     }
     _ => return mg_find_taint_in_expr(tc, e, sh, tainted, tl, false, as_callee=true)
   }
-  let mut mine = false
+  let mut mine = waits is Some(_)
   let mut theirs : Option[(String, Span)] = None
   // A function value that is called may put what it is given into what it has.
   if e is ECall(f, _, sp) && mg_calls_value(tc, f, sp, sh) {
     theirs = mg_leads_to(tc, f, sh, tainted, tl)
-    mine = theirs is None
+    mine = mine || theirs is None
   }
   let first = if e is EMethodCall(_, _, _, _) { 1 } else { 0 }
   let runs = first == 1 || e is ECall(_, _, _)
@@ -3108,12 +3115,13 @@ fn mg_find_share(
   }
   let targs = tc_call_type_args_get(tc, expr_span(e))
   let part = mg_sharing(tainted, info, targs)
-  if theirs is Some(_) && part.mixes { return theirs }
+  let mut hit = if part.mixes { theirs } else { None }
   // What it returns may have what it was given next to something of that state.
-  if !mg_expr_is_send_ty(tc, e) && mg_sharing(tainted, info, targs, result=true).mixes {
-    if mg_leads_to(tc, e, sh, tainted, tl) is Some(hit) { return Some(hit) }
+  if hit is None && !mg_expr_is_send_ty(tc, e) && mg_sharing(tainted, info, targs, result=true).mixes {
+    hit = mg_leads_to(tc, e, sh, tainted, tl)
   }
-  mg_find_callee(tc, e, sh, part, tl, false)
+  if hit is None { hit = mg_find_callee(tc, e, sh, part, tl, false) }
+  match waits { Some(dot) if hit is Some(_) => Some((MG_WAITS, dot)); _ => hit }
 }
 
 ///|
@@ -3555,14 +3563,20 @@ fn mg_find_moved(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : Mg
 /// Reports `hit`, where the function `e` does that, once.
 fn mg_report_later(tc : TypeChecker, e : Expr, tainted : MgTaint, hit : Option[(String, Span)], moved~ : Bool = false) -> Unit {
   match hit {
-    Some((key, sp)) if !tc_has_diag_at_span_since(tc, 0, sp) =>
+    // What a callback puts in is reported there (`region_out_err`).
+    Some((key, sp)) if !tc_has_diag_at_span_since(tc, 0, sp) && !(key == MG_WAITS && tc_has_diag_at_span_since(tc, 0, expr_span(e))) => {
+      let msg = "this function " + (if moved { "is passed to a `move` parameter (line " } else { "gets into a value guarded by a `Mutex` (line " }) +
+        expr_span(e).line.to_string() + (if moved { "), and may get into a value guarded by a `Mutex` there, to be" } else { "), and is" }) +
+        " called under the lock: "
+      if key == MG_WAITS {
+        async_in_lock_err(tc, sp, msg + "what follows this `.await`", "`.await` of a call that may answer later")
+        return
+      }
       tc_err(
         tc,
         sp,
         "E_NOT_SEND",
-        "this function " + (if moved { "is passed to a `move` parameter (line " } else { "gets into a value guarded by a `Mutex` (line " }) +
-          expr_span(e).line.to_string() + (if moved { "), and may get into a value guarded by a `Mutex` there, to be" } else { "), and is" }) +
-          " called under the lock: here " + (if tainted.in_c {
+        msg + "here " + (if tainted.in_c {
           "C may get a non-Send value with a closure, and use it past the lock" + mg_chain_suffix(tc, tainted.via, key, least=2)
         } else {
           "it may share a non-Send value with `#thread_local` state, past the lock"
@@ -3571,6 +3585,7 @@ fn mg_report_later(tc : TypeChecker, e : Expr, tainted : MgTaint, hit : Option[(
         if tainted.in_c { "value that C may keep" } else { "value that `#thread_local` state may keep or give" },
         if tainted.in_c { MG_C_FIX } else { "store only Send data in that state, or guard it with a `Mutex` too" },
       )
+    }
     _ => ()
   }
 }

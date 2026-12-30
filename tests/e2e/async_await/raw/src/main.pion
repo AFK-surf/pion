@@ -1,0 +1,216 @@
+// Addresses taken from named values and used after waits. Only the value keeps its address
+// good, so in a body that does something `unsafe` every named value lives to the end of its
+// block, whether or not the code after a wait mentions it. `rest` lets go of what is held by
+// nothing and takes that memory for something else. Each function gives the same answer
+// whether its waits are answered at once or later.
+
+struct Gate {
+  late : Bool
+  mut parked : Array[() -> Unit]
+}
+
+fn nap(g : Gate, async k : () -> Unit) -> Unit {
+  if g.late { g.parked.push(k) } else { k() }
+}
+
+fn Gate::run(self : Gate) -> Unit {
+  while self.parked.length() > 0 {
+    let ks = self.parked
+    self.parked = []
+    for k in ks { k() }
+  }
+}
+
+fn make(v : Int) -> Bytes {
+  let b = Bytes::new(48)
+  for i in 0..<48 { b[i] = (v + i).to_byte() }
+  b
+}
+
+fn text(v : String) -> String { v + " and enough more to need memory of its own" }
+
+async fn rest(g : Gate) -> Unit {
+  nap(g).await
+  for i in 0..<8 {
+    black_box(make(200))
+    black_box([200, 201, 202, 203])
+    black_box(text(i.to_string()))
+  }
+}
+
+struct Page {
+  rows : Array[Int]
+  title : String
+}
+
+async fn local(g : Gate) -> Int {
+  let b = make(10)
+  let p = unsafe { bytes_data_ptr(b) }
+  rest(g).await
+  let x = unsafe { ptr_read_u8(p, 1L) }
+  rest(g).await
+  x + unsafe { ptr_read_u8(p, 2L) }
+}
+
+async fn param(g : Gate, b : Bytes) -> Int {
+  let p = unsafe { bytes_data_ptr(b) }
+  rest(g).await
+  unsafe { ptr_read_u8(p, 1L) }
+}
+
+async fn field(g : Gate) -> Int {
+  let page = Page::{ rows: [10, 11, 12, 13], title: text("t") }
+  let (p, t) = unsafe { (array_data_ptr(page.rows), page.title.as_cstr()) }
+  rest(g).await
+  unsafe { ptr_read_i32(p, 4L) + ptr_read_u8(t, 0L) }
+}
+
+fn maybe(v : Int) -> Option[Bytes] { if v > 0 { Some(make(v)) } else { None } }
+
+async fn pattern(g : Gate, v : Int) -> Int {
+  match maybe(v) {
+    Some(b) => {
+      let p = unsafe { bytes_data_ptr(b) }
+      rest(g).await
+      unsafe { ptr_read_u8(p, 1L) }
+    }
+    None => 0
+  }
+}
+
+async fn pair(g : Gate) -> Int {
+  let (b, s) = (make(10), text("s"))
+  let p = unsafe { bytes_data_ptr(b) }
+  let q = unsafe { s.as_cstr() }
+  rest(g).await
+  unsafe { ptr_read_u8(p, 1L) + ptr_read_u8(q, 0L) }
+}
+
+async fn chosen(g : Gate, c : Bool) -> Int {
+  let b = if c {
+    rest(g).await
+    make(10)
+  } else { make(20) }
+  let n = if c { 0 } else {
+    let d = make(30)
+    let q = unsafe { bytes_data_ptr(d) }
+    rest(g).await
+    unsafe { ptr_read_u8(q, 1L) }
+  }
+  let p = unsafe { bytes_data_ptr(b) }
+  rest(g).await
+  n + unsafe { ptr_read_u8(p, 1L) }
+}
+
+async fn rounds(g : Gate) -> Int {
+  let mut sum = 0
+  for i in 0..<5 {
+    let b = make(10 * i)
+    let p = unsafe { bytes_data_ptr(b) }
+    if i == 1 { continue }
+    rest(g).await
+    if i == 3 {
+      sum = sum + unsafe { ptr_read_u8(p, 3L) }
+      break
+    }
+    sum = sum + unsafe { ptr_read_u8(p, 1L) }
+  }
+  sum
+}
+
+fn address(b : Bytes) -> Ptr { unsafe { bytes_data_ptr(b) } }
+
+// The address comes from a function, so nothing here says what it leads into.
+async fn helper(g : Gate) -> Int {
+  let b = make(10)
+  let p = address(b)
+  rest(g).await
+  unsafe { ptr_read_u8(p, 1L) }
+}
+
+unsafe async fn read_later(g : Gate, p : Ptr, at : Int64) -> Int {
+  rest(g).await
+  ptr_read_u8(p, at)
+}
+
+// Nothing is left to do after the wait.
+async fn last(g : Gate, b : Bytes) -> Int { unsafe { read_later(g, bytes_data_ptr(b), 1L).await } }
+
+struct Addr { p : Ptr }
+
+fn addr(b : Bytes) -> Addr { Addr::{ p: unsafe { bytes_data_ptr(b) } } }
+
+fn Addr::read(self : Addr, at : Int64) -> Int { unsafe { ptr_read_u8(self.p, at) } }
+
+// All that is `unsafe` is in the functions it calls: that it is declared so is enough.
+unsafe async fn declared(g : Gate) -> Int {
+  let b = make(10)
+  let p = addr(b)
+  rest(g).await
+  p.read(1L)
+}
+
+async fn literal(g : Gate) -> Int {
+  let b = make(10)
+  let p = unsafe { bytes_data_ptr(b) }
+  (fn(k : (Int) -> Unit) { rest(g, fn() { k(unsafe { ptr_read_u8(p, 1L) }) }) }).await
+}
+
+// The closure is gone once it waits, and `b` is a name of the function around it.
+fn closure(g : Gate, k : (Int) -> Unit) -> Unit {
+  let b = make(10)
+  let read = async fn() -> Int {
+    let p = unsafe { bytes_data_ptr(b) }
+    rest(g).await
+    let again = async fn(at : Int64) -> Int {
+      let c = make(30)
+      let q = unsafe { bytes_data_ptr(c) }
+      rest(g).await
+      unsafe { ptr_read_u8(p, at) + ptr_read_u8(q, at) }
+    }
+    again(1L).await + again(2L).await
+  }
+  read(k)
+}
+
+async fn generic[T](g : Gate, make_one : () -> Array[T], at : Int64) -> Int {
+  let xs = make_one()
+  let p = unsafe { array_data_ptr(xs) }
+  rest(g).await
+  unsafe { ptr_read_i32(p, at) }
+}
+
+fn main(world : World) -> Unit {
+  for late in [false, true] {
+    let g = Gate::{ late, parked: [] }
+    let show = fn(name : String) -> ((Int) -> Unit) { fn(n) { io_println(world, name + " " + n.to_string()) } }
+    local(g, show("local"))
+    g.run()
+    param(g, make(10), show("param"))
+    g.run()
+    field(g, show("field"))
+    g.run()
+    pattern(g, 10, show("pattern"))
+    g.run()
+    pair(g, show("pair"))
+    g.run()
+    chosen(g, true, show("chosen"))
+    g.run()
+    chosen(g, false, show("chosen"))
+    g.run()
+    rounds(g, show("rounds"))
+    g.run()
+    helper(g, show("helper"))
+    g.run()
+    last(g, make(10), show("last"))
+    g.run()
+    unsafe { declared(g, show("declared")) }
+    g.run()
+    literal(g, show("literal"))
+    g.run()
+    closure(g, show("closure"))
+    g.run()
+    generic(g, fn() { [10, 11, 12, 13] }, 4L, show("generic"))
+    g.run()
+  }
+}

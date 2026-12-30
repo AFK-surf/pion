@@ -1,0 +1,371 @@
+/// Async code in a package that has never heard of `Strong` or `Weak`: a named closure,
+/// `dyn` value, or value holding one still lives to the end of its block.
+
+pub struct Timer {
+  mut parked : Array[() -> Unit]
+  later : Bool
+}
+
+pub fn Timer::new(later : Bool) -> Timer {
+  Timer::{ parked: [], later }
+}
+
+pub fn Timer::nap(self : Timer, async k : () -> Unit) -> Unit {
+  if self.later { self.parked.push(k) } else { k() }
+}
+
+pub fn Timer::run(self : Timer) -> Unit {
+  while self.parked.length() > 0 {
+    let k = self.parked.remove(0)
+    k()
+  }
+}
+
+pub trait Reader {
+  fn read(self : Self) -> Int
+}
+
+pub struct Named {
+  name : String
+  get : () -> Int
+}
+
+pub async fn closure(t : Timer, _f : () -> Int, check : () -> Bool) -> Bool {
+  t.nap().await
+  check()
+}
+
+pub async fn object(t : Timer, _d : dyn Reader, check : () -> Bool) -> Bool {
+  t.nap().await
+  check()
+}
+
+pub async fn field(t : Timer, _n : Option[Named], check : () -> Bool) -> Bool {
+  t.nap().await
+  check()
+}
+
+pub async fn generic[T](t : Timer, _x : T, check : () -> Bool) -> Bool {
+  t.nap().await
+  check()
+}
+
+// `generic` with a closure or `dyn` value that this package puts in it
+pub async fn generic_closure(t : Timer, f : () -> Int, check : () -> Bool) -> Bool {
+  generic(t, f, check).await
+}
+
+pub async fn generic_object(t : Timer, d : dyn Reader, check : () -> Bool) -> Bool {
+  generic(t, d, check).await
+}
+
+/// Nothing mentions `_f` after it is made, and no wait follows it in its block.
+pub async fn made(t : Timer, mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  t.nap().await
+  let _f = mk()
+  check()
+}
+
+pub async fn made_in_branch(t : Timer, mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  t.nap().await
+  if t.later || check() || !check() {
+    let _f = mk()
+    if !check() { return false }
+  }
+  true
+}
+
+pub async fn matched(t : Timer, mk : () -> Option[() -> Int], check : () -> Bool) -> Bool {
+  match mk() {
+    Some(_f) => {
+      t.nap().await
+      check()
+    }
+    None => false
+  }
+}
+
+/// In the block of `f`, and two waits after it.
+pub async fn in_block(t : Timer, mk : () -> (() -> Int), check : () -> Bool) -> (Bool, Bool) {
+  let mut inside = false
+  {
+    let _f = mk()
+    t.nap().await
+    inside = check()
+  }
+  t.nap().await
+  t.nap().await
+  (inside, check())
+}
+
+// Small enough for a release build to take apart where they are called.
+async fn small(_f : () -> Int, check : () -> Bool) -> Bool {
+  check()
+}
+
+fn plain(_f : () -> Int, check : () -> Bool) -> Bool {
+  check()
+}
+
+pub async fn calls_small(mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  small(mk(), check).await
+}
+
+pub async fn loops_small(mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  let mut r = false
+  for _ in 0..<1 {
+    r = small(mk(), check).await
+  }
+  r
+}
+
+pub async fn calls_plain(mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  plain(mk(), check)
+}
+
+pub async fn calls_closure(mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  let g = fn(_f : () -> Int) -> Bool { check() }
+  g(mk())
+}
+
+/// `small` keeps its parameter in whatever calls it.
+pub fn hands_to_small(mk : () -> (() -> Int), check : () -> Bool, k : (Bool) -> Unit) -> Unit {
+  small(mk(), check, k)
+}
+
+fn has_local(mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  let _f = mk()
+  check()
+}
+
+/// What a plain function or closure binds is not the caller's: the same with and without
+/// `--release` while it runs (as in `has_local` itself), and gone after it.
+pub async fn calls_has_local(mk : () -> (() -> Int), check : () -> Bool) -> (Bool, Bool) {
+  let inside = has_local(mk, check)
+  (inside, check())
+}
+
+pub async fn calls_closure_with_local(mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  let g = fn() -> Bool {
+    let _f = mk()
+    check() || !check()
+  }
+  g() && !check()
+}
+
+/// Nothing uses what `mk` gives: it is gone after its statement.
+pub async fn ignored(mk : () -> (() -> Int), check : () -> Bool) -> (Bool, Bool) {
+  mk()
+  let first = check()
+  mk()
+  (first, check())
+}
+
+pub async fn ignored_in_closure(mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  let g = fn() -> Bool {
+    mk()
+    check()
+  }
+  g()
+}
+
+/// Where a function also lies while a name holds it, until all of them hold others.
+pub struct Places {
+  mut f : () -> Int
+  xs : Array[() -> Int]
+  ps : Array[(Int, () -> Int)]
+  mut o : Option[() -> Int]
+  make : () -> (() -> Int)
+}
+
+pub fn Places::new(make : () -> (() -> Int)) -> Places {
+  let f = make()
+  Places::{ f, xs: [f], ps: [(1, f)], o: Some(f), make }
+}
+
+fn Places::get(self : Places) -> () -> Int { self.f }
+
+fn Places::find(self : Places) -> Option[() -> Int] { self.o }
+
+fn Places::clear(self : Places) -> Unit {
+  let make = self.make
+  self.f = make()
+  self.xs.clear()
+  self.ps.clear()
+  self.o = None
+}
+
+/// An array that is the only place left.
+pub fn Places::taken(self : Places) -> Array[() -> Int] {
+  let xs = self.xs.copy()
+  self.clear()
+  xs
+}
+
+pub async fn from_field(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  let _s = p.f
+  p.clear()
+  check()
+}
+
+fn glance[T](_x : T) -> Unit { () }
+
+pub async fn from_element(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  let s = p.xs[0]
+  glance(s)
+  p.clear()
+  check()
+}
+
+pub async fn from_generic[T](t : Timer, xs : Array[T], check : () -> Bool) -> Bool {
+  t.nap().await
+  let x = xs[0]
+  xs.push(x)
+  xs.clear()
+  check()
+}
+
+pub async fn from_pair(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  let e = p.ps[0]
+  p.clear()
+  e.0 == 1 && check()
+}
+
+pub async fn from_each(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  for e in p.ps {
+    p.clear()
+    return e.0 == 1 && check()
+  }
+  false
+}
+
+pub async fn from_match(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  match p.o {
+    Some(_s) => {
+      p.clear()
+      check()
+    }
+    None => false
+  }
+}
+
+/// What a pattern takes out of a variable that holds something else by then: taken apart,
+/// given away, and used for the last time under a lock.
+pub async fn from_variable(t : Timer, mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  t.nap().await
+  let mut o = Some(Some(mk()))
+  match o {
+    Some(s) => {
+      o = None
+      match s {
+        Some(_) => ()
+        None => ()
+      }
+      check()
+    }
+    None => false
+  }
+}
+
+pub async fn from_variable_handed_on(t : Timer, mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  t.nap().await
+  let mut o = Some(mk())
+  let xs : Array[() -> Int] = []
+  while o is Some(s) {
+    o = None
+    xs.push(s)
+    xs.clear()
+    return check()
+  }
+  false
+}
+
+pub async fn from_variable_locked(t : Timer, mk : () -> (() -> Int), check : () -> Bool) -> Bool {
+  t.nap().await
+  let m = Mutex::new(0)
+  let mut o = Some(mk())
+  guard o is Some(s) else { return false }
+  o = None
+  m.with_lock(fn(n) { n + s() })
+  check()
+}
+
+/// The last use of `o` takes it apart.
+pub async fn matched_name(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  let o = p.find()
+  p.clear()
+  match o {
+    Some(_) => ()
+    None => ()
+  }
+  check()
+}
+
+/// The last use of `s` gives it away.
+pub async fn handed_on(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  let s = p.f
+  p.xs.push(s)
+  p.clear()
+  check()
+}
+
+pub async fn handed_to_variable(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  let s = p.f
+  let mut o = Some(s)
+  p.clear()
+  o = None
+  o is None && check()
+}
+
+/// Nothing reads the function in `s`, and there is no wait to keep it.
+pub async fn in_tuple(p : Places, check : () -> Bool) -> Bool {
+  let s = (p.get(), 1)
+  let u = (s, 2)
+  let (_, n) = u
+  p.clear()
+  n == 2 && check()
+}
+
+/// A block of more statements than code generation looks through one by one.
+pub async fn in_long_block(t : Timer, p : Places, check : () -> Bool) -> Bool {
+  t.nap().await
+  let s = p.f
+  let a = p.xs.length()
+  let text = black_box(a.to_string())
+  let b = a + 1
+  let c = black_box(b)
+  let d = black_box(c)
+  let e = black_box(d)
+  let f = black_box(e)
+  let g = black_box(f)
+  let h = black_box(g)
+  let i = black_box(h)
+  let j = black_box(i)
+  let k = black_box(j)
+  let l = black_box(k)
+  let m = black_box(l)
+  let n = black_box(m)
+  p.xs.push(s)
+  p.clear()
+  let r = check()
+  r && n == b && text == "1"
+}
+
+/// The names of an `async` closure, wherever it is written.
+pub fn in_async_closure(t : Timer, p : Places, check : () -> Bool, k : (Bool) -> Unit) -> Unit {
+  let f = async fn() -> Bool {
+    t.nap().await
+    let e = p.ps[0]
+    p.clear()
+    e.0 == 1 && check()
+  }
+  f(k)
+}

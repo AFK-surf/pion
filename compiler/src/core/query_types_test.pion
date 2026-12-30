@@ -1139,3 +1139,38 @@ test "builtin method arity: signature count, recovery spans and no speculative e
   assert_eq(ds[1].col, sp.col)
   assert_true(ds[1].fixit.contains(".load()"), ds[1].fixit)
 }
+
+///|
+test "query_types: async callbacks" {
+  let src =
+    "fn wait(n : Int, async k : (Int) -> Unit) -> Unit { k(n) }\n" +
+    "trait Load { async fn load(self : Self, n : Int) -> Int }\n" +
+    "async fn run(n : Int) -> Int {\n" +
+    "  let g = async fn(x : Int) -> Int { wait(x).await }\n" +
+    "  let a = g(n).await\n" +
+    "  let b = (fn(kk) { wait(a, kk) }).await\n" +
+    "  a + b\n" +
+    "}\n" +
+    "pub unsafe async fn raw(n : Int) -> Int { n }\n"
+  let (cr, col, json) = qt_test_run(src)
+  assert_true(cr.diagnostics.length() == 0, json)
+  assert_true(!str_contains(json, ASYNC_K), json)
+  assert_true(!str_contains(json, "<error>"), json)
+  // `async k` is found at `k`.
+  match qt_test_find_bind(col, src, "k", "param") {
+    Some(b) => assert_eq(ty_to_string(b.rec.ty), "(Int) -> Unit")
+    None => assert_true(false, json)
+  }
+  match qt_test_find_bind(col, src, "kk", "closure_param") {
+    Some(b) => assert_eq(ty_to_string(b.rec.ty), "(Int) -> Unit")
+    None => assert_true(false, json)
+  }
+  assert_true(qt_test_find_bind(col, src, "x", "closure_param") is Some(_), json)
+  // Signatures read as written.
+  let defs = query_defs_json(cr.pkg)
+  assert_true(!str_contains(defs, ASYNC_K), defs)
+  assert_true(str_contains(defs, "async fn run(n: Int) -> Int\""), defs)
+  assert_true(str_contains(defs, "\"unsafe async fn raw(n: Int) -> Int\""), defs)
+  assert_true(str_contains(defs, "fn wait(n: Int, async k: (Int) -> Unit) -> Unit\""), defs)
+  assert_true(str_contains(defs, "trait Load { async load(self: Self, n: Int) -> Int }"), defs)
+}

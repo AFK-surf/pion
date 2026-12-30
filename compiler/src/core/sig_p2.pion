@@ -1372,6 +1372,7 @@ fn sig_feff_infer_expr_ty(
         None => ""
       }
     EAs(_, te, _) => sig_feff_ty_name(te, tparams)
+    EUnary("await", _, _) => ""
     EUnary(op, inner, _) =>
       if op == "!" {
         "Bool"
@@ -1862,7 +1863,7 @@ fn sig_compute_borrow_effect_with_acc(
 ) -> SigFnEffect {
   let mut pi = 0
   while pi < fd.params.length() {
-    if fd.params[pi].is_into {
+    if fd.params[pi].is_into || fd.params[pi].async_k == 2 {
       return sig_feff_opaque()
     }
     pi = pi + 1
@@ -2360,6 +2361,8 @@ fn sig_feff_noesc_scan_expr(
       }
     }
     EClosure(cparams, _, cbody, _) => {
+      // (what follows a wait in an async one outlives the call)
+      if async_k_index(cparams) >= 0 { for c in clo_captures(cparams, cbody) { sig_feff_noesc_escape(active, x, c.name, masks) } }
       let mut clo_act = active
       let mut pi = 0
       while pi < cparams.length() {
@@ -2623,7 +2626,7 @@ fn sig_feff_noesc_masks_x(
   known : Map[String, FnDecl],
 ) -> (Int64, Int64, Array[NoescSite]) {
   let np = if fd.params.length() < 62 { fd.params.length() } else { 62 }
-  if np == 0 { return (0L, 0L, []) }
+  if np == 0 || async_k_index(fd.params) >= 0 { return (0L, 0L, []) }
   let mut agg_cand : Int64 = 0L
   let mut clo_cand : Int64 = 0L
   let mut pi = 0
@@ -4246,7 +4249,7 @@ fn generic_body_mark_line(digest : String) -> String {
 /// text (`emit_file_stub_with_syms`, nothing pruned) of `f`'s generic
 /// functions and of every `impl` that is generic or has a generic method,
 /// bodies included, with the positions code generation writes
-/// (`stub_write_loc`: `panic` / `abort` / `debug_assert`, default arguments,
+/// (`stub_write_loc`: `panic` / `abort` / `debug_assert` / `.await`, default arguments,
 /// declaration and closure symbols) as line-only `/*@loc N*/` marks. The file path
 /// never enters it (the unit's path is keyed beside it), so a cached `.sig`
 /// shared by source hash carries the same digest wherever the file lives.
@@ -5750,7 +5753,7 @@ fn stub_loc_disabled() -> StubLocCtx {
 ///|
 /// Writes the `/*@loc*/` directive of `sp`. Callers mark the nodes whose
 /// position non-`--profile` code generation can write (`panic` / `abort` /
-/// `debug_assert`).
+/// `debug_assert` / `.await`).
 /// Of the positions an importer takes from a stub into its code, code generation
 /// (`qbe_resolve_loc`) is the only reader and stops with `E_INTERNAL_STUB_LOC`
 /// on a stub node it needs without one. (Positions a package writes from its own
@@ -5864,6 +5867,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
         sb.write_string(")")
       }
     }
+    EUnary("await", inner, sp) => stub_write_await(sb, loc, inner, sp)
     EUnary(op, inner, _) => {
       sb.write_string("(")
       sb.write_string(op)
@@ -6096,7 +6100,8 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
         if params[i].is_mut {
           sb.write_string("mut ")
         }
-        sb.write_string(params[i].name)
+        if params[i].async_k != 0 { sb.write_string("async ") }
+        sb.write_string(if params[i].async_k == 2 { "_" } else { params[i].name })
         match params[i].ty {
           TyMissing(_) => ()
           _ => {
@@ -6993,6 +6998,7 @@ fn emit_file_stub_with_syms(
         if ed.derive_eq {
           sb.write_string("#derive(Eq)\n")
         }
+        if ed.is_try { sb.write_string("#try\n") }
         let dx = derive_ext_text(ed.derive_json, ed.derive_show, false)
         if dx.length() > 0 {
           sb.write_string(dx)

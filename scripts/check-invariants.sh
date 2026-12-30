@@ -111,6 +111,7 @@ HOTSPOT_LIMITS = {
     "cli/xz.pion": 760,
     "core/agg_fresh*.pion": 920,
     "core/arr_fastpath.pion": 540,
+    "core/async*.pion": 2350,
     "core/body_skip.pion": 350,
     "core/borrow*.pion": 4750,
     "core/call_unique.pion": 2400,
@@ -811,7 +812,9 @@ BODY_READS = {
     "check": {"mg_find_mut_globals": 4, "tc_check_mut_globals_concurrency": 4, "mg_check_boundary_decls": 4,
               "flat_body_returns_fresh": 1, "flat_body_preserves_param": 1,
               "uc_bound": 1, "uc_defer_fresh": 1, "uc_fn_fresh_why": 1, "agg_moves_let_go": 1, "uc_param_flow": 1, "uc_writes": 1,
-              "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1, "decl_codes": 3},
+              "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1, "decl_codes": 3,
+              # (its own function's, as it is checked)
+              "check_async_decl": 2},
     # `body_skip.pion`: the way to a body that was left out, and the row it is left out by,
     # which follows from the text of its file.
     "door": {"body_at": 5, "body_size": 3, "body_row": 1, "body_may_skip": 3, "bodies_read": 2},

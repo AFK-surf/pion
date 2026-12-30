@@ -1114,6 +1114,7 @@ fn tc_display_diag_str(tc : TypeChecker, s0 : String) -> String {
 
 ///|
 fn tc_err_non_place_assign(tc : TypeChecker, lhs : Expr) -> Unit {
+  if lhs is EUnary("await", _, _) && tc.diagnostics.length() > 0 && tc.diagnostics[tc.diagnostics.length() - 1].code == "E_ASYNC" { return }
   tc_err(
     tc,
     expr_span(lhs),
@@ -1145,6 +1146,7 @@ fn tc_err(
     )
     return
   }
+  if tc.callback_guess.length() > 0 && message.starts_with("argument ") && missed_await_by_type(tc, span, found) { return }
   let lost = if code == "E_NOT_SEND" && message.ends_with(": value may be aliased") && !fixit.contains(" may be reachable elsewhere: ") {
     tc_lost_reason(tc)
   } else {
@@ -6420,6 +6422,13 @@ fn join_strs(items : Array[String], sep : String) -> String {
 }
 
 ///|
+/// Defines a name bound to a part of a value, by a pattern or `let (a, b) = ...`.
+fn tc_define_part(tc : TypeChecker, env : Env, name : String, ty : Ty, line : Int) -> Unit {
+  if ty_holds_scope(ty) { tc.scope_live = true }
+  env_define_line(env, name, ty, false, line)
+}
+
+///|
 fn bind_pattern(
   tc : TypeChecker,
   env : Env,
@@ -6429,7 +6438,7 @@ fn bind_pattern(
   match pat {
     PWild(_) => ()
     PIdent(name, psp) => {
-      env_define_line(env, name, scrut_ty, false, psp.line)
+      tc_define_part(tc, env, name, scrut_ty, psp.line)
       if env.track_unique && env.pat_bind_fresh {
         env_set_fresh(env, name)
         match env.uc {
@@ -7050,14 +7059,16 @@ fn check_stmts_ex(
         }
       _ => {
         env.in_bench_top = is_bench_top_list
+        let mut tail_waited : Option[String] = None
         let tail_local_u = if env.track_unique && is_last && tail_used {
           match stmts[i] {
-            SExpr(EIdent(tn, _), _) =>
+            SExpr(EIdent(tn, tn_sp), _) =>
               if env_binding_depth(env, tn) >= env_depth(env) - 1 {
                 match env_lookup(env, tn) {
                   Some(tb) => {
                     uc_settle(tc, env, tb)
-                    tb.is_unique && tb.uniq_pre_inv == 0
+                    tail_waited = wait_lost_of(tc, env, tb, tn_sp)
+                    tb.is_unique && tb.uniq_pre_inv == 0 && unwaited_since_bound(tc, env, tn_sp)
                   }
                   None => false
                 }
@@ -7072,6 +7083,8 @@ fn check_stmts_ex(
         last_ty = check_stmt(tc, env, stmts[i], exp, soft_exp=is_last && tail_used && soft_exp, soft_pair=is_last && tail_used && soft_pair)
         if tail_local_u {
           env.last_expr_fresh = true
+        } else if tail_waited is Some(_) {
+          wait_set_lost(env, tail_waited)
         }
       }
     }
@@ -7100,7 +7113,7 @@ fn check_stmts_ex(
         SExpr(_, _) =>
           match last_ty {
             TUnit | TError | TNever => ()
-            TResult(_, _) => {
+            _ if last_ty is TResult(_, _) || try_enum(tc, last_ty) is Some(_) => {
               if tail_used {
                 check_unhandled_result(tc, env, stmts[stmts.length() - 1], last_ty)
               }
@@ -7364,7 +7377,7 @@ fn tc_record_pending_gcall(
     type_params: decl.type_params,
     sig_required: sig_req,
     masked_by_arg: masked,
-    ty: TFn(param_tys, ret_ty),
+    ty: if is_value { TFn(param_tys, ret_ty) } else { fn_ty_as_written(decl.params, param_tys, ret_ty) },
     is_value,
     around: None,
     edit: "",
@@ -7389,6 +7402,7 @@ fn tc_mark_gcall_err(tc : TypeChecker, e : Expr) -> Unit {
   match e {
     ECall(_, _, sp) | EMethodCall(_, _, _, sp) =>
       tc_let_infer_set(tc, sp, LI_TAG_GCALL_ERR, TError)
+    EUnary("await", x, _) => tc_mark_gcall_err(tc, x)
     EBlock(stmts, _) =>
       if stmts.length() > 0 {
         match stmts[stmts.length() - 1] {
@@ -7442,6 +7456,8 @@ fn resolve_unres_closures(tc : TypeChecker) -> Unit {
             pi = pi + 1
           }
           match bad_param {
+            Some(TFn(rs, _)) if pi == ps.length() && tc.async_lets.contains(ck) =>
+              tc_err(tc, sp, "E_MISSING_TYPE", "cannot infer what this async closure returns (`" + tc_fmt_open_opt_ty(rs[0]) + "`)", "concrete return type", tc_fmt_open_opt_ty(rs[0]), "write it: `async fn(...) -> R { ... }`")
             Some(bp) =>
               tc_err(
                 tc,
@@ -7688,6 +7704,8 @@ fn tc_ty_as_written(tc : TypeChecker, ty : Ty, around : Array[String], sp : Span
 /// The type that what is written as `te` is taken to be (`as_if.pion`). It stays as it is if that would be another one where it is
 /// written, within the type parameters `around`.
 fn tc_ty_as_if(tc : TypeChecker, te : TypeExpr, around : Array[String]) -> Option[Ty] {
+  // Of a part of a function type only that is asked for which an `async` callback takes (`p_async_sig`).
+  if te is TyFn(takes, gives, _) && takes.length() < 2 && tc_ty_as_if(tc, if takes.is_empty() { gives } else { takes[0] }, around) is Some(t) { return Some(async_k_ty(t)) }
   let (tys, sp) = (tc.as_if?, type_expr_span(te))
   let ty = tys.get(span_key(sp))?
   let whole = ty_default_holes(ty_part_as(ty, ty_like_none(), TInt))
@@ -8225,7 +8243,7 @@ fn infer_init_accepts_hint(tc : TypeChecker, init : Expr, t : Ty) -> Bool {
         TStruct(en, _) => sname == "" || infer_resolve_struct_canon(tc, sname) == en
         _ => false
       }
-    ECall(_, _, _) | EMethodCall(_, _, _, _) | EDotVariant(_, _, _) | EArrayLit(_, _) | ETuple(_, _) =>
+    ECall(_, _, _) | EMethodCall(_, _, _, _) | EDotVariant(_, _, _) | EArrayLit(_, _) | ETuple(_, _) | EUnary("await", _, _) =>
       true
     _ => false
   }
@@ -8242,7 +8260,8 @@ fn infer_init_can_accept_any_hint(init : Expr) -> Bool {
     | EMethodCall(_, _, _, _)
     | EDotVariant(_, _, _)
     | EArrayLit(_, _)
-    | ETuple(_, _) => true
+    | ETuple(_, _)
+    | EUnary("await", _, _) => true
     EBlock(stmts, _) =>
       if stmts.length() > 0 {
         match stmts[stmts.length() - 1] {
@@ -8776,6 +8795,7 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
       let key = span_idx_lookup_base(tc.span_idx, b.decl_span)
       if b.decl_span.line > 0 && key >= 0L && tc.infer_pending.contains(key) && ty_compat(b.ty, new_ty) {
         let new_ty = tc_check_scope_local(tc, new_ty, b.is_mut, b.decl_span, name)
+        if ty_holds_scope(new_ty) && env.waits is Some(w) && w.untyped.get(key) is Some(at) { err_scope_at_await(tc, at, b, new_ty) }
         check_shared_containers_in_ty(tc, new_ty, b.decl_span, Map([]))
         tc_check_late_map_key(tc, env, new_ty, b.decl_span)
         tc.infer_pending.remove(key)
@@ -9522,22 +9542,30 @@ fn ty_contains_never(t : Ty) -> Bool {
 }
 
 ///|
+/// Whether a value of the type `t` is to be looked at: it may hold a failure.
+fn ty_may_fail(tc : TypeChecker, t : Ty) -> Bool { t is TResult(_, _) || try_enum(tc, t) is Some(_) }
+
+///|
 fn check_unhandled_result(tc : TypeChecker, env : Env, stmt : Stmt, ty : Ty) -> Unit {
-  if stmt is SExpr(e, sp) && ty is TResult(ok, _) {
-    tc_err_unhandled(tc, env, sp, e, ok, ty, "let _ = ...")
-    let mut lacks = false
+  if stmt is SExpr(e, sp) && ty_may_fail(tc, ty) {
+    tc_err_unhandled(tc, env, sp, e, ty, "let _ = ...")
+    let mut lacks = !(ty is TResult(_, _))
     for s in tc_last_sources(tc, sp).unwrap_or([]) { lacks = lacks || s.kind is SrcTry }
     if !lacks { tc_add_edit(tc, text_edit_insert_maybe(sp, 0, "let _ = ")) }
   }
 }
 
 ///|
-/// The `Result` that `e` gives, a `ty`, holds an error, or an `ok`, and nothing looks at it.
-fn tc_err_unhandled(tc : TypeChecker, env : Env, at : Span, e : Expr, ok : Ty, ty : Ty, drop : String) -> Unit {
+/// `e`, a `ty`, holds an error, or what it is to give, and nothing looks at it. A `#try` enum may say that the work was
+/// interrupted, too: to `drop` that is not offered.
+fn tc_err_unhandled(tc : TypeChecker, env : Env, at : Span, e : Expr, ty : Ty, drop : String) -> Unit {
   let found = ty_to_string(ty)
-  tc_err(tc, at, "E_UNHANDLED_RESULT", "value of type `" + found + "` is silently discarded", "handled Result", found,
-    "handle it with `match`, or drop the error with `" + drop + "`")
-  tc_sources(tc, env, e, ok, had=ty)
+  let (what, fix) = match ty {
+    TEnum(name, _) => ("`" + name + "`", "handle every variant with `match`")
+    _ => ("Result", "handle it with `match`, or drop the error with `" + drop + "`")
+  }
+  tc_err(tc, at, "E_UNHANDLED_RESULT", "value of type `" + found + "` is silently discarded", "handled " + what, found, fix)
+  tc_sources(tc, env, e, try_value_ty(tc, ty).unwrap_or(TError), had=ty)
 }
 
 ///|
@@ -10119,6 +10147,7 @@ fn check_let(
       let mk = span_idx_intern_base(tc.span_idx, sp)
       if !tc.mut_captured_lets.contains(mk) { tc.mut_captured_lets.set(mk, false) }
     }
+    note_async_let(tc, init, is_mut, sp)
     env_define_let(
       env,
       name,
@@ -10319,6 +10348,7 @@ fn expr_diverge(
       exprs_diverge(tc, env, args, loop_depth, allow_return) ||
       tc_is_never_call(tc, sp)
     EClosure(_, _, _, _) => false
+    EUnary("await", _, sp) if tc_is_never_call(tc, sp) => true
     EUnary(_, inner, _)
     | EField(inner, _, _)
     | EMove(inner, _)
@@ -10690,7 +10720,7 @@ fn check_stmt(
             let mut ni = 0
             while ni < names.length() {
               if names[ni] != "_" {
-                env_define_line(env, names[ni], elem_tys[ni], false, sp.line)
+                tc_define_part(tc, env, names[ni], elem_tys[ni], sp.line)
                 region_bind_expr(tc, env, names[ni], init, part=true)
                 if env.track_unique && tuple_elem_fresh {
                   env_set_fresh(env, names[ni])

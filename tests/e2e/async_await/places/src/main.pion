@@ -1,0 +1,320 @@
+// Places given to `mut` parameters around waits: a field, an element, one inside the other,
+// two at once, a whole variable, the receiver of a `mut self` method. What the call hands
+// back is written to the place by the piece of the body that made the call. The arguments of
+// an awaited call write places too, in every order against its callback. Each function gives
+// the same answer whether its waits are answered at once or later.
+
+struct Gate {
+  late : Bool
+  mut parked : Array[() -> Unit]
+}
+
+fn nap(g : Gate, async k : () -> Unit) -> Unit {
+  if g.late { g.parked.push(k) } else { k() }
+}
+
+fn get(g : Gate, n : Int, async k : (Int) -> Unit) -> Unit {
+  if g.late { g.parked.push(fn() { k(n) }) } else { k(n) }
+}
+
+fn Gate::run(self : Gate) -> Unit {
+  while self.parked.length() > 0 {
+    let ks = self.parked
+    self.parked = []
+    for k in ks { k() }
+  }
+}
+
+struct Point {
+  mut x : Int
+  mut y : Int
+}
+
+struct Shape {
+  mut at : Point
+  mut corners : Array[Point]
+  mut name : String
+  mut tags : Array[String]
+}
+
+struct Owner {
+  mut one : Strong[Point]
+  mut all : Array[Strong[Point]]
+}
+
+fn Point::shift(mut self : Point, by : Int) -> Int {
+  self = Point::{ x: self.x + by, y: self.y }
+  self.x
+}
+
+fn Point::show(self : Point) -> String {
+  self.x.to_string() + "/" + self.y.to_string()
+}
+
+fn Shape::new(n : Int) -> Shape {
+  Shape::{ at: Point::{ x: n, y: 2 }, corners: [Point::{ x: 3, y: 4 }, Point::{ x: 5, y: 6 }], name: "s", tags: ["t" + n.to_string()] }
+}
+
+fn Shape::show(self : Shape) -> String {
+  self.at.show() + " " + self.corners[0].show() + " " + self.corners[1].show() + " " + self.name + " " + self.tags.join("+")
+}
+
+fn bump(mut n : Int) -> Unit {
+  n = n + 1
+}
+
+fn add(mut n : Int, by~ : Int = 5) -> Int {
+  n = n + by
+  n * 10
+}
+
+fn lower(mut n : Int) -> Bool {
+  n = n - 1
+  n > 0
+}
+
+fn raise(mut n : Int, by : Int) -> Result[Int, String] {
+  if by > 90 { return Err("too much") }
+  n = n + by
+  Ok(n)
+}
+
+fn swap[T](mut a : T, mut b : T) -> Unit {
+  let t = a
+  a = b
+  b = t
+}
+
+fn append(mut s : String, t : String) -> Int {
+  s = s + t
+  s.length()
+}
+
+fn renew(mut p : Strong[Point], x : Int) -> Int {
+  p = Strong::new(Point::{ x, y: 0 })
+  x * 2
+}
+
+async fn pair(g : Gate, a~ : Int, b~ : Int = { let mut t = a; bump(mut t); t * 2 }) -> Int {
+  nap(g).await
+  a * 1000 + b
+}
+
+fn first(async k : (Int) -> Unit, g : Gate, n : Int) -> Unit {
+  get(g, n * 2, fn(x) { k(x + n) })
+}
+
+fn spaced(g : Gate, a : Int, b : Int = { let t = a; t * 2 }, async k : (Int) -> Unit, c : Int = 7) -> Unit {
+  get(g, a * 100 + b * 10 + c, k)
+}
+
+trait Asks {
+  async fn ask(self : Self, g : Gate, by~ : Int, rest? : Int) -> Int
+  fn told(self : Self, g : Gate, async k : (Int) -> Unit, by~ : Int) -> Unit
+}
+
+impl Asks for Point {
+  async fn ask(self : Point, g : Gate, by~ : Int, rest? : Int) -> Int { get(g, self.x * by + rest.unwrap_or(1)).await }
+  fn told(self : Point, g : Gate, async k : (Int) -> Unit, by~ : Int) -> Unit { get(g, self.x + by, k) }
+}
+
+async fn ask_any[T : Asks](g : Gate, t : T) -> Int {
+  let mut p = Point::{ x: 1, y: 2 }
+  t.ask(g, add(mut p.x), Some(add(mut p.y))).await + t.told(g, add(mut p.x)).await + p.x
+}
+
+async fn arguments(g : Gate) -> String {
+  let mut p = Point::{ x: 0, y: 0 }
+  let a = pair(g, b=add(mut p.x), a=add(mut p.x, by=1)).await
+  let b = pair(g, a=add(mut p.y)).await
+  let c = first(g, add(mut p.y, by=get(g, 2).await)).await
+  let q = Point::{ x: 3, y: 0 }
+  let d = q.ask(g, by=add(mut p.x), rest=add(mut p.x)).await + q.told(g, add(mut p.y)).await
+  let any : dyn Asks = q
+  let e = any.ask(g, add(mut p.x), None).await + any.told(g, by=add(mut p.x)).await
+  let f = spaced(g, add(mut p.x)).await + spaced(g, b=add(mut p.x), c=add(mut p.y), p.x).await
+  "\{a} \{b} \{c} \{d} \{e} \{f} \{ask_any(g, q).await} \{p.show()}"
+}
+
+async fn fields(g : Gate) -> String {
+  let mut p = Point::{ x: 1, y: 2 }
+  bump(mut p.x)
+  nap(g).await
+  bump(mut p.x)
+  bump(mut p.y)
+  let r = add(mut p.x)
+  nap(g).await
+  p.y = add(mut p.x, by=1)
+  r.to_string() + " " + p.show()
+}
+
+async fn elements(g : Gate) -> String {
+  let mut xs = [1, 2, 3]
+  let mut grid = [[1, 2], [3, 4]]
+  nap(g).await
+  bump(mut xs[0])
+  let i = get(g, 1).await
+  let mut r = add(mut xs[i + 1])
+  r = r + add(mut grid[i][0], by=xs[0])
+  nap(g).await
+  bump(mut grid[0][i])
+  r.to_string() + " " + xs[0].to_string() + xs[2].to_string() + " " + grid[0][1].to_string() + grid[1][0].to_string()
+}
+
+async fn nested(g : Gate) -> String {
+  let mut s = Shape::new(1)
+  nap(g).await
+  bump(mut s.at.y)
+  let i = get(g, 1).await
+  let r = add(mut s.corners[i].y) + add(mut s.corners[i - 1].x, by=2)
+  nap(g).await
+  let n = append(mut s.name, "!")
+  nap(g).await
+  bump(mut s.corners[1].y)
+  r.to_string() + " " + n.to_string() + " " + s.show()
+}
+
+async fn two(g : Gate) -> String {
+  let mut s = Shape::new(1)
+  let mut t = Shape::new(9)
+  let mut n = 7
+  nap(g).await
+  swap(mut s.at.x, mut s.at.y)
+  swap(mut n, mut t.at.x)
+  nap(g).await
+  swap(mut s.tags, mut t.tags)
+  swap(mut s.corners[0], mut t.corners[1])
+  n.to_string() + ", " + s.show() + ", " + t.show()
+}
+
+async fn variables(g : Gate) -> String {
+  let mut n = 1
+  nap(g).await
+  bump(mut n)
+  let r = add(mut n)
+  nap(g).await
+  bump(mut n)
+  let mut p = Point::{ x: n, y: 0 }
+  let q = p.shift(3)
+  nap(g).await
+  p.shift(q)
+  bump(mut p.y)
+  r.to_string() + " " + n.to_string() + " " + p.show()
+}
+
+async fn receivers(g : Gate) -> String {
+  let mut s = Shape::new(1)
+  nap(g).await
+  let a = s.at.shift(4)
+  s.corners[0].shift(a)
+  let line = "<" + s.corners[1].shift(1).to_string() + get(g, 8).await.to_string() + s.corners[1].shift(1).to_string() + ">"
+  nap(g).await
+  s.corners[0].shift(1)
+  line + " " + s.show()
+}
+
+async fn branches(g : Gate, n : Int) -> String {
+  let mut p = Point::{ x: n, y: 2 }
+  if n == 1 { nap(g).await } else { bump(mut p.x) }
+  bump(mut p.y)
+  let v = match p.x {
+    1 => {
+      bump(mut p.x)
+      nap(g).await
+      add(mut p.y)
+    }
+    2 => 0
+    _ => add(mut p.x)
+  }
+  if n > 2 { return add(mut p.y, by=v).to_string() }
+  bump(mut p.x)
+  v.to_string() + " " + p.show()
+}
+
+async fn rounds(g : Gate) -> String {
+  let mut p = Point::{ x: 6, y: 0 }
+  let mut xs = [0, 0, 0]
+  while lower(mut p.x) {
+    nap(g).await
+    bump(mut p.y)
+    if p.y == 4 { break }
+  }
+  for i in 0..<3 {
+    for _ in 0..<i {
+      bump(mut xs[i])
+      nap(g).await
+      if i == 1 { continue }
+      add(mut xs[0], by=i)
+    }
+  }
+  p.show() + " " + xs[0].to_string() + xs[1].to_string() + xs[2].to_string()
+}
+
+async fn operands(g : Gate) -> String {
+  let mut p = Point::{ x: 3, y: 9 }
+  let a = lower(mut p.x) && get(g, 1).await > 0 && lower(mut p.y)
+  let b = !lower(mut p.x) || get(g, 0).await > 0 || lower(mut p.y)
+  let r = add(mut p.x, by=get(g, 4).await)
+  let q = add(mut p.y, by=add(mut p.x, by=get(g, 1).await))
+  a.to_string() + " " + b.to_string() + " " + r.to_string() + " " + q.to_string() + " " + p.show()
+}
+
+async fn failing(g : Gate, by : Int) -> Result[Int, String] {
+  let mut p = Point::{ x: 1, y: 2 }
+  nap(g).await
+  let a = raise(mut p.x, by)?
+  nap(g).await
+  let b = raise(mut p.y, a)?
+  Ok(a * 1000 + b * 10 + p.x)
+}
+
+async fn closures(g : Gate) -> String {
+  let mut p = Point::{ x: 1, y: 2 }
+  let plain = fn(by : Int) -> Int { bump(mut p.x); add(mut p.y, by=by) }
+  let waits = async fn(by : Int) -> Int {
+    bump(mut p.x)
+    nap(g).await
+    add(mut p.y, by=by)
+  }
+  let a = plain(1)
+  let b = waits(2).await
+  a.to_string() + " " + b.to_string() + " " + plain(3).to_string() + " " + p.show()
+}
+
+async fn handles(g : Gate) -> String {
+  let mut o = Owner::{ one: Strong::new(Point::{ x: 1, y: 0 }), all: [Strong::new(Point::{ x: 2, y: 0 })] }
+  let (w, v) = (o.one.downgrade(), o.all[0].downgrade())
+  nap(g).await
+  let r = renew(mut o.one, 7) + renew(mut o.all[0], 8)
+  nap(g).await
+  // (which one is let go before the next real wait is left open)
+  let gone = !g.late || !w.is_alive() && !v.is_alive()
+  r.to_string() + " " + gone.to_string() + " " + o.one.get().show() + " " + o.all[0].get().show()
+}
+
+async fn all(g : Gate, say : (String) -> Unit) -> Unit {
+  say("arguments " + arguments(g).await)
+  say("fields " + fields(g).await)
+  say("elements " + elements(g).await)
+  say("nested " + nested(g).await)
+  say("two " + two(g).await)
+  say("variables " + variables(g).await)
+  say("receivers " + receivers(g).await)
+  for n in 1..=3 { say("branches " + branches(g, n).await) }
+  say("rounds " + rounds(g).await)
+  say("operands " + operands(g).await)
+  for by in [10, 89, 90, 95] {
+    match failing(g, by).await { Ok(n) => say("failing " + n.to_string()); Err(e) => say("failing " + e) }
+  }
+  say("closures " + closures(g).await)
+  say("handles " + handles(g).await)
+}
+
+pub fn main(world : World) -> Int {
+  for late in [false, true] {
+    let g = Gate::{ late, parked: [] }
+    all(g, fn(s) { io_println(world, s) }, fn() { io_println(world, if late { "later" } else { "at once" }) })
+    g.run()
+  }
+  0
+}

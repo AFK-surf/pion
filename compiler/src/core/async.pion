@@ -1,0 +1,950 @@
+///| Type checking of `async fn`, async closures and `.await`. An
+/// `async fn f(a) -> R` is the ordinary `fn f(a, k : (R) -> Unit) -> Unit` from
+/// the parser on (`p_async_sig`); `f(a).await` (`EUnary("await", f(a))`) is
+/// checked as `f(a, %k)`. `async_lower.pion` builds the continuation.
+
+///|
+/// An awaited call: where `%k` goes among its written arguments, and `%k`'s type.
+struct AwaitSite {
+  at : Int
+  ty : Ty
+}
+
+///|
+/// A call at `sp` of the async function `name` that does not wait: `params[at]` is its callback,
+/// and its arguments are for the parameters from `offset` on.
+struct AsyncCall {
+  name : String
+  /// How it is written up to its `(`.
+  head : String
+  params : Array[Param]
+  offset : Int
+  at : Int
+  sp : Span
+  /// Its callback is any function it is given: no other parameter is left for one.
+  mut any_fn : Bool
+  /// It is reported.
+  mut told : Bool
+}
+
+///|
+/// How a plain function or closure starts what waits.
+let START_ASYNC : String = "(async fn() -> Unit { ... })(fn() { })"
+
+///|
+/// The span of an await point's `%k` (`sp` is the `.` of `.await`).
+fn await_hole_span(sp : Span) -> Span {
+  Span::{ ..sp, col: sp.col + 1 }
+}
+
+///|
+fn tc_await_site(tc : TypeChecker, sp : Span) -> Option[AwaitSite] {
+  if tc.await_sites.length() == 0 { return None }
+  tc.await_sites.get(span_idx_lookup_base(tc.span_idx, await_hole_span(sp)))
+}
+
+///|
+fn args_with_hole(args : Array[Expr], at : Int, sp : Span) -> Array[Expr] {
+  let out : Array[Expr] = []
+  for i, a in args {
+    if i == at { out.push(EIdent(AWAIT_K, await_hole_span(sp))) }
+    out.push(a)
+  }
+  if at >= args.length() { out.push(EIdent(AWAIT_K, await_hole_span(sp))) }
+  out
+}
+
+///|
+/// For the order of constants: the call that the `.await` at `sp` of `x` makes. What its callback
+/// does then, the body that waits does.
+fn sig_await_call(x : Expr, sp : Span, calls : Map[String, Bool], call_list : Array[String], ctx : SigDepCtx) -> Expr {
+  if !ctx.has_tc && !calls.contains("call?:await") {
+    // Before the check, where the callback goes is not known.
+    calls.set("call?:await", true)
+    call_list.push("call?:await")
+  }
+  let args = match x { ECall(_, args, _) | EMethodCall(_, _, args, _) => args.copy(); _ => return ECall(x, [EUnit(sp)], sp) }
+  let hole = sig_rm_get(ctx, await_hole_span(sp), RM_TAG_HOLE).unwrap_or(args.length().to_string())
+  if sig_is_digits(hole) { args.insert(sig_parse_nonneg_int(hole), EUnit(sp)) } else { args.push(ENamedArg(hole, false, EUnit(sp), sp)) }
+  match x { ECall(f, _, csp) => ECall(f, args, csp); EMethodCall(r, m, _, csp) => EMethodCall(r, m, args, csp); _ => x }
+}
+
+///|
+/// For the order of constants: an async body calls its callback, with what it returns.
+fn sig_async_answer(calls : Map[String, Bool], call_list : Array[String], ctx : SigDepCtx) -> Unit {
+  guard ctx.param_idx.get(ASYNC_K) is Some(i) else { return }
+  ctx.direct_callp.set(i, true)
+  for t in ctx.ret_targets {
+    let desc = "?@1?0=" + t
+    if starts_with_str(t, "$param:") {
+      sig_mark_param_srcs_direct_call([slice_str(t, 7, t.length()).replace("~", "|")], ctx)
+    } else if !calls.contains(desc) {
+      calls.set(desc, true)
+      call_list.push(desc)
+    }
+  }
+}
+
+///|
+/// Which argument `args[i]` is of those the source writes: the callback of an `.await` is none.
+fn written_at(args : Array[Expr], i : Int) -> Int {
+  for j in 0..<i { if args[j] is EIdent(n, _) && n == AWAIT_K { return i - 1 } }
+  i
+}
+
+///|
+/// The place of the `.await` that the call with these arguments has.
+fn args_hole(args : Array[Expr]) -> Option[Span] {
+  if args.length() > 0 && args[args.length() - 1] is EIdent(n, sp) && n == AWAIT_K { Some(sp) } else { None }
+}
+
+///|
+/// Whether a call with these arguments is given no value: the callback of its `.await` is none.
+fn no_values(tc : TypeChecker, args : Array[Expr]) -> Bool {
+  if args.length() == 1 && args_hole(args) is Some(sp) {
+    tc.await_sites.set(span_idx_intern_base(tc.span_idx, sp), AwaitSite::{ at: 0, ty: TError })
+    return true
+  }
+  args.length() == 0
+}
+
+///|
+fn async_k_index(params : Array[Param]) -> Int {
+  for i, p in params {
+    if p.async_k == 2 { return i }
+  }
+  -1
+}
+
+///|
+/// What the body of an `async fn` / async closure with these parameters returns
+/// (`None`: not async).
+fn async_ret_ty(params : Array[Param], ptys : Array[Ty]) -> Option[Ty] {
+  let i = async_k_index(params)
+  if i < 0 || i >= ptys.length() { return None }
+  match ptys[i] {
+    TFn(ps, _) => Some(if ps.length() > 0 { ps[0] } else { TUnit })
+    _ => Some(TError)
+  }
+}
+
+///|
+/// What a wait for a call of `fi` gives: what its callback takes (`None`: it has no callback).
+fn awaited_ty(fi : FnInfo) -> Option[Ty] {
+  for i, p in fi.decl.params {
+    if p.async_k != 0 { return if i < fi.param_tys.length() && fi.param_tys[i] is TFn(ps, _) { Some(if ps.length() > 0 { ps[0] } else { TUnit }) } else { None } }
+  }
+  None
+}
+
+///|
+/// The callback of an async body that returns `r`.
+fn async_k_ty(r : Ty) -> Ty {
+  TFn(if r is TUnit { [] } else { [r] }, TUnit)
+}
+
+///|
+/// Whether an async closure can be given where a `want` is asked for.
+fn async_fits(want : Option[Ty]) -> Bool {
+  want is Some(TFn(ps, TUnit)) && ps.length() > 0 && ps[ps.length() - 1] is TFn(_, TUnit)
+}
+
+///|
+fn async_err(tc : TypeChecker, sp : Span, msg : String, want : String, found : String, fix : String) -> Unit {
+  tc_err(tc, sp, "E_ASYNC", msg, want, found, fix)
+}
+
+///|
+/// The rules for a declaration (`fn`, method, trait method) that is `async fn` or
+/// has an `async` callback; `ptys` and `ret` are its parameter and return types.
+fn check_async_sig(tc : TypeChecker, params : Array[Param], ptys : Array[Ty], ret : Ty, sp : Span) -> Unit {
+  let hidden = async_k_index(params)
+  let mut n = if hidden >= 0 { 1 } else { 0 }
+  for i, p in params {
+    if p.async_k == 1 && i < ptys.length() {
+      n = n + 1
+      if n > 1 {
+        async_err(tc, p.span, if hidden >= 0 { "an `async fn` has its own callback: `async " + p.name + "` would be a second one" } else { "a function has at most one `async` callback" }, "one `async` callback", "async " + p.name, if hidden >= 0 { "remove `async " + p.name + "`, or write a plain `fn`" } else { "remove `async` before `" + p.name + "`" })
+      }
+      let ok = match ptys[i] {
+        TFn(ps, TUnit) => ps.length() <= 1
+        TError => true
+        _ => false
+      }
+      if !ok || p.is_mut || p.is_into || p.is_move || p.label_kind != 0 || p.default_expr is Some(_) {
+        async_err(tc, p.span, "`async " + p.name + "` must be a required callback taking at most one value", "`async " + p.name + " : (R) -> Unit`", ty_to_string(ptys[i]), "declare `async " + p.name + " : (R) -> Unit`")
+      }
+      for q in params {
+        let used : Array[CaptureInfo] = []
+        if q.default_expr is Some(d) { collect_expr_captures(d, Map([]), used) }
+        if captures_name(used, p.name) {
+          async_err(tc, q.span, "the default of `" + q.name + "` uses the callback `" + p.name + "`: where a call is awaited there is none yet", "a default without `" + p.name + "`", "`" + p.name + "` in the default", "work out the value of `" + q.name + "` in the body, or make it a required parameter")
+        }
+      }
+    }
+  }
+  if n == 0 { return }
+  for p in params {
+    if p.is_mut && p.async_k == 0 {
+      async_err(tc, p.span, (if hidden >= 0 { "`async fn`" } else { "a function with an `async` callback" }) + " cannot take the `mut` parameter `" + p.name + "`: the caller's place may be gone when it resumes", "plain parameter", "mut " + p.name, "pass a value (or a struct with `mut` fields) and return the result")
+    }
+  }
+  if hidden < 0 && !(ret is TUnit) && !(ret is TError) {
+    async_err(tc, sp, "a function with an `async` callback returns `Unit`: `.await` would drop its `" + ty_to_string(ret) + "`", "`-> Unit`", "-> " + ty_to_string(ret), "return `Unit` and hand the result to the callback")
+  }
+}
+
+///|
+fn captures_name(used : Array[CaptureInfo], name : String) -> Bool {
+  for u in used { if u.name == name { return true } }
+  false
+}
+
+///|
+/// What the closure with these parameters and this body uses from outside.
+fn clo_captures(params : Array[Param], body : Array[Stmt]) -> Array[CaptureInfo] {
+  let locals : Map[String, Bool] = Map([])
+  for p in params { locals.set(p.name, true) }
+  let used : Array[CaptureInfo] = []
+  collect_stmts_captures(body, locals, used)
+  used
+}
+
+///|
+/// `call.await` in a stub, with the position where a second answer is reported (not in `--release`).
+fn stub_write_await(sb : StringBuilder, loc : StubLocCtx, call : Expr, sp : Span) -> Unit {
+  let bare = call is ECall(_, _, _) || call is EMethodCall(_, _, _, _)
+  if !bare { sb.write_string("(") }
+  stub_write_expr_loc(sb, loc, call)
+  if !bare { sb.write_string(")") }
+  stub_write_loc(sb, loc, sp)
+  sb.write_string(".await")
+}
+
+///|
+/// No `Scope` goes into an async body or comes out of a wait, whose code may run when
+/// the `scope` callback that lent it has returned: neither a parameter of an `async fn`
+/// nor what an `async` callback is given holds one. (`check_scope_at_await` has the rest.)
+fn check_async_scope(tc : TypeChecker, params : Array[Param], ptys : Array[Ty], what : String) -> Unit {
+  let hidden = async_k_index(params) >= 0
+  for i, p in params {
+    if i >= ptys.length() { return }
+    match ptys[i] {
+      TFn(ps, _) if p.async_k != 0 =>
+        if tys_hold_scope(ps) {
+          tc_err_scope_escape(tc, p.span, if hidden { what + " cannot return a `Scope` from an `async` body" } else { "the `async` callback `" + p.name + "` of " + what + " cannot be given a `Scope`" }, ty_to_string(ps[0]), "take the work as a plain callback `(Scope) -> Unit` and call it, instead of waiting for the `Scope`")
+        }
+      t if hidden && ty_holds_scope(t) => err_async_scope_param(tc, p, t)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn err_async_scope_param(tc : TypeChecker, p : Param, t : Ty) -> Unit {
+  tc_err_scope_escape(tc, p.span, "parameter `" + p.name + "` of an `async` body cannot hold a `Scope`", ty_to_string(t), "do the scoped work in a function that is not `async`, or open the `scope` between two waits")
+}
+
+///|
+/// The return type as it is written: what is `async` has it in its hidden callback.
+fn written_ret(params : Array[Param], ret : TypeExpr) -> TypeExpr {
+  let i = async_k_index(params)
+  if i < 0 || ret is TyMissing(_) { return ret }
+  match params[i].ty { TyFn(takes, gives, _) => if takes.length() == 1 { takes[0] } else { gives }; _ => ret }
+}
+
+///|
+/// Declaration rules, and the return type its body is checked against.
+fn check_async_decl(tc : TypeChecker, env : Env, fd : FnDecl, fi : FnInfo) -> Ty {
+  check_async_sig(tc, fd.params, fi.param_tys, fi.ret_ty, fd.span)
+  if fd.receiver_type == "" && fd.name == "main" {
+    for p in fd.params {
+      if p.async_k > 0 {
+        async_err(tc, fd.span, "`main` cannot be `async`: the program's start calls it without a callback", "`fn main(world : World) -> Int`", "async main", "start the async part from a plain `main` with a callback: `fn main(world : World) -> Int { run(world, fn(r) { ... }); 0 }`")
+      }
+    }
+  }
+  for p in fd.params {
+    // (a package's interface has no bodies)
+    if p.async_k == 1 && !p.span.file.ends_with(".pionstub") {
+      let used : Array[CaptureInfo] = []
+      collect_stmts_captures(body_at(fd), Map([]), used)
+      if !captures_name(used, p.name) {
+        async_err(tc, p.span, "`" + fd.name + "` never mentions its callback `" + p.name + "`: whoever awaits it waits forever", "a call of `" + p.name + "`, now or later", "no use of `" + p.name + "`", "call `" + p.name + "(...)` once, or pass it on")
+      }
+    }
+  }
+  match async_ret_ty(fd.params, fi.param_tys) {
+    Some(written) => {
+      // Without `-> R`, which is reported, `R` is what the body gives.
+      let r = if fd.ret_ty is TyMissing(_) { fi.ret_ty } else { written }
+      env.async_state = 1
+      env.async_params = fd.params
+      env.waits = Some(async_waits(tc, env, fd.span, fd.params, body_at(fd)))
+      env.ret_ty = r
+      r
+    }
+    None => fi.ret_ty
+  }
+}
+
+///|
+/// The arguments of a call to `name`, whose parameters from `offset` on are
+/// `params`: moves the `%k` of an awaited call (last in `args`) to the `async`
+/// parameter, and reports a call that should have been awaited. `in_order`: one that
+/// writes every parameter may leave the labels out. `head`: what is written before the `(`,
+/// where that is not `name` (or, `offset` being 1, a value and a method).
+fn tc_async_args(tc : TypeChecker, env : Env, params : Array[Param], offset : Int, args : Array[Expr], name : String, sp : Span, in_order~ : Bool = false, head~ : String = "") -> Array[Expr] {
+  let mut ki = offset
+  while ki < params.length() && params[ki].async_k == 0 { ki = ki + 1 }
+  let hole = args_hole(args)
+  if ki >= params.length() {
+    // Nearly every call of a program ends here.
+    guard hole is Some(hsp) else { return args }
+    let head = call_head(name, head, offset)
+    let dot = Span::{ ..hsp, col: hsp.col - 1 }
+    let mut last = -1
+    let mut open = 0
+    let mut any_fn = false
+    for i, p in params {
+      if i < offset { continue }
+      any_fn = any_fn || p.ty is TyFn(_, _, _)
+      if p.label_kind == 0 && p.default_expr is None { last = i; open = open + 1 }
+    }
+    for a in args { if !(a is ENamedArg(_, _, _, _)) { open = open - 1 } }
+    if any_fn {
+      async_err(tc, dot, "`" + name + "` cannot be awaited: it has no `async` callback parameter", "`async fn`, or a parameter `async k : (R) -> Unit`", "`" + name + "`", "remove `.await`, mark the callback `async` if it is called exactly once, or await a literal: `(fn(k) { " + head + "(..., k) }).await`")
+    } else {
+      err_await_at_once(tc, dot, "`" + name + "`", head)
+    }
+    // The callback that is not marked may be the one argument that is not there: one error is enough.
+    if open == 0 && params[last].ty is TyFn(_, _, _) { return args }
+    let own = args.copy()
+    ignore(own.pop())
+    return own
+  }
+  let head = call_head(name, head, offset)
+  let n = if hole is Some(_) { args.length() - 1 } else { args.length() }
+  let all = params.length() - offset - 1
+  let unlabeled = in_order && (n == all || n == all + 1 && hole is None) && !fn_need_named_resolution(false, args)
+  let call = AsyncCall::{ name, head, params, offset, at: ki, sp, any_fn: false, told: false }
+  if unlabeled && n == all && hole is None {
+    // As many, too, when the callback is there and an optional parameter is left out.
+    let mut at = 0
+    let mut open = false
+    let mut fit = 1
+    for i, p in params {
+      if i < offset || i == ki { continue }
+      if p.label_kind != 0 { open = true } else { fit = fit + 1 }
+      if p.label_kind == 0 && i < ki { at = at + 1 }
+    }
+    if open && at < n && is_callback_arg(tc, env, args[at], fit >= n, false) { return took_callback(tc, args, at, call) }
+  }
+  // The positional parameters: before the callback, all but the callback, and those a call must write.
+  let mut before = 0
+  let mut most = 0
+  let mut least = 0
+  let mut labeled = false
+  for i, p in params {
+    if i < offset || i == ki { continue }
+    if p.label_kind != 0 && !unlabeled {
+      labeled = true
+      continue
+    }
+    if i < ki { before = before + 1 }
+    most = most + 1
+    if p.default_expr is None { least = least + 1 }
+  }
+  let mut given = 0
+  let mut at = if before == 0 { 0 } else { -1 }
+  // Where the callback would stand, the last, and the callback where it was the last.
+  let mut there = -1
+  let mut last = -1
+  let mut moved = -1
+  for i, a in args {
+    if i == n || a is ENamedArg(_, _, _, _) { continue }
+    if given == before { there = i }
+    last = i
+    given = given + 1
+    if given == before { at = i + 1 }
+  }
+  let named = given < n
+  let hsp = match hole {
+    Some(hsp) => hsp
+    None => {
+      call.any_fn = given > most
+      if there >= 0 && is_callback_arg(tc, env, args[there], given > least, given > most) { return took_callback(tc, args, there, call) }
+      if there >= 0 && last > there && is_callback_arg(tc, env, args[last], false, true) && !takes_fn_at(params, offset, ki, given) {
+        // It is there, but as the last argument.
+        let mut next = ki + 1
+        while next < params.length() && params[next].label_kind != 0 && !unlabeled { next = next + 1 }
+        if next == params.length() { return took_callback(tc, args, last, call) }
+        async_err(tc, expr_span(args[last]), "the callback of `" + name + "` goes before `" + params[next].name + "`", "`" + call_by_hand(call) + "`", "the callback as the last argument", "write `" + call_by_hand(call) + "`, or `" + head + "(...).await` in an async body")
+        moved = last
+        given = given - 1
+        note_missed(tc, sp)
+      } else {
+        err_await_missed(tc, call)
+      }
+      await_hole_span(sp)
+    }
+  }
+  let out : Array[Expr] = []
+  for i, a in args {
+    if i == n || i == moved { continue }
+    if hole is Some(_) && a is EMutArg(_, msp) {
+      async_err(tc, msp, "cannot await a call with a `mut` argument", "plain argument", "`mut` argument", "copy the place first, or call `" + name + "` with a callback")
+    }
+    out.push(a)
+  }
+  // The last, where arguments before it are left out, and where the caller, which reports it, finds
+  // more or fewer than there are parameters (`tc_err_arity`; with names in it, `resolve_call_args_impl`).
+  if at < 0 || given != most && least == most && !labeled && !named { at = out.length() }
+  if hole is Some(_) {
+    tc.await_sites.set(span_idx_intern_base(tc.span_idx, hsp), AwaitSite::{ at: at, ty: TError })
+    rm_set(tc.resolved_method_calls, hsp, RM_TAG_HOLE, if before == ki - offset && given >= before { at.to_string() } else { params[ki].name })
+  }
+  out.insert(at, EIdent(AWAIT_K, hsp))
+  out
+}
+
+///|
+/// A call that waits, or should, as its author counts: the parameters from the `offset`-th on, their
+/// types and the arguments without the callback, which is the last of these and gets its type.
+fn without_callback(tc : TypeChecker, env : Env, params : Array[Param], ptys : Array[Ty], offset : Int, args : Array[Expr]) -> (Array[Param], Array[Ty], Array[Expr]) {
+  guard args_hole(args) is Some(hsp) else { return (params, ptys, args) }
+  let mut at = if params.length() == 0 && tc.await_sites.contains(span_idx_lookup_base(tc.span_idx, hsp)) { ptys.length() - 1 } else { -1 }
+  for i, p in params { if i >= offset && i < ptys.length() && p.async_k != 0 { at = i } }
+  if at < 0 { return (params, ptys, args) }
+  if !ty_has_tparam(ptys[at]) { ignore(await_hole_ty(tc, hsp, Some(ptys[at]))) }
+  let (ps, ts, xs) = (params.copy(), ptys.copy(), args.copy())
+  if ps.length() > 0 { ignore(ps.remove(at)) }
+  ignore(ts.remove(at))
+  ignore(xs.pop())
+  (ps, ts, xs)
+}
+
+///|
+/// The name of `p` in a message: the callback that an `async fn` hides has none.
+fn param_shown(p : Param) -> String {
+  if p.async_k == 2 { "k" } else { p.name }
+}
+
+///|
+/// How the call is written up to its `(`: see `tc_async_args`.
+fn call_head(name : String, head : String, offset : Int) -> String {
+  if offset == 0 { return if head == "" { name } else { head } }
+  let parts = name.split("::")
+  "x." + parts[parts.length() - 1]
+}
+
+///|
+/// The call as it is written with its callback.
+fn call_by_hand(c : AsyncCall) -> String {
+  let args : Array[String] = []
+  for i, p in c.params {
+    if i == c.at {
+      args.push(if p.ty is TyFn(ts, _, _) && ts.length() == 0 { "fn() { ... }" } else { "fn(r) { ... }" })
+    } else if i >= c.offset && p.async_k == 0 && (p.label_kind == 0 || p.label_kind == 1 && p.default_expr is None) {
+      args.push(if p.label_kind == 0 { p.name } else { p.name + "=" + p.name })
+    }
+  }
+  c.head + "(" + args.join(", ") + ")"
+}
+
+///|
+/// Whether positional argument `n` (from 1), the callback at `ki` left out, is for a function.
+fn takes_fn_at(params : Array[Param], offset : Int, ki : Int, n : Int) -> Bool {
+  let mut left = n
+  for i, p in params {
+    if i < offset || i == ki || p.label_kind != 0 { continue }
+    left = left - 1
+    if left == 0 { return p.ty is TyFn(_, _, _) }
+  }
+  false
+}
+
+///|
+/// The call lacks its `.await`.
+fn err_await_missed(tc : TypeChecker, c : AsyncCall) -> Unit {
+  async_err(tc, c.sp, "`" + c.name + "` is async: this call never runs what follows it without `.await`", "`" + c.head + "(...).await`", "`" + c.head + "(...)`", "write `" + c.head + "(...).await`, or pass its callback where the result is not awaited: `" + call_by_hand(c) + "`")
+  note_missed(tc, c.sp)
+}
+
+///|
+/// The call at `sp`, being checked, lacks its `.await`: that is reported, so its value is unknown.
+fn note_missed(tc : TypeChecker, sp : Span) -> Unit {
+  tc.await_missed.set(span_idx_intern_base(tc.span_idx, sp), true)
+}
+
+///|
+/// `args` as they are, argument `i` being the callback: by its type, if it is no closure literal.
+fn took_callback(tc : TypeChecker, args : Array[Expr], i : Int, c : AsyncCall) -> Array[Expr] {
+  if !(args[i] is EClosure(_, _, _, _)) { tc.callback_guess.set(span_idx_intern_base(tc.span_idx, expr_span(args[i])), c) }
+  args
+}
+
+///|
+/// The argument at `at` has the type `found`, which does not fit: whether it is no callback
+/// after all, so that what the call lacks is its `.await`. That is reported then.
+fn missed_await_by_type(tc : TypeChecker, at : Span, found : String) -> Bool {
+  guard tc.callback_guess.get(span_idx_lookup_base(tc.span_idx, at)) is Some(c) && !is_callback_ty_text(found, c.any_fn) else { return false }
+  if !c.told {
+    c.told = true
+    err_await_missed(tc, c)
+  }
+  true
+}
+
+///|
+/// Whether the type written `t` is that of a function, not of something that holds one, and
+/// unless `any_fn` of one that gives nothing.
+fn is_callback_ty_text(t : String, any_fn : Bool) -> Bool {
+  let mut open = 0
+  for i in 0..<t.length() {
+    let c = t.slice(i, i + 1)
+    if c == "(" { open = open + 1 } else if c == ")" { open = open - 1 }
+    if open == 0 {
+      let ret = t.slice(i + 1, t.length())
+      return ret == " -> Unit" || ret == " -> Never" || any_fn && ret.starts_with(" ->")
+    }
+  }
+  false
+}
+
+///|
+/// The type that a call of `fi` with `args` gives, what is expected of it, and whether that is
+/// only a hint (`check_expr_soft`): of an awaited call, all three as its `.await` has them.
+fn tc_call_wants(tc : TypeChecker, fi : FnInfo, args : Array[Expr], expected : Option[Ty], soft : Bool) -> (Ty, Option[Ty], Bool) {
+  if expected is None && tc.await_expected is Some(_) && awaited_ty(fi) is Some(ty) {
+    for a in args { if a is EIdent(n, _) && n == AWAIT_K { return (ty, tc.await_expected, tc.await_soft) } }
+  }
+  (fi.ret_ty, expected, soft)
+}
+
+///|
+/// Whether `a`, written where the callback goes, is one. `unsure`: what to say of an
+/// expression that does not show it; `extra`: no other parameter is left for a function.
+fn is_callback_arg(tc : TypeChecker, env : Env, a : Expr, unsure : Bool, extra : Bool) -> Bool {
+  match a {
+    EClosure(_, ret, _, _) => extra || ret is TyMissing(_) || ret is TyName("Unit", _, _) || ret is TyName("Never", _, _)
+    EBinary(_, _, _, _) | EInterp(_, _) | ETuple(_, _) | EArrayLit(_, _) | EStructLit(_, _, _, _) => false
+    _ =>
+      match ty_in_sight(tc, env, a) {
+        Some(TFn(_, r)) => extra || r is TUnit || r is TNever || ty_has_tparam(r)
+        Some(_) => false
+        None => unsure && !expr_is_simple_default_lit(a)
+      }
+  }
+}
+
+///|
+/// The type of `e`, where it shows without checking `e`.
+fn ty_in_sight(tc : TypeChecker, env : Env, e : Expr) -> Option[Ty] {
+  match e {
+    EIdent(n, _) =>
+      match env_lookup(env, n) {
+        Some(b) => if ty_has_unresolved(b.ty) { None } else { Some(b.ty) }
+        None => match tc.fns.get(n) { Some(fi) => Some(TFn(fi.param_tys, fi.ret_ty)); None => None }
+      }
+    EField(x, f, _) => match ty_in_sight(tc, env, x) { Some(TStruct(sn, args)) => agg_field_ty(tc, sn, args, f); _ => None }
+    EIndex(x, _, _) => uc_elem_ty(ty_in_sight(tc, env, x)?)
+    ECall(f, _, _) => match ty_in_sight(tc, env, f) { Some(TFn(_, r)) if !ty_has_tparam(r) => Some(r); _ => None }
+    EUnary("await", ECall(f, _, _), _) => {
+      let ty = if f is EIdent(n, _) && env_lookup(env, n) is None && tc.fns.get(n) is Some(fi) {
+        awaited_ty(fi)?
+      } else {
+        // (an async closure has its callback last)
+        guard ty_in_sight(tc, env, f)? is TFn(ps, _) && ps.length() > 0 && ps[ps.length() - 1] is TFn(rs, _) && rs.length() == 1 else { return None }
+        rs[0]
+      }
+      if ty_has_tparam(ty) { None } else { Some(ty) }
+    }
+    _ => None
+  }
+}
+
+///|
+/// The type of the call at `sp`, just checked: unknown when it lacks its `.await`.
+fn tc_unless_missed(tc : TypeChecker, ty : Ty, sp : Span) -> Ty {
+  if tc.await_missed.length() == 0 { return ty }
+  let key = span_idx_lookup_base(tc.span_idx, sp)
+  if !tc.await_missed.contains(key) { return ty }
+  tc.await_missed.remove(key)
+  TError
+}
+
+///|
+/// What the callback of the `.await` that is checked takes: `ty`, and of what that leaves unknown, what is wanted there.
+fn await_filled(tc : TypeChecker, ty : Ty) -> Ty {
+  match tc.await_expected {
+    Some(e) if ty_has_unresolved(ty) && ty_compat(ty, e) => ty_fill_unresolved(ty, e)
+    _ => ty
+  }
+}
+
+///|
+/// The type of `%k` where a parameter of type `expected` receives it.
+fn await_hole_ty(tc : TypeChecker, sp : Span, expected : Option[Ty]) -> Ty {
+  let key = span_idx_intern_base(tc.span_idx, sp)
+  let ty = match expected {
+    Some(TFn(ps, TUnit)) if ps.length() == 0 => TFn([], TUnit)
+    Some(TFn(ps, TUnit)) if ps.length() == 1 => TFn([await_filled(tc, ps[0])], TUnit)
+    Some(TError) | None => TError
+    Some(t) => {
+      async_err(tc, sp, "the awaited callback has type `" + ty_to_string(t) + "`", "`(R) -> Unit` or `() -> Unit`", ty_to_string(t), "await a callback that takes at most one value (pass a tuple or struct for more)")
+      TError
+    }
+  }
+  match tc.await_sites.get(key) {
+    Some(s) => tc.await_sites.set(key, AwaitSite::{ ..s, ty: ty })
+    None => ()
+  }
+  ty
+}
+
+///|
+/// The callback of the `.await` that is checked, as the type wanted there shows it. Where that is `Unit`, a
+/// literal (`lit`) may still give its callback a value, which is dropped, and at an `into` parameter one that is converted.
+fn await_wants(tc : TypeChecker, lit : Bool) -> Option[Ty] {
+  match tc.await_expected {
+    Some(t) if !(lit && (t is TUnit || tc.await_soft)) => Some(async_k_ty(t))
+    _ => None
+  }
+}
+
+///|
+/// The type of `e`, checked without its `.await`; None where that is an error.
+fn ty_unawaited(tc : TypeChecker, env : Env, e : Expr) -> Option[Ty] {
+  let mark = tc.diagnostics.length()
+  let ty = check_expr(tc, env, e, None)
+  let ok = tc.diagnostics.length() == mark
+  tc_drop_diags(tc, mark)
+  if ok { Some(ty) } else { None }
+}
+
+///|
+/// Replaces the errors since `mark` when `.await` was meant as a field: `ty`, the type of
+/// what it is written after, has a field `await`.
+fn await_names_field(tc : TypeChecker, ty : Ty, sp : Span, mark : Int) -> Bool {
+  let found = match ty {
+    TStruct(name, _) =>
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => str_arr_contains(si.field_names, "await")
+        None => false
+      }
+    _ => false
+  }
+  if found {
+    tc_drop_diags(tc, mark)
+    async_err(tc, sp, "`.await` always waits for a call: the field `await` of `" + ty_to_string(ty) + "` cannot be read or written this way", "async call", "field `await`", "rename the field `await` of `" + ty_to_string(ty) + "`")
+  }
+  found
+}
+
+///|
+/// What else to say where a function that is `found` calls back with nothing and the one `want`ed does with a
+/// value, as for an async closure that gives `Unit` to a generic `f : ((T) -> Unit) -> Unit`.
+fn no_value_hint(found : Ty, want : Ty) -> String {
+  let takes = fn(t : Ty) { if t is TFn(ps, TUnit) && ps.length() > 0 && ps[ps.length() - 1] is TFn(ks, TUnit) { ks.length() } else { -1 } }
+  if takes(found) == 0 && takes(want) == 1 { "; an async closure that gives `Unit` calls back with nothing: let it give a value, as `true`" } else { "" }
+}
+
+///|
+/// Whether an async closure is given where a plain function is `want`ed: one that takes no callback last.
+fn async_unwanted(want : Option[Ty]) -> Bool {
+  guard want is Some(TFn(takes, gives)) else { return false }
+  let last = if takes.length() > 0 { takes[takes.length() - 1] } else { TUnit }
+  !(gives is TUnit || gives is TError) || !(last is TError || last is TFn(_, TUnit) || last is TFn(_, TError))
+}
+
+///|
+/// The async closure at `sp`, whose `params` these are, is given where a plain `want` is wanted. Where that
+/// takes more or fewer values too, what was reported in it, from the `mark`-th on, may only be so for that.
+fn err_async_unwanted(tc : TypeChecker, sp : Span, mark : Int, params : Array[Param], want : Ty) -> Ty {
+  guard want is TFn(takes, gives) else { return TError }
+  if takes.length() != params.length() - 1 { tc_drop_diags(tc, mark) }
+  let names : Array[String] = []
+  for i in 0..<takes.length() { names.push(if i < params.length() - 1 { params[i].name } else { "_" }) }
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "an async closure is given where a plain one is called", ty_to_string(want), "`async fn(...)`",
+    if gives is TUnit {
+      "nothing waits for an async closure here: start it in a plain one, `fn(" + names.join(", ") + ") { " + START_ASYNC + " }`"
+    } else {
+      "what calls this closure needs its result at once: write a plain one, and `.await` outside of it, before or after that call, or in a loop in place of it"
+    })
+  TError
+}
+
+///|
+/// `inner.await`.
+fn check_await_expr(tc : TypeChecker, env : Env, inner : Expr, sp : Span, expected : Option[Ty], soft : Bool) -> Ty {
+  let mark = tc.diagnostics.length()
+  if env.async_state != 1 || env.in_default_expr {
+    if ty_unawaited(tc, env, inner) is Some(t) && await_names_field(tc, t, sp, mark) { return TError }
+    async_err(tc, sp,
+      if env.async_state == 2 { "cannot use `.await` in a `match` guard" } else { "`.await` outside `async fn` or an async closure" },
+      "async body", "`.await`",
+      if env.async_state == 2 {
+        "await before the `match`, or test the value in the arm's body"
+      } else if env.async_state == 3 {
+        "the call this closure is given to needs its result at once: let that call end, keep what it gives in a variable, and `.await` after it, in an `async fn` or an async closure; a handler, called later, starts the part that waits: `" + START_ASYNC + "`"
+      } else {
+        "make the enclosing function `async fn`, or its closure `async fn(...) -> R { ... }`; a handler or a `test`, which is neither, starts the part that waits: `" + START_ASYNC + "`"
+      })
+    return TError
+  }
+  let hsp = await_hole_span(sp)
+  let key = span_idx_intern_base(tc.span_idx, hsp)
+  let saved = (tc.await_expected, tc.await_soft)
+  tc.await_expected = expected
+  tc.await_soft = soft
+  let kty = match inner {
+    EClosure(ps, _, _, csp) =>
+      if ps.length() != 1 || ps[0].async_k == 2 {
+        async_err(tc, csp, "an awaited closure literal takes exactly its callback", "`(fn(k) { ... }).await`", ps.length().to_string() + " parameter(s)", "write `(fn(k) { old_k(..., k) }).await`; an async closure is called first: `(async fn() -> R { ... })().await`")
+        TError
+      } else {
+        // What its callback takes, where that is neither written nor wanted, its body shows, as for any
+        // closure that nothing outside tells it.
+        tc.await_lit = ps[0].ty is TyMissing(_)
+        let cty = check_expr(tc, env, inner, Some(TFn([await_wants(tc, true).unwrap_or(TError)], TUnit)))
+        tc.await_sites.set(key, AwaitSite::{ at: 0, ty: TError })
+        match cty {
+          TFn(cps, r) if cps.length() == 1 => {
+            if !(r is TUnit) && !(r is TError) {
+              async_err(tc, csp, "an awaited closure literal returns `Unit`: `.await` would drop its `" + ty_to_string(r) + "`", "`fn(k) { ... }` returning `Unit`", "-> " + ty_to_string(r), "hand the result to the callback: `k(value)`")
+            }
+            if cps[0] is TFn(ks, _) && tys_hold_scope(ks) {
+              tc_err_scope_escape(tc, sp, "this `.await` would give a `Scope`", ty_to_string(ks[0]), "do the scoped work inside the closure and hand its result to the callback")
+            }
+            await_hole_ty(tc, hsp, Some(cps[0]))
+          }
+          _ => TError
+        }
+      }
+    ECall(callee, args, csp) => {
+      let of_closure = match callee {
+        EClosure(ps, _, _, _) => async_k_index(ps) >= 0
+        EIdent(name, _) => env_lookup(env, name) is Some(b) && b.ty is TFn(_, _) && tc.async_lets.contains(span_idx_lookup_base(tc.span_idx, b.decl_span))
+        _ => false
+      }
+      if of_closure { tc.await_sites.set(key, AwaitSite::{ at: args.length(), ty: TError }) }
+      let _ = check_expr(tc, env, ECall(callee, args_with_hole(args, args.length(), sp), csp), None)
+      await_site_ty(tc, key)
+    }
+    EMethodCall(obj, m, args, csp) => {
+      let _ = check_expr(tc, env, EMethodCall(obj, m, args_with_hole(args, args.length(), sp), csp), None)
+      await_site_ty(tc, key)
+    }
+    _ => TError
+  }
+  tc.await_expected = saved.0
+  tc.await_soft = saved.1
+  if tc_has_err_since(tc, mark) && !tc.await_sites.contains(key) { note_await_at_once(tc, env, inner, mark, sp) }
+  check_scope_at_await(tc, env, sp)
+  if kty is TError && !(inner is EClosure(_, _, _, _)) && tc.diagnostics.length() <= mark + 1 && ty_unawaited(tc, env, inner) is Some(t) {
+    // (why the type is unknown is reported where it comes from)
+    if await_names_field(tc, t, sp, mark) || t is TError && tc.diagnostics.length() == mark { return TError }
+  }
+  if !tc_has_err_since(tc, mark) {
+    match kty {
+      // Of a part that is unknown, a later use may show the type. If none does, the call asks for it.
+      TFn(_, _) => ()
+      _ if inner is EClosure(_, _, _, _) => ()
+      _ => async_err(tc, sp, "this expression cannot be awaited", "a direct call to an `async fn`, a function with an `async k` parameter or an async closure bound by `let`, or a closure literal `(fn(k) { ... })`", "other expression",
+        match inner {
+          EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => "write `.await` right after the call, inside the block: `unsafe { f(x).await }`"
+          ECall(_, _, _) | EMethodCall(_, _, _, _) => "remove `.await`, or await a literal that passes the callback on: `(fn(k) { f(..., k) }).await`"
+          ETry(_, _) => "wait first: `f(...).await?`"
+          _ => "only a call can be awaited: write `f(...).await`, or remove `.await` from a value that is already here"
+        })
+    }
+  }
+  match kty {
+    TFn(ps, _) => {
+      guard ps.length() > 0 else { return TUnit }
+      if ps[0] is TNever { tc_mark_never_call(tc, sp) }
+      ps[0]
+    }
+    _ => TError
+  }
+}
+
+///|
+/// Replaces the errors since `mark` when `e` calls what takes no callback, as all that is built in:
+/// `.await` gave it one argument too many, and what else is reported may come from it. Of a function
+/// value that takes one, nothing is reported yet: it does not say that it calls that once.
+fn note_await_at_once(tc : TypeChecker, env : Env, e : Expr, mark : Int, sp : Span) -> Unit {
+  let (f, csp) = match e {
+    EMethodCall(x, m, _, csp) => (EField(x, m, csp), csp)
+    ECall(f, _, csp) => (f, csp)
+    _ => return
+  }
+  let hsp = await_hole_span(sp)
+  let mut counted = false
+  for i in mark..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    let counts = d.code == "E_ARITY_MISMATCH" || d.message.contains(" argument(s), found ")
+    if d.line == hsp.line && d.col == hsp.col || counts && d.line == csp.line && d.col == csp.col { counted = true }
+  }
+  if !counted { return }
+  tc_drop_diags(tc, mark)
+  if ty_in_sight(tc, env, f) is Some(TFn(ps, _)) && ps.length() > 0 && ps[ps.length() - 1] is TFn(_, _) { return }
+  let (name, call) = match f {
+    EIdent(n, _) | EField(_, n, _) => ("`" + n + "`", n)
+    EPath(t, n, _) => ("`" + t + "::" + n + "`", t + "::" + n)
+    EClosure(_, _, _, _) => ("this closure", "(fn(...) { ... })")
+    _ => ("this function", "f")
+  }
+  err_await_at_once(tc, sp, name, call)
+}
+
+///|
+/// The `.await` at `sp` of `call(...)`, whose function, `name`, takes no callback.
+fn err_await_at_once(tc : TypeChecker, sp : Span, name : String, call : String) -> Unit {
+  async_err(tc, sp, name + " cannot be awaited: it takes no callback, and gives its result at once", "`" + call + "(...)`", "`" + call + "(...).await`", "remove `.await`")
+  let end = tc_member_name_span(tc, sp)
+  tc_add_edit(tc, TextEdit::{ file: sp.file, line: sp.line, col: sp.col, end_line: end.line, end_col: end.col + 5, replacement: "", applicability: "machine" })
+}
+
+///|
+/// A `Scope` still in scope at a wait: the function may go on after the `scope`
+/// callback that lent it has returned. A parameter is reported where it is declared, where
+/// `check_async_scope` reports it too.
+fn check_scope_at_await(tc : TypeChecker, env : Env, sp : Span) -> Unit {
+  let floor = if env.closure_scope_floor < env.sc.marks.length() { env.sc.marks[env.closure_scope_floor] } else { 0 }
+  for i in floor..<env.sc.binds.length() {
+    let b = env.sc.binds[i]
+    if !ty_holds_scope(b.ty) {
+      if tc_is_infer_pending(tc, b.decl_span) && env.waits is Some(w) { w.untyped.set(span_idx_lookup_base(tc.span_idx, b.decl_span), sp) }
+      continue
+    }
+    let mut of_body = false
+    for p in env.async_params {
+      if b.is_param && p.name == b.name {
+        of_body = true
+        err_async_scope_param(tc, p, b.ty)
+      }
+    }
+    if !of_body {
+      err_scope_at_await(tc, sp, b, b.ty)
+      return
+    }
+  }
+}
+
+///|
+fn err_scope_at_await(tc : TypeChecker, sp : Span, b : VarBinding, t : Ty) -> Unit {
+  tc_err_scope_escape(tc, sp, "`" + b.name + "` is still in scope at this `.await`", b.name + " : " + ty_to_string(t), "do the scoped work in a function that is not `async`, or before the first `.await` in a block of its own that ends there")
+}
+
+///|
+/// A first use of the callback of `(fn(k) { ... }).await` that calls it with `n`
+/// arguments: `k` is a function of `n` values, which the call then fills in.
+fn await_lit_call(tc : TypeChecker, env : Env, name : String, n : Int) -> Unit {
+  if tc.closure_param_refine.length() == 0 { return }
+  match env_lookup(env, name) {
+    Some(b) if b.ty is TError && b.is_param && b.decl_span.line > 0 => {
+      let key = span_idx_lookup_base(tc.span_idx, b.decl_span)
+      if tc.closure_param_refine.get(key) is Some(TError) {
+        let ptys : Array[Ty] = []
+        for _ in 0..<n { ptys.push(TError) }
+        let ty = TFn(ptys, TUnit)
+        env_update_closure_param_ty(env, name, b.decl_span, ty)
+        tc.closure_param_refine.set(key, ty)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn await_site_ty(tc : TypeChecker, key : Int64) -> Ty {
+  match tc.await_sites.get(key) {
+    Some(s) => s.ty
+    None => TError
+  }
+}
+
+///|
+/// Remembers `let f = async fn(...) { ... }`: `f(...)` can be awaited.
+fn note_async_let(tc : TypeChecker, init : Expr, is_mut : Bool, sp : Span) -> Unit {
+  match init {
+    EClosure(ps, _, _, _) if !is_mut && async_k_index(ps) >= 0 =>
+      tc.async_lets.set(span_idx_intern_base(tc.span_idx, sp), true)
+    _ => ()
+  }
+}
+
+///|
+/// Reports `f(...)` without its `.await`, `f` an async closure bound by `let` that takes
+/// the `ptys` with its callback, and checks the arguments.
+fn async_let_missed(tc : TypeChecker, env : Env, b : VarBinding, name : String, args : Array[Expr], ptys : Array[Ty], sp : Span) -> Bool {
+  if args.length() >= ptys.length() || args_hole(args) is Some(_) || !tc.async_lets.contains(span_idx_lookup_base(tc.span_idx, b.decl_span)) { return false }
+  async_err(tc, sp, "`" + name + "` is async: this call never runs what follows it without `.await`", "`" + name + "(...).await`", "`" + name + "(...)`", "write `" + name + "(...).await`, or pass a callback as the last argument where the result is not awaited")
+  let own = ptys.copy()
+  ignore(own.pop())
+  check_value_args(tc, env, sp, "closure `" + name + "`", span_key(b.decl_span), own, args)
+  true
+}
+
+///|
+/// Every `async` closure, to the lock around it: what follows a wait in one may run when the lock is
+/// released, so it is a function from outside, and code there has what it captures and is called with.
+fn reg_async_fn(st : RegionState) -> Int { reg_top_level(st, "async fn") }
+
+///|
+/// Whether `r` is an `async` closure, or has one in it.
+fn reg_has_async(st : RegionState, r : Int) -> Bool {
+  let at = reg_async_fn(st) / 8
+  let mut found = false
+  reg_walk(st, [r / 8], fn(id, _) { found = found || id == at; !found })
+  found
+}
+
+///|
+/// An `async` closure in the callback of a lock.
+fn region_async_closure(tc : TypeChecker, env : Env, st : RegionState, params : Array[Param], body : Array[Stmt]) -> Int {
+  st.last_clo = -1
+  let out = reg_async_fn(st)
+  let seen : Map[String, Bool] = Map([])
+  for u in clo_captures(params, body) {
+    if seen.contains(u.name) { continue }
+    seen.set(u.name, true)
+    guard env_lookup(env, u.name) is Some(b) && reg_var(tc, env, st, u.name) is Some(x) else { continue }
+    let n = st.nodes[x / 8]
+    if ((reg_holds(st, x / 8) | n.in_lock_mask) & st.active_locks) == 0 {
+      // What it assigns to a variable is from outside, too.
+      if reg_edge(st, out, x) && b.is_mut { let _ = reg_edge(st, x, reg_outside(st)) }
+      continue
+    }
+    tc_err(
+      tc,
+      u.span,
+      "E_NOT_SEND",
+      "cannot use `" + u.name + "` in an `async` closure: it is, or may hold, part of a value guarded by a `Mutex`, and what follows an `.await` may run after the lock is released",
+      "Send data taken from the guarded value",
+      ty_to_string(b.ty),
+      "take what the closure needs out as `Send` data first (`let n = v[0]`, `let xs = v.to_imm()`); or start it after this callback, and lock again after its `.await`",
+    )
+  }
+  out
+}
+
+///|
+/// Reports an `async` function that gets into a guarded value: it is called under the lock, with parts of it.
+fn async_in_lock_err(tc : TypeChecker, sp : Span, what : String, found : String) -> Unit {
+  tc_err(
+    tc, sp, "E_NOT_SEND",
+    what + " may run after the lock is released, with what the function has and was given",
+    "a function that is done when it returns", found,
+    "guard only `Send` data that says what to call, and call it after the lock is released; or put in a plain function, written in a callback of the lock, that starts an `async` closure with only `Send` data in it",
+  )
+}
+
+///|
+/// Reports `e`, of the type `t`, which a callback puts into the guarded value: it has an `async` closure in it.
+fn async_put_err(tc : TypeChecker, e : Expr, t : Ty) -> Unit {
+  let what = "cannot put this in a value guarded by a `Mutex`: it is, or has, an `async` closure, and what follows an `.await` in there"
+  async_in_lock_err(tc, expr_span(e), what, ty_to_string(t))
+}

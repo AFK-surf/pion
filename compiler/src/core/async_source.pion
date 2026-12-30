@@ -1,0 +1,51 @@
+///|
+// How reports show what is `async`: an `async fn` without the callback it hides, and, for `type_source.pion`, where what
+// a wait gives is written: as the result of the `async fn`, or in the type of the callback that is `async` in the call.
+
+///|
+/// The type of a function with these parameters as its declaration reads: that of an `async fn` without the callback it hides.
+fn fn_ty_as_written(params : Array[Param], ptys : Array[Ty], ret : Ty) -> Ty {
+  let at = async_k_index(params)
+  if at < 0 { return TFn(ptys, ret) }
+  let shown = ptys.copy()
+  ignore(shown.remove(at))
+  TFn(shown, async_ret_ty(params, ptys).unwrap_or(ret))
+}
+
+///|
+/// The call `x` as its `.await` at `sp` is checked: with the callback among its arguments.
+fn awaited_call(tc : TypeChecker, x : Expr, sp : Span) -> Option[Expr] {
+  let at = tc_await_site(tc, sp)?.at
+  match x {
+    ECall(f, args, csp) => Some(ECall(f, args_with_hole(args, at, sp), csp))
+    EMethodCall(o, m, args, csp) => Some(EMethodCall(o, m, args_with_hole(args, at, sp), csp))
+    _ => None
+  }
+}
+
+///|
+/// Whether the call with these arguments is awaited (`awaited_call`).
+fn args_wait(args : Array[Expr]) -> Bool {
+  for a in args { if a is EIdent(n, _) && n == AWAIT_K { return true } }
+  false
+}
+
+///|
+/// What a call of `f` with `args` gives.
+fn given_ty(f : FnInfo, args : Array[Expr]) -> Ty { if args_wait(args) { awaited_ty(f).unwrap_or(TError) } else { f.ret_ty } }
+
+///|
+/// What a call of `f`, the function `name`, with `args` has its type from: its kind, what to say of it and where the type is
+/// written, if it is.
+fn given_by(f : FnDecl, args : Array[Expr], name : String) -> (SourceKind, String, TypeExpr) {
+  let waits = args_wait(args)
+  for p in f.params {
+    if p.async_k == 1 && waits {
+      let te = match p.ty { TyFn(takes, _, _) if takes.length() == 1 => takes[0]; _ => TyMissing(p.span) }
+      return (SrcDecl, "what `" + p.name + "` of " + name + " takes", te)
+    }
+    // It gives nothing to who hands it a callback.
+    if p.async_k == 2 && !waits { return (SrcRet, name, TyMissing(p.span)) }
+  }
+  (SrcRet, name, written_ret(f.params, f.ret_ty))
+}

@@ -396,6 +396,21 @@ fn check_unary_expr(
 }
 
 ///|
+/// What to write instead of calling the value of `callee`, which is no function, at `sp`:
+/// `x |> f(a).await` is such a call.
+fn not_callable_fix(callee : Expr, args : Array[Expr], sp : Span) -> String {
+  let mut f = callee
+  let mut then = ""
+  while f is EUnary("await", _, _) || f is ETry(_, _) {
+    match f { EUnary(_, x, _) => { then = ".await" + then; f = x }; ETry(x, _) => { then = "?" + then; f = x }; _ => () }
+  }
+  let x = if args.length() == 1 { expr_span(args[0]) } else { sp }
+  // Only what is piped stands before the call.
+  if then == "" || !(f is ECall(_, _, _) || f is EMethodCall(_, _, _, _)) || x.line > sp.line || x.line == sp.line && x.col >= sp.col { return "call a function or closure value" }
+  "`x |> f(...)" + then + "` calls what `f(...)" + then + "` gives: write `(x |> f(...))" + then + "`"
+}
+
+///|
 /// `check_expr_inner` arm for `ECall`, outlined so the dispatcher keeps a small
 /// stack frame (deep `else if` / nested-expression recursion re-enters it per level).
 fn check_call_expr(
@@ -410,6 +425,7 @@ fn check_call_expr(
 ) -> Ty {
   match callee {
     EIdent(name, _) => {
+      await_lit_call(tc, env, name, args.length())
       // Only its type says whether the call runs a local variable or passes over it.
       let has_local_fn = match call_local(env, name) {
         Some(is_fn) => is_fn
@@ -1081,6 +1097,7 @@ fn check_call_expr(
         Some(b) =>
           match b.ty {
             TFn(ptys, rty) => {
+              if async_let_missed(tc, env, b, name, args, ptys, sp) { return TError }
               // An unannotated closure parameter whose function type still has
               // `TError` holes (tracked in `tc.closure_param_refine`) is refined in
               // place from the concrete argument types and the expected result type
@@ -1926,6 +1943,11 @@ fn check_value_call(
   // A closure is told what to give, and that nothing tells the types of its parameters.
   let callee_exp : Option[Ty] = match (callee, expected) {
     (EClosure(ps, TyMissing(_), _, _), Some(er)) => Some(TFn(Array::make(ps.length(), TError), er))
+    (EClosure(ps, TyMissing(_), _, _), _) if async_k_index(ps) >= 0 && args_hole(args) is Some(_) && await_wants(tc, false) is Some(k) => {
+      let takes = Array::make(ps.length(), TError)
+      takes[ps.length() - 1] = k
+      Some(TFn(takes, TUnit))
+    }
     _ => None
   }
   let cty = check_expr(tc, env, callee, callee_exp)
@@ -1970,7 +1992,7 @@ fn check_value_call(
         "cannot call value of non-function type `" + ty_to_string(cty) + "`",
         "function type",
         ty_to_string(cty),
-        "call a function or closure value",
+        not_callable_fix(callee, args, sp),
       )
       if tc.record_types {
         qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
@@ -2867,6 +2889,7 @@ fn check_if_expr(
     false
   }
   let then_fresh = env.last_expr_fresh || (match then_ty { TNever => true; _ => false })
+  let then_waited = wait_join(env, Some(""), then_fresh)
   env.branch_depth = env.branch_depth - 1
   env_pop(env)
   match else_opt {
@@ -2904,6 +2927,7 @@ fn check_if_expr(
       uniq_branch_record_and_restore(env, if_u_snapshot, false)
       uniq_branch_commit(env, if_u_snapshot)
       env.last_expr_fresh = then_fresh && else_fresh
+      if env.waits is Some(_) { wait_set_lost(env, wait_join(env, then_waited, else_fresh)) }
       if env.track_unique {
         match env.uc { Some(ut) if uc_if_pushed || ut.has_asks => uc_if_finish(ut, uc_if_pushed, env.last_expr_fresh, else_ty is TNever); _ => () }
       }
@@ -2978,6 +3002,7 @@ fn check_match_expr(
   let mut res_ty : Option[Ty] = if soft_exp { None } else { expected }
   let mut all_arms_fresh = true
   let mut uc_m_all = false
+  let mut arms_waited = Some("")
   let m_u_snapshot = uniq_snapshot_active(env)
   let mut guard_uses : Option[Array[GuardUse]] = None
   // An arm whose pattern does not fit: what it was to match is not known.
@@ -3010,7 +3035,10 @@ fn check_match_expr(
     match arms[i].guard_expr {
       Some(ge) => {
         let watched = if scrut_fresh && env.track_unique && i + 1 < arms.length() { Some(uniq_guard_enter(tc, env, arms[i].pat)) } else { None }
+        let saved_async = env.async_state
+        if saved_async == 1 { env.async_state = 2 }
         let gty = check_cond_with_bindings(tc, env, ge)
+        env.async_state = saved_async
         if watched is Some(ws) {
           let uses = guard_uses.unwrap_or([])
           uniq_guard_leave(env, arms[i].pat, ws, uses)
@@ -3021,13 +3049,15 @@ fn check_match_expr(
       }
       None => ()
     }
+    let mut arm_waited : Option[String] = None
     let arm_local_u = if env.track_unique {
       match arms[i].body {
-        EIdent(an, _) =>
+        EIdent(an, an_sp) =>
           if env_binding_depth(env, an) >= env_depth(env) - 1 {
             match env_lookup(env, an) {
               Some(ab) => {
                 uc_settle(tc, env, ab)
+                arm_waited = wait_lost_of(tc, env, ab, an_sp)
                 ab.is_unique && ab.uniq_pre_inv == 0
               }
               None => false
@@ -3057,6 +3087,8 @@ fn check_match_expr(
     }
     let bty = check_expr_soft(tc, env, arms[i].body, arm_exp, arm_soft, soft_pair=arm_soft && soft_pair)
     let arm_fresh = arm_local_u || env.last_expr_fresh || (match bty { TNever => true; _ => false })
+    if arm_waited is Some(_) { wait_set_lost(env, arm_waited) }
+    arms_waited = wait_join(env, arms_waited, arm_fresh)
     if !arm_fresh {
       all_arms_fresh = false
     } else if env.track_unique && !arm_local_u && !(bty is TNever) {
@@ -3075,7 +3107,7 @@ fn check_match_expr(
         match bty {
           TUnit | TError | TNever => ()
           // An arm's body is no statement, `let` needs braces round it.
-          TResult(ok, _) => tc_err_unhandled(tc, env, expr_span(arms[i].body), arms[i].body, ok, bty, "{ let _ = ... }")
+          _ if ty_may_fail(tc, bty) => tc_err_unhandled(tc, env, expr_span(arms[i].body), arms[i].body, bty, "{ let _ = ... }")
           _ => ()
         }
       Some(rt) => {
@@ -3109,6 +3141,7 @@ fn check_match_expr(
   let mark = tc.diagnostics.length()
   if !lost_arm { check_match_exhaustiveness(tc, scrut_ty, arms, sp) }
   env.last_expr_fresh = all_arms_fresh
+  if env.waits is Some(_) { wait_set_lost(env, arms_waited) }
   if env.track_unique {
     match env.uc { Some(ut) if uc_m_scrut || uc_m_all || ut.has_asks => uc_match_exit(ut, uc_m_scrut, uc_m_all, all_arms_fresh); _ => () }
   }
@@ -3167,13 +3200,13 @@ fn tc_note_mut_captures(tc : TypeChecker, env : Env, sp : Span, params : Array[P
 }
 
 ///|
-fn closure_param_is_refineable(p : Param, pty : Ty) -> Bool {
+fn closure_param_is_refineable(p : Param, pty : Ty, open : Bool) -> Bool {
   p.name != "_" &&
     p.span.line > 0 &&
     match p.ty {
       TyMissing(_) =>
         match pty {
-          TError => false
+          TError => open
           _ => ty_has_unresolved(pty)
         }
       _ => false
@@ -3263,7 +3296,7 @@ fn check_closure_discover_ptys(
       pty_def = TError
     }
     if ri < refine_param_idxs.length() && refine_param_idxs[ri] == j {
-      if !(pty_def is TError) {
+      if !(pty_def is TError) || ptys[j] is TError {
         let rk = span_idx_intern_base(tc.span_idx, params[j].span)
         env_define_param_at(env, params[j].name, pty_def, false, params[j].span)
         tc.closure_param_refine.set(rk, pty_def)
@@ -3344,6 +3377,10 @@ fn check_closure_expr(
   sp : Span,
   expected : Option[Ty],
 ) -> Ty {
+  let is_await_lit = tc.await_lit
+  tc.await_lit = false
+  let runs_in_call = (env.next_clo_arg || env.next_clo_once) && !async_fits(expected)
+  env.next_clo_arg = false
   tc_note_mut_captures(tc, env, sp, params, body)
   let mutex_callback = env.next_mutex_callback
   env.next_mutex_callback = false
@@ -3404,7 +3441,7 @@ fn check_closure_expr(
               TError
             }
             match inf {
-              TError if want_lost => TError
+              TError if want_lost || is_await_lit => TError
               TError => {
                 tc_err(
                   tc,
@@ -3432,17 +3469,25 @@ fn check_closure_expr(
     TyMissing(_) => false
     _ => true
   }
+  let is_async = async_k_index(params) >= 0
   let ret_opt : Option[Ty] = match ret_te {
     TyMissing(_) =>
       match expected {
-        Some(TFn(_, er)) =>
-          match er {
+        Some(TFn(eps, er)) =>
+          match if is_async { async_ret_ty(params, eps).unwrap_or(TError) } else { er } {
             TError => None
-            _ => Some(er)
+            r => Some(r)
           }
         _ => None
       }
-    _ => Some(resolve_type_expr(tc, ret_te, env.type_params))
+    _ => if is_async { async_ret_ty(params, ptys) } else { Some(resolve_type_expr(tc, ret_te, env.type_params)) }
+  }
+  let saved_async = env.async_state
+  let (saved_async_params, saved_waits) = (env.async_params, env.waits)
+  env.async_state = if is_async { 1 } else if runs_in_call { 3 } else { 0 }
+  if is_async {
+    env.async_params = params
+    if env.waits is None { env.waits = Some(async_waits(tc, env, sp, params, body)) }
   }
   let saved_ret_ty = env.ret_ty
   let saved_inferred_ret = env.inferred_ret
@@ -3470,7 +3515,7 @@ fn check_closure_expr(
     let mut has_refine = false
     let mut rpi = 0
     while rpi < params.length() {
-      if closure_param_is_refineable(params[rpi], ptys[rpi]) && !(env.in_no_io && tc_no_io_carries_world(tc, ptys[rpi])) {
+      if closure_param_is_refineable(params[rpi], ptys[rpi], is_await_lit) && !(env.in_no_io && tc_no_io_carries_world(tc, ptys[rpi])) {
         has_refine = true
         break
       }
@@ -3479,7 +3524,7 @@ fn check_closure_expr(
     if has_refine {
       let discover_idxs : Array[Int] = []
       while rpi < params.length() {
-        if closure_param_is_refineable(params[rpi], ptys[rpi]) && !(env.in_no_io && tc_no_io_carries_world(tc, ptys[rpi])) {
+        if closure_param_is_refineable(params[rpi], ptys[rpi], is_await_lit) && !(env.in_no_io && tc_no_io_carries_world(tc, ptys[rpi])) {
           discover_idxs.push(rpi)
         }
         rpi = rpi + 1
@@ -3527,7 +3572,7 @@ fn check_closure_expr(
             ptys[rj] = nty
             progressed = true
           }
-          if closure_param_is_refineable(params[rj], ptys[rj]) {
+          if closure_param_is_refineable(params[rj], ptys[rj], is_await_lit) {
             next_refine.push(rj)
           }
           ri = ri + 1
@@ -3538,6 +3583,7 @@ fn check_closure_expr(
         cur_refine = next_refine
         round = round + 1
       }
+      if is_await_lit && ptys[0] is TFn(ks, TUnit) && ks.length() == 1 { ptys[0] = TFn([await_filled(tc, ks[0])], TUnit) }
       if tc.in_pass3 && !env.in_default_arg {
         let mut ri = 0
         while ri < discover_idxs.length() {
@@ -3584,12 +3630,12 @@ fn check_closure_expr(
   let mut j = 0
   while j < params.length() {
     let mut pty_def = ptys[j]
-    if env.in_no_io && tc_no_io_carries_world(tc, ptys[j]) {
+    if env.in_no_io && params[j].async_k != 2 && tc_no_io_carries_world(tc, ptys[j]) {
       tc_no_io_param_err(tc, params[j].span, env.no_io_fn_name, ptys[j])
       pty_def = TError
     }
     let track_refine = tc.closure_retry_depth > 0 &&
-      closure_param_is_refineable(params[j], pty_def)
+      closure_param_is_refineable(params[j], pty_def, is_await_lit)
     if track_refine {
       let rk = span_idx_intern_base(tc.span_idx, params[j].span)
       env_define_param_at(env, params[j].name, pty_def, false, params[j].span)
@@ -3605,6 +3651,9 @@ fn check_closure_expr(
     j = j + 1
   }
   if tys_hold_scope(ptys) { tc.scope_live = true }
+  // To the lock around it an `async` closure is a function from outside, and so is all in it.
+  let saved_region = env.region_st
+  if is_async { env.region_st = None }
   let saved_ret = match env.region_st {
     Some(st) => st.ret
     None => None
@@ -3666,6 +3715,7 @@ fn check_closure_expr(
     }
     None => ()
   }
+  if is_async { env.region_st = saved_region }
   match ret_opt {
     Some(TNever) =>
       if !tc_lacks_ty(tc) && !stmts_diverge(tc, env, body, 1, false) {
@@ -3756,6 +3806,9 @@ fn check_closure_expr(
     env.unsafe_guard_span = saved_guard_span
   }
   env.unsafe_block_hit = saved_unsafe_hit
+  env.async_state = saved_async
+  env.async_params = saved_async_params
+  env.waits = saved_waits
   env.ret_ty = saved_ret_ty
   env.inferred_ret = saved_inferred_ret
   env.soft_ret_ty = saved_soft_ret
@@ -3821,7 +3874,7 @@ fn check_closure_expr(
     }
     None => eff_body_ty
   }
-  if tc.scope_live && !is_scope_callback { tc_check_scope_captures(tc, env, params, body, spawn_scope) }
+  if (tc.scope_live || is_async) && !is_scope_callback { tc_check_scope_captures(tc, env, params, body, spawn_scope) }
   if (tc.hole_tys.length() > 0 || tc.open_opt_exprs.length() > 0) && !ty_contains_never(final_ret) && !tc_has_err_since(tc, cl_diag_mark) {
     // One result may show what another leaves unknown.
     if open_rets.length() > 0 { tc.hole_rets.set(span_idx_intern_base(tc.span_idx, sp), open_rets) }
@@ -3833,8 +3886,13 @@ fn check_closure_expr(
       }
     }
   }
+  if is_async {
+    // (The body may have given the parameters and the result their types.)
+    if !has_explicit_ret { ptys[async_k_index(params)] = async_k_ty(final_ret) }
+    check_async_scope(tc, params, ptys, "an async closure")
+  }
   let final_ret = if ty_holds_scope(final_ret) {
-    tc_err_scope_escape(tc, sp, "closure cannot return a `Scope`", ty_to_string(final_ret), "do the work inside the closure, or pass the `Scope` on to a callback parameter")
+    if !is_async { tc_err_scope_escape(tc, sp, "closure cannot return a `Scope`", ty_to_string(final_ret), "do the work inside the closure, or pass the `Scope` on to a callback parameter") }
     TError
   } else {
     final_ret
@@ -3848,6 +3906,11 @@ fn check_closure_expr(
   // checked, unless a later pass (generic retry) records a concrete signature.
   let mut has_unres_param = false
   if !tc_has_err_since(tc, cl_diag_mark) {
+    if is_async && !has_explicit_ret && ty_has_unresolved(final_ret) {
+      // (What it gives is a parameter of its callback.)
+      has_unres_param = true
+      tc.async_lets.set(span_idx_intern_base(tc.span_idx, sp), true)
+    }
     let mut ui = 0
     while ui < params.length() && !has_unres_param {
       match params[ui].ty {
@@ -3862,10 +3925,12 @@ fn check_closure_expr(
   if (has_unnorm_unres && fits || has_unres_param) && !want_lost {
     tc.unres_closures.push(sp)
   }
-  let clo_ty = if exp_ptys.length() != params.length() && expected is Some(TFn(_, _)) && tc_has_err_since(tc, cl_diag_mark) {
-    tc_err_closure_arity(tc, sp, cl_diag_mark, params.length(), exp_ptys)
+  let clo_ty = if is_async && expected is Some(want) && async_unwanted(expected) {
+    err_async_unwanted(tc, sp, cl_diag_mark, params, want)
+  } else if exp_ptys.length() != params.length() && expected is Some(TFn(_, _)) && (is_async || tc_has_err_since(tc, cl_diag_mark)) {
+    tc_err_closure_arity(tc, sp, cl_diag_mark, params, exp_ptys)
   } else {
-    TFn(ptys, final_ret)
+    TFn(ptys, if is_async { TUnit } else { final_ret })
   }
   tc.closure_infer.set(span_idx_intern_base(tc.span_idx, sp), clo_ty)
   let cl_body_late_again = tc.late_again
@@ -4064,10 +4129,11 @@ fn check_spawn_expr(
             } else if cap.is_moved {
               uc_settle(tc, env, b)
               if !uniq_usable(env, b) { tc.uniq_lost = uc_lost_of(env, b) }
+              if wait_lost_of(tc, env, b, cap.span) is Some(why) { tc.uniq_lost = Some((b.name, LostWait(why))) }
               // Linear ownership transfer into spawned thread requires either `Send`
               // (or a Send-only closure) or uniquely owned local at the same loop/closure depth.
               if !is_send_ty(tc, b.ty, []) && !b.is_send_clo &&
-                !(uniq_usable(env, b)) {
+                !(uniq_usable(env, b) && unwaited_since_bound(tc, env, cap.span)) {
                 tc_err(
                   tc,
                   cap.span,
@@ -4139,8 +4205,9 @@ fn check_spawn_expr(
             match env_lookup(env, fname) {
               Some(fb) => {
                 uc_settle(tc, env, fb)
+                if wait_lost_of(tc, env, fb, fsp) is Some(why) { tc.uniq_lost = Some((fname, LostWait(why))) }
                 if !is_send_ty(tc, fb.ty, []) && !fb.is_send_clo &&
-                  !(uniq_usable(env, fb)) {
+                  !(uniq_usable(env, fb) && unwaited_since_bound(tc, env, fsp)) {
                   tc_err(
                     tc,
                     fsp,
@@ -4329,7 +4396,7 @@ fn check_try_expr(
             match env.ret_ty {
               TResult(_, _) => Some(TResult(exp_ok, TError))
               TOption(_) => Some(TOption(exp_ok))
-              _ => None
+              t => try_enum_giving(tc, t, exp_ok)
             }
           } else {
             None
@@ -4341,13 +4408,13 @@ fn check_try_expr(
     Some(TUnit) => true
     _ => false
   }
-  let ity = check_expr_soft(tc, env, inner, inner_exp, soft_exp && inner_exp is Some(_))
+  let ity = check_expr_soft(tc, env, inner, if inner_exp is Some(_) { inner_exp } else { try_local_ty(tc, env, inner, exp_is_unit) }, soft_exp && inner_exp is Some(_))
   match ity {
     TError => {
       tc_need_elem_ty(tc, inner, "use `?` on this value")
       TError
     }
-    TResult(t, _) | TOption(t) if try_tells_ret(env, ity) => t
+    _ if try_value_ty(tc, ity) is Some(t) && try_tells_ret(tc, env, ity) => t
     TResult(ok_ty, err_ty) =>
       match env.ret_ty {
         TResult(_, fn_err_ty) => {
@@ -4367,24 +4434,9 @@ fn check_try_expr(
                   tc_err(tc, sp, "E_TYPE_MISMATCH", "`?` error type `" + ty_to_string(err_ty) + "` does not match enclosing function error type `" + ty_to_string(fn_err_ty) + "`", ty_to_string(fn_err_ty), ty_to_string(err_ty), "return a matching error type `" + ty_to_string(fn_err_ty) + "`" + ir.available_hint)
                 }
             }
+            check_try_store(tc, env, inner, [err_ty, fn_err_ty], sp)
           } else {
-            // The error is returned as it is: it is laid out as the function returns it.
-            if ty_has_unresolved(err_ty) && !ty_has_unresolved(fn_err_ty) {
-              tc_refine_fn_values(tc, env, inner, TResult(ok_ty, fn_err_ty), "in `?` expression")
-            }
-            if uc_has_fn(tc, err_ty) || ty_has_tparam(err_ty) { rm_note_runs(tc.resolved_method_calls, sp, "=", "?") }
-          }
-          if env.mutex_store_returns is Some(rets) && rets.store is MsUpdate {
-            let chk_ty = if !is_send_ty(tc, err_ty, []) { err_ty } else { fn_err_ty }
-            if !is_send_ty(tc, chk_ty, []) {
-              mg_mark_store_return(tc, sp, rets.store)
-              if rets.root >= 0 && env.region_st is Some(st) && !reg_is_send(tc, st, chk_ty) {
-                let from = match reg_of(tc, env, st, inner) { Some(v) => reg_part(v); None => reg_outside(st) }
-                let _ = region_link_store(tc, env, st, rets.root, from, inner, chk_ty, keep_move=true)
-              } else {
-                let _ = check_mutex_value(tc, env, inner, chk_ty)
-              }
-            }
+            check_try_failure(tc, env, inner, ity, TResult(ok_ty, fn_err_ty), sp)
           }
           if exp_is_unit && ok_ty is TError {
             tc_refine_fn_values(tc, env, inner, TResult(TUnit, err_ty), "in `?` expression")
@@ -4413,19 +4465,55 @@ fn check_try_expr(
         }
       }
     _ => {
+      match try_enum(tc, ity) {
+        Some(ed) => return check_try_enum(tc, env, ed, ity, inner, sp, exp_is_unit)
+        None => ()
+      }
       tc_err(
         tc,
         sp,
         "E_TYPE_MISMATCH",
-        "`?` operator requires `Result[T, E]` or `Option[T]`",
-        "Result[T, E] or Option[T]",
+        "`?` operator requires `" + (match try_enum(tc, env.ret_ty) { Some(ed) => ed.name; None => "Result[T, E]` or `Option[T]" }) + "`",
+        match try_enum(tc, env.ret_ty) { Some(ed) => ed.name; None => "Result[T, E] or Option[T]" },
         ty_to_string(ity),
-        "apply `?` only to `Result` or `Option` expressions",
+        match try_enum(tc, env.ret_ty) { Some(ed) => "apply `?` only to `" + ed.name + "`, which this function returns"; None => "apply `?` only to `Result` or `Option` expressions" },
       )
-      let want = try_takes(env.ret_ty)
+      let want = try_takes(tc, env.ret_ty)
       tc_any_sources(tc, env, inner, if want is TError { [TOption(TError), TResult(TError, TError)] } else { [want] })
       TError
     }
+  }
+}
+
+///|
+/// `inner?`, `inner : it`, returns the failure of `inner` as it is. `back` is `it` with the failures of what
+/// the function returns: the failure is laid out as one of these.
+fn check_try_failure(tc : TypeChecker, env : Env, inner : Expr, it : Ty, back : Ty, sp : Span) -> Unit {
+  let (tys, out) = (try_failure_tys(tc, it), try_failure_tys(tc, back))
+  let mut open = false
+  let mut runs = false
+  for i, t in tys {
+    if ty_has_unresolved(t) && !ty_has_unresolved(out[i]) { open = true }
+    if uc_has_fn(tc, t) || ty_has_tparam(t) { runs = true }
+  }
+  if open { tc_refine_fn_values(tc, env, inner, back, "in `?` expression") }
+  if runs { rm_note_runs(tc.resolved_method_calls, sp, "=", "?") }
+  check_try_store(tc, env, inner, out, sp)
+}
+
+///|
+/// `inner?` in a callback of `Mutex::update` stores its failure, which holds one of `tys`, in the lock.
+fn check_try_store(tc : TypeChecker, env : Env, inner : Expr, tys : Array[Ty], sp : Span) -> Unit {
+  guard env.mutex_store_returns is Some(rets) && rets.store is MsUpdate else { return }
+  let mut held : Option[Ty] = None
+  for t in tys { if !is_send_ty(tc, t, []) { held = Some(t); break } }
+  guard held is Some(t) else { return }
+  mg_mark_store_return(tc, sp, rets.store)
+  if rets.root >= 0 && env.region_st is Some(st) && !reg_is_send(tc, st, t) {
+    let from = match reg_of(tc, env, st, inner) { Some(v) => reg_part(v); None => reg_outside(st) }
+    let _ = region_link_store(tc, env, st, rets.root, from, inner, t, keep_move=true)
+  } else {
+    let _ = check_mutex_value(tc, env, inner, t)
   }
 }
 
@@ -5427,6 +5515,14 @@ fn check_package_with_imports_mapped_plan_qt(
     stub_enum_by_global: Map([]),
     implicit_calls: Map([]),
     implicit_call_kinds: 0,
+    await_sites: Map([]),
+    async_lets: Map([]),
+    raw_async: Map([]),
+    await_expected: None,
+    await_soft: false,
+    await_lit: false,
+    await_missed: Map([]),
+    callback_guess: Map([]),
     resolved_method_calls: resolved_method_map_new(span_idx),
     never_calls: Map([]),
     builtin_assert_calls: Map([]),
@@ -5717,6 +5813,7 @@ fn check_package_with_imports_mapped_plan_qt(
         DEnum(ed) if !type_decl_lost(lost_types, ed.span) => {
           tc_check_dup_type_params(tc, ed.type_params, ed.span, "enum", "", ed.name)
           tc_check_dup_enum_variants(tc, ed)
+          if ed.is_try { check_try_decl(tc, ed) }
           let vinfos : Array[VariantInfo] = []
           let mut vi = 0
           while vi < ed.variants.length() {
@@ -6208,6 +6305,7 @@ fn check_package_with_imports_mapped_plan_qt(
             }
             let rty = resolve_type_expr(tc, tm.ret_ty, self_tp)
             tc_check_scope_sig(tc, tm.params, ptys, rty, tm.ret_ty, td.name + "::" + tm.name)
+            check_async_sig(tc, tm.params, ptys, rty, tm.span)
             tmethods.push(TraitMethodInfo::{
               name: tm.name,
               param_tys: ptys,
@@ -6716,6 +6814,7 @@ fn check_package_with_imports_mapped_plan_qt(
                         params: md.params,
                         ret_ty: md.ret_ty,
                         body: md.body,
+                        has_async: md.has_async,
                         span: md.span,
                         lparen_span: md.lparen_span,
                       }
@@ -7051,7 +7150,7 @@ fn check_package_with_imports_mapped_plan_qt(
                   j = j + 1
                 }
                 let exp_rty = subst_ty(tm.ret_ty, self_subst)
-                let exp_sig = format_method_sig_types(tm.name, exp_ptys, exp_rty)
+                let exp_sig = format_method_sig_types(tm.name, exp_ptys, exp_rty, params=if tmi < tinfo.decl.methods.length() { tinfo.decl.methods[tmi].params } else { [] })
                 match impl_methods.get(tm.name) {
                   None =>
                     tc_err(
@@ -7114,7 +7213,10 @@ fn check_package_with_imports_mapped_plan_qt(
                     }
                     let mut mq = 0
                     while mq < impl_fi.decl.params.length() && mq < tm_decl_params.length() {
-                      if impl_fi.decl.params[mq].is_mut != tm_decl_params[mq].is_mut {
+                      // The callback an `async fn` hides has no name and takes no
+                      // modifier: only the check for `async` below has words for it.
+                      let named = impl_fi.decl.params[mq].async_k != 2 && tm_decl_params[mq].async_k != 2
+                      if named && impl_fi.decl.params[mq].is_mut != tm_decl_params[mq].is_mut {
                         tc_err(
                           tc,
                           impl_fi.decl.params[mq].span,
@@ -7126,7 +7228,7 @@ fn check_package_with_imports_mapped_plan_qt(
                         )
                       }
                       let (ip, tp) = (impl_fi.decl.params[mq], tm_decl_params[mq])
-                      if ip.is_move != tp.is_move {
+                      if named && ip.is_move != tp.is_move {
                         tc_err(
                           tc,
                           ip.span,
@@ -7137,7 +7239,7 @@ fn check_package_with_imports_mapped_plan_qt(
                           "make the `move` markers of `" + tm.name + "` match the trait declaration",
                         )
                       }
-                      if ip.label_kind != tp.label_kind || ip.is_into != tp.is_into || (tp.label_kind != 0 && ip.name != tp.name) {
+                      if named && (ip.label_kind != tp.label_kind || ip.is_into != tp.is_into || (tp.label_kind != 0 && ip.name != tp.name)) {
                         tc_err(
                           tc,
                           ip.span,
@@ -7146,6 +7248,19 @@ fn check_package_with_imports_mapped_plan_qt(
                           param_shape(tp),
                           param_shape(ip),
                           "write `" + param_shape(tp) + " : ...`",
+                        )
+                      }
+                      // What `.await` leaves out for one it must leave out for the other.
+                      if (ip.async_k != 0) != (tp.async_k != 0) {
+                        let (want, got) = if tp.async_k != 0 { ("an `async` callback", "a plain parameter") } else { ("a plain parameter", "an `async` callback") }
+                        tc_err(
+                          tc,
+                          if ip.async_k == 2 { impl_fi.decl.span } else { ip.span },
+                          "E_TRAIT_METHOD_SIGNATURE",
+                          "parameter " + (mq + 1).to_string() + (if ip.async_k == 2 { ", the callback of the `async fn`," } else { " `" + ip.name + "`" }) + " of `" + tm.name + "` in `impl " + id.trait_name + " for " + id.target_type + "` must be " + want + " like the trait's",
+                          want,
+                          got,
+                          if ip.async_k == 2 { "write a plain `fn` with the trait's parameters, or make the trait's method `async fn`" } else { "put `async` on the same callback as the trait does (an `async fn` has it after its last required parameter)" },
                         )
                       }
                       mq = mq + 1
@@ -7167,6 +7282,7 @@ fn check_package_with_imports_mapped_plan_qt(
                         tm.name,
                         impl_fi.param_tys,
                         impl_fi.ret_ty,
+                        params=impl_fi.decl.params,
                       )
                       tc_err(
                         tc,
@@ -7693,7 +7809,8 @@ fn tc_check_pass3_and_finish(
               tc.decl_missing_ret = fd.ret_ty is TyMissing(_)
               tc.scope_live = tys_hold_scope(finfo.param_tys)
               env.fn_lparen_span = fd.lparen_span
-              env.fn_has_params = fd.params.length() > 0
+              // (the hidden callback of an `async fn` is not one that is written)
+              env.fn_has_params = fd.params.length() > 1 || (fd.params.length() == 1 && fd.params[0].async_k != 2)
               env.in_no_io = fd.no_io
               env.no_io_fn_name = if fd.receiver_type != "" {
                 fd.receiver_type + "::" + fd.name
@@ -7744,7 +7861,7 @@ fn tc_check_pass3_and_finish(
                   None => ()
                 }
                 let mut pty_def = finfo.param_tys[pi]
-                if fd.no_io && tc_no_io_carries_world(tc, finfo.param_tys[pi]) {
+                if fd.no_io && fd.params[pi].async_k != 2 && tc_no_io_carries_world(tc, finfo.param_tys[pi]) {
                   tc_no_io_param_err(tc, fd.params[pi].span, env.no_io_fn_name, finfo.param_tys[pi])
                   pty_def = TError
                 }
@@ -7767,11 +7884,12 @@ fn tc_check_pass3_and_finish(
                 env.unsafe_guard_kind = "unsafe_fn"
                 env.unsafe_guard_span = fd.span
               }
-              let body_ty = check_stmts(tc, env, fd_stmts, Some(finfo.ret_ty))
+              let body_ret = check_async_decl(tc, env, fd, finfo)
+              let body_ty = check_stmts(tc, env, fd_stmts, Some(body_ret))
               if f.has_move_or_spawn && (body_has_move || params_has_move(fd.params)) {
                 tc_check_moves_fn_decl(tc, fd.params, fd_stmts)
               }
-              tc_check_result(tc, env, "function", "", fd, fd_stmts, finfo.ret_ty, body_ty)
+              tc_check_result(tc, env, "function", "", fd, fd_stmts, body_ret, body_ty)
               tc_finish_move_fixes(tc, env, fd.params, fd_stmts, decl_mark.diags)
               tc.cur_fn_key = saved_fn_key
               tc_end_decl_mg(tc, fi, di, 0)
@@ -7966,7 +8084,7 @@ fn tc_check_pass3_and_finish(
                         None => ()
                       }
                       let mut pty_def = finfo.param_tys[pi]
-                      if md.no_io && tc_no_io_carries_world(tc, finfo.param_tys[pi]) {
+                      if md.no_io && md.params[pi].async_k != 2 && tc_no_io_carries_world(tc, finfo.param_tys[pi]) {
                         tc_no_io_param_err(tc, md.params[pi].span, env.no_io_fn_name, finfo.param_tys[pi])
                         pty_def = TError
                       }
@@ -7989,11 +8107,12 @@ fn tc_check_pass3_and_finish(
                       env.unsafe_guard_kind = "unsafe_fn"
                       env.unsafe_guard_span = md.span
                     }
-                    let body_ty = check_stmts(tc, env, md_stmts, Some(finfo.ret_ty))
+                    let body_ret = check_async_decl(tc, env, md, finfo)
+                    let body_ty = check_stmts(tc, env, md_stmts, Some(body_ret))
                     if f.has_move_or_spawn && (md_has_move || params_has_move(md.params)) {
                       tc_check_moves_fn_decl(tc, md.params, md_stmts)
                     }
-                    tc_check_result(tc, env, "impl method", id.trait_name, md, md_stmts, finfo.ret_ty, body_ty)
+                    tc_check_result(tc, env, "impl method", id.trait_name, md, md_stmts, body_ret, body_ty)
                     tc_finish_move_fixes(tc, env, md.params, md_stmts, decl_mark.diags)
                     tc.cur_fn_key = saved_fn_key
                     tc_end_decl_mg(tc, fi, di, mi)
@@ -8889,7 +9008,7 @@ fn tc_trait_method_params(tc : TypeChecker, tname : String, mem : String, fallba
 /// receiver (impl, bound, `dyn`): named / punned arguments, defaults and
 /// `opt?` resolve as in a function call, and a call writing every parameter
 /// positionally passes them in order (labels included). `ptys` are the
-/// parameter types with `Self` substituted. Records the slot order (an
+/// parameter types with `Self` substituted, `head` how the call is written. Records the slot order (an
 /// omitted parameter is an `opt?`, lowered to `None` of its type).
 fn check_trait_call_args(
   tc : TypeChecker,
@@ -8904,10 +9023,12 @@ fn check_trait_call_args(
   known~ : Option[FnInfo] = None,
   is_unsafe~ : Bool = false,
   first~ : Option[(Expr, Ty)] = None,
+  head~ : String = "",
 ) -> Unit {
   if is_unsafe || (match known { Some(fi) => fi.decl.is_unsafe; None => false }) {
     tc_require_unsafe(tc, env, sp, "unsafe_call", name)
   }
+  let args = tc_async_args(tc, env, params, offset, args, name, sp, in_order=true, head~)
   let n = if params.length() > offset { params.length() - offset } else { 0 }
   let mark = tc.diagnostics.length()
   let mut order : Array[Int] = []
@@ -9077,7 +9198,7 @@ fn check_bound_call(
   let ptys : Array[Ty] = []
   for t in tm.param_tys { ptys.push(subst_ty(t, self_subst)) }
   check_trait_call_args(tc, env, decl.params, ptys, offset, args, p.bound + "::" + tm.name, sp,
-    recv=recv, is_unsafe=decl.is_unsafe, first=first)
+    recv=recv, is_unsafe=decl.is_unsafe, first=first, head=(if first is None { tp } else { p.bound }) + "::" + tm.name)
   let target = p.bound + "::" + tp + "::" + tm.name
   let key = span_idx_intern_base(tc.span_idx, sp)
   tc.resolved_trait_methods.set(key, p.bound)
@@ -9099,7 +9220,7 @@ fn check_impl_call(
   let (ii, fi) = (p.impl_of, p.info)
   let target = ii.trait_name + "::" + ii.target_type + "::" + m
   check_trait_call_args(tc, env, tc_trait_method_params(tc, ii.trait_name, m, fi.decl.params), fi.param_tys, offset, args, target, sp,
-    recv=recv, known=Some(fi), first=first)
+    recv=recv, known=Some(fi), first=first, head=(if first is None { ii.target_type } else { ii.trait_name }) + "::" + m)
   rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, ii.target_type + "::" + m)
   if fn_statically_diverges(fi) { tc_mark_never_call(tc, sp) }
   if tc.record_analyze || env.record_pir_tys { tc_set_call_target(tc, sp, target) }
@@ -9235,7 +9356,7 @@ fn check_trait_path_call(
     tc_check_arg_values(tc, env, args, 0)
     return Some(TError)
   }
-  if args.length() == 0 {
+  if no_values(tc, args) {
     tc_err(tc, sp, "E_ARITY_MISMATCH", "`" + name + "` is called without the value whose type has the impl", "that value as the first argument", "no argument",
       "write the value first: `" + name + "(x, ..)`")
     return Some(TError)
@@ -9254,7 +9375,7 @@ fn check_trait_path_call(
   let place = match x { EMutArg(p, _) => p; e => e }
   // What a method that the trait does not declare does with `x`, only the impl for its type says.
   let p0 = if at >= 0 { info.decl.methods[at].params[0] } else {
-    Param::{ name: "self", is_mut: x is EMutArg(_, _), is_into: false, is_move: false, ty: TyMissing(sp), label_kind: 0, default_expr: None, span: sp }
+    Param::{ name: "self", is_mut: x is EMutArg(_, _), is_into: false, is_move: false, ty: TyMissing(sp), label_kind: 0, default_expr: None, span: sp, async_k: 0 }
   }
   let ty = check_call_arg(tc, env, Some(p0), x, None, name)
   let tname = ty_base_name(ty)

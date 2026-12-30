@@ -2,9 +2,9 @@
 # Seeded single-edit differential oracle (oracle.py has the details):
 #   check  one warm `pionc check --server` session vs a fresh `pionc check --json`
 #          with an empty CAS, round after round (ok + diagnostics byte-identical);
-#   build  a warm CAS vs an empty CAS, round after round (native image, wasm32
+#   build  a warm CAS vs an empty CAS, round after round (native images, wasm32
 #          module, run output and exit code, every cold CAS entry byte-identical).
-# Eight edit classes: body, sig, decl, effect, generic, attr, data, trivia.
+# Nine edit classes: body, sig, decl, effect, generic, attr, data, async, trivia.
 # Cross-package warm-vs-cold differential fuzzer (xpkg.py):
 #   Default run executes a fast smoke slice (PION_ORACLE_XPKG_CHAINS=2,
 #   PION_ORACLE_XPKG_STEPS=5, PION_ORACLE_XPKG_WORKERS=3,

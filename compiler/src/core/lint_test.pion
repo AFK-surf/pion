@@ -798,6 +798,10 @@ test "lint: dogfood self-check on compiler/src/core yields 0 L_* diagnostics on 
     "as_if.pion",
     "as_if_known.pion",
     "ast.pion",
+    "async.pion",
+    "async_lower.pion",
+    "async_source.pion",
+    "async_waits.pion",
     "borrow_cert_bridge.pion",
     "borrow_cert_core.pion",
     "borrow_oi.pion",
@@ -904,6 +908,7 @@ test "lint: dogfood self-check on compiler/src/core yields 0 L_* diagnostics on 
     "stub_head.pion",
     "trait_call_fix.pion",
     "trait_pick.pion",
+    "try_enum.pion",
     "stub_pos.pion",
     "ty_summary.pion",
     "type_source.pion",
@@ -1678,6 +1683,9 @@ test "lint: L_REDUNDANT_DISCARD positives, nested blocks, machine fix idempotenc
   // The fixed source type-checks and lints clean (fix is idempotent).
   let d2 = lt_lint_one(fixed)
   lt_assert(d2.length() == 0, "fixed source clean: " + check_result_to_json(d2))
+  // What a wait gives, too.
+  let waits = prelude + "async fn a() -> Int { f() }\nasync fn b() -> Result[Int, String] { Ok(f()) }\nasync fn run() -> Unit {\n  let _ = a().await\n  a().await |> ignore\n  let _ = b().await\n}\n"
+  assert_eq(lt_apply_machine_edits(waits, "main.pion", lt_lint_one(waits)), waits.replace("let _ = a()", "a()").replace(" |> ignore", ""))
 }
 
 ///|
@@ -2132,6 +2140,29 @@ test "lint wrap unsafe merges nested sites and parenthesizes brace heads" {
   assert_eq(lt_count_code(strict.tc.unsafe_lints, "L_UNUSED_UNSAFE"), 0)
   let (none, _) = lint_wrap_unsafe(strict.pkg, strict.tc, Map([(path, fixed)]))
   assert_eq(none.length(), 0)
+}
+
+///|
+test "lint wrap unsafe wraps an awaited call with its wait" {
+  let path = "waits.pion"
+  let src =
+    #|unsafe async fn raw(x : Int) -> Int { x }
+    #|struct S { x : Int }
+    #|unsafe async fn S::read(self : S, n : Int) -> Int { self.x + n }
+    #|async fn sum(s : S) -> Int {
+    #|  let a = raw(raw(1).await).await + s
+    #|    .read(2)
+    #|    .await
+    #|  if raw(a).await > 3 { return s.read(a).await }
+    #|  for i in 0..<raw(a).await { raw(i).await; }
+    #|  a
+    #|}
+  let checked = check_source_files_with_imports_mapped("waits", [path], [src], [], [], [], false, false, collect_unsafe_sites=true)
+  let (edits, _) = lint_wrap_unsafe(checked.pkg, checked.tc, Map([(path, src)]))
+  let fixed = lt_apply_machine_edits(src, path, edits)
+  let strict = check_source_files_full("waits", [path], [fixed])
+  lt_assert(strict.diagnostics.length() == 0, fixed + check_result_to_json(strict.diagnostics))
+  lt_assert(fixed.contains("unsafe { raw(raw(1).await).await }") && fixed.contains("return unsafe { s.read(a).await }"), fixed)
 }
 
 ///|

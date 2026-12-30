@@ -238,6 +238,9 @@ pub fn format_enum_sig(ed : EnumDecl) -> String {
   if ed.derive_eq {
     sb.write_string("#derive(Eq) ")
   }
+  if ed.is_try {
+    sb.write_string("#try ")
+  }
   sb.write_string("enum ")
   sb.write_string(ed.name)
   sb.write_string(format_type_params(ed.type_params))
@@ -359,10 +362,10 @@ fn default_expr_text(e : Expr) -> String {
     EClosure(ps, _, body, _) => {
       let names : Array[String] = []
       for p in ps {
-        names.push(p.name)
+        if p.async_k != 2 { names.push(p.name) }
       }
       let does = if body.length() == 1 && body[0] is SExpr(x, _) { default_expr_text(x) } else { "<expr>" }
-      "fn(" + names.join(", ") + ") { " + (if does == "<expr>" { "..." } else { does }) + " }"
+      (if names.length() < ps.length() { "async fn(" } else { "fn(" }) + names.join(", ") + ") { " + (if does == "<expr>" { "..." } else { does }) + " }"
     }
     _ => {
       let sb = StringBuilder()
@@ -389,6 +392,9 @@ fn write_param_sig_loc(
   param : Param,
   spaced_colon : Bool,
 ) -> Unit {
+  if param.async_k != 0 {
+    sb.write_string("async ")
+  }
   if param.is_into {
     sb.write_string("into ")
   }
@@ -398,7 +404,7 @@ fn write_param_sig_loc(
   if param.is_move {
     sb.write_string("move ")
   }
-  sb.write_string(param.name)
+  sb.write_string(if param.async_k == 2 { "_" } else { param.name })
   if param.label_kind == 1 {
     sb.write_string("~")
   } else if param.label_kind == 2 {
@@ -438,10 +444,42 @@ pub fn fn_attr_prefix(fd : FnDecl) -> String {
 }
 
 ///|
+/// The declaration as written: an `async fn` without its hidden callback, and
+/// with the type that callback takes as its return type.
+fn sig_as_written(params : Array[Param], ret : TypeExpr) -> (Array[Param], TypeExpr) {
+  let at = async_k_index(params)
+  if at < 0 { return (params, ret) }
+  let shown : Array[Param] = []
+  for i, p in params {
+    if i != at { shown.push(p) }
+  }
+  (shown, written_ret(params, ret))
+}
+
+///|
+/// `format_fn_sig` for people and agents to read (`sig_as_written`); the text
+/// of `format_fn_sig` itself is read back and hashed.
+pub fn format_fn_sig_as_written(fd : FnDecl) -> String {
+  if async_k_index(fd.params) < 0 { return format_fn_sig(fd) }
+  let (params, ret_ty) = sig_as_written(fd.params, fd.ret_ty)
+  let sb = StringBuilder()
+  sb.write_string(fn_attr_prefix(fd))
+  write_fn_sig(sb, FnDecl::{ ..fd, params: params, ret_ty: ret_ty }, "async fn ")
+  sb.to_string()
+}
+
+///|
 pub fn format_fn_sig(fd : FnDecl) -> String {
   let sb = StringBuilder()
   sb.write_string(fn_attr_prefix(fd))
-  sb.write_string(if fd.is_unsafe { "unsafe fn " } else { "fn " })
+  write_fn_sig(sb, fd, "fn ")
+  sb.to_string()
+}
+
+///|
+fn write_fn_sig(sb : StringBuilder, fd : FnDecl, kw : String) -> Unit {
+  if fd.is_unsafe { sb.write_string("unsafe ") }
+  sb.write_string(kw)
   if fd.receiver_type != "" {
     sb.write_string(fd.receiver_type)
     sb.write_string("::")
@@ -459,7 +497,6 @@ pub fn format_fn_sig(fd : FnDecl) -> String {
   }
   sb.write_string(") -> ")
   sb.write_string(type_expr_to_string(fd.ret_ty))
-  sb.to_string()
 }
 
 ///|
@@ -526,6 +563,17 @@ pub fn sig_extern_has_body(signature : String) -> Bool {
 
 ///|
 pub fn format_trait_sig(td : TraitDecl) -> String {
+  format_trait_sig_ex(td, false)
+}
+
+///|
+/// `format_trait_sig` with `async fn` methods as written.
+pub fn format_trait_sig_as_written(td : TraitDecl) -> String {
+  format_trait_sig_ex(td, true)
+}
+
+///|
+fn format_trait_sig_ex(td : TraitDecl, as_written : Bool) -> String {
   let sb = StringBuilder()
   sb.write_string("trait ")
   sb.write_string(td.name)
@@ -536,21 +584,21 @@ pub fn format_trait_sig(td : TraitDecl) -> String {
       sb.write_string("; ")
     }
     let m = td.methods[i]
-    if m.is_unsafe {
-      sb.write_string("unsafe fn ")
-    }
+    let (params, ret_ty) = if as_written { sig_as_written(m.params, m.ret_ty) } else { (m.params, m.ret_ty) }
+    let shown_async = params.length() < m.params.length()
+    if m.is_unsafe { sb.write_string(if shown_async { "unsafe async fn " } else { "unsafe fn " }) } else if shown_async { sb.write_string("async ") }
     sb.write_string(m.name)
     sb.write_string("(")
     let mut j = 0
-    while j < m.params.length() {
+    while j < params.length() {
       if j > 0 {
         sb.write_string(", ")
       }
-      write_param_sig(sb, Param::{ ..m.params[j], default_expr: None }, false)
+      write_param_sig(sb, Param::{ ..params[j], default_expr: None }, false)
       j = j + 1
     }
     sb.write_string(") -> ")
-    sb.write_string(type_expr_to_string(m.ret_ty))
+    sb.write_string(type_expr_to_string(ret_ty))
     i = i + 1
   }
   sb.write_string(" }")
@@ -559,6 +607,17 @@ pub fn format_trait_sig(td : TraitDecl) -> String {
 
 ///|
 pub fn format_impl_sig(id : ImplDecl) -> String {
+  format_impl_sig_ex(id, false)
+}
+
+///|
+/// `format_impl_sig` with `async fn` methods as written.
+pub fn format_impl_sig_as_written(id : ImplDecl) -> String {
+  format_impl_sig_ex(id, true)
+}
+
+///|
+fn format_impl_sig_ex(id : ImplDecl, as_written : Bool) -> String {
   let sb = StringBuilder()
   sb.write_string("impl")
   sb.write_string(format_type_params_with_bounds(id.type_params, id.type_bounds))
@@ -584,7 +643,8 @@ pub fn format_impl_sig(id : ImplDecl) -> String {
     if i > 0 {
       sb.write_string("; ")
     }
-    sb.write_string(format_fn_sig(id.methods[i]))
+    let m = id.methods[i]
+    sb.write_string(if as_written { format_fn_sig_as_written(m) } else { format_fn_sig(m) })
     i = i + 1
   }
   sb.write_string(" }")
@@ -1369,9 +1429,9 @@ fn sig_is_trivial_value_leaf(e : Expr) -> Bool {
     | EString(_, _)
     | EUnit(_)
     | EBinary(_, _, _, _)
-    | EUnary(_, _, _)
     | EIs(_, _, _)
     | EInterp(_, _) => true
+    EUnary(op, _, _) => op != "await"
     _ => false
   }
 }
@@ -6240,6 +6300,10 @@ fn sig_collect_expr_deps(
   while unwrap {
     unwrap = false
     match root {
+      EUnary("await", inner, sp) => {
+        root = sig_await_call(inner, sp, calls, call_list, ctx)
+        unwrap = true
+      }
       EUnary(_, inner, _)
       | EField(inner, _, _)
       | EMove(inner, _)
@@ -6323,6 +6387,10 @@ fn sig_collect_expr_deps(
     while unw {
       unw = false
       match cur {
+        EUnary("await", inner, sp) => {
+          cur = sig_await_call(inner, sp, calls, call_list, ctx)
+          unw = true
+        }
         EUnary(_, inner, _)
         | EField(inner, _, _)
         | EMove(inner, _)
@@ -8294,6 +8362,7 @@ fn sig_collect_stmts_deps_impl(
       _ => ()
     }
   }
+  if collect_ret { sig_async_answer(calls, call_list, ctx) }
   let mut li = 0
   while li < local_binds.length() {
     sig_bound_pop(bound, local_binds[li])

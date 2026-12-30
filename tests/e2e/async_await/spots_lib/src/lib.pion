@@ -1,0 +1,109 @@
+/// Generic async functions that wait in every place an expression can be. Their bodies reach
+/// another package through the interface of this one.
+#try
+pub enum Exit[T, E] { Done(T), Fail(E), Stop }
+pub struct Sched { parked : Array[() -> Unit], mut now : Bool }
+pub fn Sched::new(now : Bool) -> Sched { Sched::{ parked: [], now: now } }
+pub fn Sched::nap(self : Sched, async k : () -> Unit) -> Unit { if self.now { k() } else { self.parked.push(k) } }
+pub fn Sched::run(self : Sched) -> Unit { while self.parked.length() > 0 { let k = self.parked.remove(0); k() } }
+pub fn p1(a : Int) -> Int { a + 1 }
+pub fn p2(a : Int) -> Int { a + 2 }
+pub async fn give[T](t : Sched, v : T) -> T {
+  t.nap().await
+  v
+}
+pub async fn may[T](t : Sched, v : T, ok : Bool) -> Result[T, String] {
+  t.nap().await
+  if ok { Ok(v) } else { Err("no") }
+}
+/// Every place an expression can wait in.
+pub async fn exprs[T](t : Sched, a : T, b : T, eq : (T, T) -> Bool, show : (T) -> String) -> String {
+  let xs = [give(t, a).await, give(t, b).await]
+  let pair = (give(t, a).await, 1 + give(t, 2).await * 3)
+  let s = "\{show(give(t, xs[0]).await)}-\{pair.1}"
+  let c = eq(give(t, a).await, b) && !give(t, false).await || give(t, true).await
+  let d = -give(t, 4).await
+  let m = match give(t, Some(xs[1])).await {
+    Some(v) if eq(v, a) => "same " + show(give(t, v).await)
+    Some(v) => "other " + show(give(t, v).await)
+    None => "none"
+  }
+  let i = if give(t, c).await { show(give(t, pair.0).await) } else { "else" }
+  let z = if give(t, Some(b)).await is Some(w) && give(t, true).await { show(w) } else { "nothing" }
+  s + "|" + c.to_string() + "|" + d.to_string() + "|" + m + "|" + i + "|" + z
+}
+/// Loops, both exits, a wait in the condition, in the step, and after the loop.
+pub async fn loops[T](t : Sched, xs : Array[T], show : (T) -> String) -> String {
+  let out : Array[String] = []
+  let mut n = 0
+  while give(t, n < 9).await {
+    n = n + 1
+    if n % 3 == 0 { continue }
+    if n > 7 { break }
+    out.push(give(t, n).await.to_string())
+  }
+  for x in xs {
+    if give(t, false).await { return "never" }
+    out.push(show(give(t, x).await))
+  }
+  for i in 0..<3 {
+    for j in 0..<3 {
+      if give(t, j > i).await { break }
+      out.push((give(t, i * 10 + j).await).to_string() + ",")
+    }
+  }
+  for i = 0; i < 4; i = i + give(t, 2).await { out.push("s" + i.to_string()) }
+  guard give(t, Some(n)).await is Some(v) else { return "never" }
+  out.join("") + "/" + v.to_string()
+}
+pub async fn tried[T](t : Sched, v : T, ok : Bool) -> Result[(T, Int), String] {
+  let a = may(t, v, true).await?
+  let b = may(t, 7, ok).await?
+  Ok((a, b))
+}
+pub async fn ex[T](t : Sched, v : T, how : Int) -> Exit[T, String] {
+  t.nap().await
+  if how == 0 { Done(v) } else if how == 1 { Fail("bad") } else { Stop }
+}
+pub async fn tried2[T](t : Sched, v : T, how : Int) -> Exit[(T, T), String] {
+  let a = ex(t, v, 0).await?
+  let b = ex(t, v, how).await?
+  Done((a, b))
+}
+/// An async closure that waits, holds what it captured, and calls itself through a cell.
+pub async fn clo[T](t : Sched, v : T, show : (T) -> String) -> String {
+  let mut calls = 0
+  let ask = async fn(k : Int) -> String {
+    calls = calls + 1
+    t.nap().await
+    show(v) + k.to_string()
+  }
+  let one = ask(1).await
+  let two = ask(2).await
+  one + two + calls.to_string()
+}
+/// Labelled and default parameters behind the hidden callback.
+pub async fn named[T](t : Sched, v : T, times~ : Int = 2, sep? : String, show~ : (T) -> String) -> String {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < times { out.push(show(give(t, v).await) + sep.unwrap_or(".")); i = i + 1 }
+  out.join("")
+}
+/// `async k` by hand in a generic function, and a `move` before the wait.
+pub fn hand[T](t : Sched, v : T, async k : (T) -> Unit) -> Unit { t.nap(fn() { k(v) }) }
+pub async fn uses_hand[T](t : Sched, v : T) -> (T, T) { (hand(t, v).await, hand(t, v).await) }
+pub struct Box2[T] { v : T, seen : Array[String] }
+pub async fn Box2::open[T](self : Box2[T], t : Sched, why : String) -> T {
+  self.seen.push(why)
+  t.nap().await
+  self.v
+}
+/// Compound assignment, index, struct update and field access around waits.
+pub async fn places[T](t : Sched, b : Box2[T], show : (T) -> String) -> String {
+  let xs = [1, 2, 3]
+  xs[give(t, 1).await] = xs[give(t, 2).await] + give(t, 10).await
+  xs[0] += give(t, 5).await
+  let c = Box2::{ ..b, v: b.open(t, "update").await }
+  let l = give(t, c).await.seen.length()
+  xs[0].to_string() + "," + xs[1].to_string() + "," + l.to_string() + show(c.v)
+}

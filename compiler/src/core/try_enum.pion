@@ -1,0 +1,145 @@
+///| `#try` enums: what `?` takes from one, and which failures it hands on. `check_try_expr` checks the `?` of
+/// `Result` and `Option`, and asks here for the others.
+
+///|
+/// The declaration of `t` when it is a `#try` enum.
+fn try_enum(tc : TypeChecker, t : Ty) -> Option[EnumDecl] {
+  match t {
+    TEnum(name, _) =>
+      match tc_lookup_enum_info(tc, name) {
+        Some(ei) if ei.decl.is_try => Some(ei.decl)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// `#try enum E[X, ...]`: `?` changes `X`, so only the first variant may mention it.
+fn check_try_decl(tc : TypeChecker, ed : EnumDecl) -> Unit {
+  let n = ed.variants.length()
+  let vals = if n < 2 { 0 } else { ed.variants[0].fields.length() }
+  if n < 2 || vals > 1 {
+    async_err(tc, ed.span, "`#try enum " + ed.name + "` needs a first (success) variant with at most one value, and at least one other variant", "`Done(X); Failed(E)`",
+      if n < 2 { n.to_string() + " variant(s)" } else { "`" + ed.variants[0].name + "` with " + vals.to_string() + " values" }, "put the success variant first, with one payload (a tuple holds several values)")
+    return
+  }
+  let vary = try_vary(ed)
+  for i, v in ed.variants {
+    for f in v.fields {
+      for tp in vary {
+        if i > 0 && dv_mentions_tparam(f, [tp]) {
+          async_err(tc, v.span, "variant `" + v.name + "` of `#try enum " + ed.name + "` mentions `" + tp + "`, the success type `?` changes", "a type without `" + tp + "`", v.name, "use another type parameter for `" + v.name + "`")
+          return
+        }
+      }
+    }
+  }
+}
+
+///|
+/// The type parameters of the success value of a `#try` enum.
+fn try_vary(ed : EnumDecl) -> Array[String] {
+  let out : Array[String] = []
+  if ed.variants.length() > 0 {
+    for tp in ed.type_params {
+      for f in ed.variants[0].fields {
+        if dv_mentions_tparam(f, [tp]) { out.push(tp); break }
+      }
+    }
+  }
+  out
+}
+
+///|
+/// `it`, a `#try` enum, with the failures of `ret`; None where one of `it` is no value of `ret`: that is to be
+/// the same enum, and only the type of the success value may differ.
+fn try_as_returned(ed : EnumDecl, it : Ty, ret : Ty) -> Option[Ty] {
+  guard it is TEnum(n, args) && ret is TEnum(rn, ra) && rn == n && args.length() == ed.type_params.length() && ra.length() == args.length() else { return None }
+  let (vary, out) = (try_vary(ed), ra.copy())
+  for i, a in args {
+    if str_arr_contains(vary, ed.type_params[i]) { out[i] = a } else if !ty_compat(ra[i], a) { return None }
+  }
+  Some(TEnum(n, out))
+}
+
+///|
+/// What `?` gives for a value of type `t`; None where it does not take one.
+fn try_value_ty(tc : TypeChecker, t : Ty) -> Option[Ty] {
+  match t {
+    TResult(a, _) | TOption(a) => Some(a)
+    _ =>
+      match try_enum(tc, t) {
+        Some(ed) if ed.variants.length() > 0 && agg_variant_tys(tc, t, ed.variants[0].name) is Some(ts) => Some(if ts.length() == 0 { TUnit } else { ts[0] })
+        _ => None
+      }
+  }
+}
+
+///|
+/// What the failure that `?` returns from a value of type `t` may hold.
+fn try_failure_tys(tc : TypeChecker, t : Ty) -> Array[Ty] {
+  match t {
+    TOption(_) => []
+    TResult(_, e) => [e]
+    _ => {
+      guard try_enum(tc, t) is Some(ed) else { return [t] }
+      let out : Array[Ty] = []
+      for i, v in ed.variants {
+        if i > 0 { for f in agg_variant_tys(tc, t, v.name).unwrap_or([]) { out.push(f) } }
+      }
+      out
+    }
+  }
+}
+
+///|
+/// `t`, a `#try` enum, without what `?` changes.
+fn try_enum_open(tc : TypeChecker, t : Ty) -> Option[Ty] {
+  guard t is TEnum(name, args) && try_enum(tc, t) is Some(ed) && args.length() == ed.type_params.length() else { return None }
+  let (vary, out) = (try_vary(ed), args.copy())
+  for i, tp in ed.type_params { if str_arr_contains(vary, tp) { out[i] = TError } }
+  Some(TEnum(name, out))
+}
+
+///|
+/// `t`, a `#try` enum, as the one whose `?` gives `ok`, so far as it can.
+fn try_enum_giving(tc : TypeChecker, t : Ty, ok : Ty) -> Option[Ty] {
+  guard t is TEnum(name, args) && try_enum(tc, t) is Some(ed) && args.length() == ed.type_params.length() else { return None }
+  let (vary, out) = (try_vary(ed), args.copy())
+  let shown : Map[String, Ty] = Map([])
+  for i, tp in ed.type_params { if str_arr_contains(vary, tp) { out[i] = TParam(tp) } }
+  guard try_value_ty(tc, TEnum(name, out)) is Some(gives) else { return None }
+  unify_tparams(gives, ok, shown)
+  for i, tp in ed.type_params { if str_arr_contains(vary, tp) { out[i] = shown.get(tp).unwrap_or(args[i]) } }
+  Some(TEnum(name, out))
+}
+
+///|
+/// `t`, a `#try` enum, where the value that `?` gives is dropped: what is unknown of it may be of any type.
+fn try_dropped(ed : EnumDecl, t : Ty) -> Ty {
+  guard t is TEnum(name, args) else { return t }
+  let (vary, out) = (try_vary(ed), args.copy())
+  for i, a in args { if a is TError && str_arr_contains(vary, ed.type_params[i]) { out[i] = TUnit } }
+  TEnum(name, out)
+}
+
+///|
+/// What `e?` shows of `e`, a local of a `#try` enum whose type is known only in part: its failures are what the
+/// function returns.
+fn try_local_ty(tc : TypeChecker, env : Env, e : Expr, to_unit : Bool) -> Option[Ty] {
+  guard e is EIdent(n, _) && env_lookup(env, n) is Some(b) && tc_is_infer_pending(tc, b.decl_span) && try_enum(tc, b.ty) is Some(ed) && try_as_returned(ed, b.ty, env.ret_ty) is Some(t) else { return None }
+  Some(if to_unit { try_dropped(ed, t) } else { t })
+}
+
+///|
+/// `inner?` where `inner : it`, a `#try` enum: the success value's type.
+fn check_try_enum(tc : TypeChecker, env : Env, ed : EnumDecl, it : Ty, inner : Expr, sp : Span, to_unit : Bool) -> Ty {
+  let back = try_as_returned(ed, it, env.ret_ty)
+  if back is None { tc_err_no_try(tc, env, sp, inner, it) }
+  let back = back.unwrap_or(it)
+  check_try_failure(tc, env, inner, it, back, sp)
+  let to = if to_unit { try_dropped(ed, back) } else { back }
+  if !ty_exact_eq(to, back) { tc_refine_fn_values(tc, env, inner, to, "in `?` expression") }
+  try_value_ty(tc, to).unwrap_or(TError)
+}

@@ -180,6 +180,8 @@ pub struct LFnDef {
   /// Source declaration spans for user `let` bindings.
   var_spans : Map[String, Span]
   has_debug_assert : Bool
+  /// `Some` if it is, or holds, an `async` body (`lg_keeps_releases`): its temporaries.
+  async_temps : Option[Map[String, Bool]]
 }
 
 ///|
@@ -389,6 +391,12 @@ struct LB {
   mut has_debug_assert : Bool
   tl_seen : Array[String]
   tl_marks : Array[Int]
+  /// The body of an `async fn` or async closure.
+  mut is_async : Bool
+  /// `is_async`, or a closure in it is.
+  mut has_async : Bool
+  /// In an async body with something `unsafe` in it (`TypeChecker.raw_async`).
+  mut raw_async : Bool
 }
 
 ///|
@@ -445,6 +453,9 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     has_debug_assert: false,
     tl_seen: [],
     tl_marks: [],
+    is_async: false,
+    has_async: false,
+    raw_async: false,
   }
 }
 
@@ -1083,7 +1094,7 @@ fn l_is_mutating_builtin(m : String) -> Bool {
 /// call, a mutating builtin, or an assignment inside a nested block).
 fn l_expr_writes(tc : TypeChecker, e : Expr) -> Bool {
   match e {
-    EMutArg(_, _) => true
+    EMutArg(_, _) | EUnary("await", _, _) => true
     EMethodCall(obj, m, args, sp) =>
       tc_mut_recv_contains(tc, sp) ||
       l_is_mutating_builtin(m) ||
@@ -1145,12 +1156,7 @@ fn l_is_pure_builtin_method(tc : TypeChecker, call_sp : Span, m : String, args :
   }
 }
 
-fn l_converts_from(tc : TypeChecker, sp : Span, start : Int, n : Int) -> Bool {
-  if tc_implicit_call_get(tc, sp, IC_TAG_ARG) is Some(IcIntoArgs(arr)) {
-    for pair in arr { if pair.0 >= start && pair.0 < n { return true } }
-  }
-  false
-}
+fn l_converts(tc : TypeChecker, sp : Span) -> Bool { tc_implicit_call_get(tc, sp, IC_TAG_ARG) is Some(_) }
 
 ///|
 /// Whether evaluating `e` may mutate heap state (struct `mut` fields, arrays,
@@ -1163,14 +1169,15 @@ fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
 ///|
 fn l_expr_writes_heap_tl(tc : TypeChecker, e : Expr, tl_seen : Array[String]) -> Bool {
   match e {
+    EUnary("await", _, _) => true
     EMethodCall(obj, m, args, sp) =>
       !l_is_pure_builtin_method(tc, sp, m, args) ||
-      l_converts_from(tc, sp, 0, args.length()) ||
+      l_converts(tc, sp) ||
       l_expr_writes_heap_tl(tc, obj, tl_seen) ||
       l_exprs_write_heap_tl(tc, args, tl_seen)
     ECall(callee, args, sp) =>
       !l_is_pure_ctor_callee(tc, sp) ||
-      l_converts_from(tc, sp, 0, args.length()) ||
+      l_converts(tc, sp) ||
       l_expr_writes_heap_tl(tc, callee, tl_seen) ||
       l_exprs_write_heap_tl(tc, args, tl_seen)
     EUnary(_, x, _) | EField(x, _, _) | ETry(x, _) | EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) =>
@@ -1185,7 +1192,7 @@ fn l_expr_writes_heap_tl(tc : TypeChecker, e : Expr, tl_seen : Array[String]) ->
     EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) =>
       l_exprs_write_heap_tl(tc, es, tl_seen)
     EDotVariant(_, es, sp) =>
-      l_converts_from(tc, sp, 0, es.length()) || l_exprs_write_heap_tl(tc, es, tl_seen)
+      l_converts(tc, sp) || l_exprs_write_heap_tl(tc, es, tl_seen)
     EStructLit(_, base, fs, _) => {
       if base is Some(x) && l_expr_writes_heap_tl(tc, x, tl_seen) { return true }
       for field in fs {
@@ -1409,6 +1416,7 @@ fn lb_snapshot(b : LB, v : LExpr) -> LExpr {
   match v {
     LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => v
     LPure(pn, _, _) if starts_with_str(pn, "Pion.CFnPtr.") => v
+    LVar(n, _) if n == AWAIT_K => v // nothing writes it, and the call is found by it
     _ => {
       let t = l_expr_ty(v)
       let n = lb_temp(b, t)
@@ -1587,6 +1595,8 @@ fn lb_expr_at(b : LB, e : Expr) -> LExpr {
     EChar(raw, _) => LLit("char", qbe_parse_char_lit(raw).to_string(), TChar)
     EString(s, _) => LLit("string", s, TString)
     EUnit(_) => l_unit()
+    EIdent(n, sp) if n == AWAIT_K =>
+      LVar(AWAIT_K, match b.tc.await_sites.get(span_idx_lookup_base(b.tc.span_idx, sp)) { Some(s) => lb_ty_of(b, s.ty); None => TError })
     EIdent(n, sp) => lb_ident(b, n, e, sp)
     EPath(q, m, sp) => {
       let ty = lb_expr_ty(b, e)
@@ -1612,6 +1622,7 @@ fn lb_expr_at(b : LB, e : Expr) -> LExpr {
         }
       }
     }
+    EUnary("await", x, sp) => lb_await(b, x, sp)
     EUnary(op, x, _) => {
       if op == "-" {
         match x {
@@ -1865,8 +1876,9 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
         None => fn_ty0
       }
   }
+  let is_async = async_k_index(params) >= 0
   let (ptys, rty) = match fn_ty {
-    TFn(ps, r) if ps.length() == params.length() => (ps, r)
+    TFn(ps, r) if ps.length() == params.length() => (ps, async_ret_ty(params, ps).unwrap_or(r))
     _ => {
       lb_err(b, sp, "closure type mismatch or unresolved signature", ty_to_string(fn_ty))
       return l_unit()
@@ -1927,7 +1939,7 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     var_tys: b.var_tys,
     var_spans: b.var_spans,
     mut_locals: Map([]),
-    temps: Map([]),
+    temps: b.temps,
     blocks: [[]],
     preludes: [],
     type_params: b.type_params,
@@ -1939,6 +1951,9 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     has_debug_assert: false,
     tl_seen: [],
     tl_marks: [],
+    is_async: is_async,
+    has_async: is_async,
+    raw_async: b.raw_async || is_async && tc_async_is_raw(b.tc, sp),
   }
   ci = 0
   while ci < captures.length() {
@@ -1958,9 +1973,14 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     lparams.push((pn, ptys[pi]))
     pi = pi + 1
   }
-  let tail = match lb_stmts(sub, body, 0, l_wants_value(rty)) {
+  let mut tail = match lb_stmts(sub, body, 0, l_wants_value(rty)) {
     Some(v) => Some(lb_refine_empty_init(v, rty))
     None => None
+  }
+  if is_async {
+    let named = captures.copy()
+    for p in lparams { named.push(p) }
+    tail = lb_async_body(sub, named, captures.length() + async_k_index(params), tail, sp)
   }
   if sub.aborted {
     b.aborted = true
@@ -1969,9 +1989,10 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
   if sub.has_debug_assert {
     b.has_debug_assert = true
   }
+  if sub.has_async { b.has_async = true }
   b.next_t = sub.next_t
   let cbody = lb_close(sub, tail)
-  LClosure(lparams, rty, captures, cbody, sp, fn_ty)
+  LClosure(lparams, if is_async { TUnit } else { rty }, captures, cbody, sp, fn_ty)
 }
 
 ///|
@@ -2676,8 +2697,23 @@ fn lb_apply_into_conv(b : LB, v : LExpr, conv : IntoConv, sp : Span) -> LExpr {
   }
 }
 
-fn lb_into_args(tc : TypeChecker, sp : Span) -> Option[Array[(Int, IntoConv)]] {
-  match tc_implicit_call_get(tc, sp, IC_TAG_ARG) { Some(IcIntoArgs(arr)) => Some(arr); _ => None }
+/// What converts which of the arguments `args` of the call at `sp`, that of an `.await` its callback among them.
+fn lb_into_args(tc : TypeChecker, sp : Span, args : Array[Expr]) -> Option[Array[(Int, IntoConv)]] {
+  guard tc_implicit_call_get(tc, sp, IC_TAG_ARG) is Some(IcIntoArgs(arr)) else { return None }
+  let out : Array[(Int, IntoConv)] = []
+  let mut written = 0
+  for i, a in args {
+    if a is EIdent(n, _) && n == AWAIT_K { continue }
+    if ic_find_arg(arr, written) is Some(conv) { out.push((i, conv)) }
+    written = written + 1
+  }
+  Some(out)
+}
+
+///|
+fn lb_converts_from(ics : Option[Array[(Int, IntoConv)]], start : Int) -> Bool {
+  if ics is Some(arr) { for p in arr { if p.0 >= start { return true } } }
+  false
 }
 
 ///|
@@ -2691,7 +2727,7 @@ fn lb_convert_arg(b : LB, ics : Option[Array[(Int, IntoConv)]], i : Int, v : LEx
 ///|
 /// Lowers `es` left to right, applying any `#into` conversions recorded for `sp`.
 fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
-  let ics = lb_into_args(b.tc, sp)
+  let ics = lb_into_args(b.tc, sp, es)
   let out : Array[LExpr] = []
   let (lw, lh0) = l_last_writes(b, es)
   let mut lh = lh0
@@ -2895,6 +2931,7 @@ fn lb_call_user(
     }
     k = k + 1
   }
+  let into_args = lb_into_args(b.tc, sp, raw_args)
   // 1. Evaluate receiver first (when present).
   let mut recv_val : Option[LExpr] = None
   let mut recv_place : Option[LPlace] = None
@@ -2905,7 +2942,7 @@ fn lb_call_user(
           Some(pl0) => {
             let pl = lb_snap_place_base(b, pl0, false)
             let v = lb_place_read(b, pl)
-            recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap || l_converts_from(b.tc, sp, 0, raw_args.length())))
+            recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap || into_args is Some(_)))
             recv_place = Some(pl)
           }
           None => {
@@ -2915,13 +2952,12 @@ fn lb_call_user(
         }
       } else {
         let v = lb_expr(b, r)
-        recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap || l_converts_from(b.tc, sp, 0, raw_args.length())))
+        recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap || into_args is Some(_)))
       }
     }
     None => ()
   }
   // 2. Evaluate written arguments strictly left-to-right (source order).
-  let into_args = lb_into_args(b.tc, sp)
   let args : Array[LArg] = []
   let places : Array[LPlace] = []
   // With no omitted or reordered slots, parameter order is source order.
@@ -2959,7 +2995,7 @@ fn lb_call_user(
           let pl = lb_snap_place_base(b, pl0, false)
           let v = lb_place_read(b, pl)
           place = Some(pl)
-          lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap || l_converts_from(b.tc, sp, ri + 1, raw_args.length()))
+          lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap || lb_converts_from(into_args, ri + 1))
         }
         None => {
           lb_err(b, expr_span(a), "`mut` argument is not a place", "expression")
@@ -2978,7 +3014,7 @@ fn lb_call_user(
       } else {
         v1
       }
-      lb_snap_for_args(b, b.tc, v2, raw_args, ri + 1, has_default_writes, has_default_heap || l_converts_from(b.tc, sp, ri + 1, raw_args.length()))
+      lb_snap_for_args(b, b.tc, v2, raw_args, ri + 1, has_default_writes, has_default_heap || lb_converts_from(into_args, ri + 1))
     }
     match staged {
       Some(buf) => { buf.0.push(value); buf.1.push(place) }
@@ -3105,7 +3141,7 @@ fn lb_call_user(
 /// Binds argument `v` of parameter `name` for later default expressions: kept
 /// as is when `keep` and already a variable, else copied into a fresh slot.
 fn lb_bind_slot(b : LB, bindings : Map[String, String], name : String, v : LExpr, keep : Bool) -> LExpr {
-  let a = if keep && v is LVar(_, _) {
+  let a = if keep && v is LVar(_, _) || v is LVar(n, _) && n == AWAIT_K {
     v
   } else {
     let t = l_expr_ty(v)
@@ -5075,7 +5111,8 @@ fn lb_rest_block(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, t
   lb_open(b)
   let rest_dest = if l_wants_value(ty) { lb_temp(b, ty) } else { "" }
   lb_match_arms(b, sv, st, arms, from, rest_dest, ty)
-  lb_close(b, l_dest_tail(rest_dest, ty))
+  // With no arm left the block panics and never sets `rest_dest`, which code after a wait would capture.
+  lb_close(b, if b.is_async && lb_diverged(b) { None } else { l_dest_tail(rest_dest, ty) })
 }
 
 ///|
@@ -5217,7 +5254,7 @@ fn lb_is_direct_opt_scrut(b : LB, e : LExpr) -> Bool {
       while true {
         match cur {
           LVar(_, root_ty) =>
-            return !(lg_uses_handles(b.g) && (lg_ty_holds_strong(b.g, root_ty) || lg_ty_holds_strong(b.g, l_expr_ty(e))))
+            return !(lb_handles(b) && (lg_ty_holds_strong(b.g, root_ty) || lg_ty_holds_strong(b.g, l_expr_ty(e))))
           LField(next, _, _, _) | LTupleGet(next, _, _) => cur = next
           _ => return false
         }
@@ -5301,11 +5338,56 @@ fn lb_try(b : LB, inner : Expr, sp : Span) -> LExpr {
       lb_emit(b, LSMatch(v, it, [ok_arm, err_arm], dest, t))
       LVar(dest, t)
     }
+    TEnum(en, _) if lg_enum(b.g, en) is Some(ei) && ei.decl.is_try => lb_try_enum(b, v, it, en, ei, sp)
     _ => {
       lb_err(b, sp, "`?` on " + ty_to_string(it), ty_to_string(it))
       l_unit()
     }
   }
+}
+
+///|
+/// `e?` on a `#try` enum: the first variant's value; any other variant is returned
+/// as the same variant of the function's return type.
+fn lb_try_enum(b : LB, v : LExpr, it : Ty, en : String, ei : EnumInfo, sp : Span) -> LExpr {
+  let args = match it {
+    TEnum(_, a) => a
+    _ => []
+  }
+  let subst = make_subst(ei.decl.type_params, args)
+  let pkg = qual_pair(en).0
+  let arms : Array[LArm] = []
+  let mut t = TUnit
+  // Of the type the function returns, a failure goes on as it is.
+  let same = v is LVar(_, _) && ty_exact_eq(it, b.ret_ty)
+  for i, vi in ei.variants {
+    if same && i > 0 {
+      arms.push(LArm::{ pat: LPWild, body: LBlock::{ stmts: [LSReturn(v)], tail: None } })
+      break
+    }
+    let pats : Array[LPat] = []
+    let vals : Array[LExpr] = []
+    for f in vi.field_tys {
+      let ft = subst_ty(l_gq_ty(pkg, f), subst)
+      let n = lb_temp(b, ft)
+      pats.push(LPVar(n, ft))
+      vals.push(LVar(n, ft))
+    }
+    if i == 0 {
+      if vals.length() > 0 { t = l_expr_ty(vals[0]) }
+      arms.push(LArm::{ pat: LPCtor(en, vi.name, pats), body: LBlock::{ stmts: [], tail: if vals.length() > 0 { Some(vals[0]) } else { None } } })
+    } else {
+      arms.push(LArm::{ pat: LPCtor(en, vi.name, pats), body: LBlock::{ stmts: [LSReturn(LCtor(en, vi.name, vals, b.ret_ty))], tail: None } })
+    }
+  }
+  if !l_wants_value(t) {
+    arms[0] = LArm::{ ..arms[0], body: LBlock::{ stmts: [], tail: None } }
+    lb_emit(b, LSMatch(v, it, arms, "", TUnit))
+    return l_unit()
+  }
+  let dest = lb_temp(b, t)
+  lb_emit(b, LSMatch(v, it, arms, dest, t))
+  LVar(dest, t)
 }
 
 // ---------------------------------------------------------------------------

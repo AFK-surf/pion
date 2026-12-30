@@ -1,0 +1,696 @@
+///| Lowering of `.await` to ordinary closures, on the PIR of an `async` body
+/// (`async.pion` has the surface rules). An awaited call reaches this pass as an
+/// `LSCall` with an argument `LVar("%k", kty)`; what follows it becomes the
+/// closure passed there. A branch that awaits hands its value to a join closure
+/// holding the rest of the block, `return v` calls the function's `k`, and a loop
+/// that awaits runs under a driver (`pa_loop`) that does not grow the stack. Nothing
+/// after this pass knows about async, but the estimate of what inlining a call
+/// costs (`qbe_expr_inline_cost_in`, on the source tree), which refuses a body that
+/// awaits.
+///
+/// A named local that may keep a `Strong` alive (`weak.pion`) has to live to the end
+/// of its block, whether or not the code after a wait mentions it: every continuation
+/// captures the ones in scope (`live`). What an async closure captured counts as one
+/// of its body: the closure itself may be gone once it waits. That does not ask
+/// whether this package uses the handles: a closure or `dyn` value from one that does
+/// may hide one. Nothing is written to end one early, since a caller further up the
+/// stack or a user's closure may still be reading it. A temporary has no name to
+/// outlive its call by, so a wait does not carry it unless the rest of its statement
+/// needs it.
+///
+/// In a body with something `unsafe` in it that is every named local: nothing but `b`
+/// keeps the address `bytes_data_ptr(b)` valid, and code that does not wait may rely
+/// on the end of the block.
+
+///|
+struct PaCx {
+  b : LB
+  /// The body's continuation, and its type.
+  k : LExpr
+  sp : Span
+  /// Report a second call of a continuation (not in release builds).
+  guard_k : Bool
+}
+
+///|
+/// Where a block's value goes.
+enum PaTo {
+  /// The body's result.
+  PRet
+  /// `join(value)`: the join closure, the destination (`""`: none) and its type.
+  PJoin(String, String, Ty)
+  /// `again()`: the next round of a loop.
+  PAgain(String)
+  /// The rest of the enclosing block, reached from here only: destination, its
+  /// type, statements, first one, tail, where that block goes, and what is live there.
+  PThen(String, Ty, Array[LStmt], Int, Option[LExpr], PaTo, Array[(String, Ty)])
+}
+
+///|
+fn pa_unit_fn() -> Ty { TFn([], TUnit) }
+
+///|
+/// Lowers `inner.await` (`sp`: its `.`) to an `LSCall` taking `%k`.
+fn lb_await(b : LB, inner : Expr, sp : Span) -> LExpr {
+  let (at, kty) = match tc_await_site(b.tc, sp) {
+    Some(s) => (s.at, lb_ty_of(b, s.ty))
+    None => (0, TError)
+  }
+  let r = match kty {
+    TFn(ps, _) if ps.length() == 0 => TUnit
+    TFn(ps, _) if !ty_has_unresolved(ps[0]) => ps[0]
+    _ => {
+      lb_err(b, sp, "unresolved `.await`", ty_to_string(kty))
+      return l_unit()
+    }
+  }
+  let from = lb_cur(b).length()
+  let call = match inner {
+    EClosure(_, _, _, _) => {
+      let f = lb_atom(b, lb_expr(b, inner))
+      lb_emit(b, LSCall("", TUnit, CClosure(f), [AVal(LVar(AWAIT_K, kty))], [], false, sp))
+      return lb_await_dest(b, from, r, sp)
+    }
+    ECall(c, args, csp) => ECall(c, args_with_hole(args, at, sp), csp)
+    EMethodCall(o, m, args, csp) => EMethodCall(o, m, args_with_hole(args, at, sp), csp)
+    _ => inner
+  }
+  let _ = lb_expr(b, call)
+  lb_await_dest(b, from, r, sp)
+}
+
+///|
+/// Gives the awaited call just emitted, at `from` or later, its result.
+fn lb_await_dest(b : LB, from : Int, r : Ty, sp : Span) -> LExpr {
+  if b.aborted { return l_unit() }
+  let cur = lb_cur(b)
+  let mut i = cur.length() - 1
+  while i >= from {
+    match cur[i] {
+      LSCall(_, _, callee, args, outs, _, _) if pa_stmt_awaits(cur[i]) => {
+        // (`check_async_sig` refuses `mut` parameters: a write back would be lost)
+        if outs.length() > 0 { lb_err(b, sp, "`.await` of a call that writes back", "`.await`") }
+        let dest = if l_wants_value(r) { lb_temp(b, r) } else { "" }
+        cur[i] = LSCall(dest, r, callee, args, outs, false, sp)
+        return if dest == "" { l_unit() } else { LVar(dest, r) }
+      }
+      _ => ()
+    }
+    i = i - 1
+  }
+  lb_err(b, sp, "`.await` of a call that is not lowered to one", "`.await`")
+  l_unit()
+}
+
+///|
+/// Opens `b` for the body of `fd`: what `return` gives in it.
+fn lb_body_ret(b : LB, fd : FnDecl, fi : FnInfo) -> Ty {
+  b.is_async = async_k_index(fd.params) >= 0
+  b.has_async = b.is_async
+  b.raw_async = b.is_async && (fd.is_unsafe || tc_async_is_raw(b.tc, fd.span))
+  b.ret_ty = lb_ty_of(b, async_ret_ty(fd.params, fi.param_tys).unwrap_or(fi.ret_ty))
+  b.ret_ty
+}
+
+///|
+/// `lb_async_body` of the function `fd`.
+fn lb_async_fn(b : LB, fd : FnDecl, params : Array[LParam], tail : Option[LExpr]) -> Option[LExpr] {
+  let named : Array[(String, Ty)] = []
+  for p in params { named.push((p.name, p.ty)) }
+  lb_async_body(b, named, async_k_index(fd.params), tail, fd.span)
+}
+
+///|
+/// Turns the open block of `b`, an async body whose value is `tail`, into plain code, which
+/// has no value. `params`: what it captured and its parameters, `params[ki]` the continuation.
+fn lb_async_body(b : LB, params : Array[(String, Ty)], ki : Int, tail : Option[LExpr], sp : Span) -> Option[LExpr] {
+  if b.aborted { return None }
+  // Like `debug_assert`: the body differs in release builds.
+  b.has_debug_assert = true
+  let blk = pa_tidy(b, lb_close(b, tail))
+  lb_open(b)
+  let cx = PaCx::{ b, k: LVar(params[ki].0, params[ki].1), sp, guard_k: !b.g.pir_release }
+  let live : Array[(String, Ty)] = []
+  for i, p in params {
+    if i != ki { pa_live(cx, p.0, p.1, live) }
+  }
+  pa_seq(cx, blk.stmts, 0, blk.tail, PRet, None, live, lb_cur(b))
+  None
+}
+
+///|
+/// `blk` with every call result that has no name and that nothing after it uses dropped by
+/// the call.
+fn pa_tidy(b : LB, blk : LBlock) -> LBlock {
+  let out : Array[LStmt] = []
+  for i, s in blk.stmts {
+    out.push(match s {
+      LSIf(c, tb, eb, dest, ty) => LSIf(c, pa_tidy(b, tb), pa_tidy(b, eb), dest, ty)
+      LSMatch(sc, st, arms, dest, ty) => {
+        let arms2 : Array[LArm] = []
+        for a in arms { arms2.push(LArm::{ ..a, body: pa_tidy(b, a.body) }) }
+        LSMatch(sc, st, arms2, dest, ty)
+      }
+      LSLoop(body) => LSLoop(pa_tidy(b, body))
+      LSCall(dest, ty, callee, args, outs, false, sp) if b.temps.contains(dest) && lg_ty_holds_strong(b.g, ty) && !pa_stmt_awaits(s) &&
+        !pir_block_mentions_from(blk.stmts, i + 1, blk.tail, dest) => LSCall("", ty, callee, args, outs, false, sp)
+      _ => s
+    })
+  }
+  LBlock::{ stmts: out, tail: blk.tail }
+}
+
+///|
+/// Whether `n` lives to the end of its block: it has a name, and may hold a handle or be
+/// what an address in the body leads into.
+fn pa_keeps(b : LB, n : String, t : Ty) -> Bool {
+  n != "" && !b.temps.contains(n) && (b.raw_async || lg_ty_holds_strong(b.g, t))
+}
+
+///|
+/// What `pir_block_last_mention_cached` starts from in a function with an async body: a
+/// name that `stmts` or the pattern before them bind and that lives to the end of them counts
+/// as used there, so that nothing hands its reference on, lets go of it, or does without one,
+/// after its last real use.
+fn pa_mentions(pe : PirEmit, temps : Map[String, Bool], stmts : Array[LStmt], tail : Option[LExpr]) -> Array[Map[String, Int]] {
+  let m : Map[String, Int] = Map([])
+  let n = stmts.length()
+  if n > PIR_MENTION_SCAN_LIMIT { pir_collect_block_mentions(stmts, 0, n, tail, -1, m) }
+  if pe.rc_scopes.length() > 0 {
+    for v in pe.rc_scopes[pe.rc_scopes.length() - 1] {
+      if !temps.contains(v.name) && lg_ty_holds_strong(pe.lg, l_gq_ty(pe.g.tc.pkg_name, subst_ty(v.ty, pe.g.cur_type_subst))) { m.set(v.name, n) }
+    }
+  }
+  for s in stmts { for l in lg_strong_bindings(pe.lg, s, None) { if !temps.contains(l.0) { m.set(l.0, n) } } }
+  [m]
+}
+
+///|
+/// Has `pir_fold_tuple_block` leave the names above the tuples they are bound to: it takes a
+/// name apart, or for another one, only if it is defined once.
+fn pa_unfold(g : LG, f : LFnDef, defs : Map[String, Int]) -> Unit {
+  guard f.async_temps is Some(temps) else { return }
+  for n in f.var_tys.keys() { if !temps.contains(n) && lg_ty_holds_strong(g, f.var_tys.get(n).unwrap_or(TUnit)) { defs.set(n, 2) } }
+}
+
+///|
+/// Whether a name for an array element of type `t` has to hold all of it there: read field by
+/// field, a flat element would lose what is in the fields that nothing reads.
+fn pa_whole(pe : PirEmit, t : Ty) -> Bool {
+  pe.lfn.async_temps is Some(_) && lg_ty_holds_strong(pe.lg, t) && pir_flat_elem_tys(pe.g, t) is Some(_)
+}
+
+///|
+/// Notes that `n` is in scope from here on.
+fn pa_live(cx : PaCx, n : String, t : Ty, live : Array[(String, Ty)]) -> Unit {
+  if pa_keeps(cx.b, n, t) { live.push((n, t)) }
+}
+
+///|
+fn pa_live_pat(cx : PaCx, p : LPat, live : Array[(String, Ty)]) -> Unit {
+  match p {
+    LPVar(n, t) => pa_live(cx, n, t, live)
+    LPCtor(_, _, ps) | LPTuple(ps) => {
+        for q in ps { pa_live_pat(cx, q, live) }
+      }
+    LPOr(ps) => pa_live_pat(cx, ps[0], live) // each one binds the same names
+    LPWild | LPBool(_) => ()
+  }
+}
+
+///|
+/// The variable `s` ends early (`weak.pion`): out of scope, but not cleared here.
+fn pa_ended(s : LStmt) -> Option[String] {
+  match s {
+    LSAssign(n, LLit("null", _, _)) => Some(n)
+    _ => None
+  }
+}
+
+///|
+fn pa_block(cx : PaCx, stmts : Array[LStmt], from : Int, tail : Option[LExpr], to : PaTo, lp : Option[(String, String)], live : Array[(String, Ty)]) -> LBlock {
+  let out : Array[LStmt] = []
+  pa_seq(cx, stmts, from, tail, to, lp, live, out)
+  LBlock::{ stmts: out, tail: None }
+}
+
+///|
+/// Emits `stmts[from..]` with value `tail`, then goes on to `to`. `lp`: the awaiting
+/// loop around the code (its `again`, and what a `break` calls). `live0`: the named
+/// locals in scope that may hold a handle.
+fn pa_seq(
+  cx : PaCx, stmts : Array[LStmt], from : Int, tail : Option[LExpr], to : PaTo, lp : Option[(String, String)],
+  live0 : Array[(String, Ty)], out : Array[LStmt],
+) -> Unit {
+  let live = live0.copy()
+  let mut i = from
+  while i < stmts.length() {
+    let s = stmts[i]
+    if !pa_stmt_awaits(s) {
+      pa_plain(cx, s, lp, false, out)
+      if pa_stops(s) { return }
+      match pa_ended(s) {
+        Some(n) => {
+            for k, l in live {
+              if l.0 == n {
+                ignore(live.remove(k))
+                break
+              }
+            }
+          }
+        None => {
+            for l in lg_strong_bindings(cx.b.g, s, Some(cx.b.temps), all=cx.b.raw_async) { pa_live(cx, l.0, l.1, live) }
+          }
+      }
+      i = i + 1
+      continue
+    }
+    match s {
+      LSCall(dest, ty, callee, args, _, assign, sp) => pa_call(cx, dest, ty, callee, args, assign, sp, stmts, i + 1, tail, to, lp, live, out)
+      LSIf(c, tb, eb, dest, ty) => {
+        let nto = pa_after(cx, dest, ty, (if pa_falls(tb, ty, dest) { 1 } else { 0 }) + (if pa_falls(eb, ty, dest) { 1 } else { 0 }), stmts, i + 1, tail, to, lp, live, out)
+        let t2 = pa_block(cx, tb.stmts, 0, tb.tail, nto, lp, live)
+        let e2 = pa_block(cx, eb.stmts, 0, eb.tail, nto, lp, live)
+        out.push(LSIf(c, t2, e2, "", TUnit))
+      }
+      LSMatch(sc, st, arms, dest, ty) => {
+        let mut n = 0
+        for a in arms {
+          if pa_falls(a.body, ty, dest) { n = n + 1 }
+        }
+        let nto = pa_after(cx, dest, ty, n, stmts, i + 1, tail, to, lp, live, out)
+        let arms2 : Array[LArm] = []
+        for a in arms {
+          let alive = live.copy()
+          pa_live_pat(cx, a.pat, alive)
+          arms2.push(LArm::{ ..a, body: pa_block(cx, a.body.stmts, 0, a.body.tail, nto, lp, alive) })
+        }
+        out.push(LSMatch(sc, st, arms2, "", TUnit))
+      }
+      LSLoop(body) => {
+        let again = lb_fresh_var(cx.b, "__again", pa_unit_fn())
+        let after = if ln_has_break(body) { pa_let_closure(cx, "__after", [], pa_block(cx, stmts, i + 1, tail, to, lp, live), pa_line(cx, stmts, i + 1), out) } else { "" }
+        let step = pa_block(cx, body.stmts, 0, None, PAgain(again), Some((again, after)), live)
+        let sp = pa_line(cx, stmts, i)
+        pa_loop(cx, pa_closure(cx, [(again, pa_unit_fn())], step, [], sp), sp, out)
+      }
+      _ => ()
+    }
+    return
+  }
+  pa_done(cx, tail, to, lp, out)
+}
+
+///|
+/// Where the branches of an awaiting `if` / `match` go, `n` of which reach the
+/// code after it (`stmts[from..]`).
+fn pa_after(
+  cx : PaCx, dest : String, ty : Ty, n : Int, stmts : Array[LStmt], from : Int, tail : Option[LExpr], to : PaTo,
+  lp : Option[(String, String)], live : Array[(String, Ty)], out : Array[LStmt],
+) -> PaTo {
+  let single = to is PThen(_, _, _, _, _, _, _)
+  if from >= stmts.length() && (!single || n <= 1) && pa_is_dest(tail, dest) { return to }
+  if n <= 1 { return PThen(dest, ty, stmts, from, tail, to, live) }
+  let rest_live = live.copy()
+  pa_live(cx, dest, ty, rest_live)
+  let body : Array[LStmt] = []
+  let p = if pa_is_mut(cx, dest) { lb_fresh_var(cx.b, "__r", ty) } else { dest }
+  if p != dest { body.push(LSLet(dest, ty, LVar(p, ty))) }
+  pa_seq(cx, stmts, from, tail, to, lp, rest_live, body)
+  PJoin(pa_let_closure(cx, "__join", if dest == "" { [] } else { [(p, ty)] }, LBlock::{ stmts: body, tail: None }, pa_line(cx, stmts, from), out), dest, ty)
+}
+
+///|
+/// A block with value `tail` and nothing left to run goes on to `to`.
+fn pa_done(cx : PaCx, tail : Option[LExpr], to : PaTo, lp : Option[(String, String)], out : Array[LStmt]) -> Unit {
+  match to {
+    PRet => pa_return(cx, tail, out)
+    PAgain(again) => pa_run(LVar(again, pa_unit_fn()), [], cx.sp, out)
+    PJoin(j, dest, ty) => {
+      let args : Array[LExpr] = []
+      if dest != "" {
+        match tail {
+          Some(v) => args.push(lb_refine_empty_init(v, ty))
+          None => return // no value: the block never gets here
+        }
+      }
+      pa_run(LVar(j, lb_var_ty(cx.b, j)), args, cx.sp, out)
+    }
+    PThen(dest, ty, stmts, from, tail2, next, live) => {
+      let live2 = live.copy()
+      if dest != "" {
+        match tail {
+          Some(v) => out.push(LSLet(dest, ty, lb_refine_empty_init(v, ty)))
+          None => return
+        }
+        pa_live(cx, dest, ty, live2)
+      }
+      pa_seq(cx, stmts, from, tail2, next, lp, live2, out)
+    }
+  }
+}
+
+///|
+/// `callee(args)` with the rest of the block, `stmts[from..]`, as its `%k`.
+fn pa_call(
+  cx : PaCx, dest : String, ty : Ty, callee : LCallee, args : Array[LArg], assign : Bool, sp : Span,
+  stmts : Array[LStmt], from : Int, tail : Option[LExpr], to : PaTo, lp : Option[(String, String)],
+  live : Array[(String, Ty)], out : Array[LStmt],
+) -> Unit {
+  let mut kty = pa_unit_fn()
+  for a in args {
+    match a {
+      AVal(LVar(n, t)) if n == AWAIT_K => kty = t
+      _ => ()
+    }
+  }
+  let send = fn(k : LExpr) -> Unit {
+    let args2 : Array[LArg] = []
+    for a in args { args2.push(if a is AVal(LVar(n, _)) && n == AWAIT_K { AVal(k) } else { a }) }
+    out.push(LSCall("", TUnit, callee, args2, [], false, sp))
+  }
+  if to is PRet && !cx.guard_k && live.length() == 0 && !assign && pa_returns_dest(stmts, from, tail, dest) &&
+    ty_exact_eq(l_expr_ty(cx.k), kty) {
+    // `return f(a).await`: `f` answers our caller.
+    send(cx.k)
+    return
+  }
+  let takes = match kty {
+    TFn(ps, _) => ps.length() > 0
+    _ => false
+  }
+  let live2 = live.copy()
+  if !assign { pa_live(cx, dest, ty, live2) }
+  let body : Array[LStmt] = []
+  // A closure's parameter is not its own to write: a `let mut` gets a copy.
+  let own = !assign && pa_is_mut(cx, dest)
+  let p = if dest == "" || assign || own { lb_fresh_var(cx.b, "__r", ty) } else { dest }
+  let called = if cx.guard_k { lb_fresh_var(cx.b, "__called", TBool) } else { "" }
+  if cx.guard_k {
+    out.push(LSLet(called, TBool, l_bool(false)))
+    let twice = LSPanic("the callback of this `.await` was called more than once", sp)
+    let none = LBlock::{ stmts: [], tail: None }
+    let check = LSIf(LVar(called, TBool), LBlock::{ stmts: [twice], tail: None }, none, "", TUnit)
+    // What Lean gets stands for every build, and a release build does not check.
+    let debug = LPure("Pion.DebugBuild", [], TBool)
+    body.push(if cx.b.g.for_lean { LSIf(debug, LBlock::{ stmts: [check], tail: None }, none, "", TUnit) } else { check })
+    body.push(LSAssign(called, l_bool(true)))
+  }
+  if assign { body.push(LSAssign(dest, LVar(p, ty))) } else if own { body.push(LSLet(dest, ty, LVar(p, ty))) }
+  if !(ty is TNever) { pa_seq(cx, stmts, from, tail, to, lp, live2, body) }
+  send(pa_closure(cx, if takes { [(p, ty)] } else { [] }, LBlock::{ stmts: body, tail: None }, live, sp))
+}
+
+///|
+/// Copies a statement that does not await: `return`, and `break` / `continue`
+/// of the awaiting loop around it, become calls.
+fn pa_plain(cx : PaCx, s : LStmt, lp : Option[(String, String)], in_loop : Bool, out : Array[LStmt]) -> Unit {
+  if pa_ended(s) is Some(_) { return }
+  let sub = fn(blk : LBlock, nested : Bool) -> LBlock {
+    let stmts : Array[LStmt] = []
+    for x in blk.stmts { pa_plain(cx, x, lp, nested, stmts) }
+    LBlock::{ stmts, tail: blk.tail }
+  }
+  match s {
+    LSReturn(v) => {
+      pa_return(cx, Some(v), out)
+      out.push(LSReturn(l_unit()))
+    }
+    LSBreak | LSContinue if !in_loop =>
+      match lp {
+        Some((again, after)) => {
+          pa_run(LVar(if s is LSBreak { after } else { again }, pa_unit_fn()), [], cx.sp, out)
+          out.push(LSReturn(l_unit()))
+        }
+        None => out.push(s)
+      }
+    LSIf(c, tb, eb, dest, ty) if pa_changes(s, in_loop) => out.push(LSIf(c, sub(tb, in_loop), sub(eb, in_loop), dest, ty))
+    LSMatch(sc, st, arms, dest, ty) if pa_changes(s, in_loop) => {
+      let arms2 : Array[LArm] = []
+      for a in arms { arms2.push(LArm::{ ..a, body: sub(a.body, in_loop) }) }
+      out.push(LSMatch(sc, st, arms2, dest, ty))
+    }
+    LSLoop(body) if pa_changes(s, in_loop) => out.push(LSLoop(sub(body, true)))
+    _ => out.push(s)
+  }
+}
+
+///|
+/// `k(v)`.
+fn pa_return(cx : PaCx, tail : Option[LExpr], out : Array[LStmt]) -> Unit {
+  let args : Array[LExpr] = []
+  match l_expr_ty(cx.k) {
+    TFn(ps, _) if ps.length() > 0 =>
+      match tail {
+        Some(v) if l_wants_value(ps[0]) => args.push(lb_refine_empty_init(v, ps[0]))
+        _ if l_wants_value(ps[0]) => return
+        _ => args.push(l_unit())
+      }
+    _ => ()
+  }
+  pa_run(cx.k, args, cx.sp, out)
+}
+
+///|
+fn pa_is_mut(cx : PaCx, n : String) -> Bool {
+  n != "" && cx.b.mut_locals.contains(n)
+}
+
+///|
+fn pa_run(f : LExpr, args : Array[LExpr], sp : Span, out : Array[LStmt]) -> Unit {
+  out.push(LSCall("", TUnit, CClosure(f), l_avals(args), [], false, sp))
+}
+
+///|
+fn pa_is(st : String, n : Int) -> LExpr {
+  LBin("==", LVar(st, TInt), l_int_lit(n, TInt), TInt)
+}
+
+///|
+fn pa_set(st : String, n : Int) -> LBlock {
+  LBlock::{ stmts: [LSAssign(st, l_int_lit(n, TInt))], tail: None }
+}
+
+// ---------------------------------------------------------------------------
+// Loops.
+// ---------------------------------------------------------------------------
+
+///|
+/// Runs `step(again)`, and again for as long as it calls `again()`:
+///
+///   fn drive(drive, step) {
+///     while true {
+///       let mut st = 0   // 0 step running, 1 again, 2 step returned, 3 done
+///       step(fn() {
+///         if st == 0 { st = 1 } else if st == 2 { st = 3; drive(drive, step) }
+///       })
+///       if st == 1 { continue }
+///       st = 2
+///       return
+///     }
+///   }
+///
+/// A step that leaves the loop runs what follows it and never calls `again`. The
+/// driver captures nothing and its text never changes, so a program links one copy.
+fn pa_loop(cx : PaCx, step_c : LExpr, sp : Span, out : Array[LStmt]) -> Unit {
+  let b = cx.b
+  let step_ty = TFn([pa_unit_fn()], TUnit)
+  let drive_ty = TFn([pa_unit_fn(), step_ty], TUnit)
+  let drive = lb_fresh_var(b, "__drive", drive_ty)
+  let step = lb_fresh_var(b, "__step", step_ty)
+  let st = lb_fresh_var(b, "__st", TInt)
+  let dv = LVar(drive, drive_ty)
+  let sv = LVar(step, step_ty)
+  let none = LBlock::{ stmts: [], tail: None }
+  let resume : Array[LStmt] = [LSAssign(st, l_int_lit(3, TInt))]
+  pa_run(dv, [dv, sv], EMPTY_SPAN, resume)
+  let answer = LBlock::{
+    stmts: [LSIf(pa_is(st, 0), pa_set(st, 1), LBlock::{ stmts: [LSIf(pa_is(st, 2), LBlock::{ stmts: resume, tail: None }, none, "", TUnit)], tail: None }, "", TUnit)],
+    tail: None,
+  }
+  let body : Array[LStmt] = [LSLet(st, TInt, l_int_lit(0, TInt))]
+  pa_run(sv, [pa_closure(cx, [], answer, [], sp)], EMPTY_SPAN, body)
+  body.push(LSIf(pa_is(st, 1), LBlock::{ stmts: [LSContinue], tail: None }, none, "", TUnit))
+  body.push(LSAssign(st, l_int_lit(2, TInt)))
+  body.push(LSReturn(l_unit()))
+  let loop_blk = LBlock::{ stmts: [LSLoop(LBlock::{ stmts: body, tail: None })], tail: None }
+  let f = lb_fresh_var(b, "__drive", drive_ty)
+  out.push(LSLet(f, drive_ty, LClosure([(drive, drive_ty), (step, step_ty)], TUnit, [], loop_blk, sp, drive_ty)))
+  pa_run(LVar(f, drive_ty), [LVar(f, drive_ty), step_c], cx.sp, out)
+}
+
+// ---------------------------------------------------------------------------
+// Questions about statements.
+// ---------------------------------------------------------------------------
+
+///|
+/// Whether `f` holds for `s` or a statement inside it (closures excluded);
+/// `in_loop`: `s` is in a loop nested in the code asked about.
+fn pa_any(s : LStmt, in_loop : Bool, f : (LStmt, Bool) -> Bool) -> Bool {
+  if f(s, in_loop) { return true }
+  let blk = fn(b : LBlock, nested : Bool) -> Bool {
+    for x in b.stmts {
+      if pa_any(x, nested, f) { return true }
+    }
+    false
+  }
+  match s {
+    LSIf(_, tb, eb, _, _) => blk(tb, in_loop) || blk(eb, in_loop)
+    LSMatch(_, _, arms, _, _) => {
+      for a in arms {
+        if blk(a.body, in_loop) { return true }
+      }
+      false
+    }
+    LSLoop(b) => blk(b, true)
+    _ => false
+  }
+}
+
+///|
+fn pa_stmt_awaits(s : LStmt) -> Bool {
+  pa_wait(s) is Some(_)
+}
+
+///|
+/// Where `s` first waits.
+fn pa_wait(s : LStmt) -> Option[Span] {
+  let mut at : Option[Span] = None
+  let _ = pa_any(s, false, fn(x, _) {
+    guard x is LSCall(_, _, _, args, _, _, sp) else { return false }
+    for a in args {
+      if a is AVal(LVar(n, _)) && n == AWAIT_K {
+        at = Some(sp)
+        return true
+      }
+    }
+    false
+  })
+  at
+}
+
+///|
+/// Whether `pa_plain` rewrites something in `s`: a `return`, a `break` / `continue`
+/// of a loop around it, or the end of a variable.
+fn pa_changes(s : LStmt, in_loop : Bool) -> Bool {
+  pa_any(s, in_loop, fn(x, nested) { x is LSReturn(_) || !nested && (x is LSBreak || x is LSContinue) || pa_ended(x) is Some(_) })
+}
+
+///|
+/// Whether nothing after `s` runs.
+fn pa_stops(s : LStmt) -> Bool { s is LSCall(_, TNever, _, _, _, _, _) || ln_stmt_diverges(s) || l_stmt_diverges(s) }
+
+///|
+/// Whether the end of a branch assigning `dest` (type `ty`) can be reached. Where it
+/// cannot, `pa_seq` stops as well: code lowered in two branches would double at every
+/// such `if` after it.
+fn pa_falls(b : LBlock, ty : Ty, dest : String) -> Bool {
+  if dest != "" && l_wants_value(ty) && b.tail is None { return false }
+  for s in b.stmts {
+    if pa_stops(s) { return false }
+  }
+  true
+}
+
+///|
+/// `tail` is the value just bound to `dest` (or both are nothing).
+fn pa_is_dest(tail : Option[LExpr], dest : String) -> Bool {
+  match tail {
+    Some(LVar(n, _)) => n == dest
+    Some(LLit("unit", _, _)) | None => dest == ""
+    _ => false
+  }
+}
+
+///|
+/// All that is left is to return `dest`.
+fn pa_returns_dest(stmts : Array[LStmt], from : Int, tail : Option[LExpr], dest : String) -> Bool {
+  if from >= stmts.length() { return pa_is_dest(tail, dest) }
+  match stmts[from] {
+    LSReturn(v) => pa_is_dest(Some(v), dest)
+    _ => false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Closures.
+// ---------------------------------------------------------------------------
+
+///|
+/// `fn(params) { body }`, which also keeps the variables `keep` alive. Names are
+/// unique in a function: what the body uses and does not bind is captured.
+fn pa_closure(cx : PaCx, params : Array[(String, Ty)], body : LBlock, keep : Array[(String, Ty)], sp : Span) -> LExpr {
+  let used : Map[String, Int] = Map([])
+  pir_collect_block_mentions(body.stmts, 0, body.stmts.length(), body.tail, 0, used)
+  pir_count_defs_block(body, used, Map([]), false) // (an assignment is a use)
+  for l in keep { used.set(l.0, 0) }
+  let bound : Map[String, Bool] = Map([])
+  let ptys : Array[Ty] = []
+  for p in params {
+    bound.set(p.0, true)
+    ptys.push(p.1)
+  }
+  pa_bound(cx, body, bound)
+  let names = used.keys()
+  names.sort()
+  let caps : Array[(String, Ty)] = []
+  for n in names {
+    if !bound.contains(n) { caps.push((n, lb_var_ty(cx.b, n))) }
+  }
+  LClosure(params, TUnit, caps, body, sp, TFn(ptys, TUnit))
+}
+
+///|
+/// The names `blk` binds (closures excluded).
+fn pa_bound(cx : PaCx, blk : LBlock, out : Map[String, Bool]) -> Unit {
+  for s in blk.stmts {
+    match s {
+      LSLet(n, _, _) => out.set(n, true)
+      LSCall(n, _, _, _, outs, assign, _) => {
+        if !assign { out.set(n, true) }
+        // What `f(mut p.x)` hands back comes in a temporary; `f(mut x)` assigns `x` itself.
+        for o in outs {
+          if cx.b.temps.contains(o) { out.set(o, true) }
+        }
+      }
+      LSLetTuple(ns, _, _) => {
+        for n in ns { out.set(n, true) }
+      }
+      LSIf(_, tb, eb, n, _) => {
+        out.set(n, true)
+        pa_bound(cx, tb, out)
+        pa_bound(cx, eb, out)
+      }
+      LSMatch(_, _, arms, n, _) => {
+        out.set(n, true)
+        for a in arms {
+          let ns : Array[String] = []
+          pir_collect_pat_vars(a.pat, ns)
+          for v in ns { out.set(v, true) }
+          pa_bound(cx, a.body, out)
+        }
+      }
+      LSLoop(body) => pa_bound(cx, body, out)
+      _ => ()
+    }
+  }
+}
+
+///|
+/// The line a profile gives a continuation that no one wait goes on to: the first wait
+/// in it (`stmts[from..]`), or else in the statement before. A symbol's line must be
+/// one `generic_body_digest` marks, as a `.await` is and a plain call is not.
+fn pa_line(cx : PaCx, stmts : Array[LStmt], from : Int) -> Span {
+  for i in from..<stmts.length() {
+    if pa_wait(stmts[i]) is Some(sp) { return sp }
+  }
+  if from > 0 { pa_wait(stmts[from - 1]).unwrap_or(cx.sp) } else { cx.sp }
+}
+
+///|
+fn pa_let_closure(cx : PaCx, name : String, params : Array[(String, Ty)], body : LBlock, sp : Span, out : Array[LStmt]) -> String {
+  let c = pa_closure(cx, params, body, [], sp)
+  let n = lb_fresh_var(cx.b, name, l_expr_ty(c))
+  out.push(LSLet(n, l_expr_ty(c), c))
+  n
+}

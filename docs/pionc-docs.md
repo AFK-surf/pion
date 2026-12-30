@@ -43,13 +43,26 @@ Explicit param/return types:
 `match v { Some(s) if s != "" => 1, _ => 0 }`, exhaustive (`E_NON_EXHAUSTIVE`); `if v is Some(x) { }` binds.
 
 ### ? | try,question_mark,error_propagation | §3.3 | Postfix `?`
-`r?`: `Result[T, E]` in `Result[_, E2]` fn (single-hop `#into` on `E`), `Option[T]` in `Option[_]`. Discarded `Result`: `E_UNHANDLED_RESULT` (`let _ = r`).
+`r?`: `Result[T, E]` in `Result[_, E2]` fn (single-hop `#into` on `E`), `Option[T]` in `Option[_]`, `#try` enum in the same enum (§3.8). Discarded `Result`: `E_UNHANDLED_RESULT` (`let _ = r`).
 
 ### closures | closure,lambda,fn_value | §3.3 | Closures and function values
 `fn(x : Int) -> Int { x + 1 }`; `(Int) -> Int`; captures immutable bindings by value, shares a `let mut` and so the `i` of `for i = 0; ...`: `for i in 0..<n` has one a round. Cannot call itself: write a top-level `fn`.
 
 ### tags | jsx,element,component,attribute | §3.3 | `<Tag ... />`
 `<Card title="a" n={2} open on_press=>{ save() }>...</Card>` calls `Card(parent, title="a", n=2, open=true, on_press=fn() { save() }, children=fn(p) { ... })`; `in={v}` names another `parent`.
+
+### async | await,callback,continuation,async_fn | §3.8 | `async fn`, `async k`, `.await`
+Straight code over callbacks; no future type, no runtime.
+  fn Timer::sleep(self : Timer, ms : Int, async k : () -> Unit) -> Unit { ... } // calls `k` once, now or later
+  async fn load(t : Timer, n : Int) -> Int { t.sleep(5).await; n + 1 }          // is fn load(t, n, k : (Int) -> Unit) -> Unit
+  load(t, 1, fn(r) { ... })                                                     // start it from plain code
+- `.await` only in `async fn` / `async fn(x : T) -> R { ... }` bodies, on a direct async call (`E_ASYNC`). Unmarked callback: `(fn(k) { old(a, k) }).await`.
+- No `mut` parameter; no `Scope`, bare `lock()` or later `move x` across a wait. Retry with a loop, not self-await.
+- A named `Strong` lives at least to the end of its block, maybe until the next wait.
+- More ways out than `Err`: `?` on a `#try` enum (`pionc docs '#try'`).
+
+### #try | try_enum,exit | §3.8 | `#try` enums
+`#try enum Exit[X] { Done(X), Failed(String), Stopped }`: `e?` gives the first variant's value and returns the others as they are. Discarding one is `E_UNHANDLED_RESULT`.
 
 ### mut_params | mut,inout,mut_self | §3.4 | `mut` (in-out) parameters
   fn bump(mut c : Counter, by : Int) -> Unit { c.n = c.n + by }

@@ -1,0 +1,615 @@
+///| What an async body does before each of its waits, in the order it runs. The checker
+/// visits some operands in another order (a `guard`'s `else` first, the right side of `==`
+/// first), so what depends on "before the wait" is worked out here, before the body is
+/// checked, and looked up by position.
+///
+/// `n` is the most waits on any path from the start of the body to here. It never falls
+/// along a path and every wait raises it, so a name bound at `n` and used at the same `n`
+/// has no wait in between, whatever the path. In a loop that waits, a name bound before the
+/// loop is used after a wait from the second round on.
+
+///|
+/// A name used after a wait that came after its binding.
+let WAITED_NAME : Int = 1
+
+///|
+/// An operand evaluated before a wait of a later one: the code after the wait holds it.
+let HELD_OPERAND : Int = 2
+
+///|
+/// A mark is the two bits above, and from here on the line of the wait they are about.
+let WAIT_LINE : Int = 4
+
+///|
+/// The most waits on one path through an async body. What comes after a wait becomes a closure
+/// inside the one of the wait before, and code generation goes as deep as they are nested.
+let WAITS_MAX : Int = 1000
+
+///|
+/// What the checker knows of the waits of the async body it is in.
+struct AsyncWaits {
+  /// The body, and its function or closure.
+  at : Int64
+  params : Array[Param]
+  stmts : Array[Stmt]
+  /// By position: the marks above, 0 for a name with no wait since it was bound.
+  mut marks : Map[Int64, Int]
+  /// The calls that never come back when these were worked out, and whether one more has
+  /// turned out to be so since: what a method or a function value gives says it, not its name.
+  mut ends : Map[Int64, Bool]
+  mut stale : Bool
+  /// `ww_called` of the functions called by a name the body does not bind.
+  called : Map[String, Int]
+  /// Why the operands checked so far of the expression being checked are not all new: a wait
+  /// ("" if they are), or None if one of them would not be without any.
+  mut parts : Option[String]
+  /// The same of the expressions around it.
+  outer : Array[Option[String]]
+  /// `wait_lost_of` the name checked last.
+  mut named : Option[String]
+  /// By declaration: the last wait where a local was in scope whose type was not known yet.
+  untyped : Map[Int64, Span]
+}
+
+///|
+/// Whether there is something `unsafe` in the async body at `sp`, the outermost one there.
+fn tc_async_is_raw(tc : TypeChecker, sp : Span) -> Bool {
+  tc.raw_async.length() > 0 && tc.raw_async.contains(span_idx_lookup_base(tc.span_idx, sp))
+}
+
+///|
+struct WaitWalk {
+  tc : TypeChecker
+  /// Around the body, for the first walk: a later one is made from somewhere in it, and asks
+  /// `called` what a name stands for.
+  env : Env
+  /// See `AsyncWaits`.
+  marks : Map[Int64, Int]
+  ends : Map[Int64, Bool]
+  called : Map[String, Int]
+  /// The names bound in the body that are in scope, and `n` where each was bound. Any other
+  /// name was bound before the body began.
+  names : Array[String]
+  bound_at : Array[Int]
+  /// By name: its place in `names` (-1: none), and by place: the one its name had before.
+  place : Map[String, Int]
+  shadowed : Array[Int]
+  /// Each use of a name so far: where, and its place in `names` (-1: bound before the body).
+  uses : Array[(Span, Int)]
+  mut n : Int
+  /// Whether this place is reached. From one that is not, nothing goes anywhere.
+  mut live : Bool
+  /// By `n`: the line of the wait that raised it to that.
+  lines : Array[Int]
+  /// In the innermost loop: the greatest `n` at a `break`, and where another round begins
+  /// (-1: nowhere).
+  mut left : Int
+  mut again : Int
+}
+
+///|
+/// For an async body (`fn` or closure, at `sp`).
+fn async_waits(tc : TypeChecker, env : Env, sp : Span, params : Array[Param], body : Array[Stmt]) -> AsyncWaits {
+  let w = AsyncWaits::{ at: span_idx_intern_base(tc.span_idx, sp), params, stmts: body, marks: Map([]), ends: Map([]), stale: true, called: Map([]), parts: Some(""), outer: [], named: None, untyped: Map([]) }
+  waits_work_out(tc, env, w)
+  w
+}
+
+///|
+fn waits_work_out(tc : TypeChecker, env : Env, w : AsyncWaits) -> Unit {
+  let walk = WaitWalk::{ tc, env, marks: Map([]), ends: Map([]), called: w.called, names: [], bound_at: [], place: Map([]), shadowed: [], uses: [], n: 0, live: true, lines: [0], left: -1, again: -1 }
+  ww_body(walk, w.params, w.stmts)
+  w.marks = walk.marks
+  w.ends = walk.ends
+  w.stale = false
+}
+
+///|
+/// The marks at `sp`. Those `asked` for refuse something: only for them is it worth counting
+/// the calls that have turned out never to come back.
+fn waits_at(tc : TypeChecker, env : Env, w : AsyncWaits, sp : Span, asked : Int) -> Option[Int] {
+  let at = span_idx_lookup_base(tc.span_idx, sp)
+  let m = w.marks.get(at)?
+  if !w.stale || (m & asked) == 0 { return Some(m) }
+  waits_work_out(tc, env, w)
+  w.marks.get(at)
+}
+
+///|
+/// The body of a function or closure, and its parameters.
+fn ww_body(w : WaitWalk, params : Array[Param], body : Array[Stmt]) -> Unit {
+  let mark = w.names.length()
+  for p in params { ww_bind(w, p.name) }
+  for s in body {
+    ww_stmt(w, s)
+    // On every path and once: from here on it is a value made here.
+    if s is SAssign(EIdent(name, _), _, _) {
+      let i = ww_find(w, name)
+      if i >= mark { w.bound_at[i] = w.n }
+    }
+  }
+  ww_leave(w, mark)
+}
+
+///|
+/// Whether no wait comes between the binding of the name at `sp` and this use of it.
+fn unwaited_since_bound(tc : TypeChecker, env : Env, sp : Span) -> Bool {
+  match env.waits {
+    Some(w) => waits_at(tc, env, w, sp, WAITED_NAME | HELD_OPERAND) is Some(0)
+    None => true
+  }
+}
+
+///|
+fn held_text(mark : Int) -> String {
+  "it is worked out before the `.await` on line " + (mark / WAIT_LINE).to_string() +
+    ", later in the same expression, and the code that waits may still hold it; put what that `.await` gives in a variable first"
+}
+
+///|
+/// How the text of a value that a wait gave starts: whatever is done with it later, it had another owner.
+let GIVEN : String = "the `.await` on line "
+
+///|
+fn given_text(line : Int) -> String {
+  GIVEN + line.to_string() + " gave it, and what answered there may still hold it; wait for `Send` data, and make the value from it after the wait"
+}
+
+///|
+/// Why `b`, used at `sp`, is not its value's only owner, if a wait is all that keeps it from it.
+fn wait_lost_of(tc : TypeChecker, env : Env, b : VarBinding, sp : Span) -> Option[String] {
+  let w = env.waits?
+  if b.repeat_depth < env.uniq_repeat_depth || b.uniq_pre_inv != 0 { return None }
+  if !b.is_unique { return if uc_lost_of(env, b) is Some((_, LostWait(why))) { Some(why) } else { None } }
+  let m = waits_at(tc, env, w, sp, WAITED_NAME | HELD_OPERAND).unwrap_or(0)
+  if m < WAIT_LINE { return None }
+  let same = if (m & WAITED_NAME) == 0 { ", later in the same expression" } else { "" }
+  let at = " before the `.await` on line " + (m / WAIT_LINE).to_string() + same + ", and the code that waits may still hold it; "
+  Some("`" + b.name + "` was " + (if b.is_param { "received" + at + "hand it over before that wait" } else { "made" + at + "make it after that wait, or hand it over before it" }))
+}
+
+///|
+/// Notes the name `b` used at `sp`, before that use changes what is known of it.
+fn wait_name(tc : TypeChecker, env : Env, b : VarBinding, sp : Span, moved~ : Bool) -> Unit {
+  match env.waits {
+    Some(w) => {
+      w.named = wait_lost_of(tc, env, b, sp)
+      // Used without `move`, it has another owner from here on.
+      if !moved && uc_lost_of(env, b) is Some((_, LostWait(why))) && !why.starts_with(GIVEN) { uc_track(env).lost.remove(uc_slot_of(env, b)) }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Why the value just checked is not new, if a wait is all that keeps it from it.
+fn wait_lost(env : Env) -> Option[String] {
+  match env.uc { Some(ut) if ut.last_lost is Some(LostWait(why)) => Some(why); _ => None }
+}
+
+///|
+fn wait_set_lost(env : Env, why : Option[String]) -> Unit {
+  if why is Some(text) && text != "" { uc_track(env).last_lost = Some(LostWait(text)) } else if wait_lost(env) is Some(_) { uc_track(env).last_lost = None }
+}
+
+///|
+/// `so_far` (see `AsyncWaits.parts`) with the value just checked, one more operand or branch.
+fn wait_join(env : Env, so_far : Option[String], fresh : Bool) -> Option[String] {
+  if env.waits is None || so_far is None { return None }
+  if fresh { return so_far }
+  let why = wait_lost(env)?
+  if so_far is Some("") { Some(why) } else { so_far }
+}
+
+///|
+/// After `expr` is checked: what a later wait of the same expression still holds is not new,
+/// and `last_lost` says so where nothing else stands in the way. `is_part`: a literal may
+/// have it as a part, whoever owns it.
+fn wait_leave(tc : TypeChecker, env : Env, w : AsyncWaits, expr : Expr, ty : Ty, is_part : Bool) -> Unit {
+  let sp = expr_span(expr)
+  if ty is TNever && tc_is_never_call(tc, sp) && !w.ends.contains(span_idx_lookup_base(tc.span_idx, sp)) { w.stale = true }
+  let mut why = if env.last_expr_fresh {
+    None
+  } else {
+    match expr {
+      EMove(_, _) => w.named
+      EUnary("await", _, dot) => Some(given_text(dot.line))
+      EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _) => w.parts
+      ECall(f, _, _) if alias_constructor(tc, env, f) => w.parts
+      ETry(_, _) | ENamedArg(_, _, _, _) | EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => wait_lost(env)
+      _ => None
+    }
+  }
+  let m = waits_at(tc, env, w, sp, HELD_OPERAND).unwrap_or(0)
+  if (m & HELD_OPERAND) != 0 {
+    let pure = ty_is_pure_immut_send(tc, ty)
+    if env.last_expr_fresh && !pure {
+      why = Some(held_text(m))
+    }
+    env.last_expr_fresh = pure
+    env.last_ident_move_ok = false
+    match env.uc { Some(ut) => ut.last_asks = None; None => () }
+  }
+  wait_set_lost(env, why)
+  w.parts = wait_join(env, w.outer.pop().unwrap_or(None), env.last_expr_fresh || is_part)
+}
+
+///|
+/// The error about to be made of the value of `e`, just checked, says which wait is why.
+fn note_wait_reason(tc : TypeChecker, env : Env, e : Expr) -> Unit {
+  let w = match env.waits { Some(w) => w; None => return }
+  let (name, why) = match e {
+    EIdent(n, _) | ENamedArg(_, _, EIdent(n, _), _) => (n, w.named)
+    EMove(EIdent(n, _), _) | ENamedArg(_, _, EMove(EIdent(n, _), _), _) => (n, wait_lost(env))
+    _ => ("", wait_lost(env))
+  }
+  match why {
+    Some(text) => tc.uniq_lost = Some((name, LostWait(text)))
+    // What is there is about another argument.
+    None => if tc.uniq_lost is Some((_, LostWait(_))) { tc.uniq_lost = None }
+  }
+}
+
+///|
+fn ww_mark(w : WaitWalk, sp : Span, m : Int) -> Unit {
+  let key = span_idx_intern_base(w.tc.span_idx, sp)
+  let old = w.marks.get(key).unwrap_or(0)
+  w.marks.set(key, old | m | (if m != 0 && old < WAIT_LINE { w.lines[w.n] * WAIT_LINE } else { 0 }))
+}
+
+///|
+fn ww_bind(w : WaitWalk, name : String) -> Unit {
+  w.shadowed.push(ww_find(w, name))
+  w.place.set(name, w.names.length())
+  w.names.push(name)
+  w.bound_at.push(w.n)
+}
+
+///|
+fn ww_bind_pat(w : WaitWalk, p : Pattern) -> Unit {
+  match p {
+    PIdent(n, _) => ww_bind(w, n)
+    PVariant(_, _, sub, _, _) | PTuple(sub, _) => { for q in sub { ww_bind_pat(w, q) } }
+    PWild(_) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) => ()
+  }
+}
+
+///|
+/// Ends the scope of every name bound since there were `mark`.
+fn ww_leave(w : WaitWalk, mark : Int) -> Unit {
+  while w.names.length() > mark {
+    let _ = w.bound_at.pop()
+    if w.names.pop() is Some(name) { w.place.set(name, w.shadowed.pop().unwrap_or(-1)) }
+  }
+}
+
+///|
+/// The place of `name` in `names` (-1: bound before the body).
+fn ww_find(w : WaitWalk, name : String) -> Int {
+  w.place.get(name).unwrap_or(-1)
+}
+
+///|
+fn ww_use(w : WaitWalk, name : String, sp : Span) -> Unit {
+  let i = ww_find(w, name)
+  let since = if i < 0 { 0 } else { w.bound_at[i] }
+  ww_mark(w, sp, if w.n > since { WAITED_NAME } else { 0 })
+  w.uses.push((sp, i))
+}
+
+///|
+fn ww_hold(w : WaitWalk, e : Expr) -> Unit {
+  ww_mark(w, expr_span(e), HELD_OPERAND)
+  match e {
+    ENamedArg(_, _, x, _) | EMutArg(x, _) | EMove(x, _) => ww_hold(w, x)
+    _ => ()
+  }
+}
+
+///|
+/// Operands, all evaluated in this order before the operation uses any of them.
+fn ww_operands(w : WaitWalk, es : Array[Expr]) -> Unit {
+  let after : Array[Int] = []
+  for e in es {
+    ww_expr(w, e)
+    after.push(w.n)
+  }
+  for i, e in es { if after[i] < w.n { ww_hold(w, e) } }
+}
+
+///|
+/// Goes back to where a branch begins, `at`, from the end of the one before it.
+fn ww_back(w : WaitWalk, at : (Int, Bool)) -> Unit {
+  w.n = at.0
+  w.live = at.1
+}
+
+///|
+/// After branches that began at the same place: `ends`, where those that reach their end got to.
+fn ww_join(w : WaitWalk, ends : Array[Int]) -> Unit {
+  for i, n in ends { w.n = if i == 0 || n > w.n { n } else { w.n } }
+  w.live = ends.length() > 0
+}
+
+///|
+/// After what runs or is left out, and began at `at`.
+fn ww_maybe(w : WaitWalk, at : (Int, Bool)) -> Unit {
+  if !w.live { w.n = at.0 }
+  w.live = at.1
+}
+
+///|
+/// A condition, whose `is` patterns bind names for what it guards.
+fn ww_cond(w : WaitWalk, e : Expr) -> Unit {
+  match e {
+    EBinary("&&", l, r, _) => {
+      ww_cond(w, l)
+      let at = (w.n, w.live)
+      ww_cond(w, r)
+      ww_maybe(w, at)
+    }
+    EIs(x, p, _) => {
+      ww_expr(w, x)
+      ww_bind_pat(w, p)
+    }
+    _ => ww_expr(w, e)
+  }
+}
+
+///|
+/// A loop: `step` runs after the body and after each `continue`. A wait on a path that goes
+/// on to another round comes before all of that round; one on a path that leaves the function
+/// comes before nothing else.
+fn ww_loop(w : WaitWalk, cond : Option[Expr], names : Array[String], step : Option[Stmt], body : Array[Stmt], cond_binds : Bool) -> Unit {
+  let mark = w.names.length()
+  let (start, used, left, again) = (w.n, w.uses.length(), w.left, w.again)
+  w.left = -1
+  w.again = -1
+  match cond {
+    Some(c) => {
+      ww_cond(w, c)
+      if !cond_binds { ww_leave(w, mark) }
+    }
+    None => ()
+  }
+  let (tested, live) = (w.n, w.live)
+  for n in names { ww_bind(w, n) }
+  ww_stmts(w, body)
+  if w.live { w.again = w.again.max(w.n) }
+  ww_leave(w, mark)
+  match step {
+    Some(s) => {
+      ww_back(w, (tested.max(w.again), w.again >= 0))
+      ww_stmt(w, s)
+      w.again = if w.live { w.n } else { -1 }
+    }
+    None => ()
+  }
+  w.n = tested.max(w.again)
+  if w.again > start {
+    for i in used..<w.uses.length() {
+      let (sp, name) = w.uses[i]
+      if name < mark { ww_mark(w, sp, WAITED_NAME) }
+    }
+  }
+  ww_back(w, (w.n.max(w.left), live))
+  w.left = left
+  w.again = again
+}
+
+///|
+/// The names of `stmts` end with them.
+fn ww_stmts(w : WaitWalk, stmts : Array[Stmt]) -> Unit {
+  let mark = w.names.length()
+  for s in stmts { ww_stmt(w, s) }
+  ww_leave(w, mark)
+}
+
+///|
+fn ww_stmt(w : WaitWalk, s : Stmt) -> Unit {
+  match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
+    SLet(name, _, _, init, _) => {
+      ww_expr(w, init)
+      ww_bind(w, name)
+    }
+    SLetTuple(names, _, init, _) => {
+      ww_expr(w, init)
+      for n in names { ww_bind(w, n) }
+    }
+    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => ww_operands(w, [l, r])
+    SDebugAssert(cond, msg, _) => ww_assert(w, [cond, msg], true)
+    SGuard(cond, other, _) => {
+      let mark = w.names.length()
+      ww_cond(w, cond)
+      let at = (w.n, w.live)
+      // The names it binds are for what follows, not for the `else`.
+      let bound : Array[String] = []
+      for i in mark..<w.names.length() { bound.push(w.names[i]) }
+      let bound_at : Array[Int] = []
+      for i in mark..<w.names.length() { bound_at.push(w.bound_at[i]) }
+      ww_leave(w, mark)
+      // It always leaves.
+      ww_stmts(w, other)
+      ww_back(w, at)
+      for i, b in bound {
+        ww_bind(w, b)
+        w.bound_at[mark + i] = bound_at[i]
+      }
+    }
+    SWhile(cond, body, _) => ww_loop(w, Some(cond), [], None, body, true)
+    SBenchLoop(body, _) => ww_loop(w, None, [], None, body, false)
+    SFor(init, cond, step, body, _) => {
+      let mark = w.names.length()
+      ww_stmt(w, init)
+      ww_loop(w, Some(cond), [], Some(step), body, false)
+      ww_leave(w, mark)
+    }
+    SForRange(v, from, to, _, body, _) => {
+      ww_operands(w, [from, to])
+      ww_loop(w, None, [v], None, body, false)
+    }
+    SForIn(i, v, xs, body, _) => {
+      ww_expr(w, xs)
+      ww_loop(w, None, [i, v], None, body, false)
+    }
+    SReturn(e, _) => {
+      match e { Some(x) => ww_expr(w, x); None => () }
+      w.live = false
+    }
+    SBreak(_) => {
+      if w.live { w.left = w.left.max(w.n) }
+      w.live = false
+    }
+    SContinue(_) => {
+      if w.live { w.again = w.again.max(w.n) }
+      w.live = false
+    }
+    SExpr(e, _) => ww_expr(w, e)
+  }
+}
+
+///|
+/// After the call at `sp`, or where `awaited` the `.await` there, which may never come back. `f`:
+/// what is called, where its name may tell (`panic`, `abort`, a function that gives `Never`).
+fn ww_called_at(w : WaitWalk, f : Option[Expr], sp : Span, awaited : Bool) -> Unit {
+  if tc_is_never_call(w.tc, sp) || f is Some(g) && ww_never(w, g, awaited) {
+    w.ends.set(span_idx_intern_base(w.tc.span_idx, sp), true)
+    w.live = false
+  }
+}
+
+///|
+fn ww_never(w : WaitWalk, f : Expr, awaited : Bool) -> Bool {
+  ww_what(w, f) == (if awaited { 2 } else { 1 })
+}
+
+///|
+/// `ww_called`, of a name where it stands.
+fn ww_what(w : WaitWalk, f : Expr) -> Int {
+  guard f is EIdent(n, _) else { return ww_called(w, f) }
+  if ww_find(w, n) >= 0 { return 0 }
+  if !w.called.contains(n) { w.called.set(n, ww_called(w, f)) }
+  w.called.get(n).unwrap_or(0)
+}
+
+///|
+/// `assert(cond, msg)`: what evaluates `msg` never gets to the code after it. `debug`: no
+/// release build evaluates any of it.
+fn ww_assert(w : WaitWalk, args : Array[Expr], debug : Bool) -> Unit {
+  let at = (w.n, w.live)
+  if debug {
+    ww_operands(w, args)
+    ww_maybe(w, at)
+    return
+  }
+  ww_expr(w, args[0])
+  let tested = (w.n, w.live)
+  for i in 1..<args.length() { ww_expr(w, args[i]) }
+  ww_back(w, tested)
+}
+
+///|
+/// 1 if a call of `f` never comes back, 2 if the `.await` of one does not, 3 for `assert` and
+/// 4 for `debug_assert`, else 0.
+fn ww_called(w : WaitWalk, f : Expr) -> Int {
+  match uc_site(w.tc, w.env, f) {
+    UsUser(cal) => match awaited_ty(cal.fi) { Some(ty) => if ty is TNever { 2 } else { 0 }; None => if cal.fi.ret_ty is TNever { 1 } else { 0 } }
+    UsBuiltin("panic") | UsBuiltin("abort") if f is EIdent(_, _) => 1
+    UsBuiltin("assert") if f is EIdent(_, _) => 3
+    UsBuiltin("debug_assert") if f is EIdent(_, _) => 4
+    _ => 0
+  }
+}
+
+///|
+fn ww_expr(w : WaitWalk, e : Expr) -> Unit {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _)
+    | EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) | EPath(_, _, _) => ()
+    EIdent(name, sp) => ww_use(w, name, sp)
+    EMove(x, sp) => {
+      match x {
+        EIdent(name, _) => ww_use(w, name, sp)
+        _ => ()
+      }
+      ww_expr(w, x)
+    }
+    EUnary(op, x, sp) => {
+      ww_expr(w, x)
+      if op == "await" {
+        w.n = w.n + 1
+        if w.n < w.lines.length() { w.lines[w.n] = sp.line } else {
+          w.lines.push(sp.line)
+          if w.n == WAITS_MAX + 1 { async_err(w.tc, sp, "one async body waits more than " + WAITS_MAX.to_string() + " times in a row", "at most " + WAITS_MAX.to_string() + " `.await`s one after another", "one more", "move some of them to an `async fn` of their own, and await that") }
+        }
+        ww_called_at(w, if x is ECall(f, _, _) { Some(f) } else { None }, sp, true)
+      }
+    }
+    EIs(_, _, _) | EBinary("&&", _, _, _) => {
+      let mark = w.names.length()
+      ww_cond(w, e)
+      ww_leave(w, mark)
+    }
+    EBinary("||", l, r, _) => {
+      ww_expr(w, l)
+      let at = (w.n, w.live)
+      ww_expr(w, r)
+      ww_maybe(w, at)
+    }
+    EBinary(_, x, y, _) | EIndex(x, y, _) | EScope(x, y, _) | ESpawn(x, y, _) => ww_operands(w, [x, y])
+    ECall(f, args, _) if f is EIdent(_, _) && args.length() > 0 && ww_what(w, f) > 2 => ww_assert(w, args, ww_what(w, f) == 4)
+    ECall(f, args, sp) | EMethodCall(f, _, args, sp) => {
+      let all = [f]
+      for a in args { all.push(a) }
+      ww_operands(w, all)
+      ww_called_at(w, if e is ECall(_, _, _) { Some(f) } else { None }, sp, false)
+    }
+    EField(x, _, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => ww_expr(w, x)
+    EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) | EDotVariant(_, xs, _) => ww_operands(w, xs)
+    EStructLit(_, base, fields, _) => {
+      let all = match base {
+        Some(b) => [b]
+        None => []
+      }
+      for f in fields { all.push(f.value) }
+      ww_operands(w, all)
+    }
+    EBlock(stmts, _) => ww_stmts(w, stmts)
+    EIf(cond, yes, no, _) => {
+      let mark = w.names.length()
+      ww_cond(w, cond)
+      let at = (w.n, w.live)
+      let ends : Array[Int] = []
+      ww_stmts(w, yes)
+      if w.live { ends.push(w.n) }
+      ww_leave(w, mark)
+      ww_back(w, at)
+      match no { Some(x) => ww_expr(w, x); None => () }
+      if w.live { ends.push(w.n) }
+      ww_join(w, ends)
+    }
+    EMatch(x, arms, _) => {
+      ww_expr(w, x)
+      let at = (w.n, w.live)
+      let ends : Array[Int] = []
+      for a in arms {
+        let mark = w.names.length()
+        ww_back(w, at)
+        ww_bind_pat(w, a.pat)
+        match a.guard_expr { Some(g) => ww_cond(w, g); None => () }
+        ww_expr(w, a.body)
+        if w.live { ends.push(w.n) }
+        ww_leave(w, mark)
+      }
+      ww_join(w, ends)
+    }
+    EClosure(params, _, body, _) => {
+      // Its own waits are not this body's.
+      let at = (w.n, w.live)
+      w.live = true
+      ww_body(w, params, body)
+      ww_back(w, at)
+    }
+  }
+}

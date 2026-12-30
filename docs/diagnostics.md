@@ -455,7 +455,12 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   - *it is called on line 12, and a call may share what it holds*: `x` is a function value. The call can have returned a part of what `x` captured, kept its argument, or passed either to a function that stored it, and the type of `x` does not say. Give the lock or the thread a function of its own (`Mutex::new(make())`), or make the call where it goes (`m.with_lock(fn(f) { ... f() ... })`, or in the thread, after `move x`). A closure written in place that captures only `Send` values may be called and sent.
   - *the guard of an earlier arm uses it*: the arms of a `match` take the same value apart, and a guard above stored it, passed it on or put it in a closure before this arm was tried. Let the guard only read it, or give it a copy.
   - *the same statement still uses it after this `move`*: the `move` is in the index or the value of an assignment to a part of `x`, or beside another use of `x` in one expression. Move `x` in a later statement.
+  - *was made before the `.await` on line 9*, *is worked out before the `.await`*, *the `.await` on line 7 gave it*: the code that waits, and what answered, may still hold the value (`SPEC.md` §3.8). Hand it over before the wait, or wait for `Send` data and make it after: `let n = load().await`, then `Mutex::new(Dev::{ n: n, xs: [] })`.
   - A bare `Ptr` that is wrapped after it was used is moved into its handle: `Db::{ p: move p }`, or `wrap(move p)`.
+- For "cannot use `v` in an `async` closure", the closure may go on after the lock is released. Take what it needs out as `Send` data first (`let n = v[0]`, `let xs = v.to_imm()`), or start it after the callback and lock again after its `.await`.
+- For "what follows this `.await` may run after the lock is released" (`Mutex::new([Step::{ go: async fn() -> Unit { tick().await } }])`), and for "it is, or has, an `async` closure" (`v.push(Step::{ ... })` in a callback), callbacks would call the function under the lock, with parts of the guarded value, and it would go on with them later.
+  Guard only `Send` data that says what to call (`enum Todo { Save(Int) }`), take that out under the lock, and call the async function after the lock is released.
+  Or put in a plain function, written in a callback of the lock, that starts an async closure with `Send` data only: `v.push(Job::{ run: fn(n) { (async fn() -> Unit { tick().await; show(n) })(fn() { () }) } })`.
 - For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
 - For a closure that captures a `let mut` variable, or the one of a C-style `for`: all closures that capture it share it, also when its type is `Send`.
   A closure in the guarded value can only use one that is declared in the callback (not `let mut n = 0; m.with_lock(fn(v) { v.f = fn() { n = n + 1 } })`) and that no closure outside the lock uses too (not `KEPT.push(fn() { show(n) })`).
@@ -610,6 +615,7 @@ Parameters, immutable locals, `Option[Scope]`, tuples and callbacks such as `(Sc
 - `let mut s2 = s`: use `let`, and choose between scopes with an `if` / `match` expression. A `mut` or `move` parameter: drop the modifier.
 - A spawned closure capturing a `Scope` other than the one it is spawned on: spawn it on that `Scope`, or open a new `scope(world, fn(s2) { ... })` inside it. Capturing its own (`spawn(s, fn() { while true { ...; spawn(s, ...) } })`, an accept loop) is fine.
 - Another closure capturing a `Scope` (`let start = fn() { spawn(s, ...) }`, a callback argument): make it a named function or a closure that takes `s : Scope` and pass `s` at the call, or use a `for` loop. The callback literal of a nested `scope(...)` may use the outer `Scope`.
+- `async` code: a wait may resume after the `scope` callback has returned, so an `async fn` or `async` closure neither takes nor returns a `Scope`, an `async` callback is not given one, and none is held across `.await`. Open the `scope` between two waits, or do the scoped work in a plain function.
 
 ```pion before
 pub fn run(world : World) -> Unit {
@@ -663,9 +669,88 @@ pub fn run(ch : Channel[(Int) -> Int]) -> Int {
 }
 ```
 
+### E_ASYNC
+
+A rule of `async` code is broken: the message names the rule, and the fix-it says what to write.
+
+The rules are `SPEC.md` §3.8; `docs/async-await.md` has them by example.
+
+- A call lacks its `.await`: write `f(a).await`. Code that does not wait passes the callback instead, `f(a, fn(r) { ... })`, or `f(a, fn() { ... })` where there is no result. The callback goes after the last argument that has to be given, before those with a default or a label.
+- `.await` stands in a plain function or closure, or in a `match` guard: make the function or closure `async`, or wait outside it and use the result there. A `test` block and an event handler stay plain and start the part that waits: `(async fn() -> Unit { ... })(fn() { })`.
+- What is awaited is no async call. A function whose callback is not marked `async`, and a function value from a parameter, a field or a `let mut`, are awaited through a closure that takes the callback: `(fn(k) { old_style(a, k) }).await`. Such a closure returns `Unit`; what it would return goes to `k`.
+- A field is called `await`: `x.await` always waits, so the field needs another name.
+- More than 1,000 waits follow one another in one body: move some of them to an `async fn` of their own, and await that.
+- A declaration cannot be `async` as it is. An `async fn`, and a function with an `async` callback, take no `mut` parameter: return the new value, or pass a struct with `mut` fields. A function with an `async` callback returns `Unit`, has one such callback, and uses it in its body, but in no default. `main` is a plain function, and starts async code with a callback.
+- A `#try` enum has another shape than `?` can use: first the success, with at most one value, then at least one more variant, none of which mentions a type parameter of the first.
+
+```pion before
+async fn load(n : Int) -> Int {
+  n + 1
+}
+
+pub async fn total(n : Int) -> Int {
+  let a = load(n)
+  a * 2
+}
+```
+
+```pion after
+async fn load(n : Int) -> Int {
+  n + 1
+}
+
+pub async fn total(n : Int) -> Int {
+  let a = load(n).await
+  a * 2
+}
+```
+
+```pion before
+async fn load(n : Int) -> Int {
+  n + 1
+}
+
+pub async fn first(m : Mutex[Array[Int]]) -> Int {
+  m.with_lock(fn(v) { load(v.length()).await })
+}
+```
+
+```pion after
+async fn load(n : Int) -> Int {
+  n + 1
+}
+
+pub async fn first(m : Mutex[Array[Int]]) -> Int {
+  let n = m.with_lock(fn(v) { v.length() })
+  load(n).await
+}
+```
+
+```pion before
+struct Api {
+  get : (String, (Int) -> Unit) -> Unit
+}
+
+pub async fn size(api : Api) -> Int {
+  (api.get)("/size").await
+}
+```
+
+```pion after
+struct Api {
+  get : (String, (Int) -> Unit) -> Unit
+}
+
+pub async fn size(api : Api) -> Int {
+  (fn(k) { (api.get)("/size", k) }).await
+}
+```
+
 ### E_UNHANDLED_RESULT
 
-A `Result[T, E]` value is silently discarded as a statement. Handle it with `match` or `?`, or explicitly discard it with `let _ = ...`. `--fix` leaves it alone: inserting `let _ = ` would hide an error that nobody has looked at, and with a `?` the function ends there if there is one.
+A `Result[T, E]` value is silently discarded as a statement. Handle it with `match` or `?`, or explicitly discard it with `let _ = ...` (`{ let _ = ... }` in a `match` arm without braces). `--fix` leaves it alone: inserting `let _ = ` would hide an error that nobody has looked at, and with a `?` the function ends there if there is one.
+
+A dropped `#try` enum is reported too: add `?` where the function returns the same enum, or `match` it. It carries no `let _ = ` edit.
 
 ```pion before
 fn parse(s : String) -> Result[Int, String] {
@@ -843,6 +928,8 @@ A top-level function omits its return type annotation `-> T` (or an empty collec
 The edit writes the type that the body shows, with what `return` and `?` hand back. For `let v = parse(s)?` and `v + 1` at the end that is `-> Result[Int, String]`: write `Ok(v + 1)` as well, or handle the error with `match` and return an `Int`.
 
 It is also emitted when an implicit `#into` conversion leaves a type parameter of the converter open: with `#into fn End::absorb[T](v : T) -> End`, nothing in `read(None)` says what `T` is, as in the written call `read(End::absorb(None))`. There is no automatic edit, because the type is not in the program. Say it at the value: `read(None as Option[Int])`.
+
+An `async` closure without `-> R` has to show every part of what it gives, both halves of a `Result` too: `async fn() { Ok(1) }` needs `-> Result[Int, String]`. An awaited literal says it at its callback: `(fn(k : (Option[Int]) -> Unit) { k(None) }).await`.
 
 ```pion before
 fn double(x : Int) {
@@ -1260,7 +1347,7 @@ pub fn main() -> Int {
 
 Unsupported Rust-style `#[...]` attribute; use Pion's `#...` / `#![...]` attributes or `test "name" { ... }`.
 
-Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]` and `#![renamed("old", "new")]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
+Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#try`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]` and `#![renamed("old", "new")]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
 
 ```pion before
 #[inline]
@@ -1786,7 +1873,7 @@ pub fn run_steps() -> Int {
 
 A `let _ = <call>` or `<expr> |> ignore` explicitly discards a non-must-check value that a bare statement already drops.
 
-Only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send` / `Channel::send_via`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`, `Channel::send_via`), values whose type is unknown or diverging, dead values `L_UNUSED_RESULT` would report as bare statements (a pure call such as `let _ = xs.length()` keeps its discard), initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
+Only must-check values must be discarded explicitly (`Result` and `#try` enums, required by `E_UNHANDLED_RESULT`, and `Channel::send` / `Channel::send_via`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, a `#try` enum, `Channel::send`, `Channel::send_via`), values whose type is unknown or diverging, dead values `L_UNUSED_RESULT` would report as bare statements (a pure call such as `let _ = xs.length()` keeps its discard), initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
 
 ```pion before
 fn tick(log : Array[Int], n : Int) -> Int {
@@ -1818,7 +1905,7 @@ pub fn run(log : Array[Int], n : Int) -> Int {
 
 A bare `m.lock()` is not matched by `m.unlock()` / `m.unlock(v)` on every path, is re-locked while held, or is unlocked without holding `m`.
 
-Bare `m.lock()` is allowed on `Mutex[T]` when `T` is `Send` (non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`). This lint triggers when a `return`, `?`, `continue` or the end of the body is reached while the lock is held, when `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` / `m.replace(...)` / `m.replace_with(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or when `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
+Bare `m.lock()` is allowed on `Mutex[T]` when `T` is `Send` (non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`). This lint triggers when a `return`, `?`, `.await`, `continue` or the end of the body is reached while the lock is held, when `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` / `m.replace(...)` / `m.replace_with(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or when `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
 
 ```pion before
 pub fn peek_nonzero(m : Mutex[Int]) -> Int {
@@ -1908,7 +1995,7 @@ pub fn adopt(sp : Strong[Parent]) -> Int {
 
 ### L_IGNORED_MUST_CHECK
 
-An expression statement drops a must-check value (`Channel::send`'s `Bool`, `Channel::send_via`'s `Int64` or an uncovered `Result`).
+An expression statement drops a must-check value (`Channel::send`'s `Bool`, `Channel::send_via`'s `Int64`, or an uncovered `Result` or `#try` enum).
 
 `Channel::send` returns `false` when the channel was closed and the value was never delivered, `Channel::send_via` returns the C callee's non-zero code when it did not take the value, and some `Result` positions are not covered by the checker's `E_UNHANDLED_RESULT`. Check it, or discard it explicitly with `let _ = ...` / `... |> ignore` when the outcome really does not matter. The same predicate exempts those explicit discards from `L_REDUNDANT_DISCARD`, so the two rules never disagree on one statement.
 
@@ -2103,7 +2190,7 @@ pub fn format_all(xs : Array[String]) -> Int {
 
 ### L_SILENT_TRY_DISCARD
 
-A `match` on a `Result` has two or more unguarded arms whose patterns discard the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and whose bodies are all empty (`()` or `{}`). This silently swallows errors while bypassing `L_IGNORED_MUST_CHECK`. Handle `Err(e)` explicitly, or write `let _ = <expr>` when discarding the result is intentional. Explicit `let _ = r` and `r |> ignore` remain accepted and are never reported by this rule.
+A `match` on a `Result` (or on a `#try` enum, `SPEC.md` §3.8) has two or more unguarded arms whose patterns discard the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and whose bodies are all empty (`()` or `{}`). This silently swallows errors while bypassing `L_IGNORED_MUST_CHECK`. Handle `Err(e)` explicitly, or write `let _ = <expr>` when discarding the result is intentional. Explicit `let _ = r` and `r |> ignore` remain accepted and are never reported by this rule.
 
 ```pion before
 pub fn ignore_err(r : Result[Int, String]) -> Unit {

@@ -1,0 +1,142 @@
+import "keep_lib" as lib
+
+// What `keep_lib` is given here hides a `Strong`, which it cannot know.
+
+struct Data { n : Int }
+
+struct Holder { s : Strong[Data] }
+
+impl lib::Reader for Holder {
+  fn read(self : Holder) -> Int { self.s.get().n }
+}
+
+struct Probe { mut w : Weak[Data]; mut line : String }
+
+fn Probe::hold(self : Probe) -> Holder {
+  let s = Strong::new(Data::{ n: 1 })
+  self.w = s.downgrade()
+  Holder::{ s }
+}
+
+fn Probe::closure(self : Probe) -> () -> Int {
+  let h = self.hold()
+  fn() -> Int { h.read() }
+}
+
+/// Whether the object was alive to the end of the block, and is gone now.
+fn Probe::say(self : Probe, name : String, alive : Bool) -> Unit {
+  self.line = self.line + " " + name + "=" + (if alive { "alive" } else { "GONE" })
+}
+
+/// Makes the function to look at, and then others.
+fn Probe::first(self : Probe) -> () -> (() -> Int) {
+  let made = [0]
+  fn() -> () -> Int {
+    made[0] = made[0] + 1
+    if made[0] == 1 { self.closure() } else { fn() -> Int { 0 } }
+  }
+}
+
+fn Probe::over(self : Probe) -> Unit {
+  if self.w.is_alive() { self.line = self.line + "(KEPT)" }
+}
+
+fn all(t : lib::Timer, p : Probe) -> Unit {
+  let check = fn() -> Bool { p.w.is_alive() }
+  lib::closure(t, p.closure(), check, fn(r) { p.say("closure", r) })
+  t.run()
+  p.over()
+  lib::object(t, p.hold() as dyn lib::Reader, check, fn(r) { p.say("object", r) })
+  t.run()
+  p.over()
+  lib::field(t, Some(lib::Named::{ name: "x", get: p.closure() }), check, fn(r) { p.say("field", r) })
+  t.run()
+  p.over()
+  lib::generic(t, p.hold().s, check, fn(r) { p.say("generic", r) })
+  t.run()
+  p.over()
+  lib::generic(t, p.closure(), check, fn(r) { p.say("generic-closure", r) })
+  t.run()
+  p.over()
+  lib::generic_closure(t, p.closure(), check, fn(r) { p.say("lib-generic-closure", r) })
+  t.run()
+  p.over()
+  lib::generic_object(t, p.hold() as dyn lib::Reader, check, fn(r) { p.say("lib-generic-object", r) })
+  t.run()
+  p.over()
+  lib::made(t, fn() -> () -> Int { p.closure() }, check, fn(r) { p.say("made", r) })
+  t.run()
+  p.over()
+  lib::made_in_branch(t, fn() -> () -> Int { p.closure() }, check, fn(r) { p.say("made-in-branch", r) })
+  t.run()
+  p.over()
+  lib::matched(t, fn() -> Option[() -> Int] { Some(p.closure()) }, check, fn(r) { p.say("matched", r) })
+  t.run()
+  p.over()
+  lib::calls_small(fn() -> () -> Int { p.closure() }, check, fn(r) { p.say("small", r) })
+  p.over()
+  lib::loops_small(fn() -> () -> Int { p.closure() }, check, fn(r) { p.say("small-in-loop", r) })
+  p.over()
+  lib::calls_plain(fn() -> () -> Int { p.closure() }, check, fn(r) { p.say("plain", r) })
+  p.over()
+  lib::calls_closure(fn() -> () -> Int { p.closure() }, check, fn(r) { p.say("plain-closure", r) })
+  p.over()
+  lib::hands_to_small(fn() -> () -> Int { p.closure() }, check, fn(r) { p.say("small-from-plain", r) })
+  p.over()
+  lib::calls_has_local(fn() -> () -> Int { p.closure() }, check, fn(r) {
+    p.line = p.line + " plain-local=" + (if r.0 { "alive" } else { "gone" }) + (if r.1 { " KEPT" } else { "" })
+  })
+  p.over()
+  lib::calls_closure_with_local(fn() -> () -> Int { p.closure() }, check, fn(r) {
+    p.line = p.line + (if r { " closure-local-then-gone" } else { " closure-local KEPT" })
+  })
+  p.over()
+  lib::ignored(fn() -> () -> Int { p.closure() }, check, fn(r) { if r.0 || r.1 { p.line = p.line + " ignored KEPT" } })
+  p.over()
+  lib::ignored_in_closure(fn() -> () -> Int { p.closure() }, check, fn(r) { if r { p.line = p.line + " ignored-in-closure KEPT" } })
+  p.over()
+  lib::in_block(t, fn() -> () -> Int { p.closure() }, check, fn(r) {
+    p.say("in-block", r.0)
+    if t.later { p.line = p.line + (if r.1 { " KEPT" } else { " then-gone" }) }
+  })
+  t.run()
+  p.over()
+  for way in [
+    ("from-variable", fn(mk : () -> (() -> Int), k : (Bool) -> Unit) -> Unit { lib::from_variable(t, mk, check, k) }),
+    ("from-variable-handed-on", fn(mk, k) { lib::from_variable_handed_on(t, mk, check, k) }),
+    ("from-variable-locked", fn(mk, k) { lib::from_variable_locked(t, mk, check, k) }),
+  ] {
+    let run = way.1
+    run(fn() -> () -> Int { p.closure() }, fn(r) { p.say(way.0, r) })
+    t.run()
+    p.over()
+  }
+  for way in [
+    ("from-field", fn(q : lib::Places, k : (Bool) -> Unit) -> Unit { lib::from_field(t, q, check, k) }),
+    ("from-element", fn(q, k) { lib::from_element(t, q, check, k) }),
+    ("from-generic", fn(q, k) { lib::from_generic(t, q.taken(), check, k) }),
+    ("from-pair", fn(q, k) { lib::from_pair(t, q, check, k) }),
+    ("from-each", fn(q, k) { lib::from_each(t, q, check, k) }),
+    ("from-match", fn(q, k) { lib::from_match(t, q, check, k) }),
+    ("matched-name", fn(q, k) { lib::matched_name(t, q, check, k) }),
+    ("handed-on", fn(q, k) { lib::handed_on(t, q, check, k) }),
+    ("handed-to-variable", fn(q, k) { lib::handed_to_variable(t, q, check, k) }),
+    ("in-tuple", fn(q, k) { lib::in_tuple(q, check, k) }),
+    ("in-long-block", fn(q, k) { lib::in_long_block(t, q, check, k) }),
+    ("in-async-closure", fn(q, k) { lib::in_async_closure(t, q, check, k) }),
+  ] {
+    let run = way.1
+    run(lib::Places::new(p.first()), fn(r) { p.say(way.0, r) })
+    t.run()
+    p.over()
+  }
+}
+
+pub fn main(world : World) -> Int {
+  for later in [true, false] {
+    let p = Probe::{ w: Weak::empty(), line: "" }
+    all(lib::Timer::new(later), p)
+    io_println(world, (if later { "later:" } else { "at once:" }) + p.line)
+  }
+  0
+}

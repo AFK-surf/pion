@@ -57,6 +57,8 @@ pub struct Parser {
   mut handle_mask : Int
   mut has_move_or_spawn : Bool
   mut has_owner_decl : Bool
+  /// `FnDecl.has_async` of the function being read.
+  mut has_async : Bool
   member_spans : Array[(Span, Span)]
   renames : Array[(String, String, Span)]
   mut last_err_suppressed : Bool
@@ -135,6 +137,7 @@ fn parser_new(
     handle_mask: 0,
     has_move_or_spawn: false,
     has_owner_decl: false,
+    has_async: false,
     member_spans: [],
     renames: [],
     last_err_suppressed: false,
@@ -2287,6 +2290,7 @@ fn p_parse_enum_decl(
     derive_show: attrs.derive_show,
     derive_span: attrs.derive_span,
     json: cjson,
+    is_try: attrs.try_attr,
     name: name,
     type_params: tparams,
     variants: variants,
@@ -2311,6 +2315,16 @@ fn p_closure_params(p : Parser, params : Array[Param]) -> Array[Param] {
         "plain closure parameter",
         "mut " + prm.name,
         "only top-level `fn`s, methods and trait methods take `mut` parameters",
+      )
+    }
+    if prm.async_k == 1 {
+      p_err(
+        p,
+        prm.span,
+        "closure parameter `" + prm.name + "` cannot be `async`",
+        "plain closure parameter",
+        "async " + prm.name,
+        "write an async closure `async fn(...) -> R { ... }`, or remove `async`",
       )
     }
     if prm.is_into {
@@ -2373,6 +2387,35 @@ fn p_reject_move_mix(p : Parser, is_move : Bool, first : String) -> Unit {
 }
 
 ///|
+/// `async` before `next` (`fn`, or a parameter name) on the same line; it is
+/// an ordinary identifier everywhere else.
+fn p_peek_async(p : Parser, next : TokTag) -> Bool {
+  // What follows is looked at first: hardly any name has one of the two after it.
+  let after = p_peek_kind_at(p, 1)
+  (if next is TKwFn { after is TKwFn } else { after is TIdent }) &&
+    p_peek_kind(p) is TIdent && p_peek_val(p) == "async" && !p_peek_nl_at(p, 1)
+}
+
+///|
+/// The signature `async fn f(a) -> R` stands for: `fn f(a, k : (R) -> Unit) -> Unit`,
+/// the hidden `k` right after the last required parameter.
+fn p_async_sig(params : Array[Param], ret : TypeExpr, sp : Span) -> (Array[Param], TypeExpr) {
+  let mut at = params.length()
+  while at > 0 && (params[at - 1].label_kind != 0 || params[at - 1].default_expr is Some(_)) { at = at - 1 }
+  let unit = TyName("Unit", [], sp)
+  // (`written_ret`)
+  let ty = if ret is TyName("Unit", _, _) { TyFn([], ret, sp) } else { TyFn([ret], unit, sp) }
+  let k = Param::{ name: ASYNC_K, is_mut: false, is_into: false, is_move: false, ty: ty, label_kind: 0, default_expr: None, span: sp, async_k: 2 }
+  let out : Array[Param] = []
+  for i, prm in params {
+    if i == at { out.push(k) }
+    out.push(prm)
+  }
+  if at == params.length() { out.push(k) }
+  (out, if ret is TyMissing(_) { ret } else { unit })
+}
+
+///|
 fn p_parse_params(p : Parser) -> Array[Param] {
   let params : Array[Param] = []
   p_expect_lparen(p)
@@ -2389,6 +2432,8 @@ fn p_parse_params(p : Parser) -> Array[Param] {
         let mut is_mut = false
         let mut is_into = false
         let mut is_move = false
+        let is_async = p_peek_async(p, TIdent)
+        if is_async { p_skip(p) }
         match p_peek_kind(p) {
           TKwMove => if !p_binding_suffix(BindParam, p_peek_kind_at(p, 1)) {
             is_move = true
@@ -2520,8 +2565,15 @@ fn p_parse_params(p : Parser) -> Array[Param] {
             "pass the value at every call, or take `move " + pname + "? : T` and build the fallback in the body",
           )
         }
+        // `async _` is how an interface writes the hidden callback of an `async fn`.
+        let hidden = is_async && pname == "_"
+        if hidden && !p.file.ends_with(".pionstub") {
+          p_err(p, pspan, "an `async` callback needs a name: the function has to call it", "`async k : (R) -> Unit`", "async _", "name the callback")
+        }
+        // (A closure that has one is written so too.)
+        if hidden { p.has_async = true }
         params.push(Param::{
-          name: pname,
+          name: if hidden { ASYNC_K } else { pname },
           is_mut: is_mut,
           is_into: is_into,
           is_move: is_move,
@@ -2529,6 +2581,7 @@ fn p_parse_params(p : Parser) -> Array[Param] {
           label_kind: label_kind,
           default_expr: default_expr,
           span: pspan,
+          async_k: if !is_async { 0 } else if hidden { 2 } else { 1 },
         })
         if !p_goes_on(p, TRParen, open~, at~) { break }
       }
@@ -2669,11 +2722,21 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
 
 ///|
 fn p_parse_unsafe_modifier(p : Parser, allow_extern : Bool) -> Bool {
-  if !(p_peek_kind(p) is TIdent) || p_peek_val(p) != "unsafe" || p_peek_nl_at(p, 1) {
-    return false
-  }
+  if !(p_peek_kind(p) is TIdent) || p_peek_nl_at(p, 1) { return false }
   let next = p_peek_kind_at(p, 1)
-  if next is TKwFn || allow_extern && next is TKwExtern {
+  if p_peek_val(p) == "async" && next is TIdent && p_peek_val_at(p, 1) == "unsafe" && p_peek_kind_at(p, 2) is TKwFn {
+    // The order that Rust has. It is read as if the two had changed places.
+    let sp = p_peek_span(p)
+    let end = p_peek_at(p, 1).span
+    p_err(p, sp, "`unsafe` comes before `async`", "`unsafe async fn`", "`async unsafe fn`", "write `unsafe async fn`")
+    p_add_edit(p, text_edit_replace(sp.file, sp.line, sp.col, end.line, end.col + 6, "unsafe async", "machine"))
+    p.tokens[p.pos + 1] = p.tokens[p.pos]
+    p_skip(p)
+    return true
+  }
+  if p_peek_val(p) != "unsafe" { return false }
+  if next is TKwFn || allow_extern && next is TKwExtern ||
+    next is TIdent && p_peek_val_at(p, 1) == "async" && p_peek_kind_at(p, 2) is TKwFn {
     p_skip(p)
     true
   } else {
@@ -2689,6 +2752,9 @@ fn p_parse_fn_decl(
   start_span : Span,
   is_unsafe : Bool,
 ) -> Decl {
+  let is_async = p_peek_async(p, TKwFn)
+  p.has_async = is_async
+  if is_async { p_skip(p) }
   p_skip(p) // consume 'fn'
   let mut tp = p_parse_fn_type_params(p)
   let first = p_expect_ident(p, "function name")
@@ -2702,12 +2768,13 @@ fn p_parse_fn_decl(
     tp = p_parse_fn_type_params(p)
   }
   let lparen_span = p_peek_span(p)
-  let params = p_parse_params(p)
-  let ret_ty = if p_match_kind_arrow(p) {
+  let raw_params = p_parse_params(p)
+  let raw_ret = if p_match_kind_arrow(p) {
     p_parse_type_expr(p)
   } else {
     TyMissing(p_peek_span(p))
   }
+  let (params, ret_ty) = if is_async { p_async_sig(raw_params, raw_ret, lparen_span) } else { (raw_params, raw_ret) }
   let body = p_parse_fn_body(p)
   DFn(FnDecl::{
     is_unsafe: is_unsafe,
@@ -2721,6 +2788,7 @@ fn p_parse_fn_decl(
     params: params,
     ret_ty: ret_ty,
     body: body,
+    has_async: p.has_async,
     span: start_span,
     lparen_span: lparen_span,
   })
@@ -2827,6 +2895,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
           label_kind: 0,
           default_expr: None,
           span: pspan,
+          async_k: 0,
         })
         if !p_goes_on(p, TRParen, open~, at~) { break }
       }
@@ -3002,6 +3071,8 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
       _ => {
         let mspan = p_peek_span(p)
         let is_unsafe = p_parse_unsafe_modifier(p, false)
+        let is_async = p_peek_async(p, TKwFn)
+        if is_async { p_skip(p) }
         match p_peek_kind(p) {
           TKwFn => {
             p_skip(p)
@@ -3010,12 +3081,13 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
         }
         p.misnamed_mask = 0
         let mname = p_expect_ident(p, "trait method name")
-        let mparams = p_parse_params(p)
-        let mret = if p_match_kind_arrow(p) {
+        let raw_params = p_parse_params(p)
+        let raw_ret = if p_match_kind_arrow(p) {
           p_parse_type_expr(p)
         } else {
           TyMissing(p_peek_span(p))
         }
+        let (mparams, mret) = if is_async { p_async_sig(raw_params, raw_ret, mspan) } else { (raw_params, raw_ret) }
         methods.push(TraitMethodDecl::{
           is_unsafe: is_unsafe,
           name: mname,
@@ -3142,6 +3214,9 @@ fn p_parse_impl_decl(
           _ => ()
         }
         let is_unsafe = p_parse_unsafe_modifier(p, false)
+        let is_async = p_peek_async(p, TKwFn)
+        p.has_async = is_async
+        if is_async { p_skip(p) }
         match p_peek_kind(p) {
           TKwFn => {
             p_skip(p)
@@ -3154,12 +3229,13 @@ fn p_parse_impl_decl(
         let mname = p_expect_ident(p, "impl method name")
         let mtp = p_parse_fn_type_params(p)
         let mlp_span = p_peek_span(p)
-        let mparams = p_parse_params(p)
-        let mret = if p_match_kind_arrow(p) {
+        let raw_params = p_parse_params(p)
+        let raw_ret = if p_match_kind_arrow(p) {
           p_parse_type_expr(p)
         } else {
           TyMissing(p_peek_span(p))
         }
+        let (mparams, mret) = if is_async { p_async_sig(raw_params, raw_ret, mlp_span) } else { (raw_params, raw_ret) }
         let mbody = p_parse_fn_body(p)
         methods.push(FnDecl::{
           is_unsafe: is_unsafe,
@@ -3173,6 +3249,7 @@ fn p_parse_impl_decl(
           params: mparams,
           ret_ty: mret,
           body: mbody,
+          has_async: p.has_async,
           span: mspan,
           lparen_span: mlp_span,
         })
@@ -4271,6 +4348,10 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr, start : Int) -> Expr {
               }
               expr = EMethodCall(expr, mem, args, sp)
               if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
+            } else if mem == "await" {
+              // An unsafe call is wrapped together with its wait: `.await` takes no block.
+              if p.edit_ranges is Some(trace) { for at in [expr_span(expr), sp] { p_record_edit_range(p, trace, start, at) } }
+              expr = EUnary("await", expr, sp)
             } else {
               expr = EField(expr, mem, sp)
               if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
@@ -5210,6 +5291,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
           label_kind: 0,
           default_expr: None,
           span: gt_span,
+          async_k: 0,
         }
         call_args.push(
           ENamedArg(
@@ -5641,6 +5723,15 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         p.unsafe_blocks.set(stub_loc_key(sp.line, sp.col), true)
         return EBlock(p_parse_block_stmts(p), sp)
       }
+      if name == "async" && p_peek_async(p, TKwFn) {
+        p.has_async = true
+        p_skip(p)
+        p_skip(p)
+        let raw = p_closure_params(p, p_parse_params(p))
+        let raw_ret = if p_match_kind_arrow(p) { p_parse_type_expr(p) } else { TyMissing(sp) }
+        let (params, ret_ty) = p_async_sig(raw, raw_ret, sp)
+        return EClosure(params, ret_ty, p_parse_block_stmts(p), sp)
+      }
       if name == "function" && p_looks_like_js_fn_expr(p) {
         p_skip(p)
         p_err_code(
@@ -5701,6 +5792,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
                 label_kind: 0,
                 default_expr: None,
                 span: sp,
+                async_k: 0,
               },
             ]
             match p_peek_kind(p) {
@@ -5987,6 +6079,7 @@ pub struct DeclAttrs {
   json_span : Span
   no_io : Bool
   into_attr : Bool
+  try_attr : Bool
   /// File-level inner attribute `#![no_io]` / `#![render_thread]`.
   file_no_io : Bool
   forbid_unsafe : Bool
@@ -6011,12 +6104,12 @@ pub struct DeclAttrs {
 ///|
 /// Names accepted by `p_parse_decl_attrs` (did-you-mean candidates).
 fn p_supported_attr_names() -> Array[String] {
-  ["derive", "json", "no_io", "render_thread", "any_thread", "into", "wasm_import", "thread_local"]
+  ["derive", "json", "no_io", "render_thread", "any_thread", "into", "try", "wasm_import", "thread_local"]
 }
 
 ///|
 fn p_supported_attrs_msg() -> String {
-  "Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]` and `#![render_thread]`"
+  "Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#try`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]` and `#![render_thread]`"
 }
 
 ///|
@@ -6072,6 +6165,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut json_span = EMPTY_SPAN
   let mut no_io = false
   let mut into_attr = false
+  let mut try_attr = false
   let mut file_no_io = false
   let mut forbid_unsafe = false
   let mut file_renamed = false
@@ -6115,6 +6209,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           attr_name == "render_thread" ||
           attr_name == "any_thread" ||
           attr_name == "into" ||
+          attr_name == "try" ||
           attr_name == "wasm_import" ||
           attr_name == "thread_local" ||
           attr_name == "forbid_unsafe" ||
@@ -6162,7 +6257,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             hint,
           )
         } else if is_inner &&
-        (attr_name == "derive" || attr_name == "json" || attr_name == "into" || attr_name == "any_thread") {
+        (attr_name == "derive" || attr_name == "json" || attr_name == "into" || attr_name == "try" || attr_name == "any_thread") {
           attr_bad = true
           p_err(
             p,
@@ -6472,6 +6567,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           }
         } else if attr_name == "into" {
           into_attr = true
+        } else if attr_name == "try" {
+          try_attr = true
         } else if attr_name == "any_thread" {
           any_thread = true
           if any_thread_span.line == 0 {
@@ -6486,7 +6583,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "E_HABIT_RUST_ATTR",
               "unsupported Rust-style attribute `#[" +
               attr_name +
-              "]`; Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import`, `#thread_local`, and the file-level `#![no_io]` and `#![render_thread]`",
+              "]`; Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import`, `#thread_local`, `#try`, and the file-level `#![no_io]` and `#![render_thread]`",
               "supported Pion `#attr`",
               "`#[" + attr_name + "]`",
               if attr_name == "test" {
@@ -6536,6 +6633,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     json_span: json_span,
     no_io: no_io,
     into_attr: into_attr,
+    try_attr: try_attr,
     file_no_io: file_no_io,
     forbid_unsafe: forbid_unsafe,
     file_renamed: file_renamed,
@@ -6938,6 +7036,16 @@ fn parse_tokens(
         "move `#derive(...)` directly above a `struct` or `enum`",
       )
     }
+    if attrs.try_attr && (other || p_peek_is_type_decl(p) && !(p_peek_kind(p) is TKwEnum || p_peek_kind_at(p, 1) is TKwEnum)) {
+      p_err(
+        p,
+        p_peek_span(p),
+        "`#try` only applies to an `enum` declaration",
+        "`enum` after `#try`",
+        "`" + p_peek_raw(p) + "`",
+        "move `#try` directly above an `enum`",
+      )
+    }
     if attrs.json_span.line != 0 && (!(attrs.derive_json || attrs.derive_tree) || other) {
       p_json_cattr_err(
         p,
@@ -7171,6 +7279,7 @@ fn parse_tokens(
       TKwTrait => decls.push(p_parse_trait_decl(p, is_pub, start_span))
       TKwImpl => decls.push(p_parse_impl_decl(p, is_pub, start_span))
       TKwLet => decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, start_span))
+      TIdent if !is_val && p_peek_async(p, TKwFn) => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
       TIdent => {
         let kw = p_peek_val(p)
         let next_is_str = match p_peek_kind_at(p, 1) {

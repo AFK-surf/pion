@@ -97,22 +97,31 @@ fn qbe_mono_sym_head(g : QbeGen, base_sym : String) -> String {
 /// `_ZH` before a type argument that may keep a `Strong` alive, in a package whose
 /// graph uses the handles: an instance that releases values of its type at these points is
 /// in no canonical class with one that has none to release.
-fn qbe_mono_handles_tag(g : QbeGen, t : Ty) -> String {
-  if !tc_graph_uses_handles(g.tc) {
-    return ""
+/// `_ZK` where the graph uses none and `fd` is or contains an `async` body: that body
+/// keeps values of such a type to the end of their block and no others, while the plain
+/// closures in it still differ from those lowered with handles.
+fn qbe_mono_handles_tag(g : QbeGen, fd : FnDecl, t : Ty) -> String {
+  let handles = tc_graph_uses_handles(g.tc)
+  if (handles || fd.has_async) && qbe_ty_holds_strong(g, t) {
+    if handles { "_ZH" } else { "_ZK" }
+  } else {
+    ""
   }
-  let lg = pir_get_lg(g)
-  if lg_ty_holds_strong(lg, l_gq_ty(g.tc.pkg_name, t)) { "_ZH" } else { "" }
+}
+
+///|
+fn qbe_ty_holds_strong(g : QbeGen, t : Ty) -> Bool {
+  lg_ty_holds_strong(pir_get_lg(g), l_gq_ty(g.tc.pkg_name, t))
 }
 
 ///|
 /// The concrete symbol of an instance, with the marks of `qbe_mono_handles_tag`.
-fn qbe_mono_fn_sym(g : QbeGen, base_sym : String, tparams : Array[String], subst : Map[String, Ty]) -> String {
+fn qbe_mono_fn_sym(g : QbeGen, base_sym : String, fd : FnDecl, subst : Map[String, Ty]) -> String {
   let sb = StringBuilder()
   sb.write_string(qbe_mono_sym_head(g, base_sym))
-  for tp in tparams {
+  for tp in fd.type_params {
     let t = subst.get(tp).unwrap_or(TError)
-    sb.write_string("_" + qbe_mono_handles_tag(g, t) + qbe_mangle_ty(t))
+    sb.write_string("_" + qbe_mono_handles_tag(g, fd, t) + qbe_mangle_ty(t))
   }
   sb.to_string()
 }
@@ -150,7 +159,7 @@ fn qbe_mono_inst_substs(
       None => ()
     }
   }
-  (qsubst, req_subst, qbe_mono_fn_sym(g, base_sym, finfo.decl.type_params, req_subst))
+  (qsubst, req_subst, qbe_mono_fn_sym(g, base_sym, finfo.decl, req_subst))
 }
 
 ///|
@@ -2600,7 +2609,7 @@ fn qbe_mono_fn_sym_canon(
       Some(ty) => ty
       None => TError
     }
-    sb.write_string(qbe_mono_handles_tag(g, t))
+    sb.write_string(qbe_mono_handles_tag(g, finfo.decl, t))
     let ctag = qbe_canon_tag_in(g, finfo, norm_decl_pkg, t)
     if ctag.length() > 0 &&
       qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
@@ -2615,6 +2624,7 @@ fn qbe_mono_fn_sym_canon(
         if qbe_ty_has_packed_val(g, t, 0) { tb = tb | 8 }
         if qbe_is_obj_ty(g, t) { tb = tb | 16 }
         if qbe_flat_pod_stride(g, t) > 0 { tb = tb | 32 }
+        if qbe_ty_holds_strong(g, t) { tb = tb | 64 } // `_ZK` of a nested call
         trait_sb.write_string("|" + tb.to_string())
       } else {
         can_class_memo = false
@@ -2651,7 +2661,7 @@ fn qbe_mono_fn_sym_canon(
         }
         if g.canon_abort {
           g.canon_obs_concrete = true
-          return (qbe_mono_fn_sym(g, base_sym, tparams, subst), cached_cost)
+          return (qbe_mono_fn_sym(g, base_sym, finfo.decl, subst), cached_cost)
         }
         return (pre_sym + cached_calls, cached_cost)
       }
@@ -2667,7 +2677,7 @@ fn qbe_mono_fn_sym_canon(
     while eq_slots.length() > 0 {
       let _ = eq_slots.pop()
     }
-    return (qbe_mono_fn_sym(g, base_sym, tparams, subst), cost)
+    return (qbe_mono_fn_sym(g, base_sym, finfo.decl, subst), cost)
   }
   if class_key != "" && !sub_obs && !g.canon_abort && eq_slots.length() == 0 {
     g.canon_class_memo.set(class_key, (calls, cost))

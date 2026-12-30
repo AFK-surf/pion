@@ -101,13 +101,14 @@ fn uc_holds(tc : TypeChecker, cal : UcCallee, kind : String) -> Bool {
 }
 
 ///|
-/// The result type of `cal` as this package names it; `None` when it depends on
-/// type parameters.
-fn uc_ret_ty(cal : UcCallee) -> Option[Ty] {
-  if ty_has_tparam(cal.fi.ret_ty) { return None }
+/// The result type of `cal`, or `awaited` what a wait for it gives, as this package names it;
+/// `None` when it depends on type parameters.
+fn uc_ret_ty(cal : UcCallee, awaited~ : Bool = false) -> Option[Ty] {
+  let ty = if awaited { awaited_ty(cal.fi)? } else { cal.fi.ret_ty }
+  if ty_has_tparam(ty) { return None }
   match cal.ip {
-    Some(ip) => Some(qualify_imported_ty(ip.name, cal.fi.ret_ty))
-    None => Some(cal.fi.ret_ty)
+    Some(ip) => Some(qualify_imported_ty(ip.name, ty))
+    None => Some(ty)
   }
 }
 
@@ -566,6 +567,15 @@ fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
         _ => None
       }
     EMove(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => uc_ty(t, x)
+    EUnary("await", x, _) => {
+      let cal = match x {
+        ECall(EIdent(n, _), _, _) if !call_is_ctor(n) && !uc_local_fn(t, n) => uc_fn(tc, n)
+        ECall(EPath(q, m, _), _, _) if !str_arr_contains(t.b.fi.decl.type_params, q) => uc_path(tc, q, m)
+        EMethodCall(y, m, _, _) => uc_method(tc, uc_ty(t, y)?, m)
+        _ => None
+      }
+      uc_ret_ty(cal?, awaited=true)
+    }
     EUnary(op, x, _) => if op == "!" { Some(TBool) } else { uc_ty(t, x) }
     EBinary(op, l, _, _) =>
       if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||" {
@@ -575,7 +585,7 @@ fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
       }
     EField(x, f, _) => match uc_ty(t, x) { Some(TStruct(sn, targs)) => agg_field_ty(tc, sn, targs, f); _ => None }
     EIndex(x, _, _) => match uc_ty(t, x) { Some(c) => uc_elem_ty(c); None => None }
-    ETry(x, _) => match uc_ty(t, x) { Some(TResult(a, _)) | Some(TOption(a)) => Some(a); _ => None }
+    ETry(x, _) => match uc_ty(t, x) { Some(r) => try_value_ty(tc, r); None => None }
     ECall(c, _, _) =>
       match c {
         EIdent(n, _) =>
@@ -865,10 +875,10 @@ fn uf(c : UcFlow, e : Expr) -> Bool {
       }
       any
     }
-    EClosure(_, ret, body, _) => {
+    EClosure(ps, ret, body, _) => {
       // What it returns, its caller has: whoever holds the closure holds `x`.
       let (out, outer) = (c.out, c.ret)
-      c.ret = uc_type_expr(tc, c.t.b.fi.decl.type_params, ret)
+      c.ret = uc_type_expr(tc, c.t.b.fi.decl.type_params, written_ret(ps, ret))
       let _ = uf_block(c, body)
       c.out = out
       c.ret = outer
@@ -1464,9 +1474,9 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
       for f in fields { ug(c, f.value) }
     }
     EBlock(stmts, _) => ug_stmts(c, stmts)
-    EClosure(_, ret, stmts, _) => {
+    EClosure(ps, ret, stmts, _) => {
       let outer = c.ret
-      c.ret = uc_type_expr(tc, c.fd.type_params, ret)
+      c.ret = uc_type_expr(tc, c.fd.type_params, written_ret(ps, ret))
       ug_stmts(c, stmts)
       c.ret = outer
     }
@@ -1632,8 +1642,9 @@ fn uc_writes(tc : TypeChecker, fi : FnInfo) -> UcWrites {
 fn uc_sig_why(tc : TypeChecker, cal : UcCallee, slot : Int) -> String {
   let ctc = uc_owner(tc, cal)
   let fi = cal.fi
-  if uc_holds_ptr(ctc, fi.ret_ty) {
-    return "it returns a `" + ty_to_string(fi.ret_ty) + "`, which can hold a pointer made from it"
+  let ret = async_ret_ty(fi.decl.params, fi.param_tys).unwrap_or(fi.ret_ty)
+  if uc_holds_ptr(ctc, ret) {
+    return "it returns a `" + ty_to_string(ret) + "`, which can hold a pointer made from it"
   }
   for i, t in fi.param_tys {
     if (if i == slot { !(t is TParam(_) || t is TPtr) && uc_takes_ptr(ctc, t) } else { uc_ptr_ty(ctc, t, 2, []) }) {
@@ -1647,6 +1658,8 @@ fn uc_sig_why(tc : TypeChecker, cal : UcCallee, slot : Int) -> String {
 /// Why a binding is no longer known to be the only owner.
 enum UniqLost {
   LostText(String)
+  /// Nothing but a wait (`async_waits.pion`).
+  LostWait(String)
   /// The fact did not hold; the text is worked out only for an error.
   LostAsk(UniqAsk)
 }
@@ -2197,7 +2210,7 @@ fn uc_explain(tc : TypeChecker, cal : UcCallee, kind : String, seen : Array[Stri
 /// The reason as it reads after "`name` may be reachable elsewhere: ".
 fn uc_lost_text(tc : TypeChecker, lost : UniqLost) -> String {
   match lost {
-    LostText(s) => s
+    LostText(s) | LostWait(s) => s
     LostAsk(a) => {
       let f = "`" + uc_name(tc, a.cal) + "`"
       let at = if a.line > 0 { " on line " + a.line.to_string() } else { "" }

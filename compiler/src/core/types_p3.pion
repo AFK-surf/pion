@@ -692,25 +692,28 @@ fn canon_target_type_name(tc : TypeChecker, name : String) -> String {
 }
 
 ///|
+/// `params`: where the types come from, for what is `async` there.
 fn format_method_sig_types(
   name : String,
   ptys : Array[Ty],
   rty : Ty,
+  params~ : Array[Param] = [],
 ) -> String {
   let sb = StringBuilder()
-  sb.write_string("fn ")
+  let hidden = async_k_index(params)
+  sb.write_string(if hidden >= 0 { "async fn " } else { "fn " })
   sb.write_string(name)
-  sb.write_string("(")
-  let mut i = 0
-  while i < ptys.length() {
-    if i > 0 {
-      sb.write_string(", ")
-    }
-    sb.write_string(ty_to_string(ptys[i]))
-    i = i + 1
+  let mut sep = "("
+  for i, t in ptys {
+    if i == hidden { continue }
+    sb.write_string(sep)
+    sep = ", "
+    if i < params.length() && params[i].async_k == 1 { sb.write_string("async ") }
+    sb.write_string(ty_to_string(t))
   }
+  if sep == "(" { sb.write_string(sep) }
   sb.write_string(") -> ")
-  sb.write_string(ty_to_string(rty))
+  sb.write_string(ty_to_string(async_ret_ty(params, ptys).unwrap_or(rty)))
   sb.to_string()
 }
 
@@ -1747,6 +1750,16 @@ fn params_have_move(params : Array[Param]) -> Bool {
 }
 
 ///|
+/// The number of argument `i` as the author of the call counts: without `%k`.
+fn arg_no(args : Array[Expr], i : Int) -> String {
+  let mut n = i + 1
+  for j, a in args {
+    if j < i && a is EIdent(k, _) && k == AWAIT_K { n = n - 1 }
+  }
+  n.to_string()
+}
+
+///|
 fn param_at(params : Array[Param], i : Int) -> Option[Param] {
   if i >= 0 && i < params.length() {
     Some(params[i])
@@ -2400,6 +2413,7 @@ fn check_call_arg(
     Some(p) => p.name
     None => "_"
   }
+  if arg is EClosure(_, _, _, _) { env.next_clo_arg = true }
   match arg {
     EMutArg(inner, msp) =>
       if p_is_mut {
@@ -2556,6 +2570,7 @@ fn check_move_arg(
     return
   }
   if env.last_expr_send_clo || (!is_fn && uc_settle_expr(tc, env)) { return }
+  note_wait_reason(tc, env, e)
   if is_fn {
     match e {
       EClosure(params, _, body, _) => {
@@ -2765,11 +2780,11 @@ fn check_move_recv(
   t : Ty,
   fn_name : String,
   method_name : String,
-  nargs : Int,
+  args : Array[Expr],
   alt : String,
 ) -> Unit {
   if t is TError || t is TNever || is_send_ty(tc, t, []) { return }
-  let rest = if nargs > 0 { ", ..." } else { "" }
+  let rest = if written_at(args, args.length()) > 0 { ", ..." } else { "" }
   if !env.track_unique {
     if !tc.late_pass { tc.late_again = true }
     let saved_fresh = env.last_expr_fresh
@@ -3161,7 +3176,7 @@ fn tc_expr_has_generic_fn_value(tc : TypeChecker, env : Env, e : Expr) -> Bool {
       }
       false
     }
-    ENamedArg(_, _, inner, _) => tc_expr_has_generic_fn_value(tc, env, inner)
+    ENamedArg(_, _, inner, _) | EUnary("await", inner, _) => tc_expr_has_generic_fn_value(tc, env, inner)
     _ => false
   }
 }
@@ -3190,6 +3205,42 @@ fn tc_stmts_tail_has_generic_fn_value(tc : TypeChecker, env : Env, stmts : Array
 }
 
 ///|
+/// `tc_refine_fn_values_ex` of the `.await` at `sp` of `call`, whose callback takes `exp`.
+fn tc_refine_await(tc : TypeChecker, env : Env, call : Expr, exp : Ty, sp : Span, label : String) -> Bool {
+  guard tc_await_site(tc, sp) is Some(s) && s.ty is TFn(ts, _) && ts.length() == 1 else { return true }
+  let key = span_idx_intern_base(tc.span_idx, await_hole_span(sp))
+  let now = AwaitSite::{ ..s, ty: TFn([ty_fill_unresolved(ts[0], exp)], TUnit) }
+  let (f, recv, args, csp) = match call {
+    ECall(f, args, csp) => (match f {
+      EIdent(n, _) => tc.fns.get(n)
+      EPath(_, _, _) => tc_generic_fn_ref(tc, env, f)
+      // A closure called here is told what it gives, as a plain one is.
+      EClosure(ps, _, _, _) => {
+        let takes = Array::make(ps.length(), TError)
+        takes[ps.length() - 1] = async_k_ty(exp)
+        tc.await_sites.set(key, now)
+        return tc_refine_fn_values_ex(tc, env, f, TFn(takes, TUnit), label, true)
+      }
+      _ => None
+    }, None, args, csp)
+    EMethodCall(x, m, args, csp) => (match tc_let_infer_get(tc, csp, LI_TAG_GMETH) { Some(TStruct(sn, _)) => tc.methods.get(sn + "::" + m); _ => None }, Some(x), args, csp)
+    _ => return true
+  }
+  guard f is Some(fi) && awaited_ty(fi) is Some(ty) && tc_let_infer_get(tc, csp, LI_TAG_GCALL) is Some(_) else { return true }
+  tc.await_sites.set(key, now)
+  tc_refine_relay(tc, env, fi, recv, args_with_hole(args, s.at, sp), exp, csp, label, awaited=Some(ty))
+}
+
+///|
+/// Takes the callback of an `.await` out of the `order` in which the arguments of a generic call are checked:
+/// it says nothing about them, they decide what it takes (`tc_recheck_fn_value_args`), and behind a closure it
+/// would make them seem to be checked out of order (`uniq_defer_bounds`).
+fn order_without_hole(tc : TypeChecker, args : Array[Expr], order : Array[Int]) -> Unit {
+  if tc.await_sites.length() == 0 { return }
+  for ci, i in order { if args[i] is EIdent(n, _) && n == AWAIT_K { ignore(order.remove(ci)); return } }
+}
+
+///|
 fn tc_fnval_exp_key(exp : Option[Ty]) -> String {
   match exp {
     Some(t) => ty_to_string(t)
@@ -3205,7 +3256,8 @@ fn tc_fnval_exp_key(exp : Option[Ty]) -> String {
 /// final, every such argument whose expected type grew is walked again
 /// against it (`tc_refine_fn_values`): only its generic fn values are
 /// re-instantiated, nothing else is re-checked, so moves, inference and
-/// diagnostics keep source order.
+/// diagnostics keep source order. The callback of an `.await` takes what the
+/// call gives in the end.
 fn tc_recheck_fn_value_args(
   tc : TypeChecker,
   env : Env,
@@ -3221,12 +3273,14 @@ fn tc_recheck_fn_value_args(
   let mut i = 0
   while i < args.length() && i < first_exp.length() {
     let p_idx = i + offset
-    if first_exp[i] != "" && p_idx < param_tys.length() {
+    if p_idx < param_tys.length() && args[i] is EIdent(n, _) && n == AWAIT_K {
+      ignore(check_expr(tc, env, args[i], Some(subst_ty_mask_unbound(param_tys[p_idx], fd.type_params, subst))))
+    } else if first_exp[i] != "" && p_idx < param_tys.length() {
       let exp = subst_ty_mask_unbound(param_tys[p_idx], fd.type_params, subst)
       if ty_to_string(exp) != first_exp[i] &&
         tc_expr_is_refinable(tc, env, args[i]) {
         let label = if numbered {
-          "argument " + (i + 1).to_string() + " type mismatch " + ctx
+          "argument " + arg_no(args, i) + " type mismatch " + ctx
         } else {
           "argument type mismatch " + ctx
         }
@@ -3549,14 +3603,19 @@ fn tc_refine_fn_values_ex(
         _ => ()
       }
     }
+    EUnary("await", inner, sp) => return tc_refine_await(tc, env, inner, exp, sp, label)
     ETry(inner, _) => {
+      let now = if tc.open_opt_tys.length() > 0 { tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(inner))) } else { None }
       let it_opt = match tc_hole_ty(tc, inner) {
+        // (What was shown of a `#try` enum since is only in the other.)
+        Some(it) if it is TEnum(_, _) && now is Some(t) => Some(ty_fill_unresolved(it, t))
         Some(it) => Some(it)
-        None => if tc.open_opt_tys.length() > 0 { tc.open_opt_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(inner))) } else { None }
+        None => now
       }
       match it_opt {
         Some(TOption(pt)) => return tc_refine_fn_values_ex(tc, env, inner, TOption(ty_fill_unresolved(pt, exp)), label, true)
         Some(TResult(pt, et)) => return tc_refine_fn_values_ex(tc, env, inner, TResult(ty_fill_unresolved(pt, exp), et), label, true)
+        Some(t) if try_value_ty(tc, t) is Some(pt) && try_enum_giving(tc, t, ty_fill_unresolved(pt, exp)) is Some(t) => return tc_refine_fn_values_ex(tc, env, inner, t, label, true)
         _ => ()
       }
     }
@@ -3589,9 +3648,13 @@ fn tc_refine_fn_values_ex(
     ENamedArg(_, _, inner, _) | EMove(inner, _) => return tc_refine_fn_values_ex(tc, env, inner, exp, label, exact)
     EClosure(params, TyMissing(_), body, csp) =>
       match exp {
-        TFn(_, er) => {
+        TFn(eps, er) => {
           let ck = span_idx_intern_base(tc.span_idx, csp)
           let (ptys, cur_r) = match tc.closure_infer.get(ck) { Some(TFn(ps, r)) => (ps, r); _ => ([], TError) }
+          // What an async closure gives is what its callback takes.
+          let ki = async_k_index(params)
+          let er = async_ret_ty(params, eps).unwrap_or(er)
+          let cur_r = async_ret_ty(params, ptys).unwrap_or(cur_r)
           let has_open_opt_ret = !ty_has_container_hole(cur_r) &&
             ((tc.open_opt_keys.length() > 0 && tc_closure_has_open_opt(tc, body, csp)) ||
               (ty_has_open_option(cur_r) && !ty_has_open_option(er)))
@@ -3607,7 +3670,9 @@ fn tc_refine_fn_values_ex(
               } else {
                 ty_prefer_concrete(cur_r, er)
               }
-              tc.closure_infer.set(ck, TFn(ptys, next_r))
+              let now = ptys.copy()
+              if ki >= 0 { now[ki] = async_k_ty(next_r) }
+              tc.closure_infer.set(ck, TFn(now, if ki >= 0 { TUnit } else { next_r }))
               body_r = next_r
             }
             env_push(env)
@@ -3786,7 +3851,7 @@ fn tc_expr_has_open_src(tc : TypeChecker, env : Env, e : Expr) -> Bool {
         Some(src) => src >= 0
         None => tc_find_src(tc, env, n) >= 0
       }
-    EField(x, _, _) | EIndex(x, _, _) | ETry(x, _) | EMove(x, _) | ENamedArg(_, _, x, _) =>
+    EField(x, _, _) | EIndex(x, _, _) | ETry(x, _) | EMove(x, _) | ENamedArg(_, _, x, _) | EUnary("await", x, _) =>
       tc_expr_has_open_src(tc, env, x)
     EMethodCall(obj, mname, args, msp) =>
       if mname == "unwrap_or" {
@@ -4068,9 +4133,9 @@ fn tc_expr_is_refinable(tc : TypeChecker, env : Env, e : Expr) -> Bool {
   tc_expr_has_open_opt_ty(tc, e) || tc_hole_ty(tc, e) is Some(_) || tc_expr_has_generic_fn_value(tc, env, e) ||
     match e {
       ENamedArg(_, _, inner, _) => tc_expr_is_refinable(tc, env, inner)
-      EClosure(_, TyMissing(_), _, csp) =>
+      EClosure(params, TyMissing(_), _, csp) =>
         match tc.closure_infer.get(span_idx_lookup_base(tc.span_idx, csp)) {
-          Some(TFn(_, r)) => ty_has_open_option(r)
+          Some(TFn(ptys, r)) => ty_has_open_option(async_ret_ty(params, ptys).unwrap_or(r))
           _ => false
         }
       _ => false
@@ -4189,7 +4254,9 @@ fn tc_refine_relay(
   exp : Ty,
   call_sp : Span,
   label : String,
+  awaited~ : Option[Ty] = None,
 ) -> Bool {
+  let gives = awaited.unwrap_or(cf.ret_ty)
   let tps = cf.decl.type_params
   if tps.length() == 0 {
     return true
@@ -4218,9 +4285,9 @@ fn tc_refine_relay(
     }
     k = k + 1
   }
-  unify_tparams(cf.ret_ty, exp, cs)
+  unify_tparams(gives, exp, cs)
   // One parameter can stand in the result twice (`fn dup[T](x : T) -> (T, T)`), and `exp` differ there.
-  let inst = subst_ty_mask_unbound(cf.ret_ty, tps, cs)
+  let inst = subst_ty_mask_unbound(gives, tps, cs)
   if !ty_compat(exp, inst) && !tc_has_diag_at_span_since(tc, 0, call_sp) {
     let want = ty_to_string(exp)
     tc_err(tc, call_sp, "E_TYPE_MISMATCH", label, want, ty_to_string(inst), "pass a value of type `" + want + "`")
@@ -4658,11 +4725,11 @@ fn params_need_named_resolution(
 ///|
 /// What a wrong argument is told: a parameter passed by name is called by its
 /// name, a positional one by its number in the declaration.
-fn fn_arg_mismatch_msg(decl : FnDecl, i : Int) -> String {
+fn fn_arg_mismatch_msg(decl : FnDecl, args : Array[Expr], i : Int) -> String {
   let which = if i < decl.params.length() && decl.params[i].label_kind != 0 {
     "`" + decl.params[i].name + "`"
   } else {
-    (i + 1).to_string()
+    arg_no(args, i)
   }
   "argument " + which + " type mismatch in call to `" + decl.name + "`"
 }
@@ -4767,6 +4834,12 @@ fn resolve_call_args_impl(
         }
       }
       _ => {
+        if ai + 1 == raw_args.length() && arg is EIdent(h, _) && h == AWAIT_K {
+          // The callback of an awaited call that left out, or named, what has a default before it.
+          let mut ki = pos_scan
+          while ki < n && params[param_offset + ki].async_k == 0 { ki = ki + 1 }
+          if ki < n { pos_scan = ki }
+        }
         while pos_scan < n && params[param_offset + pos_scan].label_kind != 0 {
           pos_scan = pos_scan + 1
         }
@@ -4972,6 +5045,7 @@ fn make_default_arg_env(
     fn_has_params: env.fn_has_params,
     closure_scope_floor: 0,
     in_loop_depth: 0,
+    async_state: 0,
     in_bench_top: false,
     bench_loop_count: 0,
     in_bench_loop: false,
@@ -5000,6 +5074,8 @@ fn make_default_arg_env(
     uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
+    waits: None,
+    async_params: [],
     uniq_last_recv_ty: TError,
     next_clo_once: false,
     next_clo_soft_ret: None,
@@ -5007,6 +5083,7 @@ fn make_default_arg_env(
     soft_ret_ty: None,
     soft_ret_pair: false,
     next_clo_immediate: false,
+    next_clo_arg: false,
     next_scope_callback: false,
     next_spawn_scope: "",
     next_mutex_callback: false,
@@ -5203,7 +5280,7 @@ fn tc_no_io_carries_world(tc : TypeChecker, t : Ty) -> Bool {
 fn tc_check_test_params(tc : TypeChecker, env : Env, td : TestDecl) -> Unit {
   let kw = if td.is_bench { "bench" } else { "test" }
   let wname = test_decl_world_name(td)
-  let p0 = if td.params.length() > 0 { td.params[0] } else { Param::{ name: "", is_mut: false, is_into: false, is_move: false, ty: TyMissing(td.params_span), label_kind: 0, default_expr: None, span: td.params_span } }
+  let p0 = if td.params.length() > 0 { td.params[0] } else { Param::{ name: "", is_mut: false, is_into: false, is_move: false, ty: TyMissing(td.params_span), label_kind: 0, default_expr: None, span: td.params_span, async_k: 0 } }
   if wname == "" || p0.is_mut || p0.is_into || p0.is_move || p0.label_kind != 0 || p0.default_expr is Some(_) {
     let sp = if td.params.length() > 1 { td.params[1].span } else { p0.span }
     tc_err(
@@ -5317,7 +5394,8 @@ fn validate_into_fn_decl(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Unit 
       tc,
       fd.span,
       "E_INVALID_INTO",
-      "`#into` converter `" + full_name + "` must take exactly 1 parameter, found " + fd.params.length().to_string(),
+      "`#into` converter `" + full_name + "` " +
+      if async_k_index(fd.params) < 0 { "must take exactly 1 parameter, found " + fd.params.length().to_string() } else { "cannot be `async`: it gives its value at once" },
       "1 parameter",
       fd.params.length().to_string() + " parameters",
       "a `#into` converter takes exactly one source value (or `self`)",
@@ -6134,13 +6212,13 @@ fn into_source_ty(tc : TypeChecker, src_ty : Ty, conv : IntoConv) -> Ty {
 }
 
 ///|
-/// Records that argument `i` of the call at `sp`, `arg` of type `aty`, is converted by `conv`, which
-/// decides what `aty` left open: the converter is called with the layout of its own parameter.
-fn tc_set_arg_into(tc : TypeChecker, env : Env, arg : Expr, aty : Ty, sp : Span, i : Int, conv : IntoConv) -> Unit {
+/// Records that `args[i]` of the call at `sp`, or what is in it (`arg`, of type `aty`), is converted by `conv`,
+/// which decides what `aty` left open: the converter is called with the layout of its own parameter.
+fn tc_set_arg_into(tc : TypeChecker, env : Env, arg : Expr, aty : Ty, sp : Span, args : Array[Expr], i : Int, conv : IntoConv) -> Unit {
   if ty_has_unresolved(aty) {
     tc_refine_fn_values(tc, env, arg, into_source_ty(tc, aty, conv), "in the argument of `" + conv.name + "`")
   }
-  tc_set_call_into(tc, sp, i, conv)
+  tc_set_call_into(tc, sp, written_at(args, i), conv)
 }
 
 ///|
@@ -6159,7 +6237,7 @@ fn into_conv_fn(conv : IntoConv) -> String {
 ///|
 /// Checks the payload of an `into p? : Option[T]` argument written as `Some(x)`
 /// (`inner_aty` is `x`'s type, `raw_opt_ty` the declared parameter type) and records
-/// any `#into` conversion as that of argument `conv_i` of the call at `conv_sp`. Returns
+/// any `#into` conversion as that of `args[conv_i]` of the call at `conv_sp`. Returns
 /// the payload type the parameter must be unified with, or `None` once a diagnostic has
 /// been reported.
 fn into_check_opt_inner(
@@ -6172,6 +6250,7 @@ fn into_check_opt_inner(
   subst : Map[String, Ty],
   is_imported : Bool,
   conv_sp : Span,
+  args : Array[Expr],
   conv_i : Int,
   mismatch_msg : String,
 ) -> Option[Ty] {
@@ -6207,7 +6286,7 @@ fn into_check_opt_inner(
   )
   match ir.conv {
     Some(conv) => {
-      tc_set_arg_into(tc, env, inner_arg, inner_aty, conv_sp, conv_i, conv)
+      tc_set_arg_into(tc, env, inner_arg, inner_aty, conv_sp, args, conv_i, conv)
       return Some(conv.target_ty)
     }
     None => ()
@@ -7705,7 +7784,11 @@ fn tc_check_moves_in_expr(
           }
         _ => tc_check_moves_in_expr(tc, ms, inner)
       }
-    ENamedArg(_, _, inner, _) | EMutArg(inner, _) | EUnary(_, inner, _) | EField(inner, _, _) | EAs(inner, _, _) | ETry(inner, _) =>
+    EUnary(_, inner, sp) => {
+      tc_check_moves_in_expr(tc, ms, inner)
+      if tc_is_never_call(tc, sp) { ms.diverged = true }
+    }
+    ENamedArg(_, _, inner, _) | EMutArg(inner, _) | EField(inner, _, _) | EAs(inner, _, _) | ETry(inner, _) =>
       tc_check_moves_in_expr(tc, ms, inner)
     EBinary(op, l, r, _) =>
       if op == "&&" || op == "||" {
@@ -8319,6 +8402,7 @@ fn check_fn_call(
   if finfo.decl.is_unsafe {
     tc_require_unsafe(tc, env, sp, "unsafe_call", target)
   }
+  let args = tc_async_args(tc, env, finfo.decl.params, 0, args, if finfo.decl.receiver_type == "" { finfo.decl.name } else { finfo.decl.receiver_type + "::" + finfo.decl.name }, sp)
   let use_named = fn_need_named_resolution(finfo.last_named_or_default_idx >= 0, args)
   if !use_named &&
     finfo.decl.type_params.length() == 0 &&
@@ -8352,7 +8436,7 @@ fn check_fn_call(
           let ir = resolve_into_conversion(tc, env, aty, pty, expr_span(args[i]), sp)
           match ir.conv {
             Some(conv) => {
-              tc_set_arg_into(tc, env, args[i], aty, sp, i, conv)
+              tc_set_arg_into(tc, env, args[i], aty, sp, args, i, conv)
               eff_aty = pty
             }
             None => {
@@ -8361,12 +8445,12 @@ fn check_fn_call(
             }
           }
         } else if arg_soft && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pty) && ty_compat(pty, aty) {
-          tc_refine_fn_values(tc, env, args[i], pty, fn_arg_mismatch_msg(finfo.decl, i))
+          tc_refine_fn_values(tc, env, args[i], pty, fn_arg_mismatch_msg(finfo.decl, args, i))
         }
         if !into_errored &&
           (!ty_compat(pty, eff_aty) ||
           (param_is_mut_at(finfo.decl.params, i) && !ty_compat(eff_aty, pty))) {
-          tc_err_ty(tc, env, args[i], fn_arg_mismatch_msg(finfo.decl, i), pty, eff_aty, tc_arg_hint(args, i, eff_aty, pty, into_hint))
+          tc_err_ty(tc, env, args[i], fn_arg_mismatch_msg(finfo.decl, args, i), pty, eff_aty, tc_arg_hint(args, i, eff_aty, pty, into_hint))
           tc_param_source(tc, finfo, i, sp, eff_aty)
         }
       }
@@ -8398,14 +8482,15 @@ fn check_fn_call(
   let arg_unres_tparams : Array[String] = []
   let subst : Map[String, Ty] = if has_tp { Map([]) } else { tc.empty_ty_map }
   let subst_modes : Map[String, Int] = if has_tp { Map([]) } else { tc.empty_int_map }
+  let (res_ty, res_exp, soft_exp) = if has_tp { tc_call_wants(tc, finfo, args, expected, soft_exp) } else { (finfo.ret_ty, expected, soft_exp) }
   let soft_subst : Map[String, Ty] = if has_tp && soft_exp { Map([]) } else { tc.empty_ty_map }
   if has_tp {
-    match expected {
+    match res_exp {
       Some(exp_ty) =>
         if soft_exp {
-          unify_tparams_m(finfo.ret_ty, exp_ty, soft_subst, Map([]), -1)
+          unify_tparams_m(res_ty, exp_ty, soft_subst, Map([]), -1)
         } else {
-          unify_tparams_m(finfo.ret_ty, exp_ty, subst, subst_modes, -1)
+          unify_tparams_m(res_ty, exp_ty, subst, subst_modes, -1)
         }
       None => ()
     }
@@ -8507,6 +8592,7 @@ fn check_fn_call(
   }
   let checked_eff_tys : Array[Option[Ty]] = []
   if has_tp {
+    order_without_hole(tc, resolved_args, check_order)
     let mut cei = 0
     while cei < resolved_args.length() {
       checked_eff_tys.push(None)
@@ -8601,15 +8687,16 @@ fn check_fn_call(
                     subst,
                     finfo.is_imported,
                     sp,
+                    args,
                     raw_i,
-                    fn_arg_mismatch_msg(finfo.decl, i),
+                    fn_arg_mismatch_msg(finfo.decl, resolved_args, i),
                   )
                   match inner_eff {
                     Some(eff) => {
                       if has_tp { unify_tparams_m(finfo.param_tys[i], TOption(eff), subst, subst_modes, 1) }
                       let opt_pty = subst_ty(finfo.param_tys[i], subst)
                       if !ty_compat(opt_pty, TOption(eff)) {
-                        tc_err_ty(tc, env, inner_arg, fn_arg_mismatch_msg(finfo.decl, i), opt_pty, TOption(eff), "pass a value of type `" + ty_to_string(opt_pty) + "`")
+                        tc_err_ty(tc, env, inner_arg, fn_arg_mismatch_msg(finfo.decl, resolved_args, i), opt_pty, TOption(eff), "pass a value of type `" + ty_to_string(opt_pty) + "`")
                         tc_param_source(tc, finfo, i, sp, TOption(eff))
                       } else {
                         if i < checked_eff_tys.length() { checked_eff_tys[i] = Some(TOption(eff)) }
@@ -8689,7 +8776,7 @@ fn check_fn_call(
           )
           match ir.conv {
             Some(conv) => {
-              tc_set_arg_into(tc, env, resolved_args[i], aty, sp, raw_i, conv)
+              tc_set_arg_into(tc, env, resolved_args[i], aty, sp, args, raw_i, conv)
               eff_aty = conv.target_ty
             }
             None => {
@@ -8698,7 +8785,7 @@ fn check_fn_call(
             }
           }
         } else if arg_soft && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pre_pty) && ty_compat(pre_pty, aty) {
-          tc_refine_fn_values(tc, env, resolved_args[i], pre_pty, fn_arg_mismatch_msg(finfo.decl, i))
+          tc_refine_fn_values(tc, env, resolved_args[i], pre_pty, fn_arg_mismatch_msg(finfo.decl, resolved_args, i))
         }
         if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         if retry is Some(m) {
@@ -8738,7 +8825,7 @@ fn check_fn_call(
             )
             match ir.conv {
               Some(conv) => {
-                tc_set_arg_into(tc, env, resolved_args[i], aty, sp, raw_i, conv)
+                tc_set_arg_into(tc, env, resolved_args[i], aty, sp, args, raw_i, conv)
                 eff_aty = conv.target_ty
               }
               None => {
@@ -8747,7 +8834,7 @@ fn check_fn_call(
               }
             }
           } else if arg_soft2 && tc.open_opt_tys.length() > 0 && ty_has_open_option(aty) && !ty_has_open_option(pre_pty2) && ty_compat(pre_pty2, aty) {
-            tc_refine_fn_values(tc, env, resolved_args[i], pre_pty2, fn_arg_mismatch_msg(finfo.decl, i))
+            tc_refine_fn_values(tc, env, resolved_args[i], pre_pty2, fn_arg_mismatch_msg(finfo.decl, resolved_args, i))
           }
           if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         }
@@ -8779,7 +8866,7 @@ fn check_fn_call(
           if is_def {
             tc_err_default_ty(tc, finfo.decl, i, resolved_args[i], finfo.param_tys[i], aty)
           } else {
-            tc_err_ty(tc, env, resolved_args[i], fn_arg_mismatch_msg(finfo.decl, i), pty, eff_aty, tc_arg_hint(args, raw_i, eff_aty, pty, into_hint))
+            tc_err_ty(tc, env, resolved_args[i], fn_arg_mismatch_msg(finfo.decl, resolved_args, i), pty, eff_aty, tc_arg_hint(args, raw_i, eff_aty, pty, into_hint))
             tc_param_source(tc, finfo, i, sp, eff_aty)
           }
         } else if !into_errored && !is_def && i < checked_eff_tys.length() {
@@ -8809,8 +8896,8 @@ fn check_fn_call(
     env.branch_depth = env.branch_depth - 1
   }
   if has_tp && soft_exp {
-    match expected {
-      Some(exp_ty) => unify_tparams_m(finfo.ret_ty, exp_ty, subst, subst_modes, -1)
+    match res_exp {
+      Some(exp_ty) => unify_tparams_m(res_ty, exp_ty, subst, subst_modes, -1)
       None => ()
     }
   }
@@ -8836,23 +8923,26 @@ fn check_fn_call(
         let asp = expr_span(resolved_args[rci])
         if !tc_has_diag_at_span_since(tc, recheck_mark, asp) {
           let final_pty = subst_ty(finfo.param_tys[rci], subst)
-          let msg = fn_arg_mismatch_msg(finfo.decl, rci)
-          if !ty_compat(final_pty, eff_ty) {
-            tc_check_final_arg_compat(
-              tc,
-              resolved_args[rci],
-              final_pty,
-              eff_ty,
-              recheck_mark,
-              recheck_mark,
-              asp,
-              msg,
-              "pass",
-              false,
-            )
-          } else if param_is_mut_at(finfo.decl.params, rci) && !ty_compat(eff_ty, final_pty) {
-            tc_err_ty(tc, env, resolved_args[rci], msg, final_pty, eff_ty, "pass a value of type `" + ty_to_string(final_pty) + "`")
-            tc_param_source(tc, finfo, rci, sp, eff_ty)
+          let fits = ty_compat(final_pty, eff_ty)
+          if !fits || param_is_mut_at(finfo.decl.params, rci) && !ty_compat(eff_ty, final_pty) {
+            let msg = fn_arg_mismatch_msg(finfo.decl, resolved_args, rci)
+            if !fits {
+              tc_check_final_arg_compat(
+                tc,
+                resolved_args[rci],
+                final_pty,
+                eff_ty,
+                recheck_mark,
+                recheck_mark,
+                asp,
+                msg,
+                "pass",
+                false,
+              )
+            } else {
+              tc_err_ty(tc, env, resolved_args[rci], msg, final_pty, eff_ty, "pass a value of type `" + ty_to_string(final_pty) + "`")
+              tc_param_source(tc, finfo, rci, sp, eff_ty)
+            }
           }
         }
       }
@@ -11135,7 +11225,8 @@ fn ty_is_pure_immut_send(tc : TypeChecker, t : Ty) -> Bool {
 ///|
 fn expr_is_known_pure_send(tc : TypeChecker, env : Env, e : Expr) -> Bool {
   match e {
-    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) | EInterp(_, _) | EUnary(_, _, _) | EBinary(_, _, _, _) | EIs(_, _, _) => true
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) | EInterp(_, _) | EBinary(_, _, _, _) | EIs(_, _, _) => true
+    EUnary(op, _, _) => op != "await"
     EMove(inner, _) => expr_is_known_pure_send(tc, env, inner)
     ENamedArg(_, _, inner, _) => expr_is_known_pure_send(tc, env, inner)
     EMutArg(_, _) => false
@@ -13476,6 +13567,7 @@ fn check_expr_slow(
   if env.track_unique {
     env.children_all_fresh = true
     env.children_all_lit_fresh = true
+    if env.waits is Some(w) { w.outer.push(w.parts); w.parts = Some("") }
     match env.uc {
       Some(ut) if ut.has_asks => {
         ut.expr_stack.push(ut.children_asks)
@@ -13489,12 +13581,13 @@ fn check_expr_slow(
       _ => ()
     }
     match expr {
-      EMove(EIdent(mn, _), _) =>
+      EMove(EIdent(mn, _), msp) =>
         match env_lookup(env, mn) {
           Some(mb) => {
             uc_settle(tc, env, mb)
             if !uniq_usable(env, mb) { tc.uniq_lost = uc_lost_of(env, mb) }
-            u_move_was_u = uniq_usable(env, mb)
+            wait_name(tc, env, mb, msp, moved=true)
+            u_move_was_u = uniq_usable(env, mb) && unwaited_since_bound(tc, env, msp)
             u_move_was_sc = mb.is_send_clo
           }
           None => ()
@@ -13524,7 +13617,7 @@ fn check_expr_slow(
               let cap_pure_send = !cb.is_mut && ty_is_pure_immut_send(tc, cb.ty)
               if !cap_pure_send {
                 u_clo_pure_send = false
-                if !(caps[ci].is_moved && !cb.is_mut && uniq_usable(env, cb)) {
+                if !(caps[ci].is_moved && !cb.is_mut && uniq_usable(env, cb) && unwaited_since_bound(tc, env, caps[ci].span)) {
                   u_clo_all_owned = false
                 }
               }
@@ -13687,15 +13780,16 @@ fn check_expr_slow(
     }
     let mut u_nullary = false
     match expr {
-      EIdent(name, _) => {
+      EIdent(name, isp) => {
         match env_lookup(env, name) {
           Some(b) => {
             env.last_expr_send_clo = b.is_send_clo
             if b.is_unique && b.uniq_pre_inv == 0 {
               uc_settle(tc, env, b)
             }
-            env.last_ident_move_ok = uniq_usable(env, b)
+            env.last_ident_move_ok = uniq_usable(env, b) && unwaited_since_bound(tc, env, isp)
             env.last_ident_move_sc = b.is_send_clo && b.repeat_depth >= env.uniq_repeat_depth
+            wait_name(tc, env, b, isp, moved=false)
             b.is_unique = false
           }
           None => {
@@ -13884,6 +13978,7 @@ fn check_expr_slow(
         env.last_expr_fresh = u_clo_all_owned
         if tc.track_mg_tys { mg_note_clo(tc, expr, ty, u_clo_shared.unwrap_or([])) }
       }
+      EUnary("await", _, _) => env.last_expr_fresh = ty_is_pure_immut_send(tc, ty)
       EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _) => {
         if ty_is_pure_immut_send(tc, ty) {
           env.last_expr_fresh = true
@@ -13923,6 +14018,7 @@ fn check_expr_slow(
       _ => env.last_expr_fresh = ty_is_pure_immut_send(tc, ty)
     }
     let is_send_part = ty_is_fresh_send_part(tc, env, ty)
+    if env.waits is Some(w) { wait_leave(tc, env, w, expr, ty, is_send_part) }
     env.children_all_fresh = u_parent_children_fresh && env.last_expr_fresh
     env.children_all_lit_fresh = u_parent_children_lit_fresh && (env.last_expr_fresh || is_send_part)
     match env.uc {
@@ -14227,12 +14323,13 @@ fn check_expr_inner(
     EPath(qual, mem, sp) => check_path_expr(tc, env, qual, mem, sp, expected, soft_exp~)
     EDotVariant(vname, args, sp) => check_dot_variant_expr(tc, env, vname, args, sp, expected, soft_exp~)
     EMove(inner, sp) => check_move_expr(tc, env, inner, sp, expected)
+    EUnary("await", inner, sp) => check_await_expr(tc, env, inner, sp, expected, soft_exp)
     EUnary(op, inner, sp) => check_unary_expr(tc, env, op, inner, sp, expected, soft_exp~)
     EBinary(_, _, _, _) => check_binary_chain(tc, env, expr, expected, root_soft=soft_exp)
-    ECall(callee, args, sp) => check_call_expr(tc, env, expr, callee, args, sp, expected, soft_exp~)
+    ECall(callee, args, sp) => tc_unless_missed(tc, check_call_expr(tc, env, expr, callee, args, sp, expected, soft_exp~), sp)
     EField(obj, field_name, sp) => check_field_expr(tc, env, obj, field_name, sp)
     EMethodCall(obj, method_name, args, sp) =>
-      check_method_call_expr(tc, env, obj, method_name, args, sp, expected, soft_exp~)
+      tc_unless_missed(tc, check_method_call_expr(tc, env, obj, method_name, args, sp, expected, soft_exp~), sp)
     EIndex(obj, idx, sp) => check_index_expr(tc, env, obj, idx, sp, expected)
     EArrayLit(elems, sp) => check_array_lit_expr(tc, env, elems, sp, expected, soft_exp~)
     EStructLit(sname, spread_opt, fields, sp) =>
@@ -14435,6 +14532,7 @@ fn check_ident_expr(
   if tc.variant_to_enum.contains(name) {
     return check_variant_ctor(tc, env, "", name, [], expected, sp, soft_exp~)
   }
+  if name == AWAIT_K { return await_hole_ty(tc, sp, expected) }
   tc_err_no_ident(tc, env, name, sp)
 }
 
