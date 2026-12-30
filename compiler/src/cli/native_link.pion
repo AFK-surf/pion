@@ -1384,12 +1384,36 @@ fn drv_cstub_final_key(base_key : String, hdrs_fp : String) -> String {
 }
 
 ///|
+fn drv_cstub_sys_hdr_sha256(world : World, p : String, map_root_pref : String, smemo : Mutex[Map[String, String]]) -> Option[String] {
+  if !cas_is_system_header_path(p) || (map_root_pref != "" && drv_cstub_path_has_prefix(p, map_root_pref)) {
+    return drv_cas_sha256_file_uncached(p)
+  }
+  let cp = drv_cstub_canon_path(world, p)
+  if !cas_is_system_header_path(cp) || (map_root_pref != "" && drv_cstub_path_has_prefix(cp, map_root_pref)) {
+    return drv_cas_sha256_file_uncached(p)
+  }
+  match drv_cli_stat_fp(world, p) {
+    Some(fp) if drv_starts_with(fp, "s:") =>
+      match smemo.with_lock(fn(m) { m.get(p) }) {
+        Some(ent) if drv_starts_with(ent, fp + "|") => return Some(slice_str(ent, fp.length() + 1, ent.length()))
+        _ => ()
+      }
+    _ => ()
+  }
+  match drv_fp_sha256_fd(p, drv_cli_stat_racy_ms(world)) {
+    Some((fd_fp, h)) => {
+      if fd_fp.length() > 0 { smemo.with_lock(fn(m) { m.set(p, "s:" + fd_fp + "|" + h) }) }
+      Some(h)
+    }
+    None => drv_cas_sha256_file_uncached(p)
+  }
+}
+
+///|
 fn drv_cstub_hash_dep_headers_ex(
-  world : World,
-  key_hdrs : Array[String],
-  abs_hdrs : Array[String],
-  key_sys_dirs : Array[String],
+  world : World, key_hdrs : Array[String], abs_hdrs : Array[String], key_sys_dirs : Array[String],
   file_hash_memo : Option[Map[String, String]],
+  sys_fp_memo~ : Option[Mutex[Map[String, String]]] = None, map_root_pref~ : String = "",
 ) -> Option[String] {
   let sb = StringBuilder()
   let mut i = 0
@@ -1398,9 +1422,10 @@ fn drv_cstub_hash_dep_headers_ex(
     if p.length() == 0 || fs_is_dir(world, p) {
       return None
     }
-    let h_opt = match file_hash_memo {
-      Some(memo) => drv_sha256_file(p, memo)
-      None => drv_cas_sha256_file_uncached(p)
+    let h_opt = match (file_hash_memo, sys_fp_memo) {
+      (Some(memo), _) => drv_sha256_file(p, memo)
+      (None, Some(sm)) => drv_cstub_sys_hdr_sha256(world, p, map_root_pref, sm)
+      (None, None) => drv_cas_sha256_file_uncached(p)
     }
     let h = h_opt?
     sb.write_string(key_hdrs[i])
@@ -1775,6 +1800,11 @@ fn drv_cstub_snapshot_pre(
     // absent include dirs (e.g. cross-arch `-I/usr/lib/aarch64-linux-gnu/...`
     // on x86_64) stay cacheable while mid-compile creation/deletion is caught.
     drv_cstub_snapshot_path(world, search_dirs[i], snap, 0)
+    let lex_sd = drv_cstub_abs_lexical_path(world, search_dirs[i])
+    let can_sd = drv_cstub_canon_path(world, search_dirs[i])
+    if can_sd.length() > 0 && can_sd != lex_sd && drv_lstat_kind(can_sd) == 2 {
+      drv_cstub_snapshot_path(world, can_sd, snap, 0)
+    }
     i = i + 1
   }
   // What is in them, for `drv_cstub_absent_before`.
@@ -1880,12 +1910,12 @@ fn drv_cstub_racy_ancestors(
   pre_snap : Map[String, String],
   checked_paths : Map[String, Bool],
   depth : Int,
-) -> Bool {
+) -> String {
   if depth > 40 {
-    return true
+    return path + " (depth)"
   }
   if path.length() == 0 {
-    return false
+    return ""
   }
   let mut cur = drv_cstub_abs_lexical_path(world, path)
   while cur.length() > 0 && cur != "/" {
@@ -1894,7 +1924,7 @@ fn drv_cstub_racy_ancestors(
     }
     let cur_id = match drv_cli_lpath_identity(cur) {
       Some(id) => id
-      None => return true
+      None => return cur + " (unstat)"
     }
     let kind_c = str_code_at(cur_id, 0)
     if kind_c == 108 {
@@ -1903,28 +1933,22 @@ fn drv_cstub_racy_ancestors(
       }
       checked_paths.set(cur, true)
       match drv_fs_readlink(cur) {
-        None => return true
+        None => return cur + " (readlink)"
         Some(raw_target) => {
           match pre_snap.get(drv_cstub_snap_key(cur)) {
             Some(pre_val) =>
               if cur_id + "|" + raw_target != pre_val {
-                return true
+                return cur + " (link_id)"
               }
             None => ()
           }
           if drv_cstub_lpath_ts_is_racy(cur, start_ms) {
-            return true
+            return cur + " (link_ts)"
           }
           let hop = drv_cstub_resolve_symlink_hop(world, cur, raw_target)
-          if drv_cstub_racy_ancestors(
-            world,
-            hop,
-            start_ms,
-            pre_snap,
-            checked_paths,
-            depth + 1,
-          ) {
-            return true
+          let hr = drv_cstub_racy_ancestors(world, hop, start_ms, pre_snap, checked_paths, depth + 1)
+          if hr != "" {
+            return hr
           }
         }
       }
@@ -1937,11 +1961,11 @@ fn drv_cstub_racy_ancestors(
         match pre_snap.get(drv_cstub_snap_key(cur)) {
           Some(pre_val) =>
             if cur_id != pre_val {
-              return true
+              return cur + " (dir_id)"
             }
           None =>
             if drv_cstub_lpath_ts_is_racy(cur, start_ms) {
-              return true
+              return cur + " (dir_ts)"
             }
         }
       }
@@ -1949,12 +1973,12 @@ fn drv_cstub_racy_ancestors(
       match pre_snap.get(drv_cstub_snap_key(cur)) {
         Some(pre_val) =>
           if cur_id != pre_val {
-            return true
+            return cur + " (id)"
           }
         None => ()
       }
       if drv_cstub_lpath_ts_is_racy(cur, start_ms) {
-        return true
+        return cur + " (ts)"
       }
     }
     let next = drv_parent_dir(cur)
@@ -1963,7 +1987,7 @@ fn drv_cstub_racy_ancestors(
     }
     cur = next
   }
-  false
+  ""
 }
 
 ///|
@@ -1981,9 +2005,9 @@ fn drv_cstub_racy_search_dir(
   start_ms : Int64,
   pre_snap : Map[String, String],
   checked_paths : Map[String, Bool],
-) -> Bool {
+) -> String {
   if sd.length() == 0 {
-    return false
+    return ""
   }
   let mut cur = drv_cstub_abs_lexical_path(world, sd)
   while cur.length() > 0 && cur != "/" && !drv_cstub_is_drive_root(cur) {
@@ -1993,9 +2017,9 @@ fn drv_cstub_racy_search_dir(
     match pre_snap.get(drv_cstub_snap_key(cur)) {
       Some(pre_val) =>
         if pre_val != "missing" {
-          return true
+          return cur + " (deleted)"
         }
-      None => return true
+      None => return cur + " (unseen)"
     }
     let next = drv_parent_dir(cur)
     if next.length() == 0 || next == cur {
@@ -2003,7 +2027,7 @@ fn drv_cstub_racy_search_dir(
     }
     cur = next
   }
-  false
+  ""
 }
 
 ///|
@@ -2013,7 +2037,7 @@ fn drv_cstub_racy_file(
   start_ms : Int64,
   pre_snap : Map[String, String],
   checked_paths : Map[String, Bool],
-) -> Bool {
+) -> String {
   drv_cstub_racy_ancestors(world, path, start_ms, pre_snap, checked_paths, 0)
 }
 
@@ -2322,6 +2346,7 @@ fn drv_cstub_parse_and_hash_deps(
   argv_head : Array[String],
   own_argc : Int,
   ask_memo : DrvCstubAskMemo,
+  sys_fp_memo~ : Option[Mutex[Map[String, String]]] = None,
 ) -> Result[(String, Array[String], Array[String], Array[String], String), String] {
   match drv_lstat_regular_size(world, dep_tmp) {
     Some(_) => ()
@@ -2544,55 +2569,38 @@ fn drv_cstub_parse_and_hash_deps(
   let abs_hdrs_final = if reloc { hash_abs_hdrs } else { hdrs }
   let key_sdirs_final = if reloc { out_sys_dirs } else { sys_dirs }
   let key_absent_final = if reloc { out_absent } else { absent }
-  // 3. Hash all tracked headers + skipped immutable SDK dirs uncached.
-  let hdrs_fp = match drv_cstub_hash_dep_headers_uncached(world, key_hdrs_final, abs_hdrs_final, key_sdirs_final) {
+  let map_pref = if map_root != "" { drv_cstub_prefix_slash(map_root) } else { "" }
+  let hdrs_fp = match drv_cstub_hash_dep_headers_ex(world, key_hdrs_final, abs_hdrs_final, key_sdirs_final, None, sys_fp_memo=sys_fp_memo, map_root_pref=map_pref) {
     Some(v) => v
     None => return Err("hdr_hash")
   }
-  // 4. Run unified post-hash, post-sample racy check across src, hdrs,
-  //    search_dirs, and existing shadow candidates (deduped via checked_paths).
+  // 4. Post-hash, post-sample racy check across src, hdrs, search_dirs, and shadow candidates.
   let checked_paths : Map[String, Bool] = Map([])
-  if drv_cstub_racy_file(world, src_path, pre_hash_ms, pre_snap, checked_paths) {
-    return Err("racy_src")
-  }
-  let any_racy = fn(paths : Array[String]) -> Bool {
-    let mut ri = 0
-    while ri < paths.length() {
-      if drv_cstub_racy_file(world, paths[ri], pre_hash_ms, pre_snap, checked_paths) {
-        return true
-      }
-      ri = ri + 1
+  let rs = drv_cstub_racy_file(world, src_path, pre_hash_ms, pre_snap, checked_paths)
+  if rs != "" { return Err("racy_src\t" + rs) }
+  let any_racy = fn(paths : Array[String]) -> String {
+    for p in paths {
+      let r = drv_cstub_racy_file(world, p, pre_hash_ms, pre_snap, checked_paths)
+      if r != "" { return r }
     }
-    false
+    ""
   }
-  if any_racy(hdrs) {
-    return Err("racy_hdr")
+  let rh = any_racy(hdrs)
+  if rh != "" { return Err("racy_hdr\t" + rh) }
+  for sd in search_dirs {
+    let rd = drv_cstub_racy_search_dir(world, sd, pre_hash_ms, pre_snap, checked_paths)
+    if rd != "" { return Err("racy_search_dir\t" + rd) }
   }
-  i = 0
-  while i < search_dirs.length() {
-    if drv_cstub_racy_search_dir(
-      world,
-      search_dirs[i],
-      pre_hash_ms,
-      pre_snap,
-      checked_paths,
-    ) {
-      return Err("racy_search_dir")
-    }
-    i = i + 1
-  }
-  // The dirs that only the compiler knew of, and what `__has_include` did not
-  // find: neither was looked at before the compile.
   for d in cc.dirs {
-    if !pre_snap.contains(drv_cstub_snap_key(d)) && drv_cstub_racy_file(world, d, pre_hash_ms, pre_snap, checked_paths) {
-      return Err("racy_search_dir")
+    if !pre_snap.contains(drv_cstub_snap_key(d)) {
+      let rd = drv_cstub_racy_file(world, d, pre_hash_ms, pre_snap, checked_paths)
+      if rd != "" { return Err("racy_search_dir\t" + rd) }
     }
   }
   let parents : Map[String, Bool] = Map([])
   for dir in names_lines.keys() {
-    if drv_cstub_lpath_ts_is_racy(drv_cstub_canon_path(world, dir), pre_hash_ms) {
-      return Err("racy_absent")
-    }
+    let cdir = drv_cstub_canon_path(world, dir)
+    if drv_cstub_lpath_ts_is_racy(cdir, pre_hash_ms) { return Err("racy_absent\t" + cdir + " (ts)") }
   }
   for list in [cc.missing, cc.own_missing, hidden_absent] {
     for p in list {
@@ -2605,16 +2613,14 @@ fn drv_cstub_parse_and_hash_deps(
         }
         if up.length() > 3 && !parents.contains(up) && !drv_cstub_absent_before(pre_snap, up, gone) {
           parents.set(up, true)
-          if drv_cstub_lpath_ts_is_racy(drv_cstub_canon_path(world, up), pre_hash_ms) {
-            return Err("racy_absent")
-          }
+          let cup = drv_cstub_canon_path(world, up)
+          if drv_cstub_lpath_ts_is_racy(cup, pre_hash_ms) { return Err("racy_absent\t" + cup + " (ts)") }
         }
       }
     }
   }
-  if any_racy(existing_cands) {
-    return Err("racy_shadow_cand")
-  }
+  let rc = any_racy(existing_cands)
+  if rc != "" { return Err("racy_shadow_cand\t" + rc) }
   Ok((manifest_scope, key_hdrs_final, key_sdirs_final, key_absent_final, hdrs_fp))
 }
 
@@ -2667,154 +2673,119 @@ fn drv_cstub_collect_depfile_paths(
   true
 }
 
+struct DrvCstubPrep {
+  err : String; publish : Bool; final_key : String; trace_msg : String; manifest_body : String
+}
+
+///|
+struct DrvCstubPrepJob {
+  src_path : String; key_src : String; map_root : String; norm_src : String; src_hash : String
+  base_key : String; is_cl_exe : Bool; obj_tmp : String; dep_tmp : String; pre_hash_ms : Int64
+  pre_snap_imm : ImmArray[(String, String)]; search_dirs_imm : ImmArray[String]
+  argv_head_imm : ImmArray[String]; own_argc : Int
+}
+
+///|
+fn drv_cstub_prep_one(
+  world : World, src_path : String, key_src : String, map_root : String, rt_inc_dirs : Array[String],
+  norm_src : String, src_hash : String, base_key : String, is_cl_exe : Bool, obj_tmp : String, dep_tmp : String,
+  pre_hash_ms : Int64, pre_snap : Map[String, String], search_dirs : Array[String], hash_sys_hdrs : Bool,
+  sys_drive : String, trace_cas : Bool, can_pin : Bool, out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool], argv_head : Array[String], own_argc : Int, ask_memo : DrvCstubAskMemo,
+  sys_fp_memo~ : Option[Mutex[Map[String, String]]] = None,
+) -> DrvCstubPrep {
+  if drv_lstat_regular_size(world, obj_tmp).is_none() {
+    return DrvCstubPrep::{ err: "empty or invalid c_source object " + obj_tmp, publish: false, final_key: "", trace_msg: "", manifest_body: "" }
+  }
+  if out_inputs_incomplete.length() > 0 && !drv_cstub_collect_depfile_paths(world, is_cl_exe, dep_tmp, out_consumed) {
+    out_inputs_incomplete[0] = true
+  }
+  let local_fb = fn(suffix : String) -> DrvCstubPrep {
+    let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
+      Some(h) => h
+      None => drv_tmp_tag(world, obj_tmp)
+    }
+    let lk = drv_cstub_final_key(base_key, "local:" + obj_hash)
+    let tm = if trace_cas { "[cas] cstub=" + src_path + " MISS key=" + drv_prefix16(lk) + suffix } else { "" }
+    DrvCstubPrep::{ err: "", publish: false, final_key: lk, trace_msg: tm, manifest_body: "" }
+  }
+  let post_src_ok = drv_cas_sha256_file_uncached(src_path) == Some(src_hash)
+  if !post_src_ok || !can_pin { return local_fb("") }
+  let (manifest_scope, hdrs, sys_dirs, absent, hdrs_fp) = match drv_cstub_parse_and_hash_deps(
+    world, src_path, key_src, map_root, rt_inc_dirs, norm_src, obj_tmp, is_cl_exe, dep_tmp,
+    pre_hash_ms, pre_snap, search_dirs, hash_sys_hdrs, sys_drive, argv_head, own_argc, ask_memo, sys_fp_memo=sys_fp_memo,
+  ) {
+    Ok(v) => v
+    Err(reason) => {
+      if out_inputs_incomplete.length() > 0 && !drv_starts_with(reason, drv_cstub_hidden_tag()) {
+        out_inputs_incomplete[0] = true
+      }
+      let tab = drv_find_substr(reason, "\t", 0)
+      let suf = if tab >= 0 { " (local: " + slice_str(reason, 0, tab) + ") path=" + slice_str(reason, tab + 1, reason.length()) } else { " (local: " + reason + ")" }
+      return local_fb(suf)
+    }
+  }
+  let final_key = drv_cstub_final_key(base_key, hdrs_fp)
+  let tm = if trace_cas { "[cas] cstub=" + src_path + " MISS key=" + drv_prefix16(final_key) } else { "" }
+  DrvCstubPrep::{ err: "", publish: true, final_key, trace_msg: tm, manifest_body: drv_cstub_format_dep_manifest(manifest_scope, hdrs, sys_dirs, absent) }
+}
+
+///|
+fn drv_cstub_commit_one(
+  world : World, cache_dir : String, stage_dir : String, key_src : String, base_key : String,
+  obj_tmp : String, trace_cas : Bool, prep : DrvCstubPrep,
+  out_new_keys : Array[String], out_new_sizes : Array[Int64], pin : DrvCasPinSession,
+) -> Result[(String, String, Bool), String] {
+  if prep.err.length() > 0 { return Err(prep.err) }
+  if trace_cas && prep.trace_msg.length() > 0 { io_eprintln(world, prep.trace_msg) }
+  if !prep.publish { return Ok((prep.final_key, obj_tmp, true)) }
+  let obj_cas_key = "cstub_" + prep.final_key
+  let dep_cas_key = drv_cstub_dep_key(base_key, key_src)
+  let dst_p = cache_dir + "/obj/cstub_" + prep.final_key + ".o"
+  if drv_lstat_kind(dst_p) == 2 { return Err("failed to publish c_source object " + dst_p) }
+  if !drv_cas_publish_file_pinned(world, cache_dir, pin, [obj_cas_key, dep_cas_key], obj_tmp, dst_p) {
+    return Ok((prep.final_key, obj_tmp, true))
+  }
+  let pub_sz : Int64 = match drv_lstat_regular_size(world, dst_p) {
+    Some(sz) => sz
+    None => return Err("empty or invalid c_source object " + dst_p)
+  }
+  out_new_keys.push(obj_cas_key); out_new_sizes.push(pub_sz)
+  let dep_manifest_path = cache_dir + "/obj/" + dep_cas_key + ".deps"
+  let manifest_tmp = stage_dir + "/manifest_" + base_key + ".deps"
+  match fs_write(world, manifest_tmp, prep.manifest_body) {
+    Ok(_) =>
+      if drv_cas_publish_file_pinned(world, cache_dir, pin, [dep_cas_key], manifest_tmp, dep_manifest_path, replace=true) {
+        match drv_lstat_regular_size(world, dep_manifest_path) {
+          Some(dsz) => { out_new_keys.push(dep_cas_key); out_new_sizes.push(dsz) }
+          None => ()
+        }
+      } else { let _ = fs_remove(world, manifest_tmp) }
+    Err(_) => { let _ = fs_remove(world, manifest_tmp) }
+  }
+  Ok((prep.final_key, dst_p, false))
+}
+
 ///|
 /// Publishes a freshly compiled `c_source` object to CAS under `index.tsv.lock`
 /// after pinning (or keeps the local staged `obj_tmp` and defers `stage_dir`
 /// cleanup to `pin.temp_dirs` when `post_src_hash != src_hash` or pinning fails).
 /// Returns `Ok((final_key, obj_path, kept_local_stage))`.
 fn drv_cstub_publish_one(
-  world : World,
-  cache_dir : String,
-  stage_dir : String,
-  src_path : String,
-  key_src : String,
-  map_root : String,
-  rt_inc_dirs : Array[String],
-  norm_src : String,
-  src_hash : String,
-  base_key : String,
-  is_cl_exe : Bool,
-  obj_tmp : String,
-  dep_tmp : String,
-  pre_hash_ms : Int64,
-  pre_snap : Map[String, String],
-  search_dirs : Array[String],
-  hash_sys_hdrs : Bool,
-  sys_drive : String,
-  trace_cas : Bool,
-  out_new_keys : Array[String],
-  out_new_sizes : Array[Int64],
-  pin : DrvCasPinSession,
-  out_consumed : Array[String],
-  out_inputs_incomplete : Array[Bool],
-  argv_head : Array[String],
-  own_argc : Int,
-  ask_memo : DrvCstubAskMemo,
+  world : World, cache_dir : String, stage_dir : String, src_path : String, key_src : String,
+  map_root : String, rt_inc_dirs : Array[String], norm_src : String, src_hash : String,
+  base_key : String, is_cl_exe : Bool, obj_tmp : String, dep_tmp : String, pre_hash_ms : Int64,
+  pre_snap : Map[String, String], search_dirs : Array[String], hash_sys_hdrs : Bool, sys_drive : String,
+  trace_cas : Bool, out_new_keys : Array[String], out_new_sizes : Array[Int64], pin : DrvCasPinSession,
+  out_consumed : Array[String], out_inputs_incomplete : Array[Bool], argv_head : Array[String],
+  own_argc : Int, ask_memo : DrvCstubAskMemo,
 ) -> Result[(String, String, Bool), String] {
-  match drv_lstat_regular_size(world, obj_tmp) {
-    Some(_) => ()
-    None => return Err("empty or invalid c_source object " + obj_tmp)
-  }
-  if out_inputs_incomplete.length() > 0 {
-    if !drv_cstub_collect_depfile_paths(world, is_cl_exe, dep_tmp, out_consumed) {
-      out_inputs_incomplete[0] = true
-    }
-  }
-  let local_fallback = fn(suffix : String) -> (String, String, Bool) {
-    let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
-      Some(h) => h
-      None => drv_tmp_tag(world, obj_tmp)
-    }
-    let local_key = drv_cstub_final_key(base_key, "local:" + obj_hash)
-    if trace_cas {
-      io_eprintln(
-        world,
-        "[cas] cstub=" + src_path + " MISS key=" + drv_prefix16(local_key) + suffix,
-      )
-    }
-    (local_key, obj_tmp, true)
-  }
-  // Re-hash `src_path` uncached after compile: if it changed since `src_hash`
-  // or we cannot pin CAS entries, skip CAS publishing completely and link
-  // directly from `obj_tmp` (deferring `stage_dir` cleanup to `pin_close`).
-  let post_src_ok = match drv_cas_sha256_file_uncached(src_path) {
-    Some(h) => h == src_hash
-    None => false
-  }
-  if !post_src_ok || pin.lock_handle < 0L {
-    return Ok(local_fallback(""))
-  }
-  let (manifest_scope, hdrs, sys_dirs, absent, hdrs_fp) = match
-    drv_cstub_parse_and_hash_deps(
-      world,
-      src_path,
-      key_src,
-      map_root,
-      rt_inc_dirs,
-      norm_src,
-      obj_tmp,
-      is_cl_exe,
-      dep_tmp,
-      pre_hash_ms,
-      pre_snap,
-      search_dirs,
-      hash_sys_hdrs,
-      sys_drive,
-      argv_head,
-      own_argc,
-      ask_memo,
-    )
-  {
-    Ok(v) => v
-    Err(reason) => {
-      // A compile with a hidden input is not cached; its depfile is complete.
-      if out_inputs_incomplete.length() > 0 && !drv_starts_with(reason, drv_cstub_hidden_tag()) {
-        out_inputs_incomplete[0] = true
-      }
-      return Ok(local_fallback(" (local: " + reason + ")"))
-    }
-  }
-  let final_key = drv_cstub_final_key(base_key, hdrs_fp)
-  if trace_cas {
-    io_eprintln(
-      world,
-      "[cas] cstub=" + src_path + " MISS key=" + drv_prefix16(final_key),
-    )
-  }
-  let obj_cas_key = "cstub_" + final_key
-  let dep_cas_key = drv_cstub_dep_key(base_key, key_src)
-  let dst_p = cache_dir + "/obj/cstub_" + final_key + ".o"
-  if drv_lstat_kind(dst_p) == 2 {
-    return Err("failed to publish c_source object " + dst_p)
-  }
-  let pin_keys : Array[String] = [obj_cas_key, dep_cas_key]
-  if !drv_cas_publish_file_pinned(world, cache_dir, pin, pin_keys, obj_tmp, dst_p) {
-    return Ok((final_key, obj_tmp, true))
-  }
-  let pub_sz : Int64 = match drv_lstat_regular_size(world, dst_p) {
-    Some(sz) => sz
-    None => return Err("empty or invalid c_source object " + dst_p)
-  }
-  out_new_keys.push(obj_cas_key)
-  out_new_sizes.push(pub_sz)
-  let dep_manifest_path = cache_dir + "/obj/" + dep_cas_key + ".deps"
-  let manifest_tmp = stage_dir + "/manifest_" + base_key + ".deps"
-  match fs_write(world, manifest_tmp, drv_cstub_format_dep_manifest(manifest_scope, hdrs, sys_dirs, absent)) {
-    Ok(_) =>
-      if drv_cas_publish_file_pinned(
-        world,
-        cache_dir,
-        pin,
-        [dep_cas_key],
-        manifest_tmp,
-        dep_manifest_path,
-        replace=true,
-      ) {
-        match drv_lstat_regular_size(world, dep_manifest_path) {
-          Some(dsz) => {
-            out_new_keys.push(dep_cas_key)
-            out_new_sizes.push(dsz)
-          }
-          None => ()
-        }
-      } else {
-        let _ = fs_remove(world, manifest_tmp)
-      }
-    Err(_) => {
-      let _ = fs_remove(world, manifest_tmp)
-    }
-  }
-  Ok((final_key, dst_p, false))
+  let prep = drv_cstub_prep_one(
+    world, src_path, key_src, map_root, rt_inc_dirs, norm_src, src_hash, base_key, is_cl_exe,
+    obj_tmp, dep_tmp, pre_hash_ms, pre_snap, search_dirs, hash_sys_hdrs, sys_drive, trace_cas,
+    pin.lock_handle >= 0L, out_consumed, out_inputs_incomplete, argv_head, own_argc, ask_memo,
+  )
+  drv_cstub_commit_one(world, cache_dir, stage_dir, key_src, base_key, obj_tmp, trace_cas, prep, out_new_keys, out_new_sizes, pin)
 }
 
 ///|
@@ -3493,79 +3464,96 @@ fn drv_exec_ws_c_sources(world : World, plan : DrvWsCstubPlan, jobs : Int) -> Re
 /// object and key (hits and misses) to `out_objs` / `out_keys` in topological
 /// order. Returns `(any C++ source, some object kept outside the shared CAS)`.
 fn drv_finish_ws_c_sources(
-  world : World,
-  plan : DrvWsCstubPlan,
-  cache_dir : String,
-  trace_cas : Bool,
-  out_objs : Array[String],
-  out_keys : Array[String],
-  out_new_keys : Array[String],
-  out_new_sizes : Array[Int64],
-  pin : DrvCasPinSession,
+  world : World, plan : DrvWsCstubPlan, cache_dir : String, trace_cas : Bool,
+  out_objs : Array[String], out_keys : Array[String], out_new_keys : Array[String],
+  out_new_sizes : Array[Int64], pin : DrvCasPinSession, jobs~ : Int = 1,
 ) -> Result[(Bool, Bool), String] {
-  let stage_dir = plan.stage_dir
-  let slot_objs = plan.slot_objs
-  let slot_keys = plan.slot_keys
+  let (stage_dir, slot_objs, slot_keys) = (plan.stage_dir, plan.slot_objs, plan.slot_keys)
+  let n_miss = plan.misses.length()
   let mut keep_stage = false
-  let ask_memo = drv_cstub_ask_memo()
-  let mut mi = 0
-  while mi < plan.misses.length() {
-    let m = plan.misses[mi]
-    match
-    drv_cstub_publish_one(
-      world,
-      cache_dir,
-      stage_dir,
-      m.src_path,
-      m.compile_key_src,
-      m.map_root,
-      plan.rt_inc_dirs,
-      m.compile_norm_src,
-      m.compile_src_hash,
-      m.compile_base_key,
-      m.is_cl_exe,
-      m.obj_tmp,
-      m.dep_tmp,
-      m.pre_hash_ms,
-      m.pre_snap,
-      m.search_dirs,
-      plan.hash_sys_hdrs,
-      plan.sys_drive,
-      trace_cas,
-      out_new_keys,
-      out_new_sizes,
-      pin,
-      [],
-      [],
-      m.argv_head,
-      m.own_argc,
-      ask_memo,
-    )
-    {
-      Err(e) => {
-        if !keep_stage {
-          let _ = drv_clean_cstub_stage_dir(world, stage_dir)
+  let can_pin = pin.lock_handle >= 0L
+  let eff_jobs = if jobs > 0 { jobs } else { 1 }
+  let sys_fp_memo : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let empty_prep = DrvCstubPrep::{ err: "", publish: false, final_key: "", trace_msg: "", manifest_body: "" }
+  let preps : Array[DrvCstubPrep] = Array::make(n_miss, empty_prep)
+  if eff_jobs <= 1 || n_miss <= 1 {
+    let ask_memo = drv_cstub_ask_memo()
+    for mi in 0..<n_miss {
+      let m = plan.misses[mi]
+      preps[mi] = drv_cstub_prep_one(
+        world, m.src_path, m.compile_key_src, m.map_root, plan.rt_inc_dirs, m.compile_norm_src,
+        m.compile_src_hash, m.compile_base_key, m.is_cl_exe, m.obj_tmp, m.dep_tmp,
+        m.pre_hash_ms, m.pre_snap, m.search_dirs, plan.hash_sys_hdrs, plan.sys_drive,
+        trace_cas, can_pin, [], [], m.argv_head, m.own_argc, ask_memo, sys_fp_memo=Some(sys_fp_memo),
+      )
+    }
+  } else {
+    let pjobs : Array[DrvCstubPrepJob] = []
+    for m in plan.misses {
+      let pairs : Array[(String, String)] = []
+      for k in m.pre_snap.keys() {
+        match m.pre_snap.get(k) {
+          Some(v) => pairs.push((k, v))
+          None => ()
         }
+      }
+      pjobs.push(DrvCstubPrepJob::{
+        src_path: m.src_path, key_src: m.compile_key_src, map_root: m.map_root,
+        norm_src: m.compile_norm_src, src_hash: m.compile_src_hash, base_key: m.compile_base_key,
+        is_cl_exe: m.is_cl_exe, obj_tmp: m.obj_tmp, dep_tmp: m.dep_tmp, pre_hash_ms: m.pre_hash_ms,
+        pre_snap_imm: pairs.to_imm(), search_dirs_imm: m.search_dirs.to_imm(),
+        argv_head_imm: m.argv_head.to_imm(), own_argc: m.own_argc,
+      })
+    }
+    let (jobs_imm, rt_inc_imm) = (pjobs.to_imm(), plan.rt_inc_dirs.to_imm())
+    let (hash_sys_hdrs, sys_drive) = (plan.hash_sys_hdrs, plan.sys_drive)
+    let next_idx = AtomicInt::new(0)
+    let res_ch : Channel[(Int, DrvCstubPrep)] = Channel::new(n_miss + 1)
+    let nw = if n_miss < eff_jobs { n_miss } else { eff_jobs }
+    scope(world, fn(s : Scope) -> Unit {
+      for _ in 0..<nw {
+        spawn(s, fn() -> Unit {
+          let (ask_memo, local_rt) = (drv_cstub_ask_memo(), drv_imm_to_arr(rt_inc_imm))
+          while true {
+            let idx = next_idx.fetch_add(1)
+            if idx >= n_miss { break }
+            let j = jobs_imm[idx]
+            let snap : Map[String, String] = Map::new()
+            for kv in j.pre_snap_imm { snap.set(kv.0, kv.1) }
+            let p = drv_cstub_prep_one(
+              world, j.src_path, j.key_src, j.map_root, local_rt, j.norm_src, j.src_hash, j.base_key,
+              j.is_cl_exe, j.obj_tmp, j.dep_tmp, j.pre_hash_ms, snap, drv_imm_to_arr(j.search_dirs_imm),
+              hash_sys_hdrs, sys_drive, trace_cas, can_pin, [], [], drv_imm_to_arr(j.argv_head_imm),
+              j.own_argc, ask_memo, sys_fp_memo=Some(sys_fp_memo),
+            )
+            let _ = res_ch.send((idx, p))
+          }
+        })
+      }
+    })
+    res_ch.close()
+    while true {
+      match res_ch.recv() {
+        Some((idx, p)) => if idx >= 0 && idx < n_miss { preps[idx] = p }
+        None => break
+      }
+    }
+  }
+  for mi in 0..<n_miss {
+    let m = plan.misses[mi]
+    match drv_cstub_commit_one(world, cache_dir, stage_dir, m.compile_key_src, m.compile_base_key, m.obj_tmp, trace_cas, preps[mi], out_new_keys, out_new_sizes, pin) {
+      Err(e) => {
+        if !keep_stage { let _ = drv_clean_cstub_stage_dir(world, stage_dir) }
         return Err(e)
       }
       Ok((final_key, obj_path, kept_local)) => {
-        if kept_local && !keep_stage {
-          keep_stage = true
-          pin.temp_dirs.push(stage_dir)
-        }
+        if kept_local && !keep_stage { keep_stage = true; pin.temp_dirs.push(stage_dir) }
         slot_objs[m.slot_idx] = obj_path
         slot_keys[m.slot_idx] = final_key
       }
     }
-    mi = mi + 1
   }
-
-  let mut si = 0
-  while si < slot_objs.length() {
-    out_objs.push(slot_objs[si])
-    out_keys.push(slot_keys[si])
-    si = si + 1
-  }
+  for si in 0..<slot_objs.length() { out_objs.push(slot_objs[si]); out_keys.push(slot_keys[si]) }
   if stage_dir.length() > 0 && !keep_stage {
     match drv_clean_cstub_stage_dir(world, stage_dir) {
       Err(e) => return Err(e)
@@ -3633,6 +3621,7 @@ fn drv_compile_ws_c_sources(
     out_new_keys,
     out_new_sizes,
     pin,
+    jobs=if jobs > 0 { jobs } else { drv_default_jobs(world) },
   )
 }
 
@@ -3939,6 +3928,7 @@ fn drv_ws_cstub_overlap_finish(
     out_new_keys,
     out_new_sizes,
     pin,
+    jobs=if jobs > 0 { jobs } else { drv_default_jobs(world) },
   )
 }
 
