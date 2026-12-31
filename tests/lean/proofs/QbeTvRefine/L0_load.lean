@@ -1,5 +1,6 @@
 import PionProofs.QbeTvReps
 import PionProofs.QbeTvRefine.L0_canon0a
+import PionProofs.QbeTvRefine.L0_helpers
 import PionProofs.QbeTvRefine.L0_canon0b
 import PionProofs.QbeTvRefine.L0_wf
 import Px.QbeTv.M4
@@ -72,7 +73,9 @@ theorem _root_.Px.qbe_tv.pure_dst.ref {H : Heap} {F_inst : Locs} {inst : _root_.
   unfold _root_.qbe_tv.pure_dst Px.qbe_tv.pure_dst; prefine
 theorem _root_.Px.qbe_tv.keep_fact.ref {H : Heap} {f : _root_.qbe_tv.LFact} {mode : Aeneas.Std.I32} {d : Aeneas.Std.I32} {key : _root_.qbe_tv.LKey} {n : Aeneas.Std.U64}   :
     Refines Γ H (_root_.qbe_tv.keep_fact f mode d key n) (Px.qbe_tv.keep_fact f mode d key n) (Ok .none .none H) := by
-  unfold _root_.qbe_tv.keep_fact Px.qbe_tv.keep_fact; prefine
+  unfold _root_.qbe_tv.keep_fact Px.qbe_tv.keep_fact
+  simp only [keep_fact_mode_ne4]
+  prefine
 theorem _root_.Px.qbe_tv.filter_facts.ref {H : Heap} {F_fs : Locs} {fs : (Pion.Array _root_.qbe_tv.LFact)} {fs' : _} {mode : Aeneas.Std.I32} {d : Aeneas.Std.I32} {key : _root_.qbe_tv.LKey} {n : Aeneas.Std.U64} (h_fs : H.rep F_fs fs fs')  :
     Refines Γ H (_root_.qbe_tv.filter_facts fs mode d key n) (Px.qbe_tv.filter_facts fs' mode d key n) (Ok .none .none H) := by
   unfold _root_.qbe_tv.filter_facts Px.qbe_tv.filter_facts; prefine

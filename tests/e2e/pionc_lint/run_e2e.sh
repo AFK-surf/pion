@@ -1312,7 +1312,6 @@ pkgs = sorted(os.path.dirname(t) for t in glob.glob(os.path.join(root, "std", "*
 if len(pkgs) < 10 or os.path.join(root, "std", "fs", "e2e", "app") not in pkgs:
     sys.exit(f"FAIL: expected std packages including nested E2E apps, got {pkgs}")
 # Exclude examples requiring external git dependencies unavailable in cold offline CI caches.
-# tools/qbe_tv is locked by tests/lean/extract-pkgs.txt and tests/lean/inputs.lock and handled separately.
 GIT_OFFLINE_SKIP = {
     "examples/cli-guide",
     "examples/relman",
@@ -1325,7 +1324,7 @@ extra_pkgs = (
         for d in (os.path.dirname(t),)
         if os.path.relpath(d, root).replace(os.sep, "/") not in GIT_OFFLINE_SKIP
     )
-    + [os.path.join(root, p) for p in ("site", "tools/qbe_tv_cli")]
+    + [os.path.join(root, p) for p in ("site", "tools/qbe_tv", "tools/qbe_tv_cli")]
 )
 jobs = [(p, False) for p in pkgs] + [(p, True) for p in extra_pkgs] + [(neg, False)]
 with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 8)) as ex:
@@ -1359,7 +1358,7 @@ if found:
 if new_found:
     for x in new_found:
         print(f"FAIL: {x.get('code')} {os.path.relpath(x.get('file', ''), root)}:{x.get('line')}: {x.get('message', '')}", file=sys.stderr)
-    sys.exit(f"FAIL: {len(new_found)} new-rule hit(s) in std/*, examples/*, site, tools/qbe_tv_cli, or compiler/src")
+    sys.exit(f"FAIL: {len(new_found)} new-rule hit(s) in std/*, examples/*, site, tools/qbe_tv*, or compiler/src")
 neg_lines = sorted(x.get("line") for x in load_diags("da_neg", neg_res[1], neg_res[2]) if x.get("code") == CODE)
 if neg_res[1] != 1 or neg_lines != [3, 5]:
     sys.exit(f"FAIL: expected {CODE} on da_neg lib_test.pion lines 3 and 5, got {neg_lines} (rc={neg_res[1]}): {neg_res[2][:2000]}")

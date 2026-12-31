@@ -2,6 +2,7 @@ import PionProofs.QbeTvReps
 import PionProofs.QbeTvRefine.L0_canon
 import PionProofs.QbeTvRefine.L0_canon0a
 import PionProofs.QbeTvRefine.L0_canon0b
+import PionProofs.QbeTvRefine.L0_helpers
 import Px.QbeTv.M2
 set_option Elab.async false
 set_option linter.unusedVariables false
@@ -58,9 +59,17 @@ theorem _root_.Px.qbe_tv.mark_atom.ref {H : Heap} {F_live : Locs} {live : (Pion.
 theorem _root_.Px.qbe_tv.src_effect_elidable.ref {H : Heap} {F_live : Locs} {live : (Pion.Array Bool)} {live' : _} {F_inst : Locs} {inst : _root_.qbe_tv.Inst} {inst' : _} (h_live : H.rep F_live live live') (h_inst : H.rep F_inst inst inst')  :
     Refines Γ H (_root_.qbe_tv.src_effect_elidable live inst) (Px.qbe_tv.src_effect_elidable live' inst') (Ok .none .none H) := by
   unfold _root_.qbe_tv.src_effect_elidable Px.qbe_tv.src_effect_elidable; prefine
+private theorem push_all_loop0_eq {n : Aeneas.Std.I32} {src out : Pion.Array _root_.qbe_tv.Fact}
+    (hn : Pion.Array.length src = Aeneas.Std.Result.ok n) :
+    _root_.qbe_tv.push_all_loop0 n src 0#i32 out = Aeneas.Std.Result.ok (n, Pion.Array.extend out src) := by
+  unfold _root_.qbe_tv.push_all_loop0 _root_.qbe_tv.push_all_loop0.body
+  exact push_loop_eq_extend hn
 theorem _root_.Px.qbe_tv.push_all.ref {H : Heap} {F_src : Locs} {src : (Pion.Array _root_.qbe_tv.Fact)} {src' : _} {F_out : Locs} {out : (Pion.Array _root_.qbe_tv.Fact)} {out' : _} (h_src : H.rep F_src src src') (h_out : H.rep F_out out out')  :
     Refines Γ H (_root_.qbe_tv.push_all src out) (Px.qbe_tv.push_all src' out') (Ok .none .none H) := by
-  unfold _root_.qbe_tv.push_all Px.qbe_tv.push_all; prefine
+  unfold _root_.qbe_tv.push_all Px.qbe_tv.push_all
+  obtain ⟨n, hn⟩ := len_ok_of_rep h_src
+  simp only [hn, Aeneas.Std.bind_ok, push_all_loop0_eq hn]
+  prefine
 theorem _root_.Px.qbe_tv.push_indep.ref {H : Heap} {F_m : Locs} {m : (Pion.Array Bool)} {m' : _} {F_src : Locs} {src : (Pion.Array _root_.qbe_tv.Fact)} {src' : _} {F_out : Locs} {out : (Pion.Array _root_.qbe_tv.Fact)} {out' : _} (h_m : H.rep F_m m m') (h_src : H.rep F_src src src') (h_out : H.rep F_out out out')  :
     Refines Γ H (_root_.qbe_tv.push_indep m src out) (Px.qbe_tv.push_indep m' src' out') (Ok .none .none H) := by
   unfold _root_.qbe_tv.push_indep Px.qbe_tv.push_indep; prefine
