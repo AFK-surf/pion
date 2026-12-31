@@ -26573,3 +26573,183 @@ test "map_string_with_capacity_prealloc" {
   assert_eq(ms.length(), 1024)
   assert_eq(mn.length() + mz.length() + mb.length(), 3)
 }
+
+///|
+test "perf: for-in empty map.keys() guards keys call without allocating" {
+  let src =
+    #|struct State { conns : Map[Int, Int] }
+    #|struct CustomKeys { vals : Array[Int] }
+    #|fn CustomKeys::keys(self : CustomKeys) -> Array[Int] { self.vals }
+    #|trait HasKeys { fn keys(self : Self) -> Array[Int] }
+    #|impl HasKeys for CustomKeys { fn keys(self : CustomKeys) -> Array[Int] { self.vals } }
+    #|pub fn sum_trait[T : HasKeys](x : T) -> Int {
+    #|  let mut s = 0
+    #|  for k in x.keys() { s = s + k }
+    #|  s
+    #|}
+    #|pub fn call_trait(c : CustomKeys) -> Int { sum_trait(c) }
+    #|pub fn sum_vmap(m : Map[Int, Int]) -> Int {
+    #|  let mut s = 0
+    #|  for k in m.keys() { s = s + k }
+    #|  s
+    #|}
+    #|pub fn sum_field(st : State) -> Int {
+    #|  let mut s = 0
+    #|  for k in st.conns.keys() { s = s + k }
+    #|  s
+    #|}
+    #|pub fn sum_smap(m : Map[String, Int]) -> Int {
+    #|  let mut s = 0
+    #|  for k in m.keys() { s = s + k.length() }
+    #|  s
+    #|}
+    #|pub fn sum_custom(c : CustomKeys) -> Int {
+    #|  let mut s = 0
+    #|  for k in c.keys() { s = s + k }
+    #|  s
+    #|}
+  let cr = check_source_files_full("for_map_keys", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let check_guarded = fn(name : String, keys_call : String) -> Unit {
+    let s0 = p18_find_from(ssa, "$pion_fn_" + name + "(", 0)
+    let e0 = p18_find_from(ssa, "\n}", s0)
+    assert_true(s0 >= 0 && e0 > s0, "missing " + name + ":\n" + ssa)
+    let body = slice_str(ssa, s0, e0)
+    let p_len = p18_find_from(body, "=l loadl ", 0)
+    let p_cmp = p18_find_from(body, " =w csgtw ", 0)
+    let p_jnz = p18_find_from(body, "jnz ", 0)
+    let p_keys = p18_find_from(body, keys_call, 0)
+    assert_true(p_len >= 0 && p_cmp > p_len && p_jnz > p_cmp && p_keys > p_jnz, name + " missing length guard before keys:\n" + body)
+    assert_true(!body.contains("call $pion_map_len("), name + " should inline Map::length:\n" + body)
+    assert_true(!body.contains("pion_panic_oob"), name + " should keep BCE:\n" + body)
+  }
+  check_guarded("sum_vmap", "call $pion_vmap_keys_")
+  check_guarded("sum_field", "call $pion_vmap_keys_")
+  check_guarded("sum_smap", "call $pion_map_keys(")
+  let c0 = p18_find_from(ssa, "$pion_fn_sum_custom(", 0)
+  let c1 = p18_find_from(ssa, "\n}", c0)
+  assert_true(c0 >= 0 && c1 > c0, ssa)
+  let cbody = slice_str(ssa, c0, c1)
+  assert_true(!cbody.contains("call $pion_map_keys(") && !cbody.contains("call $pion_vmap_keys_"), cbody)
+  let t0 = p18_find_from(ssa, "$pion_fn_sum_trait", 0)
+  let t1 = p18_find_from(ssa, "\n}", t0)
+  assert_true(t0 >= 0 && t1 > t0, "missing sum_trait:\n" + ssa)
+  let tbody = slice_str(ssa, t0, t1)
+  assert_true(!tbody.contains("call $pion_map_keys(") && !tbody.contains("call $pion_vmap_keys_"), tbody)
+  // Builtin Map cannot take a trait impl or be shadowed by a user struct; verify rejections.
+  let bad_map_impl =
+    #|trait HasKeys { fn keys(self : Self) -> Array[Int] }
+    #|impl HasKeys for Map[Int, Int] { fn keys(self : Map[Int, Int]) -> Array[Int] { [] } }
+    #|pub fn main() -> Int { 0 }
+  let cr_bad = check_source_files_full("for_map_keys_bad_impl", ["main.pion"], [bad_map_impl])
+  assert_true(check_result_to_json(cr_bad.diagnostics).contains("\"code\":\"E_TYPE_MISMATCH\""), check_result_to_json(cr_bad.diagnostics))
+  let bad_bare_impl =
+    #|trait HasKeys { fn keys(self : Self) -> Array[Int] }
+    #|impl HasKeys for Map { fn keys(self) -> Array[Int] { [] } }
+    #|pub fn main() -> Int { 0 }
+  let cr_bare = check_source_files_full("for_map_keys_bare_impl", ["main.pion"], [bad_bare_impl])
+  assert_true(check_result_to_json(cr_bare.diagnostics).contains("\"code\":\"E_TYPE_MISMATCH\""), check_result_to_json(cr_bare.diagnostics))
+  let bad_shadow_src =
+    #|trait HasKeys { fn keys(self : Self) -> Array[Int] }
+    #|struct Map { vals : Array[Int] }
+    #|pub fn main() -> Int { 0 }
+  let cr_sh = check_source_files_full("for_map_keys_shadow", ["main.pion"], [bad_shadow_src])
+  assert_true(check_result_to_json(cr_sh.diagnostics).contains("\"code\":\"E_DUP_DEF\""), check_result_to_json(cr_sh.diagnostics))
+  // Runtime semantics: empty, non-empty, mutation, index, break/continue/return, side effect once, nested loop.
+  let em : Map[Int, Int] = Map::new()
+  let esm : Map[String, Int] = Map::new()
+  let mut empty_iters = 0
+  for _ in em.keys() { empty_iters = empty_iters + 1 }
+  for _i, _k in esm.keys() { empty_iters = empty_iters + 1 }
+  assert_eq(empty_iters, 0)
+  let calls : Array[Int] = []
+  let get_map = fn(m : Map[Int, Int]) -> Map[Int, Int] { calls.push(1); m }
+  for _ in get_map(em).keys() { empty_iters = empty_iters + 1 }
+  assert_eq(calls.length(), 1)
+  assert_eq(empty_iters, 0)
+  let m : Map[Int, Int] = Map::new()
+  m.set(10, 1)
+  m.set(20, 2)
+  m.set(30, 3)
+  let mut idx_sum = 0
+  let mut key_sum = 0
+  for idx, k in get_map(m).keys() {
+    m.remove(k)
+    m.set(k + 100, idx)
+    idx_sum = idx_sum + idx
+    key_sum = key_sum + k
+  }
+  assert_eq(calls.length(), 2)
+  assert_eq(idx_sum, 3)
+  assert_eq(key_sum, 60)
+  assert_eq(m.length(), 3)
+  let find_gt = fn(mp : Map[Int, Int], lim : Int) -> Int {
+    for k in mp.keys() {
+      if k < lim { continue }
+      return k
+    }
+    -1
+  }
+  assert_eq(find_gt(m, 120), 120)
+  assert_eq(find_gt(m, 999), -1)
+  let mut outer = 0
+  let mut inner = 0
+  while outer < 2 {
+    for k in m.keys() {
+      if k >= 100 { inner = inner + 1; break }
+    }
+    outer = outer + 1
+  }
+  assert_eq(outer, 2)
+  assert_eq(inner, 2)
+  // Two-layer nested m1.keys() / m2.keys() (including empty maps).
+  let m1 : Map[Int, Int] = Map::new()
+  m1.set(1, 1)
+  m1.set(2, 2)
+  let m2 : Map[Int, Int] = Map::new()
+  m2.set(10, 1)
+  m2.set(20, 2)
+  m2.set(30, 3)
+  let mut pair_sum = 0
+  for k1 in m1.keys() {
+    for k2 in m2.keys() {
+      pair_sum = pair_sum + k1 * k2
+    }
+  }
+  assert_eq(pair_sum, 180)
+  let mut empty_pair = 0
+  for _ in em.keys() {
+    for _ in m2.keys() { empty_pair = empty_pair + 1 }
+  }
+  for _ in m1.keys() {
+    for _ in em.keys() { empty_pair = empty_pair + 1 }
+  }
+  assert_eq(empty_pair, 0)
+  // m.clear() inside loop preserves snapshot iteration over original keys.
+  let mc : Map[Int, Int] = Map::new()
+  mc.set(3, 1)
+  mc.set(5, 2)
+  mc.set(7, 3)
+  let mut clear_sum = 0
+  for k in mc.keys() {
+    mc.clear()
+    clear_sum = clear_sum + k
+  }
+  assert_eq(clear_sum, 15)
+  assert_eq(mc.length(), 0)
+  // Map[String, Int] keys loop with early return.
+  let sm : Map[String, Int] = Map::new()
+  sm.set("alpha", 1)
+  sm.set("beta", 2)
+  sm.set("gamma", 3)
+  let find_str = fn(mp : Map[String, Int], want : String) -> Int {
+    for k in mp.keys() {
+      if k == want { return k.length() }
+    }
+    -1
+  }
+  assert_eq(find_str(sm, "beta"), 4)
+  assert_eq(find_str(sm, "missing"), -1)
+  assert_eq(find_str(esm, "alpha"), -1)
+}
