@@ -870,3 +870,455 @@ test "pir_bce_diff: Array len invariance, outer dom guards, and monotonic cursor
   let fbi = pir_test_extract_fn_ssa(nat.ssa, "fn_neg_lomuto_bad_init(")
   assert_true(fbi.contains("\n@wh_vchk_") && fbi.contains("\n@wh_slow_") && fbi.contains("culel") && fbi.contains("pion_panic_oob"), "neg_lomuto_bad_init must guard w0<=iv0 via culel and keep @wh_slow:\n" + fbi)
 }
+
+///|
+test "pir_bce_diff and array_shift: k-hole shift, zero-RC !is_flat, and negative soundness" {
+  let src =
+    #|struct RcItem { k : String; v : Int }
+    #|struct MutCnt { mut n : Int }
+    #|struct ArrHolder { xs : Array[String] }
+    #|val struct ValRcItem { k : String; v : Int }
+    #|let G_STRS : Array[String] = ["x"]
+    #|fn cmp_u64(a : UInt64, b : UInt64) -> Int { (a > b).to_int() - (a < b).to_int() }
+    #|fn cmp_str(a : String, b : String) -> Int { if a == b { 0 } else if a < b { -1 } else { 1 } }
+    #|fn cmp_str_big(a : String, b : String) -> Int {
+    #|  let la = a.length(); let lb = b.length()
+    #|  if la == 0 && lb == 0 { return 0 }
+    #|  if a == b { return 0 }
+    #|  let mut c = 0
+    #|  let m = if la < lb { la } else { lb }
+    #|  let mut p = 0
+    #|  while p < m {
+    #|    let ba = a.code_unit_at(p); let bb = b.code_unit_at(p)
+    #|    if ba != bb { c = if ba < bb { -1 } else { 1 }; break }
+    #|    p = p + 1
+    #|  }
+    #|  if c != 0 { c } else if la < lb { -1 } else if la > lb { 1 } else { 0 }
+    #|}
+    #|fn cmp_rc_big(a : RcItem, b : RcItem) -> Int {
+    #|  let c = cmp_str_big(a.k, b.k)
+    #|  if c != 0 { c } else { (a.v > b.v).to_int() - (a.v < b.v).to_int() }
+    #|}
+    #|fn cmp_vrc_big(a : ValRcItem, b : ValRcItem) -> Int {
+    #|  let c = cmp_str_big(a.k, b.k)
+    #|  if c != 0 { c } else { (a.v > b.v).to_int() - (a.v < b.v).to_int() }
+    #|}
+    #|fn cmp_str_global(a : String, b : String) -> Int {
+    #|  let g0 = G_STRS[0]
+    #|  if a == g0 { -1 } else if b == g0 { 1 } else { cmp_str_big(a, b) }
+    #|}
+    #|fn cmp_holder_arr(a : ArrHolder, b : ArrHolder) -> Int {
+    #|  if a.xs.length() == 0 || b.xs.length() == 0 { return 0 }
+    #|  cmp_str_big(a.xs[0], b.xs[0])
+    #|}
+    #|fn cmp_str_ret_rc(a : String, b : String) -> String { if a < b { a } else { b } }
+    #|fn cmp_mut_cnt(a : String, b : String, c : MutCnt) -> Int { c.n = c.n + 1; cmp_str_big(a, b) }
+    #|fn cmp_str_into(into a : String, b : String) -> Int {
+    #|  let mut s = 0; let mut p = 0
+    #|  while p < a.length() { s = s + a.code_unit_at(p); p = p + 1 }
+    #|  while p < b.length() { s = s + b.code_unit_at(p); p = p + 1 }
+    #|  let c = cmp_str_big(a, b)
+    #|  if c != 0 { c } else { s & 1 }
+    #|}
+    #|fn cmp_str_into_key(a : String, into b : String) -> Int {
+    #|  let mut s = 0; let mut p = 0
+    #|  while p < b.length() { s = s + b.code_unit_at(p); p = p + 1 }
+    #|  while p < a.length() { s = s + a.code_unit_at(p); p = p + 1 }
+    #|  let c = cmp_str_big(a, b)
+    #|  if c != 0 { c } else { s & 1 }
+    #|}
+    #|fn cmp_str_clo(a : String, b : String) -> Int {
+    #|  let f = fn(x : String) -> Int { x.length() }
+    #|  let c = f(a) - f(b)
+    #|  if c != 0 { c } else { cmp_str_big(a, b) }
+    #|}
+    #|pub fn u64_shift_v1(a : Array[UInt64], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]
+    #|    let mut j = i - 1
+    #|    while j >= lo && cmp_u64(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn u64_shift_pair(a : Array[UInt64], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i + 1 < hi {
+    #|    if cmp_u64(a[i], a[i + 1]) < 0 { a.swap(i, i + 1) }
+    #|    let a1 = a[i]; let a2 = a[i + 1]
+    #|    let mut j = i - 1
+    #|    while j >= lo && cmp_u64(a[j], a1) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a1
+    #|    while j >= lo && cmp_u64(a[j], a2) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a2
+    #|    i = i + 2
+    #|  }
+    #|}
+    #|pub fn str_shift_v1(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn str_shift_pair(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i + 1 < hi {
+    #|    let a1 = a[i]; let a2 = a[i + 1]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(a[j], a1) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a1
+    #|    while j >= lo && cmp_str_big(a[j], a2) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a2
+    #|    i = i + 2
+    #|  }
+    #|}
+    #|pub fn str_shift_k3(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo
+    #|  while i + 2 < hi {
+    #|    let a1 = a[i]; let a2 = a[i + 1]; let a3 = a[i + 2]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(a[j], a1) > 0 { a[j + 3] = a[j]; j = j - 1 }
+    #|    a[j + 3] = a1
+    #|    while j >= lo && cmp_str_big(a[j], a2) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a2
+    #|    while j >= lo && cmp_str_big(a[j], a3) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a3
+    #|    i = i + 3
+    #|  }
+    #|}
+    #|pub fn rc_shift_v1(a : Array[RcItem], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_rc_big(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn rc_shift_pair(a : Array[RcItem], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i + 1 < hi {
+    #|    let a1 = a[i]; let a2 = a[i + 1]; let mut j = i - 1
+    #|    while j >= lo && cmp_rc_big(a[j], a1) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a1
+    #|    while j >= lo && cmp_rc_big(a[j], a2) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a2
+    #|    i = i + 2
+    #|  }
+    #|}
+    #|pub fn vrc_shift_v1(a : Array[ValRcItem], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_vrc_big(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn vrc_shift_pair(a : Array[ValRcItem], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i + 1 < hi {
+    #|    let a1 = a[i]; let a2 = a[i + 1]; let mut j = i - 1
+    #|    while j >= lo && cmp_vrc_big(a[j], a1) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a1
+    #|    while j >= lo && cmp_vrc_big(a[j], a2) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a2
+    #|    i = i + 2
+    #|  }
+    #|}
+    #|pub fn neg_shift_global_cmp(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_global(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_shift_arr_read(a : Array[ArrHolder], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_holder_arr(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_shift_other_arr(a : Array[String], b : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() || hi > b.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(b[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_shift_mut_field(a : Array[String], c : MutCnt, lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_mut_cnt(a[j], key, c) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_shift_ret_rc(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_ret_rc(a[j], key).length() > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_shift_into_param(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_into(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_shift_into_key(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_into_key(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_shift_closure_cmp(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_clo(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_shift_key_alive(a : Array[String], lo : Int, hi : Int) -> String {
+    #|  if lo < 0 || hi > a.length() { return "" }
+    #|  let mut last = ""
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key; last = key; i = i + 1
+    #|  }
+    #|  last
+    #|}
+    #|pub fn neg_shift_bad_order(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i + 1 < hi {
+    #|    let a1 = a[i]; let a2 = a[i + 1]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(a[j], a1) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a1
+    #|    while j >= lo && cmp_str_big(a[j], a2) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a2; i = i + 2
+    #|  }
+    #|}
+    #|pub fn neg_shift_dup_key(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i + 1 < hi {
+    #|    let a1 = a[i]; let a2 = a[i + 1]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(a[j], a1) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a1
+    #|    while j >= lo && cmp_str_big(a[j], a2) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a1; i = i + 2
+    #|  }
+    #|}
+    #|pub fn neg_shift_swapped_esc(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i + 1 < hi {
+    #|    let a1 = a[i]; let a2 = a[i + 1]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(a[j], a2) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a2
+    #|    while j >= lo && cmp_str_ret_rc(a[j], a1).length() > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a1; i = i + 2
+    #|  }
+    #|}
+    #|pub fn neg_shift_gap_off(a : Array[String], lo : Int, hi : Int) -> Unit {
+    #|  if lo < 0 || hi > a.length() { return }
+    #|  let mut i = lo + 1
+    #|  while i + 2 < hi {
+    #|    let a1 = a[i]; let a2 = a[i + 2]; let mut j = i - 1
+    #|    while j >= lo && cmp_str_big(a[j], a1) > 0 { a[j + 2] = a[j]; j = j - 1 }
+    #|    a[j + 2] = a1
+    #|    while j >= lo && cmp_str_big(a[j], a2) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = a2; i = i + 3
+    #|  }
+    #|}
+    #|pub fn neg_bce_loop_mut_lo(a : Array[UInt64], lo_in : Int, hi : Int) -> Unit {
+    #|  if lo_in < 0 || hi > a.length() { return }
+    #|  let mut lo = lo_in
+    #|  let mut i = lo + 1
+    #|  while i < hi {
+    #|    let key = a[i]; let mut j = i - 1
+    #|    while j >= lo && cmp_u64(a[j], key) > 0 { a[j + 1] = a[j]; j = j - 1 }
+    #|    a[j + 1] = key
+    #|    while j >= lo && cmp_u64(a[j], key) < 0 { lo = lo - 1; j = j - 1 }
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_bce_i32_min_sub(a : Array[UInt64], i : Int) -> Int {
+    #|  let mut j = i - 1
+    #|  let mut s = 0
+    #|  while j >= 0 && j < a.length() { s = s + 1; j = j - 1 }
+    #|  s
+    #|}
+    #|pub fn p01_dup_lo(arr : Array[String], i : Int, go : Bool) -> Unit {
+    #|  let mut lo = -2
+    #|  if go {
+    #|    lo = lo + 1
+    #|    let key = arr[i]
+    #|    let mut j = i - 1
+    #|    while j >= lo && key < arr[j] { arr[j + 1] = arr[j]; j = j - 1 }
+    #|    arr[j + 1] = key
+    #|  }
+    #|}
+    #|pub fn vrc_shift_scalar_w(xs : Array[ValRcItem], w : Array[Int]) -> Unit {
+    #|  let mut i = 1
+    #|  while i < xs.length() {
+    #|    let key = xs[i]
+    #|    let mut j = i - 1
+    #|    while j >= 0 && w[key.v] < w[xs[j].v] { xs[j + 1] = xs[j]; j = j - 1 }
+    #|    xs[j + 1] = key
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn rc_shift_scalar_w(xs : Array[RcItem], w : Array[Int]) -> Unit {
+    #|  let mut i = 1
+    #|  while i < xs.length() {
+    #|    let key = xs[i]
+    #|    let mut j = i - 1
+    #|    while j >= 0 && w[key.v] < w[xs[j].v] { xs[j + 1] = xs[j]; j = j - 1 }
+    #|    xs[j + 1] = key
+    #|    i = i + 1
+    #|  }
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("shift_k", ["shift_k.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  qbe_set_pir_enabled(prev)
+
+  for name in ["u64_shift_v1", "u64_shift_pair"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("\n@wh_fast_") && !f.contains("\n@wh_slow_") && !f.contains("\n@wh_vchk_"), name + " must be static_proven:\n" + f)
+    let mut pos = 0
+    while true {
+      let rest = f.slice(pos, f.length())
+      let fi = rest.index_of("\n@wh_fe_")
+      if fi < 0 { break }
+      let sub = rest.slice(fi + 1, rest.length())
+      let ei = sub.index_of("\n@wh_e_")
+      let loop_txt = if ei >= 0 { sub.slice(0, ei) } else { sub }
+      assert_true(!loop_txt.contains("pion_panic_oob"), name + " inner loop must have 0 OOB:\n" + loop_txt)
+      pos = pos + fi + 1 + (if ei >= 0 { ei + 1 } else { sub.length() })
+    }
+  }
+  for name in ["str_shift_v1", "str_shift_pair", "str_shift_k3", "rc_shift_v1", "rc_shift_pair", "vrc_shift_v1", "vrc_shift_pair"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("\n@sh_b_") && f.contains("\n@sh_c_") && f.contains("\n@sh_e_"), name + " must emit @sh_ zero-RC shift:\n" + f)
+    let mut pos = 0
+    let mut n_sh = 0
+    while true {
+      let rest = f.slice(pos, f.length())
+      let si = rest.index_of("\n@sh_c_")
+      if si < 0 { break }
+      let sub = rest.slice(si + 1, rest.length())
+      let ei = sub.index_of("\n@sh_e_")
+      let loop_txt = if ei >= 0 { sub.slice(0, ei) } else { sub }
+      assert_true(!loop_txt.contains("pion_panic_oob"), name + " @sh_ loop must have 0 OOB:\n" + loop_txt)
+      assert_true(!loop_txt.contains("pion_rc_inc") && !loop_txt.contains("pion_rc_dec") && !loop_txt.contains("_rci_nz_") && !loop_txt.contains("_rcd_nz_"), name + " @sh_ loop must have 0 RC:\n" + loop_txt)
+      n_sh = n_sh + 1
+      pos = pos + si + 1 + (if ei >= 0 { ei + 1 } else { sub.length() })
+    }
+    let want = if name == "str_shift_k3" { 3 } else if name.ends_with("_pair") { 2 } else { 1 }
+    assert_eq(n_sh, want)
+  }
+  for name in ["neg_shift_global_cmp", "neg_shift_arr_read", "neg_shift_other_arr", "neg_shift_mut_field", "neg_shift_ret_rc", "neg_shift_into_param", "neg_shift_into_key", "neg_shift_closure_cmp", "neg_shift_key_alive", "neg_shift_bad_order", "neg_shift_dup_key", "neg_shift_swapped_esc", "neg_shift_gap_off"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(!f.contains("\n@sh_b_"), name + " must fail closed (no @sh_b_):\n" + f)
+  }
+  let fml = pir_test_extract_fn_ssa(nat.ssa, "fn_neg_bce_loop_mut_lo(")
+  assert_true(!fml.contains("\n@wh_fast_") || fml.contains("\n@wh_slow_"), "neg_bce_loop_mut_lo must not be static_proven:\n" + fml)
+  let fmin = pir_test_extract_fn_ssa(nat.ssa, "fn_neg_bce_i32_min_sub(")
+  assert_true(!fmin.contains("\n@wh_fast_") || fmin.contains("\n@wh_slow_"), "neg_bce_i32_min_sub must not be static_proven:\n" + fmin)
+  let fdup = pir_test_extract_fn_ssa(nat.ssa, "fn_p01_dup_lo(")
+  assert_true(fdup.contains("pion_panic_oob"), "p01_dup_lo must keep bounds check:\n" + fdup)
+  let fdup_sh = fdup.index_of("\n@sh_b_")
+  if fdup_sh >= 0 {
+    let fdup_e = fdup.slice(fdup_sh, fdup.length())
+    let fdup_end = fdup_e.index_of("\n@sh_e_")
+    let fdup_body = if fdup_end >= 0 { fdup_e.slice(0, fdup_end) } else { fdup_e }
+    assert_true(fdup_body.contains("pion_panic_oob"), "p01_dup_lo @sh_b_ body must keep bounds check:\n" + fdup_body)
+  } else {
+    assert_true(!fdup.contains("\n@wh_fast_") || fdup.contains("\n@wh_slow_"), "p01_dup_lo must not be static_proven:\n" + fdup)
+  }
+  for name in ["vrc_shift_scalar_w", "rc_shift_scalar_w"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("\n@sh_b_") && f.contains("\n@sh_c_") && f.contains("\n@sh_e_"), name + " must emit @sh_ zero-RC shift:\n" + f)
+    let si = f.index_of("\n@sh_c_")
+    let sub = f.slice(si + 1, f.length())
+    let ei = sub.index_of("\n@sh_e_")
+    let loop_txt = if ei >= 0 { sub.slice(0, ei) } else { sub }
+    assert_true(!loop_txt.contains("pion_rc_inc") && !loop_txt.contains("pion_rc_dec") && !loop_txt.contains("_rci_nz_") && !loop_txt.contains("_rcd_nz_"), name + " @sh_ loop must have 0 RC:\n" + loop_txt)
+  }
+
+  // Direct check: `i >= 0 => j = i - 1` must NOT prove `j >= 0` (allows `i = 0 => j = -1`).
+  // Also `i = INT_MIN => i - 1` subtraction wraparound must NOT link `j` to `i - 1`.
+  let dg = pir_bce_diff_new()
+  let i_n = pir_bce_diff_node(dg, "i")
+  let j_n = pir_bce_diff_node(dg, "j")
+  assert_true(pir_bce_diff_edge(dg, i_n, 0, 0L), "i>=0")
+  assert_true(pir_bce_diff_edge(dg, i_n, j_n, -1L) && pir_bce_diff_edge(dg, j_n, i_n, 1L), "j=i-1")
+  assert_true(pir_bce_diff_shortest(dg.facts, dg.num_nodes, j_n, 0, 0L) is None, "i=0 => j=-1 must NOT prove j>=0")
+  let empty = LBlock::{ stmts: [], tail: None }
+  let lf = LFnDef::{ key: "d", pkg: "shift_k", params: [], ret_ty: TUnit, body: empty, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None }
+  let g2 = qbe_new(cr.tc, false, false)
+  let pe2 = pir_new_emit(g2, pir_lg_new(g2.tc, false), lf, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  let gd0 = [PirBceGuard::{ arr: "a", base: "", scale: 1L, offset: 0L, width: 1L, key: "a:0" }]
+  let ret_b = LBlock::{ stmts: [LSReturn(l_unit())], tail: None }
+  let wrap_sub : Array[LStmt] = [
+    LSIf(LBin(">=", LVar("i", TInt), LVar("al", TInt), TBool), ret_b, empty, "", TUnit),
+    LSLet("j", TInt, LBin("-", LVar("i", TInt), LLit("int", "1", TInt), TInt)),
+    LSIf(LBin("<", LVar("j", TInt), LLit("int", "0", TInt), TBool), ret_b, empty, "", TUnit),
+    LSLet("k", TInt, LLit("int", "0", TInt)),
+  ]
+  let wrap_sub_full : Array[LStmt] = [LSCall("al", TInt, CBuiltin("Pion.Array.length"), [AVal(LVar("a", TArray(TInt)))], [], false, EMPTY_SPAN)]
+  wrap_sub_full.extend(wrap_sub)
+  assert_true(!pir_bce_diff_prove_loop(pe2, wrap_sub_full, wrap_sub_full.length(), "k", false, true, 0L, 0L, 1L, false, 0L, "j", "", gd0), "INT_MIN i-1 wraparound must fail closed")
+  let wrap_add_full : Array[LStmt] = [
+    LSCall("al", TInt, CBuiltin("Pion.Array.length"), [AVal(LVar("a", TArray(TInt)))], [], false, EMPTY_SPAN),
+    LSIf(LBin("<", LVar("i", TInt), LLit("int", "0", TInt), TBool), ret_b, empty, "", TUnit),
+    LSLet("j", TInt, LBin("+", LVar("i", TInt), LLit("int", "1", TInt), TInt)),
+    LSIf(LBin(">=", LVar("j", TInt), LVar("al", TInt), TBool), ret_b, empty, "", TUnit),
+    LSLet("k", TInt, LLit("int", "0", TInt)),
+  ]
+  assert_true(!pir_bce_diff_prove_loop(pe2, wrap_add_full, wrap_add_full.length(), "k", false, false, 0L, 0L, 1L, false, 0L, "i", "", gd0), "INT_MAX i+1 wraparound must fail closed")
+  // Control: adding `i >= 0` makes `i - 1` safe against underflow, and `i < al` makes `i + 1` safe against overflow.
+  let safe_sub : Array[LStmt] = [
+    LSCall("al", TInt, CBuiltin("Pion.Array.length"), [AVal(LVar("a", TArray(TInt)))], [], false, EMPTY_SPAN),
+    LSIf(LBin("<", LVar("i", TInt), LLit("int", "0", TInt), TBool), ret_b, empty, "", TUnit),
+    LSIf(LBin(">=", LVar("i", TInt), LVar("al", TInt), TBool), ret_b, empty, "", TUnit),
+    LSLet("j", TInt, LBin("-", LVar("i", TInt), LLit("int", "1", TInt), TInt)),
+    LSIf(LBin("<", LVar("j", TInt), LLit("int", "0", TInt), TBool), ret_b, empty, "", TUnit),
+    LSLet("k", TInt, LLit("int", "0", TInt)),
+  ]
+  assert_true(pir_bce_diff_prove_loop(pe2, safe_sub, safe_sub.length(), "k", false, true, 0L, 0L, 1L, false, 0L, "j", "", gd0), "guarded i-1 control must prove")
+}

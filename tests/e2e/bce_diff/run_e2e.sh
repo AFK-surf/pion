@@ -605,4 +605,39 @@ for c in p0_1a p0_1b p0_1c p0_1d p0_1e p0_1f p0_2a p0_2b p0_2c p0_3a p0_3b p0_3c
   fi
 done
 echo "5. 15 guard-match/ecb/cursor P0 regressions panicked with OOB + 3 cursor controls passed -> OK"
+cat > "$TMP_DIR/p01_dup_lo.pion" <<'EOF'
+fn ins(arr : Array[String], i : Int, go : Bool, lo0 : Int) -> Unit {
+  let mut lo = -2
+  if go {
+    lo = lo + 1
+    let key = arr[i]
+    let mut j = i - 1
+    while j >= lo && key < arr[j] {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+    arr[j + 1] = key
+  }
+}
+pub fn main(world : World) -> Int {
+  let xs : Array[String] = []
+  let mut k = 0
+  while k < 8 { xs.push("s" + (90 - k).to_string()); k = k + 1 }
+  ins(xs, 7, true, 0)
+  for x in xs { io_println(world, x) }
+  0
+}
+EOF
+"$PIONC" build -o "$TMP_DIR/p01_dup_lo_dev" "$TMP_DIR/p01_dup_lo.pion"
+"$PIONC" build --release -o "$TMP_DIR/p01_dup_lo_rel" "$TMP_DIR/p01_dup_lo.pion"
+for bin in "$TMP_DIR/p01_dup_lo_dev" "$TMP_DIR/p01_dup_lo_rel"; do
+  set +e
+  err="$("$bin" 2>&1)"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] || ! printf '%s' "$err" | grep -qF "index -1 out of bounds (len 8)"; then
+    fail "$bin: rc=$rc output='$err' (want non-zero 'index -1 out of bounds (len 8)')"
+  fi
+done
+echo "6. p01_dup_lo trapped with 'index -1 out of bounds (len 8)' in dev & release -> OK"
 echo "=== bce_diff: ALL PASSED ==="
