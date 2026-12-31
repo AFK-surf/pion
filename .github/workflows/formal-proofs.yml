@@ -453,6 +453,7 @@ jobs:
           restore-keys: lean-pion-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap/pionc-seed.ssa.gz', 'vendor/qbe/**', 'runtime/**') }}-
 
       - name: Build the candidate extractor and run the proofs
+        id: run-proofs
         if: steps.changes.outputs.run == 'true'
         env:
           LEAN_SEED_CACHE_HIT: ${{ steps.lean-seed.outputs.cache-hit }}
@@ -600,18 +601,41 @@ jobs:
           key: ${{ steps.lean-seed.outputs.cache-primary-key }}
 
       - name: Collect the warmed Lean build cache
-        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-build.outputs.cache-hit != 'true'
+        if: always() && github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-build.outputs.cache-hit != 'true'
+        id: lean-build-collect
+        env:
+          RUN_OUTCOME: ${{ steps.run-proofs.outcome }}
+          PRIMARY_KEY: ${{ steps.lean-build.outputs.cache-primary-key }}
         run: |
+          if [ -z "${LEAN_WORK:-}" ] || [ -z "$PRIMARY_KEY" ] || [ ! -d "$LEAN_WORK/proj/.lake/build" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUN_OUTCOME" != "success" ] && [ ! -f "$LEAN_WORK/build.log" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$(find "$LEAN_WORK/proj/.lake/build" -type f -name '*.olean' -print -quit 2>/dev/null)" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           rm -rf "$RUNNER_TEMP/lean-build"
           mv "$LEAN_WORK/proj/.lake/build" "$RUNNER_TEMP/lean-build"
-          find "$RUNNER_TEMP/lean-build" -type f -name '*.setup.json' -delete
+          find "$RUNNER_TEMP/lean-build" -type f \( -name '*.setup.json' -o -name '*.tmp' -o \( \( -name '*.olean*' -o -name '*.ir' -o -name '*.ilean' -o -name '*.trace' \) -size 0 \) \) -delete
+          if [ "$RUN_OUTCOME" = "success" ]; then
+            save_key="$PRIMARY_KEY"
+          else
+            save_key="${PRIMARY_KEY}-partial-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "key=$save_key" >> "$GITHUB_OUTPUT"
 
       - name: Save Lean build cache
-        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-build.outputs.cache-hit != 'true'
+        if: always() && github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-build.outputs.cache-hit != 'true' && steps.lean-build-collect.outputs.ready == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/lean-build
-          key: ${{ steps.lean-build.outputs.cache-primary-key }}
+          key: ${{ steps.lean-build-collect.outputs.key }}
 
       - name: Save Pion build cache
         if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.pion-cas.outputs.cache-hit != 'true'
