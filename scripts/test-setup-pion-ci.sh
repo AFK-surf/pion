@@ -4039,10 +4039,22 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
         with open(os.path.join(os.path.dirname(SCRIPT), "action.yml"), encoding="utf-8") as f:
             action = f.read()
         inputs = action.partition("\ninputs:\n")[2].partition("\noutputs:")[0]
-        refresh = inputs.partition("\n  refresh-hours:\n")[2]
-        check("refresh.action.default", re.match(r'(?:    .*\n)*?    default: "24"\n', refresh))
         step = action.partition("    - name: Compute Pion cache keys\n")[2].partition("\n    - name:")[0]
         env_lines = step.partition("      env:\n")[2].partition("      run:")[0].splitlines()
+        save_step = action.partition("    - name: Plan and pack Pion cache save\n")[2].partition("\n    - name:")[0]
+        save_env_lines = save_step.partition("      env:\n")[2].partition("      run:")[0].splitlines()
+        for in_name, env_var, eff_default in (
+            ("prefix", "PION_SETUP_IN_PREFIX", "pion"),
+            ("refresh-hours", "PION_SETUP_IN_REFRESH_HOURS", "24"),
+            ("locks", "PION_SETUP_IN_LOCKS", "**/pion.lock"),
+        ):
+            blk = re.split(r"\n  (?=\S)", inputs.partition(f"\n  {in_name}:\n")[2], maxsplit=1)[0]
+            check(f"inherit.action.default.{in_name}", re.match(r'(?:    .*\n)*?    default: ""\n', blk + "\n"), blk)
+            check(f"inherit.action.desc.{in_name}", eff_default in blk and "inherits" in blk, blk)
+            check(f"inherit.action.restore_env.{in_name}", f"        {env_var}: ${{{{ inputs.{in_name} }}}}" in env_lines)
+            check(f"inherit.action.save_env.{in_name}", f"        {env_var}: ${{{{ inputs.{in_name} }}}}" in save_env_lines)
+        refresh = inputs.partition("\n  refresh-hours:\n")[2]
+        check("refresh.action.default", re.match(r'(?:    .*\n)*?    default: ""\n', refresh))
         check("refresh.action.env", "        PION_SETUP_IN_REFRESH_HOURS: ${{ inputs.refresh-hours }}" in env_lines)
 
         midnight = 1796860800  # 2026-12-10 00:00:00 UTC
@@ -4110,6 +4122,109 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             saved = Run(tmp, "save", env)
             check(f"refresh.save.hit_{hit}", saved.proc.returncode == 0 and saved.out.get("save-cas") == expected
                   and saved.out.get("cas-key") == key, (saved.out, saved.log))
+        check("refresh.restore_env_exported", current.genv_kv.get("PION_SETUP_REFRESH_HOURS") == "4", current.genv_kv)
+
+        # Save with pion-id inherits refresh-hours, prefix and locks from restore (including empty lock set),
+        # and still allows explicit overrides.
+        rev_inh = "3" * 40
+        inh_ws = tempfile.mkdtemp(dir=tmp, prefix="inh-ws-")
+        write(os.path.join(inh_ws, "pion.lock"), b"root-lock\n")
+        write(os.path.join(inh_ws, "alt", "custom.lock"), b"alt-lock\n")
+        for label, lock_in in (("custom_lock", "alt/custom.lock"), ("no_locks", "none")):
+            inh_cas = os.path.join(tmp, f"inh-cas-{label}")
+            inh_git = os.path.join(tmp, f"inh-git-{label}")
+            write(os.path.join(inh_cas, "ssa/unit.ssa"))
+            r_inh = restore(
+                tmp, inh_ws,
+                {
+                    "pion-id": rev_inh,
+                    "slot": "linux",
+                    "cc": "none",
+                    "prefix": "custom",
+                    "refresh-hours": "6",
+                    "locks": lock_in,
+                    "cas-dir": inh_cas,
+                    "git-dir": inh_git,
+                },
+                PION_SETUP_UTC_DAY="",
+                PION_SETUP_NOW=str(midnight + 14400),
+            )
+            check(
+                f"inherit.restore.{label}",
+                r_inh.proc.returncode == 0
+                and r_inh.genv_kv.get("PION_SETUP_REFRESH_HOURS") == "6"
+                and r_inh.genv_kv.get("PION_SETUP_PREFIX") == "custom"
+                and r_inh.out.get("cas-key", "").startswith("custom-cas-linux-")
+                and r_inh.out.get("cas-key", "").endswith(f"-{DAY}-h00"),
+                (r_inh.out, r_inh.genv_kv, r_inh.log),
+            )
+            want_locks = "alt/custom.lock" if lock_in != "none" else ""
+            check(f"inherit.restore_locks.{label}", r_inh.genv_kv.get("PION_SETUP_LOCKS") == want_locks, r_inh.genv_kv)
+            for hit, expected in (("true", "false"), ("false", "true")):
+                s_inh = Run(
+                    tmp, "save",
+                    save_env(
+                        r_inh,
+                        _CWD=inh_ws,
+                        PION_SETUP_CAS_HIT=hit,
+                        PION_SETUP_GIT_HIT="true",
+                        PION_SETUP_UTC_DAY="",
+                        JOB_START_EPOCH=str(midnight + 14400),
+                        PION_SETUP_NOW=str(midnight + 14460),
+                    ),
+                    {"pion-id": rev_inh},
+                )
+                check(
+                    f"inherit.save.{label}.hit_{hit}",
+                    s_inh.proc.returncode == 0
+                    and s_inh.out.get("save-cas") == expected
+                    and s_inh.out.get("cas-key") == r_inh.out.get("cas-key")
+                    and s_inh.out.get("git-key") == r_inh.out.get("git-key"),
+                    (s_inh.out, r_inh.out, s_inh.log),
+                )
+            # Explicit override on save wins over inherited refresh-hours (04:00 UTC: 6h -> -h00, 4h -> -h04).
+            s_ov = Run(
+                tmp, "save",
+                save_env(
+                    r_inh,
+                    _CWD=inh_ws,
+                    PION_SETUP_CAS_HIT="true",
+                    PION_SETUP_GIT_HIT="true",
+                    PION_SETUP_UTC_DAY="",
+                    JOB_START_EPOCH=str(midnight + 14400),
+                    PION_SETUP_NOW=str(midnight + 14460),
+                ),
+                {"pion-id": rev_inh, "refresh-hours": "4"},
+            )
+            check(
+                f"inherit.save_override_refresh.{label}",
+                s_ov.proc.returncode == 0
+                and s_ov.out.get("save-cas") == "true"
+                and s_ov.out.get("cas-key", "").endswith(f"-{DAY}-h04")
+                and s_ov.out.get("cas-key", "").startswith("custom-cas-linux-")
+                and s_ov.out.get("git-key") == r_inh.out.get("git-key"),
+                (s_ov.out, r_inh.out, s_ov.log),
+            )
+            # Invalid inherited PION_SETUP_REFRESH_HOURS fails cleanly instead of silently defaulting to 24.
+            s_bad_inh = Run(
+                tmp, "save",
+                save_env(
+                    r_inh,
+                    _CWD=inh_ws,
+                    PION_SETUP_REFRESH_HOURS="5",
+                    PION_SETUP_UTC_DAY="",
+                    JOB_START_EPOCH=str(midnight + 14400),
+                    PION_SETUP_NOW=str(midnight + 14460),
+                ),
+                {"pion-id": rev_inh},
+            )
+            check(
+                f"inherit.invalid_env_refresh.{label}",
+                s_bad_inh.proc.returncode == 1
+                and "Traceback" not in s_bad_inh.log
+                and "::error title=setup-pion::refresh-hours must divide 24" in s_bad_inh.log,
+                s_bad_inh.log,
+            )
 
     def sec_6():
         ws6 = make_ws("ws-6")
@@ -4519,6 +4634,18 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
         }
         s_pw = Run(tmp, "save", pw_env, {"pion-rev": rev_new, "slot": "linux", "cc": "none", "locks": "**/pion.lock", "cas-dir": pw_cas, "git-dir": pw_git})
         check("prewarm.standalone_save_matches_pr", s_pw.proc.returncode == 0 and s_pw.out.get("save-cas") == "true" and s_pw.out.get("cas-key") == r_pr.out.get("cas-key") and s_pw.out.get("git-key") == r_pr.out.get("git-key"), (s_pw.out, s_pw.log, r_pr.out))
+        # Standalone pre-warm save with prefix, refresh-hours and locks omitted still defaults to pion / 24 / **/pion.lock.
+        s_pw_def = Run(tmp, "save", pw_env, {"pion-rev": rev_new, "slot": "linux", "cc": "none", "cas-dir": pw_cas, "git-dir": pw_git})
+        check(
+            "prewarm.standalone_save_defaults_without_restore",
+            s_pw_def.proc.returncode == 0
+            and s_pw_def.out.get("save-cas") == "true"
+            and s_pw_def.out.get("cas-key") == r_pr.out.get("cas-key")
+            and s_pw_def.out.get("cas-key", "").endswith(f"-{DAY}")
+            and s_pw_def.out.get("git-key") == r_pr.out.get("git-key")
+            and s_pw_def.out.get("cas-key", "").startswith("pion-cas-linux-"),
+            (s_pw_def.out, s_pw_def.log, r_pr.out),
+        )
         # Re-keying after restoring old rev (even on exact hit for old rev) still saves the new rev
         r_old, cas_rk, git_rk = restore_for_save(os.path.join(tmp, "s12-rekey"), pionc=old_pionc)
         r_old2 = restore(tmp, ws, {"pion-rev": rev_old, "slot": "linux", "cc": "none", "cas-dir": cas_rk, "git-dir": git_rk})

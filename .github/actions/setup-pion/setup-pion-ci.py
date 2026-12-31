@@ -346,14 +346,14 @@ def cc_abi(cc: str) -> str:
     return sha256_hex("\n".join(parts).encode())[:16]
 
 
-def parse_refresh_hours() -> int:
-    raw = inp("refresh-hours", "24")
+def parse_refresh_hours(fallback: str = "24") -> int:
+    raw = inp("refresh-hours") or fallback.strip() or "24"
     if not re.fullmatch(r"[0-9]+", raw) or int(raw) not in (1, 2, 3, 4, 6, 8, 12, 24):
         raise SetupError(f"refresh-hours must divide 24 (1, 2, 3, 4, 6, 8, 12 or 24), got {raw!a}")
     return int(raw)
 
 
-def utc_bucket() -> str:
+def utc_bucket(refresh_hours=None) -> str:
     now_raw = env("PION_SETUP_NOW").strip()
     if now_raw and not re.fullmatch(r"[0-9]+", now_raw):
         raise SetupError(f"PION_SETUP_NOW must be a Unix timestamp, got {now_raw!a}")
@@ -367,21 +367,21 @@ def utc_bucket() -> str:
             raise SetupError(f"PION_SETUP_UTC_DAY must be YYYY-MM-DD, got {day!a}")
     else:
         day = time.strftime("%Y-%m-%d", tm)
-    hours = parse_refresh_hours()
+    hours = parse_refresh_hours() if refresh_hours is None else refresh_hours
     if hours == 24:
         return day
     bucket_h = (tm.tm_hour // hours) * hours
     return f"{day}-h{bucket_h:02d}"
 
 
-def finish_keys(prefix: str, base: dict, git_cache: bool = True) -> dict:
+def finish_keys(prefix: str, base: dict, git_cache: bool = True, refresh_hours=None) -> dict:
     """CAS: one snapshot per lock state per UTC bucket (daily by default), restored by the exact lock
     prefix first, then by the toolchain prefix. Git: one snapshot per lock state (empty when
     git_cache is False)."""
     git_prefix = f"{prefix}-git-{base['os_arch']}-"
     out = dict(base)
     out["cas_lock_prefix"] = f"{base['key']}-"
-    out["cas_key"] = f"{base['key']}-{utc_bucket()}"
+    out["cas_key"] = f"{base['key']}-{utc_bucket(refresh_hours=refresh_hours)}"
     out["cas_restore_prefix"] = base["restore_prefix"]
     out["git_key"] = f"{git_prefix}{base['locks_hash']}" if git_cache else ""
     out["git_restore_prefix"] = git_prefix if git_cache else ""
@@ -408,6 +408,7 @@ def builtin_keys(
     pion_id_in: str = "",
     cas_prefix: str = "",
     git_cache: bool = True,
+    refresh_hours=None,
 ):
     if not cas_prefix:
         cas_prefix = f"{prefix}-cas" if git_cache else f"{prefix}-cas.nogit"
@@ -445,10 +446,11 @@ def builtin_keys(
             "restore_prefix": restore_prefix,
         },
         git_cache=git_cache,
+        refresh_hours=refresh_hours,
     )
 
 
-def pionc_keys(pionc: str, slot: str, prefix: str, locks, cc_in: str, cas_prefix: str = "", git_cache: bool = True):
+def pionc_keys(pionc: str, slot: str, prefix: str, locks, cc_in: str, cas_prefix: str = "", git_cache: bool = True, refresh_hours=None):
     """`pionc cache key --json` (SPEC.md): {"ok":true,...,"os_arch","locks_hash","key","restore_prefix"}."""
     if not pionc:
         return None
@@ -483,16 +485,39 @@ def pionc_keys(pionc: str, slot: str, prefix: str, locks, cc_in: str, cas_prefix
     ):
         warn("`pionc cache key --json` returned no usable key/restore_prefix/os_arch/locks_hash; using built-in keys")
         return None
-    return finish_keys(prefix, {k: doc.get(k) for k in INFO_FIELDS + ("key", "restore_prefix")}, git_cache=git_cache)
+    return finish_keys(
+        prefix,
+        {k: doc.get(k) for k in INFO_FIELDS + ("key", "restore_prefix")},
+        git_cache=git_cache,
+        refresh_hours=refresh_hours,
+    )
 
 
-def compute_keys(slot: str, prefix: str, locks, cc_in: str, pionc: str, git_cache: bool, pion_id_in: str = ""):
+def compute_keys(
+    slot: str,
+    prefix: str,
+    locks,
+    cc_in: str,
+    pionc: str,
+    git_cache: bool,
+    pion_id_in: str = "",
+    refresh_hours=None,
+):
     # Separate fixed literal (`-cas-` vs `-cas.nogit-`) prevents cross-prefix hits in either direction.
     cas_prefix = f"{prefix}-cas" if git_cache else f"{prefix}-cas.nogit"
     keys = None
     # `pion-id:` / `pion-rev:` and `cc: none` have no `pionc cache key` equivalent: keep them on the built-in keys.
     if not pion_id_in and cc_in.lower() != "none":
-        keys = pionc_keys(pionc, slot, prefix, locks, cc_in, cas_prefix=cas_prefix, git_cache=git_cache)
+        keys = pionc_keys(
+            pionc,
+            slot,
+            prefix,
+            locks,
+            cc_in,
+            cas_prefix=cas_prefix,
+            git_cache=git_cache,
+            refresh_hours=refresh_hours,
+        )
     source = "pionc"
     if keys is None:
         cc = cc_in or env("CC") or "cc"
@@ -505,6 +530,7 @@ def compute_keys(slot: str, prefix: str, locks, cc_in: str, pionc: str, git_cach
             pion_id_in=pion_id_in,
             cas_prefix=cas_prefix,
             git_cache=git_cache,
+            refresh_hours=refresh_hours,
         )
         source = "builtin"
     return keys, source
@@ -534,11 +560,21 @@ def cmd_restore() -> int:
     git_cache = truthy(inp("git-cache", "true"))
     slot = token(inp("slot") or env("GITHUB_JOB") or "ci")
     prefix = token(inp("prefix", "pion"))
+    refresh_hours = parse_refresh_hours()
     locks = resolve_locks(inp("locks", "**/pion.lock"))
     cc_in = inp("cc")
     pion_id_in = resolve_pion_id(inp("pion-id"), inp("pion-rev"))
     pionc = find_pionc()
-    keys, source = compute_keys(slot, prefix, locks, cc_in, pionc, git_cache, pion_id_in=pion_id_in)
+    keys, source = compute_keys(
+        slot,
+        prefix,
+        locks,
+        cc_in,
+        pionc,
+        git_cache,
+        pion_id_in=pion_id_in,
+        refresh_hours=refresh_hours,
+    )
     cas_dir = default_dir("cas-dir", "PION_CACHE_DIR", "pion-cas")
     # Resolved independently of PION_CACHE_DIR: pionc falls back to $PION_CACHE_DIR/git only when
     # PION_GIT_CACHE_DIR is unset, so a later PION_CACHE_DIR override would orphan the restored git cache
@@ -559,6 +595,7 @@ def cmd_restore() -> int:
         ("PION_SETUP_GIT_CACHE", "true" if git_cache else "false"),
         ("PION_SETUP_SLOT", slot),
         ("PION_SETUP_PREFIX", prefix),
+        ("PION_SETUP_REFRESH_HOURS", str(refresh_hours)),
         ("PION_SETUP_CC", cc_in),
         ("PION_SETUP_LOCKS", ",".join(locks)),
         ("PION_SETUP_PIONC", pionc),
@@ -870,11 +907,26 @@ def cmd_save() -> int:
         pion_id_in = resolve_pion_id(pion_id_raw, pion_rev_in)
         slot = token(inp("slot") or env("PION_SETUP_SLOT") or env("GITHUB_JOB") or "ci")
         prefix = token(inp("prefix") or env("PION_SETUP_PREFIX") or "pion")
+        refresh_hours = parse_refresh_hours(env("PION_SETUP_REFRESH_HOURS"))
         locks_in = inp("locks")
-        locks = resolve_locks(locks_in) if locks_in else [p for p in env("PION_SETUP_LOCKS").split(",") if p]
+        if locks_in:
+            locks = resolve_locks(locks_in)
+        elif env_cas_key or "PION_SETUP_LOCKS" in os.environ:
+            locks = [p for p in env("PION_SETUP_LOCKS").split(",") if p]
+        else:
+            locks = resolve_locks("**/pion.lock")
         cc_in = inp("cc") or env("PION_SETUP_CC")
         pionc_resolved = find_pionc() if inp("pionc") else which_or_file(pionc)
-        keys, key_source = compute_keys(slot, prefix, locks, cc_in, pionc_resolved, git_cache, pion_id_in=pion_id_in)
+        keys, key_source = compute_keys(
+            slot,
+            prefix,
+            locks,
+            cc_in,
+            pionc_resolved,
+            git_cache,
+            pion_id_in=pion_id_in,
+            refresh_hours=refresh_hours,
+        )
         cas_key = keys["cas_key"]
         cas_lock_prefix = keys["cas_lock_prefix"]
         cas_restore_prefix = keys["cas_restore_prefix"]
