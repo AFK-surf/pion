@@ -12,7 +12,8 @@
 #      free, no leak (the cycles in app are really broken).
 #   4. `fmt --check`, `lint`, `query`, and `E_NOT_SEND` from the CLI.
 #   5. wlib <- wplain (no handles) <- wmix (handles): one generic's instances for
-#      the same types, emitted as weak symbols by both, keep wmix's release points.
+#      the same types, emitted as weak symbols by both, keep wmix's release points,
+#      and so does a generic of wlib that wplain calls without an instance.
 set -eu
 . "$(dirname -- "$0")/../lib.sh"
 
