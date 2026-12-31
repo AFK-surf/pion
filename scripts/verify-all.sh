@@ -1265,10 +1265,15 @@ case "$MODE" in
     cat "$RT_LOG_DIR/e2e_local.txt" "$E2E_OFFLOAD" > "$E2E_CMDS"
     ;;
 esac
+E2E_NCR_PREFIX=""
+if [ "$(uname -s)" = Darwin ] && [ "${PION_NO_CRASH_REPORT:-}" != 1 ] && [ -x "$OUT_DIR/no-crash-report" ] && "$OUT_DIR/no-crash-report" true; then
+  export PION_NO_CRASH_REPORT=1
+  E2E_NCR_PREFIX="$OUT_DIR/no-crash-report"
+fi
 if [ -n "$E2E_SHARD" ]; then
-  sh "$ROOT_DIR/scripts/run-e2e-parallel.sh" --shard "$E2E_SHARD" < "$E2E_CMDS"
+  ${E2E_NCR_PREFIX:+"$E2E_NCR_PREFIX"} sh "$ROOT_DIR/scripts/run-e2e-parallel.sh" --shard "$E2E_SHARD" < "$E2E_CMDS"
 else
-  sh "$ROOT_DIR/scripts/run-e2e-parallel.sh" < "$E2E_CMDS"
+  ${E2E_NCR_PREFIX:+"$E2E_NCR_PREFIX"} sh "$ROOT_DIR/scripts/run-e2e-parallel.sh" < "$E2E_CMDS"
 fi
 # P71-C asserts wall-clock HashDoS budgets: run it alone, never next to the pool.
 if [ "$MODE" != "e2e-offloaded" ] && { [ -z "$E2E_SHARD" ] || [ "${E2E_SHARD%%/*}" = "0" ]; }; then

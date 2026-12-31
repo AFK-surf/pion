@@ -2827,5 +2827,5 @@ printf 'int payload_val(void) { return 7; }\n' > "$PAYLOAD_DIR/payload7.c"
 printf 'int payload_val(void) { return 8; }\n' > "$PAYLOAD_DIR/payload8.c"
 cc -c "$PAYLOAD_DIR/payload7.c" -o "$PAYLOAD_DIR/payload7.o"
 cc -c "$PAYLOAD_DIR/payload8.c" -o "$PAYLOAD_DIR/payload8.o"
-run_groups pkg_core_group link_invalidation link_inputs c_objects link_directives late_c_inputs
+run_groups pkg_core_group link_invalidation late_c_inputs link_inputs c_objects link_directives
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
