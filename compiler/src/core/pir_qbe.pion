@@ -74,6 +74,7 @@ struct PirEmit {
   mut local_clos : Map[String, (Int64, String)]
   mut noescape_local_aggs : Map[String, Bool]
   mut mut_vars : Map[String, Bool]
+  // Non-owning TCO params and local walk slots, plus their identity joins.
   mut borrowed_mut_vars : Map[String, Bool]
   mut ssa_vals : Map[String, String]
   slots : Map[String, String]
@@ -184,7 +185,7 @@ fn pir_finish_match_dest(
   if dest.length() == 0 { return }
   if use_phi {
     pir_bind_var(pe, dest, ty, phi_reg)
-    pir_register_rc_local(pe, dest, ty, phi_reg)
+    if !pe.borrowed_mut_vars.contains(dest) { pir_register_rc_local(pe, dest, ty, phi_reg) }
   } else if immut_dest {
     let r = pir_load_slot(pe.g, pir_get_slot(pe, dest, ty), ty)
     pir_bind_var(pe, dest, ty, r)
@@ -3773,7 +3774,7 @@ fn pir_try_arr_borrow_scan(
   let akind = base_kind | (if has_mut_field { 4 } else { 0 }) | (if is_single { 8 } else { 0 })
   let scan_end = if last_u < 0 { i + 1 } else if last_u < stmts.length() { last_u + 1 } else { stmts.length() }
   let scan_tail = if last_u == stmts.length() { tail } else { None }
-  pir_arr_borrow_scan_stmts(pe.g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, mut_field, [], [0, 96, 0])
+  pir_arr_borrow_scan_stmts(pe.g, pe.lg, stmts, i + 1, scan_end, scan_tail, mut_root, akind, ety, mut_field, [], [0, 96])
 }
 
 ///|
@@ -5998,11 +5999,13 @@ fn pir_emit_stmts_seq(
               }
           }
         }
-      LSLet(tmp, ty, e) =>
+      LSLet(tmp, ty, e) if pir_borrow_enabled && tmp.length() > 0 && !g.boxed_mut_vars.contains(tmp) =>
+        if pe.mut_vars.contains(tmp) {
+          if ty is TStruct(_, _) || ty is TOption(_) { bo_mark_cursor(pe, stmts, i, tail, tmp, ty, e) }
+
         // Fusion 4: block-scoped zero-RC borrowed `mut`-field / `mut`-local read
         // (e.g. `let d = alphas.data`) across regions that do not overwrite `mut_field`.
-        if pir_borrow_enabled && tmp.length() > 0 && !pe.mut_vars.contains(tmp) && !g.boxed_mut_vars.contains(tmp) &&
-          pir_needs_rc(g, ty) &&
+        } else if pir_needs_rc(g, ty) &&
           (match e { LField(_, _, _, _) | LTupleGet(_, _, _) | LVar(_, _) | LIte(_, _, _, _) => true; _ => false }) &&
           (pir_borrowable_let_anchor(pe, e) is None) {
           let (anchor, has_mut_field, mut_root, single_only, mut_field) = pir_arr_borrow_anchor(pe, e)
@@ -6266,7 +6269,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       if qbe_is_mut_pod_var(pe, name) { if pe.bce_lin_env.length() > 0 { pir_invalidate_bce_lin(pe, name) }; qbe_emit_mut_pod_store(pe, name, ty, e); return }
       let mut borrowed_anchor = ""
       let is_immut = !pe.mut_vars.contains(name)
-      if is_immut && pir_needs_rc(g, ty) {
+      let cursor = !is_immut && pe.borrowed_mut_vars.contains(name)
+      if (is_immut || cursor) && pir_needs_rc(g, ty) {
         if pir_borrowable_let_anchor(pe, e) is Some(anchor) { borrowed_anchor = anchor }
       }
       if borrowed_anchor.length() > 0 {
@@ -6355,7 +6359,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
               reg0
             }
             pir_bind_var(pe, name, ty, reg)
-            pir_register_rc_local(pe, name, ty, reg)
+            // An owned initializer anchors the whole walk, never the advancing slot.
+            pir_register_rc_local(pe, if cursor { "<cursor>" } else { name }, ty, reg)
           }
         }
       }
@@ -6868,7 +6873,10 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       let use_phi = stk_dst.length() == 0 && immut_dest && arms.length() <= 62 && (!stack_pod_enum || cur_stack_obj == "*")
       if dest.length() > 0 && !use_phi && stk_dst.length() == 0 && !stack_pod_enum { pir_ensure_dest_slot(pe, dest, ty) }
       let sc = pir_match_enter_scrutinee(pe, scrut, sty, arms, dest)
-      let mut defer_match_inc = use_phi && !stack_pod_enum && arms.length() >= 2 && pir_needs_rc(g, ty)
+      // The only immutable entries are proved identity unwraps. The root
+      // still owns their payload, so neither the arm nor the phi takes a +1.
+      let cursor_join = use_phi && pe.borrowed_mut_vars.contains(dest)
+      let mut defer_match_inc = use_phi && !cursor_join && !stack_pod_enum && arms.length() >= 2 && pir_needs_rc(g, ty)
       if defer_match_inc {
         let msty = subst_ty(sty, g.cur_type_subst)
         for arm in arms {
@@ -6888,7 +6896,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       pir_emit_match_arms(pe, sc, sty, arms, fn(b) {
         // Pattern binding has already opened this block's RC scope.
         let v = pir_emit_block(pe, b, if use_phi || cur_stack_obj.length() > 0 { "" } else { dest }, ty, dest.length() > 0,
-          stack_enum_obj=cur_stack_obj, pod_stk=stk_dst, pod_bytes=stk_bytes, push_scope=false, defer_rc_inc=defer_match_inc)
+          stack_enum_obj=cur_stack_obj, pod_stk=stk_dst, pod_bytes=stk_bytes, push_scope=false, defer_rc_inc=cursor_join || defer_match_inc)
         if g.block_term { return }
         if use_phi {
           let r = match v {
@@ -7848,7 +7856,7 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
             TFixedArray(_) | TImmArray(_) => 1
             TBytes | TImmBytes =>
               if (aty is TImmBytes) || (!resized_etys.contains("Bytes") && {
-                if !bytes_take_checked { bytes_take_checked = true; bytes_may_take = !pir_arr_borrow_scan_stmts(g, pe.lg, body.stmts, 0, body.stmts.length(), body.tail, "", "", PIR_LOOP_BYTES_QUERY, TUnit, "", [], [0, 4096, 0]) }
+                if !bytes_take_checked { bytes_take_checked = true; bytes_may_take = !pir_arr_borrow_scan_stmts(g, pe.lg, body.stmts, 0, body.stmts.length(), body.tail, "", PIR_LOOP_BYTES_QUERY, TUnit, "", [], [0, 4096]) }
                 !bytes_may_take
               }) { 2 } else { 0 }
             TString => 3
