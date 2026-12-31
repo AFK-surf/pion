@@ -499,6 +499,23 @@ test "lint_idioms: L_MANUAL_TRY" {
   "pub fn dt_opt(o : Option[Int]) -> Option[Int] {\n  let x = o?\n  .Some(x + 1)\n}\n" +
   "pub fn dt_res(r : Result[Int, String]) -> Result[Int, String] {\n  let x = r?\n  .Ok(x + 1)\n}\n"
   li_test_fix_idempotent(dot_try, "L_MANUAL_TRY", dot_try_exp)
+
+  // Wave 12: trait impl return-type resolution & anti-crosstalk against inherent methods.
+  let tr_src =
+  "struct S { v : Int }\n" +
+  "struct T { v : Int }\n" +
+  "enum E { A; B }\n" +
+  "trait Compute { fn run(self : Self, o : Option[Int]) -> Option[Int] }\n" +
+  "trait StaticTry { fn go(r : Result[Int, String]) -> Result[Int, String] }\n" +
+  "trait Wrong { fn bad(self : Self, o : Option[Int]) -> Int }\n" +
+  "impl Compute for S { fn run(self : S, o : Option[Int]) -> Option[Int] { let x = match o { Some(v) => v, None => return None }; Some(x + self.v) } }\n" +
+  "impl Compute for Int { fn run(self : Int, o : Option[Int]) -> Option[Int] { let x = match o { Some(v) => v, None => return None }; Some(x + self) } }\n" +
+  "impl StaticTry for S { fn go(r : Result[Int, String]) -> Result[Int, String] { let x = match r { Ok(v) => v, Err(e) => return Err(e) }; Ok(x + 1) } }\n" +
+  "impl Compute for E { fn run(self : E, o : Option[Int]) -> Option[Int] { let _ = self; let x = match o { Some(v) => v, None => return None }; Some(x) } }\n" +
+  "fn T::bad(self : T, o : Option[Int]) -> Option[Int] { let _ = self; o }\n" +
+  "impl Wrong for T { fn bad(self : T, o : Option[Int]) -> Int { let _ = self; let x = match o { Some(v) => v, None => return 0 }; x } }\n"
+  let tr_ds = li_test_codes(li_test_diags(tr_src), "L_MANUAL_TRY")
+  lt_assert(tr_ds.length() == 4, "expected 4 trait-impl L_MANUAL_TRY diags (no crosstalk on T::bad): " + check_result_to_json(tr_ds))
 }
 
 ///|
@@ -754,7 +771,7 @@ test "lint_idioms: L_SLICE_EQ_ALLOC" {
   "}\n"
   let sv_exp =
   "pub fn sv(v : StrView, v2 : StrView, t : String) -> Bool {\n" +
-  "  (v.eq_str(t)) && (!v.eq_str(\"hi\")) && (v.eq_str(t)) && (v.eq_str(v2.to_string()))\n" +
+  "  (v.eq_str(t)) && (!v.eq_str(\"hi\")) && (v.eq_str(t)) && (v == v2)\n" +
   "}\n"
   li_test_fix_idempotent(sv_src, "L_SLICE_EQ_ALLOC", sv_exp)
   let sv_raw = "pub fn svr(v : StrView) -> Bool {\n  v.to_string() ==\n  #|abc\n}\n"
@@ -772,6 +789,20 @@ test "lint_idioms: L_SLICE_EQ_ALLOC" {
   "impl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n" +
   "pub fn svp(v : StrView, t : String) -> Bool { (!v.eq_str(t)).force(true) }\n"
   li_test_fix_idempotent(sv_pf, "L_SLICE_EQ_ALLOC", sv_pf_exp)
+  // Dual slice/view equality rewrites both sides in a single edit (all 4 pairs x ==/!=).
+  let dv_src =
+  "pub fn dv1(s : String, t : String, u : StrView, v : StrView) -> (Bool, Bool, Bool, Bool) {\n" +
+  "  (s.slice(0, 2) == t.slice(0, 2), u.to_string() == v.to_string(), s.slice(0, 2) == v.to_string(), u.to_string() == t.slice(0, 2))\n}\n" +
+  "pub fn dv2(s : String, t : String, u : StrView, v : StrView) -> (Bool, Bool, Bool, Bool) {\n" +
+  "  (s.slice(0, 2) != t.slice(0, 2), u.to_string() != v.to_string(), s.slice(0, 2) != v.to_string(), u.to_string() != t.slice(0, 2))\n}\n"
+  let dv_exp =
+  "pub fn dv1(s : String, t : String, u : StrView, v : StrView) -> (Bool, Bool, Bool, Bool) {\n" +
+  "  (s.view(0, 2) == t.view(0, 2), u == v, s.view(0, 2) == v, u == t.view(0, 2))\n}\n" +
+  "pub fn dv2(s : String, t : String, u : StrView, v : StrView) -> (Bool, Bool, Bool, Bool) {\n" +
+  "  (s.view(0, 2) != t.view(0, 2), u != v, s.view(0, 2) != v, u != t.view(0, 2))\n}\n"
+  li_test_fix_idempotent(dv_src, "L_SLICE_EQ_ALLOC", dv_exp)
+  let dv_pf = "trait Force { fn force(self : Self, b : Bool) -> Bool }\nimpl Force for Bool { fn force(self : Bool, b : Bool) -> Bool { b } }\n"
+  li_test_fix_idempotent(dv_pf + "pub fn dp(u : StrView, v : StrView) -> Bool { (u.to_string() == v.to_string()).force(true) }\n", "L_SLICE_EQ_ALLOC", dv_pf + "pub fn dp(u : StrView, v : StrView) -> Bool { (u == v).force(true) }\n")
 }
 
 ///|
@@ -1099,6 +1130,14 @@ test "lint_idioms: L_MAP_CONTAINS_THEN_GET" {
   lt_assert(li_test_codes(li_test_diags(sc_and), "L_MAP_CONTAINS_THEN_GET").length() == 0, "short-circuit && RHS must not trigger")
   let sc_lhs = "pub fn scl(m : Map[String, Int], k : String, c : Bool) -> Bool {\n  if m.contains(k) { m.get(k).unwrap_or(0) > 0 && c } else { false }\n}\n"
   lt_assert(li_test_codes(li_test_diags(sc_lhs), "L_MAP_CONTAINS_THEN_GET").length() == 1, "unconditional && LHS must still trigger")
+
+  // Wave 12: map subscript reads `m[k]` trigger; writes `m[k] = v` do not.
+  let idx_pos =
+  "pub fn ip1(m : Map[Int, Int], k : Int) -> Int { if m.contains(k) { m[k] } else { 0 } }\n" +
+  "pub fn ip2(m : Map[Int, Int], k : Int) -> Int { if !m.contains(k) { 0 } else { m[k] } }\n" +
+  "pub fn ineg(m : Map[Int, Int], k : Int, v : Int) -> Unit { if m.contains(k) { m[k] = v } }\n"
+  let idx_ds = li_test_codes(li_test_diags(idx_pos), "L_MAP_CONTAINS_THEN_GET")
+  lt_assert(idx_ds.length() == 2 && idx_ds[0].message.contains("m[k]"), "expected 2 m[k] L_MAP_CONTAINS_THEN_GET diags: " + check_result_to_json(idx_ds))
 }
 
 ///|

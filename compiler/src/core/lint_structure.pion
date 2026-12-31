@@ -41,7 +41,7 @@ fn ls_is_hex_byte_lit(e : Expr, src : String, offs : Array[Int]) -> Bool {
   match e {
     EInt(r, _) | EInt64(r, _) | EUInt(r, _) | EUInt64(r, _) => ls_is_hex_byte_raw(r)
     EByte(_, sp) => ls_is_hex_escape_byte(sp, src, offs)
-    EMethodCall(recv, "to_byte", args, _) if args.length() == 0 => ls_is_hex_byte_lit(recv, src, offs)
+    EMethodCall(recv, m, args, _) if (m == "to_byte" || m == "to_int") && args.length() == 0 => ls_is_hex_byte_lit(recv, src, offs)
     EAs(x, _, _) | ENamedArg(_, _, x, _) => ls_is_hex_byte_lit(x, src, offs)
     EBlock(ss, _) if ss.length() == 1 => match ss[0] { SExpr(x, _) => ls_is_hex_byte_lit(x, src, offs); _ => false }
     EIf(_, ts, Some(ee), _) if ts.length() == 1 => match ts[0] { SExpr(x, _) => ls_is_hex_byte_lit(x, src, offs) && ls_is_hex_byte_lit(ee, src, offs); _ => false }
@@ -55,6 +55,9 @@ fn ls_count_hex_arr(e : Expr, src : String, offs : Array[Int]) -> Int {
   match e {
     ENamedArg(_, _, x, _) | EAs(x, _, _) => ls_count_hex_arr(x, src, offs)
     EArrayLit(xs, _) => { let mut n = 0; for x in xs { if ls_is_hex_byte_lit(x, src, offs) { n = n + 1 } }; n }
+    EBlock(ss, _) if ss.length() == 1 => match ss[0] { SExpr(x, _) => ls_count_hex_arr(x, src, offs); _ => 0 }
+    EIf(_, ts, Some(ee), _) if ts.length() == 1 => match ts[0] { SExpr(x, _) => { let a = ls_count_hex_arr(x, src, offs); let b = ls_count_hex_arr(ee, src, offs); if a < b { a } else { b } }; _ => 0 }
+    EMatch(_, arms, _) if arms.length() > 0 => { let mut m = ls_count_hex_arr(arms[0].body, src, offs); for a in arms { if m == 0 { return 0 }; let v = ls_count_hex_arr(a.body, src, offs); if v < m { m = v } }; m }
     _ => 0
   }
 }
@@ -236,6 +239,7 @@ fn ls_collect_conj(e : Expr, out : Array[Expr]) -> Unit {
 
 ///|
 fn ls_extract_tuple_subjs(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], cond : Expr) -> Option[Array[(Expr, Ty)]] {
+  match cond { EBinary("||", l, r, _) => { let subjs = ls_extract_tuple_subjs(tc, tls, shadow, l)?; return if ls_cond_matches_tuple(r, subjs) { Some(subjs) } else { None } }; _ => () }
   let parts : Array[Expr] = []; ls_collect_conj(cond, parts)
   if parts.length() < 2 || parts.length() > 3 { return None }
   let subjs : Array[(Expr, Ty)] = []
@@ -250,6 +254,7 @@ fn ls_extract_tuple_subjs(tc : TypeChecker, tls : Map[String, Bool], shadow : Ma
 
 ///|
 fn ls_cond_matches_tuple(cond : Expr, subjs : Array[(Expr, Ty)]) -> Bool {
+  match cond { EBinary("||", l, r, _) => return ls_cond_matches_tuple(l, subjs) && ls_cond_matches_tuple(r, subjs); _ => () }
   let parts : Array[Expr] = []; ls_collect_conj(cond, parts)
   if parts.length() != subjs.length() { return false }
   let used : Array[Bool] = []; for _ in subjs { used.push(false) }
