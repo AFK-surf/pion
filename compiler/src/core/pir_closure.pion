@@ -106,95 +106,59 @@ let PIR_CLO_SELF_NOESC : Int64 = 4611686018427387904L
 fn pir_var_noescape_in_block(
   blk : LBlock, v : String, masks : Map[String, Int64], local_masks : Map[String, Int64],
 ) -> Bool {
-  let mut i = 0
-  while i < blk.stmts.length() {
-    let ok = match blk.stmts[i] {
-      LSLet(_, _, e)
-      | LSLetTuple(_, _, e)
-      | LSAssign(_, e)
-      | LSSetField(_, _, _, _, e)
-      | LSReturn(e)
-      | LSAssert(e, _, _) => !l_expr_mentions(e, v)
-      LSCall(_, _, callee, args, _, _, _) => {
-        let mut cok = true
-        let mut call_mask : Int64 = 0L
-        match callee {
-          CClosure(ce) =>
-            match ce {
-              LVar(cn, _) =>
-                if cn != v {
-                  call_mask = local_masks.get(cn).unwrap_or(0L)
-                }
-              _ => cok = !l_expr_mentions(ce, v)
-            }
-          CItem(key, _, dicts) =>
-            if dicts.length() == 0 {
-              call_mask = masks.get(key).unwrap_or(0L)
-            }
-          CBuiltin(bn) if pir_is_mutex_scoped(bn) || bn == "Pion.FixedArray.makei" =>
-            call_mask = 2L
-          _ => ()
-        }
-        if cok {
-          let mut ai = 0
-          while ai < args.length() {
-            match args[ai] {
-              AVal(ae) => {
-                let param_noesc = ai < 62 && ((call_mask >> ai.to_int64()) & 1L) != 0L
-                let arg_ok = if param_noesc {
-                  match ae {
-                    LVar(an, _) if an == v => true
-                    LClosure(cparams, _, _, cbody, _, _) => {
-                      let mut shadowed = false
-                      for cp in cparams {
-                        if cp.0 == v {
-                          shadowed = true
-                          break
-                        }
+  let bwl : Array[LBlock] = [blk]
+  let ewl : Array[LExpr] = []
+  while bwl.length() > 0 {
+    match bwl.pop() {
+      Some(cur) => {
+        for st in cur.stmts {
+          match st {
+            LSCall(_, _, callee, args, _, _, _) => {
+              let mut call_mask : Int64 = 0L
+              match callee {
+                CClosure(LVar(cn, _)) => if cn != v { call_mask = local_masks.get(cn).unwrap_or(0L) }
+                CClosure(ce) => ewl.push(ce)
+                CItem(key, _, dicts) => if dicts.length() == 0 { call_mask = masks.get(key).unwrap_or(0L) }
+                CBuiltin(bn) if pir_is_mutex_scoped(bn) || bn == "Pion.FixedArray.makei" => call_mask = 2L
+                _ => ()
+              }
+              for ai, arg in args {
+                match arg {
+                  AVal(ae) if ai < 62 && ((call_mask >> ai.to_int64()) & 1L) != 0L =>
+                    match ae {
+                      LVar(an, _) if an == v => ()
+                      LClosure(cparams, _, _, cbody, _, _) => {
+                        let mut shadowed = false
+                        for cp in cparams { if cp.0 == v { shadowed = true; break } }
+                        if !shadowed { bwl.push(cbody) }
                       }
-                      shadowed || pir_var_noescape_in_block(cbody, v, masks, local_masks)
+                      _ => ewl.push(ae)
                     }
-                    _ => !l_expr_mentions(ae, v)
-                  }
-                } else {
-                  !l_expr_mentions(ae, v)
-                }
-                if !arg_ok {
-                  cok = false
-                  break
+                  AVal(ae) | AMut(ae) => ewl.push(ae)
                 }
               }
-              AMut(ae) =>
-                if l_expr_mentions(ae, v) {
-                  cok = false
-                  break
-                }
             }
-            ai = ai + 1
+            LSMatch(sc, _, arms, _, _) => {
+              ewl.push(sc)
+              for arm in arms {
+                if !pir_pat_binds_var(arm.pat, v) { bwl.push(arm.body) }
+              }
+            }
+            _ => pir_push_stmt_kids(st, ewl, bwl)
           }
         }
-        cok
+        match cur.tail { Some(te) => ewl.push(te); None => () }
       }
-      LSIf(c, tb, eb, _, _) =>
-        !l_expr_mentions(c, v) &&
-        pir_var_noescape_in_block(tb, v, masks, local_masks) &&
-        pir_var_noescape_in_block(eb, v, masks, local_masks)
-      LSMatch(sc, _, arms, _, _) => {
-        let mut mok = !l_expr_mentions(sc, v)
-        let mut j = 0
-        while mok && j < arms.length() {
-          if !pir_pat_binds_var(arms[j].pat, v) && !pir_var_noescape_in_block(arms[j].body, v, masks, local_masks) { mok = false }
-          j = j + 1
-        }
-        mok
-      }
-      LSLoop(body) => pir_var_noescape_in_block(body, v, masks, local_masks)
-      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => true
+      None => ()
     }
-    if !ok { return false }
-    i = i + 1
+    while ewl.length() > 0 {
+      match ewl.pop() {
+        Some(e) => if l_expr_mentions(e, v) { return false }
+        None => ()
+      }
+    }
   }
-  match blk.tail { Some(te) => !l_expr_mentions(te, v); None => true }
+  true
 }
 
 ///|
@@ -475,62 +439,52 @@ fn pir_collect_local_clos(
 /// with `mut_outs`, `AMut` args, or mismatched arity (when `expected_arity >= 0`).
 fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : Int) -> Int {
   let mut cnt = 0
-  let mut i = 0
-  while i < blk.stmts.length() {
-    match blk.stmts[i] {
-      LSLet(n, _, e) | LSAssign(n, e) | LSSetField(n, _, _, _, e) =>
-        if n == v || l_expr_mentions(e, v) { return -1 }
-      LSLetTuple(ns, _, e) => if str_arr_contains(ns, v) || l_expr_mentions(e, v) { return -1 }
-      LSReturn(e) | LSAssert(e, _, _) => if l_expr_mentions(e, v) { return -1 }
-      LSCall(dest, _, callee, args, mut_outs, _, _) => {
-        if dest == v || str_arr_contains(mut_outs, v) { return -1 }
-        let mut is_target_call = false
-        match callee {
-          CClosure(LVar(cn, _)) if cn == v => {
-            if mut_outs.length() != 0 || (expected_arity >= 0 && args.length() != expected_arity) { return -1 }
-            is_target_call = true
-            cnt = cnt + 1
-          }
-          CClosure(ce) => if l_expr_mentions(ce, v) { return -1 }
-          _ => ()
-        }
-        for arg in args {
-          match arg {
-            AVal(ae) => if l_expr_mentions(ae, v) { return -1 }
-            AMut(ae) => if is_target_call || l_expr_mentions(ae, v) { return -1 }
-          }
-        }
-      }
-      LSIf(c, tb, eb, dest, _) => {
-        if dest == v || l_expr_mentions(c, v) { return -1 }
-        let ct = pir_count_direct_clo_calls_block(tb, v, expected_arity)
-        if ct < 0 { return -1 }
-        let ce = pir_count_direct_clo_calls_block(eb, v, expected_arity)
-        if ce < 0 { return -1 }
-        cnt = cnt + ct + ce
-      }
-      LSMatch(sc, _, arms, dest, _) => {
-        if dest == v || l_expr_mentions(sc, v) { return -1 }
-        for arm in arms {
-          if !pir_pat_binds_var(arm.pat, v) {
-            let ca = pir_count_direct_clo_calls_block(arm.body, v, expected_arity)
-            if ca < 0 { return -1 }
-            cnt = cnt + ca
+  let bwl : Array[LBlock] = [blk]
+  let ewl : Array[LExpr] = []
+  while bwl.length() > 0 {
+    match bwl.pop() {
+      Some(cur) => {
+        for st in cur.stmts {
+          match st {
+            LSLet(n, _, _) | LSAssign(n, _) | LSSetField(n, _, _, _, _) => { if n == v { return -1 }; pir_push_stmt_kids(st, ewl, bwl) }
+            LSLetTuple(ns, _, _) => { if str_arr_contains(ns, v) { return -1 }; pir_push_stmt_kids(st, ewl, bwl) }
+            LSCall(dest, _, callee, args, mut_outs, _, _) => {
+              if dest == v || str_arr_contains(mut_outs, v) { return -1 }
+              let mut is_target = false
+              match callee {
+                CClosure(LVar(cn, _)) if cn == v => {
+                  if mut_outs.length() != 0 || (expected_arity >= 0 && args.length() != expected_arity) { return -1 }
+                  is_target = true; cnt = cnt + 1
+                }
+                CClosure(ce) => ewl.push(ce)
+                _ => ()
+              }
+              for arg in args {
+                match arg {
+                  AVal(ae) => ewl.push(ae)
+                  AMut(ae) => if is_target { return -1 } else { ewl.push(ae) }
+                }
+              }
+            }
+            LSIf(_, _, _, dest, _) => { if dest == v { return -1 }; pir_push_stmt_kids(st, ewl, bwl) }
+            LSMatch(sc, _, arms, dest, _) => {
+              if dest == v { return -1 }
+              ewl.push(sc)
+              for arm in arms { if !pir_pat_binds_var(arm.pat, v) { bwl.push(arm.body) } }
+            }
+            _ => pir_push_stmt_kids(st, ewl, bwl)
           }
         }
+        match cur.tail { Some(te) => ewl.push(te); None => () }
       }
-      LSLoop(body) => {
-        let cl = pir_count_direct_clo_calls_block(body, v, expected_arity)
-        if cl < 0 { return -1 }
-        cnt = cnt + cl
-      }
-      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
+      None => ()
     }
-    i = i + 1
-  }
-  match blk.tail {
-    Some(te) => if l_expr_mentions(te, v) { return -1 }
-    None => ()
+    while ewl.length() > 0 {
+      match ewl.pop() {
+        Some(e) => if l_expr_mentions(e, v) { return -1 }
+        None => ()
+      }
+    }
   }
   cnt
 }
