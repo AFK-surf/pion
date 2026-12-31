@@ -230,6 +230,13 @@ fn record_lock_holder(w : World, path : String) -> Unit {
     }
   }
   io_println(w, os::pid(w).to_string())
+  check(io_read_line(w) is Some(_), "received request for shared range lock")
+  mustf(fs::unlock_range(w, f, 0L, 0L), "release whole-file record lock")
+  mustf(fs::lock_range_shared(w, f, 64L, 16L), "acquire shared range lock")
+  io_println(w, "shared")
+  check(io_read_line(w) is Some(_), "received request for exclusive range lock")
+  mustf(fs::lock_range(w, f, 64L, 16L), "acquire exclusive range lock")
+  io_println(w, "exclusive")
   wait_for_stdin_close(w)
   mustf(fs::close(w, f), "close child lock")
 }
@@ -353,6 +360,10 @@ fn drive_record_lock(w : World, tmp : String) -> Unit {
       Err(e) => check(e.kind is ioerr::ErrorKind::Unsupported, "query unsupported on Windows")
       Ok(_) => panic("lock_owner succeeded on Windows")
     }
+    match fs::lock_owner_range_kind(w, readonly, 0L, 1L, false) {
+      Err(e) => check(e.kind is ioerr::ErrorKind::Unsupported, "query kind unsupported on Windows")
+      Ok(_) => panic("lock_owner_range_kind succeeded on Windows")
+    }
   } else {
     let child = spawn_self(w, self_exe(w), "hold-record-lock", path)
     let pid = proc::child_pid(child)
@@ -361,6 +372,10 @@ fn drive_record_lock(w : World, tmp : String) -> Unit {
     check(!mustf(fs::try_lock(w, writable), "try_lock against child"), "child still holds flock")
     let reported = if first == "flock-only" {
       check(mustf(fs::lock_owner(w, readonly), "query child flock") is fs::LockOwner::LockedUnknownPid, "flock does not report an owner PID")
+      match mustf(fs::lock_owner_range_kind(w, readonly, 0L, 0L, false), "query child flock kind") {
+        fs::LockConflict::Shared(None) | fs::LockConflict::Exclusive(None) => ()
+        _ => panic("flock kind does not report unknown PID conflict")
+      }
       check(mustf(proc::child_write_stdin_str(w, child, "\n"), "release child flock") == 1, "sent release request")
       read_line_of(w, pipe)
     } else {
@@ -375,9 +390,28 @@ fn drive_record_lock(w : World, tmp : String) -> Unit {
       Err(e) => check(e.kind is ioerr::ErrorKind::WouldBlock, "record lock contention")
       Ok(_) => panic("marked lock while the child held it")
     }
+    check(mustf(proc::child_write_stdin_str(w, child, "shared\n"), "ask child for shared lock") == 7, "sent shared request")
+    check(read_line_of(w, pipe) == "shared", "child acquired shared range lock")
+    match mustf(fs::lock_owner_range_kind(w, readonly, 64L, 16L, false), "probe write against shared") {
+      fs::LockConflict::Shared(Some(owner)) => check(owner == pid, "shared range lock belongs to the child")
+      _ => panic("expected Shared(Some(child_pid)) when probing write lock")
+    }
+    check(mustf(fs::lock_owner_range_kind(w, readonly, 64L, 16L, true), "probe read against shared") is fs::LockConflict::Unlocked, "shared lock allows read probe")
+    check(mustf(proc::child_write_stdin_str(w, child, "exclusive\n"), "ask child for exclusive lock") == 10, "sent exclusive request")
+    check(read_line_of(w, pipe) == "exclusive", "child acquired exclusive range lock")
+    match mustf(fs::lock_owner_range_kind(w, readonly, 64L, 16L, false), "probe write against exclusive") {
+      fs::LockConflict::Exclusive(Some(owner)) => check(owner == pid, "exclusive range lock belongs to the child (write probe)")
+      _ => panic("expected Exclusive(Some(child_pid)) when probing write lock")
+    }
+    match mustf(fs::lock_owner_range_kind(w, readonly, 64L, 16L, true), "probe read against exclusive") {
+      fs::LockConflict::Exclusive(Some(owner)) => check(owner == pid, "exclusive range lock belongs to the child (read probe)")
+      _ => panic("expected Exclusive(Some(child_pid)) when probing read lock")
+    }
     proc::child_close_stdin(w, child)
     check(exit_code(w, child) == 0, "record lock holder exit")
     check(mustf(fs::lock_owner(w, readonly), "query after exit") is fs::LockOwner::Unlocked, "record lock released")
+    check(mustf(fs::lock_owner_range_kind(w, readonly, 64L, 16L, false), "query kind after exit") is fs::LockConflict::Unlocked, "range lock released after exit")
+    check(mustf(fs::lock_owner_range_kind(w, readonly, 64L, 16L, true), "query kind shared after exit") is fs::LockConflict::Unlocked, "range lock shared released after exit")
     mustf(fs::mark_lock_owner(w, writable), "mark after child exit")
   }
   mustf(fs::close(w, readonly), "close read-only file")
