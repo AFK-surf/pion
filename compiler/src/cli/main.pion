@@ -2544,6 +2544,12 @@ fn drv_is_llvm_lib_tool(bin : String) -> Bool {
 }
 
 ///|
+fn drv_find_exec_sibling(world : World, dir : String, name : String) -> String {
+  let p = drv_find_tool_path(world, drv_join_native_child(unsafe { c_cli_is_windows() } != 0, dir, name))
+  if drv_is_exec_file(p) { p } else { "" }
+}
+
+///|
 fn drv_resolve_simd_archiver(
   world : World,
   qbe_target : String,
@@ -2553,38 +2559,33 @@ fn drv_resolve_simd_archiver(
   let cc_exe = drv_cc_exe(world, cc_bin)
   let is_msvc_cl = is_win_msvc && (drv_is_clang_cl_driver(cc_exe) || drv_is_cl_exe_driver(cc_exe))
   let env_ar = drv_env_str(world, "AR")
-  if env_ar.length() > 0 {
-    let env_ar_found = drv_find_tool_path(world, env_ar)
-    if drv_is_msvc_lib_tool(env_ar) {
-      let ar = DrvArTool::{ bin: env_ar, mode: "msvc-lib" }
-      return (is_win_msvc, is_msvc_cl, ar, env_ar_found, env_ar_found.length() > 0)
-    }
-    let ar = drv_ar_tool(world, qbe_target, env_ar)
-    return (is_win_msvc, is_msvc_cl, ar, "", env_ar_found.length() > 0)
+  let has_env_ar = env_ar.length() > 0
+  if has_env_ar && drv_is_msvc_lib_tool(env_ar) {
+    let f = drv_find_tool_path(world, env_ar)
+    return (is_win_msvc, is_msvc_cl, DrvArTool::{ bin: env_ar, mode: "msvc-lib" }, f, f.length() > 0)
   }
   let mut ar = drv_resolve_ar_tool(world, qbe_target)
   let mut ar_found = drv_find_tool_path(world, ar.bin)
-  if ar_found.length() == 0 {
+  if ar_found.length() == 0 && !(has_env_ar && drv_has_path_sep(env_ar)) {
     let cc_resolved = drv_find_tool_path(world, cc_exe)
     let cc_dir = if cc_resolved.length() > 0 { drv_path_dirname(cc_resolved) } else { "" }
     if cc_dir.length() > 0 {
-      let is_win = unsafe { c_cli_is_windows() } != 0
-      let sib_names = if drv_has_path_sep(ar.bin) {
-        ["llvm-ar"]
-      } else if ar.bin == "llvm-ar" {
-        [ar.bin]
-      } else {
-        [ar.bin, "llvm-ar"]
+      let mut sib = drv_find_exec_sibling(
+        world,
+        cc_dir,
+        if has_env_ar || !drv_has_path_sep(ar.bin) { ar.bin } else { "llvm-ar" },
+      )
+      if sib.length() == 0 && !has_env_ar && !drv_has_path_sep(ar.bin) && ar.bin != "llvm-ar" {
+        sib = drv_find_exec_sibling(world, cc_dir, "llvm-ar")
       }
-      for sib_name in sib_names {
-        let sib = drv_find_tool_path(world, drv_join_native_child(is_win, cc_dir, sib_name))
-        if sib.length() > 0 && drv_is_exec_file(sib) {
-          ar = drv_ar_tool(world, qbe_target, sib)
-          ar_found = sib
-          break
-        }
+      if sib.length() > 0 {
+        ar = drv_ar_tool(world, qbe_target, sib)
+        ar_found = sib
       }
     }
+  }
+  if has_env_ar {
+    return (is_win_msvc, is_msvc_cl, ar, "", ar_found.length() > 0)
   }
   let ar_base = drv_ascii_lower(drv_path_basename(ar.bin))
   let want_msvc_lib = is_win_msvc &&
