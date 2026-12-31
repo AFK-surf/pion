@@ -711,6 +711,27 @@ fn pir_is_stack_empty_arr_expr(g : QbeGen, ty : Ty, e : LExpr) -> Bool {
 }
 
 ///|
+fn pir_ensure_sarr_helper(g : QbeGen, kind : Int) -> String {
+  let sym = match kind {
+    0 => "$__pion_sarr_init_i"
+    1 => "$__pion_sarr_init_z"
+    2 => "$__pion_sarr_drop_pod"
+    _ => "$__pion_sarr_drop_obj"
+  }
+  if g.eq_fn_seen.contains(sym) { return sym }
+  g.eq_fn_seen.set(sym, true)
+  let kw = qbe_synth_fn_kw(g)
+  let body = match kind {
+    0 => kw + "l $__pion_sarr_init_i(l %raw, l %icap, l %flags) {\n@start\n    %pm =l add %raw, 8\n    %pd =l add %raw, 16\n    %a =l add %raw, 24\n    %pc =l add %a, 8\n    %pf =l add %a, 16\n    %pp =l add %a, 24\n    %inl =l add %a, 32\n    storel 1, %raw\n    storel 562962838323201, %pm\n    storel 0, %pd\n    storel 0, %a\n    storel %icap, %pc\n    storel %flags, %pf\n    storel %inl, %pp\n    ret %a\n}\n\n"
+    1 => kw + "l $__pion_sarr_init_z(l %raw, l %flags) {\n@start\n    %pm =l add %raw, 8\n    %pd =l add %raw, 16\n    %a =l add %raw, 24\n    %pc =l add %a, 8\n    %pf =l add %a, 16\n    %pp =l add %a, 24\n    storel 1, %raw\n    storel 562962838323201, %pm\n    storel 0, %pd\n    storel 0, %a\n    storel 0, %pc\n    storel %flags, %pf\n    storel 0, %pp\n    ret %a\n}\n\n"
+    2 => kw + "$__pion_sarr_drop_pod(l %a) {\n@start\n    %dpp =l add %a, 24\n    %dp =l loadl %dpp\n    %inl =l add %a, 32\n    %ni =w cnel %dp, %inl\n    %nn =w cnel %dp, 0\n    %sp =w and %ni, %nn\n    jnz %sp, @drop, @end\n@drop\n    call $pion_arr_drop(l %a)\n@end\n    ret\n}\n\n"
+    _ => kw + "$__pion_sarr_drop_obj(l %a) {\n@start\n    %dpp =l add %a, 24\n    %dp =l loadl %dpp\n    %inl =l add %a, 32\n    %ni =w cnel %dp, %inl\n    %nn =w cnel %dp, 0\n    %sp =w and %ni, %nn\n    %ln =l loadl %a\n    %nl =w cnel %ln, 0\n    %nd =w or %nl, %sp\n    jnz %nd, @drop, @end\n@drop\n    call $pion_arr_drop(l %a)\n@end\n    ret\n}\n\n"
+  }
+  g.extra_fns.push(body)
+  sym
+}
+
+///|
 fn pir_emit_stack_empty_arr_init(g : QbeGen, raw_el : Ty) -> (String, Bool) {
   let el = subst_ty(raw_el, g.cur_type_subst)
   qbe_need_known_ty(g, "array", TArray(el))
@@ -731,28 +752,14 @@ fn pir_emit_stack_empty_arr_init(g : QbeGen, raw_el : Ty) -> (String, Bool) {
   g.fn_allocs.write_string("    ")
   g.fn_allocs.write_string(raw)
   g.fn_allocs.write_string(" =l alloc8 64\n")
-  let (p_meta, p_drp, a, p_cap, p_flags, p_data) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+  let a = qbe_tmp(g)
   let flags_word : Int64 = elem_is_obj.to_int64() | (elem_stride.to_int64() << 32)
-  // PionHeader: owner_tid=1 (prevents premature freeze on push/extend), local_rc=0,
-  // shared_rc=1, type_tag=PION_TAG_ARRAY(3), flags=PION_FLAG_IMMORTAL(2), drop_fn=NULL.
-  qbe_emit2(g, "storel 1, ", raw)
-  qbe_emit4(g, p_meta, " =l add ", raw, ", 8")
-  qbe_emit2(g, "storel 562962838323201, ", p_meta)
-  qbe_emit4(g, p_drp, " =l add ", raw, ", 16")
-  qbe_emit2(g, "storel 0, ", p_drp)
-  qbe_emit4(g, a, " =l add ", raw, ", 24")
-  qbe_emit2(g, "storel 0, ", a)
-  qbe_emit4(g, p_cap, " =l add ", a, ", 8")
-  qbe_emit4(g, "storel ", icap.to_string(), ", ", p_cap)
-  qbe_emit4(g, p_flags, " =l add ", a, ", 16")
-  qbe_emit4(g, "storel ", flags_word.to_string(), ", ", p_flags)
-  qbe_emit4(g, p_data, " =l add ", a, ", 24")
   if icap > 0 {
-    let inl = qbe_tmp(g)
-    qbe_emit4(g, inl, " =l add ", a, ", 32")
-    qbe_emit4(g, "storel ", inl, ", ", p_data)
+    let h = pir_ensure_sarr_helper(g, 0)
+    qbe_emit5(g, a, " =l call ", h, "(l " + raw + ", l " + icap.to_string(), ", l " + flags_word.to_string() + ")")
   } else {
-    qbe_emit2(g, "storel 0, ", p_data)
+    let h = pir_ensure_sarr_helper(g, 1)
+    qbe_emit5(g, a, " =l call ", h, "(l " + raw, ", l " + flags_word.to_string() + ")")
   }
   (a, elem_is_obj != 0)
 }
