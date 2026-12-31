@@ -1909,6 +1909,82 @@ if not d.get("ok") or d.get("diagnostics"):
     sys.exit(f"FAIL: af_w23_neg expected clean lint, got {d}")
 PYEOF
 
+# 13c. A `|` pattern binding names type-checks its shared guard and body once per alternative,
+#     so type-dependent rules (and `L_UNUSED_UNSAFE`) must leave them alone: `--fix` finds nothing,
+#     leaves every byte of the file, and the native output stays.
+ORB_DIR="$TMP_DIR/or_bind"
+ORB_ORIG="$TMP_DIR/or_bind_orig"
+mkdir -p "$ORB_DIR" "$ORB_ORIG"
+wf > "$ORB_DIR/or.pion" <<'EOF'
+enum Shape { Wide(Int64); Small(Int) }
+pub fn size(s : Shape) -> String {
+  match s { Wide(x) | Small(x) => x.to_int().to_string() }
+}
+pub fn main(w : World) -> Int {
+  io_println(w, size(Wide(4294967297L)))
+  io_println(w, size(Small(7)))
+  0
+}
+EOF
+wf > "$ORB_DIR/or2.pion" <<'EOF'
+enum Shape { Wide(Int64); Small(Int) }
+pub fn size(s : Shape) -> String {
+  match s { Small(x) | Wide(x) => x.to_int().to_string() }
+}
+pub fn main(w : World) -> Int {
+  io_println(w, size(Wide(4294967297L)))
+  io_println(w, size(Small(7)))
+  0
+}
+EOF
+wf > "$ORB_DIR/guard2.pion" <<'EOF'
+enum Shape { Wide(Int64); Small(Int) }
+pub fn pick(s : Shape) -> Bool {
+  match s { Wide(x) | Small(x) if x.to_int().to_string() == "1" => true; _ => false }
+}
+pub fn main(w : World) -> Int {
+  io_println(w, pick(Wide(4294967297L)).to_string())
+  io_println(w, pick(Small(1)).to_string())
+  0
+}
+EOF
+# `read` needs `unsafe` on `A` only, whichever pattern comes last.
+wf > "$ORB_DIR/unsafe_or.pion" <<'EOF'
+struct R { n : Int }
+unsafe fn R::read(self : R) -> Int { self.n + 1 }
+struct S { n : Int }
+fn S::read(self : S) -> Int { self.n + 2 }
+enum Src { A(R); B(S) }
+pub fn get(s : Src) -> Int {
+  match s { A(x) | B(x) => unsafe { x.read() } }
+}
+pub fn get2(s : Src) -> Int {
+  match s { B(x) | A(x) => unsafe { x.read() } }
+}
+pub fn main(w : World) -> Int {
+  io_println(w, get(A(R::{ n: 40 })).to_string())
+  io_println(w, get(B(S::{ n: 40 })).to_string())
+  io_println(w, get2(A(R::{ n: 50 })).to_string())
+  io_println(w, get2(B(S::{ n: 50 })).to_string())
+  0
+}
+EOF
+for ORB_CASE in or or2 guard2 unsafe_or; do
+  ORB_FILE="$ORB_DIR/$ORB_CASE.pion"
+  cp "$ORB_FILE" "$ORB_ORIG/$ORB_CASE.pion"
+  ORB_BEFORE="$("$PIONC" run "$ORB_FILE")"
+  ORB_OUT="$("$PIONC" lint --fix --json "$ORB_FILE")" || { echo "FAIL: $ORB_CASE lint --fix exited non-zero: $ORB_OUT" >&2; exit 1; }
+  python3 -S - "$ORB_CASE" "$ORB_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[2])
+if d.get("ok") is not True or d.get("fixed") != 0 or d.get("diagnostics") != []:
+    sys.exit(f"FAIL: {sys.argv[1]} --fix must find nothing to fix, got {d}")
+PYEOF
+  cmp -s "$ORB_ORIG/$ORB_CASE.pion" "$ORB_FILE" || { echo "FAIL: $ORB_CASE source changed by --fix" >&2; exit 1; }
+  ORB_AFTER="$("$PIONC" run "$ORB_FILE")"
+  [ "$ORB_BEFORE" = "$ORB_AFTER" ] || { echo "FAIL: $ORB_CASE output changed after --fix ($ORB_BEFORE -> $ORB_AFTER)" >&2; exit 1; }
+done
+
 # 14. Opt-in diagnostic-only `--rule L_DEBUG_ASSERT_IN_TEST`: unknown/missing rules rejected
 #     (incl. not swallowing flags), default lint zero-impact, accurate scoping (DTest, inline
 #     test, *_test.pion helper, nested debug_assert; never prod fn or bench), zero edits on

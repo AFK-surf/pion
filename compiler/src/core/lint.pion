@@ -1642,6 +1642,15 @@ struct LintDeclCtx {
   discards : Array[LintDiscard]
   map_lengths : Array[(Span, Span, String, Bool)]
   out : Array[Diagnostic]
+  /// Set while walking a guard or body shared by `|` patterns that bind names, or a repeat of an
+  /// unbound group: the types recorded there are one pattern's, so no type-dependent candidate is taken.
+  mut skip_type_diags : Bool
+  /// Set only inside a guard or body shared by `|` patterns that bind names (never for a group binding
+  /// none): there a call typed `Never` or an operation needing `unsafe` may be one pattern's alone.
+  mut in_binding_or : Bool
+  /// `span_key` of every block walked with `in_binding_or`, shared by the whole package: an
+  /// `L_UNUSED_UNSAFE` the checker found there is only one pattern's and is not reported.
+  binding_or_unsafe : Map[String, Bool]
 }
 
 ///|
@@ -2356,12 +2365,15 @@ fn lint_ty_is_never(ty : Ty) -> Bool {
 }
 
 ///|
-fn lint_expr_diverges(tc : TypeChecker, e : Expr) -> Bool {
+/// With `allow_tc_never` false only syntax counts (`return`, `break`, `continue`), never a call or
+/// expression the checker typed `Never`: in a body shared by `|` patterns binding names that type is
+/// one pattern's.
+fn lint_expr_diverges(tc : TypeChecker, e : Expr, allow_tc_never : Bool) -> Bool {
   let esp = expr_span(e)
-  if tc_is_never_call(tc, esp) {
+  if allow_tc_never && tc_is_never_call(tc, esp) {
     return true
   }
-  if tc.expr_tys.length() > 0 {
+  if allow_tc_never && tc.expr_tys.length() > 0 {
     match tc_expr_ty_get(tc, esp) {
       Some(ty) =>
         if lint_ty_is_never(ty) {
@@ -2373,7 +2385,7 @@ fn lint_expr_diverges(tc : TypeChecker, e : Expr) -> Bool {
   match e {
     EIf(_, then_s, else_opt, _) =>
       match else_opt {
-        Some(ee) => lint_stmts_diverge(tc, then_s) && lint_expr_diverges(tc, ee)
+        Some(ee) => lint_stmts_diverge(tc, then_s, allow_tc_never) && lint_expr_diverges(tc, ee, allow_tc_never)
         None => false
       }
     EMatch(_, arms, _) => {
@@ -2381,15 +2393,20 @@ fn lint_expr_diverges(tc : TypeChecker, e : Expr) -> Bool {
         return false
       }
       let mut i = 0
+      let mut last_og = 0
+      let mut grp_bound = false
       while i < arms.length() {
-        if !lint_expr_diverges(tc, arms[i].body) {
+        let og = arms[i].or_group
+        if og > 0 && og != last_og { grp_bound = lint_or_group_has_bindings(arms, i) }
+        last_og = og
+        if !lint_expr_diverges(tc, arms[i].body, allow_tc_never && !(og > 0 && grp_bound)) {
           return false
         }
         i = i + 1
       }
       true
     }
-    EBlock(stmts, _) => lint_stmts_diverge(tc, stmts)
+    EBlock(stmts, _) => lint_stmts_diverge(tc, stmts, allow_tc_never)
     EInt(_, _) => false
     EInt64(_, _) => false
     EUInt(_, _) => false
@@ -2427,13 +2444,13 @@ fn lint_expr_diverges(tc : TypeChecker, e : Expr) -> Bool {
 }
 
 ///|
-fn lint_stmt_diverges(tc : TypeChecker, s : Stmt) -> Bool {
+fn lint_stmt_diverges(tc : TypeChecker, s : Stmt, allow_tc_never : Bool) -> Bool {
   match s {
     SSkipped(_) => panic(BODY_LEFT_OUT)
     SReturn(_, _) => true
     SBreak(_) => true
     SContinue(_) => true
-    SExpr(e, _) => lint_expr_diverges(tc, e)
+    SExpr(e, _) => lint_expr_diverges(tc, e, allow_tc_never)
     SLet(_, _, _, _, _) => false
     SLetTuple(_, _, _, _) => false
     SAssign(_, _, _) => false
@@ -2449,10 +2466,10 @@ fn lint_stmt_diverges(tc : TypeChecker, s : Stmt) -> Bool {
 }
 
 ///|
-fn lint_stmts_diverge(tc : TypeChecker, stmts : Array[Stmt]) -> Bool {
+fn lint_stmts_diverge(tc : TypeChecker, stmts : Array[Stmt], allow_tc_never : Bool) -> Bool {
   let mut i = 0
   while i < stmts.length() {
-    if lint_stmt_diverges(tc, stmts[i]) {
+    if lint_stmt_diverges(tc, stmts[i], allow_tc_never) {
       return true
     }
     i = i + 1
@@ -2975,7 +2992,7 @@ fn lint_walk_block_ex(ctx : LintDeclCtx, stmts : Array[Stmt], tail_discarded : B
     if i + 1 == stmts.length() {
       tail_caps = scaps
     }
-    if !diverged && lint_stmt_diverges(ctx.tc, s) {
+    if !diverged && lint_stmt_diverges(ctx.tc, s, !ctx.in_binding_or) {
       diverged = true
     }
     i = i + 1
@@ -3416,7 +3433,11 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       acc
     }
     ETuple(es, _) => lint_walk_exprs_union(ctx, es)
-    EBlock(stmts, _) => lint_walk_block(ctx, stmts)
+    EBlock(stmts, sp) => {
+      // Where `lint_unused_unsafe(sp)` would report (`diag_new` maps a `#derive` column the same way).
+      if ctx.in_binding_or { ctx.binding_or_unsafe.set(span_key(span_new(sp.file, sp.line, span_user_col(sp.col))), true) }
+      lint_walk_block(ctx, stmts)
+    }
     EIf(cond, then_s, else_opt, _) => {
       match cond {
         EIs(_, pat, _) =>
@@ -3494,7 +3515,17 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       let mut merged_opt : Option[Map[Int, Array[Int]]] = None
       let mut acc = ctx.no_caps
       let mut i = 0
+      let mut last_og = 0
+      let mut grp_bound = false
+      let saved_skip = ctx.skip_type_diags
+      let saved_bor = ctx.in_binding_or
       while i < arms.length() {
+        // Unused-binding facts need every arm; type-dependent ones only an arm whose types are its own.
+        let og = arms[i].or_group
+        if og > 0 && og != last_og { grp_bound = lint_or_group_has_bindings(arms, i) }
+        ctx.skip_type_diags = saved_skip || (og > 0 && (og == last_og || grp_bound))
+        ctx.in_binding_or = saved_bor || (og > 0 && grp_bound)
+        last_og = og
         if pre_had {
           ctx.retained_caps = lint_clone_caps_map(pre_map)
         } else if ctx.retained_caps.length() > 0 {
@@ -3526,6 +3557,8 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
         lint_pop_scope(ctx)
         i = i + 1
       }
+      ctx.skip_type_diags = saved_skip
+      ctx.in_binding_or = saved_bor
       match merged_opt {
         Some(mm) => ctx.retained_caps = mm
         None => ()
@@ -3652,6 +3685,7 @@ fn lint_note_map_keys_length(
   arg_opt : Option[Expr],
   outer_sp : Span,
 ) -> Unit {
+  if ctx.skip_type_diags { return }
   match obj {
     EMethodCall(recv, name, args, keys) if name == "keys" && args.length() == 0 => {
       let sp = expr_span(recv)
@@ -3887,6 +3921,7 @@ fn lint_ignore_is_builtin(ctx : LintDeclCtx) -> Bool {
 /// expression statement. `let _ = <ident>` / `<ident> |> ignore`, annotated
 /// `let _ : T = ...` (static type assertions) and `Result` values are kept.
 fn lint_note_redundant_discard(ctx : LintDeclCtx, s : Stmt) -> Unit {
+  if ctx.skip_type_diags { return }
   match s {
     SLet(name, is_mut, TyMissing(_), init, sp) =>
       if name == "_" && !is_mut {
@@ -4186,6 +4221,7 @@ fn lint_check_fn_decl(
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
   map_lengths : Array[(Span, Span, String, Bool)],
+  bor_unsafe : Map[String, Bool],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -4215,6 +4251,9 @@ fn lint_check_fn_decl(
     closure_min_local_id: [],
     discards: [],
     map_lengths: map_lengths,
+    skip_type_diags: false,
+    in_binding_or: false,
+    binding_or_unsafe: bor_unsafe,
     out: out,
   }
   lint_push_scope(ctx)
@@ -4246,6 +4285,7 @@ fn lint_check_extern_fn_decl(
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
   map_lengths : Array[(Span, Span, String, Bool)],
+  bor_unsafe : Map[String, Bool],
   out : Array[Diagnostic],
 ) -> Unit {
   if !ef.has_body {
@@ -4271,6 +4311,9 @@ fn lint_check_extern_fn_decl(
     closure_min_local_id: [],
     discards: [],
     map_lengths: map_lengths,
+    skip_type_diags: false,
+    in_binding_or: false,
+    binding_or_unsafe: bor_unsafe,
     out: out,
   }
   lint_push_scope(ctx)
@@ -4301,6 +4344,7 @@ fn lint_check_const_decl(
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
   map_lengths : Array[(Span, Span, String, Bool)],
+  bor_unsafe : Map[String, Bool],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -4322,6 +4366,9 @@ fn lint_check_const_decl(
     closure_min_local_id: [],
     discards: [],
     map_lengths: map_lengths,
+    skip_type_diags: false,
+    in_binding_or: false,
+    binding_or_unsafe: bor_unsafe,
     out: out,
   }
   lint_push_scope(ctx)
@@ -4340,6 +4387,7 @@ fn lint_check_test_decl(
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
   map_lengths : Array[(Span, Span, String, Bool)],
+  bor_unsafe : Map[String, Bool],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -4360,6 +4408,9 @@ fn lint_check_test_decl(
     closure_min_local_id: [],
     discards: [],
     map_lengths: map_lengths,
+    skip_type_diags: false,
+    in_binding_or: false,
+    binding_or_unsafe: bor_unsafe,
     out: out,
   }
   lint_push_scope(ctx)
@@ -4581,18 +4632,7 @@ pub fn lint_package_full(
   let out : Array[Diagnostic] = []
   let idx_cache : Map[String, LintFileIndex] = Map([])
   let mut_has_target_rules = own_has_target_rules || has_target_rules
-  for d in tc.unsafe_lints {
-    if d.code == "L_UNUSED_UNSAFE" {
-      if mut_has_target_rules {
-        out.push(d)
-      } else {
-        out.push(match lint_get_file_index(raw_sources, idx_cache, d.file) {
-          Some(idx) => lint_add_unused_unsafe_edit(d, idx)
-          None => d
-        })
-      }
-    }
-  }
+  let bor_unsafe : Map[String, Bool] = Map([])
   let rule_da_in_test = enabled_rules.contains("L_DEBUG_ASSERT_IN_TEST")
   lint_check_imports(
     pkg,
@@ -4630,7 +4670,8 @@ pub fn lint_package_full(
                       check_debug_assert_in_test: in_test_file, locals: [], scopes: [],
                       is_bindings: Map([]), decl_idents: idents, retained_caps: Map([]),
                       alias_of: Map([]), closure_cap_stack: [], closure_min_local_id: [],
-                      discards: [], map_lengths: map_lengths, out: out,
+                      discards: [], map_lengths: map_lengths, out: out, skip_type_diags: false,
+                      in_binding_or: false, binding_or_unsafe: bor_unsafe,
                     }
                     lint_walk_expr(ctx, de)
                     lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
@@ -4642,19 +4683,19 @@ pub fn lint_package_full(
           }
         }
         DEnum(_) => ()
-        DFn(fd) => lint_check_fn_decl(tc, da, mut_has_target_rules, in_test_file, fd, raw_sources, idx_cache, map_lengths, out)
-        DExternFn(ef) => lint_check_extern_fn_decl(tc, da, mut_has_target_rules, in_test_file, ef, raw_sources, idx_cache, map_lengths, out)
+        DFn(fd) => lint_check_fn_decl(tc, da, mut_has_target_rules, in_test_file, fd, raw_sources, idx_cache, map_lengths, bor_unsafe, out)
+        DExternFn(ef) => lint_check_extern_fn_decl(tc, da, mut_has_target_rules, in_test_file, ef, raw_sources, idx_cache, map_lengths, bor_unsafe, out)
         DTrait(_) => ()
         DImpl(id) => {
           lint_check_impl_builtin_shadow(tc, id, out)
           let mut mi = 0
           while mi < id.methods.length() {
-            lint_check_fn_decl(tc, da, mut_has_target_rules, in_test_file, id.methods[mi], raw_sources, idx_cache, map_lengths, out)
+            lint_check_fn_decl(tc, da, mut_has_target_rules, in_test_file, id.methods[mi], raw_sources, idx_cache, map_lengths, bor_unsafe, out)
             mi = mi + 1
           }
         }
-        DConst(cd) => lint_check_const_decl(tc, mut_has_target_rules, in_test_file, cd, raw_sources, idx_cache, map_lengths, out)
-        DTest(td) => lint_check_test_decl(tc, da, mut_has_target_rules, rule_da_in_test && !td.is_bench, td, raw_sources, idx_cache, map_lengths, out)
+        DConst(cd) => lint_check_const_decl(tc, mut_has_target_rules, in_test_file, cd, raw_sources, idx_cache, map_lengths, bor_unsafe, out)
+        DTest(td) => lint_check_test_decl(tc, da, mut_has_target_rules, rule_da_in_test && !td.is_bench, td, raw_sources, idx_cache, map_lengths, bor_unsafe, out)
       }
       di = di + 1
     }
@@ -4670,8 +4711,66 @@ pub fn lint_package_full(
   lint_check_structure(pkg, tc, raw_sources, out)
   lint_check_dup_literal_predicates(pkg, tc, out)
   lint_check_manual_search_loops(pkg, tc, out)
+  // After the walks, which collect `bor_unsafe`: a block shared by `|` patterns binding names may need
+  // `unsafe` for one pattern only (`A(x) | B(x) => unsafe { x.read() }`), and the checker reports the others.
+  for d in tc.unsafe_lints {
+    if d.code == "L_UNUSED_UNSAFE" && !bor_unsafe.contains(span_key(span_new(d.file, d.line, d.col))) {
+      if mut_has_target_rules {
+        out.push(d)
+      } else {
+        out.push(match lint_get_file_index(raw_sources, idx_cache, d.file) {
+          Some(idx) => lint_add_unused_unsafe_edit(d, idx)
+          None => d
+        })
+      }
+    }
+  }
   lint_guard_diags_edits(out, raw_sources, idx_cache)
   lint_sort_and_dedup_diags(out)
+}
+
+///|
+/// Whether the `|` group of `arms[start]` binds a name. Its patterns share one guard and body, which the
+/// checker checks once per pattern, keeping only the last pattern's types, method resolutions and
+/// conversions: a name bound in each may have another type there, so a type-dependent rule skips them.
+fn lint_or_group_has_bindings(arms : Array[MatchArm], start : Int) -> Bool {
+  let og = arms[start].or_group
+  if og <= 0 { return false }
+  let bound : Map[String, Bool] = Map([])
+  for a in arms { if a.or_group == og { collect_pat_bindings(a.pat, bound) } }
+  bound.length() > 0
+}
+
+///|
+/// Whether argument `idx` (as written) of the call at `sp` is passed through a `#into` conversion:
+/// user code that runs after that argument is evaluated and before the next one is.
+fn lint_call_arg_has_into(tc : TypeChecker, sp : Span, idx : Int) -> Bool {
+  match tc_implicit_call_get(tc, sp, IC_TAG_ARG) {
+    Some(IcIntoArgs(arr)) => ic_find_arg(arr, idx) is Some(_)
+    Some(_) => true
+    None => false
+  }
+}
+
+///|
+/// `obj.write_byte(..)` on a built-in `StringBuilder`, never a user `write_byte`.
+fn lint_is_builtin_sb_write_byte(tc : TypeChecker, obj : Expr, msp : Span) -> Bool {
+  (tc_expr_ty_get(tc, expr_span(obj)) is Some(TStringBuilder)) && rm_get(tc.resolved_method_calls, msp, RM_TAG_BARE) == Some("__builtin__::write_byte")
+}
+
+///|
+/// The receiver of a zero-argument built-in `recv.length()` on a pure path of a built-in container or
+/// string: it runs no user code, so the call reads like a path. Any other `length()` may run user code.
+fn lint_builtin_length_recv(tc : TypeChecker, e : Expr) -> Option[Expr] {
+  match e {
+    EMethodCall(recv, "length", args, msp) if args.length() == 0 && li_is_pure_path(recv) &&
+      rm_get(tc.resolved_method_calls, msp, RM_TAG_BARE) == Some("__builtin__::length") =>
+      match tc_expr_ty_get(tc, expr_span(recv)) {
+        Some(TArray(_)) | Some(TFixedArray(_)) | Some(TImmArray(_)) | Some(TString) | Some(TStrView) | Some(TBytes) | Some(TImmBytes) | Some(TBytesView) | Some(TImmBytesView) | Some(TMap(_, _)) => Some(recv)
+        _ => None
+      }
+    _ => None
+  }
 }
 
 ///|
@@ -4686,6 +4785,7 @@ struct LintInlineSite {
   fn_id : String
   span : Span
   count : Int
+  label : String
 }
 
 ///|
@@ -4771,27 +4871,50 @@ fn lint_dlp_extract_or_chain(
 }
 
 ///|
+/// `match s { "a" | "b" | ... => true; _ => false }` on one subject: the parameter `require_ident`
+/// when given, else any pure non-`#thread_local` `String` path, as `lint_dlp_extract_or_chain` takes.
+fn lint_dlp_extract_match_pred(
+  tc : TypeChecker,
+  tls : Map[String, Bool],
+  shadow : Map[String, Bool],
+  e : Expr,
+  require_ident : String,
+) -> (String, Int) {
+  let (subj, arms) = match e { EMatch(s, a, _) if a.length() >= 2 => (s, a); _ => return ("", 0) }
+  if require_ident != "" {
+    match subj { EIdent(nm, _) if nm == require_ident => (); _ => return ("", 0) }
+  } else {
+    if !li_is_pure_path(subj) { return ("", 0) }
+    match ls_chain_subject_root(subj) {
+      Some(rt) if tls.contains(rt) && !shadow.contains(rt) => return ("", 0)
+      None => return ("", 0)
+      _ => ()
+    }
+    match tc_expr_ty_get(tc, expr_span(subj)) { Some(TString) => (); _ => return ("", 0) }
+  }
+  let last = arms[arms.length() - 1]
+  if !(last.pat is PWild(_)) || last.guard_expr is Some(_) || !(last.body is EBool(false, _)) {
+    return ("", 0)
+  }
+  let lits : Array[String] = []
+  let mut i = 0
+  while i < arms.length() - 1 {
+    let a = arms[i]
+    if a.guard_expr is Some(_) || !(a.body is EBool(true, _)) { return ("", 0) }
+    match a.pat {
+      PString(lit, _) => lits.push(lit)
+      _ => return ("", 0)
+    }
+    i = i + 1
+  }
+  lint_dlp_key_from_lits(lits)
+}
+
+///|
 fn lint_dlp_extract_pred_body(e : Expr, param_name : String, tc : TypeChecker, tls : Map[String, Bool]) -> (String, Int) {
   match e {
     EBinary("||", _, _, _) => lint_dlp_extract_or_chain(tc, tls, Map([]), e, param_name)
-    EMatch(EIdent(nm, _), arms, _) if nm == param_name && arms.length() >= 2 => {
-      let last = arms[arms.length() - 1]
-      if !(last.pat is PWild(_)) || last.guard_expr is Some(_) || !(last.body is EBool(false, _)) {
-        return ("", 0)
-      }
-      let lits : Array[String] = []
-      let mut i = 0
-      while i < arms.length() - 1 {
-        let a = arms[i]
-        if a.guard_expr is Some(_) || !(a.body is EBool(true, _)) { return ("", 0) }
-        match a.pat {
-          PString(lit, _) => lits.push(lit)
-          _ => return ("", 0)
-        }
-        i = i + 1
-      }
-      lint_dlp_key_from_lits(lits)
-    }
+    EMatch(_, _, _) => lint_dlp_extract_match_pred(tc, tls, Map([]), e, param_name)
     _ => ("", 0)
   }
 }
@@ -4824,6 +4947,47 @@ fn lint_dlp_emit_match(
 }
 
 ///|
+/// An inline `||` chain or `match` predicate with key `key`: it duplicates an existing helper, or,
+/// with none, counts toward a cluster when it sits in a function or method.
+fn lint_dlp_note_inline(
+  preds_by_key : Map[String, Array[LintPredEntry]],
+  clusters : Map[String, Array[LintInlineSite]],
+  shadow : Map[String, Bool],
+  cur_decl_span : Span,
+  cur_fn_id : String,
+  key : String,
+  n : Int,
+  sp : Span,
+  label : String,
+  out : Array[Diagnostic],
+) -> Unit {
+  match preds_by_key.get(key) {
+    Some(cands) => {
+      for cand in cands {
+        if cand.span.file == cur_decl_span.file && cand.span.line == cur_decl_span.line && cand.span.col == cur_decl_span.col {
+          continue
+        }
+        if shadow.contains(cand.name) {
+          continue
+        }
+        lint_dlp_emit_match(sp, cand, n, out)
+        break
+      }
+    }
+    // Only functions and methods count toward a cluster; constants and field defaults
+    // pass an empty `cur_fn_id`.
+    None =>
+      if cur_fn_id != "" {
+        let site = LintInlineSite::{ fn_id: cur_fn_id, span: sp, count: n, label: label }
+        match clusters.get(key) {
+          Some(arr) => arr.push(site)
+          None => clusters.set(key, [site])
+        }
+      }
+  }
+}
+
+///|
 fn lint_dlp_check_expr(
   tc : TypeChecker,
   tls : Map[String, Bool],
@@ -4842,30 +5006,7 @@ fn lint_dlp_check_expr(
       if !in_or {
         let (key, n) = lint_dlp_extract_or_chain(tc, tls, shadow, e, "")
         if key != "" {
-          match preds_by_key.get(key) {
-            Some(cands) => {
-              for cand in cands {
-                if cand.span.file == cur_decl_span.file && cand.span.line == cur_decl_span.line && cand.span.col == cur_decl_span.col {
-                  continue
-                }
-                if shadow.contains(cand.name) {
-                  continue
-                }
-                lint_dlp_emit_match(sp, cand, n, out)
-                break
-              }
-            }
-            // Only functions and methods count toward a cluster; constants and field defaults
-            // pass an empty `cur_fn_id`.
-            None =>
-              if cur_fn_id != "" {
-                let site = LintInlineSite::{ fn_id: cur_fn_id, span: sp, count: n }
-                match clusters.get(key) {
-                  Some(arr) => arr.push(site)
-                  None => clusters.set(key, [site])
-                }
-              }
-          }
+          lint_dlp_note_inline(preds_by_key, clusters, shadow, cur_decl_span, cur_fn_id, key, n, sp, "`||` chain", out)
         }
       }
       lint_dlp_check_expr(tc, tls, preds_by_key, clusters, shadow, cur_file, cur_decl_span, cur_fn_id, true, l, out)
@@ -4925,12 +5066,18 @@ fn lint_dlp_check_expr(
       for f in fields { lint_dlp_check_expr(tc, tls, preds_by_key, clusters, shadow, cur_file, cur_decl_span, cur_fn_id, false, f.value, out) }
     }
     EBlock(ss, _) => lint_dlp_check_stmts(tc, tls, preds_by_key, clusters, shadow, cur_file, cur_decl_span, cur_fn_id, ss, out)
-    EMatch(s, arms, _) => {
+    EMatch(s, arms, msp) => {
+      let (key, n) = lint_dlp_extract_match_pred(tc, tls, shadow, e, "")
+      if key != "" {
+        lint_dlp_note_inline(preds_by_key, clusters, shadow, cur_decl_span, cur_fn_id, key, n, msp, "`match`", out)
+      }
       lint_dlp_check_expr(tc, tls, preds_by_key, clusters, shadow, cur_file, cur_decl_span, cur_fn_id, false, s, out)
       let mut last_og = 0
-      for a in arms {
+      for i, a in arms {
         if a.or_group > 0 && a.or_group == last_og { continue }
         last_og = a.or_group
+        // `A(s) | B(s) => s == "a" || ...`: see `lint_or_group_has_bindings`.
+        if lint_or_group_has_bindings(arms, i) { continue }
         let saved : Array[String] = []; let pat_b : Map[String, Bool] = Map([]); collect_pat_bindings(a.pat, pat_b)
         for k in pat_b.keys() { ls_shadow_add(shadow, k, saved) }
         match a.guard_expr {
@@ -5172,9 +5319,9 @@ pub fn lint_check_dup_literal_predicates(pkg : Package, tc : TypeChecker, out : 
             out.push(lint_diag_with_edit(
               site.span,
               "L_DUP_LITERAL_PREDICATE",
-              "inline " + site.count.to_string() + "-literal `||` chain is duplicated across " + nfn + " functions; extract a shared `(String) -> Bool` predicate",
+              "inline " + site.count.to_string() + "-literal " + site.label + " is duplicated across " + nfn + " functions; extract a shared `(String) -> Bool` predicate",
               "shared `(String) -> Bool` predicate function",
-              "inline " + site.count.to_string() + "-literal `||` chain repeated in " + nfn + " functions",
+              "inline " + site.count.to_string() + "-literal " + site.label + " repeated in " + nfn + " functions",
               "extract a shared same-package `(String) -> Bool` predicate function and call it at each site",
               None,
             ))
@@ -5233,7 +5380,7 @@ fn lint_msl_is_zero_int(e : Expr) -> Bool {
 ///|
 fn lint_msl_is_inc_stmt(s : Stmt, iv : String) -> Bool {
   match s {
-    SCompoundAssign("+=", EIdent(nm, _), EInt("1", _), _) => nm == iv
+    SCompoundAssign("+", EIdent(nm, _), EInt("1", _), _) => nm == iv
     SAssign(EIdent(nm, _), EBinary("+", l, r, _), _) if nm == iv =>
       match (l, r) {
         (EIdent(a, _), EInt("1", _)) | (EInt("1", _), EIdent(a, _)) => a == iv
@@ -5518,7 +5665,7 @@ fn lint_msl_match_arr_body(
   false_flag : String,
   in_fn_tail : Bool,
 ) -> Int {
-  // Returns: 0 = no match, 1 = return true/false, 2 = found = true; break
+  // Returns: 0 = no match, 1 = return true/false, 2 = found = true; break, 3 = return false/true
   let expected_len = if need_inc { 2 } else { 1 }
   if body.length() != expected_len { return 0 }
   if need_inc && !lint_msl_is_inc_stmt(body[1], idx_opt) { return 0 }
@@ -5528,6 +5675,9 @@ fn lint_msl_match_arr_body(
         match ts[0] {
           SReturn(Some(EBool(true, _)), _) =>
             if lint_msl_next_is_bool(ss, loop_idx + 1, false, in_fn_tail) { 1 } else { 0 }
+          // `if x == t { return false } ... true`: the negated search.
+          SReturn(Some(EBool(false, _)), _) =>
+            if lint_msl_next_is_bool(ss, loop_idx + 1, true, in_fn_tail) { 3 } else { 0 }
           _ => 0
         }
       } else if ts.length() == 2 && false_flag != "" {
@@ -5562,9 +5712,10 @@ fn lint_msl_match_arr_body(
             None => return 0
             _ => ()
           }
+          // Only `found = true; break` writes the flag the target may read.
           lint_msl_is_pure_no_call(tc, tls, shadow, target) &&
             (forbid == "" || !lint_msl_expr_mentions(target, forbid)) &&
-            (false_flag == "" || !lint_msl_expr_mentions(target, false_flag))
+            (kind != 2 || false_flag == "" || !lint_msl_expr_mentions(target, false_flag))
         }
         _ => false
       }
@@ -5646,6 +5797,42 @@ fn lint_msl_match_str_loop(
 }
 
 ///|
+fn lint_msl_arr_want(kind : Int) -> String {
+  if kind == 3 { "!arr.contains(target)" } else { "arr.contains(target)" }
+}
+
+///|
+/// A loop over `0..<len(target_obj)` by `iv`, with `iv` already hiding every fact naming an outer `iv`.
+fn lint_msl_check_indexed(
+  tc : TypeChecker,
+  tls : Map[String, Bool],
+  shadow : Map[String, Bool],
+  len_of : Map[String, Expr],
+  sub_of : Map[String, (Expr, Expr)],
+  guards : Array[(Expr, Expr)],
+  iv : String,
+  target_obj : Expr,
+  body : Array[Stmt],
+  ss : Array[Stmt],
+  loop_idx : Int,
+  flag : String,
+  in_fn_tail : Bool,
+  sp : Span,
+  what : String,
+  out : Array[Diagnostic],
+) -> Unit {
+  let k = lint_msl_match_arr_body(tc, tls, shadow, target_obj, iv, "", body, false, ss, loop_idx, flag, in_fn_tail)
+  if k > 0 {
+    lint_msl_emit(sp, lint_msl_arr_want(k), what + " membership search loop", out)
+    return
+  }
+  let kind = lint_msl_match_str_loop(tc, tls, shadow, len_of, sub_of, guards, iv, target_obj, body, false, ss, loop_idx, in_fn_tail)
+  if kind != "" {
+    lint_msl_emit(sp, "s." + kind + "(p)", what + " " + kind + " comparison loop", out)
+  }
+}
+
+///|
 fn lint_msl_check_expr(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], e : Expr, out : Array[Diagnostic]) -> Unit {
   match e {
     EBlock(ss, _) => lint_msl_check_stmts(tc, tls, shadow, ss, false, out)
@@ -5671,15 +5858,9 @@ fn lint_msl_check_expr(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[S
       for i, a in arms {
         if a.or_group > 0 && a.or_group == last_og { continue }
         last_og = a.or_group
+        // `A(xs, k) | B(xs, k) => body`: see `lint_or_group_has_bindings`.
+        if lint_or_group_has_bindings(arms, i) { continue }
         let saved : Array[String] = []; let pat_b : Map[String, Bool] = Map([]); collect_pat_bindings(a.pat, pat_b)
-        if a.or_group > 0 {
-          // `A(xs, k) | B(xs, k) => body` shares one guard and body, type-checked once per
-          // pattern: a name the patterns bind may have another type in each, and only the last
-          // pattern's types stay recorded, so such a guard and body are left alone.
-          let mut j = i + 1
-          while j < arms.length() && arms[j].or_group == a.or_group { collect_pat_bindings(arms[j].pat, pat_b); j = j + 1 }
-          if pat_b.length() > 0 { continue }
-        }
         for k in pat_b.keys() { ls_shadow_add(shadow, k, saved) }
         match a.guard_expr { Some(g) => { lint_msl_check_expr(tc, tls, shadow, g, out); ls_shadow_add_all(shadow, flat_cond_is_names(g), saved) }; None => () }
         lint_msl_check_expr(tc, tls, shadow, a.body, out)
@@ -5717,8 +5898,9 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
         lint_msl_check_expr(tc, tls, shadow, arr, out)
         // `arr` is read outside the loop, before `elem_var` hides an outer name.
         let flag = if false_flag == elem_var { "" } else { false_flag }
-        if lint_msl_match_arr_body(tc, tls, shadow, arr, "", elem_var, body, false, ss, i, flag, in_fn_tail) > 0 {
-          lint_msl_emit(sp, "arr.contains(target)", "for-in membership search loop", out)
+        let k = lint_msl_match_arr_body(tc, tls, shadow, arr, "", elem_var, body, false, ss, i, flag, in_fn_tail)
+        if k > 0 {
+          lint_msl_emit(sp, lint_msl_arr_want(k), "for-in membership search loop", out)
         }
         let fs : Array[String] = []; ls_shadow_add(shadow, elem_var, fs)
         lint_msl_check_stmts(tc, tls, shadow, body, false, out)
@@ -5736,14 +5918,7 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
         let fs : Array[String] = []; ls_shadow_add(shadow, iv, fs)
         match target_opt {
           Some(target_obj) if !lint_msl_expr_mentions(target_obj, iv) =>
-            if lint_msl_match_arr_body(tc, tls, shadow, target_obj, iv, "", body, false, ss, i, flag, in_fn_tail) > 0 {
-              lint_msl_emit(sp, "arr.contains(target)", "indexed `for` membership search loop", out)
-            } else {
-              let kind = lint_msl_match_str_loop(tc, tls, shadow, len_of, sub_of, guards, iv, target_obj, body, false, ss, i, in_fn_tail)
-              if kind != "" {
-                lint_msl_emit(sp, "s." + kind + "(p)", "indexed `for` " + kind + " comparison loop", out)
-              }
-            }
+            lint_msl_check_indexed(tc, tls, shadow, len_of, sub_of, guards, iv, target_obj, body, ss, i, flag, in_fn_tail, sp, "indexed `for`", out)
           _ => ()
         }
         lint_msl_check_stmts(tc, tls, shadow, body, false, out)
@@ -5765,8 +5940,9 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
           EBinary("<", EIdent(iv, _), end_e, _) if zero_mut.contains(iv) && !lint_msl_stmts_mention(ss, iv, i + 1) => {
             match lint_msl_resolve_len_of(tc, tls, shadow, end_e, len_of) {
               Some(target_obj) => {
-                if lint_msl_match_arr_body(tc, tls, shadow, target_obj, iv, "", body, true, ss, i, false_flag, in_fn_tail) > 0 {
-                  lint_msl_emit(sp, "arr.contains(target)", "`while` membership search loop", out)
+                let k = lint_msl_match_arr_body(tc, tls, shadow, target_obj, iv, "", body, true, ss, i, false_flag, in_fn_tail)
+                if k > 0 {
+                  lint_msl_emit(sp, lint_msl_arr_want(k), "`while` membership search loop", out)
                   emitted = true
                 }
                 if !emitted {
@@ -5848,7 +6024,7 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
       SDebugAssert(l, r, _) => { lint_msl_check_expr(tc, tls, shadow, l, out); lint_msl_check_expr(tc, tls, shadow, r, out); clear_prelude() }
       SGuard(c, b, _) => { lint_msl_check_expr(tc, tls, shadow, c, out); lint_msl_check_stmts(tc, tls, shadow, b, false, out); ls_shadow_add_all(shadow, flat_cond_is_names(c), saved); clear_prelude() }
       SBenchLoop(b, _) => { lint_msl_check_stmts(tc, tls, shadow, b, false, out); clear_prelude() }
-      SFor(init, c, step, b, _) => {
+      SFor(init, c, step, b, sp) => {
         let fs : Array[String] = []
         match init {
           SLet(n, _, _, ini, _) => { lint_msl_check_expr(tc, tls, shadow, ini, out); ls_shadow_add(shadow, n, fs) }
@@ -5857,6 +6033,21 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
         }
         lint_msl_check_expr(tc, tls, shadow, c, out)
         lint_msl_check_stmts(tc, tls, shadow, [step], false, out)
+        // `for i = 0; i < end; i += 1` reads like `for i in 0..<end`, but `end` is read again inside
+        // the scope of `i` on every turn: it may not name `i`, and facts naming an outer `i` are stale.
+        match (init, c) {
+          (SLet(iv, _, _, ini, _), EBinary("<", EIdent(cv, _), end_e, _)) if cv == iv && lint_msl_is_zero_int(ini) && lint_msl_is_inc_stmt(step, iv) && !lint_msl_expr_mentions(end_e, iv) => {
+            let target_opt = lint_msl_resolve_len_of(tc, tls, shadow, end_e, len_of)
+            lint_msl_invalidate_name(iv, len_of, sub_of, zero_mut, guards)
+            let flag = if false_flag == iv { "" } else { false_flag }
+            match target_opt {
+              Some(target_obj) if !lint_msl_expr_mentions(target_obj, iv) =>
+                lint_msl_check_indexed(tc, tls, shadow, len_of, sub_of, guards, iv, target_obj, b, ss, i, flag, in_fn_tail, sp, "C-style `for`", out)
+              _ => ()
+            }
+          }
+          _ => ()
+        }
         lint_msl_check_stmts(tc, tls, shadow, b, false, out)
         ls_shadow_pop(shadow, fs); clear_prelude()
       }
