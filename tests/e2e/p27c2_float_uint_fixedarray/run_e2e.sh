@@ -208,6 +208,24 @@ if [ "$OUT" != "p27c2_float_uint_fixedarray ok" ]; then
   exit 1
 fi
 
+IMM_DEV=$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" run "$ROOT_DIR/tests/e2e/int_uint_imm_ext.pion")
+if [ "$IMM_DEV" != "int_uint_imm_ext ok" ]; then
+  echo "FAIL: int_uint_imm_ext (dev) output mismatch: $IMM_DEV" >&2
+  exit 1
+fi
+IMM_REL=$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" run --release "$ROOT_DIR/tests/e2e/int_uint_imm_ext.pion")
+if [ "$IMM_REL" != "int_uint_imm_ext ok" ]; then
+  echo "FAIL: int_uint_imm_ext (release) output mismatch: $IMM_REL" >&2
+  exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  IMM_WASM=$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" run --target wasm32 "$ROOT_DIR/tests/e2e/int_uint_imm_ext.pion")
+  if [ "$IMM_WASM" != "int_uint_imm_ext ok" ]; then
+    echo "FAIL: int_uint_imm_ext (wasm32) output mismatch: $IMM_WASM" >&2
+    exit 1
+  fi
+fi
+
 # ASan/LSan 0-leak verification for Float/UInt/UInt64 + FixedArray[String]
 CC_BIN="${CC:-cc}"
 # Probe an ASan link first: MSYS2 UCRT64 GCC compiles -fsanitize=address but ships no -lasan.

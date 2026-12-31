@@ -2251,6 +2251,41 @@ fn qbe_is_temp_reg(reg : String) -> Bool {
 }
 
 ///|
+fn qbe_try_norm_w_imm(reg : String, is_u32 : Bool) -> Option[String] {
+  let n = reg.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  if reg.code_unit_at(0) == 45 {
+    neg = true
+    i = 1
+    if i == n {
+      return None
+    }
+  }
+  let mut acc = 0L
+  while i < n {
+    let c = reg.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  let v = if neg { 0L - acc } else { acc }
+  let u = v & 4294967295L
+  if is_u32 {
+    Some(u.to_string())
+  } else if u >= 2147483648L {
+    Some((u - 4294967296L).to_string())
+  } else {
+    Some(u.to_string())
+  }
+}
+
+///|
 fn qbe_as_l(g : QbeGen, v : QbeVal) -> String {
   if qbe_is_double_ty(v.ty) {
     let dreg = if qbe_is_temp_reg(v.reg) {
@@ -2278,7 +2313,7 @@ fn qbe_as_l(g : QbeGen, v : QbeVal) -> String {
     t
   } else if qbe_is_uint32_ty(v.ty) {
     if !qbe_is_temp_reg(v.reg) {
-      v.reg
+      qbe_try_norm_w_imm(v.reg, true).unwrap_or(v.reg)
     } else {
       let t = qbe_tmp(g)
       qbe_emit(g, t + " =l extuw " + v.reg)
@@ -2286,7 +2321,7 @@ fn qbe_as_l(g : QbeGen, v : QbeVal) -> String {
     }
   } else if qbe_is_int32_ty(v.ty) {
     if !qbe_is_temp_reg(v.reg) {
-      v.reg
+      qbe_try_norm_w_imm(v.reg, false).unwrap_or(v.reg)
     } else {
       match g.w_to_l_ext.get(v.reg) {
         Some(rl) => rl
@@ -2626,7 +2661,20 @@ fn qbe_coerce_val_ex(g : QbeGen, v : QbeVal, target_ty : Ty, is_owned : Bool) ->
   let src_abi = qbe_abi_ty(v.ty)
   let dst_abi = qbe_abi_ty(target_ty)
   let reg = if src_abi == dst_abi {
-    v.reg
+    if src_abi == "w" &&
+      !qbe_is_temp_reg(v.reg) &&
+      qbe_is_uint32_ty(v.ty) != qbe_is_uint32_ty(target_ty) {
+      match qbe_try_norm_w_imm(v.reg, qbe_is_uint32_ty(target_ty)) {
+        Some(s) => s
+        None => {
+          let t = qbe_tmp(g)
+          qbe_emit(g, t + " =w copy " + v.reg)
+          t
+        }
+      }
+    } else {
+      v.reg
+    }
   } else {
     match (src_abi, dst_abi) {
       ("d", "l") | ("s", "l") => qbe_as_l(g, v)
@@ -2693,7 +2741,8 @@ fn qbe_store_heap_slot(g : QbeGen, reg : String, slot : String, ty : Ty) -> Unit
     qbe_emit4(g, "storel ", lreg, ", ", slot)
   } else if qbe_is_uint32_ty(ty) {
     if !qbe_is_temp_reg(reg) {
-      qbe_emit4(g, "storel ", reg, ", ", slot)
+      let imm = qbe_try_norm_w_imm(reg, true).unwrap_or(reg)
+      qbe_emit4(g, "storel ", imm, ", ", slot)
     } else {
       let t = qbe_tmp(g)
       qbe_emit3(g, t, " =l extuw ", reg)
@@ -2701,7 +2750,8 @@ fn qbe_store_heap_slot(g : QbeGen, reg : String, slot : String, ty : Ty) -> Unit
     }
   } else if qbe_is_int32_ty(ty) {
     if !qbe_is_temp_reg(reg) {
-      qbe_emit4(g, "storel ", reg, ", ", slot)
+      let imm = qbe_try_norm_w_imm(reg, false).unwrap_or(reg)
+      qbe_emit4(g, "storel ", imm, ", ", slot)
     } else {
       let rl = match g.w_to_l_ext.get(reg) {
         Some(existing) => existing
