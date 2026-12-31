@@ -1224,6 +1224,7 @@ bench "bench name" {
     exhaustive checking required on `enum`, `Bool`, `Option`, `Result`, and tuples;
     irrefutable tuple patterns satisfy exhaustiveness while refutable sub-patterns inside a variant require a fallback arm;
     wildcard `_` allowed;
+    or-patterns `Pat1 | Pat2` are supported at the top level of `match` arms (not inside `is`, `guard`, `while ... is`, or nested sub-patterns) and every alternative of a `|` group must bind the exact same set of variable names (order-independent, so `A((x, y)) | B((y, x))` is allowed when each name keeps its type) with compatible equal types, otherwise `E_TYPE_MISMATCH` is reported on the offending alternative's pattern span while error recovery continues checking the arm body;
     guarded arms do not satisfy exhaustiveness on their own, top-level `&&`/`is` bindings in `guard_cond` remain live through the arm body, and failed guards release both guard and pattern bindings cleanly without double-release and fall through to subsequent arms).
     A constant pattern matches what equals the constant: for one of an `enum` that has an `Eq::equal` written in the program, `match`, `is`, `guard` and `while ... is` run that function, and every check counts it as called there.
     When a guard fails, the arms below take the same value apart again: what the guard did to a part of it holds for every name that they give to this part, to a part of it or to a value it is in.
@@ -3689,7 +3690,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - When parse or type diagnostics exist, `"ok": false` and `"diagnostics": [...]` are included alongside any partial analysis results collected (exit code `1`; exit code `0` when `"ok": true`).
 - `types`: `pionc query types [--json] [--include-tests] [--target <t>] [--locked] [--offline] [--package <name>] <target>` — runs the real `TypeChecker` in opt-in type-recording mode (zero overhead on normal `check`/`build`,
   zero side effects on type inference or diagnostics) and outputs exact UTF-8 byte-span expression types (`expr_tys` with `start_byte`, `end_byte`, optional `op_byte`/`role`/`receiver_ty`/`ty_canon`,
-  and order-independent `ambiguous` + sorted `candidates` on shared or-pattern bodies), resolved call sites (`call_targets` classified into `pkg_fn` / `pkg_method` / `trait_method` / `builtin` / `ctor` / `closure_local` / `closure_param` / `closure_field` / `indirect` / `unresolved` / `ambiguous`),
+  and order-independent `ambiguous` + sorted `candidates` when error recovery inspects invalid heterogeneous or-pattern bodies), resolved call sites (`call_targets` classified into `pkg_fn` / `pkg_method` / `trait_method` / `builtin` / `ctor` / `closure_local` / `closure_param` / `closure_field` / `indirect` / `unresolved` / `ambiguous`),
   and binding types (`bindings` with exact identifier byte spans for `let`/`let_tuple`/`const`/`param`/`closure_param`/`for_range`/`for_in`/`for_in_idx`/`pattern`):
   ```json
   {
@@ -4142,8 +4143,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     When only dependencies declare `[targets]` rules, non-derive import `"machine"` edits remain enabled, while in files containing `#derive(...)` any dependency (including transitive dependencies) whose inactive `[targets]` files may conditionally supply `Show`, `WriteJson` or `FromJson` suppresses non-duplicate import deletion and insertion `"machine"` edits.
     When a selected package (or any transitive dependency it loads) declares non-empty `[targets]` rules, `L_UNUSED_MUT` conservatively treats any `let mut` binding used as a method-call receiver as needing mutability, and target/type-sensitive rules (`L_UNUSED_UNSAFE`, `L_REDUNDANT_DISCARD`, `L_MAP_KEYS_LENGTH`, and the idiom rules) retain their diagnostics and `fixit` hints with no `"machine"` edits so single-target `--fix` never breaks another target.
   - Every rule that reads checked types, method resolutions, unsafe operations, or `#into` conversions (`L_UNUSED_UNSAFE`, `L_REDUNDANT_DISCARD`, `L_MAP_KEYS_LENGTH`, the idiom rules, `L_MANUAL_SEARCH_LOOP`, `L_DUP_LITERAL_PREDICATE`, `L_RAW_HEX_PUSH`, and `L_IF_ELSE_LITERAL_CHAIN`) skips the guard and body that `|` patterns binding names share (`A(x) | B(x) => ...`):
-    the checker checks them once per pattern and keeps only the last pattern's facts, while a name may have another type in each pattern.
-    There `L_UNREACHABLE_CODE` takes a statement as diverging only by syntax (`return`, `break`, `continue`, or an `if`, `match` or block whose every branch ends so), never by a call or expression typed `Never`, which may be one pattern's alone.
+    type checking rejects mismatched binding sets or types across `|` alternatives with `E_TYPE_MISMATCH`, and the lint skip keeps only the shared guard and body of bound `|` groups out of type-dependent rules.
+    There `L_UNREACHABLE_CODE` takes a statement as diverging only by syntax (`return`, `break`, `continue`, or an `if`, `match` or block whose every branch ends so), never by a call or expression typed `Never`.
     The shared guard and body of a group binding no name are checked once, and every other arm of the `match` as usual;
     `L_UNUSED_LOCAL`, `L_UNUSED_MUT`, and the closure-cycle rules still see every arm.
   - Physical line counts (`L_FILE_TOO_LONG`) and `--fix` edit offsets are always computed against the original on-disk file text (never counting `#![no_io]` injected by `[no_io] enabled = true`).
@@ -4327,7 +4328,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     The lengths, offsets, and length guards a loop relies on (`let n = xs.length()`, `let off = s.length() - p.length()`, `if s.length() < p.length() { return false }`) count only through the built-in `length()` of a non-`#thread_local` `Array`/`FixedArray`/`ImmArray`/`String`/`StrView` path;
     any other statement or call between them and the loop discards them (`let mut i = 0` and `let mut found = false` keep them), and so does a later `let` or the loop variable rebinding a name they mention.
     The bound of a `for i = 0; i < n; ...` loop is read again inside the scope of `i`, so it may not name `i`.
-    The guard and body that `|` patterns binding names share (`A(xs, k) | B(xs, k) => ...`) are never checked, since each pattern may bind those names to another type.
+    The guard and body that `|` patterns binding names share (`A(xs, k) | B(xs, k) => ...`) are skipped (type checking also rejects mismatched binding sets or types across `|` alternatives with `E_TYPE_MISMATCH`).
   - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.

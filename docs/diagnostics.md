@@ -46,6 +46,8 @@ Common causes include a function body returning a different type than its declar
 - A value that one iteration uses: `let s = next()` in the body.
 - A call whose result is not needed: `let _ = next()` as the step.
 
+`E_TYPE_MISMATCH` is also emitted when alternatives of a `|` or-pattern in a `match` arm (`Pat1 | Pat2 => ...`) do not bind the exact same set of variable names (for example `A(x) | B(y)` or `A(x) | B(_)`) or bind a shared name with incompatible types (for example `A(x) | B(x)` where `A` carries `Int` and `B` carries `String`, or `A(R) | B(S)`). There is no automatic edit because splitting into separate arms duplicates the guard/body and renaming or discarding bindings depends on intent. If a binding is unused, replace it with `_`; otherwise bind the same variable names with the same types in every `|` alternative (reordering inside patterns such as `A((x, y)) | B((y, x))` is allowed when each name keeps its type), or split the arm into separate `match` arms.
+
 ```pion before
 pub fn add(a : Int, b : Int) -> String {
   a + b

@@ -1909,52 +1909,50 @@ if not d.get("ok") or d.get("diagnostics"):
     sys.exit(f"FAIL: af_w23_neg expected clean lint, got {d}")
 PYEOF
 
-# 13c. A `|` pattern binding names type-checks its shared guard and body once per alternative,
-#     so type-dependent rules (and `L_UNUSED_UNSAFE`) must leave them alone: `--fix` finds nothing,
-#     leaves every byte of the file, and the native output stays.
+# 13c. A `|` pattern binding names shares one guard and body across alternatives.
+#     Homogeneous bound `|` groups leave type-dependent rules (and `L_UNUSED_UNSAFE`) alone:
+#     `--fix` finds nothing, leaves every byte of the file, and the native output stays.
+#     Heterogeneous bound `|` groups are rejected with `E_TYPE_MISMATCH` and never rewritten.
 ORB_DIR="$TMP_DIR/or_bind"
 ORB_ORIG="$TMP_DIR/or_bind_orig"
 mkdir -p "$ORB_DIR" "$ORB_ORIG"
 wf > "$ORB_DIR/or.pion" <<'EOF'
-enum Shape { Wide(Int64); Small(Int) }
+enum Shape { Wide(Int64); Small(Int64) }
 pub fn size(s : Shape) -> String {
   match s { Wide(x) | Small(x) => x.to_int().to_string() }
 }
 pub fn main(w : World) -> Int {
   io_println(w, size(Wide(4294967297L)))
-  io_println(w, size(Small(7)))
+  io_println(w, size(Small(7L)))
   0
 }
 EOF
 wf > "$ORB_DIR/or2.pion" <<'EOF'
-enum Shape { Wide(Int64); Small(Int) }
+enum Shape { Wide(Int64); Small(Int64) }
 pub fn size(s : Shape) -> String {
   match s { Small(x) | Wide(x) => x.to_int().to_string() }
 }
 pub fn main(w : World) -> Int {
   io_println(w, size(Wide(4294967297L)))
-  io_println(w, size(Small(7)))
+  io_println(w, size(Small(7L)))
   0
 }
 EOF
 wf > "$ORB_DIR/guard2.pion" <<'EOF'
-enum Shape { Wide(Int64); Small(Int) }
+enum Shape { Wide(Int64); Small(Int64) }
 pub fn pick(s : Shape) -> Bool {
   match s { Wide(x) | Small(x) if x.to_int().to_string() == "1" => true; _ => false }
 }
 pub fn main(w : World) -> Int {
   io_println(w, pick(Wide(4294967297L)).to_string())
-  io_println(w, pick(Small(1)).to_string())
+  io_println(w, pick(Small(1L)).to_string())
   0
 }
 EOF
-# `read` needs `unsafe` on `A` only, whichever pattern comes last.
 wf > "$ORB_DIR/unsafe_or.pion" <<'EOF'
 struct R { n : Int }
 unsafe fn R::read(self : R) -> Int { self.n + 1 }
-struct S { n : Int }
-fn S::read(self : S) -> Int { self.n + 2 }
-enum Src { A(R); B(S) }
+enum Src { A(R); B(R) }
 pub fn get(s : Src) -> Int {
   match s { A(x) | B(x) => unsafe { x.read() } }
 }
@@ -1963,9 +1961,9 @@ pub fn get2(s : Src) -> Int {
 }
 pub fn main(w : World) -> Int {
   io_println(w, get(A(R::{ n: 40 })).to_string())
-  io_println(w, get(B(S::{ n: 40 })).to_string())
+  io_println(w, get(B(R::{ n: 40 })).to_string())
   io_println(w, get2(A(R::{ n: 50 })).to_string())
-  io_println(w, get2(B(S::{ n: 50 })).to_string())
+  io_println(w, get2(B(R::{ n: 50 })).to_string())
   0
 }
 EOF
@@ -1984,6 +1982,34 @@ PYEOF
   ORB_AFTER="$("$PIONC" run "$ORB_FILE")"
   [ "$ORB_BEFORE" = "$ORB_AFTER" ] || { echo "FAIL: $ORB_CASE output changed after --fix ($ORB_BEFORE -> $ORB_AFTER)" >&2; exit 1; }
 done
+wf > "$ORB_DIR/het_or.pion" <<'EOF'
+enum Shape { Wide(Int64); Small(Int) }
+pub fn size(s : Shape) -> String {
+  match s { Wide(x) | Small(x) => x.to_int().to_string() }
+}
+pub fn main(w : World) -> Int {
+  io_println(w, size(Small(7)))
+  0
+}
+EOF
+cp "$ORB_DIR/het_or.pion" "$ORB_ORIG/het_or.pion"
+set +e
+HET_OUT="$("$PIONC" lint --fix --json "$ORB_DIR/het_or.pion")"
+HET_RC=$?
+set -e
+[ "$HET_RC" -ne 0 ] || { echo "FAIL: het_or lint --fix unexpectedly succeeded: $HET_OUT" >&2; exit 1; }
+python3 -S - "$HET_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if d.get("ok") is not False:
+    sys.exit(f"FAIL: het_or expected ok=false, got {d}")
+diags = d.get("diagnostics") or []
+if not any(x.get("code") == "E_TYPE_MISMATCH" and "or-pattern binding `x`" in x.get("message", "") for x in diags):
+    sys.exit(f"FAIL: het_or expected E_TYPE_MISMATCH on or-pattern binding x, got {d}")
+if any(x.get("code", "").startswith("L_") for x in diags):
+    sys.exit(f"FAIL: het_or must not emit L_* when E_* exists, got {d}")
+PYEOF
+cmp -s "$ORB_ORIG/het_or.pion" "$ORB_DIR/het_or.pion" || { echo "FAIL: het_or source changed by --fix" >&2; exit 1; }
 
 # 14. Opt-in diagnostic-only `--rule L_DEBUG_ASSERT_IN_TEST`: unknown/missing rules rejected
 #     (incl. not swallowing flags), default lint zero-impact, accurate scoping (DTest, inline
