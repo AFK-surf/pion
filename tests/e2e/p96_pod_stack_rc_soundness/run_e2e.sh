@@ -2178,6 +2178,11 @@ fn trap_after(p : Sink, xs : Array[Int], n : Int) -> Int {
   while i < n { p.h = p.h + 1L; i = i + 1 }
   xs[n]
 }
+fn trap_multi(p : Sink, xs : Array[Int], n : Int) -> Int {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; p.h = p.h + 2L; i = i + 1 }
+  p.h.to_int() + xs[n]
+}
 fn div_after(p : Sink, d : Int) -> Int {
   let mut i = 0
   while i < 3 { p.h = p.h + 1L; i = i + 1 }
@@ -2272,6 +2277,7 @@ pub extern "C" fn fill(c : Int) -> Int = "fill" {
 }
 pub extern "C" fn warm() -> Int = "warm" { GX.length() + GQ.k + GH.v.a.to_int() + (match GE { A(v) => v.a.to_int(); B(_, _) => 0 }) + (if POOL.l1 is None { 1 } else { 0 }) }
 pub extern "C" fn feed(n : Int) -> Int = "feed" { trap_after(G, [10, 20, 30], n) }
+pub extern "C" fn feed_multi(n : Int) -> Int = "feed_multi" { trap_multi(G, [10, 20, 30], n) }
 pub extern "C" fn divs(d : Int) -> Int = "divs" { div_after(G, d) }
 pub extern "C" fn asrt(n : Int) -> Int = "asrt" { asrt_after(G, n) }
 pub extern "C" fn x_let(n : Int) -> Int = "x_let" { let_cat(G, big(), n) }
@@ -2311,6 +2317,7 @@ P11T
       const mod = await WebAssembly.compile(new Uint8Array(outB));
       const tests = [
         ["feed", 5, (h, r) => h === 5 && r === 10],
+        ["feed_multi", 5, (h, r) => h === 15 && r === 20],
         ["divs", 0, (h, r) => h === 3 && r === 8],
         ["asrt", 4, (h, r) => h === 4 && r === 9],
         ["x_let", 9, (h, r) => h === 9 && r === 14],
@@ -2325,7 +2332,7 @@ P11T
         ["x_fopt", 5, (h, r) => h === 1 && r === 2, true],
         ["x_mfield", 5, (h, r) => h === 1 && r === 2, true],
       ];
-      const mustTrap = new Set(["feed", "x_let", "x_cat", "x_node", "x_ctor", "x_tuple", "x_arrlit", "x_clos", "x_box", "x_blen", "x_fopt", "x_mfield"]);
+      const mustTrap = new Set(["feed", "feed_multi", "x_let", "x_cat", "x_node", "x_ctor", "x_tuple", "x_arrlit", "x_clos", "x_box", "x_blen", "x_fopt", "x_mfield"]);
       const res = [];
       for (const [f, a, ok, exhaust] of tests) {
         const rt = createPionRuntime({ eprintln: () => {}, print: () => {}, println: () => {} });

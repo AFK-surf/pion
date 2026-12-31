@@ -5021,6 +5021,41 @@ test "pir sroa: writeback-safe mut POD struct parameter scalarization and alias 
     #|  while i < n { s.h = s.h + 3L; i = i + 1 }
     #|  s.h + xs[n].to_int64()
     #|}
+    #|pub fn hot_wasm_trap_multi(s : Sink2, xs : Array[Int], n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 3L; s.h = s.h ^ i.to_int64(); i = i + 1 }
+    #|  s.h + xs[n].to_int64()
+    #|}
+    #|pub fn hot_wasm_call_multi(s : Sink2, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 10L; s.h = s.h ^ i.to_int64(); s.h = s.h * 3L; s.h = s.h + (n ^ i).to_int64(); i = i + 1 }
+    #|  app_bump(5L)
+    #|  s.h + 1L
+    #|}
+    #|pub fn hot_wasm_xpkg_multi(s : wplib::LibSink, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 3L; s.h = s.h ^ i.to_int64(); s.h = s.h * 5L; s.h = s.h + (n ^ i).to_int64(); i = i + 1 }
+    #|  let _ = wplib::lib_bump_global(7L)
+    #|  s.h
+    #|}
+    #|struct JpS { b : Int; n : Int; mut pos : Int; mut bad : Bool }
+    #|fn jps_fail(p : JpS, msg : String) -> Unit { let _ = msg.length(); let mut k = 0; while k < 1 { p.bad = true; k = k + 1 } }
+    #|fn jps_str(p : JpS, x : Int) -> Unit { while p.pos < p.n { p.pos = p.pos + 1; if p.pos == x { return } }; jps_fail(p, "eof") }
+    #|pub fn wasm_jp_pass(p : JpS, k : Int) -> Unit {
+    #|  while p.pos < p.n {
+    #|    let mut j = 0
+    #|    while j < k { p.pos = p.pos + 1; j = j + 1 }
+    #|    if p.pos < p.n { jps_str(p, k) }
+    #|    if p.pos == k * 3 { jps_fail(p, "bad") }
+    #|  }
+    #|  jps_fail(p, "unterminated")
+    #|}
+    #|pub fn wasm_jp_list_bounded(p : JpS, limit : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < limit && p.pos < p.n { p.pos = p.pos + 1; i = i + 1 }
+    #|  if p.pos < p.n { jps_str(p, limit) }
+    #|  jps_fail(p, "unterminated")
+    #|}
     #|pub fn call_local_alias(s : Sink2, n : Int) -> Int64 {
     #|  let mut i = 0
     #|  while i < n { s.h = s.h + 10L; i = i + 1 }
@@ -5197,35 +5232,13 @@ test "pir sroa: writeback-safe mut POD struct parameter scalarization and alias 
   for wasm in [false, true] {
     let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, ["wplib"], wasm, if wasm { "wasm32" } else { "" }, "", false).ssa
     // hot_bytes_simd: 7 params, trap-free inner loop, cold bare-sink fallback.
-    // Wasm32 must scalarize with 0 %p1 refs in the inner loop; Native guards arity > 6.
+    // Native guards arity > 6; Wasm32 size gate skips because 1 RMW vs 7 pro/wb/reload ops bloats code.
     let f_hot = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_hot_bytes_simd")
     assert_true(f_hot.length() > 0, "missing hot_bytes_simd")
-    let mul_pos = f_hot.index_of("1099511628211")
     let hot_head = slice_str(f_hot, 0, if f_hot.length() > 360 { 360 } else { f_hot.length() })
     if wasm {
-      assert_true(hot_head.contains("loadl %p1"), "wasm hot_bytes_simd must load sink.h once at entry:\n" + f_hot)
-      assert_true(mul_pos > 0, "wasm hot_bytes_simd missing FNV mul:\n" + f_hot)
-      let hot_pre = slice_str(f_hot, 0, mul_pos)
-      let mut wh_pos = -1
-      let mut wp_i = 0
-      while wp_i < hot_pre.length() {
-        let wi = slice_str(hot_pre, wp_i, hot_pre.length()).index_of("@wh_b_")
-        if wi < 0 { break }
-        wh_pos = wp_i + wi
-        wp_i = wp_i + wi + 6
-      }
-      let hot_tail = slice_str(f_hot, mul_pos, f_hot.length())
-      let hot_then_off = hot_tail.index_of("@pir_then_")
-      let hot_endif_off = if hot_then_off > 0 { slice_str(hot_tail, hot_then_off, hot_tail.length()).index_of("@pir_endif_") } else { -1 }
-      let hot_end_off = if hot_then_off > 0 && hot_endif_off > 0 {
-        slice_str(hot_tail, hot_then_off + hot_endif_off, hot_tail.length()).index_of("@wh_e_")
-      } else { -1 }
-      assert_true(wh_pos >= 0 && hot_then_off > 0 && hot_endif_off > 0 && hot_end_off > 0,
-        "wasm hot_bytes_simd loop markers missing:\n" + f_hot)
-      let hot_part1 = slice_str(f_hot, wh_pos, mul_pos + hot_then_off)
-      let hot_part2 = slice_str(hot_tail, hot_then_off + hot_endif_off, hot_then_off + hot_endif_off + hot_end_off)
-      assert_true(!hot_part1.contains("loadl %p1") && !hot_part1.contains(", %p1") && !hot_part2.contains("loadl %p1") && !hot_part2.contains(", %p1"),
-        "wasm hot_bytes_simd must keep sink.h out of linear memory in hot loop:\n" + f_hot)
+      assert_true(!hot_head.contains("=l loadl %p1\n storel "),
+        "wasm hot_bytes_simd must skip when pro/wb/reload ops bloat code size:\n" + f_hot)
       assert_true(f_hot.contains("call $pion_pkg_wpapp_fn_cold_scalar_row"),
         "wasm hot_bytes_simd must keep cold_scalar_row call:\n" + f_hot)
     } else {
@@ -5250,33 +5263,58 @@ test "pir sroa: writeback-safe mut POD struct parameter scalarization and alias 
       assert_true(count_sub(s4_body, ", %p1") == 0 && count_sub(s4_body, "loadl %p1") == 0,
         "hot_pure_sink4 must not touch %p1 inside loop:\n" + f_s4)
     }
-    // Wasm32 trap after trap-free loop must flush dirty field before trapping `xs[n]`.
+    // Single-RMW trap/call-after cases scalarize on Native; Wasm32 size gate skips them (high wb/reload ratio).
     let f_trap = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_hot_wasm_trap_after")
-    assert_true(f_trap.length() > 0 && f_trap.contains("loadl %p0\n storel "), "hot_wasm_trap_after must scalarize:\n" + f_trap)
-    if wasm {
-      let tr_exit = f_trap.index_of("@wh_e_")
-      assert_true(tr_exit > 0 && slice_str(f_trap, tr_exit, f_trap.length()).contains(", %p0"),
-        "wasm hot_wasm_trap_after must flush %p0 before trap:\n" + f_trap)
-    }
-    // Local & cross-package non-pure calls after profitable loop must write back before and reload after.
+    assert_true(f_trap.length() > 0, "missing hot_wasm_trap_after")
     let f_loc = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_call_local_alias")
-    let loc_call = f_loc.index_of("call $pion_pkg_wpapp_fn_app_bump")
-    assert_true(loc_call > 0, "call_local_alias must call app_bump:\n" + f_loc)
-    let loc_before = slice_str(f_loc, 0, loc_call)
-    let loc_after = slice_str(f_loc, loc_call, f_loc.length())
-    assert_true(loc_before.contains("storel ") && loc_before.contains(", %p0") && loc_after.contains("loadl %p0"),
-      "call_local_alias must write back before and reload after app_bump:\n" + f_loc)
     let f_xp = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_call_xpkg_alias")
-    let xp_call = f_xp.index_of("call $pion_pkg_wplib_fn_lib_bump_global")
-    assert_true(xp_call > 0, "call_xpkg_alias must call lib_bump_global:\n" + f_xp)
-    let xp_before = slice_str(f_xp, 0, xp_call)
-    let xp_after = slice_str(f_xp, xp_call, f_xp.length())
-    assert_true(xp_before.contains("storel ") && xp_before.contains(", %p0") && xp_after.contains("loadl %p0"),
-      "call_xpkg_alias must write back before and reload after lib_bump_global:\n" + f_xp)
     let f_ret = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_call_before_ret_reads")
-    let ret_call = f_ret.index_of("call $pion_pkg_wpapp_fn_app_bump")
-    assert_true(ret_call > 0 && slice_str(f_ret, ret_call, f_ret.length()).contains("loadl %p0"),
-      "call_before_ret_reads must reload after app_bump when return reads s.h:\n" + f_ret)
+    if wasm {
+      for pair in [
+        ("hot_wasm_trap_after", f_trap), ("call_local_alias", f_loc), ("call_xpkg_alias", f_xp), ("call_before_ret_reads", f_ret),
+        ("wasm_jp_pass", qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_wasm_jp_pass")),
+        ("wasm_jp_list_bounded", qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_wasm_jp_list_bounded")),
+      ] {
+        let fh = slice_str(pair.1, 0, if pair.1.length() > 260 { 260 } else { pair.1.length() })
+        assert_true(pair.1.length() > 0 && !fh.contains("=l loadl %p0\n storel ") && !fh.contains("=w loadsw %p0\n storew "),
+          "wasm " + pair.0 + " must skip when pro/wb/reload ops bloat code size:\n" + pair.1)
+      }
+    } else {
+      assert_true(f_trap.contains("loadl %p0\n storel "), "hot_wasm_trap_after must scalarize:\n" + f_trap)
+      let loc_call = f_loc.index_of("call $pion_pkg_wpapp_fn_app_bump")
+      assert_true(loc_call > 0, "call_local_alias must call app_bump:\n" + f_loc)
+      let loc_before = slice_str(f_loc, 0, loc_call)
+      let loc_after = slice_str(f_loc, loc_call, f_loc.length())
+      assert_true(loc_before.contains("storel ") && loc_before.contains(", %p0") && loc_after.contains("loadl %p0"),
+        "call_local_alias must write back before and reload after app_bump:\n" + f_loc)
+      let xp_call = f_xp.index_of("call $pion_pkg_wplib_fn_lib_bump_global")
+      assert_true(xp_call > 0, "call_xpkg_alias must call lib_bump_global:\n" + f_xp)
+      let xp_before = slice_str(f_xp, 0, xp_call)
+      let xp_after = slice_str(f_xp, xp_call, f_xp.length())
+      assert_true(xp_before.contains("storel ") && xp_before.contains(", %p0") && xp_after.contains("loadl %p0"),
+        "call_xpkg_alias must write back before and reload after lib_bump_global:\n" + f_xp)
+      let ret_call = f_ret.index_of("call $pion_pkg_wpapp_fn_app_bump")
+      assert_true(ret_call > 0 && slice_str(f_ret, ret_call, f_ret.length()).contains("loadl %p0"),
+        "call_before_ret_reads must reload after app_bump when return reads s.h:\n" + f_ret)
+    }
+    // Multi-RMW profitable cases still scalarize on Wasm32 and keep full trap/call writeback+reload safety.
+    let f_tm = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_hot_wasm_trap_multi")
+    assert_true(f_tm.length() > 0 && f_tm.contains("loadl %p0\n storel "), "hot_wasm_trap_multi must scalarize:\n" + f_tm)
+    if wasm {
+      let tr_exit = f_tm.index_of("@wh_e_")
+      assert_true(tr_exit > 0 && slice_str(f_tm, tr_exit, f_tm.length()).contains(", %p0"),
+        "wasm hot_wasm_trap_multi must flush %p0 before trap:\n" + f_tm)
+    }
+    let f_cm = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_hot_wasm_call_multi")
+    let cm_call = f_cm.index_of("call $pion_pkg_wpapp_fn_app_bump")
+    assert_true(cm_call > 0 && f_cm.contains("loadl %p0\n storel "), "hot_wasm_call_multi must scalarize and call app_bump:\n" + f_cm)
+    assert_true(slice_str(f_cm, 0, cm_call).contains(", %p0") && slice_str(f_cm, cm_call, f_cm.length()).contains("loadl %p0"),
+      "hot_wasm_call_multi must write back before and reload after app_bump:\n" + f_cm)
+    let f_xm = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_hot_wasm_xpkg_multi")
+    let xm_call = f_xm.index_of("call $pion_pkg_wplib_fn_lib_bump_global")
+    assert_true(xm_call > 0 && f_xm.contains("loadl %p0\n storel "), "hot_wasm_xpkg_multi must scalarize and call lib_bump_global:\n" + f_xm)
+    assert_true(slice_str(f_xm, 0, xm_call).contains(", %p0") && slice_str(f_xm, xm_call, f_xm.length()).contains("loadl %p0"),
+      "hot_wasm_xpkg_multi must write back before and reload after lib_bump_global:\n" + f_xm)
     // Fail-closed cases: no entry->slot copy (compiler emits 1-space indent).
     for name in [
       "fail_inlined_global", "fail_barrier_in_loop", "fail_sb_in_loop", "fail_rare_if",

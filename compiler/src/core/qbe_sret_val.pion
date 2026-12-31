@@ -2005,8 +2005,7 @@ fn qbe_wm_expr(g : QbeGen, e : LExpr, w : QbeWideMut) -> LExpr {
   }
   match e {
     LField(LVar(vn, _), fname, sty, _) if w.fnames.length() > 0 && vn == w.name => {
-      let mut fi = 0
-      while fi < w.fnames.length() && w.fnames[fi] != fname { fi = fi + 1 }
+      let fi = qbe_wp_fidx(w, fname)
       if fi >= w.fnames.length() || !ty_compat_eq(subst_ty(sty, g.cur_type_subst), subst_ty(w.ty, g.cur_type_subst)) {
         w.bad[0] = true
         return e
@@ -2507,8 +2506,7 @@ fn qbe_wp_scan_expr(g : QbeGen, e : LExpr, w : QbeWideMut, pname : String, norm_
     LLit(_, _, _) | LFnRef(_, _, _) => true
     LConstRef(_, cty) => !qbe_wp_ty_mentions_struct(g, cty, norm_sn)
     LField(LVar(vn, _), fname, sty, _) if pname.length() > 0 && vn == pname => {
-      let mut fi = 0
-      while fi < w.fnames.length() && w.fnames[fi] != fname { fi = fi + 1 }
+      let fi = qbe_wp_fidx(w, fname)
       if fi < w.fnames.length() && ty_compat_eq(subst_ty(sty, g.cur_type_subst), w.ty) {
         stats[1] = stats[1] | (1 << fi)
         true
@@ -2577,8 +2575,7 @@ fn qbe_wp_scan_block(g : QbeGen, b : LBlock, w : QbeWideMut, pname : String, nor
           if path.length() != 1 || stys.length() != 1 || !ty_compat_eq(subst_ty(stys[0], g.cur_type_subst), w.ty) {
             return false
           }
-          let mut fi = 0
-          while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+          let fi = qbe_wp_fidx(w, path[0])
           if fi >= w.fnames.length() || !w.fmuts[fi] { return false }
           stats[0] = stats[0] | (1 << fi)
           true
@@ -2675,23 +2672,36 @@ fn qbe_wp_block_has_barrier(g : QbeGen, b : LBlock, pname : String) -> Bool {
 }
 
 ///|
-fn qbe_wp_expr_read_mask(e : LExpr, w : QbeWideMut) -> Int {
+fn qbe_wp_fidx(w : QbeWideMut, f : String) -> Int { let mut i = 0; while i < w.fnames.length() && w.fnames[i] != f { i = i + 1 }; i }
+///| Read bitmask (`cnt == false`) or scalarized field-read count (`cnt == true`).
+fn qbe_wp_expr_read_mask(e : LExpr, w : QbeWideMut, cnt : Bool) -> Int {
   match e {
     LField(LVar(vn, _), fname, _, _) if vn == w.name => {
-      let mut fi = 0
-      while fi < w.fnames.length() && w.fnames[fi] != fname { fi = fi + 1 }
-      if fi < w.fnames.length() { 1 << fi } else { 0 }
+      let fi = qbe_wp_fidx(w, fname)
+      if fi >= w.fnames.length() { 0 } else if cnt { if fi < w.elems.length() && w.elems[fi].length() > 0 { 1 } else { 0 } } else { 1 << fi }
     }
-    LBin(_, a, b, _) => qbe_wp_expr_read_mask(a, w) | qbe_wp_expr_read_mask(b, w)
-    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) => qbe_wp_expr_read_mask(a, w)
-    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
-      let mut m = 0
-      for x in es { m = m | qbe_wp_expr_read_mask(x, w) }
-      m
-    }
-    LIte(c, a, b, _) => qbe_wp_expr_read_mask(c, w) | qbe_wp_expr_read_mask(a, w) | qbe_wp_expr_read_mask(b, w)
+    LBin(_, a, b, _) => if cnt { qbe_wp_expr_read_mask(a, w, true) + qbe_wp_expr_read_mask(b, w, true) } else { qbe_wp_expr_read_mask(a, w, false) | qbe_wp_expr_read_mask(b, w, false) }
+    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) => qbe_wp_expr_read_mask(a, w, cnt)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => { let mut m = 0; for x in es { let v = qbe_wp_expr_read_mask(x, w, cnt); m = if cnt { m + v } else { m | v } }; m }
+    LIte(c, a, b, _) => if cnt { qbe_wp_expr_read_mask(c, w, true) + qbe_wp_expr_read_mask(a, w, true) + qbe_wp_expr_read_mask(b, w, true) } else { qbe_wp_expr_read_mask(c, w, false) | qbe_wp_expr_read_mask(a, w, false) | qbe_wp_expr_read_mask(b, w, false) }
     _ => 0
   }
+}
+///| Count direct reads/writes of `w`'s scalarized fields in `b`.
+fn qbe_wp_mem_ops(b : LBlock, w : QbeWideMut) -> Int {
+  let mut n = match b.tail { Some(te) => qbe_wp_expr_read_mask(te, w, true); None => 0 }
+  for s in b.stmts {
+    n = n + match s {
+      LSSetField(r, _, path, _, v) => { let fi = if r == w.name && path.length() == 1 { qbe_wp_fidx(w, path[0]) } else { w.elems.length() }; qbe_wp_expr_read_mask(v, w, true) + (if fi < w.elems.length() && w.elems[fi].length() > 0 { 1 } else { 0 }) }
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) => qbe_wp_expr_read_mask(e, w, true)
+      LSCall(_, _, callee, args, _, _, _) => { let mut c = match callee { CClosure(ce) => qbe_wp_expr_read_mask(ce, w, true); _ => 0 }; for a in args { if a is AVal(ae) { c = c + qbe_wp_expr_read_mask(ae, w, true) } }; c }
+      LSIf(c, tb, eb, _, _) => qbe_wp_expr_read_mask(c, w, true) + qbe_wp_mem_ops(tb, w) + qbe_wp_mem_ops(eb, w)
+      LSMatch(sc, _, arms, _, _) => { let mut c = qbe_wp_expr_read_mask(sc, w, true); for a in arms { c = c + qbe_wp_mem_ops(a.body, w) }; c }
+      LSLoop(lb) => qbe_wp_mem_ops(lb, w)
+      _ => 0
+    }
+  }
+  n
 }
 
 ///|
@@ -2720,21 +2730,20 @@ fn qbe_wp_loop_rmw_mask(g : QbeGen, b : LBlock, w : QbeWideMut, active_mask : In
           for ls in trunk.stmts {
             match ls {
               LSSetField(r, _, path, _, v) if r == w.name && path.length() == 1 => {
-                rm = rm | qbe_wp_expr_read_mask(v, w)
-                let mut fi = 0
-                while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+                rm = rm | qbe_wp_expr_read_mask(v, w, false)
+                let fi = qbe_wp_fidx(w, path[0])
                 if fi < w.fnames.length() && w.fmuts[fi] { wm = wm | (1 << fi) }
               }
               LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
-                rm = rm | qbe_wp_expr_read_mask(e, w)
+                rm = rm | qbe_wp_expr_read_mask(e, w, false)
               LSCall(_, _, callee, args, _, _, _) => {
-                match callee { CClosure(ce) => rm = rm | qbe_wp_expr_read_mask(ce, w); _ => () }
-                for a in args { match a { AVal(ae) => rm = rm | qbe_wp_expr_read_mask(ae, w); _ => () } }
+                match callee { CClosure(ce) => rm = rm | qbe_wp_expr_read_mask(ce, w, false); _ => () }
+                for a in args { match a { AVal(ae) => rm = rm | qbe_wp_expr_read_mask(ae, w, false); _ => () } }
               }
               _ => ()
             }
           }
-          if trunk.tail is Some(te) { rm = rm | qbe_wp_expr_read_mask(te, w) }
+          if trunk.tail is Some(te) { rm = rm | qbe_wp_expr_read_mask(te, w, false) }
           mask = mask | (rm & wm & active_mask)
         }
       }
@@ -2752,8 +2761,7 @@ fn qbe_wp_written_mask(b : LBlock, w : QbeWideMut) -> Int {
   for s in b.stmts {
     match s {
       LSSetField(r, _, path, _, _) if r == w.name && path.length() == 1 => {
-        let mut fi = 0
-        while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+        let fi = qbe_wp_fidx(w, path[0])
         if fi < w.fnames.length() && w.fmuts[fi] && w.elems[fi].length() > 0 { mask = mask | (1 << fi) }
       }
       LSIf(_, tb, eb, _, _) => mask = mask | qbe_wp_written_mask(tb, w) | qbe_wp_written_mask(eb, w)
@@ -2813,8 +2821,7 @@ fn qbe_wp_block(g : QbeGen, b : LBlock, w : QbeWideMut, dirty_in : Int) -> (LBlo
         if g.target_wasm && dirty != 0 && qbe_wp_expr_may_trap(g, v) { qbe_wp_wb(w, dirty, out); dirty = 0 }
         let nv = qbe_wm_expr(g, v, w)
         if r == w.name {
-          let mut fi = 0
-          while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+          let fi = qbe_wp_fidx(w, path[0])
           if w.elems[fi].length() > 0 {
             out.push(LSAssign(w.elems[fi], nv))
             dirty | (1 << fi)
@@ -3001,7 +3008,10 @@ fn qbe_wp_param_sroa(
           }
           stmts.extend(nb.stmts)
           if exit_dirty != 0 { qbe_wp_wb(w2, exit_dirty, stmts) }
-          cur = LBlock::{ stmts: stmts, tail: nb.tail }
+          let cand = LBlock::{ stmts: stmts, tail: nb.tail }
+          // Guard Wasm32 code size: prologue/wb/reload ops (~7 B each) vs saved accesses (~3 B each).
+          if g.target_wasm && 7 * qbe_wp_mem_ops(cand, w2) > 3 * qbe_wp_mem_ops(cur, w2) { continue }
+          cur = cand
           applied = applied + 1
           i = 0
           while i < elems.length() {
