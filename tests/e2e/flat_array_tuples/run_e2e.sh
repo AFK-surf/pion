@@ -56,13 +56,8 @@ def body(name):
     assert m, "function %s not found" % name
     return m.group(1)
 def has_stack_arr_flags(b, flags_word):
-    lines = b.splitlines()
-    for i in range(2, len(lines) - 1):
-        m = re.match(r" (%t\d+) =l add %t\d+, 16$", lines[i])
-        if m and lines[i - 2].endswith(", 8") and lines[i - 1].startswith(" storel ") and not lines[i - 1].startswith(" storel 562962838323201,"):
-            if lines[i + 1] == f" storel {flags_word}, {m.group(1)}":
-                return True
-    return False
+    pat = re.compile(rf" %t\d+ =l call \$__pion_sarr_init_[iz]\(l %t\d+, (?:l \d+, )?l {flags_word}\)$")
+    return any(pat.match(ln) for ln in b.splitlines())
 for fn, flags in (("rc_pairs", 16 + 2 * 256), ("scalar_pairs", 16)):
     b = body(fn)
     stride, rc_mask = flags & 255, flags >> 8
@@ -116,14 +111,7 @@ m = re.search(r"function [^\n]*\$[^\s(]*boxed\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.
 assert m, "function boxed not found"
 b = m.group(1)
 assert "call $pion_arr_new(" not in b, "boxed(): unexpected pion_arr_new:\n%s" % b
-lines = b.splitlines()
-flags = []
-for i in range(2, len(lines) - 1):
-    mm = re.match(r" (%t\d+) =l add %t\d+, 16$", lines[i])
-    if mm and lines[i - 2].endswith(", 8") and lines[i - 1].startswith(" storel ") and not lines[i - 1].startswith(" storel 562962838323201,"):
-        fm = re.match(r" storel (\d+), " + re.escape(mm.group(1)) + r"$", lines[i + 1])
-        if fm:
-            flags.append(fm.group(1))
+flags = re.findall(r" %t\d+ =l call \$__pion_sarr_init_[iz]\(l %t\d+, (?:l \d+, )?l (\d+)\)$", b, re.M)
 assert flags == ["1", "1"], "boxed(): expected two stack pointer arrays, got flags %s" % flags
 print("flat_array_tuples SSA: >8-slot and dyn tuples stay boxed ok")
 PY

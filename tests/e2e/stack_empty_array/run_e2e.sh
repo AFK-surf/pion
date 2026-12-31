@@ -328,14 +328,19 @@ def fn_body(name):
     marker = "function "
     for part in ssa.split(marker)[1:]:
         hdr = part.split("{", 1)[0]
-        if f"_{name}(" in hdr or f" {name}(" in hdr:
+        if f"_{name}(" in hdr or f" {name}(" in hdr or f"${name}(" in hdr:
             return part.split("\n}\n", 1)[0]
     raise AssertionError(f"missing fn {name}")
 for fn in ("loop_empty_and_small", "loop_grow_64", "mt_worker_fn", "early_exit_fn"):
     body = fn_body(fn)
     assert "pion_arr_new" not in body, f"{fn} unexpectedly calls pion_arr_new"
-    assert "562962838323201" in body, f"{fn} missing stack empty array header"
+    assert "call $__pion_sarr_init_" in body, f"{fn} missing stack empty array init call"
+    assert "call $__pion_sarr_drop_" in body, f"{fn} missing stack empty array drop call"
     assert "alloc8 64" in body, f"{fn} missing alloc8 64"
+for h in ("__pion_sarr_init_i", "__pion_sarr_init_z"):
+    assert "562962838323201" in fn_body(h), f"{h} missing stack header flags"
+for h in ("__pion_sarr_drop_pod", "__pion_sarr_drop_obj"):
+    assert "pion_arr_drop" in fn_body(h), f"{h} missing pion_arr_drop"
 print("stack_empty_array SSA: OK")
 PY
 
