@@ -868,20 +868,9 @@ fn qbe_nbytes_mask_str(sz : Int) -> String {
 
 ///|
 fn qbe_mask_nbytes_l(g : QbeGen, reg_l : String, sz : Int) -> String {
-  if sz >= 8 {
-    return reg_l
-  }
-  if sz == 4 {
-    let w = qbe_tmp(g)
-    let r = qbe_tmp(g)
-    qbe_emit(g, w + " =w copy " + reg_l)
-    qbe_emit(g, r + " =l extuw " + w)
-    return r
-  }
-  let mask = qbe_nbytes_mask_str(sz)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l and " + reg_l + ", " + mask)
-  r
+  if sz >= 8 { return reg_l }
+  if sz == 4 { return qbe_emit_extuw(g, qbe_emit_copy_w(g, reg_l)) }
+  qbe_emit_bin(g, " =l and ", reg_l, qbe_nbytes_mask_str(sz))
 }
 
 ///|
@@ -891,71 +880,25 @@ fn qbe_pack_field_bits_l(
   raw_fty : Ty,
   sz : Int,
 ) -> String {
-  if sz <= 0 {
-    return "0"
-  }
+  if sz <= 0 { return "0" }
   let fty = subst_ty(raw_fty, g.cur_type_subst)
   match fty {
     TUnit => "0"
-    TBool => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + vreg + ", 1")
-      r
-    }
-    TByte | TInt8 => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + vreg + ", 255")
-      r
-    }
+    TBool => qbe_emit_bin(g, " =l and ", vreg, "1")
+    TByte | TInt8 => qbe_emit_bin(g, " =l and ", vreg, "255")
     TInt | TUInt => {
-      let w = if qbe_is_temp_reg(vreg) {
-        vreg
-      } else {
-        let wt = qbe_tmp(g)
-        qbe_emit(g, wt + " =w copy " + vreg)
-        wt
-      }
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l extuw " + w)
-      r
+      let w = if qbe_is_temp_reg(vreg) { vreg } else { qbe_emit_copy_w(g, vreg) }
+      qbe_emit_extuw(g, w)
     }
     TFloat => {
-      let freg = if qbe_is_temp_reg(vreg) {
-        vreg
-      } else {
-        let ft = qbe_tmp(g)
-        qbe_emit(g, ft + " =s copy " + vreg)
-        ft
-      }
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit(g, w + " =w cast " + freg)
-      qbe_emit(g, r + " =l extuw " + w)
-      r
+      let freg = if qbe_is_temp_reg(vreg) { vreg } else { qbe_emit_un(g, " =s copy ", vreg) }
+      qbe_emit_extuw(g, qbe_emit_un(g, " =w cast ", freg))
     }
-    TEnum(_, _) if sz == 1 => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + vreg + ", 255")
-      r
-    }
-    TChar | TEnum(_, _) => {
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + vreg)
-      qbe_emit(g, r + " =l extuw " + w)
-      r
-    }
+    TEnum(_, _) if sz == 1 => qbe_emit_bin(g, " =l and ", vreg, "255")
+    TChar | TEnum(_, _) => qbe_emit_extuw(g, qbe_emit_copy_w(g, vreg))
     TDouble => {
-      let dreg = if qbe_is_temp_reg(vreg) {
-        vreg
-      } else {
-        let dt = qbe_tmp(g)
-        qbe_emit(g, dt + " =d copy " + vreg)
-        dt
-      }
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l cast " + dreg)
-      r
+      let dreg = if qbe_is_temp_reg(vreg) { vreg } else { qbe_emit_un(g, " =d copy ", vreg) }
+      qbe_emit_un(g, " =l cast ", dreg)
     }
     TInt64 | TUInt64 | TPtr => vreg
     _ => qbe_mask_nbytes_l(g, vreg, sz)
@@ -975,20 +918,8 @@ fn qbe_pack_val_fields(
     if sz > 0 {
       let bits = qbe_pack_field_bits_l(g, field_vals[i], info.field_tys[i], sz)
       let off = info.field_offs[i]
-      let shifted = if off == 0 {
-        bits
-      } else {
-        let sh = qbe_tmp(g)
-        qbe_emit(g, sh + " =l shl " + bits + ", " + (off * 8).to_string())
-        sh
-      }
-      if acc == "" {
-        acc = shifted
-      } else {
-        let nxt = qbe_tmp(g)
-        qbe_emit(g, nxt + " =l or " + acc + ", " + shifted)
-        acc = nxt
-      }
+      let shifted = if off == 0 { bits } else { qbe_emit_bin(g, " =l shl ", bits, (off * 8).to_string()) }
+      acc = if acc == "" { shifted } else { qbe_emit_bin(g, " =l or ", acc, shifted) }
     }
     i = i + 1
   }
@@ -1004,70 +935,19 @@ fn qbe_unpack_val_field(
   raw_fty : Ty,
 ) -> String {
   let fty = subst_ty(raw_fty, g.cur_type_subst)
+  if fty is TUnit { return "0" }
+  let shifted = if off == 0 { packed_l } else { qbe_emit_bin(g, " =l shr ", packed_l, (off * 8).to_string()) }
   match fty {
-    TUnit => return "0"
-    _ => ()
-  }
-  let shifted = if off == 0 {
-    packed_l
-  } else {
-    let sh = qbe_tmp(g)
-    qbe_emit(g, sh + " =l shr " + packed_l + ", " + (off * 8).to_string())
-    sh
-  }
-  match fty {
-    TBool => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + shifted + ", 1")
-      r
-    }
-    TByte => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + shifted + ", 255")
-      r
-    }
-    TInt8 => {
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + shifted)
-      qbe_emit(g, r + " =l extsb " + w)
-      r
-    }
-    TInt | TUInt => {
-      let w = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + shifted)
-      w
-    }
-    TFloat => {
-      let w = qbe_tmp(g)
-      let f = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + shifted)
-      qbe_emit(g, f + " =s cast " + w)
-      f
-    }
-    TEnum(_, _) if sz == 1 => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + shifted + ", 255")
-      r
-    }
-    TChar | TEnum(_, _) => {
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + shifted)
-      qbe_emit(g, r + " =l extuw " + w)
-      r
-    }
+    TBool => qbe_emit_bin(g, " =l and ", shifted, "1")
+    TByte => qbe_emit_bin(g, " =l and ", shifted, "255")
+    TInt8 => qbe_emit_un(g, " =l extsb ", qbe_emit_copy_w(g, shifted))
+    TInt | TUInt => qbe_emit_copy_w(g, shifted)
+    TFloat => qbe_emit_un(g, " =s cast ", qbe_emit_copy_w(g, shifted))
+    TEnum(_, _) if sz == 1 => qbe_emit_bin(g, " =l and ", shifted, "255")
+    TChar | TEnum(_, _) => qbe_emit_extuw(g, qbe_emit_copy_w(g, shifted))
     TDouble => {
-      let lreg = if qbe_is_temp_reg(shifted) {
-        shifted
-      } else {
-        let lt = qbe_tmp(g)
-        qbe_emit(g, lt + " =l copy " + shifted)
-        lt
-      }
-      let d = qbe_tmp(g)
-      qbe_emit(g, d + " =d cast " + lreg)
-      d
+      let lreg = if qbe_is_temp_reg(shifted) { shifted } else { qbe_emit_un(g, " =l copy ", shifted) }
+      qbe_emit_un(g, " =d cast ", lreg)
     }
     TInt64 | TUInt64 | TPtr => shifted
     _ => qbe_mask_nbytes_l(g, shifted, sz)
@@ -1149,52 +1029,25 @@ fn qbe_is_obj_ty(g : QbeGen, raw_t : Ty) -> Bool {
 /// Canonicalize an `l`-widened 32-bit scalar payload into its zero-extended
 /// low-32-bit representation (upper 32 bits guaranteed 0).
 fn qbe_pack_u32_from_l(g : QbeGen, vreg_l : String, raw_ty : Ty) -> String {
-  let t = subst_ty(raw_ty, g.cur_type_subst)
-  match t {
+  match subst_ty(raw_ty, g.cur_type_subst) {
     TUnit => "0"
-    TBool => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + vreg_l + ", 1")
-      r
-    }
-    TByte | TInt8 => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + vreg_l + ", 255")
-      r
-    }
-    _ => {
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + vreg_l)
-      qbe_emit(g, r + " =l extuw " + w)
-      r
-    }
+    TBool => qbe_emit_bin(g, " =l and ", vreg_l, "1")
+    TByte | TInt8 => qbe_emit_bin(g, " =l and ", vreg_l, "255")
+    _ => qbe_emit_extuw(g, qbe_emit_copy_w(g, vreg_l))
   }
 }
 
 ///|
 fn qbe_pack_opt32(g : QbeGen, vreg_l : String, raw_inner : Ty) -> String {
-  let u = qbe_pack_u32_from_l(g, vreg_l, raw_inner)
-  if u == "0" {
-    return "4294967296"
-  }
-  let p = qbe_tmp(g)
-  qbe_emit(g, p + " =l or " + u + ", 4294967296")
-  p
+  qbe_pack_res32(g, 1, vreg_l, raw_inner)
 }
 
 ///|
 fn qbe_pack_res32(g : QbeGen, tag : Int, vreg_l : String, active_ty : Ty) -> String {
   let u = qbe_pack_u32_from_l(g, vreg_l, active_ty)
-  if tag == 0 {
-    return u
-  }
-  if u == "0" {
-    return "4294967296"
-  }
-  let p = qbe_tmp(g)
-  qbe_emit(g, p + " =l or " + u + ", 4294967296")
-  p
+  if tag == 0 { return u }
+  if u == "0" { return "4294967296" }
+  qbe_emit_bin(g, " =l or ", u, "4294967296")
 }
 
 ///|
@@ -1202,45 +1055,14 @@ fn qbe_pack_res32(g : QbeGen, tag : Int, vreg_l : String, active_ty : Ty) -> Str
 /// into its native QBE ABI register class (`w` for `Int`/`UInt`, `s` for `Float`,
 /// `l` for `Bool`/`Byte`/`Int8`/`Char`/`Unit`/`UnitEnum`).
 fn qbe_unpack_packed32(g : QbeGen, packed_l : String, raw_ty : Ty) -> String {
-  let t = subst_ty(raw_ty, g.cur_type_subst)
-  match t {
+  match subst_ty(raw_ty, g.cur_type_subst) {
     TUnit => "0"
-    TInt | TUInt => {
-      let w = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + packed_l)
-      w
-    }
-    TFloat => {
-      let w = qbe_tmp(g)
-      let f = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + packed_l)
-      qbe_emit(g, f + " =s cast " + w)
-      f
-    }
-    TBool => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + packed_l + ", 1")
-      r
-    }
-    TByte => {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l and " + packed_l + ", 255")
-      r
-    }
-    TInt8 => {
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + packed_l)
-      qbe_emit(g, r + " =l extsb " + w)
-      r
-    }
-    _ => {
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit(g, w + " =w copy " + packed_l)
-      qbe_emit(g, r + " =l extuw " + w)
-      r
-    }
+    TInt | TUInt => qbe_emit_copy_w(g, packed_l)
+    TFloat => qbe_emit_un(g, " =s cast ", qbe_emit_copy_w(g, packed_l))
+    TBool => qbe_emit_bin(g, " =l and ", packed_l, "1")
+    TByte => qbe_emit_bin(g, " =l and ", packed_l, "255")
+    TInt8 => qbe_emit_un(g, " =l extsb ", qbe_emit_copy_w(g, packed_l))
+    _ => qbe_emit_extuw(g, qbe_emit_copy_w(g, packed_l))
   }
 }
 
@@ -2996,59 +2818,24 @@ fn qbe_cmp_operand(g : QbeGen, reg : String, ty : Ty) -> String {
 }
 
 ///|
-fn qbe_register_enum_const(
-  g : QbeGen,
-  enum_name : String,
-  vname : String,
-  tag : Int,
-) -> String {
-  let canon_name = if qbe_use_weak_str_lits(g) { qbe_qualify_nominal_name(g, enum_name) } else { enum_name }
-  let sym = "$pion_enum_u_" +
-    qbe_mangle_qual_sym(canon_name) +
-    qbe_mangle_member_suffix(vname) +
-    "_hdr"
+fn qbe_push_enum_const(g : QbeGen, sym : String, tag : Int, has_payload : Bool, payload_val : Int, omit_tag : Bool, pair : Bool) -> String {
   if !g.enum_const_seen.contains(sym) {
     g.enum_const_seen.set(sym, true)
-    g.enum_consts.push(QbeEnumConst::{
-      sym: sym,
-      tag: tag,
-      has_payload: false,
-      payload_val: 0,
-      omit_tag: false,
-      pair: false,
-    })
+    g.enum_consts.push(QbeEnumConst::{ sym, tag, has_payload, payload_val, omit_tag, pair })
   }
   sym
 }
 
 ///|
-fn qbe_register_enum_bool_const(
-  g : QbeGen,
-  enum_name : String,
-  vname : String,
-  tag : Int,
-  bval : Int,
-  omit_tag : Bool,
-) -> String {
+fn qbe_register_enum_const(g : QbeGen, enum_name : String, vname : String, tag : Int) -> String {
   let canon_name = if qbe_use_weak_str_lits(g) { qbe_qualify_nominal_name(g, enum_name) } else { enum_name }
-  let sym = "$pion_enum_b_" +
-    qbe_mangle_qual_sym(canon_name) +
-    qbe_mangle_member_suffix(vname) +
-    "_" +
-    bval.to_string() +
-    "_hdr"
-  if !g.enum_const_seen.contains(sym) {
-    g.enum_const_seen.set(sym, true)
-    g.enum_consts.push(QbeEnumConst::{
-      sym: sym,
-      tag: tag,
-      has_payload: true,
-      payload_val: bval,
-      omit_tag: omit_tag,
-      pair: false,
-    })
-  }
-  sym
+  qbe_push_enum_const(g, "$pion_enum_u_" + qbe_mangle_qual_sym(canon_name) + qbe_mangle_member_suffix(vname) + "_hdr", tag, false, 0, false, false)
+}
+
+///|
+fn qbe_register_enum_bool_const(g : QbeGen, enum_name : String, vname : String, tag : Int, bval : Int, omit_tag : Bool) -> String {
+  let canon_name = if qbe_use_weak_str_lits(g) { qbe_qualify_nominal_name(g, enum_name) } else { enum_name }
+  qbe_push_enum_const(g, "$pion_enum_b_" + qbe_mangle_qual_sym(canon_name) + qbe_mangle_member_suffix(vname) + "_" + bval.to_string() + "_hdr", tag, true, bval, omit_tag, false)
 }
 
 ///|
@@ -3056,19 +2843,7 @@ fn qbe_register_enum_bool_const(
 /// with `pair`, the boxes of `Ok(false)` and `Ok(true)` side by side, indexed by a run-time `Bool`.
 /// No enum symbol can collide: those end in `_M<len>_<variant>[_<0|1>]_hdr`.
 fn qbe_register_ok_const(g : QbeGen, word : String, pair : Bool) -> String {
-  let sym = "$pion_enum_b_ok_" + (if pair { "bool" } else { word }) + "_hdr"
-  if !g.enum_const_seen.contains(sym) {
-    g.enum_const_seen.set(sym, true)
-    g.enum_consts.push(QbeEnumConst::{
-      sym: sym,
-      tag: 0,
-      has_payload: true,
-      payload_val: qbe_parse_int64_lit(word).to_int(),
-      omit_tag: false,
-      pair: pair,
-    })
-  }
-  sym
+  qbe_push_enum_const(g, "$pion_enum_b_ok_" + (if pair { "bool" } else { word }) + "_hdr", 0, true, qbe_parse_int64_lit(word).to_int(), false, pair)
 }
 
 ///|
@@ -3475,11 +3250,16 @@ fn qbe_fn_body_has_arith(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
 }
 
 ///|
-fn qbe_eq_arith_flags(g : QbeGen, finfo : FnInfo, mpkg : String) -> Int {
+fn qbe_fn_mono_flag_key(g : QbeGen, finfo : FnInfo, mpkg : String) -> (TypeChecker, String, Int) {
   let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
   let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let k = qbe_generic_decl_key(g, finfo, norm_pkg)
-  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  (ctc, k, ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0))
+}
+
+///|
+fn qbe_eq_arith_flags(g : QbeGen, finfo : FnInfo, mpkg : String) -> Int {
+  let (ctc, k, flags) = qbe_fn_mono_flag_key(g, finfo, mpkg)
   if (flags & 256) != 0 { return flags }
   let rk = qbe_ensure_generic_eq_arith(g, finfo, mpkg)
   let heq = g.generic_has_eq.get(rk) == Some(true)
@@ -4123,16 +3903,17 @@ fn qbe_vmap_layout(kfields : Array[Ty], vty : Ty) -> QbeVMapLayout {
 
 ///|
 fn qbe_vmap_idx_mul(sb : StringBuilder, dst : String, idx : String, stride : Int) -> Unit {
-  match stride {
-    1 => { sb.write_string("    "); sb.write_string(dst); sb.write_string(" =l copy "); sb.write_string(idx); sb.write_string("\n") }
-    2 => { sb.write_string("    "); sb.write_string(dst); sb.write_string(" =l shl "); sb.write_string(idx); sb.write_string(", 1\n") }
-    4 => { sb.write_string("    "); sb.write_string(dst); sb.write_string(" =l shl "); sb.write_string(idx); sb.write_string(", 2\n") }
-    8 => { sb.write_string("    "); sb.write_string(dst); sb.write_string(" =l shl "); sb.write_string(idx); sb.write_string(", 3\n") }
-    16 => { sb.write_string("    "); sb.write_string(dst); sb.write_string(" =l shl "); sb.write_string(idx); sb.write_string(", 4\n") }
-    32 => { sb.write_string("    "); sb.write_string(dst); sb.write_string(" =l shl "); sb.write_string(idx); sb.write_string(", 5\n") }
-    64 => { sb.write_string("    "); sb.write_string(dst); sb.write_string(" =l shl "); sb.write_string(idx); sb.write_string(", 6\n") }
-    _ => { sb.write_string("    "); sb.write_string(dst); sb.write_string(" =l mul "); sb.write_string(idx); sb.write_string(", "); sb.write_string(stride.to_string()); sb.write_string("\n") }
+  let op = match stride {
+    1 => " =l copy " + idx + "\n"
+    2 => " =l shl " + idx + ", 1\n"
+    4 => " =l shl " + idx + ", 2\n"
+    8 => " =l shl " + idx + ", 3\n"
+    16 => " =l shl " + idx + ", 4\n"
+    32 => " =l shl " + idx + ", 5\n"
+    64 => " =l shl " + idx + ", 6\n"
+    _ => " =l mul " + idx + ", " + stride.to_string() + "\n"
   }
+  qbe_sb3(sb, "    ", dst, op)
 }
 
 ///|
@@ -4360,18 +4141,9 @@ fn qbe_ensure_vmap_get_or_fn(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let ksig = qbe_vmap_param_sig(kfields)
   let vabi = qbe_abi_ty(vty)
   let sb = StringBuilder()
-  sb.write_string(qbe_synth_fn_kw(g)); sb.write_string(vabi); sb.write_string(" $pion_vmap_get_or_"); sb.write_string(m); sb.write_string("(l %m"); sb.write_string(ksig); sb.write_string(", "); sb.write_string(vabi); sb.write_string(" %def) {\n@start\n")
-  sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @miss\n@has_cap\n")
-  sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
-  qbe_vmap_emit_hash(sb, kfields, kregs, "go")
-  sb.write_string("    %i0 =l and %hfin_go, %mask\n    jmp @probe\n@probe\n")
-  sb.write_string("    %idx =l phi @has_cap %i0, @next %n2\n    %cp =l add %buf, %idx\n    %c =w loadub %cp\n    jnz %c, @chk, @miss\n@chk\n")
-  sb.write_string("    %teq =w ceqw %c, %tag_go\n    jnz %teq, @cmp, @next\n@cmp\n")
-  qbe_vmap_idx_mul(sb, "%soff", "%idx", lay.slot_bytes)
-  sb.write_string("    %sp =l add %slots, %soff\n")
-  qbe_vmap_emit_key_cmp(sb, lay, "%sp", kregs, "@hit", "@next", "go")
-  sb.write_string("@next\n    %n1 =l add %idx, 1\n    %n2 =l and %n1, %mask\n    jmp @probe\n@hit\n")
-  sb.write_string("    %vp =l add %sp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_fn_hdr(sb, qbe_synth_fn_kw(g), vabi + " ", "get_or", m, "l %m" + ksig + ", " + vabi + " %def")
+  qbe_vmap_emit_probe(sb, lay, kfields, kregs, "go", "@miss")
+  qbe_vmap_emit_voff(sb, "%vp", "%sp", lay.v_off)
   qbe_vmap_emit_load_field(sb, "%vv", "%vp", vty, "gov")
   sb.write_string("    ret %vv\n@miss\n    ret %def\n}\n\n")
   g.extra_fns.push(sb.to_string())
@@ -4461,6 +4233,81 @@ fn qbe_vmap_emit_probe(
 }
 
 ///|
+fn qbe_vmap_emit_fn_hdr(sb : StringBuilder, fkw : String, ret_abi : String, op_name : String, m : String, params : String) -> Unit {
+  qbe_sb5(sb, fkw, ret_abi, "$pion_vmap_", op_name, "_")
+  qbe_sb4(sb, m, "(", params, ") {\n@start\n")
+}
+
+///|
+fn qbe_vmap_emit_voff(sb : StringBuilder, dst : String, sp : String, v_off : Int) -> Unit {
+  qbe_sb5(sb, "    ", dst, " =l add ", sp, ", ")
+  qbe_sb2(sb, v_off.to_string(), "\n")
+}
+
+///|
+fn qbe_vmap_emit_cap_buf_chk(sb : StringBuilder) -> Unit {
+  sb.write_string(
+    #|    %p8 =l add %m, 8
+    #|    %cap =l loadl %p8
+    #|    %cap_nz =w cnel %cap, 0
+    #|    jnz %cap_nz, @has_cap, @done
+    #|@has_cap
+    #|    %p16 =l add %m, 16
+    #|    %buf =l loadl %p16
+    #|    %buf_nz =w cnel %buf, 0
+    #|    jnz %buf_nz, @has_buf, @done
+    #|@has_buf
+    #|
+  )
+}
+
+///|
+fn qbe_vmap_emit_key_loads(sb : StringBuilder, lay : QbeVMapLayout, kfields : Array[Ty], base : String, ptr_pfx : String, reg_pfx : String, tag_pfx : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut ki = 0
+  while ki < kfields.length() {
+    let fp = qbe_vmap_key_ptr(sb, lay, ki, base, ptr_pfx)
+    let fr = reg_pfx + ki.to_string()
+    qbe_vmap_emit_load_field(sb, fr, fp, kfields[ki], tag_pfx + ki.to_string())
+    out.push(fr)
+    ki = ki + 1
+  }
+  out
+}
+
+///|
+fn qbe_vmap_emit_key_stores(sb : StringBuilder, lay : QbeVMapLayout, kfields : Array[Ty], base : String, ptr_pfx : String, regs : Array[String], tag_pfx : String) -> Unit {
+  let mut ki = 0
+  while ki < kfields.length() {
+    let fp = qbe_vmap_key_ptr(sb, lay, ki, base, ptr_pfx)
+    qbe_vmap_emit_store_field(sb, regs[ki], fp, kfields[ki], tag_pfx + ki.to_string())
+    ki = ki + 1
+  }
+}
+
+///|
+fn qbe_vmap_emit_obj_scan(sb : StringBuilder, lay : QbeVMapLayout, pfx : String, pre_lbl : String, end_lbl : String, rc_lbl : String, rc_fn : String) -> Unit {
+  qbe_sb5(sb, "    %slots =l add %buf, %cap\n    jmp @", pfx, "loop\n@", pfx, "loop\n")
+  qbe_sb5(sb, "    %", pfx, "i =l phi ", pre_lbl, " 0, @")
+  qbe_sb4(sb, pfx, "next %", pfx, "ni\n")
+  qbe_sb5(sb, "    %", pfx, "lt =w csltl %", pfx, "i, %cap\n    jnz %")
+  qbe_sb5(sb, pfx, "lt, @", pfx, "step, ", end_lbl)
+  qbe_sb3(sb, "\n@", pfx, "step\n")
+  qbe_sb5(sb, "    %", pfx, "cp =l add %buf, %", pfx, "i\n    %")
+  qbe_sb5(sb, pfx, "c =w loadub %", pfx, "cp\n    jnz %", pfx)
+  qbe_sb5(sb, "c, ", rc_lbl, ", @", pfx, "next\n")
+  qbe_sb2(sb, rc_lbl, "\n")
+  qbe_vmap_idx_mul(sb, "%" + pfx + "soff", "%" + pfx + "i", lay.slot_bytes)
+  qbe_sb5(sb, "    %", pfx, "sp =l add %slots, %", pfx, "soff\n")
+  qbe_vmap_emit_voff(sb, "%" + pfx + "vp", "%" + pfx + "sp", lay.v_off)
+  qbe_sb5(sb, "    %", pfx, "v =l loadl %", pfx, "vp\n    call ")
+  qbe_sb5(sb, rc_fn, "(l %", pfx, "v)\n@", pfx)
+  sb.write_string("next\n")
+  qbe_sb5(sb, "    %", pfx, "ni =l add %", pfx, "i, 1\n    jmp @")
+  qbe_sb2(sb, pfx, "loop\n")
+}
+
+///|
 fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let m = qbe_vmap_sym_base(g, kty, vty)
   if g.vmap_seen.contains(m) {
@@ -4486,26 +4333,19 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let sb = StringBuilder()
 
   // 1. drop
-  sb.write_string(fkw); sb.write_string("$pion_vmap_drop_"); sb.write_string(m); sb.write_string("(l %m) {\n@start\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "", "drop", m, "l %m")
   sb.write_string("    %bp =l add %m, 16\n    %buf =l loadl %bp\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
   if v_is_obj {
-    sb.write_string("    %cp =l add %m, 8\n    %cap =l loadl %cp\n    %slots =l add %buf, %cap\n    jmp @loop\n@loop\n")
-    sb.write_string("    %i =l phi @has_buf 0, @next %ni\n    %lt =w csltl %i, %cap\n    jnz %lt, @step, @free_buf\n@step\n")
-    sb.write_string("    %ctp =l add %buf, %i\n    %ct =w loadub %ctp\n    jnz %ct, @decv, @next\n@decv\n")
-    qbe_vmap_idx_mul(sb, "%soff", "%i", lay.slot_bytes)
-    sb.write_string("    %sp =l add %slots, %soff\n    %vp =l add %sp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n    %vv =l loadl %vp\n    call $pion_rc_dec(l %vv)\n@next\n")
-    sb.write_string("    %ni =l add %i, 1\n    jmp @loop\n@free_buf\n")
+    sb.write_string("    %cp =l add %m, 8\n    %cap =l loadl %cp\n")
+    qbe_vmap_emit_obj_scan(sb, lay, "", "@has_buf", "@free_buf", "@decv", "$pion_rc_dec")
+    sb.write_string("@free_buf\n")
   }
   sb.write_string("    call $pion_ptr_free(l %buf)\n@done\n    ret\n}\n\n")
   if !g.target_wasm && v_is_obj {
-    sb.write_string(fkw); sb.write_string("$pion_vmap_freeze_"); sb.write_string(m); sb.write_string("(l %m) {\n@start\n")
-    sb.write_string("    %bp =l add %m, 16\n    %buf =l loadl %bp\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
-    sb.write_string("    %cp =l add %m, 8\n    %cap =l loadl %cp\n    %slots =l add %buf, %cap\n    jmp @loop\n@loop\n")
-    sb.write_string("    %i =l phi @has_buf 0, @next %ni\n    %lt =w csltl %i, %cap\n    jnz %lt, @step, @done\n@step\n")
-    sb.write_string("    %ctp =l add %buf, %i\n    %ct =w loadub %ctp\n    jnz %ct, @fzv, @next\n@fzv\n")
-    qbe_vmap_idx_mul(sb, "%soff", "%i", lay.slot_bytes)
-    sb.write_string("    %sp =l add %slots, %soff\n    %vp =l add %sp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n    %vv =l loadl %vp\n    call $pion_rc_freeze(l %vv)\n@next\n")
-    sb.write_string("    %ni =l add %i, 1\n    jmp @loop\n@done\n    ret\n}\n\n")
+    qbe_vmap_emit_fn_hdr(sb, fkw, "", "freeze", m, "l %m")
+    sb.write_string("    %bp =l add %m, 16\n    %buf =l loadl %bp\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n    %cp =l add %m, 8\n    %cap =l loadl %cp\n")
+    qbe_vmap_emit_obj_scan(sb, lay, "", "@has_buf", "@done", "@fzv", "$pion_rc_freeze")
+    sb.write_string("@done\n    ret\n}\n\n")
     sb.write_string("data $pion_vmap_ops_"); sb.write_string(m); sb.write_string(" = align 8 { l $pion_vmap_drop_"); sb.write_string(m); sb.write_string(", l $pion_vmap_freeze_"); sb.write_string(m); sb.write_string(" }\n\n")
   }
 
@@ -4520,7 +4360,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   } else {
     0L
   }
-  sb.write_string(fkw); sb.write_string("l $pion_vmap_new_"); sb.write_string(m); sb.write_string("(l %init_cap) {\n@start\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "l ", "new", m, "l %init_cap")
   if !g.target_wasm && v_is_obj {
     sb.write_string("    %m =l call $pion_alloc_uninit(w 24, w 8196, l $pion_vmap_ops_"); sb.write_string(m); sb.write_string(")\n")
   } else {
@@ -4535,7 +4375,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    storel %c, %p8\n    storel %buf, %p16\n@done\n    ret %m\n}\n\n")
 
   // 3. grow(m, new_cap)
-  sb.write_string(fkw); sb.write_string("$pion_vmap_grow_"); sb.write_string(m); sb.write_string("(l %m, l %ncap) {\n@start\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "", "grow", m, "l %m, l %ncap")
   sb.write_string("    %p8 =l add %m, 8\n    %ocap =l loadl %p8\n    %p16 =l add %m, 16\n    %obuf =l loadl %p16\n")
   sb.write_string("    %tot =l mul %ncap, "); sb.write_string(per_slot.to_string()); sb.write_string("\n    %nbuf =l call $pion_ptr_alloc(l %tot)\n")
   sb.write_string("    storel %ncap, %p8\n    storel %nbuf, %p16\n    %obuf_nz =w cnel %obuf, 0\n    jnz %obuf_nz, @rehash, @done\n@rehash\n")
@@ -4544,16 +4384,8 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %ocp =l add %obuf, %i\n    %oc =w loadub %ocp\n    jnz %oc, @move, @next\n@move\n")
   qbe_vmap_idx_mul(sb, "%osoff", "%i", lay.slot_bytes)
   sb.write_string("    %osp =l add %oslots, %osoff\n")
-  let g_fregs : Array[String] = []
-  ki = 0
-  while ki < n {
-    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%osp", "%okp_")
-    let fr = "%okf_" + ki.to_string()
-    qbe_vmap_emit_load_field(sb, fr, fp, kfields[ki], "gr_" + ki.to_string())
-    g_fregs.push(fr)
-    ki = ki + 1
-  }
-  sb.write_string("    %ovp =l add %osp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  let g_fregs = qbe_vmap_emit_key_loads(sb, lay, kfields, "%osp", "%okp_", "%okf_", "gr_")
+  qbe_vmap_emit_voff(sb, "%ovp", "%osp", lay.v_off)
   qbe_vmap_emit_load_field(sb, "%ov", "%ovp", vty, "gr_v")
   qbe_vmap_emit_hash(sb, kfields, g_fregs, "gr")
   sb.write_string("    %d0 =l and %hfin_gr, %nmask\n    jmp @probe\n@probe\n")
@@ -4562,18 +4394,13 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    storeb %oc, %ncp\n")
   qbe_vmap_idx_mul(sb, "%nsoff", "%d", lay.slot_bytes)
   sb.write_string("    %nsp =l add %nslots, %nsoff\n")
-  ki = 0
-  while ki < n {
-    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%nsp", "%nkp_")
-    qbe_vmap_emit_store_field(sb, g_fregs[ki], fp, kfields[ki], "gw_" + ki.to_string())
-    ki = ki + 1
-  }
-  sb.write_string("    %nvp =l add %nsp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_key_stores(sb, lay, kfields, "%nsp", "%nkp_", g_fregs, "gw_")
+  qbe_vmap_emit_voff(sb, "%nvp", "%nsp", lay.v_off)
   qbe_vmap_emit_store_field(sb, "%ov", "%nvp", vty, "gw_v")
   sb.write_string("@next\n    %ni =l add %i, 1\n    jmp @loop\n@free_old\n    call $pion_ptr_free(l %obuf)\n@done\n    ret\n}\n\n")
 
   // 4. set(m, k0.., val)
-  sb.write_string(fkw); sb.write_string("$pion_vmap_set_"); sb.write_string(m); sb.write_string("(l %m"); sb.write_string(ksig); sb.write_string(", "); sb.write_string(vabi); sb.write_string(" %val) {\n@start\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "", "set", m, "l %m" + ksig + ", " + vabi + " %val")
   sb.write_string("    %len =l loadl %m\n    %p8 =l add %m, 8\n    %cap0 =l loadl %p8\n    %cap0_nz =w cnel %cap0, 0\n    jnz %cap0_nz, @chk_load, @grow_init\n@grow_init\n")
   sb.write_string("    call $pion_vmap_grow_"); sb.write_string(m); sb.write_string("(l %m, l 16)\n    jmp @ready\n@chk_load\n")
   sb.write_string("    %lp1 =l add %len, 1\n    %lhs =l shl %lp1, 2\n    %rhs =l mul %cap0, 3\n    %needg =w csgtl %lhs, %rhs\n    %eqg =w ceql %lhs, %rhs\n    %dog =w or %needg, %eqg\n    jnz %dog, @grow_dbl, @ready\n@grow_dbl\n")
@@ -4587,7 +4414,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %sp =l add %slots, %soff\n")
   qbe_vmap_emit_key_cmp(sb, lay, "%sp", kregs, "@hit", "@next", "set")
   sb.write_string("@next\n    %n1 =l add %idx, 1\n    %n2 =l and %n1, %mask\n    jmp @probe\n@hit\n")
-  sb.write_string("    %hvp =l add %sp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_voff(sb, "%hvp", "%sp", lay.v_off)
   if v_is_obj {
     sb.write_string("    call $pion_rc_inc(l %val)\n    %oldv =l loadl %hvp\n    storel %val, %hvp\n    call $pion_rc_dec(l %oldv)\n")
   } else {
@@ -4596,13 +4423,8 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    ret\n@ins\n    storeb %tag_set, %cp\n")
   qbe_vmap_idx_mul(sb, "%isoff", "%idx", lay.slot_bytes)
   sb.write_string("    %isp =l add %slots, %isoff\n")
-  ki = 0
-  while ki < n {
-    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%isp", "%ikp_")
-    qbe_vmap_emit_store_field(sb, kregs[ki], fp, kfields[ki], "si_" + ki.to_string())
-    ki = ki + 1
-  }
-  sb.write_string("    %ivp =l add %isp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_key_stores(sb, lay, kfields, "%isp", "%ikp_", kregs, "si_")
+  qbe_vmap_emit_voff(sb, "%ivp", "%isp", lay.v_off)
   if v_is_obj {
     sb.write_string("    call $pion_rc_inc(l %val)\n")
   }
@@ -4610,46 +4432,39 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %nlen =l add %len, 1\n    storel %nlen, %m\n    ret\n}\n\n")
 
   // 5. try_get(m, k0.., out_slot) -> w (stores 64-bit l repr into out_slot)
-  sb.write_string(fkw); sb.write_string("w $pion_vmap_try_get_"); sb.write_string(m); sb.write_string("(l %m"); sb.write_string(ksig); sb.write_string(", l %out_slot) {\n@start\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "w ", "try_get", m, "l %m" + ksig + ", l %out_slot")
   qbe_vmap_emit_probe(sb, lay, kfields, kregs, "tg", "@miss")
-  sb.write_string("    %vp =l add %sp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_voff(sb, "%vp", "%sp", lay.v_off)
   qbe_vmap_emit_load_field(sb, "%vv", "%vp", vty, "tgv")
   qbe_vmap_emit_val_to_l(sb, "%vl", "%vv", vty, "tgvl")
   sb.write_string("    storel %vl, %out_slot\n    ret 1\n@miss\n    ret 0\n}\n\n")
 
   // 6. get(m, k0..) -> vabi
-  sb.write_string(fkw); sb.write_string(vabi); sb.write_string(" $pion_vmap_get_"); sb.write_string(m); sb.write_string("(l %m"); sb.write_string(ksig); sb.write_string(") {\n@start\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, vabi + " ", "get", m, "l %m" + ksig)
   qbe_vmap_emit_probe(sb, lay, kfields, kregs, "gt", "@miss")
-  sb.write_string("    %vp =l add %sp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_voff(sb, "%vp", "%sp", lay.v_off)
   qbe_vmap_emit_load_field(sb, "%vv", "%vp", vty, "gtv")
   sb.write_string("    ret %vv\n@miss\n    call $pion_panic(l $pion_cstr_"); sb.write_string(msg_id); sb.write_string(", l $pion_cstr_"); sb.write_string(file_id); sb.write_string(", w 0)\n    hlt\n}\n\n")
 
   // 7. has(m, k0..) -> w
-  sb.write_string(fkw); sb.write_string("w $pion_vmap_has_"); sb.write_string(m); sb.write_string("(l %m"); sb.write_string(ksig); sb.write_string(") {\n@start\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "w ", "has", m, "l %m" + ksig)
   qbe_vmap_emit_probe(sb, lay, kfields, kregs, "hs", "@miss")
   sb.write_string("    ret 1\n@miss\n    ret 0\n}\n\n")
 
   // 8. remove(m, k0..) with backward-shift deletion
-  sb.write_string(fkw); sb.write_string("$pion_vmap_remove_"); sb.write_string(m); sb.write_string("(l %m"); sb.write_string(ksig); sb.write_string(") {\n@start\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "", "remove", m, "l %m" + ksig)
   qbe_vmap_emit_probe(sb, lay, kfields, kregs, "rm", "@done")
   sb.write_string("    storeb 0, %cp\n")
   if v_is_obj {
-    sb.write_string("    %rvp =l add %sp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n    %rv =l loadl %rvp\n    call $pion_rc_dec(l %rv)\n")
+    qbe_vmap_emit_voff(sb, "%rvp", "%sp", lay.v_off)
+    sb.write_string("    %rv =l loadl %rvp\n    call $pion_rc_dec(l %rv)\n")
   }
   sb.write_string("    %olen =l loadl %m\n    %nlen =l sub %olen, 1\n    storel %nlen, %m\n")
   sb.write_string("    %c0a =l add %idx, 1\n    %c0 =l and %c0a, %mask\n    jmp @shift\n@shift\n    %hole =l phi @hit %idx, @s_adv %hole1\n")
   sb.write_string("    %cur =l phi @hit %c0, @s_adv %c2\n    %ccp =l add %buf, %cur\n    %cc =w loadub %ccp\n    jnz %cc, @s_chk, @done\n@s_chk\n")
   qbe_vmap_idx_mul(sb, "%csoff", "%cur", lay.slot_bytes)
   sb.write_string("    %csp =l add %slots, %csoff\n")
-  let rm_fregs : Array[String] = []
-  ki = 0
-  while ki < n {
-    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%csp", "%rkp_")
-    let fr = "%rkf_" + ki.to_string()
-    qbe_vmap_emit_load_field(sb, fr, fp, kfields[ki], "rmr_" + ki.to_string())
-    rm_fregs.push(fr)
-    ki = ki + 1
-  }
+  let rm_fregs = qbe_vmap_emit_key_loads(sb, lay, kfields, "%csp", "%rkp_", "%rkf_", "rmr_")
   qbe_vmap_emit_hash(sb, kfields, rm_fregs, "rms")
   sb.write_string("    %nat =l and %hfin_rms, %mask\n")
   sb.write_string("    %dh0 =l sub %hole, %nat\n    %dh =l and %dh0, %mask\n")
@@ -4658,40 +4473,30 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %hcp =l add %buf, %hole\n    storeb %cc, %hcp\n    storeb 0, %ccp\n")
   qbe_vmap_idx_mul(sb, "%hsoff", "%hole", lay.slot_bytes)
   sb.write_string("    %hsp =l add %slots, %hsoff\n")
-  ki = 0
-  while ki < n {
-    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%hsp", "%hkp_")
-    qbe_vmap_emit_store_field(sb, rm_fregs[ki], fp, kfields[ki], "rmw_" + ki.to_string())
-    ki = ki + 1
-  }
-  sb.write_string("    %cvp =l add %csp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_key_stores(sb, lay, kfields, "%hsp", "%hkp_", rm_fregs, "rmw_")
+  qbe_vmap_emit_voff(sb, "%cvp", "%csp", lay.v_off)
   qbe_vmap_emit_load_field(sb, "%cv", "%cvp", vty, "rmv_r")
-  sb.write_string("    %hvp =l add %hsp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_voff(sb, "%hvp", "%hsp", lay.v_off)
   qbe_vmap_emit_store_field(sb, "%cv", "%hvp", vty, "rmv_w")
   sb.write_string("@s_adv\n    %hole1 =l phi @s_chk %hole, @s_mv %cur\n")
   sb.write_string("    %c1 =l add %cur, 1\n    %c2 =l and %c1, %mask\n    jmp @shift\n@done\n    ret\n}\n\n")
 
   // 9. clear(m)
-  sb.write_string(fkw); sb.write_string("$pion_vmap_clear_"); sb.write_string(m); sb.write_string("(l %m) {\n@start\n")
-  sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @done\n@has_cap\n")
-  sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "", "clear", m, "l %m")
+  qbe_vmap_emit_cap_buf_chk(sb)
   let zpre = if v_is_obj { "@zstart" } else { "@has_buf" }
   if v_is_obj {
-    sb.write_string("    %slots =l add %buf, %cap\n    jmp @dloop\n@dloop\n")
-    sb.write_string("    %di =l phi @has_buf 0, @dnext %dni\n    %dlt =w csltl %di, %cap\n    jnz %dlt, @dstep, @zstart\n@dstep\n")
-    sb.write_string("    %dcp =l add %buf, %di\n    %dc =w loadub %dcp\n    jnz %dc, @decv, @dnext\n@decv\n")
-    qbe_vmap_idx_mul(sb, "%dsoff", "%di", lay.slot_bytes)
-    sb.write_string("    %dsp =l add %slots, %dsoff\n    %dvp =l add %dsp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n    %dv =l loadl %dvp\n    call $pion_rc_dec(l %dv)\n@dnext\n")
-    sb.write_string("    %dni =l add %di, 1\n    jmp @dloop\n@zstart\n")
+    qbe_vmap_emit_obj_scan(sb, lay, "d", "@has_buf", "@zstart", "@decv", "$pion_rc_dec")
+    sb.write_string("@zstart\n")
   }
   sb.write_string("    jmp @zloop\n@zloop\n    %zi =l phi "); sb.write_string(zpre); sb.write_string(" 0, @zstep %zni\n")
   sb.write_string("    %zlt =w csltl %zi, %cap\n    jnz %zlt, @zstep, @zdone\n@zstep\n")
   sb.write_string("    %zp =l add %buf, %zi\n    storel 0, %zp\n    %zni =l add %zi, 8\n    jmp @zloop\n@zdone\n    storel 0, %m\n@done\n    ret\n}\n\n")
 
   // 10. copy(m) -> l
-  sb.write_string(fkw); sb.write_string("l $pion_vmap_copy_"); sb.write_string(m); sb.write_string("(l %m) {\n@start\n"); sb.write_string("    %nm =l call $pion_vmap_new_"); sb.write_string(m); sb.write_string("(l 0)\n")
-  sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @done\n@has_cap\n")
-  sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "l ", "copy", m, "l %m")
+  qbe_sb3(sb, "    %nm =l call $pion_vmap_new_", m, "(l 0)\n")
+  qbe_vmap_emit_cap_buf_chk(sb)
   sb.write_string("    %tot =l mul %cap, "); sb.write_string(per_slot.to_string()); sb.write_string("\n    %nbuf =l call $pion_ptr_alloc(l %tot)\n")
   sb.write_string("    %len =l loadl %m\n    storel %len, %nm\n    %np8 =l add %nm, 8\n    storel %cap, %np8\n    %np16 =l add %nm, 16\n    storel %nbuf, %np16\n")
   sb.write_string("    %oslots =l add %buf, %cap\n    %nslots =l add %nbuf, %cap\n    jmp @loop\n@loop\n")
@@ -4709,19 +4514,20 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
     qbe_vmap_emit_store_field(sb, fr, nfp, kfields[ki], "cpw_" + ki.to_string())
     ki = ki + 1
   }
-  sb.write_string("    %ovp =l add %osp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_voff(sb, "%ovp", "%osp", lay.v_off)
   qbe_vmap_emit_load_field(sb, "%cv", "%ovp", vty, "cpvr")
   if v_is_obj {
     sb.write_string("    call $pion_rc_inc(l %cv)\n")
   }
-  sb.write_string("    %nvp =l add %nsp, "); sb.write_string(lay.v_off.to_string()); sb.write_string("\n")
+  qbe_vmap_emit_voff(sb, "%nvp", "%nsp", lay.v_off)
   qbe_vmap_emit_store_field(sb, "%cv", "%nvp", vty, "cpvw")
   sb.write_string("@next\n    %ni =l add %i, 1\n    jmp @loop\n@done\n    ret %nm\n}\n\n")
 
   // 11. keys(m) -> l (Array[K])
   let arr_flags = qbe_arr_new_flags_w(g, kty)
   let flat_stride = qbe_flat_pod_stride(g, kty)
-  sb.write_string(fkw); sb.write_string("l $pion_vmap_keys_"); sb.write_string(m); sb.write_string("(l %m) {\n@start\n"); sb.write_string("    %len =l loadl %m\n    %arr =l call $pion_arr_new(l %len, w "); sb.write_string(arr_flags); sb.write_string(")\n")
+  qbe_vmap_emit_fn_hdr(sb, fkw, "l ", "keys", m, "l %m")
+  qbe_sb3(sb, "    %len =l loadl %m\n    %arr =l call $pion_arr_new(l %len, w ", arr_flags, ")\n")
   sb.write_string("    %len_nz =w cnel %len, 0\n    jnz %len_nz, @has_len, @done\n@has_len\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n")
   sb.write_string("    %adp_p =l add %arr, 24\n    %adp =l loadl %adp_p\n")
@@ -5204,10 +5010,7 @@ fn qbe_fn_uses_option_depth(
 
 ///|
 fn qbe_fn_uses_option(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
-  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
-  let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
-  let k = qbe_generic_decl_key(g, finfo, norm_pkg)
-  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  let (ctc, k, flags) = qbe_fn_mono_flag_key(g, finfo, mpkg)
   if (flags & 1) != 0 { return (flags & 2) != 0 }
   let res = qbe_fn_uses_option_depth(g, finfo, mpkg, 0)
   let cur = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
@@ -5501,18 +5304,10 @@ fn qbe_fn_uses_sync_or_container_inner(
 }
 
 ///|
-fn qbe_fn_uses_sync_or_container(
-  g : QbeGen,
-  finfo : FnInfo,
-  mpkg : String,
-  include_read_arr : Bool,
-) -> Bool {
-  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
-  let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
-  let k = qbe_generic_decl_key(g, finfo, norm_pkg)
+fn qbe_fn_uses_sync_or_container(g : QbeGen, finfo : FnInfo, mpkg : String, include_read_arr : Bool) -> Bool {
+  let (ctc, k, flags) = qbe_fn_mono_flag_key(g, finfo, mpkg)
   let vbit = if include_read_arr { 4 } else { 16 }
   let rbit = if include_read_arr { 8 } else { 32 }
-  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
   if (flags & vbit) != 0 { return (flags & rbit) != 0 }
   let visited : Map[String, Bool] = Map([])
   let res = qbe_fn_uses_sync_or_container_inner(g, finfo, mpkg, include_read_arr, 0, visited)
@@ -5782,10 +5577,7 @@ fn qbe_fn_uses_array_layout_inner(
 
 ///|
 fn qbe_fn_uses_array_layout(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
-  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
-  let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
-  let k = qbe_generic_decl_key(g, finfo, norm_pkg)
-  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  let (ctc, k, flags) = qbe_fn_mono_flag_key(g, finfo, mpkg)
   if (flags & 64) != 0 { return (flags & 128) != 0 }
   let visited : Map[String, Bool] = Map([])
   let res = qbe_fn_uses_array_layout_inner(g, finfo, mpkg, 0, visited)

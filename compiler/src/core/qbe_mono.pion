@@ -819,10 +819,7 @@ fn qbe_fn_uses_map_inner(
 
 ///|
 fn qbe_fn_uses_map(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
-  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
-  let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
-  let k = qbe_generic_decl_key(g, finfo, norm_pkg)
-  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  let (ctc, k, flags) = qbe_fn_mono_flag_key(g, finfo, mpkg)
   if (flags & 4096) != 0 { return (flags & 8192) != 0 }
   match g.fn_uses_map_cache.get(k) {
     Some(cached) => return cached
@@ -2009,30 +2006,25 @@ fn qbe_scan_expr_canon_unsafe(
       }
     }
     EBlock(stmts, _) => {
-      let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      let saved = qbe_canon_save(acc)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, stmts, acc)
-      acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
-      acc.shadowed_locals = outer_shad
+      qbe_canon_restore(acc, saved)
     }
     EIf(cond, then_stmts, else_opt, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, cond, acc)
-      let base_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let base_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      let base = qbe_canon_save(acc)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, then_stmts, acc)
-      let then_fresh = qbe_canon_intersect_bool_maps(base_fresh, acc.fresh_arrs)
+      let then_fresh = qbe_canon_intersect_bool_maps(base.0, acc.fresh_arrs)
       match else_opt {
         Some(el) => {
-          acc.fresh_arrs = qbe_canon_clone_bool_map(base_fresh)
-          acc.shadowed_locals = qbe_canon_clone_bool_map(base_shad)
+          acc.fresh_arrs = qbe_canon_clone_bool_map(base.0)
+          acc.shadowed_locals = qbe_canon_clone_bool_map(base.1)
           qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, el, acc)
           acc.fresh_arrs = qbe_canon_intersect_bool_maps(then_fresh, acc.fresh_arrs)
         }
-        None => {
-          acc.fresh_arrs = then_fresh
-        }
+        None => acc.fresh_arrs = then_fresh
       }
-      acc.shadowed_locals = base_shad
+      acc.shadowed_locals = base.1
     }
     EIs(scrut, pat, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, scrut, acc)
@@ -2042,13 +2034,12 @@ fn qbe_scan_expr_canon_unsafe(
     }
     EMatch(scrut, arms, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, scrut, acc)
-      let base_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let base_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
-      let mut out_fresh = qbe_canon_clone_bool_map(base_fresh)
+      let base = qbe_canon_save(acc)
+      let mut out_fresh = qbe_canon_clone_bool_map(base.0)
       let mut i = 0
       while i < arms.length() {
-        acc.fresh_arrs = qbe_canon_clone_bool_map(base_fresh)
-        acc.shadowed_locals = qbe_canon_clone_bool_map(base_shad)
+        acc.fresh_arrs = qbe_canon_clone_bool_map(base.0)
+        acc.shadowed_locals = qbe_canon_clone_bool_map(base.1)
         let pnames : Array[String] = []
         qbe_canon_collect_pat_names(arms[i].pat, pnames)
         qbe_canon_shadow_names(acc, pnames)
@@ -2061,7 +2052,7 @@ fn qbe_scan_expr_canon_unsafe(
         i = i + 1
       }
       acc.fresh_arrs = out_fresh
-      acc.shadowed_locals = base_shad
+      acc.shadowed_locals = base.1
     }
     EClosure(ps, rty, body, _) => {
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
