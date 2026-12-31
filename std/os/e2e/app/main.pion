@@ -848,473 +848,472 @@ fn write_until_err(w : World, to_stderr : Bool) -> String {
 pub fn main(w : World) -> Int {
   let args = world_args(w)
   let mode = if args.length() > 1 { args[1] } else { "" }
-  if mode == "drive" {
-    drive(w, args[2], args[3])
-    os::trim_memory(w)
-    let st_base = os::allocator_stats(w)
-    if st_base.slab_chunk_bytes == 65536L {
-      let ready : Channel[Int] = Channel::new(2)
-      let wake_trim : Channel[Int] = Channel::new(2)
-      let trimmed : Channel[Int] = Channel::new(2)
-      let done : Channel[Int] = Channel::new(2)
-      scope(w, fn(s : Scope) -> Unit {
-        let mut t = 0
-        while t < 2 {
-          let id = t
-          spawn(s, fn() -> Unit {
-            let meds : Array[Bytes] = []
-            let mut j = 0
-            while j < 4 {
-              meds.push(Bytes::new(16384))
-              j = j + 1
-            }
-            meds.clear()
-            let _ = ready.send(id)
-            let _ = wake_trim.recv()
-            os::trim_thread_memory(w)
-            os::trim_thread_memory(w)
-            let _ = trimmed.send(id)
-            let _ = done.recv()
-          })
-          t = t + 1
-        }
-        let _ = ready.recv()
-        let _ = ready.recv()
-        os::trim_memory(w)
-        let st_mid = os::allocator_stats(w)
-        if st_mid.trim_epoch != st_base.trim_epoch + 1L {
-          panic("std_os_e2e: trim_epoch did not advance by 1")
-        }
-        if st_mid.med_cached_bytes <= 0L {
-          panic("std_os_e2e: sleeping workers should hold med_cached_bytes")
-        }
-        let _ = wake_trim.send(1)
-        let _ = wake_trim.send(2)
-        let _ = trimmed.recv()
-        let _ = trimmed.recv()
-        let st_flushed = os::allocator_stats(w)
-        if st_flushed.med_cached_bytes != 0L {
-          panic("std_os_e2e: med_cached_bytes did not drop to 0 after trim_thread_memory")
-        }
-        let _ = done.send(1)
-        let _ = done.send(2)
-      })
+  match mode {
+    "drive" => {
+      drive(w, args[2], args[3])
       os::trim_memory(w)
-      check_slab_live(w)
-    } else {
-      os::trim_thread_memory(w)
-      if os::allocator_slab_class_stats(w).length() != 0 {
-        panic("std_os_e2e: slab class stats without a slab allocator")
-      }
-    }
-    io_println(w, "std_os_e2e ok")
-    return 0
-  }
-  if mode == "echo-args" {
-    let mut i = 2
-    while i < args.length() {
-      io_println(w, "[" + hex(args[i].to_bytes()) + "]")
-      i = i + 1
-    }
-    return 0
-  }
-  if mode == "echo-env" {
-    io_println(w, env_line(w, "PION_OS_E2E_U"))
-    io_println(w, env_line(w, "PION_OS_E2E_EMPTY"))
-    io_println(w, env_line(w, "PION_OS_E2E_PARENT"))
-    io_println(w, env_line(w, "PION_OS_E2E_PEMPTY"))
-    io_println(w, env_line(w, "PION_OS_E2E_GONE"))
-    return 0
-  }
-  if mode == "stdin-digest" {
-    match os::stdin_read_all_bytes(w) {
-      Ok(b) => io_println(w, stdin_digest(b))
-      Err(e) => panic("stdin_read_all_bytes: " + e.message)
-    }
-    return 0
-  }
-  if mode == "exe" {
-    io_println(w, self_exe(w))
-    return 0
-  }
-  if mode == "pid" {
-    io_println(w, os::pid(w).to_string())
-    return 0
-  }
-  if mode == "tty" {
-    let t = fn(fd : Int) -> String { if os::isatty(w, fd) { "1" } else { "0" } }
-    io_println(w, "TTY=" + t(0) + t(1) + t(2))
-    return 0
-  }
-  if mode == "sig-self" {
-    private_group("sig-self")
-    match os::install_terminate_handler(w) {
-      Ok(_) => ()
-      Err(e) => panic("install: " + e.message)
-    }
-    signal_group(os::SIGINT, "deliver group interrupt event")
-    let s = os::wait_terminated(w, 10000)
-    io_println(w, "SIG=" + s.to_string())
-    return os::exit_code_for_signal(s)
-  }
-  if mode == "sleeper" {
-    return sleeper(w, args[2])
-  }
-  if mode == "supervise" {
-    return supervise(w, args[2])
-  }
-  if mode == "inherit-child" {
-    let input = match os::stdin_read_all_bytes(w) {
-      Ok(b) => b.to_string()
-      Err(e) => panic("inherit stdin: " + e.message)
-    }
-    io_println(w, "INHERIT_IN=" + input)
-    io_eprintln(w, "INHERIT_ERR")
-    return 7
-  }
-  if mode == "bin-out" {
-    let data = binary_payload(1048576)
-    io_print(w, "<")
-    match os::stdout_write(w, data.slice(0, 524288)) {
-      Ok(_) => ()
-      Err(e) => panic("stdout_write: " + e.message)
-    }
-    io_print(w, "|")
-    match os::stdout_write(w, data.slice(524288, 1048576)) {
-      Ok(_) => ()
-      Err(e) => panic("stdout_write: " + e.message)
-    }
-    io_print(w, ">")
-    return 0
-  }
-  if mode == "bin-err" {
-    match os::stderr_write(w, binary_payload(65536)) {
-      Ok(_) => ()
-      Err(e) => panic("stderr_write: " + e.message)
-    }
-    return 0
-  }
-  if mode == "mix-read" {
-    let sb = StringBuilder()
-    let mut line_turn = true
-    while true {
-      if line_turn {
-        match io_read_line(w) {
-          Some(l) => {
-            sb.write_string(l)
-            sb.write_string("\n")
-          }
-          None => break
-        }
-      } else {
-        match os::stdin_read(w, 13) {
-          Ok(Some(b)) => sb.write_bytes(b)
-          Ok(None) => break
-          Err(e) => panic("stdin_read: " + e.message)
-        }
-      }
-      line_turn = !line_turn
-    }
-    io_println(w, stdin_digest(sb.to_bytes()))
-    return 0
-  }
-  if mode == "exit-flush" {
-    io_print(w, "p1;")
-    match os::stdout_write_str(w, "raw;") {
-      Ok(_) => ()
-      Err(e) => panic("stdout_write_str: " + e.message)
-    }
-    let bw = os::buf_writer(os::Stream::Stdout)
-    let _ = os::bw_write_str(w, bw, "bw;")
-    let _ = os::bw_flush(w, bw)
-    let _ = os::bw_write_str(w, bw, "lost;")
-    os::exit(w, 42)
-    io_println(w, "NOT REACHED")
-    return 1
-  }
-  if mode == "exit-reading" {
-    // The reader thread says when it is about to wait for input (the pipe stays
-    // open and silent), then this thread exits without waiting for it.
-    let started : Channel[Int] = Channel::new(1)
-    let reader = args[2]
-    scope(w, fn(s : Scope) -> Unit {
-      spawn(s, fn() -> Unit {
-        let _ = started.send(1)
-        if reader == "read_line" {
-          let _ = io_read_line(w)
-        } else if reader == "read_all" {
-          let _ = os::stdin_read_all_bytes(w)
-        } else {
-          let _ = os::stdin_read(w, 64)
-        }
-      })
-      let _ = started.recv()
-      sleep_ms(w, 80)
-      os::exit(w, 42)
-    })
-    return 1
-  }
-  if mode == "lines" {
-    while true {
-      match io_read_line(w) {
-        Some(l) => io_println(w, stdin_digest(l.to_bytes()))
-        None => break
-      }
-    }
-    let line = if io_read_line(w) is None { "end" } else { "more" }
-    let chunk = match os::stdin_read(w, 9) {
-      Ok(None) => "end"
-      _ => "more"
-    }
-    let line2 = if io_read_line(w) is None { "end" } else { "more" }
-    let rest = match os::stdin_read_all_bytes(w) {
-      Ok(b) => b.length()
-      Err(_) => -1
-    }
-    io_println(w, line + " " + chunk + " " + line2 + " " + rest.to_string())
-    return 0
-  }
-  if mode == "line-then" {
-    let first = io_read_line(w).unwrap_or("none")
-    let sb = StringBuilder()
-    if args[2] == "read_all" {
-      match os::stdin_read_all_bytes(w) {
-        Ok(b) => sb.write_bytes(b)
-        Err(e) => panic("stdin_read_all_bytes: " + e.message)
-      }
-    } else {
-      while true {
-        match os::stdin_read(w, 5) {
-          Ok(Some(b)) => sb.write_bytes(b)
-          Ok(None) => break
-          Err(e) => panic("stdin_read: " + e.message)
-        }
-      }
-    }
-    io_println(w, first + " " + stdin_digest(sb.to_bytes()))
-    return 0
-  }
-  if mode == "no-stdin" {
-    if args[2] == "closed" { unsafe { c_close_stdin() } }
-    let line = if io_read_line(w) is None { 1 } else { 0 }
-    let chunk = if os::stdin_read(w, 9) is Err(_) { 2 } else { 0 }
-    let rest = if os::stdin_read_all_bytes(w) is Err(_) { 4 } else { 0 }
-    return NO_STDIN_OK - 7 + line + chunk + rest
-  }
-  if mode == "first-line" {
-    io_println(w, io_read_line(w).unwrap_or("none"))
-    return 0
-  }
-  if mode == "readers" {
-    let count = AtomicInt::new(0)
-    let sum = AtomicInt::new(0)
-    let torn = AtomicInt::new(0)
-    scope(w, fn(s : Scope) -> Unit {
-      for _ in 0..<4 {
-        spawn(s, fn() -> Unit {
-          while true {
-            match io_read_line(w) {
-              Some(l) => {
-                let i = l.slice(0, l.index_of(":").max(0)).to_int().unwrap_or(-1)
-                if i < 0 || l != reader_line(i) {
-                  let _ = torn.fetch_add(1)
-                } else {
-                  let _ = count.fetch_add(1)
-                  let _ = sum.fetch_add(i)
-                }
+      let st_base = os::allocator_stats(w)
+      if st_base.slab_chunk_bytes == 65536L {
+        let ready : Channel[Int] = Channel::new(2)
+        let wake_trim : Channel[Int] = Channel::new(2)
+        let trimmed : Channel[Int] = Channel::new(2)
+        let done : Channel[Int] = Channel::new(2)
+        scope(w, fn(s : Scope) -> Unit {
+          let mut t = 0
+          while t < 2 {
+            let id = t
+            spawn(s, fn() -> Unit {
+              let meds : Array[Bytes] = []
+              let mut j = 0
+              while j < 4 {
+                meds.push(Bytes::new(16384))
+                j = j + 1
               }
-              None => break
-            }
+              meds.clear()
+              let _ = ready.send(id)
+              let _ = wake_trim.recv()
+              os::trim_thread_memory(w)
+              os::trim_thread_memory(w)
+              let _ = trimmed.send(id)
+              let _ = done.recv()
+            })
+            t = t + 1
           }
+          let _ = ready.recv()
+          let _ = ready.recv()
+          os::trim_memory(w)
+          let st_mid = os::allocator_stats(w)
+          if st_mid.trim_epoch != st_base.trim_epoch + 1L {
+            panic("std_os_e2e: trim_epoch did not advance by 1")
+          }
+          if st_mid.med_cached_bytes <= 0L {
+            panic("std_os_e2e: sleeping workers should hold med_cached_bytes")
+          }
+          let _ = wake_trim.send(1)
+          let _ = wake_trim.send(2)
+          let _ = trimmed.recv()
+          let _ = trimmed.recv()
+          let st_flushed = os::allocator_stats(w)
+          if st_flushed.med_cached_bytes != 0L {
+            panic("std_os_e2e: med_cached_bytes did not drop to 0 after trim_thread_memory")
+          }
+          let _ = done.send(1)
+          let _ = done.send(2)
         })
+        os::trim_memory(w)
+        check_slab_live(w)
+      } else {
+        os::trim_thread_memory(w)
+        if os::allocator_slab_class_stats(w).length() != 0 {
+          panic("std_os_e2e: slab class stats without a slab allocator")
+        }
       }
-    })
-    io_println(w, count.load().to_string() + " " + sum.load().to_string() + " torn " + torn.load().to_string())
-    return 0
-  }
-  if mode == "dirs" {
-    io_println(w, dir_line("home", os::home_dir(w)))
-    io_println(w, dir_line("config", os::config_dir(w)))
-    io_println(w, dir_line("cache", os::cache_dir(w)))
-    io_println(w, dir_line("data", os::data_dir(w)))
-    return 0
-  }
-  if mode == "user-home" {
-    let h_line = match os::home_dir(w) {
-      Ok(d) => "home=" + d
-      Err(e) => "home=ERR:" + ioerr::kind_name(e.kind) + ":" + e.message
-    }
-    io_println(w, h_line)
-    io_println(w, dir_line("user_home", os::user_home_dir(w)))
-    return 0
-  }
-  if mode == "usr" {
-    if os::is_windows() {
-      check(os::signal_notify(w, [os::sigusr1()]) is Err(_), "USR1 rejected on Windows")
-      io_println(w, "USR=unsupported")
+      io_println(w, "std_os_e2e ok")
       return 0
     }
-    private_group("usr")
-    match os::signal_notify(w, [os::sigusr1(), os::sigusr2()]) {
-      Ok(_) => ()
-      Err(e) => panic("signal_notify: " + e.message)
+    "echo-args" => {
+      let mut i = 2
+      while i < args.length() {
+        io_println(w, "[" + hex(args[i].to_bytes()) + "]")
+        i = i + 1
+      }
+      return 0
     }
-    signal_group(os::sigusr1(), "kill(0, USR1)")
-    signal_group(os::sigusr2(), "kill(0, USR2)")
-    let a = os::signal_wait(w, 10000)
-    let b = os::signal_wait(w, 10000)
-    io_println(w, "USR=" + a.to_string() + "," + b.to_string())
-    return 0
-  }
-  if mode == "notify-break" {
-    private_group("notify-break")
-    // Windows: a real Ctrl+Break on this child's private console reaches
-    // signal_notify(SIGINT) (no termination handler installed).
-    match os::signal_notify(w, [os::SIGINT]) {
-      Ok(_) => ()
-      Err(e) => panic("signal_notify SIGINT: " + e.message)
+    "echo-env" => {
+      io_println(w, env_line(w, "PION_OS_E2E_U"))
+      io_println(w, env_line(w, "PION_OS_E2E_EMPTY"))
+      io_println(w, env_line(w, "PION_OS_E2E_PARENT"))
+      io_println(w, env_line(w, "PION_OS_E2E_PEMPTY"))
+      io_println(w, env_line(w, "PION_OS_E2E_GONE"))
+      return 0
     }
-    signal_group(os::SIGINT, "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)")
-    let s = os::signal_wait(w, 10000)
-    io_println(w, "BREAK=" + s.to_string())
-    return 0
-  }
-  if mode == "stress" {
-    // Repeats every timing-dependent signal case `n` times.
-    let n = args[2].to_int().unwrap_or(1)
-    let mut i = 0
-    while i < n {
-      check_signals(w)
-      i = i + 1
+    "stdin-digest" => {
+      match os::stdin_read_all_bytes(w) {
+        Ok(b) => io_println(w, stdin_digest(b))
+        Err(e) => panic("stdin_read_all_bytes: " + e.message)
+      }
+      return 0
     }
-    io_println(w, "STRESS ok " + n.to_string())
-    return 0
-  }
-  if mode == "sig-order" {
-    private_group("sig-order")
-    let usr1 = os::sigusr1()
-    let oki = fn(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
-      match r {
+    "exe" => {
+      io_println(w, self_exe(w))
+      return 0
+    }
+    "pid" => {
+      io_println(w, os::pid(w).to_string())
+      return 0
+    }
+    "tty" => {
+      let t = fn(fd : Int) -> String { if os::isatty(w, fd) { "1" } else { "0" } }
+      io_println(w, "TTY=" + t(0) + t(1) + t(2))
+      return 0
+    }
+    "sig-self" => {
+      private_group("sig-self")
+      match os::install_terminate_handler(w) {
         Ok(_) => ()
-        Err(e) => panic(what + ": " + e.message)
+        Err(e) => panic("install: " + e.message)
       }
+      signal_group(os::SIGINT, "deliver group interrupt event")
+      let s = os::wait_terminated(w, 10000)
+      io_println(w, "SIG=" + s.to_string())
+      return os::exit_code_for_signal(s)
     }
-    if args[2] == "install-first" {
-      oki(os::install_terminate_handler(w), "install")
-      oki(os::signal_notify(w, [os::SIGTERM, usr1]), "notify TERM + USR1")
-      signal_group(usr1, "raise USR1")
-      oki(os::signal_reset(w, [usr1, os::SIGTERM]), "reset USR1 + TERM")
-      oki(os::signal_notify(w, [usr1]), "notify USR1 again")
-      check(os::signal_wait(w, 0) == 0, "reset arrival stays dropped")
-      // TERM is no longer subscribed but still a termination signal: recorded,
-      // not fatal. (Not SIGHUP / SIGINT / SIGQUIT: a background or `nohup` job
-      // inherits those ignored, and the termination handler keeps them so.)
-      signal_group(os::SIGTERM, "raise TERM")
-      check(os::signal_wait(w, 0) == 0, "TERM not delivered after reset")
-      check(os::terminated_signal(w) == os::SIGTERM, "TERM recorded as termination")
-      signal_group(usr1, "raise USR1 again")
-      check(os::signal_wait(w, 10000) == usr1, "USR1 delivered")
-      check(os::signal_wait(w, 0) == 0, "USR1 delivered once")
-    } else {
-      oki(os::signal_notify(w, [os::SIGTERM]), "notify TERM")
-      oki(os::install_terminate_handler(w), "install after notify")
-      signal_group(os::SIGTERM, "raise TERM")
-      check(os::signal_wait(w, 10000) == os::SIGTERM, "TERM delivered to notify")
-      check(os::terminated_signal(w) == os::SIGTERM, "TERM recorded as termination")
-      oki(os::signal_reset(w, [os::SIGTERM]), "reset TERM")
-      signal_group(os::SIGTERM, "raise TERM after reset")
-      check(os::signal_wait(w, 0) == 0, "TERM not delivered after reset")
-      check(os::wait_terminated(w, 0) == os::SIGTERM, "still caught by the termination handler")
+    "sleeper" => return sleeper(w, args[2])
+    "supervise" => return supervise(w, args[2])
+    "inherit-child" => {
+      let input = match os::stdin_read_all_bytes(w) {
+        Ok(b) => b.to_string()
+        Err(e) => panic("inherit stdin: " + e.message)
+      }
+      io_println(w, "INHERIT_IN=" + input)
+      io_eprintln(w, "INHERIT_ERR")
+      return 7
     }
-    io_println(w, "ORDER ok")
-    return 0
-  }
-  if mode == "winch" {
-    match os::signal_notify(w, [os::sigwinch()]) {
-      Ok(_) => ()
-      Err(e) => panic("signal_notify: " + e.message)
-    }
-    io_println(w, "READY")
-    let s = os::signal_wait(w, 10000)
-    io_println(w, "WINCH=" + s.to_string())
-    return 0
-  }
-  if mode == "epipe" {
-    // argv[2]: result file. stdout is a pipe whose reader stops after a few bytes.
-    check(fs_write(w, args[2], write_until_err(w, false)) is Ok(_), "write epipe result")
-    return 0
-  }
-  if mode == "epipe-both" {
-    // The same with stdout and stderr one pipe (`2>&1`), each written by a thread of its own.
-    let out : Channel[String] = Channel::new(1)
-    let err : Channel[String] = Channel::new(1)
-    scope(w, fn(s : Scope) -> Unit {
-      spawn(s, fn() -> Unit { let _ = out.send(write_until_err(w, false)) })
-      spawn(s, fn() -> Unit { let _ = err.send(write_until_err(w, true)) })
-    })
-    let both = out.recv().unwrap_or("NOTHING") + "\n" + err.recv().unwrap_or("NOTHING")
-    check(fs_write(w, args[2], both) is Ok(_), "write epipe-both result")
-    return 0
-  }
-  if mode == "full" {
-    // argv[2]: result file. stdout is /dev/full (Linux): every write fails with ENOSPC.
-    let mut result = ""
-    match os::stdout_write_str(w, "x\n") {
-      Ok(_) => result = result + "write=ok;"
-      Err(e) => result = result + "write=" + ioerr::kind_name(e.kind) + ":" + e.code.to_string() + ";"
-    }
-    let bw = os::buf_writer(os::Stream::Stdout)
-    match os::bw_write_str(w, bw, "buffered\n") {
-      Ok(_) => ()
-      Err(e) => result = result + "bw_write=" + ioerr::kind_name(e.kind) + ";"
-    }
-    match os::bw_flush(w, bw) {
-      Ok(_) => result = result + "flush=ok"
-      Err(e) => result = result + "flush=" + ioerr::kind_name(e.kind) + ":" + e.code.to_string()
-    }
-    check(fs_write(w, args[2], result) is Ok(_), "write full result")
-    return 0
-  }
-  if mode == "yes" {
-    // `yes | head -1`: stop quietly with 0 once the reader is gone, by kind, not by text.
-    while true {
-      match os::stdout_write_str(w, "y\n") {
+    "bin-out" => {
+      let data = binary_payload(1048576)
+      io_print(w, "<")
+      match os::stdout_write(w, data.slice(0, 524288)) {
         Ok(_) => ()
-        Err(e) => return if ioerr::is_broken_pipe(e) { 0 } else { 1 }
+        Err(e) => panic("stdout_write: " + e.message)
       }
-    }
-    return 1
-  }
-  if mode == "into" {
-    // `?` on an IoError inside a Result[_, String] function goes through `#into`.
-    match greet(w) {
-      Ok(_) => return 0
-      Err(e) => {
-        io_eprintln(w, "into: " + e)
-        return 3
+      io_print(w, "|")
+      match os::stdout_write(w, data.slice(524288, 1048576)) {
+        Ok(_) => ()
+        Err(e) => panic("stdout_write: " + e.message)
       }
+      io_print(w, ">")
+      return 0
     }
-  }
-  if mode == "bw-lines" || mode == "println-lines" {
-    let n = args[2].to_int().unwrap_or(0)
-    let bw = os::buf_writer(os::Stream::Stdout)
-    let mut i = 0
-    while i < n {
-      if mode == "bw-lines" {
-        match os::bw_writeln(w, bw, "line " + i.to_string()) {
-          Ok(_) => ()
-          Err(e) => panic("bw_writeln: " + e.message)
+    "bin-err" => {
+      match os::stderr_write(w, binary_payload(65536)) {
+        Ok(_) => ()
+        Err(e) => panic("stderr_write: " + e.message)
+      }
+      return 0
+    }
+    "mix-read" => {
+      let sb = StringBuilder()
+      let mut line_turn = true
+      while true {
+        if line_turn {
+          match io_read_line(w) {
+            Some(l) => {
+              sb.write_string(l)
+              sb.write_string("\n")
+            }
+            None => break
+          }
+        } else {
+          match os::stdin_read(w, 13) {
+            Ok(Some(b)) => sb.write_bytes(b)
+            Ok(None) => break
+            Err(e) => panic("stdin_read: " + e.message)
+          }
+        }
+        line_turn = !line_turn
+      }
+      io_println(w, stdin_digest(sb.to_bytes()))
+      return 0
+    }
+    "exit-flush" => {
+      io_print(w, "p1;")
+      match os::stdout_write_str(w, "raw;") {
+        Ok(_) => ()
+        Err(e) => panic("stdout_write_str: " + e.message)
+      }
+      let bw = os::buf_writer(os::Stream::Stdout)
+      let _ = os::bw_write_str(w, bw, "bw;")
+      let _ = os::bw_flush(w, bw)
+      let _ = os::bw_write_str(w, bw, "lost;")
+      os::exit(w, 42)
+      io_println(w, "NOT REACHED")
+      return 1
+    }
+    "exit-reading" => {
+      // The reader thread says when it is about to wait for input (the pipe stays
+      // open and silent), then this thread exits without waiting for it.
+      let started : Channel[Int] = Channel::new(1)
+      let reader = args[2]
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let _ = started.send(1)
+          if reader == "read_line" {
+            let _ = io_read_line(w)
+          } else if reader == "read_all" {
+            let _ = os::stdin_read_all_bytes(w)
+          } else {
+            let _ = os::stdin_read(w, 64)
+          }
+        })
+        let _ = started.recv()
+        sleep_ms(w, 80)
+        os::exit(w, 42)
+      })
+      return 1
+    }
+    "lines" => {
+      while true {
+        match io_read_line(w) {
+          Some(l) => io_println(w, stdin_digest(l.to_bytes()))
+          None => break
+        }
+      }
+      let line = if io_read_line(w) is None { "end" } else { "more" }
+      let chunk = match os::stdin_read(w, 9) {
+        Ok(None) => "end"
+        _ => "more"
+      }
+      let line2 = if io_read_line(w) is None { "end" } else { "more" }
+      let rest = match os::stdin_read_all_bytes(w) {
+        Ok(b) => b.length()
+        Err(_) => -1
+      }
+      io_println(w, line + " " + chunk + " " + line2 + " " + rest.to_string())
+      return 0
+    }
+    "line-then" => {
+      let first = io_read_line(w).unwrap_or("none")
+      let sb = StringBuilder()
+      if args[2] == "read_all" {
+        match os::stdin_read_all_bytes(w) {
+          Ok(b) => sb.write_bytes(b)
+          Err(e) => panic("stdin_read_all_bytes: " + e.message)
         }
       } else {
-        io_println(w, "line " + i.to_string())
+        while true {
+          match os::stdin_read(w, 5) {
+            Ok(Some(b)) => sb.write_bytes(b)
+            Ok(None) => break
+            Err(e) => panic("stdin_read: " + e.message)
+          }
+        }
       }
-      i = i + 1
+      io_println(w, first + " " + stdin_digest(sb.to_bytes()))
+      return 0
     }
-    match os::bw_flush(w, bw) {
-      Ok(_) => ()
-      Err(e) => panic("bw_flush: " + e.message)
+    "no-stdin" => {
+      if args[2] == "closed" { unsafe { c_close_stdin() } }
+      let line = if io_read_line(w) is None { 1 } else { 0 }
+      let chunk = if os::stdin_read(w, 9) is Err(_) { 2 } else { 0 }
+      let rest = if os::stdin_read_all_bytes(w) is Err(_) { 4 } else { 0 }
+      return NO_STDIN_OK - 7 + line + chunk + rest
     }
-    return 0
+    "first-line" => {
+      io_println(w, io_read_line(w).unwrap_or("none"))
+      return 0
+    }
+    "readers" => {
+      let count = AtomicInt::new(0)
+      let sum = AtomicInt::new(0)
+      let torn = AtomicInt::new(0)
+      scope(w, fn(s : Scope) -> Unit {
+        for _ in 0..<4 {
+          spawn(s, fn() -> Unit {
+            while true {
+              match io_read_line(w) {
+                Some(l) => {
+                  let i = l.slice(0, l.index_of(":").max(0)).to_int().unwrap_or(-1)
+                  if i < 0 || l != reader_line(i) {
+                    let _ = torn.fetch_add(1)
+                  } else {
+                    let _ = count.fetch_add(1)
+                    let _ = sum.fetch_add(i)
+                  }
+                }
+                None => break
+              }
+            }
+          })
+        }
+      })
+      io_println(w, count.load().to_string() + " " + sum.load().to_string() + " torn " + torn.load().to_string())
+      return 0
+    }
+    "dirs" => {
+      io_println(w, dir_line("home", os::home_dir(w)))
+      io_println(w, dir_line("config", os::config_dir(w)))
+      io_println(w, dir_line("cache", os::cache_dir(w)))
+      io_println(w, dir_line("data", os::data_dir(w)))
+      return 0
+    }
+    "user-home" => {
+      let h_line = match os::home_dir(w) {
+        Ok(d) => "home=" + d
+        Err(e) => "home=ERR:" + ioerr::kind_name(e.kind) + ":" + e.message
+      }
+      io_println(w, h_line)
+      io_println(w, dir_line("user_home", os::user_home_dir(w)))
+      return 0
+    }
+    "usr" => {
+      if os::is_windows() {
+        check(os::signal_notify(w, [os::sigusr1()]) is Err(_), "USR1 rejected on Windows")
+        io_println(w, "USR=unsupported")
+        return 0
+      }
+      private_group("usr")
+      match os::signal_notify(w, [os::sigusr1(), os::sigusr2()]) {
+        Ok(_) => ()
+        Err(e) => panic("signal_notify: " + e.message)
+      }
+      signal_group(os::sigusr1(), "kill(0, USR1)")
+      signal_group(os::sigusr2(), "kill(0, USR2)")
+      let a = os::signal_wait(w, 10000)
+      let b = os::signal_wait(w, 10000)
+      io_println(w, "USR=" + a.to_string() + "," + b.to_string())
+      return 0
+    }
+    "notify-break" => {
+      private_group("notify-break")
+      // Windows: a real Ctrl+Break on this child's private console reaches
+      // signal_notify(SIGINT) (no termination handler installed).
+      match os::signal_notify(w, [os::SIGINT]) {
+        Ok(_) => ()
+        Err(e) => panic("signal_notify SIGINT: " + e.message)
+      }
+      signal_group(os::SIGINT, "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)")
+      let s = os::signal_wait(w, 10000)
+      io_println(w, "BREAK=" + s.to_string())
+      return 0
+    }
+    "stress" => {
+      // Repeats every timing-dependent signal case `n` times.
+      let n = args[2].to_int().unwrap_or(1)
+      let mut i = 0
+      while i < n {
+        check_signals(w)
+        i = i + 1
+      }
+      io_println(w, "STRESS ok " + n.to_string())
+      return 0
+    }
+    "sig-order" => {
+      private_group("sig-order")
+      let usr1 = os::sigusr1()
+      let oki = fn(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
+        match r {
+          Ok(_) => ()
+          Err(e) => panic(what + ": " + e.message)
+        }
+      }
+      if args[2] == "install-first" {
+        oki(os::install_terminate_handler(w), "install")
+        oki(os::signal_notify(w, [os::SIGTERM, usr1]), "notify TERM + USR1")
+        signal_group(usr1, "raise USR1")
+        oki(os::signal_reset(w, [usr1, os::SIGTERM]), "reset USR1 + TERM")
+        oki(os::signal_notify(w, [usr1]), "notify USR1 again")
+        check(os::signal_wait(w, 0) == 0, "reset arrival stays dropped")
+        // TERM is no longer subscribed but still a termination signal: recorded,
+        // not fatal. (Not SIGHUP / SIGINT / SIGQUIT: a background or `nohup` job
+        // inherits those ignored, and the termination handler keeps them so.)
+        signal_group(os::SIGTERM, "raise TERM")
+        check(os::signal_wait(w, 0) == 0, "TERM not delivered after reset")
+        check(os::terminated_signal(w) == os::SIGTERM, "TERM recorded as termination")
+        signal_group(usr1, "raise USR1 again")
+        check(os::signal_wait(w, 10000) == usr1, "USR1 delivered")
+        check(os::signal_wait(w, 0) == 0, "USR1 delivered once")
+      } else {
+        oki(os::signal_notify(w, [os::SIGTERM]), "notify TERM")
+        oki(os::install_terminate_handler(w), "install after notify")
+        signal_group(os::SIGTERM, "raise TERM")
+        check(os::signal_wait(w, 10000) == os::SIGTERM, "TERM delivered to notify")
+        check(os::terminated_signal(w) == os::SIGTERM, "TERM recorded as termination")
+        oki(os::signal_reset(w, [os::SIGTERM]), "reset TERM")
+        signal_group(os::SIGTERM, "raise TERM after reset")
+        check(os::signal_wait(w, 0) == 0, "TERM not delivered after reset")
+        check(os::wait_terminated(w, 0) == os::SIGTERM, "still caught by the termination handler")
+      }
+      io_println(w, "ORDER ok")
+      return 0
+    }
+    "winch" => {
+      match os::signal_notify(w, [os::sigwinch()]) {
+        Ok(_) => ()
+        Err(e) => panic("signal_notify: " + e.message)
+      }
+      io_println(w, "READY")
+      let s = os::signal_wait(w, 10000)
+      io_println(w, "WINCH=" + s.to_string())
+      return 0
+    }
+    "epipe" => {
+      // argv[2]: result file. stdout is a pipe whose reader stops after a few bytes.
+      check(fs_write(w, args[2], write_until_err(w, false)) is Ok(_), "write epipe result")
+      return 0
+    }
+    "epipe-both" => {
+      // The same with stdout and stderr one pipe (`2>&1`), each written by a thread of its own.
+      let out : Channel[String] = Channel::new(1)
+      let err : Channel[String] = Channel::new(1)
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit { let _ = out.send(write_until_err(w, false)) })
+        spawn(s, fn() -> Unit { let _ = err.send(write_until_err(w, true)) })
+      })
+      let both = out.recv().unwrap_or("NOTHING") + "\n" + err.recv().unwrap_or("NOTHING")
+      check(fs_write(w, args[2], both) is Ok(_), "write epipe-both result")
+      return 0
+    }
+    "full" => {
+      // argv[2]: result file. stdout is /dev/full (Linux): every write fails with ENOSPC.
+      let mut result = ""
+      match os::stdout_write_str(w, "x\n") {
+        Ok(_) => result = result + "write=ok;"
+        Err(e) => result = result + "write=" + ioerr::kind_name(e.kind) + ":" + e.code.to_string() + ";"
+      }
+      let bw = os::buf_writer(os::Stream::Stdout)
+      match os::bw_write_str(w, bw, "buffered\n") {
+        Ok(_) => ()
+        Err(e) => result = result + "bw_write=" + ioerr::kind_name(e.kind) + ";"
+      }
+      match os::bw_flush(w, bw) {
+        Ok(_) => result = result + "flush=ok"
+        Err(e) => result = result + "flush=" + ioerr::kind_name(e.kind) + ":" + e.code.to_string()
+      }
+      check(fs_write(w, args[2], result) is Ok(_), "write full result")
+      return 0
+    }
+    "yes" => {
+      // `yes | head -1`: stop quietly with 0 once the reader is gone, by kind, not by text.
+      while true {
+        match os::stdout_write_str(w, "y\n") {
+          Ok(_) => ()
+          Err(e) => return if ioerr::is_broken_pipe(e) { 0 } else { 1 }
+        }
+      }
+      return 1
+    }
+    "into" => {
+      // `?` on an IoError inside a Result[_, String] function goes through `#into`.
+      match greet(w) {
+        Ok(_) => return 0
+        Err(e) => {
+          io_eprintln(w, "into: " + e)
+          return 3
+        }
+      }
+    }
+    "bw-lines" | "println-lines" => {
+      let n = args[2].to_int().unwrap_or(0)
+      let bw = os::buf_writer(os::Stream::Stdout)
+      let mut i = 0
+      while i < n {
+        if mode == "bw-lines" {
+          match os::bw_writeln(w, bw, "line " + i.to_string()) {
+            Ok(_) => ()
+            Err(e) => panic("bw_writeln: " + e.message)
+          }
+        } else {
+          io_println(w, "line " + i.to_string())
+        }
+        i = i + 1
+      }
+      match os::bw_flush(w, bw) {
+        Ok(_) => ()
+        Err(e) => panic("bw_flush: " + e.message)
+      }
+      return 0
+    }
+    _ => ()
   }
   io_eprintln(w, "unknown mode: " + mode)
   2

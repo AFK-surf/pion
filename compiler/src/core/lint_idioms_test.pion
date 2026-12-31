@@ -491,6 +491,14 @@ test "lint_idioms: L_MANUAL_TRY" {
   let helper_in_test = "fn helper(o : Option[Int]) -> Option[Int] {\n  let x = match o { Some(v) => v, None => return None }\n  Some(x)\n}\ntest \"mt\" {\n  let _ = helper(Some(1))\n}\n"
   let ds_ht = li_test_codes(li_test_diags(helper_in_test, file="mt_test.pion"), "L_MANUAL_TRY")
   lt_assert(ds_ht.length() == 1 && ds_ht[0].edits.length() > 0, "helper fn in *_test.pion must trigger L_MANUAL_TRY: " + check_result_to_json(ds_ht))
+  // Dot-variant shorthand `.Some`/`.None`/`.Ok`/`.Err` inside `L_MANUAL_TRY`.
+  let dot_try =
+  "pub fn dt_opt(o : Option[Int]) -> Option[Int] {\n  let x = match o { .Some(v) => v, .None => return .None }\n  .Some(x + 1)\n}\n" +
+  "pub fn dt_res(r : Result[Int, String]) -> Result[Int, String] {\n  let x = match r { .Ok(v) => v, .Err(e) => return .Err(e) }\n  .Ok(x + 1)\n}\n"
+  let dot_try_exp =
+  "pub fn dt_opt(o : Option[Int]) -> Option[Int] {\n  let x = o?\n  .Some(x + 1)\n}\n" +
+  "pub fn dt_res(r : Result[Int, String]) -> Result[Int, String] {\n  let x = r?\n  .Ok(x + 1)\n}\n"
+  li_test_fix_idempotent(dot_try, "L_MANUAL_TRY", dot_try_exp)
 }
 
 ///|
@@ -1180,6 +1188,27 @@ test "lint_idioms: L_TO_BYTES_ALLOC" {
   "  (ib.length(), ib.is_empty(), bv.length(), bv.is_empty(), ibv.length(), ibv.is_empty())\n" +
   "}\n"
   li_test_fix_idempotent(more_src, "L_TO_BYTES_ALLOC", more_exp)
+
+  // Wave 10: non-consuming container copy/conversion `.length()` / `.is_empty()` fixes and negatives.
+  let c_src =
+  "pub fn c1(a : Array[Int], fa : FixedArray[Int], ia : ImmArray[Int]) -> (Int, Bool, Int, Bool, Int, Bool) {\n" +
+  "  (a.copy().length(), a.to_imm().is_empty(), fa.copy().length(), fa.to_imm().is_empty(), ia.copy().length(), ia.to_array().is_empty())\n}\n" +
+  "pub fn c2(b : Bytes, ib : ImmBytes, ibv : ImmBytesView, m : Map[String, Int]) -> (Int, Int, Bool, Int, Bool) {\n" +
+  "  (b.to_imm().length(), ib.copy().length(), ibv.to_imm_bytes().is_empty(), m.copy().length(), m.copy().is_empty())\n}\n"
+  let c_exp =
+  "pub fn c1(a : Array[Int], fa : FixedArray[Int], ia : ImmArray[Int]) -> (Int, Bool, Int, Bool, Int, Bool) {\n" +
+  "  (a.length(), a.is_empty(), fa.length(), fa.is_empty(), ia.length(), ia.is_empty())\n}\n" +
+  "pub fn c2(b : Bytes, ib : ImmBytes, ibv : ImmBytesView, m : Map[String, Int]) -> (Int, Int, Bool, Int, Bool) {\n" +
+  "  (b.length(), ib.length(), ibv.is_empty(), m.length(), m.is_empty())\n}\n"
+  li_test_fix_idempotent(c_src, "L_TO_BYTES_ALLOC", c_exp)
+
+  let neg_copy =
+  "struct MyBox { n : Int }\n" +
+  "fn MyBox::copy(self : MyBox) -> MyBox { self }\n" +
+  "fn MyBox::length(self : MyBox) -> Int { self.n }\n" +
+  "pub fn nc(a : Array[Int], b : Bytes, sb : StringBuilder, mb : MyBox) -> (Int, Int, Int, Int) {\n" +
+  "  (a.take_imm().length(), b.take_imm().length(), sb.to_string().length(), mb.copy().length())\n}\n"
+  lt_assert(li_test_codes(li_test_diags(neg_copy), "L_TO_BYTES_ALLOC").length() == 0, "take_imm, sb.to_string(), and user copy() must not trigger L_TO_BYTES_ALLOC")
 }
 
 ///|
