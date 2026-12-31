@@ -71,34 +71,39 @@ let BA_NOT_HERE : Array[String] = ["c_fn_ptr", "x.send_via", "x.recv_via", "buil
 ///|
 /// The operations of `heads` that exist: a call without arguments has no report that contains
 /// `unknown`.
-fn ba_add(ops : Array[BaOp], recv : String, ret : String, heads : Array[String], unknown : String) -> Unit {
-  let calls : Array[String] = []
-  for h in heads { calls.push(h + "()") }
-  for i in rb_known(if recv == "" { "" } else { "x : " + recv }, calls, unknown) {
-    if !BA_NOT_HERE.contains(heads[i]) { ops.push(BaOp::{ head: heads[i], recv, ret, params: [] }) }
-  }
-}
-
-///|
 /// Every built-in operation with the types of its parameters.
 fn ba_ops() -> Array[BaOp] {
   let names = rb_names()
   let ops : Array[BaOp] = []
+  let specs : Array[(String, String, Array[String], String)] = []
   let with = fn(q : String) -> Array[String] {
     let out : Array[String] = []
     for n in names { out.push(q + n) }
     out
   }
   for t in ["Int", "Int64", "UInt", "UInt64", "Byte", "Int8", "Double", "Float", "Bool", "Char", "String", "StrView", "Bytes", "BytesView", "ImmBytes", "ImmBytesView", "StringBuilder", "Array[String]", "FixedArray[Int]", "ImmArray[Int]", "Map[String, Int]", "Option[Int]", "Result[Int, String]", "Channel[Int]", "Mutex[Int]", "AtomicInt", "Strong[Int]", "Weak[Int]"] {
-    ba_add(ops, t, "", with("x."), "unknown method")
+    specs.push((t, "", with("x."), "unknown method"))
   }
-  ba_add(ops, "", "", with(""), "cannot call undefined function")
-  ba_add(ops, "", "", ["StringBuilder"], "cannot call undefined function")
-  ba_add(ops, "", "Map[String, Int]", ["Map"], "cannot call undefined function")
-  ba_add(ops, "", "Option[Int]", ["Some", "Option::Some", "Option::None"], "has no variant")
-  ba_add(ops, "", "Result[Int, String]", ["Ok", "Err", "Result::Ok", "Result::Err"], "has no variant")
+  specs.push(("", "", with(""), "cannot call undefined function"))
+  specs.push(("", "", ["StringBuilder"], "cannot call undefined function"))
+  specs.push(("", "Map[String, Int]", ["Map"], "cannot call undefined function"))
+  specs.push(("", "Option[Int]", ["Some", "Option::Some", "Option::None"], "has no variant"))
+  specs.push(("", "Result[Int, String]", ["Ok", "Err", "Result::Ok", "Result::Err"], "has no variant"))
   for q in [("Array", "Array[Int]"), ("FixedArray", "FixedArray[Int]"), ("ImmArray", "ImmArray[Int]"), ("Map", "Map[String, Int]"), ("Channel", "Channel[Int]"), ("Mutex", "Mutex[Int]"), ("Strong", "Strong[Int]"), ("Weak", "Weak[Int]"), ("Bytes", ""), ("ImmBytes", ""), ("BytesView", ""), ("StringBuilder", ""), ("AtomicInt", ""), ("Ptr", ""), ("Double", ""), ("Float", "")] {
-    ba_add(ops, "", q.1, with(q.0 + "::"), "unknown static function")
+    specs.push(("", q.1, with(q.0 + "::"), "unknown static function"))
+  }
+  let groups : Array[(String, Array[String], String)] = []
+  for sp in specs {
+    let calls : Array[String] = []
+    for h in sp.2 { calls.push(h + "()") }
+    groups.push((if sp.0 == "" { "" } else { "x : " + sp.0 }, calls, sp.3))
+  }
+  let knowns = rb_known_batch(groups)
+  for si, sp in specs {
+    for i in knowns[si] {
+      let head = sp.2[i]
+      if !BA_NOT_HERE.contains(head) { ops.push(BaOp::{ head, recv: sp.0, ret: sp.1, params: [] }) }
+    }
   }
   let sb = StringBuilder::new()
   let line_of : Array[Int] = []
@@ -127,14 +132,31 @@ fn ba_ops() -> Array[BaOp] {
 ///|
 /// Of `fns`, each the parameters and the body of a function, the first report in each that has one.
 fn ba_refused(fns : Array[(String, String)]) -> Map[Int, String] {
-  let sb = StringBuilder::new()
-  sb.write_string("struct Zz { mut n : Int }\n")
-  for i, f in fns { sb.write_string("unsafe fn f\{i}("); sb.write_string(f.0); sb.write_string(") -> Unit { unsafe { "); sb.write_string(f.1); sb.write_string(" } }\n") }
-  let (_, json, ds) = check_one(sb.to_string())
   let out : Map[Int, String] = Map::new()
-  for d in ds {
-    assert(d.code != "E_PARSE", json)
-    if !out.contains(d.line - 2) { out.set(d.line - 2, d.code + " " + d.message) }
+  let mut off = 0
+  let step = 1000
+  while off < fns.length() {
+    let end = if off + step < fns.length() { off + step } else { fns.length() }
+    let sb = StringBuilder::new()
+    sb.write_string("struct Zz { mut n : Int }\n")
+    for i in off..<end {
+      let f = fns[i]
+      sb.write_string("unsafe fn f\{i}(")
+      sb.write_string(f.0)
+      sb.write_string(") -> Unit { unsafe { ")
+      sb.write_string(f.1)
+      sb.write_string(" } }\n")
+    }
+    let cr = check_source_files("testpkg", ["test.pion"], [sb.to_string()])
+    let ds = cr.diagnostics
+    for d in ds {
+      if d.code == "E_PARSE" {
+        assert(false, check_result_to_json(ds))
+      }
+      let idx = off + d.line - 2
+      if !out.contains(idx) { out.set(idx, d.code + " " + d.message) }
+    }
+    off = end
   }
   out
 }
