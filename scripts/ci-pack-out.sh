@@ -27,7 +27,7 @@ pack_out() {
   case "$platform" in
     macos)
       required="pionc2 qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj"
-      optional="libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san"
+      optional="libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san no-crash-report"
       ;;
     linux)
       required="pionc_linux qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj bench_load bench_measure"
@@ -173,7 +173,7 @@ self_test() {
 
   check_platform macos \
     "pionc2 qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj" \
-    "libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san" \
+    "libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san no-crash-report" \
     "stage1.ssa stage2.ssa stage3.ssa pionc0 pionc1 pionc3 test_rt_asan test_rt_asan.dSYM/dwarf"
 
   check_platform linux \
