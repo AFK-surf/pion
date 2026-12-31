@@ -1752,38 +1752,6 @@ struct PirShiftInfo {
 }
 
 ///|
-fn pir_parse_shift_call(s : LStmt, mut_vars : Map[String, Bool]) -> Option[(String, PirShiftInfo)] {
-  match s {
-    LSCall(dest, ty, CBuiltin(bname), args, _, is_assign, _) => {
-      if is_assign || dest.length() == 0 || mut_vars.contains(dest) || args.length() != 2 { return None }
-      let (bits, ns, is_shl) = if bname == "Pion.U32.shl" || bname == "Pion.U32.shl_i32" {
-        (32, "Pion.U32", true)
-      } else if bname == "Pion.U32.shr" || bname == "Pion.U32.shr_i32" {
-        (32, "Pion.U32", false)
-      } else if bname == "Pion.U64.shl" || bname == "Pion.U64.shl_i32" {
-        (64, "Pion.U64", true)
-      } else if bname == "Pion.U64.shr" || bname == "Pion.U64.shr_i32" {
-        (64, "Pion.U64", false)
-      } else {
-        return None
-      }
-      let xexpr = pir_arg_expr(args[0])
-      let cexpr = pir_arg_expr(args[1])
-      match xexpr {
-        LVar(xname, _) =>
-          if mut_vars.contains(xname) {
-            None
-          } else {
-            Some((dest, PirShiftInfo::{ is_shl: is_shl, var_name: xname, var_ty: ty, count: cexpr, bits: bits, ns: ns }))
-          }
-        _ => None
-      }
-    }
-    _ => None
-  }
-}
-
-///|
 fn pir_try_fuse_rotate_expr(
   e : LExpr, d0 : String, s0 : PirShiftInfo, d1 : String, s1 : PirShiftInfo, mut_vars : Map[String, Bool],
 ) -> Option[LExpr] {
@@ -1956,22 +1924,42 @@ fn pir_opt_rotate_block(blk : LBlock, mut_vars : Map[String, Bool]) -> LBlock {
   while i < n {
     // Check adjacent shift pair followed immediately by a fusing consumer.
     if i + 1 < n {
-      match (pir_parse_shift_call(blk.stmts[i], mut_vars), pir_parse_shift_call(blk.stmts[i + 1], mut_vars)) {
-        (Some((d0, s0)), Some((d1, s1))) =>
-          if i + 2 == n {
-            match new_tail {
-              Some(te) => if pir_try_fuse_rotate_expr(te, d0, s0, d1, s1, mut_vars) is Some(fused) { new_tail = Some(fused); i = i + 2; continue }
-              None => ()
-            }
-          } else {
-            let nxt = blk.stmts[i + 2]
-            match nxt {
-              LSLet(_, _, ve) | LSAssign(_, ve) | LSReturn(ve) =>
-                if pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) is Some(fe) { out_stmts.push(wrap_stmt(nxt, fe)); i = i + 3; continue }
-              _ => ()
+      let shs : Array[(String, PirShiftInfo)] = []
+      for k in [0, 1] {
+        match blk.stmts[i + k] {
+          LSCall(dest, ty, CBuiltin(bname), args, _, is_assign, _) if !is_assign && dest.length() > 0 && !mut_vars.contains(dest) && args.length() == 2 => {
+            let info = if bname == "Pion.U32.shl" || bname == "Pion.U32.shl_i32" { (32, "Pion.U32", true) }
+              else if bname == "Pion.U32.shr" || bname == "Pion.U32.shr_i32" { (32, "Pion.U32", false) }
+              else if bname == "Pion.U64.shl" || bname == "Pion.U64.shl_i32" { (64, "Pion.U64", true) }
+              else if bname == "Pion.U64.shr" || bname == "Pion.U64.shr_i32" { (64, "Pion.U64", false) }
+              else { (0, "", false) }
+            if info.0 > 0 {
+              match pir_arg_expr(args[0]) {
+                LVar(xname, _) if !mut_vars.contains(xname) =>
+                  shs.push((dest, PirShiftInfo::{ is_shl: info.2, var_name: xname, var_ty: ty, count: pir_arg_expr(args[1]), bits: info.0, ns: info.1 }))
+                _ => ()
+              }
             }
           }
-        _ => ()
+          _ => ()
+        }
+      }
+      if shs.length() == 2 {
+        let (d0, s0) = shs[0]
+        let (d1, s1) = shs[1]
+        if i + 2 == n {
+          match new_tail {
+            Some(te) => if pir_try_fuse_rotate_expr(te, d0, s0, d1, s1, mut_vars) is Some(fused) { new_tail = Some(fused); i = i + 2; continue }
+            None => ()
+          }
+        } else {
+          let nxt = blk.stmts[i + 2]
+          match nxt {
+            LSLet(_, _, ve) | LSAssign(_, ve) | LSReturn(ve) =>
+              if pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) is Some(fe) { out_stmts.push(wrap_stmt(nxt, fe)); i = i + 3; continue }
+            _ => ()
+          }
+        }
       }
     }
     // Check adjacent single-use ANF wrapping add pair: `let t = dep + e1; dst = t + e2`.
