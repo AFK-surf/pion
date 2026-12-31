@@ -137,10 +137,10 @@ test "lint_idioms: L_BOOL_COMPARISON" {
   lt_assert(ds_nc.length() == 1 && ds_nc[0].expected == "negation (`!x`)", "outer direction expected mismatch: " + check_result_to_json(ds_nc))
   li_test_fix_idempotent(neg_cmp, "L_BOOL_COMPARISON", "pub fn nc(a : Bool) -> Bool { a }\n")
 
-  // Pattern-binding `is` suppresses edit so binding scope cannot leak.
+  // Pattern-binding `is` exempts L_BOOL_COMPARISON; wildcard `is Some(_)` still fixes.
   let is_bind = "pub fn ib(o : Option[Int], x : Int) -> Int { if (o is Some(x)) == true { x } else { 0 } }\n"
-  let ds_ib = li_test_codes(li_test_diags(is_bind), "L_BOOL_COMPARISON")
-  lt_assert(ds_ib.length() == 1 && ds_ib[0].edits.length() == 0, "pattern binding must suppress L_BOOL_COMPARISON edit")
+  lt_assert(li_test_codes(li_test_diags(is_bind), "L_BOOL_COMPARISON").length() == 0, "pattern binding must exempt L_BOOL_COMPARISON")
+  li_test_fix_idempotent("pub fn iw(o : Option[Int]) -> Bool { (o is Some(_)) == true }\n", "L_BOOL_COMPARISON", "pub fn iw(o : Option[Int]) -> Bool { (o is Some(_)) }\n")
 }
 
 ///|
@@ -166,10 +166,10 @@ test "lint_idioms: L_DOUBLE_NEGATION" {
   let mixed_if_exp = "pub fn mi(a : Bool) -> Bool { !a }\n"
   li_test_fix_idempotent(mixed_if, "L_REDUNDANT_IF_BOOL", mixed_if_exp)
 
-  // Pattern-binding `is` suppresses edit so binding scope cannot leak.
+  // Pattern-binding `is` exempts L_DOUBLE_NEGATION; wildcard `is Some(_)` still fixes.
   let is_bind = "pub fn ib(o : Option[Int], x : Int) -> Int { if !!(o is Some(x)) { x } else { 0 } }\n"
-  let ds_ib = li_test_codes(li_test_diags(is_bind), "L_DOUBLE_NEGATION")
-  lt_assert(ds_ib.length() == 1 && ds_ib[0].edits.length() == 0, "pattern binding must suppress L_DOUBLE_NEGATION edit")
+  lt_assert(li_test_codes(li_test_diags(is_bind), "L_DOUBLE_NEGATION").length() == 0, "pattern binding must exempt L_DOUBLE_NEGATION")
+  li_test_fix_idempotent("pub fn iw(o : Option[Int]) -> Bool { !!(o is Some(_)) }\n", "L_DOUBLE_NEGATION", "pub fn iw(o : Option[Int]) -> Bool { (o is Some(_)) }\n")
 }
 
 ///|
@@ -244,10 +244,9 @@ test "lint_idioms: L_REDUNDANT_IF_BOOL" {
     pf_hdr + "pub fn p3(a : Bool) -> Bool { (!a).force(true) }\n",
   )
 
-  // Pattern-binding `is` suppresses edit so binding scope cannot leak.
+  // Pattern-binding `is` exempts L_REDUNDANT_IF_BOOL; wildcard `is Some(_)` still fixes.
   let is_bind = "pub fn ib(o : Option[Int], x : Int) -> Int { if (if o is Some(x) { true } else { false }) { x } else { 0 } }\n"
-  let ds_ib = li_test_codes(li_test_diags(is_bind), "L_REDUNDANT_IF_BOOL")
-  lt_assert(ds_ib.length() == 1 && ds_ib[0].edits.length() == 0, "pattern binding must suppress L_REDUNDANT_IF_BOOL edit")
+  lt_assert(li_test_codes(li_test_diags(is_bind), "L_REDUNDANT_IF_BOOL").length() == 0, "pattern binding must exempt L_REDUNDANT_IF_BOOL")
 }
 
 ///|
@@ -393,7 +392,7 @@ test "lint_idioms: L_SELF_COMPARISON and exemptions" {
   lt_assert(dup_ds.length() == 4 && dup_ds[0].edits.length() == 0, "expected 4 dup-literal L_SELF_COMPARISON diags (no double report on d4): " + check_result_to_json(dup_ds))
   lt_assert(li_test_codes(li_test_diags(dup_src, file="dup_test.pion"), "L_SELF_COMPARISON").length() == 4, "test file must keep dup-literal L_SELF_COMPARISON on &&/||")
 
-  // Numeric literal normalization: 1 vs 0x01, 1_000 vs 1000, 0 vs -0, and full UInt64 range.
+  // Width-aware two's-complement integer literal normalization & non-match negative case.
   let norm_src =
   "pub fn n1(x : Int) -> Bool { x == 1 || x == 2 || x == 0x01 }\n" +
   "pub fn n2(x : Int) -> Bool { x == 1_000 || x == 1000 }\n" +
@@ -401,9 +400,15 @@ test "lint_idioms: L_SELF_COMPARISON and exemptions" {
   "pub fn n4(x : UInt64) -> Bool { x == 18446744073709551615UL || x == 0xFFFF_FFFF_FFFF_FFFFUL }\n" +
   "pub fn n5(x : Int) -> Bool { x == 10 || x == 0x0a }\n" +
   "pub fn n6(x : Int64) -> Bool { x == 16L || x == 0x10L }\n" +
-  "pub fn n7(x : UInt) -> Bool { x == 16U || x == 0x10U }\n"
+  "pub fn n7(x : UInt) -> Bool { x == 16U || x == 0x10U }\n" +
+  "pub fn n8(x : Int) -> Bool { x == -1 || x == 0xffffffff }\n" +
+  "pub fn n9(x : Int8) -> Bool { x == -1 || x == 0xff }\n" +
+  "pub fn n10(x : Int64) -> Bool { x == -1L || x == 0xffffffffffffffffL }\n" +
+  "pub fn n11(x : UInt) -> Bool { x == 7U || x == 7 }\n" +
+  "pub fn n12(x : UInt64) -> Bool { x == 7UL || x == 7 }\n" +
+  "pub fn ok_neg(x : Int) -> Bool { x == -2 || x == 0xffffffff }\n"
   let norm_ds = li_test_codes(li_test_diags(norm_src), "L_SELF_COMPARISON")
-  lt_assert(norm_ds.length() == 7, "expected 7 normalized dup-literal diags: " + check_result_to_json(norm_ds))
+  lt_assert(norm_ds.length() == 12, "expected 12 normalized dup-literal diags: " + check_result_to_json(norm_ds))
 }
 
 ///|
@@ -563,6 +568,21 @@ test "lint_idioms: L_MANUAL_UNWRAP_OR" {
   "pub fn marm(a : Option[Int], b : Option[Int]) -> Int {\n  match a { Some(v) if b is Some(d) => Some(v).unwrap_or(d), _ => 0 }\n}\n" +
   "pub fn mwhl(a : Option[Int], b : Option[Int]) -> Int {\n  let mut r = 0\n  while b is Some(d) { r = a.unwrap_or(d); break }\n  r\n}\n"
   li_test_fix_idempotent(more_is, "L_MANUAL_UNWRAP_OR", more_is_exp)
+
+  // Negative numeric literal defaults (`-1`, `-1L`, `-1.0`, `-0x01`, `Result` `Err(_) => -1`).
+  let neg_src =
+  "pub fn n1(o : Option[Int]) -> Int { match o { Some(v) => v, None => -1 } }\n" +
+  "pub fn n2(o : Option[Int64]) -> Int64 { match o { Some(v) => v, None => -1L } }\n" +
+  "pub fn n3(o : Option[Double]) -> Double { match o { Some(v) => v, None => -1.0 } }\n" +
+  "pub fn n4(o : Option[Int]) -> Int { match o { Some(v) => v, None => -0x01 } }\n" +
+  "pub fn n5(r : Result[Int, String]) -> Int { match r { Ok(v) => v, Err(_) => -1 } }\n"
+  let neg_exp =
+  "pub fn n1(o : Option[Int]) -> Int { o.unwrap_or(-1) }\n" +
+  "pub fn n2(o : Option[Int64]) -> Int64 { o.unwrap_or(-1L) }\n" +
+  "pub fn n3(o : Option[Double]) -> Double { o.unwrap_or(-1.0) }\n" +
+  "pub fn n4(o : Option[Int]) -> Int { o.unwrap_or(-0x01) }\n" +
+  "pub fn n5(r : Result[Int, String]) -> Int { r.unwrap_or(-1) }\n"
+  li_test_fix_idempotent(neg_src, "L_MANUAL_UNWRAP_OR", neg_exp)
 }
 
 ///|
@@ -669,6 +689,11 @@ test "lint_idioms: L_SB_WRITE_ALLOC" {
   let ds_fs = li_test_codes(li_test_diags(for_step), "L_SB_WRITE_ALLOC")
   lt_assert(ds_fs.length() == 2 && ds_fs[0].edits.length() == 0 && ds_fs[1].edits.length() == 1, "for step split must be diag-only while single-expr edit stays enabled: " + check_result_to_json(ds_fs))
   lt_assert(ds_fs[0].fixit.contains("alias"), "for step diag-only fixit must mention aliasing: " + check_result_to_json(ds_fs))
+  li_test_fix_idempotent(
+    "pub fn fs_empty_else(b : Bool, a : Array[Int]) -> Unit {\n  for i = 0; i < 1;\n    if b { a.push(7) } else {}\n  {\n    let _ = i\n    break\n  }\n}\n",
+    "L_EMPTY_ELSE",
+    "pub fn fs_empty_else(b : Bool, a : Array[Int]) -> Unit {\n  for i = 0; i < 1;\n    if b { a.push(7) }\n  {\n    let _ = i\n    break\n  }\n}\n",
+  )
 }
 
 ///|
@@ -1210,6 +1235,12 @@ test "lint_idioms: negative int patterns and raw line strings" {
     "pub fn fl(s : String, sub : String) -> (Bool, Bool) { (0 <= s.index_of(sub), -1 == s.index_of(sub)) }\n",
     "L_INDEX_OF_CONTAINS",
     "pub fn fl(s : String, sub : String) -> (Bool, Bool) { (s.contains(sub), !s.contains(sub)) }\n",
+  )
+  // Normalized integer literals in `index_of` comparisons (`0x0`, `-0x1`, `0xffffffff`).
+  li_test_fix_idempotent(
+    "pub fn idxn(s : String, sub : String) -> (Bool, Bool, Bool) { (s.index_of(sub) >= 0x0, s.index_of(sub) == -0x1, s.index_of(sub) != 0xffffffff) }\n",
+    "L_INDEX_OF_CONTAINS",
+    "pub fn idxn(s : String, sub : String) -> (Bool, Bool, Bool) { (s.contains(sub), !s.contains(sub), s.contains(sub)) }\n",
   )
   // Deleting flipped prefix after `return(0)` must insert one space to avoid gluing into `returns`.
   li_test_fix_idempotent(

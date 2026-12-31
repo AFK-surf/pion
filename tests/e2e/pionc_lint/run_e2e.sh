@@ -1335,6 +1335,7 @@ extra_pkgs = (
         and os.path.relpath(d, root).replace(os.sep, "/") not in GIT_OFFLINE_SKIP
     )
     + sorted(glob.glob(os.path.join(root, "benchmarks", "pion", "*.pion")))
+    + sorted(glob.glob(os.path.join(root, "benchmarks", "v2", "pion", "*.pion")))
     + [os.path.join(root, p) for p in ("site", "tools/qbe_tv", "tools/qbe_tv_cli")]
 )
 jobs = [(p, False) for p in pkgs] + [(p, True) for p in extra_pkgs] + [(neg, False)]
@@ -3196,4 +3197,4 @@ assert "sb.write_string(\"a\" + \"b\")" in src, src
 assert "!!x" not in src and "  x\n" in src, src
 PYEOF
 
-echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, benchmarks/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1-wave8 idiom/scope/fix-safety rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"
+echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, benchmarks/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1-wave9 idiom/scope/fix-safety rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

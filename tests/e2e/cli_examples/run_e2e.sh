@@ -60,7 +60,11 @@ fetch_all() {
   while :; do
     n=$((n + 1))
     if "$pionc" fetch --locked "$root/examples/relman" > /dev/null 2> "$err_file" &&
-      "$pionc" fetch --locked "$root/examples/cli-guide" > /dev/null 2>> "$err_file"; then
+      "$pionc" fetch --locked "$root/examples/cli-guide" > /dev/null 2>> "$err_file" &&
+      "$pionc" fetch --locked "$root/benchmarks/cli_rosetta/pion_argp" > /dev/null 2>> "$err_file" &&
+      "$pionc" fetch --locked "$root/benchmarks/cli_rosetta/pion_lex" > /dev/null 2>> "$err_file" &&
+      "$pionc" fetch --locked "$root/benchmarks/cli_rosetta/pion_small" > /dev/null 2>> "$err_file" &&
+      "$pionc" fetch --locked "$root/benchmarks/cli_rosetta/ref/pion_args" > /dev/null 2>> "$err_file"; then
       echo "[SUMMARY] cli_examples fetch: $(( $(date +%s) - t0 ))s ($n tr$( [ "$n" = 1 ] && echo y || echo ies))"
       rm -f "$err_file"
       return 0
@@ -107,7 +111,16 @@ NEW_RULES = {
 }
 env = os.environ.copy()
 env["PION_SRC"] = root
-for rel in ("examples/cli-guide", "examples/relman", "examples/relman-min", "examples/relman/packages/relcore"):
+for rel in (
+    "examples/cli-guide",
+    "examples/relman",
+    "examples/relman-min",
+    "examples/relman/packages/relcore",
+    "benchmarks/cli_rosetta/pion_argp",
+    "benchmarks/cli_rosetta/pion_lex",
+    "benchmarks/cli_rosetta/pion_small",
+    "benchmarks/cli_rosetta/ref/pion_args",
+):
     p = subprocess.run([pionc, "lint", "--locked", "--offline", "--json", os.path.join(root, rel)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     if p.returncode not in (0, 1):
         sys.exit(f"FAIL: pionc lint {rel} exited {p.returncode}: {(p.stdout + p.stderr)[:2000]}")
@@ -121,6 +134,6 @@ for rel in ("examples/cli-guide", "examples/relman", "examples/relman-min", "exa
     hits = [x for x in diags if x.get("code") in NEW_RULES]
     if hits:
         sys.exit(f"FAIL: {len(hits)} new-rule lint hit(s) in {rel}: {hits[:5]}")
-print("[PASS] cli_examples lint: 0 hits across 20 new rules in 4 online examples")
+print("[PASS] cli_examples lint: 0 hits across 20 new rules in 8 online targets")
 PYEOF
 echo "[PASS] cli examples (examples/relman + relcore, examples/cli-guide)"
