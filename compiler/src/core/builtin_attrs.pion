@@ -1,5 +1,5 @@
-///| Static attribute bitmask for canonical `Pion.*` builtins.
-///| Unknown names return `0` (fail-closed).
+///| Static attribute bitmask (bits 0..20) and dispatch op ID (bits 21..26)
+///| for canonical `Pion.*` builtins. Unknown names return `0` (fail-closed).
 let BA_WP_NO_TRAP : Int = 1
 let BA_WP_MAY_TRAP : Int = 2
 let BA_CONST_FREE : Int = 4
@@ -8,150 +8,194 @@ let BA_MUT_ARR : Int = 16
 let BA_MUT_FIXED_ARR : Int = 32
 let BA_PURE_SCALAR : Int = 64
 let BA_SM_PURE : Int = 128
+let BA_DATA_PTR : Int = 256
+let BA_PURE_PTR_READ : Int = 512
+let BA_INLINE_PTR : Int = 1024
+let BA_VIEW_CTOR_1 : Int = 2048
+let BA_VIEW_CTOR_2 : Int = 4096
+let BA_VIEW_CTOR_3 : Int = 8192
+let BA_STRBUF_BORROW0 : Int = 16384
+let BA_SARR_SAFE0 : Int = 32768
+let BA_VIEW_BORROW0 : Int = 65536
+let BA_FLAT_COPY_ALL : Int = 131072
+let BA_FLAT_COPY_MAP_KEY : Int = 262144
+let BA_FLAT_COPY_ARR_VAL2 : Int = 524288
+let BA_FLAT_COPY_ARR_PUSH : Int = 1048576
+let BA_FLAG_MASK : Int = 2097151
+let BA_PFX : String = "Pion."
 
-///| Static attribute flags for `bn`. Dynamic checks (`Pion.RtPrim.simd_*` and
-///| container `contains`/`index_of`) stay at their call sites.
-fn builtin_attr_flags(bn : String) -> Int {
-  if !starts_with_str(bn, "Pion.") { return 0 }
+///| Splits `"Pion.<ns>.<m>"` into `(ns, m)`, `"Pion.<single>"` into `("", single)`,
+///| and invalid names (non-`"Pion.*"` or `"Pion..*"`) into `("", "")`.
+fn builtin_split_ns_m(bn : String) -> (String, String) {
+  if !starts_with_str(bn, BA_PFX) { return ("", "") }
   let n = bn.length()
   let mut dot = 5
-  while dot < n && bn.code_unit_at(dot) != 46 { dot = dot + 1 }
+  while dot < n {
+    if bn.code_unit_at(dot) == 46 { break }
+    dot = dot + 1
+  }
+  if dot == n { return ("", slice_str(bn, 5, n)) }
+  if dot == 5 { return ("", "") }
+  (slice_str(bn, 5, dot), slice_str(bn, dot + 1, n))
+}
+
+///| Returns the method segment after the second dot (no tuple allocation).
+fn builtin_method_name(bn : String) -> String {
+  let n = bn.length()
+  let mut dot = 5
+  while dot < n {
+    if bn.code_unit_at(dot) == 46 { return slice_str(bn, dot + 1, n) }
+    dot = dot + 1
+  }
+  ""
+}
+
+fn ba_alnum(c : Int) -> Int {
+  if c <= 57 { c - 48 } else if c <= 90 { c - 29 } else { c - 87 }
+}
+
+fn ba_flag_val(idx : Int) -> Int {
+  match idx {
+    1 => 1
+    2 => 2
+    3 => 6
+    4 => 13
+    5 => 14
+    6 => 38
+    7 => 65
+    8 => 129
+    9 => 193
+    10 => 257
+    11 => 1024
+    12 => 1536
+    13 => 1792
+    14 => 2050
+    15 => 6146
+    16 => 8194
+    17 => 16384
+    18 => 32768
+    19 => 32772
+    20 => 32781
+    21 => 32782
+    22 => 32790
+    23 => 131072
+    24 => 262144
+    25 => 524326
+    26 => 557078
+    27 => 1081366
+    _ => 0
+  }
+}
+
+fn ba_find(tbl : String, m : String, sep : Int) -> Int {
+  let tn = tbl.length()
+  let mn = m.length()
+  if mn == 0 { return -1 }
+  let m0 = m.code_unit_at(0)
+  let mut i = 0
+  while i < tn {
+    if tbl.code_unit_at(i) == m0 {
+      let mut j = 1
+      while j < mn && i + j < tn {
+        if tbl.code_unit_at(i + j) != m.code_unit_at(j) { break }
+        j = j + 1
+      }
+      if j == mn && i + j < tn && tbl.code_unit_at(i + j) == sep { return i + j + 1 }
+    }
+    while i < tn {
+      let c = tbl.code_unit_at(i)
+      i = i + 1
+      if c == 124 { break }
+    }
+  }
+  -1
+}
+
+fn ba_in(tbl : String, m : String) -> Bool {
+  ba_find(tbl, m, 124) >= 0
+}
+
+///| Zero-alloc lookup in `"name:<flag>[<op>]|..."` (base-62 chars `0-9a-zA-Z`).
+fn ba_tbl(tbl : String, m : String) -> Int {
+  let p = ba_find(tbl, m, 58)
+  let tn = tbl.length()
+  if p < 0 || p >= tn { return 0 }
+  let fv = ba_flag_val(ba_alnum(tbl.code_unit_at(p)))
+  if p + 1 < tn && tbl.code_unit_at(p + 1) != 124 {
+    return fv | (ba_alnum(tbl.code_unit_at(p + 1)) << 21)
+  }
+  fv
+}
+
+fn ba_tbl_def(tbl : String, m : String, def_op : Int) -> Int {
+  let r = ba_tbl(tbl, m)
+  if (r >> 21) != 0 { r } else { r | def_op }
+}
+
+fn ba_tbl_int(tbl : String, m : String) -> Int {
+  let r = ba_tbl(tbl, m)
+  if r != 0 { r } else { ba_tbl("count_ones:1|div:2|leading_zeros:1|lnot:8|rem:2|rotate_left:8|rotate_right:8|shl:1|shr:1|trailing_zeros:1|", m) }
+}
+
+fn ba_math_tbl(m : String) -> Int {
+  let k = if starts_with_str(m, "math_") { slice_str(m, 5, m.length()) } else if m == "abs" { "abs" } else { return 0 }
+  ba_tbl("abs:1|acos:1|asin:1|atan:1|atan2:1|cbrt:1|ceil:1|cos:1|exp:1|floor:1|log:1|log1p:1|pow:1|round:1|sin:1|sqrt:1|tan:1|trunc:1|", k)
+}
+
+///| Returns packed `(flags | (op_id << 21))` without heap tuple allocation.
+fn builtin_attr_raw(bn : String) -> Int {
+  if !starts_with_str(bn, BA_PFX) { return 0 }
+  let n = bn.length()
+  let mut dot = 5
+  while dot < n {
+    if bn.code_unit_at(dot) == 46 { break }
+    dot = dot + 1
+  }
   if dot == n {
     return match slice_str(bn, 5, n) {
-      "Cast" => BA_WP_NO_TRAP | BA_CONST_FREE
+      "Cast" => BA_WP_NO_TRAP | BA_CONST_FREE | (60 << 21)
       "BlackBox" | "DebugAssert" | "Panic" | "PhysicalEqual" => BA_CONST_FREE
       _ => 0
     }
   }
+  if dot == 5 { return 0 }
   let ns = slice_str(bn, 5, dot)
   let m = slice_str(bn, dot + 1, n)
   match ns {
-    "Option" | "Res" | "Ptr" => BA_CONST_FREE
-    "Bool" => BA_CONST_FREE | (match m {
-      "to_string" => BA_WP_MAY_TRAP
-      "to_int" | "to_uint64" => BA_WP_NO_TRAP | BA_PURE_SCALAR
-      _ => 0
-    })
-    "Byte" => match m {
-      "to_uint64" => BA_WP_NO_TRAP
-      "to_int" => BA_WP_NO_TRAP | BA_PURE_SCALAR
-      _ => 0
-    }
-    "Char" => BA_CONST_FREE | (match m {
-      "to_string" => BA_WP_MAY_TRAP
-      "to_int" => BA_WP_NO_TRAP | BA_PURE_SCALAR
-      _ => 0
-    })
-    "U8" => BA_CONST_FREE | (match m {
-      "to_int" | "to_int64" => BA_WP_NO_TRAP | BA_SM_PURE
-      _ => 0
-    })
-    "I8" => BA_CONST_FREE | (match m {
-      "abs" | "to_byte" | "to_int" | "to_int64" | "to_int8" | "to_uint" | "to_uint64" =>
-      BA_WP_NO_TRAP | BA_SM_PURE
-      _ => 0
-    })
-    "I32" => BA_CONST_FREE | (match m {
-      "count_ones" | "leading_zeros" | "shl" | "shr" | "trailing_zeros" => BA_WP_NO_TRAP
-      "div" | "rem" | "to_string" | "unsafe_to_char" => BA_WP_MAY_TRAP
-      "to_double" | "to_uint64" => BA_WP_NO_TRAP | BA_PURE_SCALAR
-      "abs" | "lnot" | "reinterpret_as_uint" | "rotate_left" | "rotate_right" | "to_byte" | "to_int" =>
-      BA_WP_NO_TRAP | BA_SM_PURE
-      "to_int64" | "to_uint" => BA_WP_NO_TRAP | BA_PURE_SCALAR | BA_SM_PURE
-      _ => 0
-    })
-    "I64" => BA_CONST_FREE | (match m {
-      "count_ones" | "leading_zeros" | "shl" | "shl_i32" | "shr" | "shr_i32" | "to_byte" | "trailing_zeros" =>
-      BA_WP_NO_TRAP
-      "div" | "rem" | "to_string" => BA_WP_MAY_TRAP
-      "to_double" => BA_WP_NO_TRAP | BA_PURE_SCALAR
-      "abs" | "lnot" | "reinterpret_as_uint64" | "rotate_left" | "rotate_right" | "to_int64" =>
-      BA_WP_NO_TRAP | BA_SM_PURE
-      "to_int" | "to_uint64" => BA_WP_NO_TRAP | BA_PURE_SCALAR | BA_SM_PURE
-      _ => 0
-    })
-    "U32" => BA_CONST_FREE | (match m {
-      "count_ones" | "leading_zeros" | "shl" | "shl_i32" | "shr" | "shr_i32" | "to_byte" | "trailing_zeros" =>
-      BA_WP_NO_TRAP
-      "div" | "rem" => BA_WP_MAY_TRAP
-      "lnot" | "reinterpret_as_int" | "rotate_left" | "rotate_right" | "to_uint" | "to_uint64" =>
-      BA_WP_NO_TRAP | BA_SM_PURE
-      "to_int" | "to_int64" => BA_WP_NO_TRAP | BA_PURE_SCALAR | BA_SM_PURE
-      _ => 0
-    })
-    "U64" => BA_CONST_FREE | (match m {
-      "count_ones" | "leading_zeros" | "shl" | "shl_i32" | "shr" | "shr_i32" | "to_byte" | "trailing_zeros" =>
-      BA_WP_NO_TRAP
-      "div" | "rem" => BA_WP_MAY_TRAP
-      "lnot" | "mul_hi" | "reinterpret_as_int64" | "rotate_left" | "rotate_right" | "to_uint" | "to_uint64" =>
-      BA_WP_NO_TRAP | BA_SM_PURE
-      "to_int" | "to_int64" => BA_WP_NO_TRAP | BA_PURE_SCALAR | BA_SM_PURE
-      _ => 0
-    })
-    "Float" => BA_CONST_FREE | (match m {
-      "abs" | "ceil" | "compare" | "floor" | "from_bits" | "sqrt" | "trunc" => BA_WP_NO_TRAP
-      _ => 0
-    })
-    "Double" => BA_CONST_FREE | (match m {
-      "abs" | "ceil" | "compare" | "floor" | "from_bits" | "mk" | "sqrt" | "trunc" => BA_WP_NO_TRAP
-      _ => 0
-    })
-    "Math" => BA_CONST_FREE | (match m {
-      "abs" | "math_abs" | "math_acos" | "math_asin" | "math_atan" | "math_atan2" | "math_cbrt" |
-      "math_ceil" | "math_cos" | "math_exp" | "math_floor" | "math_log" | "math_log1p" |
-      "math_pow" | "math_round" | "math_sin" | "math_sqrt" | "math_tan" | "math_trunc" =>
-      BA_WP_NO_TRAP
-      _ => 0
-    })
-    "Bytes" => BA_CONST_FREE | (match m {
-      "length" | "is_empty" => BA_WP_NO_TRAP
-      "new" | "get" | "set" | "copy" | "to_imm" | "take_imm" | "to_string" | "slice_to_string" |
-      "as_view" | "view" => BA_WP_MAY_TRAP
-      _ => 0
-    })
-    "ImmBytes" => BA_CONST_FREE | (match m {
-      "length" | "is_empty" => BA_WP_NO_TRAP
-      "new" | "get" | "copy" | "from_string" | "to_bytes" | "to_string" | "as_view" | "view" =>
-      BA_WP_MAY_TRAP
-      _ => 0
-    })
-    "BytesView" | "ImmBytesView" => BA_CONST_FREE | (match m {
-      "length" => BA_WP_NO_TRAP
-      "get" | "subview" => BA_WP_MAY_TRAP
-      _ => 0
-    })
-    "String" => BA_CONST_FREE | (match m {
-      "length" | "is_empty" | "as_cstr" | "eq" | "compare" => BA_WP_NO_TRAP
-      "get" | "code_unit_at" | "byte_at" | "char_at" | "slice" | "as_view" | "view" |
-      "to_int64" | "to_double" => BA_WP_MAY_TRAP
-      _ => 0
-    })
-    "StrView" => BA_CONST_FREE | (match m {
-      "length" => BA_WP_NO_TRAP
-      "code_unit_at" | "get" | "subview" | "to_double" | "trim" => BA_WP_MAY_TRAP
-      _ => 0
-    })
-    "Array" => match m {
-      "join" | "sort" => BA_CONST_FREE
-      "length" | "is_empty" => BA_WP_NO_TRAP | BA_CONST_FREE | BA_RO_ARR
-      "new" | "with_capacity" | "make" | "get" | "copy" => BA_WP_MAY_TRAP | BA_CONST_FREE | BA_RO_ARR
-      "push" | "set" | "pop" | "remove" | "insert" | "clear" | "truncate" | "extend" |
-      "reverse" | "swap" | "take_imm" => BA_WP_MAY_TRAP | BA_CONST_FREE | BA_MUT_ARR
-      _ => 0
-    }
-    "FixedArray" => match m {
-      "blit_to" => BA_WP_MAY_TRAP | BA_CONST_FREE
-      "length" | "is_empty" => BA_WP_NO_TRAP | BA_CONST_FREE | BA_RO_ARR
-      "make" | "get" | "copy" | "from_array" | "to_imm" => BA_WP_MAY_TRAP | BA_CONST_FREE | BA_RO_ARR
-      "set" | "reverse" | "fill" | "swap" => BA_WP_MAY_TRAP | BA_CONST_FREE | BA_MUT_FIXED_ARR
-      _ => 0
-    }
-    "ImmArray" => match m {
-      "length" | "is_empty" => BA_WP_NO_TRAP | BA_CONST_FREE | BA_RO_ARR
-      "new" | "make" | "get" | "copy" | "from_array" | "to_array" =>
-      BA_WP_MAY_TRAP | BA_CONST_FREE | BA_RO_ARR
-      _ => 0
-    }
+    "Option" => BA_CONST_FREE | ba_tbl("is_none:0o|is_some:0n|unwrap_or:0r|", m)
+    "Res" => BA_CONST_FREE | ba_tbl("is_err:0q|is_ok:0p|unwrap_or:0s|", m)
+    "Ptr" => BA_CONST_FREE | ba_tbl("addr:b|array_data_ptr:d|bytes_data_ptr:d|fixed_array_data_ptr:d|is_null:b|null:b|read_f32:c|read_f64:c|read_float:c|str_data_ptr:d|write_f32:b|write_f64:b|write_float:b|", m)
+    "RtPrim" => ba_tbl("ptr_offset:c|ptr_read_i32:c|ptr_read_i64:c|ptr_read_ptr:c|ptr_read_u8:c|ptr_write_i32:b|ptr_write_i64:b|ptr_write_ptr:b|ptr_write_u8:b|simd_cmp_bytes:n|simd_count_chars_bytes:n|simd_find_range_bytes:n|simd_mismatch_bytes:n|", m)
+    "Bool" => BA_CONST_FREE | ba_tbl("to_int:7h|to_string:2j|to_uint64:7i|", m)
+    "Byte" => ba_tbl("to_int:7|to_uint64:1|", m)
+    "Char" => BA_CONST_FREE | ba_tbl("to_int:7l|to_string:2|", m)
+    "U8" => BA_CONST_FREE | ba_tbl("to_int:8|to_int64:8|", m)
+    "I8" => BA_CONST_FREE | ba_tbl("abs:8|to_byte:8|to_int:8|to_int64:8|to_int8:8|to_uint:8|to_uint64:8|", m)
+    "I32" => BA_CONST_FREE | ba_tbl_int("abs:8|reinterpret_as_uint:8|to_byte:8|to_double:7|to_int:8|to_int64:9|to_string:2t|to_uint:9|to_uint64:7|unsafe_to_char:2|", m)
+    "I64" => BA_CONST_FREE | ba_tbl_int("abs:8|reinterpret_as_uint64:8|shl_i32:1|shr_i32:1|to_byte:1|to_double:7|to_int:9|to_int64:8|to_string:2t|to_uint64:9|", m)
+    "U32" => BA_CONST_FREE | ba_tbl_int("reinterpret_as_int:8|shl_i32:1|shr_i32:1|to_byte:1|to_int:9|to_int64:9|to_uint:8|to_uint64:8|", m)
+    "U64" => BA_CONST_FREE | ba_tbl_int("mul_hi:8|reinterpret_as_int64:8|shl_i32:1|shr_i32:1|to_byte:1|to_int:9|to_int64:9|to_uint:8|to_uint64:8|", m)
+    "Float" => BA_CONST_FREE | ba_tbl_def("abs:1|ceil:1|compare:1m|floor:1|from_bits:1k|sqrt:1|trunc:1|", m, 65011712)
+    "Double" => BA_CONST_FREE | ba_tbl_def("abs:1|ceil:1|compare:1m|floor:1|from_bits:1k|mk:1|sqrt:1|trunc:1|", m, 62914560)
+    "Math" => BA_CONST_FREE | ba_math_tbl(m)
+    "Bytes" => BA_CONST_FREE | ba_tbl("as_view:e|copy:2d|get:2H|is_empty:1e|length:1|new:22|set:2J|slice_to_string:2|take_imm:2R|to_imm:2b|to_string:2|view:g|", m)
+    "ImmBytes" => BA_CONST_FREE | ba_tbl("as_view:e|copy:2c|from_string:2a|get:2H|is_empty:1e|length:1|new:22|to_bytes:2d|to_string:2|view:g|", m)
+    "BytesView" | "ImmBytesView" => BA_CONST_FREE | BA_VIEW_BORROW0 | ba_tbl("get:2|length:1|subview:g|", m)
+    "String" => BA_CONST_FREE | ba_tbl("as_cstr:a|as_view:e|byte_at:2|char_at:2|code_unit_at:2H|compare:1|eq:1|get:2H|is_empty:1e|length:1|slice:2I|to_double:2|to_int64:2|view:g|", m)
+    "StrView" => BA_CONST_FREE | BA_VIEW_BORROW0 | ba_tbl("code_unit_at:2|get:2|length:1|subview:g|to_double:2|trim:f|", m)
+    "StringBuilder" => ba_tbl("clear:hD|is_empty:he|length:hw|new:02|take_bytes:0E|take_imm_bytes:0F|to_bytes:h4|to_string:h3|with_capacity:02|write_builder:hB|write_byte:hA|write_bytes:hB|write_char:hz|write_double:hC|write_string:hx|write_substring:hy|", m)
+    "Map" => ba_tbl("clear:0G|contains:o7|copy:08|get:o6|index_get:0G|is_empty:0e|keys:09|length:0w|new:05|remove:oG|set:oG|with_capacity:05|", m)
+    "Array" => ba_tbl("clear:mP|contains:i|copy:lf|extend:mT|get:lK|index_of:i|insert:qO|is_empty:ke|join:j|length:k|make:5g|new:52|pop:mN|push:rM|remove:mO|reverse:mU|set:qL|sort:j|swap:mX|take_imm:mQ|truncate:mS|with_capacity:52|", m)
+    "FixedArray" => ba_tbl("blit_to:3V|copy:5f|fill:6W|from_array:5f|get:5K|is_empty:4e|length:4|make:5g|makei:0W|reverse:6U|set:pL|swap:6X|to_imm:5f|", m)
+    "ImmArray" => ba_tbl("copy:5f|from_array:5f|get:5K|is_empty:4e|length:4|make:5g|new:52|to_array:5f|", m)
     _ => 0
   }
+}
+
+fn builtin_attr_flags(bn : String) -> Int {
+  builtin_attr_raw(bn) & BA_FLAG_MASK
+}
+
+fn builtin_op_id(bn : String) -> Int {
+  (builtin_attr_raw(bn) >> 21) & 63
 }
