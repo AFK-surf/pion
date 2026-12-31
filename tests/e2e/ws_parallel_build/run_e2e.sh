@@ -2645,6 +2645,53 @@ for mode in modes:
     print(f"  [E.5-{mode}] SIGKILLed {killed} worker(s) -> recovered cleanly, byte-identical binary, 0 leftovers")
 PY
 
+# E.6: Linux PID 1 namespace (unshare --user --map-current-user --pid --fork --mount-proc):
+# verify parallel fork pool and grouped slice tests run cleanly as PID 1 without exit 86 or fallback.
+if [ "$(uname -s)" = Linux ] && command -v unshare >/dev/null 2>&1 \
+    && unshare --user --map-current-user --pid --fork --mount-proc true >/dev/null 2>&1; then
+  CAS_PID1="$TMP_DIR/cas_pid1"
+  METRICS_PID1="$TMP_DIR/pid1_ws.jsonl"
+  mkdir -p "$CAS_PID1" "$TMP_DIR/pid1_bin"
+  env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+      -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+      PION_CACHE_DIR="$CAS_PID1" PION_SCALE_METRICS_OUT="$METRICS_PID1" \
+      unshare --user --map-current-user --pid --fork --mount-proc \
+      "$PIONC" build --release --jobs 2 -o "$TMP_DIR/pid1_bin/app" "$WS_FP/fp_app"
+  cmp -s "$TMP_DIR/fp_j1/app" "$TMP_DIR/pid1_bin/app"
+  python3 -S - "$METRICS_PID1" <<'PY'
+import json, os, sys
+if (os.cpu_count() or 1) >= 2:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    ws = [r for r in rows if r.get("phase") == "ws_dag"]
+    assert ws, "FAIL [E.6]: missing ws_dag metrics row"
+    assert ws[0].get("serial_fallback_reason") == "none", f"FAIL [E.6]: {ws[0]}"
+    assert ws[0].get("dag_worker_dispatched", 0) >= 8, f"FAIL [E.6]: {ws[0]}"
+PY
+  WS_PID1_T="$TMP_DIR/ws_pid1_slices"
+  mkdir -p "$WS_PID1_T/src" "$TMP_DIR/cas_pid1_t"
+  wf > "$WS_PID1_T/pion.toml" <<'EOF'
+[package]
+name = "pid1_slices"
+version = "0.1.0"
+EOF
+  python3 -S - "$WS_PID1_T/src" <<'PY'
+import os, sys
+d = sys.argv[1]
+for i in range(96):
+    with open(os.path.join(d, f"f{i}.pion"), "w") as f:
+        f.write(f"pub fn f{i}() -> Int {{ {i} }}\n")
+with open(os.path.join(d, "main_test.pion"), "w") as f:
+    f.write('test "pid1_slices" { assert(f0() + f95() == 95, "sum") }\n')
+PY
+  PION_NO_TEST_CACHE=1 PION_CACHE_DIR="$TMP_DIR/cas_pid1_t" \
+      unshare --user --map-current-user --pid --fork --mount-proc \
+      "$PIONC" test --jobs 2 "$WS_PID1_T"
+  echo "  [E.6] Linux PID 1 namespace build & grouped slice test --jobs 2: OK"
+else
+  echo "  [E.6] Linux PID 1 namespace unshare unavailable: SKIPPED"
+fi
+
 echo "Contract E (persistent CoW fork pool native+Wasm32 dispatch + byte-identical parity + min-topo & E_PRIVATE_SYMBOL determinism + SIGKILL 1/all fault recovery): OK"
 }
 

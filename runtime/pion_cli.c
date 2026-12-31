@@ -2961,12 +2961,16 @@ static void *pion_cli_macos_parent_watch_thread(void *raw) {
 #endif
 
 int32_t pion_cli_watch_parent(int64_t expected_ppid) {
-    if (expected_ppid <= 1) return -1;
 #ifdef __linux__
+    /* In a PID namespace (e.g. unshare --pid or a container without --init),
+     * the parent itself may be PID 1; its death SIGKILLs the namespace. */
+    if (expected_ppid <= 0) return -1;
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) return -1;
     if ((int64_t)getppid() != expected_ppid) _exit(1);
     return 0;
-#elif defined(__APPLE__)
+#else
+    if (expected_ppid <= 1) return -1;
+#ifdef __APPLE__
     pion_cli_unwatch_parent();
     int kq = kqueue();
     if (kq < 0) return -1;
@@ -3004,6 +3008,7 @@ int32_t pion_cli_watch_parent(int64_t expected_ppid) {
 #else
     if ((int64_t)getppid() != expected_ppid) _exit(1);
     return 0;
+#endif
 #endif
 }
 
