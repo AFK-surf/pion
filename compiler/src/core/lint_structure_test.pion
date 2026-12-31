@@ -137,6 +137,53 @@ test "lint_structure: L_RAW_HEX_PUSH positives and exemptions" {
   "fn Sink::my_push_bytes(self : Sink, bs : Array[Int]) -> Unit { let _ = self; let _ = bs }\n" +
   "pub fn emit_m(s : Sink) -> Unit { s.my_push_bytes([0x0,0x1,0x2,0x3,0x4,0x5,0x6,0x7,0x8,0x9,0xa,0xb,0xc,0xd,0xe,0xf]) }\n"
   lt_assert(ls_test_codes(meth_pb).length() == 1, "s.my_push_bytes([...]) must trigger L_RAW_HEX_PUSH")
+
+  // Wave 10: hex-escaped `b'\xNN'` and `0xNN.to_byte()` count; plain `b'a'`/`b'('`/`b'\n'`/`b'\0'` and `x.to_byte()` do not.
+  let rep_push = fn(item : String, n : Int) -> String {
+    let sb = StringBuilder()
+    let mut k = 0
+    while k < n { sb.write_string("  xs.push("); sb.write_string(item); sb.write_string(")\n"); k = k + 1 }
+    sb.to_string()
+  }
+  lt_assert(ls_test_codes("pub fn hx15(xs : Array[Byte]) -> Unit {\n" + rep_push("b'\\x01'", 15) + "}\n").length() == 0, "15 b'\\x01' must not trigger")
+  lt_assert(ls_test_codes("pub fn hx16(xs : Array[Byte]) -> Unit {\n" + rep_push("b'\\x01'", 16) + "}\n").length() == 1, "16 b'\\x01' must trigger")
+  lt_assert(ls_test_codes("pub fn tb15(xs : Array[Byte]) -> Unit {\n" + rep_push("0x01.to_byte()", 15) + "}\n").length() == 0, "15 0x01.to_byte() must not trigger")
+  lt_assert(ls_test_codes("pub fn tb16(xs : Array[Byte]) -> Unit {\n" + rep_push("0x01.to_byte()", 16) + "}\n").length() == 1, "16 0x01.to_byte() must trigger")
+  lt_assert(ls_test_codes("pub fn plain(xs : Array[Byte]) -> Unit {\n" + rep_push("b'a'", 16) + rep_push("b'('", 16) + rep_push("b'\\n'", 16) + rep_push("b'\\0'", 16) + "}\n").length() == 0, "plain char byte literals must not trigger")
+  lt_assert(ls_test_codes("pub fn var_tb(xs : Array[Byte], x : Int) -> Unit {\n" + rep_push("x.to_byte()", 16) + "}\n").length() == 0, "x.to_byte() must not trigger")
+  lt_assert(ls_test_codes("pub fn ext_mix(xs : Array[Byte]) -> Unit { xs.extend([b'\\x00',0x01.to_byte(),b'\\x02',0x03.to_byte(),b'\\x04',0x05.to_byte(),b'\\x06',0x07.to_byte(),b'\\x08',0x09.to_byte(),b'\\x0a',0x0b.to_byte(),b'\\x0c',0x0d.to_byte(),b'\\x0e',0x0f.to_byte()]) }\n").length() == 1, "extend with mixed b'\\xNN' and 0xNN.to_byte() must trigger")
+}
+
+///|
+test "lint_structure: L_IF_ELSE_LITERAL_CHAIN adjacent diverging if statements" {
+  let adj4 =
+  "pub fn a4(s : String) -> Int {\n" +
+  "  if s == \"a\" { return 1 }\n  if s == \"b\" { return 2 }\n  if s == \"c\" { return 3 }\n  if s == \"d\" { return 4 }\n  0\n}\n"
+  lt_assert(ls_test_chain_codes(adj4).length() == 0, "4 adjacent diverging ifs must not trigger")
+
+  let adj5 =
+  "pub fn a5(s : String) -> Int {\n" +
+  "  if s == \"a\" { return 1 }\n  if s == \"b\" { return 2 }\n  if s == \"c\" { return 3 }\n  if s == \"d\" { return 4 }\n  if s == \"e\" { return 5 }\n  0\n}\n"
+  let ds5 = ls_test_chain_codes(adj5)
+  lt_assert(ds5.length() == 1 && ds5[0].line == 2, "5 adjacent diverging ifs must trigger at line 2: " + check_result_to_json(ds5))
+
+  let adj_tail =
+  "pub fn at(s : String) -> Int {\n" +
+  "  if s == \"a\" { return 1 }\n  if s == \"b\" { return 2 }\n  if s == \"c\" { return 3 }\n  if s == \"d\" { return 4 }\n" +
+  "  if s == \"e\" { return 5 } else if s == \"f\" { return 6 } else { 0 }\n}\n"
+  lt_assert(ls_test_chain_codes(adj_tail).length() == 1, "4 diverging ifs + trailing if/else if must trigger")
+
+  let adj_broken =
+  "pub fn ab1(s : String, mut x : Int) -> Int {\n" +
+  "  if s == \"a\" { return 1 }\n  if s == \"b\" { return 2 }\n  x += 1\n  if s == \"c\" { return 3 }\n  if s == \"d\" { return 4 }\n  if s == \"e\" { return 5 }\n  x\n}\n" +
+  "pub fn ab2(s : String, mut x : Int) -> Int {\n" +
+  "  if s == \"a\" { return 1 }\n  if s == \"b\" { return 2 }\n  if s == \"c\" { x += 1 }\n  if s == \"d\" { return 4 }\n  if s == \"e\" { return 5 }\n  x\n}\n"
+  lt_assert(ls_test_chain_codes(adj_broken).length() == 0, "intervening stmt or fallthrough if must break run")
+
+  let adj_tup =
+  "pub fn t5(a : Int, b : Int) -> Int {\n" +
+  "  if a == 1 && b == 1 { return 1 }\n  if b == 2 && a == 1 { return 2 }\n  if a == 2 && b == 1 { return 3 }\n  if a == 2 && b == 2 { return 4 }\n  if a == 3 && b == 3 { return 5 }\n  0\n}\n"
+  lt_assert(ls_test_chain_codes(adj_tup).length() == 1, "5 adjacent 2-subject diverging ifs must trigger")
 }
 
 ///|

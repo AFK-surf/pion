@@ -105,11 +105,25 @@ def builtin_methods(types_src: str) -> dict[str, list[str]]:
     readers_src = "\n".join(fn_body(read(QBE_P2), "bytes_read_ret_ty", QBE_P2))
     read_suffixes = sorted(set(re.findall(r'"read_(\w+)"', readers_src)))
     arms: list[str] = []
+    mm_depth = 0
     for line in fn_body(types_src, "check_method_call", TYPES):
         parsed = _parse_arm_types(line)
         if parsed is not None:
             arms = parsed
+            mm_depth = 0
         if arms:
+            stripped = line.strip()
+            if mm_depth == 0 and re.match(r"match\s+method_name\s*\{", stripped):
+                mm_depth = line.count("{") - line.count("}")
+            elif mm_depth > 0:
+                if mm_depth == 1 and "=>" in line:
+                    head = line.split("=>", 1)[0]
+                    for mm in re.finditer(r'"(\w+)"', head):
+                        for a in arms:
+                            out.setdefault(a, set()).add(mm.group(1))
+                mm_depth += line.count("{") - line.count("}")
+                if mm_depth < 0:
+                    mm_depth = 0
             for mm in re.finditer(r'method_name == "(\w+)"', line):
                 if "is_imm_bv &&" in line:
                     if "ImmBytesView" in arms:
