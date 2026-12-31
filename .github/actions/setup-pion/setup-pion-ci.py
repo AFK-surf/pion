@@ -974,6 +974,10 @@ def cmd_save() -> int:
     cas_already_hit = (not reason) and (not rekeyed_cas) and (env("PION_SETUP_CAS_HIT") == "true")
     save_cas = not reason and (rekeyed_cas or env("PION_SETUP_CAS_HIT") != "true")
     save_git = git_cache and not reason and (rekeyed_git or env("PION_SETUP_GIT_HIT") != "true")
+    # Save partial pre-warms (`--no-run` / `early-save`) under `<cas_key>-seed` so a later full
+    # run in the same bucket restores it by prefix (`cas-hit=false`) and saves the full `<cas_key>`.
+    if truthy(inp("partial", "false")) and not cas_already_hit and not cas_key.endswith("-seed"):
+        cas_key = f"{cas_key}-seed"
     if not reason and not (save_cas or save_git):
         reason = "exact CAS hit (git-cache disabled)" if not git_cache else "exact cache hit for both caches"
     if not git_cache and save_cas and os.path.lexists(os.path.join(cas_dir, "git")):
@@ -2090,14 +2094,21 @@ def download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selft
             _, got = http_get(url, deadline, TOOLCHAIN_MAX_ARCHIVE, sink=f)
         if pinned:
             if got != pinned:
+                shard_tag = TOOLCHAIN_RELEASE_PREFIX + rev[0]
                 print(
                     f"::warning title=setup-pion: toolchain-sha256 mismatch::{asset} has sha256 {got}, not the reviewed "
                     f"{pinned} given in toolchain-sha256 ({redact_url(url)}). Not unpacking or running it; falling back to the source "
-                    "bootstrap. The published asset is not the one reviewed with the pin (or a re-publish after pruning "
-                    "made other bytes): check before updating the digest.",
+                    f"bootstrap. `toolchain-sha256` verifies the `{shard_tag}` archive (get it from "
+                    f"`setup-pion-ci.py status --rev {rev}`), NOT the `vX.Y.Z` Release `SHA256SUMS`. "
+                    "If the digest came from `status --rev`, the published asset is not the one reviewed with the pin "
+                    "(or a re-publish after pruning made other bytes): check before updating the digest.",
                     flush=True,
                 )
-                raise ToolchainMiss(f"toolchain-sha256 mismatch: {got} != {pinned}")
+                raise ToolchainMiss(
+                    f"toolchain-sha256 mismatch: {got} != {pinned} "
+                    f"(toolchain-sha256 verifies the {shard_tag} archive, NOT the vX.Y.Z Release SHA256SUMS; "
+                    f"get it from setup-pion-ci.py status --rev {rev})"
+                )
             kind = ""
         else:
             kind, why = toolchain_pair_problem(asset, sha_body, got)

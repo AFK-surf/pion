@@ -3599,6 +3599,16 @@ def fetch_tests(tmp, mock):
                  "::warning title=setup-pion: toolchain-sha256 mismatch::", SETUP_PION_TEST_PIDDIR=piddir)
         got = reqs(n0)
         check("tc.pinned.mismatch_not_unpacked_or_run", os.listdir(piddir) == [] and len(got) == 1 and not got[0].endswith(".sha256"), (os.listdir(piddir), got))
+        want_shard = f"ci-toolchains-{prev[0]}"
+        check(
+            "tc.pinned.mismatch_distinguishes_sha256sums",
+            want_shard in m.log
+            and "SHA256SUMS" in m.log
+            and "status --rev" in m.log
+            and want_shard in m.out.get("miss-reason", "")
+            and "SHA256SUMS" in m.out.get("miss-reason", ""),
+            (m.log, m.out.get("miss-reason")),
+        )
         for label, spec, want in (("no_line", f"darwin-arm64 {digest}", f"no line for {HOST_PLAT}"),
                                   ("malformed", f"{HOST_PLAT} {digest[:60]}", "is not `<platform> <sha256>`"),
                                   ("unknown_platform", f"solaris-sparc {digest}", "is not `<platform> <sha256>`"),
@@ -4448,9 +4458,28 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             ("drop-reachfp", "false"),
             ("drop-cstub", "false"),
             ("require-save", "false"),
+            ("partial", "false"),
         ):
             blk = act_inputs.partition(f"\n  {in_name}:\n")[2]
             check(f"contract.action.default.{in_name}", re.match(rf'(?:    .*\n)*?    default: "{want_def}"\n', blk), in_name)
+        sha_in_blk = act_inputs.partition("\n  toolchain-sha256:\n")[2].partition("\n  fetch-timeout-s:\n")[0]
+        check(
+            "contract.action.toolchain_sha256_hint",
+            "ci-toolchains-" in sha_in_blk and "SHA256SUMS" in sha_in_blk and "status --rev" in sha_in_blk,
+            sha_in_blk,
+        )
+        restore_cas_step = act.partition("    - name: Restore Pion CAS\n")[2].partition("\n    - name:")[0]
+        restore_keys_blk = restore_cas_step.partition("        restore-keys: |\n")[2]
+        restore_key_lines = [ln.strip() for ln in restore_keys_blk.splitlines() if ln.strip()]
+        check(
+            "contract.action.restore_keys_seed_prefix_first",
+            restore_key_lines == [
+                "${{ steps.keys.outputs.cas-key }}",
+                "${{ steps.keys.outputs.cas-lock-prefix }}",
+                "${{ steps.keys.outputs.cas-restore-prefix }}",
+            ],
+            restore_key_lines,
+        )
         git_step = act.partition("    - name: Restore Pion git dependency cache\n")[2].partition("\n    - name:")[0]
         check("contract.action.git_restore_if", "if: inputs.mode == 'restore' && steps.keys.outputs.git-cache == 'true'" in git_step, git_step)
         save_cas_step = act.partition("    - name: Save Pion CAS\n")[2].partition("\n    - name:")[0]
@@ -4506,6 +4535,7 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             ("PION_SETUP_IN_DROP_REACHFP", "drop-reachfp"),
             ("PION_SETUP_IN_DROP_CSTUB", "drop-cstub"),
             ("PION_SETUP_IN_REQUIRE_SAVE", "require-save"),
+            ("PION_SETUP_IN_PARTIAL", "partial"),
         ):
             check(f"contract.action.save_env.{in_key}", f"{env_key}: ${{{{ inputs.{in_key} }}}}" in save_step, save_step)
 
@@ -4735,6 +4765,83 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             and s_rs_rk.out.get("save-cas") == "false"
             and "budget" in s_rs_rk.out.get("skip-reason", ""),
             (s_rs_rk.proc.returncode, s_rs_rk.out, s_rs_rk.log),
+        )
+
+        # 12h. `partial: true` saves `<cas_key>-seed` so same-bucket full runs still save `<cas_key>`
+        r_p_cold, _, _ = restore_for_save(os.path.join(tmp, "s12-partial-cold"), pionc=old_pionc)
+        base_pk = r_p_cold.out.get("cas-key", "")
+        s_p_cold = Run(tmp, "save", save_env(r_p_cold), {"partial": "true", "require-save": "true"})
+        seed_pk = f"{base_pk}-seed"
+        check(
+            "partial.cold_saves_seed",
+            s_p_cold.proc.returncode == 0
+            and s_p_cold.out.get("save-cas") == "true"
+            and s_p_cold.out.get("cas-key") == seed_pk
+            and seed_pk.startswith(base_pk),
+            (s_p_cold.proc.returncode, s_p_cold.out, s_p_cold.log),
+        )
+        # Same-bucket restore matches `<cas_key>` prefix against `<cas_key>-seed` (cache-hit=false);
+        # subsequent full save (`partial: false`) writes exact `<cas_key>`.
+        r_p_full, _, _ = restore_for_save(os.path.join(tmp, "s12-partial-full"), pionc=old_pionc)
+        full_pk = r_p_full.out.get("cas-key", "")
+        hits_p = Run(tmp, "record-hits", {"PION_SETUP_CAS_HIT_RAW": "false", "PION_SETUP_GIT_HIT_RAW": "true"})
+        s_p_full = Run(tmp, "save", save_env(r_p_full, **hits_p.genv_kv), {"partial": "false", "require-save": "true"})
+        check(
+            "partial.full_after_seed_saves_exact",
+            full_pk == base_pk
+            and hits_p.genv_kv.get("PION_SETUP_CAS_HIT") == "false"
+            and s_p_full.proc.returncode == 0
+            and s_p_full.out.get("save-cas") == "true"
+            and s_p_full.out.get("cas-key") == base_pk,
+            (hits_p.genv_kv, s_p_full.out, s_p_full.log),
+        )
+        # Exact hit on full `<cas_key>` skips saving even when `partial: true` (no redundant `-seed`).
+        r_p_hit, _, _ = restore_for_save(os.path.join(tmp, "s12-partial-hit"), pionc=old_pionc)
+        s_p_hit = Run(tmp, "save", save_env(r_p_hit, PION_SETUP_CAS_HIT="true", PION_SETUP_GIT_HIT="true"), {"partial": "true", "require-save": "true"})
+        check(
+            "partial.exact_hit_skips_save",
+            s_p_hit.proc.returncode == 0
+            and s_p_hit.out.get("save-cas") == "false"
+            and s_p_hit.out.get("cas-key") == r_p_hit.out.get("cas-key")
+            and "satisfied by exact CAS hit" in s_p_hit.log,
+            (s_p_hit.proc.returncode, s_p_hit.out, s_p_hit.log),
+        )
+        # Already suffixed `-seed` never turns into `-seed-seed`.
+        r_p_dup, _, _ = restore_for_save(os.path.join(tmp, "s12-partial-dup"), pionc=old_pionc)
+        s_p_dup = Run(tmp, "save", save_env(r_p_dup, PION_SETUP_CAS_KEY=f"{r_p_dup.out['cas-key']}-seed"), {"partial": "true"})
+        check(
+            "partial.no_double_seed_suffix",
+            s_p_dup.proc.returncode == 0
+            and s_p_dup.out.get("save-cas") == "true"
+            and s_p_dup.out.get("cas-key") == f"{r_p_dup.out['cas-key']}-seed"
+            and not s_p_dup.out.get("cas-key", "").endswith("-seed-seed"),
+            (s_p_dup.out, s_p_dup.log),
+        )
+        # Re-keying to a new rev with `partial: true` still saves `<new_cas_key>-seed` despite an exact old hit.
+        _, cas_p_rk, git_p_rk = restore_for_save(os.path.join(tmp, "s12-partial-rekey"), pionc=old_pionc)
+        r_p_old = restore(tmp, ws, {"pion-rev": rev_old, "slot": "linux", "cc": "none", "cas-dir": cas_p_rk, "git-dir": git_p_rk})
+        s_p_rk = Run(
+            tmp, "save",
+            save_env(r_p_old, _CWD=ws, PION_SETUP_CAS_HIT="true", PION_SETUP_GIT_HIT="true"),
+            {"pion-rev": rev_new, "slot": "linux", "cc": "none", "locks": "**/pion.lock", "partial": "true", "require-save": "true"},
+        )
+        check(
+            "partial.rekey_overrides_old_hit_with_seed",
+            s_p_rk.proc.returncode == 0
+            and s_p_rk.out.get("save-cas") == "true"
+            and s_p_rk.out.get("cas-key") == f"{r_pr.out['cas-key']}-seed",
+            (s_p_rk.out, s_p_rk.log, r_pr.out),
+        )
+        # `partial: true` + `require-save: true` still fails closed on a budget skip.
+        r_p_bud, _, _ = restore_for_save(os.path.join(tmp, "s12-partial-bud"), pionc=old_pionc)
+        s_p_bud = Run(tmp, "save", save_env(r_p_bud, PION_SETUP_NOW="1150"), {"partial": "true", "require-save": "true"})
+        check(
+            "partial.require_save_budget_skip_fails",
+            s_p_bud.proc.returncode != 0
+            and s_p_bud.out.get("save-cas") == "false"
+            and s_p_bud.out.get("cas-key") == f"{r_p_bud.out['cas-key']}-seed"
+            and "budget" in s_p_bud.out.get("skip-reason", ""),
+            (s_p_bud.proc.returncode, s_p_bud.out, s_p_bud.log),
         )
 
     return (sec_1_to_5, sec_6, refresh_tests, sec_7_8_9, sec_10, sec_11, sec_12)
