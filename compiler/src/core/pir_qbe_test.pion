@@ -20378,12 +20378,53 @@ test "literal or-pattern coalescing: single body, short-circuit, int switch, and
   let f_tup = pir_test_extract_fn_ssa(ssa, "$pion_fn_match_tuple_lit(")
   assert_true(count_sub(f_tup, "call $pion_fn_or_step(") == 2, "match_tuple_lit or_step count=" + count_sub(f_tup, "call $pion_fn_or_step(").to_string() + "\n" + f_tup)
 
-  // (c) Wasm32 codegen succeeds cleanly for all cases.
+  // (c) Wasm32 codegen succeeds cleanly for all cases; non-LUT switches with
+  // <= 12 keys emit source-order linear `ceqw` checks instead of BST blocks,
+  // while > 12 keys keep BST and dense const switches keep LUTs.
   let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
   match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
     Ok(bs) => assert_true(bs.length() > 8, "wasm32 lit or-pattern")
     Err(e) => assert_true(false, e)
   }
+  let w_ch = pir_test_extract_fn_ssa(wasm.ssa, "$pion_fn_match_char_dense(")
+  assert_true(w_ch.contains("@sw_chk") && !w_ch.contains("@sw_lt") && !w_ch.contains("@sw_gt") && !w_ch.contains("jtbl "), "wasm32 non-LUT match_char_dense must emit linear ceqw:\n" + w_ch)
+  let w_sp = pir_test_extract_fn_ssa(wasm.ssa, "$pion_fn_match_int_sparse(")
+  assert_true(w_sp.contains("@sw_chk") && !w_sp.contains("@sw_lt") && !w_sp.contains("@sw_gt") && !w_sp.contains("jtbl "), "wasm32 8-key sparse switch must emit linear ceqw:\n" + w_sp)
+  let p_first = p18_find_from(w_sp, "ceqw ", 0)
+  let p_k100 = p18_find_from(w_sp, ", 100\n", 0)
+  let p_k200 = p18_find_from(w_sp, ", 200\n", 0)
+  assert_true(p_first >= 0 && p_k100 > p_first && p_k200 > p_k100, "wasm32 linear switch must preserve source key order:\n" + w_sp)
+  let w_bnd_src =
+    #|pub fn sw_lut6(x : Int) -> Int {
+    #|  match x {
+    #|    10 | 11 | 12 | 13 => 1
+    #|    14 | 15 => 2
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn sw12(x : Int) -> Int {
+    #|  match x {
+    #|    100 | 10 | 200 | 20 | 300 | 30 | 400 | 40 | 500 | 50 | 600 | 60 => 7
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn sw13(x : Int) -> Int {
+    #|  match x {
+    #|    100 | 10 | 200 | 20 | 300 | 30 | 400 | 40 | 500 | 50 | 600 | 60 | 700 => 7
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn main() -> Int { sw_lut6(12) + sw12(100) + sw13(700) }
+  let cr_wb = check_source_files_full("wasm_sw_boundary", ["wasm_sw_boundary.pion"], [w_bnd_src])
+  assert_true(cr_wb.diagnostics.length() == 0, check_result_to_json(cr_wb.diagnostics))
+  let wb_wasm = emit_qbe_package_with_tc_target(cr_wb.pkg, cr_wb.tc, true, "wasm32").ssa
+  let wb_lut = pir_test_extract_fn_ssa(wb_wasm, "$pion_fn_sw_lut6(")
+  let wb_12 = pir_test_extract_fn_ssa(wb_wasm, "$pion_fn_sw12(")
+  let wb_13 = pir_test_extract_fn_ssa(wb_wasm, "$pion_fn_sw13(")
+  assert_true(wb_lut.contains("@lut_hit") && !wb_lut.contains("@sw_chk") && !wb_lut.contains("@sw_lt"), "wasm32 dense const switch must keep LUT priority:\n" + wb_lut)
+  assert_true(wb_12.contains("@sw_chk") && !wb_12.contains("@sw_lt") && !wb_12.contains("@sw_gt"), "wasm32 12-key switch must emit linear ceqw:\n" + wb_12)
+  assert_true(p18_find_from(wb_12, ", 100\n", 0) >= 0 && p18_find_from(wb_12, ", 10\n", 0) > p18_find_from(wb_12, ", 100\n", 0), "wasm32 12-key switch must keep source order (100 before 10):\n" + wb_12)
+  assert_true(wb_13.contains("@sw_lt") && wb_13.contains("@sw_gt"), "wasm32 13-key switch must emit BST:\n" + wb_13)
 
   // Verify custom impl Eq const or-pattern short-circuits strictly left-to-right
   // and emits the arm body exactly once.
