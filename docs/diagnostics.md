@@ -1732,7 +1732,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 42 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 43 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -2695,6 +2695,25 @@ fn is_store(op : String) -> Bool {
 }
 pub fn emit(op : String) -> Int {
   if is_store(op) { 1 } else { 0 }
+}
+```
+
+### L_MANUAL_SEARCH_LOOP
+
+Use `arr.contains(target)` / `s.starts_with(p)` / `s.ends_with(p)` instead of a manual search loop.
+
+```pion before
+pub fn has_num(xs : Array[Int], x : Int) -> Bool {
+  for y in xs {
+    if y == x { return true }
+  }
+  false
+}
+```
+
+```pion after
+pub fn has_num(xs : Array[Int], x : Int) -> Bool {
+  xs.contains(x)
 }
 ```
 

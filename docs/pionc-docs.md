@@ -289,7 +289,7 @@ Bad ranges panic; `_bytes` takes ImmBytes.
 `--json`: `code`, `fixit`, `edits`. `--fix` applies `"machine"`, leaves `"maybe"` in output. `--include-tests` checks `*_test.pion` with `[dev-dependencies]`; else `unchecked_test_files` counts them (or source-blocked ones). `--server` rejects `--fix`, `--jobs`, `--json`.
 
 ### lint | - | §5.6 | pionc lint
-42 mandatory `L_*` rules + opt-in `--rule L_DEBUG_ASSERT_IN_TEST`. `--fix` applies `"machine"` edits; `--fix --wrap-unsafe` wraps unguarded ops in unsafe blocks and lists remaining errors. See `docs/diagnostics.md`.
+43 mandatory `L_*` + opt-in `--rule L_DEBUG_ASSERT_IN_TEST`; `--fix` applies `"machine"` edits, `--fix --wrap-unsafe` wraps unguarded ops. See `docs/diagnostics.md`.
 
 ### audit | unsafe,trust | §5.6.1 | pionc audit
 Unsafe ops/trust boundaries per pkg/file (`--json`: counts, locs). Expands with `--workspace`, `--include-tests`, `--include-deps`. `tests_skipped` lists pkgs blocked by source errors.
@@ -306,7 +306,7 @@ Prints embedded manifest incl `-D` values; omit secrets or pass `--no-provenance
 Prints package input digest.
 
 ### build | cross,cross-compile,zig,musl,glibc,strip | §6.1 | pionc build
-`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28`, `arm64-musl` (static), `x86_64-windows-gnu`; auto-picks Zig (`PATH`/`PION_ZIG`) or cross GCC. `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` -> `dist/<name>-<target>`. `--strip` drops symbols (Zig/llvm-mingw PE lacks them). `CC="zig cc"`/`CC="ccache gcc"` word-split. `E_CROSS_C_SOURCE`/`E_CROSS_LINK` list pkg & required target sysroot `[link.<os>] libs`. Cache only Zig in CI (inode-keyed global cache misses). Repeatable `-D KEY=VALUE` (also `run`/`test`) feeds `build_define("KEY")`.
+`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28`, `arm64-musl`, `x86_64-windows-gnu` (Zig or cross GCC). `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]`. `--strip` drops symbols. `CC` word-splits. `E_CROSS_C_SOURCE`/`E_CROSS_LINK` list missing sysroot libs. Repeatable `-D KEY=VALUE` feeds `build_define("KEY")`.
 
 ### run | - | §5.10 | pionc run
 

@@ -587,4 +587,83 @@ test "lint: L_DUP_LITERAL_PREDICATE" {
   "pub fn u_call() -> Bool { rd() == \"storel\" || rd() == \"storew\" || rd() == \"storeh\" || rd() == \"storeb\" || rd() == \"stores\" || rd() == \"stored\" }\n" +
   "pub fn u_shadow(op : String, is_store : Bool) -> Bool { is_store && (op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\") }\n"
   lt_assert(dlp_test_codes(["n.pion"], [negs]).length() == 0, "negative L_DUP_LITERAL_PREDICATE cases must not trigger")
+
+  // Wave 14: inline duplicate cluster (>= 3 functions, no helper) triggers; 2 functions do not.
+  let c2a = "pub fn f1(op : String) -> Bool { op == \"a1\" || op == \"a2\" || op == \"a3\" || op == \"a4\" || op == \"a5\" || op == \"a6\" }\n"
+  let c2b = "pub fn f2(op : String) -> Bool { op == \"a1\" || op == \"a2\" || op == \"a3\" || op == \"a4\" || op == \"a5\" || op == \"a6\" }\n"
+  lt_assert(dlp_test_codes(["c2a.pion", "c2b.pion"], [c2a, c2b]).length() == 0, "cross-file 2-fn predicates must not trigger")
+  let c3 =
+  "pub fn f1(op : String) -> Int { if op == \"a1\" || op == \"a2\" || op == \"a3\" || op == \"a4\" || op == \"a5\" || op == \"a6\" { 1 } else { 0 } }\n" +
+  "pub fn f2(op : String) -> Int { if op == \"a6\" || op == \"a5\" || op == \"a4\" || op == \"a3\" || op == \"a2\" || op == \"a1\" { 2 } else { 0 } }\n" +
+  "pub fn f3(op : String) -> Int { if op == \"a1\" || op == \"a2\" || op == \"a3\" || op == \"a4\" || op == \"a5\" || op == \"a6\" { 3 } else { 0 } }\n"
+  let c3ds = dlp_test_codes(["c3.pion"], [c3])
+  lt_assert(c3ds.length() == 3, "expected 3 cluster L_DUP_LITERAL_PREDICATE diags: " + check_result_to_json(c3ds))
+  let c2i =
+  "pub fn f1(op : String) -> Int { if op == \"a1\" || op == \"a2\" || op == \"a3\" || op == \"a4\" || op == \"a5\" || op == \"a6\" { 1 } else { 0 } }\n" +
+  "pub fn f2(op : String) -> Int { if op == \"a1\" || op == \"a2\" || op == \"a3\" || op == \"a4\" || op == \"a5\" || op == \"a6\" { 2 } else { 0 } }\n"
+  lt_assert(dlp_test_codes(["c2i.pion"], [c2i]).length() == 0, "2 inline copies must not trigger cluster")
+
+  // Wave 14: same-file || followed by match triggers on the second definition too.
+  let or_then_match =
+  "fn is_store(op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n" +
+  "fn is_store_m(op : String) -> Bool { match op { \"storel\" | \"storew\" | \"storeh\" | \"storeb\" | \"stores\" | \"stored\" => true; _ => false } }\n"
+  let omds = dlp_test_codes(["om.pion"], [or_then_match])
+  lt_assert(omds.length() == 1 && omds[0].line == 2, "expected same-file || -> match dup diag on line 2: " + check_result_to_json(omds))
+
+  // Wave 14: mut, move, and labelled candidate params are excluded from predicate registry.
+  let np_use = "pub fn u(op : String) -> Int { if op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" { 1 } else { 0 } }\n"
+  let np_mut = "fn p_mut(mut op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n" + np_use
+  let np_move = "fn p_move(move op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n" + np_use
+  let np_lbl = "fn p_lbl(op~ : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n" + np_use
+  lt_assert(dlp_test_codes(["np1.pion"], [np_mut]).length() == 0, "mut param must not register as predicate")
+  lt_assert(dlp_test_codes(["np2.pion"], [np_move]).length() == 0, "move param must not register as predicate")
+  lt_assert(dlp_test_codes(["np3.pion"], [np_lbl]).length() == 0, "labelled param must not register as predicate")
+}
+
+///|
+fn msl_test_codes(src : String) -> Array[Diagnostic] {
+  let ds = lint_source_files_with_imports("app", ["m.pion"], [src], [], false)
+  let out : Array[Diagnostic] = []
+  for d in ds {
+    lt_assert(
+      !(d.code.length() >= 2 && str_code_at(d.code, 0) == 69 && str_code_at(d.code, 1) == 95),
+      "unexpected error in manual_search_loop fixture: " + check_result_to_json(ds),
+    )
+    if d.code == "L_MANUAL_SEARCH_LOOP" { out.push(d) }
+  }
+  out
+}
+
+///|
+test "lint: L_MANUAL_SEARCH_LOOP" {
+  let pos =
+  "fn str_code_at(s : String, idx : Int) -> Int { s[idx] }\n" +
+  "pub fn a1(xs : Array[Int], t : Int) -> Bool { for y in xs { if y == t { return true } }; false }\n" +
+  "pub fn a2(xs : Array[Int], t : Int) -> Bool { let mut found = false; for y in xs { if y == t { found = true; break } }; found }\n" +
+  "pub fn a3(xs : Array[Int], t : Int) -> Bool { for i in 0..<xs.length() { if xs[i] == t { return true } }; false }\n" +
+  "pub fn a4(xs : Array[Int], t : Int) -> Bool { let mut i = 0; while i < xs.length() { if xs[i] == t { return true }; i = i + 1 }; false }\n" +
+  "pub fn a5(xs : Array[Int], t : Int) -> Bool { let mut found = false; let mut i = 0; while i < xs.length() { if xs[i] == t { found = true; break }; i = i + 1 }; found }\n" +
+  "pub fn s1(s : String, p : String) -> Bool { let sl = s.length(); let pl = p.length(); if sl < pl { return false }; let mut i = 0; while i < pl { if str_code_at(s, i) != str_code_at(p, i) { return false }; i = i + 1 }; true }\n" +
+  "pub fn s2(s : String, p : String) -> Bool { if p.length() > s.length() { return false }; let mut i = 0; while i < p.length() { if s.code_unit_at(i) != p.code_unit_at(i) { return false }; i = i + 1 }; true }\n" +
+  "pub fn s3(s : String, p : String) -> Bool { let sl = s.length(); let pl = p.length(); if sl < pl { return false }; let off = sl - pl; let mut i = 0; while i < pl { if str_code_at(s, off + i) != str_code_at(p, i) { return false }; i = i + 1 }; true }\n" +
+  "pub fn s4(s : String, p : String) -> Bool { let sl = s.length(); let pl = p.length(); if sl < pl { return false }; for i in 0..<pl { if s[sl - pl + i] != p[i] { return false } }; true }\n"
+  let pds = msl_test_codes(pos)
+  lt_assert(pds.length() == 9 && pds[0].edits.length() == 0, "expected 9 L_MANUAL_SEARCH_LOOP diags: " + check_result_to_json(pds))
+
+  // Negatives: partial range, step 2, field equality, opaque wrapper, post-loop index read,
+  // inner block return+tail, StrView needle, mutated len before loop, shadowed wrapper.
+  let neg =
+  "struct It { id : Int }\n" +
+  "fn str_code_at(s : String, idx : Int) -> Int { s[idx] }\n" +
+  "fn ascii_lower_at(s : String, idx : Int) -> Int { let c = s[idx]; if c >= 65 && c <= 90 { c + 32 } else { c } }\n" +
+  "pub fn n1(xs : Array[Int], t : Int) -> Bool { for i in 1..<xs.length() { if xs[i] == t { return true } }; false }\n" +
+  "pub fn n2(xs : Array[Int], t : Int) -> Bool { let mut i = 0; while i < xs.length() { if xs[i] == t { return true }; i = i + 2 }; false }\n" +
+  "pub fn n3(xs : Array[It], t : Int) -> Bool { for x in xs { if x.id == t { return true } }; false }\n" +
+  "pub fn n4(s : String, p : String) -> Bool { let sl = s.length(); let pl = p.length(); if sl < pl { return false }; let mut i = 0; while i < pl { if ascii_lower_at(s, i) != ascii_lower_at(p, i) { return false }; i = i + 1 }; true }\n" +
+  "pub fn n5(xs : Array[Int], t : Int) -> Int { let mut i = 0; while i < xs.length() { if xs[i] == t { break }; i = i + 1 }; i }\n" +
+  "pub fn n6(xs : Array[Int], t : Int) -> Bool { let b = { for y in xs { if y == t { return true } }; false }; let _ = b; b }\n" +
+  "pub fn n7(s : String, p : StrView) -> Bool { let sl = s.length(); let pl = p.length(); if sl < pl { return false }; let mut i = 0; while i < pl { if s.code_unit_at(i) != p.code_unit_at(i) { return false }; i = i + 1 }; true }\n" +
+  "pub fn n8(xs : Array[Int], t : Int) -> Bool { let n = xs.length(); xs.push(1); for i in 0..<n { if xs[i] == t { return true } }; false }\n" +
+  "pub fn n9(s : String, p : String) -> Bool { let str_code_at = fn(x : String, i : Int) -> Int { x[i] + 0 }; let sl = s.length(); let pl = p.length(); if sl < pl { return false }; let mut i = 0; while i < pl { if str_code_at(s, i) != str_code_at(p, i) { return false }; i = i + 1 }; true }\n"
+  lt_assert(msl_test_codes(neg).length() == 0, "negative L_MANUAL_SEARCH_LOOP cases must not trigger")
 }
