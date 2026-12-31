@@ -17,6 +17,101 @@ fn lint_is_ident_char(c : Int) -> Bool {
 }
 
 ///|
+/// Verified against `compiler/src/core/lexer.pion` (lines 1368-1416, 1713-1758,
+/// 2573, 2623-2785): covers ident/digit merges, all 21 two-char operator tokens
+/// (including prefixes of `...`, `..<`, `..=`, `===`, `!==`, `<<=`, `>>=`),
+/// `//`, `/*`, `#|`, `#!`, `#[`, `@<ident>`, `b'`, and `b"` (conservative).
+/// Digit + `.` is intentionally excluded so `0.to_string()` is never split;
+/// float literals require a digit after `.` (`lexer.pion:1618`).
+fn lint_chars_glue(a : Int, b : Int) -> Bool {
+  if lint_is_ident_char(a) && lint_is_ident_char(b) { return true }
+  (a == 58 && b == 58) || // ::
+  (a == 46 && b == 46) || // .. (..<, ..=, ...)
+  (a == 45 && b == 62) || // ->
+  (a == 61 && (b == 61 || b == 62)) || // == (===), =>
+  (a == 124 && (b == 62 || b == 124 || b == 61)) || // |>, ||, |=
+  (a == 33 && b == 61) || // != (!==)
+  (a == 60 && (b == 61 || b == 60)) || // <=, << (<<=)
+  (a == 62 && (b == 61 || b == 62)) || // >=, >> (>>=)
+  (a == 38 && (b == 38 || b == 61)) || // &&, &=
+  (a == 43 && b == 61) || // +=
+  (a == 45 && b == 61) || // -=
+  (a == 42 && b == 61) || // *=
+  (a == 47 && (b == 61 || b == 47 || b == 42)) || // /=, //, /*
+  (a == 37 && b == 61) || // %=
+  (a == 94 && b == 61) || // ^=
+  (a == 35 && (b == 124 || b == 33 || b == 91)) || // #|, #!, #[
+  (a == 64 && lint_is_ident_char(b)) || // @pkg.mem
+  (a == 98 && (b == 39 || b == 34)) // b', b"
+}
+
+///|
+/// Guards a source replacement `[start, end_off) -> repl` so deleting or
+/// replacing text never glues adjacent characters into a different token.
+pub fn lint_guard_edit_boundaries(
+  src : String,
+  start : Int,
+  end_off : Int,
+  repl : String,
+) -> String {
+  let prev = if start > 0 && start <= src.length() { str_code_at(src, start - 1) } else { -1 }
+  let next = if end_off >= 0 && end_off < src.length() { str_code_at(src, end_off) } else { -1 }
+  if repl.length() == 0 {
+    if start < end_off && prev >= 0 && next >= 0 && lint_chars_glue(prev, next) { " " } else { "" }
+  } else {
+    let need_l = prev >= 0 && lint_chars_glue(prev, str_code_at(repl, 0))
+    let need_r = next >= 0 && lint_chars_glue(str_code_at(repl, repl.length() - 1), next)
+    if !need_l && !need_r {
+      repl
+    } else {
+      (if need_l { " " } else { "" }) + repl + (if need_r { " " } else { "" })
+    }
+  }
+}
+
+///|
+fn lint_guard_diags_edits(
+  diags : Array[Diagnostic],
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+) -> Unit {
+  let mut di = 0
+  while di < diags.length() {
+    let d = diags[di]
+    if d.edits.length() > 0 {
+      let mut changed = false
+      let guarded : Array[TextEdit] = []
+      let mut ei = 0
+      while ei < d.edits.length() {
+        let e = d.edits[ei]
+        let mut next_repl = e.replacement
+        match lint_get_file_index(raw_sources, idx_cache, e.file) {
+          Some(idx) => {
+            let s_off = lint_line_col_to_offset(idx.src, idx.starts, e.line, e.col)
+            let e_off = lint_line_col_to_offset(idx.src, idx.starts, e.end_line, e.end_col)
+            if s_off >= 0 && e_off >= s_off && e_off <= idx.src.length() {
+              next_repl = lint_guard_edit_boundaries(idx.src, s_off, e_off, e.replacement)
+            }
+          }
+          None => ()
+        }
+        if next_repl != e.replacement {
+          changed = true
+          guarded.push(TextEdit::{ ..e, replacement: next_repl })
+        } else {
+          guarded.push(e)
+        }
+        ei = ei + 1
+      }
+      if changed {
+        diags[di] = Diagnostic::{ ..d, edits: guarded }
+      }
+    }
+    di = di + 1
+  }
+}
+
+///|
 struct LintFileIndex {
   src : String
   starts : Array[Int]
@@ -1545,7 +1640,7 @@ struct LintDeclCtx {
   /// Rule 9 candidates (`L_REDUNDANT_DISCARD`), turned into diagnostics with
   /// source-checked edits by `lint_finalize_decl_locals`.
   discards : Array[LintDiscard]
-  map_lengths : Array[(Span, Span)]
+  map_lengths : Array[(Span, Span, String, Bool)]
   out : Array[Diagnostic]
 }
 
@@ -3268,8 +3363,10 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
     }
     EMethodCall(obj, mname, args, sp) => {
       lint_walk_expr(ctx, obj)
-      if mname == "length" && args.length() == 0 {
-        lint_note_map_keys_length(ctx, obj, sp)
+      if ((mname == "length" || mname == "is_empty") && args.length() == 0) ||
+        (mname == "contains" && args.length() == 1) {
+        let arg_opt = if mname == "contains" && args.length() == 1 { Some(args[0]) } else { None }
+        lint_note_map_keys_length(ctx, obj, mname, arg_opt, sp)
       }
       let mut arg0_caps = ctx.no_caps
       let mut arg1_caps = ctx.no_caps
@@ -3514,20 +3611,63 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
 ///|
 /// Keep both dot positions from the checked tree. A user-defined keys()
 /// returning an Array also resolves the outer call to the builtin.
-fn lint_note_map_keys_length(ctx : LintDeclCtx, obj : Expr, length : Span) -> Unit {
+/// Strict fail-closed check against `ast.pion`'s `Expr` variants: only pure
+/// leaves and recursive wrappers are allowed for `m.keys().contains(arg)`
+/// machine edits; `EIf`, `EMatch`, `EBlock`, `EClosure`, `EScope`, `ESpawn`,
+/// `EMutArg`, and any future variant stay diagnostic-only.
+fn lint_map_contains_arg_safe(e : Expr) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) |
+    EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) |
+    EIdent(_, _) | EPath(_, _, _) | EUnit(_) => true
+    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EMove(x, _) |
+    EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) =>
+      lint_map_contains_arg_safe(x)
+    EBinary(_, l, r, _) | EIndex(l, r, _) =>
+      lint_map_contains_arg_safe(l) && lint_map_contains_arg_safe(r)
+    ECall(c, args, _) | EMethodCall(c, _, args, _) => {
+      if !lint_map_contains_arg_safe(c) { return false }
+      for a in args { if !lint_map_contains_arg_safe(a) { return false } }
+      true
+    }
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => {
+      for x in xs { if !lint_map_contains_arg_safe(x) { return false } }
+      true
+    }
+    EStructLit(_, base, fields, _) => {
+      match base { Some(b) => if !lint_map_contains_arg_safe(b) { return false }; None => () }
+      for f in fields { if !lint_map_contains_arg_safe(f.value) { return false } }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn lint_note_map_keys_length(
+  ctx : LintDeclCtx,
+  obj : Expr,
+  outer_m : String,
+  arg_opt : Option[Expr],
+  outer_sp : Span,
+) -> Unit {
   match obj {
     EMethodCall(recv, name, args, keys) if name == "keys" && args.length() == 0 => {
       let sp = expr_span(recv)
-      if keys.file != length.file || keys.file != sp.file ||
-        sp.col >= DERIVE_COL_BASE || keys.col >= DERIVE_COL_BASE || length.col >= DERIVE_COL_BASE {
+      if keys.file != outer_sp.file || keys.file != sp.file ||
+        sp.col >= DERIVE_COL_BASE || keys.col >= DERIVE_COL_BASE || outer_sp.col >= DERIVE_COL_BASE {
         return
+      }
+      let allow_edit = match arg_opt {
+        Some(a) => lint_map_contains_arg_safe(a)
+        None => true
       }
       let rm = ctx.tc.resolved_method_calls
       match tc_expr_ty_get(ctx.tc, sp) {
         Some(TMap(_, _)) =>
           if rm_get(rm, keys, RM_TAG_BARE) == Some("__builtin__::keys") &&
-            rm_get(rm, length, RM_TAG_BARE) == Some("__builtin__::length") {
-            ctx.map_lengths.push((keys, length))
+            rm_get(rm, outer_sp, RM_TAG_BARE) == Some("__builtin__::" + outer_m) {
+            ctx.map_lengths.push((keys, outer_sp, outer_m, allow_edit))
           }
         _ => ()
       }
@@ -3538,25 +3678,30 @@ fn lint_note_map_keys_length(ctx : LintDeclCtx, obj : Expr, length : Span) -> Un
 
 ///|
 /// Tokenize once per matching file. The parser erases grouping parentheses
-/// and the lexer skips comments. Check all eight tokens and every gap,
+/// and the lexer skips comments. Check all tokens and every gap,
 /// including the one after the receiver, before deleting just .keys().
 fn lint_emit_map_keys_lengths(
   ft : QtFileTokens,
-  sites : Array[(Span, Span)],
+  sites : Array[(Span, Span, String, Bool)],
   has_target_rules : Bool,
   out : Array[Diagnostic],
 ) -> Unit {
-  let chain = [".", "keys", "(", ")", ".", "length", "(", ")"]
   for site in sites {
-    let (keys, length) = site
+    let (keys, outer_sp, outer_m, allow_edit) = site
+    let is_contains = outer_m == "contains"
+    let chain = if is_contains {
+      [".", "keys", "(", ")", ".", "contains", "("]
+    } else {
+      [".", "keys", "(", ")", ".", outer_m, "(", ")"]
+    }
     let k = qt_tok_at_span(ft, keys)
-    let n = qt_tok_at_span(ft, length)
+    let n = qt_tok_at_span(ft, outer_sp)
     if keys.file != ft.path || k < 1 || n <= k ||
       ft.tokens[k].raw != "." || ft.tokens[n].raw != "." {
       continue
     }
     let mut edit : Option[TextEdit] = None
-    if !has_target_rules && n == k + 4 && k + chain.length() <= ft.tokens.length() {
+    if allow_edit && !has_target_rules && n == k + 4 && k + chain.length() <= ft.tokens.length() {
       let mut j = 0
       while j < chain.length() {
         let t = k + j
@@ -3570,14 +3715,26 @@ fn lint_emit_map_keys_lengths(
         edit = Some(text_edit_replace(keys.file, keys.line, keys.col, end.line, end.col, "", "machine"))
       }
     }
+    let call_s = if is_contains { "contains(k)" } else { outer_m + "()" }
+    let (msg, fixit) = if outer_m == "length" {
+      (
+        "counting Map entries via keys() allocates a temporary array",
+        "call length() directly on the Map to count entries in constant time",
+      )
+    } else {
+      (
+        "querying Map via keys()." + call_s + " allocates a temporary array",
+        "call " + call_s + " directly on the Map",
+      )
+    }
     out.push(
       lint_diag_with_edit(
         keys,
         "L_MAP_KEYS_LENGTH",
-        "counting Map entries via keys() allocates a temporary array",
-        "map.length()",
-        "map.keys().length()",
-        "call length() directly on the Map to count entries in constant time",
+        msg,
+        "map." + call_s,
+        "map.keys()." + call_s,
+        fixit,
         edit,
       ),
     )
@@ -4022,7 +4179,7 @@ fn lint_check_fn_decl(
   fd : FnDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
-  map_lengths : Array[(Span, Span)],
+  map_lengths : Array[(Span, Span, String, Bool)],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -4082,7 +4239,7 @@ fn lint_check_extern_fn_decl(
   ef : ExternFnDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
-  map_lengths : Array[(Span, Span)],
+  map_lengths : Array[(Span, Span, String, Bool)],
   out : Array[Diagnostic],
 ) -> Unit {
   if !ef.has_body {
@@ -4137,7 +4294,7 @@ fn lint_check_const_decl(
   cd : ConstDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
-  map_lengths : Array[(Span, Span)],
+  map_lengths : Array[(Span, Span, String, Bool)],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -4176,7 +4333,7 @@ fn lint_check_test_decl(
   td : TestDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
-  map_lengths : Array[(Span, Span)],
+  map_lengths : Array[(Span, Span, String, Bool)],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -4449,7 +4606,7 @@ pub fn lint_package_full(
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
-    let map_lengths : Array[(Span, Span)] = []
+    let map_lengths : Array[(Span, Span, String, Bool)] = []
     let in_test_file = rule_da_in_test && irc_ends_with(f.path, "_test.pion")
     let mut di = 0
     while di < f.decls.length() {
@@ -4482,6 +4639,7 @@ pub fn lint_package_full(
     fi = fi + 1
   }
   lint_check_structure(pkg, tc, out)
+  lint_guard_diags_edits(out, raw_sources, idx_cache)
   lint_sort_and_dedup_diags(out)
 }
 
@@ -4628,5 +4786,6 @@ pub fn lint_wrap_unsafe(pkg : Package, tc : TypeChecker, sources : Map[String, S
       ))
     }
   }
+  lint_guard_diags_edits(out, sources, Map([]))
   (lint_sort_and_dedup_diags(out), sites)
 }

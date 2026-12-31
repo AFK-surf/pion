@@ -1585,6 +1585,58 @@ test "lint: L_MAP_KEYS_LENGTH excludes user keys methods and indirect uses" {
 }
 
 ///|
+test "lint: L_MAP_KEYS_LENGTH also covers is_empty and contains" {
+  let src =
+    #|pub fn q(m : Map[String, Int], k : String) -> (Bool, Bool) {
+    #|  (m.keys().is_empty(), m.keys().contains(k))
+    #|}
+  let d = lt_lint_one(src)
+  lt_assert(d.length() == 2 && lt_codes_only(d, "L_MAP_KEYS_LENGTH"), check_result_to_json(d))
+  let fixed = lt_apply_machine_edits(src, "main.pion", d)
+  lt_assert(fixed.contains("(m.is_empty(), m.contains(k))"), fixed)
+  lt_assert(lt_lint_one(fixed).length() == 0, check_result_to_json(lt_lint_one(fixed)))
+
+  // Grouped/commented stays diagnostic-only.
+  let diag_only =
+    #|pub fn q2(m : Map[String, Int], k : String) -> (Bool, Bool) {
+    #|  ((m.keys()).is_empty(), m.keys() // c
+    #|    .contains(k))
+    #|}
+  let d2 = lt_lint_one(diag_only)
+  lt_assert(d2.length() == 2 && lt_codes_only(d2, "L_MAP_KEYS_LENGTH"), check_result_to_json(d2))
+  for diag in d2 { assert_eq(diag.edits.length(), 0) }
+
+  // contains(arg) with mut arg, closure, if, or match stays diagnostic-only (fail-closed).
+  let mut_arg =
+    #|fn mutate_and_key(mut m : Map[String, Int]) -> String { m.set("k", 1); "k" }
+    #|pub fn q3(mut m : Map[String, Int]) -> Bool { m.keys().contains(mutate_and_key(mut m)) }
+    #|pub fn q4(m : Map[String, Int]) -> Bool { m.keys().contains((fn() -> String { "k" })()) }
+    #|pub fn q5(mut m : Map[String, Int], c : Bool) -> Bool { m.keys().contains(if c { mutate_and_key(mut m) } else { "k" }) }
+    #|pub fn q6(mut m : Map[String, Int], x : Int) -> Bool { m.keys().contains(match x { 0 => mutate_and_key(mut m), _ => "k" }) }
+  let d3 = lt_lint_one(mut_arg)
+  lt_assert(d3.length() == 4 && lt_codes_only(d3, "L_MAP_KEYS_LENGTH"), check_result_to_json(d3))
+  for diag in d3 { assert_eq(diag.edits.length(), 0) }
+}
+
+///|
+test "lint: lint_guard_edit_boundaries prevents token gluing" {
+  assert_eq(lint_guard_edit_boundaries("return!!x", 6, 8, ""), " ")
+  assert_eq(lint_guard_edit_boundaries("return\"a\"", 6, 9, "s.eq(\"a\")"), " s.eq(\"a\")")
+  assert_eq(lint_guard_edit_boundaries("a!b", 1, 2, ""), " ")
+  assert_eq(lint_guard_edit_boundaries("a!=", 2, 2, "="), " = ")
+  assert_eq(lint_guard_edit_boundaries("a/b", 2, 2, "/"), " /")
+  assert_eq(lint_guard_edit_boundaries("foo", 1, 1, ""), "")
+  assert_eq(lint_guard_edit_boundaries("b'x'", 1, 1, ""), "")
+  assert_eq(lint_guard_edit_boundaries("b\"x\"", 1, 1, ""), "")
+  assert_eq(lint_guard_edit_boundaries("b/*c*/'x'", 1, 6, ""), " ")
+  assert_eq(lint_guard_edit_boundaries("b!!\"x\"", 1, 3, ""), " ")
+  assert_eq(lint_guard_edit_boundaries("@!b", 1, 2, ""), " ")
+  assert_eq(lint_guard_edit_boundaries("0.to_string()", 1, 2, "."), ".")
+  assert_eq(lint_guard_edit_boundaries("return!(a < b)", 6, 7, ""), "")
+  assert_eq(lint_guard_edit_boundaries("foo(!!x)", 4, 6, ""), "")
+}
+
+///|
 test "lint: L_REDUNDANT_DISCARD positives, nested blocks, machine fix idempotence" {
   // Every callee has an effect (the `TICKS` counter): a discard of a pure
   // value is never redundant (`L_UNUSED_RESULT`, below).

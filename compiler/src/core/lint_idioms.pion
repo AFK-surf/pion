@@ -1053,6 +1053,112 @@ fn li_check_self_cmp(ctx : IdiomCtx, op : String, lhs : Expr, rhs : Expr, sp : S
 }
 
 ///|
+fn li_lit_dup_key(e : Expr) -> Option[String] {
+  match e {
+    EInt(r, _) => Some("I:" + r)
+    EUnary("-", EInt(r, _), _) => Some("I:-" + r)
+    EInt64(r, _) => Some("L:" + r)
+    EUnary("-", EInt64(r, _), _) => Some("L:-" + r)
+    EUInt(r, _) => Some("U:" + r)
+    EUInt64(r, _) => Some("UL:" + r)
+    EBool(b, _) => Some("B:" + b.to_string())
+    EByte(r, _) => Some("Y:" + r)
+    EChar(r, _) => Some("C:" + r)
+    EString(r, _) => Some("S:" + r)
+    _ => None
+  }
+}
+
+///|
+fn li_flatten_logic_terms(
+  ctx : IdiomCtx,
+  op : String,
+  e : Expr,
+  out : Array[Expr],
+  skip : Array[Bool],
+  skip_emit : Bool,
+) -> Unit {
+  match e {
+    EBinary(bop, l, r, _) if bop == op => {
+      let dup_sub = li_expr_is_pure_no_call(ctx, l) && li_expr_eq(l, r)
+      li_flatten_logic_terms(ctx, op, l, out, skip, skip_emit)
+      li_flatten_logic_terms(ctx, op, r, out, skip, skip_emit || dup_sub)
+    }
+    _ => {
+      out.push(e)
+      skip.push(skip_emit)
+    }
+  }
+}
+
+///|
+fn li_dup_cmp_pair(ctx : IdiomCtx, cmp_op : String, term : Expr) -> Option[(Expr, String, Span)] {
+  match term {
+    EBinary(bop, l, r, sp) if bop == cmp_op => {
+      let lk = li_lit_dup_key(l)
+      let rk = li_lit_dup_key(r)
+      let (subj, lkey) = match (lk, rk) {
+        (None, Some(k)) => (l, k)
+        (Some(k), None) => (r, k)
+        _ => return None
+      }
+      if !li_expr_is_pure_no_call(ctx, subj) { return None }
+      match li_expr_ty(ctx, subj) {
+        Some(t) if (li_is_prim_val_ty(t) && !(t is TFloat) && !(t is TDouble)) || (t is TString) =>
+        Some((subj, lkey, sp))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn li_check_dup_lit_chain(ctx : IdiomCtx, op : String, e : Expr) -> Unit {
+  if op != "||" && op != "&&" { return }
+  let cmp_op = if op == "||" { "==" } else { "!=" }
+  let terms : Array[Expr] = []
+  let skip : Array[Bool] = []
+  li_flatten_logic_terms(ctx, op, e, terms, skip, false)
+  if terms.length() < 2 { return }
+  let seen_subjs : Array[Expr] = []
+  let seen_lits : Array[String] = []
+  let mut ti = 0
+  while ti < terms.length() {
+    let t = terms[ti]
+    let skip_t = skip[ti]
+    ti = ti + 1
+    if !li_expr_is_pure_no_call(ctx, t) || li_cond_binds_ident(t) {
+      seen_subjs.clear()
+      seen_lits.clear()
+      continue
+    }
+    match li_dup_cmp_pair(ctx, cmp_op, t) {
+      Some((subj, lkey, tsp)) => {
+        let mut dup = false
+        let mut i = 0
+        while i < seen_subjs.length() {
+          if seen_lits[i] == lkey && li_expr_eq(seen_subjs[i], subj) {
+            dup = true
+            break
+          }
+          i = i + 1
+        }
+        if dup {
+          if !skip_t {
+            li_emit(ctx, tsp, "L_SELF_COMPARISON", "duplicate comparison `" + cmp_op + "` against the same literal in `" + op + "` chain", "each literal compared once", "repeated literal comparison", "remove the duplicate literal comparison", None)
+          }
+        } else {
+          seen_subjs.push(subj)
+          seen_lits.push(lkey)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///|
 /// Classifies a match arm pattern for `L_MATCH_IS_PREDICATE`:
 ///   1 = `Some(<discard>)` / `Ok(<discard>)`
 ///   2 = `None` / `Err(<discard>)`
@@ -1540,10 +1646,19 @@ fn li_check_to_bytes_alloc(
     }
   } else if m == "length" || m == "is_empty" {
     match obj {
-      EMethodCall(s, "to_bytes", tb_args, tb_sp) if tb_args.length() == 0 && li_is_string(ctx, s) =>
+      EMethodCall(s, "to_bytes", tb_args, tb_sp) if tb_args.length() == 0 && (li_is_string(ctx, s) || match li_expr_ty(ctx, s) { Some(TBytesView) | Some(TImmBytesView) => true; _ => false }) =>
       if li_is_builtin_method(ctx, tb_sp, "to_bytes") && li_is_builtin_method(ctx, sp, m) {
+        let is_str = li_is_string(ctx, s)
+        let label = if is_str { "s" } else { "v" }
+        let msg = if is_str { "`s.to_bytes()." + m + "()` copies the string just to query its size" } else { "`v.to_bytes()." + m + "()` copies the byte view just to query its size" }
+        let fix = if is_str { "call `." + m + "()` directly on the `String`" } else { "call `." + m + "()` directly on the byte view" }
         let edit = li_delete_zero_arg_chain_edit(ctx, tb_sp, "to_bytes", sp, m)
-        li_emit(ctx, tb_sp, "L_TO_BYTES_ALLOC", "`s.to_bytes()." + m + "()` copies the string just to query its size", "s." + m + "()", "s.to_bytes()." + m + "()", "call `." + m + "()` directly on the `String`", edit)
+        li_emit(ctx, tb_sp, "L_TO_BYTES_ALLOC", msg, label + "." + m + "()", label + ".to_bytes()." + m + "()", fix, edit)
+      }
+      EMethodCall(sv, "to_string", ts_args, ts_sp) if ts_args.length() == 0 && (li_expr_ty(ctx, sv) is Some(TStrView)) =>
+      if li_is_builtin_method(ctx, ts_sp, "to_string") && li_is_builtin_method(ctx, sp, m) {
+        let edit = li_delete_zero_arg_chain_edit(ctx, ts_sp, "to_string", sp, m)
+        li_emit(ctx, ts_sp, "L_TO_BYTES_ALLOC", "`v.to_string()." + m + "()` allocates a `String` just to query the view size", "v." + m + "()", "v.to_string()." + m + "()", "call `." + m + "()` directly on the `StrView`", edit)
       }
       _ => ()
     }
@@ -2061,15 +2176,15 @@ fn li_check_index_of_cmp(
   }
   let positive = if is_left {
     if op == ">=" && lit_v == 0 { 1 }
-    else if op == "!=" && lit_v == -1 { 1 }
+    else if (op == "!=" || op == ">") && lit_v == -1 { 1 }
     else if op == "<" && lit_v == 0 { 0 }
-    else if op == "==" && lit_v == -1 { 0 }
+    else if (op == "==" || op == "<=") && lit_v == -1 { 0 }
     else { -1 }
   } else {
     if op == "<=" && lit_v == 0 { 1 }
-    else if op == "!=" && lit_v == -1 { 1 }
+    else if (op == "!=" || op == "<") && lit_v == -1 { 1 }
     else if op == ">" && lit_v == 0 { 0 }
-    else if op == "==" && lit_v == -1 { 0 }
+    else if (op == "==" || op == ">=") && lit_v == -1 { 0 }
     else { -1 }
   }
   if positive < 0 {
@@ -2110,12 +2225,7 @@ fn li_check_index_of_cmp(
           } else if bs < wss && rp == be && !li_has_comment(ft, bs, wss) {
             let bs_lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[bs])
             let ws_lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[wss])
-            let prev_raw = if bs > 0 && ft.ends[bs - 1] == ft.starts[bs] { ft.tokens[bs - 1].raw } else { "" }
-            let next_raw = ft.tokens[wss].raw
-            let glue = prev_raw.length() > 0 && next_raw.length() > 0 &&
-            lint_is_ident_char(str_code_at(prev_raw, prev_raw.length() - 1)) &&
-            lint_is_ident_char(str_code_at(next_raw, 0))
-            let lead = if positive == 0 { if need_primary { "(!" } else { "!" } } else if glue { " " } else { "" }
+            let lead = if positive == 0 { if need_primary { "(!" } else { "!" } } else { "" }
             edits.push(text_edit_replace(ft.path, bs_lo.line, bs_lo.col, ws_lo.line, ws_lo.col, lead, "machine"))
             edits.push(li_make_replace(ft, g_name, g_name, "contains"))
             if positive == 0 && need_primary {
@@ -2333,7 +2443,7 @@ fn li_check_map_contains_then_get(
 // --- AST walker ---
 
 ///|
-fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool, in_postfix_base~ : Bool = false) -> Unit {
+fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool, in_postfix_base~ : Bool = false, parent_logic~ : String = "") -> Unit {
   match e {
     EUnary("!", _, sp) =>
     match li_check_bool_simplify(ctx, e, sp, in_postfix_base) {
@@ -2350,10 +2460,12 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
       Some((inner, child_pf)) => li_walk_expr(ctx, inner, false, false, in_postfix_base=child_pf)
       None => {
         li_check_self_cmp(ctx, op, lhs, rhs, sp)
+        if op != parent_logic { li_check_dup_lit_chain(ctx, op, e) }
         li_check_slice_eq_alloc(ctx, e, op, lhs, rhs, sp, in_postfix_base)
         li_check_index_of_cmp(ctx, e, op, lhs, rhs, sp, in_postfix_base)
-        li_walk_expr(ctx, lhs, false, false)
-        li_walk_expr(ctx, rhs, false, false)
+        let child_logic = if op == "&&" || op == "||" { op } else { "" }
+        li_walk_expr(ctx, lhs, false, false, parent_logic=child_logic)
+        li_walk_expr(ctx, rhs, false, false, parent_logic=child_logic)
       }
     }
     ECall(callee, args, _) => {
