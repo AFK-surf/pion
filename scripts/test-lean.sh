@@ -249,6 +249,10 @@ if grep -q "declaration uses .sorry" "$WORK/build.log"; then
   echo "FAIL: a declaration uses sorry" >&2
   exit 1
 fi
+if grep -q 'PANIC at' "$WORK/build.log"; then
+  echo "FAIL: lake build logged a Lean PANIC" >&2
+  exit 1
+fi
 echo "lake build: exit 0, 0 errors"
 if ! wait "$extract_all_pid"; then
   cat "$WORK/extract-all.log" >&2

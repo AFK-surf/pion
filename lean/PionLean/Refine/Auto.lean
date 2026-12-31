@@ -1131,6 +1131,7 @@ private partial def headMatch (e : Lean.Expr) : MetaM (Option (Lean.Expr × Lean
 /-- Reduces the matches at the head of argument `i` of the goal, a `Refines`. -/
 private partial def redHead (g : MVarId) (i : Nat) : MetaM MVarId := do
   let t := (← instantiateMVars (← g.getType)).consumeMData
+  if t.getAppNumArgs ≤ i then return g
   let some (e', h, f) ← headMatch (t.getArg! i) | return g
   let put (z : Lean.Expr) := mkAppN t.getAppFn (t.getAppArgs.set! i (f z))
   let P := Lean.Expr.lam `z (← inferType e') ((put (.fvar ⟨`z⟩)).abstract #[.fvar ⟨`z⟩]) .default
@@ -1165,11 +1166,13 @@ private def redProj (e : Lean.Expr) : MetaM Lean.Expr := do
     let mut e := e
     if let .proj _ i x := e then
       if let some c := x.consumeMData.getAppFn.constName? then if let some (.ctorInfo ci) := env.find? c then
-        return .done (x.consumeMData.getArg! (ci.numParams + i))
+        let xc := x.consumeMData
+        if xc.getAppNumArgs > ci.numParams + i then
+          return .done (xc.getArg! (ci.numParams + i))
     if e.isApp then if let some n := e.getAppFn.constName? then if let some i := env.getProjectionFnInfo? n then
       if !i.fromClass && e.getAppNumArgs > i.numParams then
         let x := (e.getArg! i.numParams).consumeMData
-        if let some c := x.getAppFn.constName? then if env.isConstructor c then
+        if let some c := x.getAppFn.constName? then if env.isConstructor c && x.getAppNumArgs > i.numParams + i.i then
           e := (mkAppN (x.getArg! (i.numParams + i.i)) (e.getAppArgs.extract (i.numParams + 1) e.getAppNumArgs)).headBeta
           return .done e
     return .done e)
@@ -1196,7 +1199,7 @@ private partial def comps (e s : Lean.Expr) : MetaM (List (Lean.Expr × Lean.Exp
 private def isPart (y : Lean.Expr) : MetaM Bool := do
   if y.isProj then return true
   let .const n _ := y.getAppFn | return false
-  return (← isProjectionFn n) && !y.appArg!.isApp
+  return (← isProjectionFn n) && y.isApp && !y.appArg!.isApp
 
 private structure Facts where
   S : Lean.Expr
@@ -1217,11 +1220,11 @@ private def facts (H : Lean.Expr) : MetaM Facts := do
     let t ← instantiateMVars d.type
     let d := d.setType t
     if t.isAppOfArity ``Heap.To 3 && t.getArg! 2 == H then r := { r with S := t.getArg! 0, H0 := t.getArg! 1 }; ok := true
-    else if t.isAppOf ``Heap.rep && t.getArg! 0 == H then r := { r with reps := r.reps.push d }
-    else if t.isAppOf ``Heap.at && t.getArg! 0 == H then r := { r with cells := r.cells.push d }
+    else if t.isAppOfArity ``Heap.rep 7 && t.getArg! 0 == H then r := { r with reps := r.reps.push d }
+    else if t.isAppOfArity ``Heap.at 5 && t.getArg! 0 == H then r := { r with cells := r.cells.push d }
     else if t.isAppOfArity ``Heap.Has 2 && t.getArg! 0 == H then r := { r with hass := r.hass.push d }
     else if t.isAppOfArity ``Heap.Had 2 then r := { r with had := r.had.push (t.getArg! 1) }
-    else if t.isAppOf ``Locs.Disj || t.isAppOf ``Heap.From then r := { r with sets := r.sets.push d }
+    else if t.isAppOfArity ``Locs.Disj 2 || t.isAppOfArity ``Heap.From 3 then r := { r with sets := r.sets.push d }
     else if t.isApp && t.appArg!.isAppOfArity ``Addr.loc 1 && !t.isAppOf ``Locs.one && !t.isAppOf ``Not then
       r := { r with mems := r.mems.push (t.appFn!, t.appArg!.appArg!) }
   unless ok do throwError "prefine: no `Heap.To S H₀ H`"
@@ -1280,21 +1283,26 @@ private partial def patNames (f : Lean.Expr) : MetaM (List String) := do
   match f.consumeMData with
   | .lam n _ b _ =>
     let b := b.consumeMData
-    if let .const (.str _ "uncurry") _ := b.getAppFn then return ← patNames (b.getArg! 3)
+    if let .const (.str _ "uncurry") _ := b.getAppFn then
+      if b.getAppNumArgs > 3 then return ← patNames (b.getArg! 3)
     let some i ← isMatcherApp' b | return [nameStr n]
-    let x := b.getArg! (i.numParams + 1 + i.numDiscrs)
+    let idx0 := i.numParams + 1 + i.numDiscrs
+    if i.altNumParams.size == 0 || b.getAppNumArgs ≤ idx0 then return [nameStr n]
+    let x := b.getArg! idx0
     let rec go (e : Lean.Expr) (k : Nat) : List String := match k, e.consumeMData with
       | k + 1, .lam n _ b _ => nameStr n :: go b k
       | _, _ => []
     let ns := go x (i.altNumParams[0]!)
     -- a value that may also be an early return
-    if i.numAlts == 2 && b.getArg! (i.numParams + 1) == .bvar 0 && f.consumeMData.bindingDomain!.getAppFn.isConstOf ``Sum then
-      return go (b.getArg! (i.numParams + 2 + i.numDiscrs)) (i.altNumParams[1]!)
+    if i.numAlts == 2 && i.altNumParams.size > 1 && b.getAppNumArgs > idx0 + 1
+        && b.getArg! (i.numParams + 1) == .bvar 0 && f.consumeMData.bindingDomain!.getAppFn.isConstOf ``Sum then
+      return go (b.getArg! (idx0 + 1)) (i.altNumParams[1]!)
     return if i.numAlts == 1 && b.getArg! (i.numParams + 1) == .bvar 0 then ns else [nameStr n]
   | f =>
     if let .const (.str _ "uncurry") _ := f.getAppFn then
-      if let .lam n _ b _ := (f.getArg! 3).consumeMData then
-        return nameStr n :: (← patNames b)
+      if f.getAppNumArgs > 3 then
+        if let .lam n _ b _ := (f.getArg! 3).consumeMData then
+          return nameStr n :: (← patNames b)
     return []
 where isMatcherApp' (b : Lean.Expr) : MetaM (Option MatcherInfo) := do
   let .const c _ := b.getAppFn | return none
@@ -1332,6 +1340,7 @@ private def repOf? (α : Lean.Expr) : MetaM (Option (Lean.Expr × Lean.Expr)) :=
   let some i ← synthInstance? (mkApp2 (mkConst ``Rep) α β) | return none
   let i ← instantiateMVars i
   let t ← whnfR (← inferType i)
+  unless t.isAppOfArity ``Rep 2 do return none
   return some (i, t.getArg! 1)
 
 /-- `o`, the type of a place of the program, may be that of an object `α` of the model. -/
@@ -1529,7 +1538,7 @@ private def mkInv (H s0 τ : Lean.Expr) (t0 : Option Lean.Expr) (sn : List Strin
       let mut ps := (ents.zip Fs).map fun (e, F) => e.2 F
       ps := ps ++ eqs ++ kept
       for f in fs.sets do
-        if !f.type.isAppOf ``Heap.From then continue
+        if !f.type.isAppOfArity ``Heap.From 3 then continue
         if ents.any fun e => match e.1 with | some F => f.type.getAppArgs.contains F && !(many && within F 40) | none => false then
           ps := ps.push (mkAppN f.type.getAppFn (f.type.getAppArgs.map new))
       for i in [0:ents.size] do
@@ -1543,7 +1552,7 @@ private def mkInv (H s0 τ : Lean.Expr) (t0 : Option Lean.Expr) (sn : List Strin
       for i in [0:ents.size] do
         match ents[i]!.1 with
         | some F =>
-          if (many && within F 40) || !fs.sets.any (fun f => f.type.isAppOf ``Heap.From && f.type.getArg! 2 == F) then
+          if (many && within F 40) || !fs.sets.any (fun f => f.type.isAppOfArity ``Heap.From 3 && f.type.getArg! 2 == F) then
             ps := ps.push (← mkAppM ``Heap.From #[fs.H0, ← origin F, Fs[i]!])
         | none =>
           let from_ ← if weak then resultSet else pure (mkConst ``Locs.none)
@@ -1579,6 +1588,7 @@ private def viaT (t : TSyntax `tactic) : TacticM Unit := do
 
 /-- The value of the statement `H.rep F x y` has no cells, by its type. -/
 private def hasNoLocs (t : Lean.Expr) : MetaM Bool := do
+  unless t.isAppOfArity ``Heap.rep 7 do return false
   let c := mkAppN (mkConst ``NoLocs) #[t.getArg! 2, t.getArg! 3, t.getArg! 4]
   return (← synthInstance? c).isSome
 
@@ -1628,13 +1638,13 @@ private partial def tidy (g : MVarId) (work : List Name) : MetaM (List MVarId) :
       if a.isFVar then
         tidyVar g a.fvarId! n rest
       else if b.isFVar then tidyVar g b.fvarId! n rest
-      else if b.isAppOf ``Prod.mk && (b.getArg! 2).isFVar then tidyVar g (b.getArg! 2).fvarId! n rest
+      else if b.isAppOfArity ``Prod.mk 4 && (b.getArg! 2).isFVar then tidyVar g (b.getArg! 2).fvarId! n rest
       else
         let t' ← whnfR ((← unfoldDefinition? t).getD t)
         let t' ← match ← reduceMatcher? t'.headBeta with | .reduced e => pure e | _ => whnfCore t'
         let g' ← g.replaceLocalDeclDefEq d.fvarId t'.headBeta
         tidy g' (n :: rest)
-    else if t.isAppOf ``Heap.rep then
+    else if t.isAppOfArity ``Heap.rep 7 then
       let α ← whnfR (t.getArg! 2)
       if α.isAppOf ``Prod then
         let (_, g') ← g.note n (← mkAppM ``rep_pair_fwd #[.fvar d.fvarId])
@@ -1732,7 +1742,7 @@ private def tidyReps (g : MVarId) : MetaM (List MVarId) := g.withContext do
   let mut ns := []
   for d in ← getLCtx do
     let t := (← instantiateMVars d.type).consumeMData
-    if t.isAppOf ``Heap.rep then ns := ns ++ [d.userName]
+    if t.isAppOfArity ``Heap.rep 7 then ns := ns ++ [d.userName]
     else if let some (_, a, b) := t.eq? then
       if ← [a, b].anyM fun x => return !x.isFVar && (← whnfR x).isFVar then ns := ns ++ [d.userName]
   tidy g ns
@@ -1758,7 +1768,7 @@ private partial def branchState (r : Lean.Expr) : MetaM (Option Lean.Expr) := do
   -- last value returned by a branch of the model whose parts are known in the context
   let r ← headM r
   if r.isAppOfArity ``Aeneas.Std.Result.ok 2 then return some (r.getArg! 1)
-  if r.isAppOf ``ite then
+  if r.isAppOfArity ``ite 5 then
     let a ← branchState (r.getArg! 4)
     let b ← branchState (r.getArg! 3)
     let ok (x : Option Lean.Expr) := x.any fun x => !x.hasLooseBVars && !x.isAppOf ``Sum.inl
@@ -1782,7 +1792,7 @@ where
     if fuel == 0 then return none
     let b := b.consumeMData.headBeta
     if let some v ← branchState' b then return some v
-    if b.isAppOf ``ite then
+    if b.isAppOfArity ``ite 5 then
       let a ← branchState'' (b.getArg! 4) (fuel - 1)
       let c ← branchState'' (b.getArg! 3) (fuel - 1)
       let ok (x : Option Lean.Expr) := x.any fun x => !x.hasLooseBVars && !x.isAppOf ``Sum.inl
@@ -1816,10 +1826,11 @@ elab "pobj_load" : tactic => do
   (← getMainGoal).withContext do
   let G ← getR (← getMainGoal)
   let some (x, _) := bind? G.m | throwError "no read"
+  unless x.getAppNumArgs > 2 do throwError "no read"
   let a := x.getArg! 2
   for d in ← getLCtx do
     let t ← instantiateMVars d.type
-    if t.isAppOf ``Heap.rep && t.getArg! 0 == G.H && t.getArg! 6 == a then
+    if t.isAppOfArity ``Heap.rep 7 && t.getArg! 0 == G.H && t.getArg! 6 == a then
       let h := mkIdent `hobj
       let e ← Term.exprToSyntax (.fvar d.fvarId)
       evalTactic (← `(tactic| (have $h := $e; pobj_open $h)))
@@ -1949,8 +1960,9 @@ private def joinsAt (r : Lean.Expr) : TacticM Bool := do
   for d in ← getLCtx do
     if d.isImplementationDetail then continue
     let t ← instantiateMVars d.type
-    unless t.isForall && t.getForallBody.isAppOf ``Refines do continue
+    unless t.isForall && t.getForallBody.isAppOfArity ``Refines 8 do continue
     let is ← forallTelescope t fun xs t => do
+      if xs.isEmpty || !t.isAppOfArity ``Refines 8 then return false
       let f' := (t.getArg! 5)
       let e := f'.replaceFVar xs[0]! (if v.isAppOfArity ``Sum.inr 3 then v.getArg! 2 else v)
       return e == next || e.headBeta == next
@@ -1981,7 +1993,7 @@ private def emptyReps (H s0 : Lean.Expr) (sn : List String) : TacticM Bool := do
     let sn := if sn.length == ss.length then sn else ss.map fun _ => ""
     let fs ← facts H
     for ((e, _), n) in ss.zip sn do
-      unless e.isAppOf ``Pion.Array.ofList && (e.getArg! (e.getAppNumArgs - 1)).isAppOf ``List.nil do continue
+      unless e.isAppOfArity ``Pion.Array.ofList 2 && (e.getArg! 1).isAppOf ``List.nil do continue
       let ty ← whnfR (← inferType e)
       unless ty.isAppOfArity ``Pion.Array 1 do continue
       let α := ty.getArg! 0
@@ -2054,6 +2066,7 @@ def shiftVal? (e : Lean.Expr) : Option Name := match e.getAppFn.constName? with
 private def endPath (r m : Lean.Expr) : TacticM Bool := do
   for d in ← getLCtx do
     let t ← instantiateMVars d.type
+    unless t.isForall do continue
     let is ← forallTelescope t fun _ t => return t.isAppOfArity ``Refines 8 && (t.getArg! 6).getAppFn == m.getAppFn
     unless is do continue
     let h ← Term.exprToSyntax (.fvar d.fvarId)
@@ -2111,6 +2124,7 @@ elab "pstep" : tactic => do
       if m.isApp && m.getAppFn.isFVar && !x1.isAppOfArity ``Aeneas.Std.Result.ok 2 then
         for d in ← getLCtx do
           let t ← instantiateMVars d.type
+          unless t.isForall do continue
           let is ← forallTelescope t fun _ t => return t.isAppOfArity ``Refines 8 && (t.getArg! 6).getAppFn == m.getAppFn
           unless is do continue
           let s ← saveState
@@ -2131,22 +2145,54 @@ elab "pstep" : tactic => do
       unless !isPure m && (← joinsAt r) do return ← viaT (← `(tactic| refine Refines.mpure ?_))
   -- a point where branches meet
   if let .letE _ Jt J b _ := m then
-    -- it only negates what the branches give, where the model does so in each: no point of its own
-    let neg ← lambdaTelescope J fun _ e => do
-      if let some (x, _) := bind? e then
-        if isPure x && x.appArg!.isAppOfArity ``not 1 then return true
+    -- it only applies a pure wrapper/negation to what the branches give, where the model does so in each: no point of its own
+    let neg ← lambdaTelescope J fun xs e => do
+      let xsSet : Std.HashSet FVarId := xs.foldl (init := {}) fun s x =>
+        if x.isFVar then s.insert x.fvarId! else s
+      let usesX (a : Lean.Expr) : Bool := (a.find? fun s => s.isFVar && xsSet.contains s.fvarId!).isSome
+      let hasNotOfX (a : Lean.Expr) : Bool :=
+        (a.find? fun s => s.isAppOfArity ``not 1 && usesX s).isSome
+      let transformsX (a : Lean.Expr) : Bool := usesX a && !xs.contains a
+      let isMonadic (a : Lean.Expr) : Bool :=
+        (a.find? fun s => s.isAppOf ``Bind.bind || s.isAppOf ``Aeneas.Std.bind || s.isAppOf ``Aeneas.Std.loop).isSome
+      let rec peel (t : Lean.Expr) (fuel : Nat) : Lean.Expr × Bool :=
+        match fuel with
+        | 0 => (t, false)
+        | fuel + 1 =>
+          let t := t.consumeMData
+          if let .letE _ _ v body _ := t then
+            if !v.isLambda && !isMonadic v then
+              peel (body.instantiate1 v) fuel
+            else (t, false)
+          else if t.isApp && t.getAppFn.consumeMData.isLambda then
+            peel (t.getAppFn.consumeMData.beta t.getAppArgs) fuel
+          else if let some (x, f) := bind? t then
+            if isPure x then
+              let v := x.getArg! 3
+              if hasNotOfX v then (t, true)
+              else peel (mkApp f v).headBeta fuel
+            else (t, false)
+          else (t, false)
+      let (e', hitNot) := peel e 16
+      if hitNot then return true
+      -- forwarding a transformed parameter directly to an outer join point or `pure` does not duplicate a join body
+      if !xs.isEmpty && e'.getAppFn.isFVar && !xs.contains e'.getAppFn && !isMonadic e' && e'.getAppArgs.any transformsX then
+        return true
+      if !xs.isEmpty && isPure e' && transformsX (e'.getArg! 3) then
+        return true
       -- it asks for the condition that the branches found (unless the model branches on it too)
       if e.isAppOfArity ``ite 5 then
         let c := e.getArg! 1
-        if c.isAppOfArity ``Eq 3 && (c.getArg! 1).isFVar && (← inferType (c.getArg! 1)).isConstOf ``Bool then
-          let matched := match mbind? r with
-            | some (_, .lam _ _ fb _) =>
-              let f0 := fb.consumeMData.headBeta
-              let lhs := (mbind? f0).elim f0 (·.1)
-              lhs.isAppOfArity ``ite 5 && (lhs.getArg! 1).hasLooseBVar 0
-            | _ => false
-          if !matched then return true
-      return e.getAppFn.isFVar && e.getAppArgs.any (·.isAppOfArity ``not 1)
+        if c.isAppOfArity ``Eq 3 && (c.getArg! 1).isFVar then
+          if (← inferType (c.getArg! 1)).isConstOf ``Bool then
+            let matched := match mbind? r with
+              | some (_, .lam _ _ fb _) =>
+                let f0 := fb.consumeMData.headBeta
+                let lhs := (mbind? f0).elim f0 (·.1)
+                lhs.isAppOfArity ``ite 5 && (lhs.getArg! 1).hasLooseBVar 0
+              | _ => false
+            if !matched then return true
+      return e'.getAppFn.isFVar && e'.getAppArgs.any (·.isAppOfArity ``not 1)
     -- the model branches on something else here
     let neg ← if neg then pure true else match mbind? r with
       | some (x, _) => do
@@ -2220,7 +2266,7 @@ elab "pstep" : tactic => do
     if inBind then
       -- `let x ← if ..; f x`: both have it
       if let some rx := mr then
-        if rx.isAppOf ``ite then
+        if rx.isAppOf ``ite && x.getAppNumArgs > 0 then
           let some v ← branchState rx | throwError "prefine: no state for the branch"
           let _ := x
           let q ← Term.exprToSyntax (← mkInv G.H v (x.getArg! 0) none (← patNames ((mbind? r).get!).2) [])
@@ -2262,7 +2308,7 @@ elab "pstep" : tactic => do
     let own := match x.getAppFn.constName? with
       | some c => [``Rt.load, ``Rt.store, ``Rt.alloc, ``Rt.Array.lit, ``Rt.Array.make, ``Rt.Array.copy, ``Rt.Array.push, ``Rt.Array.pop, ``Rt.Bytes.beq, ``Rt.Map.new, ``Rt.Map.get, ``Rt.Map.contains, ``Rt.Map.set].contains c
       | none => false
-    let own ← if x.isAppOf ``Rt.Array.push then isPlain (x.getArg! 0) else pure own
+    let own ← if x.isAppOf ``Rt.Array.push && x.getAppNumArgs > 0 then isPlain (x.getArg! 0) else pure own
     unless own do
       let e := (mbind? r).elim r (·.1)
       if let some a ← matchMatcherApp? e then
@@ -2281,7 +2327,7 @@ elab "pstep" : tactic => do
           if ["div", "rem", "get", "set", "newChecked"].contains op then
             let G := { G with m := m, r := r, all := mkAppN G.all.getAppFn ((G.all.getAppArgs.set! 5 r).set! 6 m) }
             if ← alignArgs g G x rx k then return
-    let elemPlain ← if (`PionLean.Sem.Rt.Array).isPrefixOf (x.getAppFn.constName?.getD .anonymous) then isPlain (x.getArg! 0) else pure true
+    let elemPlain ← if (`PionLean.Sem.Rt.Array).isPrefixOf (x.getAppFn.constName?.getD .anonymous) && x.getAppNumArgs > 0 then isPlain (x.getArg! 0) else pure true
     let tacs ← match x.getAppFn.constName? with
       | some ``Rt.load => pure (some (← `(tactic| first
           | (refine Refines.load (by assumption) ?_)
@@ -2292,7 +2338,8 @@ elab "pstep" : tactic => do
       | some ``Rt.Array.set => pure (some (← if elemPlain then `(tactic| ((first | refine Refines.setP (by assumption) ?_ | refine Refines.setFP (by assumption) ?_); pintros; heap_step))
           else `(tactic| (refine Refines.set_ (by assumption) (by prep) (by heap_notin) ?_; pintros; heap_step))))
       | some ``Rt.Array.push =>
-          if elemPlain then pure (some (← `(tactic| (refine Refines.pushP (by assumption) ?_; pintros; heap_step))))
+          if x.getAppNumArgs == 0 then pure none
+          else if elemPlain then pure (some (← `(tactic| (refine Refines.pushP (by assumption) ?_; pintros; heap_step))))
           else
             -- nothing says what an empty array of the model holds, but the model's own term
             let β := x.getArg! 0
@@ -2306,7 +2353,9 @@ elab "pstep" : tactic => do
             | none => pure (some (← `(tactic| (refine Refines.push_ (by assumption) (by prep) (by heap_notin) ?_; pintros; heap_step))))
       | some ``Rt.Array.pop => pure (some (← `(tactic| (refine Refines.popP (by assumption) ?_; pintros; heap_step))))
       | some ``Rt.Array.swap => pure (some (← `(tactic| (refine Refines.swap_ (by assumption) ?_; pintros; heap_step))))
-      | some ``Rt.Array.lit => pure (some (← if elemPlain then `(tactic| (refine Refines.litP (by first | decide | (simp only [List.length_cons, List.length_nil]; decide)) ?_; pintros; heap_step)) else if (x.getArg! 2).isAppOf ``List.nil then `(tactic| (refine Refines.litNil ?_; pintros; heap_step))
+      | some ``Rt.Array.lit =>
+          if x.getAppNumArgs ≤ 2 then pure none
+          else pure (some (← if elemPlain then `(tactic| (refine Refines.litP (by first | decide | (simp only [List.length_cons, List.length_nil]; decide)) ?_; pintros; heap_step)) else if (x.getArg! 2).isAppOf ``List.nil then `(tactic| (refine Refines.litNil ?_; pintros; heap_step))
           else do
             -- the literal of the model, by its length
             let k := listLen (x.getArg! 2)
@@ -2355,7 +2404,7 @@ elab "pstep" : tactic => do
           let n := match b.consumeMData with | .letE n' _ (.bvar 0) _ _ => n' | _ => n
           nameAddr (nameStr n) (← getLCtx)
       return
-    if x.isAppOf ``ForIn.forIn then
+    if x.isAppOf ``ForIn.forIn && x.getAppNumArgs ≥ 2 then
       let t0 := x.getAppArgs[x.getAppNumArgs - 2]!
       let some (rx, _) := mbind? r | throwError "prefine: a loop the model does not have"
       unless rx.isAppOfArity ``Aeneas.Std.loop 4 do throwError "prefine: a loop the model does not have"
@@ -2367,7 +2416,7 @@ elab "pstep" : tactic => do
       let tn ← withLocalDeclD `t (← inferType t0) fun t =>
         return letNames t (mkApp2 x.appArg! (mkConst ``Unit.unit) t).headBeta
       if β.isAppOf ``Sum then
-        unless t0.isAppOf ``Prod.mk do throwError "prefine: a loop without state"
+        unless t0.isAppOfArity ``Prod.mk 4 do throwError "prefine: a loop without state"
         let I ← mkInv G.H s0 (← inferType (t0.getArg! 3)) (some (t0.getArg! 3)) sn
           (tn.filterMap fun (p, n) => if p.startsWith "2" then some ((p.drop 1).toString, n) else none)
         let fs ← facts G.H
@@ -2529,7 +2578,7 @@ elab "prefine" : tactic => do
   g.withContext do
   let G ← getR g
   let q ← whnfR G.Q
-  unless q.isAppOf ``Ok do throwError "prefine: the goal does not end in `Ok`"
+  unless q.isAppOf ``Ok && q.getAppNumArgs ≥ 3 do throwError "prefine: the goal does not end in `Ok`"
   let hto ← mkAppM ``Heap.To #[q.getArg! 0, G.H, G.H]
   let (_, g) ← (← g.assert (← mkFreshUserName `ht) hto (← mkAppOptM ``Heap.To.refl #[some (q.getArg! 0), some G.H])).intro1P
   let (_, g) ← (← g.assert (← mkFreshUserName `hQ) (← mkAppM ``FinalQ #[q]) (mkConst ``True.intro)).intro1P
@@ -2538,7 +2587,7 @@ elab "prefine" : tactic => do
   let mut had : Array Lean.Expr := #[]
   for d in ← g.withContext getLCtx do
     let t ← instantiateMVars d.type
-    if t.isAppOf ``Heap.rep && !had.contains (t.getArg! 1) then
+    if t.isAppOfArity ``Heap.rep 7 && !had.contains (t.getArg! 1) then
       had := had.push (t.getArg! 1)
       g1 := (← (← g1.assert (← mkFreshUserName `had) (← mkAppM ``Heap.Had #[t.getArg! 0, t.getArg! 1])
         (← mkAppM ``Heap.rep.dom #[.fvar d.fvarId])).intro1P).2

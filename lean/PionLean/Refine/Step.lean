@@ -272,9 +272,9 @@ elab "heap_step" : tactic => do
       let tc := t.consumeMData
       if tc.isAppOfArity ``Heap.From 3 then
         fromAll := fromAll.push (d.fvarId, d.userName, tc.getArg! 0, tc.getArg! 1, tc.getArg! 2)
-      else if tc.isAppOf ``Heap.rep then
+      else if tc.isAppOfArity ``Heap.rep 7 then
         reps := reps.push (d.fvarId, d.userName, tc.getArg! 0, tc.getArg! 1)
-      else if tc.isAppOf ``Heap.at then
+      else if tc.isAppOfArity ``Heap.at 5 then
         cells := cells.push (d.fvarId, d.userName, tc.getArg! 0, tc.getArg! 3)
       else if tc.isAppOfArity ``Heap.Has 2 then
         hass := hass.push (d.fvarId, d.userName, tc.getArg! 0, tc.getArg! 1)
@@ -284,7 +284,7 @@ elab "heap_step" : tactic => do
           tos := tos.push (d.fvarId, d.userName, tw.getArg! 0, tw.getArg! 1, tw.getArg! 2)
     return (tos, fromAll, reps, cells, hass)
   let some (h', _, S, H, _) := tos.back? | throwError "no step"
-  let some (ht, htName, _, H0, _) := tos.find? (fun (f, _, _, _, b) => b == H && f != h') | throwError "no history"
+  let some (ht, htName, htGoal, H0, _) := tos.find? (fun (f, _, _, _, b) => b == H && f != h') | throwError "no history"
   let froms := fromAll.filter fun (_, _, Hf, _, _) => Hf == H
   let reps := reps.filter fun (_, _, Hr, _) => Hr == H
   let cells := cells.filter fun (_, _, Hc, _) => Hc == H
@@ -343,7 +343,6 @@ elab "heap_step" : tactic => do
       if let some h ← mkHyp nm #[.fvar h', .fvar c, p] ``Heap.To.at_ then
         stepHyps := stepHyps.push h; old := old.push c
   lap "cells"
-  let htGoal := (tos.find? (fun (f, _, _, _, b) => b == H && f != h')).get!.2.2.1
   let some pFrom ← withMainContext (facts.from? H0 htGoal S)
     | throwError "heap_step: the step writes to cells outside the set of the goal"
   let some toHyp ← mkHyp htName #[.fvar ht, .fvar h', pFrom] ``Heap.To.step
