@@ -369,7 +369,8 @@ case "$UNAME_S:$UNAME_M" in
     # initial-exec for t_pion_tid (marking DSOs DF_STATIC_TLS, reserving the
     # module's ~140 B TLS block from glibc static TLS surplus on dlopen without
     # dynamic fallback); embedders needing unbounded dlopen dynamic TLS fallback
-    # can rebuild with PION_RT_EXTRA_CFLAGS=-DPION_TID_IE=0.
+    # can rebuild with PION_RT_EXTRA_CFLAGS=-DPION_TID_IE=0 (on x86_64, TLSDESC
+    # dynamic TLS fallback requires glibc >= 2.39, fixing BZ#31372).
     # -fcf-protection=none drops the endbr64 that Ubuntu's GCC adds to every
     # function (~1 KB): QBE objects carry no IBT/SHSTK GNU property, so a linked
     # Pion executable never runs with CET enabled and the markers are dead bytes.

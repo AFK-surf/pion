@@ -15637,6 +15637,11 @@ static void *dtsd_fallback_thread(void *arg) {
 #endif
 #endif
 
+#ifndef _WIN32
+static void *g_dtsd_imm_keep[4];
+static size_t g_dtsd_imm_keep_n;
+#endif
+
 static void test_darwin_tsd_body(int check_main_attach) {
 #ifndef _WIN32
     const int kThreads = 96;
@@ -15699,6 +15704,8 @@ static void test_darwin_tsd_body(int check_main_attach) {
     /* 2. Unattached foreign pthread calling rc_inc / rc_dec / mg_load first. */
     void *imm = test_node_new(7, NULL);
     pion_rc_immortalize(imm);
+    assert(g_dtsd_imm_keep_n < sizeof(g_dtsd_imm_keep) / sizeof(g_dtsd_imm_keep[0]));
+    g_dtsd_imm_keep[g_dtsd_imm_keep_n++] = imm;
     void *frz = test_node_new(8, NULL);
     pion_rc_freeze(frz);
     DarwinTsdForeignCtx fctx = { imm, frz, { 0x55aau, 0u } };
