@@ -1628,8 +1628,6 @@ struct LintDeclCtx {
   scopes : Array[Map[String, Int]]
   /// Conservative `EIs` bindings tracked until the end of the enclosing top-level decl.
   is_bindings : Map[String, Array[Int]]
-  /// All identifier names appearing anywhere inside the enclosing top-level decl.
-  decl_idents : Map[String, Bool]
   /// Local ID -> local IDs transitively captured by closures retained in this binding.
   mut retained_caps : Map[Int, Array[Int]]
   /// Immutable local alias `let b = a` -> canonical local ID of `a` (when `a` is non-mut).
@@ -4135,19 +4133,29 @@ fn lint_finalize_discards(
 }
 
 ///|
+fn lint_ctx_needs_decl_idents(ctx : LintDeclCtx) -> Bool {
+  for loc in ctx.locals { if !loc.exempt_unused && !loc.used && loc.is_slet { return true } }
+  false
+}
+
+///|
 fn lint_finalize_decl_locals(
   ctx : LintDeclCtx,
+  decl_idents : Map[String, Bool],
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
 ) -> Unit {
   let mut i = 0
   while i < ctx.locals.length() {
     let loc = ctx.locals[i]
+    let need_unused = !loc.exempt_unused && !loc.used
+    let need_mut = loc.is_slet && loc.is_mut && !loc.mut_needed
+    if !need_unused && !need_mut { i = i + 1; continue }
     let fidx_opt = lint_get_file_index(raw_sources, idx_cache, loc.decl_span.file)
-    if !loc.exempt_unused && !loc.used {
+    if need_unused {
       let cand = "_" + loc.name
       let edit_opt = if loc.is_slet &&
-        !ctx.decl_idents.contains(cand) &&
+        !decl_idents.contains(cand) &&
         !ctx.tc.consts.contains(cand) &&
         !ctx.tc.fns.contains(cand) {
         match fidx_opt {
@@ -4175,7 +4183,7 @@ fn lint_finalize_decl_locals(
         ),
       )
     }
-    if loc.is_slet && loc.is_mut && !loc.mut_needed {
+    if need_mut {
       let has_let_kw = match fidx_opt {
         Some(fidx) => {
           let off0 = lint_line_col_to_offset(
@@ -4224,18 +4232,6 @@ fn lint_check_fn_decl(
   bor_unsafe : Map[String, Bool],
   out : Array[Diagnostic],
 ) -> Unit {
-  let idents : Map[String, Bool] = Map([])
-  idents.set(fd.name, true)
-  let mut tpi = 0
-  while tpi < fd.type_params.length() {
-    idents.set(fd.type_params[tpi], true)
-    tpi = tpi + 1
-  }
-  lint_collect_idents_name(idents, fd.receiver_type)
-  lint_collect_idents_bounds(idents, fd.type_bounds)
-  lint_collect_idents_params(idents, fd.params)
-  lint_collect_idents_type(idents, fd.ret_ty)
-  lint_collect_idents_stmts(idents, fd.body)
   let ctx = LintDeclCtx::{
     no_caps: [],
     tc: tc,
@@ -4244,7 +4240,6 @@ fn lint_check_fn_decl(
     locals: [],
     scopes: [],
     is_bindings: Map([]),
-    decl_idents: idents,
     retained_caps: Map([]),
     alias_of: Map([]),
     closure_cap_stack: [],
@@ -4270,7 +4265,14 @@ fn lint_check_fn_decl(
   }
   lint_walk_block(ctx, fd.body)
   lint_pop_scope(ctx)
-  lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+  let idents : Map[String, Bool] = Map([])
+  if lint_ctx_needs_decl_idents(ctx) {
+    idents.set(fd.name, true)
+    for tp in fd.type_params { idents.set(tp, true) }
+    lint_collect_idents_name(idents, fd.receiver_type); lint_collect_idents_bounds(idents, fd.type_bounds)
+    lint_collect_idents_params(idents, fd.params); lint_collect_idents_type(idents, fd.ret_ty); lint_collect_idents_stmts(idents, fd.body)
+  }
+  lint_finalize_decl_locals(ctx, idents, raw_sources, idx_cache)
   lint_check_mutex_balance(tc, fd.params, fd.body, out)
   lint_check_antifootguns(tc, da, fd.params, fd.ret_ty, fd.body, out)
 }
@@ -4291,11 +4293,6 @@ fn lint_check_extern_fn_decl(
   if !ef.has_body {
     return
   }
-  let idents : Map[String, Bool] = Map([])
-  idents.set(ef.name, true)
-  lint_collect_idents_params(idents, ef.params)
-  lint_collect_idents_type(idents, ef.ret_ty)
-  lint_collect_idents_stmts(idents, ef.body)
   let ctx = LintDeclCtx::{
     no_caps: [],
     tc: tc,
@@ -4304,7 +4301,6 @@ fn lint_check_extern_fn_decl(
     locals: [],
     scopes: [],
     is_bindings: Map([]),
-    decl_idents: idents,
     retained_caps: Map([]),
     alias_of: Map([]),
     closure_cap_stack: [],
@@ -4330,7 +4326,9 @@ fn lint_check_extern_fn_decl(
   }
   lint_walk_block(ctx, ef.body)
   lint_pop_scope(ctx)
-  lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+  let idents : Map[String, Bool] = Map([])
+  if lint_ctx_needs_decl_idents(ctx) { idents.set(ef.name, true); lint_collect_idents_params(idents, ef.params); lint_collect_idents_type(idents, ef.ret_ty); lint_collect_idents_stmts(idents, ef.body) }
+  lint_finalize_decl_locals(ctx, idents, raw_sources, idx_cache)
   lint_check_mutex_balance(tc, ef.params, ef.body, out)
   lint_check_antifootguns(tc, da, ef.params, ef.ret_ty, ef.body, out)
 }
@@ -4347,10 +4345,6 @@ fn lint_check_const_decl(
   bor_unsafe : Map[String, Bool],
   out : Array[Diagnostic],
 ) -> Unit {
-  let idents : Map[String, Bool] = Map([])
-  idents.set(cd.name, true)
-  lint_collect_idents_type(idents, cd.ty)
-  lint_collect_idents_expr(idents, cd.value)
   let ctx = LintDeclCtx::{
     no_caps: [],
     tc: tc,
@@ -4359,7 +4353,6 @@ fn lint_check_const_decl(
     locals: [],
     scopes: [],
     is_bindings: Map([]),
-    decl_idents: idents,
     retained_caps: Map([]),
     alias_of: Map([]),
     closure_cap_stack: [],
@@ -4374,7 +4367,9 @@ fn lint_check_const_decl(
   lint_push_scope(ctx)
   lint_walk_expr(ctx, cd.value)
   lint_pop_scope(ctx)
-  lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+  let idents : Map[String, Bool] = Map([])
+  if lint_ctx_needs_decl_idents(ctx) { idents.set(cd.name, true); lint_collect_idents_type(idents, cd.ty); lint_collect_idents_expr(idents, cd.value) }
+  lint_finalize_decl_locals(ctx, idents, raw_sources, idx_cache)
 }
 
 ///|
@@ -4390,9 +4385,6 @@ fn lint_check_test_decl(
   bor_unsafe : Map[String, Bool],
   out : Array[Diagnostic],
 ) -> Unit {
-  let idents : Map[String, Bool] = Map([])
-  lint_collect_idents_stmts(idents, td.body)
-  lint_collect_idents_params(idents, td.params)
   let ctx = LintDeclCtx::{
     no_caps: [],
     tc: tc,
@@ -4401,7 +4393,6 @@ fn lint_check_test_decl(
     locals: [],
     scopes: [],
     is_bindings: Map([]),
-    decl_idents: idents,
     retained_caps: Map([]),
     alias_of: Map([]),
     closure_cap_stack: [],
@@ -4417,7 +4408,9 @@ fn lint_check_test_decl(
   for tp in td.params { lint_bind_local_id_ex(ctx, tp.name, false, false, true, tp.span) }
   lint_walk_block_ex(ctx, td.body, true)
   lint_pop_scope(ctx)
-  lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+  let idents : Map[String, Bool] = Map([])
+  if lint_ctx_needs_decl_idents(ctx) { lint_collect_idents_stmts(idents, td.body); lint_collect_idents_params(idents, td.params) }
+  lint_finalize_decl_locals(ctx, idents, raw_sources, idx_cache)
   lint_check_mutex_balance(tc, td.params, td.body, out)
   lint_check_antifootguns(tc, da, td.params, TyMissing(EMPTY_SPAN), td.body, out)
 }
@@ -4663,18 +4656,18 @@ pub fn lint_package_full(
               Some(ja) =>
                 match ja.default_expr {
                   Some(de) => {
-                    let idents : Map[String, Bool] = Map([])
-                    lint_collect_idents_expr(idents, de)
                     let ctx = LintDeclCtx::{
                       no_caps: [], tc: tc, has_target_rules: mut_has_target_rules,
                       check_debug_assert_in_test: in_test_file, locals: [], scopes: [],
-                      is_bindings: Map([]), decl_idents: idents, retained_caps: Map([]),
+                      is_bindings: Map([]), retained_caps: Map([]),
                       alias_of: Map([]), closure_cap_stack: [], closure_min_local_id: [],
                       discards: [], map_lengths: map_lengths, out: out, skip_type_diags: false,
                       in_binding_or: false, binding_or_unsafe: bor_unsafe,
                     }
                     lint_walk_expr(ctx, de)
-                    lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+                    let idents : Map[String, Bool] = Map([])
+                    if lint_ctx_needs_decl_idents(ctx) { lint_collect_idents_expr(idents, de) }
+                    lint_finalize_decl_locals(ctx, idents, raw_sources, idx_cache)
                   }
                   None => ()
                 }

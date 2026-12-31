@@ -1495,13 +1495,17 @@ test "apple ld repro probe and nativebin CAS with fake cc and ld" (w : World) {
       }
       let bin = d + "/bin"
       let _ = fs_mkdir_p(w, bin)
-      let fake_ld_c = d + "/fake_ld.c"
+      // Single compiled multi-dispatch binary linked as both fake-ld and fake-cc
+      // so both stay native executables (required for ccver cache tests) with one host_cc call.
+      let fake_tool_c = d + "/fake_tool.c"
       let fake_ld = bin + "/fake-ld"
-      let fake_ld_src =
+      let fake_cc = bin + "/fake-cc"
+      let fake_tool_src =
       "#include <stdio.h>\n" +
       "#include <stdlib.h>\n" +
       "#include <string.h>\n" +
-      "int main(int argc, char **argv) {\n" +
+      "#include <sys/stat.h>\n" +
+      "static int run_ld(int argc, char **argv) {\n" +
       "  const char *arg = argc > 1 ? argv[1] : \"\";\n" +
       "  const char *log = getenv(\"FAKE_LD_LOG\");\n" +
       "  if (log && log[0]) {\n" +
@@ -1524,23 +1528,11 @@ test "apple ld repro probe and nativebin CAS with fake cc and ld" (w : World) {
       "  }\n" +
       "  fprintf(stderr, \"You have not agreed to the Xcode license agreements.\\n\");\n" +
       "  return 69;\n" +
-      "}\n"
-      match fs_write(w, fake_ld_c, fake_ld_src) {
-        Ok(_) => ()
-        Err(e) => fail("write fake_ld.c failed: " + e)
-      }
-      let (rc_ld_cc, ld_cc_out) = drv_exec_env([host_cc, "-O1", fake_ld_c, "-o", fake_ld], "", 2)
-      if rc_ld_cc != 0 {
-        fail("compile fake_ld failed: " + ld_cc_out)
-      }
-      let fake_cc_c = d + "/fake_cc.c"
-      let fake_cc = bin + "/fake-cc"
-      let fake_cc_src =
-      "#include <stdio.h>\n" +
-      "#include <stdlib.h>\n" +
-      "#include <string.h>\n" +
-      "#include <sys/stat.h>\n" +
+      "}\n" +
       "int main(int argc, char **argv) {\n" +
+      "  const char *base = argc > 0 ? strrchr(argv[0], '/') : NULL;\n" +
+      "  base = base ? base + 1 : (argc > 0 ? argv[0] : \"\");\n" +
+      "  if (strcmp(base, \"fake-ld\") == 0) return run_ld(argc, argv);\n" +
       "  int i;\n" +
       "  const char *link_mode = getenv(\"FAKE_CC_LINK_MODE\");\n" +
       "  if (link_mode && strcmp(link_mode, \"1\") == 0) {\n" +
@@ -1594,13 +1586,17 @@ test "apple ld repro probe and nativebin CAS with fake cc and ld" (w : World) {
       "  }\n" +
       "  return 1;\n" +
       "}\n"
-      match fs_write(w, fake_cc_c, fake_cc_src) {
+      match fs_write(w, fake_tool_c, fake_tool_src) {
         Ok(_) => ()
-        Err(e) => fail("write fake_cc.c failed: " + e)
+        Err(e) => fail("write fake_tool.c failed: " + e)
       }
-      let (rc_cc_cc, cc_cc_out) = drv_exec_env([host_cc, "-O1", fake_cc_c, "-o", fake_cc], "", 2)
-      if rc_cc_cc != 0 {
-        fail("compile fake_cc failed: " + cc_cc_out)
+      let (rc_tool_cc, tool_cc_out) = drv_exec_env([host_cc, fake_tool_c, "-o", fake_ld], "", 2)
+      if rc_tool_cc != 0 {
+        fail("compile fake_tool failed: " + tool_cc_out)
+      }
+      let (rc_ln, ln_out) = drv_exec_env(["ln", fake_ld, fake_cc], "", 2)
+      if rc_ln != 0 {
+        fail("link fake_cc failed: " + ln_out)
       }
 
       let empty = drv_link_opts_empty()
@@ -4721,15 +4717,27 @@ test "drv_ensure_cross_simd_rt_lib skips unpinned builds and caches pinned build
       panic("host C compiler not found")
     }
     let compile_log = d + "/compile.log"
+    let stub_o = d + "/empty_stub.o"
+    let stub_c = d + "/empty_stub.c"
+    let _ = fs_write(w, stub_c, "")
+    let (rc_stub, err_stub) = drv_exec_tool(w, [real_cc, "-c", stub_c, "-o", stub_o], true)
+    if rc_stub != 0 {
+      drv_rm_rf(w, d)
+      panic("failed to compile empty stub object: " + err_stub)
+    }
     let fake_cc = bin_dir + "/cc"
     let _ = fs_write(
       w,
       fake_cc,
-      "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-c\" ]; then\n    printf 'c\\n' >> '" +
-      compile_log +
-      "'\n    break\n  fi\ndone\nexec '" +
-      real_cc +
-      "' \"$@\"\n",
+      "#!/bin/sh\nis_c=0\nis_simd=0\nout=\nprev=\nfor a in \"$@\"; do\n" +
+      "  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n" +
+      "  case \"$a\" in -c) is_c=1 ;; *pion_simd.c) is_simd=1 ;; -o?*) out=\"${a#-o}\" ;; esac\n" +
+      "  prev=\"$a\"\ndone\n" +
+      "if [ \"$is_c\" = \"1\" ]; then\n" +
+      "  printf 'c\\n' >> '" + compile_log + "'\n" +
+      "  if [ \"$is_simd\" = \"0\" ] && [ -n \"$out\" ]; then\n" +
+      "    exec cp '" + stub_o + "' \"$out\"\n" +
+      "  fi\nfi\nexec '" + real_cc + "' \"$@\"\n",
     )
     let _ = fs_chmod(w, fake_cc, 493)
     drv_setenv("CC", fake_cc)
@@ -5769,8 +5777,19 @@ test "drv_msvc_lib_tool_id caches native exe digest on disk and invalidates on c
   let _ = fs_mkdir_p(w, cache_dir)
   let is_win = (unsafe { c_cli_is_windows() }) != 0
   let tool_copy = d + (if is_win { "/llvm-lib.exe" } else { "/llvm-lib" })
-  let self_exe = drv_self_exe_path(w)
-  let self_bytes = match fs_read_bytes(w, self_exe) {
+  let mut sample_exe = drv_self_exe_path(w)
+  if !is_win {
+    let tiny_c = d + "/tiny.c"
+    let tiny_exe = d + "/tiny_exe"
+    let cc = drv_resolve_cc_driver(w, drv_host_native_target(w), false)
+    if fs_write(w, tiny_c, "int main(void) { return 0; }\n") is Ok(_) {
+      let (trc, _) = drv_exec_tool(w, [cc, tiny_c, "-o", tiny_exe], true)
+      if trc == 0 && fs_exists(w, tiny_exe) {
+        sample_exe = tiny_exe
+      }
+    }
+  }
+  let self_bytes = match fs_read_bytes(w, sample_exe) {
     Ok(b) => b
     Err(e) => {
       drv_rm_rf(w, d)
@@ -5940,14 +5959,48 @@ test "cstub: drv_finish_ws_c_sources parallel determinism and slot ordering" (w 
   let inc_dir = d + "/inc"
   let _ = fs_mkdir_p(w, src_dir)
   let _ = fs_mkdir_p(w, inc_dir)
-  let _ = fs_write(w, inc_dir + "/shared.h", "#ifndef SHARED_H\n#define SHARED_H\n#include <stdint.h>\n#include <stdio.h>\nstatic inline int64_t sh_add(int64_t x) { return x + 7; }\n#endif\n")
+  let _ = fs_write(w, inc_dir + "/shared.h", "#ifndef SHARED_H\n#define SHARED_H\nstatic inline long long sh_add(long long x) { return x + 7; }\n#endif\n")
   let srcs : Array[String] = []
   for i in 0..<12 {
     let rel = "csrc/u" + i.to_string() + ".c"
     srcs.push(rel)
-    let _ = fs_write(w, d + "/pkg/" + rel, "#include \"shared.h\"\nint64_t fn_u" + i.to_string() + "(int64_t x) { return sh_add(x) + " + i.to_string() + "; }\n")
+    let _ = fs_write(w, d + "/pkg/" + rel, "#include \"shared.h\"\nlong long fn_u" + i.to_string() + "(long long x) { return sh_add(x) + " + i.to_string() + "; }\n")
   }
   let tgt = drv_host_native_target(w)
+  let is_win = (unsafe { c_cli_is_windows() }) != 0
+  let fake_cc = d + "/fake-cc.sh"
+  if !is_win {
+    let sh = "#!/bin/sh\n" +
+      "for a in \"$@\"; do\n" +
+      "  case \"$a\" in\n" +
+      "    --version) printf 'fake clang 18.0.0\\n'; exit 0 ;;\n" +
+      "    -dumpmachine) printf 'arm64-apple-darwin\\n'; exit 0 ;;\n" +
+      "    -E) printf '#include \"...\" search starts here:\\n#include <...> search starts here:\\nEnd of search list.\\n' >&2; exit 0 ;;\n" +
+      "  esac\n" +
+      "done\n" +
+      "out='' dep='' src='' inc='' prev=''\n" +
+      "for a in \"$@\"; do\n" +
+      "  case \"$prev\" in\n" +
+      "    -o) out=\"$a\" ;;\n" +
+      "    -MF) dep=\"$a\" ;;\n" +
+      "    -c) src=\"$a\" ;;\n" +
+      "    -I) inc=\"$a\" ;;\n" +
+      "  esac\n" +
+      "  case \"$a\" in\n" +
+      "    -I?*) inc=\"${a#-I}\" ;;\n" +
+      "  esac\n" +
+      "  prev=\"$a\"\n" +
+      "done\n" +
+      "if [ -n \"$dep\" ]; then\n" +
+      "  printf '%s: %s %s/shared.h\\n' \"$out\" \"$src\" \"$inc\" > \"$dep\"\n" +
+      "fi\n" +
+      "if [ -n \"$out\" ]; then\n" +
+      "  printf 'obj:%s\\n' \"$src\" > \"$out\"\n" +
+      "fi\n" +
+      "exit 0\n"
+    let _ = fs_write(w, fake_cc, sh)
+    let _ = fs_chmod(w, fake_cc, 493)
+  }
   let run_with_jobs = fn(cas_name : String, j : Int) -> (Array[String], Array[String]) {
     let cas = d + "/" + cas_name
     let _ = fs_mkdir_p(w, cas)
@@ -5974,8 +6027,21 @@ test "cstub: drv_finish_ws_c_sources parallel determinism and slot ordering" (w 
     drv_cas_pin_close(w, pin)
     (objs, keys)
   }
-  let (objs1, keys1) = run_with_jobs("cas1", 1)
-  let (objs2, keys2) = run_with_jobs("cas2", 4)
+  let mut objs1 : Array[String] = []
+  let mut keys1 : Array[String] = []
+  let mut objs2 : Array[String] = []
+  let mut keys2 : Array[String] = []
+  nl_test_with_env(w, ["CC"], [], fn() -> Unit {
+    if !is_win {
+      drv_setenv("CC", fake_cc)
+    }
+    let (o1, k1) = run_with_jobs("cas1", 1)
+    let (o2, k2) = run_with_jobs("cas2", 4)
+    objs1 = o1
+    keys1 = k1
+    objs2 = o2
+    keys2 = k2
+  })
   drv_rm_rf(w, d)
   assert_eq(objs1.length(), 12)
   assert_eq(objs2.length(), 12)

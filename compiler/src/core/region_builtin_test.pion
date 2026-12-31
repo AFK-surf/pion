@@ -68,17 +68,53 @@ fn rb_recvs() -> Array[(String, Ty)] {
 }
 
 ///|
+/// Batched helper preserving `rb_known` semantics while avoiding quadratic
+/// diagnostic grouping: parameterless probes pack all calls into one function
+/// (avoiding O(N^2) unknown-name scans and per-call decl overhead), while
+/// parameterised method probes give each call its own function so diagnostics
+/// never share one parameter's `TypeSource`. JSON is formatted only on `E_PARSE`.
+fn rb_known_batch(groups : Array[(String, Array[String], String)]) -> Array[Array[Int]] {
+  let outs : Array[Array[Int]] = []
+  for g in groups {
+    outs.push(rb_known(g.0, g.1, g.2))
+  }
+  outs
+}
+
+///|
 /// Of `calls`, each a statement, those with no report that contains `unknown`.
-/// Each is in a function of its own: mistakes with one parameter are one report.
+/// Each is in a function of its own when `params` is non-empty: mistakes with
+/// one parameter stay separate reports without sharing one `TypeSource`.
 fn rb_known(params : String, calls : Array[String], unknown : String) -> Array[Int] {
   let src = StringBuilder::new()
   src.write_string("struct Bag { mut n : Int }\n")
-  for i, c in calls { src.write_string("fn zz_rb\{i}("); src.write_string(params); src.write_string(") -> Unit { { "); src.write_string(c); src.write_string("; () } }\n") }
-  let (_, json, ds) = check_one(src.to_string())
+  let base_line = if params == "" {
+    src.write_string("fn zz_rb() -> Unit {\n")
+    for c in calls {
+      src.write_string("{ ")
+      src.write_string(c)
+      src.write_string("; () }\n")
+    }
+    src.write_string("}\n")
+    3
+  } else {
+    for i, c in calls {
+      src.write_string("fn zz_rb\{i}(")
+      src.write_string(params)
+      src.write_string(") -> Unit { { ")
+      src.write_string(c)
+      src.write_string("; () } }\n")
+    }
+    2
+  }
+  let cr = check_source_files("testpkg", ["test.pion"], [src.to_string()])
+  let ds = cr.diagnostics
   let missing : Map[Int, Bool] = Map::new()
   for d in ds {
-    assert(d.code != "E_PARSE", json)
-    if d.message.contains(unknown) { missing.set(d.line - 2, true) }
+    if d.code == "E_PARSE" {
+      assert(false, check_result_to_json(ds))
+    }
+    if d.message.contains(unknown) { missing.set(d.line - base_line, true) }
   }
   let out : Array[Int] = []
   for i in 0..<calls.length() { if !missing.contains(i) { out.push(i) } }
@@ -89,11 +125,17 @@ fn rb_known(params : String, calls : Array[String], unknown : String) -> Array[I
 test "lock regions: every built-in method is in the table" {
   let names = rb_names()
   let missing : Array[String] = []
-  for recv in rb_recvs() {
-    let (tname, ty) = recv
+  let recvs = rb_recvs()
+  let groups : Array[(String, Array[String], String)] = []
+  for recv in recvs {
     let calls : Array[String] = []
     for m in names { calls.push("x." + m + "()") }
-    let known = rb_known("x : " + tname, calls, "unknown method")
+    groups.push(("x : " + recv.0, calls, "unknown method"))
+  }
+  let knowns = rb_known_batch(groups)
+  for ri, recv in recvs {
+    let (tname, ty) = recv
+    let known = knowns[ri]
     let mut found = 0
     for i in known {
       found = found + 1
@@ -150,10 +192,16 @@ test "lock regions: every static function of a built-in type is in the table" {
   names.push("Ok")
   names.push("Err")
   let missing : Array[String] = []
-  for q in ["Array", "FixedArray", "ImmArray", "Map", "Option", "Result", "Channel", "Mutex", "Strong", "Weak", "Bytes", "ImmBytes", "BytesView", "StringBuilder", "AtomicInt", "Ptr"] {
+  let quals = ["Array", "FixedArray", "ImmArray", "Map", "Option", "Result", "Channel", "Mutex", "Strong", "Weak", "Bytes", "ImmBytes", "BytesView", "StringBuilder", "AtomicInt", "Ptr"]
+  let groups : Array[(String, Array[String], String)] = []
+  for q in quals {
     let calls : Array[String] = []
     for m in names { calls.push(q + "::" + m + "()") }
-    for i in rb_known("", calls, if q == "Option" || q == "Result" { "has no variant" } else { "unknown static function" }) {
+    groups.push(("", calls, if q == "Option" || q == "Result" { "has no variant" } else { "unknown static function" }))
+  }
+  let knowns = rb_known_batch(groups)
+  for qi, q in quals {
+    for i in knowns[qi] {
       if reg_builtin_static(q, names[i]) is RbUnknown { missing.push(q + "::" + names[i]) }
     }
   }

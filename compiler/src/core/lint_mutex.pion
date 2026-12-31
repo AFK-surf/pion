@@ -254,7 +254,8 @@ fn lm_walk_expr(ctx : LmCtx, st : LmState, e : Expr) -> Unit {
     }
     EMethodCall(obj, m, args, sp) => {
       lm_walk_expr(ctx, st, obj)
-      match lm_mutex_key(ctx, obj) {
+      let mtx_opt = if lm_is_mutex_method(m) { lm_mutex_key(ctx, obj) } else { None }
+      match mtx_opt {
         Some((key, _)) if m == "with_lock" || m == "update" || m == "replace_with" => {
           lm_take(ctx, st, key, m + "(...)", sp)
           for a in args {
@@ -395,8 +396,10 @@ fn lm_walk_expr(ctx : LmCtx, st : LmState, e : Expr) -> Unit {
 /// A block's own `let`s go out of scope at its end: outer bindings of the same
 /// names get their tracking back.
 fn lm_walk_block(ctx : LmCtx, st : LmState, stmts : Array[Stmt]) -> Unit {
-  let g0 = st.guards.copy()
-  let d0 = st.dead.copy()
+  let has_g0 = st.guards.length() > 0
+  let has_d0 = st.dead.length() > 0
+  let g0 = if has_g0 { st.guards.copy() } else { Map([]) }
+  let d0 = if has_d0 { st.dead.copy() } else { Map([]) }
   let names : Array[String] = []
   for s in stmts {
     match s {
@@ -408,15 +411,21 @@ fn lm_walk_block(ctx : LmCtx, st : LmState, stmts : Array[Stmt]) -> Unit {
       lm_walk_stmt(ctx, st, s)
     }
   }
-  for n in names {
-    lm_unbind(st, n)
-    match g0.get(n) {
-      Some(k) => st.guards.set(n, k)
-      None => ()
-    }
-    match d0.get(n) {
-      Some(k) => st.dead.set(n, k)
-      None => ()
+  if names.length() > 0 && (has_g0 || has_d0 || st.guards.length() > 0 || st.dead.length() > 0) {
+    for n in names {
+      lm_unbind(st, n)
+      if has_g0 {
+        match g0.get(n) {
+          Some(k) => st.guards.set(n, k)
+          None => ()
+        }
+      }
+      if has_d0 {
+        match d0.get(n) {
+          Some(k) => st.dead.set(n, k)
+          None => ()
+        }
+      }
     }
   }
 }
@@ -531,8 +540,116 @@ fn lm_walk_stmt(ctx : LmCtx, st : LmState, s : Stmt) -> Unit {
 }
 
 ///|
+fn lm_is_mutex_method(m : String) -> Bool {
+  m == "lock" || m == "unlock" || m == "with_lock" || m == "update" || m == "replace" || m == "replace_with"
+}
+
+///|
+fn lm_exprs_have_mutex_op(tc : TypeChecker, es : Array[Expr]) -> Bool {
+  for e in es {
+    if lm_expr_have_mutex_op(tc, e) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn lm_expr_have_mutex_op(tc : TypeChecker, e : Expr) -> Bool {
+  match e {
+    EMethodCall(obj, m, args, _) => {
+      if lm_is_mutex_method(m) && (tc_expr_ty_get(tc, expr_span(obj)) is Some(TMutex(_))) {
+        return true
+      }
+      lm_expr_have_mutex_op(tc, obj) || lm_exprs_have_mutex_op(tc, args)
+    }
+    EClosure(_, _, body, _) | EBlock(body, _) => lm_stmts_have_mutex_op(tc, body)
+    ETry(x, _) | EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) =>
+      lm_expr_have_mutex_op(tc, x)
+    EIf(cond, then_s, else_opt, _) => {
+      if lm_expr_have_mutex_op(tc, cond) || lm_stmts_have_mutex_op(tc, then_s) {
+        return true
+      }
+      match else_opt {
+        Some(ee) => lm_expr_have_mutex_op(tc, ee)
+        None => false
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      if lm_expr_have_mutex_op(tc, scrut) {
+        return true
+      }
+      for arm in arms {
+        match arm.guard_expr {
+          Some(ge) => if lm_expr_have_mutex_op(tc, ge) { return true }
+          None => ()
+        }
+        if lm_expr_have_mutex_op(tc, arm.body) {
+          return true
+        }
+      }
+      false
+    }
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => lm_exprs_have_mutex_op(tc, xs)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+      lm_expr_have_mutex_op(tc, l) || lm_expr_have_mutex_op(tc, r)
+    ECall(callee, xs, _) => lm_expr_have_mutex_op(tc, callee) || lm_exprs_have_mutex_op(tc, xs)
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => if lm_expr_have_mutex_op(tc, b) { return true }
+        None => ()
+      }
+      for f in fields {
+        if lm_expr_have_mutex_op(tc, f.value) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn lm_stmt_have_mutex_op(tc : TypeChecker, s : Stmt) -> Bool {
+  match s {
+    SSkipped(_) => false
+    SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) | SExpr(init, _) => lm_expr_have_mutex_op(tc, init)
+    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) | SDebugAssert(lhs, rhs, _) =>
+      lm_expr_have_mutex_op(tc, lhs) || lm_expr_have_mutex_op(tc, rhs)
+    SGuard(cond, body, _) | SWhile(cond, body, _) =>
+      lm_expr_have_mutex_op(tc, cond) || lm_stmts_have_mutex_op(tc, body)
+    SBenchLoop(body, _) => lm_stmts_have_mutex_op(tc, body)
+    SFor(init, cond, step, body, _) =>
+      lm_stmt_have_mutex_op(tc, init) || lm_expr_have_mutex_op(tc, cond) || lm_stmt_have_mutex_op(tc, step) || lm_stmts_have_mutex_op(tc, body)
+    SForRange(_, a, b, _, body, _) =>
+      lm_expr_have_mutex_op(tc, a) || lm_expr_have_mutex_op(tc, b) || lm_stmts_have_mutex_op(tc, body)
+    SForIn(_, _, e, body, _) => lm_expr_have_mutex_op(tc, e) || lm_stmts_have_mutex_op(tc, body)
+    SReturn(v, _) =>
+      match v {
+        Some(x) => lm_expr_have_mutex_op(tc, x)
+        None => false
+      }
+    SBreak(_) | SContinue(_) => false
+  }
+}
+
+///|
+fn lm_stmts_have_mutex_op(tc : TypeChecker, stmts : Array[Stmt]) -> Bool {
+  for s in stmts {
+    if lm_stmt_have_mutex_op(tc, s) {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// Entry point: lints one function / method / test body.
 fn lint_check_mutex_balance(tc : TypeChecker, params : Array[Param], body : Array[Stmt], out : Array[Diagnostic]) -> Unit {
+  if !lm_stmts_have_mutex_op(tc, body) {
+    return
+  }
   let st = LmState::{ held: [], guards: Map([]), dead: Map([]), live: true }
   lm_walk_closure(LmCtx::{ tc, out, loops: [] }, st, params, body, "")
 }
