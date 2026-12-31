@@ -285,7 +285,7 @@ typedef struct PionTlSlot { uint64_t val; uint64_t st; } PionTlSlot;
  * _tlv_get_addr preserves x1..x15 and is non-null; Linux x86_64 uses TLSDESC),
  * split MT-only RC slow bodies out of pion_rc_inc/dec, hoist the slab class
  * computation before the MT check, and pass the resolved PionThreadTLS*
- * through single-body destroy/mask/alloc/box/map_try_get helpers to eliminate
+ * through single-body destroy/mask/alloc/box helpers to eliminate
  * redundant g_pion_mt loads, immortal checks on owned objects, and repeated
  * TLS lookups without growing libpionrt. */
 #ifndef PION_CTX_OPT
@@ -914,8 +914,8 @@ PION_HOT uint64_t pion_cur_tid(void) {
 /* For a library that lets a task go on at another thread (SPEC §4.2): the thread
  * takes the task's own tid while it runs the task, and its own back with 0. It
  * has no #thread_local slots meanwhile, as in its teardown: their objects are
- * its own. The map hint goes too, on both threads: the map it names may be freed
- * at the other one. The slab stays. */
+ * its own. The map hint is single-threaded only, so MT switches never touch it.
+ * The slab stays. */
 PION_MINSIZE void pion_rc_set_tid(uint64_t tid) {
     if (!atomic_load_explicit(&g_pion_mt, memory_order_relaxed)) return;
     PionThreadTLS *tls = pion_tls_mt();
@@ -923,7 +923,6 @@ PION_MINSIZE void pion_rc_set_tid(uint64_t tid) {
     int task = tid != 0u;
     if (!task) tid = ed->tid;
     else if (tid - 2u > 0x7FFFFFFDu) PION_FAIL(rc_owner); /* never tid 1 */
-    tls->map_hint.map = NULL;
     pion_set_cur_tid(tls, (uint32_t)tid);
     tls->tl = task ? (PionTlSlot *)(uintptr_t)1u : ed->tl;
     tls->tl_cap = task ? 0u : ed->tl_cap;
@@ -3388,10 +3387,6 @@ static PION_NOINLINE PION_MINSIZE PION_SEC_BASE void pion_destroy_free_slow(Pion
 #endif
 }
 
-static inline PionMapHint *pion_map_hint_tls(int mt) {
-    return __builtin_expect(!mt, 1) ? &g_main_tls.map_hint : &PION_TLS_HOT()->map_hint;
-}
-
 #if defined(__linux__) && defined(__x86_64__) && PION_USE_SLAB && !defined(PION_PROF) && !defined(PION_NO_DESTROY_LEAF)
 #define PION_DESTROY_LEAF 1
 #endif
@@ -3469,15 +3464,11 @@ static inline void pion_slab_free_main(PionHeader *hdr, uint16_t flags) {
 }
 
 static PION_NOINLINE PION_HOT void pion_destroy_full(PionHeader *hdr, void *obj, int mt) {
-    if (__builtin_expect(mt && obj == PION_TLS_HOT()->map_hint.key, 0)) {
-        PION_TLS_HOT()->map_hint.map = NULL;
-    }
 #else
 static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
     int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
-    PionMapHint *mh = pion_map_hint_tls(mt);
-    if (__builtin_expect(obj == mh->key, 0)) {
-        mh->map = NULL;
+    if (__builtin_expect(!mt && obj == g_main_tls.map_hint.key, 0)) {
+        g_main_tls.map_hint.map = NULL;
     }
 #endif
     PionDropFn drop = hdr->drop_fn;
@@ -3615,9 +3606,6 @@ static PION_NOINLINE PION_HOT void pion_rc_dec_mt_zero(PionHeader *hdr, void *ob
     PionSlabTLS *s = tls->slab;
     if (__builtin_expect(!hdr->drop_fn && (flags & PION_FLAG_SLAB) != 0 && s != NULL &&
                          atomic_load_explicit(&s->trim_pending, memory_order_relaxed) == 0u, 1)) {
-        if (__builtin_expect(obj == tls->map_hint.key, 0)) {
-            tls->map_hint.map = NULL;
-        }
         uint32_t cls = (uint32_t)((flags >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
         pion_slab_set_next(hdr, s->local_free[cls]);
         s->local_free[cls] = hdr;
@@ -3677,9 +3665,6 @@ static PION_NOINLINE PION_HOT void pion_rc_dec_mt_zero(void *obj) {
     PionSlabTLS *s = tls->slab;
     if (__builtin_expect(!hdr->drop_fn && (flags & PION_FLAG_SLAB) != 0 && s != NULL &&
                          atomic_load_explicit(&s->trim_pending, memory_order_relaxed) == 0u, 1)) {
-        if (__builtin_expect(obj == tls->map_hint.key, 0)) {
-            tls->map_hint.map = NULL;
-        }
         uint32_t cls = (uint32_t)((flags >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
         pion_slab_set_next(hdr, s->local_free[cls]);
         s->local_free[cls] = hdr;
@@ -3821,9 +3806,6 @@ static PION_NOINLINE PION_HOT void pion_rc_dec_mt(void *obj) {
             PionSlabTLS *s = tls->slab;
             if (__builtin_expect(!hdr->drop_fn && (flags & PION_FLAG_SLAB) != 0 && s != NULL &&
                                  atomic_load_explicit(&s->trim_pending, memory_order_relaxed) == 0u, 1)) {
-                if (__builtin_expect(obj == tls->map_hint.key, 0)) {
-                    tls->map_hint.map = NULL;
-                }
                 uint32_t cls = (uint32_t)((flags >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
                 pion_slab_set_next(hdr, s->local_free[cls]);
                 s->local_free[cls] = hdr;
@@ -6623,7 +6605,6 @@ static PION_NOINLINE PION_MINSIZE void pion_arr_drop_mt(PionArray *a) {
             pion_rc_dec(e);
         }
     }
-    tls->map_hint.map = NULL;
 }
 #endif
 
@@ -7104,7 +7085,9 @@ PION_MINSIZE void pion_arr_sort_str(void *a_ptr) {
  * 5. String-Keyed Hash Map (Open Addressing, 64-bit Block Hash)
  * ============================================================================ */
 
-static uint64_t g_pion_hash_seeds[2];
+static uint64_t g_pion_hash_seeds[2] = { 0x517cc1b727220a95ULL, 0x9e3779b97f4a7c15ULL };
+
+typedef struct { PionMapEntry *entry; uint64_t hash; } PionMapSlot;
 
 static inline uint64_t pion_wymix(uint64_t a, uint64_t b) {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -7138,15 +7121,17 @@ static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(voi
 #endif
 #endif
     }
-    g_pion_hash_seeds[0] = s0;
-    g_pion_hash_seeds[1] = pion_wymix(s0 ^ 0x9e3779b97f4a7c15ULL, 0x9e3779b97f4a7c15ULL);
+    uint64_t c = 0x9e3779b97f4a7c15ULL;
+    uint64_t s1 = pion_wymix(s0 + c, c) ^ c;
+    g_pion_hash_seeds[0] = s1;
+    g_pion_hash_seeds[1] = pion_wymix(s1, c) ^ c;
 }
 #endif
 
-/* Single caller (pion_map_find_slot): always inlined there. */
+/* Single caller (pion_map_find_core): always inlined there. */
 static inline uint64_t pion_hash_bytes(const unsigned char *p, size_t len, uint64_t s1, uint64_t s2) {
     size_t orig_len = len;
-    uint64_t h = s1 ^ ((uint64_t)orig_len * 0x9e3779b97f4a7c15ULL);
+    uint64_t h = s1 ^ ((uint64_t)orig_len * (s1 | 1ULL));
     uint64_t tail = 0;
     if (__builtin_expect(len <= 16, 1)) {
         if (len > 8) {
@@ -7170,16 +7155,12 @@ static inline uint64_t pion_hash_bytes(const unsigned char *p, size_t len, uint6
         memcpy(&lo, p, 4);
         memcpy(&hi, p + len - 4, 4);
         tail = (uint64_t)lo | ((uint64_t)hi << 32);
-    } else if (len >= 2) {
-        uint16_t w2;
-        memcpy(&w2, p, 2);
-        tail = (uint64_t)w2 | ((uint64_t)p[len - 1] << 16);
-    } else if (len == 1) {
-        tail = (uint64_t)p[0];
+    } else if (len != 0) {
+        tail = (uint64_t)p[0] | ((uint64_t)p[len >> 1] << 8) | ((uint64_t)p[len - 1] << 16);
     }
 mix_tail:
     h = pion_wymix(tail ^ s1, h ^ s2);
-    h = pion_wymix(h ^ (uint64_t)orig_len, s2 ^ 0x94d049bb133111ebULL);
+    h = pion_wymix(h ^ (uint64_t)orig_len, s1 ^ ((s2 << 13) | (s2 >> 51)));
     if (!h) h = 1;
     return h;
 }
@@ -7188,73 +7169,93 @@ mix_tail:
  * Caller must ensure m->cap > 0, m->entries != NULL, and (m->key_is_int || k || data).
  * A String key is k (data == NULL) or the bytes (data, len); a non-NULL k also matches
  * a stored key by identity before its bytes are compared. Integer keys use k only. */
-/* Compact inline byte equality for pion_map_find_slot so it stays a pure leaf
- * function (no callee-saved spills or calls) while still comparing 8 bytes at a
- * time with an overlapping tail for keys >= 8 bytes. */
+/* Compact inline byte equality so pion_map_find_core stays a pure leaf function
+ * (no callee-saved spills or calls) while comparing 8 bytes at a time with an
+ * overlapping tail for keys >= 8 bytes. */
 static inline int32_t pion_map_bytes_eq(const char *a, const char *b, size_t n) {
-    size_t orig = n;
-    while (n >= 8) {
-        uint64_t a0, b0;
-        memcpy(&a0, a, 8);
-        memcpy(&b0, b, 8);
-        if (a0 != b0) return 0;
-        a += 8;
-        b += 8;
-        n -= 8;
+    if (__builtin_expect(n >= 8, 1)) {
+        const char *ea = a + n - 8;
+        const char *eb = b + n - 8;
+        while (a < ea) {
+            uint64_t a0, b0;
+            memcpy(&a0, a, 8);
+            memcpy(&b0, b, 8);
+            if (a0 != b0) return 0;
+            a += 8;
+            b += 8;
+        }
+        uint64_t a1, b1;
+        memcpy(&a1, ea, 8);
+        memcpy(&b1, eb, 8);
+        return a1 == b1;
     }
-    if (n == 0) return 1;
-    if (orig >= 8) {
-        uint64_t a0, b0;
-        memcpy(&a0, a + n - 8, 8);
-        memcpy(&b0, b + n - 8, 8);
-        return a0 == b0;
-    }
-    do {
+    while (n--) {
         if (*a++ != *b++) return 0;
-    } while (--n);
+    }
     return 1;
 }
 
-typedef struct { PionMapEntry *entry; uint64_t hash; } PionMapSlot;
-
-static PION_NOINLINE PION_HOT PionMapSlot pion_map_find_slot(
-    const PionMap *m, const void *k, const char *data, int64_t len) {
-    uint64_t mask = (uint64_t)(m->cap - 1);
-    PionMapEntry *entries = m->entries;
-    uint64_t s1 = g_pion_hash_seeds[0] ^ 0x517cc1b727220a95ULL;
-    uint64_t s2 = g_pion_hash_seeds[1] ^ 0x9e3779b97f4a7c15ULL;
+/* Single-body leaf lookup + probe shared by try_get, set, remove, and scalar_entry.
+ * Returns PionMapSlot by value (keeps callers free of &sl stack canaries):
+ * - len >= 0 (set/remove/scalar_entry): returns {entry, hash} (matching slot or empty slot).
+ * - len < 0  (try_get): writes *out = e->val on hit if out != NULL and returns {(PionMapEntry*)found, h};
+ *            len == -1 (ST) also updates g_main_tls.map_hint, len == -2 (MT) skips it. */
+static PION_NOINLINE PION_HOT PionMapSlot pion_map_find_core(
+    const PionMap *m, const void *k, const char *data, int64_t len, int64_t *out) {
+    int64_t mode = len;
+    PionMapEntry *e;
+    uint64_t h;
+    int32_t found = 0;
     if (__builtin_expect(m->key_is_int, 0)) {
         uint64_t x = (uint64_t)(uintptr_t)k;
-        uint64_t h = pion_wymix(x ^ s1, s2);
+        h = pion_wymix(x ^ g_pion_hash_seeds[0], g_pion_hash_seeds[1]);
         if (!h) h = 1;
-        PionMapEntry *end = entries + m->cap;
-        PionMapEntry *e = entries + (h & mask);
+        PionMapEntry *entries = m->entries;
+        uint64_t cap = (uint64_t)m->cap;
+        PionMapEntry *end = entries + cap;
+        e = entries + (h & (cap - 1));
         for (;;) {
-            if (e->hash == 0 || e->key == (const PionString *)k) return (PionMapSlot){ e, h };
+            if (e->hash == 0) break;
+            if (e->key == (const PionString *)k) { found = 1; break; }
+            if (__builtin_expect(++e == end, 0)) e = entries;
+        }
+    } else {
+        if (!data) {
+            data = ((const PionString *)k)->data;
+            len = ((const PionString *)k)->len;
+        }
+        h = pion_hash_bytes((const unsigned char *)data, (size_t)len,
+                            g_pion_hash_seeds[0], g_pion_hash_seeds[1]);
+        PionMapEntry *entries = m->entries;
+        uint64_t cap = (uint64_t)m->cap;
+        PionMapEntry *end = entries + cap;
+        e = entries + (h & (cap - 1));
+        for (;;) {
+            uint64_t eh = e->hash;
+            if (eh == 0) break;
+            if (eh == h && (e->key == (const PionString *)k ||
+                       (e->key->len == len && pion_map_bytes_eq(e->key->data, data, (size_t)len)))) {
+                found = 1;
+                break;
+            }
             if (__builtin_expect(++e == end, 0)) e = entries;
         }
     }
-    if (!data) {
-        data = ((const PionString *)k)->data;
-        len = ((const PionString *)k)->len;
+    if (mode >= 0) return (PionMapSlot){ e, h };
+    if (mode == -1) {
+        PionMapHint *mh = &g_main_tls.map_hint;
+        mh->map = m;
+        mh->key = k;
+        mh->entry = e;
+        mh->hash = h;
     }
-    uint64_t h = pion_hash_bytes((const unsigned char *)data, (size_t)len, s1, s2);
-    PionMapEntry *end = entries + m->cap;
-    PionMapEntry *e = entries + (h & mask);
-    for (;;) {
-        uint64_t eh = e->hash;
-        if (eh == 0) return (PionMapSlot){ e, h };
-        if (eh == h && (e->key == (const PionString *)k ||
-                   (e->key->len == len && pion_map_bytes_eq(e->key->data, data, (size_t)len)))) {
-            return (PionMapSlot){ e, h };
-        }
-        if (__builtin_expect(++e == end, 0)) e = entries;
-    }
+    if (found && out) *out = e->val;
+    return (PionMapSlot){ (PionMapEntry *)(uintptr_t)(uint32_t)found, h };
 }
 
 static inline PionMapEntry *pion_map_find_key(
     const PionMap *m, const void *k, const char *data, int64_t len, uint64_t *out_h) {
-    PionMapSlot sl = pion_map_find_slot(m, k, data, len);
+    PionMapSlot sl = pion_map_find_core(m, k, data, len, NULL);
     if (out_h) *out_h = sl.hash;
     return sl.entry;
 }
@@ -7262,9 +7263,8 @@ static inline PionMapEntry *pion_map_find_key(
 #define pion_map_find(m, k, out_h) pion_map_find_key((m), (k), NULL, 0, (out_h))
 
 static PION_NOINLINE PION_MINSIZE void pion_map_hint_invalidate(const PionMap *m) {
-    PionMapHint *mh = __builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)
-        ? &g_main_tls.map_hint : &pion_tls_raw()->map_hint;
-    if (mh->map == m) {
+    PionMapHint *mh = &g_main_tls.map_hint;
+    if (!atomic_load_explicit(&g_pion_mt, memory_order_relaxed) && mh->map == m) {
         mh->map = NULL;
     }
 }
@@ -7335,10 +7335,10 @@ PION_HOT void pion_map_set(void *m_ptr, void *key_str, int64_t val) {
     PionString *k = (PionString *)key_str;
     if (__builtin_expect(!m || (!m->key_is_int && !k), 0)) PION_FAIL(map_null);
     int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
-    PionMapHint *mh = pion_map_hint_tls(mt);
+    PionMapHint *mh = &g_main_tls.map_hint;
     PionMapEntry *e;
     uint64_t h;
-    if (__builtin_expect(mh->map == m && mh->key == k, 1)) {
+    if (__builtin_expect(!mt && mh->map == m && mh->key == k, 1)) {
         e = (PionMapEntry *)mh->entry;
         if (__builtin_expect(e->hash != 0, 1)) {
             goto update_existing;
@@ -7368,7 +7368,7 @@ PION_HOT void pion_map_set(void *m_ptr, void *key_str, int64_t val) {
         return;
     }
 insert_new:
-    if (mh->map == m) {
+    if (!mt && mh->map == m) {
         mh->map = NULL;
     }
     if (!m->key_is_int) {
@@ -7391,8 +7391,8 @@ insert_new:
  * otherwise touched, or NULL (the caller then inserts with pion_map_set). */
 PION_HOT int64_t *pion_map_scalar_entry(PionMap *m, const char *data, int64_t len, PionString *whole) {
     if (!m || !m->cap) return NULL;
-    PionMapEntry *e = pion_map_find_key(m, whole, whole ? NULL : data, len, NULL);
-    return e->hash ? &e->val : NULL;
+    PionMapSlot sl = pion_map_find_core(m, whole, whole ? NULL : data, whole ? 0 : len, NULL);
+    return sl.entry->hash ? &sl.entry->val : NULL;
 }
 
 PION_NOINLINE PION_HOT int32_t pion_map_try_get(void *m_ptr, void *key_str, int64_t *out_val) {
@@ -7400,43 +7400,16 @@ PION_NOINLINE PION_HOT int32_t pion_map_try_get(void *m_ptr, void *key_str, int6
     PionString *k = (PionString *)key_str;
     if (__builtin_expect(!m || (!m->key_is_int && !k) || m->len == 0, 0)) return 0;
     int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
-#if PION_CTX_OPT
-    PionThreadTLS *tls = __builtin_expect(!mt, 1) ? &g_main_tls : PION_TLS_HOT();
-    PionMapHint *mh = &tls->map_hint;
-#else
-    PionMapHint *mh = pion_map_hint_tls(mt);
-#endif
+    if (__builtin_expect(mt, 0)) {
+        return (int32_t)(uintptr_t)pion_map_find_core(m, k, NULL, -2, out_val).entry;
+    }
+    PionMapHint *mh = &g_main_tls.map_hint;
     if (__builtin_expect(mh->map == m && mh->key == k &&
                          ((PionMapEntry *)mh->entry)->hash != 0, 0)) {
         if (out_val) *out_val = ((PionMapEntry *)mh->entry)->val;
         return 1;
     }
-    uint64_t h;
-    PionMapEntry *e = pion_map_find(m, k, &h);
-    int can_hint = !mt;
-    if (!can_hint) {
-#if PION_CTX_OPT
-        uint32_t tid = tls->tid;
-#else
-        uint32_t tid = PION_TLS_HOT()->tid;
-#endif
-        if (tid != 0u && pion_hdr(m)->owner_tid == tid) {
-            can_hint = m->key_is_int ||
-                       pion_hdr(k)->owner_tid == tid ||
-                       PION_HDR_IMMORTAL(pion_hdr(k));
-        }
-    }
-    if (__builtin_expect(can_hint, 1)) {
-        mh->map = m;
-        mh->key = k;
-        mh->entry = e;
-        mh->hash = h;
-    }
-    if (e->hash != 0) {
-        if (out_val) *out_val = e->val;
-        return 1;
-    }
-    return 0;
+    return (int32_t)(uintptr_t)pion_map_find_core(m, k, NULL, -1, out_val).entry;
 }
 
 PION_HOT int32_t pion_map_has(void *m_ptr, void *key_str) {
