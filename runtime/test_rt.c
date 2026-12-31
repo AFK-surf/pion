@@ -2484,6 +2484,68 @@ static void *tl_handoff_thread(void *arg) {
 }
 #endif
 
+/* `--st-handoff-tid`: ST inc/dec/cur_tid on thread M must not leave t_pion_tid = 1
+ * cached across sequential handoff when thread R calls pion_enter_mt() and claims tid 1. */
+#ifndef _WIN32
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int r_entered;
+    int m_checked;
+    void *obj;
+} StHandoffTidCtx;
+
+static void *st_handoff_tid_r(void *arg) {
+    StHandoffTidCtx *c = (StHandoffTidCtx *)arg;
+    pion_enter_mt();
+    assert(pion_cur_tid() == 1u);
+    pthread_mutex_lock(&c->mu);
+    c->r_entered = 1;
+    pthread_cond_broadcast(&c->cv);
+    while (!c->m_checked) {
+        pthread_cond_wait(&c->cv, &c->mu);
+    }
+    pthread_mutex_unlock(&c->mu);
+    pion_rc_dec(c->obj);
+    return NULL;
+}
+#endif
+
+static int test_st_handoff_no_stale_tid1(void) {
+#ifndef _WIN32
+    void *o = pion_alloc(16, 0, NULL);
+    pion_rc_inc(o);
+    pion_rc_dec(o);
+    assert(pion_cur_tid() == 1u);
+    pion_rc_inc_mask(&o, 1u);
+    pion_rc_dec_mask(&o, 1u);
+    StHandoffTidCtx c;
+    assert(pthread_mutex_init(&c.mu, NULL) == 0);
+    assert(pthread_cond_init(&c.cv, NULL) == 0);
+    c.r_entered = 0;
+    c.m_checked = 0;
+    c.obj = o;
+    pthread_t th;
+    assert(pthread_create(&th, NULL, st_handoff_tid_r, &c) == 0);
+    pthread_mutex_lock(&c.mu);
+    while (!c.r_entered) {
+        pthread_cond_wait(&c.cv, &c.mu);
+    }
+    pthread_mutex_unlock(&c.mu);
+    uint64_t m_tid = pion_cur_tid();
+    pthread_mutex_lock(&c.mu);
+    c.m_checked = 1;
+    pthread_cond_broadcast(&c.cv);
+    pthread_mutex_unlock(&c.mu);
+    assert(pthread_join(th, NULL) == 0);
+    pthread_cond_destroy(&c.cv);
+    pthread_mutex_destroy(&c.mu);
+    assert(m_tid != 1u && m_tid >= 2u && m_tid <= 0x7FFFFFFFu);
+#endif
+    printf("[PASS] st_handoff_no_stale_tid1\n");
+    return 0;
+}
+
 /* `--tl-seq-handoff`: ST objects handed from the main thread to one worker
  * stay valid when the worker uses #thread_local and enters MT. */
 static int test_tl_seq_handoff(void) {
@@ -14841,10 +14903,11 @@ static void queue_rc_owner_cross_thread(void) {
 #endif
     /* Verify ST sequential handoff and MT tid-1 owner reads succeed in a fresh ST child. */
     rt_queue_child("--mg-load-st-handoff", NULL, NULL);
+    rt_queue_child("--st-handoff-tid", NULL, NULL);
 }
 
 static void test_child_checks(const char *argv0) {
-    size_t want = 34;
+    size_t want = 35;
     queue_rc_owner_cross_thread();
 #if PION_TEST_CTX_OPT
     want += 4; /* limit_mask_wrap_{st,mt}, limit_mask_underflow_{st,mt} */
@@ -16959,6 +17022,114 @@ static void doorbell_stress_trimmer(void *arg) {
     while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
         pion_rt_trim();
     }
+}
+
+
+/* Deterministic (zero-sleep) regression: in MT mode pion_destroy_tls must not
+ * return a parent slab slot to local_free before its drop finishes, otherwise
+ * a concurrent pion_rt_trim() flushing local_free can overwrite or unmap the
+ * live parent payload (e.g. an array's length field) while children drop. */
+#ifndef _WIN32
+typedef struct {
+    volatile int64_t len;
+    volatile uint64_t canary;
+    void *children[4];
+} P0TrimParent;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int step;
+    _Atomic int child_drops;
+} P0TrimCtx;
+
+static P0TrimCtx g_p0_trim_ctx;
+
+static void p0_trim_wait(int req_step) {
+    pthread_mutex_lock(&g_p0_trim_ctx.mu);
+    g_p0_trim_ctx.step = req_step;
+    pthread_cond_broadcast(&g_p0_trim_ctx.cv);
+    while (g_p0_trim_ctx.step == req_step) {
+        pthread_cond_wait(&g_p0_trim_ctx.cv, &g_p0_trim_ctx.mu);
+    }
+    pthread_mutex_unlock(&g_p0_trim_ctx.mu);
+}
+
+static void p0_trim_child_drop(void *obj) {
+    (void)obj;
+    int idx = atomic_fetch_add_explicit(&g_p0_trim_ctx.child_drops, 1, memory_order_relaxed);
+    if (idx == 0) {
+        p0_trim_wait(1);
+    }
+}
+
+static void p0_trim_parent_drop(void *obj) {
+    P0TrimParent *p = (P0TrimParent *)obj;
+    uint32_t own = pion_hdr_owner(p);
+    for (int64_t i = 0; i < p->len; i++) {
+        assert(p->len == 4 && p->canary == 0x504152454e543031ULL);
+        assert(pion_hdr_owner(p) == own);
+        pion_rc_dec(p->children[i]);
+        if (i == 0) {
+            p0_trim_wait(3);
+        }
+    }
+    assert(p->len == 4 && p->canary == 0x504152454e543031ULL);
+    assert(pion_hdr_owner(p) == own);
+}
+
+static void *p0_trim_trimmer(void *arg) {
+    (void)arg;
+    for (int s = 1; s <= 3; s += 2) {
+        pthread_mutex_lock(&g_p0_trim_ctx.mu);
+        while (g_p0_trim_ctx.step != s && g_p0_trim_ctx.step != 99) {
+            pthread_cond_wait(&g_p0_trim_ctx.cv, &g_p0_trim_ctx.mu);
+        }
+        int cur = g_p0_trim_ctx.step;
+        pthread_mutex_unlock(&g_p0_trim_ctx.mu);
+        if (cur == 99) break;
+        pion_rt_trim();
+        pthread_mutex_lock(&g_p0_trim_ctx.mu);
+        g_p0_trim_ctx.step = s + 1;
+        pthread_cond_broadcast(&g_p0_trim_ctx.cv);
+        pthread_mutex_unlock(&g_p0_trim_ctx.mu);
+    }
+    return NULL;
+}
+
+static void *p0_trim_worker(void *arg) {
+    (void)arg;
+    P0TrimParent *p = (P0TrimParent *)pion_alloc(sizeof(P0TrimParent), 0, (PionDropFn)p0_trim_parent_drop);
+    p->len = 4;
+    p->canary = 0x504152454e543031ULL;
+    for (int i = 0; i < 4; i++) {
+        p->children[i] = pion_alloc(16, 0, (PionDropFn)p0_trim_child_drop);
+    }
+    pion_rc_dec(p);
+    assert(atomic_load_explicit(&g_p0_trim_ctx.child_drops, memory_order_relaxed) == 4);
+    return NULL;
+}
+#endif
+
+static void test_mt_parent_drop_concurrent_trim(void) {
+#ifndef _WIN32
+    assert(pthread_mutex_init(&g_p0_trim_ctx.mu, NULL) == 0);
+    assert(pthread_cond_init(&g_p0_trim_ctx.cv, NULL) == 0);
+    g_p0_trim_ctx.step = 0;
+    atomic_store_explicit(&g_p0_trim_ctx.child_drops, 0, memory_order_relaxed);
+    pthread_t th_t, th_w;
+    assert(pthread_create(&th_t, NULL, p0_trim_trimmer, NULL) == 0);
+    assert(pthread_create(&th_w, NULL, p0_trim_worker, NULL) == 0);
+    assert(pthread_join(th_w, NULL) == 0);
+    pthread_mutex_lock(&g_p0_trim_ctx.mu);
+    g_p0_trim_ctx.step = 99;
+    pthread_cond_broadcast(&g_p0_trim_ctx.cv);
+    pthread_mutex_unlock(&g_p0_trim_ctx.mu);
+    assert(pthread_join(th_t, NULL) == 0);
+    pthread_cond_destroy(&g_p0_trim_ctx.cv);
+    pthread_mutex_destroy(&g_p0_trim_ctx.mu);
+#endif
+    printf("[PASS] mt_parent_drop_concurrent_trim\n");
 }
 
 static void test_mt_doorbell_concurrent_trim_stress(void) {
@@ -20009,6 +20180,8 @@ int main(int argc, char **argv) {
             return test_mt_switch();
         } else if (strcmp(argv[i], "--tl-seq-handoff") == 0) {
             return test_tl_seq_handoff();
+        } else if (strcmp(argv[i], "--st-handoff-tid") == 0) {
+            return test_st_handoff_no_stale_tid1();
         } else if (strcmp(argv[i], "--tl-owner-exit") == 0) {
             return test_tl_owner_exit(0);
         } else if (strcmp(argv[i], "--tl-mt-first-exit") == 0) {
@@ -20238,6 +20411,7 @@ int main(int argc, char **argv) {
     test_auto_trim_live_heap_geometric_backoff();
     test_mt_main_thread_doorbell_flush();
     test_mt_doorbell_concurrent_trim_stress();
+    test_mt_parent_drop_concurrent_trim();
     test_mt_trim_unlocked_syscalls_stress();
     test_mt_slab_trim_adversarial_stress();
     test_budget_counters_stub();
