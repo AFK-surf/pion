@@ -9485,7 +9485,7 @@ static void test_cli_parallel_helpers(void) {
     assert(pion_cli_pid_alive((int64_t)1 << 40) == 0);
 
 #ifndef _WIN32
-    assert(pion_cli_getppid() > 0);
+    assert(pion_cli_getppid() >= (getpid() == 1 ? 0 : 1));
     /* Verify pion_cli_pid_alive reports 0 for a reaped child PID. */
     pid_t dead_pid = fork();
     assert(dead_pid >= 0);
@@ -9497,6 +9497,31 @@ static void test_cli_parallel_helpers(void) {
     assert(pion_cli_pid_alive((int64_t)dead_pid) == 0);
 
 #if defined(__APPLE__) || defined(__linux__)
+    assert(pion_cli_watch_parent(0) == -1);
+    assert(pion_cli_watch_parent(-1) == -1);
+    {
+        pid_t expected_parent = getpid();
+        fflush(stdout);
+        pid_t p1 = fork();
+        assert(p1 >= 0);
+        if (p1 == 0) {
+            int32_t rc = pion_cli_watch_parent(1);
+#ifdef __linux__
+            if (expected_parent == 1) _exit(rc == 0 ? 0 : 9);
+            _exit(rc == -1 ? 8 : 10);
+#else
+            (void)expected_parent;
+            _exit(rc == -1 ? 0 : 9);
+#endif
+        }
+        assert(waitpid(p1, &st, 0) == p1);
+#ifdef __linux__
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == (expected_parent == 1 ? 0 : 1));
+#else
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+#endif
+    }
+
     /* Verify pion_cli_watch_parent terminates a child when its parent dies. */
     fflush(stdout);
     int pfd[2];

@@ -1032,6 +1032,11 @@ fn drv_fork_slice_cap(req : Int, host_cpus : Int, rss_mb : Int64, avail_mb : Int
 }
 
 ///|
+fn drv_ws_slice_worker_err(rc : Int) -> String {
+  if rc >= 128 { "slice worker failed (signal " + (rc - 128).to_string() + ")" } else if rc > 0 { "slice worker failed (exit " + rc.to_string() + ")" } else { "slice worker failed" }
+}
+
+///|
 /// Emits each wave of units, then the last unit. `join(lo, hi, tell)` collects what
 /// the units of a wave requested, which the next ones need. Up to `concurrency`
 /// processes, this one included, take a wave's units from its pipe, heaviest first,
@@ -1212,7 +1217,12 @@ fn drv_ws_run_slices(
     }
   }
   if err == "" { accept(lo, match reuse(lo) { Some(part) => Ok(part); None => run(lo) }) }
-  for pid in pids { if (unsafe { c_cli_wait_worker(pid) }) != 0 && err == "" { err = "ERR\nslice worker failed" } }
+  let mut fail_rc = 0
+  for pid in pids {
+    let rc = unsafe { c_cli_wait_worker(pid) }
+    if rc != 0 && fail_rc <= 0 { fail_rc = rc }
+  }
+  if fail_rc != 0 && (err == "" || err == "ERR\nslice worker failed") { err = "ERR\n" + drv_ws_slice_worker_err(fail_rc) }
   for done in dones { unsafe { c_cli_fd_close(done) } }
   if pids.length() > 0 { for si in 0..<lo { let _ = fs_remove(world, drv_ws_requests_path(result_prefix, si)) } }
   if err != "" {
