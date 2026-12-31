@@ -1362,13 +1362,7 @@ new_found += [x for x in core_ds if x.get("code") in NEW_RULES]
 for label, rc, text in extra_res:
     rel = os.path.relpath(label, root) if label.startswith(root) else label
     ds = load_diags(rel, rc, text)
-    # Temporarily exempt L_MANUAL_SEARCH_LOOP on tools/qbe_tv until a follow-up PR updates
-    # tools/qbe_tv/src/validate.pion:contains_int and its Lean proofs (other 21 rules remain locked).
-    new_found += [
-        x for x in ds
-        if x.get("code") in NEW_RULES
-        and not (rel == "tools/qbe_tv" and x.get("code") == "L_MANUAL_SEARCH_LOOP")
-    ]
+    new_found += [x for x in ds if x.get("code") in NEW_RULES]
 
 if found:
     for x in found:

@@ -19,7 +19,10 @@ theorem _root_.Px.qbe_tv.term_succ.ref {H : Heap} {t : _root_.qbe_tv.Term} {k : 
   unfold _root_.qbe_tv.term_succ Px.qbe_tv.term_succ; prefine
 theorem _root_.Px.qbe_tv.contains_int.ref {H : Heap} {F_xs : Locs} {xs : (Pion.Array Aeneas.Std.I32)} {xs' : _} {x : Aeneas.Std.I32} (h_xs : H.rep F_xs xs xs')  :
     Refines Γ H (_root_.qbe_tv.contains_int xs x) (Px.qbe_tv.contains_int xs' x) (Ok .none .none H) := by
-  unfold _root_.qbe_tv.contains_int Px.qbe_tv.contains_int; prefine
+  unfold Px.qbe_tv.contains_int Rt.Array.contains
+  refine Refines.loadP h_xs fun hl => ?_
+  rw [contains_int_eq_any hl]
+  exact Refines.ret (Ok.plain Heap.To.refl rfl)
 theorem _root_.Px.qbe_tv.iota.ref {H : Heap} {n : Aeneas.Std.I32}   :
     Refines Γ H (_root_.qbe_tv.iota n) (Px.qbe_tv.iota n) (Ok .none .none H) := by
   unfold _root_.qbe_tv.iota Px.qbe_tv.iota; prefine

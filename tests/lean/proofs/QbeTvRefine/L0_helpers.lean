@@ -133,4 +133,87 @@ theorem push_loop_eq_extend {α : Type} {n : Aeneas.Std.I32} {src out : Pion.Arr
   push_loop_state_eq_extend (fun a : Pion.Array α => a) (fun _ a => a)
     (fun _ _ => rfl) (fun _ _ _ => rfl) (fun _ => rfl) hlen
 
+theorem contains_int_loop0_eq_any_aux
+    {n : Aeneas.Std.I32} {xs : Pion.Array Aeneas.Std.I32} {x : Aeneas.Std.I32}
+    (hlen : xs.val.length = n.val.toNat) (hn : n.val ≤ 2147483647) :
+    ∀ (k : Nat) (i : Aeneas.Std.I32),
+      0 ≤ i.val → i.val ≤ n.val → n.val.toNat - i.val.toNat = k →
+      _root_.qbe_tv.contains_int_loop0 n xs x i =
+        Aeneas.Std.Result.ok
+          (if (xs.val.drop i.val.toNat).any (fun y => Rt.eq y x) then .inl true else .inr n)
+  | 0, i, hi0, hi, hk => by
+    unfold _root_.qbe_tv.contains_int_loop0
+    rw [Aeneas.Std.loop]
+    unfold _root_.qbe_tv.contains_int_loop0.body
+    have heq : i = n := by
+      apply Aeneas.Std.IScalar.eq_of_val_eq
+      omega
+    have hnotlt : ¬ (i < n) := by
+      intro h
+      have hv : i.val < n.val := h
+      omega
+    subst heq
+    simp only [hnotlt, ↓reduceIte, Aeneas.Std.bind_ok]
+    have hd : xs.val.drop i.val.toNat = [] := by
+      rw [← hlen]
+      simp
+    simp only [hd, List.any_nil, Bool.false_eq_true, ↓reduceIte]
+  | k + 1, i, hi0, hi, hk => by
+    unfold _root_.qbe_tv.contains_int_loop0
+    rw [Aeneas.Std.loop]
+    unfold _root_.qbe_tv.contains_int_loop0.body
+    have hlt : i < n := by
+      change i.val < n.val
+      omega
+    have hin : i.val.toNat < xs.val.length := by omega
+    have hin' : 0 ≤ i.val ∧ i.val < (xs.val.length : Int) := ⟨hi0, by omega⟩
+    have hget_ok : Pion.Array.get xs i = Aeneas.Std.Result.ok (xs.val[i.val.toNat]'hin) := by
+      simp only [Pion.Array.get, Pion.listGet, Pion.inBounds, dite_eq_left hin']
+      rfl
+    have hadd_val : (Pion.I32.add i 1#i32).val = i.val + 1 := by
+      simp only [Pion.I32.add, Aeneas.Std.I32.wrapping_add_val_eq]
+      have h1 : (1#i32 : Aeneas.Std.I32).val = 1 := by decide
+      rw [h1]
+      rw [show (2 ^ 32 : Nat) = 4294967296 from by decide]
+      have hbmod : Int.bmod (i.val + 1) 4294967296 = i.val + 1 := by
+        rw [Int.bmod, show (i.val + 1) % (↑(4294967296 : Nat) : Int) = i.val + 1 from
+          Int.emod_eq_of_lt (by omega) (by omega)]
+        omega
+      exact hbmod
+    simp only [hlt, ↓reduceIte, hget_ok, Aeneas.Std.bind_ok]
+    rw [List.drop_eq_getElem_cons hin, List.any_cons]
+    by_cases hy : xs.val[i.val.toNat]'hin = x
+    · have heq : Rt.eq x x = true := (Rt.eq_iff _ _).mpr rfl
+      simp only [hy, heq, Bool.true_or, ↓reduceIte, Aeneas.Std.bind_ok]
+    · have hne : Rt.eq (xs.val[i.val.toNat]'hin) x = false :=
+        Bool.eq_false_iff.mpr (mt (Rt.eq_iff _ _).mp hy)
+      simp only [hy, hne, Bool.false_or, ↓reduceIte, Aeneas.Std.bind_ok]
+      have ih := contains_int_loop0_eq_any_aux (n := n) (xs := xs) (x := x)
+        hlen hn k (Pion.I32.add i 1#i32) (by omega) (by omega) (by omega)
+      unfold _root_.qbe_tv.contains_int_loop0 _root_.qbe_tv.contains_int_loop0.body at ih
+      rw [ih, hadd_val]
+      have hnext : (i.val + 1).toNat = i.val.toNat + 1 := by omega
+      rw [hnext]
+
+theorem contains_int_eq_any {xs : Pion.Array Aeneas.Std.I32} {x : Aeneas.Std.I32}
+    (hl : xs.val.length ≤ Rt.maxLen) :
+    _root_.qbe_tv.contains_int xs x =
+      Aeneas.Std.Result.ok (xs.val.any (fun y => Rt.eq y x)) := by
+  unfold _root_.qbe_tv.contains_int
+  have hle : xs.val.length ≤ 2147483647 := by
+    unfold Rt.maxLen at hl
+    omega
+  have hlen : Pion.Array.length xs = Aeneas.Std.Result.ok
+      (Aeneas.Std.I32.ofIntCore xs.val.length ⟨by simp, by simp; omega⟩) := by
+    simp only [Pion.Array.length, Pion.lengthOf, dite_eq_left hle]
+  have hval : (Aeneas.Std.I32.ofIntCore xs.val.length
+      ⟨by simp, by simp; omega⟩).val = (xs.val.length : Int) :=
+    Aeneas.Std.I32.ofInt_val_eq _
+  have h0 : (0#i32 : Aeneas.Std.I32).val = 0 := by decide
+  simp only [hlen, Aeneas.Std.bind_ok]
+  rw [contains_int_loop0_eq_any_aux (xs := xs) (x := x)
+    (by omega) (by omega) xs.val.length 0#i32 (by omega) (by omega) (by omega)]
+  simp only [h0, Int.toNat_zero, List.drop_zero, Aeneas.Std.bind_ok]
+  cases xs.val.any (fun y => Rt.eq y x) <;> rfl
+
 end QbeTvRef
