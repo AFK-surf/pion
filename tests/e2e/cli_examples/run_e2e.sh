@@ -108,6 +108,7 @@ NEW_RULES = {
     "L_SLICE_EQ_ALLOC", "L_PUSH_LOOP_EXTEND", "L_INDEX_OF_CONTAINS",
     "L_MAP_CONTAINS_THEN_GET", "L_RAW_HEX_PUSH", "L_MAP_GET_IS_SOME",
     "L_TO_BYTES_ALLOC", "L_IF_ELSE_LITERAL_CHAIN", "L_DUP_LITERAL_PREDICATE",
+    "L_MANUAL_SEARCH_LOOP",
 }
 env = os.environ.copy()
 env["PION_SRC"] = root
@@ -134,6 +135,6 @@ for rel in (
     hits = [x for x in diags if x.get("code") in NEW_RULES]
     if hits:
         sys.exit(f"FAIL: {len(hits)} new-rule lint hit(s) in {rel}: {hits[:5]}")
-print("[PASS] cli_examples lint: 0 hits across 21 new rules in 8 online targets")
+print("[PASS] cli_examples lint: 0 hits across 22 new rules in 8 online targets")
 PYEOF
 echo "[PASS] cli examples (examples/relman + relcore, examples/cli-guide)"

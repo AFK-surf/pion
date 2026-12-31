@@ -4124,7 +4124,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Nothing is cached: every run translates again.
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 42 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
+- Built-in independent linter enforcing 43 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
@@ -4304,12 +4304,16 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_IF_ELSE_LITERAL_CHAIN` (no edit): flags `>= 5` consecutive direct `if` / `else if` branches — or adjacent diverging `if` statements (unconditionally exiting via `return`/`break`/`continue`, diverging block, two-branch `if`/`else`, or non-empty `match`, never loops) optionally ending in a matching `if`/`else if` chain — comparing the same pure non-`#thread_local` identifier or field path (or the same `2..=3` distinct subjects combined with `&&`, order-independent, once per branch, including `||` combinations of tuples over the same subject set) against compile-time literals (including `||` combinations) whose checked types are `match`-supported.
     Supported types are `Int`, `Int64`, `UInt`, `UInt64`, `Int8`, `Char`, and `String` (excluding `Byte`, `Float`, `Double`, `Bool`, `StrView`, custom `Eq`, named constants, `EPath`, `EIndex`, calls, `!=`, ranges, and `else { if ... }`).
     Applies to all files including `*_test.pion` and `test`/`bench` blocks; rewrite as `match` (or `match (a, b)` / `match (a, b, c)`).
-  - `L_DUP_LITERAL_PREDICATE` (no edit): flags a maximal pure `||` string-equality chain on one non-`#thread_local` `String` path matching a same-package non-test 1-parameter `(String) -> Bool` pure predicate (`||` chain or single-subject `match`) with `>= 6` distinct string literals, skipping self, `test` blocks, shadowed predicate names, and cross-file standalone predicate definitions (while still flagging same-file duplicates and inline copies).
+  - `L_DUP_LITERAL_PREDICATE` (no edit): flags a maximal pure `||` string-equality chain on one non-`#thread_local` `String` path matching a same-package non-test 1-parameter `(String) -> Bool` pure predicate (`||` chain or single-subject `match`, positional non-`mut`/non-`move`/default-free) with `>= 6` distinct string literals, skipping self, `test` blocks, shadowed predicate names, and cross-file standalone predicate definitions (while still flagging same-file duplicates in either `||`/`match` order and inline copies).
+    Also flags any inline chain with no existing helper repeated across `>= 3` distinct non-test functions/methods in the same package.
+  - `L_MANUAL_SEARCH_LOOP` (no edit): flags pure full-range membership search loops on built-in `Array`/`FixedArray`/`ImmArray` (`for x in arr`, `for i in 0..<n`, `while i < n` with `return true`/`false` or `let mut found = false; ... found = true; break`;
+    use `arr.contains(target)`) and length-guarded byte/code-unit prefix or suffix loops on `String`/`StrView` with a `String` pattern (using `.code_unit_at`, `s[i]`, or a visible unshadowed same-package 2-argument pure wrapper;
+    use `s.starts_with(pre)` / `s.ends_with(suf)`).
   - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
       `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
-  - Executable `before`/`after` examples for all 42 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 43 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 #### 5.6.1 Unsafe migration and audit
 
