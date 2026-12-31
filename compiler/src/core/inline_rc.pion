@@ -433,11 +433,6 @@ fn irc_is_load_tmp_at(t : String, eq_pos : Int) -> Bool {
 }
 
 ///|
-fn irc_is_alloc_op(op : String) -> Bool {
-  op == "alloc4" || op == "alloc8" || op == "alloc16"
-}
-
-///|
 fn irc_is_nonneg_int_lit_range(s : String, lo : Int, hi : Int) -> Bool {
   if hi <= lo {
     return false
@@ -5490,58 +5485,6 @@ fn irc_cancel_xblock_candidates(
 }
 
 ///|
-fn irc_cancel_xblock_rc_code(
-  fn_lines : Array[String],
-  code : Array[String],
-  disable_mask : Int,
-  safe_info : IrcSafeInfo,
-  cfg : IrcCfg,
-) -> (Array[String], Array[String], Bool) {
-  let deleted = irc_cancel_xblock_rc_dels(code, disable_mask, safe_info, cfg)
-  if deleted.length() == 0 {
-    return (fn_lines, code, false)
-  }
-  let n = fn_lines.length()
-  let res : Array[String] = []
-  let res_code : Array[String] = []
-  let mut k = 0
-  while k < n {
-    if !deleted[k] {
-      res.push(fn_lines[k])
-      res_code.push(code[k])
-    }
-    k = k + 1
-  }
-  (res, res_code, true)
-}
-
-///|
-fn irc_empty_cfg() -> IrcCfg {
-  IrcCfg::{
-    blk_starts: [],
-    blk_ends: [],
-    has_phi: [],
-    pred_count: [],
-    term_idx: [],
-    term_kind: [],
-    term_cond: [],
-    term_b1: [],
-    term_b2: [],
-    succ_off: [],
-    succ_dst: [],
-    disable_cfg: false,
-  }
-}
-
-///|
-struct IrcCleanupResult {
-  lines : Array[String]
-  code : Array[String]
-  cfg : IrcCfg
-  has_cfg : Bool
-}
-
-///|
 struct IrcSpanCleanupResult {
   raw_starts : Array[Int]
   raw_ends : Array[Int]
@@ -6131,224 +6074,6 @@ fn irc_scan_rc_zero_and_seed(code : Array[String]) -> (Bool, Bool, Bool) {
 }
 
 ///|
-fn irc_scan_has_rc_zero(code : Array[String]) -> (Bool, Bool) {
-  let mut has_rc = false
-  let mut has_rc_zero = false
-  let mut i = 0
-  while i < code.length() {
-    let ct = code[i]
-    if ct.length() >= 14 && ct.code_unit_at(0) == 99 && irc_starts_with(ct, "call $pion_rc_") {
-      has_rc = true
-      if !has_rc_zero && irc_match_rc_call(ct) != 0 && irc_rc_arg_is_zero(ct) {
-        has_rc_zero = true
-      }
-    }
-    i = i + 1
-  }
-  (has_rc, has_rc_zero)
-}
-
-///|
-fn irc_collect_immortal_dels(
-  lines : Array[String],
-  code : Array[String],
-  raw_has_hash : Bool,
-  immortal_regs : Map[String, Bool],
-) -> Array[Int] {
-  let del_idxs : Array[Int] = []
-  let mut i = 0
-  while i < code.length() {
-    let ct = code[i]
-    if ct.length() >= 20 && ct.code_unit_at(0) == 99 {
-      let t = if raw_has_hash &&
-        lines[i].contains("#") &&
-        !irc_is_ps_only_comment_range(lines[i], 0, lines[i].length()) {
-        irc_trim(lines[i])
-      } else {
-        ct
-      }
-      let kind = irc_match_rc_call(t)
-      if kind != 0 {
-        let arg = irc_extract_rc_arg(t)
-        if arg == "0" ||
-          (irc_is_valid_qbe_val(arg) && irc_is_immortal_arg(arg, immortal_regs)) {
-          del_idxs.push(i)
-        }
-      }
-    }
-    i = i + 1
-  }
-  del_idxs
-}
-
-///|
-fn irc_filter_deleted_lines(
-  lines : Array[String],
-  code : Array[String],
-  del_idxs : Array[Int],
-) -> (Array[String], Array[String]) {
-  let res_lines : Array[String] = []
-  let res_code : Array[String] = []
-  let mut di = 0
-  let mut k = 0
-  while k < lines.length() {
-    if di < del_idxs.length() && del_idxs[di] == k {
-      di = di + 1
-    } else {
-      res_lines.push(lines[k])
-      res_code.push(code[k])
-    }
-    k = k + 1
-  }
-  (res_lines, res_code)
-}
-
-///|
-/// Clean up RC calls in a function body, returning the updated lines, code, and
-/// CFG (if built and still valid). Keeps `cur_code`/`cur_lines` scans in
-/// immutable-parameter helpers so borrowed-read RC elision removes per-line RC.
-fn irc_cleanup_fn_body_with_code(
-  fn_hdr : String,
-  fn_lines : Array[String],
-  fn_code : Array[String],
-  raw_has_hash : Bool,
-  disable_mask : Int,
-) -> IrcCleanupResult {
-  let mut cur_lines = fn_lines
-  let mut cur_code = fn_code
-  let mut cur_cfg = irc_empty_cfg()
-  let mut has_cfg = false
-  let mut has_safe = false
-  let mut cur_safe = IrcSafeInfo::{
-    def_count: Map::new(),
-    names: irc_empty_lhs_names(),
-    valid_rc_objs: Map::new(),
-    safe_addrs: Map::new(),
-  }
-
-  let (has_inc, has_dec) = irc_scan_has_inc_dec(cur_code)
-  let allow_safe_load = (disable_mask & 4) == 0
-  if has_inc && has_dec {
-    let mut same_del = false
-    if irc_has_candidate_pair_code(cur_code) {
-      if allow_safe_load {
-        cur_safe = irc_collect_safe_load_info_code(fn_hdr, cur_code)
-      }
-      has_safe = true
-      cur_cfg = irc_build_cfg_code(cur_code)
-      has_cfg = true
-      let (next_lines, next_code, did_del) = irc_cancel_same_block_rc_code(
-        cur_lines,
-        cur_code,
-        disable_mask,
-        cur_safe,
-        cur_cfg,
-      )
-      if did_del {
-        cur_lines = next_lines
-        cur_code = next_code
-        has_cfg = false
-        has_safe = false
-        same_del = true
-      }
-    }
-    if (disable_mask & 128) == 0 && cur_code.length() > 0 {
-      let (x_has_inc, x_has_dec) = if same_del {
-        irc_scan_has_inc_dec(cur_code)
-      } else {
-        (true, true)
-      }
-      if x_has_inc && x_has_dec {
-        if !has_cfg {
-          cur_cfg = irc_build_cfg_code(cur_code)
-          has_cfg = true
-        }
-        if !cur_cfg.disable_cfg && cur_cfg.blk_starts.length() >= 2 {
-          if !has_safe {
-            if allow_safe_load {
-              cur_safe = irc_collect_safe_load_info_code(fn_hdr, cur_code)
-            } else {
-              cur_safe = IrcSafeInfo::{
-                def_count: Map::new(),
-                names: irc_empty_lhs_names(),
-                valid_rc_objs: Map::new(),
-                safe_addrs: Map::new(),
-              }
-            }
-            has_safe = true
-          }
-          let (x_lines, x_code, x_del) = irc_cancel_xblock_rc_code(
-            cur_lines,
-            cur_code,
-            disable_mask,
-            cur_safe,
-            cur_cfg,
-          )
-          if x_del {
-            cur_lines = x_lines
-            cur_code = x_code
-            has_cfg = false
-          }
-        }
-      }
-    }
-  }
-
-  let (has_rc, has_rc_zero) = irc_scan_has_rc_zero(cur_code)
-  if !has_rc {
-    return IrcCleanupResult::{
-      lines: cur_lines,
-      code: cur_code,
-      cfg: cur_cfg,
-      has_cfg: has_cfg,
-    }
-  }
-
-  let immortal_regs = irc_collect_immortal_regs_code(fn_hdr, cur_code)
-  if immortal_regs.length() == 0 && !has_rc_zero {
-    return IrcCleanupResult::{
-      lines: cur_lines,
-      code: cur_code,
-      cfg: cur_cfg,
-      has_cfg: has_cfg,
-    }
-  }
-
-  let del_idxs = irc_collect_immortal_dels(cur_lines, cur_code, raw_has_hash, immortal_regs)
-  if del_idxs.length() == 0 {
-    return IrcCleanupResult::{
-      lines: cur_lines,
-      code: cur_code,
-      cfg: cur_cfg,
-      has_cfg: has_cfg,
-    }
-  }
-  let (res_lines, res_code) = irc_filter_deleted_lines(cur_lines, cur_code, del_idxs)
-  IrcCleanupResult::{
-    lines: res_lines,
-    code: res_code,
-    cfg: cur_cfg,
-    has_cfg: false,
-  }
-}
-
-///|
-fn irc_cleanup_fn_body_ex(
-  fn_hdr : String,
-  fn_lines : Array[String],
-  raw_has_hash : Bool,
-  disable_mask : Int,
-) -> IrcCleanupResult {
-  irc_cleanup_fn_body_with_code(
-    fn_hdr,
-    fn_lines,
-    irc_strip_lines(fn_lines, raw_has_hash),
-    raw_has_hash,
-    disable_mask,
-  )
-}
-
-///|
 /// Extract a QBE global symbol starting at `$` at `s[pos]`: either `$"..."`
 /// (quote/escape-aware) or `$[A-Za-z0-9._$]+`. Returns `""` if invalid.
 fn irc_extract_global_sym(s : String, pos : Int, end : Int) -> String {
@@ -6839,23 +6564,6 @@ fn irc_within_inline_budget_fast(
   let est_blk = nblk + prologue + 5L * ninc + 6L * ndec + 2L * nss
   let est_tmp = ntmp + prologue + 10L * (ninc + ndec) + 3L * nss
   est_blk <= limit && est_tmp <= limit && est_blk * est_tmp <= limit
-}
-
-///|
-fn irc_within_inline_budget_mask_code(
-  fn_hdr : String,
-  code : Array[String],
-  expand_mask : Array[Bool],
-) -> Bool {
-  let mut sel = 0
-  let mut i = 0
-  while i < expand_mask.length() {
-    if expand_mask[i] {
-      sel = sel + 1
-    }
-    i = i + 1
-  }
-  irc_within_inline_budget_fast(fn_hdr, code, expand_mask, sel)
 }
 
 ///|
@@ -7355,16 +7063,6 @@ fn irc_expand_fn_body_mask_spans(
 }
 
 ///|
-fn irc_emit_lines(lines : Array[String], out : StringBuilder) -> Unit {
-  let mut k = 0
-  while k < lines.length() {
-    out.write_string(lines[k])
-    out.write_char('\n')
-    k = k + 1
-  }
-}
-
-///|
 fn irc_push_sb_lines(sb : StringBuilder, out_lines : Array[String]) -> Unit {
   let s = sb.to_string()
   let mut st = 0
@@ -7696,7 +7394,7 @@ fn irc_analyze_fn_body_code(
 ///    without line splitting or Map allocation (in `do_inline` mode, non-RC
 ///    functions containing `call` are lightly scanned for loop-callee propagation
 ///    while still emitted verbatim).
-/// 2. Functions with `$pion_rc_` always run `irc_cleanup_fn_body_ex` (0 code bloat).
+/// 2. Functions with `$pion_rc_` always run `irc_cleanup_fn_body_spans` (0 code bloat).
 /// 3. In `do_inline` mode, remaining RC calls are selectively expanded for:
 ///    - small hot SCCs (`<= 12` blocks) and compact inner loops inside larger SCCs
 ///      (`<= 8` blocks and `<= 40` eff_insts), capped at 6 sites in large functions (`eff_insts > 128`),

@@ -525,7 +525,6 @@ compiler/
       lean_sem.pion        # translation of functions and constants to `PionM` (§3.5)
       lean_sem_split.pion  # splits definitions too long for one `do` of Lean (§3.5)
       lean_sem_types.pion  # translation of types and their `Codec`s (§3.5)
-      mutarg.pion          # codegen lowering of `mut self` receivers to in-out places
       qbe.pion             # QBE IL emitter (arm64_apple & amd64_sysv)
       *_p<N>.pion          # `sig`/`types`/`wasm`/`qbe.pion` continued: split at `///|` blocks so the parallel build compiles each as its own unit
       cas.pion             # Global CAS hashing & LRU cache manager
