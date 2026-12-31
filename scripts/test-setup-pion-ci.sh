@@ -4332,17 +4332,34 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             ("drop-testres", "false"),
             ("drop-reachfp", "false"),
             ("drop-cstub", "false"),
+            ("require-save", "false"),
         ):
             blk = act_inputs.partition(f"\n  {in_name}:\n")[2]
             check(f"contract.action.default.{in_name}", re.match(rf'(?:    .*\n)*?    default: "{want_def}"\n', blk), in_name)
         git_step = act.partition("    - name: Restore Pion git dependency cache\n")[2].partition("\n    - name:")[0]
         check("contract.action.git_restore_if", "if: inputs.mode == 'restore' && steps.keys.outputs.git-cache == 'true'" in git_step, git_step)
-        save_cas_step = act.partition("    - name: Save Pion CAS\n")[2]
+        save_cas_step = act.partition("    - name: Save Pion CAS\n")[2].partition("\n    - name:")[0]
         check(
             "contract.action.save_cas_excludes_git",
             "!${{ steps.plan.outputs.cas-dir }}/git" in save_cas_step
             and "!${{ steps.plan.outputs.cas-dir }}/git/**" in save_cas_step,
             save_cas_step,
+        )
+        check(
+            "contract.action.save_cas_id",
+            "      id: save-cas\n" in save_cas_step and "      continue-on-error: true\n" in save_cas_step,
+            save_cas_step,
+        )
+        verify_save_step = act.partition("    - name: Verify required CAS save\n")[2].partition("\n    - name:")[0]
+        verify_run = verify_save_step.partition("      run: |\n")[2]
+        check(
+            "contract.action.verify_required_cas_save",
+            bool(verify_save_step)
+            and "if: inputs.mode == 'save' && inputs.require-save == 'true' && steps.plan.outputs.save-cas == 'true' && steps.save-cas.outcome != 'success'" in verify_save_step
+            and "PION_SETUP_CAS_KEY: ${{ steps.plan.outputs.cas-key }}" in verify_save_step
+            and "$PION_SETUP_CAS_KEY" in verify_run
+            and "${{" not in verify_run,
+            verify_save_step,
         )
         # `actions/cache` hashes the lines of `path` into the version of an entry: a restore that names others than the save never hits,
         # though the key is there.
@@ -4373,6 +4390,7 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             ("PION_SETUP_IN_DROP_TESTRES", "drop-testres"),
             ("PION_SETUP_IN_DROP_REACHFP", "drop-reachfp"),
             ("PION_SETUP_IN_DROP_CSTUB", "drop-cstub"),
+            ("PION_SETUP_IN_REQUIRE_SAVE", "require-save"),
         ):
             check(f"contract.action.save_env.{in_key}", f"{env_key}: ${{{{ inputs.{in_key} }}}}" in save_step, save_step)
 
@@ -4512,6 +4530,85 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
         check("prewarm.rejects_non_sha_rev", r_bad_rev.proc.returncode == 1 and "40-hex" in r_bad_rev.log, r_bad_rev.log)
         r_conflict = restore(tmp, ws, {"pion-rev": rev_new, "pion-id": rev_old, "cc": "none"})
         check("prewarm.rejects_conflicting_id_rev", r_conflict.proc.returncode == 1 and "conflicts" in r_conflict.log, r_conflict.log)
+
+        # 12g. `require-save: true` fails on any non-hit skip instead of reporting green
+        r_rs_bud, _, _ = restore_for_save(os.path.join(tmp, "s12-rs-bud"), pionc=old_pionc)
+        s_rs_bud = Run(tmp, "save", save_env(r_rs_bud, PION_SETUP_NOW="1150"), {"require-save": "true"})
+        check(
+            "require_save.budget_skip_fails",
+            s_rs_bud.proc.returncode != 0
+            and "::error title=setup-pion::require-save=true" in s_rs_bud.log
+            and s_rs_bud.out.get("save-cas") == "false"
+            and "budget" in s_rs_bud.out.get("skip-reason", ""),
+            (s_rs_bud.proc.returncode, s_rs_bud.out, s_rs_bud.log),
+        )
+        r_rs_pr, _, _ = restore_for_save(os.path.join(tmp, "s12-rs-pr"), pionc=old_pionc)
+        s_rs_pr = Run(tmp, "save", save_env(r_rs_pr, GITHUB_REF="refs/pull/42/merge"), {"require-save": "true"})
+        check(
+            "require_save.pr_ref_skip_fails",
+            s_rs_pr.proc.returncode != 0
+            and "::error title=setup-pion::require-save=true" in s_rs_pr.log
+            and s_rs_pr.out.get("save-cas") == "false",
+            (s_rs_pr.proc.returncode, s_rs_pr.out, s_rs_pr.log),
+        )
+        r_rs_sd, _, _ = restore_for_save(os.path.join(tmp, "s12-rs-sd"), pionc=old_pionc)
+        s_rs_sd = Run(tmp, "save", save_env(r_rs_sd), {"drop-cstub": "true", "require-save": "true"})
+        check(
+            "require_save.strict_drop_fails",
+            s_rs_sd.proc.returncode != 0
+            and "::error title=setup-pion::require-save=true" in s_rs_sd.log
+            and s_rs_sd.out.get("save-cas") == "false"
+            and "--drop-cstub" in s_rs_sd.out.get("skip-reason", ""),
+            (s_rs_sd.proc.returncode, s_rs_sd.out, s_rs_sd.log),
+        )
+        _, cas_rs_ng, git_rs_ng = restore_for_save(os.path.join(tmp, "s12-rs-ng"), pionc=old_pionc)
+        r_rs_ng = restore(tmp, ws, {"pionc": old_pionc, "cas-dir": cas_rs_ng, "git-dir": git_rs_ng, "cc": "none", "git-cache": "false"})
+        s_rs_ng = Run(tmp, "save", save_env(r_rs_ng), {"require-save": "true"})
+        check(
+            "require_save.nested_git_fails",
+            s_rs_ng.proc.returncode != 0
+            and "::error title=setup-pion::require-save=true" in s_rs_ng.log
+            and s_rs_ng.out.get("save-cas") == "false"
+            and "nested git/" in s_rs_ng.out.get("skip-reason", ""),
+            (s_rs_ng.proc.returncode, s_rs_ng.out, s_rs_ng.log),
+        )
+        r_rs_ok, _, _ = restore_for_save(os.path.join(tmp, "s12-rs-ok"), pionc=old_pionc)
+        s_rs_ok = Run(tmp, "save", save_env(r_rs_ok), {"require-save": "true"})
+        check(
+            "require_save.save_cas_true_passes",
+            s_rs_ok.proc.returncode == 0 and s_rs_ok.out.get("save-cas") == "true",
+            (s_rs_ok.proc.returncode, s_rs_ok.out, s_rs_ok.log),
+        )
+        r_rs_hit_on, _, _ = restore_for_save(os.path.join(tmp, "s12-rs-hit-on"), pionc=old_pionc)
+        s_rs_hit_on = Run(tmp, "save", save_env(r_rs_hit_on, PION_SETUP_CAS_HIT="true", PION_SETUP_GIT_HIT="true"), {"require-save": "true"})
+        _, cas_rs_ho, git_rs_ho = restore_for_save(os.path.join(tmp, "s12-rs-hit-off"), pionc=old_pionc)
+        r_rs_hit_off = restore(tmp, ws, {"pionc": old_pionc, "cas-dir": cas_rs_ho, "git-dir": git_rs_ho, "cc": "none", "git-cache": "false"})
+        s_rs_hit_off = Run(tmp, "save", save_env(r_rs_hit_off, PION_SETUP_CAS_HIT="true"), {"require-save": "true"})
+        check(
+            "require_save.exact_cas_hit_passes",
+            s_rs_hit_on.proc.returncode == 0
+            and s_rs_hit_on.out.get("save-cas") == "false"
+            and "satisfied by exact CAS hit" in s_rs_hit_on.log
+            and s_rs_hit_off.proc.returncode == 0
+            and s_rs_hit_off.out.get("save-cas") == "false"
+            and "satisfied by exact CAS hit" in s_rs_hit_off.log,
+            ((s_rs_hit_on.proc.returncode, s_rs_hit_on.out, s_rs_hit_on.log), (s_rs_hit_off.proc.returncode, s_rs_hit_off.out, s_rs_hit_off.log)),
+        )
+        _, cas_rs_rk, git_rs_rk = restore_for_save(os.path.join(tmp, "s12-rs-rk"), pionc=old_pionc)
+        r_rs_rk_old = restore(tmp, ws, {"pion-rev": rev_old, "slot": "linux", "cc": "none", "cas-dir": cas_rs_rk, "git-dir": git_rs_rk})
+        s_rs_rk = Run(
+            tmp, "save",
+            save_env(r_rs_rk_old, _CWD=ws, PION_SETUP_CAS_HIT="true", PION_SETUP_GIT_HIT="true", PION_SETUP_NOW="1150"),
+            {"pion-rev": rev_new, "slot": "linux", "cc": "none", "locks": "**/pion.lock", "require-save": "true"},
+        )
+        check(
+            "require_save.rekey_budget_skip_fails",
+            s_rs_rk.proc.returncode != 0
+            and "::error title=setup-pion::require-save=true" in s_rs_rk.log
+            and s_rs_rk.out.get("save-cas") == "false"
+            and "budget" in s_rs_rk.out.get("skip-reason", ""),
+            (s_rs_rk.proc.returncode, s_rs_rk.out, s_rs_rk.log),
+        )
 
     return (sec_1_to_5, sec_6, refresh_tests, sec_7_8_9, sec_10, sec_11, sec_12)
 
