@@ -2011,6 +2011,7 @@ fn qbe_wm_expr(g : QbeGen, e : LExpr, w : QbeWideMut) -> LExpr {
         w.bad[0] = true
         return e
       }
+      if w.elems[fi].length() == 0 { return e }
       LVar(w.elems[fi], w.es[fi])
     }
     LVar(_, _) =>
@@ -2320,15 +2321,17 @@ fn qbe_sret_wide_mut_sroa(g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Ma
     qbe_sret_wide_tuple_elems(g, ret_ty) is Some(_)
   let cands : Array[(String, Ty, Bool)] = []
   qbe_wm_find(body, g, mut_vars, do_opt, cands)
+  let used : Map[String, Bool] = Map([])
+  let mut used_ok = false
   if cands.length() == 0 {
-    return body
+    return qbe_wp_param_sroa(g, lfn, body, mut_vars, used, used_ok, 0)
   }
   // The scalars' names avoid every name of the function (parameters, locals, pattern bindings).
-  let used : Map[String, Bool] = Map([])
   pir_collect_all_names_block(body, used)
   for p in lfn.params {
     used.set(p.name, true)
   }
+  used_ok = true
   let decl_cnt : Map[String, Int] = Map([])
   for d in cands {
     decl_cnt.set(d.0, decl_cnt.get(d.0).unwrap_or(0) + 1)
@@ -2394,6 +2397,662 @@ fn qbe_sret_wide_mut_sroa(g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Ma
           }
         }
       }
+    }
+  }
+  qbe_wp_param_sroa(g, lfn, cur, mut_vars, used, used_ok, applied)
+}
+
+///|
+fn qbe_wp_norm_sn(g : QbeGen, name : String) -> String {
+  let s = if starts_with_str(name, "@canon:") { slice_str(name, 7, name.length()) } else { name }
+  let pkg = if g.mono_pkg != "" { g.mono_pkg } else { g.tc.pkg_name }
+  if s.contains("::") || pkg.length() == 0 { s } else { pkg + "::" + s }
+}
+
+///| Fail-closed: only explicit leaf non-struct types return false.
+fn qbe_wp_ty_mentions_struct(g : QbeGen, raw_ty : Ty, norm_sn : String) -> Bool {
+  let ty = subst_ty(raw_ty, g.cur_type_subst)
+  match ty {
+    TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 | TBool | TChar | TFloat | TDouble |
+    TUnit | TString | TBytes | TImmBytes | TBytesView | TImmBytesView | TStrView | TNever | TPtr => false
+    TStruct(sn, targs) => {
+      if qbe_wp_norm_sn(g, sn) == norm_sn { return true }
+      for a in targs { if qbe_wp_ty_mentions_struct(g, a, norm_sn) { return true } }
+      false
+    }
+    TEnum(_, targs) => { for a in targs { if qbe_wp_ty_mentions_struct(g, a, norm_sn) { return true } }; false }
+    TOption(a) | TArray(a) | TFixedArray(a) | TImmArray(a) => qbe_wp_ty_mentions_struct(g, a, norm_sn)
+    TResult(a, b) | TMap(a, b) => qbe_wp_ty_mentions_struct(g, a, norm_sn) || qbe_wp_ty_mentions_struct(g, b, norm_sn)
+    TTuple(es) => { for a in es { if qbe_wp_ty_mentions_struct(g, a, norm_sn) { return true } }; false }
+    TFn(ps, r) => {
+      for a in ps { if qbe_wp_ty_mentions_struct(g, a, norm_sn) { return true } }
+      qbe_wp_ty_mentions_struct(g, r, norm_sn)
+    }
+    _ => true
+  }
+}
+
+///| Explicit fail-closed allowlist of builtins guaranteed never to run user code or access `S`.
+///| Returns `0` = impure/unknown, `1` = pure & non-trapping on Wasm32, `2` = pure & may trap.
+fn qbe_wp_builtin_kind(bn : String) -> Int {
+  if starts_with_str(bn, "Pion.RtPrim.simd_") {
+    return match rt_prim_info(slice_str(bn, 12, bn.length())) {
+      Some(pr) if !pr.world && starts_with_str(pr.c_sym, "pion_simd_") => {
+        for pt in pr.param_tys { if pt is TPtr { return 0 } }
+        2
+      }
+      _ => 0
+    }
+  }
+  match bn {
+    "Pion.Cast" | "Pion.Byte.to_int" | "Pion.Byte.to_uint64" | "Pion.Char.to_int" |
+    "Pion.Bool.to_int" | "Pion.Bool.to_uint64" | "Pion.U8.to_int" | "Pion.U8.to_int64" |
+    "Pion.I8.abs" | "Pion.I8.to_byte" | "Pion.I8.to_int" | "Pion.I8.to_int64" | "Pion.I8.to_int8" | "Pion.I8.to_uint" | "Pion.I8.to_uint64" |
+    "Pion.I32.abs" | "Pion.I32.lnot" | "Pion.I32.shl" | "Pion.I32.shr" | "Pion.I32.rotate_left" | "Pion.I32.rotate_right" |
+    "Pion.I32.count_ones" | "Pion.I32.leading_zeros" | "Pion.I32.trailing_zeros" | "Pion.I32.reinterpret_as_uint" |
+    "Pion.I32.to_byte" | "Pion.I32.to_double" | "Pion.I32.to_int" | "Pion.I32.to_int64" | "Pion.I32.to_uint" | "Pion.I32.to_uint64" |
+    "Pion.I64.abs" | "Pion.I64.lnot" | "Pion.I64.shl" | "Pion.I64.shr" | "Pion.I64.shl_i32" | "Pion.I64.shr_i32" |
+    "Pion.I64.rotate_left" | "Pion.I64.rotate_right" | "Pion.I64.count_ones" | "Pion.I64.leading_zeros" | "Pion.I64.trailing_zeros" |
+    "Pion.I64.reinterpret_as_uint64" | "Pion.I64.to_byte" | "Pion.I64.to_double" | "Pion.I64.to_int" | "Pion.I64.to_int64" | "Pion.I64.to_uint64" |
+    "Pion.U32.lnot" | "Pion.U32.shl" | "Pion.U32.shr" | "Pion.U32.shl_i32" | "Pion.U32.shr_i32" | "Pion.U32.rotate_left" | "Pion.U32.rotate_right" |
+    "Pion.U32.count_ones" | "Pion.U32.leading_zeros" | "Pion.U32.trailing_zeros" | "Pion.U32.reinterpret_as_int" |
+    "Pion.U32.to_byte" | "Pion.U32.to_int" | "Pion.U32.to_int64" | "Pion.U32.to_uint" | "Pion.U32.to_uint64" |
+    "Pion.U64.lnot" | "Pion.U64.mul_hi" | "Pion.U64.shl" | "Pion.U64.shr" | "Pion.U64.shl_i32" | "Pion.U64.shr_i32" |
+    "Pion.U64.rotate_left" | "Pion.U64.rotate_right" | "Pion.U64.count_ones" | "Pion.U64.leading_zeros" | "Pion.U64.trailing_zeros" |
+    "Pion.U64.reinterpret_as_int64" | "Pion.U64.to_byte" | "Pion.U64.to_int" | "Pion.U64.to_int64" | "Pion.U64.to_uint" | "Pion.U64.to_uint64" |
+    "Pion.Float.abs" | "Pion.Float.ceil" | "Pion.Float.compare" | "Pion.Float.floor" | "Pion.Float.from_bits" | "Pion.Float.sqrt" | "Pion.Float.trunc" |
+    "Pion.Double.abs" | "Pion.Double.ceil" | "Pion.Double.compare" | "Pion.Double.floor" | "Pion.Double.from_bits" | "Pion.Double.mk" | "Pion.Double.sqrt" | "Pion.Double.trunc" |
+    "Pion.Math.abs" | "Pion.Math.math_abs" | "Pion.Math.math_sqrt" | "Pion.Math.math_floor" | "Pion.Math.math_ceil" | "Pion.Math.math_trunc" |
+    "Pion.Math.math_round" | "Pion.Math.math_sin" | "Pion.Math.math_cos" | "Pion.Math.math_tan" | "Pion.Math.math_asin" | "Pion.Math.math_acos" |
+    "Pion.Math.math_atan" | "Pion.Math.math_atan2" | "Pion.Math.math_exp" | "Pion.Math.math_log" | "Pion.Math.math_log1p" | "Pion.Math.math_cbrt" | "Pion.Math.math_pow" |
+    "Pion.Bytes.length" | "Pion.Bytes.is_empty" | "Pion.ImmBytes.length" | "Pion.ImmBytes.is_empty" |
+    "Pion.BytesView.length" | "Pion.ImmBytesView.length" |
+    "Pion.String.length" | "Pion.String.is_empty" | "Pion.String.as_cstr" | "Pion.String.eq" | "Pion.String.compare" |
+    "Pion.StrView.length" | "Pion.FixedArray.length" | "Pion.FixedArray.is_empty" |
+    "Pion.ImmArray.length" | "Pion.ImmArray.is_empty" | "Pion.Array.length" | "Pion.Array.is_empty" => 1
+    "Pion.Char.to_string" | "Pion.Bool.to_string" | "Pion.I32.div" | "Pion.I32.rem" | "Pion.I32.to_string" | "Pion.I32.unsafe_to_char" |
+    "Pion.I64.div" | "Pion.I64.rem" | "Pion.I64.to_string" | "Pion.U32.div" | "Pion.U32.rem" | "Pion.U64.div" | "Pion.U64.rem" |
+    "Pion.Bytes.new" | "Pion.Bytes.get" | "Pion.Bytes.set" | "Pion.Bytes.copy" | "Pion.Bytes.to_imm" | "Pion.Bytes.take_imm" |
+    "Pion.Bytes.to_string" | "Pion.Bytes.slice_to_string" | "Pion.Bytes.as_view" | "Pion.Bytes.view" |
+    "Pion.ImmBytes.new" | "Pion.ImmBytes.get" | "Pion.ImmBytes.copy" | "Pion.ImmBytes.from_string" | "Pion.ImmBytes.to_bytes" |
+    "Pion.ImmBytes.to_string" | "Pion.ImmBytes.as_view" | "Pion.ImmBytes.view" |
+    "Pion.BytesView.get" | "Pion.BytesView.subview" | "Pion.ImmBytesView.get" | "Pion.ImmBytesView.subview" |
+    "Pion.String.get" | "Pion.String.code_unit_at" | "Pion.String.byte_at" | "Pion.String.char_at" | "Pion.String.slice" |
+    "Pion.String.as_view" | "Pion.String.view" | "Pion.String.to_int64" | "Pion.String.to_double" |
+    "Pion.StrView.code_unit_at" | "Pion.StrView.get" | "Pion.StrView.subview" | "Pion.StrView.to_double" | "Pion.StrView.trim" |
+    "Pion.FixedArray.get" | "Pion.FixedArray.set" | "Pion.FixedArray.copy" | "Pion.FixedArray.swap" | "Pion.FixedArray.reverse" |
+    "Pion.FixedArray.fill" | "Pion.FixedArray.blit_to" | "Pion.FixedArray.make" | "Pion.FixedArray.from_array" | "Pion.FixedArray.to_imm" |
+    "Pion.ImmArray.get" | "Pion.ImmArray.copy" | "Pion.ImmArray.make" | "Pion.ImmArray.new" | "Pion.ImmArray.from_array" | "Pion.ImmArray.to_array" |
+    "Pion.Array.get" | "Pion.Array.set" | "Pion.Array.push" | "Pion.Array.pop" | "Pion.Array.swap" | "Pion.Array.reverse" |
+    "Pion.Array.copy" | "Pion.Array.clear" | "Pion.Array.truncate" | "Pion.Array.insert" | "Pion.Array.remove" | "Pion.Array.extend" |
+    "Pion.Array.make" | "Pion.Array.new" | "Pion.Array.with_capacity" | "Pion.Array.take_imm" => 2
+    _ => 0
+  }
+}
+
+///|
+fn qbe_wp_expr_may_trap(g : QbeGen, e : LExpr) -> Bool {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) => false
+    LBin(op, l, r, t) =>
+      op == "/" || op == "%" || (op == "+" && (subst_ty(t, g.cur_type_subst) is TString)) ||
+      qbe_wp_expr_may_trap(g, l) || qbe_wp_expr_may_trap(g, r)
+    LUn(_, a, _) | LTupleGet(a, _, _) => qbe_wp_expr_may_trap(g, a)
+    LField(a, _, _, _) => qbe_lfield_inline_opt8(g, e) is Some(_) || qbe_wp_expr_may_trap(g, a)
+    LPure(bn, es, _) => {
+      if qbe_wp_builtin_kind(bn) != 1 { return true }
+      for x in es { if qbe_wp_expr_may_trap(g, x) { return true } }
+      false
+    }
+    LCtor(_, _, es, _) => es.length() > 0
+    LIte(c, a, b, _) => qbe_wp_expr_may_trap(g, c) || qbe_wp_expr_may_trap(g, a) || qbe_wp_expr_may_trap(g, b)
+    _ => true
+  }
+}
+
+///| Statement itself allocates (boxed captured mut var or inline POD enum payload copy).
+fn qbe_wp_stmt_allocs(g : QbeGen, s : LStmt) -> Bool {
+  match s {
+    LSLet(d, _, _) | LSCall(d, _, _, _, _, _, _) | LSIf(_, _, _, d, _) => g.boxed_mut_vars.contains(d)
+    LSLetTuple(xs, _, _) => {
+      for x in xs { if g.boxed_mut_vars.contains(x) { return true } }
+      false
+    }
+    LSMatch(_, st, arms, d, _) => {
+      let msty = subst_ty(st, g.cur_type_subst)
+      let pods : Array[String] = []
+      for a in arms { qbe_pat_inline_pod_vars(g, a.pat, msty, pods) }
+      g.boxed_mut_vars.contains(d) || pods.length() > 0
+    }
+    _ => false
+  }
+}
+
+///|
+fn qbe_wp_pat_bad(g : QbeGen, p : LPat, pname : String, norm_sn : String) -> Bool {
+  match p {
+    LPWild | LPBool(_) => false
+    LPVar(v, ty) => (pname.length() > 0 && v == pname) || qbe_wp_ty_mentions_struct(g, ty, norm_sn)
+    LPCtor(_, _, ps) | LPTuple(ps) | LPOr(ps) => {
+      for sp in ps { if qbe_wp_pat_bad(g, sp, pname, norm_sn) { return true } }
+      false
+    }
+  }
+}
+
+///| `stats`: `[writes, read_mask]`.
+fn qbe_wp_scan_expr(g : QbeGen, e : LExpr, w : QbeWideMut, pname : String, norm_sn : String, stats : Array[Int]) -> Bool {
+  match e {
+    LVar(vn, vty) =>
+      if pname.length() > 0 && vn == pname { false }
+      else { !qbe_wp_ty_mentions_struct(g, vty, norm_sn) }
+    LLit(_, _, _) | LFnRef(_, _, _) => true
+    LConstRef(_, cty) => !qbe_wp_ty_mentions_struct(g, cty, norm_sn)
+    LField(LVar(vn, _), fname, sty, _) if pname.length() > 0 && vn == pname => {
+      let mut fi = 0
+      while fi < w.fnames.length() && w.fnames[fi] != fname { fi = fi + 1 }
+      if fi < w.fnames.length() && ty_compat_eq(subst_ty(sty, g.cur_type_subst), w.ty) {
+        stats[1] = stats[1] | (1 << fi)
+        true
+      } else { false }
+    }
+    LField(o, _, sty, fty) =>
+      !qbe_wp_ty_mentions_struct(g, sty, norm_sn) &&
+      !qbe_wp_ty_mentions_struct(g, fty, norm_sn) &&
+      qbe_wp_scan_expr(g, o, w, pname, norm_sn, stats)
+    LBin(_, a, b, t) =>
+      !qbe_wp_ty_mentions_struct(g, t, norm_sn) &&
+      qbe_wp_scan_expr(g, a, w, pname, norm_sn, stats) &&
+      qbe_wp_scan_expr(g, b, w, pname, norm_sn, stats)
+    LUn(_, a, t) | LTupleGet(a, _, t) =>
+      !qbe_wp_ty_mentions_struct(g, t, norm_sn) &&
+      qbe_wp_scan_expr(g, a, w, pname, norm_sn, stats)
+    LPure(_, es, t) => {
+      if qbe_wp_ty_mentions_struct(g, t, norm_sn) { return false }
+      for x in es { if !qbe_wp_scan_expr(g, x, w, pname, norm_sn, stats) { return false } }
+      true
+    }
+    LCtor(_, _, es, t) | LStruct(_, es, t) | LTuple(es, t) | LArrayLit(es, t) => {
+      if qbe_wp_ty_mentions_struct(g, t, norm_sn) { return false }
+      for x in es { if !qbe_wp_scan_expr(g, x, w, pname, norm_sn, stats) { return false } }
+      true
+    }
+    LIte(c, a, b, t) =>
+      !qbe_wp_ty_mentions_struct(g, t, norm_sn) &&
+      qbe_wp_scan_expr(g, c, w, pname, norm_sn, stats) &&
+      qbe_wp_scan_expr(g, a, w, pname, norm_sn, stats) &&
+      qbe_wp_scan_expr(g, b, w, pname, norm_sn, stats)
+    LClosure(cps, cret, ccaps, cb, _, _) => {
+      if pname.length() > 0 && l_expr_mentions(e, pname) { return false }
+      if qbe_wp_ty_mentions_struct(g, cret, norm_sn) { return false }
+      for cp in cps { if qbe_wp_ty_mentions_struct(g, cp.1, norm_sn) { return false } }
+      for cc in ccaps { if qbe_wp_ty_mentions_struct(g, cc.1, norm_sn) { return false } }
+      let dummy = [0, 0]
+      qbe_wp_scan_block(g, cb, w, "", norm_sn, dummy)
+    }
+  }
+}
+
+///| Check `pir_expr_has_user_eq` once per top-level expr to avoid quadratic recursion.
+fn qbe_wp_scan_top(g : QbeGen, e : LExpr, w : QbeWideMut, pname : String, norm_sn : String, stats : Array[Int]) -> Bool {
+  !pir_expr_has_user_eq(g, e) && qbe_wp_scan_expr(g, e, w, pname, norm_sn, stats)
+}
+
+///|
+fn qbe_wp_scan_block(g : QbeGen, b : LBlock, w : QbeWideMut, pname : String, norm_sn : String, stats : Array[Int]) -> Bool {
+  for s in b.stmts {
+    let ok = match s {
+      LSLet(x, t, v) =>
+        !(pname.length() > 0 && x == pname) &&
+        !qbe_wp_ty_mentions_struct(g, t, norm_sn) &&
+        qbe_wp_scan_top(g, v, w, pname, norm_sn, stats)
+      LSLetTuple(xs, ts, v) => {
+        if pname.length() > 0 && xs.contains(pname) { return false }
+        for t in ts { if qbe_wp_ty_mentions_struct(g, t, norm_sn) { return false } }
+        qbe_wp_scan_top(g, v, w, pname, norm_sn, stats)
+      }
+      LSAssign(x, v) =>
+        !(pname.length() > 0 && x == pname) && qbe_wp_scan_top(g, v, w, pname, norm_sn, stats)
+      LSSetField(r, rty, path, stys, v) => {
+        if !qbe_wp_scan_top(g, v, w, pname, norm_sn, stats) { return false }
+        if pname.length() > 0 && r == pname {
+          if path.length() != 1 || stys.length() != 1 || !ty_compat_eq(subst_ty(stys[0], g.cur_type_subst), w.ty) {
+            return false
+          }
+          let mut fi = 0
+          while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+          if fi >= w.fnames.length() || !w.fmuts[fi] { return false }
+          stats[0] = stats[0] | (1 << fi)
+          true
+        } else {
+          if qbe_wp_ty_mentions_struct(g, rty, norm_sn) { return false }
+          for st in stys { if qbe_wp_ty_mentions_struct(g, st, norm_sn) { return false } }
+          true
+        }
+      }
+      LSCall(d, t, callee, args, mo, _, _) => {
+        if (pname.length() > 0 && (d == pname || mo.contains(pname))) || qbe_wp_ty_mentions_struct(g, t, norm_sn) {
+          return false
+        }
+        match callee { CClosure(ce) => if !qbe_wp_scan_top(g, ce, w, pname, norm_sn, stats) { return false }; _ => () }
+        for a in args {
+          match a {
+            // Bare top-level `AVal(LVar(p))` is allowed: `qbe_wp_block` forces writeback+reload.
+            AVal(LVar(vn, _)) if pname.length() > 0 && vn == pname => ()
+            AVal(ae) => if !qbe_wp_scan_top(g, ae, w, pname, norm_sn, stats) { return false }
+            AMut(ae) => {
+              if (pname.length() > 0 && l_expr_mentions(ae, pname)) || !qbe_wp_scan_top(g, ae, w, pname, norm_sn, stats) {
+                return false
+              }
+            }
+          }
+        }
+        true
+      }
+      LSIf(c, tb, eb, d, t) =>
+        !(pname.length() > 0 && d == pname) &&
+        !qbe_wp_ty_mentions_struct(g, t, norm_sn) &&
+        qbe_wp_scan_top(g, c, w, pname, norm_sn, stats) &&
+        qbe_wp_scan_block(g, tb, w, pname, norm_sn, stats) &&
+        qbe_wp_scan_block(g, eb, w, pname, norm_sn, stats)
+      LSMatch(sc, st, arms, d, t) => {
+        if (pname.length() > 0 && d == pname) ||
+          qbe_wp_ty_mentions_struct(g, st, norm_sn) ||
+          qbe_wp_ty_mentions_struct(g, t, norm_sn) ||
+          !qbe_wp_scan_top(g, sc, w, pname, norm_sn, stats) {
+          return false
+        }
+        for a in arms {
+          if qbe_wp_pat_bad(g, a.pat, pname, norm_sn) || !qbe_wp_scan_block(g, a.body, w, pname, norm_sn, stats) {
+            return false
+          }
+        }
+        true
+      }
+      LSLoop(lb) => qbe_wp_scan_block(g, lb, w, pname, norm_sn, stats)
+      LSReturn(e) | LSAssert(e, _, _) => qbe_wp_scan_top(g, e, w, pname, norm_sn, stats)
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => true
+    }
+    if !ok { return false }
+  }
+  match b.tail { Some(te) => qbe_wp_scan_top(g, te, w, pname, norm_sn, stats); None => true }
+}
+
+///|
+fn qbe_wp_block_exits(b : LBlock) -> Bool {
+  b.stmts.length() > 0 && (match b.stmts[b.stmts.length() - 1] { LSReturn(_) | LSPanic(_, _) => true; _ => false })
+}
+
+///| True if `b` has a non-exiting writeback barrier (call or, on Wasm32, trapping op).
+fn qbe_wp_block_has_barrier(g : QbeGen, b : LBlock, pname : String) -> Bool {
+  if qbe_wp_block_exits(b) { return false }
+  for s in b.stmts {
+    if g.target_wasm && qbe_wp_stmt_allocs(g, s) { return true }
+    match s {
+      LSCall(_, _, callee, args, _, _, _) => {
+        let mut has_alias = false
+        for a in args {
+          match a { AVal(LVar(vn, _)) if vn == pname => has_alias = true; AVal(e) => if g.target_wasm && qbe_wp_expr_may_trap(g, e) { return true }; AMut(_) => has_alias = true; _ => () }
+        }
+        if has_alias { return true }
+        let kind = match callee { CBuiltin(bn) => qbe_wp_builtin_kind(bn); CClosure(ce) => { if g.target_wasm && qbe_wp_expr_may_trap(g, ce) { return true }; 0 }; _ => 0 }
+        if kind == 0 || (g.target_wasm && kind != 1) { return true }
+      }
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) =>
+        if g.target_wasm && qbe_wp_expr_may_trap(g, e) { return true }
+      LSAssert(e, _, _) => if g.target_wasm && (!g.release || qbe_wp_expr_may_trap(g, e)) { return true }
+      LSIf(c, tb, eb, _, _) => {
+        if g.target_wasm && qbe_wp_expr_may_trap(g, c) { return true }
+        if qbe_wp_block_has_barrier(g, tb, pname) || qbe_wp_block_has_barrier(g, eb, pname) { return true }
+      }
+      LSMatch(sc, _, arms, _, _) => {
+        if g.target_wasm && qbe_wp_expr_may_trap(g, sc) { return true }
+        for a in arms { if qbe_wp_block_has_barrier(g, a.body, pname) { return true } }
+      }
+      LSLoop(lb) => if qbe_wp_block_has_barrier(g, lb, pname) { return true }
+      _ => ()
+    }
+  }
+  match b.tail { Some(te) => g.target_wasm && qbe_wp_expr_may_trap(g, te); None => false }
+}
+
+///|
+fn qbe_wp_expr_read_mask(e : LExpr, w : QbeWideMut) -> Int {
+  match e {
+    LField(LVar(vn, _), fname, _, _) if vn == w.name => {
+      let mut fi = 0
+      while fi < w.fnames.length() && w.fnames[fi] != fname { fi = fi + 1 }
+      if fi < w.fnames.length() { 1 << fi } else { 0 }
+    }
+    LBin(_, a, b, _) => qbe_wp_expr_read_mask(a, w) | qbe_wp_expr_read_mask(b, w)
+    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) => qbe_wp_expr_read_mask(a, w)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      let mut m = 0
+      for x in es { m = m | qbe_wp_expr_read_mask(x, w) }
+      m
+    }
+    LIte(c, a, b, _) => qbe_wp_expr_read_mask(c, w) | qbe_wp_expr_read_mask(a, w) | qbe_wp_expr_read_mask(b, w)
+    _ => 0
+  }
+}
+
+///|
+fn qbe_wp_block_is_break(b : LBlock) -> Bool {
+  b.stmts.length() == 1 && b.tail is None && (match b.stmts[0] { LSBreak => true; _ => false })
+}
+
+///| Returns mask of `active_mask` fields RMW'd directly on a barrier-free loop trunk.
+fn qbe_wp_loop_rmw_mask(g : QbeGen, b : LBlock, w : QbeWideMut, active_mask : Int) -> Int {
+  let mut mask = 0
+  for s in b.stmts {
+    match s {
+      LSLoop(lb) => {
+        mask = mask | qbe_wp_loop_rmw_mask(g, lb, w, active_mask)
+        if !qbe_wp_block_has_barrier(g, lb, w.name) {
+          // `while cond { body }` lowers to `LSLoop { LSIf(cond, body, { break }) }`.
+          let trunk = if lb.stmts.length() == 1 && lb.tail is None {
+            match lb.stmts[0] {
+              LSIf(_, tb, eb, _, _) if qbe_wp_block_is_break(eb) => tb
+              LSIf(_, tb, eb, _, _) if qbe_wp_block_is_break(tb) => eb
+              _ => lb
+            }
+          } else { lb }
+          let mut rm = 0
+          let mut wm = 0
+          for ls in trunk.stmts {
+            match ls {
+              LSSetField(r, _, path, _, v) if r == w.name && path.length() == 1 => {
+                rm = rm | qbe_wp_expr_read_mask(v, w)
+                let mut fi = 0
+                while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+                if fi < w.fnames.length() && w.fmuts[fi] { wm = wm | (1 << fi) }
+              }
+              LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
+                rm = rm | qbe_wp_expr_read_mask(e, w)
+              LSCall(_, _, callee, args, _, _, _) => {
+                match callee { CClosure(ce) => rm = rm | qbe_wp_expr_read_mask(ce, w); _ => () }
+                for a in args { match a { AVal(ae) => rm = rm | qbe_wp_expr_read_mask(ae, w); _ => () } }
+              }
+              _ => ()
+            }
+          }
+          if trunk.tail is Some(te) { rm = rm | qbe_wp_expr_read_mask(te, w) }
+          mask = mask | (rm & wm & active_mask)
+        }
+      }
+      LSIf(_, tb, eb, _, _) => mask = mask | qbe_wp_loop_rmw_mask(g, tb, w, active_mask) | qbe_wp_loop_rmw_mask(g, eb, w, active_mask)
+      LSMatch(_, _, arms, _, _) => { for a in arms { mask = mask | qbe_wp_loop_rmw_mask(g, a.body, w, active_mask) } }
+      _ => ()
+    }
+  }
+  mask
+}
+
+///|
+fn qbe_wp_written_mask(b : LBlock, w : QbeWideMut) -> Int {
+  let mut mask = 0
+  for s in b.stmts {
+    match s {
+      LSSetField(r, _, path, _, _) if r == w.name && path.length() == 1 => {
+        let mut fi = 0
+        while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+        if fi < w.fnames.length() && w.fmuts[fi] && w.elems[fi].length() > 0 { mask = mask | (1 << fi) }
+      }
+      LSIf(_, tb, eb, _, _) => mask = mask | qbe_wp_written_mask(tb, w) | qbe_wp_written_mask(eb, w)
+      LSMatch(_, _, arms, _, _) => { for a in arms { mask = mask | qbe_wp_written_mask(a.body, w) } }
+      LSLoop(lb) => mask = mask | qbe_wp_written_mask(lb, w)
+      _ => ()
+    }
+  }
+  mask
+}
+
+///|
+fn qbe_wp_wb(w : QbeWideMut, dirty : Int, out : Array[LStmt]) -> Unit {
+  let mut i = 0
+  while i < w.elems.length() {
+    if w.fmuts[i] && w.elems[i].length() > 0 && (dirty & (1 << i)) != 0 {
+      out.push(LSSetField(w.name, w.ty, [w.fnames[i]], [w.ty], LVar(w.elems[i], w.es[i])))
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn qbe_wp_reload(w : QbeWideMut, out : Array[LStmt]) -> Unit {
+  let mut i = 0
+  while i < w.elems.length() {
+    if w.fmuts[i] && w.elems[i].length() > 0 {
+      out.push(LSAssign(w.elems[i], LField(LVar(w.name, w.ty), w.fnames[i], w.ty, w.es[i])))
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn qbe_wp_block(g : QbeGen, b : LBlock, w : QbeWideMut, dirty_in : Int) -> (LBlock, Int) {
+  let out : Array[LStmt] = []
+  let mut dirty = dirty_in
+  let mut si = 0
+  while si < b.stmts.length() {
+    if w.bad[0] { return (b, dirty) }
+    let s = b.stmts[si]
+    if g.target_wasm && dirty != 0 && qbe_wp_stmt_allocs(g, s) { qbe_wp_wb(w, dirty, out); dirty = 0 }
+    dirty = match s {
+      LSLet(x, t, v) => {
+        if g.target_wasm && dirty != 0 && qbe_wp_expr_may_trap(g, v) { qbe_wp_wb(w, dirty, out); dirty = 0 }
+        out.push(LSLet(x, t, qbe_wm_expr(g, v, w))); dirty
+      }
+      LSLetTuple(xs, ts, v) => {
+        if g.target_wasm && dirty != 0 && qbe_wp_expr_may_trap(g, v) { qbe_wp_wb(w, dirty, out); dirty = 0 }
+        out.push(LSLetTuple(xs, ts, qbe_wm_expr(g, v, w))); dirty
+      }
+      LSAssign(x, v) => {
+        if g.target_wasm && dirty != 0 && qbe_wp_expr_may_trap(g, v) { qbe_wp_wb(w, dirty, out); dirty = 0 }
+        out.push(LSAssign(x, qbe_wm_expr(g, v, w))); dirty
+      }
+      LSSetField(r, rt, path, tys, v) => {
+        if g.target_wasm && dirty != 0 && qbe_wp_expr_may_trap(g, v) { qbe_wp_wb(w, dirty, out); dirty = 0 }
+        let nv = qbe_wm_expr(g, v, w)
+        if r == w.name {
+          let mut fi = 0
+          while fi < w.fnames.length() && w.fnames[fi] != path[0] { fi = fi + 1 }
+          if w.elems[fi].length() > 0 {
+            out.push(LSAssign(w.elems[fi], nv))
+            dirty | (1 << fi)
+          } else {
+            out.push(LSSetField(r, rt, path, tys, nv))
+            dirty
+          }
+        } else {
+          out.push(LSSetField(r, rt, path, tys, nv))
+          dirty
+        }
+      }
+      LSCall(d, t, callee, args, mo, asg, sp) => {
+        let nargs : Array[LArg] = []
+        let mut arg_trap = false
+        let mut has_amut = false
+        let mut passes_p = false
+        for a in args {
+          match a {
+            AVal(LVar(vn, _)) if vn == w.name => { passes_p = true; nargs.push(a) }
+            AVal(e) => {
+              if g.target_wasm && qbe_wp_expr_may_trap(g, e) { arg_trap = true }
+              nargs.push(AVal(qbe_wm_expr(g, e, w)))
+            }
+            AMut(_) => { has_amut = true; nargs.push(a) }
+          }
+        }
+        let ncallee = match callee {
+          CClosure(ce) => {
+            if g.target_wasm && qbe_wp_expr_may_trap(g, ce) { arg_trap = true }
+            CClosure(qbe_wm_expr(g, ce, w))
+          }
+          _ => callee
+        }
+        let bkind = if has_amut || passes_p { 0 } else { match ncallee { CBuiltin(bn) => qbe_wp_builtin_kind(bn); _ => 0 } }
+        if bkind != 0 {
+          let may_trap = g.target_wasm && (arg_trap || bkind != 1)
+          if may_trap && dirty != 0 { qbe_wp_wb(w, dirty, out); dirty = 0 }
+          out.push(LSCall(d, t, ncallee, nargs, mo, asg, sp))
+          dirty
+        } else {
+          qbe_wp_wb(w, dirty, out)
+          out.push(LSCall(d, t, ncallee, nargs, mo, asg, sp))
+          let no_reload = (t is TNever) || (si + 1 < b.stmts.length() && match b.stmts[si + 1] {
+            LSPanic(_, _) => true
+            LSReturn(re) => !l_expr_mentions(re, w.name)
+            _ => false
+          })
+          if !no_reload {
+            // Keep `LSCall` adjacent to its immediate tuple unpack so wide-tuple sret skips `stk_hdr`.
+            if si + 1 < b.stmts.length() {
+              match b.stmts[si + 1] {
+                LSLetTuple(xs, ts, LVar(dv, dty)) if d.length() > 0 && dv == d => {
+                  out.push(LSLetTuple(xs, ts, LVar(dv, dty)))
+                  si = si + 1
+                }
+                _ => ()
+              }
+            }
+            qbe_wp_reload(w, out)
+          }
+          0
+        }
+      }
+      LSIf(c, tb, eb, d, t) => {
+        if g.target_wasm && dirty != 0 && qbe_wp_expr_may_trap(g, c) { qbe_wp_wb(w, dirty, out); dirty = 0 }
+        let nc = qbe_wm_expr(g, c, w)
+        let (ntb, dt) = qbe_wp_block(g, tb, w, dirty)
+        let eb_in = if c is LLit("else", _, _) { dirty | qbe_wp_written_mask(tb, w) } else { dirty }
+        let (neb, de) = qbe_wp_block(g, eb, w, eb_in)
+        out.push(LSIf(nc, ntb, neb, d, t))
+        dt | de
+      }
+      LSMatch(sc, st, arms, d, t) => {
+        if g.target_wasm && dirty != 0 && qbe_wp_expr_may_trap(g, sc) { qbe_wp_wb(w, dirty, out); dirty = 0 }
+        let nsc = qbe_wm_expr(g, sc, w)
+        let narms : Array[LArm] = []
+        let mut dout = 0
+        for a in arms {
+          let (nab, da) = qbe_wp_block(g, a.body, w, dirty)
+          narms.push(LArm::{ pat: a.pat, body: nab })
+          dout = dout | da
+        }
+        out.push(LSMatch(nsc, st, narms, d, t))
+        dout
+      }
+      LSLoop(lb) => {
+        let ld = dirty | qbe_wp_written_mask(lb, w)
+        let (nlb, _) = qbe_wp_block(g, lb, w, ld)
+        out.push(LSLoop(nlb))
+        ld
+      }
+      LSReturn(e) => {
+        let ne = qbe_wm_expr(g, e, w)
+        qbe_wp_wb(w, dirty, out)
+        out.push(LSReturn(ne))
+        0
+      }
+      LSPanic(_, _) => { qbe_wp_wb(w, dirty, out); out.push(s); 0 }
+      LSAssert(e, m, sp) => {
+        let ne = qbe_wm_expr(g, e, w)
+        if g.target_wasm && !g.release && dirty != 0 { qbe_wp_wb(w, dirty, out); dirty = 0 }
+        out.push(LSAssert(ne, m, sp)); dirty
+      }
+      LSToElse(_) => { out.push(s); 0 }
+      LSBreak | LSContinue => { out.push(s); dirty }
+    }
+    si = si + 1
+  }
+  let tail = match b.tail {
+    Some(te) => {
+      if g.target_wasm && dirty != 0 && qbe_wp_expr_may_trap(g, te) { qbe_wp_wb(w, dirty, out); dirty = 0 }
+      Some(qbe_wm_expr(g, te, w))
+    }
+    None => None
+  }
+  (LBlock::{ stmts: out, tail: tail }, dirty)
+}
+
+///| Writeback-safe scalarization for loop-bearing concrete mutable POD struct params (`1..=4` fields).
+fn qbe_wp_param_sroa(
+  g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Map[String, Bool], used : Map[String, Bool], used_in : Bool, applied_in : Int,
+) -> LBlock {
+  if g.canon_mono_rep_tys.length() > 0 { return body }
+  let mut cur = body
+  let mut used_ok = used_in
+  let mut applied = applied_in
+  let mut pi = 0
+  while pi < lfn.params.length() && applied < 32 {
+    let p = lfn.params[pi]
+    pi = pi + 1
+    if p.name.length() == 0 || p.name == "_" || p.is_mut || mut_vars.contains(p.name) || g.boxed_mut_vars.contains(p.name) {
+      continue
+    }
+    match qbe_wm_struct_info(g, p.ty) {
+      Some((rt, si, es)) if !si.decl.is_val && es.length() >= 1 && es.length() <= 4 => {
+        let norm_sn = match rt { TStruct(sn, _) => qbe_wp_norm_sn(g, sn); _ => continue }
+        let mut other_alias = false
+        let mut qi = 0
+        while qi < lfn.params.length() {
+          if qi != pi - 1 && qbe_wp_ty_mentions_struct(g, lfn.params[qi].ty, norm_sn) {
+            other_alias = true
+            break
+          }
+          qi = qi + 1
+        }
+        if other_alias { continue }
+        let w = QbeWideMut::{ name: p.name, ty: rt, es: es, tag: "", elems: [], fnames: si.field_names, fmuts: si.field_muts, bad: [false] }
+        let stats = [0, 0] // [write_mask, read_mask]
+        if !qbe_wp_scan_block(g, cur, w, p.name, norm_sn, stats) { continue }
+        let mut mut_mask = 0
+        let mut i = 0
+        while i < es.length() { if si.field_muts[i] { mut_mask = mut_mask | (1 << i) }; i = i + 1 }
+        let active_mask = stats[0] & stats[1] & mut_mask
+        let loop_mask = if active_mask != 0 { qbe_wp_loop_rmw_mask(g, cur, w, active_mask) } else { 0 }
+        // Guard Native GPR pressure: high-arity functions spill loop-invariant constants on amd64.
+        if loop_mask == 0 || (!g.target_wasm && lfn.params.length() > 6) { continue }
+        let scalar_mask = loop_mask | (stats[1] & (mut_mask ^ -1))
+        if !used_ok {
+          pir_collect_all_names_block(cur, used)
+          for lp in lfn.params { used.set(lp.name, true) }
+          used_ok = true
+        }
+        let elems : Array[String] = []
+        i = 0
+        while i < es.length() {
+          if (scalar_mask & (1 << i)) != 0 {
+            elems.push(qbe_wm_fresh(p.name + "__pf" + i.to_string(), used))
+          } else {
+            elems.push("")
+          }
+          i = i + 1
+        }
+        let w2 = QbeWideMut::{ name: p.name, ty: rt, es: es, tag: "", elems: elems, fnames: si.field_names, fmuts: si.field_muts, bad: [false] }
+        let (nb, exit_dirty) = qbe_wp_block(g, cur, w2, 0)
+        if !w2.bad[0] {
+          let stmts : Array[LStmt] = []
+          i = 0
+          while i < es.length() {
+            if elems[i].length() > 0 {
+              stmts.push(LSLet(elems[i], es[i], LField(LVar(p.name, rt), si.field_names[i], rt, es[i])))
+            }
+            i = i + 1
+          }
+          stmts.extend(nb.stmts)
+          if exit_dirty != 0 { qbe_wp_wb(w2, exit_dirty, stmts) }
+          cur = LBlock::{ stmts: stmts, tail: nb.tail }
+          applied = applied + 1
+          i = 0
+          while i < elems.length() {
+            if w2.fmuts[i] && elems[i].length() > 0 { mut_vars.set(elems[i], true) }
+            i = i + 1
+          }
+        }
+      }
+      _ => ()
     }
   }
   cur
