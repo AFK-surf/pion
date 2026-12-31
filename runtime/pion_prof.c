@@ -1082,6 +1082,24 @@ static void pion_prof_sampler_priority(void) {
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
+/* Advance by one period unless the look landed more than a full period late.
+ * A small wakeup delay crossing the boundary of `period` still belongs to
+ * `period`, so it must not skip `period + 1`; a genuine multi-period stall
+ * still jumps to `in` without a catch-up burst. */
+static uint64_t pion_prof_next_period(uint64_t period, uint64_t start,
+                                      uint64_t now, uint64_t period_ns) {
+    period += 1u;
+    uint64_t in = now > start ? (now - start) / period_ns : 0u;
+    return in > period ? in : period;
+}
+
+uint64_t pion_prof_next_period_for_test(uint64_t period, uint64_t start,
+                                        uint64_t now, uint64_t period_ns);
+uint64_t pion_prof_next_period_for_test(uint64_t period, uint64_t start,
+                                        uint64_t now, uint64_t period_ns) {
+    return pion_prof_next_period(period, start, now, period_ns);
+}
+
 static void *pion_prof_sampler(void *arg) {
     int kq = (int)(intptr_t)arg;
     pion_prof_sampler_priority();
@@ -1112,9 +1130,7 @@ static void *pion_prof_sampler(void *arg) {
             pion_prof_sample_threads(period_ns);
         }
         atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
-        /* A look that came late is not made up for. */
-        uint64_t in = (now - start) / period_ns;
-        period = (in > period ? in : period) + 1u;
+        period = pion_prof_next_period(period, start, now, period_ns);
     }
     (void)close(kq);
     return NULL;

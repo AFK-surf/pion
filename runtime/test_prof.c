@@ -983,6 +983,47 @@ static int run_sub_short_windows(void) {
     }
     return 0;
 }
+
+uint64_t pion_prof_next_period_for_test(uint64_t period, uint64_t start,
+                                        uint64_t now, uint64_t period_ns);
+
+static void test_sampler_period(void) {
+    const uint64_t T = 1000000000ULL / 997ULL;
+    const uint64_t start = 1000000000000000ULL;
+    /* Early, on-time, and boundary-crossing late wakeups advance by exactly 1. */
+    assert(pion_prof_next_period_for_test(0u, start, start - 10u, T) == 1u);
+    assert(pion_prof_next_period_for_test(5u, start, start + 5u * T - 50000u, T) == 6u);
+    assert(pion_prof_next_period_for_test(5u, start, start + 5u * T + T / 2u, T) == 6u);
+    assert(pion_prof_next_period_for_test(5u, start, start + 6u * T, T) == 6u);
+    assert(pion_prof_next_period_for_test(5u, start, start + 7u * T - 1u, T) == 6u);
+    /* Multi-period stalls jump to `in` without a catch-up burst. */
+    assert(pion_prof_next_period_for_test(5u, start, start + 7u * T, T) == 7u);
+    assert(pion_prof_next_period_for_test(5u, start, start + 55u * T + 12345u, T) == 55u);
+    /* Sustained wakeup delays of 500 us and 800 us keep ~1.0x rate without bursts. */
+    const uint64_t delays[2] = {500000ULL, 800000ULL};
+    for (int d = 0; d < 2; d++) {
+        uint64_t lat = delays[d];
+        uint64_t now = start;
+        uint64_t period = 0;
+        uint64_t seed = 0x123456789abcdef0ULL + (uint64_t)d;
+        uint64_t recent[16] = {0};
+        uint64_t head = 0, tail = 0;
+        uint64_t max_in_10ms = 0;
+        const uint64_t N = 10000u;
+        for (uint64_t i = 0; i < N; i++) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            uint64_t at = start + period * T + (seed >> 16) % T;
+            if (at > now) now = at + lat;
+            recent[tail++ & 15u] = now;
+            while (head < tail && now - recent[head & 15u] >= 10000000ULL) head++;
+            if (tail - head > max_in_10ms) max_in_10ms = tail - head;
+            period = pion_prof_next_period_for_test(period, start, now, T);
+        }
+        uint64_t expected = (now - start) / T;
+        assert(N * 99u <= expected * 100u && N * 100u <= expected * 101u);
+        assert(max_in_10ms <= 12u);
+    }
+}
 #endif
 
 enum { FOREIGN_LANES = 4, FOREIGN_ROUNDS = 64 };
@@ -2641,6 +2682,8 @@ int main(int argc, char **argv) {
     assert(turn_n == 0 && p.cpu_samples * 1003u * 2u >= p.cpu_us && p.cpu_samples * 1003u <= p.wall_us * 2u);
     unlink(path);
     printf(": PASS\n");
+    test_sampler_period();
+    printf("[7f-unit] Darwin sampler period advance (no boundary skip, stall jump without burst): PASS\n");
 #endif
 
     snprintf(path, sizeof(path), "/tmp/pion_prof_t8_%ld.raw", (long)getpid());
