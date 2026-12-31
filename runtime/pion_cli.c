@@ -7787,10 +7787,7 @@ static size_t pion_cli_err_tail_append_timeout(unsigned char *tail, size_t tn, l
     if (n <= 0) return tn;
     size_t mn = (size_t)n;
     if (mn >= sizeof(msg)) mn = sizeof(msg) - 1;
-    if (mn >= PION_CLI_ERR_TAIL) {
-        memcpy(tail, msg + (mn - PION_CLI_ERR_TAIL), PION_CLI_ERR_TAIL);
-        return PION_CLI_ERR_TAIL;
-    }
+    _Static_assert(sizeof(msg) <= PION_CLI_ERR_TAIL, "timeout message exceeds PION_CLI_ERR_TAIL");
     if (tn + mn > PION_CLI_ERR_TAIL) {
         size_t keep = PION_CLI_ERR_TAIL - mn;
         memmove(tail, tail + (tn - keep), keep);

@@ -4490,6 +4490,82 @@ test "drv_resolve_simd_archiver finds sibling llvm-ar beside cc and preserves cl
     assert_eq(msvc_lib, cl_dir + "/llvm-lib")
     assert_eq(ok, true)
   })
+  nl_test_with_env(w, ["PION_WIN_ABI", "PATH", "AR"], ["CC", "PION_ZIG"], fn() {
+    drv_setenv("PION_WIN_ABI", "mingw")
+    drv_setenv("PATH", "")
+    drv_setenv("AR", "llvm-ar")
+    let (_, _, ar, msvc_lib, ok) = drv_resolve_simd_archiver(w, host_tgt, cc_dir + "/clang")
+    assert_eq(ar.bin, cc_dir + "/llvm-ar")
+    assert_eq(msvc_lib, "")
+    assert_eq(ok, true)
+    let (_, _, no_ar, _, no_ok) = drv_resolve_simd_archiver(w, host_tgt, no_dir + "/clang")
+    assert_eq(no_ar.bin, "llvm-ar")
+    assert_eq(no_ok, false)
+    drv_setenv("AR", "no-such-ar")
+    let (_, _, miss_ar, miss_lib, miss_ok) = drv_resolve_simd_archiver(w, host_tgt, cc_dir + "/clang")
+    assert_eq(miss_ar.bin, "no-such-ar")
+    assert_eq(miss_lib, "")
+    assert_eq(miss_ok, false)
+    drv_setenv("AR", "/nonexistent/llvm-ar")
+    let (_, _, abs_ar, abs_lib, abs_ok) = drv_resolve_simd_archiver(w, host_tgt, cc_dir + "/clang")
+    assert_eq(abs_ar.bin, "/nonexistent/llvm-ar")
+    assert_eq(abs_lib, "")
+    assert_eq(abs_ok, false)
+  })
+  nl_test_with_env(w, ["PION_WIN_ABI", "PATH", "AR"], ["CC", "PION_ZIG"], fn() {
+    drv_setenv("PION_WIN_ABI", "msvc")
+    drv_setenv("PATH", "")
+    drv_setenv("AR", "llvm-ar")
+    let (_, _, ar, msvc_lib, ok) = drv_resolve_simd_archiver(w, "amd64_win", cl_dir + "/clang-cl")
+    assert_eq(ar.bin, cl_dir + "/llvm-ar")
+    assert_eq(msvc_lib, "")
+    assert_eq(ok, true)
+  })
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_resolve_ar_tool resolves sibling llvm-ar and -gcc/-clang ar across path styles" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let cc_dir = d + "/ccbin"
+  let gcc_dir = d + "/gccbin"
+  let clang_dir = d + "/clangbin"
+  for dir in [cc_dir, gcc_dir, clang_dir] {
+    let _ = fs_mkdir_p(w, dir)
+  }
+  let mk = fn(path : String) -> Unit {
+    let _ = fs_write(w, path, "#!/bin/sh\nexit 0\n")
+    let _ = fs_chmod(w, path, 493)
+  }
+  let is_win = unsafe { c_cli_is_windows() } != 0
+  let exe = if is_win { ".exe" } else { "" }
+  mk(cc_dir + "/clang" + exe)
+  mk(cc_dir + "/llvm-ar" + exe)
+  mk(gcc_dir + "/x86_64-test-gcc")
+  mk(gcc_dir + "/x86_64-test-ar")
+  mk(clang_dir + "/aarch64-test-clang")
+  mk(clang_dir + "/aarch64-test-ar")
+  assert_eq(drv_has_path_sep("C:\\LLVM\\bin\\clang.exe"), true)
+  assert_eq(drv_path_dirname("C:\\LLVM\\bin\\clang.exe"), "C:\\LLVM\\bin")
+  assert_eq(drv_join_native_child(true, "C:\\LLVM\\bin", "llvm-ar"), "C:\\LLVM\\bin/llvm-ar")
+  assert_eq(drv_join_native_child(true, drv_path_dirname("C:\\clang.exe"), "llvm-ar"), "C:/llvm-ar")
+  let host_tgt = drv_host_native_target(w)
+  nl_test_with_env(w, ["CC", "PATH"], ["AR", "PION_ZIG"], fn() {
+    drv_setenv("PATH", "")
+    let cc_arg = if is_win {
+      drv_join_native_child(true, cc_dir, "clang.exe").replace("/", "\\")
+    } else {
+      cc_dir + "/clang"
+    }
+    drv_setenv("CC", cc_arg)
+    let ar = drv_resolve_ar_tool(w, host_tgt)
+    assert_eq(drv_path_basename(ar.bin), "llvm-ar" + exe)
+    assert_eq(drv_is_exec_file(ar.bin), true)
+    drv_setenv("CC", gcc_dir + "/x86_64-test-gcc")
+    assert_eq(drv_resolve_ar_tool(w, host_tgt).bin, gcc_dir + "/x86_64-test-ar")
+    drv_setenv("CC", clang_dir + "/aarch64-test-clang")
+    assert_eq(drv_resolve_ar_tool(w, host_tgt).bin, clang_dir + "/aarch64-test-ar")
+  })
   drv_rm_rf(w, d)
 }
 
