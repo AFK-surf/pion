@@ -363,10 +363,13 @@ case "$UNAME_S:$UNAME_M" in
     RT_FLAGS="-std=c11 -O2 -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     # -march=x86-64 is probed so GCC 15 (Ubuntu 26.04 default x86-64-v3) stays on
     # baseline x86-64 while `zig cc` (which splits -march=x86-64 at '-') skips it.
-    # -mtls-dialect=gnu2 (TLSDESC) matches Linux ARM64 default: executables relax
-    # TLS reads to %fs:offset at link time with zero register clobbers; --emit-cdylib
-    # shared libraries require glibc >= 2.39 (or musl) if dlopen exhausts static TLS
-    # surplus (glibc BZ#31372 fixed in 2.39 / Ubuntu 24.04+).
+    # -mtls-dialect=gnu2 (TLSDESC) matches Linux ARM64 default for tls_state and
+    # musl targets: executables relax TLS reads to %fs:offset at link time with
+    # zero register clobbers. On glibc x86_64/aarch64, default PION_TID_IE=1 uses
+    # initial-exec for t_pion_tid (marking DSOs DF_STATIC_TLS, reserving the
+    # module's ~140 B TLS block from glibc static TLS surplus on dlopen without
+    # dynamic fallback); embedders needing unbounded dlopen dynamic TLS fallback
+    # can rebuild with PION_RT_EXTRA_CFLAGS=-DPION_TID_IE=0.
     # -fcf-protection=none drops the endbr64 that Ubuntu's GCC adds to every
     # function (~1 KB): QBE objects carry no IBT/SHSTK GNU property, so a linked
     # Pion executable never runs with CET enabled and the markers are dead bytes.
