@@ -20203,3 +20203,492 @@ test "qbe_try_norm_w_imm and TInt/TUInt immediate ext parity" {
   assert_eq((0x1_0000_0000L).to_int().to_int64(), 0L)
   assert_eq(((-1L) as UInt).to_int64(), 4294967295L)
 }
+
+///|
+test "literal or-pattern coalescing: single body, short-circuit, int switch, and wasm32" {
+  let count_sub = fn(hay : String, needle : String) -> Int {
+    let mut n = 0
+    let mut i = 0
+    let hlen = hay.length()
+    let nlen = needle.length()
+    while i + nlen <= hlen {
+      let mut ok = true
+      let mut j = 0
+      while j < nlen {
+        if hay.code_unit_at(i + j) != needle.code_unit_at(j) {
+          ok = false
+          break
+        }
+        j = j + 1
+      }
+      if ok {
+        n = n + 1
+        i = i + nlen
+      } else {
+        i = i + 1
+      }
+    }
+    n
+  }
+
+  let src =
+    #|fn or_step(x : Int) -> Int {
+    #|  if x == -99999 { return or_step(x + 1) }
+    #|  let a = x * 3 + 1
+    #|  let b = a + 7
+    #|  b * 2 - 5
+    #|}
+    #|
+    #|pub fn match_str8(op : String) -> Int {
+    #|  match op {
+    #|    "add" | "sub" | "mul" | "div" | "rem" | "and" | "or" | "xor" => or_step(op.length())
+    #|    _ => -1
+    #|  }
+    #|}
+    #|
+    #|pub fn match_char_dense(c : Char) -> Int {
+    #|  match c {
+    #|    'a' | 'b' | 'c' | 'd' => or_step(1)
+    #|    'e' | 'f' => or_step(2)
+    #|    _ => 0
+    #|  }
+    #|}
+    #|
+    #|let BYTE_1 : Byte = 1.to_byte()
+    #|let BYTE_2 : Byte = 2.to_byte()
+    #|let BYTE_3 : Byte = 3.to_byte()
+    #|let BYTE_4 : Byte = 4.to_byte()
+    #|let BYTE_5 : Byte = 5.to_byte()
+    #|let BYTE_6 : Byte = 6.to_byte()
+    #|
+    #|pub fn match_byte_mut(b0 : Byte) -> Int {
+    #|  let mut b : Byte = b0
+    #|  let mut acc = 0
+    #|  if b == 0.to_byte() {
+    #|    b = BYTE_1
+    #|  }
+    #|  acc = match b {
+    #|    BYTE_1 | BYTE_2 | BYTE_3 | BYTE_4 => or_step(b.to_int())
+    #|    BYTE_5 | BYTE_6 => or_step(10)
+    #|    _ => -2
+    #|  }
+    #|  acc
+    #|}
+    #|
+    #|let K_ONE : Int = 1
+    #|let K_TWO : Int = 2
+    #|let K_THREE : Int = 3
+    #|let K_FOUR : Int = 4
+    #|
+    #|pub fn match_int_mut_and_const(x0 : Int) -> Int {
+    #|  let mut x = x0
+    #|  if x == 0 {
+    #|    x = K_ONE
+    #|  }
+    #|  match x {
+    #|    K_ONE | K_TWO | K_THREE | K_FOUR => or_step(x)
+    #|    _ => -4
+    #|  }
+    #|}
+    #|
+    #|pub fn match_int_sparse(x : Int) -> Int {
+    #|  match x {
+    #|    100 | 200 | 1000 | 2000 | 10000 | 20000 | 100000 | 200000 => or_step(7)
+    #|    _ => 9
+    #|  }
+    #|}
+    #|
+    #|pub fn if_or_chain_int(c : Int) -> Int {
+    #|  if c == 1 || c == 2 || c == 3 || c == 4 {
+    #|    or_step(c)
+    #|  } else if c == 5 || c == 6 {
+    #|    or_step(9)
+    #|  } else {
+    #|    -1
+    #|  }
+    #|}
+    #|
+    #|pub fn match_int_dup_key(c : Int) -> Int {
+    #|  match c {
+    #|    1 => 10
+    #|    1 | 2 | 3 | 4 => or_step(2)
+    #|    _ => 30
+    #|  }
+    #|}
+    #|
+    #|pub fn match_tuple_lit(a : String, b : Int) -> Int {
+    #|  match (a, b) {
+    #|    ("x", 1) | ("y", 2) | ("z", 3) | ("w", 4) => or_step(b)
+    #|    ("p", _) | (_, 9) => or_step(8)
+    #|    _ => -3
+    #|  }
+    #|}
+    #|
+    #|pub fn main() -> Int {
+    #|  let mut ok = 0
+    #|  if match_str8("add") == or_step(3) && match_str8("xor") == or_step(3) && match_str8("zz") == -1 { ok = ok + 1 }
+    #|  if match_char_dense('a') == or_step(1) && match_char_dense('d') == or_step(1) && match_char_dense('f') == or_step(2) && match_char_dense('z') == 0 { ok = ok + 1 }
+    #|  if match_byte_mut(0.to_byte()) == or_step(1) && match_byte_mut(4.to_byte()) == or_step(4) && match_byte_mut(6.to_byte()) == or_step(10) && match_byte_mut(9.to_byte()) == -2 { ok = ok + 1 }
+    #|  if match_int_mut_and_const(0) == or_step(1) && match_int_mut_and_const(4) == or_step(4) && match_int_mut_and_const(9) == -4 { ok = ok + 1 }
+    #|  if match_int_sparse(100) == or_step(7) && match_int_sparse(100000) == or_step(7) && match_int_sparse(42) == 9 { ok = ok + 1 }
+    #|  if if_or_chain_int(1) == or_step(1) && if_or_chain_int(4) == or_step(4) && if_or_chain_int(6) == or_step(9) && if_or_chain_int(8) == -1 { ok = ok + 1 }
+    #|  if match_int_dup_key(1) == 10 && match_int_dup_key(2) == or_step(2) && match_int_dup_key(4) == or_step(2) && match_int_dup_key(9) == 30 { ok = ok + 1 }
+    #|  if match_tuple_lit("x", 1) == or_step(1) && match_tuple_lit("w", 4) == or_step(4) && match_tuple_lit("p", 99) == or_step(8) && match_tuple_lit("q", 9) == or_step(8) && match_tuple_lit("q", 1) == -3 { ok = ok + 1 }
+    #|  ok
+    #|}
+  let cr = check_source_files_full("lit_or_coalesce", ["lit_or_coalesce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+
+  // (a) 8-way String literal or-pattern emits body once with 8 short-circuit compares.
+  let f_str = pir_test_extract_fn_ssa(ssa, "$pion_fn_match_str8(")
+  assert_true(count_sub(f_str, "call $pion_fn_or_step(") == 1, "match_str8 or_step count=" + count_sub(f_str, "call $pion_fn_or_step(").to_string() + "\n" + f_str)
+  assert_true(count_sub(f_str, "call $pion_str_eq(") == 8, "match_str8 str_eq count=" + count_sub(f_str, "call $pion_str_eq(").to_string() + "\n" + f_str)
+  assert_true(f_str.contains("@or_r_"), "expected short-circuit @or_r_ labels:\n" + f_str)
+
+  // (b) Dense Char/Int-const/if-chain/dup-key emit jtbl and emit each arm body once.
+  let f_ch = pir_test_extract_fn_ssa(ssa, "$pion_fn_match_char_dense(")
+  assert_true(f_ch.contains("jtbl "), "match_char_dense must emit jtbl:\n" + f_ch)
+  assert_true(count_sub(f_ch, "call $pion_fn_or_step(") == 2, "match_char_dense or_step count=" + count_sub(f_ch, "call $pion_fn_or_step(").to_string() + "\n" + f_ch)
+
+  // Non-folded Byte consts (`1.to_byte()`) stay short-circuit `@or_r_` and still emit each arm body once.
+  let f_by = pir_test_extract_fn_ssa(ssa, "$pion_fn_match_byte_mut(")
+  assert_true(f_by.contains("@or_r_"), "match_byte_mut expected @or_r_:\n" + f_by)
+  assert_true(count_sub(f_by, "call $pion_fn_or_step(") == 2, "match_byte_mut or_step count=" + count_sub(f_by, "call $pion_fn_or_step(").to_string() + "\n" + f_by)
+
+  // Single-arm 4-key membership stays source-order `@or_r_` (no BST bloat) with one arm body.
+  let f_mc = pir_test_extract_fn_ssa(ssa, "$pion_fn_match_int_mut_and_const(")
+  assert_true(f_mc.contains("@or_r_") && !f_mc.contains("jtbl "), "match_int_mut_and_const must stay source-order @or_r_:\n" + f_mc)
+  assert_true(count_sub(f_mc, "call $pion_fn_or_step(") == 1, "match_int_mut_and_const or_step count=" + count_sub(f_mc, "call $pion_fn_or_step(").to_string() + "\n" + f_mc)
+
+  let f_if = pir_test_extract_fn_ssa(ssa, "$pion_fn_if_or_chain_int(")
+  assert_true(f_if.contains("jtbl "), "if_or_chain_int must emit jtbl:\n" + f_if)
+  assert_true(count_sub(f_if, "call $pion_fn_or_step(") == 2, "if_or_chain_int or_step count=" + count_sub(f_if, "call $pion_fn_or_step(").to_string() + "\n" + f_if)
+
+  let f_dup = pir_test_extract_fn_ssa(ssa, "$pion_fn_match_int_dup_key(")
+  assert_true(f_dup.contains("jtbl "), "match_int_dup_key must emit jtbl:\n" + f_dup)
+  assert_true(count_sub(f_dup, "call $pion_fn_or_step(") == 1, "match_int_dup_key or_step count=" + count_sub(f_dup, "call $pion_fn_or_step(").to_string() + "\n" + f_dup)
+
+  // Sparse Int keys emit balanced BST and single arm body.
+  let f_sp = pir_test_extract_fn_ssa(ssa, "$pion_fn_match_int_sparse(")
+  assert_true(!f_sp.contains("jtbl ") && f_sp.contains("@sw_lt") && f_sp.contains("@sw_gt"), "match_int_sparse must emit BST:\n" + f_sp)
+  assert_true(count_sub(f_sp, "call $pion_fn_or_step(") == 1, "match_int_sparse or_step count=" + count_sub(f_sp, "call $pion_fn_or_step(").to_string() + "\n" + f_sp)
+
+  // Tuple literal or-patterns emit each arm body once.
+  let f_tup = pir_test_extract_fn_ssa(ssa, "$pion_fn_match_tuple_lit(")
+  assert_true(count_sub(f_tup, "call $pion_fn_or_step(") == 2, "match_tuple_lit or_step count=" + count_sub(f_tup, "call $pion_fn_or_step(").to_string() + "\n" + f_tup)
+
+  // (c) Wasm32 codegen succeeds cleanly for all cases.
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 lit or-pattern")
+    Err(e) => assert_true(false, e)
+  }
+
+  // Verify custom impl Eq const or-pattern short-circuits strictly left-to-right
+  // and emits the arm body exactly once.
+  let eq_src =
+    #|enum EqTag { Ta; Tb; Tc; Td }
+    #|let eq_log : Array[Int] = []
+    #|impl Eq for EqTag {
+    #|  fn equal(self : EqTag, other : EqTag) -> Bool {
+    #|    let code = match other { Ta => 11; Tb => 22; Tc => 33; Td => 44 }
+    #|    eq_log.push(code)
+    #|    let sc = match self { Ta => 11; Tb => 22; Tc => 33; Td => 44 }
+    #|    sc == code
+    #|  }
+    #|}
+    #|let TAG_A : EqTag = Ta
+    #|let TAG_B : EqTag = Tb
+    #|let TAG_C : EqTag = Tc
+    #|fn hit_tag(n : Int) -> Int {
+    #|  if n == -99999 { return hit_tag(n + 1) }
+    #|  n * 5 + 3
+    #|}
+    #|pub fn match_const_eq(t : EqTag) -> Int {
+    #|  match t {
+    #|    TAG_A | TAG_B | TAG_C => hit_tag(1)
+    #|    _ => -1
+    #|  }
+    #|}
+  let cr_eq = check_source_files_full("lit_or_eq", ["lit_or_eq.pion"], [eq_src])
+  assert_true(cr_eq.diagnostics.length() == 0, check_result_to_json(cr_eq.diagnostics))
+  let ssa_eq = emit_qbe_package_with_tc_target(cr_eq.pkg, cr_eq.tc, true, "").ssa
+  let f_eq = pir_test_extract_fn_ssa(ssa_eq, "$pion_fn_match_const_eq(")
+  assert_true(count_sub(f_eq, "call $pion_fn_hit_tag(") == 1, "match_const_eq hit_tag count=" + count_sub(f_eq, "call $pion_fn_hit_tag(").to_string() + "\n" + f_eq)
+  assert_true(f_eq.contains("@or_r_"), "expected short-circuit @or_r_ for const Eq or-pattern:\n" + f_eq)
+}
+
+///|
+enum LitOrEqTag {
+  Ta
+  Tb
+  Tc
+  Td
+}
+
+///|
+fn lit_or_eq_ord(t : LitOrEqTag) -> Int {
+  match t {
+    Ta => 11
+    Tb => 22
+    Tc => 33
+    Td => 44
+  }
+}
+
+///|
+let lit_or_eq_log : Array[Int] = []
+
+///|
+impl Eq for LitOrEqTag {
+  fn equal(self : LitOrEqTag, other : LitOrEqTag) -> Bool {
+    let oc = lit_or_eq_ord(other)
+    lit_or_eq_log.push(oc)
+    lit_or_eq_ord(self) == oc
+  }
+}
+
+///|
+let LIT_OR_A : LitOrEqTag = Ta
+
+///|
+let LIT_OR_B : LitOrEqTag = Tb
+
+///|
+let LIT_OR_C : LitOrEqTag = Tc
+
+///|
+let LIT_OR_B1 : Byte = 1.to_byte()
+
+///|
+let LIT_OR_B2 : Byte = 2.to_byte()
+
+///|
+let LIT_OR_B3 : Byte = 3.to_byte()
+
+///|
+let LIT_OR_B4 : Byte = 4.to_byte()
+
+///|
+let LIT_OR_B5 : Byte = 5.to_byte()
+
+///|
+let LIT_OR_B6 : Byte = 6.to_byte()
+
+///|
+test "literal or-pattern runtime parity and custom Eq short-circuit order" {
+  let check_str = fn(op : String) -> Int {
+    match op {
+      "add" | "sub" | "mul" | "div" | "rem" | "and" | "or" | "xor" => op.length() * 10
+      _ => -1
+    }
+  }
+  assert_eq(check_str("add"), 30)
+  assert_eq(check_str("rem"), 30)
+  assert_eq(check_str("xor"), 30)
+  assert_eq(check_str("nope"), -1)
+
+  let check_char = fn(c : Char) -> Int {
+    match c {
+      'a' | 'b' | 'c' | 'd' => 1
+      'e' | 'f' => 2
+      _ => 0
+    }
+  }
+  assert_eq(check_char('a'), 1)
+  assert_eq(check_char('d'), 1)
+  assert_eq(check_char('e'), 2)
+  assert_eq(check_char('z'), 0)
+
+  let mut mb : Byte = 0.to_byte()
+  mb = 3.to_byte()
+  let br = match mb {
+    LIT_OR_B1 | LIT_OR_B2 | LIT_OR_B3 | LIT_OR_B4 => 100 + mb.to_int()
+    LIT_OR_B5 | LIT_OR_B6 => 200
+    _ => -2
+  }
+  assert_eq(br, 103)
+
+  let check_dup = fn(c : Int) -> Int {
+    match c {
+      1 => 10
+      1 | 2 | 3 | 4 => 20 + c
+      _ => 30
+    }
+  }
+  assert_eq(check_dup(1), 10)
+  assert_eq(check_dup(2), 22)
+  assert_eq(check_dup(4), 24)
+  assert_eq(check_dup(9), 30)
+
+  let check_tup = fn(a : String, b : Int) -> Int {
+    match (a, b) {
+      ("x", 1) | ("y", 2) | ("z", 3) | ("w", 4) => b * 10
+      ("p", _) | (_, 9) => 88
+      _ => -3
+    }
+  }
+  assert_eq(check_tup("x", 1), 10)
+  assert_eq(check_tup("w", 4), 40)
+  assert_eq(check_tup("p", 99), 88)
+  assert_eq(check_tup("q", 9), 88)
+  assert_eq(check_tup("q", 1), -3)
+
+  let check_eq = fn(t : LitOrEqTag) -> Int {
+    match t {
+      LIT_OR_A | LIT_OR_B | LIT_OR_C => lit_or_eq_ord(t) + 1
+      _ => -1
+    }
+  }
+  lit_or_eq_log.clear()
+  assert_eq(check_eq(Ta), 12)
+  assert_eq(lit_or_eq_log, [11])
+  lit_or_eq_log.clear()
+  assert_eq(check_eq(Tb), 23)
+  assert_eq(lit_or_eq_log, [11, 22])
+  lit_or_eq_log.clear()
+  assert_eq(check_eq(Tc), 34)
+  assert_eq(lit_or_eq_log, [11, 22, 33])
+  lit_or_eq_log.clear()
+  assert_eq(check_eq(Td), -1)
+  assert_eq(lit_or_eq_log, [11, 22, 33])
+}
+
+///|
+test "int switch else-block tail value and alias bindings" {
+  // P0-1a: `||` chain whose else block has a void inner `if` followed by a tail expression.
+  let log : Array[Int] = []
+  let f_or_tail = fn(x : Int) -> Int {
+    if x == 1 || x == 2 || x == 3 {
+      log.push(100)
+      10
+    } else {
+      if x == 4 { log.push(4) }
+      5
+    }
+  }
+  assert_eq(f_or_tail(0), 5)
+  assert_eq(f_or_tail(2), 10)
+  assert_eq(f_or_tail(4), 5)
+  assert_eq(f_or_tail(5), 5)
+  assert_eq(log, [100, 4])
+
+  // P0-1b: pre-existing `==` chain with the same else-block tail shape.
+  let log_eq : Array[Int] = []
+  let f_eq_tail = fn(x : Int) -> Int {
+    if x == 1 {
+      10
+    } else if x == 2 {
+      20
+    } else if x == 3 {
+      30
+    } else {
+      if x == 4 { log_eq.push(4) }
+      5
+    }
+  }
+  assert_eq(f_eq_tail(0), 5)
+  assert_eq(f_eq_tail(2), 20)
+  assert_eq(f_eq_tail(4), 5)
+  assert_eq(f_eq_tail(6), 5)
+  assert_eq(log_eq, [4])
+
+  // P0-1c: `else` block computes a tail expression using the inner `if`'s result.
+  let f_post_use = fn(x : Int) -> Int {
+    if x == 1 || x == 2 || x == 3 {
+      10
+    } else {
+      let r = if x == 4 { 20 } else { 30 }
+      r + 1
+    }
+  }
+  assert_eq(f_post_use(1), 10)
+  assert_eq(f_post_use(4), 21)
+  assert_eq(f_post_use(0), 31)
+  assert_eq(f_post_use(6), 31)
+
+  // P0-1d: char classifier with void newline update and String / Int tail return.
+  let mut lines = 0
+  let f_ws_int = fn(c : Char) -> Int {
+    if c == ' ' || c == '\t' || c == '\r' {
+      0
+    } else {
+      if c == '\n' { lines = lines + 1 }
+      c.to_int()
+    }
+  }
+  assert_eq(f_ws_int('a'), 97)
+  assert_eq(f_ws_int(' '), 0)
+  assert_eq(f_ws_int('\n'), 10)
+  assert_eq(f_ws_int('z'), 122)
+  assert_eq(f_ws_int('\t'), 0)
+  assert_eq(lines, 1)
+
+  let f_ws_str = fn(c : Char) -> String {
+    if c == ' ' || c == '\t' || c == '\r' {
+      "ws"
+    } else {
+      if c == '\n' { lines = lines + 1 }
+      "ch:" + c.to_int().to_string()
+    }
+  }
+  assert_eq(f_ws_str('a'), "ch:97")
+  assert_eq(f_ws_str('\n'), "ch:10")
+  assert_eq(f_ws_str(' '), "ws")
+  assert_eq(lines, 2)
+
+  // P0-2a: immutable alias `let y = x` inside `else` referenced in inner `if` branches.
+  let f_alias_immut = fn(x0 : Int) -> Int {
+    let mut x = x0
+    if x0 == 100 { x = 1 }
+    if x == 1 || x == 2 || x == 3 {
+      10
+    } else {
+      let y = x
+      if y == 4 { y * 2 } else { y + 1 }
+    }
+  }
+  assert_eq(f_alias_immut(0), 1)
+  assert_eq(f_alias_immut(1), 10)
+  assert_eq(f_alias_immut(2), 10)
+  assert_eq(f_alias_immut(3), 10)
+  assert_eq(f_alias_immut(4), 8)
+  assert_eq(f_alias_immut(5), 6)
+  assert_eq(f_alias_immut(6), 7)
+  assert_eq(f_alias_immut(100), 10)
+
+  // P0-2b: mutable alias `let mut y = x` inside `else` mutated in inner `if` branches.
+  let f_alias_mut = fn(x0 : Int) -> Int {
+    let mut x = x0
+    if x0 == 100 { x = 1 }
+    if x == 1 || x == 2 || x == 3 {
+      10
+    } else {
+      let mut y = x
+      if y == 4 { y = y * 3; y } else { y = y + 2; y }
+    }
+  }
+  assert_eq(f_alias_mut(0), 2)
+  assert_eq(f_alias_mut(2), 10)
+  assert_eq(f_alias_mut(4), 12)
+  assert_eq(f_alias_mut(5), 7)
+  assert_eq(f_alias_mut(100), 10)
+
+  // P0-2c: closure over Byte parameter with nested `match` (compiler snapshot alias).
+  let mut base = 10
+  let f_clo_byte = fn(b : Byte) -> Int {
+    match b {
+      LIT_OR_B1 | LIT_OR_B2 | LIT_OR_B3 => base + b.to_int()
+      _ =>
+        match b {
+          LIT_OR_B4 => base + 40 + b.to_int()
+          _ => base + b.to_int() * 2
+        }
+    }
+  }
+  base = 10
+  assert_eq(f_clo_byte(1.to_byte()), 11)
+  assert_eq(f_clo_byte(4.to_byte()), 54)
+  assert_eq(f_clo_byte(5.to_byte()), 20)
+}

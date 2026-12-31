@@ -119,37 +119,75 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false, 
             }
             si = si + 1
           }
-          match pir_match_eq_int_const2(pe.g, cond, pe.var_aliases, extra_aliases) {
-            None => 2
-            Some((root_var, _, root_ty)) => {
-              let mut depth = 1
-              let mut cur = eb
-              while depth < 4 {
-                let step_if = if cur.stmts.length() == 1 {
-                  match cur.stmts[0] { LSIf(c2, _, eb2, _, _) => Some((c2, eb2)); _ => None }
-                } else if cur.stmts.length() == 2 {
-                  match (cur.stmts[0], cur.stmts[1]) {
-                    (LSLet(aname, aty, LVar(src, sty)), LSIf(c2, _, eb2, _, _)) if ty_compat_eq(aty, root_ty) && ty_compat_eq(sty, root_ty) &&
-                      pir_lookup_alias(pe.var_aliases, extra_aliases, src) == root_var => {
-                      extra_aliases.set(aname, root_var)
-                      Some((c2, eb2))
+          let mut root_var = ""
+          let mut root_ty = TUnit
+          let seen_k : Map[Int, Bool] = Map([])
+          let mut ok_head = true
+          let w0 : Array[LExpr] = [cond]
+          while w0.length() > 0 {
+            let cur0 = match w0.pop() { Some(e) => e; None => break }
+            match cur0 {
+              LBin("||", wl, wr, _) => { w0.push(wr); w0.push(wl) }
+              _ =>
+                match pir_match_eq_int_const2(pe.g, cur0, pe.var_aliases, extra_aliases) {
+                  Some((rv, k, rt)) => {
+                    if root_var.length() == 0 {
+                      root_var = rv
+                      root_ty = rt
+                    } else if rv != root_var || !ty_compat_eq(rt, root_ty) {
+                      ok_head = false
+                      break
                     }
-                    _ => None
+                    seen_k.set(k, true)
                   }
-                } else { None }
-                match step_if {
-                  Some((c2, eb2)) =>
-                    match pir_match_eq_int_const2(pe.g, c2, pe.var_aliases, extra_aliases) {
-                      Some((rv2, _, rt2)) if rv2 == root_var && ty_compat_eq(rt2, root_ty) => {
-                        depth = depth + 1; cur = eb2; continue
-                      }
-                      _ => break
-                    }
-                  None => break
+                  None => { ok_head = false; break }
                 }
-              }
-              if depth >= 4 { 0 } else { 2 }
             }
+          }
+          if !ok_head || seen_k.length() == 0 { 2 } else {
+            let mut cur = eb
+            let mut arms_n = 1
+            while seen_k.length() < 4 || (arms_n < 2 && seen_k.length() < 8) {
+              let step_if = if cur.stmts.length() == 1 {
+                match cur.stmts[0] { LSIf(c2, _, eb2, d2, _) if (match cur.tail { None => true; Some(LVar(ft, _)) => d2.length() > 0 && ft == d2; _ => false }) => Some((c2, eb2)); _ => None }
+              } else if cur.stmts.length() == 2 {
+                match (cur.stmts[0], cur.stmts[1]) {
+                  (LSLet(aname, aty, LVar(src, sty)), LSIf(c2, _, eb2, d2, _)) if !pe.mut_vars.contains(aname) && !pe.g.boxed_mut_vars.contains(aname) && ty_compat_eq(aty, root_ty) && ty_compat_eq(sty, root_ty) &&
+                    (match cur.tail { None => true; Some(LVar(ft, _)) => d2.length() > 0 && ft == d2; _ => false }) &&
+                    pir_lookup_alias(pe.var_aliases, extra_aliases, src) == root_var => {
+                    extra_aliases.set(aname, root_var)
+                    Some((c2, eb2))
+                  }
+                  _ => None
+                }
+              } else { None }
+              match step_if {
+                Some((c2, eb2)) => {
+                  let mut ok2 = true
+                  let batch : Array[Int] = []
+                  let w2 : Array[LExpr] = [c2]
+                  while w2.length() > 0 {
+                    let cur2 = match w2.pop() { Some(e) => e; None => break }
+                    match cur2 {
+                      LBin("||", wl, wr, _) => { w2.push(wr); w2.push(wl) }
+                      _ =>
+                        match pir_match_eq_int_const2(pe.g, cur2, pe.var_aliases, extra_aliases) {
+                          Some((rv2, k2, rt2)) if rv2 == root_var && ty_compat_eq(rt2, root_ty) => batch.push(k2)
+                          _ => { ok2 = false; break }
+                        }
+                    }
+                  }
+                  if !ok2 || batch.length() == 0 { break }
+                  let before = seen_k.length()
+                  for k2 in batch { seen_k.set(k2, true) }
+                  if seen_k.length() > before { arms_n = arms_n + 1 }
+                  cur = eb2
+                  continue
+                }
+                None => break
+              }
+            }
+            if seen_k.length() >= 8 || (seen_k.length() >= 4 && arms_n >= 2) { 0 } else { 2 }
           }
         }
       }

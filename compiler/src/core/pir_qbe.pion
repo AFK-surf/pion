@@ -7106,31 +7106,58 @@ fn pir_try_emit_int_switch_with_alias(
   if init_alias_k.length() > 0 && init_alias_v.length() > 0 {
     extra_aliases.set(init_alias_k, init_alias_v)
   }
-  let (root_var, first_k, root_ty) = match pir_match_eq_int_const2(g, cond, pe.var_aliases, extra_aliases) {
-    Some(p) => p
-    None => return false
-  }
-  let keys : Array[Int] = [first_k]
-  let arm_idxs : Array[Int] = [0]
+  let mut root_var = ""
+  let mut root_ty = TUnit
+  let keys : Array[Int] = []
+  let arm_idxs : Array[Int] = []
   let arm_bodies : Array[LBlock] = []
   let arm_key_map : Map[String, Int] = Map([])
   let dup_flag : Array[Bool] = [false]
-  let _ = pir_switch_intern_arm(arm_bodies, arm_key_map, tb, dup_flag)
   let seen_keys : Map[Int, Bool] = Map([])
-  seen_keys.set(first_k, true)
 
+  // Unwind a single `==` or a `||` chain of `root_var == K` leaves into arm 0.
+  let work : Array[LExpr] = [cond]
+  while work.length() > 0 {
+    let cur = match work.pop() { Some(e) => e; None => break }
+    match cur {
+      LBin("||", wl, wr, _) => { work.push(wr); work.push(wl) }
+      _ =>
+        match pir_match_eq_int_const2(g, cur, pe.var_aliases, extra_aliases) {
+          Some((v, k, vt)) => {
+            if root_var.length() == 0 {
+              root_var = v
+              root_ty = vt
+            } else if v != root_var || !ty_compat_eq(vt, root_ty) {
+              return false
+            }
+            if !seen_keys.contains(k) {
+              seen_keys.set(k, true)
+              keys.push(k)
+              arm_idxs.push(0)
+            }
+          }
+          None => return false
+        }
+    }
+  }
+  if keys.length() == 0 { return false }
+  let _ = pir_switch_intern_arm(arm_bodies, arm_key_map, tb, dup_flag)
+
+  let dropped : Array[String] = []
   let mut cur_eb = eb
   let mut def_blk = eb
   while true {
     let mut step_if : Option[(LExpr, LBlock, LBlock)] = None
+    let mut pend = ""
     if cur_eb.stmts.length() == 1 {
-      if cur_eb.stmts[0] is LSIf(c2, tb2, eb2, _, _) { step_if = Some((c2, tb2, eb2)) }
+      if cur_eb.stmts[0] is LSIf(c2, tb2, eb2, d2, _) && (match cur_eb.tail { None => true; Some(LVar(ft, _)) => d2.length() > 0 && ft == d2; _ => false }) { step_if = Some((c2, tb2, eb2)) }
     } else if cur_eb.stmts.length() == 2 {
       match (cur_eb.stmts[0], cur_eb.stmts[1]) {
-        (LSLet(aname, aty, LVar(src, sty)), LSIf(c2, tb2, eb2, _, _)) if ty_compat_eq(aty, root_ty) && ty_compat_eq(sty, root_ty) => {
+        (LSLet(aname, aty, LVar(src, sty)), LSIf(c2, tb2, eb2, d2, _)) if !pe.mut_vars.contains(aname) && !g.boxed_mut_vars.contains(aname) && ty_compat_eq(aty, root_ty) && ty_compat_eq(sty, root_ty) && (match cur_eb.tail { None => true; Some(LVar(ft, _)) => d2.length() > 0 && ft == d2; _ => false }) => {
           let rsrc = pir_lookup_alias(pe.var_aliases, extra_aliases, src)
           if rsrc == root_var {
             extra_aliases.set(aname, root_var)
+            pend = aname
             step_if = Some((c2, tb2, eb2))
           }
         }
@@ -7138,28 +7165,45 @@ fn pir_try_emit_int_switch_with_alias(
       }
     }
     match step_if {
-      Some((c2, tb2, eb2)) =>
-        match pir_match_eq_int_const2(g, c2, pe.var_aliases, extra_aliases) {
-          Some((v2, k2, t2_ty)) =>
-            if v2 == root_var && ty_compat_eq(t2_ty, root_ty) && !seen_keys.contains(k2) {
-              seen_keys.set(k2, true)
-              let aidx = pir_switch_intern_arm(arm_bodies, arm_key_map, tb2, dup_flag)
-              keys.push(k2)
-              arm_idxs.push(aidx)
-              cur_eb = eb2
-              def_blk = eb2
-              continue
-            } else {
-              break
-            }
-          None => break
+      Some((c2, tb2, eb2)) => {
+        let batch : Array[Int] = []
+        let mut ok_or = true
+        let w2 : Array[LExpr] = [c2]
+        while w2.length() > 0 {
+          let cur2 = match w2.pop() { Some(e) => e; None => break }
+          match cur2 {
+            LBin("||", wl, wr, _) => { w2.push(wr); w2.push(wl) }
+            _ =>
+              match pir_match_eq_int_const2(g, cur2, pe.var_aliases, extra_aliases) {
+                Some((v2, k2, t2_ty)) if v2 == root_var && ty_compat_eq(t2_ty, root_ty) =>
+                  batch.push(k2)
+                _ => { ok_or = false; break }
+              }
+          }
         }
+        if !ok_or || batch.length() == 0 { break }
+        if pend.length() > 0 { dropped.push(pend) }
+        let mut aidx = -1
+        for k2 in batch {
+          if !seen_keys.contains(k2) {
+            seen_keys.set(k2, true)
+            if aidx < 0 { aidx = pir_switch_intern_arm(arm_bodies, arm_key_map, tb2, dup_flag) }
+            keys.push(k2)
+            arm_idxs.push(aidx)
+          }
+        }
+        cur_eb = eb2
+        def_blk = eb2
+        continue
+      }
       None => break
     }
   }
 
   let n = keys.length()
   if n < 4 && !(n >= 2 && dup_flag[0]) { return false }
+  // One `||` group against a default is a membership test: keep its compares in source order.
+  if n < 8 && arm_bodies.length() < 2 && !dup_flag[0] { return false }
   if init_alias_k.length() > 0 {
     let mut ai = 0
     while ai < arm_bodies.length() {
@@ -7181,6 +7225,7 @@ fn pir_try_emit_int_switch_with_alias(
     ""
   }
   let sv = pir_emit_expr_borrowed(pe, LVar(root_var, root_ty), [])
+  for nm in dropped { pir_bind_var(pe, nm, root_ty, sv.reg) }
   let sreg = pir_coerce_switch_w(g, sv, root_ty)
   let dir_res = pir_emit_int_switch_dispatch(
     pe, sreg, keys, arm_idxs, arm_bodies, def_blk,
