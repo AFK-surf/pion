@@ -322,3 +322,86 @@ test "package pack: indexed with the package's record" (w : World) {
   drv_cas_pin_close(w, pin)
   drv_rm_rf(w, d)
 }
+
+///|
+fn pkg_pack_wide_struct_src(name : String, n : Int, str_slots : Array[Int]) -> String {
+  let is_str = fn(idx : Int) -> Bool {
+    for s in str_slots { if s == idx { return true } }
+    false
+  }
+  let sb = StringBuilder()
+  sb.write_string("pub struct "); sb.write_string(name); sb.write_string(" {\n")
+  for i in 0..<n {
+    sb.write_string("  f"); sb.write_string(i.to_string()); sb.write_string(" : ")
+    sb.write_string(if is_str(i) { "String\n" } else { "Double\n" })
+  }
+  sb.write_string("}\n")
+  sb.to_string()
+}
+
+///|
+fn pkg_pack_wide_ctor_src(fn_name : String, name : String, n : Int, str_slots : Array[Int]) -> String {
+  let is_str = fn(idx : Int) -> Bool {
+    for s in str_slots { if s == idx { return true } }
+    false
+  }
+  let sb = StringBuilder()
+  sb.write_string("pub fn "); sb.write_string(fn_name); sb.write_string("(k : Int) -> "); sb.write_string(name); sb.write_string(" {\n  "); sb.write_string(name); sb.write_string("::{\n")
+  for i in 0..<n {
+    sb.write_string("    f"); sb.write_string(i.to_string()); sb.write_string(": ")
+    sb.write_string(if is_str(i) { "k.to_string(),\n" } else { "0.282842712474619,\n" })
+  }
+  sb.write_string("  }\n}\n")
+  sb.to_string()
+}
+
+///|
+test "package slices: distinct wide (>127-slot) structs keep distinct descriptors across slices and clash fails closed" (w : World) {
+  let types_src = pkg_pack_wide_struct_src("WideA", 149, [0, 148]) + pkg_pack_wide_struct_src("WideB", 138, [1, 137])
+  let fa_src = pkg_pack_wide_ctor_src("mk_wide_a", "WideA", 149, [0, 148])
+  let fb_src = pkg_pack_wide_ctor_src("mk_wide_b", "WideB", 138, [1, 137])
+  let d = unit_recs_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/ssa")
+  let sizes = PkgSliceSizes::{ min: 1, max: 1, unit: 0 }
+  let t = pkg_pack_test_open(w, d, [types_src, fa_src, fb_src])
+  let slices = qbe_pkg_slices(t.units.groups, 0, sizes=sizes)
+  assert_true(slices.length() >= 2, "expected >= 2 slices, got " + slices.length().to_string())
+  let parts : Array[PkgSliceOut] = []
+  for slice in slices {
+    let ssa = pkg_pack_test_finish(pkg_pack_test_make(t, 0, slice).ssa)
+    parts.push(PkgSliceOut::{ key: "", lines: "", simd: false, asks: [], sent: [], text: ssa, runs: [0, ssa.length()] })
+  }
+  let clash : Array[String] = []
+  let _ = pkg_slices_merge(parts, clash=Some(clash))
+  assert_true(clash.length() == 0, "unexpected clash: " + clash.join("\n====\n"))
+  let got = pkg_emit_sliced(w, t.units, 0, d, t.node.sources, fn(slice) { Ok(pkg_pack_test_make(t, 0, slice)) }, pkg_pack_test_finish, sizes=sizes)
+  let merged_ssa = match got { Ok(Some(res)) => res.ssa; _ => panic("expected sliced emission") }
+  let exp_a = "w_" + slice_str(cas_sha256_hex(qbe_slots_canonical_key([0, 148])), 0, 32)
+  let exp_b = "w_" + slice_str(cas_sha256_hex(qbe_slots_canonical_key([1, 137])), 0, 32)
+  assert_true(exp_a != exp_b, "hashes must differ")
+  assert_true(merged_ssa.contains("function $pion_drop_slots_" + exp_a + "("), "missing drop A")
+  assert_true(merged_ssa.contains("function $pion_drop_slots_" + exp_b + "("), "missing drop B")
+  assert_true(merged_ssa.contains("data $pion_ops_slots_" + exp_a + " ="), "missing ops A")
+  assert_true(merged_ssa.contains("data $pion_ops_slots_" + exp_b + " ="), "missing ops B")
+  // Negative: conflicting same-name wide descriptor across slices must populate clash and fail closed without writing .pack.
+  let c_dir = unit_recs_test_dir(w)
+  let _ = fs_mkdir_p(w, c_dir + "/ssa")
+  let tc = pkg_pack_test_open(w, c_dir, [types_src, fa_src, fb_src])
+  let fake_a = "function $pion_drop_slots_w_0(l %p) {\n@start\n    %a =l add %p, 0\n    ret\n}\n\n"
+  let fake_b = "function $pion_drop_slots_w_0(l %p) {\n@start\n    %a =l add %p, 8\n    ret\n}\n\n"
+  let neg_clash : Array[String] = []
+  let p_of = fn(ssa : String) -> PkgSliceOut {
+    PkgSliceOut::{ key: "", lines: "", simd: false, asks: [], sent: [], text: ssa, runs: [0, ssa.length()] }
+  }
+  let _ = pkg_slices_merge([p_of(fake_a), p_of(fake_b)], clash=Some(neg_clash))
+  assert_eq(neg_clash.length(), 1)
+  let call_idx = AtomicInt::new(0)
+  let neg_got = pkg_emit_sliced(w, tc.units, 0, c_dir, tc.node.sources, fn(_) {
+    let i = call_idx.fetch_add(1)
+    Ok(QbeEmitResult::{ error_json: "", ssa: if i == 0 { fake_a } else { fake_b }, has_main: false, emitted_monos: [], mono_requests: [], syms_sidecar: "", used_ext_simd: false })
+  }, fn(s) { s }, sizes=sizes)
+  assert_true(neg_got is Ok(None), "expected fail-closed Ok(None) on slice clash")
+  assert_true(!drv_is_regular_file(pkg_pack_file(c_dir, tc.units.recs_key, 0)), "clash must not write .pack")
+  drv_rm_rf(w, d)
+  drv_rm_rf(w, c_dir)
+}
