@@ -4361,7 +4361,8 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
         return pion_cli_spawn_err_buf(prog, spawn_err, capture, echo, out_len);
     }
     int has_timeout = (timeout_ms > 0);
-    int64_t deadline_ms = has_timeout ? (pion_cli_mono_ms() + timeout_ms) : 0;
+    int64_t now_ms = has_timeout ? pion_cli_mono_ms() : 0;
+    int64_t deadline_ms = has_timeout ? (timeout_ms > INT64_MAX - now_ms ? INT64_MAX : now_ms + timeout_ms) : 0;
     int timed_out = 0;
     uint8_t *buf = NULL;
     size_t len = 0;

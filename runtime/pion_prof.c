@@ -2149,7 +2149,12 @@ void pion_prof_on_rc_freeze(uint16_t type_tag, int is_immortal) {
 /* The timer lock protects only the wait and shutdown. Never hold it
  * while taking g_ctrl_mu or joining the worker. */
 static pthread_mutex_t g_snap_mu = PTHREAD_MUTEX_INITIALIZER;
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+static pthread_cond_t g_snap_cv;
+static clockid_t g_snap_clock = CLOCK_REALTIME;
+#else
 static pthread_cond_t g_snap_cv = PTHREAD_COND_INITIALIZER;
+#endif
 static pthread_t g_snap_thread;
 static pid_t g_snap_pid;
 static int g_snap_sec;
@@ -2168,12 +2173,31 @@ static void *pion_prof_snap_worker(void *arg) {
 
     pthread_mutex_lock(&g_snap_mu);
     while (!g_snap_stop) {
+#if defined(__APPLE__)
+        uint64_t end_us = pion_prof_now_wall_us() + (uint64_t)g_snap_sec * 1000000ULL;
+        int rc = 0;
+        while (!g_snap_stop && rc == 0) {
+            uint64_t now_us = pion_prof_now_wall_us();
+            if (now_us >= end_us) {
+                rc = ETIMEDOUT;
+                break;
+            }
+            uint64_t rem_us = end_us - now_us;
+            struct timespec rel = {(time_t)(rem_us / 1000000ULL), (long)(rem_us % 1000000ULL) * 1000L};
+            rc = pthread_cond_timedwait_relative_np(&g_snap_cv, &g_snap_mu, &rel);
+        }
+#else
         struct timespec deadline;
+#if defined(CLOCK_MONOTONIC)
+        if (clock_gettime(g_snap_clock, &deadline) != 0) break;
+#else
         if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) break;
+#endif
         deadline.tv_sec += g_snap_sec;
         int rc = 0;
         while (!g_snap_stop && rc == 0)
             rc = pthread_cond_timedwait(&g_snap_cv, &g_snap_mu, &deadline);
+#endif
         if (g_snap_stop || rc != ETIMEDOUT) break;
         pthread_mutex_unlock(&g_snap_mu);
         (void)pion_prof_snapshot(NULL);
@@ -2307,6 +2331,22 @@ void pion_prof_init(void) {
         atomic_store_explicit(&g_flushed, 0, memory_order_release);
         __atomic_store_n(&pion_prof_active_modes, g_modes, __ATOMIC_RELEASE);
         if (g_snap_sec) {
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+            pthread_condattr_t cattr;
+            int cv_ok = 0;
+            if (pthread_condattr_init(&cattr) == 0) {
+                if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0 &&
+                    pthread_cond_init(&g_snap_cv, &cattr) == 0) {
+                    g_snap_clock = CLOCK_MONOTONIC;
+                    cv_ok = 1;
+                }
+                pthread_condattr_destroy(&cattr);
+            }
+            if (!cv_ok) {
+                pthread_cond_init(&g_snap_cv, NULL);
+                g_snap_clock = CLOCK_REALTIME;
+            }
+#endif
             g_snap_pid = getpid();
             g_snap_started = pthread_create(&g_snap_thread, NULL, pion_prof_snap_worker, NULL) == 0;
         }

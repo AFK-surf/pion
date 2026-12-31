@@ -246,6 +246,7 @@ int32_t pion_term_restore(int32_t fd, char *err_buf, int32_t err_cap) {
 static uint8_t g_pending[PION_TERM_WREAD * 3 + 8];
 static int g_pending_len = 0;
 static WCHAR g_high_surrogate = 0;
+static int g_cooked_line_more = 0;
 
 static int64_t mono_ms(void) {
     return (int64_t)GetTickCount64();
@@ -268,13 +269,50 @@ static int is_char_record(const INPUT_RECORD *r) {
     return (r->Event.KeyEvent.dwControlKeyState & ctrl) && (vk == VK_SPACE || vk == '2');
 }
 
-static int console_has_char(HANDLE in, char *err_buf, int32_t err_cap, int *error) {
+static int is_line_terminator(const INPUT_RECORD *r) {
+    if (r->EventType != KEY_EVENT || !r->Event.KeyEvent.bKeyDown) return 0;
+    return r->Event.KeyEvent.uChar.UnicodeChar == L'\r';
+}
+
+static int console_input_ready(HANDLE in, int cooked, int *has_pending,
+                               char *err_buf, int32_t err_cap, int *error) {
     INPUT_RECORD recs[64];
     DWORD n = 0;
     *error = 0;
+    *has_pending = 0;
     if (!PeekConsoleInputW(in, recs, 64, &n)) {
         set_win_err(err_buf, err_cap, "PeekConsoleInputW failed", GetLastError());
         *error = 1;
+        return 0;
+    }
+    if (cooked) {
+        for (DWORD i = 0; i < n; i++) {
+            if (is_line_terminator(&recs[i])) return 1;
+        }
+        DWORD total = 0;
+        if (n == 64 && GetNumberOfConsoleInputEvents(in, &total) && total > 64) {
+            INPUT_RECORD *all = (INPUT_RECORD *)malloc((size_t)total * sizeof(INPUT_RECORD));
+            if (all) {
+                DWORD got = 0;
+                if (PeekConsoleInputW(in, all, total, &got)) {
+                    int ready = 0;
+                    for (DWORD i = 0; i < got; i++) {
+                        if (is_line_terminator(&all[i])) {
+                            ready = 1;
+                            break;
+                        }
+                    }
+                    free(all);
+                    if (ready) return 1;
+                    *has_pending = (got > 0);
+                    return 0;
+                }
+                free(all);
+            }
+            *has_pending = 1;
+            return 0;
+        }
+        if (n > 0) *has_pending = 1;
         return 0;
     }
     for (DWORD i = 0; i < n; i++) {
@@ -291,26 +329,41 @@ static int console_has_char(HANDLE in, char *err_buf, int32_t err_cap, int *erro
 static int32_t read_console(HANDLE in, uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
                             char *err_buf, int32_t err_cap) {
     int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
+    DWORD nap = 1;
     for (;;) {
-        DWORD wait_ms = INFINITE;
-        if (timeout_ms == 0) {
-            wait_ms = 0;
-        } else if (timeout_ms > 0) {
-            int64_t left = deadline - mono_ms();
-            if (left <= 0) return -1;
-            wait_ms = (DWORD)left;
-        }
-        DWORD w = WaitForSingleObject(in, wait_ms);
-        if (w == WAIT_TIMEOUT) return -1;
-        if (w != WAIT_OBJECT_0) {
-            set_win_err(err_buf, err_cap, "WaitForSingleObject(console) failed", GetLastError());
-            return -2;
-        }
-        int error = 0;
-        if (!console_has_char(in, err_buf, err_cap, &error)) {
-            if (error) return -2;
-            if (timeout_ms == 0) return -1;
-            continue;
+        DWORD cmode = 0;
+        int line_mode = (GetConsoleMode(in, &cmode) && (cmode & ENABLE_LINE_INPUT) != 0);
+        if (!line_mode) g_cooked_line_more = 0;
+        int cooked = (timeout_ms >= 0 && line_mode);
+        if (!(line_mode && g_cooked_line_more)) {
+            DWORD wait_ms = INFINITE;
+            if (timeout_ms == 0) {
+                wait_ms = 0;
+            } else if (timeout_ms > 0) {
+                int64_t left = deadline - mono_ms();
+                if (left <= 0) return -1;
+                wait_ms = (DWORD)left;
+            }
+            DWORD w = WaitForSingleObject(in, wait_ms);
+            if (w == WAIT_TIMEOUT) return -1;
+            if (w != WAIT_OBJECT_0) {
+                set_win_err(err_buf, err_cap, "WaitForSingleObject(console) failed", GetLastError());
+                return -2;
+            }
+            int error = 0;
+            int has_pending = 0;
+            if (!console_input_ready(in, cooked, &has_pending, err_buf, err_cap, &error)) {
+                if (error) return -2;
+                if (timeout_ms == 0) return -1;
+                if (has_pending) {
+                    int64_t left = deadline - mono_ms();
+                    if (left <= 0) return -1;
+                    DWORD sl = nap < (DWORD)left ? nap : (DWORD)left;
+                    Sleep(sl);
+                    if (nap < 16) nap *= 2;
+                }
+                continue;
+            }
         }
         WCHAR wbuf[PION_TERM_WREAD + 1];
         DWORD start = 0;
@@ -319,12 +372,17 @@ static int32_t read_console(HANDLE in, uint8_t *buf, int32_t max_bytes, int32_t 
             g_high_surrogate = 0;
             start = 1;
         }
-        DWORD got = 0;
-        if (!ReadConsoleW(in, wbuf + start, PION_TERM_WREAD, &got, NULL)) {
+        DWORD raw_got = 0;
+        if (!ReadConsoleW(in, wbuf + start, PION_TERM_WREAD, &raw_got, NULL)) {
+            g_cooked_line_more = 0;
             set_win_err(err_buf, err_cap, "ReadConsoleW failed", GetLastError());
             return -2;
         }
-        got += start;
+        if (line_mode) {
+            WCHAR eol = (cmode & ENABLE_PROCESSED_INPUT) ? L'\n' : L'\r';
+            g_cooked_line_more = (raw_got == PION_TERM_WREAD && wbuf[start + raw_got - 1] != eol);
+        }
+        DWORD got = raw_got + start;
         if (got > 0 && wbuf[got - 1] >= 0xD800 && wbuf[got - 1] <= 0xDBFF) {
             g_high_surrogate = wbuf[--got]; /* its low half comes next */
         }
@@ -566,6 +624,9 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     ensure_init();
     HANDLE in = console_input(err_buf, err_cap, "read_password");
     if (!in) return NULL;
+    EnterCriticalSection(&g_read_cs);
+    g_cooked_line_more = 0;
+    LeaveCriticalSection(&g_read_cs);
     EnterCriticalSection(&g_cs);
     DWORD mode = 0;
     if (!GetConsoleMode(in, &mode)) {
