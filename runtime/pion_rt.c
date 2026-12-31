@@ -311,6 +311,12 @@ typedef struct PionTlSlot { uint64_t val; uint64_t st; } PionTlSlot;
 #endif
 #endif
 #if PION_TID_IE
+#if !defined(__linux__) || !defined(__GLIBC__) || \
+    (!defined(__x86_64__) && !defined(__aarch64__)) || \
+    defined(__ANDROID__) || defined(__OHOS__) || PION_TP_CACHE || \
+    defined(PION_MODEL_CHECK) || defined(PION_PROF)
+#error "PION_TID_IE=1 requires Linux glibc x86_64/aarch64 without Android/OHOS, PION_TP_CACHE, PION_MODEL_CHECK, or PION_PROF"
+#endif
 static _Thread_local __attribute__((tls_model("initial-exec"))) uint32_t t_pion_tid = UINT32_MAX;
 static PION_NOINLINE PION_MINSIZE void pion_set_cur_tid(PionThreadTLS *tls, uint32_t tid) {
     tls->tid = tid;
