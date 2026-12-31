@@ -4855,13 +4855,16 @@ fn lint_dlp_check_expr(
                 break
               }
             }
-            None => {
-              let site = LintInlineSite::{ fn_id: cur_fn_id, span: sp, count: n }
-              match clusters.get(key) {
-                Some(arr) => arr.push(site)
-                None => clusters.set(key, [site])
+            // Only functions and methods count toward a cluster; constants and field defaults
+            // pass an empty `cur_fn_id`.
+            None =>
+              if cur_fn_id != "" {
+                let site = LintInlineSite::{ fn_id: cur_fn_id, span: sp, count: n }
+                match clusters.get(key) {
+                  Some(arr) => arr.push(site)
+                  None => clusters.set(key, [site])
+                }
               }
-            }
           }
         }
       }
@@ -5142,12 +5145,12 @@ pub fn lint_check_dup_literal_predicates(pkg : Package, tc : TypeChecker, out : 
         DFn(fd) => lint_dlp_check_body(tc, tls, preds_by_key, clusters, f.path, fd.span, pred_spans.contains(span_key(fd.span)), fd.params, fd.body, out)
         DExternFn(ed) if ed.has_body => lint_dlp_check_body(tc, tls, preds_by_key, clusters, f.path, ed.span, false, ed.params, ed.body, out)
         DImpl(id) => { for md in id.methods { lint_dlp_check_body(tc, tls, preds_by_key, clusters, f.path, md.span, false, md.params, md.body, out) } }
-        DConst(cd) => lint_dlp_check_expr(tc, tls, preds_by_key, clusters, Map([]), f.path, cd.span, span_key(cd.span), false, cd.value, out)
+        DConst(cd) => lint_dlp_check_expr(tc, tls, preds_by_key, clusters, Map([]), f.path, cd.span, "", false, cd.value, out)
         DStruct(sd) => {
           for sf in sd.fields {
             match sf.json {
               Some(ja) => match ja.default_expr {
-                Some(de) => lint_dlp_check_expr(tc, tls, preds_by_key, clusters, Map([]), f.path, sd.span, span_key(sd.span), false, de, out)
+                Some(de) => lint_dlp_check_expr(tc, tls, preds_by_key, clusters, Map([]), f.path, sd.span, "", false, de, out)
                 None => ()
               }
               None => ()
@@ -5184,8 +5187,19 @@ pub fn lint_check_dup_literal_predicates(pkg : Package, tc : TypeChecker, out : 
 }
 
 ///|
-fn lint_msl_is_arr_ty(ty : Ty) -> Bool {
-  match ty { TArray(_) | TFixedArray(_) | TImmArray(_) => true; _ => false }
+fn lint_msl_arr_elem_ty(ty : Ty) -> Option[Ty] {
+  match ty { TArray(e) | TFixedArray(e) | TImmArray(e) => Some(e); _ => None }
+}
+
+///|
+/// Whether `==` on `ty` is the built-in value comparison all the way down, the one `contains`
+/// makes too: no custom `impl Eq` inside (`contains` would call its `equal` with the operands
+/// swapped), and no type parameter, function, `dyn` or unknown type.
+fn lint_msl_ty_is_pure_builtin_eq(tc : TypeChecker, ty : Ty) -> Bool {
+  match ty {
+    TError | TNever => false
+    _ => eq_comparable(tc, ty) && !ty_has_custom_eq(tc, ty) && !ty_has_fn_ty(tc, ty, [])
+  }
 }
 
 ///|
@@ -5199,7 +5213,13 @@ fn lint_msl_is_pure_no_call(tc : TypeChecker, tls : Map[String, Bool], shadow : 
     EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) => true
     EIdent(nm, _) => shadow.contains(nm) || (!tls.contains(nm) && !tc.thread_local_consts.contains(nm))
     EField(b, _, _) => lint_msl_is_pure_no_call(tc, tls, shadow, b)
-    EAs(x, _, _) => lint_msl_is_pure_no_call(tc, tls, shadow, x)
+    // `contains` evaluates its target even for an empty array, the loop only per element:
+    // a conversion out of a floating-point, pointer, `dyn` or untyped operand is not taken as plain.
+    EAs(x, _, _) =>
+      match tc_expr_ty_get(tc, expr_span(x)) {
+        Some(TFloat) | Some(TDouble) | Some(TPtr) | Some(TDynTrait(_)) | None => false
+        _ => lint_msl_is_pure_no_call(tc, tls, shadow, x)
+      }
     EUnary(op, x, _) if op == "-" || op == "!" || op == "~" => lint_msl_is_pure_no_call(tc, tls, shadow, x)
     _ => false
   }
@@ -5325,16 +5345,28 @@ fn lint_msl_stmts_mention(ss : Array[Stmt], name : String, start_idx : Int) -> B
 }
 
 ///|
-fn lint_msl_is_len_call(e : Expr) -> Option[Expr] {
+/// `recv.length()` on a non-`#thread_local` path of a built-in `Array`/`FixedArray`/`ImmArray`/
+/// `String`/`StrView`: it runs no user code, so a length taken before the loop still holds.
+/// Any other `length()` may run a user method that changes the array.
+fn lint_msl_is_len_call(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], e : Expr) -> Option[Expr] {
   match e {
-    EMethodCall(recv, "length", args, _) if args.length() == 0 && li_is_pure_path(recv) => Some(recv)
+    EMethodCall(recv, "length", args, _) if args.length() == 0 && li_is_pure_path(recv) => {
+      match tc_expr_ty_get(tc, expr_span(recv)) {
+        Some(TArray(_)) | Some(TFixedArray(_)) | Some(TImmArray(_)) | Some(TString) | Some(TStrView) => ()
+        _ => return None
+      }
+      match ls_chain_subject_root(recv) {
+        Some(rt) if !(tls.contains(rt) && !shadow.contains(rt)) => Some(recv)
+        _ => None
+      }
+    }
     _ => None
   }
 }
 
 ///|
-fn lint_msl_resolve_len_of(e : Expr, len_of : Map[String, Expr]) -> Option[Expr] {
-  match lint_msl_is_len_call(e) {
+fn lint_msl_resolve_len_of(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], e : Expr, len_of : Map[String, Expr]) -> Option[Expr] {
+  match lint_msl_is_len_call(tc, tls, shadow, e) {
     Some(r) => Some(r)
     None => match e {
       EIdent(nm, _) => len_of.get(nm)
@@ -5344,16 +5376,56 @@ fn lint_msl_resolve_len_of(e : Expr, len_of : Map[String, Expr]) -> Option[Expr]
 }
 
 ///|
-fn lint_msl_resolve_sub(e : Expr, len_of : Map[String, Expr], sub_of : Map[String, (Expr, Expr)]) -> Option[(Expr, Expr)] {
+fn lint_msl_resolve_sub(
+  tc : TypeChecker,
+  tls : Map[String, Bool],
+  shadow : Map[String, Bool],
+  e : Expr,
+  len_of : Map[String, Expr],
+  sub_of : Map[String, (Expr, Expr)],
+) -> Option[(Expr, Expr)] {
   match e {
     EBinary("-", a, b, _) =>
-      match (lint_msl_resolve_len_of(a, len_of), lint_msl_resolve_len_of(b, len_of)) {
+      match (lint_msl_resolve_len_of(tc, tls, shadow, a, len_of), lint_msl_resolve_len_of(tc, tls, shadow, b, len_of)) {
         (Some(sa), Some(pb)) => Some((sa, pb))
         _ => None
       }
     EIdent(nm, _) => sub_of.get(nm)
     _ => None
   }
+}
+
+///|
+/// Forgets what a new binding of `name` makes stale: the facts about `name` itself and every
+/// recorded length, offset or guard whose expressions mention `name`.
+fn lint_msl_invalidate_name(
+  name : String,
+  len_of : Map[String, Expr],
+  sub_of : Map[String, (Expr, Expr)],
+  zero_mut : Map[String, Bool],
+  guards : Array[(Expr, Expr)],
+) -> Unit {
+  len_of.remove(name)
+  sub_of.remove(name)
+  zero_mut.remove(name)
+  for k in len_of.keys() {
+    match len_of.get(k) {
+      Some(v) => if lint_msl_expr_mentions(v, name) { len_of.remove(k) }
+      None => ()
+    }
+  }
+  for k in sub_of.keys() {
+    match sub_of.get(k) {
+      Some((sa, pb)) => if lint_msl_expr_mentions(sa, name) || lint_msl_expr_mentions(pb, name) { sub_of.remove(k) }
+      None => ()
+    }
+  }
+  let kept : Array[(Expr, Expr)] = []
+  for g in guards {
+    if !lint_msl_expr_mentions(g.0, name) && !lint_msl_expr_mentions(g.1, name) { kept.push(g) }
+  }
+  guards.clear()
+  guards.extend(kept)
 }
 
 ///|
@@ -5477,8 +5549,12 @@ fn lint_msl_match_arr_body(
           let target = if is_elem(l) { r } else if is_elem(r) { l } else { return 0 }
           let forbid = if elem_var != "" { elem_var } else { idx_opt }
           match tc_expr_ty_get(tc, expr_span(arr)) {
-            Some(ty) if lint_msl_is_arr_ty(ty) => ()
-            _ => return 0
+            Some(ty) =>
+              match lint_msl_arr_elem_ty(ty) {
+                Some(elem) if lint_msl_ty_is_pure_builtin_eq(tc, elem) => ()
+                _ => return 0
+              }
+            None => return 0
           }
           if !li_is_pure_path(arr) { return 0 }
           match ls_chain_subject_root(arr) {
@@ -5547,6 +5623,8 @@ fn lint_msl_match_str_loop(
         None => return ""
         _ => ()
       }
+      // Inside the body the loop variable hides any outer binding of its name.
+      if lint_msl_expr_mentions(s_expr, iv) || lint_msl_expr_mentions(p_expr, iv) { return "" }
       if !lint_msl_has_str_guard(guards, s_expr, p_expr) { return "" }
       match s_idx {
         EIdent(nm, _) if nm == iv => "starts_with"
@@ -5555,7 +5633,7 @@ fn lint_msl_match_str_loop(
             (EIdent(nm, _), other) | (other, EIdent(nm, _)) if nm == iv => other
             _ => return ""
           }
-          match lint_msl_resolve_sub(off_e, len_of, sub_of) {
+          match lint_msl_resolve_sub(tc, tls, shadow, off_e, len_of, sub_of) {
             Some((gs, gp)) if li_expr_eq(gs, s_expr) && li_expr_eq(gp, p_expr) => "ends_with"
             _ => ""
           }
@@ -5590,10 +5668,18 @@ fn lint_msl_check_expr(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[S
     EMatch(s, arms, _) => {
       lint_msl_check_expr(tc, tls, shadow, s, out)
       let mut last_og = 0
-      for a in arms {
+      for i, a in arms {
         if a.or_group > 0 && a.or_group == last_og { continue }
         last_og = a.or_group
         let saved : Array[String] = []; let pat_b : Map[String, Bool] = Map([]); collect_pat_bindings(a.pat, pat_b)
+        if a.or_group > 0 {
+          // `A(xs, k) | B(xs, k) => body` shares one guard and body, type-checked once per
+          // pattern: a name the patterns bind may have another type in each, and only the last
+          // pattern's types stay recorded, so such a guard and body are left alone.
+          let mut j = i + 1
+          while j < arms.length() && arms[j].or_group == a.or_group { collect_pat_bindings(arms[j].pat, pat_b); j = j + 1 }
+          if pat_b.length() > 0 { continue }
+        }
         for k in pat_b.keys() { ls_shadow_add(shadow, k, saved) }
         match a.guard_expr { Some(g) => { lint_msl_check_expr(tc, tls, shadow, g, out); ls_shadow_add_all(shadow, flat_cond_is_names(g), saved) }; None => () }
         lint_msl_check_expr(tc, tls, shadow, a.body, out)
@@ -5629,10 +5715,12 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
       SSkipped(_) => panic(BODY_LEFT_OUT)
       SForIn(k, elem_var, arr, body, sp) if k == "" || k == "_" => {
         lint_msl_check_expr(tc, tls, shadow, arr, out)
-        let fs : Array[String] = []; ls_shadow_add(shadow, elem_var, fs)
-        if lint_msl_match_arr_body(tc, tls, shadow, arr, "", elem_var, body, false, ss, i, false_flag, in_fn_tail) > 0 {
+        // `arr` is read outside the loop, before `elem_var` hides an outer name.
+        let flag = if false_flag == elem_var { "" } else { false_flag }
+        if lint_msl_match_arr_body(tc, tls, shadow, arr, "", elem_var, body, false, ss, i, flag, in_fn_tail) > 0 {
           lint_msl_emit(sp, "arr.contains(target)", "for-in membership search loop", out)
         }
+        let fs : Array[String] = []; ls_shadow_add(shadow, elem_var, fs)
         lint_msl_check_stmts(tc, tls, shadow, body, false, out)
         ls_shadow_pop(shadow, fs)
         clear_prelude()
@@ -5640,24 +5728,23 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
       SForRange(iv, start_e, end_e, false, body, sp) => {
         lint_msl_check_expr(tc, tls, shadow, start_e, out)
         lint_msl_check_expr(tc, tls, shadow, end_e, out)
+        // The bound is read before `iv` is bound; inside the body `iv` hides every fact that
+        // names an outer binding of it.
+        let target_opt = if lint_msl_is_zero_int(start_e) { lint_msl_resolve_len_of(tc, tls, shadow, end_e, len_of) } else { None }
+        lint_msl_invalidate_name(iv, len_of, sub_of, zero_mut, guards)
+        let flag = if false_flag == iv { "" } else { false_flag }
         let fs : Array[String] = []; ls_shadow_add(shadow, iv, fs)
-        let mut emitted = false
-        if lint_msl_is_zero_int(start_e) {
-          match lint_msl_resolve_len_of(end_e, len_of) {
-            Some(target_obj) => {
-              if lint_msl_match_arr_body(tc, tls, shadow, target_obj, iv, "", body, false, ss, i, false_flag, in_fn_tail) > 0 {
-                lint_msl_emit(sp, "arr.contains(target)", "indexed `for` membership search loop", out)
-                emitted = true
-              }
-              if !emitted {
-                let kind = lint_msl_match_str_loop(tc, tls, shadow, len_of, sub_of, guards, iv, target_obj, body, false, ss, i, in_fn_tail)
-                if kind != "" {
-                  lint_msl_emit(sp, "s." + kind + "(p)", "indexed `for` " + kind + " comparison loop", out)
-                }
+        match target_opt {
+          Some(target_obj) if !lint_msl_expr_mentions(target_obj, iv) =>
+            if lint_msl_match_arr_body(tc, tls, shadow, target_obj, iv, "", body, false, ss, i, flag, in_fn_tail) > 0 {
+              lint_msl_emit(sp, "arr.contains(target)", "indexed `for` membership search loop", out)
+            } else {
+              let kind = lint_msl_match_str_loop(tc, tls, shadow, len_of, sub_of, guards, iv, target_obj, body, false, ss, i, in_fn_tail)
+              if kind != "" {
+                lint_msl_emit(sp, "s." + kind + "(p)", "indexed `for` " + kind + " comparison loop", out)
               }
             }
-            None => ()
-          }
+          _ => ()
         }
         lint_msl_check_stmts(tc, tls, shadow, body, false, out)
         ls_shadow_pop(shadow, fs)
@@ -5676,7 +5763,7 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
         let mut emitted = false
         match cond {
           EBinary("<", EIdent(iv, _), end_e, _) if zero_mut.contains(iv) && !lint_msl_stmts_mention(ss, iv, i + 1) => {
-            match lint_msl_resolve_len_of(end_e, len_of) {
+            match lint_msl_resolve_len_of(tc, tls, shadow, end_e, len_of) {
               Some(target_obj) => {
                 if lint_msl_match_arr_body(tc, tls, shadow, target_obj, iv, "", body, true, ss, i, false_flag, in_fn_tail) > 0 {
                   lint_msl_emit(sp, "arr.contains(target)", "`while` membership search loop", out)
@@ -5701,18 +5788,25 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
       }
       SLet(n, is_mut, _, init, _) => {
         lint_msl_check_expr(tc, tls, shadow, init, out)
+        // `init` is read before `n` is bound: a fact naming the old `n` is stale from here on.
         let mut is_prelude = false
         if !is_mut {
-          match lint_msl_is_len_call(init) {
-            Some(obj) => { len_of.remove(n); sub_of.remove(n); zero_mut.remove(n); if false_flag == n { false_flag = "" }; len_of.set(n, obj); is_prelude = true }
-            None => match lint_msl_resolve_sub(init, len_of, sub_of) {
-              Some(pair) => { len_of.remove(n); sub_of.remove(n); zero_mut.remove(n); if false_flag == n { false_flag = "" }; sub_of.set(n, pair); is_prelude = true }
+          match lint_msl_is_len_call(tc, tls, shadow, init) {
+            Some(obj) =>
+              if !lint_msl_expr_mentions(obj, n) {
+                lint_msl_invalidate_name(n, len_of, sub_of, zero_mut, guards); if false_flag == n { false_flag = "" }; len_of.set(n, obj); is_prelude = true
+              }
+            None => match lint_msl_resolve_sub(tc, tls, shadow, init, len_of, sub_of) {
+              Some((sa, pb)) =>
+                if !lint_msl_expr_mentions(sa, n) && !lint_msl_expr_mentions(pb, n) {
+                  lint_msl_invalidate_name(n, len_of, sub_of, zero_mut, guards); if false_flag == n { false_flag = "" }; sub_of.set(n, (sa, pb)); is_prelude = true
+                }
               None => ()
             }
           }
         } else {
-          if lint_msl_is_zero_int(init) { len_of.remove(n); sub_of.remove(n); zero_mut.remove(n); if false_flag == n { false_flag = "" }; zero_mut.set(n, true); is_prelude = true }
-          else if init is EBool(false, _) { len_of.remove(n); sub_of.remove(n); zero_mut.remove(n); false_flag = n; is_prelude = true }
+          if lint_msl_is_zero_int(init) { lint_msl_invalidate_name(n, len_of, sub_of, zero_mut, guards); if false_flag == n { false_flag = "" }; zero_mut.set(n, true); is_prelude = true }
+          else if init is EBool(false, _) { lint_msl_invalidate_name(n, len_of, sub_of, zero_mut, guards); false_flag = n; is_prelude = true }
         }
         if !is_prelude { clear_prelude() }
         ls_shadow_add(shadow, n, saved)
@@ -5727,13 +5821,13 @@ fn lint_msl_check_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[
         let mut recorded = false
         match cond {
           EBinary("<", a, b, _) => {
-            match (lint_msl_resolve_len_of(a, len_of), lint_msl_resolve_len_of(b, len_of)) {
+            match (lint_msl_resolve_len_of(tc, tls, shadow, a, len_of), lint_msl_resolve_len_of(tc, tls, shadow, b, len_of)) {
               (Some(s_e), Some(p_e)) => { guards.push((s_e, p_e)); recorded = true }
               _ => ()
             }
           }
           EBinary(">", a, b, _) => {
-            match (lint_msl_resolve_len_of(a, len_of), lint_msl_resolve_len_of(b, len_of)) {
+            match (lint_msl_resolve_len_of(tc, tls, shadow, a, len_of), lint_msl_resolve_len_of(tc, tls, shadow, b, len_of)) {
               (Some(p_e), Some(s_e)) => { guards.push((s_e, p_e)); recorded = true }
               _ => ()
             }

@@ -2295,3 +2295,209 @@ test "lint wrap unsafe names the operation at each site" {
   lt_assert(codes(false).join(",").contains("9 E_UNSAFE_REQUIRED"), codes(false).join(","))
   lt_assert(codes(true).join(",") == "15 E_UNSAFE_REQUIRED,17 E_UNSAFE_FN_VALUE", codes(true).join(","))
 }
+
+///|
+/// The `code` diagnostics of a fixture that must type-check.
+fn lt_rule_diags(code : String, imported : Array[ImportedPkg], src : String) -> Array[Diagnostic] {
+  let ds = lint_source_files_with_imports("app", ["m.pion"], [src], imported, imported.length() > 0)
+  let hits : Array[Diagnostic] = []
+  for d in ds {
+    lt_assert(!d.code.starts_with("E_"), "fixture must type-check: " + check_result_to_json(ds))
+    if d.code == code { hits.push(d) }
+  }
+  hits
+}
+
+///|
+fn lt_rule_hits(code : String, imported : Array[ImportedPkg], src : String) -> Int {
+  lt_rule_diags(code, imported, src).length()
+}
+
+///|
+/// The lines `code` is reported on, as `"3,5"`.
+fn lt_rule_lines(code : String, imported : Array[ImportedPkg], src : String) -> String {
+  let lines : Array[String] = []
+  for d in lt_rule_diags(code, imported, src) { lines.push(d.line.to_string()) }
+  lines.join(",")
+}
+
+///|
+/// A package `json` that `#derive(Json)` can use for `Bool` fields.
+fn lt_json_bool_dep() -> ImportedPkg {
+  lt_make_dep_pkg(
+    "json",
+    "pub trait WriteJson {\n  write_json(self : Self, sb : StringBuilder) -> Unit\n}\n" +
+    "pub trait FromJson {\n  fn read_json(r : Reader) -> Result[Self, DecodeError]\n}\n" +
+    "pub struct Reader {\n  n : Int\n}\n" +
+    "pub struct DecodeError {\n  n : Int\n}\n" +
+    "pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] { Ok(()) }\n" +
+    "pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] { Ok(false) }\n" +
+    "pub fn Reader::key_is(self : Reader, k : String) -> Bool { false }\n" +
+    "pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] { Ok(()) }\n" +
+    "pub fn Reader::duplicate_key(self : Reader) -> DecodeError { DecodeError::{ n: self.n } }\n" +
+    "pub fn Reader::missing_key(self : Reader, k : String) -> DecodeError { DecodeError::{ n: self.n } }\n" +
+    "pub fn key_error(e : DecodeError, k : String) -> DecodeError { e }\n" +
+    "impl WriteJson for Bool { fn write_json(self : Bool, sb : StringBuilder) -> Unit { sb.write_string(self.to_string()) } }\n" +
+    "impl FromJson for Bool { fn read_json(r : Reader) -> Result[Bool, DecodeError] { Ok(r.n != 0) } }\n",
+  )
+}
+
+///|
+test "lint: L_MANUAL_SEARCH_LOOP needs built-in equality, built-in lengths and unshadowed facts" {
+  let hits = fn(src : String) -> Int { lt_rule_hits("L_MANUAL_SEARCH_LOOP", [], src) }
+  // `contains` calls a custom `equal` with the operands swapped: an asymmetric one changes the answer.
+  let asym =
+    "struct K { n : Int }\n" +
+    "impl Eq for K { fn equal(a : K, b : K) -> Bool { a.n < b.n } }\n" +
+    "pub fn f1(xs : Array[K], k : K) -> Bool { for v in xs { if k == v { return true } }; false }\n" +
+    "pub fn f2(xs : Array[K], k : K) -> Bool { for i in 0..<xs.length() { if xs[i] == k { return true } }; false }\n"
+  lt_assert(hits(asym) == 0, "asymmetric custom Eq must not trigger")
+  // ... and an effectful one sees other operands.
+  let effects =
+    "let SEEN : Array[Int] = []\n" +
+    "struct K { n : Int }\n" +
+    "impl Eq for K { fn equal(a : K, b : K) -> Bool { SEEN.push(a.n); a.n == b.n } }\n" +
+    "pub fn f1(xs : Array[K], k : K) -> Bool { let mut found = false; for v in xs { if v == k { found = true; break } }; found }\n" +
+    "pub fn f2(xs : Array[K], k : K) -> Bool { let mut i = 0; while i < xs.length() { if k == xs[i] { return true }; i = i + 1 }; false }\n"
+  lt_assert(hits(effects) == 0, "effectful custom Eq must not trigger")
+  // A custom Eq inside the element type, or a type parameter whose `==` may be one.
+  let composite =
+    "struct K { n : Int }\n" +
+    "impl Eq for K { fn equal(a : K, b : K) -> Bool { a.n < b.n } }\n" +
+    "#derive(Eq)\nstruct W { k : K }\n" +
+    "#derive(Eq)\nenum L[T] { Nil; Cons(T, L[T]) }\n" +
+    "struct Bx[T] { v : T }\n" +
+    "impl[T : Eq] Eq for Bx[T] { fn equal(a : Bx[T], b : Bx[T]) -> Bool { a.v == b.v } }\n" +
+    "pub fn g1(xs : Array[Option[K]], k : Option[K]) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn g2(xs : Array[(Int, K)], k : (Int, K)) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn g3(xs : Array[W], k : W) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn g4[T : Eq](xs : Array[T], k : T) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn g5(xs : FixedArray[Array[K]], k : Array[K]) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn g6(xs : Array[L[K]], k : L[K]) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn g7(xs : Array[Bx[Int]], k : Bx[Int]) -> Bool { for v in xs { if v == k { return true } }; false }\n"
+  lt_assert(hits(composite) == 0, "custom Eq inside the element type or a type parameter must not trigger")
+  let dep = lt_make_dep_pkg(
+    "eqdep",
+    "pub struct K { pub n : Int }\n" +
+    "pub impl Eq for K { fn equal(a : K, b : K) -> Bool { a.n < b.n } }\n" +
+    "#derive(Eq)\npub struct P { pub n : Int }\n",
+  )
+  let cross =
+    "import \"eqdep\"\n" +
+    "pub fn x1(xs : Array[eqdep::K], k : eqdep::K) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn x2(xs : Array[eqdep::P], k : eqdep::P) -> Bool { for v in xs { if v == k { return true } }; false }\n"
+  let cross_at = lt_rule_lines("L_MANUAL_SEARCH_LOOP", [dep], cross)
+  lt_assert(cross_at == "3", "only the derived cross-package type triggers, in x2: " + cross_at)
+  // Built-in value equality all the way down still triggers.
+  let builtin =
+    "#derive(Eq)\nstruct P { a : Int; b : String }\n" +
+    "#derive(Eq)\nenum L[T] { Nil; Cons(T, L[T]) }\n" +
+    "enum Tag { X; Y }\n" +
+    "pub fn h1(xs : Array[P], k : P) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn h2(xs : Array[Int], k : Int) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn h3(xs : Array[String], k : String) -> Bool { for i in 0..<xs.length() { if k == xs[i] { return true } }; false }\n" +
+    "pub fn h4(xs : ImmArray[Option[(Int, String)]], k : Option[(Int, String)]) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn h5(xs : Array[L[Int]], k : L[Int]) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn h6(xs : Array[Tag], k : Tag) -> Bool { for v in xs { if v == k { return true } }; false }\n" +
+    "pub fn h7(xs : Array[Double], k : Double) -> Bool { for v in xs { if v == k { return true } }; false }\n"
+  lt_assert(hits(builtin) == 7, "built-in element equality must still trigger")
+  // `contains` evaluates its target even for an empty array: no conversion out of a `Double`.
+  let conv =
+    "pub fn c1(xs : Array[Int], d : Double) -> Bool { for v in xs { if v == d as Int { return true } }; false }\n" +
+    "pub fn c2(xs : Array[Int], c : Char) -> Bool { for v in xs { if v == c as Int { return true } }; false }\n"
+  let conv_at = lt_rule_lines("L_MANUAL_SEARCH_LOOP", [], conv)
+  lt_assert(conv_at == "2", "only the conversion out of a Char may trigger, in c2: " + conv_at)
+  // A user `length()` runs code that can grow the array behind a length taken before it.
+  let user_len =
+    "struct B { data : Array[Int] }\n" +
+    "fn B::length(self : B) -> Int { self.data.push(2); self.data.length() }\n" +
+    "pub fn l1(xs : Array[Int], b : B, k : Int) -> Bool { let n = xs.length(); let m = b.length(); if m < n { return false }; for i in 0..<n { if xs[i] == k { return true } }; false }\n" +
+    "pub fn l2(xs : Array[Int], b : B, k : Int) -> Bool { let n = xs.length(); if b.length() < n { return false }; for i in 0..<n { if xs[i] == k { return true } }; false }\n"
+  lt_assert(hits(user_len) == 0, "a user length() must forget the lengths taken before it")
+  let builtin_len = "pub fn l3(xs : Array[Int], ys : Array[Int], k : Int) -> Bool { let n = xs.length(); if ys.length() < n { return false }; for i in 0..<n { if xs[i] == k { return true } }; false }\n"
+  lt_assert(hits(builtin_len) == 1, "a built-in length() keeps them")
+  // Inside the body the loop variable hides an outer offset or length of the same name.
+  let shadowed =
+    "pub fn s1(s : String, p : String) -> Bool { if s.length() < p.length() { return false }; let _off = s.length() - p.length(); for _off in 0..<p.length() { if s[_off + _off] != p[_off] { return false } }; true }\n" +
+    "pub fn s2(s : String, p : String) -> Bool { if s.length() < p.length() { return false }; let n = p.length(); for n in 0..<n { if s[(s.length() - n) + n] != p[n] { return false } }; true }\n" +
+    "pub fn s3(s : String, p : String) -> Bool { let n = s.length(); if n < p.length() { return false }; for n in 0..<p.length() { if s[n - p.length() + n] != p[n] { return false } }; true }\n"
+  lt_assert(hits(shadowed) == 0, "facts hidden by the loop variable must not be used")
+  // The bound itself is read before the loop variable exists.
+  let outer_bound = "pub fn s4(xs : Array[Int], k : Int) -> Bool { let n = xs.length(); for n in 0..<n { if xs[n] == k { return true } }; false }\n"
+  lt_assert(hits(outer_bound) == 1, "a bound naming the loop variable still reads the outer length")
+}
+
+///|
+test "lint: L_MANUAL_SEARCH_LOOP skips the guard and body of `|` patterns that bind names" {
+  // `A(xs, k) | B(xs, k) => body` is checked once per pattern and the types recorded for the
+  // body are the last pattern's: whichever pattern comes last, the rewrite would change `A`.
+  let both = fn(decls : String, body : String) -> String {
+    decls +
+    "pub fn o1(e : E, arr : Array[Int]) -> Bool { match e { A(xs, k) | B(xs, k) => { " + body + " } } }\n" +
+    "pub fn o2(e : E, arr : Array[Int]) -> Bool { match e { B(xs, k) | A(xs, k) => { " + body + " } } }\n"
+  }
+  let asym =
+    "struct K { n : Int }\n" +
+    "impl Eq for K { fn equal(a : K, b : K) -> Bool { a.n < b.n } }\n" +
+    "enum E { A(Array[K], K); B(Array[Int], Int) }\n"
+  let cases = [
+    ("custom Eq", both(asym, "let mut found = false; for v in xs { if k == v { found = true; break } }; found")),
+    ("derived local", both(asym, "let ys = xs; for v in ys { if v == k { return true } }; return false")),
+    ("conversion", both("enum E { A(Array[Int], Double); B(Array[Int], Char) }\n", "for v in xs { if v == k as Int { return true } }; return false")),
+    (
+      "user length()",
+      both(
+        "struct Bag { data : Array[Int] }\n" +
+        "fn Bag::length(self : Bag) -> Int { self.data.push(2); self.data.length() }\n" +
+        "enum E { A(Bag, Int); B(Array[Int], Int) }\n",
+        "let n = arr.length(); if xs.length() < n { return false }; for i in 0..<n { if arr[i] == k { return true } }; return false",
+      ),
+    ),
+  ]
+  for c in cases {
+    let at = lt_rule_lines("L_MANUAL_SEARCH_LOOP", [], c.1)
+    lt_assert(at == "", c.0 + " under `|` patterns binding names must not trigger: " + at)
+  }
+  // Without bindings every pattern sees the same types: the shared body is still checked,
+  // and so is any arm after a skipped one.
+  let plain =
+    "enum E { A(Array[Int], Int); B(Array[Int], Int); C }\n" +
+    "pub fn p1(xs : Array[Int], k : Int) -> Bool { match k { 1 | 2 => { for v in xs { if v == k { return true } }; return false }; _ => false } }\n" +
+    "pub fn p2(e : E, ys : Array[Int], t : Int) -> Bool { match e { A(xs, k) | B(xs, k) => xs.length() == k; C => { for v in ys { if v == t { return true } }; return false } } }\n"
+  let plain_at = lt_rule_lines("L_MANUAL_SEARCH_LOOP", [], plain)
+  lt_assert(plain_at == "2,3", "a body shared without bindings and the arm after a skipped one still trigger: " + plain_at)
+}
+
+///|
+test "lint: L_DUP_LITERAL_PREDICATE clusters count only functions and methods" {
+  let hits = fn(src : String) -> Int { lt_rule_hits("L_DUP_LITERAL_PREDICATE", [], src) }
+  let c_chain = "S == \"a\" || S == \"b\" || S == \"c\" || S == \"d\" || S == \"e\" || S == \"f\""
+  let f_chain = "op == \"a\" || op == \"b\" || op == \"c\" || op == \"d\" || op == \"e\" || op == \"f\""
+  let consts = "let S : String = \"b\"\nlet A : Bool = " + c_chain + "\nlet B : Bool = " + c_chain + "\nlet C : Bool = " + c_chain + "\n"
+  lt_assert(hits(consts) == 0, "3 constants are not 3 functions")
+  let helper = "fn is_af(op : String) -> Bool { " + f_chain + " }\n"
+  lt_assert(hits(helper + consts) == 3, "constants still match an existing helper")
+  let one_const = "let S : String = \"b\"\nlet A : Bool = " + c_chain + "\n"
+  let two_fns =
+    "pub fn f1(op : String) -> Int { if " + f_chain + " { 1 } else { 0 } }\n" +
+    "pub fn f2(op : String) -> Int { if " + f_chain + " { 2 } else { 0 } }\n"
+  lt_assert(hits(one_const + two_fns) == 0, "2 functions and a constant are not 3 functions")
+  // A `#json(default)` field default is no function either, and still matches a helper.
+  let json = [lt_json_bool_dep()]
+  let head = "import \"json\"\nlet S : String = \"b\"\n"
+  let cfg = "#derive(Json)\nstruct Cfg {\n  #json(default = " + c_chain + ")\n  on : Bool\n}\n"
+  let dflt_fns = lt_rule_lines("L_DUP_LITERAL_PREDICATE", json, head + cfg + two_fns)
+  lt_assert(dflt_fns == "", "2 functions and a field default are not 3 functions: " + dflt_fns)
+  let dflt_helper = lt_rule_lines("L_DUP_LITERAL_PREDICATE", json, head + helper + cfg)
+  lt_assert(dflt_helper == "6", "a field default still matches an existing helper: " + dflt_helper)
+  let three = one_const + two_fns + "pub fn f3(op : String) -> Int { if " + f_chain + " { 3 } else { 0 } }\n"
+  let ds = lint_source_files_with_imports("app", ["m.pion"], [three], [], false)
+  let lines : Array[Int] = []
+  for d in ds {
+    if d.code == "L_DUP_LITERAL_PREDICATE" {
+      lt_assert(d.message.contains("across 3 functions"), "cluster message: " + d.message)
+      lines.push(d.line)
+    }
+  }
+  lt_assert(lines.length() == 3 && lines[0] == 3 && lines[1] == 4 && lines[2] == 5, "only the 3 functions are reported: " + check_result_to_json(ds))
+}
