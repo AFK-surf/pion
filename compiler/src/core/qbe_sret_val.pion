@@ -1201,6 +1201,13 @@ fn qbe_jnz_mask_bit(g : QbeGen, mask : Int64, etag : String, l_t : String, l_f :
   qbe_emit_jnz_l(g, b, l_t, l_f)
 }
 
+fn qbe_sret_wide_box_chk(g : QbeGen, tag : String, l_bx : String, l_ub : String) -> Unit {
+  let c2 = qbe_tmp(g)
+  qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
+  qbe_emit_term_jnz(g, c2, l_bx, l_ub)
+  qbe_emit_lbl(g, l_bx)
+}
+
 ///| Emits `$__pion_wide_enum_rc_ptr(buf, mode, rcm)` once per unit (`weak` under `qbe_weak_synth`).
 ///| `mode`: bit 0 = `is_opt`, bit 1 = `err_rc`.
 fn qbe_ensure_wide_enum_rc_ptr_fn(g : QbeGen) -> String {
@@ -1209,9 +1216,7 @@ fn qbe_ensure_wide_enum_rc_ptr_fn(g : QbeGen) -> String {
   g.eq_fn_seen.set(sym, true)
   let sb = StringBuilder()
   sb.write_string(qbe_synth_fn_kw(g)); sb.write_string("l "); sb.write_string(sym); sb.write_string("(l %buf, w %mode, l %rcm) {\n@start\n")
-  sb.write_string("    %tag =l loadl %buf\n")
-  sb.write_string("    %c2 =w ceql %tag, 2\n")
-  sb.write_string("    jnz %c2, @bx, @ub\n")
+  sb.write_string("    %tag =l loadl %buf\n    %c2 =w ceql %tag, 2\n    jnz %c2, @bx, @ub\n")
   sb.write_string("@bx\n    %bp_p =l add %buf, 8\n    %bp =l loadl %bp_p\n    ret %bp\n")
   sb.write_string("@ub\n    %opt =w and %mode, 1\n    %nz =w cnel %tag, 0\n    %el =w ceqw %opt, %nz\n    jnz %el, @el, @ot\n")
   sb.write_string("@el\n    %rz =w cnel %rcm, 0\n    jnz %rz, @chk, @z\n")
@@ -1234,15 +1239,13 @@ fn qbe_wide_enum_rc_ptr(g : QbeGen, buf : String, is_opt : Bool, err_ty : Ty, rc
     qbe_emit(g, r + " =l call " + qbe_ensure_wide_enum_rc_ptr_fn(g) + "(l " + buf + ", w " + mode.to_string() + ", l " + rcm.to_string() + ")")
     return Some(r)
   }
-  let tag = qbe_tmp(g); let c2 = qbe_tmp(g)
+  let tag = qbe_tmp(g)
   let l_bx = qbe_lbl(g, "wer_bx"); let l_ub = qbe_lbl(g, "wer_ub")
   let l_el = qbe_lbl(g, "wer_el"); let l_ot = qbe_lbl(g, "wer_ot")
   let l_z = qbe_lbl(g, "wer_z"); let l_end = qbe_lbl(g, "wer_end")
   let preds : Array[String] = []; let regs : Array[String] = []
   qbe_emit3(g, tag, " =l loadl ", buf)
-  qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
-  qbe_emit_term_jnz(g, c2, l_bx, l_ub)
-  qbe_emit_lbl(g, l_bx)
+  qbe_sret_wide_box_chk(g, tag, l_bx, l_ub)
   let bp = qbe_tmp(g); qbe_emit3(g, bp, " =l loadl ", pir_off_ptr(g, buf, 8))
   preds.push(g.cur_lbl); regs.push(bp); qbe_emit_term2(g, "jmp ", l_end)
   qbe_emit_lbl(g, l_ub)
@@ -1359,10 +1362,8 @@ fn qbe_narrow_sret_wide(pe : PirEmit, dest : String, buf : String, ok_ty : Ty, e
   let ei_opt = qbe_sret_wide_enum_info(g, rty)
   qbe_emit3(g, tag, " =l loadl ", buf)
   if ei_opt is Some(_) {
-    let c2 = qbe_tmp(g); let l_bx = qbe_lbl(g, "sret_wnbx"); let l_ub = qbe_lbl(g, "sret_wnub")
-    qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
-    qbe_emit_term_jnz(g, c2, l_bx, l_ub)
-    qbe_emit_lbl(g, l_bx)
+    let l_ub = qbe_lbl(g, "sret_wnub")
+    qbe_sret_wide_box_chk(g, tag, qbe_lbl(g, "sret_wnbx"), l_ub)
     qbe_emit3(g, "storel 0, ", obj, "")
     qbe_copy_words(g, pir_off_ptr(g, buf, 8), pir_off_ptr(g, obj, 8), 1)
     qbe_emit_term2(g, "jmp ", l_end)
@@ -1562,10 +1563,9 @@ fn qbe_box_sret_wide(g : QbeGen, buf : String, ret_ty : Ty, es : Array[Ty]) -> S
   let l_end = qbe_lbl(g, "sret_wend")
   qbe_emit3(g, tag, " =l loadl ", buf)
   if ei_opt is Some(_) {
-    let c2 = qbe_tmp(g); let l_bx = qbe_lbl(g, "sret_wbx"); let l_ub = qbe_lbl(g, "sret_wub")
-    qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
-    qbe_emit_term_jnz(g, c2, l_bx, l_ub)
-    qbe_emit_lbl(g, l_bx)
+    let l_bx = qbe_lbl(g, "sret_wbx")
+    let l_ub = qbe_lbl(g, "sret_wub")
+    qbe_sret_wide_box_chk(g, tag, l_bx, l_ub)
     let bp = qbe_tmp(g); qbe_emit3(g, bp, " =l loadl ", pir_off_ptr(g, buf, 8))
     let bx = match rt { TResult(ok_ty, err_ty) => qbe_emit_result(g, 0, bp, ok_ty, err_ty); _ => bp }
     qbe_emit4(g, "storel ", bx, ", ", slot); qbe_emit_term2(g, "jmp ", l_end)
@@ -1649,10 +1649,9 @@ fn qbe_copy_sret_wide(g : QbeGen, reg : String, ret_ty : Ty, es : Array[Ty], dst
     qbe_emit3(g, tag, " =l loadl ", reg)
   }
   if ei_opt is Some(_) && wide {
-    let c2 = qbe_tmp(g); let l_bx = qbe_lbl(g, "sret_wcbx"); let l_ub = qbe_lbl(g, "sret_wcub")
-    qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
-    qbe_emit_term_jnz(g, c2, l_bx, l_ub)
-    qbe_emit_lbl(g, l_bx)
+    let l_bx = qbe_lbl(g, "sret_wcbx")
+    let l_ub = qbe_lbl(g, "sret_wcub")
+    qbe_sret_wide_box_chk(g, tag, l_bx, l_ub)
     let bp = qbe_tmp(g); qbe_emit3(g, bp, " =l loadl ", pir_off_ptr(g, reg, 8))
     emit_boxed_enum(bp)
     qbe_emit_lbl(g, l_ub)
