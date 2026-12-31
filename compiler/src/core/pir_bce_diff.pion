@@ -99,7 +99,13 @@ fn pir_bce_diff_prove_loop(
   rhs_adj : Int64, step : Int64, bound_is_lit : Bool, bound_lit : Int64, bound_var : String, bound_arr : String, guards : Array[PirBceGuard],
 ) -> Bool {
   if outer_idx <= 0 || rhs_adj < -65536L || rhs_adj > 65536L { return false }
-  let dg = pir_bce_diff_new(); let env : Map[String, Int] = Map([]); let len_nodes : Map[Int, Bool] = Map([]); let len_roots : Map[String, Bool] = Map([]); let bdefs : Map[String, (Int, Int, LExpr, LBlock, LBlock)] = Map([])
+  let dg = pir_bce_diff_new(); let env : Map[String, Int] = Map([]); let len_nodes : Map[Int, Bool] = Map([]); let len_roots : Map[String, Bool] = Map([]); let bdefs : Map[String, (Int, Int, LExpr, LBlock, LBlock)] = Map([]); let off_defs : Map[String, (String, Int64)] = Map([])
+  let chk = fn(orig : Int, tgt : Int, lim : Int64) -> Bool { if dg.overflow { return false }; if orig == tgt { return 0L <= lim }; match pir_bce_diff_shortest(dg.facts, dg.num_nodes, orig, tgt, lim) { Some(p) => pir_bce_verify_chain(dg.facts, dg.num_nodes, orig, tgt, lim, p); None => false } }
+  let drop_off = fn(n : String) -> Unit { if off_defs.length() == 0 { return }; off_defs.remove(n); for ok in off_defs.keys() { match off_defs.get(ok) { Some((v, _)) if v == n => off_defs.remove(ok); _ => () } } }
+  let off_of = fn(e : LExpr) -> Option[(String, Int64)] { match e {
+    LBin(op, LVar(v, TInt), kx, TInt) if (op == "+" || op == "-") && !pe.g.boxed_mut_vars.contains(v) && !pe.mut_param_set.contains(v) => match pir_const_i64_of(kx) { Some(c) if c >= 0L && c <= 65536L => Some((v, if op == "-" { 0L - c } else { c })); _ => None }
+    LBin("+", kx, LVar(v, TInt), TInt) if !pe.g.boxed_mut_vars.contains(v) && !pe.mut_param_set.contains(v) => match pir_const_i64_of(kx) { Some(c) if c >= 0L && c <= 65536L => Some((v, c)); _ => None }
+    _ => None } }
   let ckey_of = fn(ae : LExpr, am : Bool) -> (String, String) {
     let immut = fn(t : Ty) -> Bool { match t { TString | TFixedArray(_) | TImmArray(_) | TImmBytes | TStrView | TBytesView | TImmBytesView => true; _ => false } }
     match ae {
@@ -123,28 +129,46 @@ fn pir_bce_diff_prove_loop(
     match st {
       LSLet(_, _, e) | LSAssign(_, e) | LSLetTuple(_, _, e) => pir_expr_has_user_eq(pe.g, e)
       LSCall(_, _, CBuiltin(bn), cargs, outs, false, _) if outs.length() == 0 && pir_bce_len_safe(bn) => { for ca in cargs { match ca { AMut(_) => return true; AVal(ae) => if pir_expr_has_user_eq(pe.g, ae) { return true } } }; false }
+      LSCall(_, _, CItem(ckey, ctargs, cdicts), cargs, outs, false, _) if outs.length() == 0 && pir_loop_citem_ro(pe, ckey, ctargs, cdicts) => { for ca in cargs { match ca { AMut(_) => return true; AVal(ae) => if pir_expr_has_user_eq(pe.g, ae) { return true } } }; false }
       _ => true
     }
   }
+  let blk_len_safe = fn(b : LBlock) -> Bool { let stk : Array[LBlock] = [b]
+    while stk.length() > 0 { match stk.pop() { Some(cur) => {
+      for bs in cur.stmts { match bs { LSIf(c, tb, eb, _, _) => { if pir_expr_has_user_eq(pe.g, c) { return false }; stk.push(tb); stk.push(eb) }; LSLoop(ib) => stk.push(ib); LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => (); LSReturn(re) | LSAssert(re, _, _) => if pir_expr_has_user_eq(pe.g, re) { return false }; _ => if kills_len(bs) { return false } } }
+      match cur.tail { Some(te) => if pir_expr_has_user_eq(pe.g, te) { return false }; None => () } }; None => () } }; true }
   let term_of = fn(e : LExpr) -> Option[(Int, Int64)] {
     match e {
       LLit("int", raw, _) => { let v = qbe_parse_int64_lit(raw); if v >= PIR_BCE_I32_MIN && v <= PIR_BCE_I32_MAX { Some((0, v)) } else { None } }
       LUn("-", LLit("int", raw, _), TInt) => { let v = 0L - qbe_parse_int64_lit(raw); if v >= PIR_BCE_I32_MIN && v <= PIR_BCE_I32_MAX { Some((0, v)) } else { None } }
       LVar(v, TInt) if !pe.g.boxed_mut_vars.contains(v) && !pe.mut_param_set.contains(v) => match env.get(v) { Some(id) => Some((id, 0L)); None => { let id = pir_bce_diff_fresh(dg); if id > 0 { env.set(v, id); Some((id, 0L)) } else { None } } }
-      LBin("-", LVar(v, TInt), kx, TInt) if !pe.g.boxed_mut_vars.contains(v) && !pe.mut_param_set.contains(v) => match (env.get(v), pir_const_i64_of(kx)) { (Some(id), Some(k)) if k >= 0L && k <= 65536L && len_nodes.contains(id) => Some((id, 0L - k)); _ => None }
-      _ => None
+      _ => match off_of(e) {
+        Some((v, off)) => match env.get(v) {
+          Some(id) if off == 0L => Some((id, 0L))
+          Some(id) if off < 0L && chk(id, 0, 2147483648L + off) => Some((id, off))
+          Some(id) if off > 0L && chk(0, id, PIR_BCE_I32_MAX - off) => Some((id, off))
+          _ => None
+        }
+        None => None
+      }
     }
   }
   let mut lo = outer_idx; let mut scan = outer_idx - 1; let mut mut_kill = -1; let stop_at = if outer_idx > 32 { outer_idx - 32 } else { 0 }
   while scan >= stop_at {
     let st = outer_stmts[scan]
     match st {
-      LSMatch(_, _, _, _, _) | LSLoop(_) => break
+      LSMatch(_, _, _, _, _) => break
+      LSLoop(ib) => if !blk_len_safe(ib) { break }
       LSIf(ic, tb, eb, d, _) => {
-        if !(d.length() == 0 && ((blk_exit(tb) && eb.stmts.length() == 0 && eb.tail is None) || (blk_exit(eb) && tb.stmts.length() == 0 && tb.tail is None))) && !(d.length() > 0 && (blk_bool(tb, true) || blk_bool(eb, false))) { break }
-        let mut arm_ok = true
-        if d.length() > 0 { let arm = if blk_bool(tb, true) { eb } else { tb }; for ast in arm.stmts { if !arm_pure(ast) { arm_ok = false } }; if !arm_ok { break }; if mut_kill < 0 { match arm.tail { Some(te) => if pir_expr_has_user_eq(pe.g, te) { mut_kill = scan }; None => () } } }
-        if mut_kill < 0 && pir_expr_has_user_eq(pe.g, ic) { mut_kill = scan }
+        let is_g = d.length() == 0 && ((blk_exit(tb) && eb.stmts.length() == 0 && eb.tail is None) || (blk_exit(eb) && tb.stmts.length() == 0 && tb.tail is None))
+        let is_b = d.length() > 0 && (blk_bool(tb, true) || blk_bool(eb, false))
+        if !is_g && !is_b {
+          if pir_expr_has_user_eq(pe.g, ic) || !blk_len_safe(tb) || !blk_len_safe(eb) { break }
+        } else {
+          let mut arm_ok = true
+          if d.length() > 0 { let arm = if blk_bool(tb, true) { eb } else { tb }; for ast in arm.stmts { if !arm_pure(ast) { arm_ok = false } }; if !arm_ok { break }; if mut_kill < 0 { match arm.tail { Some(te) => if pir_expr_has_user_eq(pe.g, te) { mut_kill = scan }; None => () } } }
+          if mut_kill < 0 && pir_expr_has_user_eq(pe.g, ic) { mut_kill = scan }
+        }
       }
       _ => if mut_kill < 0 && kills_len(st) { mut_kill = scan }
     }
@@ -178,20 +202,64 @@ fn pir_bce_diff_prove_loop(
       }
     }
   }
+  let inv_blk = fn(b : LBlock, extra_d : String) -> Bool { bdefs.clear(); off_defs.clear()
+    let written : Map[String, Int] = Map([]); pir_count_defs_block(b, written, pe.g.empty_str_bool, false)
+    if extra_d.length() > 0 { if len_roots.contains(extra_d) { return false }; env.remove(extra_d) }
+    for wv in written.keys() { if len_roots.contains(wv) { return false }; env.remove(wv) }; true }
   let mut k = lo
   while k < outer_idx {
     let st = outer_stmts[k]; let am = k > mut_kill
     match st {
       LSCall(d, TInt, CBuiltin(bn), cargs, outs, false, _) if d.length() > 0 && outs.length() == 0 && cargs.length() == 1 && pir_is_container_len_builtin(bn) => {
-        if len_roots.contains(d) { return false }; bdefs.clear()
+        if len_roots.contains(d) { return false }; bdefs.clear(); drop_off(d)
         if pe.g.boxed_mut_vars.contains(d) || pe.mut_param_set.contains(d) { env.remove(d) }
         else { match cargs[0] { AVal(ae) => { let id = reg_len(ae, am); if id > 0 { env.set(d, id); len_nodes.set(id, true) } else { env.remove(d) } }; _ => env.remove(d) } }
       }
-      LSLet(n, ty, e) => { if len_roots.contains(n) { return false }; bdefs.clear(); if ty is TInt && !pe.g.boxed_mut_vars.contains(n) && !pe.mut_param_set.contains(n) { match term_of(e) { Some((src, off)) => { let id = pir_bce_diff_fresh(dg); if id > 0 { let _ = pir_bce_diff_edge(dg, src, id, off); let _ = pir_bce_diff_edge(dg, id, src, 0L - off); env.set(n, id) } }; None => env.remove(n) } } else { env.remove(n) } }
-      LSAssign(n, e) => { if len_roots.contains(n) { return false }; bdefs.clear(); if !pe.g.boxed_mut_vars.contains(n) && !pe.mut_param_set.contains(n) { match term_of(e) { Some((src, off)) => { let id = pir_bce_diff_fresh(dg); if id > 0 { let _ = pir_bce_diff_edge(dg, src, id, off); let _ = pir_bce_diff_edge(dg, id, src, 0L - off); env.set(n, id) } }; None => env.remove(n) } } else { env.remove(n) } }
-      LSIf(ic, tb, eb, d, _) => if d.length() > 0 { if len_roots.contains(d) { return false }; if bdefs.contains(d) || env.contains(d) { bdefs.clear() }; if blk_bool(tb, true) { bdefs.set(d, (k, 1, ic, tb, eb)) } else if blk_bool(eb, false) { bdefs.set(d, (k, 0, ic, tb, eb)) } } else if blk_exit(tb) && eb.stmts.length() == 0 && eb.tail is None { rec_cond(ic, false) } else if blk_exit(eb) && tb.stmts.length() == 0 && tb.tail is None { rec_cond(ic, true) }
-      LSLetTuple(ns, _, _) => { bdefs.clear(); for nm in ns { if len_roots.contains(nm) { return false }; env.remove(nm) } }
-      LSCall(d, _, _, cargs, outs, is_asg, _) => { if d.length() > 0 && len_roots.contains(d) { return false }; if d.length() > 0 || is_asg || outs.length() > 0 || kills_len(st) { bdefs.clear() }; if d.length() > 0 { env.remove(d) }; for mo in outs { if len_roots.contains(mo) { return false }; env.remove(mo) }; for ca in cargs { match ca { AMut(LVar(an, _)) => { if len_roots.contains(an) { return false }; bdefs.clear(); env.remove(an) }; _ => () } } }
+      LSLet(n, ty, e) => {
+        if len_roots.contains(n) { return false }; bdefs.clear(); drop_off(n)
+        if ty is TInt && !pe.g.boxed_mut_vars.contains(n) && !pe.mut_param_set.contains(n) {
+          match term_of(e) { Some((src, off)) => { let id = pir_bce_diff_fresh(dg); if id > 0 { let _ = pir_bce_diff_edge(dg, src, id, off); let _ = pir_bce_diff_edge(dg, id, src, 0L - off); env.set(n, id) } }; None => env.remove(n) }
+          match off_of(e) { Some((v, off)) if v != n => off_defs.set(n, (v, off)); _ => () }
+        } else { env.remove(n) }
+      }
+      LSAssign(n, e) => {
+        if len_roots.contains(n) { return false }; bdefs.clear(); drop_off(n)
+        if !pe.g.boxed_mut_vars.contains(n) && !pe.mut_param_set.contains(n) {
+          match term_of(e) { Some((src, off)) => { let id = pir_bce_diff_fresh(dg); if id > 0 { let _ = pir_bce_diff_edge(dg, src, id, off); let _ = pir_bce_diff_edge(dg, id, src, 0L - off); env.set(n, id) } }; None => env.remove(n) }
+          match off_of(e) { Some((v, off)) if v != n => off_defs.set(n, (v, off)); _ => () }
+        } else { env.remove(n) }
+      }
+      LSIf(ic, tb, eb, d, _) =>
+        if d.length() > 0 && (blk_bool(tb, true) || blk_bool(eb, false)) {
+          if len_roots.contains(d) { return false }; drop_off(d)
+          if bdefs.contains(d) || env.contains(d) { bdefs.clear() }
+          if blk_bool(tb, true) { bdefs.set(d, (k, 1, ic, tb, eb)) } else { bdefs.set(d, (k, 0, ic, tb, eb)) }
+        } else if d.length() == 0 && blk_exit(tb) && eb.stmts.length() == 0 && eb.tail is None { rec_cond(ic, false) }
+        else if d.length() == 0 && blk_exit(eb) && tb.stmts.length() == 0 && tb.tail is None { rec_cond(ic, true) }
+        else if !inv_blk(tb, d) || !inv_blk(eb, d) { return false }
+      LSLoop(ib) => if !inv_blk(ib, "") { return false }
+      LSLetTuple(ns, _, _) => { bdefs.clear(); for nm in ns { if len_roots.contains(nm) { return false }; env.remove(nm); drop_off(nm) } }
+      LSCall(d, _, callee, cargs, outs, is_asg, _) => {
+        if am && outs.length() == 0 && cargs.length() >= 2 {
+          match (callee, cargs[0], cargs[1]) {
+            (CBuiltin(bn), AVal(ae), AVal(ie)) if bn == "Pion.Array.get" || bn == "Pion.Array.set" || bn == "Pion.FixedArray.get" || bn == "Pion.FixedArray.set" => {
+              let ln = reg_len(ae, am)
+              if ln > 0 {
+                let pos_off = match off_of(ie) { Some((v, off)) if off >= 0L => Some((v, off)); _ => match ie { LVar(tv, TInt) => match off_defs.get(tv) { Some((v, off)) if off >= 0L => Some((v, off)); _ => None }; _ => None } }
+                match pos_off {
+                  Some((v, off)) => {
+                    let vn = match env.get(v) { Some(id) => id; None => { let id = pir_bce_diff_fresh(dg); if id > 0 { env.set(v, id) }; id } }
+                    if vn > 0 { pir_bce_add_cmp(dg, ">=", true, vn, off, 0, 0L); pir_bce_add_cmp(dg, "<", true, vn, off, ln, 0L) }
+                  }
+                  None => match term_of(ie) { Some((in_, ioff)) => { pir_bce_add_cmp(dg, ">=", true, in_, ioff, 0, 0L); pir_bce_add_cmp(dg, "<", true, in_, ioff, ln, 0L) }; None => () }
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+        if d.length() > 0 && len_roots.contains(d) { return false }; if d.length() > 0 || is_asg || outs.length() > 0 || kills_len(st) { bdefs.clear() }; if d.length() > 0 { env.remove(d); drop_off(d) }; for mo in outs { if len_roots.contains(mo) { return false }; env.remove(mo); drop_off(mo) }; for ca in cargs { match ca { AMut(LVar(an, _)) => { if len_roots.contains(an) { return false }; bdefs.clear(); env.remove(an); drop_off(an) }; _ => () } }
+      }
       _ => ()
     }
     k = k + 1
