@@ -753,7 +753,7 @@ fn li_redundant_if_step(ctx : IdiomCtx, e : Expr) -> Option[(Expr, Bool)] {
     EIf(c, ts, Some(ee), _) => {
       match li_expr_ty(ctx, c) { Some(TBool) | None => (); _ => return None }
       match (li_stmts_as_bool_lit(ts), li_expr_as_bool_lit(ee)) {
-        (Some(tv), Some(ev)) if tv != ev && !li_is_if_let(ctx, e) => Some((c, !tv))
+        (Some(tv), Some(ev)) if tv != ev && !li_is_if_let(ctx, e) && !li_expr_has_strong_temp(ctx, c) => Some((c, !tv))
         _ => None
       }
     }
@@ -772,7 +772,7 @@ fn li_is_bool_wrapper(ctx : IdiomCtx, e : Expr) -> Bool {
 }
 
 ///|
-fn li_check_bool_simplify(ctx : IdiomCtx, e : Expr, sp : Span, in_postfix_base : Bool) -> Option[(Expr, Bool)] {
+fn li_check_bool_simplify(ctx : IdiomCtx, e : Expr, sp : Span, in_postfix_base : Bool, in_cond : Bool) -> Option[(Expr, Bool, Bool)] {
   let (code, bval_s) = match e {
     EUnary("!", EUnary("!", _, _), _) => ("L_DOUBLE_NEGATION", "")
     EBinary(_, _, _, _) =>
@@ -820,7 +820,7 @@ fn li_check_bool_simplify(ctx : IdiomCtx, e : Expr, sp : Span, in_postfix_base :
       _ => break
     }
   }
-  if !stepped || li_cond_binds_ident(cur) { return None }
+  if !stepped || li_cond_binds_ident(cur) || (in_cond && !neg && l_cond_has_is(cur) && li_expr_has_strong_temp(ctx, cur)) { return None }
   let keep = !neg
   let mut child_in_postfix = false
   let edits : Array[TextEdit] = []
@@ -897,7 +897,7 @@ fn li_check_bool_simplify(ctx : IdiomCtx, e : Expr, sp : Span, in_postfix_base :
       edits,
     )
   }
-  Some((cur, child_in_postfix))
+  Some((cur, child_in_postfix, in_cond && keep))
 }
 
 ///|
@@ -1035,7 +1035,7 @@ fn li_check_identical_branches(
   sp : Span,
   in_else_if_chain : Bool,
 ) -> Unit {
-  if !li_cond_binds_ident(cond) {
+  if !li_cond_binds_ident(cond) && !(l_cond_has_is(cond) && li_expr_has_strong_temp(ctx, cond)) {
     match else_opt {
       Some(else_e) => {
         let else_stmts = match else_e { EBlock(es, _) => es; other => [SExpr(other, expr_span(other))] }
@@ -1423,7 +1423,7 @@ fn li_check_manual_try(
   match li_enclosing_ret_ty(ctx) {
     Some(TOption(_)) if is_option => ()
     Some(TResult(_, fn_err)) if !is_option =>
-    if !ty_compat_eq(fn_err, scrut_err) {
+    if ty_has_unresolved(fn_err) || ty_has_unresolved(scrut_err) || !ty_compat_eq(fn_err, scrut_err) {
       return false
     }
     _ => return false
@@ -1514,9 +1514,9 @@ fn li_check_manual_unwrap_or(
   if arms.length() != 2 || arms[0].guard_expr is Some(_) || arms[1].guard_expr is Some(_) {
     return false
   }
-  let is_option = match li_expr_ty(ctx, scrut) {
-    Some(TOption(_)) => true
-    Some(TResult(_, _)) => false
+  let (is_option, payload) = match li_expr_ty(ctx, scrut) {
+    Some(TOption(p)) => (true, p)
+    Some(TResult(p, _)) => (false, p)
     _ => return false
   }
   let def_opt = match li_arm_is_pass_ident(arms[0], is_option) {
@@ -1529,6 +1529,8 @@ fn li_check_manual_unwrap_or(
   }
   match def_opt {
     None => false
+    // `unwrap_or` takes `d` as a payload, while each arm of the `match` may be converted to what it gives (a `dyn Trait`).
+    Some(d) if ty_has_unresolved(payload) || !(match tc_expr_ty_or_lit(ctx.tc, d) { Some(dt) => !ty_has_unresolved(dt) && ty_compat_eq(payload, dt); None => false }) => false
     Some(d) => {
       let mut edit : Option[TextEdit] = None
       match li_get_ft(ctx) {
@@ -1703,7 +1705,7 @@ fn li_check_to_bytes_alloc(
           ("copy", Some(TMap(_, _))) => "Map"
           _ => ""
         }
-        if label.length() > 0 {
+        if label.length() > 0 && !li_ty_holds_strong(ctx, inner) {
           let edit = li_delete_zero_arg_chain_edit(ctx, csp, conv, sp, m)
           li_emit(ctx, csp, "L_TO_BYTES_ALLOC", "`x." + conv + "()." + m + "()` copies the `" + label + "` just to query its size", "x." + m + "()", "x." + conv + "()." + m + "()", "call `." + m + "()` directly on the `" + label + "`", edit)
         }
@@ -1777,7 +1779,7 @@ fn li_check_map_get_is_some(
 ) -> Unit {
   if args.length() != 0 || (m != "is_some" && m != "is_none") { return }
   match obj {
-    EMethodCall(mp, "get", gargs, gsp) if gargs.length() == 1 && li_is_map(ctx, mp) && li_is_builtin_method(ctx, gsp, "get") && li_is_builtin_method(ctx, sp, m) => {
+    EMethodCall(mp, "get", gargs, gsp) if gargs.length() == 1 && li_is_map(ctx, mp) && li_is_builtin_method(ctx, gsp, "get") && li_is_builtin_method(ctx, sp, m) && !li_expr_has_strong_temp(ctx, obj) => {
       let positive = m == "is_some"
       let edits = li_pred_chain_edits(ctx, e, mp, "get", gsp, m, sp, in_postfix_base)
       let want = if positive { "m.contains(k)" } else { "!m.contains(k)" }
@@ -1961,7 +1963,10 @@ fn li_check_sb_write_alloc(
         _ => li_sb_split_arg_safe(ctx, parts[0], sb_root_s)
       }
       let mut edit : Option[TextEdit] = None
-      if is_stmt_expr && ctx.allow_multi_stmt && all_tail_safe && sb_head_ok && li_is_pure_path(sb) {
+      // Split, the temporaries of a part are released at the end of its own statement (`SPEC.md` §3.3).
+      let mut held = false
+      for i, p in parts { if i + 1 < parts.length() && li_expr_has_strong_temp(ctx, p) { held = true; break } }
+      if is_stmt_expr && ctx.allow_multi_stmt && all_tail_safe && sb_head_ok && li_is_pure_path(sb) && !held {
         match li_get_ft(ctx) {
           Some(ft) => {
             let (cs, ce, _) = qt_expr_tok_range(ft, e)
@@ -2020,7 +2025,7 @@ fn li_check_sb_write_alloc(
         if edit is Some(_) {
           "split the `+` chain into sequential `sb.write_string(...)` calls"
         } else {
-          "when parts do not alias the builder or depend on evaluation order, split the `+` chain into sequential `sb.write_*` calls"
+          "when parts do not alias the builder or depend on evaluation order" + (if held { " or on a `Strong` that a temporary of an earlier part keeps alive (released at the end of its own statement once split)" } else { "" }) + ", split the `+` chain into sequential `sb.write_*` calls"
         },
         edit,
       )
@@ -2201,7 +2206,7 @@ fn li_int_lit_val(e : Expr) -> Option[Int] {
 ///|
 fn li_opt_presence_target(ctx : IdiomCtx, e : Expr) -> Option[(Expr, String, Span, String, String)] {
   match e {
-    EMethodCall(r, "get", a, sp) if a.length() == 1 && li_is_map(ctx, r) && li_is_builtin_method(ctx, sp, "get") => Some((r, "get", sp, "L_MAP_GET_IS_SOME", "m.get(k)"))
+    EMethodCall(r, "get", a, sp) if a.length() == 1 && li_is_map(ctx, r) && li_is_builtin_method(ctx, sp, "get") && !li_expr_has_strong_temp(ctx, e) => Some((r, "get", sp, "L_MAP_GET_IS_SOME", "m.get(k)"))
     EMethodCall(r, "index_of", a, sp) if a.length() == 1 && li_is_builtin_method(ctx, sp, "index_of") =>
     match li_expr_ty(ctx, r) { Some(TArray(_)) | Some(TFixedArray(_)) | Some(TImmArray(_)) => Some((r, "index_of", sp, "L_INDEX_OF_CONTAINS", "arr.index_of(x)")); _ => None }
     _ => None
@@ -2263,12 +2268,13 @@ fn li_check_opt_presence_is(ctx : IdiomCtx, e : Expr, scrut : Expr, pat : Patter
     _ => return
   }
   match li_opt_presence_target(ctx, scrut) {
-    Some((recv, old_m, gsp, code, lbl)) => {
+    // An `is` that matches keeps the temporaries of `scrut` through its branch (`SPEC.md` §3.3).
+    Some((recv, old_m, gsp, code, lbl)) if !li_expr_has_strong_temp(ctx, scrut) => {
       let edits = li_opt_presence_edits(ctx, e, recv, old_m, gsp, "is", positive, true, in_postfix_base, "contains")
       let want = (if positive { "" } else { "!" }) + (if code == "L_MAP_GET_IS_SOME" { "m.contains(k)" } else { "arr.contains(x)" })
       li_emit_edits(ctx, sp, code, "`" + lbl + " is ...` can use `contains`", want, lbl + " is ...", "replace with `" + want + "`", edits)
     }
-    None => ()
+    _ => ()
   }
 }
 
@@ -2471,7 +2477,7 @@ fn li_check_map_contains_then_get(
     _ => return
   }
   if !li_is_builtin_method(ctx, csp, "contains") || !li_is_pure_path(m_expr) { return }
-  match li_expr_ty(ctx, m_expr) { Some(TMap(_, _)) => (); _ => return }
+  match li_expr_ty(ctx, m_expr) { Some(TMap(_, vt)) if !tc_ty_holds_strong(ctx.tc, vt) => (); _ => return }
   if !li_is_pure_path(k_expr) && !li_expr_is_pure_lit(k_expr) { return }
   if !li_expr_is_pure_no_call(ctx, m_expr) || !li_expr_is_pure_no_call(ctx, k_expr) { return }
   let m_root = li_root_ident(m_expr).unwrap_or("")
@@ -2503,11 +2509,11 @@ fn li_check_map_contains_then_get(
 // --- AST walker ---
 
 ///|
-fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool, in_postfix_base~ : Bool = false, parent_logic~ : String = "") -> Unit {
+fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool, in_postfix_base~ : Bool = false, parent_logic~ : String = "", in_cond~ : Bool = false) -> Unit {
   match e {
     EUnary("!", _, sp) =>
-    match li_check_bool_simplify(ctx, e, sp, in_postfix_base) {
-      Some((base, child_pf)) => li_walk_expr(ctx, base, false, false, in_postfix_base=child_pf)
+    match li_check_bool_simplify(ctx, e, sp, in_postfix_base, in_cond) {
+      Some((base, child_pf, child_cond)) => li_walk_expr(ctx, base, false, false, in_postfix_base=child_pf, in_cond=child_cond)
       None =>
       match e { EUnary(_, inner, _) => li_walk_expr(ctx, inner, false, false); _ => () }
     }
@@ -2516,8 +2522,8 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
     EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
     li_walk_expr(ctx, inner, false, false)
     EBinary(op, lhs, rhs, sp) =>
-    match li_check_bool_simplify(ctx, e, sp, in_postfix_base) {
-      Some((inner, child_pf)) => li_walk_expr(ctx, inner, false, false, in_postfix_base=child_pf)
+    match li_check_bool_simplify(ctx, e, sp, in_postfix_base, in_cond) {
+      Some((inner, child_pf, child_cond)) => li_walk_expr(ctx, inner, false, false, in_postfix_base=child_pf, in_cond=child_cond)
       None => {
         li_check_self_cmp(ctx, op, lhs, rhs, sp)
         if op != parent_logic { li_check_dup_lit_chain(ctx, op, e) }
@@ -2525,8 +2531,8 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
         li_check_opt_presence_cmp(ctx, e, op, lhs, rhs, sp, in_postfix_base)
         li_check_index_of_cmp(ctx, e, op, lhs, rhs, sp, in_postfix_base)
         let child_logic = if op == "&&" || op == "||" { op } else { "" }
-        li_walk_expr(ctx, lhs, false, false, parent_logic=child_logic)
-        if op == "&&" { li_push_scope(ctx); li_bind_cond_is(ctx, lhs); li_walk_expr(ctx, rhs, false, false, parent_logic=child_logic); li_pop_scope(ctx) }
+        li_walk_expr(ctx, lhs, false, false, parent_logic=child_logic, in_cond=(op == "&&"))
+        if op == "&&" { li_push_scope(ctx); li_bind_cond_is(ctx, lhs); li_walk_expr(ctx, rhs, false, false, parent_logic=child_logic, in_cond=in_cond); li_pop_scope(ctx) }
         else { li_walk_expr(ctx, rhs, false, false, parent_logic=child_logic) }
       }
     }
@@ -2572,8 +2578,8 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
       li_pop_scope(ctx)
     }
     EIf(cond, then_stmts, else_opt, sp) => {
-      match li_check_bool_simplify(ctx, e, sp, in_postfix_base) {
-        Some((inner, child_pf)) => { li_walk_expr(ctx, inner, false, false, in_postfix_base=child_pf); return }
+      match li_check_bool_simplify(ctx, e, sp, in_postfix_base, in_cond) {
+        Some((inner, child_pf, child_cond)) => { li_walk_expr(ctx, inner, false, false, in_postfix_base=child_pf, in_cond=child_cond); return }
         None => ()
       }
       let handled = match else_opt {
@@ -2584,7 +2590,7 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
         li_check_identical_branches(ctx, cond, then_stmts, else_opt, sp, in_else_if)
       }
       li_check_map_contains_then_get(ctx, cond, then_stmts, else_opt, sp)
-      li_walk_expr(ctx, cond, false, false)
+      li_walk_expr(ctx, cond, false, false, in_cond=true)
       li_push_scope(ctx)
       li_bind_cond_is(ctx, cond)
       li_walk_stmts(ctx, then_stmts)
@@ -2615,7 +2621,7 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
         li_push_scope(ctx)
         li_bind_pat(ctx, arm.pat)
         match arm.guard_expr {
-          Some(g) => { li_walk_expr(ctx, g, false, false); li_bind_cond_is(ctx, g) }
+          Some(g) => { li_walk_expr(ctx, g, false, false, in_cond=true); li_bind_cond_is(ctx, g) }
           None => ()
         }
         li_walk_expr(ctx, arm.body, false, false)
@@ -2652,8 +2658,8 @@ fn li_walk_stmts(ctx : IdiomCtx, ss : Array[Stmt], allow_multi_stmt~ : Bool = tr
       SLet(n, is_mut, _, init, _) => { li_walk_expr(ctx, init, false, false); li_bind(ctx, n, is_mut) }
       SLetTuple(ns, _, init, _) => { li_walk_expr(ctx, init, false, false); for n in ns { li_bind(ctx, n, false) } }
       SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => { li_walk_expr(ctx, l, false, false); li_walk_expr(ctx, r, false, false) }
-      SGuard(c, eb, _) => { li_walk_expr(ctx, c, false, false); li_push_scope(ctx); li_walk_stmts(ctx, eb); li_pop_scope(ctx); li_bind_cond_is(ctx, c) }
-      SWhile(c, b, _) => { li_walk_expr(ctx, c, false, false); li_push_scope(ctx); li_bind_cond_is(ctx, c); li_walk_stmts(ctx, b); li_pop_scope(ctx) }
+      SGuard(c, eb, _) => { li_walk_expr(ctx, c, false, false, in_cond=true); li_push_scope(ctx); li_walk_stmts(ctx, eb); li_pop_scope(ctx); li_bind_cond_is(ctx, c) }
+      SWhile(c, b, _) => { li_walk_expr(ctx, c, false, false, in_cond=true); li_push_scope(ctx); li_bind_cond_is(ctx, c); li_walk_stmts(ctx, b); li_pop_scope(ctx) }
       SBenchLoop(b, _) => { li_push_scope(ctx); li_walk_stmts(ctx, b); li_pop_scope(ctx) }
       SFor(init, c, step, b, _) => {
         li_push_scope(ctx); li_walk_stmts(ctx, [init], allow_multi_stmt=false); li_walk_expr(ctx, c, false, false)

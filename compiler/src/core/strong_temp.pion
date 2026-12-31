@@ -1,0 +1,165 @@
+// Whether evaluating an expression may leave a temporary that keeps a `Strong` alive, for lint
+// rewrites that would move where it is released (`SPEC.md` §3.3): a plain condition that becomes
+// an `is` pattern condition, a temporary that a rewrite drops or one that it keeps longer. The
+// type side is `lg_ty_holds_strong` (weak.pion) asked of the checkers instead of a lowering
+// graph, with the same memo (`TypeChecker.holds_strong`).
+
+///|
+/// Whether a value of type `t`, as the checker `tc` records it, may keep a `Strong` alive.
+fn tc_ty_holds_strong(tc : TypeChecker, t : Ty) -> Bool {
+  let decls : Array[String] = []
+  if l_ty_scan_strong(t, "", false, decls) {
+    return true
+  }
+  for d in decls {
+    if tc_decl_holds_strong(tc, d) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The checker that declares the struct or enum `n` (as `l_ty_scan_strong` collects it from
+/// `tc`), its name there, and the package its field types are written in.
+fn tc_decl_home(tc : TypeChecker, n : String) -> (TypeChecker, String, String) {
+  let qp = split_qual_name(n)
+  if qp.prefix == "" || qp.prefix == tc.pkg_name {
+    return (tc, qp.name, "")
+  }
+  match resolve_decl_pkg(tc, qp.prefix) {
+    Some(ip) => (ip.tc, qp.name, ip.name)
+    None => (tc, n, "")
+  }
+}
+
+///|
+/// `lg_decl_holds_strong` over the checkers: whether a declaration reachable from `gname` has a
+/// field that may keep a `Strong` alive. Type arguments are judged where they are written.
+fn tc_decl_holds_strong(tc : TypeChecker, gname : String) -> Bool {
+  let seen : Map[String, Bool] = Map([])
+  let order : Array[(TypeChecker, String)] = []
+  let work : Array[String] = [gname]
+  let mut found = false
+  while !found {
+    let n = match work.pop() {
+      Some(n) => n
+      None => break
+    }
+    if seen.contains(n) {
+      continue
+    }
+    seen.set(n, true)
+    let (dtc, dname, dpkg) = tc_decl_home(tc, n)
+    match dtc.holds_strong.get(dname) {
+      Some(r) => found = r
+      None => {
+        order.push((dtc, dname))
+        match dtc.structs.get(dname) {
+          Some(si) => found = l_tys_scan_strong(si.field_tys, dpkg, true, work)
+          None => ()
+        }
+        match dtc.enums.get(dname) {
+          Some(ei) => {
+            let mut i = 0
+            while i < ei.variants.length() && !found {
+              found = l_tys_scan_strong(ei.variants[i].field_tys, dpkg, true, work)
+              i = i + 1
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  // Nothing reachable holds one: that also settles every declaration visited.
+  let settled = if found { 1 } else { order.length() }
+  let mut i = 0
+  while i < settled && i < order.length() {
+    order[i].0.holds_strong.set(order[i].1, found)
+    i = i + 1
+  }
+  found
+}
+
+///|
+/// Whether an implicit call recorded at `sp` (an `#into` conversion of an argument or of a `?`,
+/// or a comparison that runs `Eq::equal`) works on a value that may keep a `Strong` alive.
+fn tc_ic_holds_strong(tc : TypeChecker, sp : Span) -> Bool {
+  let tys : Array[Ty] = []
+  if tc_implicit_call_get(tc, sp, IC_TAG_ARG) is Some(IcIntoArgs(cs)) {
+    for c in cs {
+      tys.push(c.1.target_ty)
+    }
+  }
+  if tc_implicit_call_get(tc, sp, IC_TAG_TRY) is Some(IcTryInto(c)) {
+    tys.push(c.target_ty)
+  }
+  if tc_implicit_call_get(tc, sp, IC_TAG_EQ) is Some(IcEqOp(t)) {
+    tys.push(t)
+  }
+  for t in tys {
+    if tc_ty_holds_strong(tc, t) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether the recorded type of `e` may keep a `Strong` alive.
+fn li_ty_holds_strong(ctx : IdiomCtx, e : Expr) -> Bool {
+  match li_expr_ty(ctx, e) {
+    Some(t) => tc_ty_holds_strong(ctx.tc, t)
+    None => false
+  }
+}
+
+///|
+/// Whether evaluating `e` may leave a temporary that keeps a `Strong` alive. A function or
+/// constructor named at top level is not a value of the call: only what the call gives and its
+/// arguments count. Any other callee (a closure, or a function that a local, a field or a
+/// constant holds) may be one, so its call counts.
+fn li_expr_has_strong_temp(ctx : IdiomCtx, e : Expr) -> Bool {
+  qbe_ast_any_expr(e, 0, -1, false, fn(x, _d) {
+    let named = match x {
+      ECall(EIdent(n, _), _, _) => !li_is_local(ctx, n) && !ctx.tc.consts.contains(n)
+      ECall(EPath(_, _, _), _, _) => true
+      _ => false
+    }
+    if li_value_may_hold_strong(ctx, x) || (!named && x is ECall(_, _, _)) {
+      1
+    } else if !named {
+      0
+    } else if li_exprs_have_strong_temp(ctx, match x { ECall(_, args, _) => args; _ => [] }) {
+      1
+    } else {
+      -1
+    }
+  }, fn(_s, _d) { 0 })
+}
+
+///|
+/// Whether the value of `x`, or an implicit call at it, may keep a `Strong` alive: its type may
+/// hold one, or the checker did not settle it (but for a literal, `[]` or `None`: they hold none).
+fn li_value_may_hold_strong(ctx : IdiomCtx, x : Expr) -> Bool {
+  if tc_ic_holds_strong(ctx.tc, expr_span(x)) {
+    return true
+  }
+  match li_expr_ty(ctx, x) {
+    Some(t) =>
+      tc_ty_holds_strong(ctx.tc, t) ||
+      (ty_has_unresolved(t) && !li_expr_is_pure_lit(x) && !(match x { EArrayLit(xs, _) => xs.length() == 0; _ => li_is_none_expr(ctx, x) }))
+    None => false
+  }
+}
+
+///|
+fn li_exprs_have_strong_temp(ctx : IdiomCtx, es : Array[Expr]) -> Bool {
+  for x in es {
+    if li_expr_has_strong_temp(ctx, x) {
+      return true
+    }
+  }
+  false
+}

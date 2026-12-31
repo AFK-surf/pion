@@ -1179,7 +1179,7 @@ sh "$ROOT_DIR/tests/e2e/p_into_generic_dot/run_e2e.sh" "$PIONC2"
 # offload S: Wasm32 nested-loop outlining; the native runs (run_e2e.sh:21-22) are the reference output
 sh "$ROOT_DIR/tests/e2e/p95_wasm_nested_loop_liveout/run_e2e.sh" "$PIONC2"
 # Built-in independent linter (`pionc lint` + transactional `--fix`).
-# offload S: `pionc lint` front-end JSON diagnostics and `--fix` idempotency (run_e2e.sh:2-10); nothing native is built
+# offload S: `pionc lint` front-end JSON diagnostics and `--fix` idempotency (run_e2e.sh:2-10); its native runs (13d, 13f) only compare a program's output before and after a rewrite, by release points that are the same on every target (SPEC.md §3.3)
 sh "$ROOT_DIR/tests/e2e/pionc_lint/run_e2e.sh" "$PIONC2"
 # P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors match a variable divisor), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
 # offload S: `x % 2^k == 0` lowering and `break`/`continue` outside loops, native == Wasm32 (run_e2e.sh:2-30); ASan is a by-the-way memory check

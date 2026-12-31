@@ -2194,6 +2194,242 @@ assert got == want, f"expected {want} from pionc lint --json, got {d}"
 assert all(not x.get("edits") for x in d["diagnostics"]), f"both rules are diagnostic-only: {d}"
 PYEOF
 
+# 13f. Rewrites keep where a temporary that keeps a `Strong` alive is released (`SPEC.md` §3.3):
+#     at the end of its statement, before the branch runs in a plain `if` / `while` / `guard`
+#     condition, while an `is` that succeeds (also in a `match` guard, on the left of `&&` or in a
+#     value) keeps it until then. Each function `main` prints reads `w.is_alive()` where the
+#     rewrite of `L_REDUNDANT_IF_BOOL`, `L_BOOL_COMPARISON`, `L_DOUBLE_NEGATION`,
+#     `L_MAP_GET_IS_SOME` or `L_INDEX_OF_CONTAINS`, or what the advice of `L_MAP_CONTAINS_THEN_GET`
+#     and `L_IDENTICAL_BRANCHES` describes, would move that point, and the last two give
+#     `unwrap_or` a fallback of another type than the payload; the two `both(...)` calls that
+#     `main` leaves out are left alone too, as §3.3 lets the temporary of their first argument live
+#     until the second has run. `--fix` writes nothing and lint is clean, dev and `--release` print
+#     the same before and after it, and the rewrites, made by hand, print something else (the
+#     fixture really depends on the release points) or no longer compile.
+RP_DIR="$TMP_DIR/release_points"
+mkdir -p "$RP_DIR"
+wf > "$RP_DIR/orig.pion" <<'EOF'
+pub trait Show {
+  show(self : Self) -> String
+}
+
+impl Show for Int {
+  fn show(self : Int) -> String {
+    self.to_string()
+  }
+}
+
+fn tf(x : Bool) -> String {
+  if x { "T" } else { "F" }
+}
+
+fn both(a : Bool, b : Bool) -> Bool {
+  a && b
+}
+
+fn mk_map() -> (Map[Int, Strong[Int]], Weak[Int]) {
+  let s = Strong::new(5)
+  let w = s.downgrade()
+  let m : Map[Int, Strong[Int]] = Map([])
+  m.set(1, s)
+  (m, w)
+}
+
+fn if_and() -> Bool {
+  let xs = [Strong::new(true)]
+  let w = xs[0].downgrade()
+  (if xs.remove(0).get() { true } else { false }) && w.is_alive()
+}
+
+fn if_arg() -> Bool {
+  let xs = [Strong::new(true)]
+  let w = xs[0].downgrade()
+  both(if xs.remove(0).get() { true } else { false }, w.is_alive())
+}
+
+fn eq_true() -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  if (Some(xs.remove(0).get()) is Some(_)) == true { w.is_alive() } else { false }
+}
+
+fn not_not() -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  if !!(Some(xs.remove(0).get()) is Some(_)) { w.is_alive() } else { false }
+}
+
+fn while_is() -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  let mut r = false
+  while (Some(xs.remove(0).get()) is Some(_)) == true {
+    r = w.is_alive()
+    break
+  }
+  r
+}
+
+fn guard_is() -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  guard (Some(xs.remove(0).get()) is Some(_)) == true else { return false }
+  w.is_alive()
+}
+
+fn and_is(ok : Bool) -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  if ok && (Some(xs.remove(0).get()) is Some(_)) == true { w.is_alive() } else { false }
+}
+
+fn match_guard(k : Int) -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  match k {
+    1 if (Some(xs.remove(0).get()) is Some(_)) == true => w.is_alive()
+    _ => false
+  }
+}
+
+fn reassigned() -> Bool {
+  let mut s = Strong::new(7)
+  let w = s.downgrade()
+  if (Some(s) is Some(_)) == true {
+    s = Strong::new(8)
+    w.is_alive()
+  } else {
+    false
+  }
+}
+
+fn nested_and(ok : Bool) -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  (ok && (Some(xs.remove(0).get()) is Some(_)) == true) && w.is_alive()
+}
+
+fn get_is() -> Bool {
+  let (m, w) = mk_map()
+  if m.get(1) is Some(_) { m.clear(); w.is_alive() } else { false }
+}
+
+fn key_is_none() -> Bool {
+  let (m, _) = mk_map()
+  let xs = [Strong::new(2)]
+  let w = xs[0].downgrade()
+  if m.get(xs.remove(0).get()) is None { w.is_alive() } else { false }
+}
+
+fn index_of_is() -> Bool {
+  let arr = [1, 2]
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  if arr.index_of(xs.remove(0).get()) is Some(_) { w.is_alive() } else { false }
+}
+
+fn get_is_arg() -> Bool {
+  let (m, w) = mk_map()
+  both(m.get(1) is Some(_), { m.clear(); w.is_alive() })
+}
+
+fn contains_get() -> Bool {
+  let (m, w) = mk_map()
+  if m.contains(1) { let x = m[1].get(); m.clear(); w.is_alive() && x == 5 } else { false }
+}
+
+fn same_branches() -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  if Some(xs.remove(0).get()) is Some(_) { w.is_alive() } else { w.is_alive() }
+}
+
+pub fn is_some_arg() -> Bool {
+  let (m, w) = mk_map()
+  both(m.get(1).is_some(), { m.clear(); w.is_alive() })
+}
+
+pub fn copy_length_arg() -> Bool {
+  let xs = [Strong::new(1)]
+  let w = xs[0].downgrade()
+  both(xs.copy().length() == 1, { xs.clear(); w.is_alive() })
+}
+
+fn or_fallback(x : Option[Int], fallback : dyn Show) -> dyn Show {
+  match x { Some(v) => v, None => fallback }
+}
+
+fn ok_fallback(x : Result[Int, Int], fallback : dyn Show) -> dyn Show {
+  match x { Ok(v) => v, Err(_) => fallback }
+}
+
+pub fn main(w : World) -> Unit {
+  let a = tf(if_and()) + tf(if_arg()) + tf(eq_true()) + tf(not_not()) + tf(while_is()) + tf(guard_is()) + tf(and_is(true)) + tf(match_guard(1)) + tf(reassigned()) + tf(nested_and(true))
+  let b = tf(get_is()) + tf(key_is_none()) + tf(index_of_is()) + tf(get_is_arg()) + tf(contains_get()) + tf(same_branches())
+  io_println(w, a + ":" + b + ":" + or_fallback(None, 3).show() + ok_fallback(Err(1), 4).show())
+}
+EOF
+RP_WANT="FFFFFFFFFF:TTTTFT:34"
+RP_RUN="$("$PIONC" run "$RP_DIR/orig.pion")"
+RP_REL="$("$PIONC" run --release "$RP_DIR/orig.pion")"
+[ "$RP_RUN" = "$RP_WANT" ] || { echo "FAIL: release-point fixture printed '$RP_RUN', want '$RP_WANT'" >&2; exit 1; }
+[ "$RP_REL" = "$RP_WANT" ] || { echo "FAIL: release-point fixture --release printed '$RP_REL', want '$RP_WANT'" >&2; exit 1; }
+RP_HASH_BEFORE="$(file_sha256 "$RP_DIR/orig.pion")"
+RP_FIX="$("$PIONC" lint --fix --json "$RP_DIR/orig.pion")" || { echo "FAIL: release-point --fix exited $?: $RP_FIX" >&2; exit 1; }
+[ "$RP_HASH_BEFORE" = "$(file_sha256 "$RP_DIR/orig.pion")" ] || { echo "FAIL: release-point --fix modified orig.pion: $RP_FIX" >&2; exit 1; }
+[ "$("$PIONC" run "$RP_DIR/orig.pion")" = "$RP_WANT" ] || { echo "FAIL: release-point fixture output changed after --fix" >&2; exit 1; }
+[ "$("$PIONC" run --release "$RP_DIR/orig.pion")" = "$RP_WANT" ] || { echo "FAIL: release-point fixture --release output changed after --fix" >&2; exit 1; }
+python3 -S - "$RP_FIX" "$RP_DIR" <<'PYEOF'
+import json, os, sys
+d, out_dir = json.loads(sys.argv[1]), sys.argv[2]
+assert d.get("ok") is True and d.get("fixed") == 0 and d.get("files", []) == [] and d.get("diagnostics") == [], f"release-point --fix must write nothing and lint clean: {d}"
+with open(os.path.join(out_dir, "orig.pion"), encoding="utf-8") as f:
+    src = f.read()
+moved = [
+    ("  (if xs.remove(0).get() { true } else { false }) && w.is_alive()\n", "  (xs.remove(0).get()) && w.is_alive()\n"),
+    ("  both(if xs.remove(0).get() { true } else { false }, w.is_alive())\n", "  both(xs.remove(0).get(), w.is_alive())\n"),
+    ("  if (Some(xs.remove(0).get()) is Some(_)) == true { w.is_alive() } else { false }\n", "  if (Some(xs.remove(0).get()) is Some(_)) { w.is_alive() } else { false }\n"),
+    ("  if !!(Some(xs.remove(0).get()) is Some(_)) { w.is_alive() } else { false }\n", "  if (Some(xs.remove(0).get()) is Some(_)) { w.is_alive() } else { false }\n"),
+    ("  while (Some(xs.remove(0).get()) is Some(_)) == true {\n", "  while (Some(xs.remove(0).get()) is Some(_)) {\n"),
+    ("  guard (Some(xs.remove(0).get()) is Some(_)) == true else { return false }\n", "  guard (Some(xs.remove(0).get()) is Some(_)) else { return false }\n"),
+    ("  if ok && (Some(xs.remove(0).get()) is Some(_)) == true { w.is_alive() } else { false }\n", "  if ok && (Some(xs.remove(0).get()) is Some(_)) { w.is_alive() } else { false }\n"),
+    ("    1 if (Some(xs.remove(0).get()) is Some(_)) == true => w.is_alive()\n", "    1 if (Some(xs.remove(0).get()) is Some(_)) => w.is_alive()\n"),
+    ("  if (Some(s) is Some(_)) == true {\n", "  if (Some(s) is Some(_)) {\n"),
+    ("  (ok && (Some(xs.remove(0).get()) is Some(_)) == true) && w.is_alive()\n", "  (ok && (Some(xs.remove(0).get()) is Some(_))) && w.is_alive()\n"),
+    ("  if m.get(1) is Some(_) { m.clear(); w.is_alive() } else { false }\n", "  if m.contains(1) { m.clear(); w.is_alive() } else { false }\n"),
+    ("  if m.get(xs.remove(0).get()) is None { w.is_alive() } else { false }\n", "  if !m.contains(xs.remove(0).get()) { w.is_alive() } else { false }\n"),
+    ("  if arr.index_of(xs.remove(0).get()) is Some(_) { w.is_alive() } else { false }\n", "  if arr.contains(xs.remove(0).get()) { w.is_alive() } else { false }\n"),
+    ("  both(m.get(1) is Some(_), { m.clear(); w.is_alive() })\n", "  both(m.contains(1), { m.clear(); w.is_alive() })\n"),
+    ("  if m.contains(1) { let x = m[1].get(); m.clear(); w.is_alive() && x == 5 } else { false }\n",
+     "  if m.get(1) is Some(v) { let x = v.get(); m.clear(); w.is_alive() && x == 5 } else { false }\n"),
+    ("  if Some(xs.remove(0).get()) is Some(_) { w.is_alive() } else { w.is_alive() }\n", "  let _ = Some(xs.remove(0).get()) is Some(_)\n  w.is_alive()\n"),
+]
+typed = [
+    ("  match x { Some(v) => v, None => fallback }\n", "  x.unwrap_or(fallback)\n"),
+    ("  match x { Ok(v) => v, Err(_) => fallback }\n", "  x.unwrap_or(fallback)\n"),
+]
+for name, rewrites in (("moved.pion", moved), ("typed.pion", typed)):
+    text = src
+    for old, new in rewrites:
+        assert text.count(old) == 1, f"fixture line not found exactly once: {old!r}"
+        text = text.replace(old, new)
+    with open(os.path.join(out_dir, name), "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+PYEOF
+RP_MOVED="$("$PIONC" run "$RP_DIR/moved.pion")"
+[ "$RP_MOVED" = "TTTTTTTTTT:FFFFTF:34" ] || { echo "FAIL: release-point fixture no longer depends on the release points: '$RP_MOVED'" >&2; exit 1; }
+set +e
+RP_TYPED="$("$PIONC" check --json "$RP_DIR/typed.pion")"
+RP_TYPED_RC=$?
+set -e
+[ "$RP_TYPED_RC" -ne 0 ] || { echo "FAIL: unwrap_or with a fallback of another type must not compile: $RP_TYPED" >&2; exit 1; }
+python3 -S - "$RP_TYPED" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+got = [(x.get("line"), x.get("code")) for x in d.get("diagnostics", [])]
+assert got == [(148, "E_TYPE_MISMATCH"), (152, "E_TYPE_MISMATCH")], f"unwrap_or rewrite diagnostics: {d}"
+PYEOF
+
 # 14. Opt-in diagnostic-only `--rule L_DEBUG_ASSERT_IN_TEST`: unknown/missing rules rejected
 #     (incl. not swallowing flags), default lint zero-impact, accurate scoping (DTest, inline
 #     test, *_test.pion helper, nested debug_assert; never prod fn or bench), zero edits on
