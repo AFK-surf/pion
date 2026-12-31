@@ -7368,6 +7368,7 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     `unlock(w, f)` pairs with the `lock` and `lock_whole` families; use `unlock_range` with byte-range locks.
     `lock_owner_range(w, f, offset, len, shared : Bool) -> Result[LockOwner, IoError]` queries a conflict with a hypothetical shared or exclusive lock without acquiring one (`F_GETLK` on POSIX, `Unsupported` on Windows).
     It follows the same read-only and PID rules as `lock_owner`.
+    `lock_owner_range_kind(w, f, offset, len, shared : Bool) -> Result[LockConflict, IoError]` performs the same atomic `F_GETLK` query and distinguishes whether the blocker is shared or exclusive (`Unlocked`, `Shared(Option[Int])`, or `Exclusive(Option[Int])`).
     The range operations use the native locks that SQLite's default POSIX and Win32 VFS use for rollback-journal locking, including the pending and reserved bytes at `0x40000000` and `0x40000001`.
   - Writable shared mappings, for memory that other processes change at the same time (SQLite's wal-index, `-shm`).
     `map_shared(w, f : File, offset : Int64, len : Int) -> Result[SharedMap, IoError]` maps bytes `[offset, offset + len)` of an open file (`mmap(MAP_SHARED)` / `CreateFileMappingW` + `MapViewOfFile`).

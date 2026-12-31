@@ -2003,6 +2003,19 @@ int32_t pion_fs_std_lock_owner_range(int64_t h, int64_t offset, int64_t len, int
     return -1;
 }
 
+int32_t pion_fs_std_lock_owner_range_kind(int64_t h, int64_t offset, int64_t len, int32_t shared,
+                                         int64_t *out_pid, char *err_buf, int32_t err_cap) {
+    (void)shared;
+    (void)out_pid;
+    if (h < 0 || !fs_normalize_lock_range(&offset, &len)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT,
+                h < 0 ? "range lock: file is closed" : "invalid lock range");
+    } else {
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, "unsupported: lock_owner_range_kind");
+    }
+    return -1;
+}
+
 int32_t pion_fs_std_mark_lock_owner(int64_t h, char *err_buf, int32_t err_cap) {
     if (h < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mark_lock_owner: file is closed");

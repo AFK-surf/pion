@@ -151,6 +151,16 @@ extern "C" fn c_fs_lock_owner_range(
   err_cap : Int,
 ) -> Int = "pion_fs_std_lock_owner_range"
 
+extern "C" fn c_fs_lock_owner_range_kind(
+  h : Int64,
+  offset : Int64,
+  len : Int64,
+  shared : Int,
+  out_pid : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_lock_owner_range_kind"
+
 extern "C" fn c_fs_chmod(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_chmod"
 
 extern "C" fn c_fs_check_owner_only(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_check_owner_only"
@@ -347,6 +357,15 @@ pub enum LockOwner {
   Unlocked
   Locked(Int)
   LockedUnknownPid
+}
+
+/// A conflicting POSIX record lock reported by `lock_owner_range_kind`,
+/// distinguishing shared (`F_RDLCK`) and exclusive (`F_WRLCK`) blockers and
+/// carrying the owner PID when the kernel supplies a positive one.
+pub enum LockConflict {
+  Unlocked
+  Shared(Option[Int])
+  Exclusive(Option[Int])
 }
 
 /// Origin of a `seek`.
@@ -2167,6 +2186,30 @@ pub fn lock_owner_range(w : World, f : File, offset : Int64, len : Int64, shared
   let out = unsafe { new_meta_buf() }
   let rc = with_file(f, fn(h) { unsafe { c_fs_lock_owner_range(h, offset, len, if shared { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP) } })
   unsafe { take_lock_owner(rc, out, err_buf, f.path) }
+}
+
+/// Reports the type (shared or exclusive) and optional owner PID of a
+/// conflicting POSIX record lock for a hypothetical byte-range lock using a
+/// single atomic `F_GETLK`, without acquiring one. Same ownership rules as
+/// `lock_owner`. Returns `Unsupported` on Windows.
+pub fn lock_owner_range_kind(w : World, f : File, offset : Int64, len : Int64, shared : Bool) -> Result[LockConflict, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let out = unsafe { new_meta_buf() }
+  let rc = with_file(f, fn(h) { unsafe { c_fs_lock_owner_range_kind(h, offset, len, if shared { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP) } })
+  let pid = if rc == 1 || rc == 3 { unsafe { ptr_read_i64(out, 0L) }.to_int() } else { 0 }
+  unsafe { free_meta_buf(out) }
+  if rc < 0 {
+    return Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
+  }
+  unsafe { free_err_buf(err_buf) }
+  match rc {
+    0 => Ok(LockConflict::Unlocked)
+    1 => Ok(LockConflict::Shared(Some(pid)))
+    2 => Ok(LockConflict::Shared(None))
+    3 => Ok(LockConflict::Exclusive(Some(pid)))
+    _ => Ok(LockConflict::Exclusive(None))
+  }
 }
 
 fn unlock_impl(f : File) -> Result[Unit, ioerr::IoError] {

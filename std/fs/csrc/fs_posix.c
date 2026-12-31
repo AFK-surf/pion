@@ -1555,17 +1555,28 @@ int32_t pion_fs_std_mark_lock_owner(int64_t h, char *err_buf, int32_t err_cap) {
     return -1;
 }
 
-/* 0 unlocked, 1 conflicting lock with a PID, 2 conflicting lock with no PID,
- * -1 error. F_GETLK inspects a hypothetical shared or exclusive lock. */
-int32_t pion_fs_std_lock_owner_range(int64_t h, int64_t offset, int64_t len, int32_t shared,
-                                    int64_t *out_pid, char *err_buf, int32_t err_cap) {
+/* 0 unlocked, 1 shared with PID, 2 shared without PID, 3 exclusive with PID,
+ * 4 exclusive without PID, -1 error. F_GETLK inspects a hypothetical shared
+ * or exclusive lock. */
+int32_t pion_fs_std_lock_owner_range_kind(int64_t h, int64_t offset, int64_t len, int32_t shared,
+                                         int64_t *out_pid, char *err_buf, int32_t err_cap) {
     struct flock fl;
     if (record_lock_range(h, offset, len, shared ? F_RDLCK : F_WRLCK,
                           F_GETLK, &fl, err_buf, err_cap) < 0) return -1;
     if (fl.l_type == F_UNLCK) return 0;
-    if (fl.l_pid <= 0) return 2;
+    int32_t base = fl.l_type == F_RDLCK ? 1 : 3;
+    if (fl.l_pid <= 0) return base + 1;
     *out_pid = (int64_t)fl.l_pid;
-    return 1;
+    return base;
+}
+
+/* 0 unlocked, 1 conflicting lock with a PID, 2 conflicting lock with no PID,
+ * -1 error. F_GETLK inspects a hypothetical shared or exclusive lock. */
+int32_t pion_fs_std_lock_owner_range(int64_t h, int64_t offset, int64_t len, int32_t shared,
+                                    int64_t *out_pid, char *err_buf, int32_t err_cap) {
+    int32_t rc = pion_fs_std_lock_owner_range_kind(h, offset, len, shared, out_pid, err_buf, err_cap);
+    if (rc <= 0) return rc;
+    return (rc == 1 || rc == 3) ? 1 : 2;
 }
 
 int32_t pion_fs_std_lock_owner(int64_t h, int64_t *out_pid, char *err_buf, int32_t err_cap) {
