@@ -237,31 +237,6 @@ fn pir_tco_step_roots(
 }
 
 ///|
-fn pir_tco_try_trma_operand(
-  g : QbeGen, lfn : LFnDef, self_key : String, stmts : Array[LStmt], k_add : Int,
-  cand_var : String, delta_e : LExpr, roots : Map[String, Bool], pre_mut_vars : Map[String, Bool],
-) -> Option[PirTcoMatch] {
-  if l_expr_mentions(delta_e, cand_var) || pir_tco_expr_cannot_reorder(g, delta_e) { return None }
-  let mut j = k_add - 1
-  while j >= 0 {
-    match stmts[j] {
-      LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, _) if dest == cand_var &&
-        key == self_key && targs.length() == 0 && dicts.length() == 0 && mut_outs.length() == 0 =>
-        return if pir_tco_call_args_ok(g, lfn, args, roots, pre_mut_vars) {
-          Some(PirTcoMatch::{ call_idx: j, k_end: k_add, args: args, delta_opt: Some(delta_e) })
-        } else {
-          None
-        }
-      LSLet(ln, _, le) =>
-        if ln == cand_var || l_expr_mentions(le, cand_var) || pir_tco_expr_cannot_reorder(g, le) { return None }
-      _ => return None
-    }
-    j = j - 1
-  }
-  None
-}
-
-///|
 fn pir_tco_match_tail_site(
   g : QbeGen, lfn : LFnDef, self_key : String, stmts : Array[LStmt], end : Int,
   ret_e : Option[LExpr], roots : Map[String, Bool], pre_mut_vars : Map[String, Bool],
@@ -300,19 +275,29 @@ fn pir_tco_match_tail_site(
   }
   match add_expr {
     Some(LBin("+", lhs, rhs, _)) => {
-      match rhs {
-        LVar(rv, _) =>
-          match pir_tco_try_trma_operand(g, lfn, self_key, stmts, k_add, rv, lhs, roots, pre_mut_vars) {
-            Some(m) => return Some(m)
-            None => ()
+      for side in [0, 1] {
+        let (cand_e, delta_e) = if side == 0 { (rhs, lhs) } else { (lhs, rhs) }
+        match cand_e {
+          LVar(cand_var, _) if !l_expr_mentions(delta_e, cand_var) && !pir_tco_expr_cannot_reorder(g, delta_e) => {
+            let mut j = k_add - 1
+            while j >= 0 {
+              match stmts[j] {
+                LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, _) if dest == cand_var &&
+                  key == self_key && targs.length() == 0 && dicts.length() == 0 && mut_outs.length() == 0 =>
+                  if pir_tco_call_args_ok(g, lfn, args, roots, pre_mut_vars) {
+                    return Some(PirTcoMatch::{ call_idx: j, k_end: k_add, args: args, delta_opt: Some(delta_e) })
+                  } else { break }
+                LSLet(ln, _, le) =>
+                  if ln == cand_var || l_expr_mentions(le, cand_var) || pir_tco_expr_cannot_reorder(g, le) { break }
+                _ => break
+              }
+              j = j - 1
+            }
           }
-        _ => ()
+          _ => ()
+        }
       }
-      match lhs {
-        LVar(lv, _) =>
-          pir_tco_try_trma_operand(g, lfn, self_key, stmts, k_add, lv, rhs, roots, pre_mut_vars)
-        _ => None
-      }
+      None
     }
     _ => None
   }
