@@ -418,6 +418,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        archives without SIMD references keep `+0 B`, and `PION_RT_SIMD_LIB=0|none` selects the scalar fallback.
      - On Darwin, `--emit-cdylib` defaults to `@rpath/<basename>` for `LC_ID_DYLIB`.
        Consumers must configure a matching `-rpath` unless the library supplies an alternative install name through `[link]` flags.
+     - On Linux glibc `x86_64`/`aarch64`, the default `libpionrt.a` enables `PION_TID_IE=1` (`initial-exec` for `t_pion_tid`), which marks linked `--emit-cdylib` DSOs with `DF_STATIC_TLS` and reserves the module TLS block (~140 B plus any C TLS) from glibc static TLS surplus on `dlopen` without dynamic TLS fallback;
+       musl defaults to `PION_TID_IE=0` (TLSDESC), and glibc embedders needing unbounded `dlopen` dynamic TLS fallback can rebuild `libpionrt.a` with `PION_RT_EXTRA_CFLAGS=-DPION_TID_IE=0`.
      - Entry point & init overrides (`pionc build`): `--entry-symbol <name>` renames the generated `$main` wrapper symbol to `$<name>` (retaining `$pion_world_init`, transitive `init_consts`, user `main`, and `$pion_rc_dec`),
        and rejects compiler-synthesized weak helper, static enum header, and value-key map helper prefixes (`__pion_wide_enum_rc_ptr`, `__pion_wide_box_enum_*`, `__pion_opt8_box`, `pion_enum_u_*`, `pion_enum_b_*`, `pion_vmap_*`) while keeping ordinary names such as `pion_i32_literal_*` allowed (migration: choose a non-reserved C identifier);
        `--no-main` omits the `$main` wrapper entirely (mutually exclusive with `--entry-symbol`);
