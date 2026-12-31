@@ -1585,3 +1585,183 @@ test "lint_idioms: negative int patterns and raw line strings" {
     "pub fn g4(a : Int, b : Int) -> Bool { return(a < b) }\n",
   )
 }
+
+///|
+/// None of `codes` fires on `src`.
+fn li_test_none_of(src : String, codes : Array[String], what : String) -> Unit {
+  let diags = li_test_diags(src)
+  for c in codes {
+    let ds = li_test_codes(diags, c)
+    lt_assert(ds.length() == 0, what + ": " + c + " must not fire: " + check_result_to_json(ds))
+  }
+}
+
+///|
+/// `xs.remove(0)` below gives a temporary that keeps a `Strong` alive (`SPEC.md` §3.3): a plain
+/// condition releases it before its branch runs, an `is` pattern condition (`if`, `while`,
+/// `guard`, a `match` guard, the left side of `&&`) keeps it through the branch it succeeds into,
+/// and an `if` releases it before what follows the `if`. A rewrite that moves that point changes
+/// what `w.is_alive()` sees, so these rules leave it, and keep what holds no `Strong`.
+test "lint_idioms: rewrites keep where a temporary that keeps a Strong alive is released" {
+  let bools = ["L_REDUNDANT_IF_BOOL", "L_BOOL_COMPARISON", "L_DOUBLE_NEGATION"]
+  let red_if =
+    #|fn both(a : Bool, b : Bool) -> Bool { a && b }
+    #|pub fn r1(xs : Array[Strong[Bool]], w : Weak[Bool]) -> Bool { (if xs.remove(0).get() { true } else { false }) && w.is_alive() }
+    #|pub fn r2(xs : Array[Strong[Bool]], w : Weak[Bool]) -> Bool { both(if xs.remove(0).get() { true } else { false }, w.is_alive()) }
+    #|pub fn r3(x : Int, f : (Int) -> Bool) -> Bool { if f(x) { true } else { false } }
+    #|pub fn r4(x : Int) -> Bool {
+    #|  let g = fn(y : Int) -> Bool { y > 0 }
+    #|  if g(x) { true } else { false }
+    #|}
+  li_test_none_of(red_if, bools, "an `if` over a temporary that may keep a Strong alive")
+  // Only the wrapper around such an `if` goes; a second round finds nothing.
+  li_test_fix_idempotent(
+    "pub fn r5(xs : Array[Strong[Bool]], w : Weak[Bool]) -> Bool { ((if xs.remove(0).get() { true } else { false }) == true) && w.is_alive() }\n",
+    "L_BOOL_COMPARISON",
+    "pub fn r5(xs : Array[Strong[Bool]], w : Weak[Bool]) -> Bool { ((if xs.remove(0).get() { true } else { false })) && w.is_alive() }\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn r6(xs : Array[Strong[Bool]], w : Weak[Bool]) -> Bool { !!(if xs.remove(0).get() { true } else { false }) && w.is_alive() }\n",
+    "L_DOUBLE_NEGATION",
+    "pub fn r6(xs : Array[Strong[Bool]], w : Weak[Bool]) -> Bool { (if xs.remove(0).get() { true } else { false }) && w.is_alive() }\n",
+  )
+  // A function named at top level is no value of the call.
+  li_test_fix_idempotent(
+    "fn check(x : Int) -> Bool { x > 0 }\npub fn r7(x : Int) -> Bool { if check(x) { true } else { false } }\n",
+    "L_REDUNDANT_IF_BOOL",
+    "fn check(x : Int) -> Bool { x > 0 }\npub fn r7(x : Int) -> Bool { check(x) }\n",
+  )
+  let cond_is =
+    #|pub fn c1(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if (Some(xs.remove(0).get()) is Some(_)) == true { w.is_alive() } else { false } }
+    #|pub fn c2(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if !!(Some(xs.remove(0).get()) is Some(_)) { w.is_alive() } else { false } }
+    #|pub fn c3(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool {
+    #|  let mut r = false
+    #|  while (Some(xs.remove(0).get()) is Some(_)) == true {
+    #|    r = w.is_alive()
+    #|    break
+    #|  }
+    #|  r
+    #|}
+    #|pub fn c4(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool {
+    #|  guard (Some(xs.remove(0).get()) is Some(_)) == true else { return false }
+    #|  w.is_alive()
+    #|}
+    #|pub fn c5(ok : Bool, xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if ok && (Some(xs.remove(0).get()) is Some(_)) == true { w.is_alive() } else { false } }
+    #|pub fn c6(k : Int, xs : Array[Strong[Int]], w : Weak[Int]) -> Bool {
+    #|  match k {
+    #|    1 if (Some(xs.remove(0).get()) is Some(_)) == true => w.is_alive()
+    #|    _ => false
+    #|  }
+    #|}
+    #|pub fn c7(ok : Bool, xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { (ok && (Some(xs.remove(0).get()) is Some(_)) == true) && w.is_alive() }
+    #|pub fn c8() -> Bool {
+    #|  let mut s = Strong::new(7)
+    #|  let w = s.downgrade()
+    #|  if (Some(s) is Some(_)) == true {
+    #|    s = Strong::new(8)
+    #|    w.is_alive()
+    #|  } else {
+    #|    false
+    #|  }
+    #|}
+  li_test_none_of(cond_is, bools, "a plain condition that would become an `is` pattern condition")
+  // Nothing that keeps a `Strong` alive, a result that stays negated, the right side of an `&&` that
+  // is no condition: these still fix.
+  li_test_fix_idempotent(
+    "pub fn q1(x : Int, w : Weak[Int]) -> Bool { if (Some(x) is Some(_)) == true { w.is_alive() } else { false } }\n",
+    "L_BOOL_COMPARISON",
+    "pub fn q1(x : Int, w : Weak[Int]) -> Bool { if (Some(x) is Some(_)) { w.is_alive() } else { false } }\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn q2(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if (Some(xs.remove(0).get()) is Some(_)) == false { w.is_alive() } else { false } }\n",
+    "L_BOOL_COMPARISON",
+    "pub fn q2(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if !(Some(xs.remove(0).get()) is Some(_)) { w.is_alive() } else { false } }\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn q3(ok : Bool, xs : Array[Strong[Int]]) -> Bool { ok && (Some(xs.remove(0).get()) is Some(_)) == true }\n",
+    "L_BOOL_COMPARISON",
+    "pub fn q3(ok : Bool, xs : Array[Strong[Int]]) -> Bool { ok && (Some(xs.remove(0).get()) is Some(_)) }\n",
+  )
+
+  // `m.get(k)` gives a copy of the value, and the key may be a temporary of its own.
+  let held_map =
+    #|struct Held { s : Strong[Int] }
+    #|impl Eq for Held {
+    #|  fn equal(self : Held, other : Held) -> Bool { self.s.get() == other.s.get() }
+    #|}
+    #|pub fn m1(m : Map[Int, Strong[Int]], w : Weak[Int]) -> Bool { if m.get(1) is Some(_) { m.clear(); w.is_alive() } else { false } }
+    #|pub fn m2(m : Map[Int, Strong[Int]], w : Weak[Int]) -> Bool { if m.get(1) is None { false } else { m.clear(); w.is_alive() } }
+    #|pub fn m3(m : Map[Int, Strong[Int]], w : Weak[Int]) -> Bool { m.get(1).is_some() && { m.clear(); w.is_alive() } }
+    #|pub fn m4(m : Map[Int, Held], w : Weak[Int]) -> Bool { m.get(1) == None || { m.clear(); w.is_alive() } }
+    #|pub fn m5(m : Map[Int, Int], xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if m.get(xs.remove(0).get()) is None { w.is_alive() } else { false } }
+  li_test_none_of(held_map, ["L_MAP_GET_IS_SOME"], "`m.get(k)` that may keep a Strong alive")
+  li_test_fix_idempotent(
+    "pub fn m6(m : Map[Int, Int], k : Int) -> (Bool, Bool) { (m.get(1) is Some(_), m.get(k).is_none()) }\n",
+    "L_MAP_GET_IS_SOME",
+    "pub fn m6(m : Map[Int, Int], k : Int) -> (Bool, Bool) { (m.contains(1), !m.contains(k)) }\n",
+  )
+  let held_index =
+    #|pub fn i1(arr : Array[Int], xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if arr.index_of(xs.remove(0).get()) is Some(_) { w.is_alive() } else { false } }
+    #|pub fn i2(arr : Array[Int], xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { (arr.index_of(xs.remove(0).get()) is Some(_)) && w.is_alive() }
+  li_test_none_of(held_index, ["L_INDEX_OF_CONTAINS"], "`arr.index_of(x)` over a temporary that may keep a Strong alive")
+  // `== None` keeps no more than `contains` does.
+  li_test_fix_idempotent(
+    "pub fn i3(arr : Array[Int], x : Int, xs : Array[Strong[Int]]) -> (Bool, Bool) { (arr.index_of(x) is Some(_), arr.index_of(xs.remove(0).get()) == None) }\n",
+    "L_INDEX_OF_CONTAINS",
+    "pub fn i3(arr : Array[Int], x : Int, xs : Array[Strong[Int]]) -> (Bool, Bool) { (arr.contains(x), !arr.contains(xs.remove(0).get())) }\n",
+  )
+  // `if m.get(k) is Some(v)` would keep the value alive through the branch.
+  let held_get =
+    #|pub fn g1(m : Map[Int, Strong[Int]], w : Weak[Int]) -> Bool { if m.contains(1) { let x = m[1].get(); m.clear(); w.is_alive() && x == 7 } else { false } }
+    #|pub fn g2(m : Map[Int, Strong[Int]], w : Weak[Int]) -> Bool { if !m.contains(1) { false } else { let x = m[1].get(); m.clear(); w.is_alive() && x == 7 } }
+  li_test_none_of(held_get, ["L_MAP_CONTAINS_THEN_GET"], "a map value that may keep a Strong alive")
+  let plain_get = "pub fn g3(m : Map[Int, Int]) -> Bool { if m.contains(1) { let x = m[1]; m.clear(); x == 7 } else { false } }\n"
+  lt_assert(li_test_codes(li_test_diags(plain_get), "L_MAP_CONTAINS_THEN_GET").length() == 1, "Map[Int, Int] contains-then-get must still fire")
+  let held_copy =
+    #|pub fn k1(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { (xs.copy().length() == 1) && { xs.clear(); w.is_alive() } }
+    #|pub fn k2(m : Map[Int, Strong[Int]], w : Weak[Int]) -> Bool { (m.copy().length() == 1) && { m.clear(); w.is_alive() } }
+  li_test_none_of(held_copy, ["L_TO_BYTES_ALLOC"], "a copy that may keep a Strong alive")
+  li_test_fix_idempotent(
+    "pub fn k3(xs : Array[Int]) -> Int { xs.copy().length() }\n",
+    "L_TO_BYTES_ALLOC",
+    "pub fn k3(xs : Array[Int]) -> Int { xs.length() }\n",
+  )
+  // The common body runs without the temporary, which the `is` keeps through the `then` branch.
+  let held_same =
+    "pub fn e1(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if Some(xs.remove(0).get()) is Some(_) { w.is_alive() } else { w.is_alive() } }\n"
+  li_test_none_of(held_same, ["L_IDENTICAL_BRANCHES"], "an `is` condition over a temporary that may keep a Strong alive")
+  let plain_same =
+    #|pub fn e2(x : Int, w : Weak[Int]) -> Bool { if Some(x) is Some(_) { w.is_alive() } else { w.is_alive() } }
+    #|pub fn e3(xs : Array[Strong[Int]], w : Weak[Int]) -> Bool { if xs.remove(0).get() == 1 { w.is_alive() } else { w.is_alive() } }
+  lt_assert(li_test_codes(li_test_diags(plain_same), "L_IDENTICAL_BRANCHES").length() == 2, "identical branches without a held temporary must still fire")
+  // Split, a part's temporaries would be released at the end of its own `write_string` statement.
+  let sb_held = "pub fn s1(sb : StringBuilder, xs : Array[Strong[String]], t : String) -> Unit {\n  sb.write_string(xs.remove(0).get() + t)\n}\n"
+  let sb_ds = li_test_codes(li_test_diags(sb_held), "L_SB_WRITE_ALLOC")
+  lt_assert(sb_ds.length() == 1 && sb_ds[0].edits.length() == 0 && sb_ds[0].fixit.contains("`Strong`"), "a part that may keep a Strong alive must be advice only: " + check_result_to_json(sb_ds))
+}
+
+///|
+/// `e.unwrap_or(d)` takes `d` as the payload type itself, while the arms of a `match` may each
+/// be converted to what it gives (a `dyn Trait`).
+test "lint_idioms: L_MANUAL_UNWRAP_OR needs a default of the payload type" {
+  let mixed =
+    #|pub trait Show {
+    #|  show(self : Self) -> String
+    #|}
+    #|impl Show for Int {
+    #|  fn show(self : Int) -> String { self.to_string() }
+    #|}
+    #|impl Show for String {
+    #|  fn show(self : String) -> String { self }
+    #|}
+    #|pub fn u1(x : Option[Int], fallback : dyn Show) -> dyn Show { match x { Some(v) => v, None => fallback } }
+    #|pub fn u2(x : Result[Int, Int], fallback : dyn Show) -> dyn Show { match x { Ok(v) => v, Err(_) => fallback } }
+    #|pub fn u3(x : Option[dyn Show]) -> dyn Show { match x { Some(v) => v, None => 5 } }
+    #|pub fn u4(x : Option[dyn Show]) -> dyn Show { match x { Some(v) => v, None => "hi" } }
+  li_test_none_of(mixed, ["L_MANUAL_UNWRAP_OR"], "a default of another type than the payload")
+  li_test_fix_idempotent(
+    "pub fn u5(x : Option[Int64], y : Option[Int]) -> (Int64, Int) { (match x { Some(v) => v, None => 0L }, match y { Some(v) => v, None => 0 }) }\n",
+    "L_MANUAL_UNWRAP_OR",
+    "pub fn u5(x : Option[Int64], y : Option[Int]) -> (Int64, Int) { (x.unwrap_or(0L), y.unwrap_or(0)) }\n",
+  )
+}
