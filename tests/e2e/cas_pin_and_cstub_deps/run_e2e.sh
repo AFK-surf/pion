@@ -1471,15 +1471,22 @@ grep -q "\[cas\] bin=n1_app MISS key=" "$TMP_DIR/n1_6.trace" || \
   fail "Scenario N1 cc --version change expected bin MISS: $(cat "$TMP_DIR/n1_6.trace")"
 [ "$("$TMP_DIR/n1_out6")" = "n1_src=22" ] || fail "Scenario N1 cc --version output mismatch"
 
-# 7) Package with `search_paths` (-L) falls back to direct link (never false-hits nativebin:)
-WS_N1L="$TMP_DIR/ws_n1_libpath"
-mkdir -p "$WS_N1L/app/src" "$WS_N1L/app/extlib"
-wf > "$WS_N1L/ext.c" <<'EOF'
+# Compile the two external-archive object fixtures once and reuse across sub-checks 7-9.
+wf > "$TMP_DIR/n1_ext_100.c" <<'EOF'
 #include <stdint.h>
 int64_t n1_ext_val(void) { return 100; }
 EOF
-"${REAL_CC_ABS}" -c "$WS_N1L/ext.c" -o "$WS_N1L/ext.o"
-ar rcs "$WS_N1L/app/extlib/libn1ext.a" "$WS_N1L/ext.o"
+wf > "$TMP_DIR/n1_ext_200.c" <<'EOF'
+#include <stdint.h>
+int64_t n1_ext_val(void) { return 200; }
+EOF
+"${REAL_CC_ABS}" -c "$TMP_DIR/n1_ext_100.c" -o "$TMP_DIR/n1_ext_100.o"
+"${REAL_CC_ABS}" -c "$TMP_DIR/n1_ext_200.c" -o "$TMP_DIR/n1_ext_200.o"
+
+# 7) Package with `search_paths` (-L) falls back to direct link (never false-hits nativebin:)
+WS_N1L="$TMP_DIR/ws_n1_libpath"
+mkdir -p "$WS_N1L/app/src" "$WS_N1L/app/extlib"
+ar rcs "$WS_N1L/app/extlib/libn1ext.a" "$TMP_DIR/n1_ext_100.o"
 cp -p "$WS_N1L/app/extlib/libn1ext.a" "$TMP_DIR/libn1ext.ref"
 wf > "$WS_N1L/app/pion.toml" <<'EOF'
 [package]
@@ -1503,13 +1510,8 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1L" "$PIONC" build -o "$TMP_DIR/n1l_1" "$
 if grep -q "\[cas\] bin=n1_libpath_app" "$TMP_DIR/n1l_1.trace"; then
   fail "Scenario N1 -L package must bypass nativebin CAS: $(cat "$TMP_DIR/n1l_1.trace")"
 fi
-wf > "$WS_N1L/ext.c" <<'EOF'
-#include <stdint.h>
-int64_t n1_ext_val(void) { return 200; }
-EOF
-"${REAL_CC_ABS}" -c "$WS_N1L/ext.c" -o "$WS_N1L/ext.o"
 rm -f "$WS_N1L/app/extlib/libn1ext.a"
-ar rcs "$WS_N1L/app/extlib/libn1ext.a" "$WS_N1L/ext.o"
+ar rcs "$WS_N1L/app/extlib/libn1ext.a" "$TMP_DIR/n1_ext_200.o"
 touch -r "$TMP_DIR/libn1ext.ref" "$WS_N1L/app/extlib/libn1ext.a"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1L" "$PIONC" build -o "$TMP_DIR/n1l_2" "$WS_N1L/app" 2>"$TMP_DIR/n1l_2.trace"
 [ "$("$TMP_DIR/n1l_2")" = "200" ] || fail "Scenario N1 -L run 2 expected 200 after external .a rebuild"
@@ -1517,12 +1519,7 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1L" "$PIONC" build -o "$TMP_DIR/n1l_2" "$
 # 8) LIBRARY_PATH + libs = ["n1ext"] (without search_paths) must also bypass nativebin CAS
 WS_N1ENV="$TMP_DIR/ws_n1_env"
 mkdir -p "$WS_N1ENV/app/src" "$WS_N1ENV/extlib"
-wf > "$WS_N1ENV/ext.c" <<'EOF'
-#include <stdint.h>
-int64_t n1_env_val(void) { return 100; }
-EOF
-"${REAL_CC_ABS}" -c "$WS_N1ENV/ext.c" -o "$WS_N1ENV/ext.o"
-ar rcs "$WS_N1ENV/extlib/libn1env.a" "$WS_N1ENV/ext.o"
+ar rcs "$WS_N1ENV/extlib/libn1env.a" "$TMP_DIR/n1_ext_100.o"
 cp -p "$WS_N1ENV/extlib/libn1env.a" "$TMP_DIR/libn1env.ref"
 wf > "$WS_N1ENV/app/pion.toml" <<'EOF'
 [package]
@@ -1533,9 +1530,9 @@ version = "0.1.0"
 libs = ["n1env"]
 EOF
 wf > "$WS_N1ENV/app/src/main.pion" <<'EOF'
-extern "C" fn n1_env_val() -> Int64
+extern "C" fn n1_ext_val() -> Int64
 fn main(world : World) -> Unit {
-  io_println(world, unsafe { n1_env_val() }.to_string())
+  io_println(world, unsafe { n1_ext_val() }.to_string())
 }
 EOF
 CAS_N1ENV="$TMP_DIR/cas_n1env"
@@ -1543,13 +1540,8 @@ mkdir -p "$CAS_N1ENV"
 LIBRARY_PATH="$WS_N1ENV/extlib" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1ENV" \
   "$PIONC" build -o "$TMP_DIR/n1env_1" "$WS_N1ENV/app" 2>"$TMP_DIR/n1env_1.trace"
 [ "$("$TMP_DIR/n1env_1")" = "100" ] || fail "Scenario N1 LIBRARY_PATH run 1 expected 100"
-wf > "$WS_N1ENV/ext.c" <<'EOF'
-#include <stdint.h>
-int64_t n1_env_val(void) { return 200; }
-EOF
-"${REAL_CC_ABS}" -c "$WS_N1ENV/ext.c" -o "$WS_N1ENV/ext.o"
 rm -f "$WS_N1ENV/extlib/libn1env.a"
-ar rcs "$WS_N1ENV/extlib/libn1env.a" "$WS_N1ENV/ext.o"
+ar rcs "$WS_N1ENV/extlib/libn1env.a" "$TMP_DIR/n1_ext_200.o"
 touch -r "$TMP_DIR/libn1env.ref" "$WS_N1ENV/extlib/libn1env.a"
 LIBRARY_PATH="$WS_N1ENV/extlib" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1ENV" \
   "$PIONC" build -o "$TMP_DIR/n1env_2" "$WS_N1ENV/app" 2>"$TMP_DIR/n1env_2.trace"
@@ -1558,12 +1550,7 @@ LIBRARY_PATH="$WS_N1ENV/extlib" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1ENV" \
 # 9) Non-whitelisted linker flag `-Wl,--library-path=<extlib>` (GNU ld) or `-Wl,-L,<extlib>` (Darwin) must bypass nativebin CAS
 WS_N1WL="$TMP_DIR/ws_n1_wl"
 mkdir -p "$WS_N1WL/app/src" "$WS_N1WL/extlib"
-wf > "$WS_N1WL/ext.c" <<'EOF'
-#include <stdint.h>
-int64_t n1_wl_val(void) { return 100; }
-EOF
-"${REAL_CC_ABS}" -c "$WS_N1WL/ext.c" -o "$WS_N1WL/ext.o"
-ar rcs "$WS_N1WL/extlib/libn1wl.a" "$WS_N1WL/ext.o"
+ar rcs "$WS_N1WL/extlib/libn1wl.a" "$TMP_DIR/n1_ext_100.o"
 cp -p "$WS_N1WL/extlib/libn1wl.a" "$TMP_DIR/libn1wl.ref"
 if [ "$(uname -s)" = "Darwin" ]; then
   N1_WL_FLAG="-Wl,-L,$WS_N1WL/extlib"
@@ -1580,9 +1567,9 @@ flags = ["$N1_WL_FLAG"]
 libs = ["n1wl"]
 EOF
 wf > "$WS_N1WL/app/src/main.pion" <<'EOF'
-extern "C" fn n1_wl_val() -> Int64
+extern "C" fn n1_ext_val() -> Int64
 fn main(world : World) -> Unit {
-  io_println(world, unsafe { n1_wl_val() }.to_string())
+  io_println(world, unsafe { n1_ext_val() }.to_string())
 }
 EOF
 CAS_N1WL="$TMP_DIR/cas_n1wl"
@@ -1590,13 +1577,8 @@ mkdir -p "$CAS_N1WL"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1WL" \
   "$PIONC" build -o "$TMP_DIR/n1wl_1" "$WS_N1WL/app" 2>"$TMP_DIR/n1wl_1.trace"
 [ "$("$TMP_DIR/n1wl_1")" = "100" ] || fail "Scenario N1 -Wl,--library-path run 1 expected 100"
-wf > "$WS_N1WL/ext.c" <<'EOF'
-#include <stdint.h>
-int64_t n1_wl_val(void) { return 200; }
-EOF
-"${REAL_CC_ABS}" -c "$WS_N1WL/ext.c" -o "$WS_N1WL/ext.o"
 rm -f "$WS_N1WL/extlib/libn1wl.a"
-ar rcs "$WS_N1WL/extlib/libn1wl.a" "$WS_N1WL/ext.o"
+ar rcs "$WS_N1WL/extlib/libn1wl.a" "$TMP_DIR/n1_ext_200.o"
 touch -r "$TMP_DIR/libn1wl.ref" "$WS_N1WL/extlib/libn1wl.a"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1WL" \
   "$PIONC" build -o "$TMP_DIR/n1wl_2" "$WS_N1WL/app" 2>"$TMP_DIR/n1wl_2.trace"

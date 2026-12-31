@@ -65,7 +65,22 @@ CNFEOF
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
   -config "$TMP/req.cnf" \
   -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
-"$PIONC" build -o "$TMP/tls_e2e" "$HERE"
+# serverclose and lateclose require RSA on macOS; generate one RSA-2048 cert/key
+# once alongside the client build and reuse it in both subtasks.
+RSA_CERT="$TMP/serverclose_cert.pem"
+RSA_KEY="$TMP/serverclose_key.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+  -config "$TMP/req.cnf" \
+  -keyout "$RSA_KEY" -out "$RSA_CERT" 2>/dev/null &
+RSA_PID=$!
+pending="$RSA_PID:rsa_cert"
+BUILD_RC=0
+"$PIONC" build -o "$TMP/tls_e2e" "$HERE" || BUILD_RC=$?
+RSA_RC=0
+wait "$RSA_PID" || RSA_RC=$?
+pending=""
+[ "$BUILD_RC" -eq 0 ] || exit "$BUILD_RC"
+[ "$RSA_RC" -eq 0 ] || { echo "FAIL: std/tls RSA-2048 cert generation failed (rc=$RSA_RC)" >&2; exit 1; }
 
 cp "$HERE/loopback.py" "$TMP/loopback.py"
 cat > "$TMP/server.py" <<'PYEOF'
@@ -558,10 +573,7 @@ case "$(uname -s)" in
     echo "std/tls serverclose: skipped (no TLS server on this platform)"
     ;;
   *)
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-  -config "$TMP/req.cnf" \
-  -keyout "$TMP/serverclose_key.pem" -out "$TMP/serverclose_cert.pem" 2>/dev/null
-SSL_CERT_FILE="$TMP/serverclose_cert.pem" "$PYTHON" - "$TMP/tls_e2e" "$TMP/serverclose_cert.pem" "$TMP/serverclose_key.pem" <<'PYEOF' || { echo "FAIL: std/tls server immediate close tail integrity" >&2; exit 1; }
+SSL_CERT_FILE="$RSA_CERT" "$PYTHON" - "$TMP/tls_e2e" "$RSA_CERT" "$RSA_KEY" <<'PYEOF' || { echo "FAIL: std/tls server immediate close tail integrity" >&2; exit 1; }
 import socket, ssl, subprocess, sys, time
 exe, cert, key = sys.argv[1:4]
 count = 16
@@ -1431,8 +1443,7 @@ lateclose() {
 # it has that and the clean end: on a busy machine the close can return before it
 # knows. Many peers that never read hold an exiting process up no longer than one
 # does, and a signal or a panic ends the process at once.
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config "$TMP/req.cnf" \
-  -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+# Reuses the RSA-2048 cert/key ($RSA_CERT, $RSA_KEY) generated at startup.
 cat > "$work/peer.py" <<'PYEOF'
 import select, signal, socket, ssl, subprocess, sys, threading, time
 exe, cert, key = sys.argv[1:]
@@ -1689,7 +1700,7 @@ if failed:
     sys.exit("FAIL: std/tls lateclose: " + "; ".join(failed))
 print("std/tls lateclose: %d connections, %d closed with data still to go, %.2f s" % (len(lines), sum(r.late for r in runs), time.monotonic() - t0))
 PYEOF
-"$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$work/cert.pem" "$work/key.pem"
+"$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$RSA_CERT" "$RSA_KEY"
 }
 
 ios_link() {

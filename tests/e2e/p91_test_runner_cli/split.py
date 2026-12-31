@@ -79,57 +79,8 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
 
     for fifo in ("a", "b", "c", "d", "e", "f"):
         os.mkfifo(temp / fifo)
-    # Each `wait` blocks until a later test of its own batch writes: the run
-    # ends only if that test starts in another process while `wait` still runs.
-    # No sleep: opening a FIFO waits for the other side.
-    wait = lambda f: test("wait_" + f, f"read x < $SPLIT_DIR/{f}")
-    tell = lambda f: test("tell_" + f, f"echo go > $SPLIT_DIR/{f}")
-    once = test("once", "echo ran >> $SPLIT_DIR/once; echo said")
-    # Two processes, then three: the second piece is divided again.
-    for name, tests in (("two", [wait("a"), once, tell("a")]), ("three", [wait("a"), wait("b"), once, tell("b"), tell("a")])):
-        for flags in (("--jobs", "4"), ("--jobs", "1", "--run-jobs", "3")):
-            (temp / "once").unlink(missing_ok=True)
-            code, out = run(name, tests, *flags)
-            assert code == 0 and f"{len(tests)} passed; 0 failed" in out, out
-            assert out.count("said\n") == 1, out
-            assert (temp / "once").read_text() == "ran\n", "a test ran twice"
-    # A failure in the taken tests reads as in one process.
-    fails = [wait("c"), tell("c"), test("bad", "exit 3"), test("after", "echo after")]
-    code, split = run("fails", fails, "--jobs", "4", "--json")
-    whole = [test("wait_c", "true"), test("tell_c", "true"), *fails[2:]]
-    serial = run("fails", whole, "--jobs", "1", "--json")
-    assert (code, split) == serial and code == 1, (split, serial)
-    # A process that has not reached its first test keeps it: only another one
-    # lets it start, and then waits for that test.
-    code, out = run("late", [test("first", "[ $SPLIT_FIRST ] && echo said && echo go > $SPLIT_DIR/f"), tell("e"), wait("f")], "--jobs", "4", c=LATE_C)
-    assert code == 0 and "3 passed; 0 failed" in out and out.count("said\n") == 1, out
-    # The taken tests end in a failure at exit: all run again, and what the
-    # first process printed is shown once.
-    once = lambda name, cmd: test(name, f"[ -e $SPLIT_DIR/met ] || {{ {cmd}; }}; echo {name}")
-    call = lambda f: f'extern "C" fn c_{f}() -> Int = "{f}"\ntest "{f}" {{ assert(unsafe {{ c_{f}() }} == 0, "{f}") }}\n'
-    late = [once("wait_d", "read x < $SPLIT_DIR/d && : > $SPLIT_DIR/met"), once("tell_d", "echo go > $SPLIT_DIR/d"), call("hook")]
-    code, out = run("exits", late, "--jobs", "4", c=HOOK_C)
-    assert out.count("wait_d\n") == 1 and out.count("tell_d\n") == 1, out
-    assert code == 1 and "2 passed; 1 failed; 2 isolated reruns" in out, out
-    # A process that can no longer read its pipe does not know what is left to it:
-    # its other tests run again, and none counts as passed without having run. The
-    # first one may run again only after a wrong end of file.
-    for f, runs in (("shut", (1,)), ("reuse", (1, 2)), ("block", (1,))):
-        seen = test("seen", f"echo ran >> $SPLIT_DIR/seen_{f}")
-        code, out = run(
-            f,
-            [seen, call(f), test("bad", "exit 3"), test("after", "true")],
-            "--jobs",
-            "4",
-            c=HOOK_C,
-            extra_env={"PION_TEST_SPLIT_AFTER_MS": "60000"},
-        )
-        assert code == 1 and "bad ... FAILED" in out and "3 passed; 1 failed" in out, (f, out)
-        assert (temp / f"seen_{f}").read_text() in ["ran\n" * n for n in runs], f
-    # Without standard input the pipe could take its number: the batch runs whole.
-    code, out = run("nostdin", [test("one", "true"), test("other", "true")], "--jobs", "4", shell=("sh", "-c", 'exec "$@" <&-', "sh"))
-    assert code == 0 and "2 passed; 0 failed" in out and "isolated" not in out, out
-    # Invalid PION_TEST_SPLIT_AFTER_MS values fall back cleanly to the 500 ms default.
+
+    # Overlap the 4x ~500 ms invalid-env fallback timer checks with the functional cases below.
     def check_fallback(idx_bad):
         idx, bad = idx_bad
         fifo_name = f"fb_fifo_{idx}"
@@ -137,7 +88,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
         t0 = time.monotonic()
         code, out = run(
             f"fb_pkg_{idx}",
-            [wait(fifo_name), test("mid", "echo mid"), tell(fifo_name)],
+            [test("wait_" + fifo_name, f"read x < $SPLIT_DIR/{fifo_name}"), test("mid", "echo mid"), test("tell_" + fifo_name, f"echo go > $SPLIT_DIR/{fifo_name}")],
             "--jobs",
             "4",
             extra_env={"PION_TEST_SPLIT_AFTER_MS": bad},
@@ -146,6 +97,58 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
         assert code == 0 and "3 passed; 0 failed" in out, (bad, code, out)
         assert dt >= 0.4, f"PION_TEST_SPLIT_AFTER_MS={bad!r} did not fall back to 500 ms (took {dt:.3f}s)"
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        list(ex.map(check_fallback, enumerate(("abc", "0", "-5", "60001"))))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as fb_pool:
+        fb_futs = [fb_pool.submit(check_fallback, pair) for pair in enumerate(("abc", "0", "-5", "60001"))]
+        # Each `wait` blocks until a later test of its own batch writes: the run
+        # ends only if that test starts in another process while `wait` still runs.
+        # No sleep: opening a FIFO waits for the other side.
+        wait = lambda f: test("wait_" + f, f"read x < $SPLIT_DIR/{f}")
+        tell = lambda f: test("tell_" + f, f"echo go > $SPLIT_DIR/{f}")
+        once = test("once", "echo ran >> $SPLIT_DIR/once; echo said")
+        # Two processes, then three: the second piece is divided again.
+        for name, tests in (("two", [wait("a"), once, tell("a")]), ("three", [wait("a"), wait("b"), once, tell("b"), tell("a")])):
+            for flags in (("--jobs", "4"), ("--jobs", "1", "--run-jobs", "3")):
+                (temp / "once").unlink(missing_ok=True)
+                code, out = run(name, tests, *flags)
+                assert code == 0 and f"{len(tests)} passed; 0 failed" in out, out
+                assert out.count("said\n") == 1, out
+                assert (temp / "once").read_text() == "ran\n", "a test ran twice"
+        # A failure in the taken tests reads as in one process.
+        fails = [wait("c"), tell("c"), test("bad", "exit 3"), test("after", "echo after")]
+        code, split = run("fails", fails, "--jobs", "4", "--json")
+        whole = [test("wait_c", "true"), test("tell_c", "true"), *fails[2:]]
+        serial = run("fails", whole, "--jobs", "1", "--json")
+        assert (code, split) == serial and code == 1, (split, serial)
+        # A process that has not reached its first test keeps it: only another one
+        # lets it start, and then waits for that test.
+        code, out = run("late", [test("first", "[ $SPLIT_FIRST ] && echo said && echo go > $SPLIT_DIR/f"), tell("e"), wait("f")], "--jobs", "4", c=LATE_C)
+        assert code == 0 and "3 passed; 0 failed" in out and out.count("said\n") == 1, out
+        # The taken tests end in a failure at exit: all run again, and what the
+        # first process printed is shown once.
+        once = lambda name, cmd: test(name, f"[ -e $SPLIT_DIR/met ] || {{ {cmd}; }}; echo {name}")
+        call = lambda f: f'extern "C" fn c_{f}() -> Int = "{f}"\ntest "{f}" {{ assert(unsafe {{ c_{f}() }} == 0, "{f}") }}\n'
+        late = [once("wait_d", "read x < $SPLIT_DIR/d && : > $SPLIT_DIR/met"), once("tell_d", "echo go > $SPLIT_DIR/d"), call("hook")]
+        code, out = run("exits", late, "--jobs", "4", c=HOOK_C)
+        assert out.count("wait_d\n") == 1 and out.count("tell_d\n") == 1, out
+        assert code == 1 and "2 passed; 1 failed; 2 isolated reruns" in out, out
+        # A process that can no longer read its pipe does not know what is left to it:
+        # its other tests run again, and none counts as passed without having run. The
+        # first one may run again only after a wrong end of file.
+        for f, runs in (("shut", (1,)), ("reuse", (1, 2)), ("block", (1,))):
+            seen = test("seen", f"echo ran >> $SPLIT_DIR/seen_{f}")
+            code, out = run(
+                f,
+                [seen, call(f), test("bad", "exit 3"), test("after", "true")],
+                "--jobs",
+                "4",
+                c=HOOK_C,
+                extra_env={"PION_TEST_SPLIT_AFTER_MS": "60000"},
+            )
+            assert code == 1 and "bad ... FAILED" in out and "3 passed; 1 failed" in out, (f, out)
+            assert (temp / f"seen_{f}").read_text() in ["ran\n" * n for n in runs], f
+        # Without standard input the pipe could take its number: the batch runs whole.
+        code, out = run("nostdin", [test("one", "true"), test("other", "true")], "--jobs", "4", shell=("sh", "-c", 'exec "$@" <&-', "sh"))
+        assert code == 0 and "2 passed; 0 failed" in out and "isolated" not in out, out
+        for fut in fb_futs:
+            fut.result()
 print("PASS: slow batches divided while they run")

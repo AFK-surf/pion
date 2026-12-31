@@ -938,6 +938,7 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 3 and d["passed"] == 3 and d["failed"] == 0, d
 PYEOF
+  python3 -S "$SCRIPT_DIR/events.py" "$PIONC"
 }
 
 p91_s1_b() {
@@ -1146,7 +1147,6 @@ finally:
     fa_err.close()
 PYEOF
 echo "(f) parallel C stub FIFO overlap + timeout + link order + lstat + no-rm PATH + same-key race -> OK"
-  python3 -S "$SCRIPT_DIR/events.py" "$PIONC"
   python3 -S "$SCRIPT_DIR/report.py" "$PIONC"
 }
 (
@@ -1928,6 +1928,9 @@ for j in (1, 2, 4):
     tr = open(os.path.join(td, f"bisd_j{j}.trace")).read()
     assert "units=1 fallbacks=2 bisects=2" in tr, f"(h6d) --jobs {j} trace mismatch:\n{tr}"
 PYEOF
+  python3 -S "$SCRIPT_DIR/exit_rerun.py" "$PIONC"
+  python3 -S "$SCRIPT_DIR/leftover.py" "$PIONC"
+  python3 -S "$SCRIPT_DIR/run_jobs.py" "$PIONC"
 }
 
 p91_s3_b() {
@@ -2158,7 +2161,6 @@ assert "units=1 fallbacks=4 bisects=0" in tr, tr
 assert d["isolated_reruns"] == 3 and all(t.get("batch_fail") == "exit" for t in d["tests"] if t["ok"]), d
 assert tr.count("warning:") == 1 and "failed at exit after all its 4 test(s) completed" in tr, tr
 PYEOF
-python3 -S "$SCRIPT_DIR/exit_rerun.py" "$PIONC"
 echo "(h6) deterministic interleaved 16-test batching + O(1) progress-token localization (h6a-h6h) -> OK"
 
 # (h7) O(1) $__pion_test_fns dispatch table: 64-test package batch, --filter,
@@ -2228,8 +2230,6 @@ failed = [t["name"] for t in d["tests"] if not t["ok"]]
 assert failed == ["case_64_boom"], failed
 PYEOF
 echo "(h7) O(1) \$__pion_test_fns dispatch table (64 tests, -1, token, OOB, fail) -> OK"
-  python3 -S "$SCRIPT_DIR/leftover.py" "$PIONC"
-  python3 -S "$SCRIPT_DIR/run_jobs.py" "$PIONC"
   python3 -S "$SCRIPT_DIR/split.py" "$PIONC"
 }
 (
