@@ -116,12 +116,14 @@ HOTSPOT_LIMITS = {
     "core/async*.pion": 2350,
     "core/body_skip.pion": 350,
     "core/borrow*.pion": 4750,
+    "core/builtin_attrs.pion": 220,
     "core/call_unique.pion": 2400,
     "core/fn_facts*.pion": 820,
     "core/init_*.pion": 3500,
     "core/lean_sem.pion": 3200,
     "core/lean_sem_split.pion": 320,
     "core/lean_sem_types.pion": 900,
+    "core/lint.pion": 6255,
     "core/lint_idioms.pion": 2800,
     "core/lint_structure.pion": 500,
     "core/mg_edges.pion": 230,
@@ -192,7 +194,6 @@ LEGACY_UNGATED_PION_FILES = frozenset({
     "core/inline_rc_tv.pion",
     "core/lean.pion",
     "core/lexer.pion",
-    "core/lint.pion",
     "core/lint_antifootgun.pion",
     "core/lint_mutex.pion",
     "core/lint_purity.pion",
@@ -243,6 +244,9 @@ MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
 MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
 MAX_PIR_TREE_FNS = 165            # Bounded LBlock/LStmt/LExpr helper fns across pir_*.pion
 PIR_TREE_SIG_RE = re.compile(r"\b(?:LBlock|LStmt|LExpr)\b")
+MAX_PION_BUILTIN_LIT_LINES = 673  # Ratchet for non-test compiler/src/**/*.pion lines with "Pion.*" literals (<= 1000)
+MAX_PION_BUILTIN_LIT_COUNT = 1050 # Ratchet for total "Pion.*" string literal occurrences (monotonic decrease)
+PION_BUILTIN_LIT_RE = re.compile(r'"Pion\.[^"]*"')
 LOW_HEADROOM_WARN = 250           # Non-fatal [WARN] when any tracked LOC budget has headroom < 250
 
 
@@ -307,6 +311,102 @@ def _pion_code_only(text: str) -> str:
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def _strip_pion_comments(text: str) -> str:
+    """`text` with `//` and `#|` comments blanked, keeping string literal contents and newlines."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if c == "#" and i + 1 < n and text[i + 1] == "|":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if c == '"':
+            out.append('"')
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    out.append(text[i : i + 2])
+                    i += 2
+                    continue
+                out.append(text[i])
+                i += 1
+            if i < n:
+                out.append('"')
+                i += 1
+            continue
+        if c == "'" and i + 2 < n and (text[i + 2] == "'" or (text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'")):
+            k = i + (4 if text[i + 1] == "\\" else 3)
+            out.append(" " * (k - i))
+            i = k
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def check_pion_builtin_lits(
+    files: dict[str, str],
+    max_lines: int = MAX_PION_BUILTIN_LIT_LINES,
+    max_count: int = MAX_PION_BUILTIN_LIT_COUNT,
+) -> list[str]:
+    """Ratchet `"Pion.*"` string literals across non-test compiler/src/**/*.pion files
+    and forbid duplicate `"Pion.*"` literals in core/builtin_attrs.pion."""
+    errs: list[str] = []
+    lit_lines = 0
+    lit_count = 0
+    for rel, text in sorted(files.items()):
+        if not rel.endswith(".pion") or rel.endswith("_test.pion"):
+            continue
+        seen_ba: set[str] = set()
+        for idx, line in enumerate(_strip_pion_comments(text).split("\n"), start=1):
+            hits = PION_BUILTIN_LIT_RE.findall(line)
+            if hits:
+                lit_lines += 1
+                lit_count += len(hits)
+                if rel == "core/builtin_attrs.pion":
+                    for h in hits:
+                        if h in seen_ba:
+                            errs.append(f"[builtin-attrs-dup] compiler/src/{rel}:{idx}: duplicate literal {h}")
+                        seen_ba.add(h)
+    if lit_lines > max_lines:
+        errs.append(
+            f"[pion-builtin-lits] non-test compiler/src/**/*.pion lines with \"Pion.*\" literals "
+            f"is {lit_lines} (limit <= {max_lines}); reuse core/builtin_attrs.pion"
+        )
+    if lit_count > max_count:
+        errs.append(
+            f"[pion-builtin-lits] non-test compiler/src/**/*.pion \"Pion.*\" literal count "
+            f"is {lit_count} (limit <= {max_count}); reuse core/builtin_attrs.pion"
+        )
+    return errs
+
+
+def pion_builtin_lits_self_test() -> list[str]:
+    errs: list[str] = []
+    base = {
+        "core/a.pion": 'let x = "Pion.A.x"\nlet y = "Pion.B.y" + "Pion.C.z"\n// "Pion.Comment.ignored"\n',
+        "core/a_test.pion": 'let t = "Pion.Test.ignored"\n',
+        "core/builtin_attrs.pion": 'let p = "Pion."\n',
+    }
+    if check_pion_builtin_lits(base, max_lines=3, max_count=4):
+        errs.append("pion builtin lits self-test: rejected exact boundary (3 lines, 4 literals)")
+    if not any("lines with" in e for e in check_pion_builtin_lits(base, max_lines=2, max_count=4)):
+        errs.append("pion builtin lits self-test: failed to catch line-count overflow")
+    if not any("literal count" in e for e in check_pion_builtin_lits(base, max_lines=3, max_count=3)):
+        errs.append("pion builtin lits self-test: failed to catch literal-count overflow")
+    dup = dict(base, **{"core/builtin_attrs.pion": 'let a = "Pion.X.y"\nlet b = "Pion.X.y"\n'})
+    if not any("[builtin-attrs-dup]" in e for e in check_pion_builtin_lits(dup, max_lines=10, max_count=10)):
+        errs.append("pion builtin lits self-test: failed to catch duplicate literal in builtin_attrs.pion")
+    return errs
 
 
 def _fn_spans(code: str) -> list:
@@ -1655,6 +1755,7 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
     comp_dir = os.path.join(repo_root, "compiler", "src")
     hotspot_loc = dict.fromkeys(HOTSPOT_LIMITS, 0)
     seen_comp_pion: dict[str, int] = {}
+    comp_pion_texts: dict[str, str] = {}
     present_comp_subs = {sub for sub in ("cli", "core") if os.path.isdir(os.path.join(comp_dir, sub))}
     if os.path.isdir(comp_dir):
         for dirpath, _dirnames, filenames in os.walk(comp_dir):
@@ -1669,7 +1770,9 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                 with open(full, "r", encoding="utf-8", errors="replace") as f:
                     lines = f.readlines()
                 is_test_file = fname.endswith("_test.pion")
+                joined_text = "".join(lines)
                 if not is_test_file:
+                    comp_pion_texts[os.path.relpath(full, comp_dir).replace(os.sep, "/")] = joined_text
                     for sub in present_comp_subs:
                         if dirpath == os.path.join(comp_dir, sub):
                             seen_comp_pion[f"{sub}/{fname}"] = len(lines)
@@ -1678,9 +1781,9 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                         directory, glob = pattern.split("/")
                         if dirpath == os.path.join(comp_dir, directory) and fnmatchcase(fname, glob):
                             hotspot_loc[pattern] += len(lines)
-                errors.extend(check_ss_names(rel, "".join(lines)))
+                errors.extend(check_ss_names(rel, joined_text))
                 if dirpath == os.path.join(comp_dir, "core"):
-                    errors.extend(check_index_writes(fname, "".join(lines)))
+                    errors.extend(check_index_writes(fname, joined_text))
                 cur_fn = "<top>"
                 for idx, line in enumerate(lines, start=1):
                     m = FN_DECL_RE.match(line)
@@ -1728,6 +1831,7 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
     ungated_errs, ungated_warns = check_ungated_new_files(seen_comp_pion, present_comp_subs)
     errors.extend(ungated_errs)
     warnings.extend(ungated_warns)
+    errors.extend(check_pion_builtin_lits(comp_pion_texts))
 
     # 1b. Bounded std/tls/csrc/tls_macos.c LOC ceiling.
     tls_macos_p = os.path.join(repo_root, "std", "tls", "csrc", "tls_macos.c")
@@ -2189,7 +2293,9 @@ def run_self_test() -> int:
             ("cli/unit_recs.pion", {"cli/unit_recs.pion": 300}),
             ("cli/ws_dag*.pion", {"cli/ws_dag.pion": 8000, "cli/ws_dag_p2.pion": 210, "cli/ws_dag_test.pion": 1}),
             ("core/agg_fresh*.pion", {"core/agg_fresh.pion": 800, "core/agg_fresh_p2.pion": 120, "core/agg_fresh_test.pion": 1}),
+            ("core/builtin_attrs.pion", {"core/builtin_attrs.pion": 220}),
             ("core/fn_facts*.pion", {"core/fn_facts.pion": 700, "core/fn_facts_p2.pion": 120, "core/fn_facts_test.pion": 1}),
+            ("core/lint.pion", {"core/lint.pion": 6255}),
             ("core/owner_names.pion", {"core/owner_names.pion": 280}),
             ("core/region_repeat.pion", {"core/region_repeat.pion": 350}),
             ("core/region*.pion", {
@@ -2722,12 +2828,12 @@ def run_self_test() -> int:
             return 1
         shutil.rmtree(os.path.join(tmp, "lean"))
 
-    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + slice_emit_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test() + ungated_new_files_self_test()
+    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + slice_emit_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test() + ungated_new_files_self_test() + pion_builtin_lits_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 4 indexed tables + ss names: 3 violations + 17 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + orphan e2e: 2 violations, 3 accepted forms + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 4 indexed tables + ss names: 3 violations + 19 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + pion builtin lits: 3 violations, 1 boundary pass + orphan e2e: 2 violations, 3 accepted forms + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
