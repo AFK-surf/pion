@@ -309,10 +309,39 @@ fn in_named(good : String, far : Bool, src : String) -> String {
 
 ///|
 /// What is said of these packages, each a name and its files, or else the code of the last one.
-fn in_built(ups : Array[ImportedPkg], pkgs : Array[(String, Array[String])]) -> (String, String) {
+fn in_built_cached(
+  ups : Array[ImportedPkg],
+  pkgs : Array[(String, Array[String])],
+  mid_cache : Map[String, Result[ImportedPkg, String]],
+) -> (String, String) {
   let all = ups.copy()
   let mut code = ""
   for i, p in pkgs {
+    if i + 1 < pkgs.length() && p.0 == "mid" {
+      let key = p.1.join("\0")
+      match mid_cache.get(key) {
+        Some(Ok(ip)) => {
+          all.push(ip)
+          continue
+        }
+        Some(Err(e)) => return (e, "")
+        None => ()
+      }
+      let names : Array[String] = []
+      for x in all { names.push(x.name) }
+      let files : Array[String] = []
+      for j in 0..<p.1.length() { files.push(p.0 + j.to_string() + ".pion") }
+      let r = check_source_files_with_imports(p.0, files, p.1, all, true)
+      if r.diagnostics.length() > 0 {
+        let e = check_result_to_json(r.diagnostics)
+        mid_cache.set(key, Err(e))
+        return (e, "")
+      }
+      let ip = imported_pkg_new(p.0, r.tc)
+      mid_cache.set(key, Ok(ip))
+      all.push(ip)
+      continue
+    }
     let names : Array[String] = []
     for x in all { names.push(x.name) }
     let files : Array[String] = []
@@ -327,8 +356,20 @@ fn in_built(ups : Array[ImportedPkg], pkgs : Array[(String, Array[String])]) -> 
 }
 
 ///|
+fn in_built(ups : Array[ImportedPkg], pkgs : Array[(String, Array[String])]) -> (String, String) {
+  in_built_cached(ups, pkgs, Map([]))
+}
+
+///|
 /// That of a program with these uses. The app has them itself or, with `mid`, by a package that calls `good` so.
-fn in_made(ups : Array[ImportedPkg], uses : Array[InUse], far : Bool, good : String, mid : String) -> (String, String) {
+fn in_made(
+  ups : Array[ImportedPkg],
+  uses : Array[InUse],
+  far : Bool,
+  good : String,
+  mid : String,
+  mid_cache : Map[String, Result[ImportedPkg, String]],
+) -> (String, String) {
   let src = StringBuilder()
   let app = StringBuilder()
   src.write_string(IN_ITEMS)
@@ -352,7 +393,7 @@ fn in_made(ups : Array[ImportedPkg], uses : Array[InUse], far : Bool, good : Str
     app.write_string((if u.dflt { " + mid::in_dfl\{i}(1)" } else { "" }))
     app.write_string(" }\n")
   }
-  in_built(ups, if mid == "" { [("app", [in_named(good, far, src.to_string())])] } else { [("mid", [in_named(mid, far, src.to_string())]), ("app", [in_named(good, far, app.to_string())])] })
+  in_built_cached(ups, if mid == "" { [("app", [in_named(good, far, src.to_string())])] } else { [("mid", [in_named(mid, far, src.to_string())]), ("app", [in_named(good, far, app.to_string())])] }, mid_cache)
 }
 
 ///|
@@ -365,10 +406,11 @@ let IN_WAYS : Array[((String, String), (String, String))] = [
 /// The uses of `uses` that some way changes, or that are not right or wrong as `right` says.
 fn in_changed(ups : Array[ImportedPkg], uses : Array[InUse], far : Bool, right : Bool) -> Array[String] {
   let made : Map[String, (String, String)] = Map([])
+  let mid_cache : Map[String, Result[ImportedPkg, String]] = Map([])
   let of_way = fn(way : (String, String)) -> (String, String) {
     let key = way.0 + "," + way.1
     if made.get(key) is Some(x) { return x }
-    let x = in_made(ups, uses, far, way.0, way.1)
+    let x = in_made(ups, uses, far, way.0, way.1, mid_cache)
     made.set(key, x)
     x
   }

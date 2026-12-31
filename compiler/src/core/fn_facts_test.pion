@@ -500,20 +500,23 @@ test "facts: the answers do not depend on how deep evaluations nest" {
       let (srcs, names) = ff_tangle(seed, n)
       let cr = check_package_full(Package::{ name: "ff", files: ff_files(srcs) })
       let want = ff_answers(cr.tc, names, FACT_DEPTH_MAX, false)
-      assert_true(fn_facts_agree(collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [])), "a full check disagrees with itself")
+      let rows = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [])
+      assert_true(fn_facts_agree(rows), "a full check disagrees with itself")
       yes = yes + want.split("=true").length() - 1
       no = no + want.split("=false").length() - 1
       for depth in depths { for back in [false, true] { assert_eq(ff_answers(cr.tc, names, depth, back), want) } }
       // One file is checked, as it was or as another seed has it; the others are stubs.
-      let rows = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [])
+      let base_files = ff_files(srcs)
+      let stub_files = base_files.copy()
+      for i in 0..<stub_files.length() { if i != 2 { stub_files[i] = parse_source(base_files[i].path, emit_file_stub(base_files[i])).file } }
       let (others, _) = ff_tangle(seed + 100, n)
       for edited in [srcs[2], srcs[2].replace("SINK.push(b); ", ""), srcs[2].replace("KEPT", "Bytes::new(1)"), others[2]] {
-        let after = srcs.copy()
-        after[2] = edited
-        let files = ff_files(after)
+        let files = stub_files.copy()
+        let pr = parse_source(base_files[2].path, edited)
+        if pr.diagnostics.length() > 0 { panic(check_result_to_json(pr.diagnostics)) }
+        files[2] = pr.file
         let cached = rows.copy()
         cached[2] = []
-        for i in 0..<files.length() { if i != 2 { files[i] = parse_source(files[i].path, emit_file_stub(files[i])).file } }
         let sel = check_package_selective(Package::{ name: "ff", files: files }, [false, false, true, false, false], cached_peff=cached)
         let there : Array[String] = []
         for q in names { let (fkey, _) = fact_split(q); if sel.tc.fns.contains(fkey) { there.push(q) } }
@@ -613,6 +616,7 @@ test "facts: versions of files put together in any way give the answers of a ful
     let mut names : Array[String] = []
     for v in 0..<3 { let (srcs, ns) = ff_tangle(seed * 10 + v, 9); versions.push(srcs); names = ns }
     let cache : Map[String, Array[String]] = Map([])
+    let cold_cache : Map[String, Array[Array[String]]] = Map([])
     let mut state = seed * 911
     // Per file its version, then a change of its text that changes no answer.
     let mut pick = [0, 0, 0, 0, 0, 0]
@@ -629,9 +633,47 @@ test "facts: versions of files put together in any way give the answers of a ful
       let srcs = [versions[0][0]]
       for i in 0..<3 { srcs.push(versions[pick[i]][i + 1].replace("t = b.length();", "t = b.length() + " + pick[3 + i].to_string() + ";")) }
       srcs.push(FF_HEAD)
-      let (how, rows) = ff_warm(cache, srcs)
+      let key_sb = StringBuilder()
+      for s in srcs { key_sb.write_string(s.length().to_string()); key_sb.write_string(":"); key_sb.write_string(s) }
+      let key = key_sb.to_string()
+      let rows : Array[Array[String]] = []
+      let dirty : Array[Bool] = []
+      for s in srcs { rows.push(match cache.get(s) { Some(r) => r; None => [] }); dirty.push(!cache.contains(s)) }
+      let mut how = "cached"
+      if dirty.contains(false) && dirty.contains(true) {
+        let files = ff_files(srcs)
+        for i in 0..<files.length() { if !dirty[i] { files[i] = parse_source(files[i].path, emit_file_stub(files[i])).file } }
+        let sel = check_package_selective(Package::{ name: "ff", files: files }, dirty, cached_peff=rows)
+        how = if fn_facts_selective_ok(sel.pkg, sel.tc, dirty, rows) { "selective" } else { "full" }
+        if how == "selective" {
+          let fresh = collect_pkg_mg_peff_per_file(sel.pkg, sel.tc, dirty, cached=rows)
+          for i in 0..<rows.length() { if dirty[i] { rows[i] = fresh[i] } }
+        }
+      }
+      let mut cold_opt : Option[Array[Array[String]]] = cold_cache.get(key)
+      if !dirty.contains(false) || how == "full" || !fn_facts_agree(rows) {
+        how = "full"
+        let cr = check_package_full(Package::{ name: "ff", files: ff_files(srcs) })
+        let all = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [], cached=fn_facts_recorded(rows))
+        for r in all { if !feff_peff_rows_ok(r) { panic(r.join("\n")) } }
+        for i in 0..<rows.length() { rows[i] = all[i] }
+        if cold_opt is None {
+          let c = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [])
+          for r in c { if !feff_peff_rows_ok(r) { panic(r.join("\n")) } }
+          cold_cache.set(key, c)
+          cold_opt = Some(c)
+        }
+      }
+      for i in 0..<rows.length() { cache.set(srcs[i], rows[i]) }
       counts.set(how, 1 + (counts.get(how).unwrap_or(0)))
-      let (_, cold) = ff_full(srcs, [])
+      let cold = match cold_opt {
+        Some(c) => c
+        None => {
+          let (_, c) = ff_full(srcs, [])
+          cold_cache.set(key, c)
+          c
+        }
+      }
       for q in names { if !q.ends_with(":p") { assert_eq(ff_value(rows, q), ff_value(cold, q)); assert_true(ff_value(cold, q) is Some(_), q) } }
     }
   }

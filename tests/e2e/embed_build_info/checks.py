@@ -34,6 +34,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 
@@ -264,11 +265,34 @@ def run_4_to_11(tmp, pionc, symlinks, fifo_ok, have_node, wasm_rt):
         with open(path, "wb") as f:
             f.write(data.encode("utf-8") if isinstance(data, str) else data)
 
+    def seed_ccver(cas_dir):
+        seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+        if not seed or not os.path.isdir(seed):
+            return
+        dst = os.path.join(cas_dir, "ccver")
+        if os.path.isdir(dst):
+            return
+        os.makedirs(dst, exist_ok=True)
+        for fn in os.listdir(seed):
+            sp = os.path.join(seed, fn)
+            dp = os.path.join(dst, fn)
+            if os.path.isfile(sp) and not os.path.exists(dp):
+                try:
+                    os.link(sp, dp)
+                except FileExistsError:
+                    pass
+                except OSError:
+                    try:
+                        shutil.copy2(sp, dp)
+                    except (FileExistsError, shutil.SameFileError):
+                        pass
+
     def run_cmd(args, cwd=None, env_extra=None):
         env = dict(os.environ)
         env["PION_CACHE_DIR"] = p("cas")
         if env_extra:
             env.update(env_extra)
+        seed_ccver(env["PION_CACHE_DIR"])
         r = subprocess.run([pionc] + args, cwd=cwd or tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 

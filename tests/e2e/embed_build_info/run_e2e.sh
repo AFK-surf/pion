@@ -63,6 +63,7 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+ORIG_PION_CACHE_DIR="${PION_CACHE_DIR:-}"
 export PION_CACHE_DIR="$TMP_DIR/cas"
 cd "$TMP_DIR"
 
@@ -87,6 +88,38 @@ fi
 # The directories and generated files of 4.-11. (and the cache directory).
 python3 -SE "$CHECKS_PY" fixtures "$PY_TMP"
 
+# Reuse an existing warm ccver/ directory at zero cost; otherwise warm immutable
+# compiler/linker probes once so isolated per-row CAS dirs skip redundant probes.
+_ccver_nonempty() {
+  [ -n "${1:-}" ] && [ -d "$1" ] || return 1
+  for _cf in "$1"/*; do
+    [ -f "$_cf" ] && return 0
+  done
+  return 1
+}
+_ccver_src=""
+if _ccver_nonempty "${PION_E2E_CCVER_SEED:-}"; then
+  _ccver_src="$PION_E2E_CCVER_SEED"
+elif [ -n "$ORIG_PION_CACHE_DIR" ] && _ccver_nonempty "$ORIG_PION_CACHE_DIR/ccver"; then
+  _ccver_src="$ORIG_PION_CACHE_DIR/ccver"
+else
+  CCVER_SEED_CAS="$TMP_DIR/ccver_seed"
+  mkdir -p "$TMP_DIR/ccver_pkg/src" "$CCVER_SEED_CAS"
+  printf '[package]\nname = "ccseed"\nversion = "0.1.0"\n' > "$TMP_DIR/ccver_pkg/pion.toml"
+  printf 'pub fn main(w : World) -> Int { io_println(w, "ok"); 0 }\n' > "$TMP_DIR/ccver_pkg/src/main.pion"
+  if PION_CACHE_DIR="$CCVER_SEED_CAS" "$PIONC" build -o "$TMP_DIR/ccseed_bin" "$TMP_DIR/ccver_pkg" >/dev/null 2>&1 && _ccver_nonempty "$CCVER_SEED_CAS/ccver"; then
+    _ccver_src="$CCVER_SEED_CAS/ccver"
+  fi
+fi
+if [ -n "$_ccver_src" ]; then
+  if command -v cygpath >/dev/null 2>&1; then
+    PION_E2E_CCVER_SEED="$(cygpath -w "$_ccver_src")"
+  else
+    PION_E2E_CCVER_SEED="$_ccver_src"
+  fi
+  export PION_E2E_CCVER_SEED
+fi
+
 # Host abilities (each detected on its own).
 SYMLINKS=1
 printf 'x' > "$TMP_DIR/probe/t"
@@ -105,7 +138,7 @@ command -v node >/dev/null 2>&1 && HAVE_NODE=1
 
 # --- 1.-3. and 11. a)-d): the tables (Python, in the background, beside 4.-10.) ---
 python3 -S - "$PY_PIONC" "$PY_TMP" "$HAVE_NODE" "$PY_WASM_RT" "$SYMLINKS" > "$TMP_DIR/tables.log" 2>&1 <<'PY' &
-import concurrent.futures as cf, hashlib, json, os, random, re, shutil, subprocess, sys
+import concurrent.futures as cf, hashlib, json, os, random, re, shutil, subprocess, sys, threading
 pionc, tmp, have_node, wasm_rt = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
 root = os.path.join(tmp, "tables")
 EXE = ".exe" if os.name == "nt" else ""
@@ -124,9 +157,46 @@ STOP = os.path.join(tmp, ".stop")
 def stopped():
     return os.path.exists(STOP)
 
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+CCVER_SEED = os.environ.get("PION_E2E_CCVER_SEED", "")
+if not (CCVER_SEED and os.path.isdir(CCVER_SEED)):
+    CCVER_SEED = ""
+
+_CCVER_LOCK = threading.Lock()
+_CCVER_DONE = set()
+
+def seed_ccver(cas):
+    if not CCVER_SEED or not cas:
+        return
+    with _CCVER_LOCK:
+        if cas in _CCVER_DONE:
+            return
+        dst = os.path.join(cas, "ccver")
+        if os.path.isdir(dst):
+            _CCVER_DONE.add(cas)
+            return
+        tmp_dst = dst + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
+        os.makedirs(tmp_dst, exist_ok=True)
+        for fn in os.listdir(CCVER_SEED):
+            sp = os.path.join(CCVER_SEED, fn)
+            dp = os.path.join(tmp_dst, fn)
+            if os.path.isfile(sp):
+                _link_or_copy(sp, dp)
+        try:
+            os.rename(tmp_dst, dst)
+        except OSError:
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+        _CCVER_DONE.add(cas)
+
 def run(args, cas, stdin=None, cwd=None, env_extra=None):
     if stopped():
         return 1, "stopped: run_e2e.sh is exiting"
+    seed_ccver(cas)
     env = dict(os.environ, PION_CACHE_DIR=cas)
     if env_extra:
         env.update(env_extra)
@@ -389,7 +459,6 @@ if SAMPLE:
 # Submit every independent table into one bounded pool to avoid per-table tail drains.
 POOL = cf.ThreadPoolExecutor(JOBS)
 count("accepted pipelines", len(ACCEPT), ACCEPT_ALL)
-ACCEPT_FUTS = [(nm, POOL.submit(accept_row, nm)) for nm in ACCEPT]
 
 # ---- 2. refused: every other position x the four builtins ---------------------------
 BUILTINS = [
@@ -452,7 +521,6 @@ def refused_row(bn):
         res.append("%s: dependent build rc %d gave %r" % (bn, rc, diags(o)))
     return res
 REFUSED_NAMES = [] if SAMPLE else [b[0] for b in BUILTINS]
-REFUSED_FUTS = [POOL.submit(refused_row, bn) for bn in REFUSED_NAMES]
 
 # ---- 2b. refused defaults: no builtin call can sit in a default that never runs -----
 # A trait method parameter takes no default (`E_TRAIT_METHOD_SIGNATURE` at the
@@ -488,7 +556,6 @@ def refused_default_row(bn):
         if embs:
             res.append("%s [%s]: request records %r" % (bn, cell, embs))
     return res
-REFUSED_DEFAULT_FUTS = [POOL.submit(refused_default_row, bn) for bn in REFUSED_NAMES]
 # A builtin's `let` must be declared with exactly the builtin's type: every
 # other type the `let` could take (the implicit `dyn Trait` boxing, an
 # `Option` around it, a view, an `#into` target, a neighbouring type) is
@@ -525,7 +592,6 @@ def typed_row(bn):
     if len(unk) != 1:
         return "%s: unknown declared type gave %d diagnostics: %s" % (bn, len(unk), o[:400])
     return "" if got == sorted(want) else "%s: got %r, want %r" % (bn, got, sorted(want))
-TYPED_FUTS = [POOL.submit(typed_row, bn) for bn in REFUSED_NAMES]
 
 # ---- 3. consumers x bad inputs --------------------------------------------------------
 # Each bad input sits on line 3 of the file it is in, the builtin at column 18
@@ -644,7 +710,6 @@ total = len(CASES)
 if SAMPLE:
     kinds = list(BAD)
     CASES = [(c, kinds[i % len(kinds)]) for i, c in enumerate(CONSUMERS)]
-CONSUMER_FUTS = [POOL.submit(lambda a: consumer_row(*a), c) for c in CASES]
 
 # ---- 3a. a program without builtins: the type checker's diagnostics as they were --------
 # Expected list produced by `main`'s compiler (before compile-time builtins)
@@ -669,7 +734,6 @@ NOB_CELLS = ["check", "check wasm32", "build", "build wasm32"]
 count("without builtins", 0 if SAMPLE else len(NOB_CELLS), len(NOB_CELLS))
 if SAMPLE:
     NOB_CELLS = []
-NOB_FUTS = [POOL.submit(nob_row, c) for c in NOB_CELLS]
 
 # ---- 3b. warm and parallel: the same diagnostics -----------------------------------------
 # Two independent members embed a file each; both files go missing. Every
@@ -728,7 +792,6 @@ TWIN_BOTH = [("E_EMBED_NOT_FOUND", "m1", 1, 18), ("E_EMBED_NOT_FOUND", "m2", 1, 
 TWIN_WANT = {"check": TWIN_BOTH, "lint": TWIN_BOTH, "check --server": TWIN_BOTH,
              "build": TWIN_BOTH[:1], "test": TWIN_BOTH[:1], "bench": TWIN_BOTH[:1]}
 TROWS = [(c, w, j) for c in TWIN for w in (False, True) for j in ((1, 2) if TWIN[c] else (1,))]
-TWIN_FUTS = {a: POOL.submit(lambda args: twin_row(*args), a) for a in TROWS}
 
 # ---- 11. a) cache order -------------------------------------------------------------
 LIB = 'let WORD : String = include_str("dep.txt")\nlet VER : String = pkg_version()\n\npub fn word() -> String {\n  WORD\n}\n\npub fn ver() -> String {\n  VER\n}\n'
@@ -795,12 +858,6 @@ def fresh(b, state):
     fixture(d, state)
     to_b_state(d, state)
     return do(b, d, os.path.join(d, "cas"))
-def _link_or_copy(src, dst):
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
-
 def after(a, state, bs):
     # A once; then each B on its own hardlinked copy of the cache A left (same paths).
     # CAS publishes files atomically via temp-file + rename, so hardlinks stay isolated
@@ -831,8 +888,6 @@ if SAMPLE:
         ("bench", "deleted"): ["lint", "build"],
     }
 CACHE_NEED = sorted({(b, st) for (a, st), bs in PLAN.items() for b in bs})
-CACHE_BASE_FUTS = {k: POOL.submit(fresh, *k) for k in CACHE_NEED}
-CACHE_PAIR_FUTS = {k: POOL.submit(after, k[0], k[1], bs) for k, bs in PLAN.items()}
 
 # ---- 11. b) two processes, one cold cache ---------------------------------------------
 def run_conc():
@@ -840,6 +895,7 @@ def run_conc():
     fixture(d, "changed")
     to_b_state(d, "changed")
     cas = os.path.join(d, "cas")
+    seed_ccver(cas)
     env = dict(os.environ, PION_CACHE_DIR=cas)
     errs = []
     procs = []
@@ -860,7 +916,6 @@ def run_conc():
     if rc != 0 or c["miss"] != 0:
         errs.append("after two concurrent builds: rc %d, hit/miss %d/%d" % (rc, c["hit"], c["miss"]))
     return errs
-CONC_FUT = POOL.submit(run_conc)
 
 # ---- 11. d) same content in two packages ------------------------------------------------
 DUP_DIR = os.path.join(root, "dup")
@@ -897,8 +952,6 @@ def run_dup(t):
     if rc != 0:
         errs.append("dup %s bench: %s" % (tn, out))
     return errs
-DUP_FUTS = [POOL.submit(run_dup, t) for t in targets]
-
 # ---- 11. e) whose version: an executable and its library ---------------------------------
 # `pkg_version()` reads the version of the package that writes the call: an
 # executable (`relman` 2.0.0) reads its own and hands it to its library
@@ -931,7 +984,20 @@ def run_relver(t):
         if (c.get("hit"), c.get("miss")) != want_cas:
             errs.append("relman %s %s: cache hit/miss %r, want %r (only relman rebuilds)" % (tn, ver, c, want_cas))
     return errs
+
+# Submit heaviest futures first (LPT) so long serial chains do not land on the tail on 3-4 core hosts.
+CACHE_PAIR_FUTS = {k: POOL.submit(after, k[0], k[1], bs) for k, bs in PLAN.items()}
+DUP_FUTS = [POOL.submit(run_dup, t) for t in targets]
 RELVER_FUTS = [POOL.submit(run_relver, t) for t in targets]
+ACCEPT_FUTS = [(nm, POOL.submit(accept_row, nm)) for nm in ACCEPT]
+REFUSED_FUTS = [POOL.submit(refused_row, bn) for bn in REFUSED_NAMES]
+REFUSED_DEFAULT_FUTS = [POOL.submit(refused_default_row, bn) for bn in REFUSED_NAMES]
+TWIN_FUTS = {a: POOL.submit(lambda args: twin_row(*args), a) for a in TROWS}
+CACHE_BASE_FUTS = {k: POOL.submit(fresh, *k) for k in CACHE_NEED}
+CONC_FUT = POOL.submit(run_conc)
+CONSUMER_FUTS = [POOL.submit(lambda a: consumer_row(*a), c) for c in CASES]
+TYPED_FUTS = [POOL.submit(typed_row, bn) for bn in REFUSED_NAMES]
+NOB_FUTS = [POOL.submit(nob_row, c) for c in NOB_CELLS]
 
 try:
     for nm, fut in ACCEPT_FUTS:
@@ -1043,7 +1109,7 @@ PY_PID=""
 
 # --- 12. negative-lock cold CAS parallel K1 handoff (fork pool + subprocess workers) ---
 python3 -S - "$PY_PIONC" "$PY_TMP" <<'PY' || fail "negative-lock parallel K1 handoff"
-import glob, json, os, subprocess, sys
+import glob, json, os, shutil, subprocess, sys
 
 pionc, tmp = sys.argv[1], sys.argv[2]
 EXE = ".exe" if os.name == "nt" else ""
@@ -1062,6 +1128,23 @@ def writeb(path, data):
 
 def toml(name, deps=""):
     return f'[package]\nname = "{name}"\nversion = "1.0.0"\n' + (f"\n[dependencies]\n{deps}" if deps else "")
+
+def seed_ccver(cas):
+    seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+    if not (seed and os.path.isdir(seed)):
+        return
+    dst = os.path.join(cas, "ccver")
+    if os.path.isdir(dst):
+        return
+    os.makedirs(dst, exist_ok=True)
+    for fn in os.listdir(seed):
+        sp = os.path.join(seed, fn)
+        dp = os.path.join(dst, fn)
+        if os.path.isfile(sp) and not os.path.exists(dp):
+            try:
+                os.link(sp, dp)
+            except OSError:
+                shutil.copy2(sp, dp)
 
 for m, txt, raw in [("p1", "alpha-embed", b"\x00\x01P1"), ("p2", "beta-embed", b"\x02\x03P2")]:
     write(os.path.join(root, m, "pion.toml"), toml(m))
@@ -1089,6 +1172,7 @@ if os.name != "nt":
 for mode_name, extra in modes:
     cas = os.path.join(root, f"cas_{mode_name}")
     os.makedirs(cas, exist_ok=True)
+    seed_ccver(cas)
     # Block only cache/pins with a regular file so pin.lock_handle < 0 while
     # the rest of the CAS remains writable.
     with open(os.path.join(cas, "pins"), "w", newline="\n") as f:
@@ -1125,7 +1209,7 @@ PY
 # --- 12b. positive-lock tight-quota parallel K1 handoff (fork pool + subprocess workers) ---
 if [ "$FIFO_OK" = 1 ]; then
 python3 -S - "$PY_PIONC" "$PY_TMP" <<'PY' || fail "positive-lock tight-quota parallel K1 handoff"
-import glob, json, os, select, subprocess, sys, threading, time
+import glob, json, os, select, shutil, subprocess, sys, threading, time
 
 pionc, tmp = sys.argv[1], sys.argv[2]
 EXE = ".exe" if os.name == "nt" else ""
@@ -1139,6 +1223,23 @@ def write(path, text):
 
 def toml(name, deps=""):
     return f'[package]\nname = "{name}"\nversion = "1.0.0"\n' + (f"\n[dependencies]\n{deps}" if deps else "")
+
+def seed_ccver(cas):
+    seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+    if not (seed and os.path.isdir(seed)):
+        return
+    dst = os.path.join(cas, "ccver")
+    if os.path.isdir(dst):
+        return
+    os.makedirs(dst, exist_ok=True)
+    for fn in os.listdir(seed):
+        sp = os.path.join(seed, fn)
+        dp = os.path.join(dst, fn)
+        if os.path.isfile(sp) and not os.path.exists(dp):
+            try:
+                os.link(sp, dp)
+            except OSError:
+                shutil.copy2(sp, dp)
 
 N_ITEMS = 24
 expected_parts = []
@@ -1187,6 +1288,7 @@ for mode_name, extra in modes:
     cas = os.path.join(root, f"cas_{mode_name}")
     bdir = os.path.join(root, f"barrier_{mode_name}")
     os.makedirs(cas, exist_ok=True)
+    seed_ccver(cas)
     os.makedirs(bdir, exist_ok=True)
     ready_fifo = os.path.join(bdir, "ready.fifo")
     release_fifo = os.path.join(bdir, "release.fifo")

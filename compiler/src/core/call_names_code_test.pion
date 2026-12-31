@@ -116,28 +116,55 @@ let CC_HEAD : String = "#![allow_unsafe]\npub fn ap(f : (Int) -> Int) -> Int { f
 
 ///|
 /// The code of the package `app`, which imports `up` unless that is empty.
-fn cc_code(up : String, app : String, release : Array[Bool]) -> String {
+fn cc_code_cached(
+  up_cache : Map[String, ImportedPkg],
+  code_cache : Map[String, String],
+  up : String,
+  app : String,
+  release : Array[Bool],
+) -> String {
+  let ckey = up.length().to_string() + ":" + up + "\0" + app.length().to_string() + ":" + app + "\0" + (if release.length() == 1 { if release[0] { "r" } else { "d" } } else { "dr" })
+  match code_cache.get(ckey) {
+    Some(s) => return s
+    None => ()
+  }
   let deps : Array[ImportedPkg] = []
   if up != "" {
-    let cr = check_source_files_with_imports("up", ["up.pion"], [up], [], true)
-    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + "\n" + up)
-    deps.push(imported_pkg_new("up", cr.tc))
+    let dep = match up_cache.get(up) {
+      Some(p) => p
+      None => {
+        let cr = check_source_files_with_imports("up", ["up.pion"], [up], [], true)
+        assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + "\n" + up)
+        let p = imported_pkg_new("up", cr.tc)
+        up_cache.set(up, p)
+        p
+      }
+    }
+    deps.push(dep)
   }
   let cr = check_source_files_with_imports("app", ["main.pion"], [app], deps, true)
   assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + "\n" + up + app)
   let out = StringBuilder::new()
   for r in release { out.write_string(emit_qbe_package_multi(cr.pkg, cr.tc, r, false, if up == "" { [] } else { ["up"] }).ssa) }
-  out.to_string()
+  let res = out.to_string()
+  code_cache.set(ckey, res)
+  res
 }
 
 ///|
 /// `src` gives the same code when what the calls mean, what the values mean and the rest are called by names of their
 /// own, instead of `name`.
-fn cc_same(name : String, release : Array[Bool], src : (String, String, String) -> (String, String)) -> Unit {
+fn cc_same(
+  up_cache : Map[String, ImportedPkg],
+  code_cache : Map[String, String],
+  name : String,
+  release : Array[Bool],
+  src : (String, String, String) -> (String, String),
+) -> Unit {
   let (up, app) = src(name, name, name)
   let (up2, app2) = src("kq", "kr", "zq")
-  let got = cc_code(up, app, release)
-  let want = cc_code(up2, app2, release).replace("kq", name).replace("kr", name).replace("zq", name)
+  let got = cc_code_cached(up_cache, code_cache, up, app, release)
+  let want = cc_code_cached(up_cache, code_cache, up2, app2, release).replace("kq", name).replace("kr", name).replace("zq", name)
   assert(got == want, up + app + got + "\nis not\n" + up2 + app2 + want)
 }
 
@@ -158,9 +185,11 @@ fn cc_sets(name : String, inside : Bool) -> Array[String] {
 
 ///|
 test "names: a use of a name has the code of what it means" {
+  let up_cache : Map[String, ImportedPkg] = Map::new()
+  let code_cache : Map[String, String] = Map::new()
   for row in CC_NAMES {
     for has in cc_sets(row.0, true) {
-      cc_same(row.0, [false, true], fn(call, read, other) {
+      cc_same(up_cache, code_cache, row.0, [false, true], fn(call, read, other) {
         let names = CcNames::{ row, has, path: "", call, read, other }
         ("", CC_HEAD + names.decls(false) + "pub fn run(n : Int) -> Int { " + names.decls(true) + names.uses() + " }\n")
       })
@@ -174,13 +203,15 @@ let CC_OWN : Array[String] = ["", "LF", "lT", "t", "V"]
 
 ///|
 test "names: a path has the code of what the other package has" {
+  let up_cache : Map[String, ImportedPkg] = Map::new()
+  let code_cache : Map[String, String] = Map::new()
   for row in CC_NAMES {
     let sets = cc_sets(row.0, false)
     for has in sets {
       if has == "" { continue }
       for own in CC_OWN {
         if own == "V" && !sets.contains("V") { continue }
-        cc_same(row.0, [false, true], fn(call, read, other) {
+        cc_same(up_cache, code_cache, row.0, [false, true], fn(call, read, other) {
           let names = CcNames::{ row, has, path: "up::", call, read, other }
           let mine = CcNames::{ ..names, has: own, call: other, read: other }
           ("#![allow_unsafe]\n" + names.decls(false), "import \"up\"\n" + CC_HEAD + mine.decls(false) + names.itself() +
@@ -193,13 +224,15 @@ test "names: a path has the code of what the other package has" {
 
 ///|
 test "names: code of another package means what it means there" {
+  let up_cache : Map[String, ImportedPkg] = Map::new()
+  let code_cache : Map[String, String] = Map::new()
   for row in CC_NAMES {
     let sets = cc_sets(row.0, false)
     for has in sets {
       for own in CC_OWN {
         if own == "V" && !sets.contains("V") { continue }
         // Where a variant has the name of a built-in function, more is compiled into other functions.
-        cc_same(row.0, if has.contains("V") { [false] } else { [false, true] }, fn(call, read, other) {
+        cc_same(up_cache, code_cache, row.0, if has.contains("V") { [false] } else { [false, true] }, fn(call, read, other) {
           let names = CcNames::{ row, has, path: "", call, read, other }
           let mine = CcNames::{ ..names, has: own, call: other, read: other }
           let uses = names.uses()
@@ -291,6 +324,9 @@ fn cc_run(ssa : String) -> String {
 
 ///|
 test "names: a path call has the code of what comes first" {
+  let up_cache : Map[String, ImportedPkg] = Map::new()
+  let code_cache : Map[String, String] = Map::new()
+  let run_cache : Map[String, String] = Map::new()
   for row in CC_PATHS {
     let (q, m, lang) = row
     // A name of the language's other than `Strong` and `Weak` cannot be that of a type.
@@ -308,8 +344,17 @@ test "names: a path call has the code of what comes first" {
           let alone = if means == "*" { "" } else if means == "G" || means == "I" { slice_str(own, 0, 1) + means } else { means }
           let plain = if means == "*" { q } else { "K" + slice_str(q, 1, q.length()) }
           let (dep2, app2) = cc_path_src(plain, m, alone, means, lang)
-          let got = cc_run(cc_code(dep, app, [false, true]))
-          let want = cc_run(cc_code(dep2, app2, [false, true])).replace(plain, q)
+          let got = cc_run(cc_code_cached(up_cache, code_cache, dep, app, [false, true]))
+          let wkey = dep2.length().to_string() + ":" + dep2 + "\0" + app2
+          let want_raw = match run_cache.get(wkey) {
+            Some(s) => s
+            None => {
+              let s = cc_run(cc_code_cached(up_cache, code_cache, dep2, app2, [false, true]))
+              run_cache.set(wkey, s)
+              s
+            }
+          }
+          let want = want_raw.replace(plain, q)
           assert(got == want, dep + app + got + "\nis not\n" + dep2 + app2 + want)
         }
       }

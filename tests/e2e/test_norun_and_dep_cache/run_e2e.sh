@@ -20,6 +20,52 @@ esac
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# Reuse an existing warm ccver/ directory at zero cost; otherwise warm immutable
+# compiler/linker probes once (with a 1-line C stub so `-march=x86-64` and
+# `ld`/`cc --version`/libSystem probes are all populated).
+_nr_ccver_nonempty() {
+  [ -n "${1:-}" ] && [ -d "$1" ] || return 1
+  for _cf in "$1"/*; do
+    [ -f "$_cf" ] && return 0
+  done
+  return 1
+}
+CCVER_SEED=""
+if _nr_ccver_nonempty "${PION_E2E_CCVER_SEED:-}"; then
+  CCVER_SEED="$PION_E2E_CCVER_SEED"
+elif [ -n "${PION_CACHE_DIR:-}" ] && _nr_ccver_nonempty "$PION_CACHE_DIR/ccver"; then
+  CCVER_SEED="$PION_CACHE_DIR/ccver"
+else
+  CCVER_SEED_CAS="$TMP_DIR/ccver_seed"
+  mkdir -p "$TMP_DIR/ccver_pkg/src" "$CCVER_SEED_CAS"
+  cat > "$TMP_DIR/ccver_pkg/pion.toml" <<'EOF'
+[package]
+name = "ccseed"
+version = "0.1.0"
+
+[link]
+c_sources = ["s.c"]
+EOF
+  printf 'int ccseed_val(void) { return 1; }\n' > "$TMP_DIR/ccver_pkg/s.c"
+  printf 'extern "C" fn ccseed_val() -> Int = "ccseed_val"\npub fn main() -> Int { unsafe { ccseed_val() } }\n' > "$TMP_DIR/ccver_pkg/src/main.pion"
+  if PION_CACHE_DIR="$CCVER_SEED_CAS" "$PIONC" build -o "$TMP_DIR/ccseed_bin" "$TMP_DIR/ccver_pkg" >/dev/null 2>&1 && _nr_ccver_nonempty "$CCVER_SEED_CAS/ccver"; then
+    CCVER_SEED="$CCVER_SEED_CAS/ccver"
+  fi
+fi
+if [ -n "$CCVER_SEED" ]; then
+  export PION_E2E_CCVER_SEED="$CCVER_SEED"
+fi
+nr_seed_ccver() { # <cas-dir>
+  [ -n "$CCVER_SEED" ] || return 0
+  [ ! -d "$1/ccver" ] || return 0
+  mkdir -p "$1/ccver"
+  for _sf in "$CCVER_SEED"/*; do
+    [ -f "$_sf" ] || continue
+    _df="$1/ccver/${_sf##*/}"
+    ln "$_sf" "$_df" 2>/dev/null || cp -f "$_sf" "$_df"
+  done
+}
+
 # Helpers in the shell instead of one python3 start-up each (they ran ~30 times;
 # each python3 start costs ~60 ms on the macOS runners). Same bytes, same digests.
 sha256_of() { # <file> -> lower-case hex sha256 of its bytes
@@ -40,6 +86,75 @@ assert_no_uc_bins() { # <testbin-dir>: fail if any non-.o file remains
       *) echo "FAIL: unexpected uncacheable test binary left in $1: $_tb_entry" >&2; exit 1 ;;
     esac
   done
+}
+
+# Minimal fixtures shared by dep_cache_group (isolated per group dir, zero pionc calls).
+init_dep_fixtures() {
+  NO_NODE_DIR="$TMP/no_node_bin"
+  mkdir -p "$NO_NODE_DIR"
+  PKG1="$TMP/pkg1"
+  mkdir -p "$PKG1/src"
+  wf > "$PKG1/pion.toml" <<'EOF'
+[package]
+name = "norun_pkg"
+version = "0.1.0"
+EOF
+  wf > "$PKG1/src/lib.pion" <<'EOF'
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+EOF
+  wf > "$PKG1/lib_test.pion" <<'EOF'
+test "alpha" {
+  debug_assert(add(2, 3) == 5, "alpha")
+}
+
+test "beta_panics" {
+  panic("beta_panics must not execute under --no-run")
+}
+
+test "gamma" {
+  if add(10, 20) != 30 {
+    panic("gamma")
+  }
+}
+EOF
+  WS="$TMP/ws"
+  mkdir -p "$WS/pkg_a/src"
+  wf > "$WS/pion.toml" <<'EOF'
+[workspace]
+members = ["pkg_a"]
+EOF
+  wf > "$WS/pkg_a/pion.toml" <<'EOF'
+[package]
+name = "pkg_a"
+version = "0.1.0"
+EOF
+  wf > "$WS/pkg_a/src/lib.pion" <<'EOF'
+pub fn a() -> Int { 1 }
+EOF
+  wf > "$WS/pkg_a/a_test.pion" <<'EOF'
+test "a1" { debug_assert(a() == 1, "a1") }
+EOF
+  P_GOOD="$TMP/p_good"
+  P_BAD="$TMP/p_bad"
+  mkdir -p "$P_GOOD/src" "$P_BAD/src"
+  wf > "$P_GOOD/pion.toml" <<'EOF'
+[package]
+name = "good"
+version = "0.1.0"
+EOF
+  wf > "$P_GOOD/src/lib.pion" <<'EOF'
+test "good_ok" { debug_assert(true, "ok") }
+EOF
+  wf > "$P_BAD/pion.toml" <<'EOF'
+[package]
+name = "bad"
+version = "0.1.0"
+EOF
+  wf > "$P_BAD/src/lib.pion" <<'EOF'
+test "bad_err" { let x : Int = "not_an_int" }
+EOF
 }
 
 no_run() {
@@ -76,6 +191,7 @@ test "gamma" {
 EOF
 
 CAS1="$TMP/cas1"
+nr_seed_ccver "$CAS1"
 OUT_JSON="$TMP/pkg1_norun.json"
 PION_CACHE_DIR="$CAS1" "$PIONC" test --no-run --json "$PKG1" > "$OUT_JSON"
 
@@ -102,6 +218,7 @@ PION_CACHE_DIR="$CAS_TINY" PION_CACHE_MAX_KB=1 "$PIONC" test --no-run --json "$P
 # 3. `--filter`, multi-package workspace, bare `.pion` file, and `-o` error guards
 # ---------------------------------------------------------------------------
 CAS2="$TMP/cas2"
+nr_seed_ccver "$CAS2"
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run --filter gamma --json "$PKG1" > "$TMP/pkg1_flt.json"
 
 # Zero matches under --filter: succeeds without -o, fails cleanly with -o
@@ -244,6 +361,7 @@ fi
 grep -q 'overlaps input' "$TMP/err_c_overlap.json"
 # Cold compile: value.h must be rejected via compiler depfile
 CAS_CHDR="$TMP/cas_chdr"
+nr_seed_ccver "$CAS_CHDR"
 if PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$C_PKG/value.h" --json "$C_PKG" > "$TMP/err_h_cold.json" 2>&1; then
   echo "FAIL: cold compile -o overlapping included header value.h unexpectedly succeeded" >&2
   exit 1
@@ -278,6 +396,7 @@ cp "$C_PKG/helper.c" "$C_MP_PKG/helper.c"
 cp "$C_PKG/src/lib.pion" "$C_MP_PKG/src/lib.pion"
 cp "$C_PKG/c_test.pion" "$C_MP_PKG/c_test.pion"
 CAS_MP="$TMP/cas_mp"
+nr_seed_ccver "$CAS_MP"
 PION_CACHE_DIR="$CAS_MP" "$PIONC" test --no-run -o "$TMP/c_mp_new_bin" --json "$C_MP_PKG" > "$TMP/c_mp_ok.json"
 MP_H_SHA="$(sha256_of "$C_MP_PKG/value.h")"
 if PION_CACHE_DIR="$CAS_MP" "$PIONC" test --no-run -o "$C_MP_PKG/value.h" --json "$C_MP_PKG" > "$TMP/err_mp_exist.json" 2>&1; then
@@ -537,7 +656,9 @@ assert d["ok"] is True and "wasm_rt" not in d, f"directory must not be reported 
 d = json.load(open(os.path.join(tmp, "wasm_norun_link.json")))
 assert d["ok"] is True and d.get("wasm_rt") == link_rt, f"symlink to script should be accepted: {d}"
 PYEOF
+}
 
+norun_files_group() {
 # ---------------------------------------------------------------------------
 # 4b. `binaries[].files`: per test, its source file relative to the package
 #     directory, the same from a cold run, a `testmeta` HIT, a renamed file,
@@ -558,6 +679,7 @@ printf 'test "a_1" { debug_assert(one() == 1, "a") }\ntest "tab\\there" { debug_
 printf 'test "b_1" { debug_assert(two() == 2, "b") }\ntest "inline_1" { debug_assert(one() == 1, "same name") }\n' > "$FWS/multi/b two_test.pion"
 printf 'test "o_1" { debug_assert(true, "o") }\n' > "$FWS/other/src/lib.pion"
 FCAS="$TMP/files_cas"
+nr_seed_ccver "$FCAS"
 files_run() { # <name> <dir> [args...]: --no-run --json into files_<name>.json, CAS trace beside it
   fr_name=$1 fr_dir=$2
   shift 2
@@ -597,6 +719,7 @@ files_run filter_cold "$FWS" --filter b_1
 # on, the test of the second file.
 CUT="$TMP/files_cut"
 CUTCAS="$TMP/files_cut_cas"
+nr_seed_ccver "$CUTCAS"
 mkdir -p "$CUT/src"
 printf '[package]\nname = "cut"\nversion = "0.1.0"\n' > "$CUT/pion.toml"
 printf 'test "good" { debug_assert(true, "g") }\n' > "$CUT/src/lib.pion"
@@ -649,7 +772,9 @@ for name, exp in (("filter", old), ("filter_cold", new)):
 for name, hit in (("cold", False), ("warm", True), ("filter", True), ("member", True), ("copy", True), ("renamed", False), ("renamed_warm", True), ("filter_cold", False)):
     assert ("testmeta=multi HIT okey=" in trace(name)) == hit, (name, trace(name))
 PYEOF
+}
 
+dep_cache_core() {
 # ---------------------------------------------------------------------------
 # 5. Decoupled dependency cache: PION_DEP_CACHE_DIR / PION_GIT_CACHE_DIR /
 #    PION_REGISTRY_CACHE_DIR + offline rebuild after wiping PION_CACHE_DIR
@@ -719,6 +844,8 @@ EOF
 
 CAS_A="$TMP/cas_a"
 CAS_B="$TMP/cas_b"
+nr_seed_ccver "$CAS_A"
+nr_seed_ccver "$CAS_B"
 DEP_CACHE="$TMP/dep_cache"
 GIT_OVR="$TMP/git_override"
 REG_OVR="$TMP/reg_override"
@@ -942,6 +1069,7 @@ EOF
 echo 'pub fn one() -> Int { 1 }' > "$LOCAL_FAIL_PKG/src/lib.pion"
 echo 'test "intentional_fail" { debug_assert(one() == 2, "must_run") }' > "$LOCAL_FAIL_PKG/local_test.pion"
 CAS_SHL="$TMP/cas_shl"
+nr_seed_ccver "$CAS_SHL"
 PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" fetch --json "$LOCAL_FAIL_PKG" > "$TMP/shl_fetch.json"
 if PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" test --deps --json "$LOCAL_FAIL_PKG" > "$TMP/shl_test.json" 2>"$TMP/shl_test.err"; then
   echo "FAIL: test --deps silently skipped local_pkg inside shared PION_GIT_CACHE_DIR" >&2
@@ -1068,6 +1196,8 @@ pub fn main(world : World) -> Int {
 EOF
 CAS_ISO_P="$TMP/cas_iso_proj"
 CAS_SH_P="$TMP/cas_sh_proj"
+nr_seed_ccver "$CAS_ISO_P"
+nr_seed_ccver "$CAS_SH_P"
 PION_CACHE_DIR="$CAS_ISO_P" PION_GIT_CACHE_DIR="$TMP/iso_git_proj" "$PIONC" build "$SH_PROJ/consumer" -o "$TMP/cons_iso"
 PION_CACHE_DIR="$CAS_SH_P" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" build "$SH_PROJ/consumer" -o "$TMP/cons_sh"
 [ "$("$TMP/cons_iso")" = "1" ]
@@ -1126,6 +1256,8 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
+nr_seed_ccver "$TMP/cas_xws_iso"
+nr_seed_ccver "$TMP/cas_xws_sh"
 PION_CACHE_DIR="$TMP/cas_xws_iso" PION_GIT_CACHE_DIR="$TMP/iso_git_xws" "$PIONC" build "$OUT_CLIENT/app" -o "$TMP/xws_iso"
 PION_CACHE_DIR="$TMP/cas_xws_sh" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" build "$OUT_CLIENT/app" -o "$TMP/xws_sh"
 [ "$("$TMP/xws_iso")" = "1" ]
@@ -1160,6 +1292,7 @@ test "payload_is_7" {
 EOF
 ar rcs "$LIB_PKG/lib/libpayload.a" "$PAYLOAD_DIR/payload7.o"
 CAS_LIB="$TMP/cas_link_archive"
+nr_seed_ccver "$CAS_LIB"
 PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run -o "$TMP/arch_bin_v1" "$LIB_PKG" > /dev/null
 "$TMP/arch_bin_v1" 0 > /dev/null
 # Refuses to overwrite existing archive `lib/libpayload.a`!
@@ -1195,6 +1328,7 @@ EOF
 echo 'pub fn ok() -> Int { 1 }' > "$UC_PKG/src/lib.pion"
 echo 'test "uc_ok" { debug_assert(ok() == 1, "uc_ok") }' > "$UC_PKG/uc_test.pion"
 CAS_UC="$TMP/cas_uc_dedup"
+nr_seed_ccver "$CAS_UC"
 for _i in 1 2 3 4 5 6 7 8; do
   PION_CACHE_DIR="$CAS_UC" "$PIONC" test --json "$UC_PKG" > /dev/null
 done
@@ -1222,6 +1356,15 @@ assert len(bins) == 1 and bins[0] == base, f"expected 1 deduplicated uc_ binary,
 # (1) 0664 non-executable restore in fresh CAS -> repaired to executable and runs cleanly
 cas_0664 = os.path.join(tmp, "cas_uc_0664")
 os.makedirs(os.path.join(cas_0664, "testbin"), exist_ok=True)
+_seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+if _seed and os.path.isdir(_seed):
+    _dst = os.path.join(cas_0664, "ccver")
+    os.makedirs(_dst, exist_ok=True)
+    for _fn in os.listdir(_seed):
+        _sp, _dp = os.path.join(_seed, _fn), os.path.join(_dst, _fn)
+        if os.path.isfile(_sp) and not os.path.exists(_dp):
+            try: os.link(_sp, _dp)
+            except OSError: shutil.copy2(_sp, _dp)
 planted = os.path.join(cas_0664, "testbin", base)
 shutil.copyfile(orig_bin, planted)
 os.chmod(planted, 0o664)
@@ -1270,6 +1413,7 @@ test "obj_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
 cp "$PAYLOAD_DIR/payload7.o" "$OBJ_PKG/lib/bridge.o"
 CAS_OBJ="$TMP/cas_plain_obj"
+nr_seed_ccver "$CAS_OBJ"
 if PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$OBJ_PKG/lib/bridge.o" "$OBJ_PKG" > /dev/null 2>&1; then
   echo "FAIL: test --no-run -o unexpectedly overwrote declared [link.test] object lib/bridge.o" >&2
   exit 1
@@ -1306,6 +1450,7 @@ EOF
   printf '#pragma comment(lib, "%s/lib/payload.a")\nint bridge_anchor(void) { return 0; }\n' "$DEP_PKG" > "$TMP/bridge.c"
   if clang -c "$TMP/bridge.c" -o "$DEP_PKG/lib/bridge.o" > /dev/null 2>&1; then
     CAS_DEP="$TMP/cas_deplibs"
+    nr_seed_ccver "$CAS_DEP"
     PION_CACHE_DIR="$CAS_DEP" "$PIONC" test --no-run -o "$TMP/dep_bin_v1" "$DEP_PKG" > /dev/null
     "$TMP/dep_bin_v1" 0 > /dev/null
     rm -f "$DEP_PKG/lib/payload.a"
@@ -1344,6 +1489,7 @@ EOF
   cp "$PAYLOAD_DIR/payload7.o" "$THIN_PKG/lib/member.o"
   ar crsT "$THIN_PKG/lib/libpayload.a" "$THIN_PKG/lib/member.o"
   CAS_THIN="$TMP/cas_thin_obj"
+  nr_seed_ccver "$CAS_THIN"
   PION_CACHE_DIR="$CAS_THIN" "$PIONC" test --no-run -o "$TMP/thin_bin_v1" "$THIN_PKG" > /dev/null
   "$TMP/thin_bin_v1" 0 > /dev/null
   cp "$THIN_PKG/lib/member.o" "$TMP/thin_member.orig"
@@ -1377,6 +1523,7 @@ EOF
   cp "$PAYLOAD_DIR/payload7.o" "$LDS_PKG/lib/member.o"
   printf 'INPUT(%s/lib/member.o)\n' "$LDS_PKG" > "$LDS_PKG/lib/libpayload.so"
   CAS_LDS="$TMP/cas_lds_obj"
+  nr_seed_ccver "$CAS_LDS"
   PION_CACHE_DIR="$CAS_LDS" "$PIONC" test --no-run -o "$TMP/lds_bin_v1" "$LDS_PKG" > /dev/null
   "$TMP/lds_bin_v1" 0 > /dev/null
   cp "$LDS_PKG/lib/member.o" "$TMP/lds_member.orig"
@@ -1504,6 +1651,7 @@ fi
 # - with `-o`: stage privately, export executable to `-o`, and leave 0 shared testbin/testmeta files;
 # - partial multi-root failure with `-o`: must NOT print already-deleted `priv_obj` paths.
 CAS_SYMPINS="$TMP/cas_sympins"
+nr_seed_ccver "$CAS_SYMPINS"
 REAL_PINS="$TMP/real_pins"
 mkdir -p "$CAS_SYMPINS" "$REAL_PINS"
 ln -s "$REAL_PINS" "$CAS_SYMPINS/pins"
@@ -1611,6 +1759,7 @@ EOF
   ar rcs "$CSRC_PAY_A" "$CSRC_DEPLIB_PKG/p.o"
   CAS_CDEPLIB="$TMP/cas_csrc_deplib"
   mkdir -p "$CAS_CDEPLIB"
+  nr_seed_ccver "$CAS_CDEPLIB"
   CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" test --no-run --json -o "$TMP/cdep_t1" "$CSRC_DEPLIB_PKG" > "$TMP/cdep_t1.json"
   "$TMP/cdep_t1" 0
   CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" build -o "$TMP/cdep_b1" "$CSRC_DEPLIB_PKG"
@@ -1700,6 +1849,7 @@ bench "bench_obj_payload" {
 EOF
 cp "$PAYLOAD_DIR/payload7.o" "$BENCH_OBJ_PKG/payload.o"
 CAS_BENCH_OBJ="$TMP/cas_bench_obj"
+nr_seed_ccver "$CAS_BENCH_OBJ"
 PION_CACHE_DIR="$CAS_BENCH_OBJ" "$PIONC" bench --iters 1 --samples 1 "$BENCH_OBJ_PKG" > /dev/null
 cp "$PAYLOAD_DIR/payload8.o" "$BENCH_OBJ_PKG/payload.o"
 if PION_CACHE_DIR="$CAS_BENCH_OBJ" "$PIONC" bench --iters 1 --samples 1 "$BENCH_OBJ_PKG" > /dev/null 2>&1; then
@@ -1743,6 +1893,16 @@ os.mkfifo(go)
 )
 cas = root / "cas"
 cas.mkdir()
+_seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+if _seed and os.path.isdir(_seed):
+    import shutil
+    _dst = cas / "ccver"
+    _dst.mkdir(parents=True, exist_ok=True)
+    for _fn in os.listdir(_seed):
+        _sp, _dp = os.path.join(_seed, _fn), os.path.join(_dst, _fn)
+        if os.path.isfile(_sp) and not os.path.exists(_dp):
+            try: os.link(_sp, _dp)
+            except OSError: shutil.copy2(_sp, _dp)
 env = dict(os.environ, PION_CACHE_DIR=str(cas))
 rd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
 wr = os.open(go, os.O_RDWR | os.O_NONBLOCK)
@@ -1787,6 +1947,7 @@ fi
 BAD_UC_PKG="$TMP/bad_uc_link_pkg"
 CAS_BAD_UC="$TMP/cas_bad_uc_link"
 mkdir -p "$BAD_UC_PKG/src" "$BAD_UC_PKG/empty_lib" "$CAS_BAD_UC"
+nr_seed_ccver "$CAS_BAD_UC"
 wf > "$BAD_UC_PKG/pion.toml" <<'EOF'
 [package]
 name = "bad_uc_link_pkg"
@@ -1820,6 +1981,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   INCBIN_PKG="$TMP/incbin_pkg"
   CAS_INCBIN="$TMP/cas_incbin"
   mkdir -p "$INCBIN_PKG/src" "$CAS_INCBIN"
+  nr_seed_ccver "$CAS_INCBIN"
   INCBIN_BLOB="$INCBIN_PKG/fixture.bin"
   wf > "$INCBIN_PKG/pion.toml" <<'EOF'
 [package]
@@ -1876,6 +2038,7 @@ testbin_restore() {
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   CAS_PERM_NORM="$TMP/cas_perm_norm"
   mkdir -p "$CAS_PERM_NORM"
+  nr_seed_ccver "$CAS_PERM_NORM"
   PION_CACHE_DIR="$CAS_PERM_NORM" "$PIONC" test --no-run --json "$PKG1" > "$TMP/pn1.json"
   PN_BIN="$(json_first_binary "$TMP/pn1.json")"
   [ -f "$PN_BIN" ] || { echo "FAIL: missing binary in pn1.json: $(cat "$TMP/pn1.json")" >&2; exit 1; }
@@ -1894,6 +2057,7 @@ fi
 if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
   CAS_LDRP="$TMP/cas_ldrp"
   mkdir -p "$CAS_LDRP"
+  nr_seed_ccver "$CAS_LDRP"
   LD_RUN_PATH="$TMP/rp_one" PION_CACHE_DIR="$CAS_LDRP" "$PIONC" test --no-run --json -o "$TMP/rp_bin1" "$PKG1" > "$TMP/rp1.json"
   readelf -d "$TMP/rp_bin1" | grep -q "rp_one"
   LD_RUN_PATH="$TMP/rp_two" PION_CACHE_DIR="$CAS_LDRP" "$PIONC" test --no-run --json -o "$TMP/rp_bin2" "$PKG1" > "$TMP/rp2.json"
@@ -1916,6 +2080,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   RSP_PKG="$TMP/cc_rsp_pkg"
   CAS_RSP="$TMP/cas_cc_rsp"
   mkdir -p "$RSP_PKG/src" "$CAS_RSP"
+  nr_seed_ccver "$CAS_RSP"
   RSP_FILE="$TMP/compiler-flags.rsp"
   wf > "$RSP_PKG/pion.toml" <<EOF
 [package]
@@ -1957,6 +2122,7 @@ fi
 CMT_PKG="$TMP/cmt_embed_pkg"
 CAS_CMT="$TMP/cas_cmt_embed"
 mkdir -p "$CMT_PKG/src" "$CAS_CMT"
+nr_seed_ccver "$CAS_CMT"
 wf > "$CMT_PKG/pion.toml" <<'EOF'
 [package]
 name = "cmt_embed_pkg"
@@ -1995,6 +2161,7 @@ fi
 HASINC_PKG="$TMP/hasinc_pkg"
 CAS_HASINC="$TMP/cas_hasinc"
 mkdir -p "$HASINC_PKG/src" "$CAS_HASINC"
+nr_seed_ccver "$CAS_HASINC"
 wf > "$HASINC_PKG/pion.toml" <<'EOF'
 [package]
 name = "hasinc_pkg"
@@ -2035,6 +2202,7 @@ if [ "$(uname -s)" = "Linux" ] && command -v gcc >/dev/null 2>&1; then
   GCH_PKG="$TMP/gch_pkg"
   CAS_GCH="$TMP/cas_gch"
   mkdir -p "$GCH_PKG/src" "$CAS_GCH"
+  nr_seed_ccver "$CAS_GCH"
   wf > "$GCH_PKG/pion.toml" <<'EOF'
 [package]
 name = "gch_pkg"
@@ -2079,6 +2247,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   BARE_LIB_DIR="$TMP/bare_lib_dir"
   CAS_BARE_LIB="$TMP/cas_bare_lib"
   mkdir -p "$BARE_LIB_DIR" "$CAS_BARE_LIB"
+  nr_seed_ccver "$CAS_BARE_LIB"
   printf 'extern "C" fn payload_val() -> Int\ntest "bare_lib" { debug_assert(unsafe { payload_val() } == 7, "v7") }\n' > "$BARE_LIB_DIR/suite_test.pion"
   cp "$PAYLOAD_DIR/payload7.o" "$BARE_LIB_DIR/member.o"
   ar rcs "$BARE_LIB_DIR/libfixture.a" "$BARE_LIB_DIR/member.o"
@@ -2098,6 +2267,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   MINCBIN_PKG="$TMP/macro_incbin_pkg"
   CAS_MINCBIN="$TMP/cas_macro_incbin"
   mkdir -p "$MINCBIN_PKG/src" "$CAS_MINCBIN"
+  nr_seed_ccver "$CAS_MINCBIN"
   MINCBIN_BLOB="$MINCBIN_PKG/data.bin"
   wf > "$MINCBIN_PKG/pion.toml" <<'EOF'
 [package]
@@ -2147,6 +2317,7 @@ fi
 R19_PURE="$TMP/r19_pure_pkg"
 CAS_R19="$TMP/cas_r19_pure"
 mkdir -p "$R19_PURE/src" "$CAS_R19"
+nr_seed_ccver "$CAS_R19"
 wf > "$R19_PURE/pion.toml" <<'EOF'
 [package]
 name = "r19_pure"
@@ -2215,6 +2386,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   R21_OBJ_PKG="$R21_LIB_DIR/obj_pkg"
   CAS_R21_LIB="$TMP/cas_r21_lib"
   mkdir -p "$R21_SP_PKG/src" "$R21_SP_PKG/lib" "$R21_OBJ_PKG/src" "$R21_OBJ_PKG/lib" "$CAS_R21_LIB"
+  nr_seed_ccver "$CAS_R21_LIB"
   REAL_CC="$(command -v cc)"
 
   wf > "$R21_SP_PKG/pion.toml" <<'EOF'
@@ -2389,6 +2561,7 @@ PYEOF
 c_objects() {
 CO_PKG="$TMP/c_objects_pkg"
 CAS_CO="$TMP/cas_c_objects"
+nr_seed_ccver "$CAS_CO"
 mkdir -p "$CO_PKG/src"
 wf > "$CO_PKG/pion.toml" <<'EOF'
 [package]
@@ -2555,6 +2728,7 @@ hidden_inputs() { # <digit>
   fi
 }
 hidden_values() { # <digit>: `pionc build` and `pionc test` both see it
+  nr_seed_ccver "$TMP/cas_hidden"
   PION_CACHE_DIR="$TMP/cas_hidden" "$PIONC" build -o "$TMP/hidden_bin" "$HI_PKG" > "$TMP/hidden_build.out" 2>&1 || { cat "$TMP/hidden_build.out" >&2; exit 1; }
   "$TMP/hidden_bin" > "$TMP/hidden.out"
   PION_CACHE_DIR="$TMP/cas_hidden" "$PIONC" test "$HI_PKG" >> "$TMP/hidden.out" 2>&1 || { cat "$TMP/hidden.out" >&2; exit 1; }
@@ -2610,6 +2784,7 @@ late_value() { # <dep> <want>: `run`, `build` and `test` see it
   for _cmd in run build test; do
     # Each command has a cache of its own, so none uses what another compiled.
     export PION_CACHE_DIR="$TMP/cas_late_$1_$_cmd"
+    nr_seed_ccver "$PION_CACHE_DIR"
     case $_cmd in
       build) "$PIONC" build -o "$TMP/late_bin_$1_$_cmd" "$TMP/late_$1_app" > "$TMP/late.out" 2>&1 && "$TMP/late_bin_$1_$_cmd" >> "$TMP/late.out" ;;
       *) "$PIONC" $_cmd "$TMP/late_$1_app" > "$TMP/late.out" 2>&1 ;;
@@ -2664,7 +2839,7 @@ late_env_case() (
 )
 run_late_subcases() (
   _lc_max="$(nr_group_max)"
-  if [ "$_lc_max" -le 1 ]; then
+  if [ "${_nr_in_parallel:-0}" = "1" ] || [ "$_lc_max" -le 1 ]; then
     late_path_case
     late_git_case
     late_env_case
@@ -2746,6 +2921,7 @@ run_groups() {
     for _rg_fn in "$@"; do
       _rg_dir="$TMP_DIR/grp_${_rg_fn}"
       mkdir -p "$_rg_dir/cas"
+      nr_seed_ccver "$_rg_dir/cas"
       (
         TMP_DIR="$_rg_dir"
         TMP="$_rg_dir"
@@ -2790,10 +2966,12 @@ run_groups() {
     done
     _rg_dir="$TMP_DIR/grp_${_rg_fn}"
     mkdir -p "$_rg_dir/cas"
+    nr_seed_ccver "$_rg_dir/cas"
     (
       set -eu
       TMP_DIR="$_rg_dir"
       TMP="$_rg_dir"
+      _nr_in_parallel=1
       export PION_CACHE_DIR="$_rg_dir/cas"
       _rg_rc_file="${_rg_dir}.rc"
       trap 'echo $? > "$_rg_rc_file"' EXIT
@@ -2813,12 +2991,18 @@ run_groups() {
 }
 
 # Keep every cold/warm sequence together:
-# - pkg_core_group: no_run -> shared_cache -> testbin_restore (shares PKG1, WS, APP_GIT, REG_REPO, P_GOOD, P_BAD)
-# - link_inputs (now incl. R18-3), link_invalidation, c_objects, link_directives, late_c_inputs are independent.
-pkg_core_group() {
+# - norun_core_group: no_run (sections 1-4) -> testbin_restore (shares PKG1)
+# - dep_cache_group: init_dep_fixtures -> dep_cache_core (section 5) -> shared_cache (shares APP_GIT, REG_REPO, PKG1, WS/pkg_a, P_GOOD, P_BAD)
+# - norun_files_group (section 4b), link_inputs (incl. R18-3), link_invalidation, c_objects, link_directives, late_c_inputs are independent.
+norun_core_group() {
   no_run
-  shared_cache
   testbin_restore
+}
+
+dep_cache_group() {
+  init_dep_fixtures
+  dep_cache_core
+  shared_cache
 }
 
 PAYLOAD_DIR="$TMP_DIR/payload"
@@ -2827,5 +3011,5 @@ printf 'int payload_val(void) { return 7; }\n' > "$PAYLOAD_DIR/payload7.c"
 printf 'int payload_val(void) { return 8; }\n' > "$PAYLOAD_DIR/payload8.c"
 cc -c "$PAYLOAD_DIR/payload7.c" -o "$PAYLOAD_DIR/payload7.o"
 cc -c "$PAYLOAD_DIR/payload8.c" -o "$PAYLOAD_DIR/payload8.o"
-run_groups pkg_core_group link_invalidation late_c_inputs link_inputs c_objects link_directives
+run_groups link_invalidation c_objects late_c_inputs link_inputs norun_core_group dep_cache_group link_directives norun_files_group
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
