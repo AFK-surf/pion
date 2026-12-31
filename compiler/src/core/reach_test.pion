@@ -2918,6 +2918,137 @@ test "reach: out-ptr str parsers, self passed to calls, transitive self-read, an
 }
 
 ///|
+test "reach: pion_rc_freeze on fresh alloc detaches Mutex init; non-fresh target fails closed" {
+  let t0 = reach_test_fn_sym_single("t0")
+  let test_ssa =
+    "function $" + t0 + "() {\n@start\n ret\n}\n" +
+    "export function w $main(w %argc, l %argv) {\n@start\n call $pion_pkg_d_init_consts()\n ret 0\n}\n"
+  let mk_dep = fn(extra : String, body : String) -> String {
+    "export data $pion_pkg_d_const_X = align 8 { z 8 }\n" +
+    "export data $pion_pkg_d_const_DST = align 8 { z 8 }\n" +
+    "data $pion_pkg_d_consts_inited = align 4 { z 4 }\n" +
+    extra +
+    "function $pion_pkg_d_init_consts__body() {\n@start\n" + body + " ret\n}\n" +
+    "export function $pion_pkg_d_init_consts() {\n@start\n" +
+    " call $pion_once_call(l $pion_pkg_d_consts_inited, l $pion_pkg_d_init_consts__body)\n" +
+    " ret\n}\n"
+  }
+  let eval = fn(extra : String, body : String, k : String) -> (ReachUnit, ReachPkgFingerprints) {
+    let du = reach_scan_ssa(mk_dep(extra, body), k)
+    let bu = [
+      ReachBoundUnit::{ stable_pkg_id: "d", logical_unit_id: "pkg", chunk_idx: 0, unit: du },
+      ReachBoundUnit::{ stable_pkg_id: "a", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(test_ssa, "kt") },
+    ]
+    let fp = match reach_compute_pkg_fingerprints(bu, 1, ["t0"], false, [], false) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    (du, fp)
+  }
+  let init_ows = fn(u : ReachUnit) -> Bool {
+    let mut i = 0
+    while i < u.nodes.length() {
+      if u.nodes[i].sym == "pion_pkg_d_init_consts__body" {
+        return u.nodes[i].init_items.length() > 0 && u.nodes[i].init_items[0].only_writes_self
+      }
+      i = i + 1
+    }
+    false
+  }
+  let (_, empty) = eval("", "", "kfz0")
+
+  // 1. Mutex::new([]) (pion_arr_new + pion_rc_freeze + pion_mutex_new) detaches.
+  let seg_arr =
+    "# pion-init-begin $pion_pkg_d_const_X\n" +
+    " %t0 =l call $pion_arr_new(l 0, w 1)\n" +
+    " call $pion_rc_freeze(l %t0)\n" +
+    " %t1 =l call $pion_mutex_new(l %t0, w 1)\n" +
+    " call $pion_rc_dec(l %t0)\n" +
+    " call $pion_rc_immortalize(l %t1)\n" +
+    " storel %t1, $pion_pkg_d_const_X\n" +
+    "# pion-init-end\n"
+  let (u_arr, f_arr) = eval("", seg_arr, "kfza")
+  assert_true(init_ows(u_arr), "Mutex::new([]) must be only_writes_self")
+  assert_eq(f_arr.init_order_fp, empty.init_order_fp)
+
+  // 2. Mutex::new(Map::new()) (pion_map_new + pion_rc_freeze + pion_mutex_new) detaches.
+  let seg_map =
+    "# pion-init-begin $pion_pkg_d_const_X\n" +
+    " %t0 =l call $pion_map_new(w 1)\n" +
+    " call $pion_rc_freeze(l %t0)\n" +
+    " %t1 =l call $pion_mutex_new(l %t0, w 1)\n" +
+    " call $pion_rc_dec(l %t0)\n" +
+    " call $pion_rc_immortalize(l %t1)\n" +
+    " storel %t1, $pion_pkg_d_const_X\n" +
+    "# pion-init-end\n"
+  let (u_map, f_map) = eval("", seg_map, "kfzm")
+  assert_true(init_ows(u_map), "Mutex::new(Map::new()) must be only_writes_self")
+  assert_eq(f_map.init_order_fp, empty.init_order_fp)
+
+  // 3. Mutex::new([1, 2]) ($__pion_arr_w2 + pion_rc_freeze + pion_mutex_new) detaches.
+  let h_w2 =
+    "weak function l $__pion_arr_w2(l %a0, l %a1) {\n@start\n" +
+    " %r =l call $pion_arr_new(l 2, w 4)\n" +
+    " %dp =l add %r, 24\n" +
+    " %d =l loadl %dp\n" +
+    " %w0 =w copy %a0\n" +
+    " storew %w0, %d\n" +
+    " %p1 =l add %d, 4\n" +
+    " %w1 =w copy %a1\n" +
+    " storew %w1, %p1\n" +
+    " storel 2, %r\n" +
+    " ret %r\n}\n"
+  let seg_w2 =
+    "# pion-init-begin $pion_pkg_d_const_X\n" +
+    " %t0 =l call $__pion_arr_w2(l 1, l 2)\n" +
+    " call $pion_rc_freeze(l %t0)\n" +
+    " %t1 =l call $pion_mutex_new(l %t0, w 1)\n" +
+    " call $pion_rc_dec(l %t0)\n" +
+    " call $pion_rc_immortalize(l %t1)\n" +
+    " storel %t1, $pion_pkg_d_const_X\n" +
+    "# pion-init-end\n"
+  let (u_w2, f_w2) = eval(h_w2, seg_w2, "kfzw")
+  assert_true(init_ows(u_w2), "Mutex::new([1, 2]) must be only_writes_self")
+  assert_eq(f_w2.init_order_fp, empty.init_order_fp)
+
+  // 4. Negative: pion_rc_freeze($global) must keep only_writes_self=false (fail closed).
+  let seg_glob =
+    "# pion-init-begin $pion_pkg_d_const_X\n" +
+    " call $pion_rc_freeze(l $pion_pkg_d_const_DST)\n" +
+    " storel 1, $pion_pkg_d_const_X\n" +
+    "# pion-init-end\n"
+  let (u_glob, f_glob) = eval("", seg_glob, "kfzg")
+  assert_true(!init_ows(u_glob), "pion_rc_freeze($global) must stay only_writes_self=false")
+  assert_true(f_glob.init_order_fp != empty.init_order_fp, "pion_rc_freeze($global) must stay in init_order_fp")
+
+  // 5. Negative: pion_rc_freeze(self) and pion_rc_freeze(%loaded) and missing arg0 fail closed.
+  let seg_self =
+    "# pion-init-begin $pion_pkg_d_const_X\n" +
+    " call $pion_rc_freeze(l $pion_pkg_d_const_X)\n" +
+    " storel 1, $pion_pkg_d_const_X\n" +
+    "# pion-init-end\n"
+  let (_, f_self) = eval("", seg_self, "kfzs")
+  assert_true(f_self.init_order_fp != empty.init_order_fp, "pion_rc_freeze(self) must fail closed")
+
+  let seg_load =
+    "# pion-init-begin $pion_pkg_d_const_X\n" +
+    " %u =l loadl $pion_pkg_d_const_DST\n" +
+    " call $pion_rc_freeze(l %u)\n" +
+    " storel 1, $pion_pkg_d_const_X\n" +
+    "# pion-init-end\n"
+  let (_, f_load) = eval("", seg_load, "kfzl")
+  assert_true(f_load.init_order_fp != empty.init_order_fp, "pion_rc_freeze(%loaded) must fail closed")
+
+  let seg_noarg =
+    "# pion-init-begin $pion_pkg_d_const_X\n" +
+    " call $pion_rc_freeze()\n" +
+    " storel 1, $pion_pkg_d_const_X\n" +
+    "# pion-init-end\n"
+  let (_, f_noarg) = eval("", seg_noarg, "kfzn")
+  assert_true(f_noarg.init_order_fp != empty.init_order_fp, "pion_rc_freeze() must fail closed")
+}
+
+///|
 test "reach: grouped multi-unit lookup, dup/corrupt fail-closed, cross-chunk init_roots and #1855 pure consts" {
   let t0 = reach_test_fn_sym_single("t0")
   let t1 = reach_test_fn_sym_single("t1")
