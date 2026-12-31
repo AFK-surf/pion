@@ -13203,6 +13203,72 @@ static void mt_map_hint_worker(void *env_ptr) {
         pion_rc_dec(k);
     }
 
+    /* 1b. Concurrent MT has+get and get+set (same key & dup key) */
+    for (int i = 0; i < 64; i++) {
+        char buf[32];
+        int n = snprintf(buf, sizeof(buf), "w%d_k%d", e->worker_id, i);
+        void *k = pion_str_from_cstr(buf, n);
+        void *kd = pion_str_from_cstr(buf, n);
+        assert(pion_map_has(m, k) == 1);
+        assert(pion_map_get(m, k) == (int64_t)(4 * (i + 1)));
+        assert(pion_map_has(m, kd) == 1);
+        assert(pion_map_get(m, kd) == (int64_t)(4 * (i + 1)));
+        int64_t cur = 0;
+        assert(pion_map_try_get(m, k, &cur) == 1);
+        pion_map_set(m, k, cur + 10);
+        assert(pion_map_has(m, k) == 1);
+        assert(pion_map_get(m, k) == cur + 10);
+        pion_rc_dec(kd);
+        pion_rc_dec(k);
+    }
+
+    /* 1c. MT remove / rehash (grow) / clear invalidation right after hint populate */
+    {
+        void *mc = pion_map_new(0);
+        int64_t v = 0;
+        void *kr = pion_str_from_cstr("mt_rm_hint_key", 14);
+        pion_map_set(mc, kr, 11);
+        assert(pion_map_try_get(mc, kr, &v) == 1 && v == 11);
+        pion_map_remove(mc, kr);
+        assert(pion_map_try_get(mc, kr, &v) == 0);
+        assert(pion_map_has(mc, kr) == 0);
+        pion_map_set(mc, kr, 22);
+        assert(pion_map_get(mc, kr) == 22);
+
+        void *km = pion_str_from_cstr("mt_grow_miss_key", 16);
+        assert(pion_map_try_get(mc, km, &v) == 0);
+        for (int i = 0; i < 40; i++) {
+            char gb[24];
+            int gn = snprintf(gb, sizeof(gb), "g_%02d", i);
+            void *gk = pion_str_from_cstr(gb, gn);
+            pion_map_set(mc, gk, (int64_t)(100 + i));
+            pion_rc_dec(gk);
+        }
+        assert(pion_map_try_get(mc, km, &v) == 0);
+        pion_map_set(mc, km, 321);
+        assert(pion_map_get(mc, km) == 321);
+
+        assert(pion_map_try_get(mc, kr, &v) == 1 && v == 22);
+        pion_map_clear(mc);
+        assert(pion_map_try_get(mc, kr, &v) == 0);
+        pion_map_set(mc, kr, 654);
+        assert(pion_map_get(mc, kr) == 654);
+
+        /* MT key drop invalidation without remove (distinct dup key dropped after hit) */
+        void *kd_hit = pion_str_from_cstr("mt_rm_hint_key", 14);
+        assert(pion_map_try_get(mc, kd_hit, &v) == 1 && v == 654);
+        pion_rc_dec(kd_hit);
+        void *k_other = pion_str_from_cstr("mt_other_key_1", 14);
+        assert(pion_map_try_get(mc, k_other, &v) == 0);
+        pion_map_set(mc, k_other, 888);
+        assert(pion_map_get(mc, kr) == 654);
+        assert(pion_map_get(mc, k_other) == 888);
+        pion_rc_dec(k_other);
+        pion_rc_dec(km);
+        pion_rc_dec(kr);
+        pion_rc_dec(mc);
+    }
+
     /* 2. Key-free ABA stress via pion_rc_dec (cached key freed, slab slot reused by new key) */
     for (int i = 0; i < 64; i++) {
         char b1[24], b2[24];
@@ -13386,6 +13452,124 @@ static void test_mt_arr_drop_map_hint_sibling_finalizer(void) {
     assert(pthread_join(th, NULL) == 0);
 #endif
     printf("[PASS] mt_arr_drop_map_hint_sibling_finalizer\n");
+}
+
+typedef struct {
+    uint64_t tid1;
+    uint64_t tid2;
+    void *m1;
+    void *k1;
+    void *m2;
+    void *k2;
+    void *to_b;
+    void *to_a;
+} MtTaskSwitchHintEnv;
+
+static void mt_task_switch_hint_a(void *arg) {
+    MtTaskSwitchHintEnv *e = (MtTaskSwitchHintEnv *)arg;
+    int64_t v = 0, msg = 0;
+    /* Populate worker A's own map_hint before entering task tid1. */
+    void *ma = pion_map_new(0);
+    void *ka = pion_str_from_cstr("tsw_own_key_0001", 16);
+    pion_map_set(ma, ka, 111);
+    assert(pion_map_try_get(ma, ka, &v) == 1 && v == 111);
+
+    /* Case 1: own -> tid1 -> cache (m1, k1) -> exit to own -> B removes k1 & grows m1 -> re-enter tid1. */
+    pion_rc_set_tid(e->tid1);
+    e->m1 = pion_map_new(0);
+    e->k1 = pion_str_from_cstr("tsw_t1_key_00001", 16);
+    pion_map_set(e->m1, e->k1, 42);
+    assert(pion_map_try_get(e->m1, e->k1, &v) == 1 && v == 42);
+    pion_rc_set_tid(0);
+
+    assert(pion_chan_send(e->to_b, 1));
+    assert(pion_chan_recv(e->to_a, &msg) && msg == 2);
+
+    pion_rc_set_tid(e->tid1);
+    v = -1;
+    assert(pion_map_try_get(e->m1, e->k1, &v) == 0);
+    assert(pion_map_has(e->m1, e->k1) == 0);
+    pion_map_set(e->m1, e->k1, 99);
+    assert(pion_map_get(e->m1, e->k1) == 99);
+
+    /* Case 2: direct task switch tid1 -> tid2 -> own after caching (m2, k2) under tid1. */
+    e->m2 = pion_map_new(0);
+    e->k2 = pion_str_from_cstr("tsw_t1_key_00002", 16);
+    pion_map_set(e->m2, e->k2, 77);
+    assert(pion_map_try_get(e->m2, e->k2, &v) == 1 && v == 77);
+    pion_rc_set_tid(e->tid2);
+    void *m_t2 = pion_map_new(0);
+    void *k_t2 = pion_str_from_cstr("tsw_t2_key_00001", 16);
+    pion_map_set(m_t2, k_t2, 55);
+    assert(pion_map_try_get(m_t2, k_t2, &v) == 1 && v == 55);
+    pion_rc_dec(k_t2);
+    pion_rc_dec(m_t2);
+    pion_rc_set_tid(0);
+
+    assert(pion_chan_send(e->to_b, 3));
+    assert(pion_chan_recv(e->to_a, &msg) && msg == 4);
+
+    /* Re-enter tid1: verify B's remove+grow of m2 is seen and clean up tid1 objects. */
+    pion_rc_set_tid(e->tid1);
+    v = -1;
+    assert(pion_map_try_get(e->m2, e->k2, &v) == 0);
+    pion_rc_dec(e->k2);
+    pion_rc_dec(e->m2);
+    pion_rc_dec(e->k1);
+    pion_rc_dec(e->m1);
+    pion_rc_set_tid(0);
+
+    assert(pion_map_try_get(ma, ka, &v) == 1 && v == 111);
+    pion_rc_dec(ka);
+    pion_rc_dec(ma);
+}
+
+static void mt_task_switch_hint_b(void *arg) {
+    MtTaskSwitchHintEnv *e = (MtTaskSwitchHintEnv *)arg;
+    int64_t msg = 0;
+    assert(pion_chan_recv(e->to_b, &msg) && msg == 1);
+    pion_rc_set_tid(e->tid1);
+    pion_map_remove(e->m1, e->k1);
+    for (int i = 0; i < 24; i++) {
+        char buf[24];
+        int n = snprintf(buf, sizeof(buf), "tsw_grow_a_%02d", i);
+        void *gk = pion_str_from_cstr(buf, n);
+        pion_map_set(e->m1, gk, (int64_t)(200 + i));
+        pion_rc_dec(gk);
+    }
+    pion_rc_set_tid(0);
+    assert(pion_chan_send(e->to_a, 2));
+
+    assert(pion_chan_recv(e->to_b, &msg) && msg == 3);
+    pion_rc_set_tid(e->tid1);
+    pion_map_remove(e->m2, e->k2);
+    for (int i = 0; i < 24; i++) {
+        char buf[24];
+        int n = snprintf(buf, sizeof(buf), "tsw_grow_b_%02d", i);
+        void *gk = pion_str_from_cstr(buf, n);
+        pion_map_set(e->m2, gk, (int64_t)(300 + i));
+        pion_rc_dec(gk);
+    }
+    pion_rc_set_tid(0);
+    assert(pion_chan_send(e->to_a, 4));
+}
+
+static void test_mt_map_hint_task_switch(void) {
+    MtTaskSwitchHintEnv *env = (MtTaskSwitchHintEnv *)pion_alloc(
+        (uint32_t)sizeof(MtTaskSwitchHintEnv), PION_TAG_STRUCT, NULL);
+    memset(env, 0, sizeof(*env));
+    env->tid1 = pion_rc_new_tid();
+    env->tid2 = pion_rc_new_tid();
+    env->to_b = pion_chan_new(1, 0);
+    env->to_a = pion_chan_new(1, 0);
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, mt_task_switch_hint_a, env);
+    pion_scope_spawn(sc, mt_task_switch_hint_b, env);
+    pion_scope_end(sc);
+    pion_rc_dec(env->to_a);
+    pion_rc_dec(env->to_b);
+    pion_rc_dec(env);
+    printf("[PASS] mt_map_hint_task_switch (pion_rc_set_tid exit/re-enter/direct switch invalidation)\n");
 }
 
 #ifdef _WIN32
@@ -20034,6 +20218,7 @@ int main(int argc, char **argv) {
     test_map_nostate_and_edges();
     test_mt_local_map_hint();
     test_mt_arr_drop_map_hint_sibling_finalizer();
+    test_mt_map_hint_task_switch();
     test_mt_ctx_opt_box_and_leaf_dec();
     test_child_checks(argv[0]);
     test_rc_owner_strbuf_take();
