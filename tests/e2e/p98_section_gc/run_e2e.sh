@@ -1,7 +1,7 @@
 #!/bin/sh
-# Wave K1-A: Windows COFF per-symbol section GC, same-section jump tables,
-# Mach-O text `.subsections_via_symbols`, c_sources section flags, and
-# multi-package local-symbol isolation E2E test.
+# Wave K1-A: Windows COFF per-symbol section GC, same-section jump tables (COFF
+# and Mach-O), Mach-O text `.subsections_via_symbols`, c_sources section flags,
+# and multi-package local-symbol isolation E2E test.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -383,8 +383,18 @@ def check_win(path, mode):
 check_win(sys.argv[1], "mingw")
 check_win(sys.argv[2], "msvc")
 for path, name in ((sys.argv[3], "arm64_apple"), (sys.argv[4], "amd64_apple")):
-    if ".subsections_via_symbols" not in open(path).read().splitlines():
+    lines = open(path).read().splitlines()
+    if ".subsections_via_symbols" not in lines:
         sys.exit(f"FAIL: {name} asm missing .subsections_via_symbols")
+    tables = [i for i, l in enumerate(lines) if re.match(r"Ljt\d+:$", l)]
+    if not tables:
+        sys.exit(f"FAIL: no jump table found in {name} asm")
+    for i in tables:
+        # The last label before it that the linker sees, and what lies between.
+        sym = max(k for k in range(i) if re.match(r"_\w+:$", lines[k]))
+        for l in lines[sym:i]:
+            if l.startswith(".section ") or l in (".text", ".data"):
+                sys.exit(f"FAIL: {name} jump table must stay in function section: {l!r} after {lines[sym]!r}")
 
 # Inputs of the two >65,279-section COFF big-obj background builds (MinGW only).
 if sys.argv[5]:
@@ -404,7 +414,7 @@ if sys.argv[6]:
         for i in range(16):
             f.write(f"int cbig_f_{i}(void) {{ return cbig_d_{i}; }}\n")
 PYEOF
-echo "[PASS] p98: QBE amd64_win COFF sections/jump-tables + Apple .subsections_via_symbols"
+echo "[PASS] p98: QBE amd64_win COFF sections/jump-tables + Apple .subsections_via_symbols/jump-tables"
 
 # Launch the two >65,279-section COFF big-obj background builds before section 2
 # so they overlap sections 2-5 and join at the end.
