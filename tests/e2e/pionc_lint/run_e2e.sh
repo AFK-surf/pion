@@ -2011,6 +2011,189 @@ if any(x.get("code", "").startswith("L_") for x in diags):
 PYEOF
 cmp -s "$ORB_ORIG/het_or.pion" "$ORB_DIR/het_or.pion" || { echo "FAIL: het_or source changed by --fix" >&2; exit 1; }
 
+# 13d. Diagnostic-only advice keeps evaluation order and release points. In the first four functions
+#     below the call in the loop header or on the left of `==`/`!=` replaces what the other side
+#     reads, so `dst.extend(src)` and `s.view(a, b).eq_str(t)` would read it too early; in `short_eq`
+#     the comparison sits behind `&&` next to a receiver named `lhs`. In `probe_slice_strong` the left
+#     operand reads through the last `Strong` of a cell, which a `let` binding it would release before
+#     `look(w)` runs, and in `probe_push_strong` a `let src` in the function's block would keep the
+#     loop's source array, and its `Strong`, alive past `b.xs.clear()`. `--fix` writes nothing, the
+#     rewrite the advice describes (views compared in the written order where the comparison stands,
+#     `src` bound in a block in the loop's place) prints what the original prints and lints clean, and
+#     the rewrites that ignore it print something else (the fixture really depends on the order, the
+#     place and the release points).
+EO_DIR="$TMP_DIR/eval_order"
+mkdir -p "$EO_DIR"
+wf > "$EO_DIR/orig.pion" <<'EOF'
+struct S {
+  mut xs : Array[Int]
+}
+
+fn fill(s : S) -> Array[Int] {
+  s.xs = []
+  [1]
+}
+
+fn by_reset() -> Int {
+  let mut dst : Array[Int] = [9]
+  let reset = fn() -> Array[Int] { dst = []; [1] }
+  for y in reset() { dst.push(y) }
+  dst.length()
+}
+
+fn by_fill() -> Int {
+  let s = S::{ xs: [9] }
+  for y in fill(s) { s.xs.push(y) }
+  s.xs.length()
+}
+
+fn slice_eq() -> Bool {
+  let mut s = "ab"
+  let f = fn() -> String { s = "zz"; "z" }
+  f() == s.slice(0, 1)
+}
+
+fn view_ne() -> Bool {
+  let mut v : StrView = "ab".view(0, 1)
+  let f = fn() -> String { v = "zz".view(0, 1); "z" }
+  f() != v.to_string()
+}
+
+fn short_eq(ok : Bool) -> String {
+  let mut calls = 0
+  let lhs = "ab"
+  let f = fn() -> String { calls = calls + 1; "b" }
+  let hit = ok && (f() == lhs.slice(0, 1))
+  hit.to_string() + "/" + calls.to_string()
+}
+
+fn look(w : Weak[String]) -> String {
+  if w.is_alive() { "z" } else { "y" }
+}
+
+fn probe_slice_strong() -> Bool {
+  let a = [Strong::new("z")]
+  let w = a[0].downgrade()
+  a.remove(0).get() == look(w).slice(0, 1)
+}
+
+struct Bag {
+  xs : Array[Strong[Int]]
+}
+
+fn make() -> Array[Strong[Int]] {
+  [Strong::new(1)]
+}
+
+fn probe_push_strong() -> Bool {
+  let b = Bag::{ xs: [] }
+  for x in make() { b.xs.push(x) }
+  let w = b.xs[0].downgrade()
+  b.xs.clear()
+  w.is_alive()
+}
+
+pub fn main(w : World) -> Unit {
+  io_println(w, by_reset().to_string() + ":" + by_fill().to_string() + ":" + slice_eq().to_string() + ":" + view_ne().to_string() + ":" + short_eq(false) + ":" + short_eq(true) + ":" + probe_slice_strong().to_string() + ":" + probe_push_strong().to_string())
+}
+EOF
+EO_HASH_BEFORE="$(file_sha256 "$EO_DIR/orig.pion")"
+set +e
+EO_FIX="$("$PIONC" lint --fix --json "$EO_DIR/orig.pion")"
+EO_FIX_RC=$?
+set -e
+[ "$EO_FIX_RC" -eq 1 ] || { echo "FAIL: eval-order --fix expected rc 1 (diag-only remaining), got $EO_FIX_RC: $EO_FIX" >&2; exit 1; }
+[ "$EO_HASH_BEFORE" = "$(file_sha256 "$EO_DIR/orig.pion")" ] || { echo "FAIL: eval-order --fix modified orig.pion" >&2; exit 1; }
+python3 -S - "$EO_FIX" "$EO_DIR" <<'PYEOF'
+import json, os, sys
+d, out_dir = json.loads(sys.argv[1]), sys.argv[2]
+assert d.get("fixed") == 0 and d.get("files") == [], f"eval-order --fix must write nothing: {d}"
+push = ("{ let src = ...; dst.extend(src) }",
+        "bind `src` to a fresh local in a block (`{ let src = ...; dst.extend(src) }`) to preserve evaluation order and temporary lifetime before calling `dst.extend(src)`",
+        "for x in src { dst.push(x) }")
+slice_eq = ("t.as_view() == s.view(a, b)",
+            "compare views directly with `t.as_view() == s.view(a, b)` to preserve evaluation order and temporary lifetime without allocating a copy",
+            "t == s.slice(a, b)")
+want = [
+    (13, "L_PUSH_LOOP_EXTEND") + push,
+    (19, "L_PUSH_LOOP_EXTEND") + push,
+    (26, "L_SLICE_EQ_ALLOC") + slice_eq,
+    (32, "L_SLICE_EQ_ALLOC", "t.as_view() != v",
+     "compare views directly with `t.as_view() != v` to preserve evaluation order and temporary lifetime without allocating a copy",
+     "t != v.to_string()"),
+    (39, "L_SLICE_EQ_ALLOC") + slice_eq,
+    (50, "L_SLICE_EQ_ALLOC") + slice_eq,
+    (63, "L_PUSH_LOOP_EXTEND") + push,
+]
+got = [(x.get("line"), x.get("code"), x.get("expected"), x.get("fixit"), x.get("found")) for x in d.get("diagnostics", [])]
+assert got == want, f"eval-order diagnostics mismatch:\n got {got}\nwant {want}"
+assert all(not x.get("edits") for x in d["diagnostics"]), f"eval-order diagnostics must carry no edits: {d}"
+with open(os.path.join(out_dir, "orig.pion"), encoding="utf-8") as f:
+    src = f.read()
+# (as written, as the advice says, a rewrite that ignores it: swapped, for `short_eq` bound before
+# the whole statement under the receiver's own name, for the probes the left operand bound by a
+# `let` first and `src` bound in the function's block)
+rewrites = [
+    ("  for y in reset() { dst.push(y) }\n", "  { let src = reset(); dst.extend(src) }\n", "  dst.extend(reset())\n"),
+    ("  for y in fill(s) { s.xs.push(y) }\n", "  { let src = fill(s); s.xs.extend(src) }\n", "  s.xs.extend(fill(s))\n"),
+    ("  f() == s.slice(0, 1)\n", "  f().as_view() == s.view(0, 1)\n", "  s.view(0, 1).eq_str(f())\n"),
+    ("  f() != v.to_string()\n", "  f().as_view() != v\n", "  !v.eq_str(f())\n"),
+    ("  let hit = ok && (f() == lhs.slice(0, 1))\n", "  let hit = ok && (f().as_view() == lhs.view(0, 1))\n",
+     "  let lhs = f()\n  let hit = ok && lhs.view(0, 1).eq_str(lhs)\n"),
+    ("  a.remove(0).get() == look(w).slice(0, 1)\n", "  a.remove(0).get().as_view() == look(w).view(0, 1)\n",
+     "  { let lhs = a.remove(0).get(); look(w).view(0, 1).eq_str(lhs) }\n"),
+    ("  for x in make() { b.xs.push(x) }\n", "  { let src = make(); b.xs.extend(src) }\n", "  let src = make()\n  b.xs.extend(src)\n"),
+]
+bound, direct = src, src
+for old, keep, swap in rewrites:
+    assert src.count(old) == 1, f"fixture line not found exactly once: {old!r}"
+    bound, direct = bound.replace(old, keep), direct.replace(old, swap)
+for name, text in (("bound.pion", bound), ("direct.pion", direct)):
+    with open(os.path.join(out_dir, name), "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+PYEOF
+EO_ORIG="$("$PIONC" run "$EO_DIR/orig.pion")"
+EO_BOUND="$("$PIONC" run "$EO_DIR/bound.pion")"
+EO_DIRECT="$("$PIONC" run "$EO_DIR/direct.pion")"
+[ "$EO_ORIG" = "1:1:true:false:false/0:false/1:true:false" ] || { echo "FAIL: eval-order original output: '$EO_ORIG'" >&2; exit 1; }
+[ "$EO_BOUND" = "$EO_ORIG" ] || { echo "FAIL: eval-order advice changed the output: '$EO_ORIG' vs '$EO_BOUND'" >&2; exit 1; }
+[ "$EO_DIRECT" = "0:0:false:true:false/1:true/1:false:true" ] || { echo "FAIL: eval-order fixture no longer depends on the order: '$EO_DIRECT'" >&2; exit 1; }
+EO_BOUND_LINT="$("$PIONC" lint --json "$EO_DIR/bound.pion")" || { echo "FAIL: eval-order advice lint exited $?: $EO_BOUND_LINT" >&2; exit 1; }
+[ "$EO_BOUND_LINT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: eval-order advice must lint clean: $EO_BOUND_LINT" >&2; exit 1; }
+
+# 13e. The 0-hit sweep of step 13 passes for a rule that never runs as well: the two rules no other
+#     step here drives through the CLI must fire on `pionc lint --json`.
+SWEEP_HIT="$TMP_DIR/sweep_rules_hit.pion"
+wf > "$SWEEP_HIT" <<'EOF'
+pub fn is_store(op : String) -> Bool {
+  op == "storel" || op == "storew" || op == "storeh" || op == "storeb" || op == "stores" || op == "stored"
+}
+
+pub fn emit(op : String) -> Int {
+  if op == "storel" || op == "storew" || op == "storeh" || op == "storeb" || op == "stores" || op == "stored" { 1 } else { 0 }
+}
+
+pub fn has_num(xs : Array[Int], x : Int) -> Bool {
+  for y in xs {
+    if y == x { return true }
+  }
+  false
+}
+EOF
+set +e
+SWEEP_OUT="$("$PIONC" lint --json "$SWEEP_HIT")"
+SWEEP_RC=$?
+set -e
+[ "$SWEEP_RC" -eq 1 ] || { echo "FAIL: sweep rules expected rc 1, got $SWEEP_RC: $SWEEP_OUT" >&2; exit 1; }
+python3 -S - "$SWEEP_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+got = [(x.get("line"), x.get("code")) for x in d.get("diagnostics", [])]
+want = [(6, "L_DUP_LITERAL_PREDICATE"), (10, "L_MANUAL_SEARCH_LOOP")]
+assert got == want, f"expected {want} from pionc lint --json, got {d}"
+assert all(not x.get("edits") for x in d["diagnostics"]), f"both rules are diagnostic-only: {d}"
+PYEOF
+
 # 14. Opt-in diagnostic-only `--rule L_DEBUG_ASSERT_IN_TEST`: unknown/missing rules rejected
 #     (incl. not swallowing flags), default lint zero-impact, accurate scoping (DTest, inline
 #     test, *_test.pion helper, nested debug_assert; never prod fn or bench), zero edits on

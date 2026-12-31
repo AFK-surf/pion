@@ -2530,6 +2530,24 @@ pub fn has_prefix_at(s : String, t : String) -> Bool {
 }
 ```
 
+With the slice only on the right, the left operand runs first and may change what the slice reads, while `s.view(a, b).eq_str(t)` reads `s` before `t` runs. The swap is certain only for a `String` literal on the left, or a local or non-`#thread_local` constant there with a receiver and bounds that make no call and read no `#thread_local` binding. Otherwise the report has no edit, its `found` shows the operands in the order written, and the advice compares views in that order where the comparison stands: `t.as_view() == s.view(a, b)` (`t.as_view() != v` for `!=` on a `StrView`). That keeps the evaluation order, any `&&` or `||` short-circuit around the comparison, and the release point of every temporary: a `let` that binds the left operand first would release its temporaries (a `Strong` it reads through, for one) before the right operand runs. When both sides allocate, as in `u.to_string() == s.slice(0, 1)`, nothing is swapped: one edit compares the two views in the order written, `u == s.view(0, 1)`.
+
+```pion before
+pub fn first_is_z(ok : Bool) -> Bool {
+  let mut s = "ab"
+  let next = fn() -> String { s = "zz"; "z" }
+  ok && next() == s.slice(0, 1)
+}
+```
+
+```pion after
+pub fn first_is_z(ok : Bool) -> Bool {
+  let mut s = "ab"
+  let next = fn() -> String { s = "zz"; "z" }
+  ok && next().as_view() == s.view(0, 1)
+}
+```
+
 ### L_PUSH_LOOP_EXTEND
 
 Use `dst.extend(src)` instead of `for x in src { dst.push(x) }`.
@@ -2545,6 +2563,28 @@ pub fn append_all(dst : Array[Int], src : Array[Int]) -> Unit {
 ```pion after
 pub fn append_all(dst : Array[Int], src : Array[Int]) -> Unit {
   dst.extend(src)
+}
+```
+
+The loop runs `src` before it reads `dst`, and `dst.extend(src)` reads `dst` first. When `src` makes a call or reads a `#thread_local` binding, the edit is made only for a `dst` that is an immutable local `src` does not mention. For any other `dst` (a field, a `let mut` binding), `src` may replace or change it first: the report has no edit, and the advice binds `src` to a fresh local in a block that takes the loop's place: `{ let src = ...; dst.extend(src) }`, with a name `dst` does not use. The block ends where the loop did, so the array is released at the same point: a `let` in the enclosing block would keep it, and any `Strong` in it, alive to that block's end. The loop is reported only when both arrays have the same element type: `push` may convert each element, as an `Int` into a `dyn Show`, while `extend` takes only an array of `dst`'s own element type. Nor is it reported for an element type that is `Send` but not pure immutable `Send` (a `Mutex[Int]`, a `Channel[Int]`, a `T : Send`): `push` keeps `dst` uniquely owned for such an element and `extend` does not, so after `dst.extend(src)` a later `move dst` would be `E_NOT_SEND`. Every element type that contains a type parameter and is not pure immutable `Send` counts as such an element, whatever its bounds, nested ones such as `Mutex[Array[T]]` included. A `src` that mentions the root of `dst` without sharing it gets the block advice and no edit, even when it is pure: a method call whose arguments mention its receiver's root (`[dst[0]]`, or any `if` or `match` outside a closure or block) leaves that root no longer uniquely owned, while the block keeps it. A `src` that shares the root of `dst` (`for x in dst { dst.push(x) }`, `for x in b.ys { b.xs.push(x) }`) is not reported at all.
+
+```pion before
+pub fn refill() -> Int {
+  let mut dst : Array[Int] = [9]
+  let reset = fn() -> Array[Int] { dst = []; [1] }
+  for x in reset() {
+    dst.push(x)
+  }
+  dst.length()
+}
+```
+
+```pion after
+pub fn refill() -> Int {
+  let mut dst : Array[Int] = [9]
+  let reset = fn() -> Array[Int] { dst = []; [1] }
+  { let src = reset(); dst.extend(src) }
+  dst.length()
 }
 ```
 

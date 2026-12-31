@@ -819,6 +819,52 @@ test "lint_idioms: L_SLICE_EQ_ALLOC" {
 }
 
 ///|
+test "lint_idioms: L_SLICE_EQ_ALLOC diag-only advice keeps the left operand first" {
+  // `f()` runs first and replaces the `s` / `v` the right side reads: `s.view(0, 1).eq_str(f())`
+  // would read the old one, so the advice compares views in the written order where the comparison
+  // stands (a `let` binding `f()` first would release its temporaries, such as a `Strong` it reads
+  // through, before the right side runs), and `found` keeps the written order.
+  let sl_src =
+  "pub fn g() -> Bool {\n" +
+  "  let mut s = \"ab\"\n" +
+  "  let f = fn() -> String { s = \"zz\"; \"z\" }\n" +
+  "  f() == s.slice(0, 1)\n" +
+  "}\n"
+  let sl = li_test_codes(li_test_diags(sl_src), "L_SLICE_EQ_ALLOC")
+  lt_assert(sl.length() == 1 && sl[0].edits.length() == 0, "f() == s.slice(0, 1) must be diag-only: " + check_result_to_json(sl))
+  lt_assert(sl[0].found == "t == s.slice(a, b)", "found must keep the written operand order: " + check_result_to_json(sl))
+  lt_assert(sl[0].expected == "t.as_view() == s.view(a, b)", "expected must keep the left operand first: " + check_result_to_json(sl))
+  lt_assert(
+    sl[0].fixit == "compare views directly with `t.as_view() == s.view(a, b)` to preserve evaluation order and temporary lifetime without allocating a copy",
+    "fixit must keep the left operand first: " + check_result_to_json(sl),
+  )
+  let sv_src =
+  "pub fn h() -> Bool {\n" +
+  "  let mut v : StrView = \"ab\".view(0, 1)\n" +
+  "  let f = fn() -> String { v = \"zz\".view(0, 1); \"z\" }\n" +
+  "  f() != v.to_string()\n" +
+  "}\n"
+  let sv = li_test_codes(li_test_diags(sv_src), "L_SLICE_EQ_ALLOC")
+  lt_assert(sv.length() == 1 && sv[0].edits.length() == 0, "f() != v.to_string() must be diag-only: " + check_result_to_json(sv))
+  lt_assert(sv[0].found == "t != v.to_string()", "found must keep the written operand order: " + check_result_to_json(sv))
+  lt_assert(sv[0].expected == "t.as_view() != v", "expected must keep the left operand first: " + check_result_to_json(sv))
+  lt_assert(
+    sv[0].fixit == "compare views directly with `t.as_view() != v` to preserve evaluation order and temporary lifetime without allocating a copy",
+    "fixit must keep the left operand first: " + check_result_to_json(sv),
+  )
+  // With the edit allowed the advice stays the direct call, and `found` follows the written order either way.
+  let ok_src = "pub fn k(s : String, t : String, v : StrView) -> (Bool, Bool, Bool) {\n  (s.slice(1, 4) == t, t == s.slice(0, 1), v.to_string() != t)\n}\n"
+  let ok = li_test_codes(li_test_diags(ok_src), "L_SLICE_EQ_ALLOC")
+  lt_assert(ok.length() == 3 && ok[0].edits.length() == 1 && ok[1].edits.length() == 1 && ok[2].edits.length() == 1, "allowed swaps keep their edits: " + check_result_to_json(ok))
+  lt_assert(
+    ok[0].found == "s.slice(a, b) == t" && ok[0].expected == "s.view(a, b).eq_str(t)" && ok[0].fixit == "compare with `s.view(a, b).eq_str(t)` to avoid allocating a copy",
+    "left slice keeps the direct advice: " + check_result_to_json(ok),
+  )
+  lt_assert(ok[1].found == "t == s.slice(a, b)" && ok[1].expected == "s.view(a, b).eq_str(t)", "right slice after a local keeps the direct advice: " + check_result_to_json(ok))
+  lt_assert(ok[2].found == "v.to_string() != t" && ok[2].expected == "!v.eq_str(t)", "left view keeps the direct advice: " + check_result_to_json(ok))
+}
+
+///|
 test "lint_idioms: L_PUSH_LOOP_EXTEND" {
   let src = "pub fn f(dst : Array[Int], src : Array[Int]) -> Unit {\n  for x in src {\n    dst.push(x)\n  }\n}\n"
   let expected = "pub fn f(dst : Array[Int], src : Array[Int]) -> Unit {\n  dst.extend(src)\n}\n"
@@ -859,6 +905,132 @@ test "lint_idioms: L_PUSH_LOOP_EXTEND" {
   let idx_src = "pub fn ki(a : Array[Int], b : Array[Int], c : Array[Array[Int]]) -> Unit {\n  for _i, x in a { b.push(x) }\n  for i, x in a { b.push(x) }\n  for i, x in a { c[i].push(x) }\n}\n"
   let idx_exp = "pub fn ki(a : Array[Int], b : Array[Int], c : Array[Array[Int]]) -> Unit {\n  b.extend(a)\n  b.extend(a)\n  for i, x in a { c[i].push(x) }\n}\n"
   li_test_fix_idempotent(idx_src, "L_PUSH_LOOP_EXTEND", idx_exp)
+}
+
+///|
+test "lint_idioms: L_PUSH_LOOP_EXTEND diag-only advice binds src first" {
+  // `reset()` / `fill(s)` replace `dst` / `s.xs` before the loop pushes: `dst.extend(src)` would read
+  // the old array first, so the advice binds `src` to a fresh local first, in a block that ends where
+  // the loop did (a `let` in the function's block would keep the array alive to its end).
+  let want = "{ let src = ...; dst.extend(src) }"
+  let fixit = "bind `src` to a fresh local in a block (`{ let src = ...; dst.extend(src) }`) to preserve evaluation order and temporary lifetime before calling `dst.extend(src)`"
+  let reset_src =
+  "pub fn km() -> Int {\n" +
+  "  let mut dst : Array[Int] = [9]\n" +
+  "  let reset = fn() -> Array[Int] { dst = []; [1] }\n" +
+  "  for y in reset() { dst.push(y) }\n" +
+  "  dst.length()\n" +
+  "}\n"
+  let dr = li_test_codes(li_test_diags(reset_src), "L_PUSH_LOOP_EXTEND")
+  lt_assert(dr.length() == 1 && dr[0].edits.length() == 0, "reset() into let mut dst must be diag-only: " + check_result_to_json(dr))
+  lt_assert(dr[0].expected == want && dr[0].fixit == fixit, "reset() advice must bind src first: " + check_result_to_json(dr))
+  lt_assert(dr[0].found == "for x in src { dst.push(x) }", "reset() found: " + check_result_to_json(dr))
+  let fill_src =
+  "struct S { mut xs : Array[Int] }\n" +
+  "fn fill(s : S) -> Array[Int] { s.xs = []; [1] }\n" +
+  "pub fn kf(s : S) -> Int {\n" +
+  "  for y in fill(s) { s.xs.push(y) }\n" +
+  "  s.xs.length()\n" +
+  "}\n"
+  let df = li_test_codes(li_test_diags(fill_src), "L_PUSH_LOOP_EXTEND")
+  lt_assert(df.length() == 1 && df[0].edits.length() == 0, "fill(s) into s.xs must be diag-only: " + check_result_to_json(df))
+  lt_assert(df[0].expected == want && df[0].fixit == fixit, "fill(s) advice must bind src first: " + check_result_to_json(df))
+  lt_assert(df[0].found == "for x in src { dst.push(x) }", "fill(s) found: " + check_result_to_json(df))
+  // A pure `src` keeps the direct advice and its edit.
+  let ok = li_test_codes(li_test_diags("pub fn f(dst : Array[Int], src : Array[Int]) -> Unit {\n  for x in src { dst.push(x) }\n}\n"), "L_PUSH_LOOP_EXTEND")
+  lt_assert(ok.length() == 1 && ok[0].edits.length() == 1, "pure src keeps its edit: " + check_result_to_json(ok))
+  lt_assert(ok[0].expected == "dst.extend(src)" && ok[0].fixit == "replace the loop with `dst.extend(src)`", "pure src keeps the direct advice: " + check_result_to_json(ok))
+}
+
+///|
+fn li_test_dyn_bag() -> String {
+  "pub trait Show {\n  fn show(self : Self) -> String\n}\n" +
+  "impl Show for Int {\n  fn show(self : Int) -> String { self.to_string() }\n}\n" +
+  "struct Bag { xs : Array[dyn Show] }\n" +
+  "fn one() -> Int { 1 }\n"
+}
+
+///|
+test "lint_idioms: L_PUSH_LOOP_EXTEND skips a call's elements that push converts" {
+  // Each `push` boxes an `Int` into `dyn Show`. `[one()]` makes a call, so a match would advise
+  // `{ let src = [one()]; b.xs.extend(src) }`, which passes an `Array[Int]` where `extend` takes `Array[dyn Show]`.
+  let src = li_test_dyn_bag() + "pub fn add(b : Bag) -> Int {\n  for x in [one()] { b.xs.push(x) }\n  b.xs.length()\n}\n"
+  let ds = li_test_codes(li_test_diags(src), "L_PUSH_LOOP_EXTEND")
+  lt_assert(ds.length() == 0, "Array[Int] call pushed into Array[dyn Show] must not trigger: " + check_result_to_json(ds))
+  let bound = li_test_dyn_bag() + "pub fn add(b : Bag) -> Int {\n  { let src = [one()]; b.xs.extend(src) }\n  b.xs.length()\n}\n"
+  let bad = check_source_files("app", ["sample.pion"], [bound]).diagnostics
+  lt_assert(bad.length() == 1 && bad[0].code == "E_TYPE_MISMATCH", "the bound rewrite must not type-check, or this fixture tests nothing: " + check_result_to_json(bad))
+}
+
+///|
+test "lint_idioms: L_PUSH_LOOP_EXTEND needs the same element type on both sides" {
+  // `ints` is pure, so a match would carry the edit `b.xs.extend(ints)`, which does not type-check.
+  let src = li_test_dyn_bag() + "pub fn add(b : Bag, ints : Array[Int]) -> Unit {\n  for x in ints { b.xs.push(x) }\n}\n"
+  let ds = li_test_codes(li_test_diags(src), "L_PUSH_LOOP_EXTEND")
+  let (after, n) = li_test_apply_code(src, "L_PUSH_LOOP_EXTEND")
+  lt_assert(ds.length() == 0 && n == 0 && after == src, "Array[Int] pushed into Array[dyn Show] must not trigger or edit: " + check_result_to_json(ds))
+  let direct = li_test_dyn_bag() + "pub fn add(b : Bag, ints : Array[Int]) -> Unit {\n  b.xs.extend(ints)\n}\n"
+  let bad = check_source_files("app", ["sample.pion"], [direct]).diagnostics
+  lt_assert(bad.length() == 1 && bad[0].code == "E_TYPE_MISMATCH", "the direct rewrite must not type-check, or this fixture tests nothing: " + check_result_to_json(bad))
+  // `Array[dyn Show]` on both sides keeps the rule and its edit.
+  let same = li_test_dyn_bag() + "pub fn add(b : Bag, ys : Array[dyn Show]) -> Unit {\n  for x in ys { b.xs.push(x) }\n}\n"
+  li_test_fix_idempotent(same, "L_PUSH_LOOP_EXTEND", li_test_dyn_bag() + "pub fn add(b : Bag, ys : Array[dyn Show]) -> Unit {\n  b.xs.extend(ys)\n}\n")
+}
+
+///|
+test "lint_idioms: L_PUSH_LOOP_EXTEND stays quiet on an empty dst typed by its first push" {
+  // `let dst = []` takes its element type from the first `push`, so the loop still sees `dst` as
+  // `Array[TError]`: the unresolved guard reports nothing and edits nothing rather than guess.
+  let src = "pub fn f(xs : Array[String]) -> Int {\n  let dst = []\n  for x in xs { dst.push(x) }\n  dst.length()\n}\n"
+  let ds = li_test_codes(li_test_diags(src), "L_PUSH_LOOP_EXTEND")
+  let (after, n) = li_test_apply_code(src, "L_PUSH_LOOP_EXTEND")
+  lt_assert(ds.length() == 0 && n == 0 && after == src, "dst typed by its first push must not trigger or edit: " + check_result_to_json(ds))
+}
+
+///|
+test "lint_idioms: L_PUSH_LOOP_EXTEND skips elements only push keeps dst unique for" {
+  // `push` keeps `dst` uniquely owned for any `Send` element and `extend` only for a pure immutable one:
+  // with `Mutex[Int]` or `T : Send` elements each rewrite loses the unique ownership `move dst` needs.
+  // Lint runs without `T : Send`, so a type parameter nested in `Mutex[Array[T]]` must skip too, under either rewrite.
+  let chk = fn(s : String) -> Array[Diagnostic] { check_source_files("app", ["sample.pion"], [s]).diagnostics }
+  let nested = "pub fn g[T : Send](xs : Array[Mutex[Array[T]]]) -> Unit {\n  let dst : Array[Mutex[Array[T]]] = []\n  for x in xs { dst.push(x) }\n  let _ = Mutex::new(move dst)\n}\n"
+  let cases = [
+    ("pub fn f() -> Unit {\n  let dst : Array[Mutex[Int]] = []\n  for x in [Mutex::new(dst.length())] { dst.push(x) }\n  let _ = Mutex::new(move dst)\n}\n", "[Mutex::new(dst.length())]", "{ let src = [Mutex::new(dst.length())]; dst.extend(src) }"),
+    ("pub fn f(xs : Array[Mutex[Int]]) -> Unit {\n  let dst : Array[Mutex[Int]] = []\n  for x in xs { dst.push(x) }\n  let _ = Mutex::new(move dst)\n}\n", "xs", "dst.extend(xs)"),
+    ("pub fn g[T : Send](xs : Array[T]) -> Unit {\n  let dst : Array[T] = []\n  for x in xs { dst.push(x) }\n  let _ = Mutex::new(move dst)\n}\n", "xs", "dst.extend(xs)"),
+    (nested, "xs", "dst.extend(xs)"),
+    (nested, "xs", "{ let src = xs; dst.extend(src) }"),
+  ]
+  for c in cases {
+    let (src, s, rw) = c
+    let ds = li_test_codes(li_test_diags(src), "L_PUSH_LOOP_EXTEND")
+    let (after, n) = li_test_apply_code(src, "L_PUSH_LOOP_EXTEND")
+    lt_assert(chk(src).length() == 0 && ds.length() == 0 && n == 0 && after == src, "must type-check and not trigger or edit: " + check_result_to_json(ds) + "\n" + src)
+    let bad = chk(src.replace("for x in " + s + " { dst.push(x) }", rw))
+    lt_assert(bad.length() == 1 && bad[0].code == "E_NOT_SEND", "the rewrite must lose `dst`'s unique ownership, or this fixture tests nothing: " + check_result_to_json(bad))
+  }
+}
+
+///|
+test "lint_idioms: L_PUSH_LOOP_EXTEND gives no edit when src mentions dst's root" {
+  // A call whose arguments mention its receiver's root, any `if`/`match` included, leaves that root no
+  // longer uniquely owned: `dst.extend(src)` would lose what `move dst` needs, binding `src` first keeps it.
+  let chk = fn(s : String) -> Array[Diagnostic] { check_source_files("app", ["sample.pion"], [s]).diagnostics }
+  let cases = [
+    ("pub fn edit() -> Unit {\n  let dst = [1]\n  for x in [dst[0]] { dst.push(x) }\n  let _ = Mutex::new(move dst)\n}\n", "[dst[0]]"),
+    ("pub fn pick(c : Bool, xs : Array[Int], ys : Array[Int]) -> Unit {\n  let dst = [1]\n  for x in (if c { xs } else { ys }) { dst.push(x) }\n  let _ = Mutex::new(move dst)\n}\n", "(if c { xs } else { ys })"),
+  ]
+  for c in cases {
+    let (src, s) = c
+    let lp = "for x in " + s + " { dst.push(x) }"
+    let ds = li_test_codes(li_test_diags(src), "L_PUSH_LOOP_EXTEND")
+    lt_assert(chk(src).length() == 0 && ds.length() == 1 && ds[0].edits.length() == 0, "must type-check and be diag-only: " + check_result_to_json(ds) + "\n" + src)
+    lt_assert(ds[0].expected == "{ let src = ...; dst.extend(src) }", "the advice must bind src first: " + check_result_to_json(ds))
+    let direct = chk(src.replace(lp, "dst.extend(" + s + ")"))
+    lt_assert(direct.length() == 1 && direct[0].code == "E_NOT_SEND", "the direct rewrite must lose `dst`'s unique ownership, or this fixture tests nothing: " + check_result_to_json(direct))
+    let bound = src.replace(lp, "{ let src = " + s + "; dst.extend(src) }")
+    lt_assert(chk(bound).length() == 0 && li_test_diags(bound).length() == 0, "the advice must type-check and lint clean: " + check_result_to_json(li_test_diags(bound)) + "\n" + bound)
+  }
 }
 
 ///|

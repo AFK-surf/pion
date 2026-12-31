@@ -2111,9 +2111,11 @@ fn li_check_slice_eq_alloc(ctx : IdiomCtx, e : Expr, op : String, lhs : Expr, rh
     }
   }
   let neg = if op == "!=" { "!" } else { "" }
-  let want = if is_slice { neg + "s.view(a, b).eq_str(t)" } else { neg + "v.eq_str(t)" }
-  let found = if is_slice { "s.slice(a, b) " + op + " t" } else { "v.to_string() " + op + " t" }
-  li_emit(ctx, sp, "L_SLICE_EQ_ALLOC", "`" + found + "` allocates a temporary `String`", want, found, "compare with `" + want + "` to avoid allocating a copy", edit)
+  let base_f = if is_slice { "s.slice(a, b)" } else { "v.to_string()" }
+  let found = if is_left { base_f + " " + op + " t" } else { "t " + op + " " + base_f }
+  let want = if allow_edit { neg + (if is_slice { "s.view(a, b).eq_str(t)" } else { "v.eq_str(t)" }) } else { "t.as_view() " + op + " " + (if is_slice { "s.view(a, b)" } else { "v" }) }
+  let fixit = if allow_edit { "compare with `" + want + "` to avoid allocating a copy" } else { "compare views directly with `" + want + "` to preserve evaluation order and temporary lifetime without allocating a copy" }
+  li_emit(ctx, sp, "L_SLICE_EQ_ALLOC", "`" + found + "` allocates a temporary `String`", want, found, fixit, edit)
 }
 
 ///|
@@ -2128,10 +2130,7 @@ fn li_check_push_loop_extend(
   if elem == "" || elem == "_" || body.length() != 1 {
     return
   }
-  match li_expr_ty(ctx, src) {
-    Some(TArray(_)) => ()
-    _ => return
-  }
+  let src_elem = match li_expr_ty(ctx, src) { Some(TArray(et)) => et; _ => return }
   let (dst, psp) = match body[0] {
     SExpr(EMethodCall(d, "push", pa, psp), _) if pa.length() == 1 =>
     match pa[0] {
@@ -2146,24 +2145,17 @@ fn li_check_push_loop_extend(
   if !li_is_builtin_method(ctx, psp, "push") || !li_is_pure_path(dst) {
     return
   }
-  match li_expr_ty(ctx, dst) {
-    Some(TArray(_)) => ()
-    _ => return
-  }
-  match li_root_ident(dst) {
-    Some(droot) => {
-      if droot == elem || ctx.tc.thread_local_consts.contains(droot) { return }
-      match li_root_ident(src) {
-        Some(sroot) if sroot == droot => return
-        _ => ()
-      }
-    }
-    None => return
-  }
-  let allow_edit = li_expr_is_pure_no_call(ctx, src) || match dst {
-    EIdent(dn, _) => li_is_immut_local(ctx, dn) && !li_expr_mentions(src, dn)
-    _ => false
-  }
+  let dst_elem = match li_expr_ty(ctx, dst) { Some(TArray(et)) => et; _ => return }
+  // `push` may convert each element (`Int` into `dyn Show`), `extend` takes only an array of `dst`'s own element type.
+  if ty_has_unresolved(src_elem) || ty_has_unresolved(dst_elem) || !ty_compat_eq(dst_elem, src_elem) { return }
+  let droot = match li_root_ident(dst) { Some(r) => r; None => return }
+  if droot == elem || ctx.tc.thread_local_consts.contains(droot) { return }
+  match li_root_ident(src) { Some(sroot) if sroot == droot => return; _ => () }
+  // `push` keeps `dst` unique for any `Send` element, `extend` only for a pure immutable one (not `Mutex[Int]`, `T : Send`).
+  // Lint runs without the function's bounds (`tc.cur_send_tparams`): any element type with a type parameter, `Mutex[Array[T]]` included, is skipped.
+  if !ty_is_pure_immut_send(ctx.tc, dst_elem) && (ty_has_tparam(dst_elem) || is_send_ty(ctx.tc, dst_elem, [])) { return }
+  // A call whose arguments mention its receiver's root (any `if`/`match` counts) leaves that root no longer unique.
+  let allow_edit = !uniq_expr_mentions_ident(src, droot) && (li_expr_is_pure_no_call(ctx, src) || match dst { EIdent(dn, _) => li_is_immut_local(ctx, dn); _ => false })
   let mut edit : Option[TextEdit] = None
   if allow_edit {
     match li_get_ft(ctx) {
@@ -2193,16 +2185,9 @@ fn li_check_push_loop_extend(
       None => ()
     }
   }
-  li_emit(
-    ctx,
-    sp,
-    "L_PUSH_LOOP_EXTEND",
-    "loop only pushes each element of an `Array` into another `Array`",
-    "dst.extend(src)",
-    "for x in src { dst.push(x) }",
-    "replace the loop with `dst.extend(src)`",
-    edit,
-  )
+  let want = if allow_edit { "dst.extend(src)" } else { "{ let src = ...; dst.extend(src) }" }
+  let fixit = if allow_edit { "replace the loop with `dst.extend(src)`" } else { "bind `src` to a fresh local in a block (`" + want + "`) to preserve evaluation order and temporary lifetime before calling `dst.extend(src)`" }
+  li_emit(ctx, sp, "L_PUSH_LOOP_EXTEND", "loop only pushes each element of an `Array` into another `Array`", want, "for x in src { dst.push(x) }", fixit, edit)
 }
 
 ///|
