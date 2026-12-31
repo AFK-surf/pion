@@ -20137,3 +20137,58 @@ test "small_leaf_loop_inline_semantics_and_gates" {
   loop_inl_rt_unit(dst2, 99)
   assert_true(dst2[0] == 99 && dst2[1] == 2 && dst2[2] == 3 && dst2[3] == 4, "unit normal exit must run post-loop store")
 }
+
+///|
+test "qbe_try_norm_w_imm and TInt/TUInt immediate ext parity" {
+  // Direct unit checks for qbe_try_norm_w_imm edge cases.
+  assert_eq(qbe_try_norm_w_imm("-1", true), Some("4294967295"))
+  assert_eq(qbe_try_norm_w_imm("-1", false), Some("-1"))
+  assert_eq(qbe_try_norm_w_imm("4294967295", false), Some("-1"))
+  assert_eq(qbe_try_norm_w_imm("4294967295", true), Some("4294967295"))
+  assert_eq(qbe_try_norm_w_imm("-2147483648", true), Some("2147483648"))
+  assert_eq(qbe_try_norm_w_imm("2147483648", false), Some("-2147483648"))
+  assert_eq(qbe_try_norm_w_imm("4294967296", true), Some("0"))
+  assert_eq(qbe_try_norm_w_imm("4294967296", false), Some("0"))
+  assert_eq(qbe_try_norm_w_imm("-9223372036854775808", true), Some("0"))
+  assert_eq(qbe_try_norm_w_imm("-9223372036854775808", false), Some("0"))
+  assert_eq(qbe_try_norm_w_imm("$sym", true), None)
+  assert_eq(qbe_try_norm_w_imm("", true), None)
+  assert_eq(qbe_try_norm_w_imm("-", false), None)
+
+  // Generated SSA must never pass unnormalized -1 for TUInt or 4294967295 for TInt into 64-bit ops.
+  let src =
+    #|let K_NEG : Int = -1
+    #|let K_MAXU : UInt = 0xFFFF_FFFFU
+    #|pub fn f_u_i64() -> Int64 { ((-1).to_uint()).to_int64() }
+    #|pub fn f_u_as_i64() -> Int64 { ((-1) as UInt).to_int64() }
+    #|pub fn f_u_str() -> String { ((-1).to_uint()).to_string() }
+    #|pub fn f_i_i64() -> Int64 { ((0xFFFF_FFFFU).to_int()).to_int64() }
+    #|pub fn f_i_as_i64() -> Int64 { ((0xFFFF_FFFFU) as Int).to_int64() }
+    #|pub fn f_ku() -> Int64 { (K_NEG.to_uint()).to_int64() }
+    #|pub fn f_ki() -> Int64 { (K_MAXU.to_int()).to_int64() }
+    #|
+  let cr = check_source_files_full("int_uint_imm_ext", ["int_uint_imm_ext.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "").ssa
+  assert_true(ssa.contains("ret 4294967295"), "expected zero-extended 4294967295 return:\n" + ssa)
+  assert_true(ssa.contains("call $pion_int_to_str(l 4294967295)"), "expected normalized UInt arg to pion_int_to_str:\n" + ssa)
+  assert_true(!ssa.contains("call $pion_int_to_str(l -1)"), "must not pass -1 for (-1).to_uint().to_string():\n" + ssa)
+  assert_true(ssa.contains("ret -1"), "expected sign-extended -1 return:\n" + ssa)
+
+  // Runtime self-host parity checks.
+  let u1 : UInt = (-1).to_uint()
+  let u2 : UInt = (-1) as UInt
+  let i1 : Int = (0xFFFF_FFFFU).to_int()
+  let i2 : Int = (0xFFFF_FFFFU) as Int
+  assert_eq(u1.to_int64(), 4294967295L)
+  assert_eq(u1.to_uint64(), 4294967295UL)
+  assert_eq(u1.to_string(), "4294967295")
+  assert_eq(u2.to_int64(), 4294967295L)
+  assert_eq(u2.to_string(), "4294967295")
+  assert_eq(i1.to_int64(), -1L)
+  assert_eq(i1.to_string(), "-1")
+  assert_eq(i2.to_int64(), -1L)
+  assert_eq(i2.to_string(), "-1")
+  assert_eq((0x1_0000_0000L).to_int().to_int64(), 0L)
+  assert_eq(((-1L) as UInt).to_int64(), 4294967295L)
+}
