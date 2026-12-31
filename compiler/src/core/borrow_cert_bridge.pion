@@ -697,7 +697,7 @@ fn borrow_cert_stmt_drops_root(
   while i < root_vars.length() {
     let r = root_vars[i]
     let r_last = pir_block_last_mention_cached(stmts, borrow_idx + 1, tail, r, mention_cache)
-    if pe.noescape_local_aggs.contains(r) && k > r_last {
+    if pe.noescape_local_aggs.contains(r) && !(pe.slot_tys.get(r) is Some(TArray(_))) && k > r_last {
       return true
     }
     let is_outer_eph = pe.ephemeral_borrows.contains(r) &&
@@ -771,7 +771,7 @@ fn borrow_cert_walk_path(
         if !defs.contains(owner) && !pe.mut_vars.contains(owner) {
           return OuterOwned(owner_id)
         }
-      } else if pir_is_pinned_owner(pe, owner) && !pe.noescape_local_aggs.contains(owner) {
+      } else if pir_is_pinned_owner(pe, owner) && (!pe.noescape_local_aggs.contains(owner) || (pe.slot_tys.get(owner) is Some(TArray(_)))) {
         return LocalOwned(owner_id, pin_end_excl)
       }
       let owner_last = pir_block_last_mention_cached(stmts, borrow_idx + 1, tail, owner, mention_cache)
@@ -908,8 +908,27 @@ fn borrow_cert_build_query_span(
   )
   let steps : Array[BorrowCertStep] = []
   let use_budget : Array[Int] = [BORROW_OI_MAX_TU_NODES]
-  let mut k = start_idx
+  let fresh_arr = match (kind, elem_ty_opt, path_expr) {
+    (ArrElemObj(_), Some(ety), LVar(an, _)) if pe.noescape_local_aggs.contains("@" + an) => (an, borrow_oi_tn(g, ety))
+    _ => ("", "")
+  }
   let span_ok = end_excl >= start_idx && end_excl - start_idx <= BORROW_OI_MAX_REGION_STMTS
+  let mut use_fresh_eff = false
+  if span_ok && fresh_arr.0.length() > 0 {
+    let mut fk = start_idx
+    while fk < end_excl {
+      if fk < stmts_len {
+        let es = borrow_oi_stmt_eff_cached(g, pe.lg, stmts, fk, eff_cache)
+        if borrow_oi_is_top(es) || borrow_oi_set_hits(es, ["A:" + fresh_arr.1]) {
+          use_fresh_eff = true
+          break
+        }
+      }
+      fk = fk + 1
+    }
+  }
+  let fresh_budget : Array[Int] = [BORROW_OI_MAX_TU_NODES]
+  let mut k = start_idx
   if span_ok {
     while k < end_excl {
       if k < stmts_len {
@@ -923,7 +942,13 @@ fn borrow_cert_build_query_span(
             }
           _ => ()
         }
-        let eff_strs = borrow_oi_stmt_eff_cached(g, pe.lg, stmts, k, eff_cache)
+        let eff_strs = if use_fresh_eff {
+          let de : Array[String] = []
+          let _ = bo_fresh_arr_stmts_ok(g, pe.lg, stmts, k, k + 1, None, fresh_arr.0, fresh_arr.1, tmp, de, fresh_budget)
+          de
+        } else {
+          borrow_oi_stmt_eff_cached(g, pe.lg, stmts, k, eff_cache)
+        }
         let effs = borrow_cert_proj_effs(eff_strs, ids, watched_field_names)
         let early = borrow_cert_stmt_drops_root(pe, stmts, i, tail, mention_cache, def_cache, root_vars, k)
         steps.push(borrow_cert_step(k, cov, rebind, mut_use, early, esc, effs))
@@ -932,7 +957,11 @@ fn borrow_cert_build_query_span(
           Some(te) => {
             let esc = if borrow_oi_cap_expr(te, tmp) { BorrowCertEscape::Unretained } else { NoEscape }
             let eff_strs : Array[String] = []
-            borrow_oi_expr_eff(g, te, eff_strs)
+            if use_fresh_eff {
+              if l_expr_mentions(te, tmp) || l_expr_mentions(te, fresh_arr.0) { borrow_oi_set_top(eff_strs) }
+            } else {
+              borrow_oi_expr_eff(g, te, eff_strs)
+            }
             let effs = borrow_cert_proj_effs(eff_strs, ids, watched_field_names)
             let early = borrow_cert_stmt_drops_root(pe, stmts, i, tail, mention_cache, def_cache, root_vars, k)
             steps.push(borrow_cert_step(k, Complete, false, false, early, esc, effs))
