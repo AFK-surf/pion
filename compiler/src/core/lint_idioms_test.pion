@@ -349,6 +349,19 @@ test "lint_idioms: L_SELF_COMPARISON and exemptions" {
   let dtest = "test \"eq\" {\n  let x = 1\n  let _ = x == x\n  let _ = (x > 0) || (x > 0)\n}\n"
   let dds = li_test_codes(li_test_diags(dtest), "L_SELF_COMPARISON")
   lt_assert(dds.length() == 1, "DTest must exempt eq/ord only: " + check_result_to_json(dds))
+
+  // Duplicate literal comparisons in || / && chains (also active in test files, matching && / ||).
+  let dup_src =
+  "fn tick() -> Bool { false }\n" +
+  "pub fn d1(s : String) -> Bool { s == \"log\" || s == \"sin\" || s == \"log\" }\n" +
+  "pub fn d2(s : String) -> Bool { s != \"a\" && s != \"b\" && s != \"a\" }\n" +
+  "pub fn d3(x : Int) -> Bool { x == 1 || 1 == x }\n" +
+  "pub fn d4(s : String) -> Bool { s == \"a\" || s == \"a\" }\n" +
+  "pub fn ok1(s : String) -> Bool { s == \"a\" || s == \"b\" }\n" +
+  "pub fn ok2(s : String) -> Bool { s == \"a\" || tick() || s == \"a\" }\n"
+  let dup_ds = li_test_codes(li_test_diags(dup_src), "L_SELF_COMPARISON")
+  lt_assert(dup_ds.length() == 4 && dup_ds[0].edits.length() == 0, "expected 4 dup-literal L_SELF_COMPARISON diags (no double report on d4): " + check_result_to_json(dup_ds))
+  lt_assert(li_test_codes(li_test_diags(dup_src, file="dup_test.pion"), "L_SELF_COMPARISON").length() == 4, "test file must keep dup-literal L_SELF_COMPARISON on &&/||")
 }
 
 ///|
@@ -638,14 +651,14 @@ test "lint_idioms: L_PUSH_LOOP_EXTEND" {
 test "lint_idioms: L_INDEX_OF_CONTAINS" {
   let src =
   "pub fn f(s : String, sub : String, arr : Array[Int], x : Int) -> Bool {\n" +
-  "  (s.index_of(sub) >= 0) && (s.index_of(sub) != -1) && (0 <= s.index_of(sub)) && (-1 != s.index_of(sub)) &&\n" +
-  "  (s.index_of(sub) < 0) && (s.index_of(sub) == -1) && (0 > s.index_of(sub)) && (-1 == s.index_of(sub)) &&\n" +
+  "  (s.index_of(sub) >= 0) && (s.index_of(sub) != -1) && (s.index_of(sub) > -1) && (0 <= s.index_of(sub)) && (-1 != s.index_of(sub)) && (-1 < s.index_of(sub)) &&\n" +
+  "  (s.index_of(sub) < 0) && (s.index_of(sub) == -1) && (s.index_of(sub) <= -1) && (0 > s.index_of(sub)) && (-1 == s.index_of(sub)) && (-1 >= s.index_of(sub)) &&\n" +
   "  arr.index_of(x).is_some() && arr.index_of(x).is_none()\n" +
   "}\n"
   let expected =
   "pub fn f(s : String, sub : String, arr : Array[Int], x : Int) -> Bool {\n" +
-  "  (s.contains(sub)) && (s.contains(sub)) && (s.contains(sub)) && (s.contains(sub)) &&\n" +
-  "  (!s.contains(sub)) && (!s.contains(sub)) && (!s.contains(sub)) && (!s.contains(sub)) &&\n" +
+  "  (s.contains(sub)) && (s.contains(sub)) && (s.contains(sub)) && (s.contains(sub)) && (s.contains(sub)) && (s.contains(sub)) &&\n" +
+  "  (!s.contains(sub)) && (!s.contains(sub)) && (!s.contains(sub)) && (!s.contains(sub)) && (!s.contains(sub)) && (!s.contains(sub)) &&\n" +
   "  arr.contains(x) && !arr.contains(x)\n" +
   "}\n"
   li_test_fix_idempotent(src, "L_INDEX_OF_CONTAINS", expected)
@@ -957,6 +970,17 @@ test "lint_idioms: L_TO_BYTES_ALLOC" {
   let cmt = "pub fn h(s : String) -> Int {\n  s.to_bytes() // c\n  .length()\n}\n"
   let dsc = li_test_codes(li_test_diags(cmt), "L_TO_BYTES_ALLOC")
   lt_assert(dsc.length() == 1 && dsc[0].edits.length() == 0, "commented chain must be diag-only: " + check_result_to_json(dsc))
+
+  // StrView / BytesView / ImmBytesView size queries avoid copying too.
+  let views_src =
+  "pub fn vs(sv : StrView, bv : BytesView, ibv : ImmBytesView) -> (Int, Bool, Int, Bool, Int, Bool) {\n" +
+  "  (sv.to_string().length(), sv.to_string().is_empty(), bv.to_bytes().length(), bv.to_bytes().is_empty(), ibv.to_bytes().length(), ibv.to_bytes().is_empty())\n" +
+  "}\n"
+  let views_exp =
+  "pub fn vs(sv : StrView, bv : BytesView, ibv : ImmBytesView) -> (Int, Bool, Int, Bool, Int, Bool) {\n" +
+  "  (sv.length(), sv.is_empty(), bv.length(), bv.is_empty(), ibv.length(), ibv.is_empty())\n" +
+  "}\n"
+  li_test_fix_idempotent(views_src, "L_TO_BYTES_ALLOC", views_exp)
 }
 
 ///|
@@ -1023,5 +1047,27 @@ test "lint_idioms: negative int patterns and raw line strings" {
     "fn idb(b : Bool) -> Bool { b }\npub fn no_sp(s : String) -> Bool { idb(0 <= s.index_of(\"x\")) }\n",
     "L_INDEX_OF_CONTAINS",
     "fn idb(b : Bool) -> Bool { b }\npub fn no_sp(s : String) -> Bool { idb(s.contains(\"x\")) }\n",
+  )
+
+  // Shared lexical boundary guard prevents token gluing across all rules.
+  li_test_fix_idempotent(
+    "pub fn g1(x : Bool, returnx : Bool) -> Bool { let _ = returnx; return!!x }\n",
+    "L_DOUBLE_NEGATION",
+    "pub fn g1(x : Bool, returnx : Bool) -> Bool { let _ = returnx; return x }\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn g2(x : Bool, returnx : Bool) -> Bool { let _ = returnx; return!x == false }\n",
+    "L_BOOL_COMPARISON",
+    "pub fn g2(x : Bool, returnx : Bool) -> Bool { let _ = returnx; return x }\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn g3(s : String, returns : String) -> Bool { let _ = returns; return\"a\" == s.slice(0, 1) }\n",
+    "L_SLICE_EQ_ALLOC",
+    "pub fn g3(s : String, returns : String) -> Bool { let _ = returns; return s.view(0, 1).eq_str(\"a\") }\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn g4(a : Int, b : Int) -> Bool { return!(a < b) == false }\n",
+    "L_BOOL_COMPARISON",
+    "pub fn g4(a : Int, b : Int) -> Bool { return(a < b) }\n",
   )
 }

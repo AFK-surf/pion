@@ -2982,4 +2982,51 @@ src = pathlib.Path(sys.argv[3]).read_text()
 assert "a.contains(a.contains(a.contains(a.contains(b))))" in src, src
 PYEOF
 
+# Wave 5: lexical boundary guard prevents silent token-glue miscompilation (before/after native run).
+W5_DIR="$TMP_DIR/w5_glue"
+mkdir -p "$W5_DIR/src"
+wf > "$W5_DIR/pion.toml" <<'EOF'
+[package]
+name = "w5_glue"
+version = "0.1.0"
+EOF
+wf > "$W5_DIR/src/main.pion" <<'EOF'
+pub fn f1(x : Bool, returnx : Bool) -> Bool {
+  let _ = returnx
+  return!!x
+}
+
+pub fn f2(x : Bool, returnx : Bool) -> Bool {
+  let _ = returnx
+  return!x == false
+}
+
+pub fn f3(s : String, returns : String) -> Bool {
+  let _ = returns
+  return"a" == s.slice(0, 1)
+}
+
+pub fn f4(a : Int, b : Int) -> Bool {
+  return!(a < b) == false
+}
+
+pub fn main(world : World) -> Int {
+  let ok = f1(true, false) && f2(true, false) && f3("a", "b") && f4(1, 2)
+  io_println(world, ok.to_string())
+  if ok { 0 } else { 1 }
+}
+EOF
+W5_BEFORE="$("$PIONC" run "$W5_DIR")"
+[ "$W5_BEFORE" = "true" ] || { echo "FAIL: W5 before expected true, got '$W5_BEFORE'" >&2; exit 1; }
+W5_F1="$("$PIONC" lint --fix --json "$W5_DIR")"
+W5_F2="$("$PIONC" lint --fix --json "$W5_DIR")"
+python3 -S - "$W5_F1" "$W5_F2" <<'PYEOF'
+import json, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert f1.get("ok") is True and f1.get("fixed", 0) >= 4 and f1.get("diagnostics") == [], f"W5 f1 unexpected: {f1}"
+assert f2.get("ok") is True and f2.get("fixed") == 0 and f2.get("diagnostics") == [], f"W5 f2 not idempotent: {f2}"
+PYEOF
+W5_AFTER="$("$PIONC" run "$W5_DIR")"
+[ "$W5_AFTER" = "true" ] || { echo "FAIL: W5 after expected true, got '$W5_AFTER'" >&2; exit 1; }
+
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"
