@@ -3029,4 +3029,77 @@ PYEOF
 W5_AFTER="$("$PIONC" run "$W5_DIR")"
 [ "$W5_AFTER" = "true" ] || { echo "FAIL: W5 after expected true, got '$W5_AFTER'" >&2; exit 1; }
 
+# Wave 6: native compile+run equivalence for Map snapshot safety & `if let ... = { opt } { ... } else {}`.
+W6_DIR="$TMP_DIR/w6_snap"
+mkdir -p "$W6_DIR/src"
+wf > "$W6_DIR/pion.toml" <<'EOF'
+[package]
+name = "w6_snap"
+version = "0.1.0"
+EOF
+wf > "$W6_DIR/src/main.pion" <<'EOF'
+#thread_local
+let STORE : Map[String, Int] = Map([])
+#thread_local
+let KEY : String = put()
+
+fn put() -> String {
+  STORE.set("k", 1)
+  "k"
+}
+
+fn insert_no_mut(m : Map[String, Int]) -> String {
+  m.set("k", 1)
+  "k"
+}
+
+pub fn check_empty_else(world : World, opt : Option[Int]) -> Unit {
+  if let Some(_) = { opt } {
+    io_println(world, "then")
+  } else {}
+  {
+    io_println(world, "after")
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let m1 : Map[String, Int] = Map([])
+  let r1 = m1.keys().contains(insert_no_mut(m1))
+  let m2 : Map[String, Int] = Map([])
+  let r2 = m2.keys().index_of(insert_no_mut(m2)).is_some()
+  let r3 = STORE.keys().contains(KEY)
+  io_println(world, r1.to_string() + "," + r2.to_string() + "," + r3.to_string())
+  check_empty_else(world, Some(1))
+  0
+}
+EOF
+W6_BEFORE="$("$PIONC" run "$W6_DIR")"
+W6_WANT="false,false,false
+then
+after"
+[ "$W6_BEFORE" = "$W6_WANT" ] || { echo "FAIL: W6 before mismatch: '$W6_BEFORE'" >&2; exit 1; }
+set +e
+W6_F1="$("$PIONC" lint --fix --json "$W6_DIR")"
+W6_RC1=$?
+W6_F2="$("$PIONC" lint --fix --json "$W6_DIR")"
+W6_RC2=$?
+set -e
+[ "$W6_RC1" -eq 1 ] || { echo "FAIL: W6 f1 expected rc 1 (diag-only map snapshot remaining), got $W6_RC1: $W6_F1" >&2; exit 1; }
+[ "$W6_RC2" -eq 1 ] || { echo "FAIL: W6 f2 expected rc 1 (diag-only map snapshot remaining), got $W6_RC2: $W6_F2" >&2; exit 1; }
+python3 -S - "$W6_F1" "$W6_F2" "$W6_DIR/src/main.pion" <<'PYEOF'
+import json, pathlib, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert f1.get("fixed", 0) >= 2, f"W6 f1 expected fixes (empty else + index_of): {f1}"
+assert f2.get("fixed") == 0, f"W6 f2 must stop with 0 further fixes: {f2}"
+rem = f2.get("diagnostics", [])
+assert len(rem) == 3 and all(d.get("code") == "L_MAP_KEYS_LENGTH" and not d.get("edits") for d in rem), f"W6 unexpected remaining diags: {rem}"
+src = pathlib.Path(sys.argv[3]).read_text()
+assert "m1.keys().contains(insert_no_mut(m1))" in src, src
+assert "m2.keys().contains(insert_no_mut(m2))" in src, src
+assert "STORE.keys().contains(KEY)" in src, src
+assert "else {}" not in src, src
+PYEOF
+W6_AFTER="$("$PIONC" run "$W6_DIR")"
+[ "$W6_AFTER" = "$W6_WANT" ] || { echo "FAIL: W6 after mismatch: '$W6_AFTER'" >&2; exit 1; }
+
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

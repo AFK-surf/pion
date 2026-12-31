@@ -523,6 +523,15 @@ fn li_bind_pat(ctx : IdiomCtx, p : Pattern) -> Unit {
 }
 
 ///|
+fn li_bind_cond_is(ctx : IdiomCtx, e : Expr) -> Unit {
+  match e {
+    EIs(_, pat, _) => li_bind_pat(ctx, pat)
+    EBinary("&&", l, r, _) => { li_bind_cond_is(ctx, l); li_bind_cond_is(ctx, r) }
+    _ => ()
+  }
+}
+
+///|
 fn li_ty_expr_eq(a : TypeExpr, b : TypeExpr) -> Bool {
   match (a, b) {
     (TyMissing(_), TyMissing(_)) => true
@@ -912,41 +921,19 @@ fn li_check_empty_else(
       let mut edit : Option[TextEdit] = None
       match li_get_ft(ctx) {
         Some(ft) => {
-          let (cs, ce, _) = qt_expr_tok_range(ft, cond)
-          let (_, wce) = qt_wrap_parens(ft, cs, ce)
           let max_real = ft.tokens.length() - 2
-          let mut lb = if wce >= 0 { wce + 1 } else { -1 }
-          while lb >= 0 && lb <= max_real {
-            match ft.tokens[lb].kind {
-              LBrace => break
-              _ => lb = lb + 1
-            }
-          }
-          if lb >= 0 && lb <= max_real && ft.match_close[lb] > lb {
-            let then_close = ft.match_close[lb]
-            let else_ti = qt_tok_at_span(ft, esp)
-            if else_ti > then_close && else_ti <= max_real {
-              let else_open = {
-                let mut k = else_ti
-                if !(ft.tokens[k].kind is LBrace) {
-                  let mut found = -1
-                  while k <= max_real {
-                    if ft.tokens[k].kind is LBrace { found = k; break }
-                    k = k + 1
-                  }
-                  found
-                } else {
-                  k
-                }
-              }
-              if else_open > then_close && ft.match_close[else_open] == else_open + 1 {
-                let else_close = else_open + 1
-                if !li_has_comment(ft, then_close, else_close) {
-                  let lo = lint_offset_to_line_col(ft.line_offsets, ft.ends[then_close])
-                  let hi = lint_offset_to_line_col(ft.line_offsets, ft.ends[else_close])
-                  edit = Some(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, "", "machine"))
-                }
-              }
+          let else_open = qt_tok_at_span(ft, esp)
+          if else_open >= 2 && else_open <= max_real &&
+          (ft.tokens[else_open].kind is LBrace) &&
+          ft.match_close[else_open] == else_open + 1 &&
+          (ft.tokens[else_open - 1].kind is KwElse) &&
+          (ft.tokens[else_open - 2].kind is RBrace) {
+            let then_close = else_open - 2
+            let else_close = else_open + 1
+            if !li_has_comment(ft, then_close, else_close) && !li_has_line_str(ft, then_close, else_close) {
+              let lo = lint_offset_to_line_col(ft.line_offsets, ft.ends[then_close])
+              let hi = lint_offset_to_line_col(ft.line_offsets, ft.ends[else_close])
+              edit = Some(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, "", "machine"))
             }
           }
         }
@@ -993,6 +980,41 @@ fn li_cond_binds_ident(e : Expr) -> Bool {
 }
 
 ///|
+fn li_expr_has_closure(e : Expr) -> Bool {
+  match e {
+    EClosure(_, _, _, _) => true
+    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => li_expr_has_closure(x)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => li_expr_has_closure(l) || li_expr_has_closure(r)
+    ECall(c, xs, _) | EMethodCall(c, _, xs, _) => { if li_expr_has_closure(c) { return true }; for x in xs { if li_expr_has_closure(x) { return true } }; false }
+    EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) | EDotVariant(_, xs, _) => { for x in xs { if li_expr_has_closure(x) { return true } }; false }
+    EStructLit(_, bo, fs, _) => { match bo { Some(b) if li_expr_has_closure(b) => return true; _ => () }; for f in fs { if li_expr_has_closure(f.value) { return true } }; false }
+    EBlock(ss, _) => li_stmts_has_closure(ss)
+    EIf(c, ts, eo, _) => li_expr_has_closure(c) || li_stmts_has_closure(ts) || (match eo { Some(ee) => li_expr_has_closure(ee); None => false })
+    EMatch(s, arms, _) => { if li_expr_has_closure(s) { return true }; for a in arms { if (match a.guard_expr { Some(g) => li_expr_has_closure(g); None => false }) || li_expr_has_closure(a.body) { return true } }; false }
+    _ => false
+  }
+}
+
+///|
+fn li_stmts_has_closure(ss : Array[Stmt]) -> Bool {
+  for s in ss {
+    let hit = match s {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(_, _, _, x, _) | SLetTuple(_, _, x, _) | SExpr(x, _) | SReturn(Some(x), _) => li_expr_has_closure(x)
+      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) => li_expr_has_closure(l) || li_expr_has_closure(r)
+      SGuard(c, b, _) | SWhile(c, b, _) => li_expr_has_closure(c) || li_stmts_has_closure(b)
+      SBenchLoop(b, _) => li_stmts_has_closure(b)
+      SFor(i, c, st, b, _) => li_stmts_has_closure([i, st]) || li_expr_has_closure(c) || li_stmts_has_closure(b)
+      SForRange(_, a, b, _, bd, _) => li_expr_has_closure(a) || li_expr_has_closure(b) || li_stmts_has_closure(bd)
+      SForIn(_, _, it, bd, _) => li_expr_has_closure(it) || li_stmts_has_closure(bd)
+      _ => false
+    }
+    if hit { return true }
+  }
+  false
+}
+
+///|
 fn li_check_identical_branches(
   ctx : IdiomCtx,
   cond : Expr,
@@ -1005,8 +1027,11 @@ fn li_check_identical_branches(
     match else_opt {
       Some(else_e) => {
         let else_stmts = match else_e { EBlock(es, _) => es; other => [SExpr(other, expr_span(other))] }
-        if li_stmts_eq(then_stmts, else_stmts) {
-          li_emit(ctx, sp, "L_IDENTICAL_BRANCHES", "both branches of this `if` are identical", "distinct branches or unconditional code", "identical `then` and `else` bodies", "simplify to the common body or fix the duplicated branch", None)
+        if li_stmts_eq(then_stmts, else_stmts) && !li_stmts_has_closure(then_stmts) {
+          let pure_c = li_expr_is_pure_no_call(ctx, cond)
+          let msg = if pure_c { "both branches of this `if` are identical" } else { "if and else branches are identical; evaluate the condition for its side effects and simplify to the common body" }
+          let fix = if pure_c { "simplify to the common body or fix the duplicated branch" } else { "keep the condition evaluation for its side effects, then run the common body once" }
+          li_emit(ctx, sp, "L_IDENTICAL_BRANCHES", msg, "distinct branches or unconditional code", "identical `then` and `else` bodies", fix, None)
         }
       }
       None => ()
@@ -1646,19 +1671,25 @@ fn li_check_to_bytes_alloc(
     }
   } else if m == "length" || m == "is_empty" {
     match obj {
-      EMethodCall(s, "to_bytes", tb_args, tb_sp) if tb_args.length() == 0 && (li_is_string(ctx, s) || match li_expr_ty(ctx, s) { Some(TBytesView) | Some(TImmBytesView) => true; _ => false }) =>
-      if li_is_builtin_method(ctx, tb_sp, "to_bytes") && li_is_builtin_method(ctx, sp, m) {
-        let is_str = li_is_string(ctx, s)
-        let label = if is_str { "s" } else { "v" }
-        let msg = if is_str { "`s.to_bytes()." + m + "()` copies the string just to query its size" } else { "`v.to_bytes()." + m + "()` copies the byte view just to query its size" }
-        let fix = if is_str { "call `." + m + "()` directly on the `String`" } else { "call `." + m + "()` directly on the byte view" }
-        let edit = li_delete_zero_arg_chain_edit(ctx, tb_sp, "to_bytes", sp, m)
-        li_emit(ctx, tb_sp, "L_TO_BYTES_ALLOC", msg, label + "." + m + "()", label + ".to_bytes()." + m + "()", fix, edit)
-      }
-      EMethodCall(sv, "to_string", ts_args, ts_sp) if ts_args.length() == 0 && (li_expr_ty(ctx, sv) is Some(TStrView)) =>
-      if li_is_builtin_method(ctx, ts_sp, "to_string") && li_is_builtin_method(ctx, sp, m) {
-        let edit = li_delete_zero_arg_chain_edit(ctx, ts_sp, "to_string", sp, m)
-        li_emit(ctx, ts_sp, "L_TO_BYTES_ALLOC", "`v.to_string()." + m + "()` allocates a `String` just to query the view size", "v." + m + "()", "v.to_string()." + m + "()", "call `." + m + "()` directly on the `StrView`", edit)
+      EMethodCall(inner, conv, cargs, csp) if cargs.length() == 0 && (conv == "to_bytes" || conv == "to_string") =>
+      if li_is_builtin_method(ctx, csp, conv) && li_is_builtin_method(ctx, sp, m) {
+        let label = match (conv, li_expr_ty(ctx, inner)) {
+          ("to_bytes", Some(TString)) => "String"
+          ("to_bytes", Some(TStringBuilder)) => "StringBuilder"
+          ("to_bytes", Some(TImmBytes)) => "ImmBytes"
+          ("to_bytes", Some(TBytesView)) => "BytesView"
+          ("to_bytes", Some(TImmBytesView)) => "ImmBytesView"
+          ("to_string", Some(TStrView)) => "StrView"
+          ("to_string", Some(TBytes)) => "Bytes"
+          ("to_string", Some(TImmBytes)) => "ImmBytes"
+          ("to_string", Some(TBytesView)) => "BytesView"
+          ("to_string", Some(TImmBytesView)) => "ImmBytesView"
+          _ => ""
+        }
+        if label.length() > 0 {
+          let edit = li_delete_zero_arg_chain_edit(ctx, csp, conv, sp, m)
+          li_emit(ctx, csp, "L_TO_BYTES_ALLOC", "`x." + conv + "()." + m + "()` copies the `" + label + "` just to query its size", "x." + m + "()", "x." + conv + "()." + m + "()", "call `." + m + "()` directly on the `" + label + "`", edit)
+        }
       }
       _ => ()
     }
@@ -2524,6 +2555,7 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
       li_check_map_contains_then_get(ctx, cond, then_stmts, else_opt, sp)
       li_walk_expr(ctx, cond, false, false)
       li_push_scope(ctx)
+      li_bind_cond_is(ctx, cond)
       li_walk_stmts(ctx, then_stmts)
       li_pop_scope(ctx)
       match else_opt {
@@ -2598,6 +2630,7 @@ fn li_walk_stmts(ctx : IdiomCtx, ss : Array[Stmt]) -> Unit {
         li_push_scope(ctx)
         li_walk_stmts(ctx, eb)
         li_pop_scope(ctx)
+        li_bind_cond_is(ctx, c)
       }
       SWhile(c, b, _) => {
         li_walk_expr(ctx, c, false, false)
