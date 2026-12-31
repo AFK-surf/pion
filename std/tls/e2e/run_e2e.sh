@@ -1707,7 +1707,8 @@ ios_link() {
     echo "NOTE: $SDK SDK not installed; skipping the $T std/tls link check"
     return 0
   fi
-  PION_CACHE_DIR="$work/cas" "$PIONC" build --target "$T" -o "$work/tls_e2e_$T" "$HERE"
+  # Reuse the outer PION_CACHE_DIR warmed by the host build (object keys include target).
+  "$PIONC" build --target "$T" -o "$work/tls_e2e_$T" "$HERE"
   PLAT="$(xcrun vtool -show-build "$work/tls_e2e_$T" | awk '$1 == "platform" { print $2; exit }')"
   if [ "$PLAT" != "$WANT" ]; then
     echo "FAIL: std/tls e2e for $T is platform '$PLAT', expected $WANT" >&2
@@ -1724,7 +1725,8 @@ ios_link() {
 
 android_link() {
   T=$1
-  PION_CACHE_DIR="$work/cas" "$PIONC" build --target "$T" -o "$work/tls_e2e_$T" "$HERE"
+  # Reuse the outer PION_CACHE_DIR warmed by the host build (object keys include target).
+  "$PIONC" build --target "$T" -o "$work/tls_e2e_$T" "$HERE"
   if [ ! -s "$work/tls_e2e_$T" ]; then
     echo "FAIL: std/tls binary empty for $T" >&2
     exit 1
