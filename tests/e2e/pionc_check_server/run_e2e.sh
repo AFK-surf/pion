@@ -1724,8 +1724,11 @@ if hasattr(os, "geteuid") and os.geteuid() != 0:
         sr4_e = start_srv(r4_ws, os.path.join(root, "cas_r4_ext"))
         r_e0 = rpc(sr4_e, {"id": "e0", "include_tests": True})
         r_e1 = rpc(sr4_e, {"id": "e1", "include_tests": True, "full_replace": True, "files": {"app/src/lib.pion": 'import "ext1" as e\npub fn a() -> Int { e::e() }\n'}})
-        assert (r_e0["ok"], norm_obj(r_e0["diagnostics"], r4_ws)) == (c_eok, c_ediags), (r_e0, c_ediags)
-        assert (r_e1["ok"], norm_obj(r_e1["diagnostics"], r4_ws)) == (c_eok, c_ediags), (r_e1, c_ediags)
+        c_ediags_n = c_ediags.replace(os.path.realpath(r4_ext), "<EXT>").replace(r4_ext, "<EXT>")
+        r_e0_n = norm_obj(r_e0["diagnostics"], r4_ws).replace(os.path.realpath(r4_ext), "<EXT>").replace(r4_ext, "<EXT>")
+        r_e1_n = norm_obj(r_e1["diagnostics"], r4_ws).replace(os.path.realpath(r4_ext), "<EXT>").replace(r4_ext, "<EXT>")
+        assert (r_e0["ok"], r_e0_n) == (c_eok, c_ediags_n), (r_e0, c_ediags)
+        assert (r_e1["ok"], r_e1_n) == (c_eok, c_ediags_n), (r_e1, c_ediags)
         assert any(d["code"] == "E_INTERNAL_STUB" for d in r_e1["diagnostics"]), r_e1
         stop_srv(sr4_e)
     finally:
@@ -1780,6 +1783,101 @@ for inc in (False, True):
     bp_traces = parse_ws_traces(sr3_5.stderr.read())
     assert len(bp_traces) == 12 and all(t["checked_pkgs"] >= 2 for t in bp_traces[2:11]) and bp_traces[-1]["checked_pkgs"] == 0 and bp_traces[-1]["parse_calls"] == 0, (inc, bp_traces)
 print("  R3 P2-1 pinned baseline retained after sig-keep + 9 export edits (prod+test, checked_pkgs=0): OK")
+
+# Incremental whole-workspace reload (0-change cache keep, same-len overwrite,
+# sig propagation, add/delete .pion, nested subpkg & manifest edit, corrupt manifest atomic fallback,
+# glob members & pion.lock, byte-for-byte parity with cold `pionc check --workspace --json`).
+inc_ws = os.path.join(root, "inc_reload_ws")
+wf(os.path.join(inc_ws, "pion.toml"), '[workspace]\nmembers = ["core", "mid", "leaf"]\n')
+wf(os.path.join(inc_ws, "core", "pion.toml"), '[package]\nname = "core"\nversion = "0.1.0"\n')
+core_v0 = "pub fn k(x : Int) -> Int {\n  x + 10\n}\n"
+wf(os.path.join(inc_ws, "core", "src", "lib.pion"), core_v0)
+wf(os.path.join(inc_ws, "mid", "pion.toml"), '[package]\nname = "mid"\nversion = "0.1.0"\n\n[dependencies]\ncore = { path = "../core" }\n')
+wf(os.path.join(inc_ws, "mid", "src", "lib.pion"), 'import "core" as c\npub fn m(x : Int) -> Int { c::k(x) + 1 }\n')
+wf(os.path.join(inc_ws, "leaf", "pion.toml"), '[package]\nname = "leaf"\nversion = "0.1.0"\n\n[dependencies]\nmid = { path = "../mid" }\n')
+wf(os.path.join(inc_ws, "leaf", "src", "lib.pion"), 'import "mid" as m\npub fn l(x : Int) -> Int { m::m(x) + 2 }\n')
+
+s_inc = start_srv(inc_ws, os.path.join(root, "cas_inc_reload"), trace=True)
+def inc_check_parity(tag):
+    r = rpc(s_inc, {"id": tag})
+    c_ok, c_diags, _ = cold(inc_ws, os.path.join(root, f"cas_inc_cold_{tag}"))
+    assert (r["ok"], norm_obj(r["diagnostics"], inc_ws)) == (c_ok, c_diags), (tag, r, c_diags)
+    return r
+
+assert inc_check_parity("i0")["ok"] is True
+# (1) 0-change reload preserves level-0 answer cache (`checked_pkgs=0`, `parse_calls=0`)
+assert rpc(s_inc, {"id": "r_noop", "reload": True})["reloaded"] is True
+assert inc_check_parity("i1_noop")["ok"] is True
+# (2a) same-length same-second overwrite (clean body edit -> early cut-off checks only 1 pkg)
+core_v1 = "pub fn k(x : Int) -> Int {\n  x + 20\n}\n"
+assert len(core_v1) == len(core_v0)
+wf(os.path.join(inc_ws, "core", "src", "lib.pion"), core_v1)
+assert rpc(s_inc, {"id": "r_body", "reload": True})["reloaded"] is True
+assert inc_check_parity("i2_body")["ok"] is True
+# (2b) same-length same-second overwrite introducing a type error
+core_bad = 'pub fn k(x : Int) -> Int {\n  x + ""\n}\n'
+assert len(core_bad) == len(core_v0)
+wf(os.path.join(inc_ws, "core", "src", "lib.pion"), core_bad)
+assert rpc(s_inc, {"id": "r_bad", "reload": True})["reloaded"] is True
+assert inc_check_parity("i2_bad")["ok"] is False
+# (2c) signature change propagating to downstream `mid`
+core_sig = "pub fn k(x : String) -> Int {\n  x.length()\n}\n"
+wf(os.path.join(inc_ws, "core", "src", "lib.pion"), core_sig)
+assert rpc(s_inc, {"id": "r_sig", "reload": True})["reloaded"] is True
+r_sig = inc_check_parity("i2_sig")
+assert r_sig["ok"] is False and any("mid/src/lib.pion" in d.get("file", "") for d in r_sig["diagnostics"]), r_sig
+wf(os.path.join(inc_ws, "core", "src", "lib.pion"), core_v0)
+assert rpc(s_inc, {"id": "r_restore", "reload": True})["reloaded"] is True
+assert inc_check_parity("i2_rest")["ok"] is True
+# (3) add and delete `.pion` file
+wf(os.path.join(inc_ws, "mid", "src", "added.pion"), 'pub fn extra() -> Int { "oops" }\n')
+assert rpc(s_inc, {"id": "r_add", "reload": True})["reloaded"] is True
+assert inc_check_parity("i3_add")["ok"] is False
+os.remove(os.path.join(inc_ws, "mid", "src", "added.pion"))
+assert rpc(s_inc, {"id": "r_del", "reload": True})["reloaded"] is True
+assert inc_check_parity("i3_del")["ok"] is True
+assert "protocol_error" in rpc(s_inc, {"id": "r_del_chk", "removed": ["mid/src/added.pion"]})
+# (4) nested subpackage `pion.toml` boundary added and removed
+wf(os.path.join(inc_ws, "mid", "src", "sub", "pion.toml"), '[package]\nname = "sub"\nversion = "0.1.0"\n')
+wf(os.path.join(inc_ws, "mid", "src", "sub", "bad.pion"), 'pub fn sb() -> Int { "no" }\n')
+assert rpc(s_inc, {"id": "r_sub_add", "reload": True})["reloaded"] is True
+assert inc_check_parity("i4_sub_add")["ok"] is True
+assert rpc(s_inc, {"id": "r_sub_ov", "files": {"mid/src/sub/bad.pion": 'pub fn sb() -> Int { "no" }\n'}})["ok"] is True
+os.remove(os.path.join(inc_ws, "mid", "src", "sub", "pion.toml"))
+assert rpc(s_inc, {"id": "r_sub_rm", "reload": True})["reloaded"] is True
+assert inc_check_parity("i4_sub_rm")["ok"] is False
+shutil.rmtree(os.path.join(inc_ws, "mid", "src", "sub"))
+assert rpc(s_inc, {"id": "r_sub_clean", "reload": True})["reloaded"] is True
+assert inc_check_parity("i4_sub_clean")["ok"] is True
+# (5) Phase-1 atomicity: valid edit in `core` + corrupt `mid/pion.toml` leaves old snapshot intact
+wf(os.path.join(inc_ws, "core", "src", "lib.pion"), core_bad)
+mid_mf_orig = open(os.path.join(inc_ws, "mid", "pion.toml")).read()
+wf(os.path.join(inc_ws, "mid", "pion.toml"), "not valid toml [[[")
+r_atom = rpc(s_inc, {"id": "r_atom", "reload": True})
+assert r_atom["ok"] is False and "protocol_error" in r_atom, r_atom
+assert rpc(s_inc, {"id": "i5_still_ok"})["ok"] is True
+wf(os.path.join(inc_ws, "mid", "pion.toml"), mid_mf_orig)
+wf(os.path.join(inc_ws, "core", "src", "lib.pion"), core_v0)
+# (6) glob members + adding a new member package & root pion.lock
+wf(os.path.join(inc_ws, "pion.toml"), '[workspace]\nmembers = ["*"]\n')
+assert rpc(s_inc, {"id": "r_glob0", "reload": True})["reloaded"] is True
+wf(os.path.join(inc_ws, "extra_pkg", "pion.toml"), '[package]\nname = "extra_pkg"\nversion = "0.1.0"\n')
+wf(os.path.join(inc_ws, "extra_pkg", "src", "lib.pion"), 'pub fn ep() -> Int { "bad" }\n')
+assert rpc(s_inc, {"id": "r_glob1", "reload": True})["reloaded"] is True
+assert inc_check_parity("i6_glob")["ok"] is False
+shutil.rmtree(os.path.join(inc_ws, "extra_pkg"))
+assert rpc(s_inc, {"id": "r_glob2", "reload": True})["reloaded"] is True
+assert inc_check_parity("i6_glob_rm")["ok"] is True
+wf(os.path.join(inc_ws, "pion.lock"), "invalid lock [[[")
+r_lock = rpc(s_inc, {"id": "r_lock", "reload": True})
+assert r_lock["ok"] is False and "protocol_error" in r_lock, r_lock
+assert rpc(s_inc, {"id": "i6_lock_keep"})["ok"] is True
+os.remove(os.path.join(inc_ws, "pion.lock"))
+stop_srv(s_inc)
+inc_traces = parse_ws_traces(s_inc.stderr.read())
+assert inc_traces[1]["checked_pkgs"] == 0 and inc_traces[1]["parse_calls"] == 0, inc_traces[1]
+assert inc_traces[2]["checked_pkgs"] == 1 and inc_traces[2]["cutoff"] == 1, inc_traces[2]
+print("  incremental ws reload (noop/same-len/sig/add-del/subpkg/atomic/glob/lock): OK")
 PY
 
 # 2. 19-case `for x in arr` adversarial matrix + pipe regression (Native dev/release + Wasm32 dev/release)

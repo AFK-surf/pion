@@ -388,3 +388,79 @@ test "negative CAS lock never records pin keys, mutates index.tsv, or evicts und
   assert_eq(fs_read(w, p_unindexed).unwrap_or(""), "missing")
   drv_rm_rf(w, base)
 }
+
+///|
+test "drv_ws_try_inc_reload preserves cache on noop and stays atomic across edits/subpkgs/errors" (w : World) {
+  let base = drv_canon_dir(w, hp_test_dir(w, "hp-ws-inc-reload"))
+  let ws_dir = base + "/ws"
+  hp_test_write(w, ws_dir + "/pion.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n")
+  hp_test_write(w, ws_dir + "/a/pion.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n")
+  hp_test_write(w, ws_dir + "/a/src/lib.pion", "pub fn val(x : Int) -> Int {\n  x + 10\n}\n")
+  hp_test_write(w, ws_dir + "/b/pion.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n[dependencies]\na = { path = \"../a\" }\n")
+  hp_test_write(w, ws_dir + "/b/src/lib.pion", "import \"a\" as a\npub fn use_a(x : Int) -> Int { a::val(x) }\n")
+
+  let ws = match drv_load_ws_server_state(w, ws_dir, ws_dir, false, true, "amd64_sysv", 0) {
+    Ok(s) => s
+    Err(e) => panic("load ws failed: " + e)
+  }
+  // Seed cached answer + prod_cache marker + base_parsed entry
+  let ans_stub = DrvWsAnswer::{
+    include_tests: false, include_types: false, filter_mode: 0, filters: [],
+    full_replace: false, overlay_rels: [], overlay_srcs: [], removed_rels: [],
+    is_baseline: true, embeds: [], tc_diags: [], warnings: [], types_json: "",
+  }
+  ws.answers = [ans_stub]
+  let idx_a = if ws.pkgs[0].node.declared_name == "a" { 0 } else { 1 }
+  let idx_b = 1 - idx_a
+  let pa = ws.pkgs[idx_a]
+  let pb = ws.pkgs[idx_b]
+  pa.base_parsed.set("src/lib.pion", parse_source(pa.base_paths[0], pa.base_sources[0]))
+  pb.base_parsed.set("src/lib.pion", parse_source(pb.base_paths[0], pb.base_sources[0]))
+  pa.prod_cache = [DrvWsPkgProd::{
+    gen: 1L, rels: pa.base_rels, srcs: pa.base_sources, dep_sig_hashes: [], dep_has_errs: [], dep_gens: [],
+    absent_deps: [], any_dep_err: false, has_err: false, tc_diags: [], unsafe_warnings: [], eff_sig_hash: "sigA",
+    embed_reqs: [], pkg_opt: None, stub_text: "", imported: None, stub_path: "", from_cas: false, is_baseline: true,
+  }]
+
+  // 1. 0 changes preserves answers, parsed ASTs, and baseline prod_cache
+  assert_true(drv_ws_try_inc_reload(w, ws), "0-change inc reload")
+  assert_eq(ws.answers.length(), 1)
+  assert_true(pa.base_parsed.contains("src/lib.pion"), "pa parsed kept")
+  assert_true(pa.prod_cache[0].is_baseline, "pa baseline kept")
+
+  // 2. Same-length overwrite inside racy window is detected; unrelated pkg keeps parsed AST
+  let a_v2 = "pub fn val(x : Int) -> Int {\n  x + 20\n}\n"
+  hp_test_write(w, ws_dir + "/a/src/lib.pion", a_v2)
+  assert_true(drv_ws_try_inc_reload(w, ws), "same-len overwrite inc reload")
+  assert_eq(ws.answers.length(), 0)
+  assert_eq(pa.base_sources[0], a_v2)
+  assert_true(!pa.base_parsed.contains("src/lib.pion"), "pa parsed dropped")
+  assert_true(!pa.prod_cache[0].is_baseline, "pa baseline cleared")
+  assert_true(pb.base_parsed.contains("src/lib.pion"), "pb parsed kept")
+
+  // 3. Add and delete .pion file
+  hp_test_write(w, ws_dir + "/a/src/extra.pion", "pub fn ex() -> Int { 1 }\n")
+  assert_true(drv_ws_try_inc_reload(w, ws), "add file inc reload")
+  assert_eq(pa.base_rels.length(), 2)
+  assert_true(pa.blocked_dirs.contains("src/extra.pion/"), "blocked_dirs updated on add")
+  let _ = fs_remove(w, ws_dir + "/a/src/extra.pion")
+  assert_true(drv_ws_try_inc_reload(w, ws), "delete file inc reload")
+  assert_eq(pa.base_rels.length(), 1)
+  assert_true(!pa.blocked_dirs.contains("src/extra.pion/"), "blocked_dirs updated on delete")
+
+  // 4. Phase-1 atomicity: valid edit in pkg a + corrupt pion.toml in pkg b leaves pkg a untouched
+  let a_v3 = "pub fn val(x : Int) -> Int {\n  x + 30\n}\n"
+  hp_test_write(w, ws_dir + "/a/src/lib.pion", a_v3)
+  let b_mf_orig = fs_read(w, ws_dir + "/b/pion.toml").unwrap_or("")
+  hp_test_write(w, ws_dir + "/b/pion.toml", "broken [[[")
+  assert_true(!drv_ws_try_inc_reload(w, ws), "corrupt b/pion.toml must fall back")
+  assert_eq(pa.base_sources[0], a_v2)
+  hp_test_write(w, ws_dir + "/b/pion.toml", b_mf_orig)
+  hp_test_write(w, ws_dir + "/a/src/lib.pion", a_v2)
+
+  // 5. Nested subpackage pion.toml triggers fallback without mutating state
+  hp_test_write(w, ws_dir + "/a/src/sub/pion.toml", "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n")
+  assert_true(!drv_ws_try_inc_reload(w, ws), "nested subpkg pion.toml must fall back")
+  assert_eq(pa.base_rels.length(), 1)
+  drv_rm_rf(w, base)
+}
