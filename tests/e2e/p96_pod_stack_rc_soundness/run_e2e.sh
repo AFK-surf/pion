@@ -1818,3 +1818,946 @@ for MODE in "" "--release"; do
   fi
 done
 echo "p96 Case 10 OK (local mut POD SROA, RC-free insertion sort, alias/Big9/Byte/Int8/ctrl)"
+
+# Case 11: Writeback-safe mut POD struct parameter SROA (global alias, xpkg impure call,
+# f(s,s) aliasing, cold Result::Err, continue/break/early-return, simd_csv_masks_bytes loop).
+rm -rf "$TMP_DIR/c11"
+mkdir -p "$TMP_DIR/c11/src" "$TMP_DIR/c11/xlib/src"
+cat > "$TMP_DIR/c11/pion.toml" <<'TOML'
+[package]
+name = "c11"
+version = "0.1.0"
+[dependencies]
+xlib = { path = "xlib" }
+TOML
+cat > "$TMP_DIR/c11/xlib/pion.toml" <<'TOML'
+[package]
+name = "xlib"
+version = "0.1.0"
+TOML
+cat > "$TMP_DIR/c11/xlib/src/lib.pion" <<'P11L'
+pub struct XSink {
+  pub mut h : Int64
+  pub mut bad : Bool
+}
+#thread_local
+pub let GX : XSink = XSink::{ h: 10L, bad: false }
+pub fn xbump(k : Int64) -> Int64 {
+  GX.h = GX.h * 2L + k
+  GX.bad = true
+  GX.h
+}
+pub fn xcold_err(r : Int) -> String {
+  let mut k = 0
+  let mut s = "xerr:"
+  while k < 1 { s = s + r.to_string(); k = k + 1 }
+  s
+}
+pub fn xcold_sink(pos : Int, sink : XSink) -> Int {
+  let mut k = 0
+  while k < 1 { sink.h = sink.h + pos.to_int64(); k = k + 1 }
+  pos + 64
+}
+pub fn xgen_eq[T : Eq](p : XSink, x : T, y : T, n : Int) -> Int64 {
+  let mut i = 0
+  let mut hit = 0L
+  while i < n { p.h = p.h + 1L; if x == y { hit = hit + 1L }; i = i + 1 }
+  hit * 1000L + p.h
+}
+P11L
+cat > "$TMP_DIR/c11/src/main.pion" <<'P11A'
+import "xlib"
+
+struct LSink {
+  id : Int64
+  mut h : Int64
+  mut bad : Bool
+}
+
+struct NarrowP {
+  mut b : Byte
+  mut i8 : Int8
+}
+
+#derive(Eq)
+struct EqPos { mut line : Int; mut col : Int }
+#derive(Eq)
+struct EqTok { kind : Int; at : EqPos }
+struct EqKey { k : Int }
+impl Eq for EqKey {
+  fn equal(a : EqKey, b : EqKey) -> Bool { GL.h = GL.h + 100L; a.k == b.k }
+}
+struct EqKeyX { k : Int }
+impl Eq for EqKeyX {
+  fn equal(a : EqKeyX, b : EqKeyX) -> Bool { xlib::GX.h = xlib::GX.h + 100L; a.k == b.k }
+}
+struct EqName { s : String }
+#thread_local
+let EQ_OPT : NarrowP = NarrowP::{ b: 0.to_byte(), i8: 0.to_int8() }
+impl Eq for EqName {
+  fn equal(a : EqName, b : EqName) -> Bool {
+    if EQ_OPT.b.to_int() != 0 { a.s.length() == b.s.length() } else { a.s == b.s }
+  }
+}
+enum EqCol { Red; Blue }
+impl Eq for EqCol {
+  fn equal(a : EqCol, b : EqCol) -> Bool {
+    GL.h = GL.h + 10L
+    match (a, b) { (Red, Red) => true; (Blue, Blue) => true; _ => false }
+  }
+}
+let EQ_RED : EqCol = Red
+
+#thread_local
+let GL : LSink = LSink::{ id: 3L, h: 5L, bad: false }
+
+fn lbump(k : Int64) -> Unit {
+  let mut j = 0
+  while j < 1 {
+    GL.h = GL.h * 3L + k
+    GL.bad = true
+    j = j + 1
+  }
+}
+
+fn lcold_err(r : Int) -> String {
+  "lerr:" + r.to_string()
+}
+
+fn test_eq_wrap(p : EqPos, cur : EqTok, goal : EqTok, n : Int) -> Int {
+  let mut i = 0
+  let mut hit = -1
+  while i < n { p.col = p.col + 1; if cur == goal { hit = i }; i = i + 1 }
+  hit
+}
+fn test_eq_write(p : LSink, a : EqKey, b : EqKey, n : Int) -> Int64 {
+  let mut i = 0
+  let mut hits = 0
+  while i < n { p.h = p.h + 1L; if a == b { hits = hits + 1 }; i = i + 1 }
+  p.h + hits.to_int64() * 1000L
+}
+fn test_eq_read(o : NarrowP, xs : Array[EqName], k : EqName, from : Int) -> Int {
+  let mut i = 0
+  let mut hits = 0
+  while i < xs.length() {
+    o.b = o.b + (if i == from { 1.to_byte() } else { 0.to_byte() })
+    if xs[i] == k { hits = hits + 1 }
+    i = i + 1
+  }
+  hits
+}
+fn test_eq_match(p : LSink, xs : Array[EqCol]) -> Int64 {
+  let mut reds = 0
+  for x in xs { p.h = p.h + 1L; match x { EQ_RED => reds = reds + 1; _ => () } }
+  reds.to_int64() * 1000L + p.h
+}
+fn test_eq_gen[T : Eq](p : LSink, xs : Array[T], x : T) -> Int64 {
+  let mut at = -1
+  let mut i = 0
+  while i < xs.length() { p.h = p.h + 1L; if at < 0 && xs[i] == x { at = i }; i = i + 1 }
+  at.to_int64() * 1000L + p.h
+}
+fn test_eq_tail(p : LSink, a : EqKey, b : EqKey, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  if a != b { p.h } else { -1L }
+}
+fn test_eq_agg(p : LSink, xs : Array[EqKey], ys : Array[EqKey], ox : Option[EqKey], oy : Option[EqKey], tx : (EqKey, Int), ty : (EqKey, Int), n : Int) -> Int64 {
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    p.h = p.h + 1L; if xs == ys { acc = acc + 1 }
+    p.h = p.h + 1L; if ox == oy { acc = acc + 10 }
+    p.h = p.h + 1L; if tx == ty { acc = acc + 100 }
+    i = i + 1
+  }
+  acc.to_int64() * 10000L + p.h
+}
+
+fn test_local_alias(s : LSink, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { s.h = s.h + s.id; i = i + 1 }
+  lbump(7L)
+  s.h + 1L
+}
+
+fn test_local_ret_reads(s : LSink, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { s.h = s.h + 4L; i = i + 1 }
+  lbump(11L)
+  s.h
+}
+
+fn test_xpkg_alias(s : xlib::XSink, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { s.h = s.h + 5L; i = i + 1 }
+  let _ = xlib::xbump(9L)
+  s.h + 2L
+}
+
+fn test_same_param(a : LSink, b : LSink, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n {
+    a.h = a.h + 2L
+    b.h = b.h + a.h
+    i = i + 1
+  }
+  b.h
+}
+
+fn test_narrow_param(s : NarrowP, n : Int) -> Int {
+  let mut i = 0
+  while i < n {
+    s.b = s.b + 5.to_byte()
+    s.i8 = s.i8 + 9.to_int8()
+    i = i + 1
+  }
+  s.b.to_int() * 1000 + s.i8.to_int()
+}
+
+fn fold_spans_bytes_simd(data : Bytes, sink : xlib::XSink, max_f : Int) -> Result[Int, String] {
+  let n = data.length()
+  let mq : FixedArray[UInt64] = FixedArray::make(1, 0UL)
+  let md : FixedArray[UInt64] = FixedArray::make(1, 0UL)
+  let ml : FixedArray[UInt64] = FixedArray::make(1, 0UL)
+  let mc : FixedArray[UInt64] = FixedArray::make(1, 0UL)
+  let mut pos = 0
+  let mut rows = 0
+  let mut fields = 0
+  while pos + 64 <= n {
+    let adv = simd_csv_masks_bytes(data, pos, n, 44, 34, md, mq, ml, mc)
+    if adv <= 0 { break }
+    let dm = md[0]
+    let lm = ml[0]
+    if mq[0] != 0UL {
+      pos = xlib::xcold_sink(pos, sink)
+      continue
+    }
+    let mut sep = dm | lm
+    while sep != 0UL {
+      let t = sep.trailing_zeros()
+      let bit = 1UL << t
+      sink.h = (sink.h ^ (pos + t).to_int64()) * 1099511628211L
+      if (dm & bit) != 0UL {
+        fields = fields + 1
+        if fields > max_f {
+          sink.bad = true
+          return Err(xlib::xcold_err(fields))
+        }
+      } else {
+        rows = rows + 1
+        fields = 0
+      }
+      sep = sep & (sep - 1UL)
+    }
+    pos = pos + adv * 64
+  }
+  if sink.bad { return Err(lcold_err(rows)) }
+  Ok(rows)
+}
+
+fn main(w : World) -> Unit {
+  let r1 = test_local_alias(GL, 5)
+  let b1 = if GL.bad { 1 } else { 0 }
+  GL.h = 1L
+  GL.bad = false
+  let r2 = test_local_ret_reads(GL, 5)
+  let r3 = test_xpkg_alias(xlib::GX, 4)
+  let bx = if xlib::GX.bad { 1 } else { 0 }
+  let sp = LSink::{ id: 0L, h: 1L, bad: false }
+  let r4 = test_same_param(sp, sp, 4)
+  let np = NarrowP::{ b: 250.to_byte(), i8: 120.to_int8() }
+  let r5 = test_narrow_param(np, 4)
+  let ep = EqPos::{ line: 1, col: 0 }
+  let ew = test_eq_wrap(ep, EqTok::{ kind: 7, at: ep }, EqTok::{ kind: 7, at: EqPos::{ line: 1, col: 3 } }, 6)
+  GL.h = 0L
+  let eq1 = test_eq_write(GL, EqKey::{ k: 1 }, EqKey::{ k: 1 }, 5)
+  let eq2 = test_eq_read(EQ_OPT, [EqName::{ s: "ab" }, EqName::{ s: "cd" }, EqName::{ s: "ef" }, EqName::{ s: "xyz" }], EqName::{ s: "zz" }, 1)
+  GL.h = 0L
+  let eq3 = test_eq_match(GL, [Red, Blue, Red])
+  GL.h = 0L
+  let eq4 = test_eq_gen(GL, [EqKey::{ k: 1 }, EqKey::{ k: 2 }, EqKey::{ k: 3 }], EqKey::{ k: 3 })
+  GL.h = 1L
+  let eq5 = test_eq_tail(GL, EqKey::{ k: 1 }, EqKey::{ k: 2 }, 4)
+  GL.h = 0L
+  let ek = EqKey::{ k: 1 }
+  let eq6 = test_eq_agg(GL, [ek, ek], [ek, ek], Some(ek), Some(ek), (ek, 1), (ek, 1), 3)
+  xlib::GX.h = 0L
+  let eq7 = xlib::xgen_eq(xlib::GX, EqKeyX::{ k: 1 }, EqKeyX::{ k: 1 }, 4)
+  let csv = "alpha,beta,gamma,delta\none,two,three,four,five,six\n0123456789abc\n".to_bytes()
+  let s_ok = xlib::XSink::{ h: 0L, bad: false }
+  let ok_s = match fold_spans_bytes_simd(csv, s_ok, 10) { Ok(v) => v; Err(_) => -1 }
+  let s_err = xlib::XSink::{ h: 0L, bad: false }
+  let err_s = match fold_spans_bytes_simd(csv, s_err, 2) { Ok(_) => "ok"; Err(m) => m }
+  let eb = if s_err.bad { 1 } else { 0 }
+  let ob = if s_ok.bad { 1 } else { 0 }
+  io_println(w, "c11 r=" + r1.to_string() + "/" + b1.to_string() + "/" + r2.to_string()
+    + " x=" + r3.to_string() + "/" + bx.to_string()
+    + " sp=" + r4.to_string() + " np=" + r5.to_string()
+    + " eq=" + ew.to_string() + "/" + eq1.to_string() + "/" + eq2.to_string() + "/" + eq3.to_string()
+    + "/" + eq4.to_string() + "/" + eq5.to_string() + "/" + eq6.to_string() + "/" + eq7.to_string()
+    + " ok=" + ok_s.to_string() + ":" + s_ok.h.to_string() + ":" + ob.to_string()
+    + " err=" + err_s + ":" + s_err.h.to_string() + ":" + eb.to_string())
+}
+P11A
+CAS_C11="$TMP_DIR/cas_c11"
+EXP_C11="c11 r=68/1/74 x=71/1 sp=76 np=13900 eq=2/5505/2/2033/2303/105/3331209/4404 ok=2:8279456261251803230:0 err=xerr:3:3111278157922776301:1"
+for MODE in "" "--release"; do
+  TAG="${MODE#--}"
+  TAG="${TAG:-dev}"
+  PION_CACHE_DIR="$CAS_C11" "$PIONC" build $MODE -o "$TMP_DIR/c11_$TAG" "$TMP_DIR/c11"
+  OUT_C11=$("$TMP_DIR/c11_$TAG")
+  echo "p96 Case 11 native $TAG -> $OUT_C11"
+  test "$OUT_C11" = "$EXP_C11"
+  if [ -f "$TMP_DIR/libpionrt_asan.a" ]; then
+    PION_CACHE_DIR="$CAS_C11" "$PIONC" build $MODE --emit-staticlib "$TMP_DIR/libc11_$TAG.a" "$TMP_DIR/c11"
+    "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libc11_$TAG.a" -Wl,--no-whole-archive "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c11_asan_$TAG" 2>/dev/null \
+      || "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libc11_$TAG.a" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c11_asan_$TAG"
+    ASAN_C11_OPTS="detect_leaks=1:free_fill_byte=221:max_free_fill_size=65536"
+    if [ "$(uname -s)" = "Darwin" ]; then
+      ASAN_C11_OPTS="detect_leaks=0:free_fill_byte=221:max_free_fill_size=65536"
+    fi
+    ASAN_C11=$(ASAN_OPTIONS="$ASAN_C11_OPTS" "$TMP_DIR/c11_asan_$TAG")
+    echo "p96 Case 11 ASan/LSan $TAG -> $ASAN_C11"
+    test "$ASAN_C11" = "$EXP_C11"
+  fi
+  if command -v node >/dev/null 2>&1; then
+    PION_CACHE_DIR="$CAS_C11" "$PIONC" build $MODE --target wasm32 -o "$TMP_DIR/c11_$TAG.wasm" "$TMP_DIR/c11"
+    WASM_C11=$(node "$WASM_RT" "$TMP_DIR/c11_$TAG.wasm")
+    echo "p96 Case 11 wasm32 $TAG -> $WASM_C11"
+    test "$WASM_C11" = "$EXP_C11"
+  fi
+done
+# P1-1: shared canonical mono consistency under PION_VERIFY_MONO_CANON=1 (forward & reverse order).
+cat > "$TMP_DIR/c11_canon.pion" <<'P11C'
+struct S { mut h : Int64; mut bad : Bool }
+fn gfill[T](p : S, xs : Array[T], n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { p.h = p.h * 3L + xs.length().to_int64(); i = i + 1 }
+  p.h
+}
+pub fn main(w : World) -> Unit {
+  let s = S::{ h: 1L, bad: false }
+  let a = gfill(s, ["a", "b"], 5)
+  let b = gfill(s, [s], 5)
+  io_println(w, "canon " + a.to_string() + " " + b.to_string())
+}
+P11C
+PION_VERIFY_MONO_CANON=1 PION_CACHE_DIR="$CAS_C11" "$PIONC" build -o "$TMP_DIR/c11_canon" "$TMP_DIR/c11_canon.pion"
+if command -v node >/dev/null 2>&1; then
+  PION_VERIFY_MONO_CANON=1 PION_CACHE_DIR="$CAS_C11" "$PIONC" build --target wasm32 -o "$TMP_DIR/c11_canon.wasm" "$TMP_DIR/c11_canon.pion"
+  # P1-3 + R3 P1-1: Wasm32 trap writeback before host re-entry (OOB, div-by-zero, dev debug_assert, OOM allocs) in dev & release.
+  cat > "$TMP_DIR/c11_trap.pion" <<'P11T'
+struct Sink { mut h : Int64; mut bad : Bool }
+struct Nd { next : Option[Nd]; a : Int64; b : Int64 }
+struct Nf { next : Option[Nf]; f : (Int) -> Int }
+struct Q { mut o : Option[Int64]; mut k : Int }
+val struct V2 { a : Int64; b : Int64 }
+struct Hold { mut v : V2 }
+enum E { A(V2); B(Int64, Int64) }
+enum Lst { Nil; Cons(Int64, Int64, Lst) }
+struct F1 { next : Option[F1]; a : Int64 }
+struct F2 { next : Option[F2]; a : Int64; b : Int64 }
+struct F3 { next : Option[F3]; a : Int64; b : Int64; c : Int64; d : Int64 }
+struct F4 { next : Option[F4]; a0 : Int64; a1 : Int64; a2 : Int64; a3 : Int64; a4 : Int64; a5 : Int64; a6 : Int64; a7 : Int64; a8 : Int64; a9 : Int64 }
+struct Pool { mut l1 : Option[F1]; mut l2 : Option[F2]; mut l3 : Option[F3]; mut l4 : Option[F4] }
+#thread_local
+let G : Sink = Sink::{ h: 0L, bad: false }
+#thread_local
+let GQ : Q = Q::{ o: Some(7L), k: 1 }
+#thread_local
+let GH : Hold = Hold::{ v: V2::{ a: 0L, b: 0L } }
+#thread_local
+let GE : E = A(V2::{ a: 3L, b: 4L })
+#thread_local
+let GX : Array[Int] = [1, 2, 3]
+#thread_local
+let POOL : Pool = Pool::{ l1: None, l2: None, l3: None, l4: None }
+fn trap_after(p : Sink, xs : Array[Int], n : Int) -> Int {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  xs[n]
+}
+fn div_after(p : Sink, d : Int) -> Int {
+  let mut i = 0
+  while i < 3 { p.h = p.h + 1L; i = i + 1 }
+  100 / d
+}
+fn asrt_after(p : Sink, n : Int) -> Int {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  debug_assert(n < 3, "small")
+  n
+}
+fn big() -> String { let mut s = "0123456789abcdef"; let mut i = 0; while i < 17 { s = s + s; i = i + 1 }; s }
+fn let_cat(p : Sink, s : String, n : Int) -> Int {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  let t = s + s
+  t.length() + p.h.to_int()
+}
+fn cat_loop(p : Sink, n : Int) -> Int {
+  let mut i = 0
+  let mut s = "0123456789abcdef"
+  while i < n { p.h = p.h + 1L; s = s + s; i = i + 1 }
+  s.length()
+}
+fn node_loop(p : Sink, n : Int) -> Int64 {
+  let mut i = 0
+  let mut l = Nd::{ next: None, a: 0L, b: 0L }
+  while i < n { p.h = p.h + 1L; l = Nd::{ next: Some(l), a: i.to_int64(), b: 1L }; i = i + 1 }
+  l.a
+}
+fn ctor_loop(p : Sink, n : Int) -> Int64 {
+  let mut i = 0
+  let mut l = Nil
+  while i < n { p.h = p.h + 1L; l = Cons(i.to_int64(), 2L, l); i = i + 1 }
+  match l { Cons(a, _, _) => a; Nil => 0L }
+}
+fn tuple_loop(p : Sink, n : Int) -> Int64 {
+  let mut i = 0
+  let mut k = Nd::{ next: None, a: 0L, b: 0L }
+  while i < n {
+    p.h = p.h + 1L
+    let t = (i.to_int64(), 3L, k)
+    k = Nd::{ next: Some(t.2), a: t.0, b: t.1 }
+    i = i + 1
+  }
+  k.a
+}
+fn arrlit_loop(p : Sink, n : Int) -> Int {
+  let mut i = 0
+  let mut xs : Array[Nd] = []
+  let mut l = Nd::{ next: None, a: 0L, b: 0L }
+  while i < n { p.h = p.h + 1L; xs = [l, l, l, l, l, l, l, l]; l = Nd::{ next: Some(xs[0]), a: 1L, b: 1L }; i = i + 1 }
+  xs.length()
+}
+fn clos_loop(p : Sink, n : Int) -> Int {
+  let mut i = 0
+  let mut l = Nf::{ next: None, f: fn(x : Int) -> Int { x } }
+  while i < n { p.h = p.h + 1L; let k = i; let q = l; l = Nf::{ next: Some(q), f: fn(x : Int) -> Int { x + k } }; i = i + 1 }
+  (l.f)(1)
+}
+fn box_after(p : Sink, n : Int) -> Int {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  let mut acc = 0
+  let f = fn() -> Int { acc = acc + 1; acc }
+  f() + p.h.to_int()
+}
+fn b_len(p : Sink, xs : Array[Int], n : Int) -> Int {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  let mut acc = xs.length()
+  let f = fn(d : Int) -> Unit { acc = acc + d }
+  f(1)
+  acc
+}
+fn f_opt(p : Sink, q : Q, n : Int) -> Int64 {
+  let mut i = 0
+  let mut last : Option[Int64] = None
+  while i < n { p.h = p.h + 1L; last = q.o; i = i + 1 }
+  match last { Some(v) => v; None => 0L }
+}
+fn m_field(p : Sink, e : E, h : Hold, n : Int) -> Int {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; match e { A(v) => { h.v = v }; B(_, _) => () }; i = i + 1 }
+  i
+}
+pub extern "C" fn fill(c : Int) -> Int = "fill" {
+  if c == 4 { while POOL.l4 is None || !G.bad { POOL.l4 = Some(F4::{ next: POOL.l4, a0: 0L, a1: 0L, a2: 0L, a3: 0L, a4: 0L, a5: 0L, a6: 0L, a7: 0L, a8: 0L, a9: 0L }) }; 0 }
+  else if c == 3 { while POOL.l3 is None || !G.bad { POOL.l3 = Some(F3::{ next: POOL.l3, a: 0L, b: 0L, c: 0L, d: 0L }) }; 0 }
+  else if c == 2 { while POOL.l2 is None || !G.bad { POOL.l2 = Some(F2::{ next: POOL.l2, a: 0L, b: 0L }) }; 0 }
+  else { while POOL.l1 is None || !G.bad { POOL.l1 = Some(F1::{ next: POOL.l1, a: 0L }) }; 0 }
+}
+pub extern "C" fn warm() -> Int = "warm" { GX.length() + GQ.k + GH.v.a.to_int() + (match GE { A(v) => v.a.to_int(); B(_, _) => 0 }) + (if POOL.l1 is None { 1 } else { 0 }) }
+pub extern "C" fn feed(n : Int) -> Int = "feed" { trap_after(G, [10, 20, 30], n) }
+pub extern "C" fn divs(d : Int) -> Int = "divs" { div_after(G, d) }
+pub extern "C" fn asrt(n : Int) -> Int = "asrt" { asrt_after(G, n) }
+pub extern "C" fn x_let(n : Int) -> Int = "x_let" { let_cat(G, big(), n) }
+pub extern "C" fn x_cat(n : Int) -> Int = "x_cat" { cat_loop(G, n) }
+pub extern "C" fn x_node(n : Int) -> Int = "x_node" { node_loop(G, n).to_int() }
+pub extern "C" fn x_ctor(n : Int) -> Int = "x_ctor" { ctor_loop(G, n).to_int() }
+pub extern "C" fn x_tuple(n : Int) -> Int = "x_tuple" { tuple_loop(G, n).to_int() }
+pub extern "C" fn x_arrlit(n : Int) -> Int = "x_arrlit" { arrlit_loop(G, n) }
+pub extern "C" fn x_clos(n : Int) -> Int = "x_clos" { clos_loop(G, n) }
+pub extern "C" fn x_box(n : Int) -> Int = "x_box" { box_after(G, n) }
+pub extern "C" fn x_blen(n : Int) -> Int = "x_blen" { b_len(G, GX, n) }
+pub extern "C" fn x_fopt(n : Int) -> Int = "x_fopt" { f_opt(G, GQ, n).to_int() }
+pub extern "C" fn x_mfield(n : Int) -> Int = "x_mfield" { m_field(G, GE, GH, n) }
+pub extern "C" fn peek() -> Int = "peek" { G.h.to_int() }
+pub extern "C" fn reset() -> Unit = "reset" { G.h = 0L; G.bad = false }
+pub fn main(_w : World) -> Int { 0 }
+P11T
+  for MODE in "" "--release"; do
+    TAG="${MODE#--}"; TAG="${TAG:-dev}"
+    PION_CACHE_DIR="$CAS_C11" "$PIONC" build $MODE --target wasm32 -o "$TMP_DIR/c11_trap_$TAG.wasm" "$TMP_DIR/c11_trap.pion"
+    TRAP_OUT=$(node --input-type=module -e '
+      import fs from "node:fs"; import { pathToFileURL } from "node:url";
+      const { createPionRuntime } = await import(pathToFileURL(process.argv[2]).href);
+      const src = new Uint8Array(fs.readFileSync(process.argv[1]));
+      const rd = (p) => { let r = 0, s = 0, b; do { b = src[p++]; r |= (b & 127) << s; s += 7; } while (b & 128); return [r >>> 0, p]; };
+      const leb = (n) => { const o = []; do { let b = n & 127; n >>>= 7; if (n) b |= 128; o.push(b); } while (n); return o; };
+      const outB = [...src.slice(0, 8)]; let p = 8;
+      while (p < src.length) {
+        const id = src[p]; const [len, q] = rd(p + 1); const body = src.slice(q, q + len);
+        if (id === 5) {
+          const [cnt, a] = rd(q); const fl = src[a]; const [mn] = rd(a + 1);
+          const nb = [cnt, fl | 1, ...leb(mn), ...leb(Math.max(mn, 96))];
+          outB.push(5, ...leb(nb.length), ...nb);
+        } else { outB.push(id, ...leb(len)); for (const b of body) outB.push(b); }
+        p = q + len;
+      }
+      const mod = await WebAssembly.compile(new Uint8Array(outB));
+      const tests = [
+        ["feed", 5, (h, r) => h === 5 && r === 10],
+        ["divs", 0, (h, r) => h === 3 && r === 8],
+        ["asrt", 4, (h, r) => h === 4 && r === 9],
+        ["x_let", 9, (h, r) => h === 9 && r === 14],
+        ["x_cat", 40, (h, r) => h > 0 && r === h + 5],
+        ["x_node", 2000000, (h) => h > 0],
+        ["x_ctor", 2000000, (h) => h > 0],
+        ["x_tuple", 2000000, (h) => h > 0],
+        ["x_arrlit", 2000000, (h) => h > 0],
+        ["x_clos", 2000000, (h) => h > 0],
+        ["x_box", 5, (h, r) => h === 5 && r === 10, true],
+        ["x_blen", 5, (h, r) => h === 5 && r === 10, true],
+        ["x_fopt", 5, (h, r) => h === 1 && r === 2, true],
+        ["x_mfield", 5, (h, r) => h === 1 && r === 2, true],
+      ];
+      const mustTrap = new Set(["feed", "x_let", "x_cat", "x_node", "x_ctor", "x_tuple", "x_arrlit", "x_clos", "x_box", "x_blen", "x_fopt", "x_mfield"]);
+      const res = [];
+      for (const [f, a, ok, exhaust] of tests) {
+        const rt = createPionRuntime({ eprintln: () => {}, print: () => {}, println: () => {} });
+        const instance = await WebAssembly.instantiate(mod, rt.imports);
+        const e = instance.exports; rt.bindExports(e);
+        e.reset();
+        if (exhaust) {
+          e.warm();
+          for (const c of [4, 3, 2, 1, 4, 3, 2, 1]) { try { e.fill(c); } catch {} }
+        }
+        let trap = false;
+        try { e[f](a); } catch { trap = true; }
+        const h = e.peek();
+        let r = -1;
+        if (exhaust) { try { e[f](a); } catch {} } else { try { e.feed(5); } catch {} }
+        try { r = e.peek(); } catch {}
+        if (mustTrap.has(f) && !trap) throw new Error(f + " expected trap");
+        if (!ok(h, r)) throw new Error(`FAIL ${f}: h=${h} r=${r} trap=${trap}`);
+        res.push(`${f}=${h}${exhaust ? "/" + r : ""}`);
+      }
+      console.log(res.join(" "));
+    ' "$TMP_DIR/c11_trap_$TAG.wasm" "$WASM_RT")
+    echo "p96 Case 11 wasm32 trap [$TAG] -> $TRAP_OUT"
+  done
+fi
+# P2-4: bare-param passthrough, tuple-adjacent reload, alias-hit, and lifetime-drop-hit runtime checks.
+cat > "$TMP_DIR/c11_n4.pion" <<'P11N4'
+struct S { mut h : Int64; mut n : Int; mut b : Bool; id : Int }
+struct Hold { mut s : S }
+struct CB { f : (S) -> Unit }
+trait Visit { fn visit(self : Self, s : S) -> Int64 }
+struct V1 { k : Int64 }
+impl Visit for V1 { fn visit(self : V1, s : S) -> Int64 { s.h = s.h * 2L + self.k; s.n = s.n + 1; s.h } }
+fn S::poke(self : S, k : Int64) -> Unit { self.h = self.h + k; if self.h > 1000000L { self.h = self.h % 1000L; self.b = true } }
+let KEEP : Array[S] = []
+fn mk(id : Int) -> S { S::{ h: 1L, n: 0, b: false, id: id } }
+fn keep(s : S) -> Unit { KEEP.push(s); if KEEP.length() > 3 { KEEP.clear(); KEEP.push(s) } }
+fn kept_sum() -> Int64 { let mut t = 0L; for s in KEEP { t = t * 7L + s.h + s.n.to_int64() }; t }
+fn kept_poke(k : Int64) -> Unit { for s in KEEP { s.h = s.h + k; s.n = s.n + 1 } }
+fn pair(a : S, b : S) -> Int64 { let x = a.h; a.h = a.h + 1L; b.h = b.h * 2L; x + a.h + b.h }
+fn ro(s : S, d : Int) -> Int64 { let mut i = 0; let mut t = 0L; while i < d { t = t * 3L + s.h; i = i + 1 }; t }
+fn continue_marker(p : S) -> Unit { p.b = !p.b }
+fn f_store(p : S, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { p.h = p.h + 3L; i = i + 1 }
+  keep(p)
+  let mut j = 0
+  while j < n { p.h = p.h * 2L + 1L; p.n = p.n + 1; j = j + 1 }
+  let a = kept_sum()
+  p.h = p.h + 5L
+  kept_poke(11L)
+  a * 31L + p.h + p.n.to_int64()
+}
+fn f_loopcall(p : S, n : Int) -> Int64 {
+  let mut i = 0
+  let mut acc = 0L
+  while i < n {
+    let mut j = 0
+    while j < 3 { p.h = p.h * 3L + 1L; j = j + 1 }
+    if i == 1 { keep(p) } else if i == 2 { acc = acc + ro(p, 2); continue_marker(p) } else { p.poke(9L) }
+    p.n = p.n + 1
+    i = i + 1
+  }
+  acc + p.h
+}
+fn f_pair(p : S, n : Int) -> Int64 {
+  let mut i = 0
+  let mut acc = 0L
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  acc = acc + pair(p, p)
+  while i > 0 { p.h = p.h + 2L; i = i - 1 }
+  acc = acc * 100L + pair(p, p) + p.h
+  acc
+}
+fn f_trait[T : Visit](p : S, t : T, n : Int) -> Int64 {
+  let mut i = 0
+  let mut acc = 0L
+  while i < n {
+    let mut j = 0
+    while j < 4 { p.h = p.h + 1L; j = j + 1 }
+    acc = acc + t.visit(p)
+    i = i + 1
+  }
+  acc + p.h
+}
+fn f_cb(p : S, c : CB, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  (c.f)(p)
+  while i > 0 { p.h = p.h * 2L; i = i - 1 }
+  (c.f)(p)
+  p.h
+}
+fn rec(p : S, d : Int) -> Int64 {
+  let mut i = 0
+  while i < d { p.h = p.h + 1L; i = i + 1 }
+  if d > 0 {
+    let r = rec(p, d - 1)
+    let mut j = 0
+    while j < d { p.h = p.h + r % 5L; j = j + 1 }
+    rec(p, d - 2) + p.h
+  } else { p.h }
+}
+fn tco(p : S, d : Int, acc : Int64) -> Int64 {
+  let mut i = 0
+  while i < 3 { p.h = p.h + 1L; i = i + 1 }
+  if d <= 0 { return acc + p.h }
+  tco(p, d - 1, acc * 3L + p.h)
+}
+fn ret_then(p : S, n : Int) -> Int {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; if p.h == 7L { keep(p); return i * 10 }; i = i + 1 }
+  p.poke(100L)
+  return i
+}
+fn ret_mentions(p : S, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; if p.h == 7L { p.poke(50L); return p.h * 10L }; i = i + 1 }
+  p.poke(100L)
+  return p.h + p.n.to_int64()
+}
+fn some_arg(p : S, n : Int) -> Int64 {
+  let mut i = 0
+  while i < n { p.h = p.h + 1L; i = i + 1 }
+  opt_bump(Some(p))
+  p.h
+}
+fn opt_bump(o : Option[S]) -> Unit { match o { Some(s) => s.h = s.h + 1000L; None => () } }
+fn args_mix(p : S, n : Int) -> Int64 {
+  let mut i = 0
+  let mut acc = 0L
+  while i < n {
+    p.h = p.h + 1L
+    if i == 2 { acc = acc + three(p, p.h, p.h * 2L) }
+    i = i + 1
+  }
+  while i > 0 { p.h = p.h + 1L; i = i - 1 }
+  acc * 1000L + p.h
+}
+fn three(s : S, a : Int64, b : Int64) -> Int64 { s.h = s.h + 100L; s.h * 10000L + a * 100L + b }
+pub fn main(w : World) -> Unit {
+  let out = fn(k : String, v : Int64, s : S) -> Unit { io_println(w, k + "=" + v.to_string() + " h=" + s.h.to_string() + " n=" + s.n.to_string() + " b=" + (if s.b { "t" } else { "f" }) + " keep=" + kept_sum().to_string()) }
+  let a = mk(1); out("store", f_store(a, 5), a); out("store2", f_store(a, 3), a)
+  let b = mk(2); out("loopcall", f_loopcall(b, 6), b)
+  let c = mk(3); out("pair", f_pair(c, 4), c)
+  let d = mk(4); out("trait", f_trait(d, V1::{ k: 5L }, 4), d)
+  let e = mk(5); out("cb", f_cb(e, CB::{ f: fn(s : S) -> Unit { s.h = s.h + 7L; s.n = s.n + 1; e.b = !e.b } }, 3), e)
+  let f = mk(6); out("rec", rec(f, 5), f)
+  let g = mk(7); out("tco", tco(g, 6, 1L), g)
+  let h = mk(8); out("ret_then", ret_then(h, 20).to_int64(), h); let h2 = mk(8); out("ret_then2", ret_then(h2, 3).to_int64(), h2)
+  let i = mk(9); out("ret_mentions", ret_mentions(i, 20), i); let i2 = mk(9); out("ret_mentions2", ret_mentions(i2, 3), i2)
+  let j = mk(10); out("some_arg", some_arg(j, 4), j)
+  let k = mk(11); out("args_mix", args_mix(k, 5), k)
+}
+P11N4
+cat > "$TMP_DIR/c11_n6.pion" <<'P11N6'
+struct S { mut h : Int64; mut n : Int; mut b : Bool }
+struct Row { name : String; k : Int }
+let LOG : Array[Int64] = []
+fn t2(s : S, k : Int) -> (Int, Int64) { s.h = s.h + k.to_int64(); (k + 1, s.h) }
+fn t3(s : S, k : Int) -> (Int, Int, Int64) { s.h = s.h * 2L + 1L; (k + 1, k + 2, s.h) }
+fn t5(s : S, k : Int) -> (Int, Int, Int64, Bool, UInt64) { s.h = s.h * 2L + 1L; s.n = s.n + k; (k + 1, k + 2, s.h, s.b, s.h.to_uint64() + 7UL) }
+fn trc(s : S, k : Int) -> (String, Array[Int], Row, Int64) { s.h = s.h + 5L; s.b = !s.b; ("x" + k.to_string(), [k, k + 1], Row::{ name: "r" + s.h.to_string(), k }, s.h) }
+fn tnest(s : S, k : Int) -> ((Int, Int64), String) { s.h = s.h + 1L; ((k, s.h), "n" + s.h.to_string()) }
+fn res(s : S, k : Int) -> Result[(Int, Int, Int64), String] { s.h = s.h + 1L; if k > 6 { Err("k" + k.to_string()) } else { Ok((k + 1, k + 3, s.h)) } }
+fn u2(p : S, n : Int) -> Int64 {
+  let mut i = 0; let mut acc = 0L
+  while i < n { let mut j = 0; while j < 3 { p.h = p.h + 1L; j = j + 1 }; let (a, b) = t2(p, i); acc = acc * 3L + a.to_int64() + b + p.h; i = i + 1 }
+  acc
+}
+fn u3(p : S, n : Int) -> Int64 {
+  let mut i = 0; let mut acc = 0L
+  while i < n {
+    while p.h < 50L { p.h = p.h * 2L + 1L }
+    let (a, b, c) = t3(p, i)
+    p.h = p.h % 40L + a.to_int64() + b.to_int64()
+    if c == 101L { return acc + p.h }
+    i = a; acc = acc * 3L + c + p.h
+  }
+  acc
+}
+fn u5(p : S, n : Int) -> Int64 {
+  let mut i = 0; let mut acc = 0L
+  while i < n {
+    let mut j = 0; while j < 4 { p.h = p.h + 1L; p.n = p.n + 1; j = j + 1 }
+    let (a, _, c, d, e) = t5(p, i)
+    LOG.push(p.h)
+    acc = acc * 5L + a.to_int64() + c + (if d { 1L } else { 0L }) + e.to_int64() + p.n.to_int64()
+    p.b = p.h % 2L == 0L; i = i + 1
+  }
+  acc
+}
+fn urc(p : S, n : Int) -> String {
+  let mut i = 0; let sb = StringBuilder::new()
+  while i < n {
+    let mut j = 0; while j < 4 { p.h = p.h + 1L; j = j + 1 }
+    let (s, xs, r, h) = trc(p, i); p.h = p.h + h
+    sb.write_string(s + r.name + xs[1].to_string() + p.h.to_string() + (if p.b { "T" } else { "F" })); i = i + 1
+  }
+  sb.to_string()
+}
+fn unest(p : S, n : Int) -> String {
+  let mut i = 0; let sb = StringBuilder::new()
+  while i < n {
+    let mut j = 0; while j < 4 { p.h = p.h + 1L; j = j + 1 }
+    let (kh, s) = tnest(p, i); let (k, h) = kh
+    sb.write_string(s + (h + k.to_int64() + p.h).to_string())
+    let t = tnest(p, i); let (kh2, s2) = t; let (k2, h2) = kh2
+    sb.write_string(s2 + (h2 + k2.to_int64() + p.h + (t.0).1).to_string()); i = i + 1
+  }
+  sb.to_string()
+}
+fn ures(p : S, n : Int) -> Result[Int64, String] {
+  let mut i = 0; let mut acc = 0L
+  while i < n {
+    let mut j = 0; while j < 4 { p.h = p.h + 1L; j = j + 1 }
+    let (a, b, h) = res(p, i)?; p.h = p.h + a.to_int64()
+    acc = acc * 3L + h + b.to_int64() + p.h; i = i + 1
+  }
+  Ok(acc)
+}
+fn ulast(p : S, n : Int) -> Int64 {
+  let mut i = 0; while i < n { p.h = p.h + 1L; i = i + 1 }
+  let (a, b, c) = t3(p, i); return a.to_int64() * 100L + b.to_int64() * 10L + c
+}
+fn uloopend(p : S, n : Int) -> Int64 {
+  let mut i = 0; let mut x = 0; let mut y = 0L
+  while i < n { p.h = p.h + 1L; i = i + 1; if i % 2 == 0 { let (a, b, c) = t3(p, i); x = x + a + b; y = c } }
+  while i > 0 { p.h = p.h + 1L; i = i - 1 }
+  p.h + x.to_int64() + y
+}
+fn mk() -> S { S::{ h: 1L, n: 0, b: false } }
+pub fn main(w : World) -> Unit {
+  let out = fn(k : String, v : String, s : S) -> Unit { io_println(w, k + "=" + v + " h=" + s.h.to_string() + " n=" + s.n.to_string() + " b=" + (if s.b { "t" } else { "f" })) }
+  let a = mk(); out("u2", u2(a, 5).to_string(), a)
+  let b = mk(); out("u3", u3(b, 9).to_string(), b)
+  let c = mk(); out("u5", u5(c, 6).to_string(), c)
+  let d = mk(); out("urc", urc(d, 5), d)
+  let e = mk(); out("unest", unest(e, 4), e)
+  let f = mk(); out("ures", (match ures(f, 5) { Ok(v) => "ok" + v.to_string(); Err(m) => "err" + m }), f)
+  let g = mk(); out("ures2", (match ures(g, 12) { Ok(v) => "ok" + v.to_string(); Err(m) => "err" + m }), g)
+  let h = mk(); out("ulast", ulast(h, 5).to_string(), h)
+  let i = mk(); out("uloopend", uloopend(i, 7).to_string(), i)
+  let mut t = 0L; for v in LOG { t = t * 3L + v }; io_println(w, "log=" + t.to_string())
+}
+P11N6
+cat > "$TMP_DIR/c11_g1b.pion" <<'P11G1B'
+struct S { mut h : Int64; mut n : Int; tag : Int }
+struct Box { s : S; mut k : Int }
+#thread_local
+let G : S = S::{ h: 0L, n: 0, tag: 5 }
+#thread_local
+let REG : Array[S] = []
+fn wr(k : Int) -> Int { let mut j = 0; while j < 2 { G.h = G.h * 3L + k.to_int64(); G.n = G.n + 1; j = j + 1 }; G.n }
+fn wrreg(k : Int) -> Int { let mut j = 0; while j < 1 { if REG.length() > 0 { REG[0].h = REG[0].h + k.to_int64(); REG[0].n = REG[0].n * 2 }; j = j + 1 }; k }
+fn wrbox(b : Box) -> Unit { let mut j = 0; while j < 1 { b.s.h = b.s.h - 7L; b.s.n = b.s.n + 100; b.k = b.k + 1; j = j + 1 } }
+fn keep(s : S) -> Unit { let mut j = 0; while j < 1 { REG.clear(); REG.push(s); j = j + 1 } }
+trait T1 { fn go(self : Self, k : Int) -> Int }
+impl T1 for Box { fn go(self : Box, k : Int) -> Int { let mut j = 0; while j < 1 { self.s.h = self.s.h + 1000L; self.s.n = self.s.n + k; j = j + 1 }; self.s.n } }
+fn glob(p : S, n : Int) -> Int64 {
+  let mut i = 0; while i < n { p.h = p.h + 1L; p.n = p.n + 1; i = i + 1 }
+  let a = wr(4)
+  while i < 2 * n { p.h = p.h + 1L; p.n = p.n + p.tag; i = i + 1 }
+  p.h * 100L + p.n.to_int64() + a.to_int64()
+}
+fn outer(p : S, n : Int) -> Int64 {
+  let mut i = 0; let mut acc = 0
+  while i < n {
+    let mut j = 0; while j < 3 { p.h = p.h * 2L + j.to_int64(); p.n = p.n + 1; j = j + 1 }
+    if i % 2 == 0 { acc = acc + wr(i) }
+    if p.n > 40 { break }
+    if i == 3 { i = i + 2; continue }
+    i = i + 1
+  }
+  p.h + p.n.to_int64() * 1000L + acc.to_int64()
+}
+fn reg(p : S, n : Int) -> Int64 {
+  let mut i = 0; while i < n { p.h = p.h + 2L; p.n = p.n + 1; i = i + 1 }
+  keep(p)
+  while i < 2 * n { p.h = p.h + 2L; p.n = p.n + 1; i = i + 1 }
+  let z = wrreg(9); p.h * 7L + p.n.to_int64() + z.to_int64()
+}
+fn boxed(p : S, b : Box, n : Int) -> Int64 {
+  let mut i = 0; while i < n { p.h = p.h + 2L; p.n = p.n + 1; i = i + 1 }
+  wrbox(b); let r = p.h; b.k = b.k + 1
+  while i < 2 * n { p.h = p.h + 2L; p.n = p.n + 1; i = i + 1 }
+  let g = b.go(3); r * 13L + p.h * 7L + p.n.to_int64() + g.to_int64()
+}
+fn cb(p : S, f : (Int) -> Int, n : Int) -> Int64 {
+  let mut i = 0; while i < n { p.h = p.h + 2L; p.n = p.n + 1; i = i + 1 }
+  let g = f(2); let u = p.h
+  while i < 3 * n { p.h = p.h + 1L; p.n = p.n + g; i = i + 1 }
+  u + p.h * 3L + p.n.to_int64()
+}
+fn early(p : S, n : Int) -> Option[Int64] {
+  let mut i = 0; while i < n { p.h = p.h + 1L; p.n = p.n + 1; if p.n == 7 { return Some(p.h) }; i = i + 1 }
+  if wr(1) > 1000 { return None }; Some(p.h + p.n.to_int64())
+}
+fn q(k : Int) -> Result[Int, String] { let mut j = 0; while j < 1 { G.h = G.h + 50L; j = j + 1 }; if k > 3 { Err("k" + k.to_string()) } else { Ok(k) } }
+fn quest(p : S, n : Int) -> Result[Int64, String] {
+  let mut i = 0; while i < n { p.h = p.h + 1L; p.n = p.n + 1; i = i + 1 }
+  let a = q(n)?
+  while i < 2 * n { p.h = p.h + 1L; p.n = p.n + 1; i = i + 1 }
+  Ok(p.h + a.to_int64())
+}
+fn st() -> String { G.h.to_string() + "/" + G.n.to_string() }
+pub fn main(w : World) -> Unit {
+  io_println(w, "glob " + glob(G, 5).to_string() + " " + st())
+  io_println(w, "outer " + outer(G, 9).to_string() + " " + st())
+  io_println(w, "reg " + reg(G, 4).to_string() + " " + st())
+  let b = Box::{ s: G, k: 1 }
+  io_println(w, "boxed " + boxed(G, b, 4).to_string() + " " + st() + " " + b.k.to_string())
+  io_println(w, "cb " + cb(G, fn(x : Int) -> Int { wr(x) }, 3).to_string() + " " + st())
+  G.n = 3
+  io_println(w, "early " + early(G, 9).unwrap_or(-1L).to_string() + " " + st())
+  io_println(w, "early2 " + early(G, 9).unwrap_or(-1L).to_string() + " " + st())
+  for k in [2, 5] { match quest(G, k) { Ok(v) => io_println(w, "quest ok " + v.to_string() + " " + st()); Err(e) => io_println(w, "quest err " + e + " " + st()) } }
+  let o = S::{ h: 1L, n: 1, tag: 2 }
+  io_println(w, "other " + glob(o, 5).to_string() + " " + o.h.to_string() + " " + st())
+}
+P11G1B
+cat > "$TMP_DIR/c11_n5b.pion" <<'P11N5B'
+struct S { mut h : Int64; mut n : Int64 }
+struct Slot { mut s : S; mut o : Option[S] }
+struct Own { s : S; k : Int }
+let ARR : Array[S] = []
+let SLOT : Slot = Slot::{ s: S::{ h: 0L, n: 0L }, o: None }
+let TAB : Map[Int, S] = Map([])
+let FRESH : Array[S] = []
+fn drop_arr() -> Unit { let mut k = 0; while k < 1 { ARR.clear(); refill(); k = k + 1 } }
+fn drop_arr_with(s : S) -> Unit { let mut k = 0; while k < 1 { s.n = s.n + 1L; ARR.clear(); refill(); k = k + 1 } }
+fn drop_slot() -> Unit { let mut k = 0; while k < 1 { SLOT.s = S::{ h: 777L, n: 1L }; SLOT.o = None; refill(); k = k + 1 } }
+fn drop_tab() -> Unit { let mut k = 0; while k < 1 { TAB.clear(); refill(); k = k + 1 } }
+fn refill() -> Unit { let mut i = 0; while i < 8 { FRESH.push(S::{ h: 5000L + i.to_int64(), n: 9L }); i = i + 1 } }
+fn noop() -> Unit { let mut k = 0; while k < 1 { if FRESH.length() > 100000 { FRESH.clear() }; k = k + 1 } }
+fn sum() -> Int64 { let mut t = 0L; for s in FRESH { t = t * 3L + s.h + s.n }; FRESH.clear(); t }
+fn by_arr(p : S, n : Int, never : Bool) -> Int64 { let mut i = 0; while i < n { p.h = p.h + 1L; p.n = p.n + 2L; i = i + 1 }; let r = p.h; drop_arr(); noop(); r }
+fn by_arr_with(p : S, n : Int, never : Bool) -> Int64 { let mut i = 0; while i < n { p.h = p.h + 1L; p.n = p.n + 2L; i = i + 1 }; let r = p.h; drop_arr_with(p); noop(); r }
+fn by_slot(p : S, n : Int, never : Bool) -> Int64 { let mut i = 0; while i < n { p.h = p.h + 1L; p.n = p.n + 2L; i = i + 1 }; let r = p.h; drop_slot(); noop(); if never { p.h = 0L }; r }
+fn by_tab(p : S, n : Int, never : Bool) -> Int64 { let mut i = 0; while i < n { p.h = p.h + 1L; p.n = p.n + 2L; i = i + 1 }; let r = p.h; drop_tab(); let mut j = 0; while j < n { if never { p.h = p.h + 1L; p.n = p.n * 2L }; noop(); j = j + 1 }; r }
+fn by_pop(p : S, xs : Array[Own], n : Int) -> Int { let mut i = 0; while i < n { p.h = p.h + 1L; i = i + 1 }; xs.clear(); let mut j = 0; let ys : Array[Int64] = []; while j < 16 { ys.push(j.to_int64()); j = j + 1 }; ys.length() + i }
+fn by_set(p : S, xs : FixedArray[Own], o : Own, n : Int) -> Int { let mut i = 0; while i < n { p.h = p.h + 1L; i = i + 1 }; xs[0] = o; let b = Bytes::new(32); b[3] = 7.to_byte(); b.length() + i }
+fn by_trunc(p : S, xs : Array[Own], n : Int) -> Int { let mut i = 0; while i < n { p.h = p.h + 1L; xs.truncate(0); i = i + 1 }; let b = Bytes::new(16); b.length() + i }
+pub fn main(w : World) -> Unit {
+  let never = FRESH.length() > 5
+  ARR.push(S::{ h: 1L, n: 2L }); io_println(w, "arr[0] " + by_arr(ARR[0], 4, never).to_string() + " " + sum().to_string())
+  ARR.push(S::{ h: 1L, n: 2L }); { let s = ARR[0]; let r = by_arr(s, 4, never); io_println(w, "let " + r.to_string() + " " + sum().to_string()) }
+  ARR.push(S::{ h: 3L, n: 2L }); let mut t = 0L; for s in ARR { t = t + by_arr(s, 4, never); break }; io_println(w, "for " + t.to_string() + " " + sum().to_string())
+  io_println(w, "slot.s " + by_slot(SLOT.s, 4, never).to_string() + " " + sum().to_string())
+  SLOT.o = Some(S::{ h: 4L, n: 2L }); match SLOT.o { Some(s) => io_println(w, "slot.o " + by_slot(s, 4, never).to_string() + " " + sum().to_string()); None => () }
+  TAB.set(1, S::{ h: 6L, n: 2L }); match TAB.get(1) { Some(s) => io_println(w, "tab " + by_tab(s, 4, never).to_string() + " " + sum().to_string()); None => () }
+  ARR.push(S::{ h: 1L, n: 2L }); io_println(w, "with p " + by_arr_with(ARR[0], 4, never).to_string() + " " + sum().to_string())
+  io_println(w, "temp " + by_arr(S::{ h: 8L, n: 1L }, 4, never).to_string() + " " + sum().to_string())
+  let xs = [Own::{ s: S::{ h: 1L, n: 1L }, k: 1 }]; io_println(w, "pop " + by_pop(xs[0].s, xs, 5).to_string() + " " + xs.length().to_string())
+  let fa = FixedArray::make(1, Own::{ s: S::{ h: 1L, n: 1L }, k: 1 }); io_println(w, "set " + by_set(fa[0].s, fa, Own::{ s: S::{ h: 9L, n: 1L }, k: 2 }, 5).to_string() + " " + fa[0].s.h.to_string())
+  let zs = [Own::{ s: S::{ h: 1L, n: 1L }, k: 1 }]; io_println(w, "trunc " + by_trunc(zs[0].s, zs, 5).to_string() + " " + zs.length().to_string())
+}
+P11N5B
+cat > "$TMP_DIR/c11_n4.exp" <<'E4'
+store=17553 h=559 n=6 b=f keep=565
+store2=1135469 h=4578 n=11 b=f keep=36712
+loopcall=160049 h=15709 n=6 b=t keep=272699
+pair=3046 h=42 n=0 b=f keep=272699
+trait=579 h=211 n=4 b=f keep=272699
+cb=95 h=95 n=2 b=f keep=272699
+rec=228 h=57 n=0 b=f keep=272699
+tco=2744 h=22 n=0 b=f keep=272699
+ret_then=50 h=7 n=0 b=f keep=7
+ret_then2=3 h=104 n=0 b=f keep=7
+ret_mentions=570 h=57 n=0 b=f keep=7
+ret_mentions2=104 h=104 n=0 b=f keep=7
+some_arg=1005 h=1005 n=0 b=f keep=7
+args_mix=1040408111 h=111 n=0 b=f keep=7
+E4
+cat > "$TMP_DIR/c11_n6.exp" <<'E6'
+u2=1659 h=26 n=0 b=f
+u3=1525977 h=54 n=0 b=f
+u5=190134 h=631 n=39 b=f
+urc=x0r10120Tx1r29258Fx2r673134Tx3r1434286Fx4r2955590T h=590 n=0 b=t
+unest=n612n721n1225n1340n1838n1959n2451n2578 h=25 n=0 b=f
+ures=ok2796 h=41 n=0 b=f
+ures2=errk7 h=69 n=0 b=f
+ulast=683 h=13 n=0 b=f
+uloopend=127 h=51 n=0 b=f
+log=10024
+E6
+cat > "$TMP_DIR/c11_g1b.exp" <<'EG'
+glob 6639 66/32
+outer 2803302 2758220/45
+reg 19307830 2758245/106
+boxed 55172410 2759254/217 3
+cb 99334964 24833354/1554
+early 24833358 24833358/7
+early2 223500325 223500307/18
+quest ok 223500363 223500361/22
+quest err k5 223500416/27
+other 1145 11 2011503760/29
+EG
+cat > "$TMP_DIR/c11_n5b.exp" <<'EN'
+arr[0] 5 16431156
+let 5 16431156
+for 7 16431156
+slot.s 4 16431156
+slot.o 8 16431156
+tab 10 16431156
+with p 5 16431156
+temp 12 16431156
+pop 21 0
+set 37 9
+trunc 21 0
+EN
+for EX in n4 n6 g1b n5b; do
+  for MODE in "" "--release"; do
+    TAG="${MODE#--}"; TAG="${TAG:-dev}"
+    PION_CACHE_DIR="$CAS_C11" "$PIONC" build $MODE -o "$TMP_DIR/c11_${EX}_$TAG" "$TMP_DIR/c11_${EX}.pion"
+    "$TMP_DIR/c11_${EX}_$TAG" > "$TMP_DIR/c11_${EX}.got"
+    diff -u "$TMP_DIR/c11_${EX}.exp" "$TMP_DIR/c11_${EX}.got"
+    if [ -f "$TMP_DIR/libpionrt_asan.a" ]; then
+      PION_CACHE_DIR="$CAS_C11" "$PIONC" build $MODE --emit-staticlib "$TMP_DIR/libc11_${EX}_$TAG.a" "$TMP_DIR/c11_${EX}.pion"
+      "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libc11_${EX}_$TAG.a" -Wl,--no-whole-archive "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c11_${EX}_asan_$TAG" 2>/dev/null \
+        || "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libc11_${EX}_$TAG.a" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c11_${EX}_asan_$TAG"
+      ASAN_EX_OPTS="detect_leaks=1:free_fill_byte=221:max_free_fill_size=65536"
+      if [ "$(uname -s)" = "Darwin" ]; then ASAN_EX_OPTS="detect_leaks=0:free_fill_byte=221:max_free_fill_size=65536"; fi
+      ASAN_OPTIONS="$ASAN_EX_OPTS" "$TMP_DIR/c11_${EX}_asan_$TAG" > "$TMP_DIR/c11_${EX}.got"
+      diff -u "$TMP_DIR/c11_${EX}.exp" "$TMP_DIR/c11_${EX}.got"
+    fi
+    if command -v node >/dev/null 2>&1; then
+      PION_CACHE_DIR="$CAS_C11" "$PIONC" build $MODE --target wasm32 -o "$TMP_DIR/c11_${EX}_$TAG.wasm" "$TMP_DIR/c11_${EX}.pion"
+      node "$WASM_RT" "$TMP_DIR/c11_${EX}_$TAG.wasm" > "$TMP_DIR/c11_${EX}.got"
+      diff -u "$TMP_DIR/c11_${EX}.exp" "$TMP_DIR/c11_${EX}.got"
+    fi
+  done
+  echo "p96 Case 11 $EX OK (native/ASan/wasm32 dev+release)"
+done
+echo "p96 Case 11 OK (writeback-safe mut POD param SROA, Eq, canon, Wasm32 trap+OOM, n4/n6/g1b/n5b, global/xpkg alias, cold Err, ctrl)"

@@ -4874,3 +4874,442 @@ test "pir sroa: non-escaping empty Array 64 B stack header and escape safety" {
     assert_true(f.contains("pion_arr_new") && !f.contains("$__pion_sarr_") && !f.contains("562962838323201"), name + " must stay on pion_arr_new:\n" + f)
   }
 }
+
+///|
+test "pir sroa: writeback-safe mut POD struct parameter scalarization and alias safety" {
+  let lib_src =
+    #|pub struct LibSink {
+    #|  pub mut h : Int64
+    #|  pub mut bad : Bool
+    #|}
+    #|#thread_local
+    #|pub let G_LIB : LibSink = LibSink::{ h: 0L, bad: false }
+    #|pub fn lib_bump_global(k : Int64) -> Int64 {
+    #|  G_LIB.h = G_LIB.h + k
+    #|  G_LIB.bad = true
+    #|  G_LIB.h
+    #|}
+    #|pub fn lib_cold_err(row : Int) -> String {
+    #|  "e:" + row.to_string()
+    #|}
+    #|pub fn lib_gen_eq[T : Eq](p : LibSink, x : T, y : T, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  let mut hit = 0L
+    #|  while i < n { p.h = p.h + 1L; if x == y { hit = hit + 1L }; i = i + 1 }
+    #|  hit * 1000L + p.h
+    #|}
+  let app_src =
+    #|import "wplib"
+    #|#derive(Eq)
+    #|struct Sink2 {
+    #|  mut h : Int64
+    #|  mut bad : Bool
+    #|}
+    #|#derive(Eq)
+    #|struct WrapEq {
+    #|  kind : Int
+    #|  at : Sink2
+    #|}
+    #|struct UKey { k : Int }
+    #|impl Eq for UKey {
+    #|  fn equal(a : UKey, b : UKey) -> Bool {
+    #|    G_APP.h = G_APP.h + 100L
+    #|    a.k == b.k
+    #|  }
+    #|}
+    #|enum UCol { Red; Blue }
+    #|impl Eq for UCol {
+    #|  fn equal(a : UCol, b : UCol) -> Bool {
+    #|    G_APP.h = G_APP.h + 10L
+    #|    match (a, b) { (Red, Red) => true; (Blue, Blue) => true; _ => false }
+    #|  }
+    #|}
+    #|let URED : UCol = Red
+    #|struct Sink4 {
+    #|  id : Int
+    #|  mut a : Int
+    #|  mut b : Int64
+    #|  mut f : Float
+    #|}
+    #|struct Sink5 {
+    #|  mut f0 : Int
+    #|  mut f1 : Int
+    #|  mut f2 : Int
+    #|  mut f3 : Int
+    #|  mut f4 : Int
+    #|}
+    #|struct Wrap2 {
+    #|  s : Sink2
+    #|}
+    #|struct RcSink2 {
+    #|  mut n : Int
+    #|  mut s : String
+    #|}
+    #|#thread_local
+    #|let G_APP : Sink2 = Sink2::{ h: 0L, bad: false }
+    #|fn app_bump(k : Int64) -> Unit {
+    #|  let mut j = 0
+    #|  while j < 1 {
+    #|    G_APP.h = G_APP.h + k
+    #|    G_APP.bad = true
+    #|    j = j + 1
+    #|  }
+    #|}
+    #|fn app_bump_inline(k : Int64) -> Unit {
+    #|  G_APP.h = G_APP.h + k
+    #|  G_APP.bad = true
+    #|}
+    #|fn cold_scalar_row(pos : Int, sink : Sink2) -> (Int, Int, Option[String]) {
+    #|  let mut p = pos
+    #|  let mut k = 0
+    #|  while k < 1 {
+    #|    if p < 0 { sink.bad = true; return (0, 0, Some("neg")) }
+    #|    sink.h = sink.h + p.to_int64()
+    #|    p = p + 1
+    #|    k = k + 1
+    #|  }
+    #|  (p, 1, None)
+    #|}
+    #|pub fn hot_bytes_simd(data : Bytes, sink : Sink2, max_f : Int, p3 : Int, p4 : Int, p5 : Int, p6 : Int) -> Result[Int, String] {
+    #|  let n = data.length()
+    #|  let mq : FixedArray[UInt64] = FixedArray::make(1, 0UL)
+    #|  let md : FixedArray[UInt64] = FixedArray::make(1, 0UL)
+    #|  let ml : FixedArray[UInt64] = FixedArray::make(1, 0UL)
+    #|  let mc : FixedArray[UInt64] = FixedArray::make(1, 0UL)
+    #|  let mut pos = p3 + p4 + p5 + p6
+    #|  let mut rows = 0
+    #|  while pos < n {
+    #|    let adv = simd_csv_masks_bytes(data, pos, n, 44, 34, mq, md, ml, mc)
+    #|    if adv <= 0 { break }
+    #|    let mut sep = md[0]
+    #|    if mq[0] != 0UL {
+    #|      let (ni, nr, eo) = cold_scalar_row(pos, sink)
+    #|      match eo { Some(e) => return Err(e); None => () }
+    #|      pos = ni
+    #|      rows = rows + nr
+    #|      continue
+    #|    }
+    #|    while sep != 0UL {
+    #|      let t = sep.trailing_zeros()
+    #|      sink.h = (sink.h ^ (pos + t).to_int64()) * 1099511628211L
+    #|      rows = rows + 1
+    #|      if rows > max_f {
+    #|        sink.bad = true
+    #|        return Err(wplib::lib_cold_err(rows))
+    #|      }
+    #|      sep = sep & (sep - 1UL)
+    #|    }
+    #|    pos = pos + adv
+    #|  }
+    #|  if sink.bad { return Err("bad") }
+    #|  Ok(rows)
+    #|}
+    #|pub fn hot_pure_sink4(data : Bytes, s : Sink4) -> Int64 {
+    #|  let mut i = 0
+    #|  let n = data.length()
+    #|  while i < n {
+    #|    let v = data[i].to_int()
+    #|    s.a = s.a + v + s.id
+    #|    s.b = s.b + v.to_int64()
+    #|    s.f = s.f + 0.5.to_float()
+    #|    i = i + 1
+    #|  }
+    #|  s.b + s.a.to_int64() + s.f.to_int().to_int64()
+    #|}
+    #|pub fn hot_wasm_trap_after(s : Sink2, xs : Array[Int], n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 3L; i = i + 1 }
+    #|  s.h + xs[n].to_int64()
+    #|}
+    #|pub fn call_local_alias(s : Sink2, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 10L; i = i + 1 }
+    #|  app_bump(5L)
+    #|  s.h + 1L
+    #|}
+    #|pub fn call_xpkg_alias(s : wplib::LibSink, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 3L; i = i + 1 }
+    #|  let _ = wplib::lib_bump_global(7L)
+    #|  s.h
+    #|}
+    #|pub fn call_before_ret_reads(s : Sink2, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 2L; i = i + 1 }
+    #|  app_bump(100L)
+    #|  s.h
+    #|}
+    #|pub fn fail_barrier_in_loop(s : Sink2, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    s.h = s.h + 10L
+    #|    if i == 2 { app_bump(5L) }
+    #|    i = i + 1
+    #|  }
+    #|  s.h
+    #|}
+    #|pub fn fail_sb_in_loop(s : Sink2, d : Bytes, sb : StringBuilder) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < d.length() {
+    #|    s.h = s.h + 1L
+    #|    sb.write_byte(d[i])
+    #|    i = i + 1
+    #|  }
+    #|  s.h
+    #|}
+    #|pub fn fail_rare_if(s : Sink2, d : Bytes) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < d.length() {
+    #|    if d[i].to_int() == 44 { s.h = s.h + 1L }
+    #|    i = i + 1
+    #|  }
+    #|  s.h
+    #|}
+    #|pub fn fail_derived_eq_wrapper(s : Sink2, cur : WrapEq, goal : WrapEq, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut hit = -1
+    #|  while i < n { s.h = s.h + 1L; if cur == goal { hit = i }; i = i + 1 }
+    #|  hit
+    #|}
+    #|pub fn fail_user_eq(s : Sink2, a : UKey, b : UKey, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 1L; if a == b { s.h = s.h + 2L }; i = i + 1 }
+    #|  s.h
+    #|}
+    #|pub fn fail_match_const_eq(s : Sink2, xs : Array[UCol]) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < xs.length() { s.h = s.h + 1L; match xs[i] { URED => s.h = s.h + 2L; _ => () }; i = i + 1 }
+    #|  s.h
+    #|}
+    #|pub fn fail_generic_eq[T : Eq](s : Sink2, xs : Array[T], x : T) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < xs.length() { s.h = s.h + 1L; if xs[i] == x { s.h = s.h + 2L }; i = i + 1 }
+    #|  s.h
+    #|}
+    #|pub fn fail_tail_ne(s : Sink2, a : UKey, b : UKey, n : Int) -> Bool {
+    #|  let mut i = 0
+    #|  while i < n { s.h = s.h + 1L; i = i + 1 }
+    #|  a != b
+    #|}
+    #|pub fn fail_arr_opt_tup_eq(s : Sink2, xs : Array[UKey], ys : Array[UKey], ox : Option[UKey], oy : Option[UKey], tx : (UKey, Int), ty : (UKey, Int), n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    s.h = s.h + 1L
+    #|    if xs == ys || ox == oy || tx == ty { s.h = s.h + 2L }
+    #|    i = i + 1
+    #|  }
+    #|  s.h
+    #|}
+    #|pub fn fail_eq_use(s : Sink2) -> Int64 {
+    #|  fail_generic_eq(s, [UKey::{ k: 1 }], UKey::{ k: 1 }) + wplib::lib_gen_eq(wplib::G_LIB, UKey::{ k: 1 }, UKey::{ k: 1 }, 2)
+    #|}
+    #|pub fn fail_inlined_global(s : Sink2, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    s.h = s.h + 10L
+    #|    if i == 2 { app_bump_inline(5L) }
+    #|    i = i + 1
+    #|  }
+    #|  s.h
+    #|}
+    #|pub fn fail_two_params(a : Sink2, b : Sink2) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < 5 {
+    #|    a.h = a.h + 1L
+    #|    b.h = b.h + a.h
+    #|    i = i + 1
+    #|  }
+    #|  b.h
+    #|}
+    #|pub fn fail_local_same_ty(s : Sink2, n : Int) -> Int64 {
+    #|  let mut i = 0
+    #|  let t = Sink2::{ h: 1L, bad: false }
+    #|  let arr : Array[Sink2] = [t]
+    #|  while i < n {
+    #|    s.h = s.h + arr[0].h
+    #|    i = i + 1
+    #|  }
+    #|  s.h
+    #|}
+    #|pub fn fail_wrapper(s : Sink2, w : Wrap2) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < 5 {
+    #|    w.s.h = w.s.h + 1L
+    #|    s.h = s.h + 2L
+    #|    i = i + 1
+    #|  }
+    #|  s.h
+    #|}
+    #|pub fn fail_arr_param(s : Sink2, xs : Array[Sink2]) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < xs.length() { s.h = s.h + 1L; i = i + 1 }
+    #|  s.h
+    #|}
+    #|pub fn fail_opt_param(s : Sink2, ox : Option[Sink2]) -> Int64 {
+    #|  let mut i = 0
+    #|  while i < 4 { s.h = s.h + 1L; i = i + 1 }
+    #|  match ox { Some(x) => s.h + x.h; None => s.h }
+    #|}
+    #|pub fn fail_sink5(s : Sink5, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n { s.f0 = s.f0 + 1; s.f4 = s.f4 + s.f0; i = i + 1 }
+    #|  s.f4
+    #|}
+    #|pub fn fail_ro(s : Sink2, n : Int) -> Int64 {
+    #|  let mut acc = 0L
+    #|  let mut i = 0
+    #|  while i < n { acc = acc + s.h; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn fail_noloop(s : Sink2) -> Int64 {
+    #|  s.h = s.h + 1L
+    #|  s.h
+    #|}
+    #|pub fn fail_ret_esc(s : Sink2) -> Sink2 {
+    #|  let mut i = 0
+    #|  while i < 3 { s.h = s.h + 1L; i = i + 1 }
+    #|  s
+    #|}
+    #|pub fn fail_rc_field(s : RcSink2, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n { s.n = s.n + 1; i = i + 1 }
+    #|  s.n
+    #|}
+    #|pub fn fail_clo_cap(s : Sink2) -> () -> Int64 {
+    #|  let mut i = 0
+    #|  while i < 3 { s.h = s.h + 1L; i = i + 1 }
+    #|  fn() -> Int64 { s.h }
+    #|}
+  let lib = qso_chk("wplib", lib_src, [], [])
+  let app = qso_chk("wpapp", app_src, [lib], ["wplib"])
+  let count_sub = fn(hay : String, needle : String) -> Int {
+    let mut c = 0
+    let mut pos = 0
+    while pos + needle.length() <= hay.length() {
+      let rest = slice_str(hay, pos, hay.length())
+      let idx = rest.index_of(needle)
+      if idx < 0 { break }
+      c = c + 1
+      pos = pos + idx + needle.length()
+    }
+    c
+  }
+  for wasm in [false, true] {
+    let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, ["wplib"], wasm, if wasm { "wasm32" } else { "" }, "", false).ssa
+    // hot_bytes_simd: 7 params, trap-free inner loop, cold bare-sink fallback.
+    // Wasm32 must scalarize with 0 %p1 refs in the inner loop; Native guards arity > 6.
+    let f_hot = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_hot_bytes_simd")
+    assert_true(f_hot.length() > 0, "missing hot_bytes_simd")
+    let mul_pos = f_hot.index_of("1099511628211")
+    let hot_head = slice_str(f_hot, 0, if f_hot.length() > 360 { 360 } else { f_hot.length() })
+    if wasm {
+      assert_true(hot_head.contains("loadl %p1"), "wasm hot_bytes_simd must load sink.h once at entry:\n" + f_hot)
+      assert_true(mul_pos > 0, "wasm hot_bytes_simd missing FNV mul:\n" + f_hot)
+      let hot_pre = slice_str(f_hot, 0, mul_pos)
+      let mut wh_pos = -1
+      let mut wp_i = 0
+      while wp_i < hot_pre.length() {
+        let wi = slice_str(hot_pre, wp_i, hot_pre.length()).index_of("@wh_b_")
+        if wi < 0 { break }
+        wh_pos = wp_i + wi
+        wp_i = wp_i + wi + 6
+      }
+      let hot_tail = slice_str(f_hot, mul_pos, f_hot.length())
+      let hot_then_off = hot_tail.index_of("@pir_then_")
+      let hot_endif_off = if hot_then_off > 0 { slice_str(hot_tail, hot_then_off, hot_tail.length()).index_of("@pir_endif_") } else { -1 }
+      let hot_end_off = if hot_then_off > 0 && hot_endif_off > 0 {
+        slice_str(hot_tail, hot_then_off + hot_endif_off, hot_tail.length()).index_of("@wh_e_")
+      } else { -1 }
+      assert_true(wh_pos >= 0 && hot_then_off > 0 && hot_endif_off > 0 && hot_end_off > 0,
+        "wasm hot_bytes_simd loop markers missing:\n" + f_hot)
+      let hot_part1 = slice_str(f_hot, wh_pos, mul_pos + hot_then_off)
+      let hot_part2 = slice_str(hot_tail, hot_then_off + hot_endif_off, hot_then_off + hot_endif_off + hot_end_off)
+      assert_true(!hot_part1.contains("loadl %p1") && !hot_part1.contains(", %p1") && !hot_part2.contains("loadl %p1") && !hot_part2.contains(", %p1"),
+        "wasm hot_bytes_simd must keep sink.h out of linear memory in hot loop:\n" + f_hot)
+      assert_true(f_hot.contains("call $pion_pkg_wpapp_fn_cold_scalar_row"),
+        "wasm hot_bytes_simd must keep cold_scalar_row call:\n" + f_hot)
+    } else {
+      assert_true(!hot_head.contains("=l loadl %p1\n storel "),
+        "native high-arity hot_bytes_simd must skip scalarization:\n" + f_hot)
+    }
+    // hot_pure_sink4 (2 params, `data[i]` in loop): Native scalarizes with 0 loop loads;
+    // Wasm32 skips because `data[i]` may trap and force per-iteration writeback.
+    let f_s4 = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_hot_pure_sink4")
+    if wasm {
+      let s4_head = slice_str(f_s4, 0, if f_s4.length() > 260 { 260 } else { f_s4.length() })
+      assert_true(!s4_head.contains("loadsw %p1\n storew ") && !s4_head.contains("loadl %p1\n storel "),
+        "wasm hot_pure_sink4 must skip trapping loop:\n" + f_s4)
+    } else {
+      assert_true(count_sub(f_s4, "loadw %p1") == 0 && count_sub(f_s4, "loadsw %p1") <= 1, "hot_pure_sink4 unexpected reload:\n" + f_s4)
+      assert_true(f_s4.contains("storel ") && f_s4.contains("storew ") && f_s4.contains("stores "), "hot_pure_sink4 must write back mut fields:\n" + f_s4)
+      let s4_wh = f_s4.index_of("@wh_")
+      assert_true(s4_wh >= 0, "hot_pure_sink4 missing @wh_ loop label:\n" + f_s4)
+      let s4_after = slice_str(f_s4, s4_wh, f_s4.length())
+      let s4_end = s4_after.index_of("@wh_e_")
+      let s4_body = if s4_end > 0 { slice_str(s4_after, 0, s4_end) } else { s4_after }
+      assert_true(count_sub(s4_body, ", %p1") == 0 && count_sub(s4_body, "loadl %p1") == 0,
+        "hot_pure_sink4 must not touch %p1 inside loop:\n" + f_s4)
+    }
+    // Wasm32 trap after trap-free loop must flush dirty field before trapping `xs[n]`.
+    let f_trap = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_hot_wasm_trap_after")
+    assert_true(f_trap.length() > 0 && f_trap.contains("loadl %p0\n storel "), "hot_wasm_trap_after must scalarize:\n" + f_trap)
+    if wasm {
+      let tr_exit = f_trap.index_of("@wh_e_")
+      assert_true(tr_exit > 0 && slice_str(f_trap, tr_exit, f_trap.length()).contains(", %p0"),
+        "wasm hot_wasm_trap_after must flush %p0 before trap:\n" + f_trap)
+    }
+    // Local & cross-package non-pure calls after profitable loop must write back before and reload after.
+    let f_loc = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_call_local_alias")
+    let loc_call = f_loc.index_of("call $pion_pkg_wpapp_fn_app_bump")
+    assert_true(loc_call > 0, "call_local_alias must call app_bump:\n" + f_loc)
+    let loc_before = slice_str(f_loc, 0, loc_call)
+    let loc_after = slice_str(f_loc, loc_call, f_loc.length())
+    assert_true(loc_before.contains("storel ") && loc_before.contains(", %p0") && loc_after.contains("loadl %p0"),
+      "call_local_alias must write back before and reload after app_bump:\n" + f_loc)
+    let f_xp = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_call_xpkg_alias")
+    let xp_call = f_xp.index_of("call $pion_pkg_wplib_fn_lib_bump_global")
+    assert_true(xp_call > 0, "call_xpkg_alias must call lib_bump_global:\n" + f_xp)
+    let xp_before = slice_str(f_xp, 0, xp_call)
+    let xp_after = slice_str(f_xp, xp_call, f_xp.length())
+    assert_true(xp_before.contains("storel ") && xp_before.contains(", %p0") && xp_after.contains("loadl %p0"),
+      "call_xpkg_alias must write back before and reload after lib_bump_global:\n" + f_xp)
+    let f_ret = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_call_before_ret_reads")
+    let ret_call = f_ret.index_of("call $pion_pkg_wpapp_fn_app_bump")
+    assert_true(ret_call > 0 && slice_str(f_ret, ret_call, f_ret.length()).contains("loadl %p0"),
+      "call_before_ret_reads must reload after app_bump when return reads s.h:\n" + f_ret)
+    // Fail-closed cases: no entry->slot copy (compiler emits 1-space indent).
+    for name in [
+      "fail_inlined_global", "fail_barrier_in_loop", "fail_sb_in_loop", "fail_rare_if",
+      "fail_derived_eq_wrapper", "fail_user_eq", "fail_match_const_eq", "fail_tail_ne", "fail_arr_opt_tup_eq",
+      "fail_two_params", "fail_local_same_ty", "fail_wrapper", "fail_arr_param", "fail_opt_param",
+      "fail_sink5", "fail_ro", "fail_noloop", "fail_ret_esc", "fail_rc_field", "fail_clo_cap",
+    ] {
+      let f = qso_extract_fn(ssa, "$pion_pkg_wpapp_fn_" + name)
+      assert_true(f.length() > 0, "missing " + name)
+      let head = slice_str(f, 0, if f.length() > 260 { 260 } else { f.length() })
+      assert_true(!head.contains("=l loadl %p0\n storel ") && !head.contains("=w loadsw %p0\n storew "),
+        name + " must fail closed:\n" + f)
+      if name == "fail_noloop" {
+        assert_true(count_sub(f, "loadl %p0") == 2 && count_sub(f, "storel ") == 1 && !f.contains("=l alloc8 8\n"),
+          "fail_noloop must not scalarize:\n" + f)
+      }
+      if name == "fail_ro" {
+        assert_true(!f.contains(", %p0"), "fail_ro must not emit writeback stores:\n" + f)
+      }
+    }
+    let assert_mono_fail_closed = fn(prefix : String) -> Unit {
+      let idx = ssa.index_of(" " + prefix)
+      assert_true(idx >= 0, "missing mono fn prefix " + prefix)
+      let rest = slice_str(ssa, idx + 1, ssa.length())
+      let lp = rest.index_of("(")
+      assert_true(lp > 0, "malformed mono fn header " + prefix)
+      let sym = slice_str(rest, 0, lp)
+      let f = qso_extract_fn(ssa, sym)
+      assert_true(f.length() > 0, "empty mono fn " + sym)
+      let head = slice_str(f, 0, if f.length() > 260 { 260 } else { f.length() })
+      assert_true(!head.contains("=l loadl %p0\n storel "), sym + " must fail closed:\n" + f)
+    }
+    assert_mono_fail_closed("$pion_pkg_wpapp_fn_fail_generic_eq__mono_")
+    assert_mono_fail_closed("$pion_pkg_wplib_fn_lib_gen_eq__mono_")
+  }
+}
