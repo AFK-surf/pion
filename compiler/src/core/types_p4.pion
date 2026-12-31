@@ -2908,6 +2908,130 @@ fn check_if_expr(
 }
 
 ///|
+fn tc_pat_span(pat : Pattern) -> Span {
+  match pat {
+    PWild(sp)
+    | PIdent(_, sp)
+    | PBool(_, sp)
+    | PInt(_, sp)
+    | PString(_, sp)
+    | PChar(_, sp)
+    | PVariant(_, _, _, _, sp)
+    | PTuple(_, sp) => sp
+  }
+}
+
+///|
+fn tc_join_backtick(names : Array[String]) -> String {
+  let parts : Array[String] = []
+  let mut i = 0
+  while i < names.length() {
+    parts.push("`" + names[i] + "`")
+    i = i + 1
+  }
+  join_strs(parts, ", ")
+}
+
+///|
+/// Ensures a `|` or-pattern alternative binds the exact same variable name set
+/// (order-independent) with `ty_compat_eq` types as the group's first valid
+/// alternative; reports `E_TYPE_MISMATCH` on the offending pattern span.
+fn tc_check_or_group_bindings(
+  tc : TypeChecker,
+  env : Env,
+  pat : Pattern,
+  bind_mark : Int,
+  or_ref : Option[(Array[String], Map[String, Ty])],
+) -> Unit {
+  let fixit = "bind the same variable names with the same types in every `|` alternative, replace unused bindings with `_`, or split this arm into separate `match` arms"
+  let sp = tc_pat_span(pat)
+  let bind_len = env.sc.binds.length()
+  match or_ref {
+    None => {
+      if bind_len <= bind_mark {
+        return
+      }
+      let extra : Array[String] = []
+      let mut bi = bind_mark
+      while bi < bind_len {
+        extra.push(env.sc.binds[bi].name)
+        bi = bi + 1
+      }
+      let noun = if extra.length() == 1 { "variable " } else { "variables " }
+      tc_err(
+        tc,
+        sp,
+        "E_TYPE_MISMATCH",
+        "or-pattern alternative binds unexpected " + noun + tc_join_backtick(extra),
+        "none",
+        join_strs(extra, ", "),
+        fixit,
+      )
+    }
+    Some((ref_names, ref_tys)) => {
+      let cur_names : Array[String] = []
+      let cur_tys : Map[String, Ty] = Map([])
+      let mut bi = bind_mark
+      while bi < bind_len {
+        let b = env.sc.binds[bi]
+        cur_names.push(b.name)
+        cur_tys.set(b.name, b.ty)
+        bi = bi + 1
+      }
+      let missing : Array[String] = []
+      let mut ki = 0
+      while ki < ref_names.length() {
+        let rn = ref_names[ki]
+        match cur_tys.get(rn) {
+          None => missing.push(rn)
+          Some(tk) => {
+            let t0 = ref_tys.get(rn).unwrap_or(TError)
+            if !ty_compat_eq(t0, tk) {
+              let t0_s = tc_fmt_open_opt_ty(t0)
+              let tk_s = tc_fmt_open_opt_ty(tk)
+              tc_err(
+                tc,
+                sp,
+                "E_TYPE_MISMATCH",
+                "or-pattern binding `" + rn + "` has type `" + tk_s + "`, expected `" + t0_s + "`",
+                t0_s,
+                tk_s,
+                "give `" + rn + "` the same type in every `|` alternative, replace an unused binding with `_`, or split this arm into separate `match` arms",
+              )
+            } else if ty_has_unresolved(t0) {
+              ref_tys.set(rn, ty_fill_unresolved(t0, tk))
+            }
+          }
+        }
+        ki = ki + 1
+      }
+      let extra : Array[String] = []
+      let mut ci = 0
+      while ci < cur_names.length() {
+        let cn = cur_names[ci]
+        if !ref_tys.contains(cn) {
+          extra.push(cn)
+        }
+        ci = ci + 1
+      }
+      if missing.length() > 0 || extra.length() > 0 {
+        let msg = if missing.length() > 0 && extra.length() > 0 {
+          "or-pattern alternative binds different variables: missing " + tc_join_backtick(missing) + ", unexpected " + tc_join_backtick(extra)
+        } else if missing.length() > 0 {
+          let noun = if missing.length() == 1 { "binding " } else { "bindings " }
+          "or-pattern alternative is missing " + noun + tc_join_backtick(missing)
+        } else {
+          let noun = if extra.length() == 1 { "variable " } else { "variables " }
+          "or-pattern alternative binds unexpected " + noun + tc_join_backtick(extra)
+        }
+        let found_s = if cur_names.length() > 0 { join_strs(cur_names, ", ") } else { "none" }
+        tc_err(tc, sp, "E_TYPE_MISMATCH", msg, join_strs(ref_names, ", "), found_s, fixit)
+      }
+    }
+  }
+}
+
+///|
 /// `check_expr_inner` arm for `EMatch`, outlined so the dispatcher keeps a small
 /// stack frame (deep `else if` / nested-expression recursion re-enters it per level).
 fn check_match_expr(
@@ -2960,11 +3084,15 @@ fn check_match_expr(
   // The arm that says what the others are to give.
   let mut first = -1
   let mut has_never = false
+  let mut or_gid = 0
+  let mut or_has_ref = false
+  let mut or_ref : Option[(Array[String], Map[String, Ty])] = None
   let mut i = 0
   while i < arms.length() {
     if i > 0 {
       uniq_branch_record_and_restore(env, m_u_snapshot, true)
     }
+    let dup_mark = tc.diagnostics.length()
     tc_check_dup_pattern_bindings(tc, arms[i].pat)
     env_push(env)
     let saved_pbf = env.pat_bind_fresh
@@ -2974,7 +3102,40 @@ fn check_match_expr(
     } else {
       false
     }
-    if !try_bind_pattern(tc, env, arms[i].pat, scrut, scrut_ty) { lost_arm = true }
+    let bind_mark = env.sc.binds.length()
+    let arm_ok = try_bind_pattern(tc, env, arms[i].pat, scrut, scrut_ty)
+    if !arm_ok { lost_arm = true }
+    let og = arms[i].or_group
+    if og <= 0 {
+      or_gid = 0
+      or_has_ref = false
+      or_ref = None
+    } else {
+      if og != or_gid {
+        or_gid = og
+        or_has_ref = false
+        or_ref = None
+      }
+      if arm_ok && tc.diagnostics.length() == dup_mark {
+        if !or_has_ref {
+          or_has_ref = true
+          if env.sc.binds.length() > bind_mark {
+            let names : Array[String] = []
+            let tys : Map[String, Ty] = Map([])
+            let mut bi = bind_mark
+            while bi < env.sc.binds.length() {
+              let b = env.sc.binds[bi]
+              names.push(b.name)
+              tys.set(b.name, b.ty)
+              bi = bi + 1
+            }
+            or_ref = Some((names, tys))
+          }
+        } else {
+          tc_check_or_group_bindings(tc, env, arms[i].pat, bind_mark, or_ref)
+        }
+      }
+    }
     tc_note_src(tc, env, arms[i].pat, scrut, scrut_ty, false, false)
     region_bind_pattern(tc, env, arms[i].pat, scrut)
     env.pat_bind_fresh = saved_pbf

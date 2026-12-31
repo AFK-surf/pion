@@ -2455,15 +2455,16 @@ test "lint: L_MANUAL_SEARCH_LOOP skips the guard and body of `|` patterns that b
     ),
   ]
   for c in cases {
-    let at = lt_rule_lines("L_MANUAL_SEARCH_LOOP", [], c.1)
-    lt_assert(at == "", c.0 + " under `|` patterns binding names must not trigger: " + at)
+    let ds = lint_source_files_with_imports("app", ["m.pion"], [c.1], [], false)
+    let mut bad = false
+    for d in ds { if d.code == "E_TYPE_MISMATCH" { bad = true } }
+    lt_assert(bad, c.0 + " heterogeneous `|` patterns must fail E_TYPE_MISMATCH: " + check_result_to_json(ds))
   }
-  // Without bindings every pattern sees the same types: the shared body is still checked,
-  // and so is any arm after a skipped one.
+  // Homogeneous bound `|` groups still type-check and are skipped; groups without bindings and later arms still trigger.
   let plain =
     "enum E { A(Array[Int], Int); B(Array[Int], Int); C }\n" +
     "pub fn p1(xs : Array[Int], k : Int) -> Bool { match k { 1 | 2 => { for v in xs { if v == k { return true } }; return false }; _ => false } }\n" +
-    "pub fn p2(e : E, ys : Array[Int], t : Int) -> Bool { match e { A(xs, k) | B(xs, k) => xs.length() == k; C => { for v in ys { if v == t { return true } }; return false } } }\n"
+    "pub fn p2(e : E, ys : Array[Int], t : Int) -> Bool { match e { A(xs, k) | B(xs, k) => { for v in xs { if v == k { return true } }; return false }; C => { for v in ys { if v == t { return true } }; return false } } }\n"
   let plain_at = lt_rule_lines("L_MANUAL_SEARCH_LOOP", [], plain)
   lt_assert(plain_at == "2,3", "a body shared without bindings and the arm after a skipped one still trigger: " + plain_at)
 }
@@ -2515,30 +2516,54 @@ test "lint: type-dependent rules skip the guard and body `|` patterns binding na
     ("guard reversed", shape + "pub fn pick(s : Shape) -> Bool { match s { Small(x) | Wide(x) if x.to_int() == 1 => true; _ => false } }\n"),
   ]
   for c in shared {
-    let at = lt_rule_lines("L_REDUNDANT_TO_STRING", [], c.1)
-    lt_assert(at == "", c.0 + ": a guard or body shared by patterns binding names must not trigger: " + at)
+    let ds = lint_source_files_with_imports("app", ["m.pion"], [c.1], [], false)
+    let mut bad = false
+    for d in ds { if d.code == "E_TYPE_MISMATCH" { bad = true } }
+    lt_assert(bad, c.0 + ": heterogeneous `|` patterns must fail E_TYPE_MISMATCH: " + check_result_to_json(ds))
   }
-  // `x != x` is a NaN test on `Double`: neither order may take the `Int` reading.
-  let multi =
+  let same_s = "enum SameS { S1(String); S2(String) }\n"
+  let same_shared =
+    same_s +
+    "pub fn size(s : SameS) -> String { match s { S1(x) | S2(x) => x.to_string() } }\n" +
+    "pub fn pick(s : SameS) -> Bool { match s { S1(x) | S2(x) if x.to_string() == \"1\" => true; _ => false } }\n"
+  let same_shared_at = lt_rule_lines("L_REDUNDANT_TO_STRING", [], same_shared)
+  lt_assert(same_shared_at == "", "homogeneous bound `|` group guard and body are skipped: " + same_shared_at)
+  // Heterogeneous `|` patterns fail type checking before lint runs; homogeneous bound groups are still skipped.
+  let multi_bad =
     "enum T { A(Double); B(Int) }\n" +
     "pub fn f(t : T) -> Bool { match t { A(x) | B(x) => x != x } }\n" +
-    "pub fn g(t : T) -> Bool { match t { B(x) | A(x) => x != x } }\n" +
+    "pub fn g(t : T) -> Bool { match t { B(x) | A(x) => x != x } }\n"
+  let multi_bad_ds = lint_source_files_with_imports("app", ["m.pion"], [multi_bad], [], false)
+  let mut multi_mm = 0
+  for d in multi_bad_ds { if d.code == "E_TYPE_MISMATCH" { multi_mm += 1 } }
+  lt_assert(multi_mm >= 2, "heterogeneous `A(Double) | B(Int)` must fail E_TYPE_MISMATCH: " + check_result_to_json(multi_bad_ds))
+  let multi =
+    "enum T { A(Double); B(Int) }\n" +
+    "enum Ti { I1(Int); I2(Int) }\n" +
+    "pub fn f(t : Ti) -> Bool { match t { I1(x) | I2(x) => x != x } }\n" +
     "pub fn h(t : T) -> Bool { match t { A(x) => x != x; B(_) => false } }\n" +
     "pub fn k(t : T) -> Bool { match t { B(x) => x != x; A(_) => false } }\n"
   let multi_at = lt_rule_lines("L_SELF_COMPARISON", [], multi)
   lt_assert(multi_at == "5", "only the arm of its own `Int` triggers: " + multi_at)
-  // A user `keys()` on one pattern, the built-in on the other.
-  let keys =
+  // Heterogeneous `FakeMap | Map` fails E_TYPE_MISMATCH; homogeneous `Map | Map` is skipped.
+  let keys_bad =
     "struct FakeMap { n : Int }\n" +
     "fn FakeMap::keys(self : FakeMap) -> Array[Int] { [self.n, self.n] }\n" +
     "enum M { Fake(FakeMap); Real(Map[Int, Int]) }\n" +
     "pub fn n1(m : M) -> Int { match m { Fake(x) | Real(x) => x.keys().length() } }\n" +
-    "pub fn n2(m : M) -> Int { match m { Real(x) | Fake(x) => x.keys().length() } }\n" +
+    "pub fn n2(m : M) -> Int { match m { Real(x) | Fake(x) => x.keys().length() } }\n"
+  let keys_bad_ds = lint_source_files_with_imports("app", ["m.pion"], [keys_bad], [], false)
+  let mut keys_mm = 0
+  for d in keys_bad_ds { if d.code == "E_TYPE_MISMATCH" { keys_mm += 1 } }
+  lt_assert(keys_mm >= 2, "heterogeneous `Fake | Real` must fail E_TYPE_MISMATCH: " + check_result_to_json(keys_bad_ds))
+  let keys =
+    "enum M { M1(Map[Int, Int]); M2(Map[Int, Int]) }\n" +
+    "pub fn n1(m : M) -> Int { match m { M1(x) | M2(x) => x.keys().length() } }\n" +
     "pub fn n3(m : Map[Int, Int]) -> Int { m.keys().length() }\n"
   let keys_at = lt_rule_lines("L_MAP_KEYS_LENGTH", [], keys)
-  lt_assert(keys_at == "6", "only the plain Map triggers: " + keys_at)
-  // A `Result` on one pattern must stay explicitly discarded.
-  let disc =
+  lt_assert(keys_at == "3", "only the plain Map triggers: " + keys_at)
+  // Heterogeneous `R | I` fails E_TYPE_MISMATCH; homogeneous `I | I` is skipped.
+  let disc_bad =
     "let TICKS : AtomicInt = AtomicInt::new(0)\n" +
     "struct R { n : Int }\n" +
     "fn R::go(self : R) -> Result[Int, String] { Ok(TICKS.fetch_add(self.n)) }\n" +
@@ -2546,16 +2571,26 @@ test "lint: type-dependent rules skip the guard and body `|` patterns binding na
     "fn I::go(self : I) -> Int { TICKS.fetch_add(self.n) }\n" +
     "enum V { RV(R); IV(I) }\n" +
     "pub fn d1(v : V) -> Int { match v { RV(x) | IV(x) => { let _ = x.go(); 0 } } }\n" +
-    "pub fn d2(v : V) -> Int { match v { IV(x) | RV(x) => { let _ = x.go(); 0 } } }\n" +
+    "pub fn d2(v : V) -> Int { match v { IV(x) | RV(x) => { let _ = x.go(); 0 } } }\n"
+  let disc_bad_ds = lint_source_files_with_imports("app", ["m.pion"], [disc_bad], [], false)
+  let mut disc_mm = 0
+  for d in disc_bad_ds { if d.code == "E_TYPE_MISMATCH" { disc_mm += 1 } }
+  lt_assert(disc_mm >= 2, "heterogeneous `RV | IV` must fail E_TYPE_MISMATCH: " + check_result_to_json(disc_bad_ds))
+  let disc =
+    "let TICKS : AtomicInt = AtomicInt::new(0)\n" +
+    "struct I { n : Int }\n" +
+    "fn I::go(self : I) -> Int { TICKS.fetch_add(self.n) }\n" +
+    "enum V { I1(I); I2(I) }\n" +
+    "pub fn d1(v : V) -> Int { match v { I1(x) | I2(x) => { let _ = x.go(); 0 } } }\n" +
     "pub fn d3(x : I) -> Int { let _ = x.go(); 0 }\n"
   let disc_at = lt_rule_lines("L_REDUNDANT_DISCARD", [], disc)
-  lt_assert(disc_at == "9", "only the plain `Int` discard triggers: " + disc_at)
-  // Without bindings the group's guard and body are checked once, and the arm after it as usual.
+  lt_assert(disc_at == "6", "only the plain `Int` discard triggers: " + disc_at)
+  // Without bindings the group's guard and body are checked once, and the arm after a skipped group as usual.
   let plain = "pub fn u(k : Int, s : String) -> String {\n  match k { 1 | 2 if s.to_string() == \"a\" => s.to_string(); 3 => s.to_string(); _ => s }\n}\n"
   let plain_n = lt_rule_hits("L_REDUNDANT_TO_STRING", [], plain)
   lt_assert(plain_n == 3, "guard, body and the next arm once each: " + plain_n.to_string())
   let after =
-    shape + "pub fn w(s : Shape, t : String) -> String { match s { Wide(x) | Small(x) => x.to_int().to_string(); _ => t.to_string() } }\n"
+    same_s + "pub fn w(s : SameS, t : String) -> String { match s { S1(x) | S2(x) => x.to_string(); _ => t.to_string() } }\n"
   let after_at = lt_rule_lines("L_REDUNDANT_TO_STRING", [], after)
   lt_assert(after_at == "2", "an arm after a skipped group still triggers: " + after_at)
 }
@@ -2612,7 +2647,7 @@ test "lint: L_MANUAL_SEARCH_LOOP C-style `for` and the negated search" {
 test "lint: L_UNUSED_UNSAFE skips a block `|` patterns binding names share" {
   // `x.read()` needs `unsafe` on `A` only: whichever pattern comes last, the checker reports the
   // block for `B`, and `--fix` would drop the `unsafe` that `A` needs.
-  let src =
+  let bad_src =
     "struct R { n : Int }\n" +
     "unsafe fn R::read(self : R) -> Int { self.n }\n" +
     "struct S { n : Int }\n" +
@@ -2621,30 +2656,47 @@ test "lint: L_UNUSED_UNSAFE skips a block `|` patterns binding names share" {
     "pub fn f1(e : E) -> Int { match e { A(x) | B(x) => unsafe { x.read() }; C(y) => y } }\n" +
     "pub fn f2(e : E) -> Int { match e { B(x) | A(x) => unsafe { x.read() }; C(y) => y } }\n" +
     "pub fn f3(e : E) -> Bool { match e { A(x) | B(x) if unsafe { x.read() } > 0 => true; _ => false } }\n" +
-    "pub fn f4(e : E) -> Int { match e { A(x) | B(x) => unsafe { x.read() }; C(y) => unsafe { y } } }\n" +
+    "pub fn f4(e : E) -> Int { match e { A(x) | B(x) => unsafe { x.read() }; C(y) => unsafe { y } } }\n"
+  let bad_ds = lint_source_files_with_imports("app", ["m.pion"], [bad_src], [], false)
+  let mut bad_mm = 0
+  for d in bad_ds { if d.code == "E_TYPE_MISMATCH" { bad_mm += 1 } }
+  lt_assert(bad_mm >= 4, "heterogeneous `A(R) | B(S)` must fail E_TYPE_MISMATCH: " + check_result_to_json(bad_ds))
+  let src =
+    "enum E { A(Int); B(Int); C(Int) }\n" +
+    "pub fn f1(e : E) -> Int { match e { A(x) | B(x) => unsafe { x }; C(y) => y } }\n" +
+    "pub fn f3(e : E) -> Bool { match e { A(x) | B(x) if unsafe { x } > 0 => true; _ => false } }\n" +
+    "pub fn f4(e : E) -> Int { match e { A(x) | B(x) => unsafe { x }; C(y) => unsafe { y } } }\n" +
     "pub fn f5(k : Int) -> Int { match k { 1 | 2 => unsafe { k }; _ => 0 } }\n"
   let at = lt_rule_lines("L_UNUSED_UNSAFE", [], src)
-  lt_assert(at == "9,10", "only the arm after the group and the group binding no name trigger, once each: " + at)
+  lt_assert(at == "4,5", "only the arm after the group and the group binding no name trigger, once each: " + at)
 }
 
 ///|
 test "lint: L_UNREACHABLE_CODE takes no `Never` from a body `|` patterns binding names share" {
   // `x.go()` returns on `A` only: the `Never` the checker records for `B` says nothing about `A`,
   // in the shared body or for the `match` around it.
-  let src =
+  let bad_src =
     "struct P { n : Int }\n" +
     "fn P::go(self : P) -> Unit { () }\n" +
     "struct Q { n : Int }\n" +
     "fn Q::go(self : Q) -> Never { panic(self.n.to_string()) }\n" +
     "enum E { A(P); B(Q) }\n" +
     "pub fn f1(e : E) -> Int { match e { A(x) | B(x) => { x.go(); 1 } } }\n" +
-    "pub fn f2(e : E) -> Int { match e { B(x) | A(x) => { x.go(); 1 } } }\n" +
+    "pub fn f2(e : E) -> Int { match e { B(x) | A(x) => { x.go(); 1 } } }\n"
+  let bad_ds = lint_source_files_with_imports("app", ["m.pion"], [bad_src], [], false)
+  let mut bad_mm = 0
+  for d in bad_ds { if d.code == "E_TYPE_MISMATCH" { bad_mm += 1 } }
+  lt_assert(bad_mm >= 2, "heterogeneous `A(P) | B(Q)` must fail E_TYPE_MISMATCH: " + check_result_to_json(bad_ds))
+  let src =
+    "struct Q { n : Int }\n" +
+    "fn Q::go(self : Q) -> Never { panic(self.n.to_string()) }\n" +
+    "enum E { A(Q); B(Q) }\n" +
+    "pub fn f1(e : E) -> Int { match e { A(x) | B(x) => { x.go(); 1 } } }\n" +
     "pub fn f3(e : E) -> Int { match e { A(x) | B(x) => x.go() }; 1 }\n" +
-    "pub fn f4(e : E) -> Int { match e { B(x) | A(x) => x.go() }; 1 }\n" +
     "pub fn g1(e : E) -> Int { match e { B(x) => { x.go(); 1 }; A(_) => 0 } }\n" +
     "pub fn g2(e : E) -> Int { match e { A(x) | B(x) => { return x.n; 1 } } }\n"
   let at = lt_rule_lines("L_UNREACHABLE_CODE", [], src)
-  lt_assert(at == "10,11", "only a pattern of its own and a `return` in the shared body trigger: " + at)
+  lt_assert(at == "5,6,7", "shared body `x.go(); 1` is skipped; `match` returning `Never`, own arm, and `return` trigger: " + at)
 }
 
 ///|
@@ -2683,11 +2735,11 @@ test "lint: L_MAP_CONTAINS_THEN_GET follows named arguments in the order written
 test "lint: a nested `match` restores what an inner `|` group binding names turned off" {
   // After the inner group, the rest of the outer arm and the outer arms after it are checked as usual.
   let shapes =
-    "enum Shape { Wide(Int64); Small(Int) }\n" +
+    "enum Shape { S1(String); S2(String) }\n" +
     "pub fn f(k : Int, s : Shape, t : String) -> String {\n" +
     "  match k {\n" +
     "    1 => {\n" +
-    "      let a = match s { Wide(x) | Small(x) => x.to_int().to_string() }\n" +
+    "      let a = match s { S1(x) | S2(x) => x.to_string() }\n" +
     "      a + t.to_string()\n" +
     "    }\n" +
     "    _ => t.to_string()\n" +
@@ -2696,28 +2748,22 @@ test "lint: a nested `match` restores what an inner `|` group binding names turn
   let shapes_at = lt_rule_lines("L_REDUNDANT_TO_STRING", [], shapes)
   lt_assert(shapes_at == "6,8", "type-dependent rules resume after the inner group: " + shapes_at)
   let reads =
-    "struct R { n : Int }\n" +
-    "unsafe fn R::read(self : R) -> Int { self.n }\n" +
-    "struct S { n : Int }\n" +
-    "fn S::read(self : S) -> Int { self.n }\n" +
-    "enum E { A(R); B(S); C(Int) }\n" +
+    "enum E { A(Int); B(Int); C(Int) }\n" +
     "pub fn g(k : Int, e : E) -> Int {\n" +
     "  match k {\n" +
     "    1 => {\n" +
-    "      let a = match e { A(x) | B(x) => unsafe { x.read() }; C(y) => y }\n" +
+    "      let a = match e { A(x) | B(x) => unsafe { x }; C(y) => y }\n" +
     "      unsafe { a + k }\n" +
     "    }\n" +
     "    _ => unsafe { k }\n" +
     "  }\n" +
     "}\n"
   let reads_at = lt_rule_lines("L_UNUSED_UNSAFE", [], reads)
-  lt_assert(reads_at == "10,12", "unused `unsafe` is reported again after the inner group: " + reads_at)
+  lt_assert(reads_at == "6,8", "unused `unsafe` is reported again after the inner group: " + reads_at)
   let stops =
     "struct P { n : Int }\n" +
     "fn P::go(self : P) -> Unit { () }\n" +
-    "struct Q { n : Int }\n" +
-    "fn Q::go(self : Q) -> Never { panic(self.n.to_string()) }\n" +
-    "enum E { A(P); B(Q) }\n" +
+    "enum E { A(P); B(P) }\n" +
     "pub fn h(k : Int, e : E) -> Int {\n" +
     "  match k {\n" +
     "    1 => {\n" +
@@ -2729,5 +2775,5 @@ test "lint: a nested `match` restores what an inner `|` group binding names turn
     "  }\n" +
     "}\n"
   let stops_at = lt_rule_lines("L_UNREACHABLE_CODE", [], stops)
-  lt_assert(stops_at == "11,13", "a `Never` call counts again after the inner group: " + stops_at)
+  lt_assert(stops_at == "9,11", "a `Never` call counts again after the inner group: " + stops_at)
 }

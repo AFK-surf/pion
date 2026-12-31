@@ -20577,6 +20577,130 @@ test "types: E_DUP_DEF rejects duplicate params, type params, fields, variants, 
 }
 
 ///|
+test "or-pattern: matching binding sets and types required (#1946)" {
+  let bad_cases : Array[(String, Int, Int)] = [
+    // #1946 MRE 1: unsafe vs safe method dispatch across heterogeneous struct payloads
+    (
+      "struct R { p : Ptr }\n" +
+      "unsafe fn R::read(self : R) -> Int { 1 }\n" +
+      "struct S { p : Int }\n" +
+      "fn S::read(self : S) -> Int { 2 }\n" +
+      "enum E { A(R); B(S) }\n" +
+      "fn f(e : E) -> Int { match e { A(x) | B(x) => unsafe { x.read() } } }\n",
+      1,
+      6,
+    ),
+    // #1946 MRE 2: different memory layouts across heterogeneous struct payloads
+    (
+      "struct R { a : Int64; b : Int64 }\n" +
+      "fn R::get(self : R) -> Int64 { self.b }\n" +
+      "struct S { s : String }\n" +
+      "fn S::get(self : S) -> Int64 { self.s.length().to_int64() }\n" +
+      "enum E { A(R); B(S) }\n" +
+      "fn f(e : E) -> Int64 { match e { A(x) | B(x) => x.get() } }\n",
+      1,
+      6,
+    ),
+    // Different binding names: A(x) | B(y)
+    (
+      "enum E { A(Int); B(Int) }\n" +
+      "fn f(e : E) -> Int { match e { A(x) | B(y) => x + y } }\n",
+      1,
+      2,
+    ),
+    // Missing binding: A(x) | B(_)
+    (
+      "enum E { A(Int); B(Int) }\n" +
+      "fn f(e : E) -> Int { match e { A(x) | B(_) => x } }\n",
+      1,
+      2,
+    ),
+    // Unexpected binding: A(_) | B(x)
+    (
+      "enum E { A(Int); B(Int) }\n" +
+      "fn f(e : E) -> Int { match e { A(_) | B(x) => x } }\n",
+      1,
+      2,
+    ),
+    // Guarded heterogeneous or-pattern
+    (
+      "enum E { A(Int); B(String) }\n" +
+      "fn f(e : E) -> Bool { match e { A(x) | B(x) if x == x => true; _ => false } }\n",
+      1,
+      2,
+    ),
+    // Nested tuple heterogeneous or-pattern (swapped order with swapped types)
+    (
+      "enum E { A((Int, String)); B((Int, String)) }\n" +
+      "fn f(e : E) -> Int { match e { A((x, y)) | B((y, x)) => { let _ = y; x } } }\n",
+      2,
+      2,
+    ),
+    // Result Ok(x) | Err(x) with different payload types
+    (
+      "fn f(r : Result[Int, String]) -> Int { match r { Ok(x) | Err(x) => { let _ = x; 0 } } }\n",
+      1,
+      1,
+    ),
+    // Generic enum with distinct type parameters
+    (
+      "enum G[T, U] { A(T); B(U) }\n" +
+      "fn f[T, U](g : G[T, U]) -> Int { match g { A(x) | B(x) => { let _ = x; 0 } } }\n",
+      1,
+      2,
+    ),
+    // 3rd alternative disagrees with 1st
+    (
+      "enum E { A(Int); B(Int); C(String) }\n" +
+      "fn f(e : E) -> Int { match e { A(x) | B(x) | C(x) => { let _ = x; 0 } } }\n",
+      1,
+      2,
+    ),
+  ]
+  for i, c in bad_cases {
+    let (src, min_mm, want_line) = c
+    let r = check_source_files_full("or_bad_" + i.to_string(), ["t.pion"], [src])
+    let mut mm_cnt = 0
+    let mut first_line = -1
+    let mut has_fixit = false
+    for d in r.diagnostics {
+      if d.code == "E_TYPE_MISMATCH" && d.message.starts_with("or-pattern ") {
+        mm_cnt = mm_cnt + 1
+        if first_line < 0 { first_line = d.line }
+        if d.fixit.contains("separate `match` arms") { has_fixit = true }
+      }
+    }
+    assert_true(
+      mm_cnt >= min_mm && first_line == want_line && has_fixit,
+      "or_bad_" + i.to_string() + " expected>=" + min_mm.to_string() + " line=" + want_line.to_string() + " got=" + check_result_to_json(r.diagnostics),
+    )
+  }
+
+  let ok_src =
+    "struct Num { v : Int }\n" +
+    "#into\n" +
+    "fn Num::to_int(self : Num) -> Int { self.v }\n" +
+    "fn add_into(into a : Int, b : Int) -> Int { a + b }\n" +
+    "enum E { A(Int); B(Int) }\n" +
+    "enum PairE { PA((Int, String)); PB((String, Int)) }\n" +
+    "enum WildE { W1(Int); W2(String, Bool) }\n" +
+    "enum NumE { N1(Num); N2(Num) }\n" +
+    "enum G[T, U] { GA(T); GB(U) }\n" +
+    "fn f1(e : E) -> Int { match e { A(x) | B(x) => x + 1 } }\n" +
+    "fn f2(p : PairE) -> String { match p { PA((x, y)) | PB((y, x)) => y + \":\" + x.to_string() } }\n" +
+    "fn f3(e : E) -> Int { match e { A(x) | B(x) if x > 0 => x; _ => 0 } }\n" +
+    "fn f4(w : WildE) -> Int { match w { W1(_) | W2(_, _) => 42 } }\n" +
+    "fn f5(n : NumE) -> Int { match n { N1(x) | N2(x) => add_into(x, 1) } }\n" +
+    "fn f6[T](g : G[T, T]) -> T { match g { GA(x) | GB(x) => x } }\n" +
+    "fn main() -> Unit {\n" +
+    "  let _ = f1(E::A(1)) + f3(E::B(2)) + f4(WildE::W2(\"a\", true)) + f5(NumE::N1(Num::{ v: 3 })) + f6(G::GA(4))\n" +
+    "  let _ = f2(PairE::PB((\"ok\", 5)))\n" +
+    "}\n"
+  let r_ok = check_source_files_full("or_ok", ["t.pion"], [ok_src])
+  assert_true(r_ok.diagnostics.length() == 0, check_result_to_json(r_ok.diagnostics))
+}
+
+///|
 test "p1_2: qualify_imported_ty, subst_ty, and subst_ty_mask_unbound CoW sharing without Ty physical_equal" {
   // 1. qualify_imported_ty_mut: unchanged vs changed across composites & array prefix CoW sharing
   let t_already = TTuple([
