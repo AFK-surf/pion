@@ -10060,7 +10060,7 @@ fn drv_stage_private_obj_copy_verified(
 
 ///|
 fn drv_cas_pin_add(pin : DrvCasPinSession, key : String) -> Unit {
-  if !cas_is_safe_key(key) {
+  if pin.lock_handle < 0L || !cas_is_safe_key(key) {
     return
   }
   if !pin.seen.contains(key) {
@@ -10107,11 +10107,6 @@ fn drv_cas_pin_and_verify_ex(
   verify_paths : Array[String],
   allow_empty : Bool,
 ) -> Bool {
-  let mut ki = 0
-  while ki < keys.length() {
-    drv_cas_pin_add(pin, keys[ki])
-    ki = ki + 1
-  }
   let check_path = fn(p : String) -> Bool {
     if allow_empty {
       drv_lstat_regular_size_allow_empty(world, p).is_some()
@@ -10120,8 +10115,8 @@ fn drv_cas_pin_and_verify_ex(
     }
   }
   // When no active pin session exists (`drv_cas_pin_none()` or read-only/unflockable
-  // cache), degrade to direct regular-file verification rather than invalidating
-  // every hot CAS HIT.
+  // cache), degrade to direct regular-file verification before recording any keys
+  // so unlocked sessions never mutate `pin.keys`, touch `index.tsv`, or trigger eviction.
   if pin.lock_handle < 0L {
     let mut vi = 0
     while vi < verify_paths.length() {
@@ -10131,6 +10126,11 @@ fn drv_cas_pin_and_verify_ex(
       vi = vi + 1
     }
     return true
+  }
+  let mut ki = 0
+  while ki < keys.length() {
+    drv_cas_pin_add(pin, keys[ki])
+    ki = ki + 1
   }
   if !drv_cas_pin_flush(world, pin) {
     return false
@@ -10175,11 +10175,6 @@ fn drv_cas_pin_and_verify_batch(
   if n == 0 {
     return out
   }
-  let mut ki = 0
-  while ki < keys.length() {
-    drv_cas_pin_add(pin, keys[ki])
-    ki = ki + 1
-  }
   if pin.lock_handle < 0L {
     i = 0
     while i < n {
@@ -10187,6 +10182,11 @@ fn drv_cas_pin_and_verify_batch(
       i = i + 1
     }
     return out
+  }
+  let mut ki = 0
+  while ki < keys.length() {
+    drv_cas_pin_add(pin, keys[ki])
+    ki = ki + 1
   }
   if !drv_cas_pin_flush(world, pin) {
     return out
@@ -11240,7 +11240,7 @@ fn drv_cas_sweep_stale_inflight(
 /// key recorded with a size that includes it, and put back as it was (removed
 /// when new, its old content restored otherwise) when the index cannot be
 /// written back, so `.osha` files always match what `index.tsv` accounts for.
-fn drv_cas_record_batch_and_evict_pinned(
+fn drv_cas_record_batch_and_evict_impl(
   world : World,
   cache_dir : String,
   keys : Array[String],
@@ -11248,12 +11248,14 @@ fn drv_cas_record_batch_and_evict_pinned(
   pin : DrvCasPinSession,
   osha~ : Array[String] = [],
 ) -> Unit {
-  let mut ki = 0
-  while ki < keys.length() {
-    drv_cas_pin_add(pin, keys[ki])
-    ki = ki + 1
+  if pin.lock_handle >= 0L {
+    let mut ki = 0
+    while ki < keys.length() {
+      drv_cas_pin_add(pin, keys[ki])
+      ki = ki + 1
+    }
+    let _ = drv_cas_pin_flush(world, pin)
   }
-  let _ = drv_cas_pin_flush(world, pin)
   if keys.length() == 0 && osha.length() == 0 && pin.keys.length() == 0 {
     return
   }
@@ -11275,10 +11277,20 @@ fn drv_cas_record_batch_and_evict_pinned(
     drv_cas_write_osha_batch(world, cache_dir, pin, keys, sizes, osha)
   }
   let protected : Array[String] = []
-  let mut pi = 0
-  while pi < pin.keys.length() {
-    protected.push(pin.keys[pi])
-    pi = pi + 1
+  if pin.lock_handle >= 0L {
+    let mut pi = 0
+    while pi < pin.keys.length() {
+      protected.push(pin.keys[pi])
+      pi = pi + 1
+    }
+  } else {
+    let mut pi = 0
+    while pi < keys.length() {
+      if cas_is_safe_key(keys[pi]) {
+        protected.push(keys[pi])
+      }
+      pi = pi + 1
+    }
   }
   drv_cas_collect_peer_pins(world, cache_dir, pin.lock_path, protected)
   let now = clock_now_ms(world)
@@ -11310,6 +11322,31 @@ fn drv_cas_record_batch_and_evict_pinned(
 }
 
 ///|
+/// Records `keys` in the CAS index and evicts down to the size budget while
+/// holding an active pin lock. No-op when `pin.lock_handle < 0L` so unlocked
+/// sessions never mutate `index.tsv`, write `.osha`, or evict existing objects.
+fn drv_cas_record_batch_and_evict_pinned(
+  world : World,
+  cache_dir : String,
+  keys : Array[String],
+  sizes : Array[Int64],
+  pin : DrvCasPinSession,
+  osha~ : Array[String] = [],
+) -> Unit {
+  if pin.lock_handle < 0L {
+    return
+  }
+  drv_cas_record_batch_and_evict_impl(
+    world,
+    cache_dir,
+    keys,
+    sizes,
+    pin,
+    osha=osha,
+  )
+}
+
+///|
 /// Records `key` in the CAS index and evicts down to the size budget while
 /// protecting `pin` and active peer pins.
 fn drv_cas_record_and_evict_pinned(
@@ -11338,7 +11375,7 @@ fn drv_cas_record_and_evict(
   key : String,
   entry_bytes : Int64,
 ) -> Unit {
-  drv_cas_record_batch_and_evict_pinned(
+  drv_cas_record_batch_and_evict_impl(
     world,
     cache_dir,
     [key],
@@ -11357,7 +11394,7 @@ fn drv_cas_record_batch_and_evict(
   if keys.length() == 0 {
     return
   }
-  drv_cas_record_batch_and_evict_pinned(
+  drv_cas_record_batch_and_evict_impl(
     world,
     cache_dir,
     keys,
@@ -11372,12 +11409,18 @@ fn drv_cas_record_batch_and_evict(
 /// this process's pin under `index.tsv.lock`, refreshes LRU timestamps on all
 /// keys used by this run, and trims down to 80% watermark while never evicting
 /// `keep_keys` (returned output paths) or any active concurrent peer's pins.
+/// Unlocked sessions (`pin.lock_handle < 0L`) only release local temp state
+/// and never touch `index.tsv` or evict existing objects.
 fn drv_cas_post_run_evict(
   world : World,
   cache_dir : String,
   pin : DrvCasPinSession,
   keep_keys : Array[String],
 ) -> Unit {
+  if pin.lock_handle < 0L {
+    drv_cas_pin_close(world, pin)
+    return
+  }
   let index_path = cache_dir + "/index.tsv"
   let lk = drv_cas_index_lock(world, cache_dir)
   if lk < 0L {
