@@ -19618,7 +19618,16 @@ int main(int argc, char **argv) {
             pion_test_chan_gaps();
             return 0;
 #endif
-        } else if (strcmp(argv[i], "--scope-reap") == 0) {
+        } else if (strcmp(argv[i], "--scope-reap-fresh") == 0) {
+            test_mt_slab_partial_page_trim(1);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+            test_mt_slab_trim_monitor(1);
+            test_mt_slab_trim_monitor(0);
+#endif
+            return 0;
+        } else if (strcmp(argv[i], "--scope-reap") == 0 ||
+                   strcmp(argv[i], "--scope-reap-only") == 0) {
+            int with_slab = (strcmp(argv[i], "--scope-reap") == 0);
             test_mt_slab_partial_page_trim(1);
 #ifdef PION_TEST_SCOPE_REAP_HOOK
             test_mt_slab_trim_monitor(1);
@@ -19631,9 +19640,11 @@ int main(int argc, char **argv) {
             test_mt_trim_epoch_and_allocator_stats();
             test_mt_slab_thread_owned_pages();
             test_mt_allocator_stats_concurrent_race();
-            test_slab_dirty_skip_and_readvise();
-            test_slab_stage_preserves_lifo();
-            test_slab_trim_thread();
+            if (with_slab) {
+                test_slab_dirty_skip_and_readvise();
+                test_slab_stage_preserves_lifo();
+                test_slab_trim_thread();
+            }
             test_mt_slab_trim_adversarial_stress();
             return 0;
         } else if (strcmp(argv[i], "--slab-subpage") == 0) {

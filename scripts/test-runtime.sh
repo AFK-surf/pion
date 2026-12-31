@@ -513,7 +513,8 @@ run_post_job() {
         # On-demand Native SIMD RGBA8/P75-B/strip4 runtime parity + OOB/overlap gate.
         simd)       "$OUT_DIR/test_simd_o2" ;;
         # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
-        reap_scope) PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap ;;
+        # --scope-reap-only skips the 3 slab checks already run by reap_slab (--slab-subpage).
+        reap_scope) PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap-only ;;
         reap_slab)  PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage ;;
         reap_chan)  PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --chan-gaps ;;
         reap_dtsd)  PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --darwin-tsd ;;
@@ -810,13 +811,19 @@ cc_par_link "$TSAN_TMP/obj-rt" "$_tsan_lanes" "$OUT_DIR/test_rt_tsan" "$RT_DIR" 
     "-std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror" \
     "-lm -lpthread" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "-O0:$RT_DIR/test_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c"
-# LPT order: full run, --scope-reap and --slab-subpage dominate on 3-core runners.
-par_start "$TSAN_TMP/logs-rt" "$_tsan_lanes" "$OUT_DIR/test_rt_tsan" "1 " \
-    "1 --scope-reap" "1 --slab-subpage" \
+# LPT order: full run and --slab-subpage dominate on 3-core runners.
+# --scope-reap-fresh runs only the clean-process/hook-only checks not
+# already executed by full (built with PION_TEST_SCOPE_REAP_HOOK) or
+# --slab-subpage (which covers dirty_skip, stage_lifo, and trim_thread).
+# --slab-thp is Linux-only (prints [SKIP] elsewhere).
+set -- "1 " "1 --slab-subpage" "1 --scope-reap-fresh" \
     "- --tl-st-foreign" "- --tl-st-enter" "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" \
-    "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback" \
-    "0 --slab-thp" "1 --slab-thp"
-par_finish "$TSAN_TMP/logs-rt" "TSan test_rt" 14
+    "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback"
+if [ "$HOST_OS" = "Linux" ]; then
+    set -- "$@" "0 --slab-thp" "1 --slab-thp"
+fi
+par_start "$TSAN_TMP/logs-rt" "$_tsan_lanes" "$OUT_DIR/test_rt_tsan" "$@"
+par_finish "$TSAN_TMP/logs-rt" "TSan test_rt" "$#"
 _want_children=45
 case "$HOST_OS:$HOST_ARCH" in
     Darwin:arm64|Darwin:aarch64|Linux:x86_64|Linux:amd64) _want_children=49 ;;
@@ -874,11 +881,14 @@ cc_par_link "$ASAN_TMP/obj-rt" "$_rt_lanes" "$OUT_DIR/test_rt_asan" "$RT_DIR" \
     "-lm -lpthread" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "-O0:$RT_DIR/test_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" || _asan_rc=1
 if [ "$_asan_rc" -eq 0 ]; then
-    par_start "$ASAN_TMP/logs-rt" "$_rt_lanes" "$OUT_DIR/test_rt_asan" "1 " \
+    set -- "1 " \
         "- --tl-st-foreign" "- --tl-st-enter" "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" \
-        "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback" \
-        "0 --slab-thp"
-    par_finish "$ASAN_TMP/logs-rt" "ASan test_rt" 11 || _asan_rc=1
+        "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback"
+    if [ "$HOST_OS" = "Linux" ]; then
+        set -- "$@" "0 --slab-thp"
+    fi
+    par_start "$ASAN_TMP/logs-rt" "$_rt_lanes" "$OUT_DIR/test_rt_asan" "$@"
+    par_finish "$ASAN_TMP/logs-rt" "ASan test_rt" "$#" || _asan_rc=1
 fi
 if [ "$_asan_rc" -eq 0 ] && [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
