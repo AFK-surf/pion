@@ -1725,6 +1725,7 @@ A package or file can type-check successfully and reach the limit when building,
 - If a single request exceeds 1,024 type argument nodes or 64 levels after substitution, simplify its arguments.
   For example, give a nested tuple a concrete struct type so the generic function takes that type as one argument.
 - If a generator exceeds 4,096 distinct requests or 65,536 nodes in total, reuse the same concrete types across calls or move common work into a non-generic helper.
+  In a package that uses `Strong` / `Weak` or imports one that does, every generic function called or taken as a value with known type arguments is a request (`SPEC.md` §3.3).
   Optional checks of concrete instances against a shared implementation count toward the same limits.
 
 There is no automatic edit because these changes depend on the intended types and interfaces.

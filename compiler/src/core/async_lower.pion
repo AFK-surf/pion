@@ -168,20 +168,22 @@ fn pa_keeps(b : LB, n : String, t : Ty) -> Bool {
 }
 
 ///|
-/// What `pir_block_last_mention_cached` starts from in a function with an async body: a
-/// name that `stmts` or the pattern before them bind and that lives to the end of them counts
-/// as used there, so that nothing hands its reference on, lets go of it, or does without one,
-/// after its last real use.
-fn pa_mentions(pe : PirEmit, temps : Map[String, Bool], stmts : Array[LStmt], tail : Option[LExpr]) -> Array[Map[String, Int]] {
-  let m : Map[String, Int] = Map([])
-  let n = stmts.length()
-  if n > PIR_MENTION_SCAN_LIMIT { pir_collect_block_mentions(stmts, 0, n, tail, -1, m) }
+/// What `pir_block_last_mention_cached` starts from where names live to the end of their
+/// block (`lg_keeps_releases`): a name that `stmts` or the pattern before them bind and that
+/// may keep a `Strong` alive counts as used at that end, so that nothing hands its reference
+/// on, lets go of it, or does without one, after its last real use.
+fn pa_mentions(pe : PirEmit, stmts : Array[LStmt], tail : Option[LExpr]) -> Array[Map[String, Int]] {
+  let temps = pe.lfn.async_temps.unwrap_or(pe.g.empty_str_bool)
+  let held : Array[String] = []
   if pe.rc_scopes.length() > 0 {
-    for v in pe.rc_scopes[pe.rc_scopes.length() - 1] {
-      if !temps.contains(v.name) && lg_ty_holds_strong(pe.lg, l_gq_ty(pe.g.tc.pkg_name, subst_ty(v.ty, pe.g.cur_type_subst))) { m.set(v.name, n) }
-    }
+    for v in pe.rc_scopes[pe.rc_scopes.length() - 1] { if !temps.contains(v.name) && lg_ty_holds_strong(pe.lg, v.ty) { held.push(v.name) } }
   }
-  for s in stmts { for l in lg_strong_bindings(pe.lg, s, None) { if !temps.contains(l.0) { m.set(l.0, n) } } }
+  for s in stmts { for l in lg_strong_bindings(pe.lg, s, None) { if !temps.contains(l.0) { held.push(l.0) } } }
+  let n = stmts.length()
+  if held.length() == 0 { return if n <= PIR_MENTION_SCAN_LIMIT { pe.lg.empty_mentions } else { [] } }
+  let m : Map[String, Int] = Map([])
+  if n > PIR_MENTION_SCAN_LIMIT { pir_collect_block_mentions(stmts, 0, n, tail, -1, m) }
+  for h in held { m.set(h, n) }
   [m]
 }
 
@@ -197,7 +199,7 @@ fn pa_unfold(g : LG, f : LFnDef, defs : Map[String, Int]) -> Unit {
 /// Whether a name for an array element of type `t` has to hold all of it there: read field by
 /// field, a flat element would lose what is in the fields that nothing reads.
 fn pa_whole(pe : PirEmit, t : Ty) -> Bool {
-  pe.lfn.async_temps is Some(_) && lg_ty_holds_strong(pe.lg, t) && pir_flat_elem_tys(pe.g, t) is Some(_)
+  lg_keeps_releases(pe.lg, pe.lfn.async_temps is Some(_)) && lg_ty_holds_strong(pe.lg, t) && pir_flat_elem_tys(pe.g, t) is Some(_)
 }
 
 ///|

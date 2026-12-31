@@ -260,6 +260,229 @@ fn release_points(w : World) -> Unit {
 }
 
 ///|
+struct Place[T] {
+  mut v : T
+}
+
+///|
+/// What `pack` makes of a fresh `Strong`, in a place that holds the only reference to it.
+fn placed[T](pack : (Strong[Int]) -> T) -> (Place[T], Weak[Int]) {
+  let s = Strong::new(1)
+  (Place::{ v: pack(s) }, s.downgrade())
+}
+
+///|
+/// Nothing mentions `_x` once its place holds `other`: only the end of the block may end it.
+fn read_then_set[T](b : Place[T], other : T, p : Weak[Int]) -> Bool {
+  let _x = b.v
+  b.v = other
+  p.is_alive()
+}
+
+///|
+fn read_then_tail_call(b : Place[Strong[Int]], p : Weak[Int]) -> Bool {
+  let _x = b.v
+  b.v = Strong::new(0)
+  tail_alive([p], 0)
+}
+
+///|
+fn read_then_clear[T](xs : Array[T], p : Weak[Int]) -> Bool {
+  let _x = xs[0]
+  xs.clear()
+  p.is_alive()
+}
+
+///|
+fn part_then_clear(xs : Array[(Strong[Int], Int)], p : Weak[Int]) -> Bool {
+  let x = xs[0]
+  let n = x.1
+  xs.clear()
+  p.is_alive() && n == 2
+}
+
+///|
+fn loop_then_clear(xs : Array[(Strong[Int], Int)], p : Weak[Int]) -> Bool {
+  let mut kept = false
+  for x in xs {
+    let (_s, n) = x
+    xs.clear()
+    kept = p.is_alive() && n == 2
+  }
+  kept && !p.is_alive()
+}
+
+///|
+fn loop_whole_then_clear[T](xs : Array[T], p : Weak[Int]) -> Bool {
+  let mut kept = false
+  for _x in xs {
+    xs.clear()
+    kept = p.is_alive()
+  }
+  kept && !p.is_alive()
+}
+
+///|
+fn hand_on_then_clear(from : Array[Strong[Int]], p : Weak[Int]) -> Bool {
+  let x = from.remove(0)
+  let to = [x]
+  to.clear()
+  p.is_alive()
+}
+
+///|
+fn read_then_change(b : Place[Strong[Int]], other : Strong[Int], p : Weak[Int]) -> Bool {
+  let mut x = b.v
+  b.v = other
+  let kept = p.is_alive()
+  x = b.v
+  kept && !p.is_alive() && x.get() == 0
+}
+
+///|
+/// The name of the first part of a C-style `for` lives as long as the loop.
+fn c_loop_then_set(b : Place[Strong[Int]], other : Strong[Int], p : Weak[Int]) -> Bool {
+  let mut kept = true
+  let mut i = 0
+  for let _x = b.v; i < 2; i = i + 1 {
+    b.v = other
+    kept = kept && p.is_alive()
+  }
+  kept && !p.is_alive()
+}
+
+///|
+/// The first part is a statement: its temporaries are over before the loop runs.
+fn c_loop_temporary() -> Bool {
+  let seen : Place[Weak[Int]] = Place::{ v: Weak::empty() }
+  let mk = fn() -> Strong[Int] {
+    let s = Strong::new(0)
+    seen.v = s.downgrade()
+    s
+  }
+  let mut late = false
+  for let mut i = mk().get(); i < 2; i = i + 1 {
+    late = late || seen.v.is_alive()
+  }
+  !late
+}
+
+///|
+/// And so is what it gives to `_`.
+fn c_loop_discard(b : Place[Strong[Int]], other : Strong[Int], p : Weak[Int]) -> Bool {
+  let mut late = false
+  let mut i = 0
+  for let _ = b.v; i < 2; i = i + 1 {
+    b.v = other
+    late = late || p.is_alive()
+  }
+  !late
+}
+
+///|
+/// The names of a pattern live to the end of the arm, the branch, the round or the block.
+fn patterns_then_clear(xs : Array[Option[Strong[Int]]], ps : Array[Weak[Int]]) -> Bool {
+  let mut kept = 0
+  match xs[0] {
+    Some(_s) => {
+      xs[0] = None
+      if ps[0].is_alive() { kept = kept + 1 }
+    }
+    None => ()
+  }
+  if xs[1] is Some(_s) {
+    xs[1] = None
+    if ps[1].is_alive() { kept = kept + 1 }
+  }
+  while xs[2] is Some(_s) {
+    xs[2] = None
+    if ps[2].is_alive() { kept = kept + 1 }
+  }
+  if ps[0].is_alive() || ps[1].is_alive() || ps[2].is_alive() { return false }
+  guard xs[3] is Some(_s) else { return false }
+  xs.clear()
+  kept == 3 && ps[3].is_alive()
+}
+
+///|
+/// Once `o` is written, only `s` holds what the pattern found.
+fn pattern_handed_on(from : Array[Strong[Int]], p : Weak[Int]) -> Bool {
+  let to : Array[Strong[Int]] = []
+  let mut o = from.pop()
+  match o {
+    Some(s) => {
+      o = None
+      to.push(s)
+      to.clear()
+      p.is_alive() && o is None
+    }
+    None => false
+  }
+}
+
+///|
+/// A name keeps what it was given to the end of its block and no longer, also where the place
+/// it was read from is written before that, or what it was handed on to lets go of it.
+fn names_keep(w : World) -> Unit {
+  let zero = Strong::new(0)
+  let (b0, p0) = placed(fn(s) { s })
+  let _x0 = b0.v
+  b0.v = zero
+  let (b1, p1) = placed(fn(s) { s })
+  if true {
+    let _x = b1.v
+    b1.v = zero
+    show(w, "field read", p1.is_alive())
+  }
+  show(w, "field read, block over", !p1.is_alive())
+  let (b2, p2) = placed(fn(s) { s })
+  show(w, "field read, generic", read_then_set(b2, zero, p2) && !p2.is_alive())
+  let (b3, p3) = placed(fn(s) { (s, 2) })
+  show(w, "field read, tuple", read_then_set(b3, (zero, 0), p3) && !p3.is_alive())
+  let (b4, p4) = placed(fn(s) { fn() -> Int { s.get() } })
+  show(w, "field read, closure", read_then_set(b4, fn() { 0 }, p4) && !p4.is_alive())
+  let (b5, p5) = placed(fn(s) { s })
+  show(w, "field read, tail call", read_then_tail_call(b5, p5) && !p5.is_alive())
+  let (b6, p6) = placed(fn(s) { s })
+  let look = fn() -> Bool {
+    let _x = b6.v
+    b6.v = zero
+    p6.is_alive()
+  }
+  show(w, "field read in a closure", look() && !p6.is_alive())
+  let (b7, p7) = placed(fn(s) { [s] })
+  show(w, "element read", read_then_clear(b7.v, p7) && !p7.is_alive())
+  let (b8, p8) = placed(fn(s) { [(s, 2)] })
+  show(w, "element read in part", part_then_clear(b8.v, p8) && !p8.is_alive())
+  let (b9, p9) = placed(fn(s) { [(s, 2)] })
+  show(w, "loop variable", loop_then_clear(b9.v, p9))
+  let (b10, p10) = placed(fn(s) { [s] })
+  show(w, "handed on", hand_on_then_clear(b10.v, p10) && !p10.is_alive())
+  let (b11, p11) = placed(fn(s) { Cell::{ s: s } as dyn GetV })
+  show(w, "field read, trait object", read_then_set(b11, Cell::{ s: zero } as dyn GetV, p11) && !p11.is_alive())
+  let (b12, p12) = placed(fn(s) { s })
+  show(w, "field read, mutable name", read_then_change(b12, zero, p12))
+  let (b13, p13) = placed(fn(s) { s })
+  show(w, "name of a C-style loop", c_loop_then_set(b13, zero, p13))
+  let (b16, p16) = placed(fn(s) { s })
+  show(w, "temporary of a C-style loop", c_loop_temporary())
+  show(w, "discarded by a C-style loop", c_loop_discard(b16, zero, p16))
+  let (b14, p14) = placed(fn(s) { [s] })
+  show(w, "loop variable, whole", loop_whole_then_clear(b14.v, p14))
+  let xs : Array[Option[Strong[Int]]] = []
+  let ps : Array[Weak[Int]] = []
+  for n in 0..<4 {
+    let s = Strong::new(n)
+    xs.push(Some(s))
+    ps.push(s.downgrade())
+  }
+  show(w, "names of patterns", patterns_then_clear(xs, ps) && !ps[3].is_alive())
+  let (b15, p15) = placed(fn(s) { [s] })
+  show(w, "name of a pattern, handed on", pattern_handed_on(b15.v, p15) && !p15.is_alive())
+  show(w, "name of a long block", p0.is_alive())
+}
+
+///|
 /// A node whose own callback reaches it weakly: releasing the only `Strong`
 /// must free the node (and thereby its sentinel) at once.
 fn self_cycle(w : World) -> Unit {
@@ -1045,6 +1268,7 @@ pub fn main(world : World) -> Int {
   scope_end(world)
   no_cse(world)
   release_points(world)
+  names_keep(world)
   mut_outs_release(world)
   self_cycle(world)
   reentrant_drop(world)

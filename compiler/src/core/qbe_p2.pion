@@ -162,11 +162,16 @@ fn qbe_fn_has_op_tparams(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
 }
 
 ///|
+/// Whether a call of `finfo` with `subst` takes an instance, not the shared body.
+/// Where the handles are used it always does (left out of the answer without `handles`):
+/// an instance made here keeps what a name holds to the end of its block (weak.pion), and
+/// the shared body may be of a package that does not use them, or call one of such a package.
 fn qbe_call_needs_mono(
   g : QbeGen,
   finfo : FnInfo,
   subst : Map[String, Ty],
   mpkg : String,
+  handles~ : Bool = true,
 ) -> Bool {
   let fd = finfo.decl
   if fd.type_bounds.length() > 0 {
@@ -186,7 +191,8 @@ fn qbe_call_needs_mono(
     }
     i = i + 1
   }
-  if qbe_fn_body_has_eq(g, finfo, mpkg) ||
+  if (handles && lg_uses_handles(pir_get_lg(g))) ||
+    qbe_fn_body_has_eq(g, finfo, mpkg) ||
     qbe_fn_has_op_tparams(g, finfo, mpkg) ||
     qbe_fn_body_has_arith(g, finfo, mpkg) ||
     qbe_fn_uses_option(g, finfo, mpkg) ||
@@ -3001,6 +3007,9 @@ fn qbe_emit_fn_value(
       qbe_mono_fn_uses_sret(g, finfo, mono.subst, qbe_norm_mono_pkg(g, decl_pkg)),
       qbe_fn_value_may_pass(g, finfo, decl_pkg),
     )
+    if qbe_fn_value_as_shared(g, finfo, subst, decl_pkg) {
+      return qbe_alloc_fn_value(g, wrap, base_sym, env_regs, TFn(mptys, mret), id_mark="base_")
+    }
     let ident = if private_generic && env_regs.length() == 0 { qbe_private_fnval_id_sym(g, base_sym) } else { mono.sym }
     return qbe_alloc_fn_value(g, wrap, ident, env_regs, TFn(mptys, mret))
   }
@@ -3049,6 +3058,15 @@ fn qbe_emit_fn_value(
 }
 
 ///|
+/// Whether a value of `finfo` at `subst` takes an instance that only the handles ask for:
+/// then it is identical to one taken without them, so it has the identity of the shared body.
+/// The instance does not show it: other type arguments of its class can need one anyway.
+/// (A private generic has one identity for all its values as it is.)
+fn qbe_fn_value_as_shared(g : QbeGen, finfo : FnInfo, subst : Map[String, Ty], decl_pkg : String) -> Bool {
+  finfo.decl.is_pub && lg_uses_handles(pir_get_lg(g)) && !qbe_call_needs_mono(g, finfo, subst, decl_pkg, handles=false)
+}
+
+///|
 /// The identity (`physical_equal`, the `+8` word of its static header) of every
 /// capture-free value of the private generic `base_sym`: specialized or erased, at
 /// any type arguments, from its own package or another, one `$__pion_fnid_<stem>`
@@ -3080,12 +3098,14 @@ fn qbe_private_fnval_id_sym(g : QbeGen, base_sym : String) -> String {
 /// (`0x8000` -> flags `h 32771`) and the canonical target symbol `canon_target`
 /// at payload offset +8 so repeated references avoid heap allocation/RC and
 /// `physical_equal` holds both within and across packages/units.
+/// `id_mark` keeps the headers of one `wrap` with two identities apart.
 fn qbe_alloc_fn_value(
   g : QbeGen,
   wrap : String,
   canon_target : String,
   env_regs : Array[String],
   ty : Ty,
+  id_mark~ : String = "",
 ) -> QbeVal {
   if env_regs.length() == 0 {
     let wstem = if wrap.length() > 0 && wrap.code_unit_at(0) == 36 {
@@ -3093,7 +3113,7 @@ fn qbe_alloc_fn_value(
     } else {
       wrap
     }
-    let hdr_sym = "$__pion_clo_env_fn_" + wstem + "_hdr"
+    let hdr_sym = "$__pion_clo_env_fn_" + id_mark + wstem + "_hdr"
     if !g.verify_mono_in_progress && !g.fn_val_hdr_seen.contains(hdr_sym) {
       g.fn_val_hdr_seen.set(hdr_sym, true)
       g.clo_env_consts.push(

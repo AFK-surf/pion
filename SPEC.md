@@ -39,6 +39,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      `run`, `test`, `bench`, `diag`, `--internal-ws-pkg-worker`). Non-codegen commands (`check`, `lint`, `query`, `doc`, `fmt`,
      `extract-lean`) automatically disable PIR type-table recording for zero overhead.
    - **Monomorphization limits** (native and Wasm32): each package or per-file code generator admits up to 4,096 distinct specializations and 65,536 type argument nodes in total, excluding the optional canonicalization checks.
+     Where `Strong` / `Weak` are used, every generic function called or taken as a value with known type arguments needs one (§3.3).
      Repeated requests for the same symbol count once per queue, including across successive drains for tests and benchmarks.
      Weak specializations skipped because an eligible upstream package already emitted them consume neither specialization nor type argument node budget in the consuming package.
      The member checks of `PION_VERIFY_MONO_CANON=1` emit nothing that ships and spend none of these limits, so the check reaches every member of every class.
@@ -59,6 +60,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Inside one body every object argument is a word freed and frozen through its header, so deep freezing, flat elements and value-map keys inside an object argument share one `_ZO` class.
      What they change is how a nested generic call is made: erased or specialized (`qbe_call_needs_mono`), and to which class.
      A generic whose body makes a generic call or takes a generic function value that depends on its type parameters therefore carries those calls in its class name: `_ZC` and 16 hex digits after the type-argument tags (`map_new__mono_String__ZO_ZC<hash>`), the 64-bit FNV-1a hash of each such call as the instance's body makes it (erased with its type-parameter flags or specialized with its `Eq` arguments, and the class of the callee instance, whose body an erased call may inline).
+     A function value also counts with its identity where the instance alone does not show it: an instance that is made only because of the handles has the identity of the shared body (§3.3).
      The calls are those of the generic's lowering with its type parameters left abstract; one that does not lower so shares nothing.
      Two instances share a class only where every nested call agrees, so no member of a class makes a different nested call than its representative.
      A call back into the instance whose calls are being computed reads as itself.
@@ -1258,7 +1260,7 @@ bench "bench name" {
   a function value whose return needs no normalization is passed unchanged (`+0 B`).
 - Function values: a top-level `fn` (local or `pkg::f`) or static method (`Type::m`, `pkg::Type::m`) without `mut` parameters is a first-class value of type `(P...) -> R`. A generic one is instantiated from the expected function type — a `let` annotation (`let f : (Array[Int]) -> Int = first_of`) or the parameter of a higher-order call (`apply(second_of, ps)`),
   whose type parameters left open are inferred from the call's other arguments, before or after it — and each instance behaves exactly like its direct call: it runs the monomorphized body when the direct call would (flat struct arrays,
-  `==`, `Option`, bounds, private cross-package generics), otherwise the polymorphic body with that instance's `%tp_*` object flags (captured in the closure when they are still type parameters of the enclosing generic). An instantiation obeys the same rules as a direct call: trait bounds (`E_TRAIT_NOT_IMPLEMENTED`),
+  `==`, `Option`, bounds, private cross-package generics, any generic where `Strong` / `Weak` are used, §3.3), otherwise the polymorphic body with that instance's `%tp_*` object flags (captured in the closure when they are still type parameters of the enclosing generic). An instantiation obeys the same rules as a direct call: trait bounds (`E_TRAIT_NOT_IMPLEMENTED`),
   `==` comparability (`E_TYPE_MISMATCH`), and, when the call fixes it only after the value was passed (directly, as the value of a block / `if` / `match`,
   inside an array / `Option` / tuple / struct field / enum payload, or relayed through generic calls such as `pass(id)`: arguments are type-checked in source order,
   and once the call's type parameters are final each such value is re-instantiated against its own part of the final parameter type),
@@ -1498,15 +1500,18 @@ bench "bench name" {
   - **Release points** are the same on every target and optimization level.
     A named local lives to the end of its block or match arm, also across a tail call;
     a function's locals end with the call whether or not it is inlined.
+    Until then the name keeps the value it was given, also when the place it was read from is written (`let x = b.v; b.v = other`) or what it was stored in lets go of it.
     A temporary or `_` binding lives to the end of its statement;
     in a plain `if` / `while` / `guard` condition it is released before the branch runs, and when `e is P` fails, the temporaries of `e` and everything earlier patterns of the `&&` chain bound are released before the `else` branch runs.
     This covers every value that may keep a `Strong` alive: types that contain one, and closures, `dyn Trait` values and type parameters, which may hide one.
-    The step of a C-style `for` still runs before the locals of the body are released.
+    The first part of a C-style `for` is a statement too: a name that it binds lives to the end of the loop, its temporaries and `_` bindings only to the end of that part.
+    The step still runs before the locals of the body are released.
     In an `async` body the end of the block is the earliest point, not the exact one (§3.8).
-    In a package that uses the handles or imports one that does, the name of a generic instance starts its type arguments with `_ZG` (`observe__mono__ZG_Int`), since its body may hold closures and temporaries of its own: a weak instance of the same name built by another package never mixes bodies with and without these release points.
+    In a package that uses the handles or imports one that does, every generic function that is called or taken as a value with known type arguments gets an instance there, never the body that all type arguments share, so these points also hold in a generic function of a package that does not use them.
+    The name of such an instance starts its type arguments with `_ZG` (`observe__mono__ZG_Int`), since its body may hold closures and temporaries of its own: a weak instance of the same name built by another package never mixes bodies with and without these release points.
     There a type argument that may keep a `Strong` alive also gets `_ZH` before its tag (`observe__mono__ZG__ZH_ZD`), so no canonical class mixes them either.
     Elsewhere such an argument of a function that is `async` or contains an `async` closure gets `_ZK` instead (`hold__mono__ZK_ZO`), since that body keeps values of the type longer than others (§3.8) and its plain closures still differ from those built with the handles.
-    Packages that neither use the handles nor import a package that does are compiled exactly as if they did not exist;
+    Packages that neither use the handles nor import a package that does are compiled exactly as if they did not exist, so a function of theirs without type parameters may let go of a closure or a `dyn Trait` value right after its last use;
     `.pionsig`, `.pionstub` and the per-file stubs of incremental builds record the use as a `// @pion-uses-handles <mask>` comment line.
   - Both types are `!Send`, and since every handle of a cell reads the same unsynchronized block, `move` does not lift that (`E_NOT_SEND`):
     - `Channel[T]` and `Mutex[T]` whose `T` contains a handle cannot be written or created, and neither `Channel::send`, `Mutex::new`, `Mutex::set`, `Mutex::unlock(v)` nor a `spawn` capture accepts one;
@@ -1603,7 +1608,10 @@ bench "bench name" {
       `physical_equal` (for `TFn` and polymorphic `TParam`) compares pointers first and falls back to comparing the `+8` canonical target when both operands carry `PION_FLAG_NAMED_FN`,
       so references to the same non-generic function, inherent method, `extern "C"` function, or polymorphic generic instantiation compare `true` both within and across packages/units on Native and Wasm32,
       while distinct named functions (even with identical bodies) and distinct anonymous closures remain `false` (a monomorphized generic instantiation is one shared `weak` definition in Native and Wasm32 multi-package and per-unit builds, so its references compare `true` across packages and units there too, and within the same unit elsewhere,
-      and `%tp_*`-capturing generic closures allocate per evaluation). Because plain `struct`s (without `val`) are always stored by heap object pointer in `Array[S]` / `FixedArray[S]` / `ImmArray[S]` regardless of field count or whether any field is `mut`,
+      and `%tp_*`-capturing generic closures allocate per evaluation).
+      An instance made where `Strong` / `Weak` are used (`_ZG` in its name) is another definition than the one made for the same type arguments where they are not, so values of the two compare `false`;
+      a function that gets an instance only because of the handles keeps the identity of its shared body.
+      Because plain `struct`s (without `val`) are always stored by heap object pointer in `Array[S]` / `FixedArray[S]` / `ImmArray[S]` regardless of field count or whether any field is `mut`,
       `physical_equal(es[0], es[0])` and `let x = es[0]; physical_equal(es[0], x)` are always `true` (consistent across dev/`--release`, Native/Wasm32, `unit_mode`, mono/poly, and cross-package boundaries).
     - `Option[T]` and `Result[T, E]`: for boxed `Option` (e.g. `Option[Int64]`, `Option[Double]`, `Option[NicheEnum]`, `Option[PackedVal5..8B]`) and boxed `Result` (when either `T` or `E` is >32-bit or an RC object), two independent `Some(v)` / `Ok(v)` / `Err(e)` allocations are `false`, while two boxed `None` values in the same compilation unit reuse the static `None` object (`true`);
       a boxed `Ok(v)` whose `v` is `Unit`, a `Bool` or a payload-less `enum` constant allocates nothing and is a static immortal object that every such `Ok` of the same payload word may share, so `physical_equal` may return `true` for two of them;
@@ -2179,7 +2187,7 @@ There is no future type, no scheduler and no runtime support: an `async fn` is a
   One pass (`compiler/src/core/async_lower.pion`), before every other PIR pass and both back ends, replaces the placeholders by closures that hold the rest of the code.
   Nothing after it knows of `async`, except that what moves code or ends values asks whether it works on a function with an async body.
   Such a function is never inlined, and nothing that may hold a `Strong` in a name of its own is inlined into one.
-  In it, the end of a block counts as a use of every name that the block binds and that may hold a `Strong`, so the name keeps what it was given until then.
+  In it, as in every function of a package that uses the handles (§3.3), the end of a block counts as a use of every name that the block binds and that may hold a `Strong`, so the name keeps what it was given until then.
 - Code after an `if` or `match` that waits is emitted once, and all loops that wait share one driver.
 - Outside `--release`, a callback called a second time panics with the position of its `.await`.
   In release builds the code after that `.await` runs again, which in a loop is one more round.
