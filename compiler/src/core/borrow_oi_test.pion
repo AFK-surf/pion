@@ -2444,3 +2444,298 @@ test "PIR: borrow an immutable walk only through the last cursor step" {
     }
   }
 }
+
+///|
+test "PIR: fresh local array dyn-call borrow and header hoisting" {
+  let src =
+    #|pub trait Shape {
+    #|  fn hit(self, x : UInt) -> UInt
+    #|}
+    #|struct Circle {
+    #|  r : UInt
+    #|}
+    #|impl Shape for Circle {
+    #|  fn hit(self, x : UInt) -> UInt { (x ^ self.r) + 1U }
+    #|}
+    #|struct Square {
+    #|  s : UInt
+    #|}
+    #|impl Shape for Square {
+    #|  fn hit(self, x : UInt) -> UInt { (x ^ self.s) + 3U }
+    #|}
+    #|struct ClosShape {
+    #|  cb : () -> Unit
+    #|}
+    #|impl Shape for ClosShape {
+    #|  fn hit(self, x : UInt) -> UInt { (self.cb)(); x ^ 7U }
+    #|}
+    #|struct BackrefShape {
+    #|  arr : Array[dyn Shape]
+    #|}
+    #|impl Shape for BackrefShape {
+    #|  fn hit(self, x : UInt) -> UInt { let _ = self.arr.pop(); x ^ 9U }
+    #|}
+    #|pub fn pos_shapes_dyn_loop(n : Int) -> UInt {
+    #|  let all : Array[dyn Shape] = []
+    #|  for i in 0..16 {
+    #|    if (i & 1) == 0 { all.push(Circle::{ r: i.to_uint() } as dyn Shape) }
+    #|    else { all.push(Square::{ s: i.to_uint() } as dyn Shape) }
+    #|  }
+    #|  let mut x : UInt = 123456789U
+    #|  for _ in 0..n {
+    #|    x = x ^ (x << 13)
+    #|    let idx = (x & 15U).to_int()
+    #|    x = x ^ all[idx].hit(x)
+    #|  }
+    #|  x
+    #|}
+    #|pub fn pos_with_cap_dyn_loop(n : Int) -> UInt {
+    #|  let all : Array[dyn Shape] = Array::with_capacity(16)
+    #|  for i in 0..16 {
+    #|    all.push(Circle::{ r: i.to_uint() } as dyn Shape)
+    #|  }
+    #|  let mut x : UInt = 987654321U
+    #|  for _ in 0..n {
+    #|    x = x ^ (x << 13)
+    #|    let idx = (x & 15U).to_int()
+    #|    x = x ^ all[idx].hit(x)
+    #|  }
+    #|  x
+    #|}
+    #|pub fn pos_closure_arr_loop(n : Int) -> UInt {
+    #|  let fns : Array[(UInt) -> UInt] = []
+    #|  for i in 0..16 {
+    #|    let k = i.to_uint()
+    #|    fns.push(fn(v : UInt) -> UInt { (v ^ k) + 1U })
+    #|  }
+    #|  let mut x : UInt = 42U
+    #|  for _ in 0..n {
+    #|    let idx = (x & 15U).to_int()
+    #|    x = x ^ fns[idx](x)
+    #|  }
+    #|  x
+    #|}
+    #|pub fn neg_capture_closure_clear(n : Int) -> UInt {
+    #|  let all : Array[dyn Shape] = []
+    #|  all.push(Circle::{ r: 1U } as dyn Shape)
+    #|  all.push(ClosShape::{ cb: fn() { all.clear() } } as dyn Shape)
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    if all.length() == 0 { break }
+    #|    let idx = k % all.length()
+    #|    x = x ^ all[idx].hit(x)
+    #|  }
+    #|  x
+    #|}
+    #|pub fn neg_struct_backref_pop(n : Int) -> UInt {
+    #|  let all : Array[dyn Shape] = []
+    #|  all.push(Circle::{ r: 1U } as dyn Shape)
+    #|  all.push(BackrefShape::{ arr: all } as dyn Shape)
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    if all.length() == 0 { break }
+    #|    let idx = k % all.length()
+    #|    x = x ^ all[idx].hit(x)
+    #|  }
+    #|  x
+    #|}
+    #|pub fn neg_alias_mutate(n : Int) -> UInt {
+    #|  let all : Array[dyn Shape] = []
+    #|  all.push(Circle::{ r: 1U } as dyn Shape)
+    #|  all.push(Square::{ s: 2U } as dyn Shape)
+    #|  let alias = all
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    if all.length() == 0 { break }
+    #|    let s = all[0]
+    #|    if k == 1 { let _ = alias.pop() }
+    #|    x = x ^ s.hit(x)
+    #|  }
+    #|  x
+    #|}
+    #|pub fn neg_cond_branch_pop(n : Int) -> UInt {
+    #|  let all : Array[dyn Shape] = []
+    #|  for i in 0..16 { all.push(Circle::{ r: i.to_uint() } as dyn Shape) }
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    if all.length() == 0 { break }
+    #|    let s = all[0]
+    #|    if k == 7 { let _ = all.pop() }
+    #|    x = x ^ s.hit(x)
+    #|  }
+    #|  x
+    #|}
+    #|pub fn neg_elem_escape_return(n : Int) -> dyn Shape {
+    #|  let all : Array[dyn Shape] = []
+    #|  for i in 0..4 { all.push(Circle::{ r: i.to_uint() } as dyn Shape) }
+    #|  let s = all[n & 3]
+    #|  let _ = s.hit(n.to_uint())
+    #|  s
+    #|}
+    #|pub fn neg_elem_escape_push(out : Array[dyn Shape], n : Int) -> UInt {
+    #|  let all : Array[dyn Shape] = []
+    #|  for i in 0..4 { all.push(Circle::{ r: i.to_uint() } as dyn Shape) }
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    let s = all[k & 3]
+    #|    let r = s.hit(x)
+    #|    out.push(s)
+    #|    x = x ^ r
+    #|  }
+    #|  x
+    #|}
+    #|pub fn neg_elem_escape_var(n : Int) -> UInt {
+    #|  let all : Array[dyn Shape] = []
+    #|  for i in 0..4 { all.push(Circle::{ r: i.to_uint() } as dyn Shape) }
+    #|  let mut saved : Option[dyn Shape] = None
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    let s = all[k & 3]
+    #|    let r = s.hit(x)
+    #|    saved = Some(s)
+    #|    x = x ^ r
+    #|  }
+    #|  match saved { Some(v) => x ^ v.hit(1U); None => x }
+    #|}
+    #|pub fn neg_elem_escape_closure(n : Int) -> () -> UInt {
+    #|  let all : Array[dyn Shape] = []
+    #|  for i in 0..4 { all.push(Circle::{ r: i.to_uint() } as dyn Shape) }
+    #|  let s = all[n & 3]
+    #|  let _ = s.hit(n.to_uint())
+    #|  fn() { s.hit(1U) }
+    #|}
+    #|pub fn neg_param_arr(all : Array[dyn Shape], n : Int) -> UInt {
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    let idx = k & 15
+    #|    x = x ^ all[idx].hit(x)
+    #|  }
+    #|  x
+    #|}
+    #|struct SendShape {
+    #|  a : UInt
+    #|  b : UInt
+    #|  c : UInt
+    #|  d : UInt
+    #|  tag : String
+    #|}
+    #|impl Shape for SendShape {
+    #|  fn hit(self, x : UInt) -> UInt { (x ^ self.a ^ self.b ^ self.c ^ self.d) + self.tag.length().to_uint() }
+    #|}
+    #|fn take_shape_move(move s : SendShape, x : UInt) -> UInt {
+    #|  let d : dyn Shape = s as dyn Shape
+    #|  d.hit(x)
+    #|}
+    #|pub fn neg_move_param_citem(n : Int) -> UInt {
+    #|  let all : Array[SendShape] = []
+    #|  for i in 0..4 { all.push(SendShape::{ a: i.to_uint(), b: 1U, c: 2U, d: 3U, tag: "ok" }) }
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    let s = all[k & 3]
+    #|    let r = take_shape_move(s, x)
+    #|    x = x ^ r
+    #|  }
+    #|  x
+    #|}
+    #|pub fn neg_mut_rebind_loop(n : Int) -> UInt {
+    #|  let mut all : Array[dyn Shape] = []
+    #|  for i in 0..4 { all.push(Circle::{ r: i.to_uint() } as dyn Shape) }
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    if all.length() == 0 { break }
+    #|    let s = all[0]
+    #|    if k == 2 { all = [] }
+    #|    x = x ^ s.hit(x)
+    #|  }
+    #|  x
+    #|}
+    #|pub fn neg_cond_return_arr(n : Int) -> Array[dyn Shape] {
+    #|  let all : Array[dyn Shape] = []
+    #|  for i in 0..4 { all.push(Circle::{ r: i.to_uint() } as dyn Shape) }
+    #|  let mut x : UInt = 1U
+    #|  for k in 0..n {
+    #|    let s = all[k & 3]
+    #|    if k == 3 { return all }
+    #|    x = x ^ s.hit(x)
+    #|  }
+    #|  if x == 0U { return [] }
+    #|  all
+    #|}
+    #|pub fn neg_sb_take_bytes(n : Int) -> Int {
+    #|  let all : Array[StringBuilder] = []
+    #|  for _ in 0..4 {
+    #|    let sb = StringBuilder()
+    #|    sb.write_string("hi")
+    #|    all.push(sb)
+    #|  }
+    #|  let mut acc = 0
+    #|  for k in 0..n {
+    #|    let sb = all[k & 3]
+    #|    let b = sb.take_bytes()
+    #|    acc = acc + b.length()
+    #|  }
+    #|  acc
+    #|}
+  let cr = check_source_files_full("fresh_dyn", ["fresh_dyn.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let loop_rc = fn(f : String) -> (Int, Int, String) {
+    let parts = f.split("\n@wh_")
+    let mut last_body = ""
+    let mut cur = ""
+    let mut depth = 0
+    for i in 1..parts.length() {
+      let p = parts[i]
+      if starts_with_str(p, "b_") {
+        if depth == 0 { cur = "" }
+        depth = depth + 1
+      }
+      if starts_with_str(p, "e_") {
+        depth = depth - 1
+        if depth == 0 { last_body = cur }
+      }
+      if depth > 0 { cur = cur + "\n@wh_" + p }
+    }
+    (borrow_oi_test_count(last_body, "$pion_rc_inc("), borrow_oi_test_count(last_body, "$pion_rc_dec("), last_body)
+  }
+  for mask in [0, 512] {
+    let ssa = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "main", true, mask, false,
+    ).ssa
+    for name in ["pos_shapes_dyn_loop", "pos_with_cap_dyn_loop", "pos_closure_arr_loop"] {
+      let f = borrow_oi_test_fn_ssa(ssa, name)
+      let (inc, dec, body) = loop_rc(f)
+      assert_true(body.length() > 0, name + ": missing loop body\n" + f)
+      if mask == 0 {
+        assert_true(inc == 0 && dec == 0, name + " must have 0 RC ops in hot loop (inc=" + inc.to_string() + ", dec=" + dec.to_string() + "):\n" + body)
+        // Hoisted header: no `, 24` data-pointer offset reload inside the hot loop body.
+        assert_true(!body.contains(", 24"), name + " must hoist array header out of hot loop:\n" + body)
+      } else {
+        assert_true(inc > 0 && dec > 0, name + " with pir_borrow disabled must retain RC:\n" + body)
+      }
+    }
+    if mask == 0 {
+      for name in ["neg_capture_closure_clear", "neg_struct_backref_pop", "neg_alias_mutate",
+        "neg_cond_branch_pop", "neg_param_arr", "neg_mut_rebind_loop", "neg_cond_return_arr", "neg_sb_take_bytes"] {
+        let f = borrow_oi_test_fn_ssa(ssa, name)
+        let (inc, dec, body) = loop_rc(f)
+        assert_true(inc > 0 && dec > 0, name + " must retain full RC in loop (inc=" + inc.to_string() + ", dec=" + dec.to_string() + "):\n" + body)
+      }
+      for name in ["neg_elem_escape_push", "neg_elem_escape_var", "neg_move_param_citem"] {
+        let f = borrow_oi_test_fn_ssa(ssa, name)
+        let (inc, _, body) = loop_rc(f)
+        assert_true(inc > 0, name + " must retain rc_inc in loop (inc=" + inc.to_string() + "):\n" + body)
+      }
+      for name in ["neg_elem_escape_return", "neg_elem_escape_closure"] {
+        let f = borrow_oi_test_fn_ssa(ssa, name)
+        let inc = borrow_oi_test_count(f, "$pion_rc_inc(")
+        assert_true(inc > 0, name + " must retain rc_inc:\n" + f)
+      }
+      // Non-hoisted negative checks: param/captured/mutated/returned arrays must reload `, 24` inside loop.
+      for name in ["neg_capture_closure_clear", "neg_struct_backref_pop", "neg_alias_mutate", "neg_cond_branch_pop", "neg_param_arr", "neg_mut_rebind_loop", "neg_cond_return_arr"] {
+        let f = borrow_oi_test_fn_ssa(ssa, name)
+        let (_, _, body) = loop_rc(f)
+        assert_true(body.contains(", 24"), name + " must NOT hoist array header:\n" + body)
+      }
+    }
+  }
+}
