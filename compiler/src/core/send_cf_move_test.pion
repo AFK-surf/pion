@@ -832,3 +832,40 @@ test "reverse and deferred type checking preserves uniqueness ordering" {
     "E_NOT_SEND",
   )
 }
+
+///|
+/// `sb.write_bytes(bs)`, what `L_SB_WRITE_ALLOC` writes for `sb.write_string(bs.to_string())`,
+/// `sb.write_builder(t)`, and the `xs.contains(t)` / `xs.index_of(t)` `L_MANUAL_SEARCH_LOOP` names for a
+/// loop keep nothing of their argument, as `blit_to` keeps nothing of its own: it may still move, in
+/// place or through a function. Not the receiver itself or a part of its root, nor what an element
+/// type's own `equal` gets, which may keep it; the receiver of `contains` stays unique alike.
+test "C: write_bytes, write_builder, contains and index_of leave their argument unique" {
+  let hdr =
+    #|#derive(Eq)
+    #|struct Pt { x : Int, y : Int }
+    #|struct Q { v : Array[Int] }
+    #|impl Eq for Q {
+    #|  fn equal(self : Q, o : Q) -> Bool { self.v.length() == o.v.length() }
+    #|}
+    #|struct Two { a : StringBuilder, b : StringBuilder }
+    #|fn put(sb : StringBuilder, bs : Bytes) -> Unit { sb.write_bytes(bs) }
+    #|
+  let src = fn(body : String, v : String) -> String {
+    hdr + "pub fn f(w : World) -> Unit {\n" + body + "\n  scope(w, fn(s) { spawn(s, fn() { ignore(move " + v + ") }) })\n}\n"
+  }
+  let sb = "  let sb = StringBuilder::new()\n"
+  cf_expect_ok("write_bytes", src(sb + "  let bs = Bytes::new(4)\n  sb.write_bytes(bs)", "bs"))
+  cf_expect_ok("write_builder", src(sb + "  let t = StringBuilder::new()\n  sb.write_builder(t)", "t"))
+  cf_expect_ok("write_bytes through a function", src(sb + "  let bs = Bytes::new(4)\n  put(sb, bs)", "bs"))
+  cf_expect_ok("write_bytes keeps the receiver", src(sb + "  let bs = Bytes::new(4)\n  sb.write_bytes(bs)\n  ignore(bs.length())", "sb"))
+  let bytes = "  let xs : Array[Bytes] = [Bytes::new(1)]\n  let t = Bytes::new(2)\n"
+  cf_expect_ok("contains", src(bytes + "  ignore(xs.contains(t))", "t"))
+  cf_expect_ok("index_of", src(bytes + "  ignore(xs.index_of(t))", "t"))
+  cf_expect_ok("contains of #derive(Eq)", src("  let xs : Array[Pt] = [Pt::{ x: 1, y: 2 }]\n  let t = Pt::{ x: 1, y: 2 }\n  ignore(xs.contains(t))", "xs"))
+  cf_expect_ok("FixedArray contains", src("  let xs : FixedArray[(Int, Int)] = FixedArray::make(2, (0, 0))\n  ignore(xs.contains((1, 2)))", "xs"))
+  let _ = cf_expect_not_send("write_builder of itself", src(sb + "  sb.write_builder(sb)", "sb"))
+  let _ = cf_expect_not_send("write_builder of the same root", src("  let t = Two::{ a: StringBuilder::new(), b: StringBuilder::new() }\n  t.a.write_builder(t.b)", "t"))
+  let q = "  let xs : Array[Q] = [Q::{ v: [1] }]\n  let t = Q::{ v: [1] }\n  ignore(xs.contains(t))"
+  let _ = cf_expect_not_send("contains with an own equal: argument", src(q, "t"))
+  let _ = cf_expect_not_send("contains with an own equal: receiver", src(q, "xs"))
+}

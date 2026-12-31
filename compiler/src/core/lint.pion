@@ -70,44 +70,38 @@ pub fn lint_guard_edit_boundaries(
 }
 
 ///|
+/// Guards every edit of `diags`: against gluing tokens (`lint_guard_edit_boundaries`), and, with all
+/// the edits of its file, against joining two statements of a line (`stmt_join_semis`).
 fn lint_guard_diags_edits(
   diags : Array[Diagnostic],
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
 ) -> Unit {
-  let mut di = 0
-  while di < diags.length() {
-    let d = diags[di]
-    if d.edits.length() > 0 {
-      let mut changed = false
-      let guarded : Array[TextEdit] = []
-      let mut ei = 0
-      while ei < d.edits.length() {
-        let e = d.edits[ei]
-        let mut next_repl = e.replacement
-        match lint_get_file_index(raw_sources, idx_cache, e.file) {
-          Some(idx) => {
-            let s_off = lint_line_col_to_offset(idx.src, idx.starts, e.line, e.col)
-            let e_off = lint_line_col_to_offset(idx.src, idx.starts, e.end_line, e.end_col)
-            if s_off >= 0 && e_off >= s_off && e_off <= idx.src.length() {
-              next_repl = lint_guard_edit_boundaries(idx.src, s_off, e_off, e.replacement)
-            }
-          }
-          None => ()
-        }
-        if next_repl != e.replacement {
-          changed = true
-          guarded.push(TextEdit::{ ..e, replacement: next_repl })
-        } else {
-          guarded.push(e)
-        }
-        ei = ei + 1
-      }
-      if changed {
-        diags[di] = Diagnostic::{ ..d, edits: guarded }
-      }
+  // Of each file: (diagnostic, edit) and (start, end, text) of each of its edits.
+  let of_file : Map[String, (Array[(Int, Int)], Array[(Int, Int, String)])] = Map([])
+  for di, d in diags {
+    for ei, e in d.edits {
+      guard lint_get_file_index(raw_sources, idx_cache, e.file) is Some(idx) else { continue }
+      let s_off = lint_line_col_to_offset(idx.src, idx.starts, e.line, e.col)
+      let e_off = lint_line_col_to_offset(idx.src, idx.starts, e.end_line, e.end_col)
+      if s_off < 0 || e_off < s_off || e_off > idx.src.length() { continue }
+      if !of_file.contains(e.file) { of_file.set(e.file, ([], [])) }
+      guard of_file.get(e.file) is Some((at, es)) else { continue }
+      at.push((di, ei))
+      es.push((s_off, e_off, e.replacement))
     }
-    di = di + 1
+  }
+  for file in of_file.keys() {
+    guard of_file.get(file) is Some((at, es)) && raw_sources.get(file) is Some(src) else { continue }
+    let texts = stmt_join_semis(file, src, es)
+    for k, e in es {
+      let text = lint_guard_edit_boundaries(src, e.0, e.1, texts[k])
+      if text == e.2 { continue }
+      let d = diags[at[k].0]
+      let edits = d.edits.copy()
+      edits[at[k].1] = TextEdit::{ ..edits[at[k].1], replacement: text }
+      diags[at[k].0] = Diagnostic::{ ..d, edits }
+    }
   }
 }
 
@@ -1235,7 +1229,8 @@ fn lint_make_insert_import_edit(
   let eol = lint_detect_eol(src)
   let stmt = lint_format_import_line(imp_path, alias_name)
   if f.imports.length() == 0 {
-    return Some(text_edit_replace(f.path, 1, 1, 1, 1, stmt + eol, "machine"))
+    // After a shebang and the file's `#![...]` attributes, where the parser found a line of its own for it.
+    return if f.import_line > 0 { Some(text_edit_replace(f.path, f.import_line, 1, f.import_line, 1, stmt + eol, "machine")) } else { None }
   }
   if !imp_toks.ok || imp_toks.spans.length() != f.imports.length() {
     return None
@@ -4683,7 +4678,7 @@ pub fn lint_package_full(
     fi = fi + 1
   }
   lint_check_structure(pkg, tc, raw_sources, out)
-  lint_check_dup_literal_predicates(pkg, tc, out)
+  lint_check_dup_literal_predicates(pkg, tc, file_target_preds, out)
   lint_check_manual_search_loops(pkg, tc, out)
   // After the walks, which collect `bor_unsafe`: a block shared by `|` patterns binding names may need
   // `unsafe` for one pattern only (`A(x) | B(x) => unsafe { x.read() }`), and the checker reports the others.
@@ -5213,7 +5208,7 @@ fn lint_dlp_check_body(
 }
 
 ///|
-pub fn lint_check_dup_literal_predicates(pkg : Package, tc : TypeChecker, out : Array[Diagnostic]) -> Unit {
+pub fn lint_check_dup_literal_predicates(pkg : Package, tc : TypeChecker, file_target_preds : Map[String, String], out : Array[Diagnostic]) -> Unit {
   let tls : Map[String, Bool] = Map([])
   for k in tc.thread_local_consts.keys() { tls.set(k, true) }
   for f in pkg.files {
@@ -5258,20 +5253,35 @@ pub fn lint_check_dup_literal_predicates(pkg : Package, tc : TypeChecker, out : 
       }
     }
   }
-  let clusters : Map[String, Array[LintInlineSite]] = Map([])
+  // A helper of a file that only some `[targets]` compile is one for a file of the same targets or of all
+  // (`"*"`) only, and a cluster takes the functions of files of the same targets: the helpers each file
+  // may call, and its clusters, by the targets of the file.
+  let by_pred : Map[String, (Map[String, Array[LintPredEntry]], Map[String, Array[LintInlineSite]])] = Map([])
   for f in pkg.files {
     if irc_ends_with(f.path, "_test.pion") { continue }
+    let fp = file_target_preds.get(f.path).unwrap_or("*")
+    if !by_pred.contains(fp) {
+      let seen : Map[String, Array[LintPredEntry]] = Map([])
+      for key in preds_by_key.keys() {
+        for c in preds_by_key.get(key).unwrap_or([]) {
+          let cp = file_target_preds.get(c.file).unwrap_or("*")
+          if cp == "*" || cp == fp { if seen.get(key) is Some(cs) { cs.push(c) } else { seen.set(key, [c]) } }
+        }
+      }
+      by_pred.set(fp, (seen, Map([])))
+    }
+    guard by_pred.get(fp) is Some((cands, clusters)) else { continue }
     for decl in f.decls {
       match decl {
-        DFn(fd) => lint_dlp_check_body(tc, tls, preds_by_key, clusters, f.path, fd.span, pred_spans.contains(span_key(fd.span)), fd.params, fd.body, out)
-        DExternFn(ed) if ed.has_body => lint_dlp_check_body(tc, tls, preds_by_key, clusters, f.path, ed.span, false, ed.params, ed.body, out)
-        DImpl(id) => { for md in id.methods { lint_dlp_check_body(tc, tls, preds_by_key, clusters, f.path, md.span, false, md.params, md.body, out) } }
-        DConst(cd) => lint_dlp_check_expr(tc, tls, preds_by_key, clusters, Map([]), f.path, cd.span, "", false, cd.value, out)
+        DFn(fd) => lint_dlp_check_body(tc, tls, cands, clusters, f.path, fd.span, pred_spans.contains(span_key(fd.span)), fd.params, fd.body, out)
+        DExternFn(ed) if ed.has_body => lint_dlp_check_body(tc, tls, cands, clusters, f.path, ed.span, false, ed.params, ed.body, out)
+        DImpl(id) => { for md in id.methods { lint_dlp_check_body(tc, tls, cands, clusters, f.path, md.span, false, md.params, md.body, out) } }
+        DConst(cd) => lint_dlp_check_expr(tc, tls, cands, clusters, Map([]), f.path, cd.span, "", false, cd.value, out)
         DStruct(sd) => {
           for sf in sd.fields {
             match sf.json {
               Some(ja) => match ja.default_expr {
-                Some(de) => lint_dlp_check_expr(tc, tls, preds_by_key, clusters, Map([]), f.path, sd.span, "", false, de, out)
+                Some(de) => lint_dlp_check_expr(tc, tls, cands, clusters, Map([]), f.path, sd.span, "", false, de, out)
                 None => ()
               }
               None => ()
@@ -5282,27 +5292,30 @@ pub fn lint_check_dup_literal_predicates(pkg : Package, tc : TypeChecker, out : 
       }
     }
   }
-  for key in clusters.keys() {
-    match clusters.get(key) {
-      Some(sites) => {
-        let fns : Map[String, Bool] = Map([])
-        for site in sites { fns.set(site.fn_id, true) }
-        if fns.length() >= 3 {
-          let nfn = fns.length().to_string()
-          for site in sites {
-            out.push(lint_diag_with_edit(
-              site.span,
-              "L_DUP_LITERAL_PREDICATE",
-              "inline " + site.count.to_string() + "-literal " + site.label + " is duplicated across " + nfn + " functions; extract a shared `(String) -> Bool` predicate",
-              "shared `(String) -> Bool` predicate function",
-              "inline " + site.count.to_string() + "-literal " + site.label + " repeated in " + nfn + " functions",
-              "extract a shared same-package `(String) -> Bool` predicate function and call it at each site",
-              None,
-            ))
+  for fp in by_pred.keys() {
+    guard by_pred.get(fp) is Some((_, clusters)) else { continue }
+    for key in clusters.keys() {
+      match clusters.get(key) {
+        Some(sites) => {
+          let fns : Map[String, Bool] = Map([])
+          for site in sites { fns.set(site.fn_id, true) }
+          if fns.length() >= 3 {
+            let nfn = fns.length().to_string()
+            for site in sites {
+              out.push(lint_diag_with_edit(
+                site.span,
+                "L_DUP_LITERAL_PREDICATE",
+                "inline " + site.count.to_string() + "-literal " + site.label + " is duplicated across " + nfn + " functions; extract a shared `(String) -> Bool` predicate",
+                "shared `(String) -> Bool` predicate function",
+                "inline " + site.count.to_string() + "-literal " + site.label + " repeated in " + nfn + " functions",
+                "extract a shared same-package `(String) -> Bool` predicate function and call it at each site",
+                None,
+              ))
+            }
           }
         }
+        None => ()
       }
-      None => ()
     }
   }
 }
@@ -5310,17 +5323,6 @@ pub fn lint_check_dup_literal_predicates(pkg : Package, tc : TypeChecker, out : 
 ///|
 fn lint_msl_arr_elem_ty(ty : Ty) -> Option[Ty] {
   match ty { TArray(e) | TFixedArray(e) | TImmArray(e) => Some(e); _ => None }
-}
-
-///|
-/// Whether `==` on `ty` is the built-in value comparison all the way down, the one `contains`
-/// makes too: no custom `impl Eq` inside (`contains` would call its `equal` with the operands
-/// swapped), and no type parameter, function, `dyn` or unknown type.
-fn lint_msl_ty_is_pure_builtin_eq(tc : TypeChecker, ty : Ty) -> Bool {
-  match ty {
-    TError | TNever => false
-    _ => eq_comparable(tc, ty) && !ty_has_custom_eq(tc, ty) && !ty_has_fn_ty(tc, ty, [])
-  }
 }
 
 ///|
@@ -5675,7 +5677,7 @@ fn lint_msl_match_arr_body(
           match tc_expr_ty_get(tc, expr_span(arr)) {
             Some(ty) =>
               match lint_msl_arr_elem_ty(ty) {
-                Some(elem) if lint_msl_ty_is_pure_builtin_eq(tc, elem) => ()
+                Some(elem) if ty_is_pure_builtin_eq(tc, elem) => ()
                 _ => return 0
               }
             None => return 0

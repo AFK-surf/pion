@@ -31,6 +31,18 @@ struct ParseEditRanges {
   // The keys of `ranges`, in the order in which these were noted.
   noted : Array[Int64]
   bin_starts : Array[Int]
+  joins : Array[StmtJoin]
+}
+
+///|
+/// Two statements of a block on one line with no `;` between them: the first ends at offset `at`,
+/// the next begins at `next`. `cont`: a value ends the first, which a token that goes on with one
+/// (`raw_goes_on_value`) would continue; `on`: the next begins with such a token (after a `for`, say).
+struct StmtJoin {
+  at : Int
+  next : Int
+  cont : Bool
+  on : Bool
 }
 
 ///|
@@ -3412,6 +3424,7 @@ fn p_parse_stmts_to_rbrace(p : Parser, stmts : Array[Stmt]) -> Unit {
   let open = p.pos - 1
   let mut at = p.pos
   let inner = p.inner
+  let first = stmts.length()
   p.inner = true
   while true {
     at = p_next_item(p, open, at)
@@ -3425,12 +3438,119 @@ fn p_parse_stmts_to_rbrace(p : Parser, stmts : Array[Stmt]) -> Unit {
       }
       _ => {
         let from = p.pos
+        if p.edit_ranges is Some(trace) && stmts.length() > first && !p_peek_nl(p) && !(p.tokens[from - 1].tag is TSemi) {
+          trace.joins.push(p_stmt_join(p, from, stmts[stmts.length() - 1]))
+        }
         stmts.push(p_parse_stmt(p))
         if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, from, stmt_edit_at(stmts[stmts.length() - 1])) }
       }
     }
   }
   p.inner = inner
+}
+
+///|
+/// The join of statement `prev`, which ends before token `from`, with the one that begins there on its line.
+fn p_stmt_join(p : Parser, from : Int, prev : Stmt) -> StmtJoin {
+  let starts = p_ensure_line_starts(p)
+  let off = fn(t : RawTok) -> Int { starts[raw_tok_line(t.pos_nl) - 1] + raw_tok_col(t.pos_nl) - 1 }
+  let last = p.tokens[from - 1]
+  // A loop, `guard`, `break`, `continue` and `debug_assert` end with nothing a value goes on from.
+  let cont = match prev {
+    SLet(_, _, _, _, _) | SLetTuple(_, _, _, _) | SAssign(_, _, _) | SCompoundAssign(_, _, _, _) | SReturn(Some(_), _)
+    | SExpr(_, _) => true
+    _ => false
+  }
+  let at = off(last) + raw_tok_display_raw_indexed(p.source, starts, last.tag, last.pos_nl, last.val_str).length()
+  StmtJoin::{ at, next: off(p.tokens[from]), cont, on: raw_goes_on_value(p.tokens[from].tag) }
+}
+
+///|
+/// Whether token `t`, on the line of a value before it, goes on with that value (`p_parse_postfix_tail`,
+/// a binary operator, `as`, `is`, or the assignment a statement makes of it) instead of beginning a statement.
+fn raw_goes_on_value(t : TokTag) -> Bool {
+  match t {
+    TDot | TLParen | TLBracket | TQuestion | TKwAs | TKwIs | TEq => true
+    _ => bin_prec(t) > 0 || p_compound_assign_op(t) != ""
+  }
+}
+
+///|
+/// Whether a value may end with token `t`, so that a token that goes on (`raw_goes_on_value`) would continue it.
+fn raw_ends_value(t : TokTag) -> Bool {
+  match t {
+    TIdent | TIntLit | TInt64Lit | TUIntLit | TUInt64Lit | TDoubleLit | TFloatLit | TStringLit | TInterpEnd | TCharLit
+    | TByteLit | TBoolTrue | TBoolFalse | TRParen | TRBracket | TRBrace | TQuestion | TGt => true
+    _ => false
+  }
+}
+
+///|
+/// The tag of the first (`head`) or the last token of `text`: `None` when it has none, `TEof` for the
+/// first when a line ends before it.
+fn text_edge_tag(path : String, text : String, head : Bool) -> Option[TokTag] {
+  let toks = lex_raw(path, text).tokens
+  let n = toks.length()
+  if n < 2 { None } else if !head { Some(toks[n - 2].tag) } else if raw_tok_line(toks[0].pos_nl) > 1 { Some(TEof) } else { Some(toks[0].tag) }
+}
+
+///|
+/// Whether the first token from offset `at` of `src` on, on its line, may go on with a value before it
+/// (`raw_goes_on_value`) whichever of the edits `es` are made: that of `src` there, of the text of an
+/// edit there, or what follows one there that leaves nothing (`--fix` may make one of two edits that
+/// meet without the other).
+fn edits_head_goes_on(path : String, src : String, es : Array[(Int, Int, String)], at : Int) -> Bool {
+  let heads = [at]
+  let mut n = 0
+  while n < heads.length() {
+    let p = heads[n]
+    n = n + 1
+    let mut stop = p
+    while stop < src.length() && src.code_unit_at(stop) != 10 { stop = stop + 1 }
+    if raw_goes_on_value(text_edge_tag(path, slice_str(src, p, stop), true).unwrap_or(TEof)) { return true }
+    for e in es {
+      if e.0 != p || e.1 == p && e.2 == "" { continue }
+      match text_edge_tag(path, e.2, true) {
+        Some(t) => if raw_goes_on_value(t) { return true }
+        None => if e.1 > p && !heads.contains(e.1) { heads.push(e.1) }
+      }
+    }
+  }
+  false
+}
+
+///|
+/// The texts of the edits `es` of the file `src` at `path` (`(start, end, text)` by offset, any of
+/// which may be made together), each with a `;` where it would join two statements of one line into one:
+/// `f(x) if c { true } else { false }` made into `f(x) (c)` calls what `f` gives, and
+/// `for x in a { b.push(x) } [0]` made into `b.extend(a) [0]` indexes that. Of an edit that ends the
+/// first statement of such a pair and one that begins the next (an insertion before it too), the `;`
+/// goes to the one that lets the next go on with the first, or to the first when only both together
+/// do: the two stay apart whichever of them are made, with one `;`, put in no text but theirs.
+/// A file with a syntax error keeps its texts.
+pub fn stmt_join_semis(path : String, src : String, es : Array[(Int, Int, String)]) -> Array[String] {
+  let out : Array[String] = []
+  for e in es { out.push(e.2) }
+  guard es.length() > 0 && parse_edit_ranges(path, src, Map([])) is Some(trace) else { return out }
+  for j in trace.joins {
+    let begins = fn(e : (Int, Int, String)) -> Bool {
+      j.at <= e.0 && e.0 <= j.next && (e.1 > j.next || e.0 == j.next && e.2 != "") &&
+      (match text_edge_tag(path, e.2, true) { Some(t) => raw_goes_on_value(t), None => edits_head_goes_on(path, src, es, e.1) })
+    }
+    let ends = fn(e : (Int, Int, String)) -> Bool {
+      e.0 < j.at && j.at <= e.1 && e.1 <= j.next && text_edge_tag(path, e.2, false) is Some(t) && raw_ends_value(t)
+    }
+    let mut on = false
+    for e in es { on = on || begins(e) }
+    for k, e in es {
+      if j.cont && begins(e) {
+        out[k] = "; " + out[k]
+      } else if !j.cont && ends(e) && (j.on || on) {
+        out[k] = out[k] + ";"
+      }
+    }
+  }
+  out
 }
 
 ///|

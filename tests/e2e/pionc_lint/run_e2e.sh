@@ -3719,4 +3719,261 @@ assert "sb.write_string(\"a\" + \"b\")" in src, src
 assert "!!x" not in src and "  x\n" in src, src
 PYEOF
 
+# Fixes keep what a program does: a `match` keeps the `Strong` it matched to the end of its
+# statement, a fix never joins two statements of a line into one, and the calls a fix writes
+# (`sb.write_bytes(bs)`) or advises (`arr.contains(target)`) leave their argument uniquely owned
+# for a later `spawn` + `move`. The program prints the same before and after `--fix`, in dev and
+# `--release` builds, and a second `--fix` changes nothing.
+KEEP_DIR="$TMP_DIR/keep_fix"
+mkdir -p "$KEEP_DIR/src"
+wf > "$KEEP_DIR/pion.toml" <<'EOF'
+[package]
+name = "keep_fix"
+version = "0.1.0"
+EOF
+wf > "$KEEP_DIR/src/main.pion" <<'EOF'
+fn tf(x : Bool) -> String {
+  if x { "T" } else { "F" }
+}
+
+fn both(a : Bool, b : Bool) -> Bool {
+  a && b
+}
+
+fn mk_map() -> (Map[Int, Strong[Int]], Weak[Int]) {
+  let s = Strong::new(5)
+  let w = s.downgrade()
+  let m : Map[Int, Strong[Int]] = Map([])
+  m.set(1, s)
+  (m, w)
+}
+
+fn off(m : Map[Int, Strong[Int]], k : Weak[Int]) -> Bool {
+  m.clear()
+  k.is_alive()
+}
+
+fn pred_arg() -> Bool {
+  let (m, k) = mk_map()
+  both(match m.get(1) { Some(_) => true, None => false }, off(m, k))
+}
+
+fn pred_and() -> Bool {
+  let (m, k) = mk_map()
+  match m.get(1) { Some(_) => true, None => false } && off(m, k)
+}
+
+fn unwrap_and() -> Bool {
+  let (m, k) = mk_map()
+  let d = Strong::new(0)
+  (match m.get(1) { Some(v) => v, None => d }).get() == 5 && off(m, k)
+}
+
+fn mk(xs : Array[Int]) -> (Bool) -> Bool {
+  fn(b : Bool) -> Bool {
+    xs.push(1)
+    !b
+  }
+}
+
+fn call_if(x : Int, xs : Array[Int]) -> Bool { mk(xs) if x > 1 { true } else { false } }
+
+fn call_cmp(x : Int, xs : Array[Int]) -> Bool { mk(xs) true == (x > 1) }
+
+fn guard_if(n : Int) -> Bool { if n > 9 { return false } if n > 3 { true } else { false } }
+
+fn loop_paren(src : Array[Int], dst : Array[Int], ys : Array[Int]) -> Int { for x in src { dst.push(x) } (ys).length() }
+
+fn loop_neg(src : Array[Int], dst : Array[Int]) -> Int { for x in src { dst.push(x) } -1 }
+
+fn loop_both(src : Array[Int], dst : Array[Int], b : Bool) -> Bool { for x in src { dst.push(x) } true == (b) }
+
+fn send_bytes(w : World) -> Int {
+  let sb = StringBuilder::new()
+  let bs = Bytes::new(4)
+  sb.write_string(bs.to_string())
+  scope(w, fn(s) { spawn(s, fn() { ignore(move bs) }) })
+  sb.length()
+}
+
+fn send_target(w : World, arr : Array[Bytes]) -> Bool {
+  let target = Bytes::new(2)
+  let found = arr.contains(target)
+  scope(w, fn(s) { spawn(s, fn() { ignore(move target) }) })
+  found
+}
+
+pub fn main(w : World) -> Unit {
+  io_println(w, tf(pred_arg()) + tf(pred_and()) + tf(unwrap_and()))
+  let xs = [0]
+  io_println(w, call_if(5, xs).to_string() + " " + call_cmp(5, xs).to_string() + " " + xs.length().to_string())
+  io_println(w, guard_if(5).to_string() + guard_if(10).to_string() + guard_if(1).to_string())
+  let dst : Array[Int] = []
+  io_println(w, loop_paren([1, 2], dst, [7]).to_string() + " " + loop_neg([1], dst).to_string() + " " + loop_both([3], dst, true).to_string() + " " + dst.length().to_string())
+  io_println(w, send_bytes(w).to_string() + " " + send_target(w, [Bytes::new(2)]).to_string())
+}
+EOF
+KEEP_WANT="TTT
+true true 1
+truefalsefalse
+1 -1 true 4
+4 true"
+for KEEP_MODE in dev release; do
+  if [ "$KEEP_MODE" = release ]; then KEEP_RUN="$("$PIONC" run --release "$KEEP_DIR")"; else KEEP_RUN="$("$PIONC" run "$KEEP_DIR")"; fi
+  [ "$KEEP_RUN" = "$KEEP_WANT" ] || { echo "FAIL: keep_fix $KEEP_MODE before --fix: '$KEEP_RUN'" >&2; exit 1; }
+done
+KEEP_FIX1="$("$PIONC" lint --fix --json "$KEEP_DIR")"
+KEEP_FIX2="$("$PIONC" lint --fix --json "$KEEP_DIR")"
+python3 -S - "$KEEP_FIX1" "$KEEP_FIX2" "$KEEP_DIR/src/main.pion" <<'PYEOF'
+import json, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert f1.get("ok") is True and f1.get("fixed", 0) >= 8 and f1.get("diagnostics") == [], f"keep_fix: unexpected first --fix: {f1}"
+assert f2.get("ok") is True and f2.get("fixed") == 0 and f2.get("files") == [], f"keep_fix: second --fix changed something: {f2}"
+src = open(sys.argv[3]).read()
+for line in [
+    "  both(match m.get(1) { Some(_) => true, None => false }, off(m, k))",
+    "  match m.get(1) { Some(_) => true, None => false } && off(m, k)",
+    "  (match m.get(1) { Some(v) => v, None => d }).get() == 5 && off(m, k)",
+    "fn call_if(x : Int, xs : Array[Int]) -> Bool { mk(xs) ; (x > 1) }",
+    "fn call_cmp(x : Int, xs : Array[Int]) -> Bool { mk(xs) ; (x > 1) }",
+    "fn guard_if(n : Int) -> Bool { if n > 9 { return false } ; (n > 3) }",
+    "fn loop_paren(src : Array[Int], dst : Array[Int], ys : Array[Int]) -> Int { dst.extend(src); (ys).length() }",
+    "fn loop_neg(src : Array[Int], dst : Array[Int]) -> Int { dst.extend(src); -1 }",
+    "fn loop_both(src : Array[Int], dst : Array[Int], b : Bool) -> Bool { dst.extend(src); (b) }",
+    "  sb.write_bytes(bs)",
+]:
+    assert line in src.split("\n"), f"keep_fix: missing line after --fix: {line!r}\n{src}"
+PYEOF
+for KEEP_MODE in dev release; do
+  if [ "$KEEP_MODE" = release ]; then KEEP_RUN="$("$PIONC" run --release "$KEEP_DIR")"; else KEEP_RUN="$("$PIONC" run "$KEEP_DIR")"; fi
+  [ "$KEEP_RUN" = "$KEEP_WANT" ] || { echo "FAIL: keep_fix $KEEP_MODE after --fix: '$KEEP_RUN'" >&2; exit 1; }
+done
+
+# `[targets]`: a helper of files compiled for some targets only serves files compiled with it, and a
+# cluster takes functions of files of the same targets: `is_kw` of a native file is no helper for
+# `main.pion`, and the 3 native functions cluster without `main.pion`'s. Every target still checks.
+DLPT_DIR="$TMP_DIR/dup_pred_targets"
+mkdir -p "$DLPT_DIR/src"
+wf > "$DLPT_DIR/pion.toml" <<'EOF'
+[package]
+name = "dup_pred_targets"
+version = "0.1.0"
+
+[targets]
+"src/native.pion" = ["native"]
+"src/native2.pion" = ["native"]
+"src/wasm.pion" = ["wasm32"]
+EOF
+wf > "$DLPT_DIR/src/main.pion" <<'EOF'
+pub fn classify(s : String) -> Int {
+  if s == "fn" || s == "let" || s == "if" || s == "else" || s == "for" || s == "while" { 1 } else { 0 }
+}
+
+pub fn m1(s : String) -> Int {
+  if s == "a" || s == "b" || s == "c" || s == "d" || s == "e" || s == "f" { 1 } else { 0 }
+}
+EOF
+wf > "$DLPT_DIR/src/native.pion" <<'EOF'
+pub fn is_kw(s : String) -> Bool {
+  s == "fn" || s == "let" || s == "if" || s == "else" || s == "for" || s == "while"
+}
+
+pub fn n1(s : String) -> Int {
+  if s == "a" || s == "b" || s == "c" || s == "d" || s == "e" || s == "f" { 2 } else { 0 }
+}
+EOF
+wf > "$DLPT_DIR/src/native2.pion" <<'EOF'
+pub fn n2(s : String) -> Int {
+  if s == "a" || s == "b" || s == "c" || s == "d" || s == "e" || s == "f" { 3 } else { 0 }
+}
+
+pub fn n3(s : String) -> Int {
+  if s == "a" || s == "b" || s == "c" || s == "d" || s == "e" || s == "f" { 4 } else { 0 }
+}
+EOF
+wf > "$DLPT_DIR/src/wasm.pion" <<'EOF'
+pub fn w1(s : String) -> Int {
+  if s == "fn" || s == "let" || s == "if" || s == "else" || s == "for" || s == "while" { 5 } else { 0 }
+}
+EOF
+"$PIONC" check "$DLPT_DIR" >/dev/null
+"$PIONC" check --target wasm32 "$DLPT_DIR" >/dev/null
+set +e
+DLPT_NATIVE="$("$PIONC" lint --json "$DLPT_DIR")"
+DLPT_WASM="$("$PIONC" lint --target wasm32 --json "$DLPT_DIR")"
+set -e
+python3 -S - "$DLPT_NATIVE" "$DLPT_WASM" <<'PYEOF'
+import json, os, sys
+def hits(text):
+    d = json.loads(text)
+    assert isinstance(d.get("diagnostics"), list), f"dup_pred_targets: no diagnostics: {d}"
+    assert not [x for x in d["diagnostics"] if str(x.get("code", "")).startswith("E_")], f"dup_pred_targets: E_*: {d}"
+    return sorted((os.path.basename(x["file"]), x["line"]) for x in d["diagnostics"] if x.get("code") == "L_DUP_LITERAL_PREDICATE")
+native, wasm = hits(sys.argv[1]), hits(sys.argv[2])
+assert native == [("native.pion", 6), ("native2.pion", 2), ("native2.pion", 6)], f"dup_pred_targets native: {native}"
+assert wasm == [], f"dup_pred_targets wasm32: {wasm}"
+PYEOF
+
+# A file with no `import` takes the one `L_IMPLICIT_IMPORT` adds after its line-1 shebang and its
+# `#![...]` attributes, never above them.
+SHB_DEP="$TMP_DIR/shb_dep"
+SHB_DIR="$TMP_DIR/shb_app"
+mkdir -p "$SHB_DEP/src" "$SHB_DIR/src"
+wf > "$SHB_DEP/pion.toml" <<'EOF'
+[package]
+name = "shb_dep"
+version = "0.1.0"
+EOF
+wf > "$SHB_DEP/src/lib.pion" <<'EOF'
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+EOF
+wf > "$SHB_DIR/pion.toml" <<'EOF'
+[package]
+name = "shb_app"
+version = "0.1.0"
+
+[dependencies]
+shb_dep = { path = "../shb_dep" }
+EOF
+wf > "$SHB_DIR/src/a.pion" <<'EOF'
+import "shb_dep"
+
+pub fn fa() -> Int {
+  shb_dep::add(1, 2)
+}
+EOF
+wf > "$SHB_DIR/src/s.pion" <<'EOF'
+#!/usr/bin/env pionc run
+pub fn fs() -> Int {
+  shb_dep::add(2, 3)
+}
+EOF
+wf > "$SHB_DIR/src/t.pion" <<'EOF'
+#!/usr/bin/env pionc run
+#![no_io]
+pub fn ft() -> Int {
+  shb_dep::add(3, 4)
+}
+EOF
+SHB_FIX1="$("$PIONC" lint --fix --json "$SHB_DIR")"
+SHB_FIX2="$("$PIONC" lint --fix --json "$SHB_DIR")"
+"$PIONC" check "$SHB_DIR" >/dev/null
+python3 -S - "$SHB_FIX1" "$SHB_FIX2" "$SHB_DIR/src" <<'PYEOF'
+import json, os, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert f1.get("ok") is True and f1.get("fixed") == 2, f"shebang: unexpected first --fix: {f1}"
+assert f2.get("ok") is True and f2.get("fixed") == 0, f"shebang: second --fix changed something: {f2}"
+want = {
+    "s.pion": ["#!/usr/bin/env pionc run", "import \"shb_dep\"", "pub fn fs() -> Int {"],
+    "t.pion": ["#!/usr/bin/env pionc run", "#![no_io]", "import \"shb_dep\"", "pub fn ft() -> Int {"],
+}
+for name, head in want.items():
+    lines = open(os.path.join(sys.argv[3], name)).read().split("\n")
+    assert lines[:len(head)] == head, f"shebang: {name} begins {lines[:len(head)]}"
+PYEOF
+
+echo "[PASS] pionc_lint fixes keep behavior (Strong release point, statement seams, unique arguments), [targets] helpers, shebang imports"
+
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, benchmarks/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1-wave9 idiom/scope/fix-safety rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

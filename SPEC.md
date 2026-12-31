@@ -110,6 +110,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        A local closure that captures only `Send` values may still cross.
        Bodies of other packages are not inspected: only what the signature settles, the package-level `// @pion-fact * g` header (the package and its imports have no top-level `let` that can hold a `Ptr`, nor any mutable or `Ptr`-bearing top-level `let` unless `#![forbid_unsafe]` is set, for calls without open caller-supplied code that do not reach a C import taking a closure per `// @pion-mut-global cb:...`), or `// @pion-fresh` for a fresh return value, holds.
        Calls that prove it leave `x` uniquely owned in structs, containers and methods alike within the same package.
+       Of the built-in methods, `blit_to`, `StringBuilder::write_bytes` and `write_builder`, and `contains` and `index_of` of an `Array`, `FixedArray` or `ImmArray` whose elements compare by built-in value equality all the way down (as `L_MANUAL_SEARCH_LOOP` requires) keep nothing of their first argument: it stays uniquely owned unless it is the receiver or shares the receiver's root.
        The body is looked at only when `x` later reaches a thread boundary, for the function as it was resolved at the call.
        - A **handle** is a `Ptr`, or an immutable `struct` whose fields are `Ptr` or `Send`, at least one being a `Ptr`: the object behind it belongs to C.
          Its `Ptr` field may be passed to an `extern "C" fn` and compared or tested for null, in place or in a function, without giving up unique ownership.
@@ -4147,6 +4148,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     The shared guard and body of a group binding no name are checked once, and every other arm of the `match` as usual;
     `L_UNUSED_LOCAL`, `L_UNUSED_MUT`, and the closure-cycle rules still see every arm.
   - Physical line counts (`L_FILE_TOO_LONG`) and `--fix` edit offsets are always computed against the original on-disk file text (never counting `#![no_io]` injected by `[no_io] enabled = true`).
+  - A `"machine"` edit never joins two statements written on one line with no `;` between them into one (`f(x) if c { true } else { false }` made `f(x) (c)` would call what `f(x)` returns):
+    where the first ends in a value and, with the edits of its file made, the next would begin with what goes on with one (`(`, `[`, `.`, `?`, a binary operator, `as`, `is`, an assignment), one `;` goes into the text of the edit that begins the next statement,
+    or, after a statement that ends in no value (a loop, `guard`, `break`, `continue`, `debug_assert`), into that of the edit that makes it end in one.
 - **Output & exit code**:
   - Default / `--json`: `{"ok":bool,"diagnostics":[...][,"warnings":[...]]}` (`warnings` as in §5.1;
     diagnostics sorted deterministically by `(file, line, col, code, message)` and deduplicated;
@@ -4162,6 +4166,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Re-running `--fix` on a clean/fixed package is strictly idempotent (`fixed: 0`).
 - **Mandatory `L_*` diagnostic codes**:
   - `L_IMPLICIT_IMPORT` (`"machine"` edit when unambiguous across the package): file uses an external package alias `alias::` without declaring `import` for it in that file.
+    In a file with no `import` the edit puts the line after a line-1 shebang and the file-level `#![...]` attributes, where `E_DERIVE_NO_PROVIDER` puts one, and there is no edit when another token follows those on their line.
   - `L_UNUSED_IMPORT` (`"machine"` edit when no other file in the package implicitly depends on the alias and the import occupies its own clean line): declared `import` is unused in this file or duplicated in the same file.
   - `L_UNUSED_LOCAL` (`"machine"` edit renaming single `SLet` `name` → `_name` only when `_name` does not appear anywhere in the enclosing top-level declaration or package-level `consts`/`fns`): local binding (`SLet`, `SLetTuple`, `SForRange`, `SForIn`, `match`/`is` `PIdent`) is never referenced;
     `_`-prefixed names and all parameters are exempt.
@@ -4279,12 +4284,14 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_MATCH_IS_PREDICATE` (`"machine"` edit when comment-free): 2-arm unguarded `match` on built-in `Option[T]` or `Result[T, E]` returning opposite `Bool` literals and binding no used variables;
     simplifies to `e.is_some()`, `e.is_none()`, `e.is_ok()`, or `e.is_err()`.
     User-defined enums are never reported.
+    Nor is a `match` on a value computed in `e` that may keep a `Strong` alive (as defined under `L_BOOL_COMPARISON`): the `match` keeps the value it matched to the end of its statement (§3.3), where the method may release it before.
   - `L_MANUAL_TRY` (`"machine"` edit when comment-free): 2-arm unguarded `match` on built-in `Result[T, E]` (`Ok(v) => v, Err(err) => return Err(err)`) or `Option[T]` (`Some(v) => v, None => return None`) inside a function or closure returning a matching `Result` (a compatible error type, neither side unresolved) or `Option`;
     simplifies to `e?`.
     Never fires in `test`/`bench` blocks, outside functions/closures returning `Option`/`Result`, or across closure boundaries.
   - `L_MANUAL_UNWRAP_OR` (`"machine"` edit when comment-free): 2-arm unguarded `match` on built-in `Option[T]` (`Some(v) => v, None => d`) or `Result[T, E]` (`Ok(v) => v, Err(_) => d`) where `d` is a literal or plain non-`#thread_local` identifier distinct from the matched bindings;
     simplifies to `e.unwrap_or(d)`.
     Only when `d` has the payload type `T` itself, both resolved: `unwrap_or` takes `d` as a `T`, while each arm of the `match` may be converted to what the `match` gives (such as a `dyn Trait`), so a fallback of another type is not reported.
+    Nor is a `match` on a value computed in `e` that may keep a `Strong` alive (as defined under `L_BOOL_COMPARISON`): the `match` keeps the value it matched to the end of its statement (§3.3), where `unwrap_or` may release it before.
   - `L_REDUNDANT_TO_STRING` (`"machine"` edit on direct token chain): zero-argument built-in `.to_string()` on a checked `String`, or same-type identity `.to_int()` / `.to_int8()` / `.to_int64()` / `.to_uint()` / `.to_uint64()` on a non-literal checked integer expression;
     removes the redundant conversion call (integer literals are exempt to preserve type inference).
   - `L_SB_TO_STRING_LENGTH` (`"machine"` edit on direct token chain): `sb.to_string().length()` or `sb.to_string().is_empty()` on a checked `StringBuilder`;
@@ -4342,6 +4349,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     An inline `match s { "a" | "b" | ... => true; _ => false }` on such a path counts like the `||` chain of its literals.
     Also flags any inline chain or `match` with no existing helper repeated across `>= 3` distinct non-test functions/methods in the same package.
     Chains in top-level constants and `#json(default)` field defaults are still matched against an existing helper but never count toward such a cluster.
+    Under `[targets]` a file is pointed only to what is compiled with it: a helper in a file that only some targets compile is matched only by files compiled for the same targets (one in a file of every target by all files), and a cluster takes only functions of files compiled for the same targets.
   - `L_MANUAL_SEARCH_LOOP` (no edit): flags pure full-range membership search loops on built-in `Array`/`FixedArray`/`ImmArray` (`for x in arr`, `for i in 0..<n`, `for i = 0; i < n; i += 1` (or `i = i + 1`), `while i < n` with `return true`/`false` or `let mut found = false; ... found = true; break`;
     use `arr.contains(target)`, and `!arr.contains(target)` for `return false`/`true`) and length-guarded byte/code-unit prefix or suffix loops on `String`/`StrView` with a `String` pattern (using `.code_unit_at`, `s[i]`, or a visible unshadowed same-package 2-argument pure wrapper;
     use `s.starts_with(pre)` / `s.ends_with(suf)`).
