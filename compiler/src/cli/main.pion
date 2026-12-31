@@ -10610,6 +10610,97 @@ fn drv_cas_retain_failed_evictions(
 }
 
 ///|
+/// Removes any unprotected `obj/<uk>.objs` (`objs-v2`) manifest referencing a
+/// bare chunk key removed in `evicted_keys`, leaving other sidecars sharing
+/// `uk` (e.g. `.deps`/`.res`/`.pionsig`) intact. Must run under
+/// `index.tsv.lock`. Returns `(updated_entries, cascaded_removed, failed_uks)`.
+fn drv_cas_cascade_evict_dangling_manifests(
+  world : World,
+  cache_dir : String,
+  entries : Array[CasEntry],
+  evicted_keys : Array[String],
+  protected : Array[String],
+) -> (Array[CasEntry], Int, Array[String]) {
+  let evicted_bare : Map[String, Bool] = Map([])
+  let mut evicted_count = 0
+  let mut ei = 0
+  while ei < evicted_keys.length() {
+    let ek = evicted_keys[ei]
+    if drv_is_cas_hex_key(ek) && !evicted_bare.contains(ek) {
+      evicted_bare.set(ek, true)
+      evicted_count = evicted_count + 1
+    }
+    ei = ei + 1
+  }
+  if evicted_count == 0 {
+    return (entries, 0, [])
+  }
+  let prot_map : Map[String, Bool] = Map([])
+  let mut pi = 0
+  while pi < protected.length() {
+    prot_map.set(protected[pi], true)
+    pi = pi + 1
+  }
+  let cascaded_uks : Map[String, Bool] = Map([])
+  let mut cascaded_count = 0
+  let failed_uks : Array[String] = []
+  let names = drv_cas_list_bucket_nofollow(cache_dir, "obj")
+  let mut ni = 0
+  while ni < names.length() {
+    let name = names[ni]
+    if drv_ends_with(name, ".objs") {
+      let uk = slice_str(name, 0, name.length() - 5)
+      if drv_is_cas_hex_key(uk) && !prot_map.contains(uk) {
+        match drv_read_unit_manifest(world, cache_dir, uk) {
+          Some(man) => {
+            let mut hits = false
+            let mut ki = 0
+            while ki < man.keys.length() {
+              if evicted_bare.contains(man.keys[ki]) {
+                hits = true
+                break
+              }
+              ki = ki + 1
+            }
+            if hits {
+              if drv_cas_remove_in_bucket(world, cache_dir, "obj", name) {
+                cascaded_uks.set(uk, true)
+                cascaded_count = cascaded_count + 1
+              } else {
+                failed_uks.push(uk)
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    ni = ni + 1
+  }
+  if cascaded_count == 0 {
+    return (entries, 0, failed_uks)
+  }
+  let out : Array[CasEntry] = []
+  let mut cascaded_removed = 0
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    if cascaded_uks.contains(e.key) {
+      let rem = drv_cas_key_disk_bytes(world, cache_dir, e.key)
+      if rem == 0L {
+        cascaded_removed = cascaded_removed + 1
+      } else {
+        out.push(CasEntry::{ key: e.key, bytes: rem, last_access_ms: e.last_access_ms })
+      }
+    } else {
+      out.push(e)
+    }
+    i = i + 1
+  }
+  (out, cascaded_removed, failed_uks)
+}
+
+///|
 /// A CAS content key: 64 lowercase hex, or the portable-tagged `p<64 hex>`
 /// (`cas_tag_key`).
 fn drv_is_cas_hex_key(k : String) -> Bool {
@@ -11303,15 +11394,39 @@ fn drv_cas_record_batch_and_evict_impl(
     max_bytes,
     protected,
   )
+  let evicted_ok_keys : Array[String] = []
   let failed_ev : Array[String] = []
   let mut i = 0
   while i < ev.evicted.length() {
-    if !drv_cas_remove_entry(world, cache_dir, ev.evicted[i]) {
-      failed_ev.push(ev.evicted[i])
+    let ek = ev.evicted[i]
+    if !drv_cas_remove_entry(world, cache_dir, ek) {
+      failed_ev.push(ek)
+    } else {
+      evicted_ok_keys.push(ek)
     }
     i = i + 1
   }
-  let final_kept = drv_cas_retain_failed_evictions(world, cache_dir, entries, ev.kept, failed_ev)
+  let kept_after_fail = drv_cas_retain_failed_evictions(world, cache_dir, entries, ev.kept, failed_ev)
+  let skip_prot : Array[String] = []
+  if evicted_ok_keys.length() > 0 {
+    let mut si = 0
+    while si < protected.length() {
+      skip_prot.push(protected[si])
+      si = si + 1
+    }
+    let mut fi = 0
+    while fi < failed_ev.length() {
+      skip_prot.push(failed_ev[fi])
+      fi = fi + 1
+    }
+  }
+  let (final_kept, _, _) = drv_cas_cascade_evict_dangling_manifests(
+    world,
+    cache_dir,
+    kept_after_fail,
+    evicted_ok_keys,
+    skip_prot,
+  )
   if !drv_write_text_atomic(world, index_path, cas_format_index(final_kept)) {
     drv_cas_rollback_osha(world, osha_written)
   }
@@ -11508,6 +11623,7 @@ fn drv_cas_post_run_evict(
       skip_protected.push(protected[spi])
       spi = spi + 1
     }
+    let evicted_ok_keys : Array[String] = []
     let mut cur_entries = entries
     let mut any_evicted_tried = false
     let mut round = 0
@@ -11537,6 +11653,7 @@ fn drv_cas_post_run_evict(
           skip_protected.push(ek)
         } else {
           evicted_ok = evicted_ok + 1
+          evicted_ok_keys.push(ek)
         }
         i = i + 1
       }
@@ -11546,7 +11663,15 @@ fn drv_cas_post_run_evict(
       }
       round = round + 1
     }
-    final_kept = cur_entries
+    let (casc_kept, casc_removed, _) = drv_cas_cascade_evict_dangling_manifests(
+      world,
+      cache_dir,
+      cur_entries,
+      evicted_ok_keys,
+      skip_protected,
+    )
+    final_kept = casc_kept
+    evicted_ok = evicted_ok + casc_removed
     if healed_any || any_evicted_tried || needs_touch || (final_kept.length() == 0 && entries.length() > 0) {
       let _ = drv_write_text_atomic(world, index_path, cas_format_index(final_kept))
     }

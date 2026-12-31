@@ -716,3 +716,189 @@ test "plausible cached obj rejects truncated files and self-heals via atomic pub
     Err(e) => panic("read healed obj failed: " + e)
   }
 }
+
+///|
+fn cas_test_make_payload(n : Int, seed : String) -> String {
+  let sb = StringBuilder()
+  while sb.length() < n {
+    sb.write_string(seed)
+  }
+  slice_str(sb.to_string(), 0, n)
+}
+
+///|
+fn cas_test_write_objs_manifest(
+  w : World,
+  d : String,
+  uk : String,
+  chunk_keys : Array[String],
+  chunk_bytes : Array[Int64],
+  chunk_shas : Array[String],
+) -> Int64 {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < chunk_keys.length() {
+    sb.write_string(chunk_keys[i])
+    sb.write_string("\t")
+    sb.write_string(chunk_bytes[i].to_string())
+    sb.write_string("\t")
+    sb.write_string(chunk_shas[i])
+    sb.write_string("\n")
+    i = i + 1
+  }
+  let body = sb.to_string()
+  let csum = sha256_hex("objs-v2|" + uk + "|" + body)
+  let txt = "objs-v2\t" + uk + "\t" + csum + "\n" + body
+  if fs_write(w, d + "/obj/" + uk + ".objs", txt) is Err(e) {
+    panic("cannot write objs-v2 manifest: " + e)
+  }
+  txt.length().to_int64()
+}
+
+///|
+test "drv_cas_evict_to_budget cascades dangling .objs manifests and preserves sidecars" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/obj")
+  let _ = fs_mkdir_p(w, d + "/ssa")
+  let ck1 = sha256_hex("cascade-ck1")
+  let ck2 = sha256_hex("cascade-ck2")
+  let uk = sha256_hex("cascade-uk-only")
+  let uk_deps = sha256_hex("cascade-uk-with-deps")
+  let p1 = cas_test_make_payload(1024, "1234567890abcdef")
+  let p2 = cas_test_make_payload(80, "fedcba9876543210")
+  let deps_txt = "dep-sidecar-bytes"
+  assert(fs_write(w, d + "/obj/" + ck1 + ".o", p1) is Ok(_), "write ck1.o")
+  assert(fs_write(w, d + "/ssa/" + ck1 + ".reach", "r1") is Ok(_), "write ck1.reach")
+  assert(fs_write(w, d + "/obj/" + ck2 + ".o", p2) is Ok(_), "write ck2.o")
+  assert(fs_write(w, d + "/ssa/" + ck2 + ".reach", "r2") is Ok(_), "write ck2.reach")
+  let man_bytes = cas_test_write_objs_manifest(
+    w,
+    d,
+    uk,
+    [ck1, ck2],
+    [1024L, 80L],
+    [sha256_hex(p1), sha256_hex(p2)],
+  )
+  let man_deps_bytes = cas_test_write_objs_manifest(
+    w,
+    d,
+    uk_deps,
+    [ck1, ck2],
+    [1024L, 80L],
+    [sha256_hex(p1), sha256_hex(p2)],
+  )
+  assert(fs_write(w, d + "/obj/" + uk_deps + ".deps", deps_txt) is Ok(_), "write uk_deps.deps")
+  let entries : Array[CasEntry] = [
+    CasEntry::{ key: ck1, bytes: 1026L, last_access_ms: 1L },
+    CasEntry::{ key: ck2, bytes: 82L, last_access_ms: 100L },
+    CasEntry::{ key: uk, bytes: man_bytes, last_access_ms: 100L },
+    CasEntry::{ key: uk_deps, bytes: man_deps_bytes + deps_txt.length().to_int64(), last_access_ms: 100L },
+  ]
+  let protected : Array[String] = []
+  let (kept, evicted_ok, failed_ev) = drv_cas_evict_to_budget(w, d, entries, 200L, 1200L, protected)
+  let ck1_o_exists = fs_exists(w, d + "/obj/" + ck1 + ".o")
+  let ck1_r_exists = fs_exists(w, d + "/ssa/" + ck1 + ".reach")
+  let ck2_o_exists = fs_exists(w, d + "/obj/" + ck2 + ".o")
+  let uk_objs_exists = fs_exists(w, d + "/obj/" + uk + ".objs")
+  let uk_deps_objs_exists = fs_exists(w, d + "/obj/" + uk_deps + ".objs")
+  let uk_deps_exists = fs_exists(w, d + "/obj/" + uk_deps + ".deps")
+  drv_rm_rf(w, d)
+
+  assert_eq(failed_ev.length(), 0)
+  // ck1 and manifest-only uk are removed from index; uk_deps stays with .deps bytes.
+  assert_eq(evicted_ok, 2)
+  assert_true(!ck1_o_exists && !ck1_r_exists, "ck1 must be evicted")
+  assert_true(ck2_o_exists, "ck2 must remain")
+  assert_true(!uk_objs_exists, "dangling uk.objs must be cascaded")
+  assert_true(!uk_deps_objs_exists, "dangling uk_deps.objs must be cascaded")
+  assert_true(uk_deps_exists, "uk_deps.deps sidecar must be preserved")
+  let mut saw_ck2 = false
+  let mut saw_uk = false
+  let mut saw_uk_deps = false
+  let mut uk_deps_kept_bytes = -1L
+  for e in kept {
+    if e.key == ck2 { saw_ck2 = true }
+    if e.key == uk { saw_uk = true }
+    if e.key == uk_deps {
+      saw_uk_deps = true
+      uk_deps_kept_bytes = e.bytes
+    }
+  }
+  assert_true(saw_ck2, "ck2 must stay in index")
+  assert_true(!saw_uk, "uk must be removed from index")
+  assert_true(saw_uk_deps, "uk_deps must stay in index because of .deps")
+  assert_eq(uk_deps_kept_bytes, deps_txt.length().to_int64())
+}
+
+///|
+test "drv_cas_evict_to_budget respects protected manifests and ignores unrelated evictions" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/obj")
+  let _ = fs_mkdir_p(w, d + "/ssa")
+  let ck1 = sha256_hex("cascade-prot-ck1")
+  let ck2 = sha256_hex("cascade-prot-ck2")
+  let ck_other = sha256_hex("cascade-other-ck")
+  let uk = sha256_hex("cascade-prot-uk")
+  let p1 = cas_test_make_payload(1024, "aaaa1111bbbb2222")
+  let p2 = cas_test_make_payload(80, "cccc3333dddd4444")
+  let po = cas_test_make_payload(1024, "eeee5555ffff6666")
+  assert(fs_write(w, d + "/obj/" + ck1 + ".o", p1) is Ok(_), "write ck1.o")
+  assert(fs_write(w, d + "/obj/" + ck2 + ".o", p2) is Ok(_), "write ck2.o")
+  assert(fs_write(w, d + "/obj/" + ck_other + ".o", po) is Ok(_), "write ck_other.o")
+  let man_bytes = cas_test_write_objs_manifest(
+    w,
+    d,
+    uk,
+    [ck1, ck2],
+    [1024L, 80L],
+    [sha256_hex(p1), sha256_hex(p2)],
+  )
+  // Case 1: unrelated chunk ck_other is evicted -> uk.objs and index row remain intact.
+  let entries1 : Array[CasEntry] = [
+    CasEntry::{ key: ck_other, bytes: 1024L, last_access_ms: 1L },
+    CasEntry::{ key: ck1, bytes: 1024L, last_access_ms: 10L },
+    CasEntry::{ key: ck2, bytes: 80L, last_access_ms: 100L },
+    CasEntry::{ key: uk, bytes: man_bytes, last_access_ms: 100L },
+  ]
+  let prot1 : Array[String] = []
+  let (kept1, ev1, fail1) = drv_cas_evict_to_budget(w, d, entries1, 200L, 2000L, prot1)
+  assert_eq(fail1.length(), 0)
+  assert_eq(ev1, 1)
+  assert_true(!fs_exists(w, d + "/obj/" + ck_other + ".o"), "ck_other must be evicted")
+  assert_true(fs_exists(w, d + "/obj/" + uk + ".objs"), "unrelated uk.objs must survive")
+  let mut saw_uk1 = false
+  for e in kept1 {
+    if e.key == uk { saw_uk1 = true }
+  }
+  assert_true(saw_uk1, "unrelated uk index row must survive")
+
+  // Case 2: non-hex key fast path leaves manifest untouched.
+  let (kept_noop, casc_noop, fail_noop) = drv_cas_cascade_evict_dangling_manifests(
+    w,
+    d,
+    kept1,
+    ["testbin:not_a_bare_hex_key"],
+    [],
+  )
+  assert_eq(fail_noop.length(), 0)
+  assert_eq(casc_noop, 0)
+  assert_eq(kept_noop.length(), kept1.length())
+  assert_true(fs_exists(w, d + "/obj/" + uk + ".objs"), "non-hex fast path must keep uk.objs")
+
+  // Case 3: uk is protected -> even when ck1 is evicted, uk.objs and index row survive.
+  let prot2 : Array[String] = [uk]
+  let (kept2, ev2, fail2) = drv_cas_evict_to_budget(w, d, kept1, 200L, 800L, prot2)
+  let uk_still_exists = fs_exists(w, d + "/obj/" + uk + ".objs")
+  let ck1_gone = !fs_exists(w, d + "/obj/" + ck1 + ".o")
+  drv_rm_rf(w, d)
+
+  assert_eq(fail2.length(), 0)
+  assert_eq(ev2, 1)
+  assert_true(ck1_gone, "ck1 must be evicted")
+  assert_true(uk_still_exists, "protected uk.objs must not be cascaded")
+  let mut saw_uk2 = false
+  for e in kept2 {
+    if e.key == uk { saw_uk2 = true }
+  }
+  assert_true(saw_uk2, "protected uk index row must survive")
+}

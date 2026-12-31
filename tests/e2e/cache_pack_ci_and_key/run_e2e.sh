@@ -1476,6 +1476,83 @@ assert not os.path.exists(up), f"7e: uctmp survived pack-ci after peer released 
 PY
 echo "[PASS] global LRU budget + workspace test/cstub/dep --used-since warm-hit completeness + uctmp orphan sweep"
 
+# (7f) `pack-ci --max-mb` cascades dangling `obj/<uk>.objs` (`objs-v2`) manifests
+#      when a referenced chunk is evicted by LRU, preserves sidecars on `uk`,
+#      and leaves unrelated manifests untouched.
+CAS7F="$TMP_DIR/cas7f"
+python3 -S - "$PIONC" "$CAS7F" <<'PY'
+import hashlib, json, os, subprocess, sys, time
+
+pionc, cas = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.join(cas, "obj"), exist_ok=True)
+os.makedirs(os.path.join(cas, "ssa"), exist_ok=True)
+
+def h(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+def write_obj(k, data, reach=b"r"):
+    with open(os.path.join(cas, "obj", k + ".o"), "wb") as f:
+        f.write(data)
+    with open(os.path.join(cas, "ssa", k + ".reach"), "wb") as f:
+        f.write(reach)
+
+def write_manifest(uk, items):
+    body = "".join(f"{k}\t{len(data)}\t{hashlib.sha256(data).hexdigest()}\n" for k, data in items)
+    csum = h(f"objs-v2|{uk}|{body}")
+    txt = f"objs-v2\t{uk}\t{csum}\n{body}".encode()
+    with open(os.path.join(cas, "obj", uk + ".objs"), "wb") as f:
+        f.write(txt)
+    return len(txt)
+
+ck1, ck2, ck_other = h("7f-ck1"), h("7f-ck2"), h("7f-ck-other")
+uk, uk_deps, uk_other = h("7f-uk"), h("7f-uk-deps"), h("7f-uk-other")
+p1 = b"A" * 1100000
+p2 = b"B" * 128
+po = b"C" * 128
+deps = b"dep-kept-7f"
+write_obj(ck1, p1)
+write_obj(ck2, p2)
+write_obj(ck_other, po)
+m1 = write_manifest(uk, [(ck1, p1), (ck2, p2)])
+m2 = write_manifest(uk_deps, [(ck1, p1), (ck2, p2)])
+m3 = write_manifest(uk_other, [(ck_other, po)])
+with open(os.path.join(cas, "obj", uk_deps + ".deps"), "wb") as f:
+    f.write(deps)
+
+now_ms = int(time.time() * 1000)
+with open(os.path.join(cas, "index.tsv"), "w") as f:
+    f.write(f"{ck1}\t{len(p1) + 1}\t1000\n")
+    f.write(f"{ck2}\t{len(p2) + 1}\t{now_ms}\n")
+    f.write(f"{ck_other}\t{len(po) + 1}\t{now_ms}\n")
+    f.write(f"{uk}\t{m1}\t{now_ms}\n")
+    f.write(f"{uk_deps}\t{m2 + len(deps)}\t{now_ms}\n")
+    f.write(f"{uk_other}\t{m3}\t{now_ms}\n")
+
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas
+r = subprocess.run([pionc, "cache", "pack-ci", "--max-mb", "1", "--json"], env=env, capture_output=True, text=True, check=True)
+d = json.loads(r.stdout)
+assert d["ok"] is True and d["failed_evictions"] == 0, d
+assert d["evicted_entries"] == 2, f"7f: expected ck1 + uk evicted, got {d}"
+assert not os.path.exists(os.path.join(cas, "obj", ck1 + ".o")), "7f: ck1.o survived"
+assert not os.path.exists(os.path.join(cas, "ssa", ck1 + ".reach")), "7f: ck1.reach survived"
+assert not os.path.exists(os.path.join(cas, "obj", uk + ".objs")), "7f: dangling uk.objs survived"
+assert not os.path.exists(os.path.join(cas, "obj", uk_deps + ".objs")), "7f: dangling uk_deps.objs survived"
+assert os.path.isfile(os.path.join(cas, "obj", uk_deps + ".deps")), "7f: uk_deps.deps was lost"
+assert os.path.isfile(os.path.join(cas, "obj", ck2 + ".o")), "7f: ck2.o was lost"
+assert os.path.isfile(os.path.join(cas, "obj", uk_other + ".objs")), "7f: unrelated uk_other.objs was lost"
+
+rows = {}
+with open(os.path.join(cas, "index.tsv")) as f:
+    for line in f:
+        k, sz, ts = line.strip().split("\t")
+        rows[k] = int(sz)
+assert ck1 not in rows and uk not in rows, f"7f: stale rows left in index.tsv: {rows}"
+assert uk_deps in rows and rows[uk_deps] == len(deps), f"7f: wrong uk_deps bytes: {rows}"
+assert ck2 in rows and ck_other in rows and uk_other in rows, f"7f: missing live rows: {rows}"
+PY
+echo "[PASS] pack-ci --max-mb cascades dangling .objs manifests"
+
 }
 
 e2e_pair keys_and_locks profile_and_reap
