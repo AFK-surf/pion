@@ -311,3 +311,80 @@ test "drv_cas_post_run_evict skips rewrite when fresh under budget, still heals 
   })
   drv_rm_rf(w, base)
 }
+
+///|
+test "negative CAS lock never records pin keys, mutates index.tsv, or evicts under tight budget" (w : World) {
+  let base = hp_test_dir(w, "hp-neg-lock")
+  let cache = base + "/cas"
+  let _ = fs_mkdir_p(w, cache + "/sig")
+  let _ = fs_mkdir_p(w, cache + "/obj")
+  // Regular file at pins/ forces drv_cas_pin_open to return lock_handle < 0L
+  // while cache_dir and index.tsv remain writable.
+  hp_test_write(w, cache + "/pins", "not-a-dir")
+  let k_victim = sha256_hex("hp-neg-victim")
+  let k_stale = sha256_hex("hp-neg-stale")
+  let k_empty = sha256_hex("hp-neg-empty")
+  let k_unindexed = sha256_hex("hp-neg-unindexed")
+  let mut pad = "V"
+  while pad.length() < 2048 {
+    pad = pad + pad
+  }
+  let p_victim = cache + "/obj/" + k_victim + ".o"
+  let p_stale = cache + "/sig/" + k_stale + ".pionsig"
+  let p_empty = cache + "/sig/" + k_empty + ".pionsig"
+  let p_unindexed = cache + "/sig/" + k_unindexed + ".pionsig"
+  let p_missing = cache + "/sig/" + sha256_hex("hp-neg-missing") + ".pionsig"
+  hp_test_write(w, p_victim, pad)
+  hp_test_write(w, p_stale, "stale")
+  hp_test_write(w, p_empty, "")
+  hp_test_write(w, p_unindexed, "missing")
+  let idx_path = cache + "/index.tsv"
+  let initial_idx = cas_format_index([
+    CasEntry::{ key: k_victim, bytes: pad.length().to_int64(), last_access_ms: 1L },
+    CasEntry::{ key: k_stale, bytes: 5L, last_access_ms: 1L },
+  ])
+  hp_test_write(w, idx_path, initial_idx)
+  let id_before = drv_cli_lpath_identity(idx_path).unwrap_or("")
+  let mtime_before = fs_mtime_ms(w, idx_path)
+  let ctime_before = unsafe { c_cli_lpath_change_ms(drv_cpath(idx_path)) }
+  nl_test_with_env(w, ["PION_CACHE_MAX_KB", "PION_CACHE_MAX_MB"], [], fn() {
+    drv_setenv("PION_CACHE_MAX_KB", "1")
+    let pin = drv_cas_pin_open(w, cache)
+    assert_true(pin.lock_handle < 0L, "expected negative lock handle")
+    drv_cas_pin_add(pin, k_unindexed)
+    drv_cas_pin_add(pin, k_stale)
+    assert_eq(pin.keys.length(), 0)
+    assert_eq(pin.seen.length(), 0)
+
+    let hit_ok = drv_cas_pin_and_verify(w, cache, pin, [k_stale, k_unindexed], [p_stale, p_unindexed])
+    assert_true(hit_ok, "read-only CAS HIT must succeed under negative lock")
+    assert_eq(pin.keys.length(), 0)
+    assert_eq(pin.seen.length(), 0)
+
+    let miss_ok = drv_cas_pin_and_verify(w, cache, pin, [k_stale], [p_missing])
+    assert_true(!miss_ok, "missing CAS file must still return false under negative lock")
+    assert_eq(pin.keys.length(), 0)
+
+    let empty_ok = drv_cas_pin_and_verify_ex(w, cache, pin, [k_empty], [p_empty], true)
+    assert_true(empty_ok, "allow_empty read-only HIT must succeed under negative lock")
+    assert_eq(pin.keys.length(), 0)
+
+    let batch_ok = drv_cas_pin_and_verify_batch(w, cache, pin, [k_stale, k_unindexed], [p_stale, p_missing])
+    assert_eq(batch_ok, [true, false])
+    assert_eq(pin.keys.length(), 0)
+    assert_eq(pin.seen.length(), 0)
+
+    drv_cas_record_and_evict_pinned(w, cache, k_unindexed, 7L, pin)
+    drv_cas_post_run_evict(w, cache, pin, [k_stale])
+  })
+  assert_eq(fs_read(w, idx_path).unwrap_or(""), initial_idx)
+  assert_eq(drv_cli_lpath_identity(idx_path).unwrap_or(""), id_before)
+  assert_eq(fs_mtime_ms(w, idx_path), mtime_before)
+  assert_eq(unsafe { c_cli_lpath_change_ms(drv_cpath(idx_path)) }, ctime_before)
+  assert_eq(drv_lstat_kind(cache + "/index.tsv.lock"), 0)
+  assert_eq(drv_lstat_kind(cache + "/.last_orphan_sweep"), 0)
+  assert_eq(fs_read(w, p_victim).unwrap_or(""), pad)
+  assert_eq(fs_read(w, p_stale).unwrap_or(""), "stale")
+  assert_eq(fs_read(w, p_unindexed).unwrap_or(""), "missing")
+  drv_rm_rf(w, base)
+}

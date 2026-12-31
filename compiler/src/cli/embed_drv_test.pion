@@ -1404,7 +1404,31 @@ test "lint under negative CAS lock writes no sig files and keeps read-only HIT" 
     }
   }
 
-  // Switch cas_warm to negative lock and verify read-only HIT + no new writes for dep2.
+  // Switch cas_warm to negative lock under tight budget (1 KB) with a stale
+  // >2 KiB victim object in writable index.tsv; verify read-only HIT + zero writes.
+  let k_victim = sha256_hex("lint-neg-tight-victim")
+  let _ = fs_mkdir_p(w, cas_warm + "/obj")
+  let mut pad = "V"
+  while pad.length() < 2048 {
+    pad = pad + pad
+  }
+  let p_victim = cas_warm + "/obj/" + k_victim + ".o"
+  embed_test_write_file(w, p_victim, pad)
+  let warm_idx_path = cas_warm + "/index.tsv"
+  let warm_entries = drv_cas_read_index(w, warm_idx_path).unwrap_or([])
+  let tight_entries : Array[CasEntry] = [
+    CasEntry::{ key: k_victim, bytes: pad.length().to_int64(), last_access_ms: 1L },
+  ]
+  for e in warm_entries {
+    tight_entries.push(CasEntry::{ key: e.key, bytes: e.bytes, last_access_ms: 1L })
+  }
+  let idx_before = cas_format_index(tight_entries)
+  embed_test_write_file(w, warm_idx_path, idx_before)
+  let _ = fs_remove(w, cas_warm + "/index.tsv.lock")
+  let idx_id_before = drv_cli_lpath_identity(warm_idx_path).unwrap_or("")
+  let idx_mtime_before = fs_mtime_ms(w, warm_idx_path)
+  let idx_ctime_before = unsafe { c_cli_lpath_change_ms(drv_cpath(warm_idx_path)) }
+
   drv_rm_rf(w, cas_warm + "/pins")
   embed_test_write_file(w, cas_warm + "/pins", "not-a-dir")
   let neg_pin = drv_cas_pin_open(w, cas_warm)
@@ -1414,6 +1438,7 @@ test "lint under negative CAS lock writes no sig files and keeps read-only HIT" 
   } else {
     false
   }
+  let neg_pin_keys_after = neg_pin.keys.length()
   drv_cas_pin_close(w, neg_pin)
 
   let _ = fs_mkdir_p(w, ws + "/dep2/src")
@@ -1430,7 +1455,17 @@ test "lint under negative CAS lock writes no sig files and keeps read-only HIT" 
     ws + "/app/src/lib.pion",
     "import \"lint_neg_dep\"\nimport \"lint_neg_dep2\"\npub fn app_val() -> Int { lint_neg_dep::dep_val() + lint_neg_dep2::dep2_val() }\n",
   )
-  let (rc_w2, out_w2) = embed_test_run_lint(pionc, cas_warm, ws + "/app")
+  let (rc_w2, out_w2) = drv_exec_env(
+    [pionc, "lint", "--json", ws + "/app"],
+    drv_nul_blob(["PION_CACHE_DIR=" + cas_warm, "PION_CACHE_MAX_KB=1", "PION_RT_LIB"]),
+    2,
+  )
+  let idx_after = fs_read(w, warm_idx_path).unwrap_or("")
+  let idx_id_after = drv_cli_lpath_identity(warm_idx_path).unwrap_or("")
+  let idx_mtime_after = fs_mtime_ms(w, warm_idx_path)
+  let idx_ctime_after = unsafe { c_cli_lpath_change_ms(drv_cpath(warm_idx_path)) }
+  let lock_kind_after = drv_lstat_kind(cas_warm + "/index.tsv.lock")
+  let victim_after = fs_read(w, p_victim).unwrap_or("")
   let warm_after = embed_test_sig_entries(w, cas_warm)
   let mut warm_same = warm_before.length() == warm_after.length()
   if warm_same {
@@ -1449,6 +1484,13 @@ test "lint under negative CAS lock writes no sig files and keeps read-only HIT" 
   assert_true(dep_key.length() > 0, "expected dep .pionsig/.pionstub cached during writable lint")
   assert_true(!neg_pin_locked, "expected negative lock handle when pins is a regular file")
   assert_true(ro_hit_ok, "expected read-only CAS HIT verification to succeed under negative lock")
+  assert_eq(neg_pin_keys_after, 0)
   assert_true(rc_w2 == 0 && out_w2.contains("\"ok\":true"), "warm neg-lock lint with dep2 failed: " + out_w2)
   assert_true(warm_same, "warm neg-lock lint must not write new or modify existing cache_dir/sig files")
+  assert_eq(idx_after, idx_before)
+  assert_eq(idx_id_after, idx_id_before)
+  assert_eq(idx_mtime_after, idx_mtime_before)
+  assert_eq(idx_ctime_after, idx_ctime_before)
+  assert_eq(lock_kind_after, 0)
+  assert_eq(victim_after, pad)
 }
