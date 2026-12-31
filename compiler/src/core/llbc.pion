@@ -4853,6 +4853,178 @@ fn lb_try_lower_or_group(
 }
 
 ///|
+/// Pure predicate: whether `p` is a candidate zero-binding irrefutable
+/// literal / non-thread-local constant (or tuple thereof) for coalescing a
+/// literal `|` or-group into a single short-circuit `||` check.
+fn l_pat_lit_or_cand(b : LB, p : Pattern) -> Bool {
+  match p {
+    PInt(_, _) | PString(_, _) | PChar(_, _) => true
+    PVariant(pat_enum, vname, subs, explicit_ctor, sp) =>
+      match l_pat_const(b, pat_enum, vname, subs, explicit_ctor, sp) {
+        Some((cq, cn)) => {
+          let pkg = if cq.length() == 0 { b.pkg } else { cq }
+          match lg_tc(b.g, pkg) {
+            Some(tc) => !tc.thread_local_consts.contains(cn)
+            None => false
+          }
+        }
+        None => false
+      }
+    PTuple(subs, _) => {
+      let mut any = false
+      let mut i = 0
+      while i < subs.length() {
+        match subs[i] {
+          PWild(_) => ()
+          sub => {
+            if !l_pat_lit_or_cand(b, sub) { return false }
+            any = true
+          }
+        }
+        i = i + 1
+      }
+      any
+    }
+    _ => false
+  }
+}
+
+///|
+/// Maps every temporary `LPVar` created by `lb_pat` for a literal/tuple-literal
+/// pattern onto `root_expr` (or a single shared `LTupleGet` temp per tuple path),
+/// so `sv` is evaluated once across all branches of a literal or-group.
+fn lb_lit_or_rewire_pat(
+  b : LB,
+  lp : LPat,
+  proj : LExpr,
+  path : String,
+  pos_vars : Map[String, String],
+  pre_binds : Array[LStmt],
+  ren : Map[String, LExpr],
+) -> Bool {
+  match lp {
+    LPWild => true
+    LPVar(v, vt) => {
+      if path.length() == 0 {
+        ren.set(v, proj)
+      } else {
+        match pos_vars.get(path) {
+          Some(cv) => ren.set(v, LVar(cv, vt))
+          None => {
+            let cv = lb_temp(b, vt)
+            pre_binds.push(LSLet(cv, vt, proj))
+            pos_vars.set(path, cv)
+            ren.set(v, LVar(cv, vt))
+          }
+        }
+      }
+      true
+    }
+    LPTuple(subs) => {
+      let pt = l_expr_ty(proj)
+      let mut i = 0
+      while i < subs.length() {
+        let sub_path = if path.length() == 0 { i.to_string() } else { path + "." + i.to_string() }
+        if !lb_lit_or_rewire_pat(b, subs[i], LTupleGet(proj, i, pt), sub_path, pos_vars, pre_binds, ren) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Groups consecutive guardless `LMArm`s from the same literal/const or-pattern
+/// (`"a" | "b" | ... => body`, `'a' | 'b' | ... => body`, `C1 | C2 => body`,
+/// or pure literal tuples) into `(pre_binds, or_cond, end)` with strict
+/// left-to-right short-circuit `||`, so the arm body is lowered once.
+fn lb_try_lower_lit_or_group(
+  b : LB,
+  sv : LExpr,
+  st : Ty,
+  arms : Array[LMArm],
+  from : Int,
+) -> Option[(Array[LStmt], LExpr, Int)] {
+  let og0 = arms[from].or_group
+  if og0 <= 0 || arms[from].guard_e.is_some() || !l_pat_lit_or_cand(b, arms[from].pat) {
+    return None
+  }
+  let mut end = from + 1
+  while end < arms.length() {
+    if arms[end].or_group == og0 && arms[end].guard_e.is_none() && l_pat_lit_or_cand(b, arms[end].pat) {
+      end = end + 1
+    } else {
+      break
+    }
+  }
+  if end - from < 2 {
+    return None
+  }
+  let pre_binds : Array[LStmt] = []
+  let root_expr : LExpr = match sv {
+    LVar(sn, _) if !b.mut_locals.contains(sn) => sv
+    LLit(_, _, _) | LConstRef(_, _) => sv
+    _ => {
+      let rv = lb_temp(b, st)
+      pre_binds.push(LSLet(rv, st, sv))
+      LVar(rv, st)
+    }
+  }
+  let pos_vars : Map[String, String] = Map([])
+  let arm_conds : Array[LExpr] = []
+  let mut j = from
+  while j < end {
+    lb_push_scope(b)
+    lb_open(b)
+    let (lpj, checksj) = lb_pat(b, arms[j].pat, st)
+    let prej = lb_close(b, None)
+    let scj = b.scopes[b.scopes.length() - 1]
+    let mut ok = l_lpat_irrefutable(lpj) && checksj.length() > 0 && scj.length() == 0 && prej.stmts.length() == 0
+    lb_pop_scope(b)
+    if ok {
+      let ren : Map[String, LExpr] = Map([])
+      ok = lb_lit_or_rewire_pat(b, lpj, root_expr, "", pos_vars, pre_binds, ren)
+      if ok {
+        let rewritten : Array[LExpr] = []
+        let mut ci = 0
+        while ok && ci < checksj.length() {
+          match checksj[ci] {
+            LBin(op, LVar(vn, _), rhs, ct) if op == "==" =>
+              match ren.get(vn) {
+                Some(rep) => rewritten.push(LBin("==", rep, rhs, ct))
+                None => ok = false
+              }
+            _ => ok = false
+          }
+          ci = ci + 1
+        }
+        if ok {
+          arm_conds.push(l_and_all(rewritten))
+        }
+      }
+    }
+    if !ok {
+      end = j
+      break
+    }
+    j = j + 1
+  }
+  if arm_conds.length() < 2 {
+    return None
+  }
+  let mut or_cond = arm_conds[arm_conds.length() - 1]
+  let mut i = arm_conds.length() - 2
+  while i >= 0 {
+    or_cond = LBin("||", arm_conds[i], or_cond, TBool)
+    i = i - 1
+  }
+  Some((pre_binds, or_cond, end))
+}
+
+///|
 /// Emits the match of `sv` against `arms[from..]`, delivering the value into
 /// `dest`. When `from == 0` and no arm has guards or literal/const sub-patterns,
 /// emits one native `match`; otherwise peels one arm at a time into
@@ -4984,6 +5156,25 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
   }
   let _ = lb_close(b, None)
   lb_pop_scope(b)
+  // Coalesce consecutive guardless pure literal/const or-pattern arms into one
+  // short-circuit `LSIf(c0 || c1 || ..., body, rest)` so `body` is lowered once.
+  match lb_try_lower_lit_or_group(b, sv, st, arms, from) {
+    Some((pre_binds, or_cond, next_from)) => {
+      lb_push_scope(b)
+      lb_open(b)
+      let body = lb_code_block(b, arm.code, ty)
+      let pre = lb_close(b, None)
+      lb_pop_scope(b)
+      let rest = lb_rest_block(b, sv, st, arms, next_from, ty)
+      for st_i in pre_binds {
+        lb_emit(b, st_i)
+      }
+      l_inline_block(b, pre, "", ty)
+      lb_emit(b, LSIf(or_cond, body, rest, dest, ty))
+      return
+    }
+    None => ()
+  }
   // Lower the current arm first; only lower `arms[from + 1..]` if execution
   // can actually fall through (so unreachable arms after an unconditional
   // catch-all never run extraction or emit diagnostics).
