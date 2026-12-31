@@ -824,9 +824,9 @@ if [ "$HOST_OS" = "Linux" ]; then
 fi
 par_start "$TSAN_TMP/logs-rt" "$_tsan_lanes" "$OUT_DIR/test_rt_tsan" "$@"
 par_finish "$TSAN_TMP/logs-rt" "TSan test_rt" "$#"
-_want_children=45
+_want_children=46
 case "$HOST_OS:$HOST_ARCH" in
-    Darwin:arm64|Darwin:aarch64|Linux:x86_64|Linux:amd64) _want_children=49 ;;
+    Darwin:arm64|Darwin:aarch64|Linux:x86_64|Linux:amd64) _want_children=50 ;;
 esac
 grep -qF "[PASS] child checks: ${_want_children} of ${_want_children} " "$TSAN_TMP/logs-rt/1" ||
     { echo "FAIL: TSan test_rt did not report its ${_want_children} child checks" >&2; exit 1; }
