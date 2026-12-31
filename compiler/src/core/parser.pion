@@ -3041,6 +3041,17 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
       "add a function body `{ ... }` or remove `#any_thread`",
     )
   }
+  if attrs.no_io && !has_body {
+    p_err(
+      p,
+      attrs.no_io_span,
+      "`#no_io` / `#render_thread` is only allowed on an `extern \"C\" fn` with a body",
+      "bodied `extern \"C\" fn`",
+      "bodyless `extern \"C\" fn`",
+      "add a function body `{ ... }` or remove `#no_io` / `#render_thread`",
+    )
+    p_add_attr_remove_edit(p, attrs.no_io_span, attrs.no_io_end_tok)
+  }
   DExternFn(ExternFnDecl::{
     is_unsafe: is_unsafe,
     is_pub: is_pub,
@@ -3055,7 +3066,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
     has_body: has_body,
     body: body,
     span: start_span,
-    no_io: attrs.no_io,
+    no_io: attrs.no_io && has_body,
     any_thread: attrs.any_thread && has_body,
   })
 }
@@ -3216,6 +3227,40 @@ fn p_parse_impl_decl(
             "move `#any_thread` directly above a bodied `extern \"C\" fn` declaration",
           )
         }
+        if m_attrs.derive_eq || m_attrs.derive_json || m_attrs.derive_show || m_attrs.derive_tree {
+          p_err_code(
+            p,
+            m_attrs.derive_span,
+            "E_DERIVE_UNKNOWN",
+            "`#derive(...)` only applies to a `struct` or `enum` declaration",
+            "`struct` or `enum` after `#derive(...)`",
+            "method",
+            "move `#derive(...)` directly above a `struct` or `enum`",
+          )
+          p_add_attr_remove_edit(p, m_attrs.derive_span, m_attrs.derive_end_tok)
+        }
+        if m_attrs.try_attr {
+          p_err(
+            p,
+            m_attrs.try_span,
+            "`#try` only applies to an `enum` declaration",
+            "`enum` after `#try`",
+            "method",
+            "move `#try` directly above an `enum`, or remove `#try`",
+          )
+          p_add_attr_remove_edit(p, m_attrs.try_span, m_attrs.try_end_tok)
+        }
+        if m_attrs.has_wasm_import {
+          p_err(
+            p,
+            m_attrs.wasm_import_span,
+            "`#wasm_import` is only allowed on imported `extern \"C\" fn` declarations",
+            "`extern \"C\" fn`",
+            "method",
+            "move `#wasm_import(...)` directly above an imported `extern \"C\" fn` declaration, or remove it",
+          )
+          p_add_attr_remove_edit(p, m_attrs.wasm_import_span, m_attrs.wasm_import_end_tok)
+        }
         let mspan = p_peek_span(p)
         match p_peek_kind(p) {
           TKwPub => {
@@ -3280,7 +3325,7 @@ fn p_parse_impl_decl(
 }
 
 ///|
-fn p_parse_const_decl(p : Parser, is_pub : Bool, is_thread_local : Bool, start_span : Span) -> Decl {
+fn p_parse_const_decl(p : Parser, is_pub : Bool, is_thread_local : Bool, no_io : Bool, start_span : Span) -> Decl {
   p_skip(p) // consume 'let'
   let name = p_expect_ident(p, "constant name")
   let cty = if p_match_kind_colon(p) {
@@ -3300,7 +3345,7 @@ fn p_parse_const_decl(p : Parser, is_pub : Bool, is_thread_local : Bool, start_s
     value: val_expr,
     span: start_span,
     is_thread_local: is_thread_local,
-    no_io: false,
+    no_io: no_io,
   })
 }
 
@@ -6150,13 +6195,20 @@ pub struct DeclAttrs {
   derive_show : Bool
   derive_tree : Bool
   derive_span : Span
+  derive_end_tok : Int
   /// Container-level `#json(...)` (`None` when absent or malformed);
   /// `json_span` is its `#` whenever one was written.
   json : Option[JsonContainerAttr]
   json_span : Span
   no_io : Bool
+  no_io_span : Span
+  no_io_end_tok : Int
   into_attr : Bool
+  into_span : Span
+  into_end_tok : Int
   try_attr : Bool
+  try_span : Span
+  try_end_tok : Int
   /// File-level inner attribute `#![no_io]` / `#![render_thread]`.
   file_no_io : Bool
   forbid_unsafe : Bool
@@ -6172,10 +6224,60 @@ pub struct DeclAttrs {
   wasm_import_mod : String
   wasm_import_name : String
   wasm_import_span : Span
+  wasm_import_end_tok : Int
   thread_local : Bool
   thread_local_span : Span
   any_thread : Bool
   any_thread_span : Span
+}
+
+///|
+/// Attach a deterministic `"machine"` edit that deletes `[start_sp, end_line:end_col + last_len)`
+/// (or the entire line if alone on its line) when removal cannot glue adjacent tokens.
+fn p_add_remove_range_edit(p : Parser, start_sp : Span, end_line : Int, end_col : Int, last_len : Int) -> Unit {
+  if start_sp.line <= 0 || end_line <= 0 || last_len <= 0 {
+    return
+  }
+  let src = p.source
+  let from = p_src_offset(p, start_sp.line, start_sp.col)
+  let end = p_src_offset(p, end_line, end_col) + last_len
+  if from < 0 || end <= from || end > src.length() {
+    return
+  }
+  let mut to = end
+  while to < src.length() && (src.code_unit_at(to) == 32 || src.code_unit_at(to) == 9) {
+    to = to + 1
+  }
+  let mut bol = from
+  while bol > 0 && (src.code_unit_at(bol - 1) == 32 || src.code_unit_at(bol - 1) == 9) {
+    bol = bol - 1
+  }
+  let at_bol = bol == 0 || src.code_unit_at(bol - 1) == 10
+  let at_eol = to < src.length() && (
+    src.code_unit_at(to) == 10 ||
+    (src.code_unit_at(to) == 13 && to + 1 < src.length() && src.code_unit_at(to + 1) == 10)
+  )
+  if at_bol && at_eol {
+    p_add_edit(p, text_edit_replace(p.file, start_sp.line, 1, end_line + 1, 1, "", "machine"))
+  } else if at_bol || bol < from {
+    p_add_edit(p, text_edit_replace(p.file, start_sp.line, start_sp.col, end_line, end_col + last_len + (to - end), "", "machine"))
+  } else if to > end || to >= src.length() || at_eol {
+    p_add_edit(p, text_edit_replace(p.file, start_sp.line, start_sp.col, end_line, end_col + last_len, "", "machine"))
+  }
+}
+
+///|
+fn p_add_attr_remove_edit(p : Parser, start_sp : Span, end_tok : Int) -> Unit {
+  if start_sp.line <= 0 || end_tok < 0 || end_tok >= p.tokens.length() {
+    return
+  }
+  let last = p.tokens[end_tok]
+  let last_len = match last.tag {
+    TRBracket => 1
+    TRParen => 1
+    _ => last.val_str.length()
+  }
+  p_add_remove_range_edit(p, start_sp, raw_tok_line(last.pos_nl), raw_tok_col(last.pos_nl), last_len)
 }
 
 ///|
@@ -6238,11 +6340,18 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut derive_show = false
   let mut derive_tree = false
   let mut derive_span = EMPTY_SPAN
+  let mut derive_end_tok = -1
   let mut json : Option[JsonContainerAttr] = None
   let mut json_span = EMPTY_SPAN
   let mut no_io = false
+  let mut no_io_span = EMPTY_SPAN
+  let mut no_io_end_tok = -1
   let mut into_attr = false
+  let mut into_span = EMPTY_SPAN
+  let mut into_end_tok = -1
   let mut try_attr = false
+  let mut try_span = EMPTY_SPAN
+  let mut try_end_tok = -1
   let mut file_no_io = false
   let mut forbid_unsafe = false
   let mut file_renamed = false
@@ -6255,6 +6364,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut wasm_import_mod = ""
   let mut wasm_import_name = ""
   let mut wasm_import_span = EMPTY_SPAN
+  let mut wasm_import_end_tok = -1
   let mut thread_local = false
   let mut thread_local_span = EMPTY_SPAN
   let mut any_thread = false
@@ -6643,11 +6753,24 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             file_no_io = true
             file_attr_span = hash_sp
           } else {
-            no_io = true
+            if !no_io {
+              no_io = true
+              no_io_span = hash_sp
+            }
           }
             }
-            "into" => into_attr = true
-            "try" => try_attr = true
+            "into" => {
+          if !into_attr {
+            into_attr = true
+            into_span = hash_sp
+          }
+            }
+            "try" => {
+          if !try_attr {
+            try_attr = true
+            try_span = hash_sp
+          }
+            }
             "any_thread" => {
           any_thread = true
           if any_thread_span.line == 0 {
@@ -6657,6 +6780,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             _ => ()
           }
         }
+        let mut bracket_closed = !has_bracket
         if has_bracket {
           if !is_known_attr {
             p_err_code(
@@ -6677,11 +6801,32 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           }
           // Rust's may hold more than a name and arguments.
           while !is_known_attr && !(p_peek_kind(p) is TRBracket) && !p_peek_nl(p) && !p_is_eof(p) { p_skip(p) }
-          if !p_match_kind_rbracket(p) {
+          if p_match_kind_rbracket(p) {
+            bracket_closed = true
+          } else {
             p_expected(p, "expected `]`, found " + p_found(p), "`]`", "insert matching `]`")
             // It holds all the same.
             p_resume(p, bracket, bracket + 1, true)
             if p.failed_at < 0 { p.pos = p.pairs[bracket] + 1 }
+          }
+        }
+        let attr_closed = !attr_bad && bracket_closed
+        let attr_end_tok = if attr_closed && p.pos > 0 { p.pos - 1 } else { -1 }
+        if attr_end_tok >= 0 {
+          if (attr_name == "no_io" || attr_name == "render_thread") && !is_inner && no_io_span.line == hash_sp.line && no_io_span.col == hash_sp.col {
+            no_io_end_tok = attr_end_tok
+          } else if attr_name == "into" && into_span.line == hash_sp.line && into_span.col == hash_sp.col {
+            into_end_tok = attr_end_tok
+          } else if attr_name == "try" && try_span.line == hash_sp.line && try_span.col == hash_sp.col {
+            try_end_tok = attr_end_tok
+          } else if attr_name == "derive" && derive_span.line == hash_sp.line && derive_span.col == hash_sp.col {
+            if has_bracket || (p.tokens[attr_end_tok].tag is TRParen) {
+              derive_end_tok = attr_end_tok
+            }
+          } else if attr_name == "wasm_import" && wasm_import_span.line == hash_sp.line && wasm_import_span.col == hash_sp.col {
+            if has_bracket || (p.tokens[attr_end_tok].tag is TRParen) {
+              wasm_import_end_tok = attr_end_tok
+            }
           }
         }
         if derive_items.length() > 0 {
@@ -6711,11 +6856,18 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     derive_show: derive_show,
     derive_tree: derive_tree,
     derive_span: derive_span,
+    derive_end_tok: derive_end_tok,
     json: json,
     json_span: json_span,
     no_io: no_io,
+    no_io_span: no_io_span,
+    no_io_end_tok: no_io_end_tok,
     into_attr: into_attr,
+    into_span: into_span,
+    into_end_tok: into_end_tok,
     try_attr: try_attr,
+    try_span: try_span,
+    try_end_tok: try_end_tok,
     file_no_io: file_no_io,
     forbid_unsafe: forbid_unsafe,
     file_renamed: file_renamed,
@@ -6727,6 +6879,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     wasm_import_mod: wasm_import_mod,
     wasm_import_name: wasm_import_name,
     wasm_import_span: wasm_import_span,
+    wasm_import_end_tok: wasm_import_end_tok,
     thread_local: thread_local,
     thread_local_span: thread_local_span,
     any_thread: any_thread,
@@ -7179,6 +7332,28 @@ fn parse_tokens(
           "add a bodied `extern \"C\" fn` declaration after `#any_thread`",
         )
       }
+      if attrs.no_io {
+        p_err(
+          p,
+          attrs.no_io_span,
+          "`#no_io` / `#render_thread` must be followed by a `fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn` declaration",
+          "`fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn`",
+          "end of file",
+          "add a `fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn` declaration after `#no_io` / `#render_thread`, or remove it",
+        )
+        p_add_attr_remove_edit(p, attrs.no_io_span, attrs.no_io_end_tok)
+      }
+      if attrs.into_attr {
+        p_err(
+          p,
+          attrs.into_span,
+          "`#into` must be followed by a `fn` declaration",
+          "`fn`",
+          "end of file",
+          "add a `fn` declaration after `#into`, or remove `#into`",
+        )
+        p_add_attr_remove_edit(p, attrs.into_span, attrs.into_end_tok)
+      }
       break
     }
     let start_span = p_peek_span(p)
@@ -7213,6 +7388,28 @@ fn parse_tokens(
             "`import`",
             "move `#any_thread` directly above a bodied `extern \"C\" fn` declaration",
           )
+        }
+        if attrs.no_io {
+          p_err(
+            p,
+            attrs.no_io_span,
+            "`#no_io` / `#render_thread` is only allowed on `fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn` declarations",
+            "`fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn`",
+            "`import`",
+            "move `#no_io` / `#render_thread` to a `fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn`, or remove it",
+          )
+          p_add_attr_remove_edit(p, attrs.no_io_span, attrs.no_io_end_tok)
+        }
+        if attrs.into_attr {
+          p_err(
+            p,
+            attrs.into_span,
+            "`#into` is only allowed on `fn` declarations",
+            "`fn`",
+            "`import`",
+            "move `#into` directly above an inherent `fn` converter, or remove `#into`",
+          )
+          p_add_attr_remove_edit(p, attrs.into_span, attrs.into_end_tok)
         }
         imports.push(p_parse_import_decl(p, start_span))
         if p.failed_at < 0 { last_import_tok = p.pos - 1 }
@@ -7256,26 +7453,52 @@ fn parse_tokens(
     }
     let is_unsafe = p_parse_unsafe_modifier(p, true)
     let mut is_val = false
+    let mut val_span = EMPTY_SPAN
     match p_peek_kind(p) {
       TKwVal => {
-        is_val = true
-        p_skip(p)
+        let next_starts_decl_or_eof = match p_peek_kind_at(p, 1) {
+          TEof | TKwStruct | TKwEnum | TKwFn | TKwExtern | TKwTrait | TKwImpl | TKwLet => true
+          TIdent => {
+            let kw = p_peek_val_at(p, 1)
+            let k2 = p_peek_kind_at(p, 2)
+            (kw == "async" && k2 is TKwFn) ||
+            (!is_pub && (kw == "test" || kw == "bench") && k2 is TStringLit) ||
+            (kw == "const" && !(k2 is TKwFn)) ||
+            kw == "function"
+          }
+          _ => false
+        }
+        if next_starts_decl_or_eof {
+          is_val = true
+          val_span = p_peek_span(p)
+          p_skip(p)
+        }
       }
       _ => ()
     }
+    if is_val && !(p_peek_kind(p) is TKwStruct) {
+      let target = if p_is_eof(p) { "end of file" } else { "`" + p_peek_raw(p) + "`" }
+      let fixit = if p_is_eof(p) {
+        "remove `val` or add a `struct` declaration"
+      } else {
+        "remove `val` before `" + p_peek_raw(p) + "`"
+      }
+      p_err(
+        p,
+        val_span,
+        "`val` modifier is only allowed on `struct` declarations",
+        "`struct`",
+        target,
+        fixit,
+      )
+      p_add_remove_range_edit(p, val_span, val_span.line, val_span.col, 3)
+      if p_is_eof(p) {
+        break
+      }
+    }
     if attrs.has_wasm_import {
       match p_peek_kind(p) {
-        TKwExtern =>
-          if is_val {
-            p_err(
-              p,
-              start_span,
-              "`val` modifier is only allowed on `struct` declarations",
-              "`struct`",
-              "`extern`",
-              "remove `val` before `extern`",
-            )
-          }
+        TKwExtern => ()
         _ =>
           p_err(
             p,
@@ -7289,32 +7512,22 @@ fn parse_tokens(
     }
     if attrs.any_thread {
       match p_peek_kind(p) {
-        TKwExtern =>
-          if is_val {
-            p_err(
-              p,
-              start_span,
-              "`val` modifier is only allowed on `struct` declarations",
-              "`struct`",
-              "`extern`",
-              "remove `val` before `extern`",
-            )
-          }
+        TKwExtern => ()
         _ =>
           p_err(
             p,
             attrs.any_thread_span,
             "`#any_thread` is only allowed on bodied `extern \"C\" fn` declarations",
             "bodied `extern \"C\" fn`",
-            "`" + (if is_val { "val" } else { p_peek(p).raw }) + "`",
+            "`" + p_peek(p).raw + "`",
             "move `#any_thread` directly above a bodied `extern \"C\" fn` declaration",
           )
       }
     }
     if attrs.thread_local {
       let ok_tl = match p_peek_kind(p) {
-        TKwLet => !is_val
-        TIdent => !is_val && p_peek_val(p) == "const"
+        TKwLet => true
+        TIdent => p_peek_val(p) == "const"
         _ => false
       }
       if !ok_tl {
@@ -7323,10 +7536,10 @@ fn parse_tokens(
           attrs.thread_local_span,
           "`#thread_local` is only allowed on top-level `let` declarations",
           "top-level `let`",
-          "`" + (if is_val { "val" } else { p_peek(p).raw }) + "`",
+          "`" + p_peek(p).raw + "`",
           "move `#thread_local` directly above a top-level `let` declaration",
         )
-      } else if attrs.no_io || attrs.derive_eq || attrs.into_attr || attrs.has_wasm_import || attrs.any_thread {
+      } else if attrs.no_io || attrs.derive_eq || attrs.derive_json || attrs.derive_show || attrs.derive_tree || attrs.into_attr || attrs.has_wasm_import || attrs.any_thread {
         p_err(
           p,
           attrs.thread_local_span,
@@ -7337,42 +7550,91 @@ fn parse_tokens(
         )
       }
     }
+    if attrs.no_io && !attrs.thread_local {
+      match p_peek_kind(p) {
+        TKwImpl => {
+          p_err(
+            p,
+            attrs.no_io_span,
+            "`#no_io` / `#render_thread` is not allowed on an `impl` block",
+            "`fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn`",
+            "`impl`",
+            "mark individual `impl` methods with `#no_io` / `#render_thread`, use file-level `#![no_io]`, or remove it",
+          )
+          p_add_attr_remove_edit(p, attrs.no_io_span, attrs.no_io_end_tok)
+        }
+        TKwStruct | TKwEnum | TKwTrait => {
+          p_err(
+            p,
+            attrs.no_io_span,
+            "`#no_io` / `#render_thread` is only allowed on `fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn` declarations",
+            "`fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn`",
+            "`" + p_peek_raw(p) + "`",
+            "move `#no_io` / `#render_thread` to a `fn`, `let`, `test`, `bench`, or bodied `extern \"C\" fn`, or remove it",
+          )
+          p_add_attr_remove_edit(p, attrs.no_io_span, attrs.no_io_end_tok)
+        }
+        _ => ()
+      }
+    }
+    if attrs.into_attr && !attrs.thread_local {
+      let ok_into = match p_peek_kind(p) {
+        TKwFn => true
+        TIdent => p_peek_async(p, TKwFn) || p_peek_val(p) == "function"
+        _ => false
+      }
+      if !ok_into {
+        let is_known_decl = match p_peek_kind(p) {
+          TKwStruct | TKwEnum | TKwExtern | TKwTrait | TKwImpl | TKwLet => true
+          TIdent => {
+            let kw = p_peek_val(p)
+            let next_is_str = match p_peek_kind_at(p, 1) {
+              TStringLit => true
+              _ => false
+            }
+            (!is_pub && (kw == "test" || kw == "bench") && next_is_str) ||
+            (kw == "const" && !(p_peek_kind_at(p, 1) is TKwFn))
+          }
+          _ => false
+        }
+        if is_known_decl {
+          p_err(
+            p,
+            attrs.into_span,
+            "`#into` is only allowed on `fn` declarations",
+            "`fn`",
+            "`" + p_peek_raw(p) + "`",
+            "move `#into` directly above an inherent `fn` converter, or remove `#into`",
+          )
+          p_add_attr_remove_edit(p, attrs.into_span, attrs.into_end_tok)
+        }
+      }
+    }
     match p_peek_kind(p) {
       TKwStruct =>
         decls.push(p_parse_struct_decl(p, is_pub, is_val, derive_eq, attrs, start_span))
-      TKwEnum => {
-        if is_val {
-          p_err(
-            p,
-            start_span,
-            "`val` modifier is only allowed on `struct` declarations",
-            "`struct`",
-            "`enum`",
-            "remove `val` before `enum`",
-          )
-        }
+      TKwEnum =>
         decls.push(p_parse_enum_decl(p, is_pub, derive_eq, attrs, start_span))
-      }
       TKwFn => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
       TKwExtern => decls.push(p_parse_extern_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
       TKwTrait => decls.push(p_parse_trait_decl(p, is_pub, start_span))
       TKwImpl => decls.push(p_parse_impl_decl(p, is_pub, start_span))
-      TKwLet => decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, start_span))
-      TIdent if !is_val && p_peek_async(p, TKwFn) => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
+      TKwLet => decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, attrs.no_io, start_span))
+      TIdent if p_peek_async(p, TKwFn) => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
       TIdent => {
         let kw = p_peek_val(p)
         let next_is_str = match p_peek_kind_at(p, 1) {
           TStringLit => true
           _ => false
         }
-        if !is_pub && !is_val && (kw == "test" || kw == "bench") && next_is_str {
+        if !is_pub && (kw == "test" || kw == "bench") && next_is_str {
           let tdecl = p_parse_test_decl(p, start_span, kw == "bench")
           match tdecl {
             DTest(td) => if attrs.no_io { td.no_io = true }
             _ => ()
           }
           decls.push(tdecl)
-        } else if !is_val && kw == "const" && !(p_peek_kind_at(p, 1) is TKwFn) {
+        } else if kw == "const" && !(p_peek_kind_at(p, 1) is TKwFn) {
           let tok_span = p_peek_span(p)
           p_err_code(
             p,
@@ -7395,8 +7657,8 @@ fn parse_tokens(
               "machine",
             ),
           )
-          decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, start_span))
-        } else if !is_val && kw == "function" {
+          decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, attrs.no_io, start_span))
+        } else if kw == "function" {
           let tok_span = p_peek_span(p)
           p_err_code(
             p,
