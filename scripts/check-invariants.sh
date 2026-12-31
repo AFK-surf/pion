@@ -244,8 +244,8 @@ MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
 MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
 MAX_PIR_TREE_FNS = 165            # Bounded LBlock/LStmt/LExpr helper fns across pir_*.pion
 PIR_TREE_SIG_RE = re.compile(r"\b(?:LBlock|LStmt|LExpr)\b")
-MAX_PION_BUILTIN_LIT_LINES = 673  # Ratchet for non-test compiler/src/**/*.pion lines with "Pion.*" literals (<= 1000)
-MAX_PION_BUILTIN_LIT_COUNT = 1050 # Ratchet for total "Pion.*" string literal occurrences (monotonic decrease)
+MAX_PION_BUILTIN_LIT_LINES = 531  # Ratchet for non-test compiler/src/**/*.pion lines with "Pion.*" literals (<= 1000)
+MAX_PION_BUILTIN_LIT_COUNT = 770  # Ratchet for total "Pion.*" string literal occurrences (monotonic decrease)
 PION_BUILTIN_LIT_RE = re.compile(r'"Pion\.[^"]*"')
 LOW_HEADROOM_WARN = 250           # Non-fatal [WARN] when any tracked LOC budget has headroom < 250
 
