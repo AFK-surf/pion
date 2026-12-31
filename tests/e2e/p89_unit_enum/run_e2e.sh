@@ -1470,7 +1470,7 @@ fi
 # =====================================================================
 # Part 5 (Wave AA3 review): wide slot sets and shadowed `None`.
 #   - A struct whose only RC field sits at slot 4016 must emit a short
-#     `$pion_drop_slots_w_<idx>` helper (QBE's ELF / Mach-O writers abort on
+#     `$pion_drop_slots_w_<hash>` helper (QBE's ELF / Mach-O writers abort on
 #     symbol names over 1024 bytes) and still release the field.
 #   - A parameter named `None` is a live value: `Holder::{ value: None }`
 #     must keep its drop function (no leak under LSan).
@@ -1548,7 +1548,7 @@ def fn(name):
     assert m, name
     return m.group(0)
 wide = fn("mk_wide")
-w = re.findall(r"\$pion_alloc_uninit\(w (\d+), w 8196, l (\$pion_ops_slots_w_\d+)\)", wide)
+w = re.findall(r"\$pion_alloc_uninit\(w (\d+), w 8196, l (\$pion_ops_slots_w_[0-9a-f]{32})\)", wide)
 assert w and w[0][0] == str(8 * 4018), f"wide alloc {w}"
 drop_name = w[0][1].replace("$pion_ops_slots_", "$pion_drop_slots_")
 helper = re.search(r"function \$" + re.escape(drop_name[1:]) + r"\(l %p\) \{.*?\n\}", ssa, re.S).group(0)
@@ -1573,5 +1573,117 @@ PION_CACHE_DIR="$CAS_DIR/asan_wide" "$PIONC" build --release --emit-obj "$TMP_DI
 OUT_WIDE_ASAN=$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/aa3_wide_asan")
 echo "p89 aa3 wide ASan -> $OUT_WIDE_ASAN"
 [ "$OUT_WIDE_ASAN" = "$EXP_AA3_WIDE" ] || { echo "FAIL: aa3 wide ASan mismatch" >&2; exit 1; }
+
+# =====================================================================
+# Part 6 (pion#1920): two distinct wide (>127-slot) structs in separate
+# slices of a grouped (>=17 files, >=8k-weight) package must get distinct
+# content-addressed `$pion_ops_slots_w_<32hex>` descriptors and drop
+# cleanly under dev and release (no double-as-pointer SIGSEGV).
+# =====================================================================
+WPKG="$TMP_DIR/w1920_pkg"
+mkdir -p "$WPKG/wdep" "$WPKG/wapp"
+cat > "$WPKG/wdep/pion.toml" <<'EOF'
+[package]
+name = "wdep"
+version = "0.1.0"
+EOF
+cat > "$WPKG/wapp/pion.toml" <<'EOF'
+[package]
+name = "wapp"
+version = "0.1.0"
+
+[dependencies]
+wdep = { path = "../wdep" }
+EOF
+python3 -S - "$WPKG/wdep" <<'GEN_EOF'
+import os, sys
+
+d = sys.argv[1]
+
+def mk_struct(name, n, str_slots):
+    ss = set(str_slots)
+    lines = [f"pub struct {name} {{"]
+    for i in range(n):
+        ty = "String" if i in ss else "Double"
+        lines.append(f"  f{i} : {ty}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+def mk_ctor(fn_name, name, n, str_slots, pad_lines):
+    ss = set(str_slots)
+    pad = "".join(f"  // pad {i}\n" for i in range(pad_lines))
+    inits = []
+    for i in range(n):
+        if i in ss:
+            inits.append(f'    f{i}: "{name}_{i}_" + k.to_string(),')
+        else:
+            inits.append(f"    f{i}: 0.282842712474619,")
+    return (
+        f"pub fn {fn_name}(k : Int) -> {name} {{\n"
+        + pad
+        + f"  {name}::{{\n"
+        + "\n".join(inits)
+        + "\n  }\n}\n"
+    )
+
+open(os.path.join(d, "types.pion"), "w").write(
+    mk_struct("WideA", 149, [0, 3, 148]) + mk_struct("WideB", 138, [1, 4, 137])
+)
+open(os.path.join(d, "a.pion"), "w").write(
+    mk_ctor("mk_wide_a", "WideA", 149, [0, 3, 148], 4200) + "pub fn a_end() -> Int { 0 }\n"
+)
+open(os.path.join(d, "b.pion"), "w").write(
+    mk_ctor("mk_wide_b", "WideB", 138, [1, 4, 137], 4200) + "pub fn b_end() -> Int { 0 }\n"
+)
+open(os.path.join(d, "run.pion"), "w").write(
+    """pub fn run_wide(k : Int) -> (Double, Double, Int) {
+  let a = mk_wide_a(k)
+  let b = mk_wide_b(k)
+  (a.f1, b.f0, a.f0.length() + a.f3.length() + a.f148.length() + b.f1.length() + b.f4.length() + b.f137.length())
+}
+"""
+)
+for i in range(14):
+    open(os.path.join(d, f"p{i}.pion"), "w").write(f"pub fn pad_{i}() -> Int {{ {i} }}\n")
+GEN_EOF
+cat > "$WPKG/wapp/main.pion" <<'EOF'
+import "wdep"
+
+pub fn main(world : World) -> Int {
+  let mut total = 0
+  let mut da = 0.0
+  let mut db = 0.0
+  for k in 0..<10 {
+    let (xa, xb, n) = wdep::run_wide(k)
+    da = xa
+    db = xb
+    total = total + n
+  }
+  io_println(world, "w1920 ok da=" + da.to_string() + " db=" + db.to_string() + " total=" + total.to_string())
+  0
+}
+EOF
+EXP_W1920="w1920 ok da=0.282842712474619 db=0.282842712474619 total=580"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DIR/w1920_dev" "$PIONC" build -o "$TMP_DIR/w1920_dev" "$WPKG/wapp" > "$TMP_DIR/w1920_dev_build.log" 2>&1
+grep -Eq '\[cas\] slices=wdep__[^ ]+ made=([2-9]|[1-9][0-9]+)/' "$TMP_DIR/w1920_dev_build.log" || { cat "$TMP_DIR/w1920_dev_build.log" >&2; echo "FAIL: w1920 did not trigger multi-slice emit" >&2; exit 1; }
+python3 -S - "$CAS_DIR/w1920_dev/ssa" <<'PACK_EOF'
+import glob, re, sys
+packs = glob.glob(sys.argv[1] + "/*.pack")
+assert packs, "expected .pack file for sliced wdep"
+ops = set()
+for p in packs:
+    text = open(p, "rb").read().decode("latin1")
+    ops.update(re.findall(r"data (\$pion_ops_slots_w_[0-9a-f]{32}) =", text))
+assert len(ops) >= 2, f"expected >=2 distinct wide ops descriptors in pack, got {sorted(ops)}"
+print("w1920 pack wide ops:", sorted(ops))
+PACK_EOF
+OUT_W1920_DEV=$("$TMP_DIR/w1920_dev")
+echo "p89 w1920 dev -> $OUT_W1920_DEV"
+[ "$OUT_W1920_DEV" = "$EXP_W1920" ] || { echo "FAIL: w1920 dev mismatch (expected '$EXP_W1920')" >&2; exit 1; }
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DIR/w1920_rel" "$PIONC" build --release -o "$TMP_DIR/w1920_rel" "$WPKG/wapp" > "$TMP_DIR/w1920_rel_build.log" 2>&1
+grep -Eq '\[cas\] slices=wdep__[^ ]+ made=([2-9]|[1-9][0-9]+)/' "$TMP_DIR/w1920_rel_build.log" || { cat "$TMP_DIR/w1920_rel_build.log" >&2; echo "FAIL: w1920 release did not trigger multi-slice emit" >&2; exit 1; }
+OUT_W1920_REL=$("$TMP_DIR/w1920_rel")
+echo "p89 w1920 release -> $OUT_W1920_REL"
+[ "$OUT_W1920_REL" = "$EXP_W1920" ] || { echo "FAIL: w1920 release mismatch (expected '$EXP_W1920')" >&2; exit 1; }
 
 echo "p89_unit_enum: ALL PASSED"
