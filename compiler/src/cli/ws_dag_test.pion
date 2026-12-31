@@ -43,6 +43,36 @@ fn ws_test_pionc(w : World) -> String {
 }
 
 ///|
+/// Copies immutable compiler/linker probe files from `PION_TEST_CCVER_SEED` into
+/// an isolated test CAS directory so subprocess builds skip redundant probes.
+/// Tests that assert `ccver/` contents or counts must never call this.
+fn ws_test_seed_ccver(w : World, cas_dir : String) -> Unit {
+  let seed = drv_env_str(w, "PION_TEST_CCVER_SEED")
+  if seed == "" || !fs_is_dir(w, seed) {
+    return
+  }
+  let dst = cas_dir + "/ccver"
+  if fs_is_dir(w, dst) {
+    return
+  }
+  if !fs_mkdir_p(w, dst) {
+    return
+  }
+  for name in fs_list_dir(w, seed) {
+    let sp = seed + "/" + name
+    let dp = dst + "/" + name
+    if !fs_is_dir(w, sp) && fs_exists(w, sp) && !fs_exists(w, dp) {
+      match fs_read_bytes(w, sp) {
+        Ok(bs) => {
+          let _ = fs_write_bytes(w, dp, bs)
+        }
+        Err(_) => ()
+      }
+    }
+  }
+}
+
+///|
 test "fork pool compiles cold include_str once and invalidates changed data" (w : World) {
   if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 {
     return
@@ -70,6 +100,7 @@ test "fork pool compiles cold include_str once and invalidates changed data" (w 
   pkg("app", ["middle", "suffix"],
     "import \"middle\" as b\nimport \"suffix\" as s\nlet PREFIX : String = include_str(\"prefix.txt\")\npub fn main(w : World) -> Int { io_println(w, PREFIX + b::value() + s::value())\n 0 }\n")
   let build = fn(jobs : String, expected : String) -> Unit {
+    ws_test_seed_ccver(w, d + "/cas" + jobs)
     let env = drv_nul_blob([
       "PION_CACHE_DIR=" + d + "/cas" + jobs, "PION_SCALE_METRICS_OUT=" + d + "/metrics" + jobs,
       "PION_RT_LIB", "PION_NO_FORK_EMIT", "PION_WS_PAR_MIN_PKG_BYTES",
@@ -266,8 +297,9 @@ fn ws_slice_fixture(w : World) -> (String, String) {
 }
 
 ///|
-fn ws_slice_build(d : String, pionc : String, jobs : String, spawn_worker : Bool) -> (Int, String) {
+fn ws_slice_build(w : World, d : String, pionc : String, jobs : String, spawn_worker : Bool) -> (Int, String) {
   let mode = if spawn_worker { "spawn" } else { jobs }
+  ws_test_seed_ccver(w, d + "/cas" + mode)
   let env = drv_nul_blob([
     "PION_CACHE_DIR=" + d + "/cas" + mode, "PION_SCALE_METRICS_OUT=" + d + "/metrics" + mode,
     "PION_RT_LIB", "PION_KEEP_NATIVE_SSA", "PION_VERIFY_MONO_CANON",
@@ -288,7 +320,7 @@ fn ws_check_slice_modes(w : World, d : String, pionc : String, modes : Array[Str
   let units = groups + pkg_group_shards(groups) * 2 + 2
   for mode in modes {
     let jobs = if mode == "spawn" { "2" } else { mode }
-    let (rc, msg) = ws_slice_build(d, pionc, jobs, mode == "spawn")
+    let (rc, msg) = ws_slice_build(w, d, pionc, jobs, mode == "spawn")
     if rc != 0 { panic(msg) }
     let (status, text) = drv_exec_env([d + "/bin"], "", 2)
     if status != 0 || text != "answer=52!\n" { panic(text) }
@@ -338,7 +370,7 @@ test "workspace slices preserve cold manifests and executable across worker mode
   let metrics = match fs_read(w, d + "/metrics4") { Ok(t) => t; Err(e) => panic(e) }
   if !metrics.contains("\"dag_worker_dispatched\":3,\"dag_parent_compiled\":0,") { panic(metrics) }
   ws_fixture_write(w, d + "/stripe/src/f151.pion", "fn step151() -> Int { 9 }\n")
-  let (rc, msg) = ws_slice_build(d, pionc, "4", false)
+  let (rc, msg) = ws_slice_build(w, d, pionc, "4", false)
   if rc != 0 { panic(msg) }
   let (status, text) = drv_exec_env([d + "/bin"], "", 2)
   if status != 0 || text != "answer=60!\n" { panic(text) }
@@ -360,8 +392,8 @@ test "workspace slices report the lowest failing stripe" (w : World) {
     src = src + "fn " + prefix + "66[T](x : T) -> Int { 1 }\nfn step10" + suffix + "() -> Int { " + prefix + "0(1) }\n"
     ws_fixture_write(w, d + "/stripe/src/f10" + suffix + ".pion", src)
   }
-  let (a, serial) = ws_slice_build(d, pionc, "1", false)
-  let (b, parallel) = ws_slice_build(d, pionc, "4", false)
+  let (a, serial) = ws_slice_build(w, d, pionc, "1", false)
+  let (b, parallel) = ws_slice_build(w, d, pionc, "4", false)
   if a == 0 || b == 0 || !serial.contains("E_MONO_LIMIT") || !serial.contains("grow2x") || serial != parallel {
     panic(serial + "\n" + parallel)
   }
@@ -574,6 +606,7 @@ fn ws_post_p3_compare(w : World, extra : String, codes : Array[String]) -> Unit 
   let artifacts : Map[String, String] = Map([])
   for jobs in ["1", "4"] {
     let cache = d + "/cas" + jobs
+    ws_test_seed_ccver(w, cache)
     let env = drv_nul_blob([
       "PION_CACHE_DIR=" + cache, "PION_RT_LIB",
       "PION_TEST_FORCE_POST_P3_FORK=1", "PION_NO_FORK_EMIT", "PION_STRICT_STUB",
@@ -721,6 +754,7 @@ test "ws_dag parallel, strict and no-fork builds match serial bytes" (w : World)
   let mut reference = ""
   for mode in ["serial", "parallel", "strict", "spawn"] {
     let jobs = if mode == "serial" { "1" } else { "4" }
+    ws_test_seed_ccver(w, d + "/cas-" + mode)
     let env = drv_nul_blob([
       "PION_CACHE_DIR=" + d + "/cas-" + mode, "PION_RT_LIB",
       if mode == "spawn" { "PION_NO_FORK_EMIT=1" } else { "PION_NO_FORK_EMIT" },

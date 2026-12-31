@@ -36,9 +36,9 @@ fn rb_names() -> Array[String] {
   for t in rb_recvs() { for m in tc_builtin_method_names(t.1) { seen.set(m, true) } }
   let out : Array[String] = []
   for name in seen.keys() {
-    let (_, _, ds) = check_one("fn f() -> Unit { let " + name + " = 1; ignore(" + name + ") }")
+    let pr = parse_source("test.pion", "fn f() -> Unit { let " + name + " = 1; ignore(" + name + ") }")
     let mut word = false
-    for d in ds { word = word || d.code == "E_PARSE" }
+    for d in pr.diagnostics { word = word || d.code == "E_PARSE" }
     if !word { out.push(name) }
   }
   out.sort()
@@ -262,11 +262,31 @@ test "lock regions: the methods that run an `equal` are those that need one" {
   let names = rb_names()
   for recv in rb_recvs() {
     let (tname, ty) = recv
+    let tested : Array[String] = []
     for m in names {
+      if reg_builtin_method(ty, m) is RbUnknown { continue }
+      tested.push(m)
+    }
+    if tested.length() == 0 { continue }
+    let sb = StringBuilder::new()
+    sb.write_string("struct Bag { mut n : () -> Int }\n")
+    for i, m in tested {
+      sb.write_string("fn t\{i}(x : ")
+      sb.write_string(tname)
+      sb.write_string(", y : Bag) -> Unit { let _ = x.")
+      sb.write_string(m)
+      sb.write_string("(y) }\n")
+    }
+    let cr = check_source_files("testpkg", ["test.pion"], [sb.to_string()])
+    let has_eq : Map[Int, Bool] = Map::new()
+    for d in cr.diagnostics {
+      if d.message.contains("non-`Eq`") { has_eq.set(d.line - 2, true) }
+    }
+    for i, m in tested {
       let kind = reg_builtin_method(ty, m)
-      if kind is RbUnknown { continue }
-      let (_, json, _) = check_one("struct Bag { mut n : () -> Int }\nfn t(x : " + tname + ", y : Bag) -> Unit { let _ = x." + m + "(y) }")
-      assert(json.contains("non-`Eq`") == (kind is RbCompares), tname + "." + m + "\n" + json)
+      if has_eq.contains(i) != (kind is RbCompares) {
+        assert(false, tname + "." + m + "\n" + check_result_to_json(cr.diagnostics))
+      }
     }
   }
 }
@@ -447,11 +467,17 @@ let RB_EQ_IN : Array[String] = ["v.k == v.j", "v.k != v.j", "v.ks.contains(v.k)"
 /// Of `bodies`, those whose verdict is not `want` when `T` is `ty`: written where the lock is
 /// taken, in a function that takes the lock itself, and in a generic one (`ty` empty).
 fn rb_eq_wrong(ty : String, bodies : Array[String], want : Bool) -> Array[String] {
-  let wrong : Array[String] = []
+  let head = RB_HEAD + RB_EQ_HEAD
+  let sb = StringBuilder::new()
+  sb.write_string(head)
+  let line_of : Array[Int] = []
+  let head_lines = head.split("\n").length() - 1
+  for _ in 0..<head_lines { line_of.push(-1) }
+  let raw_forms : Array[String] = []
+  let ps = fn(t : String) -> String {
+    "(g : Mutex[Ks[" + t + "]], o : " + t + ", os : Array[" + t + "], of : FixedArray[" + t + "], oi : ImmArray[" + t + "])"
+  }
   for body in bodies {
-    let ps = fn(t : String) -> String {
-      "(g : Mutex[Ks[" + t + "]], o : " + t + ", os : Array[" + t + "], of : FixedArray[" + t + "], oi : ImmArray[" + t + "])"
-    }
     let forms = if ty.is_empty() {
       ["fn w[T : Eq]" + ps("T") + " -> Bool { g.with_lock(fn(v) { " + body + " }) }"]
     } else {
@@ -462,10 +488,34 @@ fn rb_eq_wrong(ty : String, bodies : Array[String], want : Bool) -> Array[String
       ]
     }
     for form in forms {
-      let (ok, json, ds) = check_one(RB_HEAD + RB_EQ_HEAD + form)
-      for d in ds { assert(d.code == "E_NOT_SEND", form + "\n" + json) }
-      if ok != want { wrong.push(form) }
+      let idx = raw_forms.length()
+      raw_forms.push(form)
+      let uniq = form
+        .replace("fn w[T : Eq](", "fn w\{idx}[T : Eq](")
+        .replace("fn w(", "fn w\{idx}(")
+        .replace("pub fn q(", "pub fn q\{idx}(")
+        .replace(") -> Bool { w(g,", ") -> Bool { w\{idx}(g,")
+      sb.write_string(uniq)
+      sb.write_string("\n")
+      let nlines = uniq.split("\n").length()
+      for _ in 0..<nlines { line_of.push(idx) }
     }
+  }
+  let cr = check_source_files("testpkg", ["test.pion"], [sb.to_string()])
+  let ds = cr.diagnostics
+  let bad : Map[Int, Bool] = Map::new()
+  for d in ds {
+    if d.code != "E_NOT_SEND" {
+      assert(false, "line " + d.line.to_string() + ": " + d.code + " " + d.message + "\n" + check_result_to_json(ds))
+    }
+    let li = d.line - 1
+    if li >= 0 && li < line_of.length() && line_of[li] >= 0 {
+      bad.set(line_of[li], true)
+    }
+  }
+  let wrong : Array[String] = []
+  for i, form in raw_forms {
+    if (!bad.contains(i)) != want { wrong.push(form) }
   }
   wrong
 }

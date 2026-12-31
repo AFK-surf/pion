@@ -17,6 +17,23 @@ name = os.path.basename(pionc)
 # cli links the compiler's own runtime; its tests that build packages run this very compiler.
 env = dict(os.environ, PION_TEST_REAL_PIONC=pionc,
            PION_RT_LIB=os.path.join(os.path.dirname(pionc), "libpionrt_cli.a"))
+# Reuse an existing warm ccver/ directory at zero cost; never cold-build a seed package here.
+def _nonempty_dir(path):
+    try:
+        return bool(path) and os.path.isdir(path) and any(
+            os.path.isfile(os.path.join(path, fn)) for fn in os.listdir(path)
+        )
+    except OSError:
+        return False
+
+for cand in (
+    os.environ.get("PION_TEST_CCVER_SEED", ""),
+    os.environ.get("PION_E2E_CCVER_SEED", ""),
+    os.path.join(os.environ.get("PION_CACHE_DIR", ""), "ccver") if os.environ.get("PION_CACHE_DIR") else "",
+):
+    if _nonempty_dir(cand):
+        env["PION_TEST_CCVER_SEED"] = cand
+        break
 r = subprocess.run([pionc, "test", "--json", "compiler/src/core", "compiler/src/cli"],
                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
 raw = r.stdout.decode("utf-8", "replace")
