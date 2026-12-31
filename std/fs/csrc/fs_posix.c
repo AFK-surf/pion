@@ -2370,11 +2370,19 @@ int32_t pion_fs_dir_sync(int64_t h, char *err, int32_t cap) {
 }
 
 int32_t pion_fs_dir_set_permissions(int64_t h, int64_t mode, char *err, int32_t cap) {
-    return pion_fs_std_fchmod(h, (int32_t)(mode & 07777), err, cap);
+    if (mode < 0 || mode > 07777) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
+        return -1;
+    }
+    return pion_fs_std_fchmod(h, (int32_t)mode, err, cap);
 }
 
 int32_t pion_fs_dir_create_dir(int64_t h, const char *name, int64_t mode, char *err, int32_t cap) {
-    if (mkdirat((int)h, name, (mode_t)(mode & 07777)) == 0) return 0;
+    if (mode < 0 || mode > 07777) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
+        return -1;
+    }
+    if (mkdirat((int)h, name, (mode_t)mode) == 0) return 0;
     set_errno_err(err, cap, "mkdirat failed", errno);
     return -1;
 }

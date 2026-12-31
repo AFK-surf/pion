@@ -6655,7 +6655,9 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     `Eof` on end of input and on `EIO` (the terminal hung up). Windows console: `WaitForSingleObject` on the input handle, records without a character (key-up, focus, mouse, window-size) are consumed and skipped, Ctrl+Space / Ctrl+@ arrive as NUL, text is read with `ReadConsoleW` (32 UTF-16 units at a time;
     a high surrogate ending a read waits for its low half) and returned as UTF-8, and UTF-8 bytes beyond `max_bytes` are kept for the next call (the carry-over holds a whole read, so nothing is dropped;
     its own lock, separate from raw-mode state);
-    a pipe is polled with `PeekNamedPipe` (1 ms .. 16 ms backoff), anything else read with `ReadFile`. `Err` for `max_bytes <= 0` or an OS failure.
+    a pipe is polled with `PeekNamedPipe` (1 ms .. 16 ms backoff), anything else read with `ReadFile`.
+    When `ENABLE_LINE_INPUT` is set and `timeout_ms >= 0`, `PeekConsoleInputW` waits for an Enter (`\r`) record without consuming partial line records, backs off 1 ms .. 16 ms while partial input sits in the queue, and drains any remaining chunks of a line longer than 32 UTF-16 units before waiting again.
+    `Err` for `max_bytes <= 0` or an OS failure.
   - `read_password(w, prompt) -> Result[String, IoError]`: one line from the terminal on stdin with echo off, without its line ending.
     `prompt` (`""` for none) is written to stderr (POSIX `write(2)`;
     Windows `WriteConsoleW` on a console, else `WriteFile` of the UTF-8 bytes) only after echo is off, so keys typed once the prompt is visible are never echoed (Python `getpass`);
@@ -7079,7 +7081,8 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     A listing is not an atomic snapshot.
   - `dir_create_dir(w, d, name, mode : Int64)` creates a new directory.
     `dir_set_permissions(w, d, mode : Int64)` acts on the directory itself.
-    Both use the low 12 bits on POSIX (creation subject to umask) and ignore mode on Windows.
+    Both require `mode` in `0..=0o7777` (`InvalidInput` otherwise).
+    POSIX applies `mode` (creation subject to umask), while Windows applies an owner-only ACL in `dir_create_dir` when `(mode & 0o077) == 0` and treats `dir_set_permissions` as a no-op.
     `dir_sync(w, d)` has the platform behavior of `sync_dir` on the open directory.
     `dir_remove_file(w, d, name)` removes a file or link, including directory symlinks and Windows junctions, without following the target.
     `dir_remove_dir(w, d, name)` removes an empty directory, refusing links.
@@ -7434,7 +7437,7 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     macOS and Windows print a `SKIPPED` line);
     `InvalidInput` — empty / NUL / (Windows) invalid-UTF-8 paths, invalid `OpenOptions`, `read` with `max_bytes <= 0`, `set_len` below `0`, `remove_all` of a root or a path ending in `.` / `..`, a `create_temp*` pattern with a separator, negative seeks, and every handle operation on a closed `File`;
     `InvalidData` — `read_line` past `max_line`;
-    `InvalidInput` also for `set_permissions` with a mode outside `0..=0o7777`, `read_link` of a non-link, `write_atomic` / `atomic_create` of a path ending in a separator, `.` or `..` or a root, `atomic_commit` after a commit / abort / `close`, and `copy_all` of special files or with `dst` equal to or inside `src`;
+    `InvalidInput` also for `set_permissions`, `dir_create_dir` or `dir_set_permissions` with a mode outside `0..=0o7777`, `read_link` of a non-link, `write_atomic` / `atomic_create` of a path ending in a separator, `.` or `..` or a root, `atomic_commit` after a commit / abort / `close`, and `copy_all` of special files or with `dst` equal to or inside `src`;
     `InvalidData` also for `read_to_string` of bytes that are not UTF-8;
     `FileTooLarge` — `read_file` past the `Bytes` limit, and a write past `RLIMIT_FSIZE` (`EFBIG`;
     `std/fs/e2e` step 11);

@@ -10384,6 +10384,110 @@ static void test_mt_poll_wakeup_and_tcp_half_close(int argc, char **argv) {
     printf("[PASS] mt_poll_wakeup_and_tcp_half_close (cross-thread wakeup + TCP FIN half-close)\n");
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+static volatile sig_atomic_t g_poll_eintr_hits = 0;
+static void poll_eintr_handler(int sig) {
+    (void)sig;
+    g_poll_eintr_hits++;
+}
+
+typedef struct {
+    pthread_t target;
+    _Atomic int ready;
+    _Atomic int stop;
+} PollEintrCtx;
+
+static void *poll_eintr_sender(void *arg) {
+    PollEintrCtx *ctx = (PollEintrCtx *)arg;
+    atomic_store_explicit(&ctx->ready, 1, memory_order_release);
+    struct timespec ts = { 0, 3000000L };
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        nanosleep(&ts, NULL);
+        if (atomic_load_explicit(&ctx->stop, memory_order_acquire)) break;
+        (void)pthread_kill(ctx->target, SIGUSR1);
+    }
+    return NULL;
+}
+#endif
+
+static void test_poll_eintr_timeout(void *w) {
+#if defined(__linux__) || defined(__APPLE__)
+#if defined(__SANITIZE_THREAD__)
+#define PION_TEST_POLL_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PION_TEST_POLL_TSAN 1
+#else
+#define PION_TEST_POLL_TSAN 0
+#endif
+#else
+#define PION_TEST_POLL_TSAN 0
+#endif
+    int32_t pfd = pion_poll_create(w);
+    assert(pfd >= 0);
+    void *fds = pion_arr_new(0, 8);
+    void *evs = pion_arr_new(0, 8);
+
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = poll_eintr_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    assert(sigaction(SIGUSR1, &sa, &old_sa) == 0);
+
+    sigset_t unblock_set, old_mask;
+    sigemptyset(&unblock_set);
+    sigaddset(&unblock_set, SIGUSR1);
+    assert(pthread_sigmask(SIG_UNBLOCK, &unblock_set, &old_mask) == 0);
+
+    int got_eintr = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        g_poll_eintr_hits = 0;
+        PollEintrCtx ctx;
+        ctx.target = pthread_self();
+        atomic_init(&ctx.ready, 0);
+        atomic_init(&ctx.stop, 0);
+        pthread_t helper;
+        assert(pthread_create(&helper, NULL, poll_eintr_sender, &ctx) == 0);
+        while (!atomic_load_explicit(&ctx.ready, memory_order_acquire)) {
+            struct timespec y = { 0, 1000000L };
+            nanosleep(&y, NULL);
+        }
+
+        int64_t t0 = pion_clock_monotonic_us();
+        int32_t n = pion_poll_wait(w, pfd, fds, evs, 8, 120);
+        int64_t elapsed_ms = (pion_clock_monotonic_us() - t0) / 1000;
+
+        atomic_store_explicit(&ctx.stop, 1, memory_order_release);
+        assert(pthread_join(helper, NULL) == 0);
+
+        assert(n == 0);
+        assert(elapsed_ms >= 80 && elapsed_ms < 2000);
+#if PION_TEST_POLL_TSAN
+        got_eintr = 1;
+        break;
+#else
+        if (g_poll_eintr_hits >= 2) {
+            got_eintr = 1;
+            break;
+        }
+#endif
+    }
+
+    (void)sigaction(SIGUSR1, &old_sa, NULL);
+    (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+
+    assert(got_eintr);
+#undef PION_TEST_POLL_TSAN
+
+    pion_poll_close(w, pfd);
+    pion_rc_dec(fds);
+    pion_rc_dec(evs);
+#else
+    (void)w;
+#endif
+}
+
 static void test_w3_rt_refactors(int argc, char **argv) {
     void *w = pion_world_init(argc, argv);
 
@@ -10405,6 +10509,8 @@ static void test_w3_rt_refactors(int argc, char **argv) {
         }
         pion_rc_dec(a);
     }
+
+    test_poll_eintr_timeout(w);
 
     /* 2. pion_poll_wait with 4-byte compact Array[Int] (elem_stride == 4) merging READ|WRITE */
     {

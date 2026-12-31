@@ -3331,16 +3331,24 @@ int32_t pion_fs_dir_sync(int64_t h, char *err, int32_t cap) {
 }
 
 int32_t pion_fs_dir_set_permissions(int64_t h, int64_t mode, char *err, int32_t cap) {
+    if (mode < 0 || mode > 07777) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
+        return -1;
+    }
     return pion_fs_std_fchmod((int64_t)(uintptr_t)dir_ptr(h)->h, (int32_t)mode, err, cap);
 }
 
 int32_t pion_fs_dir_create_dir(int64_t h, const char *name, int64_t mode, char *err, int32_t cap) {
+    if (mode < 0 || mode > 07777) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
+        return -1;
+    }
     WCHAR *wp = child_path(dir_ptr(h), name, err, cap);
     if (!wp) return -1;
     PSECURITY_DESCRIPTOR owner_sd = NULL;
     SECURITY_ATTRIBUTES sa;
     LPSECURITY_ATTRIBUTES lpsa = NULL;
-    if (mode >= 0 && mode <= 07777 && (mode & 077) == 0) {
+    if ((mode & 077) == 0) {
         DWORD se = 0;
         if (!pion_win_sddl_alloc_sd(1, &owner_sd, &se)) {
             free(wp);

@@ -7667,6 +7667,9 @@ struct PionChanBed {
     PionChanBed *next;
     pion_mu_t mu;
     pion_cv_t cv;
+#if !defined(_WIN32) && !defined(__APPLE__) && !(defined(PION_MODEL_CHECK) && defined(__GENMC__)) && defined(CLOCK_MONOTONIC)
+    clockid_t clock;
+#endif
 };
 #if defined(_WIN32)
 static SRWLOCK g_chan_beds_mu = SRWLOCK_INIT;
@@ -7689,7 +7692,25 @@ static PION_NOINLINE PION_MINSIZE PionChanBed *pion_chan_bed_pool(PionChanBed *p
     if (put || b) return b;
     b = (PionChanBed *)pion_rt_chk(PION_RT_MALLOC(sizeof(*b)));
     pion_mu_init(&b->mu);
+#if !defined(_WIN32) && !defined(__APPLE__) && !(defined(PION_MODEL_CHECK) && defined(__GENMC__)) && defined(CLOCK_MONOTONIC)
+    b->clock = CLOCK_REALTIME;
+    {
+        pthread_condattr_t a;
+        if (pthread_condattr_init(&a) == 0) {
+            if (pthread_condattr_setclock(&a, CLOCK_MONOTONIC) == 0 &&
+                pthread_cond_init(&b->cv, &a) == 0) {
+                b->clock = CLOCK_MONOTONIC;
+            } else {
+                pion_cv_init(&b->cv);
+            }
+            pthread_condattr_destroy(&a);
+        } else {
+            pion_cv_init(&b->cv);
+        }
+    }
+#else
     pion_cv_init(&b->cv);
+#endif
     return b;
 }
 
@@ -7751,6 +7772,8 @@ static PION_MINSIZE int pion_chan_sleep_timed(PionChanTimer *t, PionChanWaiter *
 #ifdef PION_CHAN_FUTEX
     /* Keep the sub-microsecond part of the absolute monotonic deadline. */
     clock_gettime(CLOCK_MONOTONIC, &dl);
+#elif defined(CLOCK_MONOTONIC)
+    clock_gettime(w->bed->clock, &dl);
 #else
     clock_gettime(CLOCK_REALTIME, &dl);
 #endif
@@ -10583,15 +10606,20 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
     pion_arr_clear(out_events);
     if (pfd < 0 || pfd >= PION_WIN_POLL_SLOTS) return pion_net_fail(WSAENOTSOCK, -1);
     if (!out_fds || !out_events) return pion_net_fail(WSAEINVAL, -1);
-    PionWinPoll *p = pion_win_poll_lock(pfd);
-    if (!p) return pion_net_fail(WSAENOTSOCK, -1);
     WSAPOLLFD local[PION_POLL_MAX];
-    int count = p->count;
-    if (count > 0) memcpy(local, p->fds, (size_t)count * sizeof(WSAPOLLFD));
-    ReleaseSRWLockExclusive(&g_win_poll_mu);
-    if (count == 0) {
-        if (timeout_ms > 0) Sleep((DWORD)timeout_ms);
-        return 0;
+    int count;
+    for (;;) {
+        PionWinPoll *p = pion_win_poll_lock(pfd);
+        if (!p) return pion_net_fail(WSAENOTSOCK, -1);
+        count = p->count;
+        if (count > 0) memcpy(local, p->fds, (size_t)count * sizeof(WSAPOLLFD));
+        ReleaseSRWLockExclusive(&g_win_poll_mu);
+        if (count > 0) break;
+        if (timeout_ms >= 0) {
+            if (timeout_ms > 0) Sleep((DWORD)timeout_ms);
+            return 0;
+        }
+        Sleep(50);
     }
     int n = WSAPoll(local, (ULONG)count, timeout_ms < 0 ? -1 : (int)timeout_ms);
     if (n <= 0) return n == 0 ? 0 : -1;
@@ -11007,13 +11035,19 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
     int cap = max_events <= 0 || max_events > PION_POLL_MAX ? PION_POLL_MAX : (int)max_events;
 #if defined(__APPLE__)
     struct kevent evs[PION_POLL_MAX];
-    struct timespec ts;
-    ts.tv_sec = (time_t)(timeout_ms / 1000);
-    ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+    struct timespec ts = {0, 0};
+    int64_t rem = (int64_t)timeout_ms * 1000;
+    int64_t dl = timeout_ms > 0 ? pion_clock_monotonic_us() + rem : 0;
     int n;
-    do {
+    for (;;) {
+        if (timeout_ms > 0) {
+            ts.tv_sec = (time_t)(rem / 1000000);
+            ts.tv_nsec = (long)(rem % 1000000) * 1000L;
+        }
         n = kevent(pfd, NULL, 0, evs, cap, timeout_ms < 0 ? NULL : &ts);
-    } while (pion_eintr(n));
+        if (!pion_eintr(n)) break;
+        if (timeout_ms > 0 && (rem = dl - pion_clock_monotonic_us()) <= 0) return 0;
+    }
     if (n < 0) return -1;
     int64_t m = 0;
     /* Aliased outputs interleave fd and mask. Either array may use compact slots. */
@@ -11035,10 +11069,17 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
     return (int32_t)m;
 #elif defined(__linux__)
     struct epoll_event evs[PION_POLL_MAX];
-    int n;
-    do {
-        n = epoll_wait(pfd, evs, cap, timeout_ms);
-    } while (pion_eintr(n));
+    int64_t dl = timeout_ms > 0 ? pion_clock_monotonic_us() + (int64_t)timeout_ms * 1000 : 0;
+    int t = timeout_ms, n;
+    for (;;) {
+        n = epoll_wait(pfd, evs, cap, t);
+        if (!pion_eintr(n)) break;
+        if (timeout_ms > 0) {
+            int64_t rem = dl - pion_clock_monotonic_us();
+            if (rem <= 0) return 0;
+            t = (int)((rem + 999) / 1000);
+        }
+    }
     for (int i = 0; i < n; i++) {
         uint32_t e = evs[i].events;
         int mask = ((e & EPOLLIN) ? PION_EV_READ : 0) | ((e & EPOLLOUT) ? PION_EV_WRITE : 0) |

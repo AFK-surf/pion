@@ -121,6 +121,7 @@ tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls_context.load_cert_chain(sys.argv[1], sys.argv[2])
 tls_listener = loopback_listener(8, [])
 release = threading.Event()
+upload_done = threading.Event()
 
 def serve_tls_client(sock):
     with sock:
@@ -145,6 +146,13 @@ def serve_tls_client(sock):
             if first.split()[1] == b"/release":
                 release.set()
                 stream.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            elif first.split()[1] == b"/release-upload":
+                upload_done.set()
+                stream.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            elif first.split()[1] == b"/slow-upload":
+                # Hold open without draining the >64 KiB body so the client's
+                # tls_write_bytes hits the refreshed remaining timeout.
+                upload_done.wait(3)
             elif headers.get(b"range") == b"bytes=11-" and headers.get(b"if-range") == b'"resume"':
                 stream.sendall(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 11\r\n"
                                b'Content-Range: bytes 11-21/22\r\nETag: "resume"\r\n\r\nsecond-half')
