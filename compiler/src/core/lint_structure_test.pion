@@ -667,3 +667,59 @@ test "lint: L_MANUAL_SEARCH_LOOP" {
   "pub fn n9(s : String, p : String) -> Bool { let str_code_at = fn(x : String, i : Int) -> Int { x[i] + 0 }; let sl = s.length(); let pl = p.length(); if sl < pl { return false }; let mut i = 0; while i < pl { if str_code_at(s, i) != str_code_at(p, i) { return false }; i = i + 1 }; true }\n"
   lt_assert(msl_test_codes(neg).length() == 0, "negative L_MANUAL_SEARCH_LOOP cases must not trigger")
 }
+
+///|
+test "lint_structure: L_RAW_HEX_PUSH counts built-in StringBuilder write_byte" {
+  let writes = fn(n : Int) -> String {
+    let sb = StringBuilder()
+    for i in 0..<n {
+      sb.write_string("  b.write_byte(0x0")
+      sb.write_string((i % 10).to_string())
+      sb.write_string(".to_byte())\n")
+    }
+    sb.to_string()
+  }
+  let src =
+  "struct W { n : Int }\n" +
+  "fn W::write_byte(self : W, x : Byte) -> Unit { () }\n" +
+  "pub fn s15(b : StringBuilder) -> Unit {\n" + writes(15) + "}\n" +
+  "pub fn s16(b : StringBuilder) -> Unit {\n" + writes(16) + "}\n" +
+  "pub fn u16(b : W) -> Unit {\n" + writes(16) + "}\n"
+  let at = lt_rule_lines("L_RAW_HEX_PUSH", [], src)
+  lt_assert(at == "20", "16 built-in write_byte calls trigger, 15 or a user write_byte do not: " + at)
+}
+
+///|
+test "lint_structure: L_IF_ELSE_LITERAL_CHAIN takes a built-in length() as a subject" {
+  let src =
+  "struct Bag { xs : Array[Int] }\n" +
+  "fn Bag::length(self : Bag) -> Int { self.xs.push(1); self.xs.length() }\n" +
+  "pub fn by_args(op : String, args : Array[Int]) -> Int {\n" +
+  "  if op == \"a\" && args.length() == 1 { 1 } else if op == \"b\" && args.length() == 0 { 2 } else if op == \"c\" && args.length() == 2 { 3 } else if op == \"d\" && args.length() == 1 { 4 } else if op == \"e\" && args.length() == 2 { 5 } else { 0 }\n" +
+  "}\n" +
+  "pub fn by_len(s : String) -> Int {\n" +
+  "  if s.length() == 1 { 1 } else if s.length() == 2 { 2 } else if s.length() == 3 { 3 } else if s.length() == 4 { 4 } else if s.length() == 5 { 5 } else { 0 }\n" +
+  "}\n" +
+  "pub fn by_bag(op : String, b : Bag) -> Int {\n" +
+  "  if op == \"a\" && b.length() == 1 { 1 } else if op == \"b\" && b.length() == 0 { 2 } else if op == \"c\" && b.length() == 2 { 3 } else if op == \"d\" && b.length() == 1 { 4 } else if op == \"e\" && b.length() == 2 { 5 } else { 0 }\n" +
+  "}\n"
+  let at = lt_rule_lines("L_IF_ELSE_LITERAL_CHAIN", [], src)
+  lt_assert(at == "4,7", "built-in length() subjects trigger, a user length() does not: " + at)
+}
+
+///|
+test "lint: L_DUP_LITERAL_PREDICATE takes an inline `match` predicate like an `||` chain" {
+  let arms = "\"a\" | \"b\" | \"c\" | \"d\" | \"e\" | \"f\" => true; _ => false"
+  let known = "fn known(op : String) -> Bool { match op { " + arms + " } }\n"
+  let use_match = "pub fn in_match(op : String) -> Int { let found = match op { " + arms + " }; if found { 1 } else { 0 } }\n"
+  let at = lt_rule_lines("L_DUP_LITERAL_PREDICATE", [], known + use_match)
+  lt_assert(at == "2", "an inline match duplicating `known` triggers, `known` itself does not: " + at)
+  let three =
+  "pub fn m1(op : String) -> Int { let f = match op { " + arms + " }; if f { 1 } else { 0 } }\n" +
+  "pub fn m2(op : String) -> Int { let f = match op { " + arms + " }; if f { 2 } else { 0 } }\n" +
+  "pub fn m3(op : String) -> Int { let f = match op { " + arms + " }; if f { 3 } else { 0 } }\n"
+  let ds = lt_rule_diags("L_DUP_LITERAL_PREDICATE", [], three)
+  lt_assert(ds.length() == 3 && ds[0].message.contains("`match` is duplicated across 3 functions"), "3 inline matches form a cluster: " + check_result_to_json(ds))
+  let two = "pub fn m1(op : String) -> Int { let f = match op { " + arms + " }; if f { 1 } else { 0 } }\n" + "pub fn m2(op : String) -> Int { let f = match op { " + arms + " }; if f { 2 } else { 0 } }\n"
+  lt_assert(lt_rule_hits("L_DUP_LITERAL_PREDICATE", [], two) == 0, "2 functions are no cluster")
+}

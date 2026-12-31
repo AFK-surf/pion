@@ -2501,3 +2501,233 @@ test "lint: L_DUP_LITERAL_PREDICATE clusters count only functions and methods" {
   }
   lt_assert(lines.length() == 3 && lines[0] == 3 && lines[1] == 4 && lines[2] == 5, "only the 3 functions are reported: " + check_result_to_json(ds))
 }
+
+///|
+test "lint: type-dependent rules skip the guard and body `|` patterns binding names share" {
+  // The checker checks a shared guard and body once per pattern and keeps the last one's types:
+  // whichever order, `x.to_int()` is no identity on `Wide(Int64)`, and `--fix` must not drop it.
+  let shape = "enum Shape { Wide(Int64); Small(Int) }\n"
+  let shared = [
+    ("or", shape + "pub fn size(s : Shape) -> String { match s { Wide(x) | Small(x) => x.to_int().to_string() } }\n"),
+    ("or2", shape + "pub fn size(s : Shape) -> String { match s { Small(x) | Wide(x) => x.to_int().to_string() } }\n"),
+    ("guard2", shape + "pub fn pick(s : Shape) -> Bool { match s { Wide(x) | Small(x) if x.to_int().to_string() == \"1\" => true; _ => false } }\n"),
+    ("guard", shape + "pub fn pick(s : Shape) -> Bool { match s { Wide(x) | Small(x) if x.to_int() == 1 => true; _ => false } }\n"),
+    ("guard reversed", shape + "pub fn pick(s : Shape) -> Bool { match s { Small(x) | Wide(x) if x.to_int() == 1 => true; _ => false } }\n"),
+  ]
+  for c in shared {
+    let at = lt_rule_lines("L_REDUNDANT_TO_STRING", [], c.1)
+    lt_assert(at == "", c.0 + ": a guard or body shared by patterns binding names must not trigger: " + at)
+  }
+  // `x != x` is a NaN test on `Double`: neither order may take the `Int` reading.
+  let multi =
+    "enum T { A(Double); B(Int) }\n" +
+    "pub fn f(t : T) -> Bool { match t { A(x) | B(x) => x != x } }\n" +
+    "pub fn g(t : T) -> Bool { match t { B(x) | A(x) => x != x } }\n" +
+    "pub fn h(t : T) -> Bool { match t { A(x) => x != x; B(_) => false } }\n" +
+    "pub fn k(t : T) -> Bool { match t { B(x) => x != x; A(_) => false } }\n"
+  let multi_at = lt_rule_lines("L_SELF_COMPARISON", [], multi)
+  lt_assert(multi_at == "5", "only the arm of its own `Int` triggers: " + multi_at)
+  // A user `keys()` on one pattern, the built-in on the other.
+  let keys =
+    "struct FakeMap { n : Int }\n" +
+    "fn FakeMap::keys(self : FakeMap) -> Array[Int] { [self.n, self.n] }\n" +
+    "enum M { Fake(FakeMap); Real(Map[Int, Int]) }\n" +
+    "pub fn n1(m : M) -> Int { match m { Fake(x) | Real(x) => x.keys().length() } }\n" +
+    "pub fn n2(m : M) -> Int { match m { Real(x) | Fake(x) => x.keys().length() } }\n" +
+    "pub fn n3(m : Map[Int, Int]) -> Int { m.keys().length() }\n"
+  let keys_at = lt_rule_lines("L_MAP_KEYS_LENGTH", [], keys)
+  lt_assert(keys_at == "6", "only the plain Map triggers: " + keys_at)
+  // A `Result` on one pattern must stay explicitly discarded.
+  let disc =
+    "let TICKS : AtomicInt = AtomicInt::new(0)\n" +
+    "struct R { n : Int }\n" +
+    "fn R::go(self : R) -> Result[Int, String] { Ok(TICKS.fetch_add(self.n)) }\n" +
+    "struct I { n : Int }\n" +
+    "fn I::go(self : I) -> Int { TICKS.fetch_add(self.n) }\n" +
+    "enum V { RV(R); IV(I) }\n" +
+    "pub fn d1(v : V) -> Int { match v { RV(x) | IV(x) => { let _ = x.go(); 0 } } }\n" +
+    "pub fn d2(v : V) -> Int { match v { IV(x) | RV(x) => { let _ = x.go(); 0 } } }\n" +
+    "pub fn d3(x : I) -> Int { let _ = x.go(); 0 }\n"
+  let disc_at = lt_rule_lines("L_REDUNDANT_DISCARD", [], disc)
+  lt_assert(disc_at == "9", "only the plain `Int` discard triggers: " + disc_at)
+  // Without bindings the group's guard and body are checked once, and the arm after it as usual.
+  let plain = "pub fn u(k : Int, s : String) -> String {\n  match k { 1 | 2 if s.to_string() == \"a\" => s.to_string(); 3 => s.to_string(); _ => s }\n}\n"
+  let plain_n = lt_rule_hits("L_REDUNDANT_TO_STRING", [], plain)
+  lt_assert(plain_n == 3, "guard, body and the next arm once each: " + plain_n.to_string())
+  let after =
+    shape + "pub fn w(s : Shape, t : String) -> String { match s { Wide(x) | Small(x) => x.to_int().to_string(); _ => t.to_string() } }\n"
+  let after_at = lt_rule_lines("L_REDUNDANT_TO_STRING", [], after)
+  lt_assert(after_at == "2", "an arm after a skipped group still triggers: " + after_at)
+}
+
+///|
+test "lint: L_MAP_CONTAINS_THEN_GET stops before an argument passed through `#into`" {
+  // `take(b, m.get(1))`: converting `b` runs user code between the check and the read.
+  let src =
+    "struct Bag { data : Map[Int, Int] }\n" +
+    "#into\n" +
+    "fn Bag::to_int(self : Bag) -> Int { self.data.clear(); 0 }\n" +
+    "fn take(into a : Int, b : Option[Int]) -> Int { a + b.unwrap_or(-1) }\n" +
+    "fn take2(a : Option[Int], into b : Int) -> Int { b + a.unwrap_or(-1) }\n" +
+    "fn plain(a : Int, b : Option[Int]) -> Int { a + b.unwrap_or(-1) }\n" +
+    "struct C { n : Int }\n" +
+    "fn C::take(self : C, into a : Int, b : Int) -> Int { self.n + a + b }\n" +
+    "fn C::take2(self : C, a : Int, into b : Int) -> Int { self.n + a + b }\n" +
+    "fn C::plain(self : C, a : Int, b : Int) -> Int { self.n + a + b }\n" +
+    "pub fn f1(m : Map[Int, Int], b : Bag) -> Int { if m.contains(1) { take(b, m.get(1)) } else { 0 } }\n" +
+    "pub fn f2(m : Map[Int, Int], b : Bag, c : C) -> Int { if m.contains(1) { c.take(b, m[1]) } else { 0 } }\n" +
+    "pub fn f3(m : Map[Int, Int], b : Bag) -> Int { if m.contains(1) { take2(m.get(1), b) } else { 0 } }\n" +
+    "pub fn f4(m : Map[Int, Int], b : Bag, c : C) -> Int { if m.contains(1) { c.take2(m[1], b) } else { 0 } }\n" +
+    "pub fn f5(m : Map[Int, Int]) -> Int { if m.contains(1) { plain(1, m.get(1)) } else { 0 } }\n" +
+    "pub fn f6(m : Map[Int, Int], c : C) -> Int { if m.contains(1) { c.plain(1, m[1]) } else { 0 } }\n"
+  let at = lt_rule_lines("L_MAP_CONTAINS_THEN_GET", [], src)
+  lt_assert(at == "13,14,15,16", "a read before the conversion or with none triggers, one after it does not: " + at)
+}
+
+///|
+test "lint: L_MANUAL_SEARCH_LOOP C-style `for` and the negated search" {
+  let src =
+    "pub fn c1(xs : Array[Int], t : Int) -> Bool { for i = 0; i < xs.length(); i = i + 1 { if xs[i] == t { return true } }; false }\n" +
+    "pub fn c2(xs : Array[Int], t : Int) -> Bool { for i = 0; i < xs.length(); i += 1 { if t == xs[i] { return true } }; false }\n" +
+    "pub fn c3(xs : Array[Int], t : Int) -> Bool { for x in xs { if x == t { return false } }; true }\n" +
+    "pub fn c4(xs : Array[Int], t : Int) -> Bool { for i = 0; i < xs.length(); i += 1 { if xs[i] == t { return false } }; true }\n" +
+    "pub fn c5(s : String, p : String) -> Bool { if s.length() < p.length() { return false }; for i = 0; i < p.length(); i += 1 { if s[i] != p[i] { return false } }; true }\n" +
+    "pub fn c6(xs : Array[Int], t : Int) -> Bool { let n = xs.length(); let mut found = false; for i = 0; i < n; i += 1 { if xs[i] == t { found = true; break } }; found }\n" +
+    "pub fn d1(xs : Array[Int], t : Int) -> Bool { for i = 1; i < xs.length(); i += 1 { if xs[i] == t { return true } }; false }\n" +
+    "pub fn d2(xs : Array[Int], t : Int) -> Bool { for i = 0; i < xs.length(); i += 2 { if xs[i] == t { return true } }; false }\n" +
+    "pub fn d3(xs : Array[Int], t : Int) -> Bool { let n = xs.length(); for n = 0; n < n; n += 1 { if xs[n] == t { return true } }; false }\n" +
+    "pub fn d4(xs : Array[Int], t : Int) -> Bool { for x in xs { if x == t { return false } }; false }\n" +
+    "pub fn d5(xs : Array[Int], t : Int) -> Bool { for i = 0; i <= xs.length(); i += 1 { if xs[i] == t { return true } }; false }\n" +
+    "pub fn d6(s : String, p : String) -> Bool { let i = s.length(); if i < p.length() { return false }; for i = 0; i < p.length(); i += 1 { if s[i] != p[i] { return false } }; true }\n"
+  let ds = lt_rule_diags("L_MANUAL_SEARCH_LOOP", [], src)
+  let got : Array[String] = []
+  for d in ds {
+    let want = if d.message.contains("`!arr.contains(target)`") { "!" } else if d.message.contains("starts_with") { "s" } else { "" }
+    got.push(d.line.to_string() + want)
+  }
+  lt_assert(got.join(",") == "1,2,3!,4!,5s,6,12s", "C-style loops, the negated search, and nothing else: " + got.join(","))
+}
+
+///|
+test "lint: L_UNUSED_UNSAFE skips a block `|` patterns binding names share" {
+  // `x.read()` needs `unsafe` on `A` only: whichever pattern comes last, the checker reports the
+  // block for `B`, and `--fix` would drop the `unsafe` that `A` needs.
+  let src =
+    "struct R { n : Int }\n" +
+    "unsafe fn R::read(self : R) -> Int { self.n }\n" +
+    "struct S { n : Int }\n" +
+    "fn S::read(self : S) -> Int { self.n }\n" +
+    "enum E { A(R); B(S); C(Int) }\n" +
+    "pub fn f1(e : E) -> Int { match e { A(x) | B(x) => unsafe { x.read() }; C(y) => y } }\n" +
+    "pub fn f2(e : E) -> Int { match e { B(x) | A(x) => unsafe { x.read() }; C(y) => y } }\n" +
+    "pub fn f3(e : E) -> Bool { match e { A(x) | B(x) if unsafe { x.read() } > 0 => true; _ => false } }\n" +
+    "pub fn f4(e : E) -> Int { match e { A(x) | B(x) => unsafe { x.read() }; C(y) => unsafe { y } } }\n" +
+    "pub fn f5(k : Int) -> Int { match k { 1 | 2 => unsafe { k }; _ => 0 } }\n"
+  let at = lt_rule_lines("L_UNUSED_UNSAFE", [], src)
+  lt_assert(at == "9,10", "only the arm after the group and the group binding no name trigger, once each: " + at)
+}
+
+///|
+test "lint: L_UNREACHABLE_CODE takes no `Never` from a body `|` patterns binding names share" {
+  // `x.go()` returns on `A` only: the `Never` the checker records for `B` says nothing about `A`,
+  // in the shared body or for the `match` around it.
+  let src =
+    "struct P { n : Int }\n" +
+    "fn P::go(self : P) -> Unit { () }\n" +
+    "struct Q { n : Int }\n" +
+    "fn Q::go(self : Q) -> Never { panic(self.n.to_string()) }\n" +
+    "enum E { A(P); B(Q) }\n" +
+    "pub fn f1(e : E) -> Int { match e { A(x) | B(x) => { x.go(); 1 } } }\n" +
+    "pub fn f2(e : E) -> Int { match e { B(x) | A(x) => { x.go(); 1 } } }\n" +
+    "pub fn f3(e : E) -> Int { match e { A(x) | B(x) => x.go() }; 1 }\n" +
+    "pub fn f4(e : E) -> Int { match e { B(x) | A(x) => x.go() }; 1 }\n" +
+    "pub fn g1(e : E) -> Int { match e { B(x) => { x.go(); 1 }; A(_) => 0 } }\n" +
+    "pub fn g2(e : E) -> Int { match e { A(x) | B(x) => { return x.n; 1 } } }\n"
+  let at = lt_rule_lines("L_UNREACHABLE_CODE", [], src)
+  lt_assert(at == "10,11", "only a pattern of its own and a `return` in the shared body trigger: " + at)
+}
+
+///|
+test "lint: L_MANUAL_SEARCH_LOOP reads a `false` flag in the target unless the loop writes it" {
+  let src =
+    "pub fn n1(xs : Array[Bool]) -> Bool { let mut t = false; for x in xs { if x == t { return false } }; true }\n" +
+    "pub fn n2(xs : Array[Bool]) -> Bool { let mut t = false; for x in xs { if x == t { return true } }; false }\n" +
+    "pub fn n3(xs : Array[Bool]) -> Bool { let mut found = false; for x in xs { if x == found { found = true; break } }; found }\n"
+  let got : Array[String] = []
+  for d in lt_rule_diags("L_MANUAL_SEARCH_LOOP", [], src) {
+    let want = if d.message.contains("`!arr.contains(target)`") { "!" } else { "" }
+    got.push(d.line.to_string() + want)
+  }
+  lt_assert(got.join(",") == "1!,2", "the returning searches trigger, `found = true; break` on its own flag does not: " + got.join(","))
+}
+
+///|
+test "lint: L_MAP_CONTAINS_THEN_GET follows named arguments in the order written" {
+  // `take(b=m.get(1), a=bag)` reads before converting `bag`; `take(a=bag, b=m.get(1))` after.
+  let src =
+    "struct Bag { data : Map[Int, Int] }\n" +
+    "#into\n" +
+    "fn Bag::to_int(self : Bag) -> Int { self.data.clear(); 0 }\n" +
+    "fn take(into a~ : Int, b~ : Option[Int]) -> Int { a + b.unwrap_or(-1) }\n" +
+    "struct C { n : Int }\n" +
+    "fn C::take(self : C, into a~ : Int, b~ : Int) -> Int { self.n + a + b }\n" +
+    "pub fn f1(m : Map[Int, Int], bag : Bag) -> Int { if m.contains(1) { take(b=m.get(1), a=bag) } else { 0 } }\n" +
+    "pub fn f2(m : Map[Int, Int], bag : Bag) -> Int { if m.contains(1) { take(a=bag, b=m.get(1)) } else { 0 } }\n" +
+    "pub fn f3(m : Map[Int, Int], bag : Bag, c : C) -> Int { if m.contains(1) { c.take(b=m[1], a=bag) } else { 0 } }\n" +
+    "pub fn f4(m : Map[Int, Int], bag : Bag, c : C) -> Int { if m.contains(1) { c.take(a=bag, b=m[1]) } else { 0 } }\n"
+  let at = lt_rule_lines("L_MAP_CONTAINS_THEN_GET", [], src)
+  lt_assert(at == "7,9", "a read written before the converted argument triggers, one after it does not: " + at)
+}
+
+///|
+test "lint: a nested `match` restores what an inner `|` group binding names turned off" {
+  // After the inner group, the rest of the outer arm and the outer arms after it are checked as usual.
+  let shapes =
+    "enum Shape { Wide(Int64); Small(Int) }\n" +
+    "pub fn f(k : Int, s : Shape, t : String) -> String {\n" +
+    "  match k {\n" +
+    "    1 => {\n" +
+    "      let a = match s { Wide(x) | Small(x) => x.to_int().to_string() }\n" +
+    "      a + t.to_string()\n" +
+    "    }\n" +
+    "    _ => t.to_string()\n" +
+    "  }\n" +
+    "}\n"
+  let shapes_at = lt_rule_lines("L_REDUNDANT_TO_STRING", [], shapes)
+  lt_assert(shapes_at == "6,8", "type-dependent rules resume after the inner group: " + shapes_at)
+  let reads =
+    "struct R { n : Int }\n" +
+    "unsafe fn R::read(self : R) -> Int { self.n }\n" +
+    "struct S { n : Int }\n" +
+    "fn S::read(self : S) -> Int { self.n }\n" +
+    "enum E { A(R); B(S); C(Int) }\n" +
+    "pub fn g(k : Int, e : E) -> Int {\n" +
+    "  match k {\n" +
+    "    1 => {\n" +
+    "      let a = match e { A(x) | B(x) => unsafe { x.read() }; C(y) => y }\n" +
+    "      unsafe { a + k }\n" +
+    "    }\n" +
+    "    _ => unsafe { k }\n" +
+    "  }\n" +
+    "}\n"
+  let reads_at = lt_rule_lines("L_UNUSED_UNSAFE", [], reads)
+  lt_assert(reads_at == "10,12", "unused `unsafe` is reported again after the inner group: " + reads_at)
+  let stops =
+    "struct P { n : Int }\n" +
+    "fn P::go(self : P) -> Unit { () }\n" +
+    "struct Q { n : Int }\n" +
+    "fn Q::go(self : Q) -> Never { panic(self.n.to_string()) }\n" +
+    "enum E { A(P); B(Q) }\n" +
+    "pub fn h(k : Int, e : E) -> Int {\n" +
+    "  match k {\n" +
+    "    1 => {\n" +
+    "      match e { A(x) | B(x) => x.go() }\n" +
+    "      panic(k.to_string())\n" +
+    "      k\n" +
+    "    }\n" +
+    "    _ => { panic(k.to_string()); 0 }\n" +
+    "  }\n" +
+    "}\n"
+  let stops_at = lt_rule_lines("L_UNREACHABLE_CODE", [], stops)
+  lt_assert(stops_at == "11,13", "a `Never` call counts again after the inner group: " + stops_at)
+}
