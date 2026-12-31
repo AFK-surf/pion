@@ -70,7 +70,7 @@ python3 -S - "$VER_TEXT" "$VER_JSON" <<'PYEOF'
 import json, sys
 ver_text, ver_json = sys.argv[1], sys.argv[2]
 d = json.loads(ver_json)
-assert d.get("version") == "0.4.5", f"bad version: {d}"
+assert d.get("version") == "0.4.6", f"bad version: {d}"
 assert isinstance(d.get("target"), str) and len(d["target"]) > 0, f"bad target: {d}"
 abi = d.get("abi_rev")
 assert isinstance(abi, str) and abi.startswith("pionc-v"), f"bad abi_rev: {d}"
