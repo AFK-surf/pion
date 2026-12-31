@@ -4124,7 +4124,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Nothing is cached: every run translates again.
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 41 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
+- Built-in independent linter enforcing 42 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
@@ -4262,7 +4262,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Both branches empty is left to `L_IDENTICAL_BRANCHES`.
   - `L_IDENTICAL_BRANCHES` (no edit): (a) `if c { A } else { A }` with structurally identical branches ignoring spans (exempt when `c` binds a non-`_` variable via `is` or when a branch contains a closure, whose physical identity differs per evaluation;
     impure or trapping conditions advise keeping condition evaluation for its side effects or potential trap), or (b) a duplicate pure side-effect-free condition in an `if`/`else if` chain.
-  - `L_SELF_COMPARISON` (no edit): `e op e` (`==`, `!=`, `<=`, `>=`, `<`, `>`, `&&`, `||`) where `e` is pure and side-effect-free and both sides are structurally identical ignoring spans (non-logical operators apply only to built-in primitive or `String` types), or a duplicate literal comparison (`x == L` in an `||` chain, `x != L` in an `&&` chain) on a pure non-float primitive or `String` subject (resetting at impure or binding terms).
+  - `L_SELF_COMPARISON` (no edit): `e op e` (`==`, `!=`, `<=`, `>=`, `<`, `>`, `&&`, `||`) where `e` is pure and side-effect-free and both sides are structurally identical ignoring spans (non-logical operators apply only to built-in primitive or `String` types), or a duplicate literal comparison (`x == L` in an `||` chain, `x != L` in an `&&` chain) on a pure non-float primitive or `String` subject (resetting at impure or binding terms;
+    `Byte` and `Char` literals compare by decoded value while preserving type distinction).
     Exempts `==` and `!=` on `Float`/`Double` (IEEE-754 NaN checks), and exempts comparison operators (`==`, `!=`, `<`, `<=`, `>`, `>=`) inside `test`/`bench` blocks and `*_test.pion` files (`&&` and `||`, including duplicate literal chains, remain reported).
   - `L_MATCH_IS_PREDICATE` (`"machine"` edit when comment-free): 2-arm unguarded `match` on built-in `Option[T]` or `Result[T, E]` returning opposite `Bool` literals and binding no used variables;
     simplifies to `e.is_some()`, `e.is_none()`, `e.is_ok()`, or `e.is_err()`.
@@ -4287,7 +4288,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_PUSH_LOOP_EXTEND` (`"machine"` edit when comment-free and either `src` is pure side-effect-free or `dst` is an immutable local variable not mentioned in `src`): `for x in src { dst.push(x) }` with no used index variable, `src` strictly `Array[T]` (never `FixedArray` or `ImmArray`), `dst` a pure non-`#thread_local` `Array[T]` path distinct from `x` and `src`'s root, and a single `dst.push(x)` body statement;
     simplifies to `dst.extend(src)`.
   - `L_INDEX_OF_CONTAINS` (`"machine"` edit on direct token chain when comment-free;
-    parenthesized forms such as `(s.index_of(sub)) >= 0`, `0 <= (s.index_of(sub))`, or `(arr.index_of(x)).is_some()` are diagnostic-only with no `"machine"` edit): (a) `s.index_of(sub) >= 0`, `!= -1`, `> -1`, `< 0`, `== -1`, `<= -1` (and flipped forms) on checked `String` simplify to `s.contains(sub)` / `!s.contains(sub)`;
+    parenthesized forms such as `(s.index_of(sub)) >= 0`, `0 <= (s.index_of(sub))`, or `(arr.index_of(x)).is_some()` are diagnostic-only with no `"machine"` edit): (a) `s.index_of(sub) >= 0`, `!= -1`, `> -1`, `< 0`, `== -1`, `<= -1` (and flipped forms) on checked `String` simplify to `s.contains(sub)` / `!s.contains(sub)`, and `s.index_of(sub) == 0` / `!= 0` (and flipped forms) simplify to `s.starts_with(sub)` / `!s.starts_with(sub)`;
     (b) `arr.index_of(x).is_some()` / `.is_none()`, `is Some(_)` / `is None`, or `== None` / `!= None` (either operand order, built-in/qualified/dot-variant `None`, no bindings or value patterns) on checked `Array`, `FixedArray`, or `ImmArray` simplify to `arr.contains(x)` / `!arr.contains(x)`.
   - `L_MAP_CONTAINS_THEN_GET` (no edit): `if m.contains(k) { ... m.get(k) / m[k] ... }` or `if !m.contains(k) { ... } else { ... m.get(k) / m[k] ... }` on checked `Map[K, V]` with pure path `m` and pure path or literal `k`, reported only when `m.get(k)` or `m[k]` (reads only, never `m[k] = v`) is reached along a provably pure, alias-free, unshadowed prefix (stopping at any unknown call, write, `m` escape, short-circuit `&&`/`||` right-hand side, branch/match body, guard, loop, or rebinding);
     use `if m.get(k) is Some(v) { ... }` or `match m.get(k) { ... }`.
@@ -4303,11 +4304,12 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_IF_ELSE_LITERAL_CHAIN` (no edit): flags `>= 5` consecutive direct `if` / `else if` branches — or adjacent diverging `if` statements (unconditionally exiting via `return`/`break`/`continue`, diverging block, two-branch `if`/`else`, or non-empty `match`, never loops) optionally ending in a matching `if`/`else if` chain — comparing the same pure non-`#thread_local` identifier or field path (or the same `2..=3` distinct subjects combined with `&&`, order-independent, once per branch, including `||` combinations of tuples over the same subject set) against compile-time literals (including `||` combinations) whose checked types are `match`-supported.
     Supported types are `Int`, `Int64`, `UInt`, `UInt64`, `Int8`, `Char`, and `String` (excluding `Byte`, `Float`, `Double`, `Bool`, `StrView`, custom `Eq`, named constants, `EPath`, `EIndex`, calls, `!=`, ranges, and `else { if ... }`).
     Applies to all files including `*_test.pion` and `test`/`bench` blocks; rewrite as `match` (or `match (a, b)` / `match (a, b, c)`).
+  - `L_DUP_LITERAL_PREDICATE` (no edit): flags a maximal pure `||` string-equality chain on one non-`#thread_local` `String` path matching a same-package non-test 1-parameter `(String) -> Bool` pure predicate (`||` chain or single-subject `match`) with `>= 6` distinct string literals, skipping self, `test` blocks, shadowed predicate names, and cross-file standalone predicate definitions (while still flagging same-file duplicates and inline copies).
   - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
     - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
       `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
-  - Executable `before`/`after` examples for all 41 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 42 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 #### 5.6.1 Unsafe migration and audit
 

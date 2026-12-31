@@ -1732,7 +1732,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 41 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 42 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -2548,7 +2548,7 @@ pub fn append_all(dst : Array[Int], src : Array[Int]) -> Unit {
 
 ### L_INDEX_OF_CONTAINS
 
-Use `.contains(...)` instead of `index_of` membership checks.
+Use `.contains(...)` / `.starts_with(...)` instead of `index_of` checks.
 
 ```pion before
 pub fn has_comma(s : String) -> Bool {
@@ -2676,9 +2676,31 @@ pub fn code_name(c : Int) -> String {
 }
 ```
 
+### L_DUP_LITERAL_PREDICATE
+
+Call the existing same-package string-set predicate instead of 6+ `||` literals.
+
+```pion before
+fn is_store(op : String) -> Bool {
+  op == "storel" || op == "storew" || op == "storeh" || op == "storeb" || op == "stores" || op == "stored"
+}
+pub fn emit(op : String) -> Int {
+  if op == "storel" || op == "storew" || op == "storeh" || op == "storeb" || op == "stores" || op == "stored" { 1 } else { 0 }
+}
+```
+
+```pion after
+fn is_store(op : String) -> Bool {
+  op == "storel" || op == "storew" || op == "storeh" || op == "storeb" || op == "stores" || op == "stored"
+}
+pub fn emit(op : String) -> Int {
+  if is_store(op) { 1 } else { 0 }
+}
+```
+
 ### L_DEBUG_ASSERT_IN_TEST
 
-Opt-in (`--rule L_DEBUG_ASSERT_IN_TEST`): `debug_assert` in a test block or `*_test.pion` helper is silently stripped in `--release`. Replace it with `assert` so checks run in both dev and release builds.
+Opt-in (`--rule L_DEBUG_ASSERT_IN_TEST`): `debug_assert` in tests is stripped in `--release`; use `assert` so checks always run.
 
 This rule is disabled by default and runs only when explicitly passed via `pionc lint --rule L_DEBUG_ASSERT_IN_TEST`. Ordinary production functions outside `*_test.pion` and `bench` blocks are not reported. Nested `debug_assert` calls inside `cond` or `msg` are reported as well. Because switching from `debug_assert` to `assert` intentionally changes `--release` execution and switches message evaluation from eager to lazy, this rule is diagnostic-only and never emits `"machine"` edits; `pionc lint --fix --rule L_DEBUG_ASSERT_IN_TEST` leaves `debug_assert` sites untouched (while still applying `"machine"` edits from mandatory rules) so a person or agent can confirm `assert` is unshadowed and the behavior change is intended.
 

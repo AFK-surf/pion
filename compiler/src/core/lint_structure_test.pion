@@ -534,3 +534,57 @@ test "lint_structure: L_RAW_HEX_PUSH inline push_bytes and extend arrays" {
   "}\n"
   lt_assert(ls_test_codes(wide_hex).length() == 0, "non-byte hex constants > 0xFF must not trigger")
 }
+
+///|
+fn dlp_test_codes(files : Array[String], srcs : Array[String]) -> Array[Diagnostic] {
+  let ds = lint_source_files_with_imports("app", files, srcs, [], false)
+  let out : Array[Diagnostic] = []
+  for d in ds {
+    lt_assert(
+      !(d.code.length() >= 2 && str_code_at(d.code, 0) == 69 && str_code_at(d.code, 1) == 95),
+      "unexpected error in dup_lit_pred fixture: " + check_result_to_json(ds),
+    )
+    if d.code == "L_DUP_LITERAL_PREDICATE" { out.push(d) }
+  }
+  out
+}
+
+///|
+test "lint: L_DUP_LITERAL_PREDICATE" {
+  // Same-package inline duplicates (shuffled order, nested in &&), plus definition skipped.
+  let pos =
+  "fn is_store(op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n" +
+  "pub fn emit(op : String) -> Int { if op == \"stored\" || op == \"storeb\" || op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"stores\" { 1 } else { 0 } }\n" +
+  "pub fn check(op : String, ok : Bool) -> Bool { ok && (op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\") }\n"
+  let pds = dlp_test_codes(["a.pion"], [pos])
+  lt_assert(pds.length() == 2 && pds[0].line == 2 && pds[1].line == 3 && pds[0].edits.length() == 0, "expected 2 inline L_DUP_LITERAL_PREDICATE diags: " + check_result_to_json(pds))
+
+  // Same-file duplicate standalone predicate triggers on the second definition; match form also registers.
+  let same_file =
+  "fn is_store(op : String) -> Bool { match op { \"storel\" | \"storew\" | \"storeh\" | \"storeb\" | \"stores\" | \"stored\" => true; _ => false } }\n" +
+  "fn is_store_dup(op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n"
+  let sfds = dlp_test_codes(["a.pion"], [same_file])
+  lt_assert(sfds.length() == 1 && sfds[0].line == 2, "expected same-file dup pred diag on line 2: " + check_result_to_json(sfds))
+
+  // Cross-file standalone predicate definitions (e.g. TV-TCB) are exempt.
+  let tv_a = "fn is_store(op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n"
+  let tv_b = "fn tv_is_store(op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n"
+  lt_assert(dlp_test_codes(["a.pion", "tv.pion"], [tv_a, tv_b]).length() == 0, "cross-file standalone predicates must be exempt")
+
+  // Cross-file inline copy inside a non-predicate body MUST still trigger.
+  let inline_b = "pub fn use_op(op : String) -> Int { if op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" { 1 } else { 0 } }\n"
+  let cbds = dlp_test_codes(["a.pion", "b.pion"], [tv_a, inline_b])
+  lt_assert(cbds.length() == 1 && cbds[0].file == "b.pion", "cross-file inline copy must trigger: " + check_result_to_json(cbds))
+
+  // Negatives: <6 literals, superset, different set, impure call subject, shadowed predicate name.
+  let negs =
+  "fn short_p(op : String) -> Bool { op == \"a\" || op == \"b\" || op == \"c\" || op == \"d\" || op == \"e\" }\n" +
+  "pub fn u_short(op : String) -> Bool { op == \"a\" || op == \"b\" || op == \"c\" || op == \"d\" || op == \"e\" }\n" +
+  "fn is_store(op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" }\n" +
+  "pub fn u_super(op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\" || op == \"extra\" }\n" +
+  "pub fn u_diff(op : String) -> Bool { op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"other\" }\n" +
+  "fn rd() -> String { \"\" }\n" +
+  "pub fn u_call() -> Bool { rd() == \"storel\" || rd() == \"storew\" || rd() == \"storeh\" || rd() == \"storeb\" || rd() == \"stores\" || rd() == \"stored\" }\n" +
+  "pub fn u_shadow(op : String, is_store : Bool) -> Bool { is_store && (op == \"storel\" || op == \"storew\" || op == \"storeh\" || op == \"storeb\" || op == \"stores\" || op == \"stored\") }\n"
+  lt_assert(dlp_test_codes(["n.pion"], [negs]).length() == 0, "negative L_DUP_LITERAL_PREDICATE cases must not trigger")
+}

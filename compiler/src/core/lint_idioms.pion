@@ -1127,7 +1127,7 @@ fn li_lit_dup_key(ty : Ty, e : Expr) -> Option[String] {
     Some(bits) => return Some("N:" + li_mask_int_bits(ty, bits).to_string())
     None => ()
   }
-  match e { EBool(b, _) => Some("B:" + b.to_string()); EByte(r, _) => Some("Y:" + r); EChar(r, _) => Some("C:" + r); EString(r, _) => Some("S:" + r); _ => None }
+  match e { EBool(b, _) => Some("B:" + b.to_string()); EByte(r, _) => Some("Y:" + (qbe_parse_char_lit(r) & 255).to_string()); EChar(r, _) => Some("C:" + qbe_parse_char_lit(r).to_string()); EString(r, _) => Some("S:" + r); _ => None }
 }
 
 ///|
@@ -2229,7 +2229,7 @@ fn li_is_none_expr(ctx : IdiomCtx, e : Expr) -> Bool {
 }
 
 ///|
-fn li_opt_presence_edits(ctx : IdiomCtx, e : Expr, recv : Expr, old_m : String, gsp : Span, op_tok : String, positive : Bool, is_left : Bool, in_postfix_base : Bool) -> Array[TextEdit] {
+fn li_opt_presence_edits(ctx : IdiomCtx, e : Expr, recv : Expr, old_m : String, gsp : Span, op_tok : String, positive : Bool, is_left : Bool, in_postfix_base : Bool, new_m : String) -> Array[TextEdit] {
   let edits : Array[TextEdit] = []
   match li_get_ft(ctx) {
     Some(ft) => {
@@ -2252,14 +2252,14 @@ fn li_opt_presence_edits(ctx : IdiomCtx, e : Expr, recv : Expr, old_m : String, 
               let rp_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[rp])
               let be_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[be])
               if !positive { let lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[wss]); edits.push(text_edit_replace(ft.path, lo.line, lo.col, lo.line, lo.col, if need_primary { "(!" } else { "!" }, "machine")) }
-              edits.push(li_make_replace(ft, g_name, g_name, "contains"))
+              edits.push(li_make_replace(ft, g_name, g_name, new_m))
               edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, be_end.line, be_end.col, if !positive && need_primary { ")" } else { "" }, "machine"))
             }
           } else if bs < wss && rp == be && !li_has_comment(ft, bs, wss) {
             let bs_lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[bs])
             let ws_lo = lint_offset_to_line_col(ft.line_offsets, ft.starts[wss])
             edits.push(text_edit_replace(ft.path, bs_lo.line, bs_lo.col, ws_lo.line, ws_lo.col, if !positive { if need_primary { "(!" } else { "!" } } else { "" }, "machine"))
-            edits.push(li_make_replace(ft, g_name, g_name, "contains"))
+            edits.push(li_make_replace(ft, g_name, g_name, new_m))
             if !positive && need_primary { let rp_end = lint_offset_to_line_col(ft.line_offsets, ft.ends[rp]); edits.push(text_edit_replace(ft.path, rp_end.line, rp_end.col, rp_end.line, rp_end.col, ")", "machine")) }
           }
         }
@@ -2279,7 +2279,7 @@ fn li_check_opt_presence_is(ctx : IdiomCtx, e : Expr, scrut : Expr, pat : Patter
   }
   match li_opt_presence_target(ctx, scrut) {
     Some((recv, old_m, gsp, code, lbl)) => {
-      let edits = li_opt_presence_edits(ctx, e, recv, old_m, gsp, "is", positive, true, in_postfix_base)
+      let edits = li_opt_presence_edits(ctx, e, recv, old_m, gsp, "is", positive, true, in_postfix_base, "contains")
       let want = (if positive { "" } else { "!" }) + (if code == "L_MAP_GET_IS_SOME" { "m.contains(k)" } else { "arr.contains(x)" })
       li_emit_edits(ctx, sp, code, "`" + lbl + " is ...` can use `contains`", want, lbl + " is ...", "replace with `" + want + "`", edits)
     }
@@ -2296,7 +2296,7 @@ fn li_check_opt_presence_cmp(ctx : IdiomCtx, e : Expr, op : String, lhs : Expr, 
   match target_opt {
     Some((recv, old_m, gsp, code, lbl)) => {
       let positive = op == "!="
-      let edits = li_opt_presence_edits(ctx, e, recv, old_m, gsp, op, positive, is_left, in_postfix_base)
+      let edits = li_opt_presence_edits(ctx, e, recv, old_m, gsp, op, positive, is_left, in_postfix_base, "contains")
       let want = (if positive { "" } else { "!" }) + (if code == "L_MAP_GET_IS_SOME" { "m.contains(k)" } else { "arr.contains(x)" })
       li_emit_edits(ctx, sp, code, "`" + lbl + " " + op + " None` can use `contains`", want, lbl + " " + op + " None", "replace with `" + want + "`", edits)
     }
@@ -2313,16 +2313,16 @@ fn li_check_index_of_cmp(ctx : IdiomCtx, e : Expr, op : String, lhs : Expr, rhs 
     match li_int_lit_val(lit) { Some(v) => (rhs, v, false); None => return false }
     _ => return false
   }
-  let positive = if is_left {
-    if op == ">=" && lit_v == 0 { 1 } else if (op == "!=" || op == ">") && lit_v == -1 { 1 } else if op == "<" && lit_v == 0 { 0 } else if (op == "==" || op == "<=") && lit_v == -1 { 0 } else { -1 }
+  let (positive, new_m) = if is_left {
+    match (op, lit_v) { (">=", 0) | ("!=", -1) | (">", -1) => (1, "contains"); ("<", 0) | ("==", -1) | ("<=", -1) => (0, "contains"); ("==", 0) => (1, "starts_with"); ("!=", 0) => (0, "starts_with"); _ => (-1, "") }
   } else {
-    if op == "<=" && lit_v == 0 { 1 } else if (op == "!=" || op == "<") && lit_v == -1 { 1 } else if op == ">" && lit_v == 0 { 0 } else if (op == "==" || op == ">=") && lit_v == -1 { 0 } else { -1 }
+    match (op, lit_v) { ("<=", 0) | ("!=", -1) | ("<", -1) => (1, "contains"); (">", 0) | ("==", -1) | (">=", -1) => (0, "contains"); ("==", 0) => (1, "starts_with"); ("!=", 0) => (0, "starts_with"); _ => (-1, "") }
   }
   if positive < 0 { return false }
   let (s_expr, isp) = match call_e { EMethodCall(s, "index_of", _, s_sp) => (s, s_sp); _ => return false }
-  let edits = li_opt_presence_edits(ctx, e, s_expr, "index_of", isp, op, positive == 1, is_left, in_postfix_base)
-  let want = if positive == 1 { "s.contains(sub)" } else { "!s.contains(sub)" }
-  li_emit_edits(ctx, sp, "L_INDEX_OF_CONTAINS", "membership test via `index_of` can use `contains`", want, "index_of(...) " + op + " " + lit_v.to_string(), "replace with `" + want + "`", edits)
+  let edits = li_opt_presence_edits(ctx, e, s_expr, "index_of", isp, op, positive == 1, is_left, in_postfix_base, new_m)
+  let want = (if positive == 1 { "" } else { "!" }) + "s." + new_m + "(sub)"
+  li_emit_edits(ctx, sp, "L_INDEX_OF_CONTAINS", (if new_m == "starts_with" { "prefix" } else { "membership" }) + " test via `index_of` can use `" + new_m + "`", want, "index_of(...) " + op + " " + lit_v.to_string(), "replace with `" + want + "`", edits)
   true
 }
 
