@@ -919,6 +919,7 @@ def cmd_save() -> int:
                 reason = f"only {remaining}s of the {timeout_s}s job budget left (< save-reserve-s {reserve_s})"
     rekeyed_cas = cas_key != env_cas_key
     rekeyed_git = git_cache and git_key != env_git_key
+    cas_already_hit = (not reason) and (not rekeyed_cas) and (env("PION_SETUP_CAS_HIT") == "true")
     save_cas = not reason and (rekeyed_cas or env("PION_SETUP_CAS_HIT") != "true")
     save_git = git_cache and not reason and (rekeyed_git or env("PION_SETUP_GIT_HIT") != "true")
     if not reason and not (save_cas or save_git):
@@ -1016,6 +1017,11 @@ def cmd_save() -> int:
             ("skip-reason", reason),
         ],
     )
+    if truthy(inp("require-save", "false")) and not save_cas:
+        if cas_already_hit:
+            log(f"setup-pion: require-save=true satisfied by exact CAS hit ({cas_key})")
+        else:
+            raise SetupError(f"require-save=true but CAS save was skipped: {reason or 'unknown reason'}")
     return 0
 
 
