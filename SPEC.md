@@ -4237,12 +4237,15 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     hoist above the loop and call `reset()`/`clear()` per iteration (`Bytes`, constant trip-count loops, escaping/captured buffers, `return`/`break` paths, and write-only/read-only buffers are exempt).
   - `L_SILENT_TRY_DISCARD` (no edit): a `match` on a `Result` or a `#try` enum with two or more unguarded arms discarding the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and having all-empty bodies (`()` or `{}`), silently swallowing errors;
     handle `Err(e)` explicitly or write `let _ = r` / `r |> ignore`.
-  - `L_BOOL_COMPARISON` (`"machine"` edit when comment-free and the inner expression binds no non-`_` variable via `is`): `x == true`, `x == false`, `x != true`, `x != false` (or flipped) where the non-literal side has checked type `Bool`;
+  - `L_BOOL_COMPARISON` (`"machine"` edit when comment-free;
+    exempt when the inner expression binds a non-`_` variable via `is`): `x == true`, `x == false`, `x != true`, `x != false` (or flipped) where the non-literal side has checked type `Bool`;
     nested chains collapse in a single `--fix` pass (via disjoint wrapper edits) to `x` or `!x` (parenthesizing non-atomic operands).
     Both sides being `Bool` literals are left to `L_SELF_COMPARISON`.
     Here and in the other comment-free idiom rules below, any rewrite span containing a `#|` raw line string literal likewise emits no `"machine"` edit.
-  - `L_DOUBLE_NEGATION` (`"machine"` edit when comment-free and the inner expression binds no non-`_` variable via `is`): any run of two or more `!` operators (`!!...e`) on a checked `Bool` expression collapses in a single `--fix` pass (via disjoint wrapper edits) to `e` (even) or `!e` (odd).
-  - `L_REDUNDANT_IF_BOOL` (`"machine"` edit when comment-free and the condition binds no non-`_` variable via `is`): `if c { true } else { false }` simplifies to `c`, and `if c { false } else { true }` simplifies to `!c` (wrapping non-atomic conditions, including `EIs`, in `!(...)`).
+  - `L_DOUBLE_NEGATION` (`"machine"` edit when comment-free;
+    exempt when the inner expression binds a non-`_` variable via `is`): any run of two or more `!` operators (`!!...e`) on a checked `Bool` expression collapses in a single `--fix` pass (via disjoint wrapper edits) to `e` (even) or `!e` (odd).
+  - `L_REDUNDANT_IF_BOOL` (`"machine"` edit when comment-free;
+    exempt when the condition binds a non-`_` variable via `is`): `if c { true } else { false }` simplifies to `c`, and `if c { false } else { true }` simplifies to `!c` (wrapping non-atomic conditions, including `EIs`, in `!(...)`).
     `if let` expressions and identical boolean branches (left to `L_IDENTICAL_BRANCHES`) are exempt.
   - `L_EMPTY_ELSE` (`"machine"` edit when comment-free): statement-position (`Unit`) `if c { ... } else {}` with a non-empty `then` branch drops the empty `else {}`.
     Both branches empty is left to `L_IDENTICAL_BRANCHES`.

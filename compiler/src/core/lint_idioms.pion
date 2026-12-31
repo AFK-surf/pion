@@ -26,6 +26,7 @@ struct IdiomCtx {
   has_target_rules : Bool
   in_test_file : Bool
   mut in_test_block : Bool
+  mut allow_multi_stmt : Bool
   ret_stack : Array[Option[Ty]]
   scopes : Array[Map[String, Bool]]
   mut ft_opt : Option[QtFileTokens]
@@ -344,6 +345,7 @@ fn li_stmts_as_bool_lit(ss : Array[Stmt]) -> Option[Bool] {
 fn li_expr_is_pure_lit(e : Expr) -> Bool {
   match e {
     EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) => true
+    EUnary("-", inner, _) => match inner { EInt(_, _) | EInt64(_, _) | EDouble(_, _) | EFloat(_, _) => true; _ => false }
     EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) => true
     _ => false
   }
@@ -818,50 +820,48 @@ fn li_check_bool_simplify(ctx : IdiomCtx, e : Expr, sp : Span, in_postfix_base :
       _ => break
     }
   }
-  if !stepped { return None }
+  if !stepped || li_cond_binds_ident(cur) { return None }
   let keep = !neg
   let mut child_in_postfix = false
   let edits : Array[TextEdit] = []
-  if !li_cond_binds_ident(cur) {
-    match li_get_ft(ctx) {
-      Some(ft) => {
-        let (os, oe, _) = qt_expr_tok_range(ft, e)
-        let (xs, xe, _) = qt_expr_tok_range(ft, cur)
-        let (wos, woe) = if code == "L_BOOL_COMPARISON" { qt_wrap_parens(ft, os, oe) } else { (os, oe) }
-        let (wxs, wxe) = qt_wrap_parens(ft, xs, xe)
-        if li_range_valid(ft, wos, woe) && li_range_valid(ft, wxs, wxe) && os <= wxs && wxe <= oe && !li_has_comment(ft, wos, woe) {
-          let (pos, poe) = qt_wrap_parens(ft, os, oe)
-          let need_primary = in_postfix_base && !(pos < os && poe > oe)
-          let already_paren = wxs < xs && wxe > xe
-          let (p0, s0) = if keep {
-            let need_val_p = if need_primary { li_needs_parens_as_val(cur) } else { !(cur is EUnary("!", _, _)) && li_needs_parens_as_val(cur) }
-            if !already_paren && (need_val_p || li_range_has_top_level_pipe(ft, xs, xe)) { ("(", ")") } else { ("", "") }
-          } else {
-            let (p0_raw, s0_raw) = if !already_paren && (li_needs_parens_for_neg(cur) || li_range_has_top_level_pipe(ft, xs, xe)) { ("!(", ")") } else { ("!", "") }
-            if need_primary { ("(" + p0_raw, s0_raw + ")") } else { (p0_raw, s0_raw) }
-          }
-          let after_else = code == "L_REDUNDANT_IF_BOOL" && os > 0 && (ft.tokens[os - 1].kind is KwElse)
-          child_in_postfix = need_primary && keep && p0.length() == 0 && s0.length() == 0 && !after_else
-          let new_prefix = if after_else { "{ " + p0 } else { p0 }
-          let new_suffix = if after_else { s0 + " }" } else { s0 }
-          let os_off = ft.starts[os]
-          let wxs_off = ft.starts[wxs]
-          let wxe_off = ft.ends[wxe]
-          let oe_off = ft.ends[oe]
-          if os_off < wxs_off || new_prefix.length() > 0 {
-            let lo = lint_offset_to_line_col(ft.line_offsets, os_off)
-            let hi = lint_offset_to_line_col(ft.line_offsets, wxs_off)
-            edits.push(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, new_prefix, "machine"))
-          }
-          if wxe_off < oe_off || new_suffix.length() > 0 {
-            let lo = lint_offset_to_line_col(ft.line_offsets, wxe_off)
-            let hi = lint_offset_to_line_col(ft.line_offsets, oe_off)
-            edits.push(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, new_suffix, "machine"))
-          }
+  match li_get_ft(ctx) {
+    Some(ft) => {
+      let (os, oe, _) = qt_expr_tok_range(ft, e)
+      let (xs, xe, _) = qt_expr_tok_range(ft, cur)
+      let (wos, woe) = if code == "L_BOOL_COMPARISON" { qt_wrap_parens(ft, os, oe) } else { (os, oe) }
+      let (wxs, wxe) = qt_wrap_parens(ft, xs, xe)
+      if li_range_valid(ft, wos, woe) && li_range_valid(ft, wxs, wxe) && os <= wxs && wxe <= oe && !li_has_comment(ft, wos, woe) {
+        let (pos, poe) = qt_wrap_parens(ft, os, oe)
+        let need_primary = in_postfix_base && !(pos < os && poe > oe)
+        let already_paren = wxs < xs && wxe > xe
+        let (p0, s0) = if keep {
+          let need_val_p = if need_primary { li_needs_parens_as_val(cur) } else { !(cur is EUnary("!", _, _)) && li_needs_parens_as_val(cur) }
+          if !already_paren && (need_val_p || li_range_has_top_level_pipe(ft, xs, xe)) { ("(", ")") } else { ("", "") }
+        } else {
+          let (p0_raw, s0_raw) = if !already_paren && (li_needs_parens_for_neg(cur) || li_range_has_top_level_pipe(ft, xs, xe)) { ("!(", ")") } else { ("!", "") }
+          if need_primary { ("(" + p0_raw, s0_raw + ")") } else { (p0_raw, s0_raw) }
+        }
+        let after_else = code == "L_REDUNDANT_IF_BOOL" && os > 0 && (ft.tokens[os - 1].kind is KwElse)
+        child_in_postfix = need_primary && keep && p0.length() == 0 && s0.length() == 0 && !after_else
+        let new_prefix = if after_else { "{ " + p0 } else { p0 }
+        let new_suffix = if after_else { s0 + " }" } else { s0 }
+        let os_off = ft.starts[os]
+        let wxs_off = ft.starts[wxs]
+        let wxe_off = ft.ends[wxe]
+        let oe_off = ft.ends[oe]
+        if os_off < wxs_off || new_prefix.length() > 0 {
+          let lo = lint_offset_to_line_col(ft.line_offsets, os_off)
+          let hi = lint_offset_to_line_col(ft.line_offsets, wxs_off)
+          edits.push(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, new_prefix, "machine"))
+        }
+        if wxe_off < oe_off || new_suffix.length() > 0 {
+          let lo = lint_offset_to_line_col(ft.line_offsets, wxe_off)
+          let hi = lint_offset_to_line_col(ft.line_offsets, oe_off)
+          edits.push(text_edit_replace(ft.path, lo.line, lo.col, hi.line, hi.col, new_suffix, "machine"))
         }
       }
-      None => ()
     }
+    None => ()
   }
   if code == "L_BOOL_COMPARISON" {
     li_emit_edits(
@@ -1090,7 +1090,12 @@ fn li_check_self_cmp(ctx : IdiomCtx, op : String, lhs : Expr, rhs : Expr, sp : S
 }
 
 ///|
-fn li_norm_int_key(pfx : String, raw : String, neg : Bool) -> String {
+fn li_parse_int_bits(e : Expr) -> Option[UInt64] {
+  let (raw, neg) = match e {
+    EInt(r, _) | EInt64(r, _) | EUInt(r, _) | EUInt64(r, _) => (r, false)
+    EUnary("-", inner, _) => match inner { EInt(r, _) | EInt64(r, _) | EUInt(r, _) | EUInt64(r, _) => (r, true); _ => return None }
+    _ => return None
+  }
   let mut n = raw.length()
   while n > 0 { let t = raw.code_unit_at(n - 1); if t == 85 || t == 76 || t == 117 || t == 108 { n = n - 1 } else { break } }
   let mut i = 0; let mut is_neg = neg
@@ -1099,35 +1104,30 @@ fn li_norm_int_key(pfx : String, raw : String, neg : Bool) -> String {
     let b = raw.code_unit_at(i + 1)
     if b == 120 || b == 88 { (16UL, i + 2) } else if b == 98 || b == 66 { (2UL, i + 2) } else if b == 111 || b == 79 { (8UL, i + 2) } else { (10UL, i) }
   } else { (10UL, i) }
-  let mut v : UInt64 = 0UL; let mut ok = false
-  let mut j = st
+  let mut v : UInt64 = 0UL; let mut ok = false; let mut j = st
   while j < n {
     let c = raw.code_unit_at(j); j = j + 1
     if c == 95 { continue }
-    let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return pfx + (if is_neg { "-" } else { "" }) + raw }
+    let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return None }
     let du = d.to_int64().to_uint64()
-    if du >= base || (18446744073709551615UL - du) / base < v { return pfx + (if is_neg { "-" } else { "" }) + raw }
+    if du >= base || (18446744073709551615UL - du) / base < v { return None }
     v = v * base + du; ok = true
   }
-  if !ok { pfx + (if is_neg { "-" } else { "" }) + raw }
-  else { pfx + (if is_neg && v != 0UL { "-" } else { "" }) + v.to_string() }
+  if !ok { None } else if is_neg { Some(0UL - v) } else { Some(v) }
 }
 
 ///|
-fn li_lit_dup_key(e : Expr) -> Option[String] {
-  match e {
-    EInt(r, _) => Some(li_norm_int_key("I:", r, false))
-    EUnary("-", EInt(r, _), _) => Some(li_norm_int_key("I:", r, true))
-    EInt64(r, _) => Some(li_norm_int_key("L:", r, false))
-    EUnary("-", EInt64(r, _), _) => Some(li_norm_int_key("L:", r, true))
-    EUInt(r, _) => Some(li_norm_int_key("U:", r, false))
-    EUInt64(r, _) => Some(li_norm_int_key("UL:", r, false))
-    EBool(b, _) => Some("B:" + b.to_string())
-    EByte(r, _) => Some("Y:" + r)
-    EChar(r, _) => Some("C:" + r)
-    EString(r, _) => Some("S:" + r)
-    _ => None
+fn li_mask_int_bits(ty : Ty, bits : UInt64) -> UInt64 {
+  match ty { TInt | TUInt => bits & 0xFFFF_FFFFUL; TInt8 | TByte => bits & 0xFFUL; _ => bits }
+}
+
+///|
+fn li_lit_dup_key(ty : Ty, e : Expr) -> Option[String] {
+  match li_parse_int_bits(e) {
+    Some(bits) => return Some("N:" + li_mask_int_bits(ty, bits).to_string())
+    None => ()
   }
+  match e { EBool(b, _) => Some("B:" + b.to_string()); EByte(r, _) => Some("Y:" + r); EChar(r, _) => Some("C:" + r); EString(r, _) => Some("S:" + r); _ => None }
 }
 
 ///|
@@ -1156,17 +1156,15 @@ fn li_flatten_logic_terms(
 fn li_dup_cmp_pair(ctx : IdiomCtx, cmp_op : String, term : Expr) -> Option[(Expr, String, Span)] {
   match term {
     EBinary(bop, l, r, sp) if bop == cmp_op => {
-      let lk = li_lit_dup_key(l)
-      let rk = li_lit_dup_key(r)
-      let (subj, lkey) = match (lk, rk) {
-        (None, Some(k)) => (l, k)
-        (Some(k), None) => (r, k)
+      let (subj, lit) = match (li_lit_dup_key(TInt, l), li_lit_dup_key(TInt, r)) {
+        (None, Some(_)) => (l, r)
+        (Some(_), None) => (r, l)
         _ => return None
       }
       if !li_expr_is_pure_no_call(ctx, subj) { return None }
       match li_expr_ty(ctx, subj) {
         Some(t) if (li_is_prim_val_ty(t) && !(t is TFloat) && !(t is TDouble)) || (t is TString) =>
-        Some((subj, lkey, sp))
+        match li_lit_dup_key(t, lit) { Some(k) => Some((subj, k, sp)); None => None }
         _ => None
       }
     }
@@ -1980,7 +1978,7 @@ fn li_check_sb_write_alloc(
         _ => li_sb_split_arg_safe(ctx, parts[0], sb_root_s)
       }
       let mut edit : Option[TextEdit] = None
-      if is_stmt_expr && all_tail_safe && sb_head_ok && li_is_pure_path(sb) {
+      if is_stmt_expr && ctx.allow_multi_stmt && all_tail_safe && sb_head_ok && li_is_pure_path(sb) {
         match li_get_ft(ctx) {
           Some(ft) => {
             let (cs, ce, _) = qt_expr_tok_range(ft, e)
@@ -2217,11 +2215,9 @@ fn li_check_push_loop_extend(
 
 ///|
 fn li_int_lit_val(e : Expr) -> Option[Int] {
-  match e {
-    EInt("0", _) => Some(0)
-    EInt("-1", _) => Some(-1)
-    EUnary("-", EInt("1", _), _) => Some(-1)
-    _ => None
+  match li_parse_int_bits(e) {
+    Some(v) => match v & 0xFFFF_FFFFUL { 0UL => Some(0); 0xFFFF_FFFFUL => Some(-1); _ => None }
+    None => None
   }
 }
 
@@ -2654,6 +2650,7 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
 
 ///|
 fn li_walk_stmts(ctx : IdiomCtx, ss : Array[Stmt], allow_multi_stmt~ : Bool = true) -> Unit {
+  let prev_multi = ctx.allow_multi_stmt; ctx.allow_multi_stmt = allow_multi_stmt
   for s in ss {
     match s {
       SSkipped(_) => panic(BODY_LEFT_OUT)
@@ -2672,10 +2669,11 @@ fn li_walk_stmts(ctx : IdiomCtx, ss : Array[Stmt], allow_multi_stmt~ : Bool = tr
       SForIn(k, v, it, bd, sp) => { li_check_push_loop_extend(ctx, k, v, it, bd, sp); li_walk_expr(ctx, it, false, false); li_push_scope(ctx); li_bind(ctx, k, false); li_bind(ctx, v, false); li_walk_stmts(ctx, bd); li_pop_scope(ctx) }
       SReturn(Some(e), _) => li_walk_expr(ctx, e, false, false)
       SDebugAssert(c, m, _) => { li_walk_expr(ctx, c, false, false); li_walk_expr(ctx, m, false, false) }
-      SExpr(e, _) => li_walk_expr(ctx, e, allow_multi_stmt, false)
+      SExpr(e, _) => li_walk_expr(ctx, e, true, false)
       SReturn(None, _) | SBreak(_) | SContinue(_) => ()
     }
   }
+  ctx.allow_multi_stmt = prev_multi
 }
 
 ///|
@@ -2709,6 +2707,7 @@ fn li_check_file(
     has_target_rules: has_target_rules,
     in_test_file: is_test_file,
     in_test_block: false,
+    allow_multi_stmt: true,
     ret_stack: [],
     scopes: [],
     ft_opt: None,
