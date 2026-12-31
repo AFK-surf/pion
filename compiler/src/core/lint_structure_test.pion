@@ -163,6 +163,17 @@ test "lint_structure: L_RAW_HEX_PUSH positives and exemptions" {
   let free_ext_hdr = "fn extend(xs : Array[Int], bs : Array[Int]) -> Unit { xs.extend(bs) }\n"
   lt_assert(ls_test_codes(free_ext_hdr + "pub fn fe15(xs : Array[Int]) -> Unit { extend(xs, [0x0,0x1,0x2,0x3,0x4,0x5,0x6,0x7,0x8,0x9,0xa,0xb,0xc,0xd,0xe]) }\n").length() == 0, "free extend 15 hex bytes must not trigger")
   lt_assert(ls_test_codes(free_ext_hdr + "pub fn fe16(xs : Array[Int]) -> Unit { extend(xs, [0x0,0x1,0x2,0x3,0x4,0x5,0x6,0x7,0x8,0x9,0xa,0xb,0xc,0xd,0xe,0xf]) }\n").length() == 1, "free extend 16 hex bytes must trigger")
+
+  // Wave 12: `.to_int()` on hex byte literals and block/if/match array args (named table stays exempt).
+  lt_assert(ls_test_codes("pub fn ti15(xs : Array[Int]) -> Unit {\n" + rep_push("0x0f.to_int()", 15) + "}\n").length() == 0, "15 0x0f.to_int() must not trigger")
+  lt_assert(ls_test_codes("pub fn ti16(xs : Array[Int]) -> Unit {\n" + rep_push("0x0f.to_int()", 16) + "}\n").length() == 1, "16 0x0f.to_int() must trigger")
+  lt_assert(ls_test_codes("pub fn bti16(xs : Array[Int]) -> Unit {\n" + rep_push("b'\\x0f'.to_int()", 16) + "}\n").length() == 1, "16 b'\\x0f'.to_int() must trigger")
+  lt_assert(ls_test_codes("pub fn neg_ti(xs : Array[Int], x : Int) -> Unit {\n" + rep_push("x.to_int()", 16) + rep_push("b'a'.to_int()", 16) + "}\n").length() == 0, "x.to_int() and b'a'.to_int() must not trigger")
+  let arr16 = "[0x0,0x1,0x2,0x3,0x4,0x5,0x6,0x7,0x8,0x9,0xa,0xb,0xc,0xd,0xe,0xf]"
+  let arr15 = "[0x0,0x1,0x2,0x3,0x4,0x5,0x6,0x7,0x8,0x9,0xa,0xb,0xc,0xd,0xe]"
+  lt_assert(ls_test_codes("pub fn ba(xs : Array[Int], f : Bool) -> Unit { xs.extend({ " + arr16 + " }); xs.extend(if f { " + arr16 + " } else { " + arr16 + " }); xs.extend(match f { true => " + arr16 + ", false => " + arr16 + " }) }\n").length() == 1, "block/if/match array args must trigger")
+  lt_assert(ls_test_codes("pub fn ba15(xs : Array[Int], f : Bool) -> Unit { xs.extend(if f { " + arr16 + " } else { " + arr15 + " }) }\n").length() == 0, "if min 15 must not trigger")
+  lt_assert(ls_test_codes("let TABLE : Array[Int] = " + arr16 + "\npub fn bt(xs : Array[Int]) -> Unit { xs.extend(TABLE) }\n").length() == 0, "named TABLE extend must stay exempt")
 }
 
 ///|
@@ -195,6 +206,30 @@ test "lint_structure: L_IF_ELSE_LITERAL_CHAIN adjacent diverging if statements" 
   "pub fn t5(a : Int, b : Int) -> Int {\n" +
   "  if a == 1 && b == 1 { return 1 }\n  if b == 2 && a == 1 { return 2 }\n  if a == 2 && b == 1 { return 3 }\n  if a == 2 && b == 2 { return 4 }\n  if a == 3 && b == 3 { return 5 }\n  0\n}\n"
   lt_assert(ls_test_chain_codes(adj_tup).length() == 1, "5 adjacent 2-subject diverging ifs must trigger")
+
+  // Wave 12: tuple disjunction `(a == L && b == M) || (a == L2 && b == M2)` (positive & negative).
+  let td_pos =
+  "pub fn td(name : String, n : Int) -> Int {\n" +
+  "  if (name == \"a1\" && n == 0) || (name == \"b1\" && n == 1) { 1 }\n" +
+  "  else if (name == \"a2\" && n == 0) || (name == \"b2\" && n == 1) { 2 }\n" +
+  "  else if (name == \"a3\" && n == 0) || (name == \"b3\" && n == 1) { 3 }\n" +
+  "  else if (name == \"a4\" && n == 0) || (name == \"b4\" && n == 1) { 4 }\n" +
+  "  else if (name == \"a5\" && n == 0) || (name == \"b5\" && n == 1) { 5 } else { -1 }\n}\n"
+  lt_assert(ls_test_chain_codes(td_pos).length() == 1, "5-branch tuple disjunction must trigger")
+  let td_neg =
+  "fn h() -> Int { 0 }\n" +
+  "pub fn td4(a : Int, b : Int) -> Int {\n" +
+  "  if (a == 1 && b == 0) || (a == 2 && b == 1) { 1 } else if (a == 3 && b == 0) || (a == 4 && b == 1) { 2 }\n" +
+  "  else if (a == 5 && b == 0) || (a == 6 && b == 1) { 3 } else if (a == 7 && b == 0) || (a == 8 && b == 1) { 4 } else { -1 }\n}\n" +
+  "pub fn tdm(a : Int, b : Int, c : Int) -> Int {\n" +
+  "  if (a == 1 && b == 0) || (a == 2 && c == 1) { 1 } else if (a == 3 && b == 0) || (a == 4 && b == 1) { 2 }\n" +
+  "  else if (a == 5 && b == 0) || (a == 6 && b == 1) { 3 } else if (a == 7 && b == 0) || (a == 8 && b == 1) { 4 }\n" +
+  "  else if (a == 9 && b == 0) || (a == 10 && b == 1) { 5 } else { -1 }\n}\n" +
+  "pub fn tdc(a : Int, b : Int) -> Int {\n" +
+  "  if (a == 1 && h() == 0) || (a == 2 && b == 1) { 1 } else if (a == 3 && b == 0) || (a == 4 && b == 1) { 2 }\n" +
+  "  else if (a == 5 && b == 0) || (a == 6 && b == 1) { 3 } else if (a == 7 && b == 0) || (a == 8 && b == 1) { 4 }\n" +
+  "  else if (a == 9 && b == 0) || (a == 10 && b == 1) { 5 } else { -1 }\n}\n"
+  lt_assert(ls_test_chain_codes(td_neg).length() == 0, "short/mismatched/call tuple disjunctions must not trigger")
 }
 
 ///|
