@@ -581,6 +581,14 @@ echo "edit: $OUT3, $NEW3 new objects for a unit of $CHUNKS chunks"
 #     closure: per-function %tN/label numbering + content-addressed literals +
 #     per-fn closure symbols keep later chunks byte-identical (1..2 new objects).
 N3="$(nobj)"
+# Record manifests present before 3b so 4c targets 3b's exact manifest
+# (3's stale manifest can also reference the unchanged last chunk $VICTIM).
+unit_recs_open "$PION_CACHE_DIR"
+PRE_3B_MANS="$(python3 -S - "$PION_CACHE_DIR.recs" <<'PY'
+import os, sys
+print(" ".join(sorted(f for f in os.listdir(sys.argv[1]) if f.endswith(".objs"))))
+PY
+)"
 gen 12345 77 > "$TMP_DIR/app/gen.pion"
 build_pair "$TMP_DIR/app3b"
 OUT3B="$("$TMP_DIR/app3b" | strip_cr)"
@@ -592,40 +600,58 @@ echo "early edit: $OUT3B, $NEW3B new objects for a unit of $CHUNKS chunks"
 [ "$NEW3B" -ge 1 ] && [ "$NEW3B" -le 2 ] || fail "early edit recompiled $NEW3B objects, expected 1..2"
 OUT3="$OUT3B"
 
-# 4a. A chunk object evicted behind the manifest's back is rebuilt.
+# 4a/4b/4c are mutually independent post-3b checks; snapshot the post-3b CAS
+# so 4a/4b/4c overlap with each other and with section 5 (lib) + 6j3 (pin).
 unit_recs_open "$PION_CACHE_DIR"
-VICTIM="$(python3 -S - "$OBJ" "$TMP_DIR" "$PION_CACHE_DIR.recs" "$E2E_DIR" <<'PY'
+python3 -S - "$OBJ" "$TMP_DIR" "$PION_CACHE_DIR.recs" "$E2E_DIR" "$PRE_3B_MANS" <<'PY' > "$TMP_DIR/s0_victim.out"
 import os, sys
+sys.stdout.reconfigure(newline="\n")
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
 obj, recs = sys.argv[1], sys.argv[3]
+pre = set(sys.argv[5].split())
 sys.path.insert(0, sys.argv[4])
 sys.dont_write_bytecode = True
 import unit_recs
-# The lists the last build used come first.
-for m in unit_recs.read(os.path.dirname(obj)):
-    if m.endswith(".objs"):
-        keys = keys_of(os.path.join(recs, m))
-        if len(keys) > 1:
-            print(keys[-1])
-            break
+cur_mans = [f for f in unit_recs.read(os.path.dirname(obj)) if f.endswith(".objs")]
+added = [f for f in cur_mans if f not in pre]
+assert len(added) == 1, f"expected 1 new .objs after early edit 3b, got {added}"
+victim = keys_of(os.path.join(recs, added[0]))[-1]
+assert len(keys_of(os.path.join(recs, added[0]))) > 1
+print(victim)
+print(added[0])
 PY
-)"
-rm -f "$OBJ/$VICTIM.o"
-"$PIONC" build -o "$TMP_DIR/app4" "$TMP_DIR/app"
-[ "$("$TMP_DIR/app4" | strip_cr)" = "$OUT3" ] || fail "rebuild after a lost chunk object changed the output"
-[ -s "$OBJ/$VICTIM.o" ] || fail "lost chunk object $VICTIM.o was not rebuilt"
+VICTIM=""; VICTIM_MAN=""
+{ IFS= read -r VICTIM || true; IFS= read -r VICTIM_MAN || true; } < "$TMP_DIR/s0_victim.out"
+VICTIM="${VICTIM%"$CR"}"; VICTIM_MAN="${VICTIM_MAN%"$CR"}"
+unit_recs_close "$PION_CACHE_DIR"
+S0_4B_CAS="$TMP_DIR/cas_s0_4b"
+S0_4C_CAS="$TMP_DIR/cas_s0_4c"
+p144_copy_tree "$PION_CACHE_DIR" "$S0_4B_CAS"
+p144_copy_tree "$PION_CACHE_DIR" "$S0_4C_CAS"
+
+# 4a. A chunk object evicted behind the manifest's back is rebuilt.
+(
+  rm -f "$OBJ/$VICTIM.o"
+  "$PIONC" build -o "$TMP_DIR/app4" "$TMP_DIR/app"
+  [ "$("$TMP_DIR/app4" | strip_cr)" = "$OUT3" ] || fail "rebuild after a lost chunk object changed the output"
+  [ -s "$OBJ/$VICTIM.o" ] || fail "lost chunk object $VICTIM.o was not rebuilt"
+) > "$TMP_DIR/s0_4a.log" 2>&1 &
+S0_4A_PID=$!
 
 # 4b. A corrupt manifest is a miss, never trusted.
-unit_recs_open "$PION_CACHE_DIR"
-for m in "$PION_CACHE_DIR.recs"/*.objs; do
-  printf 'not-a-key\n' > "$m"
-done
-unit_recs_close "$PION_CACHE_DIR"
-"$PIONC" build -o "$TMP_DIR/app5" "$TMP_DIR/app"
-[ "$("$TMP_DIR/app5" | strip_cr)" = "$OUT3" ] || fail "rebuild after corrupt manifests changed the output"
-unit_recs_open "$PION_CACHE_DIR"
-python3 -S - "$OBJ" "$TMP_DIR" "$PION_CACHE_DIR.recs" <<'PY'
+(
+  PION_CACHE_DIR="$S0_4B_CAS"
+  export PION_CACHE_DIR
+  unit_recs_open "$PION_CACHE_DIR"
+  for m in "$PION_CACHE_DIR.recs"/*.objs; do
+    printf 'not-a-key\n' > "$m"
+  done
+  unit_recs_close "$PION_CACHE_DIR"
+  "$PIONC" build -o "$TMP_DIR/app5" "$TMP_DIR/app"
+  [ "$("$TMP_DIR/app5" | strip_cr)" = "$OUT3" ] || fail "rebuild after corrupt manifests changed the output"
+  unit_recs_open "$PION_CACHE_DIR"
+  python3 -S - "$PION_CACHE_DIR/obj" "$TMP_DIR" "$PION_CACHE_DIR.recs" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
@@ -640,12 +666,19 @@ for m in os.listdir(recs):
             pass
 assert len(valid) == 2, f"expected the 2 current unit manifests rewritten as objs-v2, got {valid}"
 PY
+) > "$TMP_DIR/s0_4b.log" 2>&1 &
+S0_4B_PID=$!
 
 # 4c. A damaged chunk whose digest was written into the manifest without its
 #     checksum: the manifest vouches for nothing, and the chunk is made again.
-python3 -S - "$OBJ" "$PION_CACHE_DIR.recs" "$VICTIM" "$TMP_DIR/victim.o" <<'PY'
+(
+  PION_CACHE_DIR="$S0_4C_CAS"
+  export PION_CACHE_DIR
+  OBJ="$PION_CACHE_DIR/obj"
+  unit_recs_open "$PION_CACHE_DIR"
+  python3 -S - "$OBJ" "$PION_CACHE_DIR.recs" "$VICTIM" "$TMP_DIR/victim.o" "$VICTIM_MAN" <<'PY'
 import hashlib, os, sys
-obj, recs, key, keep = sys.argv[1:]
+obj, recs, key, keep, target_man = sys.argv[1:]
 path = os.path.join(obj, key + ".o")
 with open(path, "rb") as f:
     good = f.read()
@@ -656,26 +689,28 @@ os.remove(path)
 with open(path, "wb") as f:
     f.write(bad)
 old, new = (hashlib.sha256(b).hexdigest().encode() for b in (good, bad))
-hits = 0
-for m in os.listdir(recs):
-    if m.endswith(".objs"):
-        with open(os.path.join(recs, m), "rb") as f:
-            text = f.read()
-        if old in text:
-            hits += 1
-            with open(os.path.join(recs, m), "wb") as f:
-                f.write(text.replace(old, new))
-assert hits == 1, f"expected one manifest naming {key}, got {hits}"
+man_path = os.path.join(recs, target_man)
+with open(man_path, "rb") as f:
+    text = f.read()
+assert old in text, f"expected {target_man} to name {key}"
+with open(man_path, "wb") as f:
+    f.write(text.replace(old, new))
 PY
-unit_recs_close "$PION_CACHE_DIR"
-"$PIONC" build -o "$TMP_DIR/app6" "$TMP_DIR/app"
-[ "$("$TMP_DIR/app6" | strip_cr)" = "$OUT3" ] || fail "rebuild after a damaged chunk and manifest changed the output"
-cmp "$TMP_DIR/victim.o" "$OBJ/$VICTIM.o" || fail "damaged chunk $VICTIM.o was reused"
+  unit_recs_close "$PION_CACHE_DIR"
+  "$PIONC" build -o "$TMP_DIR/app6" "$TMP_DIR/app"
+  [ "$("$TMP_DIR/app6" | strip_cr)" = "$OUT3" ] || fail "rebuild after a damaged chunk and manifest changed the output"
+  cmp "$TMP_DIR/victim.o" "$OBJ/$VICTIM.o" || fail "damaged chunk $VICTIM.o was reused"
+) > "$TMP_DIR/s0_4c.log" 2>&1 &
+S0_4C_PID=$!
+EXTRA_BG_PIDS="$S0_4A_PID $S0_4B_PID $S0_4C_PID"
 
 # 5. No `main`: one object per unit (app/gen.pion already holds gen 12345 77).
 setup_lib reuse-app
 s0_lib_case() {
-  [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
+  if [ "$TMP_DIR" != "$FIX_DIR" ]; then
+    ACTIVE_FIFO_RELEASE=""; ACTIVE_BG_PID=""; EXTRA_BG_PIDS=""
+    trap p144_sub_cleanup EXIT
+  fi
   LIB_CAS="$TMP_DIR/cas_lib"
   PION_CACHE_DIR="$LIB_CAS" "$PIONC" build "$LIB_DIR" > /dev/null
   unit_recs_open "$LIB_CAS"
@@ -695,7 +730,10 @@ PY
 # 5b / 6j3. POSIX-only unit (`nw > 1`) pin protection.
 s0_pin_case() {
   [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1 || return 0
-  [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
+  if [ "$TMP_DIR" != "$FIX_DIR" ]; then
+    ACTIVE_FIFO_RELEASE=""; ACTIVE_BG_PID=""; EXTRA_BG_PIDS=""
+    trap p144_sub_cleanup EXIT
+  fi
   # 6j3. Multi-file unit (`nw > 1`, `--jobs 4`) concurrent low-quota FIFO test:
   #      pause Build A right before linking via a `CC` wrapper while Build B
   #      aggressively prunes the shared CAS at 1 MiB.
@@ -728,7 +766,14 @@ if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   setup_evictor_pkg
   setup_cc_barrier
 fi
-e2e_pair s0_lib_case s0_pin_case
+_s0_rc=0
+e2e_pair s0_lib_case s0_pin_case || _s0_rc=$?
+wait "$S0_4A_PID" || _s0_rc=$?
+wait "$S0_4B_PID" || _s0_rc=$?
+wait "$S0_4C_PID" || _s0_rc=$?
+EXTRA_BG_PIDS=""
+cat "$TMP_DIR/s0_4a.log" "$TMP_DIR/s0_4b.log" "$TMP_DIR/s0_4c.log"
+[ "$_s0_rc" -eq 0 ] || fail "shard 0 checks (4a-4c/5/6j3) failed (exit $_s0_rc)"
 fi # shard_has 0
 
 if shard_has 1; then
@@ -740,47 +785,38 @@ setup_ws 11 0
 WS_CAS4="$TMP_DIR/cas_ws4"
 WS_CAS1="$TMP_DIR/cas_ws1"
 WS_METRICS="$TMP_DIR/ws_scale.jsonl"
-PION_CACHE_DIR="$WS_CAS1" "$PIONC" build --jobs 1 -o "$TMP_DIR/ws_app1" "$WS_DIR/app" >"$TMP_DIR/ws_app1.out" 2>"$TMP_DIR/ws_app1.err" &
+WS_J1_DIR="$TMP_DIR/ws_j1"
+p144_copy_tree "$WS_DIR" "$WS_J1_DIR"
+PION_CACHE_DIR="$WS_CAS1" "$PIONC" build --jobs 1 -o "$TMP_DIR/ws_app1" "$WS_J1_DIR/app" >"$TMP_DIR/ws_app1.out" 2>"$TMP_DIR/ws_app1.err" &
 WS_APP1_PID="$!"
 ACTIVE_BG_PID="$WS_APP1_PID"
 PION_SCALE_METRICS_OUT="$WS_METRICS" PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4" "$WS_DIR/app"
-if ! wait "$WS_APP1_PID"; then
-  ACTIVE_BG_PID=""
-  cat "$TMP_DIR/ws_app1.err" >&2
-  fail "ws --jobs 1 build failed"
-fi
-ACTIVE_BG_PID=""
 WS_OUT4="$("$TMP_DIR/ws_app4" | strip_cr)"
-WS_OUT1="$("$TMP_DIR/ws_app1" | strip_cr)"
-[ "$WS_OUT4" = "$WS_OUT1" ] || fail "ws --jobs 4 ($WS_OUT4) != --jobs 1 ($WS_OUT1)"
 case "$WS_OUT4" in
   *"dollar=60"*) ;;
   *) fail "ws dollar C ABI output mismatch: $WS_OUT4" ;;
 esac
 
-# Verify actual worker dispatch on `--jobs 4` (2 parallel large deps),
-# exact byte-for-byte parity of ALL `.objs` manifests AND ALL `.o` objects
-# between `--jobs 4` and `--jobs 1`, unmangled `$` C ABI symbols, and capture
-# `big_a`'s normal-build manifest before 6c — all in one Python process.
-python3 -S - "$WS_CAS4/obj" "$WS_CAS1/obj" "$WS_METRICS" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY' > "$TMP_DIR/p144_s6.out"
-import hashlib, json, os, sys
+# Verify `--jobs 4` worker dispatch & extract `big_a`'s manifest immediately
+# while `--jobs 1` finishes on its isolated copy `WS_J1_DIR`; byte-for-byte
+# j4==j1 parity is checked on `S6_CMP_CAS` right after `ws_app1` exits.
+S6_CMP_CAS="$TMP_DIR/cas_ws4_cmp"
+p144_copy_tree "$WS_CAS4" "$S6_CMP_CAS"
+python3 -S - "$S6_CMP_CAS/obj" "$WS_METRICS" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY' > "$TMP_DIR/p144_s6_j4.out"
+import json, os, sys
 sys.stdout.reconfigure(newline="\n")
-sys.path.insert(0, sys.argv[4])
+sys.path.insert(0, sys.argv[3])
 from objs_helper import keys_of, parse_objs_v2
-o4, o1, mpath, _, lsym_s = sys.argv[1:6]
+o4, mpath, _, lsym_s = sys.argv[1:5]
 rows = [json.loads(line) for line in open(mpath) if line.strip()]
 dispatched = sum(r.get("dag_worker_dispatched", 0) for r in rows)
 assert dispatched >= 1, f"expected >= 1 dispatched workspace pkg worker, got {rows}"
 
 m4 = sorted(f for f in os.listdir(o4) if f.endswith(".objs"))
-m1 = sorted(f for f in os.listdir(o1) if f.endswith(".objs"))
-assert len(m4) == 2 and m4 == m1, f"expected 2 matching .objs manifests, got j4={m4} j1={m1}"
+assert len(m4) == 2, f"expected 2 .objs manifests, got j4={m4}"
 total_chunks = 0
 min_chunks = 999
 for mf in m4:
-    b4 = open(os.path.join(o4, mf), "rb").read()
-    b1 = open(os.path.join(o1, mf), "rb").read()
-    assert b4 == b1, f"manifest bytes differ between j4 and j1 for {mf}"
     _, entries = parse_objs_v2(os.path.join(o4, mf), expect_unit_key=mf[:-5])
     assert len(entries) >= 2, f"expected split manifest {mf}, got {len(entries)}"
     total_chunks += len(entries)
@@ -788,8 +824,7 @@ for mf in m4:
         min_chunks = len(entries)
 
 o4_all = sorted(f for f in os.listdir(o4) if f.endswith(".o"))
-o1_all = sorted(f for f in os.listdir(o1) if f.endswith(".o"))
-assert o4_all == o1_all and len(o4_all) == total_chunks + 1, f"expected {total_chunks+1} .o files, got j4={len(o4_all)} j1={len(o1_all)}"
+assert len(o4_all) == total_chunks + 1, f"expected {total_chunks+1} .o files, got j4={len(o4_all)}"
 lsym = lsym_s.encode("ascii")
 want_stable = b"stable$" + lsym
 want_ext = b"ext$" + lsym
@@ -798,8 +833,6 @@ found_ext = False
 stable_objs = set()
 for of in o4_all:
     d4 = open(os.path.join(o4, of), "rb").read()
-    d1 = open(os.path.join(o1, of), "rb").read()
-    assert hashlib.sha256(d4).hexdigest() == hashlib.sha256(d1).hexdigest(), f"object bytes differ between j4 and j1 for {of}"
     assert b"stable$pion_pkg_u" not in d4, f"mangled export symbol in {of}"
     assert b"ext$pion_pkg_u" not in d4, f"mangled import symbol in {of}"
     if want_stable in d4:
@@ -819,16 +852,27 @@ print(len(o4_all))
 print(prev_man)
 PY
 WS_CHUNKS=""; WS_N1=""; PREV_BIG_A_MAN=""
-{ IFS= read -r WS_CHUNKS || true; IFS= read -r WS_N1 || true; IFS= read -r PREV_BIG_A_MAN || true; } < "$TMP_DIR/p144_s6.out"
+{ IFS= read -r WS_CHUNKS || true; IFS= read -r WS_N1 || true; IFS= read -r PREV_BIG_A_MAN || true; } < "$TMP_DIR/p144_s6_j4.out"
 WS_CHUNKS="${WS_CHUNKS%"$CR"}"; WS_N1="${WS_N1%"$CR"}"; PREV_BIG_A_MAN="${PREV_BIG_A_MAN%"$CR"}"
-echo "ws cold: $WS_OUT4, $WS_N1 objects (2 split deps, >= $WS_CHUNKS chunks each + 1 app)"
 
-# Snapshot post-6 state so 6b-6d overlap 6e-6g without mutating shared CAS/workspace.
+# Snapshot post-6 state so 6b-6d and 6i overlap 6e-6g (and tail of ws_app1)
+# without mutating shared CAS/workspace.
 S6B_CAS="$TMP_DIR/cas_ws4_6b"
 S6B_WS="$TMP_DIR/ws_6b"
 S6B_LOG="$TMP_DIR/s6b.log"
+S6I_CAS="$TMP_DIR/cas_ws4_6i"
+S6I_WS="$TMP_DIR/ws_6i"
+S6I_LOG="$TMP_DIR/s6i.log"
 p144_copy_tree "$WS_CAS4" "$S6B_CAS"
 p144_copy_tree "$WS_DIR" "$S6B_WS"
+p144_copy_tree "$WS_CAS4" "$S6I_CAS"
+p144_copy_tree "$WS_DIR" "$S6I_WS"
+(
+  # 6i. `pionc test` and `pionc cache prune` work cleanly with split workspaces.
+  PION_CACHE_DIR="$S6I_CAS" "$PIONC" test --jobs 4 "$S6I_WS/app" > /dev/null
+  PION_CACHE_DIR="$S6I_CAS" "$PIONC" cache prune > /dev/null
+) > "$S6I_LOG" 2>&1 &
+S6I_PID="$!"
 (
   WS_CAS4="$S6B_CAS"
   WS_DIR="$S6B_WS"
@@ -915,7 +959,7 @@ assert not bad_obj_tmps, f"found leaked chunk temp files in obj/: {bad_obj_tmps}
 PY
 ) > "$S6B_LOG" 2>&1 &
 S6B_PID="$!"
-EXTRA_BG_PIDS="$S6B_PID"
+EXTRA_BG_PIDS="$S6B_PID $S6I_PID"
 
 # 6e. Late edit in `big_a`: only changed chunk(s) of `big_a` recompile; save
 #     previous manifest to test stale-manifest swap rejection in 6f.
@@ -999,27 +1043,62 @@ WS_VICTIM="${WS_VICTIM%"$CR"}"
 echo "ws early edit: $WS_OUT_EARLY, $WS_NEW_EARLY new chunks in big_a"
 [ "$WS_NEW_EARLY" -ge 1 ] && [ "$WS_NEW_EARLY" -le 2 ] || fail "ws early edit recompiled $WS_NEW_EARLY chunks, expected 1..2"
 
-# Join 6b-6d before cloning post-6g state for 6h/6h2/6h3/6i.
+# Join ws_app1 (and verify byte-for-byte j4==j1 parity), 6b-6d, and 6i before 6h*.
+if ! wait "$WS_APP1_PID"; then
+  ACTIVE_BG_PID=""
+  cat "$TMP_DIR/ws_app1.err" >&2
+  fail "ws --jobs 1 build failed"
+fi
+ACTIVE_BG_PID=""
+WS_OUT1="$("$TMP_DIR/ws_app1" | strip_cr)"
+[ "$WS_OUT4" = "$WS_OUT1" ] || fail "ws --jobs 4 ($WS_OUT4) != --jobs 1 ($WS_OUT1)"
+python3 -S - "$S6_CMP_CAS/obj" "$WS_CAS1/obj" <<'PY'
+import hashlib, os, sys
+o4, o1 = sys.argv[1], sys.argv[2]
+m4 = sorted(f for f in os.listdir(o4) if f.endswith(".objs"))
+m1 = sorted(f for f in os.listdir(o1) if f.endswith(".objs"))
+assert len(m4) == 2 and m4 == m1, f"expected 2 matching .objs manifests, got j4={m4} j1={m1}"
+for mf in m4:
+    b4 = open(os.path.join(o4, mf), "rb").read()
+    b1 = open(os.path.join(o1, mf), "rb").read()
+    assert b4 == b1, f"manifest bytes differ between j4 and j1 for {mf}"
+o4_all = sorted(f for f in os.listdir(o4) if f.endswith(".o"))
+o1_all = sorted(f for f in os.listdir(o1) if f.endswith(".o"))
+assert o4_all == o1_all, f"expected matching .o sets, got j4={len(o4_all)} j1={len(o1_all)}"
+for of in o4_all:
+    d4 = open(os.path.join(o4, of), "rb").read()
+    d1 = open(os.path.join(o1, of), "rb").read()
+    assert hashlib.sha256(d4).hexdigest() == hashlib.sha256(d1).hexdigest(), f"object bytes differ between j4 and j1 for {of}"
+PY
+echo "ws cold: $WS_OUT4, $WS_N1 objects (2 split deps, >= $WS_CHUNKS chunks each + 1 app)"
+
 _s6b_rc=0
 wait "$S6B_PID" || _s6b_rc=$?
+_s6i_rc=0
+wait "$S6I_PID" || _s6i_rc=$?
 EXTRA_BG_PIDS=""
-cat "$S6B_LOG"
+cat "$S6B_LOG" "$S6I_LOG"
 [ "$_s6b_rc" -eq 0 ] || fail "ws 6b-6d checks failed (exit $_s6b_rc)"
+[ "$_s6i_rc" -eq 0 ] || fail "ws 6i checks failed (exit $_s6i_rc)"
 
-# Snapshot post-6g state into 3 balanced isolated lanes (zero shared mutable CAS):
-#   W1 (bg): 6h evicted chunk + 6i test/prune
+# Snapshot post-6g state into 4 balanced isolated lanes (zero shared mutable CAS):
+#   W1 (bg): 6h evicted chunk
 #   W2 (bg): 6h 12B truncation + 6h bit-flip & warm HIT trace
-#   W3 (fg): 6h2 coexisting missing+bit-flip & warm HIT + 6h3 cross-pkg-key 128B trunc
+#   W4 (bg): 6h3 cross-pkg-key 128B trunc (isolated ws_6h3 copy)
+#   W3 (fg): 6h2 coexisting missing+bit-flip & warm HIT
 S6W1_CAS="$TMP_DIR/cas_ws4_w1"
 S6W2_CAS="$TMP_DIR/cas_ws4_w2"
+S6W4_CAS="$TMP_DIR/cas_ws4_w4"
 S6W1_LOG="$TMP_DIR/s6w1.log"
 S6W2_LOG="$TMP_DIR/s6w2.log"
-S6W3_WS="$TMP_DIR/ws_6h3"
+S6W4_LOG="$TMP_DIR/s6w4.log"
+S6W4_WS="$TMP_DIR/ws_6h3"
 p144_copy_tree "$WS_CAS4" "$S6W1_CAS"
 p144_copy_tree "$WS_CAS4" "$S6W2_CAS"
-p144_copy_tree "$WS_DIR" "$S6W3_WS"
+p144_copy_tree "$WS_CAS4" "$S6W4_CAS"
+p144_copy_tree "$WS_DIR" "$S6W4_WS"
 
-# 6h (part 1) + 6i in isolated W1 (read-only $WS_DIR).
+# 6h (part 1) in isolated W1 (read-only $WS_DIR).
 (
   WS_CAS4="$S6W1_CAS"
 # 6h. Evicted chunk, 12-byte truncated chunk, AND same-size 1-byte bit-flipped
@@ -1028,10 +1107,6 @@ rm -f "$WS_CAS4/obj/$WS_VICTIM.o"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_evict" "$WS_DIR/app"
 [ "$("$TMP_DIR/ws_app4_evict" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "ws rebuild after evicted chunk changed output"
 [ -s "$WS_CAS4/obj/$WS_VICTIM.o" ] || fail "ws evicted chunk $WS_VICTIM.o was not rebuilt"
-
-# 6i. `pionc test` and `pionc cache prune` work cleanly with split workspaces.
-PION_CACHE_DIR="$WS_CAS4" "$PIONC" test --jobs 4 "$WS_DIR/app" > /dev/null
-PION_CACHE_DIR="$WS_CAS4" "$PIONC" cache prune > /dev/null
 ) > "$S6W1_LOG" 2>&1 &
 S6W1_PID="$!"
 
@@ -1077,38 +1152,15 @@ echo "$WARM_AFTER_FLIP" | grep -q 'pkg=big_b HIT' || fail "expected big_b HIT im
 ! echo "$WARM_AFTER_FLIP" | grep -q 'pkg=.*MISS' || fail "unexpected pkg MISS after bit-flip heal: $WARM_AFTER_FLIP"
 ) > "$S6W2_LOG" 2>&1 &
 S6W2_PID="$!"
-EXTRA_BG_PIDS="$S6W1_PID $S6W2_PID"
 
-# Run 6h2 + 6h3 on $WS_CAS4 with its own $S6W3_WS copy so 6h3 never mutates $WS_DIR under W1/W2.
-_ORIG_WS_DIR="$WS_DIR"
-WS_DIR="$S6W3_WS"
-# 6h2. Coexisting missing chunk + same-size bit-flipped chunk under the SAME
-#      package key MUST both self-heal in a single rebuild (no `all_ok &&` short-circuit).
-python3 -S - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
-import os, sys
-sys.path.insert(0, sys.argv[3])
-from objs_helper import keys_of
-obj, man = sys.argv[1], sys.argv[2]
-ks = keys_of(os.path.join(obj, man))
-assert len(ks) >= 2
-os.remove(os.path.join(obj, ks[0] + ".o"))
-p1 = os.path.join(obj, ks[1] + ".o")
-b = bytearray(open(p1, "rb").read())
-b[0] ^= 0xFF
-open(p1, "wb").write(b)
-PY
-PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_coexist" "$WS_DIR/app"
-[ "$("$TMP_DIR/ws_app4_coexist" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "ws rebuild after coexisting missing+bit-flipped chunks failed"
-rm -f "$WS_CAS4/bin"/*
-WARM_AFTER_COEXIST="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_coexist_warm" "$WS_DIR/app" 2>&1)"
-echo "$WARM_AFTER_COEXIST" | grep -q 'pkg=big_a HIT' || fail "expected big_a HIT after coexisting heal, got: $WARM_AFTER_COEXIST"
-! echo "$WARM_AFTER_COEXIST" | grep -q 'pkg=.*MISS' || fail "unexpected pkg MISS after coexisting heal: $WARM_AFTER_COEXIST"
-
-# 6h3. Cross-pkg-key incremental reuse with a 128-byte truncated unchanged chunk:
+# 6h3. Cross-pkg-key incremental reuse with a 128-byte truncated unchanged chunk in isolated W4:
 #      truncating chunk 1 (>= 64 B) and then editing the LAST function of big_a
 #      changes pkg_key; `.cmeta` verification MUST reject the 128 B corrupt chunk
 #      and recompile it on the very first build instead of baking 128 into objs-v2.
-python3 -S - "$WS_CAS4/obj" "$EARLY_MAN" "$FIX_DIR" <<'PY' > "$TMP_DIR/p144_meta.out"
+(
+  WS_CAS4="$S6W4_CAS"
+  WS_DIR="$S6W4_WS"
+python3 -S - "$WS_CAS4/obj" "$EARLY_MAN" "$FIX_DIR" <<'PY' > "$TMP_DIR/p144_meta_w4.out"
 import os, sys
 sys.stdout.reconfigure(newline="\n")
 sys.path.insert(0, sys.argv[3])
@@ -1124,10 +1176,9 @@ with open(p, "r+b") as f:
 print(target)
 print(" ".join(sorted(f for f in os.listdir(obj) if f.endswith(".objs"))))
 PY
-{ IFS= read -r TRUNC_CHUNK; IFS= read -r PREV_MANS3; } < "$TMP_DIR/p144_meta.out"
+{ IFS= read -r TRUNC_CHUNK; IFS= read -r PREV_MANS3; } < "$TMP_DIR/p144_meta_w4.out"
 TRUNC_CHUNK="${TRUNC_CHUNK%"$CR"}"
 PREV_MANS3="${PREV_MANS3%"$CR"}"
-cp "$WS_DIR/big_a/src/lib.pion" "$TMP_DIR/big_a_12345_77.pion"
 gen 54321 77 "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_xpkg_trunc" "$WS_DIR/app"
 WS_OUT_XPKG="$("$TMP_DIR/ws_app4_xpkg_trunc" | strip_cr)"
@@ -1152,16 +1203,39 @@ for k, sz, sha in entries:
 assert found, f"expected healed chunk {trunc_k} in new manifest {added[0]}"
 PY
 echo "ws cross-pkg-key 128B truncated chunk self-heal: PASS"
-# Restore big_a to (12345, 77) for the remaining sections expecting WS_OUT_EARLY.
-mv "$TMP_DIR/big_a_12345_77.pion" "$WS_DIR/big_a/src/lib.pion"
-WS_DIR="$_ORIG_WS_DIR"
+) > "$S6W4_LOG" 2>&1 &
+S6W4_PID="$!"
+EXTRA_BG_PIDS="$S6W1_PID $S6W2_PID $S6W4_PID"
+
+# 6h2. Coexisting missing chunk + same-size bit-flipped chunk under the SAME
+#      package key MUST both self-heal in a single rebuild (no `all_ok &&` short-circuit).
+python3 -S - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[3])
+from objs_helper import keys_of
+obj, man = sys.argv[1], sys.argv[2]
+ks = keys_of(os.path.join(obj, man))
+assert len(ks) >= 2
+os.remove(os.path.join(obj, ks[0] + ".o"))
+p1 = os.path.join(obj, ks[1] + ".o")
+b = bytearray(open(p1, "rb").read())
+b[0] ^= 0xFF
+open(p1, "wb").write(b)
+PY
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_coexist" "$WS_DIR/app"
+[ "$("$TMP_DIR/ws_app4_coexist" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "ws rebuild after coexisting missing+bit-flipped chunks failed"
+rm -f "$WS_CAS4/bin"/*
+WARM_AFTER_COEXIST="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_coexist_warm" "$WS_DIR/app" 2>&1)"
+echo "$WARM_AFTER_COEXIST" | grep -q 'pkg=big_a HIT' || fail "expected big_a HIT after coexisting heal, got: $WARM_AFTER_COEXIST"
+! echo "$WARM_AFTER_COEXIST" | grep -q 'pkg=.*MISS' || fail "unexpected pkg MISS after coexisting heal: $WARM_AFTER_COEXIST"
 
 _s6w_rc=0
 wait "$S6W1_PID" || _s6w_rc=$?
 wait "$S6W2_PID" || _s6w_rc=$?
+wait "$S6W4_PID" || _s6w_rc=$?
 EXTRA_BG_PIDS=""
-cat "$S6W1_LOG" "$S6W2_LOG"
-[ "$_s6w_rc" -eq 0 ] || fail "ws 6h/6i checks failed (exit $_s6w_rc)"
+cat "$S6W1_LOG" "$S6W2_LOG" "$S6W4_LOG"
+[ "$_s6w_rc" -eq 0 ] || fail "ws 6h/6h3 checks failed (exit $_s6w_rc)"
 fi # shard_has 1
 
 if shard_has 2; then

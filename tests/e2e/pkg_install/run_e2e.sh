@@ -195,70 +195,115 @@ assert d["path"].replace("\\", "/").endswith("/bin/hi" + ("" if not d["path"].en
 echo "[PASS] install from a registry name (--bin, --offline)"
 }
 
-sec4_cls() {
-# 4. Source classification (one decision point, table-driven): which kind a
-# source is shows in the error it reaches without network or a build.
-# `--offline` fails uncached git sources immediately instead of sleeping through
-# git fetch retry backoffs, while keeping the exact classification error codes.
-cls_case() {
-  want="$1"
-  shift
-  out="$(GIT_ALLOW_PROTOCOL=file "$PIONC" install --json --offline --root "$PFX" "$@" 2>/dev/null || true)"
-  case "$want" in
-    usage) printf '%s' "$out" | grep -q '"code":"E_INSTALL_USAGE"' ;;
-    path) printf '%s' "$out" | grep -q '"code":"E_INSTALL_SOURCE","error":"no such path' ;;
-    git) printf '%s' "$out" | grep -q '"code":"E_INSTALL_SOURCE"' && ! printf '%s' "$out" | grep -q 'no such path\|registry' ;;
-    registry) printf '%s' "$out" | grep -q '"code":"E_REGISTRY_DISABLED"' ;;
-  esac || fail "install $* -> $out (want $want)"
-}
-cls_case usage --path "$LOCAL" --git "$REPO_URL"
-cls_case usage --path "$LOCAL" --git "$REPO_URL" --tag v1
-cls_case usage --git "$REPO_URL" "$LOCAL"
-cls_case usage --path "$LOCAL" "$LOCAL"
-cls_case usage --path "$LOCAL" --subdir x
-cls_case usage --tag v1 some_tool
-cls_case usage --registry "$TMP_DIR/reg" "$LOCAL"
-cls_case usage --registry "$TMP_DIR/reg" "$REPO_URL"
-cls_case usage 'bad name!'
-cls_case path ./does_not_exist
-cls_case path ../does_not_exist
-cls_case path "$TMP_DIR/does_not_exist"
-cls_case git alice@git.example.invalid:org/repo
-cls_case git https://git.example.invalid/org/repo
-cls_case git does_not_exist.git
-cls_case registry some_tool
-# Given-or-not is decided by presence, never by an empty value; no option twice.
-cls_case usage --git ""
-cls_case usage --path ""
-cls_case usage --path= "$LOCAL"
-cls_case usage ""
-cls_case usage --tag v1 --tag v2 "$REPO_URL"
-cls_case usage --root "$PFX" "$LOCAL"
-echo "[PASS] install source classification table"
-}
+sec4_7_batch() {
+  _b_pionc="$PIONC"
+  _b_pfx="${PFX_ERR:-$PKG_TMP_DIR/prefix_err}"
+  mkdir -p "$_b_pfx" "$TMP_DIR/batch_cas/ro" "$TMP_DIR/batch_cas/broken"
+  _b_local="$LOCAL"
+  _b_tmp="$TMP_DIR"
+  _b_pkg_tmp="$PKG_TMP_DIR"
+  _b_reg="${REG:-$TMP_DIR/no_reg}"
+  _b_broken="${BROKEN:-$TMP_DIR/broken}"
+  _b_cas="$TMP_DIR/batch_cas"
+  if [ -n "$EXE" ]; then
+    _b_pionc="$(cygpath -m "$_b_pionc")"
+    _b_pfx="$(cygpath -m "$_b_pfx")"
+    _b_local="$(cygpath -m "$_b_local")"
+    _b_tmp="$(cygpath -m "$_b_tmp")"
+    _b_pkg_tmp="$(cygpath -m "$_b_pkg_tmp")"
+    _b_reg="$(cygpath -m "$_b_reg")"
+    _b_broken="$(cygpath -m "$_b_broken")"
+    _b_cas="$(cygpath -m "$_b_cas")"
+  fi
+  python3 -S - "$_b_pionc" "$_b_pfx" "$_b_local" "$REPO_URL" "$_b_tmp" "$_b_pkg_tmp" "$_b_reg" "$_b_broken" "$EXE" "$_b_cas" <<'PY' || fail "install classification/error batch failed"
+from concurrent.futures import ThreadPoolExecutor
+import os, subprocess, sys
 
-sec7_err() {
-# 7. Errors.
-err_case() {
-  code="$1"
-  shift
-  out="$("$PIONC" install --json "$@" 2>/dev/null || true)"
-  printf '%s' "$out" | grep -q "\"code\":\"$code\"" || fail "install $* -> $out (want $code)"
-}
-err_case E_INSTALL_USAGE --root "$PFX" "$LOCAL" "$LOCAL"
-err_case E_INSTALL_USAGE --root "$PFX" --tag v1 "$LOCAL"
-err_case E_INSTALL_USAGE --root "$PFX" --tag v1 --rev abc "$REPO_URL"
-err_case E_INSTALL_USAGE --root "$PFX" --bin ../x "$LOCAL"
-[ -n "$EXE" ] || err_case E_INSTALL_SOURCE --root "$PFX" --registry "$REG" no_such_tool
-err_case E_INSTALL_SOURCE --root "$PFX" "$PKG_TMP_DIR"
-err_case E_REGISTRY_DISABLED --root "$PFX" some_registry_tool
-BROKEN="$TMP_DIR/broken"
-mkdir -p "$BROKEN"
-printf '[package]\nname = "broken"\nversion = "0.1.0"\n' > "$BROKEN/pion.toml"
-printf 'fn main(w : World) -> Unit {\n  io_println(w, 1 + "x")\n}\n' > "$BROKEN/main.pion"
-err_case E_INSTALL_BUILD --root "$PFX" "$BROKEN"
-[ ! -e "$PFX/bin/broken$EXE" ] || fail "failed build left an executable"
-echo "[PASS] install errors"
+pionc, pfx, local, repo_url, tmp_dir, pkg_tmp_dir, reg, broken, exe, batch_cas = sys.argv[1:11]
+raw_jobs = os.environ.get("PION_JOBS", "").strip()
+if raw_jobs == "1":
+    workers = 1
+else:
+    workers = max(1, min(4, os.cpu_count() or 1))
+
+base_env = dict(os.environ)
+ro_env = dict(base_env, GIT_ALLOW_PROTOCOL="file", PION_CACHE_DIR=batch_cas + "/ro")
+err_env = dict(base_env, PION_CACHE_DIR=batch_cas + "/ro")
+broken_env = dict(base_env, PION_CACHE_DIR=batch_cas + "/broken")
+
+def run_cls(want, args):
+    cp = subprocess.run([pionc, "install", "--json", "--offline", "--root", pfx, *args], env=ro_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = cp.stdout
+    if want == "usage":
+        ok = '"code":"E_INSTALL_USAGE"' in out
+    elif want == "path":
+        ok = '"code":"E_INSTALL_SOURCE","error":"no such path' in out
+    elif want == "git":
+        ok = '"code":"E_INSTALL_SOURCE"' in out and "no such path" not in out and "registry" not in out
+    elif want == "registry":
+        ok = '"code":"E_REGISTRY_DISABLED"' in out
+    else:
+        ok = False
+    if not ok:
+        raise AssertionError(f"install {' '.join(args)} -> {out} (want {want})")
+
+def run_err(code, args):
+    use_env = broken_env if code == "E_INSTALL_BUILD" else err_env
+    cp = subprocess.run([pionc, "install", "--json", *args], env=use_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = cp.stdout
+    if f'"code":"{code}"' not in out:
+        raise AssertionError(f"install {' '.join(args)} -> {out} (want {code})")
+
+cls_cases = [
+    ("usage", ["--path", local, "--git", repo_url]),
+    ("usage", ["--path", local, "--git", repo_url, "--tag", "v1"]),
+    ("usage", ["--git", repo_url, local]),
+    ("usage", ["--path", local, local]),
+    ("usage", ["--path", local, "--subdir", "x"]),
+    ("usage", ["--tag", "v1", "some_tool"]),
+    ("usage", ["--registry", tmp_dir + "/reg", local]),
+    ("usage", ["--registry", tmp_dir + "/reg", repo_url]),
+    ("usage", ["bad name!"]),
+    ("path", ["./does_not_exist"]),
+    ("path", ["../does_not_exist"]),
+    ("path", [tmp_dir + "/does_not_exist"]),
+    ("git", ["alice@git.example.invalid:org/repo"]),
+    ("git", ["https://git.example.invalid/org/repo"]),
+    ("git", ["does_not_exist.git"]),
+    ("registry", ["some_tool"]),
+    # Given-or-not is decided by presence, never by an empty value; no option twice.
+    ("usage", ["--git", ""]),
+    ("usage", ["--path", ""]),
+    ("usage", ["--path=", local]),
+    ("usage", [""]),
+    ("usage", ["--tag", "v1", "--tag", "v2", repo_url]),
+    ("usage", ["--root", pfx, local]),
+]
+err_cases = [
+    ("E_INSTALL_USAGE", ["--root", pfx, local, local]),
+    ("E_INSTALL_USAGE", ["--root", pfx, "--tag", "v1", local]),
+    ("E_INSTALL_USAGE", ["--root", pfx, "--tag", "v1", "--rev", "abc", repo_url]),
+    ("E_INSTALL_USAGE", ["--root", pfx, "--bin", "../x", local]),
+]
+if not exe:
+    err_cases.append(("E_INSTALL_SOURCE", ["--root", pfx, "--registry", reg, "no_such_tool"]))
+err_cases += [
+    ("E_INSTALL_SOURCE", ["--root", pfx, pkg_tmp_dir]),
+    ("E_REGISTRY_DISABLED", ["--root", pfx, "some_registry_tool"]),
+    ("E_INSTALL_BUILD", ["--root", pfx, broken]),
+]
+
+items = [(run_cls, w, a) for w, a in cls_cases] + [(run_err, c, a) for c, a in err_cases]
+
+try:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(fn, want, args) for fn, want, args in items]
+        for f in futs:
+            f.result()
+except AssertionError as e:
+    sys.stderr.write(f"FAIL: {e}\n")
+    raise SystemExit(1)
+PY
 }
 
 if [ -z "$EXE" ]; then
@@ -425,10 +470,21 @@ done
 echo "[PASS] install re-resolution table (branch / default / tag / rev x online / offline x --locked)"
 }
 
+sec4_and_7() {
+  PFX_ERR="${PFX_ERR:-$PKG_TMP_DIR/prefix_err}"
+  BROKEN="$TMP_DIR/broken"
+  mkdir -p "$PFX_ERR" "$BROKEN"
+  printf '[package]\nname = "broken"\nversion = "0.1.0"\n' > "$BROKEN/pion.toml"
+  printf 'fn main(w : World) -> Unit {\n  io_println(w, 1 + "x")\n}\n' > "$BROKEN/main.pion"
+  sec4_7_batch
+  [ ! -e "$PFX_ERR/bin/broken$EXE" ] || fail "failed build left an executable"
+  echo "[PASS] install source classification table"
+  echo "[PASS] install errors"
+}
+
 pair_a() {
   sec1_local
-  sec4_cls
-  sec7_err
+  sec4_and_7
   install_locks
 }
 
@@ -440,9 +496,26 @@ pair_b() {
 
 e2e_pair pair_a pair_b
 else
-  sec1_local
+  PFX_ERR="$PKG_TMP_DIR/prefix_err"
+  BROKEN="$TMP_DIR/broken"
+  mkdir -p "$PFX_ERR" "$BROKEN"
+  printf '[package]\nname = "broken"\nversion = "0.1.0"\n' > "$BROKEN/pion.toml"
+  printf 'fn main(w : World) -> Unit {\n  io_println(w, 1 + "x")\n}\n' > "$BROKEN/main.pion"
+  sec1_local > "$TMP_DIR/sec1.log" 2>&1 &
+  _sec1_pid=$!
+  _batch_rc=0
+  sec4_7_batch > "$TMP_DIR/sec47.log" 2>&1 || _batch_rc=$?
+  _sec1_rc=0
+  wait "$_sec1_pid" || _sec1_rc=$?
+  cat "$TMP_DIR/sec1.log"
+  if [ "$_sec1_rc" -ne 0 ]; then
+    [ "$_batch_rc" -eq 0 ] || cat "$TMP_DIR/sec47.log"
+    exit "$_sec1_rc"
+  fi
   echo "[SKIP] git / registry sources (file:// git URLs are exercised on POSIX hosts)"
-  sec4_cls
-  sec7_err
+  [ "$_batch_rc" -eq 0 ] || { cat "$TMP_DIR/sec47.log"; exit "$_batch_rc"; }
+  [ ! -e "$PFX_ERR/bin/broken$EXE" ] || fail "failed build left an executable"
+  echo "[PASS] install source classification table"
+  echo "[PASS] install errors"
 fi
 echo "[SUMMARY] pkg_install: all sections PASS"
