@@ -54,6 +54,7 @@ The images of two builds differ when only their `-o` basename differs (the Darwi
 | QBE | B7–B13 (Lean-model review): `dwl` narrowness marks surviving a refuted assumption (B7, B7b, B8); `gvn.c` jump uses as 32-bit (B9); `load.c` narrow store forwarding without masking (B10); `mem.c` `loadsw`/`loaduw` promotion (B11a–d); `copyref` of `=l cnew` (B12); `l` 0/1 phi (B13) | `tests/tv/qbe_bugs`, `tests/e2e/p100_qbe_soundness` (B7 in Pion) |
 | QBE | register-allocator parallel moves emitting `swap` with a stack slot (#536) | `tests/e2e/p100_qbe_soundness`, `tests/qbe_contract` negative controls |
 | QBE | Win64 `xmm6` listed caller-saved (#48) | K1(a) ABI table check at start-up |
+| QBE | `amd64_apple` jump tables lay in `__TEXT,__const` without a symbol of their own: the linker took each for a part of the string literal before it and dropped both where another object had the same literal, so a jump went by the bytes of a string or by another function's table | `tests/e2e/p161_qbe_weak_rodata`, `tests/e2e/p98_section_gc` |
 | QBE | generic instances releasing `Strong` temporaries shared with ones that do not | `compiler/src/core/weak_test.pion`, `tests/e2e/p_weak_ref` |
 | CAS | downstream code generation keyed on upstream sources instead of their stubs: cold and warm builds differed (#276); stub inline parity across packages (#474) | `tests/e2e/ws_parallel_build`, `tests/e2e/p96_pod_stack_rc_soundness` |
 | CAS | stub positions: moving lines above code invalidated importers / kept stale positions | `tests/e2e/stub_loc_parity` |

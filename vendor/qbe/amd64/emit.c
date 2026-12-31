@@ -1037,19 +1037,19 @@ emitjtbl(Blk *b, int id0, E *e, int emit_table)
 	fprintf(f, "\tjmpq *%%r11\n");
 	if (!emit_table)
 		return;
-	if (!T.windows) {
-		if (T.apple)
-			fprintf(f, ".section __TEXT,__const\n");
-		else
-			fprintf(f, ".section .rodata\n");
-	}
+	/* In COFF and Mach-O the table stays in the function's section. In
+	 * `__TEXT,__const` it would have no symbol of its own, and a Mach-O linker
+	 * takes it for a part of the symbol before it: often a weak string literal,
+	 * which it drops, table included, where another object has the same one. */
+	if (!T.windows && !T.apple)
+		fprintf(f, ".section .rodata\n");
 	fprintf(f, ".p2align 2\n");
 	fprintf(f, "%sjt%d:\n", T.asloc, jtid);
 	for (jk = 0; jk < b->njtbl; jk++)
 		fprintf(f, "\t.long %sbb%d - %sjt%d\n",
 			T.asloc, id0 + b->jtbl[jk]->id, T.asloc, jtid);
-	if (!T.windows)
-		fprintf(f, T.apple ? ".text\n" : ".previous\n");
+	if (!T.windows && !T.apple)
+		fprintf(f, ".previous\n");
 }
 
 static void

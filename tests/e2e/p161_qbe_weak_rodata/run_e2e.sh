@@ -8,7 +8,9 @@
 #    definition, and object relocations (code `+24`, static pointer tables) name the symbol itself;
 # 3. on the host, two objects defining the same weak literal link (text and
 #    --obj, with --gc-sections / -dead_strip) without a linker message into one
-#    copy that every code and data reference from both objects resolves to.
+#    copy that every code and data reference from both objects resolves to, and
+#    the jump table of neither goes with the copy that is dropped. A Mac with
+#    Rosetta does the same for `amd64_apple`.
 # 4. shared string literals (`pion_str_h<32 hex>_hdr`) in object form: ELF pools
 #    them in SHF_MERGE sections, Mach-O names them linker-private, COFF gives the
 #    COMDAT a short name. Linked, equal contents share one address, contents that
@@ -48,8 +50,9 @@ echo "p161 weak data parse (6 negative, 3 positive): OK"
 
 # One unit per side: the shared weak literal (a Pion string header, whose
 # `+24` is the `PionString` object: `len` then the bytes) and cstring, a `+24` code
-# reference, a direct code reference and a static pointer table.
+# reference, a direct code reference, a static pointer table and a jump table.
 for side in a b; do
+  [ "$side" = a ] && n=10 || n=20
   cat > "$TMP_DIR/u_$side.ssa" <<SSA
 weak section ".rodata" data \$wk_lit = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 23, b "weak-rodata-marker-7f3a", b 0 }
 weak section ".rodata" data \$wk_cs = { b "cstr-marker-91c2", b 0 }
@@ -63,6 +66,20 @@ export function l \$wk_cs_$side() {
 @start
 	%p =l copy \$wk_cs
 	ret %p
+}
+export function w \$wk_jt_$side(w %k) {
+@start
+	jtbl %k, @other, @k0, @k1, @k2, @k3
+@k0
+	ret $n
+@k1
+	ret $((n + 1))
+@k2
+	ret $((n + 2))
+@k3
+	ret $((n + 3))
+@other
+	ret $((n + 4))
 }
 SSA
 done
@@ -194,6 +211,7 @@ cat > "$TMP_DIR/drv.c" <<'C'
 #include <string.h>
 extern const char *wk_get_a(void), *wk_get_b(void), *wk_cs_a(void), *wk_cs_b(void);
 extern const char *wk_tab_a[2], *wk_tab_b[2];
+extern int wk_jt_a(int), wk_jt_b(int);
 /* The markers reversed, so the driver itself holds no copy of them. */
 static int same_rev(const char *s, const char *rev) {
 	size_t n = strlen(rev);
@@ -213,6 +231,11 @@ int main(void) {
 		printf("FAIL cstring\n");
 		return 1;
 	}
+	for (int k = 0; k < 5; k++)
+		if (wk_jt_a(k) != 10 + k || wk_jt_b(k) != 20 + k) {
+			printf("FAIL jump table %d: %d %d\n", k, wk_jt_a(k), wk_jt_b(k));
+			return 1;
+		}
 	return 0;
 }
 C
@@ -248,6 +271,12 @@ if [ "$OBJ_OK" = 1 ]; then
   "$QBE" --obj-batch "$TMP_DIR/u_a.ssa" "$TMP_DIR/u_a.o" "$TMP_DIR/u_b.ssa" "$TMP_DIR/u_b.o"
   link_run obj "$TMP_DIR/u_a.o" "$TMP_DIR/u_b.o"
   link_run mixed "$TMP_DIR/u_a.o" "$TMP_DIR/u_b.s"
+fi
+X64=
+if [ "$(uname -s)" = Darwin ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+  "$QBE" -t amd64_apple -o "$TMP_DIR/u_b_amd64_apple.s" "$TMP_DIR/u_b.ssa"
+  link_run amd64_apple -arch x86_64 "$TMP_DIR/u_a_amd64_apple.s" "$TMP_DIR/u_b_amd64_apple.s"
+  X64=", amd64_apple"
 fi
 # Weak data that is all zeros (a lazily filled table): one writable copy, which on
 # Mach-O is a private common symbol (ld of Xcode 16 rejects two weak zerofills).
@@ -445,4 +474,4 @@ SSA
     LIT="$LIT, lld, lld -O0"
   fi
 fi
-echo "PASS: p161_qbe_weak_rodata (parse + 7-target text / 5-target --obj linkage + host one-copy link: asm$([ "$OBJ_OK" = 1 ] && echo ', --obj, mixed')$LIT)"
+echo "PASS: p161_qbe_weak_rodata (parse + 7-target text / 5-target --obj linkage + host one-copy link: asm$([ "$OBJ_OK" = 1 ] && echo ', --obj, mixed')$X64$LIT)"
