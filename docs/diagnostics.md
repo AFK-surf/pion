@@ -2173,7 +2173,7 @@ pub fn describe(cmd : Cmd) -> String {
 
 ### L_MAP_KEYS_LENGTH
 
-Replace built-in `m.keys().length()` with `m.length()` to count Map entries in O(1) without allocating a key array. `--fix` drops `.keys()` only on a direct chain without intervening comments.
+Query built-in `Map` directly instead of `.keys().{length,is_empty,contains}`. `--fix` drops `.keys()` on direct comment-free chains (for `contains(k)`, only when `k` is provably pure and local).
 
 ```pion before
 pub fn count(m : Map[String, Int]) -> Int {
@@ -2633,7 +2633,7 @@ pub fn has_key(m : Map[String, Int], k : String) -> Bool {
 
 ### L_TO_BYTES_ALLOC
 
-Skip `String`/`Bytes` hop in `.to_string().to_bytes()` or `.to_bytes().length()`.
+Skip `String`/`Bytes` copies in `.to_string().to_bytes()` or `.{to_bytes,to_string}().{length,is_empty}()`.
 
 ```pion before
 pub fn buf_bytes(sb : StringBuilder, s : String) -> (Bytes, Int) {

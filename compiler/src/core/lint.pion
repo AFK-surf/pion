@@ -3611,32 +3611,40 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
 ///|
 /// Keep both dot positions from the checked tree. A user-defined keys()
 /// returning an Array also resolves the outer call to the builtin.
-/// Strict fail-closed check against `ast.pion`'s `Expr` variants: only pure
-/// leaves and recursive wrappers are allowed for `m.keys().contains(arg)`
-/// machine edits; `EIf`, `EMatch`, `EBlock`, `EClosure`, `EScope`, `ESpawn`,
-/// `EMutArg`, and any future variant stay diagnostic-only.
-fn lint_map_contains_arg_safe(e : Expr) -> Bool {
+fn lint_is_in_local_scope(ctx : LintDeclCtx, name : String) -> Bool {
+  let mut i = ctx.scopes.length() - 1
+  while i >= 0 {
+    match ctx.scopes[i].get(name) {
+      Some(_) => return true
+      None => ()
+    }
+    i = i - 1
+  }
+  false
+}
+
+///|
+/// Strict fail-closed snapshot-safety check for `m.keys().contains(arg)`:
+/// `Map` is a reference type, so any call, method call, operator dispatch,
+/// interpolation, module-level/TLS global read, or branch could mutate `m`
+/// (or trigger `#thread_local` initialization) before `m.contains(...)` runs.
+/// Only pure literals, proven local-scope identifiers, and dispatch-free
+/// structural nodes are safe for automatic `.keys()` removal.
+fn lint_map_contains_arg_safe(ctx : LintDeclCtx, e : Expr) -> Bool {
   match e {
     EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) |
     EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) |
-    EIdent(_, _) | EPath(_, _, _) | EUnit(_) => true
-    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EMove(x, _) |
-    EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) =>
-      lint_map_contains_arg_safe(x)
-    EBinary(_, l, r, _) | EIndex(l, r, _) =>
-      lint_map_contains_arg_safe(l) && lint_map_contains_arg_safe(r)
-    ECall(c, args, _) | EMethodCall(c, _, args, _) => {
-      if !lint_map_contains_arg_safe(c) { return false }
-      for a in args { if !lint_map_contains_arg_safe(a) { return false } }
-      true
-    }
-    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => {
-      for x in xs { if !lint_map_contains_arg_safe(x) { return false } }
+    EUnit(_) => true
+    EIdent(n, _) => lint_is_in_local_scope(ctx, n)
+    EField(x, _, _) | EMove(x, _) | ENamedArg(_, _, x, _) =>
+      lint_map_contains_arg_safe(ctx, x)
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) => {
+      for x in xs { if !lint_map_contains_arg_safe(ctx, x) { return false } }
       true
     }
     EStructLit(_, base, fields, _) => {
-      match base { Some(b) => if !lint_map_contains_arg_safe(b) { return false }; None => () }
-      for f in fields { if !lint_map_contains_arg_safe(f.value) { return false } }
+      match base { Some(b) => if !lint_map_contains_arg_safe(ctx, b) { return false }; None => () }
+      for f in fields { if !lint_map_contains_arg_safe(ctx, f.value) { return false } }
       true
     }
     _ => false
@@ -3659,7 +3667,7 @@ fn lint_note_map_keys_length(
         return
       }
       let allow_edit = match arg_opt {
-        Some(a) => lint_map_contains_arg_safe(a)
+        Some(a) => lint_map_contains_arg_safe(ctx, a)
         None => true
       }
       let rm = ctx.tc.resolved_method_calls
@@ -3720,6 +3728,11 @@ fn lint_emit_map_keys_lengths(
       (
         "counting Map entries via keys() allocates a temporary array",
         "call length() directly on the Map to count entries in constant time",
+      )
+    } else if is_contains {
+      (
+        "querying Map via keys().contains(k) allocates a temporary array",
+        "call contains(k) directly on the Map only when evaluating k cannot mutate the Map",
       )
     } else {
       (

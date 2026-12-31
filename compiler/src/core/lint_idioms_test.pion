@@ -260,6 +260,17 @@ test "lint_idioms: L_EMPTY_ELSE" {
   let both = "pub fn g(c : Bool) -> Unit { if c {} else {} }\n"
   lt_assert(li_test_codes(li_test_diags(both), "L_EMPTY_ELSE").length() == 0, "both empty must not trigger L_EMPTY_ELSE")
   lt_assert(li_test_codes(li_test_diags(both), "L_IDENTICAL_BRANCHES").length() == 1, "both empty must trigger L_IDENTICAL_BRANCHES")
+
+  // `if let PAT = { expr } { then } else {}` followed by `{ after }` deletes ONLY ` else {}`.
+  let iflet_ee =
+  "pub fn h(opt : Option[Int], sink : (String) -> Unit) -> Unit {\n" +
+  "  if let Some(_) = { opt } {\n    sink(\"then\")\n  } else {}\n" +
+  "  {\n    sink(\"after\")\n  }\n}\n"
+  let iflet_ee_exp =
+  "pub fn h(opt : Option[Int], sink : (String) -> Unit) -> Unit {\n" +
+  "  if let Some(_) = { opt } {\n    sink(\"then\")\n  }\n" +
+  "  {\n    sink(\"after\")\n  }\n}\n"
+  li_test_fix_idempotent(iflet_ee, "L_EMPTY_ELSE", iflet_ee_exp)
 }
 
 ///|
@@ -315,6 +326,20 @@ test "lint_idioms: L_IDENTICAL_BRANCHES" {
   lt_assert(li_test_codes(xp_ds, "L_IDENTICAL_BRANCHES").length() == 0, "cross-pkg #thread_local EPath must not trigger L_IDENTICAL_BRANCHES")
   let xp_pl = li_test_codes(xp_ds, "L_PUSH_LOOP_EXTEND")
   lt_assert(xp_pl.length() == 1 && xp_pl[0].edits.length() == 0, "cross-pkg #thread_local src with field dst must be diag-only: " + check_result_to_json(xp_pl))
+
+  // Closures have distinct physical identity per evaluation, so skip L_IDENTICAL_BRANCHES.
+  let cls_ib = "pub fn cl(c : Bool) -> () -> Int { if c { fn() -> Int { 1 } } else { fn() -> Int { 1 } } }\n"
+  lt_assert(li_test_codes(li_test_diags(cls_ib), "L_IDENTICAL_BRANCHES").length() == 0, "closure branches must not trigger L_IDENTICAL_BRANCHES")
+
+  // Impure condition mentions keeping side effects; pure condition stays concise.
+  let imp_ib =
+  "fn pop_ok(a : Array[Int]) -> Bool { a.pop().is_some() }\n" +
+  "pub fn ic(a : Array[Int]) -> Int { if pop_ok(a) { 7 } else { 7 } }\n"
+  let ds_imp_ib = li_test_codes(li_test_diags(imp_ib), "L_IDENTICAL_BRANCHES")
+  lt_assert(ds_imp_ib.length() == 1 && ds_imp_ib[0].message.contains("side effects"), "impure cond message must mention side effects: " + check_result_to_json(ds_imp_ib))
+  let pure_ib = "pub fn pc(b : Bool) -> Int { if b { 7 } else { 7 } }\n"
+  let ds_pure_ib = li_test_codes(li_test_diags(pure_ib), "L_IDENTICAL_BRANCHES")
+  lt_assert(ds_pure_ib.length() == 1 && !ds_pure_ib[0].message.contains("side effects"), "pure cond message should stay concise: " + check_result_to_json(ds_pure_ib))
 }
 
 ///|
@@ -468,6 +493,33 @@ test "lint_idioms: L_MANUAL_UNWRAP_OR" {
   "#thread_local\nlet DEF : Int = 9\n" +
   "pub fn tl(o : Option[Int]) -> Int { match o { Some(v) => v, None => DEF } }\n"
   lt_assert(li_test_codes(li_test_diags(tl_const), "L_MANUAL_UNWRAP_OR").length() == 0, "#thread_local const must not trigger L_MANUAL_UNWRAP_OR")
+
+  // Bindings from `if ... is Some(d)` and `guard ... is Some(d)` are in scope for `unwrap_or(d)`,
+  // and must not leak into `else`.
+  let scoped_is =
+  "pub fn si(a : Option[Int], b : Option[Int]) -> Int {\n" +
+  "  if b is Some(d) { match a { Some(v) => v, None => d } } else { 0 }\n" +
+  "}\n" +
+  "pub fn sg(a : Option[Int], b : Option[Int]) -> Int {\n" +
+  "  guard b is Some(d) else { return 0 }\n" +
+  "  match a { Some(v) => v, None => d }\n" +
+  "}\n"
+  let scoped_is_exp =
+  "pub fn si(a : Option[Int], b : Option[Int]) -> Int {\n" +
+  "  if b is Some(d) { a.unwrap_or(d) } else { 0 }\n" +
+  "}\n" +
+  "pub fn sg(a : Option[Int], b : Option[Int]) -> Int {\n" +
+  "  guard b is Some(d) else { return 0 }\n" +
+  "  a.unwrap_or(d)\n" +
+  "}\n"
+  li_test_fix_idempotent(scoped_is, "L_MANUAL_UNWRAP_OR", scoped_is_exp)
+
+  // `d` from `if b is Some(d)` is scoped to `then` (popped before `else`).
+  let no_leak =
+  "pub fn nl(a : Option[Int], b : Option[Int]) -> Int {\n" +
+  "  if b is Some(d) { let _ = d; 0 } else { match a { Some(v) => v, None => 9 } }\n" +
+  "}\n"
+  li_test_fix_idempotent(no_leak, "L_MANUAL_UNWRAP_OR", "pub fn nl(a : Option[Int], b : Option[Int]) -> Int {\n  if b is Some(d) { let _ = d; 0 } else { a.unwrap_or(9) }\n}\n")
 }
 
 ///|
@@ -981,6 +1033,23 @@ test "lint_idioms: L_TO_BYTES_ALLOC" {
   "  (sv.length(), sv.is_empty(), bv.length(), bv.is_empty(), ibv.length(), ibv.is_empty())\n" +
   "}\n"
   li_test_fix_idempotent(views_src, "L_TO_BYTES_ALLOC", views_exp)
+
+  // All 12 additional copy-for-size paths (SB/ImmBytes to_bytes, Bytes/ImmBytes/BytesView/ImmBytesView to_string).
+  let more_src =
+  "pub fn m1(sb : StringBuilder, ib : ImmBytes, b : Bytes, bv : BytesView, ibv : ImmBytesView) -> (Int, Bool, Int, Bool, Int, Bool) {\n" +
+  "  (sb.to_bytes().length(), sb.to_bytes().is_empty(), ib.to_bytes().length(), ib.to_bytes().is_empty(), b.to_string().length(), b.to_string().is_empty())\n" +
+  "}\n" +
+  "pub fn m2(ib : ImmBytes, bv : BytesView, ibv : ImmBytesView) -> (Int, Bool, Int, Bool, Int, Bool) {\n" +
+  "  (ib.to_string().length(), ib.to_string().is_empty(), bv.to_string().length(), bv.to_string().is_empty(), ibv.to_string().length(), ibv.to_string().is_empty())\n" +
+  "}\n"
+  let more_exp =
+  "pub fn m1(sb : StringBuilder, ib : ImmBytes, b : Bytes, bv : BytesView, ibv : ImmBytesView) -> (Int, Bool, Int, Bool, Int, Bool) {\n" +
+  "  (sb.length(), sb.is_empty(), ib.length(), ib.is_empty(), b.length(), b.is_empty())\n" +
+  "}\n" +
+  "pub fn m2(ib : ImmBytes, bv : BytesView, ibv : ImmBytesView) -> (Int, Bool, Int, Bool, Int, Bool) {\n" +
+  "  (ib.length(), ib.is_empty(), bv.length(), bv.is_empty(), ibv.length(), ibv.is_empty())\n" +
+  "}\n"
+  li_test_fix_idempotent(more_src, "L_TO_BYTES_ALLOC", more_exp)
 }
 
 ///|
