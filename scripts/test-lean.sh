@@ -288,6 +288,13 @@ if bad or len(found) + len(free) != expected:
 print("axioms: %d theorems, only propext / Classical.choice / Quot.sound" % expected)
 ' "$EXPECTED_THMS"
 
+echo "=== [3b] AutoAsyncRace multi-threaded check ==="
+if ! lake env lean -j 4 "$PROJ/PionProofs/AutoAsyncRace.lean"; then
+  echo "FAIL: PionProofs.AutoAsyncRace failed under lean -j 4" >&2
+  exit 1
+fi
+echo "AutoAsyncRace: pass under lean -j 4"
+
 fi
 
 if [ "$MODE" = --build-only ]; then
