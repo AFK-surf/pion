@@ -32,6 +32,11 @@ reason, fails the gate.
                   call that can panic). Without it these are listed as skipped.
 
 PION_MUTATION_JOBS controls parallel extraction for the Lean batch (default 2).
+PION_SOUNDNESS_LEAN_PATH, when set, runs `lean` directly with that LEAN_PATH
+instead of invoking `lake env lean` (avoiding Lake invocations while another
+`lake build` writes `.lake/`). Optional PION_SOUNDNESS_LD_LIBRARY_PATH and
+PION_SOUNDNESS_DYLD_LIBRARY_PATH forward Lake's shared library search paths to
+that `lean` process only.
 
 Prints one row per case (PASS (rejected) / FAIL (accepted!) / FAIL (wrong
 reason)) and a summary; exit 1 on any failure.
@@ -50,6 +55,9 @@ PIONC, QBE, WORK = (os.path.abspath(a) for a in sys.argv[1:4])
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 LEAN_PROJ = os.environ.get("PION_SOUNDNESS_LEAN_PROJ", "")
+LEAN_PATH = os.environ.get("PION_SOUNDNESS_LEAN_PATH", "")
+LEAN_LD_LIBRARY_PATH = os.environ.get("PION_SOUNDNESS_LD_LIBRARY_PATH", "")
+LEAN_DYLD_LIBRARY_PATH = os.environ.get("PION_SOUNDNESS_DYLD_LIBRARY_PATH", "")
 
 ROWS = []  # (chain, name, expected, status, detail)
 
@@ -453,7 +461,17 @@ def lean_cases(spec, jobs):
     text, locations, theorems = lean_batch(spec, jobs)
     lean_file = os.path.join(WORK, "AllLeanCases.lean")
     write(lean_file, text)
-    rc, out = run(["lake", "env", "lean", lean_file], cwd=LEAN_PROJ)
+    if LEAN_PATH:
+        env = dict(os.environ, LEAN_PATH=LEAN_PATH)
+        if LEAN_LD_LIBRARY_PATH:
+            env["LD_LIBRARY_PATH"] = LEAN_LD_LIBRARY_PATH
+        if LEAN_DYLD_LIBRARY_PATH:
+            env["DYLD_LIBRARY_PATH"] = LEAN_DYLD_LIBRARY_PATH
+        cmd = ["lean", lean_file]
+    else:
+        env = None
+        cmd = ["lake", "env", "lean", lean_file]
+    rc, out = run(cmd, cwd=LEAN_PROJ, env=env)
     print(f"lean batch exited with {rc}", flush=True)
     if rc != 1:
         raise RuntimeError(f"unexpected Lean batch exit {rc}: {out}")

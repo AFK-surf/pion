@@ -60,8 +60,17 @@ esac
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export PATH="${ELAN_HOME:-$HOME/.elan}/bin:$PATH"
 clean_work=0
+extract_all_pid=""
 mut_pid=""
 mut_tmp=""
+bc_pid=""
+bc_started=0
+heap_pid=""
+heap_started=0
+MUT_LEAN_PATH=""
+MUT_LD_LIBRARY_PATH=""
+MUT_DYLD_LIBRARY_PATH=""
+bg_pid=""
 if [ -n "${LEAN_WORK:-}" ]; then
   WORK="$LEAN_WORK"
   mkdir -p "$WORK"
@@ -70,45 +79,207 @@ else
   clean_work=1
 fi
 MUT_LOG="$WORK/soundness-mut.log"
-start_mutations() {
-  QBE_BIN="$(dirname -- "$PIONC")/qbe"
-  [ -x "$QBE_BIN" ] || QBE_BIN="$ROOT_DIR/out/qbe"
-  mut_sig=0
-  trap 'mut_sig=130' INT
-  trap 'mut_sig=143' TERM
-  mut_tmp=$(mktemp -d "$WORK/mut-tmp.XXXXXXXX")
-  TMPDIR="$mut_tmp" PION_SOUNDNESS_LEAN_PROJ="$PROJ" \
-    python3 -I -c 'import os, sys
+BC_OUT="$WORK/borrow_cert"
+kill_bg() {
+  _kb_pid=$1
+  [ -n "$_kb_pid" ] && [ "$_kb_pid" -gt 0 ] 2>/dev/null && [ "$_kb_pid" != "$$" ] || return 0
+  kill -TERM "-$_kb_pid" 2>/dev/null || kill -TERM "$_kb_pid" 2>/dev/null || true
+  _kb_i=0
+  while [ "$_kb_i" -lt 20 ] && { kill -0 "$_kb_pid" 2>/dev/null || kill -0 "-$_kb_pid" 2>/dev/null; }; do
+    sleep 0.05
+    _kb_i=$((_kb_i + 1))
+  done
+  if kill -0 "$_kb_pid" 2>/dev/null || kill -0 "-$_kb_pid" 2>/dev/null; then
+    kill -KILL "-$_kb_pid" 2>/dev/null || kill -KILL "$_kb_pid" 2>/dev/null || true
+  fi
+  wait "$_kb_pid" 2>/dev/null || true
+}
+spawn_bg() {
+  # Run each background task in its own process group at POSIX nice +10 (equivalent
+  # to `nice -n 10`) so foreground `lake build` keeps priority on shared cores;
+  # degrades gracefully if setsid or nice is unavailable or denied.
+  _sb_log=$1
+  shift
+  bg_sig=0
+  trap 'bg_sig=130' INT
+  trap 'bg_sig=143' TERM
+  python3 -I -c 'import os, sys
 try:
     os.setsid()
 except PermissionError:
     os.setpgid(0, 0)
-os.execvp(sys.argv[1], sys.argv[1:])' \
-    sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$QBE_BIN" \
-    > "$MUT_LOG" 2>&1 &
-  mut_pid=$!
+try:
+    if hasattr(os, "nice"):
+        os.nice(10)
+except OSError:
+    pass
+os.execvp(sys.argv[1], sys.argv[1:])' "$@" > "$_sb_log" 2>&1 &
+  bg_pid=$!
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  if [ "$mut_sig" -ne 0 ]; then
-    exit "$mut_sig"
+  if [ "$bg_sig" -ne 0 ]; then
+    exit "$bg_sig"
+  fi
+}
+start_borrow_cert() {
+  bc_started=1
+  rm -rf "$BC_OUT"
+  python3 -I "$ROOT_DIR/tests/lean/borrow_cert/gen_cases.py" "$BC_OUT"
+  cat "$ROOT_DIR/compiler/src/core/borrow_cert_core.pion" "$BC_OUT/native_cases.pion" > "$BC_OUT/main.pion"
+  spawn_bg "$BC_OUT/build.log" env PION_CACHE_DIR="$BC_OUT/cas" \
+    "$PIONC" build --release -o "$BC_OUT/runner" "$BC_OUT/main.pion"
+  bc_pid=$bg_pid
+}
+start_mutations() {
+  QBE_BIN="$(dirname -- "$PIONC")/qbe"
+  [ -x "$QBE_BIN" ] || QBE_BIN="$ROOT_DIR/out/qbe"
+  mut_tmp=$(mktemp -d "$WORK/mut-tmp.XXXXXXXX")
+  spawn_bg "$MUT_LOG" env \
+    TMPDIR="$mut_tmp" \
+    PION_SOUNDNESS_LEAN_PROJ="$PROJ" \
+    ${MUT_LEAN_PATH:+"PION_SOUNDNESS_LEAN_PATH=$MUT_LEAN_PATH"} \
+    ${MUT_LD_LIBRARY_PATH:+"PION_SOUNDNESS_LD_LIBRARY_PATH=$MUT_LD_LIBRARY_PATH"} \
+    ${MUT_DYLD_LIBRARY_PATH:+"PION_SOUNDNESS_DYLD_LIBRARY_PATH=$MUT_DYLD_LIBRARY_PATH"} \
+    sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$QBE_BIN"
+  mut_pid=$bg_pid
+}
+start_heap_gate() {
+  heap_started=1
+  mkdir -p "$HEAP"
+  rm -rf "$HEAP/dep" "$HEAP/words"
+  rm -f "$HEAP/gate.log" "$HEAP/cside.out" "$HEAP/heapcases.out" "$HEAP/lean.out"
+  cat > "$HEAP/gate.sh" <<'EOF'
+set -eu
+root=$1
+pionc=$2
+heap=$3
+proj=$4
+shift 4
+cd "$proj"
+run_lean() {
+  if [ -n "${HEAP_LEAN_PATH:-}" ]; then
+    (
+      export LEAN_PATH="$HEAP_LEAN_PATH"
+      if [ -n "${HEAP_LD_LIBRARY_PATH:-}" ]; then
+        export LD_LIBRARY_PATH="$HEAP_LD_LIBRARY_PATH"
+      fi
+      if [ -n "${HEAP_DYLD_LIBRARY_PATH:-}" ]; then
+        export DYLD_LIBRARY_PATH="$HEAP_DYLD_LIBRARY_PATH"
+      fi
+      exec lean "$1"
+    )
+  else
+    lake env lean "$1"
+  fi
+}
+cside_pid=""
+hc_pid=""
+stop_lean() {
+  if [ -n "${cside_pid:-}" ]; then kill -TERM "$cside_pid" 2>/dev/null || true; fi
+  if [ -n "${hc_pid:-}" ]; then kill -TERM "$hc_pid" 2>/dev/null || true; fi
+}
+trap 'stop_lean; exit 130' INT
+trap 'stop_lean; exit 143' TERM
+run_lean CSide.lean > "$heap/cside.out" 2>&1 &
+cside_pid=$!
+run_lean HeapCases.lean > "$heap/heapcases.out" 2>&1 &
+hc_pid=$!
+cside_rc=0
+hc_rc=0
+wait "$cside_pid" || cside_rc=$?
+cside_pid=""
+wait "$hc_pid" || hc_rc=$?
+hc_pid=""
+if [ "$cside_rc" -ne 0 ] || [ "$hc_rc" -ne 0 ]; then
+  [ -s "$heap/cside.out" ] && cat "$heap/cside.out"
+  [ -s "$heap/heapcases.out" ] && cat "$heap/heapcases.out"
+  echo "FAIL: heap Lean evaluation (CSide rc=$cside_rc, HeapCases rc=$hc_rc)" >&2
+  exit 1
+fi
+cat "$heap/cside.out" "$heap/heapcases.out" > "$heap/lean.out"
+PION_CACHE_DIR="$heap/cas" python3 -I "$root/tests/lean/heap/runner.py" "$pionc" "$heap" "$heap/lean.out" "$@"
+
+mkdir -p "$heap/neg/dep/src" "$heap/neg/root/src"
+# A package that is only imported is part of the program too, with all that C can call in it.
+printf '[package]\nname = "dep"\nversion = "0.1.0"\n' > "$heap/neg/dep/pion.toml"
+printf 'extern "C" fn size(xs : Array[Int]) -> Int = "dep_size" { xs.length() }\npub fn one() -> Int { 1 }\n' > "$heap/neg/dep/src/lib.pion"
+printf '[package]\nname = "root"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' > "$heap/neg/root/pion.toml"
+printf 'import "dep"\nfn two() -> Int { dep::one() + 1 }\n' > "$heap/neg/root/src/lib.pion"
+"$pionc" extract-lean --pkg root --out "$heap/dep" "$heap/neg/root" > /dev/null
+grep -rqF 'Px.dep.size.export' "$heap/dep/Px" || { echo "FAIL: C cannot call dep::size" >&2; exit 1; }
+# Each of two packages that do not know of each other has the comparison it needs.
+for dep in dep_p:DepP dep_q:DepQ; do
+  grep -rqF -- "\"implfn:==|Array[Int]|${dep%:*}|equal\"" "$proj/Px/${dep#*:}" || { echo "FAIL: $dep has no == of Array[Int]" >&2; exit 1; }
+done
+for f in 'two words:Two words' '代码:代码' "a»b:A'bb"; do
+  printf 'fn at() -> Int { 1 }\n' > "$heap/neg/${f%:*}.pion"
+  "$pionc" extract-lean --out "$heap/words" "$heap/neg/${f%:*}.pion" > /dev/null
+  grep -qxF "import Px.«${f#*:}».M0" "$heap/words/Px/${f#*:}.lean" || { echo "FAIL: import of the file ${f%:*}.pion" >&2; exit 1; }
+done
+# What nothing can run: the type of a number is part of what a conversion is, C has no value of a
+# type without any, and it may call the functions that it knows by name.
+for want in '"as(Int) -> Double"' '"as(UInt) -> Double"' '"Pion.Embed const:heap_forms::ES(' '"Pion.Embed const:heap_forms::EV(' \
+  'Rt.never : PionM Pt.heap_forms.Void' 'Rt.never : PionM Pt.heap_forms.Dead' \
+  'Px.heap_forms.cb_plain.export false' 'Px.heap_forms.cb_any.export true'; do
+  grep -rqF -- "$want" "$proj/Px/HeapForms" "$proj/Px/HeapForms.lean" || { echo "FAIL: heap_forms has no $want" >&2; exit 1; }
+done
+EOF
+  spawn_bg "$HEAP/gate.log" env \
+    ${MUT_LEAN_PATH:+"HEAP_LEAN_PATH=$MUT_LEAN_PATH"} \
+    ${MUT_LD_LIBRARY_PATH:+"HEAP_LD_LIBRARY_PATH=$MUT_LD_LIBRARY_PATH"} \
+    ${MUT_DYLD_LIBRARY_PATH:+"HEAP_DYLD_LIBRARY_PATH=$MUT_DYLD_LIBRARY_PATH"} \
+    sh -eu "$HEAP/gate.sh" "$ROOT_DIR" "$PIONC" "$HEAP" "$PROJ" $RUN_PKGS
+  heap_pid=$bg_pid
+}
+run_lake_build() {
+  _lb_log=$1
+  _lb_status=$2
+  shift 2
+  : > "$_lb_status"
+  (
+    # Lake uses Lean's thread pool (LEAN_NUM_THREADS) for parallel module builds;
+    # child `lean` processes are capped separately via weakLeanArgs -j above.
+    if [ -n "${LEAN_LAKE_JOBS:-}" ]; then
+      export LEAN_NUM_THREADS="$LEAN_LAKE_JOBS"
+    fi
+    rc=0
+    lake build "$@" || rc=$?
+    printf '%s\n' "$rc" > "$_lb_status"
+  ) 2>&1 | tee "$_lb_log"
+  _lb_rc=$(cat "$_lb_status")
+  [ -n "$_lb_rc" ] || _lb_rc=1
+  if [ "$_lb_rc" -ne 0 ] || grep -q '^error' "$_lb_log"; then
+    echo "FAIL: lake build $* (rc=$_lb_rc)" >&2
+    exit 1
+  fi
+  if grep -q "declaration uses .sorry" "$_lb_log"; then
+    echo "FAIL: a declaration uses sorry" >&2
+    exit 1
   fi
 }
 cleanup() {
   rc=$?
   trap - EXIT INT TERM
-  if [ -n "${mut_pid:-}" ] && [ "$mut_pid" -gt 0 ] 2>/dev/null && [ "$mut_pid" != "$$" ]; then
-    kill -TERM "-$mut_pid" 2>/dev/null || kill -TERM "$mut_pid" 2>/dev/null || true
-    i=0
-    while [ "$i" -lt 20 ] && { kill -0 "$mut_pid" 2>/dev/null || kill -0 "-$mut_pid" 2>/dev/null; }; do
-      sleep 0.05
-      i=$((i + 1))
-    done
-    if kill -0 "$mut_pid" 2>/dev/null || kill -0 "-$mut_pid" 2>/dev/null; then
-      kill -KILL "-$mut_pid" 2>/dev/null || kill -KILL "$mut_pid" 2>/dev/null || true
+  kill_bg "${mut_pid:-}"
+  mut_pid=""
+  if [ -n "${heap_pid:-}" ]; then
+    kill_bg "$heap_pid"
+    heap_pid=""
+    if [ "$rc" -ne 0 ] && [ -s "$HEAP/gate.log" ]; then
+      echo "=== heap gate.log ===" >&2
+      cat "$HEAP/gate.log" >&2
     fi
-    wait "$mut_pid" 2>/dev/null || true
-    mut_pid=""
   fi
+  if [ -n "${bc_pid:-}" ]; then
+    kill_bg "$bc_pid"
+    bc_pid=""
+    if [ "$rc" -ne 0 ] && [ -s "$BC_OUT/build.log" ]; then
+      echo "=== borrow_cert build.log ===" >&2
+      cat "$BC_OUT/build.log" >&2
+    fi
+  fi
+  kill_bg "${extract_all_pid:-}"
+  extract_all_pid=""
   if [ -n "${mut_tmp:-}" ]; then
     rm -rf "$mut_tmp"
     mut_tmp=""
@@ -123,7 +294,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 PROJ="$WORK/proj"
 AENEAS_REV=2e3d448828
-BC_OUT="$WORK/borrow_cert"
 HEAP="$WORK/heap"
 RUN_PKGS=$(sed -n "s|^run |$ROOT_DIR/|p" "$ROOT_DIR/tests/lean/extract-pkgs.txt")
 
@@ -191,12 +361,10 @@ if grep -q '^def Px.heap_cases.c_zig_names ' "$HEAP"/only/Px/HeapCases/M*.lean |
   exit 1
 fi
 python3 -I "$ROOT_DIR/tests/lean/heap/exec.py" "$ROOT_DIR" "$HEAP/run" "$PROJ" $RUN_PKGS
-(
-  cd "$ROOT_DIR"
-  "$PIONC" extract-lean --out "$HEAP/all" compiler/src/core compiler/src/cli
-  for p in std/*/; do "$PIONC" extract-lean --out "$HEAP/all" "$p"; done
-) > "$WORK/extract-all.log" 2>&1 &
-extract_all_pid=$!
+spawn_bg "$WORK/extract-all.log" \
+  sh -eu -c 'cd "$1" && "$2" extract-lean --out "$3" compiler/src/core compiler/src/cli && for p in std/*/; do "$2" extract-lean --out "$3" "$p"; done' \
+  _ "$ROOT_DIR" "$PIONC" "$HEAP/all"
+extract_all_pid=$bg_pid
 cp -R "$ROOT_DIR/tests/lean/models" "$PROJ/Models"
 cp -R "$ROOT_DIR/tests/lean/proofs" "$PROJ/PionProofs"
 for lib in $LIBS; do
@@ -227,44 +395,59 @@ fi
 # The axiom gate runs this module below and validates its output.
 mv "$PROJ/PionProofs/CheckAxioms.lean" "$PROJ/CheckAxioms.lean"
 
-echo "=== [2/7] lake build PionLean $LIBS ==="
-: > "$WORK/build.status"
-(
-  # Lake uses Lean's thread pool (LEAN_NUM_THREADS) for parallel module builds;
-  # child `lean` processes are capped separately via weakLeanArgs -j above.
-  if [ -n "${LEAN_LAKE_JOBS:-}" ]; then
-    export LEAN_NUM_THREADS="$LEAN_LAKE_JOBS"
-  fi
-  rc=0
-  lake build PionLean $LIBS || rc=$?
-  printf '%s\n' "$rc" > "$WORK/build.status"
-) 2>&1 | tee "$WORK/build.log"
-RC=$(cat "$WORK/build.status")
-[ -n "$RC" ] || RC=1
-if [ "$RC" -ne 0 ] || grep -q '^error' "$WORK/build.log"; then
-  echo "FAIL: lake build of the translations / proofs (rc=$RC)" >&2
-  exit 1
-fi
-if grep -q "declaration uses .sorry" "$WORK/build.log"; then
-  echo "FAIL: a declaration uses sorry" >&2
-  exit 1
+if [ "$MODE" != --build-only ]; then
+  # Overlap borrow_cert native build with Lake builds and [3/7].
+  start_borrow_cert
+  echo "=== [2/7] lake build PionLean PionLean.Refine PionLean.Sem.Rt HeapExec, then Models PionProofs Pt Px ==="
+  run_lake_build "$WORK/build-pionlean.log" "$WORK/build-pionlean.status" \
+    PionLean PionLean.Refine PionLean.Sem.Rt HeapExec
+  # Read the environment once after PionLean and HeapExec .oleans are finished
+  # so background Lean gates invoke `lean` directly without calling `lake env`
+  # while `lake build Models PionProofs Pt Px` writes `.lake/`.
+  MUT_ENV_FILE="$WORK/mut-lean.env"
+  rm -f "$MUT_ENV_FILE"
+  lake env sh -c 'printf "%s\n%s\n%s\n" "${LEAN_PATH-}" "${LD_LIBRARY_PATH-}" "${DYLD_LIBRARY_PATH-}" > "$1"' _ "$MUT_ENV_FILE"
+  {
+    IFS= read -r MUT_LEAN_PATH || true
+    IFS= read -r MUT_LD_LIBRARY_PATH || true
+    IFS= read -r MUT_DYLD_LIBRARY_PATH || true
+  } < "$MUT_ENV_FILE"
+  rm -f "$MUT_ENV_FILE"
+  [ -n "$MUT_LEAN_PATH" ] || { echo "FAIL: lake env returned empty LEAN_PATH" >&2; exit 1; }
+  start_mutations
+  start_heap_gate
+  run_lake_build "$WORK/build.log" "$WORK/build.status" Models PionProofs Pt Px
+else
+  echo "=== [2/7] lake build PionLean $LIBS ==="
+  run_lake_build "$WORK/build.log" "$WORK/build.status" PionLean $LIBS
 fi
 echo "lake build: exit 0, 0 errors"
-if ! wait "$extract_all_pid"; then
+ea_rc=0
+wait "$extract_all_pid" || ea_rc=$?
+extract_all_pid=""
+if [ "$ea_rc" -ne 0 ]; then
   cat "$WORK/extract-all.log" >&2
   echo "FAIL: pionc extract-lean of the compiler and std" >&2
   exit 1
 fi
 rm -rf "$HEAP/all"
 
-# Overlap the read-only mutation gate with [3/7] #print axioms and [4-5/7].
-if [ "$MODE" != --build-only ]; then
-  start_mutations
-fi
-
 echo "=== [3/7] #print axioms ==="
 set +e
-AXIOMS_OUT=$(lake env lean CheckAxioms.lean 2>&1)
+if [ -n "${MUT_LEAN_PATH:-}" ]; then
+  AXIOMS_OUT=$(
+    export LEAN_PATH="$MUT_LEAN_PATH"
+    if [ -n "${MUT_LD_LIBRARY_PATH:-}" ]; then
+      export LD_LIBRARY_PATH="$MUT_LD_LIBRARY_PATH"
+    fi
+    if [ -n "${MUT_DYLD_LIBRARY_PATH:-}" ]; then
+      export DYLD_LIBRARY_PATH="$MUT_DYLD_LIBRARY_PATH"
+    fi
+    lean CheckAxioms.lean 2>&1
+  )
+else
+  AXIOMS_OUT=$(lake env lean CheckAxioms.lean 2>&1)
+fi
 RC=$?
 set -e
 printf '%s\n' "$AXIOMS_OUT"
@@ -308,18 +491,19 @@ if [ "$MODE" = --gates-only ]; then
   start_mutations
 fi
 echo "=== [4–5/7] native against Lean, and the borrow certificate cases ==="
-rm -rf "$BC_OUT"
-python3 -I "$ROOT_DIR/tests/lean/borrow_cert/gen_cases.py" "$BC_OUT"
-cat "$ROOT_DIR/compiler/src/core/borrow_cert_core.pion" "$BC_OUT/native_cases.pion" > "$BC_OUT/main.pion"
-PION_CACHE_DIR="$BC_OUT/cas" "$PIONC" build --release -o "$BC_OUT/runner" "$BC_OUT/main.pion" > "$BC_OUT/build.log" 2>&1 &
-bc_pid=$!
-if ! { lake env lean CSide.lean && lake env lean HeapCases.lean; } > "$HEAP/lean.out" 2>&1; then
-  cat "$HEAP/lean.out" >&2
-  exit 1
+if [ "$bc_started" -eq 0 ]; then
+  start_borrow_cert
 fi
-if ! wait "$bc_pid"; then
-  cat "$BC_OUT/build.log" >&2
-  exit 1
+if [ "$heap_started" -eq 0 ]; then
+  start_heap_gate
+fi
+bc_rc=0
+wait "$bc_pid" || bc_rc=$?
+bc_pid=""
+if [ "$bc_rc" -ne 0 ]; then
+  [ -s "$BC_OUT/build.log" ] && cat "$BC_OUT/build.log" >&2
+  echo "FAIL: borrow certificate build (rc=$bc_rc)" >&2
+  exit "$bc_rc"
 fi
 "$BC_OUT/runner" > "$BC_OUT/native.out"
 if ! diff -u "$BC_OUT/expected.out" "$BC_OUT/native.out"; then
@@ -327,32 +511,14 @@ if ! diff -u "$BC_OUT/expected.out" "$BC_OUT/native.out"; then
   exit 1
 fi
 echo "borrow_cert: $(wc -l < "$BC_OUT/expected.out" | tr -d ' ') cases equal the expected verdicts"
-PION_CACHE_DIR="$HEAP/cas" python3 -I "$ROOT_DIR/tests/lean/heap/runner.py" "$PIONC" "$HEAP" "$HEAP/lean.out" $RUN_PKGS
-
-mkdir -p "$HEAP/neg/dep/src" "$HEAP/neg/root/src"
-# A package that is only imported is part of the program too, with all that C can call in it.
-printf '[package]\nname = "dep"\nversion = "0.1.0"\n' > "$HEAP/neg/dep/pion.toml"
-printf 'extern "C" fn size(xs : Array[Int]) -> Int = "dep_size" { xs.length() }\npub fn one() -> Int { 1 }\n' > "$HEAP/neg/dep/src/lib.pion"
-printf '[package]\nname = "root"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' > "$HEAP/neg/root/pion.toml"
-printf 'import "dep"\nfn two() -> Int { dep::one() + 1 }\n' > "$HEAP/neg/root/src/lib.pion"
-"$PIONC" extract-lean --pkg root --out "$HEAP/dep" "$HEAP/neg/root" > /dev/null
-grep -rqF 'Px.dep.size.export' "$HEAP/dep/Px" || { echo "FAIL: C cannot call dep::size" >&2; exit 1; }
-# Each of two packages that do not know of each other has the comparison it needs.
-for dep in dep_p:DepP dep_q:DepQ; do
-  grep -rqF -- "\"implfn:==|Array[Int]|${dep%:*}|equal\"" "$PROJ/Px/${dep#*:}" || { echo "FAIL: $dep has no == of Array[Int]" >&2; exit 1; }
-done
-for f in 'two words:Two words' '代码:代码' "a»b:A'bb"; do
-  printf 'fn at() -> Int { 1 }\n' > "$HEAP/neg/${f%:*}.pion"
-  "$PIONC" extract-lean --out "$HEAP/words" "$HEAP/neg/${f%:*}.pion" > /dev/null
-  grep -qxF "import Px.«${f#*:}».M0" "$HEAP/words/Px/${f#*:}.lean" || { echo "FAIL: import of the file ${f%:*}.pion" >&2; exit 1; }
-done
-# What nothing can run: the type of a number is part of what a conversion is, C has no value of a
-# type without any, and it may call the functions that it knows by name.
-for want in '"as(Int) -> Double"' '"as(UInt) -> Double"' '"Pion.Embed const:heap_forms::ES(' '"Pion.Embed const:heap_forms::EV(' \
-  'Rt.never : PionM Pt.heap_forms.Void' 'Rt.never : PionM Pt.heap_forms.Dead' \
-  'Px.heap_forms.cb_plain.export false' 'Px.heap_forms.cb_any.export true'; do
-  grep -rqF -- "$want" "$PROJ/Px/HeapForms" "$PROJ/Px/HeapForms.lean" || { echo "FAIL: heap_forms has no $want" >&2; exit 1; }
-done
+heap_rc=0
+wait "$heap_pid" || heap_rc=$?
+heap_pid=""
+[ -s "$HEAP/gate.log" ] && cat "$HEAP/gate.log"
+if [ "$heap_rc" -ne 0 ]; then
+  echo "FAIL: heap gate (rc=$heap_rc)" >&2
+  exit "$heap_rc"
+fi
 
 echo "=== [6/7] soundness mutation gate ==="
 mut_rc=0
