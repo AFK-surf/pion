@@ -5649,25 +5649,29 @@ struct DrvWsServerPkg {
   pkg_abs : String
   ws_prefix : String
   mf_text : String
+  mut mf_fp : String
   editable : Bool
   test_local : Bool
   test_only : Bool
-  test_err_rels : Array[String]
-  test_read_errs : Map[String, String]
-  blocked_dirs : Map[String, Bool]
-  blocked_list : Array[String]
+  mut test_err_rels : Array[String]
+  mut test_read_errs : Map[String, String]
+  mut blocked_dirs : Map[String, Bool]
+  mut blocked_list : Array[String]
+  struct_blocked : Array[String]
   trans_topo : Array[Int]
   trans_names : Array[String]
   test_closure_topo : Array[Int]
-  base_rels : Array[String]
-  base_paths : Array[String]
-  base_sources : Array[String]
-  base_src_by_rel : Map[String, String]
+  mut base_rels : Array[String]
+  mut base_paths : Array[String]
+  mut base_sources : Array[String]
+  mut base_file_fps : Array[String]
+  mut base_src_by_rel : Map[String, String]
   base_parsed : Map[String, ParseResult]
-  test_rels : Array[String]
-  test_paths : Array[String]
-  test_sources : Array[String]
-  test_src_by_rel : Map[String, String]
+  mut test_rels : Array[String]
+  mut test_paths : Array[String]
+  mut test_sources : Array[String]
+  mut test_file_fps : Array[String]
+  mut test_src_by_rel : Map[String, String]
   test_parsed : Map[String, ParseResult]
   mut prod_cache : Array[DrvWsPkgProd]
   mut test_cache : Array[DrvWsPkgTest]
@@ -5678,6 +5682,13 @@ struct DrvWsServerState {
   root_dir : String
   root_abs : String
   root_mf_text : String
+  root_mf_glob_members : Option[Array[String]]
+  can_inc_reload : Bool
+  mut manifest_files : Array[(String, String, String)]
+  lock_path : String
+  lock_existed : Bool
+  lock_text : String
+  mut lock_fp : String
   cwd : String
   locked : Bool
   offline : Bool
@@ -5691,10 +5702,10 @@ struct DrvWsServerState {
   /// plus lowercase keys that collide on disk, for O(1) collision checks when clean.
   /// `base_all_lower` unions prod + test files so cross-table collisions
   /// (e.g. `x_TEST.pion` vs `x_test.pion`) are caught when `include_tests: true`.
-  base_prod_lower : Map[String, Array[String]]
-  base_all_lower : Map[String, Array[String]]
-  dup_prod_keys : Array[String]
-  dup_all_keys : Array[String]
+  mut base_prod_lower : Map[String, Array[String]]
+  mut base_all_lower : Map[String, Array[String]]
+  mut dup_prod_keys : Array[String]
+  mut dup_all_keys : Array[String]
   warnings : Array[String]
   mut next_gen : Int64
   mut answers : Array[DrvWsAnswer]
@@ -5957,6 +5968,7 @@ fn drv_ws_snapshot_dirs_rec(
   is_root : Bool,
   blocked : Map[String, Bool],
   blocked_list : Array[String],
+  struct_list : Array[String],
 ) -> Unit {
   let kind = drv_lstat_kind(cur_abs)
   if kind == 0 {
@@ -5966,17 +5978,20 @@ fn drv_ws_snapshot_dirs_rec(
     if !fs_is_dir(world, cur_abs) {
       blocked.set(rel_prefix, true)
       blocked_list.push(rel_prefix)
+      struct_list.push(rel_prefix)
       return
     }
   } else if kind != 2 {
     blocked.set(rel_prefix, true)
     blocked_list.push(rel_prefix)
+    struct_list.push(rel_prefix)
     return
   }
   let entries = fs_list_dir(world, cur_abs)
   if drv_str_arr_contains(entries, "pion.toml") {
     blocked.set(rel_prefix, true)
     blocked_list.push(rel_prefix)
+    struct_list.push(rel_prefix)
     return
   }
   for name in entries {
@@ -5987,11 +6002,14 @@ fn drv_ws_snapshot_dirs_rec(
     let child_kind = drv_lstat_kind(full)
     let child_rel = rel_prefix + name + "/"
     if child_kind == 2 {
-      drv_ws_snapshot_dirs_rec(world, full, child_rel, false, blocked, blocked_list)
+      drv_ws_snapshot_dirs_rec(world, full, child_rel, false, blocked, blocked_list, struct_list)
     } else if child_kind != 0 {
       // Block symlink dirs and existing regular files used as dir prefixes.
       blocked.set(child_rel, true)
       blocked_list.push(child_rel)
+      if child_kind != 1 {
+        struct_list.push(child_rel)
+      }
     }
   }
 }
@@ -6000,12 +6018,238 @@ fn drv_ws_snapshot_dirs_rec(
 fn drv_ws_snapshot_blocked_dirs(
   world : World,
   pkg_dir : String,
-) -> (Map[String, Bool], Array[String]) {
+) -> (Map[String, Bool], Array[String], Array[String]) {
   let blocked : Map[String, Bool] = Map([])
   let blocked_list : Array[String] = []
-  drv_ws_snapshot_dirs_rec(world, drv_join_path(pkg_dir, "src"), "src/", true, blocked, blocked_list)
-  drv_ws_snapshot_dirs_rec(world, drv_join_path(pkg_dir, "tests"), "tests/", true, blocked, blocked_list)
-  (blocked, drv_merge_sort_strs(blocked_list))
+  let struct_list : Array[String] = []
+  drv_ws_snapshot_dirs_rec(world, drv_join_path(pkg_dir, "src"), "src/", true, blocked, blocked_list, struct_list)
+  drv_ws_snapshot_dirs_rec(world, drv_join_path(pkg_dir, "tests"), "tests/", true, blocked, blocked_list, struct_list)
+  (blocked, drv_merge_sort_strs(blocked_list), drv_merge_sort_strs(struct_list))
+}
+
+///|
+fn drv_ws_stable_fp(fp : String) -> Bool {
+  fp.length() > 2 && str_code_at(fp, 0) == 115 && str_code_at(fp, 1) == 58
+}
+///|
+fn drv_ws_init_fp(world : World, path : String, racy_ms : Int64) -> String {
+  if racy_ms <= 0L { return "" }
+  match drv_cli_stat_fp(world, path) { Some(fp) if drv_ws_stable_fp(fp) => fp, _ => "" }
+}
+///|
+fn drv_ws_expand_members_canon(world : World, root_dir : String, mf : PackageManifest) -> Option[Array[String]] {
+  let dirs = match drv_expand_workspace_members(world, root_dir, mf) { Ok(v) => v, Err(_) => return None }
+  let out : Array[String] = []
+  for d in dirs { out.push(drv_canon_dir(world, d)) }
+  Some(drv_merge_sort_strs(out))
+}
+///|
+fn drv_ws_check_unchanged(world : World, path : String, expect : String, prev_fp : String, cur_fp_opt : Option[String]) -> Option[String] {
+  let cur_fp = match cur_fp_opt { Some(f) if f.length() > 0 => f, _ => drv_cli_stat_fp(world, path).unwrap_or("") }
+  if drv_ws_stable_fp(prev_fp) && drv_ws_stable_fp(cur_fp) && cur_fp == prev_fp { return Some(prev_fp) }
+  if drv_lstat_kind(path) != 1 { return None }
+  match drv_read_source_with_fd_fp(world, path) {
+    Ok((txt, new_fp)) if txt == expect => Some(if drv_ws_stable_fp(new_fp) { new_fp } else { "" })
+    _ => None
+  }
+}
+///|
+fn drv_ws_rebuild_lower_maps(ws : DrvWsServerState) -> Unit {
+  let pl : Map[String, Array[String]] = Map([]); let al : Map[String, Array[String]] = Map([])
+  let dp : Array[String] = []; let da : Array[String] = []; let sp : Map[String, Bool] = Map([]); let sa : Map[String, Bool] = Map([])
+  for p in ws.pkgs {
+    if !p.editable { continue }
+    for r in p.base_rels {
+      let wr = p.ws_prefix + r
+      drv_ws_add_base_lower(al, da, sa, wr)
+      if !p.test_only { drv_ws_add_base_lower(pl, dp, sp, wr) }
+    }
+    for r in p.test_rels { drv_ws_add_base_lower(al, da, sa, p.ws_prefix + r) }
+    for er in p.test_err_rels { drv_ws_add_base_lower(al, da, sa, p.ws_prefix + er) }
+  }
+  ws.base_prod_lower = pl; ws.base_all_lower = al; ws.dup_prod_keys = dp; ws.dup_all_keys = da
+}
+///|
+struct DrvWsStageFiles {
+  set_chg : Bool; content_chg : Bool; fps_chg : Bool
+  rels : Array[String]; paths : Array[String]; srcs : Array[String]; fps : Array[String]
+  src_map : Map[String, String]; drop_parsed : Array[String]
+  err_rels : Array[String]; read_errs : Map[String, String]
+}
+///|
+fn drv_ws_stage_files(
+  world : World, pkg : DrvWsServerPkg, is_test : Bool,
+  old_rels : Array[String], old_paths : Array[String], old_srcs : Array[String], old_fps : Array[String],
+  old_err_rels : Array[String], old_read_errs : Map[String, String],
+  cur : Array[(String, String, String)],
+) -> Option[DrvWsStageFiles] {
+  let old_idx : Map[String, Int] = Map([])
+  for i in 0..<old_rels.length() { old_idx.set(old_rels[i], i) }
+  let seen : Map[String, Bool] = Map([])
+  let raw_r : Array[String] = []; let raw_p : Array[String] = []; let raw_s : Array[String] = []; let raw_f : Array[String] = []
+  let drop_parsed : Array[String] = []; let raw_er : Array[String] = []; let err_map : Map[String, String] = Map([])
+  let mut content_chg = false; let mut fps_chg = false
+  for item in cur {
+    let (r, p, fp) = item
+    let oi = old_idx.get(r).unwrap_or(-1)
+    if oi >= 0 { seen.set(r, true) }
+    if oi >= 0 && drv_ws_stable_fp(old_fps[oi]) && drv_ws_stable_fp(fp) && old_fps[oi] == fp && p == old_paths[oi] {
+      raw_r.push(r); raw_p.push(p); raw_s.push(old_srcs[oi]); raw_f.push(old_fps[oi])
+    } else {
+      match drv_read_source_with_fd_fp(world, p) {
+        Err(msg) => if is_test { raw_er.push(r); err_map.set(r, "failed to read " + p + ": " + msg) } else { return None }
+        Ok((raw, nfp)) => {
+          let eff = drv_server_overlay_src_for(pkg.node.no_io_enabled, pkg.node.unsafe_policy, r, raw)
+          let kfp = if drv_ws_stable_fp(nfp) { nfp } else { "" }
+          if oi < 0 || eff != old_srcs[oi] || p != old_paths[oi] { content_chg = true; drop_parsed.push(r) }
+          else if kfp != old_fps[oi] { fps_chg = true }
+          raw_r.push(r); raw_p.push(p); raw_s.push(eff); raw_f.push(kfp)
+        }
+      }
+    }
+  }
+  let mut set_chg = seen.length() != old_rels.length() || raw_r.length() != old_rels.length()
+  if seen.length() != old_rels.length() { for r in old_rels { if !seen.contains(r) { drop_parsed.push(r) } } }
+  let err_rels : Array[String] = []
+  if is_test {
+    for idx in drv_ws_sort_indices_by_str(raw_er, true) { err_rels.push(raw_er[idx]) }
+    let mut same = drv_cs_same_strs(err_rels, old_err_rels)
+    if same { for er in err_rels { if err_map.get(er) != old_read_errs.get(er) { same = false; break } } }
+    if !same { content_chg = true; set_chg = true }
+  }
+  if set_chg { content_chg = true }
+  if !content_chg && !fps_chg {
+    return Some(DrvWsStageFiles::{ set_chg: false, content_chg: false, fps_chg: false, rels: [], paths: [], srcs: [], fps: [], src_map: Map([]), drop_parsed: [], err_rels: [], read_errs: Map([]) })
+  }
+  let rels : Array[String] = []; let paths : Array[String] = []; let srcs : Array[String] = []; let fps : Array[String] = []
+  let src_map : Map[String, String] = Map([])
+  for j in drv_ws_sort_indices_by_str(raw_r, true) {
+    rels.push(raw_r[j]); paths.push(raw_p[j]); srcs.push(raw_s[j]); fps.push(raw_f[j]); src_map.set(raw_r[j], raw_s[j])
+  }
+  Some(DrvWsStageFiles::{ set_chg, content_chg, fps_chg, rels, paths, srcs, fps, src_map, drop_parsed, err_rels, read_errs: err_map })
+}
+///|
+fn drv_ws_scan_tree_stat(
+  world : World, pkg : DrvWsServerPkg, active_t : String, cur_dir : String, cur_rel : String,
+  in_tests : Bool, scan_tests : Bool, prod_out : Array[(String, String, String)],
+  test_out : Array[(String, String, String)], blk_out : Array[String], st_out : Array[String],
+) -> Bool {
+  let rows = match drv_list_dir_stat(world, cur_dir) { Some(r) => r, None => return false }
+  for row in rows {
+    if row.0 == "pion.toml" { blk_out.push(cur_rel); st_out.push(cur_rel); return true }
+  }
+  for row in rows {
+    let (name, kind, fp) = row
+    if name.length() == 0 || str_code_at(name, 0) == 46 { continue }
+    let full = drv_join_path(cur_dir, name)
+    if kind == 2 {
+      if !drv_ws_scan_tree_stat(world, pkg, active_t, full, cur_rel + name + "/", in_tests, scan_tests, prod_out, test_out, blk_out, st_out) { return false }
+    } else if kind == 1 {
+      let rel = cur_rel + name
+      blk_out.push(rel + "/")
+      if !in_tests && drv_is_source_file(name) && manifest_target_file_active(pkg.node.target_rules, rel, active_t) { prod_out.push((rel, full, fp)) }
+      else if scan_tests && drv_is_test_source_file(name) && manifest_target_file_active(pkg.node.target_rules, rel, active_t) { test_out.push((rel, full, fp)) }
+    } else if kind != 0 {
+      if drv_ends_with(name, ".pion") { return false }
+      blk_out.push(cur_rel + name + "/"); st_out.push(cur_rel + name + "/")
+    }
+  }
+  true
+}
+///|
+fn drv_ws_stage_pkg_reload(world : World, ws : DrvWsServerState, pkg : DrvWsServerPkg) -> Option[(String, DrvWsStageFiles, Option[DrvWsStageFiles], Bool, Array[String])] {
+  for tr in pkg.node.target_rules.keys() {
+    let full = drv_join_path(pkg.node.dir, tr)
+    if !fs_exists(world, full) || fs_is_dir(world, full) { return None }
+  }
+  let rows = drv_list_dir_stat(world, pkg.node.dir)?
+  let scan_tests = ws.is_test_graph && pkg.test_local
+  let prod_out : Array[(String, String, String)] = []; let test_out : Array[(String, String, String)] = []
+  let blk_out : Array[String] = []; let st_out : Array[String] = []
+  let mut mf_fp_opt : Option[String] = None; let mut saw_src = false; let mut saw_tests = false
+  for row in rows {
+    let (name, kind, fp) = row
+    if name == "pion.toml" { if kind != 1 { return None }; mf_fp_opt = Some(fp) }
+    else if name == "src" { if kind != 2 { return None }; saw_src = true }
+    else if name == "tests" { if kind != 2 { return None }; saw_tests = true }
+    else if (name.length() == 3 && drv_ascii_lower(name) == "src") || (name.length() == 5 && drv_ascii_lower(name) == "tests") { return None }
+    if drv_is_source_file(name) && manifest_target_file_active(pkg.node.target_rules, name, ws.active_target) {
+      if kind != 1 { return None }; prod_out.push((name, drv_join_path(pkg.node.dir, name), fp))
+    } else if scan_tests && drv_is_test_source_file(name) && manifest_target_file_active(pkg.node.target_rules, name, ws.active_target) {
+      if kind != 1 { return None }; test_out.push((name, drv_join_path(pkg.node.dir, name), fp))
+    }
+  }
+  let cur_mf_fp = mf_fp_opt?
+  let new_mf_fp = drv_ws_check_unchanged(world, drv_join_path(pkg.pkg_abs, "pion.toml"), pkg.mf_text, pkg.mf_fp, Some(cur_mf_fp))?
+  let sd = drv_join_path(pkg.node.dir, "src"); let td = drv_join_path(pkg.node.dir, "tests")
+  if saw_src && !drv_ws_scan_tree_stat(world, pkg, ws.active_target, sd, "src/", false, scan_tests, prod_out, test_out, blk_out, st_out) { return None }
+  if saw_tests && !drv_ws_scan_tree_stat(world, pkg, ws.active_target, td, "tests/", true, scan_tests, prod_out, test_out, blk_out, st_out) { return None }
+  if !drv_cs_same_strs(drv_merge_sort_strs(st_out), pkg.struct_blocked) { return None }
+  let blk_sorted = drv_merge_sort_strs(blk_out)
+  let prod_upd = drv_ws_stage_files(world, pkg, false, pkg.base_rels, pkg.base_paths, pkg.base_sources, pkg.base_file_fps, [], Map([]), prod_out)?
+  let test_upd = if scan_tests { Some(drv_ws_stage_files(world, pkg, true, pkg.test_rels, pkg.test_paths, pkg.test_sources, pkg.test_file_fps, pkg.test_err_rels, pkg.test_read_errs, test_out)?) } else { None }
+  Some((new_mf_fp, prod_upd, test_upd, !drv_cs_same_strs(blk_sorted, pkg.blocked_list), blk_sorted))
+}
+///|
+fn drv_ws_try_inc_reload(world : World, ws : DrvWsServerState) -> Bool {
+  if !ws.can_inc_reload { return false }
+  let new_mf_fps : Array[String] = []
+  for mf in ws.manifest_files {
+    match drv_ws_check_unchanged(world, mf.0, mf.1, mf.2, None) { Some(fp) => new_mf_fps.push(fp), None => return false }
+  }
+  let new_lock_fp = if !ws.lock_existed {
+    if fs_exists(world, ws.lock_path) { return false } else { "" }
+  } else {
+    match drv_ws_check_unchanged(world, ws.lock_path, ws.lock_text, ws.lock_fp, None) { Some(fp) => fp, None => return false }
+  }
+  match ws.root_mf_glob_members {
+    Some(want) => match parse_pion_toml(ws.root_mf_text) {
+      Ok(mf) => match drv_ws_expand_members_canon(world, ws.root_dir, mf) {
+        Some(dirs) if drv_cs_same_strs(dirs, want) => ()
+        _ => return false
+      }
+      Err(_) => return false
+    }
+    None => ()
+  }
+  let upds : Array[(String, DrvWsStageFiles, Option[DrvWsStageFiles], Bool, Array[String])] = []
+  for pkg in ws.pkgs {
+    match drv_ws_stage_pkg_reload(world, ws, pkg) { Some(u) => upds.push(u), None => return false }
+  }
+  let next_mfs : Array[(String, String, String)] = []
+  for i in 0..<ws.manifest_files.length() { next_mfs.push((ws.manifest_files[i].0, ws.manifest_files[i].1, new_mf_fps[i])) }
+  ws.manifest_files = next_mfs; ws.lock_fp = new_lock_fp
+  let mut any_content = false; let mut any_set = false
+  for k in 0..<ws.pkgs.length() {
+    let pkg = ws.pkgs[k]; let (pmf_fp, p, t_opt, blk_chg, blk_list) = upds[k]
+    pkg.mf_fp = pmf_fp
+    if blk_chg {
+      let bmap : Map[String, Bool] = Map([]); for b in blk_list { bmap.set(b, true) }
+      pkg.blocked_dirs = bmap; pkg.blocked_list = blk_list
+    }
+    if p.content_chg {
+      pkg.base_rels = p.rels; pkg.base_paths = p.paths; pkg.base_sources = p.srcs; pkg.base_file_fps = p.fps; pkg.base_src_by_rel = p.src_map
+      for r in p.drop_parsed { pkg.base_parsed.remove(r) }
+      for e in pkg.prod_cache { e.is_baseline = false }
+      for e in pkg.test_cache { e.is_baseline = false }
+      any_content = true; if p.set_chg { any_set = true }
+    } else if p.fps_chg { pkg.base_file_fps = p.fps }
+    if t_opt is Some(t) {
+      if t.content_chg {
+        pkg.test_rels = t.rels; pkg.test_paths = t.paths; pkg.test_sources = t.srcs; pkg.test_file_fps = t.fps; pkg.test_src_by_rel = t.src_map
+        pkg.test_err_rels = t.err_rels; pkg.test_read_errs = t.read_errs
+        for r in t.drop_parsed { pkg.test_parsed.remove(r) }
+        for e in pkg.test_cache { e.is_baseline = false }
+        any_content = true; if t.set_chg { any_set = true }
+      } else if t.fps_chg { pkg.test_file_fps = t.fps }
+    }
+  }
+  if any_content { ws.answers = [] }
+  if any_set { drv_ws_rebuild_lower_maps(ws) }
+  if ws.test_state is Some(ts) {
+    if !drv_ws_try_inc_reload(world, ts) || !drv_ws_prod_matches(ws, ts) { ws.test_state = None }
+  }
+  true
 }
 
 ///|
@@ -6441,8 +6685,8 @@ fn drv_load_ws_server_state(
   let n = topo.order.length()
   let root_norm = drv_normalize_path(drv_abs_path(world, root_dir))
   let root_mf_text = drv_ws_lookup_manifest(ws.manifest_texts, root_abs, root_norm, root_dir)?
-  match parse_pion_toml(root_mf_text) {
-    Ok(mf) if mf.is_workspace && mf.name.length() == 0 => ()
+  let root_mf = match parse_pion_toml(root_mf_text) {
+    Ok(mf) if mf.is_workspace && mf.name.length() == 0 => mf
     _ =>
       return Err(
         if dev_mode == 2 {
@@ -6452,14 +6696,24 @@ fn drv_load_ws_server_state(
         },
       )
   }
+  let racy_ms = drv_cli_stat_racy_ms(world)
+  let mut root_mf_has_glob = false
+  for mp in root_mf.workspace_members { if drv_str_has_star(mp) { root_mf_has_glob = true; break } }
+  let mut can_inc_reload = true
+  let root_mf_glob_members = if root_mf_has_glob {
+    match drv_ws_expand_members_canon(world, root_dir, root_mf) { Some(ds) => Some(ds), None => { can_inc_reload = false; None } }
+  } else { None }
+  let mf_seen : Map[String, Bool] = Map([])
+  let pkg_mf_seen : Map[String, Bool] = Map([])
+  let manifest_files : Array[(String, String, String)] = []
+  let add_mf = fn(p : String, txt : String) -> Unit {
+    let np = drv_normalize_path(p)
+    if !mf_seen.contains(np) && !pkg_mf_seen.contains(np) {
+      mf_seen.set(np, true); manifest_files.push((np, txt, drv_ws_init_fp(world, np, racy_ms)))
+    }
+  }
   let cwd = drv_normalize_path(drv_abs_path(world, "."))
   let pkgs : Array[DrvWsServerPkg] = []
-  let base_prod_lower : Map[String, Array[String]] = Map([])
-  let base_all_lower : Map[String, Array[String]] = Map([])
-  let dup_prod_keys : Array[String] = []
-  let dup_all_keys : Array[String] = []
-  let dup_prod_seen : Map[String, Bool] = Map([])
-  let dup_all_seen : Map[String, Bool] = Map([])
 
   let mut k = 0
   while k < n {
@@ -6467,7 +6721,10 @@ fn drv_load_ws_server_state(
     let pkg_abs = drv_canon_dir(world, node.dir)
     let pkg_norm = drv_normalize_path(drv_abs_path(world, node.dir))
     let mf_text = drv_ws_lookup_manifest(ws.manifest_texts, pkg_abs, pkg_norm, node.dir)?
-    let (blocked_dirs, blocked_list) = drv_ws_snapshot_blocked_dirs(world, node.dir)
+    let (blocked_dirs, blocked_list, struct_blocked) = drv_ws_snapshot_blocked_dirs(world, node.dir)
+    pkg_mf_seen.set(drv_normalize_path(drv_join_path(pkg_abs, "pion.toml")), true)
+    pkg_mf_seen.set(drv_normalize_path(drv_join_path(pkg_norm, "pion.toml")), true)
+    pkg_mf_seen.set(drv_normalize_path(drv_join_path(node.dir, "pion.toml")), true)
     let is_git = drv_is_git_source_id(node.source_id)
     let ws_pref_opt = if is_git {
       None
@@ -6494,55 +6751,28 @@ fn drv_load_ws_server_state(
     }
     let (base_rels, base_paths, base_sources) = drv_ws_sort_triples(raw_brels, raw_bpaths, raw_bsrcs)
     let base_src_by_rel : Map[String, String] = Map([])
-    bi = 0
-    while bi < base_rels.length() {
-      let r = base_rels[bi]
-      base_src_by_rel.set(r, base_sources[bi])
-      if editable {
-        let ws_r = ws_prefix + r
-        drv_ws_add_base_lower(base_all_lower, dup_all_keys, dup_all_seen, ws_r)
-        if !node.test_only {
-          drv_ws_add_base_lower(base_prod_lower, dup_prod_keys, dup_prod_seen, ws_r)
-        }
-      }
-      bi = bi + 1
-    }
+    for bi in 0..<base_rels.length() { base_src_by_rel.set(base_rels[bi], base_sources[bi]) }
 
     let test_local = dev_mode == 2 && drv_check_pkg_tests_local(node)
     let (test_rels, test_paths, test_sources, test_err_rels, test_read_errs) = if test_local {
       drv_ws_load_test_files(
-        world,
-        node.dir,
-        node.target_rules,
-        active_target,
-        ws.src_test_files.get(active_target + "\n" + node.dir),
-        node.unsafe_policy,
+        world, node.dir, node.target_rules, active_target,
+        ws.src_test_files.get(active_target + "\n" + node.dir), node.unsafe_policy,
       )
     } else {
       ([], [], [], [], Map([]))
     }
     let test_src_by_rel : Map[String, String] = Map([])
-    let mut ti = 0
-    while ti < test_rels.length() {
-      let r = test_rels[ti]
-      test_src_by_rel.set(r, test_sources[ti])
-      if editable {
-        let ws_r = ws_prefix + r
-        drv_ws_add_base_lower(base_all_lower, dup_all_keys, dup_all_seen, ws_r)
-      }
-      ti = ti + 1
-    }
-    if editable {
-      for er in test_err_rels {
-        drv_ws_add_base_lower(base_all_lower, dup_all_keys, dup_all_seen, ws_prefix + er)
-      }
-    }
+    for ti in 0..<test_rels.length() { test_src_by_rel.set(test_rels[ti], test_sources[ti]) }
 
+    let base_file_fps : Array[String] = []; for p in base_paths { base_file_fps.push(drv_ws_init_fp(world, p, racy_ms)) }
+    let test_file_fps : Array[String] = []; for p in test_paths { test_file_fps.push(drv_ws_init_fp(world, p, racy_ms)) }
     pkgs.push(DrvWsServerPkg::{
       node: node,
       pkg_abs: pkg_abs,
       ws_prefix: ws_prefix,
       mf_text: mf_text,
+      mf_fp: drv_ws_init_fp(world, drv_join_path(pkg_abs, "pion.toml"), racy_ms),
       editable: editable,
       test_local: test_local,
       test_only: node.test_only,
@@ -6550,17 +6780,20 @@ fn drv_load_ws_server_state(
       test_read_errs: test_read_errs,
       blocked_dirs: blocked_dirs,
       blocked_list: blocked_list,
+      struct_blocked: struct_blocked,
       trans_topo: trans.topo[k],
       trans_names: trans.names[k],
       test_closure_topo: if dev_mode == 2 { drv_test_closure(nodes, topo.order, trans, k) } else { [] },
       base_rels: base_rels,
       base_paths: base_paths,
       base_sources: base_sources,
+      base_file_fps: base_file_fps,
       base_src_by_rel: base_src_by_rel,
       base_parsed: Map([]),
       test_rels: test_rels,
       test_paths: test_paths,
       test_sources: test_sources,
+      test_file_fps: test_file_fps,
       test_src_by_rel: test_src_by_rel,
       test_parsed: Map([]),
       prod_cache: [],
@@ -6585,10 +6818,28 @@ fn drv_load_ws_server_state(
   graph_warnings.extend(graph_dup)
   graph_warnings.extend(ws.warnings)
 
+  add_mf(drv_join_path(root_abs, "pion.toml"), root_mf_text)
+  for raw_mp in ws.manifest_paths {
+    let np = drv_normalize_path(raw_mp)
+    if !mf_seen.contains(np) && !pkg_mf_seen.contains(np) {
+      match ws.manifest_texts.get(np) {
+        Some(t) => add_mf(np, t)
+        None => match ws.manifest_texts.get(raw_mp) { Some(t) => add_mf(np, t), None => can_inc_reload = false }
+      }
+    }
+  }
+  let lock_path = if ws.lock_path.length() > 0 { ws.lock_path } else { drv_join_path(root_abs, "pion.lock") }
   let ws_state = DrvWsServerState::{
     root_dir: root_dir,
     root_abs: root_abs,
     root_mf_text: root_mf_text,
+    root_mf_glob_members: root_mf_glob_members,
+    can_inc_reload: can_inc_reload,
+    manifest_files: manifest_files,
+    lock_path: lock_path,
+    lock_existed: ws.lock_existed,
+    lock_text: ws.lock_text,
+    lock_fp: if ws.lock_existed { drv_ws_init_fp(world, lock_path, racy_ms) } else { "" },
     cwd: cwd,
     locked: locked,
     offline: offline,
@@ -6598,14 +6849,15 @@ fn drv_load_ws_server_state(
     nodes: nodes,
     topo_order: topo.order,
     pkgs: pkgs,
-    base_prod_lower: base_prod_lower,
-    base_all_lower: base_all_lower,
-    dup_prod_keys: dup_prod_keys,
-    dup_all_keys: dup_all_keys,
+    base_prod_lower: Map([]),
+    base_all_lower: Map([]),
+    dup_prod_keys: [],
+    dup_all_keys: [],
     warnings: graph_warnings,
     next_gen: 1L,
     answers: [],
   }
+  drv_ws_rebuild_lower_maps(ws_state)
 
   // Warm clean non-embed baseline entries from CAS `.pionsig`/`.pionstub` so
   // starting over an already-checked workspace avoids re-checking on request 1.
@@ -8176,18 +8428,15 @@ fn drv_run_check_server_cmd(
         }
         continue
       }
-      match drv_load_server_snapshot(
-        world,
-        target,
-        pkg_filter,
-        locked,
-        offline,
-        active_target,
-        if snap.manifest_mode { 1 } else { 2 },
-        snap.manifest_dir,
-        snap.pinned_pkg_dir,
-        expect_ws=if snap.ws_state is Some(_) { 1 } else { 2 },
-      ) {
+      let inc_ok = match snap.ws_state { Some(ws) => drv_ws_try_inc_reload(world, ws), None => false }
+      let load_res = if inc_ok { Ok(snap) } else {
+        drv_load_server_snapshot(
+          world, target, pkg_filter, locked, offline, active_target,
+          if snap.manifest_mode { 1 } else { 2 }, snap.manifest_dir, snap.pinned_pkg_dir,
+          expect_ws=if snap.ws_state is Some(_) { 1 } else { 2 },
+        )
+      }
+      match load_res {
         Err(msg) => {
           // Atomic: retain previous `snap` intact on reload failure!
           if !drv_write_server_line(drv_server_proto_err(id_raw, "reload failed: " + msg)) {
