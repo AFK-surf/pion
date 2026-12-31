@@ -12096,6 +12096,39 @@ fn uniq_ty_builtin_eq(t : Ty) -> Bool {
 }
 
 ///|
+/// Whether `==` on `ty` is the built-in value comparison all the way down, the one `contains`
+/// makes too: no custom `impl Eq` inside (`contains` would call its `equal` with the operands
+/// swapped, and its code may keep what it compares), and no type parameter, function, `dyn` or
+/// unknown type. `L_MANUAL_SEARCH_LOOP` asks it of the elements it would search with `contains`.
+fn ty_is_pure_builtin_eq(tc : TypeChecker, ty : Ty) -> Bool {
+  match ty {
+    TError | TNever => false
+    _ => eq_comparable(tc, ty) && !ty_has_custom_eq(tc, ty) && !ty_has_fn_ty(tc, ty, [])
+  }
+}
+
+///|
+/// The builtin methods that may leave a name passed as their first argument unique (`uniq_method_keeps_arg0`).
+fn uniq_keeps_arg0_name(m : String) -> Bool {
+  m == "blit_to" || m == "write_bytes" || m == "write_builder" || m == "contains" || m == "index_of"
+}
+
+///|
+/// Whether builtin method `m` of a receiver of type `rty` keeps nothing of its first argument, so that
+/// the unique name passed there, which neither the receiver nor another argument mentions, stays unique:
+/// `blit_to` copies into it, `write_bytes` and `write_builder` copy out of it, and `contains` and
+/// `index_of` compare it with an element by the builtin `==`, which runs no code of the program.
+fn uniq_method_keeps_arg0(tc : TypeChecker, rty : Ty, m : String) -> Bool {
+  match rty {
+    TBytes | TBytesView | TImmBytes | TImmBytesView => m == "blit_to"
+    TFixedArray(et) => m == "blit_to" && ty_is_plain(tc, et) || (m == "contains" || m == "index_of") && ty_is_pure_builtin_eq(tc, et)
+    TArray(et) | TImmArray(et) => (m == "contains" || m == "index_of") && ty_is_pure_builtin_eq(tc, et)
+    TStringBuilder => m == "write_bytes" || m == "write_builder"
+    _ => false
+  }
+}
+
+///|
 fn uniq_method_preserves_recv(
   tc : TypeChecker,
   env : Env,
@@ -12152,7 +12185,7 @@ fn uniq_method_preserves_recv(
         return true
       }
       if mname == "contains" || mname == "index_of" || mname == "sort" {
-        return uniq_ty_builtin_eq(et)
+        return if mname == "sort" { uniq_ty_builtin_eq(et) } else { ty_is_pure_builtin_eq(tc, et) }
       }
       if mname == "push" || mname == "insert" {
         return is_send_ty(tc, et, []) || safe_last_fresh
@@ -12168,7 +12201,7 @@ fn uniq_method_preserves_recv(
         return true
       }
       if mname == "contains" || mname == "index_of" {
-        return uniq_ty_builtin_eq(et)
+        return ty_is_pure_builtin_eq(tc, et)
       }
       if mname == "fill" {
         return is_send_ty(tc, et, []) || safe_last_fresh
@@ -13532,7 +13565,7 @@ fn check_expr_slow(
           }
           mi = mi + 1
         }
-        if mname == "blit_to" && args.length() >= 1 {
+        if uniq_keeps_arg0_name(mname) && args.length() >= 1 {
           let dst_arg = match args[0] { ENamedArg(_, _, x, _) => x; x => x }
           let (dn, du) = uniq_save_root(env, dst_arg)
           if dn != "" && du && !uniq_expr_mentions_ident(obj, dn) {
@@ -13709,15 +13742,8 @@ fn check_expr_slow(
             None => ()
           }
         }
-        if mname == "blit_to" && u_saved_r_name.length() > 0 && u_saved_r_u {
-          let builtin_blit_recv = match env.uniq_last_recv_ty {
-            TBytes | TBytesView | TImmBytes | TImmBytesView => true
-            TFixedArray(et) => ty_is_plain(tc, et)
-            _ => false
-          }
-          if builtin_blit_recv {
-            uniq_restore_ident(env, u_saved_r_name, u_saved_r_u)
-          }
+        if u_saved_r_name.length() > 0 && u_saved_r_u && uniq_method_keeps_arg0(tc, env.uniq_last_recv_ty, mname) {
+          uniq_restore_ident(env, u_saved_r_name, u_saved_r_u)
         }
         let non_fresh_m = mname == "as_view" || mname == "view" || mname == "subview" ||
           mname == "get" || mname == "first" || mname == "last" || mname == "pop" ||

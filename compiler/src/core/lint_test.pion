@@ -2778,3 +2778,127 @@ test "lint: a nested `match` restores what an inner `|` group binding names turn
   let stops_at = lt_rule_lines("L_UNREACHABLE_CODE", [], stops)
   lt_assert(stops_at == "9,11", "a `Never` call counts again after the inner group: " + stops_at)
 }
+
+///|
+/// Two statements of one line need no `;` between them until a fix leaves the first ending in a value
+/// and the next beginning with what goes on with one (`(`, `[`, `-`, `==`): then one `;` keeps them
+/// apart, in the text of the edit that joins them. An `if` that is an operand, or that follows a `;`
+/// or a line end, has no statement before it to join.
+test "lint: a fix never joins two statements of a line into one" {
+  let mk =
+    #|fn mk(xs : Array[Int]) -> (Bool) -> Bool {
+    #|  fn(b : Bool) -> Bool {
+    #|    xs.push(1)
+    #|    !b
+    #|  }
+    #|}
+    #|
+  let cases : Array[(String, String)] = [
+    (mk + "pub fn s1(x : Int, xs : Array[Int]) -> Bool { mk(xs) if x > 1 { true } else { false } }\n", mk + "pub fn s1(x : Int, xs : Array[Int]) -> Bool { mk(xs) ; (x > 1) }\n"),
+    (mk + "pub fn s2(x : Int, xs : Array[Int]) -> Bool { mk(xs) true == (x > 1) }\n", mk + "pub fn s2(x : Int, xs : Array[Int]) -> Bool { mk(xs) ; (x > 1) }\n"),
+    (mk + "pub fn s3(x : Int, xs : Array[Int]) -> Bool { mk(xs) !!(x > 1) }\n", mk + "pub fn s3(x : Int, xs : Array[Int]) -> Bool { mk(xs) ; (x > 1) }\n"),
+    (mk + "pub fn s4(x : Int, xs : Array[Int]) -> Bool {\n  mk(xs) true == (x > 1) // keep\n}\n", mk + "pub fn s4(x : Int, xs : Array[Int]) -> Bool {\n  mk(xs) ; (x > 1) // keep\n}\n"),
+    ("pub fn s5(n : Int) -> Bool { if n > 9 { return false } if n > 3 { true } else { false } }\n", "pub fn s5(n : Int) -> Bool { if n > 9 { return false } ; (n > 3) }\n"),
+    ("pub fn s6(src : Array[Int], dst : Array[Int], ys : Array[Int]) -> Int { for x in src { dst.push(x) } (ys).length() }\n", "pub fn s6(src : Array[Int], dst : Array[Int], ys : Array[Int]) -> Int { dst.extend(src); (ys).length() }\n"),
+    ("pub fn s7(src : Array[Int], dst : Array[Int]) -> Int { for x in src { dst.push(x) } -1 }\n", "pub fn s7(src : Array[Int], dst : Array[Int]) -> Int { dst.extend(src); -1 }\n"),
+    ("pub fn s8(src : Array[Int], dst : Array[Int]) -> Array[Int] { for x in src { dst.push(x) } [0] }\n", "pub fn s8(src : Array[Int], dst : Array[Int]) -> Array[Int] { dst.extend(src); [0] }\n"),
+    // Both sides fixed, and only both together join them: one `;`.
+    ("pub fn s9(src : Array[Int], dst : Array[Int], b : Bool) -> Bool { for x in src { dst.push(x) } true == (b) }\n", "pub fn s9(src : Array[Int], dst : Array[Int], b : Bool) -> Bool { dst.extend(src); (b) }\n"),
+    ("pub fn n1(c : Bool, b : Bool) -> Bool { let z = if c { true } else { false } && b; z }\n", "pub fn n1(c : Bool, b : Bool) -> Bool { let z = c && b; z }\n"),
+    ("pub fn n2(c : Bool, b : Bool) -> Bool { if c { true } else { false } == b }\n", "pub fn n2(c : Bool, b : Bool) -> Bool { c == b }\n"),
+    ("pub fn n3(c : Bool, b : Bool) -> Bool { if c { true } else { false } || b }\n", "pub fn n3(c : Bool, b : Bool) -> Bool { c || b }\n"),
+    (mk + "pub fn n4(x : Int, xs : Array[Int]) -> Bool { mk(xs); true == (x > 1) }\n", mk + "pub fn n4(x : Int, xs : Array[Int]) -> Bool { mk(xs); (x > 1) }\n"),
+    (mk + "pub fn n5(x : Int, xs : Array[Int]) -> Bool {\n  mk(xs)\n  true == (x > 1)\n}\n", mk + "pub fn n5(x : Int, xs : Array[Int]) -> Bool {\n  mk(xs)\n  (x > 1)\n}\n"),
+  ]
+  for c in cases {
+    let fixed = lt_apply_machine_edits(c.0, "main.pion", lt_lint_one(c.0))
+    lt_assert(fixed == c.1, "unexpected fix:\n--- got ---\n" + fixed + "--- want ---\n" + c.1)
+    let cr = check_source_files("testpkg", ["main.pion"], [fixed])
+    lt_assert(cr.diagnostics.length() == 0, "fixed source must check: " + check_result_to_json(cr.diagnostics) + "\n" + fixed)
+    let again = lt_lint_one(fixed)
+    lt_assert(lt_apply_machine_edits(fixed, "main.pion", again) == fixed, "a second round fixes nothing: " + check_result_to_json(again))
+  }
+}
+
+///|
+/// The `;` at a seam goes to the edit that makes the next statement go on with the first, or, when only
+/// the edits of both sides together do, to the one that ends the first: one `;` whichever are made, in
+/// no text but theirs. An insertion before the next statement counts, and so does what follows an edit
+/// that leaves nothing there; an edit inside a statement, or one whose text begins a line, joins none.
+test "lint: stmt_join_semis puts one `;` at a seam whichever of its sides are fixed" {
+  let src = "fn f(src : Array[Int], dst : Array[Int], b : Bool) -> Bool { for x in src { dst.push(x) } true == (b) }\n"
+  let l1 = src.index_of(" true ==")
+  let left = (src.index_of("for "), l1, "dst.extend(src)")
+  let right = (l1 + 1, src.index_of(" }\n"), "(b)")
+  assert_eq(stmt_join_semis("m.pion", src, [left, right]), ["dst.extend(src);", "(b)"])
+  assert_eq(stmt_join_semis("m.pion", src, [right, left]), ["(b)", "dst.extend(src);"])
+  assert_eq(stmt_join_semis("m.pion", src, [left]), ["dst.extend(src)"])
+  assert_eq(stmt_join_semis("m.pion", src, [right]), ["(b)"])
+  let src2 = "fn g(x : Int, xs : Array[Int]) -> Bool { mk(xs) true == (x > 1) }\n"
+  let s0 = src2.index_of("true")
+  let s1 = src2.index_of(" }\n")
+  assert_eq(stmt_join_semis("m.pion", src2, [(s0, s1, "(x > 1)")]), ["; (x > 1)"])
+  assert_eq(stmt_join_semis("m.pion", src2, [(s0, s0, "(!")]), ["; (!"])
+  assert_eq(stmt_join_semis("m.pion", src2, [(s0, s0, "!")]), ["!"])
+  assert_eq(stmt_join_semis("m.pion", src2, [(s0, s0 + 8, "")]), ["; "])
+  // What follows it counts made or not: `--fix` makes the deletion without the insertion it meets.
+  assert_eq(stmt_join_semis("m.pion", src2, [(s0, s0 + 8, ""), (s0 + 8, s0 + 8, "!")]), ["; ", "!"])
+  assert_eq(stmt_join_semis("m.pion", src2, [(s0 + 8, s1, "x > 1")]), ["x > 1"])
+  assert_eq(stmt_join_semis("m.pion", src2, [(s0, s1, "\n  (x > 1)")]), ["\n  (x > 1)"])
+  // The `for` between them goes: `mk(xs)` and `(ys)` meet.
+  let src3 = "fn h(xs : Array[Int], ys : Array[Int]) -> Int { mk(xs) for x in xs { } (ys).length() }\n"
+  assert_eq(stmt_join_semis("m.pion", src3, [(src3.index_of("for "), src3.index_of(" (ys)"), "")]), ["; "])
+  // A file that does not parse keeps its texts.
+  assert_eq(stmt_join_semis("m.pion", "fn k( { mk(xs) true }\n", [(15, 19, "(x)")]), ["(x)"])
+}
+
+///|
+/// With no `import` in it, a file takes the one `L_IMPLICIT_IMPORT` adds on a line of its own after a
+/// line-1 shebang and its `#![...]` attributes (`SourceFile.import_line`), and no edit when another
+/// token shares their last line.
+test "lint: L_IMPLICIT_IMPORT goes after a shebang and the file attributes" {
+  let dep = lt_make_dep_pkg("dep", "pub fn add(a : Int, b : Int) -> Int { a + b }\n")
+  let body = "pub fn run() -> Int { dep::add(1, 2) }\n"
+  let cases : Array[(String, String)] = [
+    ("#!/usr/bin/env pionc run\n" + body, "#!/usr/bin/env pionc run\nimport \"dep\"\n" + body),
+    ("#![no_io]\n" + body, "#![no_io]\nimport \"dep\"\n" + body),
+    ("#!/usr/bin/env pionc run\n#![no_io]\n" + body, "#!/usr/bin/env pionc run\n#![no_io]\nimport \"dep\"\n" + body),
+  ]
+  for c in cases {
+    let ds = lint_source_files_with_imports("app", ["u.pion", "s.pion"], ["import \"dep\"\npub fn u() -> Int { dep::add(0, 0) }\n", c.0], [dep], true)
+    lt_assert(lt_count_code(ds, "L_IMPLICIT_IMPORT") == 1, check_result_to_json(ds))
+    assert_eq(lt_apply_machine_edits(c.0, "s.pion", ds), c.1)
+  }
+  let packed = "#![no_io] " + body
+  let ds = lint_source_files_with_imports("app", ["u.pion", "s.pion"], ["import \"dep\"\npub fn u() -> Int { dep::add(0, 0) }\n", packed], [dep], true)
+  lt_assert(lt_count_code(ds, "L_IMPLICIT_IMPORT") == 1, check_result_to_json(ds))
+  for d in ds {
+    if d.code == "L_IMPLICIT_IMPORT" { assert_eq(d.edits.length(), 0) }
+  }
+}
+
+///|
+/// Under `[targets]` a helper serves a file compiled for the same targets or one of every target
+/// (`"*"`), and a cluster of `>= 3` functions takes functions of files compiled for the same targets:
+/// what a file may call is compiled with it.
+test "lint: L_DUP_LITERAL_PREDICATE keeps to the targets each file is compiled for" {
+  let chain = "s == \"if\" || s == \"else\" || s == \"for\" || s == \"while\" || s == \"match\" || s == \"let\""
+  let caller = fn(n : String) -> String { "pub fn f" + n + "(s : String) -> Int { if " + chain + " { " + n + " } else { 0 } }\n" }
+  let preds : Map[String, String] = Map([("native.pion", "native"), ("native2.pion", "native"), ("wasm.pion", "wasm32")])
+  let hits = fn(paths : Array[String], srcs : Array[String]) -> String {
+    let cr = check_source_files_with_imports_mapped("app", paths, srcs, [], [], [], false, true)
+    lt_assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let raw : Map[String, String] = Map([])
+    for i, p in paths { raw.set(p, srcs[i]) }
+    let at : Array[String] = []
+    for d in lint_package_full(cr.pkg, cr.tc, raw, [], [], preds, true, true, Map([]), false) {
+      if d.code == "L_DUP_LITERAL_PREDICATE" { at.push(d.file + ":" + d.line.to_string()) }
+    }
+    at.join(",")
+  }
+  let helper = "fn is_kw(s : String) -> Bool { " + chain + " }\n"
+  let h = hits(["main.pion", "native.pion", "wasm.pion"], [caller("1"), helper + caller("2"), caller("3")])
+  lt_assert(h == "native.pion:2", "a helper of the native files is one for them only: " + h)
+  let c = hits(["main.pion", "native.pion", "native2.pion"], [caller("1"), caller("2"), caller("3") + caller("4")])
+  lt_assert(c == "native.pion:1,native2.pion:1,native2.pion:2", "the native functions cluster, without `main.pion`'s: " + c)
+}
