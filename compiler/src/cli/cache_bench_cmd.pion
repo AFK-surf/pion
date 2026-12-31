@@ -571,6 +571,7 @@ fn drv_cas_evict_to_budget(
   skip_protected : Array[String],
 ) -> (Array[CasEntry], Int, Array[String]) {
   let failed_ev : Array[String] = []
+  let evicted_all : Array[String] = []
   let mut cur_entries = entries
   let mut evicted_ok = 0
   let mut round = 0
@@ -609,6 +610,7 @@ fn drv_cas_evict_to_budget(
         skip_protected.push(ek)
       } else {
         evicted_ok = evicted_ok + 1
+        evicted_all.push(ek)
       }
       evi = evi + 1
     }
@@ -617,6 +619,20 @@ fn drv_cas_evict_to_budget(
       break
     }
     round = round + 1
+  }
+  let (next_entries, cascaded_ok, cascaded_failed) = drv_cas_cascade_evict_dangling_manifests(
+    world,
+    cache_dir,
+    cur_entries,
+    evicted_all,
+    skip_protected,
+  )
+  cur_entries = next_entries
+  evicted_ok = evicted_ok + cascaded_ok
+  let mut cfi = 0
+  while cfi < cascaded_failed.length() {
+    failed_ev.push(cascaded_failed[cfi])
+    cfi = cfi + 1
   }
   (cur_entries, evicted_ok, failed_ev)
 }
@@ -2558,9 +2574,13 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       let since_ms = drv_clamp_mul_bytes(used_since_s, 1000L, 9000000000000L)
       let (wf0, wb0) = drv_pack_ci_cas_bucket_totals(world, cache_dir)
       let ws_rows : Array[CasEntry] = []
+      let ws_evicted : Array[String] = []
+      let ws_failed : Array[String] = []
+      let mut ws_before_bytes = 0L
       for e in kept_rows {
         if prot_keys.contains(e.key) || e.last_access_ms >= since_ms {
           ws_rows.push(e)
+          ws_before_bytes = ws_before_bytes + e.bytes
           ws_kept_entries = ws_kept_entries + 1
           ws_kept_bytes = ws_kept_bytes + e.bytes
         } else {
@@ -2568,16 +2588,46 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
           if drv_cas_remove_entry(world, cache_dir, e.key) {
             ws_removed_entries = ws_removed_entries + 1
             ws_removed_bytes = ws_removed_bytes + sz
+            ws_evicted.push(e.key)
           } else {
             failed_evictions = failed_evictions + 1
+            ws_failed.push(e.key)
             let rem = drv_cas_key_disk_bytes(world, cache_dir, e.key)
             ws_rows.push(CasEntry::{ key: e.key, bytes: rem, last_access_ms: e.last_access_ms })
+            ws_before_bytes = ws_before_bytes + rem
             ws_kept_entries = ws_kept_entries + 1
             ws_kept_bytes = ws_kept_bytes + rem
           }
         }
       }
-      kept_rows = ws_rows
+      let ws_skip : Array[String] = []
+      if ws_evicted.length() > 0 {
+        ws_skip.extend(protected)
+        ws_skip.extend(ws_failed)
+      }
+      let (ws_rows2, casc_removed, casc_failed) = drv_cas_cascade_evict_dangling_manifests(
+        world,
+        cache_dir,
+        ws_rows,
+        ws_evicted,
+        ws_skip,
+      )
+      if casc_removed > 0 || ws_evicted.length() > 0 {
+        let mut ws_after_bytes = 0L
+        for e in ws_rows2 {
+          ws_after_bytes = ws_after_bytes + e.bytes
+        }
+        if casc_removed > 0 || ws_after_bytes != ws_before_bytes {
+          ws_removed_entries = ws_removed_entries + casc_removed
+          if ws_before_bytes > ws_after_bytes {
+            ws_removed_bytes = ws_removed_bytes + (ws_before_bytes - ws_after_bytes)
+          }
+          ws_kept_entries = ws_rows2.length()
+          ws_kept_bytes = ws_after_bytes
+        }
+      }
+      failed_evictions = failed_evictions + casc_failed.length()
+      kept_rows = ws_rows2
       let (wf1, wb1) = drv_pack_ci_cas_bucket_totals(world, cache_dir)
       if wf0 > wf1 {
         removed_files = removed_files + (wf0 - wf1)
@@ -2593,6 +2643,8 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       let (bf0, bb0) = drv_pack_ci_cas_bucket_totals(world, cache_dir)
       if max_mb == 0L {
         let rest : Array[CasEntry] = []
+        let max0_evicted : Array[String] = []
+        let max0_failed : Array[String] = []
         let mut ki = 0
         while ki < kept_rows.length() {
           let e = kept_rows[ki]
@@ -2600,14 +2652,30 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
             rest.push(e)
           } else if drv_cas_remove_entry(world, cache_dir, e.key) {
             evicted_entries = evicted_entries + 1
+            max0_evicted.push(e.key)
           } else {
             failed_evictions = failed_evictions + 1
+            max0_failed.push(e.key)
             let rem = drv_cas_key_disk_bytes(world, cache_dir, e.key)
             rest.push(CasEntry::{ key: e.key, bytes: rem, last_access_ms: e.last_access_ms })
           }
           ki = ki + 1
         }
-        final_rows = rest
+        let max0_skip : Array[String] = []
+        if max0_evicted.length() > 0 {
+          max0_skip.extend(protected)
+          max0_skip.extend(max0_failed)
+        }
+        let (rest2, casc_removed, casc_failed) = drv_cas_cascade_evict_dangling_manifests(
+          world,
+          cache_dir,
+          rest,
+          max0_evicted,
+          max0_skip,
+        )
+        evicted_entries = evicted_entries + casc_removed
+        failed_evictions = failed_evictions + casc_failed.length()
+        final_rows = rest2
       } else {
         let budget = drv_clamp_mul_bytes(max_mb, 1024L * 1024L, 8000000000000L)
         let skip : Array[String] = []
