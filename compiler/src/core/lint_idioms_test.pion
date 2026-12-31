@@ -601,6 +601,22 @@ test "lint_idioms: L_REDUNDANT_TO_STRING" {
 
   let ok = "pub fn g(n : Int) -> String { n.to_string() }\n"
   lt_assert(li_test_codes(li_test_diags(ok), "L_REDUNDANT_TO_STRING").length() == 0, "Int.to_string must not trigger")
+
+  // Wave 11: non-literal same-type integer identity conversions.
+  let int_src =
+  "pub fn fi(a : Int, b : Int8, c : Int64, d : UInt, e : UInt64) -> (Int, Int8, Int64, UInt, UInt64) {\n" +
+  "  (a.to_int(), b.to_int8(), c.to_int64(), d.to_uint(), e.to_uint64())\n}\n"
+  let int_exp =
+  "pub fn fi(a : Int, b : Int8, c : Int64, d : UInt, e : UInt64) -> (Int, Int8, Int64, UInt, UInt64) {\n" +
+  "  (a, b, c, d, e)\n}\n"
+  li_test_fix_idempotent(int_src, "L_REDUNDANT_TO_STRING", int_exp)
+
+  // Exempt: integer literals, cross-width conversions, and user-defined methods.
+  let int_neg =
+  "struct Wrap { v : Int }\nfn Wrap::to_int(self : Wrap) -> Int { self.v }\n" +
+  "pub fn neg(x : Int, w : Wrap) -> (Int, Int, Int64, Int) {\n" +
+  "  (0.to_int(), (-1).to_int(), x.to_int64(), w.to_int())\n}\n"
+  lt_assert(li_test_codes(li_test_diags(int_neg), "L_REDUNDANT_TO_STRING").length() == 0, "int literals, cross-width, and user to_int must not trigger")
 }
 
 ///|
@@ -1137,6 +1153,34 @@ test "lint_idioms: L_MAP_GET_IS_SOME" {
   // Grouped receiver/call `(m.get(k)).is_some()` is diag-only (no machine edit).
   let grp = li_test_codes(li_test_diags("pub fn gm(m : Map[String, Int], k : String) -> Bool { (m.get(k)).is_some() }\n"), "L_MAP_GET_IS_SOME")
   lt_assert(grp.length() == 1 && grp[0].edits.length() == 0, "grouped map.get must be diag-only: " + check_result_to_json(grp))
+
+  // Wave 11: `is Some(_)` / `is None` / `== None` / `!= None` (both sides, qualified, dot-variant) for Map.
+  let map_pres =
+  "pub fn mp(m : Map[String, Int], k : String) -> (Bool, Bool, Bool, Bool, Bool, Bool) {\n" +
+  "  (m.get(k) is Some(_), m.get(k) is None, m.get(k) == None, m.get(k) != Option::None, .None == m.get(k), None != m.get(k))\n}\n"
+  let map_exp =
+  "pub fn mp(m : Map[String, Int], k : String) -> (Bool, Bool, Bool, Bool, Bool, Bool) {\n" +
+  "  (m.contains(k), !m.contains(k), !m.contains(k), m.contains(k), !m.contains(k), m.contains(k))\n}\n"
+  li_test_fix_idempotent(map_pres, "L_MAP_GET_IS_SOME", map_exp)
+  li_test_fix_idempotent(
+    "pub fn mr(m : Map[String, Int], k : String) -> Bool { return m.get(k) is None }\n",
+    "L_MAP_GET_IS_SOME",
+    "pub fn mr(m : Map[String, Int], k : String) -> Bool { return !m.contains(k) }\n",
+  )
+  li_test_fix_idempotent(
+    "pub fn arr_p(a : Array[Int], fa : FixedArray[Int], ia : ImmArray[Int], x : Int) -> (Bool, Bool, Bool, Bool, Bool, Bool) {\n" +
+    "  (a.index_of(x) is Option::Some(_), a.index_of(x) is .None, fa.index_of(x) == None, fa.index_of(x) != .None, Option::None == ia.index_of(x), None != ia.index_of(x))\n}\n",
+    "L_INDEX_OF_CONTAINS",
+    "pub fn arr_p(a : Array[Int], fa : FixedArray[Int], ia : ImmArray[Int], x : Int) -> (Bool, Bool, Bool, Bool, Bool, Bool) {\n" +
+    "  (a.contains(x), !a.contains(x), !fa.contains(x), fa.contains(x), !ia.contains(x), ia.contains(x))\n}\n",
+  )
+  // Bindings, value patterns, and custom methods must NOT trigger.
+  let map_neg =
+  "struct Box { n : Int }\nfn Box::get(self : Box, k : Int) -> Option[Int] { Some(self.n + k) }\n" +
+  "pub fn mn(m : Map[String, Int], k : String, b : Box) -> (Bool, Bool, Bool) {\n" +
+  "  let a = if m.get(k) is Some(v) { v > 0 } else { false }\n" +
+  "  (a, m.get(k) is Some(0), b.get(1) is Some(_))\n}\n"
+  lt_assert(li_test_codes(li_test_diags(map_neg), "L_MAP_GET_IS_SOME").length() == 0, "binding, value pattern, and custom get must not trigger")
 }
 
 ///|
