@@ -926,7 +926,7 @@ Call it directly within an unsafe context, or provide a closure that establishes
 
 A `#no_io` / `#render_thread` function or closure inside it accepts `World` or calls a `World`-gated or filesystem IO operation.
 
-Every function, method and `impl` method of a `#![no_io]` / `#![render_thread]` file or of a `[no_io] enabled = true` package counts as one, and forbidden operations include `fs_mmap_ro` and `fs_write_atomic_bytes`. Keep render-thread functions pure and offload IO to a worker thread via `Channel`.
+Every function, method, `impl` method, bodied `extern "C" fn`, `test`/`bench`, and top-level `let` initializer marked `#no_io` / `#render_thread` (or inside a `#![no_io]` / `#![render_thread]` file or a `[no_io] enabled = true` package) counts as one, and forbidden operations include `fs_mmap_ro` and `fs_write_atomic_bytes`. Keep render-thread functions pure and offload IO to a worker thread via `Channel`.
 
 ```pion before
 #no_io
@@ -2691,6 +2691,14 @@ test "checks sum" {
 ---
 
 ## Parse Migration Notes
+
+### Misplaced declaration attributes and `val` modifier (`E_PARSE` / `E_DERIVE_UNKNOWN`)
+
+Declaration attributes and `val` fail closed instead of being silently dropped:
+- `#no_io` / `#render_thread` applies only to `fn`, `impl` methods, bodied `extern "C" fn`, non-`#thread_local` top-level `let`, `test`, and `bench`. On `struct`, `enum`, `trait`, `impl`, `import`, bodyless `extern "C" fn`, or EOF it reports `E_PARSE` with a `"machine"` edit removing the attribute (mark individual `impl` methods or use `#![no_io]` instead). On top-level `let`, `#no_io` is now enforced (`E_NO_IO_VIOLATION` if the initializer or a nested closure uses `World` or IO).
+- `#into` applies only to `fn` declarations (`impl` methods report `E_INVALID_INTO`). On `struct`, `enum`, `trait`, `impl`, `let`, `extern`, `test`, `bench`, `import`, or EOF it reports `E_PARSE` with a `"machine"` removal edit.
+- Inside `impl` blocks, `#derive(...)` (`E_DERIVE_UNKNOWN`), `#try` (`E_PARSE`), and `#wasm_import(...)` (`E_PARSE`) on methods are rejected with `"machine"` removal edits.
+- `val` applies only to `struct` declarations; before any other declaration or EOF it reports `E_PARSE` with a `"machine"` edit removing `val`.
 
 ### Invalid `extern "C"` link names (`E_PARSE`)
 

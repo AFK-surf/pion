@@ -258,3 +258,204 @@ test "attrs: a derive edit is exact or absent, whatever the layout" {
     }
   }
 }
+
+///|
+test "attrs: #no_io / #render_thread enforced on top-level let and rejected on invalid targets" {
+  // Positive: pure top-level let and bodied extern "C" fn stay clean.
+  attr_ok("no_io let pure", "#no_io\nlet CLEAN : Int = 1 + 2\n")
+  attr_ok("render_thread let pure", "#render_thread\nlet CLEAN_FN : (Int) -> Int = fn(x : Int) { x + 1 }\n")
+  attr_ok("no_io bodied extern", "#no_io\nextern \"C\" fn c_pure(x : Int) -> Int { x + 1 }\n")
+
+  // Security boundary: #no_io / #render_thread on top-level let triggers E_NO_IO_VIOLATION.
+  for case in [
+    ("no_io let world closure", "#no_io\nlet BAD : (World) -> Unit = fn(w : World) { io_println(w, \"x\") }\n"),
+    ("render_thread let world closure", "#render_thread\nlet BAD : (World) -> Unit = fn(w : World) { io_println(w, \"x\") }\n"),
+  ] {
+    let (label, src) = case
+    let ds = attr_diags(src)
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && ds[0].code == "E_NO_IO_VIOLATION", label + ": " + js)
+    assert_true(str_contains(js, "cannot accept a `World` capability"), label + ": " + js)
+    assert_true(str_contains(js, "io_println"), label + ": " + js)
+  }
+  attr_expect(
+    "no_io let fs_mmap_ro",
+    "#no_io\nlet BAD_FS : () -> Unit = fn() { ignore(fs_mmap_ro(\"a\")) }\n",
+    "E_NO_IO_VIOLATION",
+    "fs_mmap_ro",
+  )
+  attr_expect(
+    "no_io bodied extern violation",
+    "#no_io\nextern \"C\" fn c_bad() -> Unit { ignore(fs_mmap_ro(\"a\")) }\n",
+    "E_NO_IO_VIOLATION",
+    "fs_mmap_ro",
+  )
+
+  // Disallowed targets for #no_io / #render_thread: E_PARSE + deterministic "machine" edit.
+  let tr = "struct S { x : Int }\ntrait T {\n  fn f(self : Self) -> Int\n}\n"
+  for case in [
+    ("impl block", tr + "#no_io\nimpl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n", tr + "impl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n", "not allowed on an `impl` block"),
+    ("impl bracket render_thread", tr + "#[render_thread]\nimpl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n", tr + "impl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n", "not allowed on an `impl` block"),
+    ("struct", "#no_io\nstruct S { x : Int }\n", "struct S { x : Int }\n", "only allowed on `fn`, `let`, `test`, `bench`, or bodied `extern \\\"C\\\" fn`"),
+    ("inline struct", "#no_io struct S { x : Int }\n", "struct S { x : Int }\n", "only allowed on `fn`, `let`, `test`, `bench`, or bodied `extern \\\"C\\\" fn`"),
+    ("enum", "#render_thread\nenum E { A }\n", "enum E { A }\n", "only allowed on `fn`, `let`, `test`, `bench`, or bodied `extern \\\"C\\\" fn`"),
+    ("trait", "#no_io\ntrait T { fn f(self : Self) -> Int }\n", "trait T { fn f(self : Self) -> Int }\n", "only allowed on `fn`, `let`, `test`, `bench`, or bodied `extern \\\"C\\\" fn`"),
+    ("bodyless extern", "#no_io\nextern \"C\" fn c_ext(x : Int) -> Int\n", "extern \"C\" fn c_ext(x : Int) -> Int\n", "only allowed on an `extern \\\"C\\\" fn` with a body"),
+    ("eof", "pub fn ok() -> Int { 1 }\n#no_io\n", "pub fn ok() -> Int { 1 }\n", "must be followed by a `fn`, `let`, `test`, `bench`, or bodied `extern \\\"C\\\" fn`"),
+  ] {
+    let (label, src, want, needle) = case
+    let ds = attr_diags(src)
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_PARSE", label + ": " + js)
+    assert_true(str_contains(js, needle), label + " lacks `" + needle + "`: " + js)
+    assert_eq(lt_apply_machine_edits(src, "attr.pion", ds), want)
+    attr_ok("fixed no_io " + label, want)
+  }
+  // #no_io before import
+  let imp_src = "#no_io\nimport \"fmt\"\n"
+  let imp_ds = attr_diags(imp_src)
+  assert_true(imp_ds.length() >= 1 && imp_ds[0].code == "E_PARSE", check_result_to_json(imp_ds))
+  assert_eq(lt_apply_machine_edits(imp_src, "attr.pion", [imp_ds[0]]), "import \"fmt\"\n")
+}
+
+///|
+test "attrs: impl method rejects #derive, #try, and #wasm_import with machine edits" {
+  let head = "struct S { x : Int }\ntrait T {\n  fn f(self : Self) -> Int\n}\n"
+  let clean = head + "impl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n"
+  // #no_io on impl method remains allowed.
+  attr_ok("impl method no_io", head + "impl T for S {\n  #no_io\n  fn f(self : S) -> Int { self.x }\n}\n")
+  // #derive, #try, #wasm_import on impl method fail closed with machine removal edits.
+  for case in [
+    ("derive Eq", "  #derive(Eq)\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`"),
+    ("derive Json", "  #derive(Json)\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`"),
+    ("derive Show", "  #derive(Show)\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`"),
+    ("derive FromTree", "  #derive(FromTree)\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`"),
+    ("bracket derive", "  #[derive(Eq)]\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`"),
+    ("try", "  #try\n", "E_PARSE", "`#try` only applies to an `enum`"),
+    ("wasm_import", "  #wasm_import(\"m\", \"f\")\n", "E_PARSE", "`#wasm_import` is only allowed on imported `extern \\\"C\\\" fn`"),
+  ] {
+    let (label, attr_line, code, needle) = case
+    let src = head + "impl T for S {\n" + attr_line + "  fn f(self : S) -> Int { self.x }\n}\n"
+    let ds = attr_diags(src)
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == code, label + ": " + js)
+    assert_true(str_contains(js, needle), label + " lacks `" + needle + "`: " + js)
+    assert_eq(lt_apply_machine_edits(src, "attr.pion", ds), clean)
+    attr_ok("fixed impl method " + label, clean)
+  }
+}
+
+///|
+test "attrs: val modifier only allowed on struct, with machine removal edit" {
+  attr_ok("val struct", "val struct S { x : Int }\n")
+  attr_ok("pub val struct", "pub val struct S { x : Int }\n")
+  let tr = "struct S { x : Int }\ntrait T {\n  fn f(self : Self) -> Int\n}\n"
+  for case in [
+    ("val fn", "val fn f() -> Int { 1 }\n", "fn f() -> Int { 1 }\n"),
+    ("pub val fn", "pub val fn f() -> Int { 1 }\n", "pub fn f() -> Int { 1 }\n"),
+    ("val let", "val let X : Int = 1\n", "let X : Int = 1\n"),
+    ("val enum", "val enum E { A }\n", "enum E { A }\n"),
+    ("val trait", "val trait T { fn f(self : Self) -> Int }\n", "trait T { fn f(self : Self) -> Int }\n"),
+    ("val impl", tr + "val impl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n", tr + "impl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n"),
+    ("val extern", "val extern \"C\" fn c_ext(x : Int) -> Int\n", "extern \"C\" fn c_ext(x : Int) -> Int\n"),
+    ("val test", "val test \"t\" { assert(true) }\n", "test \"t\" { assert(true) }\n"),
+    ("val bench", "val bench \"b\" { bench_loop { black_box(1) } }\n", "bench \"b\" { bench_loop { black_box(1) } }\n"),
+    ("val async fn", "val async fn af() -> Int { 1 }\n", "async fn af() -> Int { 1 }\n"),
+    ("val eof", "pub fn ok() -> Int { 1 }\nval\n", "pub fn ok() -> Int { 1 }\n"),
+  ] {
+    let (label, src, want) = case
+    let ds = attr_diags(src)
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_PARSE", label + ": " + js)
+    assert_true(str_contains(js, "`val` modifier is only allowed on `struct` declarations"), label + ": " + js)
+    assert_eq(lt_apply_machine_edits(src, "attr.pion", ds), want)
+    attr_ok("fixed " + label, want)
+  }
+}
+
+///|
+test "attrs: #into rejected on non-fn targets with machine removal edit" {
+  attr_ok("into inherent fn", "struct A { x : Int }\n#into\nfn A::from_int(x : Int) -> A { A::{ x: x } }\n")
+  let tr = "struct S { x : Int }\ntrait T {\n  fn f(self : Self) -> Int\n}\n"
+  for case in [
+    ("into struct", "#into\nstruct S { x : Int }\n", "struct S { x : Int }\n"),
+    ("into enum", "#[into]\nenum E { A }\n", "enum E { A }\n"),
+    ("into trait", "#into\ntrait T { fn f(self : Self) -> Int }\n", "trait T { fn f(self : Self) -> Int }\n"),
+    ("into impl", tr + "#into\nimpl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n", tr + "impl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n"),
+    ("into let", "#into\nlet X : Int = 1\n", "let X : Int = 1\n"),
+    ("into extern", "#into\nextern \"C\" fn c_ext(x : Int) -> Int\n", "extern \"C\" fn c_ext(x : Int) -> Int\n"),
+    ("into test", "#into\ntest \"t\" { assert(true) }\n", "test \"t\" { assert(true) }\n"),
+    ("into bench", "#into\nbench \"b\" { bench_loop { black_box(1) } }\n", "bench \"b\" { bench_loop { black_box(1) } }\n"),
+    ("into eof", "pub fn ok() -> Int { 1 }\n#into\n", "pub fn ok() -> Int { 1 }\n"),
+  ] {
+    let (label, src, want) = case
+    let ds = attr_diags(src)
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_PARSE", label + ": " + js)
+    assert_true(str_contains(js, "`#into`"), label + ": " + js)
+    assert_eq(lt_apply_machine_edits(src, "attr.pion", ds), want)
+    attr_ok("fixed " + label, want)
+  }
+  // #into before import
+  let imp_src = "#into\nimport \"fmt\"\n"
+  let imp_ds = attr_diags(imp_src)
+  assert_true(imp_ds.length() >= 1 && imp_ds[0].code == "E_PARSE", check_result_to_json(imp_ds))
+  assert_eq(lt_apply_machine_edits(imp_src, "attr.pion", [imp_ds[0]]), "import \"fmt\"\n")
+  // #thread_local combined with #derive(Json)
+  attr_expect(
+    "thread_local + derive Json",
+    "#thread_local\n#derive(Json)\nlet X : Int = 1\n",
+    "E_PARSE",
+    "cannot be combined with other declaration attributes",
+  )
+}
+
+///|
+test "attrs: machine removal edit edge cases and unclosed/non-decl guards" {
+  // P1: `val` before a non-declaration (e.g. `val x = 1`, `val S { x : Int }`)
+  // keeps `expected top-level declaration` with NO machine edit.
+  for bad in ["val x = 1\n", "val S { x : Int }\n"] {
+    let ds = attr_diags(bad)
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && ds[0].code == "E_PARSE", bad + ": " + js)
+    assert_true(str_contains(js, "expected top-level declaration"), bad + ": " + js)
+    assert_eq(lt_apply_machine_edits(bad, "attr.pion", ds), bad)
+  }
+
+  // P2-2: Unclosed `#[no_io` recovering across a later `]` must NOT emit a machine edit.
+  let unclosed = "#[no_io\nfn helper() -> Int { 1 }\n]\nstruct S { x : Int }\n"
+  let ds_unclosed = attr_diags(unclosed)
+  assert_true(ds_unclosed.length() >= 1, check_result_to_json(ds_unclosed))
+  assert_eq(lt_apply_machine_edits(unclosed, "attr.pion", ds_unclosed), unclosed)
+
+  // P2-3 & Nit: CRLF, same-line multi-attr, same-line comment, duplicate attrs,
+  // EOF without trailing newline, mid-line `pub val\nfn`, multiline `#[...]`,
+  // and left-glued token safety.
+  for case in [
+    ("crlf", "#no_io\r\nstruct S { x : Int }\r\n", "struct S { x : Int }\r\n"),
+    ("same-line multi-attr", "#no_io #into struct S { x : Int }\n", "struct S { x : Int }\n"),
+    ("same-line comment", "#no_io // why\nstruct S { x : Int }\n", "// why\nstruct S { x : Int }\n"),
+    ("eof no newline", "pub fn ok() -> Int { 1 }\n#no_io", "pub fn ok() -> Int { 1 }\n"),
+    ("mid-line pub val", "pub val\nfn f() -> Int { 1 }\n", "pub \nfn f() -> Int { 1 }\n"),
+    ("multiline bracket attr", "#[\n  no_io\n]\nstruct S { x : Int }\n", "struct S { x : Int }\n"),
+    ("left-glued with trailing space", "let A : Int = 1#no_io struct S { x : Int }\n", "let A : Int = 1 struct S { x : Int }\n"),
+  ] {
+    let (label, src, want) = case
+    let ds = attr_diags(src)
+    assert_true(ds.length() >= 1, label + ": " + check_result_to_json(ds))
+    assert_eq(lt_apply_machine_edits(src, "attr.pion", ds), want)
+    attr_ok("fixed edge " + label, want)
+  }
+
+  // Duplicate `#no_io` on invalid target: first edit removes the first `#no_io` cleanly.
+  let dup = "#no_io\n#no_io\nstruct S { x : Int }\n"
+  let ds_dup = attr_diags(dup)
+  assert_true(ds_dup.length() == 1 && ds_dup[0].code == "E_PARSE", check_result_to_json(ds_dup))
+  assert_eq(lt_apply_machine_edits(dup, "attr.pion", ds_dup), "#no_io\nstruct S { x : Int }\n")
+
+  // Glued on both sides: no edit emitted so tokens are never glued together.
+  let glued = "let A : Int = 1#[no_io]struct S { x : Int }\n"
+  let ds_glued = attr_diags(glued)
+  assert_true(ds_glued.length() == 1 && ds_glued[0].code == "E_PARSE", check_result_to_json(ds_glued))
+  assert_eq(lt_apply_machine_edits(glued, "attr.pion", ds_glued), glued)
+}
