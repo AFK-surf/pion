@@ -1,0 +1,269 @@
+///| Which constants each initializer of a package can reach by the names in the code.
+
+///|
+struct InitGraph {
+  parts : Array[InitPart]
+  /// The parts by `x` and `T::m`, the methods by `.m`, those of impls by `::m`, and the `#into` functions.
+  by_name : Map[String, Array[Int]]
+  intos : Array[Int]
+  /// The constants in the order of the source, but for `#thread_local` ones, and which one each part is, or -1.
+  consts : Array[Int]
+  const_no : Array[Int]
+  /// The parts that are reached, and the place of each part among them, or -1.
+  nodes : Array[Int]
+  at : Array[Int]
+  // Of each of these: the ones it leads to and the constants it reads, by itself and by function values that it makes,
+  // and whether it makes any.
+  to : Array[Array[Int]]
+  reads : Array[Array[Int]]
+  later_to : Array[Array[Int]]
+  later_reads : Array[Array[Int]]
+  makes : Array[Bool]
+}
+
+///|
+/// None where the rows leave out the names of a function that is reached.
+fn init_graph(parts : Array[InitPart]) -> Option[InitGraph] { init_graph_ex(parts, false, [0]) }
+
+///|
+fn init_graph_ex(parts : Array[InitPart], seed_all : Bool, steps : Array[Int]) -> Option[InitGraph] {
+  let g = InitGraph::{
+    parts, by_name: Map([]), intos: [], consts: [], const_no: [], nodes: [], at: [], to: [], reads: [], later_to: [], later_reads: [], makes: [],
+  }
+  let put = fn(name : String, i : Int) -> Unit { match g.by_name.get(name) { Some(had) => had.push(i); None => g.by_name.set(name, [i]) } }
+  let put_method = fn(p : InitPart, ty : String, name : String, i : Int) -> Unit {
+    put(ty + "::" + name, i); put("." + name, i)
+    if p.kind == IP_IMPL { put("::" + name, i) }
+  }
+  for i, p in parts {
+    steps[0] = steps[0] + 1
+    let is_const = p.kind > IP_IMPL && p.kind != IP_LOCAL
+    g.const_no.push(if is_const { g.consts.length() } else { -1 })
+    if is_const { g.consts.push(i) }
+    g.at.push(-1)
+    if p.into { g.intos.push(i) }
+    // The type can be one of another package: `far::Item::of`.
+    let mark = qbe_find_last_substr(p.key, "::")
+    if mark < 0 { put(p.key, i); continue }
+    let ty = p.key.slice(0, mark)
+    let name = p.key.slice(mark + 2, p.key.length())
+    if name == "*" { for made in INIT_DERIVED { put_method(p, ty, made, i) } } else { put_method(p, ty, name, i) }
+  }
+  if seed_all { for i in 0..<parts.length() { let _ = ig_node(g, i) } } else { for i in g.consts { let _ = ig_node(g, i) } }
+  let mut u = 0
+  while u < g.nodes.length() {
+    steps[0] = steps[0] + 1
+    let names = init_part_names(parts[g.nodes[u]])?
+    for n in names.now { steps[0] = steps[0] + 1; ig_name(g, u, n, false) }
+    for n in names.later { steps[0] = steps[0] + 1; ig_name(g, u, n, true) }
+    u = u + 1
+  }
+  Some(g)
+}
+
+///|
+fn ig_node(g : InitGraph, part : Int) -> Int {
+  if g.at[part] < 0 {
+    g.at[part] = g.nodes.length()
+    g.nodes.push(part)
+    g.to.push([]); g.reads.push([]); g.later_to.push([]); g.later_reads.push([]); g.makes.push(false)
+  }
+  g.at[part]
+}
+
+///|
+/// The node `u` leads to the parts, `later` where it only makes function values of them.
+fn ig_lead(g : InitGraph, u : Int, parts : Array[Int], later : Bool) -> Unit {
+  for p in parts {
+    let v = ig_node(g, p)
+    if v != u { (if later { g.later_to[u] } else { g.to[u] }).push(v) }
+  }
+}
+
+///|
+/// What the name `text` in the code of the node `u` stands for: all that it may.
+fn ig_name(g : InitGraph, u : Int, text : String, later : Bool) -> Unit {
+  if text == "#fn" { g.makes[u] = true; return }
+  let called = text.ends_with("()")
+  let compared = text.starts_with("=")
+  let name = if called { text.slice(0, text.length() - 2) } else if compared { text.slice(1, text.length()) } else { text }
+  if name == "#into" {
+    // One of another package can compare what it gets.
+    ig_lead(g, u, g.intos, later); ig_lead(g, u, g.by_name.get(".equal").unwrap_or([]), later)
+    return
+  }
+  let mark = qbe_find_last_substr(name, "::")
+  let parts = if mark > 0 && !g.by_name.contains(name) && !is_builtin_receiver_type(name.slice(0, mark)) {
+    // By a trait, or by a type parameter.
+    g.by_name.get(name.slice(mark, name.length()))
+  } else { g.by_name.get(name) }
+  let mut own = false
+  for p in parts.unwrap_or([]) { if g.parts[p].kind <= IP_IMPL { own = true } }
+  for p in parts.unwrap_or([]) {
+    let kind = g.parts[p].kind
+    if kind <= IP_IMPL {
+      if compared { continue }
+      if !called { g.makes[u] = true }
+      ig_lead(g, u, [p], later || !called)
+    } else if called && (kind != IP_CALLED && (own || kind != IP_LOCAL)) {
+      // A function of the same name is called, and non-callable constants cannot be called.
+      continue
+    } else if kind == IP_LOCAL {
+      ig_lead(g, u, [p], later)
+    } else {
+      (if later { g.later_reads[u] } else { g.reads[u] }).push(g.const_no[p])
+    }
+  }
+  // Built-in code and that of other packages compares what it gets, and so does a pattern.
+  if called && (!own || name == ".contains" || name == ".index_of") || compared && parts is Some(_) {
+    ig_lead(g, u, g.by_name.get(".equal").unwrap_or([]), later)
+  }
+}
+
+///|
+/// A set of numbers below `n`: a bit for each. An empty array is the empty set.
+fn bits_of(ks : Array[Int], n : Int) -> Array[Int] {
+  let s : Array[Int] = []
+  for k in ks { bits_add(s, n, k) }
+  s
+}
+
+///|
+fn bits_add(s : Array[Int], n : Int, k : Int) -> Unit {
+  while s.length() * 32 < n { s.push(0) }
+  s[k / 32] = s[k / 32] | (1 << (k % 32))
+}
+
+///|
+fn bits_has(s : Array[Int], k : Int) -> Bool { k / 32 < s.length() && (s[k / 32] & (1 << (k % 32))) != 0 }
+
+///|
+fn bits_join(s : Array[Int], t : Array[Int]) -> Unit {
+  while s.length() < t.length() { s.push(0) }
+  for i, w in t { s[i] = s[i] | w }
+}
+
+///|
+fn bits_list(s : Array[Int]) -> Array[Int] {
+  let out : Array[Int] = []
+  for i, w in s { if w != 0 { for j in 0..<32 { if (w & (1 << j)) != 0 { out.push(i * 32 + j) } } } }
+  out
+}
+
+///|
+/// The circles of a graph, where a node that is in none is one of its own: for each node its circle, and for each circle
+/// its nodes. It comes after those that it leads to.
+struct InitCircles {
+  of : Array[Int]
+  nodes : Array[Array[Int]]
+}
+
+///|
+fn init_circles(to : Array[Array[Int]]) -> InitCircles {
+  let (of, count) = tarjan_scc_adj(to)
+  let nodes : Array[Array[Int]] = []
+  for _c in 0..<count { nodes.push([]) }
+  for u, c in of { nodes[c].push(u) }
+  InitCircles::{ of, nodes }
+}
+
+///|
+/// For each node of a graph what is in `own` of it and of all that it leads to, as bits. Those of a circle share it.
+fn bits_reach(to : Array[Array[Int]], circles : InitCircles, own : Array[Array[Int]]) -> Array[Array[Int]] {
+  let sets : Array[Array[Int]] = []
+  for c, us in circles.nodes {
+    let s : Array[Int] = []
+    for u in us {
+      bits_join(s, own[u])
+      for v in to[u] { if circles.of[v] != c { bits_join(s, sets[circles.of[v]]) } }
+    }
+    sets.push(s)
+  }
+  let out : Array[Array[Int]] = []
+  for c in circles.of { out.push(sets[c]) }
+  out
+}
+
+///|
+/// Sparse-to-dense set of constant indices below `n`, keeping O(deg) work on sparse graphs.
+let IB_LIMIT : Int = 16
+
+///|
+struct InitBits { mut small : Array[Int]; mut dense : Array[Int] }
+
+///|
+fn ib_new() -> InitBits { InitBits::{ small: [], dense: [] } }
+
+///|
+fn ib_add(b : InitBits, n : Int, k : Int, steps : Array[Int]) -> Unit {
+  if b.dense.length() == 0 {
+    for x in b.small { steps[0] = steps[0] + 1; if x == k { return } }
+    if b.small.length() < IB_LIMIT { b.small.push(k); steps[0] = steps[0] + 1; return }
+    for x in b.small { bits_add(b.dense, n, x) }
+    b.small = []; steps[0] = steps[0] + b.dense.length()
+  }
+  bits_add(b.dense, n, k); steps[0] = steps[0] + 1
+}
+
+///|
+fn ib_of(ks : Array[Int], n : Int, steps : Array[Int]) -> InitBits { let b = ib_new(); for k in ks { ib_add(b, n, k, steps) }; b }
+
+///|
+fn ib_join(a : InitBits, b : InitBits, n : Int, steps : Array[Int]) -> Unit {
+  if b.dense.length() == 0 { for k in b.small { ib_add(a, n, k, steps) }; return }
+  if a.dense.length() == 0 { for x in a.small { bits_add(a.dense, n, x) }; a.small = [] }
+  bits_join(a.dense, b.dense); steps[0] = steps[0] + b.dense.length()
+}
+
+///|
+fn ib_list(b : InitBits, steps : Array[Int]) -> Array[Int] {
+  if b.dense.length() == 0 {
+    let out = b.small.copy()
+    for i in 1..<out.length() {
+      let v = out[i]; let mut j = i
+      while j > 0 && out[j - 1] > v { out[j] = out[j - 1]; j = j - 1; steps[0] = steps[0] + 1 }
+      out[j] = v; steps[0] = steps[0] + 1
+    }
+    return out
+  }
+  steps[0] = steps[0] + b.dense.length(); bits_list(b.dense)
+}
+
+///|
+fn ib_to_dense(b : InitBits, n : Int) -> Array[Int] { if b.dense.length() > 0 { b.dense.copy() } else { bits_of(b.small, n) } }
+
+///|
+fn ib_reach(to : Array[Array[Int]], circles : InitCircles, own : Array[InitBits], n : Int, steps : Array[Int]) -> Array[InitBits] {
+  let sets : Array[InitBits] = []; let out : Array[InitBits] = []
+  for c, us in circles.nodes {
+    let s = ib_new()
+    for u in us {
+      steps[0] = steps[0] + 1; ib_join(s, own[u], n, steps)
+      for v in to[u] { steps[0] = steps[0] + 1; if circles.of[v] != c { ib_join(s, sets[circles.of[v]], n, steps) } }
+    }
+    sets.push(s)
+  }
+  for c in circles.of { steps[0] = steps[0] + 1; out.push(sets[c]) }
+  out
+}
+
+///|
+/// What the initializer of each constant can reach by names.
+struct InitReach { reads : Array[InitBits]; later : Array[InitBits]; makes : Array[Bool] }
+
+///|
+fn init_reach(g : InitGraph, steps : Array[Int]) -> InitReach {
+  let n = g.consts.length()
+  let to : Array[Array[Int]] = []; let own : Array[InitBits] = []; let own_later : Array[InitBits] = []; let own_makes : Array[Array[Int]] = []
+  for u in 0..<g.nodes.length() {
+    steps[0] = steps[0] + 1; let both = g.to[u].copy(); both.extend(g.later_to[u]); to.push(both)
+    let (now, later) = (ib_of(g.reads[u], n, steps), ib_of(g.later_reads[u], n, steps))
+    ib_join(now, later, n, steps); own.push(now); own_later.push(later); own_makes.push(if g.makes[u] { [1] } else { [] })
+  }
+  let circles = init_circles(to); let reads = ib_reach(to, circles, own, n, steps)
+  for u, vs in g.later_to { for v in vs { steps[0] = steps[0] + 1; ib_join(own_later[u], reads[v], n, steps) } }
+  let later = ib_reach(to, circles, own_later, n, steps); let makes = bits_reach(to, circles, own_makes)
+  let out = InitReach::{ reads: [], later: [], makes: [] }
+  for p in g.consts { steps[0] = steps[0] + 1; let u = g.at[p]; out.reads.push(reads[u]); out.later.push(later[u]); out.makes.push(makes[u].length() > 0) }
+  out
+}

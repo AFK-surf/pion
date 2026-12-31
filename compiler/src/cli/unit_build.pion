@@ -1574,7 +1574,7 @@ fn drv_fsum_encode(s : FileSigsSummary) -> String {
   }
   sb.write_string("\nb ")
   sb.write_string(if s.const_has_cycle { "1" } else { "0" })
-  sb.write_string(if s.const_has_ambiguous_method { "1" } else { "0" })
+  sb.write_string(if s.const_open { "1" } else { "0" })
   sb.write_string(if s.has_main { "1" } else { "0" })
   sb.write_string(if s.has_body_extern { "1" } else { "0" })
   sb.write_string("\no ")
@@ -1720,7 +1720,7 @@ fn drv_fsum_decode(txt : String, n_units : Int) -> Option[FileSigsSummary] {
     const_units,
     const_init_order: order,
     const_has_cycle: b0 == 49,
-    const_has_ambiguous_method: b1 == 49,
+    const_open: b1 == 49,
     has_main: b2 == 49,
     has_body_extern: b3 == 49,
     generic_units,
@@ -1763,7 +1763,7 @@ fn drv_cached_file_sigs_summary(
   let cas_key = "fsum:" + key
   let verify = drv_env_str(world, "PION_SIG_VERIFY_DEMAND") == "1"
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1" || drv_env_str(world, "PION_TRACE_CAS") == "1"
-  // `PION_SIG_FORCE_FULL=1` (A/B timing of the full planner) always recomputes.
+  // `PION_SIG_FORCE_FULL=1` always recomputes, from the rows with all names.
   let force_full = drv_env_str(world, "PION_SIG_FORCE_FULL") == "1"
   let mut hit_key = key
   let mut hit_cas_key = cas_key
@@ -1898,7 +1898,7 @@ fn drv_cached_file_sigs_summary(
       None => panic("unreachable")
     }
   } else {
-    // Escalate to Tier 2 (full per-function `#fdep` summaries via lazy `.fsig`),
+    // Escalate to Tier 2 (the names in functions as well, via lazy `.fsig`),
     // or under `PION_SIG_VERIFY_DEMAND=1` cross-check `lite_opt` against full sigs
     // without polluting Tier-1 CAS with `.fsig`/`.fsigh`.
     let persist_fsig = cached is None && !force_full && lite_opt is None
@@ -2069,28 +2069,6 @@ fn drv_put_unit_usig(recs : UnitRecs, src_hash : String, sig : String, stub : St
 }
 
 ///|
-/// True when `s` is a non-empty plain ASCII identifier (`[A-Za-z0-9_]+`).
-fn drv_is_plain_ident(s : String) -> Bool {
-  let n = s.length()
-  if n == 0 {
-    return false
-  }
-  let mut i = 0
-  while i < n {
-    let c = s.code_unit_at(i)
-    let ok = (c >= 65 && c <= 90) ||
-      (c >= 97 && c <= 122) ||
-      (c >= 48 && c <= 57) ||
-      c == 95
-    if !ok {
-      return false
-    }
-    i = i + 1
-  }
-  true
-}
-
-///|
 /// True when `s` is a non-empty ASCII decimal integer (`[0-9]+`).
 fn drv_is_ascii_digits(s : String) -> Bool {
   let n = s.length()
@@ -2109,156 +2087,11 @@ fn drv_is_ascii_digits(s : String) -> Bool {
 }
 
 ///|
-/// True when `prep`'s resolved constant-initialization summary is guaranteed
-/// to match `summarize_file_sigs` on the per-unit `.sig` texts without running
-/// the full `.sig` planner: either the package has no top-level constants, or
-/// the constant units have only data aliases, no spreads or callable fields,
-/// plain identifier name/reads, and strictly allowlisted calls (empty or
-/// unshadowed `ctor?:<builtin>::<ident>`, `<builtin>::<ident>@<digits>`,
-/// `ctor?:Some|Ok|Err`, or `run?:` in a package without what it stands for).
-fn drv_cold_fsum_is_sig_safe(
-  recs : UnitRecs,
-  src_hashes : Array[String],
-  prep : PreparedPackage,
-) -> Bool {
-  if prep.tc.thread_local_consts.length() > 0 {
-    return false
-  }
-  if prep.const_units.length() == 0 {
-    return true
-  }
-  let tc = prep.tc
-  let has_unnamed = drv_pkg_has_unnamed_callee(prep.pkg.files)
-  let aliases : Array[String] = []
-  let call_reads : Map[String, Bool] = Map([])
-  let mut ci = 0
-  while ci < prep.const_units.length() {
-    let ui = prep.const_units[ci]
-    if ui < 0 || ui >= src_hashes.length() {
-      return false
-    }
-    let txt = match unit_recs_get(recs, src_hashes[ui] + ".sig") {
-      Some(t) => t
-      None => return false
-    }
-    let lines = txt.split("\n")
-    let mut li = 0
-    while li < lines.length() {
-      let line = lines[li]
-      if drv_starts_with(line, "#cfalias ") {
-        let pair = slice_str(line, 9, line.length()).split("|")
-        if pair.length() != 2 || !drv_is_plain_ident(pair[0]) || !drv_is_plain_ident(pair[1]) {
-          return false
-        }
-        // Check every hop, including forward references across files.
-        let rhs = pair[1]
-        if !tc.consts.contains(rhs) || tc.fns.contains(rhs) || tc.extern_fns.contains(rhs) ||
-          tc.consts.get(rhs) is Some(TFn(_, _)) {
-          return false
-        }
-        aliases.push(pair[0])
-      }
-      if drv_starts_with(line, "#cfspread ") {
-        return false
-      }
-      if drv_starts_with(line, "#cfdef ") {
-        let bar = drv_find_substr(line, "|", 7)
-        if bar < 0 {
-          return false
-        }
-        let rhs = slice_str(line, bar + 1, line.length())
-        if rhs.length() > 0 && rhs != "?" {
-          return false
-        }
-      }
-      if drv_starts_with(line, "#cdep ") {
-        let rest = slice_str(line, 6, line.length())
-        let parts = rest.split("|")
-        if parts.length() != 3 || !drv_is_plain_ident(parts[0]) {
-          return false
-        }
-        let reads_s = parts[1]
-        let calls_s = parts[2]
-        if reads_s.length() > 0 {
-          let reads = reads_s.split(",")
-          let mut ri = 0
-          while ri < reads.length() {
-            let r = reads[ri]
-            if !drv_is_plain_ident(r) {
-              return false
-            }
-            if calls_s.length() > 0 {
-              if tc.fns.contains(r) || tc.extern_fns.contains(r) {
-                return false
-              }
-              call_reads.set(r, true)
-            }
-            ri = ri + 1
-          }
-        }
-        if calls_s.length() > 0 {
-          let calls = calls_s.split(",")
-          let mut ki = 0
-          while ki < calls.length() {
-            if calls[ki] == "run?:" && !has_unnamed {
-              ki = ki + 1
-              continue
-            }
-            let (qual, mem) = match sig_simple_const_call(calls[ki]) {
-              Some(call) => call
-              None => return false
-            }
-            if qual != "" {
-              let ckey = qual + "::" + mem
-              if tc.enums.contains(qual) ||
-                tc.structs.contains(qual) ||
-                tc.traits.contains(qual) ||
-                tc.import_aliases.contains(qual) ||
-                tc.dep_map.contains(qual) ||
-                tc.impls_by_target.contains(qual) ||
-                tc.fns.contains(ckey) ||
-                tc.methods.contains(ckey) ||
-                tc.extern_fns.contains(ckey) {
-                return false
-              }
-            } else if tc.consts.contains(mem) ||
-              tc.fns.contains(mem) ||
-              tc.extern_fns.contains(mem) ||
-              tc.variant_to_enum.contains(mem) {
-              return false
-            }
-            ki = ki + 1
-          }
-        }
-      }
-      li = li + 1
-    }
-    ci = ci + 1
-  }
-  // A read alongside a call may pass an alias as a callback.
-  for name in aliases {
-    if call_reads.contains(name) {
-      return false
-    }
-  }
-  true
-}
-
-///|
-/// Whether a file of the package, with constants or not, has a function that runs without being
-/// named (`run?:` in the row of a constant), an `equal` or an `#into` function, or imports any.
-fn drv_pkg_has_unnamed_callee(files : Array[SourceFile]) -> Bool {
-  for f in files {
-    if f.imports.length() > 0 { return true }
-    for d in f.decls {
-      match d {
-        DFn(fd) if fd.is_into || fd.receiver_type != "" && fd.name == "equal" => return true
-        DImpl(id) => { for m in id.methods { if m.name == "equal" { return true } } }
-        _ => ()
-      }
-    }
-  }
-  false
+/// Whether the `.sig` texts of the units, which leave out the names in the
+/// code of functions, are enough for the summary of the package
+/// (`summarize_file_sigs_try_lite`).
+fn drv_cold_fsum_is_sig_safe(tc : TypeChecker) -> Bool {
+  tc.const_init_by == INIT_BY_CONSTS && tc.thread_local_consts.length() == 0
 }
 
 ///|
@@ -2496,7 +2329,7 @@ fn drv_record_cold_fsum(
     }
     ui = ui + 1
   }
-  if !drv_cold_fsum_is_sig_safe(recs, src_hashes, prep) {
+  if !drv_cold_fsum_is_sig_safe(prep.tc) {
     return ()
   }
   let key = drv_fsum_key(compiler_fp, pkg_name, sig_hashes)
@@ -2511,7 +2344,7 @@ fn drv_record_cold_fsum(
     const_units: prep.const_units,
     const_init_order: prep.const_init_order,
     const_has_cycle: false,
-    const_has_ambiguous_method: false,
+    const_open: false,
     has_main: prep.has_main,
     has_body_extern: cold_has_body_extern,
     generic_units,
@@ -3222,7 +3055,11 @@ fn drv_p3_pool_check(
     }
     None
   }
-  // Declaration signatures need no body: made here while the workers check.
+  // Made here while the workers check: the order of the constants needs no
+  // checked body, and declaration signatures need none. Where names lead round
+  // in a circle, only a full check can tell.
+  let plan = init_order_plan(prep.pkg, prep.tc, typed=false)
+  if plan.open { return abort("const_plan") }
   let all_sigs = emit_all_sigs(prep.pkg)
   // Barrier 1: every file's mutable-global writes, as `.peff` rows.
   let p1 = match drv_p3_collect(world, pool, "p1_") {
@@ -3271,7 +3108,7 @@ fn drv_p3_pool_check(
   if !drv_p3_signal(pool, 0) {
     return abort("barrier1")
   }
-  // Barrier 2: typed `#feff` rows, method-call resolutions, builtin requests.
+  // Barrier 2: typed `#feff` rows, builtin requests.
   let p2 = match drv_p3_collect(world, pool, "p2_") {
     Some(r) => r
     None => return abort("barrier2")
@@ -3301,16 +3138,6 @@ fn drv_p3_pool_check(
         let row = drv_p3_str(r)
         if peff_row_is_fact(row) { facts.push((f, row)) } else { typed[f].push(row) }
         h = h + 1
-      }
-      let nrm = drv_p3_int(r)
-      let rm_rows : Array[String] = []
-      h = 0
-      while r.ok && h < nrm {
-        rm_rows.push(drv_p3_str(r))
-        h = h + 1
-      }
-      if r.ok && !qbe_par_rm_import(prep, paths[f], rm_rows) {
-        return abort("barrier2")
       }
       let e = drv_p3_int(r)
       h = 0
@@ -3354,10 +3181,7 @@ fn drv_p3_pool_check(
     Some(observe) => observe("typecheck")
     None => ()
   }
-  let done = match drv_tc_units(fn() { qbe_par_finish_prepare(prep, all_sigs, feff_lines, typed) }) {
-    Ok(p) => p
-    Err(_) => return abort("const_plan")
-  }
+  let done = qbe_par_finish_prepare(prep, all_sigs, plan, feff_lines, typed)
   match on_phase {
     Some(observe) => observe("sig")
     None => ()
@@ -3373,7 +3197,7 @@ fn drv_p3_pool_check(
 /// The body of one forked Pass 3 worker (`drv_p3_pool_check`): Pass 3 of its
 /// own files, its files' mutable-global writes (report `p1_<w>`), then on
 /// `0` the package-wide concurrency check with every file's writes, its
-/// files' `.peff` rows, method-call resolutions and builtin requests, then
+/// files' `.peff` rows and builtin requests, then
 /// the answers it read from the other files (report `p2_<w>`), then on `1` its share of the unit emission
 /// (`drv_unit_emit_worker`): the tasks of its own files, in the order the
 /// `go` file lists. `1` is the last thing its control pipe carries, so the
@@ -3445,10 +3269,6 @@ fn drv_p3_worker(
   let p2_ok = drv_tc_units(fn() { cli_prepare_qbe_units_pass3_mg(prep, own, peff) }).is_ok()
   if p2_ok {
     let typed = qbe_par_typed_feff(prep, own, recorded)
-    let rm_rows = match qbe_par_rm_export_all(prep) {
-      Some(m) => m
-      None => return 1
-    }
     let reqs_by_file : Map[String, Array[EmbedReq]] = Map([])
     let mut q = embed_base
     while q < prep.tc.embed_reqs.length() {
@@ -3476,11 +3296,6 @@ fn drv_p3_worker(
           drv_p3_put(sb2, row)
         }
         let path = prep.pkg.files[fi].path
-        let rows = qbe_par_rm_rows_of(prep, rm_rows, fi)
-        drv_p3_put(sb2, rows.length().to_string())
-        for row in rows {
-          drv_p3_put(sb2, row)
-        }
         let mine = match reqs_by_file.get(path) {
           Some(list) => list
           None => []
@@ -4565,7 +4380,7 @@ fn drv_build_targets_with_pin_pools(
           check_key = key
           obj_sig_base = base
           need_full = (key != "" && !drv_tcset_hit(world, cache_dir, pin, pkg_name, key)) ||
-            summary.const_has_cycle || summary.const_has_ambiguous_method
+            summary.const_has_cycle || summary.const_open
         }
         None => need_full = true
       }

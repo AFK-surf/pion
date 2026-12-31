@@ -3,23 +3,16 @@
 
 fanout <dir>: high fan-out `mut` callable slots. `go()` keeps M local callables
 and passes each of them to the same 3 installers `install_k(mut f)` in every
-one of R rounds (later rounds in reverse order), so (R - 1) / R of the calls
-repeat a `#fmutlink` row that `slot_mut_seen` has already seen. A callback
-closure reads all of them (shared `$cslot_`). Writes a.pion / b.pion /
-expect.txt and links.txt (the rows in first-occurrence order).
+one of R rounds (later rounds in reverse order). A callback closure reads all
+of them. Writes a.pion / b.pion / expect.txt.
 
 cslots <dir> <kind> <n>: a `kind` loop (while, while_is, cfor, range, for_in)
-rotating n + 1 container-holding `mut` locals by one per run; the `[read_b]`
-cslot moves one local per dependency pass, so the fixed point needs n + 1
-passes (n >= 63 exhausts the 64-pass budget: fallback). Same shape as
-`ott_cslot_chain_src` in compiler/src/core/frontend_test.pion, which checks
-the resulting plans. Writes a.pion / b.pion / expect.txt.
+rotating n + 1 container-holding `mut` locals by one per run, so `[read_b]`
+takes n + 1 runs to reach the last. Writes a.pion / b.pion / expect.txt.
 
-rotate <dir> <n>: a `while` loop rotating n + 1 plain callable locals; the
-fixed point converges after one pass (the analysis keeps slot references),
-but the loop edge carries n + 1 live values: n >= 64 puts more than 64 copies
-in one QBE parallel move (vendor/qbe/rega.c). Writes a.pion / b.pion /
-expect.txt.
+rotate <dir> <n>: a `while` loop rotating n + 1 plain callable locals. The loop
+edge carries n + 1 live values: n >= 64 puts more than 64 copies in one QBE
+parallel move (vendor/qbe/rega.c). Writes a.pion / b.pion / expect.txt.
 """
 import os
 import sys
@@ -42,7 +35,6 @@ def fanout(out):
     for j in range(m_locals):
         lines.append("  let mut f%d = zero" % j)
     final = {}
-    links = []
     for r in range(rounds):
         order = range(3) if r % 2 == 0 else range(2, -1, -1)
         for j in range(m_locals):
@@ -50,9 +42,6 @@ def fanout(out):
                 k = (j * 5 + d) % k_inst
                 lines.append("  install_%d(mut f%d)" % (k, j))
                 final[j] = b_val if k % 2 == 0 else c_val
-                row = "#fmutlink $slot_fn_go_%d|install_%d|@c01:0" % (j, k)
-                if row not in links:
-                    links.append(row)
     lines.append("  let cb = fn() -> Int { " + " + ".join("f%d()" % j for j in range(m_locals)) + " }")
     lines.append("  cb() * 1000 + " + " + ".join("f%d()" % j for j in range(m_locals)))
     lines.append("}")
@@ -67,8 +56,6 @@ def fanout(out):
         f.write("pub fn main(world : World) -> Unit { io_println(world, A.to_string()) }\n")
     with open(os.path.join(out, "expect.txt"), "w") as f:
         f.write("%d\n" % expect)
-    with open(os.path.join(out, "links.txt"), "w") as f:
-        f.write("\n".join(links) + "\n")
 
 
 def cslots(out, kind, n):

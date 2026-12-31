@@ -4332,12 +4332,15 @@ fn check_try_expr(
     _ => false
   }
   let ity = check_expr_soft(tc, env, inner, if inner_exp is Some(_) { inner_exp } else { try_local_ty(tc, env, inner, exp_is_unit) }, soft_exp && inner_exp is Some(_))
+  if try_enum(tc, ity) is Some(ed) && ed.variants.length() > 0 {
+    rm_note_runs(tc.resolved_method_calls, sp, "@", if ed.variants[0].fields.length() == 1 { ed.variants[0].name } else { "" })
+  }
   match ity {
     TError => {
       tc_need_elem_ty(tc, inner, "use `?` on this value")
       TError
     }
-    _ if try_value_ty(tc, ity) is Some(t) && try_tells_ret(tc, env, ity) => t
+    _ if try_value_ty(tc, ity) is Some(t) && try_tells_ret(tc, env, ity) => { check_try_failure(tc, env, inner, ity, ity, sp); t }
     TResult(ok_ty, err_ty) =>
       match env.ret_ty {
         TResult(_, fn_err_ty) => {
@@ -5341,6 +5344,7 @@ fn check_package_with_imports_mapped_plan_qt(
     consts: Map([]),
     const_pub: Map([]),
     thread_local_consts: Map([]),
+    const_init_by: 0,
     opaque_clo_consts: Map([]),
     static_clo_consts: Map([]),
     xpkg_helpers: Map([]),
@@ -7533,17 +7537,6 @@ fn tc_err_default_ty(tc : TypeChecker, decl : FnDecl, i : Int, def : Expr, want 
 }
 
 ///|
-fn tc_empty_const_plan() -> ConstInitPlan {
-  ConstInitPlan::{
-    order: [],
-    has_cycle: false,
-    cycle_path: [],
-    plan_hash: "",
-    has_ambiguous_method: false,
-  }
-}
-
-///|
 fn tc_apply_const_plan(tc : TypeChecker, plan : ConstInitPlan, const_spans : Map[String, Span]) -> Unit {
   let mut pi = 0
   while pi < plan.order.length() {
@@ -7569,16 +7562,6 @@ fn tc_apply_const_plan(tc : TypeChecker, plan : ConstInitPlan, const_spans : Map
 }
 
 ///|
-pub fn tc_run_const_init_plan(pkg : Package, tc : TypeChecker) -> ConstInitPlan {
-  for f in pkg.files {
-    for d in f.decls {
-      if d is DConst(_) { return compute_const_init_plan_from_pkg_tc(pkg, tc) }
-    }
-  }
-  tc_empty_const_plan()
-}
-
-///|
 /// `edges`, if any, gets the rows of `mg_file_edges_new` by file.
 pub fn tc_run_mut_globals(pkg : Package, tc : TypeChecker, edges~ : Option[MgRows] = None) -> Unit {
   tc_check_mut_globals_concurrency(pkg, tc, [], [], edges_out=edges)
@@ -7590,7 +7573,7 @@ pub fn tc_finish_post_p3_serial(
   dep_aliases : Array[String], dep_targets : Array[String], parse_diags~ : Array[Diagnostic] = [],
   post_diag_cuts~ : Array[Int] = [], mg_edges~ : Option[MgRows] = None,
 ) -> Array[Diagnostic] {
-  let plan = tc_run_const_init_plan(pkg, tc)
+  let plan = init_order_plan(pkg, tc)
   let spans : Map[String, Span] = Map([])
   if plan.has_cycle {
     for f in pkg.files {
@@ -8146,7 +8129,7 @@ fn tc_check_pass3_and_finish(
   tc.unsafe_blocks = Map([])
 
   if !defer_post_p3 && !skip_const_plan && check_file.length() == 0 {
-    let plan = if const_spans.length() == 0 { tc_empty_const_plan() } else { compute_const_init_plan_from_pkg_tc(pkg, tc) }
+    let plan = init_order_plan(pkg, tc)
     match plan_out { Some(out) => out.push(plan); None => () }
     tc_apply_const_plan(tc, plan, const_spans)
   }
@@ -8640,7 +8623,7 @@ fn tc_params_allow_stub_skip(params : Array[Param]) -> Bool {
 }
 
 ///|
-/// Dependency-import fast path: skips `compute_const_init_plan_from_pkg_tc`
+/// Dependency-import fast path: skips `init_order_plan`
 /// and Pass 3 body checking of non-generic `{ panic() }` / `= panic()` stub
 /// items because downstream packages only consume upstream symbol/type tables
 /// and never read upstream `tc.const_init_order` (upstream packages still run

@@ -720,41 +720,50 @@ impl Name for TypeName {
 // Wasm32 reachability).
 // Native public scalar `FixedArray` tables exist before the switch to MT,
 // so their slots start with the ownership flag set (§4.2).
-// Dependencies are computed by a sound conservative static dependency analysis
-// over same-package top-level `let` references, direct function/method call
-// graphs, and tracked local/struct-field/container-wrapped callbacks,
-// higher-order parameters, and helper-mutated container/`mut`/method-receiver
-// parameters (recursive functions are not initialization cycles; closure
-// creation, non-escaping local wrapper bindings such as `let x = Some(f)`, and
-// storing callbacks into a local container or `mut` variable via a helper such
-// as `arr.push(g)`/`m.set(k, g)`/`dst = g` do not execute the callback body
-// until that slot or receiver is actually invoked, while call-site parameter
-// substitution keeps distinct callers' container/`mut` slots isolated;
-// callbacks that escape via return values/arguments/fields or are grouped
-// inside the same enum/container/struct constant are conservatively
-// over-approximated as reachable whenever the escaping call runs or any
-// unpacked payload or projected field of that constant is invoked, including
-// through the parameter or method receiver it is passed as and the element of a
-// `for` loop over it; a trait method called on a type parameter, `x.m()` or
-// `T::m()`, counts as every method `m` of the package; what an expression runs
-// without naming it counts as called with the functions that it is given: the
-// `Eq::equal` of `==`, `!=`, `contains`, `index_of` and a constant in a pattern,
-// also where a generic function of another package compares (a comparison of a
-// type parameter counts as every `equal` of the package), and the `#into`
-// function that converts an argument or the error of `?`, as if the source called
-// it there; a function returns the error of each `?` in it; an `async` body (§3.8)
-// calls its callback with what it returns, and an `.await` is a call with a callback,
-// what follows it being run by the function that waits; `dyn`/FFI/cross-package
-// callbacks, and trait methods called by a generic function of another package,
-// follow source order). Cycles in
-// this static dependency graph are rejected at type-check time with
-// `E_CONST_CYCLE` naming the full cycle chain, and cold/hot incremental CAS
-// builds always agree on initialization order and cycle diagnostics (the
-// untyped incremental pre-check falls back to the full type-checked analysis
-// whenever any `call?:`/`mth?:`/`ctor?:`/`run?:` ambiguity could affect the
-// plan). The computed initialization plan and per-function constant read
-// summaries are hashed into the package unit CAS key (`sigs_hash`) so editing a
-// helper's constant reads invalidates cached `init_all` units.
+// A binding depends on every other one of its package that its initializer can
+// reach by the names in the code: those that it names, those that the functions
+// it names name, and so on, also where a function is only stored or handed on
+// and never called. The default values of parameters belong to the function.
+// What code runs without naming it counts as named: every method `m` for
+// `x.m()`, and for `T::m()` on a type parameter; every `Eq::equal` for `==`,
+// `!=`, a constant in a pattern, and a call of a function that is built in or
+// of another package (`contains` and `index_of` compare); every `#into`
+// function, and every `Eq::equal` that one can run, for a call with arguments
+// and for `?`; for what `#derive` makes, the methods that it calls on the
+// fields. A binding also depends on what the functions name that another
+// initializer may have put into a binding that it can reach
+// (`HOOKS.push(read_table)`).
+// Names say more than what runs: a table of commands names `help`, which names
+// the table. Where they lead from a binding back to itself, the functions that
+// the initializers use as values are followed instead: through variables,
+// fields, containers, captured variables, and the parameters and results of
+// each call on its own. Then only what runs counts: making a closure, storing a
+// function or handing it to code that never calls it does not. Conditions are not
+// worked out. A container has one element for all, but for an array literal of up
+// to 16 elements where a number says which one (`[one, read][0]`). A variable
+// that is assigned outside of the loops and conditions after its declaration no
+// longer has what it had, unless a closure uses it. A function that calls itself
+// is no cycle.
+// This stops after some millions of steps, which no package of the ecosystem
+// comes near. Then the functions that are called by name count, with what was
+// found so far, and other bindings that names lead round keep the order of the
+// source.
+// The code of another package is not looked into there. A function that it is
+// given counts as called, and so does one that this gives back to it, except
+// where its signature shows that it may only pass it on: what goes into
+// `fn same[X](x : X) -> X` comes out as it went in, and what `f` gives back to
+// `fn make(f : () -> () -> Int) -> () -> Int` can come out, or be called. A
+// function that comes out in another way may be any of those that went in. What
+// only may be called comes first where that leads to no cycle, and does not count
+// where it does.
+// A binding that still leads back to itself is rejected at type-check time with
+// `E_CONST_CYCLE`, which names the full cycle chain.
+// What another package does by itself is not seen, and leaves source order: that
+// it runs later a function which it was given earlier, and that it calls a
+// method of this package through a trait of its own or a `dyn` value.
+// The order is part of the CAS key of every unit of the package (`sigs_hash`),
+// so an edit that changes it builds them again, and cold and incremental builds
+// agree on the order and on the cycles.
 
 #thread_local
 [pub] let NAME : Type = expr   // per-thread, lazily initialized (see below)
@@ -3087,8 +3096,8 @@ Process `argv`, `env_get`, and subprocesses (`CreateProcessW` for `proc_exec*`;
     while the workers check (before any unit is emitted or anything is published), any diagnostic, dead worker, constant cycle, or a thread boundary meeting a mutable global sends the build to the serial check, which reports exactly what it reports alone;
     once emission is handed to the workers, a unit a worker does not report is emitted by the build process from its own full check, as with the plain emit workers;
     disabled under `PION_NO_PAR_PASS3=1`)
-    For workspace packages with at least 32 files, the driver may run constant initialization planning and mutable-global checks in two copy-on-write children alongside stub emission after Pass 3.
-    This three-way split is disabled on Windows, with fewer than two workers, or when `PION_NO_FORK_EMIT=1`, `PION_STRICT_STUB=1`, `PION_SIG_TRACE_DEMAND=1` or `SIGCHLD=SIG_IGN` applies.
+    For workspace packages with at least 32 files, the driver may run the mutable-global checks in a copy-on-write child alongside stub emission after Pass 3.
+    This split is disabled on Windows, with fewer than two workers, or when `PION_NO_FORK_EMIT=1`, `PION_STRICT_STUB=1` or `SIGCHLD=SIG_IGN` applies.
 - `void*   pion_world_fs_list_dir(void *w, void *path_str);` (MUST return entries sorted lexicographically for deterministic builds!)
 - `int32_t pion_world_fs_remove(void *w, void *path_str);` (for CAS LRU eviction; returns 1 on success)
 - `void*   pion_world_fs_remove_strict(void *w, void *path_str, int32_t *status_out);` (`fs_remove_if_exists(world, path) -> Result[Bool, String]`;
@@ -4361,9 +4370,9 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
   - A check request whose options (`include_tests`, `include_types`, `filter_files`) and active files with their sources equal those of the last answered request, or of the last clean full check, reuses that check's type-checker answer and `types` (the last eight answers are kept);
     its compile-time builtin calls (`include_str`, `include_bytes`, …) are resolved again, reading their files now.
   - Without `include_types`, a request with the active file set of one of the last three full checks that reported nothing, whose changed files parse cleanly and differ from that check's sources only in the bodies of non-generic functions, checks only the changed files (Pass 3 of those files and of every generic declaration, `check_parsed_files_with_imports_selective`), with the other files' mutable-global writes, and the answers they rest on (`#asked` rows, §6), taken from that check.
-    A changed file's body edit counts only when its `emit_file_sig_entries` rows (signatures, `#fdep` / `#feff` / `#cdep` rows, the generic-body digest) and its `file_interface_extra` text (imports, re-exports, visibility, `#no_io` flags, default values, constant initializers, tests) are unchanged.
-    The package qualifies only when that full check had no compile-time builtin call, no bodied `extern "C" fn`, and no file pairing a thread boundary with a mutable global (`peff_needs_mg_tcset`), as for a selective unit build.
-    The selective answer is used only when it reports nothing, records no compile-time builtin call, gives the answers about function bodies the other files rest on (`fn_facts_selective_ok`), and leaves every changed file's mutable-global rows (`collect_pkg_mg_peff_per_file`) and its signature rows under the new method resolutions (`emit_file_sig_entries_resolved`: the edges of the constant initialization plan) as they were;
+    A changed file's body edit counts only when its `emit_file_sig_entries` rows (signatures, the `#init` rows with the names in functions and initializers, `#feff` rows, the generic-body digest) and its `file_interface_extra` text (imports, re-exports, visibility, `#no_io` flags, default values, constant initializers, tests) are unchanged.
+    The package qualifies only when that full check had no compile-time builtin call, no bodied `extern "C" fn`, no file pairing a thread boundary with a mutable global (`peff_needs_mg_tcset`), as for a selective unit build, and an order of its top-level `let`s that names alone decide (§1).
+    The selective answer is used only when it reports nothing, records no compile-time builtin call, gives the answers about function bodies the other files rest on (`fn_facts_selective_ok`), and leaves every changed file's mutable-global rows (`collect_pkg_mg_peff_per_file`) as they were;
     anything else runs the full check, which alone produces diagnostics.
   - In whole-workspace mode, level 0 caches the last eight request answers by options, `full_replace`, `removed`, and overlay inputs (matching baseline-equivalent overlays too) while still re-resolving any package's compile-time builtin requests live;
     level 1 caches each package's production and test-view results in topological order (up to four entries each, keeping the baseline entry), re-checks only packages whose files, dependency effective-signature hashes (`drv_effective_sig_hash` over `emit_pionsig_tc`), `@pion-absent` negative dependencies, or error state changed (invalidating errored entries on any dependency generation change), and stops propagating downstream when a re-checked clean package produces the same effective signature hash.
@@ -5339,12 +5348,10 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Mixing `pion.toml` package directories with bare `.pion` files is rejected.
   - Multi-package `pionc build --target wasm32` caches each package's `.pionsig`/`.pionstub`/`.ssa` in `$PION_CACHE_DIR/{sig,ssa}/` and the final `.wasm` binary (including `wasm-opt` identity when active) in `$PION_CACHE_DIR/bin/wasm_<key>.wasm`, skipping `emit_wasm_from_ssa` and `wasm-opt` on binary CAS hit when `--emit-ssa` is not requested.
     Setting `PION_TRACE_CAS=1` logs `[cas-check]`, `[cas-wasm]`, and `[cas-wasm-bin]` HIT/MISS lines to stderr.
-- **Demand-Driven Constant Initialization Planner Diagnostics**: `compute_const_init_plan_from_pkg_tc` runs a demand-driven BFS over `#cdep` seeds and reachable local function summaries (with fail-closed fallback to full emission) that produces the exact same 5-field `ConstInitPlan` (`order`, `has_cycle`, `cycle_path`, `plan_hash`, `has_ambiguous_method`) as full emission without changing `.pionsig` formats.
-  Three opt-in debug environment variables govern CLI runs:
-  - `PION_SIG_VERIFY_DEMAND=1`: runs both the demand-driven planner and the full planner on every package checked/built and panics immediately on any 5-field mismatch;
-    on a package signature summary CAS hit (`fsum:`, below) it also recomputes the summary from the unit signature texts and fails the build on any difference.
-  - `PION_SIG_FORCE_FULL=1`: bypasses the demand-driven planner and runs the full planner directly (for A/B timing comparisons); it also skips the package signature summary CAS lookup (`fsum:`).
-  - `PION_SIG_TRACE_DEMAND=1`: emits `[sig-demand] pkg=<name> stage=<0..3> scanned=<k>/<n> fallback=<reason>` summary lines to stderr at process exit.
+- **The package signature summary under test**: two opt-in environment variables for the constant initialization planner and the summary that an incremental build takes from the rows of the files (`fsum:`, below).
+  - `PION_SIG_VERIFY_DEMAND=1`: `init_order_plan` independently cross-checks its demand-BFS graph against the full-seeded graph, serialized `#init` rows, and `#sig-lite` rows (when constants alone decide), panicking on any mismatch;
+    a build that found the summary in the CAS, or made it from rows that leave out the names in functions, also makes it again from the full rows and fails on any difference.
+  - `PION_SIG_FORCE_FULL=1`: a build neither looks the summary up nor makes it from rows that leave out names.
 - **Compile diagnosis** — `pionc build --diag-compile=<path.json>` (or `PION_DIAG_COMPILE=<path.json>`) writes a bounded JSON report (`"schema":"pionc.diag.compile.v1"`) to a separate path after the build.
   The option takes precedence over the environment.
   `wall_ms` covers the driver build.
@@ -5650,9 +5657,11 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     The check of what mutable globals are reached stands as it was, and its marks with it, when every file checked again has the `#edges`, `#mg` and `@pion-mut-global` rows of before;
     not when a changed file has or had a thread boundary, or has unsafe code, an `#any_thread` function or a test.
     A record that lacks a line, and a unit whose line or questions are not of this form, spare nothing.
-    The `.sig` record is a unit's lightweight signature text (`#sig-lite` when the unit declares any `fn` or `impl` method, omitting eager per-function `#fdep` rows while retaining declaration signatures, `#cdep`/`#cf*`, `#fnm`, `#feff`, and `#handle`;
-    byte-identical to full signatures — including 0 bytes for comment-only units — when no functions/methods exist), its stub, and the SHA-256 of `.sig` (`.sigh`).
-    Only when a package's `const` initializers actually require function-body dependency analysis (`summarize_file_sigs_try_lite` returns `None`) does Tier 2 lazily materialize full per-function `#fdep` signatures in `.fsig` alongside `.fsigh` (`sha256(.fsig)`, or `sha256(.sig)` for non-lite units).
+    The `.sig` record is a unit's signature text: its declarations, `#feff` and `#handle` rows, and one `#init <kind> [+]<name>|<names>|<names in closures>` row for each function, method and top-level `let`, which the order of the `let`s follows from (§1;
+    `+` marks an `#into` function).
+    In a unit that declares any `fn` or `impl` method the text starts with `#sig-lite`, and the row of a function ends after its name; a comment-only unit has 0 bytes.
+    `.sigh` is the SHA-256 of `.sig`.
+    Only when an initializer reaches a function by name, or the package has a `#thread_local` binding, are the names in functions needed (`summarize_file_sigs_try_lite` returns `None`): `.fsig` then holds the same text with all rows in full and without `#sig-lite`, and `.fsigh` its SHA-256 (of `.sig` where the two are the same).
     In a package of two or more units, `.peff` holds the unit's type-checked PIR release effects (`#feff` rows of its genuinely checked non-generic, non-placeholder function bodies that the syntactic `#feff` summary would accept, with their exact same-package callees), behind a `peff3` header binding the compiler fingerprint, package, unit index and path, source hash and the declaration-environment `sigs_hash`, and closed by a SHA-256 of the body;
     each effect row must be in the canonical `#feff` encoding with a unique key, unique `name` or `Type::name` callee keys, at most 12 written fields and no `F`/`E`/`C` flag or noescape mask;
     `#fact` rows, then `#asked` rows, each kind strictly increasing by function key, hold what the checks of `Mutex` values and of unique ownership after a call (§1) read from function bodies (below);
@@ -5674,9 +5683,10 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     `PION_CAS_TRACE=1` prints `[cas] checked=<pkg> files=<k>/<n>` for each type check of a multi-file package: how many of its files it read the bodies of, those a generated unit needs later left out.
     A package generated in groups prints it only when it left some out, or `[cas] checked=<pkg> whole: <what did not hold>`.
     Transitive conclusions about effects are never cached: each build merges the per-unit rows in unit order, mixes their digest into the units' signature hash, and lets them authorize a borrow across sibling files only where the syntactic `#feff` summary agrees (a missing, cyclic or opaque record in either keeps the reference count).
-  - `usig/<key>.fsum` (indexed as `fsum:<key>`): the package signature summary of the multi-file unit build path (`summarize_file_sigs`: `sigs_hash`, constant units, constant-initialization plan, cycle/ambiguity/`main` flags and function effects as `#feff` rows), a pure function of the package name and the ordered unit signature texts, keyed by `sha256("fsum-v2" | compiler_fp | pkg | unit count | every unit's .sigh or .fsigh)`. Cold builds pre-record `fsum:` under the `.sigh` key when `drv_cold_fsum_is_sig_safe` proves no function body can affect `ConstInitPlan`;
-    an incremental build whose unit signatures are unchanged (no-op or function-body edits on Tier-1 packages, or body edits with unchanged `.fsigh` on Tier-2 packages) reuses it without loading cached signature texts;
-    under `PION_SIG_VERIFY_DEMAND=1`, every hit recomputes the full summary from full `.fsig` texts and fails the build on any mismatch.
+  - `usig/<key>.fsum` (indexed as `fsum:<key>`): the package signature summary of the multi-file unit build path (`summarize_file_sigs`: `sigs_hash`, constant units, the order of the top-level `let`s, whether they form a cycle and whether only types tell, whether there is a `main`, and function effects as `#feff` rows), a pure function of the package name and the ordered unit signature texts, keyed by `sha256("fsum-v2" | compiler_fp | pkg | unit count | every unit's .sigh or .fsigh)`.
+    A cold build records it under the `.sigh` key when no initializer reaches a function by name and the package has no `#thread_local` binding;
+    an incremental build whose unit signatures are unchanged (no edit, or edits in functions that change neither the `.sigh` texts nor, where names in functions count, the `.fsigh` ones) reuses it without loading the signature texts.
+    Where names lead from a `let` back to itself, only a check with types tells the order: such a build checks the whole package.
     The summary's last flag records whether the package has a bodied `extern "C" fn` (`#any_thread` or not: a signature row ending in ` { ... }`).
   - `usig/<key>.fsum` type-checked input set records (same `fsum:` index domain, own `tcset-v1` key tag): for a package with a bodied `extern "C" fn`, the exact text `tcset-ok-v1\n<key>\n` under `sha256("tcset-v1" | compiler_fp | pkg | signature environment | unit count | every unit's path and source sha256, each length-prefixed, in order)` (`drv_tcset_key`), published only by a cold build or the full prepare path after the whole input set passed a complete source type check, never by a selective check.
     An incremental build of such a package looks it up before any unit or link reuse: a missing, evicted, damaged or `PION_SIG_FORCE_FULL=1` lookup takes the full prepare path (`cli_prepare_qbe_units`, as for a constant cycle) and records it on success;

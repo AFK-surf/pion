@@ -1,0 +1,226 @@
+///| What the code of a function or of an initializer names: what the order of the constants (`init_order.pion`)
+/// follows from. It comes from the text of the declaration alone, without its types.
+
+///|
+/// The names of one piece of code, each once: `x`, `q::m`, and in the place of a function that is called `f()`,
+/// `q::m()`, `.m()`. `=X` is a name in a pattern, `#into()` whatever converts an argument, `#fn` a closure. Local names
+/// are left out.
+struct InitNames {
+  /// What it uses itself.
+  now : Array[String]
+  /// What closures in it use.
+  later : Array[String]
+}
+
+///|
+struct InitWalk {
+  out : InitNames
+  /// By name the lists it is in: 1 `now`, 2 `later`, four times that in the place of a function.
+  seen : Map[String, Int]
+  /// The local names, true for what is a function for sure, and the names bound so far with what they were before.
+  locals : Map[String, Bool]
+  bound : Array[(String, Option[Bool])]
+  /// Type parameters in scope for the enclosing `fn`/`impl` (take priority over same-named types in `X::m`).
+  tparams : Array[String]
+  /// In how many closures the code is.
+  mut depth : Int
+  /// It waits for something: what follows is then run by others.
+  mut waits : Bool
+}
+
+///|
+fn init_walk_new(tparams : Array[String]) -> InitWalk {
+  InitWalk::{ out: InitNames::{ now: [], later: [] }, seen: Map([]), locals: Map([]), bound: [], tparams, depth: 0, waits: false }
+}
+
+///|
+/// The names in a function: in its default values, and in its body.
+fn init_names_fn(params : Array[Param], body : Array[Stmt], tparams : Array[String]) -> InitNames {
+  let w = init_walk_new(tparams)
+  iw_params(w, params)
+  iw_stmts(w, body)
+  if w.waits {
+    w.depth = 1
+    for n in w.out.now.copy() { if n.ends_with("()") { iw_name(w, n.slice(0, n.length() - 2), true) } else { iw_name(w, n, false) } }
+  }
+  w.out
+}
+
+///|
+fn init_names_of(es : Array[Expr]) -> InitNames {
+  let w = init_walk_new([])
+  for e in es { iw_expr(w, e) }
+  w.out
+}
+
+///|
+fn iw_name(w : InitWalk, name : String, called : Bool) -> Unit {
+  let bit = (if w.depth > 0 { 2 } else { 1 }) * (if called { 4 } else { 1 })
+  let had = w.seen.get(name).unwrap_or(0)
+  if (had & bit) != 0 { return }
+  w.seen.set(name, had | bit)
+  (if w.depth > 0 { w.out.later } else { w.out.now }).push(if called { name + "()" } else { name })
+}
+
+///|
+fn iw_bind(w : InitWalk, name : String, is_fn : Bool) -> Unit {
+  w.bound.push((name, w.locals.get(name)))
+  w.locals.set(name, is_fn)
+}
+
+///|
+fn iw_unbind(w : InitWalk, mark : Int) -> Unit {
+  while w.bound.length() > mark {
+    guard w.bound.pop() is Some((name, was)) else { return }
+    match was { Some(is_fn) => w.locals.set(name, is_fn); None => { let _ = w.locals.remove(name) } }
+  }
+}
+
+///|
+fn iw_params(w : InitWalk, params : Array[Param]) -> Unit {
+  for p in params {
+    if p.default_expr is Some(e) { iw_expr(w, e) }
+    iw_bind(w, p.name, p.label_kind != 2 && p.ty is TyFn(_, _, _))
+  }
+}
+
+///|
+fn iw_stmts(w : InitWalk, body : Array[Stmt]) -> Unit {
+  let mark = w.bound.length()
+  for s in body { iw_stmt(w, s) }
+  iw_unbind(w, mark)
+}
+
+///|
+fn iw_stmt(w : InitWalk, s : Stmt) -> Unit {
+  match s {
+    SLet(name, _, ty, e, _) => {
+      iw_expr(w, e)
+      iw_bind(w, name, ty is TyFn(_, _, _) || ty is TyMissing(_) && (e is EClosure(_, _, _, _) || e is EIdent(rhs, _) && w.locals.get(rhs) == Some(true)))
+    }
+    SLetTuple(names, _, e, _) => { iw_expr(w, e); for n in names { iw_bind(w, n, false) } }
+    SAssign(to, e, _) | SCompoundAssign(_, to, e, _) | SDebugAssert(to, e, _) => { iw_expr(w, to); iw_expr(w, e) }
+    // What the condition binds is not there in the `else`, and stays afterwards.
+    SGuard(cond, els, _) => { iw_stmts(w, els); iw_cond(w, cond) }
+    SWhile(cond, body, _) => {
+      let mark = w.bound.length()
+      iw_cond(w, cond); iw_stmts(w, body)
+      iw_unbind(w, mark)
+    }
+    SBenchLoop(body, _) => iw_stmts(w, body)
+    SFor(first, cond, step, body, _) => {
+      let mark = w.bound.length()
+      iw_stmt(w, first); iw_cond(w, cond); iw_stmts(w, body); iw_stmt(w, step)
+      iw_unbind(w, mark)
+    }
+    SForRange(name, from, to, _, body, _) => {
+      iw_expr(w, from); iw_expr(w, to)
+      let mark = w.bound.length()
+      iw_bind(w, name, false); iw_stmts(w, body)
+      iw_unbind(w, mark)
+    }
+    SForIn(at, name, e, body, _) => {
+      iw_expr(w, e)
+      let mark = w.bound.length()
+      iw_bind(w, at, false); iw_bind(w, name, false); iw_stmts(w, body)
+      iw_unbind(w, mark)
+    }
+    SReturn(Some(e), _) | SExpr(e, _) => iw_expr(w, e)
+    SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+    SSkipped(_) => panic(BODY_LEFT_OUT)
+  }
+}
+
+///|
+/// A condition: what its patterns bind stays bound.
+fn iw_cond(w : InitWalk, e : Expr) -> Unit {
+  match e {
+    EBinary("&&", a, b, _) => { iw_cond(w, a); iw_cond(w, b) }
+    EIs(x, pat, _) => { iw_expr(w, x); iw_pat(w, pat) }
+    _ => iw_expr(w, e)
+  }
+}
+
+///|
+fn iw_pat(w : InitWalk, pat : Pattern) -> Unit {
+  match pat {
+    PIdent(name, _) => iw_bind(w, name, false)
+    PTuple(ps, _) => { for p in ps { iw_pat(w, p) } }
+    PVariant(_, name, ps, built, _) => { if ps.length() == 0 && !built { iw_name(w, "=" + name, false) }; for p in ps { iw_pat(w, p) } }
+    _ => ()
+  }
+}
+
+///|
+fn iw_exprs(w : InitWalk, es : Array[Expr]) -> Unit { for e in es { iw_expr(w, e) } }
+
+///|
+fn iw_path(w : InitWalk, q : String, m : String, called : Bool) -> Unit {
+  iw_name(w, if w.tparams.contains(q) { "::" + m } else { q + "::" + m }, called)
+}
+
+///|
+fn iw_expr(w : InitWalk, e : Expr) -> Unit {
+  match e {
+    EIdent(n, _) => if !w.locals.contains(n) { iw_name(w, n, false) }
+    EPath(q, m, _) => iw_path(w, q, m, false)
+    ECall(f, args, _) => {
+      match f {
+        // A local name that is no function is passed over.
+        EIdent(n, _) => if w.locals.get(n) != Some(true) { iw_name(w, n, true) }
+        EPath(q, m, _) => iw_path(w, q, m, true)
+        _ => iw_expr(w, f)
+      }
+      if args.length() > 0 { iw_name(w, "#into", true) }
+      iw_exprs(w, args)
+    }
+    EMethodCall(r, m, args, _) => {
+      iw_expr(w, r)
+      iw_name(w, "." + m, true)
+      if args.length() > 0 { iw_name(w, "#into", true) }
+      iw_exprs(w, args)
+    }
+    EBinary("&&", _, _, _) | EIs(_, _, _) => {
+      let mark = w.bound.length()
+      iw_cond(w, e)
+      iw_unbind(w, mark)
+    }
+    EBinary(op, a, b, _) => { if op == "==" || op == "!=" { iw_name(w, ".equal", true) }; iw_expr(w, a); iw_expr(w, b) }
+    EUnary(op, x, _) => { if op == "await" && w.depth == 0 { w.waits = true }; iw_expr(w, x) }
+    ETry(x, _) => { iw_name(w, "#into", true); iw_expr(w, x) }
+    EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => iw_expr(w, x)
+    EIndex(a, b, _) | EScope(a, b, _) | ESpawn(a, b, _) => { iw_expr(w, a); iw_expr(w, b) }
+    EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) | EDotVariant(_, xs, _) => iw_exprs(w, xs)
+    EStructLit(_, spread, fields, _) => { if spread is Some(x) { iw_expr(w, x) }; for f in fields { iw_expr(w, f.value) } }
+    EBlock(body, _) => iw_stmts(w, body)
+    EIf(cond, then, els, _) => {
+      let mark = w.bound.length()
+      iw_cond(w, cond); iw_stmts(w, then)
+      iw_unbind(w, mark)
+      if els is Some(x) { iw_expr(w, x) }
+    }
+    EMatch(x, arms, _) => {
+      iw_expr(w, x)
+      for i, arm in arms {
+        let mark = w.bound.length()
+        iw_pat(w, arm.pat)
+        // `A | B => body` is one arm for each pattern, all with the same names and the same body.
+        if !(arm.or_group > 0 && i + 1 < arms.length() && arms[i + 1].or_group == arm.or_group) {
+          if arm.guard_expr is Some(g) { iw_cond(w, g) }
+          iw_expr(w, arm.body)
+        }
+        iw_unbind(w, mark)
+      }
+    }
+    EClosure(params, _, body, _) => {
+      let mark = w.bound.length()
+      w.depth = w.depth + 1
+      iw_name(w, "#fn", false)
+      iw_params(w, params); iw_stmts(w, body)
+      w.depth = w.depth - 1
+      iw_unbind(w, mark)
+    }
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _)
+    | EString(_, _) | EUnit(_) => ()
+  }
+}

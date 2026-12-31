@@ -1556,6 +1556,11 @@ What an expression calls without naming it counts too: the `equal` that `==`, `!
 
 A trait method called on a type parameter, `x.m()` or `T::m()`, counts as every method `m` of the package, and `a == b` of a type parameter as every `equal`. If only the `m` of another type reads the `let`, call `m` on the type itself, or compute the value in a function that runs later.
 
+A function that is only stored or handed on inside the package does not count until something calls it. The compiler does not work out conditions, nor which element of a container it is unless a number tells (`[one, read_a][0]()`): `let A : Int = [one, read_a][n]()` counts as a call of `read_a`. Call the function that you mean by its name, or compute the value in a function that runs later.
+Where function values can go so many ways that following them takes too long, only calls by name and those found until then are reported.
+
+A function that another package is given counts as called there, and so does one that this gives back to it, also where that package only keeps them for later (`let A : Int = bus::on_close(read_a)`). Hand them over in a function that `main` calls.
+
 ```pion before
 let A : Int = get_b()
 let B : Int = A + 1

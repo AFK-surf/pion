@@ -6125,7 +6125,7 @@ pub fn cli_prepare_qbe_units(
   let plan = if plans.length() > 0 {
     plans[0]
   } else {
-    compute_const_init_plan_from_pkg_tc(pkg, tc)
+    init_order_plan(pkg, tc)
   }
   let fn_rows : Array[Array[String]] = []
   let feff_lines = collect_pkg_feff_lines(pkg, rows=fn_rows)
@@ -6189,22 +6189,7 @@ fn qbe_prepared_package(
   let const_units = qbe_const_units(pkg)
   let sig_sb = StringBuilder()
   sig_sb.write_string(all_sigs)
-  sig_sb.write_string("const_units:")
-  let mut ci = 0
-  while ci < const_units.length() {
-    if ci > 0 {
-      sig_sb.write_string(",")
-    }
-    sig_sb.write_string(const_units[ci].to_string())
-    ci = ci + 1
-  }
-  sig_sb.write_string("\n")
-  if plan.order.length() > 0 || plan.has_cycle {
-    sig_sb.write_string("const_init:")
-    sig_sb.write_string(plan.plan_hash)
-    sig_sb.write_string("\n")
-  }
-  append_feffs_to_sig_sb(sig_sb, feff_lines)
+  package_facts_write(sig_sb, const_units, plan, feff_lines)
   let sigs_hash = cas_sha256_hex(sig_sb.to_string())
   let typed_effects = parse_typed_feff_per_file(typed_per_file)
   let has_main = tc.fns.contains("main")
@@ -6345,132 +6330,19 @@ pub fn qbe_par_typed_feff(prep : PreparedPackage, own : Array[Bool], recorded : 
 }
 
 ///|
-/// Whether the constant initialization plan has anything to order: any
-/// top-level constant at all (a full check plans then).
-pub fn qbe_par_needs_const_plan(prep : PreparedPackage) -> Bool {
-  for f in prep.pkg.files {
-    for d in f.decls {
-      match d {
-        DConst(_) => return true
-        _ => ()
-      }
-    }
-  }
-  false
-}
-
-///|
-/// The checked method-call resolutions (`resolved_method_calls`), bucketed in
-/// one pass by the interned file id of their span, as `line:col:tag:value`
-/// rows (a presence flag as tag `16 + bit`), for `qbe_par_rm_import` in the
-/// build process. None when a key does not pack its position (a line or
-/// column too large to pack): the caller then checks serially.
-pub fn qbe_par_rm_export_all(prep : PreparedPackage) -> Option[Map[Int64, Array[String]]] {
-  let rm = prep.tc.resolved_method_calls
-  let out : Map[Int64, Array[String]] = Map([])
-  let put = fn(fid : Int64, row : String) -> Unit {
-    match out.get(fid) {
-      Some(rows) => rows.push(row)
-      None => out.set(fid, [row])
-    }
-  }
-  for key in rm.entries.keys() {
-    if (key & SPAN_IDX_OVERFLOW_BIT) != 0L {
-      return None
-    }
-    match rm.entries.get(key) {
-      Some(v) =>
-        put((key >> 45) & 131071L, ((key >> 23) & 4194303L).to_string() + ":" + ((key >> 4) & 524287L).to_string() + ":" + (key & 15L).to_string() + ":" + v)
-      None => ()
-    }
-  }
-  for base in rm.flags.keys() {
-    if (base & SPAN_IDX_OVERFLOW_BIT) != 0L {
-      return None
-    }
-    match rm.flags.get(base) {
-      Some(bits) =>
-        put((base >> 45) & 131071L, ((base >> 23) & 4194303L).to_string() + ":" + ((base >> 4) & 524287L).to_string() + ":" + (16 + bits).to_string() + ":")
-      None => ()
-    }
-  }
-  Some(out)
-}
-
-///|
-/// File `fi`'s rows of `qbe_par_rm_export_all`.
-pub fn qbe_par_rm_rows_of(prep : PreparedPackage, rows : Map[Int64, Array[String]], fi : Int) -> Array[String] {
-  match prep.tc.resolved_method_calls.idx.file_ids.get(prep.pkg.files[fi].path) {
-    Some(id) =>
-      match rows.get(id.to_int64()) {
-        Some(r) => r
-        None => []
-      }
-    None => []
-  }
-}
-
-///|
-/// Records `qbe_par_rm_export_all` rows of the file at `path` in the build
-/// process's own `resolved_method_calls`, so the constant initialization plan
-/// reads exactly the resolutions a serial check records. False on a malformed row.
-pub fn qbe_par_rm_import(prep : PreparedPackage, path : String, rows : Array[String]) -> Bool {
-  let rm = prep.tc.resolved_method_calls
-  for row in rows {
-    let parts : Array[Int] = []
-    let mut start = 0
-    let mut i = 0
-    while i < row.length() && parts.length() < 3 {
-      if row.code_unit_at(i) == 58 {
-        match slice_str(row, start, i).to_int() {
-          Some(v) => parts.push(v)
-          None => return false
-        }
-        start = i + 1
-      }
-      i = i + 1
-    }
-    if parts.length() < 3 {
-      return false
-    }
-    let sp = Span::{ file: path, line: parts[0], col: parts[1] }
-    let tag = parts[2]
-    if tag >= 16 {
-      let bits = tag - 16
-      if (bits & 1) != 0 { rm_set_flag(rm, sp, RM_TAG_CTOR) }
-      if (bits & 2) != 0 { rm_set_flag(rm, sp, RM_TAG_CALL_PKG) }
-      if (bits & 4) != 0 { rm_set_flag(rm, sp, RM_TAG_CALL_NONLOCAL) }
-    } else {
-      rm_set(rm, sp, tag.to_int64(), slice_str(row, start, row.length()))
-    }
-  }
-  true
-}
-
-///|
 /// Parallel full preparation, last step (the build process, after every
-/// worker passed and its method-call resolutions are imported,
-/// `qbe_par_rm_import`): the constant initialization plan a full check makes
-/// (`compute_const_init_plan_from_pkg_tc`), then what `cli_prepare_qbe_units`
-/// derives from a full check (`all_sigs`: `emit_all_sigs` of the package, which
-/// needs no body and is made while the workers check). `Err("")` when the plan
-/// has a cycle a full check reports (`E_CONST_CYCLE`).
+/// worker passed): what `cli_prepare_qbe_units` derives from a full check.
+/// `all_sigs` (`emit_all_sigs` of the package) and `plan` (`init_order_plan`)
+/// need no checked body and are made while the workers check.
 pub fn qbe_par_finish_prepare(
   prep : PreparedPackage,
   all_sigs : String,
+  plan : ConstInitPlan,
   feff_lines : Array[String],
   typed_per_file : Array[Array[String]],
-) -> Result[PreparedPackage, String] {
-  let plan = if qbe_par_needs_const_plan(prep) {
-    compute_const_init_plan_from_pkg_tc(prep.pkg, prep.tc)
-  } else {
-    ConstInitPlan::{ order: [], has_cycle: false, cycle_path: [], plan_hash: "", has_ambiguous_method: false }
-  }
-  if plan.has_cycle && plan.cycle_path.length() >= 2 {
-    return Err("")
-  }
+) -> PreparedPackage {
   prep.tc.const_init_order.extend(plan.order)
-  Ok(qbe_prepared_package(prep.pkg, prep.tc, "", all_sigs, plan, feff_lines, prep.unit_fn_effects, typed_per_file, prep.fn_rows))
+  qbe_prepared_package(prep.pkg, prep.tc, "", all_sigs, plan, feff_lines, prep.unit_fn_effects, typed_per_file, prep.fn_rows)
 }
 
 ///|
