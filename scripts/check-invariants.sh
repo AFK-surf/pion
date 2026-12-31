@@ -198,7 +198,6 @@ LEGACY_UNGATED_PION_FILES = frozenset({
     "core/lint_mutex.pion",
     "core/lint_purity.pion",
     "core/manifest.pion",
-    "core/mutarg.pion",
     "core/mutex_fix.pion",
     "core/parser.pion",
     "core/profile.pion",
