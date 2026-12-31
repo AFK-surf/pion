@@ -1928,6 +1928,91 @@ static void test_map_try_get_and_100k(void) {
 
     printf("[PASS] map_try_get_100k (100k lookups: %.2f ms, %.1f ns/op)\n",
            ms, (ms * 1e6) / (double)N);
+
+    /* Regressions: negative len with whole key, 0..33 B single-bit diffs, 1..3 B short keys */
+    {
+        void *rm = pion_map_new(0);
+        void *wk = pion_str_from_cstr("hello", 5);
+        void *wmiss = pion_str_from_cstr("world", 5);
+        pion_map_set(rm, wk, 77);
+        int64_t neg_lens[] = { -1, -2, -3, -999 };
+        for (size_t i = 0; i < sizeof(neg_lens) / sizeof(neg_lens[0]); i++) {
+            int64_t *hit = pion_map_scalar_entry((PionMap *)rm, NULL, neg_lens[i], (PionString *)wk);
+            assert(hit != NULL && *hit == 77);
+            assert(pion_map_scalar_entry((PionMap *)rm, NULL, neg_lens[i], (PionString *)wmiss) == NULL);
+        }
+        pion_rc_dec(wk);
+        pion_rc_dec(wmiss);
+
+        /* 0..33 B keys: single-bit difference at every byte offset must miss */
+        char buf[34];
+        for (size_t len = 0; len <= 33; len++) {
+            for (size_t j = 0; j < len; j++) buf[j] = (char)('a' + ((len * 7 + j * 5) % 26));
+            void *k = pion_str_from_cstr(buf, (int64_t)len);
+            pion_map_set(rm, k, (int64_t)(1000 + len));
+            void *keq = pion_str_from_cstr(buf, (int64_t)len);
+            int64_t got = -1;
+            assert(pion_map_try_get(rm, keq, &got) == 1 && got == (int64_t)(1000 + len));
+            int64_t *sp = pion_map_scalar_entry((PionMap *)rm, buf, (int64_t)len, NULL);
+            assert(sp != NULL && *sp == (int64_t)(1000 + len));
+            pion_rc_dec(keq);
+            for (size_t j = 0; j < len; j++) {
+                buf[j] ^= 0x01;
+                void *kf = pion_str_from_cstr(buf, (int64_t)len);
+                assert(pion_map_try_get(rm, kf, &got) == 0);
+                assert(pion_map_scalar_entry((PionMap *)rm, buf, (int64_t)len, NULL) == NULL);
+                pion_rc_dec(kf);
+                buf[j] ^= 0x01;
+            }
+            pion_map_remove(rm, k);
+            pion_rc_dec(k);
+        }
+
+        /* 1..3 B short keys: every byte position distinguishes keys */
+        void *sm = pion_map_new(0);
+        int64_t scnt = 0;
+        for (int b = 0; b < 32; b++) {
+            char s1[1] = { (char)b };
+            char s2a[2] = { (char)b, 'x' };
+            char s2b[2] = { 'x', (char)b };
+            char s3a[3] = { (char)b, 'm', 'z' };
+            char s3b[3] = { 'a', (char)b, 'z' };
+            char s3c[3] = { 'a', 'm', (char)b };
+            const char *ss[6] = { s1, s2a, s2b, s3a, s3b, s3c };
+            int64_t ls[6] = { 1, 2, 2, 3, 3, 3 };
+            for (int t = 0; t < 6; t++) {
+                void *sk = pion_str_from_cstr(ss[t], ls[t]);
+                if (!pion_map_has(sm, sk)) {
+                    pion_map_set(sm, sk, ++scnt);
+                }
+                int64_t v = 0;
+                assert(pion_map_try_get(sm, sk, &v) == 1 && v >= 1);
+                void *sk2 = pion_str_from_cstr(ss[t], ls[t]);
+                int64_t v2 = 0;
+                assert(pion_map_try_get(sm, sk2, &v2) == 1 && v2 == v);
+                pion_rc_dec(sk2);
+                pion_rc_dec(sk);
+            }
+        }
+        /* Distinct middle/first/last byte check */
+        void *ka = pion_str_from_cstr("abc", 3);
+        void *kb = pion_str_from_cstr("axc", 3);
+        void *kc = pion_str_from_cstr("xbc", 3);
+        void *kd = pion_str_from_cstr("abx", 3);
+        pion_map_set(sm, ka, 10001);
+        pion_map_set(sm, kb, 10002);
+        pion_map_set(sm, kc, 10003);
+        pion_map_set(sm, kd, 10004);
+        int64_t v = 0;
+        assert(pion_map_try_get(sm, ka, &v) == 1 && v == 10001);
+        assert(pion_map_try_get(sm, kb, &v) == 1 && v == 10002);
+        assert(pion_map_try_get(sm, kc, &v) == 1 && v == 10003);
+        assert(pion_map_try_get(sm, kd, &v) == 1 && v == 10004);
+        pion_rc_dec(ka); pion_rc_dec(kb); pion_rc_dec(kc); pion_rc_dec(kd);
+        pion_rc_dec(sm);
+        pion_rc_dec(rm);
+        printf("[PASS] map_lookup_regressions (neg len, 0..33B bit diffs, 1..3B short keys)\n");
+    }
 }
 
 static void test_sha256(void) {
