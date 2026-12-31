@@ -208,7 +208,7 @@ exit 1
                                                  (epoch, 0, 0, "", "", {}))
                         subprocess.run(["tar", "-xzf", archive, "-C", dest], check=True)
                     self.assertEqual(names, sorted(names))
-                    pkg = dest / ("pion-0.4.5-" + ("windows" if win else "linux") + "-x86_64")
+                    pkg = dest / ("pion-0.4.6-" + ("windows" if win else "linux") + "-x86_64")
                     for name in ("pionc", "qbe"):
                         exe = pkg / "bin" / (name + (".exe" if win else ""))
                         self.assertEqual(exe.read_text(), "out/" + name)
