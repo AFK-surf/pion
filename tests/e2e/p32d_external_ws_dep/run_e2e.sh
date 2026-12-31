@@ -1967,7 +1967,7 @@ OV_DUP_RC=$?
 set -e
 [ "$OV_DUP_RC" -ne 0 ] || { echo "FAIL 10f: duplicate repo key via symlink must fail"; exit 1; }
 
-# 10g: Multi-member workspace W_UNUSED_OVERRIDE (JSON warnings + stderr, exit 0)
+# 10g: Multi-member workspace W_UNUSED_OVERRIDE (emitted only on full workspace load)
 OV_WS="$OV_DIR/multi_ws"
 mkdir -p "$OV_WS/uses_kit/src" "$OV_WS/plain_foo/src"
 cat > "$OV_WS/pion.toml" <<EOF
@@ -1989,6 +1989,13 @@ cat > "$OV_WS/uses_kit/src/lib.pion" <<'EOF'
 import "kit"
 pub fn v() -> Int { kit::token_val(kit::make_token()) }
 EOF
+cat > "$OV_WS/uses_kit/src/main.pion" <<'EOF'
+import "kit"
+pub fn main(world : World) -> Int {
+  io_println(world, kit::token_val(kit::make_token()).to_string())
+  0
+}
+EOF
 cat > "$OV_WS/plain_foo/pion.toml" <<'EOF'
 [package]
 name = "plain_foo"
@@ -1998,7 +2005,52 @@ cat > "$OV_WS/plain_foo/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 1 }
 EOF
 PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$OV_WS" > "$OV_DIR/multi_root.json" 2> "$OV_DIR/multi_root.err"
+rm -f "$OV_WS/pion.lock"
 PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$OV_WS/plain_foo" > "$OV_DIR/multi_foo.json" 2> "$OV_DIR/multi_foo.err"
+# 10g(1): explicit_roots (-p) subset silences W_UNUSED_OVERRIDE
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$OV_WS" -p plain_foo > "$OV_DIR/multi_p_foo.json" 2> "$OV_DIR/multi_p_foo.err"
+# 10g(2): single-member load silences W_UNUSED_OVERRIDE while still applying KIT_REV_B override
+rm -f "$OV_WS/pion.lock"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$OV_WS/uses_kit" > "$OV_DIR/multi_uses_kit.json" 2> "$OV_DIR/multi_uses_kit.err"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" run "$OV_WS/uses_kit" > "$OV_DIR/multi_uses_kit.out" 2> "$OV_DIR/multi_uses_kit_run.err"
+
+# 10g(3): default-members subset silences W_UNUSED_OVERRIDE; --workspace reports it
+OV_DM_WS="$OV_DIR/dm_ws"
+mkdir -p "$OV_DM_WS/uses_kit/src" "$OV_DM_WS/plain_foo/src"
+cat > "$OV_DM_WS/pion.toml" <<EOF
+[workspace]
+members = ["uses_kit", "plain_foo"]
+default-members = ["plain_foo"]
+
+[workspace.overrides]
+"file://$KIT_REPO" = { rev = "$KIT_REV_B" }
+"file://$UNUSED_REPO" = { rev = "$UNUSED_REV" }
+EOF
+cp "$OV_WS/uses_kit/pion.toml" "$OV_DM_WS/uses_kit/pion.toml"
+cp "$OV_WS/uses_kit/src/lib.pion" "$OV_DM_WS/uses_kit/src/lib.pion"
+cp "$OV_WS/plain_foo/pion.toml" "$OV_DM_WS/plain_foo/pion.toml"
+cp "$OV_WS/plain_foo/src/lib.pion" "$OV_DM_WS/plain_foo/src/lib.pion"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$OV_DM_WS" > "$OV_DIR/dm_partial.json" 2> "$OV_DIR/dm_partial.err"
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --workspace --json "$OV_DM_WS" > "$OV_DIR/dm_full.json" 2> "$OV_DIR/dm_full.err"
+
+# 10g(4): dev_skipped ([dev-dependencies] skipped on check) silences W_UNUSED_OVERRIDE
+OV_DEV_PKG="$OV_DIR/dev_pkg"
+mkdir -p "$OV_DEV_PKG/src"
+cat > "$OV_DEV_PKG/pion.toml" <<EOF
+[package]
+name = "dev_pkg"
+version = "0.1.0"
+
+[dev-dependencies]
+unused_dep = { git = "file://$UNUSED_REPO", rev = "$UNUSED_REV" }
+
+[workspace.overrides]
+"file://$UNUSED_REPO" = { rev = "$UNUSED_REV" }
+EOF
+cat > "$OV_DEV_PKG/src/lib.pion" <<'EOF'
+pub fn ok() -> Int { 1 }
+EOF
+PION_CACHE_DIR="$OV_CACHE" "$PIONC" check --json "$OV_DEV_PKG" > "$OV_DIR/dev_skipped.json" 2> "$OV_DIR/dev_skipped.err"
 
 python3 - "$OV_DIR" "$KIT_REPO" "$KIT_REV_A" "$KIT_REV_B" "$UNUSED_REPO" <<'PY'
 import json, os, sys
@@ -2054,18 +2106,31 @@ assert load_j("ov_tag_fail.json")["ok"] is False
 dup_d = load_j("ov_dup.json")
 assert dup_d["ok"] is False and "duplicate [workspace.overrides]" in dup_d["error"] and "line " in dup_d["error"], dup_d
 
-# 10g: W_UNUSED_OVERRIDE JSON + stderr, exit 0
+# 10g: W_UNUSED_OVERRIDE JSON + stderr, exit 0 (full workspace load only)
 mr = load_j("multi_root.json")
 assert mr["ok"] is True, mr
 mw = [w for w in mr.get("warnings", []) if w.get("code") == "W_UNUSED_OVERRIDE"]
 assert len(mw) == 1 and unused_repo in mw[0]["git"], mw
 assert "W_UNUSED_OVERRIDE" in load_t("multi_root.err") and unused_repo in load_t("multi_root.err"), load_t("multi_root.err")
 
-mf = load_j("multi_foo.json")
-assert mf["ok"] is True, mf
-fw = [w for w in mf.get("warnings", []) if w.get("code") == "W_UNUSED_OVERRIDE"]
-assert len(fw) == 2, fw
-assert "W_UNUSED_OVERRIDE" in load_t("multi_foo.err"), load_t("multi_foo.err")
+for lbl in ("multi_foo", "multi_p_foo", "multi_uses_kit", "dm_partial", "dev_skipped"):
+    jd = load_j(lbl + ".json")
+    assert jd["ok"] is True, (lbl, jd)
+    ws = [w for w in jd.get("warnings", []) if w.get("code") == "W_UNUSED_OVERRIDE"]
+    assert len(ws) == 0, (lbl, ws)
+    err = load_t(lbl + ".err")
+    assert "W_UNUSED_OVERRIDE" not in err, (lbl, err)
+
+# Single-member load must still apply KIT_REV_B override (token_val == 22, not 11)
+assert load_t("multi_uses_kit.out").strip() == "22", repr(load_t("multi_uses_kit.out"))
+multi_lock = load_t(os.path.join("multi_ws", "pion.lock"))
+assert rev_a not in multi_lock and rev_b in multi_lock, multi_lock
+
+dmf = load_j("dm_full.json")
+assert dmf["ok"] is True, dmf
+dmw = [w for w in dmf.get("warnings", []) if w.get("code") == "W_UNUSED_OVERRIDE"]
+assert len(dmw) == 1 and unused_repo in dmw[0]["git"], dmw
+assert "W_UNUSED_OVERRIDE" in load_t("dm_full.err") and unused_repo in load_t("dm_full.err"), load_t("dm_full.err")
 print("  [workspace.overrides #1459] 10a-10g: OK")
 PY
 
