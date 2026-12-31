@@ -4411,6 +4411,93 @@ test "drv_resolve_simd_archiver honors explicit AR and drv_simd_rt_cflags adds /
 }
 
 ///|
+test "drv_clean_path_entry trims CR/whitespace/quotes only on Windows" {
+  assert_eq(drv_clean_path_entry("  \"C:\\Program Files\\LLVM\\bin\" \r\t", true), "C:\\Program Files\\LLVM\\bin")
+  assert_eq(drv_clean_path_entry("\"  C:\\LLVM\\bin\r  \"", true), "C:\\LLVM\\bin")
+  assert_eq(drv_clean_path_entry("C:\\LLVM\\bin \r\n", true), "C:\\LLVM\\bin")
+  assert_eq(drv_clean_path_entry("   \r\t  ", true), "")
+  assert_eq(drv_clean_path_entry("\"   \r  \"", true), "")
+  assert_eq(drv_clean_path_entry("\"", true), "\"")
+  assert_eq(drv_clean_path_entry("", true), "")
+  assert_eq(drv_clean_path_entry(" /tmp/dir with space ", false), " /tmp/dir with space ")
+  assert_eq(drv_clean_path_entry("\"/tmp/quoted\"", false), "\"/tmp/quoted\"")
+  assert_eq(drv_clean_path_entry("/tmp/dir\r", false), "/tmp/dir\r")
+  assert_eq(drv_clean_path_entry("", false), "")
+}
+
+///|
+test "drv_find_tool_path uses host OS flag and preserves POSIX PATH entries" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let exe_dir = d + "/exebin"
+  let _ = fs_mkdir_p(w, exe_dir)
+  let mock_exe = exe_dir + "/onlyexe.exe"
+  let _ = fs_write(w, mock_exe, "#!/bin/sh\nexit 0\n")
+  let _ = fs_chmod(w, mock_exe, 493)
+  let is_win = unsafe { c_cli_is_windows() } != 0
+  if is_win {
+    nl_test_with_env(w, ["PATH"], ["OS"], fn() {
+      drv_setenv("PATH", exe_dir)
+      assert_eq(drv_find_tool_path(w, "onlyexe"), mock_exe)
+      assert_eq(drv_find_tool_path(w, "onlyexe.exe"), mock_exe)
+    })
+  } else {
+    let sp_dir = d + "/sp dir "
+    let _ = fs_mkdir_p(w, sp_dir)
+    let mock_sp = sp_dir + "/mocktool"
+    let _ = fs_write(w, mock_sp, "#!/bin/sh\nexit 0\n")
+    let _ = fs_chmod(w, mock_sp, 493)
+    nl_test_with_env(w, ["PATH", "OS"], [], fn() {
+      drv_setenv("PATH", sp_dir + ":" + exe_dir)
+      drv_setenv("OS", "Windows_NT")
+      assert_eq(drv_find_in_path(w, "mocktool"), mock_sp)
+      assert_eq(drv_find_tool_path(w, "onlyexe"), "")
+      assert_eq(drv_find_tool_path(w, "onlyexe.exe"), mock_exe)
+    })
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_resolve_simd_archiver finds sibling llvm-ar beside cc and preserves clang-cl priority" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let cc_dir = d + "/ccbin"
+  let cl_dir = d + "/clbin"
+  let no_dir = d + "/nobin"
+  for dir in [cc_dir, cl_dir, no_dir, no_dir + "/llvm-ar"] {
+    let _ = fs_mkdir_p(w, dir)
+  }
+  let mk = fn(path : String) -> Unit {
+    let _ = fs_write(w, path, "#!/bin/sh\nexit 0\n")
+    let _ = fs_chmod(w, path, 493)
+  }
+  mk(cc_dir + "/clang")
+  mk(cc_dir + "/llvm-ar")
+  mk(cl_dir + "/clang-cl")
+  mk(cl_dir + "/llvm-ar")
+  mk(cl_dir + "/llvm-lib")
+  mk(no_dir + "/clang")
+  let host_tgt = drv_host_native_target(w)
+  nl_test_with_env(w, ["PION_WIN_ABI", "PATH"], ["AR", "CC", "PION_ZIG"], fn() {
+    drv_setenv("PION_WIN_ABI", "mingw")
+    drv_setenv("PATH", "")
+    let (_, _, ar, msvc_lib, ok) = drv_resolve_simd_archiver(w, host_tgt, cc_dir + "/clang")
+    assert_eq(ar.bin, cc_dir + "/llvm-ar")
+    assert_eq(msvc_lib, "")
+    assert_eq(ok, true)
+    let (_, _, _, _, no_ok) = drv_resolve_simd_archiver(w, host_tgt, no_dir + "/clang")
+    assert_eq(no_ok, false)
+  })
+  nl_test_with_env(w, ["PION_WIN_ABI", "PATH"], ["AR", "CC", "PION_ZIG"], fn() {
+    drv_setenv("PION_WIN_ABI", "msvc")
+    drv_setenv("PATH", "")
+    let (_, _, _, msvc_lib, ok) = drv_resolve_simd_archiver(w, "amd64_win", cl_dir + "/clang-cl")
+    assert_eq(msvc_lib, cl_dir + "/llvm-lib")
+    assert_eq(ok, true)
+  })
+  drv_rm_rf(w, d)
+}
+
+///|
 test "cstub: precomputed map_roots parity with direct helpers across escapes and edge cases" (w : World) {
   let d = cas_batch_test_dir(w)
   let tc = d + "/tc"
