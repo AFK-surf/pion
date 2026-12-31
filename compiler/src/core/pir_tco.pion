@@ -70,47 +70,6 @@ fn pir_tco_is_value_pure_builtin(name : String) -> Bool {
 }
 
 ///|
-/// True iff `e` may trap or read mutable heap state (e.g. a `mut` struct field
-/// or mutable container) whose value could be changed by the recursive call,
-/// forbidding TRMA from hoisting `e` across the self-call.
-fn pir_tco_expr_cannot_reorder(g : QbeGen, e : LExpr) -> Bool {
-  match e {
-    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => false
-    LUn(_, x, _) | LTupleGet(x, _, _) => pir_tco_expr_cannot_reorder(g, x)
-    LField(obj, fname, sty, _) =>
-      !pir_is_immut_struct_field(g, sty, fname) || pir_tco_expr_cannot_reorder(g, obj)
-    LBin(op, l, r, t) => {
-      let is_int_div = (op == "/" || op == "%") &&
-        (t is TInt || t is TInt64 || t is TUInt || t is TUInt64 || t is TByte || t is TInt8)
-      let is_heap_cmp = pir_is_cmp_op(op) &&
-        !(match l_expr_ty(l) {
-          TUnit | TBool | TByte | TInt8 | TInt | TUInt | TInt64 | TUInt64 | TChar | TFloat | TDouble | TString => true
-          _ => false
-        })
-      is_int_div ||
-      is_heap_cmp ||
-      pir_tco_expr_cannot_reorder(g, l) ||
-      pir_tco_expr_cannot_reorder(g, r)
-    }
-    LIte(c, t, el, _) =>
-      pir_tco_expr_cannot_reorder(g, c) ||
-      pir_tco_expr_cannot_reorder(g, t) ||
-      pir_tco_expr_cannot_reorder(g, el)
-    LPure(_, xs, _) | LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) => {
-      match e {
-        LPure(name, _, _) if name == "Pion.I32.unsafe_to_char" || !pir_tco_is_value_pure_builtin(name) => return true
-        _ => ()
-      }
-      for x in xs {
-        if pir_tco_expr_cannot_reorder(g, x) { return true }
-      }
-      false
-    }
-    LClosure(_, _, _, _, _, _) => true
-  }
-}
-
-///|
 fn pir_tco_root_set(roots : Map[String, Bool], undo : Array[PirTcoRootUndo], key : String, is_r : Bool) -> Unit {
   let prev = roots.contains(key)
   if prev != is_r {
@@ -275,10 +234,11 @@ fn pir_tco_match_tail_site(
   }
   match add_expr {
     Some(LBin("+", lhs, rhs, _)) => {
+      let q_tco = QTcoCannotReorder(g)
       for side in [0, 1] {
         let (cand_e, delta_e) = if side == 0 { (rhs, lhs) } else { (lhs, rhs) }
         match cand_e {
-          LVar(cand_var, _) if !l_expr_mentions(delta_e, cand_var) && !pir_tco_expr_cannot_reorder(g, delta_e) => {
+          LVar(cand_var, _) if !l_expr_mentions(delta_e, cand_var) && !pir_expr_has(delta_e, q_tco) => {
             let mut j = k_add - 1
             while j >= 0 {
               match stmts[j] {
@@ -288,7 +248,7 @@ fn pir_tco_match_tail_site(
                     return Some(PirTcoMatch::{ call_idx: j, k_end: k_add, args: args, delta_opt: Some(delta_e) })
                   } else { break }
                 LSLet(ln, _, le) =>
-                  if ln == cand_var || l_expr_mentions(le, cand_var) || pir_tco_expr_cannot_reorder(g, le) { break }
+                  if ln == cand_var || l_expr_mentions(le, cand_var) || pir_expr_has(le, q_tco) { break }
                 _ => break
               }
               j = j - 1
@@ -648,7 +608,7 @@ fn pir_map_blocks(s : LStmt, f : (LBlock) -> LBlock) -> LStmt {
 /// nowhere else: `later` holds the names in what comes after `blk`.
 fn pir_share_elses(blk : LBlock, later : Map[String, Bool]) -> LBlock {
   let back : Array[(LStmt, Bool)] = []
-  if blk.tail is Some(e) { pir_collect_all_names_expr(e, later) }
+  if blk.tail is Some(e) { pir_collect_all_names_block(LBlock::{ stmts: [], tail: Some(e) }, later) }
   let mut i = blk.stmts.length() - 1
   while i >= 0 {
     let mut s = pir_map_blocks(blk.stmts[i], fn(b) { pir_share_elses(b, later) })
@@ -660,7 +620,7 @@ fn pir_share_elses(blk : LBlock, later : Map[String, Bool]) -> LBlock {
     }
     back.push((s, pir_opt_dispatch_of(s) is Some((m, _, _)) && !later.contains(m)))
     match s {
-      LSIf(e, _, _, _, _) | LSMatch(e, _, _, _, _) => pir_collect_all_names_expr(e, later)
+      LSIf(e, _, _, _, _) | LSMatch(e, _, _, _, _) => pir_collect_all_names_block(LBlock::{ stmts: [], tail: Some(e) }, later)
       LSLoop(_) => ()
       _ => pir_collect_all_names_block(blk, later, start=i, end=i + 1)
     }
