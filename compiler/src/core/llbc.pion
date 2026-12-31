@@ -5674,38 +5674,32 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       lb_loop_end(b)
       lb_pop_scope(b)
     }
-    SForIn(idx_name, var_name, iter, body, sp) => {
-      let av0 = lb_expr(b, iter)
-      if lb_diverged(b) || lb_expr_ty(b, iter) is TNever { return }
-      let av = lb_snapshot(b, av0)
-      let at = l_expr_ty(av)
-      let et = l_elem_ty(at)
-      match at {
-        TArray(_) | TFixedArray(_) | TImmArray(_) => ()
-        _ => {
-          lb_err(b, sp, "`for ... in` over " + ty_to_string(at), ty_to_string(at))
-          return
+    SForIn(idx_name, var_name, iter, body, sp) =>
+      match lb_is_builtin_map_keys(b, iter) {
+        Some((m_expr, k_ty)) => {
+          let mv0 = lb_expr(b, m_expr)
+          if lb_diverged(b) || lb_expr_ty(b, m_expr) is TNever { return }
+          let mv = if lb_is_pure_place_expr(mv0) { mv0 } else { lb_snapshot(b, mv0) }
+          let arr_ty = TArray(k_ty)
+          let opt_ty = TOption(arr_ty)
+          let nlen = lb_bcall(b, TInt, CBuiltin("Pion.Map.length"), [AVal(mv)], EMPTY_SPAN)
+          let tb = LBlock::{ stmts: [], tail: Some(LCtor("Option", "Some", [LPure("Pion.Map.keys", [mv], arr_ty)], opt_ty)) }
+          let opt = lb_temp(b, opt_ty)
+          lb_emit(b, LSIf(LBin(">", nlen, l_int_lit(0, TInt), TInt), tb, LBlock::{ stmts: [], tail: Some(LCtor("Option", "None", [], opt_ty)) }, opt, opt_ty))
+          let av = lb_fresh_var(b, "__ka", arr_ty)
+          lb_open(b)
+          lb_push_scope(b)
+          lb_emit_for_in_arr(b, LVar(av, arr_ty), idx_name, var_name, body, sp)
+          lb_pop_scope(b)
+          let some_arm = LArm::{ pat: LPCtor("Option", "Some", [LPVar(av, arr_ty)]), body: lb_close(b, None) }
+          lb_emit(b, LSMatch(LVar(opt, opt_ty), opt_ty, [some_arm, LArm::{ pat: LPCtor("Option", "None", []), body: LBlock::{ stmts: [], tail: None } }], "", TUnit))
+        }
+        None => {
+          let av0 = lb_expr(b, iter)
+          if lb_diverged(b) || lb_expr_ty(b, iter) is TNever { return }
+          lb_emit_for_in_arr(b, lb_snapshot(b, av0), idx_name, var_name, body, sp)
         }
       }
-      let ns = l_container_ns(at)
-      let ii = lb_let_fresh(b, "__i", TInt, l_int_lit(0, TInt))
-      let nv = lb_bcall(b, TInt, CBuiltin(ns + ".length"), [AVal(av)], EMPTY_SPAN)
-      lb_loop_open(b, PIdx(ii))
-      lb_open(b)
-      lb_push_scope(b)
-      let xv = lb_declare(b, var_name, et)
-      if var_name == "_" {
-        b.scopes[b.scopes.length() - 1].set("_", xv)
-      }
-      lb_emit(b, LSCall(xv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false, EMPTY_SPAN))
-      if idx_name.length() > 0 {
-        let kv = lb_declare(b, idx_name, TInt)
-        lb_emit(b, LSLet(kv, TInt, LVar(ii, TInt)))
-      }
-      let _ = lb_stmts(b, body, 0, false)
-      lb_emit(b, LSIf(LBin("<", LVar(ii, TInt), nv, TInt), lb_loop_body_end(b), l_break_block(), "", TUnit))
-      lb_loop_end(b)
-    }
     SReturn(e, _) => {
       let v = match e {
         Some(x) => lb_refine_empty_init(lb_expr(b, x), b.ret_ty)
@@ -5732,6 +5726,69 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
     SExpr(e, _) => lb_discard(b, lb_expr(b, e))
     SGuard(_, _, _) => ()
   }
+}
+
+///|
+fn lb_is_pure_place_expr(e : LExpr) -> Bool {
+  match e {
+    LVar(_, _) | LConstRef(_, _) => true
+    LField(base, _, _, _) | LTupleGet(base, _, _) => lb_is_pure_place_expr(base)
+    _ => false
+  }
+}
+
+///|
+fn lb_is_builtin_map_keys(b : LB, iter : Expr) -> Option[(Expr, Ty)] {
+  match iter {
+    EMethodCall(m_expr, "keys", args, msp) if args.length() == 0 => {
+      if tc_expr_ty_or_lit(b.tc, m_expr).unwrap_or(TError) is TParam(_) { return None }
+      let rt = lb_expr_ty(b, m_expr)
+      match rt {
+        TMap(k_ty, _) => {
+          let call_tgt = tc_call_target_get(b.tc, msp).unwrap_or("")
+          if rm_get(b.tc.resolved_method_calls, msp, RM_TAG_BARE) == Some("__builtin__::keys") &&
+            lb_tc_trait_at(b.tc, msp) == "" &&
+            (call_tgt.length() == 0 || drv_l_starts_with(call_tgt, "builtin::")) &&
+            pir_find_impl_for_method(b, rt, "keys", "", true) is None {
+            Some((m_expr, k_ty))
+          } else { None }
+        }
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn lb_emit_for_in_arr(b : LB, av : LExpr, idx_name : String, var_name : String, body : Array[Stmt], sp : Span) -> Unit {
+  let at = l_expr_ty(av)
+  let et = l_elem_ty(at)
+  match at {
+    TArray(_) | TFixedArray(_) | TImmArray(_) => ()
+    _ => {
+      lb_err(b, sp, "`for ... in` over " + ty_to_string(at), ty_to_string(at))
+      return
+    }
+  }
+  let ns = l_container_ns(at)
+  let ii = lb_let_fresh(b, "__i", TInt, l_int_lit(0, TInt))
+  let nv = lb_bcall(b, TInt, CBuiltin(ns + ".length"), [AVal(av)], EMPTY_SPAN)
+  lb_loop_open(b, PIdx(ii))
+  lb_open(b)
+  lb_push_scope(b)
+  let xv = lb_declare(b, var_name, et)
+  if var_name == "_" {
+    b.scopes[b.scopes.length() - 1].set("_", xv)
+  }
+  lb_emit(b, LSCall(xv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false, EMPTY_SPAN))
+  if idx_name.length() > 0 {
+    let kv = lb_declare(b, idx_name, TInt)
+    lb_emit(b, LSLet(kv, TInt, LVar(ii, TInt)))
+  }
+  let _ = lb_stmts(b, body, 0, false)
+  lb_emit(b, LSIf(LBin("<", LVar(ii, TInt), nv, TInt), lb_loop_body_end(b), l_break_block(), "", TUnit))
+  lb_loop_end(b)
 }
 
 ///|
