@@ -11,25 +11,57 @@ namespace PionLean.Sem
 open Lean Elab Tactic Meta
 open Aeneas.Std (Result ControlFlow)
 
+private def collectExprMVars (e : Lean.Expr) (acc : Array MVarId) : Array MVarId :=
+  if !e.hasExprMVar then acc
+  else match e with
+  | .mvar id => if acc.contains id then acc else acc.push id
+  | .app f a => collectExprMVars a (collectExprMVars f acc)
+  | .lam _ d b _ | .forallE _ d b _ => collectExprMVars b (collectExprMVars d acc)
+  | .letE _ t v b _ => collectExprMVars b (collectExprMVars v (collectExprMVars t acc))
+  | .mdata _ e' | .proj _ _ e' => collectExprMVars e' acc
+  | _ => acc
+
 private structure PfinCtx where
-  sf : SetFacts
+  sfRef : IO.Ref (Option SetFacts)
   lctxSize : Nat
+  lctxDecls : Array (FVarId × Lean.Expr × Option Lean.Expr)
+  unassignedMVars : Array MVarId
+  hasLevelMVar : Bool
   exactMap : Std.HashMap Lean.Expr FVarId
   repsByHY : Std.HashMap (Lean.Expr × Lean.Expr) (Array LocalDecl)
   atsByHA : Std.HashMap (Lean.Expr × Lean.Expr) (Array LocalDecl)
 
-initialize curPfinCtx : IO.Ref (Option PfinCtx) ← IO.mkRef none
-initialize namedCache : IO.Ref (Std.HashMap String Syntax) ← IO.mkRef {}
+private def PfinCtx.getSF (ctx : PfinCtx) : MetaM SetFacts := do
+  if let some sf ← ctx.sfRef.get then return sf
+  let sf ← SetFacts.get
+  ctx.sfRef.set (some sf)
+  return sf
+
+private def localDeclValue? : LocalDecl → Option Lean.Expr
+  | .ldecl _ _ _ _ v _ _ => some v
+  | .cdecl .. => none
 
 private def buildPfinCtx : MetaM PfinCtx := do
-  let sf ← SetFacts.get
+  let sfRef ← IO.mkRef none
   let lctx ← getLCtx
+  let mut lctxDecls : Array (FVarId × Lean.Expr × Option Lean.Expr) := #[]
+  let mut unassignedMVars : Array MVarId := #[]
+  let mut hasLevelMVar := false
   let mut exactMap : Std.HashMap Lean.Expr FVarId := {}
   let mut repsByHY : Std.HashMap (Lean.Expr × Lean.Expr) (Array LocalDecl) := {}
   let mut atsByHA : Std.HashMap (Lean.Expr × Lean.Expr) (Array LocalDecl) := {}
   for d in lctx do
     if d.isImplementationDetail then continue
+    let rawVal := localDeclValue? d
+    lctxDecls := lctxDecls.push (d.fvarId, d.type, rawVal)
     let t := (← instantiateMVars d.type).consumeMData
+    if t.hasLevelMVar then hasLevelMVar := true
+    if t.hasExprMVar then unassignedMVars := collectExprMVars t unassignedMVars
+    if let some rv := rawVal then
+      if rv.hasMVar then
+        let v ← instantiateMVars rv
+        if v.hasLevelMVar then hasLevelMVar := true
+        if v.hasExprMVar then unassignedMVars := collectExprMVars v unassignedMVars
     let d' := d.setType t
     if !exactMap.contains t then exactMap := exactMap.insert t d.fvarId
     if t.isAppOfArity ``Heap.rep 7 then
@@ -38,20 +70,37 @@ private def buildPfinCtx : MetaM PfinCtx := do
     else if t.isAppOfArity ``Heap.at 5 then
       let k := (t.getArg! 0, t.getArg! 3)
       atsByHA := atsByHA.insert k ((atsByHA.getD k #[]).push d')
-  return { sf, lctxSize := lctx.decls.size, exactMap, repsByHY, atsByHA }
+  return { sfRef, lctxSize := lctx.decls.size, lctxDecls, unassignedMVars, hasLevelMVar, exactMap, repsByHY, atsByHA }
 
-private def getPfinCtx : MetaM PfinCtx := do
-  let lctxSize := (← getLCtx).decls.size
-  if let some c ← curPfinCtx.get then
-    if c.lctxSize == lctxSize then return c
+private def lctxMVarsUnchanged (ctx : PfinCtx) : MetaM Bool := do
+  if ctx.hasLevelMVar then return false
+  for mv in ctx.unassignedMVars do
+    if ← mv.isAssigned then return false
+  return true
+
+/-- Exact `LocalContext` identity check so a caller-owned `PfinCtx` can never be reused across a
+modified, re-asserted, or mvar-instantiated context even when `lctx.decls.size` matches. -/
+private def lctxMatchesRaw (ctx : PfinCtx) (lctx : LocalContext) : Bool := Id.run do
+  if lctx.decls.size != ctx.lctxSize then return false
+  let mut i := 0
+  for d in lctx do
+    if d.isImplementationDetail then continue
+    if h : i < ctx.lctxDecls.size then
+      let (fv, rawTy, rawVal) := ctx.lctxDecls[i]
+      if d.fvarId != fv || !(d.type == rawTy) || !(localDeclValue? d == rawVal) then return false
+      i := i + 1
+    else
+      return false
+  return i == ctx.lctxDecls.size
+
+private def lctxMatchesM (ctx : PfinCtx) (lctx : LocalContext) : MetaM Bool := do
+  if !(lctxMatchesRaw ctx lctx) then return false
+  lctxMVarsUnchanged ctx
+
+private def resolvePfinCtx (ctx? : Option PfinCtx) : MetaM PfinCtx := do
+  if let some ctx := ctx? then
+    if ← lctxMatchesM ctx (← getLCtx) then return ctx
   buildPfinCtx
-
-private def withPfinCtx {m : Type → Type} {α : Type} [Monad m] [MonadLiftT MetaM m] [MonadLiftT BaseIO m] [MonadFinally m] (x : PfinCtx → m α) : m α := do
-  let prev ← liftM (m := BaseIO) curPfinCtx.get
-  let ctx ← liftM (m := MetaM) getPfinCtx
-  liftM (m := BaseIO) (curPfinCtx.set (some ctx))
-  try x ctx
-  finally liftM (m := BaseIO) (curPfinCtx.set prev)
 
 private def lookupRepFast (ctx : PfinCtx) (t : Lean.Expr) : MetaM (Option Lean.Expr) := do
   unless t.isAppOfArity ``Heap.rep 7 do return none
@@ -356,13 +405,8 @@ private def is64 (x : Lean.Expr) : MetaM Bool := do
 
 /-- Runs the tactic called `n`. -/
 private def named (n : String) : TacticM Unit := do
-  if let some s := (← namedCache.get)[n]? then
-    evalTactic s
-    return
   match Parser.runParserCategory (← getEnv) `tactic n with
-  | .ok s =>
-    namedCache.modify (·.insert n s)
-    evalTactic s
+  | .ok s => evalTactic s
   | .error e => throwError "no tactic {n}: {e}"
 
 /-- `a.b.T` as a part of the name of a tactic. -/
@@ -390,6 +434,29 @@ private def flatArr (t : Lean.Expr) : MetaM Bool := do
   let t ← whnfR t
   if t.isAppOfArity ``Pion.Array 1 || t.isAppOfArity ``Pion.FixedArray 1 then isPlain (t.getArg! 0) else return isArr t
 
+/-- Proves `H.Has F` from `H.Has F`, `H.Had F`, `H.rep F ..`, or `Heap.To _ H0 H` with `H0.Has F`/`H0.Had F`. -/
+private def findHasProof (H F : Lean.Expr) : MetaM (Option Lean.Expr) := do
+  let mut repFv? : Option FVarId := none
+  let mut tos : Array (Lean.Expr × FVarId) := #[]
+  let mut hasAny : Array (Lean.Expr × FVarId) := #[]
+  for d in ← getLCtx do
+    if d.isImplementationDetail then continue
+    let u := (← instantiateMVars d.type).consumeMData
+    if (u.isAppOfArity ``Heap.Has 2 || u.isAppOfArity ``Heap.Had 2) && u.getArg! 1 == F then
+      let h0 := u.getArg! 0
+      if h0 == H then return some (.fvar d.fvarId)
+      hasAny := hasAny.push (h0, d.fvarId)
+    else if repFv?.isNone && u.isAppOfArity ``Heap.rep 7 && u.getArg! 0 == H && u.getArg! 1 == F then
+      repFv? := some d.fvarId
+    else if u.isAppOfArity ``Heap.To 3 && u.getArg! 2 == H then
+      tos := tos.push (u.getArg! 1, d.fvarId)
+  if let some fv := repFv? then
+    return some (← mkAppM ``Heap.rep.dom #[.fvar fv])
+  for (h0, hfv) in hasAny do
+    if let some (_, htFv) := tos.find? (·.1 == h0) then
+      return some (← mkAppM ``Heap.To.has #[.fvar htFv, .fvar hfv])
+  return none
+
 /-- `H.Has F`, by something that is known to be in `F`. -/
 elab "pdom" : tactic => do
   let g ← getMainGoal
@@ -397,10 +464,8 @@ elab "pdom" : tactic => do
   g.withContext do
     let t := (← instantiateMVars (← g.getType)).consumeMData
     unless t.isAppOfArity ``Heap.Has 2 && !(t.getArg! 1).hasExprMVar do throwError "pdom"
-    for d in ← getLCtx do
-      let u := (← instantiateMVars d.type).consumeMData
-      if u.isAppOfArity ``Heap.rep 7 && u.getArg! 0 == t.getArg! 0 && u.getArg! 1 == t.getArg! 1 then
-        return ← evalTactic (← `(tactic| exact Heap.rep.dom $(← Term.exprToSyntax d.toExpr)))
+    if let some p ← findHasProof (t.getArg! 0) (t.getArg! 1) then
+      g.assign p; replaceMainGoal []; return
     throwError "pdom"
 
 private def prepIte : TacticM Bool := do
@@ -473,11 +538,32 @@ elab "pabsurd" : tactic => do
 @[tactic tacticPrep] def evalPrep : Tactic := fun _ => do
   let g ← getMainGoal
   let tRaw ← g.withContext do pure (← instantiateMVars (← g.getType)).consumeMData
-  let ctx ← g.withContext getPfinCtx
-  if !tRaw.hasExprMVar then
-    if let some fv := ctx.exactMap[tRaw]? then
-      g.assign (.fvar fv); replaceMainGoal []; return
-  if let some p ← g.withContext (lookupRepFast ctx tRaw) then
+  let isRep := tRaw.isAppOfArity ``Heap.rep 7
+  let tH := if isRep then tRaw.getArg! 0 else default
+  let tF := if isRep then tRaw.getArg! 1 else default
+  let tX := if isRep then tRaw.getArg! 5 else default
+  let tY := if isRep then tRaw.getArg! 6 else default
+  let noMVar := !tRaw.hasExprMVar
+  let (matched?, sameHReps) ← g.withContext do
+    let mut sameHReps : Array LocalDecl := #[]
+    let mut defEqCands : Array LocalDecl := #[]
+    for d in ← getLCtx do
+      if d.isImplementationDetail then continue
+      let dt := (← instantiateMVars d.type).consumeMData
+      if noMVar && dt == tRaw then
+        return (some (.fvar d.fvarId), #[])
+      if isRep && dt.isAppOfArity ``Heap.rep 7 && dt.getArg! 0 == tH then
+        let d' := d.setType dt
+        sameHReps := sameHReps.push d'
+        if dt.getArg! 6 == tY && dt.getArg! 5 == tX then
+          if dt.getArg! 1 == tF then
+            return (some (.fvar d.fvarId), #[])
+          defEqCands := defEqCands.push d'
+    for d in defEqCands do
+      if ← withReducible (isDefEq tF (d.type.getArg! 1)) then
+        return (some (.fvar d.fvarId), #[])
+    return (none, sameHReps)
+  if let some p := matched? then
     g.assign p; replaceMainGoal []; return
   if ← g.withContext (byHyp g) then replaceMainGoal []; return
   -- a value chosen by a condition
@@ -508,19 +594,18 @@ elab "pabsurd" : tactic => do
       if y != t.getArg! 6 then replaceMainGoal [← g.change (mkApp t.appFn! y)]
       -- what is known of the same cells may name a part differently
       let x ← whnfField (t.getArg! 5)
-      let cands ← match ctx.repsByHY[(t.getArg! 0, y)]? with
-        | some ds => pure ds
-        | none => do
+      let cands ← if isRep && t.getArg! 0 == tH then
+          pure sameHReps
+        else do
           let mut arr := #[]
           for d in ← getLCtx do
             if d.isImplementationDetail then continue
-            let dt := d.type.consumeMData
+            let dt := (← instantiateMVars d.type).consumeMData
             if dt.isAppOfArity ``Heap.rep 7 && dt.getArg! 0 == t.getArg! 0 then
-              arr := arr.push d
+              arr := arr.push (d.setType dt)
           pure arr
       for d in cands do
-        let u := (← instantiateMVars d.type).consumeMData
-        unless u.isAppOfArity ``Heap.rep 7 && u.getArg! 0 == t.getArg! 0 do continue
+        let u := d.type
         -- a field may be written by its name or by its number
         unless ← withReducible (isDefEq (u.getArg! 6) y) do continue
         unless (← whnfField (u.getArg! 5)).getAppFn == x.getAppFn do continue
@@ -544,32 +629,41 @@ elab "pabsurd" : tactic => do
           s.restore
           let F := t.getArg! 1
           if F.hasExprMVar || F.isConstOf ``Locs.none then throw e
-          for d in ← getLCtx do
-            let u ← instantiateMVars d.type
-            if u.isAppOf ``Heap.rep && u.getArg! 0 == t.getArg! 0 && u.getArg! 1 == F then
-              let h ← Term.exprToSyntax (.fvar d.fvarId)
-              return ← evalTactic (← `(tactic| exact rep_weak (by prep) (Heap.rep.dom $h)))
+          if let some p ← findHasProof (t.getArg! 0) F then
+            let h ← Term.exprToSyntax p
+            return ← evalTactic (← `(tactic| exact rep_weak (by prep) $h))
           throw e
     | _ => pure ()
     throwError "prep: not known{indentExpr t}"
 
 /-- An argument of a refinement theorem. -/
-elab "parg" : tactic => do
+private def evalPargWith (ctx? : Option PfinCtx) : TacticM Unit := do
   let g ← getMainGoal
   let tc ← g.withContext do pure (← instantiateMVars (← g.getType)).consumeMData
   if tc.isAppOfArity ``Locs.Disj 2 && !(tc.getAppArgs.any (·.getAppFn.isMVar)) then
-    let ctx ← g.withContext getPfinCtx
-    if let some p ← g.withContext (ctx.sf.disj? (tc.getArg! 0) (tc.getArg! 1)) then
+    let ctx ← g.withContext (resolvePfinCtx ctx?)
+    let sf ← g.withContext ctx.getSF
+    if let some p ← g.withContext (sf.disj? (tc.getArg! 0) (tc.getArg! 1)) then
       g.assign p; replaceMainGoal []; return
     throwError "heap_disj: not known{indentExpr tc}"
   else if tc.isAppOf ``Heap.rep then
-    withPfinCtx fun _ => do evalTactic (← `(tactic| prep))
+    if let some ctx := ctx? then
+      if ← g.withContext (do lctxMatchesM ctx (← getLCtx)) then
+        if !tc.hasExprMVar then
+          if let some fv := ctx.exactMap[tc]? then
+            g.assign (.fvar fv); replaceMainGoal []; return
+        if let some p ← g.withContext (lookupRepFast ctx tc) then
+          g.assign p; replaceMainGoal []; return
+    evalTactic (← `(tactic| prep))
   else
-    let ctx ← g.withContext getPfinCtx
     if !tc.hasExprMVar then
-      if let some fv := ctx.exactMap[tc]? then
-        g.assign (.fvar fv); replaceMainGoal []; return
+      if let some ctx := ctx? then
+        if ← g.withContext (do lctxMatchesM ctx (← getLCtx)) then
+          if let some fv := ctx.exactMap[tc]? then
+            g.assign (.fvar fv); replaceMainGoal []; return
     evalTactic (← `(tactic| first | phyp | pdiv | pknow))
+
+elab "parg" : tactic => evalPargWith none
 
 theorem u8OfByte_inj {a b : UInt8} (h : Pion.StringBuilder.u8OfByte a = Pion.StringBuilder.u8OfByte b) : a = b := by
   have h' : a.toBitVec = b.toBitVec := congrArg Aeneas.Std.UScalar.bv h
@@ -841,7 +935,8 @@ private partial def evalPfinFast (ctx : PfinCtx) (g : MVarId) : TacticM Unit := 
     if t0.isAppOfArity ``And 2 then
       let [a, b] ← g.withContext (g.applyConst ``And.intro) | throwError "pfin: And.intro"
       evalPfinFast ctx a
-      evalPfinFast ctx b
+      let ctxB ← if ← lctxMVarsUnchanged ctx then pure ctx else b.withContext buildPfinCtx
+      evalPfinFast ctxB b
       return
   | some ``Exists =>
     if t0.isAppOfArity ``Exists 2 then
@@ -856,14 +951,16 @@ private partial def evalPfinFast (ctx : PfinCtx) (g : MVarId) : TacticM Unit := 
     if t0.isAppOfArity ``Heap.From 3 then
       let a := t0.getAppArgs
       if !(a.any (·.getAppFn.isMVar)) then
-        if let some p ← g.withContext (ctx.sf.from? a[0]! a[1]! a[2]!) then
+        let sf ← g.withContext ctx.getSF
+        if let some p ← g.withContext (sf.from? a[0]! a[1]! a[2]!) then
           g.assign p; return
         throwError "heap_from: not known{indentExpr t0}"
   | some ``Locs.Disj =>
     if t0.isAppOfArity ``Locs.Disj 2 then
       let a := t0.getAppArgs
       if !(a.any (·.getAppFn.isMVar)) then
-        if let some p ← g.withContext (ctx.sf.disj? a[0]! a[1]!) then
+        let sf ← g.withContext ctx.getSF
+        if let some p ← g.withContext (sf.disj? a[0]! a[1]!) then
           g.assign p; return
         throwError "heap_disj: not known{indentExpr t0}"
   | some ``Eq =>
@@ -903,8 +1000,8 @@ private partial def evalPfinFast (ctx : PfinCtx) (g : MVarId) : TacticM Unit := 
 @[tactic tacticPfin] def evalPfin : Tactic := fun _ => do
   let g ← getMainGoal
   let rest := (← getUnsolvedGoals).filter (· != g)
-  withPfinCtx fun ctx => do
-    evalPfinFast ctx g
+  let ctx ← g.withContext buildPfinCtx
+  evalPfinFast ctx g
   setGoals rest
 
 private structure RGoal where
@@ -2292,40 +2389,121 @@ elab "pstep" : tactic => do
           if `Px ++ c == c' && rx.getAppNumArgs == x.getAppNumArgs then
             let G := { G with m := m, r := r, all := mkAppN G.all.getAppFn ((G.all.getAppArgs.set! 5 r).set! 6 m) }
             if ← alignArgs g G x rx x.getAppNumArgs then return
-      let lType := (← getConstInfo l.raw.getId).type
-      let (n, isPlainCall) ← forallTelescope lType fun xs body => do
-        let exp ← xs.filterM fun x => return (← x.fvarId!.getDecl).binderInfo.isExplicit
+      let lName := l.raw.getId
+      let lType := (← getConstInfo lName).type
+      let isPlainCall ← forallTelescope lType fun _ body => do
         let b := body.consumeMData
-        let plain ← if b.isAppOfArity ``Refines 8 then
-            let α := b.getArg! 1
-            let β := b.getArg! 2
-            if α == β || (← withReducible (isDefEq α β)) then isPlain β else pure false
-          else pure false
-        return (exp.size, plain)
-      let arg ← `(term| (by parg))
-      let app ← `(term| $l:term $(Array.replicate n arg)*)
-      let app ← if n == 0 then `(term| $l:term) else pure app
+        if b.isAppOfArity ``Refines 8 then
+          let α := b.getArg! 1
+          let β := b.getArg! 2
+          if α == β || (← withReducible (isDefEq α β)) then isPlain β else pure false
+        else pure false
+      let synthInsts (mvs : Array Lean.Expr) (bis : Array BinderInfo) (requireAll : Bool) : TacticM Unit := do
+        for (mv, bi) in mvs.zip bis do
+          if bi.isInstImplicit then
+            let m := mv.mvarId!
+            if !(← m.isAssigned) then
+              let mt ← instantiateMVars (← m.getType)
+              if !mt.hasExprMVar then
+                if let some inst ← m.withContext (synthInstance? mt) then
+                  m.assign inst
+                else if requireAll then
+                  throwError "prefine: failed to synthesize instance{indentExpr mt}"
+              else if requireAll then
+                throwError "prefine: unresolved instance metavariable{indentExpr mt}"
+      let applyCall (useCallP useEqM : Bool) (ctx : PfinCtx) : TacticM Unit := do
+        let g ← getMainGoal
+        let callName := if useCallP then ``Refines.callP else ``Refines.call
+        let callConst ← mkConstWithFreshMVarLevels callName
+        let callTy ← g.withContext (inferType callConst)
+        let (cmvs, cbis, cBody) ← g.withContext (forallMetaTelescope callTy)
+        let hGoal := cmvs[cmvs.size - 2]!.mvarId!
+        let contGoal := cmvs[cmvs.size - 1]!.mvarId!
+        unless ← g.withContext (isDefEq (← g.getType) cBody) do
+          throwError "prefine: {callName} mismatch"
+        g.assign (mkAppN callConst cmvs)
+        let (subH, eqGoal?, eqMvs, eqBis) ← if useEqM then
+            let eqConst ← mkConstWithFreshMVarLevels ``Refines.eqM
+            let eqTy ← hGoal.withContext (inferType eqConst)
+            let (emvs, ebis, eBody) ← hGoal.withContext (forallMetaTelescope eqTy)
+            let sh := emvs[emvs.size - 2]!.mvarId!
+            let eg := emvs[emvs.size - 1]!.mvarId!
+            unless ← hGoal.withContext (isDefEq (← hGoal.getType) eBody) do
+              throwError "prefine: eqM mismatch"
+            hGoal.assign (mkAppN eqConst emvs)
+            pure (sh, some eg, emvs, ebis)
+          else pure (hGoal, none, #[], #[])
+        let lConst ← mkConstWithFreshMVarLevels lName
+        let lTy ← subH.withContext (inferType lConst)
+        let (mvs, bis, appTy) ← subH.withContext (forallMetaTelescope lTy)
+        let lApp := mkAppN lConst mvs
+        unless ← subH.withContext (isDefEq (← subH.getType) appTy) do
+          throwError "prefine: call type mismatch"
+        subH.assign lApp
+        synthInsts mvs bis false
+        synthInsts eqMvs eqBis false
+        synthInsts cmvs cbis false
+        for (mv, bi) in mvs.zip bis do
+          if bi.isExplicit then
+            let m := mv.mvarId!
+            if ← m.isAssigned then continue
+            setGoals [m]
+            evalPargWith (some ctx)
+            unless (← getGoals).isEmpty do
+              throwError "parg: unsolved goals"
+        synthInsts mvs bis true
+        synthInsts eqMvs eqBis true
+        synthInsts cmvs cbis true
+        if let some eg := eqGoal? then
+          if !(← eg.isAssigned) then
+            setGoals [eg]
+            evalTactic (← `(tactic| congr 1 <;> peq))
+            unless (← getGoals).isEmpty do
+              throwError "prefine: eqM unsolved"
+        for mv in mvs do
+          let m := mv.mvarId!
+          unless (← m.isAssigned) && !(← instantiateMVars mv).hasExprMVar do
+            throwError "prefine: unassigned call argument{indentExpr (← m.getType)}"
+        for i in [0:cmvs.size - 1] do
+          let mv := cmvs[i]!
+          let m := mv.mvarId!
+          unless (← m.isAssigned) && !(← instantiateMVars mv).hasExprMVar do
+            throwError "prefine: unassigned call parameter{indentExpr (← m.getType)}"
+        for i in [0:eqMvs.size] do
+          let mv := eqMvs[i]!
+          let m := mv.mvarId!
+          unless (← m.isAssigned) && !(← instantiateMVars mv).hasExprMVar do
+            throwError "prefine: unassigned eqM parameter{indentExpr (← m.getType)}"
+        setGoals [contGoal]
       let s ← saveState
       let mut why : Array String := #[]
-      let tries ← if isPlainCall then
-          pure [← `(tactic| refine Refines.callP $app ?_), ← `(tactic| refine Refines.call $app ?_),
-                ← `(tactic| refine Refines.callP (Refines.eqM $app (by congr 1 <;> peq)) ?_),
-                ← `(tactic| refine Refines.call (Refines.eqM $app (by congr 1 <;> peq)) ?_)]
+      let tries := if isPlainCall then
+          [(true, false), (false, false), (true, true), (false, true)]
         else
-          pure [← `(tactic| refine Refines.call $app ?_), ← `(tactic| refine Refines.callP $app ?_),
-                ← `(tactic| refine Refines.call (Refines.eqM $app (by congr 1 <;> peq)) ?_),
-                ← `(tactic| refine Refines.callP (Refines.eqM $app (by congr 1 <;> peq)) ?_)]
-      for t in tries do
+          [(false, false), (true, false), (false, true), (true, true)]
+      let callCtx ← (← getMainGoal).withContext buildPfinCtx
+      for (useCallP, useEqM) in tries do
         try
-          withPfinCtx fun _ => viaT t
+          let slow := prefine.slow.get (← getOptions); let t0 ← IO.monoMsNow
+          if slow then
+            IO.eprintln s!"    > applyCall {lName} callP={useCallP} eqM={useEqM}"
+          tryCatchRuntimeEx (do
+              applyCall useCallP useEqM callCtx
+              if slow then IO.eprintln s!"    < {(← IO.monoMsNow) - t0}ms, {(← getGoals).length} goals")
+            fun e => do
+              if slow then IO.eprintln s!"    < error {(← IO.monoMsNow) - t0}ms {((← e.toMessageData.toString).take 700).toString.replace "\n" " "}"
+              if e.isRuntime then
+                throwError "prefine: runtime exception ({e.toMessageData})"
+              throw e
           viaT (← `(tactic| all_goals pintros))
           viaT (← `(tactic| all_goals heap_step))
           return
         catch e =>
           s.restore
+          callCtx.sfRef.set none
           let m ← e.toMessageData.toString
           why := why.push (if m.length > 900 then (m.take 900).toString ++ " ..." else m)
-      throwError "prefine: no way to use {l.raw.getId}\n{"\n".intercalate (why.toList.map ("  @@ " ++ ·))}"
+      throwError "prefine: no way to use {lName}\n{"\n".intercalate (why.toList.map ("  @@ " ++ ·))}"
     throwError "prefine: cannot step{indentExpr x}"
   -- the end of a path inside a branch that others meet
   if m.isApp && m.getAppFn.isFVar then

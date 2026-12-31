@@ -43,6 +43,7 @@ BANNED_COMPILER_DEP_RE = re.compile(
 BANNED_RT_CLI_RE = re.compile(
     r"\b(?:pion_cli_getpid|pion_cli_next_seq|pion_cli_is_windows|pion_cli_uname_sm|pion_cli_linux_host_arch|pion_cli_sha256_file|pion_fs_lock|pion_fs_trylock|pion_fs_unlock|pion_fs_mkdir_excl)\b"
 )
+BANNED_LEAN_GLOBAL_IOREF_RE = re.compile(r"\binitialize\b.*\bIO\.Ref\b")
 
 # Build products must never be committed (e.g. the `<name>.obj` that
 # `zig cc -target *-windows-* -c x.c -o /dev/null` leaves in the working
@@ -1805,6 +1806,27 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                         f"[rt-layering] compiler-only CLI helper leaked into runtime/pion_rt.c:{idx}: {line.strip()}"
                     )
 
+    # 3b. Lean concurrency guard: no process-global `initialize ... IO.Ref` under `lean/`.
+    lean_dir = os.path.join(repo_root, "lean")
+    if os.path.isdir(lean_dir):
+        for dirpath, _dirnames, filenames in os.walk(lean_dir):
+            if ".lake" in dirpath.split(os.sep) or ".deps" in dirpath.split(os.sep):
+                continue
+            for fname in sorted(filenames):
+                if not fname.endswith(".lean"):
+                    continue
+                full = os.path.join(dirpath, fname)
+                rel = os.path.relpath(full, repo_root).replace(os.sep, "/")
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    for idx, line in enumerate(f, start=1):
+                        if line.lstrip().startswith("--"):
+                            continue
+                        if BANNED_LEAN_GLOBAL_IOREF_RE.search(line):
+                            errors.append(
+                                f"[lean-no-global-ioref] forbidden global IO.Ref initializer in "
+                                f"{rel}:{idx}: {line.strip()}"
+                            )
+
     # 4. Optional built artifact size checks (fail-closed if expected artifacts are missing).
     if out_dir:
         # The runtime is gated on its code + read-only data by
@@ -2679,6 +2701,26 @@ def run_self_test() -> int:
         import shutil
         for p in (os.path.join(tmp, "tests"), scripts_base, os.path.join(tmp, ".github")):
             shutil.rmtree(p)
+
+        # Case 20: [lean-no-global-ioref] forbids `initialize ... IO.Ref` under lean/,
+        # ignoring comments and local `IO.mkRef`.
+        lean_test_dir = os.path.join(tmp, "lean", "PionLean")
+        os.makedirs(lean_test_dir, exist_ok=True)
+        lean_test_f = os.path.join(lean_test_dir, "Synth.lean")
+        with open(lean_test_f, "w") as f:
+            f.write("-- initialize bad : IO.Ref Nat ← IO.mkRef 0\n")
+            f.write("def okLocal : IO (IO.Ref Nat) := IO.mkRef 0\n")
+        got_lean = [e for e in check_repo(tmp) if e.startswith("[lean-no-global-ioref]")]
+        if got_lean:
+            print(f"FAIL self-test: lean-no-global-ioref false positive: {got_lean}", file=sys.stderr)
+            return 1
+        with open(lean_test_f, "a") as f:
+            f.write("initialize badGlobal : IO.Ref Nat ← IO.mkRef 0\n")
+        got_lean = [e for e in check_repo(tmp) if e.startswith("[lean-no-global-ioref]")]
+        if len(got_lean) != 1 or "lean/PionLean/Synth.lean:3" not in got_lean[0]:
+            print(f"FAIL self-test: lean-no-global-ioref did not catch violation: {got_lean}", file=sys.stderr)
+            return 1
+        shutil.rmtree(os.path.join(tmp, "lean"))
 
     seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + slice_emit_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test() + ungated_new_files_self_test()
     if seam_errs:
