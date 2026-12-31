@@ -1257,9 +1257,9 @@ PION
 env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10a/app.bin" \
   "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10a" || { cat "$TMP_DIR/err10a" >&2; fail "tier2 cold failed"; }
 [ "$("$TMP_DIR/out10a/app.bin")" = "t2=7" ] || fail "tier2 cold wrong output"
-# The function alias must not be treated as a data-only chain.
+# The initializer reaches a function by its name.
 unit_recs_open "$CAS10"
-grep -q '^#cfalias K_FN|helper$' "$CAS10.recs"/*.sig || fail "missing callable alias"
+grep -q '^#init 4 K_FN|helper|$' "$CAS10.recs"/*.sig || fail "missing the name of the function"
 # Cold build writes lite .sig only (no .fsig yet).
 n_fsig10_cold=$(ls "$CAS10.recs"/*.fsig 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig10_cold" -eq 0 ] || fail "tier2 cold build eagerly wrote $n_fsig10_cold .fsig files"
@@ -1549,17 +1549,15 @@ env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" bu
 grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
 [ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
 unit_recs_open "$CAS9"
-grep -q '^#cfalias K_CHAIN|K_ALIAS$' "$CAS9.recs"/*.sig || fail "missing cross-unit alias"
-echo "  cross-unit data alias chain: first warm fsum HIT under demand verification"
-# Verify Tier-1 lite usig contract: fn-bearing .sig starts with #sig-lite without fn #fdep,
+grep -q '^#init 2 K_CHAIN|K_ALIAS|$' "$CAS9.recs"/*.sig || fail "missing the names of an initializer"
+echo "  constants that read others across units: first warm fsum HIT under verification"
+# Verify Tier-1 lite usig contract: fn-bearing .sig starts with #sig-lite, its fn rows without names,
 # and zero .fsig/.fsigh records are materialized on the fast path (even under verify).
 grep -q '^#sig-lite$' "$CAS9.recs"/*.sig || fail "fast-path package did not emit #sig-lite .sig"
-if grep -q '^#fdep main|' "$CAS9.recs"/*.sig; then
-  fail "fast-path package unexpectedly emitted eager fn #fdep in .sig"
-fi
+grep -q '^#init 0 main$' "$CAS9.recs"/*.sig || fail "fast-path package did not leave out the names in main"
 n_fsig9=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig9" -eq 0 ] || fail "fast-path package unexpectedly materialized $n_fsig9 .fsig/.fsigh files"
-# Signature edit followed by body edit on a package with a struct-literal const (#cfdef ...|?)
+# Signature edit followed by body edit on a package with a struct-literal const
 # must stay on Tier-1 (0 .fsig/.fsigh materialized) and pass PION_SIG_VERIFY_DEMAND=1.
 mkdir -p "$TMP_DIR/out9c" "$TMP_DIR/out9d"
 cat >> "$F9/main.pion" <<'PION'
@@ -1611,7 +1609,7 @@ env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" b
   "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 failed"; }
 grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 should run full planner"; }
 
-# Negative guard 2: indirect call (`pick@0`) and IIFE closure (`$cb_ci_*@0`) with ambiguous method body edit
+# Negative guard 2: indirect call and closure called in place, with a body edit that calls the method of another type
 # Must NEVER pre-record cold .fsum; editing pick's local receiver One -> Two must output 22 (not 0) and pass verify.
 F9A="$TMP_DIR/cold_fsum_ambig"
 CAS9A="$TMP_DIR/cas_cold_fsum_ambig"
@@ -1656,8 +1654,8 @@ env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" b
   "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a3" || { cat "$TMP_DIR/err9a3" >&2; fail "ambig verify build failed"; }
 [ "$("$TMP_DIR/out9a3/app.bin")" = "22:11" ] || fail "ambig verify output wrong"
 
-# Negative guard 3: an `equal` or `#into` function runs without being named, so the row of a const
-# with a call only says that one may (`run?:`). Its file has no const of its own.
+# Negative guard 3: an `equal` or `#into` function runs without being named, so a call in the initializer of
+# a const reaches it. Its file has no const of its own.
 for kind in equal into; do
   F9U="$TMP_DIR/cold_fsum_$kind"
   CAS9U="$TMP_DIR/cas_cold_fsum_$kind"

@@ -1422,7 +1422,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/extsimd_pkg_cas/run_e2e.sh" "$PIONC"  
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p132_mod_pow2_loop_break/run_e2e.sh" "$PIONC"  # shard 0
 # P32-A: relocatable zero-env toolchain, default ".", --help/--version, check --fix, doctor, cache/clean, remove, package-release.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32a_toolchain/run_e2e.sh" "$PIONC"  # shard 1
-# P121: Opt-Track T byte-identical cold frontend (#fmutlink dedup rows, checked ConstInitPlan reuse, call-free #cdep row replay, carried loop fingerprints; fan-out mut slots, const-init fast/fallback/cycle/type-error plans, 5 loop kinds with multi-pass fixed points + 64-pass fallback, QBE >64-copy parallel move, cold SSA + binary parity).
+# P121: constants whose initializers call functions through variables (fan-out mut slots, const-init calls / cycles / type errors, functions moved on by 5 loop kinds, QBE >64-copy parallel move; checked ConstInitPlan reuse, cold SSA + binary parity).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p121_frontend_cold_speed_opts/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/flat_array_tuples/run_e2e.sh" "$PIONC"  # shard 0
 # Wave L1-B: physical_equal, Double/Float is_inf/is_finite/is_nan, @builtin:Eq + structural ==/!=, pion.toml [targets].

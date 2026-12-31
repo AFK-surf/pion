@@ -6720,10 +6720,10 @@ test "j1.r3: default-arg #fdef, named closure body, fn alias, closure arity & ex
     #|pub fn main() -> Int { A }
   let mok_cr = check_source_files_full("mok", ["mok.pion"], [meth_ok_src])
   assert_true(mok_cr.diagnostics.length() == 0, check_result_to_json(mok_cr.diagnostics))
-  // Raw AST sig summary must flag const_has_ambiguous_method = true so hot CAS falls back to tc
+  // The rows of the file leave it open which `get` runs: a build that has only those checks the package.
   let pr_mok = parse_source("mok.pion", meth_ok_src)
   let sum_mok = summarize_file_sigs("mok", [emit_file_sig_entries(pr_mok.file)])
-  assert_eq(sum_mok.const_has_ambiguous_method, true)
+  assert_eq(sum_mok.const_open, true)
 
   // When X::get itself reads A, true cycle IS reported
   let meth_cyc_src =
@@ -10154,7 +10154,7 @@ test "j1.r20b ground-truth ctor_call & cslot_unknown write/method propagation" {
 
 ///|
 test "j1.r21 hot/cold ctor? fallback, Factory::V guard, SLetTuple payload_evals, extract_callable if/match & precise branch cslots" {
-  // 1. Opus hot/cold consistency: emit_file_sig_entries (no tc) flags `has_ambiguous_method` on custom enum ctors
+  // 1. An array in a payload is the same as outside
   let wrap_src =
     "enum W {\n  Wrap(Array[() -> Int])\n}\n" +
     "fn zero() -> Int { 0 }\n" +
@@ -10169,10 +10169,6 @@ test "j1.r21 hot/cold ctor? fallback, Factory::V guard, SLetTuple payload_evals,
     "let A : Int = go()\n" +
     "let B : Int = make_b()\n" +
     "pub fn main() -> Int { A }\n"
-  let p_wrap = parse_source("r21_wrap.pion", wrap_src)
-  assert_true(p_wrap.diagnostics.length() == 0, "parse r21_wrap")
-  let hot_plan = compute_const_init_plan_from_sigs([emit_file_sig_entries(p_wrap.file)])
-  assert_true(hot_plan.has_ambiguous_method, "hot path must flag ctor? fallback on Wrap(arr)")
   let r1_ok = check_source_files_full("r21_wrap_ok", ["r21_wrap_ok.pion"], [wrap_src])
   assert_true(r1_ok.diagnostics.length() == 0, check_result_to_json(r1_ok.diagnostics))
   assert_eq(r1_ok.tc.const_init_order[0], "B")
@@ -10460,7 +10456,7 @@ test "j1.r21 hot/cold ctor? fallback, Factory::V guard, SLetTuple payload_evals,
 
 ///|
 test "j1.r22 lowercase enum ctor?: fallback, Array::new fresh cslot, branch call-arg, extract_callable cond_depth & block SLetTuple/SGuard" {
-  // 1. Lowercase enum variants: `wrap(arr)`, `Box::wrap(arr)`, `FWrap::wrap(read_b)` trigger hot-path `has_ambiguous_method`
+  // 1. Lowercase enum variants: `wrap(arr)`, `Box::wrap(arr)`, `FWrap::wrap(read_b)`
   let lwrap_src =
     "enum Box {\n  wrap(Array[() -> Int])\n}\n" +
     "fn zero() -> Int { 0 }\n" +
@@ -10481,10 +10477,6 @@ test "j1.r22 lowercase enum ctor?: fallback, Array::new fresh cslot, branch call
     "let A : Int = go1() + go2()\n" +
     "let B : Int = make_b()\n" +
     "pub fn main() -> Int { A }\n"
-  let p_lw = parse_source("r22_lwrap.pion", lwrap_src)
-  assert_true(p_lw.diagnostics.length() == 0, "parse r22_lwrap")
-  let lw_plan = compute_const_init_plan_from_sigs([emit_file_sig_entries(p_lw.file)])
-  assert_true(lw_plan.has_ambiguous_method, "hot path must flag lowercase enum variant wrap")
   let r1_ok = check_source_files_full("r22_lwrap_ok", ["r22_lwrap_ok.pion"], [lwrap_src])
   assert_true(r1_ok.diagnostics.length() == 0, check_result_to_json(r1_ok.diagnostics))
   assert_eq(r1_ok.tc.const_init_order[0], "B")
@@ -10501,10 +10493,6 @@ test "j1.r22 lowercase enum ctor?: fallback, Array::new fresh cslot, branch call
     "let A : Int = go()\n" +
     "let B : Int = make_b()\n" +
     "pub fn main() -> Int { A }\n"
-  let p_lfw = parse_source("r22_lfwrap.pion", lfwrap_src)
-  assert_true(p_lfw.diagnostics.length() == 0, "parse r22_lfwrap")
-  let lfw_plan = compute_const_init_plan_from_sigs([emit_file_sig_entries(p_lfw.file)])
-  assert_true(lfw_plan.has_ambiguous_method, "hot path must flag FWrap::wrap")
   let r1b_ok = check_source_files_full("r22_lfwrap_ok", ["r22_lfwrap_ok.pion"], [lfwrap_src])
   assert_true(r1b_ok.diagnostics.length() == 0, check_result_to_json(r1b_ok.diagnostics))
   assert_eq(r1b_ok.tc.const_init_order[0], "B")
@@ -10733,26 +10721,8 @@ test "j1.r22 lowercase enum ctor?: fallback, Array::new fresh cslot, branch call
 }
 
 ///|
-fn assert_j1_cold_hot_parity(tag : String, src : String) -> CheckedPackage {
-  let cr = check_source_files_full(tag, [tag + ".pion"], [src])
-  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  let pr = parse_source(tag + ".pion", src)
-  assert_true(pr.diagnostics.length() == 0, "parse " + tag)
-  let hot = compute_const_init_plan_from_sigs([emit_file_sig_entries(pr.file)])
-  let cold = compute_const_init_plan_from_sigs([
-    emit_file_sig_entries_resolved(pr.file, cr.tc.resolved_method_calls),
-  ])
-  if !hot.has_ambiguous_method && !hot.has_cycle {
-    assert_eq(hot.order.length(), cold.order.length())
-    let mut i = 0
-    while i < hot.order.length() {
-      assert_eq(hot.order[i], cold.order[i])
-      i = i + 1
-    }
-    assert_eq(hot.plan_hash, cold.plan_hash)
-  }
-  cr
-}
+/// The package has no reports, and the rows of its file say the same of its constants as its check (`init_checked`).
+fn assert_j1_cold_hot_parity(tag : String, src : String) -> CheckedPackage { assert_j1_cold_hot_parity_files(tag, [tag + ".pion"], [src]) }
 
 ///|
 test "j1.r23 hot/cold push & Option/Result parity, eval_let cond_depth & Array/FixedArray::make" {
@@ -10760,7 +10730,7 @@ test "j1.r23 hot/cold push & Option/Result parity, eval_let cond_depth & Array/F
   let r1 = assert_j1_cold_hot_parity(
     "r23_push_parity",
     "fn read_b() -> Int { B }\n" +
-    "fn make_b() -> Int { 11 }\n" +
+    "fn make_b() -> Int { A + 11 }\n" +
     "fn go() -> Int {\n" +
     "  let arr : Array[() -> Int] = Array::new()\n" +
     "  arr.push(read_b)\n" +
@@ -10827,7 +10797,7 @@ test "j1.r23 hot/cold push & Option/Result parity, eval_let cond_depth & Array/F
   let r3_opt = assert_j1_cold_hot_parity(
     "r23_opt_some_parity",
     "fn read_b() -> Int { B }\n" +
-    "fn make_b() -> Int { 29 }\n" +
+    "fn make_b() -> Int { A + 29 }\n" +
     "fn go() -> Int { let _o = Option::Some(read_b); 0 }\n" +
     "let A : Int = go()\n" +
     "let B : Int = make_b()\n" +
@@ -10839,7 +10809,7 @@ test "j1.r23 hot/cold push & Option/Result parity, eval_let cond_depth & Array/F
   let r3_ok = assert_j1_cold_hot_parity(
     "r23_res_ok_parity",
     "fn read_b() -> Int { B }\n" +
-    "fn make_b() -> Int { 31 }\n" +
+    "fn make_b() -> Int { A + 31 }\n" +
     "fn go() -> Int { let _r : Result[() -> Int, Int] = Result::Ok(read_b); 0 }\n" +
     "let A : Int = go()\n" +
     "let B : Int = make_b()\n" +
@@ -10851,7 +10821,7 @@ test "j1.r23 hot/cold push & Option/Result parity, eval_let cond_depth & Array/F
   let r3_err = assert_j1_cold_hot_parity(
     "r23_res_err_parity",
     "fn read_b() -> Int { B }\n" +
-    "fn make_b() -> Int { 37 }\n" +
+    "fn make_b() -> Int { A + 37 }\n" +
     "fn go() -> Int { let _r : Result[Int, () -> Int] = Result::Err(read_b); 0 }\n" +
     "let A : Int = go()\n" +
     "let B : Int = make_b()\n" +
@@ -11098,7 +11068,7 @@ test "j1.r24 struct fn field push parity, direct Array/FixedArray::make index & 
     "r24_parity_r22_local_ctor",
     "enum LocalWrap { Mk(() -> Int) }\n" +
     "fn read_b() -> Int { B }\n" +
-    "fn make_b() -> Int { 71 }\n" +
+    "fn make_b() -> Int { A + 71 }\n" +
     "fn go() -> Int { let _w = LocalWrap::Mk(read_b); 0 }\n" +
     "let A : Int = go()\n" +
     "let B : Int = make_b()\n" +
@@ -11277,34 +11247,9 @@ test "j1.r24b struct fn field shadowing unrelated method & 0-arg holder.run() / 
 }
 
 ///|
-fn assert_j1_cold_hot_parity_files(
-  tag : String,
-  fnames : Array[String],
-  srcs : Array[String],
-) -> CheckedPackage {
-  let cr = check_source_files_full(tag, fnames, srcs)
+fn assert_j1_cold_hot_parity_files(tag : String, fnames : Array[String], srcs : Array[String]) -> CheckedPackage {
+  let cr = init_checked(tag, fnames, srcs)
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  let hot_sigs : Array[String] = []
-  let cold_sigs : Array[String] = []
-  let mut i = 0
-  while i < fnames.length() {
-    let pr = parse_source(fnames[i], srcs[i])
-    assert_true(pr.diagnostics.length() == 0, "parse " + fnames[i])
-    hot_sigs.push(emit_file_sig_entries(pr.file))
-    cold_sigs.push(emit_file_sig_entries_resolved(pr.file, cr.tc.resolved_method_calls))
-    i = i + 1
-  }
-  let hot = compute_const_init_plan_from_sigs(hot_sigs)
-  let cold = compute_const_init_plan_from_sigs(cold_sigs)
-  if !hot.has_ambiguous_method && !hot.has_cycle {
-    assert_eq(hot.order.length(), cold.order.length())
-    let mut k = 0
-    while k < hot.order.length() {
-      assert_eq(hot.order[k], cold.order[k])
-      k = k + 1
-    }
-    assert_eq(hot.plan_hash, cold.plan_hash)
-  }
   cr
 }
 
@@ -13670,7 +13615,7 @@ test "j1.r40 cross-pkg default_expr calling private dyn Trait methods with quali
 
 ///|
 test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
-  // Case 1: shadowed local `let B = f; B()` with no method calls -> untyped flags ambig, typed keeps order ["A", "B"]
+  // Case 1: shadowed local `let B = f; B()` with no method calls -> order ["A", "B"]
   let c1 = check_source_files_full(
     "r56_c1",
     ["main.pion"],
@@ -13678,20 +13623,18 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
       "fn f0() -> Int { 1 }\n" +
       "fn go(f : () -> Int) -> Int { let B = f; B() }\n" +
       "let A : Int = go(f0)\n" +
-      "let B : Int = f0()\n" +
+      "let B : Int = A + f0()\n" +
       "pub fn main() -> Int { A + B }\n",
     ],
   )
   assert_true(c1.diagnostics.length() == 0, check_result_to_json(c1.diagnostics))
-  let p1_untyped = compute_const_init_plan_from_pkg(c1.pkg)
-  let p1_typed = compute_const_init_plan_from_pkg_tc(c1.pkg, c1.tc)
-  assert_true(p1_untyped.has_ambiguous_method, "c1 untyped must flag has_ambiguous_method via call?:")
+  let p1_typed = init_order_plan(c1.pkg, c1.tc)
   assert_true(
     !p1_typed.has_cycle && p1_typed.order.length() == 2 && p1_typed.order[0] == "A" && p1_typed.order[1] == "B",
     "c1 typed order must be [A, B]",
   )
 
-  // Case 2: shadowed enum ctor `let Hit = f; let _ = Hit(7); 0` (generic T) -> untyped flags ambig, typed keeps order ["A", "B"]
+  // Case 2: shadowed enum ctor `let Hit = f; let _ = Hit(7); 0` (generic T) -> order ["A", "B"]
   let c2 = check_source_files_full(
     "r56_c2",
     ["main.pion"],
@@ -13700,20 +13643,18 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
       "fn read_b(x : Int) -> Int { B + x }\n" +
       "fn go[T](f : T) -> Int { let Hit = f; let _ = Hit; let _ = Hit(7); 0 }\n" +
       "let A : Int = go(read_b)\n" +
-      "let B : Int = 1\n" +
+      "let B : Int = A + 1\n" +
       "pub fn main() -> Int { A + B }\n",
     ],
   )
   assert_true(c2.diagnostics.length() == 0, check_result_to_json(c2.diagnostics))
-  let p2_untyped = compute_const_init_plan_from_pkg(c2.pkg)
-  let p2_typed = compute_const_init_plan_from_pkg_tc(c2.pkg, c2.tc)
-  assert_true(p2_untyped.has_ambiguous_method, "c2 untyped must flag has_ambiguous_method via call?:")
+  let p2_typed = init_order_plan(c2.pkg, c2.tc)
   assert_true(
     !p2_typed.has_cycle && p2_typed.order.length() == 2 && p2_typed.order[0] == "A" && p2_typed.order[1] == "B",
     "c2 typed order must be [A, B]",
   )
 
-  // Case 3: shadowed builtin `let ignore = f; ignore(7); 0` (generic T) -> untyped flags ambig, typed has no false cycle & order ["A"]
+  // Case 3: shadowed builtin `let ignore = f; ignore(7); 0` (generic T) -> no false cycle & order ["A"]
   let c3 = check_source_files_full(
     "r56_c3",
     ["main.pion"],
@@ -13725,9 +13666,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
     ],
   )
   assert_true(c3.diagnostics.length() == 0, check_result_to_json(c3.diagnostics))
-  let p3_untyped = compute_const_init_plan_from_pkg(c3.pkg)
-  let p3_typed = compute_const_init_plan_from_pkg_tc(c3.pkg, c3.tc)
-  assert_true(p3_untyped.has_ambiguous_method, "c3 untyped must flag has_ambiguous_method via call?:")
+  let p3_typed = init_order_plan(c3.pkg, c3.tc)
   assert_true(
     !p3_typed.has_cycle && p3_typed.order.length() == 1 && p3_typed.order[0] == "A",
     "c3 typed must have no false cycle and order [A]",
@@ -13745,9 +13684,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
     ],
   )
   assert_true(c4.diagnostics.length() == 0, check_result_to_json(c4.diagnostics))
-  let p4_untyped = compute_const_init_plan_from_pkg(c4.pkg)
-  let p4_typed = compute_const_init_plan_from_pkg_tc(c4.pkg, c4.tc)
-  assert_true(p4_untyped.has_ambiguous_method, "c4 untyped must flag has_ambiguous_method via call?:")
+  let p4_typed = init_order_plan(c4.pkg, c4.tc)
   assert_true(
     !p4_typed.has_cycle && p4_typed.order.length() == 1 && p4_typed.order[0] == "A",
     "c4 typed must have no false cycle and order [A]",
@@ -13762,14 +13699,12 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
       "fn read_b(x : Int) -> Int { B + x }\n" +
       "fn go(f : (Int) -> Int) -> Int { let Hit = Some(f); let _ = Hit(7); 0 }\n" +
       "let A : Int = go(read_b)\n" +
-      "let B : Int = 1\n" +
+      "let B : Int = A + 1\n" +
       "pub fn main() -> Int { A + B }\n",
     ],
   )
   assert_true(c5.diagnostics.length() == 0, check_result_to_json(c5.diagnostics))
-  let p5_untyped = compute_const_init_plan_from_pkg(c5.pkg)
-  let p5_typed = compute_const_init_plan_from_pkg_tc(c5.pkg, c5.tc)
-  assert_true(p5_untyped.has_ambiguous_method, "c5 untyped must flag has_ambiguous_method via call?:")
+  let p5_typed = init_order_plan(c5.pkg, c5.tc)
   assert_true(
     !p5_typed.has_cycle && p5_typed.order.length() == 2 && p5_typed.order[0] == "A" && p5_typed.order[1] == "B",
     "c5 typed order must be [A, B]",
@@ -13790,7 +13725,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
       "pub fn main() -> Int { A }\n",
     ],
   )
-  let p6_typed = compute_const_init_plan_from_pkg_tc(c6.pkg, c6.tc)
+  let p6_typed = init_order_plan(c6.pkg, c6.tc)
   assert_true(p6_typed.has_cycle, "c6 typed must detect const cycle when unpacked closure is called")
   let c6_json = check_result_to_json(c6.diagnostics)
   assert_true(c6_json.contains("E_CONST_CYCLE"), "c6 must emit E_CONST_CYCLE: " + c6_json)
@@ -13807,9 +13742,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
     ],
   )
   assert_true(c7.diagnostics.length() == 0, check_result_to_json(c7.diagnostics))
-  let p7_untyped = compute_const_init_plan_from_pkg(c7.pkg)
-  let p7_typed = compute_const_init_plan_from_pkg_tc(c7.pkg, c7.tc)
-  assert_true(p7_untyped.has_ambiguous_method, "c7 untyped must flag has_ambiguous_method via call?:")
+  let p7_typed = init_order_plan(c7.pkg, c7.tc)
   assert_true(
     !p7_typed.has_cycle && p7_typed.order.length() == 1 && p7_typed.order[0] == "A",
     "c7 typed must have no false cycle and order [A]",
@@ -13827,9 +13760,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
     ],
   )
   assert_true(c8.diagnostics.length() == 0, check_result_to_json(c8.diagnostics))
-  let p8_untyped = compute_const_init_plan_from_pkg(c8.pkg)
-  let p8_typed = compute_const_init_plan_from_pkg_tc(c8.pkg, c8.tc)
-  assert_true(p8_untyped.has_ambiguous_method, "c8 untyped must flag has_ambiguous_method via call?:")
+  let p8_typed = init_order_plan(c8.pkg, c8.tc)
   assert_true(
     !p8_typed.has_cycle && p8_typed.order.length() == 1 && p8_typed.order[0] == "A",
     "c8 typed must have no false cycle and order [A]",
@@ -13846,7 +13777,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
       "pub fn main() -> Int { A }\n",
     ],
   )
-  let p9a_typed = compute_const_init_plan_from_pkg_tc(c9a.pkg, c9a.tc)
+  let p9a_typed = init_order_plan(c9a.pkg, c9a.tc)
   assert_true(p9a_typed.has_cycle, "c9a typed must detect const cycle for Some(f(7))")
   let c9a_json = check_result_to_json(c9a.diagnostics)
   assert_true(c9a_json.contains("E_CONST_CYCLE"), "c9a must emit E_CONST_CYCLE: " + c9a_json)
@@ -13866,7 +13797,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
       "pub fn main() -> Int { A }\n",
     ],
   )
-  let p9b_typed = compute_const_init_plan_from_pkg_tc(c9b.pkg, c9b.tc)
+  let p9b_typed = init_order_plan(c9b.pkg, c9b.tc)
   assert_true(p9b_typed.has_cycle, "c9b typed must detect const cycle for unpacked .Some(move f)")
   let c9b_json = check_result_to_json(c9b.diagnostics)
   assert_true(c9b_json.contains("E_CONST_CYCLE"), "c9b must emit E_CONST_CYCLE: " + c9b_json)
@@ -13882,7 +13813,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
       "pub fn main() -> Int { A }\n",
     ],
   )
-  let p10_typed = compute_const_init_plan_from_pkg_tc(c10.pkg, c10.tc)
+  let p10_typed = init_order_plan(c10.pkg, c10.tc)
   assert_true(p10_typed.has_cycle, "c10 typed must detect const cycle for escaping Some(f)")
   let c10_json = check_result_to_json(c10.diagnostics)
   assert_true(c10_json.contains("E_CONST_CYCLE"), "c10 must emit E_CONST_CYCLE: " + c10_json)
@@ -13898,7 +13829,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
       "pub fn main() -> Int { A }\n",
     ],
   )
-  let p11a_typed = compute_const_init_plan_from_pkg_tc(c11a.pkg, c11a.tc)
+  let p11a_typed = init_order_plan(c11a.pkg, c11a.tc)
   assert_true(p11a_typed.has_cycle, "c11a typed must detect const cycle for const_opt_closure")
   let c11a_json = check_result_to_json(c11a.diagnostics)
   assert_true(c11a_json.contains("E_CONST_CYCLE"), "c11a must emit E_CONST_CYCLE: " + c11a_json)
@@ -13915,7 +13846,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
     ],
   )
   assert_true(c11b.diagnostics.length() == 0, check_result_to_json(c11b.diagnostics))
-  let p11b_typed = compute_const_init_plan_from_pkg_tc(c11b.pkg, c11b.tc)
+  let p11b_typed = init_order_plan(c11b.pkg, c11b.tc)
   assert_true(!p11b_typed.has_cycle, "c11b typed must not report false cycle when HC payload is not called")
 
   // Case 12 (R61): package-level `let Some : (Int) -> Int = read_b` shadowing builtin Some ctor (no method calls)
@@ -13932,9 +13863,7 @@ test "j1.r56: call?: ambig & tc_nonlocal_builtin (no method calls)" {
     ],
   )
   assert_true(c12.diagnostics.length() == 0, check_result_to_json(c12.diagnostics))
-  let p12_untyped = compute_const_init_plan_from_pkg(c12.pkg)
-  let p12_typed = compute_const_init_plan_from_pkg_tc(c12.pkg, c12.tc)
-  assert_true(p12_untyped.has_ambiguous_method, "c12 untyped must flag has_ambiguous_method via ctor?:Some")
+  let p12_typed = init_order_plan(c12.pkg, c12.tc)
   assert_true(!p12_typed.has_cycle, "c12 typed must not report false cycle")
   let mut idx_a12 = -1
   let mut idx_b12 = -1
@@ -14035,7 +13964,7 @@ test "wave_l1a: A1 constant patterns, fail-closed, exhaustiveness, stub roundtri
   let stub_recheck = check_source_files_with_imports("stub_a1", ["stub_a1.pionstub"], [stub_txt], [], true)
   assert_true(stub_recheck.diagnostics.length() == 0, check_result_to_json(stub_recheck.diagnostics))
 
-  // 5. Hot-path precision: bare unit enum variants with NO same-named const must NOT trigger has_ambiguous_method
+  // 5. Variants without a constant of that name: no types are needed for the order
   let prec_cr = check_source_files_full(
     "l1a_a1_prec",
     ["main.pion"],
@@ -14047,8 +13976,7 @@ test "wave_l1a: A1 constant patterns, fail-closed, exhaustiveness, stub roundtri
     ],
   )
   assert_true(prec_cr.diagnostics.length() == 0, check_result_to_json(prec_cr.diagnostics))
-  let prec_plan = compute_const_init_plan_from_pkg(prec_cr.pkg)
-  assert_true(!prec_plan.has_ambiguous_method, "bare unit enum variants must not trigger hot-path fallback")
+  assert_eq(prec_cr.tc.const_init_by, INIT_BY_NAMES)
 
   // 6. E_CONST_CYCLE through match constant pattern
   let cyc_cr = check_source_files_full(
@@ -15916,69 +15844,29 @@ fn ott_strs_eq(a : Array[String], b : Array[String]) -> Bool {
 }
 
 ///|
-fn ott_plan_eq(a : ConstInitPlan, b : ConstInitPlan) -> Bool {
-  ott_strs_eq(a.order, b.order) &&
-  a.has_cycle == b.has_cycle &&
-  ott_strs_eq(a.cycle_path, b.cycle_path) &&
-  a.plan_hash == b.plan_hash &&
-  a.has_ambiguous_method == b.has_ambiguous_method
-}
+fn ott_plan_str(p : ConstInitPlan) -> String { "order=" + p.order.join(",") + " path=" + p.cycle_path.join(",") + " hash=" + p.plan_hash }
 
 ///|
-fn ott_plan_str(p : ConstInitPlan) -> String {
-  "order=" + join_strs(p.order, ",") + " cycle=" + p.has_cycle.to_string() +
-  " path=" + join_strs(p.cycle_path, ",") + " hash=" + p.plan_hash +
-  " ambig=" + p.has_ambiguous_method.to_string()
-}
-
-///|
-fn ott_resolved_sigs(c : CheckedPackage) -> Array[String] {
-  let sigs : Array[String] = []
-  let mut fi = 0
-  while fi < c.pkg.files.length() {
-    sigs.push(emit_file_sig_entries_resolved(c.pkg.files[fi], c.tc.resolved_method_calls))
-    fi = fi + 1
-  }
-  sigs
-}
-
-///|
-fn ott_takes_rows(sigs : Array[String]) -> Bool {
-  sig_const_rows_without_calls(sigs).is_some()
-}
-
-///|
-/// Checks one package: `compute_const_init_plan_from_pkg_tc` (fast `#cdep` rows
-/// or fallback) must equal the full planner over every resolved summary line.
+/// The order of the constants of a package, and what it rests on (`INIT_BY_CONSTS` and those after it).
 fn ott_check_case(
   name : String,
   paths : Array[String],
   sources : Array[String],
-  want_rows : Bool,
+  want_by : Int,
   want_order : Array[String],
   want_codes : Array[String],
 ) -> Unit {
-  let c = check_source_files_full(name, paths, sources)
+  let c = init_checked(name, paths, sources)
   let json = check_result_to_json(c.diagnostics)
-  if want_codes.length() == 0 {
-    assert_true(c.diagnostics.length() == 0, name + ": " + json)
-  }
-  let mut wi = 0
-  while wi < want_codes.length() {
-    assert_true(json.contains(want_codes[wi]), name + " must report " + want_codes[wi] + ": " + json)
-    wi = wi + 1
-  }
-  let sigs = ott_resolved_sigs(c)
-  assert_true(ott_takes_rows(sigs) == want_rows, name + ": #cdep fast path taken != " + want_rows.to_string())
-  let got = compute_const_init_plan_from_pkg_tc(c.pkg, c.tc)
-  let full = compute_const_init_plan_from_sigs(sigs)
-  assert_true(ott_plan_eq(got, full), name + ": " + ott_plan_str(got) + " vs full " + ott_plan_str(full))
-  assert_true(ott_strs_eq(got.order, want_order), name + ": order " + join_strs(got.order, ","))
+  assert_true(want_codes.length() > 0 || c.diagnostics.length() == 0, name + ": " + json)
+  for code in want_codes { assert_true(json.contains(code), name + " must report " + code + ": " + json) }
+  assert_eq(name + " " + c.tc.const_init_by.to_string(), name + " " + want_by.to_string())
+  assert_eq(name + " " + c.tc.const_init_order.join(","), name + " " + want_order.join(","))
 }
 
 ///|
-test "opt_t: front_const_rows fast #cdep rows == full planner (order, cycle, hash, ambiguity)" {
-  // Pure direct constant reads across two files: fast path, Kahn tie break by source index.
+test "opt_t: what the order of the constants rests on (order, cycle, other reports)" {
+  // Pure direct constant reads across two files: no function is looked at, and the order of the source decides where there is a choice.
   ott_check_case(
     "ott_direct",
     ["a.pion", "b.pion"],
@@ -15986,58 +15874,58 @@ test "opt_t: front_const_rows fast #cdep rows == full planner (order, cycle, has
       "let A : Int = B + C\nlet C : Int = B * 2\npub fn main() -> Int { A }\n",
       "let B : Int = 1\nlet D : Int = A - C\n",
     ],
-    true,
+    INIT_BY_CONSTS,
     ["B", "C", "A", "D"],
     [],
   )
-  // A call in an initializer: fallback, the callee's read of B orders B first.
+  // A call in an initializer: what the callee names of B orders B first.
   ott_check_case(
     "ott_call",
     ["main.pion"],
     ["fn f() -> Int { B }\nlet A : Int = f()\nlet B : Int = 2\npub fn main() -> Int { A }\n"],
-    false,
+    INIT_BY_NAMES,
     ["B", "A"],
     [],
   )
-  // Non-ASCII string literals never reach #cdep rows (identifiers are ASCII).
+  // Non-ASCII string literals are no names (identifiers are ASCII).
   ott_check_case(
     "ott_utf8",
     ["main.pion"],
     ["let S : String = \"h\u{e9}llo\" + T\nlet T : String = \"\u{fc}\u{4e2d}\"\npub fn main() -> Int { S.length() }\n"],
-    true,
+    INIT_BY_CONSTS,
     ["T", "S"],
     [],
   )
-  // Direct cycle: fast path, same E_CONST_CYCLE path.
+  // A circle by names is looked at with types.
   ott_check_case(
     "ott_cycle_direct",
     ["main.pion"],
     ["let A : Int = B + 1\nlet B : Int = A + 1\npub fn main() -> Int { 0 }\n"],
-    true,
+    INIT_BY_TYPES,
     ["A", "B"],
     ["E_CONST_CYCLE"],
   )
-  // Cross-file cycle through a function: fallback.
+  // One through a function of another file.
   ott_check_case(
     "ott_cycle_call",
     ["a.pion", "b.pion"],
     ["let A : Int = g()\npub fn main() -> Int { 0 }\n", "fn g() -> Int { B }\nlet B : Int = A\n"],
-    false,
+    INIT_BY_TYPES,
     ["A", "B"],
     ["E_CONST_CYCLE"],
   )
   // No constants at all.
-  ott_check_case("ott_none", ["main.pion"], ["pub fn main() -> Int { 0 }\n"], true, [], [])
+  ott_check_case("ott_none", ["main.pion"], ["pub fn main() -> Int { 0 }\n"], INIT_BY_CONSTS, [], [])
   // A type error next to the constant plan: diagnostics keep both.
   ott_check_case(
     "ott_type_error",
     ["main.pion"],
     ["let A : Int = B\nlet B : Int = \"x\"\npub fn main() -> Int { A }\n"],
-    true,
+    INIT_BY_CONSTS,
     ["B", "A"],
     ["E_TYPE_MISMATCH"],
   )
-  // `call?:` ambiguity is a call descriptor: fallback keeps has_ambiguous_method decisions.
+  // A local function alias that shares a plain constant's name does not order that constant first.
   ott_check_case(
     "ott_ambig",
     ["main.pion"],
@@ -16048,40 +15936,10 @@ test "opt_t: front_const_rows fast #cdep rows == full planner (order, cycle, has
       "let B : Int = f0()\n" +
       "pub fn main() -> Int { A + B }\n",
     ],
-    false,
+    INIT_BY_NAMES,
     ["A", "B"],
     [],
   )
-}
-
-///|
-test "opt_t: front_const_rows row filter shapes and first-record semantics" {
-  // Accepted: only #cdep rows survive, in order; the planner keeps the first A (file 1).
-  let sigs = [
-    "fn f() -> Int\n#cdep A|B,X|\n#fdep f|A|\nstruct S { a : Int }\n",
-    "#cdep B||\n#cdep A|Z|\n#cdep Z|A|\n",
-  ]
-  let rows = match sig_const_rows_without_calls(sigs) {
-    Some(r) => r
-    None => abort("rows must be accepted")
-  }
-  assert_true(ott_strs_eq(rows, ["#cdep A|B,X|", "#cdep B||", "#cdep A|Z|", "#cdep Z|A|"]), join_strs(rows, ";"))
-  let fast = compute_const_init_plan_from_sigs(rows)
-  let full = compute_const_init_plan_from_sigs(sigs)
-  assert_true(ott_plan_eq(fast, full), ott_plan_str(fast) + " vs " + ott_plan_str(full))
-  assert_true(ott_strs_eq(fast.order, ["B", "A", "Z"]), ott_plan_str(fast))
-  // Rejected shapes fall back to the full planner.
-  assert_true(!ott_takes_rows(["#cdep A|B|f\n"]), "call column")
-  assert_true(!ott_takes_rows(["#cdep A|B,C|f,g\n#cdep B||\n"]), "calls")
-  assert_true(!ott_takes_rows(["#cdep B||\n#cdep A|B\n"]), "missing second separator")
-  assert_true(!ott_takes_rows(["#cdep |B|\n"]), "empty name")
-  assert_true(!ott_takes_rows(["#cdep A\n"]), "no separator")
-  assert_true(!ott_takes_rows(["#cdep A|B||\n"]), "extra separator")
-  assert_true(!ott_takes_rows(["#cdep \u{c4}|B|\n"]), "non-ASCII name")
-  assert_true(!ott_takes_rows(["#cdep A|B\u{0D}|\n"]), "control byte")
-  // No rows / no constants: accepted with zero rows, empty plan either way.
-  let empty = compute_const_init_plan_from_sigs(["fn f() -> Int\n"])
-  assert_true(ott_takes_rows(["fn f() -> Int\n"]) && empty.plan_hash == "" && empty.order.length() == 0, ott_plan_str(empty))
 }
 
 ///|
@@ -16092,7 +15950,7 @@ test "opt_t: front_plan_once cold preparation reuses the checked plan" {
     Ok(p) => p
     Err(e) => abort(e)
   }
-  let again = compute_const_init_plan_from_pkg_tc(prep.pkg, prep.tc)
+  let again = init_order_plan(prep.pkg, prep.tc)
   assert_true(ott_strs_eq(prep.const_init_order, again.order), join_strs(prep.const_init_order, ","))
   assert_true(ott_strs_eq(prep.const_init_order, ["C", "B", "A"]), join_strs(prep.const_init_order, ","))
   let sig0 = emit_file_sig_entries(prep.pkg.files[0])
@@ -16105,10 +15963,10 @@ test "opt_t: front_plan_once cold preparation reuses the checked plan" {
     Ok(p) => p
     Err(e) => abort(e)
   }
-  let again0 = compute_const_init_plan_from_pkg_tc(prep0.pkg, prep0.tc)
+  let again0 = init_order_plan(prep0.pkg, prep0.tc)
   assert_true(
     again0.order.length() == 0 && !again0.has_cycle && again0.cycle_path.length() == 0 &&
-    again0.plan_hash == "" && !again0.has_ambiguous_method && prep0.const_init_order.length() == 0,
+    again0.plan_hash == "" && prep0.const_init_order.length() == 0,
     ott_plan_str(again0),
   )
   let summary0 = summarize_file_sigs("ott_prep_none", [emit_file_sig_entries(prep0.pkg.files[0])])
@@ -16120,10 +15978,7 @@ test "opt_t: front_plan_once cold preparation reuses the checked plan" {
   let _ = check_package_with_imports_mapped_plan(nc_pkg, [], [], [], [], false, false, Some(rec_full))
   assert_true(rec_full.length() == 1, "full check records " + rec_full.length().to_string() + " plans")
   let c_nc = check_source_files_full("ott_rec_none", ["main.pion"], [nc])
-  assert_true(
-    ott_plan_eq(rec_full[0], compute_const_init_plan_from_pkg_tc(c_nc.pkg, c_nc.tc)),
-    ott_plan_str(rec_full[0]),
-  )
+  assert_eq(ott_plan_str(rec_full[0]), ott_plan_str(init_order_plan(c_nc.pkg, c_nc.tc)))
   let sel_pkg = Package::{ name: "ott_rec_sel", files: [parse_source("main.pion", nc).file] }
   let rec_sel : Array[ConstInitPlan] = []
   let _ = check_package_with_imports_mapped_plan(sel_pkg, [true], [], [], [], false, false, Some(rec_sel))
@@ -16144,18 +15999,12 @@ test "opt_t: front_plan_once cold preparation reuses the checked plan" {
 }
 
 ///|
-/// A loop that rotates n + 1 container-holding `mut` locals by one per run
-/// (`a<n> = a<n-1>; ...; a1 = a0; a0 = [read_b]`). `sig_assign_local` copies
-/// the current `cslots` of the source local, so the new `[read_b]` cslot moves
-/// one local further per dependency pass: the fixed point needs n + 1 passes
-/// (n + 1 <= 63 converges; n >= 63 exhausts the 64-pass budget and takes
-/// `sig_fallback_dirty_outer_cslots`). `other = [read_c]` is an unrelated
-/// container: only the fallback (which unions every cslot's targets) makes
-/// `A` depend on `C`.
+/// `go` calls what is in the last of `n + 1` lists. `read_b` gets from each to the next in a loop. `read_c` is in a list
+/// that nothing calls, and reads what is made of `A`.
 fn ott_cslot_chain_src(kind : String, n : Int) -> String {
   let sb = StringBuilder()
   sb.write_string("fn zero() -> Int { 0 }\nfn read_b() -> Int { B }\nfn read_c() -> Int { C }\n")
-  sb.write_string("fn make_b() -> Int { 11 }\nfn make_c() -> Int { 13 }\nfn go() -> Int {\n")
+  sb.write_string("fn make_b() -> Int { 11 }\nfn make_c() -> Int { A + 13 }\nfn go() -> Int {\n")
   sb.write_string("  let other = [read_c]\n")
   let mut j = 0
   while j <= n {
@@ -16217,84 +16066,15 @@ fn ott_cslot_chain_src(kind : String, n : Int) -> String {
 }
 
 ///|
-test "opt_t: front_loop_fp multi-pass fixed points and the 64-pass fallback" {
-  let kinds = ["while", "while_is", "cfor", "range", "for_in"]
-  let mut ki = 0
-  while ki < kinds.length() {
-    let kind = kinds[ki]
-    // 6 passes: B must precede A (a shorter fixed point would miss read_b).
-    let c5 = check_source_files_full("ott_fp5_" + kind, ["main.pion"], [ott_cslot_chain_src(kind, 5)])
-    assert_true(c5.diagnostics.length() == 0, kind + "5: " + check_result_to_json(c5.diagnostics))
-    assert_true(
-      ott_strs_eq(c5.tc.const_init_order, ["B", "A", "C"]),
-      kind + "5 order " + join_strs(c5.tc.const_init_order, ","),
-    )
-    // 71 passes needed: the budget runs out, the fallback unions every cslot,
-    // so A also waits for C (read_c reaches a70 only through the fallback).
-    let c70 = check_source_files_full("ott_fp70_" + kind, ["main.pion"], [ott_cslot_chain_src(kind, 70)])
-    assert_true(c70.diagnostics.length() == 0, kind + "70: " + check_result_to_json(c70.diagnostics))
-    assert_true(
-      ott_strs_eq(c70.tc.const_init_order, ["B", "C", "A"]),
-      kind + "70 order " + join_strs(c70.tc.const_init_order, ","),
-    )
-    ki = ki + 1
-  }
-  // 41 passes (< 64) still converge exactly: no fallback over-approximation.
-  let c40 = check_source_files_full("ott_fp40", ["main.pion"], [ott_cslot_chain_src("while", 40)])
-  assert_true(
-    ott_strs_eq(c40.tc.const_init_order, ["B", "A", "C"]),
-    "while40 order " + join_strs(c40.tc.const_init_order, ","),
-  )
-  // Budget boundary: n = 62 converges on pass 63, n = 63 exhausts all 64.
-  let c62 = check_source_files_full("ott_fp62", ["main.pion"], [ott_cslot_chain_src("while", 62)])
-  assert_true(
-    ott_strs_eq(c62.tc.const_init_order, ["B", "A", "C"]),
-    "while62 order " + join_strs(c62.tc.const_init_order, ","),
-  )
-  let c63 = check_source_files_full("ott_fp63", ["main.pion"], [ott_cslot_chain_src("while", 63)])
-  assert_true(
-    ott_strs_eq(c63.tc.const_init_order, ["B", "C", "A"]),
-    "while63 order " + join_strs(c63.tc.const_init_order, ","),
-  )
-}
-
-///|
-fn ott_fmutlink_rows(src : String) -> Array[String] {
-  let pr = parse_source("dup.pion", src)
-  let rows : Array[String] = []
-  let lines = split_lines(emit_file_sig_entries(pr.file))
-  let mut li = 0
-  while li < lines.length() {
-    if starts_with_str(lines[li], "#fmutlink ") {
-      rows.push(lines[li])
+test "opt_t: a function that a loop hands from list to list is found, and none of a list beside them" {
+  for kind in ["while", "while_is", "cfor", "range", "for_in"] {
+    for n in [5, 70] {
+      let c = check_source_files_full("ott_chain", ["main.pion"], [ott_cslot_chain_src(kind, n)])
+      let name = kind + n.to_string() + " "
+      assert_true(c.diagnostics.length() == 0, name + check_result_to_json(c.diagnostics))
+      pc_eq(name + c.tc.const_init_order.join(","), name + "B,A,C")
     }
-    li = li + 1
   }
-  rows
-}
-
-///|
-test "opt_t: front_slot_seen keeps #fmutlink rows unique in first-occurrence order" {
-  let head = "fn zero() -> Int { 0 }\nfn r1() -> Int { 1 }\nfn r2() -> Int { 2 }\n" +
-    "fn i1(mut f : () -> Int) -> Unit { f = r1 }\nfn i2(mut f : () -> Int) -> Unit { f = r2 }\n" +
-    "fn go() -> Int {\n  let mut f = zero\n  let mut g = zero\n"
-  // Every link repeated (three rounds, later rounds in reverse order).
-  let dup = head +
-    "  i2(mut f)\n  i1(mut g)\n  i1(mut f)\n" +
-    "  i1(mut f)\n  i1(mut g)\n  i2(mut f)\n" +
-    "  i2(mut f)\n  i1(mut f)\n  i1(mut g)\n" +
-    "  let cb = fn() -> Int { i1(mut g); i2(mut f); f() }\n  cb() + g()\n}\n"
-  let rows = ott_fmutlink_rows(dup)
-  assert_true(
-    ott_strs_eq(
-      rows,
-      ["#fmutlink $slot_fn_go_0|i2|@c01:0", "#fmutlink $slot_fn_go_1|i1|@c01:0", "#fmutlink $slot_fn_go_0|i1|@c01:0"],
-    ),
-    join_strs(rows, ";"),
-  )
-  // Same rows as the source without the repeats.
-  let once = head + "  i2(mut f)\n  i1(mut g)\n  i1(mut f)\n  let cb = fn() -> Int { f() }\n  cb() + g()\n}\n"
-  assert_true(ott_strs_eq(rows, ott_fmutlink_rows(once)), join_strs(ott_fmutlink_rows(once), ";"))
 }
 
 ///|
@@ -24776,64 +24556,6 @@ test "E170: Array/FixedArray/ImmArray::contains reject non-Eq element types" {
 }
 
 ///|
-test "init: a late default parameter call reactivates an existing callback site" {
-  // The omitted argument forwards f to invoke, whose call is learned only
-  // after trigger runs. Reaching cb in turn enables the read through sink.
-  let rows = "#cdep A||entry\n#cdep B||\n" +
-    "#fdep entry||trigger,$retp:invoke~0,apply@1?0=cb,sink@1?0=read\n" +
-    "#fdep trigger||\n#fcbcall trigger|invoke|0\n#fcallp invoke|g||\n" +
-    "#fcallp apply|f,x||\n#fdef apply|1|x||invoke\n#fdeffwd apply|1|0>invoke>0\n" +
-    "#fdep cb||$retp:sink~0\n#fcbcall cb|sink|0\n#fcallp sink|f||\n" +
-    "#fdep read||\n#fret read|leaf\n#fdep leaf|B|\n"
-  let plan = compute_const_init_plan_from_sigs_full([rows])
-  assert_eq(join_strs(plan.order, ","), "B,A")
-}
-
-///|
-test "init: mutable writes reach callers through self and mutual forwarding" {
-  let rows = "#cdep A||$slot_run\n#cdep B||\n#fdep $slot_run||\n" +
-    "#fdep outer||\n#fdep left||\n#fdep right||\n#fdep install||\n" +
-    "#fmutlink $slot_run|outer|0\n#fmutfwd outer|0|left|0\n" +
-    "#fmutfwd left|0|left|0\n#fmutfwd left|0|right|0\n" +
-    "#fmutfwd right|0|left|0\n#fmutfwd right|0|install|0\n" +
-    "#fmutw install|0|read\n#fdep read|B|\n#fmutw install|1|unused\n#fdep unused|A|\n"
-  let plan = compute_const_init_plan_from_sigs_full([rows])
-  assert_eq(join_strs(plan.order, ","), "B,A")
-}
-
-///|
-test "init: recursive return expansion folds a parameter into all return depths" {
-  // Each return of loop refers two levels ahead. Following the chain eventually
-  // folds the parameter beyond the finite prefix bound, even without calling loop.
-  let rows = "#cdep A||entry\n#cdep B||\n#fdep entry||consume@1?0=maker\n" +
-    "#fcallp consume|f||\n#fret loop|$ret:$ret:loop," +
-    sig_repeat_ret_prefix(7, "$retp:consume~0") + "\n" +
-    "#fdep maker||\n#fret maker|middle\n#fdep middle||\n#fret middle|leaf\n"
-  let plan = compute_const_init_plan_from_sigs_full([rows + "#fdep leaf|B|\n"])
-  assert_eq(join_strs(plan.order, ","), "B,A")
-  let cycle = compute_const_init_plan_from_sigs_full([rows + "#fdep leaf|A|\n"])
-  assert_true(cycle.has_cycle, "the folded callback must retain its back edge")
-}
-
-///|
-test "init: overlapping return subgraphs activate every callback branch" {
-  // The reads require activation of both distinct leaves and the shared one.
-  let rows = "#cdep A||entry\n#cdep B||\n#cdep C||\n#cdep D||\n" +
-    "#fdep entry||use_cb@1?0=left,use_cb@1?0=right,run@3?0=b?1=c?2=d\n" +
-    "#fcallp use_cb|f||\n#fdep use_cb||" + sig_repeat_ret_prefix(64, "$retp:use_cb~0") + "\n" +
-    "#fdep left||\n#fdep right||\n#fret left|shared,l\n#fret right|shared,r\n" +
-    "#fdep shared||\n#fdep l||\n#fdep r||\n#fcallp run|x,y,z||\n" +
-    "#fcbcall l|run|0\n#fcbcall shared|run|1\n#fcbcall r|run|2\n" +
-    "#fdep b|B|\n#fdep c|C|\n#fdep d|D|\n"
-  let plan = compute_const_init_plan_from_sigs_full([rows])
-  assert_eq(join_strs(plan.order, ","), "B,C,D,A")
-  for leaf in ["b", "c", "d"] {
-    let cycle = compute_const_init_plan_from_sigs_full([rows + "#fdep " + leaf + "|A|\n"])
-    assert_true(cycle.has_cycle, "missing callback " + leaf)
-  }
-}
-
-///|
 test "init: deep callback factories retain order and cycles across return hubs" {
   let sb = StringBuilder()
   let mut ty = "() -> Int"
@@ -24860,56 +24582,12 @@ test "init: deep callback factories retain order and cycles across return hubs" 
   for read in ["B", "A"] {
     let src = "fn f0() -> Int { " + read + " }\n" + sb.to_string()
     let c = check_source_files_full("deep_init", ["main.pion"], [src])
-    let plan = compute_const_init_plan_from_pkg_tc(c.pkg, c.tc)
-    let full = compute_const_init_plan_from_pkg_tc_full(c.pkg, c.tc)
-    assert_true(sig_const_init_plans_equal(plan, full), ott_plan_str(plan) + " vs " + ott_plan_str(full))
+    let plan = init_order_plan(c.pkg, c.tc)
     if read == "A" {
       assert_true(plan.has_cycle, "missing back edge through factory")
     } else {
       assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
       assert_eq(join_strs(plan.order, ","), "B,A")
-    }
-  }
-  // A recursive return grows beyond the finite prefix bound. The alias
-  // resolves to a bare method whose returned closure activates another slot.
-  for param in ["$retp:", "$param:"] {
-    let rows = "#cdep A||entry\n#cdep B||\n#fdep entry||use_cb@1?0=alias,run@1?0=read\n" +
-      "#fcallp use_cb|f||\n#fret loop|$ret:$ret:loop," +
-      sig_repeat_ret_prefix(7, param + "use_cb~0") + "\n" +
-      "#falias alias|.m\n#fdep T::m||\n#fret T::m|cb\n#fdep cb||\n" +
-      "#fcbcall cb|run|0\n#fcallp run|f||\n#fdep read|B|\n"
-    let plan = compute_const_init_plan_from_sigs_full([rows])
-    assert_eq(join_strs(plan.order, ","), "B,A")
-  }
-}
-
-///|
-test "init: shared callback reachability spans bits 63 and 64 and carries ambiguity" {
-  let head = "#cdep Root||entry\n#fdep entry||use_cb@1?0=maker\n" +
-    "#fcallp use_cb|f||\n#fdep use_cb||" + sig_repeat_ret_prefix(64, "$retp:use_cb~0") +
-    "\n#fdep maker||\n#fret maker|left,right\n#fdep left|C63|\n#fdep right|C64|mth?:unknown\n"
-  for back in [0, 63, 64] {
-    let sb = StringBuilder()
-    sb.write_string(head)
-    let mut i = 1
-    while i < 70 {
-      sb.write_string("#cdep C")
-      sb.write_string(i.to_string())
-      sb.write_string("|")
-      sb.write_string((if i == back { "Root" } else { "" }))
-      sb.write_string("|\n")
-      i = i + 1
-    }
-    let plan = compute_const_init_plan_from_sigs_full([sb.to_string()])
-    assert_true(plan.has_ambiguous_method, "ambiguity lost through callback")
-    assert_true(plan.has_cycle == (back != 0), "wrong back edge for bit " + back.to_string())
-    if back == 0 {
-      assert_eq(plan.order.length(), 70)
-      let mut seen = 0
-      for name in plan.order {
-        if name == "C63" || name == "C64" { seen = seen + 1 }
-        if name == "Root" { assert_eq(seen, 2) }
-      }
     }
   }
 }
@@ -24924,73 +24602,9 @@ test "init: demand follows aliases and mutable slots and preserves interpolation
     "let I : Int = 42\nlet L : Int64 = 7L\nlet S : String = \"ok\"\npub fn main() -> Int { A }\n"
   let c = check_source_files_full("demand_init", ["main.pion"], [src])
   assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
-  let plan = compute_const_init_plan_from_pkg_tc(c.pkg, c.tc)
-  let full = compute_const_init_plan_from_pkg_tc_full(c.pkg, c.tc)
-  assert_true(sig_const_init_plans_equal(plan, full), ott_plan_str(plan) + " vs " + ott_plan_str(full))
-  let rows = emit_file_sig_entries_resolved(c.pkg.files[0], c.tc.resolved_method_calls)
-  for row in ["#cdep I||\n", "#cdep L||\n", "#cdep S||\n", "#cdep Text|I,L,S|", "#falias ", "#fslot "] {
-    assert_true(rows.contains(row), "missing " + row + " in " + rows)
-  }
-  let mut saw_i = false
-  for name in plan.order {
-    if name == "I" { saw_i = true }
-    if name == "A" { assert_true(saw_i, "callback read must precede A") }
-  }
-}
-
-///|
-test "init: demand upgrades auxiliary rows, defaults and transitive callback requests" {
-  let c = check_source_files_full("upgrade_init", ["main.pion"], [
-    "fn take(x : Int = I) -> Int { x }\nlet I : Int = 1\npub fn main() -> Int { take() }\n",
-  ])
-  assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
-  let rs = sig_demand_ret_state_new(sig_fn_dep_scratch_new(c.tc.resolved_method_calls, true))
-  let keys : Array[String] = []
-  let decls : Array[FnDecl] = []
-  let by_key : Map[String, Array[Int]] = Map([])
-  let methods : Map[String, Array[Int]] = Map([])
-  for decl in c.pkg.files[0].decls {
-    match decl {
-      DFn(fd) if fd.name == "take" => {
-        let _ = sig_demand_register_local_fn(fd.name, fd, keys, decls, by_key, methods)
-      }
-      _ => ()
-    }
-  }
-  let aux : Map[String, Array[String]] = Map([])
-  aux.set("take", ["#falias take|other"])
-  let activated : Map[String, Bool] = Map([])
-  let defaults : Map[String, Bool] = Map([])
-  let slots : Map[String, Bool] = Map([])
-  let by_slot : Map[String, Array[String]] = Map([])
-  let lines : Array[String] = []
-  let scanned = [0]
-  let visited = [false]
-  let cache = [""]
-  let enqueue = fn(allow : Bool, all_defs : Bool) -> Unit {
-    sig_demand_enqueue_tok(
-      "take", allow, all_defs, aux, activated, by_key, methods, keys, decls, visited, cache,
-      c.tc.resolved_method_calls, lines, scanned, [""], defaults, slots, by_slot, Map([]), rs,
-    )
-  }
-  enqueue(false, false)
-  let n = lines.length()
-  assert_true(!activated.contains("take") && !defaults.contains("take"), "premature activation")
-  enqueue(true, false)
-  assert_eq(lines.length(), n + 1)
-  assert_true(!defaults.contains("take"), "premature default")
-  enqueue(true, true)
-  assert_true(slots.contains("take|0") && lines.length() > n + 1, "missing default")
-  let total = lines.length()
-  enqueue(true, true)
-  assert_eq(lines.length(), total)
-  assert_eq(scanned[0], 1)
-  rs.retp_by_fn.set("take", ["0"])
-  sig_demand_fire_retp_for_cb(rs, "take", "0", "maker", by_key, methods, keys, decls)
-  rs.retp_trans.set("take|0", true)
-  sig_demand_fire_retp_for_cb(rs, "take", "x", "maker", by_key, methods, keys, decls)
-  assert_eq(rs.pending_ret_keys.length(), 2)
-  assert_true(!rs.pending_ret_trans[0] && rs.pending_ret_trans[1], "callback upgrade lost")
+  let plan = init_order_plan(c.pkg, c.tc)
+  // What the callback of `A` reads, and what is in the interpolated string.
+  assert_eq(plan.order.join(","), "alias,I,A,L,S,Text")
 }
 
 ///|
@@ -25024,40 +24638,8 @@ test "E200 init: forwarded factories, default callbacks and depth overflow" {
     "let B : Int = 1\nlet C : Int = 2\nlet D : Int = 3\npub fn main() -> Int { A }\n"
   let c = check_source_files_full("forward_init", ["main.pion"], [src])
   assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
-  let rows = emit_file_sig_entries_resolved(c.pkg.files[0], c.tc.resolved_method_calls)
-  assert_true(rows.contains("#fdefcb outer|0|make_d"), rows)
-  let plan = compute_const_init_plan_from_pkg_tc(c.pkg, c.tc)
-  let full = compute_const_init_plan_from_pkg_tc_full(c.pkg, c.tc)
-  assert_true(sig_const_init_plans_equal(plan, full), ott_plan_str(plan) + " vs " + ott_plan_str(full))
+  let plan = init_order_plan(c.pkg, c.tc)
   assert_eq(join_strs(plan.order, ","), "B,C,D,A")
-
-  // The omitted argument learns a new call only when trigger becomes active.
-  let dynamic = "#cdep A||entry\n#cdep B||\n#fdep entry||trigger,apply@1?0=cb,sink@1?0=read\n" +
-    "#fdep trigger||\n#fcbcall trigger|invoke|0\n#fcallp invoke|g||\n" +
-    "#fcallp apply|f,x||\n#fdef apply|1|x||invoke\n#fdeffwd apply|1|0>invoke>0\n" +
-    "#fdep cb||$retp:sink~0\n#fcbcall cb|sink|0\n#fcallp sink|f||\n" +
-    "#fdep read||\n#fret read|leaf\n#fdep leaf|B|\n"
-  assert_eq(join_strs(compute_const_init_plan_from_sigs_full([dynamic]).order, ","), "B,A")
-}
-
-///|
-test "E200 init: late callback groups replay finite and unbounded returns" {
-  // All depths are known before the return of open's argument reaches late.
-  // Only calling the returned leaves activates the two independent sink slots.
-  let rows = "#cdep A||entry\n#cdep B||\n#cdep C||\n" +
-    "#fdep entry||open@1?0=make,sink@2?0=b?1=c,$retp:open~0,$retp:one~0," +
-    sig_repeat_ret_prefix(64, "$retp:many~0") + "\n" +
-    "#fcallp open|f||\n#fcallp one|f||\n#fcallp many|f||\n#fcallp sink|x,y||\n" +
-    "#fdep make||\n#fret make|late\n#fdep late||one@1?0=first,many@1?0=second\n" +
-    "#fdep first||\n#fret first|left\n#fdep second||\n#fret second|middle\n" +
-    "#fdep middle||\n#fret middle|right\n#fdep left||\n#fdep right||\n" +
-    "#fcbcall left|sink|0\n#fcbcall right|sink|1\n#fdep b|B|\n#fdep c|C|\n"
-  let plan = compute_const_init_plan_from_sigs_full([rows])
-  assert_eq(join_strs(plan.order, ","), "B,C,A")
-  for leaf in ["b", "c"] {
-    let cycle = compute_const_init_plan_from_sigs_full([rows + "#fdep " + leaf + "|A|\n"])
-    assert_true(cycle.has_cycle, leaf)
-  }
 }
 
 ///|

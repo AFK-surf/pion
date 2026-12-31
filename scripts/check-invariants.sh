@@ -117,6 +117,7 @@ HOTSPOT_LIMITS = {
     "core/borrow*.pion": 4750,
     "core/call_unique.pion": 2400,
     "core/fn_facts*.pion": 820,
+    "core/init_*.pion": 3500,
     "core/lean_sem.pion": 3200,
     "core/lean_sem_split.pion": 320,
     "core/lean_sem_types.pion": 900,
@@ -133,9 +134,9 @@ HOTSPOT_LIMITS = {
     "core/pkg_slices.pion": 340,
     "core/region_repeat.pion": 350,
     "core/region*.pion": 1500,
-    "core/sig_p2.pion": 9750,
-    "core/sig_p3.pion": 8640,
-    "core/sig*.pion": 26950,
+    "core/sig_p2.pion": 7500,
+    "core/sig_p3.pion": 520,
+    "core/sig*.pion": 9150,
     "core/simd_blocks.pion": 620,
     "core/stub_keep.pion": 340,
     "core/trait_pick.pion": 290,
@@ -186,7 +187,6 @@ LEGACY_UNGATED_PION_FILES = frozenset({
     "core/diag.pion",
     "core/embed.pion",
     "core/fmt.pion",
-    "core/init_elide.pion",
     "core/inline_rc.pion",
     "core/inline_rc_tv.pion",
     "core/lean.pion",
@@ -805,7 +805,7 @@ BODY_READS = {
                 "qbe_fn_uses_option_depth": 1, "qbe_fn_uses_sync_or_container_inner": 1, "qbe_fn_uses_array_layout_inner": 2,
                 "qbe_fn_uses_map_inner": 1, "qbe_generic_is_canon_unsafe": 2},
     # Digests that the records are made of.
-    "digest": {"pkg_body_digest": 1, "stub_agg_facts": 1, "sig_emit_fn_dep_line": 2},
+    "digest": {"pkg_body_digest": 1, "stub_agg_facts": 1, "init_part_names": 1, "init_extern_decl": 1},
     # Compared by `stub_input_text` or as a whole (`StubInputs.masks`).
     "stub": {"fn_ret_may_pass": 4, "pur_analyze_fn": 1, "sig_feff_noesc_masks_x": 1},
     # Worked out again in every build: the text of stubs and signatures.
@@ -821,7 +821,9 @@ BODY_READS = {
               "uc_bound": 1, "uc_defer_fresh": 1, "uc_fn_fresh_why": 1, "agg_moves_let_go": 1, "uc_param_flow": 1, "uc_writes": 1,
               "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1, "decl_codes": 3,
               # (its own function's, as it is checked)
-              "check_async_decl": 2},
+              "check_async_decl": 2,
+              # (an order of constants that took types is not recorded: `INIT_BY_TYPES`)
+              "init_fn_row": 1},
     # `body_skip.pion`: the way to a body that was left out, and the row it is left out by,
     # which follows from the text of its file.
     "door": {"body_at": 5, "test_body_at": 5, "body_size": 3, "body_row": 3, "body_may_skip": 3, "bodies_read": 3},
@@ -833,7 +835,7 @@ BODY_READS = {
 # or an extern function, or of one found small enough to be inlined), or tell from its
 # being left out that it is not one of those.
 BODY_FIELD = {fn for group in ("own", "generic", "door", "lean") for fn in BODY_READS[group]} | {
-    "pir_resolve_citem", "fn_ret_may_pass", "agg_scan_fn", "agg_local_moves", "agg_moves_let_go", "fn_relays_payload", "agg_top_let",
+    "init_extern_decl", "pir_resolve_citem", "fn_ret_may_pass", "agg_scan_fn", "agg_local_moves", "agg_moves_let_go", "fn_relays_payload", "agg_top_let",
     "sig_compute_borrow_effect_with_acc", "xpkg_fn_is_inlinable_priv_leaf_view", "xpkg_fn_inline_cost_tc",
     "xpkg_fn_is_inlinable_priv_leaf_tc", "xpkg_fn_is_inlinable_view", "xpkg_fn_is_inlinable_tc", "impl_inline_result_ok",
     "lg_fn_binds_strong", "mg_find_mut_globals",
@@ -2176,10 +2178,11 @@ def run_self_test() -> int:
                 "core/region_repeat.pion": 228,
                 "core/region_repeat_test.pion": 500,
             }),
-            ("core/sig_p2.pion", {"core/sig_p2.pion": 9750}),
-            ("core/sig_p3.pion", {"core/sig_p3.pion": 8640}),
-            ("core/sig*.pion", {"core/sig.pion": 8000, "core/sig_p2.pion": 9500, "core/sig_p3.pion": 8400,
-                                "core/sig_extra.pion": 1050, "core/sig_test.pion": 1}),
+            ("core/init_*.pion", {"core/init_names.pion": 3400, "core/init_extra.pion": 100, "core/init_order_test.pion": 1}),
+            ("core/sig_p2.pion", {"core/sig_p2.pion": 7500}),
+            ("core/sig_p3.pion", {"core/sig_p3.pion": 520}),
+            ("core/sig*.pion", {"core/sig.pion": 1100, "core/sig_p2.pion": 7400, "core/sig_p3.pion": 500,
+                                "core/sig_extra.pion": 150, "core/sig_test.pion": 1}),
             ("core/types*.pion", {"core/types.pion": 30000, "core/types_p2.pion": 20000, "core/types_test.pion": 1}),
             ("core/ty_summary.pion", {"core/ty_summary.pion": 970}),
             ("core/weak*.pion", {"core/weak.pion": 3000, "core/weak_p2.pion": 400, "core/weak_test.pion": 1}),

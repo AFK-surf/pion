@@ -855,7 +855,7 @@ sh "$ROOT_DIR/tests/e2e/std_bundled/run_e2e.sh" "$PIONC2"  # shard 1
 # Wave J3: first-class immutable Send sequence type ImmArray[T].
 sh "$ROOT_DIR/tests/e2e/p94_imm_array/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/wave_l1b_eq_targets/run_e2e.sh" "$PIONC2"  # shard 2
-# P121: Opt-Track T byte-identical cold frontend (#fmutlink dedup rows, checked ConstInitPlan reuse, call-free #cdep row replay, carried loop fingerprints; fan-out mut slots, const-init fast/fallback/cycle/type-error plans, 5 loop kinds with multi-pass fixed points + 64-pass fallback, QBE >64-copy parallel move, cold SSA + binary parity).
+# P121: constants whose initializers call functions through variables (fan-out mut slots, const-init calls / cycles / type errors, functions moved on by 5 loop kinds, QBE >64-copy parallel move; checked ConstInitPlan reuse, cold SSA + binary parity).
 sh "$ROOT_DIR/tests/e2e/p121_frontend_cold_speed_opts/run_e2e.sh" "$PIONC2"  # shard 0
 # Built-in profiler (`--profile`, `pionc profile summary|diff`) and benchmark harness (`pionc bench`).
 sh "$ROOT_DIR/tests/e2e/test_prof_bench.sh" "$PIONC2"  # shard 0

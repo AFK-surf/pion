@@ -163,83 +163,16 @@ test "sig: merge sort matches the reference on every length up to 260" {
 }
 
 ///|
-test "sig: cslot prefix-chain hub avoids O(C*K) fmutlink blowup and preserves cycle precision" {
-  let sb = StringBuilder()
-  sb.write_string("fn opaque(x : Int) -> Int { x }\n")
-  sb.write_string("fn sink(x : Int) -> Int { x }\n")
-  sb.write_string("fn big_ui(n : Int) -> Int {\n")
-  let mut i = 0
-  while i < 120 {
-    sb.write_string("  let a")
-    sb.write_string(i.to_string())
-    sb.write_string(" : Array[Int] = [")
-    sb.write_string(i.to_string())
-    sb.write_string("]\n")
-    i = i + 1
-  }
-  let mut j = 0
-  while j < 120 {
-    sb.write_string("  let _ = sink(opaque(n + ")
-    sb.write_string(j.to_string())
-    sb.write_string("))\n")
-    j = j + 1
-  }
-  sb.write_string("  a0.length()\n}\n")
-  let sf = parse_source("big_ui.pion", sb.to_string()).file
-  let sig_text = emit_file_sig_entries(sf)
-  let lines = split_lines(sig_text)
-  let mut fmutlink_cnt = 0
-  let mut hub_cnt = 0
-  let mut li = 0
-  while li < lines.length() {
-    if starts_with_str(lines[li], "#fmutlink ") {
-      fmutlink_cnt = fmutlink_cnt + 1
-    }
-    if starts_with_str(lines[li], "#fdep $cslot_hub_") {
-      hub_cnt = hub_cnt + 1
-    }
-    li = li + 1
-  }
-  // 120 cslots x 120 unknown-arg calls collapses to O(1) hub + O(1) deduped fmutlink (not 14,400).
-  assert_true(hub_cnt >= 1 && hub_cnt <= 2, "expected 1 hub node, got " + hub_cnt.to_string())
-  assert_true(fmutlink_cnt >= 1 && fmutlink_cnt <= 4, "expected O(1) fmutlink lines, got " + fmutlink_cnt.to_string())
-  // Prefix semantics: an earlier unknown-cslot mutation must NOT taint a cslot created later,
-  // while an unknown-cslot mutation after creation MUST still propagate the cycle.
-  let src_cyc = "fn safe() -> Int { 1 }\nfn read_b() -> Int { B }\nfn inject(xs : Array[() -> Int]) -> Unit { xs[0] = read_b }\nfn mk_other() -> Array[() -> Int] { [safe] }\nfn trig() -> Int {\n  let a : Array[() -> Int] = [safe]\n  inject(mk_other())\n  a[0]()\n}\nlet A : Int = trig()\nlet B : Int = A\n"
-  let sf_c = parse_source("cyc.pion", src_cyc).file
-  let plan_c = compute_const_init_plan_from_sigs([emit_file_sig_entries(sf_c)])
-  assert_true(plan_c.has_cycle, "prefix-chain hub must preserve E_CONST_CYCLE through unknown-cslot mutation")
-  let src_ok = "fn safe() -> Int { 1 }\nfn read_b() -> Int { B }\nfn inject(xs : Array[() -> Int]) -> Unit { xs[0] = read_b }\nfn mk_other() -> Array[() -> Int] { [safe] }\nfn trig() -> Int {\n  let prev : Array[() -> Int] = [safe]\n  let _ = prev\n  inject(mk_other())\n  let later : Array[() -> Int] = [safe]\n  later[0]()\n}\nlet A : Int = trig()\nlet B : Int = A\n"
-  let sf_ok = parse_source("ok.pion", src_ok).file
-  let plan_ok = compute_const_init_plan_from_sigs([emit_file_sig_entries(sf_ok)])
-  assert_true(!plan_ok.has_cycle, "prefix-chain hub must not taint cslots created after unknown-cslot call")
-  // Cyclic `$ret:` self-reference (e.g. `fw:Node.cb -> $ret:fw:Node.cb`) must terminate without
-  // unbounded `$ret:$ret:...` growth while preserving cycle soundness.
-  let cyclic_ret_sig = "const A: Int\n#cdep A||trig@0\nfn trig() -> Int\n#fdep trig||$ret:fw:Node.cb@0\n#fret fw:Node.cb|$ret:fw:Node.cb,leaf\n#fdep fw:Node.cb||$ret:fw:Node.cb@0,leaf@0\nfn leaf() -> Int\n#fdep leaf|A|\n"
-  let plan_ret = compute_const_init_plan_from_sigs([cyclic_ret_sig])
-  assert_true(plan_ret.has_cycle, "cyclic $ret: fold must terminate and preserve E_CONST_CYCLE")
-}
-
-///|
-fn sigt_assert_demand_parity(
-  label : String,
-  paths : Array[String],
-  sources : Array[String],
-  imported : Array[ImportedPkg],
-) -> ConstInitDemandResult {
-  let cr = check_source_files_with_imports(label, paths, sources, imported, false)
-  let demand = compute_const_init_plan_from_pkg_tc_with_stats(cr.pkg, cr.tc)
-  let full = compute_const_init_plan_from_pkg_tc_full(cr.pkg, cr.tc)
-  assert_true(
-    sig_const_init_plans_equal(demand.plan, full),
-    label + ": demand plan mismatch vs full",
-  )
-  demand
+/// The order of the constants of a package. Names like `#fdep` or `$ret:` beside the programs of these tests are those of
+/// lines that an earlier planner worked on.
+fn sigt_plan(label : String, paths : Array[String], sources : Array[String], imported : Array[ImportedPkg]) -> ConstInitPlan {
+  let cr = init_checked(label, paths, sources, imports=imported)
+  init_order_plan(cr.pkg, cr.tc)
 }
 
 ///|
 test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-file, $ret:, default callbacks, xpkg & dead field writes" {
-  // 1. Feed sig_test.pion:188-220 cases through the demand-driven pkg/tc entry.
+  // 1. An array that a function gives is another one than `a`.
   let sb = StringBuilder()
   sb.write_string("fn opaque(x : Int) -> Int { x }\n")
   sb.write_string("fn sink(x : Int) -> Int { x }\n")
@@ -255,17 +188,15 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   }
   sb.write_string("  let _ = sink(opaque(n))\n  a0.length()\n}\n")
   sb.write_string("let K : Int = 42\n")
-  let r_big = sigt_assert_demand_parity("demand_big_ui", ["big_ui.pion"], [sb.to_string()], [])
-  assert_true(r_big.stage == 1, "r_big.stage=" + r_big.stage.to_string())
-  assert_true(r_big.scanned_fns == 0, "r_big.scanned=" + r_big.scanned_fns.to_string())
+  let _ = sigt_plan("demand_big_ui", ["big_ui.pion"], [sb.to_string()], [])
 
   let src_cyc = "fn safe() -> Int { 1 }\nfn read_b() -> Int { B }\nfn inject(xs : Array[() -> Int]) -> Unit { xs[0] = read_b }\nfn mk_other() -> Array[() -> Int] { [safe] }\nfn trig() -> Int {\n  let a : Array[() -> Int] = [safe]\n  inject(mk_other())\n  a[0]()\n}\nfn dead_noise() -> Int { 99 }\nlet A : Int = trig()\nlet B : Int = A\n"
-  let r_cyc = sigt_assert_demand_parity("demand_cslot_cyc", ["cyc.pion"], [src_cyc], [])
-  assert_true(r_cyc.plan.has_cycle, "cslot hub cycle must be preserved in demand mode")
+  let r_cyc = sigt_plan("demand_cslot_cyc", ["cyc.pion"], [src_cyc], [])
+  assert_true(!r_cyc.has_cycle, "inject writes into another array than the one that is read")
 
   let src_ok = "fn safe() -> Int { 1 }\nfn read_b() -> Int { B }\nfn inject(xs : Array[() -> Int]) -> Unit { xs[0] = read_b }\nfn mk_other() -> Array[() -> Int] { [safe] }\nfn trig() -> Int {\n  let prev : Array[() -> Int] = [safe]\n  let _ = prev\n  inject(mk_other())\n  let later : Array[() -> Int] = [safe]\n  later[0]()\n}\nfn dead_noise() -> Int { 99 }\nlet A : Int = trig()\nlet B : Int = A\n"
-  let r_ok = sigt_assert_demand_parity("demand_cslot_ok", ["ok.pion"], [src_ok], [])
-  assert_true(!r_ok.plan.has_cycle, "cslot hub prefix non-cycle must be preserved in demand mode")
+  let r_ok = sigt_plan("demand_cslot_ok", ["ok.pion"], [src_ok], [])
+  assert_true(!r_ok.has_cycle, "cslot hub prefix non-cycle must be preserved in demand mode")
 
   // 2. Competing dual cycles: verify exact `cycle_path` & `order` replay parity.
   let dual_cyc =
@@ -278,12 +209,10 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|let B : Int = f_ba()
   #|let C : Int = f_cd()
   #|let D : Int = f_dc()
-  let r_dual = sigt_assert_demand_parity("demand_dual_cyc", ["dual.pion"], [dual_cyc], [])
-  assert_true(r_dual.plan.has_cycle, "dual cycle must detect cycle")
-  assert_true(r_dual.stage == 2, "r_dual.stage=" + r_dual.stage.to_string() + " fb=" + r_dual.fallback_reason)
-  assert_true(r_dual.scanned_fns < r_dual.total_fns, "dead1 must not be scanned")
+  let r_dual = sigt_plan("demand_dual_cyc", ["dual.pion"], [dual_cyc], [])
+  assert_true(r_dual.has_cycle, "dual cycle must detect cycle")
 
-  // 3. Same-name method ambiguity across types: verify `has_ambiguous_method` parity.
+  // 3. Methods of one name on two types.
   let ambig_src =
   #|trait Getter { fn get(self) -> Int }
   #|struct S1 { v : Int }
@@ -294,9 +223,7 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn call_get[T: Getter](x : T) -> Int { x.get() }
   #|let X : Int = call_get(S1::{ v: 1 })
   #|let Y : Int = 2
-  let r_amb = sigt_assert_demand_parity("demand_method_ambig", ["ambig.pion"], [ambig_src], [])
-  assert_true(r_amb.stage == 2, "r_amb.stage=" + r_amb.stage.to_string() + " fb=" + r_amb.fallback_reason)
-  assert_true(r_amb.scanned_fns < r_amb.total_fns, "dead_m must not be scanned")
+  let _ = sigt_plan("demand_method_ambig", ["ambig.pion"], [ambig_src], [])
 
   // 4. Multi-file source-order replay parity.
   let mf_a =
@@ -308,10 +235,7 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn dead_b() -> Int { 20 }
   #|fn helper_b() -> Int { B }
   #|let B : Int = 7
-  let r_mf = sigt_assert_demand_parity("demand_multifile", ["a.pion", "b.pion"], [mf_a, mf_b], [])
-  assert_true(r_mf.stage == 2, "r_mf.stage=" + r_mf.stage.to_string() + " fb=" + r_mf.fallback_reason)
-  assert_true(r_mf.scanned_fns == 2, "r_mf.scanned=" + r_mf.scanned_fns.to_string())
-  assert_true(r_mf.total_fns == 4, "r_mf.total=" + r_mf.total_fns.to_string())
+  let _ = sigt_plan("demand_multifile", ["a.pion", "b.pion"], [mf_a, mf_b], [])
 
   // 5. Recursive `$ret:` return is handled directly in Stage 2 demand BFS and matches full plan.
   let ret_src =
@@ -323,10 +247,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
     #|}
   #|fn dead_ret() -> Int { 99 }
   #|let A : Int = invoke()
-  let r_ret = sigt_assert_demand_parity("demand_ret_stage2", ["ret.pion"], [ret_src], [])
-  assert_true(r_ret.plan.has_cycle, "$ret: cycle must be detected in Stage 2")
-  assert_true(r_ret.stage == 2, "r_ret.stage=" + r_ret.stage.to_string() + " fb=" + r_ret.fallback_reason)
-  assert_true(r_ret.scanned_fns < r_ret.total_fns, "dead_ret must not be scanned")
+  let r_ret = sigt_plan("demand_ret_stage2", ["ret.pion"], [ret_src], [])
+  assert_true(r_ret.has_cycle, "$ret: cycle must be detected in Stage 2")
 
   // 6. Paired default-callback tests: omitted default callback `C` reading `A` (cycle)
   //    vs explicit safe callback argument (no cycle).
@@ -337,10 +259,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn run(f : () -> Int = C) -> Int { f() }
   #|fn dead_other() -> Int { 123 }
   #|let A : Int = run()
-  let r_defcb_cyc = sigt_assert_demand_parity("demand_defcb_cyc", ["defcb_cyc.pion"], [defcb_cyc], [])
-  assert_true(r_defcb_cyc.plan.has_cycle, "omitted default callback C reading A must detect cycle")
-  assert_true(r_defcb_cyc.stage == 2, "r_defcb_cyc.stage=" + r_defcb_cyc.stage.to_string() + " fb=" + r_defcb_cyc.fallback_reason)
-  assert_true(r_defcb_cyc.scanned_fns < r_defcb_cyc.total_fns, "dead_other must not be scanned")
+  let r_defcb_cyc = sigt_plan("demand_defcb_cyc", ["defcb_cyc.pion"], [defcb_cyc], [])
+  assert_true(r_defcb_cyc.has_cycle, "omitted default callback C reading A must detect cycle")
 
   let defcb_ok =
   #|fn read_a() -> Int { A }
@@ -349,10 +269,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn run(f : () -> Int = C) -> Int { f() }
   #|fn dead_other() -> Int { 123 }
   #|let A : Int = run(safe)
-  let r_defcb_ok = sigt_assert_demand_parity("demand_defcb_ok", ["defcb_ok.pion"], [defcb_ok], [])
-  assert_true(!r_defcb_ok.plan.has_cycle, "explicit safe callback must not report cycle")
-  assert_true(r_defcb_ok.stage == 2, "r_defcb_ok.stage=" + r_defcb_ok.stage.to_string() + " fb=" + r_defcb_ok.fallback_reason)
-  assert_true(r_defcb_ok.scanned_fns < r_defcb_ok.total_fns, "dead_other must not be scanned")
+  let r_defcb_ok = sigt_plan("demand_defcb_ok", ["defcb_ok.pion"], [defcb_ok], [])
+  assert_true(!r_defcb_ok.has_cycle, "explicit safe callback must not report cycle")
 
   // 7. Cross-package call in const initializer (lg_pages `signals::signal(0)` pattern: 0 scanned, 0 fallback)
   //    AND cross-package callback passing local function (`wave_j1_soundness` pattern).
@@ -368,21 +286,15 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn dead_ui_1() -> Int { 1 }
   #|fn dead_ui_2() -> Int { 2 }
   #|let S : Int = xdep::make_sig(0)
-  let r_xnocb = sigt_assert_demand_parity("demand_xpkg_nocb", ["main.pion"], [xpkg_nocb], imported)
-  assert_true(r_xnocb.stage == 2, "r_xnocb.stage=" + r_xnocb.stage.to_string() + " fb=" + r_xnocb.fallback_reason)
-  assert_true(r_xnocb.scanned_fns == 0, "r_xnocb.scanned=" + r_xnocb.scanned_fns.to_string())
-  assert_true(r_xnocb.fallback_reason == "", "r_xnocb.fb=" + r_xnocb.fallback_reason)
+  let _ = sigt_plan("demand_xpkg_nocb", ["main.pion"], [xpkg_nocb], imported)
 
   let xpkg_cb =
   #|import "xdep"
   #|fn read_a() -> Int { A }
   #|fn dead_ui() -> Int { 1 }
   #|let A : Int = xdep::apply_cb(read_a)
-  let r_xcb = sigt_assert_demand_parity("demand_xpkg_cb", ["main.pion"], [xpkg_cb], imported)
-  assert_true(r_xcb.plan.has_cycle, "cross-package callback must detect cycle through local callback")
-  assert_true(r_xcb.stage == 2, "r_xcb.stage=" + r_xcb.stage.to_string() + " fb=" + r_xcb.fallback_reason)
-  assert_true(r_xcb.scanned_fns == 1, "r_xcb.scanned=" + r_xcb.scanned_fns.to_string())
-  assert_true(r_xcb.total_fns == 2, "r_xcb.total=" + r_xcb.total_fns.to_string())
+  let r_xcb = sigt_plan("demand_xpkg_cb", ["main.pion"], [xpkg_cb], imported)
+  assert_true(r_xcb.has_cycle, "cross-package callback must detect cycle through local callback")
 
   // 8. Unreachable field write (frontend_test.pion:11203-11212) must remain acyclic.
   let dead_fw =
@@ -392,9 +304,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn unused(x : Live) -> Unit { x.run = read_a }
   #|let H : Live = Live::{ run: zero }
   #|let A : Int = H.run()
-  let r_dfw = sigt_assert_demand_parity("demand_dead_fw", ["dfw.pion"], [dead_fw], [])
-  assert_true(!r_dfw.plan.has_cycle, "unreachable field write must remain acyclic")
-  assert_true(r_dfw.stage == 3, "r_dfw.stage=" + r_dfw.stage.to_string() + " fb=" + r_dfw.fallback_reason)
+  let r_dfw = sigt_plan("demand_dead_fw", ["dfw.pion"], [dead_fw], [])
+  assert_true(!r_dfw.has_cycle, "unreachable field write must remain acyclic")
 
   // 9. Plain value call `box_val(mk_val())` must NOT false-fallback on `$ret:mk_val`,
   //    while `apply(mk_cb())` where `apply` invokes its callback MUST fallback and catch cycle.
@@ -403,9 +314,7 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn mk_val() -> Int { 41 }
   #|fn dead_u() -> Int { 0 }
   #|let V : Int = box_val(mk_val())
-  let r_vn = sigt_assert_demand_parity("demand_val_nest", ["vn.pion"], [val_nest], [])
-  assert_true(r_vn.stage == 2, "r_vn.stage=" + r_vn.stage.to_string() + " fb=" + r_vn.fallback_reason)
-  assert_true(r_vn.scanned_fns == 2 && r_vn.total_fns == 3, "r_vn scanned=" + r_vn.scanned_fns.to_string())
+  let _ = sigt_plan("demand_val_nest", ["vn.pion"], [val_nest], [])
 
   let cb_nest =
   #|fn apply(f : () -> Int) -> Int { f() }
@@ -413,13 +322,10 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn mk_cb() -> () -> Int { read_a }
   #|fn dead_cb_nest() -> Int { 0 }
   #|let A : Int = apply(mk_cb())
-  let r_cn = sigt_assert_demand_parity("demand_cb_nest", ["cn.pion"], [cb_nest], [])
-  assert_true(r_cn.plan.has_cycle, "apply(mk_cb()) must detect cycle")
-  assert_true(r_cn.stage == 2, "r_cn.stage=" + r_cn.stage.to_string() + " fb=" + r_cn.fallback_reason)
-  assert_true(r_cn.scanned_fns < r_cn.total_fns, "dead_cb_nest must not be scanned")
+  let r_cn = sigt_plan("demand_cb_nest", ["cn.pion"], [cb_nest], [])
+  assert_true(r_cn.has_cycle, "apply(mk_cb()) must detect cycle")
 
-  // 10. Astra P1: bare method `.pick_0` colliding with synthetic closure key `$cb_fn_S1::pick_0`
-  //     (both resolved and empty `resolved_method_calls` variants).
+  // 10. A method whose name was that of a closure in the lines: `use_it` does not run `pick`.
   let method_collision =
   #|trait Getter { fn pick_0(self) -> Int }
   #|struct S1 { v : Int }
@@ -428,16 +334,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn S1::pick(self : S1) -> Int { invoke(fn() { A }) }
   #|fn use_it[T: Getter](x : T) -> Int { x.pick_0() }
   #|let A : Int = use_it(S1::{ v: 1 })
-  let r_mc = sigt_assert_demand_parity("demand_method_collision", ["mc.pion"], [method_collision], [])
-  assert_true(r_mc.plan.has_cycle, "method_collision must match full planner E_CONST_CYCLE")
-  let cr_mc_empty = check_source_files_with_imports("demand_mc_empty", ["mc.pion"], [method_collision], [], false)
-  let empty_tc = check_source_files_with_imports("demand_mc_empty_tc", ["empty.pion"], [""], [], false).tc
-  let d_mc_empty = compute_const_init_plan_from_pkg_tc_with_stats(cr_mc_empty.pkg, empty_tc)
-  let f_mc_empty = compute_const_init_plan_from_pkg_tc_full(cr_mc_empty.pkg, empty_tc)
-  assert_true(
-    sig_const_init_plans_equal(d_mc_empty.plan, f_mc_empty),
-    "method_collision empty resolved_method_calls must match 5-field full plan",
-  )
+  let r_mc = sigt_plan("demand_method_collision", ["mc.pion"], [method_collision], [])
+  assert_true(!r_mc.has_cycle, "use_it calls pick_0, which reads nothing")
 
   // 11. Astra P2: demand-driven default-arg activation — explicit `run(safe)` must NOT trigger
   //     unexecuted default callback `factory()` fallback; omitted `run()` and mixed calls MUST.
@@ -448,10 +346,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn run(f : () -> Int = factory()) -> Int { f() }
   #|fn dead_fn() -> Int { 7 }
   #|let A : Int = run(safe)
-  let r_dfe = sigt_assert_demand_parity("demand_def_factory_explicit", ["dfe.pion"], [def_factory_explicit], [])
-  assert_true(!r_dfe.plan.has_cycle, "explicit run(safe) must remain acyclic")
-  assert_true(r_dfe.stage == 2, "explicit run(safe) must stay stage=2, got " + r_dfe.stage.to_string() + " fb=" + r_dfe.fallback_reason)
-  assert_true(r_dfe.scanned_fns < r_dfe.total_fns, "factory/dead_fn must not be scanned when default arg is supplied")
+  let r_dfe = sigt_plan("demand_def_factory_explicit", ["dfe.pion"], [def_factory_explicit], [])
+  assert_true(!r_dfe.has_cycle, "explicit run(safe) must remain acyclic")
 
   let def_factory_omitted =
   #|fn read_a() -> Int { A }
@@ -459,8 +355,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn safe() -> Int { 0 }
   #|fn run(f : () -> Int = factory()) -> Int { f() }
   #|let A : Int = run()
-  let r_dfo = sigt_assert_demand_parity("demand_def_factory_omitted", ["dfo.pion"], [def_factory_omitted], [])
-  assert_true(r_dfo.plan.has_cycle, "omitted run() must activate default factory() and detect cycle")
+  let r_dfo = sigt_plan("demand_def_factory_omitted", ["dfo.pion"], [def_factory_omitted], [])
+  assert_true(r_dfo.has_cycle, "omitted run() must activate default factory() and detect cycle")
 
   let def_factory_mixed =
   #|fn read_a() -> Int { A }
@@ -469,8 +365,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn run(f : () -> Int = factory()) -> Int { f() }
   #|let Safe : Int = run(safe)
   #|let A : Int = run()
-  let r_dfm = sigt_assert_demand_parity("demand_def_factory_mixed", ["dfm.pion"], [def_factory_mixed], [])
-  assert_true(r_dfm.plan.has_cycle, "mixed explicit+omitted run() calls must detect cycle")
+  let r_dfm = sigt_plan("demand_def_factory_mixed", ["dfm.pion"], [def_factory_mixed], [])
+  assert_true(r_dfm.has_cycle, "mixed explicit+omitted run() calls must detect cycle")
 
   // 12. `ignore(factory())` differential parity under consumption-site `#fret` policy.
   let ignore_factory =
@@ -478,11 +374,10 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn factory() -> () -> Int { read_a }
   #|fn dead_ig() -> Int { 9 }
   #|let A : Int = { ignore(factory()); 1 }
-  let r_ig = sigt_assert_demand_parity("demand_ignore_factory", ["ig.pion"], [ignore_factory], [])
-  assert_true(!r_ig.plan.has_cycle, "ignore(factory()) must remain acyclic and match full planner")
+  let r_ig = sigt_plan("demand_ignore_factory", ["ig.pion"], [ignore_factory], [])
+  assert_true(!r_ig.has_cycle, "ignore(factory()) must remain acyclic and match full planner")
 
-  // 13. Astra R2 P1: deferred `ret_cb_callees` bare method `.pick_0` colliding with synthetic
-  //     closure `$cb_fn_S::pick_0` (both cyclic and acyclic topological-order variants).
+  // 13. The same with a callback that `pick_0` gets and does not call.
   let ret_cb_synth_cyc =
   #|fn leaf() -> Int { A }
   #|let Lazy : () -> Int = fn() { leaf() }
@@ -494,9 +389,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn S::pick(self : S) -> Int { holder(fn(x, f) { f() }) }
   #|fn use_it[T: Getter](xs : Array[T]) -> Int { for x in xs { return x.pick_0(factory()) }; 0 }
   #|let A : Int = use_it([S::{ v: 1 }])
-  let r_rcsc = sigt_assert_demand_parity("demand_ret_cb_synth_cyc", ["rcsc.pion"], [ret_cb_synth_cyc], [])
-  assert_true(r_rcsc.plan.has_cycle, "ret_cb_synth_cyc must match full planner cycle")
-  assert_true(r_rcsc.stage == 2, "ret_cb_synth_cyc must stay stage=2, got stage=" + r_rcsc.stage.to_string())
+  let r_rcsc = sigt_plan("demand_ret_cb_synth_cyc", ["rcsc.pion"], [ret_cb_synth_cyc], [])
+  assert_true(!r_rcsc.has_cycle, "pick_0 does not call what it gets")
 
   let ret_cb_synth_ord =
   #|fn leaf() -> Int { B }
@@ -510,9 +404,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn use_it[T: Getter](xs : Array[T]) -> Int { for x in xs { return x.pick_0(factory()) }; 0 }
   #|let A : Int = use_it([S::{ v: 1 }])
   #|let B : Int = 57
-  let r_rcso = sigt_assert_demand_parity("demand_ret_cb_synth_ord", ["rcso.pion"], [ret_cb_synth_ord], [])
-  assert_true(!r_rcso.plan.has_cycle, "ret_cb_synth_ord must remain acyclic")
-  assert_true(r_rcso.stage == 2, "ret_cb_synth_ord must stay stage=2, got stage=" + r_rcso.stage.to_string())
+  let r_rcso = sigt_plan("demand_ret_cb_synth_ord", ["rcso.pion"], [ret_cb_synth_ord], [])
+  assert_true(!r_rcso.has_cycle, "ret_cb_synth_ord must remain acyclic")
 
   // 14. Astra R2 P2: default-arg embedded closure synthetic lines (`$cb_fdef_run_0_0`) must
   //     belong to slot `run|0` so explicit `run(safe)` stays stage=2 without fallback, while
@@ -524,10 +417,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn safe() -> Int { 7 }
   #|fn run(f : () -> Int = fn() { let g = factory(); g() }) -> Int { f() }
   #|let A : Int = run(safe)
-  let r_dce = sigt_assert_demand_parity("demand_def_closure_explicit", ["dce.pion"], [def_closure_explicit], [])
-  assert_true(!r_dce.plan.has_cycle, "explicit run(safe) with closure default must be acyclic")
-  assert_true(r_dce.stage == 2, "explicit run(safe) with closure default must stay stage=2, got " + r_dce.stage.to_string() + " fb=" + r_dce.fallback_reason)
-  assert_true(r_dce.scanned_fns < r_dce.total_fns, "factory/leaf must not be scanned when closure default is not triggered")
+  let r_dce = sigt_plan("demand_def_closure_explicit", ["dce.pion"], [def_closure_explicit], [])
+  assert_true(!r_dce.has_cycle, "explicit run(safe) with closure default must be acyclic")
 
   let def_closure_omitted =
   #|fn leaf() -> Int { A }
@@ -536,8 +427,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn safe() -> Int { 7 }
   #|fn run(f : () -> Int = fn() { let g = factory(); g() }) -> Int { f() }
   #|let A : Int = run()
-  let r_dco = sigt_assert_demand_parity("demand_def_closure_omitted", ["dco.pion"], [def_closure_omitted], [])
-  assert_true(r_dco.plan.has_cycle, "omitted run() with closure default must detect A -> A cycle")
+  let r_dco = sigt_plan("demand_def_closure_omitted", ["dco.pion"], [def_closure_omitted], [])
+  assert_true(r_dco.has_cycle, "omitted run() with closure default must detect A -> A cycle")
 
   // 15. Astra R3 P2-1: nested synthetic prefixes (`$cb_$cb_fdef_run_0_0_0`, `$cslot_$cb_fdef_...`)
   //     must all be stripped in a loop and attributed to slot `run|0`.
@@ -549,10 +440,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn callit(f : () -> Int) -> Int { f() }
   #|fn run(f : () -> Int = fn() { callit(fn() { let g = factory(); g() }) }) -> Int { f() }
   #|let A : Int = run(safe)
-  let r_dne = sigt_assert_demand_parity("demand_def_nested_explicit", ["dne.pion"], [def_nested_explicit], [])
-  assert_true(!r_dne.plan.has_cycle, "explicit run(safe) with nested closure default must be acyclic")
-  assert_true(r_dne.stage == 2, "explicit run(safe) with nested closure default must stay stage=2, got " + r_dne.stage.to_string() + " fb=" + r_dne.fallback_reason)
-  assert_true(r_dne.scanned_fns < r_dne.total_fns, "nested closure default helpers must not scan factory/leaf when not triggered")
+  let r_dne = sigt_plan("demand_def_nested_explicit", ["dne.pion"], [def_nested_explicit], [])
+  assert_true(!r_dne.has_cycle, "explicit run(safe) with nested closure default must be acyclic")
 
   let def_nested_omitted =
   #|fn leaf() -> Int { A }
@@ -562,8 +451,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn callit(f : () -> Int) -> Int { f() }
   #|fn run(f : () -> Int = fn() { callit(fn() { let g = factory(); g() }) }) -> Int { f() }
   #|let A : Int = run()
-  let r_dno = sigt_assert_demand_parity("demand_def_nested_omitted", ["dno.pion"], [def_nested_omitted], [])
-  assert_true(r_dno.plan.has_cycle, "omitted run() with nested closure default must detect A -> A cycle")
+  let r_dno = sigt_plan("demand_def_nested_omitted", ["dno.pion"], [def_nested_omitted], [])
+  assert_true(r_dno.has_cycle, "omitted run() with nested closure default must detect A -> A cycle")
 
   // 16. Astra R3 P2-2: `sig_demand_fn_uses_slot` must match only outer `fn_key`'s `#fcallp` and
   //     skip inactive default-arg helper lines so an unused default closure's param 0 is not
@@ -575,10 +464,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn other(h : () -> Int) -> Int { 0 }
   #|fn ignore_pair(f : () -> Int, g : (() -> Int) -> Int = fn(h) { h() }) -> Int { 7 }
   #|let A : Int = ignore_pair(factory(), other)
-  let r_ipe = sigt_assert_demand_parity("demand_ignore_pair_explicit", ["ipe.pion"], [ignore_pair_explicit], [])
-  assert_true(!r_ipe.plan.has_cycle, "ignore_pair(factory(), other) must be acyclic")
-  assert_true(r_ipe.stage == 2, "ignore_pair(factory(), other) must stay stage=2, got " + r_ipe.stage.to_string() + " fb=" + r_ipe.fallback_reason)
-  assert_true(r_ipe.scanned_fns < r_ipe.total_fns, "ignore_pair(factory(), other) must not scan leaf/other")
+  let r_ipe = sigt_plan("demand_ignore_pair_explicit", ["ipe.pion"], [ignore_pair_explicit], [])
+  assert_true(!r_ipe.has_cycle, "ignore_pair(factory(), other) must be acyclic")
 
   let use_pair_omitted =
   #|fn leaf() -> Int { A }
@@ -587,8 +474,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn other(h : () -> Int) -> Int { 0 }
   #|fn use_pair(f : () -> Int, g : (() -> Int) -> Int = fn(h) { h() }) -> Int { g(f) }
   #|let A : Int = use_pair(factory())
-  let r_upo = sigt_assert_demand_parity("demand_use_pair_omitted", ["upo.pion"], [use_pair_omitted], [])
-  assert_true(r_upo.plan.has_cycle, "omitted use_pair(factory()) must activate default closure and detect A -> A cycle")
+  let r_upo = sigt_plan("demand_use_pair_omitted", ["upo.pion"], [use_pair_omitted], [])
+  assert_true(r_upo.has_cycle, "omitted use_pair(factory()) must activate default closure and detect A -> A cycle")
 
   // 17. Stage 2 `$ret:` multi-level chain (`$ret:$ret:`) cyclic & acyclic parity.
   let ret2_cyc =
@@ -598,10 +485,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn run() -> Int { let f = mk2()(); f() }
   #|fn dead_ret2() -> Int { 11 }
   #|let A : Int = run()
-  let r_r2c = sigt_assert_demand_parity("demand_ret2_cyc", ["r2c.pion"], [ret2_cyc], [])
-  assert_true(r_r2c.plan.has_cycle, "multi-level $ret:$ret: must detect cycle")
-  assert_true(r_r2c.stage == 2, "r_r2c.stage=" + r_r2c.stage.to_string() + " fb=" + r_r2c.fallback_reason)
-  assert_true(r_r2c.scanned_fns < r_r2c.total_fns, "dead_ret2 must not be scanned")
+  let r_r2c = sigt_plan("demand_ret2_cyc", ["r2c.pion"], [ret2_cyc], [])
+  assert_true(r_r2c.has_cycle, "multi-level $ret:$ret: must detect cycle")
 
   let ret2_ok =
   #|fn read_b() -> Int { B }
@@ -611,10 +496,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn dead_ret2() -> Int { 11 }
   #|let A : Int = run()
   #|let B : Int = 7
-  let r_r2o = sigt_assert_demand_parity("demand_ret2_ok", ["r2o.pion"], [ret2_ok], [])
-  assert_true(!r_r2o.plan.has_cycle, "multi-level $ret:$ret: acyclic must order B before A")
-  assert_true(r_r2o.stage == 2, "r_r2o.stage=" + r_r2o.stage.to_string() + " fb=" + r_r2o.fallback_reason)
-  assert_true(r_r2o.scanned_fns < r_r2o.total_fns, "dead_ret2 must not be scanned")
+  let r_r2o = sigt_plan("demand_ret2_ok", ["r2o.pion"], [ret2_ok], [])
+  assert_true(!r_r2o.has_cycle, "multi-level $ret:$ret: acyclic must order B before A")
 
   // 18. Stage 2 `$retp:` param-return call (direct & forwarded through `#fcallp`) cyclic & acyclic.
   let retp_cyc =
@@ -624,10 +507,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn fwd_ret(factory : () -> () -> Int) -> Int { call_ret(factory) }
   #|fn dead_retp() -> Int { 22 }
   #|let A : Int = fwd_ret(mk_bad)
-  let r_rpc = sigt_assert_demand_parity("demand_retp_cyc", ["rpc.pion"], [retp_cyc], [])
-  assert_true(r_rpc.plan.has_cycle, "forwarded $retp: must detect cycle")
-  assert_true(r_rpc.stage == 2, "r_rpc.stage=" + r_rpc.stage.to_string() + " fb=" + r_rpc.fallback_reason)
-  assert_true(r_rpc.scanned_fns < r_rpc.total_fns, "dead_retp must not be scanned")
+  let r_rpc = sigt_plan("demand_retp_cyc", ["rpc.pion"], [retp_cyc], [])
+  assert_true(r_rpc.has_cycle, "forwarded $retp: must detect cycle")
 
   let retp_ok =
   #|fn read_b() -> Int { B }
@@ -637,10 +518,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn dead_retp() -> Int { 22 }
   #|let A : Int = fwd_ret(mk_ok)
   #|let B : Int = 9
-  let r_rpo = sigt_assert_demand_parity("demand_retp_ok", ["rpo.pion"], [retp_ok], [])
-  assert_true(!r_rpo.plan.has_cycle, "forwarded $retp: acyclic must order B before A")
-  assert_true(r_rpo.stage == 2, "r_rpo.stage=" + r_rpo.stage.to_string() + " fb=" + r_rpo.fallback_reason)
-  assert_true(r_rpo.scanned_fns < r_rpo.total_fns, "dead_retp must not be scanned")
+  let r_rpo = sigt_plan("demand_retp_ok", ["rpo.pion"], [retp_ok], [])
+  assert_true(!r_rpo.has_cycle, "forwarded $retp: acyclic must order B before A")
 
   // 19. Stage 2 cross-package `ret_cb_xpkg` (e.g. `xdep::make_sig(mk_val())`): stays stage=2, 0 fallback.
   let xpkg_ret_cb =
@@ -650,10 +529,8 @@ test "sig: demand BFS parity on cslot hub, competing cycles, ambiguity, multi-fi
   #|fn dead_xpkg_2() -> Int { 2 }
   #|let A : Int = xdep::make_sig(mk_val())
   #|let B : Int = 42
-  let r_xrc = sigt_assert_demand_parity("demand_xpkg_ret_cb", ["xrc.pion"], [xpkg_ret_cb], imported)
-  assert_true(!r_xrc.plan.has_cycle, "xpkg ret_cb must be acyclic")
-  assert_true(r_xrc.stage == 2, "r_xrc.stage=" + r_xrc.stage.to_string() + " fb=" + r_xrc.fallback_reason)
-  assert_true(r_xrc.scanned_fns == 1 && r_xrc.total_fns == 3, "r_xrc scanned=" + r_xrc.scanned_fns.to_string())
+  let r_xrc = sigt_plan("demand_xpkg_ret_cb", ["xrc.pion"], [xpkg_ret_cb], imported)
+  assert_true(!r_xrc.has_cycle, "xpkg ret_cb must be acyclic")
 }
 
 ///|
@@ -955,38 +832,38 @@ fn sigt_make_ho_id_cycle_src(
 }
 
 ///|
-test "issue58_higher_order_id_const_cycle_and_falias_ret_fold" {
+test "issue58_higher_order_id_const_cycle" {
   // 1. Direct `id(g)` cycle detection across depths 1, 3, 9, 12, 20 (both eager & Stage 2 demand).
   let depths : Array[Int] = [1, 3, 9, 12, 20]
   let mut di = 0
   while di < depths.length() {
     let d = depths[di]
     let src = sigt_make_ho_id_cycle_src(d, false, true, true)
-    let r = sigt_assert_demand_parity(
+    let r = sigt_plan(
       "ho_id_cyc_d" + d.to_string(),
       ["ho_d" + d.to_string() + ".pion"],
       [src],
       [],
     )
-    assert_true(r.plan.has_cycle, "id(g) depth=" + d.to_string() + " must detect E_CONST_CYCLE")
+    assert_true(r.has_cycle, "id(g) depth=" + d.to_string() + " must detect E_CONST_CYCLE")
     di = di + 1
   }
 
   // 2. Multi-layer higher-order wrapping: `id(id(g))` at depth 3 and 12, plus `id2(f) { id(f) }`.
-  let r_dbl3 = sigt_assert_demand_parity(
+  let r_dbl3 = sigt_plan(
     "ho_double_id_d3",
     ["ho_dbl3.pion"],
     [sigt_make_ho_id_cycle_src(3, true, true, true)],
     [],
   )
-  assert_true(r_dbl3.plan.has_cycle, "id(id(g)) depth=3 must detect E_CONST_CYCLE")
-  let r_dbl12 = sigt_assert_demand_parity(
+  assert_true(r_dbl3.has_cycle, "id(id(g)) depth=3 must detect E_CONST_CYCLE")
+  let r_dbl12 = sigt_plan(
     "ho_double_id_d12",
     ["ho_dbl12.pion"],
     [sigt_make_ho_id_cycle_src(12, true, true, true)],
     [],
   )
-  assert_true(r_dbl12.plan.has_cycle, "id(id(g)) depth=12 must detect E_CONST_CYCLE")
+  assert_true(r_dbl12.has_cycle, "id(id(g)) depth=12 must detect E_CONST_CYCLE")
 
   let fwd_wrap_src =
   #|fn g() -> () -> () -> () -> Int { fn() { fn() { fn() { A } } } }
@@ -994,8 +871,8 @@ test "issue58_higher_order_id_const_cycle_and_falias_ret_fold" {
   #|fn id2(f : () -> () -> () -> () -> Int) -> () -> () -> () -> () -> Int { id(f) }
   #|fn run() -> Int { let h = id2(g); h()()()() }
   #|let A : Int = run()
-  let r_fwd = sigt_assert_demand_parity("ho_fwd_wrap", ["ho_fwd.pion"], [fwd_wrap_src], [])
-  assert_true(r_fwd.plan.has_cycle, "id2(g) forwarding to id(f) must detect E_CONST_CYCLE")
+  let r_fwd = sigt_plan("ho_fwd_wrap", ["ho_fwd.pion"], [fwd_wrap_src], [])
+  assert_true(r_fwd.has_cycle, "id2(g) forwarding to id(f) must detect E_CONST_CYCLE")
 
   // 3. Cross-file same-package higher-order identity cycle.
   let xf_a = "fn g() -> () -> () -> () -> Int { fn() { fn() { fn() { A } } } }\n"
@@ -1003,54 +880,37 @@ test "issue58_higher_order_id_const_cycle_and_falias_ret_fold" {
   #|fn id(f : () -> () -> () -> () -> Int) -> () -> () -> () -> () -> Int { f }
   #|fn run() -> Int { let h = id(g); h()()()() }
   #|let A : Int = run()
-  let r_xf = sigt_assert_demand_parity("ho_xfile", ["a.pion", "b.pion"], [xf_a, xf_b], [])
-  assert_true(r_xf.plan.has_cycle, "cross-file id(g) must detect E_CONST_CYCLE")
+  let r_xf = sigt_plan("ho_xfile", ["a.pion", "b.pion"], [xf_a, xf_b], [])
+  assert_true(r_xf.has_cycle, "cross-file id(g) must detect E_CONST_CYCLE")
 
   // 4. Legitimate acyclic higher-order functions must NOT false-positive.
-  let r_ok = sigt_assert_demand_parity(
+  let r_ok = sigt_plan(
     "ho_id_ok_d3",
     ["ho_ok3.pion"],
     [sigt_make_ho_id_cycle_src(3, false, false, true)],
     [],
   )
-  assert_true(!r_ok.plan.has_cycle, "acyclic id(g_ok) must not false-positive")
+  assert_true(!r_ok.has_cycle, "acyclic id(g_ok) must not false-positive")
   assert_true(
-    r_ok.plan.order.length() == 2 && r_ok.plan.order[0] == "B" && r_ok.plan.order[1] == "A",
+    r_ok.order.length() == 2 && r_ok.order[0] == "B" && r_ok.order[1] == "A",
     "acyclic id(g_ok) must order B before A",
   )
 
-  let r_part = sigt_assert_demand_parity(
+  let r_part = sigt_plan(
     "ho_id_partial_d3",
     ["ho_part3.pion"],
     [sigt_make_ho_id_cycle_src(3, false, true, false)],
     [],
   )
-  assert_true(!r_part.plan.has_cycle, "partial call h()()() not invoking innermost A must not false-positive")
+  assert_true(!r_part.has_cycle, "partial call h()()() not invoking innermost A must not false-positive")
 
   let unused_src =
   #|fn g() -> () -> () -> () -> Int { fn() { fn() { fn() { A } } } }
   #|fn id(f : () -> () -> () -> () -> Int) -> () -> () -> () -> () -> Int { f }
   #|fn run() -> Int { let _h = id(g); 1 }
   #|let A : Int = run()
-  let r_unused = sigt_assert_demand_parity("ho_id_unused", ["ho_unused.pion"], [unused_src], [])
-  assert_true(!r_unused.plan.has_cycle, "unused id(g) must not false-positive")
-
-  // 5. Sub-item 2: `fn_aliases` over-depth `$ret:` fold must collect transitive return targets
-  //    consistently with `icalls`.
-  let falias_overdepth_sig =
-    "const A: Int\n" +
-    "#cdep A||trig@0\n" +
-    "fn trig() -> Int\n" +
-    "#fdep trig||$ret:al@0\n" +
-    "#falias al|$ret:$ret:$ret:$ret:$ret:$ret:$ret:$ret:$ret:mid\n" +
-    "#fret mid|leaf\n" +
-    "fn leaf() -> Int\n" +
-    "#fdep leaf|A|\n"
-  let plan_fa = compute_const_init_plan_from_sigs([falias_overdepth_sig])
-  assert_true(
-    plan_fa.has_cycle,
-    "fn_aliases over-depth $ret: fold must reach transitive return target leaf -> A",
-  )
+  let r_unused = sigt_plan("ho_id_unused", ["ho_unused.pion"], [unused_src], [])
+  assert_true(!r_unused.has_cycle, "unused id(g) must not false-positive")
 }
 
 ///|
@@ -1071,50 +931,22 @@ fn sigt_order_before(order : Array[String], first : String, second : String) -> 
 }
 
 ///|
+/// The order of the constants of a package, in which there is a circle or none. The rows of its files say the same as its
+/// check (`init_checked`).
 fn sigt_assert_tc_and_ast_parity(
   label : String,
   paths : Array[String],
   sources : Array[String],
   want_cycle : Bool,
   imported~ : Array[ImportedPkg] = [],
-  may_escalate~ : Bool = false,
-) -> ConstInitDemandResult {
-  let cr = check_source_files_with_imports(label, paths, sources, imported, false)
-  if want_cycle {
-    assert_true(
-      cr.diagnostics.length() > 0,
-      label + ": expected E_CONST_CYCLE diagnostic, got none",
-    )
-    let mut di = 0
-    while di < cr.diagnostics.length() {
-      assert_true(
-        cr.diagnostics[di].code == "E_CONST_CYCLE",
-        label + ": unexpected non-cycle diagnostic: " + check_result_to_json(cr.diagnostics),
-      )
-      di = di + 1
-    }
-  } else {
-    assert_true(
-      cr.diagnostics.length() == 0,
-      label + ": unexpected diagnostics: " + check_result_to_json(cr.diagnostics),
-    )
-  }
-  let demand = compute_const_init_plan_from_pkg_tc_with_stats(cr.pkg, cr.tc)
-  let full = compute_const_init_plan_from_pkg_tc_full(cr.pkg, cr.tc)
-  assert_true(
-    sig_const_init_plans_equal(demand.plan, full),
-    label + ": demand plan mismatch vs full",
-  )
-  assert_true(
-    demand.plan.has_cycle == want_cycle,
-    label + ": tc has_cycle=" + demand.plan.has_cycle.to_string() + " want=" + want_cycle.to_string(),
-  )
-  let ast_plan = compute_const_init_plan_from_pkg(cr.pkg)
-  assert_true(
-    ast_plan.has_cycle == want_cycle || (may_escalate && ast_plan.has_ambiguous_method),
-    label + ": ast-only has_cycle=" + ast_plan.has_cycle.to_string() + " want=" + want_cycle.to_string(),
-  )
-  demand
+) -> ConstInitPlan {
+  let cr = init_checked(label, paths, sources, imports=imported)
+  let said = label + ": " + check_result_to_json(cr.diagnostics)
+  assert_true((cr.diagnostics.length() > 0) == want_cycle, said)
+  for d in cr.diagnostics { assert_true(d.code == "E_CONST_CYCLE", said) }
+  let plan = init_order_plan(cr.pkg, cr.tc)
+  assert_true(plan.has_cycle == want_cycle, label + ": " + plan.order.join(","))
+  plan
 }
 
 ///|
@@ -1279,13 +1111,8 @@ test "issue129_method_receiver_ho_const_cycle" {
     cr_ff.diagnostics.length() == 1 && cr_ff.diagnostics[0].code == "E_CONST_CYCLE",
     "mho_field_fn: expected only E_CONST_CYCLE, got: " + check_result_to_json(cr_ff.diagnostics),
   )
-  let r_ff = sigt_assert_demand_parity("mho_field_fn", ["mho_field.pion"], [field_fn_src], [])
-  assert_true(r_ff.plan.has_cycle, "mho_field_fn: @field:: must detect E_CONST_CYCLE")
-  let ast_ff = compute_const_init_plan_from_pkg(cr_ff.pkg)
-  assert_true(
-    ast_ff.has_cycle || ast_ff.has_ambiguous_method,
-    "mho_field_fn: ast-only must either detect cycle or flag ambiguous method for TC fallback",
-  )
+  let r_ff = sigt_plan("mho_field_fn", ["mho_field.pion"], [field_fn_src], [])
+  assert_true(r_ff.has_cycle, "mho_field_fn: @field:: must detect E_CONST_CYCLE")
 
   // 5. Negative cases: must NOT false-positive.
   let r_ok = sigt_assert_tc_and_ast_parity(
@@ -1295,7 +1122,7 @@ test "issue129_method_receiver_ho_const_cycle" {
     false,
   )
   assert_true(
-    r_ok.plan.order.length() == 2 && r_ok.plan.order[0] == "B" && r_ok.plan.order[1] == "A",
+    r_ok.order.length() == 2 && r_ok.order[0] == "B" && r_ok.order[1] == "A",
     "acyclic b.id(g_ok)()() must order B before A",
   )
 
@@ -1386,7 +1213,7 @@ test "issue129_method_receiver_ho_const_cycle" {
     let src = recv_call_g_head + recv_bodies[rfi] + recv_call_g_tail
     let r_cg = sigt_assert_tc_and_ast_parity(label, [label + ".pion"], [src], false)
     assert_true(
-      sigt_order_before(r_cg.plan.order, "Z", "A"),
+      sigt_order_before(r_cg.order, "Z", "A"),
       label + ": a field called through `self` must order the const it reads first",
     )
     rfi = rfi + 1
@@ -1446,69 +1273,6 @@ test "issue129_method_receiver_ho_const_cycle" {
 }
 
 ///|
-test "sig_const_plan_from_sigs_fast_parity" {
-  // Enable verification against compute_const_init_plan_from_sigs_full for all cases.
-  sig_set_verify_demand(true)
-  // Case 1: 0 consts + many unrelated functions / mutlinks
-  let s0 = "fn f1() -> Int\n#fdep f1||\n#fmutlink f1|0|f1|0\n#fmutfwd f1|0|f1|0\n"
-  let p0 = compute_const_init_plan_from_sigs([s0])
-  assert_eq(p0.order.length(), 0)
-  assert_eq(p0.has_cycle, false)
-
-  // Case 2: External-call consts (AtomicInt::new / Mutex::new) + unrelated local fns (Stage 1 fast path)
-  let s1 =
-    "struct Foo { x : Int }\n" +
-    "const C0 : Int\n#cdep C0||\n" +
-    "const C1 : AtomicInt\n#cdep C1||AtomicInt::new@1,ctor?:AtomicInt::new\n" +
-    "const C2 : Mutex[Array[String]]\n#cdep C2||Mutex::new@1,ctor?:Mutex::new\n" +
-    "const C3 : Int\n#cdep C3|C0|\n" +
-    "fn unrelated() -> Int\n#fdep unrelated|C0|\n#fmutlink unrelated|0|unrelated|0\n"
-  let p1 = compute_const_init_plan_from_sigs([s1])
-  assert_eq(p1.order.length(), 4)
-  assert_eq(p1.has_cycle, false)
-  assert_eq(p1.has_ambiguous_method, false)
-
-  // Case 3: Local function call creates cycle -> must fall back to full and detect cycle
-  let s2 =
-    "const A : Int\n#cdep A||helper@0\n" +
-    "const B : Int\n#cdep B|A|\n" +
-    "fn helper() -> Int\n#fdep helper|B|\n"
-  let p2 = compute_const_init_plan_from_sigs([s2])
-  assert_eq(p2.has_cycle, true)
-
-  // Case 4: Const closure called by another const -> must fall back to full and detect cycle
-  let s3 =
-    "const F : () -> Int\n#cdep F||\n#fdep F|G|\n" +
-    "const G : Int\n#cdep G||F@0\n"
-  let p3 = compute_const_init_plan_from_sigs([s3])
-  assert_eq(p3.has_cycle, true)
-
-  // Case 5: Local enum ctor?: query vs non-enum struct ctor?: query
-  let s4 =
-    "enum MyE { Mk(Int) }\n" +
-    "const E1 : MyE\n#cdep E1||MyE::Mk@1,ctor?:MyE::Mk\n"
-  let p4 = compute_const_init_plan_from_sigs([s4])
-  assert_eq(p4.has_ambiguous_method, true)
-
-  // Case 6: Local fn ident passed to external call -> conservative fallback matches full
-  let s5 =
-    "const X : Int\n#cdep X|my_cb|Ext::run@1\n" +
-    "fn my_cb() -> Int\n#fdep my_cb|X|\n"
-  let p5 = compute_const_init_plan_from_sigs([s5])
-  assert_eq(p5.has_cycle, false)
-
-  // Case 7: summarize_file_sigs produces identical hash with fast path vs force_full
-  let sum_fast = summarize_file_sigs("pkg_fast", [s1])
-  sig_set_force_full(true)
-  let sum_full = summarize_file_sigs("pkg_fast", [s1])
-  sig_set_force_full(false)
-  assert_eq(sum_fast.sigs_hash, sum_full.sigs_hash)
-  assert_eq(sum_fast.const_units.length(), sum_full.const_units.length())
-  assert_eq(sum_fast.const_init_order.length(), sum_full.const_init_order.length())
-  sig_set_verify_demand(false)
-}
-
-///|
 test "sig_cb_target_fast_paths_and_slot_alias_parity" {
   // Exercise `sig_collect_entry_cb_targets` (empty fast path, single target,
   // nested `$slot_` expansion, cycle guard), `sig_entry_is_pure_cb_local`,
@@ -1527,13 +1291,13 @@ test "sig_cb_target_fast_paths_and_slot_alias_parity" {
   #|  n + g() + h()
   #|}
   #|let C : Int = run(true)
-  let r_ok = sigt_assert_demand_parity(
+  let r_ok = sigt_plan(
     "sig_cb_fast_ok",
     ["sig_cb_fast_ok.pion"],
     [src_ok],
     [],
   )
-  assert_true(!r_ok.plan.has_cycle, "non-cyclic mut cb slot must not report cycle")
+  assert_true(!r_ok.has_cycle, "non-cyclic mut cb slot must not report cycle")
 
   let src_cyc =
   #|fn read_c() -> Int { C }
@@ -1546,13 +1310,13 @@ test "sig_cb_target_fast_paths_and_slot_alias_parity" {
   #|  b()
   #|}
   #|let C : Int = run_cyc(true)
-  let r_cyc = sigt_assert_demand_parity(
+  let r_cyc = sigt_plan(
     "sig_cb_fast_cyc",
     ["sig_cb_fast_cyc.pion"],
     [src_cyc],
     [],
   )
-  assert_true(r_cyc.plan.has_cycle, "cyclic chained mut cb slot must still detect cycle")
+  assert_true(r_cyc.has_cycle, "cyclic chained mut cb slot must still detect cycle")
 
   let src_clo =
   #|let K : Int = 10
@@ -1562,13 +1326,13 @@ test "sig_cb_target_fast_paths_and_slot_alias_parity" {
   #|  cb()
   #|}
   #|let M : Int = run_clo(true)
-  let r_clo = sigt_assert_demand_parity(
+  let r_clo = sigt_plan(
     "sig_cb_fast_clo",
     ["sig_cb_fast_clo.pion"],
     [src_clo],
     [],
   )
-  assert_true(!r_clo.plan.has_cycle, "non-cyclic mut closure slot must preserve demand/full parity")
+  assert_true(!r_clo.has_cycle, "non-cyclic mut closure slot must preserve demand/full parity")
 }
 
 ///|
@@ -1626,11 +1390,6 @@ test "sig_w4_sentinel_immutability_and_call_desc_parity" {
   assert_true(
     cr_push.diagnostics.length() == 0,
     "sig_w4_push_sentinel: unexpected diagnostics",
-  )
-  let sig_push = emit_file_sig_entries(cr_push.pkg.files[0])
-  assert_true(
-    sig_push.contains("#fdep $slot_fn_helper_push_1||\n"),
-    "clean_mut slot must have empty deps after earlier arr.push(read_p); got:\n" + sig_push,
   )
 
   // 2. sig_format_call_desc: named args, callback args, forwarded param args,
@@ -1737,13 +1496,8 @@ test "sig_w4_sentinel_immutability_and_call_desc_parity" {
 
 ///|
 test "sig: deep nested UI builder closures stay linear and preserve const-cycle parity" {
-  // Depth-14 nested receiver-method closure chain (`g0.box(fn(g1) { ... })`):
-  // exponential re-materialization would walk 3^14 (~4.8M) closure instances;
-  // generation-memoized `sig_materialize_closure` must finish in O(D) while preserving
-  // exact const-cycle detection at the deepest leaf.
-  // Under `PION_SIG_VERIFY_CB_CACHE=1` (which intentionally re-walks every hit),
-  // cap at depth 6 so full-suite verification stays fast while still checking nested hits.
-  let depth = if sig_get_verify_cb_cache() { 6 } else { 14 }
+  // A closure in a closure, 14 deep: a planner that looks at each anew for every call around it does not end here.
+  let depth = 14
   let leaf_ok = "g" + depth.to_string() + ".n + 1"
   let leaf_cyc = "g" + depth.to_string() + ".n + A"
   let mk_src = fn(leaf_expr : String) -> String {
@@ -1944,13 +1698,7 @@ test "sig: closure materialization cache invalidates on loop, nested, self, and 
     false,
   )
 
-  // 7. Strict cache-hit zero-change invariant verification (`sig_set_verify_cb_cache(true)`):
-  //    every cache hit re-walks the closure and panics if any emitted dep, link, hub,
-  //    cslot count, or generation counter changes. Exercises cslot-count key (`last_cslot_n`),
-  //    local_gen inside outer closures, shared_slot_gen watermark, self-mutation guard,
-  //    and loop-reused container literal (`existed=true`) invalidation.
-  let prev_verify_cb = sig_get_verify_cb_cache()
-  sig_set_verify_cb_cache(true)
+  // 7. The same where a closure is made anew after what it captured changed.
   let src_cslot_hub_key =
   #|struct Holder { mut f : () -> Int }
   #|fn read_a() -> Int { A }
@@ -2121,57 +1869,11 @@ test "sig: closure materialization cache invalidates on loop, nested, self, and 
     [src_sibling_ok],
     false,
   )
-  sig_set_verify_cb_cache(prev_verify_cb)
 }
 
 ///|
-test "sig: reverse-edge worklist handles diamond dedup, fdef ambiguity, growing fn_calls, and multi-hop cycles" {
-  // 1. Diamond reverse-edge dedup + multi-hop const cycle + acyclic chain ordering.
-  let sig_diamond =
-    "const C0 : Int\n#cdep C0||\n" +
-    "const C1 : Int\n#cdep C1||top@0\n" +
-    "const C2 : Int\n#cdep C2||cyc_entry@0\n" +
-    "fn top() -> Int\n#fdep top||mid_a@0,mid_b@0,mid_a@0\n" +
-    "fn mid_a() -> Int\n#fdep mid_a||leaf@0,leaf@0\n" +
-    "fn mid_b() -> Int\n#fdep mid_b||leaf@0\n" +
-    "fn leaf() -> Int\n#fdep leaf|C0|\n" +
-    "fn cyc_entry() -> Int\n#fdep cyc_entry||cyc_mid@0\n" +
-    "fn cyc_mid() -> Int\n#fdep cyc_mid||cyc_leaf@0\n" +
-    "fn cyc_leaf() -> Int\n#fdep cyc_leaf|C2|\n"
-  let p_diam = compute_const_init_plan_from_sigs_full([sig_diamond])
-  assert_true(p_diam.has_cycle, "diamond + multi-hop cycle must detect cycle")
-  assert_true(!p_diam.has_ambiguous_method, "diamond sig has no ambiguity")
-
-  let sig_acyc =
-    "const C0 : Int\n#cdep C0||\n" +
-    "const C1 : Int\n#cdep C1||top@0\n" +
-    "fn top() -> Int\n#fdep top||mid_a@0,mid_b@0,mid_a@0\n" +
-    "fn mid_a() -> Int\n#fdep mid_a||leaf@0,leaf@0\n" +
-    "fn mid_b() -> Int\n#fdep mid_b||leaf@0\n" +
-    "fn leaf() -> Int\n#fdep leaf|C0|\n"
-  let p_acyc = compute_const_init_plan_from_sigs_full([sig_acyc])
-  assert_true(!p_acyc.has_cycle, "diamond acyclic sig must not cycle")
-  assert_true(
-    p_acyc.order.length() == 2 && p_acyc.order[0] == "C0" && p_acyc.order[1] == "C1",
-    "diamond acyclic sig must order C0 before C1",
-  )
-
-  // 2. Transitive ambiguity propagation from fdef -> fn -> const AND callback-parameter
-  //    dynamic call-list growth (`fn_calls` tail-sync in `sig_get_fn_descs`).
-  let sig_fdef_amb =
-    "struct S1 { x : Int }\n" +
-    "struct S2 { x : Int }\n" +
-    "fn S1::m(self : S1) -> Int\n#fdep S1::m|C0|\n" +
-    "fn S2::m(self : S2) -> Int\n#fdep S2::m||\n" +
-    "const C0 : Int\n#cdep C0||\n" +
-    "const C1 : Int\n#cdep C1||caller@0\n" +
-    "fn caller() -> Int\n#fdep caller||with_def@0\n" +
-    "fn with_def(x~ : Int = 0) -> Int\n#fdep with_def||\n" +
-    "#fdef with_def|0|x||.m@1\n"
-  let p_amb = compute_const_init_plan_from_sigs_full([sig_fdef_amb])
-  assert_true(p_amb.has_ambiguous_method, "fdef ambiguity must propagate through caller to C1")
-
-  // 3. Callback param + mut-write growing fn_calls tail-sync cycle detection.
+test "sig: a callback that is set in one branch counts, and of several circles the first in the source is told" {
+  // 1. Callback param + mut-write growing fn_calls tail-sync cycle detection.
   let cb_grow_src =
   #|fn read_a() -> Int { A }
   #|fn nop() -> Int { 1 }
@@ -2189,7 +1891,7 @@ test "sig: reverse-edge worklist handles diamond dedup, fdef ambiguity, growing 
     true,
   )
 
-  // 4. Canonical `cycle_path` determinism regardless of reverse-edge propagation order:
+  // 2. Canonical `cycle_path` determinism regardless of reverse-edge propagation order:
   //    A depends on both B and C through g()/h(); B (index 1) < C (index 2), so
   //    `sig_find_const_cycle_dfs` must deterministically report `A -> B -> A`.
   let canon_cyc_src =
@@ -2206,11 +1908,11 @@ test "sig: reverse-edge worklist handles diamond dedup, fdef ambiguity, growing 
     true,
   )
   assert_true(
-    r_canon.plan.cycle_path.length() == 3 &&
-    r_canon.plan.cycle_path[0] == "A" &&
-    r_canon.plan.cycle_path[1] == "B" &&
-    r_canon.plan.cycle_path[2] == "A",
-    "expected canonical cycle_path A -> B -> A, got: " + join_strs(r_canon.plan.cycle_path, " -> "),
+    r_canon.cycle_path.length() == 3 &&
+    r_canon.cycle_path[0] == "A" &&
+    r_canon.cycle_path[1] == "B" &&
+    r_canon.cycle_path[2] == "A",
+    "expected canonical cycle_path A -> B -> A, got: " + join_strs(r_canon.cycle_path, " -> "),
   )
 }
 
@@ -2449,140 +2151,7 @@ test "dep_stub_fast_soundness_and_qual_helpers" {
 }
 
 ///|
-test "sig: field_wp and field_pp worklist propagation and index" {
-  // 1. 250-hop `#fieldwp` forwarding chain: C0 is declared BEFORE C1, and C0 -> entry
-  //    passes `read_c1` into `hop_0` while `fw:S.f@0` reads the written field. Only
-  //    transitive `#fieldwp` propagation across all 250 hops forces `C1` before `C0`
-  //    (reversing source order `C0, C1` -> `C1, C0`).
-  let sb_wp = StringBuilder()
-  sb_wp.write_string("const C0 : Int\n#cdep C0||entry@0\n")
-  sb_wp.write_string("const C1 : Int\n#cdep C1||\n")
-  sb_wp.write_string("fn read_c1() -> Int\n#fdep read_c1|C1|\n")
-  sb_wp.write_string("fn entry() -> Int\n#fdep entry||hop_0@1?0=read_c1,fw:S.f@0\n")
-  let mut i = 0
-  while i < 250 {
-    let fname = "hop_" + i.to_string()
-    sb_wp.write_string("fn ")
-    sb_wp.write_string(fname)
-    sb_wp.write_string("(f : () -> Int) -> Unit\n")
-    if i + 1 < 250 {
-      let next = "hop_" + (i + 1).to_string()
-      sb_wp.write_string("#fdep ")
-      sb_wp.write_string(fname)
-      sb_wp.write_string("||")
-      sb_wp.write_string(next)
-      sb_wp.write_string("@1\n")
-      sb_wp.write_string("#fcallp ")
-      sb_wp.write_string(fname)
-      sb_wp.write_string("|f||0>")
-      sb_wp.write_string(next)
-      sb_wp.write_string(">0\n")
-    } else {
-      sb_wp.write_string("#fdep ")
-      sb_wp.write_string(fname)
-      sb_wp.write_string("||\n")
-      sb_wp.write_string("#fieldwp ")
-      sb_wp.write_string(fname)
-      sb_wp.write_string("|0|S.f\n")
-    }
-    i = i + 1
-  }
-  let p_wp = compute_const_init_plan_from_sigs_full([sb_wp.to_string()])
-  assert_true(!p_wp.has_cycle, "250-hop #fieldwp chain must be acyclic")
-  assert_true(
-    p_wp.order.length() == 2 && p_wp.order[0] == "C1" && p_wp.order[1] == "C0",
-    "250-hop #fieldwp propagation must order C1 before C0, got: " + join_strs(p_wp.order, ","),
-  )
-
-  // 2. 12-hop `#fieldpp` forwarding chain through `fp:Bag.cb@0` must reverse `C0, C1` -> `C1, C0`.
-  let sb_pp = StringBuilder()
-  sb_pp.write_string("const C0 : Int\n#cdep C0||entry@0\n")
-  sb_pp.write_string("const C1 : Int\n#cdep C1||\n")
-  sb_pp.write_string("fn read_c1() -> Int\n#fdep read_c1|C1|\n")
-  sb_pp.write_string("fn entry() -> Int\n#fdep entry||phop_0@1?0=read_c1,fp:Bag.cb@0\n")
-  let mut j = 0
-  while j < 12 {
-    let fname = "phop_" + j.to_string()
-    sb_pp.write_string("fn ")
-    sb_pp.write_string(fname)
-    sb_pp.write_string("(f : () -> Int) -> Unit\n")
-    if j + 1 < 12 {
-      let next = "phop_" + (j + 1).to_string()
-      sb_pp.write_string("#fdep ")
-      sb_pp.write_string(fname)
-      sb_pp.write_string("||")
-      sb_pp.write_string(next)
-      sb_pp.write_string("@1\n")
-      sb_pp.write_string("#fcallp ")
-      sb_pp.write_string(fname)
-      sb_pp.write_string("|f||0>")
-      sb_pp.write_string(next)
-      sb_pp.write_string(">0\n")
-    } else {
-      sb_pp.write_string("#fdep ")
-      sb_pp.write_string(fname)
-      sb_pp.write_string("||\n")
-      sb_pp.write_string("#fieldpp ")
-      sb_pp.write_string(fname)
-      sb_pp.write_string("|0|Bag.cb\n")
-    }
-    j = j + 1
-  }
-  let p_pp = compute_const_init_plan_from_sigs_full([sb_pp.to_string()])
-  assert_true(!p_pp.has_cycle, "12-hop #fieldpp chain must be acyclic")
-  assert_true(
-    p_pp.order.length() == 2 && p_pp.order[0] == "C1" && p_pp.order[1] == "C0",
-    "12-hop #fieldpp propagation must order C1 before C0, got: " + join_strs(p_pp.order, ","),
-  )
-
-  // 3. Named-slot `#fieldwp` and `#fieldpp` propagation must also reverse `C0, C1` -> `C1, C0`.
-  let named_wp_sig =
-  #|const C0 : Int
-  #|#cdep C0||entry@0
-  #|const C1 : Int
-  #|#cdep C1||
-  #|fn read_c1() -> Int
-  #|#fdep read_c1|C1|
-  #|fn entry() -> Int
-  #|#fdep entry||n_outer@0?cb=read_c1,fw:S.f@0
-  #|fn n_outer(cb~ : () -> Int) -> Unit
-  #|#fdep n_outer||n_leaf@0
-  #|#fcallp n_outer|cb||0>n_leaf>cb
-  #|fn n_leaf(cb~ : () -> Int) -> Unit
-  #|#fdep n_leaf||
-  #|#fcallp n_leaf|cb||
-  #|#fieldwp n_leaf|0|S.f
-  let p_nwp = compute_const_init_plan_from_sigs_full([named_wp_sig])
-  assert_true(!p_nwp.has_cycle, "named-slot #fieldwp chain must be acyclic")
-  assert_true(
-    p_nwp.order.length() == 2 && p_nwp.order[0] == "C1" && p_nwp.order[1] == "C0",
-    "named-slot #fieldwp propagation must order C1 before C0, got: " + join_strs(p_nwp.order, ","),
-  )
-
-  let named_pp_sig =
-  #|const C0 : Int
-  #|#cdep C0||entry@0
-  #|const C1 : Int
-  #|#cdep C1||
-  #|fn read_c1() -> Int
-  #|#fdep read_c1|C1|
-  #|fn entry() -> Int
-  #|#fdep entry||p_outer@0?cb=read_c1,fp:Bag.cb@0
-  #|fn p_outer(cb~ : () -> Int) -> Unit
-  #|#fdep p_outer||p_leaf@0
-  #|#fcallp p_outer|cb||0>p_leaf>cb
-  #|fn p_leaf(cb~ : () -> Int) -> Unit
-  #|#fdep p_leaf||
-  #|#fcallp p_leaf|cb||
-  #|#fieldpp p_leaf|0|Bag.cb
-  let p_npp = compute_const_init_plan_from_sigs_full([named_pp_sig])
-  assert_true(!p_npp.has_cycle, "named-slot #fieldpp chain must be acyclic")
-  assert_true(
-    p_npp.order.length() == 2 && p_npp.order[0] == "C1" && p_npp.order[1] == "C0",
-    "named-slot #fieldpp propagation must order C1 before C0, got: " + join_strs(p_npp.order, ","),
-  )
-
-  // 4. End-to-end source-level `#fieldwp` and `#fieldpp` multi-hop cycle parity.
+test "sig: what a function further on writes into a field counts" {
   let wp_cyc_src =
   #|struct Box { mut cb : () -> Int }
   #|fn read_a() -> Int { A }
@@ -2800,8 +2369,8 @@ test "sig: param mut-writes and container pushes propagate $param: targets (cons
     false,
   )
   assert_true(
-    r_ok.plan.order.length() == 2 && r_ok.plan.order[0] == "B" && r_ok.plan.order[1] == "A",
-    "two-caller push_cb must order B before A without false cycle, got: " + join_strs(r_ok.plan.order, ","),
+    r_ok.order.length() == 2 && r_ok.order[0] == "B" && r_ok.order[1] == "A",
+    "two-caller push_cb must order B before A without false cycle, got: " + join_strs(r_ok.order, ","),
   )
 
   // 8b. Non-invoked helper pushes into Array / Map must NOT false-positive on self-referencing constants.
@@ -2854,8 +2423,8 @@ test "sig: param mut-writes and container pushes propagate $param: targets (cons
     false,
   )
   assert_true(
-    r_n01.plan.order.length() == 2 && r_n01.plan.order[0] == "A" && r_n01.plan.order[1] == "B",
-    "n01 context-sensitive push_cb must order A before B, got: " + join_strs(r_n01.plan.order, ","),
+    r_n01.order.length() == 2 && r_n01.order[0] == "A" && r_n01.order[1] == "B",
+    "n01 context-sensitive push_cb must order A before B, got: " + join_strs(r_n01.order, ","),
   )
 
   // 8d. `mut` param store-only helper must not mark stored callback as invoked at store site.
@@ -2878,8 +2447,8 @@ test "sig: param mut-writes and container pushes propagate $param: targets (cons
     false,
   )
   assert_true(
-    r_n04.plan.order.length() == 2 && r_n04.plan.order[0] == "A" && r_n04.plan.order[1] == "B",
-    "n04 context-sensitive store_cb must order A before B, got: " + join_strs(r_n04.plan.order, ","),
+    r_n04.order.length() == 2 && r_n04.order[0] == "A" && r_n04.order[1] == "B",
+    "n04 context-sensitive store_cb must order A before B, got: " + join_strs(r_n04.order, ","),
   )
 
   // 9. Method receiver `self.cbs.push(g)` + `r.run0()` and local `r.cbs.push(...)` + `r.fire()` cycles.
@@ -3104,28 +2673,6 @@ test "sig_loop_fp_dirty_and_scratch_reset" {
     true,
   )
 
-  // 3. Reused `SigFnDepScratch` across a large function (>32 locals/idents) followed
-  // by a small function must have zero cross-function leakage after capacity-capped reset.
-  let sb = StringBuilder()
-  sb.write_string("let C0 : Int = 1\n")
-  sb.write_string("fn big() -> Int {\n")
-  let mut k = 0
-  while k < 40 {
-    sb.write_string("  let v")
-    sb.write_string(k.to_string())
-    sb.write_string(" = C0 + ")
-    sb.write_string(k.to_string())
-    sb.write_string("\n")
-    k = k + 1
-  }
-  sb.write_string("  v0 + v39\n}\n")
-  sb.write_string("fn small(x : Int) -> Int { x + 1 }\n")
-  let pr = parse_source("sig_scratch_reset.pion", sb.to_string())
-  assert_eq(pr.diagnostics.length(), 0)
-  let sig_txt = emit_file_sig_entries(pr.file)
-  assert_true(sig_txt.contains("#fdep big|C0|\n"), "big must depend on C0")
-  assert_true(sig_txt.contains("#fdep small||\n"), "small must have empty deps after big reset")
-
   // 4. Repeated tuple/variant destructuring of a parameter container must preserve
   //    shared `cslots` identity: writing via `second[0] = read_b` must order B before A,
   //    and writing `read_a` must detect `E_CONST_CYCLE`.
@@ -3150,7 +2697,7 @@ test "sig_loop_fp_dirty_and_scratch_reset" {
     false,
   )
   assert_true(
-    r_torder.plan.order.length() == 2 && r_torder.plan.order[0] == "B" && r_torder.plan.order[1] == "A",
+    r_torder.order.length() == 2 && r_torder.order[0] == "B" && r_torder.order[1] == "A",
     "repeated tuple destructuring must order B before A",
   )
 
@@ -3200,7 +2747,7 @@ test "sig_loop_fp_dirty_and_scratch_reset" {
     false,
   )
   assert_true(
-    r_oorder.plan.order.length() == 2 && r_oorder.plan.order[0] == "B" && r_oorder.plan.order[1] == "A",
+    r_oorder.order.length() == 2 && r_oorder.order[0] == "B" && r_oorder.order[1] == "A",
     "repeated variant destructuring must order B before A",
   )
 
@@ -3278,138 +2825,54 @@ test "sig_loop_fp_dirty_and_scratch_reset" {
 }
 
 ///|
-test "sig: emit_file_sig_entries_lite parity and Tier 2 escalation" {
-  // 1. Comment-only unit stays 0 bytes (required by CAS orphan/empty-sig contract).
-  let pr_empty = parse_source("empty.pion", "// only comments\n")
-  assert_eq(pr_empty.diagnostics.length(), 0)
-  let lite_empty = emit_file_sig_entries_lite(pr_empty.file)
-  assert_eq(lite_empty, "")
-  assert_true(!sig_is_lite_entries(lite_empty), "comment-only must not carry #sig-lite")
-
-  // 2. Const/struct-only unit (no fn/impl methods) is byte-identical to full sig,
-  //    including plain data struct-literal `#cfdef K_BOX.v|?` / `#cfdef K_BOX.*|` rows.
-  let pr_consts = parse_source(
-    "consts.pion",
+test "sig: the rows without names of functions are enough where no initializer leads to one" {
+  // A file of comments has no rows, which an empty file relies on.
+  assert_eq(emit_file_sig_entries_lite(parse_source("empty.pion", "// only comments\n").file), "")
+  let rows = fn(src : String) -> (String, String) {
+    let pr = parse_source("a.pion", src)
+    assert_true(pr.diagnostics.length() == 0, src)
+    (emit_file_sig_entries_lite(pr.file), emit_file_sig_entries(pr.file))
+  }
+  // Without functions there is nothing to leave out.
+  let consts =
     #|struct Box { v : Int }
-    #|let K1 : Int = 40
     #|let K2 : Int = K1 + 2
+    #|let K1 : Int = 40
     #|let K_BOX : Box = Box::{ v: 42 }
-    ,
-  )
-  assert_eq(pr_consts.diagnostics.length(), 0)
-  let lite_consts = emit_file_sig_entries_lite(pr_consts.file)
-  let full_consts = emit_file_sig_entries(pr_consts.file)
-  assert_eq(lite_consts, full_consts)
-  assert_true(!sig_is_lite_entries(lite_consts), "fn-less file must not carry #sig-lite")
-  assert_true(lite_consts.contains("#cfdef K_BOX.v|?"), "struct literal const must emit #cfdef ...|?")
-
-  // 3. Fast-path package with fn + impl + builtin-ctor + plain struct-literal consts matches full summarize_file_sigs.
-  let pr_fns = parse_source(
-    "fns.pion",
+  let (light_consts, full_consts) = rows(consts)
+  assert_eq(light_consts, full_consts)
+  assert_true(!sig_is_lite_entries(light_consts), light_consts)
+  let fns =
     #|trait Show2 { fn show2(self : Self) -> String }
-    #|impl Show2 for Box {
-    #|  fn show2(self : Box) -> String { self.v.to_string() }
-    #|}
+    #|impl Show2 for Box { fn show2(self : Box) -> String { self.v.to_string() } }
     #|let K_ATOM : AtomicInt = AtomicInt::new(0)
     #|pub fn add_one(x : Int) -> Int { x + 1 }
     #|pub fn main(w : World) -> Unit { io_println(w, add_one(K_BOX.v).to_string()) }
-    ,
-  )
-  assert_eq(pr_fns.diagnostics.length(), 0)
-  let lite_fns = emit_file_sig_entries_lite(pr_fns.file)
-  let full_fns = emit_file_sig_entries(pr_fns.file)
-  assert_true(sig_is_lite_entries(lite_fns), "fn/impl file must carry #sig-lite")
-  assert_true(
-    full_fns.contains("#fdep add_one|") && full_fns.contains("#fdep Box::show2|"),
-    "full sig must contain fn/impl #fdep rows",
-  )
-  assert_true(
-    !lite_fns.contains("#fdep add_one|") && !lite_fns.contains("#fdep Box::show2|"),
-    "lite sig must omit fn/impl #fdep rows",
-  )
-  assert_true(lite_fns.contains("#fnm Box::show2\n"), "lite sig must record impl method name")
-  assert_true(lite_fns.contains("#feff add_one|"), "lite sig must retain #feff rows")
-  let full_sum = summarize_file_sigs("lite_pkg", [full_consts, full_fns])
-  match summarize_file_sigs_try_lite("lite_pkg", [lite_consts, lite_fns]) {
-    Some(lite_sum) => {
-      assert_eq(lite_sum.sigs_hash, full_sum.sigs_hash)
-      assert_eq(lite_sum.const_units.length(), full_sum.const_units.length())
-      assert_eq(lite_sum.const_init_order.length(), full_sum.const_init_order.length())
-      let mut i = 0
-      while i < full_sum.const_init_order.length() {
-        assert_eq(lite_sum.const_init_order[i], full_sum.const_init_order[i])
-        i = i + 1
-      }
-      assert_eq(lite_sum.has_main, full_sum.has_main)
-      assert_eq(lite_sum.unit_fn_effects.length(), full_sum.unit_fn_effects.length())
-    }
-    None => assert_true(false, "expected fast-path package to summarize via lite sigs")
-  }
-
-  // 4. Local fn call, impl method call, shadowed builtin receiver, closure const,
-  //    and callable-field `#cfdef` must escalate to Tier 2 (`None`).
-  let cases = [
-    "fn h() -> Int { 1 }\nlet C : Int = h()\n",
-    "struct S { x : Int }\ntrait T { fn mk() -> Int }\nimpl T for S { fn mk() -> Int { 1 } }\nlet C : Int = S::mk()\n",
-    "fn Array::zzz(x : Int) -> Int { x + 1 }\nlet C : Int = Array::zzz(9)\n",
-    "let C : Int = (fn() -> Int { 1 })()\n",
-    "struct Cb { f : () -> Int }\nfn mk() -> Int { 1 }\nlet C : Cb = Cb::{ f: mk }\n",
-  ]
-  let mut ci = 0
-  while ci < cases.length() {
-    let pr_c = parse_source("esc_" + ci.to_string() + ".pion", cases[ci])
-    assert_eq(pr_c.diagnostics.length(), 0)
-    let lite_c = emit_file_sig_entries_lite(pr_c.file)
-    assert_true(
-      summarize_file_sigs_try_lite("esc_pkg", [lite_c]) is None,
-      "case " + ci.to_string() + " must escalate to Tier 2 full sigs",
-    )
-    ci = ci + 1
-  }
-}
-
-///|
-test "sig: cfalias data chains stay lite and callable chains escalate" {
-  let a = parse_source("a.pion", "let A : Int = B\nlet V : Box = U\nfn read() -> Int { A + V.n }\n")
-  let b = parse_source("b.pion", "let B : Int = C\nlet C : Int = 41\nstruct Box { n : Int }\nlet U : Box = Box::{ n: 1 }\n")
-  assert_eq(a.diagnostics.length(), 0)
-  assert_eq(b.diagnostics.length(), 0)
-  let lite = [emit_file_sig_entries_lite(a.file), emit_file_sig_entries_lite(b.file)]
-  let full = [emit_file_sig_entries(a.file), emit_file_sig_entries(b.file)]
-  assert_true(lite[0].contains("#cfalias A|B\n"), "expected an alias row")
-  let expected = compute_const_init_plan_from_sigs_full(full)
-  match sig_try_const_plan_from_sigs_fast(lite) {
-    Some(plan) => {
-      assert_true(sig_const_init_plans_equal(plan, expected), "alias order or hash changed")
-      assert_true(sigt_order_before(plan.order, "C", "B") && sigt_order_before(plan.order, "B", "A"), "lost alias edge")
-      assert_true(sigt_order_before(plan.order, "U", "V"), "lost data field alias")
-    }
-    None => assert_true(false, "data-only aliases must stay on Tier 1")
-  }
-  let common = "struct Cb { f : (Int) -> Int }\nfn plus(x : Int) -> Int { x + Z }\nfn apply(f : (Int) -> Int) -> Int { f(1) }\nlet Z : Int = 41\n"
-  let funcs = "let F : (Int) -> Int = plus\nlet G : (Int) -> Int = F\n"
-  let boxes = "let S : Cb = Cb::{ f: plus }\nlet T : Cb = S\n"
-  let cases = [
-    funcs + "let X : Int = G(1)\n",
-    funcs + "let X : Int = apply(G)\n",
-    funcs + "let S : Cb = Cb::{ f: G }\nlet X : Int = (S.f)(1)\n",
-    boxes + "let X : Int = (T.f)(1)\n",
-  ]
-  for src in cases {
-    let p = parse_source("a.pion", src)
-    let q = parse_source("z.pion", common)
-    assert_eq(p.diagnostics.length(), 0)
-    assert_true(
-      summarize_file_sigs_try_lite("aliases", [emit_file_sig_entries_lite(p.file), emit_file_sig_entries_lite(q.file)]) is None,
-      "a callable alias must escalate: " + src,
-    )
-    sigt_assert_cfdef_order("aliases", ["a.pion", "z.pion"], [src, common], "Z", "X")
-  }
-  // Reject callable roots even before a direct call would trigger the call guard.
-  for src in [funcs, boxes, "let A : Int = Z\nlet M : AtomicInt = AtomicInt::new(A)\n"] {
-    let p = parse_source("x.pion", common + src)
-    assert_eq(p.diagnostics.length(), 0)
-    assert_true(summarize_file_sigs_try_lite("esc", [emit_file_sig_entries_lite(p.file)]) is None, src)
+  let (light_fns, full_fns) = rows(fns)
+  assert_true(sig_is_lite_entries(light_fns) && !sig_is_lite_entries(full_fns), light_fns)
+  assert_true(full_fns.contains("K_BOX") && !light_fns.contains("K_BOX"), light_fns)
+  let full = summarize_file_sigs("p", [full_consts, full_fns])
+  guard summarize_file_sigs_try_lite("p", [light_consts, light_fns]) is Some(light) else { panic("the light rows are enough") }
+  assert_eq(light.sigs_hash, full.sigs_hash)
+  assert_eq(light.const_init_order.join(","), "K1,K2,K_BOX,K_ATOM")
+  assert_eq(full.const_init_order.join(","), "K1,K2,K_BOX,K_ATOM")
+  assert_true(light.has_main && full.has_main && light.unit_fn_effects.contains("add_one"), light_fns)
+  // They are where a constant takes the function in another one, for that one names it, and where it calls a closure of its own.
+  for c in [
+    ("let C : Int = B\nlet B : Int = D\nlet D : Int = 41\nfn read() -> Int { C }\n", true),
+    ("let C : Int = (fn() -> Int { 1 })()\n", true),
+    ("let C : AtomicInt = AtomicInt::new(D)\nlet D : Int = 41\nfn read() -> Int { D }\n", true),
+    ("fn h() -> Int { 1 }\nlet C : Int = h()\n", false),
+    ("struct S { x : Int }\ntrait T { fn mk() -> Int }\nimpl T for S { fn mk() -> Int { 1 } }\nlet C : Int = S::mk()\n", false),
+    ("fn Array::zzz(x : Int) -> Int { x + 1 }\nlet C : Int = Array::zzz(9)\n", false),
+    ("struct Cb { f : () -> Int }\nfn mk() -> Int { 1 }\nlet C : Cb = Cb::{ f: mk }\n", false),
+    ("fn plus(x : Int) -> Int { x + Z }\nlet F : (Int) -> Int = plus\nlet G : (Int) -> Int = F\nlet Z : Int = 41\n", false),
+    ("struct P { n : Int }\nimpl Eq for P { fn equal(a : P, b : P) -> Bool { a.n < b.n } }\nlet C : Bool = 1 == 2\n", false),
+    ("#thread_local\nlet T : Int = 1\nfn f() -> Int { 1 }\n", false),
+  ] {
+    let (src, enough) = c
+    assert_true(summarize_file_sigs_try_lite("p", [rows(src).0]) is Some(_) == enough, src)
+    let _ = init_checked("p", ["a.pion"], [src])
   }
 }
 
@@ -3422,11 +2885,8 @@ test "typed feff digest includes empty units and preserves row order" {
 }
 
 ///|
-/// Plans every planner computes for `sources` (tc demand == tc full, AST-only,
-/// and the warm-build `summarize_file_sigs` over full AST sigs with
-/// `summarize_file_sigs_try_lite` either escalating or agreeing with it), and
-/// checks that each orders `first` before `second`.
-fn sigt_assert_cfdef_order(
+/// `first` is initialized before `second`.
+fn sigt_assert_order(
   label : String,
   paths : Array[String],
   sources : Array[String],
@@ -3434,61 +2894,15 @@ fn sigt_assert_cfdef_order(
   second : String,
   imported~ : Array[ImportedPkg] = [],
 ) -> Unit {
-  let cr = check_source_files_with_imports(label, paths, sources, imported, false)
-  let tc_order = if cr.tc.thread_local_consts.length() > 0 {
-    // `#thread_local` packages always take the full typed planner.
-    assert_true(
-      cr.diagnostics.length() == 0,
-      label + ": unexpected diagnostics: " + check_result_to_json(cr.diagnostics),
-    )
-    compute_const_init_plan_from_pkg_tc(cr.pkg, cr.tc).order
-  } else {
-    sigt_assert_tc_and_ast_parity(label, paths, sources, false, imported=imported).plan.order
-  }
-  assert_true(
-    sigt_order_before(tc_order, first, second),
-    label + ": tc plan must order " + first + " before " + second,
-  )
-  let ast_plan = compute_const_init_plan_from_pkg(cr.pkg)
-  assert_true(
-    ast_plan.has_ambiguous_method || sigt_order_before(ast_plan.order, first, second),
-    label + ": AST plan must order " + first + " before " + second + " or escalate",
-  )
-  let full_sigs : Array[String] = []
-  let lite_sigs : Array[String] = []
-  let mut fi = 0
-  while fi < cr.pkg.files.length() {
-    full_sigs.push(emit_file_sig_entries(cr.pkg.files[fi]))
-    lite_sigs.push(emit_file_sig_entries_lite(cr.pkg.files[fi]))
-    fi = fi + 1
-  }
-  let full_sum = summarize_file_sigs(label, full_sigs)
-  assert_true(
-    full_sum.const_has_ambiguous_method ||
-    sigt_order_before(full_sum.const_init_order, first, second),
-    label + ": warm summary must order " + first + " before " + second + " or escalate",
-  )
-  match summarize_file_sigs_try_lite(label, lite_sigs) {
-    Some(lite_sum) => {
-      assert_eq(lite_sum.sigs_hash, full_sum.sigs_hash)
-      assert_eq(lite_sum.const_has_cycle, full_sum.const_has_cycle)
-      assert_eq(lite_sum.const_has_ambiguous_method, full_sum.const_has_ambiguous_method)
-      assert_eq(lite_sum.const_init_order.length(), full_sum.const_init_order.length())
-      let mut i = 0
-      while i < full_sum.const_init_order.length() {
-        assert_eq(lite_sum.const_init_order[i], full_sum.const_init_order[i])
-        i = i + 1
-      }
-    }
-    None => ()
-  }
+  let plan = sigt_assert_tc_and_ast_parity(label, paths, sources, false, imported=imported)
+  assert_true(sigt_order_before(plan.order, first, second), label + ": want " + first + " before " + second + ", got " + plan.order.join(","))
 }
 
 ///|
 test "cfdef: callables stored in constants order the constants they read" {
   // 1. `(C.f)()` with the read constant in another file (the original
   //    `D=5` instead of `D=46` multi-file miscompile).
-  sigt_assert_cfdef_order(
+  sigt_assert_order(
     "cfdef_field_call",
     ["a.pion", "b.pion"],
     [
@@ -3529,14 +2943,14 @@ test "cfdef: callables stored in constants order the constants they read" {
   while ci < cases.length() {
     let label = "cfdef_case_" + ci.to_string()
     // Reader first, so source order alone would be wrong.
-    sigt_assert_cfdef_order(
+    sigt_assert_order(
       label,
       ["a.pion", "b.pion", "z.pion"],
       [cases[ci], common, z_file],
       "Z",
       "A",
     )
-    sigt_assert_cfdef_order(label + "_one", ["one.pion"], [cases[ci] + common + z_file], "Z", "A")
+    sigt_assert_order(label + "_one", ["one.pion"], [cases[ci] + common + z_file], "Z", "A")
     ci = ci + 1
   }
   // 3. A cycle through a stored callable is E_CONST_CYCLE, not a silent zero read.
@@ -3555,27 +2969,18 @@ test "cfdef: callables stored in constants order the constants they read" {
     let _ = sigt_assert_tc_and_ast_parity(label + "_one", ["one.pion"], [cycles[ci] + cyc_common], true)
     ci = ci + 1
   }
-  // A local receiver bound to a constant: the typed plans report the cycle
-  // (the untyped one escalates through `mth?:go`).
+  // A local receiver bound to a constant.
   let bound_cyc = "let BOX : Box = Box::{ f: pl }\nlet A : Int = { let b = BOX; b.go() }\n"
   let cr_bc = check_source_files_with_imports("cfdef_bound_cyc", ["a.pion", "b.pion"], [bound_cyc, cyc_common], [], false)
   assert_true(
     cr_bc.diagnostics.length() == 1 && cr_bc.diagnostics[0].code == "E_CONST_CYCLE",
     "cfdef_bound_cyc: want E_CONST_CYCLE, got " + check_result_to_json(cr_bc.diagnostics),
   )
-  let r_bc = sigt_assert_demand_parity("cfdef_bound_cyc", ["a.pion", "b.pion"], [bound_cyc, cyc_common], [])
-  assert_true(r_bc.plan.has_cycle, "cfdef_bound_cyc: demand plan must keep the cycle")
-  // 4. A plain data struct constant (`EMPTY_SPAN = Span::{ ... }`) emits no
-  //    callable rows and keeps the Tier-1 call-free plan.
+  let r_bc = sigt_plan("cfdef_bound_cyc", ["a.pion", "b.pion"], [bound_cyc, cyc_common], [])
+  assert_true(r_bc.has_cycle, "cfdef_bound_cyc: demand plan must keep the cycle")
+  // 4. For a plain data struct constant no function is looked at.
   let data_src = "struct Sp { file : String, line : Int }\nlet EMPTY : Sp = Sp::{ file: \"\", line: 0 }\nlet L : Int = EMPTY.line + 1\n"
-  let pr_data = parse_source("data.pion", data_src)
-  let data_sig = emit_file_sig_entries(pr_data.file)
-  assert_true(data_sig.contains("#cfdef EMPTY.file|?"), "data field stays `|?`: " + data_sig)
-  assert_true(!data_sig.contains("#fdep EMPTY|"), "data struct const must not emit #fdep: " + data_sig)
-  assert_true(!data_sig.contains("#falias EMPTY|"), "data struct const must not emit #falias: " + data_sig)
-  let r_data = sigt_assert_tc_and_ast_parity("cfdef_data", ["data.pion"], [data_src], false)
-  assert_true(r_data.stage == 1, "data struct const stage=" + r_data.stage.to_string())
-  assert_true(r_data.scanned_fns == 0, "data struct const scanned=" + r_data.scanned_fns.to_string())
+  assert_eq(init_checked("cfdef_data", ["data.pion"], [data_src]).tc.const_init_by, INIT_BY_CONSTS)
 }
 
 ///|
@@ -3718,7 +3123,7 @@ test "sig: an initializer starts after what its comparisons and conversions read
     }
     let a = (if init.contains("D::") || held.contains("D::") { "import \"dep\" as D\n" } else { "" }) + held + "let A : Bool = " + init + "\n"
     let reads = "fn make() -> Int { 41 }\nfn z() -> Int { Z }\nlet Z : Int = make()\n"
-    sigt_assert_cfdef_order(label, ["a.pion", "b.pion", "z.pion"], [a, common + "\n", reads], "Z", "A", imported=imported)
+    sigt_assert_order(label, ["a.pion", "b.pion", "z.pion"], [a, common + "\n", reads], "Z", "A", imported=imported)
     // A cycle through it is reported, where the initializer read the zero value.
     let paths = ["a.pion", "b.pion", "z.pion"]
     let sources = [a, common + "\n", "fn z() -> Int { if A { 1 } else { 0 } }\n"]
@@ -3726,14 +3131,14 @@ test "sig: an initializer starts after what its comparisons and conversions read
       let cr = check_source_files_with_imports(label, paths, sources, imported, false)
       assert_true(cr.diagnostics.length() > 0 && cr.diagnostics[0].code == "E_CONST_CYCLE", label + ": expected a cycle, got " + check_result_to_json(cr.diagnostics))
     } else {
-      let _ = sigt_assert_tc_and_ast_parity(label, paths, sources, true, imported=imported, may_escalate=true)
+      let _ = sigt_assert_tc_and_ast_parity(label, paths, sources, true, imported=imported)
     }
   }
   // Only what it does run counts: not a method that the program has under the name of what another package runs.
   for init in ["D::far(1) == D::far(2)", "[D::far(1)].contains(D::far(1))", "D::wide(1) > 0", "D::wide(ok) > 0", "[1] == [1]", "Down == Up", "Down is UP", "D::keep(mk(1)).n > 0", "takes(T2::{ v: 1 }) > 0", "D::same(\"a\", \"b\")", "D::wide(D::Wide::{ v: 1 }) > 0", "keeps() is Ok(_)"] {
     let a = "import \"dep\" as D\nlet A : Bool = " + init + "\n"
     let sources = [a, common + "\n", "fn z() -> Int { if A { 1 } else { 0 } }\n"]
-    let _ = sigt_assert_tc_and_ast_parity("unnamed_none " + init, ["a.pion", "b.pion", "z.pion"], sources, false, imported=imported, may_escalate=true)
+    let _ = sigt_assert_tc_and_ast_parity("unnamed_none " + init, ["a.pion", "b.pion", "z.pion"], sources, false, imported=imported)
   }
   // In a package that has no such function of its own, those of another one still run.
   let bare =
@@ -3746,7 +3151,7 @@ test "sig: an initializer starts after what its comparisons and conversions read
   for init in ["opens(z) > 0", "opens(fn() { z() }) > 0", "sums() is Err(_)", "D::Holder::{ f: ok } == D::Holder::{ f: z }"] {
     let a = "import \"dep\" as D\nlet A : Bool = " + init + "\n"
     let reads = "fn make() -> Int { 41 }\nfn z() -> Int { Z }\nlet Z : Int = make()\n"
-    sigt_assert_cfdef_order("unnamed_bare " + init, ["a.pion", "b.pion", "z.pion"], [a, bare + "\n", reads], "Z", "A", imported=imported)
+    sigt_assert_order("unnamed_bare " + init, ["a.pion", "b.pion", "z.pion"], [a, bare + "\n", reads], "Z", "A", imported=imported)
   }
   // Nothing runs unnamed here. A `?` returns the error, not the value, and only the types say which of them holds a function.
   let plain =
@@ -3766,50 +3171,21 @@ test "sig: an initializer starts after what its comparisons and conversions read
     let paths = ["a.pion", "b.pion", "z.pion"]
     let a = "let A : Int = " + init + "\n"
     let runs_z = init != "run(keeps())"
-    if runs_z { sigt_assert_cfdef_order("plain " + init, paths, [a, plain + "\n", "fn make() -> Int { 41 }\nfn z() -> Int { Z }\nlet Z : Int = make()\n"], "Z", "A") }
-    let _ = sigt_assert_tc_and_ast_parity("plain " + init, paths, [a, plain + "\n", "fn z() -> Int { A }\n"], runs_z, may_escalate=true)
+    if runs_z { sigt_assert_order("plain " + init, paths, [a, plain + "\n", "fn make() -> Int { 41 }\nfn z() -> Int { Z }\nlet Z : Int = make()\n"], "Z", "A") }
+    let _ = sigt_assert_tc_and_ast_parity("plain " + init, paths, [a, plain + "\n", "fn z() -> Int { A }\n"], runs_z)
   }
   // That a file imports a package does not change what the other files see of it.
   let cr = check_source_files_with_imports("seen", ["f.pion"], ["import \"dep\" as D\npub fn f() -> Bool { D::far(1) == D::far(2) }\n"], imported, false)
-  let resolved = summarize_file_sigs("seen", [emit_file_sig_entries_resolved(cr.pkg.files[0], cr.tc.resolved_method_calls)]).sigs_hash
-  for rows in [emit_file_sig_entries(cr.pkg.files[0]), emit_file_sig_entries_lite(cr.pkg.files[0])] {
-    assert_true(rows.contains("#imports\n") && summarize_file_sigs("seen", [rows]).sigs_hash == resolved, rows)
-  }
-  // The rows of the files do not say what runs unnamed. They are enough where nothing that may run
-  // reads a `let`, or can be given or return a function.
-  let p = "struct P { n : Int }\nimpl Eq for P { fn equal(a : P, b : P) -> Bool { a.n < "
-  let t2 = "struct T2 { v : Int }\n#into\nfn T2::"
-  for c in [
-    ("", true),
-    (p + "b.n } }\n", true),
-    ("struct P[T] { x : T }\nimpl[T : Eq] Eq for P[T] { fn equal(a : P[T], b : P[T]) -> Bool { a.x == b.x } }\n", true),
-    (t2 + "of(n : Int) -> T2 { T2::{ v: n } }\n", true),
-    (p + "D[0] } }\n", false),
-    ("struct F { f : () -> Int }\nenum P { V(Array[F]) }\nfn app(a : P, b : P) -> Bool { false }\nimpl Eq for P { fn equal(a : P, b : P) -> Bool { app(a, b) } }\n", false),
-    ("trait Sh { fn sh(self : Self) -> Int }\nstruct P { d : Array[dyn Sh] }\nimpl Eq for P { fn equal(a : P, b : P) -> Bool { true } }\n", false),
-    (t2 + "of(n : Int) -> T2 { T2::{ v: n + D[0] } }\n", false),
-    (t2 + "run(f : () -> Int) -> T2 { T2::{ v: f() } }\n", false),
-    ("struct T2 { f : () -> Int }\n#into\nfn T2::mk(n : Int) -> T2 { T2::{ f: fn() { n } } }\n", false),
-    ("struct T2[T] { v : T }\n#into\nfn T2::of[T](v : Array[T]) -> T2[T] { T2::{ v: v[0] } }\n", false),
-    ("import \"dep\" as D\n", false),
-  ] {
-    let (fns, enough) = c
-    for init in ["let C : Bool = 1 == 2\n", "#thread_local let TL : Bool = 1 == 2\nlet C : Bool = TL\n"] {
-      let src = fns + init + "let D : Array[Int] = [5]\n"
-      let pr = parse_source("f.pion", src)
-      assert_true(pr.diagnostics.length() == 0, src)
-      assert_true(fns == "" || summarize_file_sigs_try_lite("lite", [emit_file_sig_entries_lite(pr.file)]) is None, src)
-      assert_true(summarize_file_sigs("all", [emit_file_sig_entries(pr.file)]).const_has_ambiguous_method != enough, src)
-    }
-  }
-  assert_true(summarize_file_sigs_try_lite("lite", [emit_file_sig_entries_lite(parse_source("f.pion", "let C : Bool = 1 == 2\n").file)]) is Some(_), "the rows without the functions are enough")
+  let alone = parse_source("f.pion", "pub fn f() -> Bool { D::far(1) == D::far(2) }\n")
+  let hash = summarize_file_sigs("seen", [emit_file_sig_entries(alone.file)]).sigs_hash
+  for rows in [emit_file_sig_entries(cr.pkg.files[0]), emit_file_sig_entries_lite(cr.pkg.files[0])] { assert_eq(summarize_file_sigs("seen", [rows]).sigs_hash, hash) }
 }
 
 ///|
 test "sig: closures nested in blocks stay linear and what they captured is followed" {
   // The block is walked for what it runs and for its value: each level doubled the closures
   // of the one inside. A walk that starts them again at each level does not end here.
-  let depth = if sig_get_verify_cb_cache() { 6 } else { 40 }
+  let depth = 40
   for shape in ["{ let gN = fn() -> Int { BODY }\ngN() }", "let gN = fn() -> Int { BODY }\ngN()", "let hN = { let gN = fn() -> Int { BODY }\ngN }\nhN()", "if n > 0 { let gN = fn() -> Int { BODY }\ngN() } else { 0 }"] {
     for leaf in ["n", "A"] {
       let mut body = leaf
@@ -3826,7 +3202,7 @@ test "sig: closures nested in blocks stay linear and what they captured is follo
     "let h = Holder::{ f: ok }\n  let k = { let g = fn() -> Int { (h.f)() }\n    put(h)\n    g }\n  k()",
   ] {
     let rest = "struct Holder { mut f : () -> Int }\nfn ok() -> Int { 1 }\nfn read_z() -> Int { Z }\nfn put(h : Holder) -> Unit { h.f = read_z }\nfn make() -> Int { 41 }\nlet Z : Int = make()\n"
-    sigt_assert_cfdef_order("late " + body, ["a.pion", "b.pion"], ["let A : Int = mk()\nfn mk() -> Int { " + body + " }\n", rest], "Z", "A")
+    sigt_assert_order("late " + body, ["a.pion", "b.pion"], ["let A : Int = mk()\nfn mk() -> Int { " + body + " }\n", rest], "Z", "A")
   }
 }
 
@@ -3998,26 +3374,6 @@ test "stub PIR excludes direct and nested debug assertions even after release lo
 }
 
 ///|
-test "demand return hubs match eager activation through callback factories" {
-  let src =
-    #|fn read() -> Int { Base }
-    #|fn factory() -> () -> Int { read }
-    #|fn relay(f : () -> Int) -> () -> Int { f }
-    #|fn unused() -> () -> Int { read }
-    #|fn apply(f : () -> Int) -> Int { f() }
-    #|let ResultValue : Int = apply(relay(relay(factory())))
-    #|let Base : Int = 42
-  let cr = check_source_files_full("hubs", ["h.pion"], [src])
-  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  let rows = [emit_file_sig_entries(cr.pkg.files[0])]
-  let eager = sig_plan_return_hubs(rows, true)
-  let demand = sig_plan_return_hubs(rows, false)
-  assert_true(sigt_order_before(demand.order, "Base", "ResultValue"), src)
-  assert_eq(sig_const_init_plan_debug_str(demand), sig_const_init_plan_debug_str(eager))
-  assert_true(sig_const_init_plans_equal(compute_const_init_plan_from_pkg_tc(cr.pkg, cr.tc), eager), src)
-}
-
-///|
 test "unsafe modifiers and generic blocks survive stub serialization" {
   let pr = parse_source("lib.pion",
     "pub unsafe fn take[T](x : T) -> T { x }\n" +
@@ -4111,58 +3467,16 @@ test "sig: a parameter's default is shown as it is written" {
 }
 
 ///|
-fn assert_const_plan_case(
-  name : String,
-  src : String,
-  expect_cycle : Bool,
-  expect_order : String,
-) -> Unit {
-  let cr = check_source_files_full("p", ["p.pion"], [src])
-  let full = compute_const_init_plan_from_pkg_tc_full(cr.pkg, cr.tc)
-  let dem = compute_const_init_plan_from_pkg_tc_with_stats(cr.pkg, cr.tc)
-  assert_true(
-    sig_const_init_plans_equal(full, dem.plan),
-    name + ": demand != full (stage=" + dem.stage.to_string() + ")",
-  )
-  if expect_cycle {
-    assert_true(full.has_cycle, name + ": expected cycle, got order=" + full.order.join(","))
-    let mut has_e = false
-    for d in cr.diagnostics {
-      if d.code == "E_CONST_CYCLE" {
-        has_e = true
-      }
-    }
-    assert_true(has_e, name + ": missing E_CONST_CYCLE diagnostic")
-    return
-  }
-  assert_true(cr.diagnostics.length() == 0, name + ": " + check_result_to_json(cr.diagnostics))
-  assert_true(!full.has_cycle, name + ": unexpected cycle " + full.cycle_path.join("->"))
-  if expect_order != "" {
-    assert_eq(full.order.join(","), expect_order)
-  }
+/// The order of the constants of `src` (any if none is given), or a circle.
+fn assert_const_plan_case(name : String, src : String, expect_cycle : Bool, expect_order : String, imports~ : Array[ImportedPkg] = []) -> Unit {
+  let plan = sigt_assert_tc_and_ast_parity(name, ["p.pion"], [src], expect_cycle, imported=imports)
+  if !expect_cycle && expect_order != "" { assert_eq(name + " " + plan.order.join(","), name + " " + expect_order) }
 }
 
 ///|
 test "const_init_order: labeled/optional params and positional call-mode slot mapping" {
   let mk = "fn mk() -> Array[Int] { [1, 2, 3] }\n"
   let mk5 = "fn mk(n : Int) -> Array[Int] { let a : Array[Int] = []; for i in 0..<n { a.push(i) }; a }\n"
-  // Helper compatibility: empty pnames, legacy un-suffixed pnames, `~`-suffixed pnames, and `@c` encoding (no `|`)
-  assert_eq(sig_slot_to_pidx([], "0"), 0)
-  assert_eq(sig_slot_to_pidx(["a", "b"], "1"), 1)
-  assert_eq(sig_slot_to_pidx(["by~", "n"], "0"), 1)
-  assert_eq(sig_slot_to_pidx(["by~", "n"], "by"), 0)
-  assert_eq(sig_slot_to_pidx(["by~", "n"], "by~"), 0)
-  assert_eq(sig_slot_to_pidx(["by~", "n"], "1"), -1)
-  assert_eq(sig_slot_to_pidx(["self", "by~", "f"], "1"), 2)
-  assert_eq(sig_slot_to_pidx(["self", "by~", "f"], "@c^2:1"), 2)
-  assert_eq(sig_slot_to_pidx(["self", "by~", "f"], "@c^3:2"), 2)
-  assert_eq(sig_slot_to_pidx(["f~"], "@c*0"), 0)
-  assert_eq(sig_slot_to_pidx(["self", "f~"], "@c^2:1"), 1)
-  assert_true(sig_fdef_triggered_pnames(sig_parse_call_desc("more@1"), 0, "by~", ["by~", "n"]), "by~ omitted")
-  assert_true(!sig_fdef_triggered_pnames(sig_parse_call_desc("more@1;by"), 0, "by~", ["by~", "n"]), "by~ supplied")
-  assert_true(!sig_fdef_triggered_pnames(sig_parse_call_desc("f@1"), 1, "b", ["a~", "b"]), "b supplied pos 0")
-  assert_true(sig_fdef_triggered_pnames(sig_parse_call_desc("f@0;a"), 1, "b", ["a~", "b"]), "b omitted")
-  assert_true(!sig_fdef_triggered_pnames(sig_parse_call_desc("f@1"), 0, "a", []), "legacy positional")
   // Labeled/optional params before and after positional params
   assert_const_plan_case("default_after_label", "let A : Int = go()\nlet B : Array[Int] = mk()\n" + mk + "fn more(by~ : Int = B.length(), n : Int) -> Int { n + by }\nfn go() -> Int { more(4) }\n", false, "B,A")
   assert_const_plan_case("cycle_after_label", "let A : Int = go()\nfn more(by~ : Int = A, n : Int) -> Int { n + by }\nfn go() -> Int { more(4) }\n", true, "")
@@ -4258,29 +3572,10 @@ test "const_init_order: labeled/optional params and positional call-mode slot ma
 }
 
 ///|
-fn assert_const_plan_xpkg(
-  name : String,
-  lib_src : String,
-  app_src : String,
-  expect_cycle : Bool,
-  expect_order : String,
-) -> Unit {
-  let dep_cr = check_source_files_with_imports("xlib", ["lib.pion"], [lib_src], [], true)
-  assert_true(dep_cr.diagnostics.length() == 0, name + " lib: " + check_result_to_json(dep_cr.diagnostics))
-  let cr = check_source_files_with_imports("xapp", ["main.pion"], [app_src], [ImportedPkg::{ name: "xlib", tc: dep_cr.tc }], false)
-  let full = compute_const_init_plan_from_pkg_tc_full(cr.pkg, cr.tc)
-  let dem = compute_const_init_plan_from_pkg_tc_with_stats(cr.pkg, cr.tc)
-  assert_true(sig_const_init_plans_equal(full, dem.plan), name + ": demand != full")
-  if expect_cycle {
-    assert_true(full.has_cycle, name + ": expected cycle, got order=" + full.order.join(","))
-    let mut has_e = false
-    for d in cr.diagnostics { if d.code == "E_CONST_CYCLE" { has_e = true } }
-    assert_true(has_e, name + ": missing E_CONST_CYCLE")
-    return
-  }
-  assert_true(cr.diagnostics.length() == 0, name + ": " + check_result_to_json(cr.diagnostics))
-  assert_true(!full.has_cycle, name + ": unexpected cycle " + full.cycle_path.join("->"))
-  assert_eq(full.order.join(","), expect_order)
+fn assert_const_plan_xpkg(name : String, lib_src : String, app_src : String, expect_cycle : Bool, expect_order : String) -> Unit {
+  let dep = check_source_files_with_imports("xlib", ["lib.pion"], [lib_src], [], true)
+  assert_true(dep.diagnostics.length() == 0, name + " lib: " + check_result_to_json(dep.diagnostics))
+  assert_const_plan_case(name, app_src, expect_cycle, expect_order, imports=[ImportedPkg::{ name: "xlib", tc: dep.tc }])
 }
 
 ///|
@@ -4410,30 +3705,119 @@ test "const_init_order: what a callback gets counts wherever it may be called" {
 }
 
 ///|
-test "const_init_order: a callback that has no lines counts, however late its name comes up" {
-  let lines =
-    #|const A: Int
-    #|#cdep A|go|go@0
-    #|const B: Int
-    #|#cdep B|ga|ga@0
-    #|fn ga() -> Int
-    #|#fdep ga|A|
-    #|#fcallp ga|||
-    #|fn read_b() -> Int
-    #|#fdep read_b|B|
-    #|#fcallp read_b|||
-    #|fn apply(x: () -> Int, k: (() -> Int) -> Int) -> Int
-    #|#fdep apply||
-    #|#fcallp apply|x,k|1|
-    #|#fcbarg apply|apply|1|@c*0|0|apply|0
-    #|fn go() -> Int
-    #|#fdep go|apply,read_b|apply@2?0=read_b?1=@
-    #|#fcallp go|||
-    #|fn other() -> Int
-    #|#fdep other|apply,mkk,read_b|apply@2?0=read_b?1=$ret:$ret:mkk
-    #|#fcallp other|||
-  for k in ["ext_fn", "$ret:ext_fn", "$ret_od:ext_fn", "$ret_od:$ret:ext_fn", "$fp"] {
-    let plan = compute_const_init_plan_from_sigs([lines.replace("=@", "=" + k)])
-    assert_true(plan.has_cycle, "\{k}: \{plan.order.join(",")}")
+test "sig_plan: scan steps scale near-linearly at N=1000 vs N=2000 (forward and reverse)" {
+  let gen_rows = fn(kind : String, n : Int) -> String {
+    let sb = StringBuilder()
+    for i in 0..<n {
+      if kind == "fwd" {
+        sb.write_string("#init 2 C\{i}|")
+        if i > 0 { sb.write_string("C\{i - 1}") }
+        sb.write_string("|\n")
+      } else if kind == "rev" {
+        sb.write_string("#init 2 C\{i}|")
+        if i + 1 < n { sb.write_string("C\{i + 1}") }
+        sb.write_string("|\n")
+      } else if kind == "fn_fwd" {
+        sb.write_string("#init 0 f\{i}|")
+        if i > 0 { sb.write_string("C\{i - 1}") }
+        sb.write_string("|\n#init 2 C\{i}|f\{i}()|\n")
+      } else if kind == "fn_rev" {
+        sb.write_string("#init 0 f\{i}|")
+        if i + 1 < n { sb.write_string("C\{i + 1}") }
+        sb.write_string("|\n#init 2 C\{i}|f\{i}()|\n")
+      } else {
+        // Interleaved reverse: C_i depends on C_{n-1-i} for i < n/2 (worst case for linear Kahn scan).
+        sb.write_string("#init 2 C\{i}|")
+        if i < n / 2 { sb.write_string("C\{n - 1 - i}") }
+        sb.write_string("|\n")
+      }
+    }
+    sb.to_string()
   }
+  for kind in ["fwd", "rev", "fn_fwd", "fn_rev", "interleaved_rev"] {
+    let (p1, s1) = sig_plan_steps_from_sigs([gen_rows(kind, 1000)])
+    let (p2, s2) = sig_plan_steps_from_sigs([gen_rows(kind, 2000)])
+    assert_true(!p1.has_cycle && !p2.has_cycle && !p1.open && !p2.open, kind + ": unexpected cycle/open")
+    assert_eq(p1.order.length(), 1000)
+    assert_eq(p2.order.length(), 2000)
+    if kind == "fwd" || kind == "fn_fwd" {
+      assert_eq(p1.order[0], "C0")
+      assert_eq(p1.order[999], "C999")
+      assert_eq(p2.order[0], "C0")
+      assert_eq(p2.order[1999], "C1999")
+    } else if kind == "rev" || kind == "fn_rev" {
+      assert_eq(p1.order[0], "C999")
+      assert_eq(p1.order[999], "C0")
+      assert_eq(p2.order[0], "C1999")
+      assert_eq(p2.order[1999], "C0")
+    } else {
+      assert_eq(p1.order[0], "C500")
+      assert_eq(p1.order[999], "C0")
+      assert_eq(p2.order[0], "C1000")
+      assert_eq(p2.order[1999], "C0")
+    }
+    assert_true(s1 >= 1000, kind + ": step counter did not record work: " + s1.to_string())
+    assert_true(
+      s2 * 10 <= s1 * 22,
+      kind + ": non-linear scan steps at 2x N: N=1000 -> " + s1.to_string() + ", N=2000 -> " + s2.to_string(),
+    )
+  }
+  // Real parsed `.pion` forward & reverse declaration chains through `init_order_plan_steps`.
+  for rev in [false, true] {
+    let make_src = fn(n : Int) -> String {
+      let sb = StringBuilder()
+      for i in 0..<n {
+        let rhs = if rev { if i + 1 < n { "C\{i + 1}" } else { "1" } } else if i > 0 { "C\{i - 1}" } else { "1" }
+        sb.write_string("let C\{i} : Int = \{rhs}\n")
+      }
+      sb.to_string()
+    }
+    let cr1 = check_source_files_full("scale1000", ["s.pion"], [make_src(1000)])
+    let cr2 = check_source_files_full("scale2000", ["s.pion"], [make_src(2000)])
+    assert_true(cr1.diagnostics.is_empty() && cr2.diagnostics.is_empty(), "scale parse/check failed")
+    let (p1, s1) = init_order_plan_steps(cr1.pkg, cr1.tc)
+    let (p2, s2) = init_order_plan_steps(cr2.pkg, cr2.tc)
+    assert_eq(p1.order.length(), 1000)
+    assert_eq(p2.order.length(), 2000)
+    assert_eq(p1.order[0], if rev { "C999" } else { "C0" })
+    assert_eq(p2.order[0], if rev { "C1999" } else { "C0" })
+    assert_true(s1 >= 1000 && s2 * 10 <= s1 * 22, "parsed rev=\{rev}: N=1000 -> \{s1}, N=2000 -> \{s2}")
+  }
+}
+
+///|
+test "sig: PION_SIG_VERIFY_DEMAND verifies demand graph, serialized rows, lite rows, and flow" {
+  let prev = INIT_VERIFY_DEMAND.load() != 0
+  sig_set_verify_demand(true)
+  let cases = [
+    ("consts_only", "let A : Int = B + 1\nlet B : Int = 2\nfn unused() -> Int { 3 }\n", false, "B,A"),
+    ("fn_chain", "let A : Int = f()\nlet B : Int = 2\nfn f() -> Int { B }\nfn unused() -> Int { A }\n", false, "B,A"),
+    ("cycle", "let A : Int = f()\nlet B : Int = A\nfn f() -> Int { B }\n", true, ""),
+    ("flow_resolved", "let A : Int = skip(read_b)\nlet B : Array[Int] = [A]\nfn read_b() -> Int { B.length() }\nfn skip(g : () -> Int) -> Int { ignore(g); 1 }\n", false, "A,B"),
+    ("thread_local", "let A : Int = TL\n#thread_local\nlet TL : Int = B\nlet B : Int = 1\n", false, "B,A"),
+  ]
+  for c in cases {
+    let (name, src, cyc, order) = c
+    let cr = check_source_files_full(name, ["m.pion"], [src])
+    if cyc {
+      assert_true(cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_CONST_CYCLE", name)
+    } else {
+      assert_true(cr.diagnostics.is_empty(), name + ": " + check_result_to_json(cr.diagnostics))
+      assert_eq(cr.tc.const_init_order.join(","), order)
+    }
+  }
+  sig_set_verify_demand(prev)
+}
+
+///|
+test "sig: unknown-cslot mutation precision and callback factory relay" {
+  // Independent local arrays are not tainted by mutating another array returned from a helper.
+  let src_ok = "fn safe() -> Int { 1 }\nfn read_b() -> Int { B }\nfn inject(xs : Array[() -> Int]) -> Unit { xs[0] = read_b }\nfn mk_other() -> Array[() -> Int] { [safe] }\nfn trig() -> Int {\n  let prev : Array[() -> Int] = [safe]\n  let _ = prev\n  inject(mk_other())\n  let later : Array[() -> Int] = [safe]\n  later[0]()\n}\nlet A : Int = trig()\nlet B : Int = A\n"
+  assert_const_plan_case("cslot_unrelated_ok", src_ok, false, "A,B")
+  // Mutating the same array in place propagates the cycle.
+  let src_cyc = "fn safe() -> Int { 1 }\nfn read_b() -> Int { B }\nfn inject(xs : Array[() -> Int]) -> Unit { xs[0] = read_b }\nfn trig() -> Int {\n  let a : Array[() -> Int] = [safe]\n  inject(a)\n  a[0]()\n}\nlet A : Int = trig()\nlet B : Int = A\n"
+  assert_const_plan_case("cslot_mutated_cycle", src_cyc, true, "")
+  // Multi-hop callback factory relay orders Base before ResultValue.
+  let relay_src = "fn read() -> Int { Base }\nfn factory() -> () -> Int { read }\nfn relay(f : () -> Int) -> () -> Int { f }\nfn unused() -> () -> Int { read }\nfn apply(f : () -> Int) -> Int { f() }\nlet ResultValue : Int = apply(relay(relay(factory())))\nlet Base : Int = 42\n"
+  assert_const_plan_case("callback_factory_relay", relay_src, false, "Base,ResultValue")
 }

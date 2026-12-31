@@ -1,7 +1,7 @@
 ///| Checking a package that is about to be emitted.
 
 ///| Keep effect inference and its PIR cache in the emitting process. Only
-/// the order and exported mutable-global facts cross a process boundary.
+/// the exported mutable-global facts cross a process boundary.
 /// Only unit_build needs tc.mg_unit_hits. Workspace DAG emission never reads it.
 fn drv_ws_post_p3_fork_stub(
   world : World, cr : CheckedPackage, node : PkgNodeInput, imports : Array[ImportedPkg],
@@ -9,76 +9,54 @@ fn drv_ws_post_p3_fork_stub(
 ) -> Result[(String, Array[Diagnostic]), String] {
   let tc = cr.tc
   let worker = unsafe { c_cli_getpid() }
-  let base = dir + "/postp3_" + worker.to_string()
-  let paths = [base + "_ci", base + "_mg"]
-  let pids : Array[Int64] = []
+  let path = dir + "/postp3_" + worker.to_string() + "_mg"
   if parent_pid > 0L { unsafe { c_cli_unwatch_parent() } }
-  for path in paths {
-    let pid = unsafe { c_cli_fork_worker() }
-    if pid == 0L {
-      drv_ws_close_fd_list(close_fds)
-      if (unsafe { c_cli_watch_parent(worker) }) < 0 { unsafe { c_cli_exit_worker(86) } }
-      let sb = StringBuilder()
-      if pids.length() == 0 {
-        let plan = tc_run_const_init_plan(cr.pkg, tc)
-        sb.write_string(if plan.has_cycle { "CYCLE" } else { "OK" })
-        for name in plan.order { sb.write_string("\n"); sb.write_string(name) }
-        for l in const_order_rows(tc) { sb.write_string("\n\t"); sb.write_string(l) }
-      } else {
-        let edges = mg_rows_new()
-        tc_run_mut_globals(cr.pkg, tc, edges=if kept is None { None } else { Some(edges) })
-        sb.write_string(if tc.diagnostics.length() > 0 { "DIAG" } else { "OK" })
-        for k in tc.mut_global_exports.keys() {
-          let v = tc.mut_global_exports.get(k).unwrap_or("")
-          sb.write_string("\n"); sb.write_string(drv_ws_spec_escape(k)); sb.write_string("\t"); sb.write_string(drv_ws_spec_escape(v))
-        }
-        // A line that starts with a tab is a row of the file its number names.
-        if kept is Some(_) {
-          for fi, lines in pkg_check_rows(cr.pkg, tc, [], [], edges.by_file) {
-            for l in lines { sb.write_string("\n\t"); sb.write_string(fi.to_string()); sb.write_string("\t"); sb.write_string(l) }
-          }
-        }
-      }
-      unsafe { c_cli_exit_worker(if drv_ws_write_worker_result(world, path, sb.to_string()) { 0 } else { 1 }) }
+  let pid = unsafe { c_cli_fork_worker() }
+  if pid == 0L {
+    drv_ws_close_fd_list(close_fds)
+    if (unsafe { c_cli_watch_parent(worker) }) < 0 { unsafe { c_cli_exit_worker(86) } }
+    let sb = StringBuilder()
+    let edges = mg_rows_new()
+    tc_run_mut_globals(cr.pkg, tc, edges=if kept is None { None } else { Some(edges) })
+    sb.write_string(if tc.diagnostics.length() > 0 { "DIAG" } else { "OK" })
+    for k in tc.mut_global_exports.keys() {
+      let v = tc.mut_global_exports.get(k).unwrap_or("")
+      sb.write_string("\n"); sb.write_string(drv_ws_spec_escape(k)); sb.write_string("\t"); sb.write_string(drv_ws_spec_escape(v))
     }
-    pids.push(pid)
+    // A line that starts with a tab is a row of the file its number names.
+    if kept is Some(_) {
+      for fi, lines in pkg_check_rows(cr.pkg, tc, [], [], edges.by_file) {
+        for l in lines { sb.write_string("\n\t"); sb.write_string(fi.to_string()); sb.write_string("\t"); sb.write_string(l) }
+      }
+    }
+    unsafe { c_cli_exit_worker(if drv_ws_write_worker_result(world, path, sb.to_string()) { 0 } else { 1 }) }
   }
   let lost_watch = parent_pid > 0L && unsafe { c_cli_watch_parent(parent_pid) } < 0
+  let plan = init_order_plan(cr.pkg, tc)
   let pre = emit_pion_stub_pre_mg_tc(cr.pkg, tc, tc.pkg_root, tc.pkg_cwd)
-  // Reap both even on partial fork failure. Commit neither result until both validate.
-  let mut ok = true
-  let order : Array[String] = []
-  let order_rows : Array[String] = []
   let marks : Map[String, String] = Map([])
   let edges : Array[Array[String]] = []
   for _ in cr.pkg.files { edges.push([]) }
-  let mut i = 0
-  while i < paths.length() {
-    if pids[i] <= 0L || (unsafe { c_cli_wait_worker(pids[i]) }) != 0 { ok = false }
-    let lines = match fs_read(world, paths[i]) { Ok(t) => drv_split_lines(t); Err(_) => [] }
-    let _ = fs_remove(world, paths[i])
-    if lines.length() == 0 || lines[0] != "OK" { ok = false }
-    let mut j = 1
-    while ok && j < lines.length() {
-      if i == 0 {
-        if lines[j].starts_with("\t") { order_rows.push(slice_str(lines[j], 1, lines[j].length())) } else { order.push(lines[j]) }
-      } else if lines[j].starts_with("\t") {
-        let cut = drv_find_substr(lines[j], "\t", 1)
-        edges[slice_str(lines[j], 1, cut).to_int().unwrap_or(0)].push(slice_str(lines[j], cut + 1, lines[j].length()))
-      } else {
-        let kv = drv_ws_split_tab(lines[j])
-        if kv.length() != 2 { ok = false; break }
-        marks.set(drv_ws_spec_unescape(kv[0]), drv_ws_spec_unescape(kv[1]))
-      }
-      j = j + 1
+  let mut ok = pid > 0L && (unsafe { c_cli_wait_worker(pid) }) == 0 && !plan.has_cycle
+  let lines = match fs_read(world, path) { Ok(t) => drv_split_lines(t); Err(_) => [] }
+  let _ = fs_remove(world, path)
+  if lines.length() == 0 || lines[0] != "OK" { ok = false }
+  let mut j = 1
+  while ok && j < lines.length() {
+    if lines[j].starts_with("\t") {
+      let cut = drv_find_substr(lines[j], "\t", 1)
+      edges[slice_str(lines[j], 1, cut).to_int().unwrap_or(0)].push(slice_str(lines[j], cut + 1, lines[j].length()))
+    } else {
+      let kv = drv_ws_split_tab(lines[j])
+      if kv.length() != 2 { ok = false; break }
+      marks.set(drv_ws_spec_unescape(kv[0]), drv_ws_spec_unescape(kv[1]))
     }
-    i = i + 1
+    j = j + 1
   }
   if lost_watch { return Err("failed to restore parent watch") }
   if ok {
-    tc.const_init_order.extend(order)
+    tc.const_init_order.extend(plan.order)
     for k in marks.keys() { tc.mut_global_exports.set(k, marks.get(k).unwrap_or("")) }
-    const_order_rows_put(tc, order_rows)
     if kept is Some(k) { k.edges.extend(edges) }
   } else {
     let ds = pkg_check_finish(cr, node, imports, kept)

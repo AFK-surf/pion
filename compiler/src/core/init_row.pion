@@ -1,0 +1,1584 @@
+///| What code that can run before `main` does with constants and function values. Each body becomes a row
+/// of operations on variables; `init_flow.pion` follows the values through the rows and finds which
+/// constants an initializer reads.
+///
+/// A variable stands for a value that may hold a function: one in it, in a field, in an element. What the
+/// types rule out has none. An `Option` is not told apart from what is in it, nor is a `Result` from what `Ok` has.
+
+///|
+/// The constant `a` is read, and `x` is what it holds. An operation is these four numbers: what, x, a, b.
+let IR_GET : Int = 0
+
+///|
+/// The constant `a` gets `b`.
+let IR_PUT : Int = 1
+
+///|
+/// `x` is the function `a` of this package, by its place in `InitFns.all`.
+let IR_FN : Int = 2
+
+///|
+/// `x` is the closure whose code is unit `a`.
+let IR_CLOSURE : Int = 3
+
+///|
+/// `x` is a new object of the kind `a`: of a type that every package knows, of the struct `b` of this one, or of another one.
+/// Of the first kind `b` is 1 for an array whose elements are told apart by their place.
+let IR_NEW : Int = 4
+
+///|
+let IR_ANYONES : Int = 0
+
+///|
+let IR_OWN : Int = 1
+
+///|
+let IR_THEIRS : Int = 2
+
+///|
+/// `x` gets what `a` has.
+let IR_COPY : Int = 5
+
+///|
+/// `x` gets what is in the field `b` of `a`, in any field for `IR_ALL`.
+let IR_LOAD : Int = 6
+
+///|
+let IR_ALL : Int = -1
+
+///|
+/// The field `b` of `x` gets `a`.
+let IR_STORE : Int = 7
+
+///|
+/// The new object `x` gets the fields of `a` except those in the list `b`.
+let IR_SPREAD : Int = 8
+
+///|
+/// `x` is what the function `a` of this package gives, called with the list `b`.
+let IR_CALL : Int = 9
+
+///|
+/// `x` is what the function value `a` gives, called with the list `b`.
+let IR_VALUE : Int = 10
+
+///|
+/// `x` is what code nothing is known of gives, which gets the list `b`, and calls what is in there, or only may if `a` is 1.
+let IR_UNKNOWN : Int = 11
+
+///|
+/// `x` is the constant `a` of another package.
+let IR_FOREIGN : Int = 12
+
+///|
+/// `x` is each thing that is in what the list `b` has.
+let IR_INSIDE : Int = 13
+
+///|
+/// Like `IR_VALUE`, but the function only may be called.
+let IR_MAY : Int = 14
+
+///|
+/// No variable: the type of the value holds no function.
+let IR_NONE : Int = -1
+
+///|
+/// No variable: the value holds nothing yet, but its type allows a function.
+let IR_EMPTY : Int = -2
+
+///|
+/// In the list of a call: the argument is not written.
+let IR_LEFT_OUT : Int = -3
+
+///|
+/// The elements of a container, and what another package puts in a struct of its own.
+let IR_ITEMS : String = "*"
+
+///|
+/// `*.<i>` is the element `i` of an array that is written with at most this many, and `*.?` one that may be at any place.
+let IR_PLACES : Int = 16
+
+///|
+let IR_MOVED : String = "*.?"
+
+///|
+/// What `Err` has.
+let IR_ERROR : String = "Err.0"
+
+///|
+/// Units are pieces of code that run on their own: the body, each default value, each closure.
+struct InitRow {
+  ops : Array[Array[Int]]
+  /// The unit around each, whose variables it can use.
+  up : Array[Int]
+  /// The variable of each parameter, or none.
+  params : Array[Array[Int]]
+  /// Which of them are `mut`: what they hold in the end goes back.
+  muts : Array[Array[Bool]]
+  /// The variable of what each gives.
+  ret : Array[Int]
+  /// How many variables each has of its own.
+  size : Array[Int]
+  /// Of each variable: its unit, and which one there it is.
+  of : Array[Int]
+  at : Array[Int]
+  /// The unit of the default value of each parameter of the body, or -1.
+  defaults : Array[Int]
+  /// The lists of the operations: their length, then what is in them.
+  lists : Array[Int]
+}
+
+///|
+struct InitFn {
+  key : String
+  decl : FnDecl
+  /// Of a method in an `impl`.
+  impl_of : Option[ImplDecl]
+}
+
+///|
+struct InitFns {
+  all : Array[InitFn]
+  /// By `f`, `T::m` and `.m`: several where a type has methods of that name from several traits.
+  by_name : Map[String, Array[Int]]
+}
+
+///|
+/// What the rows of a package share.
+struct InitPkg {
+  tc : TypeChecker
+  pkg : Package
+  /// The constants in the order of the source, and the `#thread_local` ones.
+  consts : Array[ConstDecl]
+  const_at : Map[String, Int]
+  tl_consts : Array[ConstDecl]
+  tl_at : Map[String, Int]
+  names : Array[String]
+  name_at : Map[String, Int]
+  /// Of each name whether it can be one of a field that is declared, or is one of an element by its place, and of a struct
+  /// and a field whether it has that.
+  is_field : Array[Bool]
+  is_place : Array[Bool]
+  has_field : Map[Int64, Bool]
+  mut fns : Option[InitFns]
+  mut fields : Option[Map[String, Bool]]
+  /// Whether a struct or enum holds a function though its type arguments do not.
+  nominal : Map[String, Bool]
+}
+
+///|
+struct InitCtx {
+  pk : InitPkg
+  row : InitRow
+  vars : Map[String, Int]
+  /// The names bound since the start, with the variable each had before, for `init_unbind`.
+  bound : Array[(String, Int)]
+  tparams : Array[String]
+  mut unit : Int
+  /// In how many loops and conditions the code is. Of each variable that a local one of that depth stands for, which an
+  /// assignment may replace by another one: that depth, else -1.
+  mut depth : Int
+  free : Array[Int]
+}
+
+///|
+let IR_UNBOUND : Int = -9
+
+///|
+fn init_pkg_new(pkg : Package, tc : TypeChecker) -> InitPkg {
+  let consts : Array[ConstDecl] = []; let tl_consts : Array[ConstDecl] = []
+  let const_at : Map[String, Int] = Map([]); let tl_at : Map[String, Int] = Map([])
+  for f in pkg.files {
+    for d in f.decls {
+      if d is DConst(cd) {
+        if cd.is_thread_local {
+          tl_at.set(cd.name, tl_consts.length()); tl_consts.push(cd)
+        } else {
+          if !const_at.contains(cd.name) { const_at.set(cd.name, consts.length()) }
+          consts.push(cd)
+        }
+      }
+    }
+  }
+  InitPkg::{ tc, pkg, consts, const_at, tl_consts, tl_at, names: [], name_at: Map([]), is_field: [], is_place: [], has_field: Map([]), fns: None, fields: None, nominal: Map([]) }
+}
+
+///|
+fn init_name(pk : InitPkg, s : String) -> Int {
+  if pk.name_at.get(s) is Some(n) { return n }
+  let n = pk.names.length()
+  pk.names.push(s); pk.name_at.set(s, n)
+  pk.is_field.push(s != IR_ITEMS && !s.contains(".") && !sig_is_digits(s))
+  pk.is_place.push(s.starts_with(IR_ITEMS + ".") && s != IR_MOVED)
+  n
+}
+
+///|
+/// Whether the struct named `s` has the field `n`.
+fn init_has_field(pk : InitPkg, s : Int, n : Int) -> Bool {
+  let key = s.to_int64() * 4294967296L + n.to_int64()
+  if pk.has_field.get(key) is Some(yes) { return yes }
+  let yes = match pk.tc.structs.get(pk.names[s]) { Some(si) => si.field_names.contains(pk.names[n]); None => true }
+  pk.has_field.set(key, yes)
+  yes
+}
+
+///|
+fn init_fns(pk : InitPkg) -> InitFns {
+  if pk.fns is Some(fs) { return fs }
+  let fs = InitFns::{ all: [], by_name: Map([]) }
+  let put = fn(key : String, decl : FnDecl, impl_of : Option[ImplDecl]) -> Unit {
+    let at = fs.all.length()
+    fs.all.push(InitFn::{ key, decl, impl_of })
+    let mark = key.index_of("::")
+    let names = if mark < 0 { [key] } else { [key, "." + decl.name] }
+    for n in names { match fs.by_name.get(n) { Some(had) => had.push(at); None => fs.by_name.set(n, [at]) } }
+  }
+  for f in pk.pkg.files {
+    for d in f.decls {
+      match d {
+        DFn(fd) => put(if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name }, fd, None)
+        DImpl(id) => { for md in id.methods { put(sig_impl_key(pk.tc.resolved_method_calls, id, md.name), md, Some(id)) } }
+        DExternFn(ed) if ed.has_body => put(ed.name, init_extern_decl(ed), None)
+        _ => ()
+      }
+    }
+  }
+  pk.fns = Some(fs)
+  fs
+}
+
+///|
+fn init_extern_decl(ed : ExternFnDecl) -> FnDecl {
+  FnDecl::{
+    is_unsafe: ed.is_unsafe, is_pub: ed.is_pub, no_io: ed.no_io, is_into: false, receiver_type: "", name: ed.name, type_params: [],
+    type_bounds: [], params: ed.params, ret_ty: ed.ret_ty, body: ed.body, has_async: false, span: ed.span, lparen_span: ed.span,
+  }
+}
+
+///|
+/// Whether a value of this type may hold a function.
+fn init_holds(pk : InitPkg, t : Ty) -> Bool {
+  match t {
+    TFn(_, _) | TDynTrait(_) | TParam(_) | TError => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => init_holds(pk, e)
+    TResult(a, b) | TMap(a, b) => init_holds(pk, a) || init_holds(pk, b)
+    TTuple(ts) => { for e in ts { if init_holds(pk, e) { return true } }; false }
+    TStruct(n, args) | TEnum(n, args) => {
+      for a in args { if init_holds(pk, a) { return true } }
+      if pk.nominal.get(n) is Some(yes) { return yes }
+      let plain : Array[Ty] = []
+      for _a in args { plain.push(TInt) }
+      let yes = ty_has_fn_ty(pk.tc, if t is TStruct(_, _) { TStruct(n, plain) } else { TEnum(n, plain) }, [])
+      pk.nominal.set(n, yes)
+      yes
+    }
+    _ => false
+  }
+}
+
+///|
+/// The same of a type as it is written; one that is not written may be any.
+fn init_written_holds(c : InitCtx, te : TypeExpr) -> Bool {
+  match te {
+    TyTuple(ts, _) => { for t in ts { if init_written_holds(c, t) { return true } }; false }
+    TyName(n, args, _) => {
+      for a in args { if init_written_holds(c, a) { return true } }
+      if sig_type_expr_is_noncallable(TyName(n, [], EMPTY_SPAN), c.tparams) { return false }
+      match n {
+        "Array" | "FixedArray" | "ImmArray" | "Option" | "Result" | "Map" | "Channel" | "Mutex" | "Strong" | "Weak" if args.length() > 0 => false
+        _ => {
+          if str_arr_contains(c.tparams, n) { return true }
+          let plain : Array[Ty] = []
+          for _a in args { plain.push(TInt) }
+          if c.pk.tc.structs.contains(n) { return init_holds(c.pk, TStruct(n, plain)) }
+          if c.pk.tc.enums.contains(n) { return init_holds(c.pk, TEnum(n, plain)) }
+          true
+        }
+      }
+    }
+    _ => true
+  }
+}
+
+///|
+/// Whether a field `f`, or `V.i` for a payload of the variant `V`, may hold a function: in some type it does.
+fn init_field_holds(pk : InitPkg, f : String) -> Bool {
+  let fields = match pk.fields {
+    Some(m) => m
+    None => {
+      let m : Map[String, Bool] = Map([(IR_ERROR, true)])
+      let put = fn(name : String, t : Ty) -> Unit { if m.get(name) != Some(true) { m.set(name, init_holds(pk, t)) } }
+      for k in pk.tc.structs.keys() { if pk.tc.structs.get(k) is Some(si) { for i, n in si.field_names { put(n, si.field_tys[i]) } } }
+      for k in pk.tc.enums.keys() {
+        if pk.tc.enums.get(k) is Some(ei) { for v in ei.variants { for i, t in v.field_tys { put(v.name + "." + i.to_string(), t) } } }
+      }
+      pk.fields = Some(m)
+      m
+    }
+  }
+  fields.get(f).unwrap_or(true)
+}
+
+///|
+/// The declaration as the checker knows it.
+fn init_fn_info(pk : InitPkg, f : InitFn) -> Option[FnInfo] {
+  match f.impl_of {
+    Some(id) => {
+      let ii = pk.tc.impls.get(impl_key_of(canon_trait_name(pk.tc, id.trait_name), canon_target_type_name(pk.tc, id.target_type)))?
+      ii.methods.get(f.decl.name)
+    }
+    None => if f.decl.receiver_type != "" { pk.tc.methods.get(f.key) } else { pk.tc.fns.get(f.key) }
+  }
+}
+
+///|
+fn init_row_new() -> InitRow {
+  InitRow::{ ops: [], up: [], params: [], muts: [], ret: [], size: [], of: [], at: [], defaults: [], lists: [] }
+}
+
+///|
+fn init_ctx_new(pk : InitPkg, tparams : Array[String]) -> InitCtx {
+  InitCtx::{ pk, row: init_row_new(), vars: Map([]), bound: [], tparams, unit: -1, depth: 0, free: [] }
+}
+
+///|
+/// The row of a constant's initializer.
+fn init_const_row(pk : InitPkg, cd : ConstDecl) -> InitRow {
+  let c = init_ctx_new(pk, [])
+  let _ = init_unit(c)
+  let holds = pk.tc.consts.get(cd.name) is Some(t) && !init_holds(pk, t)
+  let v = init_ev(c, cd.value, !holds)
+  c.row.ret[0] = if holds { IR_NONE } else { v }
+  c.row
+}
+
+///|
+/// The row of a function.
+fn init_fn_row(pk : InitPkg, f : InitFn) -> InitRow {
+  let fd = f.decl
+  let tps = match f.impl_of { Some(id) if id.type_params.length() > 0 => { let all = id.type_params.copy(); all.extend(fd.type_params); all }; _ => fd.type_params }
+  let c = init_ctx_new(pk, tps)
+  let info = init_fn_info(pk, f)
+  let _ = init_unit(c)
+  for i, p in fd.params {
+    // A default value can use the parameters before it.
+    c.row.defaults.push(match p.default_expr {
+      Some(e) => {
+        let u = init_enter(c)
+        c.row.ret[u] = init_ev(c, e, true)
+        c.unit = 0
+        u
+      }
+      None => -1
+    })
+    let holds = match info { Some(fi) if i < fi.param_tys.length() => init_holds(pk, fi.param_tys[i]); _ => init_written_holds(c, p.ty) }
+    init_param(c, p, holds)
+  }
+  let gives = match info { Some(fi) => init_holds(pk, fi.ret_ty); None => init_written_holds(c, fd.ret_ty) }
+  init_body(c, fd.params, body_at(fd), gives)
+  c.row
+}
+
+///|
+/// A new unit in the current one.
+fn init_unit(c : InitCtx) -> Int {
+  let u = c.row.ops.length()
+  c.row.ops.push([]); c.row.up.push(c.unit); c.row.params.push([]); c.row.muts.push([]); c.row.ret.push(IR_NONE); c.row.size.push(0)
+  if c.unit < 0 { c.unit = u }
+  u
+}
+
+///|
+/// A new unit, whose code comes next.
+fn init_enter(c : InitCtx) -> Int {
+  let u = init_unit(c)
+  c.unit = u
+  u
+}
+
+///|
+fn init_param(c : InitCtx, p : Param, holds : Bool) -> Unit {
+  let v = if holds { init_var(c) } else { IR_NONE }
+  c.row.params[c.unit].push(v); c.row.muts[c.unit].push(p.is_mut)
+  init_bind(c, p.name, v)
+}
+
+///|
+/// The code of the current unit. That of an `async` one calls the hidden parameter with what it returns.
+fn init_body(c : InitCtx, params : Array[Param], body : Array[Stmt], gives : Bool) -> Unit {
+  let k = async_k_index(params)
+  let u = c.unit
+  if k < 0 {
+    c.row.ret[u] = if gives { init_var(c) } else { IR_NONE }
+    init_flow_to(c, c.row.ret[u], init_stmts(c, body, gives))
+    return
+  }
+  let answer = init_var(c)
+  c.row.ret[u] = answer
+  init_flow_to(c, answer, init_stmts(c, body, true))
+  c.row.ret[u] = IR_NONE
+  init_op(c, IR_VALUE, IR_NONE, c.vars.get(ASYNC_K).unwrap_or(IR_NONE), init_list(c, [answer]))
+}
+
+///|
+fn init_var(c : InitCtx) -> Int {
+  let v = c.row.of.length()
+  c.row.of.push(c.unit); c.row.at.push(c.row.size[c.unit]); c.free.push(-1)
+  c.row.size[c.unit] = c.row.size[c.unit] + 1
+  v
+}
+
+///|
+fn init_op(c : InitCtx, what : Int, x : Int, a : Int, b : Int) -> Unit {
+  let ops = c.row.ops[c.unit]
+  ops.push(what); ops.push(x); ops.push(a); ops.push(b)
+}
+
+///|
+fn init_list(c : InitCtx, xs : Array[Int]) -> Int {
+  let at = c.row.lists.length()
+  c.row.lists.push(xs.length()); c.row.lists.extend(xs)
+  at
+}
+
+///|
+fn init_flow_to(c : InitCtx, x : Int, v : Int) -> Unit { if x >= 0 && v >= 0 && x != v { init_op(c, IR_COPY, x, v, 0) } }
+
+///|
+fn init_bind(c : InitCtx, name : String, v : Int) -> Unit {
+  if name == "_" || name == "" { return }
+  c.bound.push((name, c.vars.get(name).unwrap_or(IR_UNBOUND)))
+  c.vars.set(name, v)
+}
+
+///|
+/// Takes back the bindings since `mark`.
+fn init_unbind(c : InitCtx, mark : Int) -> Unit {
+  while c.bound.length() > mark {
+    guard c.bound.pop() is Some((name, was)) else { return }
+    if was == IR_UNBOUND { let _ = c.vars.remove(name) } else { c.vars.set(name, was) }
+  }
+}
+
+///|
+/// What is one value or the other.
+fn init_either(c : InitCtx, a : Int, b : Int) -> Int {
+  if a == b || b == IR_NONE { return a }
+  if a == IR_NONE { return b }
+  if a < 0 { return b }
+  if b < 0 { return a }
+  let x = init_var(c)
+  init_flow_to(c, x, a); init_flow_to(c, x, b)
+  x
+}
+
+///|
+/// The statements of a block, and what it gives.
+fn init_stmts(c : InitCtx, body : Array[Stmt], want : Bool) -> Int {
+  let mark = c.bound.length()
+  let mut last = IR_NONE
+  for i, s in body {
+    last = IR_NONE
+    if s is SExpr(e, _) { last = init_ev(c, e, want && i + 1 == body.length()) } else { init_stmt(c, s) }
+  }
+  init_unbind(c, mark)
+  last
+}
+
+///|
+fn init_stmt(c : InitCtx, s : Stmt) -> Unit {
+  match s {
+    SLet(name, is_mut, ty, e, _) => {
+      let holds = ty is TyMissing(_) || init_written_holds(c, ty)
+      let v = init_ev(c, e, holds)
+      if !holds { init_bind(c, name, IR_NONE); return }
+      if !is_mut || v == IR_NONE { init_bind(c, name, v); return }
+      let x = init_var(c)
+      c.free[x] = c.depth
+      init_flow_to(c, x, v)
+      init_bind(c, name, x)
+    }
+    SLetTuple(names, _, e, _) => {
+      let v = init_ev(c, e, true)
+      for i, n in names { if n != "_" { init_bind(c, n, init_load(c, v, i.to_string())) } }
+    }
+    SAssign(EIdent(name, _), e, _) => init_assign(c, name, init_ev(c, e, true))
+    SAssign(to, e, _) => {
+      let (x, f) = init_place(c, to)
+      init_store(c, x, f, init_ev(c, e, true))
+    }
+    SCompoundAssign(_, a, b, _) => { let _ = init_ev(c, a, false); let _ = init_ev(c, b, false) }
+    SGuard(cond, els, _) => {
+      let mark = c.bound.length()
+      init_cond(c, cond)
+      let here : Array[(String, Int)] = []
+      for i in mark..<c.bound.length() { let (n, _) = c.bound[i]; here.push((n, c.vars.get(n).unwrap_or(IR_NONE))) }
+      init_unbind(c, mark)
+      c.depth = c.depth + 1
+      let _ = init_stmts(c, els, false)
+      c.depth = c.depth - 1
+      for b in here { init_bind(c, b.0, b.1) }
+    }
+    SWhile(cond, body, _) => {
+      let mark = c.bound.length()
+      c.depth = c.depth + 1
+      init_cond(c, cond)
+      let _ = init_stmts(c, body, false)
+      c.depth = c.depth - 1
+      init_unbind(c, mark)
+    }
+    SBenchLoop(body, _) => init_repeat(c, body)
+    SFor(first, cond, step, body, _) => {
+      let mark = c.bound.length()
+      init_stmt(c, first)
+      c.depth = c.depth + 1
+      init_cond(c, cond)
+      let _ = init_stmts(c, body, false)
+      init_stmt(c, step)
+      c.depth = c.depth - 1
+      init_unbind(c, mark)
+    }
+    SForRange(name, from, to, _, body, _) => {
+      let _ = init_ev(c, from, false)
+      let _ = init_ev(c, to, false)
+      let mark = c.bound.length()
+      init_bind(c, name, IR_NONE)
+      init_repeat(c, body)
+      init_unbind(c, mark)
+    }
+    SForIn(at, name, e, body, _) => {
+      let v = init_load(c, init_ev(c, e, true), IR_ITEMS)
+      let mark = c.bound.length()
+      init_bind(c, at, IR_NONE)
+      init_bind(c, name, v)
+      init_repeat(c, body)
+      init_unbind(c, mark)
+    }
+    SReturn(Some(e), _) => {
+      let to = c.row.ret[c.unit]
+      init_flow_to(c, to, init_ev(c, e, to >= 0))
+    }
+    // A release leaves it out.
+    SDebugAssert(a, b, _) => {
+      c.depth = c.depth + 1
+      let _ = init_ev(c, a, false)
+      let _ = init_ev(c, b, false)
+      c.depth = c.depth - 1
+    }
+    SExpr(e, _) => { let _ = init_ev(c, e, false) }
+    SReturn(None, _) | SBreak(_) | SContinue(_) | SSkipped(_) => ()
+  }
+}
+
+///|
+/// The body of a loop.
+fn init_repeat(c : InitCtx, body : Array[Stmt]) -> Unit {
+  c.depth = c.depth + 1
+  let _ = init_stmts(c, body, false)
+  c.depth = c.depth - 1
+}
+
+///|
+/// `name = v`. Where that surely runs after the declaration, once for each time that this does, what follows uses another
+/// variable. Else, and where a closure has it, `v` is one more value of the same.
+fn init_assign(c : InitCtx, name : String, v : Int) -> Unit {
+  guard c.vars.get(name) is Some(x) else {
+    if v >= 0 { init_op(c, IR_PUT, IR_NONE, init_name(c.pk, name), v) }
+    return
+  }
+  if x < 0 { init_lose(c, v); return }
+  init_caught(c, x)
+  if c.free[x] != c.depth { init_flow_to(c, x, v); return }
+  let y = init_var(c)
+  c.free[y] = c.depth
+  init_flow_to(c, y, v)
+  c.vars.set(name, y)
+}
+
+///|
+/// The code uses the variable `x`: from now on it stays what it is if that is in a closure.
+fn init_caught(c : InitCtx, x : Int) -> Unit { if x >= 0 && c.row.of[x] != c.unit { c.free[x] = -1 } }
+
+///|
+/// The object that has the place `to`, and the field that this is.
+fn init_place(c : InitCtx, to : Expr) -> (Int, String) {
+  match to {
+    EField(e, f, _) => (init_ev(c, e, true), f)
+    EIndex(e, i, _) => {
+      let x = init_ev(c, e, true)
+      let _ = init_ev(c, i, false)
+      (x, init_item(i))
+    }
+    _ => { let _ = init_ev(c, to, false); (IR_NONE, IR_ITEMS) }
+  }
+}
+
+///|
+/// The field that the element at `i` is.
+fn init_item(i : Expr) -> String {
+  if i is EInt(n, _) && n.length() < 3 && sig_is_digits(n) { IR_ITEMS + "." + sig_parse_nonneg_int(n).to_string() } else { IR_ITEMS }
+}
+
+///|
+/// `v` goes where it is not followed.
+fn init_lose(c : InitCtx, v : Int) -> Unit { init_unknown(c, IR_NONE, [v]) }
+
+///|
+fn init_store(c : InitCtx, x : Int, f : String, v : Int) -> Unit {
+  if v < 0 || !init_field_holds(c.pk, f) { return }
+  if x >= 0 { init_op(c, IR_STORE, x, v, init_name(c.pk, f)) } else { init_lose(c, v) }
+}
+
+///|
+fn init_load(c : InitCtx, v : Int, f : String) -> Int {
+  if v < 0 { return v }
+  let x = init_var(c)
+  init_op(c, IR_LOAD, x, v, init_name(c.pk, f))
+  x
+}
+
+///|
+fn init_new(c : InitCtx, kind : Int) -> Int {
+  let x = init_var(c)
+  init_op(c, IR_NEW, x, kind, 0)
+  x
+}
+
+///|
+fn init_tuple(c : InitCtx, vs : Array[Int]) -> Int {
+  let mut some = false
+  for v in vs { if v != IR_NONE { some = true } }
+  if !some { return IR_NONE }
+  let to = init_new(c, IR_ANYONES)
+  for i, v in vs { init_store(c, to, i.to_string(), v) }
+  to
+}
+
+///|
+/// A condition: what its patterns bind stays bound.
+fn init_cond(c : InitCtx, e : Expr) -> Unit {
+  match e {
+    EBinary("&&", a, b, _) => {
+      init_cond(c, a)
+      c.depth = c.depth + 1
+      init_cond(c, b)
+      c.depth = c.depth - 1
+    }
+    EIs(x, pat, _) => init_pat(c, pat, init_ev(c, x, true))
+    _ => { let _ = init_ev(c, e, false) }
+  }
+}
+
+///|
+/// Binds the names of a pattern to the parts of `v`. A pattern can name a constant to compare with.
+fn init_pat(c : InitCtx, pat : Pattern, v : Int) -> Unit {
+  match pat {
+    PIdent(name, _) => init_bind(c, name, v)
+    PTuple(ps, _) => { for i, p in ps { if !init_pat_plain(p) { init_pat(c, p, init_load(c, v, i.to_string())) } } }
+    PVariant(_, name, ps, built, sp) => {
+      if ps.length() == 0 {
+        if !built && rm_get(c.pk.tc.resolved_method_calls, sp, RM_TAG_PAT_CONST) is Some(k) {
+          if c.pk.const_at.contains(k) || c.pk.tl_at.contains(k) { init_op(c, IR_GET, IR_NONE, init_name(c.pk, k), 0) }
+          // The type of such a constant holds no function.
+          init_equals(c, sp, [])
+        }
+        return
+      }
+      if init_see_through(name) && ps.length() == 1 { init_pat(c, ps[0], v); return }
+      for i, p in ps {
+        if init_pat_plain(p) { continue }
+        let f = name + "." + i.to_string()
+        init_pat(c, p, if v >= 0 && !init_field_holds(c.pk, f) { IR_NONE } else { init_load(c, v, f) })
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn init_pat_plain(p : Pattern) -> Bool {
+  match p { PWild(_) | PIdent("_", _) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) => true; _ => false }
+}
+
+///|
+/// The variants that are not told apart from what is in them.
+fn init_see_through(name : String) -> Bool { name == "Some" || name == "Ok" }
+
+///|
+/// What the expression at `sp` runs without naming it, as the checker notes it.
+fn init_runs(c : InitCtx, sp : Span) -> Array[String] {
+  let rm = c.pk.tc.resolved_method_calls
+  if !rm.has_runs { return [] }
+  match rm_get(rm, sp, RM_TAG_RUNS) { Some(runs) => runs.split(","); None => [] }
+}
+
+///|
+/// The expression at `sp` compares `on`, or gives them to a function that does: an `equal` of this package may get any
+/// two parts of them, one of another package is given all.
+fn init_equals(c : InitCtx, sp : Span, on : Array[Int]) -> Unit {
+  let mut part = IR_LEFT_OUT
+  for r in init_runs(c, sp) {
+    if r == "^" { init_unknown(c, IR_NONE, on) } else if init_fns(c.pk).by_name.contains(r) {
+      if part == IR_LEFT_OUT { part = init_inside(c, on) }
+      init_call_key(c, IR_NONE, r, [part, part])
+    }
+  }
+}
+
+///|
+fn init_inside(c : InitCtx, on : Array[Int]) -> Int {
+  let given = init_some(on)
+  if given.length() == 0 { return IR_NONE }
+  let x = init_var(c)
+  init_op(c, IR_INSIDE, x, 0, init_list(c, given))
+  x
+}
+
+///|
+/// Those that may hold a function.
+fn init_some(on : Array[Int]) -> Array[Int] {
+  let out : Array[Int] = []
+  for v in on { if v >= 0 { out.push(v) } }
+  out
+}
+
+///|
+/// The `#into` function of argument `i` of the call at `sp`, "" for none.
+fn init_conversion(c : InitCtx, sp : Span, i : Int) -> String {
+  let mark = i.to_string() + "="
+  for r in init_runs(c, sp) { if r.starts_with(mark) { return r.slice(mark.length(), r.length()) } }
+  ""
+}
+
+///|
+/// Code nothing is known of gets `on`.
+fn init_unknown(c : InitCtx, x : Int, on : Array[Int]) -> Unit {
+  let given = init_some(on)
+  if given.length() > 0 || x >= 0 { init_op(c, IR_UNKNOWN, x, 0, init_list(c, given)) }
+}
+
+///|
+/// The functions of the package known as `name`.
+fn init_fns_named(c : InitCtx, name : String) -> Array[Int] { init_fns(c.pk).by_name.get(name).unwrap_or([]) }
+
+///|
+/// Calls the function of the package known as `key`, or one of another package.
+fn init_call_key(c : InitCtx, x : Int, key : String, on : Array[Int]) -> Unit {
+  let fs = init_fns_named(c, key)
+  if fs.length() == 0 { init_unknown(c, x, on); return }
+  let given = init_list(c, on)
+  for f in fs { init_op(c, IR_CALL, x, f, given) }
+}
+
+///|
+/// What `e` gives. `want`: it is used.
+fn init_ev(c : InitCtx, e : Expr, want : Bool) -> Int {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _)
+    | EString(_, _) | EUnit(_) => IR_NONE
+    EIdent(name, _) => init_ident(c, name, want)
+    EPath(q, m, sp) => init_path(c, q, m, sp)
+    EDotVariant(name, args, _) => init_variant(c, name, args)
+    EUnary("await", x, sp) => init_await(c, x, sp, want)
+    EUnary(_, x, _) => { let _ = init_ev(c, x, false); IR_NONE }
+    EBinary("&&", _, _, _) => {
+      let mark = c.bound.length()
+      init_cond(c, e)
+      init_unbind(c, mark)
+      IR_NONE
+    }
+    EBinary(op, a, b, sp) => {
+      let eq = op == "==" || op == "!="
+      let x = init_ev(c, a, eq)
+      let more = if op == "||" { 1 } else { 0 }
+      c.depth = c.depth + more
+      let y = init_ev(c, b, eq)
+      c.depth = c.depth - more
+      if eq { init_equals(c, sp, [x, y]) }
+      IR_NONE
+    }
+    ECall(f, args, sp) => init_call(c, f, args, sp, want)
+    EMethodCall(r, m, args, sp) => init_method(c, r, m, args, sp, want)
+    EField(x, f, _) => {
+      let v = init_ev(c, x, want)
+      if v < 0 { v } else if !init_field_holds(c.pk, f) { IR_NONE } else { init_load(c, v, f) }
+    }
+    EIndex(x, i, _) => {
+      let v = init_ev(c, x, want)
+      let _ = init_ev(c, i, false)
+      init_load(c, v, init_item(i))
+    }
+    EArrayLit(xs, _) => {
+      let vs : Array[Int] = []
+      let mut some = xs.length() == 0
+      for x in xs { let v = init_ev(c, x, true); vs.push(v); if v != IR_NONE { some = true } }
+      if !some || !want { return IR_NONE }
+      let placed = vs.length() > 1 && vs.length() <= IR_PLACES
+      let to = init_var(c)
+      init_op(c, IR_NEW, to, IR_ANYONES, if placed { 1 } else { 0 })
+      for i, v in vs { init_store(c, to, if placed { IR_ITEMS + "." + i.to_string() } else { IR_ITEMS }, v) }
+      to
+    }
+    EStructLit(name, spread, fields, sp) => init_struct(c, rm_get(c.pk.tc.resolved_method_calls, sp, RM_TAG_ST).unwrap_or(name), spread, fields)
+    ETuple(xs, _) => { let vs : Array[Int] = []; for x in xs { vs.push(init_ev(c, x, true)) }; init_tuple(c, vs) }
+    EBlock(body, _) => init_stmts(c, body, want)
+    EIf(cond, then, els, _) => {
+      let mark = c.bound.length()
+      init_cond(c, cond)
+      c.depth = c.depth + 1
+      let a = init_stmts(c, then, want)
+      init_unbind(c, mark)
+      let b = match els { Some(x) => init_ev(c, x, want); None => IR_NONE }
+      c.depth = c.depth - 1
+      if els is None { IR_NONE } else { init_either(c, a, b) }
+    }
+    EMatch(x, arms, _) => {
+      let v = init_ev(c, x, true)
+      c.depth = c.depth + 1
+      let out = init_match(c, v, arms, want)
+      c.depth = c.depth - 1
+      out
+    }
+    EIs(_, _, _) => {
+      let mark = c.bound.length()
+      init_cond(c, e)
+      init_unbind(c, mark)
+      IR_NONE
+    }
+    EClosure(params, ret, body, sp) => init_closure(c, params, ret, body, sp)
+    // These need a `World`, and before `main` there is none.
+    EScope(_, _, _) | ESpawn(_, _, _) => IR_NONE
+    EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => init_ev(c, x, want)
+    ETry(x, sp) => {
+      let v = init_ev(c, x, true)
+      // The function returns what is not unwrapped: as it is, or what a conversion makes of it.
+      let to = c.row.ret[c.unit]
+      let error = if init_conversion(c, sp, 0) != "" { init_load(c, v, IR_ERROR) } else { IR_NONE }
+      let mut unwrap = ""; let mut unit_try = false
+      for r in init_runs(c, sp) {
+        if r == "=?" { init_flow_to(c, to, v) } else if r.starts_with("=") {
+          let made = if to >= 0 { init_var(c) } else { IR_NONE }
+          init_call_key(c, made, r.slice(1, r.length()), [error])
+          init_flow_to(c, to, init_error(c, made))
+        } else if r.starts_with("@") {
+          let vn = r.slice(1, r.length())
+          if vn == "" { unit_try = true } else if !init_see_through(vn) { unwrap = vn + ".0" }
+        }
+      }
+      init_equals(c, sp, [error])
+      if unit_try { IR_NONE } else if unwrap != "" { init_load(c, v, unwrap) } else { v }
+    }
+    EInterp(xs, _) => { for x in xs { let _ = init_ev(c, x, false) }; IR_NONE }
+  }
+}
+
+///|
+/// The value `name`: a variable, a constant, a function or a variant without a payload.
+fn init_ident(c : InitCtx, name : String, want : Bool) -> Int {
+  if c.vars.get(name) is Some(v) { init_caught(c, v); return v }
+  let pk = c.pk
+  if pk.const_at.contains(name) || pk.tl_at.contains(name) {
+    let holds = want && !(pk.tc.consts.get(name) is Some(t) && !init_holds(pk, t))
+    let x = if holds { init_var(c) } else { IR_NONE }
+    init_op(c, IR_GET, x, init_name(pk, name), 0)
+    return x
+  }
+  if init_fns(pk).by_name.contains(name) {
+    let x = init_var(c)
+    init_put_fn(c, x, name)
+    return x
+  }
+  if pk.tc.consts.get(name) is Some(t) { return init_foreign(c, name, t) }
+  IR_EMPTY
+}
+
+///|
+/// `x` is the function of the package known as `name`.
+fn init_put_fn(c : InitCtx, x : Int, name : String) -> Unit { for f in init_fns_named(c, name) { init_op(c, IR_FN, x, f, 0) } }
+
+///|
+/// The value `q::m`.
+fn init_path(c : InitCtx, q : String, m : String, sp : Span) -> Int {
+  let pk = c.pk
+  if str_arr_contains(c.tparams, q) {
+    let x = init_var(c); init_put_fn(c, x, "." + m); return x
+  }
+  if init_fns(pk).by_name.contains(q + "::" + m) && !uc_path_is_ctor(pk.tc, q, m, called=false) {
+    let x = init_var(c)
+    init_put_fn(c, x, q + "::" + m)
+    // A generic one runs these for the types that it is used with.
+    for r in init_runs(c, sp) { init_put_fn(c, x, r) }
+    return x
+  }
+  if uc_path(pk.tc, q, m, called=false) is Some(cal) { return init_foreign_fn(c, init_callee(pk, cal), Some(sp)) }
+  match resolve_pkg_for_lookup(pk.tc, q, false) {
+    Some(ip) => match ip.tc.consts.get(m) { Some(t) => init_foreign(c, q + "::" + m, qualify_imported_ty(ip.name, t)); None => IR_EMPTY }
+    None => IR_EMPTY
+  }
+}
+
+///|
+/// The function `k` of another package as a value: a closure that calls it. At `sp` it is noted what that compares.
+fn init_foreign_fn(c : InitCtx, k : InitCallee, sp : Option[Span]) -> Int {
+  let around = c.unit
+  let u = init_enter(c)
+  let on = c.row.params[u]
+  for i, t in k.tys {
+    on.push(if ty_has_fn_ty(k.tc, t, []) { init_var(c) } else { IR_NONE })
+    c.row.muts[u].push(k.muts[i])
+  }
+  if sp is Some(at) { init_equals(c, at, on) }
+  c.row.ret[u] = init_call_known(c, k, on, true)
+  c.unit = around
+  if c.row.ops[u].length() == 0 { return IR_EMPTY }
+  let x = init_var(c)
+  init_op(c, IR_CLOSURE, x, u, 0)
+  x
+}
+
+///|
+/// The constant `name` of another package, of type `t`.
+fn init_foreign(c : InitCtx, name : String, t : Ty) -> Int {
+  if !init_holds(c.pk, t) { return IR_NONE }
+  if t is TFn(tys, ret) {
+    return init_foreign_fn(c, InitCallee::{ tc: c.pk.tc, tys, ret, muts: Array::make(tys.length(), false), kept: [], only_calls: 0L }, None)
+  }
+  let x = init_var(c)
+  init_op(c, IR_FOREIGN, x, init_name(c.pk, name), 0)
+  x
+}
+
+///|
+/// `Err(v)`.
+fn init_error(c : InitCtx, v : Int) -> Int {
+  if v < 0 { return v }
+  let to = init_new(c, IR_ANYONES)
+  init_store(c, to, IR_ERROR, v)
+  to
+}
+
+///|
+fn init_variant(c : InitCtx, name : String, args : Array[Expr]) -> Int {
+  let vs : Array[Int] = []
+  let mut some = false
+  for a in args { let v = init_ev(c, a, true); vs.push(v); if v >= 0 { some = true } }
+  if init_see_through(name) && vs.length() == 1 { return if vs[0] == IR_NONE && name == "Ok" { IR_EMPTY } else { vs[0] } }
+  if !some { return IR_EMPTY }
+  let to = init_new(c, IR_ANYONES)
+  for i, v in vs { init_store(c, to, name + "." + i.to_string(), v) }
+  to
+}
+
+///|
+fn init_struct(c : InitCtx, name : String, spread : Option[Expr], fields : Array[FieldInit]) -> Int {
+  let from = match spread { Some(e) => init_ev(c, e, true); None => IR_NONE }
+  let vs : Array[Int] = []
+  let mut some = from != IR_NONE
+  for f in fields { let v = init_ev(c, f.value, true); vs.push(v); if v != IR_NONE { some = true } }
+  if !some && c.pk.tc.structs.contains(name) && !init_holds(c.pk, TStruct(name, [])) { return IR_NONE }
+  let to = init_var(c)
+  init_op(c, IR_NEW, to, if has_qual_sep(name) { IR_THEIRS } else { IR_OWN }, init_name(c.pk, name))
+  for i, v in vs { init_store(c, to, fields[i].name, v) }
+  if from >= 0 {
+    let given : Array[Int] = []
+    for f in fields { given.push(init_name(c.pk, f.name)) }
+    init_op(c, IR_SPREAD, to, from, init_list(c, given))
+  }
+  to
+}
+
+///|
+fn init_match(c : InitCtx, v : Int, arms : Array[MatchArm], want : Bool) -> Int {
+  let mut out = IR_NONE
+  let other : Array[(String, Int)] = []
+  for i, arm in arms {
+    let mark = c.bound.length()
+    init_pat(c, arm.pat, v)
+    // `A | B => body` is one arm for each pattern, all with the same body: that is looked at once.
+    if arm.or_group > 0 && i + 1 < arms.length() && arms[i + 1].or_group == arm.or_group {
+      for j in mark..<c.bound.length() { let (n, _) = c.bound[j]; other.push((n, c.vars.get(n).unwrap_or(IR_NONE))) }
+      init_unbind(c, mark)
+      continue
+    }
+    for b in other { init_bind(c, b.0, init_either(c, c.vars.get(b.0).unwrap_or(IR_NONE), b.1)) }
+    other.clear()
+    if arm.guard_expr is Some(g) { init_cond(c, g) }
+    out = init_either(c, out, init_ev(c, arm.body, want))
+    init_unbind(c, mark)
+  }
+  out
+}
+
+///|
+fn init_closure(c : InitCtx, params : Array[Param], ret : TypeExpr, body : Array[Stmt], sp : Span) -> Int {
+  let around = c.unit
+  let tys = match c.pk.tc.closure_infer.get(span_idx_lookup_base(c.pk.tc.span_idx, sp)) { Some(TFn(ps, r)) => Some((ps, r)); _ => None }
+  let mark = c.bound.length()
+  let u = init_enter(c)
+  for i, p in params {
+    init_param(c, p, match (p.ty, tys) { (TyMissing(_), Some((ps, _))) if i < ps.length() => init_holds(c.pk, ps[i]); _ => init_written_holds(c, p.ty) })
+  }
+  let gives = match (ret, tys) { (TyMissing(_), Some((_, r))) => init_holds(c.pk, r); _ => init_written_holds(c, ret) }
+  init_body(c, params, body, gives)
+  init_unbind(c, mark)
+  c.unit = around
+  let x = init_var(c)
+  init_op(c, IR_CLOSURE, x, u, 0)
+  x
+}
+
+///|
+/// `x.await`: the call gets a closure that hands on its argument as what the wait gives.
+fn init_await(c : InitCtx, x : Expr, sp : Span, want : Bool) -> Int {
+  let around = c.unit
+  let out = init_var(c)
+  let u = init_enter(c)
+  let got = init_var(c)
+  c.row.params[u].push(got); c.row.muts[u].push(false)
+  init_op(c, IR_COPY, out, got, 0)
+  c.unit = around
+  let k = init_var(c)
+  init_op(c, IR_CLOSURE, k, u, 0)
+  let hole = EIdent(AWAIT_K, sp)
+  let mark = c.bound.length()
+  init_bind(c, AWAIT_K, k)
+  let args = match x { ECall(_, args, _) | EMethodCall(_, _, args, _) => args.copy(); _ => [] }
+  let at = rm_get(c.pk.tc.resolved_method_calls, await_hole_span(sp), RM_TAG_HOLE).unwrap_or(args.length().to_string())
+  if sig_is_digits(at) { args.insert(sig_parse_nonneg_int(at), hole) } else { args.push(ENamedArg(at, false, hole, sp)) }
+  let _ = match x {
+    ECall(f, _, csp) => init_call(c, f, args, csp, false)
+    EMethodCall(r, m, _, csp) => init_method(c, r, m, args, csp, false)
+    _ => init_call(c, x, args, sp, false)
+  }
+  init_unbind(c, mark)
+  if want { out } else { IR_NONE }
+}
+
+///|
+/// The arguments as they are written, with what converts them.
+fn init_args(c : InitCtx, args : Array[Expr], sp : Span) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut at = 0
+  for a in args {
+    let hole = match a { EIdent(n, _) | ENamedArg(_, _, EIdent(n, _), _) => n == AWAIT_K; _ => false }
+    let mut v = match a { EMutArg(p, _) | ENamedArg(_, _, EMutArg(p, _), _) => init_mut_arg(c, p); _ => init_ev(c, a, true) }
+    let how = if hole { "" } else { init_conversion(c, sp, at) }
+    if how != "" {
+      let x = init_var(c)
+      init_equals(c, sp, [v])
+      init_call_key(c, x, how, [v])
+      v = x
+    }
+    out.push(v)
+    if !hole { at = at + 1 }
+  }
+  out
+}
+
+///|
+/// A `mut` argument: what the call leaves in it goes back to the place.
+fn init_mut_arg(c : InitCtx, p : Expr) -> Int {
+  if p is EIdent(_, _) { return init_ev(c, p, true) }
+  let (x, f) = init_place(c, p)
+  if x < 0 || !init_field_holds(c.pk, f) { return if x < 0 { x } else { IR_NONE } }
+  let v = init_load(c, x, f)
+  init_store(c, x, f, v)
+  v
+}
+
+///|
+/// The arguments in the order of the parameters: `first` is the receiver, if any. None where one of them has no
+/// parameter: it is another function that is called.
+fn init_order_args(params : Array[Param], first : Array[Int], args : Array[Expr], vs : Array[Int]) -> Option[Array[Int]] {
+  let n = params.length()
+  let mut next = first.length()
+  if next > n { return None }
+  // A method of a trait may get all of them in order, those with a label too.
+  let mut in_order = next + args.length() == n
+  for a in args { if a is ENamedArg(_, _, _, _) { in_order = false } }
+  let out = first.copy()
+  if in_order { out.extend(vs); return Some(out) }
+  for _i in next..<n { out.push(IR_LEFT_OUT) }
+  for i, a in args {
+    let mut to = n
+    if a is ENamedArg(name, _, _, _) {
+      for j, p in params { if p.name == name { to = j } }
+    } else {
+      while next < n && params[next].label_kind != 0 { next = next + 1 }
+      to = next
+      next = next + 1
+    }
+    if to >= n { return None }
+    out[to] = vs[i]
+  }
+  Some(out)
+}
+
+///|
+/// Calls the function of the package known as `key` as it is written.
+fn init_call_own(c : InitCtx, key : String, first : Array[Int], args : Array[Expr], sp : Span, want : Bool) -> Int {
+  let vs = init_args(c, args, sp)
+  let fs = init_fns_named(c, key)
+  let all = init_fns(c.pk).all
+  let mut gives = false
+  if want { for f in fs { if !(init_fn_info(c.pk, all[f]) is Some(fi) && !init_holds(c.pk, fi.ret_ty)) { gives = true } } }
+  let x = if gives { init_var(c) } else { IR_NONE }
+  for f in fs { if init_order_args(all[f].decl.params, first, args, vs) is Some(on) { init_op(c, IR_CALL, x, f, init_list(c, on)) } }
+  // A method of that name of another package may be the one.
+  if key.starts_with(".") && first.length() > 0 && first[0] >= 0 && c.pk.tc.imported_pkg_names.length() > 0 {
+    let on = first.copy()
+    on.extend(vs)
+    init_op(c, IR_VALUE, x, first[0], init_list(c, on))
+  }
+  let on = first.copy()
+  on.extend(vs)
+  init_equals(c, sp, on)
+  x
+}
+
+///|
+/// Calls code of another package, the function `cal` if that is known. `want`: what it gives is used.
+fn init_call_foreign(c : InitCtx, cal : Option[UcCallee], first : Array[Int], args : Array[Expr], sp : Span, want : Bool) -> Int {
+  let vs = init_args(c, args, sp)
+  let on = first.copy()
+  on.extend(vs)
+  init_equals(c, sp, on)
+  if cal is Some(k) && init_order_args(k.fi.decl.params, first, args, vs) is Some(given) { return init_call_known(c, init_callee(c.pk, k), given, want) }
+  let mut back = false
+  for i, a in args { if a is EMutArg(_, _) && vs[i] >= 0 { back = true } }
+  let x = if want || back { init_var(c) } else { IR_NONE }
+  init_unknown(c, x, on)
+  if back { for i, a in args { if a is EMutArg(_, _) { init_flow_to(c, vs[i], x) } } }
+  if want { x } else { IR_NONE }
+}
+
+///|
+/// What is known of a function of another package: the types that it takes and what it gives, in the words of `tc`.
+struct InitCallee {
+  tc : TypeChecker
+  tys : Array[Ty]
+  ret : Ty
+  /// Which parameters are `mut`, and, as bits, which are functions that it only calls.
+  muts : Array[Bool]
+  only_calls : Int64
+  /// The type parameters with a trait that tells it more of their values.
+  kept : Array[String]
+}
+
+///|
+fn init_callee(pk : InitPkg, cal : UcCallee) -> InitCallee {
+  let fi = cal.fi
+  let muts : Array[Bool] = []
+  for p in fi.decl.params { muts.push(p.is_mut) }
+  let kept : Array[String] = []
+  for b in fi.decl.type_bounds { for t in b.traits { if t != "Send" { kept.push(b.param) } } }
+  let only_calls = match cal.ip { Some(ip) => sig_xpkg_clo_noescape_mask(ip.tc, cal.key, fi); None => 0L }
+  InitCallee::{ tc: uc_owner(pk.tc, cal), tys: fi.param_tys, ret: fi.ret_ty, muts, only_calls, kept }
+}
+
+///|
+/// A call of a function of another package, by what its types say. A value that it knows by the name of a type parameter
+/// it can only hand on: to a function that it calls, in a container of such, or as what it gives. One that it knows as a
+/// function can come out as well.
+struct InitCall {
+  tc : TypeChecker
+  /// The unit that calls it.
+  unit : Int
+  // Of a type parameter, of a function type, and of a type made of some, by how that is written: the variable of what it
+  // was handed, or, with `?` before it, of what it only may call, and that of all that it has, with what it made itself.
+  handed : Map[String, Int]
+  has : Map[String, Int]
+  /// The type parameters whose values it may know by more than that name.
+  kept : Array[String]
+  /// Whether a function can leave it: as what it gives, or to one that it calls. So can what others gave back to it, and
+  /// that is not called for sure.
+  gives : Bool
+  /// What goes where it is not followed, and the variable that stands for anything there, once it is needed.
+  given : Array[Int]
+  mut other : Int
+}
+
+///|
+fn init_gives(f : InitCallee) -> Bool {
+  if ty_has_fn_ty(f.tc, f.ret, []) { return true }
+  for t in f.tys { if t is TFn(ts, _) { for e in ts { if ty_has_fn_ty(f.tc, e, []) { return true } } } }
+  false
+}
+
+///|
+/// Calls the function `f` with `on`, in the order of its parameters.
+fn init_call_known(c : InitCtx, f : InitCallee, on : Array[Int], want : Bool) -> Int {
+  let gives = want && ty_has_fn_ty(f.tc, f.ret, [])
+  if !gives && init_some(on).length() == 0 { return IR_NONE }
+  let k = InitCall::{ tc: f.tc, unit: c.unit, handed: Map([]), has: Map([]), kept: f.kept, gives: init_gives(f), given: [], other: IR_NONE }
+  for t in f.tys { init_ty_kept(f.tc, t, false, k.kept) }
+  init_ty_kept(f.tc, f.ret, false, k.kept)
+  for i, v in on {
+    if f.tys[i] is TFn(ts, r) && i < 62 && ((f.only_calls >> i.to_int64()) & 1L) == 1L {
+      if v >= 0 { init_calls(c, k, v, ts, r, true) }
+    } else { init_hand(c, k, f.tys[i], v, true) }
+  }
+  for i, v in on { if v >= 0 && f.muts[i] { init_flow_to(c, v, init_got(c, k, f.tys[i])) } }
+  let x = if gives { init_got(c, k, f.ret) } else { IR_NONE }
+  init_unknown(c, k.other, k.given)
+  x
+}
+
+///|
+/// The types that `t` is made of.
+fn init_ty_parts(t : Ty) -> Array[Ty] {
+  match t {
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => [e]
+    TResult(a, b) | TMap(a, b) => [a, b]
+    TTuple(ts) | TStruct(_, ts) | TEnum(_, ts) => ts
+    TFn(ts, r) => { let all = ts.copy(); all.push(r); all }
+    _ => []
+  }
+}
+
+///|
+/// Whether a struct or enum holds functions of its own, not only by what its type arguments are.
+fn init_ty_opens(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TStruct(n, args) => ty_has_fn_ty(tc, TStruct(n, Array::make(args.length(), TInt)), [])
+    TEnum(n, args) => ty_has_fn_ty(tc, TEnum(n, Array::make(args.length(), TInt)), [])
+    _ => false
+  }
+}
+
+///|
+/// Puts the type parameters into `out` that are in a struct or enum with functions of its own.
+fn init_ty_kept(tc : TypeChecker, t : Ty, inside : Bool, out : Array[String]) -> Unit {
+  if t is TParam(n) { if inside { out.push(n) }; return }
+  let more = inside || init_ty_opens(tc, t)
+  for e in init_ty_parts(t) { init_ty_kept(tc, e, more, out) }
+}
+
+///|
+/// Whether values of type `t` are followed through the call: it is a type parameter, a function type, or made of some.
+fn init_ty_told(t : Ty) -> Bool {
+  if t is TParam(_) || t is TFn(_, _) { return true }
+  for e in init_ty_parts(t) { if init_ty_told(e) { return true } }
+  false
+}
+
+///|
+/// Whether the function knows more of a value of type `t` than names of type parameters say.
+fn init_more(k : InitCall, t : Ty) -> Bool {
+  if t is TParam(n) { return k.kept.contains(n) }
+  if !ty_has_tparam(t) || init_ty_opens(k.tc, t) { return true }
+  for e in init_ty_parts(t) { if ty_has_tparam(e) && init_more(k, e) { return true } }
+  false
+}
+
+///|
+/// Whether no value of type `t` holds a function in this call.
+fn init_plain(k : InitCall, t : Ty) -> Bool {
+  if !ty_has_fn_ty(k.tc, t, []) { return true }
+  match t {
+    TParam(n) => k.handed.get(n) == Some(IR_NONE)
+    TFn(_, _) | TDynTrait(_) | TError => false
+    _ => {
+      if init_ty_opens(k.tc, t) { return false }
+      for e in init_ty_parts(t) { if !init_plain(k, e) { return false } }
+      true
+    }
+  }
+}
+
+///|
+/// A variable of the unit that calls the function, for closures in it as well.
+fn init_call_var(c : InitCtx, k : InitCall) -> Int {
+  let around = c.unit
+  c.unit = k.unit
+  let x = init_var(c)
+  c.unit = around
+  x
+}
+
+///|
+fn init_other(c : InitCtx, k : InitCall) -> Int {
+  if k.other < 0 { k.other = init_call_var(c, k) }
+  k.other
+}
+
+///|
+/// The function calls `v`, which takes `ts` and gives `r`, or, if it is not `sure`, only may.
+fn init_calls(c : InitCtx, k : InitCall, v : Int, ts : Array[Ty], r : Ty, sure : Bool) -> Unit {
+  let got = if init_plain(k, r) { IR_NONE } else { init_var(c) }
+  let vs : Array[Int] = []
+  for e in ts { vs.push(init_got(c, k, e)) }
+  init_op(c, if sure { IR_VALUE } else { IR_MAY }, got, v, init_list(c, vs))
+  init_hand(c, k, r, got, sure && !k.gives)
+}
+
+///|
+/// What the function was handed of the type `t`: it can call that, for sure or not, look into it, and put in what it has.
+/// In what it made itself there is nothing that it does not know.
+fn init_handed(c : InitCtx, k : InitCall, t : Ty, sure : Bool) -> Int {
+  let n = ty_to_string(t)
+  let key = if sure { n } else { "?" + n }
+  if k.handed.get(key) is Some(x) { return x }
+  let around = c.unit
+  c.unit = k.unit
+  let x = init_var(c)
+  k.handed.set(key, x)
+  if k.has.get(n) is Some(all) { init_flow_to(c, all, x) }
+  match t {
+    TParam(_) => ()
+    TFn(ts, r) => init_calls(c, k, x, ts, r, sure)
+    _ => {
+      let back = init_var(c)
+      init_op(c, IR_LOAD, back, x, IR_ALL)
+      for e in init_ty_parts(t) { init_hand(c, k, e, back, sure); init_store(c, x, IR_ITEMS, init_got(c, k, e)) }
+    }
+  }
+  c.unit = around
+  x
+}
+
+///|
+/// The function gets `v`, a value of type `t`, and calls what is in there, or, if it is not `sure`, only may.
+fn init_hand(c : InitCtx, k : InitCall, t : Ty, v : Int, sure : Bool) -> Unit {
+  if v == IR_LEFT_OUT || !ty_has_fn_ty(k.tc, t, []) { return }
+  match t {
+    TOption(e) => init_hand(c, k, e, v, sure)
+    TResult(a, b) => { init_hand(c, k, a, v, sure); init_hand(c, k, b, init_load(c, v, IR_ERROR), sure) }
+    TTuple(ts) => { for i, e in ts { init_hand(c, k, e, init_load(c, v, i.to_string()), sure) } }
+    TFn(_, _) if v < 0 => ()
+    // One that holds no function says so of the type.
+    TParam(n) if v == IR_NONE => k.handed.set(n, v)
+    _ => {
+      if v < 0 { if v == IR_NONE { for e in init_ty_parts(t) { init_hand(c, k, e, v, sure) } }; return }
+      if init_more(k, t) {
+        // In a function that it has made this happens where that is called.
+        if sure && c.unit == k.unit { k.given.push(v) } else { init_op(c, IR_UNKNOWN, init_other(c, k), if sure { 0 } else { 1 }, init_list(c, [v])) }
+      }
+      if init_ty_told(t) { init_flow_to(c, init_handed(c, k, t, sure), v) }
+    }
+  }
+}
+
+///|
+/// The function gives a value of type `t`, or hands it to one that it calls.
+fn init_got(c : InitCtx, k : InitCall, t : Ty) -> Int {
+  if init_plain(k, t) { return IR_NONE }
+  match t {
+    TOption(e) => init_got(c, k, e)
+    TResult(a, b) => init_either(c, init_got(c, k, a), init_error(c, init_got(c, k, b)))
+    TTuple(ts) => { let vs : Array[Int] = []; for e in ts { vs.push(init_got(c, k, e)) }; init_tuple(c, vs) }
+    _ => {
+      if !init_ty_told(t) { return init_other(c, k) }
+      let n = ty_to_string(t)
+      if k.has.get(n) is Some(x) { return x }
+      let around = c.unit
+      c.unit = k.unit
+      let x = init_var(c)
+      k.has.set(n, x)
+      for key in [n, "?" + n] { if k.handed.get(key) is Some(from) { init_flow_to(c, x, from) } }
+      if init_more(k, t) { init_flow_to(c, x, init_other(c, k)) }
+      if t is TFn(ts, r) { if ty_has_tparam(t) { init_flow_to(c, x, init_made_fn(c, k, ts, r)) } } else if !(t is TParam(_)) {
+        let to = init_new(c, if t is TStruct(_, _) || t is TEnum(_, _) { IR_THEIRS } else { IR_ANYONES })
+        for e in init_ty_parts(t) { init_store(c, to, IR_ITEMS, init_got(c, k, e)) }
+        init_flow_to(c, x, to)
+      }
+      c.unit = around
+      x
+    }
+  }
+}
+
+///|
+/// A function that it has made, which takes `ts` and gives `r`.
+fn init_made_fn(c : InitCtx, k : InitCall, ts : Array[Ty], r : Ty) -> Int {
+  let u = init_enter(c)
+  for e in ts {
+    let v = if init_plain(k, e) { IR_NONE } else { init_var(c) }
+    c.row.params[u].push(v); c.row.muts[u].push(false)
+    init_hand(c, k, e, v, true)
+  }
+  c.row.ret[u] = init_got(c, k, r)
+  c.unit = k.unit
+  let x = init_var(c)
+  init_op(c, IR_CLOSURE, x, u, 0)
+  x
+}
+
+///|
+fn init_call(c : InitCtx, f : Expr, args : Array[Expr], sp : Span, want : Bool) -> Int {
+  let pk = c.pk
+  let rm = pk.tc.resolved_method_calls
+  if rm_contains(rm, sp, RM_TAG_CTOR) {
+    match f { EIdent(n, _) | EPath(_, n, _) => return init_variant(c, n, args); _ => () }
+  }
+  match f {
+    EIdent(n, _) => {
+      if !(c.vars.contains(n) && !rm_contains(rm, sp, RM_TAG_CALL_NONLOCAL)) {
+        let is_let = pk.tc.consts.get(n) is Some(TFn(_, _)) && n != "Map" && n != "StringBuilder"
+        if !is_let {
+          if pk.tc.fns.contains(n) || pk.tc.extern_fns.contains(n) {
+            if init_fns(pk).by_name.contains(n) { return init_call_own(c, n, [], args, sp, want) }
+            let gives = match pk.tc.fns.get(n) { Some(fi) => init_holds(pk, fi.ret_ty); None => false }
+            return init_call_foreign(c, None, [], args, sp, want && gives)
+          }
+          return init_builtin_fn(c, n, args, sp, want)
+        }
+        // A variable of that name that is no function is passed over.
+        let was = c.vars.get(n)
+        if was is Some(_) { let _ = c.vars.remove(n) }
+        let v = init_ident(c, n, true)
+        if was is Some(v0) { c.vars.set(n, v0) }
+        return init_call_value(c, v, args, sp, want)
+      }
+      init_call_value(c, init_ident(c, n, true), args, sp, want)
+    }
+    EPath(q, m, _) => {
+      let bare = rm_get(rm, sp, RM_TAG_BARE)
+      if bare is Some(k) && init_fns(pk).by_name.contains(k) { return init_call_own(c, k, [], args, sp, want) }
+      if bare is Some(k) && k.starts_with(".") { return init_call_foreign(c, None, [], args, sp, want) }
+      if str_arr_contains(c.tparams, q) {
+        return if init_fns(pk).by_name.contains("." + m) { init_call_own(c, "." + m, [], args, sp, want) } else { init_call_foreign(c, None, [], args, sp, want) }
+      }
+      if init_fns(pk).by_name.contains(q + "::" + m) && !uc_path_is_ctor(pk.tc, q, m) { return init_call_own(c, q + "::" + m, [], args, sp, want) }
+      if tc_is_builtin_static_path(pk.tc, q, m) { return init_builtin_static(c, m, args, sp) }
+      match uc_path(pk.tc, q, m) {
+        Some(cal) => init_call_foreign(c, Some(cal), [], args, sp, want)
+        None => {
+          // A function value that another package keeps.
+          let v = init_path(c, q, m, sp)
+          if v >= 0 { init_call_value(c, v, args, sp, want) } else { init_call_foreign(c, None, [], args, sp, want) }
+        }
+      }
+    }
+    _ => init_call_value(c, init_ev(c, f, true), args, sp, want)
+  }
+}
+
+///|
+/// Calls the function value `f`.
+fn init_call_value(c : InitCtx, f : Int, args : Array[Expr], sp : Span, want : Bool) -> Int {
+  let vs = init_args(c, args, sp)
+  let x = if want { init_var(c) } else { IR_NONE }
+  if f >= 0 { init_op(c, IR_VALUE, x, f, init_list(c, vs)) } else { init_unknown(c, x, vs) }
+  x
+}
+
+///|
+fn init_method(c : InitCtx, r : Expr, m : String, args : Array[Expr], sp : Span, want : Bool) -> Int {
+  let pk = c.pk
+  let key = rm_get(pk.tc.resolved_method_calls, sp, RM_TAG_BARE).unwrap_or("." + m)
+  if key.starts_with("@field::") {
+    let v = init_ev(c, r, true)
+    return init_call_value(c, init_load(c, v, m), args, sp, want)
+  }
+  let recv = init_ev(c, r, true)
+  if key.starts_with("__builtin__::") { return init_builtin_method(c, recv, m, args, sp, want) }
+  if init_fns(pk).by_name.contains(key) {
+    return init_call_own(c, key, [recv], args, sp, want)
+  }
+  init_call_foreign(c, uc_method_key(pk.tc, key), [recv], args, sp, want)
+}
+
+///|
+/// Calls a built-in function.
+fn init_builtin_fn(c : InitCtx, name : String, args : Array[Expr], sp : Span, want : Bool) -> Int {
+  // Some need their arguments only where they fail.
+  c.depth = c.depth + 1
+  let vs = init_args(c, args, sp)
+  c.depth = c.depth - 1
+  match name {
+    "Map" => {
+      if !want { return IR_NONE }
+      let to = init_new(c, IR_ANYONES)
+      for v in vs {
+        let e = init_load(c, v, IR_ITEMS)
+        init_store(c, to, IR_ITEMS, init_load(c, e, "0"))
+        init_store(c, to, IR_ITEMS, init_load(c, e, "1"))
+      }
+      to
+    }
+    "black_box" => if vs.length() > 0 { vs[0] } else { IR_NONE }
+    "ignore" | "physical_equal" | "StringBuilder" => IR_NONE
+    _ => { init_unknown(c, IR_NONE, vs); IR_NONE }
+  }
+}
+
+///|
+/// Calls a static function `m` of a built-in type: most make a container of what they get.
+fn init_builtin_static(c : InitCtx, m : String, args : Array[Expr], sp : Span) -> Int {
+  let vs = init_args(c, args, sp)
+  match m {
+    "makei" => {
+      let to = init_new(c, IR_ANYONES)
+      for v in vs {
+        if v < 0 { continue }
+        let x = init_var(c)
+        init_op(c, IR_VALUE, x, v, init_list(c, []))
+        init_store(c, to, IR_ITEMS, x)
+      }
+      to
+    }
+    "from_array" => {
+      let to = init_new(c, IR_ANYONES)
+      for v in vs { init_store(c, to, IR_ITEMS, init_load(c, v, IR_ITEMS)) }
+      to
+    }
+    _ => {
+      // Where nothing in it may hold a function its type allows none, but an empty one says nothing.
+      let mut some = vs.length() == 0 || m == "with_capacity"
+      for v in vs { if v != IR_NONE { some = true } }
+      if !some { return IR_NONE }
+      let to = init_new(c, IR_ANYONES)
+      for v in vs { init_store(c, to, IR_ITEMS, v) }
+      to
+    }
+  }
+}
+
+///|
+/// Calls a built-in method on `recv`. `region_builtin.pion` has all there are. No function gets through a `Channel`.
+fn init_builtin_method(c : InitCtx, recv : Int, m : String, args : Array[Expr], sp : Span, want : Bool) -> Int {
+  let vs = init_args(c, args, sp)
+  let items = fn(v : Int) -> Int { init_load(c, v, IR_ITEMS) }
+  match m {
+    "contains" | "index_of" => { init_equals(c, sp, [recv, if vs.length() > 0 { vs[0] } else { IR_NONE }]); IR_NONE }
+    "push" | "set" | "fill" | "unlock" => { for v in vs { init_store(c, recv, IR_ITEMS, v) }; IR_NONE }
+    // The elements get to other places.
+    "insert" | "remove" | "reverse" | "sort" | "swap" => {
+      let had = items(recv)
+      init_store(c, recv, IR_ITEMS, had)
+      for v in vs { init_store(c, recv, IR_ITEMS, v) }
+      if m == "remove" { had } else { IR_NONE }
+    }
+    "extend" => { for v in vs { init_store(c, recv, IR_ITEMS, items(v)) }; IR_NONE }
+    "blit_to" => { for v in vs { init_store(c, v, IR_ITEMS, items(recv)) }; IR_NONE }
+    "replace" => { let was = items(recv); for v in vs { init_store(c, recv, IR_ITEMS, v) }; was }
+    "with_lock" | "update" | "replace_with" => {
+      let x = init_var(c)
+      let held = items(recv)
+      for v in vs { if v >= 0 { init_op(c, IR_VALUE, x, v, init_list(c, [held])) } }
+      if m == "with_lock" { return x }
+      if m == "update" { init_store(c, recv, IR_ITEMS, x); return IR_NONE }
+      init_store(c, recv, IR_ITEMS, init_load(c, x, "0"))
+      init_load(c, x, "1")
+    }
+    "copy" | "to_imm" | "to_array" | "take_imm" => {
+      if recv < 0 || !want { return recv }
+      let to = init_new(c, IR_ANYONES)
+      init_store(c, to, IR_ITEMS, items(recv))
+      to
+    }
+    "get" | "pop" | "lock" | "upgrade" => items(recv)
+    "unwrap_or" => init_either(c, recv, if vs.length() > 0 { vs[0] } else { IR_NONE })
+    "downgrade" => recv
+    "length" | "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err" | "is_alive" | "clear" | "truncate" | "join" | "keys" => IR_NONE
+    _ => {
+      let on = [recv]
+      on.extend(vs)
+      let x = if want && recv >= 0 { init_var(c) } else { recv }
+      init_unknown(c, x, on)
+      x
+    }
+  }
+}

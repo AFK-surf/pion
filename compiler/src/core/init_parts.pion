@@ -1,0 +1,168 @@
+///| The functions and the constants of a package, each with the names in its code: what the order of the constants
+/// follows from (`init_order.pion`). They come from parsed files, or from the rows a build keeps of each file.
+
+///|
+/// What a part is: a function, a method of an impl, a constant whose type holds no function, one whose type may,
+/// one that may be a function itself, a `#thread_local` one, whose initializer runs where it is first read.
+let IP_FN : Int = 0
+
+///|
+let IP_IMPL : Int = 1
+
+///|
+let IP_PLAIN : Int = 2
+
+///|
+let IP_HOLDS : Int = 3
+
+///|
+let IP_CALLED : Int = 4
+
+///|
+let IP_LOCAL : Int = 5
+
+///|
+/// Where the names of a part are.
+enum InitCode {
+  InBody(FnDecl, Array[String])
+  /// In an initializer, or in the default values of the fields for what `#derive` makes.
+  InValues(Array[Expr])
+  /// In a row: `<now>|<later>`.
+  InRow(String)
+  /// In the row of a function, which stops short of them.
+  InNone
+}
+
+///|
+struct InitPart {
+  kind : Int
+  /// `x` or `T::m`. `T::*` stands for all methods that `#derive` makes for `T`.
+  key : String
+  /// It converts arguments (`#into`).
+  into : Bool
+  code : InitCode
+  mut names : Option[InitNames]
+}
+
+///|
+/// The methods that `#derive` makes, and those that they call on the fields.
+let INIT_DERIVED : FixedArray[String] = [
+  "write_json", "read_json", "show", "read_tree", "to_json_string", "from_json_str", "show_string", "read_tree_list",
+]
+
+///|
+let INIT_DERIVED_CALLS : Int = 4
+
+///|
+/// The names in the code of a part, or None where its row has none.
+fn init_part_names(p : InitPart) -> Option[InitNames] {
+  if p.names is None {
+    p.names = match p.code {
+      InBody(fd, tps) => Some(init_names_fn(fd.params, body_at(fd), tps))
+      InValues(es) => {
+        let n = init_names_of(es)
+        if p.kind == IP_IMPL { for i in 0..<INIT_DERIVED_CALLS { n.now.push("." + INIT_DERIVED[i] + "()") } }
+        Some(n)
+      }
+      InRow(text) => {
+        let bar = text.index_of("|")
+        let names = fn(s : String) -> Array[String] { if s == "" { [] } else { s.split(" ") } }
+        Some(InitNames::{ now: names(text.slice(0, bar)), later: names(text.slice(bar + 1, text.length())) })
+      }
+      InNone => None
+    }
+  }
+  p.names
+}
+
+///|
+/// How many declarations of the file are written there. `#derive` adds others after them.
+fn user_decl_count(f : SourceFile) -> Int { if f.user_decls < 0 { f.decls.length() } else { f.user_decls } }
+
+///|
+fn init_parts(f : SourceFile, out : Array[InitPart]) -> Unit {
+  let put = fn(kind : Int, key : String, into : Bool, code : InitCode) -> Unit { out.push(InitPart::{ kind, key, into, code, names: None }) }
+  for i in 0..<user_decl_count(f) {
+    match f.decls[i] {
+      DFn(fd) => put(IP_FN, if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name }, fd.is_into, InBody(fd, fd.type_params))
+      DImpl(id) => {
+        for md in id.methods {
+          let tps = if id.type_params.length() > 0 { let all = id.type_params.copy(); all.extend(md.type_params); all } else { md.type_params }
+          put(IP_IMPL, id.target_type + "::" + md.name, md.is_into, InBody(md, tps))
+        }
+      }
+      DExternFn(ed) if ed.has_body => put(IP_FN, ed.name, false, InBody(init_extern_decl(ed), []))
+      DConst(cd) => {
+        let kind = if cd.is_thread_local { IP_LOCAL } else if cd.ty is TyFn(_, _, _) || cd.ty is TyMissing(_) { IP_CALLED } else if init_ty_plain(cd.ty) { IP_PLAIN } else { IP_HOLDS }
+        put(kind, cd.name, false, InValues([cd.value]))
+      }
+      DStruct(sd) if sd.derive_json || sd.derive_show || sd.derive_tree => {
+        let values : Array[Expr] = []
+        for fl in sd.fields { if fl.json is Some(a) && a.default_expr is Some(e) { values.push(e) } }
+        put(IP_IMPL, sd.name + "::*", false, InValues(values))
+      }
+      DEnum(ed) if ed.derive_json || ed.derive_show => put(IP_IMPL, ed.name + "::*", false, InValues([]))
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Whether no value of the type, as it is written, holds a function.
+fn init_ty_plain(t : TypeExpr) -> Bool {
+  if t is TyName(name, args, _) {
+    match name {
+      "Array" | "FixedArray" | "ImmArray" | "Option" | "Result" | "Map" | "Mutex" | "Channel" => {
+        for a in args { if !init_ty_plain(a) { return false } }
+        return true
+      }
+      _ => ()
+    }
+  }
+  sig_type_expr_is_noncallable(t, [])
+}
+
+///|
+/// Writes the row of a part: `#init <kind> <key>|<now>|<later>`, with `+` before the key of an `#into` function.
+/// Without `named` that of a function stops after the key.
+fn init_row_write(sb : StringBuilder, p : InitPart, named : Bool) -> Unit {
+  sb.write_string("#init "); sb.write_string(p.kind.to_string()); sb.write_string(if p.into { " +" } else { " " }); sb.write_string(p.key)
+  if named || !(p.code is InBody(_, _)) {
+    if init_part_names(p) is Some(n) { for xs in [n.now, n.later] { sb.write_string("|"); sb.write_string(xs.join(" ")) } }
+  }
+  sb.write_string("\n")
+}
+
+///|
+/// The parts that the rows of a file tell of.
+fn init_rows_read(text : String, out : Array[InitPart]) -> Unit {
+  let mut at = 0
+  while at < text.length() {
+    let nl = sig_find_char(text, 10, at)
+    let end = if nl < 0 { text.length() } else { nl }
+    if end - at > 8 && sig_starts_with_at(text, at, end, "#init ") {
+      let into = text.code_unit_at(at + 8) == 43
+      let from = if into { at + 9 } else { at + 8 }
+      let bar = sig_find_char(text, 124, from)
+      let cut = if bar < 0 || bar > end { end } else { bar }
+      let code = if cut == end { InNone } else { InRow(slice_str(text, cut + 1, end)) }
+      out.push(InitPart::{ kind: text.code_unit_at(at + 6) - 48, key: slice_str(text, from, cut), into, code, names: None })
+    }
+    at = end + 1
+  }
+}
+
+///|
+/// The functions that name a `#thread_local` constant. None where there is one and the rows leave out names.
+fn init_local_readers(parts : Array[InitPart]) -> Option[Map[String, Bool]] {
+  let locals : Map[String, Bool] = Map([])
+  for p in parts { if p.kind == IP_LOCAL { locals.set(p.key, true); locals.set(p.key + "()", true) } }
+  let out : Map[String, Bool] = Map([])
+  if locals.length() == 0 { return Some(out) }
+  for p in parts {
+    if p.kind > IP_IMPL { continue }
+    let n = init_part_names(p)?
+    for xs in [n.now, n.later] { for x in xs { if locals.contains(x) { out.set(p.key, true) } } }
+  }
+  Some(out)
+}

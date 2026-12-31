@@ -1,0 +1,269 @@
+///| The order in which the constants of a package are initialized.
+///
+/// Each comes after all that its initializer can reach by the names in the code, and else they stay in the order of the
+/// source. Names say more than what runs: a table of commands names `help`, which names the table. So where they lead
+/// round in a circle, `init_flow.pion` follows the function values to see what is called. Only that needs types.
+
+///|
+pub struct ConstInitPlan {
+  order : Array[String]
+  has_cycle : Bool
+  /// The constants of a circle, the first one again at the end.
+  cycle_path : Array[String]
+  /// Of the order.
+  plan_hash : String
+  /// Names lead round in a circle, and there are no types to look further.
+  open : Bool
+}
+
+///|
+/// What the order of a package rests on: the names in its initializers alone, those in functions as well, or types.
+let INIT_BY_CONSTS : Int = 0
+
+///|
+let INIT_BY_NAMES : Int = 1
+
+///|
+let INIT_BY_TYPES : Int = 2
+
+///|
+let INIT_VERIFY_DEMAND : AtomicInt = AtomicInt::new(0)
+
+///|
+/// Enables full-graph and serialized-row parity verification inside `init_order_plan` (`PION_SIG_VERIFY_DEMAND=1`).
+pub fn sig_set_verify_demand(enabled : Bool) -> Unit { INIT_VERIFY_DEMAND.store(if enabled { 1 } else { 0 }) }
+
+///|
+/// The order for a package that is checked. `tc` notes what it rests on. The bodies of the functions may still be
+/// unchecked when it is not `typed`, so names alone decide, and the plan may be `open`.
+pub fn init_order_plan(pkg : Package, tc : TypeChecker, typed~ : Bool = true) -> ConstInitPlan { init_order_plan_steps(pkg, tc, typed=typed).0 }
+
+///|
+fn init_order_plan_steps(pkg : Package, tc : TypeChecker, typed~ : Bool = true) -> (ConstInitPlan, Int) {
+  let mut some = false
+  for f in pkg.files { for d in f.decls { if d is DConst(_) { some = true; break } } }
+  if !some { return (init_plan_of([], [], false, [0]), 0) }
+  let parts : Array[InitPart] = []; let ends : Array[Int] = []; let steps = [0]
+  for f in pkg.files { init_parts(f, parts); ends.push(parts.length()) }
+  guard init_graph_ex(parts, false, steps) is Some(g) else { panic("a parsed function has no names") }
+  let plan = init_plan_ex(g, None, steps)
+  tc.const_init_by = if plan.open { INIT_BY_TYPES } else { INIT_BY_CONSTS }
+  if !plan.open { for p in g.nodes { if parts[p].code is InBody(_, _) { tc.const_init_by = INIT_BY_NAMES; break } } }
+  if tc.stub_inputs is Some(si) { si.order = if plan.open { ["?"] } else { init_order_rows(g, ends, si.hash) } }
+  let result = if plan.open && typed { init_plan_ex(g, Some((pkg, tc)), steps) } else { plan }
+  if INIT_VERIFY_DEMAND.load() != 0 && typed { init_verify_demand(pkg, tc, parts, plan, result) }
+  (result, steps[0])
+}
+
+///|
+fn init_plans_equal(a : ConstInitPlan, b : ConstInitPlan) -> Bool {
+  if a.open != b.open || a.has_cycle != b.has_cycle || a.plan_hash != b.plan_hash || a.order.length() != b.order.length() || a.cycle_path.length() != b.cycle_path.length() { return false }
+  for i, x in a.order { if b.order[i] != x { return false } }
+  for i, x in a.cycle_path { if b.cycle_path[i] != x { return false } }
+  true
+}
+
+///|
+/// Independent full-graph, serialized-row, and `#sig-lite` cross-check (`PION_SIG_VERIFY_DEMAND=1`).
+fn init_verify_demand(pkg : Package, tc : TypeChecker, parts : Array[InitPart], plan : ConstInitPlan, result : ConstInitPlan) -> Unit {
+  guard init_graph_ex(parts, true, [0]) is Some(g_full) else { panic("PION_SIG_VERIFY_DEMAND mismatch: full graph") }
+  if !init_plans_equal(plan, init_plan_ex(g_full, None, [0])) { panic("PION_SIG_VERIFY_DEMAND mismatch: demand vs full graph") }
+  if plan.open && !init_plans_equal(result, init_plan_ex(g_full, Some((pkg, tc)), [0])) { panic("PION_SIG_VERIFY_DEMAND mismatch: demand vs full flow") }
+  let src_files = source_view_pkg(pkg).files; let row_parts : Array[InitPart] = []
+  for f in src_files { init_rows_read(emit_file_sig_entries(f), row_parts) }
+  guard init_graph(row_parts) is Some(g_rows) else { panic("PION_SIG_VERIFY_DEMAND mismatch: rows incomplete") }
+  if !init_plans_equal(plan, init_plan_ex(g_rows, None, [0])) { panic("PION_SIG_VERIFY_DEMAND mismatch: AST vs #init rows") }
+  if tc.const_init_by == INIT_BY_CONSTS && tc.thread_local_consts.length() == 0 {
+    let lite_parts : Array[InitPart] = []
+    for f in src_files { init_rows_read(emit_file_sig_entries_lite(f), lite_parts) }
+    guard init_graph(lite_parts) is Some(g_lite) else { panic("PION_SIG_VERIFY_DEMAND mismatch: lite rows incomplete") }
+    if !init_plans_equal(plan, init_plan_ex(g_lite, None, [0])) { panic("PION_SIG_VERIFY_DEMAND mismatch: AST vs #sig-lite") }
+  }
+}
+
+///|
+/// The order by the parts of a package.
+fn init_plan(g : InitGraph, types : Option[(Package, TypeChecker)]) -> ConstInitPlan { init_plan_ex(g, types, [0]) }
+
+///|
+fn init_plan_ex(g : InitGraph, types : Option[(Package, TypeChecker)], steps : Array[Int]) -> ConstInitPlan {
+  let names : Array[String] = []
+  for p in g.consts { names.push(g.parts[p].key); steps[0] = steps[0] + 1 }
+  let reach = init_reach(g, steps)
+  let shared = init_shared(g, reach, steps)
+  let n = names.length()
+  let after : Array[Array[Int]] = []
+  for i, r in reach.reads {
+    if shared is Some(sh) && sh.runs[i].length() > 0 {
+      let s = ib_to_dense(r, n)
+      bits_join(s, sh.runs[i])
+      steps[0] = steps[0] + s.length()
+      after.push(bits_list(s))
+    } else {
+      after.push(ib_list(r, steps))
+    }
+  }
+  let mut round = init_round(after, steps)
+  if round.those.length() == 0 { return init_plan_of(names, after, false, steps) }
+  guard types is Some((pkg, tc)) else { return init_plan_of(names, after, true, steps) }
+  let rows = init_pkg_new(pkg, tc)
+  let puts = match shared { Some(sh) => sh.puts; None => [] }
+  // For each constant, as bits, those that it surely reads.
+  let sure : Array[Array[Int]] = []
+  for _i in after { sure.push([]) }
+  for apart in [false, true] {
+    if round.those.length() == 0 { break }
+    let (reads, may) = init_flow_reads(rows, round.those, puts, apart)
+    for j, i in round.those { bits_join(sure[i], reads[j]) }
+    guard may is Some(all) else { break }
+    for j, i in round.those {
+      let s = all[j]
+      for k in after[i] { if round.of[k] != round.of[i] { bits_add(s, names.length(), k) } }
+      after[i] = bits_list(s)
+    }
+    round = init_round(after, steps)
+  }
+  // What only may be read comes first as well, but not in a circle: there the order of the source stays.
+  for i in round.those {
+    let to : Array[Int] = []
+    for k in after[i] { if round.of[k] != round.of[i] || bits_has(sure[i], k) { to.push(k) } }
+    after[i] = to
+  }
+  init_plan_of(names, after, false, steps)
+}
+
+///|
+/// The constants that lead to themselves, and for all the circle that each is in.
+struct InitRound {
+  of : Array[Int]
+  those : Array[Int]
+}
+
+///|
+fn init_round(after : Array[Array[Int]], steps : Array[Int]) -> InitRound {
+  let circles = init_circles(after)
+  let those : Array[Int] = []
+  for i, to in after { steps[0] = steps[0] + 1; if circles.nodes[circles.of[i]].length() > 1 || to.contains(i) { those.push(i) } }
+  InitRound::{ of: circles.of, those }
+}
+
+///|
+/// For each file a digest of the rows of its functions and constants that the order rests on, and which those are.
+fn init_order_rows(g : InitGraph, ends : Array[Int], hash : (String) -> String) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  for end in ends {
+    let marks = StringBuilder()
+    for i in from..<end { marks.write_string(if g.at[i] >= 0 { "1" } else { "0" }) }
+    out.push(init_order_row(g.parts, from, marks.to_string(), hash))
+    from = end
+  }
+  out
+}
+
+///|
+fn init_order_row(parts : Array[InitPart], from : Int, marks : String, hash : (String) -> String) -> String {
+  let text = StringBuilder()
+  for i in 0..<marks.length() { if marks.code_unit_at(i) == 49 { init_row_write(text, parts[from + i], true) } }
+  hash(text.to_string()) + " " + marks
+}
+
+///|
+/// Whether the order found when `rows` were written is that of the package now that the files `changed` differ, in
+/// bodies of functions alone.
+pub fn const_order_holds(cr : CheckedPackage, rows : Array[String], changed : Array[Bool], hash : (String) -> String) -> Bool {
+  if rows.length() == 0 { return true }
+  if rows.length() != cr.pkg.files.length() { return false }
+  for i, f in cr.pkg.files {
+    if !changed[i] { continue }
+    let parts : Array[InitPart] = []
+    init_parts(f, parts)
+    let marks = rows[i].slice(rows[i].index_of(" ") + 1, rows[i].length())
+    if marks.length() != parts.length() || init_order_row(parts, 0, marks, hash) != rows[i] { return false }
+  }
+  true
+}
+
+///|
+/// What constants pass on that hold functions which other initializers put in them. Each of these is a constant, as bits.
+struct InitShared {
+  /// What such functions read that the initializer of each constant can come by.
+  runs : Array[Array[Int]]
+  /// Where the initializer of each constant may put a function.
+  puts : Array[Array[Int]]
+}
+
+///|
+/// None where no initializer that makes function values can reach a constant that may hold any.
+fn init_shared(g : InitGraph, reach : InitReach, steps : Array[Int]) -> Option[InitShared] {
+  let n = g.consts.length(); let mut any_holder = false; let mut any_maker = false
+  for i, p in g.consts { steps[0] = steps[0] + 1; if g.parts[p].kind != IP_PLAIN { any_holder = true }; if reach.makes[i] { any_maker = true } }
+  if !any_holder || !any_maker { return None }
+  let is_h = Array::make(n, false)
+  for i, p in g.consts { if g.parts[p].kind != IP_PLAIN { is_h[i] = true } }
+  let to : Array[Array[Int]] = []; let own : Array[Array[Int]] = []; let flow : Array[Array[Int]] = []; let own_f : Array[Array[Int]] = []
+  for _i in 0..<(2 * n) { flow.push([]); own_f.push([]) }
+  let mut some = false
+  for i, r in reach.reads {
+    let ks : Array[Int] = []; let s : Array[Int] = []
+    for k in ib_list(r, steps) { if is_h[k] { ks.push(k); bits_add(s, n, k); flow[n + i].push(k); flow[k].push(n + i) } }
+    if is_h[i] { flow[i].push(n + i); flow[n + i].push(i) }
+    if reach.makes[i] { own_f[n + i] = ib_to_dense(reach.later[i], n); if ks.length() > 0 || is_h[i] { some = true } }
+    to.push(ks); own.push(s)
+  }
+  if !some { return None }
+  let got = bits_reach(flow, init_circles(flow), own_f)
+  let runs : Array[Array[Int]] = []
+  for i in 0..<n { let s : Array[Int] = []; for k in to[i] { bits_join(s, got[k]) }; runs.push(s) }
+  let puts = bits_reach(to, init_circles(to), own)
+  for i in 0..<n { if got[n + i].length() == 0 || (!reach.makes[i] && to[i].length() < 2) { puts[i] = [] } }
+  Some(InitShared::{ runs, puts })
+}
+
+///|
+/// Kahn's sort, by the order of the source where there is a choice (binary min-heap, O((V + E) log V)).
+fn init_plan_of(names : Array[String], after : Array[Array[Int]], open : Bool, steps : Array[Int]) -> ConstInitPlan {
+  let n = names.length(); let before : Array[Array[Int]] = []; let left : Array[Int] = []; let heap : Array[Int] = []
+  for i, to in after { before.push([]); left.push(to.length()); if to.length() == 0 { heap.push(i) }; steps[0] = steps[0] + 1 }
+  for i, to in after { for k in to { before[k].push(i); steps[0] = steps[0] + 1 } }
+  let done = Array::make(n, false); let order : Array[String] = []
+  while heap.length() > 0 {
+    let u = heap[0]; let last = heap.pop().unwrap_or(0)
+    if heap.length() > 0 {
+      heap[0] = last; let mut p = 0; let hlen = heap.length()
+      while p * 2 + 1 < hlen {
+        let mut c = p * 2 + 1
+        if c + 1 < hlen && heap[c + 1] < heap[c] { c = c + 1 }
+        if heap[p] <= heap[c] { break }
+        let t = heap[p]; heap[p] = heap[c]; heap[c] = t; p = c; steps[0] = steps[0] + 1
+      }
+    }
+    steps[0] = steps[0] + 1; done[u] = true; order.push(names[u])
+    for i in before[u] {
+      steps[0] = steps[0] + 1; left[i] = left[i] - 1
+      if left[i] == 0 {
+        let mut p = heap.length(); heap.push(i)
+        while p > 0 {
+          let par = (p - 1) / 2
+          if heap[par] <= heap[p] { break }
+          let t = heap[par]; heap[par] = heap[p]; heap[p] = t; p = par; steps[0] = steps[0] + 1
+        }
+      }
+    }
+  }
+  let mut cycle : Array[String] = []
+  if order.length() < n {
+    let color = Array::make(n, 0)
+    for i in 0..<n { if cycle.length() == 0 && !done[i] && color[i] == 0 { cycle = sig_find_const_cycle_dfs(i, after, done, color, [], names) } }
+    for i in 0..<n { if !done[i] { order.push(names[i]) } }
+  }
+  ConstInitPlan::{ order, has_cycle: cycle.length() > 0 && !open, cycle_path: if open { [] } else { cycle }, plan_hash: if n == 0 { "" } else { cas_sha256_hex(order.join(",")) }, open }
+}
+
+///|
+fn sig_plan_steps_from_sigs(file_sigs : Array[String]) -> (ConstInitPlan, Int) {
+  let parts : Array[InitPart] = []; let steps = [0]
+  for text in file_sigs { init_rows_read(text, parts) }
+  guard init_graph_ex(parts, false, steps) is Some(g) else { panic("rows leave out names") }
+  (init_plan_ex(g, None, steps), steps[0])
+}

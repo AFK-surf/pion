@@ -1,34 +1,19 @@
 #!/bin/sh
-# P121: Opt-Track T byte-identical cold-compile frontend optimizations
-# (Lean: tests/lean/proofs/QbeFrontendColdSpeedOpts.lean; unit tests:
-# compiler/src/core/frontend_test.pion `opt_t: ...`).
-#   front_slot_seen   hashed `#fmutlink` dedup (`slot_mut_links_seen`, on main
-#                     since #56) next to the ordered `slot_mut_links` array;
-#   front_plan_once   `cli_prepare_qbe_units` reuses the `ConstInitPlan` the
-#                     full type check computed, or its empty plan when the
-#                     package has no top-level constant (diagnostics first);
-#   front_const_rows  `compute_const_init_plan_from_pkg_tc` replays only the
-#                     `#cdep` rows when no constant initializer has a call,
-#                     falling back to every summary line otherwise;
-#   front_loop_fp     the four `while iter < 64` dependency fixed points carry
-#                     the fingerprint along the back edge.
+# P121: constants whose initializers call functions through variables, built from cold.
+# The plan of the full type check is the one the build uses (`cli_prepare_qbe_units`).
 # Verifies (native, every package built twice from cold CAS dirs with
 # byte-identical SSA and binaries; with P121_BASELINE_PIONC=<older pionc> the
 # SSA must also equal that compiler's, byte for byte):
 #   1. High fan-out `mut` callable slots: 16 locals x 3 installers x 4 rounds
-#      (192 calls, 144 of them repeating a `#fmutlink` row already seen) plus a
-#      callback reading all of them; the unit signature cached by a plain
-#      build carries exactly the 48 rows in first-occurrence order.
-#   2. Constant initialization: direct reads across files (fast path), a call
-#      (fallback), non-ASCII string constants, a call cycle across files and a
-#      direct cycle (E_CONST_CYCLE, check + build), a package without constants,
-#      a type error next to a constant plan, cycle + type error together, and a
-#      cold -> hot CAS rebuild that reuses a cached unit signature twice.
-#   3. Loop dependency fixed points: container-rotating loops of all five
-#      kinds (`while`, `while ... is`, C-style `for`, range `for`, `for-in`)
-#      that need 6 passes, a `while` needing 41 and the 64-pass budget
-#      exhausted at n = 63 and n = 70 (fallback; frontend_test.pion checks the
-#      plans of the same shapes, including the boundary). Rotating 71 plain
+#      (192 calls) plus a callback reading all of them, also from a warm cache.
+#   2. Constant initialization: direct reads across files, a call, non-ASCII
+#      string constants, a call cycle across files and a direct cycle
+#      (E_CONST_CYCLE, check + build), a package without constants, a type error
+#      next to a constant plan, cycle + type error together, and a cold -> hot
+#      CAS rebuild that reuses a cached unit signature twice.
+#   3. Functions that reach a variable through loops of all five kinds (`while`,
+#      `while ... is`, C-style `for`, range `for`, `for-in`) which move them on by
+#      one variable each time, up to 71 of them. Rotating 71 plain
 #      callable locals puts more than 64 copies in one QBE parallel move
 #      (vendor/qbe/rega.c `pm` used to die with "no more pm slots"; it now
 #      grows, output unchanged for <= 64).
@@ -103,30 +88,22 @@ expect_fail() {
   echo "  $name: rejected with $* (check rc=$chk_rc, build rc=$bld_rc) (OK)"
 }
 
-echo "=== P121 [1/3]: high fan-out mut callable slots (front_slot_seen) ==="
+echo "=== P121 [1/3]: high fan-out mut callable slots ==="
 python3 -SE "$DIR/gen_fanout.py" fanout "$TMP_DIR/fan"
 NCALL=$(grep -c '^  install_[0-9]*(mut f' "$TMP_DIR/fan/b.pion")
-NROW=$(wc -l < "$TMP_DIR/fan/links.txt" | tr -d ' ')
-[ "$NCALL" -eq 192 ] && [ "$NROW" -eq 48 ] || fail "fan-out generator: $NCALL calls / $NROW distinct rows, want 192 / 48"
+[ "$NCALL" -eq 192 ] || fail "fan-out generator: $NCALL calls, want 192"
 build_pkg fan "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion"
 expect_out fan "$(cat "$TMP_DIR/fan/expect.txt")"
-# A plain cold build writes lightweight `#sig-lite` unit signatures (`.sig` records)
-# without eager `#fmutlink` rows; the first incremental rebuild on this const-call
-# package escalates to Tier 2 and materializes `.fsig` records, where b.pion's must
-# carry every distinct link exactly once, in first-occurrence order.
+# The next build of a package whose constants call functions needs the names in
+# those, which a cold build does not record (`.fsig`).
 PION_CACHE_DIR="$TMP_DIR/cas_fan_sig" "$PIONC" build -o "$TMP_DIR/fan_sig.bin" "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion" \
   || fail "fan: plain build failed"
 expect_out fan_sig "$(cat "$TMP_DIR/fan/expect.txt")"
 PION_CACHE_DIR="$TMP_DIR/cas_fan_sig" "$PIONC" build -o "$TMP_DIR/fan_sig_warm.bin" "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion" \
   || fail "fan: tier-2 incremental build failed"
 expect_out fan_sig_warm "$(cat "$TMP_DIR/fan/expect.txt")"
-python3 -S "$ROOT_DIR/tests/e2e/unit_recs.py" unpack "$TMP_DIR/cas_fan_sig" "$TMP_DIR/fan_recs"
-find "$TMP_DIR/fan_recs" -type f -name '*.fsig' -exec grep -h '^#fmutlink ' {} + > "$TMP_DIR/fan/rows.txt" || true
-cmp -s "$TMP_DIR/fan/rows.txt" "$TMP_DIR/fan/links.txt" \
-  || { diff "$TMP_DIR/fan/links.txt" "$TMP_DIR/fan/rows.txt" | head -20 >&2; fail "fan: cached #fmutlink rows differ from the first-occurrence list"; }
-echo "  fan: 192 installer calls -> 48 #fmutlink rows, first-occurrence order (OK)"
 
-echo "=== P121 [2/3]: constant initialization plans (front_const_rows, front_plan_once) ==="
+echo "=== P121 [2/3]: constant initialization plans ==="
 mkdir -p "$TMP_DIR/direct"
 cat > "$TMP_DIR/direct/a.pion" <<'EOF'
 let A : Int = B + C * 2
@@ -218,7 +195,7 @@ expect_fail cyc_call E_CONST_CYCLE
 expect_fail type_err E_TYPE_MISMATCH
 expect_fail cyc_type E_CONST_CYCLE E_TYPE_MISMATCH
 
-echo "=== P121 [3/3]: loop dependency fixed points (front_loop_fp) ==="
+echo "=== P121 [3/3]: functions moved on by loops ==="
 mkdir -p "$TMP_DIR/loops"
 cat > "$TMP_DIR/loops/a.pion" <<'EOF'
 let W : Int = go_while()

@@ -1,0 +1,739 @@
+///| Follows function values through the rows of `init_row.pion`, from the initializers of the constants on,
+/// and finds which constants each of them reads, and which it may read.
+///
+/// A piece of code (a unit) is looked at once for all who call it, which mixes what they give it. That is quick, and
+/// shows for most packages that no constant needs itself. Where it does not, a unit that gets or gives values that may
+/// hold functions is looked at anew for each place that calls it (`apart`).
+///
+/// What another package gets is not followed there. All that one call gives it is in one variable, a store, and what
+/// comes out of there stands for anything in it. Two stores become one where a call gets something of both. A function
+/// counts as called where another package is given it, but what that one or this package calls out of a store only may
+/// be any of the functions there.
+///
+/// What there is to do is taken from one list, whose steps are counted (`steps`).
+
+///|
+/// A function value: the unit `a`, seen from the variables of `b`.
+let IV_FN : Int = 0
+
+///|
+/// The object that the operation `a` makes in `b`, for each kind of `IR_NEW`: of a type that every package knows, of a
+/// struct of this one, which no other can look into, of one of another package.
+let IV_ANYONES : Int = 1
+
+///|
+let IV_OWN : Int = 2
+
+///|
+let IV_THEIRS : Int = 3
+
+///|
+/// What another package has given: anything that is in the store `a`, or something that holds it.
+let IV_THING : Int = 4
+
+///|
+/// This package takes the field `b` of what is in the store `a`, all fields if it is -1. This and the next are uses of a
+/// variable beside those that are operations.
+let IU_TAKE : Int = 20
+
+///|
+/// This package puts something of the store `a` in the field `b` of what is in there.
+let IU_LEAVE : Int = 21
+
+///|
+/// The frame `a` gives it to another package, which calls it, or only may if `b` is 1.
+let IU_GIVE : Int = 22
+
+///|
+/// How much is done before it is given up: where all callers share a frame, and where each has its own.
+let IF_STEPS_SHARED : Int = 4000000
+
+///|
+let IF_STEPS_APART : Int = 1000000
+
+///|
+struct InitFlow {
+  pk : InitPkg
+  /// Whether each call has a frame of its own, and how many steps may be done.
+  apart : Bool
+  limit : Int
+  rows : Array[InitRow]
+  /// The row of a function, by its place in `InitFns.all`, and of each constant.
+  row_of_fn : Map[Int, Int]
+  /// The names `IR_ITEMS` and `IR_MOVED`.
+  items : Int
+  moved : Int
+  /// The first unit of each row, and of each unit its row and whether calls of it can share one frame.
+  first : Array[Int]
+  unit_row : Array[Int]
+  unit_shared : Array[Bool]
+  /// The last look at a line of callers (`looks`) that came by it.
+  unit_look : Array[Int]
+  // A frame is a unit as it runs for one caller: the unit, the frame around it, its first variable.
+  f_unit : Array[Int]
+  f_up : Array[Int]
+  f_base : Array[Int]
+  /// The units that led to it, by its callers and by those of the frame around it, each with its frame.
+  f_line : Array[Array[Int]]
+  /// The number of its first operation among those of all frames.
+  f_site : Array[Int]
+  f_reads : Array[Array[Int]]
+  /// The frames that it runs, and those that it only may run.
+  f_runs : Array[Array[Int]]
+  f_may : Array[Array[Int]]
+  frames : Map[Int64, Int]
+  /// Frames whose operations are still to be looked at.
+  fresh : Array[Int]
+  // Of each variable the first cell of what it has, of where that goes and of what is done with it.
+  has : Array[Int]
+  to : Array[Int]
+  uses : Array[Int]
+  cell_next : Array[Int]
+  cell_at : Array[Int]
+  /// How much each has, and the variable that it is one with: itself, but for a store that became part of another one.
+  count : Array[Int]
+  one_with : Array[Int]
+  /// Of a store the use that opens what gets into it, else -1. Its `b` is the frame that runs the functions in there, its
+  /// `c` the variable that has the structs of this package in there.
+  opens : Array[Int]
+  /// Of a store the value that comes out of it, or -1.
+  thing : Array[Int]
+  seen : Map[Int64, Bool]
+  edges : Map[Int64, Bool]
+  values : Map[Int64, Int]
+  v_kind : Array[Int]
+  v_a : Array[Int]
+  v_b : Array[Int]
+  /// Of an object of this package the name of its struct, of an array 1 if its elements are told apart by their place.
+  v_type : Array[Int]
+  /// Of each object the first cell of its fields (name and variable) and of what follows them.
+  v_fields : Array[Int]
+  v_hooks : Array[Int]
+  /// The frame that stands for another package that calls all that is in it, or -1.
+  v_given : Array[Int]
+  /// The store that another package has it from, or -1.
+  v_in : Array[Int]
+  field_at : Map[Int64, Int]
+  // What is done with a variable: the kind of operation, and four numbers.
+  u_what : Array[Int]
+  u_a : Array[Int]
+  u_b : Array[Int]
+  u_c : Array[Int]
+  /// The stores of the constants of other packages, by name.
+  stores : Map[String, Int]
+  /// The frame of each constant's initializer, once it is needed, and of each `#thread_local` one's.
+  const_frame : Array[Int]
+  tl_frame : Array[Int]
+  /// For each constant, as bits, those that its initializer may put a function in, and whether all who may do so are
+  /// looked at too.
+  puts : Array[Array[Int]]
+  written : Array[Bool]
+  work : Array[Int]
+  mut sites : Int
+  mut looks : Int
+  mut steps : Int
+}
+
+///|
+fn init_flow_new(pk : InitPkg, puts : Array[Array[Int]], apart : Bool) -> InitFlow {
+  InitFlow::{
+    pk, apart, limit: if apart { IF_STEPS_APART } else { IF_STEPS_SHARED },
+    rows: [], row_of_fn: Map([]), items: init_name(pk, IR_ITEMS), moved: init_name(pk, IR_MOVED), first: [], unit_row: [], unit_shared: [], unit_look: [],
+    f_unit: [], f_up: [], f_base: [], f_line: [], f_site: [], f_reads: [], f_runs: [], f_may: [], frames: Map([]), fresh: [],
+    has: [], to: [], uses: [], cell_next: [], cell_at: [], count: [], one_with: [], opens: [], thing: [], seen: Map([]), edges: Map([]),
+    values: Map([]), v_kind: [], v_a: [], v_b: [], v_type: [], v_fields: [], v_hooks: [], v_given: [], v_in: [], field_at: Map([]),
+    u_what: [], u_a: [], u_b: [], u_c: [], stores: Map([]),
+    const_frame: Array::make(pk.consts.length(), -1), tl_frame: Array::make(pk.tl_consts.length(), -1),
+    puts, written: Array::make(pk.consts.length(), false),
+    work: [], sites: 0, looks: 0, steps: 0,
+  }
+}
+
+///|
+/// A pair of numbers of the kind `kind`, from -4 to 3.
+fn flow_pair(kind : Int64, a : Int, b : Int) -> Int64 { kind * 2305843009213693952L + a.to_int64() * 4294967296L + b.to_int64() }
+
+///|
+/// Whether this pair comes up for the first time.
+fn flow_first(set : Map[Int64, Bool], kind : Int64, a : Int, b : Int) -> Bool {
+  let key = flow_pair(kind, a, b)
+  if set.contains(key) { return false }
+  set.set(key, true)
+  true
+}
+
+///|
+fn flow_add_row(w : InitFlow, row : InitRow) -> Int {
+  let r = w.rows.length()
+  w.rows.push(row); w.first.push(w.unit_row.length())
+  for u, ps in row.params {
+    w.unit_row.push(r)
+    let mut shared = !w.apart || row.ret[u] < 0
+    if w.apart { for p in ps { if p >= 0 { shared = false } } }
+    w.unit_shared.push(shared); w.unit_look.push(0)
+  }
+  r
+}
+
+///|
+fn flow_var(w : InitFlow) -> Int {
+  let x = w.has.length()
+  w.has.push(-1); w.to.push(-1); w.uses.push(-1); w.count.push(0); w.one_with.push(x); w.opens.push(-1); w.thing.push(-1)
+  x
+}
+
+///|
+/// The variable that `x` is one with.
+fn flow_root(w : InitFlow, x : Int) -> Int {
+  let mut r = x
+  while w.one_with[r] != r { w.one_with[r] = w.one_with[w.one_with[r]]; r = w.one_with[r] }
+  r
+}
+
+///|
+fn flow_cell(w : InitFlow, at : Int, next : Int) -> Int {
+  w.cell_at.push(at); w.cell_next.push(next)
+  w.cell_at.length() - 1
+}
+
+///|
+/// The function or object `a` of the frame `b`.
+fn flow_value(w : InitFlow, kind : Int, a : Int, b : Int) -> Int {
+  let key = flow_pair(kind.to_int64(), a, b)
+  if w.values.get(key) is Some(v) { return v }
+  let v = flow_value_new(w, kind, a, b)
+  w.values.set(key, v)
+  v
+}
+
+///|
+fn flow_value_new(w : InitFlow, kind : Int, a : Int, b : Int) -> Int {
+  let v = w.v_kind.length()
+  w.v_kind.push(kind); w.v_a.push(a); w.v_b.push(b); w.v_type.push(-1); w.v_fields.push(-1); w.v_hooks.push(-1); w.v_given.push(-1); w.v_in.push(-1)
+  v
+}
+
+///|
+/// The value that stands for `v` by now. Stores that became one all give the same. An object that another package can look
+/// into is like all else that it has, as far as it only matters what may be called.
+fn flow_now(w : InitFlow, v : Int) -> Int {
+  let s = if w.v_kind[v] == IV_THING { w.v_a[v] } else { w.v_in[v] }
+  if s < 0 { v } else { flow_thing(w, s) }
+}
+
+///|
+/// The variable `x` has the value `given`.
+fn flow_put(w : InitFlow, x : Int, given : Int) -> Unit {
+  if x < 0 { return }
+  let r = flow_root(w, x)
+  let v = flow_now(w, given)
+  if !flow_first(w.seen, 0L, r, v) { return }
+  w.has[r] = flow_cell(w, v, w.has[r])
+  w.count[r] = w.count[r] + 1
+  w.work.push(r); w.work.push(v)
+}
+
+///|
+/// What `a` has, `b` has.
+fn flow_edge(w : InitFlow, a : Int, b : Int) -> Unit {
+  if a < 0 || b < 0 { return }
+  let (from, to) = (flow_root(w, a), flow_root(w, b))
+  if from == to || !flow_first(w.edges, 0L, from, to) { return }
+  w.to[from] = flow_cell(w, to, w.to[from])
+  let mut c = w.has[from]
+  while c >= 0 && w.steps < w.limit { w.steps = w.steps + 1; flow_put(w, to, w.cell_at[c]); c = w.cell_next[c] }
+}
+
+///|
+fn flow_use_new(w : InitFlow, what : Int, a : Int, b : Int, c : Int) -> Int {
+  w.u_what.push(what); w.u_a.push(a); w.u_b.push(b); w.u_c.push(c)
+  w.u_what.length() - 1
+}
+
+///|
+/// From now on `what` is done with each value of `x`.
+fn flow_use(w : InitFlow, x : Int, what : Int, a : Int, b : Int, c : Int) -> Unit { if x >= 0 { flow_use_add(w, x, flow_use_new(w, what, a, b, c)) } }
+
+///|
+fn flow_use_add(w : InitFlow, x : Int, u : Int) -> Unit {
+  let r = flow_root(w, x)
+  w.uses[r] = flow_cell(w, u, w.uses[r])
+  let mut c = w.has[r]
+  while c >= 0 && w.steps < w.limit { w.steps = w.steps + 1; flow_apply(w, u, w.cell_at[c]); c = w.cell_next[c] }
+}
+
+///|
+/// A new store.
+fn flow_store(w : InitFlow) -> Int {
+  let x = flow_var(w)
+  w.opens[x] = flow_use_new(w, IR_UNKNOWN, x, flow_frame_new(w, -1, -1, []), flow_var(w))
+  x
+}
+
+///|
+/// What comes out of the store `x`.
+fn flow_thing(w : InitFlow, x : Int) -> Int {
+  let r = flow_root(w, x)
+  if w.thing[r] < 0 { w.thing[r] = flow_value_new(w, IV_THING, r, 0) }
+  w.thing[r]
+}
+
+///|
+/// The store `x` has `v` now: another package may look into it and call it.
+fn flow_open(w : InitFlow, x : Int, v : Int) -> Unit {
+  let kind = w.v_kind[v]
+  if kind == IV_FN {
+    // Who calls it is not known, so there is one frame for all.
+    let f = flow_frame(w, v, -1, 0)
+    flow_runs(w, w.u_b[w.opens[x]], f, true)
+    flow_lend(w, f, x)
+  } else if kind == IV_ANYONES || kind == IV_THEIRS {
+    // It can move the elements of an array.
+    if flow_placed(w, v) { flow_edge(w, flow_field(w, v, w.items), flow_field(w, v, w.moved)) }
+    flow_follow(w, v, w.opens[x])
+    if !w.apart { w.v_in[v] = x }
+  } else if kind == IV_THING {
+    flow_join(w, x, w.v_a[v])
+  } else {
+    flow_put(w, w.u_c[w.opens[x]], v)
+  }
+}
+
+///|
+/// Another package calls the frame `f` with what is in the store `x`, and that gets what comes back.
+fn flow_lend(w : InitFlow, f : Int, x : Int) -> Unit {
+  let r = w.unit_row[w.f_unit[f]]
+  let (row, u) = (w.rows[r], w.f_unit[f] - w.first[r])
+  for i, p in row.params[u] {
+    let y = flow_slot(w, f, p)
+    if y < 0 { continue }
+    flow_put(w, y, flow_thing(w, x))
+    if row.muts[u][i] { flow_edge(w, y, x) }
+  }
+  flow_edge(w, flow_slot(w, f, row.ret[u]), x)
+}
+
+///|
+/// Makes one store of two.
+fn flow_join(w : InitFlow, x : Int, y : Int) -> Unit {
+  let mut a = flow_root(w, x)
+  let mut b = flow_root(w, y)
+  if a == b { return }
+  // What is in the smaller one is gone through again.
+  if w.count[a] < w.count[b] { let was = a; a = b; b = was }
+  let (u, t) = (w.opens[a], w.opens[b])
+  flow_runs(w, w.u_b[u], w.u_b[t], true); flow_runs(w, w.u_b[t], w.u_b[u], true)
+  flow_unite(w, a, b)
+  flow_unite(w, flow_root(w, w.u_c[u]), flow_root(w, w.u_c[t]))
+}
+
+///|
+/// `b` becomes a part of `a`. Nothing goes on from these but by uses.
+fn flow_unite(w : InitFlow, a : Int, b : Int) -> Unit {
+  if a == b { return }
+  w.one_with[b] = a
+  let mut c = w.has[b]
+  while c >= 0 && w.steps < w.limit { w.steps = w.steps + 1; flow_put(w, a, w.cell_at[c]); c = w.cell_next[c] }
+  c = w.uses[b]
+  while c >= 0 && w.steps < w.limit { w.steps = w.steps + 1; flow_use_add(w, a, w.cell_at[c]); c = w.cell_next[c] }
+}
+
+///|
+/// The variable `v` of the row of frame `f`.
+fn flow_slot(w : InitFlow, f : Int, v : Int) -> Int {
+  if v < 0 { return -1 }
+  let r = w.unit_row[w.f_unit[f]]
+  let row = w.rows[r]
+  let unit = w.first[r] + row.of[v]
+  let mut j = f
+  while w.f_unit[j] != unit { j = w.f_up[j] }
+  w.f_base[j] + row.at[v]
+}
+
+///|
+/// The field `n` of the object `o`.
+fn flow_field(w : InitFlow, o : Int, n : Int) -> Int {
+  let key = flow_pair(0L, o, n)
+  if w.field_at.get(key) is Some(x) { return x }
+  let x = flow_var(w)
+  w.field_at.set(key, x)
+  w.v_fields[o] = flow_cell(w, n, w.v_fields[o])
+  let mut c = w.v_hooks[o]
+  while c >= 0 { w.steps = w.steps + 1; flow_hook(w, w.cell_at[c], n, x); c = w.cell_next[c] }
+  x
+}
+
+///|
+/// What a use does with every field of an object: `n`, whose variable is `x`.
+fn flow_hook(w : InitFlow, u : Int, n : Int, x : Int) -> Unit {
+  let (what, a) = (w.u_what[u], w.u_a[u])
+  if what == IU_GIVE { flow_use_add(w, x, u); return }
+  if what == IR_UNKNOWN || what == IU_TAKE || what == IR_INSIDE || what == IR_LOAD {
+    flow_edge(w, x, a)
+    // Another package can change it as well.
+    if what == IR_UNKNOWN { flow_put(w, x, flow_thing(w, a)) }
+    return
+  }
+  // A spread: `u_b` is the list of the fields that are given, in the row `u_c`.
+  let lists = w.rows[w.u_c[u]].lists
+  let at = w.u_b[u]
+  for i in 1..=lists[at] { if lists[at + i] == n { return } }
+  if what == IR_SPREAD { flow_edge(w, x, flow_field(w, a, n)) } else { flow_put(w, x, flow_thing(w, a)) }
+}
+
+///|
+/// Each field of `o`, from now on too, goes through the use `u`.
+fn flow_follow(w : InitFlow, o : Int, u : Int) -> Unit {
+  if !flow_first(w.seen, 1L, o, u) { return }
+  w.v_hooks[o] = flow_cell(w, u, w.v_hooks[o])
+  let mut c = w.v_fields[o]
+  while c >= 0 { w.steps = w.steps + 1; let n = w.cell_at[c]; flow_hook(w, u, n, flow_field(w, o, n)); c = w.cell_next[c] }
+}
+
+///|
+/// The use `what` for the field `n` of all structs of this package that are in the store `x`.
+fn flow_within(w : InitFlow, x : Int, what : Int, n : Int) -> Unit {
+  let r = flow_root(w, x)
+  if flow_first(w.edges, if what == IU_TAKE { -1L } else { -2L }, r, n + 1) { flow_use(w, w.u_c[w.opens[r]], what, r, n, 0) }
+}
+
+///|
+/// Whether the object `v` can have the field `n`. One of another type only gets here because types are not followed.
+fn flow_fits(w : InitFlow, v : Int, n : Int) -> Bool {
+  let kind = w.v_kind[v]
+  if kind == IV_OWN { init_has_field(w.pk, w.v_type[v], n) } else { kind == IV_THEIRS || !w.pk.is_field[n] }
+}
+
+///|
+fn flow_placed(w : InitFlow, v : Int) -> Bool { w.v_kind[v] == IV_ANYONES && w.v_type[v] == 1 }
+
+///|
+/// The variable `a` gets the field `n` of the object `v`. An element by its place is that one, or one that may be at any.
+fn flow_load(w : InitFlow, v : Int, n : Int, a : Int) -> Unit {
+  if !flow_fits(w, v, n) { return }
+  let all = w.pk.is_place[n] && !flow_placed(w, v)
+  if !all { flow_edge(w, flow_field(w, v, n), a) }
+  if all || w.v_kind[v] == IV_THEIRS { flow_edge(w, flow_field(w, v, w.items), a) } else if w.pk.is_place[n] { flow_edge(w, flow_field(w, v, w.moved), a) }
+}
+
+///|
+/// The field `n` of the object `v` gets what `a` has.
+fn flow_save(w : InitFlow, v : Int, n : Int, a : Int) -> Unit {
+  if !flow_fits(w, v, n) { return }
+  let place = w.pk.is_place[n]
+  flow_edge(w, a, flow_field(w, v, if place { w.items } else { n }))
+  if flow_placed(w, v) && (place || n == w.items) { flow_edge(w, a, flow_field(w, v, if place { n } else { w.moved })) }
+}
+
+///|
+/// The frame of the function `v` when `from` calls it at `at`, -1 where that is not known.
+fn flow_frame(w : InitFlow, v : Int, from : Int, at : Int) -> Int {
+  let (unit, up) = (w.v_a[v], w.v_b[v])
+  let key = flow_pair(0L, v, if from < 0 || w.unit_shared[unit] { -1 } else { w.f_site[from] + at })
+  if w.frames.get(key) is Some(f) { return f }
+  let line : Array[Int] = []
+  if w.apart {
+    // Code that leads to itself is looked at once for all rounds.
+    w.looks = w.looks + 1
+    for g in [from, up] {
+      if g < 0 { continue }
+      let had = w.f_line[g]
+      w.steps = w.steps + had.length() / 2
+      for i in 0..<(had.length() / 2) {
+        let one = had[i * 2]
+        if one == unit { return flow_frame_again(w, key, had[i * 2 + 1], up) }
+        if w.unit_look[one] != w.looks { w.unit_look[one] = w.looks; line.push(one); line.push(had[i * 2 + 1]) }
+      }
+    }
+  }
+  let f = flow_frame_new(w, unit, up, line)
+  let r = w.unit_row[unit]
+  let u = unit - w.first[r]
+  if w.apart { line.push(unit); line.push(f) }
+  for _i in 0..<w.rows[r].size[u] { let _ = flow_var(w) }
+  w.sites = w.sites + w.rows[r].ops[u].length() / 4
+  w.frames.set(key, f)
+  w.fresh.push(f)
+  f
+}
+
+///|
+fn flow_frame_new(w : InitFlow, unit : Int, up : Int, line : Array[Int]) -> Int {
+  w.f_unit.push(unit); w.f_up.push(up); w.f_base.push(w.has.length()); w.f_line.push(line); w.f_site.push(w.sites)
+  w.f_reads.push([]); w.f_runs.push([]); w.f_may.push([])
+  w.f_unit.length() - 1
+}
+
+///|
+/// Takes the frame `f` for its unit in `up` as well: the frames around the two become one for those who look into them.
+fn flow_frame_again(w : InitFlow, key : Int64, f : Int, up : Int) -> Int {
+  w.frames.set(key, f)
+  let mut a = w.f_up[f]
+  let mut b = up
+  while a != b && a >= 0 && b >= 0 {
+    if !flow_first(w.edges, 1L, a, b) { break }
+    let r = w.unit_row[w.f_unit[a]]
+    let n = w.rows[r].size[w.f_unit[a] - w.first[r]]
+    w.steps = w.steps + n
+    for i in 0..<n {
+      flow_edge(w, w.f_base[a] + i, w.f_base[b] + i); flow_edge(w, w.f_base[b] + i, w.f_base[a] + i)
+    }
+    a = w.f_up[a]
+    b = w.f_up[b]
+  }
+  f
+}
+
+///|
+/// The frame `from` runs `f`, or it only may.
+fn flow_runs(w : InitFlow, from : Int, f : Int, sure : Bool) -> Unit {
+  if from != f && flow_first(w.edges, if sure { 2L } else { 3L }, from, f) { (if sure { w.f_runs } else { w.f_may })[from].push(f) }
+}
+
+///|
+/// When `from` runs, another package may run what is in the store `x`.
+fn flow_may(w : InitFlow, from : Int, x : Int) -> Unit { flow_runs(w, from, w.u_b[w.opens[flow_root(w, x)]], false) }
+
+///|
+/// The frame `from` calls the function `v` with the list `args` of its row, and gets the result in `x`. It is not `sure`
+/// where all callers share a frame and `v` is not called by its name: another caller may have given it.
+fn flow_call(w : InitFlow, from : Int, at : Int, v : Int, sure : Bool, args : Int, x : Int) -> Unit {
+  let f = flow_frame(w, v, from, at)
+  flow_runs(w, from, f, sure)
+  let unit = w.v_a[v]
+  let r = w.unit_row[unit]
+  let (row, u) = (w.rows[r], unit - w.first[r])
+  let lists = w.rows[w.unit_row[w.f_unit[from]]].lists
+  for i, p in row.params[u] {
+    let a = if i < lists[args] { lists[args + 1 + i] } else { IR_LEFT_OUT }
+    if a == IR_LEFT_OUT {
+      if u == 0 && i < row.defaults.length() && row.defaults[i] >= 0 {
+        let d = flow_frame(w, flow_value(w, IV_FN, w.first[r] + row.defaults[i], f), from, at)
+        flow_runs(w, from, d, sure)
+        flow_edge(w, flow_slot(w, d, row.ret[row.defaults[i]]), flow_slot(w, f, p))
+      }
+      continue
+    }
+    let (y, z) = (flow_slot(w, from, a), flow_slot(w, f, p))
+    flow_edge(w, y, z)
+    if row.muts[u][i] { flow_edge(w, z, y) }
+  }
+  flow_edge(w, flow_slot(w, f, row.ret[u]), x)
+}
+
+///|
+/// Does with the value `given` what the use `u` says.
+fn flow_apply(w : InitFlow, u : Int, given : Int) -> Unit {
+  let (what, a, b, c) = (w.u_what[u], w.u_a[u], w.u_b[u], w.u_c[u])
+  let v = flow_now(w, given)
+  let kind = w.v_kind[v]
+  let object = kind > IV_FN && kind < IV_THING
+  if what == IR_LOAD {
+    // `a` gets the field `b`.
+    if kind == IV_THING { flow_put(w, a, v); if b != IR_ALL { flow_within(w, w.v_a[v], IU_TAKE, b) } } else if object {
+      if b != IR_ALL { flow_load(w, v, b, a) } else if kind != IV_OWN { flow_follow(w, v, u) }
+    }
+  } else if what == IR_STORE {
+    if object { flow_save(w, v, b, a) } else if kind == IV_THING { flow_edge(w, a, w.v_a[v]); flow_within(w, w.v_a[v], IU_LEAVE, b) }
+  } else if what == IR_SPREAD {
+    // `a` is the new object. One of another package may have any field.
+    if object { flow_follow(w, v, u) } else if kind == IV_THING { flow_follow(w, a, flow_use_new(w, IR_FOREIGN, w.v_a[v], b, c)); flow_within(w, w.v_a[v], IU_TAKE, -1) }
+  } else if what == IR_VALUE || what == IR_MAY {
+    // The frame `a` calls it in its operation `b`; the result goes to `c`.
+    let r = w.unit_row[w.f_unit[a]]
+    let args = w.rows[r].ops[w.f_unit[a] - w.first[r]][b * 4 + 3]
+    if kind == IV_FN {
+      flow_call(w, a, b, v, what == IR_VALUE && w.apart, args, c)
+    } else if kind == IV_THING {
+      let lists = w.rows[r].lists
+      for i in 1..=lists[args] { flow_give(w, a, flow_slot(w, a, lists[args + i]), w.v_a[v], if what == IR_MAY { 1 } else { 0 }) }
+      flow_may(w, a, w.v_a[v])
+      flow_put(w, c, v)
+    }
+  } else if what == IR_INSIDE {
+    if object { flow_follow(w, v, u) }
+  } else if what == IU_TAKE {
+    if b < 0 { flow_follow(w, v, u) } else if flow_fits(w, v, b) { flow_edge(w, flow_field(w, v, b), a) }
+  } else if what == IU_LEAVE {
+    if flow_fits(w, v, b) { flow_put(w, flow_field(w, v, b), flow_thing(w, a)) }
+  } else if what == IU_GIVE {
+    if kind == IV_FN {
+      let f = flow_frame(w, v, -1, 0)
+      flow_runs(w, a, f, w.apart && b == 0)
+      // It may call what that gives back, too.
+      let r = w.unit_row[w.v_a[v]]
+      let (row, u) = (w.rows[r], w.v_a[v] - w.first[r])
+      flow_give_back(w, a, flow_slot(w, f, row.ret[u]))
+      for i, p in row.params[u] { if row.muts[u][i] { flow_give_back(w, a, flow_slot(w, f, p)) } }
+    } else if kind == IV_THING {
+      flow_may(w, a, w.v_a[v])
+    } else if kind != IV_OWN {
+      if w.v_given[v] < 0 {
+        w.v_given[v] = flow_frame_new(w, -1, -1, [])
+        flow_follow(w, v, flow_use_new(w, IU_GIVE, w.v_given[v], 0, 0))
+      }
+      flow_runs(w, a, w.v_given[v], w.apart && b == 0)
+    }
+  }
+}
+
+///|
+/// The frame `f` gives what `x` has to another package, into the store `s`. That calls it, or only may if `may` is 1.
+fn flow_give(w : InitFlow, f : Int, x : Int, s : Int, may : Int) -> Unit {
+  flow_edge(w, x, s)
+  flow_use(w, x, IU_GIVE, f, may, 0)
+}
+
+///|
+/// What another package gets back in `x` from a function that the frame `f` gave it.
+fn flow_give_back(w : InitFlow, f : Int, x : Int) -> Unit { if x >= 0 && flow_first(w.seen, 2L, x, f) { flow_use(w, x, IU_GIVE, f, 1, 0) } }
+
+///|
+/// The function `i` of this package.
+fn flow_fn(w : InitFlow, i : Int) -> Int {
+  let r = match w.row_of_fn.get(i) {
+    Some(had) => had
+    None => { let made = flow_add_row(w, init_fn_row(w.pk, init_fns(w.pk).all[i])); w.row_of_fn.set(i, made); made }
+  }
+  flow_value(w, IV_FN, w.first[r], -1)
+}
+
+///|
+/// The object that the operation `i` of `f` makes.
+fn flow_object(w : InitFlow, ops : Array[Int], i : Int, f : Int) -> Int {
+  let v = flow_value(w, IV_ANYONES + ops[i * 4 + 2], i, f)
+  w.v_type[v] = ops[i * 4 + 3]
+  v
+}
+
+///|
+/// The operations of a frame.
+fn flow_run(w : InitFlow, f : Int) -> Unit {
+  let r = w.unit_row[w.f_unit[f]]
+  let ops = w.rows[r].ops[w.f_unit[f] - w.first[r]]
+  let lists = w.rows[r].lists
+  for i in 0..<(ops.length() / 4) {
+    let (what, x, a, b) = (ops[i * 4], flow_slot(w, f, ops[i * 4 + 1]), ops[i * 4 + 2], ops[i * 4 + 3])
+    w.steps = w.steps + 1
+    if what == IR_COPY {
+      flow_edge(w, flow_slot(w, f, a), x)
+    } else if what == IR_LOAD {
+      flow_use(w, flow_slot(w, f, a), IR_LOAD, x, b, 0)
+    } else if what == IR_STORE {
+      flow_use(w, x, IR_STORE, flow_slot(w, f, a), b, 0)
+    } else if what == IR_NEW {
+      flow_put(w, x, flow_object(w, ops, i, f))
+    } else if what == IR_SPREAD {
+      let mut made = i - 1
+      while ops[made * 4] != IR_NEW || ops[made * 4 + 1] != ops[i * 4 + 1] { made = made - 1 }
+      flow_use(w, flow_slot(w, f, a), IR_SPREAD, flow_object(w, ops, made, f), b, r)
+    } else if what == IR_CLOSURE {
+      flow_put(w, x, flow_value(w, IV_FN, w.first[r] + a, f))
+    } else if what == IR_GET {
+      let name = w.pk.names[a]
+      if w.pk.const_at.get(name) is Some(k) {
+        w.f_reads[f].push(k)
+        if x >= 0 { flow_edge(w, flow_const_var(w, k), x) }
+      } else if w.pk.tl_at.get(name) is Some(k) {
+        // It is initialized where it is first read.
+        if w.tl_frame[k] < 0 { w.tl_frame[k] = flow_first_frame(w, w.pk.tl_consts[k]) }
+        flow_runs(w, f, w.tl_frame[k], true)
+        flow_edge(w, flow_result(w, w.tl_frame[k]), x)
+      }
+    } else if what == IR_PUT {
+      let name = w.pk.names[a]
+      if w.pk.const_at.get(name) is Some(k) { flow_edge(w, flow_slot(w, f, b), flow_const_var(w, k)) }
+    } else if what == IR_FN {
+      flow_put(w, x, flow_fn(w, a))
+    } else if what == IR_CALL {
+      flow_call(w, f, i, flow_fn(w, a), true, b, x)
+    } else if what == IR_VALUE || what == IR_MAY {
+      flow_use(w, flow_slot(w, f, a), what, f, i, x)
+    } else if what == IR_UNKNOWN {
+      let s = flow_store(w)
+      for j in 1..=lists[b] { flow_give(w, f, flow_slot(w, f, lists[b + j]), s, a) }
+      if x >= 0 { flow_put(w, x, flow_thing(w, s)) }
+    } else if what == IR_INSIDE {
+      for j in 1..=lists[b] { flow_edge(w, flow_slot(w, f, lists[b + j]), x) }
+      flow_use(w, x, IR_INSIDE, x, 0, 0)
+    } else if what == IR_FOREIGN {
+      let name = w.pk.names[a]
+      let s = match w.stores.get(name) { Some(had) => had; None => { let made = flow_store(w); w.stores.set(name, made); made } }
+      flow_put(w, x, flow_thing(w, s))
+    }
+  }
+}
+
+///|
+/// What a frame gives.
+fn flow_result(w : InitFlow, f : Int) -> Int {
+  let r = w.unit_row[w.f_unit[f]]
+  flow_slot(w, f, w.rows[r].ret[w.f_unit[f] - w.first[r]])
+}
+
+///|
+/// The frame of an initializer, which nothing calls.
+fn flow_first_frame(w : InitFlow, cd : ConstDecl) -> Int {
+  flow_frame(w, flow_value(w, IV_FN, w.first[flow_add_row(w, init_const_row(w.pk, cd))], -1), -1, 0)
+}
+
+///|
+/// The frame of the initializer of the constant `k`.
+fn flow_const(w : InitFlow, k : Int) -> Int {
+  if w.const_frame[k] < 0 { w.const_frame[k] = flow_first_frame(w, w.pk.consts[k]) }
+  w.const_frame[k]
+}
+
+///|
+/// What the constant `k` holds: from its own initializer, and from those that put more in it.
+fn flow_const_var(w : InitFlow, k : Int) -> Int {
+  if !w.written[k] {
+    w.written[k] = true
+    for i, ks in w.puts { if bits_has(ks, k) { let _ = flow_const(w, i) } }
+  }
+  flow_result(w, flow_const(w, k))
+}
+
+///|
+/// For each constant of `round`, as bits, the constants that its initializer reads, and with them those that it may read,
+/// none where finding all takes too long. `puts` are for each constant, as bits, those that it may put a function in.
+fn init_flow_reads(pk : InitPkg, round : Array[Int], puts : Array[Array[Int]], apart : Bool) -> (Array[Array[Int]], Option[Array[Array[Int]]]) {
+  let w = init_flow_new(pk, puts, apart)
+  for k in round { let _ = flow_const(w, k) }
+  let done = flow_all(w)
+  let sure = flow_reads(w, round, w.f_runs)
+  if !done { return (sure, None) }
+  let all : Array[Array[Int]] = []
+  for f, runs in w.f_runs { let both = runs.copy(); both.extend(w.f_may[f]); all.push(both) }
+  (sure, Some(flow_reads(w, round, all)))
+}
+
+///|
+/// Does all that there is to do, or gives up. Where all callers share a frame, what is called by its name is gone through
+/// in any case: that is no more than the code there is.
+fn flow_all(w : InitFlow) -> Bool {
+  while w.steps < w.limit || !w.apart && w.fresh.length() > 0 {
+    if w.fresh.pop() is Some(f) { flow_run(w, f); continue }
+    guard w.work.pop() is Some(v) else { return true }
+    let x = flow_root(w, w.work.pop().unwrap_or(0))
+    if flow_now(w, v) != v { flow_put(w, x, v); continue }
+    let mut c = w.to[x]
+    while c >= 0 { w.steps = w.steps + 1; flow_put(w, w.cell_at[c], v); c = w.cell_next[c] }
+    c = w.uses[x]
+    while c >= 0 { w.steps = w.steps + 1; flow_apply(w, w.cell_at[c], v); c = w.cell_next[c] }
+    if w.opens[x] >= 0 { flow_open(w, x, v) }
+  }
+  false
+}
+
+///|
+/// For each constant of `round`, as bits, those that its initializer reads, itself or through the frames that `runs`
+/// leads to.
+fn flow_reads(w : InitFlow, round : Array[Int], runs : Array[Array[Int]]) -> Array[Array[Int]] {
+  let own : Array[Array[Int]] = []
+  for ks in w.f_reads { own.push(bits_of(ks, w.const_frame.length())) }
+  let reads = bits_reach(runs, init_circles(runs), own)
+  let out : Array[Array[Int]] = []
+  for k in round { out.push(reads[w.const_frame[k]].copy()) }
+  out
+}

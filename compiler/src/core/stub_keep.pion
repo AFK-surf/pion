@@ -8,8 +8,8 @@
 /// a function is pure, and the syntactic masks (compared as a whole). `stub_input_rows` writes a digest of
 /// these for each file. While the digests of the changed files stay, so do the results.
 ///
-/// The order follows from the initializers and the dependency rows of the functions
-/// they lead to (`const_order_rows`).
+/// The order follows from the names in the initializers and in the functions they lead
+/// to (`const_order_rows`, `const_order_holds`).
 
 ///|
 struct StubInputs {
@@ -28,8 +28,8 @@ struct StubInputs {
   from : Map[String, (Int64, Int64, Array[NoescSite])]
   /// The masks are those of the earlier build (`stub_masks_same`).
   mut same : Bool
-  /// By file: which functions the order of initialization looked at, and a digest of
-  /// their dependency rows.
+  /// By file: which functions and constants the order of initialization looked at, and a
+  /// digest of the names in them (`init_order_rows`).
   mut order : Array[String]
   /// The results of the earlier build, to be used as they are.
   kept : Option[StubKept]
@@ -240,77 +240,8 @@ pub fn stub_inputs_stale(tc : TypeChecker) -> Bool {
 }
 
 ///|
-/// The functions `order` of `StubInputs` tells of, by file: all when `all`.
-fn const_order_note(
-  tc : TypeChecker, fns : Array[Array[Array[Int]]], rows : Array[String], seen : Array[Bool], all : Bool,
-) -> Unit {
-  let si = match tc.stub_inputs { Some(si) => si; None => return }
-  si.order = if all { ["?"] } else { [] }
-  if all { return }
-  for file in fns {
-    let marks = StringBuilder()
-    let text = StringBuilder()
-    for d in file {
-      for i in d {
-        let here = i < seen.length() && seen[i]
-        marks.write_char(if here { '1' } else { '0' })
-        if here { text.write_string(rows[i]) }
-      }
-    }
-    si.order.push((si.hash)(text.to_string()) + " " + marks.to_string())
-  }
-}
-
-///|
-/// The same where the order was found from the rows of every function.
-fn const_order_note_files(tc : TypeChecker, pkg : Package) -> Unit {
-  let si = match tc.stub_inputs { Some(si) => si; None => return }
-  si.order = []
-  for f in pkg.files { si.order.push((si.hash)(emit_file_sig_entries_resolved(f, tc.resolved_method_calls)) + " *") }
-}
-
-///|
 /// A row for each file once the order of initialization is known, or none in a package
 /// without constants. Others never hold.
 pub fn const_order_rows(tc : TypeChecker) -> Array[String] {
   match tc.stub_inputs { Some(si) => si.order; None => [] }
-}
-
-///|
-/// Gives `tc` the rows another process found.
-pub fn const_order_rows_put(tc : TypeChecker, rows : Array[String]) -> Unit {
-  if tc.stub_inputs is Some(si) { si.order = rows }
-}
-
-///|
-/// Whether the order found when `rows` were written is that of the package now that
-/// the files `changed` differ, in bodies of functions alone.
-pub fn const_order_holds(cr : CheckedPackage, rows : Array[String], changed : Array[Bool], hash : (String) -> String) -> Bool {
-  if rows.length() == 0 { return true }
-  if rows.length() != cr.pkg.files.length() { return false }
-  let resolved = cr.tc.resolved_method_calls
-  let scratch = sig_fn_dep_scratch_new(resolved, true)
-  for fi, f in cr.pkg.files {
-    if !changed[fi] { continue }
-    if rows[fi].contains("*") {
-      if hash(emit_file_sig_entries_resolved(f, resolved)) + " *" != rows[fi] { return false }
-      continue
-    }
-    let marks = slice_str(rows[fi], rows[fi].index_of(" ") + 1, rows[fi].length())
-    let text = StringBuilder()
-    let mut n = 0
-    let put = fn(key : String, fd : FnDecl) -> Unit {
-      if n < marks.length() && marks.code_unit_at(n) == 49 { sig_emit_fn_dep_line(text, key, fd, resolved, true, scratch) }
-      n = n + 1
-    }
-    for d in f.decls {
-      match d {
-        DFn(fd) => put(if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name }, fd)
-        DImpl(id) => { for md in id.methods { put(sig_impl_key(resolved, id, md.name), md) } }
-        _ => ()
-      }
-    }
-    if n != marks.length() || hash(text.to_string()) + " " + marks != rows[fi] { return false }
-  }
-  true
 }
