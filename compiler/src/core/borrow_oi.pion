@@ -539,6 +539,25 @@ fn borrow_oi_fresh_local_arrs(lfn : LFnDef) -> Option[Map[String, Bool]] {
 }
 
 ///|
+/// Common builtins that do not invalidate array-element or field borrows.
+/// Both callers separately handle containers, callbacks and `take*` operations.
+fn bo_non_container_builtin(bname : String) -> Bool {
+  starts_with_str(bname, "Pion.String.") || starts_with_str(bname, "Pion.StrView.") ||
+    starts_with_str(bname, "Pion.StringBuilder.") || (starts_with_str(bname, "Pion.Bytes.") && bname != "Pion.Bytes.take_imm") ||
+    starts_with_str(bname, "Pion.ImmBytes.") || starts_with_str(bname, "Pion.BytesView.") || starts_with_str(bname, "Pion.ImmBytesView.") ||
+    starts_with_str(bname, "Pion.Bool.") || starts_with_str(bname, "Pion.Char.") || starts_with_str(bname, "Pion.Double.") ||
+    starts_with_str(bname, "Pion.Float.") || starts_with_str(bname, "Pion.I32.") || starts_with_str(bname, "Pion.I64.") ||
+    starts_with_str(bname, "Pion.U32.") || starts_with_str(bname, "Pion.U64.") || starts_with_str(bname, "Pion.U8.") ||
+    starts_with_str(bname, "Pion.I8.") || starts_with_str(bname, "Pion.Math.") || starts_with_str(bname, "Pion.Dyn.box:") ||
+    bname == "Pion.RtPrim.simd_crc32_ieee_bytes" || bname == "Pion.RtPrim.simd_crc32_ieee_imm_bytes" ||
+    bname == "Pion.RtPrim.simd_crc32c_bytes" || bname == "Pion.RtPrim.simd_crc32c_imm_bytes" ||
+    starts_with_str(bname, "Pion.RtPrim.simd_find_") ||
+    bname == "Pion.RtPrim.simd_mismatch_bytes" || bname == "Pion.RtPrim.simd_cmp_bytes" ||
+    bname == "Pion.RtPrim.simd_count_chars_bytes" || bname == "Pion.RtPrim.simd_count_ones_u64" ||
+    bname == "Pion.RtPrim.simd_teddy_find1_bytes" || bname == "Pion.RtPrim.simd_teddy_find2_bytes" || bname == "Pion.Cast" || bname == "Pion.Ptr.addr" || pir_is_data_ptr_builtin(bname)
+}
+
+///|
 /// Effects of a builtin; anything not explicitly whitelisted is `!T` (fail-closed).
 fn borrow_oi_builtin_eff(
   g : QbeGen,
@@ -648,28 +667,8 @@ fn borrow_oi_builtin_eff(
     borrow_oi_add(out, BORROW_OI_TOP)
     return
   }
-  if starts_with_str(b, "Pion.String.") || starts_with_str(b, "Pion.StrView.") ||
-  starts_with_str(b, "Pion.StringBuilder.") || starts_with_str(b, "Pion.Bytes.") ||
-  starts_with_str(b, "Pion.ImmBytes.") || starts_with_str(b, "Pion.BytesView.") ||
-  starts_with_str(b, "Pion.ImmBytesView.") || starts_with_str(b, "Pion.Bool.") ||
-  starts_with_str(b, "Pion.Char.") || starts_with_str(b, "Pion.Double.") ||
-  starts_with_str(b, "Pion.Float.") || starts_with_str(b, "Pion.I32.") ||
-  starts_with_str(b, "Pion.I64.") || starts_with_str(b, "Pion.U32.") ||
-  starts_with_str(b, "Pion.U64.") || starts_with_str(b, "Pion.U8.") ||
-  starts_with_str(b, "Pion.I8.") || starts_with_str(b, "Pion.Math.") ||
-  starts_with_str(b, "Pion.Dyn.box:") || starts_with_str(b, "Pion.Bench.") ||
-  b == "Pion.RtPrim.simd_crc32_ieee_bytes" ||
-  b == "Pion.RtPrim.simd_crc32_ieee_imm_bytes" ||
-  b == "Pion.RtPrim.simd_crc32c_bytes" ||
-  b == "Pion.RtPrim.simd_crc32c_imm_bytes" ||
-  starts_with_str(b, "Pion.RtPrim.simd_find_") ||
-  b == "Pion.RtPrim.simd_mismatch_bytes" || b == "Pion.RtPrim.simd_cmp_bytes" ||
-  b == "Pion.RtPrim.simd_count_chars_bytes" || b == "Pion.RtPrim.simd_count_ones_u64" ||
-  b == "Pion.RtPrim.simd_teddy_find1_bytes" || b == "Pion.RtPrim.simd_teddy_find2_bytes" ||
-  b == "Pion.Cast" || b == "Pion.BlackBox" || b == "Pion.DebugAssert" || b == "Pion.Panic" ||
-  b == "Pion.PhysicalEqual" || b == "Pion.Sha256Hex" || b == "Pion.Ptr.addr" ||
-  b == "Pion.Ptr.str_data_ptr" || b == "Pion.Ptr.bytes_data_ptr" ||
-  b == "Pion.Ptr.array_data_ptr" || b == "Pion.Ptr.fixed_array_data_ptr" {
+  if bo_non_container_builtin(b) || starts_with_str(b, "Pion.Bench.") || b == "Pion.BlackBox" ||
+    b == "Pion.DebugAssert" || b == "Pion.Panic" || b == "Pion.PhysicalEqual" || b == "Pion.Sha256Hex" {
     return
   }
   borrow_oi_add(out, BORROW_OI_TOP)
@@ -1456,156 +1455,8 @@ fn borrow_oi_cap_expr(e : LExpr, t : String) -> Bool {
 }
 
 ///|
-/// Use restrictions on borrowed `t` matching Fusion 3 (`pir_arr_borrow_scan_stmts`):
-/// no rebinding/assignment, no `mut` arg, no closure capture, no `*.take*` arg,
-/// at most one RC sub-borrow `let y = t.f`, bounded RC bindings on `match t`.
-fn borrow_oi_tu_stmts(
-  g : QbeGen,
-  stmts : Array[LStmt],
-  from : Int,
-  to_excl : Int,
-  tail : Option[LExpr],
-  t : String,
-  st : Array[Int],
-) -> Bool {
-  let mut k = from
-  while k < to_excl {
-    if st[1] <= 0 {
-      return false
-    }
-    st[1] = st[1] - 1
-    match stmts[k] {
-      LSLet(n, ty, e) => {
-        if n == t || borrow_oi_cap_expr(e, t) {
-          return false
-        }
-        if pir_needs_rc(g, ty) {
-          let mut cur = e
-          let mut steps = 0
-          while steps < 8 {
-            steps = steps + 1
-            match cur {
-              LField(obj, fname, TStruct(sn, _), _) =>
-              match pir_lookup_struct_layout(g, sn) {
-                Some(si) => {
-                  let fidx = l_field_index(si, fname)
-                  if fidx >= 0 && !si.field_muts[fidx] {
-                    cur = obj
-                  } else {
-                    break
-                  }
-                }
-                None => break
-              }
-              LTupleGet(obj, _, _) => cur = obj
-              LVar(v, _) => {
-                if v == t {
-                  st[0] = st[0] + 1
-                  if st[0] >= 2 {
-                    return false
-                  }
-                }
-                break
-              }
-              _ => break
-            }
-          }
-        }
-      }
-      LSAssign(n, e) => if n == t || borrow_oi_cap_expr(e, t) { return false }
-      LSLetTuple(ns, _, e) => if str_arr_contains(ns, t) || borrow_oi_cap_expr(e, t) { return false }
-      LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
-      if borrow_oi_cap_expr(e, t) {
-        return false
-      }
-      LSCall(dest, _, callee, args, mut_outs, _, _) => {
-        if dest == t || str_arr_contains(mut_outs, t) {
-          return false
-        }
-        let is_take = match callee {
-          CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take")
-          _ => false
-        }
-        for a in args {
-          match a {
-            AVal(x) => if borrow_oi_cap_expr(x, t) || (is_take && l_expr_mentions(x, t)) { return false }
-            AMut(x) => if l_expr_mentions(x, t) { return false }
-          }
-        }
-        match callee {
-          CClosure(ce) => if borrow_oi_cap_expr(ce, t) { return false }
-          _ => ()
-        }
-      }
-      LSIf(c, tb, eb, dest, _) => {
-        if dest == t || borrow_oi_cap_expr(c, t) {
-          return false
-        }
-        if !borrow_oi_tu_stmts(g, tb.stmts, 0, tb.stmts.length(), tb.tail, t, st) {
-          return false
-        }
-        if !borrow_oi_tu_stmts(g, eb.stmts, 0, eb.stmts.length(), eb.tail, t, st) {
-          return false
-        }
-      }
-      LSMatch(sc, _, arms, dest, _) => {
-        if dest == t || borrow_oi_cap_expr(sc, t) {
-          return false
-        }
-        let sc_is_t = match sc {
-          LVar(sv, _) => sv == t
-          _ => false
-        }
-        let mut tot = 0
-        for a in arms {
-          if pir_pat_binds_var(a.pat, t) {
-            return false
-          }
-          if sc_is_t {
-            let ps = match a.pat {
-              LPCtor(_, _, p) => p
-              LPTuple(p) => p
-              _ => []
-            }
-            let mut arc = 0
-            for p in ps {
-              match p {
-                LPVar(_, pt) if pir_needs_rc(g, pt) => arc = arc + 1
-                _ => ()
-              }
-            }
-            tot = tot + arc
-            if arc >= 2 || tot >= 3 {
-              return false
-            }
-          }
-          if !borrow_oi_tu_stmts(g, a.body.stmts, 0, a.body.stmts.length(), a.body.tail, t, st) {
-            return false
-          }
-        }
-      }
-      LSLoop(body) => if !borrow_oi_tu_stmts(g, body.stmts, 0, body.stmts.length(), body.tail, t, st) { return false }
-      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
-    }
-    k = k + 1
-  }
-  match tail {
-    Some(e) => !borrow_oi_cap_expr(e, t)
-    None => true
-  }
-}
-
-///|
 fn borrow_oi_is_real_var(pe : PirEmit, v : String) -> Bool {
-  if pe.ssa_vals.contains(v) {
-    return true
-  }
-  for p in pe.lfn.params {
-    if p.name == v {
-      return true
-    }
-  }
-  false
+  pe.ssa_vals.contains(v) || borrow_cert_is_param(pe, v)
 }
 
 ///|
@@ -1714,18 +1565,7 @@ fn borrow_oi_ptr_path(
       if pir_field_is_reboxed(pe.g, sty, f, fty) {
         return false
       }
-      let is_mut = match sty {
-        TStruct(sn, _) =>
-        match pir_lookup_struct_layout(pe.g, sn) {
-          Some(si) => {
-            let fi = l_field_index(si, f)
-            fi < 0 || si.field_muts[fi]
-          }
-          None => true
-        }
-        _ => true
-      }
-      if is_mut {
+      if !pir_is_immut_struct_field(pe.g, sty, f) {
         let tn = borrow_oi_tn(pe.g, sty)
         if tn == "*" {
           return false
@@ -1843,9 +1683,9 @@ fn borrow_oi_ptr_region(
     return -1
   }
   let ttail = if j >= stmts.length() { tail } else { None }
-  if !borrow_oi_tu_stmts(g, stmts, i + 1, to_excl, ttail, t, [0, BORROW_OI_MAX_TU_NODES]) {
-    return -1
-  }
+  // This is only a candidate. Both callers require borrow_cert_pin_and_verify,
+  // which checks every use (including rebinds, captures, mut/take and aliases)
+  // with the same node budget, through the last use of any derived alias.
   let kill : Array[String] = []
   if !borrow_oi_ptr_path(pe, path, stmts, i, j, tail, mention_cache, def_cache, kill) {
     return -1
@@ -2415,8 +2255,11 @@ fn bo_match_mut_field_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], de
 /// destination or `mut` output, `mut` argument mentioning it, a `take*` builtin
 /// over it, or an `if`/`match` destination; fail-closed once `budget` statements
 /// are spent.
-fn bo_block_writes_root(blk : LBlock, r : String, fields : Bool, budget : Array[Int]) -> Bool {
-  for s in blk.stmts {
+fn bo_block_writes_root(blk : LBlock, r : String, fields : Bool, budget : Array[Int], from~ : Int = 0) -> Bool {
+  let mut i = from
+  while i < blk.stmts.length() {
+    let s = blk.stmts[i]
+    i = i + 1
     budget[0] = budget[0] - 1
     if budget[0] < 0 {
       return true
@@ -2455,4 +2298,135 @@ fn bo_block_writes_root(blk : LBlock, r : String, fields : Bool, budget : Array[
     }
   }
   false
+}
+
+///|
+/// Only scalar work between steps. In particular neither an overloaded comparison
+/// nor a closure hidden in an operand may run user code or retain the cursor.
+fn bo_cursor_scalar(g : QbeGen, e : LExpr) -> Bool {
+  (qbe_is_prim_scalar_ty(l_expr_ty(e)) || e is LLit("unit", _, _)) &&
+    pir_expr_unroll4_safe(g, e) && !pir_expr_has_user_eq(g, e)
+}
+
+///|
+fn bo_cursor_child(g : QbeGen, e : LExpr, node : String, base : Ty) -> Bool {
+  match e {
+    LField(LVar(n, _), f, st, ft) if n == node && ty_exact_eq(st, base) =>
+      (match ft { TOption(t) => ty_exact_eq(t, base); _ => ty_exact_eq(ft, base) }) &&
+        !pir_field_is_reboxed(g, st, f, ft)
+    LIte(c, t, el, _) if t is LField(_, _, _, _) && el is LField(_, _, _, _) =>
+      bo_cursor_scalar(g, c) && bo_cursor_child(g, t, node, base) && bo_cursor_child(g, el, node, base)
+    _ => false
+  }
+}
+
+///|
+/// Follow a single walk, with an optional projected child and an identity
+/// unwrap (Some(x) => x, other paths exit). Don't publish any borrow until
+/// *all* paths, including the rest of the enclosing block, have been checked.
+fn bo_cursor_scan(
+  pe : PirEmit, b : LBlock, cur : String, root : String, node : String, ty : Ty,
+  joins : Array[String], budget : Array[Int], start~ : Int = 0,
+) -> Bool {
+  let g = pe.g
+  let base = match ty { TOption(t) => t; _ => ty }
+  let mut child = ""
+  let mut i = start
+  while i < b.stmts.length() {
+    budget[0] = budget[0] - 1
+    if budget[0] < 0 { return false }
+    match b.stmts[i] {
+      // Only the enclosing block has a positive start. Reject nested walks
+      // and all subsequent accesses, including write-only reassignments.
+      LSLoop(body) if start > 0 =>
+        return bo_cursor_scan(pe, body, cur, root, node, ty, joins, budget) &&
+          !bo_block_writes_root(b, cur, true, budget, from=i + 1) &&
+          !pir_block_mentions_from(b.stmts, i + 1, b.tail, cur)
+      LSAssign(d, e) if d == cur && start == 0 => {
+        if !ty_exact_eq(ty, l_expr_ty(e)) { return false }
+        match e {
+          LVar(v, _) if v == root || v == node => ()
+          _ => if !bo_cursor_child(g, e, node, base) { return false }
+        }
+        budget[1] = 1
+      }
+      LSLet(d, TOption(_), e) if start == 0 && !pe.mut_vars.contains(d) && bo_cursor_child(g, e, node, base) => child = d
+      LSLet(_, _, e) | LSAssign(_, e) | LSReturn(e) => if !bo_cursor_scalar(g, e) { return false }
+      LSCall(_, t, CBuiltin(op), args, outs, _, _) if outs.length() == 0 && qbe_is_prim_scalar_ty(t) &&
+        (op == "Pion.Bytes.read_u8" || op == "Pion.U32.shr" || op == "Pion.I32.shr") => {
+        for a in args {
+          match a {
+            AVal(LVar(_, TBytes)) if op == "Pion.Bytes.read_u8" => ()
+            AVal(e) if bo_cursor_scalar(g, e) => ()
+            _ => return false
+          }
+        }
+      }
+      LSIf(c, a, z, _, t) if start == 0 && (t is TUnit || qbe_is_prim_scalar_ty(t)) =>
+        if !bo_cursor_scalar(g, c) || !bo_cursor_scan(pe, a, cur, root, node, ty, joins, budget) ||
+          !bo_cursor_scan(pe, z, cur, root, node, ty, joins, budget) { return false }
+      LSMatch(sc, TOption(inner), arms, d, t) if start == 0 && arms.length() == 2 => {
+        if !ty_exact_eq(inner, base) ||
+          !((sc is LVar(v, _) && (v == cur || v == child)) || bo_cursor_child(g, sc, node, base)) { return false }
+        if d.length() > 0 {
+          // Only an identity unwrap immediately assigned to the cursor. The
+          // other arm cannot supply the phi, even via a fallthrough tail.
+          match pir_opt_dispatch_of(b.stmts[i]) {
+            Some((_, _, rest)) if !pe.mut_vars.contains(d) && ty_exact_eq(t, ty) && ty_exact_eq(t, inner) &&
+              i + 1 < b.stmts.length() && b.stmts[i + 1] is LSAssign(dst, LVar(src, _)) && dst == cur && src == d &&
+              l_block_diverges(rest) && bo_cursor_scan(pe, rest, cur, root, node, ty, joins, budget) => {
+              joins.push(d)
+              i = i + 1
+              budget[1] = 1
+            }
+            _ => return false
+          }
+        } else {
+          for arm in arms {
+            let n = match arm.pat {
+              LPCtor("Option", "Some", ps) if ps.length() == 1 && ps[0] is LPVar(v, _) && !pe.mut_vars.contains(v) => v
+              LPCtor("Option", "None", _) | LPWild => node
+              LPCtor("Option", "Some", ps) if ps.length() == 1 && ps[0] is LPWild => node
+              _ => return false
+            }
+            if !bo_cursor_scan(pe, arm.body, cur, root, n, ty, joins, budget) { return false }
+          }
+        }
+      }
+      LSBreak | LSContinue => ()
+      _ => return false
+    }
+    i = i + 1
+  }
+  start == 0 && (match b.tail { None => true; Some(e) => bo_cursor_scalar(g, e) })
+}
+
+///|
+/// The initial reference is either pinned like an immutable let or held
+/// independently of the advancing slot. Only borrow real non-generic pointers:
+/// no reboxing, release points for handles, or mutable/captured roots.
+fn bo_mark_cursor(pe : PirEmit, ss : Array[LStmt], i : Int, tail : Option[LExpr], cur : String, ty : Ty, e : LExpr) -> Unit {
+  let g = pe.g
+  let base = match ty { TOption(t) => t; _ => ty }
+  let sn = match base { TStruct(n, ts) if ts.length() == 0 => n; _ => return }
+  let root = match e {
+    LVar(n, _) => n
+    LCtor("Option", "Some", xs, _) if xs.length() == 1 && xs[0] is LVar(n, _) => n
+    _ => return
+  }
+  if g.target_wasm || pe.pin_mut_fields || g.inline_ret_lbl.length() > 0 || g.live_tparams.length() > 0 || g.cur_type_subst.length() > 0 ||
+    pe.borrowed_mut_vars.contains(root) || pe.mut_vars.contains(root) || pe.mut_param_set.contains(root) || g.boxed_mut_vars.length() > 0 ||
+    lg_keeps_releases(pe.lg, pe.lfn.async_temps is Some(_)) || !qbe_is_niche_opt_inner(g, base) { return }
+  if !ty_exact_eq(l_expr_ty(e), ty) { return }
+  let si = match pir_lookup_struct_layout(g, sn) { Some(s) if !s.decl.is_val => s; _ => return }
+  if si.field_muts.length() > BORROW_OI_MAX_REGION_STMTS { return }
+  for m in si.field_muts { if m { return } }
+  // The shared counter bounds all paths together. Slot 1 records a step.
+  let joins : Array[String] = []
+  let budget = [BORROW_OI_MAX_REGION_STMTS, 0]
+  if !bo_cursor_scan(pe, LBlock::{ stmts: ss, tail: tail }, cur, root, if ty is TOption(_) { "" } else { cur }, ty, joins, budget, start=i + 1) || budget[1] == 0 { return }
+  // The empty map is shared. Publish only after the entire proof succeeds.
+  if pe.borrowed_mut_vars.length() == 0 { pe.borrowed_mut_vars = Map([]) }
+  pe.borrowed_mut_vars.set(cur, true)
+  for d in joins { pe.borrowed_mut_vars.set(d, true) }
 }

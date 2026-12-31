@@ -2242,3 +2242,205 @@ test "bo_match_anchor_ephemeral_borrows_and_guards" {
     }
   }
 }
+
+///|
+test "PIR: borrow an immutable walk only through the last cursor step" {
+  let src =
+    #|struct Node {
+    #|  key : Int
+    #|  left : Option[Node]
+    #|  right : Option[Node]
+    #|}
+    #|pub fn search(versions : Array[Node], i : Int, k : Int) -> Int {
+    #|  let mut at = Some(versions[i])
+    #|  let mut last = 0
+    #|  while last != k {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => {
+    #|        last = n.key
+    #|        at = if k < last { n.left } else { n.right }
+    #|      }
+    #|    }
+    #|  }
+    #|  last
+    #|}
+    #|pub fn decode(root : Node, data : Bytes, size : Int) -> Int {
+    #|  let mut at = root
+    #|  let mut sum = 0
+    #|  for i in 0..size {
+    #|    let next = if data.read_u8(i) == 0 { at.left } else { at.right }
+    #|    at = match next { Some(n) => n; None => return -1 }
+    #|    match at.left {
+    #|      None => { sum = sum + at.key; at = root }
+    #|      Some(_) => ()
+    #|    }
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn descend(root : Option[Node], limit : Int) -> Int {
+    #|  let mut at = root
+    #|  let mut sum = 0
+    #|  while sum < limit {
+    #|    match at {
+    #|      Some(n) => { sum = sum + n.key; at = n.left }
+    #|      None => break
+    #|    }
+    #|  }
+    #|  sum
+    #|}
+    #|struct Link {
+    #|  key : Int
+    #|  mut left : Option[Link]
+    #|}
+    #|fn cut(n : Link) -> Unit { n.left = None }
+    #|pub fn detach(root : Link, alias : Link) -> Int {
+    #|  let mut at = Some(root)
+    #|  let mut sum = 0
+    #|  while true {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => { at = n.left; cut(alias); sum = sum + n.key }
+    #|    }
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn replace(roots : Array[Node], alias : Array[Node], new_root : Node) -> Int {
+    #|  let mut at = Some(roots[0])
+    #|  let mut sum = 0
+    #|  while true {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => { alias[0] = new_root; sum = sum + n.key; at = n.left }
+    #|    }
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn leave(root : Option[Node], k : Int) -> Option[Node] {
+    #|  let mut at = root
+    #|  while true {
+    #|    match at {
+    #|      None => return None
+    #|      Some(n) => { if n.key == k { break }; at = n.left }
+    #|    }
+    #|  }
+    #|  at
+    #|}
+    #|pub fn stash(root : Option[Node], dst : Array[Option[Node]]) -> Unit {
+    #|  let mut at = root
+    #|  while true {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => { dst.push(at); at = n.left }
+    #|    }
+    #|  }
+    #|}
+    #|pub fn capture(root : Option[Node], dst : Array[() -> Int]) -> Unit {
+    #|  let mut at = root
+    #|  while true {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => { dst.push(fn() { n.key }); at = n.left }
+    #|    }
+    #|  }
+    #|}
+    #|pub fn generic[T](root : Option[Node], extra : T) -> Int {
+    #|  let mut at = root
+    #|  let mut count = 0
+    #|  while true {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => { count = count + n.key; at = n.right }
+    #|    }
+    #|  }
+    #|  count
+    #|}
+    #|pub fn both(root : Node) -> Int {
+    #|  generic(Some(root), root) + generic(Some(root), "edge")
+    #|}
+    #|pub fn rebind(mut root : Option[Node]) -> Int {
+    #|  let mut at = root
+    #|  let mut sum = 0
+    #|  while true {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => { root = None; sum = sum + n.key; at = n.left }
+    #|    }
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn save(root : Option[Node], limit : Int) -> Option[Node] {
+    #|  let mut saved : Option[Node] = None
+    #|  let mut at = root
+    #|  while true {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => { if n.key == limit { saved = at }; at = n.left }
+    #|    }
+    #|  }
+    #|  saved
+    #|}
+    #|pub fn nested(root : Option[Node], depth : Int) -> Int {
+    #|  let mut at = root
+    #|  let mut sum = 0
+    #|  while sum < depth {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => {
+    #|        let mut i = 0
+    #|        while i < n.key { sum = sum + i; i = i + 1 }
+    #|        at = n.left
+    #|      }
+    #|    }
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn early(root : Option[Node], k : Int) -> Option[Node] {
+    #|  let mut at = root
+    #|  while true {
+    #|    match at {
+    #|      None => break
+    #|      Some(n) => { if n.key == k { return at }; at = n.left }
+    #|    }
+    #|  }
+    #|  None
+    #|}
+  let cr = check_source_files_full("walk", ["walk.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for mask in [0, 512] {
+    let ssa = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "main", true, mask, false,
+    ).ssa
+    for name in ["search", "decode", "descend", "detach", "replace", "leave", "stash",
+      "capture", "generic__mono__ZO", "rebind", "save", "nested", "early"] {
+      let f = if name == "generic__mono__ZO" {
+        pir_test_extract_fn_ssa(ssa, "function w $pion_fn_generic__mono__ZO(")
+      } else { borrow_oi_test_fn_ssa(ssa, name) }
+      // Labels only, never a jnz/jmp target. Count both paths of a versioned loop,
+      // including any match arms and early returns, but not the enclosing cleanup.
+      let parts = f.split("\n@wh_")
+      let mut inc = 0
+      let mut dec = 0
+      let mut bodies = 0
+      let mut depth = 0
+      for i in 1..parts.length() {
+        let p = parts[i]
+        if starts_with_str(p, "b_") || starts_with_str(p, "vchk_") {
+          depth = depth + 1
+          bodies = bodies + 1
+        }
+        if starts_with_str(p, "e_") { depth = depth - 1 }
+        if depth > 0 {
+          inc = inc + borrow_oi_test_count(p, "$pion_rc_inc(")
+          dec = dec + borrow_oi_test_count(p, "$pion_rc_dec(")
+        }
+      }
+      assert_true(bodies > 0 && depth == 0, f)
+      if mask == 0 && (name == "search" || name == "decode" || name == "descend") {
+        assert_true(inc == 0 && dec == 0, f)
+      } else {
+        assert_true(inc > 0 && dec > 0, f)
+      }
+    }
+  }
+}
