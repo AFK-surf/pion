@@ -1311,12 +1311,16 @@ def lint(args):
 pkgs = sorted(os.path.dirname(t) for t in glob.glob(os.path.join(root, "std", "**", "pion.toml"), recursive=True))
 if len(pkgs) < 10 or os.path.join(root, "std", "fs", "e2e", "app") not in pkgs:
     sys.exit(f"FAIL: expected std packages including nested E2E apps, got {pkgs}")
-# Exclude examples requiring external git dependencies unavailable in cold offline CI caches.
+# Exclude examples and benchmarks requiring external git dependencies unavailable in cold offline CI caches.
 GIT_OFFLINE_SKIP = {
     "examples/cli-guide",
     "examples/relman",
     "examples/relman-min",
     "examples/relman/packages/relcore",
+    "benchmarks/cli_rosetta/pion_argp",
+    "benchmarks/cli_rosetta/pion_lex",
+    "benchmarks/cli_rosetta/pion_small",
+    "benchmarks/cli_rosetta/ref/pion_args",
 }
 extra_pkgs = (
     sorted(
@@ -1324,6 +1328,13 @@ extra_pkgs = (
         for d in (os.path.dirname(t),)
         if os.path.relpath(d, root).replace(os.sep, "/") not in GIT_OFFLINE_SKIP
     )
+    + sorted(
+        d for t in glob.glob(os.path.join(root, "benchmarks", "**", "pion.toml"), recursive=True)
+        for d in (os.path.dirname(t),)
+        if "agent_eval/errors/" not in t.replace(os.sep, "/")
+        and os.path.relpath(d, root).replace(os.sep, "/") not in GIT_OFFLINE_SKIP
+    )
+    + sorted(glob.glob(os.path.join(root, "benchmarks", "pion", "*.pion")))
     + [os.path.join(root, p) for p in ("site", "tools/qbe_tv", "tools/qbe_tv_cli")]
 )
 jobs = [(p, False) for p in pkgs] + [(p, True) for p in extra_pkgs] + [(neg, False)]
@@ -1358,7 +1369,7 @@ if found:
 if new_found:
     for x in new_found:
         print(f"FAIL: {x.get('code')} {os.path.relpath(x.get('file', ''), root)}:{x.get('line')}: {x.get('message', '')}", file=sys.stderr)
-    sys.exit(f"FAIL: {len(new_found)} new-rule hit(s) in std/*, examples/*, site, tools/qbe_tv*, or compiler/src")
+    sys.exit(f"FAIL: {len(new_found)} new-rule hit(s) in std/*, examples/*, benchmarks/*, site, tools/qbe_tv*, or compiler/src")
 neg_lines = sorted(x.get("line") for x in load_diags("da_neg", neg_res[1], neg_res[2]) if x.get("code") == CODE)
 if neg_res[1] != 1 or neg_lines != [3, 5]:
     sys.exit(f"FAIL: expected {CODE} on da_neg lib_test.pion lines 3 and 5, got {neg_lines} (rc={neg_res[1]}): {neg_res[2][:2000]}")
@@ -3142,4 +3153,47 @@ PYEOF
 W7_AFTER="$("$PIONC" run "$W7_DIR")"
 [ "$W7_AFTER" = "$W7_WANT" ] || { echo "FAIL: W7 after mismatch: '$W7_AFTER'" >&2; exit 1; }
 
-echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"
+# Wave 8: `SFor` step slot must never expand multi-statement edits or roll back valid fixes.
+W8_DIR="$TMP_DIR/w8_for_step"
+mkdir -p "$W8_DIR/src"
+wf > "$W8_DIR/pion.toml" <<'EOF'
+[package]
+name = "w8_for_step"
+version = "0.1.0"
+EOF
+wf > "$W8_DIR/src/main.pion" <<'EOF'
+pub fn step_sb(sb : StringBuilder) -> Unit {
+  for i = 0; i < 1;
+    sb.write_string("a" + "b")
+  {
+    let _ = i
+    break
+  }
+}
+
+pub fn good(x : Bool) -> Bool {
+  !!x
+}
+EOF
+set +e
+W8_F1="$("$PIONC" lint --fix --json "$W8_DIR")"
+W8_RC1=$?
+W8_F2="$("$PIONC" lint --fix --json "$W8_DIR")"
+W8_RC2=$?
+set -e
+[ "$W8_RC1" -eq 1 ] || { echo "FAIL: W8 f1 expected rc 1 (diag-only step sb remaining), got $W8_RC1: $W8_F1" >&2; exit 1; }
+[ "$W8_RC2" -eq 1 ] || { echo "FAIL: W8 f2 expected rc 1 (diag-only step sb remaining), got $W8_RC2: $W8_F2" >&2; exit 1; }
+"$PIONC" check "$W8_DIR" >/dev/null
+python3 -S - "$W8_F1" "$W8_F2" "$W8_DIR/src/main.pion" <<'PYEOF'
+import json, pathlib, sys
+f1, f2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert f1.get("fixed") == 1, f"W8 f1 expected exactly 1 fix (good !!x), got {f1}"
+assert f2.get("fixed") == 0, f"W8 f2 expected 0 fixes, got {f2}"
+rem = f2.get("diagnostics", [])
+assert len(rem) == 1 and rem[0].get("code") == "L_SB_WRITE_ALLOC" and not rem[0].get("edits"), f"W8 unexpected remaining diags: {rem}"
+src = pathlib.Path(sys.argv[3]).read_text()
+assert "sb.write_string(\"a\" + \"b\")" in src, src
+assert "!!x" not in src and "  x\n" in src, src
+PYEOF
+
+echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, benchmarks/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1-wave8 idiom/scope/fix-safety rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

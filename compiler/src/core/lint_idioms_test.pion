@@ -340,6 +340,11 @@ test "lint_idioms: L_IDENTICAL_BRANCHES" {
   let pure_ib = "pub fn pc(b : Bool) -> Int { if b { 7 } else { 7 } }\n"
   let ds_pure_ib = li_test_codes(li_test_diags(pure_ib), "L_IDENTICAL_BRANCHES")
   lt_assert(ds_pure_ib.length() == 1 && !ds_pure_ib[0].message.contains("side effects"), "pure cond message should stay concise: " + check_result_to_json(ds_pure_ib))
+
+  // Trapping conditions (`a[0]`, `x / y`, `x % y`) also advise keeping the condition.
+  let trap_ib = "pub fn tc_trap(a : Array[Bool], x : Int, y : Int) -> Int {\n  let p = if a[0] { 1 } else { 1 }\n  let q = if x / y == 0 { 2 } else { 2 }\n  let r = if x % y == 0 { 3 } else { 3 }\n  p + q + r\n}\n"
+  let ds_trap = li_test_codes(li_test_diags(trap_ib), "L_IDENTICAL_BRANCHES")
+  lt_assert(ds_trap.length() == 3 && ds_trap[0].message.contains("trap") && ds_trap[1].message.contains("trap") && ds_trap[2].message.contains("trap"), "trapping cond must mention potential trap: " + check_result_to_json(ds_trap))
 }
 
 ///|
@@ -387,6 +392,18 @@ test "lint_idioms: L_SELF_COMPARISON and exemptions" {
   let dup_ds = li_test_codes(li_test_diags(dup_src), "L_SELF_COMPARISON")
   lt_assert(dup_ds.length() == 4 && dup_ds[0].edits.length() == 0, "expected 4 dup-literal L_SELF_COMPARISON diags (no double report on d4): " + check_result_to_json(dup_ds))
   lt_assert(li_test_codes(li_test_diags(dup_src, file="dup_test.pion"), "L_SELF_COMPARISON").length() == 4, "test file must keep dup-literal L_SELF_COMPARISON on &&/||")
+
+  // Numeric literal normalization: 1 vs 0x01, 1_000 vs 1000, 0 vs -0, and full UInt64 range.
+  let norm_src =
+  "pub fn n1(x : Int) -> Bool { x == 1 || x == 2 || x == 0x01 }\n" +
+  "pub fn n2(x : Int) -> Bool { x == 1_000 || x == 1000 }\n" +
+  "pub fn n3(x : Int) -> Bool { x == 0 || x == -0 }\n" +
+  "pub fn n4(x : UInt64) -> Bool { x == 18446744073709551615UL || x == 0xFFFF_FFFF_FFFF_FFFFUL }\n" +
+  "pub fn n5(x : Int) -> Bool { x == 10 || x == 0x0a }\n" +
+  "pub fn n6(x : Int64) -> Bool { x == 16L || x == 0x10L }\n" +
+  "pub fn n7(x : UInt) -> Bool { x == 16U || x == 0x10U }\n"
+  let norm_ds = li_test_codes(li_test_diags(norm_src), "L_SELF_COMPARISON")
+  lt_assert(norm_ds.length() == 7, "expected 7 normalized dup-literal diags: " + check_result_to_json(norm_ds))
 }
 
 ///|
@@ -464,6 +481,11 @@ test "lint_idioms: L_MANUAL_TRY" {
   "fn id(r : Result[Int, String]) -> Result[Int, String] { r }\n" +
   "pub fn pt(r : Result[Int, String]) -> Result[Int, String] {\n  let x = (r |> id)?\n  Ok(x)\n}\n"
   li_test_fix_idempotent(piped_t, "L_MANUAL_TRY", piped_t_exp)
+
+  // `*_test.pion` helper fn still triggers L_MANUAL_TRY, while `test { ... }` block is exempt.
+  let helper_in_test = "fn helper(o : Option[Int]) -> Option[Int] {\n  let x = match o { Some(v) => v, None => return None }\n  Some(x)\n}\ntest \"mt\" {\n  let _ = helper(Some(1))\n}\n"
+  let ds_ht = li_test_codes(li_test_diags(helper_in_test, file="mt_test.pion"), "L_MANUAL_TRY")
+  lt_assert(ds_ht.length() == 1 && ds_ht[0].edits.length() > 0, "helper fn in *_test.pion must trigger L_MANUAL_TRY: " + check_result_to_json(ds_ht))
 }
 
 ///|
@@ -626,6 +648,27 @@ test "lint_idioms: L_SB_WRITE_ALLOC" {
   let raw_concat = "pub fn fr(sb : StringBuilder) -> Unit {\n  sb.write_string(\"a\" +\n  #|b\n  )\n}\n"
   let ds_fr = li_test_codes(li_test_diags(raw_concat), "L_SB_WRITE_ALLOC")
   lt_assert(ds_fr.length() == 1 && ds_fr[0].edits.length() == 0, "raw line string concat must be diag-only: " + check_result_to_json(ds_fr))
+  lt_assert(ds_fr[0].fixit.contains("alias"), "diag-only L_SB_WRITE_ALLOC must warn about aliasing: " + check_result_to_json(ds_fr))
+
+  // `SFor` step slot must NOT emit a multi-statement split edit even when alone on its line; single-expr replacement stays valid.
+  let for_step =
+  "pub fn fs(sb : StringBuilder, other : StringBuilder) -> Unit {\n" +
+  "  for i = 0; i < 1;\n" +
+  "    sb.write_string(\"a\" + \"b\")\n" +
+  "  {\n" +
+  "    let _ = i\n" +
+  "    break\n" +
+  "  }\n" +
+  "  for j = 0; j < 1;\n" +
+  "    sb.write_string(other.to_string())\n" +
+  "  {\n" +
+  "    let _ = j\n" +
+  "    break\n" +
+  "  }\n" +
+  "}\n"
+  let ds_fs = li_test_codes(li_test_diags(for_step), "L_SB_WRITE_ALLOC")
+  lt_assert(ds_fs.length() == 2 && ds_fs[0].edits.length() == 0 && ds_fs[1].edits.length() == 1, "for step split must be diag-only while single-expr edit stays enabled: " + check_result_to_json(ds_fs))
+  lt_assert(ds_fs[0].fixit.contains("alias"), "for step diag-only fixit must mention aliasing: " + check_result_to_json(ds_fs))
 }
 
 ///|
@@ -718,6 +761,47 @@ test "lint_idioms: L_PUSH_LOOP_EXTEND" {
   "#thread_local\nlet DST : Array[Int] = []\n" +
   "pub fn kt(src : Array[Int]) -> Unit { for x in src { DST.push(x) } }\n"
   lt_assert(li_test_codes(li_test_diags(tl_dst), "L_PUSH_LOOP_EXTEND").length() == 0, "#thread_local dst must not trigger L_PUSH_LOOP_EXTEND")
+
+  // Unused index bindings (`_i`, `i`) trigger L_PUSH_LOOP_EXTEND; used index does not.
+  let idx_src = "pub fn ki(a : Array[Int], b : Array[Int], c : Array[Array[Int]]) -> Unit {\n  for _i, x in a { b.push(x) }\n  for i, x in a { b.push(x) }\n  for i, x in a { c[i].push(x) }\n}\n"
+  let idx_exp = "pub fn ki(a : Array[Int], b : Array[Int], c : Array[Array[Int]]) -> Unit {\n  b.extend(a)\n  b.extend(a)\n  for i, x in a { c[i].push(x) }\n}\n"
+  li_test_fix_idempotent(idx_src, "L_PUSH_LOOP_EXTEND", idx_exp)
+}
+
+///|
+test "lint_idioms: DStruct json default expressions" {
+  let src =
+  "#derive(Json)\n" +
+  "struct Cfg {\n" +
+  "  #json(default = !!READY)\n" +
+  "  flag : Bool\n" +
+  "  #json(default = \"s\".to_string())\n" +
+  "  name : String\n" +
+  "}\n" +
+  "let READY : Bool = true\n" +
+  "pub fn make_cfg(c : Cfg) -> Cfg { c }\n"
+  let prov =
+  "pub trait WriteJson {\n  write_json(self : Self, sb : StringBuilder) -> Unit\n}\n" +
+  "pub trait FromJson {\n  fn read_json(r : Reader) -> Result[Self, DecodeError]\n}\n" +
+  "pub struct Reader {\n  n : Int\n}\n" +
+  "pub struct DecodeError {\n  n : Int\n}\n" +
+  "pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] { Ok(()) }\n" +
+  "pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] { Ok(false) }\n" +
+  "pub fn Reader::key_is(self : Reader, k : String) -> Bool { false }\n" +
+  "pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] { Ok(()) }\n" +
+  "pub fn Reader::duplicate_key(self : Reader) -> DecodeError { DecodeError::{ n: self.n } }\n" +
+  "pub fn Reader::missing_key(self : Reader, k : String) -> DecodeError { DecodeError::{ n: self.n } }\n" +
+  "pub fn key_error(e : DecodeError, k : String) -> DecodeError { e }\n" +
+  "impl WriteJson for Bool { fn write_json(self : Bool, sb : StringBuilder) -> Unit { sb.write_string(self.to_string()) } }\n" +
+  "impl FromJson for Bool { fn read_json(r : Reader) -> Result[Bool, DecodeError] { Ok(r.n != 0) } }\n" +
+  "impl WriteJson for String { fn write_json(self : String, sb : StringBuilder) -> Unit { sb.write_string(self) } }\n" +
+  "impl FromJson for String { fn read_json(r : Reader) -> Result[String, DecodeError] { Ok(r.n.to_string()) } }\n"
+  let json_cr = check_source_files_with_imports("json", ["lib.pion"], [prov], [], true)
+  let ds = lint_source_files_with_imports("app", ["sample.pion"], ["import \"json\"\n" + src], [ImportedPkg::{ name: "json", tc: json_cr.tc }], true)
+  let ds_dn = li_test_codes(ds, "L_DOUBLE_NEGATION")
+  let ds_ts = li_test_codes(ds, "L_REDUNDANT_TO_STRING")
+  lt_assert(ds_dn.length() == 1 && ds_dn[0].edits.length() == 1, "DStruct default must trigger L_DOUBLE_NEGATION: " + check_result_to_json(ds))
+  lt_assert(ds_ts.length() == 1 && ds_ts[0].edits.length() == 1, "DStruct default must trigger L_REDUNDANT_TO_STRING: " + check_result_to_json(ds))
 }
 
 ///|

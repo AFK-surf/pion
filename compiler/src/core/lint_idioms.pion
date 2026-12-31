@@ -24,7 +24,8 @@ struct IdiomCtx {
   tc : TypeChecker
   file : String
   has_target_rules : Bool
-  mut in_test : Bool
+  in_test_file : Bool
+  mut in_test_block : Bool
   ret_stack : Array[Option[Ty]]
   scopes : Array[Map[String, Bool]]
   mut ft_opt : Option[QtFileTokens]
@@ -1015,6 +1016,17 @@ fn li_stmts_has_closure(ss : Array[Stmt]) -> Bool {
 }
 
 ///|
+fn li_expr_may_trap(e : Expr) -> Bool {
+  match e {
+    EIndex(_, _, _) | EBinary("/", _, _, _) | EBinary("%", _, _, _) => true
+    EField(x, _, _) | EUnary(_, x, _) | EAs(x, _, _) => li_expr_may_trap(x)
+    EBinary(_, l, r, _) => li_expr_may_trap(l) || li_expr_may_trap(r)
+    ETuple(es, _) | EArrayLit(es, _) | EInterp(es, _) => { for x in es { if li_expr_may_trap(x) { return true } }; false }
+    _ => false
+  }
+}
+
+///|
 fn li_check_identical_branches(
   ctx : IdiomCtx,
   cond : Expr,
@@ -1028,9 +1040,9 @@ fn li_check_identical_branches(
       Some(else_e) => {
         let else_stmts = match else_e { EBlock(es, _) => es; other => [SExpr(other, expr_span(other))] }
         if li_stmts_eq(then_stmts, else_stmts) && !li_stmts_has_closure(then_stmts) {
-          let pure_c = li_expr_is_pure_no_call(ctx, cond)
-          let msg = if pure_c { "both branches of this `if` are identical" } else { "if and else branches are identical; evaluate the condition for its side effects and simplify to the common body" }
-          let fix = if pure_c { "simplify to the common body or fix the duplicated branch" } else { "keep the condition evaluation for its side effects, then run the common body once" }
+          let pure_c = li_expr_is_pure_no_call(ctx, cond) && !li_expr_may_trap(cond)
+          let msg = if pure_c { "both branches of this `if` are identical" } else { "if and else branches are identical; evaluate the condition for its side effects or potential trap and simplify to the common body" }
+          let fix = if pure_c { "simplify to the common body or fix the duplicated branch" } else { "keep the condition evaluation for its side effects or potential trap, then run the common body once" }
           li_emit(ctx, sp, "L_IDENTICAL_BRANCHES", msg, "distinct branches or unconditional code", "identical `then` and `else` bodies", fix, None)
         }
       }
@@ -1073,19 +1085,43 @@ fn li_check_self_cmp(ctx : IdiomCtx, op : String, lhs : Expr, rhs : Expr, sp : S
   if is_eq {
     match li_expr_ty(ctx, lhs) { Some(TFloat) | Some(TDouble) => return; _ => () }
   }
-  if ctx.in_test && (is_eq || is_ord) { return }
+  if (ctx.in_test_file || ctx.in_test_block) && (is_eq || is_ord) { return }
   li_emit(ctx, sp, "L_SELF_COMPARISON", "expression compared with itself via `" + op + "`", "distinct operands", "x " + op + " x", "verify both sides of `" + op + "` (likely a copy-paste bug or redundant expression)", None)
+}
+
+///|
+fn li_norm_int_key(pfx : String, raw : String, neg : Bool) -> String {
+  let mut n = raw.length()
+  while n > 0 { let t = raw.code_unit_at(n - 1); if t == 85 || t == 76 || t == 117 || t == 108 { n = n - 1 } else { break } }
+  let mut i = 0; let mut is_neg = neg
+  if i < n && raw.code_unit_at(i) == 45 { is_neg = !is_neg; i = i + 1 }
+  let (base, st) = if i + 2 <= n && raw.code_unit_at(i) == 48 {
+    let b = raw.code_unit_at(i + 1)
+    if b == 120 || b == 88 { (16UL, i + 2) } else if b == 98 || b == 66 { (2UL, i + 2) } else if b == 111 || b == 79 { (8UL, i + 2) } else { (10UL, i) }
+  } else { (10UL, i) }
+  let mut v : UInt64 = 0UL; let mut ok = false
+  let mut j = st
+  while j < n {
+    let c = raw.code_unit_at(j); j = j + 1
+    if c == 95 { continue }
+    let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return pfx + (if is_neg { "-" } else { "" }) + raw }
+    let du = d.to_int64().to_uint64()
+    if du >= base || (18446744073709551615UL - du) / base < v { return pfx + (if is_neg { "-" } else { "" }) + raw }
+    v = v * base + du; ok = true
+  }
+  if !ok { pfx + (if is_neg { "-" } else { "" }) + raw }
+  else { pfx + (if is_neg && v != 0UL { "-" } else { "" }) + v.to_string() }
 }
 
 ///|
 fn li_lit_dup_key(e : Expr) -> Option[String] {
   match e {
-    EInt(r, _) => Some("I:" + r)
-    EUnary("-", EInt(r, _), _) => Some("I:-" + r)
-    EInt64(r, _) => Some("L:" + r)
-    EUnary("-", EInt64(r, _), _) => Some("L:-" + r)
-    EUInt(r, _) => Some("U:" + r)
-    EUInt64(r, _) => Some("UL:" + r)
+    EInt(r, _) => Some(li_norm_int_key("I:", r, false))
+    EUnary("-", EInt(r, _), _) => Some(li_norm_int_key("I:", r, true))
+    EInt64(r, _) => Some(li_norm_int_key("L:", r, false))
+    EUnary("-", EInt64(r, _), _) => Some(li_norm_int_key("L:", r, true))
+    EUInt(r, _) => Some(li_norm_int_key("U:", r, false))
+    EUInt64(r, _) => Some(li_norm_int_key("UL:", r, false))
     EBool(b, _) => Some("B:" + b.to_string())
     EByte(r, _) => Some("Y:" + r)
     EChar(r, _) => Some("C:" + r)
@@ -1384,7 +1420,7 @@ fn li_check_manual_try(
   arms : Array[MatchArm],
   sp : Span,
 ) -> Bool {
-  if ctx.in_test || arms.length() != 2 || arms[0].guard_expr is Some(_) || arms[1].guard_expr is Some(_) {
+  if ctx.in_test_block || arms.length() != 2 || arms[0].guard_expr is Some(_) || arms[1].guard_expr is Some(_) {
     return false
   }
   let (is_option, scrut_err) = match li_expr_ty(ctx, scrut) {
@@ -2000,7 +2036,11 @@ fn li_check_sb_write_alloc(
         "`sb.write_string(a + b)` allocates a concatenated temporary `String`",
         "separate `sb.write_string(...)` calls",
         "sb.write_string(a + b)",
-        "split the `+` chain into sequential `sb.write_string(...)` calls",
+        if edit is Some(_) {
+          "split the `+` chain into sequential `sb.write_string(...)` calls"
+        } else {
+          "when parts do not alias the builder or depend on evaluation order, split the `+` chain into sequential `sb.write_*` calls"
+        },
         edit,
       )
     }
@@ -2095,7 +2135,7 @@ fn li_check_push_loop_extend(
   body : Array[Stmt],
   sp : Span,
 ) -> Unit {
-  if (idx != "" && idx != "_") || elem == "" || elem == "_" || body.length() != 1 {
+  if elem == "" || elem == "_" || body.length() != 1 {
     return
   }
   match li_expr_ty(ctx, src) {
@@ -2109,6 +2149,9 @@ fn li_check_push_loop_extend(
       _ => return
     }
     _ => return
+  }
+  if idx != "" && idx != "_" && (idx == elem || li_expr_mentions(dst, idx)) {
+    return
   }
   if !li_is_builtin_method(ctx, psp, "push") || !li_is_pure_path(dst) {
     return
@@ -2610,59 +2653,26 @@ fn li_walk_expr(ctx : IdiomCtx, e : Expr, is_stmt_expr : Bool, in_else_if : Bool
 }
 
 ///|
-fn li_walk_stmts(ctx : IdiomCtx, ss : Array[Stmt]) -> Unit {
+fn li_walk_stmts(ctx : IdiomCtx, ss : Array[Stmt], allow_multi_stmt~ : Bool = true) -> Unit {
   for s in ss {
     match s {
       SSkipped(_) => panic(BODY_LEFT_OUT)
-      SLet(n, is_mut, _, init, _) => {
-        li_walk_expr(ctx, init, false, false)
-        li_bind(ctx, n, is_mut)
-      }
-      SLetTuple(ns, _, init, _) => {
-        li_walk_expr(ctx, init, false, false)
-        for n in ns { li_bind(ctx, n, false) }
-      }
-      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => {
-        li_walk_expr(ctx, l, false, false)
-        li_walk_expr(ctx, r, false, false)
-      }
-      SGuard(c, eb, _) => {
-        li_walk_expr(ctx, c, false, false)
-        li_push_scope(ctx)
-        li_walk_stmts(ctx, eb)
-        li_pop_scope(ctx)
-        li_bind_cond_is(ctx, c)
-      }
+      SLet(n, is_mut, _, init, _) => { li_walk_expr(ctx, init, false, false); li_bind(ctx, n, is_mut) }
+      SLetTuple(ns, _, init, _) => { li_walk_expr(ctx, init, false, false); for n in ns { li_bind(ctx, n, false) } }
+      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => { li_walk_expr(ctx, l, false, false); li_walk_expr(ctx, r, false, false) }
+      SGuard(c, eb, _) => { li_walk_expr(ctx, c, false, false); li_push_scope(ctx); li_walk_stmts(ctx, eb); li_pop_scope(ctx); li_bind_cond_is(ctx, c) }
       SWhile(c, b, _) => { li_walk_expr(ctx, c, false, false); li_push_scope(ctx); li_bind_cond_is(ctx, c); li_walk_stmts(ctx, b); li_pop_scope(ctx) }
       SBenchLoop(b, _) => { li_push_scope(ctx); li_walk_stmts(ctx, b); li_pop_scope(ctx) }
       SFor(init, c, step, b, _) => {
-        li_push_scope(ctx); li_walk_stmts(ctx, [init]); li_walk_expr(ctx, c, false, false)
-        li_push_scope(ctx); li_walk_stmts(ctx, [step]); li_pop_scope(ctx)
+        li_push_scope(ctx); li_walk_stmts(ctx, [init], allow_multi_stmt=false); li_walk_expr(ctx, c, false, false)
+        li_push_scope(ctx); li_walk_stmts(ctx, [step], allow_multi_stmt=false); li_pop_scope(ctx)
         li_push_scope(ctx); li_walk_stmts(ctx, b); li_pop_scope(ctx); li_pop_scope(ctx)
       }
-      SForRange(v, a, b, _, bd, _) => {
-        li_walk_expr(ctx, a, false, false)
-        li_walk_expr(ctx, b, false, false)
-        li_push_scope(ctx)
-        li_bind(ctx, v, false)
-        li_walk_stmts(ctx, bd)
-        li_pop_scope(ctx)
-      }
-      SForIn(k, v, it, bd, sp) => {
-        li_check_push_loop_extend(ctx, k, v, it, bd, sp)
-        li_walk_expr(ctx, it, false, false)
-        li_push_scope(ctx)
-        li_bind(ctx, k, false)
-        li_bind(ctx, v, false)
-        li_walk_stmts(ctx, bd)
-        li_pop_scope(ctx)
-      }
+      SForRange(v, a, b, _, bd, _) => { li_walk_expr(ctx, a, false, false); li_walk_expr(ctx, b, false, false); li_push_scope(ctx); li_bind(ctx, v, false); li_walk_stmts(ctx, bd); li_pop_scope(ctx) }
+      SForIn(k, v, it, bd, sp) => { li_check_push_loop_extend(ctx, k, v, it, bd, sp); li_walk_expr(ctx, it, false, false); li_push_scope(ctx); li_bind(ctx, k, false); li_bind(ctx, v, false); li_walk_stmts(ctx, bd); li_pop_scope(ctx) }
       SReturn(Some(e), _) => li_walk_expr(ctx, e, false, false)
-      SDebugAssert(c, m, _) => {
-        li_walk_expr(ctx, c, false, false)
-        li_walk_expr(ctx, m, false, false)
-      }
-      SExpr(e, _) => li_walk_expr(ctx, e, true, false)
+      SDebugAssert(c, m, _) => { li_walk_expr(ctx, c, false, false); li_walk_expr(ctx, m, false, false) }
+      SExpr(e, _) => li_walk_expr(ctx, e, allow_multi_stmt, false)
       SReturn(None, _) | SBreak(_) | SContinue(_) => ()
     }
   }
@@ -2697,7 +2707,8 @@ fn li_check_file(
     tc: tc,
     file: f.path,
     has_target_rules: has_target_rules,
-    in_test: is_test_file,
+    in_test_file: is_test_file,
+    in_test_block: false,
     ret_stack: [],
     scopes: [],
     ft_opt: None,
@@ -2753,17 +2764,29 @@ fn li_check_file(
         let _ = ctx.ret_stack.pop()
       }
       DTest(td) => {
-        let prev_test = ctx.in_test
-        ctx.in_test = true
+        let prev_test = ctx.in_test_block
+        ctx.in_test_block = true
         ctx.ret_stack.push(None)
         li_push_scope(ctx)
         for p in td.params { li_bind(ctx, p.name, p.is_mut) }
         li_walk_stmts(ctx, td.body)
         li_pop_scope(ctx)
         ctx.ret_stack.pop()
-        ctx.in_test = prev_test
+        ctx.in_test_block = prev_test
       }
-      DStruct(_) | DEnum(_) | DTrait(_) => ()
+      DStruct(sd) => {
+        for sf in sd.fields {
+          match sf.json {
+            Some(ja) =>
+            match ja.default_expr {
+              Some(de) => { ctx.ret_stack.push(None); li_push_scope(ctx); li_walk_expr(ctx, de, false, false); li_pop_scope(ctx); let _ = ctx.ret_stack.pop() }
+              None => ()
+            }
+            None => ()
+          }
+        }
+      }
+      DEnum(_) | DTrait(_) => ()
     }
   }
 }
