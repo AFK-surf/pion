@@ -3102,4 +3102,44 @@ PYEOF
 W6_AFTER="$("$PIONC" run "$W6_DIR")"
 [ "$W6_AFTER" = "$W6_WANT" ] || { echo "FAIL: W6 after mismatch: '$W6_AFTER'" >&2; exit 1; }
 
+# Wave 7: `SFor` body `let D` must not leak into `step` (lazy `#thread_local D` stays untouched).
+W7_DIR="$TMP_DIR/w7_sfor"
+mkdir -p "$W7_DIR/src"
+wf > "$W7_DIR/pion.toml" <<'EOF'
+[package]
+name = "w7_sfor"
+version = "0.1.0"
+EOF
+wf > "$W7_DIR/src/main.pion" <<'EOF'
+#thread_local
+let LOG : Array[Int] = []
+fn load() -> Int {
+  LOG.push(9)
+  8
+}
+#thread_local
+let D : Int = load()
+
+pub fn main(w : World) -> Int {
+  for i = 0; i < 1; i = match Some(1) { Some(v) => v, None => D } {
+    let D = 7
+    io_println(w, D.to_string())
+  }
+  io_println(w, LOG.length().to_string())
+  0
+}
+EOF
+W7_WANT="7
+0"
+W7_BEFORE="$("$PIONC" run "$W7_DIR")"
+[ "$W7_BEFORE" = "$W7_WANT" ] || { echo "FAIL: W7 before mismatch: '$W7_BEFORE'" >&2; exit 1; }
+W7_FIX="$("$PIONC" lint --fix --json "$W7_DIR")"
+python3 -S - "$W7_FIX" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("ok") is True and d.get("fixed") == 0 and d.get("diagnostics") == [], f"W7 unexpected lint result: {d}"
+PYEOF
+W7_AFTER="$("$PIONC" run "$W7_DIR")"
+[ "$W7_AFTER" = "$W7_WANT" ] || { echo "FAIL: W7 after mismatch: '$W7_AFTER'" >&2; exit 1; }
+
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, wave1 idiom rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"
