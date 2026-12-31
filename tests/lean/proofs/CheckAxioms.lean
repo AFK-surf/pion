@@ -33,6 +33,7 @@ import PionProofs.QbeColdBootstrapSpeedOpts
 import PionProofs.QbeCountedLoopUnroll
 import PionProofs.QbeAmd64ShiftReduction
 import PionProofs.QbeJtblIdxAndWideCmp
+import PionProofs.RefineJoinGetArg
 import PionProofs.QbeAmd64FpRhsLoadFold
 import PionProofs.QbeWin64XmmCalleeSaved
 import PionProofs.QbeAmd64GuardedExchange
@@ -1200,3 +1201,11 @@ import PionProofs.QbeTvProgram
 #print axioms PionProofs.QbeTvLoad.validate_load_fn_program
 #print axioms PionProofs.RegionCert.reg_link_store_program
 #print axioms PionProofs.RegionCert.reg_check_replace_with_leaf_program
+#print axioms RefineJoinGetArg.readComplete_ref
+#print axioms RefineJoinGetArg.wrapSome_ref
+#print axioms RefineJoinGetArg.contNotSome_ref
+#print axioms RefineJoinGetArg.retNotSome_ref
+#print axioms RefineJoinGetArg.iteNonEq_ref
+#print axioms RefineJoinGetArg.zeroArgBytes_ref
+#print axioms RefineJoinGetArg.nest_at_zero_arg_no_panic
+#print axioms RefineJoinGetArg.heap_step_partial_hyps_no_panic

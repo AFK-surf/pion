@@ -240,8 +240,8 @@ elab "nest_at" : tactic => withMainContext do
   let t := (← instantiateMVars (← getMainTarget)).consumeMData
   unless t.isAppOfArity ``Refines 8 do throwError "nest_at"
   let r := firstStep (t.getArg! 5); let m := firstStep (t.getArg! 6)
-  let addrs := m.getAppNumArgs > 0 && (← whnfR (m.getArg! 0)).isConstOf ``Addr
-  let rows ← if r.isAppOf ``Pion.Array.get then pure ((← whnfR (r.getArg! 0)).isAppOf ``Pion.Array) else pure false
+  let addrs ← if m.getAppNumArgs > 0 then pure ((← whnfR (m.getArg! 0)).isConstOf ``Addr) else pure false
+  let rows ← if r.isAppOf ``Pion.Array.get && r.getAppNumArgs > 0 then pure ((← whnfR (r.getArg! 0)).isAppOf ``Pion.Array) else pure false
   let ok := rows || match m.getAppFn.constName? with
     | some ``Rt.Array.get | some ``Rt.Array.push => addrs
     | some ``Rt.Array.set => addrs && r.isAppOf ``Pion.Array.set
@@ -257,7 +257,7 @@ elab "nest_rep" : tactic => withMainContext do
   let array? (α : Lean.Expr) := α.getAppFn.isMVar || α.isAppOf ``Pion.Array
   let ok ← if t.isAppOfArity ``Heap.rep 7 then do
       let α ← whnfR (t.getArg! 2)
-      if α.isAppOf ``Pion.Array then pure <| array? (← whnfR α.appArg!) else pure (array? α)
+      if α.isAppOfArity ``Pion.Array 1 then pure <| array? (← whnfR α.appArg!) else pure (array? α)
     else pure false
   unless ok do throwError "nest_rep"
 
