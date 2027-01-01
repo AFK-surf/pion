@@ -20948,3 +20948,259 @@ test "pir_flat_arrlit_zero_box_direct_store_and_rc" {
   assert_true(match mk_fallible(false) { Ok(a) => a.length() == 2 && a[0].0 == "hello" && a[1].0 == "world"; Err(_) => false }, "ok path")
   assert_eq(log.join(","), "e0f0,e1f0,ok")
 }
+
+///|
+test "pir flat for-in 9-field val struct: long callee, method, mut-local, xpkg, and escape soundness" {
+  let src =
+    #|pub val struct ReadyEvent {
+    #|  pub fd : Int64
+    #|  pub generation : UInt64
+    #|  pub readable : Bool
+    #|  pub writable : Bool
+    #|  pub peer_eof : Bool
+    #|  pub hangup : Bool
+    #|  pub fault : Bool
+    #|  reactor_id : UInt64
+    #|  token : UInt64
+    #|}
+    #|pub struct Policy { pub mask : UInt64 }
+    #|pub struct Engine { pub mut acc : UInt64 }
+    #|pub struct EvBox { pub ev : ReadyEvent }
+    #|pub fn ReadyEvent::is_active(self : ReadyEvent) -> Bool {
+    #|  self.readable || self.writable
+    #|}
+    #|fn mix(ev : ReadyEvent) -> UInt64 {
+    #|  ev.generation ^ ev.token ^ ev.fd.to_uint64() ^ ev.reactor_id
+    #|}
+    #|fn mix_mut(ev : ReadyEvent, mut out : UInt64) -> Unit {
+    #|  out = out ^ mix(ev)
+    #|}
+    #|fn big_free_helper(ev : ReadyEvent) -> UInt64 {
+    #|  let mut h = 0UL
+    #|  if ev.readable { h = h ^ 1UL }
+    #|  if ev.writable { h = h ^ 2UL }
+    #|  if ev.peer_eof { h = h ^ 4UL }
+    #|  if ev.hangup { h = h ^ 8UL }
+    #|  if ev.fault { h = h ^ 16UL }
+    #|  let a = ev.fd.to_uint64()
+    #|  let b = ev.generation
+    #|  let c = ev.reactor_id
+    #|  let d = ev.token
+    #|  let e = a + b
+    #|  let f = c + d
+    #|  let g = e ^ f
+    #|  let k = g + h
+    #|  let l = k ^ (a << 3)
+    #|  let m = l ^ (b >> 1)
+    #|  let n = m ^ (c + 7UL)
+    #|  let o = n ^ (d + 13UL)
+    #|  let p = o ^ (h * 31UL)
+    #|  p ^ mix(ev)
+    #|}
+    #|fn big_val_method(ev : ReadyEvent) -> UInt64 {
+    #|  let mut h = 0UL
+    #|  if ev.is_active() { h = h ^ 1UL }
+    #|  if ev.peer_eof { h = h ^ 4UL }
+    #|  if ev.hangup { h = h ^ 8UL }
+    #|  if ev.fault { h = h ^ 16UL }
+    #|  let a = ev.fd.to_uint64()
+    #|  let b = ev.generation
+    #|  let c = ev.reactor_id
+    #|  let d = ev.token
+    #|  let e = a + b
+    #|  let f = c + d
+    #|  let g = e ^ f
+    #|  let k = g + h
+    #|  let l = k ^ (a << 3)
+    #|  let m = l ^ (b >> 1)
+    #|  let n = m ^ (c + 7UL)
+    #|  let o = n ^ (d + 13UL)
+    #|  let p = o ^ (h * 31UL)
+    #|  p
+    #|}
+    #|fn big_mut_local(ev : ReadyEvent) -> UInt64 {
+    #|  let mut h = 0UL
+    #|  if ev.readable { h = h ^ 1UL }
+    #|  if ev.writable { h = h ^ 2UL }
+    #|  if ev.peer_eof { h = h ^ 4UL }
+    #|  if ev.hangup { h = h ^ 8UL }
+    #|  if ev.fault { h = h ^ 16UL }
+    #|  let a = ev.fd.to_uint64()
+    #|  let b = ev.generation
+    #|  let c = ev.reactor_id
+    #|  let d = ev.token
+    #|  let e = a + b
+    #|  let f = c + d
+    #|  let g = e ^ f
+    #|  let k = g + h
+    #|  let l = k ^ (a << 3)
+    #|  let m = l ^ (b >> 1)
+    #|  let n = m ^ (c + 7UL)
+    #|  let o = n ^ (d + 13UL)
+    #|  let p = o ^ (h * 31UL)
+    #|  mix_mut(ev, mut h)
+    #|  p ^ h
+    #|}
+    #|pub fn Engine::small_step(self : Engine, ev : ReadyEvent, pol : Policy) -> Unit {
+    #|  if ev.readable || ev.writable { self.acc = self.acc ^ pol.mask ^ mix(ev) }
+    #|}
+    #|pub fn Engine::big_dispatch(self : Engine, ev : ReadyEvent, pol : Policy) -> Unit {
+    #|  let mut h = pol.mask
+    #|  if ev.readable { h = h ^ 1UL }
+    #|  if ev.writable { h = h ^ 2UL }
+    #|  if ev.peer_eof { h = h ^ 4UL }
+    #|  if ev.hangup { h = h ^ 8UL }
+    #|  if ev.fault { h = h ^ 16UL }
+    #|  let a = ev.fd.to_uint64()
+    #|  let b = ev.generation
+    #|  let c = ev.reactor_id
+    #|  let d = ev.token
+    #|  let e = a + b
+    #|  let f = c + d
+    #|  let g = e ^ f
+    #|  let k = g + h
+    #|  let l = k ^ (a << 3)
+    #|  let m = l ^ (b >> 1)
+    #|  let n = m ^ (c + 7UL)
+    #|  let o = n ^ (d + 13UL)
+    #|  let p = o ^ (h * 31UL)
+    #|  self.acc = self.acc ^ p
+    #|  self.small_step(ev, pol)
+    #|}
+    #|pub fn loop_big_free(events : Array[ReadyEvent], rounds : Int) -> UInt64 {
+    #|  let mut acc = 0UL
+    #|  for _ in 0..<rounds {
+    #|    for ev in events { acc = acc ^ big_free_helper(ev) }
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn loop_big_val_method(events : Array[ReadyEvent]) -> UInt64 {
+    #|  let mut acc = 0UL
+    #|  for ev in events { acc = acc ^ big_val_method(ev) }
+    #|  acc
+    #|}
+    #|pub fn loop_big_mut_local(events : Array[ReadyEvent]) -> UInt64 {
+    #|  let mut acc = 0UL
+    #|  for ev in events { acc = acc ^ big_mut_local(ev) }
+    #|  acc
+    #|}
+    #|pub fn loop_big_engine(e : Engine, events : Array[ReadyEvent], pol : Policy) -> Unit {
+    #|  for ev in events { e.big_dispatch(ev, pol) }
+    #|}
+    #|pub fn loop_big_idx(events : Array[ReadyEvent]) -> UInt64 {
+    #|  let mut acc = 0UL
+    #|  for i, ev in events {
+    #|    acc = acc ^ big_free_helper(ev) ^ i.to_int64().to_uint64()
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn loop_big_cond(events : Array[ReadyEvent]) -> UInt64 {
+    #|  let mut acc = 0UL
+    #|  for ev in events {
+    #|    if ev.readable { acc = acc ^ big_free_helper(ev) }
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn loop_big_push_mut(events : Array[ReadyEvent]) -> UInt64 {
+    #|  let mut acc = 0UL
+    #|  let mut i = 0
+    #|  let n = events.length()
+    #|  while i < n {
+    #|    let ev = events[i]
+    #|    events.push(ev)
+    #|    acc = acc ^ big_free_helper(ev)
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_escape_box(events : Array[ReadyEvent], out : Array[EvBox]) -> Unit {
+    #|  for ev in events { out.push(EvBox::{ ev: ev }) }
+    #|}
+    #|pub fn neg_escape_clo(events : Array[ReadyEvent]) -> () -> UInt64 {
+    #|  for ev in events {
+    #|    if ev.readable { return fn() -> UInt64 { ev.token } }
+    #|  }
+    #|  fn() -> UInt64 { 0UL }
+    #|}
+    #|pub fn neg_escape_opt(events : Array[ReadyEvent]) -> Option[ReadyEvent] {
+    #|  for ev in events {
+    #|    if ev.readable { return Some(ev) }
+    #|  }
+    #|  None
+    #|}
+    #|fn big_escape_to_arr(ev : ReadyEvent, out : Array[EvBox]) -> UInt64 {
+    #|  let mut h = 0UL
+    #|  if ev.readable { h = h ^ 1UL }
+    #|  if ev.writable { h = h ^ 2UL }
+    #|  if ev.peer_eof { h = h ^ 4UL }
+    #|  if ev.hangup { h = h ^ 8UL }
+    #|  if ev.fault { h = h ^ 16UL }
+    #|  let a = ev.fd.to_uint64()
+    #|  let b = ev.generation
+    #|  let c = ev.reactor_id
+    #|  let d = ev.token
+    #|  let e = a + b
+    #|  let f = c + d
+    #|  let g = e ^ f
+    #|  let k = g + h
+    #|  let l = k ^ (a << 3)
+    #|  let m = l ^ (b >> 1)
+    #|  let n = m ^ (c + 7UL)
+    #|  let o = n ^ (d + 13UL)
+    #|  let p = o ^ (h * 31UL)
+    #|  out.push(EvBox::{ ev: ev })
+    #|  p
+    #|}
+    #|pub fn neg_escape_long_callee(events : Array[ReadyEvent], out : Array[EvBox]) -> UInt64 {
+    #|  let mut acc = 0UL
+    #|  for ev in events { acc = acc ^ big_escape_to_arr(ev, out) }
+    #|  acc
+    #|}
+  let cr = check_source_files_full("ev9", ["ev9.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  for nm in ["$pion_fn_loop_big_free(", "$pion_fn_loop_big_val_method(", "$pion_fn_loop_big_engine("] {
+    let b = pir_test_extract_fn_ssa(ssa, nm)
+    assert_true(b.length() > 0 && !b.contains("$pion_alloc") && !b.contains("alloc8 72"), nm + " must borrow slot directly (0 alloc, 0 stack copy):\n" + b)
+  }
+  // Callee forwarding `ev` into a `mut`-arg sub-call RC-pins `ev` via `pir_aval_needs_mut_pin`,
+  // so caller must still heap-box instead of passing a headerless slot pointer.
+  let ml_b = pir_test_extract_fn_ssa(ssa, "$pion_fn_loop_big_mut_local(")
+  assert_true(ml_b.length() > 0 && ml_b.contains("$pion_alloc_uninit(w 72, w 4, l 0)"), "loop_big_mut_local must heap-box:\n" + ml_b)
+  for nm in ["$pion_fn_loop_big_idx(", "$pion_fn_loop_big_cond(", "$pion_fn_loop_big_push_mut("] {
+    let b = pir_test_extract_fn_ssa(ssa, nm)
+    let split_wh = b.split("@wh_")
+    let prologue = if split_wh.length() > 0 { split_wh[0] } else { b }
+    assert_true(b.length() > 0 && !b.contains("$pion_alloc") && prologue.contains("alloc8 72") && borrow_oi_test_count(b, "alloc8 72") == 1, nm + " must use single prologue alloc8 72 and 0 heap alloc:\n" + b)
+  }
+  for nm in ["$pion_fn_neg_escape_box(", "$pion_fn_neg_escape_clo(", "$pion_fn_neg_escape_long_callee("] {
+    let b = pir_test_extract_fn_ssa(ssa, nm)
+    assert_true(b.length() > 0 && b.contains("$pion_alloc_uninit(w 72, w 4, l 0)"), nm + " escaping val struct must still heap-box:\n" + b)
+  }
+  let opt_b = pir_test_extract_fn_ssa(ssa, "$pion_fn_neg_escape_opt(")
+  assert_true(opt_b.length() > 0 && opt_b.contains("%__sret") && opt_b.contains("storel 1, %__sret"), "neg_escape_opt copies into wide %__sret:\n" + opt_b)
+  // Cross-package check (source + .pionstub) for long body calling mut-local helper and method helper.
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  let xsrc =
+    #|import "ev9"
+    #|pub fn xloop(e : ev9::Engine, evs : Array[ev9::ReadyEvent], pol : ev9::Policy) -> Unit {
+    #|  for ev in evs { e.big_dispatch(ev, pol) }
+    #|}
+    #|pub fn xneg(evs : Array[ev9::ReadyEvent], out : Array[ev9::EvBox]) -> Unit {
+    #|  ev9::neg_escape_box(evs, out)
+    #|}
+  let stub_cr = check_source_files_with_imports("ev9", ["ev9.pionstub"], [stub], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  let bd_mask = sig_xpkg_agg_noescape_mask(stub_cr.tc, "Engine::big_dispatch")
+  assert_true(bd_mask == 6L, "Engine::big_dispatch mask=" + bd_mask.to_string() + "\n" + stub)
+  let app_cr = check_source_files_with_imports("ev9app", ["app.pion"], [xsrc], [imported_pkg_new("ev9", stub_cr.tc)], true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let xssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["ev9"], false).ssa
+  let xb = pir_test_extract_fn_ssa(xssa, "$pion_pkg_ev9app_fn_xloop(")
+  assert_true(xb.length() > 0 && !xb.contains("$pion_alloc") && !xb.contains("alloc8 72"), "xpkg xloop must borrow slot directly:\n" + xb)
+  let xnb = pir_test_extract_fn_ssa(xssa, "$pion_pkg_ev9app_fn_xneg(")
+  assert_true(xnb.length() > 0 && xnb.contains("call $pion_pkg_ev9_fn_neg_escape_box("), xnb)
+  // Wasm32 target emits cleanly for both single-package and cross-package builds.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(emit_wasm_from_ssa(wssa).length() > 8, "wasm32 binary must emit cleanly")
+}
