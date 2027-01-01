@@ -9031,12 +9031,16 @@ static PION_NOINLINE PION_IO_FN void pion_wfree(wchar_t *w, const wchar_t *buf) 
 }
 
 /* An existing file, open to others too; INVALID_HANDLE_VALUE when it cannot be. */
+static PION_NOINLINE PION_IO_FN HANDLE pion_win_open_read_w(const wchar_t *wp, DWORD flags) {
+    return wp ? CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, flags, NULL)
+              : INVALID_HANDLE_VALUE;
+}
+
 static PION_NOINLINE PION_IO_FN HANDLE pion_win_open_read(void *path_str, DWORD flags) {
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
-    HANDLE h = wp ? CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                NULL, OPEN_EXISTING, flags, NULL)
-                  : INVALID_HANDLE_VALUE;
+    HANDLE h = pion_win_open_read_w(wp, flags);
     pion_wfree(wp, wb);
     return h;
 }
@@ -9085,7 +9089,7 @@ static PION_NOINLINE PION_IO_FN int pion_eintr(intptr_t r) {
 #ifdef _WIN32
 /* Distinguish true ENOENT (missing leaf or missing parent directory) from
  * ENOTDIR (an ancestor component exists as a non-directory file) or EACCES/EIO
- * on a blocked ancestor lookup when CRT _wopen/_wunlink reports ENOENT. */
+ * on a blocked ancestor lookup when CreateFileW/_wunlink reports ENOENT. */
 static PION_NOINLINE PION_IO_FN int pion_win_check_enoent(const wchar_t *wp) {
     size_t n = wcslen(wp);
     wchar_t *tmp = (wchar_t *)PION_RT_MALLOC((n + 1) * sizeof(wchar_t));
@@ -9176,10 +9180,48 @@ static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
     if (wp) {
-        fd = _wopen(wp, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
-        if (fd < 0) {
-            err = errno;
-            if (strict_tri && err == ENOENT) err = pion_win_check_enoent(wp);
+        /* Use CreateFileW with FILE_SHARE_DELETE (which CRT _wopen omits) so
+         * concurrent atomic replace (MoveFileExW / SetFileInformationByHandle)
+         * succeeds while this file is being read. */
+        HANDLE h = pion_win_open_read_w(wp, FILE_ATTRIBUTE_NORMAL);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD gle = GetLastError();
+            switch (gle) {
+            case ERROR_FILE_NOT_FOUND:
+            case ERROR_PATH_NOT_FOUND:
+            case ERROR_INVALID_DRIVE:
+                err = strict_tri ? pion_win_check_enoent(wp) : ENOENT;
+                break;
+            case ERROR_ACCESS_DENIED:
+            case ERROR_SHARING_VIOLATION:
+            case ERROR_LOCK_VIOLATION:
+                err = EACCES;
+                break;
+            case ERROR_TOO_MANY_OPEN_FILES:
+                err = EMFILE;
+                break;
+            case ERROR_NOT_ENOUGH_MEMORY:
+            case ERROR_OUTOFMEMORY:
+                err = ENOMEM;
+                break;
+            case ERROR_INVALID_NAME:
+            case ERROR_BAD_PATHNAME:
+            case ERROR_INVALID_PARAMETER:
+                err = EINVAL;
+                break;
+            case ERROR_DIRECTORY:
+                err = ENOTDIR;
+                break;
+            default:
+                err = EIO;
+                break;
+            }
+        } else {
+            fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+            if (fd < 0) {
+                err = errno ? errno : EIO;
+                CloseHandle(h);
+            }
         }
         pion_wfree(wp, wb);
     }
