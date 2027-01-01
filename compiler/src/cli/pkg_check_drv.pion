@@ -26,7 +26,7 @@ fn drv_ws_post_p3_fork_stub(
     // A line that starts with a tab is a row of the file its number names.
     if kept is Some(_) {
       for fi, lines in pkg_check_rows(cr.pkg, tc, [], [], edges.by_file) {
-        for l in lines { sb.write_string("\n\t"); sb.write_string(fi.to_string()); sb.write_string("\t"); sb.write_string(l) }
+        for l in lines { sb.write_string("\n\t"); sb.write_string(fi.to_string()); sb.write_char('\t'); sb.write_string(l) }
       }
     }
     unsafe { c_cli_exit_worker(if drv_ws_write_worker_result(world, path, sb.to_string()) { 0 } else { 1 }) }
@@ -167,17 +167,7 @@ fn pkg_old_check_for(
     }
   }
   if count != said { return None }
-  match drv_old_sig_stub(world, cache, key, pkg_name) {
-    Some(stub) => Some(PkgOldCheck::{ stub, changed, kept })
-    None => None
-  }
-}
-
-///|
-fn pkg_old_check(
-  world : World, cache : String, _node : PkgNodeInput, names : Array[String], hashes : Array[String], decls : String, recs : UnitRecs,
-) -> Option[PkgOldCheck] {
-  pkg_old_check_for(world, cache, names, hashes, decls, recs)
+  Some(PkgOldCheck::{ stub: drv_old_sig_stub(world, cache, key, pkg_name)?, changed, kept })
 }
 
 ///|
@@ -186,6 +176,15 @@ fn pkg_kept_rows(kept : PkgKept, tag : String) -> Array[String] {
   let out : Array[String] = []
   for l in kept.lines { if drv_starts_with(l, tag) { out.push(slice_str(l, 1, l.length())) } }
   out
+}
+
+///|
+fn pkg_kept_digests(
+  kept : PkgKept, names : Array[String], files : Array[SourceFile], sources : Array[String], env : String, hashes : Array[String], known : Array[String],
+) -> String {
+  let of = qbe_pkg_digests(names, files, sources, drv_sha256_str, hashes=hashes, known=known)
+  kept.digests = Some(of)
+  "D" + drv_sha256_str(env + " " + of.decls + " " + of.inits)
 }
 
 ///|
@@ -232,14 +231,6 @@ fn pkg_check_on_for(
 }
 
 ///|
-fn pkg_check_on(
-  world : World, node : PkgNodeInput, imports : Array[ImportedPkg], pkg_cwd : String, files : Array[SourceFile],
-  embed_env : () -> DrvEmbedEnv, pre : EmbedResolved, old : PkgOldCheck, kept : PkgKept,
-) -> Result[(CheckedPackage, EmbedResolved, String), String] {
-  pkg_check_on_for(world, node.name, node.declared_name, node.dir, node.dep_aliases, node.deps, imports, pkg_cwd, files, embed_env, pre, old, kept)
-}
-
-///|
 /// The rows by file that a check of some of the files writes anew.
 fn pkg_kept_file_rows(kept : PkgKept, bases : Array[String], facts : Array[String]) -> Unit {
   for l in facts { kept.lines.push("H" + l) }
@@ -264,21 +255,19 @@ fn drv_ws_check_for_emit(
     for s in node.sources { hashes.push(drv_sha256_str(s)) }
     let recs = unit_recs_read(world, cache, unit_recs_key(fp, node.name, node.paths))
     // Of a file as it was then, only the declarations are parsed.
-    let near = if parsed is None { pkg_old_check(world, cache, node, names, hashes, "", recs) } else { None }
+    let near = if parsed is None { pkg_old_check_for(world, cache, names, hashes, "", recs) } else { None }
     let rows = match near { Some(old) => pkg_body_rows(old.changed, old.kept.edges); None => [] }
     let (pkg, diags) = match parsed { Some(p) => p; None => parse_package_sources(node.name, node.paths, node.sources, rows=rows) }
     if near is None { parsed = Some((pkg, diags)) }
     let known = match near { Some(old) => pkg_kept_rows(old.kept, "P"); None => [] }
     for i in 0..<known.length() { if i >= rows.length() || rows[i] == "" || known[i].length() < 64 { known[i] = "" } }
-    let of = qbe_pkg_digests(names, pkg.files, node.sources, drv_sha256_str, hashes=hashes, known=known)
-    kept.digests = Some(of)
-    decls = "D" + drv_sha256_str(env + " " + of.decls + " " + of.inits)
+    decls = pkg_kept_digests(kept, names, pkg.files, node.sources, env, hashes, known)
     let from = match near {
       Some(old) if str_arr_contains(old.kept.lines, decls) => near
-      _ => pkg_old_check(world, cache, node, names, hashes, decls, recs)
+      _ => pkg_old_check_for(world, cache, names, hashes, decls, recs)
     }
     if diags.length() == 0 && skipped_ok(pkg.files) && from is Some(old) {
-      match pkg_check_on(world, node, imports, pkg_cwd, pkg.files, embed_env, pre, old, kept) {
+      match pkg_check_on_for(world, node.name, node.declared_name, node.dir, node.dep_aliases, node.deps, imports, pkg_cwd, pkg.files, embed_env, pre, old, kept) {
         Ok((cr, res, stub)) => return (cr, res, Ok(stub))
         Err(why) => if drv_env_str(world, "PION_CAS_TRACE") == "1" {
           io_eprintln(world, "[cas] checked=" + node.declared_name + " whole: " + why)
@@ -290,9 +279,7 @@ fn drv_ws_check_for_emit(
     if near is Some(_) {
       // What was read by the rows of that record may be wrong, the digests too.
       let (pkg, diags) = parse_package_sources(node.name, node.paths, node.sources)
-      let of = qbe_pkg_digests(names, pkg.files, node.sources, drv_sha256_str, hashes=hashes)
-      kept.digests = Some(of)
-      decls = "D" + drv_sha256_str(env + " " + of.decls + " " + of.inits)
+      decls = pkg_kept_digests(kept, names, pkg.files, node.sources, env, hashes, [])
       parsed = Some((pkg, diags))
     }
   }
@@ -310,10 +297,7 @@ fn drv_ws_check_for_emit(
     if fork_post {
       match drv_ws_post_p3_fork_stub(world, checked, node, imports, dir, parent_pid, close_fds, rows) {
         Err(e) => stub = Some(Err(e))
-        Ok((s, ds)) => {
-          stub = Some(Ok(s))
-          checked.diagnostics.extend(ds)
-        }
+        Ok((s, ds)) => { stub = Some(Ok(s)); checked.diagnostics.extend(ds) }
       }
     } else if rows is Some(_) {
       checked.diagnostics.extend(pkg_check_finish(checked, node, imports, rows))

@@ -54,7 +54,7 @@ fn pkg_pack_numbers(text : String, limit : Int) -> Option[Array[Int]] {
 /// The table and the SSA of a pack, None unless every byte is as it was written.
 fn pkg_pack_open(text : String) -> Option[(String, Int)] {
   let end = text.length() - PKG_PACK_END
-  if end < 0 || slice_str(text, end, end + 1) != "E" { return None }
+  if end < 0 || text.code_unit_at(end) != 69 { return None }
   let body = slice_str(text, end + 1, end + 11).trim().to_int().unwrap_or(-1)
   let ssa = slice_str(text, end + 11, end + 21).trim().to_int().unwrap_or(-1)
   if ssa < 0 || ssa > body || body >= end { return None }
@@ -65,20 +65,10 @@ fn pkg_pack_open(text : String) -> Option[(String, Int)] {
 }
 
 ///|
-/// The pack at `path`. One that is not there, is damaged or is of other
-/// declarations has no slices, and every slice is made again.
-fn pkg_pack_read(world : World, path : String, u : PkgUnits) -> PkgPack {
-  let none = PkgPack::{ slices: Map::new(), asks: qbe_pkg_old_asks([], [], false) }
-  let text = match fs_read_if_exists(world, path) { Ok(Some(t)) => t; _ => return none }
-  pkg_pack_parse(text, u).unwrap_or(none)
-}
-
-///|
 fn pkg_pack_parse(text : String, u : PkgUnits) -> Option[PkgPack] {
   let (table, body) = pkg_pack_open(text)?
   let files : Array[Bool] = []
-  let mut consts = false
-  let mut keyed = false
+  let mut consts = false; let mut keyed = false
   let asks : Array[String] = []
   let slices : Map[String, (PkgSliceOut, Array[Int])] = Map::new()
   let mut sent : Array[String] = []
@@ -90,8 +80,10 @@ fn pkg_pack_parse(text : String, u : PkgUnits) -> Option[PkgPack] {
       "C" => consts = rest == u.keys.consts
       "F" => {
         let i = files.length()
-        if i >= u.names.length() || !rest.ends_with(" " + u.names[i]) { return None }
-        files.push(rest == u.keys.sources[i] + " " + u.names[i])
+        if i >= u.names.length() { return None }
+        let tail = " " + u.names[i]
+        if !rest.ends_with(tail) { return None }
+        files.push(rest == u.keys.sources[i] + tail)
       }
       "Q" => asks.push(rest)
       "S" => {
@@ -112,70 +104,40 @@ fn pkg_pack_parse(text : String, u : PkgUnits) -> Option[PkgPack] {
 }
 
 ///|
-/// Each question of the slices once, and by slice their numbers.
-fn pkg_slices_intern(slices : Array[PkgSliceOut]) -> (Array[String], Array[Array[Int]]) {
-  let ids : Map[String, Int] = Map::new()
-  let lines : Array[String] = []
-  let of : Array[Array[Int]] = []
-  for s in slices {
-    let mine : Array[Int] = []
-    for line in s.asks {
-      match ids.get(line) {
-        Some(id) => mine.push(id)
-        None => {
-          mine.push(lines.length())
-          ids.set(line, lines.length())
-          lines.push(line)
-        }
-      }
-    }
-    of.push(mine)
-  }
-  (lines, of)
-}
-
-///|
-fn pkg_pack_column(n : Int) -> String {
-  let s = n.to_string()
-  slice_str("          ", 0, 10 - s.length()) + s
-}
-
-///|
 fn pkg_pack_write(world : World, path : String, u : PkgUnits, slices : Array[PkgSliceOut], lines : Array[String], ids : Array[Array[Int]], ssa : PkgSlicesText) -> Unit {
   let sb = StringBuilder::with_capacity(65536)
   sb.write_string(ssa.extra)
   let body = ssa.text.length() + ssa.extra.length()
   sb.write_string(PKG_PACK_MAGIC)
-  sb.write_string("K"); sb.write_string(u.keys.all); sb.write_string("\nC"); sb.write_string(u.keys.consts); sb.write_string("\n")
-  for i, hash in u.keys.sources { sb.write_string("F"); sb.write_string(hash); sb.write_string(" "); sb.write_string(u.names[i]); sb.write_string("\n") }
-  for line in lines {
-    sb.write_string("Q")
-    sb.write_string(line)
-    sb.write_char('\n')
-  }
+  sb.write_string("K"); sb.write_string(u.keys.all); sb.write_string("\nC"); sb.write_string(u.keys.consts); sb.write_char('\n')
+  for i, hash in u.keys.sources { sb.write_string("F"); sb.write_string(hash); sb.write_char(' '); sb.write_string(u.names[i]); sb.write_char('\n') }
+  pkg_write_prefixed(sb, "Q", lines)
   for k, s in slices {
-    sb.write_string("S"); sb.write_string(s.key); sb.write_string("\t"); sb.write_string(s.lines); sb.write_string((if s.simd { "\t1\t" } else { "\t0\t" }))
-    for r in ssa.runs[k] {
-      sb.write_char(' ')
-      // Below zero: in `extra`.
-      sb.write_string((if r < 0 { ssa.text.length() - r - 1 } else { r }).to_string())
-    }
+    sb.write_string("S"); sb.write_string(s.key); sb.write_char('\t'); sb.write_string(s.lines)
+    sb.write_string(if s.simd { "\t1\t" } else { "\t0\t" })
+    pkg_write_ints(sb, ssa.runs[k], ssa.text.length())
     sb.write_char('\t')
-    for id in ids[k] {
-      sb.write_char(' ')
-      sb.write_string(id.to_string())
-    }
+    pkg_write_ints(sb, ids[k], 0)
     sb.write_char('\n')
-    for line in s.sent { sb.write_string("R"); sb.write_string(line); sb.write_string("\n") }
+    pkg_write_prefixed(sb, "R", s.sent)
   }
   let rest = sb.to_string()
-  let end = "E" + pkg_pack_column(body) + pkg_pack_column(ssa.text.length()) + drv_sha256_str(ssa.text) + drv_sha256_str(rest) + "\n"
+  let end = "E" + pkg_pad(body.to_string(), fill="          ") + pkg_pad(ssa.text.length().to_string(), fill="          ") + drv_sha256_str(ssa.text) + drv_sha256_str(rest) + "\n"
   let tmp = drv_tmp_path(path, drv_tmp_tag(world, path + "|" + unsafe { c_cli_next_seq() }.to_string()))
   if fs_write(world, tmp, ssa.text) is Ok(_) && fs_append(world, tmp, rest + end) is Ok(_) {
     let _ = drv_publish_tmp(world, tmp, path, false)
   } else {
     let _ = fs_remove(world, tmp)
   }
+}
+
+///|
+fn pkg_run_push(dst : StringBuilder, mine : Array[Int], t : String, a : Int, b : Int, off : Int, is_extra : Bool) -> Int {
+  dst.write_substring(t, a, b)
+  let next = off + b - a
+  mine.push(if is_extra { -1 - off } else { off })
+  mine.push(if is_extra { -1 - next } else { next })
+  next
 }
 
 ///|
@@ -193,89 +155,63 @@ struct PkgSlicesText {
 fn pkg_slices_merge(slices : Array[PkgSliceOut], clash~ : Option[Array[String]] = None) -> PkgSlicesText {
   let mut size = 0
   for s in slices {
-    let mut i = 0
-    while i < s.runs.length() {
-      size = size + s.runs[i + 1] - s.runs[i]
-      i = i + 2
-    }
+    for i in 0..<s.runs.length() / 2 { size = size + s.runs[2 * i + 1] - s.runs[2 * i] }
   }
-  let extra = StringBuilder()
+  let (extra, sb) = (StringBuilder(), StringBuilder::with_capacity(size))
   let all_runs : Array[Array[Int]] = []
-  let mut out = 0
-  let mut left = 0
-  let sb = StringBuilder::with_capacity(size)
+  let mut out = 0; let mut left = 0
   let seen : Map[String, (String, Int, Int)] = Map::new()
   for s in slices {
     let t = s.text
     let mine : Array[Int] = []
     all_runs.push(mine)
-    let mut ri = 0
-    while ri < s.runs.length() {
-    let n = s.runs[ri + 1]
-    let mut pos = s.runs[ri]
-    ri = ri + 2
-    // Kept so far and not yet written: `[from, pos)`.
-    let mut from = pos
-    while pos < n {
-      let nl = t.view(pos, n).index_of_byte(b'\n')
-      let le = if nl < 0 { n } else { pos + nl }
-      let mut end = if le < n { le + 1 } else { n }
-      let mut keep = false
-      if le > pos {
-        let c0 = t.code_unit_at(pos)
-        let mut name = ""
-        if c0 == 35 || c0 == 116 {
-          name = slice_str(t, pos, le)
-        } else {
-          let mut d = pos
-          while d < le && t.code_unit_at(d) != 36 { d = d + 1 }
-          let mut e = d + 1
-          while e < le && drv_ssa_is_ident_char(t.code_unit_at(e)) { e = e + 1 }
-          // A line that defines no symbol counts as a whole.
-          name = if d < le { slice_str(t, d, e) } else { slice_str(t, pos, le) }
-          if t.code_unit_at(le - 1) == 123 {
-            let mut p = end
-            while p < n {
-              let off = t.view(p, n).index_of_byte(b'}')
-              if off < 0 { p = n; break }
-              let cp = p + off
-              if t.code_unit_at(cp - 1) == 10 && (cp + 1 == n || t.code_unit_at(cp + 1) == 10) {
-                p = if cp + 1 < n { cp + 2 } else { n }
-                break
+    for ri in 0..<s.runs.length() / 2 {
+      let n = s.runs[2 * ri + 1]
+      let mut pos = s.runs[2 * ri]
+      // Kept so far and not yet written: `[from, pos)`.
+      let mut from = pos
+      while pos < n {
+        let nl = t.view(pos, n).index_of_byte(b'\n')
+        let le = if nl < 0 { n } else { pos + nl }
+        let mut end = if le < n { le + 1 } else { n }
+        let mut keep = false
+        if le > pos {
+          let c0 = t.code_unit_at(pos)
+          let mut name = slice_str(t, pos, le)
+          if c0 != 35 && c0 != 116 {
+            let mut d = pos
+            while d < le && t.code_unit_at(d) != 36 { d = d + 1 }
+            let mut e = d + 1
+            while e < le && drv_ssa_is_ident_char(t.code_unit_at(e)) { e = e + 1 }
+            if d < le { name = slice_str(t, d, e) }
+            if t.code_unit_at(le - 1) == 123 {
+              let mut p = end
+              while p < n {
+                let off = t.view(p, n).index_of_byte(b'}')
+                if off < 0 { p = n; break }
+                let cp = p + off
+                if t.code_unit_at(cp - 1) == 10 && (cp + 1 == n || t.code_unit_at(cp + 1) == 10) {
+                  p = if cp + 1 < n { cp + 2 } else { n }
+                  break
+                }
+                p = cp + 1
               }
-              p = cp + 1
+              end = p
             }
-            end = p
+          }
+          match seen.get(name) {
+            None => { seen.set(name, (t, pos, end)); keep = true }
+            Some((pt, ps, pe)) => if clash is Some(c) && pt.view(ps, pe) != t.view(pos, end) { c.push(slice_str(pt, ps, pe) + "---\n" + slice_str(t, pos, end)) }
           }
         }
-        match seen.get(name) {
-          None => { seen.set(name, (t, pos, end)); keep = true }
-          Some((pt, ps, pe)) => if clash is Some(c) && pt.view(ps, pe) != t.view(pos, end) { c.push(slice_str(pt, ps, pe) + "---\n" + slice_str(t, pos, end)) }
+        if !keep {
+          if pos > from { out = pkg_run_push(sb, mine, t, from, pos, out, false) }
+          from = end
+          if le > pos { left = pkg_run_push(extra, mine, t, pos, end, left, true) }
         }
+        pos = end
       }
-      if !keep {
-        if pos > from {
-          sb.write_substring(t, from, pos)
-          mine.push(out)
-          out = out + pos - from
-          mine.push(out)
-        }
-        from = end
-        if le > pos {
-          extra.write_substring(t, pos, end)
-          mine.push(-1 - left)
-          left = left + end - pos
-          mine.push(-1 - left)
-        }
-      }
-      pos = end
-    }
-    if pos > from {
-      sb.write_substring(t, from, pos)
-      mine.push(out)
-      out = out + pos - from
-      mine.push(out)
-    }
+      if pos > from { out = pkg_run_push(sb, mine, t, from, pos, out, false) }
     }
   }
   PkgSlicesText::{ text: sb.to_string(), extra: extra.to_string(), runs: all_runs }
@@ -295,7 +231,10 @@ fn pkg_emit_sliced(
   if slices.length() == 0 { return Ok(None) }
   let inputs = qbe_pkg_slice_inputs(gs, slices, sources)
   let path = pkg_pack_file(cache, u.recs_key, unit)
-  let old = if u.old.length() > 0 { pkg_pack_read(world, path, u) } else { PkgPack::{ slices: Map::new(), asks: qbe_pkg_old_asks([], [], false) } }
+  let empty = PkgPack::{ slices: Map::new(), asks: qbe_pkg_old_asks([], [], false) }
+  let old = if u.old.length() > 0 {
+    match fs_read_if_exists(world, path) { Ok(Some(t)) => pkg_pack_parse(t, u).unwrap_or(empty); _ => empty }
+  } else { empty }
   let parts : Array[PkgSliceOut] = []
   let mut made = 0
   for k, slice in slices {
@@ -311,22 +250,20 @@ fn pkg_emit_sliced(
       key, lines: if slice.reads_lines[0] { lines } else { "-" }, simd: res.used_ext_simd, asks: qbe_pkg_asked(gs, unit), sent: res.mono_requests, text: ssa, runs: [0, ssa.length()],
     })
   }
-  let sent : Array[String] = []
+  let (sent, ask_lists) : (Array[String], Array[Array[String]]) = ([], [])
   let known : Map[String, Bool] = Map::new()
   let mut simd = false
   for p in parts {
     if p.simd { simd = true }
+    ask_lists.push(p.asks)
     for line in p.sent {
-      if !known.contains(line) {
-        known.set(line, true)
-        sent.push(line)
-      }
+      if !known.contains(line) { known.set(line, true); sent.push(line) }
     }
   }
   let clash : Array[String] = []
   let ssa = pkg_slices_merge(parts, clash=Some(clash))
   if clash.length() > 0 { return Ok(None) }
-  let (lines, ids) = pkg_slices_intern(parts)
+  let (lines, ids) = pkg_intern_asks(ask_lists)
   qbe_pkg_slices_asked(gs, unit, lines)
   if u.recs_key != "" { pkg_pack_write(world, path, u, parts, lines, ids, ssa) }
   if drv_env_str(world, "PION_CAS_TRACE") == "1" {
@@ -345,18 +282,19 @@ fn pkg_unit_emit(
   stage_reqs~ : Option[(QbePkgGroups, Array[String]) -> Result[Unit, String]] = None,
   accept~ : Option[(String) -> Bool] = None,
 ) -> Result[(QbeEmitResult, Bool, Bool), String] {
-  let sliced = if try_slice && units is Some(u) {
-    pkg_emit_sliced(world, u, si, cache, sources, fn(s) { make(Some(s)) }, fn(ssa) { finish(ssa, true) })?
-  } else { None }
-  let whole = fn() -> Result[(QbeEmitResult, Bool), String] {
-    let r = make(None)?
-    let res = if finish_ssa { QbeEmitResult::{ ..r, ssa: finish(r.ssa, false) } } else { r }
-    Ok((res, match accept { Some(check) => check(res.ssa); None => true }))
-  }
-  let (res, ok, slice_miss) = match sliced {
-    Some(r) if accept is Some(check) && !check(r.ssa) => { let (w, wok) = whole()?; (w, wok, true) }
-    Some(r) => (r, true, false)
-    None => { let (w, wok) = whole()?; (w, wok, false) }
+  let (sliced, slice_miss) = if try_slice && units is Some(u) {
+    match pkg_emit_sliced(world, u, si, cache, sources, fn(s) { make(Some(s)) }, fn(ssa) { finish(ssa, true) })? {
+      Some(r) if accept is Some(check) && !check(r.ssa) => (None, true)
+      r => (r, false)
+    }
+  } else { (None, false) }
+  let (res, ok) = match sliced {
+    Some(r) => (r, true)
+    None => {
+      let r = make(None)?
+      let res = if finish_ssa { QbeEmitResult::{ ..r, ssa: finish(r.ssa, false) } } else { r }
+      (res, match accept { Some(check) => check(res.ssa); None => true })
+    }
   }
   if ok && groups is Some(gs) && si < count - 1 {
     match stage_reqs { Some(f) => f(gs, res.mono_requests)?; None => qbe_pkg_groups_request(gs, si, res.mono_requests) }

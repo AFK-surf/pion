@@ -30,8 +30,9 @@ pub fn pkg_check_rows(
 /// compile-time builtins, all of which are resolved at once.
 pub fn pkg_check_files(changed : Array[Bool], kept : Array[Array[String]]) -> Array[Bool] {
   let out : Array[Bool] = []
-  for fi in 0..changed.length() {
-    out.push(changed[fi] || str_arr_contains(kept[fi], "#embed") || str_arr_contains(kept[fi], "#mg B") || str_arr_contains(kept[fi], "#mg BD"))
+  for fi, ch in changed {
+    let r = kept[fi]
+    out.push(ch || str_arr_contains(r, "#embed") || str_arr_contains(r, "#mg B") || str_arr_contains(r, "#mg BD"))
   }
   out
 }
@@ -58,14 +59,9 @@ pub fn pkg_check_again(
 ) -> (CheckedPackage, Option[Array[Array[String]]]) {
   let checked = pkg_check_files(changed, kept)
   let edges = mg_rows_new(old=match stub { Some(s) => Some((s, changed)); None => None })
-  let cr = check_parsed_files_with_imports_selective(
-    name, files, imported, dep_aliases, dep_targets, true, checked, kept, mg_edges=Some(edges),
-  )
-  if cr.diagnostics.length() > 0 || !skipped_ok(files) || !fn_facts_selective_ok(cr.pkg, cr.tc, checked, kept) {
-    return (cr, None)
-  }
-  let rows = pkg_check_rows(cr.pkg, cr.tc, checked, kept, edges.by_file)
-  (cr, Some(rows))
+  let cr = check_parsed_files_with_imports_selective(name, files, imported, dep_aliases, dep_targets, true, checked, kept, mg_edges=Some(edges))
+  if cr.diagnostics.length() > 0 || !skipped_ok(files) || !fn_facts_selective_ok(cr.pkg, cr.tc, checked, kept) { return (cr, None) }
+  (cr, Some(pkg_check_rows(cr.pkg, cr.tc, checked, kept, edges.by_file)))
 }
 
 ///|
@@ -136,8 +132,7 @@ fn pkg_rest_skips(r : PkgRest, d : Decl) -> Bool {
     DFn(fd) => pkg_rest_skips_fn(r, fd)
     DExternFn(ed) if ed.has_body => pkg_rest_skips_span(r, ed.span)
     DImpl(id) => id.type_params.length() > 0
-    DConst(_) => true
-    DTrait(_) => true
+    DConst(_) | DTrait(_) => true
     _ => r.only is Some(_)
   }
 }
@@ -152,10 +147,7 @@ fn pkg_rest_skips_span(r : PkgRest, sp0 : Span) -> Bool {
 }
 
 ///|
-fn pkg_rest_skips_fn(r : PkgRest, fd : FnDecl) -> Bool {
-  if fd.type_params.length() > 0 { return true }
-  pkg_rest_skips_span(r, fd.span)
-}
+fn pkg_rest_skips_fn(r : PkgRest, fd : FnDecl) -> Bool { fd.type_params.length() > 0 || pkg_rest_skips_span(r, fd.span) }
 
 ///|
 /// Every body of the files `paths` is needed.
@@ -163,14 +155,7 @@ fn pkg_rest_need(r : PkgRest, paths : Array[String]) -> Unit {
   let now = Array::make(r.have.length(), false)
   let mut some = false
   for path in paths {
-    match r.index.get(path) {
-      Some(i) if !r.have[i] => {
-        r.have[i] = true
-        now[i] = true
-        some = true
-      }
-      _ => ()
-    }
+    if r.index.get(path) is Some(i) && !r.have[i] { r.have[i] = true; now[i] = true; some = true }
   }
   if some { pkg_rest_check(r, now) }
 }
@@ -178,29 +163,23 @@ fn pkg_rest_need(r : PkgRest, paths : Array[String]) -> Unit {
 ///|
 /// The body at `sp` is needed.
 fn pkg_rest_need_span(r : PkgRest, sp : Span) -> Unit {
-  match r.index.get(sp.file) {
-    Some(i) if !r.have[i] => {
-      let key = span_key(sp)
-      if r.done.contains(key) { return }
-      r.done.set(key, true)
-      let now = Array::make(r.have.length(), false)
-      now[i] = true
-      r.only = Some(sp)
-      r.met = false
-      pkg_rest_check(r, now)
-      r.only = None
-      if !r.met { pkg_rest_need(r, [sp.file]) }
-    }
-    _ => ()
+  if r.index.get(sp.file) is Some(i) && !r.have[i] {
+    let key = span_key(sp)
+    if r.done.contains(key) { return }
+    r.done.set(key, true)
+    let now = Array::make(r.have.length(), false)
+    now[i] = true
+    r.only = Some(sp)
+    r.met = false
+    pkg_rest_check(r, now)
+    r.only = None
+    if !r.met { pkg_rest_need(r, [sp.file]) }
   }
 }
 
 ///|
 /// The body of `fd` is needed.
-fn pkg_rest_need_fn(r : PkgRest, fd : FnDecl) -> Unit {
-  if fd.type_params.length() > 0 { return }
-  pkg_rest_need_span(r, fd.span)
-}
+fn pkg_rest_need_fn(r : PkgRest, fd : FnDecl) -> Unit { if fd.type_params.length() == 0 { pkg_rest_need_span(r, fd.span) } }
 
 ///|
 fn pkg_rest_check(r : PkgRest, now : Array[Bool]) -> Unit {
