@@ -1094,3 +1094,105 @@ test "ca_is_and_closure_null_release" {
   }
   assert_true(dead_m, "match guard is+&& else must release pattern binding")
 }
+
+///|
+fn ca_n3_helper() -> Int {
+  let f1 = fn() -> Int {
+    let mut x = 10
+    let g = fn() -> Unit { x = x + 5 }
+    g()
+    x
+  }
+  f1()
+}
+
+///|
+test "nested 3-level closures preserve boxed mutable captures (Rule W, Rule E1, shadow)" {
+  let f0_w = fn() -> Int {
+    let f1 = fn() -> Int {
+      let mut x = 10
+      let g = fn() -> Unit { x = x + 5 }
+      g()
+      x
+    }
+    f1()
+  }
+  assert_eq(f0_w(), 15)
+
+  let f0_e1 = fn() -> Int {
+    let f1 = fn() -> Int {
+      let mut x = 10
+      let g = fn() -> Int { x }
+      x = 20
+      g()
+    }
+    f1()
+  }
+  assert_eq(f0_e1(), 20)
+
+  let f0_shadow = fn() -> Int {
+    let mut x = 1
+    x = x + 2
+    let f1 = fn() -> Int {
+      let mut x = 10
+      let g = fn() -> Unit { x = x + 5 }
+      g()
+      x
+    }
+    x + f1()
+  }
+  assert_eq(f0_shadow(), 18)
+
+  let f0_inlined = fn() -> Int { ca_n3_helper() }
+  assert_eq(f0_inlined(), 15)
+
+  let src =
+    #|pub fn w() -> Int {
+    #|  let f0 = fn() -> Int {
+    #|    let f1 = fn() -> Int {
+    #|      let mut x = 10
+    #|      let g = fn() -> Unit { x = x + 5 }
+    #|      g()
+    #|      x
+    #|    }
+    #|    f1()
+    #|  }
+    #|  f0()
+    #|}
+    #|pub fn e1() -> Int {
+    #|  let f0 = fn() -> Int {
+    #|    let f1 = fn() -> Int {
+    #|      let mut x = 10
+    #|      let g = fn() -> Int { x }
+    #|      x = 20
+    #|      g()
+    #|    }
+    #|    f1()
+    #|  }
+    #|  f0()
+    #|}
+    #|pub fn shadow() -> Int {
+    #|  let f0 = fn() -> Int {
+    #|    let mut x = 1
+    #|    x = x + 2
+    #|    let f1 = fn() -> Int {
+    #|      let mut x = 10
+    #|      let g = fn() -> Unit { x = x + 5 }
+    #|      g()
+    #|      x
+    #|    }
+    #|    x + f1()
+    #|  }
+    #|  f0()
+    #|}
+  let cr = check_source_files_with_imports("can3", ["can3.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let dev_ssa = emit_qbe_package_multi(cr.pkg, cr.tc, false, false, []).ssa
+  let rel_ssa = emit_qbe_package_multi(cr.pkg, cr.tc, true, false, []).ssa
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  for pair in [("dev", dev_ssa), ("rel", rel_ssa), ("wasm", wasm_ssa)] {
+    let (label, ssa) = pair
+    assert_true(ssa.contains("pion_alloc"), label + " must allocate boxed cells for nested Rule W/E1 captures:\n" + ssa)
+  }
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+}
