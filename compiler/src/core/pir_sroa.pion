@@ -957,27 +957,32 @@ fn pir_get_agg_noescape_mask_in(
       if !tc_pir_checked_fn_contains(ctc, fd.span) {
         lg.pir_agg_noescape_cache.set(key, 0L); return 0L
       }
+      let mut base_mask : Int64 = 0L
       if body_size(fd) > PIR_LOWER_CACHE_MAX_AST_STMTS {
         let raw_mask = match g.unit_fn_effects.get(item) {
           Some(eff) => eff.agg_noescape_mask
           None => sig_feff_long_mask(lg, key, fd)
         }
-        let mask = pir_filter_feff_agg_mask(g, cpkg, finfo, raw_mask)
-        lg.pir_agg_noescape_cache.set(key, mask); return mask
+        base_mask = pir_filter_feff_agg_mask(g, cpkg, finfo, raw_mask)
+        let elig = sig_feff_agg_elig_mask(g, finfo)
+        if body_size(fd) > BORROW_OI_MAX_SUMMARY_NODES || (base_mask & elig) == elig {
+          lg.pir_agg_noescape_cache.set(key, base_mask); return base_mask
+        }
       }
       match pir_lower_fn_cached(lg, ctc, fd, finfo, key) {
         Some(lfn) => {
           visiting.push(key)
           let local_inc : Array[Bool] = [false]
           let ret_copy = qbe_ret_copy_mode(g, key, lfn.ret_ty)
-          let mut mask : Int64 = 0L
+          let mut mask : Int64 = base_mask
           let mut pi = 0
           while pi < lfn.params.length() && pi < 62 {
             let p = lfn.params[pi]
-            if !p.is_mut && (pir_ty_is_stack_agg_param(g, p.ty) || pir_is_mut_pod_struct_ty(g, p.ty)) {
+            let bit = 1L << pi.to_int64()
+            if (mask & bit) == 0L && !p.is_mut && (pir_ty_is_stack_agg_param(g, p.ty) || pir_is_mut_pod_struct_ty(g, p.ty)) {
               let body = pir_agg_param_body(g, lfn, p.name, ret_copy)
               if pir_agg_var_noescape_in_block(g, lg, body, p.name, depth, visiting, local_inc, ret_copy=ret_copy, self_key=key, self_pi=pi) {
-                mask = mask | (1L << pi.to_int64())
+                mask = mask | bit
               }
             }
             pi = pi + 1
@@ -986,7 +991,7 @@ fn pir_get_agg_noescape_mask_in(
           if local_inc[0] { incomplete[0] = true } else { lg.pir_agg_noescape_cache.set(key, mask) }
           mask
         }
-        None => { lg.pir_agg_noescape_cache.set(key, 0L); 0L }
+        None => { lg.pir_agg_noescape_cache.set(key, base_mask); base_mask }
       }
     }
     None => { lg.pir_agg_noescape_cache.set(key, 0L); 0L }
