@@ -11,6 +11,10 @@ if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   exit 1
 fi
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$ROOT_DIR/tests/e2e/lib.sh"
+if [ -n "${PION_CACHE_DIR:-}" ]; then
+  e2e_seed_ccver "$PION_CACHE_DIR"
+fi
 # Steps 1-6 (find, cp -r, rm -rf, hash, locks, IoError callers) are
 # `test "..." (w : World)` blocks in std/fs/e2e/app/main_test.pion.
 TESTS=$("$PIONC" test "$ROOT_DIR/std/fs/e2e/app" 2>&1) || {
@@ -25,7 +29,8 @@ printf '%s\n' "$TESTS" | tr -d '\r' | sed -n '/^test .*mapping.* ok$/s/^/[SUMMAR
 # a second filesystem; step 14 needs a named pipe server (Python on Windows).
 TMP_DIR=$(mktemp -d)
 SHM_DIR=""
-trap 'chmod -R u+w "$TMP_DIR" 2>/dev/null || true; rm -rf "$TMP_DIR"; [ -z "$SHM_DIR" ] || rm -rf "$SHM_DIR"' EXIT
+BENCH_PID=""
+trap 'if [ -n "$BENCH_PID" ]; then wait "$BENCH_PID" 2>/dev/null || true; fi; chmod -R u+w "$TMP_DIR" 2>/dev/null || true; rm -rf "$TMP_DIR"; [ -z "$SHM_DIR" ] || rm -rf "$SHM_DIR"' EXIT
 
 APP="$TMP_DIR/fs_e2e.exe"
 "$PIONC" build -o "$APP" "$ROOT_DIR/std/fs/e2e/app"
@@ -83,11 +88,15 @@ if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
   WIN_ROOT_M="${_mp%%"$_nl"*}"; WIN_TMP_M="${_mp#*"$_nl"}"
 fi
 
-# Native allocation profiling is supported on Linux and macOS.
+# Native allocation profiling is supported on Linux and macOS. It reads only
+# std/fs/e2e/app and writes $TMP_DIR/{lines,missing}.json, so overlap it with
+# steps 7-17 and join before exiting.
 if [ "$IS_WIN" = 0 ]; then
-  env -u PION_RT_LIB "$PIONC" bench --filter read_line --profile=alloc --sample-rate 1 --iters 1 --samples 1 --json \
-    "$ROOT_DIR/std/fs/e2e/app" > "$TMP_DIR/lines.json"
-  python3 -S - "$TMP_DIR/lines.json" <<'PYTHON'
+  (
+    set -eu
+    env -u PION_RT_LIB "$PIONC" bench --filter read_line --profile=alloc --sample-rate 1 --iters 1 --samples 1 --json \
+      "$ROOT_DIR/std/fs/e2e/app" > "$TMP_DIR/lines.json"
+    python3 -S - "$TMP_DIR/lines.json" <<'PYTHON'
 import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)["managed"]
@@ -97,9 +106,9 @@ with open(sys.argv[1]) as f:
 # (only Line::Text and Ok).
 assert m["alloc_count"] == 7 + 3 * 3 + 2 and m["inuse_count"] == 0, m
 PYTHON
-  env -u PION_RT_LIB "$PIONC" bench --filter missing_path --profile=alloc --sample-rate 1 --iters 1 --samples 1 --json \
-    "$ROOT_DIR/std/fs/e2e/app" > "$TMP_DIR/missing.json"
-  python3 -S - "$TMP_DIR/missing.json" <<'PYTHON'
+    env -u PION_RT_LIB "$PIONC" bench --filter missing_path --profile=alloc --sample-rate 1 --iters 1 --samples 1 --json \
+      "$ROOT_DIR/std/fs/e2e/app" > "$TMP_DIR/missing.json"
+    python3 -S - "$TMP_DIR/missing.json" <<'PYTHON'
 import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)["managed"]
@@ -107,6 +116,8 @@ with open(sys.argv[1]) as f:
 # static `Ok(false)`. No error, message or Metadata.
 assert m["alloc_count"] == 2 and m["inuse_count"] == 0, m
 PYTHON
+  ) > "$TMP_DIR/bench.log" 2>&1 &
+  BENCH_PID=$!
 fi
 
 W="$TMP_DIR/w"
@@ -747,5 +758,15 @@ for marker in (
 PY
 fi
 echo "[SUMMARY] std/fs e2e: a program without mappings: $WITH (lean without std/fs/shared_map.pion: $LEAN)"
+
+if [ -n "$BENCH_PID" ]; then
+  BENCH_RC=0
+  wait "$BENCH_PID" || BENCH_RC=$?
+  BENCH_PID=""
+  if [ "$BENCH_RC" -ne 0 ]; then
+    cat "$TMP_DIR/bench.log" >&2
+    fail "native allocation profiling failed (rc=$BENCH_RC)"
+  fi
+fi
 
 echo "[PASS] std/fs e2e (World tests: find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers; shell: copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO, a named pipe client on Windows, SQLite byte-range lock interoperability, shared mappings between Pion and C processes)"

@@ -27,7 +27,7 @@ pack_out() {
   case "$platform" in
     macos)
       required="pionc2 qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj"
-      optional="libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san no-crash-report"
+      optional="libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san no-crash-report ccver"
       ;;
     linux)
       required="pionc_linux qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj bench_load bench_measure"
@@ -111,6 +111,9 @@ self_test() {
       elif [ "$f" = "std-c-obj" ]; then
         mkdir -p "$d/std-c-obj/arm64"
         printf 'v1\n' > "$d/std-c-obj/arm64/manifest.tsv"
+      elif [ "$f" = "ccver" ]; then
+        mkdir -p "$d/ccver"
+        printf 'v2\n' > "$d/ccver/probe.txt"
       else
         printf 'data-%s\n' "$f" > "$d/$f"
       fi
@@ -131,6 +134,8 @@ self_test() {
         printf '%s\n' "$listing" | grep -qx 'out/qbe-build/arm64/isel.o' || { echo "FAIL (self-test $plat): missing out/qbe-build/arm64/isel.o" >&2; exit 1; }
       elif [ "$f" = "std-c-obj" ]; then
         printf '%s\n' "$listing" | grep -qx 'out/std-c-obj/arm64/manifest.tsv' || { echo "FAIL (self-test $plat): missing out/std-c-obj/arm64/manifest.tsv" >&2; exit 1; }
+      elif [ "$f" = "ccver" ]; then
+        printf '%s\n' "$listing" | grep -qx 'out/ccver/probe.txt' || { echo "FAIL (self-test $plat): missing out/ccver/probe.txt" >&2; exit 1; }
       else
         printf '%s\n' "$listing" | grep -qx "out/$f" || { echo "FAIL (self-test $plat): missing out/$f" >&2; exit 1; }
       fi
@@ -173,7 +178,7 @@ self_test() {
 
   check_platform macos \
     "pionc2 qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj" \
-    "libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san no-crash-report" \
+    "libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san no-crash-report ccver" \
     "stage1.ssa stage2.ssa stage3.ssa pionc0 pionc1 pionc3 test_rt_asan test_rt_asan.dSYM/dwarf"
 
   check_platform linux \

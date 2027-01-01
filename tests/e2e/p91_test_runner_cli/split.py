@@ -2,10 +2,30 @@
 import concurrent.futures
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def seed_ccver(cas_dir):
+    seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+    if os.environ.get("TOOLCHAINS") or not seed or not os.path.isdir(seed):
+        return
+    dst = Path(cas_dir) / "ccver"
+    if dst.exists():
+        return
+    files = [Path(seed) / n for n in os.listdir(seed)]
+    files = [p for p in files if p.is_file() and not p.is_symlink()]
+    if not files:
+        return
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+        for p in files:
+            shutil.copy2(p, dst / p.name)
+    except OSError:
+        pass
 
 LIB = """extern "C" fn c_system(cmd : Ptr) -> Int = "system"
 
@@ -63,7 +83,9 @@ int block(void) {
 compiler = sys.argv[1]
 with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
     temp = Path(temp)
-    env = dict(os.environ, PION_CACHE_DIR=str(temp / "cas"), SPLIT_DIR=str(temp), PION_TEST_SPLIT_AFTER_MS="20")
+    cas = temp / "cas"
+    seed_ccver(cas)
+    env = dict(os.environ, PION_CACHE_DIR=str(cas), SPLIT_DIR=str(temp), PION_TEST_SPLIT_AFTER_MS="20")
 
     def run(name, tests, *flags, c="", shell=(), extra_env=None):
         link = '[link]\nc_sources = ["slow.c"]\n' if c else ""
@@ -130,20 +152,32 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
     code, out = run("nostdin", [test("one", "true"), test("other", "true")], "--jobs", "4", shell=("sh", "-c", 'exec "$@" <&-', "sh"))
     assert code == 0 and "2 passed; 0 failed" in out and "isolated" not in out, out
     # Invalid PION_TEST_SPLIT_AFTER_MS values fall back cleanly to the 500 ms default.
+    # Build one shared package and run all four invalid env values concurrently against it.
+    fb_pkg = temp / "fb_pkg"
+    (fb_pkg / "src").mkdir(parents=True, exist_ok=True)
+    (fb_pkg / "pion.toml").write_text('[package]\nname = "fb_pkg"\nversion = "0.1.0"\n')
+    (fb_pkg / "src" / "lib.pion").write_text(LIB)
+    (fb_pkg / "src" / "lib_test.pion").write_text(
+        "".join([test("wait_fb", "read x < $FB_FIFO"), test("mid", "echo mid"), test("tell_fb", "echo go > $FB_FIFO")])
+    )
+    warm = subprocess.run([compiler, "test", "--no-run", str(fb_pkg)], env=env, capture_output=True, text=True, timeout=60)
+    assert warm.returncode == 0, warm.stdout + warm.stderr
+
     def check_fallback(idx_bad):
         idx, bad = idx_bad
-        fifo_name = f"fb_fifo_{idx}"
-        os.mkfifo(temp / fifo_name)
+        fifo_path = temp / f"fb_fifo_{idx}"
+        os.mkfifo(fifo_path)
+        run_env = {**env, "PION_TEST_SPLIT_AFTER_MS": bad, "FB_FIFO": str(fifo_path)}
         t0 = time.monotonic()
-        code, out = run(
-            f"fb_pkg_{idx}",
-            [wait(fifo_name), test("mid", "echo mid"), tell(fifo_name)],
-            "--jobs",
-            "4",
-            extra_env={"PION_TEST_SPLIT_AFTER_MS": bad},
+        r = subprocess.run(
+            [compiler, "test", "--no-test-cache", "--jobs", "4", str(fb_pkg)],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
         dt = time.monotonic() - t0
-        assert code == 0 and "3 passed; 0 failed" in out, (bad, code, out)
+        assert r.returncode == 0 and "3 passed; 0 failed" in r.stdout, (bad, r.returncode, r.stdout)
         assert dt >= 0.4, f"PION_TEST_SPLIT_AFTER_MS={bad!r} did not fall back to 500 ms (took {dt:.3f}s)"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:

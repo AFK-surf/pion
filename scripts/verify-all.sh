@@ -689,6 +689,42 @@ if [ "${PION_SKIP_BENCH:-0}" != "1" ]; then
 fi
 
 if [ "$MODE" = "bootstrap" ]; then
+  # Warm immutable compiler/linker probes (ccver/) once with the pre-bootstrap
+  # toolchain environment so out-macos.tar ships the exact keys --e2e-only reads.
+  if [ "$(uname -s)" = "Darwin" ] && [ -z "${TOOLCHAINS:-}" ] && [ -x "$PIONC2" ]; then
+    rm -rf "$OUT_DIR/ccver"
+    _va_boot_ccver_dir="$(mktemp -d "${TMPDIR:-/tmp}/pion_boot_ccver.XXXXXX")"
+    mkdir -p "$_va_boot_ccver_dir/pkg/src" "$_va_boot_ccver_dir/cas"
+    printf '[package]\nname = "ccseed"\nversion = "0.1.0"\n[link]\nc_sources = ["s.c"]\n' > "$_va_boot_ccver_dir/pkg/pion.toml"
+    printf 'int ccseed_val(void) { return 1; }\n' > "$_va_boot_ccver_dir/pkg/s.c"
+    printf 'extern "C" fn ccseed_val() -> Int = "ccseed_val"\npub fn main() -> Int { unsafe { ccseed_val() } }\n' > "$_va_boot_ccver_dir/pkg/src/main.pion"
+    if (
+      export PATH="$_ORIG_PATH"
+      if [ -z "$_ORIG_SDKROOT_SET" ]; then unset SDKROOT; else export SDKROOT="$_ORIG_SDKROOT"; fi
+      if [ -z "$_ORIG_CPATH_SET" ]; then unset CPATH; else export CPATH="$_ORIG_CPATH"; fi
+      if [ -z "$_ORIG_LIBPATH_SET" ]; then unset LIBRARY_PATH; else export LIBRARY_PATH="$_ORIG_LIBPATH"; fi
+      PION_CACHE_DIR="$_va_boot_ccver_dir/cas" "$PIONC2" build -o "$_va_boot_ccver_dir/bin" "$_va_boot_ccver_dir/pkg" >/dev/null 2>&1
+    ) && [ -d "$_va_boot_ccver_dir/cas/ccver" ]; then
+      _va_cv_stage="$OUT_DIR/ccver.tmp.$$"
+      rm -rf "$_va_cv_stage"
+      mkdir -p "$_va_cv_stage"
+      _va_cv_n=0
+      for _va_cf in "$_va_boot_ccver_dir/cas/ccver"/*; do
+        if [ -f "$_va_cf" ] && [ ! -L "$_va_cf" ]; then
+          if cp -f "$_va_cf" "$_va_cv_stage/" 2>/dev/null; then
+            _va_cv_n=$((_va_cv_n + 1))
+          fi
+        fi
+      done
+      if [ "$_va_cv_n" -gt 0 ]; then
+        mv "$_va_cv_stage" "$OUT_DIR/ccver"
+        echo "Warmed $OUT_DIR/ccver/ ($_va_cv_n file(s)) for macOS E2E shards"
+      else
+        rm -rf "$_va_cv_stage"
+      fi
+    fi
+    rm -rf "$_va_boot_ccver_dir"
+  fi
   echo "=== VERIFY-ALL BOOTSTRAP GATES PASSED ==="
   GATE_ELAPSED_S=$(( $(python3 -S -c 'import time; print(int(time.time()))') - T_GATE_START ))
   echo "verify-all.sh --bootstrap-only duration: ${GATE_ELAPSED_S}s"
@@ -762,13 +798,15 @@ fi
 _va_ccver_nonempty() {
   [ -n "${1:-}" ] && [ -d "$1" ] || return 1
   for _va_cf in "$1"/*; do
-    [ -f "$_va_cf" ] && return 0
+    [ -f "$_va_cf" ] && [ ! -L "$_va_cf" ] && return 0
   done
   return 1
 }
 if [ -z "${TOOLCHAINS:-}" ] && ! _va_ccver_nonempty "${PION_E2E_CCVER_SEED:-}"; then
   if [ -n "${PION_CACHE_DIR:-}" ] && _va_ccver_nonempty "$PION_CACHE_DIR/ccver"; then
     export PION_E2E_CCVER_SEED="$PION_CACHE_DIR/ccver"
+  elif _va_ccver_nonempty "$OUT_DIR/ccver"; then
+    export PION_E2E_CCVER_SEED="$OUT_DIR/ccver"
   elif [ -x "$PIONC2" ]; then
     _va_cs_dir="$RT_LOG_DIR/ccver_seed"
     mkdir -p "$_va_cs_dir/pkg/src" "$_va_cs_dir/cas"

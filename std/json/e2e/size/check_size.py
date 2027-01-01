@@ -25,6 +25,7 @@ PE and no `absent` list, so they would only be built).
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -74,7 +75,20 @@ def main():
     fails = []
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ)
-        env["PION_CACHE_DIR"] = os.path.join(tmp, "cas")
+        cas_dir = os.path.join(tmp, "cas")
+        env["PION_CACHE_DIR"] = cas_dir
+        seed = env.get("PION_E2E_CCVER_SEED", "")
+        if not env.get("TOOLCHAINS") and seed and os.path.isdir(seed):
+            dst = os.path.join(cas_dir, "ccver")
+            files = [os.path.join(seed, n) for n in os.listdir(seed)]
+            files = [p for p in files if os.path.isfile(p) and not os.path.islink(p)]
+            if files:
+                try:
+                    os.makedirs(dst, exist_ok=True)
+                    for p in files:
+                        shutil.copy2(p, os.path.join(dst, os.path.basename(p)))
+                except OSError:
+                    pass
         for prog, spec in budget["programs"].items():
             if only is not None and prog not in only:
                 continue

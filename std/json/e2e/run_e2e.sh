@@ -27,11 +27,14 @@ esac
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 E2E="$ROOT_DIR/std/json/e2e"
+. "$ROOT_DIR/tests/e2e/lib.sh"
 W=$(mktemp -d)
 SIZE_PID=""
 # The background size check (step 4) writes into $W: wait for it first.
 trap 'if [ -n "$SIZE_PID" ]; then wait "$SIZE_PID" 2>/dev/null || true; fi; chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"' EXIT
 export PION_CACHE_DIR="$W/cas"
+e2e_seed_ccver "$W/cas"
+e2e_seed_ccver "$W/cas_strict"
 
 fail() {
   echo "FAIL: std/json e2e: $*" >&2
@@ -1096,6 +1099,8 @@ EOF
   write_toml "${lib}app" "$lib"
   printf 'import "%s"\nimport "fmt"\n\npub fn main(world : World) -> Int {\n  io_println(world, %s)\n  0\n}\n' "$lib" "$3" > "$W/xp/${lib}app/src/main.pion"
   QW="$W/cas_$lib"
+  e2e_seed_ccver "$QW"
+  e2e_seed_ccver "$W/cas_${lib}_cold"
   OUT=$(PION_CACHE_DIR="$QW" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) || fail "$lib: first check: $OUT"
   swap_line "$W/xp/$lib/a.pion" 'import "fmt"' 'import "fmt" as f2'
   OUT=$(PION_CACHE_DIR="$QW" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) || fail "$lib: check after an alias rename: $OUT"
