@@ -29,6 +29,26 @@ fi
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pkg_units.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# Reuse pre-warmed ccver/ probes from the harness (or warm once standalone).
+_pu_ccver_nonempty() {
+  [ -n "${1:-}" ] && [ -d "$1" ] || return 1
+  for _pu_cf in "$1"/*; do
+    [ -f "$_pu_cf" ] && return 0
+  done
+  return 1
+}
+if [ -z "${TOOLCHAINS:-}" ] && ! _pu_ccver_nonempty "${PION_E2E_CCVER_SEED:-}"; then
+  _pu_cs="$TMP_DIR/ccver_seed"
+  mkdir -p "$_pu_cs/pkg/src" "$_pu_cs/cas"
+  printf '[package]\nname = "ccseed"\nversion = "0.1.0"\n[link]\nc_sources = ["s.c"]\n' > "$_pu_cs/pkg/pion.toml"
+  printf 'int ccseed_val(void) { return 1; }\n' > "$_pu_cs/pkg/s.c"
+  printf 'extern "C" fn ccseed_val() -> Int = "ccseed_val"\npub fn main() -> Int { unsafe { ccseed_val() } }\n' > "$_pu_cs/pkg/src/main.pion"
+  if PION_CACHE_DIR="$_pu_cs/cas" "$PIONC" build -o "$_pu_cs/bin" "$_pu_cs/pkg" >/dev/null 2>&1 && _pu_ccver_nonempty "$_pu_cs/cas/ccver"; then
+    export PION_E2E_CCVER_SEED="$_pu_cs/cas/ccver"
+  fi
+  rm -rf "$_pu_cs/pkg" "$_pu_cs/bin"
+fi
+
 export PION_NO_PROVENANCE=1 PION_CAS_TRACE=1
 mkdir "$TMP_DIR/units" "$TMP_DIR/errors" "$TMP_DIR/shadow" "$TMP_DIR/shadow_dyn" "$TMP_DIR/waves"
 python3 -SI "$HERE/errors.py" "$PIONC" "$TMP_DIR/errors" > "$TMP_DIR/errors.log" 2>&1 &

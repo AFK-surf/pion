@@ -685,6 +685,307 @@ _BAD_MNEM_B_RE = re.compile(
 _VEC_B_RE = re.compile(rb"%[yzk]")
 _EXTRA_TAB_B_RE = re.compile(rb"\t[^\n]*(?::\t|\t[^\n]*\t)")
 
+# Strict positive allowlist of plain baseline x86-64 and SSE/SSE2 mnemonics
+# that never arise from 0f 38 / 0f 3a / VEX (c4/c5) / EVEX (62) encodings.
+# Prefixes (lock/rep/repz/data16/fs/...) and ambiguous mnemonics (pextrw,
+# tzcnt, sahf, lahf, fisttpll, cpuid, xgetbv, (bad)) are intentionally excluded
+# so any symbol containing them falls back to full raw-byte objdump -d checking.
+_SAFE_BASELINE_MNEMS = frozenset({
+    "adc", "add", "addb", "addl", "addq", "addw", "addsd", "addss",
+    "and", "andb", "andl", "andq", "andw",
+    "bsf", "bsfl", "bsfq", "bsr", "bsrl", "bsrq", "bswap",
+    "bt", "btl", "btq", "btr", "btrl", "btrq", "bts", "btsl", "btsq",
+    "call", "callq", "cld", "cltd", "cltq", "cmc",
+    "cmova", "cmovae", "cmovb", "cmovbe", "cmove", "cmovg", "cmovge",
+    "cmovl", "cmovle", "cmovne", "cmovns", "cmovs",
+    "cmp", "cmpb", "cmpl", "cmpq", "cmpw", "cqto",
+    "cvtsd2ss", "cvtsi2sd", "cvtsi2ss", "cvtss2sd", "cvttsd2si", "cvttss2si",
+    "dec", "decl", "decq", "decw",
+    "div", "divb", "divl", "divq", "divw", "divsd", "divss",
+    "endbr64", "hlt",
+    "idiv", "idivb", "idivl", "idivq", "idivw",
+    "imul", "imull", "imulq", "imulw",
+    "inc", "incb", "incl", "incq", "incw", "int3",
+    "ja", "jae", "jb", "jbe", "je", "jg", "jge", "jl", "jle",
+    "jmp", "jmpq", "jne", "jno", "jnp", "jns", "jo", "jp", "js",
+    "lea", "leal", "leaq", "leave", "loop",
+    "mov", "movabs", "movaps", "movb", "movd", "movdqa", "movdqu", "movl",
+    "movq", "movsbl", "movsbq", "movsd", "movslq", "movss", "movswl", "movswq",
+    "movsxd", "movups", "movw", "movzbl", "movzbq", "movzwl", "movzwq",
+    "mul", "mulb", "mull", "mulq", "mulw", "mulsd", "mulss",
+    "neg", "negb", "negl", "negq", "negw",
+    "nop", "nopl", "nopw", "not", "notb", "notl", "notq", "notw",
+    "or", "orb", "orl", "orq", "orw",
+    "paddd", "pand", "pause", "pcmpeqb", "pmovmskb", "pop", "popq", "por",
+    "pshufd", "pslld", "psrld", "punpcklbw", "punpckldq", "punpcklqdq",
+    "punpcklwd", "push", "pushq", "pxor",
+    "ret", "retq", "rol", "roll", "rolq", "ror", "rorl", "rorq",
+    "sar", "sarl", "sarq", "sbb", "sbbl", "sbbq",
+    "seta", "setae", "setb", "setbe", "sete", "setg", "setge", "setl",
+    "setle", "setne", "setnp", "setp",
+    "shl", "shll", "shlq", "shr", "shrl", "shrq",
+    "std", "stos", "stosb", "stosl", "stosq",
+    "sub", "subb", "subl", "subq", "subw", "subsd", "subss",
+    "test", "testb", "testl", "testq", "testw",
+    "ucomisd", "ucomiss", "ud2",
+    "xchg", "xchgl", "xchgq",
+    "xor", "xorb", "xorl", "xorq", "xorw", "xorpd", "xorps",
+})
+
+
+def _build_byte_trie(words):
+    tree = {}
+    for w in words:
+        cur = tree
+        for c in w:
+            cur = cur.setdefault(c, {})
+        cur[None] = True
+
+    def emit(node):
+        if list(node.keys()) == [None]:
+            return b""
+        has_end = None in node
+        items = [re.escape(bytes([ch])) + emit(node[ch]) for ch in sorted(k for k in node if k is not None)]
+        inner = items[0] if len(items) == 1 else b"(?:" + b"|".join(items) + b")"
+        return (b"(?:" + inner + b")?") if has_end else inner
+
+    return emit(tree)
+
+
+_NON_SAFE_MNEM_B_RE = re.compile(
+    rb":\t(?!" + _build_byte_trie(sorted(w.encode("ascii") for w in _SAFE_BASELINE_MNEMS)) + rb"(?:[ \n#]|$))"
+)
+
+
+def _check_nsri_disassembly(
+    target_path,
+    raw,
+    ends=None,
+    allowlist_key=None,
+    jtbl_ranges=None,
+    jtbl_fn_ends=None,
+    redisassemble_fn=None,
+):
+    """Fast pass over `objdump -d --no-show-raw-insn` for single ELFs.
+
+    Returns `(errors, seen_members, insn_count)` when verified (including exact
+    raw-byte re-disassembly of the small subset of non-allowlisted / prefixed /
+    jump-table / SIMD symbols), or `None` to fall back to full `objdump -d`.
+    """
+    if not raw or len(raw) < 65536 or not raw.isascii() or b"\r" in raw:
+        return None
+    if raw.count(b"\t") != raw.count(b":\t"):
+        return None
+
+    hdr_starts = [0] if raw[0] not in (32, 10) else []
+    hdr_starts.extend(m.start() + 1 for m in _HDR_START_RE.finditer(raw))
+    hdr_starts.append(len(raw))
+    n_segs = len(hdr_starts) - 1
+
+    # Single C-level pass over the full buffer for non-safe mnemonics and vector regs.
+    hit_positions = sorted(
+        [m.start() for m in _NON_SAFE_MNEM_B_RE.finditer(raw)]
+        + [m.start() for m in _VEC_B_RE.finditer(raw)]
+    )
+    n_hits = len(hit_positions)
+    hi_idx = 0
+
+    key_path = target_path if allowlist_key is None else allowlist_key
+    cur_allow = allowlist_for(key_path)
+    cur_sym = ""
+    cur_sym_start = None
+    cur_allowed = False
+    cur_section = ""
+    saw_header = False
+    ranges = jtbl_ranges or []
+    n_ranges = len(ranges)
+    ri = 0
+    insn_count = 0
+    fallback_ranges = []
+
+    seg_meta = []
+    for si in range(n_segs):
+        seg_start = hdr_starts[si]
+        seg_end = hdr_starts[si + 1]
+        nl1 = raw.find(b"\n", seg_start, seg_end)
+        if nl1 < 0:
+            hdr_b = raw[seg_start:seg_end]
+            body_start = seg_end
+        else:
+            hdr_b = raw[seg_start:nl1]
+            body_start = nl1 + 1
+        sym_start_here = None
+        kind = None
+        val = None
+        if hdr_b:
+            sline = hdr_b.decode("ascii")
+            m_hdr = FILE_HDR_RE.match(sline)
+            if m_hdr:
+                kind, val = "hdr", (m_hdr.group(1), m_hdr.group(2))
+            else:
+                m_sec = SECTION_RE.match(sline)
+                if m_sec:
+                    kind, val = "sec", m_sec.group(1)
+                else:
+                    m_sym = SYMBOL_RE.match(sline)
+                    if m_sym:
+                        kind = "sym"
+                        sym_start_here = int(sline.split(None, 1)[0], 16)
+                        val = (m_sym.group(1), sym_start_here)
+                    else:
+                        return None
+        seg_meta.append((kind, val, body_start, seg_end))
+
+    errors = []
+    sec_ends = None
+    for si, (kind, val, body_start, seg_end) in enumerate(seg_meta):
+        if kind == "hdr":
+            obj_name, fmt = val
+            saw_header = True
+            if fmt != "elf64-x86-64":
+                errors.append(f"{obj_name}: expected elf64-x86-64, found {fmt}")
+            cur_sym = ""
+            cur_sym_start = None
+            cur_allowed = False
+            cur_section = ""
+            ri = 0
+        elif kind == "sec":
+            cur_section = val
+            cur_sym = ""
+            cur_sym_start = None
+            cur_allowed = False
+            ri = 0
+        elif kind == "sym":
+            cur_sym, cur_sym_start = val
+            cur_allowed = is_allowed_symbol(cur_sym, cur_allow)
+
+        if body_start >= seg_end:
+            continue
+        body = raw[body_start:seg_end].rstrip(b"\n")
+        if not body:
+            continue
+        if b"\t" not in body:
+            if body.strip():
+                return None
+            continue
+
+        while hi_idx < n_hits and hit_positions[hi_idx] < body_start:
+            hi_idx += 1
+        has_hit = hi_idx < n_hits and hit_positions[hi_idx] < seg_end
+
+        touches_jtbl = False
+        first_addr = None
+        last_addr = None
+        need_addrs = has_hit or cur_allowed or (n_ranges and cur_section == ".text" and ri < n_ranges)
+        if need_addrs:
+            end_pos = len(body)
+            last_line = body
+            while end_pos > 0:
+                prev_nl = body.rfind(b"\n", 0, end_pos)
+                cand = body[prev_nl + 1:end_pos]
+                if cand:
+                    last_line = cand
+                    break
+                end_pos = prev_nl
+            ft1 = body.find(b":\t")
+            lt1 = last_line.find(b":\t")
+            if ft1 < 0 or lt1 < 0:
+                return None
+            try:
+                first_addr = int(body[:ft1], 16)
+                last_addr = int(last_line[:lt1], 16)
+            except ValueError:
+                return None
+            if n_ranges and cur_section == ".text" and ri < n_ranges:
+                while ri < n_ranges and first_addr >= ranges[ri][1]:
+                    ri += 1
+                if ri < n_ranges and last_addr >= ranges[ri][0]:
+                    touches_jtbl = True
+
+        n_ct = body.count(b":\t")
+        n_nl = body.count(b"\n")
+        n_sp = (1 if body[0] == 32 else 0) + body.count(b"\n ")
+        clean_shape = (
+            n_ct == n_nl + 1
+            and n_sp == n_ct
+            and b"\t\n" not in body
+            and not body.endswith(b"\t")
+        )
+        if not clean_shape or has_hit or cur_allowed or touches_jtbl:
+            if cur_sym_start is None or not clean_shape:
+                return None
+            # Bound the raw re-disassembly range strictly past the last decoded byte.
+            stop_addr = None
+            if si + 1 < len(seg_meta) and seg_meta[si + 1][0] == "sym":
+                cand_stop = seg_meta[si + 1][1][1]
+                if last_addr is None or cand_stop > last_addr:
+                    stop_addr = cand_stop
+            if stop_addr is None and ends is not None:
+                cand_stop = ends.get((None, cur_sym.split("@", 1)[0], cur_sym_start))
+                if cand_stop is not None and (last_addr is None or cand_stop > last_addr):
+                    stop_addr = cand_stop
+            if stop_addr is None and cur_section:
+                if sec_ends is None:
+                    try:
+                        sec_ends = {
+                            sn: vaddr + sz
+                            for sn, (_st, _sf, vaddr, sz, _sb) in read_elf64_ro_alloc_sections(target_path).items()
+                        }
+                    except (OSError, RuntimeError):
+                        sec_ends = {}
+                cand_stop = sec_ends.get(cur_section)
+                if cand_stop is not None and (last_addr is None or cand_stop > last_addr):
+                    stop_addr = cand_stop
+            if stop_addr is None or stop_addr <= cur_sym_start:
+                return None
+            fallback_ranges.append((cur_sym_start, stop_addr))
+            if len(fallback_ranges) > 128:
+                return None
+            continue
+
+        insn_count += n_ct
+
+    if not saw_header:
+        return None
+    if fallback_ranges:
+        merged = []
+        for s_addr, e_addr in sorted(fallback_ranges):
+            if merged and s_addr <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e_addr))
+            else:
+                merged.append((s_addr, e_addr))
+        env = dict(os.environ, LC_ALL="C")
+        for s_addr, e_addr in merged:
+            res = subprocess.run(
+                [
+                    "objdump", "-d",
+                    f"--start-address={s_addr:#x}",
+                    f"--stop-address={e_addr:#x}",
+                    target_path,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            if res.returncode != 0:
+                detail = res.stderr.decode("utf-8", "replace").strip()
+                raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
+            r_errs, _, r_cnt = check_disassembly(
+                target_path,
+                res.stdout.decode("utf-8", "replace"),
+                ends=ends,
+                allowlist_key=allowlist_key,
+                jtbl_ranges=jtbl_ranges,
+                jtbl_fn_ends=jtbl_fn_ends,
+                redisassemble_fn=redisassemble_fn,
+            )
+            errors.extend(r_errs)
+            insn_count += r_cnt
+
+    if insn_count == 0:
+        errors.append(f"{target_path}: objdump disassembled zero instructions")
+    return errors, [], insn_count
+
 
 def check_disassembly_file(
     target_path,
@@ -697,16 +998,45 @@ def check_disassembly_file(
 ):
     """Run `objdump -d` via a binary pipe and scan clean symbol bodies with C-level regexes."""
     env = dict(os.environ, LC_ALL="C")
-    res = subprocess.run(
-        ["objdump", "-d", target_path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-    )
-    if res.returncode != 0:
-        detail = res.stderr.decode("utf-8", "replace").strip()
-        raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
-    raw = res.stdout
+    raw = None
+    if expected_members is None:
+        res = subprocess.run(
+            ["objdump", "-d", "--no-show-raw-insn", target_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
+        nsri_raw = res.stdout
+        if nsri_raw and nsri_raw.count(b"\t") == nsri_raw.count(b":\t"):
+            fast_res = _check_nsri_disassembly(
+                target_path,
+                nsri_raw,
+                ends=ends,
+                allowlist_key=allowlist_key,
+                jtbl_ranges=jtbl_ranges,
+                jtbl_fn_ends=jtbl_fn_ends,
+                redisassemble_fn=redisassemble_fn,
+            )
+            if fast_res is not None:
+                return fast_res
+        elif nsri_raw and len(nsri_raw) >= 65536 and nsri_raw.isascii() and b"\r" not in nsri_raw:
+            # Mocked objdump ignored --no-show-raw-insn and emitted raw bytes directly.
+            if nsri_raw.count(b" \t") > 0:
+                raw = nsri_raw
+    if raw is None:
+        res = subprocess.run(
+            ["objdump", "-d", target_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
+        raw = res.stdout
 
     if not raw or len(raw) < 65536 or not raw.isascii() or b"\r" in raw:
         return check_disassembly(
@@ -1918,6 +2248,61 @@ Disassembly of section .text:
             raise AssertionError(f"fast-path missed expected error for {label} ({sym}, want {want!r}): {s_got[0]}")
     if not any("high_addr_fn:" in e and "0xc5" in e for e in s_got[0]):
         raise AssertionError(f"fast-path missed unindented high-address line error: {s_got[0]}")
+
+    # --no-show-raw-insn fast path: clean baseline passes, unknown/vector/allowlisted
+    # symbols fall back to raw-byte objdump -d checking.
+    nsri_clean_lines = [
+        "nsri.elf:     file format elf64-x86-64",
+        "",
+        "Disassembly of section .text:",
+        "",
+        "0000000000001000 <ok_fn>:",
+        *[f"    {0x1000 + i * 3:x}:\tmov    %rsp,%rbp" for i in range(2500)],
+        "0000000000005000 <bad_gfni>:",
+        "    5000:\tgf2p8mulb %xmm1,%xmm0",
+        "    5005:\tret",
+        "0000000000005010 <bad_vec>:",
+        "    5010:\tmovups %ymm1,%xmm0",
+        "    5014:\tret",
+        "0000000000005020 <end_fn>:",
+        "    5020:\tret",
+        "",
+    ]
+    nsri_raw_mock = "\n".join([
+        "nsri.elf:     file format elf64-x86-64",
+        "Disassembly of section .text:",
+        "0000000000005000 <bad_gfni>:",
+        "    5000:\t66 0f 38 cf c1       \tgf2p8mulb %xmm1,%xmm0",
+        "    5005:\tc3                   \tret",
+        "0000000000005010 <bad_vec>:",
+        "    5010:\t0f 10 c1             \tmovups %ymm1,%xmm0",
+        "    5014:\tc3                   \tret",
+    ]) + "\n"
+    nsri_bytes = ("\n".join(nsri_clean_lines) + "\n").encode("ascii")
+    assert len(nsri_bytes) >= 65536
+    with tempfile.TemporaryDirectory() as td:
+        ns_data = os.path.join(td, "nsri.txt")
+        ns_raw = os.path.join(td, "raw.txt")
+        ns_od = os.path.join(td, "objdump")
+        with open(ns_data, "wb") as f:
+            f.write(nsri_bytes)
+        with open(ns_raw, "w") as f:
+            f.write(nsri_raw_mock)
+        with open(ns_od, "w") as f:
+            f.write(f"#!/bin/sh\ncase \" $* \" in *\" --no-show-raw-insn \"*) cat {ns_data!r} ;; *) cat {ns_raw!r} ;; esac\n")
+        os.chmod(ns_od, 0o755)
+        old_p = os.environ["PATH"]
+        os.environ["PATH"] = td + os.pathsep + old_p
+        try:
+            ns_errs, _, ns_cnt = check_disassembly_file(
+                "nsri.elf",
+                ends={(None, "bad_gfni", 0x5000): 0x5010, (None, "bad_vec", 0x5010): 0x5020, (None, "end_fn", 0x5020): 0x5021},
+            )
+        finally:
+            os.environ["PATH"] = old_p
+    assert ns_cnt == 2505, f"nsri insn_count mismatch: {ns_cnt}"
+    assert any("bad_gfni:" in e and "0f 38" in e for e in ns_errs), ns_errs
+    assert any("bad_vec:" in e and "vector/mask register" in e for e in ns_errs), ns_errs
 
     print("check-x86-64-baseline.py --self-test: PASS")
 

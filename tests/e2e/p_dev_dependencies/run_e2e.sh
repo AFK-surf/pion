@@ -28,6 +28,7 @@ set -eu
 # This suite counts links, test-binary runs, batches and CAS files: run every
 # test (the `testres/` cache would serve unchanged pure passes without them).
 export PION_NO_TEST_CACHE=1
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -41,6 +42,7 @@ trap 'rm -rf "$TMP"' EXIT
 export PION_CACHE_DIR="$TMP/cas"
 export PION_REGISTRY=off
 mkdir -p "$PION_CACHE_DIR"
+e2e_seed_ccver "$PION_CACHE_DIR"
 G="git -c user.name=pion-e2e -c user.email=e2e@pion.invalid -c init.defaultBranch=main -c commit.gpgsign=false -c tag.gpgsign=false"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -437,6 +439,8 @@ RW="$TMP/reuse_ws"
 RCAS="$TMP/reuse_cas"
 RCOLD="$TMP/reuse_cold"
 mkdir -p "$RW/dev_trans/src" "$RW/dev_dep/src" "$RW/base_lib/src" "$RW/big_pkg/src" "$RW/big_pkg2/src" "$RW/big_app/src" "$RCAS" "$RCOLD"
+e2e_seed_ccver "$RCAS"
+e2e_seed_ccver "$RCOLD"
 printf '[package]\nname = "dev_trans"\nversion = "0.1.0"\n' > "$RW/dev_trans/pion.toml"
 printf 'pub fn trans_val() -> Int {\n  7\n}\n' > "$RW/dev_trans/src/lib.pion"
 printf '[package]\nname = "dev_dep"\nversion = "0.1.0"\n\n[dependencies]\ndev_trans = { path = "../dev_trans" }\n' > "$RW/dev_dep/pion.toml"

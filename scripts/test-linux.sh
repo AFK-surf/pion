@@ -329,6 +329,35 @@ case "$LINUX_ARCH_LABEL" in
 esac
 MULTIARCH_LIB_DIR="/usr/lib/${UNAME_M}-linux-gnu"
 
+# Warm immutable compiler/linker probes (`ccver/`) once per run so core-test.sh
+# and isolated E2E caches skip redundant cold `cc --version` / `-dumpmachine` probes.
+# Defined before the MODE branch so --e2e-only can invoke it too.
+_tl_ccver_nonempty() {
+  [ -n "${1:-}" ] && [ -d "$1" ] || return 1
+  for _tl_cf in "$1"/*; do
+    [ -f "$_tl_cf" ] && return 0
+  done
+  return 1
+}
+_tl_ensure_ccver_seed() {
+  [ -z "${TOOLCHAINS:-}" ] || return 0
+  ! _tl_ccver_nonempty "${PION_E2E_CCVER_SEED:-}" || return 0
+  if [ -n "${PION_CACHE_DIR:-}" ] && _tl_ccver_nonempty "$PION_CACHE_DIR/ccver"; then
+    export PION_E2E_CCVER_SEED="$PION_CACHE_DIR/ccver"
+    return 0
+  fi
+  [ -x "$PIONC" ] || return 0
+  _tl_cs_dir="$TMP_DIR/ccver_seed"
+  mkdir -p "$_tl_cs_dir/pkg/src" "$_tl_cs_dir/cas"
+  printf '[package]\nname = "ccseed"\nversion = "0.1.0"\n[link]\nc_sources = ["s.c"]\n' > "$_tl_cs_dir/pkg/pion.toml"
+  printf 'int ccseed_val(void) { return 1; }\n' > "$_tl_cs_dir/pkg/s.c"
+  printf 'extern "C" fn ccseed_val() -> Int = "ccseed_val"\npub fn main() -> Int { unsafe { ccseed_val() } }\n' > "$_tl_cs_dir/pkg/src/main.pion"
+  if PATH="$ORIG_PATH" PION_CACHE_DIR="$_tl_cs_dir/cas" "$PIONC" build -o "$_tl_cs_dir/bin" "$_tl_cs_dir/pkg" >/dev/null 2>&1 && _tl_ccver_nonempty "$_tl_cs_dir/cas/ccver"; then
+    export PION_E2E_CCVER_SEED="$_tl_cs_dir/cas/ccver"
+  fi
+  rm -rf "$_tl_cs_dir/pkg" "$_tl_cs_dir/bin"
+}
+
 if [ "$MODE" != "e2e" ]; then
 echo "=== [1/6] Linux ${LINUX_ARCH_LABEL} Environment & QBE (${LINUX_TARGET}) Build ==="
 uname -a
@@ -1178,6 +1207,7 @@ if [ "$MODE" = "bootstrap" ]; then
   exit 0
 fi
 if [ "$MODE" = "full" ]; then
+  _tl_ensure_ccver_seed
   # Wave K1-A (p98) is the longest E2E suite (two >65,279-section COFF big-obj
   # assemblies when mingw-w64 is installed). It is independent of everything below
   # (own mktemp -d + CAS, nothing written to the tree), so it starts now, overlaps
@@ -1224,6 +1254,7 @@ else
     chmod +x "$TMP_DIR/noas/as"
     export PATH="$TMP_DIR/noas:$PATH"
   fi
+  _tl_ensure_ccver_seed
 fi
 
 # In split CI (--e2e-only), linux-x86_64-bootstrap already ran every section of

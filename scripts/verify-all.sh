@@ -757,6 +757,30 @@ if [ "$(uname -s)" = "Darwin" ]; then
     export PATH="$_xc_bin:$PATH"
   fi
 fi
+# Warm immutable compiler/linker probes (`ccver/`) once per shard so isolated
+# E2E caches and core-test.sh skip redundant cold `cc --version`/libSystem probes.
+_va_ccver_nonempty() {
+  [ -n "${1:-}" ] && [ -d "$1" ] || return 1
+  for _va_cf in "$1"/*; do
+    [ -f "$_va_cf" ] && return 0
+  done
+  return 1
+}
+if [ -z "${TOOLCHAINS:-}" ] && ! _va_ccver_nonempty "${PION_E2E_CCVER_SEED:-}"; then
+  if [ -n "${PION_CACHE_DIR:-}" ] && _va_ccver_nonempty "$PION_CACHE_DIR/ccver"; then
+    export PION_E2E_CCVER_SEED="$PION_CACHE_DIR/ccver"
+  elif [ -x "$PIONC2" ]; then
+    _va_cs_dir="$RT_LOG_DIR/ccver_seed"
+    mkdir -p "$_va_cs_dir/pkg/src" "$_va_cs_dir/cas"
+    printf '[package]\nname = "ccseed"\nversion = "0.1.0"\n[link]\nc_sources = ["s.c"]\n' > "$_va_cs_dir/pkg/pion.toml"
+    printf 'int ccseed_val(void) { return 1; }\n' > "$_va_cs_dir/pkg/s.c"
+    printf 'extern "C" fn ccseed_val() -> Int = "ccseed_val"\npub fn main() -> Int { unsafe { ccseed_val() } }\n' > "$_va_cs_dir/pkg/src/main.pion"
+    if PION_CACHE_DIR="$_va_cs_dir/cas" "$PIONC2" build -o "$_va_cs_dir/bin" "$_va_cs_dir/pkg" >/dev/null 2>&1 && _va_ccver_nonempty "$_va_cs_dir/cas/ccver"; then
+      export PION_E2E_CCVER_SEED="$_va_cs_dir/cas/ccver"
+    fi
+    rm -rf "$_va_cs_dir/pkg" "$_va_cs_dir/bin"
+  fi
+fi
 # Independent test groups, E2E suites, dogfood apps and flagship TLS/SQLite tests
 # (each in its own mktemp -d + CAS, ephemeral ports, nothing written to the source
 # tree or out/) run concurrently; see scripts/run-e2e-parallel.sh.

@@ -6,6 +6,7 @@ process that makes a unit of the second wave has to know what the kept units of
 the first asked for too, which it reads from files the main process writes."""
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -40,8 +41,33 @@ def write(path, text):
         f.write(text)
 
 
+def _seed_ccver(cache_dir):
+    if os.environ.get("TOOLCHAINS"):
+        return
+    seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+    if not seed or not os.path.isdir(seed):
+        return
+    dst = os.path.join(cache_dir, "ccver")
+    if os.path.exists(dst):
+        return
+    try:
+        os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(seed):
+            sp = os.path.join(seed, name)
+            dp = os.path.join(dst, name)
+            if not os.path.isfile(sp) or os.path.islink(sp) or os.path.exists(dp):
+                continue
+            tmp = dp + f".tmp.{os.getpid()}"
+            shutil.copyfile(sp, tmp)
+            os.replace(tmp, dp)
+    except OSError:
+        pass
+
+
 def build(cache, jobs):
-    env = dict(os.environ, PION_NO_PROVENANCE="1", PION_CAS_TRACE="1", PION_CACHE_DIR=os.path.join(TMP, cache))
+    cache_dir = os.path.join(TMP, cache)
+    _seed_ccver(cache_dir)
+    env = dict(os.environ, PION_NO_PROVENANCE="1", PION_CAS_TRACE="1", PION_CACHE_DIR=cache_dir)
     out = os.path.join(TMP, cache + "_out")
     done = subprocess.run([PIONC, "build", "--release", "--jobs", str(jobs), "-o", out, "app"],
                           cwd=TMP, env=env, capture_output=True, text=True)

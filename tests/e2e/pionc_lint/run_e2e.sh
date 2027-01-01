@@ -22,6 +22,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
+e2e_seed_ccver "$PION_CACHE_DIR"
 
 file_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -1540,6 +1541,8 @@ test "poller" (w : World) {
   }
 }
 EOF
+mkdir -p "$TMP_DIR/da_cross_cache"
+e2e_seed_ccver "$TMP_DIR/da_cross_cache"
 python3 -S - "$PIONC" "$DA_X" "$TMP_DIR/da_cross_cache" <<'PYEOF'
 import json, os, subprocess, sys
 pionc, root, cache = sys.argv[1:]

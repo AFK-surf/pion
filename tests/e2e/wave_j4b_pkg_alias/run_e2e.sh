@@ -16,6 +16,7 @@ trap 'rm -rf "$BASE_TMP"' EXIT
 
 CAS_DIR="$TMP_DIR/cas"
 mkdir -p "$CAS_DIR"
+e2e_seed_ccver "$CAS_DIR"
 export PION_CACHE_DIR="$CAS_DIR"
 
 HAVE_NODE=0
@@ -148,6 +149,7 @@ run_groups() {
 monorepo_cases() {
   CAS_DIR="$TMP_DIR/cas"
   mkdir -p "$CAS_DIR"
+  e2e_seed_ccver "$CAS_DIR"
   export PION_CACHE_DIR="$CAS_DIR"
   WASM_BATCH_TSV="$TMP_DIR/wb.tsv"
   : > "$WASM_BATCH_TSV"
@@ -293,6 +295,7 @@ EOF
 mkdir -p "$TMP_DIR/sym_cas_real"
 ln -s "$TMP_DIR/sym_cas_real" "$TMP_DIR/sym_cas_link"
 COLD_SYM_CAS="$TMP_DIR/sym_cas_link/fresh_cold_cas"
+e2e_seed_ccver "$COLD_SYM_CAS"
 PION_CACHE_DIR="$COLD_SYM_CAS" "$PIONC" check --json "$WS_TERN" | grep -q '"ok":true'
 PION_CACHE_DIR="$COLD_SYM_CAS" "$PIONC" test "$WS_TERN" >/dev/null
 PION_CACHE_DIR="$COLD_SYM_CAS" "$PIONC" test "$WS_TERN/packages/tern_daemon" >/dev/null
@@ -1456,6 +1459,7 @@ flush_wasm_batch
 git_and_lock_cases() {
   CAS_DIR="$TMP_DIR/cas"
   mkdir -p "$CAS_DIR"
+  e2e_seed_ccver "$CAS_DIR"
   export PION_CACHE_DIR="$CAS_DIR"
   WASM_BATCH_TSV="$TMP_DIR/wb.tsv"
   : > "$WASM_BATCH_TSV"
@@ -2536,6 +2540,7 @@ echo "20. Legacy writable git checkout repair & symlink fail-closed guard (check
 alias_lean_dup_cases() {
   CAS_DIR="$TMP_DIR/cas"
   mkdir -p "$CAS_DIR"
+  e2e_seed_ccver "$CAS_DIR"
   export PION_CACHE_DIR="$CAS_DIR"
   WASM_BATCH_TSV="$TMP_DIR/wb.tsv"
   : > "$WASM_BATCH_TSV"

@@ -20,6 +20,7 @@
 # checksum); the gate pionc there must carry a semantic id.
 # Usage: sh tests/e2e/cas_semantic_fp/run_e2e.sh <pionc>
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -64,6 +65,7 @@ cas_copy_tree() {
 T="$TMP_DIR/tc"
 mkdir -p "$T"
 export PION_CACHE_DIR="$TMP_DIR/cas"
+e2e_seed_ccver "$PION_CACHE_DIR"
 
 "$PIONC" doctor --json > "$T/doctor.json"
 eval "$(python3 -S - "$T/doctor.json" <<'PY'
@@ -109,6 +111,7 @@ if [ -f "$CLI_RT" ] && [ -d "$ROOT_DIR/compiler/src/cli" ] && command -v cc >/de
   SELF_OK=1
   (
     cd "$ROOT_DIR"
+    e2e_seed_ccver "$TMP_DIR/cas_self"
     PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
       "$PIONC" build -o "$T/pionc_k" compiler/src/core compiler/src/cli
   ) > "$TMP_DIR/self_k.log" 2>&1 &
@@ -223,6 +226,7 @@ sys.exit(0 if ok else 1)' "$TMP_DIR/out_$1/solo.diag.json" "$2" ||
 # C (different compiler link id) misses every front key and shares nothing with A/B:
 # run it in its own CAS overlapping A and B.
 mkdir -p "$TMP_DIR/cas_c"
+e2e_seed_ccver "$TMP_DIR/cas_c"
 (
   export PION_CACHE_DIR="$TMP_DIR/cas_c"
   run C "$T/pionc_c" "$QBE" "$RT"

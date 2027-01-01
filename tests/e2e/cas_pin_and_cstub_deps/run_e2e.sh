@@ -118,6 +118,7 @@ EOF
 
 CAS_A="$TMP_DIR/cas_a"
 mkdir -p "$CAS_A"
+e2e_seed_ccver "$CAS_A"
 
 # Cold test under PION_CACHE_MAX_KB=1 (1024 B budget)
 PION_CACHE_DIR="$CAS_A" PION_CACHE_MAX_KB=1 "$PIONC" test --jobs 4 --json "$WS_A" > "$TMP_DIR/a_cold.json"
@@ -217,6 +218,7 @@ EOF
 
 CAS_B="$TMP_DIR/cas_b"
 mkdir -p "$CAS_B"
+e2e_seed_ccver "$CAS_B"
 
 # 1) Cold build -> MISS, outputs 100
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_B" "$PIONC" build -o "$TMP_DIR/b_bin1" "$WS_B/pkg" 2>"$TMP_DIR/b_build1.trace"
@@ -265,6 +267,7 @@ PYEOF
 # Also verify `pionc build` picks up 200 (now HIT from test's published cstub, or fresh MISS in separate CAS)
 CAS_B_BUILD="$TMP_DIR/cas_b_build"
 mkdir -p "$CAS_B_BUILD"
+e2e_seed_ccver "$CAS_B_BUILD"
 wf > "$WS_B/native/win_compat.h" <<'EOF'
 #define COMPAT_VAL 100
 EOF
@@ -318,6 +321,7 @@ chmod +x "$MOCK_CC"
 
 CAS_VER="$TMP_DIR/cas_ver"
 mkdir -p "$CAS_VER"
+e2e_seed_ccver "$CAS_VER"
 
 REAL_CC_BIN="$REAL_CC_ABS" MOCK_CC_VER="1.0" CC="$MOCK_CC" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_VER" "$PIONC" build -o "$TMP_DIR/b_ver1" "$WS_B/pkg" 2>"$TMP_DIR/ver1.trace"
@@ -402,6 +406,7 @@ EOF
 
 CAS_C="$TMP_DIR/cas_c"
 mkdir -p "$CAS_C"
+e2e_seed_ccver "$CAS_C"
 
 # Cold build & cold test populate CAS_C
 PION_CACHE_DIR="$CAS_C" "$PIONC" build -o "$TMP_DIR/c_bin1" "$WS_C/app"
@@ -443,6 +448,7 @@ echo "(C) cross-runner mtime perturbation (sources + headers + external .a + CAS
 # ============================================================================
 CAS_D="$TMP_DIR/cas_d"
 mkdir -p "$CAS_D/pins"
+e2e_seed_ccver "$CAS_D"
 
 # Populate CAS_D with WS_C (dep + app)
 PION_CACHE_DIR="$CAS_D" "$PIONC" test --jobs 2 --json "$WS_C" > /dev/null
@@ -564,6 +570,7 @@ EOF
 
 CAS_E="$TMP_DIR/cas_e"
 mkdir -p "$CAS_E"
+e2e_seed_ccver "$CAS_E"
 PION_TRACE_CAS=1 PION_CACHE_DIR="$CAS_E" PION_CACHE_MAX_KB=1 "$PIONC" build --target wasm32 "$WS_E/app_w" 2>"$TMP_DIR/e1.trace"
 WASM_OUT1="$(ls "$CAS_E/bin/"wasm_*.wasm 2>/dev/null | head -n 1 || true)"
 [ -n "$WASM_OUT1" ] && [ -s "$WASM_OUT1" ] || fail "Scenario E run 1 evicted or missed wasm binary in $CAS_E/bin"
@@ -651,6 +658,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { shadow_val() }.to_st
 EOF
 CAS_G="$TMP_DIR/cas_g"
 mkdir -p "$CAS_G"
+e2e_seed_ccver "$CAS_G"
 PION_CACHE_DIR="$CAS_G" "$PIONC" build -o "$TMP_DIR/g1_bin1" "$WS_G/pkg"
 [ "$("$TMP_DIR/g1_bin1")" = "10" ] || fail "Scenario G1 cold expected 10"
 # Add shadowing header in higher-priority -I../inc_first
@@ -687,6 +695,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { u8_val() }.to_string
 EOF
 CAS_U8="$TMP_DIR/cas_u8"
 mkdir -p "$CAS_U8"
+e2e_seed_ccver "$CAS_U8"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_U8" "$PIONC" build -o "$TMP_DIR/u8_bin1" "$WS_U8/pkg" 2>"$TMP_DIR/u8_1.trace"
 [ "$("$TMP_DIR/u8_bin1")" = "101" ] || fail "Scenario G2 cold expected 101"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_U8" "$PIONC" build -o "$TMP_DIR/u8_bin2" "$WS_U8/pkg" 2>"$TMP_DIR/u8_2.trace"
@@ -745,6 +754,7 @@ chmod +x "$RACY_CC"
 
 CAS_RACY="$TMP_DIR/cas_racy"
 mkdir -p "$CAS_RACY"
+e2e_seed_ccver "$CAS_RACY"
 REAL_CC_BIN="$REAL_CC_ABS" INJECT_RACE=1 RACY_HDR="$WS_RACY/pkg/racy.h" CC="$RACY_CC" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_RACY" "$PIONC" build -o "$TMP_DIR/racy_bin1" "$WS_RACY/pkg" 2>"$TMP_DIR/racy1.trace"
 [ "$("$TMP_DIR/racy_bin1")" = "10" ] || fail "Scenario G3 racy run 1 expected 10"
@@ -787,6 +797,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { nested_val() }.to_st
 EOF
 CAS_H="$TMP_DIR/cas_h"
 mkdir -p "$CAS_H"
+e2e_seed_ccver "$CAS_H"
 PION_CACHE_DIR="$CAS_H" "$PIONC" build -o "$TMP_DIR/h_bin1" "$WS_H/pkg"
 [ "$("$TMP_DIR/h_bin1")" = "11" ] || fail "Scenario H cold expected 11"
 # Introduce shadowing header at higher-priority parent `-I../inc/nested.h`
@@ -858,6 +869,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { sym_val() }.to_strin
 EOF
 CAS_I="$TMP_DIR/cas_i"
 mkdir -p "$CAS_I"
+e2e_seed_ccver "$CAS_I"
 PION_CACHE_DIR="$CAS_I" "$PIONC" build -o "$TMP_DIR/i_bin1" "$WS_I/pkg"
 [ "$("$TMP_DIR/i_bin1")" = "31" ] || fail "Scenario I cold expected 31"
 # Retarget symlink inc/h.h -> v2.h while keeping v1.h completely untouched
@@ -918,6 +930,7 @@ chmod +x "$RACY_RENAME_CC"
 
 CAS_J="$TMP_DIR/cas_j"
 mkdir -p "$CAS_J"
+e2e_seed_ccver "$CAS_J"
 REAL_CC_BIN="$REAL_CC_ABS" INJECT_RENAME=1 RENAME_HDR="$WS_J/pkg/hdr.h" CC="$RACY_RENAME_CC" \
   PION_CACHE_DIR="$CAS_J" "$PIONC" build -o "$TMP_DIR/j_bin1" "$WS_J/pkg"
 [ "$("$TMP_DIR/j_bin1")" = "100" ] || fail "Scenario J run 1 expected 100"
@@ -963,6 +976,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { k1_val() }.to_string
 EOF
 CAS_K1="$TMP_DIR/cas_k1"
 mkdir -p "$CAS_K1"
+e2e_seed_ccver "$CAS_K1"
 PION_CACHE_DIR="$CAS_K1" "$PIONC" build -o "$TMP_DIR/k1_bin1" "$WS_K1/pkg"
 [ "$("$TMP_DIR/k1_bin1")" = "17" ] || fail "Scenario K1 cold expected 17"
 # K2: Truncate the .deps manifest -> MUST MISS and self-heal!
@@ -1017,6 +1031,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { k3_val() }.to_string
 EOF
 CAS_K3="$TMP_DIR/cas_k3"
 mkdir -p "$CAS_K3"
+e2e_seed_ccver "$CAS_K3"
 PION_CACHE_DIR="$CAS_K3" "$PIONC" build -o "$TMP_DIR/k3_bin1" "$WS_K3/pkg"
 [ "$("$TMP_DIR/k3_bin1")" = "101" ] || fail "Scenario K3 cold expected 101"
 # Retarget sym_dir -> d2/sub while d1/target.h remains untouched
@@ -1061,6 +1076,7 @@ EOF
 chmod +x "$SIBLING_TMP_CC"
 CAS_M4="$TMP_DIR/cas_m4"
 mkdir -p "$CAS_M4"
+e2e_seed_ccver "$CAS_M4"
 TMPDIR="$CUSTOM_TMP" REAL_CC_BIN="$REAL_CC_ABS" TOUCH_TMPDIR=1 CC="$SIBLING_TMP_CC" \
   PION_CACHE_DIR="$CAS_M4" "$PIONC" build -o "$TMP_DIR/m4_bin1" "$WS_M4/pkg"
 [ "$("$TMP_DIR/m4_bin1")" = "88" ] || fail "Scenario M4 cold expected 88"
@@ -1075,6 +1091,7 @@ echo "(M4) active sibling creation in \$TMPDIR does not trigger false racy-skip 
 # $PION_CACHE_DIR/obj makes it racy, causing 100% warm MISS and obj/ bloat).
 CAS_M5="$TMP_DIR/cas_m5"
 mkdir -p "$CAS_M5/obj"
+e2e_seed_ccver "$CAS_M5"
 cp "$RT_LIB_SRC" "$CAS_M5/obj/libpionrt_sim.a"
 
 PION_RT_LIB="$CAS_M5/obj/libpionrt_sim.a" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M5" \
@@ -1132,6 +1149,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { l1_val() }.to_string
 EOF
 CAS_L1="$TMP_DIR/cas_l1"
 mkdir -p "$CAS_L1"
+e2e_seed_ccver "$CAS_L1"
 PION_CACHE_DIR="$CAS_L1" "$PIONC" build -o "$TMP_DIR/l1_bin1" "$WS_L1/pkg"
 [ "$("$TMP_DIR/l1_bin1")" = "42" ] || fail "Scenario L1 cold expected 42"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_L1" "$PIONC" build -o "$TMP_DIR/l1_bin2" "$WS_L1/pkg" 2>"$TMP_DIR/l1_hot.trace"
@@ -1167,6 +1185,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { l2_val() }.to_string
 EOF
 CAS_L2="$TMP_DIR/cas_l2"
 mkdir -p "$CAS_L2"
+e2e_seed_ccver "$CAS_L2"
 PION_CACHE_DIR="$CAS_L2" "$PIONC" build -o "$TMP_DIR/l2_bin1" "$WS_L2/pkg"
 [ "$("$TMP_DIR/l2_bin1")" = "50" ] || fail "Scenario L2 cold expected 50"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_L2" "$PIONC" build -o "$TMP_DIR/l2_bin2" "$WS_L2/pkg" 2>"$TMP_DIR/l2_hot.trace"
@@ -1229,6 +1248,7 @@ chmod +x "$RACY_SYMLINK_CC"
 
 CAS_L3="$TMP_DIR/cas_l3"
 mkdir -p "$CAS_L3"
+e2e_seed_ccver "$CAS_L3"
 REAL_CC_BIN="$REAL_CC_ABS" INJECT_SWAP=1 SWAP_LINK="$WS_L3/pkg/inc_link" SWAP_TARGET="$WS_L3/dir_v2" CC="$RACY_SYMLINK_CC" \
   PION_CACHE_DIR="$CAS_L3" "$PIONC" build -o "$TMP_DIR/l3_bin1" "$WS_L3/pkg"
 [ "$("$TMP_DIR/l3_bin1")" = "111" ] || fail "Scenario L3 run 1 expected 111"
@@ -1250,6 +1270,7 @@ pub fn add_one(x : Int) -> Int { x + 1 }
 EOF
 CAS_M1="$TMP_DIR/cas_m1"
 mkdir -p "$CAS_M1"
+e2e_seed_ccver "$CAS_M1"
 PION_CACHE_DIR="$CAS_M1" PION_CACHE_MAX_KB=1 "$PIONC" build "$TMP_DIR/nomain_lib.pion"
 M1_OBJ="$(ls "$CAS_M1/obj/"*.o 2>/dev/null | head -n 1 || true)"
 [ -n "$M1_OBJ" ] && [ -s "$M1_OBJ" ] && [ -r "$M1_OBJ" ] || fail "Scenario M1 expected readable non-empty .o after single-file no-main build"
@@ -1280,6 +1301,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { m2_val() }.to_string
 EOF
 CAS_M2="$TMP_DIR/cas_m2"
 mkdir -p "$CAS_M2"
+e2e_seed_ccver "$CAS_M2"
 PION_CACHE_DIR="$CAS_M2" "$PIONC" build -o "$TMP_DIR/m2_bin1" "$WS_M2/pkg"
 [ "$("$TMP_DIR/m2_bin1")" = "10" ] || fail "Scenario M2 cold expected 10"
 # Add gen/cfg.h which outranks -isystem sdk despite appearing later on argv!
@@ -1321,6 +1343,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { m3_val() }.to_string
 EOF
 CAS_M3="$TMP_DIR/cas_m3"
 mkdir -p "$CAS_M3"
+e2e_seed_ccver "$CAS_M3"
 REAL_CC_BIN="$REAL_CC_ABS" INJECT_SWAP=1 SWAP_LINK="$WS_M3/sdk_sel" SWAP_TARGET="$WS_M3/dir_v2" CC="$RACY_SYMLINK_CC" \
   PION_CACHE_DIR="$CAS_M3" "$PIONC" build -o "$TMP_DIR/m3_bin1" "$WS_M3/pkg"
 [ "$("$TMP_DIR/m3_bin1")" = "123" ] || fail "Scenario M3 run 1 expected 123"
@@ -1392,6 +1415,7 @@ cp -p "$TMP_DIR/n1_rt.a" "$TMP_DIR/n1_rt.ref"
 
 CAS_N1="$TMP_DIR/cas_n1"
 mkdir -p "$CAS_N1"
+e2e_seed_ccver "$CAS_N1"
 N1_CC_LOG="$TMP_DIR/n1_cc.log"
 
 # 1) Cold build -o n1_d1/n1_app -> MISS, 1 cstub compile + 1 link
@@ -1498,6 +1522,7 @@ fn main(world : World) -> Unit {
 EOF
 CAS_N1L="$TMP_DIR/cas_n1l"
 mkdir -p "$CAS_N1L"
+e2e_seed_ccver "$CAS_N1L"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1L" "$PIONC" build -o "$TMP_DIR/n1l_1" "$WS_N1L/app" 2>"$TMP_DIR/n1l_1.trace"
 [ "$("$TMP_DIR/n1l_1")" = "100" ] || fail "Scenario N1 -L run 1 expected 100"
 if grep -q "\[cas\] bin=n1_libpath_app" "$TMP_DIR/n1l_1.trace"; then
@@ -1540,6 +1565,7 @@ fn main(world : World) -> Unit {
 EOF
 CAS_N1ENV="$TMP_DIR/cas_n1env"
 mkdir -p "$CAS_N1ENV"
+e2e_seed_ccver "$CAS_N1ENV"
 LIBRARY_PATH="$WS_N1ENV/extlib" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1ENV" \
   "$PIONC" build -o "$TMP_DIR/n1env_1" "$WS_N1ENV/app" 2>"$TMP_DIR/n1env_1.trace"
 [ "$("$TMP_DIR/n1env_1")" = "100" ] || fail "Scenario N1 LIBRARY_PATH run 1 expected 100"
@@ -1587,6 +1613,7 @@ fn main(world : World) -> Unit {
 EOF
 CAS_N1WL="$TMP_DIR/cas_n1wl"
 mkdir -p "$CAS_N1WL"
+e2e_seed_ccver "$CAS_N1WL"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1WL" \
   "$PIONC" build -o "$TMP_DIR/n1wl_1" "$WS_N1WL/app" 2>"$TMP_DIR/n1wl_1.trace"
 [ "$("$TMP_DIR/n1wl_1")" = "100" ] || fail "Scenario N1 -Wl,--library-path run 1 expected 100"
@@ -1643,6 +1670,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { n2_val() }.to_string
 EOF
   CAS_N2="$TMP_DIR/cas_n2"
   mkdir -p "$CAS_N2"
+  e2e_seed_ccver "$CAS_N2"
   PION_CACHE_DIR="$CAS_N2" "$PIONC" build -o "$TMP_DIR/n2_out" "$WS_N2/pkg"
   [ "$("$TMP_DIR/n2_out")" = "77" ] || fail "Scenario N2 expected 77"
   N2_DEPS="$(find "$CAS_N2/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)"
@@ -1722,6 +1750,7 @@ chmod +x "$O1_SIB_CC"
 
 CAS_O1="$WS_O1/cas_o1"
 mkdir -p "$CAS_O1"
+e2e_seed_ccver "$CAS_O1"
 REAL_CC_BIN="$REAL_CC_ABS" O1_ROOT="$WS_O1" TOUCH_SIBLINGS=1 CC="$O1_SIB_CC" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_O1" \
   "$PIONC" build -o "$WS_O1/out/o1_bin1" "$WS_O1/proj" 2>"$TMP_DIR/o1_1.trace"
@@ -1761,6 +1790,7 @@ chmod +x "$O1_SWAP_CC"
 
 CAS_O1_SWAP="$TMP_DIR/cas_o1_swap"
 mkdir -p "$CAS_O1_SWAP"
+e2e_seed_ccver "$CAS_O1_SWAP"
 REAL_CC_BIN="$REAL_CC_ABS" O1_ROOT="$WS_O1" INJECT_DIR_SWAP=1 CC="$O1_SWAP_CC" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_O1_SWAP" \
   "$PIONC" build -o "$TMP_DIR/o1_swap_1" "$WS_O1/proj" 2>"$TMP_DIR/o1_swap_1.trace"
@@ -1908,6 +1938,7 @@ test "t_app" {
 EOF
 CAS_P="$TMP_DIR/cas_p"
 mkdir -p "$CAS_P"
+e2e_seed_ccver "$CAS_P"
 # Cold build + warm trace to record keys
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" build --jobs 4 -o "$TMP_DIR/p_bin1" "$WS_P/app" 2>"$TMP_DIR/p_b1.trace"
 [ "$("$TMP_DIR/p_bin1")" = "40" ] || fail "Scenario P cold build expected 40"
@@ -2093,6 +2124,7 @@ EOF
 # Q1: Cold build + warm build + warm test --jobs 2 MUST publish and HIT (no racy_search_dir)
 CAS_Q1="$TMP_DIR/cas_q1"
 mkdir -p "$CAS_Q1"
+e2e_seed_ccver "$CAS_Q1"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q1" "$PIONC" build -o "$TMP_DIR/q1_bin1" "$WS_Q/pkg" 2>"$TMP_DIR/q1_b1.trace"
 [ "$("$TMP_DIR/q1_bin1")" = "101" ] || fail "Scenario Q1 cold build expected 101"
 if grep -q "(local:" "$TMP_DIR/q1_b1.trace"; then
@@ -2154,6 +2186,7 @@ chmod +x "$Q_MUT_CC"
 # Q3: Mid-compile creation of ONLY intermediate dir (leaf still absent) -> racy_search_dir
 CAS_Q3="$TMP_DIR/cas_q3"
 mkdir -p "$CAS_Q3"
+e2e_seed_ccver "$CAS_Q3"
 REAL_CC_BIN="$REAL_CC_ABS" Q_WS="$WS_Q" Q_MUT_MODE=mid_dir CC="$Q_MUT_CC" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q3" "$PIONC" build -o "$TMP_DIR/q3_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q3.trace"
 grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q3.trace" || \
@@ -2165,6 +2198,7 @@ rm -rf "$WS_Q/rel_missing_a"
 # Q4: Mid-compile creation of full absent leaf dir -> racy_search_dir
 CAS_Q4="$TMP_DIR/cas_q4"
 mkdir -p "$CAS_Q4"
+e2e_seed_ccver "$CAS_Q4"
 REAL_CC_BIN="$REAL_CC_ABS" Q_WS="$WS_Q" Q_MUT_MODE=leaf_dir CC="$Q_MUT_CC" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q4" "$PIONC" build -o "$TMP_DIR/q4_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q4.trace"
 grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q4.trace" || \
@@ -2191,6 +2225,7 @@ cc_flags = [
 EOF
 CAS_Q5="$TMP_DIR/cas_q5"
 mkdir -p "$CAS_Q5"
+e2e_seed_ccver "$CAS_Q5"
 REAL_CC_BIN="$REAL_CC_ABS" Q_WS="$WS_Q" Q_MUT_MODE=del_dir CC="$Q_MUT_CC" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q5" "$PIONC" build -o "$TMP_DIR/q5_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q5.trace"
 grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q5.trace" || \
@@ -2202,6 +2237,7 @@ grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q5.tra
 touch -t 202001010000 "$WS_Q/anc" "$WS_Q/anc_v2"
 CAS_Q6="$TMP_DIR/cas_q6"
 mkdir -p "$CAS_Q6"
+e2e_seed_ccver "$CAS_Q6"
 REAL_CC_BIN="$REAL_CC_ABS" Q_WS="$WS_Q" Q_MUT_MODE=swap_anc CC="$Q_MUT_CC" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q6" "$PIONC" build -o "$TMP_DIR/q6_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q6.trace"
 grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q6.trace" || \
@@ -2255,6 +2291,7 @@ EOF
 
 CAS_R="$TMP_DIR/cas_r"
 mkdir -p "$CAS_R"
+e2e_seed_ccver "$CAS_R"
 # R1: Default mode omits versioned OS/SDK/compiler headers (recording `sysdirs:`)
 #     while keeping local_r.h (and mutable /usr/include/* on Linux) hashed.
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin1" "$WS_R/pkg" 2>"$TMP_DIR/r1.trace"
@@ -2385,6 +2422,7 @@ fn main(world : World) -> Unit { io_println(world, unsafe { r4_val() }.to_string
 EOF
   CAS_R4="$TMP_DIR/cas_r4"
   mkdir -p "$CAS_R4"
+  e2e_seed_ccver "$CAS_R4"
   PION_CACHE_DIR="$CAS_R4" "$PIONC" build -o "$TMP_DIR/r4_bin1" "$WS_R4/pkg"
   [ "$("$TMP_DIR/r4_bin1")" = "11" ] || fail "Scenario R4 cold expected 11"
   ln -sfn "$WS_R4/pkg/alt_hdr.h" "$WS_R4/pkg/sym_sys.h"
@@ -2414,6 +2452,7 @@ run_groups() {
     for _rg_fn in "$@"; do
       _rg_dir="$TMP_DIR/grp_${_rg_fn}"
       mkdir -p "$_rg_dir/cas"
+      e2e_seed_ccver "$_rg_dir/cas"
       (
         TMP_DIR="$_rg_dir"
         export PION_CACHE_DIR="$_rg_dir/cas"
@@ -2463,6 +2502,7 @@ run_groups() {
     done
     _rg_dir="$TMP_DIR/grp_${_rg_fn}"
     mkdir -p "$_rg_dir/cas"
+    e2e_seed_ccver "$_rg_dir/cas"
     (
       set -eu
       _grc=0
