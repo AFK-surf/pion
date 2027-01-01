@@ -483,3 +483,76 @@ bg_join() {
   cat "$2"
   return "$BG_RC"
 }
+
+# Warm immutable compiler/linker probes (`ccver/`) once per gate run so
+# core-test.sh and isolated E2E caches skip redundant cold `cc --version` /
+# `-dumpmachine` / libSystem probes.
+_pion_ccver_nonempty() {
+  [ -n "${1:-}" ] && [ -d "$1" ] || return 1
+  for _pcv_f in "$1"/*; do
+    [ -f "$_pcv_f" ] && [ ! -L "$_pcv_f" ] && return 0
+  done
+  return 1
+}
+
+_pion_ccver_path_m() {
+  case "$_bg_system" in
+    MINGW*|MSYS*|CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+        return 0
+      fi
+      ;;
+  esac
+  printf '%s' "$1"
+}
+
+# pion_ensure_ccver_seed <pionc> <seed_root> [fallback_ccver_dir] [build_path]
+# Exports PION_E2E_CCVER_SEED when a non-empty ccver directory is found or built.
+# Always returns 0 (warming is best-effort).
+pion_ensure_ccver_seed() {
+  _pcv_pionc="$1"
+  _pcv_root="$2"
+  _pcv_fallback="${3:-}"
+  _pcv_path="${4:-}"
+  [ -z "${TOOLCHAINS:-}" ] || return 0
+  ! _pion_ccver_nonempty "${PION_E2E_CCVER_SEED:-}" || return 0
+  if [ -n "${PION_CACHE_DIR:-}" ] && _pion_ccver_nonempty "$PION_CACHE_DIR/ccver"; then
+    PION_E2E_CCVER_SEED="$(_pion_ccver_path_m "$PION_CACHE_DIR/ccver")"
+    export PION_E2E_CCVER_SEED
+    return 0
+  fi
+  if [ -n "$_pcv_fallback" ] && _pion_ccver_nonempty "$_pcv_fallback"; then
+    PION_E2E_CCVER_SEED="$(_pion_ccver_path_m "$_pcv_fallback")"
+    export PION_E2E_CCVER_SEED
+    return 0
+  fi
+  [ -x "$_pcv_pionc" ] || return 0
+  _pcv_dir="$_pcv_root/ccver_seed"
+  _pcv_bin="$_pcv_dir/bin"
+  case "$_bg_system" in
+    MINGW*|MSYS*|CYGWIN*) _pcv_bin="$_pcv_dir/bin.exe" ;;
+  esac
+  mkdir -p "$_pcv_dir/pkg/src" "$_pcv_dir/cas"
+  printf '[package]\nname = "ccseed"\nversion = "0.1.0"\n[link]\nc_sources = ["s.c"]\n' > "$_pcv_dir/pkg/pion.toml"
+  printf 'int ccseed_val(void) { return 1; }\n' > "$_pcv_dir/pkg/s.c"
+  printf 'extern "C" fn ccseed_val() -> Int = "ccseed_val"\npub fn main() -> Int { unsafe { ccseed_val() } }\n' > "$_pcv_dir/pkg/src/main.pion"
+  _pcv_cas_m="$(_pion_ccver_path_m "$_pcv_dir/cas")"
+  _pcv_bin_m="$(_pion_ccver_path_m "$_pcv_bin")"
+  _pcv_pkg_m="$(_pion_ccver_path_m "$_pcv_dir/pkg")"
+  _pcv_ok=0
+  if [ -n "$_pcv_path" ]; then
+    if ( export PATH="$_pcv_path"; PION_CACHE_DIR="$_pcv_cas_m" "$_pcv_pionc" build -o "$_pcv_bin_m" "$_pcv_pkg_m" >/dev/null 2>&1 ) && _pion_ccver_nonempty "$_pcv_dir/cas/ccver"; then
+      _pcv_ok=1
+    fi
+  else
+    if PION_CACHE_DIR="$_pcv_cas_m" "$_pcv_pionc" build -o "$_pcv_bin_m" "$_pcv_pkg_m" >/dev/null 2>&1 && _pion_ccver_nonempty "$_pcv_dir/cas/ccver"; then
+      _pcv_ok=1
+    fi
+  fi
+  if [ "$_pcv_ok" -eq 1 ]; then
+    PION_E2E_CCVER_SEED="$_pcv_cas_m/ccver"
+    export PION_E2E_CCVER_SEED
+  fi
+  rm -rf "$_pcv_dir/pkg" "$_pcv_bin"
+}

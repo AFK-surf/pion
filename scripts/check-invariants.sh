@@ -235,7 +235,7 @@ MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
 MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling, summed over QBE_LEGACY_FILE_RE (post P5-4B retirement)
 QBE_LEGACY_FILE_RE = re.compile(r"^qbe(?:_p[0-9]+)?\.pion$")  # qbe.pion and the parts split out of it
 MAX_ALL_QBE_LOC = 29100           # Every non-test qbe*.pion summed, so code moved out of qbe.pion into qbe_mono.pion / qbe_*.pion stays budgeted
-MAX_LINT_FAMILY_LOC = 15320       # Non-test core/{lint*.pion,strong_temp.pion,mutex_fix.pion,trait_call_fix.pion} total LOC ratchet (prevents <200-LOC splits)
+MAX_LINT_FAMILY_LOC = 14100       # Non-test core/{lint*.pion,strong_temp.pion,mutex_fix.pion,trait_call_fix.pion} total LOC ratchet (prevents <200-LOC splits)
 LINT_FAMILY_EXACT = frozenset({"strong_temp.pion", "mutex_fix.pion", "trait_call_fix.pion"})
 MAX_QBE_TOTAL_LOC = 43200         # Bounded vendor/qbe/**/*.{c,h} total LOC ceiling
 MAX_QBE_SPILL_LOC = 2600          # Bounded vendor/qbe/spill.c LOC ceiling (post-rega passes live in postopt.c)
@@ -2852,12 +2852,13 @@ def run_self_test() -> int:
         # Case 21: [lint-budget] total non-test lint family boundary
         # (exact limit passes with headroom=0 warning, +1 fails, _test.pion excluded).
         lf_dir = os.path.join(tmp, "compiler", "src", "core")
+        lf_chunk = MAX_LINT_FAMILY_LOC // 5
         lf_parts = (
-            ("lint_antifootgun.pion", 14000),
-            ("mutex_fix.pion", 752),
-            ("strong_temp.pion", 165),
-            ("trait_call_fix.pion", 197),
-            ("lint_purity.pion", MAX_LINT_FAMILY_LOC - 14000 - 752 - 165 - 197),
+            ("lint_antifootgun.pion", MAX_LINT_FAMILY_LOC - lf_chunk * 4),
+            ("mutex_fix.pion", lf_chunk),
+            ("strong_temp.pion", lf_chunk),
+            ("trait_call_fix.pion", lf_chunk),
+            ("lint_purity.pion", lf_chunk),
             ("lint_synth_test.pion", 500),
         )
         for fn, count in lf_parts:

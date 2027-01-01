@@ -2873,36 +2873,59 @@ fn l_tys_scan_strong(ts : Array[Ty], pkg : String, in_decl : Bool, decls : Array
 }
 
 ///|
-/// Whether some declaration reachable from `gname` has such a field; memoized
-/// per package. Type arguments are judged where they are written.
-fn lg_decl_holds_strong(g : LG, gname : String) -> Bool {
+/// Walks structs and enums reachable from `gname` to test whether any field may keep
+/// a `Strong` alive; memoized in each declaring `TypeChecker.holds_strong`. Type
+/// arguments are judged where they are written. Package lookup uses `g_opt` when
+/// present, or `tc_opt` (via `tc_decl_home`) otherwise.
+fn decl_holds_strong_walk(
+  gname : String,
+  g_opt : Option[LG],
+  tc_opt : Option[TypeChecker],
+) -> Bool {
   let seen : Map[String, Bool] = Map([])
-  let order : Array[String] = []
+  let order : Array[(TypeChecker, String)] = []
   let work : Array[String] = [gname]
   let mut found = false
   while !found {
     let n = match work.pop() { Some(n) => n; None => break }
     if seen.contains(n) { continue }
     seen.set(n, true)
-    let qp = split_qual_name(n)
-    let tc = match lg_tc(g, qp.prefix) { Some(tc) => tc; None => continue }
-    if tc.holds_strong.get(qp.name) is Some(r) { found = r; continue }
-    order.push(n)
-    if tc.structs.get(qp.name) is Some(si) { found = l_tys_scan_strong(si.field_tys, qp.prefix, true, work) }
-    if tc.enums.get(qp.name) is Some(ei) {
+    let (dtc, dname, dpkg) = match g_opt {
+      Some(g) => {
+        let qp = split_qual_name(n)
+        match lg_tc(g, qp.prefix) {
+          Some(tc) => (tc, qp.name, qp.prefix)
+          None => continue
+        }
+      }
+      None => match tc_opt {
+        Some(tc) => tc_decl_home(tc, n)
+        None => continue
+      }
+    }
+    if dtc.holds_strong.get(dname) is Some(r) { found = r; continue }
+    order.push((dtc, dname))
+    if dtc.structs.get(dname) is Some(si) { found = l_tys_scan_strong(si.field_tys, dpkg, true, work) }
+    if !found && dtc.enums.get(dname) is Some(ei) {
       for v in ei.variants {
+        found = l_tys_scan_strong(v.field_tys, dpkg, true, work)
         if found { break }
-        found = l_tys_scan_strong(v.field_tys, qp.prefix, true, work)
       }
     }
   }
   // Nothing reachable holds one: that also settles every declaration visited.
   let settled = if found { 1 } else { order.length() }
   for i in 0..<reg_min(settled, order.length()) {
-    let qp = split_qual_name(order[i])
-    if lg_tc(g, qp.prefix) is Some(tc) { tc.holds_strong.set(qp.name, found) }
+    order[i].0.holds_strong.set(order[i].1, found)
   }
   found
+}
+
+///|
+/// Whether some declaration reachable from `gname` has such a field; memoized
+/// per package. Type arguments are judged where they are written.
+fn lg_decl_holds_strong(g : LG, gname : String) -> Bool {
+  decl_holds_strong_walk(gname, Some(g), None)
 }
 
 ///|
