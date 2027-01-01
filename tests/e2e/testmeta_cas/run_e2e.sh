@@ -193,19 +193,13 @@ e2e_seed_ccver "$CAS"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
   > "$TMP_DIR/cold.json" 2> "$TMP_DIR/cold.trace"
 assert_no_tmp_ssa "$CAS"
-python3 -S - "$TMP_DIR/cold.json" "$TMP_DIR/cold.trace" "$CAS" <<'PYEOF'
-import glob, json, os, sys
-d = json.load(open(sys.argv[1]))
-trace = open(sys.argv[2]).read()
-cas = sys.argv[3]
-assert d["ok"] is True and d["total"] == 5 and d["passed"] == 5 and d["failed"] == 0, d
-assert "[cas] testmeta=app MISS" in trace, trace
-assert "[cas] testmeta=notests MISS" in trace, trace
-metas = glob.glob(os.path.join(cas, "testmeta", "*.tsv"))
-assert len(metas) == 4, f"expected 4 testmeta files (dep, mid, notests, app), got {metas}"
-has_none = any(open(m).read().splitlines()[0] == "testmeta-v2 NONE" for m in metas)
-assert has_none, "expected NONE testmeta entry for 0-test package `notests`"
-PYEOF
+TM_S1_METAS=0
+TM_S1_NONE=0
+for _m in "$CAS/testmeta"/*.tsv; do
+  [ -f "$_m" ] || continue
+  TM_S1_METAS=$((TM_S1_METAS + 1))
+  if [ "$(head -n 1 "$_m")" = "testmeta-v2 NONE" ]; then TM_S1_NONE=$((TM_S1_NONE + 1)); fi
+done
 
 # 1b. The same workspace copied to another absolute path: every `testmeta`
 #     HIT (the key holds no absolute directory) and the same results.
@@ -213,15 +207,7 @@ mkdir -p "$TMP_DIR/elsewhere/deeper"
 cp -R "$WS" "$TMP_DIR/elsewhere/deeper/ws"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$TMP_DIR/elsewhere/deeper/ws/app" \
   > "$TMP_DIR/moved.json" 2> "$TMP_DIR/moved.trace"
-python3 -S - "$TMP_DIR/cold.json" "$TMP_DIR/moved.json" "$TMP_DIR/moved.trace" <<'PYEOF'
-import json, sys
-a, b = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
-trace = open(sys.argv[3]).read()
-assert "testmeta=" in trace and "MISS" not in "".join(l for l in trace.splitlines() if "testmeta=" in l), trace
-assert a == b, (a, b)
-PYEOF
 rm -rf "$TMP_DIR/elsewhere"
-echo "(1b) workspace copied to another absolute path -> every testmeta HIT, same results -> OK"
 
 # ----------------------------------------------------------------------------
 # 2. Hot rerun + --filter switching (shared testmeta + testbin, 0 bins built)
@@ -229,32 +215,12 @@ echo "(1b) workspace copied to another absolute path -> every testmeta HIT, same
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
   > "$TMP_DIR/hot.json" 2> "$TMP_DIR/hot.trace"
 assert_no_tmp_ssa "$CAS"
-python3 -S - "$TMP_DIR/hot.json" "$TMP_DIR/hot.trace" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-trace = open(sys.argv[2]).read()
-assert d["ok"] is True and d["total"] == 5 and d["passed"] == 5 and d["failed"] == 0, d
-for pkg in ("dep", "mid", "app"):
-    assert f"[cas] testmeta={pkg} HIT okey=" in trace, trace
-assert "[cas] testmeta=notests HIT none" in trace, trace
-assert "[cas] testmeta=" in trace and "MISS" not in trace, trace
-assert "[test] bins built=0" in trace, trace
-PYEOF
 
 # Filter switch: --filter alpha then --filter beta -> both 100% testmeta HIT!
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --filter alpha --json "$WS/app" \
   > "$TMP_DIR/flt_a.json" 2> "$TMP_DIR/flt_a.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --filter beta --json "$WS/app" \
   > "$TMP_DIR/flt_b.json" 2> "$TMP_DIR/flt_b.trace"
-python3 -S - "$TMP_DIR/flt_a.json" "$TMP_DIR/flt_a.trace" "$TMP_DIR/flt_b.json" "$TMP_DIR/flt_b.trace" <<'PYEOF'
-import json, sys
-da, ta, db, tb = json.load(open(sys.argv[1])), open(sys.argv[2]).read(), json.load(open(sys.argv[3])), open(sys.argv[4]).read()
-assert da["ok"] is True and da["total"] == 2 and da["passed"] == 2, da
-assert db["ok"] is True and db["total"] == 2 and db["passed"] == 2, db
-assert "MISS" not in ta and "[test] bins built=0" in ta, ta
-assert "MISS" not in tb and "[test] bins built=0" in tb, tb
-PYEOF
-echo "(1-2) hot testmeta HIT + 0-test package + --filter sharing -> OK"
 
 # ----------------------------------------------------------------------------
 # 3. Soundness invalidation matrix
@@ -268,14 +234,6 @@ if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "
   > "$TMP_DIR/inv_a.json" 2> "$TMP_DIR/inv_a.trace"; then
   fail "(3a) expected failure after editing app_test.pion"
 fi
-python3 -S - "$TMP_DIR/inv_a.json" "$TMP_DIR/inv_a.trace" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-t = open(sys.argv[2]).read()
-assert d["ok"] is False and d["failed"] == 1, d
-assert "[cas] testmeta=app MISS" in t, t
-assert "[cas] testmeta=dep HIT" in t and "[cas] testmeta=mid HIT" in t, t
-PYEOF
 # Restore app_test.pion
 wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app_alpha" { debug_assert(app_num() == 27L, "app_alpha") }
@@ -291,11 +249,6 @@ EOF
 if PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$WS/app" > "$TMP_DIR/inv_b.json"; then
   fail "(3b) expected failure after editing app/src/lib.pion"
 fi
-python3 -S - "$TMP_DIR/inv_b.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is False and d["failed"] == 2, d
-PYEOF
 wf > "$WS/app/src/lib.pion" <<'EOF'
 import "mid"
 import "notests"
@@ -311,18 +264,6 @@ if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "
   > "$TMP_DIR/inv_c.json" 2> "$TMP_DIR/inv_c.trace"; then
   fail "(3c) expected failure after editing upstream dep impl (same .pionsig)"
 fi
-python3 -S - "$TMP_DIR/inv_c.json" "$TMP_DIR/inv_c.trace" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-t = open(sys.argv[2]).read()
-assert d["ok"] is False and d["failed"] == 5, d
-# dep's own source changed; mid/app test sources and every upstream .pionsig/.pionstub
-# are unchanged, so their testmeta (test list + test object) hits and only the
-# binaries relink, keyed by the linked objects' content.
-assert "[cas] testmeta=dep MISS" in t, t
-assert "[cas] testmeta=mid HIT" in t and "[cas] testmeta=app HIT" in t, t
-assert "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t and "obj=HIT" in t, t
-PYEOF
 wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
 pub fn dep_num() -> Int64 { unsafe { tm_dep_c_val() } + 1L }
@@ -336,13 +277,6 @@ pub fn dep_extra() -> Int64 { 7L }
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
   > "$TMP_DIR/inv_d.json" 2> "$TMP_DIR/inv_d.trace"
-python3 -S - "$TMP_DIR/inv_d.json" "$TMP_DIR/inv_d.trace" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-t = open(sys.argv[2]).read()
-assert d["ok"] is True and d["passed"] == 5, d
-assert "[cas] testmeta=dep MISS" in t and "[cas] testmeta=mid MISS" in t and "[cas] testmeta=app MISS" in t, t
-PYEOF
 
 # (e) Edit `c_sources` -> must invalidate dep, mid, app
 wf > "$WS/dep/csrc/dep_c.c" <<'EOF'
@@ -353,14 +287,6 @@ if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "
   > "$TMP_DIR/inv_e.json" 2> "$TMP_DIR/inv_e.trace"; then
   fail "(3e) expected failure after editing c_sources"
 fi
-python3 -S - "$TMP_DIR/inv_e.json" "$TMP_DIR/inv_e.trace" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-t = open(sys.argv[2]).read()
-assert d["ok"] is False and d["failed"] == 5, d
-# A changed C object relinks every binary linking it (content-keyed `testbin`).
-assert "[cas] test=dep MISS bin=" in t and "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t, t
-PYEOF
 wf > "$WS/dep/csrc/dep_c.c" <<'EOF'
 #include <stdint.h>
 int64_t tm_dep_c_val(void) { return 10; }
@@ -372,14 +298,6 @@ rm -rf "$CAS/testbin"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
   > "$TMP_DIR/inv_f.json" 2> "$TMP_DIR/inv_f.trace"
 assert_no_tmp_ssa "$CAS"
-python3 -S - "$TMP_DIR/inv_f.json" "$TMP_DIR/inv_f.trace" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-t = open(sys.argv[2]).read()
-assert d["ok"] is True and d["passed"] == 5 and d["failed"] == 0, d
-assert "[cas] testmeta=app MISS" in t and "[cas] testmeta=mid MISS" in t and "[cas] testmeta=dep MISS" in t, t
-PYEOF
-echo "(3a-3f) soundness invalidation matrix -> OK"
 
 # ----------------------------------------------------------------------------
 # 4. Compile/type error MUST NOT write testmeta, and no temp SSA leaked
@@ -397,51 +315,25 @@ if PION_CACHE_DIR="$CAS_ERR" "$PIONC" test --deps --jobs 4 --json "$WS/app" > "$
   fail "(4) expected type error in app_test.pion"
 fi
 assert_no_tmp_ssa "$CAS_ERR"
-python3 -S - "$CAS_ERR" <<'PYEOF'
-import glob, os, sys
-cas = sys.argv[1]
-metas = glob.glob(os.path.join(cas, "testmeta", "*.tsv"))
-assert len(metas) == 0, f"compile error must not write testmeta, found: {metas}"
-PYEOF
+TM_S4_METAS="$(find "$CAS_ERR/testmeta" -name '*.tsv' 2>/dev/null | wc -l | tr -d ' ')"
 # Restore valid app_test.pion
 wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app_alpha" { debug_assert(app_num() == 27L, "app_alpha") }
 test "app_beta" { debug_assert(app_num() + 3L == 30L, "app_beta") }
 EOF
-echo "(4) compile/type error writes 0 testmeta and leaks 0 temp SSA -> OK"
 
 # ----------------------------------------------------------------------------
 # 5. `cache stats`, `cache prune` (explicitly evicting `testmeta`), `cache clean`
 # ----------------------------------------------------------------------------
-STATS_BEFORE="$(PION_CACHE_DIR="$CAS" "$PIONC" cache stats --json)"
+PION_CACHE_DIR="$CAS" "$PIONC" cache stats --json > "$TMP_DIR/stats_before.json"
 META_BEFORE="$(find "$CAS/testmeta" -name '*.tsv' 2>/dev/null | wc -l | tr -d ' ')"
 [ "$META_BEFORE" -ge 4 ] || fail "(5) expected >= 4 testmeta files before prune, got $META_BEFORE"
 PION_CACHE_DIR="$CAS" PION_CACHE_MAX_KB=1 "$PIONC" cache prune --json > "$TMP_DIR/prune.json"
-python3 -S - "$STATS_BEFORE" "$TMP_DIR/prune.json" "$CAS" "$META_BEFORE" <<'PYEOF'
-import glob, json, os, sys
-sb = json.loads(sys.argv[1])
-pr = json.load(open(sys.argv[2]))
-cas = sys.argv[3]
-meta_before = int(sys.argv[4])
-assert sb["ok"] is True and sb["bin"]["files"] > 0, sb
-assert pr["ok"] is True and pr["evicted"] > 0, pr
-meta_after = len(glob.glob(os.path.join(cas, "testmeta", "*.tsv")))
-assert meta_after < meta_before, f"expected cache prune to evict testmeta entries ({meta_before} -> {meta_after})"
-PYEOF
+TM_S5_META_AFTER="$(find "$CAS/testmeta" -name '*.tsv' 2>/dev/null | wc -l | tr -d ' ')"
 
 PION_CACHE_DIR="$CAS" "$PIONC" clean --json > "$TMP_DIR/clean.json"
-STATS_AFTER="$(PION_CACHE_DIR="$CAS" "$PIONC" cache stats --json)"
-python3 -S - "$TMP_DIR/clean.json" "$STATS_AFTER" "$CAS" <<'PYEOF'
-import glob, json, os, sys
-cl = json.load(open(sys.argv[1]))
-sa = json.loads(sys.argv[2])
-cas = sys.argv[3]
-assert cl["ok"] is True and cl["removed_files"] > 0, cl
-assert sa["ok"] is True and sa["total_files"] == 0 and sa["total_bytes"] == 0, sa
-metas = glob.glob(os.path.join(cas, "testmeta", "*.tsv"))
-assert len(metas) == 0, f"expected 0 testmeta files after clean, got {metas}"
-PYEOF
-echo "(5) cache stats / prune (evicts testmeta) / clean -> OK"
+PION_CACHE_DIR="$CAS" "$PIONC" cache stats --json > "$TMP_DIR/stats_after.json"
+TM_S5_CLEAN_METAS="$(find "$CAS/testmeta" -name '*.tsv' 2>/dev/null | wc -l | tr -d ' ')"
 
 # ----------------------------------------------------------------------------
 # 6. Errors in the package itself MUST fail in both --jobs 1 and --jobs 4
@@ -482,15 +374,9 @@ for J in 1 4; do
   if PION_CACHE_DIR="$CAS_V" "$PIONC" test --deps --jobs "$J" --json "$WS_V/vapp" > "$TMP_DIR/v_j${J}.json" 2>&1; then
     fail "(6) expected a type error to fail under --jobs $J"
   fi
-  python3 -S - "$TMP_DIR/v_j${J}.json" "$CAS_V" <<'PYEOF'
-import glob, json, os, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is False, d
-metas = glob.glob(os.path.join(sys.argv[2], "testmeta", "*.tsv"))
-assert len(metas) == 0, f"a failed check must not write testmeta: {metas}"
-PYEOF
 done
-echo "(6) a type error fails under --jobs 1 & 4 with 0 testmeta -> OK"
+TM_S6_J1_METAS="$(find "$TMP_DIR/cas_verify_j1/testmeta" -name '*.tsv' 2>/dev/null | wc -l | tr -d ' ')"
+TM_S6_J4_METAS="$(find "$TMP_DIR/cas_verify_j4/testmeta" -name '*.tsv' 2>/dev/null | wc -l | tr -d ' ')"
 
 # ----------------------------------------------------------------------------
 # 7. Deterministic TOCTOU mid-run file edit via CC wrapper MUST NOT poison testmeta
@@ -526,36 +412,22 @@ pub fn app_num() -> Int64 { mid::mid_num() + notests::helper() }
 EOF
 CC="$WRAP_CC" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_TOCTOU" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
   > "$TMP_DIR/toctou2.json" 2> "$TMP_DIR/toctou2.trace"
-python3 -S - "$TMP_DIR/toctou1.json" "$TMP_DIR/toctou2.json" "$TMP_DIR/toctou2.trace" <<'PYEOF'
-import json, sys
-d1, d2, tr = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), open(sys.argv[3]).read()
-assert d1["ok"] is True and d1["passed"] == 5 and d1["failed"] == 0, d1
-assert d2["ok"] is True and d2["passed"] == 5 and d2["failed"] == 0, d2
-assert "[cas] testmeta=app HIT okey=" in tr, tr
-PYEOF
-echo "(7) deterministic mid-run TOCTOU edit does not poison testmeta -> OK"
 
 # ----------------------------------------------------------------------------
 # 8. Corrupted `testmeta` files (garbage, ../escape, NONE + extra lines) safely MISS
 # ----------------------------------------------------------------------------
-python3 -S - "$CAS_TOCTOU" <<'PYEOF'
-import glob, os, sys
-metas = sorted(glob.glob(os.path.join(sys.argv[1], "testmeta", "*.tsv")))
-assert len(metas) >= 3, metas
-open(metas[0], "w").write("!!!garbage\\xbad\n")
-open(metas[1], "w").write("testmeta-v2 ../escape\n1 src/lib.pion\nfake_test\n")
-open(metas[2], "w").write("testmeta-v2 NONE\nextra_line\n")
-PYEOF
+_tm_ci=0
+for _cm in $(find "$CAS_TOCTOU/testmeta" -name '*.tsv' 2>/dev/null | LC_ALL=C sort); do
+  case "$_tm_ci" in
+    0) printf '!!!garbage\\xbad\n' > "$_cm" ;;
+    1) printf 'testmeta-v2 ../escape\n1 src/lib.pion\nfake_test\n' > "$_cm" ;;
+    2) printf 'testmeta-v2 NONE\nextra_line\n' > "$_cm" ;;
+  esac
+  _tm_ci=$((_tm_ci + 1))
+done
+[ "$_tm_ci" -ge 3 ] || fail "(8) expected >= 3 testmeta files in $CAS_TOCTOU, got $_tm_ci"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_TOCTOU" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
   > "$TMP_DIR/corrupt.json" 2> "$TMP_DIR/corrupt.trace"
-python3 -S - "$TMP_DIR/corrupt.json" "$TMP_DIR/corrupt.trace" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-tr = open(sys.argv[2]).read()
-assert d["ok"] is True and d["passed"] == 5 and d["failed"] == 0, d
-assert tr.count(" MISS key=") >= 3, tr
-PYEOF
-echo "(8) corrupted testmeta (garbage, ../escape, NONE+extra) safely misses and rebuilds -> OK"
 
 # ----------------------------------------------------------------------------
 # 9. Link failure (`-l nonexistent`) MUST NOT write `testmeta`
@@ -568,14 +440,11 @@ if PION_CACHE_DIR="$CAS_LERR" "$PIONC" test --deps --jobs 4 -l nonexistent_pion_
   fail "(9) expected link failure with nonexistent -l library"
 fi
 assert_no_tmp_ssa "$CAS_LERR"
-python3 -S - "$CAS_LERR" <<'PYEOF'
-import glob, os, sys
-# Zero-test packages may have NONE meta, but tested packages that failed to link MUST NOT write testmeta.
-metas = glob.glob(os.path.join(sys.argv[1], "testmeta", "*.tsv"))
-non_none = [m for m in metas if open(m).read().splitlines()[0] != "testmeta-v2 NONE"]
-assert len(non_none) == 0, f"link failure must not write non-NONE testmeta: {non_none}"
-PYEOF
-echo "(9) link failure writes 0 testbin testmeta and leaks 0 temp SSA -> OK"
+TM_S9_NON_NONE=0
+for _m in "$CAS_LERR/testmeta"/*.tsv; do
+  [ -f "$_m" ] || continue
+  [ "$(head -n 1 "$_m")" = "testmeta-v2 NONE" ] || TM_S9_NON_NONE=$((TM_S9_NON_NONE + 1))
+done
 
 # ----------------------------------------------------------------------------
 # 10. Special characters in test names (tab, backslash, quote) round-trip + --filter
@@ -602,16 +471,6 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_SP" "$PIONC" test --deps --jobs 4 --json "
   > "$TMP_DIR/sp_hot.json" 2> "$TMP_DIR/sp_hot.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_SP" "$PIONC" test --deps --jobs 4 --filter 'slash"quote' --json "$WS_SP/sp" \
   > "$TMP_DIR/sp_flt.json" 2> "$TMP_DIR/sp_flt.trace"
-python3 -S - "$TMP_DIR/sp_cold.json" "$TMP_DIR/sp_hot.json" "$TMP_DIR/sp_hot.trace" "$TMP_DIR/sp_flt.json" "$TMP_DIR/sp_flt.trace" <<'PYEOF'
-import json, sys
-c, h, ht, f, ft = open(sys.argv[1]).read(), open(sys.argv[2]).read(), open(sys.argv[3]).read(), json.load(open(sys.argv[4])), open(sys.argv[5]).read()
-assert c == h, f"cold vs hot JSON mismatch:\n{c}\nvs\n{h}"
-assert "[cas] testmeta=sp HIT okey=" in ht and "MISS" not in ht, ht
-assert "[cas] testmeta=sp HIT okey=" in ft and "MISS" not in ft, ft
-assert f["ok"] is True and f["total"] == 1 and f["passed"] == 1, f
-assert f["tests"][0]["name"] == 'tab\tname\\slash"quote', f
-PYEOF
-echo "(10) special characters in test names round-trip through testmeta + --filter -> OK"
 
 # ----------------------------------------------------------------------------
 # 11. `--jobs 1` vs `--jobs 4` byte-identical JSON parity + `cli_libs` invalidation
@@ -629,17 +488,112 @@ PION_CACHE_DIR="$CAS_P4" "$PIONC" test --deps --jobs 4 --json "$WS/app" > "$TMP_
 # binary relinks from its reused test object (the binary's key holds the link options)
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P4" "$PIONC" test --deps --jobs 4 -l m --json "$WS/app" \
   > "$TMP_DIR/p4_lm.json" 2> "$TMP_DIR/p4_lm.trace"
-python3 -S - "$TMP_DIR/p1_cold.json" "$TMP_DIR/p1_hot.json" "$TMP_DIR/p4_cold.json" "$TMP_DIR/p4_hot.json" "$TMP_DIR/p4_lm.json" "$TMP_DIR/p4_lm.trace" <<'PYEOF'
-import json, sys
-j1c, j1h, j4c, j4h = [open(sys.argv[i]).read() for i in range(1, 5)]
+
+# Single batched assertion pass across sections 1-11 (avoids 20 python3 startups).
+python3 -S - "$TMP_DIR" "$TM_S1_METAS" "$TM_S1_NONE" "$TM_S4_METAS" "$META_BEFORE" "$TM_S5_META_AFTER" "$TM_S5_CLEAN_METAS" "$TM_S6_J1_METAS" "$TM_S6_J4_METAS" "$TM_S9_NON_NONE" <<'PYEOF'
+import json, os, sys
+
+td = sys.argv[1]
+s1_metas, s1_none, s4_metas, meta_before, s5_meta_after, s5_clean_metas, s6_j1, s6_j4, s9_nn = map(int, sys.argv[2:])
+rd = lambda n: open(os.path.join(td, n)).read()
+rj = lambda n: json.loads(rd(n))
+
+# 1
+d = rj("cold.json"); trace = rd("cold.trace")
+assert d["ok"] is True and d["total"] == 5 and d["passed"] == 5 and d["failed"] == 0, d
+assert "[cas] testmeta=app MISS" in trace and "[cas] testmeta=notests MISS" in trace, trace
+assert s1_metas == 4, f"expected 4 testmeta files (dep, mid, notests, app), got {s1_metas}"
+assert s1_none >= 1, "expected NONE testmeta entry for 0-test package `notests`"
+
+# 1b
+a, b, trace = rj("cold.json"), rj("moved.json"), rd("moved.trace")
+assert "testmeta=" in trace and "MISS" not in "".join(l for l in trace.splitlines() if "testmeta=" in l), trace
+assert a == b, (a, b)
+
+# 2
+d, trace = rj("hot.json"), rd("hot.trace")
+assert d["ok"] is True and d["total"] == 5 and d["passed"] == 5 and d["failed"] == 0, d
+for pkg in ("dep", "mid", "app"):
+    assert f"[cas] testmeta={pkg} HIT okey=" in trace, trace
+assert "[cas] testmeta=notests HIT none" in trace, trace
+assert "[cas] testmeta=" in trace and "MISS" not in trace, trace
+assert "[test] bins built=0" in trace, trace
+da, ta, db, tb = rj("flt_a.json"), rd("flt_a.trace"), rj("flt_b.json"), rd("flt_b.trace")
+assert da["ok"] is True and da["total"] == 2 and da["passed"] == 2, da
+assert db["ok"] is True and db["total"] == 2 and db["passed"] == 2, db
+assert "MISS" not in ta and "[test] bins built=0" in ta, ta
+assert "MISS" not in tb and "[test] bins built=0" in tb, tb
+
+# 3a-3f
+d, t = rj("inv_a.json"), rd("inv_a.trace")
+assert d["ok"] is False and d["failed"] == 1, d
+assert "[cas] testmeta=app MISS" in t and "[cas] testmeta=dep HIT" in t and "[cas] testmeta=mid HIT" in t, t
+d = rj("inv_b.json")
+assert d["ok"] is False and d["failed"] == 2, d
+d, t = rj("inv_c.json"), rd("inv_c.trace")
+assert d["ok"] is False and d["failed"] == 5, d
+assert "[cas] testmeta=dep MISS" in t and "[cas] testmeta=mid HIT" in t and "[cas] testmeta=app HIT" in t, t
+assert "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t and "obj=HIT" in t, t
+d, t = rj("inv_d.json"), rd("inv_d.trace")
+assert d["ok"] is True and d["passed"] == 5, d
+assert "[cas] testmeta=dep MISS" in t and "[cas] testmeta=mid MISS" in t and "[cas] testmeta=app MISS" in t, t
+d, t = rj("inv_e.json"), rd("inv_e.trace")
+assert d["ok"] is False and d["failed"] == 5, d
+assert "[cas] test=dep MISS bin=" in t and "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t, t
+d, t = rj("inv_f.json"), rd("inv_f.trace")
+assert d["ok"] is True and d["passed"] == 5 and d["failed"] == 0, d
+assert "[cas] testmeta=app MISS" in t and "[cas] testmeta=mid MISS" in t and "[cas] testmeta=dep MISS" in t, t
+
+# 4
+assert s4_metas == 0, f"compile error must not write testmeta, found {s4_metas}"
+
+# 5
+sb, pr = rj("stats_before.json"), rj("prune.json")
+assert sb["ok"] is True and sb["bin"]["files"] > 0, sb
+assert pr["ok"] is True and pr["evicted"] > 0, pr
+assert s5_meta_after < meta_before, f"expected cache prune to evict testmeta ({meta_before} -> {s5_meta_after})"
+cl, sa = rj("clean.json"), rj("stats_after.json")
+assert cl["ok"] is True and cl["removed_files"] > 0, cl
+assert sa["ok"] is True and sa["total_files"] == 0 and sa["total_bytes"] == 0, sa
+assert s5_clean_metas == 0, f"expected 0 testmeta files after clean, got {s5_clean_metas}"
+
+# 6
+for j, cnt in ((1, s6_j1), (4, s6_j4)):
+    d = rj(f"v_j{j}.json")
+    assert d["ok"] is False, d
+    assert cnt == 0, f"a failed check (--jobs {j}) must not write testmeta: {cnt}"
+
+# 7
+d1, d2, tr = rj("toctou1.json"), rj("toctou2.json"), rd("toctou2.trace")
+assert d1["ok"] is True and d1["passed"] == 5 and d1["failed"] == 0, d1
+assert d2["ok"] is True and d2["passed"] == 5 and d2["failed"] == 0, d2
+assert "[cas] testmeta=app HIT okey=" in tr, tr
+
+# 8
+d, tr = rj("corrupt.json"), rd("corrupt.trace")
+assert d["ok"] is True and d["passed"] == 5 and d["failed"] == 0, d
+assert tr.count(" MISS key=") >= 3, tr
+
+# 9
+assert s9_nn == 0, f"link failure must not write non-NONE testmeta: {s9_nn}"
+
+# 10
+c, h, ht, f, ft = rd("sp_cold.json"), rd("sp_hot.json"), rd("sp_hot.trace"), rj("sp_flt.json"), rd("sp_flt.trace")
+assert c == h, f"cold vs hot JSON mismatch:\n{c}\nvs\n{h}"
+assert "[cas] testmeta=sp HIT okey=" in ht and "MISS" not in ht, ht
+assert "[cas] testmeta=sp HIT okey=" in ft and "MISS" not in ft, ft
+assert f["ok"] is True and f["total"] == 1 and f["passed"] == 1, f
+assert f["tests"][0]["name"] == 'tab\tname\\slash"quote', f
+
+# 11
+j1c, j1h, j4c, j4h = [rd(n) for n in ("p1_cold.json", "p1_hot.json", "p4_cold.json", "p4_hot.json")]
 assert j1c == j1h == j4c == j4h, "jobs 1 vs 4 cold/hot JSON parity mismatch"
-dlm = json.load(open(sys.argv[5]))
-tlm = open(sys.argv[6]).read()
+dlm, tlm = rj("p4_lm.json"), rd("p4_lm.trace")
 assert dlm["ok"] is True and dlm["passed"] == 5, dlm
 assert "[cas] testmeta=app HIT okey=" in tlm and "testmeta=app MISS" not in tlm, tlm
 assert "[cas] test=app MISS bin=" in tlm and "obj=HIT" in tlm, tlm
 PYEOF
-echo "(11) --jobs 1 vs --jobs 4 parity + cli_libs relink (testmeta HIT) -> OK"
+echo "(1-11) workspace testmeta HIT, invalidation, prune/clean, TOCTOU, corrupt, special chars, --jobs parity -> OK"
 
 }
 
@@ -843,38 +797,42 @@ win_dot_cases() {
 #     the cache path itself is active and cannot false-pass).
 WIN_DOT_DIR="$TMP_DIR/win_dot_cwd"
 mkdir -p "$WIN_DOT_DIR/tool" "$WIN_DOT_DIR/fix_dot/src" "$WIN_DOT_DIR/fix_local/src" "$WIN_DOT_DIR/fix_sys/src"
-# Fake clang-cl linker that embeds the contents of any CWD `.lib` passed on argv into the output file
+# Fake clang-cl linker in plain POSIX sh (avoids a python3 start per link).
 wf > "$WIN_DOT_DIR/tool/clang-cl" <<'EOF'
 #!/bin/sh
-exec python3 -S - "$@" <<'PYW'
-import os, sys
-out = None
-libs = []
-for a in sys.argv[1:]:
-    if a == "--version":
-        print("fake-clang-cl 1.0")
-        sys.exit(0)
-    if a.startswith("/Fe:"):
-        out = a[4:]
-    elif a.startswith("/Fe") and len(a) > 3:
-        out = a[3:]
-    elif a.endswith(".lib") and os.path.isfile(a):
-        libs.append(a)
-if not out:
-    for i, a in enumerate(sys.argv[1:]):
-        if a == "-o" and i + 1 < len(sys.argv[1:]):
-            out = sys.argv[1:][i + 1]
-if not out:
-    sys.stderr.write("fake clang-cl: missing output path\n")
-    sys.exit(1)
-cnt_path = os.environ.get("FAKE_WIN_LINK_COUNT", "")
-if cnt_path:
-    n = int(open(cnt_path).read().strip()) + 1 if os.path.isfile(cnt_path) else 1
-    open(cnt_path, "w").write(str(n))
-payload = b"WIN_EXE:" + b"|".join(open(p, "rb").read() for p in libs)
-open(out, "wb").write(payload)
-os.chmod(out, 0o755)
-PYW
+_out=""
+_libs=""
+_prev=""
+for _a do
+  case "$_a" in
+    --version) echo "fake-clang-cl 1.0"; exit 0 ;;
+    /Fe:*) _out="${_a#/Fe:}" ;;
+    /Fe*) [ "${#_a}" -gt 3 ] && _out="${_a#/Fe}" ;;
+    *.lib) [ -f "$_a" ] && _libs="${_libs}${_libs:+ }$_a" ;;
+  esac
+  [ "$_prev" = "-o" ] && [ -z "$_out" ] && _out="$_a"
+  _prev="$_a"
+done
+if [ -z "$_out" ]; then
+  echo "fake clang-cl: missing output path" >&2
+  exit 1
+fi
+if [ -n "${FAKE_WIN_LINK_COUNT:-}" ]; then
+  if [ -f "$FAKE_WIN_LINK_COUNT" ]; then
+    _n=$(( $(tr -d '[:space:]' < "$FAKE_WIN_LINK_COUNT") + 1 ))
+  else
+    _n=1
+  fi
+  printf '%s' "$_n" > "$FAKE_WIN_LINK_COUNT"
+fi
+printf 'WIN_EXE:' > "$_out"
+_first=1
+for _l in $_libs; do
+  [ "$_first" -eq 0 ] && printf '|' >> "$_out"
+  cat "$_l" >> "$_out"
+  _first=0
+done
+chmod 755 "$_out"
 EOF
 chmod +x "$WIN_DOT_DIR/tool/clang-cl"
 # Create a dummy amd64_win COFF archive so drv_rt_lib_detect_target recognizes PION_RT_LIB
@@ -985,17 +943,18 @@ printf 'import "up"\npub fn m() -> Int { up::five() }\n' > "$FB/app2/src/lib.pio
 printf 'test "m" { debug_assert(m() == 5, "m") }\n' > "$FB/app2/src/m_test.pion"
 # Run 1: `app` alone (serial path); run 2: the workspace, `--jobs 2` (parallel).
 for run in 1 2; do
-  if [ "$run" = 1 ]; then tgt="$FB/app"; want=1; else tgt="$FB"; want=2; fi
+  if [ "$run" = 1 ]; then tgt="$FB/app"; else tgt="$FB"; fi
   PION_CAS_TRACE=1 PION_CACHE_DIR="$FB/cas" "$PIONC" test --json --jobs 2 "$tgt" > "$FB/fb$run.json" 2> "$FB/fb$run.trace" \
     || fail "(16) run $run with an unloadable upstream stub: $(cat "$FB/fb$run.json" "$FB/fb$run.trace")"
   grep -q '^\[cas\] testmeta=app NOCACHE stub-fallback=up ' "$FB/fb$run.trace" || fail "(16) run $run must say the stub fell back: $(cat "$FB/fb$run.trace")"
   if grep -q '^\[cas\] testmeta=app.* HIT' "$FB/fb$run.trace"; then fail "(16) run $run reused a testmeta: $(cat "$FB/fb$run.trace")"; fi
-  python3 -S - "$FB/fb$run.json" "$want" <<'PYEOF' || fail "(16) run $run: json $(cat "$FB/fb$run.json")"
-import json, sys
-r = json.load(open(sys.argv[1]))
-assert r["ok"] is True and r.get("stub_fallbacks") == int(sys.argv[2]), r
-PYEOF
 done
+python3 -S - "$FB/fb1.json" "$FB/fb2.json" <<'PYEOF' || fail "(16) json check failed"
+import json, sys
+for idx, want in ((1, 1), (2, 2)):
+    r = json.load(open(sys.argv[idx]))
+    assert r["ok"] is True and r.get("stub_fallbacks") == want, (idx, r)
+PYEOF
 grep -q '^\[cas\] testmeta=app2 NOCACHE stub-fallback=up ' "$FB/fb2.trace" || fail "(16) parallel run must say app2's stub fell back: $(cat "$FB/fb2.trace")"
 if [ -d "$FB/cas/testmeta" ]; then
   # Only `up` (no tests: a `NONE` entry, no upstream) may have one.
@@ -1205,8 +1164,8 @@ PYEOF
       > "$XL/nr$r22.json" 2> "$XL/nr$r22.trace" || fail "(22) --no-run $r22: $(cat "$XL/nr$r22.trace")"
     grep -q '^\[cas\] testmeta=lp HIT okey=' "$XL/nr$r22.trace" || fail "(22) --no-run $r22 must HIT testmeta: $(cat "$XL/nr$r22.trace")"
     grep -q '^\[cas\] test=lp BYPASS bin=.* obj=HIT reason=LIBRARY_PATH$' "$XL/nr$r22.trace" || fail "(22) --no-run $r22 must relink from the reused object: $(cat "$XL/nr$r22.trace")"
-    nr_bin="$(python3 -S -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] and len(d["binaries"]) == 1, d; print(d["binaries"][0]["binary"])' "$XL/nr$r22.json")"
-    "$nr_bin" 0 > /dev/null 2>&1 || fail "(22) --no-run $r22 binary failed"
+    nr_bin="$(sed -n 's/.*"binary":"\([^"]*\)".*/\1/p' "$XL/nr$r22.json" | head -n 1)"
+    [ -n "$nr_bin" ] && "$nr_bin" 0 > /dev/null 2>&1 || fail "(22) --no-run $r22 binary failed"
   done
   # The same package with a `LIBRARY_PATH` of plain static archives only:
   # the binary is cached by the archive's content (MISS, then HIT), and a
@@ -1243,7 +1202,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
     ar rcs "$1" "$NR/nr23.o"
   }
   nr_bin_of() {
-    python3 -S -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] and len(d["binaries"]) == 1, d; print(d["binaries"][0]["binary"])' "$1"
+    sed -n 's/.*"binary":"\([^"]*\)".*/\1/p' "$1" | head -n 1
   }
   printf '[package]\nname = "nr_m"\nversion = "0.1.0"\n\n[link]\nlibs = ["m"]\n' > "$NR/m_pkg/pion.toml"
   printf 'pub fn v() -> Int64 { 1L }\n' > "$NR/m_pkg/src/lib.pion"
@@ -1391,13 +1350,12 @@ let data_txt : String = include_str("data.txt")
 pub fn embed_flag() -> Option[String] { flag_val }
 pub fn embed_data() -> String { data_txt }
 EOF
-python3 -S - "$PE/pkg/src" <<'PY'
-import os, sys
-src = sys.argv[1]
-for i in range(20):
-    with open(os.path.join(src, f"p{i:02d}.pion"), "w", encoding="utf-8") as f:
-        f.write(f"pub fn pf_{i:02d}(x : Int) -> Int {{ x + {i} }}\n")
-PY
+_pe_i=0
+while [ "$_pe_i" -lt 20 ]; do
+  _pe_pad=$(printf '%02d' "$_pe_i")
+  printf 'pub fn pf_%s(x : Int) -> Int { x + %d }\n' "$_pe_pad" "$_pe_i" > "$PE/pkg/src/p${_pe_pad}.pion"
+  _pe_i=$((_pe_i + 1))
+done
 wf > "$PE/pkg/src/lib.pion" <<'EOF'
 pub fn pe_sum(x : Int) -> Int {
   pf_00(x) + pf_01(x) + pf_02(x) + pf_03(x) + embed_data().length()
@@ -1427,21 +1385,12 @@ test "pe_check" {
 EOF
 }
 list_prodchk_keys() {
-  python3 -S - "$1" <<'PY'
-import os, sys
-d = os.path.join(sys.argv[1], "testmeta")
-out = []
-if os.path.isdir(d):
-    for name in sorted(os.listdir(d)):
-        if name.endswith(".tsv"):
-            p = os.path.join(d, name)
-            try:
-                if open(p, "r", encoding="utf-8").read() == "PRODCHK OK\n":
-                    out.append(name[:-4])
-            except OSError:
-                pass
-print("\n".join(out))
-PY
+  for _pk_p in "$1/testmeta"/*.tsv; do
+    [ -f "$_pk_p" ] || continue
+    if printf 'PRODCHK OK\n' | cmp -s - "$_pk_p"; then
+      basename "$_pk_p" .tsv
+    fi
+  done | LC_ALL=C sort
 }
 PE_CAS="$PE/cas"
 write_pe_test "a" "cold"
@@ -1464,14 +1413,6 @@ pub fn pf_00(x : Int) -> Int { x + 10 - 10 }
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=a --jobs 4 --json "$PE/pkg" > "$PE/c.json" 2> "$PE/c.trace" || fail "(24c) prod body edit failed: $(cat "$PE/c.json" "$PE/c.trace")"
 if grep -q '^\[cas\] test-prodchk=pe_pkg HIT' "$PE/c.trace"; then fail "(24c) must miss PRODCHK on prod edit: $(cat "$PE/c.trace")"; fi
-python3 -S - "$PE/c.trace" <<'PY' || fail "(24c) expected incremental prodchk-rec-v1 pkg_check_on"
-import re, sys
-tr = open(sys.argv[1], "r", encoding="utf-8").read()
-hits = re.findall(r'^\[cas\] checked=pe_pkg files=(\d+)/(\d+)$', tr, re.M)
-prod = [(int(a), int(b)) for a, b in hits if int(b) == 22]
-assert prod, f"expected prod check trace (*/22), got {hits}\n{tr}"
-assert all(a < b for a, b in prod), f"expected incremental checked < total, got {prod}\n{tr}"
-PY
 PE_KEYS_A1="$(list_prodchk_keys "$PE_CAS")"
 [ "$(printf '%s\n' "$PE_KEYS_A1" | grep -c .)" -eq 2 ] || fail "(24c) expected 2 PRODCHK OK files, got: $PE_KEYS_A1"
 
@@ -1528,13 +1469,6 @@ wf > "$PE/pkg/src/p03.pion" <<'EOF'
 pub fn pf_03(x : Int) -> Int { x + 13 - 10 }
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$PE_CAS" "$PIONC" test -DFLAG=a --jobs 4 --json "$PE/pkg" > "$PE/g.json" 2> "$PE/g.trace" || fail "(24g) incremental after prod build failed: $(cat "$PE/g.json" "$PE/g.trace")"
-python3 -S - "$PE/g.trace" <<'PY' || fail "(24g) expected incremental drv_check_prod_sources_inc"
-import re, sys
-tr = open(sys.argv[1], "r", encoding="utf-8").read()
-hits = re.findall(r'^\[cas\] checked=pe_pkg files=(\d+)/(\d+)$', tr, re.M)
-prod = [(int(a), int(b)) for a, b in hits if int(b) == 22]
-assert prod and all(a < b for a, b in prod), f"expected incremental prod check (*/22), got {hits}\n{tr}"
-PY
 PE_KEYS_G="$(list_prodchk_keys "$PE_CAS")"
 cp "$PE/pkg/src/p04.pion" "$PE/p04.pion.orig"
 wf > "$PE/pkg/src/p04.pion" <<'EOF'
@@ -1548,6 +1482,26 @@ set -e
 [ "$rc" -ne 0 ] || fail "(24g2) prod referencing [dev-dependencies] after prod build must fail: $(cat "$PE/g2.json")"
 [ "$(list_prodchk_keys "$PE_CAS")" = "$PE_KEYS_G" ] || fail "(24g2) dev-dep violation after prod build wrote PRODCHK OK"
 mv "$PE/p04.pion.orig" "$PE/pkg/src/p04.pion"
+python3 -S - "$PE" "${XL:-}" "${NR:-}" "$(uname -s)" <<'PY' || fail "(22/23/24) batched JSON/trace verification failed"
+import json, os, re, sys
+pe, xl, nr, os_name = sys.argv[1:5]
+if xl:
+    for r in (1, 2):
+        d = json.load(open(os.path.join(xl, f"nr{r}.json")))
+        assert d["ok"] and len(d["binaries"]) == 1, (f"nr{r}", d)
+if nr:
+    specs = ["m1", "m2", "m3", "o1", "o2", "o3", "o4"]
+    if os_name == "Darwin":
+        specs += ["fw1", "fw2", "fw3"]
+    for s in specs:
+        d = json.load(open(os.path.join(nr, f"{s}.json")))
+        assert d["ok"] and len(d["binaries"]) == 1, (s, d)
+for label in ("c", "g"):
+    tr = open(os.path.join(pe, f"{label}.trace"), "r", encoding="utf-8").read()
+    hits = re.findall(r'^\[cas\] checked=pe_pkg files=(\d+)/(\d+)$', tr, re.M)
+    prod = [(int(a), int(b)) for a, b in hits if int(b) == 22]
+    assert prod and all(a < b for a, b in prod), (label, hits, tr)
+PY
 echo "(24) grouped dev-dep pkg with build_define + include_str: PRODCHK HIT, incremental prodchk-rec-v1 & prod_reuse, -DFLAG isolation, missing/deleted embed & dev-dep rejection -> OK"
 
 }
@@ -1636,28 +1590,15 @@ QCAS="$QC/cas"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 1 --filter "chunk_alpha" "$QC/pkg" > "$QC/a.out" 2> "$QC/a.trace" || fail "(21a) cold --jobs 1 chunked test failed: $(cat "$QC/a.trace")"
 grep -q '^\[cas\] test=bigtest chunks=' "$QC/a.trace" || fail "(21a) expected chunked QBE trace: $(cat "$QC/a.trace")"
 assert_no_tmp_ssa "$QCAS"
-python3 -S - "$QCAS" "$QC/a.trace" <<'PY'
-import glob, os, re, sys
-cas, tr_p = sys.argv[1], sys.argv[2]
-tr = open(tr_p, "r", encoding="utf-8").read()
-m = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+) okey=([0-9a-f]+)', tr, re.M)
-assert m, f"missing chunks trace: {tr}"
-n_tot, n_hit, n_miss = int(m.group(1)), int(m.group(2)), int(m.group(3))
-assert n_tot >= 2 and n_hit == 0 and n_miss == n_tot, f"cold expected all miss, got {m.group(0)}"
-mans = glob.glob(os.path.join(cas, "obj", "*.objs"))
-assert len(mans) == 1, f"expected 1 objs-v2 manifest in obj/, got {mans}"
-lines = open(mans[0], "r", encoding="utf-8").read().splitlines()
-assert lines[0].startswith("objs-v2\t"), f"bad header: {lines[0]}"
-ckeys = [ln.split("\t")[0] for ln in lines[1:] if ln]
-assert len(ckeys) == n_tot, f"manifest chunk count {len(ckeys)} != {n_tot}"
-for ck in ckeys:
-    assert os.path.isfile(os.path.join(cas, "obj", ck + ".o")), f"missing chunk .o: {ck}"
-    assert os.path.isfile(os.path.join(cas, "obj", ck + ".cmeta")), f"missing chunk .cmeta: {ck}"
-tb_objs = glob.glob(os.path.join(cas, "testbin", "*.o"))
-assert len(tb_objs) == 0, f"expected no monolith testbin/*.o for chunked pkg, got {tb_objs}"
-tmps = glob.glob(os.path.join(cas, "ssa_tmp", "**", "*.ssa*"), recursive=True)
-assert len(tmps) == 0, f"leaked temp ssa files: {tmps}"
-PY
+_q21a_mans=0
+for _qm in "$QCAS/obj"/*.objs; do
+  [ -f "$_qm" ] || continue
+  _q21a_mans=$((_q21a_mans + 1))
+  cp "$_qm" "$QC/a.manifest"
+done
+[ "$_q21a_mans" -eq 1 ] || fail "(21a) expected 1 objs-v2 manifest in obj/, got $_q21a_mans"
+[ "$(find "$QCAS/testbin" -maxdepth 1 -name '*.o' 2>/dev/null | wc -l | tr -d ' ')" -eq 0 ] || fail "(21a) unexpected monolith testbin/*.o"
+[ "$(find "$QCAS/ssa_tmp" -name '*.ssa*' 2>/dev/null | wc -l | tr -d ' ')" -eq 0 ] || fail "(21a) leaked temp ssa files"
 
 # 21b: Switch --filter AND --jobs 4 -> hits --jobs 1 testmeta + testbin (0 QBE, bins built=0)
 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_beta" "$QC/pkg" > "$QC/b.out" 2> "$QC/b.trace" || fail "(21b) filter+--jobs 4 switch failed: $(cat "$QC/b.trace")"
@@ -1687,14 +1628,6 @@ test "chunk_beta" {
 }
 PION
 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_beta" "$QC/pkg" > "$QC/d.out" 2> "$QC/d.trace" || fail "(21d) incremental chunked test failed: $(cat "$QC/d.trace")"
-python3 -S - "$QC/d.trace" <<'PY'
-import re, sys
-tr = open(sys.argv[1], "r", encoding="utf-8").read()
-m = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+)', tr, re.M)
-assert m, f"missing chunks trace on edit: {tr}"
-n_tot, n_hit, n_miss = int(m.group(1)), int(m.group(2)), int(m.group(3))
-assert n_tot >= 2 and n_hit >= 1 and n_miss < n_tot, f"expected partial chunk reuse, got {m.group(0)}"
-PY
 
 # 21e: Delete one chunk .o AND corrupt another chunk .o -> cleanly self-heals & passes
 python3 -S - "$QCAS" <<'PY'
@@ -1734,21 +1667,13 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_a
 if grep -q '^\[cas\] testmeta=bigtest HIT' "$QC/e2.trace"; then
   fail "(21e2) testmeta must miss on a bit-flipped chunk: $(cat "$QC/e2.trace")"
 fi
-python3 -S - "$QC/e2.trace" <<'PY'
-import re, sys
-tr = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+)', tr, re.M)
-assert m, f"missing chunks trace after bit flip: {tr}"
-n_tot, n_hit, n_miss = int(m.group(1)), int(m.group(2)), int(m.group(3))
-assert n_tot >= 2 and n_miss == 1 and n_hit == n_tot - 1, f"expected exactly the flipped chunk rebuilt, got {m.group(0)}"
-PY
 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/e3.out" 2> "$QC/e3.trace" || fail "(21e2) rerun after repair failed: $(cat "$QC/e3.trace")"
 grep -q '^\[cas\] testmeta=bigtest HIT okey=' "$QC/e3.trace" || fail "(21e2) expected testmeta HIT after repair: $(cat "$QC/e3.trace")"
 
 # 21i: pack-ci --drop-testbin keeps testmeta/: the next run skips checking and
 # emitting the package (testmeta HIT, chunks HIT, 0 QBE) and only relinks.
 PCI="$(PION_CACHE_DIR="$QCAS" "$PIONC" cache pack-ci --json --cache-dir "$QCAS" --git-dir "$QC/nogit" --drop-testbin)" || fail "(21i) pack-ci --drop-testbin: $PCI"
-printf '%s' "$PCI" | python3 -S -c 'import json, sys; d = json.loads(sys.stdin.read().splitlines()[-1]); sys.exit(0 if "testbin" in d["removed_dirs"] and "testmeta" not in d["removed_dirs"] else "removed_dirs %s" % d["removed_dirs"])' || fail "(21i) pack-ci report: $PCI"
+printf '%s\n' "$PCI" > "$QC/i.pci"
 [ ! -e "$QCAS/testbin" ] || fail "(21i) --drop-testbin left testbin/"
 ls "$QCAS"/testmeta/*.tsv > /dev/null 2>&1 || fail "(21i) --drop-testbin removed testmeta/"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --json "$QC/pkg" > "$QC/i.out" 2> "$QC/i.trace" || fail "(21i) run after --drop-testbin failed: $(cat "$QC/i.out" "$QC/i.trace")"
@@ -1800,18 +1725,30 @@ printf 'junk' > "$SMCAS/testbin/uctmp_0123456789abcdef.o"
 printf 'junk' > "$SMCAS/testbin/fake.o.tmp.123_0123456789ab"
 printf 'junk' > "$SMCAS/ssa/fake.reach.tmp.123_0123456789ab"
 PCI_SM="$(PION_CACHE_DIR="$SMCAS" "$PIONC" cache pack-ci --json --cache-dir "$SMCAS" --git-dir "$QC/nogit" --drop-ssa --drop-testbin)" || fail "(21j) pack-ci: $PCI_SM"
-printf '%s' "$PCI_SM" | python3 -S -c 'import json, sys; d = json.loads(sys.stdin.read().splitlines()[-1]); sys.exit(0 if "testbin" in d["removed_dirs"] and "testmeta" not in d["removed_dirs"] else "removed_dirs %s" % d["removed_dirs"])' || fail "(21j) pack-ci report: $PCI_SM"
-python3 -S - "$SMCAS" <<'PY' || fail "(21j) testbin/ssa contents after pack-ci"
-import os, sys
-cas = sys.argv[1]
-tb = sorted(os.listdir(os.path.join(cas, "testbin")))
-assert any(f.endswith(".o") for f in tb) and any(f.endswith(".reach") for f in tb), tb
-assert all(f.endswith((".o", ".reach")) and not f.startswith("uctmp_") and ".tmp." not in f for f in tb), tb
-ssa_dir = os.path.join(cas, "ssa")
-if os.path.isdir(ssa_dir):
-    sf = sorted(os.listdir(ssa_dir))
-    assert all(f.endswith((".syms", ".reach")) and ".tmp." not in f for f in sf), sf
-PY
+printf '%s\n' "$PCI_SM" > "$QC/j.pci"
+_j_o=0; _j_r=0
+for _f in "$SMCAS/testbin"/*; do
+  [ -e "$_f" ] || continue
+  _bn="$(basename "$_f")"
+  case "$_bn" in
+    uctmp_*|*.tmp.*) fail "(21j) transient/uctmp left in testbin: $_bn" ;;
+    *.o) _j_o=1 ;;
+    *.reach) _j_r=1 ;;
+    *) fail "(21j) unexpected file in testbin: $_bn" ;;
+  esac
+done
+[ "$_j_o" -eq 1 ] && [ "$_j_r" -eq 1 ] || fail "(21j) expected .o and .reach in testbin after pack-ci"
+if [ -d "$SMCAS/ssa" ]; then
+  for _f in "$SMCAS/ssa"/*; do
+    [ -e "$_f" ] || continue
+    _bn="$(basename "$_f")"
+    case "$_bn" in
+      *.tmp.*) fail "(21j) transient left in ssa: $_bn" ;;
+      *.syms|*.reach) ;;
+      *) fail "(21j) unexpected file in ssa: $_bn" ;;
+    esac
+  done
+fi
 PION_CAS_TRACE=1 PION_CACHE_DIR="$SMCAS" "$PIONC" test --jobs 4 --json --write-reach "$QC/small_r2.json" "$SM" > "$QC/j1.out" 2> "$QC/j1.trace" || fail "(21j) warm smalltest failed: $(cat "$QC/j1.out" "$QC/j1.trace")"
 grep -q '^\[cas\] testmeta=smalltest HIT okey=' "$QC/j1.trace" || fail "(21j) expected testmeta HIT on single-.o pkg: $(cat "$QC/j1.trace")"
 grep -q '^\[cas\] test=smalltest MISS bin=.* obj=HIT' "$QC/j1.trace" || fail "(21j) expected obj=HIT relink on single-.o pkg: $(cat "$QC/j1.trace")"
@@ -1833,13 +1770,11 @@ mkdir -p "$QCAS_BAD/obj" "$QCAS_BAD/testbin" "$QCAS_BAD/testmeta"
 e2e_seed_ccver "$QCAS_BAD"
 printf 'not-a-dir\n' > "$QCAS_BAD/pins"
 PION_CACHE_DIR="$QCAS_BAD" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/f.out" 2> "$QC/f.trace" || fail "(21f) bad-pins chunked test failed: $(cat "$QC/f.trace")"
-python3 -S - "$QCAS_BAD" <<'PY'
-import os, sys
-cas = sys.argv[1]
-for sub in ("obj", "testbin", "testmeta"):
-    entries = os.listdir(os.path.join(cas, sub))
-    assert len(entries) == 0, f"bad-pins path wrote to shared {sub}/: {entries}"
-PY
+for _sub in obj testbin testmeta; do
+  for _e in "$QCAS_BAD/$_sub"/* "$QCAS_BAD/$_sub"/.[!.]*; do
+    if [ -e "$_e" ]; then fail "(21f) bad-pins path wrote to shared $_sub/: $_e"; fi
+  done
+done
 ) > "$QC/sub_f.log" 2>&1 &
 _P21F=$!
 
@@ -1871,19 +1806,44 @@ for _pair in "21j:$_P21J:$QC/sub_j.log" "21f:$_P21F:$QC/sub_f.log" "21g:$_P21G:$
   fi
 done
 [ "$_sub_fail" -eq 0 ] || fail "(21) parallel chunk sub-checks failed"
+python3 -S - "$QC" "$QCAS" <<'PY' || fail "(21) batched chunk trace/report verification failed"
+import json, os, re, sys
+qc, cas = sys.argv[1:3]
+tr_a = open(os.path.join(qc, "a.trace"), "r", encoding="utf-8").read()
+m = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+) okey=([0-9a-f]+)', tr_a, re.M)
+assert m, f"21a missing chunks trace: {tr_a}"
+n_tot, n_hit, n_miss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+assert n_tot >= 2 and n_hit == 0 and n_miss == n_tot, m.group(0)
+lines = open(os.path.join(qc, "a.manifest"), "r", encoding="utf-8").read().splitlines()
+assert lines[0].startswith("objs-v2\t"), f"21a bad header: {lines[0]}"
+ckeys = [ln.split("\t")[0] for ln in lines[1:] if ln]
+assert len(ckeys) == n_tot, (len(ckeys), n_tot)
+for ck in ckeys:
+    assert os.path.isfile(os.path.join(cas, "obj", ck + ".o")), ck
+    assert os.path.isfile(os.path.join(cas, "obj", ck + ".cmeta")), ck
+tr_d = open(os.path.join(qc, "d.trace"), "r", encoding="utf-8").read()
+md = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+)', tr_d, re.M)
+assert md and int(md.group(1)) >= 2 and int(md.group(2)) >= 1 and int(md.group(3)) < int(md.group(1)), tr_d
+tr_e2 = open(os.path.join(qc, "e2.trace"), "r", encoding="utf-8").read()
+me = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+)', tr_e2, re.M)
+assert me and int(me.group(1)) >= 2 and int(me.group(3)) == 1 and int(me.group(2)) == int(me.group(1)) - 1, tr_e2
+for tag in ("i", "j"):
+    raw = [l for l in open(os.path.join(qc, f"{tag}.pci"), "r", encoding="utf-8").read().splitlines() if l.strip()]
+    d = json.loads(raw[-1])
+    assert "testbin" in d["removed_dirs"] and "testmeta" not in d["removed_dirs"], (tag, d)
+PY
 echo "(21) large test/bench QBE chunking + objs-v2 reuse + self-heal + --jobs 1<->4 parity + bad-pins isolation + testmeta kept by pack-ci --drop-testbin -> OK"
 
 }
 
-# Four balanced independent groups (~6.5-6.9s each on M5 Pro, vs 16.5s macOS
-# pair / 26.5s Linux serial): every group gets its own TMP_DIR & PION_CACHE_DIR.
+# Four balanced independent groups (win_dot and none_fb_and_embed_none moved
+# from tm_group_2 to tm_group_3 to even wall time): every group gets its own
+# TMP_DIR & PION_CACHE_DIR.
 tm_group_1() {
   workspace_cases
 }
 
 tm_group_2() {
-  win_dot_cases
-  none_fb_and_embed_none_cases
   chunk_cases
 }
 
@@ -1891,6 +1851,8 @@ tm_group_3() {
   zero_stub_cases
   dot_lib_cases
   embed_and_stub_cases
+  win_dot_cases
+  none_fb_and_embed_none_cases
 }
 
 tm_group_4() {

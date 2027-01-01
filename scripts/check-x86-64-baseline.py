@@ -16,6 +16,7 @@ Usage:
   python3 -S scripts/check-x86-64-baseline.py [--unstripped-pair STRIPPED=UNSTRIPPED | --notes-only FILE | FILE] ...
   python3 -S scripts/check-x86-64-baseline.py --self-test
 """
+import json
 import os
 import re
 import struct
@@ -790,13 +791,317 @@ def _run_parallel(items, fn, max_workers=4):
     return results
 
 
+def _read_elf64_alloc_spans(path):
+    """Return sorted (start, end) ranges for all non-empty SHF_ALLOC sections."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    if struct.unpack_from("<H", data, 18)[0] != 62:
+        return None
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    if e_shnum == 0 or e_shoff == 0 or e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(data):
+        return None
+    spans = []
+    for i in range(e_shnum):
+        _sh_name, _sh_type, sh_flags, sh_addr, _sh_off, sh_size = struct.unpack_from("<IIQQQQ", data, e_shoff + i * e_shentsize)
+        if (sh_flags & 2) and sh_size > 0:
+            spans.append((sh_addr, sh_addr + sh_size))
+    spans.sort()
+    return spans
+
+
+def _coalesce_ranges(ranges, max_ranges=4):
+    """Merge overlapping/adjacent ranges, then merge smallest gaps until len <= max_ranges."""
+    merged = []
+    for s_addr, e_addr in sorted(ranges):
+        if merged and s_addr <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e_addr))
+        else:
+            merged.append((s_addr, e_addr))
+    if max_ranges < 1 or len(merged) <= max_ranges:
+        return merged
+    gaps = sorted(
+        ((merged[i + 1][0] - merged[i][1], i) for i in range(len(merged) - 1)),
+        reverse=True,
+    )
+    cut_after = set(idx for _gap, idx in gaps[: max_ranges - 1])
+    out = []
+    start = merged[0][0]
+    for i, (_s, e) in enumerate(merged):
+        if i in cut_after or i == len(merged) - 1:
+            out.append((start, e))
+            if i + 1 < len(merged):
+                start = merged[i + 1][0]
+    return out
+
+
+def _filter_disasm_to_ranges_bytes(raw, keep_ranges):
+    """Filter raw objdump bytes to keep headers and lines whose hex address lies in keep_ranges."""
+    if not keep_ranges:
+        return b""
+    n_keep = len(keep_ranges)
+    ki = 0
+    out = []
+    for line in raw.splitlines(True):
+        if line[:1] == b" ":
+            ct = line.find(b":\t")
+            if ct > 0:
+                try:
+                    addr = int(line[:ct], 16)
+                except ValueError:
+                    out.append(line)
+                    continue
+                while ki < n_keep and addr >= keep_ranges[ki][1]:
+                    ki += 1
+                if ki < n_keep and keep_ranges[ki][0] <= addr < keep_ranges[ki][1]:
+                    out.append(line)
+                continue
+        elif b":\t" in line:
+            ct = line.find(b":\t")
+            try:
+                addr = int(line[:ct], 16)
+            except ValueError:
+                out.append(line)
+                continue
+            while ki < n_keep and addr >= keep_ranges[ki][1]:
+                ki += 1
+            if ki < n_keep and keep_ranges[ki][0] <= addr < keep_ranges[ki][1]:
+                out.append(line)
+            continue
+        out.append(line)
+    return b"".join(out)
+
+
+def _read_elf64_exec_section_slices(path):
+    """Return list of (name, sh_addr, sh_size, file_off, bytes) for SHF_EXECINSTR sections."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    if struct.unpack_from("<H", data, 18)[0] != 62:
+        return None
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if e_shnum == 0 or e_shoff == 0 or e_shstrndx >= e_shnum:
+        return None
+    if e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(data):
+        return None
+    secs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    str_off, str_size = secs[e_shstrndx][4], secs[e_shstrndx][5]
+    if str_off + str_size > len(data):
+        return None
+    out = []
+    for sh_name, sh_type, sh_flags, sh_addr, sh_off, sh_size, *_rest in secs:
+        if (sh_flags & 4) and sh_type != 8 and sh_size > 0:
+            if sh_off + sh_size > len(data):
+                return None
+            ns = str_off + sh_name
+            ne = data.find(b"\0", ns, str_off + str_size)
+            if ne < 0:
+                return None
+            name = data[ns:ne].decode("ascii", "replace")
+            out.append((name, sh_addr, sh_addr + sh_size, data[sh_off:sh_off + sh_size]))
+    out.sort(key=lambda x: x[1])
+    return out
+
+
+def _build_fallback_elf(target_path, merged, sym_labels, out_path):
+    """Pack only the fallback ranges (plus their symbols) into one tiny ELF64.
+
+    Returns True on success, or False if any range cannot be sliced cleanly from
+    a single SHF_EXECINSTR section of target_path (caller falls back to direct
+    objdump -d calls on target_path).
+    """
+    try:
+        exec_secs = _read_elf64_exec_section_slices(target_path)
+    except OSError:
+        return False
+    if not exec_secs:
+        return False
+    slices = []
+    for s_addr, e_addr in merged:
+        hit = None
+        for sec_name, va0, va1, sec_bytes in exec_secs:
+            if va0 <= s_addr and e_addr <= va1:
+                off = s_addr - va0
+                hit = (sec_name, s_addr, e_addr, sec_bytes[off:off + (e_addr - s_addr)])
+                break
+        if hit is None:
+            return False
+        slices.append(hit)
+
+    shstr = bytearray(b"\0")
+    shstr_offs = {}
+
+    def add_shstr(name):
+        if name not in shstr_offs:
+            shstr_offs[name] = len(shstr)
+            shstr.extend(name.encode("ascii", "replace") + b"\0")
+        return shstr_offs[name]
+
+    strtab = bytearray(b"\0")
+    syms = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
+    for sec_idx, (_sec_name, s_addr, e_addr, _buf) in enumerate(slices, start=1):
+        for sym_addr in sorted(a for a in sym_labels if s_addr <= a < e_addr):
+            sym_name, sym_end = sym_labels[sym_addr]
+            if not sym_name:
+                continue
+            name_off = len(strtab)
+            strtab.extend(sym_name.encode("ascii", "replace") + b"\0")
+            sz = max(0, min(e_addr, sym_end) - sym_addr) if sym_end is not None else (e_addr - sym_addr)
+            syms.append(struct.pack("<IBBHQQ", name_off, (1 << 4) | 2, 0, sec_idx, sym_addr, sz))
+
+    sym_bytes = b"".join(syms)
+    symtab_name = add_shstr(".symtab")
+    strtab_name = add_shstr(".strtab")
+    shstrtab_name = add_shstr(".shstrtab")
+    sec_name_offs = [add_shstr(sn) for sn, _s, _e, _b in slices]
+
+    blob = bytearray(64)
+    sec_hdrs = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+    for (sec_name, s_addr, e_addr, buf), nm_off in zip(slices, sec_name_offs):
+        off = len(blob)
+        blob.extend(buf)
+        sec_hdrs.append(struct.pack("<IIQQQQIIQQ", nm_off, 1, 6, s_addr, off, len(buf), 0, 0, 1, 0))
+
+    k = len(slices)
+    while len(blob) % 8:
+        blob.append(0)
+    sym_off = len(blob)
+    blob.extend(sym_bytes)
+    str_off = len(blob)
+    blob.extend(strtab)
+    shstr_off = len(blob)
+    blob.extend(shstr)
+    while len(blob) % 8:
+        blob.append(0)
+    sh_off = len(blob)
+
+    sec_hdrs.append(struct.pack("<IIQQQQIIQQ", symtab_name, 2, 0, 0, sym_off, len(sym_bytes), k + 2, 1, 8, 24))
+    sec_hdrs.append(struct.pack("<IIQQQQIIQQ", strtab_name, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0))
+    sec_hdrs.append(struct.pack("<IIQQQQIIQQ", shstrtab_name, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0))
+    blob.extend(b"".join(sec_hdrs))
+
+    ehdr = bytearray(64)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4] = 2
+    ehdr[5] = 1
+    ehdr[6] = 1
+    struct.pack_into("<HHI", ehdr, 16, 2, 62, 1)  # ET_EXEC, EM_X86_64, EV_CURRENT
+    struct.pack_into("<Q", ehdr, 40, sh_off)
+    struct.pack_into("<HHHHHH", ehdr, 52, 64, 0, 0, 64, len(sec_hdrs), k + 3)
+    blob[0:64] = ehdr
+
+    with open(out_path, "wb") as f:
+        f.write(blob)
+    return True
+
+
+def _run_coalesced_fallbacks(
+    target_path,
+    fallback_ranges,
+    ends,
+    allowlist_key,
+    jtbl_ranges,
+    jtbl_fn_ends,
+    redisassemble_fn,
+    sym_labels=None,
+):
+    """Verify all fallback ranges in 1 objdump call via a tiny synthetic ELF64.
+
+    When target_path cannot be sliced (e.g. mocked objdump in unit tests or a
+    range straddling sections), falls back to <= 4 coalesced objdump -d calls
+    filtered strictly back to `merged` so errors and insn_count stay exact.
+    """
+    if not fallback_ranges:
+        return [], 0
+    merged = []
+    for s_addr, e_addr in sorted(fallback_ranges):
+        if merged and s_addr <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e_addr))
+        else:
+            merged.append((s_addr, e_addr))
+    env = dict(os.environ, LC_ALL="C")
+
+    if sym_labels and os.path.isfile(target_path):
+        with tempfile.TemporaryDirectory() as td:
+            synth = os.path.join(td, "fb.elf")
+            if _build_fallback_elf(target_path, merged, sym_labels, synth):
+                res = subprocess.run(
+                    ["objdump", "-d", synth],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                if res.returncode != 0:
+                    detail = res.stderr.decode("utf-8", "replace").strip()
+                    raise RuntimeError(f"objdump -d {synth} (fallback slices of {target_path}) failed (exit {res.returncode}): {detail}")
+                synth_redis = (lambda s, e: redisassemble_range(synth, s, e)) if redisassemble_fn is not None else None
+                fb_errs, _, fb_cnt = check_disassembly(
+                    target_path,
+                    res.stdout.decode("utf-8", "replace"),
+                    ends=ends,
+                    allowlist_key=allowlist_key,
+                    jtbl_ranges=jtbl_ranges,
+                    jtbl_fn_ends=jtbl_fn_ends,
+                    redisassemble_fn=synth_redis,
+                )
+                # Normalize synthetic temp path prefix in any diagnostics back to target_path.
+                fb_errs = [e.replace(synth, target_path) for e in fb_errs]
+                return fb_errs, fb_cnt
+
+    coalesced = _coalesce_ranges(merged, max_ranges=4)
+    need_filter = len(coalesced) < len(merged)
+
+    def run_fallback(rng):
+        s_addr, e_addr = rng
+        res = subprocess.run(
+            [
+                "objdump", "-d",
+                f"--start-address={s_addr:#x}",
+                f"--stop-address={e_addr:#x}",
+                target_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
+        out_b = res.stdout
+        if need_filter:
+            out_b = _filter_disasm_to_ranges_bytes(out_b, merged)
+        return check_disassembly(
+            target_path,
+            out_b.decode("utf-8", "replace"),
+            ends=ends,
+            allowlist_key=allowlist_key,
+            jtbl_ranges=jtbl_ranges,
+            jtbl_fn_ends=jtbl_fn_ends,
+            redisassemble_fn=redisassemble_fn,
+        )
+
+    errors = []
+    insn_count = 0
+    for r_errs, _, r_cnt in _run_parallel(coalesced, run_fallback, max_workers=4):
+        errors.extend(r_errs)
+        insn_count += r_cnt
+    return errors, insn_count
+
+
 def _split_exec_ranges(target_path, ends):
     """Return disjoint (start, stop) ranges covering all SHF_EXECINSTR sections, or None."""
     if not ends:
         return None
     try:
         secs = read_elf64_ro_alloc_sections(target_path)
+        all_alloc = _read_elf64_alloc_spans(target_path)
     except (OSError, RuntimeError):
+        return None
+    if not all_alloc:
         return None
     exec_secs = [
         (sn, va, va + sz)
@@ -840,15 +1145,40 @@ def _split_exec_ranges(target_path, ends):
     if len(cuts) < 3:
         return None
     cuts.append(t_end)
-    ranges = []
+    raw_ranges = []
     for sn, s0, s1 in exec_secs:
         if sn == ".text":
             for a, b in zip(cuts, cuts[1:]):
-                ranges.append((a, b))
+                raw_ranges.append((a, b))
         else:
-            ranges.append((s0, s1))
+            raw_ranges.append((s0, s1))
+    # Merge adjacent exec sections when no non-exec SHF_ALLOC section sits in the gap
+    # so tiny .init/.fini/.text.startup/.text.unlikely/.plt sections share the 4 workers
+    # instead of each spawning another objdump process over the whole ELF.
+    def has_intervening_alloc(gap_lo, gap_hi):
+        if gap_lo >= gap_hi:
+            return False
+        for a0, a1 in all_alloc:
+            if a1 <= gap_lo:
+                continue
+            if a0 >= gap_hi:
+                break
+            return True
+        return False
+
+    merged_exec = []
+    for s0, s1 in raw_ranges:
+        if merged_exec and not has_intervening_alloc(merged_exec[-1][1], s0):
+            # Keep the 4 .text cuts separate; absorb only non-.text neighbors into ends.
+            prev_s, prev_e = merged_exec[-1]
+            if (prev_s >= t_start and prev_e <= t_end) and (s0 >= t_start and s1 <= t_end):
+                merged_exec.append((s0, s1))
+            else:
+                merged_exec[-1] = (prev_s, s1)
+        else:
+            merged_exec.append((s0, s1))
     sec_ends = {sn: va + sz for sn, (_st, _fl, va, sz, _b) in secs.items()}
-    return ranges, sec_ends
+    return merged_exec, sec_ends
 
 
 def _check_nsri_disassembly(
@@ -863,6 +1193,7 @@ def _check_nsri_disassembly(
     allow_small=False,
     sec_ends_cache=None,
     check_nonzero=True,
+    out_fallback_ranges=None,
 ):
     """Fast pass over `objdump -d --no-show-raw-insn` for single ELFs.
 
@@ -900,6 +1231,7 @@ def _check_nsri_disassembly(
     ri = 0
     insn_count = 0
     fallback_ranges = []
+    fallback_syms = {}
 
     seg_meta = []
     for si in range(n_segs):
@@ -1039,6 +1371,7 @@ def _check_nsri_disassembly(
             if stop_addr is None or stop_addr <= cur_sym_start:
                 return None
             fallback_ranges.append((cur_sym_start, stop_addr))
+            fallback_syms[cur_sym_start] = (cur_sym, stop_addr)
             if len(fallback_ranges) > 128:
                 return None
             continue
@@ -1048,148 +1381,40 @@ def _check_nsri_disassembly(
     if not saw_header:
         return None
     if fallback_ranges:
-        merged = []
-        for s_addr, e_addr in sorted(fallback_ranges):
-            if merged and s_addr <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], e_addr))
-            else:
-                merged.append((s_addr, e_addr))
-        env = dict(os.environ, LC_ALL="C")
-
-        def run_fallback(rng):
-            s_addr, e_addr = rng
-            res = subprocess.run(
-                [
-                    "objdump", "-d",
-                    f"--start-address={s_addr:#x}",
-                    f"--stop-address={e_addr:#x}",
-                    target_path,
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-            )
-            if res.returncode != 0:
-                detail = res.stderr.decode("utf-8", "replace").strip()
-                raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
-            return check_disassembly(
+        if out_fallback_ranges is not None:
+            out_fallback_ranges.append((fallback_ranges, fallback_syms))
+        else:
+            fb_errs, fb_cnt = _run_coalesced_fallbacks(
                 target_path,
-                res.stdout.decode("utf-8", "replace"),
+                fallback_ranges,
                 ends=ends,
                 allowlist_key=allowlist_key,
                 jtbl_ranges=jtbl_ranges,
                 jtbl_fn_ends=jtbl_fn_ends,
                 redisassemble_fn=redisassemble_fn,
+                sym_labels=fallback_syms,
             )
-
-        for r_errs, _, r_cnt in _run_parallel(merged, run_fallback, max_workers=4):
-            errors.extend(r_errs)
-            insn_count += r_cnt
+            errors.extend(fb_errs)
+            insn_count += fb_cnt
 
     if check_nonzero and insn_count == 0:
         errors.append(f"{target_path}: objdump disassembled zero instructions")
     return errors, [], insn_count
 
 
-def check_disassembly_file(
+def _check_raw_disassembly(
     target_path,
+    raw,
     expected_members=None,
     ends=None,
     allowlist_key=None,
     jtbl_ranges=None,
     jtbl_fn_ends=None,
     redisassemble_fn=None,
+    allow_small=False,
+    check_nonzero=True,
 ):
-    """Run `objdump -d` via a binary pipe and scan clean symbol bodies with C-level regexes."""
-    env = dict(os.environ, LC_ALL="C")
-    raw = None
-    if expected_members is None:
-        split = _split_exec_ranges(target_path, ends)
-        if split is not None:
-            ranges, sec_ends = split
-
-            def run_chunk(rng):
-                s_addr, e_addr = rng
-                res = subprocess.run(
-                    [
-                        "objdump", "-d", "--no-show-raw-insn",
-                        f"--start-address={s_addr:#x}",
-                        f"--stop-address={e_addr:#x}",
-                        target_path,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=env,
-                )
-                if res.returncode != 0:
-                    return None
-                chunk_raw = res.stdout
-                if not chunk_raw or chunk_raw.count(b"\t") != chunk_raw.count(b":\t"):
-                    return None
-                return _check_nsri_disassembly(
-                    target_path,
-                    chunk_raw,
-                    ends=ends,
-                    allowlist_key=allowlist_key,
-                    jtbl_ranges=jtbl_ranges,
-                    jtbl_fn_ends=jtbl_fn_ends,
-                    redisassemble_fn=redisassemble_fn,
-                    check_full_nsri=False,
-                    allow_small=True,
-                    sec_ends_cache=sec_ends,
-                    check_nonzero=False,
-                )
-
-            chunk_results = _run_parallel(ranges, run_chunk, max_workers=4)
-            if all(r is not None for r in chunk_results):
-                all_errs = []
-                total_cnt = 0
-                for c_errs, _, c_cnt in chunk_results:
-                    all_errs.extend(c_errs)
-                    total_cnt += c_cnt
-                if total_cnt == 0:
-                    all_errs.append(f"{target_path}: objdump disassembled zero instructions")
-                return all_errs, [], total_cnt
-        res = subprocess.run(
-            ["objdump", "-d", "--no-show-raw-insn", target_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        if res.returncode != 0:
-            detail = res.stderr.decode("utf-8", "replace").strip()
-            raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
-        nsri_raw = res.stdout
-        if nsri_raw and nsri_raw.count(b"\t") == nsri_raw.count(b":\t"):
-            fast_res = _check_nsri_disassembly(
-                target_path,
-                nsri_raw,
-                ends=ends,
-                allowlist_key=allowlist_key,
-                jtbl_ranges=jtbl_ranges,
-                jtbl_fn_ends=jtbl_fn_ends,
-                redisassemble_fn=redisassemble_fn,
-                check_full_nsri=False,
-            )
-            if fast_res is not None:
-                return fast_res
-        elif nsri_raw and len(nsri_raw) >= 65536 and nsri_raw.isascii() and b"\r" not in nsri_raw:
-            # Mocked objdump ignored --no-show-raw-insn and emitted raw bytes directly.
-            if nsri_raw.count(b" \t") > 0:
-                raw = nsri_raw
-    if raw is None:
-        res = subprocess.run(
-            ["objdump", "-d", target_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        if res.returncode != 0:
-            detail = res.stderr.decode("utf-8", "replace").strip()
-            raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
-        raw = res.stdout
-
-    if not raw or len(raw) < 65536 or not raw.isascii() or b"\r" in raw:
+    if not raw or (not allow_small and len(raw) < 65536) or not raw.isascii() or b"\r" in raw:
         return check_disassembly(
             target_path,
             raw.decode("utf-8", "replace"),
@@ -1477,9 +1702,146 @@ def check_disassembly_file(
             errors.append(
                 f"{target_path}: archive member mismatch (ar={expected_members}, objdump={seen_members})"
             )
-    elif insn_count == 0:
+    elif check_nonzero and insn_count == 0:
         errors.append(f"{target_path}: objdump disassembled zero instructions")
     return errors, seen_members, insn_count
+
+
+def check_disassembly_file(
+    target_path,
+    expected_members=None,
+    ends=None,
+    allowlist_key=None,
+    jtbl_ranges=None,
+    jtbl_fn_ends=None,
+    redisassemble_fn=None,
+):
+    """Run `objdump -d` via a binary pipe and scan clean symbol bodies with C-level regexes."""
+    env = dict(os.environ, LC_ALL="C")
+    raw = None
+    if expected_members is None:
+        split = _split_exec_ranges(target_path, ends)
+        if split is not None:
+            ranges, sec_ends = split
+
+            # Scan all exec chunks with `--no-show-raw-insn` first, pool every
+            # fallback range across chunks, then verify them via a single
+            # synthetic ELF64 `objdump -d` call (or <= 4 coalesced calls when
+            # slicing is unavailable).
+            def run_chunk(rng):
+                s_addr, e_addr = rng
+                res = subprocess.run(
+                    [
+                        "objdump", "-d", "--no-show-raw-insn",
+                        f"--start-address={s_addr:#x}",
+                        f"--stop-address={e_addr:#x}",
+                        target_path,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                if res.returncode != 0:
+                    return None
+                chunk_raw = res.stdout
+                if not chunk_raw or chunk_raw.count(b"\t") != chunk_raw.count(b":\t"):
+                    return None
+                chunk_fb = []
+                parsed = _check_nsri_disassembly(
+                    target_path,
+                    chunk_raw,
+                    ends=ends,
+                    allowlist_key=allowlist_key,
+                    jtbl_ranges=jtbl_ranges,
+                    jtbl_fn_ends=jtbl_fn_ends,
+                    redisassemble_fn=redisassemble_fn,
+                    check_full_nsri=False,
+                    allow_small=True,
+                    sec_ends_cache=sec_ends,
+                    check_nonzero=False,
+                    out_fallback_ranges=chunk_fb,
+                )
+                if parsed is None:
+                    return None
+                return parsed[0], parsed[2], chunk_fb
+
+            chunk_results = _run_parallel(ranges, run_chunk, max_workers=4)
+            if all(r is not None for r in chunk_results):
+                all_errs = []
+                total_cnt = 0
+                all_fb = []
+                all_fb_syms = {}
+                for c_errs, c_cnt, c_fb in chunk_results:
+                    all_errs.extend(c_errs)
+                    total_cnt += c_cnt
+                    for fb_list, fb_sym_map in c_fb:
+                        all_fb.extend(fb_list)
+                        all_fb_syms.update(fb_sym_map)
+                if all_fb:
+                    fb_errs, fb_cnt = _run_coalesced_fallbacks(
+                        target_path,
+                        all_fb,
+                        ends=ends,
+                        allowlist_key=allowlist_key,
+                        jtbl_ranges=jtbl_ranges,
+                        jtbl_fn_ends=jtbl_fn_ends,
+                        redisassemble_fn=redisassemble_fn,
+                        sym_labels=all_fb_syms,
+                    )
+                    all_errs.extend(fb_errs)
+                    total_cnt += fb_cnt
+                if total_cnt == 0:
+                    all_errs.append(f"{target_path}: objdump disassembled zero instructions")
+                return all_errs, [], total_cnt
+        res = subprocess.run(
+            ["objdump", "-d", "--no-show-raw-insn", target_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
+        nsri_raw = res.stdout
+        if nsri_raw and nsri_raw.count(b"\t") == nsri_raw.count(b":\t"):
+            fast_res = _check_nsri_disassembly(
+                target_path,
+                nsri_raw,
+                ends=ends,
+                allowlist_key=allowlist_key,
+                jtbl_ranges=jtbl_ranges,
+                jtbl_fn_ends=jtbl_fn_ends,
+                redisassemble_fn=redisassemble_fn,
+                check_full_nsri=False,
+            )
+            if fast_res is not None:
+                return fast_res
+        elif nsri_raw and len(nsri_raw) >= 65536 and nsri_raw.isascii() and b"\r" not in nsri_raw:
+            # Mocked objdump ignored --no-show-raw-insn and emitted raw bytes directly.
+            if nsri_raw.count(b" \t") > 0:
+                raw = nsri_raw
+    if raw is None:
+        res = subprocess.run(
+            ["objdump", "-d", target_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
+        raw = res.stdout
+
+    return _check_raw_disassembly(
+        target_path,
+        raw,
+        expected_members=expected_members,
+        ends=ends,
+        allowlist_key=allowlist_key,
+        jtbl_ranges=jtbl_ranges,
+        jtbl_fn_ends=jtbl_fn_ends,
+        redisassemble_fn=redisassemble_fn,
+    )
 
 
 def run_tool(argv):
@@ -2454,6 +2816,200 @@ Disassembly of section .text:
     assert ns_cnt == 2505, f"nsri insn_count mismatch: {ns_cnt}"
     assert any("bad_gfni:" in e and "0f 38" in e for e in ns_errs), ns_errs
     assert any("bad_vec:" in e and "vector/mask register" in e for e in ns_errs), ns_errs
+
+    # Regression test: many scattered fallback ranges in _check_nsri_disassembly
+    # coalesce into <= 4 objdump spans while keeping exact insn_count (no gap
+    # double-counting) and catching violations in start/middle/end fallback symbols.
+    coal = _coalesce_ranges([(0x1000 + i * 0x100, 0x1020 + i * 0x100) for i in range(12)], max_ranges=4)
+    assert len(coal) == 4, f"expected 4 coalesced ranges, got {coal}"
+    assert coal[0][0] == 0x1000 and coal[-1][1] == 0x1b20, f"unexpected coalesced bounds: {coal}"
+    # Large gaps split at the 3 largest gaps.
+    coal_gap = _coalesce_ranges([(0x0, 0x10), (0x20, 0x30), (0x1000, 0x1010), (0x1020, 0x1030), (0x5000, 0x5010), (0x9000, 0x9010)], max_ranges=4)
+    assert coal_gap == [(0x0, 0x30), (0x1000, 0x1030), (0x5000, 0x5010), (0x9000, 0x9010)], coal_gap
+
+    def run_multi_fallback(inject_bad):
+        nsri_l = ["multi.elf:     file format elf64-x86-64", "", "Disassembly of section .text:", ""]
+        raw_entries = []
+        ends_m = {}
+        expected_insns = 0
+        for i in range(12):
+            fb_a = 0x10000 + i * 0x400
+            gap_a = fb_a + 0x100
+            sym_fb = f"fb_{i}"
+            sym_gap = f"gap_{i}"
+            ends_m[(None, sym_fb, fb_a)] = gap_a
+            ends_m[(None, sym_gap, gap_a)] = fb_a + 0x400
+            is_bad = inject_bad and i in (0, 5, 11)
+            mnem_fb = "gf2p8mulb %xmm1,%xmm0" if is_bad else "pextrw $0x1,%xmm0,%eax"
+            raw_fb = "66 0f 38 cf c1       " if is_bad else "66 0f c5 c0 01       "
+            nsri_l += [
+                f"{fb_a:016x} <{sym_fb}>:",
+                f"   {fb_a:x}:\t{mnem_fb}",
+                f"   {fb_a + 6:x}:\tret",
+                f"{gap_a:016x} <{sym_gap}>:",
+                f"   {gap_a:x}:\tmov    %rsp,%rbp",
+                f"   {gap_a + 3:x}:\tret",
+            ]
+            raw_entries.append((fb_a, f"{fb_a:016x} <{sym_fb}>:\n   {fb_a:x}:\t{raw_fb}\t{mnem_fb}\n   {fb_a + 6:x}:\tc3                   \tret\n"))
+            raw_entries.append((gap_a, f"{gap_a:016x} <{sym_gap}>:\n   {gap_a:x}:\t48 89 e5             \tmov    %rsp,%rbp\n   {gap_a + 3:x}:\tc3                   \tret\n"))
+            expected_insns += 4
+        nsri_buf = ("\n".join(nsri_l) + "\n").encode("ascii")
+        with tempfile.TemporaryDirectory() as td:
+            log_p = os.path.join(td, "calls.log")
+            tbl_p = os.path.join(td, "raw_tbl.json")
+            od_p = os.path.join(td, "objdump")
+            with open(tbl_p, "w", encoding="utf-8") as f:
+                json.dump(raw_entries, f)
+            with open(od_p, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable} -S\n"
+                    "import json, sys\n"
+                    f"open({log_p!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    "st = int(next(a.split('=')[1] for a in sys.argv[1:] if a.startswith('--start-address=')), 16)\n"
+                    "en = int(next(a.split('=')[1] for a in sys.argv[1:] if a.startswith('--stop-address=')), 16)\n"
+                    f"rows = json.load(open({tbl_p!r}))\n"
+                    "out = ['multi.elf:     file format elf64-x86-64', 'Disassembly of section .text:']\n"
+                    "for addr, blk in rows:\n"
+                    "    if st <= addr < en:\n"
+                    "        out.append(blk.rstrip('\\n'))\n"
+                    "sys.stdout.write('\\n'.join(out) + '\\n')\n"
+                )
+            os.chmod(od_p, 0o755)
+            old_p = os.environ["PATH"]
+            os.environ["PATH"] = td + os.pathsep + old_p
+            try:
+                errs_m, _, cnt_m = _check_nsri_disassembly(
+                    "multi.elf", nsri_buf, ends=ends_m, allow_small=True, check_full_nsri=False
+                )
+            finally:
+                os.environ["PATH"] = old_p
+            calls = open(log_p, "r", encoding="utf-8").read().splitlines()
+        assert len(calls) <= 4, f"expected <= 4 coalesced fallback objdump calls, got {len(calls)}: {calls}"
+        assert cnt_m == expected_insns, f"multi fallback insn_count mismatch: got {cnt_m}, want {expected_insns}"
+        return errs_m
+
+    clean_m = run_multi_fallback(False)
+    assert clean_m == [], f"expected 0 errors on clean multi-fallback, got: {clean_m}"
+    bad_m = run_multi_fallback(True)
+    for idx in (0, 5, 11):
+        assert any(f"fb_{idx}:" in e and "0f 38" in e for e in bad_m), f"missed fb_{idx} violation: {bad_m}"
+    assert len(bad_m) == 3, f"expected exactly 3 errors on mutant multi-fallback, got: {bad_m}"
+
+    # Regression test: _build_fallback_elf packs scattered fallback slices from a
+    # real ELF64 into one tiny synthetic ELF64 (omitting gaps) and disassembles
+    # them in a single objdump call while catching violations in every slice.
+    def make_multi_sym_elf(path, inject_bad):
+        clean_fb = b"\x66\x0f\xc5\xc0\x01\xc3"  # pextrw $1,%xmm0,%eax; ret
+        bad_fb = b"\x66\x0f\x38\xcf\xc1\xc3"    # gf2p8mulb %xmm1,%xmm0; ret
+        gap_bad = b"\x66\x0f\x38\xcf\xc1\xc3"   # excluded from fb ranges
+        text = bytearray()
+        base_va = 0x401000
+        ranges_e = []
+        syms_e = {}
+        ends_e = {}
+        for i in range(6):
+            fb_off = len(text)
+            fb_va = base_va + fb_off
+            use_bad = inject_bad and i in (0, 2, 5)
+            text.extend(bad_fb if use_bad else clean_fb)
+            text.extend(b"\x90" * 10)  # pad to 16 bytes
+            gap_va = base_va + len(text)
+            text.extend(gap_bad)
+            text.extend(b"\x90" * 10)
+            ranges_e.append((fb_va, gap_va))
+            syms_e[fb_va] = (f"sfb_{i}", gap_va)
+            ends_e[(None, f"sfb_{i}", fb_va)] = gap_va
+            ends_e[(None, f"sgap_{i}", gap_va)] = gap_va + 16
+        shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+        strtab = bytearray(b"\0")
+        sym_recs = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
+        for i in range(6):
+            fb_va, gap_va = ranges_e[i]
+            for nm, addr in ((f"sfb_{i}", fb_va), (f"sgap_{i}", gap_va)):
+                no = len(strtab)
+                strtab.extend(nm.encode("ascii") + b"\0")
+                sym_recs.append(struct.pack("<IBBHQQ", no, (1 << 4) | 2, 0, 1, addr, 16))
+        sym_bytes = b"".join(sym_recs)
+        blob = bytearray(64)
+        text_off = len(blob)
+        blob.extend(text)
+        while len(blob) % 8:
+            blob.append(0)
+        sym_off = len(blob)
+        blob.extend(sym_bytes)
+        str_off = len(blob)
+        blob.extend(strtab)
+        shstr_off = len(blob)
+        blob.extend(shstr)
+        while len(blob) % 8:
+            blob.append(0)
+        sh_off = len(blob)
+        shs = [
+            struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            struct.pack("<IIQQQQIIQQ", 1, 1, 6, base_va, text_off, len(text), 0, 0, 16, 0),
+            struct.pack("<IIQQQQIIQQ", 7, 2, 0, 0, sym_off, len(sym_bytes), 3, 1, 8, 24),
+            struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),
+            struct.pack("<IIQQQQIIQQ", 23, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0),
+        ]
+        blob.extend(b"".join(shs))
+        eh = bytearray(64)
+        eh[0:4] = b"\x7fELF"
+        eh[4], eh[5], eh[6] = 2, 1, 1
+        struct.pack_into("<HHI", eh, 16, 2, 62, 1)
+        struct.pack_into("<Q", eh, 40, sh_off)
+        struct.pack_into("<HHHHHH", eh, 52, 64, 0, 0, 64, len(shs), 4)
+        blob[0:64] = eh
+        with open(path, "wb") as f:
+            f.write(blob)
+        return ranges_e, syms_e, ends_e
+
+    real_objdump = None
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        cand = os.path.join(d, "objdump")
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            real_objdump = cand
+            break
+    with tempfile.TemporaryDirectory() as td:
+        for inject_bad in (False, True):
+            ep = os.path.join(td, f"src_{int(inject_bad)}.elf")
+            sp = os.path.join(td, f"fb_{int(inject_bad)}.elf")
+            ranges_e, syms_e, ends_e = make_multi_sym_elf(ep, inject_bad)
+            assert _build_fallback_elf(ep, ranges_e, syms_e, sp) is True
+            slices = _read_elf64_exec_section_slices(sp)
+            assert slices is not None and len(slices) == 6, slices
+            assert [s[1] for s in slices] == [r[0] for r in ranges_e]
+            assert all(len(s[3]) == 16 for s in slices)
+            # Clean synthetic ELF must not carry forbidden bytes from gap slices.
+            if not inject_bad:
+                assert all(b"\x66\x0f\x38\xcf\xc1" not in s[3] for s in slices)
+            if real_objdump is not None:
+                log_p = os.path.join(td, f"calls_{int(inject_bad)}.log")
+                wrap_dir = os.path.join(td, f"wrap_{int(inject_bad)}")
+                os.mkdir(wrap_dir)
+                wp = os.path.join(wrap_dir, "objdump")
+                with open(wp, "w", encoding="utf-8") as f:
+                    f.write(f"#!/bin/sh\necho \"$*\" >> {log_p!r}\nexec {real_objdump!r} \"$@\"\n")
+                os.chmod(wp, 0o755)
+                old_p = os.environ["PATH"]
+                os.environ["PATH"] = wrap_dir + os.pathsep + old_p
+                try:
+                    fb_e, fb_c = _run_coalesced_fallbacks(
+                        ep, ranges_e, ends=ends_e, allowlist_key=None,
+                        jtbl_ranges=None, jtbl_fn_ends=None,
+                        redisassemble_fn=None, sym_labels=syms_e,
+                    )
+                finally:
+                    os.environ["PATH"] = old_p
+                calls = open(log_p, "r", encoding="utf-8").read().splitlines()
+                assert len(calls) == 1, f"expected 1 synthetic ELF objdump call, got {len(calls)}: {calls}"
+                assert fb_c == 6 * 12, f"unexpected synthetic ELF insn_count: {fb_c}"  # pextrw/gf2p8mulb + ret + 10 nop
+                if not inject_bad:
+                    assert fb_e == [], f"expected 0 errors on clean synthetic ELF, got: {fb_e}"
+                else:
+                    assert len(fb_e) == 3, f"expected 3 errors on mutant synthetic ELF, got: {fb_e}"
+                    for idx in (0, 2, 5):
+                        assert any(f"sfb_{idx}:" in e and "0f 38" in e for e in fb_e), f"missed sfb_{idx}: {fb_e}"
+                    assert not any("sgap_" in e for e in fb_e), f"unexpected gap error: {fb_e}"
 
     print("check-x86-64-baseline.py --self-test: PASS")
 

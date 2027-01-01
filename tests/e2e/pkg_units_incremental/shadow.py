@@ -427,7 +427,12 @@ def main():
         sys.exit(f"FAIL: the first build: {err[:2000]}")
     whole = taken = units = spared = slices = 0
     fails = []
-    with ThreadPoolExecutor(max(1, min(4, usable_cpus() // 2))) as pool:
+    env_workers = os.environ.get("PION_PKG_UNITS_WORKERS", "").strip()
+    if env_workers.isdigit() and int(env_workers) >= 1:
+        shadow_workers = int(env_workers)
+    else:
+        shadow_workers = max(1, min(4, usable_cpus() // 2))
+    with ThreadPoolExecutor(shadow_workers) as pool:
         waiting = []
         for step in range(EDITS):
             what = []
