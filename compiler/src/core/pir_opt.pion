@@ -88,7 +88,6 @@ enum PirExprQ {
 /// Read-only side-effect expression traversals for `pir_expr_walk`.
 enum PirExprWalk {
   WCost(Array[Int])
-  WAllNames(Map[String, Bool], Array[LBlock])
   WMutCaps(Map[String, Bool], Array[LBlock])
   WSarrEsc(Map[String, Bool], Array[LBlock])
   WMentions(Int, Map[String, Int])
@@ -167,7 +166,6 @@ fn pir_expr_walk(e : LExpr, w : PirExprWalk) -> Unit {
   if w is WCost(acc) && acc.length() >= 2 && acc[0] >= acc[1] { return }
   match e {
     LVar(n, _) => match w {
-      WAllNames(out, _) => out.set(n, true)
       WSarrEsc(cands, _) => cands.remove(n)
       WMentions(idx, out) => out.set(n, idx)
       _ => ()
@@ -220,11 +218,6 @@ fn pir_expr_walk(e : LExpr, w : PirExprWalk) -> Unit {
     }
     LClosure(params, _, caps, body, _, _) => match w {
       WCost(acc) => { acc[0] = acc[0] + 4 + caps.length(); pir_block_cost_acc(body, acc) }
-      WAllNames(out, bwl) => {
-        for p in params { out.set(p.0, true) }
-        for c in caps { out.set(c.0, true) }
-        bwl.push(body)
-      }
       WMutCaps(clo_caps, bwl) => { for c in caps { clo_caps.set(c.0, true) }; bwl.push(body) }
       WSarrEsc(cands, bwl) => { for c in caps { cands.remove(c.0) }; if cands.length() > 0 { bwl.push(body) } }
       WMentions(idx, out) => { for c in caps { out.set(c.0, idx) } }
@@ -404,15 +397,8 @@ fn pir_block_cost_acc(blk : LBlock, acc : Array[Int]) -> Unit {
 }
 
 ///|
-fn pir_block_cost(blk : LBlock) -> Int {
-  let acc : Array[Int] = [0]
-  pir_block_cost_acc(blk, acc)
-  acc[0]
-}
-
-///|
-fn pir_block_cost_capped(blk : LBlock, cap : Int) -> Int {
-  let acc : Array[Int] = [0, cap]
+fn pir_block_cost(blk : LBlock, cap~ : Int = -1) -> Int {
+  let acc : Array[Int] = if cap >= 0 { [0, cap] } else { [0] }
   pir_block_cost_acc(blk, acc)
   acc[0]
 }
@@ -828,46 +814,62 @@ struct PirInlineCtx {
 }
 
 ///|
+fn pir_collect_all_names_expr(e : LExpr, out : Map[String, Bool]) -> Unit {
+  match e {
+    LVar(n, _) => out.set(n, true)
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_collect_all_names_expr(x, out)
+    LBin(_, l, r, _) => { pir_collect_all_names_expr(l, out); pir_collect_all_names_expr(r, out) }
+    LIte(c, t, el, _) => { pir_collect_all_names_expr(c, out); pir_collect_all_names_expr(t, out); pir_collect_all_names_expr(el, out) }
+    LPure(_, xs, _) | LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) => {
+      for x in xs { pir_collect_all_names_expr(x, out) }
+    }
+    LClosure(params, _, caps, body, _, _) => {
+      for p in params { out.set(p.0, true) }
+      for c in caps { out.set(c.0, true) }
+      pir_collect_all_names_block(body, out)
+    }
+  }
+}
+
+///|
 fn pir_collect_all_names_block(blk : LBlock, out : Map[String, Bool], start~ : Int = 0, end~ : Int = -1) -> Unit {
-  let bwl : Array[LBlock] = []
-  let ewl : Array[LExpr] = []
-  let wn = WAllNames(out, bwl)
-  let mut cur_stmts = blk.stmts
+  let lim = if end < 0 || end > blk.stmts.length() { blk.stmts.length() } else { end }
   let mut si = start
-  let mut lim = if end < 0 || end > blk.stmts.length() { blk.stmts.length() } else { end }
-  let mut cur_tail = if end < 0 { blk.tail } else { None }
-  while true {
-    while si < lim {
-      let st = cur_stmts[si]
-      match st {
-        LSLet(n, _, _) | LSAssign(n, _) | LSSetField(n, _, _, _, _) => out.set(n, true)
-        LSLetTuple(ns, _, _) => { for nm in ns { out.set(nm, true) } }
-        LSCall(dest, _, _, _, mut_outs, _, _) => {
-          if dest.length() > 0 { out.set(dest, true) }
-          for mo in mut_outs { out.set(mo, true) }
-        }
-        LSIf(_, _, _, dest, _) => if dest.length() > 0 { out.set(dest, true) }
-        LSMatch(_, _, arms, dest, _) => {
-          if dest.length() > 0 { out.set(dest, true) }
-          for arm in arms {
-            let pvs : Array[String] = []
-            pir_collect_pat_vars(arm.pat, pvs)
-            for pv in pvs { out.set(pv, true) }
-          }
-        }
-        _ => ()
+  while si < lim {
+    match blk.stmts[si] {
+      LSLet(n, _, e) | LSAssign(n, e) | LSSetField(n, _, _, _, e) => { out.set(n, true); pir_collect_all_names_expr(e, out) }
+      LSLetTuple(ns, _, e) => { for nm in ns { out.set(nm, true) }; pir_collect_all_names_expr(e, out) }
+      LSCall(dest, _, callee, args, mut_outs, _, _) => {
+        if dest.length() > 0 { out.set(dest, true) }
+        for mo in mut_outs { out.set(mo, true) }
+        if callee is CClosure(ce) { pir_collect_all_names_expr(ce, out) }
+        for a in args { pir_collect_all_names_expr(pir_arg_expr(a), out) }
       }
-      pir_push_stmt_kids(st, ewl, bwl)
-      si = si + 1
+      LSIf(c, tb, eb, dest, _) => {
+        if dest.length() > 0 { out.set(dest, true) }
+        pir_collect_all_names_expr(c, out)
+        pir_collect_all_names_block(tb, out)
+        pir_collect_all_names_block(eb, out)
+      }
+      LSMatch(sc, _, arms, dest, _) => {
+        if dest.length() > 0 { out.set(dest, true) }
+        pir_collect_all_names_expr(sc, out)
+        for arm in arms {
+          let pvs : Array[String] = []
+          pir_collect_pat_vars(arm.pat, pvs)
+          for pv in pvs { out.set(pv, true) }
+          pir_collect_all_names_block(arm.body, out)
+        }
+      }
+      LSLoop(body) => pir_collect_all_names_block(body, out)
+      LSReturn(e) | LSAssert(e, _, _) => pir_collect_all_names_expr(e, out)
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
-    match cur_tail { Some(te) => ewl.push(te); None => () }
-    while ewl.length() > 0 {
-      match ewl.pop() { Some(e) => pir_expr_walk(e, wn); None => () }
-    }
-    match bwl.pop() {
-      Some(next_b) => { cur_stmts = next_b.stmts; si = 0; lim = next_b.stmts.length(); cur_tail = next_b.tail }
-      None => break
-    }
+    si = si + 1
+  }
+  if end < 0 {
+    match blk.tail { Some(te) => pir_collect_all_names_expr(te, out); None => () }
   }
 }
 
@@ -1718,14 +1720,13 @@ fn pir_merge_clo_caps(base : Map[String, Bool], extra : Map[String, Bool]) -> Ma
 /// QBE `phi` instructions instead of stack slots.
 fn pir_collect_mut_vars_block(
   blk : LBlock, mut_vars : Map[String, Bool], if_dest_writes : Map[String, Int], clo_caps : Map[String, Bool],
-  body_flags~ : Array[Bool] = [],
+  body_flags~ : Array[Bool] = [], wm_opt~ : Option[PirExprWalk] = None,
 ) -> Unit {
   let has_flags = body_flags.length() >= 3
-  let clo_bwl : Array[LBlock] = []
-  let wm = WMutCaps(clo_caps, clo_bwl)
-  let is_add = fn(e : LExpr) -> Bool { match e { LBin("+", _, _, ty) => match ty { TInt | TInt64 | TUInt | TUInt64 => true; _ => false }; _ => false } }
-  let has_nested_add = fn(e : LExpr) -> Bool {
-    match e { LBin("+", l, r, ty) => match ty { TInt | TInt64 | TUInt | TUInt64 => match l { LBin("+", _, _, _) => true; _ => match r { LBin("+", _, _, _) => true; _ => false } }; _ => false }; _ => false }
+  let mut root_bwl : Option[Array[LBlock]] = None
+  let wm = match wm_opt {
+    Some(w) => w
+    None => { let b : Array[LBlock] = []; root_bwl = Some(b); WMutCaps(clo_caps, b) }
   }
   let mut i = 0
   while i < blk.stmts.length() {
@@ -1734,13 +1735,15 @@ fn pir_collect_mut_vars_block(
         if has_flags {
           if e is LTuple(_, _) || e is LTupleGet(_, _, _) || e is LVar(_, _) { body_flags[2] = true }
           let nxt_e = if i + 1 < blk.stmts.length() { match blk.stmts[i + 1] { LSLet(_, _, ne) | LSAssign(_, ne) | LSReturn(ne) => Some(ne); _ => None } } else { blk.tail }
-          if has_nested_add(e) || (nm.length() > 0 && nm != "_" && is_add(e) && (match nxt_e { Some(ne) => is_add(ne) && l_expr_mentions(ne, nm); None => false })) { body_flags[1] = true }
+          let is_cur_add = match e { LBin("+", _, _, ty) => ty is TInt || ty is TInt64 || ty is TUInt || ty is TUInt64; _ => false }
+          let is_nested = match e { LBin("+", l, r, ty) => (ty is TInt || ty is TInt64 || ty is TUInt || ty is TUInt64) && (l is LBin("+", _, _, _) || r is LBin("+", _, _, _)); _ => false }
+          if is_nested || (nm.length() > 0 && nm != "_" && is_cur_add && (match nxt_e { Some(ne) => (match ne { LBin("+", _, _, nty) => nty is TInt || nty is TInt64 || nty is TUInt || nty is TUInt64; _ => false }) && l_expr_mentions(ne, nm); _ => false })) { body_flags[1] = true }
         }
         pir_expr_walk(e, wm)
       }
       LSLetTuple(_, _, e) => { if has_flags { body_flags[2] = true }; pir_expr_walk(e, wm) }
       LSAssign(name, e) => {
-        if has_flags && has_nested_add(e) { body_flags[1] = true }
+        if has_flags && (match e { LBin("+", l, r, ty) => (ty is TInt || ty is TInt64 || ty is TUInt || ty is TUInt64) && (l is LBin("+", _, _, _) || r is LBin("+", _, _, _)); _ => false }) { body_flags[1] = true }
         mut_vars.set(name, true)
         pir_expr_walk(e, wm)
       }
@@ -1760,14 +1763,14 @@ fn pir_collect_mut_vars_block(
         let mut inlined_scope = false
         match callee {
           CBuiltin(bn) if args.length() == 2 && (bn == "Pion.Scope" || pir_is_mutex_scoped(bn)) =>
-            match args[1] {
-              AVal(LClosure(cp, _, _, cbody, _, _)) if (bn == "Pion.Scope" && cp.length() <= 1) || cp.length() == 1 => {
-                inlined_scope = true
-                pir_expr_walk(pir_arg_expr(args[0]), wm)
-                pir_collect_mut_vars_block(cbody, mut_vars, if_dest_writes, clo_caps)
-              }
-              _ => ()
+          match args[1] {
+            AVal(LClosure(cp, _, _, cbody, _, _)) if (bn == "Pion.Scope" && cp.length() <= 1) || cp.length() == 1 => {
+              inlined_scope = true
+              pir_expr_walk(pir_arg_expr(args[0]), wm)
+              pir_collect_mut_vars_block(cbody, mut_vars, if_dest_writes, clo_caps, wm_opt=Some(wm))
             }
+            _ => ()
+          }
           _ => ()
         }
         if !inlined_scope { for arg in args { pir_expr_walk(pir_arg_expr(arg), wm) } }
@@ -1779,8 +1782,8 @@ fn pir_collect_mut_vars_block(
           if_dest_writes.set(dest, prev + 1)
           if prev >= 1 { mut_vars.set(dest, true) }
         }
-        pir_collect_mut_vars_block(tb, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
-        pir_collect_mut_vars_block(eb, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
+        pir_collect_mut_vars_block(tb, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags, wm_opt=Some(wm))
+        pir_collect_mut_vars_block(eb, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags, wm_opt=Some(wm))
       }
       LSMatch(sc, _, arms, dest, _) => {
         pir_expr_walk(sc, wm)
@@ -1790,21 +1793,33 @@ fn pir_collect_mut_vars_block(
           if prev >= 1 { mut_vars.set(dest, true) }
         }
         for arm in arms {
-          pir_collect_mut_vars_block(arm.body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
+          pir_collect_mut_vars_block(arm.body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags, wm_opt=Some(wm))
         }
       }
-      LSLoop(body) => pir_collect_mut_vars_block(body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
-      LSReturn(e) => { if has_flags && has_nested_add(e) { body_flags[1] = true }; pir_expr_walk(e, wm) }
+      LSLoop(body) => pir_collect_mut_vars_block(body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags, wm_opt=Some(wm))
+      LSReturn(e) => {
+        if has_flags && (match e { LBin("+", l, r, ty) => (ty is TInt || ty is TInt64 || ty is TUInt || ty is TUInt64) && (l is LBin("+", _, _, _) || r is LBin("+", _, _, _)); _ => false }) { body_flags[1] = true }
+        pir_expr_walk(e, wm)
+      }
       LSAssert(e, _, _) => pir_expr_walk(e, wm)
       _ => ()
     }
     i = i + 1
   }
   match blk.tail {
-    Some(te) => { if has_flags && has_nested_add(te) { body_flags[1] = true }; pir_expr_walk(te, wm) }
+    Some(te) => {
+      if has_flags && (match te { LBin("+", l, r, ty) => (ty is TInt || ty is TInt64 || ty is TUInt || ty is TUInt64) && (l is LBin("+", _, _, _) || r is LBin("+", _, _, _)); _ => false }) { body_flags[1] = true }
+      pir_expr_walk(te, wm)
+    }
     None => ()
   }
-  for cb in clo_bwl { pir_collect_mut_vars_block(cb, mut_vars, if_dest_writes, clo_caps) }
+  match root_bwl {
+    Some(b) => {
+      let mut ci = 0
+      while ci < b.length() { pir_collect_mut_vars_block(b[ci], mut_vars, if_dest_writes, clo_caps, wm_opt=Some(wm)); ci = ci + 1 }
+    }
+    None => ()
+  }
 }
 
 ///|
@@ -2554,10 +2569,13 @@ fn pir_loop_scan_block(
   scalar_flds : Map[String, (String, String, Ty, Ty)],
   weight : Int,
   allow_exit : Bool,
+  q_ueq : PirExprQ,
+  wf : PirExprWalk,
+  wt : Array[Int],
 ) -> Unit {
   if allow_exit && pir_block_any_stmt(blk, PIR_BLK_EXIT_CALL, "") { return }
-  let q_ueq = QHasUserEq(pe.g)
-  let wf = WLoopFlds(pe.g, scalar_cands, scalar_flds, used_counts, [weight])
+  let prev_w = wt[0]
+  wt[0] = weight
   for st in blk.stmts {
     match st {
       LSLet(n, _, init) => {
@@ -2662,8 +2680,8 @@ fn pir_loop_scan_block(
         let is_while_guard = dest.length() == 0 && eb.stmts.length() == 1 && (eb.tail is None) && (eb.stmts[0] is LSBreak)
         let is_and_rhs = dest.length() > 0 && eb.stmts.length() == 0 && (match eb.tail { Some(LLit("bool", "false", _)) => true; _ => false })
         let tb_w = if is_while_guard || is_and_rhs || cond is LLit("else", _, _) { weight } else { 1 }
-        pir_loop_scan_block(pe, tb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, tb_w, allow_exit)
-        pir_loop_scan_block(pe, eb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 1, allow_exit)
+        pir_loop_scan_block(pe, tb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, tb_w, allow_exit, q_ueq, wf, wt)
+        pir_loop_scan_block(pe, eb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 1, allow_exit, q_ueq, wf, wt)
       }
       LSMatch(scrut, _, arms, dest, _) => {
         if !opaque_flag[0] && pir_expr_has(scrut, q_ueq) { opaque_flag[0] = true }
@@ -2673,16 +2691,17 @@ fn pir_loop_scan_block(
           let pvs : Array[String] = []
           pir_collect_pat_vars(arm.pat, pvs)
           for pv in pvs { pir_loop_disq_name(pe, pv, disq_arrs, loop_fresh) }
-          pir_loop_scan_block(pe, arm.body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 1, allow_exit)
+          pir_loop_scan_block(pe, arm.body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 1, allow_exit, q_ueq, wf, wt)
         }
       }
       LSLoop(inner) =>
-        pir_loop_scan_block(pe, inner, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 4, false)
+      pir_loop_scan_block(pe, inner, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 4, false, q_ueq, wf, wt)
       LSReturn(e) | LSAssert(e, _, _) => { if !opaque_flag[0] && pir_expr_has(e, q_ueq) { opaque_flag[0] = true }; pir_expr_walk(e, wf) }
       LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
   }
   match blk.tail { Some(te) => { if !opaque_flag[0] && pir_expr_has(te, q_ueq) { opaque_flag[0] = true }; pir_expr_walk(te, wf) }; _ => () }
+  wt[0] = prev_w
 }
 
 ///|
@@ -3099,14 +3118,14 @@ fn pir_is_sdef_immut(v : String, def_counts : Map[String, Int], mut_vars : Map[S
 
 ///|
 fn pir_fold_tuple_expr(
-  g : QbeGen, e : LExpr, tuple_elems : Map[String, Array[Option[LExpr]]], var_alias : Map[String, (String, Ty)],
+  g : QbeGen, e : LExpr, tuple_elems : Map[String, Array[Option[LExpr]]], var_alias : Map[String, (String, Ty)], q_tf : PirExprQ,
 ) -> LExpr {
-  if !pir_expr_has(e, QNeedsTupleFold(var_alias)) { return e }
+  if !pir_expr_has(e, q_tf) { return e }
   match e {
     LVar(v, vty) =>
       match var_alias.get(v) { Some((root, rty)) if pir_tuple_can_subst_ty(g, rty, vty) => LVar(root, vty); _ => e }
     LTupleGet(obj, idx, tty) => {
-      let obj2 = pir_fold_tuple_expr(g, obj, tuple_elems, var_alias)
+      let obj2 = pir_fold_tuple_expr(g, obj, tuple_elems, var_alias, q_tf)
       let rty = l_expr_ty(e)
       match obj2 {
         LVar(t, _) =>
@@ -3137,36 +3156,49 @@ fn pir_fold_tuple_expr(
       }
     }
     LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) | LClosure(_, _, _, _, _, _) => e
-    LUn(op, x, t) => LUn(op, pir_fold_tuple_expr(g, x, tuple_elems, var_alias), t)
-    LField(x, f, st, ft) => LField(pir_fold_tuple_expr(g, x, tuple_elems, var_alias), f, st, ft)
-    LBin(op, l, r, t) => LBin(op, pir_fold_tuple_expr(g, l, tuple_elems, var_alias), pir_fold_tuple_expr(g, r, tuple_elems, var_alias), t)
-    LIte(c, t, el, ty) => LIte(pir_fold_tuple_expr(g, c, tuple_elems, var_alias), pir_fold_tuple_expr(g, t, tuple_elems, var_alias), pir_fold_tuple_expr(g, el, tuple_elems, var_alias), ty)
+    LUn(op, x, t) => LUn(op, pir_fold_tuple_expr(g, x, tuple_elems, var_alias, q_tf), t)
+    LField(x, f, st, ft) => LField(pir_fold_tuple_expr(g, x, tuple_elems, var_alias, q_tf), f, st, ft)
+    LBin(op, l, r, t) => LBin(op, pir_fold_tuple_expr(g, l, tuple_elems, var_alias, q_tf), pir_fold_tuple_expr(g, r, tuple_elems, var_alias, q_tf), t)
+    LIte(c, t, el, ty) => LIte(pir_fold_tuple_expr(g, c, tuple_elems, var_alias, q_tf), pir_fold_tuple_expr(g, t, tuple_elems, var_alias, q_tf), pir_fold_tuple_expr(g, el, tuple_elems, var_alias, q_tf), ty)
     LCtor(ek, vn, es, t) => {
-      let nes : Array[LExpr] = []
-      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias)) }
+      let nes : Array[LExpr] = Array::with_capacity(es.length())
+      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias, q_tf)) }
       LCtor(ek, vn, nes, t)
     }
     LStruct(sk, es, t) => {
-      let nes : Array[LExpr] = []
-      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias)) }
+      let nes : Array[LExpr] = Array::with_capacity(es.length())
+      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias, q_tf)) }
       LStruct(sk, nes, t)
     }
     LTuple(es, t) => {
-      let nes : Array[LExpr] = []
-      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias)) }
+      let nes : Array[LExpr] = Array::with_capacity(es.length())
+      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias, q_tf)) }
       LTuple(nes, t)
     }
     LArrayLit(es, t) => {
-      let nes : Array[LExpr] = []
-      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias)) }
+      let nes : Array[LExpr] = Array::with_capacity(es.length())
+      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias, q_tf)) }
       LArrayLit(nes, t)
     }
     LPure(pn, es, t) => {
-      let nes : Array[LExpr] = []
-      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias)) }
+      let nes : Array[LExpr] = Array::with_capacity(es.length())
+      for ex in es { nes.push(pir_fold_tuple_expr(g, ex, tuple_elems, var_alias, q_tf)) }
       LPure(pn, nes, t)
     }
   }
+}
+
+///|
+fn pir_opt_int_str_set(m_opt : Option[Map[Int, String]], k : Int, v : String) -> Option[Map[Int, String]] {
+  match m_opt {
+    Some(m) => { m.set(k, v); m_opt }
+    None => { let m : Map[Int, String] = Map([]); m.set(k, v); Some(m) }
+  }
+}
+
+///|
+fn pir_opt_str_push(a_opt : Option[Array[String]], v : String) -> Option[Array[String]] {
+  match a_opt { Some(a) => { a.push(v); a_opt }; None => Some([v]) }
 }
 
 ///|
@@ -3181,14 +3213,14 @@ fn pir_fold_tuple_block(
   var_alias : Map[String, (String, Ty)],
 ) -> LBlock {
   let out : Array[LStmt] = []
-  let elim_cands : Map[Int, String] = Map([])
-  let added_tuples : Array[String] = []
-  let added_aliases : Array[String] = []
+  let mut elim_cands : Option[Map[Int, String]] = None
+  let mut added_tuples : Option[Array[String]] = None
+  let mut added_aliases : Option[Array[String]] = None
   let q_tf = QNeedsTupleFold(var_alias)
   for st in blk.stmts {
     match st {
       LSLet(name, ty, rhs) => {
-        let rhs2 = pir_fold_tuple_expr(g, rhs, tuple_elems, var_alias)
+        let rhs2 = pir_fold_tuple_expr(g, rhs, tuple_elems, var_alias, q_tf)
         let out_idx = out.length()
         out.push(LSLet(name, ty, rhs2))
         if pir_is_sdef_immut(name, def_counts, mut_vars) {
@@ -3216,20 +3248,20 @@ fn pir_fold_tuple_block(
                 }
                 k = k + 1
               }
-              if any_some { tuple_elems.set(name, slots); added_tuples.push(name) }
-              if all_pure_atoms { elim_cands.set(out_idx, name) }
+              if any_some { tuple_elems.set(name, slots); added_tuples = pir_opt_str_push(added_tuples, name) }
+              if all_pure_atoms { elim_cands = pir_opt_int_str_set(elim_cands, out_idx, name) }
             }
             (_, LVar(a, aty)) if name != a && pir_is_sdef_immut(a, def_counts, mut_vars) && pir_tuple_can_subst_ty(g, aty, ty) => {
               var_alias.set(name, (a, aty))
-              added_aliases.push(name)
-              elim_cands.set(out_idx, name)
+              added_aliases = pir_opt_str_push(added_aliases, name)
+              elim_cands = pir_opt_int_str_set(elim_cands, out_idx, name)
             }
             _ => ()
           }
         }
       }
       LSLetTuple(names, tys, rhs) => {
-        let rhs2 = pir_fold_tuple_expr(g, rhs, tuple_elems, var_alias)
+        let rhs2 = pir_fold_tuple_expr(g, rhs, tuple_elems, var_alias, q_tf)
         let mut expanded = false
         match rhs2 {
           LVar(t, _) =>
@@ -3254,15 +3286,17 @@ fn pir_fold_tuple_block(
                     if nk.length() > 0 && nk != "_" {
                       match slots[k] {
                         Some(rk) => {
-                          let rk2 = pir_fold_tuple_expr(g, rk, tuple_elems, var_alias)
+                          let rk2 = pir_fold_tuple_expr(g, rk, tuple_elems, var_alias, q_tf)
                           let idx = out.length()
                           out.push(LSLet(nk, tys[k], rk2))
                           if pir_is_sdef_immut(nk, def_counts, mut_vars) {
                             match rk2 {
                               LVar(a, aty) if nk != a && pir_is_sdef_immut(a, def_counts, mut_vars) && pir_tuple_can_subst_ty(g, aty, tys[k]) => {
-                                var_alias.set(nk, (a, aty)); added_aliases.push(nk); elim_cands.set(idx, nk)
+                                var_alias.set(nk, (a, aty))
+                                added_aliases = pir_opt_str_push(added_aliases, nk)
+                                elim_cands = pir_opt_int_str_set(elim_cands, idx, nk)
                               }
-                              LLit(_, _, _) => elim_cands.set(idx, nk)
+                              LLit(_, _, _) => elim_cands = pir_opt_int_str_set(elim_cands, idx, nk)
                               _ => ()
                             }
                           }
@@ -3280,8 +3314,8 @@ fn pir_fold_tuple_block(
         }
         if !expanded { out.push(LSLetTuple(names, tys, rhs2)) }
       }
-      LSAssign(lhs, rhs) => out.push(LSAssign(lhs, pir_fold_tuple_expr(g, rhs, tuple_elems, var_alias)))
-      LSSetField(root, rty, path, stys, vexpr) => out.push(LSSetField(root, rty, path, stys, pir_fold_tuple_expr(g, vexpr, tuple_elems, var_alias)))
+      LSAssign(lhs, rhs) => out.push(LSAssign(lhs, pir_fold_tuple_expr(g, rhs, tuple_elems, var_alias, q_tf)))
+      LSSetField(root, rty, path, stys, vexpr) => out.push(LSSetField(root, rty, path, stys, pir_fold_tuple_expr(g, vexpr, tuple_elems, var_alias, q_tf)))
       LSCall(dest, ty, callee, args, mut_outs, assign, sp) => {
         let mut needs = match callee { CClosure(ce) => pir_expr_has(ce, q_tf); _ => false }
         if !needs { for arg in args { if arg is AVal(ae) && pir_expr_has(ae, q_tf) { needs = true; break } } }
@@ -3289,61 +3323,62 @@ fn pir_fold_tuple_block(
           out.push(st)
         } else {
           let callee2 = match callee {
-            CClosure(ce) => CClosure(pir_fold_tuple_expr(g, ce, tuple_elems, var_alias))
+            CClosure(ce) => CClosure(pir_fold_tuple_expr(g, ce, tuple_elems, var_alias, q_tf))
             _ => callee
           }
           let na : Array[LArg] = Array::with_capacity(args.length())
           for arg in args {
-            match arg { AVal(ae) => na.push(AVal(pir_fold_tuple_expr(g, ae, tuple_elems, var_alias))); AMut(_) => na.push(arg) }
+            match arg { AVal(ae) => na.push(AVal(pir_fold_tuple_expr(g, ae, tuple_elems, var_alias, q_tf))); AMut(_) => na.push(arg) }
           }
           out.push(LSCall(dest, ty, callee2, na, mut_outs, assign, sp))
         }
       }
       LSIf(c, tb, eb, dest, ty) =>
-        out.push(LSIf(
-          pir_fold_tuple_expr(g, c, tuple_elems, var_alias),
-          pir_fold_tuple_block(g, tb, mut_vars, def_counts, tuple_elems, var_alias),
-          pir_fold_tuple_block(g, eb, mut_vars, def_counts, tuple_elems, var_alias),
-          dest,
-          ty,
-        ))
+      out.push(LSIf(
+        pir_fold_tuple_expr(g, c, tuple_elems, var_alias, q_tf),
+        pir_fold_tuple_block(g, tb, mut_vars, def_counts, tuple_elems, var_alias),
+        pir_fold_tuple_block(g, eb, mut_vars, def_counts, tuple_elems, var_alias),
+        dest,
+        ty,
+      ))
       LSMatch(sc, scty, arms, dest, ty) => {
         let arms2 : Array[LArm] = []
         for arm in arms {
           arms2.push({ pat: arm.pat, body: pir_fold_tuple_block(g, arm.body, mut_vars, def_counts, tuple_elems, var_alias) })
         }
-        out.push(LSMatch(pir_fold_tuple_expr(g, sc, tuple_elems, var_alias), scty, arms2, dest, ty))
+        out.push(LSMatch(pir_fold_tuple_expr(g, sc, tuple_elems, var_alias, q_tf), scty, arms2, dest, ty))
       }
       LSLoop(body) => out.push(LSLoop(pir_fold_tuple_block(g, body, mut_vars, def_counts, tuple_elems, var_alias)))
-      LSReturn(e) => out.push(LSReturn(pir_fold_tuple_expr(g, e, tuple_elems, var_alias)))
-      LSAssert(e, msg, sp) => out.push(LSAssert(pir_fold_tuple_expr(g, e, tuple_elems, var_alias), msg, sp))
+      LSReturn(e) => out.push(LSReturn(pir_fold_tuple_expr(g, e, tuple_elems, var_alias, q_tf)))
+      LSAssert(e, msg, sp) => out.push(LSAssert(pir_fold_tuple_expr(g, e, tuple_elems, var_alias, q_tf), msg, sp))
       LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => out.push(st)
     }
   }
   let new_tail = match blk.tail {
-    Some(te) => Some(pir_fold_tuple_expr(g, te, tuple_elems, var_alias))
+    Some(te) => Some(pir_fold_tuple_expr(g, te, tuple_elems, var_alias, q_tf))
     None => None
   }
-  for tk in added_tuples { tuple_elems.remove(tk) }
-  for ak in added_aliases { var_alias.remove(ak) }
-  if elim_cands.length() == 0 { return { stmts: out, tail: new_tail } }
+  match added_tuples { Some(at) => { for tk in at { tuple_elems.remove(tk) } }; None => () }
+  match added_aliases { Some(aa) => { for ak in aa { var_alias.remove(ak) } }; None => () }
+  let ec = match elim_cands { Some(m) => m; None => return { stmts: out, tail: new_tail } }
   let live : Map[String, Bool] = Map([])
-  match new_tail { Some(te) => pir_collect_all_names_block(LBlock::{ stmts: [], tail: Some(te) }, live); None => () }
-  let dead : Map[Int, Bool] = Map([])
+  match new_tail { Some(te) => pir_collect_all_names_expr(te, live); None => () }
+  let mut dead : Option[Map[Int, Bool]] = None
   let out_blk = LBlock::{ stmts: out, tail: None }
   let mut di = out.length() - 1
   while di >= 0 {
-    match elim_cands.get(di) {
-      Some(v) if !live.contains(v) => dead.set(di, true)
+    match ec.get(di) {
+      Some(v) if !live.contains(v) =>
+      match dead { Some(dm) => dm.set(di, true); None => { let dm : Map[Int, Bool] = Map([]); dm.set(di, true); dead = Some(dm) } }
       _ => pir_collect_all_names_block(out_blk, live, start=di, end=di + 1)
     }
     di = di - 1
   }
-  if dead.length() == 0 { return { stmts: out, tail: new_tail } }
+  let dm = match dead { Some(m) => m; None => return { stmts: out, tail: new_tail } }
   let final_stmts : Array[LStmt] = []
   let mut fi = 0
   while fi < out.length() {
-    if !dead.contains(fi) { final_stmts.push(out[fi]) }
+    if !dm.contains(fi) { final_stmts.push(out[fi]) }
     fi = fi + 1
   }
   { stmts: final_stmts, tail: new_tail }
