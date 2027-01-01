@@ -63,9 +63,7 @@ fn pkg_units_new(
 /// may have written the newest. Of equals the one with most files as they are now,
 /// then the oldest: edits go out from its sources and come back to them. "" for none.
 fn pkg_rec_pick(recs : UnitRecs, want : Array[String], hashes : Array[String], names : Array[String]) -> String {
-  let mut most = 0
-  let mut alike = 0
-  let mut best = ""
+  let mut most = 0; let mut alike = 0; let mut best = ""
   for name in recs.order {
     if !drv_ends_with(name, ".asks") { continue }
     let text = unit_recs_get(recs, name).unwrap_or("")
@@ -76,11 +74,7 @@ fn pkg_rec_pick(recs : UnitRecs, want : Array[String], hashes : Array[String], n
     for key in want { if head.contains(key) { hits = hits + 1 } }
     if hits == 0 || hits < most { continue }
     let same = pkg_rec_same_files(text, files, hashes, names)
-    if hits > most || same >= alike {
-      most = hits
-      alike = same
-      best = name
-    }
+    if hits > most || same >= alike { most = hits; alike = same; best = name }
   }
   best
 }
@@ -113,16 +107,12 @@ fn pkg_units_read(now : PkgUnits, text : String) -> PkgUnits {
     match slice_str(line, 0, 1) {
       "K" => old.push(rest)
       "C" => consts = rest == now.keys.consts
-      "F" => {
-        let i = files.length()
-        files.push(i < now.names.length() && rest == now.keys.sources[i] + " " + now.names[i])
-      }
+      "F" => files.push(files.length() < now.names.length() && rest == now.keys.sources[files.length()] + " " + now.names[files.length()])
       "Q" => asks.push(rest)
       "U" => {
         let of : Array[Int] = []
         for n in rest.split(" ") { if n != "" { of.push(n.to_int().unwrap_or(-1)) } }
-        ids.push(of)
-        sent.push([])
+        ids.push(of); sent.push([])
       }
       "R" => if sent.length() > 0 { sent[sent.length() - 1].push(rest) }
       _ => ()
@@ -166,6 +156,37 @@ fn pkg_units_trace(world : World, pkg_name : String, taken : Int, count : Int) -
 }
 
 ///|
+fn pkg_write_prefixed(sb : StringBuilder, tag : String, lines : Array[String]) -> Unit {
+  for line in lines { sb.write_string(tag); sb.write_string(line); sb.write_char('\n') }
+}
+
+fn pkg_write_ints(sb : StringBuilder, xs : Array[Int], extra_base : Int) -> Unit {
+  for x in xs {
+    sb.write_char(' ')
+    sb.write_string((if x < 0 { extra_base - x - 1 } else { x }).to_string())
+  }
+}
+
+///|
+/// Each question across `lists` once in first-seen order, and by list their numbers.
+fn pkg_intern_asks(lists : Array[Array[String]]) -> (Array[String], Array[Array[Int]]) {
+  let ids : Map[String, Int] = Map::new()
+  let (lines, of) : (Array[String], Array[Array[Int]]) = ([], [])
+  for list in lists {
+    let mine : Array[Int] = []
+    for line in list {
+      let id = match ids.get(line) {
+        Some(id) => id
+        None => { let id = lines.length(); ids.set(line, id); lines.push(line); id }
+      }
+      mine.push(id)
+    }
+    of.push(mine)
+  }
+  (lines, of)
+}
+
+///|
 /// The name of the package's `.rec` and of the record in it that this build went
 /// by, then the record: each unit's line, the digest of the constants, a line for
 /// each source file, a line for each question any unit asked (first asked, first
@@ -173,50 +194,27 @@ fn pkg_units_trace(world : World, pkg_name : String, taken : Int, count : Int) -
 /// requested. The same for every `--jobs`.
 fn pkg_rec_text(compiler_fp : String, node : PkgNodeInput, u : PkgUnits, kept : PkgKept) -> String {
   let sb = StringBuilder()
-  sb.write_string(unit_recs_key(compiler_fp, node.name, node.paths))
-  sb.write_string(" ")
-  sb.write_string(u.from)
-  sb.write_string(" ")
-  sb.write_string(u.groups.files.length().to_string())
-  sb.write_string("\n")
+  sb.write_string(unit_recs_key(compiler_fp, node.name, node.paths)); sb.write_char(' ')
+  sb.write_string(u.from); sb.write_char(' '); sb.write_string(u.groups.files.length().to_string()); sb.write_char('\n')
   sb.write_string(PKG_REC_MAGIC)
-  for line in u.made { sb.write_string("K"); sb.write_string(line); sb.write_string("\n") }
-  sb.write_string("C")
-  sb.write_string(u.keys.consts)
-  sb.write_string("\n")
-  for i, hash in u.keys.sources { sb.write_string("F"); sb.write_string(hash); sb.write_string(" "); sb.write_string(u.names[i]); sb.write_string("\n") }
+  pkg_write_prefixed(sb, "K", u.made)
+  sb.write_string("C"); sb.write_string(u.keys.consts); sb.write_char('\n')
+  for i, hash in u.keys.sources { sb.write_string("F"); sb.write_string(hash); sb.write_char(' '); sb.write_string(u.names[i]); sb.write_char('\n') }
   if kept.lines.length() > 0 {
     let mut count = kept.lines.length()
     for rows in kept.edges { count = count + rows.length() }
     for l in kept.lines { sb.write_string(l); sb.write_char('\n') }
-    sb.write_string("N")
-    sb.write_string(count.to_string())
-    sb.write_string("\n")
+    sb.write_string("N"); sb.write_string(count.to_string()); sb.write_char('\n')
   }
-  let ids : Map[String, Int] = Map::new()
-  let units = StringBuilder()
+  let ask_lists : Array[Array[String]] = []
+  for unit in 0..<u.made.length() { ask_lists.push(u.groups.asks.get(unit).unwrap_or([])) }
+  let (lines, ids) = pkg_intern_asks(ask_lists)
+  pkg_write_prefixed(sb, "Q", lines)
   for unit in 0..<u.made.length() {
-    units.write_string("U")
-    for line in u.groups.asks.get(unit).unwrap_or([]) {
-      let id = match ids.get(line) {
-        Some(id) => id
-        None => {
-          let id = ids.length()
-          ids.set(line, id)
-          sb.write_string("Q")
-          sb.write_string(line)
-          sb.write_string("\n")
-          id
-        }
-      }
-      units.write_char(' ')
-      units.write_string(id.to_string())
-    }
-    units.write_char('\n')
-    for line in u.groups.sent.get(unit).unwrap_or([]) { units.write_string("R"); units.write_string(line); units.write_string("\n") }
+    sb.write_string("U"); pkg_write_ints(sb, ids[unit], 0); sb.write_char('\n')
+    pkg_write_prefixed(sb, "R", u.groups.sent.get(unit).unwrap_or([]))
   }
-  sb.write_builder(units)
-  if kept.lines.length() > 0 { for i, rows in kept.edges { for l in rows { sb.write_string("E"); sb.write_string(i.to_string()); sb.write_string(" "); sb.write_string(l); sb.write_char('\n') } } }
+  if kept.lines.length() > 0 { for i, rows in kept.edges { for l in rows { sb.write_string("E"); sb.write_string(i.to_string()); sb.write_char(' '); sb.write_string(l); sb.write_char('\n') } } }
   sb.to_string()
 }
 
@@ -231,10 +229,7 @@ fn pkg_rec_stage(world : World, path : String, out : Array[String], text : Strin
 ///|
 fn pkg_rec_staged(world : World, path : String) -> String {
   match fs_read_if_exists(world, path) {
-    Ok(Some(text)) => {
-      let _ = fs_remove(world, path)
-      text
-    }
+    Ok(Some(text)) => { let _ = fs_remove(world, path); text }
     _ => ""
   }
 }

@@ -107,11 +107,24 @@ fn pkg_asks_own(a : PkgAsks, fd : FnDecl) -> Bool {
 }
 
 ///|
-fn pkg_asks_note(a : PkgAsks, q : String) -> Unit {
-  if !a.asked.contains(q) {
-    a.asked.set(q, true)
-    a.order.push(q)
+fn pkg_file_ids(j : PkgJudge, paths : Array[String]) -> Array[Int] {
+  let out : Array[Int] = []
+  for path in paths {
+    let i = j.files.get(path).unwrap_or(-1)
+    if !out.contains(i) { out.push(i) }
   }
+  out.sort()
+  out
+}
+
+///|
+fn pkg_unit_loc(raw_file : String) -> StubLocCtx {
+  StubLocCtx::{ ..stub_loc_disabled(), enabled: true, cur_file: "@unit", last_raw_file: raw_file, last_san_file: "@unit" }
+}
+
+///|
+fn pkg_asks_note(a : PkgAsks, q : String) -> Unit {
+  if !a.asked.contains(q) { a.asked.set(q, true); a.order.push(q) }
 }
 
 ///|
@@ -126,12 +139,9 @@ fn pkg_ask[T](
   let lg = pir_get_lg(j.g)
   pkg_judge_forget(j, lg)
   let v = eval(j.g, lg)
-  let files : Array[Int] = []
-  for path in j.scratch.files.keys() { files.push(j.files.get(path).unwrap_or(-1)) }
-  files.sort()
   let consts = j.scratch.consts.keys()
   consts.sort()
-  j.answers.set(q, PkgAnswer::{ digest: show(j, v), files, consts })
+  j.answers.set(q, PkgAnswer::{ digest: show(j, v), files: pkg_file_ids(j, j.scratch.files.keys()), consts })
   known(j).set(q, v)
   v
 }
@@ -204,61 +214,29 @@ fn pkg_unit_void(lg : LG) -> Bool {
 }
 
 ///|
-fn pkg_ask_mask(a : PkgAsks, q : String, eval : (QbeGen, LG) -> Int64) -> Int64 {
-  pkg_ask(a, q, fn(j) { j.masks }, eval, fn(_, m) { m.to_string() })
-}
-
-///|
-fn pkg_ask_bool(a : PkgAsks, q : String, eval : (QbeGen, LG) -> Bool) -> Bool {
-  pkg_ask_mask(a, q, fn(g, lg) { if eval(g, lg) { 1L } else { 0L } }) != 0L
-}
-
-///|
-fn pkg_ask_noescape(a : PkgAsks, key : String) -> Int64 {
-  pkg_ask_mask(a, "N" + key, fn(g, lg) { pir_get_noescape_mask(g, lg, key) })
-}
-
-///|
-fn pkg_ask_agg_noescape(a : PkgAsks, key : String) -> Int64 {
-  pkg_ask_mask(a, "A" + key, fn(g, lg) { pir_get_agg_noescape_mask(g, lg, key) })
-}
-
-///|
-fn pkg_ask_immortal_ret(a : PkgAsks, key : String) -> Bool {
-  pkg_ask_bool(a, "T" + key, fn(g, lg) { pir_callee_returns_immortal_str(g, lg, key) })
-}
+fn pkg_ask_mask(a : PkgAsks, q : String, eval : (QbeGen, LG) -> Int64) -> Int64 { pkg_ask(a, q, fn(j) { j.masks }, eval, fn(_, m) { m.to_string() }) }
+fn pkg_ask_bool(a : PkgAsks, q : String, eval : (QbeGen, LG) -> Bool) -> Bool { pkg_ask_mask(a, q, fn(g, lg) { if eval(g, lg) { 1L } else { 0L } }) != 0L }
+fn pkg_ask_noescape(a : PkgAsks, key : String) -> Int64 { pkg_ask_mask(a, "N" + key, fn(g, lg) { pir_get_noescape_mask(g, lg, key) }) }
+fn pkg_ask_agg_noescape(a : PkgAsks, key : String) -> Int64 { pkg_ask_mask(a, "A" + key, fn(g, lg) { pir_get_agg_noescape_mask(g, lg, key) }) }
+fn pkg_ask_immortal_ret(a : PkgAsks, key : String) -> Bool { pkg_ask_bool(a, "T" + key, fn(g, lg) { pir_callee_returns_immortal_str(g, lg, key) }) }
 
 ///|
 fn pkg_ask_may_pass(a : PkgAsks, item : String, fd : FnDecl) -> Bool {
   let at = match a.judge { Some(j) => pkg_fn_at(j, fd); None => "" }
-  pkg_ask_bool(a, "S" + at, fn(g, lg) {
-    pkg_asks_read(lg, g.tc, fd)
-    qbe_sret_fn_may_pass(g, g.tc.pkg_name, item, g.tc, fd)
-  })
+  pkg_ask_bool(a, "S" + at, fn(g, lg) { pkg_asks_read(lg, g.tc, fd); qbe_sret_fn_may_pass(g, g.tc.pkg_name, item, g.tc, fd) })
 }
 
 ///|
 fn pkg_ask_no_arr_mut(a : PkgAsks, key : String, req_kind : Int, mut_field : String, bk : Int, ety : Ty) -> Bool {
   let sb = StringBuilder()
-  sb.write_string("M")
-  sb.write_string(key)
-  sb.write_string(" ")
-  sb.write_string(req_kind.to_string())
-  sb.write_string(" ")
-  sb.write_string(mut_field)
-  sb.write_string(" ")
-  sb.write_string(bk.to_string())
-  sb.write_string(" ")
+  sb.write_string("M"); sb.write_string(key); sb.write_char(' '); sb.write_string(req_kind.to_string())
+  sb.write_char(' '); sb.write_string(mut_field); sb.write_char(' '); sb.write_string(bk.to_string()); sb.write_char(' ')
   if bk != 0 { ty_code_write(sb, ety) }
-  pkg_ask_bool(a, sb.to_string(), fn(g, lg) {
-    pir_fn_no_arr_mut_vis(g, lg, key, req_kind, mut_field, [], [0, 256], bk, ety)
-  })
+  pkg_ask_bool(a, sb.to_string(), fn(g, lg) { pir_fn_no_arr_mut_vis(g, lg, key, req_kind, mut_field, [], [0, 256], bk, ety) })
 }
 
 ///|
-fn pkg_ask_effects(a : PkgAsks, key : String) -> Array[String] {
-  pkg_ask(a, "O" + key, fn(j) { j.effs }, fn(g, lg) { borrow_oi_rel(g, lg, key) }, fn(_, eff) { eff.join(",") })
-}
+fn pkg_ask_effects(a : PkgAsks, key : String) -> Array[String] { pkg_ask(a, "O" + key, fn(j) { j.effs }, fn(g, lg) { borrow_oi_rel(g, lg, key) }, fn(_, eff) { eff.join(",") }) }
 
 ///|
 /// The digest covers every body spliced into the candidate, its own included.
@@ -275,10 +253,7 @@ fn pkg_ask_inline_cand(a : PkgAsks, key : String) -> Option[PirInlineCand] {
 ///|
 /// The judge accepted `fd` as an inline candidate.
 fn pkg_asks_inlined(g : QbeGen, lg : LG, cpkg : String, fd : FnDecl) -> Unit {
-  match lg.asks {
-    Some(a) if a.judge is None && cpkg == g.tc.pkg_name => a.bodies.push(fd)
-    _ => ()
-  }
+  if lg.asks is Some(a) && a.judge is None && cpkg == g.tc.pkg_name { a.bodies.push(fd) }
 }
 
 ///|
@@ -286,14 +261,7 @@ fn pkg_bodies_digest(j : PkgJudge, fds : Array[FnDecl]) -> String {
   let all : Array[String] = []
   for fd in fds {
     let k = span_key(fd.span)
-    all.push(match j.bodies.get(k) {
-      Some(d) => d
-      None => {
-        let d = pkg_body_digest(j, fd)
-        j.bodies.set(k, d)
-        d
-      }
-    })
+    all.push(match j.bodies.get(k) { Some(d) => d; None => { let d = pkg_body_digest(j, fd); j.bodies.set(k, d); d } })
   }
   if all.length() == 1 { all[0] } else { pkg_digest(j, all.join(" ")) }
 }
@@ -303,13 +271,8 @@ fn pkg_bodies_digest(j : PkgJudge, fds : Array[FnDecl]) -> String {
 /// declarations and closures go to `.syms` alone.
 fn pkg_body_digest(j : PkgJudge, fd : FnDecl) -> String {
   let sb = StringBuilder()
-  let loc = StubLocCtx::{
-    ..stub_loc_disabled(), enabled: true, cur_file: "@unit",
-    last_raw_file: fd.span.file, last_san_file: "@unit",
-  }
-  sb.write_string(stub_fn_key(fd))
-  sb.write_string("\n")
-  stub_write_stmts_loc(sb, loc, body_at(fd))
+  sb.write_string(stub_fn_key(fd)); sb.write_char('\n')
+  stub_write_stmts_loc(sb, pkg_unit_loc(fd.span.file), body_at(fd))
   pkg_digest(j, sb.to_string())
 }
 
@@ -350,13 +313,9 @@ fn pkg_ask_body(a : PkgAsks, j : PkgJudge, fd : FnDecl) -> Unit {
 /// The answer to the `G` or `B` question `q`, which is about `fd`.
 fn pkg_answer_body(j : PkgJudge, q : String, fd : FnDecl) -> Unit {
   let bodies = if q.starts_with("G") { pkg_generic_reach(j, fd) } else { [fd] }
-  let files : Array[Int] = []
-  for b in bodies {
-    let i = j.files.get(b.span.file).unwrap_or(-1)
-    if !files.contains(i) { files.push(i) }
-  }
-  files.sort()
-  j.answers.set(q, PkgAnswer::{ digest: pkg_bodies_digest(j, bodies), files, consts: [] })
+  let paths : Array[String] = []
+  for b in bodies { paths.push(b.span.file) }
+  j.answers.set(q, PkgAnswer::{ digest: pkg_bodies_digest(j, bodies), files: pkg_file_ids(j, paths), consts: [] })
 }
 
 ///|
@@ -404,14 +363,8 @@ fn pkg_generic_reach(j : PkgJudge, fd : FnDecl) -> Array[FnDecl] {
         EIdent(n, _) => named(n)
         EPath(q, n, _) => named(q + "::" + n)
         ECall(_, _, sp) | EMethodCall(_, _, _, sp) => {
-          if tc_call_target_get(tc, sp) is Some(t) {
-            let (pkg, item) = qual_pair(t)
-            if pkg == "" || pkg == tc.pkg_name { named(item) }
-          }
-          if rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE) is Some(m) {
-            let (pkg, item) = qual_pair(m)
-            if pkg == "" || pkg == tc.pkg_name { named(item) }
-          }
+          if tc_call_target_get(tc, sp) is Some(t) { let (pkg, item) = qual_pair(t); if pkg == "" || pkg == tc.pkg_name { named(item) } }
+          if rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE) is Some(m) { let (pkg, item) = qual_pair(m); if pkg == "" || pkg == tc.pkg_name { named(item) } }
         }
         _ => ()
       }
@@ -453,14 +406,11 @@ fn pkg_asks_lines(a : PkgAsks) -> Array[String] {
   let out : Array[String] = []
   let j = match a.judge { Some(j) => j; None => return out }
   for q in a.order {
-    out.push(match j.lines.get(q) {
-      Some(line) => line
-      None => {
-        let line = pkg_ask_line(j, q)
-        j.lines.set(q, line)
-        line
-      }
-    })
+    let line = match j.lines.get(q) {
+      Some(l) => l
+      None => { let l = pkg_ask_line(j, q); j.lines.set(q, l); l }
+    }
+    out.push(line)
   }
   out
 }
@@ -468,23 +418,15 @@ fn pkg_asks_lines(a : PkgAsks) -> Array[String] {
 ///|
 fn pkg_ask_line(j : PkgJudge, q : String) -> String {
   let sb = StringBuilder()
-  sb.write_string(q)
-  sb.write_char('\t')
+  sb.write_string(q); sb.write_char('\t')
   if q.starts_with("C") {
-    sb.write_string(pkg_const_digest(j.g, slice_str(q, 1, q.length())))
-    sb.write_string("\t\t")
+    sb.write_string(pkg_const_digest(j.g, slice_str(q, 1, q.length()))); sb.write_string("\t\t")
   } else if q == "P" {
-    sb.write_string(pkg_digest(j, j.g.tc.const_init_order.join(" ")))
-    sb.write_string("\t\t")
+    sb.write_string(pkg_digest(j, j.g.tc.const_init_order.join(" "))); sb.write_string("\t\t")
   } else if j.answers.get(q) is Some(r) {
-    sb.write_string(r.digest)
-    sb.write_char('\t')
-    for i, f in r.files {
-      if i > 0 { sb.write_char(',') }
-      sb.write_string(f.to_string())
-    }
-    sb.write_char('\t')
-    sb.write_string(r.consts.join(","))
+    sb.write_string(r.digest); sb.write_char('\t')
+    for i, f in r.files { if i > 0 { sb.write_char(',') }; sb.write_string(f.to_string()) }
+    sb.write_char('\t'); sb.write_string(r.consts.join(","))
   }
   sb.to_string()
 }
@@ -502,7 +444,10 @@ fn pkg_ask_again(j : PkgJudge, q : String) -> String {
     "A" => { let _ = pkg_ask_agg_noescape(a, key) }
     "O" => { let _ = pkg_ask_effects(a, key) }
     "T" => { let _ = pkg_ask_immortal_ret(a, key) }
-    "S" => { let fd = match pkg_named_fn(j, key) { Some(fd) => fd; None => return "" }; let _ = pkg_ask_may_pass(a, stub_fn_key(fd), fd) }
+    "S" => {
+      let fd = match pkg_named_fn(j, key) { Some(fd) => fd; None => return "" }
+      let _ = pkg_ask_may_pass(a, stub_fn_key(fd), fd)
+    }
     "M" => {
       // `<key> <kind> <field> <binding> <type>`: only the key may hold spaces.
       let parts = key.split(" ")
@@ -515,13 +460,13 @@ fn pkg_ask_again(j : PkgJudge, q : String) -> String {
         Some(ts) if ts.length() == 0 && bk == 0 => TUnit
         _ => return ""
       }
-      let _ = pkg_ask_no_arr_mut(a, slice_str(key, 0, key.length() - parts[n - 4].length() - parts[n - 3].length() - parts[n - 2].length() - parts[n - 1].length() - 4), kind, parts[n - 3], bk, ety)
+      let mut cut = key.length()
+      for i in n - 4..<n { cut = cut - parts[i].length() - 1 }
+      let _ = pkg_ask_no_arr_mut(a, slice_str(key, 0, cut), kind, parts[n - 3], bk, ety)
     }
-    "G" | "B" => {
-      match pkg_named_fn(j, key) {
-        Some(fd) => if !j.answers.contains(q) { pkg_answer_body(j, q, fd) }
-        None => return ""
-      }
+    "G" | "B" => match pkg_named_fn(j, key) {
+      Some(fd) => if !j.answers.contains(q) { pkg_answer_body(j, q, fd) }
+      None => return ""
     }
     "C" => if !j.g.tc.consts.contains(key) { return "" }
     "P" => if key != "" { return "" }
