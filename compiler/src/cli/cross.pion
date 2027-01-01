@@ -400,11 +400,35 @@ fn drv_cc_identity(
 }
 
 ///|
+/// Appends strip linker flags for `qbe_target`: `-Wl,-x` and `-Wl,-S` on
+/// Apple targets (ld64 has no full strip), `-s` elsewhere (ELF / PE).
+fn drv_push_strip_flags(out : Array[String], qbe_target : String) -> Unit {
+  if drv_target_is_apple(qbe_target) {
+    out.push("-Wl,-x")
+    out.push("-Wl,-S")
+  } else {
+    out.push("-s")
+  }
+}
+
+///|
+/// Whether a `zig cc` link strips by default: every Zig target except Linux
+/// glibc, which links no Zig-built libc and keeps `.symtab` for
+/// `diag native-size` and `--profile` without needing `-g`.
+fn drv_zig_link_strips(world : World, qbe_target : String) -> Bool {
+  !(drv_target_is_linux(qbe_target) && drv_target_libc(world, qbe_target) != "musl")
+}
+
+///|
 /// Extra link flags for a driver / libc variant / `--strip` (empty unless one
 /// of those applies, so other links are unchanged):
 /// - `zig` builds the parts of libc it links statically (musl, MinGW CRT,
-///   compiler-rt) in the mode the link flags pick; `-Os` selects ReleaseSmall
-///   (no DWARF, smallest code) instead of the Debug default;
+///   compiler-rt) in the mode the link flags pick; `-O2` selects ReleaseFast
+///   (avoiding byte-at-a-time `compiler_rt.memcpy.memcpySmall` under `-Os`)
+///   instead of the Debug default;
+/// - unlike `-Os`, `-O2` does not strip by default, so Linux glibc links keep
+///   `.symtab` without `-g`, while musl, MinGW and other non-Linux Zig links
+///   add strip flags (unless `--strip` is already set) to omit libc DWARF;
 /// - musl executables are fully static.
 fn drv_target_libc_link_flags(
   world : World,
@@ -412,31 +436,15 @@ fn drv_target_libc_link_flags(
   driver : String,
 ) -> Array[String] {
   let out : Array[String] = []
-  if drv_is_zig_cc(world, driver) {
-    out.push("-Os")
-    // Zig strips every ReleaseSmall link unless a `-g` is present. glibc
-    // targets link no Zig-built libc, so `-g` only keeps the symbol table
-    // (as native links do); musl / MinGW would gain the DWARF of the libc
-    // Zig builds for them (~1 MB for musl), and Zig's linker has no
-    // strip-debug-only mode (`-S` / `--strip-debug` strip everything), so
-    // those stay stripped.
-    if !drv_link_strip(world) && drv_target_is_linux(qbe_target) && drv_target_libc(world, qbe_target) != "musl" {
-      out.push("-g")
-    }
+  let is_zig = drv_is_zig_cc(world, driver)
+  if is_zig {
+    out.push("-O2")
   }
   if drv_target_libc(world, qbe_target) == "musl" {
     out.push("-static")
   }
-  if drv_link_strip(world) {
-    // ELF / PE: no symbol table, no debug info. Mach-O: ld64 has no full
-    // strip; `-x` drops local symbols (every Pion-internal function) and
-    // `-S` debug info.
-    if drv_target_is_apple(qbe_target) {
-      out.push("-Wl,-x")
-      out.push("-Wl,-S")
-    } else {
-      out.push("-s")
-    }
+  if drv_link_strip(world) || (is_zig && drv_zig_link_strips(world, qbe_target)) {
+    drv_push_strip_flags(out, qbe_target)
   }
   out
 }
@@ -1179,7 +1187,7 @@ fn drv_run_doctor_targets(
     }
     let version = if ready && driver.length() > 0 { drv_cc_version_line(world, driver) } else { "" }
     let head = if driver.length() > 0 { drv_cc_head(world, base, driver, false) } else { [] }
-    // Link-only flags (`zig` ReleaseSmall / `-g`, musl `-static`): the link
+    // Link-only flags (`zig` ReleaseFast / `-s`, musl `-static`): the link
     // runs `head` + these + the target flags; compiles run `head` alone.
     let link_flags = if driver.length() > 0 { drv_target_libc_link_flags(world, base, driver) } else { [] }
     let natives : Array[DrvPkgNative] = if project.length() > 0 && !drv_target_is_wasm(base) {
