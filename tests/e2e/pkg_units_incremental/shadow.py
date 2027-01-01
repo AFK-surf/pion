@@ -384,6 +384,20 @@ def held(cache):
 KEPT = {}
 
 
+def usable_cpus():
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:
+        n = os.cpu_count() or 1
+    try:
+        q, p = open("/sys/fs/cgroup/cpu.max").read().split()[:2]
+        if q != "max":
+            n = min(n, max(1, int(q) // int(p)))
+    except (OSError, ValueError):
+        pass
+    return max(1, n)
+
+
 def main():
     rng = random.Random(SEED)
     src = os.path.join(TMP, "src")
@@ -413,7 +427,7 @@ def main():
         sys.exit(f"FAIL: the first build: {err[:2000]}")
     whole = taken = units = spared = slices = 0
     fails = []
-    with ThreadPoolExecutor(max(1, min(6, (os.cpu_count() or 2) // 2))) as pool:
+    with ThreadPoolExecutor(max(1, min(4, usable_cpus() // 2))) as pool:
         waiting = []
         for step in range(EDITS):
             what = []

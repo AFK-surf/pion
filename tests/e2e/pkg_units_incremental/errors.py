@@ -396,7 +396,7 @@ def usable_cpus():
 
 
 def main():
-    workers = max(3, min(6, usable_cpus() // 2))
+    workers = max(1, min(3, usable_cpus() // 2))
     with ThreadPoolExecutor(workers) as pool:
         done = list(pool.map(case, range(len(CASES)))) + list(pool.map(believed, [(1, "match"), (1, "type"), (2, "name"), (2, "type"), (8, "match"), (8, "type")])) + list(pool.map(early, (2, 8))) + [below(), stubs()]
     if os.environ.get("PION_UNITS_SHOW"):
