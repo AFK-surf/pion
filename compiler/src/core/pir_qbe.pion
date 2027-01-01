@@ -699,16 +699,11 @@ fn pir_as_temp(g : QbeGen, reg : String, abi : String) -> String {
 }
 
 ///|
-fn pir_alloc_slot(g : QbeGen, ty : Ty) -> String {
-  let abi = qbe_abi_ty(ty)
+fn pir_alloc_slot(g : QbeGen, _ty : Ty) -> String {
   let slot = qbe_tmp(g)
   g.fn_allocs.write_string(" ")
   g.fn_allocs.write_string(slot)
-  if abi == "w" || abi == "s" {
-    g.fn_allocs.write_string(" =l alloc4 4\n")
-  } else {
-    g.fn_allocs.write_string(" =l alloc8 8\n")
-  }
+  g.fn_allocs.write_string(" =l alloc8 8\n")
   slot
 }
 
@@ -3755,7 +3750,20 @@ fn pir_emit_citem_args(
 ) -> Bool {
   let g = pe.g
   let noesc_mask = if allow_noesc && dicts.length() == 0 && pir_args_have_closure(args) { pir_get_noescape_mask(g, pe.lg, key) } else { 0L }
-  let has_mut_arg = mut_outs.length() > 0
+  let mut has_rc_mut_arg = false
+  let mut j = 0
+  while j < args.length() {
+    match args[j] {
+      AMut(ae_m) =>
+      if j >= spec.param_tys.length() || !(ae_m is LVar(_, _)) ||
+      pir_needs_rc(g, spec.param_tys[j]) || pir_needs_rc(g, l_expr_ty(ae_m)) {
+        has_rc_mut_arg = true
+        break
+      }
+      AVal(_) => ()
+    }
+    j = j + 1
+  }
   let mut i = 0
   while i < args.length() {
     match args[i] {
@@ -3768,12 +3776,12 @@ fn pir_emit_citem_args(
             if allow_noesc && targs.length() == 0 && dicts.length() == 0 && i < 62 && pir_can_stack_alloc_agg(g, ae) &&
               ((pir_get_agg_noescape_mask(g, pe.lg, key) >> i.to_int64()) & 1L) != 0L {
               pir_emit_stack_agg_val(pe, ae, true, call_temps)
-            } else if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) && pir_aval_needs_mut_pin(pe, ae, args, mut_outs) {
+            } else if has_rc_mut_arg && pir_needs_rc(g, spec.param_tys[i]) && pir_aval_needs_mut_pin(pe, ae, args, mut_outs) {
               let ov = pir_emit_expr_owned(pe, ae)
               pir_push_temp(pe, call_temps, ov.reg, ov.ty)
               ov
             } else if use_bo_arg {
-              bo_emit_call_arg(pe, args, i, call_temps, key, dicts, has_mut_arg)
+              bo_emit_call_arg(pe, args, i, call_temps, key, dicts, has_rc_mut_arg)
             } else {
               pir_emit_expr_borrowed_pin(pe, ae, call_temps, true)
             }
