@@ -64,13 +64,10 @@ fn const_is_static_on_all_targets(tc : TypeChecker, cd : ConstDecl) -> Bool {
       match cd.value {
         ECall(EPath("ImmBytes", "new", _), args, _) => args.length() == 0
         ECall(EPath("ImmBytes", "from_string", _), args, _) if args.length() == 1 =>
-          match args[0] {
-            EString(_, sp) => tc_implicit_call_get(tc, sp, IC_TAG_TRY) is None
-            _ => false
-          }
+          args[0] is EString(_, sp) && tc_implicit_call_get(tc, sp, IC_TAG_TRY) is None
         _ => false
       }
-    Some(ty) => static_scalar_lit(tc, ty, cd.value)
+    Some(ty) => static_scalar_lit(tc, ty, cd.value, false)
     None => false
   }
 }
@@ -78,44 +75,21 @@ fn const_is_static_on_all_targets(tc : TypeChecker, cd : ConstDecl) -> Bool {
 ///|
 /// A literal `qbe_try_static_const_data_rhs` (and the scalar folding it reads)
 /// always turns into static data for a `let` of type `ty`.
-fn static_scalar_lit(tc : TypeChecker, ty : Ty, e : Expr) -> Bool {
+fn static_scalar_lit(tc : TypeChecker, ty : Ty, e : Expr, in_array : Bool) -> Bool {
+  let mag = match e { EUnary("-", x, _) => x; _ => e }
   match ty {
-    TInt | TInt8 =>
-      match e {
-        EInt(_, _) | EUnary("-", EInt(_, _), _) => true
-        _ => false
-      }
-    TByte => e is EByte(_, _)
+    TInt | TInt8 => mag is EInt(_, _)
+    TByte => e is EByte(_, _) || in_array && e is EInt(_, _)
     TChar => e is EChar(_, _)
-    TUInt =>
-      match e {
-        EUInt(_, _) | EInt(_, _) => true
-        _ => false
-      }
-    TInt64 =>
-      match e {
-        EInt64(_, _) | EUnary("-", EInt64(_, _), _) => true
-        _ => false
-      }
-    TUInt64 =>
-      match e {
-        EUInt64(_, _) | EInt64(_, _) | EInt(_, _) => true
-        _ => false
-      }
+    TUInt => e is EUInt(_, _) || e is EInt(_, _)
+    TInt64 => mag is EInt64(_, _) || in_array && mag is EInt(_, _)
+    TUInt64 => e is EUInt64(_, _) || e is EInt64(_, _) || e is EInt(_, _)
     TBool => e is EBool(_, _)
-    TDouble =>
-      match e {
-        EDouble(_, _) | EUnary("-", EDouble(_, _), _) => true
-        _ => false
-      }
-    TFloat =>
-      match e {
-        EFloat(_, _) | EDouble(_, _) | EUnary("-", EFloat(_, _), _) | EUnary("-", EDouble(_, _), _) => true
-        _ => false
-      }
+    TDouble => mag is EDouble(_, _)
+    TFloat => mag is EFloat(_, _) || mag is EDouble(_, _)
     TString => e is EString(_, _)
     TEnum(_, _) => tc_unit_enum_lit_abi_val(tc, ty, e) > 0
-    TUnit => e is EUnit(_)
+    TUnit => !in_array && e is EUnit(_)
     _ => false
   }
 }
@@ -127,11 +101,12 @@ fn static_scalar_lit(tc : TypeChecker, ty : Ty, e : Expr) -> Bool {
 fn static_imm_array_lit(tc : TypeChecker, e : Expr, elem : Ty) -> Bool {
   // The layout is chosen by element type before any element is read, so an
   // empty table of any other element type is runtime-initialized too.
-  match elem {
-    TInt | TInt8 | TUInt | TChar | TInt64 | TUInt64 | TDouble | TFloat | TByte | TBool | TString => ()
-    TEnum(_, _) if tc_is_unboxed_unit_enum(tc, elem) => ()
-    _ => return false
+  let ok_elem = match elem {
+    TInt | TInt8 | TUInt | TChar | TInt64 | TUInt64 | TDouble | TFloat | TByte | TBool | TString => true
+    TEnum(_, _) => tc_is_unboxed_unit_enum(tc, elem)
+    _ => false
   }
+  if !ok_elem { return false }
   let elems = match e {
     EArrayLit(es, _) => es
     ECall(EPath("ImmArray", "new", _), args, _) if args.length() == 0 => []
@@ -144,52 +119,7 @@ fn static_imm_array_lit(tc : TypeChecker, e : Expr, elem : Ty) -> Bool {
     _ => return false
   }
   for x in elems {
-    if tc_implicit_call_get(tc, expr_span(x), IC_TAG_TRY) is Some(_) {
-      return false
-    }
-    let ok = match elem {
-      TInt | TInt8 =>
-        match x {
-          EInt(_, _) | EUnary("-", EInt(_, _), _) => true
-          _ => false
-        }
-      TUInt =>
-        match x {
-          EUInt(_, _) | EInt(_, _) => true
-          _ => false
-        }
-      TChar => x is EChar(_, _)
-      TInt64 =>
-        match x {
-          EInt64(_, _) | EInt(_, _) | EUnary("-", EInt64(_, _), _) | EUnary("-", EInt(_, _), _) => true
-          _ => false
-        }
-      TUInt64 =>
-        match x {
-          EUInt64(_, _) | EInt64(_, _) | EInt(_, _) => true
-          _ => false
-        }
-      TDouble =>
-        match x {
-          EDouble(_, _) | EUnary("-", EDouble(_, _), _) => true
-          _ => false
-        }
-      TFloat =>
-        match x {
-          EFloat(_, _) | EDouble(_, _) | EUnary("-", EFloat(_, _), _) | EUnary("-", EDouble(_, _), _) => true
-          _ => false
-        }
-      TByte =>
-        match x {
-          EByte(_, _) | EInt(_, _) => true
-          _ => false
-        }
-      TBool => x is EBool(_, _)
-      TString => x is EString(_, _)
-      TEnum(_, _) => tc_unit_enum_lit_abi_val(tc, elem, x) > 0
-      _ => false
-    }
-    if !ok {
+    if tc_implicit_call_get(tc, expr_span(x), IC_TAG_TRY) is Some(_) || !static_scalar_lit(tc, elem, x, true) {
       return false
     }
   }

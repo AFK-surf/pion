@@ -1,12 +1,7 @@
 ///|
-/// What the functions of a file call and name (`mut_global.pion`), as a row of the
-/// package record for builds that do not check the file again.
-
-///|
-/// A row `#edges\r<node key>\t<edge>...\r<node key>...`: what the bodies of one file reach,
-/// kept for builds that do not check the file again. They follow from the file and
-/// the declarations of the package and its imports. An edge has its text where the row
-/// first has it and its number from there on, once for each node (`mg_edge_text`).
+/// What the bodies of a file reach (`mut_global.pion`), as a row `#edges\r<node key>\t<edge>...\r<node key>...`
+/// kept for builds that do not check the file again. Each edge has its text where the row first has it and its
+/// number from there on, once for each node (`mg_edge_text`).
 let MG_EDGES_MARK : String = "#edges"
 
 ///|
@@ -25,18 +20,16 @@ struct MgFileEdges {
 }
 
 ///|
-fn mg_file_edges_new(
-  tc : TypeChecker, fi : Int, unchecked : Bool, cached : Array[Array[String]], out : Option[MgRows],
-) -> Option[MgFileEdges] {
+fn mg_file_edges_new(tc : TypeChecker, fi : Int, unchecked : Bool, cached : Array[Array[String]], out : Option[MgRows]) -> Option[MgFileEdges] {
   let _ = out?
   let row = StringBuilder::with_capacity(if unchecked { 0 } else { 8192 })
-  let mut kept : Option[Map[String, Array[String]]] = None
-  if unchecked {
+  let kept = if unchecked {
     let was = if fi < cached.length() { mg_edges_row(cached[fi]) } else { "" }
     if was == "" { tc.fn_facts.missing = true }
-    kept = Some(mg_edges_read(tc, was))
+    Some(mg_edges_read(tc, was))
   } else {
     row.write_string(MG_EDGES_MARK)
+    None
   }
   Some(MgFileEdges::{ kept, out: row, nums: Map([]), runs: [], last: [], first: Map([]), node: 0 })
 }
@@ -107,7 +100,9 @@ fn mg_node_edges(tc : TypeChecker, file : Option[MgFileEdges], key : String, col
     while i < edges.length() {
       let mut n = f.first.get(edges[i]).unwrap_or(-1)
       let mut text = ""
-      if n < 0 || !mg_edges_at(edges, i, f.runs[n]) {
+      let mut matched = n >= 0 && i + f.runs[n].length() <= edges.length()
+      if matched { for k, e in f.runs[n] { if edges[i + k] != e { matched = false; break } } }
+      if !matched {
         let known = n >= 0
         let (t, next) = mg_edge_text(tc, edges, i)
         n = f.nums.get(t).unwrap_or(-1)
@@ -134,13 +129,6 @@ fn mg_node_edges(tc : TypeChecker, file : Option[MgFileEdges], key : String, col
 }
 
 ///|
-fn mg_edges_at(edges : Array[String], i : Int, run : Array[String]) -> Bool {
-  if i + run.length() > edges.length() { return false }
-  for k, e in run { if edges[i + k] != e { return false } }
-  true
-}
-
-///|
 /// The text of the edge at `i` and of those after it that say the same of one name,
 /// and where the next begins:
 ///   b:X      m:X  i:X
@@ -152,13 +140,12 @@ fn mg_edge_text(tc : TypeChecker, edges : Array[String], i : Int) -> (String, In
   let e = edges[i]
   let n = e.length()
   if starts_with_str(e, "tpi_ty:") {
-    let mut idx = 0
-    let mut k = 7
-    while e.code_unit_at(k) != 124 { idx = idx * 10 + e.code_unit_at(k) - 48; k = k + 1 }
+    let (idx, slot) = mg_split_pipe(slice_str(e, 7, n))
     let sb = StringBuilder::new()
     sb.write_string("tpi_ty:")
-    ty_code_write(sb, tc.mg_tp_inst_tys[idx])
-    sb.write_substring(e, k, n)
+    ty_code_write(sb, tc.mg_tp_inst_tys[sig_parse_nonneg_int(idx)])
+    sb.write_char('|')
+    sb.write_string(slot)
     return (sb.to_string(), i + 1)
   }
   if i + 1 >= edges.length() || edges[i + 1].length() != n { return (e, i + 1) }
@@ -189,40 +176,29 @@ fn mg_kind_at(name : String) -> Int {
 ///|
 /// The edges that `text` of `mg_edge_text` stands for.
 fn mg_edge_read(tc : TypeChecker, text : String) -> Array[String] {
-  let n = text.length()
-  let name = slice_str(text, 2, n)
+  let name = slice_str(text, 2, text.length())
   if starts_with_str(text, "b:") { return ["m:" + name, "i:" + name] }
-  if starts_with_str(text, "x:") {
-    let at = name.index_of("::")
-    if at < 0 { return mg_edge_bad(tc) }
+  let is_x = starts_with_str(text, "x:")
+  if is_x || starts_with_str(text, "z:") {
+    let at = if is_x { name.index_of("::") } else { mg_kind_at(name) }
+    if at < 0 { tc.fn_facts.missing = true; return [] }
     let ext = "ext:" + slice_str(name, 0, at)
-    let rest = slice_str(name, at + 2, name.length())
-    return ["m:" + name, "i:" + name, ext + ":m:" + rest, ext + ":i:" + rest]
-  }
-  if starts_with_str(text, "z:") {
-    let at = mg_kind_at(name)
-    if at < 0 { return mg_edge_bad(tc) }
-    let kind = slice_str(name, at, at + 3)
-    let ext = "ext:" + slice_str(name, 0, at)
-    let rest = slice_str(name, at + 3, name.length())
-    return [ext + kind + rest, ext + ":i:" + rest]
+    let rest = slice_str(name, at + (if is_x { 2 } else { 3 }), name.length())
+    let kind = if is_x { ":m:" } else { slice_str(name, at, at + 3) }
+    let out = if is_x { ["m:" + name, "i:" + name] } else { [] }
+    out.push(ext + kind + rest)
+    out.push(ext + ":i:" + rest)
+    return out
   }
   if starts_with_str(text, "tpi_ty:") {
-    let (code, slot) = mg_split_pipe(slice_str(text, 7, n))
+    let (code, slot) = mg_split_pipe(slice_str(text, 7, text.length()))
     match ty_code_read_all(code) {
       Some(ts) if ts.length() == 1 => {
         tc.mg_tp_inst_tys.push(ts[0])
         return ["tpi_ty:" + (tc.mg_tp_inst_tys.length() - 1).to_string() + "|" + slot]
       }
-      _ => return mg_edge_bad(tc)
+      _ => { tc.fn_facts.missing = true; return [] }
     }
   }
   [text]
-}
-
-///|
-/// An edge no build wrote: what was kept is not to be used.
-fn mg_edge_bad(tc : TypeChecker) -> Array[String] {
-  tc.fn_facts.missing = true
-  []
 }
