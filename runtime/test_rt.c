@@ -20333,6 +20333,32 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--st-frozen-recycle") == 0) {
             test_st_fresh_frozen_and_local_recycle();
             return 0;
+        } else if (strcmp(argv[i], "--hooks-only") == 0) {
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+            /* Run every hook-gated test reachable from main() (starting with
+             * the ST recycle precondition while pion_mt_flag == 0). Sub-modes
+             * --scope-reap, --chan-gaps, --slab-subpage, --immortal-ascii-mt,
+             * and --immortal-ascii-state1-fallback run in their own processes. */
+            test_st_fresh_frozen_and_local_recycle();
+            test_mt_scope_auto_reap();
+            test_mt_slab_exit_handoff();
+            test_mt_slab_short_lived_bounded(300);
+            test_mt_slab_partial_page_trim(0);
+            rt_expect_child("limit_tid", "tid exhausted");
+            rt_run_children(argv[0], 1);
+            test_zero_copy_fs_read_and_chan_closed(argc, argv);
+            test_mt_slab_thread_owned_pages();
+            test_darwin_tsd_body(0);
+            test_mt_destroy_free_slow_epoch_flush();
+            test_mt_auto_trim_bounded_without_manual_trim();
+            test_auto_trim_live_heap_geometric_backoff();
+            test_mt_trim_unlocked_syscalls_stress();
+            test_mt_slab_trim_adversarial_stress();
+            return 0;
+#else
+            fprintf(stderr, "FAIL: --hooks-only requires -DPION_TEST_SCOPE_REAP_HOOK\n");
+            return 1;
+#endif
 #ifdef _WIN32
         } else if (strcmp(argv[i], "--win-exec-hold") == 0 && i + 2 < argc) {
             win_touch_file(argv[i + 1]);

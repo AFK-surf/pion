@@ -522,15 +522,15 @@ bg_start "$TMP_DIR/rt_post.log" nice -n 10 env PATH="$ORIG_PATH" CC="$CC" \
           PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --slab-subpage
           PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-mt
           PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-state1-fallback
-          # The whole suite again with the hooks in: test_rt_linux links the shipped
-          # runtime, so it skips every check that needs one.
+          # Only the hook-gated checks (plus the ST precondition): test_rt_linux
+          # already ran the unhooked suite against the shipped runtime.
           _hook_start="$(_now_ms)"
-          if ! PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" > "$_jtmp/test_rt_hooks.out" 2>&1; then
+          if ! PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --hooks-only > "$_jtmp/test_rt_hooks.out" 2>&1; then
             cat "$_jtmp/test_rt_hooks.out"
             exit 1
           fi
           sed "s/^/[hooks] /" "$_jtmp/test_rt_hooks.out"
-          echo "[hooks] test_rt with test hooks: $(( $(_now_ms) - _hook_start )) ms"
+          echo "[hooks] test_rt with test hooks (--hooks-only): $(( $(_now_ms) - _hook_start )) ms"
           ;;
         hooks_ar)
           env CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \

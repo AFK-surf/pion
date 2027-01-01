@@ -349,13 +349,14 @@ mkdir -p "$WORK"
 (
   unset PION_QBE PION_RT_LIB PION_RT_SIMD_LIB PION_RT_PROF_LIB PION_WASM_RT PION_SRC PION_TARGET PION_REGISTRY || true
   if [ "$IS_WIN" -eq 1 ] && command -v cygpath >/dev/null 2>&1; then
-    WIN_VERIFY_DIR="$(cygpath -m "$VERIFY_DIR")"
-    export PION_CACHE_DIR="$WIN_VERIFY_DIR/cas"
-    WASM_OUT="$WIN_VERIFY_DIR/demo.wasm"
+    BASE_VERIFY_DIR="$(cygpath -m "$VERIFY_DIR")"
   else
-    export PION_CACHE_DIR="$VERIFY_DIR/cas"
-    WASM_OUT="$VERIFY_DIR/demo.wasm"
+    BASE_VERIFY_DIR="$VERIFY_DIR"
   fi
+  # Keep doctor --json isolated from any host ~/.cache/pion (each parallel
+  # sub-check below overrides PION_CACHE_DIR with its own empty directory).
+  export PION_CACHE_DIR="$BASE_VERIFY_DIR/cas"
+  WASM_OUT="$BASE_VERIFY_DIR/demo.wasm"
   export PATH="$EXTRACTED/bin:$PATH"
   cd "$WORK"
 
@@ -381,47 +382,10 @@ mkdir -p "$WORK"
     exit 1
   fi
 
-  pionc init demo >/dev/null
-  cd demo
-  CHK_JSON=$(pionc check)
-  printf '%s' "$CHK_JSON" | grep -q '"ok":true' || {
-    echo "FAIL: packaged pionc check failed: $CHK_JSON" >&2
-    exit 1
-  }
-
-  if [ -n "$MINOS_MAX" ]; then
-    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$MINOS_MAX}"
-    # Keep the linked image for inspection. A successful ld can still warn
-    # about a newer input without raising the output's own deployment target.
-    if ! pionc build -o "$VERIFY_DIR/demo" > "$VERIFY_DIR/link.log" 2>&1 ||
-       grep -Eiq 'built for .*newer|built for .*than being linked' "$VERIFY_DIR/link.log"; then
-      cat "$VERIFY_DIR/link.log" >&2
-      echo "FAIL: packaged demo link for macOS $MACOSX_DEPLOYMENT_TARGET" >&2
-      exit 1
-    fi
-    python3 "$ROOT_DIR/scripts/check-macos-minos.py" "$MINOS_MAX" "$VERIFY_DIR/demo"
-    "$VERIFY_DIR/demo" >/dev/null
-  else
-    pionc run >/dev/null
-  fi
-  pionc build --target wasm32 -o "$WASM_OUT"
-  if [ ! -s "$VERIFY_DIR/demo.wasm" ]; then
-    echo "FAIL: packaged pionc build --target wasm32 produced no output" >&2
-    exit 1
-  fi
-
-  # The archive's share/pion/std resolves `{ std = true }` (json + os, with os's csrc).
-  cd "$WORK"
-  pionc init --template cli democli >/dev/null
-  CLI_VER=$(pionc run democli -- --version --json | tr -d '\r')
-  if [ "$CLI_VER" != '{"version":"0.1.0"}' ]; then
-    echo "FAIL: packaged pionc init --template cli did not run against share/pion/std: $CLI_VER" >&2
-    exit 1
-  fi
-
-  # Verify empty-cache std/fs build hits prebuilt std C `.o` without calling cc on fs_posix.c.
-  mkdir -p "$WORK/stdfs/src"
-  cat > "$WORK/stdfs/pion.toml" <<'EOF'
+  # Run the three independent zero-env self-checks concurrently, each with its
+  # own working directory and PION_CACHE_DIR, then report in fixed order.
+  mkdir -p "$WORK/demo_ws" "$WORK/democli_ws" "$WORK/stdfs_ws/stdfs/src"
+  cat > "$WORK/stdfs_ws/stdfs/pion.toml" <<'EOF'
 [package]
 name = "stdfs"
 version = "0.1.0"
@@ -429,7 +393,7 @@ version = "0.1.0"
 [dependencies]
 fs = { std = true }
 EOF
-  cat > "$WORK/stdfs/src/main.pion" <<'EOF'
+  cat > "$WORK/stdfs_ws/stdfs/src/main.pion" <<'EOF'
 import "fs"
 fn main(world : World) -> Unit {
   match fs::open_dir(world, ".") {
@@ -438,21 +402,120 @@ fn main(world : World) -> Unit {
   }
 }
 EOF
-  (
-    unset CC PION_CC PION_ZIG CFLAGS CPATH C_INCLUDE_PATH OBJC_INCLUDE_PATH INCLUDE EXTERNAL_INCLUDE COMPILER_PATH SDKROOT GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS CL _CL_ MACOSX_DEPLOYMENT_TARGET PION_CSTUB_HASH_SYS_HDRS PION_NO_PREBUILT_STD_C || true
-    PION_CACHE_DIR="$VERIFY_DIR/cas_stdfs" PION_CAS_TRACE=1 pionc build -o "$VERIFY_DIR/stdfs" "$WORK/stdfs" > "$VERIFY_DIR/stdfs.out" 2> "$VERIFY_DIR/stdfs.trace"
-  ) || {
-    cat "$VERIFY_DIR/stdfs.out" "$VERIFY_DIR/stdfs.trace" >&2
-    echo "FAIL: packaged pionc std/fs prebuilt check build failed" >&2
-    exit 1
+
+  DEMO_PID=""
+  DEMOCLI_PID=""
+  STDFS_PID=""
+  stop_checks() {
+    for _p in "$DEMO_PID" "$DEMOCLI_PID" "$STDFS_PID"; do
+      [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
+    done
+    for _p in "$DEMO_PID" "$DEMOCLI_PID" "$STDFS_PID"; do
+      [ -n "$_p" ] && wait "$_p" 2>/dev/null || true
+    done
   }
-  FS_C="fs_posix.c"
-  if [ "$IS_WIN" -eq 1 ]; then FS_C="fs_win.c"; fi
-  if ! grep -Fq "${FS_C} PREBUILT key=" "$VERIFY_DIR/stdfs.trace" || grep -Fq "${FS_C} MISS " "$VERIFY_DIR/stdfs.trace"; then
-    cat "$VERIFY_DIR/stdfs.trace" >&2
-    echo "FAIL: packaged pionc did not hit prebuilt ${FS_C} on empty cache" >&2
-    exit 1
-  fi
+  trap 'stop_checks' EXIT
+  trap 'stop_checks; exit 130' INT
+  trap 'stop_checks; exit 143' TERM
+
+  (
+    set -eu
+    export PION_CACHE_DIR="$BASE_VERIFY_DIR/cas_demo"
+    cd "$WORK/demo_ws"
+    pionc init demo >/dev/null
+    cd demo
+    CHK_JSON=$(pionc check)
+    printf '%s' "$CHK_JSON" | grep -q '"ok":true' || {
+      echo "FAIL: packaged pionc check failed: $CHK_JSON" >&2
+      exit 1
+    }
+
+    if [ -n "$MINOS_MAX" ]; then
+      export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$MINOS_MAX}"
+      # Keep the linked image for inspection. A successful ld can still warn
+      # about a newer input without raising the output's own deployment target.
+      if ! pionc build -o "$VERIFY_DIR/demo" > "$VERIFY_DIR/link.log" 2>&1 ||
+         grep -Eiq 'built for .*newer|built for .*than being linked' "$VERIFY_DIR/link.log"; then
+        cat "$VERIFY_DIR/link.log" >&2
+        echo "FAIL: packaged demo link for macOS $MACOSX_DEPLOYMENT_TARGET" >&2
+        exit 1
+      fi
+      python3 "$ROOT_DIR/scripts/check-macos-minos.py" "$MINOS_MAX" "$VERIFY_DIR/demo"
+      "$VERIFY_DIR/demo" >/dev/null
+    else
+      pionc run >/dev/null
+    fi
+    pionc build --target wasm32 -o "$WASM_OUT"
+    if [ ! -s "$VERIFY_DIR/demo.wasm" ]; then
+      echo "FAIL: packaged pionc build --target wasm32 produced no output" >&2
+      exit 1
+    fi
+  ) > "$VERIFY_DIR/check_demo.log" 2>&1 &
+  DEMO_PID=$!
+
+  # The archive's share/pion/std resolves `{ std = true }` (json + os, with os's csrc).
+  (
+    set -eu
+    export PION_CACHE_DIR="$BASE_VERIFY_DIR/cas_democli"
+    cd "$WORK/democli_ws"
+    pionc init --template cli democli >/dev/null
+    CLI_VER=$(pionc run democli -- --version --json | tr -d '\r')
+    if [ "$CLI_VER" != '{"version":"0.1.0"}' ]; then
+      echo "FAIL: packaged pionc init --template cli did not run against share/pion/std: $CLI_VER" >&2
+      exit 1
+    fi
+  ) > "$VERIFY_DIR/check_democli.log" 2>&1 &
+  DEMOCLI_PID=$!
+
+  # Verify empty-cache std/fs build hits prebuilt std C `.o` without calling cc on fs_posix.c.
+  (
+    set -eu
+    cd "$WORK/stdfs_ws"
+    (
+      unset CC PION_CC PION_ZIG CFLAGS CPATH C_INCLUDE_PATH OBJC_INCLUDE_PATH INCLUDE EXTERNAL_INCLUDE COMPILER_PATH SDKROOT GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS CL _CL_ MACOSX_DEPLOYMENT_TARGET PION_CSTUB_HASH_SYS_HDRS PION_NO_PREBUILT_STD_C || true
+      PION_CACHE_DIR="$BASE_VERIFY_DIR/cas_stdfs" PION_CAS_TRACE=1 pionc build -o "$BASE_VERIFY_DIR/stdfs" "$WORK/stdfs_ws/stdfs" > "$VERIFY_DIR/stdfs.out" 2> "$VERIFY_DIR/stdfs.trace"
+    ) || {
+      cat "$VERIFY_DIR/stdfs.out" "$VERIFY_DIR/stdfs.trace" >&2
+      echo "FAIL: packaged pionc std/fs prebuilt check build failed" >&2
+      exit 1
+    }
+    FS_C="fs_posix.c"
+    if [ "$IS_WIN" -eq 1 ]; then FS_C="fs_win.c"; fi
+    if ! grep -Fq "${FS_C} PREBUILT key=" "$VERIFY_DIR/stdfs.trace" || grep -Fq "${FS_C} MISS " "$VERIFY_DIR/stdfs.trace"; then
+      cat "$VERIFY_DIR/stdfs.trace" >&2
+      echo "FAIL: packaged pionc did not hit prebuilt ${FS_C} on empty cache" >&2
+      exit 1
+    fi
+  ) > "$VERIFY_DIR/check_stdfs.log" 2>&1 &
+  STDFS_PID=$!
+
+  DEMO_RC=0
+  wait "$DEMO_PID" || DEMO_RC=$?
+  DEMO_PID=""
+  DEMOCLI_RC=0
+  wait "$DEMOCLI_PID" || DEMOCLI_RC=$?
+  DEMOCLI_PID=""
+  STDFS_RC=0
+  wait "$STDFS_PID" || STDFS_RC=$?
+  STDFS_PID=""
+
+  FAIL=0
+  for _item in "demo:$DEMO_RC:$VERIFY_DIR/check_demo.log" \
+               "democli:$DEMOCLI_RC:$VERIFY_DIR/check_democli.log" \
+               "stdfs:$STDFS_RC:$VERIFY_DIR/check_stdfs.log"; do
+    _name=${_item%%:*}
+    _rest=${_item#*:}
+    _rc=${_rest%%:*}
+    _log=${_rest#*:}
+    if [ "$_rc" -ne 0 ]; then
+      echo "=== FAIL: packaged self-check $_name (exit $_rc) ===" >&2
+      cat "$_log" >&2 || true
+      FAIL=1
+    elif [ -s "$_log" ]; then
+      cat "$_log"
+    fi
+  done
+  [ "$FAIL" -eq 0 ] || exit 1
 )
 
 echo "Packaged and self-checked: $ARCHIVE"

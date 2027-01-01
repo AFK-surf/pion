@@ -549,8 +549,9 @@ if [ -f "$SEED_OVERRIDE_FLAG" ]; then
   IFS= read -r USED_STAGE0_OVERRIDE < "$SEED_OVERRIDE_FLAG" || USED_STAGE0_OVERRIDE=0
 fi
 
-# Overlap the runtime tests with the seed bootstrap.
-bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
+# Overlap the runtime tests with the seed bootstrap at below-normal priority
+# so Stage 0/3/4 keep the 4 vCPUs on the critical path.
+bg_task_low test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   CC="$1"
   RT_DIR="$2"
   OUT_DIR="$3"
@@ -571,10 +572,23 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_win.exe" > "$TMP_DIR/rt.log" 2>&1 &
   rt_pid=$!
-  "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_reap_win.exe" > "$TMP_DIR/reap.log" 2>&1 &
+  (
+    set -eu
+    _reap_dir="$TMP_DIR/reap_obj"
+    mkdir -p "$_reap_dir"
+    "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror \
+      -I"$RT_DIR" -c "$RT_DIR/pion_rt.c" -o "$_reap_dir/pion_rt.o"
+    "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror \
+      -I"$RT_DIR" -c "$RT_DIR/pion_math.c" -o "$_reap_dir/pion_math.o"
+    "$CC" -std=c11 -O1 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror \
+      -I"$RT_DIR" -c "$RT_DIR/pion_budget_stub.c" -o "$_reap_dir/pion_budget_stub.o"
+    "$CC" -std=c11 -O0 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror \
+      -I"$RT_DIR" -c "$RT_DIR/test_rt.c" -o "$_reap_dir/test_rt.o"
+    "$CC" -std=c11 -O1 \
+      "$_reap_dir/pion_rt.o" "$_reap_dir/pion_math.o" "$_reap_dir/pion_budget_stub.o" "$OUT_DIR/pion_cli.o" "$_reap_dir/test_rt.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_reap_win.exe"
+  ) > "$TMP_DIR/reap.log" 2>&1 &
   reap_pid=$!
-  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$CC" -std=c11 -O0 -Wall -Wextra -Werror -I"$RT_DIR" \
     '\''-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"'\'' \
     -DPION_RT_MALLOC=pion_test_hook_malloc \
     -DPION_RT_CALLOC=pion_test_hook_calloc \
@@ -625,15 +639,15 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   "$TMP_DIR/test_rt_reap_win.exe" --slab-subpage
   "$TMP_DIR/test_rt_reap_win.exe" --immortal-ascii-mt
   "$TMP_DIR/test_rt_reap_win.exe" --immortal-ascii-state1-fallback
-  # The whole suite again with the hooks in: test_rt_win.exe links the shipped
-  # runtime, so it skips every check that needs one.
+  # Only the hook-gated checks (plus the ST precondition): test_rt_win.exe
+  # already ran the unhooked suite against the shipped runtime.
   hook_start=$(date +%s)
-  if ! "$TMP_DIR/test_rt_reap_win.exe" > "$TMP_DIR/test_rt_hooks.out" 2>&1; then
+  if ! "$TMP_DIR/test_rt_reap_win.exe" --hooks-only > "$TMP_DIR/test_rt_hooks.out" 2>&1; then
     cat "$TMP_DIR/test_rt_hooks.out"
     exit 1
   fi
   sed "s/^/[hooks] /" "$TMP_DIR/test_rt_hooks.out"
-  echo "[hooks] test_rt with test hooks: $(( $(date +%s) - hook_start )) s"
+  echo "[hooks] test_rt with test hooks (--hooks-only): $(( $(date +%s) - hook_start )) s"
   "$TMP_DIR/test_alloc_hooks_win.exe"
   "$TMP_DIR/test_alloc_hooks_archive_win.exe"
   "$TMP_DIR/test_simd_win.exe" || { echo "FAIL: test_simd_win.exe exited $?" >&2; exit 1; }
