@@ -41,6 +41,7 @@ static struct {
 	Ref src, dst;
 	int cls;
 } *pm;                 /* parallel move constructed (grows) */
+static int pm_cap;     /* capacity of pm */
 static int npm;        /* size of pm */
 static int loop;       /* current loop level */
 static int hascall;    /* current block contains a call */
@@ -145,23 +146,27 @@ cur_find(RMap *m, int t)
 	return t < Tmp0 ? ((m->rmask & BIT(t)) ? t : -1) : (int)cur_reg[t];
 }
 
-static void
+static inline void
 radd(RMap *m, int t, int r)
 {
-	assert((t >= Tmp0 || t == r) && "invalid temporary");
-	assert(((T.gpr0 <= r && r < T.gpr0 + T.ngpr)
-		|| (T.fpr0 <= r && r < T.fpr0 + T.nfpr))
-		&& "invalid register");
-	assert(!cur_has(m, t) && "temporary has mapping");
-	assert(!(m->rmask & BIT(r)) && "register already allocated");
-	assert(m->n <= T.ngpr+T.nfpr && "too many mappings");
-	m->rmask |= BIT(r);
-	if (t >= Tmp0)
+	bits rb;
+	int n = m->n;
+	assert((uint)r < NBit && ((gpr_mask | fpr_mask) & BIT(r)) && "invalid register");
+	rb = BIT(r);
+	assert(!(m->rmask & rb) && "register already allocated");
+	assert(n <= T.ngpr+T.nfpr && "too many mappings");
+	if (t >= Tmp0) {
+		assert(cur_reg[t] < 0 && "temporary has mapping");
 		cur_reg[t] = (int8_t)r;
-	m->t[m->n] = t;
-	m->r[m->n] = r;
-	m->n++;
-	regu |= BIT(r);
+	} else {
+		assert(t == r && "invalid temporary");
+		assert(!(m->rmask & BIT(t)) && "temporary has mapping");
+	}
+	m->rmask |= rb;
+	m->t[n] = t;
+	m->r[n] = r;
+	m->n = n + 1;
+	regu |= rb;
 }
 
 static Ref
@@ -216,20 +221,23 @@ ralloc(RMap *m, int t)
 static int
 rfree(RMap *m, int t)
 {
-	int i, r;
+	int i, n, r;
 
 	assert(t >= Tmp0 || !(BIT(t) & T.rglob));
 	r = cur_find(m, t);
 	if (r < 0)
 		return -1;
-	for (i=0; m->t[i] != t; i++)
-		assert(i+1 < m->n);
+	n = m->n;
+	for (i = n - 1; m->t[i] != t; i--)
+		assert(i > 0);
 	m->rmask &= ~BIT(r);
 	if (t >= Tmp0)
 		cur_reg[t] = -1;
-	m->n--;
-	memmove(&m->t[i], &m->t[i+1], (m->n-i) * sizeof m->t[0]);
-	memmove(&m->r[i], &m->r[i+1], (m->n-i) * sizeof m->r[0]);
+	m->n = --n;
+	for (; i < n; i++) {
+		m->t[i] = m->t[i+1];
+		m->r[i] = m->r[i+1];
+	}
 	assert(t >= Tmp0 || t == r);
 	return r;
 }
@@ -253,9 +261,13 @@ pmadd(Ref src, Ref dst, int k)
 	/* An edge can carry more than NPm live values (e.g. a loop
 	 * rotating 70 locals): grow instead of dying.
 	 */
-	if (!pm)
+	if (!pm) {
 		pm = vnew(NPm, sizeof pm[0], PHeap);
-	vgrow(&pm, npm+1);
+		pm_cap = NPm;
+	} else if (npm >= pm_cap) {
+		vgrow(&pm, npm+1);
+		pm_cap = (int)((Vec *)pm - 1)->cap;
+	}
 	pm[npm].src = src;
 	pm[npm].dst = dst;
 	pm[npm].cls = k;
@@ -369,6 +381,8 @@ pmgen()
 	static int *stk;
 	int i, slotcyc;
 
+	if (!npm)
+		return;
 	if (!status)
 		status = vnew(NPm, sizeof status[0], PHeap);
 	if (!stk)
@@ -1009,7 +1023,7 @@ rega(Fn *fn)
 		}
 		nlivein_t[n] = nli;
 		if (nli > 0) {
-			livein_t[n] = alloc((size_t)nli * sizeof livein_t[n][0]);
+			livein_t[n] = alloc_raw((size_t)nli * sizeof livein_t[n][0]);
 			memcpy(livein_t[n], li_buf, (size_t)nli * sizeof li_buf[0]);
 		} else {
 			livein_t[n] = 0;

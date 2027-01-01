@@ -262,7 +262,7 @@ vnew(ulong len, size_t esz, Pool pool)
 void *
 vnew_raw(ulong len, size_t esz)
 {
-	return vnew_in(len, esz, PFn, 1);
+	return vnew_in(len, esz, PFnRaw, 1);
 }
 
 void *
@@ -331,10 +331,12 @@ vgrow_slow(void *vp, ulong len)
 		*(Vec **)vp = (Vec *)v1 + 1;
 		return;
 	}
-	v1 = vnew_in(len, v->esz, PFn, 1);
+	int is_raw = (v->pool == PFnRaw);
+	v1 = vnew_in(len, v->esz, is_raw ? PFnRaw : PFn, 1);
 	newb = ((Vec *)v1 - 1)->cap * v->esz;
 	memcpy(v1, v+1, oldb);
-	memset((char *)v1 + oldb, 0, newb - oldb);
+	if (!is_raw)
+		memset((char *)v1 + oldb, 0, newb - oldb);
 	vfree(v+1);
 	*(Vec **)vp = v1;
 }
@@ -520,26 +522,13 @@ igroup(Blk *b, Ins *i, Ins **i0, Ins **i1)
 }
 
 void
-emit(int op, int k, Ref to, Ref arg0, Ref arg1)
-{
-	if (curi == insb)
-		die("emit, too many instructions");
-	*--curi = (Ins){
-		.op = op, .cls = k,
-		.to = to, .arg = {arg0, arg1}
-	};
-}
-
-void
-emiti(Ins i)
-{
-	emit(i.op, i.cls, i.to, i.arg[0], i.arg[1]);
-}
-
-void
 idup(Blk *b, Ins *s, ulong n)
 {
-	vgrow(&b->ins, n);
+	assert(b->ins);
+	Vec *v = (Vec *)b->ins - 1;
+	assert(v->mag == VMag);
+	if (v->cap < n)
+		b->ins = vnew_raw(n, sizeof(Ins));
 	icpy(b->ins, s, n);
 	b->nins = n;
 }

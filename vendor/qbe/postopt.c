@@ -3136,8 +3136,7 @@ merge_jmp_tails(Fn *fn, uint nrpo)
 	if (nrpo < 3)
 		return 0;
 	/* only successors two candidates jump to */
-	npred = emalloc(fn->nblk * sizeof npred[0]);
-	memset(npred, 0, fn->nblk * sizeof npred[0]);
+	npred = alloc(fn->nblk * sizeof npred[0]);
 	for (bi = 0; bi < nrpo; bi++)
 		if (tm_cand(fn, fn->rpo[bi]))
 			npred[tm_succ(fn->rpo[bi])->id]++;
@@ -3164,7 +3163,6 @@ merge_jmp_tails(Fn *fn, uint nrpo)
 		}
 		ncand++;
 	}
-	free(npred);
 	ncand = tm_keep_pairs(cands, ncand);
 	if (ncand < 2) {
 		free(cands);
@@ -3341,6 +3339,7 @@ typedef struct DdEnt DdEnt;
 struct DdEnt {
 	Blk *b;
 	uint32_t h;
+	uint32_t gen;
 };
 
 typedef struct DdSig DdSig;
@@ -3349,14 +3348,27 @@ struct DdSig {
 	Blk *s1;
 	Blk *s2;
 	uint32_t jtype;
+	uint32_t gen;
 	uint8_t state; /* 1 = seen once (not yet hashed), 2 = >=2 blocks (hashed into ht) */
 };
+
+static DdSig *dd_sig;
+static DdEnt *dd_ht;
+static uint dd_cap, dd_sgen, dd_hgen;
+
+void
+postopt_free_scratch(void)
+{
+	free(dd_sig);
+	free(dd_ht);
+	dd_sig = 0;
+	dd_ht = 0;
+	dd_cap = dd_sgen = dd_hgen = 0;
+}
 
 static int
 dedup_blocks(Fn *fn, int max_rounds)
 {
-	DdSig stk_sig[256];
-	DdEnt stk_ht[256];
 	Blk *stk_remap[256];
 	int is_x64_a64 = (strncmp(T.name, "amd64", 5) == 0 || strncmp(T.name, "arm64", 5) == 0);
 	int round, any = 0;
@@ -3373,12 +3385,20 @@ dedup_blocks(Fn *fn, int max_rounds)
 		for (sz = 4; sz < 2 * nblk; sz *= 2)
 			;
 		mask = sz - 1;
-		if (sz <= 256) {
-			sig_ht = stk_sig;
-			memset(sig_ht, 0, sz * sizeof sig_ht[0]);
-		} else {
-			/* alloc() zero-initializes */
-			sig_ht = alloc(sz * sizeof sig_ht[0]);
+		if (sz > dd_cap) {
+			uint nc = dd_cap ? dd_cap : 256;
+			while (nc < sz) nc *= 2;
+			dd_sig = realloc(dd_sig, nc * sizeof *dd_sig);
+			dd_ht = realloc(dd_ht, nc * sizeof *dd_ht);
+			if (!dd_sig || !dd_ht) die("dedup_blocks, out of memory");
+			memset(dd_sig + dd_cap, 0, (nc - dd_cap) * sizeof *dd_sig);
+			memset(dd_ht + dd_cap, 0, (nc - dd_cap) * sizeof *dd_ht);
+			dd_cap = nc;
+		}
+		sig_ht = dd_sig;
+		if (++dd_sgen == 0) {
+			memset(dd_sig, 0, dd_cap * sizeof *dd_sig);
+			dd_sgen = 1;
 		}
 
 		for (bi = 0; bi < nblk; bi++) {
@@ -3397,29 +3417,28 @@ dedup_blocks(Fn *fn, int max_rounds)
 				^ ((uint64_t)(uintptr_t)s1 * 0xbf58476d1ce4e5b9ULL)
 				^ ((uint64_t)(uintptr_t)s2 * 0x94d049bb133111ebULL);
 			sidx = (uint32_t)(sh ^ (sh >> 32)) & mask;
-			for (; sig_ht[sidx].state; sidx = (sidx + 1) & mask) {
+			for (; sig_ht[sidx].gen == dd_sgen; sidx = (sidx + 1) & mask) {
 				if (sig_ht[sidx].jtype == jtype
 				&& sig_ht[sidx].s1 == s1
 				&& sig_ht[sidx].s2 == s2)
 					break;
 			}
-			if (sig_ht[sidx].state == 0) {
+			if (sig_ht[sidx].gen != dd_sgen) {
 				sig_ht[sidx].first = b;
 				sig_ht[sidx].s1 = s1;
 				sig_ht[sidx].s2 = s2;
 				sig_ht[sidx].jtype = jtype;
+				sig_ht[sidx].gen = dd_sgen;
 				sig_ht[sidx].state = 1;
 				continue;
 			}
 
 			/* At least 2 blocks share (jmp.type, s1, s2): lazily allocate ht and insert first. */
 			if (!ht) {
-				if (sz <= 256) {
-					ht = stk_ht;
-					memset(ht, 0, sz * sizeof ht[0]);
-				} else {
-					/* alloc() zero-initializes */
-					ht = alloc(sz * sizeof ht[0]);
+				ht = dd_ht;
+				if (++dd_hgen == 0) {
+					memset(dd_ht, 0, dd_cap * sizeof *dd_ht);
+					dd_hgen = 1;
 				}
 			}
 			if (sig_ht[sidx].state == 1) {
@@ -3427,17 +3446,18 @@ dedup_blocks(Fn *fn, int max_rounds)
 				uint32_t fbh, fidx;
 				sig_ht[sidx].state = 2;
 				if (dd_eligible_hash(fn, fb, is_x64_a64, &fbh)) {
-					for (fidx = fbh & mask; ht[fidx].b; fidx = (fidx + 1) & mask)
+					for (fidx = fbh & mask; ht[fidx].gen == dd_hgen; fidx = (fidx + 1) & mask)
 						;
 					ht[fidx].b = fb;
 					ht[fidx].h = fbh;
+					ht[fidx].gen = dd_hgen;
 				}
 			}
 
 			uint32_t bh, idx;
 			if (!dd_eligible_hash(fn, b, is_x64_a64, &bh))
 				continue;
-			for (idx = bh & mask; ht[idx].b; idx = (idx + 1) & mask) {
+			for (idx = bh & mask; ht[idx].gen == dd_hgen; idx = (idx + 1) & mask) {
 				if (ht[idx].h != bh)
 					continue;
 				Blk *cur = ht[idx].b;
@@ -3466,6 +3486,7 @@ dedup_blocks(Fn *fn, int max_rounds)
 			}
 			ht[idx].b = b;
 			ht[idx].h = bh;
+			ht[idx].gen = dd_hgen;
 		next_blk:;
 		}
 

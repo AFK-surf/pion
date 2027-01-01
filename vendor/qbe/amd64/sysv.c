@@ -299,18 +299,28 @@ rarg(int ty, int *ni, int *ns)
 		return TMP(XMM0 + (*ns)++);
 }
 
+static inline AClass *
+ac_buf(AClass *stk, long n)
+{
+	if (n <= 16) {
+		if (n > 0) memset(stk, 0, (size_t)n * sizeof stk[0]);
+		return stk;
+	}
+	return alloc((size_t)n * sizeof stk[0]);
+}
+
 static void
 selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
 {
 	Ins *i;
-	AClass *ac, *a, aret;
+	AClass stk_ac[16], *ac, *a, aret;
 	int ca, ni, ns, al;
 	uint stk, off;
 	Ref r, r1, r2, reg[2], env;
 	RAlloc *ra;
 
 	env = R;
-	ac = alloc((i1-i0) * sizeof ac[0]);
+	ac = ac_buf(stk_ac, i1 - i0);
 
 	if (!req(i1->arg[1], R)) {
 		assert(rtype(i1->arg[1]) == RType);
@@ -431,13 +441,13 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
 static int
 selpar(Fn *fn, Ins *i0, Ins *i1)
 {
-	AClass *ac, *a, aret;
+	AClass stk_ac[16], *ac, *a, aret;
 	Ins *i;
 	int ni, ns, s, al, fa;
 	Ref r, env;
 
 	env = R;
-	ac = alloc((i1-i0) * sizeof ac[0]);
+	ac = ac_buf(stk_ac, i1 - i0);
 	curi = &insb[NIns];
 	ni = ns = 0;
 

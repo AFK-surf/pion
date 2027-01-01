@@ -1184,6 +1184,8 @@ main(int ac, char *av[])
 			if (strncmp(T.name, "amd64", 5) == 0)
 				amd64_emit_fp_round_helpers(func);
 			if (!dbg) {
+				live_free_scratch();
+				postopt_free_scratch();
 				if (is_arm64_macho)
 					arm64_macho_finish(outf);
 				else if (is_arm64_coff)
@@ -1248,6 +1250,8 @@ main(int ac, char *av[])
 
 	if (!dbg) {
 		if (objmode) {
+			live_free_scratch();
+			postopt_free_scratch();
 			if (is_arm64_macho)
 				arm64_macho_finish(outf);
 			else if (is_arm64_coff)
