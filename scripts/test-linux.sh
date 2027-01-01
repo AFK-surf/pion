@@ -1274,17 +1274,22 @@ export PION_SETUP_E2E_ONLY PION_SETUP_E2E_SKIP
 # Lines without PATH="$ORIG_PATH" keep the failing-`as` PATH of this gate.
 E2E_CMDS="$TMP_DIR/e2e_cmds.txt"
 : > "$E2E_CMDS"
+if [ "$MODE" = "e2e" ] && [ "${PION_SKIP_CORE_TEST:-0}" != "1" ]; then
+  # Hoist core-test.sh ahead of static suites so shard 0 starts its heaviest task at t=0
+  # (aligned with verify-all.sh). The cli unit tests build C with the host cc, which may run `as`: ORIG_PATH.
+  printf '%s\n' 'PATH="$ORIG_PATH" PION_CACHE_DIR="$OUT_DIR/cas_core_e2e" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"; RC=$?; rm -rf "$OUT_DIR/cas_core_e2e"; exit $RC' >> "$E2E_CMDS"
+fi
 cat >> "$E2E_CMDS" <<'E2E'
 # `# shard K` at the end of a line is its CI shard among the 2 Linux x86_64 E2E shards (Linux ARM64 runs the whole list): `python3 scripts/e2e-shards.py check` (CI policy step) balances them by predicted wall time, `rebalance` fixes them. A new line needs one; a line generated below goes by a hash of its name.
 # CAS keys follow the semantic compiler identity: same sources built by other host toolchains HIT every front key, another compiler / QBE / runtime misses exactly its keys.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_semantic_fp/run_e2e.sh" "$PIONC"  # shard 0
 # PR-3: multi-package workspace topological parallel build (Contract A parity & Contract B FIFO race / SIGKILL barrier).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC"  # shard 0
-PION_SHARD=1/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 1
-PION_P116_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC"  # shard 1
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$PIONC"  # shard 0
+PION_SHARD=1/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
+PION_P116_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$PIONC"  # shard 1
 # P29-C: zero-toolchain WebAssembly (--target wasm32 + runtime/pion_wasm_rt.mjs + 4 V1 benchmarks in Node.js).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p29c_wasm32/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p29c_wasm32/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=2/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC"  # shard 0
@@ -1300,39 +1305,35 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC"  # shard 1
 E2E
 if [ "$MODE" = "e2e" ]; then
-  # core-test.sh and p98 run inside the sharded E2E pool when split from --bootstrap-only (~14-20s).
-  # The cli unit tests build C with the host cc, which may run `as`: ORIG_PATH.
-  if [ "${PION_SKIP_CORE_TEST:-0}" != "1" ]; then
-    printf '%s\n' 'PATH="$ORIG_PATH" PION_CACHE_DIR="$OUT_DIR/cas_core_e2e" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"; RC=$?; rm -rf "$OUT_DIR/cas_core_e2e"; exit $RC' >> "$E2E_CMDS"
-  fi
+  # p98 runs inside the sharded E2E pool when split from --bootstrap-only (core-test.sh is hoisted above).
   printf '%s\n' 'PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"' >> "$E2E_CMDS"
 fi
 cat >> "$E2E_CMDS" <<'E2E'
 # fsum/hstat/osha: package signature summary CAS (fsum:<key>, .sigh per unit), stat-fingerprint source hash cache and object hash sidecars (cold -> MISS -> HIT, body edit HIT, signature edit MISS, truncated / tampered summaries, same-size same-mtime rewrite, stale sidecars; every incremental binary == cold).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC"  # shard 0
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC"  # shard 1
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ohos_target/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=3/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" PION_SETUP_TEST_ONLY="$PION_SETUP_E2E_ONLY" PION_SETUP_TEST_SKIP="$PION_SETUP_E2E_SKIP" PION_TEST_REAL_PIONC="$PIONC" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.sh" "$PIONC"  # shard 1
 # P145: PIR -> QBE native (dev/--release) + Wasm32 parity & regression suite.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p145_pir_diff/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p145_pir_diff/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=0/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC"  # shard 1
 # std/tls Android backend (csrc/tls_android.c) against a host JDK; its only host E2E (a JDK is required here). It builds C with the host cc, which runs `as`: ORIG_PATH.
 PION_REQUIRE_ANDROID_JVM_E2E=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/std/tls/e2e/run_android_jvm_e2e.sh"  # shard 0
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC"  # shard 1
 # pionc diag deps (ELF/Mach-O/PE dependency gates) + PE native-size.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC"  # shard 1
-sh "$ROOT_DIR/scripts/test-linux.sh" --group std_tests  # shard 0
+sh "$ROOT_DIR/scripts/test-linux.sh" --group std_tests  # shard 1
 # E2E: batched + parallel `pionc test --target wasm32` (fresh instance per test, deterministic order, crash fallback).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC"  # shard 1
 # QBE `bswap` (amd64 bswap / arm64 rev / rv64 SWAR; text, --obj encodings, constant folding, live source, r8-r15) and one-branch `read_*` bounds checks (every read_*_be of Bytes / BytesView / ImmBytes: native dev + --release + Wasm32 = reference; out-of-range offsets panic exactly).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/qbe_bswap_bytes/run_e2e.sh" "$PIONC"  # shard 0
 # pionc add / update against an offline git-index registry.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_unsafe/run_e2e.sh" "$PIONC"  # shard 1
 # W2-2: external git/registry native code ([link*] / extern "C") denied by default unless allowed in root [native] allow_deps.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/external_native_gate/run_e2e.sh" "$PIONC"  # shard 0
@@ -1341,9 +1342,9 @@ PION_SHARD=2/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"  # shard 1
 # Compile-time builtins include_str / include_bytes / pkg_version / build_define + -D (Native + Wasm32, both blob paths, error codes, CAS keys, pipeline seams).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC"  # shard 1
-PION_P119_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p119_amd64_fp_rhs_load_fold/run_e2e.sh" "$PIONC"  # shard 1
+PION_P119_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p119_amd64_fp_rhs_load_fold/run_e2e.sh" "$PIONC"  # shard 0
 # P128: Opt-Track Z2 output size (pooled runtime panic texts: 3 Pion traps in dev + --release and 15 runtime-ABI traps covering 14 of the 16 texts with exact diagnostics; runtime functions (I/O path gate, map, channel, scope, SHA-256) linked exactly when used, libpionrt.a with every declared entry point, on Linux x86_64; ELF64 `.rela` name suffix sharing and section symbols for S + A-only private literals, GOT-loaded literals keep their name, `ld -r` merged literals resolve exactly, direct object == `--emit-asm` object data and per-function literal relocations; Wasm32 Map module without `__pion_map_hash`, every body reachable, Node == native output).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p128_binary_size_opts/run_e2e.sh" "$PIONC"  # shard 1
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p128_binary_size_opts/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_deps_multiroot_dedup/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p77_views_and_lib_os/run_e2e.sh" "$PIONC"  # shard 0
@@ -1387,7 +1388,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p129_compile_speed_z1/run_e2e.sh" "$PI
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p94_imm_array/run_e2e.sh" "$PIONC"  # shard 1
 # P100: QBE soundness (copy.c dwl phi retry/cycle, gvn.c usecls jnz vs 64-bit ret, load.c shifted-store mask, mem.c 4-byte slot l extension, copyref cnew width).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p100_qbe_soundness/run_e2e.sh" "$PIONC"  # shard 1
-PION_P114_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/run_e2e.sh" "$PIONC"  # shard 1
+PION_P114_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/run_e2e.sh" "$PIONC"  # shard 0
 # P26-A: native link (c_sources .c/.cc invoke system cc/c++ which need real `as`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/native_link/run_e2e.sh" "$PIONC"  # shard 1
 # LIBRARY_PATH static archives in the nativebin/testbin CAS (content-keyed, fail-closed bypasses).
@@ -1436,7 +1437,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/thread_local/run_e2e.sh" "$PIONC"  # s
 # CLI input contract: `.pionstub` / `.pionsig` paths are rejected as source (E_INTERNAL_ARTIFACT_INPUT); stray stubs in packages are never collected.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cli_reject_internal_artifacts/run_e2e.sh" "$PIONC"  # shard 0
 # First-class cross compilation (target specs, missing-toolchain diagnostics; Zig section when zig is installed).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cross_toolchain/run_e2e.sh" "$PIONC"  # shard 1
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cross_toolchain/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mut_global_mt_owned/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: a .pionstub marks the positions code generation can write (cold == per-package rebuild,
 # source positions, line moves, --profile sees sources). Linux only: platform-independent front-end
@@ -1467,9 +1468,9 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC
 # Seeded and handwritten errors over 5 small packages: the same bytes with dependencies from stubs and from sources; positions after a dependency's lines moved (CLI, `check --server`), importers' check and objects reused.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/check_stub_parity/run_e2e.sh" "$PIONC"  # shard 1
 # Seeded single-edit differential oracle: warm `check --server` vs cold `check --json`, warm vs empty CAS native + wasm32 builds (8 edit classes).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_incremental_oracle/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_incremental_oracle/run_e2e.sh" "$PIONC"  # shard 1
 # A package above the group threshold: after each edit, warm == cold (program, objects, record), and only the units it reaches are made.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_units_incremental/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_units_incremental/run_e2e.sh" "$PIONC"  # shard 1
 E2E
 # Every std/<pkg>/e2e/run_e2e.sh except the tls_client / fetch groups' own
 # (scripts/std-pkgs.sh): std/fs, std/os, std/proc, std/term today. Their
@@ -1492,7 +1493,7 @@ PION_SHARD=0/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run
 # Track P4: `Strong[T]` / `Weak[T]` deterministic weak references (every `T` representation, release points, cycles, re-entrant drops, erased generics, 3 packages; Native + Wasm32 dev / --release, ASan/LSan, incremental).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_weak_ref/run_e2e.sh" "$PIONC"  # shard 0
 # `async fn` and `.await` (SPEC.md §3.8): app programs over waits answered at once, later and mixed, release points of handles, async generics across packages, edits on a used cache (native + Wasm32, dev + --release, ASan/LSan).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/async_await/run_e2e.sh" "$PIONC"  # shard 1
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/async_await/run_e2e.sh" "$PIONC"  # shard 0
 PION_SHARD=4/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"  # shard 1
 # Workspace `c_sources` compiled beside the package DAG (`--jobs` 1 vs 4 parity, warm hits, Pion error first with no compiler left running, C error parity).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_c_sources/run_e2e.sh" "$PIONC"  # shard 0
