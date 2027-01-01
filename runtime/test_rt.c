@@ -15565,6 +15565,64 @@ static void test_allocator_live_and_large_stats(void) {
     pion_rt_trim();
     live_stats(st1);
     assert(st1[11] == st0[11] && st1[12] == 0);
+
+    /* Unmatched alloc must evict oldest LRU slots before mmap so cached + live
+     * does not stack past 64 MiB (e.g. 4 x 16.7 MB cached + 24.1 MB miss). */
+    const int64_t qsz = 16700000;
+    const int64_t spk = 24100000;
+    PionBytes *q[4];
+    uintptr_t qaddr[4];
+    for (int i = 0; i < 4; i++) {
+        q[i] = (PionBytes *)pion_bytes_new(qsz);
+        qaddr[i] = (uintptr_t)q[i]->data;
+    }
+    for (int i = 0; i < 4; i++) pion_rc_dec(q[i]);
+    live_stats(st1);
+    assert(st1[11] == st0[11] && st1[12] == 4 * lvm_mapped(qsz) && st1[12] <= 64 * mib);
+    PionBytes *spike = (PionBytes *)pion_bytes_new(spk);
+    live_stats(st2);
+    assert(st2[11] - st0[11] == lvm_mapped(spk));
+    assert(st2[12] == 2 * lvm_mapped(qsz));
+    assert((st2[11] - st0[11]) + st2[12] <= 64 * mib);
+    pion_rc_dec(spike);
+    live_stats(st3);
+    assert(st3[11] == st0[11] && st3[12] == lvm_mapped(spk) + 2 * lvm_mapped(qsz));
+    assert(st3[12] <= 64 * mib);
+    /* MRU of the four (q[3]) stayed cached; freeing spike kept q[3] and q[2]. */
+    PionBytes *qhit = (PionBytes *)pion_bytes_new(qsz);
+    assert((uintptr_t)qhit->data == qaddr[3]);
+    pion_rc_dec(qhit);
+
+    /* Same-size 2 x 16 MiB reuse still hits the cache every round with no eviction. */
+    pion_rt_trim();
+    const uint32_t s16 = (uint32_t)(sizeof(PionString) + (size_t)(16 * mib) + 1u);
+    void *r0 = pion_alloc_uninit(s16, PION_TAG_STRING, NULL);
+    void *r1 = pion_alloc_uninit(s16, PION_TAG_STRING, NULL);
+    uintptr_t ra0 = (uintptr_t)r0, ra1 = (uintptr_t)r1;
+    pion_rc_dec(r0);
+    pion_rc_dec(r1);
+    live_stats(st1);
+    assert(st1[12] == 2 * lvm_mapped((int64_t)s16));
+    for (int round = 0; round < 5; round++) {
+        void *a = pion_alloc_uninit(s16, PION_TAG_STRING, NULL);
+        void *b = pion_alloc_uninit(s16, PION_TAG_STRING, NULL);
+        assert(((uintptr_t)a == ra0 && (uintptr_t)b == ra1) ||
+               ((uintptr_t)a == ra1 && (uintptr_t)b == ra0));
+        live_stats(st2);
+        assert(st2[12] == 0);
+        pion_rc_dec(a);
+        pion_rc_dec(b);
+        live_stats(st2);
+        assert(st2[12] == st1[12]);
+    }
+    /* An alloc >= 64 MiB evicts the entire cache before mapping. */
+    PionBytes *full = (PionBytes *)pion_bytes_new(64 * mib);
+    live_stats(st2);
+    assert(st2[12] == 0 && st2[11] - st0[11] == lvm_mapped(64 * mib));
+    pion_rc_dec(full);
+    pion_rt_trim();
+    live_stats(st1);
+    assert(st1[11] == st0[11] && st1[12] == 0);
 #else
     /* Slab without large-VM (Windows): medium counters run, large ones stay 0. */
     void *nolvm = pion_bytes_new(512 * 1024);
