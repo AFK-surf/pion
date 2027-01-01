@@ -82,8 +82,9 @@ fn pir_try_emit_sret_tail_call(
 ///| Return directly from each forwarded branch, writing into the caller's
 ///| buffer for sret. The caller pushes the block scope, each exit drops
 ///| scopes through the root and leaves g.block_term set.
-fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false, dom_stmts~ : Array[LStmt] = []) -> Unit {
-  let g = pe.g
+fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false, keep_dom~ : Bool = false) -> Unit {
+  let g = pe.g; let dmark = lg_dom_mark(pe.lg)
+  if !keep_dom && !g.target_wasm { lg_dom_push_reset(pe.lg) }
   let tl_mark = g.tl_regs.length() // `emit_limit` prefixes below keep their `#thread_local` reads
   let n = blk.stmts.length()
   // 1 = sret call, 2 = if, 3 = match, 4 = let, 0 = normal emission.
@@ -107,7 +108,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false, 
         dest.length() > 0 &&
         !pe.mut_vars.contains(dest) &&
         ty_compat_eq(ity, pe.lfn.ret_ty) => {
-        if pir_block_mentions_from(blk.stmts, 0, None, dest, limit=n - 1) { 0 } else if pe.is_sret { 2 } else {
+        if pir_block_mentions_from(blk.stmts, 0, None, dest, limit=n - 1) { 0 } else if pe.is_sret { 2 } else if !(cond is LBin("==", _, _, _) || cond is LBin("||", _, _, _)) { 2 } else {
           // Leave integer-equality chains (`depth >= 4`) to `pir_try_emit_int_switch`.
           let extra_aliases : Map[String, String] = Map([])
           let mut si = 0
@@ -212,16 +213,15 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false, 
     }
   }
   if tail_kind != 0 {
-    let flat_cleanup : Array[String] = []
-    let eph_cleanup : Array[String] = []
+    let (flat_cleanup, eph_cleanup) : (Array[String], Array[String]) = ([], [])
     let rvia_ret = pe.is_sret && tail_kind == 3 && n >= 2 && qbe_recv_via_match_parts(g, blk.stmts[n - 2], blk.stmts[n - 1], mut_vars=Some(pe.mut_vars)) is Some(_)
-    let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=if rvia_ret { n - 2 } else { n - 1 }, dom_stmts=dom_stmts)
+    let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=if rvia_ret { n - 2 } else { n - 1 }, keep_dom=true)
     if !g.block_term && rvia_ret {
-      if !qbe_try_emit_chan_recv_via_match_into(pe, blk.stmts[n - 2], blk.stmts[n - 1], true, blk.stmts, n, blk.tail, []) {
+      if !qbe_try_emit_chan_recv_via_match_into(pe, blk.stmts[n - 2], blk.stmts[n - 1], true, blk.stmts, n, blk.tail, pe.lg.empty_mentions) {
         panic("pir internal error: rvia_ret fusion failed")
       }
       pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
-      pir_tl_trunc(g, tl_mark)
+      pir_tl_trunc(g, tl_mark); lg_dom_trunc(pe.lg, dmark)
       return
     }
     if !g.block_term {
@@ -231,54 +231,37 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false, 
         }
         LSIf(cond, tb, eb, _, _) => {
           pir_clear_oob_cache(pe)
-          let (empty_b, exit_b) = (LBlock::{ stmts: [], tail: None }, LBlock::{ stmts: [LSPanic("", EMPTY_SPAN)], tail: None })
-          let mk_rdom = fn(want : Bool) -> Array[LStmt] {
-            if g.target_wasm { return [] }
-            let is_el = cond is LLit("else", _, _)
-            if !want && is_el { return [] }
-            let out : Array[LStmt] = []; let st0 = if n - 1 <= 30 { 0 } else { n - 31 }
-            if st0 == 0 { let mut di = if dom_stmts.length() + (n - 1) > 30 { dom_stmts.length() + (n - 1) - 30 } else { 0 }; while di < dom_stmts.length() { out.push(dom_stmts[di]); di = di + 1 } }
-            let mut si = st0; while si < n - 1 { out.push(blk.stmts[si]); si = si + 1 }
-            if !is_el { out.push(if want { LSIf(cond, empty_b, exit_b, "", TUnit) } else { LSIf(cond, exit_b, empty_b, "", TUnit) }) }; out
-          }
-          let l_then = qbe_lbl(g, "pir_then")
-          let l_else = qbe_lbl(g, "pir_else")
+          let is_el = cond is LLit("else", _, _)
+          let (l_then, l_else) = (qbe_lbl(g, "pir_then"), qbe_lbl(g, "pir_else"))
           pir_emit_cond_branch(pe, cond, l_then, l_else)
-          qbe_emit_lbl(g, l_then)
-          pir_clear_oob_cache(pe)
-          pir_push_rc_scope(pe)
-          pir_emit_block_returning(pe, tb, dom_stmts=mk_rdom(true))
-          g.block_term = true
-          pir_pop_rc_scope_skip(pe, []) // recycles closed stack sret Result slots too
-          qbe_emit_lbl(g, l_else)
-          pir_clear_oob_cache(pe)
-          pir_push_rc_scope(pe)
-          pir_emit_block_returning(pe, eb, dom_stmts=mk_rdom(false))
-          g.block_term = true
-          pir_pop_rc_scope_skip(pe, [])
+          qbe_emit_lbl(g, l_then); pir_clear_oob_cache(pe); pir_push_rc_scope(pe)
+          let dm_t = lg_dom_mark(pe.lg)
+          if !g.target_wasm { lg_dom_push_slice(pe.lg, blk.stmts, n - 1, 30); if !is_el { lg_dom_push_cond(pe.lg, cond, true, 30) } }
+          pir_emit_block_returning(pe, tb, keep_dom=!g.target_wasm); lg_dom_trunc(pe.lg, dm_t)
+          g.block_term = true; pir_pop_rc_scope_skip(pe, pe.lg.empty_i2) // recycles closed stack sret Result slots too
+          qbe_emit_lbl(g, l_else); pir_clear_oob_cache(pe); pir_push_rc_scope(pe)
+          let dm_e = lg_dom_mark(pe.lg)
+          if !g.target_wasm { if is_el { lg_dom_push_reset(pe.lg) } else { lg_dom_push_slice(pe.lg, blk.stmts, n - 1, 30); lg_dom_push_cond(pe.lg, cond, false, 30) } }
+          pir_emit_block_returning(pe, eb, keep_dom=!g.target_wasm); lg_dom_trunc(pe.lg, dm_e)
+          g.block_term = true; pir_pop_rc_scope_skip(pe, pe.lg.empty_i2)
         }
         LSMatch(scrut, sty, arms, _, _) => {
           pir_clear_oob_cache(pe)
           pir_emit_match_arms(pe, pir_match_enter_scrutinee(pe, scrut, sty, arms, ""), sty, arms, fn(b) {
-            pir_clear_oob_cache(pe)
-            pir_emit_block_returning(pe, b)
-            g.block_term = true
-            pir_pop_rc_scope_skip(pe, [])
+            pir_clear_oob_cache(pe); pir_emit_block_returning(pe, b); g.block_term = true; pir_pop_rc_scope_skip(pe, pe.lg.empty_i2)
           })
-          g.block_term = true
-          pir_pop_rc_scope_skip(pe, [])
+          g.block_term = true; pir_pop_rc_scope_skip(pe, pe.lg.empty_i2)
         }
         LSLet(_, _, e) => pir_emit_return_expr(pe, Some(e))
         _ => ()
       }
     }
     pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
-    pir_tl_trunc(g, tl_mark)
+    pir_tl_trunc(g, tl_mark); lg_dom_trunc(pe.lg, dmark)
     return
   }
-  let flat_cleanup : Array[String] = []
-  let eph_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, dom_stmts=dom_stmts)
+  let (flat_cleanup, eph_cleanup) : (Array[String], Array[String]) = ([], [])
+  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, keep_dom=true)
   if !g.block_term {
     match tail_flat_opt {
       Some((_, arr_temps)) => {
@@ -298,7 +281,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false, 
     pir_emit_return_expr(pe, blk.tail, copy_param=is_top)
   }
   pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
-  pir_tl_trunc(g, tl_mark) // a sibling branch follows
+  pir_tl_trunc(g, tl_mark); lg_dom_trunc(pe.lg, dmark)
 }
 
 // ---------------------------------------------------------------------------
@@ -3494,7 +3477,7 @@ fn pir_emit_raw_elem_copy(g : QbeGen, src_ptr : String, dst_ptr : String, flat_s
 ///   while cond_s(j, arr, keys) { arr[j +/- d] = arr[j]; j = j -/+ 1 }
 ///   arr[j +/- d] = placed_s       (for d = k, k - 1, ..., 1; permutation of keys)
 /// Net RC delta of every element across the cyclic permutation is identically 0.
-fn pir_try_emit_array_shift(pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr], mention_cache : Array[Map[String, Int]], dom_stmts~ : Array[LStmt] = []) -> Int {
+fn pir_try_emit_array_shift(pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr], mention_cache : Array[Map[String, Int]]) -> Int {
   let g = pe.g
   if g.target_wasm || i + 3 >= limit { return 0 }
   let same_atom = fn(a : LExpr, b : LExpr) -> Bool {
@@ -3725,7 +3708,7 @@ fn pir_try_emit_array_shift(pe : PirEmit, stmts : Array[LStmt], i : Int, limit :
           }
           if b_lit || bvar.length() > 0 {
             let eff : Array[LStmt] = []
-            eff.extend(dom_stmts)
+            eff.extend(lg_dom_materialize(pe.lg))
             let mut ei = 0; while ei < lpos { eff.push(stmts[ei]); ei = ei + 1 }
             let gds : Array[PirBceGuard] = [
               PirBceGuard::{ arr: arr, base: "", scale: 1L, offset: 0L, width: 1L, key: pir_bce_guard_key(arr, jv, "", 1L, 0L, 1L) },

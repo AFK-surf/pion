@@ -21209,3 +21209,45 @@ test "pir flat for-in 9-field val struct: long callee, method, mut-local, xpkg, 
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   assert_true(emit_wasm_from_ssa(wssa).length() > 8, "wasm32 binary must emit cleanly")
 }
+
+///|
+test "W5A: non-lvalue AMut keeps LG empty sentinels clean and flat-get early return truncates dom" {
+  let src =
+    #|val struct Pair { a : Int64, b : Int64 }
+    #|pub fn bump_i(mut x : Int) -> Int { x = x + 1; x }
+    #|pub fn bump_t(mut x : Int) -> (Int, Int, Int) { x = x + 1; (x, x + 1, x + 2) }
+  let cr = check_source_files_full("w5a_reg", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  let lg = pir_lg_new(g.tc, false)
+  let pair_ty = TStruct("Pair", [])
+  let tup3_ty = TTuple([TInt, TInt, TInt])
+  let f = LFnDef::{
+    key: "fn:w5a_reg::caller", pkg: "w5a_reg",
+    params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None,
+  }
+  let pe = pir_new_emit(g, lg, f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  pe.ssa_vals.set("xs", "%xs")
+  pir_push_rc_scope(pe)
+  qbe_emit_lbl(g, "@start")
+  assert_true(pir_resolve_citem(g, lg, "fn:w5a_reg::bump_t", [], [], emit_mono=false) is Some(sp) && sp.is_sret, "bump_t must be sret")
+  // 1. Direct LSCall with non-lvalue AMut (mut_outs == []).
+  pir_emit_stmt(pe, LSCall("ri", TInt, CItem("fn:w5a_reg::bump_i", [], []), [AMut(LLit("int", "1", TInt))], [], false, EMPTY_SPAN))
+  assert_eq(lg.empty_strs.length(), 0)
+  assert_eq(lg.empty_targs.length(), 0)
+  // 2. Sret tuple destructuring fusion with non-lvalue AMut (mut_outs == []).
+  let sret_call = LSCall("tmp_t", tup3_ty, CItem("fn:w5a_reg::bump_t", [], []), [AMut(LLit("int", "1", TInt))], [], false, EMPTY_SPAN)
+  let sret_let = LSLetTuple(["a", "b", "c"], [TInt, TInt, TInt], LVar("tmp_t", tup3_ty))
+  let _ = pir_emit_stmts_seq(pe, [sret_call, sret_let], None, [], [])
+  assert_true(pe.ssa_vals.contains("a"), "sret tuple fusion must bind destructured vars")
+  assert_eq(lg.empty_strs.length(), 0)
+  assert_eq(lg.empty_targs.length(), 0)
+  assert_eq(lg.dom_kind.length(), 0)
+  // 3. Flat-element get early return in pir_emit_stmts_seq (keep_dom=false) must truncate dom stack.
+  let get_st = LSCall("tmp_p", pair_ty, CBuiltin("Pion.Array.get"), [AVal(LVar("xs", TArray(pair_ty))), AVal(LLit("int", "0", TInt))], [], false, EMPTY_SPAN)
+  let get_tail = Some(LField(LVar("tmp_p", pair_ty), "a", pair_ty, TInt64))
+  let pin = pir_emit_stmts_seq(pe, [get_st], get_tail, [], [])
+  assert_true(pin is Some(("tmp_p", _)), "flat-get tail projection must take early return")
+  assert_eq(lg.dom_kind.length(), 0)
+  pir_pop_rc_scope_skip(pe, [])
+}
