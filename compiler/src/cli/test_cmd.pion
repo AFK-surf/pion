@@ -13637,22 +13637,55 @@ fn drv_run_tests_cmd(
         drv_sources_mention_simd(loaded.sources),
       )
       let nat_j2_mask = j2_mask | (if test_simd_rt.length() > 0 { 256 } else { 0 })
-      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, nat_j2_mask, embed=t_embed.table)
-      if test_res.error_json != "" {
-        drv_cas_pin_close(world, pin)
-        return drv_test_fail(world, as_json, test_res.error_json)
-      }
-      let cleaned_ssa = if release && (prof_mask & 4) == 0 {
-        inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, nat_j2_mask, pass_m)
+      let ml_grouped = jobs > 1 && !want_scale && test_rt.length() > 0 &&
+        drv_test_pkg_grouped_ok(false, drv_direct_obj_target(world, active_target), drv_keep_native_ssa(world), drv_verify_mono_canon(world), prof_mask, pin.lock_handle >= 0L, loaded.paths.length())
+      let (cleaned_ssa, job_okey, job_pre_chunks, job_ext_simd) = if ml_grouped {
+        let _ = fs_mkdir_p(world, cache_dir + "/ssa")
+        let _ = fs_mkdir_p(world, cache_dir + "/obj")
+        let use_ext_simd = test_simd_rt.length() > 0
+        let fps = match drv_compute_compiler_fps(world, drv_resolve_qbe_bin(world), test_rt, active_target, "", true, use_ext_simd=use_ext_simd, simd_rt_path=test_simd_rt) {
+          Err(e) => { drv_cas_pin_close(world, pin); return drv_test_fail(world, as_json, e) }
+          Ok(f) => f
+        }
+        let compiler_fp = drv_fp_with_extsimd(fps.front, use_ext_simd)
+        let qbe_macos_ver = drv_qbe_apple_ver(world, active_target, drv_probe_apple_tools(world, active_target))
+        let chunk_fp = drv_make_chunk_fp(compiler_fp, active_target, qbe_macos_ver, drv_win_seh(world, active_target), true)
+        let bad_chunks : Map[String, Bool] = Map::new()
+        let mut ml_res : Result[(String, DrvUnitChunks, Bool), String] = Err("grouped test emit exhausted retry")
+        let mut ml_try = 0
+        while ml_try < 2 {
+          let groups = qbe_pkg_groups(cr.pkg, cr.tc, release, active_target, t_embed.table, hash=drv_sha256_str, tests=true)
+          match drv_test_run_grouped_units(world, cache_dir, pin, cr, groups, None, [], t_embed.table, None, [], "", compiler_fp + "|ml", compiler_fp, chunk_fp, active_target, qbe_macos_ver, release, nat_j2_mask, jobs, false, bad_chunks) {
+            Err(e) if e == "RETRY_PIN" && ml_try == 0 => { ml_try = ml_try + 1; continue }
+            Err(e) if e == "RETRY_PIN" => { ml_res = Err("grouped test chunk evicted before compile"); break }
+            Err(e) => { ml_res = Err(if drv_starts_with(e, "DIAG\n") { slice_str(e, 5, e.length()) } else if drv_starts_with(e, "ERR\n") { slice_str(e, 4, e.length()) } else { e }); break }
+            Ok((ok_key, st, u_simd, _, _, _)) => { ml_res = Ok((ok_key, st, use_ext_simd || u_simd)); break }
+          }
+        }
+        match ml_res {
+          Err(e) => { drv_cas_pin_close(world, pin); return drv_test_fail(world, as_json, e) }
+          Ok((ok_key, st, u_simd)) => ("", ok_key, Some(st), u_simd)
+        }
       } else {
-        cleanup_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
-      }
-      if want_scale {
-        drv_record_test_pkg_scale(world, scale_out, cr.tc, xpkg_before, cleaned_ssa, pass_m)
+        let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, nat_j2_mask, embed=t_embed.table)
+        if test_res.error_json != "" {
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, test_res.error_json)
+        }
+        let ssa_out = if release && (prof_mask & 4) == 0 {
+          inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, nat_j2_mask, pass_m)
+        } else {
+          cleanup_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
+        }
+        if want_scale {
+          drv_record_test_pkg_scale(world, scale_out, cr.tc, xpkg_before, ssa_out, pass_m)
+        }
+        (ssa_out, "", None, test_simd_rt.length() > 0)
       }
       let job_opts = drv_link_opts_from_libs(cli_libs)
       let (blob_objs, blob_keys) = match drv_embed_link_inputs(world, cache_dir, active_target, drv_probe_apple_tools(world, active_target), "", [t_embed], Some(pin), [], []) {
         Err(e) => {
+          match job_pre_chunks { Some(st) => drv_remove_files(world, st.ssas, 0); None => () }
           drv_cas_pin_close(world, pin)
           return drv_test_fail(world, as_json, e)
         }
@@ -13663,7 +13696,7 @@ fn drv_run_tests_cmd(
         pkg_dir: "",
         ssa: cleaned_ssa,
         ssa_path: "",
-        okey: "",
+        okey: job_okey,
         cached_bin: "",
         test_src_key: "",
         names: tnames,
@@ -13678,8 +13711,8 @@ fn drv_run_tests_cmd(
         has_local_cstub: false,
         dep_ssa_labels: [],
         dep_ssa_paths: [],
-        use_ext_simd: test_simd_rt.length() > 0,
-        pre_chunks: None,
+        use_ext_simd: job_ext_simd,
+        pre_chunks: job_pre_chunks,
       })
     }
     let single_ephemeral_bins : Array[String] = []
@@ -13717,6 +13750,7 @@ fn drv_run_tests_cmd(
       run_par=run_jobs,
     ) {
       Err(e) => {
+        for tj in test_jobs { match tj.pre_chunks { Some(st) => drv_remove_files(world, st.ssas, 0); None => () } }
         drv_remove_temp_files(world, single_ephemeral_bins)
         drv_cas_pin_close(world, pin)
         return drv_test_fail(world, as_json, e)
