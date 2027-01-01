@@ -286,6 +286,8 @@ EOF
 CAS_J1="$TMP_DIR/cas_j1"
 CAS_J4="$TMP_DIR/cas_j4"
 mkdir -p "$CAS_J1" "$CAS_J4"
+e2e_seed_ccver "$CAS_J1"
+e2e_seed_ccver "$CAS_J4"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_J1" "$PIONC" test --jobs 1 --json "$WS" > "$TMP_DIR/ws_j1.json" 2>"$TMP_DIR/ws_j1.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_J4" "$PIONC" test --jobs 4 --json "$WS" > "$TMP_DIR/ws_j4.json" 2>"$TMP_DIR/ws_j4.trace"
 echo "(c)/(e) workspace --jobs 1 -> $(cat "$TMP_DIR/ws_j1.json")"
@@ -760,6 +762,8 @@ CAS_CS4="$TMP_DIR/cas_cs4"
 BARRIER_DIR="$TMP_DIR/barrier"
 CCLOG_DIR="$TMP_DIR/cclogs"
 mkdir -p "$CAS_CS1" "$CAS_CS4" "$BARRIER_DIR" "$CCLOG_DIR"
+e2e_seed_ccver "$CAS_CS1"
+e2e_seed_ccver "$CAS_CS4"
 
 # --jobs 1 cold run (no barrier): strict non-overlapping cstub compiles
 REAL_CC="$REAL_CC_ABS" CC="$CC_WRAP" P91_CC_LOG="$CCLOG_DIR/cc_j1.log" P91_ARRIVE_FIFO="" \
@@ -794,6 +798,7 @@ fi
 BARRIER_TO="$TMP_DIR/barrier_to"
 CAS_TO="$TMP_DIR/cas_to"
 mkdir -p "$BARRIER_TO" "$CAS_TO"
+e2e_seed_ccver "$CAS_TO"
 mkfifo "$BARRIER_TO/arrive.fifo" "$BARRIER_TO/rel_a.fifo" "$BARRIER_TO/rel_b.fifo"
 set +e
 REAL_CC="$REAL_CC_ABS" CC="$CC_WRAP" \
@@ -869,6 +874,7 @@ int64_t p91_stub_b_val(void) { THIS IS A SYNTAX ERROR; }
 EOF
 CAS_CS_FAIL="$TMP_DIR/cas_cs_fail"
 mkdir -p "$CAS_CS_FAIL"
+e2e_seed_ccver "$CAS_CS_FAIL"
 if PION_CACHE_DIR="$CAS_CS_FAIL" "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/cs_fail.out" 2>&1; then
   echo "FAIL: broken C stub must fail pionc test!" >&2
   exit 1
@@ -908,6 +914,7 @@ PYEOF
 #      and recover cleanly when re-run with the real compiler on the same CAS.
 CAS_BAD_OUT="$TMP_DIR/cas_bad_out"
 mkdir -p "$CAS_BAD_OUT"
+e2e_seed_ccver "$CAS_BAD_OUT"
 for BAD_MODE in empty symlink; do
   if REAL_CC="$REAL_CC_ABS" CC="$CC_WRAP" P91_MODE="$BAD_MODE" PION_CACHE_DIR="$CAS_BAD_OUT" \
       "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/bad_${BAD_MODE}.out" 2>&1; then
@@ -938,6 +945,7 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 3 and d["passed"] == 3 and d["failed"] == 0, d
 PYEOF
+  python3 -S "$SCRIPT_DIR/events.py" "$PIONC"
 }
 
 p91_s1_b() {
@@ -953,6 +961,7 @@ p91_s1_b() {
 # Obtain exact lib_a & lib_b cstub object names under default CC via PION_CAS_TRACE=1
 CAS_PROBE="$TMP_DIR/cas_probe"
 mkdir -p "$CAS_PROBE"
+e2e_seed_ccver "$CAS_PROBE"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_PROBE" "$PIONC" test --jobs 4 --json "$CS" > /dev/null 2>"$TMP_DIR/probe.trace"
 _probe_objs="$(python3 -S - "$CAS_PROBE/obj" "$TMP_DIR/probe.trace" <<'PYEOF'
 import os, re, sys
@@ -977,6 +986,7 @@ eval "$_probe_objs"
 
 CAS_DIR_COLL="$TMP_DIR/cas_dir_coll"
 mkdir -p "$CAS_DIR_COLL/obj/$OBJ_B"
+e2e_seed_ccver "$CAS_DIR_COLL"
 if PION_CACHE_DIR="$CAS_DIR_COLL" "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/dir_coll.out" 2>&1; then
   echo "FAIL: directory at cstub target path must fail publish!" >&2
   exit 1
@@ -1026,6 +1036,8 @@ fi
 CAS_MIN_OK="$TMP_DIR/cas_min_ok"
 CAS_MIN_FAIL="$TMP_DIR/cas_min_fail"
 mkdir -p "$CAS_MIN_OK" "$CAS_MIN_FAIL"
+e2e_seed_ccver "$CAS_MIN_OK"
+e2e_seed_ccver "$CAS_MIN_FAIL"
 PATH="$MIN_PATH" CC="$REAL_CC_ABS" PION_CACHE_DIR="$CAS_MIN_OK" \
   "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/min_ok.json"
 CS_BAD="$TMP_DIR/cstub_ws_bad"
@@ -1058,6 +1070,7 @@ PYEOF
 CAS_CONC="$TMP_DIR/cas_conc"
 RACE_DIR="$TMP_DIR/race"
 mkdir -p "$CAS_CONC" "$RACE_DIR"
+e2e_seed_ccver "$CAS_CONC"
 mkfifo "$RACE_DIR/a_ready.fifo" "$RACE_DIR/a_go.fifo"
 
 python3 -S - "$PIONC" "$CS" "$CC_WRAP" "$REAL_CC_ABS" "$CAS_CONC" "$RACE_DIR" <<'PYEOF'
@@ -1146,7 +1159,6 @@ finally:
     fa_err.close()
 PYEOF
 echo "(f) parallel C stub FIFO overlap + timeout + link order + lstat + no-rm PATH + same-key race -> OK"
-  python3 -S "$SCRIPT_DIR/events.py" "$PIONC"
   python3 -S "$SCRIPT_DIR/report.py" "$PIONC"
 }
 (
@@ -1209,6 +1221,7 @@ PYEOF
 
 CAS_BAT="$TMP_DIR/cas_bat"
 mkdir -p "$CAS_BAT"
+e2e_seed_ccver "$CAS_BAT"
 # Cold run (Phase 1 overlap batch)
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BAT" "$PIONC" test --json "$BAT" > "$TMP_DIR/bat_cold.json" 2>"$TMP_DIR/bat_cold.trace"
 # Warm runs: default batch, --jobs 1, --isolate, PION_TEST_ISOLATE=1
@@ -1347,6 +1360,7 @@ EOF
 
 CAS_MIX="$TMP_DIR/cas_mix"
 mkdir -p "$CAS_MIX"
+e2e_seed_ccver "$CAS_MIX"
 # Cold batch -> Phase 1 batch fails -> Phase 3 fallback
 if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_MIX" "$PIONC" test --json "$MIX" > "$TMP_DIR/mix_cold.json" 2>"$TMP_DIR/mix_cold.trace"; then
   echo "FAIL: mix cold test unexpectedly exited 0" >&2
@@ -1428,6 +1442,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_CHK="$TMP_DIR/cas_chk"
 mkdir -p "$CAS_CHK"
+e2e_seed_ccver "$CAS_CHK"
 PION_CACHE_DIR="$CAS_CHK" "$PIONC" test --jobs 1 --filter sel_ --json "$CHK" > "$TMP_DIR/chk_cold.json"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_CHK" "$PIONC" test --jobs 1 --filter sel_ --json "$CHK" > "$TMP_DIR/chk_j1.json" 2>"$TMP_DIR/chk_j1.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_CHK" "$PIONC" test --jobs 4 --filter sel_ --json "$CHK" > "$TMP_DIR/chk_j4.json" 2>"$TMP_DIR/chk_j4.trace"
@@ -1467,6 +1482,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_BCAP="$TMP_DIR/cas_bcap"
 mkdir -p "$CAS_BCAP"
+e2e_seed_ccver "$CAS_BCAP"
 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 4 --json "$BCAP" > "$TMP_DIR/bcap_cold.json"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 1 --json "$BCAP" > "$TMP_DIR/bcap_j1.json" 2>"$TMP_DIR/bcap_j1.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 4 --json "$BCAP" > "$TMP_DIR/bcap_j4.json" 2>"$TMP_DIR/bcap_j4.trace"
@@ -1524,6 +1540,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_SHD="$TMP_DIR/cas_shd"
 mkdir -p "$CAS_SHD"
+e2e_seed_ccver "$CAS_SHD"
 for J in 1 2 4 8; do
   if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_SHD" "$PIONC" test --jobs "$J" --json "$SHD" > "$TMP_DIR/shd_j${J}.json" 2>"$TMP_DIR/shd_j${J}.trace"; then
     echo "FAIL: shard fallback test (--jobs $J) unexpectedly exited 0" >&2
@@ -1579,6 +1596,7 @@ test "t2_pass" {
 EOF
 CAS_EX0="$TMP_DIR/cas_ex0"
 mkdir -p "$CAS_EX0"
+e2e_seed_ccver "$CAS_EX0"
 if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_EX0" "$PIONC" test --json "$EX0" > "$TMP_DIR/ex0_def.json" 2>"$TMP_DIR/ex0_def.trace"; then
   echo "FAIL: _Exit(0) batch test unexpectedly exited 0 (false green!)" >&2
   exit 1
@@ -1769,6 +1787,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_BISA="$TMP_DIR/cas_bisa"
 mkdir -p "$CAS_BISA"
+e2e_seed_ccver "$CAS_BISA"
 for J in 1 2 4 8; do
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISA" "$PIONC" test --jobs "$J" --json "$BIS_A" > "$TMP_DIR/bisa_j${J}.json" 2>"$TMP_DIR/bisa_j${J}.trace"
 done
@@ -1813,6 +1832,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_BISB="$TMP_DIR/cas_bisb"
 mkdir -p "$CAS_BISB"
+e2e_seed_ccver "$CAS_BISB"
 for J in 1 2 4 8; do
   if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISB" "$PIONC" test --jobs "$J" --json "$BIS_B" > "$TMP_DIR/bisb_j${J}.json" 2>"$TMP_DIR/bisb_j${J}.trace"; then
     echo "FAIL: (h6b) --jobs $J unexpectedly exited 0" >&2
@@ -1864,6 +1884,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_BISC="$TMP_DIR/cas_bisc"
 mkdir -p "$CAS_BISC"
+e2e_seed_ccver "$CAS_BISC"
 PION_CACHE_DIR="$CAS_BISC" "$PIONC" test --jobs 1 --json "$BIS_C" > "$TMP_DIR/bisc_cold.json"
 for J in 1 2 4; do
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISC" "$PIONC" test --jobs "$J" --json "$BIS_C" > "$TMP_DIR/bisc_j${J}.json" 2>"$TMP_DIR/bisc_j${J}.trace"
@@ -1903,6 +1924,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_BISD="$TMP_DIR/cas_bisd"
 mkdir -p "$CAS_BISD"
+e2e_seed_ccver "$CAS_BISD"
 if PION_CACHE_DIR="$CAS_BISD" "$PIONC" test --jobs 1 --json "$BIS_D" > "$TMP_DIR/bisd_cold.json" 2>"$TMP_DIR/bisd_cold.trace"; then
   echo "FAIL: (h6d) cold run unexpectedly exited 0" >&2
   exit 1
@@ -1928,6 +1950,7 @@ for j in (1, 2, 4):
     tr = open(os.path.join(td, f"bisd_j{j}.trace")).read()
     assert "units=1 fallbacks=2 bisects=2" in tr, f"(h6d) --jobs {j} trace mismatch:\n{tr}"
 PYEOF
+  python3 -S "$SCRIPT_DIR/split.py" "$PIONC"
 }
 
 p91_s3_b() {
@@ -1966,6 +1989,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_BISE="$TMP_DIR/cas_bise"
 mkdir -p "$CAS_BISE"
+e2e_seed_ccver "$CAS_BISE"
 if PION_CACHE_DIR="$CAS_BISE" "$PIONC" test --jobs 1 --json "$BIS_E" > "$TMP_DIR/bise_cold.json" 2>"$TMP_DIR/bise_cold.trace"; then
   echo "FAIL: (h6e) cold run unexpectedly exited 0 (false green!)" >&2
   exit 1
@@ -2020,6 +2044,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_BISF="$TMP_DIR/cas_bisf"
 mkdir -p "$CAS_BISF"
+e2e_seed_ccver "$CAS_BISF"
 if PION_CACHE_DIR="$CAS_BISF" "$PIONC" test --jobs 1 --json "$BIS_F" > "$TMP_DIR/bisf_cold.json" 2>"$TMP_DIR/bisf_cold.trace"; then
   echo "FAIL: (h6f) cold run unexpectedly exited 0" >&2
   exit 1
@@ -2080,6 +2105,7 @@ test "t4_fail" { debug_assert(1 == 2, "fail4") }
 EOF
 CAS_BISG="$TMP_DIR/cas_bisg"
 mkdir -p "$CAS_BISG"
+e2e_seed_ccver "$CAS_BISG"
 if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISG" "$PIONC" test --jobs 1 "$BIS_G" > "$TMP_DIR/bisg_human.out" 2>"$TMP_DIR/bisg_human.err"; then
   echo "FAIL: (h6g) human run unexpectedly exited 0" >&2
   exit 1
@@ -2134,6 +2160,7 @@ test "th_3" { debug_assert(3 == 3, "ok3") }
 EOF
 CAS_BISH="$TMP_DIR/cas_bish"
 mkdir -p "$CAS_BISH"
+e2e_seed_ccver "$CAS_BISH"
 if PION_CACHE_DIR="$CAS_BISH" "$PIONC" test --jobs 1 --json "$BIS_H" > "$TMP_DIR/bish_cold.json" 2>"$TMP_DIR/bish_cold.trace"; then
   echo "FAIL: (h6h) teardown crash unexpectedly exited 0 (false green!)" >&2
   exit 1
@@ -2180,6 +2207,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 CAS_TBL="$TMP_DIR/cas_tbl64"
 mkdir -p "$CAS_TBL"
+e2e_seed_ccver "$CAS_TBL"
 PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --json "$TBL_PKG" > "$TMP_DIR/tbl64_all.json"
 PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --filter case_63 --json "$TBL_PKG" > "$TMP_DIR/tbl64_flt.json"
 PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --isolate --filter case_0 --json "$TBL_PKG" > "$TMP_DIR/tbl64_iso.json"
@@ -2230,7 +2258,6 @@ PYEOF
 echo "(h7) O(1) \$__pion_test_fns dispatch table (64 tests, -1, token, OOB, fail) -> OK"
   python3 -S "$SCRIPT_DIR/leftover.py" "$PIONC"
   python3 -S "$SCRIPT_DIR/run_jobs.py" "$PIONC"
-  python3 -S "$SCRIPT_DIR/split.py" "$PIONC"
 }
 (
   TMP_DIR="$FIX_DIR/s3"
@@ -2355,6 +2382,7 @@ EOF
 
 CAS_PAR="$TMP_DIR/cas_par_ws"
 mkdir -p "$CAS_PAR"
+e2e_seed_ccver "$CAS_PAR"
 # 1. Repeatable -p / --package + --exclude subtraction
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json -p alpha -p gamma "$PAR_WS" > "$TMP_DIR/par_multi_p.json"
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json --exclude beta "$PAR_WS" > "$TMP_DIR/par_excl.json"

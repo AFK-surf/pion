@@ -3,11 +3,31 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import select
 import subprocess
 import sys
 import tempfile
+
+
+def seed_ccver(cas_dir):
+    seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+    if os.environ.get("TOOLCHAINS") or not seed or not os.path.isdir(seed):
+        return
+    dst = Path(cas_dir) / "ccver"
+    if dst.exists():
+        return
+    files = [Path(seed) / n for n in os.listdir(seed)]
+    files = [p for p in files if p.is_file() and not p.is_symlink()]
+    if not files:
+        return
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+        for p in files:
+            shutil.copy2(p, dst / p.name)
+    except OSError:
+        pass
 
 compiler = str(Path(sys.argv[1]).resolve())
 MARK = b'{"pion_test_report":1,'
@@ -105,6 +125,7 @@ def killed(sig):
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
     # Cached passes would leave nothing to build or run the second time.
+    seed_ccver(root / "cas")
     env = {**os.environ, "PION_CACHE_DIR": str(root / "cas"), "PION_NO_TEST_CACHE": "1"}
     report = root / "report.json"
     good = package("good", f'test "one" {{ {OK} }}\ntest "two" {{ {OK} }}\n')
@@ -252,7 +273,9 @@ test "last" {{ {OK} }}
     # Tests still start while other packages are being built; --events is what ends that.
     many = workspace("many", **{f"m{i}": f'test "t{i}" {{ {OK} }}\n' for i in range(4)})
     def overlapped(*flags):
-        p = test(*flags, "--jobs", "4", many, PION_CAS_TRACE="1", PION_CACHE_DIR=str(root / f"cas_{len(flags)}{flags[0]}"))
+        cas = root / f"cas_{len(flags)}{flags[0]}"
+        seed_ccver(cas)
+        p = test(*flags, "--jobs", "4", many, PION_CAS_TRACE="1", PION_CACHE_DIR=str(cas))
         return [int(n) for n in re.findall(rb"overlapped=(\d+)", p.stderr)]
     assert overlapped("--no-test-cache") == overlapped("--report", report) == [4], (overlapped("--no-test-cache"), overlapped("--report", report))
     assert overlapped("--events", events, "--no-test-cache") != [4]
