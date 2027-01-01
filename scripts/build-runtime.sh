@@ -443,6 +443,20 @@ esac
 # runtime objects across working directories.
 RT_FLAGS="$RT_FLAGS -ffp-contract=off -g0"
 
+# Optional concurrency cap (positive integer). When unset, keep unbounded
+# parallel compiles (default behavior for standalone and Linux builds).
+BR_JOBS=0
+case "${PION_RT_JOBS:-}" in
+  ""|*[!0-9]*) ;;
+  *)
+    _br_j="$PION_RT_JOBS"
+    while [ "${_br_j#0}" != "$_br_j" ]; do _br_j="${_br_j#0}"; done
+    if [ -n "$_br_j" ] && [ "${#_br_j}" -le 6 ]; then
+      BR_JOBS="$_br_j"
+    fi
+    ;;
+esac
+
 _probe_map_flag=-ffile-prefix-map
 if [ -n "$RT_PROBE_FLAGS" ] || [ "${PRINT_FLAGS:-0}" -eq 0 ]; then
   _probe_dir="$(mktemp -d)"
@@ -450,20 +464,32 @@ if [ -n "$RT_PROBE_FLAGS" ] || [ "${PRINT_FLAGS:-0}" -eq 0 ]; then
   _probe_idx=0
   for _rt_flag in $RT_PROBE_FLAGS; do
     _probe_idx=$((_probe_idx + 1))
-    (
+    if [ "$BR_JOBS" -eq 1 ]; then
       if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
         : > "$_probe_dir/f.$_probe_idx"
       fi
-    ) &
-    _probe_pids="$_probe_pids $!"
+    else
+      (
+        if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
+          : > "$_probe_dir/f.$_probe_idx"
+        fi
+      ) &
+      _probe_pids="$_probe_pids $!"
+    fi
   done
   if [ "$PRINT_FLAGS" -eq 0 ]; then
-    (
+    if [ "$BR_JOBS" -eq 1 ]; then
       if "$CC" -Werror "$_probe_map_flag=$ROOT_DIR=." -x c -c - -o "$_probe_dir/map.o" </dev/null 2>/dev/null; then
         : > "$_probe_dir/map_ok"
       fi
-    ) &
-    _probe_pids="$_probe_pids $!"
+    else
+      (
+        if "$CC" -Werror "$_probe_map_flag=$ROOT_DIR=." -x c -c - -o "$_probe_dir/map.o" </dev/null 2>/dev/null; then
+          : > "$_probe_dir/map_ok"
+        fi
+      ) &
+      _probe_pids="$_probe_pids $!"
+    fi
   fi
   for _probe_pid in $_probe_pids; do
     wait "$_probe_pid" || true
@@ -832,13 +858,37 @@ fi
 # deterministic regardless of which translation unit finishes first.
 STEP="starting the compilers"
 compile_pids=""
+compile_active=0
+compile_units=""
+compile_failed=0
 map_flag="$_probe_map_flag"
 compile_unit_src() {
   _obj=$1
   _src=$2
   shift 2
+  compile_units="$compile_units $_obj"
+  if [ "$BR_JOBS" -eq 1 ]; then
+    if ! "$CC" "$@" -fno-ident "$map_flag=$ROOT_DIR=." -Wall -Wextra -Werror -c "$RT_DIR/$_src.c" -o "$WORK_DIR/$_obj.o" > "$WORK_DIR/$_obj.log" 2>&1; then
+      echo "FAIL: compiling $_obj.c" >&2
+      compile_failed=1
+    fi
+    return 0
+  fi
+  if [ "$BR_JOBS" -gt 1 ] && [ "$compile_active" -ge "$BR_JOBS" ]; then
+    _head="${compile_pids%% *}"
+    case "$compile_pids" in
+      *" "*) compile_pids="${compile_pids#* }" ;;
+      *) compile_pids="" ;;
+    esac
+    compile_active=$((compile_active - 1))
+    if ! wait "${_head%%:*}"; then
+      echo "FAIL: compiling ${_head#*:}.c" >&2
+      compile_failed=1
+    fi
+  fi
   "$CC" "$@" -fno-ident "$map_flag=$ROOT_DIR=." -Wall -Wextra -Werror -c "$RT_DIR/$_src.c" -o "$WORK_DIR/$_obj.o" > "$WORK_DIR/$_obj.log" 2>&1 &
-  compile_pids="$compile_pids $!:$_obj"
+  compile_pids="${compile_pids:+$compile_pids }$!:$_obj"
+  compile_active=$((compile_active + 1))
 }
 compile_unit() {
   _unit=$1
@@ -881,13 +931,14 @@ fi
 set +f
 
 STEP="waiting for the compilers"
-compile_failed=0
 for _job in $compile_pids; do
   _unit=${_job#*:}
   if ! wait "${_job%%:*}"; then
     echo "FAIL: compiling $_unit.c" >&2
     compile_failed=1
   fi
+done
+for _unit in $compile_units; do
   cat "$WORK_DIR/$_unit.log" >&2
 done
 [ "$compile_failed" -eq 0 ] || exit 1

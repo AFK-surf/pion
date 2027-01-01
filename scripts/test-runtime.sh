@@ -356,11 +356,11 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 # LPT order inside a bounded pool so post-prep builds do not spawn a compiler
 # storm alongside bootstrap.sh / TSan / ASan on 3-core runners.
-_prep_list="rt_o2 glob cli_simd reap simd archive single_obj_budget hooks adjacent hello_no_io"
+_prep_list="rt_o2 cli_simd glob reap simd archive single_obj_budget hooks adjacent hello_no_io"
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
-            _prep_list="rt_o2 glob tpc cli_simd reap simd archive single_obj_budget hooks adjacent hello_no_io"
+            _prep_list="rt_o2 cli_simd glob tpc reap simd archive single_obj_budget hooks adjacent hello_no_io"
             ;;
     esac
 fi
@@ -629,6 +629,23 @@ fi
 PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --bench-only
 }
 
+# Clamp a lane count by optional positive integer PION_RT_JOBS (no-op when unset).
+rt_clamp_jobs() {
+    _rj_n=$1
+    case "${PION_RT_JOBS:-}" in
+        ""|*[!0-9]*) ;;
+        *)
+            _rj_lim="$PION_RT_JOBS"
+            while [ "${_rj_lim#0}" != "$_rj_lim" ]; do _rj_lim="${_rj_lim#0}"; done
+            if [ -n "$_rj_lim" ] && [ "${#_rj_lim}" -le 6 ] && [ "$_rj_lim" -lt "$_rj_n" ]; then
+                _rj_n=$_rj_lim
+            fi
+            ;;
+    esac
+    [ "$_rj_n" -ge 1 ] || _rj_n=1
+    echo "$_rj_n"
+}
+
 # One process per CPU, at most 4, and 2 GiB of memory for each.
 tsan_at_once() {
     if [ "$HOST_OS" = "Darwin" ]; then
@@ -641,7 +658,7 @@ tsan_at_once() {
     _n=$_cpus
     [ "$_n" -le $((_gib / 2)) ] || _n=$((_gib / 2))
     [ "$_n" -le 4 ] || _n=4
-    [ "$_n" -ge 1 ] || _n=1
+    _n=$(rt_clamp_jobs "$_n")
     echo "$_n"
 }
 
@@ -650,7 +667,7 @@ tsan_at_once() {
 # Item N logs to <logdir>/N; <logdir>/N.rc appears when it ends. Sets PAR_PIDS.
 par_start() {
     _p_dir=$1
-    _p_lanes=$2
+    _p_lanes=$(rt_clamp_jobs "$2")
     _p_bin=$3
     shift 3
     rm -rf "$_p_dir"
@@ -724,7 +741,7 @@ par_finish() {
 # Sets CC_PIDS while compiling so caller traps can reap workers on interrupt.
 cc_par_link() {
     _cc_dir=$1
-    _cc_lanes=$2
+    _cc_lanes=$(rt_clamp_jobs "$2")
     _cc_out=$3
     _cc_inc=$4
     _cc_cflags=$5
@@ -848,9 +865,18 @@ trap - EXIT INT TERM HUP
 }
 
 run_simd_asan() {
-    "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$RT_DIR" \
-        "$RT_DIR/pion_simd.c" "$RT_DIR/pion_simd_strip.c" "$RT_DIR/pion_simd_f32.c" "$RT_DIR/pion_simd_bytes.c" "$RT_DIR/pion_simd_crc32.c" "$RT_DIR/pion_simd_crc32c.c" "$RT_DIR/pion_simd_blake3.c" "$RT_DIR/pion_simd_teddy.c" "$RT_DIR/pion_simd_csv.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan" &&
-        "$OUT_DIR/test_simd_asan"
+    _sa_lanes=$(rt_clamp_jobs "${1:-1}")
+    if [ "$_sa_lanes" -gt 1 ]; then
+        cc_par_link "$ASAN_TMP/obj-simd" "$_sa_lanes" "$OUT_DIR/test_simd_asan" "$RT_DIR" \
+            "-std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror" \
+            "" \
+            "$RT_DIR/pion_simd.c" "$RT_DIR/pion_simd_strip.c" "$RT_DIR/pion_simd_f32.c" "$RT_DIR/pion_simd_bytes.c" "$RT_DIR/pion_simd_crc32.c" "$RT_DIR/pion_simd_crc32c.c" "$RT_DIR/pion_simd_blake3.c" "$RT_DIR/pion_simd_teddy.c" "$RT_DIR/pion_simd_csv.c" "$RT_DIR/test_simd.c" &&
+            "$OUT_DIR/test_simd_asan"
+    else
+        "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$RT_DIR" \
+            "$RT_DIR/pion_simd.c" "$RT_DIR/pion_simd_strip.c" "$RT_DIR/pion_simd_f32.c" "$RT_DIR/pion_simd_bytes.c" "$RT_DIR/pion_simd_crc32.c" "$RT_DIR/pion_simd_crc32c.c" "$RT_DIR/pion_simd_blake3.c" "$RT_DIR/pion_simd_teddy.c" "$RT_DIR/pion_simd_csv.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan" &&
+            "$OUT_DIR/test_simd_asan"
+    fi
 }
 
 step_asan() {
@@ -864,15 +890,25 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 _asan_lanes=$(tsan_at_once)
 _rt_lanes=$_asan_lanes
+_simd_lanes=1
 _overlap_simd=0
 if [ "$_asan_lanes" -gt 1 ]; then
-    # Reserve 1 lane for test_simd_asan (compile + run) so total concurrency stays <= tsan_at_once().
-    _rt_lanes=$((_asan_lanes - 1))
+    # Split lanes between test_rt_asan and test_simd_asan so total concurrency stays <= tsan_at_once().
+    _simd_lanes=$((_asan_lanes / 2))
+    [ "$_simd_lanes" -ge 1 ] || _simd_lanes=1
+    _rt_lanes=$((_asan_lanes - _simd_lanes))
     _overlap_simd=1
 fi
 echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 if [ "$_overlap_simd" -eq 1 ]; then
-    (run_simd_asan) > "$ASAN_TMP/simd.log" 2>&1 &
+    (
+        CC_PIDS=""
+        trap 'trap "" INT TERM HUP; for _p in $CC_PIDS; do kill "$_p" 2>/dev/null || true; done; for _p in $CC_PIDS; do wait "$_p" 2>/dev/null || true; done' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+        run_simd_asan "$_simd_lanes"
+    ) > "$ASAN_TMP/simd.log" 2>&1 &
     SIMD_PID=$!
 fi
 _asan_rc=0
@@ -915,7 +951,7 @@ if [ "$_overlap_simd" -eq 1 ]; then
         _asan_rc=1
     fi
 elif [ "$_asan_rc" -eq 0 ]; then
-    run_simd_asan || _asan_rc=1
+    run_simd_asan 1 || _asan_rc=1
 fi
 rm -rf "$ASAN_TMP"
 trap - EXIT INT TERM HUP

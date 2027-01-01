@@ -76,15 +76,47 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+BP_JOBS=0
+case "${PION_RT_JOBS:-}" in
+  ""|*[!0-9]*) ;;
+  *)
+    _bp_j="$PION_RT_JOBS"
+    while [ "${_bp_j#0}" != "$_bp_j" ]; do _bp_j="${_bp_j#0}"; done
+    if [ -n "$_bp_j" ] && [ "${#_bp_j}" -le 6 ]; then
+      BP_JOBS="$_bp_j"
+    fi
+    ;;
+esac
+
 JOBS=""
+ACTIVE=0
+ALL_OBJS=""
+failed=0
 compile_unit() {
   src=$1
   obj=$2
   shift 2
+  ALL_OBJS="$ALL_OBJS $obj"
+  if [ "$BP_JOBS" -eq 1 ]; then
+    # shellcheck disable=SC2086
+    "$CC_BIN" -std=c11 -O2 -g0 "$@" -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
+      -c "$ROOT_DIR/runtime/$src.c" -o "$WORK_DIR/$obj.o" >"$WORK_DIR/$obj.log" 2>&1 || failed=1
+    return 0
+  fi
+  if [ "$BP_JOBS" -gt 1 ] && [ "$ACTIVE" -ge "$BP_JOBS" ]; then
+    _head="${JOBS%% *}"
+    case "$JOBS" in
+      *" "*) JOBS="${JOBS#* }" ;;
+      *) JOBS="" ;;
+    esac
+    ACTIVE=$((ACTIVE - 1))
+    wait "${_head%%:*}" || failed=1
+  fi
   # shellcheck disable=SC2086
   "$CC_BIN" -std=c11 -O2 -g0 "$@" -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
     -c "$ROOT_DIR/runtime/$src.c" -o "$WORK_DIR/$obj.o" >"$WORK_DIR/$obj.log" 2>&1 &
-  JOBS="$JOBS $!:$obj"
+  JOBS="${JOBS:+$JOBS }$!:$obj"
+  ACTIVE=$((ACTIVE + 1))
 }
 compile_unit pion_rt pion_rt_prof -DPION_RT_CORE_ONLY -ffp-contract=off
 compile_unit pion_rt pion_io_prof -DPION_RT_IO_ONLY -ffp-contract=off
@@ -94,10 +126,11 @@ case "$UNAME_S" in
   MINGW*|MSYS*|CYGWIN*|*_NT-*) compile_unit pion_cli_link_id pion_cli_link_id ;;
 esac
 
-failed=0
 for job in $JOBS; do
   wait "${job%%:*}" || failed=1
-  cat "$WORK_DIR/${job#*:}.log" >&2
+done
+for obj in $ALL_OBJS; do
+  cat "$WORK_DIR/$obj.log" >&2
 done
 
 archive_prof() {
