@@ -2212,21 +2212,11 @@ fn p_parse_enum_decl(
   attrs : DeclAttrs,
   start_span : Span,
 ) -> Decl {
-  if attrs.derive_json || attrs.derive_show {
+  if attrs.derive_json || attrs.derive_show || attrs.derive_tree {
     p.derive_count = p.derive_count + 1
   }
-  if attrs.derive_tree {
-    p_err_code(
-      p,
-      attrs.derive_span,
-      "E_DERIVE_UNSUPPORTED",
-      "`#derive(FromTree)` only applies to a `struct`",
-      "a `struct`",
-      "an `enum`",
-      "remove `FromTree`: read the value into a `String` field and turn it into the enum where it is used",
-    )
-  }
-  let mut json_ok = attrs.derive_json
+  let has_json = attrs.derive_json || attrs.derive_tree
+  let mut json_ok = has_json
   p_skip(p) // consume 'enum'
   let name = p_expect_ident(p, "enum name")
   let tparams = p_parse_type_params(p)
@@ -2276,7 +2266,7 @@ fn p_parse_enum_decl(
       }
     }
   }
-  let mut cjson = if attrs.derive_json { attrs.json } else { None }
+  let mut cjson = if has_json { attrs.json } else { None }
   match cjson {
     Some(ca) =>
     if ca.omit_default {
@@ -2300,7 +2290,36 @@ fn p_parse_enum_decl(
     }
     None => ()
   }
-  if attrs.derive_json {
+  if attrs.derive_tree {
+    let mut bad_tag = false
+    match cjson {
+      Some(ca) =>
+        if ca.tag.length() == 0 || ca.content.length() == 0 {
+          bad_tag = true
+        } else if ca.tag.length() > TREE_KEY_MAX || ca.content.length() > TREE_KEY_MAX {
+          p_json_cattr_err(
+            p,
+            ca.span,
+            "a JSON `tag`/`content` key is too long for `#derive(FromTree)` (max " + TREE_KEY_MAX.to_string() + " bytes)",
+            "key too long",
+            "use a shorter key",
+          )
+        }
+      None => bad_tag = attrs.json_span.line == 0
+    }
+    if bad_tag {
+      p_err_code(
+        p,
+        attrs.derive_span,
+        "E_DERIVE_UNSUPPORTED",
+        "`#derive(FromTree)` on enum `" + name + "` requires `#json(tag = \"...\", content = \"...\")`",
+        "`#json(tag = \"...\", content = \"...\")`",
+        "missing `tag` or `content`",
+        "add `#json(tag = \"type\", content = \"value\")` above `" + name + "`",
+      )
+    }
+  }
+  if has_json {
     p_check_json_keys_unique(p, cjson, [], variants)
   }
   DEnum(EnumDecl::{
@@ -2308,6 +2327,7 @@ fn p_parse_enum_decl(
     derive_eq: derive_eq,
     derive_json: attrs.derive_json,
     derive_show: attrs.derive_show,
+    derive_tree: attrs.derive_tree,
     derive_span: attrs.derive_span,
     json: cjson,
     is_try: attrs.try_attr,

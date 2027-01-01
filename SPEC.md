@@ -998,7 +998,7 @@ bench "bench name" {
     It is checked where the concrete type stands: at the call, the `?`, the comparison or the name of the function, and for a derived `Eq` at the field or variant that has the type.
   - A trait method is never a first-class function value by path: a static `T::m` / `Type::m` or a `Trait::m` without a call is `E_TYPE_MISMATCH` (wrap it in a closure `fn(x) { T::m(x) }`), one taking `self` is `E_TYPE_MISMATCH` (call it on a value: `value.m(...)`). Because `dyn Trait` requires `self : Self` first in every method, a trait with a static method (one whose first parameter is of type `Self` included) is not object-safe (`E_TYPE_MISMATCH`).
 - **Derives (`#derive(Json)`, `#derive(Show)`, `#derive(FromTree)`)**: a `struct` or `enum` (generic or not) marked `#derive(Json)` gets an encoder and a decoder, `#derive(Show)` a debug renderer;
-  a non-generic `struct` marked `#derive(FromTree)` gets a reader of JSON trees that are already in memory (**FromTree** below).
+  a `struct` or adjacently tagged `enum` (generic or not) marked `#derive(FromTree)` gets a reader of JSON trees that are already in memory (**FromTree** below).
   They are ordinary declarations synthesized in front of type checking (after import aliases and `pub use` references are resolved, before any declaration is registered), then checked, monomorphized and compiled — native and Wasm32 — exactly like hand-written ones;
   nothing in PIR, QBE, LLBC or the runtime knows about them, and a package with no `#derive(Json|Show|FromTree)` is compiled exactly as before.
   - **Provider contract**: the compiler knows only trait names.
@@ -1062,12 +1062,18 @@ bench "bench name" {
     `tag` with `content` makes it adjacently tagged: `{"<tag>": "<variant key>", "<content>": <payload>}`, the payload of several being an array (`{"t":"PAIR","c":["s",true]}`), a payload-less variant having no `content` key.
     `content` without `tag`, `tag` equal to `content`, and `tag` / `content` on a struct, and `omit_default` on an enum are `E_DERIVE_ATTR`, and so is `#json(...)` above anything else (a function, `let`, `trait`, `impl` or method) or on a type without `#derive(Json)` or `#derive(FromTree)`.
     Output matches serde_json's for the same attributes (`std/json/e2e`), except that serde does not split acronyms or digits in `rename_all` the way this does.
-  - **FromTree**: `#derive(FromTree)` reads a struct from a tree of any type that implements `json::TreeNode` (`JsonValue` does), and reads the next version of a tree beside the last value, so that what did not change stays the same object.
-    It gives struct `T` two static methods: `fn T::read_tree[N : TreeNode](v : Option[N], prev : Option[(N, T)]) -> T` and `fn T::read_tree_list[N : TreeNode](v : Option[N], prev : Option[(N, ImmArray[T])]) -> Option[ImmArray[T]]` (`None` when `v` is no list).
+  - **FromTree**: `#derive(FromTree)` reads a struct or adjacently tagged enum (generic or not) from a tree of any type that implements `json::TreeNode` (`JsonValue` does), and reads the next version of a tree beside the last value, so that what did not change stays the same object.
+    It gives a non-generic struct `T` two static methods: `fn T::read_tree[N : TreeNode](v : Option[N], prev : Option[(N, T)]) -> T` and `fn T::read_tree_list[N : TreeNode](v : Option[N], prev : Option[(N, ImmArray[T])]) -> Option[ImmArray[T]]` (`None` when `v` is no list).
+    An enum `E` marked `#derive(FromTree)` with `#json(tag = "<k>", content = "<c>")`
+    (unit and single-payload variants; `rename_all` and `#json(rename = "...")` supported; unknown keys ignored, key order arbitrary) returns `Option[E]` instead:
+    `fn E::read_tree[N : TreeNode](v : Option[N], prev : Option[(N, E)]) -> Option[E]` returns `None` when `v` is not an object, the tag is missing or not a string, the tag is unknown, or a variant's payload cannot be read;
+    `E::read_tree_list` returns `None` when `v` is not an array and skips elements whose `read_tree` returns `None` while preserving structural sharing with `prev`.
+    A generic `#derive(FromTree)` type `G[A, ...]` takes one reader callback per type parameter after `prev`: `(Option[N], Option[(N, A)]) -> Option[A]`;
+    a `#derive(FromTree)` struct or enum holding a field or payload `G[Concrete]` supplies those callbacks automatically.
     `v` is the node to read (`None`: none there), `prev` the node an earlier call read together with what that call returned.
-    Reading never fails: a value that cannot be read becomes a default, by these rules.
-    - **Field types**: `String`, `Bool`, `Int`, `Int64`, `Double`, another `#derive(FromTree)` struct, `ImmArray[_]` of those, and `Option[_]` of any of these.
-      A `mut` field, a container that changes in place (`Array`, `FixedArray`, `Map`), a list in a list, `Option[Option[_]]`, a tuple, another number or byte type, a generic type, an enum, a function and a `dyn` value are `E_DERIVE_UNSUPPORTED` (with what to write instead), unless the field has `skip`.
+    Reading a struct never fails: a value that cannot be read becomes a default, by these rules.
+    - **Field types**: `String`, `Bool`, `Int`, `Int64`, `Double`, another `#derive(FromTree)` struct (generic or not), `Option[E]` for a `#derive(FromTree)` enum `E`, `ImmArray[_]` of scalars, `#derive(FromTree)` structs/enums, or type parameters, and `Option[_]` of any of these (or of a type parameter `A`).
+      A `mut` field, a container that changes in place (`Array`, `FixedArray`, `Map`), a list in a list, `Option[Option[_]]`, a tuple, another number or byte type, a bare non-`Option` enum field, a bare non-`Option` type parameter field (except as the value of a `#json(entry)` struct or a single enum payload), a function and a `dyn` value are `E_DERIVE_UNSUPPORTED` (with what to write instead), unless the field has `skip`.
     - **A missing key, `null` and a value of the wrong type** read the same: the field's `default`, else `None` for an `Option[_]`, `""`, `false`, `0`, `0.0`, an empty list, or for a struct the value whose fields are all missing.
       One case differs: a field that is an `Option[_]` and has a `default` takes the default only when the key is missing, and is `None` for `null` and for a value of the wrong type.
       So a text `#derive(Json)` can decode gives the same value both ways.

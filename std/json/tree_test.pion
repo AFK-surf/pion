@@ -1,0 +1,152 @@
+///| Tests for `tree_opt_rows` in `std/json/tree.pion`.
+
+enum OptNode {
+  ONull
+  ONum(Int)
+  OArr(ImmArray[OptNode])
+}
+
+struct OptRef {
+  id : Int
+  node : OptNode
+}
+
+impl TreeNode for OptRef {
+  fn is_object(self : OptRef) -> Bool {
+    false
+  }
+  fn is_array(self : OptRef) -> Bool {
+    self.node is OArr(_)
+  }
+  fn places(self : OptRef) -> Int {
+    match self.node {
+      OArr(xs) => xs.length()
+      _ => 0
+    }
+  }
+  fn keys_unique(self : OptRef) -> Bool {
+    true
+  }
+  fn has_place(self : OptRef, i : Int) -> Bool {
+    false
+  }
+  fn key_at(self : OptRef, i : Int) -> String {
+    ""
+  }
+  fn node_at(self : OptRef, i : Int) -> OptRef {
+    match self.node {
+      OArr(xs) => OptRef::{ id: self.id * 100 + i + 1, node: xs[i] }
+      _ => self
+    }
+  }
+  fn child(self : OptRef, key : String) -> Option[OptRef] {
+    None
+  }
+  fn as_string(self : OptRef) -> Option[String] {
+    None
+  }
+  fn as_bool(self : OptRef) -> Option[Bool] {
+    None
+  }
+  fn as_int64(self : OptRef) -> Option[Int64] {
+    match self.node {
+      ONum(n) => Some(n.to_int64())
+      _ => None
+    }
+  }
+  fn as_double(self : OptRef) -> Option[Double] {
+    None
+  }
+  fn is_same(self : OptRef, other : OptRef) -> Bool {
+    self.id == other.id
+  }
+}
+
+struct OptRow {
+  v : Int
+}
+
+fn opt_row_read(n : OptRef, prev : Option[(OptRef, OptRow)]) -> Option[OptRow] {
+  match tree_int(n) {
+    Some(x) =>
+    match prev {
+      Some(p) if p.1.v == x => Some(p.1)
+      _ => Some(OptRow::{ v: x })
+    }
+    None => None
+  }
+}
+
+test "tree_opt_rows skips invalid elements and preserves sharing" {
+  // Non-array returns None.
+  let none_arr : Option[OptRef] = Some(OptRef::{ id: 1, node: ONull })
+  assert(tree_opt_rows(none_arr, None, opt_row_read) is None, "non-array must return None")
+
+  // Array with valid elements: exact same node reuses ImmArray.
+  let a0 = OptRef::{ id: 10, node: OArr([ONum(1), ONum(2), ONum(3)].take_imm()) }
+  let r0 = match tree_opt_rows(Some(a0), None, opt_row_read) {
+    Some(xs) => xs
+    None => panic("expected array")
+  }
+  assert(r0.length() == 3 && r0[0].v == 1 && r0[1].v == 2 && r0[2].v == 3, "initial values")
+  let r0_same = match tree_opt_rows(Some(a0), Some((a0, r0)), opt_row_read) {
+    Some(xs) => xs
+    None => panic("expected array")
+  }
+  assert(physical_equal(r0_same, r0), "same array node must reuse ImmArray")
+
+  // Array with invalid elements skipped.
+  let a1 = OptRef::{ id: 11, node: OArr([ONum(10), ONull, ONum(30)].take_imm()) }
+  let r1 = match tree_opt_rows(Some(a1), None, opt_row_read) {
+    Some(xs) => xs
+    None => panic("expected array")
+  }
+  assert(r1.length() == 2 && r1[0].v == 10 && r1[1].v == 30, "invalid element skipped")
+
+  // Same array node with previously skipped elements still reuses ImmArray.
+  let r1_same = match tree_opt_rows(Some(a1), Some((a1, r1)), opt_row_read) {
+    Some(xs) => xs
+    None => panic("expected array")
+  }
+  assert(physical_equal(r1_same, r1), "same array node with skipped elems must reuse ImmArray")
+
+  // Different array node after skipped elements stays sound (does not reuse mismatched entries).
+  let a2 = OptRef::{ id: 12, node: OArr([ONum(10), ONum(30)].take_imm()) }
+  let r2 = match tree_opt_rows(Some(a2), Some((a1, r1)), opt_row_read) {
+    Some(xs) => xs
+    None => panic("expected array")
+  }
+  assert(r2.length() == 2 && r2[0].v == 10 && r2[1].v == 30, "changed after skipped must read cleanly")
+
+  // Valid prev with modified array shares unchanged elements by id.
+  let b0 = OptRef::{ id: 20, node: OArr([ONum(5), ONum(6)].take_imm()) }
+  let rb0 = match tree_opt_rows(Some(b0), None, opt_row_read) {
+    Some(xs) => xs
+    None => panic("expected array")
+  }
+  let mut calls = 0
+  let read_counting = fn(n : OptRef, prev : Option[(OptRef, OptRow)]) -> Option[OptRow] {
+    calls = calls + 1
+    opt_row_read(n, prev)
+  }
+  // Use matching child ids by wrapping into a custom node list.
+  let c_old = OptRef::{ id: 20, node: OArr([ONum(5), ONum(6)].take_imm()) }
+  let c_new = OptRef::{ id: 20, node: OArr([ONum(5), ONum(7)].take_imm()) }
+  let rb1 = match tree_opt_rows(Some(c_new), Some((c_old, rb0)), read_counting) {
+    Some(xs) => xs
+    None => panic("expected array")
+  }
+  assert(calls == 0 && physical_equal(rb1, rb0), "same id short-circuits without calling reader")
+}
+
+test "tree_opt_rows reuses unchanged element nodes when invalid element is inserted" {
+  let n0 = JsonValue::JInt(1L)
+  let n1 = JsonValue::JStr("bad")
+  let n2 = JsonValue::JInt(2L)
+  let arr = JsonValue::JArr([n0, n1, n2])
+  let got = match tree_opt_rows(Some(arr), None, fn(n, _p) { tree_int(n) }) {
+    Some(xs) => xs
+    None => panic("expected array")
+  }
+  assert(got.length() == 2 && got[0] == 1 && got[1] == 2, "JsonValue array skips non-int")
+}

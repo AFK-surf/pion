@@ -685,7 +685,9 @@ test "derive: #json keys of a FromTree struct fail closed with E_DERIVE_ATTR" {
   }
   dt_expect("a key too long", long(16384), "E_DERIVE_ATTR", "a JSON key of 16384 bytes is too long")
   dt_expect("the longest key", long(16383), "E_DERIVE_NO_PROVIDER", "TreeNode")
-  dt_expect("an enum", "#derive(FromTree)\nenum E {\n  A\n}\n", "E_DERIVE_UNSUPPORTED", "only applies to a `struct`")
+  dt_expect("an enum", "#derive(FromTree)\nenum E {\n  A\n}\n", "E_DERIVE_UNSUPPORTED", "requires `#json(tag =")
+  dt_expect("enum tag only", "#derive(FromTree)\n#json(tag = \"t\")\nenum E {\n  A\n}\n", "E_DERIVE_UNSUPPORTED", "requires `#json(tag =")
+  dt_expect("enum content only", "#derive(FromTree)\n#json(content = \"c\")\nenum E {\n  A\n}\n", "E_DERIVE_ATTR", "`content` without `tag`")
   dt_expect("near miss", "#derive(FromTre)\nstruct S {\n  a : Int\n}\n", "E_DERIVE_UNKNOWN", "did you mean `FromTree`?")
   dt_expect("no provider", h + "struct S {\n  a : Int\n}\n", "E_DERIVE_NO_PROVIDER", "TreeNode")
 }
@@ -735,7 +737,19 @@ test "derive: FromTree says which field types it cannot read" {
     assert_true(str_contains(js, c.1), c.0 + " lacks `" + c.1 + "`: " + js)
   }
   let generic = run("#derive(FromTree)\nstruct S[T] {\n  a : T\n}\n")
-  assert_true(str_contains(generic, "E_DERIVE_UNSUPPORTED") && str_contains(generic, "generic struct `S`"), generic)
+  assert_true(str_contains(generic, "E_DERIVE_UNSUPPORTED") && str_contains(generic, "wrap it in `Option[T]` or `ImmArray[T]`"), generic)
+  // Generic struct with Option[T] and ImmArray[T], generic entry struct, and
+  // adjacently tagged enum all pass; bare enum field and multi-payload variant fail.
+  let bare_enum = run("#derive(FromTree)\n#json(tag = \"t\", content = \"c\")\nenum E {\n  A\n}\n#derive(FromTree)\nstruct S {\n  e : E\n}\n")
+  assert_true(str_contains(bare_enum, "E_DERIVE_UNSUPPORTED") && str_contains(bare_enum, "wrap it in `Option[E]`"), bare_enum)
+  let multi_var = run("#derive(FromTree)\n#json(tag = \"t\", content = \"c\")\nenum E {\n  Pair(Int, Int)\n}\n")
+  assert_true(str_contains(multi_var, "E_DERIVE_UNSUPPORTED") && str_contains(multi_var, "unit or single-payload"), multi_var)
+  let bad_gen = run("struct Raw[T] {\n  a : Option[T]\n}\n#derive(FromTree)\nstruct S {\n  r : Raw[Int]\n}\n")
+  assert_true(str_contains(bad_gen, "E_DERIVE_UNSUPPORTED") && str_contains(bad_gen, "does not derive `FromTree`"), bad_gen)
+  let bad_opt_arg = run("#derive(FromTree)\nstruct Box[T] {\n  a : Option[T]\n}\n#derive(FromTree)\nstruct S {\n  b : Box[Option[Int]]\n}\n")
+  assert_true(str_contains(bad_opt_arg, "E_DERIVE_UNSUPPORTED") && str_contains(bad_opt_arg, "cannot be passed as a type argument"), bad_opt_arg)
+  let bad_arity = run("#derive(FromTree)\nstruct Box[T] {\n  a : Option[T]\n}\n#derive(FromTree)\nstruct S {\n  b : Box[Int, Int]\n}\n")
+  assert_true(str_contains(bad_arity, "E_DERIVE_UNSUPPORTED") && str_contains(bad_arity, "expects 1 type arguments"), bad_arity)
   // A field left out of the tree may have any type.
   let skipped = run("#derive(FromTree)\nstruct S {\n  #json(skip, default = [])\n  a : Array[Int]\n}\n")
   assert_true(!str_contains(skipped, "E_DERIVE_UNSUPPORTED"), skipped)
@@ -771,6 +785,135 @@ test "derive: stubs and .pionsig carry FromTree and entry; its pub structs expor
   assert_true(pkg_exports_internals(dt_pkg(["dl.pionstub"], [kept]), true), kept)
   let priv_one = "import \"json\"\n#derive(FromTree)\nstruct S {\n  a : Int\n}\n"
   assert_true(!pkg_exports_internals(dt_pkg(["lib.pion"], [priv_one]), true), priv_one)
+  // Adjacently tagged enum and generic pub structs carry FromTree in stub/.pionsig and export internals.
+  let esrc = "#derive(FromTree)\n#json(tag = \"t\", content = \"c\", rename_all = \"snake_case\")\npub enum Event {\n  Ping\n  #json(rename = \"msg\")\n  Message(String)\n}\n"
+  let epr = parse_source("ev.pion", esrc)
+  assert_eq(epr.diagnostics.length(), 0)
+  assert_eq(epr.file.derive_count, 1)
+  let estub = emit_file_stub(epr.file)
+  assert_true(str_contains(estub, "#derive(FromTree)\n#json(rename_all = \"snake_case\", tag = \"t\", content = \"c\")\npub enum Event {"), estub)
+  assert_true(str_contains(estub, "#json(rename = \"msg\")\n  Message(String)"), estub)
+  let eagain = parse_source("ev.pion", estub)
+  assert_eq(eagain.diagnostics.length(), 0)
+  assert_eq(emit_file_stub(eagain.file), estub)
+  match epr.file.decls[0] {
+    DEnum(ed) => {
+      let esig = format_enum_sig(ed)
+      assert_true(str_contains(esig, "#derive(FromTree)") && str_contains(esig, "tag = \"t\", content = \"c\""), esig)
+    }
+    _ => assert_true(false, "enum")
+  }
+  assert_true(pkg_exports_internals(dt_pkg(["ev.pion"], ["import \"json\"\n" + esrc]), true), esrc)
+}
+
+///|
+test "derive: FromTree supports generic structs, adjacently tagged enums, and cross-package stubs" {
+  let jsrc =
+    #|pub trait TreeNode {
+    #|  fn is_object(self : Self) -> Bool
+    #|  fn is_array(self : Self) -> Bool
+    #|  fn places(self : Self) -> Int
+    #|  fn keys_unique(self : Self) -> Bool
+    #|  fn has_place(self : Self, i : Int) -> Bool
+    #|  fn key_at(self : Self, i : Int) -> String
+    #|  fn node_at(self : Self, i : Int) -> Self
+    #|  fn child(self : Self, key : String) -> Option[Self]
+    #|  fn as_string(self : Self) -> Option[String]
+    #|  fn as_bool(self : Self) -> Option[Bool]
+    #|  fn as_int64(self : Self) -> Option[Int64]
+    #|  fn as_double(self : Self) -> Option[Double]
+    #|  fn is_same(self : Self, other : Self) -> Bool
+    #|}
+    #|pub fn tree_same[N : TreeNode, T](v : Option[N], prev : Option[(N, T)]) -> Option[T] { None }
+    #|pub fn tree_prev[N, T](prev : Option[(N, T)]) -> (Option[N], Option[T]) { (None, None) }
+    #|pub fn tree_pair[N, T, F](prev : Option[(N, T)], old : Option[F]) -> Option[(N, F)] { None }
+    #|pub fn tree_enum_tag[N : TreeNode](v : Option[N], keys : String, n : Int) -> Option[(FixedArray[Int], String)] { None }
+    #|pub fn tree_places[N : TreeNode](v : Option[N], keys : String, n : Int) -> FixedArray[Int] { FixedArray::make(n, -1) }
+    #|pub fn tree_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[N] { None }
+    #|pub fn tree_object_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[N] { None }
+    #|pub fn tree_string_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[String] { None }
+    #|pub fn tree_bool_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Bool] { None }
+    #|pub fn tree_int_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Int] { None }
+    #|pub fn tree_int64_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Int64] { None }
+    #|pub fn tree_double_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Double] { None }
+    #|pub fn tree_int[N : TreeNode](x : N) -> Option[Int] { None }
+    #|pub fn tree_was[N : TreeNode, F](v : Option[N], at : FixedArray[Int], j : Int, was : Option[N], old : Option[F]) -> Option[(N, F)] { None }
+    #|pub fn tree_still_lacks[N : TreeNode](at : FixedArray[Int], j : Int, was : Option[N], key : String) -> Bool { false }
+    #|pub fn tree_list[T](got : Option[ImmArray[T]], old : Option[ImmArray[T]]) -> ImmArray[T] { ImmArray::new() }
+    #|pub fn tree_items[N : TreeNode, T](v : Option[N], prev : Option[(N, ImmArray[T])], one : (N) -> Option[T]) -> Option[ImmArray[T]] { None }
+    #|pub fn tree_rows[N : TreeNode, T](v : Option[N], prev : Option[(N, ImmArray[T])], one : (N, Option[(N, T)]) -> T) -> Option[ImmArray[T]] { None }
+    #|pub fn tree_opt_rows[N : TreeNode, T](v : Option[N], prev : Option[(N, ImmArray[T])], one : (N, Option[(N, T)]) -> Option[T]) -> Option[ImmArray[T]] { None }
+    #|pub fn tree_entries[N : TreeNode, T](v : Option[N], prev : Option[(N, ImmArray[T])], key : (T) -> String, one : (String, N, Option[(N, T)]) -> Option[T]) -> Option[ImmArray[T]] { None }
+  let jprov = check_source_files_with_imports("json", ["tree.pion"], [jsrc], [], true)
+  assert_eq(jprov.diagnostics.length(), 0)
+  let lib_src =
+    #|import "json"
+    #|#derive(FromTree)
+    #|pub struct Rows[T] {
+    #|  pub items : ImmArray[T]
+    #|}
+    #|#derive(FromTree)
+    #|#json(entry)
+    #|pub struct Fields[T] {
+    #|  pub key : String
+    #|  pub value : T
+    #|}
+    #|#derive(FromTree)
+    #|#json(tag = "t", content = "c")
+    #|pub enum Wrap[T] {
+    #|  Empty
+    #|  One(T)
+    #|  Many(ImmArray[T])
+    #|}
+  let lib = check_source_files_with_imports("lib", ["lib.pion"], [lib_src], [imported_pkg_new("json", jprov.tc)], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let marks = derive_provider_mark_lines(lib.pkg, lib.tc)
+  assert_true(str_contains(marks, "Rows|FromTree=json") && str_contains(marks, "Fields|FromTree=json") && str_contains(marks, "Wrap|FromTree=json"), marks)
+  let lib_stub = emit_pion_stub(lib.pkg)
+  let lib_from_stub = check_source_files_with_imports("lib", ["lib.pionstub"], [lib_stub], [imported_pkg_new("json", jprov.tc)], true)
+  assert_true(lib_from_stub.diagnostics.length() == 0, check_result_to_json(lib_from_stub.diagnostics))
+  let app_src =
+    #|import "json"
+    #|import "lib"
+    #|#derive(FromTree)
+    #|pub struct Item {
+    #|  pub name : String
+    #|  pub count : Int
+    #|}
+    #|#derive(FromTree)
+    #|#json(tag = "kind", content = "data", rename_all = "snake_case")
+    #|pub enum Event {
+    #|  Ping
+    #|  Added(Item)
+    #|  #json(rename = "nums")
+    #|  Numbers(ImmArray[Int])
+    #|  Opt(Option[Int])
+    #|  Nested(Event)
+    #|}
+    #|#derive(FromTree)
+    #|pub struct Doc[A] {
+    #|  pub item_rows : lib::Rows[Item]
+    #|  pub event_rows : lib::Rows[Event]
+    #|  pub int_rows : lib::Rows[Int]
+    #|  pub item_fields : ImmArray[lib::Fields[Item]]
+    #|  pub event_fields : ImmArray[lib::Fields[Event]]
+    #|  pub generic_rows : lib::Rows[A]
+    #|  pub generic_fields : ImmArray[lib::Fields[A]]
+    #|  pub generic_opt : Option[A]
+    #|  pub generic_list : ImmArray[A]
+    #|  pub one_event : Option[Event]
+    #|  pub events : ImmArray[Event]
+    #|  pub wrapped : Option[lib::Wrap[Item]]
+    #|  pub nested_rows : lib::Rows[lib::Rows[Item]]
+    #|}
+  let app = check_source_files_with_imports(
+    "app",
+    ["app.pion"],
+    [app_src],
+    [imported_pkg_new("json", jprov.tc), imported_pkg_new("lib", lib_from_stub.tc)],
+    true,
+  )
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
 }
 
 ///|
