@@ -13,6 +13,7 @@
 # Each positive case runs `pionc check` and `pionc build`; case 1 also drives
 # `pionc check --server` `reload` after editing the external workspace manifest.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:-}"
 if [ -z "$PIONC" ]; then
@@ -27,6 +28,7 @@ esac
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
+e2e_seed_ccver "$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 
 fail() {
@@ -227,7 +229,7 @@ expect_orphan_err orphan_nested "$S4/consumer/app"
 # 5. Git dependency whose checkout is an independent workspace.
 S5="$TMP_DIR/s5"
 write_ext_ws "$S5/ext_repo"
-git -C "$S5/ext_repo" init -q
+git_fixture_init "$S5/ext_repo"
 git -C "$S5/ext_repo" config user.name "pion-test"
 git -C "$S5/ext_repo" config user.email "pion-test@example.com"
 git -C "$S5/ext_repo" add .
@@ -342,7 +344,7 @@ chmod +x "$S7/fakebin/git"
 write_pkg "$S7/lib_repo" a 'pub fn get() -> Int {
   42
 }'
-git -C "$S7/lib_repo" init -q
+git_fixture_init "$S7/lib_repo"
 git -C "$S7/lib_repo" config user.name "pion-test"
 git -C "$S7/lib_repo" config user.email "pion-test@example.com"
 git -C "$S7/lib_repo" add .
@@ -685,9 +687,8 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_ws" "$S8/ws_lib/packages/runner" >"$S8/ws_lib.out" 2>"$S8/ws_lib.trace"
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S8/ws_runner.ssa" -o "$S8/bin_ws" "$S8/ws_lib/packages/runner" >"$S8/ws_lib.out" 2>"$S8/ws_lib.trace"
 [ "$("$S8/bin_ws")" = "v=42" ] || fail "cas_anchor_ws runner: unexpected output"
-PION_CACHE_DIR="$CAS8" "$PIONC" build --emit-ssa "$S8/ws_runner.ssa" "$S8/ws_lib/packages/runner"
 count_cas_objs() {
   find "$CAS8" -type f \( -name '*.o' -o -name '*.sig' -o -name '*.pionsig' \) | sort
 }
@@ -713,16 +714,14 @@ ext_b = { path = "../../../../ws_lib/packages/b" }
 EOF
 cp "$S8/depth1/app/src/main.pion" "$S8/depth3/x/y/app/src/main.pion"
 
-PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_d1" "$S8/depth1/app" >"$S8/d1.out" 2>"$S8/d1.trace"
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S8/d1.ssa" -o "$S8/bin_d1" "$S8/depth1/app" >"$S8/d1.out" 2>"$S8/d1.trace"
 [ "$("$S8/bin_d1")" = "v=42" ] || fail "cas_anchor_ws depth1: unexpected output"
 count_cas_objs > "$S8/cas_after_d1.txt"
 
-PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_d3" "$S8/depth3/x/y/app" >"$S8/d3.out" 2>"$S8/d3.trace"
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S8/d3.ssa" -o "$S8/bin_d3" "$S8/depth3/x/y/app" >"$S8/d3.out" 2>"$S8/d3.trace"
 [ "$("$S8/bin_d3")" = "v=42" ] || fail "cas_anchor_ws depth3: unexpected output"
 count_cas_objs > "$S8/cas_after_d3.txt"
 
-PION_CACHE_DIR="$CAS8" "$PIONC" build --emit-ssa "$S8/d1.ssa" "$S8/depth1/app"
-PION_CACHE_DIR="$CAS8" "$PIONC" build --emit-ssa "$S8/d3.ssa" "$S8/depth3/x/y/app"
 
 python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
@@ -879,20 +878,17 @@ cp "$S8/solo_d1/app/src/main.pion" "$S8/solo_d3/x/y/app/src/main.pion"
 
 CAS_SOLO="$S8/cas_solo"
 mkdir -p "$CAS_SOLO"
-PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin1" "$S8/solo_d1/app" >"$S8/s1.out" 2>"$S8/s1.trace"
+PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S8/solo_d1.ssa" -o "$S8/solo_bin1" "$S8/solo_d1/app" >"$S8/s1.out" 2>"$S8/s1.trace"
 [ "$("$S8/solo_bin1")" = "s=77" ] || fail "cas_anchor_solo depth1: unexpected output"
-PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin2" "$S8/solo_d1_two/app" >"$S8/s2.out" 2>"$S8/s2.trace"
+PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S8/solo_d1_two.ssa" -o "$S8/solo_bin2" "$S8/solo_d1_two/app" >"$S8/s2.out" 2>"$S8/s2.trace"
 [ "$("$S8/solo_bin2")" = "s=77,99" ] || fail "cas_anchor_solo sibling: unexpected output"
 mkdir -p "$S8/solo_d1_back/app/src"
 cp "$S8/solo_d1/app/pion.toml" "$S8/solo_d1_back/app/pion.toml"
 cp "$S8/solo_d1/app/src/main.pion" "$S8/solo_d1_back/app/src/main.pion"
 PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin_back" "$S8/solo_d1_back/app" >"$S8/s2b.out" 2>"$S8/s2b.trace"
 [ "$("$S8/solo_bin_back")" = "s=77" ] || fail "cas_anchor_solo delete-back: unexpected output"
-PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin3" "$S8/solo_d3/x/y/app" >"$S8/s3.out" 2>"$S8/s3.trace"
+PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S8/solo_d3.ssa" -o "$S8/solo_bin3" "$S8/solo_d3/x/y/app" >"$S8/s3.out" 2>"$S8/s3.trace"
 [ "$("$S8/solo_bin3")" = "s=77" ] || fail "cas_anchor_solo depth3: unexpected output"
-PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d1.ssa" "$S8/solo_d1/app"
-PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d1_two.ssa" "$S8/solo_d1_two/app"
-PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d3.ssa" "$S8/solo_d3/x/y/app"
 python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
 s8 = sys.argv[1]
@@ -971,12 +967,10 @@ pub fn main(world : World) -> Int {
 }
 EOF
 cp "$S8/col3a_ab/src/main.pion" "$S8/col3a_ba/src/main.pion"
-PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build -o "$S8/bin_3a_ab" "$S8/col3a_ab"
-PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build -o "$S8/bin_3a_ba" "$S8/col3a_ba"
+PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build --emit-ssa "$S8/col3a_ab.ssa" -o "$S8/bin_3a_ab" "$S8/col3a_ab"
+PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build --emit-ssa "$S8/col3a_ba.ssa" -o "$S8/bin_3a_ba" "$S8/col3a_ba"
 [ "$("$S8/bin_3a_ab")" = "c=6,105" ] || fail "cas_anchor col3a_ab mismatch"
 [ "$("$S8/bin_3a_ba")" = "c=6,105" ] || fail "cas_anchor col3a_ba mismatch"
-PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build --emit-ssa "$S8/col3a_ab.ssa" "$S8/col3a_ab"
-PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build --emit-ssa "$S8/col3a_ba.ssa" "$S8/col3a_ba"
 python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
 s8 = sys.argv[1]
@@ -1026,12 +1020,10 @@ pub fn main(world : World) -> Int {
 }
 EOF
 cp "$S8/col3b_le/src/main.pion" "$S8/col3b_el/src/main.pion"
-PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build -o "$S8/bin_3b_le" "$S8/col3b_le"
-PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build -o "$S8/bin_3b_el" "$S8/col3b_el"
+PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build --emit-ssa "$S8/col3b_le.ssa" -o "$S8/bin_3b_le" "$S8/col3b_le"
+PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build --emit-ssa "$S8/col3b_el.ssa" -o "$S8/bin_3b_el" "$S8/col3b_el"
 [ "$("$S8/bin_3b_le")" = "c=15,6" ] || fail "cas_anchor col3b_le mismatch"
 [ "$("$S8/bin_3b_el")" = "c=15,6" ] || fail "cas_anchor col3b_el mismatch"
-PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build --emit-ssa "$S8/col3b_le.ssa" "$S8/col3b_le"
-PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build --emit-ssa "$S8/col3b_el.ssa" "$S8/col3b_el"
 python3 -S - "$S8" <<'PY'
 import hashlib, os, sys
 s8 = sys.argv[1]
@@ -1340,12 +1332,10 @@ pub fn main(world : World) -> Int {
 }
 EOF
 cp "$S8/sym_deep/ab/src/main.pion" "$S8/sym_deep/ba/src/main.pion"
-PION_CACHE_DIR="$S8/cas_sym" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_sym_ab" "$S8/sym_deep/ab" >"$S8/sym_ab.out" 2>"$S8/sym_ab.trace"
-PION_CACHE_DIR="$S8/cas_sym" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_sym_ba" "$S8/sym_deep/ba" >"$S8/sym_ba.out" 2>"$S8/sym_ba.trace"
+PION_CACHE_DIR="$S8/cas_sym" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S8/sym_ab.ssa" -o "$S8/bin_sym_ab" "$S8/sym_deep/ab" >"$S8/sym_ab.out" 2>"$S8/sym_ab.trace"
+PION_CACHE_DIR="$S8/cas_sym" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S8/sym_ba.ssa" -o "$S8/bin_sym_ba" "$S8/sym_deep/ba" >"$S8/sym_ba.out" 2>"$S8/sym_ba.trace"
 [ "$("$S8/bin_sym_ab")" = "sd=106" ] || fail "cas_anchor sym_ab mismatch"
 [ "$("$S8/bin_sym_ba")" = "sd=106" ] || fail "cas_anchor sym_ba mismatch"
-PION_CACHE_DIR="$S8/cas_sym" "$PIONC" build --emit-ssa "$S8/sym_ab.ssa" "$S8/sym_deep/ab"
-PION_CACHE_DIR="$S8/cas_sym" "$PIONC" build --emit-ssa "$S8/sym_ba.ssa" "$S8/sym_deep/ba"
 
 # Inward symlink view_in/a -> ws_lib/packages/a hits ws_lib CAS.
 mkdir -p "$S8/view_in" "$S8/in_app/src"
@@ -1395,9 +1385,8 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-PION_CACHE_DIR="$S8/cas_nest" "$PIONC" build -o "$S8/bin_nest" "$S8/nest_app"
+PION_CACHE_DIR="$S8/cas_nest" "$PIONC" build --emit-ssa "$S8/nest.ssa" -o "$S8/bin_nest" "$S8/nest_app"
 [ "$("$S8/bin_nest")" = "n=88" ] || fail "cas_anchor nested workspace mismatch"
-PION_CACHE_DIR="$S8/cas_nest" "$PIONC" build --emit-ssa "$S8/nest.ssa" "$S8/nest_app"
 
 python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
@@ -1441,7 +1430,7 @@ pub fn mk(v : Int) -> BTag { BTag::{ v: v + 10 } }
 pub fn get(t : BTag) -> Int { t.v }'
 write_pkg "$S9/git_repo/packages/pkg_a" pkg_a 'import "pkg_b" as b
 pub fn run(x : Int) -> Int { b::get(b::mk(x)) + 1 }' 'pkg_b = { path = "../pkg_b" }'
-git -C "$S9/git_repo" init -q
+git_fixture_init "$S9/git_repo"
 git -C "$S9/git_repo" config user.name "pion-test"
 git -C "$S9/git_repo" config user.email "pion-test@example.com"
 git -C "$S9/git_repo" add .
@@ -1487,12 +1476,10 @@ EOF
 }
 write_app_g9 "$S9/app_r1" "$G9_REV1"
 write_app_g9 "$S9/app_r2" "$G9_REV2"
-g9_run env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build -o "$S9/bin_r1" "$S9/app_r1" >"$S9/r1.out" 2>"$S9/r1.trace"
+g9_run env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S9/r1.ssa" -o "$S9/bin_r1" "$S9/app_r1" >"$S9/r1.out" 2>"$S9/r1.trace"
 [ "$("$S9/bin_r1")" = "g9=16,15" ] || fail "cas_git_rev 9a rev1 output mismatch"
-g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build --emit-ssa "$S9/r1.ssa" "$S9/app_r1"
-g9_run env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build -o "$S9/bin_r2" "$S9/app_r2" >"$S9/r2.out" 2>"$S9/r2.trace"
+g9_run env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S9/r2.ssa" -o "$S9/bin_r2" "$S9/app_r2" >"$S9/r2.out" 2>"$S9/r2.trace"
 [ "$("$S9/bin_r2")" = "g9=17,15" ] || fail "cas_git_rev 9a rev2 output mismatch"
-g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build --emit-ssa "$S9/r2.ssa" "$S9/app_r2"
 "$PIONC" provenance --json "$S9/bin_r2" >"$S9/r2.prov.json"
 
 # 9b. Diamond dual-rev (rev1 + rev2 coexist): distinct canon_ids, runs cleanly, W_DUPLICATE_PACKAGE lists both revs.
@@ -1515,9 +1502,8 @@ pub fn main(world : World) -> Int {
 }
 EOF
 g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" check --json "$S9/diamond" >"$S9/dm.check.json"
-g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build -o "$S9/bin_dm" "$S9/diamond"
+g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build --emit-ssa "$S9/dm.ssa" -o "$S9/bin_dm" "$S9/diamond"
 [ "$("$S9/bin_dm")" = "dm=16,17" ] || fail "cas_git_rev 9b diamond output mismatch"
-g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build --emit-ssa "$S9/dm.ssa" "$S9/diamond"
 
 # 9c. Prod pins rev1 + [dev-dependencies] pins rev2: prod canon_id & CAS key stay byte-identical to prod-only.
 mkdir -p "$S9/prod_only/src" "$S9/prod_dev/src"
@@ -1555,8 +1541,7 @@ test "prod_dev_git_iso" {
 EOF
 CAS9_PD="$S9/cas_pd"
 mkdir -p "$CAS9_PD"
-g9_run env PION_CACHE_DIR="$CAS9_PD" PION_CAS_TRACE=1 "$PIONC" build -o "$S9/bin_pd_only" "$S9/prod_only" >"$S9/pd_only.out" 2>"$S9/pd_only.trace"
-g9_run env PION_CACHE_DIR="$CAS9_PD" "$PIONC" build --emit-ssa "$S9/pd_only.ssa" "$S9/prod_only"
+g9_run env PION_CACHE_DIR="$CAS9_PD" PION_CAS_TRACE=1 "$PIONC" build --emit-ssa "$S9/pd_only.ssa" -o "$S9/bin_pd_only" "$S9/prod_only" >"$S9/pd_only.out" 2>"$S9/pd_only.trace"
 g9_run env PION_CACHE_DIR="$CAS9_PD" PION_CAS_TRACE=1 "$PIONC" test --json "$S9/prod_dev" >"$S9/pd_dev.test.json" 2>"$S9/pd_dev.trace"
 g9_run env PION_CACHE_DIR="$CAS9_PD" "$PIONC" build --emit-ssa "$S9/pd_dev.ssa" "$S9/prod_dev"
 
@@ -1692,7 +1677,7 @@ EOF
 cat > "$KIT_REPO/unrelated/src/lib.pion" <<'EOF'
 pub fn u() -> Int { 0 }
 EOF
-git -C "$KIT_REPO" init -q
+git_fixture_init "$KIT_REPO"
 git -C "$KIT_REPO" config user.email test@example.com
 git -C "$KIT_REPO" config user.name test
 git -C "$KIT_REPO" add .
@@ -1724,7 +1709,7 @@ EOF
 cat > "$UNUSED_REPO/src/lib.pion" <<'EOF'
 pub fn x() -> Int { 0 }
 EOF
-git -C "$UNUSED_REPO" init -q
+git_fixture_init "$UNUSED_REPO"
 git -C "$UNUSED_REPO" config user.email test@example.com
 git -C "$UNUSED_REPO" config user.name test
 git -C "$UNUSED_REPO" add .
@@ -1760,7 +1745,7 @@ import "kit"
 import "kit_extra"
 pub fn use_tok(t : kit::Token) -> Int { kit::token_val(t) + kit_extra::extra_val() }
 EOF
-git -C "$WIDGET_WS_REPO" init -q
+git_fixture_init "$WIDGET_WS_REPO"
 git -C "$WIDGET_WS_REPO" config user.email test@example.com
 git -C "$WIDGET_WS_REPO" config user.name test
 git -C "$WIDGET_WS_REPO" add .
@@ -1783,7 +1768,7 @@ cat > "$WIDGET_DIR_REPO/src/lib.pion" <<'EOF'
 import "kit"
 pub fn use_tok(t : kit::Token) -> Int { kit::token_val(t) }
 EOF
-git -C "$WIDGET_DIR_REPO" init -q
+git_fixture_init "$WIDGET_DIR_REPO"
 git -C "$WIDGET_DIR_REPO" config user.email test@example.com
 git -C "$WIDGET_DIR_REPO" config user.name test
 git -C "$WIDGET_DIR_REPO" add .
@@ -2245,7 +2230,7 @@ EOF
 cat > "$EXT_BR_REPO/extra_pkg/src/lib.pion" <<'EOF'
 pub fn unused() -> Int { 0 }
 EOF
-git -C "$EXT_BR_REPO" init -q
+git_fixture_init "$EXT_BR_REPO"
 git -C "$EXT_BR_REPO" config user.email test@example.com
 git -C "$EXT_BR_REPO" config user.name test
 git -C "$EXT_BR_REPO" add .
@@ -2284,7 +2269,7 @@ EOF
 cat > "$LEAF_REPO/src/lib.pion" <<'EOF'
 pub fn leaf_val() -> Int { 300 }
 EOF
-git -C "$LEAF_REPO" init -q
+git_fixture_init "$LEAF_REPO"
 git -C "$LEAF_REPO" config user.email test@example.com
 git -C "$LEAF_REPO" config user.name test
 git -C "$LEAF_REPO" add .
@@ -2301,7 +2286,7 @@ EOF
 cat > "$PACK_KIT_REPO/pkg/src/lib.pion" <<'EOF'
 pub fn p() -> Int { 10 }
 EOF
-git -C "$PACK_KIT_REPO" init -q
+git_fixture_init "$PACK_KIT_REPO"
 git -C "$PACK_KIT_REPO" config user.email test@example.com
 git -C "$PACK_KIT_REPO" config user.name test
 git -C "$PACK_KIT_REPO" add .
@@ -2424,7 +2409,7 @@ EOF
 cat > "$LEAF_A_REPO/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 111 }
 EOF
-git -C "$LEAF_A_REPO" init -q
+git_fixture_init "$LEAF_A_REPO"
 git -C "$LEAF_A_REPO" config user.email test@example.com
 git -C "$LEAF_A_REPO" config user.name test
 git -C "$LEAF_A_REPO" add .
@@ -2445,7 +2430,7 @@ cat > "$ISOL_REPO/pkg/src/lib.pion" <<'EOF'
 import "leaf_a"
 pub fn p() -> Int { leaf_a::v() }
 EOF
-git -C "$ISOL_REPO" init -q
+git_fixture_init "$ISOL_REPO"
 git -C "$ISOL_REPO" config user.email test@example.com
 git -C "$ISOL_REPO" config user.name test
 git -C "$ISOL_REPO" add .

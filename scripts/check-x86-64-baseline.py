@@ -757,6 +757,100 @@ _NON_SAFE_MNEM_B_RE = re.compile(
 )
 
 
+def _run_parallel(items, fn, max_workers=4):
+    if len(items) <= 1 or max_workers <= 1:
+        return [fn(item) for item in items]
+    n_workers = min(max_workers, len(items))
+    results = [None] * len(items)
+    fatal = []
+    lock = threading.Lock()
+    next_idx = [0]
+
+    def worker():
+        while True:
+            with lock:
+                if fatal or next_idx[0] >= len(items):
+                    return
+                idx = next_idx[0]
+                next_idx[0] += 1
+            try:
+                results[idx] = fn(items[idx])
+            except Exception as exc:
+                with lock:
+                    fatal.append((idx, exc))
+                return
+
+    threads = [threading.Thread(target=worker) for _ in range(n_workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if fatal:
+        raise min(fatal, key=lambda x: x[0])[1]
+    return results
+
+
+def _split_exec_ranges(target_path, ends):
+    """Return disjoint (start, stop) ranges covering all SHF_EXECINSTR sections, or None."""
+    if not ends:
+        return None
+    try:
+        secs = read_elf64_ro_alloc_sections(target_path)
+    except (OSError, RuntimeError):
+        return None
+    exec_secs = [
+        (sn, va, va + sz)
+        for sn, (_st, fl, va, sz, _b) in secs.items()
+        if (fl & 4) and sz > 0
+    ]
+    if not exec_secs:
+        return None
+    exec_secs.sort(key=lambda x: x[1])
+    # Ensure sections do not overlap.
+    for (_, _, e0), (_, s1, _) in zip(exec_secs, exec_secs[1:]):
+        if s1 < e0:
+            return None
+    text_secs = [x for x in exec_secs if x[0] == ".text" and (x[2] - x[1]) > 1_000_000]
+    if len(text_secs) != 1:
+        return None
+    _, t_start, t_end = text_secs[0]
+    spans = sorted(
+        (st, en)
+        for (m, _n, st), en in ends.items()
+        if m is None and en > st and st < t_end and en > t_start
+    )
+    if len(spans) < 4:
+        return None
+    # Collect candidate starts inside .text that no FUNC span strictly straddles.
+    safe_pts = []
+    max_end = t_start
+    for st, en in spans:
+        if t_start < st < t_end and st >= max_end:
+            safe_pts.append(st)
+        if en > max_end:
+            max_end = en
+    if len(safe_pts) < 3:
+        return None
+    cuts = [t_start]
+    for k in (1, 2, 3):
+        target = t_start + (t_end - t_start) * k // 4
+        pt = min(safe_pts, key=lambda x: abs(x - target))
+        if pt > cuts[-1]:
+            cuts.append(pt)
+    if len(cuts) < 3:
+        return None
+    cuts.append(t_end)
+    ranges = []
+    for sn, s0, s1 in exec_secs:
+        if sn == ".text":
+            for a, b in zip(cuts, cuts[1:]):
+                ranges.append((a, b))
+        else:
+            ranges.append((s0, s1))
+    sec_ends = {sn: va + sz for sn, (_st, _fl, va, sz, _b) in secs.items()}
+    return ranges, sec_ends
+
+
 def _check_nsri_disassembly(
     target_path,
     raw,
@@ -765,6 +859,10 @@ def _check_nsri_disassembly(
     jtbl_ranges=None,
     jtbl_fn_ends=None,
     redisassemble_fn=None,
+    check_full_nsri=True,
+    allow_small=False,
+    sec_ends_cache=None,
+    check_nonzero=True,
 ):
     """Fast pass over `objdump -d --no-show-raw-insn` for single ELFs.
 
@@ -772,9 +870,9 @@ def _check_nsri_disassembly(
     raw-byte re-disassembly of the small subset of non-allowlisted / prefixed /
     jump-table / SIMD symbols), or `None` to fall back to full `objdump -d`.
     """
-    if not raw or len(raw) < 65536 or not raw.isascii() or b"\r" in raw:
+    if not raw or (not allow_small and len(raw) < 65536) or not raw.isascii() or b"\r" in raw:
         return None
-    if raw.count(b"\t") != raw.count(b":\t"):
+    if check_full_nsri and raw.count(b"\t") != raw.count(b":\t"):
         return None
 
     hdr_starts = [0] if raw[0] not in (32, 10) else []
@@ -837,7 +935,7 @@ def _check_nsri_disassembly(
         seg_meta.append((kind, val, body_start, seg_end))
 
     errors = []
-    sec_ends = None
+    sec_ends = sec_ends_cache
     for si, (kind, val, body_start, seg_end) in enumerate(seg_meta):
         if kind == "hdr":
             obj_name, fmt = val
@@ -861,11 +959,13 @@ def _check_nsri_disassembly(
 
         if body_start >= seg_end:
             continue
-        body = raw[body_start:seg_end].rstrip(b"\n")
-        if not body:
+        body_end = seg_end
+        while body_end > body_start and raw[body_end - 1] == 10:
+            body_end -= 1
+        if body_end <= body_start:
             continue
-        if b"\t" not in body:
-            if body.strip():
+        if raw.find(b"\t", body_start, body_end) < 0:
+            if raw[body_start:body_end].strip():
                 return None
             continue
 
@@ -878,22 +978,22 @@ def _check_nsri_disassembly(
         last_addr = None
         need_addrs = has_hit or cur_allowed or (n_ranges and cur_section == ".text" and ri < n_ranges)
         if need_addrs:
-            end_pos = len(body)
-            last_line = body
-            while end_pos > 0:
-                prev_nl = body.rfind(b"\n", 0, end_pos)
-                cand = body[prev_nl + 1:end_pos]
-                if cand:
-                    last_line = cand
+            end_pos = body_end
+            last_start = body_start
+            while end_pos > body_start:
+                prev_nl = raw.rfind(b"\n", body_start, end_pos)
+                cand_start = prev_nl + 1 if prev_nl >= body_start else body_start
+                if cand_start < end_pos:
+                    last_start = cand_start
                     break
                 end_pos = prev_nl
-            ft1 = body.find(b":\t")
-            lt1 = last_line.find(b":\t")
+            ft1 = raw.find(b":\t", body_start, body_end)
+            lt1 = raw.find(b":\t", last_start, end_pos)
             if ft1 < 0 or lt1 < 0:
                 return None
             try:
-                first_addr = int(body[:ft1], 16)
-                last_addr = int(last_line[:lt1], 16)
+                first_addr = int(raw[body_start:ft1], 16)
+                last_addr = int(raw[last_start:lt1], 16)
             except ValueError:
                 return None
             if n_ranges and cur_section == ".text" and ri < n_ranges:
@@ -902,14 +1002,14 @@ def _check_nsri_disassembly(
                 if ri < n_ranges and last_addr >= ranges[ri][0]:
                     touches_jtbl = True
 
-        n_ct = body.count(b":\t")
-        n_nl = body.count(b"\n")
-        n_sp = (1 if body[0] == 32 else 0) + body.count(b"\n ")
+        n_ct = raw.count(b":\t", body_start, body_end)
+        n_nl = raw.count(b"\n", body_start, body_end)
+        n_sp = (1 if raw[body_start] == 32 else 0) + raw.count(b"\n ", body_start, body_end)
         clean_shape = (
             n_ct == n_nl + 1
             and n_sp == n_ct
-            and b"\t\n" not in body
-            and not body.endswith(b"\t")
+            and raw.find(b"\t\n", body_start, body_end) < 0
+            and raw[body_end - 1] != 9
         )
         if not clean_shape or has_hit or cur_allowed or touches_jtbl:
             if cur_sym_start is None or not clean_shape:
@@ -955,7 +1055,9 @@ def _check_nsri_disassembly(
             else:
                 merged.append((s_addr, e_addr))
         env = dict(os.environ, LC_ALL="C")
-        for s_addr, e_addr in merged:
+
+        def run_fallback(rng):
+            s_addr, e_addr = rng
             res = subprocess.run(
                 [
                     "objdump", "-d",
@@ -970,7 +1072,7 @@ def _check_nsri_disassembly(
             if res.returncode != 0:
                 detail = res.stderr.decode("utf-8", "replace").strip()
                 raise RuntimeError(f"objdump -d {target_path} failed (exit {res.returncode}): {detail}")
-            r_errs, _, r_cnt = check_disassembly(
+            return check_disassembly(
                 target_path,
                 res.stdout.decode("utf-8", "replace"),
                 ends=ends,
@@ -979,10 +1081,12 @@ def _check_nsri_disassembly(
                 jtbl_fn_ends=jtbl_fn_ends,
                 redisassemble_fn=redisassemble_fn,
             )
+
+        for r_errs, _, r_cnt in _run_parallel(merged, run_fallback, max_workers=4):
             errors.extend(r_errs)
             insn_count += r_cnt
 
-    if insn_count == 0:
+    if check_nonzero and insn_count == 0:
         errors.append(f"{target_path}: objdump disassembled zero instructions")
     return errors, [], insn_count
 
@@ -1000,6 +1104,52 @@ def check_disassembly_file(
     env = dict(os.environ, LC_ALL="C")
     raw = None
     if expected_members is None:
+        split = _split_exec_ranges(target_path, ends)
+        if split is not None:
+            ranges, sec_ends = split
+
+            def run_chunk(rng):
+                s_addr, e_addr = rng
+                res = subprocess.run(
+                    [
+                        "objdump", "-d", "--no-show-raw-insn",
+                        f"--start-address={s_addr:#x}",
+                        f"--stop-address={e_addr:#x}",
+                        target_path,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                if res.returncode != 0:
+                    return None
+                chunk_raw = res.stdout
+                if not chunk_raw or chunk_raw.count(b"\t") != chunk_raw.count(b":\t"):
+                    return None
+                return _check_nsri_disassembly(
+                    target_path,
+                    chunk_raw,
+                    ends=ends,
+                    allowlist_key=allowlist_key,
+                    jtbl_ranges=jtbl_ranges,
+                    jtbl_fn_ends=jtbl_fn_ends,
+                    redisassemble_fn=redisassemble_fn,
+                    check_full_nsri=False,
+                    allow_small=True,
+                    sec_ends_cache=sec_ends,
+                    check_nonzero=False,
+                )
+
+            chunk_results = _run_parallel(ranges, run_chunk, max_workers=4)
+            if all(r is not None for r in chunk_results):
+                all_errs = []
+                total_cnt = 0
+                for c_errs, _, c_cnt in chunk_results:
+                    all_errs.extend(c_errs)
+                    total_cnt += c_cnt
+                if total_cnt == 0:
+                    all_errs.append(f"{target_path}: objdump disassembled zero instructions")
+                return all_errs, [], total_cnt
         res = subprocess.run(
             ["objdump", "-d", "--no-show-raw-insn", target_path],
             stdout=subprocess.PIPE,
@@ -1019,6 +1169,7 @@ def check_disassembly_file(
                 jtbl_ranges=jtbl_ranges,
                 jtbl_fn_ends=jtbl_fn_ends,
                 redisassemble_fn=redisassemble_fn,
+                check_full_nsri=False,
             )
             if fast_res is not None:
                 return fast_res

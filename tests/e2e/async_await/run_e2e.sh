@@ -23,6 +23,7 @@
 # Native dev / `--release`, Wasm32 dev / `--release`, a 1 MB stack, and ASan + LSan
 # (nothing leaks, nothing is used after it is freed).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -35,6 +36,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
+e2e_seed_ccver "$PION_CACHE_DIR"
 
 fail() {
   echo "FAIL: async_await $*" >&2
@@ -83,6 +85,7 @@ for MODE in dev release; do
       check_out "$APP" "ASan/LSan $MODE" "$OUT"
     fi
   done
+  e2e_seed_ccver "$TMP_DIR/cas_canon_$MODE"
   PION_CACHE_DIR="$TMP_DIR/cas_canon_$MODE" PION_VERIFY_MONO_CANON=1 "$PIONC" build $FLAG -o "$TMP_DIR/canon" "$DIR/gen_app" \
     || fail "gen_app $MODE: instances that share code differ"
   "$PIONC" build $FLAG -o "$TMP_DIR/twice" "$DIR/twice"
@@ -104,15 +107,16 @@ for MODE in dev release; do
     mkdir -p "$W/src"
     for PKG in $SET; do cp -R "$DIR/$PKG" "$W/src/$PKG"; done
     export PION_CACHE_DIR="$W/used"
+    e2e_seed_ccver "$W/used"
     "$PIONC" build $FLAG -o "$W/first" "$W/src/$APP"
     for PKG in $SET; do
       FILE="$W/src/$PKG/src/lib.pion"
       [ -f "$FILE" ] || FILE="$W/src/$PKG/src/main.pion"
       printf '\nfn edited(a : Int) -> Int { a * 3 }\n\npub fn edited_use(a : Int) -> Int { edited(a) + edited(a + 1) }\n' >> "$FILE"
-      "$PIONC" build $FLAG -o "$W/warm" "$W/src/$APP" || fail "$APP $MODE: $PKG edited, used cache: no build"
+      "$PIONC" build $FLAG --emit-ssa "$W/warm.ssa" -o "$W/warm" "$W/src/$APP" || fail "$APP $MODE: $PKG edited, used cache: no build"
       "$W/warm" > "$OUT" || fail "$APP $MODE: $PKG edited, used cache: exits with $?"
       check_out "$APP" "$MODE, $PKG edited" "$OUT"
-      "$PIONC" build $FLAG --emit-ssa "$W/warm.ssa" "$W/src/$APP"
+      e2e_seed_ccver "$W/empty_$PKG"
       PION_CACHE_DIR="$W/empty_$PKG" "$PIONC" build $FLAG --emit-ssa "$W/cold.ssa" "$W/src/$APP"
       cmp "$W/warm.ssa" "$W/cold.ssa" || fail "$APP $MODE: $PKG edited: a used cache and an empty one give different programs"
     done
