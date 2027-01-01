@@ -1071,6 +1071,11 @@ bench "bench name" {
     `E::read_tree_list` returns `None` when `v` is not an array and skips elements whose `read_tree` returns `None` while preserving structural sharing with `prev`.
     A generic `#derive(FromTree)` type `G[A, ...]` takes one reader callback per type parameter after `prev`: `(Option[N], Option[(N, A)]) -> Option[A]`;
     a `#derive(FromTree)` struct or enum holding a field or payload `G[Concrete]` supplies those callbacks automatically.
+    Hand-written static `T::read_tree` and `T::read_tree_opt` methods (in the same package, or `pub fn` in an imported package) interoperate directly with `#derive(FromTree)`, including generic types taking either `0` reader callbacks (`(v, prev)`) or one callback per type parameter (`(v, prev, r0, ...)`).
+    Custom types receive `v` without an `is_object()` pre-check, so they may decode JSON arrays or scalars.
+    In optional positions (`Option[T]`, a field with `#json(default = ...)`, an enum payload, a `#json(entry)` value, or a generic reader callback), `T::read_tree_opt` is called directly when present, falling back to `match v { Some(y) => Some(T::read_tree(Some(y), prev[, ...])); None => None }`.
+    A non-`Option` struct field without `#json(default = ...)` calls `T::read_tree` directly (or reports `E_DERIVE_UNSUPPORTED` when only `T::read_tree_opt` exists);
+    a generic custom type with `0` reader callbacks skips recursive validation of its type arguments, while one taking `k == n_tparams` callbacks validates them like a generic `#derive(FromTree)` type (and any other callback count is `E_DERIVE_UNSUPPORTED`).
     `v` is the node to read (`None`: none there), `prev` the node an earlier call read together with what that call returned.
     Reading a struct never fails: a value that cannot be read becomes a default, by these rules.
     - **Field types**: `String`, `Bool`, `Int`, `Int64`, `Double`, another `#derive(FromTree)` struct (generic or not), `Option[E]` for a `#derive(FromTree)` enum `E`, `ImmArray[_]` of scalars, `#derive(FromTree)` structs/enums, or type parameters, and `Option[_]` of any of these (or of a type parameter `A`).

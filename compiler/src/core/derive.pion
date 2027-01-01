@@ -1894,11 +1894,74 @@ fn dv_show_enum(c : DvCtx, ed : EnumDecl) -> Unit {
 // rows are an array or an object (`#json(entry)`).
 
 ///|
-/// Kind of a `#derive(FromTree)` type during expansion:
-/// `0` = unknown/non-FromTree, `1` = struct, `2` = enum, `3` = `#json(entry)` struct.
+/// Kind of a `#derive(FromTree)` or custom `read_tree*` type during expansion:
+/// `0` = unknown/non-FromTree, `1` = struct, `2` = enum,
+/// `3` = `#json(entry)` struct, `4` = type with hand-written static
+/// `read_tree` and/or `read_tree_opt`.
 struct DvTreeTarget {
   kind : Int
   n_tparams : Int
+  /// Callback counts (`params.length() - 2`) for hand-written `read_tree` and
+  /// `read_tree_opt` when `kind == 4`; `-1` when that method is absent.
+  rt_cbs : Int
+  rto_cbs : Int
+}
+
+///|
+fn dv_tree_no_target() -> DvTreeTarget {
+  DvTreeTarget::{ kind: 0, n_tparams: 0, rt_cbs: -1, rto_cbs: -1 }
+}
+
+///|
+/// Callback count (`params.length() - 2`) of a hand-written static
+/// `read_tree` / `read_tree_opt` method, or `-1` if unusable.
+fn dv_tree_custom_cbs(fd : FnDecl, need_pub : Bool) -> Int {
+  if (need_pub && !fd.is_pub) || fd.is_unsafe || fn_has_self(fd) || fd.params.length() < 2 {
+    return -1
+  }
+  fd.params.length() - 2
+}
+
+///|
+/// Selected method name and callback count for a `kind == 4` target.
+fn dv_tree_custom_cb_count(target : DvTreeTarget, prefer_opt : Bool) -> (String, Int) {
+  if prefer_opt && target.rto_cbs >= 0 {
+    ("read_tree_opt", target.rto_cbs)
+  } else if target.rt_cbs >= 0 {
+    ("read_tree", target.rt_cbs)
+  } else {
+    ("read_tree_opt", target.rto_cbs)
+  }
+}
+
+///|
+fn dv_tree_custom_target(tc : TypeChecker, bare : String) -> DvTreeTarget {
+  let n_tp_opt = match tc.structs.get(bare) {
+    Some(si) => Some(si.decl.type_params.length())
+    None =>
+    match tc.enums.get(bare) {
+      Some(ei) => Some(ei.decl.type_params.length())
+      None => None
+    }
+  }
+  match n_tp_opt {
+    Some(n_tp) => {
+      let rt_cbs = match tc.methods.get(bare + "::read_tree") {
+        Some(info) => dv_tree_custom_cbs(info.decl, true)
+        None => -1
+      }
+      let rto_cbs = match tc.methods.get(bare + "::read_tree_opt") {
+        Some(info) => dv_tree_custom_cbs(info.decl, true)
+        None => -1
+      }
+      if rt_cbs >= 0 || rto_cbs >= 0 {
+        DvTreeTarget::{ kind: 4, n_tparams: n_tp, rt_cbs, rto_cbs }
+      } else {
+        dv_tree_no_target()
+      }
+    }
+    None => dv_tree_no_target()
+  }
 }
 
 ///|
@@ -1951,7 +2014,7 @@ fn dv_tree_tparam_idx(tps : Array[String], t : TypeExpr) -> Int {
 fn dv_tree_target(c : DvCtx, name : String) -> DvTreeTarget {
   let (prefix, bare) = qual_pair(name)
   if prefix.length() == 0 {
-    return c.tree_types.get(bare).unwrap_or(DvTreeTarget::{ kind: 0, n_tparams: 0 })
+    return c.tree_types.get(bare).unwrap_or(dv_tree_no_target())
   }
   let ip_opt = if starts_with_str(prefix, "@canon:") {
     lookup_imported_pkg_transitive(c.tc, slice_str(prefix, 7, prefix.length()))
@@ -1973,16 +2036,16 @@ fn dv_tree_target(c : DvCtx, name : String) -> DvTreeTarget {
           Some(a) => a.entry
           None => false
         }
-        DvTreeTarget::{ kind: if is_entry { 3 } else { 1 }, n_tparams: si.decl.type_params.length() }
+        DvTreeTarget::{ kind: if is_entry { 3 } else { 1 }, n_tparams: si.decl.type_params.length(), rt_cbs: -1, rto_cbs: -1 }
       }
       _ =>
       match ip.tc.enums.get(bare) {
         Some(ei) if ei.decl.derive_tree =>
-        DvTreeTarget::{ kind: 2, n_tparams: ei.decl.type_params.length() }
-        _ => DvTreeTarget::{ kind: 0, n_tparams: 0 }
+        DvTreeTarget::{ kind: 2, n_tparams: ei.decl.type_params.length(), rt_cbs: -1, rto_cbs: -1 }
+        _ => dv_tree_custom_target(ip.tc, bare)
       }
     }
-    None => DvTreeTarget::{ kind: 0, n_tparams: 0 }
+    None => dv_tree_no_target()
   }
 }
 
@@ -1991,14 +2054,15 @@ fn dv_tree_needs_obj(c : DvCtx, t : TypeExpr) -> Bool {
   if dv_tree_scalar_in(t, c.tparams) || dv_tree_tparam_idx(c.tparams, t) >= 0 || dv_container(t).0 == "ImmArray" {
     return false
   }
-  dv_tree_target(c, dv_ty_name(t)).kind != 2
+  dv_tree_target(c, dv_ty_name(t)).kind == 1
 }
 
 ///|
 /// Field / payload types `#derive(FromTree)` cannot read, with the reason; `""`
 /// when supported. `allow_bare_tp` is true where a `None` result is valid
 /// (`Option[_]`, `ImmArray[_]`, `#json(entry)` value, enum payload, generic arg).
-fn dv_tree_unsupported(c : DvCtx, t : TypeExpr, allow_bare_tp : Bool) -> String {
+/// `has_default` allows a bare `kind == 4` field with only `read_tree_opt`.
+fn dv_tree_unsupported(c : DvCtx, t : TypeExpr, allow_bare_tp : Bool, has_default : Bool) -> String {
   if dv_tree_tparam_idx(c.tparams, t) >= 0 {
     return if allow_bare_tp {
       ""
@@ -2013,14 +2077,14 @@ fn dv_tree_unsupported(c : DvCtx, t : TypeExpr, allow_bare_tp : Bool) -> String 
       return if p_type_expr_is_option(args[0]) {
         "a missing value and an unreadable one are both `None`: use one `Option[_]`"
       } else {
-        dv_tree_unsupported(c, args[0], true)
+        dv_tree_unsupported(c, args[0], true, false)
       }
     }
     "ImmArray" => {
       return if dv_container(args[0]).0 != "" {
         "the elements of a list are scalars, `#derive(FromTree)` structs/enums or type parameters: put the inner value into a struct"
       } else {
-        dv_tree_unsupported(c, args[0], true)
+        dv_tree_unsupported(c, args[0], true, false)
       }
     }
     "Array" | "FixedArray" => return shared + ": use `ImmArray[_]`"
@@ -2039,25 +2103,51 @@ fn dv_tree_unsupported(c : DvCtx, t : TypeExpr, allow_bare_tp : Bool) -> String 
     } else if targs.length() > 0 {
       let target = dv_tree_target(c, n)
       if target.kind == 0 {
-        "generic type `" + n + "` does not derive `FromTree`: add `#derive(FromTree)` to `" + n + "`"
+        return "generic type `" + n + "` does not derive `FromTree`: add `#derive(FromTree)` to `" + n + "`"
       } else if target.n_tparams != targs.length() {
-        "`" + n + "` expects " + target.n_tparams.to_string() + " type arguments"
-      } else {
-        for a in targs {
-          if p_type_expr_is_option(a) {
-            return "`Option[_]` cannot be passed as a type argument to `#derive(FromTree)` type `" + n + "`"
-          }
-          let r = dv_tree_unsupported(c, a, true)
-          if r.length() > 0 {
-            return r
+        return "`" + n + "` expects " + target.n_tparams.to_string() + " type arguments"
+      } else if target.kind == 4 {
+        let prefer_opt = allow_bare_tp || has_default
+        if !prefer_opt && target.rt_cbs < 0 {
+          return "`" + n + "` defines `read_tree_opt` without `read_tree`, so it cannot be read directly into a non-`Option` field: wrap it in `Option[" + type_expr_to_string(t) + "]` or add `#json(default = ...)`"
+        }
+        let (mname, cbs) = dv_tree_custom_cb_count(target, prefer_opt)
+        if cbs == 0 {
+          return ""
+        }
+        if cbs != targs.length() {
+          return "`" + n + "::" + mname + "` takes " + cbs.to_string() + " reader callbacks, expected 0 or " + targs.length().to_string()
+        }
+      }
+      for a in targs {
+        if p_type_expr_is_option(a) {
+          return "`Option[_]` cannot be passed as a type argument to `#derive(FromTree)` type `" + n + "`"
+        }
+        let r = dv_tree_unsupported(c, a, true, false)
+        if r.length() > 0 {
+          return r
+        }
+      }
+      ""
+    } else {
+      let target = dv_tree_target(c, n)
+      if !allow_bare_tp && target.kind == 2 {
+        "an enum cannot be read directly into a non-`Option` field because unknown tags return `None`: wrap it in `Option[" + n + "]`"
+      } else if target.kind == 4 {
+        let prefer_opt = allow_bare_tp || has_default
+        if !prefer_opt && target.rt_cbs < 0 {
+          "`" + n + "` defines `read_tree_opt` without `read_tree`, so it cannot be read directly into a non-`Option` field: wrap it in `Option[" + n + "]` or add `#json(default = ...)`"
+        } else {
+          let (mname, cbs) = dv_tree_custom_cb_count(target, prefer_opt)
+          if cbs != 0 {
+            "`" + n + "::" + mname + "` takes " + cbs.to_string() + " reader callbacks, expected 0"
+          } else {
+            ""
           }
         }
+      } else {
         ""
       }
-    } else if !allow_bare_tp && dv_tree_target(c, n).kind == 2 {
-      "an enum cannot be read directly into a non-`Option` field because unknown tags return `None`: wrap it in `Option[" + n + "]`"
-    } else {
-      ""
     }
     TyMissing(_) => ""
     _ => "a function or `dyn` value cannot be read from a tree"
@@ -2079,13 +2169,14 @@ fn dv_tree_check(c : DvCtx, sd : StructDecl) -> Bool {
   let mut fi = 0
   for f in sd.fields {
     let allow_bare = is_entry && fi == 1
+    let has_default = dv_field_default(f) is Some(_)
     fi = fi + 1
     let (why, fix) = if f.is_mut {
       ("it is `mut`, and the last value and the next one share what did not change", "remove `mut`")
     } else if dv_field_skip(f) {
       ("", "")
     } else {
-      let w = dv_tree_unsupported(c, f.ty, allow_bare)
+      let w = dv_tree_unsupported(c, f.ty, allow_bare, has_default)
       (w, w)
     }
     if why.length() > 0 {
@@ -2114,7 +2205,7 @@ fn dv_tree_enum_check(c : DvCtx, ed : EnumDecl) -> Bool {
       ok = false
       dv_tree_err(c, v.span, "variant `" + v.name + "` of `" + ed.name + "` has " + v.fields.length().to_string() + " payloads; `#derive(FromTree)` supports unit or single-payload variants", "`" + v.name + "(...)`", "wrap the payloads in a `#derive(FromTree)` struct")
     } else if v.fields.length() == 1 {
-      let why = dv_tree_unsupported(c, v.fields[0], true)
+      let why = dv_tree_unsupported(c, v.fields[0], true, false)
       if why.length() > 0 {
         ok = false
         dv_tree_err(c, type_expr_span(v.fields[0]), "`#derive(FromTree)` on `" + ed.name + "` cannot read variant `" + v.name + "`: " + why, "`" + type_expr_to_string(v.fields[0]) + "`", why)
@@ -2204,16 +2295,25 @@ fn dv_tree_cbs(c : DvCtx, args : Array[TypeExpr]) -> Array[Expr] {
 }
 
 ///|
-/// Appends `[x, pair]` and callbacks for `targs` to a `read_tree*` call.
-fn dv_tree_call(c : DvCtx, name : String, m : String, x : Expr, pair : Expr, targs : Array[TypeExpr]) -> Expr {
+/// Appends `[x, pair]` and callbacks for `targs` to a `read_tree*` call
+/// when `with_cbs` is true.
+fn dv_tree_call_ex(c : DvCtx, name : String, m : String, x : Expr, pair : Expr, targs : Array[TypeExpr], with_cbs : Bool) -> Expr {
   let args : Array[Expr] = [x, pair]
-  args.extend(dv_tree_cbs(c, targs))
+  if with_cbs {
+    args.extend(dv_tree_cbs(c, targs))
+  }
   dv_path(c, name, m, args)
 }
 
 ///|
+/// Appends `[x, pair]` and callbacks for `targs` to a `read_tree*` call.
+fn dv_tree_call(c : DvCtx, name : String, m : String, x : Expr, pair : Expr, targs : Array[TypeExpr]) -> Expr {
+  dv_tree_call_ex(c, name, m, x, pair, targs, true)
+}
+
+///|
 /// The node `x` (`Option[d__N]`) read as `Option[t]`. When `check_obj` is true,
-/// struct targets reject non-object nodes with `None`.
+/// derived struct targets reject non-object nodes with `None`.
 fn dv_tree_read_opt(c : DvCtx, t : TypeExpr, x : Expr, pair : Expr, check_obj : Bool) -> Expr {
   if dv_tree_scalar_in(t, c.tparams) {
     let o = dv_local(c, "y")
@@ -2241,12 +2341,21 @@ fn dv_tree_read_opt(c : DvCtx, t : TypeExpr, x : Expr, pair : Expr, check_obj : 
     return dv_tree_call(c, dv_ty_name(elem), "read_tree_list", x, pair, dv_container(elem).1)
   }
   let name = dv_ty_name(t)
-  if dv_tree_target(c, name).kind == 2 {
+  let target = dv_tree_target(c, name)
+  if target.kind == 2 {
     return dv_tree_call(c, name, "read_tree", x, pair, targs)
+  }
+  if target.kind == 4 {
+    if target.rto_cbs >= 0 {
+      return dv_tree_call_ex(c, name, "read_tree_opt", x, pair, targs, target.rto_cbs > 0)
+    }
+    let o = dv_local(c, "y")
+    let call = dv_tree_some(c, dv_tree_call_ex(c, name, "read_tree", dv_tree_some(c, dv_id(c, o)), pair, targs, target.rt_cbs > 0))
+    return dv_tree_match_v(c, x, o, call, dv_id(c, "None"))
   }
   let o = dv_local(c, "y")
   let call = dv_tree_some(c, dv_tree_call(c, name, "read_tree", dv_tree_some(c, dv_id(c, o)), pair, targs))
-  let body = if check_obj {
+  let body = if check_obj && dv_tree_needs_obj(c, t) {
     dv_if(c, dv_m(c, dv_id(c, o), "is_object", []), [dv_x(c, call)], Some(dv_id(c, "None")))
   } else {
     call
@@ -2472,7 +2581,12 @@ fn dv_tree_field(c : DvCtx, sd : StructDecl, f : FieldDecl, j : Int, at : String
           let y = dv_local(c, "y")
           dv_tree_match_v(c, read(), y, dv_id(c, y), z)
         }
-        None => or_last(dv_tree_call(c, dv_ty_name(t), "read_tree", dv_tree_at(c, "tree_at", at, j), pair(), dv_container(t).1))
+        None => {
+          let name = dv_ty_name(t)
+          let target = dv_tree_target(c, name)
+          let with_cbs = !(target.kind == 4 && target.rt_cbs == 0)
+          or_last(dv_tree_call_ex(c, name, "read_tree", dv_tree_at(c, "tree_at", at, j), pair(), dv_container(t).1, with_cbs))
+        }
       }
     }
   }
@@ -3388,17 +3502,21 @@ fn dv_as_if(c : DvCtx, d : Decl) -> Decl {
 fn tc_expand_derives(tc : TypeChecker, pkg : Package, lost_types : Map[String, Bool]) -> Unit {
   let tree_types : Map[String, DvTreeTarget] = Map([])
   let mut any_derive = false
+  let mut any_tree_derive = false
   for f in pkg.files {
     if f.derive_count > 0 {
       any_derive = true
       for d in f.decls {
         match d {
           DStruct(sd) if sd.derive_tree && !type_decl_lost(lost_types, sd.span) => {
+            any_tree_derive = true
             let is_entry = sd.json is Some(a) && a.entry
-            tree_types.set(sd.name, DvTreeTarget::{ kind: if is_entry { 3 } else { 1 }, n_tparams: sd.type_params.length() })
+            tree_types.set(sd.name, DvTreeTarget::{ kind: if is_entry { 3 } else { 1 }, n_tparams: sd.type_params.length(), rt_cbs: -1, rto_cbs: -1 })
           }
-          DEnum(ed) if ed.derive_tree && !type_decl_lost(lost_types, ed.span) =>
-            tree_types.set(ed.name, DvTreeTarget::{ kind: 2, n_tparams: ed.type_params.length() })
+          DEnum(ed) if ed.derive_tree && !type_decl_lost(lost_types, ed.span) => {
+            any_tree_derive = true
+            tree_types.set(ed.name, DvTreeTarget::{ kind: 2, n_tparams: ed.type_params.length(), rt_cbs: -1, rto_cbs: -1 })
+          }
           _ => ()
         }
       }
@@ -3406,6 +3524,51 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package, lost_types : Map[String, B
   }
   if !any_derive {
     return
+  }
+  if any_tree_derive {
+    let local_tparams : Map[String, Int] = Map([])
+    let local_custom_rt : Map[String, Int] = Map([])
+    let local_custom_rto : Map[String, Int] = Map([])
+    let local_custom_names : Array[String] = []
+    for f in pkg.files {
+      for d in f.decls {
+        match d {
+          DStruct(sd) if !sd.derive_tree && !type_decl_lost(lost_types, sd.span) =>
+          local_tparams.set(sd.name, sd.type_params.length())
+          DEnum(ed) if !ed.derive_tree && !type_decl_lost(lost_types, ed.span) =>
+          local_tparams.set(ed.name, ed.type_params.length())
+          DFn(fd) if fd.receiver_type.length() > 0 && (fd.name == "read_tree" || fd.name == "read_tree_opt") => {
+            let cbs = dv_tree_custom_cbs(fd, false)
+            if cbs >= 0 {
+              if fd.name == "read_tree" {
+                if !local_custom_rt.contains(fd.receiver_type) {
+                  local_custom_rt.set(fd.receiver_type, cbs)
+                  local_custom_names.push(fd.receiver_type)
+                }
+              } else if !local_custom_rto.contains(fd.receiver_type) {
+                local_custom_rto.set(fd.receiver_type, cbs)
+                local_custom_names.push(fd.receiver_type)
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    for name in local_custom_names {
+      if !tree_types.contains(name) {
+        match local_tparams.get(name) {
+          Some(n_tp) =>
+          tree_types.set(name, DvTreeTarget::{
+            kind: 4,
+            n_tparams: n_tp,
+            rt_cbs: local_custom_rt.get(name).unwrap_or(-1),
+            rto_cbs: local_custom_rto.get(name).unwrap_or(-1),
+          })
+          None => ()
+        }
+      }
+    }
   }
   for f in pkg.files {
     if f.derive_count == 0 {
@@ -3669,7 +3832,7 @@ fn dv_err(tc : TypeChecker, span : Span, code : String, message : String, expect
   } else if message.contains("to_tree") {
     fx = "the field's type needs `to_tree`: add `#derive(ToTree)` to its declaration or implement `to_tree[B : TreeBuild](self : Self) -> B` for it"
   } else if message.contains("read_tree") {
-    fx = "a struct read from a tree needs `#derive(FromTree)` on its declaration; a `#json(entry)` struct is only read as the rows of an `ImmArray[_]` field"
+    fx = "a type read from a tree needs `#derive(FromTree)` or a hand-written static `read_tree` / `read_tree_opt` method on its declaration; a `#json(entry)` struct is only read as the rows of an `ImmArray[_]` field"
   } else if message.contains("`show`") {
     fx = "the field's type needs `Show`: add `#derive(Show)` to its declaration or implement `Show` for it"
   }
