@@ -3530,3 +3530,265 @@ test "reach: vmap and >=63-slot/wide ops-freeze consts detach soundly and fail c
     assert_true(fp.init_order_fp != ssa_empty.init_order_fp, "bad ro freeze must fail closed: " + rb.0)
   }
 }
+
+///|
+test "reach: weak vmap_ops and ops_slots stay weak-closed across multi-unit and reversed orders" {
+  // 1. Linkage matrix: multi_pkg & unit_mode emit weak ops tables and helpers;
+  //    single-package native and Wasm32 keep local definitions.
+  let mut big_fields = StringBuilder()
+  let mut big_init = StringBuilder()
+  let mut fi = 0
+  while fi < 64 {
+    let fns = fi.to_string()
+    big_fields.write_string("  pub f"); big_fields.write_string(fns); big_fields.write_string(" : String\n")
+    big_init.write_string("f"); big_init.write_string(fns); big_init.write_string(": \"x\", ")
+    fi = fi + 1
+  }
+  let shared_src =
+    "pub struct Obj { pub x : Int }\n" +
+    "pub struct Big64 {\n" + big_fields.to_string() + "}\n" +
+    "pub let TOP_MAP : Map[Int, Obj] = Map::new()\n" +
+    "pub fn use_map(k : Int) -> Int {\n" +
+    "  let m : Map[Int, Obj] = Map::new()\n" +
+    "  m.set(k, Obj::{ x: k + 1 })\n" +
+    "  match m.get(k) { Some(o) => o.x; None => 0 }\n" +
+    "}\n" +
+    "pub fn[T] gen_big(x : T) -> Int {\n" +
+    "  let _ = x\n" +
+    "  let _m : Mutex[Big64] = Mutex::new(Big64::{ " + big_init.to_string() + "})\n" +
+    "  1\n" +
+    "}\n" +
+    "pub fn call_big() -> Int { gen_big(Obj::{ x: 1 }) }\n" +
+    "pub fn unrelated(x : Int) -> Int { x + 1 }\n"
+  let cr_single = check_source_files_full("wk_s", ["main.pion"], [shared_src + "pub fn main() -> Int { use_map(1) + call_big() + TOP_MAP.length() }\n"])
+  assert_true(cr_single.diagnostics.length() == 0, check_result_to_json(cr_single.diagnostics))
+  let s_single = emit_qbe_package_with_tc(cr_single.pkg, cr_single.tc, false).ssa
+  assert_true(s_single.contains("\ndata $pion_vmap_ops_"), "single-pkg vmap_ops must stay local")
+  assert_true(!s_single.contains("weak data $pion_vmap_ops_"), "single-pkg must not emit weak vmap_ops")
+  assert_true(s_single.contains("\ndata $pion_ops_slots_") && !s_single.contains("weak data $pion_ops_slots_"), "single-pkg ops_slots must stay local")
+  assert_true(s_single.contains("\nfunction $pion_drop_slots_") && s_single.contains("\nfunction $pion_freeze_slots_"), "single-pkg slot helpers must stay local")
+
+  let cr_mp = check_source_files_with_imports("wk_mp", ["main.pion"], [shared_src + "pub fn main() -> Int { use_map(1) + call_big() + TOP_MAP.length() }\n"], [], true)
+  assert_true(cr_mp.diagnostics.length() == 0, check_result_to_json(cr_mp.diagnostics))
+  let s_mp = emit_qbe_package_multi(cr_mp.pkg, cr_mp.tc, false, true, []).ssa
+  assert_true(s_mp.contains("weak data $pion_vmap_ops_"), "multi-pkg vmap_ops must be weak")
+  assert_true(!s_mp.contains("\ndata $pion_vmap_ops_"), "multi-pkg must not emit local vmap_ops")
+  assert_true(s_mp.contains("weak function $pion_drop_slots_") && s_mp.contains("weak function $pion_freeze_slots_") && s_mp.contains("weak data $pion_ops_slots_"), "multi-pkg slot ops/helpers must be weak")
+  assert_true(!s_mp.contains("\nfunction $pion_drop_slots_") && !s_mp.contains("\nfunction $pion_freeze_slots_") && !s_mp.contains("\ndata $pion_ops_slots_"), "multi-pkg must not emit local slot ops/helpers")
+
+  let s_wasm = emit_qbe_package_multi_for_target(cr_mp.pkg, cr_mp.tc, false, true, [], true).ssa
+  assert_true(!s_wasm.contains("weak data $pion_vmap_ops_") && !s_wasm.contains("weak function $pion_drop_slots_"), "wasm32 must not emit weak ops/helpers")
+
+  let unit_prep = match cli_prepare_qbe_units("wk_u", ["u0.pion"], [shared_src + "pub fn main() -> Int { use_map(1) + call_big() + TOP_MAP.length() }\n"]) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let s_unit = emit_qbe_unit(unit_prep, 0, false)
+  assert_true(s_unit.contains("weak data $pion_vmap_ops_") && s_unit.contains("weak data $pion_ops_slots_"), "unit_mode must emit weak ops tables")
+
+  // 2. Positive: compiled multi-unit graph with 1 unit vs 14 units vs reversed unit order
+  //    produces byte-identical pure_inits_fp, init_order_fp, and all test_fps, passing verify_weak.
+  let cr_t = check_source_files_with_imports(
+    "wk_t",
+    ["main.pion"],
+    [shared_src +
+      "test \"t_map\" { assert(use_map(1) == 2, \"ok\") }\n" +
+      "test \"t_big\" { assert(call_big() == 1, \"ok\") }\n" +
+      "test \"t_top\" { assert(TOP_MAP.length() == 0, \"ok\") }\n" +
+      "test \"t_unrel\" { assert(unrelated(1) == 2, \"ok\") }\n"],
+    [],
+    true,
+  )
+  assert_true(cr_t.diagnostics.length() == 0, check_result_to_json(cr_t.diagnostics))
+  let qt = emit_qbe_test_package(cr_t.pkg, cr_t.tc, [])
+  let tu = reach_scan_ssa(qt.ssa, "kt")
+  let mut synth_only_sb = StringBuilder()
+  let mut want_keep = false
+  for ln in qt.ssa.split("\n") {
+    if ln.starts_with("weak function ") || ln.starts_with("weak data ") || ln.starts_with("weak section ") {
+      synth_only_sb.write_string(ln); synth_only_sb.write_char('\n'); want_keep = !ln.contains(" = ")
+    } else if want_keep {
+      synth_only_sb.write_string(ln); synth_only_sb.write_char('\n')
+      if ln == "}" { want_keep = false }
+    }
+  }
+  let synth_u = reach_scan_ssa(synth_only_sb.to_string(), "ks")
+  let fp_1 = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: tu }],
+    0, qt.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic("1-unit verify_weak failed: " + e) }
+  let bu_14 : Array[ReachBoundUnit] = []
+  let mut ci = 0
+  while ci < 14 {
+    bu_14.push(ReachBoundUnit::{ stable_pkg_id: "d", logical_unit_id: "chunk", chunk_idx: ci, unit: synth_u })
+    ci = ci + 1
+  }
+  bu_14.push(ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: tu })
+  let fp_14 = match reach_compute_pkg_fingerprints(
+    bu_14, 14, qt.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic("14-unit verify_weak failed: " + e) }
+  let bu_rev : Array[ReachBoundUnit] = []
+  ci = 13
+  while ci >= 0 {
+    bu_rev.push(ReachBoundUnit::{ stable_pkg_id: "d", logical_unit_id: "chunk", chunk_idx: ci, unit: synth_u })
+    ci = ci - 1
+  }
+  bu_rev.push(ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: tu })
+  let fp_rev = match reach_compute_pkg_fingerprints(
+    bu_rev, 14, qt.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic("rev-unit verify_weak failed: " + e) }
+  assert_eq(fp_14.pure_inits_fp, fp_1.pure_inits_fp)
+  assert_eq(fp_14.init_order_fp, fp_1.init_order_fp)
+  assert_eq(fp_rev.pure_inits_fp, fp_1.pure_inits_fp)
+  assert_eq(fp_rev.init_order_fp, fp_1.init_order_fp)
+  let mut ti = 0
+  while ti < qt.test_names.length() {
+    assert_eq(fp_14.test_fps[ti], fp_1.test_fps[ti])
+    assert_eq(fp_rev.test_fps[ti], fp_1.test_fps[ti])
+    ti = ti + 1
+  }
+
+  // Unrelated function edit selects only t_unrel (0 false selections on map/big/top tests).
+  let cr_unrel = check_source_files_with_imports(
+    "wk_t",
+    ["main.pion"],
+    [shared_src.replace("x + 1", "x + 2") +
+      "test \"t_map\" { assert(use_map(1) == 2, \"ok\") }\n" +
+      "test \"t_big\" { assert(call_big() == 1, \"ok\") }\n" +
+      "test \"t_top\" { assert(TOP_MAP.length() == 0, \"ok\") }\n" +
+      "test \"t_unrel\" { assert(unrelated(1) == 2, \"ok\") }\n"],
+    [],
+    true,
+  )
+  let q_unrel = emit_qbe_test_package(cr_unrel.pkg, cr_unrel.tc, [])
+  let fp_unrel = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(q_unrel.ssa, "ku") }],
+    0, q_unrel.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic(e) }
+  let snap_tests : Array[ReachSnapTest] = []
+  ti = 0
+  while ti < qt.test_names.length() {
+    snap_tests.push(ReachSnapTest::{ name: qt.test_names[ti], fp: fp_1.test_fps[ti] })
+    ti = ti + 1
+  }
+  let env64 = "0000000000000000000000000000000000000000000000000000000000000000"
+  let base_snap = ReachBaseline::{
+    path: "base.json", err: "", verified: true,
+    pkgs: Map([("wk_t", ReachSnapPkg::{ pkg: "wk_t", stable_id: "wk_t", env_fp: env64, pure_inits_fp: fp_1.pure_inits_fp, tests: snap_tests, has_dup_test_name: false })]),
+  }
+  let diff_unrel = reach_diff_package("wk_t", "wk_t", env64, "", q_unrel.test_names, [0, 1, 2, 3], Ok(fp_unrel), [base_snap], false)
+  assert_eq(diff_unrel.selected, 1)
+  assert_eq(diff_unrel.changed, 1)
+  assert_eq(diff_unrel.why_names[0], "t_unrel")
+
+  // 3. Negative (selection): weak-reachable edit, non-pure init, external call, and pure_inits canary.
+  let cr_wedit = check_source_files_with_imports(
+    "wk_t", ["main.pion"],
+    [shared_src.replace("Obj::{ x: k + 1 }", "Obj::{ x: k + 3 }") +
+      "test \"t_map\" { assert(use_map(1) == 2, \"ok\") }\n" +
+      "test \"t_big\" { assert(call_big() == 1, \"ok\") }\n" +
+      "test \"t_top\" { assert(TOP_MAP.length() == 0, \"ok\") }\n" +
+      "test \"t_unrel\" { assert(unrelated(1) == 2, \"ok\") }\n"],
+    [], true,
+  )
+  let q_wedit = emit_qbe_test_package(cr_wedit.pkg, cr_wedit.tc, [])
+  let fp_wedit = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(q_wedit.ssa, "kw") }],
+    0, q_wedit.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic(e) }
+  let diff_wedit = reach_diff_package("wk_t", "wk_t", env64, "", q_wedit.test_names, [0, 1, 2, 3], Ok(fp_wedit), [base_snap], false)
+  assert_true(diff_wedit.changed >= 1 && diff_wedit.why_names.contains("t_map"), "weak-reachable body edit must select t_map")
+
+  let cr_pure_chg = check_source_files_with_imports(
+    "wk_t", ["main.pion"],
+    [shared_src + "pub let EXTRA_PURE : Map[Int, Obj] = Map::with_capacity(4)\n" +
+      "test \"t_map\" { assert(use_map(1) == 2, \"ok\") }\n" +
+      "test \"t_big\" { assert(call_big() == 1, \"ok\") }\n" +
+      "test \"t_top\" { assert(TOP_MAP.length() == 0, \"ok\") }\n" +
+      "test \"t_unrel\" { assert(unrelated(1) == 2, \"ok\") }\n"],
+    [], true,
+  )
+  let q_pure_chg = emit_qbe_test_package(cr_pure_chg.pkg, cr_pure_chg.tc, [])
+  let fp_pure_chg = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(q_pure_chg.ssa, "kp") }],
+    0, q_pure_chg.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic(e) }
+  assert_eq(fp_pure_chg.init_order_fp, fp_1.init_order_fp)
+  assert_true(fp_pure_chg.pure_inits_fp != fp_1.pure_inits_fp, "new pure init must change pure_inits_fp")
+  let diff_canary = reach_diff_package("wk_t", "wk_t", env64, "", q_pure_chg.test_names, [0, 1, 2, 3], Ok(fp_pure_chg), [base_snap], false)
+  assert_eq(diff_canary.changed, 0)
+  assert_eq(diff_canary.canary, 1)
+  assert_eq(diff_canary.selected, 1)
+
+  let cr_imp_init = check_source_files_with_imports(
+    "wk_t", ["main.pion"],
+    [shared_src + "extern \"C\" fn wk_ext_init() -> Int\npub let IMP_INIT : Int = wk_ext_init()\n" +
+      "test \"t_map\" { assert(use_map(1) == 2, \"ok\") }\n" +
+      "test \"t_big\" { assert(call_big() == 1, \"ok\") }\n" +
+      "test \"t_top\" { assert(TOP_MAP.length() == 0, \"ok\") }\n" +
+      "test \"t_unrel\" { assert(unrelated(1) == 2, \"ok\") }\n"],
+    [], true,
+  )
+  let q_imp_init = emit_qbe_test_package(cr_imp_init.pkg, cr_imp_init.tc, [])
+  let fp_imp_init = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(q_imp_init.ssa, "ki") }],
+    0, q_imp_init.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic(e) }
+  assert_true(fp_imp_init.init_order_fp != fp_1.init_order_fp, "impure init must change init_order_fp")
+  let diff_imp_init = reach_diff_package("wk_t", "wk_t", env64, "", q_imp_init.test_names, [0, 1, 2, 3], Ok(fp_imp_init), [base_snap], false)
+  assert_eq(diff_imp_init.changed, 4)
+
+  let cr_ext_call = check_source_files_with_imports(
+    "wk_t", ["main.pion"],
+    [shared_src + "extern \"C\" fn wk_ext_ping() -> Int\n" +
+      "test \"t_map\" { assert(use_map(1) == 2, \"ok\") }\n" +
+      "test \"t_big\" { assert(call_big() == 1, \"ok\") }\n" +
+      "test \"t_top\" { assert(TOP_MAP.length() == 0, \"ok\") }\n" +
+      "test \"t_unrel\" { assert(unrelated(1) == 2 && wk_ext_ping() == 0, \"ok\") }\n"],
+    [], true,
+  )
+  let q_ext_call = emit_qbe_test_package(cr_ext_call.pkg, cr_ext_call.tc, [])
+  let fp_ext_call = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(q_ext_call.ssa, "ke") }],
+    0, q_ext_call.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic(e) }
+  let diff_ext = reach_diff_package("wk_t", "wk_t", env64, "", q_ext_call.test_names, [0, 1, 2, 3], Ok(fp_ext_call), [base_snap], false)
+  assert_eq(diff_ext.changed, 1)
+  assert_eq(diff_ext.why_names[0], "t_unrel")
+
+  // 4. Negative (structural invariant): weak -> TU-local data/fn rejected when verify_weak=true,
+  //    while production verify_weak=false stays fail-open.
+  let t0 = reach_test_fn_sym_single("t0")
+  let bad_data_u = reach_scan_ssa(
+    "data $pion_vmap_ops_bad = align 8 { l 0 }\nweak function l $pion_vmap_new_bad() {\n@start\n ret $pion_vmap_ops_bad\n}\n",
+    "bd",
+  )
+  let bad_fn_u = reach_scan_ssa(
+    "function $loc_helper() {\n@start\n ret\n}\nweak function $w_caller() {\n@start\n call $loc_helper()\n ret\n}\n",
+    "bf",
+  )
+  let good_t_u = reach_scan_ssa(
+    "function $" + t0 + "() {\n@start\n %p =l call $pion_vmap_new_bad()\n call $w_caller()\n ret\n}\n",
+    "gt",
+  )
+  let bad_d_bu = [
+    ReachBoundUnit::{ stable_pkg_id: "d", logical_unit_id: "chunk", chunk_idx: 0, unit: bad_data_u },
+    ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: good_t_u },
+  ]
+  match reach_compute_pkg_fingerprints(bad_d_bu, 1, ["t0"], false, [], false, verify_weak=true) {
+    Err(e) => assert_true(e.contains("weak_to_local:pion_vmap_new_bad->pion_vmap_ops_bad"), e)
+    Ok(_) => panic("expected weak_to_local error for data")
+  }
+  match reach_compute_pkg_fingerprints(bad_d_bu, 1, ["t0"], false, [], false) {
+    Ok(_) => ()
+    Err(e) => panic("production verify_weak=false must stay fail-open: " + e)
+  }
+  let bad_f_bu = [
+    ReachBoundUnit::{ stable_pkg_id: "d", logical_unit_id: "chunk", chunk_idx: 0, unit: bad_fn_u },
+    ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: good_t_u },
+  ]
+  match reach_compute_pkg_fingerprints(bad_f_bu, 1, ["t0"], false, [], false, verify_weak=true) {
+    Err(e) => assert_true(e.contains("weak_to_local:w_caller->loc_helper"), e)
+    Ok(_) => panic("expected weak_to_local error for fn")
+  }
+}
