@@ -1899,6 +1899,7 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
         )
 
     # 3. Runtime layering guard: compiler-only helpers belong in runtime/pion_cli.c, never pion_rt.c.
+    # Also forbid <sys/random.h> / getrandom() (GLIBC_2.25) so linux-gnu.2.17 stays linkable.
     rt_c = os.path.join(repo_root, "runtime", "pion_rt.c")
     if os.path.isfile(rt_c):
         with open(rt_c, "r", encoding="utf-8", errors="replace") as f:
@@ -1909,6 +1910,10 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                 if BANNED_RT_CLI_RE.search(line):
                     errors.append(
                         f"[rt-layering] compiler-only CLI helper leaked into runtime/pion_rt.c:{idx}: {line.strip()}"
+                    )
+                if re.search(r"<\s*sys/random\.h\s*>|\bgetrandom\s*\(", line):
+                    errors.append(
+                        f"[rt-glibc217] <sys/random.h> / getrandom() in runtime/pion_rt.c:{idx} requires GLIBC_2.25; use syscall(SYS_getrandom, ...): {line.strip()}"
                     )
 
     # 3b. Lean concurrency guard: no process-global `initialize ... IO.Ref` under `lean/`.

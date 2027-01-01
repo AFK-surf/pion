@@ -71,7 +71,7 @@
 #elif defined(__linux__)
 #include <sys/epoll.h>
 #if !defined(__ANDROID__)
-#include <sys/random.h>
+#include <sys/syscall.h>
 #endif
 /* glibc hides SO_REUSEPORT under _POSIX_C_SOURCE; 15 is the asm-generic value. */
 #if !defined(SO_REUSEPORT) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv) || \
@@ -7251,8 +7251,8 @@ static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(voi
         arc4random_buf(g_pion_hash_seeds, sizeof(g_pion_hash_seeds));
         return;
 #else
-#if defined(__linux__)
-        if (getrandom(g_pion_hash_seeds, sizeof(g_pion_hash_seeds), 0) == (ssize_t)sizeof(g_pion_hash_seeds)) return;
+#if defined(__linux__) && defined(SYS_getrandom)
+        if (syscall(SYS_getrandom, g_pion_hash_seeds, sizeof(g_pion_hash_seeds), 0) == (long)sizeof(g_pion_hash_seeds)) return;
 #endif
         /* No kernel randomness: the clock and two randomized addresses. */
         s0 = (uint64_t)pion_clock_monotonic_us() ^ ((uint64_t)(uintptr_t)&s0 << 16) ^ (uint64_t)(uintptr_t)g_pion_hash_seeds;
