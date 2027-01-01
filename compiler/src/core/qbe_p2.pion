@@ -2922,6 +2922,7 @@ fn qbe_register_fn_wrapper(
   is_extern_c : Bool,
   is_sret : Bool,
   sret_nullable : Bool,
+  is_weak~ : Bool = false,
 ) -> String {
   if !g.verify_mono_in_progress && !g.fn_wrapper_seen.contains(wrap_sym) {
     g.fn_wrapper_seen.set(wrap_sym, true)
@@ -2934,6 +2935,7 @@ fn qbe_register_fn_wrapper(
       is_extern_c: is_extern_c,
       is_sret: is_sret,
       sret_nullable: sret_nullable,
+      is_weak: is_weak,
     })
   }
   wrap_sym
@@ -3007,9 +3009,15 @@ fn qbe_emit_fn_value(
     let mret = subst_ty(finfo.ret_ty, mono.subst)
     pir_eq_args(g, mono, pir_eq_ref_dicts(g, finfo, sp), env_regs)
     let flags : Array[String] = Array::make(env_regs.length(), "env")
+    let weak_wrap = qbe_weak_synth(g)
+    let wrap_sym = if weak_wrap {
+      qbe_weak_wrap_sym(g, decl_pkg, mono.sym, "")
+    } else {
+      wrap_pre + "m_" + wrap_tail + slice_str(mono.sym, base_sym.length(), mono.sym.length())
+    }
     let wrap = qbe_register_fn_wrapper(
       g,
-      wrap_pre + "m_" + wrap_tail + slice_str(mono.sym, base_sym.length(), mono.sym.length()),
+      wrap_sym,
       mono.sym,
       mptys,
       mret,
@@ -3017,39 +3025,53 @@ fn qbe_emit_fn_value(
       false,
       qbe_mono_fn_uses_sret(g, finfo, mono.subst, qbe_norm_mono_pkg(g, decl_pkg)),
       qbe_fn_value_may_pass(g, finfo, decl_pkg),
+      is_weak=weak_wrap,
     )
     if qbe_fn_value_as_shared(g, finfo, subst, decl_pkg) {
-      return qbe_alloc_fn_value(g, wrap, base_sym, env_regs, TFn(mptys, mret), id_mark="base_")
+      return qbe_alloc_fn_value(g, wrap, base_sym, env_regs, TFn(mptys, mret), id_mark="base_", is_weak=weak_wrap)
     }
     let ident = if private_generic && env_regs.length() == 0 { qbe_private_fnval_id_sym(g, base_sym) } else { mono.sym }
-    return qbe_alloc_fn_value(g, wrap, ident, env_regs, TFn(mptys, mret))
+    return qbe_alloc_fn_value(g, wrap, ident, env_regs, TFn(mptys, mret), is_weak=weak_wrap)
   }
   let flags : Array[String] = []
-  let key = StringBuilder()
-  key.write_string(wrap_pre)
+  let tp_tag = StringBuilder()
   if tps.length() > 0 {
-    key.write_string("tp")
+    tp_tag.write_string("tp")
   }
   let mut tpi = 0
   while tpi < tps.length() {
     let f = qbe_is_obj_flag(g, subst.get(tps[tpi]).unwrap_or(TUnit))
     if f == "0" || f == "1" {
       flags.push(f)
-      key.write_string(f)
+      tp_tag.write_string(f)
     } else {
       flags.push("env")
       env_regs.push(f)
-      key.write_string("e")
+      tp_tag.write_string("e")
     }
     tpi = tpi + 1
   }
-  if tps.length() > 0 {
-    key.write_string("_")
+  let tp_s = tp_tag.to_string()
+  let target_global = finfo.decl.is_pub ||
+    (if decl_pkg == "" {
+      g.unit_mode || g.export_internals ||
+      (g.release && finfo.decl.receiver_type == "" && g.tc.xpkg_helpers.contains(finfo.decl.name))
+    } else {
+      qbe_pkg_exports_internals(g, decl_pkg) ||
+      (g.release && finfo.decl.receiver_type == "" && match lg_tc(pir_get_lg(g), decl_pkg) {
+        Some(dtc) => dtc.xpkg_helpers.contains(finfo.decl.name)
+        None => false
+      })
+    })
+  let weak_wrap = qbe_weak_synth(g) && target_global
+  let wrap_sym = if weak_wrap {
+    qbe_weak_wrap_sym(g, decl_pkg, base_sym, tp_s)
+  } else {
+    wrap_pre + (if tp_s.length() > 0 { tp_s + "_" } else { "" }) + wrap_tail
   }
-  key.write_string(wrap_tail)
   let wrap = qbe_register_fn_wrapper(
     g,
-    key.to_string(),
+    wrap_sym,
     base_sym,
     finfo.param_tys,
     finfo.ret_ty,
@@ -3057,6 +3079,7 @@ fn qbe_emit_fn_value(
     false,
     qbe_fn_uses_sret_ret(g, finfo),
     qbe_fn_value_may_pass(g, finfo, decl_pkg),
+    is_weak=weak_wrap,
   )
   let vptys : Array[Ty] = []
   let mut i = 0
@@ -3065,7 +3088,7 @@ fn qbe_emit_fn_value(
     i = i + 1
   }
   let ident = if private_generic && env_regs.length() == 0 { qbe_private_fnval_id_sym(g, base_sym) } else { base_sym }
-  qbe_alloc_fn_value(g, wrap, ident, env_regs, TFn(vptys, subst_ty(finfo.ret_ty, subst)))
+  qbe_alloc_fn_value(g, wrap, ident, env_regs, TFn(vptys, subst_ty(finfo.ret_ty, subst)), is_weak=weak_wrap)
 }
 
 ///|
@@ -3083,13 +3106,30 @@ fn qbe_fn_value_as_shared(g : QbeGen, finfo : FnInfo, subst : Map[String, Ty], d
 /// any type arguments, from its own package or another, one `$__pion_fnid_<stem>`
 /// symbol (weak where packages or units link together; an empty weak function on
 /// Wasm32, whose function values are table entries).
-fn qbe_private_fnval_id_sym(g : QbeGen, base_sym : String) -> String {
-  let stem = if base_sym.length() > 0 && base_sym.code_unit_at(0) == 36 {
-    slice_str(base_sym, 1, base_sym.length())
+fn qbe_strip_dollar(sym : String) -> String {
+  if sym.length() > 0 && sym.code_unit_at(0) == 36 {
+    slice_str(sym, 1, sym.length())
   } else {
-    base_sym
+    sym
   }
-  let sym = "$__pion_fnid_" + stem
+}
+
+///| Canonical weak wrapper symbol keeping the target's defining `$pion_pkg_<def_pkg>_`
+///| prefix right after `$pion_` so `diag_native` attributes it to the defining package.
+fn qbe_weak_wrap_sym(g : QbeGen, decl_pkg : String, target_sym : String, tp_s : String) -> String {
+  let head = "$pion_" + (if decl_pkg == "" { g.pkg_prefix } else { qbe_pkg_prefix_for(decl_pkg, true) })
+  let tp_pfx = if tp_s.length() > 0 { tp_s + "_" } else { "" }
+  let rest = if starts_with_str(target_sym, head) {
+    slice_str(target_sym, head.length(), target_sym.length())
+  } else {
+    qbe_strip_dollar(target_sym)
+  }
+  head + "wrap_w_" + tp_pfx + rest
+}
+
+///|
+fn qbe_private_fnval_id_sym(g : QbeGen, base_sym : String) -> String {
+  let sym = "$__pion_fnid_" + qbe_strip_dollar(base_sym)
   if !g.verify_mono_in_progress && !g.fn_val_hdr_seen.contains(sym) {
     g.fn_val_hdr_seen.set(sym, true)
     if g.target_wasm {
@@ -3117,18 +3157,14 @@ fn qbe_alloc_fn_value(
   env_regs : Array[String],
   ty : Ty,
   id_mark~ : String = "",
+  is_weak~ : Bool = false,
 ) -> QbeVal {
   if env_regs.length() == 0 {
-    let wstem = if wrap.length() > 0 && wrap.code_unit_at(0) == 36 {
-      slice_str(wrap, 1, wrap.length())
-    } else {
-      wrap
-    }
-    let hdr_sym = "$__pion_clo_env_fn_" + id_mark + wstem + "_hdr"
+    let hdr_sym = "$__pion_clo_env_fn_" + id_mark + qbe_strip_dollar(wrap) + "_hdr"
     if !g.verify_mono_in_progress && !g.fn_val_hdr_seen.contains(hdr_sym) {
       g.fn_val_hdr_seen.set(hdr_sym, true)
       g.clo_env_consts.push(
-        "data " +
+        (if is_weak { "weak data " } else { "data " }) +
         hdr_sym +
         " = align 8 { w 0, w 0, w 1, h 6, h 32771, l 0, l " +
         wrap +
@@ -5747,7 +5783,16 @@ fn qbe_ensure_dyn_vtable(
     resolve_canonical_trait_name(g.tc, trait_name),
   )
   let tname = qbe_local_unqual_target(g, ty_base_name(concrete_ty))
-  let vt_sym = "$pion_vtable_" + qbe_mangle_pair(c_trait, tname)
+  let weak = qbe_weak_synth(g)
+  let vt_pair = if weak {
+    qbe_mangle_pair(
+      qbe_qualify_nominal_name(g, c_trait),
+      ty_base_name(qbe_qualify_nominal_ty(g, concrete_ty)),
+    )
+  } else {
+    qbe_mangle_pair(c_trait, tname)
+  }
+  let vt_sym = "$pion_vtable_" + vt_pair
   if g.dyn_vtable_seen.contains(vt_sym) {
     return vt_sym
   }
@@ -5763,14 +5808,15 @@ fn qbe_ensure_dyn_vtable(
   pkg_asks_decl(g, "t", c_trait, match lookup_trait_canonical(g.tc, c_trait) { Some(t) if !has_qual_sep(c_trait) => t.decl.span.file; _ => "" })
   pkg_asks_decl(g, "i", tname, "")
   let vt_sb = StringBuilder()
-  qbe_sb5(vt_sb, "data ", vt_sym, " = align 8 { l ", is_obj_s, ", l ")
+  qbe_sb5(vt_sb, if weak { "weak data " } else { "data " }, vt_sym, " = align 8 { l ", is_obj_s, ", l ")
   vt_sb.write_string(fz_sym)
   match (lookup_trait_canonical(g.tc, c_trait), g.tc.impls.get(impl_key)) {
     (Some(tinfo), Some(iinfo)) => {
       let tail_sb = StringBuilder()
       let wsb = StringBuilder()
+      let fkw = qbe_synth_fn_kw(g)
       for tm in tinfo.methods {
-        let wrap_sym = "$pion_dyn_wrap_" + qbe_mangle_pair(c_trait, tname) + qbe_mangle_member_suffix(tm.name)
+        let wrap_sym = "$pion_dyn_wrap_" + vt_pair + qbe_mangle_member_suffix(tm.name)
         qbe_sb2(vt_sb, ", l ", wrap_sym)
         let impl_sym = qbe_impl_method_sym(g, iinfo.pkg_name, iinfo.trait_name, iinfo.target_type, tm.name)
         let ret_abi = qbe_abi_ty(tm.ret_ty)
@@ -5780,7 +5826,7 @@ fn qbe_ensure_dyn_vtable(
         }
         let tail_params = tail_sb.to_string()
         wsb.reset()
-        qbe_sb5(wsb, "function ", ret_abi, " ", wrap_sym, "(l %self_raw")
+        qbe_sb5(wsb, fkw, ret_abi, " ", wrap_sym, "(l %self_raw")
         qbe_sb2(wsb, tail_params, ") {\n@start\n")
         let self_arg = match qbe_abi_ty(concrete_ty) {
           "w" => { wsb.write_string("    %self =w copy %self_raw\n"); "w %self" }
