@@ -331,6 +331,9 @@ def run_job(job):
     return (pkg, rel_c, "", row)
 
 workers = min(len(jobs), os.cpu_count() or 4, 8)
+_rt_jobs = os.environ.get("PION_RT_JOBS", "")
+if _rt_jobs.isdigit() and int(_rt_jobs) > 0:
+    workers = min(workers, int(_rt_jobs))
 manifest_rows = []
 with ThreadPoolExecutor(max_workers=workers) as ex:
     for pkg, rel_c, err_out, row in ex.map(run_job, jobs):

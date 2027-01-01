@@ -463,19 +463,14 @@ while [ $# -gt 0 ]; do
 done
 RT_LOG_DIR=$(mktemp -d)
 HELLO_TMP=""
-POST_PID=""
-TSAN_PID=""
-ASAN_PID=""
-SMOKE_PID=""
-PROF_PID=""
-STD_C_PID=""
+BG_WORKER_PIDS=""
+BG_WORKER_N=0
 S3_FMT_PID=""
 S3_REPRO_PID=""
 S3_PROV_PID=""
 S3_SIZES_PID=""
 cleanup_verify() {
-  bg_kill "$POST_PID" "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$PROF_PID" "$STD_C_PID" \
-    "$S3_FMT_PID" "$S3_REPRO_PID" "$S3_PROV_PID" "$S3_SIZES_PID"
+  bg_kill $BG_WORKER_PIDS "$S3_FMT_PID" "$S3_REPRO_PID" "$S3_PROV_PID" "$S3_SIZES_PID"
   rm -rf "$RT_LOG_DIR"
   [ -z "$HELLO_TMP" ] || rm -rf "$HELLO_TMP"
 }
@@ -486,56 +481,145 @@ trap 'exit 143' TERM
 if [ "$MODE" != "e2e" ] && [ "$MODE" != "e2e-offloaded" ]; then
 echo "=== [1/6] Runtime Gate (libpionrt.a + QBE; functional checks + TSan + ASan + smoke + profiler overlapped with bootstrap) ==="
 sh "$ROOT_DIR/scripts/test-runtime.sh" --prep-only
-# Start runtime test builds and functional checks alongside bootstrap.sh so
-# Stage 0 is not blocked by non-bootstrap C compilations or test runs.
-# Run background runtime gates at nice 10 so bootstrap.sh's single-threaded
-# critical path (Stage 0 qbe, Stage 1/2/3 frontend & link) always gets CPU first
-# while background builds and sanitizers absorb idle cores.
-bg_start "$RT_LOG_DIR/post.log" nice -n 10 sh "$ROOT_DIR/scripts/test-runtime.sh" --step post
-POST_PID="$BG_PID"
-# Bootstrap needs only the normal runtime. Chain sanitizer prebuilds after
-# the profiler build to bound compiler concurrency. Full mode sources the
-# same script in the parent later to export its environment for E2E.
-bg_start "$RT_LOG_DIR/prof.log" nice -n 10 sh -eu -c '
-  ROOT_DIR=$1
-  OUT_DIR=$2
-  PROF_CC="${CC:-cc}"
-  PROF_FP_FLAGS="-fno-omit-frame-pointer"
-  if "$PROF_CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
-    PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
-  fi
-  CC="$PROF_CC" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR"
-  . "$ROOT_DIR/scripts/need-built.sh"
-  need_built build-prof-rt.sh "$OUT_DIR/libpionrt_prof.a"
-  "$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
-    "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
-  # Static disassembly check does not need idle CPU; run while bootstrap proceeds.
-  sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/libpionrt_prof.a"
-  if [ "$3" = "bootstrap" ]; then
-    . "$ROOT_DIR/scripts/san-rt-env.sh"
-  fi
-' prof "$ROOT_DIR" "$OUT_DIR" "$MODE"
-PROF_PID="$BG_PID"
-bg_start "$RT_LOG_DIR/tsan.log" nice -n 10 sh "$ROOT_DIR/scripts/test-runtime.sh" --step tsan
-TSAN_PID="$BG_PID"
-bg_start "$RT_LOG_DIR/asan.log" nice -n 10 sh "$ROOT_DIR/scripts/test-runtime.sh" --step asan
-ASAN_PID="$BG_PID"
-bg_start "$RT_LOG_DIR/smoke.log" nice -n 10 sh "$ROOT_DIR/scripts/test-runtime.sh" --step smoke
-SMOKE_PID="$BG_PID"
+# Coordinate background runtime gates through a bounded LPT mkdir-claim pool
+# so bootstrap.sh's single-threaded critical path (Stage 0..3) keeps 1 full
+# core uncontested while remaining cores drain the longest tasks first.
+BG_NCORES=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 3)
+case "$BG_NCORES" in
+  ""|*[!0-9]*) BG_NCORES=3 ;;
+esac
+[ "$BG_NCORES" -ge 1 ] 2>/dev/null || BG_NCORES=3
+BG_LANES=$((BG_NCORES - 1))
+[ "$BG_LANES" -ge 1 ] || BG_LANES=1
+[ "$BG_LANES" -le 6 ] || BG_LANES=6
+BG_RT_JOBS=$(((BG_NCORES - 1) / BG_LANES))
+[ "$BG_RT_JOBS" -ge 1 ] || BG_RT_JOBS=1
+case "${PION_RT_JOBS:-}" in
+  ""|*[!0-9]*) ;;
+  *)
+    _va_rj="$PION_RT_JOBS"
+    while [ "${_va_rj#0}" != "$_va_rj" ]; do _va_rj="${_va_rj#0}"; done
+    if [ -n "$_va_rj" ] && [ "${#_va_rj}" -le 6 ] && [ "$_va_rj" -lt "$BG_RT_JOBS" ]; then
+      BG_RT_JOBS="$_va_rj"
+    fi
+    ;;
+esac
+
 # Build std C objects once beside libpionrt.a (as a released toolchain carries them)
 # so E2E suites reuse them instead of recompiling them in every fresh cache.
 # scripts/ci-toolchain.py also reuses them via PION_STD_C_OBJS during staging.
 rm -rf "$OUT_DIR/std-c-obj"
-bg_start "$RT_LOG_DIR/std_c.log" nice -n 10 env ROOT_DIR="$ROOT_DIR" CC="${CC:-clang}" \
-  MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}" sh -euc '
-  sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$1"
-  { "$CC" --version; as --version 2>/dev/null || true; } > "$1/lib/std-c-obj/built-with"
-' std_c "$RT_LOG_DIR/std_c"
-STD_C_PID="$BG_PID"
+
+RT_QUEUE_DIR="$RT_LOG_DIR/queue"
+mkdir -p "$RT_QUEUE_DIR"
+# LPT descending order; when qbe-san is cold, promote prof right after tsan
+# because prof chains san-rt-env.sh in --bootstrap-only mode.
+if [ ! -x "$OUT_DIR/qbe-san/qbe" ]; then
+  RT_TASK_LIST="tsan prof post asan std_c smoke"
+else
+  RT_TASK_LIST="tsan post asan prof std_c smoke"
+fi
+RT_TASK_N=0
+for _rt_t in $RT_TASK_LIST; do
+  RT_TASK_N=$((RT_TASK_N + 1))
+  printf '%s\n' "$_rt_t" > "$RT_QUEUE_DIR/$RT_TASK_N.task"
+done
+
+_va_spawn_worker() {
+  BG_WORKER_N=$((BG_WORKER_N + 1))
+  bg_start "$RT_LOG_DIR/worker_${BG_WORKER_N}.log" nice -n 10 env \
+    ROOT_DIR="$ROOT_DIR" OUT_DIR="$OUT_DIR" RT_LOG_DIR="$RT_LOG_DIR" \
+    RT_QUEUE_DIR="$RT_QUEUE_DIR" RT_TASK_N="$RT_TASK_N" \
+    VA_MODE="$MODE" PION_RT_JOBS="$BG_RT_JOBS" \
+    sh -eu -c '
+      run_rt_task() {
+        case "$1" in
+          post)
+            sh "$ROOT_DIR/scripts/test-runtime.sh" --step post
+            ;;
+          tsan)
+            sh "$ROOT_DIR/scripts/test-runtime.sh" --step tsan
+            ;;
+          asan)
+            sh "$ROOT_DIR/scripts/test-runtime.sh" --step asan
+            ;;
+          smoke)
+            sh "$ROOT_DIR/scripts/test-runtime.sh" --step smoke
+            ;;
+          prof)
+            # Bootstrap needs only the normal runtime. Chain sanitizer prebuilds after
+            # the profiler build to bound compiler concurrency. Full mode sources the
+            # same script in the parent later to export its environment for E2E.
+            PROF_CC="${CC:-cc}"
+            PROF_FP_FLAGS="-fno-omit-frame-pointer"
+            if "$PROF_CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
+              PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
+            fi
+            CC="$PROF_CC" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR"
+            . "$ROOT_DIR/scripts/need-built.sh"
+            need_built build-prof-rt.sh "$OUT_DIR/libpionrt_prof.a"
+            "$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
+              "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
+            # Static disassembly check does not need idle CPU; run while bootstrap proceeds.
+            sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/libpionrt_prof.a"
+            if [ "$VA_MODE" = "bootstrap" ]; then
+              . "$ROOT_DIR/scripts/san-rt-env.sh"
+            fi
+            ;;
+          std_c)
+            CC="${CC:-clang}" MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}" \
+              sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$RT_LOG_DIR/std_c"
+            { "${CC:-clang}" --version; as --version 2>/dev/null || true; } > "$RT_LOG_DIR/std_c/lib/std-c-obj/built-with"
+            ;;
+          *)
+            echo "FAIL: unknown runtime pool task: $1" >&2
+            return 2
+            ;;
+        esac
+      }
+      _jp=""
+      trap '\''trap "" INT TERM HUP; [ -z "$_jp" ] || { kill "$_jp" 2>/dev/null || true; wait "$_jp" 2>/dev/null || true; }'\'' EXIT
+      trap "exit 130" INT
+      trap "exit 143" TERM
+      trap "exit 129" HUP
+      _k=0
+      while [ "$_k" -lt "$RT_TASK_N" ]; do
+        _k=$((_k + 1))
+        mkdir "$RT_QUEUE_DIR/$_k.claim" 2>/dev/null || continue
+        read -r _task < "$RT_QUEUE_DIR/$_k.task"
+        (set -e; run_rt_task "$_task") > "$RT_LOG_DIR/$_task.log" 2>&1 &
+        _jp=$!
+        _rc=0
+        wait "$_jp" || _rc=$?
+        _jp=""
+        printf "%s\n" "$_rc" > "$RT_LOG_DIR/$_task.rc"
+      done
+    '
+  BG_WORKER_PIDS="${BG_WORKER_PIDS:+$BG_WORKER_PIDS }$BG_PID"
+}
+
+echo "Runtime pool: bg_lanes=$BG_LANES, PION_RT_JOBS=$BG_RT_JOBS, ncpu=$BG_NCORES, order=[$RT_TASK_LIST]"
+_va_l=0
+while [ "$_va_l" -lt "$BG_LANES" ]; do
+  _va_l=$((_va_l + 1))
+  _va_spawn_worker
+done
 
 echo "=== [2/6] 9/9 Pure-Pion Fixed-Point Self-Hosting Bootstrap (seed -> pionc0 -> pionc1 -> pionc2, core tests and multicore bench deferred) ==="
 PION_BENCH_ONLY=0 PION_STAGE0_ONLY=0 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 PION_DEFER_CORE_TEST=1 PION_SKIP_BENCH=1 \
   sh "$ROOT_DIR/scripts/bootstrap.sh"
+
+# Reclaim the core freed by bootstrap.sh when queued tasks remain unclaimed.
+if [ "$BG_NCORES" -ge 2 ]; then
+  _va_qk=0
+  while [ "$_va_qk" -lt "$RT_TASK_N" ]; do
+    _va_qk=$((_va_qk + 1))
+    if [ ! -d "$RT_QUEUE_DIR/$_va_qk.claim" ]; then
+      _va_spawn_worker
+      break
+    fi
+  done
+fi
 
 PIONC2="$OUT_DIR/pionc2"
 export PION_QBE="$OUT_DIR/qbe"
@@ -636,36 +720,31 @@ fi
 
 echo "=== Joining async runtime gates (post + TSan + ASan + QBE smoke + profiler build) ==="
 RT_FAIL=0
-if ! bg_join "$POST_PID" "$RT_LOG_DIR/post.log"; then
-  RT_FAIL=1
-  echo "FAIL: runtime functional checks (post)" >&2
-fi
-POST_PID=""
-if ! bg_join "$TSAN_PID" "$RT_LOG_DIR/tsan.log"; then
-  RT_FAIL=1
-  echo "FAIL: runtime ThreadSanitizer step" >&2
-fi
-TSAN_PID=""
-if ! bg_join "$ASAN_PID" "$RT_LOG_DIR/asan.log"; then
-  RT_FAIL=1
-  echo "FAIL: runtime AddressSanitizer step" >&2
-fi
-ASAN_PID=""
-if ! bg_join "$SMOKE_PID" "$RT_LOG_DIR/smoke.log"; then
-  RT_FAIL=1
-  echo "FAIL: QBE smoke step" >&2
-fi
-SMOKE_PID=""
-if ! bg_join "$PROF_PID" "$RT_LOG_DIR/prof.log"; then
-  RT_FAIL=1
-  echo "FAIL: profiler build or sanitizer prebuild" >&2
-fi
-PROF_PID=""
-if ! bg_join "$STD_C_PID" "$RT_LOG_DIR/std_c.log"; then
-  RT_FAIL=1
-  echo "FAIL: prebuilt std C objects build" >&2
-fi
-STD_C_PID=""
+_va_wi=0
+for _va_wp in $BG_WORKER_PIDS; do
+  _va_wi=$((_va_wi + 1))
+  if ! bg_join "$_va_wp" "$RT_LOG_DIR/worker_${_va_wi}.log"; then
+    RT_FAIL=1
+    echo "FAIL: runtime pool worker ${_va_wi}" >&2
+  fi
+done
+BG_WORKER_PIDS=""
+for _va_spec in \
+  "post:runtime functional checks (post)" \
+  "tsan:runtime ThreadSanitizer step" \
+  "asan:runtime AddressSanitizer step" \
+  "smoke:QBE smoke step" \
+  "prof:profiler build or sanitizer prebuild" \
+  "std_c:prebuilt std C objects build"; do
+  _va_t="${_va_spec%%:*}"
+  _va_label="${_va_spec#*:}"
+  [ ! -f "$RT_LOG_DIR/$_va_t.log" ] || cat "$RT_LOG_DIR/$_va_t.log"
+  _va_rc=$(cat "$RT_LOG_DIR/$_va_t.rc" 2>/dev/null || echo "missing")
+  if [ "$_va_rc" != "0" ]; then
+    RT_FAIL=1
+    echo "FAIL: ${_va_label} (exit ${_va_rc})" >&2
+  fi
+done
 if [ "$RT_FAIL" -eq 0 ]; then
   rm -rf "$OUT_DIR/std-c-obj"
   mv "$RT_LOG_DIR/std_c/lib/std-c-obj" "$OUT_DIR/std-c-obj"
