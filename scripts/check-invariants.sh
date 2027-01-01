@@ -100,6 +100,7 @@ def check_orphan_e2e(repo_root: str) -> list[str]:
     return errors
 # Match within one directory so splits stay charged to their family.
 HOTSPOT_LIMITS = {
+    "cli/diag_native.pion": 2050,
     "cli/libsystem_stub.pion": 350,
     "cli/native_link*.pion": 9654,
     "cli/pkg_check_drv.pion": 360,
@@ -135,6 +136,7 @@ HOTSPOT_LIMITS = {
     "core/pkg_groups.pion": 660,
     "core/pkg_keys.pion": 260,
     "core/pkg_slices.pion": 340,
+    "core/profile.pion": 4300,
     "core/region_repeat.pion": 350,
     "core/region*.pion": 1500,
     "core/sig_p2.pion": 7500,
@@ -164,7 +166,6 @@ LEGACY_UNGATED_PION_FILES = frozenset({
     "cli/cstub_scan.pion",
     "cli/diag_compile.pion",
     "cli/diag_deps.pion",
-    "cli/diag_native.pion",
     "cli/diag_wasm.pion",
     "cli/docs.pion",
     "cli/docs_index.pion",
@@ -200,7 +201,6 @@ LEGACY_UNGATED_PION_FILES = frozenset({
     "core/manifest.pion",
     "core/mutex_fix.pion",
     "core/parser.pion",
-    "core/profile.pion",
     "core/provenance.pion",
     "core/query.pion",
     "core/query_types.pion",
@@ -226,7 +226,7 @@ LEGACY_UNGATED_PION_FILES = frozenset({
 
 MAX_TLS_MACOS_LOC = 4400          # Bounded std/tls/csrc/tls_macos.c LOC ceiling
 
-MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
+MAX_PIR_TOTAL_LOC = 21300         # P5 bounded-retirement ceiling across all non-test pir_*.pion
 MAX_BORROW_CERT_BRIDGE_LOC = 1100  # borrow_cert_bridge.pion stays a pure PIR -> certificate projection (no emitters)
 BORROW_CERT_BRIDGE_EMIT_FN_RE = re.compile(r"\b(?:pub\s+)?fn(?:\s*\[[^\]]*\])?\s+(?:[A-Za-z0-9_]+::)*\w*emit\w*\b")
 BORROW_CERT_BRIDGE_EMIT_CALL_RE = re.compile(r"\b(?:qbe_emit\w*|pir_(?:try_)?emit\w*)\s*\(")
@@ -234,14 +234,16 @@ BORROW_CERT_BRIDGE_FEFF_RE = re.compile(r"\b(?:pir_fn_no_arr_mut_vis|pir_loop_ci
 MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
 MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling, summed over QBE_LEGACY_FILE_RE (post P5-4B retirement)
 QBE_LEGACY_FILE_RE = re.compile(r"^qbe(?:_p[0-9]+)?\.pion$")  # qbe.pion and the parts split out of it
-MAX_ALL_QBE_LOC = 30000           # Every non-test qbe*.pion summed, so code moved out of qbe.pion into qbe_mono.pion / qbe_*.pion stays budgeted
+MAX_ALL_QBE_LOC = 29100           # Every non-test qbe*.pion summed, so code moved out of qbe.pion into qbe_mono.pion / qbe_*.pion stays budgeted
+MAX_LINT_FAMILY_LOC = 15320       # Non-test core/{lint*.pion,strong_temp.pion,mutex_fix.pion,trait_call_fix.pion} total LOC ratchet (prevents <200-LOC splits)
+LINT_FAMILY_EXACT = frozenset({"strong_temp.pion", "mutex_fix.pion", "trait_call_fix.pion"})
 MAX_QBE_TOTAL_LOC = 43200         # Bounded vendor/qbe/**/*.{c,h} total LOC ceiling
 MAX_QBE_SPILL_LOC = 2600          # Bounded vendor/qbe/spill.c LOC ceiling (post-rega passes live in postopt.c)
 MAX_QBE_POSTOPT_LOC = 4000        # Bounded vendor/qbe/postopt.c LOC ceiling, so spill.c code cannot simply move here
 MAX_LLBC_LOC = 7300               # Bounded llbc.pion growth during P5 retirement
 MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
-MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
-MAX_PIR_TREE_FNS = 165            # Bounded LBlock/LStmt/LExpr helper fns across pir_*.pion
+MAX_PIREMIT_FIELDS = 39           # Do not grow PirEmit state machine during P5 retirement
+MAX_PIR_TREE_FNS = 148            # Bounded LBlock/LStmt/LExpr helper fns across pir_*.pion
 PIR_TREE_SIG_RE = re.compile(r"\b(?:LBlock|LStmt|LExpr)\b")
 MAX_PION_BUILTIN_LIT_LINES = 531  # Ratchet for non-test compiler/src/**/*.pion lines with "Pion.*" literals (<= 1000)
 MAX_PION_BUILTIN_LIT_COUNT = 770  # Ratchet for total "Pion.*" string literal occurrences (monotonic decrease)
@@ -2111,6 +2113,21 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
             errors,
             warnings,
         )
+        lint_family_loc = 0
+        for fname in sorted(os.listdir(core_dir)):
+            if fname.endswith(".pion") and not fname.endswith("_test.pion") and (
+                fname.startswith("lint") or fname in LINT_FAMILY_EXACT
+            ):
+                with open(os.path.join(core_dir, fname), "r", encoding="utf-8", errors="replace") as f:
+                    lint_family_loc += sum(1 for _ in f)
+        _check_loc_budget(
+            "[lint-budget] total non-test lint family",
+            lint_family_loc,
+            MAX_LINT_FAMILY_LOC,
+            f"[lint-budget] total non-test core/{{lint*,strong_temp,mutex_fix,trait_call_fix}}.pion LOC is {lint_family_loc} (limit <= {MAX_LINT_FAMILY_LOC})",
+            errors,
+            warnings,
+        )
 
     # 8.-10. compiler/src/cli seams of the compile-time builtins (SPEC.md §3.3, §6).
     cli_dir = os.path.join(repo_root, "compiler", "src", "cli")
@@ -2385,20 +2402,20 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch missing compiler binary", file=sys.stderr)
             return 1
 
-        # Case 7: LBlock/LStmt/LExpr fn count boundary in pir_*.pion (165 pass, 166 fail).
+        # Case 7: LBlock/LStmt/LExpr fn count boundary in pir_*.pion (MAX_PIR_TREE_FNS pass, +1 fail).
         pir_test_f = os.path.join(tmp, "compiler", "src", "core", "pir_synth.pion")
         with open(pir_test_f, "w") as f:
             for k in range(MAX_PIR_TREE_FNS):
                 f.write(f"fn pir_s_{k}(b : LBlock) -> LBlock {{ b }}\n")
         errs = check_repo(tmp)
         if any("LBlock/LStmt/LExpr fns" in e for e in errs):
-            print("FAIL self-test: rejected exact 165 LBlock fns", file=sys.stderr)
+            print(f"FAIL self-test: rejected exact {MAX_PIR_TREE_FNS} LBlock fns", file=sys.stderr)
             return 1
         with open(pir_test_f, "a") as f:
             f.write("fn pir_s_overflow(b : LBlock) -> LBlock { b }\n")
         errs = check_repo(tmp)
         if not any("LBlock/LStmt/LExpr fns" in e for e in errs):
-            print("FAIL self-test: failed to catch 166 LBlock fns", file=sys.stderr)
+            print(f"FAIL self-test: failed to catch {MAX_PIR_TREE_FNS + 1} LBlock fns", file=sys.stderr)
             return 1
 
         # Case 8: qbe.pion LOC ceiling (MAX_QBE_LOC pass, MAX_QBE_LOC + 1 fail).
@@ -2827,12 +2844,43 @@ def run_self_test() -> int:
             return 1
         shutil.rmtree(os.path.join(tmp, "lean"))
 
+        # Case 21: [lint-budget] total non-test lint family boundary
+        # (exact limit passes with headroom=0 warning, +1 fails, _test.pion excluded).
+        lf_dir = os.path.join(tmp, "compiler", "src", "core")
+        lf_parts = (
+            ("lint_antifootgun.pion", 14000),
+            ("mutex_fix.pion", 752),
+            ("strong_temp.pion", 165),
+            ("trait_call_fix.pion", 197),
+            ("lint_purity.pion", MAX_LINT_FAMILY_LOC - 14000 - 752 - 165 - 197),
+            ("lint_synth_test.pion", 500),
+        )
+        for fn, count in lf_parts:
+            with open(os.path.join(lf_dir, fn), "w") as f:
+                f.write("\n" * count)
+        warns = []
+        errs = check_repo(tmp, warnings=warns)
+        if (
+            any("[lint-budget]" in e for e in errs)
+            or not any(f"[lint-budget] total non-test lint family headroom < {LOW_HEADROOM_WARN} ({MAX_LINT_FAMILY_LOC} / {MAX_LINT_FAMILY_LOC}, headroom=0)" in w for w in warns)
+        ):
+            print(f"FAIL self-test: lint family at exact limit {MAX_LINT_FAMILY_LOC}: errs={errs} warns={warns}", file=sys.stderr)
+            return 1
+        with open(os.path.join(lf_dir, "lint_purity.pion"), "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any(f"[lint-budget] total non-test core/{{lint*,strong_temp,mutex_fix,trait_call_fix}}.pion LOC is {MAX_LINT_FAMILY_LOC + 1} (limit <= {MAX_LINT_FAMILY_LOC})" in e for e in errs):
+            print(f"FAIL self-test: failed to catch lint family overflow: {errs}", file=sys.stderr)
+            return 1
+        for fn, _ in lf_parts:
+            os.remove(os.path.join(lf_dir, fn))
+
     seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + slice_emit_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test() + ungated_new_files_self_test() + pion_builtin_lits_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 4 indexed tables + ss names: 3 violations + 19 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + pion builtin lits: 3 violations, 1 boundary pass + orphan e2e: 2 violations, 3 accepted forms + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 4 indexed tables + ss names: 3 violations + 19 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + 1 lint family LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + pion builtin lits: 3 violations, 1 boundary pass + orphan e2e: 2 violations, 3 accepted forms + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
