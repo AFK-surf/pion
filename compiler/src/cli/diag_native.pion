@@ -257,7 +257,11 @@ fn diag_native_is_root_code_tail(tail : String) -> Bool {
 }
 
 ///|
-fn diag_native_remap_qual(x : String, remap : Map[String, String]) -> String {
+fn diag_native_remap_prefix(
+  x : String,
+  remap : Map[String, String],
+  remap_bare : Bool,
+) -> String {
   let n = x.length()
   let mut sep = -1
   let mut i = 0
@@ -275,30 +279,8 @@ fn diag_native_remap_qual(x : String, remap : Map[String, String]) -> String {
       Some(base) => base + "::" + rest
       None => x
     }
-  } else {
+  } else if remap_bare {
     remap.get(x).unwrap_or(x)
-  }
-}
-
-///|
-fn diag_native_remap_path_prefix_only(x : String, remap : Map[String, String]) -> String {
-  let n = x.length()
-  let mut sep = -1
-  let mut i = 0
-  while i + 1 < n {
-    if x.code_unit_at(i) == 58 && x.code_unit_at(i + 1) == 58 {
-      sep = i
-      break
-    }
-    i = i + 1
-  }
-  if sep > 0 {
-    let head = slice_str(x, 0, sep)
-    let rest = slice_str(x, sep + 2, n)
-    match remap.get(head) {
-      Some(base) => base + "::" + rest
-      None => x
-    }
   } else {
     x
   }
@@ -324,6 +306,27 @@ fn diag_native_parse_uint_at(s : String, pos : Int) -> (Int, Int) {
 }
 
 ///|
+/// Parses `<uint>_<len bytes>` starting at `pos`. Returns `(start, end)` on
+/// success or `(-1, -1)` when malformed or exceeding bounds.
+fn diag_native_parse_len_arg(
+  s : String,
+  pos : Int,
+  n : Int,
+  allow_zero : Bool,
+  max_len : Int,
+) -> (Int, Int) {
+  let (len, p1) = diag_native_parse_uint_at(s, pos)
+  if (allow_zero || len > 0) && len <= max_len && p1 > pos && p1 < n && s.code_unit_at(p1) == 95 {
+    let bstart = p1 + 1
+    let bend = bstart + len
+    if bend <= n {
+      return (bstart, bend)
+    }
+  }
+  (-1, -1)
+}
+
+///|
 /// Rewrites ONLY matched package IDs in `remap` at package-qualifier positions
 /// inside mangled segments (`0L<len>_...`, first component of `0P<la>_<ea>_N<lb>_<eb>`,
 /// and explicit `pkg::` prefixes of both `0P`'s second component and `0N<len>_<enc>`).
@@ -346,76 +349,56 @@ fn diag_native_norm_diff_tail(
     if c == 48 && i + 2 < n {
       let tag = s.code_unit_at(i + 1)
       if tag == 76 {
-        let (plen, p1) = diag_native_parse_uint_at(s, i + 2)
-        if plen > 0 && plen <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
-          let bstart = p1 + 1
-          let bend = bstart + plen
-          if bend <= n {
-            let sub = slice_str(s, bstart, bend)
-            let inner = diag_native_norm_diff_tail(sub, remap, normalize, depth + 1)
-            sb.write_string("0L(")
-            sb.write_string(inner)
+        let (bstart, bend) = diag_native_parse_len_arg(s, i + 2, n, false, 100000)
+        if bstart >= 0 {
+          let sub = slice_str(s, bstart, bend)
+          let inner = diag_native_norm_diff_tail(sub, remap, normalize, depth + 1)
+          sb.write_string("0L(")
+          sb.write_string(inner)
+          sb.write_char(')')
+          i = bend
+          continue
+        }
+      } else if tag == 80 {
+        let (astart, aend) = diag_native_parse_len_arg(s, i + 2, n, true, 100000)
+        if astart >= 0 && aend + 2 < n && s.code_unit_at(aend) == 95 && s.code_unit_at(aend + 1) == 78 {
+          let (bstart, bend) = diag_native_parse_len_arg(s, aend + 2, n, true, 100000)
+          if bstart >= 0 {
+            let a = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, astart, aend)))
+            let b = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, bstart, bend)))
+            // `a` is a package or `pkg::Trait` qualifier; `b` is a type/item name or
+            // `pkg::Type` target (only explicit `pkg::` prefixes are remapped in `b`).
+            let an = diag_native_remap_prefix(a, remap, true)
+            let bn = diag_native_remap_prefix(b, remap, false)
+            sb.write_string("0P(")
+            sb.write_string(an)
+            sb.write_char(',')
+            sb.write_string(bn)
             sb.write_char(')')
             i = bend
             continue
           }
         }
-      } else if tag == 80 {
-        let (la, p1) = diag_native_parse_uint_at(s, i + 2)
-        if la >= 0 && la <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
-          let astart = p1 + 1
-          let aend = astart + la
-          if aend + 2 < n && s.code_unit_at(aend) == 95 && s.code_unit_at(aend + 1) == 78 {
-            let (lb, p2) = diag_native_parse_uint_at(s, aend + 2)
-            if lb >= 0 && lb <= 100000 && p2 > aend + 2 && p2 < n && s.code_unit_at(p2) == 95 {
-              let bstart = p2 + 1
-              let bend = bstart + lb
-              if bend <= n {
-                let a = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, astart, aend)))
-                let b = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, bstart, bend)))
-                // `a` is a package or `pkg::Trait` qualifier; `b` is a type/item name or
-                // `pkg::Type` target (only explicit `pkg::` prefixes are remapped in `b`).
-                let an = diag_native_remap_qual(a, remap)
-                let bn = diag_native_remap_path_prefix_only(b, remap)
-                sb.write_string("0P(")
-                sb.write_string(an)
-                sb.write_char(',')
-                sb.write_string(bn)
-                sb.write_char(')')
-                i = bend
-                continue
-              }
-            }
-          }
-        }
       } else if tag == 78 {
-        let (nlen, p1) = diag_native_parse_uint_at(s, i + 2)
-        if nlen > 0 && nlen <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
-          let nstart = p1 + 1
-          let nend = nstart + nlen
-          if nend <= n {
-            let nm = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, nstart, nend)))
-            sb.write_string("0N(")
-            sb.write_string(diag_native_remap_path_prefix_only(nm, remap))
-            sb.write_char(')')
-            i = nend
-            continue
-          }
+        let (nstart, nend) = diag_native_parse_len_arg(s, i + 2, n, false, 100000)
+        if nstart >= 0 {
+          let nm = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, nstart, nend)))
+          sb.write_string("0N(")
+          sb.write_string(diag_native_remap_prefix(nm, remap, false))
+          sb.write_char(')')
+          i = nend
+          continue
         }
       }
     } else if c == 95 && i + 2 < n && s.code_unit_at(i + 1) == 77 {
-      let (mlen, p1) = diag_native_parse_uint_at(s, i + 2)
-      if mlen > 0 && mlen <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
-        let mstart = p1 + 1
-        let mend = mstart + mlen
-        if mend <= n {
-          let mn = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, mstart, mend)))
-          sb.write_string("_M(")
-          sb.write_string(mn)
-          sb.write_char(')')
-          i = mend
-          continue
-        }
+      let (mstart, mend) = diag_native_parse_len_arg(s, i + 2, n, false, 100000)
+      if mstart >= 0 {
+        let mn = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, mstart, mend)))
+        sb.write_string("_M(")
+        sb.write_string(mn)
+        sb.write_char(')')
+        i = mend
+        continue
       }
     }
     sb.write_byte((c & 255).to_byte())
@@ -750,62 +733,21 @@ fn diag_native_sym_priority(name : String, is_local : Bool) -> Int {
 }
 
 ///|
+/// Zero-closure index-sort key for `diag_native_sort_order`.
+enum DiagNativeSortKey {
+  DnsRanges(Array[(Int64, Int64)])
+  DnsClamped(Array[DiagNativeClampedSym])
+  DnsSyms(Array[DiagNativeSym])
+  DnsPkgs(Array[DiagNativePkg])
+  DnsPkgDiffs(Array[(String, Int64, Int64, Int64)])
+  DnsSymDiffs(Array[DiagNativeSymDiff])
+}
+
+///|
 fn diag_native_range_less(a : (Int64, Int64), b : (Int64, Int64)) -> Bool {
   let (a0, a1) = a
   let (b0, b1) = b
   if a0 != b0 { a0 < b0 } else { a1 < b1 }
-}
-
-///|
-fn diag_native_sort_ranges(arr : Array[(Int64, Int64)]) -> Array[(Int64, Int64)] {
-  let n = arr.length()
-  if n <= 1 {
-    return arr
-  }
-  let mut src = arr
-  let mut dst : Array[(Int64, Int64)] = []
-  let mut k = 0
-  while k < n {
-    dst.push(arr[k])
-    k = k + 1
-  }
-  let mut width = 1
-  while width < n {
-    let mut left = 0
-    while left < n {
-      let mid = if left + width < n { left + width } else { n }
-      let right = if left + width * 2 < n { left + width * 2 } else { n }
-      let mut i = left
-      let mut j = mid
-      let mut out = left
-      while i < mid && j < right {
-        if diag_native_range_less(src[i], src[j]) {
-          dst[out] = src[i]
-          i = i + 1
-        } else {
-          dst[out] = src[j]
-          j = j + 1
-        }
-        out = out + 1
-      }
-      while i < mid {
-        dst[out] = src[i]
-        i = i + 1
-        out = out + 1
-      }
-      while j < right {
-        dst[out] = src[j]
-        j = j + 1
-        out = out + 1
-      }
-      left = left + width * 2
-    }
-    let tmp = src
-    src = dst
-    dst = tmp
-    width = width * 2
-  }
-  src
 }
 
 ///|
@@ -823,58 +765,6 @@ fn diag_native_clamped_less(a : DiagNativeClampedSym, b : DiagNativeClampedSym) 
 }
 
 ///|
-fn diag_native_sort_clamped(arr : Array[DiagNativeClampedSym]) -> Array[DiagNativeClampedSym] {
-  let n = arr.length()
-  if n <= 1 {
-    return arr
-  }
-  let mut src = arr
-  let mut dst : Array[DiagNativeClampedSym] = []
-  let mut k = 0
-  while k < n {
-    dst.push(arr[k])
-    k = k + 1
-  }
-  let mut width = 1
-  while width < n {
-    let mut left = 0
-    while left < n {
-      let mid = if left + width < n { left + width } else { n }
-      let right = if left + width * 2 < n { left + width * 2 } else { n }
-      let mut i = left
-      let mut j = mid
-      let mut out = left
-      while i < mid && j < right {
-        if diag_native_clamped_less(src[i], src[j]) {
-          dst[out] = src[i]
-          i = i + 1
-        } else {
-          dst[out] = src[j]
-          j = j + 1
-        }
-        out = out + 1
-      }
-      while i < mid {
-        dst[out] = src[i]
-        i = i + 1
-        out = out + 1
-      }
-      while j < right {
-        dst[out] = src[j]
-        j = j + 1
-        out = out + 1
-      }
-      left = left + width * 2
-    }
-    let tmp = src
-    src = dst
-    dst = tmp
-    width = width * 2
-  }
-  src
-}
-
-///|
 fn diag_native_sym_less(a : DiagNativeSym, b : DiagNativeSym) -> Bool {
   if a.bytes != b.bytes {
     a.bytes > b.bytes
@@ -884,116 +774,12 @@ fn diag_native_sym_less(a : DiagNativeSym, b : DiagNativeSym) -> Bool {
 }
 
 ///|
-fn diag_native_sort_syms(syms : Array[DiagNativeSym]) -> Array[DiagNativeSym] {
-  let n = syms.length()
-  if n <= 1 {
-    return syms
-  }
-  let mut src = syms
-  let mut dst : Array[DiagNativeSym] = []
-  let mut k = 0
-  while k < n {
-    dst.push(syms[k])
-    k = k + 1
-  }
-  let mut width = 1
-  while width < n {
-    let mut left = 0
-    while left < n {
-      let mid = if left + width < n { left + width } else { n }
-      let right = if left + width * 2 < n { left + width * 2 } else { n }
-      let mut i = left
-      let mut j = mid
-      let mut out = left
-      while i < mid && j < right {
-        if diag_native_sym_less(src[i], src[j]) {
-          dst[out] = src[i]
-          i = i + 1
-        } else {
-          dst[out] = src[j]
-          j = j + 1
-        }
-        out = out + 1
-      }
-      while i < mid {
-        dst[out] = src[i]
-        i = i + 1
-        out = out + 1
-      }
-      while j < right {
-        dst[out] = src[j]
-        j = j + 1
-        out = out + 1
-      }
-      left = left + width * 2
-    }
-    let tmp = src
-    src = dst
-    dst = tmp
-    width = width * 2
-  }
-  src
-}
-
-///|
 fn diag_native_pkg_less(a : DiagNativePkg, b : DiagNativePkg) -> Bool {
   if a.code_bytes != b.code_bytes {
     a.code_bytes > b.code_bytes
   } else {
     a.pkg < b.pkg
   }
-}
-
-///|
-fn diag_native_sort_pkgs(pkgs : Array[DiagNativePkg]) -> Array[DiagNativePkg] {
-  let n = pkgs.length()
-  if n <= 1 {
-    return pkgs
-  }
-  let mut src = pkgs
-  let mut dst : Array[DiagNativePkg] = []
-  let mut k = 0
-  while k < n {
-    dst.push(pkgs[k])
-    k = k + 1
-  }
-  let mut width = 1
-  while width < n {
-    let mut left = 0
-    while left < n {
-      let mid = if left + width < n { left + width } else { n }
-      let right = if left + width * 2 < n { left + width * 2 } else { n }
-      let mut i = left
-      let mut j = mid
-      let mut out = left
-      while i < mid && j < right {
-        if diag_native_pkg_less(src[i], src[j]) {
-          dst[out] = src[i]
-          i = i + 1
-        } else {
-          dst[out] = src[j]
-          j = j + 1
-        }
-        out = out + 1
-      }
-      while i < mid {
-        dst[out] = src[i]
-        i = i + 1
-        out = out + 1
-      }
-      while j < right {
-        dst[out] = src[j]
-        j = j + 1
-        out = out + 1
-      }
-      left = left + width * 2
-    }
-    let tmp = src
-    src = dst
-    dst = tmp
-    width = width * 2
-  }
-  src
 }
 
 ///|
@@ -1009,60 +795,6 @@ fn diag_native_pkg_diff_less(
 }
 
 ///|
-fn diag_native_sort_pkg_diffs(
-  arr : Array[(String, Int64, Int64, Int64)],
-) -> Array[(String, Int64, Int64, Int64)] {
-  let n = arr.length()
-  if n <= 1 {
-    return arr
-  }
-  let mut src = arr
-  let mut dst : Array[(String, Int64, Int64, Int64)] = []
-  let mut k = 0
-  while k < n {
-    dst.push(arr[k])
-    k = k + 1
-  }
-  let mut width = 1
-  while width < n {
-    let mut left = 0
-    while left < n {
-      let mid = if left + width < n { left + width } else { n }
-      let right = if left + width * 2 < n { left + width * 2 } else { n }
-      let mut i = left
-      let mut j = mid
-      let mut out = left
-      while i < mid && j < right {
-        if diag_native_pkg_diff_less(src[i], src[j]) {
-          dst[out] = src[i]
-          i = i + 1
-        } else {
-          dst[out] = src[j]
-          j = j + 1
-        }
-        out = out + 1
-      }
-      while i < mid {
-        dst[out] = src[i]
-        i = i + 1
-        out = out + 1
-      }
-      while j < right {
-        dst[out] = src[j]
-        j = j + 1
-        out = out + 1
-      }
-      left = left + width * 2
-    }
-    let tmp = src
-    src = dst
-    dst = tmp
-    width = width * 2
-  }
-  src
-}
-
-///|
 fn diag_native_sym_diff_less(a : DiagNativeSymDiff, b : DiagNativeSymDiff) -> Bool {
   let aabs = if a.delta_bytes < 0L { 0L - a.delta_bytes } else { a.delta_bytes }
   let babs = if b.delta_bytes < 0L { 0L - b.delta_bytes } else { b.delta_bytes }
@@ -1070,16 +802,26 @@ fn diag_native_sym_diff_less(a : DiagNativeSymDiff, b : DiagNativeSymDiff) -> Bo
 }
 
 ///|
-fn diag_native_sort_sym_diffs(arr : Array[DiagNativeSymDiff]) -> Array[DiagNativeSymDiff] {
-  let n = arr.length()
-  if n <= 1 {
-    return arr
+fn diag_native_sort_less_at(key : DiagNativeSortKey, i : Int, j : Int) -> Bool {
+  match key {
+    DnsRanges(arr) => diag_native_range_less(arr[i], arr[j])
+    DnsClamped(arr) => diag_native_clamped_less(arr[i], arr[j])
+    DnsSyms(arr) => diag_native_sym_less(arr[i], arr[j])
+    DnsPkgs(arr) => diag_native_pkg_less(arr[i], arr[j])
+    DnsPkgDiffs(arr) => diag_native_pkg_diff_less(arr[i], arr[j])
+    DnsSymDiffs(arr) => diag_native_sym_diff_less(arr[i], arr[j])
   }
-  let mut src = arr
-  let mut dst : Array[DiagNativeSymDiff] = []
+}
+
+///|
+/// Single bottom-up merge sort over indices `0..n` (zero closures, zero RC churn in the loop).
+fn diag_native_sort_order(key : DiagNativeSortKey, n : Int) -> Array[Int] {
+  let mut src : Array[Int] = []
+  let mut dst : Array[Int] = []
   let mut k = 0
   while k < n {
-    dst.push(arr[k])
+    src.push(k)
+    dst.push(k)
     k = k + 1
   }
   let mut width = 1
@@ -1092,7 +834,7 @@ fn diag_native_sort_sym_diffs(arr : Array[DiagNativeSymDiff]) -> Array[DiagNativ
       let mut j = mid
       let mut out = left
       while i < mid && j < right {
-        if diag_native_sym_diff_less(src[i], src[j]) {
+        if diag_native_sort_less_at(key, src[i], src[j]) {
           dst[out] = src[i]
           i = i + 1
         } else {
@@ -1119,6 +861,67 @@ fn diag_native_sort_sym_diffs(arr : Array[DiagNativeSymDiff]) -> Array[DiagNativ
     width = width * 2
   }
   src
+}
+
+///|
+fn diag_native_gather[T](arr : Array[T], order : Array[Int]) -> Array[T] {
+  let out : Array[T] = []
+  let mut k = 0
+  while k < order.length() {
+    out.push(arr[order[k]])
+    k = k + 1
+  }
+  out
+}
+
+///|
+fn diag_native_sort_ranges(arr : Array[(Int64, Int64)]) -> Array[(Int64, Int64)] {
+  let n = arr.length()
+  if n <= 1 { return arr }
+  let order = diag_native_sort_order(DnsRanges(arr), n)
+  diag_native_gather(arr, order)
+}
+
+///|
+fn diag_native_sort_clamped(arr : Array[DiagNativeClampedSym]) -> Array[DiagNativeClampedSym] {
+  let n = arr.length()
+  if n <= 1 { return arr }
+  let order = diag_native_sort_order(DnsClamped(arr), n)
+  diag_native_gather(arr, order)
+}
+
+///|
+fn diag_native_sort_syms(syms : Array[DiagNativeSym]) -> Array[DiagNativeSym] {
+  let n = syms.length()
+  if n <= 1 { return syms }
+  let order = diag_native_sort_order(DnsSyms(syms), n)
+  diag_native_gather(syms, order)
+}
+
+///|
+fn diag_native_sort_pkgs(pkgs : Array[DiagNativePkg]) -> Array[DiagNativePkg] {
+  let n = pkgs.length()
+  if n <= 1 { return pkgs }
+  let order = diag_native_sort_order(DnsPkgs(pkgs), n)
+  diag_native_gather(pkgs, order)
+}
+
+///|
+fn diag_native_sort_pkg_diffs(
+  arr : Array[(String, Int64, Int64, Int64)],
+) -> Array[(String, Int64, Int64, Int64)] {
+  let n = arr.length()
+  if n <= 1 { return arr }
+  let order = diag_native_sort_order(DnsPkgDiffs(arr), n)
+  diag_native_gather(arr, order)
+}
+
+///|
+fn diag_native_sort_sym_diffs(arr : Array[DiagNativeSymDiff]) -> Array[DiagNativeSymDiff] {
+  let n = arr.length()
+  if n <= 1 { return arr }
+  let order = diag_native_sort_order(DnsSymDiffs(arr), n)
+  diag_native_gather(arr, order)
 }
 
 ///|
@@ -1343,6 +1146,24 @@ fn diag_native_pct_x10(part : Int64, whole : Int64) -> String {
 }
 
 ///|
+fn diag_native_count_unmatched_bases(
+  pkgs : Array[DiagNativePkg],
+  matched : Map[String, Bool],
+) -> (Map[String, Int], Map[String, String]) {
+  let cnt : Map[String, Int] = Map([])
+  let raw : Map[String, String] = Map([])
+  let mut i = 0
+  while i < pkgs.length() {
+    let p = pkgs[i]
+    if matched.get(p.pkg) != Some(true) && p.base_name.length() > 0 {
+      cnt.set(p.base_name, cnt.get(p.base_name).unwrap_or(0) + 1)
+      raw.set(p.base_name, p.pkg)
+    }
+    i = i + 1
+  }
+  (cnt, raw)
+}
+
 ///|
 /// Joint 2-phase package diff pairing:
 /// Phase 1 pairs exact raw package IDs first (preserving unchanged hashed deps
@@ -1389,36 +1210,8 @@ fn diag_native_compute_pkg_diff(
   // Phase 2: unique base-name pairing among remaining unmatched hashed packages.
   // Operating strictly on `old.packages` / `cur.packages` partitions every package
   // into exactly one bucket so sum(pkg_deltas) == cur.attributed - old.attributed.
-  let old_base_cnt : Map[String, Int] = Map([])
-  let old_base_raw : Map[String, String] = Map([])
-  i = 0
-  while i < old.packages.length() {
-    let p = old.packages[i]
-    if matched_old.get(p.pkg) != Some(true) && p.base_name.length() > 0 {
-      let c = match old_base_cnt.get(p.base_name) {
-        Some(v) => v + 1
-        None => 1
-      }
-      old_base_cnt.set(p.base_name, c)
-      old_base_raw.set(p.base_name, p.pkg)
-    }
-    i = i + 1
-  }
-  let cur_base_cnt : Map[String, Int] = Map([])
-  let cur_base_raw : Map[String, String] = Map([])
-  i = 0
-  while i < cur.packages.length() {
-    let p = cur.packages[i]
-    if matched_cur.get(p.pkg) != Some(true) && p.base_name.length() > 0 {
-      let c = match cur_base_cnt.get(p.base_name) {
-        Some(v) => v + 1
-        None => 1
-      }
-      cur_base_cnt.set(p.base_name, c)
-      cur_base_raw.set(p.base_name, p.pkg)
-    }
-    i = i + 1
-  }
+  let (old_base_cnt, old_base_raw) = diag_native_count_unmatched_bases(old.packages, matched_old)
+  let (cur_base_cnt, _) = diag_native_count_unmatched_bases(cur.packages, matched_cur)
   let old_remap : Map[String, String] = Map([])
   i = 0
   while i < cur.packages.length() {
@@ -1513,23 +1306,20 @@ fn diag_native_embedded_pkgs(rep : DiagNativeReport, known : Map[String, Int64])
       if s.code_unit_at(i) == 48 {
         let tag = s.code_unit_at(i + 1)
         if tag == 80 {
-          let (la, p1) = diag_native_parse_uint_at(s, i + 2)
-          if p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
-            let aend = p1 + 1 + la
-            if aend + 2 < n && s.code_unit_at(aend) == 95 && s.code_unit_at(aend + 1) == 78 {
-              let a = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, p1 + 1, aend)))
-              diag_native_add_embedded(diag_native_qual_head(a, true), known, out)
-              let (lb, p2) = diag_native_parse_uint_at(s, aend + 2)
-              if p2 > aend + 2 && p2 < n && s.code_unit_at(p2) == 95 && p2 + 1 + lb <= n {
-                let b = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, p2 + 1, p2 + 1 + lb)))
-                diag_native_add_embedded(diag_native_qual_head(b, false), known, out)
-              }
+          let (astart, aend) = diag_native_parse_len_arg(s, i + 2, n, true, n)
+          if astart >= 0 && aend + 2 < n && s.code_unit_at(aend) == 95 && s.code_unit_at(aend + 1) == 78 {
+            let a = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, astart, aend)))
+            diag_native_add_embedded(diag_native_qual_head(a, true), known, out)
+            let (bstart, bend) = diag_native_parse_len_arg(s, aend + 2, n, true, n)
+            if bstart >= 0 {
+              let b = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, bstart, bend)))
+              diag_native_add_embedded(diag_native_qual_head(b, false), known, out)
             }
           }
         } else if tag == 78 {
-          let (nl, p1) = diag_native_parse_uint_at(s, i + 2)
-          if nl > 0 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 && p1 + 1 + nl <= n {
-            let nm = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, p1 + 1, p1 + 1 + nl)))
+          let (nstart, nend) = diag_native_parse_len_arg(s, i + 2, n, false, n)
+          if nstart >= 0 {
+            let nm = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, nstart, nend)))
             diag_native_add_embedded(diag_native_qual_head(nm, false), known, out)
           }
         }
@@ -1566,6 +1356,32 @@ fn diag_native_add_embedded(q : String, known : Map[String, Int64], out : Array[
 }
 
 ///|
+fn diag_native_accum_sym_diff(
+  syms : Array[DiagNativeSym],
+  remap : Map[String, String],
+  normalize : Bool,
+) -> (Map[String, Int64], Map[String, String], Array[String]) {
+  let bytes_map : Map[String, Int64] = Map([])
+  let pkg_map : Map[String, String] = Map([])
+  let keys : Array[String] = []
+  let mut i = 0
+  while i < syms.length() {
+    let s = syms[i]
+    let (dk, dp) = diag_native_sym_diff_id(s, remap, normalize)
+    match bytes_map.get(dk) {
+      Some(prev) => bytes_map.set(dk, prev + s.bytes)
+      None => {
+        bytes_map.set(dk, s.bytes)
+        pkg_map.set(dk, dp)
+        keys.push(dk)
+      }
+    }
+    i = i + 1
+  }
+  (bytes_map, pkg_map, keys)
+}
+
+///|
 fn diag_native_sym_diff_entries(
   cur : DiagNativeReport,
   old : DiagNativeReport,
@@ -1573,42 +1389,10 @@ fn diag_native_sym_diff_entries(
 ) -> Array[DiagNativeSymDiff] {
   let normalize = old_remap.length() > 0
   let empty_remap : Map[String, String] = Map([])
-  let old_bytes_map : Map[String, Int64] = Map([])
-  let old_pkg_map : Map[String, String] = Map([])
-  let old_keys : Array[String] = []
-  let mut i = 0
-  while i < old.symbols.length() {
-    let s = old.symbols[i]
-    let (dk, dp) = diag_native_sym_diff_id(s, old_remap, normalize)
-    match old_bytes_map.get(dk) {
-      Some(prev) => old_bytes_map.set(dk, prev + s.bytes)
-      None => {
-        old_bytes_map.set(dk, s.bytes)
-        old_pkg_map.set(dk, dp)
-        old_keys.push(dk)
-      }
-    }
-    i = i + 1
-  }
-  let cur_bytes_map : Map[String, Int64] = Map([])
-  let cur_pkg_map : Map[String, String] = Map([])
-  let cur_keys : Array[String] = []
-  i = 0
-  while i < cur.symbols.length() {
-    let s = cur.symbols[i]
-    let (dk, dp) = diag_native_sym_diff_id(s, empty_remap, normalize)
-    match cur_bytes_map.get(dk) {
-      Some(prev) => cur_bytes_map.set(dk, prev + s.bytes)
-      None => {
-        cur_bytes_map.set(dk, s.bytes)
-        cur_pkg_map.set(dk, dp)
-        cur_keys.push(dk)
-      }
-    }
-    i = i + 1
-  }
+  let (old_bytes_map, old_pkg_map, old_keys) = diag_native_accum_sym_diff(old.symbols, old_remap, normalize)
+  let (cur_bytes_map, cur_pkg_map, cur_keys) = diag_native_accum_sym_diff(cur.symbols, empty_remap, normalize)
   let out : Array[DiagNativeSymDiff] = []
-  i = 0
+  let mut i = 0
   while i < cur_keys.length() {
     let k = cur_keys[i]
     let nb = cur_bytes_map.get(k).unwrap_or(0L)
@@ -1648,134 +1432,123 @@ fn diag_native_sym_diff_entries(
 }
 
 ///|
+fn dn_jstr(sb : StringBuilder, prefix : String, v : String) -> Unit {
+  sb.write_string(prefix)
+  sb.write_string(json_quote(v))
+}
+
+///|
+fn dn_ji64(sb : StringBuilder, prefix : String, v : Int64) -> Unit {
+  sb.write_string(prefix)
+  sb.write_string(v.to_string())
+}
+
+///|
+fn dn_jbool(sb : StringBuilder, prefix : String, v : Bool) -> Unit {
+  sb.write_string(prefix)
+  sb.write_string(if v { "true" } else { "false" })
+}
+
+///|
+fn dn_jdelta_fields(sb : StringBuilder, old_b : Int64, new_b : Int64, dl : Int64) -> Unit {
+  dn_ji64(sb, ",\"old_bytes\":", old_b)
+  dn_ji64(sb, ",\"new_bytes\":", new_b)
+  dn_ji64(sb, ",\"delta_bytes\":", dl)
+  sb.write_char('}')
+}
+
+///|
 fn diag_native_render_json(
   rep : DiagNativeReport,
   old : Option[DiagNativeReport],
   top_n : Int,
 ) -> String {
   let sb = StringBuilder()
-  sb.write_string("{\"ok\":true,\"format\":")
-  sb.write_string(json_quote(rep.format))
-  sb.write_string(",\"symbol_bounds\":")
-  sb.write_string(json_quote(rep.symbol_bounds))
-  sb.write_string(",\"analysis\":")
-  sb.write_string(json_quote(diag_native_analysis_kind(rep)))
+  dn_jbool(sb, "{\"ok\":", true)
+  dn_jstr(sb, ",\"format\":", rep.format)
+  dn_jstr(sb, ",\"symbol_bounds\":", rep.symbol_bounds)
+  dn_jstr(sb, ",\"analysis\":", diag_native_analysis_kind(rep))
   let reason = diag_native_partial_reason(rep)
   if reason.length() > 0 {
-    sb.write_string(",\"reason\":")
-    sb.write_string(json_quote(reason))
+    dn_jstr(sb, ",\"reason\":", reason)
   }
-  sb.write_string(",\"total_bytes\":")
-  sb.write_string(rep.total_bytes.to_string())
-  sb.write_string(",\"text_bytes\":")
-  sb.write_string(rep.text_bytes.to_string())
-  sb.write_string(",\"attributed_code_bytes\":")
-  sb.write_string(rep.attributed_code_bytes.to_string())
-  sb.write_string(",\"init_consts_body_bytes\":")
-  sb.write_string(rep.init_consts_body_bytes.to_string())
-  sb.write_string(",\"init_consts_body_fns\":")
-  sb.write_string(rep.init_consts_body_fns.to_string())
+  dn_ji64(sb, ",\"total_bytes\":", rep.total_bytes)
+  dn_ji64(sb, ",\"text_bytes\":", rep.text_bytes)
+  dn_ji64(sb, ",\"attributed_code_bytes\":", rep.attributed_code_bytes)
+  dn_ji64(sb, ",\"init_consts_body_bytes\":", rep.init_consts_body_bytes)
+  dn_ji64(sb, ",\"init_consts_body_fns\":", rep.init_consts_body_fns.to_int64())
   sb.write_string(",\"sections\":[")
   let mut i = 0
   while i < rep.sections.length() {
-    if i > 0 { sb.write_string(",") }
+    if i > 0 { sb.write_char(',') }
     let sec = rep.sections[i]
-    sb.write_string("{\"name\":")
-    sb.write_string(json_quote(sec.name))
-    sb.write_string(",\"bytes\":")
-    sb.write_string(sec.bytes.to_string())
-    sb.write_string(",\"exec\":")
-    sb.write_string(if sec.is_exec { "true" } else { "false" })
-    sb.write_string("}")
+    dn_jstr(sb, "{\"name\":", sec.name)
+    dn_ji64(sb, ",\"bytes\":", sec.bytes)
+    dn_jbool(sb, ",\"exec\":", sec.is_exec)
+    sb.write_char('}')
     i = i + 1
   }
   sb.write_string("],\"packages\":[")
   let denom = if rep.attributed_code_bytes > 0L { rep.attributed_code_bytes } else { rep.text_bytes }
   i = 0
   while i < rep.packages.length() {
-    if i > 0 { sb.write_string(",") }
+    if i > 0 { sb.write_char(',') }
     let p = rep.packages[i]
-    sb.write_string("{\"pkg\":")
-    sb.write_string(json_quote(p.pkg))
+    dn_jstr(sb, "{\"pkg\":", p.pkg)
     if p.base_name.length() > 0 {
-      sb.write_string(",\"base_name\":")
-      sb.write_string(json_quote(p.base_name))
+      dn_jstr(sb, ",\"base_name\":", p.base_name)
     }
-    sb.write_string(",\"code_bytes\":")
-    sb.write_string(p.code_bytes.to_string())
-    sb.write_string(",\"fn_count\":")
-    sb.write_string(p.fn_count.to_string())
-    sb.write_string(",\"init_consts_body_bytes\":")
-    sb.write_string(p.init_consts_body_bytes.to_string())
-    sb.write_string(",\"init_consts_body_fns\":")
-    sb.write_string(p.init_consts_body_fns.to_string())
+    dn_ji64(sb, ",\"code_bytes\":", p.code_bytes)
+    dn_ji64(sb, ",\"fn_count\":", p.fn_count.to_int64())
+    dn_ji64(sb, ",\"init_consts_body_bytes\":", p.init_consts_body_bytes)
+    dn_ji64(sb, ",\"init_consts_body_fns\":", p.init_consts_body_fns.to_int64())
     sb.write_string(",\"share_pct\":")
     sb.write_string(diag_native_pct_x10(p.code_bytes, denom))
-    sb.write_string("}")
+    sb.write_char('}')
     i = i + 1
   }
   sb.write_string("],\"top_symbols\":[")
   let lim_s = if rep.symbols.length() < top_n { rep.symbols.length() } else { top_n }
   i = 0
   while i < lim_s {
-    if i > 0 { sb.write_string(",") }
+    if i > 0 { sb.write_char(',') }
     let s = rep.symbols[i]
-    sb.write_string("{\"name\":")
-    sb.write_string(json_quote(s.name))
-    sb.write_string(",\"pkg\":")
-    sb.write_string(json_quote(s.pkg))
-    sb.write_string(",\"bytes\":")
-    sb.write_string(s.bytes.to_string())
-    sb.write_string(",\"init_consts_body\":")
-    sb.write_string(if s.is_init_consts_body { "true" } else { "false" })
-    sb.write_string("}")
+    dn_jstr(sb, "{\"name\":", s.name)
+    dn_jstr(sb, ",\"pkg\":", s.pkg)
+    dn_ji64(sb, ",\"bytes\":", s.bytes)
+    dn_jbool(sb, ",\"init_consts_body\":", s.is_init_consts_body)
+    sb.write_char('}')
     i = i + 1
   }
   sb.write_string("],\"top_init_consts_bodies\":[")
   let lim_ic = if rep.init_symbols.length() < top_n { rep.init_symbols.length() } else { top_n }
   i = 0
   while i < lim_ic {
-    if i > 0 { sb.write_string(",") }
+    if i > 0 { sb.write_char(',') }
     let s = rep.init_symbols[i]
-    sb.write_string("{\"name\":")
-    sb.write_string(json_quote(s.name))
-    sb.write_string(",\"pkg\":")
-    sb.write_string(json_quote(s.pkg))
-    sb.write_string(",\"bytes\":")
-    sb.write_string(s.bytes.to_string())
-    sb.write_string("}")
+    dn_jstr(sb, "{\"name\":", s.name)
+    dn_jstr(sb, ",\"pkg\":", s.pkg)
+    dn_ji64(sb, ",\"bytes\":", s.bytes)
+    sb.write_char('}')
     i = i + 1
   }
-  sb.write_string("]")
+  sb.write_char(']')
   match old {
     Some(prev) => {
-      sb.write_string(",\"diff\":{\"old_total_bytes\":")
-      sb.write_string(prev.total_bytes.to_string())
-      sb.write_string(",\"delta_total_bytes\":")
-      sb.write_string((rep.total_bytes - prev.total_bytes).to_string())
-      sb.write_string(",\"old_text_bytes\":")
-      sb.write_string(prev.text_bytes.to_string())
-      sb.write_string(",\"delta_text_bytes\":")
-      sb.write_string((rep.text_bytes - prev.text_bytes).to_string())
-      sb.write_string(",\"old_init_consts_body_bytes\":")
-      sb.write_string(prev.init_consts_body_bytes.to_string())
-      sb.write_string(",\"delta_init_consts_body_bytes\":")
-      sb.write_string((rep.init_consts_body_bytes - prev.init_consts_body_bytes).to_string())
+      dn_ji64(sb, ",\"diff\":{\"old_total_bytes\":", prev.total_bytes)
+      dn_ji64(sb, ",\"delta_total_bytes\":", rep.total_bytes - prev.total_bytes)
+      dn_ji64(sb, ",\"old_text_bytes\":", prev.text_bytes)
+      dn_ji64(sb, ",\"delta_text_bytes\":", rep.text_bytes - prev.text_bytes)
+      dn_ji64(sb, ",\"old_init_consts_body_bytes\":", prev.init_consts_body_bytes)
+      dn_ji64(sb, ",\"delta_init_consts_body_bytes\":", rep.init_consts_body_bytes - prev.init_consts_body_bytes)
       sb.write_string(",\"packages\":[")
       let (deltas, old_remap) = diag_native_compute_pkg_diff(rep, prev)
       i = 0
       while i < deltas.length() {
-        if i > 0 { sb.write_string(",") }
+        if i > 0 { sb.write_char(',') }
         let (pn, ob, nb, dl) = deltas[i]
-        sb.write_string("{\"pkg\":")
-        sb.write_string(json_quote(pn))
-        sb.write_string(",\"old_bytes\":")
-        sb.write_string(ob.to_string())
-        sb.write_string(",\"new_bytes\":")
-        sb.write_string(nb.to_string())
-        sb.write_string(",\"delta_bytes\":")
-        sb.write_string(dl.to_string())
-        sb.write_string("}")
+        dn_jstr(sb, "{\"pkg\":", pn)
+        dn_jdelta_fields(sb, ob, nb, dl)
         i = i + 1
       }
       sb.write_string("],\"top_symbol_changes\":[")
@@ -1783,27 +1556,36 @@ fn diag_native_render_json(
       let lim_sd = if sdeltas.length() < top_n { sdeltas.length() } else { top_n }
       i = 0
       while i < lim_sd {
-        if i > 0 { sb.write_string(",") }
+        if i > 0 { sb.write_char(',') }
         let sd = sdeltas[i]
-        sb.write_string("{\"name\":")
-        sb.write_string(json_quote(sd.name))
-        sb.write_string(",\"pkg\":")
-        sb.write_string(json_quote(sd.pkg))
-        sb.write_string(",\"old_bytes\":")
-        sb.write_string(sd.old_bytes.to_string())
-        sb.write_string(",\"new_bytes\":")
-        sb.write_string(sd.new_bytes.to_string())
-        sb.write_string(",\"delta_bytes\":")
-        sb.write_string(sd.delta_bytes.to_string())
-        sb.write_string("}")
+        dn_jstr(sb, "{\"name\":", sd.name)
+        dn_jstr(sb, ",\"pkg\":", sd.pkg)
+        dn_jdelta_fields(sb, sd.old_bytes, sd.new_bytes, sd.delta_bytes)
         i = i + 1
       }
       sb.write_string("]}")
     }
     None => ()
   }
-  sb.write_string("}")
+  sb.write_char('}')
   sb.to_string()
+}
+
+///|
+fn diag_native_write_delta_bytes(
+  sb : StringBuilder,
+  old_b : Int64,
+  new_b : Int64,
+  dl : Int64,
+) -> Unit {
+  sb.write_string(": ")
+  sb.write_string(old_b.to_string())
+  sb.write_string(" -> ")
+  sb.write_string(new_b.to_string())
+  sb.write_string(" B (")
+  if dl > 0L { sb.write_char('+') }
+  sb.write_string(dl.to_string())
+  sb.write_string(" B)\n")
 }
 
 ///|
@@ -1932,14 +1714,7 @@ fn diag_native_render_text(
         let (pn, ob, nb, dl) = deltas[i]
         sb.write_string("  ")
         sb.write_string(pn)
-        sb.write_string(": ")
-        sb.write_string(ob.to_string())
-        sb.write_string(" -> ")
-        sb.write_string(nb.to_string())
-        sb.write_string(" B (")
-        sb.write_string((if dl > 0L { "+" } else { "" }))
-        sb.write_string(dl.to_string())
-        sb.write_string(" B)\n")
+        diag_native_write_delta_bytes(sb, ob, nb, dl)
         i = i + 1
       }
       let sdeltas = diag_native_sym_diff_entries(rep, prev, old_remap)
@@ -1953,14 +1728,7 @@ fn diag_native_render_text(
           sb.write_string(sd.pkg)
           sb.write_string("] ")
           sb.write_string(sd.name)
-          sb.write_string(": ")
-          sb.write_string(sd.old_bytes.to_string())
-          sb.write_string(" -> ")
-          sb.write_string(sd.new_bytes.to_string())
-          sb.write_string(" B (")
-          sb.write_string((if sd.delta_bytes > 0L { "+" } else { "" }))
-          sb.write_string(sd.delta_bytes.to_string())
-          sb.write_string(" B)\n")
+          diag_native_write_delta_bytes(sb, sd.old_bytes, sd.new_bytes, sd.delta_bytes)
           i = i + 1
         }
       }

@@ -744,60 +744,204 @@ pub fn prof_parse_sidecar_sites(text : String) -> Map[String, ProfSidecarSite] {
 }
 
 ///|
+fn prof_parse_i64_range(toks : Array[String], start : Int, count : Int) -> Option[Array[Int64]] {
+  let out : Array[Int64] = []
+  let mut k = 0
+  while k < count {
+    match prof_parse_i64(toks[start + k]) {
+      Some(x) => out.push(x)
+      None => return None
+    }
+    k = k + 1
+  }
+  Some(out)
+}
+
+///|
+fn prof_meta_i64(v : String, cur : Int64) -> Int64 {
+  prof_parse_i64(v).unwrap_or(cur)
+}
+
+///|
+fn prof_raw_parse_meta(acc : ProfRawAcc, toks : Array[String]) -> Unit {
+  let mut ti = 1
+  while ti < toks.length() {
+    let kv = toks[ti]
+    let eq = dm_find_sub(kv, "=", 0)
+    if eq > 0 {
+      let k = slice_str(kv, 0, eq)
+      let v = slice_str(kv, eq + 1, kv.length())
+      match k {
+        "target" => acc.target = v
+        "modes" => acc.modes = prof_meta_i64(v, acc.modes.to_int64()).to_int()
+        "build_modes" => acc.build_modes = prof_meta_i64(v, acc.build_modes.to_int64()).to_int()
+        "cpu_stack_mode" => acc.cpu_stack_mode = v
+        "sample_rate" => acc.sample_rate = prof_meta_i64(v, acc.sample_rate.to_int64()).to_int()
+        "hz" => acc.hz = prof_meta_i64(v, acc.hz.to_int64()).to_int()
+        "retained" => acc.retained = v == "1" || v == "true"
+        "retained_truncated" => acc.retained_truncated = v == "1" || v == "true"
+        "wall_us" => acc.wall_us = prof_meta_i64(v, acc.wall_us)
+        "cpu_us" => acc.cpu_us = prof_meta_i64(v, acc.cpu_us)
+        "peak_rss_kb" => acc.peak_rss_kb = prof_meta_i64(v, acc.peak_rss_kb)
+        "dropped_cpu" => acc.dropped_cpu = prof_meta_i64(v, acc.dropped_cpu)
+        "dropped_alloc" => acc.dropped_alloc = prof_meta_i64(v, acc.dropped_alloc)
+        "dropped_rc" => acc.dropped_rc = prof_meta_i64(v, acc.dropped_rc)
+        "dropped_sites" => acc.dropped_sites = prof_meta_i64(v, acc.dropped_sites)
+        "truncated_cpu" => acc.truncated_cpu = prof_meta_i64(v, acc.truncated_cpu)
+        "truncated_alloc" => acc.truncated_alloc = prof_meta_i64(v, acc.truncated_alloc)
+        "truncated_rc" => acc.truncated_rc = prof_meta_i64(v, acc.truncated_rc)
+        "incomplete_cpu" => acc.incomplete_cpu = prof_meta_i64(v, acc.incomplete_cpu)
+        "incomplete_alloc" => acc.incomplete_alloc = prof_meta_i64(v, acc.incomplete_alloc)
+        "incomplete_rc" => acc.incomplete_rc = prof_meta_i64(v, acc.incomplete_rc)
+        "reserved_bytes" => acc.reserved_bytes = prof_meta_i64(v, acc.reserved_bytes)
+        "peak_reserved_bytes" => acc.peak_reserved_bytes = prof_meta_i64(v, acc.peak_reserved_bytes)
+        "backing_alloc_bytes" => acc.backing_alloc_bytes = prof_meta_i64(v, acc.backing_alloc_bytes)
+        "backing_alloc_count" => acc.backing_alloc_count = prof_meta_i64(v, acc.backing_alloc_count)
+        "backing_free_bytes" => acc.backing_free_bytes = prof_meta_i64(v, acc.backing_free_bytes)
+        "backing_inuse_bytes" => acc.backing_inuse_bytes = prof_meta_i64(v, acc.backing_inuse_bytes)
+        "hw_counters_ok" => acc.hw_counters_ok = v == "1" || v == "true"
+        "hw_instructions" => acc.hw_instructions = prof_meta_i64(v, acc.hw_instructions)
+        "hw_cycles" => acc.hw_cycles = prof_meta_i64(v, acc.hw_cycles)
+        _ => ()
+      }
+    }
+    ti = ti + 1
+  }
+}
+
+///|
+struct ProfRawAcc {
+  mut target : String
+  mut modes : Int
+  mut build_modes : Int
+  mut cpu_stack_mode : String
+  mut sample_rate : Int
+  mut hz : Int
+  mut retained : Bool
+  mut retained_truncated : Bool
+  mut wall_us : Int64
+  mut cpu_us : Int64
+  mut peak_rss_kb : Int64
+  mut dropped_cpu : Int64
+  mut dropped_alloc : Int64
+  mut dropped_rc : Int64
+  mut dropped_sites : Int64
+  mut truncated_cpu : Int64
+  mut truncated_alloc : Int64
+  mut truncated_rc : Int64
+  mut incomplete_cpu : Int64
+  mut incomplete_alloc : Int64
+  mut incomplete_rc : Int64
+  mut reserved_bytes : Int64
+  mut peak_reserved_bytes : Int64
+  mut backing_alloc_bytes : Int64
+  mut backing_alloc_count : Int64
+  mut backing_free_bytes : Int64
+  mut backing_inuse_bytes : Int64
+  mut hw_counters_ok : Bool
+  mut hw_instructions : Int64
+  mut hw_cycles : Int64
+  mut anchor_addr : Int64
+  mut anchor_sym : String
+  mut bin_path : String
+  tags : Array[ProfTagRow]
+  types : Array[ProfTypeRow]
+  cpu_pcs : Array[ProfCpuPc]
+  stacks : Array[ProfStackRow]
+  sites : Array[ProfRawSite]
+}
+
+///|
+fn prof_raw_parse_line(acc : ProfRawAcc, head : String, line : String, toks : Array[String]) -> String {
+  match head {
+    "META" => prof_raw_parse_meta(acc, toks)
+    "ANCHOR" => {
+      if toks.length() < 3 { return "malformed ANCHOR line" }
+      match prof_parse_hex_i64(toks[1]) {
+        Some(a) => acc.anchor_addr = a
+        None => return "invalid hex address in ANCHOR line"
+      }
+      acc.anchor_sym = toks[2]
+    }
+    "BIN" => if line.length() > 4 { acc.bin_path = prof_trim_ws(slice_str(line, 4, line.length())) }
+    "TAG" => {
+      if toks.length() < 14 { return "malformed TAG line (expected 13 fields)" }
+      let v = match prof_parse_i64_range(toks, 1, 13) { Some(a) => a; None => return "invalid TAG field" }
+      let tag_id = v[0].to_int()
+      acc.tags.push(ProfTagRow::{
+        tag_id, tag_name: prof_tag_name(tag_id),
+        alloc_count: v[1], alloc_bytes: v[2], free_count: v[3], free_bytes: v[4],
+        inuse_count: v[5], inuse_bytes: v[6], rc_inc: v[7], rc_dec: v[8],
+        rc_atomic_inc: v[9], rc_atomic_dec: v[10], rc_destroy: v[11], rc_immortal: v[12],
+      })
+    }
+    "TYPE" => {
+      if toks.length() < 9 { return "malformed TYPE line (expected 8 fields)" }
+      let tag_id = match prof_parse_i64(toks[1]) { Some(x) => x.to_int(); None => return "invalid TYPE tag_id" }
+      let v = match prof_parse_i64_range(toks, 3, 6) { Some(a) => a; None => return "invalid TYPE field" }
+      acc.types.push(ProfTypeRow::{
+        tag_id, tag_name: prof_tag_name(tag_id), drop_fn_raw: toks[2], type_name: "",
+        alloc_count: v[0], alloc_bytes: v[1], free_count: v[2], free_bytes: v[3],
+        inuse_count: v[4], inuse_bytes: v[5],
+      })
+    }
+    "CPU_PC" => {
+      if toks.length() < 3 { return "malformed CPU_PC line" }
+      match prof_parse_i64(toks[2]) {
+        Some(cnt) => acc.cpu_pcs.push(ProfCpuPc::{ pc_token: toks[1], count: cnt })
+        None => return "invalid CPU_PC count"
+      }
+    }
+    "SITE" => {
+      if toks.length() < 5 { return "malformed SITE line" }
+      let v = match prof_parse_i64_range(toks, 3, 2) { Some(a) => a; None => return "invalid SITE field" }
+      acc.sites.push(ProfRawSite::{ site_id: toks[1], op: toks[2], count: v[0], bytes: v[1] })
+    }
+    "STACK" => {
+      if toks.length() < 5 { return "malformed STACK line" }
+      let v = match prof_parse_i64_range(toks, 2, 3) { Some(a) => a; None => return "invalid STACK field" }
+      let frames : Array[String] = []
+      if toks.length() >= 6 && toks[5].length() > 0 && toks[5] != "-" {
+        let parts = prof_split_char(toks[5], 44)
+        let mut fi = 0
+        while fi < parts.length() {
+          if parts[fi].length() > 0 { frames.push(parts[fi]) }
+          fi = fi + 1
+        }
+      }
+      acc.stacks.push(ProfStackRow::{ kind: toks[1], tag_id: v[0].to_int(), count: v[1], bytes: v[2], frames })
+    }
+    _ => ()
+  }
+  ""
+}
+
+///|
 /// Parses `PIONPROF 1` raw text format (RFC v2 §1.3D).
 pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
   let lines = prof_split_lines(raw)
   let mut seen_header = false
-  let mut target = ""
-  let mut modes = 0
-  let mut build_modes = 0
-  let mut cpu_stack_mode = "pc_only"
-  let mut sample_rate = 1
-  let mut hz = 997
-  let mut retained = false
-  let mut retained_truncated = false
-  let mut wall_us = 0L
-  let mut cpu_us = 0L
-  let mut peak_rss_kb = 0L
-  let mut dropped_cpu = 0L
-  let mut dropped_alloc = 0L
-  let mut dropped_rc = 0L
-  let mut dropped_sites = 0L
-  let mut truncated_cpu = 0L
-  let mut truncated_alloc = 0L
-  let mut truncated_rc = 0L
-  let mut incomplete_cpu = 0L
-  let mut incomplete_alloc = 0L
-  let mut incomplete_rc = 0L
-  let mut reserved_bytes = 0L
-  let mut peak_reserved_bytes = 0L
-  let mut backing_alloc_bytes = 0L
-  let mut backing_alloc_count = 0L
-  let mut backing_free_bytes = 0L
-  let mut backing_inuse_bytes = 0L
-  let mut hw_counters_ok = false
-  let mut hw_instructions = 0L
-  let mut hw_cycles = 0L
-  let mut anchor_addr = 0L
-  let mut anchor_sym = ""
-  let mut bin_path = ""
-  let tags : Array[ProfTagRow] = []
-  let types : Array[ProfTypeRow] = []
-  let cpu_pcs : Array[ProfCpuPc] = []
-  let stacks : Array[ProfStackRow] = []
-  let sites : Array[ProfRawSite] = []
-
+  let acc = ProfRawAcc::{
+    target: "", modes: 0, build_modes: 0, cpu_stack_mode: "pc_only",
+    sample_rate: 1, hz: 997, retained: false, retained_truncated: false,
+    wall_us: 0L, cpu_us: 0L, peak_rss_kb: 0L,
+    dropped_cpu: 0L, dropped_alloc: 0L, dropped_rc: 0L, dropped_sites: 0L,
+    truncated_cpu: 0L, truncated_alloc: 0L, truncated_rc: 0L,
+    incomplete_cpu: 0L, incomplete_alloc: 0L, incomplete_rc: 0L,
+    reserved_bytes: 0L, peak_reserved_bytes: 0L,
+    backing_alloc_bytes: 0L, backing_alloc_count: 0L,
+    backing_free_bytes: 0L, backing_inuse_bytes: 0L,
+    hw_counters_ok: false, hw_instructions: 0L, hw_cycles: 0L,
+    anchor_addr: 0L, anchor_sym: "", bin_path: "",
+    tags: [], types: [], cpu_pcs: [], stacks: [], sites: [],
+  }
   let mut li = 0
   while li < lines.length() {
     let line = prof_trim_ws(lines[li])
     li = li + 1
-    if line.length() == 0 || str_code_at(line, 0) == 35 {
-      continue
-    }
+    if line.length() == 0 || str_code_at(line, 0) == 35 { continue }
     let toks = prof_split_ws(line)
-    if toks.length() == 0 {
-      continue
-    }
+    if toks.length() == 0 { continue }
     let head = toks[0]
     if !seen_header {
       if head != "PIONPROF" || toks.length() < 2 || toks[1] != "1" {
@@ -806,208 +950,52 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
       seen_header = true
       continue
     }
-    match head {
-      "META" => {
-      let mut ti = 1
-      while ti < toks.length() {
-        let kv = toks[ti]
-        let eq = dm_find_sub(kv, "=", 0)
-        if eq > 0 {
-          let k = slice_str(kv, 0, eq)
-          let v = slice_str(kv, eq + 1, kv.length())
-          match k {
-            "target" => target = v
-            "modes" => { match prof_parse_i64(v) { Some(x) => modes = x.to_int(); None => () } }
-            "build_modes" => { match prof_parse_i64(v) { Some(x) => build_modes = x.to_int(); None => () } }
-            "cpu_stack_mode" => cpu_stack_mode = v
-            "sample_rate" => { match prof_parse_i64(v) { Some(x) => sample_rate = x.to_int(); None => () } }
-            "hz" => { match prof_parse_i64(v) { Some(x) => hz = x.to_int(); None => () } }
-            "retained" => retained = v == "1" || v == "true"
-            "retained_truncated" => retained_truncated = v == "1" || v == "true"
-            "wall_us" => { match prof_parse_i64(v) { Some(x) => wall_us = x; None => () } }
-            "cpu_us" => { match prof_parse_i64(v) { Some(x) => cpu_us = x; None => () } }
-            "peak_rss_kb" => { match prof_parse_i64(v) { Some(x) => peak_rss_kb = x; None => () } }
-            "dropped_cpu" => { match prof_parse_i64(v) { Some(x) => dropped_cpu = x; None => () } }
-            "dropped_alloc" => { match prof_parse_i64(v) { Some(x) => dropped_alloc = x; None => () } }
-            "dropped_rc" => { match prof_parse_i64(v) { Some(x) => dropped_rc = x; None => () } }
-            "dropped_sites" => { match prof_parse_i64(v) { Some(x) => dropped_sites = x; None => () } }
-            "truncated_cpu" => { match prof_parse_i64(v) { Some(x) => truncated_cpu = x; None => () } }
-            "truncated_alloc" => { match prof_parse_i64(v) { Some(x) => truncated_alloc = x; None => () } }
-            "truncated_rc" => { match prof_parse_i64(v) { Some(x) => truncated_rc = x; None => () } }
-            "incomplete_cpu" => { match prof_parse_i64(v) { Some(x) => incomplete_cpu = x; None => () } }
-            "incomplete_alloc" => { match prof_parse_i64(v) { Some(x) => incomplete_alloc = x; None => () } }
-            "incomplete_rc" => { match prof_parse_i64(v) { Some(x) => incomplete_rc = x; None => () } }
-            "reserved_bytes" => { match prof_parse_i64(v) { Some(x) => reserved_bytes = x; None => () } }
-            "peak_reserved_bytes" => { match prof_parse_i64(v) { Some(x) => peak_reserved_bytes = x; None => () } }
-            "backing_alloc_bytes" => { match prof_parse_i64(v) { Some(x) => backing_alloc_bytes = x; None => () } }
-            "backing_alloc_count" => { match prof_parse_i64(v) { Some(x) => backing_alloc_count = x; None => () } }
-            "backing_free_bytes" => { match prof_parse_i64(v) { Some(x) => backing_free_bytes = x; None => () } }
-            "backing_inuse_bytes" => { match prof_parse_i64(v) { Some(x) => backing_inuse_bytes = x; None => () } }
-            "hw_counters_ok" => hw_counters_ok = v == "1" || v == "true"
-            "hw_instructions" => { match prof_parse_i64(v) { Some(x) => hw_instructions = x; None => () } }
-            "hw_cycles" => { match prof_parse_i64(v) { Some(x) => hw_cycles = x; None => () } }
-            _ => ()
-          }
-        }
-        ti = ti + 1
-      }
-      }
-      "ANCHOR" => {
-      if toks.length() < 3 {
-        return Err("malformed ANCHOR line")
-      }
-      match prof_parse_hex_i64(toks[1]) {
-        Some(a) => anchor_addr = a
-        None => return Err("invalid hex address in ANCHOR line")
-      }
-      anchor_sym = toks[2]
-      }
-      "BIN" => {
-      if line.length() > 4 {
-        bin_path = prof_trim_ws(slice_str(line, 4, line.length()))
-      }
-      }
-      "TAG" => {
-      if toks.length() < 14 {
-        return Err("malformed TAG line (expected 13 fields)")
-      }
-      let tag_id = match prof_parse_i64(toks[1]) { Some(x) => x.to_int(); None => return Err("invalid tag_id") }
-      let alloc_count = match prof_parse_i64(toks[2]) { Some(x) => x; None => return Err("invalid TAG alloc_count") }
-      let alloc_bytes = match prof_parse_i64(toks[3]) { Some(x) => x; None => return Err("invalid TAG alloc_bytes") }
-      let free_count = match prof_parse_i64(toks[4]) { Some(x) => x; None => return Err("invalid TAG free_count") }
-      let free_bytes = match prof_parse_i64(toks[5]) { Some(x) => x; None => return Err("invalid TAG free_bytes") }
-      let inuse_count = match prof_parse_i64(toks[6]) { Some(x) => x; None => return Err("invalid TAG inuse_count") }
-      let inuse_bytes = match prof_parse_i64(toks[7]) { Some(x) => x; None => return Err("invalid TAG inuse_bytes") }
-      let rc_inc = match prof_parse_i64(toks[8]) { Some(x) => x; None => return Err("invalid TAG rc_inc") }
-      let rc_dec = match prof_parse_i64(toks[9]) { Some(x) => x; None => return Err("invalid TAG rc_dec") }
-      let rc_atomic_inc = match prof_parse_i64(toks[10]) { Some(x) => x; None => return Err("invalid TAG rc_atomic_inc") }
-      let rc_atomic_dec = match prof_parse_i64(toks[11]) { Some(x) => x; None => return Err("invalid TAG rc_atomic_dec") }
-      let rc_destroy = match prof_parse_i64(toks[12]) { Some(x) => x; None => return Err("invalid TAG rc_destroy") }
-      let rc_immortal = match prof_parse_i64(toks[13]) { Some(x) => x; None => return Err("invalid TAG rc_immortal") }
-      tags.push(ProfTagRow::{
-        tag_id: tag_id,
-        tag_name: prof_tag_name(tag_id),
-        alloc_count: alloc_count,
-        alloc_bytes: alloc_bytes,
-        free_count: free_count,
-        free_bytes: free_bytes,
-        inuse_count: inuse_count,
-        inuse_bytes: inuse_bytes,
-        rc_inc: rc_inc,
-        rc_dec: rc_dec,
-        rc_atomic_inc: rc_atomic_inc,
-        rc_atomic_dec: rc_atomic_dec,
-        rc_destroy: rc_destroy,
-        rc_immortal: rc_immortal,
-      })
-      }
-      "TYPE" => {
-      if toks.length() < 9 {
-        return Err("malformed TYPE line (expected 8 fields)")
-      }
-      let tag_id = match prof_parse_i64(toks[1]) { Some(x) => x.to_int(); None => return Err("invalid TYPE tag_id") }
-      let drop_tok = toks[2]
-      let alloc_count = match prof_parse_i64(toks[3]) { Some(x) => x; None => return Err("invalid TYPE alloc_count") }
-      let alloc_bytes = match prof_parse_i64(toks[4]) { Some(x) => x; None => return Err("invalid TYPE alloc_bytes") }
-      let free_count = match prof_parse_i64(toks[5]) { Some(x) => x; None => return Err("invalid TYPE free_count") }
-      let free_bytes = match prof_parse_i64(toks[6]) { Some(x) => x; None => return Err("invalid TYPE free_bytes") }
-      let inuse_count = match prof_parse_i64(toks[7]) { Some(x) => x; None => return Err("invalid TYPE inuse_count") }
-      let inuse_bytes = match prof_parse_i64(toks[8]) { Some(x) => x; None => return Err("invalid TYPE inuse_bytes") }
-      types.push(ProfTypeRow::{
-        tag_id: tag_id,
-        tag_name: prof_tag_name(tag_id),
-        drop_fn_raw: drop_tok,
-        type_name: "",
-        alloc_count: alloc_count,
-        alloc_bytes: alloc_bytes,
-        free_count: free_count,
-        free_bytes: free_bytes,
-        inuse_count: inuse_count,
-        inuse_bytes: inuse_bytes,
-      })
-      }
-      "CPU_PC" => {
-      if toks.length() < 3 {
-        return Err("malformed CPU_PC line")
-      }
-      let cnt = match prof_parse_i64(toks[2]) { Some(x) => x; None => return Err("invalid CPU_PC count") }
-      cpu_pcs.push(ProfCpuPc::{ pc_token: toks[1], count: cnt })
-      }
-      "SITE" => {
-      if toks.length() < 5 {
-        return Err("malformed SITE line")
-      }
-      let cnt = match prof_parse_i64(toks[3]) { Some(x) => x; None => return Err("invalid SITE count") }
-      let bytes = match prof_parse_i64(toks[4]) { Some(x) => x; None => return Err("invalid SITE bytes") }
-      sites.push(ProfRawSite::{ site_id: toks[1], op: toks[2], count: cnt, bytes: bytes })
-      }
-      "STACK" => {
-      if toks.length() < 5 {
-        return Err("malformed STACK line")
-      }
-      let kind = toks[1]
-      let tag_id = match prof_parse_i64(toks[2]) { Some(x) => x.to_int(); None => return Err("invalid STACK tag_id") }
-      let count = match prof_parse_i64(toks[3]) { Some(x) => x; None => return Err("invalid STACK count") }
-      let bytes = match prof_parse_i64(toks[4]) { Some(x) => x; None => return Err("invalid STACK bytes") }
-      let frames : Array[String] = []
-      if toks.length() >= 6 && toks[5].length() > 0 && toks[5] != "-" {
-        let parts = prof_split_char(toks[5], 44)
-        let mut fi = 0
-        while fi < parts.length() {
-          if parts[fi].length() > 0 {
-            frames.push(parts[fi])
-          }
-          fi = fi + 1
-        }
-      }
-      stacks.push(ProfStackRow::{ kind: kind, tag_id: tag_id, count: count, bytes: bytes, frames: frames })
-      }
-      _ => ()
-    }
+    let err = prof_raw_parse_line(acc, head, line, toks)
+    if err.length() > 0 { return Err(err) }
   }
   if !seen_header {
     return Err("empty profile input (missing 'PIONPROF 1' header)")
   }
   Ok(ProfRaw::{
     version: 1,
-    target: target,
-    modes: modes,
-    build_modes: build_modes,
-    cpu_stack_mode: cpu_stack_mode,
-    sample_rate: sample_rate,
-    hz: hz,
-    retained: retained,
-    retained_truncated: retained_truncated,
-    wall_us: wall_us,
-    cpu_us: cpu_us,
-    peak_rss_kb: peak_rss_kb,
-    dropped_cpu: dropped_cpu,
-    dropped_alloc: dropped_alloc,
-    dropped_rc: dropped_rc,
-    dropped_sites: dropped_sites,
-    truncated_cpu: truncated_cpu,
-    truncated_alloc: truncated_alloc,
-    truncated_rc: truncated_rc,
-    incomplete_cpu: incomplete_cpu,
-    incomplete_alloc: incomplete_alloc,
-    incomplete_rc: incomplete_rc,
-    reserved_bytes: reserved_bytes,
-    peak_reserved_bytes: peak_reserved_bytes,
-    backing_alloc_bytes: backing_alloc_bytes,
-    backing_alloc_count: backing_alloc_count,
-    backing_free_bytes: backing_free_bytes,
-    backing_inuse_bytes: backing_inuse_bytes,
-    hw_counters_ok: hw_counters_ok,
-    hw_instructions: if hw_counters_ok { hw_instructions } else { 0L },
-    hw_cycles: if hw_counters_ok { hw_cycles } else { 0L },
-    anchor_addr: anchor_addr,
-    anchor_sym: anchor_sym,
-    bin_path: bin_path,
-    tags: tags,
-    types: types,
-    cpu_pcs: cpu_pcs,
-    stacks: stacks,
-    sites: sites,
+    target: acc.target,
+    modes: acc.modes,
+    build_modes: acc.build_modes,
+    cpu_stack_mode: acc.cpu_stack_mode,
+    sample_rate: acc.sample_rate,
+    hz: acc.hz,
+    retained: acc.retained,
+    retained_truncated: acc.retained_truncated,
+    wall_us: acc.wall_us,
+    cpu_us: acc.cpu_us,
+    peak_rss_kb: acc.peak_rss_kb,
+    dropped_cpu: acc.dropped_cpu,
+    dropped_alloc: acc.dropped_alloc,
+    dropped_rc: acc.dropped_rc,
+    dropped_sites: acc.dropped_sites,
+    truncated_cpu: acc.truncated_cpu,
+    truncated_alloc: acc.truncated_alloc,
+    truncated_rc: acc.truncated_rc,
+    incomplete_cpu: acc.incomplete_cpu,
+    incomplete_alloc: acc.incomplete_alloc,
+    incomplete_rc: acc.incomplete_rc,
+    reserved_bytes: acc.reserved_bytes,
+    peak_reserved_bytes: acc.peak_reserved_bytes,
+    backing_alloc_bytes: acc.backing_alloc_bytes,
+    backing_alloc_count: acc.backing_alloc_count,
+    backing_free_bytes: acc.backing_free_bytes,
+    backing_inuse_bytes: acc.backing_inuse_bytes,
+    hw_counters_ok: acc.hw_counters_ok,
+    hw_instructions: if acc.hw_counters_ok { acc.hw_instructions } else { 0L },
+    hw_cycles: if acc.hw_counters_ok { acc.hw_cycles } else { 0L },
+    anchor_addr: acc.anchor_addr,
+    anchor_sym: acc.anchor_sym,
+    bin_path: acc.bin_path,
+    tags: acc.tags,
+    types: acc.types,
+    cpu_pcs: acc.cpu_pcs,
+    stacks: acc.stacks,
+    sites: acc.sites,
   })
 }
 
@@ -1121,32 +1109,63 @@ fn prof_json_expect_char(txt : String, pos : Array[Int], n : Int, ch : Int) -> B
 }
 
 ///|
-fn prof_json_parse_i64_array(txt : String, pos : Array[Int], n : Int) -> Option[Array[Int64]] {
-  if !prof_json_expect_char(txt, pos, n, 91) {
+/// Opens a JSON object (`{`/`}`) or array (`[`/`]`), returning `0` if empty
+/// and already closed, `1` if non-empty, or `-1` on mismatch.
+fn prof_json_open_delim(
+  txt : String,
+  pos : Array[Int],
+  n : Int,
+  open_ch : Int,
+  close_ch : Int,
+) -> Int {
+  if !prof_json_expect_char(txt, pos, n, open_ch) {
+    return -1
+  }
+  cas_json_skip_ws(txt, pos, n)
+  if pos[0] < n && str_code_at(txt, pos[0]) == close_ch {
+    pos[0] = pos[0] + 1
+    return 0
+  }
+  1
+}
+
+///|
+/// Advances past `,` (returning `1`) or `close_ch` (returning `0`), else `-1`.
+fn prof_json_step_delim(txt : String, pos : Array[Int], n : Int, close_ch : Int) -> Int {
+  cas_json_skip_ws(txt, pos, n)
+  if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
+    pos[0] = pos[0] + 1
+    1
+  } else if pos[0] < n && str_code_at(txt, pos[0]) == close_ch {
+    pos[0] = pos[0] + 1
+    0
+  } else {
+    -1
+  }
+}
+
+///|
+fn prof_json_parse_key_colon(txt : String, pos : Array[Int], n : Int) -> Option[String] {
+  let k = prof_json_parse_string(txt, pos, n)?
+  if !prof_json_expect_char(txt, pos, n, 58) {
     return None
   }
+  Some(k)
+}
+
+///|
+fn prof_json_parse_i64_array(txt : String, pos : Array[Int], n : Int) -> Option[Array[Int64]] {
+  let mut st = prof_json_open_delim(txt, pos, n, 91, 93)
+  if st < 0 { return None }
   let out : Array[Int64] = []
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 93 {
-    pos[0] = pos[0] + 1
-    return Some(out)
-  }
-  while true {
+  while st == 1 {
     match prof_json_parse_i64(txt, pos, n) {
       Some(v) => out.push(v)
       None => return None
     }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(txt, pos[0]) == 93 {
-      pos[0] = pos[0] + 1
-      return Some(out)
-    } else {
-      return None
-    }
+    st = prof_json_step_delim(txt, pos, n, 93)
   }
-  None
+  if st == 0 { Some(out) } else { None }
 }
 
 ///|
@@ -1180,24 +1199,14 @@ struct V8Node {
 
 ///|
 fn prof_parse_v8_node(txt : String, pos : Array[Int], n : Int) -> Option[V8Node] {
-  if !prof_json_expect_char(txt, pos, n, 123) {
-    return None
-  }
+  let mut st = prof_json_open_delim(txt, pos, n, 123, 125)
+  if st < 0 { return None }
   let mut id = -1
   let mut fn_name = ""
   let mut hit_count = 0L
   let mut children : Array[Int] = []
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(V8Node::{ id: id, fn_name: fn_name, hit_count: hit_count, children: children })
-  }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let key = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) {
-      return None
-    }
+  while st == 1 {
+    let key = prof_json_parse_key_colon(txt, pos, n)?
     if key == "id" {
       match prof_json_parse_i64(txt, pos, n) {
         Some(v) => id = v.to_int()
@@ -1222,52 +1231,81 @@ fn prof_parse_v8_node(txt : String, pos : Array[Int], n : Int) -> Option[V8Node]
         None => return None
       }
     } else if key == "callFrame" {
-      if !prof_json_expect_char(txt, pos, n, 123) {
-        return None
-      }
-      cas_json_skip_ws(txt, pos, n)
-      if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          cas_json_skip_ws(txt, pos, n)
-          let cf_key = prof_json_parse_string(txt, pos, n)?
-          if !prof_json_expect_char(txt, pos, n, 58) {
-            return None
+      let mut cst = prof_json_open_delim(txt, pos, n, 123, 125)
+      if cst < 0 { return None }
+      while cst == 1 {
+        let cf_key = prof_json_parse_key_colon(txt, pos, n)?
+        if cf_key == "functionName" {
+          match prof_json_parse_string(txt, pos, n) {
+            Some(s) => fn_name = s
+            None => return None
           }
-          if cf_key == "functionName" {
-            match prof_json_parse_string(txt, pos, n) {
-              Some(s) => fn_name = s
-              None => return None
-            }
-          } else if !cas_json_skip_value(txt, pos, n, 0) {
-            return None
-          }
-          cas_json_skip_ws(txt, pos, n)
-          if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-            pos[0] = pos[0] + 1
-          } else if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-            pos[0] = pos[0] + 1
-            break
-          } else {
-            return None
-          }
+        } else if !cas_json_skip_value(txt, pos, n, 0) {
+          return None
         }
+        cst = prof_json_step_delim(txt, pos, n, 125)
       }
+      if cst < 0 { return None }
     } else if !cas_json_skip_value(txt, pos, n, 0) {
       return None
     }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-      pos[0] = pos[0] + 1
-      break
-    } else {
-      return None
-    }
+    st = prof_json_step_delim(txt, pos, n, 125)
   }
+  if st < 0 { return None }
   Some(V8Node::{ id: id, fn_name: fn_name, hit_count: hit_count, children: children })
+}
+
+///|
+fn prof_v8_add_metric(m : Map[String, Int64], k : String, delta : Int64) -> Unit {
+  m.set(k, m.get(k).unwrap_or(0L) + delta)
+}
+
+///|
+fn prof_v8_accum_sample(
+  nid : Int,
+  cnt : Int64,
+  dt : Int64,
+  node_name : Map[Int, String],
+  parent_of : Map[Int, Int],
+  self_s : Map[String, Int64],
+  cum_s : Map[String, Int64],
+  self_u : Map[String, Int64],
+  cum_u : Map[String, Int64],
+  sym_seen : Map[String, Bool],
+  sym_order : Array[String],
+) -> Bool {
+  let leaf = node_name.get(nid).unwrap_or("(unknown)")
+  if leaf == "(idle)" || leaf == "(root)" {
+    return false
+  }
+  if !sym_seen.contains(leaf) {
+    sym_seen.set(leaf, true)
+    sym_order.push(leaf)
+  }
+  prof_v8_add_metric(self_s, leaf, cnt)
+  prof_v8_add_metric(self_u, leaf, dt)
+  // Walk ancestors for cumulative attribution (dedup recursive frames per sample)
+  let visited : Map[String, Bool] = Map([])
+  let mut cur = nid
+  let mut depth = 0
+  while depth < 128 {
+    let nm = node_name.get(cur).unwrap_or("")
+    if nm.length() > 0 && nm != "(root)" && nm != "(idle)" && !visited.contains(nm) {
+      visited.set(nm, true)
+      if !sym_seen.contains(nm) {
+        sym_seen.set(nm, true)
+        sym_order.push(nm)
+      }
+      prof_v8_add_metric(cum_s, nm, cnt)
+      prof_v8_add_metric(cum_u, nm, dt)
+    }
+    match parent_of.get(cur) {
+      Some(p) => if p == cur { break } else { cur = p }
+      None => break
+    }
+    depth = depth + 1
+  }
+  true
 }
 
 ///|
@@ -1278,53 +1316,32 @@ pub fn prof_parse_v8_cpuprofile(
 ) -> Result[ProfCpuData, String] {
   let n = json.length()
   let pos : Array[Int] = [0]
-  if !prof_json_expect_char(json, pos, n, 123) {
+  let mut st = prof_json_open_delim(json, pos, n, 123, 125)
+  if st < 0 {
     return Err("invalid V8 cpuprofile JSON: expected '{'")
   }
   let nodes : Array[V8Node] = []
   let mut samples : Array[Int64] = []
   let mut time_deltas : Array[Int64] = []
-  cas_json_skip_ws(json, pos, n)
-  if pos[0] < n && str_code_at(json, pos[0]) == 125 {
-    return Ok(ProfCpuData::{
-      total_samples: 0L,
-      total_us: 0L,
-      stack_mode: "full",
-      funcs: [],
-    })
-  }
-  while true {
-    cas_json_skip_ws(json, pos, n)
-    let key = match prof_json_parse_string(json, pos, n) {
+  while st == 1 {
+    let key = match prof_json_parse_key_colon(json, pos, n) {
       Some(k) => k
       None => return Err("invalid V8 cpuprofile JSON: expected key string")
     }
-    if !prof_json_expect_char(json, pos, n, 58) {
-      return Err("invalid V8 cpuprofile JSON: expected ':'")
-    }
     if key == "nodes" {
-      if !prof_json_expect_char(json, pos, n, 91) {
+      let mut nst = prof_json_open_delim(json, pos, n, 91, 93)
+      if nst < 0 {
         return Err("invalid V8 cpuprofile JSON: expected '[' for nodes")
       }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_v8_node(json, pos, n) {
-            Some(nd) => nodes.push(nd)
-            None => return Err("invalid V8 cpuprofile JSON: malformed node")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 {
-            pos[0] = pos[0] + 1
-          } else if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-            pos[0] = pos[0] + 1
-            break
-          } else {
-            return Err("invalid V8 cpuprofile JSON: expected ',' or ']' in nodes")
-          }
+      while nst == 1 {
+        match prof_parse_v8_node(json, pos, n) {
+          Some(nd) => nodes.push(nd)
+          None => return Err("invalid V8 cpuprofile JSON: malformed node")
         }
+        nst = prof_json_step_delim(json, pos, n, 93)
+      }
+      if nst < 0 {
+        return Err("invalid V8 cpuprofile JSON: expected ',' or ']' in nodes")
       }
     } else if key == "samples" {
       match prof_json_parse_i64_array(json, pos, n) {
@@ -1339,15 +1356,10 @@ pub fn prof_parse_v8_cpuprofile(
     } else if !cas_json_skip_value(json, pos, n, 0) {
       return Err("invalid V8 cpuprofile JSON: failed to skip field '" + key + "'")
     }
-    cas_json_skip_ws(json, pos, n)
-    if pos[0] < n && str_code_at(json, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(json, pos[0]) == 125 {
-      pos[0] = pos[0] + 1
-      break
-    } else {
-      return Err("invalid V8 cpuprofile JSON: expected ',' or '}'")
-    }
+    st = prof_json_step_delim(json, pos, n, 125)
+  }
+  if st < 0 {
+    return Err("invalid V8 cpuprofile JSON: expected ',' or '}'")
   }
 
   let node_name : Map[Int, String] = Map([])
@@ -1373,57 +1385,16 @@ pub fn prof_parse_v8_cpuprofile(
 
   let mut total_samples = 0L
   let mut total_us = 0L
-  let use_samples = samples.length() > 0
 
-  if use_samples {
+  if samples.length() > 0 {
     let has_deltas = time_deltas.length() == samples.length()
     let mut si = 0
     while si < samples.length() {
       let nid = samples[si].to_int()
       let dt = if has_deltas && time_deltas[si] > 0L { time_deltas[si] } else { 1L }
-      let leaf_name = node_name.get(nid).unwrap_or("(unknown)")
-      if leaf_name == "(idle)" || leaf_name == "(root)" {
-        si = si + 1
-        continue
-      }
-      total_samples = total_samples + 1L
-      total_us = total_us + dt
-      if !sym_seen.contains(leaf_name) {
-        sym_seen.set(leaf_name, true)
-        sym_order.push(leaf_name)
-      }
-      let prev_ss = self_s.get(leaf_name).unwrap_or(0L)
-      self_s.set(leaf_name, prev_ss + 1L)
-      let prev_su = self_u.get(leaf_name).unwrap_or(0L)
-      self_u.set(leaf_name, prev_su + dt)
-
-      // Walk ancestors for cumulative attribution (dedup recursive frames per sample)
-      let visited : Map[String, Bool] = Map([])
-      let mut cur = nid
-      let mut depth = 0
-      while depth < 128 {
-        let nm = node_name.get(cur).unwrap_or("")
-        if nm.length() > 0 && nm != "(root)" && nm != "(idle)" && !visited.contains(nm) {
-          visited.set(nm, true)
-          if !sym_seen.contains(nm) {
-            sym_seen.set(nm, true)
-            sym_order.push(nm)
-          }
-          let prev_cs = cum_s.get(nm).unwrap_or(0L)
-          cum_s.set(nm, prev_cs + 1L)
-          let prev_cu = cum_u.get(nm).unwrap_or(0L)
-          cum_u.set(nm, prev_cu + dt)
-        }
-        match parent_of.get(cur) {
-          Some(p) =>
-          if p == cur {
-            break
-          } else {
-            cur = p
-          }
-          None => break
-        }
-        depth = depth + 1
+      if prof_v8_accum_sample(nid, 1L, dt, node_name, parent_of, self_s, cum_s, self_u, cum_u, sym_seen, sym_order) {
+        total_samples = total_samples + 1L
+        total_us = total_us + dt
       }
       si = si + 1
     }
@@ -1431,47 +1402,10 @@ pub fn prof_parse_v8_cpuprofile(
     ni = 0
     while ni < nodes.length() {
       let nd = nodes[ni]
-      if nd.hit_count > 0L {
-        let nm = node_name.get(nd.id).unwrap_or("(unknown)")
-        if nm != "(idle)" && nm != "(root)" {
-          total_samples = total_samples + nd.hit_count
-          total_us = total_us + nd.hit_count
-          if !sym_seen.contains(nm) {
-            sym_seen.set(nm, true)
-            sym_order.push(nm)
-          }
-          let prev_ss = self_s.get(nm).unwrap_or(0L)
-          self_s.set(nm, prev_ss + nd.hit_count)
-          let prev_su = self_u.get(nm).unwrap_or(0L)
-          self_u.set(nm, prev_su + nd.hit_count)
-          let visited : Map[String, Bool] = Map([])
-          let mut cur = nd.id
-          let mut depth = 0
-          while depth < 128 {
-            let anm = node_name.get(cur).unwrap_or("")
-            if anm.length() > 0 && anm != "(root)" && anm != "(idle)" && !visited.contains(anm) {
-              visited.set(anm, true)
-              if !sym_seen.contains(anm) {
-                sym_seen.set(anm, true)
-                sym_order.push(anm)
-              }
-              let prev_cs = cum_s.get(anm).unwrap_or(0L)
-              cum_s.set(anm, prev_cs + nd.hit_count)
-              let prev_cu = cum_u.get(anm).unwrap_or(0L)
-              cum_u.set(anm, prev_cu + nd.hit_count)
-            }
-            match parent_of.get(cur) {
-              Some(p) =>
-              if p == cur {
-                break
-              } else {
-                cur = p
-              }
-              None => break
-            }
-            depth = depth + 1
-          }
-        }
+      if nd.hit_count > 0L &&
+      prof_v8_accum_sample(nd.id, nd.hit_count, nd.hit_count, node_name, parent_of, self_s, cum_s, self_u, cum_u, sym_seen, sym_order) {
+        total_samples = total_samples + nd.hit_count
+        total_us = total_us + nd.hit_count
       }
       ni = ni + 1
     }
@@ -2120,6 +2054,117 @@ fn prof_rt_sites_finish(
   all
 }
 
+fn prof_find_user_frame(frames : Array[String], sidecar : Map[String, ProfSidecarSym]) -> Int {
+  let mut fi = 0
+  while fi < frames.length() {
+    if demangle_symbol_with_sidecar(frames[fi], sidecar).category == "user" {
+      return fi
+    }
+    fi = fi + 1
+  }
+  -1
+}
+
+///|
+fn prof_map_add_i64(
+  m : Map[String, Int64],
+  keys : Array[String],
+  k : String,
+  delta : Int64,
+) -> Unit {
+  if !m.contains(k) {
+    keys.push(k)
+  }
+  m.set(k, m.get(k).unwrap_or(0L) + delta)
+}
+
+///|
+fn prof_make_hint(
+  code : String,
+  severity : String,
+  target : String,
+  message : String,
+  metric : String,
+  value : Double,
+  threshold : Double,
+  samples : Int64,
+  suggested_cmd : String,
+) -> ProfHint {
+  ProfHint::{
+    code, severity, target, message,
+    evidence: ProfHintEvidence::{ metric, value, threshold, samples },
+    suggested_cmd,
+  }
+}
+
+///|
+fn prof_resolve_site_fn(raw_sym : String, sidecar : Map[String, ProfSidecarSym]) -> String {
+  match sidecar.get(raw_sym) {
+    Some(sc) => if sc.pretty.length() > 0 { sc.pretty } else { raw_sym }
+    None => demangle_symbol_with_sidecar(raw_sym, sidecar).pretty
+  }
+}
+
+///|
+fn prof_build_attr_sites(
+  keys : Array[String],
+  cnt_map : Map[String, Int64],
+  bytes_map : Option[Map[String, Int64]],
+  denom : Int64,
+  unknown_reason : String,
+  by_bytes : Bool,
+  sites : Map[String, ProfSidecarSite],
+  sidecar : Map[String, ProfSidecarSym],
+) -> Array[ProfAttrSite] {
+  let all : Array[ProfAttrSite] = []
+  let mut ri = 0
+  while ri < keys.length() {
+    let sid = keys[ri]
+    let c = cnt_map.get(sid).unwrap_or(0L)
+    let b = match bytes_map {
+      Some(bm) => bm.get(sid).unwrap_or(0L)
+      None => 0L
+    }
+    let share_num = if by_bytes { b } else { c }
+    let pct = if denom > 0L { (share_num.to_double() * 100.0) / denom.to_double() } else { 0.0 }
+    match sites.get(sid) {
+      Some(meta) =>
+        all.push(ProfAttrSite::{
+          site_id: sid,
+          fn_name: prof_resolve_site_fn(meta.fn_sym, sidecar),
+          reason: meta.reason,
+          pkg: meta.pkg,
+          file: meta.file,
+          line: meta.line,
+          count: c,
+          bytes: b,
+          share_pct: pct,
+        })
+      None =>
+        all.push(ProfAttrSite::{
+          site_id: sid,
+          fn_name: "<site:" + sid + ">",
+          reason: unknown_reason,
+          pkg: "",
+          file: "",
+          line: 0,
+          count: c,
+          bytes: b,
+          share_pct: pct,
+        })
+    }
+    ri = ri + 1
+  }
+  prof_sort_attr_sites(all, by_bytes)
+  let top : Array[ProfAttrSite] = []
+  ri = 0
+  while ri < all.length() && ri < 32 {
+    top.push(all[ri])
+    ri = ri + 1
+  }
+  top
+}
+
 ///|
 /// Builds a unified `ProfReport` from raw profile data, optional native SymTab,
 /// optional compile-time sidecar map, and optional V8 `.cpuprofile` data.
@@ -2365,17 +2410,8 @@ pub fn prof_build_report(
       }
       if is_grow {
         container_grow_bytes = container_grow_bytes + stk.bytes
-        let mut attr_sym = resolved_frames[0]
-        fi = 0
-        while fi < resolved_frames.length() {
-          let cand = resolved_frames[fi]
-          let cdm = demangle_symbol_with_sidecar(cand, sidecar)
-          if cdm.category == "user" {
-            attr_sym = cand
-            break
-          }
-          fi = fi + 1
-        }
+        let uidx = prof_find_user_frame(resolved_frames, sidecar)
+        let attr_sym = if uidx >= 0 { resolved_frames[uidx] } else { resolved_frames[0] }
         let adm = demangle_symbol_with_sidecar(attr_sym, sidecar)
         let site_key = adm.pretty + "|" + adm.file + "|" + adm.line.to_string()
         match grow_site_idx.get(site_key) {
@@ -2400,19 +2436,8 @@ pub fn prof_build_report(
       // (falling back to leaf frame 0 when no user frame is present) so
       // `top_functions` and `profile diff` pinpoint user callsites rather than
       // burying everything under `pion_alloc_uninit` / `pion_rc_inc`.
-      let mut attr_sym = resolved_frames[0]
-      let mut user_idx = -1
-      fi = 0
-      while fi < resolved_frames.length() {
-        let cand = resolved_frames[fi]
-        let cdm = demangle_symbol_with_sidecar(cand, sidecar)
-        if cdm.category == "user" {
-          attr_sym = cand
-          user_idx = fi
-          break
-        }
-        fi = fi + 1
-      }
+      let user_idx = prof_find_user_frame(resolved_frames, sidecar)
+      let attr_sym = if user_idx >= 0 { resolved_frames[user_idx] } else { resolved_frames[0] }
       let attr_idx = prof_get_or_add_func(accs, idx_map, attr_sym)
       if site_attr_on && stk.kind == "alloc_rt" {
         prof_rt_site_add(rt_alloc_accs, rt_alloc_idx, resolved_frames, user_idx, stk.tag_id, stk.count, stk.bytes, sidecar)
@@ -2507,51 +2532,30 @@ pub fn prof_build_report(
   let alloc_low = alloc_enabled && managed.alloc_count < 1000L
 
   if cpu_low {
-    hints.push(ProfHint::{
-      code: "H_LOW_SAMPLES",
-      severity: "info",
-      target: "cpu",
-      message: "CPU sample count is below 100; causal CPU hints are suppressed to avoid noise",
-      evidence: ProfHintEvidence::{
-        metric: "cpu_samples",
-        value: total_cpu_samples.to_double(),
-        threshold: 100.0,
-        samples: total_cpu_samples,
-      },
-      suggested_cmd: "pionc run --profile=cpu -- <args> (run a longer workload)",
-    })
+    hints.push(prof_make_hint(
+      "H_LOW_SAMPLES", "info", "cpu",
+      "CPU sample count is below 100; causal CPU hints are suppressed to avoid noise",
+      "cpu_samples", total_cpu_samples.to_double(), 100.0, total_cpu_samples,
+      "pionc run --profile=cpu -- <args> (run a longer workload)",
+    ))
   }
   if alloc_low {
-    hints.push(ProfHint::{
-      code: "H_LOW_SAMPLES",
-      severity: "info",
-      target: "alloc",
-      message: "Managed allocation count is below 1000; causal allocation hints are suppressed to avoid noise",
-      evidence: ProfHintEvidence::{
-        metric: "alloc_count",
-        value: managed.alloc_count.to_double(),
-        threshold: 1000.0,
-        samples: managed.alloc_count,
-      },
-      suggested_cmd: "pionc run --profile=alloc -- <args> (increase workload iterations)",
-    })
+    hints.push(prof_make_hint(
+      "H_LOW_SAMPLES", "info", "alloc",
+      "Managed allocation count is below 1000; causal allocation hints are suppressed to avoid noise",
+      "alloc_count", managed.alloc_count.to_double(), 1000.0, managed.alloc_count,
+      "pionc run --profile=alloc -- <args> (increase workload iterations)",
+    ))
   }
 
   // H_HIGH_RUNTIME_MEM_CALLS
   if !cpu_low && total_cpu_samples >= 100L && runtime_mem_cpu_pct >= 20.0 {
-    hints.push(ProfHint::{
-      code: "H_HIGH_RUNTIME_MEM_CALLS",
-      severity: "high",
-      target: "runtime_mem",
-      message: "Runtime memory allocator calls account for >= 20% of CPU samples (note: inline RC in release mode is attributed to user functions)",
-      evidence: ProfHintEvidence::{
-        metric: "runtime_mem_cpu_pct",
-        value: runtime_mem_cpu_pct,
-        threshold: 20.0,
-        samples: total_cpu_samples,
-      },
-      suggested_cmd: "pionc profile summary --sort alloc_bytes <profile.json>",
-    })
+    hints.push(prof_make_hint(
+      "H_HIGH_RUNTIME_MEM_CALLS", "high", "runtime_mem",
+      "Runtime memory allocator calls account for >= 20% of CPU samples (note: inline RC in release mode is attributed to user functions)",
+      "runtime_mem_cpu_pct", runtime_mem_cpu_pct, 20.0, total_cpu_samples,
+      "pionc profile summary --sort alloc_bytes <profile.json>",
+    ))
   }
 
   // H_STRING_ALLOC_STORM
@@ -2562,19 +2566,12 @@ pub fn prof_build_report(
       prof_pct_i64(str_alloc_c, managed.alloc_count)
     }
     if str_share >= 45.0 {
-      hints.push(ProfHint::{
-        code: "H_STRING_ALLOC_STORM",
-        severity: "high",
-        target: "String",
-        message: "String allocations dominate managed memory (>= 45%); consider StringBuilder or StrView slicing",
-        evidence: ProfHintEvidence::{
-          metric: "string_alloc_share_pct",
-          value: str_share,
-          threshold: 45.0,
-          samples: str_alloc_c,
-        },
-        suggested_cmd: "pionc profile summary --sort alloc_bytes <profile.json>",
-      })
+      hints.push(prof_make_hint(
+        "H_STRING_ALLOC_STORM", "high", "String",
+        "String allocations dominate managed memory (>= 45%); consider StringBuilder or StrView slicing",
+        "string_alloc_share_pct", str_share, 45.0, str_alloc_c,
+        "pionc profile summary --sort alloc_bytes <profile.json>",
+      ))
     }
   }
 
@@ -2596,19 +2593,11 @@ pub fn prof_build_report(
         top_site.count.to_string() +
         " calls)"
       }
-      hints.push(ProfHint::{
-        code: "H_CONTAINER_GROW_CHURN",
-        severity: "high",
-        target: "backing",
-        message: grow_msg,
-        evidence: ProfHintEvidence::{
-          metric: "container_grow_backing_pct",
-          value: grow_share,
-          threshold: 30.0,
-          samples: backing.alloc_count,
-        },
-        suggested_cmd: "pionc profile summary --sort alloc_bytes <profile.json>",
-      })
+      hints.push(prof_make_hint(
+        "H_CONTAINER_GROW_CHURN", "high", "backing", grow_msg,
+        "container_grow_backing_pct", grow_share, 30.0, backing.alloc_count,
+        "pionc profile summary --sort alloc_bytes <profile.json>",
+      ))
     }
   }
 
@@ -2617,19 +2606,12 @@ pub fn prof_build_report(
   if rc_total >= 100000L && max_rc_ops > 0L {
     let top_rc_share = prof_pct_i64(max_rc_ops, rc_total)
     if top_rc_share >= 25.0 {
-      hints.push(ProfHint::{
-        code: "H_HIGH_RC_TRAFFIC",
-        severity: "high",
-        target: max_rc_name,
-        message: "A single function accounts for >= 25% of total RC traffic (>= 100k ops); consider borrowing or value structs",
-        evidence: ProfHintEvidence::{
-          metric: "top_fn_rc_share_pct",
-          value: top_rc_share,
-          threshold: 25.0,
-          samples: rc_total,
-        },
-        suggested_cmd: "pionc profile summary --sort rc_ops <profile.json>",
-      })
+      hints.push(prof_make_hint(
+        "H_HIGH_RC_TRAFFIC", "high", max_rc_name,
+        "A single function accounts for >= 25% of total RC traffic (>= 100k ops); consider borrowing or value structs",
+        "top_fn_rc_share_pct", top_rc_share, 25.0, rc_total,
+        "pionc profile summary --sort rc_ops <profile.json>",
+      ))
     }
   }
 
@@ -2639,19 +2621,12 @@ pub fn prof_build_report(
   total_inuse > 0L &&
   allocator.peak_reserved_bytes >= 2L * total_inuse {
     let ratio = allocator.peak_reserved_bytes.to_double() / total_inuse.to_double()
-    hints.push(ProfHint::{
-      code: "H_HIGH_ALLOCATOR_OVERHEAD",
-      severity: "high",
-      target: "allocator",
-      message: "Peak allocator reserved memory is >= 2x live in-use bytes (>= 4 MiB); indicates slab/arena fragmentation or transient spikes",
-      evidence: ProfHintEvidence::{
-        metric: "peak_reserved_to_inuse_ratio",
-        value: ratio,
-        threshold: 2.0,
-        samples: managed.inuse_count,
-      },
-      suggested_cmd: "pionc run --profile=alloc --retained -- <args>",
-    })
+    hints.push(prof_make_hint(
+      "H_HIGH_ALLOCATOR_OVERHEAD", "high", "allocator",
+      "Peak allocator reserved memory is >= 2x live in-use bytes (>= 4 MiB); indicates slab/arena fragmentation or transient spikes",
+      "peak_reserved_to_inuse_ratio", ratio, 2.0, managed.inuse_count,
+      "pionc run --profile=alloc --retained -- <args>",
+    ))
   }
 
   let rc_partial = (raw.modes & 4) != 0 && (raw.build_modes & 4) == 0
@@ -2689,32 +2664,14 @@ pub fn prof_build_report(
     if rs.op == "alloc" {
       attr_alloc_cnt_sum = attr_alloc_cnt_sum + rs.count
       attr_alloc_bytes_sum = attr_alloc_bytes_sum + rs.bytes
-      if !alloc_reason_cnt.contains(reason) {
-        alloc_reason_keys.push(reason)
-      }
-      let prev_c = alloc_reason_cnt.get(reason).unwrap_or(0L)
-      let prev_b = alloc_reason_bytes.get(reason).unwrap_or(0L)
-      alloc_reason_cnt.set(reason, prev_c + rs.count)
-      alloc_reason_bytes.set(reason, prev_b + rs.bytes)
-      if !alloc_site_cnt.contains(rs.site_id) {
-        alloc_site_keys.push(rs.site_id)
-      }
-      let prev_sc = alloc_site_cnt.get(rs.site_id).unwrap_or(0L)
-      let prev_sb = alloc_site_bytes.get(rs.site_id).unwrap_or(0L)
-      alloc_site_cnt.set(rs.site_id, prev_sc + rs.count)
-      alloc_site_bytes.set(rs.site_id, prev_sb + rs.bytes)
+      prof_map_add_i64(alloc_reason_cnt, alloc_reason_keys, reason, rs.count)
+      alloc_reason_bytes.set(reason, alloc_reason_bytes.get(reason).unwrap_or(0L) + rs.bytes)
+      prof_map_add_i64(alloc_site_cnt, alloc_site_keys, rs.site_id, rs.count)
+      alloc_site_bytes.set(rs.site_id, alloc_site_bytes.get(rs.site_id).unwrap_or(0L) + rs.bytes)
     } else if rs.op == "rc_inc" || rs.op == "rc_dec" {
       attr_rc_cnt_sum = attr_rc_cnt_sum + rs.count
-      if !rc_reason_cnt.contains(reason) {
-        rc_reason_keys.push(reason)
-      }
-      let prev_c = rc_reason_cnt.get(reason).unwrap_or(0L)
-      rc_reason_cnt.set(reason, prev_c + rs.count)
-      if !rc_site_cnt.contains(rs.site_id) {
-        rc_site_keys.push(rs.site_id)
-      }
-      let prev_sc = rc_site_cnt.get(rs.site_id).unwrap_or(0L)
-      rc_site_cnt.set(rs.site_id, prev_sc + rs.count)
+      prof_map_add_i64(rc_reason_cnt, rc_reason_keys, reason, rs.count)
+      prof_map_add_i64(rc_site_cnt, rc_site_keys, rs.site_id, rs.count)
     }
     sidx = sidx + 1
   }
@@ -2768,95 +2725,12 @@ pub fn prof_build_report(
     rc_reasons.push(ProfReasonRow::{ reason: "rc:runtime_internal", count: rem_c, bytes: 0L, share_pct: rem_pct })
   }
   prof_sort_reason_rows(rc_reasons, false)
-  let resolve_site_fn = fn(raw_sym : String) -> String {
-    match sidecar.get(raw_sym) {
-      Some(sc) => if sc.pretty.length() > 0 { sc.pretty } else { raw_sym }
-      None => demangle_symbol_with_sidecar(raw_sym, sidecar).pretty
-    }
-  }
-  let top_alloc_sites_all : Array[ProfAttrSite] = []
-  ri = 0
-  while ri < alloc_site_keys.length() {
-    let sid = alloc_site_keys[ri]
-    let c = alloc_site_cnt.get(sid).unwrap_or(0L)
-    let b = alloc_site_bytes.get(sid).unwrap_or(0L)
-    let pct = if alloc_denom > 0L { (b.to_double() * 100.0) / alloc_denom.to_double() } else { 0.0 }
-    match sites.get(sid) {
-      Some(meta) =>
-        top_alloc_sites_all.push(ProfAttrSite::{
-          site_id: sid,
-          fn_name: resolve_site_fn(meta.fn_sym),
-          reason: meta.reason,
-          pkg: meta.pkg,
-          file: meta.file,
-          line: meta.line,
-          count: c,
-          bytes: b,
-          share_pct: pct,
-        })
-      None =>
-        top_alloc_sites_all.push(ProfAttrSite::{
-          site_id: sid,
-          fn_name: "<site:" + sid + ">",
-          reason: "alloc:unknown",
-          pkg: "",
-          file: "",
-          line: 0,
-          count: c,
-          bytes: b,
-          share_pct: pct,
-        })
-    }
-    ri = ri + 1
-  }
-  prof_sort_attr_sites(top_alloc_sites_all, true)
-  let top_alloc_sites : Array[ProfAttrSite] = []
-  ri = 0
-  while ri < top_alloc_sites_all.length() && ri < 32 {
-    top_alloc_sites.push(top_alloc_sites_all[ri])
-    ri = ri + 1
-  }
-  let top_rc_sites_all : Array[ProfAttrSite] = []
-  ri = 0
-  while ri < rc_site_keys.length() {
-    let sid = rc_site_keys[ri]
-    let c = rc_site_cnt.get(sid).unwrap_or(0L)
-    let pct = if rc_denom > 0L { (c.to_double() * 100.0) / rc_denom.to_double() } else { 0.0 }
-    match sites.get(sid) {
-      Some(meta) =>
-        top_rc_sites_all.push(ProfAttrSite::{
-          site_id: sid,
-          fn_name: resolve_site_fn(meta.fn_sym),
-          reason: meta.reason,
-          pkg: meta.pkg,
-          file: meta.file,
-          line: meta.line,
-          count: c,
-          bytes: 0L,
-          share_pct: pct,
-        })
-      None =>
-        top_rc_sites_all.push(ProfAttrSite::{
-          site_id: sid,
-          fn_name: "<site:" + sid + ">",
-          reason: "rc:unknown",
-          pkg: "",
-          file: "",
-          line: 0,
-          count: c,
-          bytes: 0L,
-          share_pct: pct,
-        })
-    }
-    ri = ri + 1
-  }
-  prof_sort_attr_sites(top_rc_sites_all, false)
-  let top_rc_sites : Array[ProfAttrSite] = []
-  ri = 0
-  while ri < top_rc_sites_all.length() && ri < 32 {
-    top_rc_sites.push(top_rc_sites_all[ri])
-    ri = ri + 1
-  }
+  let top_alloc_sites = prof_build_attr_sites(
+    alloc_site_keys, alloc_site_cnt, Some(alloc_site_bytes), alloc_denom, "alloc:unknown", true, sites, sidecar,
+  )
+  let top_rc_sites = prof_build_attr_sites(
+    rc_site_keys, rc_site_cnt, None, rc_denom, "rc:unknown", false, sites, sidecar,
+  )
   let runtime_alloc_top_sites = prof_rt_sites_finish(
     rt_alloc_accs, true, alloc_denom, raw.sample_rate, alloc_rem_pct, sidecar,
   )
@@ -2920,405 +2794,282 @@ pub fn prof_build_report(
 }
 
 ///|
-/// Writes `],"<key>":[...` (the caller's array is still open, as for the
-/// other site arrays) for a `runtime_*_top_sites[]` field.
+fn prof_jw_str(sb : StringBuilder, prefix : String, v : String) -> Unit {
+  sb.write_string(prefix)
+  sb.write_string(json_quote(v))
+}
+
+///|
+fn prof_jw_i64(sb : StringBuilder, prefix : String, v : Int64) -> Unit {
+  sb.write_string(prefix)
+  sb.write_string(v.to_string())
+}
+
+///|
+fn prof_jw_dbl(sb : StringBuilder, prefix : String, v : Double) -> Unit {
+  sb.write_string(prefix)
+  sb.write_double(v)
+}
+
+///|
+fn prof_jw_bool(sb : StringBuilder, prefix : String, v : Bool) -> Unit {
+  sb.write_string(prefix)
+  sb.write_string(if v { "true" } else { "false" })
+}
+
+///|
+fn prof_jw_opt_i64(sb : StringBuilder, prefix : String, ok : Bool, v : Int64) -> Unit {
+  sb.write_string(prefix)
+  sb.write_string(if ok { v.to_string() } else { "null" })
+}
+
+///|
+fn prof_jw_dropped(sb : StringBuilder, prefix : String, d : ProfDropped) -> Unit {
+  prof_jw_i64(sb, prefix, d.cpu)
+  prof_jw_i64(sb, ",\"alloc\":", d.alloc)
+  prof_jw_i64(sb, ",\"rc\":", d.rc)
+  sb.write_char('}')
+}
+
+///|
+/// Writes `,"<key>":[...]` for a `runtime_*_top_sites[]` field.
 fn prof_write_rt_sites_json(
   sb : StringBuilder,
-  key : String,
+  prefix : String,
   rows : Array[ProfRtSite],
   with_bytes : Bool,
 ) -> Unit {
-  sb.write_string("],\"")
-  sb.write_string(key)
-  sb.write_string("\":[")
+  sb.write_string(prefix)
   let mut i = 0
   while i < rows.length() {
     if i > 0 { sb.write_char(',') }
     let s = rows[i]
-    sb.write_string("{\"fn\":")
-    sb.write_string(json_quote(s.fn_name))
-    sb.write_string(",\"helper\":")
-    sb.write_string(json_quote(s.helper))
-    sb.write_string(",\"tag_name\":")
-    sb.write_string(json_quote(s.tag_name))
-    sb.write_string(",\"pkg\":")
-    sb.write_string(json_quote(s.pkg))
-    sb.write_string(",\"file\":")
-    sb.write_string(json_quote(s.file))
-    sb.write_string(",\"line\":")
-    sb.write_string(s.line.to_string())
-    sb.write_string(",\"count\":")
-    sb.write_string(s.count.to_string())
-    if with_bytes {
-      sb.write_string(",\"bytes\":")
-      sb.write_string(s.bytes.to_string())
-    }
-    sb.write_string(",\"share_pct\":")
-    sb.write_double(s.share_pct)
+    prof_jw_str(sb, "{\"fn\":", s.fn_name)
+    prof_jw_str(sb, ",\"helper\":", s.helper)
+    prof_jw_str(sb, ",\"tag_name\":", s.tag_name)
+    prof_jw_str(sb, ",\"pkg\":", s.pkg)
+    prof_jw_str(sb, ",\"file\":", s.file)
+    prof_jw_i64(sb, ",\"line\":", s.line.to_int64())
+    prof_jw_i64(sb, ",\"count\":", s.count)
+    if with_bytes { prof_jw_i64(sb, ",\"bytes\":", s.bytes) }
+    prof_jw_dbl(sb, ",\"share_pct\":", s.share_pct)
     sb.write_char('}')
     i = i + 1
   }
+  sb.write_char(']')
 }
 
 ///|
-fn prof_bool_json(b : Bool) -> String {
-  if b { "true" } else { "false" }
+fn prof_write_reasons_json(
+  sb : StringBuilder,
+  prefix : String,
+  rows : Array[ProfReasonRow],
+  with_bytes : Bool,
+) -> Unit {
+  sb.write_string(prefix)
+  let mut i = 0
+  while i < rows.length() {
+    if i > 0 { sb.write_char(',') }
+    let r = rows[i]
+    prof_jw_str(sb, "{\"reason\":", r.reason)
+    prof_jw_i64(sb, ",\"count\":", r.count)
+    if with_bytes { prof_jw_i64(sb, ",\"bytes\":", r.bytes) }
+    prof_jw_dbl(sb, ",\"share_pct\":", r.share_pct)
+    sb.write_char('}')
+    i = i + 1
+  }
+  sb.write_char(']')
+}
+
+///|
+fn prof_write_attr_sites_json(
+  sb : StringBuilder,
+  prefix : String,
+  rows : Array[ProfAttrSite],
+  top_n : Int,
+  with_bytes : Bool,
+) -> Unit {
+  sb.write_string(prefix)
+  let lim = if top_n > 0 && top_n < rows.length() { top_n } else { rows.length() }
+  let mut i = 0
+  while i < lim {
+    if i > 0 { sb.write_char(',') }
+    let s = rows[i]
+    prof_jw_str(sb, "{\"site_id\":", s.site_id)
+    prof_jw_str(sb, ",\"fn\":", s.fn_name)
+    prof_jw_str(sb, ",\"reason\":", s.reason)
+    prof_jw_str(sb, ",\"pkg\":", s.pkg)
+    prof_jw_str(sb, ",\"file\":", s.file)
+    prof_jw_i64(sb, ",\"line\":", s.line.to_int64())
+    prof_jw_i64(sb, ",\"count\":", s.count)
+    if with_bytes { prof_jw_i64(sb, ",\"bytes\":", s.bytes) }
+    prof_jw_dbl(sb, ",\"share_pct\":", s.share_pct)
+    sb.write_char('}')
+    i = i + 1
+  }
+  sb.write_char(']')
 }
 
 ///|
 /// Serializes a `ProfReport` to RFC v2 §1.6 `schema_version: 1` JSON.
 pub fn prof_report_to_json(rep : ProfReport, top_n : Int, sort_by : String) -> String {
   let sb = StringBuilder()
-  sb.write_string("{\"schema_version\":")
-  sb.write_string(rep.schema_version.to_string())
-  sb.write_string(",\"target\":")
-  sb.write_string(json_quote(rep.target))
-  sb.write_string(",\"modes\":")
-  sb.write_string(rep.modes.to_string())
-  sb.write_string(",\"build_modes\":")
-  sb.write_string(rep.build_modes.to_string())
-  sb.write_string(",\"cpu_stack_mode\":")
-  sb.write_string(json_quote(rep.cpu_stack_mode))
-  sb.write_string(",\"rc_partial\":")
-  sb.write_string(prof_bool_json(rep.rc_partial))
-  sb.write_string(",\"sample_rate\":")
-  sb.write_string(rep.sample_rate.to_string())
-  sb.write_string(",\"effective_cpu_interval_us\":")
-  sb.write_string(rep.effective_cpu_interval_us.to_string())
-  sb.write_string(",\"retained\":")
-  sb.write_string(prof_bool_json(rep.retained))
-  sb.write_string(",\"retained_truncated\":")
-  sb.write_string(prof_bool_json(rep.retained_truncated))
-  sb.write_string(",\"dropped_samples\":{\"cpu\":")
-  sb.write_string(rep.dropped_samples.cpu.to_string())
-  sb.write_string(",\"alloc\":")
-  sb.write_string(rep.dropped_samples.alloc.to_string())
-  sb.write_string(",\"rc\":")
-  sb.write_string(rep.dropped_samples.rc.to_string())
-  sb.write_string("},\"truncated_stacks\":{\"cpu\":")
-  sb.write_string(rep.truncated_stacks.cpu.to_string())
-  sb.write_string(",\"alloc\":")
-  sb.write_string(rep.truncated_stacks.alloc.to_string())
-  sb.write_string(",\"rc\":")
-  sb.write_string(rep.truncated_stacks.rc.to_string())
-  sb.write_string("},\"incomplete_stacks\":{\"cpu\":")
-  sb.write_string(rep.incomplete_stacks.cpu.to_string())
-  sb.write_string(",\"alloc\":")
-  sb.write_string(rep.incomplete_stacks.alloc.to_string())
-  sb.write_string(",\"rc\":")
-  sb.write_string(rep.incomplete_stacks.rc.to_string())
-  sb.write_string("},\"observed_cpu_interval_us\":")
-  sb.write_string(rep.observed_cpu_interval_us.to_string())
-  sb.write_string(",\"wall_ms\":")
-  sb.write_double(rep.wall_ms)
-  sb.write_string(",\"cpu_ms\":")
-  sb.write_double(rep.cpu_ms)
+  prof_jw_i64(sb, "{\"schema_version\":", rep.schema_version.to_int64())
+  prof_jw_str(sb, ",\"target\":", rep.target)
+  prof_jw_i64(sb, ",\"modes\":", rep.modes.to_int64())
+  prof_jw_i64(sb, ",\"build_modes\":", rep.build_modes.to_int64())
+  prof_jw_str(sb, ",\"cpu_stack_mode\":", rep.cpu_stack_mode)
+  prof_jw_bool(sb, ",\"rc_partial\":", rep.rc_partial)
+  prof_jw_i64(sb, ",\"sample_rate\":", rep.sample_rate.to_int64())
+  prof_jw_i64(sb, ",\"effective_cpu_interval_us\":", rep.effective_cpu_interval_us)
+  prof_jw_bool(sb, ",\"retained\":", rep.retained)
+  prof_jw_bool(sb, ",\"retained_truncated\":", rep.retained_truncated)
+  prof_jw_dropped(sb, ",\"dropped_samples\":{\"cpu\":", rep.dropped_samples)
+  prof_jw_dropped(sb, ",\"truncated_stacks\":{\"cpu\":", rep.truncated_stacks)
+  prof_jw_dropped(sb, ",\"incomplete_stacks\":{\"cpu\":", rep.incomplete_stacks)
+  prof_jw_i64(sb, ",\"observed_cpu_interval_us\":", rep.observed_cpu_interval_us)
+  prof_jw_dbl(sb, ",\"wall_ms\":", rep.wall_ms)
+  prof_jw_dbl(sb, ",\"cpu_ms\":", rep.cpu_ms)
   // `null` (never a fake 0) when the hardware counters were unavailable.
-  sb.write_string(",\"hw_instructions\":")
-  sb.write_string(if rep.hw_counters_ok { rep.hw_instructions.to_string() } else { "null" })
-  sb.write_string(",\"hw_cycles\":")
-  sb.write_string(if rep.hw_counters_ok { rep.hw_cycles.to_string() } else { "null" })
-  sb.write_string(",\"peak_rss_kb\":")
-  sb.write_string(rep.peak_rss_kb.to_string())
-  sb.write_string(",\"total_cpu_samples\":")
-  sb.write_string(rep.total_cpu_samples.to_string())
+  prof_jw_opt_i64(sb, ",\"hw_instructions\":", rep.hw_counters_ok, rep.hw_instructions)
+  prof_jw_opt_i64(sb, ",\"hw_cycles\":", rep.hw_counters_ok, rep.hw_cycles)
+  prof_jw_i64(sb, ",\"peak_rss_kb\":", rep.peak_rss_kb)
+  prof_jw_i64(sb, ",\"total_cpu_samples\":", rep.total_cpu_samples)
 
-  sb.write_string(",\"managed\":{\"alloc_bytes\":")
-  sb.write_string(rep.managed.alloc_bytes.to_string())
-  sb.write_string(",\"alloc_count\":")
-  sb.write_string(rep.managed.alloc_count.to_string())
-  sb.write_string(",\"free_bytes\":")
-  sb.write_string(rep.managed.free_bytes.to_string())
-  sb.write_string(",\"free_count\":")
-  sb.write_string(rep.managed.free_count.to_string())
-  sb.write_string(",\"inuse_bytes\":")
-  sb.write_string(rep.managed.inuse_bytes.to_string())
-  sb.write_string(",\"inuse_count\":")
-  sb.write_string(rep.managed.inuse_count.to_string())
+  prof_jw_i64(sb, ",\"managed\":{\"alloc_bytes\":", rep.managed.alloc_bytes)
+  prof_jw_i64(sb, ",\"alloc_count\":", rep.managed.alloc_count)
+  prof_jw_i64(sb, ",\"free_bytes\":", rep.managed.free_bytes)
+  prof_jw_i64(sb, ",\"free_count\":", rep.managed.free_count)
+  prof_jw_i64(sb, ",\"inuse_bytes\":", rep.managed.inuse_bytes)
+  prof_jw_i64(sb, ",\"inuse_count\":", rep.managed.inuse_count)
+  sb.write_char('}')
 
-  sb.write_string("},\"backing\":{\"alloc_bytes\":")
-  sb.write_string(rep.backing.alloc_bytes.to_string())
-  sb.write_string(",\"alloc_count\":")
-  sb.write_string(rep.backing.alloc_count.to_string())
-  sb.write_string(",\"free_bytes\":")
-  sb.write_string(rep.backing.free_bytes.to_string())
-  sb.write_string(",\"inuse_bytes\":")
-  sb.write_string(rep.backing.inuse_bytes.to_string())
+  prof_jw_i64(sb, ",\"backing\":{\"alloc_bytes\":", rep.backing.alloc_bytes)
+  prof_jw_i64(sb, ",\"alloc_count\":", rep.backing.alloc_count)
+  prof_jw_i64(sb, ",\"free_bytes\":", rep.backing.free_bytes)
+  prof_jw_i64(sb, ",\"inuse_bytes\":", rep.backing.inuse_bytes)
+  sb.write_char('}')
 
-  sb.write_string("},\"allocator\":{\"reserved_bytes\":")
-  sb.write_string(rep.allocator.reserved_bytes.to_string())
-  sb.write_string(",\"peak_reserved_bytes\":")
-  sb.write_string(rep.allocator.peak_reserved_bytes.to_string())
+  prof_jw_i64(sb, ",\"allocator\":{\"reserved_bytes\":", rep.allocator.reserved_bytes)
+  prof_jw_i64(sb, ",\"peak_reserved_bytes\":", rep.allocator.peak_reserved_bytes)
+  sb.write_char('}')
 
-  sb.write_string("},\"rc\":{\"inc\":")
-  sb.write_string(rep.rc.inc.to_string())
-  sb.write_string(",\"dec\":")
-  sb.write_string(rep.rc.dec.to_string())
-  sb.write_string(",\"atomic_inc\":")
-  sb.write_string(rep.rc.atomic_inc.to_string())
-  sb.write_string(",\"atomic_dec\":")
-  sb.write_string(rep.rc.atomic_dec.to_string())
-  sb.write_string(",\"destroy\":")
-  sb.write_string(rep.rc.destroy.to_string())
-  sb.write_string(",\"immortal\":")
-  sb.write_string(rep.rc.immortal.to_string())
-
+  prof_jw_i64(sb, ",\"rc\":{\"inc\":", rep.rc.inc)
+  prof_jw_i64(sb, ",\"dec\":", rep.rc.dec)
+  prof_jw_i64(sb, ",\"atomic_inc\":", rep.rc.atomic_inc)
+  prof_jw_i64(sb, ",\"atomic_dec\":", rep.rc.atomic_dec)
+  prof_jw_i64(sb, ",\"destroy\":", rep.rc.destroy)
+  prof_jw_i64(sb, ",\"immortal\":", rep.rc.immortal)
   sb.write_string("},\"by_type_tag\":[")
+
   let mut i = 0
   while i < rep.by_type_tag.length() {
-    if i > 0 {
-      sb.write_char(',')
-    }
+    if i > 0 { sb.write_char(',') }
     let t = rep.by_type_tag[i]
-    sb.write_string("{\"tag_id\":")
-    sb.write_string(t.tag_id.to_string())
-    sb.write_string(",\"tag_name\":")
-    sb.write_string(json_quote(t.tag_name))
-    sb.write_string(",\"alloc_count\":")
-    sb.write_string(t.alloc_count.to_string())
-    sb.write_string(",\"alloc_bytes\":")
-    sb.write_string(t.alloc_bytes.to_string())
-    sb.write_string(",\"free_count\":")
-    sb.write_string(t.free_count.to_string())
-    sb.write_string(",\"free_bytes\":")
-    sb.write_string(t.free_bytes.to_string())
-    sb.write_string(",\"inuse_count\":")
-    sb.write_string(t.inuse_count.to_string())
-    sb.write_string(",\"inuse_bytes\":")
-    sb.write_string(t.inuse_bytes.to_string())
-    sb.write_string(",\"rc_inc\":")
-    sb.write_string(t.rc_inc.to_string())
-    sb.write_string(",\"rc_dec\":")
-    sb.write_string(t.rc_dec.to_string())
-    sb.write_string(",\"rc_atomic_inc\":")
-    sb.write_string(t.rc_atomic_inc.to_string())
-    sb.write_string(",\"rc_atomic_dec\":")
-    sb.write_string(t.rc_atomic_dec.to_string())
-    sb.write_string(",\"rc_destroy\":")
-    sb.write_string(t.rc_destroy.to_string())
-    sb.write_string(",\"rc_immortal\":")
-    sb.write_string(t.rc_immortal.to_string())
+    prof_jw_i64(sb, "{\"tag_id\":", t.tag_id.to_int64())
+    prof_jw_str(sb, ",\"tag_name\":", t.tag_name)
+    prof_jw_i64(sb, ",\"alloc_count\":", t.alloc_count)
+    prof_jw_i64(sb, ",\"alloc_bytes\":", t.alloc_bytes)
+    prof_jw_i64(sb, ",\"free_count\":", t.free_count)
+    prof_jw_i64(sb, ",\"free_bytes\":", t.free_bytes)
+    prof_jw_i64(sb, ",\"inuse_count\":", t.inuse_count)
+    prof_jw_i64(sb, ",\"inuse_bytes\":", t.inuse_bytes)
+    prof_jw_i64(sb, ",\"rc_inc\":", t.rc_inc)
+    prof_jw_i64(sb, ",\"rc_dec\":", t.rc_dec)
+    prof_jw_i64(sb, ",\"rc_atomic_inc\":", t.rc_atomic_inc)
+    prof_jw_i64(sb, ",\"rc_atomic_dec\":", t.rc_atomic_dec)
+    prof_jw_i64(sb, ",\"rc_destroy\":", t.rc_destroy)
+    prof_jw_i64(sb, ",\"rc_immortal\":", t.rc_immortal)
     sb.write_char('}')
     i = i + 1
   }
-
   sb.write_string("],\"by_type\":[")
   i = 0
   while i < rep.by_type.length() {
-    if i > 0 {
-      sb.write_char(',')
-    }
+    if i > 0 { sb.write_char(',') }
     let t = rep.by_type[i]
-    sb.write_string("{\"tag_id\":")
-    sb.write_string(t.tag_id.to_string())
-    sb.write_string(",\"tag_name\":")
-    sb.write_string(json_quote(t.tag_name))
-    sb.write_string(",\"drop_fn_raw\":")
-    sb.write_string(json_quote(t.drop_fn_raw))
-    sb.write_string(",\"type_name\":")
-    sb.write_string(json_quote(t.type_name))
-    sb.write_string(",\"alloc_count\":")
-    sb.write_string(t.alloc_count.to_string())
-    sb.write_string(",\"alloc_bytes\":")
-    sb.write_string(t.alloc_bytes.to_string())
-    sb.write_string(",\"free_count\":")
-    sb.write_string(t.free_count.to_string())
-    sb.write_string(",\"free_bytes\":")
-    sb.write_string(t.free_bytes.to_string())
-    sb.write_string(",\"inuse_count\":")
-    sb.write_string(t.inuse_count.to_string())
-    sb.write_string(",\"inuse_bytes\":")
-    sb.write_string(t.inuse_bytes.to_string())
+    prof_jw_i64(sb, "{\"tag_id\":", t.tag_id.to_int64())
+    prof_jw_str(sb, ",\"tag_name\":", t.tag_name)
+    prof_jw_str(sb, ",\"drop_fn_raw\":", t.drop_fn_raw)
+    prof_jw_str(sb, ",\"type_name\":", t.type_name)
+    prof_jw_i64(sb, ",\"alloc_count\":", t.alloc_count)
+    prof_jw_i64(sb, ",\"alloc_bytes\":", t.alloc_bytes)
+    prof_jw_i64(sb, ",\"free_count\":", t.free_count)
+    prof_jw_i64(sb, ",\"free_bytes\":", t.free_bytes)
+    prof_jw_i64(sb, ",\"inuse_count\":", t.inuse_count)
+    prof_jw_i64(sb, ",\"inuse_bytes\":", t.inuse_bytes)
     sb.write_char('}')
     i = i + 1
   }
+  sb.write_string("],\"top_functions\":[")
 
   let sorted = prof_sort_funcs(rep.top_functions, sort_by)
   let lim = if top_n > 0 && top_n < sorted.length() { top_n } else { sorted.length() }
-  sb.write_string("],\"top_functions\":[")
   i = 0
   while i < lim {
-    if i > 0 {
-      sb.write_char(',')
-    }
+    if i > 0 { sb.write_char(',') }
     let f = sorted[i]
-    sb.write_string("{\"raw_sym\":")
-    sb.write_string(json_quote(f.raw_sym))
-    sb.write_string(",\"name\":")
-    sb.write_string(json_quote(f.name))
-    sb.write_string(",\"category\":")
-    sb.write_string(json_quote(f.category))
-    sb.write_string(",\"pkg\":")
-    sb.write_string(json_quote(f.pkg))
-    sb.write_string(",\"file\":")
-    sb.write_string(json_quote(f.file))
-    sb.write_string(",\"line\":")
-    sb.write_string(f.line.to_string())
-    sb.write_string(",\"self_cpu_samples\":")
-    sb.write_string(f.self_cpu_samples.to_string())
-    sb.write_string(",\"self_cpu_pct\":")
-    sb.write_double(f.self_cpu_pct)
+    prof_jw_str(sb, "{\"raw_sym\":", f.raw_sym)
+    prof_jw_str(sb, ",\"name\":", f.name)
+    prof_jw_str(sb, ",\"category\":", f.category)
+    prof_jw_str(sb, ",\"pkg\":", f.pkg)
+    prof_jw_str(sb, ",\"file\":", f.file)
+    prof_jw_i64(sb, ",\"line\":", f.line.to_int64())
+    prof_jw_i64(sb, ",\"self_cpu_samples\":", f.self_cpu_samples)
+    prof_jw_dbl(sb, ",\"self_cpu_pct\":", f.self_cpu_pct)
     sb.write_string(",\"cum_cpu_pct\":")
     match f.cum_cpu_pct {
       Some(v) => sb.write_double(v)
       None => sb.write_string("null")
     }
-    sb.write_string(",\"self_alloc_bytes\":")
-    sb.write_string(f.self_alloc_bytes.to_string())
-    sb.write_string(",\"cum_alloc_bytes\":")
-    sb.write_string(f.cum_alloc_bytes.to_string())
-    sb.write_string(",\"alloc_count\":")
-    sb.write_string(f.alloc_count.to_string())
-    sb.write_string(",\"inuse_bytes\":")
-    sb.write_string(f.inuse_bytes.to_string())
-    sb.write_string(",\"rc_ops\":")
-    sb.write_string(f.rc_ops.to_string())
+    prof_jw_i64(sb, ",\"self_alloc_bytes\":", f.self_alloc_bytes)
+    prof_jw_i64(sb, ",\"cum_alloc_bytes\":", f.cum_alloc_bytes)
+    prof_jw_i64(sb, ",\"alloc_count\":", f.alloc_count)
+    prof_jw_i64(sb, ",\"inuse_bytes\":", f.inuse_bytes)
+    prof_jw_i64(sb, ",\"rc_ops\":", f.rc_ops)
     sb.write_char('}')
     i = i + 1
   }
-
   sb.write_string("],\"backing_top_sites\":[")
   i = 0
   while i < rep.backing_top_sites.length() {
-    if i > 0 {
-      sb.write_char(',')
-    }
+    if i > 0 { sb.write_char(',') }
     let s = rep.backing_top_sites[i]
-    sb.write_string("{\"name\":")
-    sb.write_string(json_quote(s.name))
-    sb.write_string(",\"file\":")
-    sb.write_string(json_quote(s.file))
-    sb.write_string(",\"line\":")
-    sb.write_string(s.line.to_string())
-    sb.write_string(",\"bytes\":")
-    sb.write_string(s.bytes.to_string())
-    sb.write_string(",\"count\":")
-    sb.write_string(s.count.to_string())
-    sb.write_string(",\"share_pct\":")
-    sb.write_double(s.share_pct)
+    prof_jw_str(sb, "{\"name\":", s.name)
+    prof_jw_str(sb, ",\"file\":", s.file)
+    prof_jw_i64(sb, ",\"line\":", s.line.to_int64())
+    prof_jw_i64(sb, ",\"bytes\":", s.bytes)
+    prof_jw_i64(sb, ",\"count\":", s.count)
+    prof_jw_dbl(sb, ",\"share_pct\":", s.share_pct)
     sb.write_char('}')
     i = i + 1
   }
+  sb.write_char(']')
 
-  sb.write_string("],\"dropped_sites\":")
-  sb.write_string(rep.dropped_sites.to_string())
-  sb.write_string(",\"alloc_attributed_pct\":")
-  sb.write_double(rep.alloc_attributed_pct)
-  sb.write_string(",\"rc_attributed_pct\":")
-  sb.write_double(rep.rc_attributed_pct)
-  sb.write_string(",\"alloc_reasons\":[")
-  i = 0
-  while i < rep.alloc_reasons.length() {
-    if i > 0 { sb.write_char(',') }
-    let r = rep.alloc_reasons[i]
-    sb.write_string("{\"reason\":")
-    sb.write_string(json_quote(r.reason))
-    sb.write_string(",\"count\":")
-    sb.write_string(r.count.to_string())
-    sb.write_string(",\"bytes\":")
-    sb.write_string(r.bytes.to_string())
-    sb.write_string(",\"share_pct\":")
-    sb.write_double(r.share_pct)
-    sb.write_char('}')
-    i = i + 1
-  }
+  prof_jw_i64(sb, ",\"dropped_sites\":", rep.dropped_sites)
+  prof_jw_dbl(sb, ",\"alloc_attributed_pct\":", rep.alloc_attributed_pct)
+  prof_jw_dbl(sb, ",\"rc_attributed_pct\":", rep.rc_attributed_pct)
+  prof_write_reasons_json(sb, ",\"alloc_reasons\":[", rep.alloc_reasons, true)
+  prof_write_reasons_json(sb, ",\"rc_reasons\":[", rep.rc_reasons, false)
+  prof_write_attr_sites_json(sb, ",\"top_alloc_sites\":[", rep.top_alloc_sites, top_n, true)
+  prof_write_attr_sites_json(sb, ",\"top_rc_sites\":[", rep.top_rc_sites, top_n, false)
+  prof_write_rt_sites_json(sb, ",\"runtime_alloc_top_sites\":[", rep.runtime_alloc_top_sites, true)
+  prof_write_rt_sites_json(sb, ",\"runtime_rc_top_sites\":[", rep.runtime_rc_top_sites, false)
 
-  sb.write_string("],\"rc_reasons\":[")
-  i = 0
-  while i < rep.rc_reasons.length() {
-    if i > 0 { sb.write_char(',') }
-    let r = rep.rc_reasons[i]
-    sb.write_string("{\"reason\":")
-    sb.write_string(json_quote(r.reason))
-    sb.write_string(",\"count\":")
-    sb.write_string(r.count.to_string())
-    sb.write_string(",\"share_pct\":")
-    sb.write_double(r.share_pct)
-    sb.write_char('}')
-    i = i + 1
-  }
-
-  sb.write_string("],\"top_alloc_sites\":[")
-  let max_as = if top_n > 0 && top_n < rep.top_alloc_sites.length() { top_n } else { rep.top_alloc_sites.length() }
-  i = 0
-  while i < max_as {
-    if i > 0 { sb.write_char(',') }
-    let s = rep.top_alloc_sites[i]
-    sb.write_string("{\"site_id\":")
-    sb.write_string(json_quote(s.site_id))
-    sb.write_string(",\"fn\":")
-    sb.write_string(json_quote(s.fn_name))
-    sb.write_string(",\"reason\":")
-    sb.write_string(json_quote(s.reason))
-    sb.write_string(",\"pkg\":")
-    sb.write_string(json_quote(s.pkg))
-    sb.write_string(",\"file\":")
-    sb.write_string(json_quote(s.file))
-    sb.write_string(",\"line\":")
-    sb.write_string(s.line.to_string())
-    sb.write_string(",\"count\":")
-    sb.write_string(s.count.to_string())
-    sb.write_string(",\"bytes\":")
-    sb.write_string(s.bytes.to_string())
-    sb.write_string(",\"share_pct\":")
-    sb.write_double(s.share_pct)
-    sb.write_char('}')
-    i = i + 1
-  }
-
-  sb.write_string("],\"top_rc_sites\":[")
-  let max_rs = if top_n > 0 && top_n < rep.top_rc_sites.length() { top_n } else { rep.top_rc_sites.length() }
-  i = 0
-  while i < max_rs {
-    if i > 0 { sb.write_char(',') }
-    let s = rep.top_rc_sites[i]
-    sb.write_string("{\"site_id\":")
-    sb.write_string(json_quote(s.site_id))
-    sb.write_string(",\"fn\":")
-    sb.write_string(json_quote(s.fn_name))
-    sb.write_string(",\"reason\":")
-    sb.write_string(json_quote(s.reason))
-    sb.write_string(",\"pkg\":")
-    sb.write_string(json_quote(s.pkg))
-    sb.write_string(",\"file\":")
-    sb.write_string(json_quote(s.file))
-    sb.write_string(",\"line\":")
-    sb.write_string(s.line.to_string())
-    sb.write_string(",\"count\":")
-    sb.write_string(s.count.to_string())
-    sb.write_string(",\"share_pct\":")
-    sb.write_double(s.share_pct)
-    sb.write_char('}')
-    i = i + 1
-  }
-
-  prof_write_rt_sites_json(sb, "runtime_alloc_top_sites", rep.runtime_alloc_top_sites, true)
-  prof_write_rt_sites_json(sb, "runtime_rc_top_sites", rep.runtime_rc_top_sites, false)
-  sb.write_string("],\"hints\":[")
+  sb.write_string(",\"hints\":[")
   i = 0
   while i < rep.hints.length() {
-    if i > 0 {
-      sb.write_char(',')
-    }
+    if i > 0 { sb.write_char(',') }
     let h = rep.hints[i]
-    sb.write_string("{\"code\":")
-    sb.write_string(json_quote(h.code))
-    sb.write_string(",\"severity\":")
-    sb.write_string(json_quote(h.severity))
-    sb.write_string(",\"target\":")
-    sb.write_string(json_quote(h.target))
-    sb.write_string(",\"message\":")
-    sb.write_string(json_quote(h.message))
-    sb.write_string(",\"evidence\":{\"metric\":")
-    sb.write_string(json_quote(h.evidence.metric))
-    sb.write_string(",\"value\":")
-    sb.write_double(h.evidence.value)
-    sb.write_string(",\"threshold\":")
-    sb.write_double(h.evidence.threshold)
-    sb.write_string(",\"samples\":")
-    sb.write_string(h.evidence.samples.to_string())
-    sb.write_string("},\"suggested_cmd\":")
-    sb.write_string(json_quote(h.suggested_cmd))
+    prof_jw_str(sb, "{\"code\":", h.code)
+    prof_jw_str(sb, ",\"severity\":", h.severity)
+    prof_jw_str(sb, ",\"target\":", h.target)
+    prof_jw_str(sb, ",\"message\":", h.message)
+    prof_jw_str(sb, ",\"evidence\":{\"metric\":", h.evidence.metric)
+    prof_jw_dbl(sb, ",\"value\":", h.evidence.value)
+    prof_jw_dbl(sb, ",\"threshold\":", h.evidence.threshold)
+    prof_jw_i64(sb, ",\"samples\":", h.evidence.samples)
+    prof_jw_str(sb, "},\"suggested_cmd\":", h.suggested_cmd)
     sb.write_char('}')
     i = i + 1
   }
@@ -3559,526 +3310,447 @@ fn prof_write_rt_sites_text(
 }
 
 ///|
-fn prof_parse_reason_row_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfReasonRow] {
-  if !prof_json_expect_char(txt, pos, n, 123) { return None }
-  let mut reason = ""
-  let mut count = 0L
-  let mut bytes = 0L
-  let mut share_pct = 0.0
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(ProfReasonRow::{ reason, count, bytes, share_pct })
-  }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let k = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) { return None }
-    if k == "reason" {
-      match prof_json_parse_string(txt, pos, n) { Some(v) => reason = v; None => return None }
-    } else if k == "count" {
-      match prof_json_parse_i64(txt, pos, n) { Some(v) => count = v; None => return None }
-    } else if k == "bytes" {
-      match prof_json_parse_i64(txt, pos, n) { Some(v) => bytes = v; None => return None }
-    } else if k == "share_pct" {
-      match prof_json_parse_double(txt, pos, n) { Some(v) => share_pct = v; None => return None }
-    } else if !cas_json_skip_value(txt, pos, n, 0) {
-      return None
-    }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-    else if pos[0] < n && str_code_at(txt, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
-    else { return None }
-  }
-  Some(ProfReasonRow::{ reason, count, bytes, share_pct })
+let PR_REASON : Int = 1
+let PR_ATTR : Int = 2
+let PR_RT : Int = 4
+let PR_TAG : Int = 8
+let PR_TYPE : Int = 16
+let PR_FUNC : Int = 32
+let PR_BACKING : Int = 64
+let PR_HINT : Int = 128
+let PR_EVID : Int = 256
+
+let RS_REASON : Int = 0
+let RS_SITE_ID : Int = 1
+let RS_FN : Int = 2
+let RS_PKG : Int = 3
+let RS_FILE : Int = 4
+let RS_HELPER : Int = 5
+let RS_TAG_NAME : Int = 6
+let RS_DROP_FN : Int = 7
+let RS_TYPE_NAME : Int = 8
+let RS_RAW_SYM : Int = 9
+let RS_NAME : Int = 10
+let RS_CATEGORY : Int = 11
+let RS_CODE : Int = 12
+let RS_SEV : Int = 13
+let RS_TARGET : Int = 14
+let RS_MSG : Int = 15
+let RS_CMD : Int = 16
+let RS_METRIC : Int = 17
+let RS_LEN : Int = 18
+
+let RI_LINE : Int = 0
+let RI_COUNT : Int = 1
+let RI_BYTES : Int = 2
+let RI_TAG_ID : Int = 3
+let RI_ALLOC_COUNT : Int = 4
+let RI_ALLOC_BYTES : Int = 5
+let RI_FREE_COUNT : Int = 6
+let RI_FREE_BYTES : Int = 7
+let RI_INUSE_COUNT : Int = 8
+let RI_INUSE_BYTES : Int = 9
+let RI_RC_INC : Int = 10
+let RI_RC_DEC : Int = 11
+let RI_RC_AINC : Int = 12
+let RI_RC_ADEC : Int = 13
+let RI_RC_DEST : Int = 14
+let RI_RC_IMM : Int = 15
+let RI_SELF_CPU : Int = 16
+let RI_SELF_ALLOC : Int = 17
+let RI_CUM_ALLOC : Int = 18
+let RI_RC_OPS : Int = 19
+let RI_SAMPLES : Int = 20
+let RI_LEN : Int = 21
+
+let RD_SHARE : Int = 0
+let RD_SELF_CPU_PCT : Int = 1
+let RD_CUM_CPU_PCT : Int = 2
+let RD_VALUE : Int = 3
+let RD_THRESH : Int = 4
+let RD_LEN : Int = 5
+
+///|
+struct ProfRowBuf {
+  s : Array[String]
+  i : Array[Int64]
+  d : Array[Double]
+  mut has_cum_cpu : Bool
 }
 
 ///|
-fn prof_parse_attr_site_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfAttrSite] {
-  if !prof_json_expect_char(txt, pos, n, 123) { return None }
-  let mut site_id = ""
-  let mut fn_name = ""
-  let mut reason = ""
-  let mut pkg = ""
-  let mut file = ""
-  let mut line = 0
-  let mut count = 0L
-  let mut bytes = 0L
-  let mut share_pct = 0.0
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(ProfAttrSite::{ site_id, fn_name, reason, pkg, file, line, count, bytes, share_pct })
-  }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let k = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) { return None }
-    match k {
-      "site_id" => { match prof_json_parse_string(txt, pos, n) { Some(v) => site_id = v; None => return None } }
-      "fn" => { match prof_json_parse_string(txt, pos, n) { Some(v) => fn_name = v; None => return None } }
-      "reason" => { match prof_json_parse_string(txt, pos, n) { Some(v) => reason = v; None => return None } }
-      "pkg" => { match prof_json_parse_string(txt, pos, n) { Some(v) => pkg = v; None => return None } }
-      "file" => { match prof_json_parse_string(txt, pos, n) { Some(v) => file = v; None => return None } }
-      "line" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => line = v.to_int(); None => return None } }
-      "count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => count = v; None => return None } }
-      "bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => bytes = v; None => return None } }
-      "share_pct" => { match prof_json_parse_double(txt, pos, n) { Some(v) => share_pct = v; None => return None } }
-      _ => if !cas_json_skip_value(txt, pos, n, 0) {
-      return None
-    }
-    }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-    else if pos[0] < n && str_code_at(txt, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
-    else { return None }
-  }
-  Some(ProfAttrSite::{ site_id, fn_name, reason, pkg, file, line, count, bytes, share_pct })
+fn prof_new_row_buf() -> ProfRowBuf {
+  let s : Array[String] = []
+  let mut k = 0
+  while k < RS_LEN { s.push(""); k = k + 1 }
+  let i : Array[Int64] = []
+  k = 0
+  while k < RI_LEN { i.push(0L); k = k + 1 }
+  let d : Array[Double] = []
+  k = 0
+  while k < RD_LEN { d.push(0.0); k = k + 1 }
+  ProfRowBuf::{ s, i, d, has_cum_cpu: false }
 }
 
 ///|
-fn prof_parse_rt_site_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfRtSite] {
-  if !prof_json_expect_char(txt, pos, n, 123) { return None }
-  let mut fn_name = ""
-  let mut helper = ""
-  let mut tag_name = ""
-  let mut pkg = ""
-  let mut file = ""
-  let mut line = 0
-  let mut count = 0L
-  let mut bytes = 0L
-  let mut share_pct = 0.0
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(ProfRtSite::{ fn_name, helper, tag_name, pkg, file, line, count, bytes, share_pct })
-  }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let k = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) { return None }
-    match k {
-      "fn" => { match prof_json_parse_string(txt, pos, n) { Some(v) => fn_name = v; None => return None } }
-      "helper" => { match prof_json_parse_string(txt, pos, n) { Some(v) => helper = v; None => return None } }
-      "tag_name" => { match prof_json_parse_string(txt, pos, n) { Some(v) => tag_name = v; None => return None } }
-      "pkg" => { match prof_json_parse_string(txt, pos, n) { Some(v) => pkg = v; None => return None } }
-      "file" => { match prof_json_parse_string(txt, pos, n) { Some(v) => file = v; None => return None } }
-      "line" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => line = v.to_int(); None => return None } }
-      "count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => count = v; None => return None } }
-      "bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => bytes = v; None => return None } }
-      "share_pct" => { match prof_json_parse_double(txt, pos, n) { Some(v) => share_pct = v; None => return None } }
-      _ => if !cas_json_skip_value(txt, pos, n, 0) {
-      return None
-    }
-    }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-    else if pos[0] < n && str_code_at(txt, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
-    else { return None }
-  }
-  Some(ProfRtSite::{ fn_name, helper, tag_name, pkg, file, line, count, bytes, share_pct })
+fn prof_reset_row_buf(b : ProfRowBuf) -> Unit {
+  let mut k = 0
+  while k < RS_LEN { b.s[k] = ""; k = k + 1 }
+  k = 0
+  while k < RI_LEN { b.i[k] = 0L; k = k + 1 }
+  k = 0
+  while k < RD_LEN { b.d[k] = 0.0; k = k + 1 }
+  b.has_cum_cpu = false
 }
 
 ///|
-/// Parses a `runtime_*_top_sites` JSON array (the key and `:` already read).
-fn prof_parse_rt_sites_json(
-  json : String,
-  pos : Array[Int],
-  n : Int,
-  out : Array[ProfRtSite],
-) -> Bool {
-  if !prof_json_expect_char(json, pos, n, 91) { return false }
-  cas_json_skip_ws(json, pos, n)
-  if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-    pos[0] = pos[0] + 1
-    return true
+fn prof_j_set_s(txt : String, pos : Array[Int], n : Int, b : ProfRowBuf, slot : Int) -> Int {
+  match prof_json_parse_string(txt, pos, n) {
+    Some(v) => { b.s[slot] = v; 1 }
+    None => -1
   }
-  while true {
-    match prof_parse_rt_site_json(json, pos, n) {
-      Some(r) => out.push(r)
-      None => return false
-    }
-    cas_json_skip_ws(json, pos, n)
-    if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-    else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-    else { return false }
-  }
-  true
 }
 
 ///|
-fn prof_parse_tag_row_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfTagRow] {
-  if !prof_json_expect_char(txt, pos, n, 123) {
-    return None
+fn prof_j_set_i(txt : String, pos : Array[Int], n : Int, b : ProfRowBuf, slot : Int) -> Int {
+  match prof_json_parse_i64(txt, pos, n) {
+    Some(v) => { b.i[slot] = v; 1 }
+    None => -1
   }
-  let mut tag_id = 0
-  let mut tag_name = ""
-  let mut alloc_count = 0L
-  let mut alloc_bytes = 0L
-  let mut free_count = 0L
-  let mut free_bytes = 0L
-  let mut inuse_count = 0L
-  let mut inuse_bytes = 0L
-  let mut rc_inc = 0L
-  let mut rc_dec = 0L
-  let mut rc_atomic_inc = 0L
-  let mut rc_atomic_dec = 0L
-  let mut rc_destroy = 0L
-  let mut rc_immortal = 0L
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(ProfTagRow::{
-      tag_id: tag_id, tag_name: tag_name, alloc_count: alloc_count, alloc_bytes: alloc_bytes, free_count: free_count, free_bytes: free_bytes,
-      inuse_count: inuse_count, inuse_bytes: inuse_bytes, rc_inc: rc_inc, rc_dec: rc_dec, rc_atomic_inc: rc_atomic_inc, rc_atomic_dec: rc_atomic_dec,
-      rc_destroy: rc_destroy, rc_immortal: rc_immortal,
-    })
-  }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let k = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) { return None }
-    match k {
-      "tag_id" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => tag_id = v.to_int(); None => return None } }
-      "tag_name" => { match prof_json_parse_string(txt, pos, n) { Some(v) => tag_name = v; None => return None } }
-      "alloc_count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => alloc_count = v; None => return None } }
-      "alloc_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => alloc_bytes = v; None => return None } }
-      "free_count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => free_count = v; None => return None } }
-      "free_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => free_bytes = v; None => return None } }
-      "inuse_count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => inuse_count = v; None => return None } }
-      "inuse_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => inuse_bytes = v; None => return None } }
-      "rc_inc" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => rc_inc = v; None => return None } }
-      "rc_dec" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => rc_dec = v; None => return None } }
-      "rc_atomic_inc" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => rc_atomic_inc = v; None => return None } }
-      "rc_atomic_dec" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => rc_atomic_dec = v; None => return None } }
-      "rc_destroy" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => rc_destroy = v; None => return None } }
-      "rc_immortal" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => rc_immortal = v; None => return None } }
-      _ => if !cas_json_skip_value(txt, pos, n, 0) {
-      return None
-    }
-    }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-      pos[0] = pos[0] + 1
-      break
-    } else {
-      return None
-    }
-  }
-  Some(ProfTagRow::{
-    tag_id: tag_id, tag_name: tag_name, alloc_count: alloc_count, alloc_bytes: alloc_bytes, free_count: free_count, free_bytes: free_bytes,
-    inuse_count: inuse_count, inuse_bytes: inuse_bytes, rc_inc: rc_inc, rc_dec: rc_dec, rc_atomic_inc: rc_atomic_inc, rc_atomic_dec: rc_atomic_dec,
-    rc_destroy: rc_destroy, rc_immortal: rc_immortal,
-  })
 }
 
 ///|
-fn prof_parse_type_row_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfTypeRow] {
-  if !prof_json_expect_char(txt, pos, n, 123) {
-    return None
+fn prof_j_set_d(txt : String, pos : Array[Int], n : Int, b : ProfRowBuf, slot : Int) -> Int {
+  match prof_json_parse_double(txt, pos, n) {
+    Some(v) => { b.d[slot] = v; 1 }
+    None => -1
   }
-  let mut tag_id = 0
-  let mut tag_name = ""
-  let mut drop_fn_raw = ""
-  let mut type_name = ""
-  let mut alloc_count = 0L
-  let mut alloc_bytes = 0L
-  let mut free_count = 0L
-  let mut free_bytes = 0L
-  let mut inuse_count = 0L
-  let mut inuse_bytes = 0L
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(ProfTypeRow::{
-      tag_id: tag_id, tag_name: tag_name, drop_fn_raw: drop_fn_raw, type_name: type_name, alloc_count: alloc_count, alloc_bytes: alloc_bytes,
-      free_count: free_count, free_bytes: free_bytes, inuse_count: inuse_count, inuse_bytes: inuse_bytes,
-    })
-  }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let k = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) { return None }
-    match k {
-      "tag_id" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => tag_id = v.to_int(); None => return None } }
-      "tag_name" => { match prof_json_parse_string(txt, pos, n) { Some(v) => tag_name = v; None => return None } }
-      "drop_fn_raw" => { match prof_json_parse_string(txt, pos, n) { Some(v) => drop_fn_raw = v; None => return None } }
-      "type_name" => { match prof_json_parse_string(txt, pos, n) { Some(v) => type_name = v; None => return None } }
-      "alloc_count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => alloc_count = v; None => return None } }
-      "alloc_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => alloc_bytes = v; None => return None } }
-      "free_count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => free_count = v; None => return None } }
-      "free_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => free_bytes = v; None => return None } }
-      "inuse_count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => inuse_count = v; None => return None } }
-      "inuse_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => inuse_bytes = v; None => return None } }
-      _ => if !cas_json_skip_value(txt, pos, n, 0) {
-      return None
-    }
-    }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-      pos[0] = pos[0] + 1
-      break
-    } else {
-      return None
-    }
-  }
-  Some(ProfTypeRow::{
-    tag_id: tag_id, tag_name: tag_name, drop_fn_raw: drop_fn_raw, type_name: type_name, alloc_count: alloc_count, alloc_bytes: alloc_bytes,
-    free_count: free_count, free_bytes: free_bytes, inuse_count: inuse_count, inuse_bytes: inuse_bytes,
-  })
 }
 
 ///|
-fn prof_parse_func_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfFuncEntry] {
-  if !prof_json_expect_char(txt, pos, n, 123) {
-    return None
-  }
-  let mut raw_sym = ""
-  let mut name = ""
-  let mut category = ""
-  let mut pkg = ""
-  let mut file = ""
-  let mut line = 0
-  let mut self_cpu_samples = 0L
-  let mut self_cpu_pct = 0.0
-  let mut cum_cpu_pct : Option[Double] = None
-  let mut self_alloc_bytes = 0L
-  let mut cum_alloc_bytes = 0L
-  let mut alloc_count = 0L
-  let mut inuse_bytes = 0L
-  let mut rc_ops = 0L
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(ProfFuncEntry::{
-      raw_sym: raw_sym, name: name, category: category, pkg: pkg, file: file, line: line, self_cpu_samples: self_cpu_samples,
-      self_cpu_pct: self_cpu_pct, cum_cpu_pct: cum_cpu_pct, self_alloc_bytes: self_alloc_bytes, cum_alloc_bytes: cum_alloc_bytes,
-      alloc_count: alloc_count, inuse_bytes: inuse_bytes, rc_ops: rc_ops,
-    })
-  }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let k = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) { return None }
-    match k {
-      "raw_sym" => { match prof_json_parse_string(txt, pos, n) { Some(v) => raw_sym = v; None => return None } }
-      "name" => { match prof_json_parse_string(txt, pos, n) { Some(v) => name = v; None => return None } }
-      "category" => { match prof_json_parse_string(txt, pos, n) { Some(v) => category = v; None => return None } }
-      "pkg" => { match prof_json_parse_string(txt, pos, n) { Some(v) => pkg = v; None => return None } }
-      "file" => { match prof_json_parse_string(txt, pos, n) { Some(v) => file = v; None => return None } }
-      "line" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => line = v.to_int(); None => return None } }
-      "self_cpu_samples" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => self_cpu_samples = v; None => return None } }
-      "self_cpu_pct" => { match prof_json_parse_double(txt, pos, n) { Some(v) => self_cpu_pct = v; None => return None } }
-      "cum_cpu_pct" => { match prof_json_parse_opt_double(txt, pos, n) { Some(v) => cum_cpu_pct = v; None => return None } }
-      "self_alloc_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => self_alloc_bytes = v; None => return None } }
-      "cum_alloc_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => cum_alloc_bytes = v; None => return None } }
-      "alloc_count" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => alloc_count = v; None => return None } }
-      "inuse_bytes" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => inuse_bytes = v; None => return None } }
-      "rc_ops" => { match prof_json_parse_i64(txt, pos, n) { Some(v) => rc_ops = v; None => return None } }
-      _ => if !cas_json_skip_value(txt, pos, n, 0) {
-      return None
-    }
-    }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-      pos[0] = pos[0] + 1
-      break
-    } else {
-      return None
-    }
-  }
-  Some(ProfFuncEntry::{
-    raw_sym: raw_sym, name: name, category: category, pkg: pkg, file: file, line: line, self_cpu_samples: self_cpu_samples,
-    self_cpu_pct: self_cpu_pct, cum_cpu_pct: cum_cpu_pct, self_alloc_bytes: self_alloc_bytes, cum_alloc_bytes: cum_alloc_bytes,
-    alloc_count: alloc_count, inuse_bytes: inuse_bytes, rc_ops: rc_ops,
-  })
-}
-
-///|
-fn prof_parse_backing_site_json(
+/// Dispatches one `(k, value)` member for any profile report row object `mask`.
+/// Returns `1` on parsed, `0` when unknown for `mask` (caller skips), `-1` on error.
+fn prof_parse_row_field(
   txt : String,
   pos : Array[Int],
   n : Int,
-) -> Option[ProfBackingSite] {
-  if !prof_json_expect_char(txt, pos, n, 123) {
-    return None
+  mask : Int,
+  k : String,
+  b : ProfRowBuf,
+) -> Int {
+  match k {
+    "reason" => if (mask & (PR_REASON | PR_ATTR)) != 0 { prof_j_set_s(txt, pos, n, b, RS_REASON) } else { 0 }
+    "site_id" => if (mask & PR_ATTR) != 0 { prof_j_set_s(txt, pos, n, b, RS_SITE_ID) } else { 0 }
+    "fn" => if (mask & (PR_ATTR | PR_RT)) != 0 { prof_j_set_s(txt, pos, n, b, RS_FN) } else { 0 }
+    "pkg" => if (mask & (PR_ATTR | PR_RT | PR_FUNC)) != 0 { prof_j_set_s(txt, pos, n, b, RS_PKG) } else { 0 }
+    "file" => if (mask & (PR_ATTR | PR_RT | PR_FUNC | PR_BACKING)) != 0 { prof_j_set_s(txt, pos, n, b, RS_FILE) } else { 0 }
+    "helper" => if (mask & PR_RT) != 0 { prof_j_set_s(txt, pos, n, b, RS_HELPER) } else { 0 }
+    "tag_name" => if (mask & (PR_RT | PR_TAG | PR_TYPE)) != 0 { prof_j_set_s(txt, pos, n, b, RS_TAG_NAME) } else { 0 }
+    "drop_fn_raw" => if (mask & PR_TYPE) != 0 { prof_j_set_s(txt, pos, n, b, RS_DROP_FN) } else { 0 }
+    "type_name" => if (mask & PR_TYPE) != 0 { prof_j_set_s(txt, pos, n, b, RS_TYPE_NAME) } else { 0 }
+    "raw_sym" => if (mask & PR_FUNC) != 0 { prof_j_set_s(txt, pos, n, b, RS_RAW_SYM) } else { 0 }
+    "name" => if (mask & (PR_FUNC | PR_BACKING)) != 0 { prof_j_set_s(txt, pos, n, b, RS_NAME) } else { 0 }
+    "category" => if (mask & PR_FUNC) != 0 { prof_j_set_s(txt, pos, n, b, RS_CATEGORY) } else { 0 }
+    "code" => if (mask & PR_HINT) != 0 { prof_j_set_s(txt, pos, n, b, RS_CODE) } else { 0 }
+    "severity" => if (mask & PR_HINT) != 0 { prof_j_set_s(txt, pos, n, b, RS_SEV) } else { 0 }
+    "target" => if (mask & PR_HINT) != 0 { prof_j_set_s(txt, pos, n, b, RS_TARGET) } else { 0 }
+    "message" => if (mask & PR_HINT) != 0 { prof_j_set_s(txt, pos, n, b, RS_MSG) } else { 0 }
+    "suggested_cmd" => if (mask & PR_HINT) != 0 { prof_j_set_s(txt, pos, n, b, RS_CMD) } else { 0 }
+    "metric" => if (mask & PR_EVID) != 0 { prof_j_set_s(txt, pos, n, b, RS_METRIC) } else { 0 }
+    "line" => if (mask & (PR_ATTR | PR_RT | PR_FUNC | PR_BACKING)) != 0 { prof_j_set_i(txt, pos, n, b, RI_LINE) } else { 0 }
+    "count" => if (mask & (PR_REASON | PR_ATTR | PR_RT | PR_BACKING)) != 0 { prof_j_set_i(txt, pos, n, b, RI_COUNT) } else { 0 }
+    "bytes" => if (mask & (PR_REASON | PR_ATTR | PR_RT | PR_BACKING)) != 0 { prof_j_set_i(txt, pos, n, b, RI_BYTES) } else { 0 }
+    "tag_id" => if (mask & (PR_TAG | PR_TYPE)) != 0 { prof_j_set_i(txt, pos, n, b, RI_TAG_ID) } else { 0 }
+    "alloc_count" => if (mask & (PR_TAG | PR_TYPE | PR_FUNC)) != 0 { prof_j_set_i(txt, pos, n, b, RI_ALLOC_COUNT) } else { 0 }
+    "alloc_bytes" => if (mask & (PR_TAG | PR_TYPE)) != 0 { prof_j_set_i(txt, pos, n, b, RI_ALLOC_BYTES) } else { 0 }
+    "free_count" => if (mask & (PR_TAG | PR_TYPE)) != 0 { prof_j_set_i(txt, pos, n, b, RI_FREE_COUNT) } else { 0 }
+    "free_bytes" => if (mask & (PR_TAG | PR_TYPE)) != 0 { prof_j_set_i(txt, pos, n, b, RI_FREE_BYTES) } else { 0 }
+    "inuse_count" => if (mask & (PR_TAG | PR_TYPE)) != 0 { prof_j_set_i(txt, pos, n, b, RI_INUSE_COUNT) } else { 0 }
+    "inuse_bytes" => if (mask & (PR_TAG | PR_TYPE | PR_FUNC)) != 0 { prof_j_set_i(txt, pos, n, b, RI_INUSE_BYTES) } else { 0 }
+    "rc_inc" => if (mask & PR_TAG) != 0 { prof_j_set_i(txt, pos, n, b, RI_RC_INC) } else { 0 }
+    "rc_dec" => if (mask & PR_TAG) != 0 { prof_j_set_i(txt, pos, n, b, RI_RC_DEC) } else { 0 }
+    "rc_atomic_inc" => if (mask & PR_TAG) != 0 { prof_j_set_i(txt, pos, n, b, RI_RC_AINC) } else { 0 }
+    "rc_atomic_dec" => if (mask & PR_TAG) != 0 { prof_j_set_i(txt, pos, n, b, RI_RC_ADEC) } else { 0 }
+    "rc_destroy" => if (mask & PR_TAG) != 0 { prof_j_set_i(txt, pos, n, b, RI_RC_DEST) } else { 0 }
+    "rc_immortal" => if (mask & PR_TAG) != 0 { prof_j_set_i(txt, pos, n, b, RI_RC_IMM) } else { 0 }
+    "self_cpu_samples" => if (mask & PR_FUNC) != 0 { prof_j_set_i(txt, pos, n, b, RI_SELF_CPU) } else { 0 }
+    "self_alloc_bytes" => if (mask & PR_FUNC) != 0 { prof_j_set_i(txt, pos, n, b, RI_SELF_ALLOC) } else { 0 }
+    "cum_alloc_bytes" => if (mask & PR_FUNC) != 0 { prof_j_set_i(txt, pos, n, b, RI_CUM_ALLOC) } else { 0 }
+    "rc_ops" => if (mask & PR_FUNC) != 0 { prof_j_set_i(txt, pos, n, b, RI_RC_OPS) } else { 0 }
+    "samples" => if (mask & PR_EVID) != 0 { prof_j_set_i(txt, pos, n, b, RI_SAMPLES) } else { 0 }
+    "share_pct" => if (mask & (PR_REASON | PR_ATTR | PR_RT | PR_BACKING)) != 0 { prof_j_set_d(txt, pos, n, b, RD_SHARE) } else { 0 }
+    "self_cpu_pct" => if (mask & PR_FUNC) != 0 { prof_j_set_d(txt, pos, n, b, RD_SELF_CPU_PCT) } else { 0 }
+    "value" => if (mask & PR_EVID) != 0 { prof_j_set_d(txt, pos, n, b, RD_VALUE) } else { 0 }
+    "threshold" => if (mask & PR_EVID) != 0 { prof_j_set_d(txt, pos, n, b, RD_THRESH) } else { 0 }
+    "cum_cpu_pct" => if (mask & PR_FUNC) != 0 {
+      match prof_json_parse_opt_double(txt, pos, n) {
+        Some(Some(v)) => { b.d[RD_CUM_CPU_PCT] = v; b.has_cum_cpu = true; 1 }
+        Some(None) => { b.d[RD_CUM_CPU_PCT] = 0.0; b.has_cum_cpu = false; 1 }
+        None => -1
+      }
+    } else { 0 }
+    "evidence" => if (mask & PR_HINT) != 0 {
+      if prof_parse_row_obj(txt, pos, n, PR_EVID, b) { 1 } else { -1 }
+    } else { 0 }
+    _ => 0
   }
-  let mut name = ""
-  let mut file = ""
-  let mut line = 0
-  let mut bytes = 0L
-  let mut count = 0L
-  let mut share_pct = 0.0
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(ProfBackingSite::{
-      name: name,
-      file: file,
-      line: line,
-      bytes: bytes,
-      count: count,
-      share_pct: share_pct,
-    })
-  }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let k = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) {
-      return None
-    }
-    match k {
-      "name" => {
-      match prof_json_parse_string(txt, pos, n) {
-        Some(v) => name = v
-        None => return None
-      }
-      }
-      "file" => {
-      match prof_json_parse_string(txt, pos, n) {
-        Some(v) => file = v
-        None => return None
-      }
-      }
-      "line" => {
-      match prof_json_parse_i64(txt, pos, n) {
-        Some(v) => line = v.to_int()
-        None => return None
-      }
-      }
-      "bytes" => {
-      match prof_json_parse_i64(txt, pos, n) {
-        Some(v) => bytes = v
-        None => return None
-      }
-      }
-      "count" => {
-      match prof_json_parse_i64(txt, pos, n) {
-        Some(v) => count = v
-        None => return None
-      }
-      }
-      "share_pct" => {
-      match prof_json_parse_double(txt, pos, n) {
-        Some(v) => share_pct = v
-        None => return None
-      }
-      }
-      _ => if !cas_json_skip_value(txt, pos, n, 0) {
-      return None
-    }
-    }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-      pos[0] = pos[0] + 1
-      break
-    } else {
-      return None
-    }
-  }
-  Some(ProfBackingSite::{
-    name: name,
-    file: file,
-    line: line,
-    bytes: bytes,
-    count: count,
-    share_pct: share_pct,
-  })
 }
 
 ///|
-fn prof_parse_hint_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfHint] {
-  if !prof_json_expect_char(txt, pos, n, 123) {
-    return None
+fn prof_parse_row_obj(
+  txt : String,
+  pos : Array[Int],
+  n : Int,
+  mask : Int,
+  b : ProfRowBuf,
+) -> Bool {
+  let mut st = prof_json_open_delim(txt, pos, n, 123, 125)
+  if st < 0 { return false }
+  while st == 1 {
+    let k = match prof_json_parse_key_colon(txt, pos, n) {
+      Some(s) => s
+      None => return false
+    }
+    let r = prof_parse_row_field(txt, pos, n, mask, k, b)
+    if r < 0 { return false }
+    if r == 0 && !cas_json_skip_value(txt, pos, n, 0) { return false }
+    st = prof_json_step_delim(txt, pos, n, 125)
   }
-  let mut code = ""
-  let mut severity = ""
-  let mut target = ""
-  let mut message = ""
-  let mut metric = ""
-  let mut value = 0.0
-  let mut threshold = 0.0
-  let mut samples = 0L
-  let mut suggested_cmd = ""
-  cas_json_skip_ws(txt, pos, n)
-  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-    pos[0] = pos[0] + 1
-    return Some(ProfHint::{
-      code: code, severity: severity, target: target, message: message,
-      evidence: ProfHintEvidence::{ metric, value, threshold, samples },
-      suggested_cmd: suggested_cmd,
+  st == 0
+}
+
+///|
+fn prof_push_parsed_row(acc : ProfReportAcc, key : String, b : ProfRowBuf) -> Unit {
+  let s = b.s
+  let iv = b.i
+  let dv = b.d
+  match key {
+    "alloc_reasons" => acc.alloc_reasons.push(ProfReasonRow::{ reason: s[RS_REASON], count: iv[RI_COUNT], bytes: iv[RI_BYTES], share_pct: dv[RD_SHARE] })
+    "rc_reasons" => acc.rc_reasons.push(ProfReasonRow::{ reason: s[RS_REASON], count: iv[RI_COUNT], bytes: iv[RI_BYTES], share_pct: dv[RD_SHARE] })
+    "top_alloc_sites" => acc.top_alloc_sites.push(ProfAttrSite::{
+      site_id: s[RS_SITE_ID], fn_name: s[RS_FN], reason: s[RS_REASON], pkg: s[RS_PKG], file: s[RS_FILE],
+      line: iv[RI_LINE].to_int(), count: iv[RI_COUNT], bytes: iv[RI_BYTES], share_pct: dv[RD_SHARE],
+    })
+    "top_rc_sites" => acc.top_rc_sites.push(ProfAttrSite::{
+      site_id: s[RS_SITE_ID], fn_name: s[RS_FN], reason: s[RS_REASON], pkg: s[RS_PKG], file: s[RS_FILE],
+      line: iv[RI_LINE].to_int(), count: iv[RI_COUNT], bytes: iv[RI_BYTES], share_pct: dv[RD_SHARE],
+    })
+    "runtime_alloc_top_sites" => acc.runtime_alloc_top_sites.push(ProfRtSite::{
+      fn_name: s[RS_FN], helper: s[RS_HELPER], tag_name: s[RS_TAG_NAME], pkg: s[RS_PKG], file: s[RS_FILE],
+      line: iv[RI_LINE].to_int(), count: iv[RI_COUNT], bytes: iv[RI_BYTES], share_pct: dv[RD_SHARE],
+    })
+    "runtime_rc_top_sites" => acc.runtime_rc_top_sites.push(ProfRtSite::{
+      fn_name: s[RS_FN], helper: s[RS_HELPER], tag_name: s[RS_TAG_NAME], pkg: s[RS_PKG], file: s[RS_FILE],
+      line: iv[RI_LINE].to_int(), count: iv[RI_COUNT], bytes: iv[RI_BYTES], share_pct: dv[RD_SHARE],
+    })
+    "by_type_tag" => acc.by_type_tag.push(ProfTagRow::{
+      tag_id: iv[RI_TAG_ID].to_int(), tag_name: s[RS_TAG_NAME],
+      alloc_count: iv[RI_ALLOC_COUNT], alloc_bytes: iv[RI_ALLOC_BYTES],
+      free_count: iv[RI_FREE_COUNT], free_bytes: iv[RI_FREE_BYTES],
+      inuse_count: iv[RI_INUSE_COUNT], inuse_bytes: iv[RI_INUSE_BYTES],
+      rc_inc: iv[RI_RC_INC], rc_dec: iv[RI_RC_DEC], rc_atomic_inc: iv[RI_RC_AINC],
+      rc_atomic_dec: iv[RI_RC_ADEC], rc_destroy: iv[RI_RC_DEST], rc_immortal: iv[RI_RC_IMM],
+    })
+    "by_type" => acc.by_type.push(ProfTypeRow::{
+      tag_id: iv[RI_TAG_ID].to_int(), tag_name: s[RS_TAG_NAME],
+      drop_fn_raw: s[RS_DROP_FN], type_name: s[RS_TYPE_NAME],
+      alloc_count: iv[RI_ALLOC_COUNT], alloc_bytes: iv[RI_ALLOC_BYTES],
+      free_count: iv[RI_FREE_COUNT], free_bytes: iv[RI_FREE_BYTES],
+      inuse_count: iv[RI_INUSE_COUNT], inuse_bytes: iv[RI_INUSE_BYTES],
+    })
+    "top_functions" => acc.top_functions.push(ProfFuncEntry::{
+      raw_sym: s[RS_RAW_SYM], name: s[RS_NAME], category: s[RS_CATEGORY],
+      pkg: s[RS_PKG], file: s[RS_FILE], line: iv[RI_LINE].to_int(),
+      self_cpu_samples: iv[RI_SELF_CPU], self_cpu_pct: dv[RD_SELF_CPU_PCT],
+      cum_cpu_pct: if b.has_cum_cpu { Some(dv[RD_CUM_CPU_PCT]) } else { None },
+      self_alloc_bytes: iv[RI_SELF_ALLOC], cum_alloc_bytes: iv[RI_CUM_ALLOC],
+      alloc_count: iv[RI_ALLOC_COUNT], inuse_bytes: iv[RI_INUSE_BYTES], rc_ops: iv[RI_RC_OPS],
+    })
+    "backing_top_sites" => acc.backing_top_sites.push(ProfBackingSite::{
+      name: s[RS_NAME], file: s[RS_FILE], line: iv[RI_LINE].to_int(),
+      bytes: iv[RI_BYTES], count: iv[RI_COUNT], share_pct: dv[RD_SHARE],
+    })
+    _ => acc.hints.push(ProfHint::{
+      code: s[RS_CODE], severity: s[RS_SEV], target: s[RS_TARGET], message: s[RS_MSG],
+      evidence: ProfHintEvidence::{ metric: s[RS_METRIC], value: dv[RD_VALUE], threshold: dv[RD_THRESH], samples: iv[RI_SAMPLES] },
+      suggested_cmd: s[RS_CMD],
     })
   }
-  while true {
-    cas_json_skip_ws(txt, pos, n)
-    let k = prof_json_parse_string(txt, pos, n)?
-    if !prof_json_expect_char(txt, pos, n, 58) { return None }
-    match k {
-      "code" => { match prof_json_parse_string(txt, pos, n) { Some(v) => code = v; None => return None } }
-      "severity" => { match prof_json_parse_string(txt, pos, n) { Some(v) => severity = v; None => return None } }
-      "target" => { match prof_json_parse_string(txt, pos, n) { Some(v) => target = v; None => return None } }
-      "message" => { match prof_json_parse_string(txt, pos, n) { Some(v) => message = v; None => return None } }
-      "suggested_cmd" => { match prof_json_parse_string(txt, pos, n) { Some(v) => suggested_cmd = v; None => return None } }
-      "evidence" => {
-      if !prof_json_expect_char(txt, pos, n, 123) { return None }
-      cas_json_skip_ws(txt, pos, n)
-      if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          cas_json_skip_ws(txt, pos, n)
-          let ek = prof_json_parse_string(txt, pos, n)?
-          if !prof_json_expect_char(txt, pos, n, 58) { return None }
-          if ek == "metric" {
-            match prof_json_parse_string(txt, pos, n) { Some(v) => metric = v; None => return None }
-          } else if ek == "value" {
-            match prof_json_parse_double(txt, pos, n) { Some(v) => value = v; None => return None }
-          } else if ek == "threshold" {
-            match prof_json_parse_double(txt, pos, n) { Some(v) => threshold = v; None => return None }
-          } else if ek == "samples" {
-            match prof_json_parse_i64(txt, pos, n) { Some(v) => samples = v; None => return None }
-          } else if !cas_json_skip_value(txt, pos, n, 0) {
-            return None
-          }
-          cas_json_skip_ws(txt, pos, n)
-          if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-            pos[0] = pos[0] + 1
-          } else if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-            pos[0] = pos[0] + 1
-            break
-          } else {
-            return None
-          }
-        }
-      }
-      }
-      _ => if !cas_json_skip_value(txt, pos, n, 0) {
-      return None
-    }
-    }
-    cas_json_skip_ws(txt, pos, n)
-    if pos[0] < n && str_code_at(txt, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
-      pos[0] = pos[0] + 1
-      break
-    } else {
-      return None
-    }
+}
+
+///|
+fn prof_parse_row_array(
+  json : String,
+  pos : Array[Int],
+  n : Int,
+  key : String,
+  mask : Int,
+  acc : ProfReportAcc,
+) -> Bool {
+  let mut st = prof_json_open_delim(json, pos, n, 91, 93)
+  if st < 0 { return false }
+  let buf = prof_new_row_buf()
+  while st == 1 {
+    prof_reset_row_buf(buf)
+    if !prof_parse_row_obj(json, pos, n, mask, buf) { return false }
+    prof_push_parsed_row(acc, key, buf)
+    st = prof_json_step_delim(json, pos, n, 93)
   }
-  Some(ProfHint::{
-    code: code, severity: severity, target: target, message: message,
-    evidence: ProfHintEvidence::{ metric, value, threshold, samples },
-    suggested_cmd: suggested_cmd,
-  })
+  st == 0
+}
+
+///|
+struct ProfReportAcc {
+  mut schema_version : Int
+  mut target : String
+  mut modes : Int
+  mut build_modes : Int
+  mut cpu_stack_mode : String
+  mut rc_partial : Bool
+  mut sample_rate : Int
+  mut effective_cpu_interval_us : Int64
+  mut retained : Bool
+  mut retained_truncated : Bool
+  mut drop_cpu : Int64
+  mut drop_alloc : Int64
+  mut drop_rc : Int64
+  mut trunc_cpu : Int64
+  mut trunc_alloc : Int64
+  mut trunc_rc : Int64
+  mut inc_cpu : Int64
+  mut inc_alloc : Int64
+  mut inc_rc : Int64
+  mut observed_cpu_interval_us : Int64
+  mut wall_ms : Double
+  mut cpu_ms : Double
+  mut hw_inst : Option[Int64]
+  mut hw_cyc : Option[Int64]
+  mut peak_rss_kb : Int64
+  mut total_cpu_samples : Int64
+  mut m_ab : Int64
+  mut m_ac : Int64
+  mut m_fb : Int64
+  mut m_fc : Int64
+  mut m_ib : Int64
+  mut m_ic : Int64
+  mut b_ab : Int64
+  mut b_ac : Int64
+  mut b_fb : Int64
+  mut b_ib : Int64
+  mut a_res : Int64
+  mut a_peak : Int64
+  mut rc_inc : Int64
+  mut rc_dec : Int64
+  mut rc_ainc : Int64
+  mut rc_adec : Int64
+  mut rc_dest : Int64
+  mut rc_imm : Int64
+  by_type_tag : Array[ProfTagRow]
+  by_type : Array[ProfTypeRow]
+  top_functions : Array[ProfFuncEntry]
+  backing_top_sites : Array[ProfBackingSite]
+  mut dropped_sites : Int64
+  mut alloc_attributed_pct : Double
+  mut rc_attributed_pct : Double
+  alloc_reasons : Array[ProfReasonRow]
+  rc_reasons : Array[ProfReasonRow]
+  top_alloc_sites : Array[ProfAttrSite]
+  top_rc_sites : Array[ProfAttrSite]
+  runtime_alloc_top_sites : Array[ProfRtSite]
+  runtime_rc_top_sites : Array[ProfRtSite]
+  hints : Array[ProfHint]
+}
+
+///|
+fn prof_parse_nested_i64_obj(
+  json : String,
+  pos : Array[Int],
+  n : Int,
+  section : String,
+  acc : ProfReportAcc,
+) -> Bool {
+  let mut st = prof_json_open_delim(json, pos, n, 123, 125)
+  if st < 0 { return false }
+  while st == 1 {
+    let dk = match prof_json_parse_key_colon(json, pos, n) {
+      Some(s) => s
+      None => return false
+    }
+    let dv = match prof_json_parse_i64(json, pos, n) {
+      Some(v) => v
+      None => return false
+    }
+    match section {
+      "dropped_samples" => if dk == "cpu" { acc.drop_cpu = dv } else if dk == "alloc" { acc.drop_alloc = dv } else if dk == "rc" { acc.drop_rc = dv }
+      "truncated_stacks" => if dk == "cpu" { acc.trunc_cpu = dv } else if dk == "alloc" { acc.trunc_alloc = dv } else if dk == "rc" { acc.trunc_rc = dv }
+      "incomplete_stacks" => if dk == "cpu" { acc.inc_cpu = dv } else if dk == "alloc" { acc.inc_alloc = dv } else if dk == "rc" { acc.inc_rc = dv }
+      "managed" => match dk {
+        "alloc_bytes" => acc.m_ab = dv
+        "alloc_count" => acc.m_ac = dv
+        "free_bytes" => acc.m_fb = dv
+        "free_count" => acc.m_fc = dv
+        "inuse_bytes" => acc.m_ib = dv
+        "inuse_count" => acc.m_ic = dv
+        _ => ()
+      }
+      "backing" => if dk == "alloc_bytes" { acc.b_ab = dv } else if dk == "alloc_count" { acc.b_ac = dv } else if dk == "free_bytes" { acc.b_fb = dv } else if dk == "inuse_bytes" { acc.b_ib = dv }
+      "allocator" => if dk == "reserved_bytes" { acc.a_res = dv } else if dk == "peak_reserved_bytes" { acc.a_peak = dv }
+      _ => match dk {
+        "inc" => acc.rc_inc = dv
+        "dec" => acc.rc_dec = dv
+        "atomic_inc" => acc.rc_ainc = dv
+        "atomic_dec" => acc.rc_adec = dv
+        "destroy" => acc.rc_dest = dv
+        "immortal" => acc.rc_imm = dv
+        _ => ()
+      }
+    }
+    st = prof_json_step_delim(json, pos, n, 125)
+  }
+  st == 0
+}
+
+///|
+fn prof_parse_report_field(
+  json : String,
+  pos : Array[Int],
+  n : Int,
+  k : String,
+  acc : ProfReportAcc,
+) -> Bool {
+  match k {
+    "schema_version" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.schema_version = v.to_int(); true }; None => false }
+    "target" => match prof_json_parse_string(json, pos, n) { Some(v) => { acc.target = v; true }; None => false }
+    "modes" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.modes = v.to_int(); true }; None => false }
+    "build_modes" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.build_modes = v.to_int(); true }; None => false }
+    "cpu_stack_mode" => match prof_json_parse_string(json, pos, n) { Some(v) => { acc.cpu_stack_mode = v; true }; None => false }
+    "rc_partial" => match prof_json_parse_bool(json, pos, n) { Some(v) => { acc.rc_partial = v; true }; None => false }
+    "sample_rate" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.sample_rate = v.to_int(); true }; None => false }
+    "effective_cpu_interval_us" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.effective_cpu_interval_us = v; true }; None => false }
+    "retained" => match prof_json_parse_bool(json, pos, n) { Some(v) => { acc.retained = v; true }; None => false }
+    "retained_truncated" => match prof_json_parse_bool(json, pos, n) { Some(v) => { acc.retained_truncated = v; true }; None => false }
+    "wall_ms" => match prof_json_parse_double(json, pos, n) { Some(v) => { acc.wall_ms = v; true }; None => false }
+    "cpu_ms" => match prof_json_parse_double(json, pos, n) { Some(v) => { acc.cpu_ms = v; true }; None => false }
+    "hw_instructions" => match prof_json_parse_opt_i64(json, pos, n) { Some(v) => { acc.hw_inst = v; true }; None => false }
+    "hw_cycles" => match prof_json_parse_opt_i64(json, pos, n) { Some(v) => { acc.hw_cyc = v; true }; None => false }
+    "peak_rss_kb" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.peak_rss_kb = v; true }; None => false }
+    "total_cpu_samples" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.total_cpu_samples = v; true }; None => false }
+    "observed_cpu_interval_us" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.observed_cpu_interval_us = v; true }; None => false }
+    "dropped_sites" => match prof_json_parse_i64(json, pos, n) { Some(v) => { acc.dropped_sites = v; true }; None => false }
+    "alloc_attributed_pct" => match prof_json_parse_double(json, pos, n) { Some(v) => { acc.alloc_attributed_pct = v; true }; None => false }
+    "rc_attributed_pct" => match prof_json_parse_double(json, pos, n) { Some(v) => { acc.rc_attributed_pct = v; true }; None => false }
+    "dropped_samples" | "truncated_stacks" | "incomplete_stacks" | "managed" | "backing" | "allocator" | "rc" =>
+      prof_parse_nested_i64_obj(json, pos, n, k, acc)
+    "by_type_tag" => prof_parse_row_array(json, pos, n, k, PR_TAG, acc)
+    "by_type" => prof_parse_row_array(json, pos, n, k, PR_TYPE, acc)
+    "top_functions" => prof_parse_row_array(json, pos, n, k, PR_FUNC, acc)
+    "backing_top_sites" => prof_parse_row_array(json, pos, n, k, PR_BACKING, acc)
+    "alloc_reasons" | "rc_reasons" => prof_parse_row_array(json, pos, n, k, PR_REASON, acc)
+    "top_alloc_sites" | "top_rc_sites" => prof_parse_row_array(json, pos, n, k, PR_ATTR, acc)
+    "runtime_alloc_top_sites" | "runtime_rc_top_sites" => prof_parse_row_array(json, pos, n, k, PR_RT, acc)
+    "hints" => prof_parse_row_array(json, pos, n, k, PR_HINT, acc)
+    _ => cas_json_skip_value(json, pos, n, 0)
+  }
 }
 
 ///|
@@ -4086,477 +3758,110 @@ fn prof_parse_hint_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfH
 pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
   let n = json.length()
   let pos : Array[Int] = [0]
-  if !prof_json_expect_char(json, pos, n, 123) {
+  let mut st = prof_json_open_delim(json, pos, n, 123, 125)
+  if st < 0 {
     return Err("invalid profile report JSON: expected '{'")
   }
-  let mut schema_version = 0
-  let mut target = ""
-  let mut modes = 0
-  let mut build_modes = 0
-  let mut cpu_stack_mode = "pc_only"
-  let mut rc_partial = false
-  let mut sample_rate = 1
-  let mut effective_cpu_interval_us = 0L
-  let mut retained = false
-  let mut retained_truncated = false
-  let mut drop_cpu = 0L
-  let mut drop_alloc = 0L
-  let mut drop_rc = 0L
-  let mut trunc_cpu = 0L
-  let mut trunc_alloc = 0L
-  let mut trunc_rc = 0L
-  let mut inc_cpu = 0L
-  let mut inc_alloc = 0L
-  let mut inc_rc = 0L
-  let mut observed_cpu_interval_us = 0L
-  let mut wall_ms = 0.0
-  let mut cpu_ms = 0.0
-  let mut hw_inst : Option[Int64] = None
-  let mut hw_cyc : Option[Int64] = None
-  let mut peak_rss_kb = 0L
-  let mut total_cpu_samples = 0L
-  let mut m_ab = 0L
-  let mut m_ac = 0L
-  let mut m_fb = 0L
-  let mut m_fc = 0L
-  let mut m_ib = 0L
-  let mut m_ic = 0L
-  let mut b_ab = 0L
-  let mut b_ac = 0L
-  let mut b_fb = 0L
-  let mut b_ib = 0L
-  let mut a_res = 0L
-  let mut a_peak = 0L
-  let mut rc_inc = 0L
-  let mut rc_dec = 0L
-  let mut rc_ainc = 0L
-  let mut rc_adec = 0L
-  let mut rc_dest = 0L
-  let mut rc_imm = 0L
-  let by_type_tag : Array[ProfTagRow] = []
-  let by_type : Array[ProfTypeRow] = []
-  let top_functions : Array[ProfFuncEntry] = []
-  let backing_top_sites : Array[ProfBackingSite] = []
-  let mut dropped_sites = 0L
-  let mut alloc_attributed_pct = 0.0
-  let mut rc_attributed_pct = 0.0
-  let alloc_reasons : Array[ProfReasonRow] = []
-  let rc_reasons : Array[ProfReasonRow] = []
-  let top_alloc_sites : Array[ProfAttrSite] = []
-  let top_rc_sites : Array[ProfAttrSite] = []
-  let runtime_alloc_top_sites : Array[ProfRtSite] = []
-  let runtime_rc_top_sites : Array[ProfRtSite] = []
-  let hints : Array[ProfHint] = []
-
-  cas_json_skip_ws(json, pos, n)
-  if pos[0] < n && str_code_at(json, pos[0]) == 125 {
+  if st == 0 {
     return Err("empty profile report JSON")
   }
-  while true {
-    cas_json_skip_ws(json, pos, n)
-    let k = match prof_json_parse_string(json, pos, n) {
-      Some(s) => s
-      None => return Err("invalid profile report JSON: expected key")
-    }
-    if !prof_json_expect_char(json, pos, n, 58) {
-      return Err("invalid profile report JSON: expected ':'")
-    }
-    match k {
-      "schema_version" => { match prof_json_parse_i64(json, pos, n) { Some(v) => schema_version = v.to_int(); None => return Err("invalid schema_version") } }
-      "target" => { match prof_json_parse_string(json, pos, n) { Some(v) => target = v; None => return Err("invalid target") } }
-      "modes" => { match prof_json_parse_i64(json, pos, n) { Some(v) => modes = v.to_int(); None => return Err("invalid modes") } }
-      "build_modes" => { match prof_json_parse_i64(json, pos, n) { Some(v) => build_modes = v.to_int(); None => return Err("invalid build_modes") } }
-      "cpu_stack_mode" => { match prof_json_parse_string(json, pos, n) { Some(v) => cpu_stack_mode = v; None => return Err("invalid cpu_stack_mode") } }
-      "rc_partial" => { match prof_json_parse_bool(json, pos, n) { Some(v) => rc_partial = v; None => return Err("invalid rc_partial") } }
-      "sample_rate" => { match prof_json_parse_i64(json, pos, n) { Some(v) => sample_rate = v.to_int(); None => return Err("invalid sample_rate") } }
-      "effective_cpu_interval_us" => { match prof_json_parse_i64(json, pos, n) { Some(v) => effective_cpu_interval_us = v; None => return Err("invalid effective_cpu_interval_us") } }
-      "retained" => { match prof_json_parse_bool(json, pos, n) { Some(v) => retained = v; None => return Err("invalid retained") } }
-      "retained_truncated" => { match prof_json_parse_bool(json, pos, n) { Some(v) => retained_truncated = v; None => return Err("invalid retained_truncated") } }
-      "wall_ms" => { match prof_json_parse_double(json, pos, n) { Some(v) => wall_ms = v; None => return Err("invalid wall_ms") } }
-      "cpu_ms" => { match prof_json_parse_double(json, pos, n) { Some(v) => cpu_ms = v; None => return Err("invalid cpu_ms") } }
-      "hw_instructions" => { match prof_json_parse_opt_i64(json, pos, n) { Some(v) => hw_inst = v; None => return Err("invalid hw_instructions") } }
-      "hw_cycles" => { match prof_json_parse_opt_i64(json, pos, n) { Some(v) => hw_cyc = v; None => return Err("invalid hw_cycles") } }
-      "peak_rss_kb" => { match prof_json_parse_i64(json, pos, n) { Some(v) => peak_rss_kb = v; None => return Err("invalid peak_rss_kb") } }
-      "total_cpu_samples" => { match prof_json_parse_i64(json, pos, n) { Some(v) => total_cpu_samples = v; None => return Err("invalid total_cpu_samples") } }
-      "observed_cpu_interval_us" => { match prof_json_parse_i64(json, pos, n) { Some(v) => observed_cpu_interval_us = v; None => return Err("invalid observed_cpu_interval_us") } }
-      "dropped_samples" | "truncated_stacks" | "incomplete_stacks" => {
-      if !prof_json_expect_char(json, pos, n, 123) { return Err("invalid dropped_samples") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 125 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          cas_json_skip_ws(json, pos, n)
-          let dk = match prof_json_parse_string(json, pos, n) { Some(s) => s; None => return Err("invalid dropped_samples key") }
-          if !prof_json_expect_char(json, pos, n, 58) { return Err("invalid dropped_samples :") }
-          let dv = match prof_json_parse_i64(json, pos, n) { Some(v) => v; None => return Err("invalid dropped_samples val") }
-          if k == "truncated_stacks" {
-            if dk == "cpu" { trunc_cpu = dv } else if dk == "alloc" { trunc_alloc = dv } else if dk == "rc" { trunc_rc = dv }
-          } else if k == "incomplete_stacks" {
-            if dk == "cpu" { inc_cpu = dv } else if dk == "alloc" { inc_alloc = dv } else if dk == "rc" { inc_rc = dv }
-          } else if dk == "cpu" { drop_cpu = dv } else if dk == "alloc" { drop_alloc = dv } else if dk == "rc" { drop_rc = dv }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid dropped_samples end") }
-        }
-      }
-      }
-      "managed" => {
-      if !prof_json_expect_char(json, pos, n, 123) { return Err("invalid managed") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 125 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          cas_json_skip_ws(json, pos, n)
-          let mk = match prof_json_parse_string(json, pos, n) { Some(s) => s; None => return Err("invalid managed key") }
-          if !prof_json_expect_char(json, pos, n, 58) { return Err("invalid managed :") }
-          let mv = match prof_json_parse_i64(json, pos, n) { Some(v) => v; None => return Err("invalid managed val") }
-          match mk {
-            "alloc_bytes" => m_ab = mv
-            "alloc_count" => m_ac = mv
-            "free_bytes" => m_fb = mv
-            "free_count" => m_fc = mv
-            "inuse_bytes" => m_ib = mv
-            "inuse_count" => m_ic = mv
-            _ => ()
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid managed end") }
-        }
-      }
-      }
-      "backing" => {
-      if !prof_json_expect_char(json, pos, n, 123) { return Err("invalid backing") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 125 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          cas_json_skip_ws(json, pos, n)
-          let bk = match prof_json_parse_string(json, pos, n) { Some(s) => s; None => return Err("invalid backing key") }
-          if !prof_json_expect_char(json, pos, n, 58) { return Err("invalid backing :") }
-          let bv = match prof_json_parse_i64(json, pos, n) { Some(v) => v; None => return Err("invalid backing val") }
-          if bk == "alloc_bytes" { b_ab = bv }
-          else if bk == "alloc_count" { b_ac = bv }
-          else if bk == "free_bytes" { b_fb = bv }
-          else if bk == "inuse_bytes" { b_ib = bv }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid backing end") }
-        }
-      }
-      }
-      "allocator" => {
-      if !prof_json_expect_char(json, pos, n, 123) { return Err("invalid allocator") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 125 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          cas_json_skip_ws(json, pos, n)
-          let ak = match prof_json_parse_string(json, pos, n) { Some(s) => s; None => return Err("invalid allocator key") }
-          if !prof_json_expect_char(json, pos, n, 58) { return Err("invalid allocator :") }
-          let av = match prof_json_parse_i64(json, pos, n) { Some(v) => v; None => return Err("invalid allocator val") }
-          if ak == "reserved_bytes" { a_res = av }
-          else if ak == "peak_reserved_bytes" { a_peak = av }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid allocator end") }
-        }
-      }
-      }
-      "rc" => {
-      if !prof_json_expect_char(json, pos, n, 123) { return Err("invalid rc") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 125 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          cas_json_skip_ws(json, pos, n)
-          let rk = match prof_json_parse_string(json, pos, n) { Some(s) => s; None => return Err("invalid rc key") }
-          if !prof_json_expect_char(json, pos, n, 58) { return Err("invalid rc :") }
-          let rv = match prof_json_parse_i64(json, pos, n) { Some(v) => v; None => return Err("invalid rc val") }
-          match rk {
-            "inc" => rc_inc = rv
-            "dec" => rc_dec = rv
-            "atomic_inc" => rc_ainc = rv
-            "atomic_dec" => rc_adec = rv
-            "destroy" => rc_dest = rv
-            "immortal" => rc_imm = rv
-            _ => ()
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid rc end") }
-        }
-      }
-      }
-      "by_type_tag" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid by_type_tag") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_tag_row_json(json, pos, n) {
-            Some(r) => by_type_tag.push(r)
-            None => return Err("invalid by_type_tag entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid by_type_tag end") }
-        }
-      }
-      }
-      "by_type" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid by_type") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_type_row_json(json, pos, n) {
-            Some(r) => by_type.push(r)
-            None => return Err("invalid by_type entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid by_type end") }
-        }
-      }
-      }
-      "top_functions" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid top_functions") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_func_json(json, pos, n) {
-            Some(r) => top_functions.push(r)
-            None => return Err("invalid top_functions entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid top_functions end") }
-        }
-      }
-      }
-      "backing_top_sites" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid backing_top_sites") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_backing_site_json(json, pos, n) {
-            Some(r) => backing_top_sites.push(r)
-            None => return Err("invalid backing_top_sites entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid backing_top_sites end") }
-        }
-      }
-      }
-      "dropped_sites" => { match prof_json_parse_i64(json, pos, n) { Some(v) => dropped_sites = v; None => return Err("invalid dropped_sites") } }
-      "alloc_attributed_pct" => { match prof_json_parse_double(json, pos, n) { Some(v) => alloc_attributed_pct = v; None => return Err("invalid alloc_attributed_pct") } }
-      "rc_attributed_pct" => { match prof_json_parse_double(json, pos, n) { Some(v) => rc_attributed_pct = v; None => return Err("invalid rc_attributed_pct") } }
-      "alloc_reasons" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid alloc_reasons") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_reason_row_json(json, pos, n) {
-            Some(r) => alloc_reasons.push(r)
-            None => return Err("invalid alloc_reasons entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid alloc_reasons end") }
-        }
-      }
-      }
-      "rc_reasons" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid rc_reasons") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_reason_row_json(json, pos, n) {
-            Some(r) => rc_reasons.push(r)
-            None => return Err("invalid rc_reasons entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid rc_reasons end") }
-        }
-      }
-      }
-      "top_alloc_sites" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid top_alloc_sites") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_attr_site_json(json, pos, n) {
-            Some(r) => top_alloc_sites.push(r)
-            None => return Err("invalid top_alloc_sites entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid top_alloc_sites end") }
-        }
-      }
-      }
-      "top_rc_sites" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid top_rc_sites") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_attr_site_json(json, pos, n) {
-            Some(r) => top_rc_sites.push(r)
-            None => return Err("invalid top_rc_sites entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid top_rc_sites end") }
-        }
-      }
-      }
-      "runtime_alloc_top_sites" => {
-      if !prof_parse_rt_sites_json(json, pos, n, runtime_alloc_top_sites) {
-        return Err("invalid runtime_alloc_top_sites")
-      }
-      }
-      "runtime_rc_top_sites" => {
-      if !prof_parse_rt_sites_json(json, pos, n, runtime_rc_top_sites) {
-        return Err("invalid runtime_rc_top_sites")
-      }
-      }
-      "hints" => {
-      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid hints") }
-      cas_json_skip_ws(json, pos, n)
-      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
-        pos[0] = pos[0] + 1
-      } else {
-        while true {
-          match prof_parse_hint_json(json, pos, n) {
-            Some(r) => hints.push(r)
-            None => return Err("invalid hints entry")
-          }
-          cas_json_skip_ws(json, pos, n)
-          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
-          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
-          else { return Err("invalid hints end") }
-        }
-      }
-      }
-      _ => if !cas_json_skip_value(json, pos, n, 0) {
-      return Err("failed to skip unknown field: " + k)
-    }
-    }
-    cas_json_skip_ws(json, pos, n)
-    if pos[0] < n && str_code_at(json, pos[0]) == 44 {
-      pos[0] = pos[0] + 1
-    } else if pos[0] < n && str_code_at(json, pos[0]) == 125 {
-      pos[0] = pos[0] + 1
-      break
-    } else {
-      return Err("invalid profile report JSON: expected ',' or '}'")
-    }
+  let acc = ProfReportAcc::{
+    schema_version: 0, target: "", modes: 0, build_modes: 0, cpu_stack_mode: "pc_only",
+    rc_partial: false, sample_rate: 1, effective_cpu_interval_us: 0L, retained: false,
+    retained_truncated: false, drop_cpu: 0L, drop_alloc: 0L, drop_rc: 0L,
+    trunc_cpu: 0L, trunc_alloc: 0L, trunc_rc: 0L, inc_cpu: 0L, inc_alloc: 0L, inc_rc: 0L,
+    observed_cpu_interval_us: 0L, wall_ms: 0.0, cpu_ms: 0.0, hw_inst: None, hw_cyc: None,
+    peak_rss_kb: 0L, total_cpu_samples: 0L, m_ab: 0L, m_ac: 0L, m_fb: 0L, m_fc: 0L,
+    m_ib: 0L, m_ic: 0L, b_ab: 0L, b_ac: 0L, b_fb: 0L, b_ib: 0L, a_res: 0L, a_peak: 0L,
+    rc_inc: 0L, rc_dec: 0L, rc_ainc: 0L, rc_adec: 0L, rc_dest: 0L, rc_imm: 0L,
+    by_type_tag: [], by_type: [], top_functions: [], backing_top_sites: [],
+    dropped_sites: 0L, alloc_attributed_pct: 0.0, rc_attributed_pct: 0.0,
+    alloc_reasons: [], rc_reasons: [], top_alloc_sites: [], top_rc_sites: [],
+    runtime_alloc_top_sites: [], runtime_rc_top_sites: [], hints: [],
   }
-  if schema_version != 1 {
-    return Err("unsupported profile report schema_version: " + schema_version.to_string())
+  while st == 1 {
+    let k = match prof_json_parse_key_colon(json, pos, n) {
+      Some(s) => s
+      None => return Err("invalid profile report JSON: expected key or ':'")
+    }
+    if !prof_parse_report_field(json, pos, n, k, acc) {
+      return Err("invalid " + k)
+    }
+    st = prof_json_step_delim(json, pos, n, 125)
+  }
+  if st < 0 {
+    return Err("invalid profile report JSON: expected ',' or '}'")
+  }
+  if acc.schema_version != 1 {
+    return Err("unsupported profile report schema_version: " + acc.schema_version.to_string())
   }
   // Reports written before the hardware counters (no fields) read as unavailable.
-  let (hw_counters_ok, hw_instructions, hw_cycles) = match (hw_inst, hw_cyc) {
+  let (hw_counters_ok, hw_instructions, hw_cycles) = match (acc.hw_inst, acc.hw_cyc) {
     (Some(hi), Some(hc)) => (true, hi, hc)
     _ => (false, 0L, 0L)
   }
   Ok(ProfReport::{
-    schema_version: schema_version,
-    target: target,
-    modes: modes,
-    build_modes: build_modes,
-    cpu_stack_mode: cpu_stack_mode,
-    rc_partial: rc_partial,
-    sample_rate: sample_rate,
-    effective_cpu_interval_us: effective_cpu_interval_us,
-    retained: retained,
-    retained_truncated: retained_truncated,
-    dropped_samples: ProfDropped::{ cpu: drop_cpu, alloc: drop_alloc, rc: drop_rc },
-    truncated_stacks: ProfDropped::{ cpu: trunc_cpu, alloc: trunc_alloc, rc: trunc_rc },
-    incomplete_stacks: ProfDropped::{ cpu: inc_cpu, alloc: inc_alloc, rc: inc_rc },
-    observed_cpu_interval_us: observed_cpu_interval_us,
-    wall_ms: wall_ms,
-    cpu_ms: cpu_ms,
+    schema_version: acc.schema_version,
+    target: acc.target,
+    modes: acc.modes,
+    build_modes: acc.build_modes,
+    cpu_stack_mode: acc.cpu_stack_mode,
+    rc_partial: acc.rc_partial,
+    sample_rate: acc.sample_rate,
+    effective_cpu_interval_us: acc.effective_cpu_interval_us,
+    retained: acc.retained,
+    retained_truncated: acc.retained_truncated,
+    dropped_samples: ProfDropped::{ cpu: acc.drop_cpu, alloc: acc.drop_alloc, rc: acc.drop_rc },
+    truncated_stacks: ProfDropped::{ cpu: acc.trunc_cpu, alloc: acc.trunc_alloc, rc: acc.trunc_rc },
+    incomplete_stacks: ProfDropped::{ cpu: acc.inc_cpu, alloc: acc.inc_alloc, rc: acc.inc_rc },
+    observed_cpu_interval_us: acc.observed_cpu_interval_us,
+    wall_ms: acc.wall_ms,
+    cpu_ms: acc.cpu_ms,
     hw_counters_ok: hw_counters_ok,
     hw_instructions: hw_instructions,
     hw_cycles: hw_cycles,
-    peak_rss_kb: peak_rss_kb,
-    total_cpu_samples: total_cpu_samples,
+    peak_rss_kb: acc.peak_rss_kb,
+    total_cpu_samples: acc.total_cpu_samples,
     managed: ProfMemDomain::{
-      alloc_bytes: m_ab,
-      alloc_count: m_ac,
-      free_bytes: m_fb,
-      free_count: m_fc,
-      inuse_bytes: m_ib,
-      inuse_count: m_ic,
+      alloc_bytes: acc.m_ab,
+      alloc_count: acc.m_ac,
+      free_bytes: acc.m_fb,
+      free_count: acc.m_fc,
+      inuse_bytes: acc.m_ib,
+      inuse_count: acc.m_ic,
     },
     backing: ProfBackingDomain::{
-      alloc_bytes: b_ab,
-      alloc_count: b_ac,
-      free_bytes: b_fb,
-      inuse_bytes: b_ib,
+      alloc_bytes: acc.b_ab,
+      alloc_count: acc.b_ac,
+      free_bytes: acc.b_fb,
+      inuse_bytes: acc.b_ib,
     },
     allocator: ProfAllocatorDomain::{
-      reserved_bytes: a_res,
-      peak_reserved_bytes: a_peak,
+      reserved_bytes: acc.a_res,
+      peak_reserved_bytes: acc.a_peak,
     },
     rc: ProfRcDomain::{
-      inc: rc_inc,
-      dec: rc_dec,
-      atomic_inc: rc_ainc,
-      atomic_dec: rc_adec,
-      destroy: rc_dest,
-      immortal: rc_imm,
+      inc: acc.rc_inc,
+      dec: acc.rc_dec,
+      atomic_inc: acc.rc_ainc,
+      atomic_dec: acc.rc_adec,
+      destroy: acc.rc_dest,
+      immortal: acc.rc_imm,
     },
-    by_type_tag: by_type_tag,
-    by_type: by_type,
-    top_functions: top_functions,
-    backing_top_sites: backing_top_sites,
-    dropped_sites: dropped_sites,
-    alloc_attributed_pct: alloc_attributed_pct,
-    rc_attributed_pct: rc_attributed_pct,
-    alloc_reasons: alloc_reasons,
-    rc_reasons: rc_reasons,
-    top_alloc_sites: top_alloc_sites,
-    top_rc_sites: top_rc_sites,
-    runtime_alloc_top_sites: runtime_alloc_top_sites,
-    runtime_rc_top_sites: runtime_rc_top_sites,
-    hints: hints,
+    by_type_tag: acc.by_type_tag,
+    by_type: acc.by_type,
+    top_functions: acc.top_functions,
+    backing_top_sites: acc.backing_top_sites,
+    dropped_sites: acc.dropped_sites,
+    alloc_attributed_pct: acc.alloc_attributed_pct,
+    rc_attributed_pct: acc.rc_attributed_pct,
+    alloc_reasons: acc.alloc_reasons,
+    rc_reasons: acc.rc_reasons,
+    top_alloc_sites: acc.top_alloc_sites,
+    top_rc_sites: acc.top_rc_sites,
+    runtime_alloc_top_sites: acc.runtime_alloc_top_sites,
+    runtime_rc_top_sites: acc.runtime_rc_top_sites,
+    hints: acc.hints,
   })
 }
 
@@ -4617,6 +3922,34 @@ fn prof_sort_diffs(arr : Array[ProfFuncDiff], top_n : Int) -> Array[ProfFuncDiff
   }
 }
 
+fn prof_make_func_diff(
+  raw_sym : String,
+  name : String,
+  category : String,
+  status : String,
+  base_cpu : Double,
+  patched_cpu : Double,
+  base_alloc : Int64,
+  patched_alloc : Int64,
+  delta_alloc_pct : Double,
+  base_rc : Int64,
+  patched_rc : Int64,
+) -> ProfFuncDiff {
+  ProfFuncDiff::{
+    raw_sym, name, category, status,
+    base_self_cpu_pct: base_cpu,
+    patched_self_cpu_pct: patched_cpu,
+    delta_cpu_pct: patched_cpu - base_cpu,
+    base_alloc_bytes: base_alloc,
+    patched_alloc_bytes: patched_alloc,
+    delta_alloc_bytes: patched_alloc - base_alloc,
+    delta_alloc_pct,
+    base_rc_ops: base_rc,
+    patched_rc_ops: patched_rc,
+    delta_rc_ops: patched_rc - base_rc,
+  }
+}
+
 ///|
 /// Computes a structured diff between a baseline and patched `ProfReport`.
 pub fn prof_diff_reports(
@@ -4662,7 +3995,6 @@ pub fn prof_diff_reports(
         } else {
           0.0
         }
-        let d_rc = pf.rc_ops - bf.rc_ops
         let primary = if prof_abs_d(d_cpu) >= min_delta_pct {
           d_cpu
         } else if prof_abs_d(d_alloc_pct) >= min_delta_pct {
@@ -4671,58 +4003,25 @@ pub fn prof_diff_reports(
           0.0
         }
         if primary >= min_delta_pct && primary > 0.0 {
-          regressed.push(ProfFuncDiff::{
-            raw_sym: pf.raw_sym,
-            name: pf.name,
-            category: pf.category,
-            status: "regressed",
-            base_self_cpu_pct: bf.self_cpu_pct,
-            patched_self_cpu_pct: pf.self_cpu_pct,
-            delta_cpu_pct: d_cpu,
-            base_alloc_bytes: bf.self_alloc_bytes,
-            patched_alloc_bytes: pf.self_alloc_bytes,
-            delta_alloc_bytes: d_alloc,
-            delta_alloc_pct: d_alloc_pct,
-            base_rc_ops: bf.rc_ops,
-            patched_rc_ops: pf.rc_ops,
-            delta_rc_ops: d_rc,
-          })
+          regressed.push(prof_make_func_diff(
+            pf.raw_sym, pf.name, pf.category, "regressed",
+            bf.self_cpu_pct, pf.self_cpu_pct, bf.self_alloc_bytes, pf.self_alloc_bytes,
+            d_alloc_pct, bf.rc_ops, pf.rc_ops,
+          ))
         } else if primary <= 0.0 - min_delta_pct && primary < 0.0 {
-          improved.push(ProfFuncDiff::{
-            raw_sym: pf.raw_sym,
-            name: pf.name,
-            category: pf.category,
-            status: "improved",
-            base_self_cpu_pct: bf.self_cpu_pct,
-            patched_self_cpu_pct: pf.self_cpu_pct,
-            delta_cpu_pct: d_cpu,
-            base_alloc_bytes: bf.self_alloc_bytes,
-            patched_alloc_bytes: pf.self_alloc_bytes,
-            delta_alloc_bytes: d_alloc,
-            delta_alloc_pct: d_alloc_pct,
-            base_rc_ops: bf.rc_ops,
-            patched_rc_ops: pf.rc_ops,
-            delta_rc_ops: d_rc,
-          })
+          improved.push(prof_make_func_diff(
+            pf.raw_sym, pf.name, pf.category, "improved",
+            bf.self_cpu_pct, pf.self_cpu_pct, bf.self_alloc_bytes, pf.self_alloc_bytes,
+            d_alloc_pct, bf.rc_ops, pf.rc_ops,
+          ))
         }
       }
       None =>
-      new_fns.push(ProfFuncDiff::{
-        raw_sym: pf.raw_sym,
-        name: pf.name,
-        category: pf.category,
-        status: "new",
-        base_self_cpu_pct: 0.0,
-        patched_self_cpu_pct: pf.self_cpu_pct,
-        delta_cpu_pct: pf.self_cpu_pct,
-        base_alloc_bytes: 0L,
-        patched_alloc_bytes: pf.self_alloc_bytes,
-        delta_alloc_bytes: pf.self_alloc_bytes,
-        delta_alloc_pct: if pf.self_alloc_bytes > 0L { 100.0 } else { 0.0 },
-        base_rc_ops: 0L,
-        patched_rc_ops: pf.rc_ops,
-        delta_rc_ops: pf.rc_ops,
-      })
+      new_fns.push(prof_make_func_diff(
+        pf.raw_sym, pf.name, pf.category, "new",
+        0.0, pf.self_cpu_pct, 0L, pf.self_alloc_bytes,
+        if pf.self_alloc_bytes > 0L { 100.0 } else { 0.0 }, 0L, pf.rc_ops,
+      ))
     }
     i = i + 1
   }
@@ -4731,22 +4030,11 @@ pub fn prof_diff_reports(
   while i < base.top_functions.length() {
     let bf = base.top_functions[i]
     if !patched_map.contains(bf.raw_sym) {
-      gone_fns.push(ProfFuncDiff::{
-        raw_sym: bf.raw_sym,
-        name: bf.name,
-        category: bf.category,
-        status: "gone",
-        base_self_cpu_pct: bf.self_cpu_pct,
-        patched_self_cpu_pct: 0.0,
-        delta_cpu_pct: 0.0 - bf.self_cpu_pct,
-        base_alloc_bytes: bf.self_alloc_bytes,
-        patched_alloc_bytes: 0L,
-        delta_alloc_bytes: 0L - bf.self_alloc_bytes,
-        delta_alloc_pct: if bf.self_alloc_bytes > 0L { -100.0 } else { 0.0 },
-        base_rc_ops: bf.rc_ops,
-        patched_rc_ops: 0L,
-        delta_rc_ops: 0L - bf.rc_ops,
-      })
+      gone_fns.push(prof_make_func_diff(
+        bf.raw_sym, bf.name, bf.category, "gone",
+        bf.self_cpu_pct, 0.0, bf.self_alloc_bytes, 0L,
+        if bf.self_alloc_bytes > 0L { -100.0 } else { 0.0 }, bf.rc_ops, 0L,
+      ))
     }
     i = i + 1
   }
@@ -4783,19 +4071,22 @@ pub fn prof_diff_reports(
 
 ///|
 fn prof_write_metric_delta_json(sb : StringBuilder, m : ProfMetricDelta) -> Unit {
-  sb.write_string("{\"base\":")
-  sb.write_double(m.base)
-  sb.write_string(",\"patched\":")
-  sb.write_double(m.patched)
-  sb.write_string(",\"delta\":")
-  sb.write_double(m.delta)
-  sb.write_string(",\"delta_pct\":")
-  sb.write_double(m.delta_pct)
+  prof_jw_dbl(sb, "{\"base\":", m.base)
+  prof_jw_dbl(sb, ",\"patched\":", m.patched)
+  prof_jw_dbl(sb, ",\"delta\":", m.delta)
+  prof_jw_dbl(sb, ",\"delta_pct\":", m.delta_pct)
   sb.write_char('}')
 }
 
 ///|
-fn prof_write_opt_metric_delta_json(sb : StringBuilder, m : Option[ProfMetricDelta]) -> Unit {
+fn prof_jw_delta(sb : StringBuilder, prefix : String, m : ProfMetricDelta) -> Unit {
+  sb.write_string(prefix)
+  prof_write_metric_delta_json(sb, m)
+}
+
+///|
+fn prof_jw_opt_delta(sb : StringBuilder, prefix : String, m : Option[ProfMetricDelta]) -> Unit {
+  sb.write_string(prefix)
   match m {
     Some(v) => prof_write_metric_delta_json(sb, v)
     None => sb.write_string("null")
@@ -4803,60 +4094,51 @@ fn prof_write_opt_metric_delta_json(sb : StringBuilder, m : Option[ProfMetricDel
 }
 
 ///|
-fn prof_write_opt_metric_delta_text(sb : StringBuilder, label : String, m : Option[ProfMetricDelta]) -> Unit {
+fn prof_write_metric_delta_text(sb : StringBuilder, label : String, m : ProfMetricDelta) -> Unit {
   sb.write_string("  ")
   sb.write_string(label)
+  sb.write_string(": ")
+  sb.write_double(m.base)
+  sb.write_string(" -> ")
+  sb.write_double(m.patched)
+  sb.write_string(" (")
+  sb.write_double(m.delta_pct)
+  sb.write_string("%)\n")
+}
+
+///|
+fn prof_write_opt_metric_delta_text(sb : StringBuilder, label : String, m : Option[ProfMetricDelta]) -> Unit {
   match m {
-    Some(v) => {
-      sb.write_string(": ")
-      sb.write_double(v.base)
-      sb.write_string(" -> ")
-      sb.write_double(v.patched)
-      sb.write_string(" (")
-      sb.write_double(v.delta_pct)
-      sb.write_string("%)\n")
+    Some(v) => prof_write_metric_delta_text(sb, label, v)
+    None => {
+      sb.write_string("  ")
+      sb.write_string(label)
+      sb.write_string(": n/a\n")
     }
-    None => sb.write_string(": n/a\n")
   }
 }
 
 ///|
-fn prof_write_func_diff_array_json(sb : StringBuilder, arr : Array[ProfFuncDiff]) -> Unit {
-  sb.write_char('[')
+fn prof_write_func_diff_array_json(sb : StringBuilder, prefix : String, arr : Array[ProfFuncDiff]) -> Unit {
+  sb.write_string(prefix)
   let mut i = 0
   while i < arr.length() {
-    if i > 0 {
-      sb.write_char(',')
-    }
+    if i > 0 { sb.write_char(',') }
     let f = arr[i]
-    sb.write_string("{\"raw_sym\":")
-    sb.write_string(json_quote(f.raw_sym))
-    sb.write_string(",\"name\":")
-    sb.write_string(json_quote(f.name))
-    sb.write_string(",\"category\":")
-    sb.write_string(json_quote(f.category))
-    sb.write_string(",\"status\":")
-    sb.write_string(json_quote(f.status))
-    sb.write_string(",\"base_self_cpu_pct\":")
-    sb.write_double(f.base_self_cpu_pct)
-    sb.write_string(",\"patched_self_cpu_pct\":")
-    sb.write_double(f.patched_self_cpu_pct)
-    sb.write_string(",\"delta_cpu_pct\":")
-    sb.write_double(f.delta_cpu_pct)
-    sb.write_string(",\"base_alloc_bytes\":")
-    sb.write_string(f.base_alloc_bytes.to_string())
-    sb.write_string(",\"patched_alloc_bytes\":")
-    sb.write_string(f.patched_alloc_bytes.to_string())
-    sb.write_string(",\"delta_alloc_bytes\":")
-    sb.write_string(f.delta_alloc_bytes.to_string())
-    sb.write_string(",\"delta_alloc_pct\":")
-    sb.write_double(f.delta_alloc_pct)
-    sb.write_string(",\"base_rc_ops\":")
-    sb.write_string(f.base_rc_ops.to_string())
-    sb.write_string(",\"patched_rc_ops\":")
-    sb.write_string(f.patched_rc_ops.to_string())
-    sb.write_string(",\"delta_rc_ops\":")
-    sb.write_string(f.delta_rc_ops.to_string())
+    prof_jw_str(sb, "{\"raw_sym\":", f.raw_sym)
+    prof_jw_str(sb, ",\"name\":", f.name)
+    prof_jw_str(sb, ",\"category\":", f.category)
+    prof_jw_str(sb, ",\"status\":", f.status)
+    prof_jw_dbl(sb, ",\"base_self_cpu_pct\":", f.base_self_cpu_pct)
+    prof_jw_dbl(sb, ",\"patched_self_cpu_pct\":", f.patched_self_cpu_pct)
+    prof_jw_dbl(sb, ",\"delta_cpu_pct\":", f.delta_cpu_pct)
+    prof_jw_i64(sb, ",\"base_alloc_bytes\":", f.base_alloc_bytes)
+    prof_jw_i64(sb, ",\"patched_alloc_bytes\":", f.patched_alloc_bytes)
+    prof_jw_i64(sb, ",\"delta_alloc_bytes\":", f.delta_alloc_bytes)
+    prof_jw_dbl(sb, ",\"delta_alloc_pct\":", f.delta_alloc_pct)
+    prof_jw_i64(sb, ",\"base_rc_ops\":", f.base_rc_ops)
+    prof_jw_i64(sb, ",\"patched_rc_ops\":", f.patched_rc_ops)
+    prof_jw_i64(sb, ",\"delta_rc_ops\":", f.delta_rc_ops)
     sb.write_char('}')
     i = i + 1
   }
@@ -4867,38 +4149,23 @@ fn prof_write_func_diff_array_json(sb : StringBuilder, arr : Array[ProfFuncDiff]
 /// Serializes a `ProfDiff` to JSON.
 pub fn prof_diff_to_json(d : ProfDiff) -> String {
   let sb = StringBuilder()
-  sb.write_string("{\"schema_version\":")
-  sb.write_string(d.schema_version.to_string())
-  sb.write_string(",\"target\":")
-  sb.write_string(json_quote(d.target))
-  sb.write_string(",\"summary\":{\"wall_ms\":")
-  prof_write_metric_delta_json(sb, d.wall_ms)
-  sb.write_string(",\"hw_instructions\":")
-  prof_write_opt_metric_delta_json(sb, d.hw_instructions)
-  sb.write_string(",\"hw_cycles\":")
-  prof_write_opt_metric_delta_json(sb, d.hw_cycles)
-  sb.write_string(",\"peak_rss_kb\":")
-  prof_write_metric_delta_json(sb, d.peak_rss_kb)
-  sb.write_string(",\"managed_alloc_bytes\":")
-  prof_write_metric_delta_json(sb, d.managed_alloc_bytes)
-  sb.write_string(",\"managed_alloc_count\":")
-  prof_write_metric_delta_json(sb, d.managed_alloc_count)
-  sb.write_string(",\"managed_inuse_bytes\":")
-  prof_write_metric_delta_json(sb, d.managed_inuse_bytes)
-  sb.write_string(",\"backing_alloc_bytes\":")
-  prof_write_metric_delta_json(sb, d.backing_alloc_bytes)
-  sb.write_string(",\"peak_reserved_bytes\":")
-  prof_write_metric_delta_json(sb, d.peak_reserved_bytes)
-  sb.write_string(",\"rc_total\":")
-  prof_write_metric_delta_json(sb, d.rc_total)
-  sb.write_string("},\"improved\":")
-  prof_write_func_diff_array_json(sb, d.improved)
-  sb.write_string(",\"regressed\":")
-  prof_write_func_diff_array_json(sb, d.regressed)
-  sb.write_string(",\"new\":")
-  prof_write_func_diff_array_json(sb, d.new_fns)
-  sb.write_string(",\"gone\":")
-  prof_write_func_diff_array_json(sb, d.gone_fns)
+  prof_jw_i64(sb, "{\"schema_version\":", d.schema_version.to_int64())
+  prof_jw_str(sb, ",\"target\":", d.target)
+  prof_jw_delta(sb, ",\"summary\":{\"wall_ms\":", d.wall_ms)
+  prof_jw_opt_delta(sb, ",\"hw_instructions\":", d.hw_instructions)
+  prof_jw_opt_delta(sb, ",\"hw_cycles\":", d.hw_cycles)
+  prof_jw_delta(sb, ",\"peak_rss_kb\":", d.peak_rss_kb)
+  prof_jw_delta(sb, ",\"managed_alloc_bytes\":", d.managed_alloc_bytes)
+  prof_jw_delta(sb, ",\"managed_alloc_count\":", d.managed_alloc_count)
+  prof_jw_delta(sb, ",\"managed_inuse_bytes\":", d.managed_inuse_bytes)
+  prof_jw_delta(sb, ",\"backing_alloc_bytes\":", d.backing_alloc_bytes)
+  prof_jw_delta(sb, ",\"peak_reserved_bytes\":", d.peak_reserved_bytes)
+  prof_jw_delta(sb, ",\"rc_total\":", d.rc_total)
+  sb.write_char('}')
+  prof_write_func_diff_array_json(sb, ",\"improved\":[", d.improved)
+  prof_write_func_diff_array_json(sb, ",\"regressed\":[", d.regressed)
+  prof_write_func_diff_array_json(sb, ",\"new\":[", d.new_fns)
+  prof_write_func_diff_array_json(sb, ",\"gone\":[", d.gone_fns)
   sb.write_char('}')
   sb.to_string()
 }
@@ -4910,29 +4177,11 @@ pub fn prof_diff_to_text(d : ProfDiff) -> String {
   sb.write_string("Profile Diff (target=")
   sb.write_string(d.target)
   sb.write_string(")\n")
-  sb.write_string("  wall_ms: ")
-  sb.write_double(d.wall_ms.base)
-  sb.write_string(" -> ")
-  sb.write_double(d.wall_ms.patched)
-  sb.write_string(" (")
-  sb.write_double(d.wall_ms.delta_pct)
-  sb.write_string("%)\n")
+  prof_write_metric_delta_text(sb, "wall_ms", d.wall_ms)
   prof_write_opt_metric_delta_text(sb, "hw_instructions", d.hw_instructions)
   prof_write_opt_metric_delta_text(sb, "hw_cycles", d.hw_cycles)
-  sb.write_string("  managed_alloc_bytes: ")
-  sb.write_double(d.managed_alloc_bytes.base)
-  sb.write_string(" -> ")
-  sb.write_double(d.managed_alloc_bytes.patched)
-  sb.write_string(" (")
-  sb.write_double(d.managed_alloc_bytes.delta_pct)
-  sb.write_string("%)\n")
-  sb.write_string("  rc_total: ")
-  sb.write_double(d.rc_total.base)
-  sb.write_string(" -> ")
-  sb.write_double(d.rc_total.patched)
-  sb.write_string(" (")
-  sb.write_double(d.rc_total.delta_pct)
-  sb.write_string("%)\n")
+  prof_write_metric_delta_text(sb, "managed_alloc_bytes", d.managed_alloc_bytes)
+  prof_write_metric_delta_text(sb, "rc_total", d.rc_total)
   if d.improved.length() > 0 {
     sb.write_string("Improved:\n")
     let mut i = 0
