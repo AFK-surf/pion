@@ -6028,7 +6028,9 @@ fn drv_build_workspace_objects_entry(
   Ok(built)
 }
 
-///| Cut only after complete ASCII lines at neutral QBE lexical state.
+///| Cut in O(jobs) strides after `\n}\n` (UTF-8 safe) and verify in parallel
+/// that every non-final chunk starts and ends at neutral QBE lexical state.
+/// Falls back to single-threaded cleanup if any boundary fails neutrality.
 fn drv_cleanup_ssa(world : World, ssa : String, mask : Int, jobs : Int) -> String {
   let n = ssa.length()
   if jobs <= 1 || n < 1048576 || ssa.code_unit_at(n - 1) != 10 {
@@ -6038,61 +6040,67 @@ fn drv_cleanup_ssa(world : World, ssa : String, mask : Int, jobs : Int) -> Strin
   let per_job = n / jobs
   let stride = if per_job > 1048576 { per_job } else { 1048576 }
   let cuts : Array[Int] = [0]
-  let mut start = 0
-  let mut i = 0
-  let mut quoted = false
-  let mut escaped = false
-  let mut comment = false
-  let mut depth = 0
-  while i < n {
-    let c = ssa.code_unit_at(i)
-    if c >= 128 { return cleanup_native_rc_ssa_opts(ssa, mask) }
-    if comment {
-      if c == 10 { comment = false }
-    } else if quoted {
-      if escaped { escaped = false } else if c == 92 { escaped = true } else if c == 34 { quoted = false }
-    } else if c == 34 {
-      quoted = true
-    } else if c == 35 {
-      comment = true
-    } else if c == 123 {
-      depth = depth + 1
-    } else if c == 125 && depth > 0 {
-      depth = depth - 1
+  while cuts.length() < jobs {
+    let target = cuts[cuts.length() - 1] + stride
+    if target >= n {
+      break
     }
-    if c == 10 {
-      if i - start == 1 && ssa.code_unit_at(start) == 125 &&
-        !quoted && depth == 0 && cuts.length() < jobs &&
-        i + 1 < n && i - cuts[cuts.length() - 1] >= stride {
-        cuts.push(i + 1)
+    let mut p = target
+    let mut next_cut = -1
+    while p + 1 < n {
+      let rel = ssa.view(p, n - 1).index_of_byte(b'}')
+      if rel < 0 {
+        break
       }
-      start = i + 1
+      let idx = p + rel
+      if ssa.code_unit_at(idx - 1) == 10 && ssa.code_unit_at(idx + 1) == 10 {
+        next_cut = idx + 2
+        break
+      }
+      p = idx + 1
     }
-    i = i + 1
+    if next_cut < 0 || next_cut >= n {
+      break
+    }
+    cuts.push(next_cut)
   }
   if cuts.length() == 1 { return cleanup_native_rc_ssa_opts(ssa, mask) }
   cuts.push(n)
-  let replies : Array[Channel[String]] = []
+  let replies : Array[Channel[(String, Bool)]] = []
   scope(world, fn(s : Scope) -> Unit {
     let mut k = 0
     while k + 1 < cuts.length() {
       let lo = cuts[k]
       let hi = cuts[k + 1]
-      let reply : Channel[String] = Channel::new(1)
+      let reply : Channel[(String, Bool)] = Channel::new(1)
       replies.push(reply)
       spawn(s, fn() -> Unit {
         let chunk = ssa.slice(lo, hi)
-        let _ = reply.send(cleanup_native_rc_ssa_opts(chunk, mask))
+        let _ = reply.send(cleanup_native_rc_ssa_opts_checked(chunk, mask))
       })
       k = k + 1
     }
   })
-  let out = StringBuilder()
+  let parts : Array[String] = []
+  let mut all_neutral = true
+  let last = replies.length() - 1
   for k in 0..<replies.length() {
     match replies[k].recv() {
-      Some(text) => out.write_string(text)
+      Some((text, ok)) => {
+        if k < last && !ok {
+          all_neutral = false
+        }
+        parts.push(text)
+      }
       None => panic("missing unit cleanup result")
     }
+  }
+  if !all_neutral {
+    return cleanup_native_rc_ssa_opts(ssa, mask)
+  }
+  let out = StringBuilder::with_capacity(n)
+  for p in parts {
+    out.write_string(p)
   }
   out.to_string()
 }
