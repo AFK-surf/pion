@@ -26,13 +26,8 @@ fn mg_export_dyn_asks(
   let st = region_state_new(tc)
   // The methods that a node leads to.
   let led : Map[String, Array[String]] = Map([])
-  let methods = fn(node : String) -> Array[String] {
-    if led.get(node) is Some(ms) { return ms }
-    let ms : Array[String] = []
-    for l in leads { if l.1.contains(node) { ms.push(l.0) } }
-    led.set(node, ms)
-    ms
-  }
+  for l in leads { for node in l.1.keys() { match led.get(node) { Some(ms) => ms.push(l.0); None => led.set(node, [l.0]) } } }
+  let methods = fn(node : String) -> Array[String] { led.get(node).unwrap_or([]) }
   let ask = fn(node : String, tys : Array[Ty], kinds : Array[MgLockAskKind], in_fn : Bool) -> Unit {
     let ms = methods(node)
     if ms.length() == 0 { return }
@@ -86,23 +81,56 @@ fn mg_check_dyn_asks(
   reach : (String, String, Ty, MgLockAskKind) -> Option[(String, Map[String, String])],
 ) -> Unit {
   let sorted = fn(xs : Array[String]) -> Array[String] { sig_sort_strs_fast(xs); xs }
+  let by_method : Map[String, Array[(String, String)]] = Map([])
+  let index_it = fn(k : String, node : String, pkg_name : String) -> Unit {
+    if !starts_with_str(k, "it:") { return }
+    let bar1 = k.index_of("|")
+    let mut bar2 = k.length() - 1
+    while bar2 > bar1 && str_code_at(k, bar2) != 124 { bar2 = bar2 - 1 }
+    if bar1 < 0 || bar2 <= bar1 { return }
+    let key = slice_str(k, 3, bar1) + "|" + slice_str(k, bar2 + 1, k.length())
+    match by_method.get(key) { Some(xs) => xs.push((node, pkg_name)); None => by_method.set(key, [(node, pkg_name)]) }
+  }
+  for k in impl_keys { index_it(k, k, "") }
+  for n in tc.all_imported_pkg_names {
+    guard tc.all_imported_pkgs.get(n) is Some(ip) else { continue }
+    for ek in ip.tc.mut_global_exports.keys() {
+      let mut search = 0
+      while search < ek.length() {
+        let rel = slice_str(ek, search, ek.length()).index_of("it:")
+        if rel < 0 { break }
+        let k = mg_split_arrow(slice_str(ek, search + rel, ek.length()) + "->").0
+        index_it(k, "ext:" + n + ":" + k, n)
+        search = search + rel + 3
+      }
+    }
+  }
+  let impl_spans : Map[String, (Int, Span)] = Map([])
+  for fi, f in pkg.files {
+    for d in f.decls {
+      guard d is DImpl(id) else { continue }
+      let head = "it:" + canon_trait_name(tc, id.trait_name) + "|" + canon_target_type_name(tc, id.target_type) + "|"
+      for md in id.methods { impl_spans.set(head + md.name, (fi, md.span)) }
+    }
+  }
+  let imp_spans : Map[String, (Int, Span)] = Map([])
+  let imp_span_of = fn(of : String) -> Option[(Int, Span)] {
+    if imp_spans.get(of) is Some(hit) { return Some(hit) }
+    for fi, f in pkg.files {
+      for imp in f.imports {
+        if tc.file_import_aliases.get(f.path) is Some(al) && al.get(imp.alias_name) is Some(n) &&
+          (n == of || (tc.imported_pkgs.get(n) is Some(ip) && ip.tc.all_imported_pkgs.contains(of))) {
+          imp_spans.set(of, (fi, imp.span)); return Some((fi, imp.span))
+        }
+      }
+    }
+    None
+  }
   for m in sorted(asks.keys()) {
     let (tr, name) = mg_split_last_qual(m)
     // Node of the impl's method, and the package that has it, "" for this one.
     let impls : Map[String, String] = Map([])
-    let head = "it:" + tr + "|"
-    for k in impl_keys { if starts_with_str(k, head) && k.ends_with("|" + name) { impls.set(k, "") } }
-    for n in tc.all_imported_pkg_names {
-      if tc.all_imported_pkgs.get(n) is Some(ip) {
-        for ek in ip.tc.mut_global_exports.keys() {
-          // `tls:<node>` and the like, or `dyn_dep:<node>-><method>`.
-          let from = ek.index_of(head)
-          if from < 0 { continue }
-          let k = mg_split_arrow(slice_str(ek, from, ek.length()) + "->").0
-          if k.ends_with("|" + name) { impls.set("ext:" + n + ":" + k, n) }
-        }
-      }
-    }
+    for entry in by_method.get(tr + "|" + name).unwrap_or([]) { impls.set(entry.0, entry.1) }
     let todo = sorted(asks.get(m).unwrap_or([]))
     for node in sorted(impls.keys()) {
       let of = impls.get(node).unwrap_or("")
@@ -114,7 +142,8 @@ fn mg_check_dyn_asks(
         let kind = match tag { "i" => MgAskTake; "s" => MgAskSupply; "m" => MgAskResult; "g" => MgAskGive; _ => MgAskKeep }
         let t = match ty_code_read_all(code) { Some(ts) if ts.length() == 1 => qualify_imported_ty(by, ts[0]); _ => reg_any_ty() }
         if reach(node, tag, t, kind) is Some((origin, via)) {
-          mg_report_dyn_ask(pkg, tc, check_file, node, of, by, m, tag, origin, mg_chain_suffix(tc, via, node, least=2))
+          let at = if of == "" { impl_spans.get(node) } else { imp_span_of(of) }
+          mg_report_dyn_ask(tc, check_file, at, node, of, by, m, tag, origin, mg_chain_suffix(tc, via, node, least=2))
           break
         }
       }
@@ -126,27 +155,9 @@ fn mg_check_dyn_asks(
 /// Reports the impl's method `node` of the package `of` ("" for this one): at its declaration, or where this
 /// package imports it.
 fn mg_report_dyn_ask(
-  pkg : Package, tc : TypeChecker, check_file : Array[Bool], node : String, of : String, by : String, m : String, tag : String, origin : String,
+  tc : TypeChecker, check_file : Array[Bool], at : Option[(Int, Span)], node : String, of : String, by : String, m : String, tag : String, origin : String,
   chain : String,
 ) -> Unit {
-  let mut at : Option[(Int, Span)] = None
-  for fi, f in pkg.files {
-    if of == "" {
-      for d in f.decls {
-        if d is DImpl(id) {
-          let head = "it:" + canon_trait_name(tc, id.trait_name) + "|" + canon_target_type_name(tc, id.target_type) + "|"
-          for md in id.methods { if head + md.name == node { at = Some((fi, md.span)) } }
-        }
-      }
-    } else {
-      for imp in f.imports {
-        if at is None && tc.file_import_aliases.get(f.path) is Some(al) && al.get(imp.alias_name) is Some(n) &&
-          (n == of || (tc.imported_pkgs.get(n) is Some(ip) && ip.tc.all_imported_pkgs.contains(of))) {
-          at = Some((fi, imp.span))
-        }
-      }
-    }
-  }
   let (fi, sp) = at.unwrap_or((0, span_new(tc.pkg_name + "/pion.toml", 1, 1)))
   if fi < check_file.length() && !check_file[fi] { tc.fn_facts.missing = true; return }
   let shown = fn(n : String) -> String { "`" + mg_split_first_qual(tc_display_diag_str(tc, n + "::")).0 + "`" }

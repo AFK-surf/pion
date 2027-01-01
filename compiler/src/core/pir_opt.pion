@@ -164,6 +164,7 @@ fn pir_expr_has(e : LExpr, q : PirExprQ) -> Bool {
 /// Shared recursive read-only side-effect traversal over `LExpr` (zero closures, zero allocations).
 fn pir_expr_walk(e : LExpr, w : PirExprWalk) -> Unit {
   if w is WSarrEsc(cands, _) && cands.length() == 0 { return }
+  if w is WCost(acc) && acc.length() >= 2 && acc[0] >= acc[1] { return }
   match e {
     LVar(n, _) => match w {
       WAllNames(out, _) => out.set(n, true)
@@ -218,7 +219,7 @@ fn pir_expr_walk(e : LExpr, w : PirExprWalk) -> Unit {
       for x in xs { pir_expr_walk(x, w) }
     }
     LClosure(params, _, caps, body, _, _) => match w {
-      WCost(acc) => acc[0] = acc[0] + 4 + caps.length() + pir_block_cost(body)
+      WCost(acc) => { acc[0] = acc[0] + 4 + caps.length(); pir_block_cost_acc(body, acc) }
       WAllNames(out, bwl) => {
         for p in params { out.set(p.0, true) }
         for c in caps { out.set(c.0, true) }
@@ -379,28 +380,41 @@ fn pir_inline_dicts_concrete(dicts : Array[LDict]) -> Bool {
 
 ///|
 /// Pure PIR-to-PIR expression/statement cost estimator for the PIR inliner.
-fn pir_block_cost(blk : LBlock) -> Int {
-  let mut c = 0
-  let acc : Array[Int] = [0]
+fn pir_block_cost_acc(blk : LBlock, acc : Array[Int]) -> Unit {
+  let capped = acc.length() >= 2
   let wc = WCost(acc)
   for st in blk.stmts {
+    if capped && acc[0] >= acc[1] { return }
     match st {
       LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) => {
-        c = c + 1; pir_expr_walk(e, wc)
+        acc[0] = acc[0] + 1; pir_expr_walk(e, wc)
       }
       LSCall(_, _, callee, args, _, _, _) => {
-        c = c + 2
+        acc[0] = acc[0] + 2
         if callee is CClosure(ce) { pir_expr_walk(ce, wc) }
-        for arg in args { match arg { AVal(e) => pir_expr_walk(e, wc); AMut(_) => c = c + 1 } }
+        for arg in args { match arg { AVal(e) => pir_expr_walk(e, wc); AMut(_) => acc[0] = acc[0] + 1 } }
       }
-      LSIf(cond, tb, eb, _, _) => { c = c + 2; pir_expr_walk(cond, wc); c = c + pir_block_cost(tb) + pir_block_cost(eb) }
-      LSMatch(scrut, _, arms, _, _) => { c = c + 2; pir_expr_walk(scrut, wc); for arm in arms { c = c + 1 + pir_block_cost(arm.body) } }
-      LSLoop(body) => c = c + 20 + pir_block_cost(body)
-      _ => c = c + 1
+      LSIf(cond, tb, eb, _, _) => { acc[0] = acc[0] + 2; pir_expr_walk(cond, wc); pir_block_cost_acc(tb, acc); pir_block_cost_acc(eb, acc) }
+      LSMatch(scrut, _, arms, _, _) => { acc[0] = acc[0] + 2; pir_expr_walk(scrut, wc); for arm in arms { acc[0] = acc[0] + 1; pir_block_cost_acc(arm.body, acc) } }
+      LSLoop(body) => { acc[0] = acc[0] + 20; pir_block_cost_acc(body, acc) }
+      _ => acc[0] = acc[0] + 1
     }
   }
   match blk.tail { Some(e) => pir_expr_walk(e, wc); None => () }
-  c + acc[0]
+}
+
+///|
+fn pir_block_cost(blk : LBlock) -> Int {
+  let acc : Array[Int] = [0]
+  pir_block_cost_acc(blk, acc)
+  acc[0]
+}
+
+///|
+fn pir_block_cost_capped(blk : LBlock, cap : Int) -> Int {
+  let acc : Array[Int] = [0, cap]
+  pir_block_cost_acc(blk, acc)
+  acc[0]
 }
 
 ///|
