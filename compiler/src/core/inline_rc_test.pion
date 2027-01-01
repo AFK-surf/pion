@@ -3030,3 +3030,90 @@ test "inline_rc: spans and line expanders match byte-for-byte for pion_rc_slot_s
   assert_true(!out_s.contains("%_rc_tid"), out_s)
   assert_true(out_s.contains("phi @_ss_end_0 1, @alt 2"), out_s)
 }
+
+///|
+test "inline_rc: cleanup_native_rc_ssa_opts_checked tracks UTF-8, escapes, and RC-less state" {
+  let utf8_ok = "data $s = { b \"你好}\\\"\\\\\" }\nfunction w $f(l %t0) {\n@entry\n    call $pion_rc_inc(l %t0)\n    call $pion_rc_dec(l %t0)\n    ret 0\n}\n"
+  let (out1, ok1) = cleanup_native_rc_ssa_opts_checked(utf8_ok, 0)
+  assert_eq(out1, cleanup_native_rc_ssa_opts(utf8_ok, 0))
+  assert_eq(ok1, true)
+  let unclosed_q = "data $s = { b \"你好\n}\nfunction w $f(l %t0) {\n@entry\n    call $pion_rc_inc(l %t0)\n    call $pion_rc_dec(l %t0)\n    ret 0\n}\n"
+  let (out2, ok2) = cleanup_native_rc_ssa_opts_checked(unclosed_q, 0)
+  assert_eq(out2, cleanup_native_rc_ssa_opts(unclosed_q, 0))
+  assert_eq(ok2, false)
+  let unclosed_brace = "data $s = {\n  b \"a\"\n"
+  let (_, ok3) = cleanup_native_rc_ssa_opts_checked(unclosed_brace, 0)
+  assert_eq(ok3, false)
+  let norc_utf8 = "data $s = { b \"🦀}#\" }\n"
+  let (out4, ok4) = cleanup_native_rc_ssa_opts_checked(norc_utf8, 0)
+  assert_eq(out4, norc_utf8)
+  assert_eq(ok4, true)
+  let norc_open = "data $s = { b \"open\n}\n"
+  let (_, ok5) = cleanup_native_rc_ssa_opts_checked(norc_open, 0)
+  assert_eq(ok5, false)
+  // Backslash before newline resets `escaped` at `\n`, matching `irc_process_ssa_metrics`.
+  let esc_nl = "data $s = { b \"a\\\n\" }\n"
+  let (_, ok6) = cleanup_native_rc_ssa_opts_checked(esc_nl, 0)
+  assert_eq(ok6, true)
+  let esc_nl_open = "data $s = { b \"a\\\n"
+  let (_, ok7) = cleanup_native_rc_ssa_opts_checked(esc_nl_open, 0)
+  assert_eq(ok7, false)
+}
+
+///|
+test "inline_rc: trim_slice_inbounds, drop_slot_refs_masked, and suffix label lookup" {
+  assert_eq(irc_trim_slice_inbounds("", 0, 0), "")
+  assert_eq(irc_trim_slice_inbounds(" ", 0, 1), "")
+  assert_eq(irc_trim_slice_inbounds("   ", 0, 3), "")
+  assert_eq(irc_trim_slice_inbounds("a", 0, 1), "a")
+  assert_eq(irc_trim_slice_inbounds(" a", 0, 2), "a")
+  assert_eq(irc_trim_slice_inbounds("a ", 0, 2), "a")
+  assert_eq(irc_trim_slice_inbounds(" a ", 0, 3), "a")
+  assert_eq(irc_trim_slice_inbounds("\ta\r", 0, 3), "a")
+  assert_eq(irc_trim_slice_inbounds("  ab  ", 0, 6), "ab")
+  assert_eq(irc_trim_slice_inbounds("x ab y", 1, 5), "ab")
+  assert_eq(irc_trim_slice_inbounds("x ab y", 2, 4), "ab")
+
+  // Verify `slot_mask` wraparound for IDs sharing `id & 63` (0 and 64, 63 and 127).
+  let n = 8
+  let ids = Array::make(n, -1)
+  let state = Array::make(n, 0)
+  ids[0] = 64
+  state[0] = 4
+  ids[7] = 127
+  state[7] = 4
+  ids[1] = 1
+  state[1] = 4
+  let mask = (1L << (64 & 63)) | (1L << (127 & 63))
+  assert_eq(irc_drop_slot_refs_masked("%t1 %t64 %t127", 0, 14, ids, state, true, 0L), 0)
+  assert_eq(state[0], 4)
+  assert_eq(irc_drop_slot_refs_masked("%t1 %t64 %t127", 0, 14, ids, state, true, mask), 2)
+  assert_eq(state[0], 1)
+  assert_eq(state[7], 1)
+  assert_eq(state[1], 4)
+  assert_eq(irc_drop_slot_refs_masked("%t1", 0, 3, ids, state, false, -1L), 0)
+  assert_eq(state[1], 0)
+
+  let cfg = irc_build_cfg_code([
+    "@start",
+    "jnz %c, @pir_then_1, @pir_then_10",
+    "@pir_then_1",
+    "jmp @pir_then_2",
+    "@pir_then_10",
+    "ret 0",
+    "@pir_then_2",
+    "%p =l phi @pir_then_1 1",
+    "ret %p",
+  ])
+  assert_eq(cfg.disable_cfg, false)
+  assert_eq(cfg.has_phi[0], false)
+  assert_eq(cfg.has_phi[1], false)
+  assert_eq(cfg.has_phi[2], false)
+  assert_eq(cfg.has_phi[3], true)
+  assert_eq(cfg.term_b1[0], 1)
+  assert_eq(cfg.term_b2[0], 2)
+  assert_eq(cfg.term_b1[1], 3)
+  assert_eq(irc_ranges_eq("@pir_then_1", 0, 11, "@pir_then_2", 0, 11), false)
+  assert_eq(irc_ranges_eq("@pir_then_1", 0, 11, "@pir_then_1", 0, 11), true)
+  assert_eq(irc_ranges_eq("@a", 0, 2, "@ab", 0, 3), false)
+}

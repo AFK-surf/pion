@@ -1563,6 +1563,65 @@ test "drv_inline_rc_ssa expands slot_set-only >1MB module identically across job
 }
 
 ///|
+test "drv_cleanup_ssa matches single-thread across UTF-8, data braces, and multiline quotes" (w : World) {
+  let rc_fn = fn(idx : Int) -> String {
+    "function w $cln_f_" + idx.to_string() + "(l %t0) {\n@entry\n    call $pion_rc_inc(l %t0)\n    call $pion_rc_dec(l %t0)\n    ret 0\n}\n"
+  }
+  let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let build_pad = fn(prefix : String, count : Int, with_utf8 : Bool) -> String {
+    let sb = StringBuilder()
+    let mut k = 0
+    while k < count {
+      if with_utf8 && k % 25 == 0 {
+        sb.write_string("data $")
+        sb.write_string(prefix)
+        sb.write_string("_u_")
+        sb.write_string(k.to_string())
+        sb.write_string(" = align 1 {\n  b \"你好世界}🦀#\"\n}\n")
+      } else {
+        sb.write_string("data $")
+        sb.write_string(prefix)
+        sb.write_string("_")
+        sb.write_string(k.to_string())
+        sb.write_string(" = { b \"")
+        let mut j = 0
+        while j < 10 {
+          sb.write_string(chunk)
+          j = j + 1
+        }
+        sb.write_string("\" }\n")
+      }
+      k = k + 1
+    }
+    sb.to_string()
+  }
+  // 1) Multi-chunk >3 MiB UTF-8 module with multi-line `data` blocks containing `}`.
+  let raw_utf8 = rc_fn(0) + build_pad("a", 1200, true) + rc_fn(1) + build_pad("b", 1200, true) + rc_fn(2) + build_pad("c", 1200, true) + rc_fn(3)
+  assert_true(raw_utf8.length() > 3145728, "UTF-8 fixture must exceed 3 MiB")
+  let base_utf8 = cleanup_native_rc_ssa_opts(raw_utf8, 0)
+  assert_true(!base_utf8.contains("call $pion_rc_inc(l %t0)"), "UTF-8 fixture RC pairs must cancel")
+  for jobs in [1, 2, 4, 8] {
+    let got = drv_cleanup_ssa(w, raw_utf8, 0, jobs)
+    assert_true(got == base_utf8, "drv_cleanup_ssa UTF-8 mismatch for jobs=" + jobs.to_string())
+  }
+  // 2) Multiline quoted string hiding `\n}\n` across the 1 MiB cut boundary must fall back identically.
+  let fake = "data $ml = { b \"prefix 你好\n}\n" + rc_fn(99) + "}\n\" }\n"
+  let raw_ml = rc_fn(10) + build_pad("m0", 1100, false) + fake + build_pad("m1", 1100, false) + rc_fn(11)
+  let base_ml = cleanup_native_rc_ssa_opts(raw_ml, 0)
+  // The fake RC call inside the multiline string must stay untouched.
+  assert_true(base_ml.contains("call $pion_rc_inc(l %t0)"), "multiline quoted RC text must stay intact")
+  for jobs in [1, 2, 4, 8] {
+    let got = drv_cleanup_ssa(w, raw_ml, 0, jobs)
+    assert_true(got == base_ml, "drv_cleanup_ssa multiline-quote mismatch for jobs=" + jobs.to_string())
+  }
+  // 3) Check neutral-state detection on the split prefix directly.
+  let (_, ok_utf8) = cleanup_native_rc_ssa_opts_checked(rc_fn(0) + "data $u = { b \"你好}\" }\n", 0)
+  assert_true(ok_utf8, "UTF-8 data line must end neutral")
+  let (_, ok_ml) = cleanup_native_rc_ssa_opts_checked(rc_fn(10) + "data $m = { b \"open\n}\n", 0)
+  assert_true(!ok_ml, "unclosed multiline quote must not end neutral")
+}
+
+///|
 test "drv_ws_dedup_pion_groups deduplicates canonical blob basename across shared and private paths" (w : World) {
   let d = cas_batch_test_dir(w)
   let shared = d + "/obj"
