@@ -45,6 +45,8 @@ struct PkgJudge {
   bodies : Map[String, String]
   /// `pkg_ask_line` of each question written so far.
   lines : Map[String, String]
+  /// Cross-package `D` asks read while evaluating each judge answer.
+  xasks : Map[String, Array[String]]
   /// Lazily computed `(world_sig, test_syms_csv_by_file, all_tests_digest)`.
   mut test_meta : Option[(Bool, Array[String], String)]
 }
@@ -80,7 +82,7 @@ fn pkg_asks_replay_decls(a : PkgAsks, ds : Array[String]) -> Unit {
   for entry in ds {
     let (file, q) = (pkg_req_field(entry, 0), pkg_req_field(entry, 1))
     if a.fn_cap is Some((cap, seen)) && !seen.contains(q) { seen.set(q, true); cap.push(entry) }
-    if a.judge is None { if !a.files.contains(file) { a.files.set(file, true) } } else if !a.asked.contains(q) { pkg_asks_note(a, q) }
+    if a.judge is None { if file == "@xpkg" { pkg_asks_note(a, q) } else if !a.files.contains(file) { a.files.set(file, true) } } else if !a.asked.contains(q) { pkg_asks_note(a, q) }
   }
 }
 
@@ -96,7 +98,7 @@ fn pkg_judge_new(g : QbeGen, pkg : Package, hash : (String) -> String, rest~ : O
       if d is DImpl(id) { for fd in id.methods { traits.set(span_key(fd.span), id.trait_name) } }
     }
   }
-  PkgJudge::{ g, pkg, hash, scratch, files, traits, answers: Map([]), masks: Map([]), effs: Map([]), cands: Map([]), bodies: Map([]), lines: Map([]), test_meta: None }
+  PkgJudge::{ g, pkg, hash, scratch, files, traits, answers: Map([]), masks: Map([]), effs: Map([]), cands: Map([]), bodies: Map([]), lines: Map([]), xasks: Map([]), test_meta: None }
 }
 
 ///|
@@ -143,10 +145,11 @@ fn pkg_ask[T](
 ) -> T {
   pkg_asks_note(a, q)
   let j = match a.judge { Some(j) => j; None => panic("ICE: the judge asks " + q) }
-  if known(j).get(q) is Some(v) { return v }
+  if known(j).get(q) is Some(v) { if j.xasks.get(q) is Some(xs) { for xq in xs { pkg_asks_note(a, xq) } }; return v }
   let lg = pir_get_lg(j.g)
   pkg_judge_forget(j, lg)
   let v = eval(j.g, lg)
+  if j.scratch.order.length() > 0 { let xs = j.scratch.order.copy(); j.xasks.set(q, xs); for xq in xs { pkg_asks_note(a, xq) } }
   let consts = j.scratch.consts.keys()
   consts.sort()
   j.answers.set(q, PkgAnswer::{ digest: show(j, v), files: pkg_file_ids(j, j.scratch.files.keys()), consts })
@@ -177,6 +180,7 @@ fn pkg_judge_forget(j : PkgJudge, lg : LG) -> Unit {
   let s = j.scratch
   if s.files.length() > 0 { s.files.clear() }
   if s.consts.length() > 0 { s.consts.clear() }
+  if s.order.length() > 0 { s.asked.clear(); s.order.clear() }
   s.bodies.clear()
 }
 
@@ -217,7 +221,7 @@ fn pkg_asks_read(lg : LG, tc : TypeChecker, fd : FnDecl) -> Unit {
 /// `false` when the unit is given up (`pkg_unit_void`): there is no body to give.
 fn pkg_body_read(lg : LG, tc : TypeChecker, fd : FnDecl) -> Bool {
   match lg.asks {
-    Some(a) if a.judge is Some(_) => pkg_asks_body(lg, tc.pkg_name, fd)
+    Some(a) if a.judge is Some(_) || tc.pkg_name != a.home => pkg_asks_body(lg, tc.pkg_name, fd)
     _ => pkg_asks_read(lg, tc, fd)
   }
   !pkg_unit_void(lg)
@@ -286,10 +290,10 @@ fn pkg_bodies_digest(j : PkgJudge, fds : Array[FnDecl]) -> String {
 ///|
 /// A body with the lines that reach its code: those of its panics. The lines of
 /// declarations and closures go to `.syms` alone.
-fn pkg_body_digest(j : PkgJudge, fd : FnDecl) -> String {
+fn pkg_body_digest(j : PkgJudge, fd : FnDecl, loc~ : Option[StubLocCtx] = None) -> String {
   let sb = StringBuilder()
   sb.write_string(stub_fn_key(fd)); sb.write_char('\n')
-  stub_write_stmts_loc(sb, pkg_unit_loc(fd.span.file), body_at(fd))
+  stub_write_stmts_loc(sb, loc.unwrap_or(pkg_unit_loc(fd.span.file)), body_at(fd))
   pkg_digest(j, sb.to_string())
 }
 
@@ -299,9 +303,9 @@ fn pkg_digest(j : PkgJudge, text : String) -> String { slice_str((j.hash)(text),
 ///|
 /// A unit names or lowers `fd` of `cpkg`.
 fn pkg_asks_body(lg : LG, cpkg : String, fd : FnDecl) -> Unit {
-  let a = match lg.asks { Some(a) if a.judge is Some(_) => a; _ => return }
+  let a = match lg.asks { Some(a) => a; None => return }
+  if cpkg != "" && cpkg != a.home { pkg_asks_xpkg_body(lg, cpkg, fd); return }
   let j = match a.judge { Some(j) => j; None => return }
-  if cpkg != "" && cpkg != j.g.tc.pkg_name { return }
   if fd.type_params.length() == 0 {
     if pkg_asks_own(a, fd) { return }
     if a.rest is Some(r) { pkg_rest_need_fn(r, fd) }
@@ -394,7 +398,7 @@ fn pkg_generic_reach(j : PkgJudge, fd : FnDecl) -> Array[FnDecl] {
 
 ///|
 fn pkg_asks_const(g : QbeGen, cpkg : String, cname : String) -> Unit {
-  if cpkg != g.tc.pkg_name { return }
+  if cpkg != g.tc.pkg_name { pkg_asks_decl_xpkg(g, "c", cpkg, cname); return }
   match pir_get_lg(g).asks {
     Some(a) => if a.judge is None { a.consts.set(cname, true) } else { pkg_asks_note(a, "C" + cname) }
     None => ()
@@ -506,7 +510,7 @@ fn pkg_ask_again(j : PkgJudge, q : String) -> String {
 }
 
 fn pkg_write_fn_decl(sb : StringBuilder, tc : TypeChecker, fd : FnDecl, fi : FnInfo, loc : StubLocCtx, force_gen : Bool) -> Unit {
-  sb.write_string(if fd.is_pub { "1" } else { "0" }); sb.write_string(if fd.no_io { "1 " } else { "0 " })
+  sb.write_string(if fd.is_pub { "1 " } else { "0 " })
   sb.write_string(format_fn_sig(fd))
   for p in fd.params { if p.default_expr is Some(e) { sb.write_string("\n= "); stub_write_expr_loc(sb, loc, e) } }
   sb.write_char('\n'); ty_code_write(sb, fi.ret_ty); sb.write_char(' ')

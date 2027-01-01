@@ -342,7 +342,7 @@ fn drv_ws_worker_emit_and_finish(
   pionsig : String, pionstub : String, monos_first : Bool, pre_publish_barrier : Bool,
   write_sidecar : Bool, kept : PkgKept, reuse_env : String, rec_path : String,
   parent_pid : Int64, tasks : Int64, events : Int64, idx : Int, pkg_gen : Int,
-  slice_conc : Int, sl_prefix : String, slq_prefix : String,
+  slice_conc : Int, sl_prefix : String, slq_prefix : String, emit_env~ : String = "",
 ) -> Result[(String, Option[DrvUnitChunks]), (Int, String)] {
   let upstream = match drv_monos_load_paths(world, elig_paths, mono_cache) {
     Ok(m) => m
@@ -357,7 +357,7 @@ fn drv_ws_worker_emit_and_finish(
     upstream_monos=upstream, monos_out=monos, use_up_monos=use_up_monos,
     concurrency=slice_conc, prefix=sl_prefix, parent=parent_pid, tasks=tasks, events=events,
     pkg_idx=idx, pkg_gen=pkg_gen, slq_prefix=slq_prefix,
-    syms_alt_path=syms_alt_path, rec_path=rec_path, reuse_env=reuse_env, kept=kept,
+    syms_alt_path=syms_alt_path, rec_path=rec_path, reuse_env=reuse_env, emit_env=emit_env, kept=kept,
   )
   cr.tc.stub_pir_fn_cache = Map([])
   cr.tc.stub_def_clo_sites = Map([])
@@ -1085,7 +1085,7 @@ fn drv_ws_write_pkg_spec(
   keep_native_ssa : Bool, bad_chunks : Array[String],
   init_symbol~ : String = "", embed_k0~ : String = "", embed_key~ : String = "",
   can_publish_emb~ : Bool = true, monos_path~ : String = "", elig_paths~ : Array[String] = [],
-  embed_pre~ : String = "", reach_key~ : String = "", simd_key~ : String = "", reuse_env~ : String = "",
+  embed_pre~ : String = "", reach_key~ : String = "", simd_key~ : String = "", reuse_env~ : String = "", emit_env~ : String = "",
 ) -> Result[Unit, String] {
   let pkg_indices : Array[Int] = []
   let deps_t = trans_dep_topo[pkg_topo_idx]
@@ -1131,6 +1131,7 @@ fn drv_ws_write_pkg_spec(
   drv_ws_spec_opt_kv(sb, "SYMS_PATH", syms_path)
   if simd_key.length() > 0 { drv_ws_spec_raw(sb, "SIMD_KEY", simd_key) }
   drv_ws_spec_opt_kv(sb, "REUSE_ENV", reuse_env)
+  drv_ws_spec_opt_kv(sb, "EMIT_ENV", emit_env)
   drv_ws_spec_kv(sb, "PKG_CWD", pkg_cwd)
   drv_ws_spec_kv(sb, "SIG_PATH", sig_path)
   drv_ws_spec_kv(sb, "STUB_PATH", stub_path)
@@ -1640,7 +1641,7 @@ fn drv_ws_emit_package(
   concurrency~ : Int = 1, prefix~ : String = "", parent~ : Int64 = 0L,
   tasks~ : Int64 = -1L, events~ : Int64 = -1L,
   pkg_idx~ : Int = -1, pkg_gen~ : Int = 0, slq_prefix~ : String = "",
-  syms_alt_path~ : String = "", rec_path~ : String = "", rec_out~ : Array[String] = [], reuse_env~ : String = "",
+  syms_alt_path~ : String = "", rec_path~ : String = "", rec_out~ : Array[String] = [], reuse_env~ : String = "", emit_env~ : String = "",
   kept~ : PkgKept = pkg_kept_new(),
 ) -> Result[(String, Option[DrvUnitChunks], Bool), String] {
   let groups = if drv_ws_pkg_grouped(is_wasm, split, keep, fp, cr.pkg.files.length()) {
@@ -1660,7 +1661,7 @@ fn drv_ws_emit_package(
   }
   let single_syms : Array[String] = [""]
   let units = match groups {
-    Some(gs) => Some(pkg_units_new(world, cache, fp, if syms || all { "" } else { reuse_env }, node, cr, gs, embed, kept.digests))
+    Some(gs) => Some(pkg_units_new(world, cache, fp, if syms || all { "" } else { reuse_env }, node, cr, gs, embed, kept.digests, emit_env=if syms || all { "" } else { emit_env }))
     None => None
   }
   let generate = fn(si : Int, slice : Option[PkgSlice]) -> Result[QbeEmitResult, String] {
@@ -2107,6 +2108,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let init_symbol = drv_ws_kvu(kvs, "INIT_SYMBOL")
   let syms_path = drv_ws_kvu(kvs, "SYMS_PATH")
   let reuse_env = drv_ws_kvu(kvs, "REUSE_ENV")
+  let emit_env = drv_ws_kvu(kvs, "EMIT_ENV")
   let monos_path = drv_ws_kvu(kvs, "MONOS_PATH")
   let reach_key = drv_ws_kvu(kvs, "REACH_KEY")
   let pkg_cwd = drv_ws_kvu(kvs, "PKG_CWD")
@@ -2177,7 +2179,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     reach_key, elig_paths, Map([]), monos_path != "", monos_path, simd_key, "",
     embed_k0, embed_key, sig_path, stub_path, ssa_path, pionsig, pionstub, true, true,
     chunk_cache_dir.length() > 0, kept, reuse_env, result_path + ".rec",
-    parent_pid, -1L, -1L, 0, 0, 1, "", "",
+    parent_pid, -1L, -1L, 0, 0, 1, "", "", emit_env=emit_env,
   ) {
     Err((86, _)) => return 86
     Err((88, _)) => return 88
@@ -3014,6 +3016,7 @@ fn drv_ws_fork_worker_loop(
     let task_gen = drv_parse_pos_int64(kvs.get("GEN").unwrap_or("0"), 0L).to_int()
     let use_split = kvs.get("SPLIT") == Some("1")
     let reuse_env = drv_ws_kvu(kvs, "REUSE_ENV")
+    let emit_env = drv_ws_kvu(kvs, "EMIT_ENV")
     if key.length() == 0 || ssa_path.length() == 0 || sig_path.length() == 0 {
       if !finish_notify("RETRY86\n") {
         return 1
@@ -3111,7 +3114,7 @@ fn drv_ws_fork_worker_loop(
       if use_up_monos { drv_monos_path(cache_dir, key) } else { "" }, mkey, embed_line,
       k0, key, sig_path, stub_path, ssa_path, pionsig, pionstub, false, false, true,
       kept, reuse_env, res_path + ".rec", parent_pid, tasks_rd, events_wr, idx, task_gen,
-      slice_conc, stage_dir + "/fork_sl_" + task_id + "_", slq_prefix,
+      slice_conc, stage_dir + "/fork_sl_" + task_id + "_", slq_prefix, emit_env=emit_env,
     ) {
       Err((1, "")) => return 1
       Err((_, body)) => {
@@ -3608,16 +3611,20 @@ fn drv_ws_run_dag_ex(
 
   // What a package's key holds besides its sources: the upstream interfaces and
   // options, and the target.
-  let pkg_env = fn(idx : Int) -> (Array[String], String) {
+  let pkg_env_with = fn(idx : Int, with_sigs : Bool) -> (Array[String], String) {
     let node = nodes[topo_order[idx]]
     let is_entry = !is_lib_only && idx == n - 1
     let upstream_sigs : Array[String] = []
     let t_names = trans_dep_names[idx]
     for u in 0..<t_names.length() {
       let un = t_names[u]
-      let sh = sig_hashes.get(un).unwrap_or("")
-      let stub_h = stub_hashes.get(un).unwrap_or("")
-      upstream_sigs.push(un + ":" + sh + ":" + stub_h)
+      if with_sigs {
+        let sh = sig_hashes.get(un).unwrap_or("")
+        let stub_h = stub_hashes.get(un).unwrap_or("")
+        upstream_sigs.push(un + ":" + sh + ":" + stub_h)
+      } else {
+        upstream_sigs.push(un)
+      }
     }
     for eu in elig_ancs[idx] {
       upstream_sigs.push("__pion_up_mono__:" + nodes[topo_order[eu]].name + ":" + monos_hashes[eu])
@@ -3656,18 +3663,23 @@ fn drv_ws_run_dag_ex(
     (upstream_sigs, target_key)
   }
 
+  let pkg_env = fn(idx : Int) -> (Array[String], String) { pkg_env_with(idx, true) }
+
   // Packages whose record did not hold: checked whole.
   let pkg_recheck : Map[Int, Bool] = Map([])
-  // `reuse_env` of `drv_ws_emit_package`: what decides its units besides itself.
-  let pkg_reuse_env = fn(idx : Int) -> String {
+  let pkg_env_key = fn(idx : Int, with_sigs : Bool) -> String {
     if pkg_recheck.contains(idx) { return "" }
     let node = nodes[topo_order[idx]]
     if !drv_ws_pkg_grouped(is_wasm, allow_split, keep_native_ssa, chunk_fp, node.paths.length()) { return "" }
-    let (upstream_sigs, target_key) = pkg_env(idx)
+    let (upstream_sigs, target_key) = pkg_env_with(idx, with_sigs)
     for name in trans.topo_names[idx] { upstream_sigs.push("__pion_topo__:" + name) }
     let key = cas_compute_key_with(node.name, [], [], upstream_sigs, target_key, release, compiler_fp, drv_sha256_str)
     drv_extsimd_key(compiler_fp, key, use_ext_simd) + ":" + key + ":" + chunk_fp + ":" + j2_mask.to_string()
   }
+  // `reuse_env` of `drv_ws_emit_package`: what decides its units besides itself (full upstream sigs for type-check/pack).
+  let pkg_reuse_env = fn(idx : Int) -> String { pkg_env_key(idx, true) }
+  // `emit_env` of `drv_ws_emit_package`: excludes upstream sig/stub hashes (tracked per item via cross-pkg `D` asks).
+  let pkg_emit_env = fn(idx : Int) -> String { pkg_env_key(idx, false) }
 
   let compute_pkg_key = fn(idx : Int) -> Result[String, String] {
     let node = nodes[topo_order[idx]]
@@ -4366,7 +4378,7 @@ fn drv_ws_run_dag_ex(
         pkg_embed[idx].table, m, allow_split, keep_native_ssa, cache_dir, chunk_fp, ssa_stage_dir,
         dag_bad_chunks, want_reach, all,
         upstream_monos=upstream, monos_out=monos, use_up_monos=use_up_monos,
-        syms_alt_path=syms_alt_path, rec_out=pkg_recs[idx], reuse_env=reuse, kept=kept,
+        syms_alt_path=syms_alt_path, rec_out=pkg_recs[idx], reuse_env=reuse, emit_env=pkg_emit_env(idx), kept=kept,
       )
     }
     let emitted = emit_pkg(pin.lock_handle < 0L, pass_m)
@@ -5203,6 +5215,7 @@ fn drv_ws_run_dag_ex(
     drv_ws_spec_kv(sb, "SSA", pkg_ssa_paths[idx])
     drv_ws_spec_kv(sb, "SIG", pkg_sig_paths[idx])
     drv_ws_spec_opt_kv(sb, "REUSE_ENV", pkg_reuse_env(idx))
+    drv_ws_spec_opt_kv(sb, "EMIT_ENV", pkg_emit_env(idx))
     drv_ws_spec_flag(sb, "SPLIT", allow_split && pin.lock_handle >= 0L && pkg_chunk_retries[idx] < 2)
     if pkg_embed[idx].reqs_text.length() > 0 {
       drv_ws_spec_raw(sb, "EMBED_PRE", embed_hex_encode(embed_res_pack(pkg_embed[idx])))
@@ -5741,7 +5754,7 @@ fn drv_ws_run_dag_ex(
         can_publish_emb=pin.lock_handle >= 0L,
         embed_pre=if pkg_embed[idx].reqs_text.length() > 0 { embed_res_pack(pkg_embed[idx]) } else { "" },
         reach_key=if want_reach && !is_wasm { key } else { "" },
-        simd_key=drv_ws_simd_key(compiler_fp, pkg_base_keys[idx], is_wasm, use_ext_simd), reuse_env=pkg_reuse_env(idx),
+        simd_key=drv_ws_simd_key(compiler_fp, pkg_base_keys[idx], is_wasm, use_ext_simd), reuse_env=pkg_reuse_env(idx), emit_env=pkg_emit_env(idx),
       ) {
         Err(_) => {
           can_spawn = false

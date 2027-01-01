@@ -1863,6 +1863,7 @@ fn qbe_find_impl_method(
 ) -> Option[QbeImplMethodMatch] {
   let tname = qbe_local_unqual_target(g, ty_base_name(recv_ty))
   pkg_asks_decl(g, "i", tname, "")
+  if has_qual_sep(tname) { let (p, n) = qual_pair(tname); pkg_asks_decl_xpkg(g, "i", p, n) }
   g.tc.scale_impl_steps = g.tc.scale_impl_steps + 1L
   match g.tc.impls_by_target.get(tname) {
     Some(keys) => {
@@ -1911,6 +1912,7 @@ fn qbe_lookup_builtin_eq_impl(g : QbeGen, raw_ty : Ty) -> Option[ImplInfo] {
   }
   let target = if g.mono_pkg != "" && !has_qual_sep(name) { g.mono_pkg + "::" + name } else { name }
   pkg_asks_decl(g, "i", target, "")
+  if has_qual_sep(target) { let (p, n) = qual_pair(target); pkg_asks_decl_xpkg(g, "i", p, n) }
   tc_lookup_builtin_eq_impl(g.tc, target)
 }
 
@@ -2932,7 +2934,7 @@ fn qbe_generic_meth_candidates(
       i = i + 1
     }
   }
-  if norm_pkg == "" { pkg_asks_decl(g, "g", mname, "") }
+  if norm_pkg == "" { pkg_asks_decl(g, "g", mname, "") } else { pkg_asks_decl_xpkg(g, "g", norm_pkg, mname) }
   match g.generic_meth_index.get(norm_pkg + "\n" + mname) {
     Some(arr) => arr
     None => []
@@ -2971,40 +2973,206 @@ fn pkg_decl_norm(tc : TypeChecker, tag : String, raw : String) -> String {
   else if tag == "m" { let qp = split_qual_name(local_s); if qp.prefix == "" || has_qual_sep(qp.prefix) || has_qual_sep(qp.name) { "" } else { local_s } }
   else { local_s }
 }
+fn pkg_xpkg_tc(tc : TypeChecker, pkg : String) -> Option[TypeChecker] {
+  match tc.all_imported_pkgs.get(pkg) { Some(ip) => Some(ip.tc); None => match tc.imported_pkgs.get(pkg) { Some(ip) => Some(ip.tc); None => None } }
+}
+fn pkg_xpkg_loc_ctx(tc : TypeChecker, _raw_file : String) -> StubLocCtx {
+  if tc.from_stub { return StubLocCtx::{ ..stub_loc_disabled(), enabled: true, pkg_name: tc.pkg_name, stub_locs: Some(tc.stub_locs) } }
+  StubLocCtx::{ ..stub_loc_disabled(), enabled: true, pkg_name: tc.pkg_name, pkg_root: tc.pkg_root, pkg_cwd: tc.pkg_cwd }
+}
+fn pkg_xpkg_loc_ctx_for(home_tc : TypeChecker, pkg : String, raw_file : String) -> StubLocCtx {
+  if pkg == "" || pkg == home_tc.pkg_name { return pkg_unit_loc(raw_file) }
+  match pkg_xpkg_tc(home_tc, pkg) { Some(ctc) => pkg_xpkg_loc_ctx(ctc, raw_file); None => pkg_unit_loc(raw_file) }
+}
 fn pkg_asks_decl_lg(lg : LG, tc : TypeChecker, tag : String, raw : String, file : String) -> Unit {
   let a = match lg.asks { Some(a) => a; None => return }
-  if tc.pkg_name != a.home { return }
-  if a.judge is None && a.fn_cap is None { if !a.files.contains(file) { a.files.set(file, true) }; return }
-  let key = if tag == "X" || tag == "w" || tag == "T" || tag == "H" || tag == "y" { raw } else { pkg_decl_norm(tc, tag, raw) }
-  if key == "" && tag != "X" && tag != "w" && tag != "T" && tag != "H" { return }
-  let q = "D" + tag + key
-  if a.fn_cap is Some((cap, seen)) {
-    if seen.contains(q) { return }
-    seen.set(q, true); cap.push(file + "\t" + q)
-  } else if a.judge is Some(_) && a.asked.contains(q) { return }
-  if a.judge is None { if !a.files.contains(file) { a.files.set(file, true) } } else { pkg_asks_note(a, q) }
+  let global = tag == "h" || tag == "R" || tag == "X" || tag == "w" || tag == "T" || tag == "H" || tag == "y"
+  let xpkg = tc.pkg_name != a.home && !global
+  let note = xpkg || tag == "h" || tag == "R" || tag == "X"
+  let key = if xpkg && (tag == "b" || tag == "E" || tag == "c") { raw } else if !xpkg && global { raw } else { pkg_decl_norm(tc, tag, raw) }
+  if key == "" && !global && tag != "E" { return }
+  let q = if xpkg { "D" + tag + tc.pkg_name + "|" + key } else { "D" + tag + key }
+  if a.judge is None && a.fn_cap is None {
+    if note { pkg_asks_note(a, q) } else if !a.files.contains(file) { a.files.set(file, true) }
+    return
+  }
+  if a.fn_cap is Some((cap, seen)) { if seen.contains(q) { return }; seen.set(q, true); cap.push((if note { "@xpkg" } else { file }) + "\t" + q) }
+  else if a.judge is Some(_) && a.asked.contains(q) { return }
+  if a.judge is None && !note { if !a.files.contains(file) { a.files.set(file, true) } } else { pkg_asks_note(a, q) }
+}
+fn pkg_asks_decl_xpkg(g : QbeGen, tag : String, pkg : String, raw : String) -> Unit {
+  let lg = pir_get_lg(g)
+  if pkg == "" || pkg == g.tc.pkg_name || lg.asks is None { return }
+  match pkg_xpkg_tc(g.tc, pkg) {
+    Some(ctc) => pkg_asks_decl_lg(lg, ctc, tag, raw, "")
+    None => if lg.asks is Some(a) {
+      let q = "D" + tag + pkg + "|" + raw
+      if a.fn_cap is Some((cap, seen)) && !seen.contains(q) { seen.set(q, true); cap.push("@xpkg\t" + q) }
+      pkg_asks_note(a, q)
+    }
+  }
+}
+fn pkg_asks_xpkg_body(lg : LG, cpkg : String, fd : FnDecl) -> Unit {
+  let a = match lg.asks { Some(a) => a; None => return }
+  if cpkg == "" || cpkg == a.home { return }
+  let ctc = match a.judge { Some(j) => pkg_xpkg_tc(j.g.tc, cpkg); None => if lg.inputs.length() > 0 { pkg_xpkg_tc(lg.inputs[0].tc, cpkg) } else { None } }
+  if ctc is Some(tc) {
+    let mut spec = if fd.receiver_type == "" { "f:" + fd.name } else { "" }
+    if spec == "" {
+      let mk = fd.receiver_type + "::" + fd.name
+      if tc.methods.get(mk) is Some(mi) && span_key(mi.decl.span) == span_key(fd.span) { spec = "m:" + mk }
+      else {
+        for cand in [fd.receiver_type, cpkg + "::" + fd.receiver_type] {
+          if spec != "" { break }
+          if tc.impls_by_target.get(cand) is Some(ks) {
+            for ik in ks { if tc.impls.get(ik) is Some(ii) && ii.methods.get(fd.name) is Some(mf) && span_key(mf.decl.span) == span_key(fd.span) { spec = "i:" + ii.decl.trait_name + "|" + ii.decl.target_type + "|" + fd.name; break } }
+          }
+        }
+        if spec == "" { spec = "s:" + span_key(fd.span) }
+      }
+    }
+    pkg_asks_decl_lg(lg, tc, "b", spec, "")
+  } else {
+    let q = "Db" + cpkg + "|s:" + span_key(fd.span)
+    if a.fn_cap is Some((cap, seen)) && !seen.contains(q) { seen.set(q, true); cap.push("@xpkg\t" + q) }
+    pkg_asks_note(a, q)
+  }
+}
+fn pkg_write_xpkg_feff(sb : StringBuilder, ctc : TypeChecker, item : String) -> Unit {
+  sig_ensure_xpkg_borrow_feff(ctc)
+  sb.write_string("\ne"); sb.write_char(if ctc.exports_internals { '1' } else { '0' })
+  sb.write_char(if ctc.xpkg_helpers.contains(item) { '1' } else { '0' })
+  sb.write_char(if ctc.consts.length() > 0 { '1' } else { '0' })
+  sb.write_char(if ctc.xpkg_feff_pir_trusted { '1' } else { '0' })
+  match ctc.xpkg_fn_effects.get(item) {
+    Some(eff) => {
+      sb.write_char('1'); sb.write_char(if eff.writes_any { '1' } else { '0' }); sb.write_char(if eff.mutates_any_array { '1' } else { '0' })
+      sb.write_char(if eff.has_custom_eq_risk { '1' } else { '0' }); sb.write_char(if eff.has_arg_call { '1' } else { '0' }); sb.write_char(if eff.ret_pass { '1' } else { '0' })
+      sb.write_string(" "); sb.write_string(eff.agg_noescape_mask.to_string()); sb.write_string(" "); sb.write_string(eff.clo_noescape_mask.to_string())
+      let wf = eff.written_fields.copy(); wf.sort(); let cs = eff.callees.copy(); cs.sort()
+      sb.write_string(" w="); sb.write_string(wf.join(",")); sb.write_string(" c="); sb.write_string(cs.join(","))
+    }
+    None => sb.write_char('0')
+  }
+}
+fn pkg_xpkg_decl_line(j : PkgJudge, q : String, tag : String, key : String) -> String {
+  let sb = StringBuilder()
+  if tag == "h" { return q + "\t" + (if tc_graph_uses_handles(j.g.tc) { "1" } else { "0" }) + "\t\t" }
+  if tag == "R" {
+    let (used, queue) : (Map[String, Bool], Array[String]) = (Map([]), [])
+    for f in j.pkg.files {
+      match j.g.tc.file_import_aliases.get(f.path) {
+        Some(al) => { for im in f.imports { match al.get(im.alias_name) { Some(c) => if !used.contains(c) { used.set(c, true); queue.push(c) }; None => return "" } } }
+        None => if f.imports.length() > 0 { return "" }
+      }
+    }
+    let mut qi = 0
+    while qi < queue.length() {
+      let itc = match pkg_xpkg_tc(j.g.tc, queue[qi]) { Some(t) => t; None => return "" }
+      for fp in itc.file_import_aliases.keys() { if itc.file_import_aliases.get(fp) is Some(m) { for aln in m.keys() { if m.get(aln) is Some(c) && !used.contains(c) { used.set(c, true); queue.push(c) } } } }
+      qi = qi + 1
+    }
+    queue.sort()
+    for d in queue { sb.write_string(d); sb.write_char(if (match pkg_xpkg_tc(j.g.tc, d) { Some(t) => t.pkg_no_runtime_init; None => false }) { '0' } else { '1' }); sb.write_char('\n') }
+    return q + "\t" + pkg_digest(j, sb.to_string()) + "\t\t"
+  }
+  let sep = key.view(0, key.length()).index_of_byte(b'|')
+  if sep < 0 { return "" }
+  let (cpkg, item) = (slice_str(key, 0, sep), slice_str(key, sep + 1, key.length()))
+  let ctc = match pkg_xpkg_tc(j.g.tc, cpkg) { Some(t) => t; None => return q + "\t-\t\t" }
+  if tag == "E" { return q + "\t" + (if ctc.exports_internals { "1" } else { "0" }) + "\t\t" }
+  match tag {
+    "c" => match ctc.consts.get(item) {
+      Some(cty) => {
+        sb.write_string(mg_const_class_of(ctc, item).to_string()); sb.write_char(if ctc.const_pub.get(item) == Some(true) { 'p' } else { '_' })
+        sb.write_char(if ctc.thread_local_consts.contains(item) { 't' } else { '_' })
+        sb.write_char(if ctc.xpkg_tables.get(item) == Some(true) { 'X' } else if ctc.xpkg_tables.contains(item) { 'x' } else { '_' })
+        sb.write_char(if ctc.static_clo_consts.contains(item) { 's' } else { '_' }); ty_code_write(sb, cty)
+      }
+      None => sb.write_char('-')
+    }
+    "s" => match ctc.structs.get(item) { Some(si) => { sb.write_string(if si.decl.is_pub { "1" } else { "0" }); sb.write_string(format_struct_sig(si.decl)); for ft in si.field_tys { ty_code_write(sb, ft) } }; None => sb.write_char('-') }
+    "p" => match ctc.structs.get(item) {
+      Some(si) => if si.decl.is_val { sb.write_char('v'); sb.write_string(if si.decl.is_pub { "1" } else { "0" }); sb.write_string(format_struct_sig(si.decl)); for ft in si.field_tys { ty_code_write(sb, ft) } } else {
+        sb.write_string(if si.decl.derive_eq { "he" } else { "hn" }); sb.write_string(si.decl.type_params.join(","))
+        let (fts, fseen) : (Array[String], Map[String, Bool]) = ([], Map([]))
+        for ft in si.field_tys {
+          match ft { TUnit | TBool | TByte | TInt8 | TInt | TUInt | TInt64 | TUInt64 | TChar | TPtr => continue; _ => () }
+          let fsb = StringBuilder(); ty_code_write(fsb, ft); let fc = fsb.to_string(); if !fseen.contains(fc) { fseen.set(fc, true); fts.push(fc) }
+        }
+        fts.sort(); sb.write_char(';'); sb.write_string(fts.join(";"))
+      }
+      None => sb.write_char('-')
+    }
+    "e" => match ctc.enums.get(item) { Some(ei) => { sb.write_string(if ei.decl.is_pub { "1" } else { "0" }); sb.write_string(format_enum_sig(ei.decl)); for v in ei.variants { sb.write_char(';'); for ft in v.field_tys { ty_code_write(sb, ft) } } }; None => sb.write_char('-') }
+    "f" => match ctc.fns.get(item) { Some(fi) => { pkg_write_fn_decl(sb, ctc, fi.decl, fi, pkg_xpkg_loc_ctx(ctc, fi.decl.span.file), false); pkg_write_xpkg_feff(sb, ctc, item) }; None => sb.write_char('-') }
+    "m" => match ctc.methods.get(item) { Some(mi) => { pkg_write_fn_decl(sb, ctc, mi.decl, mi, pkg_xpkg_loc_ctx(ctc, mi.decl.span.file), false); pkg_write_xpkg_feff(sb, ctc, item) }; None => sb.write_char('-') }
+    "x" => match ctc.extern_fns.get(item) { Some(ei) => { sb.write_string(format_extern_fn_sig(ei.decl)); ty_code_write(sb, ei.ret_ty); for pt in ei.param_tys { ty_code_write(sb, pt) } }; None => sb.write_char('-') }
+    "t" => match lookup_trait_canonical(ctc, item) { Some(ti) => { sb.write_string(if ti.decl.is_pub { "1" } else { "0" }); sb.write_string(format_trait_sig(ti.decl)); for m in ti.methods { sb.write_char(';'); sb.write_string(m.name); ty_code_write(sb, m.ret_ty); for pt in m.param_tys { ty_code_write(sb, pt) } } }; None => sb.write_char('-') }
+    "i" => match (match ctc.impls_by_target.get(item) { Some(ks) if ks.length() > 0 => Some(ks); _ => ctc.impls_by_target.get(cpkg + "::" + item) }) {
+      Some(ks) if ks.length() > 0 => {
+        let sorted = ks.copy(); sorted.sort()
+        for ik in sorted {
+          if ctc.impls.get(ik) is Some(ii) {
+            sb.write_char('\n'); sb.write_string(ii.pkg_name); sb.write_char(' '); sb.write_string(format_impl_sig(ii.decl))
+            let ms = ii.method_names.copy(); ms.sort(); let loc = pkg_xpkg_loc_ctx_for(j.g.tc, ii.pkg_name, ii.decl.span.file)
+            let itc = if ii.pkg_name != cpkg { pkg_xpkg_tc(j.g.tc, ii.pkg_name).unwrap_or(ctc) } else { ctc }
+            for mn in ms { if ii.methods.get(mn) is Some(mf) { sb.write_char('\n'); pkg_write_fn_decl(sb, ctc, mf.decl, mf, loc, ii.decl.type_params.length() > 0); pkg_write_xpkg_feff(sb, itc, "impl:" + ii.decl.trait_name + "::" + ii.decl.target_type + "::" + mn) } }
+          }
+        }
+      }
+      _ => sb.write_char('-')
+    }
+    "g" => {
+      let hits : Array[String] = []
+      for mk in ctc.method_names { let mut mn = mk; while has_qual_sep(mn) { mn = split_qual_name(mn).name }; if mn == item && ctc.methods.get(mk) is Some(mi) && mi.decl.type_params.length() > 0 { hits.push(mk) } }
+      hits.sort(); sb.write_string(if hits.length() == 0 { "-" } else { hits.join(",") })
+    }
+    "b" => {
+      let fd_opt = if starts_with_str(item, "f:") { match ctc.fns.get(slice_str(item, 2, item.length())) { Some(fi) => Some(fi.decl); None => None } }
+      else if starts_with_str(item, "m:") { match ctc.methods.get(slice_str(item, 2, item.length())) { Some(mi) => Some(mi.decl); None => None } }
+      else if starts_with_str(item, "i:") {
+        let rest = slice_str(item, 2, item.length()); let s1 = rest.view(0, rest.length()).index_of_byte(b'|')
+        if s1 < 0 { None } else {
+          let rest2 = slice_str(rest, s1 + 1, rest.length()); let s2 = rest2.view(0, rest2.length()).index_of_byte(b'|')
+          if s2 < 0 { None } else { match ctc.impls.get(impl_key_of(slice_str(rest, 0, s1), slice_str(rest2, 0, s2))) { Some(ii) => match ii.methods.get(slice_str(rest2, s2 + 1, rest2.length())) { Some(mf) => Some(mf.decl); None => None }; None => None } }
+        }
+      } else { return "" }
+      match fd_opt {
+        Some(fd) => {
+          sb.write_string(pkg_body_digest(j, fd, loc=Some(pkg_xpkg_loc_ctx(ctc, fd.span.file))))
+          let fk = span_key(fd.span); let eqs = ctc.eq_tparams.get(fk).unwrap_or([]).copy(); eqs.sort(); let ops = ctc.op_tparams.get(fk).unwrap_or([]).copy(); ops.sort()
+          sb.write_string("\nq"); sb.write_string(eqs.join(",")); sb.write_char('|'); sb.write_string(ops.join(","))
+        }
+        None => sb.write_char('-')
+      }
+    }
+    _ => return ""
+  }
+  let raw = sb.to_string()
+  q + "\t" + (if raw == "-" { raw } else { pkg_digest(j, raw) }) + "\t\t"
 }
 fn pkg_asks_decl(g : QbeGen, tag : String, raw : String, file : String) -> Unit {
   if pir_get_lg(g).asks is Some(_) { pkg_asks_decl_lg(pir_get_lg(g), g.tc, tag, raw, file) }
 }
 fn pkg_asks_fn_decl(g : QbeGen, tc : TypeChecker, fd : FnDecl) -> Unit {
-  if pir_get_lg(g).asks is None || tc.pkg_name != g.tc.pkg_name { return }
-  let file = if fd.type_params.length() > 0 { "" } else { fd.span.file }
+  if pir_get_lg(g).asks is None { return }
+  let file = if fd.type_params.length() > 0 || tc.pkg_name != g.tc.pkg_name { "" } else { fd.span.file }
   if fd.receiver_type != "" {
     let mk = fd.receiver_type + "::" + fd.name
-    if tc.methods.get(mk) is Some(mi) && span_key(mi.decl.span) == span_key(fd.span) { pkg_asks_decl(g, "m", mk, file) } else { pkg_asks_decl(g, "i", fd.receiver_type, "") }
-  } else { pkg_asks_decl(g, "f", fd.name, file) }
+    if tc.methods.get(mk) is Some(mi) && span_key(mi.decl.span) == span_key(fd.span) { pkg_asks_decl_lg(pir_get_lg(g), tc, "m", mk, file) } else { pkg_asks_decl_lg(pir_get_lg(g), tc, "i", fd.receiver_type, "") }
+  } else { pkg_asks_decl_lg(pir_get_lg(g), tc, "f", fd.name, file) }
 }
 
 ///|
 fn qbe_ask_tc_fn(g : QbeGen, cur_tc : TypeChecker, name : String) -> Option[FnInfo] {
   let hit = cur_tc.fns.get(name)
-  if cur_tc.pkg_name == g.tc.pkg_name { pkg_asks_decl(g, "f", name, match hit { Some(f) if f.decl.type_params.length() == 0 => f.decl.span.file; _ => "" }) }
+  pkg_asks_decl_lg(pir_get_lg(g), cur_tc, "f", name, if cur_tc.pkg_name == g.tc.pkg_name { match hit { Some(f) if f.decl.type_params.length() == 0 => f.decl.span.file; _ => "" } } else { "" })
   hit
 }
 fn qbe_ask_tc_meth(g : QbeGen, cur_tc : TypeChecker, mk : String) -> Option[FnInfo] {
   let hit = cur_tc.methods.get(mk)
-  if cur_tc.pkg_name == g.tc.pkg_name && pkg_decl_norm(cur_tc, "m", mk) != "" { pkg_asks_decl(g, "m", mk, match hit { Some(m) if m.decl.type_params.length() == 0 => m.decl.span.file; _ => "" }) }
+  if pkg_decl_norm(cur_tc, "m", mk) != "" { pkg_asks_decl_lg(pir_get_lg(g), cur_tc, "m", mk, if cur_tc.pkg_name == g.tc.pkg_name { match hit { Some(m) if m.decl.type_params.length() == 0 => m.decl.span.file; _ => "" } } else { "" }) }
   hit
 }
 
@@ -3028,7 +3196,7 @@ fn qbe_generic_add_callee_candidate(
   if callee_fi.decl.type_params.length() == 0 {
     return
   }
-  if callee_tc.pkg_name == g.tc.pkg_name { pkg_asks_fn_decl(g, callee_tc, callee_fi.decl) }
+  pkg_asks_fn_decl(g, callee_tc, callee_fi.decl)
   if qbe_fn_has_eq_tparams_in(callee_tc, callee_fi) {
     acc.local_eq = true
   }
@@ -3083,9 +3251,7 @@ fn qbe_generic_add_method_key(
     }
   }
   let hit = cur_tc.methods.get(mk)
-  if cur_tc.pkg_name == g.tc.pkg_name {
-    pkg_asks_decl(g, "m", mk, match hit { Some(m) if m.decl.type_params.length() == 0 => m.decl.span.file; _ => "" })
-  }
+  pkg_asks_decl_lg(pir_get_lg(g), cur_tc, "m", mk, if cur_tc.pkg_name == g.tc.pkg_name { match hit { Some(m) if m.decl.type_params.length() == 0 => m.decl.span.file; _ => "" } } else { "" })
   match hit {
     Some(mi) => { qbe_generic_add_callee_candidate(g, norm_pkg, cur_tc, mi, acc); Some((mi, norm_pkg, cur_tc)) }
     None => None
@@ -3153,9 +3319,7 @@ fn qbe_scan_stmts_eq_arith(
           }
         EIdent(cname, _) => {
           let hit = cur_tc.fns.get(cname)
-          if cur_tc.pkg_name == g.tc.pkg_name {
-            pkg_asks_decl(g, "f", cname, match hit { Some(f) if f.decl.type_params.length() == 0 => f.decl.span.file; _ => "" })
-          }
+          pkg_asks_decl_lg(pir_get_lg(g), cur_tc, "f", cname, if cur_tc.pkg_name == g.tc.pkg_name { match hit { Some(f) if f.decl.type_params.length() == 0 => f.decl.span.file; _ => "" } } else { "" })
           if hit is Some(fi) { qbe_generic_add_callee_candidate(g, norm_pkg, cur_tc, fi, acc) }
         }
         EPath(qual, mem, _) =>
@@ -3171,7 +3335,7 @@ fn qbe_scan_stmts_eq_arith(
               }
               if cname == "physical_equal" && !qbe_generic_has_user_callee_in(cur_tc, "physical_equal") { acc.local_eq = true }
               if cur_tc.fns.get(cname) is Some(fi) {
-                if cur_tc.pkg_name == g.tc.pkg_name { pkg_asks_decl(g, "f", cname, if fi.decl.type_params.length() > 0 { "" } else { fi.decl.span.file }) }
+                pkg_asks_decl_lg(pir_get_lg(g), cur_tc, "f", cname, if cur_tc.pkg_name == g.tc.pkg_name && fi.decl.type_params.length() == 0 { fi.decl.span.file } else { "" })
                 scan_def(fi, norm_pkg, cur_tc, args, sp, 0)
               }
             }
@@ -3606,13 +3770,16 @@ fn qbe_lookup_struct_info_with_pkg(g : QbeGen, name : String, prop~ : Bool = fal
   }
   if g.mono_pkg != "" && q_prefix == "" {
     match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) =>
+      Some(ipkg) => {
+        pkg_asks_decl_lg(pir_get_lg(g), ipkg.tc, tag, norm_name, "")
         match ipkg.tc.structs.get(norm_name) {
           Some(x) => return Some((qualify_struct_info_cached(ipkg.tc, ipkg.name, norm_name, x), qbe_norm_mono_pkg(g, ipkg.name)))
           None => ()
         }
+      }
       None => ()
     }
+    pkg_asks_decl_xpkg(g, tag, g.mono_pkg, norm_name)
     match g.tc.structs.get(g.mono_pkg + "::" + norm_name) {
       Some(x) => return Some((x, g.mono_pkg))
       None => ()
@@ -3620,17 +3787,20 @@ fn qbe_lookup_struct_info_with_pkg(g : QbeGen, name : String, prop~ : Bool = fal
   }
   let hit = g.tc.structs.get(norm_name)
   if !has_qual_sep(norm_name) { pkg_asks_decl(g, tag, norm_name, match hit { Some(x) => x.decl.span.file; None => "" }) }
+  else if q_prefix != "" && q_prefix != g.tc.pkg_name { pkg_asks_decl_xpkg(g, tag, q_prefix, q_name) }
   match hit {
     Some(x) => return Some((x, qbe_norm_mono_pkg(g, q_prefix)))
     None => ()
   }
   if q_prefix != "" {
     match lookup_imported_pkg_transitive(g.tc, q_prefix) {
-      Some(ipkg) =>
+      Some(ipkg) => {
+        pkg_asks_decl_lg(pir_get_lg(g), ipkg.tc, tag, q_name, "")
         match ipkg.tc.structs.get(q_name) {
           Some(x) => return Some((qualify_struct_info_cached(ipkg.tc, ipkg.name, q_name, x), qbe_norm_mono_pkg(g, ipkg.name)))
           None => ()
         }
+      }
       None => ()
     }
   }
@@ -3664,13 +3834,16 @@ fn qbe_lookup_enum_info_with_pkg(g : QbeGen, name : String) -> Option[(EnumInfo,
   }
   if g.mono_pkg != "" && q_prefix == "" {
     match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) =>
+      Some(ipkg) => {
+        pkg_asks_decl_lg(pir_get_lg(g), ipkg.tc, "e", norm_name, "")
         match ipkg.tc.enums.get(norm_name) {
           Some(x) => return Some((qualify_enum_info_cached(ipkg.tc, ipkg.name, norm_name, x), qbe_norm_mono_pkg(g, ipkg.name)))
           None => ()
         }
+      }
       None => ()
     }
+    pkg_asks_decl_xpkg(g, "e", g.mono_pkg, norm_name)
     match g.tc.enums.get(g.mono_pkg + "::" + norm_name) {
       Some(x) => return Some((x, g.mono_pkg))
       None => ()
@@ -3678,17 +3851,20 @@ fn qbe_lookup_enum_info_with_pkg(g : QbeGen, name : String) -> Option[(EnumInfo,
   }
   let hit = g.tc.enums.get(norm_name)
   if !has_qual_sep(norm_name) { pkg_asks_decl(g, "e", norm_name, match hit { Some(x) => x.decl.span.file; None => "" }) }
+  else if q_prefix != "" && q_prefix != g.tc.pkg_name { pkg_asks_decl_xpkg(g, "e", q_prefix, q_name) }
   match hit {
     Some(x) => return Some((x, qbe_norm_mono_pkg(g, q_prefix)))
     None => ()
   }
   if q_prefix != "" {
     match lookup_imported_pkg_transitive(g.tc, q_prefix) {
-      Some(ipkg) =>
+      Some(ipkg) => {
+        pkg_asks_decl_lg(pir_get_lg(g), ipkg.tc, "e", q_name, "")
         match ipkg.tc.enums.get(q_name) {
           Some(x) => return Some((qualify_enum_info_cached(ipkg.tc, ipkg.name, q_name, x), qbe_norm_mono_pkg(g, ipkg.name)))
           None => ()
         }
+      }
       None => ()
     }
   }
@@ -3759,6 +3935,7 @@ fn qbe_lookup_method_info_with_pkg(
   let key = sname + "::" + method_name
   let hit = g.tc.methods.get(key)
   if !has_qual_sep(sname) { pkg_asks_decl(g, "m", key, match hit { Some(m) if m.decl.type_params.length() == 0 => m.decl.span.file; _ => "" }) }
+  else if q_prefix != "" && q_prefix != g.tc.pkg_name { pkg_asks_decl_xpkg(g, "m", q_prefix, q_name + "::" + method_name) }
   match hit {
     Some(mi) => return Some((mi, qbe_norm_mono_pkg(g, q_prefix)))
     None => ()
@@ -3766,16 +3943,19 @@ fn qbe_lookup_method_info_with_pkg(
   if g.mono_pkg != "" {
     let mp = qbe_norm_mono_pkg(g, g.mono_pkg)
     if mp != "" {
+      pkg_asks_decl_xpkg(g, "m", mp, key)
       match g.tc.methods.get(mp + "::" + key) {
         Some(mi) => return Some((mi, mp))
         None => ()
       }
       match lookup_imported_pkg_transitive(g.tc, mp) {
-        Some(ipkg) =>
+        Some(ipkg) => {
+          pkg_asks_decl_lg(pir_get_lg(g), ipkg.tc, "m", key, "")
           match ipkg.tc.methods.get(key) {
             Some(mi) => return Some((qualify_fn_info_cached(ipkg, "m:" + key, mi), qbe_norm_mono_pkg(g, ipkg.name)))
             None => ()
           }
+        }
         None => ()
       }
     }
@@ -3809,11 +3989,13 @@ fn qbe_lookup_method_info(
 ///|
 fn qbe_lookup_const_ty(g : QbeGen, name : String) -> Option[Ty] {
   match qbe_mono_ipkg(g) {
-    Some(ipkg) =>
+    Some(ipkg) => {
+      pkg_asks_const(g, ipkg.name, name)
       match ipkg.tc.consts.get(name) {
         Some(cty) => return Some(qualify_imported_ty(ipkg.name, cty))
         None => ()
       }
+    }
     None => ()
   }
   pkg_asks_const(g, g.tc.pkg_name, name)
@@ -5588,13 +5770,15 @@ fn qbe_stmts_have_array_layout(
                   None => g.tc.all_imported_pkgs.get(real_pkg)
                 }
                 match target_pkg_opt {
-                  Some(ipkg) =>
+                  Some(ipkg) => {
+                    pkg_asks_decl_lg(pir_get_lg(g), ipkg.tc, "f", fnm, "")
                     match ipkg.tc.fns.get(fnm) {
                       Some(cfi) =>
                         cfi.decl.type_params.length() > 0 &&
                         qbe_fn_uses_array_layout_inner(g, cfi, ipkg.name, call_depth + 1, visited)
                       None => true
                     }
+                  }
                   None => true
                 }
               }
