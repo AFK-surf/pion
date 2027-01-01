@@ -340,7 +340,7 @@ fn drv_write_testmeta_entry(
     return
   }
   let tm_dir = cache_dir + "/testmeta"
-  let _ = fs_mkdir_p(world, tm_dir)
+  fs_mkdir_p(world, tm_dir)
   let meta_file = test_src_key + ".tsv"
   let meta_path = tm_dir + "/" + meta_file
   let body = drv_testmeta_format(test_src_key, okey, tnames, files, absents=absents)
@@ -955,7 +955,7 @@ fn drv_compile_missed_asm_pool_slotted(
                 unsafe { c_cli_slot_release(q_sl) }
               }
               if rc_qbe != 0 {
-                let _ = fs_remove(u_asm)
+                fs_remove(u_asm)
                 aborted.store(1)
                 let _ = err_ch.send(
                   drv_tool_err("qbe failed with exit code " + rc_qbe.to_string() + " on " + u_ssa, qdetail),
@@ -982,9 +982,9 @@ fn drv_compile_missed_asm_pool_slotted(
                 if a_sl >= 0L {
                   unsafe { c_cli_slot_release(a_sl) }
                 }
-                let _ = fs_remove(u_asm)
+                fs_remove(u_asm)
                 if rc_as != 0 {
-                  let _ = fs_remove(u_tmp)
+                  fs_remove(u_tmp)
                   aborted.store(1)
                   let _ = err_ch.send(
                     drv_tool_err("as failed with exit code " + rc_as.to_string() + " on " + u_asm, as_detail),
@@ -1225,7 +1225,7 @@ fn drv_compile_private_ssa_chunks(
     let sp = chunk_dir + "/c" + c.to_string() + ".ssa"
     match fs_write(world, sp, text) {
       Err(_) => {
-        let _ = fs_remove(world, sp)
+        fs_remove(world, sp)
         drv_remove_files(world, ssas, 0)
         return Err("failed to write private chunk ssa: " + sp)
       }
@@ -1433,12 +1433,12 @@ fn drv_cleanup_test_job_temps(
   drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
   let mut pdi = 0
   while pdi < priv_chunk_dirs.length() {
-    let _ = drv_remove_tree_nofollow(world, priv_chunk_dirs[pdi])
+    drv_remove_tree_nofollow(world, priv_chunk_dirs[pdi])
     pdi = pdi + 1
   }
   let mut ddi = 0
   while ddi < dedup_dirs.length() {
-    let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
+    drv_remove_tree_nofollow(world, dedup_dirs[ddi])
     ddi = ddi + 1
   }
 }
@@ -1934,10 +1934,7 @@ struct DrvBatchParseTimed {
   durs_us : Array[Int64]
 }
 
-///|
-/// Counts exact `<tok>\t<dur_us>\r?\n` per-test timing markers and the final
-/// `<tok>\r?\n` `@done` marker emitted by `bin -3 <tok> <i0> ... <ik>`.
-fn drv_parse_batch_tokens_timed(out : String, tok : String) -> DrvBatchParseTimed {
+fn drv_parse_batch_tokens_core(out : String, tok : String, with_dur : Bool) -> DrvBatchParseTimed {
   let tlen = tok.length()
   let olen = out.length()
   let sb = StringBuilder()
@@ -1955,7 +1952,7 @@ fn drv_parse_batch_tokens_timed(out : String, tok : String) -> DrvBatchParseTime
     let mut tok_end = -1
     let mut has_dur = false
     let mut dur_val : Int64 = 0L
-    if after < olen && str_code_at(out, after) == 9 {
+    if with_dur && after < olen && str_code_at(out, after) == 9 {
       let mut di = after + 1
       while di < olen {
         let c = str_code_at(out, di)
@@ -2009,48 +2006,23 @@ fn drv_parse_batch_tokens_timed(out : String, tok : String) -> DrvBatchParseTime
 }
 
 ///|
+/// Counts exact `<tok>\t<dur_us>\r?\n` per-test timing markers and the final
+/// `<tok>\r?\n` `@done` marker emitted by `bin -3 <tok> <i0> ... <ik>`.
+fn drv_parse_batch_tokens_timed(out : String, tok : String) -> DrvBatchParseTimed {
+  drv_parse_batch_tokens_core(out, tok, true)
+}
+
+///|
 /// Counts exact `<tok>\r?\n` progress markers emitted by a batched test process.
 /// `clean_prefix` collects only user stdout printed before the last completed
 /// marker (stripping the markers themselves) so partial stdout from a crashing
 /// test is discarded cleanly before isolated replay.
 fn drv_parse_batch_tokens(out : String, tok : String) -> DrvBatchParse {
-  let tlen = tok.length()
-  let olen = out.length()
-  let sb = StringBuilder()
-  let mut pos = 0
-  let mut seg_start = 0
-  let mut count = 0
-  let mut last_tok_end = 0
-  while pos < olen {
-    let hit = drv_find_substr(out, tok, pos)
-    if hit < 0 {
-      break
-    }
-    let after = hit + tlen
-    let mut tok_end = -1
-    if after + 1 < olen &&
-      str_code_at(out, after) == 13 &&
-      str_code_at(out, after + 1) == 10 {
-      tok_end = after + 2
-    } else if after < olen && str_code_at(out, after) == 10 {
-      tok_end = after + 1
-    }
-    if tok_end >= 0 {
-      if hit > seg_start {
-        sb.write_string(slice_str(out, seg_start, hit))
-      }
-      count = count + 1
-      last_tok_end = tok_end
-      seg_start = tok_end
-      pos = tok_end
-    } else {
-      pos = after
-    }
-  }
+  let r = drv_parse_batch_tokens_core(out, tok, false)
   DrvBatchParse::{
-    count: count,
-    ended_with_tok: count > 0 && last_tok_end == olen,
-    clean_prefix: sb.to_string(),
+    count: r.count,
+    ended_with_tok: r.ended_with_tok,
+    clean_prefix: r.clean_prefix,
   }
 }
 
@@ -3125,10 +3097,10 @@ fn drv_publish_dedup_bin(
       let dedup_file = drv_linked_exe_path(qbe_target, "uc_" + csha)
       let dedup_path = tb_dir + "/" + dedup_file
       drv_cas_pin_add(pin, "testbin:" + dedup_file)
-      let _ = drv_cas_pin_flush(world, pin)
+      drv_cas_pin_flush(world, pin)
       let mut published_ok = false
       if drv_valid_dedup_bin(world, dedup_path, csha) {
-        let _ = fs_remove(world, cur_p)
+        fs_remove(world, cur_p)
         published_ok = true
       } else {
         let src_loc = cur_p
@@ -3137,14 +3109,14 @@ fn drv_publish_dedup_bin(
         if prc == 0 {
           published_ok = true
         } else if prc == 1 && drv_valid_dedup_bin(world, dedup_path, csha) {
-          let _ = fs_remove(world, cur_p)
+          fs_remove(world, cur_p)
           published_ok = true
         } else if fs_rename(world, cur_p, dedup_path) {
           published_ok = true
         }
       }
       if !published_ok || !drv_valid_dedup_bin(world, dedup_path, csha) {
-        let _ = fs_remove(world, cur_p)
+        fs_remove(world, cur_p)
         Err("failed to publish executable test binary: " + dedup_path)
       } else {
         Ok(Some(dedup_path))
@@ -3365,6 +3337,136 @@ fn drv_event_replay_cached(
 }
 
 ///|
+fn drv_test_obj_key(
+  compiler_fp : String,
+  qbe_target : String,
+  qbe_macos_ver : String,
+  release : Bool,
+  prof_mask : Int,
+  ssa : String,
+) -> String {
+  sha256_hex(
+    compiler_fp +
+    "|testobj_v4|" +
+    qbe_target +
+    "|" +
+    qbe_macos_ver +
+    (if release { "|rel|" } else { "|" }) +
+    (if prof_mask != 0 { "prof:" + prof_mask.to_string() + "|" } else { "" }) +
+    drv_sha256_str(ssa),
+  )
+}
+
+///|
+fn drv_test_bin_key(
+  world : World,
+  cache_dir : String,
+  host_fp : String,
+  qbe_target : String,
+  qbe_macos_ver : String,
+  release : Bool,
+  okey : String,
+  prof_mask : Int,
+  rt_lib : String,
+  prof_bm_obj : String,
+  dep_objs : Array[String],
+  link_opts : DrvLinkOpts,
+  file_hash_memo : Map[String, String],
+  tb_osha_keys : Array[String],
+  link_cc_ver_cache : Map[String, String],
+) -> String {
+  let dsb = StringBuilder()
+  dsb.write_string(host_fp)
+  dsb.write_string(if release { "|testbin_rel|" } else { "|testbin|" })
+  dsb.write_string(qbe_target)
+  dsb.write_string("|")
+  dsb.write_string(qbe_macos_ver)
+  dsb.write_string("|")
+  dsb.write_string(okey)
+  if prof_mask != 0 {
+    dsb.write_string("|prof:")
+    dsb.write_string(prof_mask.to_string())
+    dsb.write_string("|rtprof:")
+    dsb.write_string(drv_cas_file_content_fp(world, rt_lib, file_hash_memo))
+    if prof_bm_obj.length() > 0 {
+      dsb.write_string("|bm:")
+      dsb.write_string(drv_cas_file_content_fp(world, prof_bm_obj, file_hash_memo))
+    }
+  }
+  let mut di = 0
+  while di < dep_objs.length() {
+    let dp = dep_objs[di]
+    dsb.write_string("|")
+    match drv_cas_obj_sha256(world, cache_dir, dp, file_hash_memo, tb_osha_keys) {
+      Some(h) => {
+        dsb.write_string("sha256:")
+        dsb.write_string(h)
+      }
+      None => dsb.write_string(drv_cas_file_content_fp(world, dp, file_hash_memo))
+    }
+    di = di + 1
+  }
+  dsb.write_string(drv_link_opts_key_memo(world, qbe_target, link_opts, file_hash_memo))
+  dsb.write_string(
+    drv_effective_link_context_key(world, cache_dir, qbe_target, "", link_opts, link_cc_ver_cache),
+  )
+  sha256_hex(dsb.to_string())
+}
+
+///|
+fn drv_record_test_pkg_scale(
+  world : World,
+  scale_out : String,
+  tc : TypeChecker,
+  xpkg_before : Int64,
+  cleaned_ssa : String,
+  pass_m : Array[Int64],
+) -> Unit {
+  let (sf, sb, sl) = scale_scan_ssa_stats(cleaned_ssa)
+  let xd = drv_tc_xpkg_steps(tc) - xpkg_before
+  drv_scale_append_metrics(
+    world,
+    scale_out,
+    "test_pkg",
+    tc.scale_impl_steps,
+    if xd > 0L { xd } else { 0L },
+    sf,
+    sb,
+    sl,
+    if pass_m.length() >= 1 { pass_m[0] } else { 0L },
+    if pass_m.length() >= 2 { pass_m[1] } else { 0L },
+    tc.scale_lower_steps,
+    1,
+    1,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    "none",
+    0,
+    0L,
+  )
+}
+
+///|
+fn drv_json_wrap_test_doc(
+  doc : String,
+  stub_fallbacks_len : Int,
+  test_bins : Array[(String, String, String, String)],
+  selection_json : String,
+) -> String {
+  drv_json_with_selection(
+    drv_json_with_test_bins(
+      drv_json_with_stub_fallbacks(doc, stub_fallbacks_len),
+      test_bins,
+    ),
+    selection_json,
+  )
+}
+
+///|
 fn drv_exec_test_jobs(
   world : World,
   jobs_list : Array[DrvTestJob],
@@ -3450,7 +3552,7 @@ fn drv_exec_test_jobs(
       }
       None => ()
     }
-    let _ = emit_done_before(0, 0)
+    emit_done_before(0, 0)
     drv_testres_record(world, pin, [], testres_done)
     if timings && out_phase_ms.length() >= 2 {
       let bms = clock_now_ms(world) - build_start
@@ -3563,7 +3665,7 @@ fn drv_exec_test_jobs(
   let mut qbe_macos_ver = "15.0"
   let mut cc1as_triple = "arm64-apple-macosx15.0.0"
   if !all_cached {
-    let _ = fs_mkdir_p(world, tb_dir)
+    fs_mkdir_p(world, tb_dir)
     qbe_bin = drv_resolve_qbe_bin(world)
     let rt_res = if prof_mask != 0 {
       drv_resolve_prof_rt_lib_pinned(world, qbe_target, "", as_json, pin)
@@ -3732,6 +3834,38 @@ fn drv_exec_test_jobs(
   let fb_ms : Array[Int64] = []
   let child_outputs : Array[String] = []
   let mut cont_batches : Array[DrvContBatch] = []
+  let cleanup_temps = fn(s_ssas : Array[String], p_ssas : Array[String], stage : WsStageHandle) -> Unit {
+    drv_cleanup_test_job_temps(world, cache_dir, all_temp_ssa, meta_stages, s_ssas, p_ssas, stage, priv_chunk_dirs, dedup_dirs)
+  }
+  let record_unit = fn(
+    cb_out : Array[DrvContBatch], ji : Int, ugis : Array[Int], is_b : Bool, is_cont : Bool,
+    rc : Int, dcsv : String, out : String,
+  ) -> Unit {
+    drv_record_test_unit_rc(
+      rcs, durs_us, batch_crashed_prior, batch_fail_kind, batch_prior_gis,
+      batch_err, cb_out, ji, ugis, is_b, is_cont, rc, dcsv, out,
+    )
+  }
+  let record_unit_msg = fn(msg : String) -> Bool {
+    let rf = drv_split_char(msg, 9)
+    if rf.length() < 5 {
+      return false
+    }
+    let ji = drv_msg_idx(rf[0] + "\t")
+    let ui = drv_msg_idx(rf[1] + "\t")
+    let is_b = rf[2] == "1"
+    let raw_rc = drv_msg_idx(rf[3] + "\t")
+    let rc = if raw_rc >= 0 { raw_rc } else { 1 }
+    if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
+      let ugis = all_units[ji][ui].gis
+      let tail = drv_nth_tab_tail(msg, 5)
+      if !is_b && ugis.length() == 1 {
+        child_outputs[ugis[0]] = tail
+      }
+      record_unit(cont_batches, ji, ugis, is_b, false, rc, rf[4], tail)
+    }
+    true
+  }
   let link_cc_ver_cache : Map[String, String] = match shared_cc_ver_cache {
     Some(m) => m
     None => Map([])
@@ -3775,7 +3909,7 @@ fn drv_exec_test_jobs(
     let mut offset = -1
     let mut job_ms : Array[Int64] = []
     if !use_priv_tb && run_nw > 1 && !isolate_eff && job_units.length() >= 1 {
-      let _ = fs_mkdir_p(world, history_dir)
+      fs_mkdir_p(world, history_dir)
       if drv_lstat_kind(history_dir) == 2 {
         hint_path = history_dir + "/" + sha256_hex(if job.label == "" { job.pkg_dir } else { job.label })
         hint_key = drv_test_history_key(job)
@@ -3815,64 +3949,15 @@ fn drv_exec_test_jobs(
     let okey = if job.okey.length() > 0 {
       job.okey
     } else {
-      sha256_hex(
-        compiler_fp +
-        "|testobj_v4|" +
-        qbe_target +
-        "|" +
-        qbe_macos_ver +
-        (if release { "|rel|" } else { "|" }) +
-        (if prof_mask != 0 { "prof:" + prof_mask.to_string() + "|" } else { "" }) +
-        drv_sha256_str(job.ssa),
-      )
+      drv_test_obj_key(compiler_fp, qbe_target, qbe_macos_ver, release, prof_mask, job.ssa)
     }
     job_okeys[j] = okey
     // The test executable links `libpionrt.a` (or `libpionrt_prof.a` under --profile).
-    let dsb = StringBuilder()
-    dsb.write_string(host_fp)
-    dsb.write_string(if release { "|testbin_rel|" } else { "|testbin|" })
-    dsb.write_string(qbe_target)
-    dsb.write_string("|")
-    dsb.write_string(qbe_macos_ver)
-    dsb.write_string("|")
-    dsb.write_string(okey)
-    if prof_mask != 0 {
-      dsb.write_string("|prof:")
-      dsb.write_string(prof_mask.to_string())
-      dsb.write_string("|rtprof:")
-      dsb.write_string(drv_cas_file_content_fp(world, rt_lib, file_hash_memo))
-      if prof_bm_obj.length() > 0 {
-        dsb.write_string("|bm:")
-        dsb.write_string(drv_cas_file_content_fp(world, prof_bm_obj, file_hash_memo))
-      }
-    }
-    // Linked objects by content (`drv_cas_obj_sha256`, `.osha`-memoized), so
-    // an upstream rebuild yielding byte-identical objects keeps the binary.
-    let mut di = 0
-    while di < job.dep_objs.length() {
-      let dp = job.dep_objs[di]
-      dsb.write_string("|")
-      match drv_cas_obj_sha256(world, cache_dir, dp, file_hash_memo, tb_osha_keys) {
-        Some(h) => {
-          dsb.write_string("sha256:")
-          dsb.write_string(h)
-        }
-        None => dsb.write_string(drv_cas_file_content_fp(world, dp, file_hash_memo))
-      }
-      di = di + 1
-    }
-    dsb.write_string(drv_link_opts_key_memo(world, qbe_target, job.link_opts, file_hash_memo))
-    dsb.write_string(
-      drv_effective_link_context_key(
-        world,
-        cache_dir,
-        qbe_target,
-        "",
-        job.link_opts,
-        link_cc_ver_cache,
-      ),
+    let raw_bkey = drv_test_bin_key(
+      world, cache_dir, host_fp, qbe_target, qbe_macos_ver, release, okey,
+      prof_mask, rt_lib, prof_bm_obj, job.dep_objs, job.link_opts,
+      file_hash_memo, tb_osha_keys, link_cc_ver_cache,
     )
-    let raw_bkey = sha256_hex(dsb.to_string())
     let tmp_uc_tag = if job_bin_cache_ok {
       ""
     } else {
@@ -3889,7 +3974,7 @@ fn drv_exec_test_jobs(
     let bkey_file = drv_linked_exe_path(qbe_target, bkey)
     let bin_path = if job_dedup {
       let dd = tb_dir + "/" + drv_tmp_path(".pion_uc", tmp_uc_tag)
-      let _ = fs_mkdir_p(world, dd)
+      fs_mkdir_p(world, dd)
       dedup_dirs.push(dd)
       drv_linked_exe_path(qbe_target, dd + "/" + bkey)
     } else {
@@ -4003,18 +4088,59 @@ fn drv_exec_test_jobs(
       if need_qbe && job.pre_chunks is None && ssa_path.length() == 0 && job.ssa.length() == 0 {
         // A `testmeta` HIT reuses the test object without its SSA: if the
         // object is gone there is nothing to compile, never an empty SSA.
-        drv_cleanup_test_job_temps(
-          world,
-          cache_dir,
-          all_temp_ssa,
-          meta_stages,
-          shared_chunk_ssas,
-          priv_chunk_ssas,
-          test_ssa_stage,
-          priv_chunk_dirs,
-          dedup_dirs,
-        )
+        cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
         return Err("test object of `" + job.label + "` (" + obj_path + ") is gone after its testmeta HIT; run the tests again")
+      }
+      let adopt_shared_chunks = fn(st : DrvUnitChunks) -> Int64 {
+        drv_cas_pin_add(pin, okey)
+        let keeps : Array[String] = [okey]
+        let mut added = 0L
+        let mut ci = 0
+        while ci < st.keys.length() {
+          drv_cas_pin_add(pin, st.keys[ci])
+          keeps.push(st.keys[ci])
+          ci = ci + 1
+        }
+        job_chunk_keep_keys[j] = keeps
+        ci = 0
+        while ci < st.ssas.length() {
+          shared_chunk_ssas.push(st.ssas[ci])
+          shared_chunk_objs.push(st.objs[ci])
+          shared_chunk_sizes.push(st.sizes[ci])
+          added = added + st.sizes[ci].to_int64()
+          ci = ci + 1
+        }
+        if trace_cas {
+          let n_tot = st.keys.length()
+          let n_miss = st.ssas.length()
+          io_eprintln(
+            world,
+            "[cas] test=" + job.label + " chunks=" + n_tot.to_string() +
+            " hit=" + (n_tot - n_miss).to_string() + " miss=" + n_miss.to_string() +
+            " okey=" + drv_prefix16(okey),
+          )
+        }
+        added
+      }
+      let chunk_hit_lists = fn(st : DrvUnitChunks) -> (Array[String], Array[String]) {
+        let staged_objs : Map[String, Bool] = Map::new()
+        let mut ci = 0
+        while ci < st.objs.length() {
+          staged_objs.set(st.objs[ci], true)
+          ci = ci + 1
+        }
+        let hit_keys : Array[String] = []
+        let hit_objs : Array[String] = []
+        ci = 0
+        while ci < st.keys.length() {
+          let co = cache_dir + "/obj/" + st.keys[ci] + ".o"
+          if !staged_objs.contains(co) {
+            hit_keys.push(st.keys[ci])
+            hit_objs.push(co)
+          }
+          ci = ci + 1
+        }
+        (hit_keys, hit_objs)
       }
       let mut is_chunked = false
       let mut chunk_keys_for_job : Array[String] = []
@@ -4025,67 +4151,15 @@ fn drv_exec_test_jobs(
       if need_qbe {
         match job.pre_chunks {
           Some(st) => {
-            let staged_objs : Map[String, Bool] = Map::new()
-            let mut ci = 0
-            while ci < st.objs.length() {
-              staged_objs.set(st.objs[ci], true)
-              ci = ci + 1
-            }
-            let hit_keys : Array[String] = []
-            let hit_objs : Array[String] = []
-            ci = 0
-            while ci < st.keys.length() {
-              let co = cache_dir + "/obj/" + st.keys[ci] + ".o"
-              if !staged_objs.contains(co) {
-                hit_keys.push(st.keys[ci])
-                hit_objs.push(co)
-              }
-              ci = ci + 1
-            }
+            let (hit_keys, hit_objs) = chunk_hit_lists(st)
             if hit_keys.length() > 0 &&
               !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
-              drv_cleanup_test_job_temps(
-                world, cache_dir, all_temp_ssa, meta_stages, shared_chunk_ssas,
-                priv_chunk_ssas, test_ssa_stage, priv_chunk_dirs, dedup_dirs,
-              )
+              cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
               return Err("grouped test chunk evicted before compile: " + job.label)
             }
             is_chunked = true
             chunk_keys_for_job = st.keys
-            drv_cas_pin_add(pin, okey)
-            let keeps : Array[String] = [okey]
-            ci = 0
-            while ci < st.keys.length() {
-              drv_cas_pin_add(pin, st.keys[ci])
-              keeps.push(st.keys[ci])
-              ci = ci + 1
-            }
-            job_chunk_keep_keys[j] = keeps
-            ci = 0
-            while ci < st.ssas.length() {
-              shared_chunk_ssas.push(st.ssas[ci])
-              shared_chunk_objs.push(st.objs[ci])
-              shared_chunk_sizes.push(st.sizes[ci])
-              ssa_sz_hint = ssa_sz_hint + st.sizes[ci].to_int64()
-              ci = ci + 1
-            }
-            if trace_cas {
-              let n_tot = st.keys.length()
-              let n_miss = st.ssas.length()
-              io_eprintln(
-                world,
-                "[cas] test=" +
-                job.label +
-                " chunks=" +
-                n_tot.to_string() +
-                " hit=" +
-                (n_tot - n_miss).to_string() +
-                " miss=" +
-                n_miss.to_string() +
-                " okey=" +
-                drv_prefix16(okey),
-              )
-            }
+            ssa_sz_hint = ssa_sz_hint + adopt_shared_chunks(st)
           }
           None => {
             let ssa_len_i64 = if job.ssa.length() > 0 {
@@ -4103,17 +4177,7 @@ fn drv_exec_test_jobs(
             match fs_read(world, ssa_path) {
               Ok(t) => t
               Err(e) => {
-                drv_cleanup_test_job_temps(
-                  world,
-                  cache_dir,
-                  all_temp_ssa,
-                  meta_stages,
-                  shared_chunk_ssas,
-                  priv_chunk_ssas,
-                  test_ssa_stage,
-                  priv_chunk_dirs,
-                  dedup_dirs,
-                )
+                cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
                 return Err("failed to read test ssa " + ssa_path + ": " + e)
               }
             }
@@ -4123,83 +4187,31 @@ fn drv_exec_test_jobs(
             if test_ssa_stage.dir.length() == 0 {
               test_ssa_stage = drv_open_temp_ssa_stage(world, cache_dir)
             }
-            let _ = fs_mkdir_p(world, cache_dir + "/obj")
+            fs_mkdir_p(world, cache_dir + "/obj")
             match drv_stage_unit_chunks(
-              world,
-              cache_dir,
-              chunk_fp,
-              prefix,
-              ssa_text,
-              true,
-              false,
-              stage_dir=test_ssa_stage.dir,
-              only_if_split=true,
-              bad_chunks=tb_bad_chunks,
-              sha_memo=file_hash_memo,
+              world, cache_dir, chunk_fp, prefix, ssa_text, true, false,
+              stage_dir=test_ssa_stage.dir, only_if_split=true,
+              bad_chunks=tb_bad_chunks, sha_memo=file_hash_memo,
               osha_updated_keys=tb_osha_keys,
             ) {
               Err(e) => {
-                drv_cleanup_test_job_temps(
-                  world,
-                  cache_dir,
-                  all_temp_ssa,
-                  meta_stages,
-                  shared_chunk_ssas,
-                  priv_chunk_ssas,
-                  test_ssa_stage,
-                  priv_chunk_dirs,
-                  dedup_dirs,
-                )
+                cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
                 return Err(e)
               }
               Ok(st0) =>
                 if st0.keys.length() > 1 {
                   let mut st = st0
-                  let staged_objs : Map[String, Bool] = Map::new()
-                  let mut ci = 0
-                  while ci < st.objs.length() {
-                    staged_objs.set(st.objs[ci], true)
-                    ci = ci + 1
-                  }
-                  let hit_keys : Array[String] = []
-                  let hit_objs : Array[String] = []
-                  ci = 0
-                  while ci < st.keys.length() {
-                    let co = cache_dir + "/obj/" + st.keys[ci] + ".o"
-                    if !staged_objs.contains(co) {
-                      hit_keys.push(st.keys[ci])
-                      hit_objs.push(co)
-                    }
-                    ci = ci + 1
-                  }
+                  let (hit_keys, hit_objs) = chunk_hit_lists(st)
                   if hit_keys.length() > 0 &&
                     !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
                     drv_remove_files(world, st.ssas, 0)
                     match drv_stage_unit_chunks(
-                      world,
-                      cache_dir,
-                      chunk_fp,
-                      prefix,
-                      ssa_text,
-                      true,
-                      true,
-                      stage_dir=test_ssa_stage.dir,
-                      only_if_split=true,
-                      sha_memo=file_hash_memo,
-                      osha_updated_keys=tb_osha_keys,
+                      world, cache_dir, chunk_fp, prefix, ssa_text, true, true,
+                      stage_dir=test_ssa_stage.dir, only_if_split=true,
+                      sha_memo=file_hash_memo, osha_updated_keys=tb_osha_keys,
                     ) {
                       Err(e) => {
-                        drv_cleanup_test_job_temps(
-                          world,
-                          cache_dir,
-                          all_temp_ssa,
-                          meta_stages,
-                          shared_chunk_ssas,
-                          priv_chunk_ssas,
-                          test_ssa_stage,
-                          priv_chunk_dirs,
-                          dedup_dirs,
-                        )
+                        cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
                         return Err(e)
                       }
                       Ok(again) => st = again
@@ -4207,39 +4219,8 @@ fn drv_exec_test_jobs(
                   }
                   is_chunked = true
                   chunk_keys_for_job = st.keys
-                  drv_cas_pin_add(pin, okey)
-                  let keeps : Array[String] = [okey]
-                  ci = 0
-                  while ci < st.keys.length() {
-                    drv_cas_pin_add(pin, st.keys[ci])
-                    keeps.push(st.keys[ci])
-                    ci = ci + 1
-                  }
-                  job_chunk_keep_keys[j] = keeps
-                  ci = 0
-                  while ci < st.ssas.length() {
-                    shared_chunk_ssas.push(st.ssas[ci])
-                    shared_chunk_objs.push(st.objs[ci])
-                    shared_chunk_sizes.push(st.sizes[ci])
-                    ci = ci + 1
-                  }
-                  if trace_cas {
-                    let n_tot = st.keys.length()
-                    let n_miss = st.ssas.length()
-                    io_eprintln(
-                      world,
-                      "[cas] test=" +
-                      job.label +
-                      " chunks=" +
-                      n_tot.to_string() +
-                      " hit=" +
-                      (n_tot - n_miss).to_string() +
-                      " miss=" +
-                      n_miss.to_string() +
-                      " okey=" +
-                      drv_prefix16(okey),
-                    )
-                  }
+                  adopt_shared_chunks(st)
+                  ()
                 } else {
                   drv_remove_files(world, st0.ssas, 0)
                 }
@@ -4253,34 +4234,14 @@ fn drv_exec_test_jobs(
                 match drv_cas_pin_priv_obj_dir(world, pin) {
                   Ok(d) => d
                   Err(e) => {
-                    drv_cleanup_test_job_temps(
-                      world,
-                      cache_dir,
-                      all_temp_ssa,
-                      meta_stages,
-                      shared_chunk_ssas,
-                      priv_chunk_ssas,
-                      test_ssa_stage,
-                      priv_chunk_dirs,
-                      dedup_dirs,
-                    )
+                    cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
                     return Err(e)
                   }
                 }
               }
               let pdir = priv_base + "/" + drv_tmp_path(".pion_uc", drv_tmp_tag(world, okey + "_" + j.to_string()))
               if !fs_mkdir_p(world, pdir) {
-                drv_cleanup_test_job_temps(
-                  world,
-                  cache_dir,
-                  all_temp_ssa,
-                  meta_stages,
-                  shared_chunk_ssas,
-                  priv_chunk_ssas,
-                  test_ssa_stage,
-                  priv_chunk_dirs,
-                  dedup_dirs,
-                )
+                cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
                 return Err("failed to create private test chunk dir: " + pdir)
               }
               priv_chunk_dirs.push(pdir)
@@ -4291,18 +4252,8 @@ fn drv_exec_test_jobs(
                 let sp = pdir + "/c" + c.to_string() + ".ssa"
                 match fs_write(world, sp, text) {
                   Err(_) => {
-                    let _ = fs_remove(world, sp)
-                    drv_cleanup_test_job_temps(
-                      world,
-                      cache_dir,
-                      all_temp_ssa,
-                      meta_stages,
-                      shared_chunk_ssas,
-                      priv_chunk_ssas,
-                      test_ssa_stage,
-                      priv_chunk_dirs,
-                      dedup_dirs,
-                    )
+                    fs_remove(world, sp)
+                    cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
                     return Err("failed to write private test chunk ssa: " + sp)
                   }
                   Ok(_) => ()
@@ -4333,17 +4284,7 @@ fn drv_exec_test_jobs(
         if ssa_path.length() == 0 {
           ssa_path = drv_tmp_path(tb_dir + "/" + okey + ".ssa", drv_tmp_tag(world, okey + "_" + j.to_string()))
           if !drv_write_cas_text_atomic(world, ssa_path, job.ssa) {
-            drv_cleanup_test_job_temps(
-              world,
-              cache_dir,
-              all_temp_ssa,
-              meta_stages,
-              shared_chunk_ssas,
-              priv_chunk_ssas,
-              test_ssa_stage,
-              priv_chunk_dirs,
-              dedup_dirs,
-            )
+            cleanup_temps(shared_chunk_ssas, priv_chunk_ssas, test_ssa_stage)
             return Err("failed to write test ssa: " + ssa_path)
           }
           all_temp_ssa.push(ssa_path)
@@ -4429,7 +4370,7 @@ fn drv_exec_test_jobs(
       if !use_priv_tb && job.test_src_key.length() > 0 {
         drv_cas_pin_add(pin, "testmeta:" + job.test_src_key + ".tsv")
         let tm_dir = cache_dir + "/testmeta"
-        let _ = fs_mkdir_p(world, tm_dir)
+        fs_mkdir_p(world, tm_dir)
         let final_p = tm_dir + "/" + job.test_src_key + ".tsv"
         let stage_p = drv_tmp_path(final_p, drv_tmp_tag(world, job.test_src_key + "_" + j.to_string()))
         if drv_write_cas_text_atomic(world, stage_p, drv_testmeta_format(job.test_src_key, okey, job.names, job.files, absents=job.absents)) {
@@ -4621,137 +4562,67 @@ fn drv_exec_test_jobs(
     if slot_dir.length() > 0 {
       let _ = fs_mkdir_p(world, slot_dir)
     }
-    if pending_chunk_builds.length() > 0 && !pipe {
-      if shared_chunk_ssas.length() > 0 {
-        let qbe_err = if direct_obj {
-          match drv_compile_chunk_jobs_slotted(
-            world,
-            qbe_bin,
-            qbe_target,
-            qbe_macos_ver,
-            qbe_seh,
-            shared_chunk_ssas,
-            shared_chunk_sizes,
-            nw_max,
-            true,
-            slot_dir,
-            slot_max,
-            quiet=as_json,
-          ) {
-            Err(msg) => msg
-            Ok(c) =>
+    let compile_chunks_pool = fn(
+      ssas : Array[String], objs : Array[String], sizes : Array[Int], publish : Bool,
+    ) -> Result[Array[String], String] {
+      if direct_obj {
+        match drv_compile_chunk_jobs_slotted(
+          world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh,
+          ssas, sizes, nw_max, publish, slot_dir, slot_max, quiet=as_json,
+        ) {
+          Err(msg) => Err(msg)
+          Ok(c) =>
+            if publish {
               match drv_publish_unit_objs_pinned(
-                world,
-                c.tmps,
-                shared_chunk_objs,
-                pin=Some(pin),
-                sha_memo=Some(file_hash_memo),
-                priv_objs_out=Some(shared_priv_objs),
-                pre_sizes=Some(c.sizes),
-                pre_shas=Some(c.shas),
+                world, c.tmps, objs, pin=Some(pin), sha_memo=Some(file_hash_memo),
+                priv_objs_out=Some(shared_priv_objs), pre_sizes=Some(c.sizes), pre_shas=Some(c.shas),
               ) {
-                Ok(_) => ""
-                Err(e) => e
+                Ok(_) => Ok([])
+                Err(e) => Err(e)
               }
-          }
-        } else {
-          let res = drv_compile_missed_asm_pool_slotted(
-            world,
-            qbe_bin,
-            qbe_target,
-            apple_tools,
-            cc1as_triple,
-            "",
-            shared_chunk_ssas,
-            shared_chunk_objs,
-            nw_max,
-            as_json,
-            slot_dir,
-            slot_max,
-            pin=Some(pin),
-            sha_memo=Some(file_hash_memo),
-            priv_objs_out=Some(shared_priv_objs),
-          )
-          drv_remove_files(world, shared_chunk_ssas, 0)
-          match res {
-            Err(e) => e
-            Ok(_) => ""
-          }
-        }
-        drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
-        test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
-        if qbe_err != "" {
-          drv_cleanup_test_job_temps(
-            world,
-            cache_dir,
-            all_temp_ssa,
-            meta_stages,
-            [],
-            priv_chunk_ssas,
-            test_ssa_stage,
-            priv_chunk_dirs,
-            dedup_dirs,
-          )
-          return Err(chunk_err_text(qbe_err))
+            } else {
+              Ok(c.tmps)
+            }
         }
       } else {
-        drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
-        test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+        let res = if publish {
+          drv_compile_missed_asm_pool_slotted(
+            world, qbe_bin, qbe_target, apple_tools, cc1as_triple, "",
+            ssas, objs, nw_max, as_json, slot_dir, slot_max,
+            pin=Some(pin), sha_memo=Some(file_hash_memo), priv_objs_out=Some(shared_priv_objs),
+          )
+        } else {
+          drv_compile_missed_asm_pool_slotted(
+            world, qbe_bin, qbe_target, apple_tools, cc1as_triple, "",
+            ssas, objs, nw_max, as_json, slot_dir, slot_max,
+          )
+        }
+        drv_remove_files(world, ssas, 0)
+        match res {
+          Err(e) => Err(e)
+          Ok(_) => Ok(if publish { [] } else { objs })
+        }
+      }
+    }
+    if pending_chunk_builds.length() > 0 && !pipe {
+      let mut qbe_err = ""
+      if shared_chunk_ssas.length() > 0 {
+        match compile_chunks_pool(shared_chunk_ssas, shared_chunk_objs, shared_chunk_sizes, true) {
+          Err(e) => qbe_err = e
+          Ok(_) => ()
+        }
+      }
+      drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
+      test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+      if qbe_err != "" {
+        cleanup_temps([], priv_chunk_ssas, test_ssa_stage)
+        return Err(chunk_err_text(qbe_err))
       }
       let mut priv_compiled_objs : Array[String] = []
       if priv_chunk_ssas.length() > 0 {
-        let priv_res : Result[Array[String], String] = if direct_obj {
-          match drv_compile_chunk_jobs_slotted(
-            world,
-            qbe_bin,
-            qbe_target,
-            qbe_macos_ver,
-            qbe_seh,
-            priv_chunk_ssas,
-            priv_chunk_sizes,
-            nw_max,
-            false,
-            slot_dir,
-            slot_max,
-            quiet=as_json,
-          ) {
-            Err(e) => Err(e)
-            Ok(c) => Ok(c.tmps)
-          }
-        } else {
-          let r = drv_compile_missed_asm_pool_slotted(
-            world,
-            qbe_bin,
-            qbe_target,
-            apple_tools,
-            cc1as_triple,
-            "",
-            priv_chunk_ssas,
-            priv_chunk_objs,
-            nw_max,
-            as_json,
-            slot_dir,
-            slot_max,
-          )
-          drv_remove_files(world, priv_chunk_ssas, 0)
-          match r {
-            Err(e) => Err(e)
-            Ok(_) => Ok(priv_chunk_objs)
-          }
-        }
-        match priv_res {
+        match compile_chunks_pool(priv_chunk_ssas, priv_chunk_objs, priv_chunk_sizes, false) {
           Err(e) => {
-            drv_cleanup_test_job_temps(
-              world,
-              cache_dir,
-              all_temp_ssa,
-              meta_stages,
-              [],
-              [],
-              test_ssa_stage,
-              priv_chunk_dirs,
-              dedup_dirs,
-            )
+            cleanup_temps([], [], test_ssa_stage)
             return Err(chunk_err_text(e))
           }
           Ok(po) => priv_compiled_objs = po
@@ -5071,7 +4942,7 @@ fn drv_exec_test_jobs(
               Ok(true) => {
                 let mut meta_renamed = false
                 if lk >= 0L && f.length() > 20 && f[19] != "-" {
-                  let _ = fs_rename(world, f[19], f[20])
+                  fs_rename(world, f[19], f[20])
                   meta_renamed = true
                 }
                 if lk >= 0L {
@@ -5100,7 +4971,7 @@ fn drv_exec_test_jobs(
               if try_build_line(deferred[di], false) {
                 let last = deferred.length() - 1
                 deferred[di] = deferred[last]
-                let _ = deferred.pop()
+                deferred.pop()
                 progressed = true
               } else {
                 di = di + 1
@@ -5145,7 +5016,7 @@ fn drv_exec_test_jobs(
             if !drain_deferred_nb() {
               let last = deferred.length() - 1
               let item = deferred[last]
-              let _ = deferred.pop()
+              deferred.pop()
               let _ = try_build_line(item, true)
             }
           }
@@ -5338,7 +5209,7 @@ fn drv_exec_test_jobs(
                       Ok(Some(dedup_path)) => {
                         let (_, fin_base) = drv_split_dir_base(world, dedup_path)
                         if fin_base.length() == 0 {
-                          let _ = fs_remove(world, priv_bin)
+                          fs_remove(world, priv_bin)
                           let _ = err_ch.send(
                             orig_bi.to_string() + "\tfailed to publish executable test binary: " + dedup_path,
                           )
@@ -5351,13 +5222,13 @@ fn drv_exec_test_jobs(
                         }
                       }
                       Ok(None) => {
-                        let _ = fs_remove(world, priv_bin)
+                        fs_remove(world, priv_bin)
                         let _ = err_ch.send(
                           orig_bi.to_string() + "\tfailed to publish executable test binary: " + priv_bin,
                         )
                       }
                       Err(e) => {
-                        let _ = fs_remove(world, priv_bin)
+                        fs_remove(world, priv_bin)
                         let _ = err_ch.send(orig_bi.to_string() + "\t" + e)
                       }
                     }
@@ -5384,17 +5255,7 @@ fn drv_exec_test_jobs(
           let _ = fs_remove(world, bins[ddj])
         }
       }
-      drv_cleanup_test_job_temps(
-        world,
-        cache_dir,
-        all_temp_ssa,
-        meta_stages,
-        [],
-        [],
-        test_ssa_stage,
-        priv_chunk_dirs,
-        dedup_dirs,
-      )
+      cleanup_temps([], [], test_ssa_stage)
       return Err(chunk_err_text(chunk_err))
     }
     err_ch.close()
@@ -5402,86 +5263,20 @@ fn drv_exec_test_jobs(
     run_res_ch.close()
     while true {
       match first_ch.recv() {
-        Some(msg) => {
-          let rf = drv_split_char(msg, 9)
-          if rf.length() >= 5 {
-            overlapped_run_units = overlapped_run_units + 1
-            let ji = drv_msg_idx(rf[0] + "\t")
-            let ui = drv_msg_idx(rf[1] + "\t")
-            let is_b = rf[2] == "1"
-            let raw_rc = drv_msg_idx(rf[3] + "\t")
-            let rc = if raw_rc >= 0 { raw_rc } else { 1 }
-            let dcsv = rf[4]
-            if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
-              let ugis = all_units[ji][ui].gis
-              if !is_b && ugis.length() == 1 {
-                child_outputs[ugis[0]] = drv_nth_tab_tail(msg, 5)
-              }
-              drv_record_test_unit_rc(
-                rcs,
-                durs_us,
-                batch_crashed_prior,
-                batch_fail_kind,
-                batch_prior_gis,
-                batch_err,
-                cont_batches,
-                ji,
-                ugis,
-                is_b,
-                false,
-                rc,
-                dcsv,
-                drv_nth_tab_tail(msg, 5),
-              )
-            }
-          }
-        }
+        Some(msg) => if record_unit_msg(msg) { overlapped_run_units = overlapped_run_units + 1 }
         None => break
       }
     }
     while true {
       match run_res_ch.recv() {
-        Some(msg) => {
-          let rf = drv_split_char(msg, 9)
-          if rf.length() >= 5 {
-            pooled_run_units = pooled_run_units + 1
-            let ji = drv_msg_idx(rf[0] + "\t")
-            let ui = drv_msg_idx(rf[1] + "\t")
-            let is_b = rf[2] == "1"
-            let raw_rc = drv_msg_idx(rf[3] + "\t")
-            let rc = if raw_rc >= 0 { raw_rc } else { 1 }
-            let dcsv = rf[4]
-            if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
-              let ugis = all_units[ji][ui].gis
-              if !is_b && ugis.length() == 1 {
-                child_outputs[ugis[0]] = drv_nth_tab_tail(msg, 5)
-              }
-              drv_record_test_unit_rc(
-                rcs,
-                durs_us,
-                batch_crashed_prior,
-                batch_fail_kind,
-                batch_prior_gis,
-                batch_err,
-                cont_batches,
-                ji,
-                ugis,
-                is_b,
-                false,
-                rc,
-                dcsv,
-                drv_nth_tab_tail(msg, 5),
-              )
-            }
-          }
-        }
+        Some(msg) => if record_unit_msg(msg) { pooled_run_units = pooled_run_units + 1 }
         None => break
       }
     }
     drv_remove_temp_files(world, all_temp_ssa)
     let mut pdi_end = 0
     while pdi_end < priv_chunk_dirs.length() {
-      let _ = drv_remove_tree_nofollow(world, priv_chunk_dirs[pdi_end])
+      drv_remove_tree_nofollow(world, priv_chunk_dirs[pdi_end])
       pdi_end = pdi_end + 1
     }
     let build_errs : Array[String] = []
@@ -5540,7 +5335,7 @@ fn drv_exec_test_jobs(
       let mut ei = 0
       while ei < nb {
         if build_errs[ei].length() > 0 {
-          let _ = drv_test_fail(world, false, build_errs[ei])
+          drv_test_fail(world, false, build_errs[ei])
           let fj = build_job_idx[ei]
           if fj >= 0 && fj < build_failed.length() {
             build_failed[fj] = true
@@ -5589,7 +5384,7 @@ fn drv_exec_test_jobs(
                 }
                 return Err(err_msg)
               }
-              let _ = drv_test_fail(world, false, err_msg)
+              drv_test_fail(world, false, err_msg)
               build_failed[dj] = true
               had_build_err = true
             }
@@ -5880,22 +5675,7 @@ fn drv_exec_test_jobs(
         if !is_b && ugis.length() == 1 {
           child_outputs[ugis[0]] = out
         }
-        drv_record_test_unit_rc(
-          rcs,
-          durs_us,
-          batch_crashed_prior,
-          batch_fail_kind,
-          batch_prior_gis,
-          batch_err,
-          cont_batches,
-          ji,
-          ugis,
-          is_b,
-          false,
-          rc,
-          dcsv,
-          out,
-        )
+        record_unit(cont_batches, ji, ugis, is_b, false, rc, dcsv, out)
         if run_nw <= 1 {
           // Complete this unit's continuation batches and isolated fallbacks
           // before starting the next CLI target so serial execution order
@@ -5910,22 +5690,7 @@ fn drv_exec_test_jobs(
               let c_args = drv_test_gis_args_usep(job, jgi, cb.gis, usep)
               let (crc, cerr, cdcsv) = drv_run_native_unit(world, bins[cb.job_idx], c_args, true, as_json, job_env[cb.job_idx], events, cb.job_idx.to_string(), "continue", timings=timings)
               n_bisects = n_bisects + 1
-              drv_record_test_unit_rc(
-                rcs,
-                durs_us,
-                batch_crashed_prior,
-                batch_fail_kind,
-                batch_prior_gis,
-                batch_err,
-                next_cont,
-                cb.job_idx,
-                cb.gis,
-                true,
-                true,
-                crc,
-                cdcsv,
-                cerr,
-              )
+              record_unit(next_cont, cb.job_idx, cb.gis, true, true, crc, cdcsv, cerr)
               pi = pi + 1
             }
             cont_batches = next_cont
@@ -5983,39 +5748,7 @@ fn drv_exec_test_jobs(
     res_ch.close()
     while true {
       match res_ch.recv() {
-        Some(msg) => {
-          let rf = drv_split_char(msg, 9)
-          if rf.length() >= 5 {
-            let ji = drv_msg_idx(rf[0] + "\t")
-            let ui = drv_msg_idx(rf[1] + "\t")
-            let is_b = rf[2] == "1"
-            let raw_rc = drv_msg_idx(rf[3] + "\t")
-            let rc = if raw_rc >= 0 { raw_rc } else { 1 }
-            let dcsv = rf[4]
-            if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
-              let ugis = all_units[ji][ui].gis
-              if !is_b && ugis.length() == 1 {
-                child_outputs[ugis[0]] = drv_nth_tab_tail(msg, 5)
-              }
-              drv_record_test_unit_rc(
-                rcs,
-                durs_us,
-                batch_crashed_prior,
-                batch_fail_kind,
-                batch_prior_gis,
-                batch_err,
-                cont_batches,
-                ji,
-                ugis,
-                is_b,
-                false,
-                rc,
-                dcsv,
-                drv_nth_tab_tail(msg, 5),
-              )
-            }
-          }
-        }
+        Some(msg) => { record_unit_msg(msg) }
         None => break
       }
     }
@@ -6106,22 +5839,7 @@ fn drv_exec_test_jobs(
     pi = 0
     while pi < cont_batches.length() {
       let cb = cont_batches[pi]
-      drv_record_test_unit_rc(
-        rcs,
-        durs_us,
-        batch_crashed_prior,
-        batch_fail_kind,
-        batch_prior_gis,
-        batch_err,
-        next_cont,
-        cb.job_idx,
-        cb.gis,
-        true,
-        true,
-        sub_rcs[pi],
-        sub_durs[pi],
-        sub_errs[pi],
-      )
+      record_unit(next_cont, cb.job_idx, cb.gis, true, true, sub_rcs[pi], sub_durs[pi], sub_errs[pi])
       pi = pi + 1
     }
     cont_batches = next_cont
@@ -6452,7 +6170,7 @@ fn drv_exec_test_jobs(
       }
     })
   }
-  let _ = emit_done_before(jobs_list.length() + 1, done_k)
+  emit_done_before(jobs_list.length() + 1, done_k)
   if !use_priv_tb {
     drv_testres_write_passes(world, cache_dir, tr_new_keys)
     let hit_keys : Array[String] = []
@@ -7010,7 +6728,7 @@ fn drv_test_check_prod_cached(
     return ([], [])
   }
   let save_pass = fn() -> Unit {
-    let _ = fs_mkdir_p(world, cache_dir + "/testmeta")
+    fs_mkdir_p(world, cache_dir + "/testmeta")
     if drv_write_cas_text_atomic(world, pchk_path, "PRODCHK OK\n") {
       let nk : Array[String] = []
       let ns : Array[Int64] = []
@@ -7052,7 +6770,7 @@ fn drv_test_check_prod_cached(
   let abs = sig_absent_keys(p_cr.tc)
   if abs.length() == 0 && p_kept.lines.length() > 0 && p_stub is Ok(stub) && stub != "" && p_res.digest == p_embed.digest {
     let p_tsk = sha256_hex("prodchksig-v1|" + pchk_key)
-    let _ = fs_mkdir_p(world, cache_dir + "/sig")
+    fs_mkdir_p(world, cache_dir + "/sig")
     let (s_ok, t_ok) = drv_publish_sig_stub(world, k0, p_tsk, p_cr.tc.embed_reqs.length() > 0, cache_dir + "/sig/" + p_tsk + ".pionsig", emit_pionsig_tc(p_cr.pkg, p_cr.tc), cache_dir + "/sig/" + p_tsk + ".pionstub", Some(stub))
     if s_ok && t_ok {
       let groups = qbe_pkg_groups(p_cr.pkg, p_cr.tc, release, qbe_target, p_res.table, hash=drv_sha256_str, rest=p_kept.rest)
@@ -7063,7 +6781,7 @@ fn drv_test_check_prod_cached(
       drv_cas_pin_add(pin, p_tsk)
       drv_ws_record_unique_key(world, cache_dir, p_tsk, seen, nk, ns)
       pkg_rec_save(world, cache_dir, pin, pkg_rec_text(p_rec_fp, pnode, units, p_kept), p_tsk, nk, ns)
-      let _ = fs_mkdir_p(world, cache_dir + "/testmeta")
+      fs_mkdir_p(world, cache_dir + "/testmeta")
       if drv_write_cas_text_atomic(world, pchk_path, "PRODCHK OK\n") {
         drv_cas_pin_add(pin, "testmeta:" + pchk_file)
         drv_ws_record_unique_key(world, cache_dir, "testmeta:" + pchk_file, seen, nk, ns)
@@ -7166,9 +6884,9 @@ fn drv_build_needed_objects(
     })
   }
   let cache_dir = drv_resolve_cache_dir(world)
-  let _ = fs_mkdir_p(world, cache_dir + "/sig")
-  let _ = fs_mkdir_p(world, cache_dir + "/ssa")
-  let _ = fs_mkdir_p(world, cache_dir + "/obj")
+  fs_mkdir_p(world, cache_dir + "/sig")
+  fs_mkdir_p(world, cache_dir + "/ssa")
+  fs_mkdir_p(world, cache_dir + "/obj")
   let qbe_target = if active_target != "" {
     active_target
   } else {
@@ -7823,16 +7541,17 @@ fn drv_parse_nonneg_decimal(s : String) -> Int {
 ///|
 extern "C" fn c_fs_rmdir(path : Ptr) -> Int = "pion_fs_rmdir"
 
-///|
-/// Single `lstat` (never follows symlinks): returns `Some(size)` iff `path` is
-/// a regular file (`kind == "file"`) with positive byte size (`size > 0L`).
-fn drv_lstat_regular_size(world : World, path : String) -> Option[Int64] {
+fn drv_lstat_regular_size_ex(world : World, path : String, allow_empty : Bool) -> Option[Int64] {
   match fs_lstat(world, path) {
     Ok(info) => {
       let parts = drv_split_char(info, 124)
       if parts.length() >= 2 && parts[0] == "file" {
-        let sz = drv_parse_pos_int64(parts[1], 0L)
-        if sz > 0L {
+        let sz = if allow_empty {
+          drv_parse_nonneg_int64(parts[1], -1L)
+        } else {
+          drv_parse_pos_int64(parts[1], 0L)
+        }
+        if (allow_empty && sz >= 0L) || (!allow_empty && sz > 0L) {
           Some(sz)
         } else {
           None
@@ -7846,23 +7565,15 @@ fn drv_lstat_regular_size(world : World, path : String) -> Option[Int64] {
 }
 
 ///|
+/// Single `lstat` (never follows symlinks): returns `Some(size)` iff `path` is
+/// a regular file (`kind == "file"`) with positive byte size (`size > 0L`).
+fn drv_lstat_regular_size(world : World, path : String) -> Option[Int64] {
+  drv_lstat_regular_size_ex(world, path, false)
+}
+
+///|
 fn drv_lstat_regular_size_allow_empty(world : World, path : String) -> Option[Int64] {
-  match fs_lstat(world, path) {
-    Ok(info) => {
-      let parts = drv_split_char(info, 124)
-      if parts.length() >= 2 && parts[0] == "file" {
-        let sz = drv_parse_nonneg_int64(parts[1], -1L)
-        if sz >= 0L {
-          Some(sz)
-        } else {
-          None
-        }
-      } else {
-        None
-      }
-    }
-    Err(_) => None
-  }
+  drv_lstat_regular_size_ex(world, path, true)
 }
 
 ///|
@@ -8603,11 +8314,30 @@ fn drv_plan_test_c_sources(
       si = si + 1
     }
   }
+  let queue_cstub_group = fn(
+    node : PkgNodeInput,
+    slot : Int,
+    is_test : Bool,
+    sources : Array[String],
+    uflags : Array[String],
+    uhas_opt : Bool,
+    eff_rel : Bool,
+    has_override : Bool,
+    out_objs : Array[String],
+    out_keys : Array[String],
+  ) -> Result[Bool, String] {
+    drv_cstub_queue_group(
+      world, node, slot, is_test, sources, uflags, uhas_opt, base_cc_flags,
+      qbe_target, eff_rel, cc_bin, cxx_bin, rt_lib, has_override, rt_inc_dirs,
+      sys_env_fp, cache_dir, trace_cas, file_hash_memo, cc_ver_cache, absent_memo,
+      pin, out_objs, out_keys, misses, seen_miss_base, bf_pkg, bf_slot, bf_miss,
+      bf_is_test, out_consumed,
+    )
+  }
   k = 0
   while k < n {
     if need_cstub[k] {
       let node = nodes[topo_order[k]]
-      let plat = drv_ws_node_plat_link(node, os)
       let base_c_sources = drv_ws_node_c_sources(node, os, qbe_target)
       let plat_test = drv_ws_node_plat_test_link(node, os)
       let test_c_sources : Array[String] = []
@@ -8644,7 +8374,7 @@ fn drv_plan_test_c_sources(
       }
       if base_c_sources.length() > 0 || test_c_sources.length() > 0 {
         if !made_obj_dir {
-          let _ = fs_mkdir_p(world, cache_dir + "/obj")
+          fs_mkdir_p(world, cache_dir + "/obj")
           made_obj_dir = true
         }
         let user_cc_flags : Array[String] = []
@@ -8656,38 +8386,10 @@ fn drv_plan_test_c_sources(
           // another selected package's test closure, or external) use release
           // defaults so build/run/test share the same CAS key; standalone tested
           // local packages keep dev defaults.
-          match drv_cstub_queue_group(
-            world,
-            node,
-            k,
-            false,
-            base_c_sources,
-            user_cc_flags,
-            user_has_opt,
-            base_cc_flags,
-            qbe_target,
+          match queue_cstub_group(
+            node, k, false, base_c_sources, user_cc_flags, user_has_opt,
             drv_cstub_eff_release(release, !need_test_cstub[k] || has_consumer[k] || drv_cstub_is_ext_dep(node)),
-            cc_bin,
-            cxx_bin,
-            rt_lib,
-            false,
-            rt_inc_dirs,
-            sys_env_fp,
-            cache_dir,
-            trace_cas,
-            file_hash_memo,
-            cc_ver_cache,
-            absent_memo,
-            pin,
-            cstub_objs,
-            cstub_keys,
-            misses,
-            seen_miss_base,
-            bf_pkg,
-            bf_slot,
-            bf_miss,
-            bf_is_test,
-            out_consumed,
+            false, cstub_objs, cstub_keys,
           ) {
             Err(e) => return Err(e)
             Ok(any_cxx) => {
@@ -8722,38 +8424,9 @@ fn drv_plan_test_c_sources(
           }
           let tcstub_objs : Array[String] = []
           let tcstub_keys : Array[String] = []
-          match drv_cstub_queue_group(
-            world,
-            node,
-            k,
-            true,
-            test_c_sources,
-            user_cc_flags,
-            user_has_opt,
-            base_cc_flags,
-            qbe_target,
-            release,
-            cc_bin,
-            cxx_bin,
-            rt_lib,
-            false,
-            rt_inc_dirs,
-            sys_env_fp,
-            cache_dir,
-            trace_cas,
-            file_hash_memo,
-            cc_ver_cache,
-            absent_memo,
-            pin,
-            tcstub_objs,
-            tcstub_keys,
-            misses,
-            seen_miss_base,
-            bf_pkg,
-            bf_slot,
-            bf_miss,
-            bf_is_test,
-            out_consumed,
+          match queue_cstub_group(
+            node, k, true, test_c_sources, user_cc_flags, user_has_opt,
+            release, false, tcstub_objs, tcstub_keys,
           ) {
             Err(e) => return Err(e)
             Ok(any_cxx) => {
@@ -8783,7 +8456,7 @@ fn drv_plan_test_c_sources(
       Some(s) => s
       None => {
         if !made_obj_dir {
-          let _ = fs_mkdir_p(world, cache_dir + "/obj")
+          fs_mkdir_p(world, cache_dir + "/obj")
           made_obj_dir = true
         }
         let s = pkg_cstub_objs.length()
@@ -8793,38 +8466,10 @@ fn drv_plan_test_c_sources(
         let vobjs : Array[String] = []
         let vkeys : Array[String] = []
         // Dependency variant (`tu != tk`): share release defaults across dev and --release.
-        match drv_cstub_queue_group(
-          world,
-          node,
-          s,
-          false,
-          drv_ws_node_c_sources(node, os, qbe_target),
-          vflags,
-          vhas_opt,
-          base_cc_flags,
-          qbe_target,
-          drv_cstub_eff_release(release, true),
-          cc_bin,
-          cxx_bin,
-          rt_lib,
-          dj_flags[di].length() > 0,
-          rt_inc_dirs,
-          sys_env_fp,
-          cache_dir,
-          trace_cas,
-          file_hash_memo,
-          cc_ver_cache,
-          absent_memo,
-          pin,
-          vobjs,
-          vkeys,
-          misses,
-          seen_miss_base,
-          bf_pkg,
-          bf_slot,
-          bf_miss,
-          bf_is_test,
-          out_consumed,
+        match queue_cstub_group(
+          node, s, false, drv_ws_node_c_sources(node, os, qbe_target), vflags,
+          vhas_opt, drv_cstub_eff_release(release, true),
+          dj_flags[di].length() > 0, vobjs, vkeys,
         ) {
           Err(e) => return Err(e)
           Ok(any_cxx) => {
@@ -9170,7 +8815,7 @@ fn drv_test_cstub_collect(world : World, plan : DrvWsCstubPlan, rcs : Array[Int]
   if quiet {
     mi = 0
     while mi < nm {
-      let _ = fs_remove(world, drv_ws_cstub_out_path(plan.stage_dir, mi))
+      fs_remove(world, drv_ws_cstub_out_path(plan.stage_dir, mi))
       mi = mi + 1
     }
   } else {
@@ -9527,7 +9172,7 @@ fn drv_exec_wasm_test_units(
   } else {
     cache_dir + "/testbin"
   }
-  let _ = fs_mkdir_p(world, tb_dir)
+  fs_mkdir_p(world, tb_dir)
   let wasm_fp = drv_compute_self_fp(world, "wasm32-test-v1")
   let ksb = StringBuilder()
   ksb.write_string(wasm_fp)
@@ -9557,7 +9202,7 @@ fn drv_exec_wasm_test_units(
     let tmp_path = drv_tmp_path(wasm_path, drv_tmp_tag(world, wkey))
     match fs_write_bytes(world, tmp_path, wasm_bytes) {
       Err(e) => {
-        let _ = fs_remove(world, tmp_path)
+        fs_remove(world, tmp_path)
         return Err("failed to write wasm test module " + tmp_path + ": " + e)
       }
       Ok(_) => ()
@@ -9573,7 +9218,7 @@ fn drv_exec_wasm_test_units(
       )
     } else {
       if no_run && out_bin_arg.length() == 0 {
-        let _ = fs_remove(world, tmp_path)
+        fs_remove(world, tmp_path)
         return Err("failed to publish wasm test module to CAS: " + wasm_path)
       }
       pin.temp_files.push(tmp_path)
@@ -10815,105 +10460,52 @@ fn drv_prepare_ws_tests_loaded(
         )
       }
   }
+  let flush_cstub_keys = fn() -> Unit {
+    if cstub_new_keys.length() > 0 {
+      drv_cas_record_batch_and_evict_pinned(world, cache_dir, cstub_new_keys, cstub_new_sizes, pin)
+    }
+  }
   match cstub_res {
     Err(msg) => {
-      if cstub_new_keys.length() > 0 {
-        drv_cas_record_batch_and_evict_pinned(
-          world,
-          cache_dir,
-          cstub_new_keys,
-          cstub_new_sizes,
-          pin,
-        )
-      }
+      flush_cstub_keys()
       return Err(msg)
     }
     Ok(_) => ()
   }
+  let compile_rc_group = fn(node : PkgNodeInput, is_test : Bool) -> Result[Array[String], String] {
+    let objs : Array[String] = []
+    let keys : Array[String] = []
+    match drv_compile_pkg_rc_sources(
+      world, node, qbe_target, cache_dir, trace, file_hash_memo,
+      objs, keys, cstub_new_keys, cstub_new_sizes, pin, as_json, is_test,
+      out_input_paths, out_inputs_incomplete,
+    ) {
+      Err(msg) => {
+        flush_cstub_keys()
+        Err(msg)
+      }
+      Ok(_) => Ok(objs)
+    }
+  }
   k = 0
   while k < n {
     if need_cstub[k] {
-      let rc_objs : Array[String] = []
-      let rc_keys : Array[String] = []
-      match drv_compile_pkg_rc_sources(
-        world,
-        nodes[topo_order[k]],
-        qbe_target,
-        cache_dir,
-        trace,
-        file_hash_memo,
-        rc_objs,
-        rc_keys,
-        cstub_new_keys,
-        cstub_new_sizes,
-        pin,
-        as_json,
-        false,
-        out_input_paths,
-        out_inputs_incomplete,
-      ) {
-        Err(msg) => {
-          if cstub_new_keys.length() > 0 {
-            drv_cas_record_batch_and_evict_pinned(
-              world,
-              cache_dir,
-              cstub_new_keys,
-              cstub_new_sizes,
-              pin,
-            )
-          }
-          return Err(msg)
-        }
-        Ok(_) => pkg_rc_objs[k] = rc_objs
+      let node = nodes[topo_order[k]]
+      match compile_rc_group(node, false) {
+        Err(msg) => return Err(msg)
+        Ok(rc_objs) => pkg_rc_objs[k] = rc_objs
       }
       if is_selected[k] {
-        let trc_objs : Array[String] = []
-        let trc_keys : Array[String] = []
-        match drv_compile_pkg_rc_sources(
-          world,
-          nodes[topo_order[k]],
-          qbe_target,
-          cache_dir,
-          trace,
-          file_hash_memo,
-          trc_objs,
-          trc_keys,
-          cstub_new_keys,
-          cstub_new_sizes,
-          pin,
-          as_json,
-          true,
-          out_input_paths,
-          out_inputs_incomplete,
-        ) {
-          Err(msg) => {
-            if cstub_new_keys.length() > 0 {
-              drv_cas_record_batch_and_evict_pinned(
-                world,
-                cache_dir,
-                cstub_new_keys,
-                cstub_new_sizes,
-                pin,
-              )
-            }
-            return Err(msg)
-          }
-          Ok(_) => pkg_test_rc_objs[k] = trc_objs
+        match compile_rc_group(node, true) {
+          Err(msg) => return Err(msg)
+          Ok(trc_objs) => pkg_test_rc_objs[k] = trc_objs
         }
       }
     }
     k = k + 1
   }
-  let _ = drv_cas_pin_flush(world, pin)
-  if cstub_new_keys.length() > 0 {
-    drv_cas_record_batch_and_evict_pinned(
-      world,
-      cache_dir,
-      cstub_new_keys,
-      cstub_new_sizes,
-      pin,
-    )
-  }
+  drv_cas_pin_flush(world, pin)
+  flush_cstub_keys()
   let t_diag_tmkey0 = if diag_on { clock_monotonic_us() / 1000L } else { 0L }
   if diag_on {
     out_diag_ms[1] = out_diag_ms[1] + (t_diag_tmkey0 - t_diag_cfin0)
@@ -11014,7 +10606,7 @@ fn drv_prepare_ws_tests_loaded(
   } else {
     ""
   }
-  let _ = fs_mkdir_p(world, tb_dir)
+  fs_mkdir_p(world, tb_dir)
   let ws_pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
   let link_cc_ver_cache : Map[String, String] = match shared_cc_ver_cache {
     Some(m) => m
@@ -11384,7 +10976,6 @@ fn drv_prepare_ws_tests_loaded(
   let serial_mis : Array[Int] = []
   let mut mi_split = 0
   while mi_split < nmiss {
-    let cur_si = miss_si[mi_split]
     if nw_max <= 1 || drv_test_pkg_grouped_ok(false, direct_obj, keep_native_ssa, verify_mono_canon, prof_mask, pin.lock_handle >= 0L, miss_tpaths[mi_split].length()) {
       serial_mis.push(mi_split)
     } else {
@@ -11567,7 +11158,6 @@ fn drv_prepare_ws_tests_loaded(
             let wf = drv_unpack_str_list(items[idx])
             let cur_mi = wf[0]
             let cur_si = wf[1]
-            let cur_tk = drv_parse_nonneg_decimal(wf[2])
             let pkg_name = wf[3]
             let tpaths = drv_unpack_str_list(wf[4])
             let tsources = drv_unpack_str_list(wf[5])
@@ -11751,16 +11341,7 @@ fn drv_prepare_ws_tests_loaded(
                 } else {
                   cleanup_native_rc_ssa_opts(test_res.ssa, w_j2_mask)
                 }
-                let okey = sha256_hex(
-                  w_cfp +
-                  "|testobj_v4|" +
-                  qt +
-                  "|" +
-                  qmv +
-                  (if w_rel { "|rel|" } else { "|" }) +
-                  (if w_prof_mask != 0 { "prof:" + w_prof_mask.to_string() + "|" } else { "" }) +
-                  drv_sha256_str(cleaned_ssa),
-                )
+                let okey = drv_test_obj_key(w_cfp, qt, qmv, w_rel, w_prof_mask, cleaned_ssa)
                 let spath = drv_tmp_path(w_tb_dir + "/" + okey + ".ssa", w_stamp + "_" + cur_si)
                 let mut w_rtmp = ""
                 let mut w_rerr = ""
@@ -11769,7 +11350,7 @@ fn drv_prepare_ws_tests_loaded(
                   if drv_reach_write_unit_sidecar(world, cand_rtmp, cleaned_ssa, okey, cr.tc.exported_c_sym_names) {
                     w_rtmp = cand_rtmp
                   } else {
-                    let _ = fs_remove(world, cand_rtmp)
+                    fs_remove(world, cand_rtmp)
                     w_rerr = "test_worker_write"
                   }
                 }
@@ -11852,7 +11433,7 @@ fn drv_prepare_ws_tests_loaded(
       while mi < nmiss {
         let rf = drv_unpack_str_list(results[mi])
         if rf.length() >= 6 && rf[1] == "O" {
-          let _ = fs_remove(world, rf[5])
+          fs_remove(world, rf[5])
           if rf.length() >= 12 && rf[11].length() > 0 {
             let _ = fs_remove(world, rf[11])
           }
@@ -11913,7 +11494,7 @@ fn drv_prepare_ws_tests_loaded(
               reach_new_keys.push(rkey)
               reach_new_sizes.push(if rsz > 0L { rsz } else { 0L })
             } else {
-              let _ = fs_remove(world, rtmp)
+              fs_remove(world, rtmp)
               let st = if pst == 0 { "test_worker_pin" } else { "test_worker_publish" }
               sel_reach_errs[cur_si] = drv_reach_fmt_err("reach_unavailable", st, node.declared_name, okey)
               if trace {
@@ -12110,43 +11691,9 @@ fn drv_prepare_ws_tests_loaded(
           cleanup_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
         }
         if want_scale {
-          let (sf, sb, sl) = scale_scan_ssa_stats(cleaned_ssa)
-          let xd = drv_tc_xpkg_steps(cr.tc) - xpkg_before
-          drv_scale_append_metrics(
-            world,
-            scale_out,
-            "test_pkg",
-            cr.tc.scale_impl_steps,
-            if xd > 0L { xd } else { 0L },
-            sf,
-            sb,
-            sl,
-            if pass_m.length() >= 1 { pass_m[0] } else { 0L },
-            if pass_m.length() >= 2 { pass_m[1] } else { 0L },
-            cr.tc.scale_lower_steps,
-            1,
-            1,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            "none",
-            0,
-            0L,
-          )
+          drv_record_test_pkg_scale(world, scale_out, cr.tc, xpkg_before, cleaned_ssa, pass_m)
         }
-        let okey = sha256_hex(
-          compiler_fp +
-          "|testobj_v4|" +
-          qbe_target +
-          "|" +
-          qbe_macos_ver +
-          (if release { "|rel|" } else { "|" }) +
-          (if prof_mask != 0 { "prof:" + prof_mask.to_string() + "|" } else { "" }) +
-          drv_sha256_str(cleaned_ssa),
-        )
+        let okey = drv_test_obj_key(compiler_fp, qbe_target, qbe_macos_ver, release, prof_mask, cleaned_ssa)
         let spath = drv_tmp_path(tb_dir + "/" + okey + ".ssa", ssa_stamp + "_" + cur_si.to_string())
         if collect_reach_info {
           sel_all_names[cur_si] = tnames
@@ -12217,7 +11764,7 @@ fn drv_prepare_ws_tests_loaded(
     }
   }
   if pin.lock_handle >= 0L && reach_new_keys.length() > 0 {
-    let _ = drv_cas_pin_flush(world, pin)
+    drv_cas_pin_flush(world, pin)
     drv_cas_record_batch_and_evict_pinned(world, cache_dir, reach_new_keys, reach_new_sizes, pin)
   }
   if diag_on {
@@ -12957,6 +12504,10 @@ fn drv_run_tests_cmd(
     )
     let cache_dir = drv_resolve_cache_dir(world)
     let pin = drv_cas_pin_open(world, cache_dir)
+    let close_fail = fn(msg : String) -> Int {
+      drv_cas_pin_close(world, pin)
+      run_fail(msg)
+    }
     let ws_loads : Array[Option[DrvWsLoad]] = []
     let unlisted : Array[DrvUnlisted] = []
     let trace_ms : Array[Int64] = [0L, 0L, 0L]
@@ -12969,10 +12520,9 @@ fn drv_run_tests_cmd(
       let load_roots = match drv_ws_group_load_roots(world, g, only_pkgs, all_workspace) {
         Err(msg) => {
           if as_json {
-            drv_cas_pin_close(world, pin)
-            return run_fail(msg)
+            return close_fail(msg)
           }
-          let _ = drv_test_fail(world, false, msg)
+          drv_test_fail(world, false, msg)
           had_prep_err = true
           ws_loads.push(None)
           gi = gi + 1
@@ -12994,10 +12544,9 @@ fn drv_run_tests_cmd(
       ) {
         Err(msg) => {
           if as_json {
-            drv_cas_pin_close(world, pin)
-            return run_fail(msg)
+            return close_fail(msg)
           }
-          let _ = drv_test_fail(world, false, msg)
+          drv_test_fail(world, false, msg)
           had_prep_err = true
           ws_loads.push(None)
         }
@@ -13025,10 +12574,7 @@ fn drv_run_tests_cmd(
       gi = gi + 1
     }
     match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
-      Err(msg) => {
-        drv_cas_pin_close(world, pin)
-        return run_fail(msg)
-      }
+      Err(msg) => return close_fail(msg)
       Ok(_) => ()
     }
     // Phase 1: prepare every loaded workspace group (dep objects + test SSA /
@@ -13084,38 +12630,14 @@ fn drv_run_tests_cmd(
         pgi = pgi + 1
       }
       if no_run && out_bin_arg.length() > 0 {
-        match
-          drv_check_test_norun_out_overlap(
-            world,
-            out_bin_arg,
-            active_target,
-            protected_inputs,
-            false,
-          )
-        {
-          Err(e) => {
-            drv_cas_pin_close(world, pin)
-            return run_fail(e)
-          }
+        match drv_check_test_norun_out_overlap(world, out_bin_arg, active_target, protected_inputs, false) {
+          Err(e) => return close_fail(e)
           Ok(_) => ()
         }
       }
       if reach_opts.write_path.length() > 0 {
-        match
-          drv_reach_check_write_path(
-            world,
-            reach_opts.write_path,
-            active_target,
-            out_bin_arg,
-            cache_dir,
-            protected_inputs,
-            false,
-          )
-        {
-          Err(e) => {
-            drv_cas_pin_close(world, pin)
-            return run_fail(e)
-          }
+        match drv_reach_check_write_path(world, reach_opts.write_path, active_target, out_bin_arg, cache_dir, protected_inputs, false) {
+          Err(e) => return close_fail(e)
           Ok(_) => ()
         }
       }
@@ -13126,10 +12648,7 @@ fn drv_run_tests_cmd(
       inputs.push(reach_opts.write_path)
       inputs.extend(reach_opts.affected_from)
       match drv_events_path(world, events_path, active_target, inputs, false, true) {
-        Err(e) => {
-          drv_cas_pin_close(world, pin)
-          return run_fail(e)
-        }
+        Err(e) => return close_fail(e)
         Ok(_) => ()
       }
     }
@@ -13168,10 +12687,9 @@ fn drv_run_tests_cmd(
           match drv_prebuilt_apply_tests(world, ws.nodes, sel_res, active_target, offline, pin, prebuilts) {
             Err(msg) => {
               if as_json {
-                drv_cas_pin_close(world, pin)
-                return run_fail(msg)
+                return close_fail(msg)
               }
-              let _ = drv_test_fail(world, false, msg)
+              drv_test_fail(world, false, msg)
               had_prep_err = true
               sels.push(None)
             }
@@ -13234,6 +12752,10 @@ fn drv_run_tests_cmd(
     } else {
       ""
     }
+    let prep_fail = fn(msg : String) -> Int {
+      drv_remove_temp_files(world, prep_temp_ssas)
+      close_fail(msg)
+    }
     gi = 0
     while gi < groups.length() {
       match (ws_loads[gi], sels[gi]) {
@@ -13276,11 +12798,9 @@ fn drv_run_tests_cmd(
           ) {
             Err(msg) => {
               if as_json {
-                drv_remove_temp_files(world, prep_temp_ssas)
-                drv_cas_pin_close(world, pin)
-                return run_fail(msg)
+                return prep_fail(msg)
               }
-              let _ = drv_test_fail(world, false, msg)
+              drv_test_fail(world, false, msg)
               had_prep_err = true
             }
             Ok(group_counts) => {
@@ -13305,58 +12825,26 @@ fn drv_run_tests_cmd(
       return 1
     }
     if no_run && out_bin_arg.length() > 0 && !had_prep_err {
-      match
-        drv_check_test_norun_out_overlap(
-          world,
-          out_bin_arg,
-          active_target,
-          protected_inputs,
-          inputs_incomplete.length() > 0 && inputs_incomplete[0],
-        )
-      {
-        Err(e) => {
-          drv_remove_temp_files(world, prep_temp_ssas)
-          drv_cas_pin_close(world, pin)
-          return run_fail(e)
-        }
+      match drv_check_test_norun_out_overlap(world, out_bin_arg, active_target, protected_inputs, inputs_incomplete.length() > 0 && inputs_incomplete[0]) {
+        Err(e) => return prep_fail(e)
         Ok(_) => ()
       }
     }
     if reach_opts.write_path.length() > 0 && !had_prep_err {
-      match
-        drv_reach_check_write_path(
-          world,
-          reach_opts.write_path,
-          active_target,
-          out_bin_arg,
-          cache_dir,
-          protected_inputs,
-          inputs_incomplete.length() > 0 && inputs_incomplete[0],
-        )
-      {
-        Err(e) => {
-          drv_remove_temp_files(world, prep_temp_ssas)
-          drv_cas_pin_close(world, pin)
-          return run_fail(e)
-        }
+      match drv_reach_check_write_path(world, reach_opts.write_path, active_target, out_bin_arg, cache_dir, protected_inputs, inputs_incomplete.length() > 0 && inputs_incomplete[0]) {
+        Err(e) => return prep_fail(e)
         Ok(_) => ()
       }
     }
     if streaming {
       if had_prep_err {
-        drv_remove_temp_files(world, prep_temp_ssas)
-        drv_cas_pin_close(world, pin)
-        return run_fail("--events cannot verify inputs after preparation failed")
+        return prep_fail("--events cannot verify inputs after preparation failed")
       }
       let inputs = protected_inputs.copy()
       inputs.push(reach_opts.write_path)
       inputs.extend(reach_opts.affected_from)
       match drv_events_path(world, events_path, active_target, inputs, inputs_incomplete[0], false) {
-        Err(e) => {
-          drv_remove_temp_files(world, prep_temp_ssas)
-          drv_cas_pin_close(world, pin)
-          return run_fail(e)
-        }
+        Err(e) => return prep_fail(e)
         Ok(_) => ()
       }
       protected_inputs.push(events_path)
@@ -13368,11 +12856,7 @@ fn drv_run_tests_cmd(
     // As under `--json`, its tools keep this process's stdio.
     drv_test_report_echo(false)
     match drv_test_envs(world, ws_loads, prep_dirs, release, jobs, active_target, cli_libs, locked, offline, pin, test_bins, test_env, prebuilts) {
-      Err(e) => {
-        drv_remove_temp_files(world, prep_temp_ssas)
-        drv_cas_pin_close(world, pin)
-        return run_fail(e)
-      }
+      Err(e) => return prep_fail(e)
       Ok(_) => ()
     }
     drv_test_report_echo(!as_json)
@@ -13703,7 +13187,7 @@ fn drv_run_tests_cmd(
               drv_cas_pin_close(world, pin)
               return run_fail(e)
             }
-            let _ = drv_test_fail(world, false, e)
+            drv_test_fail(world, false, e)
             had_prep_err = true
           }
           Ok(_) => ()
@@ -13906,23 +13390,9 @@ fn drv_run_tests_cmd(
       write_diag_test()
       if as_json || reporting {
         let wasm_rt = if is_wasm { drv_resolve_existing_wasm_rt(world) } else { "" }
-        let doc = with_reach(drv_json_with_selection(
-          drv_json_with_test_bins(
-            drv_json_with_stub_fallbacks(
-              drv_format_test_norun_json(
-                active_target,
-                release,
-                wasm_rt,
-                all_tested,
-                built_bins,
-                total_deps_skipped,
-                test_env,
-              ),
-              stub_fallbacks.length(),
-            ),
-            test_bins,
-          ),
-          selection_json,
+        let doc = with_reach(drv_json_wrap_test_doc(
+          drv_format_test_norun_json(active_target, release, wasm_rt, all_tested, built_bins, total_deps_skipped, test_env),
+          stub_fallbacks.length(), test_bins, selection_json,
         ))
         drv_test_report_keep(doc)
         if as_json { io_println(world, doc) }
@@ -13956,18 +13426,9 @@ fn drv_run_tests_cmd(
         timings, all_dur_us, ws_phase_ms[0], ws_phase_ms[1],
         iso_kind, iso_prior, iso_ms, workspace=true, iso_prior_names=iso_prior_names, iso_err=iso_err,
       )
-      let doc = with_reach(drv_json_with_selection(
-        drv_json_with_test_bins(
-          drv_json_with_stub_fallbacks(
-            drv_json_with_filtered_out(
-              base_json,
-              filtered_out,
-            ),
-            stub_fallbacks.length(),
-          ),
-          test_bins,
-        ),
-        selection_json,
+      let doc = with_reach(drv_json_wrap_test_doc(
+        drv_json_with_filtered_out(base_json, filtered_out),
+        stub_fallbacks.length(), test_bins, selection_json,
       ))
       drv_test_report_keep(doc)
       if as_json {
@@ -13980,7 +13441,7 @@ fn drv_run_tests_cmd(
       return 1
     }
     write_diag_test()
-    let _ = drv_print_test_summary(world, all_oks, filtered_out, iso_kind)
+    drv_print_test_summary(world, all_oks, filtered_out, iso_kind)
     if timings {
       drv_print_test_timings_summary(world, all_pkgs, all_names, all_dur_us, ws_phase_ms[0], ws_phase_ms[1], true)
     }
@@ -14187,32 +13648,7 @@ fn drv_run_tests_cmd(
         cleanup_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
       }
       if want_scale {
-        let (sf, sb, sl) = scale_scan_ssa_stats(cleaned_ssa)
-        let xd = drv_tc_xpkg_steps(cr.tc) - xpkg_before
-        drv_scale_append_metrics(
-          world,
-          scale_out,
-          "test_pkg",
-          cr.tc.scale_impl_steps,
-          if xd > 0L { xd } else { 0L },
-          sf,
-          sb,
-          sl,
-          if pass_m.length() >= 1 { pass_m[0] } else { 0L },
-          if pass_m.length() >= 2 { pass_m[1] } else { 0L },
-          cr.tc.scale_lower_steps,
-          1,
-          1,
-          0,
-          1,
-          0,
-          0,
-          0,
-          0,
-          "none",
-          0,
-          0L,
-        )
+        drv_record_test_pkg_scale(world, scale_out, cr.tc, xpkg_before, cleaned_ssa, pass_m)
       }
       let job_opts = drv_link_opts_from_libs(cli_libs)
       let (blob_objs, blob_keys) = match drv_embed_link_inputs(world, cache_dir, active_target, drv_probe_apple_tools(world, active_target), "", [t_embed], Some(pin), [], []) {
