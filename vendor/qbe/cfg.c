@@ -8,8 +8,8 @@ newblk()
 
 	b = alloc(sizeof *b);
 	*b = z;
-	b->ins = vnew(0, sizeof b->ins[0], PFn);
-	b->pred = vnew(0, sizeof b->pred[0], PFn);
+	b->ins = vnew_raw(0, sizeof b->ins[0]);
+	b->pred = vnew_raw(0, sizeof b->pred[0]);
 	return b;
 }
 

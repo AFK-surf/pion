@@ -2704,7 +2704,8 @@ amd64_elf_fn(Fn *fn)
 
 		e.grouped_cvt = E0.is_coff ? 0 : amd64_grouped_cvt(b);
 		/* dead[n]: arithmetic flags dead just before b->ins[n]. */
-		uint8_t *dead = emalloc(b->nins + 1);
+		uint8_t dead_stk[256];
+		uint8_t *dead = (b->nins + 1 <= sizeof dead_stk) ? dead_stk : emalloc(b->nins + 1);
 		dead[b->nins] = b->jmp.type == Jret0 || b->jmp.type == Jhlt
 			|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl;
 		for (uint n = b->nins; n > 0; n--)
@@ -2754,7 +2755,8 @@ amd64_elf_fn(Fn *fn)
 			if (i->op != Onop && i->op != Odbgloc)
 				mov64 = amd64_gpcopy(i) ? i : 0;
 		}
-		free(dead);
+		if (dead != dead_stk)
+			free(dead);
 
 		lbl = 1;
 		if (tail) {

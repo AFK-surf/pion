@@ -283,7 +283,7 @@ filllive(Fn *f)
 		b->out_hi = 0;
 		tot_ins += b->nins;
 	}
-	kill_buf = alloc((tot_ins ? tot_ins : 1) * sizeof *kill_buf);
+	kill_buf = alloc_raw((tot_ins ? tot_ins : 1) * sizeof *kill_buf);
 
 	/* Static outgoing phi edge uses enter b->out and b->gen once. */
 	for (b=f->start; b; b=b->link) {

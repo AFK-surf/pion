@@ -78,6 +78,12 @@ pushuse_jmp(Tmp *tmp, Blk *b)
 	u->bid = b->id;
 }
 
+static inline int
+isvtmp(Ref r)
+{
+	return r.type == RTmp && r.val >= Tmp0;
+}
+
 /* fill usage, width, phi, and class information
  * must not change .visit fields
  */
@@ -87,7 +93,7 @@ filluse(Fn *fn)
 	Blk *b;
 	Phi *p;
 	Ins *i;
-	int m, t, tp, w, x;
+	int t, tp, w, x;
 	uint a;
 	Tmp *tmp;
 
@@ -101,7 +107,7 @@ filluse(Fn *fn)
 		tmp[t].phi = 0;
 		tmp[t].width = WFull;
 		if (tmp[t].use == 0)
-			tmp[t].use = vnew(0, sizeof(Use), PFn);
+			tmp[t].use = vnew_raw(0, sizeof(Use));
 	}
 	for (b=fn->start; b; b=b->link) {
 		for (p=b->phi; p; p=p->link) {
@@ -143,13 +149,12 @@ filluse(Fn *fn)
 				tmp[t].ndef++;
 				tmp[t].cls = i->cls;
 			}
-			for (m=0; m<2; m++)
-				if (rtype(i->arg[m]) == RTmp && i->arg[m].val >= Tmp0) {
-					t = i->arg[m].val;
-					pushuse_ins(&tmp[t], b, i);
-				}
+			if (isvtmp(i->arg[0]))
+				pushuse_ins(&tmp[i->arg[0].val], b, i);
+			if (isvtmp(i->arg[1]))
+				pushuse_ins(&tmp[i->arg[1].val], b, i);
 		}
-		if (rtype(b->jmp.arg) == RTmp && b->jmp.arg.val >= Tmp0)
+		if (isvtmp(b->jmp.arg))
 			pushuse_jmp(&tmp[b->jmp.arg.val], b);
 	}
 }
