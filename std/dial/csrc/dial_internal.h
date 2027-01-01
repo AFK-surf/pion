@@ -87,4 +87,7 @@ static inline int dial_wait_ms_ceil(int64_t us) {
  * deadline; the deadline came first -> `timed_out`. */
 int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r);
 
+int64_t pion_dial_connect_targets_cancel(const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r,
+                                         int wake_fd);
+
 #endif

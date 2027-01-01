@@ -1759,6 +1759,10 @@ for VER in $TLS_VERSIONS; do
   n=$((n + 1))
   start "tls$n" host_round "$VER"
 done
+cancel_ops() {
+  "$PYTHON" "$HERE/cancel_peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem"
+}
+start cancellation cancel_ops
 start checks checks
 start duplex duplex
 start sendclose sendclose

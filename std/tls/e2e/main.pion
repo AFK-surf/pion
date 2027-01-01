@@ -842,7 +842,7 @@ fn load_failure(world : World, sym : String) -> Result[Unit, String] {
 fn bad_hosts(world : World) -> Result[Unit, String] {
   let bad = ["", "a\u{0}b", "a\tb", "a b", "127.1", "0x7f.0.0.1", "[::1]", "fe80::1%lo", "localhost:443"]
   let cfg = tls::tls_config_default()
-  let entries = ["tls_connect_with", "tls_connect", "tls_wrap_fd", "tls_wrap_fd_with", "https_request", "tls_preflight"]
+  let entries = ["tls_connect_with", "tls_connect", "tls_wrap_fd", "tls_wrap_fd_with", "https_request", "tls_connect_native_cancel", "tls_wrap_fd_cancel", "tls_preflight"]
   let mut i = 0
   while i < bad.length() {
     let h = bad[i]
@@ -875,6 +875,20 @@ fn bad_hosts(world : World) -> Result[Unit, String] {
         }
         4 =>
         match tls::https_request(world, h, 1, "GET", "/", "", true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+        5 =>
+        match tls::tls_with_cancel(world, fn(cancel : tls::TlsCancel) -> Result[tls::TlsConn, String] {
+          tls::tls_connect_native_cancel(world, h, 1, cfg, cancel)
+        }) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+        6 =>
+        match tls::tls_with_cancel(world, fn(cancel : tls::TlsCancel) -> Result[tls::TlsConn, String] {
+          tls::tls_wrap_fd_cancel(world, -1, h, 1, cfg, cancel)
+        }) {
           Ok(_) => "accepted"
           Err(e) => e
         }
@@ -1622,8 +1636,84 @@ fn late_close(world : World, way : String, where_ : String, stall_ms : Int, max_
 
 extern "C" fn c_tls_test_fail_load(sym : Ptr) -> Int = "pion_tls_test_fail_load"
 
+extern "C" fn c_tls_e2e_write_waiting() -> Int = "pion_tls_e2e_write_waiting"
+
+fn cancel_test_handshake(w : World, port : Int, native : Bool) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), verify_cert: false }
+  tls::tls_with_cancel(w, fn(cancel : tls::TlsCancel) -> Result[Unit, String] {
+    let mut checked : Result[Unit, String] = Err("handshake did not run")
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = io_read_line(w)
+        tls::tls_cancel(w, cancel)
+      })
+      let result = if native {
+        tls::tls_connect_native_cancel(w, "127.0.0.1", port, cfg, cancel)
+      } else {
+        let fd = tcp_connect(w, "127.0.0.1", port)
+        if fd < 0 { Err("TCP connect failed") } else { tls::tls_wrap_fd_cancel(w, fd, "127.0.0.1", port, cfg, cancel) }
+      }
+      checked = match result {
+        Err(e) => if e.contains("cancelled") { Ok(()) } else { Err(e) }
+        Ok(c) => {
+          tls::tls_close(w, c)
+          Err("handshake unexpectedly succeeded")
+        }
+      }
+    })
+    checked
+  })
+}
+
+fn cancel_test_write(w : World, port : Int, text : Bool) -> Result[Unit, String] {
+  let c = tls::tls_connect(w, "127.0.0.1", port, false)?
+  let result = tls::tls_with_cancel(w, fn(cancel : tls::TlsCancel) -> Result[Int, String] {
+    let mut wrote : Result[Int, String] = Err("write did not run")
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let deadline = clock_monotonic_us() + 6000000L
+        while (unsafe { c_tls_e2e_write_waiting() }) == 0 && clock_monotonic_us() < deadline {
+        }
+        tls::tls_cancel(w, cancel)
+      })
+      let data = Bytes::new(32 * 1048576)
+      wrote = if text {
+        tls::tls_write_cancel(w, c, data.to_string(), cancel)
+      } else {
+        tls::tls_write_bytes_cancel(w, c, data, cancel)
+      }
+    })
+    wrote
+  })
+  let closed = tls::tls_is_closed(c)
+  tls::tls_close(w, c)
+  if (unsafe { c_tls_e2e_write_waiting() }) == 0 || !closed {
+    return Err("write did not reach its wait or cancellation did not close the connection")
+  }
+  match result {
+    Err(e) => if e.contains("cancelled") { Ok(()) } else { Err(e) }
+    Ok(_) => Err("write unexpectedly completed")
+  }
+}
+
 pub fn main(world : World) -> Int {
   let args = world_args(world)
+  if args.length() == 4 && args[1] == "cancel" {
+    let port = parse_port(args[2])
+    let result = match args[3] {
+      "wrap" => cancel_test_handshake(world, port, false)
+      "native" => cancel_test_handshake(world, port, true)
+      "text" => cancel_test_write(world, port, true)
+      _ => cancel_test_write(world, port, false)
+    }
+    match result {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls cancel FAILED: " + e)
+        return 1
+      }
+    }
+  }
   if args.length() == 2 && args[1] == "badhosts" {
     match bad_hosts(world) {
       Ok(_) => return 0

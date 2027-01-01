@@ -186,6 +186,28 @@ int64_t pion_dial_test_connect_spec(const char *spec, int32_t timeout_ms, int32_
     return r.timed_out ? -2 : -1;
 }
 
+static int cancel_begun;
+
+static void test_cancel_begun(int64_t fd) {
+    (void)fd;
+    __atomic_store_n(&cancel_begun, 1, __ATOMIC_RELEASE);
+}
+
+int32_t pion_dial_test_cancel_begun(int32_t reset) {
+    if (reset) __atomic_store_n(&cancel_begun, 0, __ATOMIC_RELEASE);
+    return __atomic_load_n(&cancel_begun, __ATOMIC_ACQUIRE);
+}
+
+int32_t pion_dial_test_cancel_blackhole(int32_t wake_fd) {
+    DialTarget t = {0};
+    t.begun = test_cancel_begun;
+    t.blackhole = 1;
+    t.family = AF_INET;
+    DialResult r;
+    int64_t fd = pion_dial_connect_targets_cancel(&t, 1, pion_dial_now_us() + 5000000, &r, wake_fd);
+    return fd == -1 && r.started == 1 && !r.timed_out;
+}
+
 /* `n` targets whose connect fails at once (a zero-length address), bounded by
  * `timeout_ms`: the deadline contract (no attempt after it; every target
  * failed -> the first error). Returns -1 (never connects). */

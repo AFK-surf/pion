@@ -1169,6 +1169,7 @@ typedef struct PionMacConn {
   int rx_err;
   int32_t rx_io_kind;
   int32_t rx_io_code;
+  int io_cancelled;
   int wake_pending;
   int64_t wake_token;
   char rx_err_msg[256];
@@ -2382,6 +2383,31 @@ static void attach_state_handler(PionMacConn *c) {
   });
 }
 
+#include "tls_cancel.h"
+
+static void mac_cancel_io(void *target) {
+  PionMacConn *c = target;
+  pthread_mutex_lock(&c->mu);
+  c->io_cancelled = 1;
+  c->tx_failed = 1;
+  if (c->relay) __atomic_store_n(&c->relay->cut, 1, __ATOMIC_RELEASE);
+  pthread_cond_broadcast(&c->cv);
+  pthread_mutex_unlock(&c->mu);
+  nw_connection_force_cancel(c->conn);
+}
+
+int32_t pion_tls_cancel_write_start(int64_t token, void *h) {
+  return h && tls_cancel_attach((void *)(intptr_t)token, mac_cancel_io, h);
+}
+
+typedef struct {
+  TlsCancel *token;
+  int (*attach)(TlsCancel *, void (*)(void *), void *);
+  int32_t (*finish)(int64_t);
+  void (*wake)(void *);
+  int (*pending)(TlsCancel *);
+} MacCancel;
+
 static PionMacConn *macos_client_connect_endpoint(
     const char *dial_host,
     int32_t dial_port,
@@ -2391,6 +2417,7 @@ static PionMacConn *macos_client_connect_endpoint(
     int32_t connect_timeout_ms,
     const char *alpn_csv,
     FdRelay *hs_relay,
+    const MacCancel *cancel,
     char *err_buf,
     int32_t err_cap) {
   /* Fail closed: verification needs the name to verify the peer against;
@@ -2398,6 +2425,10 @@ static PionMacConn *macos_client_connect_endpoint(
    * checks first; this holds whoever the caller.) */
   if (verify_cert && !(tls_host && tls_host[0])) {
     set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    return NULL;
+  }
+  if (cancel && cancel->pending(cancel->token)) {
+    set_err(err_buf, err_cap, "TLS handshake cancelled");
     return NULL;
   }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
@@ -2512,11 +2543,17 @@ static PionMacConn *macos_client_connect_endpoint(
   pthread_mutex_unlock(&c->mu);
   attach_state_handler(c);
   nw_connection_start(c->conn);
+  if (cancel && !cancel->attach(cancel->token, cancel->wake, c)) {
+    set_err(err_buf, err_cap, "TLS handshake cancelled");
+    pthread_mutex_lock(&c->mu); c->relay = NULL; pthread_mutex_unlock(&c->mu);
+    destroy_conn(c);
+    return NULL;
+  }
 
   int timed_out = 0;
   int64_t deadline_us = connect_timeout_ms > 0 ? mac_now_us() + (int64_t)connect_timeout_ms * 1000LL : 0;
   pthread_mutex_lock(&c->mu);
-  while (!c->hs_done) {
+  while (!c->hs_done && !c->io_cancelled) {
     if (connect_timeout_ms > 0) {
       int64_t rem_us = deadline_us - mac_now_us();
       if (rem_us <= 0 || mac_cond_wait_us(&c->cv, &c->mu, rem_us) == ETIMEDOUT) {
@@ -2529,7 +2566,7 @@ static PionMacConn *macos_client_connect_endpoint(
       pthread_cond_wait(&c->cv, &c->mu);
     }
   }
-  int ok = !timed_out && c->hs_ok;
+  int ok = !timed_out && !c->io_cancelled && c->hs_ok;
   int vfail = c->verify_failed;
   char verr[256];
   char herr[256];
@@ -2537,6 +2574,12 @@ static PionMacConn *macos_client_connect_endpoint(
   copy_cstr(c->hs_err, herr, (int32_t)sizeof(herr));
   pthread_mutex_unlock(&c->mu);
 
+  if (cancel && cancel->finish((int64_t)(intptr_t)cancel->token)) {
+    set_err(err_buf, err_cap, "TLS handshake cancelled");
+    pthread_mutex_lock(&c->mu); c->relay = NULL; pthread_mutex_unlock(&c->mu);
+    destroy_conn(c);
+    return NULL;
+  }
   if (!ok) {
     if (timed_out) {
       if (display_port >= 0) {
@@ -2594,7 +2637,7 @@ static PionMacConn *macos_client_connect_endpoint(
   return c;
 }
 
-void *pion_tls_connect_ex(
+static void *macos_connect(
     const char *host,
     int32_t port,
     int32_t verify_cert,
@@ -2602,7 +2645,8 @@ void *pion_tls_connect_ex(
     const char *alpn_csv,
     int32_t *out_fd,
     char *err_buf,
-    int32_t err_cap) {
+    int32_t err_cap,
+    const MacCancel *cancel) {
   if (!fw_ready(err_buf, err_cap)) {
     if (out_fd) {
       *out_fd = -1;
@@ -2617,7 +2661,20 @@ void *pion_tls_connect_ex(
     return NULL;
   }
   return macos_client_connect_endpoint(
-      host, port, host, port, verify_cert, connect_timeout_ms, alpn_csv, NULL, err_buf, err_cap);
+      host, port, host, port, verify_cert, connect_timeout_ms, alpn_csv, NULL, cancel, err_buf, err_cap);
+}
+
+void *pion_tls_connect_ex(
+    const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, int32_t *out_fd, char *err_buf, int32_t err_cap) {
+  return macos_connect(host, port, verify_cert, timeout_ms, alpn_csv, out_fd, err_buf, err_cap, NULL);
+}
+
+void *pion_tls_native_connect_cancel(
+    const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, int32_t *out_fd, char *err_buf, int32_t err_cap, int64_t token) {
+  const MacCancel cancel = {(void *)(intptr_t)token, tls_cancel_attach, pion_tls_cancel_finish, mac_cancel_io, tls_cancel_pending};
+  return macos_connect(host, port, verify_cert, timeout_ms, alpn_csv, out_fd, err_buf, err_cap, &cancel);
 }
 
 void *pion_tls_connect(
@@ -2636,173 +2693,7 @@ void *pion_tls_connect(
   return pion_tls_connect_ex(host, port, verify_cert, 0, NULL, out_fd, err_buf, err_cap);
 }
 
-/* pion_tls_wrap_fd[_ex]: Network.framework cannot take a socket, so a
- * relay thread pumps bytes between `fd` and a one-shot loopback listener the
- * nw_connection connects to. `timeout_ms` bounds the relay accept plus the
- * handshake. */
-static void *macos_wrap_fd(
-    int32_t fd,
-    const char *host,
-    int32_t display_port,
-    int32_t verify_cert,
-    int32_t timeout_ms,
-    const char *alpn_csv,
-    char *err_buf,
-    int32_t err_cap) {
-  /* Fail closed: verification needs the name to verify the peer against;
-   * without one the trust evaluation would have no host to match. (Pion
-   * checks first; this holds whoever the caller.) */
-  if (verify_cert && !(host && host[0])) {
-    set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
-    return NULL;
-  }
-  pthread_once(&g_sigpipe_once, ignore_sigpipe);
-  if (fd < 0) {
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: invalid fd %d", host ? host : "", (int)fd);
-    return NULL;
-  }
-  int lfd = socket(AF_INET, SOCK_STREAM, 0);
-  if (lfd < 0) {
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: socket: %s", host ? host : "", strerror(errno));
-    return NULL;
-  }
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 1) != 0) {
-    int e = errno;
-    close(lfd);
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: local relay bind: %s", host ? host : "", strerror(e));
-    return NULL;
-  }
-  socklen_t alen = sizeof(addr);
-  if (getsockname(lfd, (struct sockaddr *)&addr, &alen) != 0) {
-    int e = errno;
-    close(lfd);
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: getsockname: %s", host ? host : "", strerror(e));
-    return NULL;
-  }
-  int32_t local_port = (int32_t)ntohs(addr.sin_port);
-
-  int wpipe[2];
-  if (pipe(wpipe) != 0) {
-    int e = errno;
-    close(lfd);
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: pipe: %s", host ? host : "", strerror(e));
-    return NULL;
-  }
-
-  FdRelay *relay = (FdRelay *)calloc(1, sizeof(FdRelay));
-  if (!relay) {
-    close(lfd);
-    close(wpipe[0]);
-    close(wpipe[1]);
-    set_err(err_buf, err_cap, "out of memory");
-    return NULL;
-  }
-  int me = pthread_mutex_init(&relay->shut_mu, NULL);
-  if (me != 0) {
-    close(lfd); close(wpipe[0]); close(wpipe[1]); free(relay);
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: mutex: %s", host ? host : "", strerror(me));
-    return NULL;
-  }
-  relay->listen_fd = lfd;
-  relay->user_fd = (int)fd;
-  relay->wake_r = wpipe[0];
-  relay->wake_w = wpipe[1];
-  int wfl0 = fcntl(wpipe[0], F_GETFL), wfl1 = fcntl(wpipe[1], F_GETFL);
-  if (wfl0 < 0 || fcntl(wpipe[0], F_SETFL, wfl0 | O_NONBLOCK) != 0 ||
-      wfl1 < 0 || fcntl(wpipe[1], F_SETFL, wfl1 | O_NONBLOCK) != 0) {
-    int e = errno;
-    pthread_mutex_destroy(&relay->shut_mu);
-    close(lfd); close(wpipe[0]); close(wpipe[1]); free(relay);
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: fcntl: %s", host ? host : "", strerror(e));
-    return NULL;
-  }
-  __atomic_store_n(&relay->stop_at, 0, __ATOMIC_RELEASE);
-  relay->user_fl = fcntl((int)fd, F_GETFL);
-  if (relay->user_fl < 0 || fcntl((int)fd, F_SETFL, relay->user_fl | O_NONBLOCK) != 0) {
-    int e = errno;
-    pthread_mutex_destroy(&relay->shut_mu);
-    close(lfd); close(wpipe[0]); close(wpipe[1]); free(relay);
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: fcntl: %s", host ? host : "", strerror(e));
-    return NULL;
-  }
-
-  if (pthread_create(&relay->thread, NULL, relay_thread_main, relay) != 0) {
-    int e = errno;
-    fcntl((int)fd, F_SETFL, relay->user_fl);
-    pthread_mutex_destroy(&relay->shut_mu);
-    close(lfd); close(wpipe[0]); close(wpipe[1]); free(relay);
-    set_err(err_buf, err_cap, "TLS handshake with %s failed: pthread_create: %s", host ? host : "", strerror(e));
-    return NULL;
-  }
-  relay->started = 1;
-
-  PionMacConn *c = macos_client_connect_endpoint(
-      "127.0.0.1", local_port, host ? host : "", display_port, verify_cert, timeout_ms, alpn_csv, relay, err_buf, err_cap);
-  if (!c) {
-    /* Handshake failed: tear down local relay, do NOT close user_fd! */
-    relay_stop_at(relay, 1);
-    pthread_join(relay->thread, NULL);
-    /* The socket goes back as it came: blocking mode included. */
-    fcntl((int)fd, F_SETFL, relay->user_fl);
-    if (relay->listen_fd >= 0) close(relay->listen_fd);
-    close(relay->wake_r); close(relay->wake_w); pthread_mutex_destroy(&relay->shut_mu); free(relay);
-    return NULL;
-  }
-
-#ifdef PION_TLS_TEST
-  pthread_mutex_lock(&g_diag_mu);
-  int hold = g_diag_hold_before_est;
-  g_diag_hold_before_est = 0;
-  pthread_mutex_unlock(&g_diag_mu);
-  if (hold) {
-    int32_t wr = diag_wait_relay_eof(10000, 1);
-    pthread_mutex_lock(&relay->shut_mu); int hr = relay->hs_ready; pthread_mutex_unlock(&relay->shut_mu);
-    int est = __atomic_load_n(&relay->established, __ATOMIC_ACQUIRE);
-    pthread_mutex_lock(&g_diag_mu);
-    g_diag_ready_eof_ok = (wr == 0 && hr == 1 && est == 0 && g_diag_shut_pending == 1 && g_diag_shut_done == 0 && g_diag_ready_checked == 1);
-    pthread_mutex_unlock(&g_diag_mu);
-  }
-#endif
-  pthread_mutex_lock(&c->mu);
-  c->has_relay = 1;
-  c->owns_user_fd = 1;
-  c->relay = relay;
-  pthread_mutex_unlock(&c->mu);
-  __atomic_store_n(&relay->established, 1, __ATOMIC_RELEASE);
-  return c;
-}
-
-void *pion_tls_wrap_fd(
-    int32_t fd,
-    const char *host,
-    int32_t verify_cert,
-    char *err_buf,
-    int32_t err_cap) {
-  if (!fw_ready(err_buf, err_cap)) {
-    return NULL;
-  }
-  return macos_wrap_fd(fd, host, -1, verify_cert, 0, NULL, err_buf, err_cap);
-}
-
-void *pion_tls_wrap_fd_ex(
-    int32_t fd,
-    const char *host,
-    int32_t port,
-    int32_t verify_cert,
-    int32_t timeout_ms,
-    const char *alpn_csv,
-    char *err_buf,
-    int32_t err_cap) {
-  if (!fw_ready(err_buf, err_cap)) {
-    return NULL;
-  }
-  return macos_wrap_fd(fd, host, port > 0 ? port : -1, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
-}
+#include "tls_macos_wrap.h"
 
 int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
   (void)verify_cert;
@@ -2969,7 +2860,11 @@ int32_t pion_tls_write_ex(
   int timed_out = 0;
   int64_t deadline_us = wtimeout > 0 ? mac_now_us() + (int64_t)wtimeout * 1000LL : 0;
   pthread_mutex_lock(&c->mu);
-  while (!st->done) {
+  while (!st->done && !c->io_cancelled) {
+#ifdef PION_TLS_TEST_WRITE_WAIT
+    extern void pion_tls_e2e_note_write_wait(void);
+    pion_tls_e2e_note_write_wait();
+#endif
     if (wtimeout > 0) {
       int64_t rem_us = deadline_us - mac_now_us();
       if (rem_us <= 0 || mac_cond_wait_us(&c->cv, &c->mu, rem_us) == ETIMEDOUT) {
@@ -2983,10 +2878,13 @@ int32_t pion_tls_write_ex(
       pthread_cond_wait(&c->cv, &c->mu);
     }
   }
-  int ok = !timed_out && st->ok;
+  int cancelled = c->io_cancelled;
+  if (cancelled && !st->done) st->owner_gone = 1;
+  int free_send = !st->owner_gone;
+  int ok = !timed_out && !cancelled && st->ok;
   char err_copy[256];
   err_copy[0] = '\0';
-  if (!timed_out) {
+  if (!timed_out && !cancelled) {
     // The state callback can report the socket failure before cancellation
     // completes this send with an unmapped error such as ECANCELED.
     if (!st->ok && st->io_kind == 0 && c->rx_err && c->rx_io_kind > 0) {
@@ -3014,7 +2912,11 @@ int32_t pion_tls_write_ex(
     set_err(err_buf, err_cap, "TLS write timed out");
     return -1;
   }
-  free(st);
+  if (free_send) free(st);
+  if (cancelled) {
+    set_err(err_buf, err_cap, "TLS write cancelled");
+    return -1;
+  }
   if (!ok) {
     pthread_mutex_lock(&c->mu);
     c->tx_failed = 1;

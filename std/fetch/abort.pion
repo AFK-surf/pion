@@ -4,8 +4,8 @@
 ///| A request takes the handle with `set_abort`, which registers the waits
 ///| below as function values (`AbortOps`), so a program that never calls it
 ///| links none of this. Each blocking wait binds a waker to the handle for its
-///| own duration: the TLS connection's `tls::TlsWaker` around a TLS read, a
-///| `net::WakeHandle` attached to the plain socket's poller around a poll. The
+///| own duration: a TLS read, a cancellable handshake or write, a TCP
+///| connect, or a plain-socket poll. The
 ///| order that keeps `abort_cancel` from waking a closed or reused descriptor:
 ///| the waker is bound under the handle's lock, the flag is read after it (so
 ///| a cancel either sees the waker or was seen first), and the waker is
@@ -13,6 +13,8 @@
 
 import "tls"
 import "net"
+import "dial"
+import "ioerr"
 
 /// A cancellation handle, `Send`: share it with the thread that may cancel.
 /// One handle may be given to any number of requests, one after another or
@@ -33,18 +35,20 @@ struct AbortWakers {
 
 enum AbortWaker {
   Tls(tls::TlsWaker)
-  Net(net::WakeHandle)
+  TlsCancel(tls::TlsCancel)
+  Plain(net::WakeHandle)
+  Dial(net::WakeHandle)
 }
 
-/// `set_abort`'s handle and the two blocking waits run with a waker bound:
-/// a TLS read (`ms` as for `tls_read_bytes_result`; `Woken` once the handle
-/// is cancelled) and a poll of a plain socket's poller (`Ready(0)` once
-/// cancelled); either way the caller's next budget check reports `Aborted`.
-/// The other checks
-/// are the time budget's, a cancelled request having none left (`aborting`),
-/// and the stream and file sinks' (`live`).
+/// The handle and the cancellable forms of the transport operations.
+/// The time budget and sinks check the same handle between operations.
 struct AbortOps {
   a : Abort
+  dial : (World, String, Int, Int) -> Result[Int, ioerr::IoError]
+  connect : (World, String, Int, tls::TlsConfig) -> Result[tls::TlsConn, String]
+  wrap : (World, Int, String, Int, tls::TlsConfig) -> Result[tls::TlsConn, String]
+  write : (World, tls::TlsConn, String) -> Result[Int, String]
+  write_bytes : (World, tls::TlsConn, Bytes) -> Result[Int, String]
   tls : (World, tls::TlsConn, Int) -> tls::TlsReadResult
   wait : (World, net::Poller, Int) -> net::WaitResult
 }
@@ -61,12 +65,10 @@ pub fn abort_new() -> Abort {
 /// after each piece handed to `send_stream`'s callback or `download`'s file,
 /// at the end of the body, and between closing `download`'s file and
 /// renaming it into place (it removes its temporary instead); at once out
-/// of a blocked TLS read or a blocked plain-socket poll; and within 25 ms
-/// out of `use_system_proxy`'s automatic configuration lookup. Not
-/// interrupted: a TCP connect or TLS handshake in progress, and a blocking
-/// TLS write; they end within their timeouts and, whatever they returned,
-/// the request is `Aborted` (no `cause`) right after. Idempotent: any number
-/// of calls from any number of threads.
+/// of a blocked TCP connect, TLS handshake, TLS read or write, or plain-socket
+/// poll; and within 25 ms out of `use_system_proxy`'s automatic configuration
+/// lookup. The system DNS resolver may finish first. A cancelled TLS write
+/// closes the connection. Idempotent from any thread.
 pub fn abort_cancel(w : World, a : Abort) -> Unit {
   a.cancelled.store(1)
   a.wakers.with_lock(fn(v : AbortWakers) -> Unit {
@@ -76,7 +78,8 @@ pub fn abort_cancel(w : World, a : Abort) -> Unit {
         AbortWaker::Tls(t) => {
           let _ = tls::tls_waker_wake(w, t)
         }
-        AbortWaker::Net(h) => {
+        AbortWaker::TlsCancel(c) => tls::tls_cancel(w, c)
+        AbortWaker::Plain(h) | AbortWaker::Dial(h) => {
           let _ = net::waker_wake(w, h)
         }
       }
@@ -95,6 +98,22 @@ pub fn abort_is_cancelled(a : Abort) -> Bool {
 pub fn set_abort(req : Request, a : Abort) -> Unit {
   req.abort = Some(AbortOps::{
     a: a,
+    dial: fn(w : World, host : String, port : Int, ms : Int) -> Result[Int, ioerr::IoError] {
+      abort_dial(w, a, host, port, ms)
+    },
+    connect: fn(w : World, host : String, port : Int, cfg : tls::TlsConfig) -> Result[tls::TlsConn, String] {
+      abort_tls_operation(w, a, fn(c : tls::TlsCancel) -> Result[tls::TlsConn, String] { tls::tls_connect_native_cancel(w, host, port, cfg, c) })
+    },
+    wrap: fn(w : World, fd : Int, host : String, port : Int, cfg : tls::TlsConfig) -> Result[tls::TlsConn, String] {
+      abort_tls_wrap(w, a, fd, host, port, cfg)
+    },
+    write: fn(w : World, t : tls::TlsConn, data : String) -> Result[Int, String] {
+      abort_tls_operation(w, a, fn(c : tls::TlsCancel) -> Result[Int, String] { tls::tls_write_cancel(w, t, data, c) })
+    },
+    write_bytes: fn(w : World, t : tls::TlsConn, data : Bytes) -> Result[Int, String] {
+      abort_tls_operation(w, a, fn(c : tls::TlsCancel) -> Result[Int, String] { tls::tls_write_bytes_cancel(w, t, data, c) })
+    },
+
     tls: fn(w : World, t : tls::TlsConn, ms : Int) -> tls::TlsReadResult { abort_tls_read(w, a, t, ms) },
     wait: fn(w : World, p : net::Poller, ms : Int) -> net::WaitResult { abort_wait(w, a, p, ms) },
   })
@@ -156,7 +175,7 @@ fn abort_wait(w : World, a : Abort, p : net::Poller, ms : Int) -> net::WaitResul
     Ok(h) => h
     Err(_) => return net::WaitResult::Error
   }
-  let id = abort_bind(a, AbortWaker::Net(h))
+  let id = abort_bind(a, AbortWaker::Plain(h))
   let r = if a.cancelled.load() != 0 {
     net::WaitResult::Timeout
   } else {
@@ -168,4 +187,43 @@ fn abort_wait(w : World, a : Abort, p : net::Poller, ms : Int) -> net::WaitResul
     return net::WaitResult::Ready(0)
   }
   r
+}
+
+fn abort_dial(w : World, a : Abort, host : String, port : Int, ms : Int) -> Result[Int, ioerr::IoError] {
+  let h = match net::waker_new(w) {
+    Ok(h) => h
+    Err(e) => return Err(ioerr::new(ioerr::ErrorKind::Other, e))
+  }
+  let id = abort_bind(a, AbortWaker::Dial(h))
+  if abort_is_cancelled(a) {
+    let _ = net::waker_wake(w, h)
+  }
+  let result = dial::tcp_connect_cancel(w, host, port, ms, h)
+  abort_unbind(a, id)
+  net::waker_close_unattached(w, h)
+  result
+}
+
+fn abort_tls_operation[R](w : World, a : Abort, run : (tls::TlsCancel) -> Result[R, String]) -> Result[R, String] {
+  tls::tls_with_cancel(w, fn(c : tls::TlsCancel) -> Result[R, String] {
+    let id = abort_bind(a, AbortWaker::TlsCancel(c))
+    if abort_is_cancelled(a) {
+      tls::tls_cancel(w, c)
+    }
+    let result = run(c)
+    abort_unbind(a, id)
+    result
+  })
+}
+
+fn abort_tls_wrap(w : World, a : Abort, fd : Int, host : String, port : Int, cfg : tls::TlsConfig) -> Result[tls::TlsConn, String] {
+  let mut started = false
+  let result = abort_tls_operation(w, a, fn(c : tls::TlsCancel) -> Result[tls::TlsConn, String] {
+    started = true
+    tls::tls_wrap_fd_cancel(w, fd, host, port, cfg, c)
+  })
+  if !started {
+    tcp_close(w, fd)
+  }
+  result
 }

@@ -718,8 +718,10 @@ char *pion_dial_resolve_host(const char *host, int32_t host_len, int32_t *len_ou
  * when `timeout_ms` (> 0) elapsed, or -1 with a message in `err_buf`. Every
  * address is tried in order under one shared deadline; `timeout_ms <= 0`
  * waits as long as the OS does. */
-int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
-                             char *err_buf, int32_t err_cap) {
+static int dial_woken(int wake_fd);
+
+static int32_t dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
+                             int32_t wake_fd, char *err_buf, int32_t err_cap) {
     if (!host || host_len <= 0 || strlen(host) != (size_t)host_len) {
         set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect: empty host or host with NUL");
         return -1;
@@ -728,18 +730,24 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
         set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: invalid port", host, (int)port);
         return -1;
     }
+    WCHAR *whost = utf8_to_wide(host);
+    if (!whost) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: host is not valid UTF-8", host, (int)port);
+        return -1;
+    }
     WSADATA wsa;
     int ws = WSAStartup(MAKEWORD(2, 2), &wsa);
     if (ws != 0) {
+        free(whost);
         char t[600];
         win_err_text((DWORD)ws, t, sizeof(t));
         set_errk(err_buf, err_cap, pion_ioerr_kind_from_win32((uint32_t)ws), ws, "connect to %s:%d: WSAStartup: %s", host,
                  (int)port, t);
         return -1;
     }
-    WCHAR *whost = utf8_to_wide(host);
-    if (!whost) {
-        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: host is not valid UTF-8", host, (int)port);
+    if (dial_woken(wake_fd)) {
+        free(whost);
+        set_errk(err_buf, err_cap, PION_IOERR_INTERRUPTED, 0, "connect cancelled");
         return -1;
     }
     /* The deadline counts from the call: name resolution cannot be
@@ -783,9 +791,14 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     }
     pion_dial_interleave(in, n, in + n);
     DialResult r;
-    int64_t fd = pion_dial_connect_targets(in + n, n, deadline, &r);
+    int64_t fd = pion_dial_connect_targets_cancel(in + n, n, deadline, &r, wake_fd);
     free(in);
     FreeAddrInfoW(res);
+    if (dial_woken(wake_fd)) {
+        if (fd >= 0) closesocket((SOCKET)fd);
+        set_errk(err_buf, err_cap, PION_IOERR_INTERRUPTED, 0, "connect cancelled");
+        return -1;
+    }
     if (fd >= 0) return (int32_t)fd;
     if (r.timed_out) {
         set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, WSAETIMEDOUT, "connect to %s:%d timed out after %d ms", host,
@@ -799,6 +812,17 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
              host, (int)port, t);
     return -1;
 }
+
+int32_t pion_dial_tcp_connect_cancel(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
+                                    int32_t wake_fd, char *err_buf, int32_t err_cap) {
+    return dial_tcp_connect(host, host_len, port, timeout_ms, wake_fd, err_buf, err_cap);
+}
+
+int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
+                             char *err_buf, int32_t err_cap) {
+    return dial_tcp_connect(host, host_len, port, timeout_ms, -1, err_buf, err_cap);
+}
+
 
 /* ---- Happy Eyeballs core ------------------------------------------------- */
 

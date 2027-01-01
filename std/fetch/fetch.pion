@@ -856,7 +856,10 @@ fn tcp_open(
   what : ErrorKind,
 ) -> Result[Int, FetchError] {
   let (ms, by_total) = connect_budget(d, cto)?
-  let r = dial::tcp_connect_timeout(w, host, port, ms)
+  let r = match d.ab {
+    Some(ab) => (ab.dial)(w, host, port, ms)
+    None => dial::tcp_connect_timeout(w, host, port, ms)
+  }
   // A cancel during the connect: `Aborted` (without the dial's cause), a
   // socket that connected meanwhile closed again.
   if aborting(d) {
@@ -1006,7 +1009,11 @@ fn tls_write(w : World, t : tls::TlsConn, head : String, body : Bytes, d : Deadl
   } else {
     head
   }
-  match tls::tls_write(w, t, all) {
+  let wrote = match d.ab {
+    Some(ab) => (ab.write)(w, t, all)
+    None => tls::tls_write(w, t, all)
+  }
+  match wrote {
     Ok(_) => ()
     Err(e) => return Err(tls_write_err(w, t, d, e))
   }
@@ -1023,7 +1030,11 @@ fn tls_write(w : World, t : tls::TlsConn, head : String, body : Bytes, d : Deadl
       Ok(_) => ()
       Err(e) => return Err(ferr(ErrorKind::Tls, e))
     }
-    match tls::tls_write_bytes(w, t, body) {
+    let wrote = match d.ab {
+      Some(ab) => (ab.write_bytes)(w, t, body)
+      None => tls::tls_write_bytes(w, t, body)
+    }
+    match wrote {
       Ok(_) => ()
       Err(e) => return Err(tls_write_err(w, t, d, e))
     }
@@ -1074,10 +1085,17 @@ fn tls_over(
     write_timeout_ms: 0,
     alpn: [],
   }
-  match tls::tls_wrap_fd_with(w, fd, u.host, u.port, cfg) {
+  let wrapped = match d.ab {
+    Some(ab) => (ab.wrap)(w, fd, u.host, u.port, cfg)
+    None => {
+      let result = tls::tls_wrap_fd_with(w, fd, u.host, u.port, cfg)
+      if result is Err(_) { tcp_close(w, fd) }
+      result
+    }
+  }
+  match wrapped {
     Ok(t) => tls_ready(w, t, d)
     Err(e) => {
-      tcp_close(w, fd)
       // (a cancel during the handshake: `connect_timed_out` says `Aborted`)
       if aborting(d) || (rem > 0 && e.contains("timed out")) {
         Err(connect_timed_out(d, by_total, what, cto, e))
@@ -1101,7 +1119,11 @@ fn tls_open(w : World, u : Url, verify : Bool, cto : Int, d : Deadline) -> Resul
   let (ms, by_total) = connect_budget(d, cto)?
   if tls::tls_prefers_native_connect() {
     let cfg = tls::TlsConfig::{ verify_cert: verify, connect_timeout_ms: ms, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
-    return match tls::tls_connect_with(w, u.host, u.port, cfg) {
+    let connected = match d.ab {
+      Some(ab) => (ab.connect)(w, u.host, u.port, cfg)
+      None => tls::tls_connect_with(w, u.host, u.port, cfg)
+    }
+    return match connected {
       Ok(t) => tls_ready(w, t, d)
       Err(e) =>
       if aborting(d) || e.contains("timed out") {

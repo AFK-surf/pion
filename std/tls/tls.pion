@@ -72,6 +72,35 @@ extern "C" fn c_tls_wrap_fd_ex(
   err_cap : Int,
 ) -> Ptr = "pion_tls_wrap_fd_ex"
 
+extern "C" fn c_tls_native_connect_cancel(
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  connect_timeout_ms : Int,
+  alpn_csv : Ptr,
+  out_fd : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+  cancel : Int64,
+) -> Ptr = "pion_tls_native_connect_cancel"
+extern "C" fn c_tls_wrap_fd_cancel(
+  fd : Int,
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  timeout_ms : Int,
+  alpn_csv : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+  cancel : Int64,
+) -> Ptr = "pion_tls_wrap_fd_cancel"
+
+extern "C" fn c_tls_cancel_open() -> Int64 = "pion_tls_cancel_open"
+extern "C" fn c_tls_cancel_close(token : Int64) -> Unit = "pion_tls_cancel_close"
+extern "C" fn c_tls_cancel_signal(token : Int64) -> Unit = "pion_tls_cancel_signal"
+extern "C" fn c_tls_cancel_finish(token : Int64) -> Int = "pion_tls_cancel_finish"
+extern "C" fn c_tls_cancel_write_start(token : Int64, conn : Ptr) -> Int = "pion_tls_cancel_write_start"
+
 extern "C" fn c_tls_native_connect() -> Int = "pion_tls_native_connect"
 
 extern "C" fn c_tls_client_ready(verify_cert : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_tls_client_ready"
@@ -225,6 +254,66 @@ pub struct TlsConn {
 #derive(Eq)
 pub struct TlsWaker {
   token : Int64
+}
+
+/// A scoped, one-shot cancellation handle, `Send`.
+pub struct TlsCancel {
+  state : Mutex[TlsCancelState]
+}
+
+struct TlsCancelState {
+  token : Int64
+  mut used : Bool
+  mut active : Bool
+  mut closed : Bool
+}
+
+/// Runs `f` with a fresh TLS cancellation handle. Any operation that uses
+/// the handle must return before `f` returns. A signal after this scope is a no-op.
+pub fn tls_with_cancel[R](w : World, f : (TlsCancel) -> Result[R, String]) -> Result[R, String] {
+  let _ = w
+  let token = unsafe { c_tls_cancel_open() }
+  if token == 0L {
+    return Err("TLS cancellation setup failed")
+  }
+  let c = TlsCancel::{ state: Mutex::new(TlsCancelState::{ token: token, used: false, active: false, closed: false }) }
+  let result = f(c)
+  c.state.with_lock(fn(v : TlsCancelState) -> Unit {
+    v.closed = true
+    if !v.active {
+      unsafe { c_tls_cancel_close(v.token) }
+    }
+  })
+  result
+}
+
+/// Cancels the single handshake or write using `c`, from any thread.
+/// Cancellation remains observable until the scope ends.
+pub fn tls_cancel(w : World, c : TlsCancel) -> Unit {
+  let _ = w
+  c.state.with_lock(fn(v : TlsCancelState) -> Unit {
+    if !v.closed {
+      unsafe { c_tls_cancel_signal(v.token) }
+    }
+  })
+}
+
+fn tls_cancel_claim(c : TlsCancel) -> Int64 {
+  c.state.with_lock(fn(v : TlsCancelState) -> Int64 {
+    if v.closed || v.used { return 0L }
+    v.used = true
+    v.active = true
+    v.token
+  })
+}
+
+fn tls_cancel_release(c : TlsCancel) -> Unit {
+  c.state.with_lock(fn(v : TlsCancelState) -> Unit {
+    v.active = false
+    if v.closed {
+      unsafe { c_tls_cancel_close(v.token) }
+    }
+  })
 }
 
 /// A listening TLS server socket. `port` is the bound port (the ephemeral one
@@ -674,24 +763,53 @@ pub fn tls_connect_with(
       }
     }
   }
+  tls_connect_native(host, port, cfg, alpn_csv, fn(p : Int, v : Int, to : Int, args : TlsStart) -> Ptr {
+    unsafe { c_tls_connect_ex(args.host, p, v, to, args.alpn, args.fd_out, args.err, 512) }
+  })
+}
+
+/// Connects and handshakes using the platform's native client.
+/// On other platforms pair `dial::tcp_connect_cancel` with `tls_wrap_fd_cancel`.
+pub fn tls_connect_native_cancel(w : World, host : String, port : Int, cfg : TlsConfig, cancel : TlsCancel) -> Result[TlsConn, String] {
+  let alpn_csv = preflight_text(host, cfg, false)?
+  let token = tls_cancel_claim(cancel)
+  if token == 0L {
+    return Err("TLS cancellation handle closed or already used")
+  }
+  let result = tls_connect_native(host, port, cfg, alpn_csv,
+    fn(p : Int, v : Int, to : Int, args : TlsStart) -> Ptr {
+      unsafe { c_tls_native_connect_cancel(args.host, p, v, to, args.alpn, args.fd_out, args.err, 512, token) }
+  })
+  let cancelled = (unsafe { c_tls_cancel_finish(token) }) != 0
+  tls_cancel_release(cancel)
+  match result {
+    Ok(conn) => {
+      if cancelled {
+        tls_close(w, conn)
+        return Err("TLS handshake cancelled")
+      }
+      Ok(conn)
+    }
+    Err(e) => Err(if cancelled { "TLS handshake cancelled" } else { e })
+  }
+}
+
+struct TlsStart {
+  host : Ptr
+  alpn : Ptr
+  err : Ptr
+  fd_out : Ptr
+}
+
+fn tls_connect_native(host : String, port : Int, cfg : TlsConfig, alpn_csv : String,
+  start : (Int, Int, Int, TlsStart) -> Ptr) -> Result[TlsConn, String] {
   let out_fd = unsafe { ptr_alloc(8L) }
   unsafe { ptr_write_i32(out_fd, 0L, -1) }
   let err_buf = unsafe { ptr_alloc(512L) }
   unsafe { ptr_write_i32(err_buf, 0L, 0) }
   let vflag = if cfg.verify_cert { 1 } else { 0 }
   let alpn_ptr = if alpn_csv.length() > 0 { unsafe { alpn_csv.as_cstr() } } else { ptr_null() }
-  let h = unsafe {
-    c_tls_connect_ex(
-      host.as_cstr(),
-      port,
-      vflag,
-      cfg.connect_timeout_ms,
-      alpn_ptr,
-      out_fd,
-      err_buf,
-      512,
-    )
-  }
+  let h = unsafe { start(port, vflag, cfg.connect_timeout_ms, TlsStart::{ host: host.as_cstr(), alpn: alpn_ptr, err: err_buf, fd_out: out_fd }) }
   let fd = unsafe { ptr_read_i32(out_fd, 0L) }
   unsafe { ptr_free(out_fd) }
   if ptr_is_null(h) {
@@ -801,13 +919,49 @@ pub fn tls_wrap_fd_with(
   port : Int,
   cfg : TlsConfig,
 ) -> Result[TlsConn, String] {
+  let _ = w
+  tls_wrap_fd_core(fd, host, port, cfg, fn(s : Int, p : Int, v : Int, to : Int, args : TlsStart) -> Ptr {
+    unsafe { c_tls_wrap_fd_ex(s, args.host, p, v, to, args.alpn, args.err, 512) }
+  })
+}
+
+/// Handshakes over `fd` with cross-thread cancellation.
+/// Takes ownership of `fd` on entry, closing it on every failure, including cancellation.
+pub fn tls_wrap_fd_cancel(w : World, fd : Int, host : String, port : Int, cfg : TlsConfig, cancel : TlsCancel) -> Result[TlsConn, String] {
+  let token = tls_cancel_claim(cancel)
+  if token == 0L {
+    tcp_close(w, fd)
+    return Err("TLS cancellation handle closed or already used")
+  }
+  let result = tls_wrap_fd_core(fd, host, port, cfg,
+    fn(s : Int, p : Int, v : Int, to : Int, args : TlsStart) -> Ptr {
+      unsafe { c_tls_wrap_fd_cancel(s, args.host, p, v, to, args.alpn, args.err, 512, token) }
+  })
+  let cancelled = (unsafe { c_tls_cancel_finish(token) }) != 0
+  tls_cancel_release(cancel)
+  match result {
+    Err(e) => {
+      tcp_close(w, fd)
+      Err(if cancelled { "TLS handshake cancelled" } else { e })
+    }
+    Ok(conn) => {
+      if cancelled {
+        tls_close(w, conn)
+        return Err("TLS handshake cancelled")
+      }
+      Ok(conn)
+    }
+  }
+}
+
+fn tls_wrap_fd_core(fd : Int, host : String, port : Int, cfg : TlsConfig, start : (Int, Int, Int, Int, TlsStart) -> Ptr) -> Result[TlsConn, String] {
   // Before the fd is touched (an empty host only without verification).
   let alpn_csv = preflight_text(host, cfg, !cfg.verify_cert)?
   let err_buf = unsafe { ptr_alloc(512L) }
   unsafe { ptr_write_i32(err_buf, 0L, 0) }
   let vflag = if cfg.verify_cert { 1 } else { 0 }
   let alpn_ptr = if alpn_csv.length() > 0 { unsafe { alpn_csv.as_cstr() } } else { ptr_null() }
-  let h = unsafe { c_tls_wrap_fd_ex(fd, host.as_cstr(), port, vflag, cfg.connect_timeout_ms, alpn_ptr, err_buf, 512) }
+  let h = unsafe { start(fd, port, vflag, cfg.connect_timeout_ms, TlsStart::{ host: host.as_cstr(), alpn: alpn_ptr, err: err_buf, fd_out: ptr_null() }) }
   if ptr_is_null(h) {
     let msg = unsafe { cstr_to_str(err_buf) }
     unsafe { ptr_free(err_buf) }
@@ -1100,6 +1254,39 @@ pub fn tls_write_imm_bytes_view(
   }
   unsafe { ptr_free(err_buf) }
   Ok(n)
+}
+
+/// Writes `data` with cross-thread cancellation. Cancellation closes the
+/// connection because some bytes may already have been written.
+pub fn tls_write_cancel(w : World, conn : TlsConn, data : String, cancel : TlsCancel) -> Result[Int, String] {
+  tls_cancellable_write(w, conn, cancel, fn() -> Result[Int, String] { tls_write(w, conn, data) })
+}
+
+/// Like `tls_write_cancel`, for a byte buffer.
+pub fn tls_write_bytes_cancel(w : World, conn : TlsConn, data : Bytes, cancel : TlsCancel) -> Result[Int, String] {
+  tls_cancellable_write(w, conn, cancel, fn() -> Result[Int, String] { tls_write_bytes(w, conn, data) })
+}
+
+fn tls_cancellable_write(w : World, conn : TlsConn, cancel : TlsCancel, write : () -> Result[Int, String]) -> Result[Int, String] {
+  if tls_is_closed(conn) {
+    return Err("TLS write on closed connection")
+  }
+  let token = tls_cancel_claim(cancel)
+  if token == 0L {
+    return Err("TLS cancellation handle closed or already used")
+  }
+  let result = if (unsafe { c_tls_cancel_write_start(token, conn.handle) }) != 0 {
+    write()
+  } else {
+    Err("TLS write cancelled")
+  }
+  let cancelled = (unsafe { c_tls_cancel_finish(token) }) != 0
+  tls_cancel_release(cancel)
+  if cancelled {
+    tls_close(w, conn)
+    return Err("TLS write cancelled")
+  }
+  result
 }
 
 /// Returns the transport cause of the last backend read or write. Query it
