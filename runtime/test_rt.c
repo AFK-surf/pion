@@ -11774,6 +11774,97 @@ static void test_fs_tristate_strict(int argc, char **argv) {
     assert(st == -1 && r != NULL && pion_str_len(r) > 0);
     pion_rc_dec(r);
     pion_rc_dec(s_win_nul);
+
+    /* Windows FILE_SHARE_DELETE interop (ST, keeps pion_mt_flag == 0):
+     * hold a shared handle across read/read_strict/read_bytes/write/append,
+     * verify empty-truncate and empty-append semantics, and dir write/append -> 0. */
+    {
+        char hold_p[500], app_empty_p[500];
+        wchar_t w_hold[512];
+        snprintf(hold_p, sizeof(hold_p), "%s/share_hold.txt", dir);
+        snprintf(app_empty_p, sizeof(app_empty_p), "%s/append_empty.txt", dir);
+        assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, hold_p, -1, w_hold, 512) > 0);
+        void *s_hold = pion_str_from_cstr(hold_p, -1);
+        void *s_app_empty = pion_str_from_cstr(app_empty_p, -1);
+        void *init_val = pion_str_from_cstr("initial-hold-data", 17);
+        void *tail_val = pion_str_from_cstr("-tail", 5);
+        void *joined_val = pion_str_from_cstr("initial-hold-data-tail", 22);
+        void *rewr_val = pion_str_from_cstr("rewritten", 9);
+
+        assert(pion_world_fs_write(w, s_hold, init_val) == 1);
+        HANDLE h_hold = CreateFileW(w_hold, GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        assert(h_hold != INVALID_HANDLE_VALUE);
+
+        int32_t rok = 0;
+        r = pion_world_fs_read(w, s_hold, &rok);
+        assert(rok == 1 && r != NULL && pion_str_eq(r, init_val) == 1);
+        pion_rc_dec(r);
+        r = pion_world_fs_read_strict(w, s_hold, 0, &st);
+        assert(st == 1 && r != NULL && pion_str_eq(r, init_val) == 1);
+        pion_rc_dec(r);
+        r = pion_world_fs_read_bytes(w, s_hold, &rok);
+        assert(rok == 1 && r != NULL && pion_bytes_len(r) == 17 &&
+               memcmp(((PionBytes *)r)->data, "initial-hold-data", 17) == 0);
+        pion_rc_dec(r);
+
+        assert(pion_world_fs_append(w, s_hold, empty_body) == 1);
+        r = pion_world_fs_read_strict(w, s_hold, 0, &st);
+        assert(st == 1 && r != NULL && pion_str_eq(r, init_val) == 1);
+        pion_rc_dec(r);
+
+        assert(pion_world_fs_append(w, s_hold, tail_val) == 1);
+        r = pion_world_fs_read_strict(w, s_hold, 0, &st);
+        assert(st == 1 && r != NULL && pion_str_eq(r, joined_val) == 1);
+        pion_rc_dec(r);
+
+        assert(pion_world_fs_write(w, s_hold, empty_body) == 1);
+        r = pion_world_fs_read_strict(w, s_hold, 0, &st);
+        assert(st == 1 && r != NULL && pion_str_len(r) == 0);
+        pion_rc_dec(r);
+
+        assert(pion_world_fs_write(w, s_hold, rewr_val) == 1);
+        assert(pion_world_fs_append(w, s_hold, empty_body) == 1);
+        r = pion_world_fs_read_strict(w, s_hold, 0, &st);
+        assert(st == 1 && r != NULL && pion_str_eq(r, rewr_val) == 1);
+        pion_rc_dec(r);
+
+        /* POSIX rename-over-open: while h_hold remains open with FILE_SHARE_DELETE,
+         * atomic replace must succeed immediately; h_hold still reads old bytes while
+         * reopening the path sees the replacement. */
+        void *atom_val = pion_str_from_cstr("atomic-over-open", 16);
+        void *atom_bytes = pion_bytes_from_ptr("atomic-over-open", 16);
+        assert(pion_fs_write_atomic_bytes(s_hold, atom_bytes) == 1);
+        assert(SetFilePointer(h_hold, 0, NULL, FILE_BEGIN) == 0);
+        char old_buf[32];
+        DWORD old_got = 0;
+        assert(ReadFile(h_hold, old_buf, sizeof(old_buf), &old_got, NULL));
+        assert(old_got == 9 && memcmp(old_buf, "rewritten", 9) == 0);
+        r = pion_world_fs_read_strict(w, s_hold, 0, &st);
+        assert(st == 1 && r != NULL && pion_str_eq(r, atom_val) == 1);
+        pion_rc_dec(r);
+        pion_rc_dec(atom_bytes);
+        pion_rc_dec(atom_val);
+
+        assert(CloseHandle(h_hold));
+
+        assert(pion_world_fs_write(w, s_sub, init_val) == 0);
+        assert(pion_world_fs_append(w, s_sub, init_val) == 0);
+        assert(pion_world_fs_append(w, s_app_empty, empty_body) == 1);
+        r = pion_world_fs_read_strict(w, s_app_empty, 0, &st);
+        assert(st == 1 && r != NULL && pion_str_len(r) == 0);
+        pion_rc_dec(r);
+
+        assert(pion_world_fs_remove_strict(w, s_hold, &st) == NULL && st == 1);
+        assert(pion_world_fs_remove_strict(w, s_app_empty, &st) == NULL && st == 1);
+        pion_rc_dec(rewr_val);
+        pion_rc_dec(joined_val);
+        pion_rc_dec(tail_val);
+        pion_rc_dec(init_val);
+        pion_rc_dec(s_app_empty);
+        pion_rc_dec(s_hold);
+    }
 #else
     /* POSIX writerless FIFO must fail immediately (O_NONBLOCK + !S_ISREG), never hang. */
     char fifo_p[500], link_p[500], dlink_p[500];
@@ -11840,6 +11931,151 @@ static void test_fs_tristate_strict(int argc, char **argv) {
     pion_rc_dec(w);
     printf("[PASS] fs_tristate_strict (read/read_bytes/remove 1/0/-1, empty, ENOTDIR, dir, NUL, POSIX FIFO/symlink)\n");
 }
+
+#ifdef _WIN32
+typedef struct {
+    const char *path;
+    _Atomic int started;
+    _Atomic int stop;
+    _Atomic int64_t reads;
+    _Atomic int bad;
+    int bad_mode;
+    int bad_status;
+    int64_t bad_len;
+} WinShareRaceCtx;
+
+static void win_share_fill_payload(char buf[4096], int gen) {
+    char hdr[8];
+    int hn = snprintf(hdr, sizeof(hdr), "P%04d:", gen);
+    assert(hn == 6);
+    memcpy(buf, hdr, 6);
+    memset(buf + 6, (int)('a' + (gen % 26)), 4096 - 6);
+}
+
+static int win_share_payload_valid(const char *data, int64_t len) {
+    if (len != 4096 || !data || data[0] != 'P' || data[5] != ':') return 0;
+    int gen = 0;
+    for (int i = 1; i <= 4; i++) {
+        if (data[i] < '0' || data[i] > '9') return 0;
+        gen = gen * 10 + (data[i] - '0');
+    }
+    char fill = (char)('a' + (gen % 26));
+    for (int64_t i = 6; i < len; i++) {
+        if (data[i] != fill) return 0;
+    }
+    return 1;
+}
+
+static DWORD WINAPI win_share_reader_thread(LPVOID arg) {
+    WinShareRaceCtx *ctx = (WinShareRaceCtx *)arg;
+    void *s_path = pion_str_from_cstr(ctx->path, -1);
+    atomic_store_explicit(&ctx->started, 1, memory_order_release);
+    int64_t iter = 0;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        int mode = (int)(iter & 3);
+        int32_t st = -99;
+        void *r = NULL;
+        int valid = 0;
+        int64_t rlen = -1;
+        if (mode == 0) {
+            r = pion_world_fs_read(NULL, s_path, &st);
+            if (st == 1 && r) {
+                rlen = pion_str_len(r);
+                valid = win_share_payload_valid(((PionString *)r)->data, rlen);
+            }
+        } else if (mode == 1) {
+            r = pion_world_fs_read_strict(NULL, s_path, 0, &st);
+            if (st == 1 && r) {
+                rlen = pion_str_len(r);
+                valid = win_share_payload_valid(((PionString *)r)->data, rlen);
+            }
+        } else if (mode == 2) {
+            r = pion_world_fs_read_strict(NULL, s_path, 1, &st);
+            if (st == 1 && r) {
+                rlen = pion_bytes_len(r);
+                valid = win_share_payload_valid((const char *)((PionBytes *)r)->data, rlen);
+            }
+        } else {
+            r = pion_world_fs_read_bytes(NULL, s_path, &st);
+            if (st == 1 && r) {
+                rlen = pion_bytes_len(r);
+                valid = win_share_payload_valid((const char *)((PionBytes *)r)->data, rlen);
+            }
+        }
+        if (!valid && atomic_fetch_add_explicit(&ctx->bad, 1, memory_order_relaxed) == 0) {
+            ctx->bad_mode = mode;
+            ctx->bad_status = (int)st;
+            ctx->bad_len = rlen;
+        }
+        if (r) pion_rc_dec(r);
+        atomic_fetch_add_explicit(&ctx->reads, 1, memory_order_relaxed);
+        iter++;
+    }
+    pion_rc_dec(s_path);
+    return 0;
+}
+
+static void test_win_mt_file_share_delete(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    char dir[440], race[500];
+    snprintf(dir, sizeof(dir), "%s/pion_win_share_%d", pion_test_tmpdir(), pion_test_getpid());
+    snprintf(race, sizeof(race), "%s/share_race.txt", dir);
+    void *s_dir = pion_str_from_cstr(dir, -1);
+    void *s_race = pion_str_from_cstr(race, -1);
+    assert(pion_world_fs_mkdir_p(w, s_dir) == 1);
+
+    char payload[4096];
+    win_share_fill_payload(payload, 0);
+    void *b0 = pion_bytes_from_ptr(payload, (int64_t)sizeof(payload));
+    assert(pion_fs_write_atomic_bytes(s_race, b0) == 1);
+    pion_rc_dec(b0);
+
+    WinShareRaceCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.path = race;
+    HANDLE th = CreateThread(NULL, 0, win_share_reader_thread, &ctx, 0, NULL);
+    assert(th != NULL);
+    while (!atomic_load_explicit(&ctx.started, memory_order_acquire)) {
+        SwitchToThread();
+    }
+
+    for (int gen = 1; gen <= 200; gen++) {
+        win_share_fill_payload(payload, gen);
+        void *bg = pion_bytes_from_ptr(payload, (int64_t)sizeof(payload));
+        int32_t ok = pion_fs_write_atomic_bytes(s_race, bg);
+        pion_rc_dec(bg);
+        if (ok != 1) {
+            fprintf(stderr, "FAIL win_mt_file_share_delete: atomic write failed at gen=%d\n", gen);
+        }
+        assert(ok == 1);
+    }
+
+    atomic_store_explicit(&ctx.stop, 1, memory_order_release);
+    assert(WaitForSingleObject(th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(th);
+
+    int bad = atomic_load_explicit(&ctx.bad, memory_order_relaxed);
+    int64_t reads = atomic_load_explicit(&ctx.reads, memory_order_relaxed);
+    if (bad != 0) {
+        fprintf(stderr, "FAIL win_mt_file_share_delete: bad=%d reads=%" PRId64 " mode=%d status=%d len=%" PRId64 "\n",
+                bad, reads, ctx.bad_mode, ctx.bad_status, ctx.bad_len);
+    }
+    assert(bad == 0 && reads > 0);
+
+    int32_t st = -99;
+    void *final_r = pion_world_fs_read_strict(w, s_race, 1, &st);
+    assert(st == 1 && final_r != NULL && pion_bytes_len(final_r) == 4096 &&
+           memcmp(((PionBytes *)final_r)->data, payload, 4096) == 0);
+    pion_rc_dec(final_r);
+
+    assert(pion_world_fs_remove_strict(w, s_race, &st) == NULL && st == 1);
+    assert(pion_fs_rmdir(dir) == 0);
+    pion_rc_dec(s_race);
+    pion_rc_dec(s_dir);
+    pion_rc_dec(w);
+    printf("[PASS] win_mt_file_share_delete (200 atomic replaces vs %" PRId64 " concurrent reads)\n", reads);
+}
+#endif
 
 typedef struct {
     void *left;
@@ -20608,6 +20844,7 @@ int main(int argc, char **argv) {
     test_mt_exec_capture_no_fd_leak(argc, argv);
 #else
     test_win_mt_fs_write_rename_with_exec(argc, argv);
+    test_win_mt_file_share_delete(argc, argv);
 #endif
     test_tcp_loopback_mt(argc, argv);
     test_event_loop_nb(argc, argv);
