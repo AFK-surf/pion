@@ -63,36 +63,39 @@ fn ls_count_hex_arr(e : Expr, src : String, offs : Array[Int]) -> Int {
 }
 
 ///|
+fn ls_emit_diag(sp : Span, code : String, msg : String, exp : String, found : String, fix : String, out : Array[Diagnostic]) -> Unit {
+  out.push(Diagnostic::{ file: sp.file, line: sp.line, col: sp.col, code: code, message: msg, expected: exp, found: found, fixit: fix, edits: [], mend: "", sources: [], unplaced: [] })
+}
+
+///|
 fn ls_emit_raw_hex(sp : Span, label : String, count : Int, out : Array[Diagnostic]) -> Unit {
   if count <= LS_RAW_HEX_PUSH_LIMIT { return }
-  out.push(Diagnostic::{
-    file: sp.file, line: sp.line, col: sp.col, code: "L_RAW_HEX_PUSH",
-    message: label + " has " + count.to_string() + " raw hexadecimal `.push(0x..)` / `write_byte` / `push_bytes` / `extend` bytes (limit: " + LS_RAW_HEX_PUSH_LIMIT.to_string() + "); extract named constants or a declarative byte table",
-    expected: "<= " + LS_RAW_HEX_PUSH_LIMIT.to_string() + " raw hex pushed bytes per callable",
-    found: count.to_string() + " raw hex pushed bytes",
-    fixit: "extract named constants or a declarative byte table (e.g. `let TABLE = [0x01, ...]`)",
-    edits: [], mend: "", sources: [], unplaced: [],
-  })
+  ls_emit_diag(sp, "L_RAW_HEX_PUSH", label + " has " + count.to_string() + " raw hexadecimal `.push(0x..)` / `write_byte` / `push_bytes` / `extend` bytes (limit: " + LS_RAW_HEX_PUSH_LIMIT.to_string() + "); extract named constants or a declarative byte table", "<= " + LS_RAW_HEX_PUSH_LIMIT.to_string() + " raw hex pushed bytes per callable", count.to_string() + " raw hex pushed bytes", "extract named constants or a declarative byte table (e.g. `let TABLE = [0x01, ...]`)", out)
+}
+
+///|
+fn ls_is_push_bytes_name(m : String) -> Bool {
+  m == "extend" || m == "push_bytes" || irc_ends_with(m, "_push_bytes")
 }
 
 ///|
 fn ls_count_expr(tc : TypeChecker, e : Expr, src : String, offs : Array[Int], count_self : Bool, out : Array[Diagnostic]) -> Int {
   match e {
     EClosure(params, _, body, csp) => {
-      for p in params { match p.default_expr { Some(de) => { let _ = ls_count_expr(tc, de, src, offs, false, out) }; None => () } }
+      ls_count_param_defaults(tc, params, src, offs, out)
       ls_emit_raw_hex(csp, "closure", ls_count_stmts(tc, body, src, offs, true, out), out); 0
     }
     EMethodCall(obj, m, args, msp) => {
       let mut n = ls_count_expr(tc, obj, src, offs, count_self, out)
       if count_self && (m == "push" || (m == "write_byte" && lint_is_builtin_sb_write_byte(tc, obj, msp))) && args.length() == 1 && ls_is_hex_byte_lit(args[0], src, offs) { n = n + 1 }
-      else if count_self && (m == "extend" || m == "push_bytes" || irc_ends_with(m, "_push_bytes")) { for a in args { n = n + ls_count_hex_arr(a, src, offs) } }
+      else if count_self && ls_is_push_bytes_name(m) { for a in args { n = n + ls_count_hex_arr(a, src, offs) } }
       for a in args { n = n + ls_count_expr(tc, a, src, offs, count_self, out) }; n
     }
     ECall(callee, args, _) => {
       let mut n = ls_count_expr(tc, callee, src, offs, count_self, out)
       if count_self {
         let cn = match callee { EIdent(nm, _) | EPath(_, nm, _) => nm; _ => "" }
-        if cn == "extend" || cn == "push_bytes" || irc_ends_with(cn, "_push_bytes") { for a in args { n = n + ls_count_hex_arr(a, src, offs) } }
+        if ls_is_push_bytes_name(cn) { for a in args { n = n + ls_count_hex_arr(a, src, offs) } }
       }
       for a in args { n = n + ls_count_expr(tc, a, src, offs, count_self, out) }; n
     }
@@ -142,10 +145,22 @@ fn ls_count_stmts(tc : TypeChecker, ss : Array[Stmt], src : String, offs : Array
 }
 
 ///|
-fn ls_check_fn(tc : TypeChecker, fd : FnDecl, src : String, offs : Array[Int], out : Array[Diagnostic]) -> Unit {
-  for p in fd.params { match p.default_expr { Some(de) => { let _ = ls_count_expr(tc, de, src, offs, false, out) }; None => () } }
-  let label = if fd.receiver_type.length() > 0 { "function `" + fd.receiver_type + "::" + fd.name + "`" } else { "function `" + fd.name + "`" }
-  ls_emit_raw_hex(fd.span, label, ls_count_stmts(tc, fd.body, src, offs, true, out), out)
+fn ls_count_param_defaults(tc : TypeChecker, params : Array[Param], src : String, offs : Array[Int], out : Array[Diagnostic]) -> Unit {
+  for p in params { match p.default_expr { Some(de) => { let _ = ls_count_expr(tc, de, src, offs, false, out) }; None => () } }
+}
+
+///|
+fn ls_check_callable(tc : TypeChecker, tls : Map[String, Bool], check_hex : Bool, label : String, sp : Span, params : Array[Param], body : Array[Stmt], src : String, offs : Array[Int], out : Array[Diagnostic]) -> Unit {
+  if check_hex {
+    ls_count_param_defaults(tc, params, src, offs, out)
+    ls_emit_raw_hex(sp, label, ls_count_stmts(tc, body, src, offs, true, out), out)
+  }
+  ls_chain_callable(tc, tls, Map([]), params, body, out)
+}
+
+///|
+fn ls_fn_label(fd : FnDecl) -> String {
+  if fd.receiver_type.length() > 0 { "function `" + fd.receiver_type + "::" + fd.name + "`" } else { "function `" + fd.name + "`" }
 }
 
 ///|
@@ -157,33 +172,17 @@ fn ls_is_matchable_chain_ty(t : Ty) -> Bool {
 }
 
 ///|
-fn ls_is_zero_int_raw(raw : String) -> Bool {
-  let mut i = 0
-  if raw.length() >= 2 && str_code_at(raw, 0) == 48 {
-    let p = str_code_at(raw, 1)
-    if p == 120 || p == 88 || p == 98 || p == 66 || p == 111 || p == 79 { i = 2 }
-  }
-  let mut end = raw.length()
-  if end > i && (str_code_at(raw, end - 1) == 76 || str_code_at(raw, end - 1) == 108) { end = end - 1 }
-  if end > i && (str_code_at(raw, end - 1) == 85 || str_code_at(raw, end - 1) == 117) { end = end - 1 }
-  if end <= i { return false }
-  while i < end { let c = str_code_at(raw, i); if c != 48 && c != 95 { return false }; i = i + 1 }
-  true
-}
-
-///|
 fn ls_is_matchable_lit(e : Expr, subj_ty : Ty) -> Bool {
   match subj_ty {
     TString => e is EString(_, _)
     TChar => e is EChar(_, _)
-    TInt | TInt64 | TInt8 => match e {
+    TInt | TInt64 | TInt8 | TUInt | TUInt64 => match e {
       EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) => true
-      EUnary("-", inner, _) => match inner { EInt(_, _) | EInt64(_, _) => true; _ => false }
-      _ => false
-    }
-    TUInt | TUInt64 => match e {
-      EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) => true
-      EUnary("-", inner, _) => match inner { EInt(r, _) | EInt64(r, _) | EUInt(r, _) | EUInt64(r, _) => ls_is_zero_int_raw(r); _ => false }
+      EUnary("-", inner, _) => match inner {
+        EInt(_, _) | EInt64(_, _) => !(subj_ty is TUInt || subj_ty is TUInt64) || li_parse_int_bits(inner) == Some(0UL)
+        EUInt(_, _) | EUInt64(_, _) => (subj_ty is TUInt || subj_ty is TUInt64) && li_parse_int_bits(inner) == Some(0UL)
+        _ => false
+      }
       _ => false
     }
     _ => false
@@ -206,7 +205,7 @@ fn ls_chain_subject_root(e : Expr) -> Option[String] {
 ///|
 fn ls_valid_chain_subject(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], e : Expr) -> Option[Ty] {
   let root = ls_chain_subject_root(lint_builtin_length_recv(tc, e).unwrap_or(e))?
-  if !shadow.contains(root) && (tc.thread_local_consts.contains(root) || tls.contains(root)) { return None }
+  if !shadow.contains(root) && tls.contains(root) { return None }
   match tc_expr_ty_get(tc, expr_span(e)) { Some(t) if ls_is_matchable_chain_ty(t) => Some(t); _ => None }
 }
 
@@ -303,39 +302,10 @@ fn ls_keys_eq(a1 : Int, s1 : Option[(Expr, Ty)], t1 : Option[Array[(Expr, Ty)]],
 }
 
 ///|
-fn ls_expr_diverges(e : Expr) -> Bool {
-  match e {
-    EBlock(ss, _) => ls_stmts_diverge(ss)
-    EIf(_, ts, Some(ee), _) => ls_stmts_diverge(ts) && ls_expr_diverges(ee)
-    EMatch(_, arms, _) if arms.length() > 0 => { for a in arms { if !ls_expr_diverges(a.body) { return false } }; true }
-    _ => false
-  }
-}
-
-///|
-fn ls_stmts_diverge(ss : Array[Stmt]) -> Bool {
-  for s in ss {
-    match s {
-      SReturn(_, _) | SBreak(_) | SContinue(_) => return true
-      SExpr(e, _) => if ls_expr_diverges(e) { return true }
-      _ => ()
-    }
-  }
-  false
-}
-
-///|
 fn ls_emit_if_else_chain(sp : Span, count : Int, arity : Int, out : Array[Diagnostic]) -> Unit {
   if count < LS_IF_ELSE_CHAIN_MIN { return }
   let target = if arity == 2 { "`match (a, b)`" } else if arity == 3 { "`match (a, b, c)`" } else { "`match`" }
-  out.push(Diagnostic::{
-    file: sp.file, line: sp.line, col: sp.col, code: "L_IF_ELSE_LITERAL_CHAIN",
-    message: "`if/else if` chain has " + count.to_string() + " literal equality branches on the same value" + (if arity > 1 { " tuple" } else { "" }) + "; rewrite as " + target,
-    expected: target + " expression for >= " + LS_IF_ELSE_CHAIN_MIN.to_string() + " literal branches",
-    found: count.to_string() + " consecutive `if/else if` branches",
-    fixit: "rewrite the chain as a " + target + " expression on the repeated subject" + (if arity > 1 { "s" } else { "" }),
-    edits: [], mend: "", sources: [], unplaced: [],
-  })
+  ls_emit_diag(sp, "L_IF_ELSE_LITERAL_CHAIN", "`if/else if` chain has " + count.to_string() + " literal equality branches on the same value" + (if arity > 1 { " tuple" } else { "" }) + "; rewrite as " + target, target + " expression for >= " + LS_IF_ELSE_CHAIN_MIN.to_string() + " literal branches", count.to_string() + " consecutive `if/else if` branches", "rewrite the chain as a " + target + " expression on the repeated subject" + (if arity > 1 { "s" } else { "" }), out)
 }
 
 ///|
@@ -365,11 +335,7 @@ fn ls_walk_if_chain(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[Stri
 fn ls_chain_expr(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], e : Expr, out : Array[Diagnostic]) -> Unit {
   match e {
     EIf(c, ts, eo, sp) => ls_walk_if_chain(tc, tls, shadow, c, ts, eo, sp, 0, sp, out)
-    EClosure(params, _, body, _) => {
-      let saved : Array[String] = []
-      for p in params { match p.default_expr { Some(de) => ls_chain_expr(tc, tls, shadow, de, out); None => () }; ls_shadow_add(shadow, p.name, saved) }
-      ls_chain_stmts(tc, tls, shadow, body, out); ls_shadow_pop(shadow, saved)
-    }
+    EClosure(params, _, body, _) => ls_chain_callable(tc, tls, shadow, params, body, out)
     EMethodCall(obj, _, args, _) => { ls_chain_expr(tc, tls, shadow, obj, out); for a in args { ls_chain_expr(tc, tls, shadow, a, out) } }
     ECall(callee, args, _) => { ls_chain_expr(tc, tls, shadow, callee, out); for a in args { ls_chain_expr(tc, tls, shadow, a, out) } }
     EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => ls_chain_expr(tc, tls, shadow, x, out)
@@ -398,6 +364,15 @@ fn ls_chain_expr(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String,
 }
 
 ///|
+fn ls_chain_bind_stmt(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], s : Stmt, saved : Array[String], out : Array[Diagnostic]) -> Unit {
+  match s {
+    SLet(n, _, _, init, _) => { ls_chain_expr(tc, tls, shadow, init, out); ls_shadow_add(shadow, n, saved) }
+    SLetTuple(ns, _, init, _) => { ls_chain_expr(tc, tls, shadow, init, out); for n in ns { ls_shadow_add(shadow, n, saved) } }
+    _ => ls_chain_stmts(tc, tls, shadow, [s], out)
+  }
+}
+
+///|
 fn ls_chain_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], ss : Array[Stmt], out : Array[Diagnostic]) -> Unit {
   let saved : Array[String] = []
   let mut run_arity = 0; let mut run_cnt = 0; let mut run_sp = span_empty()
@@ -406,7 +381,7 @@ fn ls_chain_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String
     match s {
       SExpr(EIf(c, ts, eo, sp), _) => {
         let (a, so, to) = ls_extract_cond_key(tc, tls, shadow, c)
-        if eo is None && a > 0 && ls_stmts_diverge(ts) {
+        if eo is None && a > 0 && lint_stmts_diverge(tc, ts, false) {
           if ls_keys_eq(run_arity, run_subj, run_tup, a, so, to) { run_cnt = run_cnt + 1 }
           else { ls_emit_if_else_chain(run_sp, run_cnt, run_arity, out); run_arity = a; run_cnt = 1; run_sp = sp; run_subj = so; run_tup = to }
           ls_chain_stmts(tc, tls, shadow, ts, out)
@@ -424,8 +399,7 @@ fn ls_chain_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String
         if run_cnt > 0 { ls_emit_if_else_chain(run_sp, run_cnt, run_arity, out); run_cnt = 0; run_arity = 0; run_subj = None; run_tup = None }
         match s {
           SSkipped(_) => panic(BODY_LEFT_OUT)
-          SLet(n, _, _, init, _) => { ls_chain_expr(tc, tls, shadow, init, out); ls_shadow_add(shadow, n, saved) }
-          SLetTuple(ns, _, init, _) => { ls_chain_expr(tc, tls, shadow, init, out); for n in ns { ls_shadow_add(shadow, n, saved) } }
+          SLet(_, _, _, _, _) | SLetTuple(_, _, _, _) => ls_chain_bind_stmt(tc, tls, shadow, s, saved, out)
           SExpr(init, _) | SReturn(Some(init), _) => ls_chain_expr(tc, tls, shadow, init, out)
           SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) => { ls_chain_expr(tc, tls, shadow, l, out); ls_chain_expr(tc, tls, shadow, r, out) }
           SGuard(c, b, _) => { ls_chain_expr(tc, tls, shadow, c, out); ls_chain_stmts(tc, tls, shadow, b, out); ls_shadow_add_all(shadow, flat_cond_is_names(c), saved) }
@@ -433,11 +407,7 @@ fn ls_chain_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String
           SBenchLoop(b, _) => ls_chain_stmts(tc, tls, shadow, b, out)
           SFor(init, c, step, b, _) => {
             let fs : Array[String] = []
-            match init {
-              SLet(n, _, _, ini, _) => { ls_chain_expr(tc, tls, shadow, ini, out); ls_shadow_add(shadow, n, fs) }
-              SLetTuple(ns, _, ini, _) => { ls_chain_expr(tc, tls, shadow, ini, out); for n in ns { ls_shadow_add(shadow, n, fs) } }
-              _ => ls_chain_stmts(tc, tls, shadow, [init], out)
-            }
+            ls_chain_bind_stmt(tc, tls, shadow, init, fs, out)
             ls_chain_expr(tc, tls, shadow, c, out); ls_chain_stmts(tc, tls, shadow, [step], out); ls_chain_stmts(tc, tls, shadow, b, out); ls_shadow_pop(shadow, fs)
           }
           SForRange(v, a, b, _, body, _) => { ls_chain_expr(tc, tls, shadow, a, out); ls_chain_expr(tc, tls, shadow, b, out); let fs : Array[String] = []; ls_shadow_add(shadow, v, fs); ls_chain_stmts(tc, tls, shadow, body, out); ls_shadow_pop(shadow, fs) }
@@ -452,38 +422,29 @@ fn ls_chain_stmts(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String
 }
 
 ///|
-fn ls_check_chain_body(tc : TypeChecker, tls : Map[String, Bool], params : Array[Param], body : Array[Stmt], out : Array[Diagnostic]) -> Unit {
-  let shadow : Map[String, Bool] = Map([]); let saved : Array[String] = []
+fn ls_chain_callable(tc : TypeChecker, tls : Map[String, Bool], shadow : Map[String, Bool], params : Array[Param], body : Array[Stmt], out : Array[Diagnostic]) -> Unit {
+  let saved : Array[String] = []
   for p in params { match p.default_expr { Some(de) => ls_chain_expr(tc, tls, shadow, de, out); None => () }; ls_shadow_add(shadow, p.name, saved) }
-  ls_chain_stmts(tc, tls, shadow, body, out)
+  ls_chain_stmts(tc, tls, shadow, body, out); ls_shadow_pop(shadow, saved)
 }
 
 ///|
 pub fn lint_check_structure(pkg : Package, tc : TypeChecker, raw_sources : Map[String, String], out : Array[Diagnostic]) -> Unit {
-  let tls : Map[String, Bool] = Map([])
-  for f in pkg.files { for decl in f.decls { match decl { DConst(cd) if cd.is_thread_local => tls.set(cd.name, true); _ => () } } }
+  let tls = lint_collect_tls(pkg, tc)
   for f in pkg.files {
-    let is_test_file = irc_ends_with(f.path, "_test.pion")
+    let check_hex = !irc_ends_with(f.path, "_test.pion")
     let src = raw_sources.get(f.path).unwrap_or("")
     let offs = qt_build_line_offsets(src)
     for decl in f.decls {
       match decl {
-        DFn(fd) => { if !is_test_file { ls_check_fn(tc, fd, src, offs, out) }; ls_check_chain_body(tc, tls, fd.params, fd.body, out) }
-        DExternFn(ed) => if ed.has_body {
-          if !is_test_file {
-            for p in ed.params { match p.default_expr { Some(de) => { let _ = ls_count_expr(tc, de, src, offs, false, out) }; None => () } }
-            ls_emit_raw_hex(ed.span, "function `" + ed.name + "`", ls_count_stmts(tc, ed.body, src, offs, true, out), out)
-          }
-          ls_check_chain_body(tc, tls, ed.params, ed.body, out)
-        }
-        DImpl(id) => { for md in id.methods { if !is_test_file { ls_check_fn(tc, md, src, offs, out) }; ls_check_chain_body(tc, tls, md.params, md.body, out) } }
-        DConst(cd) => { if !is_test_file { let _ = ls_count_expr(tc, cd.value, src, offs, false, out) }; ls_chain_expr(tc, tls, Map([]), cd.value, out) }
-        DStruct(sd) => {
-          for sf in sd.fields {
-            match sf.json { Some(ja) => match ja.default_expr { Some(de) => { if !is_test_file { let _ = ls_count_expr(tc, de, src, offs, false, out) }; ls_chain_expr(tc, tls, Map([]), de, out) }; None => () }; None => () }
-          }
-        }
-        DTest(td) => ls_check_chain_body(tc, tls, td.params, td.body, out)
+        DFn(fd) => ls_check_callable(tc, tls, check_hex, ls_fn_label(fd), fd.span, fd.params, fd.body, src, offs, out)
+        DExternFn(ed) => if ed.has_body { ls_check_callable(tc, tls, check_hex, "function `" + ed.name + "`", ed.span, ed.params, ed.body, src, offs, out) }
+        DImpl(id) => { for md in id.methods { ls_check_callable(tc, tls, check_hex, ls_fn_label(md), md.span, md.params, md.body, src, offs, out) } }
+        DConst(cd) => { if check_hex { let _ = ls_count_expr(tc, cd.value, src, offs, false, out) }; ls_chain_expr(tc, tls, Map([]), cd.value, out) }
+        DStruct(sd) => { for sf in sd.fields {
+          match sf.json { Some(ja) => match ja.default_expr { Some(de) => { if check_hex { let _ = ls_count_expr(tc, de, src, offs, false, out) }; ls_chain_expr(tc, tls, Map([]), de, out) }; None => () }; None => () }
+        } }
+        DTest(td) => ls_chain_callable(tc, tls, Map([]), td.params, td.body, out)
         DEnum(_) | DTrait(_) => ()
       }
     }
