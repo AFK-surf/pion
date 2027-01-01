@@ -6204,3 +6204,98 @@ test "cstub: drv_cstub_sys_hdr_sha256 isolates workspace headers and validates s
   assert_true(!ws_cached, "workspace header must never be cached in sys_fp_memo")
   assert_true(sys_ok, "system header hash or bypass check failed")
 }
+
+///|
+test "zig cc links pass -O2 and strip non-glibc targets without duplicating -s" (w : World) {
+  let count_arg = fn(argv : Array[String], needle : String) -> Int {
+    let mut n = 0
+    for a in argv {
+      if a == needle {
+        n = n + 1
+      }
+    }
+    n
+  }
+  nl_test_with_env(w, [], ["PION_TARGET_LIBC", "PION_LINK_STRIP", "PION_LDFLAGS"], fn() {
+    let set_case = fn(libc : String, strip : Bool) -> Unit {
+      if libc.length() > 0 {
+        drv_setenv("PION_TARGET_LIBC", libc)
+      } else {
+        drv_unsetenv("PION_TARGET_LIBC")
+      }
+      if strip {
+        drv_setenv("PION_LINK_STRIP", "1")
+      } else {
+        drv_unsetenv("PION_LINK_STRIP")
+      }
+    }
+    let cases : Array[(String, String, String, Bool, Array[String], Bool, Bool)] = [
+      ("amd64_sysv", "musl", "zig", false, ["-O2", "-static", "-s"], true, false),
+      ("amd64_sysv", "musl", "zig", true, ["-O2", "-static", "-s"], true, false),
+      ("arm64", "musl", "zig", false, ["-O2", "-static", "-s"], true, false),
+      ("arm64", "musl", "zig", true, ["-O2", "-static", "-s"], true, false),
+      ("amd64_sysv", "gnu.2.28", "zig", false, ["-O2"], false, false),
+      ("amd64_sysv", "gnu.2.28", "zig", true, ["-O2", "-s"], true, false),
+      ("arm64", "gnu.2.28", "zig", false, ["-O2"], false, false),
+      ("amd64_sysv", "", "zig", false, ["-O2"], false, false),
+      ("amd64_win", "", "zig", false, ["-O2", "-s"], true, false),
+      ("amd64_win", "", "zig", true, ["-O2", "-s"], true, false),
+      ("arm64_win", "", "zig", false, ["-O2", "-s"], true, false),
+      ("arm64_win", "", "zig", true, ["-O2", "-s"], true, false),
+      ("arm64_apple", "", "zig", false, ["-O2", "-Wl,-x", "-Wl,-S"], false, true),
+      ("arm64_apple", "", "zig", true, ["-O2", "-Wl,-x", "-Wl,-S"], false, true),
+      ("amd64_sysv", "", "cc", false, [], false, false),
+      ("amd64_sysv", "", "cc", true, ["-s"], true, false),
+      ("amd64_sysv", "musl", "cc", false, ["-static"], false, false),
+      ("amd64_sysv", "musl", "cc", true, ["-static", "-s"], true, false),
+      ("amd64_win", "", "cc", false, [], false, false),
+      ("amd64_win", "", "cc", true, ["-s"], true, false),
+      ("arm64_apple", "", "cc", false, [], false, false),
+      ("arm64_apple", "", "cc", true, ["-Wl,-x", "-Wl,-S"], false, true),
+    ]
+    let opts = drv_link_opts_empty()
+    for c in cases {
+      let (target, libc, driver, strip, want, want_s, want_apple_strip) = c
+      set_case(libc, strip)
+      let got = drv_target_libc_link_flags(w, target, driver)
+      if got != want {
+        panic("drv_target_libc_link_flags " + target + " libc=" + libc + " driver=" + driver + " strip=" + strip.to_string() + ": got [" + drv_join_char(got, " ") + "]")
+      }
+      let (sh_argv, sh_rsp) = drv_build_shared_link_argv(
+        w, target, driver, false, "", ["/o/a.o"], "/rt/libx.a", opts, "", "", "/o/libout", false, false, "",
+      )
+      if sh_rsp != "" {
+        let _ = fs_remove(w, sh_rsp)
+      }
+      let is_zig = driver == "zig"
+      let want_o2 = if is_zig { 1 } else { 0 }
+      let want_s_cnt = if want_s { 1 } else { 0 }
+      let want_ax_cnt = if want_apple_strip { 1 } else { 0 }
+      if count_arg(sh_argv, "-O2") != want_o2 ||
+      count_arg(sh_argv, "-Os") != 0 ||
+      count_arg(sh_argv, "-g") != 0 ||
+      count_arg(sh_argv, "-static") != 0 ||
+      count_arg(sh_argv, "-s") != want_s_cnt ||
+      count_arg(sh_argv, "-Wl,-x") != want_ax_cnt ||
+      count_arg(sh_argv, "-Wl,-S") != want_ax_cnt {
+        panic("drv_build_shared_link_argv " + target + " libc=" + libc + " driver=" + driver + " strip=" + strip.to_string() + ": " + drv_join_char(sh_argv, " "))
+      }
+    }
+    set_case("musl", false)
+    let (exe_argv, exe_rsp) = drv_build_cc_link_argv(
+      w, "amd64_sysv", "zig", false, "", ["/o/a.o"], "/rt/libx.a", opts, "", "", "/o/out", "", false, false, "",
+    )
+    if exe_rsp != "" {
+      let _ = fs_remove(w, exe_rsp)
+    }
+    if count_arg(exe_argv, "-O2") != 1 ||
+    count_arg(exe_argv, "-Os") != 0 ||
+    count_arg(exe_argv, "-static") != 1 ||
+    count_arg(exe_argv, "-s") != 1 {
+      panic("drv_build_cc_link_argv zig musl: " + drv_join_char(exe_argv, " "))
+    }
+    assert_true(drv_check_profile_strip_flags(w, [], 1) is Ok(_), "profile strip check ignores driver flags")
+    assert_true(drv_check_profile_strip_flags(w, ["-O2"], 1) is Ok(_), "profile strip check allows -O2")
+    assert_true(drv_check_profile_strip_flags(w, ["-O2", "-s"], 1) is Err(_), "profile strip check rejects user -s")
+  })
+}
