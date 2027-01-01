@@ -1303,7 +1303,7 @@ fn p_json_attr_err(p : Parser, sp : Span, msg : String, found : String, fixit : 
     sp,
     "E_DERIVE_ATTR",
     msg,
-    "`#json(rename = \"...\", default = <expr>, skip, omit_default)`",
+    "`#json(rename = \"...\", default = <expr>, skip, omit_default, keep_default)`",
     found,
     fixit,
   )
@@ -1378,6 +1378,7 @@ fn p_parse_member_json_attr(p : Parser, has_json : Bool, is_field : Bool) -> Opt
     let mut dflt : Option[Expr] = None
     let mut skip = false
     let mut omit = false
+    let mut keep = false
     let mut bad = false
     while !p_list_eof(p, TRParen) {
       match p_peek_kind(p) {
@@ -1400,7 +1401,7 @@ fn p_parse_member_json_attr(p : Parser, has_json : Bool, is_field : Bool) -> Opt
           "`" + raw
         }
       }
-      let allowed = if is_field { ["rename", "default", "skip", "omit_default"] } else { ["rename"] }
+      let allowed = if is_field { ["rename", "default", "skip", "omit_default", "keep_default"] } else { ["rename"] }
       let mut known = false
       let mut ai = 0
       while ai < allowed.length() {
@@ -1411,12 +1412,12 @@ fn p_parse_member_json_attr(p : Parser, has_json : Bool, is_field : Bool) -> Opt
       }
       if !known {
         bad = true
-        let hint = if !is_field && (key == "default" || key == "skip" || key == "omit_default") {
+        let hint = if !is_field && (key == "default" || key == "skip" || key == "omit_default" || key == "keep_default") {
           "an enum variant only takes `rename`; remove `" + key + "`"
         } else {
           match find_closest_name(key, allowed, 2) {
             Some(c) => "did you mean `" + c + "`?"
-            None => "use " + (if is_field { "`rename`, `default`, `skip` or `omit_default`" } else { "`rename`" })
+            None => "use " + (if is_field { "`rename`, `default`, `skip`, `omit_default` or `keep_default`" } else { "`rename`" })
           }
         }
         p_json_attr_err(p, ksp, "unknown `#json` key `" + key + "` on a " + member, "`" + key + "`", hint)
@@ -1433,6 +1434,12 @@ fn p_parse_member_json_attr(p : Parser, has_json : Bool, is_field : Bool) -> Opt
           p_json_attr_err(p, ksp, "duplicate `#json` key `omit_default`", "`omit_default`", "remove the repeated `omit_default`")
         }
         omit = true
+      } else if key == "keep_default" {
+        if keep {
+          bad = true
+          p_json_attr_err(p, ksp, "duplicate `#json` key `keep_default`", "`keep_default`", "remove the repeated `keep_default`")
+        }
+        keep = true
       } else {
         let seen = if key == "rename" { rename is Some(_) } else { dflt is Some(_) }
         if seen {
@@ -1500,18 +1507,18 @@ fn p_parse_member_json_attr(p : Parser, has_json : Bool, is_field : Bool) -> Opt
       }
     }
     p_skip_semis(p)
-    if !bad && rename is None && dflt is None && !skip && !omit {
+    if !bad && rename is None && dflt is None && !skip && !omit && !keep {
       bad = true
       p_json_attr_err(
         p,
         sp,
         "empty `#json()` would be ignored",
         "`#json()`",
-        "write a key (`rename = \"...\"`, `default = <expr>`, `skip`, `omit_default`) or remove `#json()`",
+        "write a key (`rename = \"...\"`, `default = <expr>`, `skip`, `omit_default`, `keep_default`) or remove `#json()`",
       )
     }
     if !bad && out is None {
-      out = Some(JsonAttr::{ rename: rename, default_expr: dflt, skip: skip, omit_default: omit, span: sp })
+      out = Some(JsonAttr::{ rename: rename, default_expr: dflt, skip: skip, omit_default: omit, keep_default: keep, span: sp })
     }
   }
   out
@@ -1531,13 +1538,14 @@ fn p_type_expr_is_option(t : TypeExpr) -> Bool {
 /// serialized under the same JSON key.
 fn p_check_json_keys_unique(
   p : Parser,
+  can_write : Bool,
   cattr : Option[JsonContainerAttr],
   fields : Array[FieldDecl],
   variants : Array[VariantDecl],
 ) -> Unit {
-  let case = match cattr {
-    Some(ca) => ca.rename_all
-    None => ""
+  let (case, c_omit) = match cattr {
+    Some(ca) => (ca.rename_all, ca.omit_default)
+    None => ("", false)
   }
   let seen : Map[String, Bool] = Map([])
   let mut i = 0
@@ -1553,38 +1561,37 @@ fn p_check_json_keys_unique(
     match ja {
       Some(a) => {
         if a.skip {
-          if a.default_expr is None && i <= fields.length() && !p_type_expr_is_option(fields[i - 1].ty) {
-            p_json_attr_err(
-              p,
-              a.span,
-              "`#json(skip)` on field `" + name + "` needs a value for decoding: add `default = <expr>` (only `Option[_]` fields default to `None`)",
-              "`skip` without `default`",
-              "write `#json(skip, default = <expr>)`",
-            )
+          let bad = if a.default_expr is None && i <= fields.length() && !p_type_expr_is_option(fields[i - 1].ty) {
+            ("`#json(skip)` on field `" + name + "` needs a value for decoding: add `default = <expr>`", "`skip` without `default`", "write `#json(skip, default = <expr>)`")
+          } else if a.omit_default {
+            ("`#json(skip, omit_default)` on field `" + name + "`: a skipped field is never written", "`omit_default` with `skip`", "remove `omit_default`")
+          } else if a.keep_default {
+            ("`#json(skip, keep_default)` on field `" + name + "`: a skipped field is never written", "`keep_default` with `skip`", "remove `keep_default`")
+          } else {
+            ("", "", "")
           }
-          if a.omit_default {
-            p_json_attr_err(
-              p,
-              a.span,
-              "`#json(skip, omit_default)` on field `" + name + "`: a skipped field is never written, so there is nothing to omit",
-              "`omit_default` with `skip`",
-              "remove `omit_default`",
-            )
-          }
+          if bad.0.length() > 0 { p_json_attr_err(p, a.span, bad.0, bad.1, bad.2) }
           continue
         }
         match a.rename {
           Some(r) => key = r
           None => ()
         }
-        if a.omit_default && a.default_expr is None && i <= fields.length() && !p_type_expr_is_option(fields[i - 1].ty) {
-          p_json_attr_err(
-            p,
-            a.span,
-            "`#json(omit_default)` on field `" + name + "` has no value to omit: a missing key only decodes for an `Option[_]` field or one with `default = <expr>`",
-            "`omit_default` without `default`",
-            "add `default = <expr>`, make the field `Option[_]`, or remove `omit_default`",
-          )
+        let no_dflt = a.default_expr is None && i <= fields.length() && !p_type_expr_is_option(fields[i - 1].ty)
+        if a.omit_default && a.keep_default {
+          p_json_attr_err(p, a.span, "`#json(omit_default, keep_default)` contradicts itself", "`keep_default`", "remove one")
+        } else if a.keep_default && (!can_write || !c_omit || no_dflt) {
+          let msg = if !can_write {
+            "`#json(keep_default)` requires `#derive(Json)` or `#derive(ToTree)`"
+          } else if !c_omit {
+            "`#json(keep_default)` requires `#json(omit_default)` on the struct"
+          } else {
+            "`#json(keep_default)` only applies to `Option[_]` or `default = <expr>`"
+          }
+          p_json_attr_err(p, a.span, msg, "`keep_default`", "fix or remove `keep_default`")
+        }
+        if a.omit_default && no_dflt {
+          p_json_attr_err(p, a.span, "`#json(omit_default)` on `" + name + "` has no value to omit", "`omit_default` without `default`", "add `default = <expr>`, make the field `Option[_]`, or remove `omit_default`")
         }
       }
       None => ()
@@ -1971,20 +1978,22 @@ fn p_tree_entry_fields(fields : Array[FieldDecl]) -> Bool {
 fn p_check_tree_attrs(
   p : Parser,
   derive_json : Bool,
+  derive_to_tree : Bool,
   name : String,
   cattr : Option[JsonContainerAttr],
   fields : Array[FieldDecl],
 ) -> Unit {
+  let can_write = derive_json || derive_to_tree
   let no_write = fn(sp : Span) {
     p_json_attr_err(
       p,
       sp,
-      "`#json(omit_default)` says what `#derive(Json)` writes; `#derive(FromTree)` only reads",
+      "`#json(omit_default)` says what `#derive(Json)` / `#derive(ToTree)` writes; `#derive(FromTree)` only reads",
       "`omit_default` without `#derive(Json)`",
-      "remove `omit_default`, or add `Json` to `#derive(...)`",
+      "remove `omit_default`, or add `Json` / `ToTree` to `#derive(...)`",
     )
   }
-  if !derive_json {
+  if !can_write {
     for f in fields {
       match f.json {
         Some(a) => if a.omit_default {
@@ -2011,18 +2020,18 @@ fn p_check_tree_attrs(
   }
   match cattr {
     Some(ca) => {
-      if ca.omit_default && !derive_json {
+      if ca.omit_default && !can_write {
         no_write(ca.span)
       }
       if !ca.entry {
         return
       }
-      if derive_json {
+      if can_write {
         p_json_cattr_err(
           p,
           ca.span,
-          "`#json(entry)` on `" + name + "`: its rows would be read from an object, but `#derive(Json)` reads and writes them as an array of structs",
-          "`entry` with `#derive(Json)`",
+          "`#json(entry)` on `" + name + "`: its rows would be read from an object, but `#derive(Json)` / `#derive(ToTree)` writes them as an array of structs",
+          "`entry` with `#derive(Json)` or `#derive(ToTree)`",
           "derive only `FromTree` on this struct, or remove `entry`",
         )
       }
@@ -2079,10 +2088,10 @@ fn p_parse_struct_decl(
   attrs : DeclAttrs,
   start_span : Span,
 ) -> Decl {
-  if attrs.derive_json || attrs.derive_show || attrs.derive_tree {
+  if attrs.derive_json || attrs.derive_show || attrs.derive_tree || attrs.derive_to_tree {
     p.derive_count = p.derive_count + 1
   }
-  let has_json = attrs.derive_json || attrs.derive_tree
+  let has_json = attrs.derive_json || attrs.derive_tree || attrs.derive_to_tree
   // A missing `#derive(Json)` is said once, at the first `#json(...)`.
   let mut json_ok = has_json
   p_skip(p) // consume 'struct'
@@ -2174,10 +2183,10 @@ fn p_parse_struct_decl(
     None => ()
   }
   if has_json {
-    p_check_json_keys_unique(p, cjson, fields, [])
+    p_check_json_keys_unique(p, attrs.derive_json || attrs.derive_to_tree, cjson, fields, [])
   }
   if attrs.derive_tree {
-    p_check_tree_attrs(p, attrs.derive_json, name, cjson, fields)
+    p_check_tree_attrs(p, attrs.derive_json, attrs.derive_to_tree, name, cjson, fields)
   } else if cjson is Some(ca) && ca.entry {
     p_json_cattr_err(
       p,
@@ -2194,6 +2203,7 @@ fn p_parse_struct_decl(
     derive_json: attrs.derive_json,
     derive_show: attrs.derive_show,
     derive_tree: attrs.derive_tree,
+    derive_to_tree: attrs.derive_to_tree,
     derive_span: attrs.derive_span,
     json: cjson,
     name: name,
@@ -2212,10 +2222,10 @@ fn p_parse_enum_decl(
   attrs : DeclAttrs,
   start_span : Span,
 ) -> Decl {
-  if attrs.derive_json || attrs.derive_show || attrs.derive_tree {
+  if attrs.derive_json || attrs.derive_show || attrs.derive_tree || attrs.derive_to_tree {
     p.derive_count = p.derive_count + 1
   }
-  let has_json = attrs.derive_json || attrs.derive_tree
+  let has_json = attrs.derive_json || attrs.derive_tree || attrs.derive_to_tree
   let mut json_ok = has_json
   p_skip(p) // consume 'enum'
   let name = p_expect_ident(p, "enum name")
@@ -2319,8 +2329,21 @@ fn p_parse_enum_decl(
       )
     }
   }
+  if attrs.derive_to_tree && !attrs.derive_tree {
+    match cjson {
+      Some(ca) if ca.tag.length() > 0 && ca.content.length() == 0 =>
+        p_json_cattr_err(
+          p,
+          ca.span,
+          "`#derive(ToTree)` on internally tagged enum `" + name + "` is not supported; add `content = \"...\"` for adjacent tagging",
+          "`tag` without `content`",
+          "add `content = \"...\"` to `#json(...)`",
+        )
+      _ => ()
+    }
+  }
   if has_json {
-    p_check_json_keys_unique(p, cjson, [], variants)
+    p_check_json_keys_unique(p, false, cjson, [], variants)
   }
   DEnum(EnumDecl::{
     is_pub: is_pub,
@@ -2328,6 +2351,7 @@ fn p_parse_enum_decl(
     derive_json: attrs.derive_json,
     derive_show: attrs.derive_show,
     derive_tree: attrs.derive_tree,
+    derive_to_tree: attrs.derive_to_tree,
     derive_span: attrs.derive_span,
     json: cjson,
     is_try: attrs.try_attr,
@@ -3259,7 +3283,7 @@ fn p_parse_impl_decl(
             "move `#any_thread` directly above a bodied `extern \"C\" fn` declaration",
           )
         }
-        if m_attrs.derive_eq || m_attrs.derive_json || m_attrs.derive_show || m_attrs.derive_tree {
+        if m_attrs.derive_eq || m_attrs.derive_json || m_attrs.derive_show || m_attrs.derive_tree || m_attrs.derive_to_tree {
           p_err_code(
             p,
             m_attrs.derive_span,
@@ -6334,6 +6358,7 @@ pub struct DeclAttrs {
   derive_json : Bool
   derive_show : Bool
   derive_tree : Bool
+  derive_to_tree : Bool
   derive_span : Span
   derive_end_tok : Int
   /// Container-level `#json(...)` (`None` when absent or malformed);
@@ -6479,6 +6504,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut derive_json = false
   let mut derive_show = false
   let mut derive_tree = false
+  let mut derive_to_tree = false
   let mut derive_span = EMPTY_SPAN
   let mut derive_end_tok = -1
   let mut json : Option[JsonContainerAttr] = None
@@ -6861,11 +6887,13 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
                 if derive_span.line == 0 {
                   derive_span = hash_sp
                 }
-              } else if tr == "Json" || tr == "Show" || tr == "FromTree" {
+              } else if tr == "Json" || tr == "Show" || tr == "FromTree" || tr == "ToTree" {
                 if tr == "Json" {
                   derive_json = true
                 } else if tr == "FromTree" {
                   derive_tree = true
+                } else if tr == "ToTree" {
+                  derive_to_tree = true
                 } else {
                   derive_show = true
                 }
@@ -6995,6 +7023,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     derive_json: derive_json,
     derive_show: derive_show,
     derive_tree: derive_tree,
+    derive_to_tree: derive_to_tree,
     derive_span: derive_span,
     derive_end_tok: derive_end_tok,
     json: json,
@@ -7055,7 +7084,7 @@ fn p_apply_file_no_io(decls : Array[Decl]) -> Unit {
 
 ///|
 fn p_derive_names() -> Array[String] {
-  ["Eq", "Json", "Show", "FromTree"]
+  ["Eq", "Json", "Show", "FromTree", "ToTree"]
 }
 
 ///|
@@ -7261,14 +7290,14 @@ fn p_derive_unknown_errs(
       }) +
       (if t == "Eq" { "" } else { "; a `#derive(" + t + ")` needs its provider package imported" })
     } else {
-      "Pion derives only `Eq`, `Json`, `Show` and `FromTree`: write one of them, or remove `" + tr + "` and implement what it was for by hand"
+      "Pion derives only `Eq`, `Json`, `Show`, `FromTree` and `ToTree`: write one of them, or remove `" + tr + "` and implement what it was for by hand"
     }
     p_err_code(
       p,
       sp,
       "E_DERIVE_UNKNOWN",
-      "unknown derive `" + tr + "`; Pion supports `#derive(Eq)`, `#derive(Json)`, `#derive(Show)` and `#derive(FromTree)`",
-      "`Eq`, `Json`, `Show` or `FromTree`",
+      "unknown derive `" + tr + "`; Pion supports `#derive(Eq)`, `#derive(Json)`, `#derive(Show)`, `#derive(FromTree)` and `#derive(ToTree)`",
+      "`Eq`, `Json`, `Show`, `FromTree` or `ToTree`",
       "`" + tr + "`",
       hint,
     )
@@ -7396,7 +7425,7 @@ fn parse_tokens(
     let derive_eq = attrs.derive_eq
     // Whether a declaration of another kind (or nothing) follows: what is no declaration is reported as such.
     let other = !p_peek_is_type_decl(p) && (p_is_eof(p) || raw_starts_decl(p.tokens, p.pos + (if p_peek_kind(p) is TKwPub { 1 } else { 0 }), true))
-    if (attrs.derive_eq || attrs.derive_json || attrs.derive_show || attrs.derive_tree) && !attrs.thread_local && other {
+    if (attrs.derive_eq || attrs.derive_json || attrs.derive_show || attrs.derive_tree || attrs.derive_to_tree) && !attrs.thread_local && other {
       // (`#thread_local let` reports every other attribute itself.)
       p_err_code(
         p,
@@ -7418,7 +7447,7 @@ fn parse_tokens(
         "move `#try` directly above an `enum`",
       )
     }
-    if attrs.json_span.line != 0 && (!(attrs.derive_json || attrs.derive_tree) || other) {
+    if attrs.json_span.line != 0 && (!(attrs.derive_json || attrs.derive_tree || attrs.derive_to_tree) || other) {
       p_json_cattr_err(
         p,
         attrs.json_span,
@@ -7679,7 +7708,7 @@ fn parse_tokens(
           "`" + p_peek(p).raw + "`",
           "move `#thread_local` directly above a top-level `let` declaration",
         )
-      } else if attrs.no_io || attrs.derive_eq || attrs.derive_json || attrs.derive_show || attrs.derive_tree || attrs.into_attr || attrs.has_wasm_import || attrs.any_thread {
+      } else if attrs.no_io || attrs.derive_eq || attrs.derive_json || attrs.derive_show || attrs.derive_tree || attrs.derive_to_tree || attrs.into_attr || attrs.has_wasm_import || attrs.any_thread {
         p_err(
           p,
           attrs.thread_local_span,

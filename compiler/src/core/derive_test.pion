@@ -544,7 +544,7 @@ test "derive: omit_default takes no nested Option whose default is compared as J
   assert_eq(count(h + "(1.0, None))\n  a : (Double, Option[Option[Int]])\n}\n"), 1)
   assert_eq(count("#derive(Json)\n#json(omit_default)\nstruct S {\n  #json(default = Some(None))\n  a : Option[Option[Double]]\n}\n"), 1)
   let on_struct = check_result_to_json(dt_json_provider_diags("#derive(Json)\n#json(omit_default)\nstruct S {\n  #json(default = Some(None))\n  a : Option[Option[Double]]\n}\n"))
-  assert_true(str_contains(on_struct, "write `#json(omit_default)` on the other fields"), on_struct)
+  assert_true(str_contains(on_struct, "add `#json(keep_default)` on this field"), on_struct)
   // Compared by `==`, by length or against `None`, or not left out at all.
   assert_eq(count(h + "Some(None))\n  a : Option[Option[Int]]\n}\n"), 0)
   assert_eq(count(h + "[])\n  a : Array[Option[Option[Double]]]\n}\n"), 0)
@@ -869,7 +869,13 @@ test "derive: FromTree supports generic structs, adjacently tagged enums, and cr
   assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
   let marks = derive_provider_mark_lines(lib.pkg, lib.tc)
   assert_true(str_contains(marks, "Rows|FromTree=json") && str_contains(marks, "Fields|FromTree=json") && str_contains(marks, "Wrap|FromTree=json"), marks)
-  let lib_stub = emit_pion_stub(lib.pkg)
+  let lib_stub = match emit_pion_stub_checked(lib.pkg, "", "") {
+    Ok(s) => s
+    Err(e) => {
+      assert_true(false, "emit_pion_stub_checked failed: " + e)
+      ""
+    }
+  }
   let lib_from_stub = check_source_files_with_imports("lib", ["lib.pionstub"], [lib_stub], [imported_pkg_new("json", jprov.tc)], true)
   assert_true(lib_from_stub.diagnostics.length() == 0, check_result_to_json(lib_from_stub.diagnostics))
   let app_src =
@@ -981,4 +987,242 @@ test "derive: a Json provider opts into compact reads only with all three signat
   ] {
     check(all.replace(change.0, change.1), false)
   }
+}
+
+///|
+test "derive: #json(keep_default) fails closed and serializes into stubs and .pionsig" {
+  let jprov = check_source_files_with_imports("json", ["lib.pion"], [dt_json_of_int()], [], true)
+  assert_eq(jprov.diagnostics.length(), 0)
+  let bad = fn(label : String, src : String, needle : String) {
+    let r = check_source_files_with_imports("app", ["app.pion"], [src], [imported_pkg_new("json", jprov.tc)], true)
+    let js = check_result_to_json(r.diagnostics)
+    assert_true(str_contains(js, "E_DERIVE_ATTR") && str_contains(js, needle), label + ": " + js)
+  }
+  bad("dup keep_default", "import \"json\"\n#derive(Json)\n#json(omit_default)\nstruct S {\n  #json(keep_default, keep_default)\n  a : Option[Int]\n}\n", "duplicate `#json` key `keep_default`")
+  bad("keep_default with omit_default", "import \"json\"\n#derive(Json)\n#json(omit_default)\nstruct S {\n  #json(omit_default, keep_default)\n  a : Option[Int]\n}\n", "contradicts itself")
+  bad("keep_default with skip", "import \"json\"\n#derive(Json)\n#json(omit_default)\nstruct S {\n  #json(skip, keep_default)\n  a : Option[Int]\n}\n", "skipped field")
+  bad("keep_default on variant", "import \"json\"\n#derive(Json)\nenum E {\n  #json(keep_default)\n  A\n}\n", "only takes `rename`")
+  bad("keep_default without container omit_default", "import \"json\"\n#derive(Json)\nstruct S {\n  #json(keep_default)\n  a : Option[Int]\n}\n", "requires `#json(omit_default)`")
+  bad("keep_default without default or Option", "import \"json\"\n#derive(Json)\n#json(omit_default)\nstruct S {\n  #json(keep_default)\n  a : Int\n}\n", "only applies to `Option[_]`")
+  bad("keep_default on FromTree only", "import \"json\"\n#derive(FromTree)\n#json(omit_default)\nstruct S {\n  #json(keep_default)\n  a : Option[Int]\n}\n", "requires `#derive(Json)` or `#derive(ToTree)`")
+  // keep_default exempts a nested Option default from dv_check_omit error.
+  let ok_src = "import \"json\"\n#derive(Json)\n#json(omit_default)\npub struct S {\n  #json(default = Some(None), keep_default)\n  pub a : Option[Option[Double]]\n  pub b : Option[Int]\n}\n"
+  let pr = parse_source("s.pion", ok_src)
+  assert_true(pr.diagnostics.length() == 0, check_result_to_json(pr.diagnostics))
+  let stub = emit_file_stub(pr.file)
+  assert_true(str_contains(stub, "default = Some(None), keep_default"), stub)
+  match pr.file.decls[0] {
+    DStruct(sd) => {
+      let sig = format_struct_sig(sd)
+      assert_true(str_contains(sig, "a=#json(default = Some(None), keep_default)"), sig)
+    }
+    _ => assert_true(false, "struct")
+  }
+  let ds = dt_json_provider_diags("#derive(Json)\n#json(omit_default)\nstruct S {\n  #json(default = Some(None), keep_default)\n  a : Option[Option[Double]]\n}\n")
+  let mut attr_errs = 0
+  for d in ds {
+    if d.code == "E_DERIVE_ATTR" {
+      attr_errs = attr_errs + 1
+    }
+  }
+  assert_eq(attr_errs, 0)
+}
+
+///|
+test "derive: ToTree supports generics, enums, interop, fail-closed checks, and stubs" {
+  let bsrc =
+    #|pub trait TreeBuild {
+    #|  fn tree_null() -> Self
+    #|  fn tree_bool(v : Bool) -> Self
+    #|  fn tree_int(v : Int) -> Self
+    #|  fn tree_int64(v : Int64) -> Self
+    #|  fn tree_double(v : Double) -> Self
+    #|  fn tree_string(v : String) -> Self
+    #|  fn tree_array(items : Array[Self]) -> Self
+    #|  fn tree_object(fields : Array[(String, Self)]) -> Self
+    #|}
+  let bprov = check_source_files_with_imports("tbuild", ["build.pion"], [bsrc], [], true)
+  assert_true(bprov.diagnostics.length() == 0, "bprov: " + check_result_to_json(bprov.diagnostics))
+  let check = fn(src : String) {
+    check_source_files_with_imports("app", ["app.pion"], [src], [imported_pkg_new("tbuild", bprov.tc)], true)
+  }
+  let bad = fn(label : String, src : String, code : String, needle : String) {
+    let r = check(src)
+    let js = check_result_to_json(r.diagnostics)
+    assert_true(str_contains(js, code) && str_contains(js, needle), label + ": " + js)
+  }
+  bad("UInt64", "import \"tbuild\"\n#derive(ToTree)\nstruct S { x : UInt64 }\n", "E_DERIVE_UNSUPPORTED", "no unsigned 64-bit")
+  bad("tuple", "import \"tbuild\"\n#derive(ToTree)\nstruct S { x : (Int, String) }\n", "E_DERIVE_UNSUPPORTED", "declare a struct")
+  bad("FixedArray", "import \"tbuild\"\n#derive(ToTree)\nstruct S { x : FixedArray[Int] }\n", "E_DERIVE_UNSUPPORTED", "Array[T]")
+  bad("Map non-String key", "import \"tbuild\"\n#derive(ToTree)\nstruct S { x : Map[Int, String] }\n", "E_DERIVE_UNSUPPORTED", "Map[String, V]")
+  bad("internal tag enum", "import \"tbuild\"\n#derive(ToTree)\n#json(tag = \"k\")\nenum E { A }\n", "E_DERIVE_ATTR", "content = ")
+  bad("omit_default non-exact on ToTree only", "import \"tbuild\"\n#derive(ToTree)\nstruct S {\n  #json(omit_default, default = 0.0)\n  x : Double\n}\n", "E_DERIVE_ATTR", "ToTree")
+  bad("entry with ToTree only", "import \"tbuild\"\n#derive(ToTree)\n#json(entry)\nstruct S {\n  k : String\n  v : Int\n}\n", "E_DERIVE_ATTR", "entry")
+  // Cross-package stub, provider mark, hand-written wrapper interop, adjacent/external enum, keep_default.
+  let lib_src =
+    #|import "tbuild"
+    #|pub struct Rows[T] {
+    #|  pub items : Array[T]
+    #|}
+    #|pub fn Rows::to_tree[T, B : tbuild::TreeBuild](self : Rows[T], f : (T) -> B) -> B {
+    #|  let out : Array[B] = Array::with_capacity(self.items.length())
+    #|  for x in self.items { out.push(f(x)) }
+    #|  B::tree_array(out)
+    #|}
+    #|#derive(ToTree)
+    #|#json(rename_all = "camelCase", omit_default)
+    #|pub struct Card[T] {
+    #|  #json(keep_default)
+    #|  pub opt_keep : Option[T]
+    #|  pub opt_omit : Option[Int]
+    #|  #json(default = 0)
+    #|  pub count : Int
+    #|  #json(default = [])
+    #|  pub tags : ImmArray[String]
+    #|  #json(skip, default = 0UL)
+    #|  pub raw_id : UInt64
+    #|  pub rows : Rows[T]
+    #|}
+    #|#derive(ToTree)
+    #|#json(tag = "t", content = "c")
+    #|pub enum Adj[T] {
+    #|  Unit
+    #|  One(T)
+    #|  Pair(T, Int)
+    #|}
+    #|#derive(ToTree)
+    #|pub enum Ext {
+    #|  Empty
+    #|  Single(String)
+    #|  Multi(Int, Bool)
+    #|}
+    #|pub fn pad1() -> Int { 1 }
+    #|pub fn pad2() -> Int { 2 }
+    #|pub fn pad3() -> Int { 3 }
+    #|pub fn pad4() -> Int { 4 }
+  let lib = check_source_files_with_imports("lib", ["lib.pion"], [lib_src], [imported_pkg_new("tbuild", bprov.tc)], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let marks = derive_provider_mark_lines(lib.pkg, lib.tc)
+  assert_true(str_contains(marks, "Card|ToTree=tbuild") && str_contains(marks, "Adj|ToTree=tbuild") && str_contains(marks, "Ext|ToTree=tbuild"), "marks: " + marks)
+  assert_true(pkg_exports_internals(lib.pkg, true), "pub ToTree exports internals")
+  let lib_stub = match emit_pion_stub_checked(lib.pkg, "", "") {
+    Ok(s) => s
+    Err(e) => {
+      assert_true(false, "emit_pion_stub_checked failed: " + e)
+      ""
+    }
+  }
+  assert_true(str_contains(lib_stub, "#derive(ToTree)") && str_contains(lib_stub, "keep_default"), "stub: " + lib_stub)
+  let lib_from_stub = check_source_files_with_imports("lib", ["lib.pionstub"], [lib_stub], [imported_pkg_new("tbuild", bprov.tc)], true)
+  assert_true(lib_from_stub.diagnostics.length() == 0, check_result_to_json(lib_from_stub.diagnostics))
+  // Unused import lint recognizes TreeBuild provider.
+  assert_true(dv_used_provider_imports(lib.tc, lib.pkg.files[0]).length() == 1, "provider import counted as used")
+  let app_src =
+    #|import "tbuild"
+    #|import "lib"
+    #|struct MyTree { tag : Int }
+    #|impl tbuild::TreeBuild for MyTree {
+    #|  fn tree_null() -> MyTree { MyTree::{ tag: 0 } }
+    #|  fn tree_bool(v : Bool) -> MyTree { MyTree::{ tag: 1 } }
+    #|  fn tree_int(v : Int) -> MyTree { MyTree::{ tag: 2 } }
+    #|  fn tree_int64(v : Int64) -> MyTree { MyTree::{ tag: 3 } }
+    #|  fn tree_double(v : Double) -> MyTree { MyTree::{ tag: 4 } }
+    #|  fn tree_string(v : String) -> MyTree { MyTree::{ tag: 5 } }
+    #|  fn tree_array(items : Array[MyTree]) -> MyTree { MyTree::{ tag: 6 } }
+    #|  fn tree_object(fields : Array[(String, MyTree)]) -> MyTree { MyTree::{ tag: 7 } }
+    #|}
+    #|pub fn go(c : lib::Card[Int], a : lib::Adj[String], e : lib::Ext) -> Array[MyTree] {
+    #|  [c.to_tree(fn(x) { MyTree::tree_int(x) }), a.to_tree(fn(s) { MyTree::tree_string(s) }), e.to_tree()]
+    #|}
+  let app = check_source_files_with_imports(
+    "app",
+    ["app.pion"],
+    [app_src],
+    [imported_pkg_new("tbuild", bprov.tc), imported_pkg_new("lib", lib_from_stub.tc)],
+    true,
+  )
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  // R2: missing `to_tree` error reports the exact offending field line (not the next line).
+  let line_src =
+    #|import "tbuild"
+    #|struct Missing {}
+    #|#derive(ToTree)
+    #|struct HasMissing {
+    #|  ok : Int
+    #|  bad : Missing
+    #|  after : Int
+    #|}
+  let line_r = check(line_src)
+  let mut line_found = false
+  for d in line_r.diagnostics {
+    if str_contains(d.message, "to_tree") {
+      assert_eq(d.line, 6)
+      line_found = true
+    }
+  }
+  assert_true(line_found, "expected missing to_tree diagnostic: " + check_result_to_json(line_r.diagnostics))
+  let eline_src =
+    #|import "tbuild"
+    #|struct Missing {}
+    #|#derive(ToTree)
+    #|enum EHasMissing {
+    #|  Ok(Int)
+    #|  Bad(Missing)
+    #|  After(Int)
+    #|}
+  let eline_r = check(eline_src)
+  let mut eline_found = false
+  for d in eline_r.diagnostics {
+    if str_contains(d.message, "to_tree") {
+      assert_eq(d.line, 6)
+      eline_found = true
+    }
+  }
+  assert_true(eline_found, "expected enum missing to_tree diagnostic: " + check_result_to_json(eline_r.diagnostics))
+  // R2: generic `#derive(Json, ToTree)` with `omit_default` + `default = None` / `Option::None`
+  // on `Option[A]` compiles without calling `d__jdiff_`, while non-None generic defaults fail closed.
+  let jsrc = dt_json_of_int() + "\npub fn write_option[T : WriteJson](sb : StringBuilder, v : Option[T]) -> Unit {}\npub fn read_option[T : FromJson](r : Reader) -> Result[Option[T], DecodeError] { Ok(None) }\npub fn reader(s : String) -> Reader { Reader::{ n: 0 } }\npub fn finish[T](r : Reader, v : Result[T, DecodeError]) -> Result[T, DecodeError] { v }\n"
+  let jprov = check_source_files_with_imports("json", ["lib.pion"], [jsrc], [], true)
+  assert_true(jprov.diagnostics.length() == 0, "jprov: " + check_result_to_json(jprov.diagnostics))
+  let opt_gen_src =
+    #|import "tbuild"
+    #|import "json"
+    #|#derive(Json, ToTree)
+    #|#json(omit_default)
+    #|struct OptGen[A] {
+    #|  #json(default = None)
+    #|  a : Option[A]
+    #|  #json(default = Option::None)
+    #|  b : Option[A]
+    #|}
+  let opt_gen = check_source_files_with_imports(
+    "og",
+    ["og.pion"],
+    [opt_gen_src],
+    [imported_pkg_new("tbuild", bprov.tc), imported_pkg_new("json", jprov.tc)],
+    true,
+  )
+  assert_true(opt_gen.diagnostics.length() == 0, "OptGen: " + check_result_to_json(opt_gen.diagnostics))
+  let bad_gen_src =
+    #|import "tbuild"
+    #|import "json"
+    #|#derive(Json)
+    #|struct Wrap[A] {
+    #|  x : Option[A]
+    #|}
+    #|#derive(Json, ToTree)
+    #|#json(omit_default)
+    #|struct BadGen[A] {
+    #|  #json(default = Wrap::{ x: None })
+    #|  w : Wrap[A]
+    #|}
+  let bad_gen = check_source_files_with_imports(
+    "bg",
+    ["bg.pion"],
+    [bad_gen_src],
+    [imported_pkg_new("tbuild", bprov.tc), imported_pkg_new("json", jprov.tc)],
+    true,
+  )
+  let bad_gen_js = check_result_to_json(bad_gen.diagnostics)
+  assert_true(str_contains(bad_gen_js, "E_DERIVE_ATTR") && str_contains(bad_gen_js, "ToTree"), "BadGen: " + bad_gen_js)
 }

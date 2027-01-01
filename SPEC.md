@@ -801,7 +801,7 @@ bench "bench name" {
   a `#` anywhere else (struct fields, enum variants, trait method signatures, statements) is an ordinary parse error.
   `#![renamed("old", "new")]` (this form only, any number in any file of the package) is below, under **Renamed names**.
   A line-1 `#!...` shebang (§3.1) is not an attribute.
-  `#derive(...)` takes only `Eq`, `Json`, `Show` and `FromTree` (also comma-separated, also `#[derive(...)]`): any other name, or a path such as `serde::Serialize`, is `E_DERIVE_UNKNOWN` (a did-you-mean hint for a near miss such as `#derive(Jsn)`;
+  `#derive(...)` takes only `Eq`, `Json`, `Show`, `FromTree` and `ToTree` (also comma-separated, also `#[derive(...)]`): any other name, or a path such as `serde::Serialize`, is `E_DERIVE_UNKNOWN` (a did-you-mean hint for a near miss such as `#derive(Jsn)`;
   a name that adds nothing, `Clone` / `Copy` / `Debug` — `Debug` is written out of habit and nothing reads it unless the type is formatted, which is `Show` — or one meaning a derive the list already has, carries a fix-it saying to remove it (compilers before this diagnostic ignored it, so removing it keeps the program's behaviour) and no edit, since in some layouts a removal glues the tokens around it (`true#derive(Clone)pub struct`);
   the derive name a name most likely means, within edit distance 2 when only one is that close or a habit name with one Pion meaning, `PartialEq` for `Eq`, `Display` for `Show`, `Serialize` / `Deserialize` / `ToJson` / `FromJson` for `Json`, carries a `"maybe"` edit writing it — a guess can be wrong (`Neq`), and the derive it writes can fail to compile where the name was ignored (a field type without `Eq`, a hand-written `impl Eq`, a provider package to import);
   that edit is given only for an attribute written on one line as `#derive(` or `#[derive(`, names, commas and blanks, `)` (and `]`), with no stray `)`, `]` or `,` after it;
@@ -997,12 +997,12 @@ bench "bench name" {
     What it needs of `T` when it is used with a type that has `T` inside (`same[Box[T]]`, where `impl[T : Mk] Eq for Box[T]` calls `T::mk`) is needed of `T` too.
     It is checked where the concrete type stands: at the call, the `?`, the comparison or the name of the function, and for a derived `Eq` at the field or variant that has the type.
   - A trait method is never a first-class function value by path: a static `T::m` / `Type::m` or a `Trait::m` without a call is `E_TYPE_MISMATCH` (wrap it in a closure `fn(x) { T::m(x) }`), one taking `self` is `E_TYPE_MISMATCH` (call it on a value: `value.m(...)`). Because `dyn Trait` requires `self : Self` first in every method, a trait with a static method (one whose first parameter is of type `Self` included) is not object-safe (`E_TYPE_MISMATCH`).
-- **Derives (`#derive(Json)`, `#derive(Show)`, `#derive(FromTree)`)**: a `struct` or `enum` (generic or not) marked `#derive(Json)` gets an encoder and a decoder, `#derive(Show)` a debug renderer;
-  a `struct` or adjacently tagged `enum` (generic or not) marked `#derive(FromTree)` gets a reader of JSON trees that are already in memory (**FromTree** below).
+- **Derives (`#derive(Json)`, `#derive(Show)`, `#derive(FromTree)`, `#derive(ToTree)`)**: a `struct` or `enum` (generic or not) marked `#derive(Json)` gets an encoder and a decoder, `#derive(Show)` a debug renderer;
+  a `struct` or adjacently tagged `enum` (generic or not) marked `#derive(FromTree)` gets a reader of JSON trees that are already in memory (**FromTree** below), and a `struct` or enum marked `#derive(ToTree)` gets a writer to any tree implementing `json::TreeBuild` (**ToTree** below).
   They are ordinary declarations synthesized in front of type checking (after import aliases and `pub use` references are resolved, before any declaration is registered), then checked, monomorphized and compiled — native and Wasm32 — exactly like hand-written ones;
-  nothing in PIR, QBE, LLBC or the runtime knows about them, and a package with no `#derive(Json|Show|FromTree)` is compiled exactly as before.
+  nothing in PIR, QBE, LLBC or the runtime knows about them, and a package with no `#derive(Json|Show|FromTree|ToTree)` is compiled exactly as before.
   - **Provider contract**: the compiler knows only trait names.
-    `#derive(Json)` uses the one import of the same file whose package exports `pub trait WriteJson { write_json(self : Self, sb : StringBuilder) -> Unit }` and `pub trait FromJson { fn read_json(r : Reader) -> Result[Self, DecodeError] }` (std/json, `json = { std = true }`), `#derive(Show)` the one exporting `pub trait Show { show(self : Self, sb : StringBuilder) -> Unit }` (std/fmt), `#derive(FromTree)` the one exporting `pub trait TreeNode` (std/json);
+    `#derive(Json)` uses the one import of the same file whose package exports `pub trait WriteJson { write_json(self : Self, sb : StringBuilder) -> Unit }` and `pub trait FromJson { fn read_json(r : Reader) -> Result[Self, DecodeError] }` (std/json, `json = { std = true }`), `#derive(Show)` the one exporting `pub trait Show { show(self : Self, sb : StringBuilder) -> Unit }` (std/fmt), `#derive(FromTree)` the one exporting `pub trait TreeNode` (std/json), `#derive(ToTree)` the one exporting `pub trait TreeBuild` (std/json);
     the generated code reaches them through that import's alias (`import "json" as j` gives `j::WriteJson`) and also calls the provider functions listed in §7 (`write_array`, `write_option`, `write_map`, `sorted_keys`, `write_json_string`, `read_array`, `read_option`, `read_map`, `key_error`, `index_error`, `reader`, `finish`, the `Reader` methods;
     `fmt::write_array` / `write_option` / `write_map` / `sorted_keys` / `write_string_lit`;
     for `FromTree` the `tree_*` functions). No such import is `E_DERIVE_NO_PROVIDER` (its edit inserts the `import` once per file, on a line of its own after the last token of the file's last `import`, or with none of a line-1 shebang and the file-level `#![...]` attributes before the first declaration, and only when no other token follows that token on its line: `"machine"` when exactly one dependency in `pion.toml` provides the traits, `"maybe"` for the standard library's package when none does, whose `pion.toml` line the fix-it names since an edit cannot write it;
@@ -1025,11 +1025,12 @@ bench "bench name" {
     `#derive(Show)` takes every type that has `Show`.
   - **JSON shape**: an object with the fields in declaration order;
     an enum is externally tagged — a payload-less variant is the string `"Name"`, one payload `{"Name": v}`, several `{"Name": [a, b]}` (the decoder also takes `{"Name": null}` for a payload-less one);
-    recursion works through `Array` / `Option` / `Map`. Field and variant attribute (one per member, written on the line before it, fail closed): `#json(rename = "key", default = <expr>, skip, omit_default)` — `rename` (non-empty plain UTF-8 string literal, fields and variants) sets the JSON key;
+    recursion works through `Array` / `Option` / `Map`. Field and variant attribute (one per member, written on the line before it, fail closed): `#json(rename = "key", default = <expr>, skip, omit_default, keep_default)` — `rename` (non-empty plain UTF-8 string literal, fields and variants) sets the JSON key;
     `default` (fields) is a Pion expression of the field's type evaluated only when the key is missing, in a function of its own that sees top-level names only (a mismatch is reported on the expression);
     it is code of its file like any other (that file's import aliases, private functions, constants and types), so `.pionstub` keeps what it reaches with real signatures and bodies, the way it does for a `pub` default argument, and a package with a `pub` generic `#derive(Json)` / `#derive(Show)` type exports its internals like one with `pub` generic fns (the expansion has them), so dependents link the type's private `d__default_<field>` helpers instead of re-monomorphizing them;
     `skip` (fields) leaves the field out of the output and ignores its key on input, taking `default`, which may be left out only for `Option[_]` fields;
     `omit_default` (fields) leaves the key out of the output while the field holds the value a missing key decodes to: its `default`, or `None` for an `Option[_]` field without one.
+    `keep_default` (fields) opts an `Option[_]` or `default` field out of a container-level `#json(omit_default)`, so `#derive(Json)` and `#derive(ToTree)` always write it (including `null`).
     With a `default`, the key is left out when the field and the default write the same JSON, byte for byte, so the field's type needs no `==` and an `impl Eq` is never asked (`-0.0` next to a `0.0` default is written).
     The default is evaluated each time the value is encoded, except the empty literals `[]` and `Map([])`, for which the field's length decides.
     Fields of built-in types whose `==` separates the same values (integers, `Bool`, `Char`, `String`, and `Option`, arrays and tuples of them) and lone `Double` fields (by their bits) are compared without writing JSON;
@@ -1043,7 +1044,7 @@ bench "bench name" {
     A default must not hold a value of the struct itself: encoding does not end (stack overflow; not checked).
     Defaults nested in one another cost time: where the value differs from the default at every level, each level doubles the time to encode it.
     Decoding does not change: a key that is there is read whatever its value.
-    Unknown keys (with a did-you-mean hint), repeated keys, a missing `=` or value, `default` / `skip` / `omit_default` on a variant, `skip` without a value, `omit_default` on a field that is neither `Option[_]` nor has a `default` or together with `skip`, two members under one JSON key, any other attribute on a member and `#json` on a type without `#derive(Json)` or `#derive(FromTree)` are `E_DERIVE_ATTR`. Decoding rules are in §7.
+    Unknown keys (with a did-you-mean hint), repeated keys, a missing `=` or value, `default` / `skip` / `omit_default` / `keep_default` on a variant, `skip` without a value, `omit_default` or `keep_default` on a field that is neither `Option[_]` nor has a `default` or together with `skip`, `keep_default` together with `omit_default` or without container-level `#json(omit_default)` or without `#derive(Json)` / `#derive(ToTree)`, two members under one JSON key, any other attribute on a member and `#json` on a type without `#derive(Json)`, `#derive(FromTree)` or `#derive(ToTree)` are `E_DERIVE_ATTR`. Decoding rules are in §7.
   - **Container attribute**: `#json(rename_all = "<case>", tag = "<key>", content = "<key>", omit_default)`, written above a `#derive(Json)` `struct` (`rename_all` and `omit_default`) or `enum` (the other three), before or after its `#derive(...)`, at most once (`entry` belongs to **FromTree** below);
     each value is a non-empty plain UTF-8 string literal.
     `rename_all` is one of serde's eight cases, spelled exactly: `"lowercase"`, `"UPPERCASE"`, `"PascalCase"`, `"camelCase"`, `"snake_case"`, `"SCREAMING_SNAKE_CASE"`, `"kebab-case"`, `"SCREAMING-KEBAB-CASE"`.
@@ -1082,7 +1083,7 @@ bench "bench name" {
     - **A list of `String`, `Bool`, `Int`, `Int64` or `Double` leaves out the elements it cannot read** (`[1, "2", 3]` as `ImmArray[Int]` is `[1, 3]`), so places may shift.
       **A list of structs keeps a row for every element** (`[{"n":1}, null]` has two rows, the second with every field missing), so row `i` is always element `i`.
     - **`#json(...)`** has the meaning it has for `#derive(Json)`: `rename`, `default`, `skip` and `rename_all`; a struct with both derives has one set of attributes and one JSON form.
-      `omit_default` is about writing, so it is `E_DERIVE_ATTR` without `#derive(Json)`.
+      `omit_default` is about writing, so it is `E_DERIVE_ATTR` without `#derive(Json)` or `#derive(ToTree)`.
       A key longer than 16383 bytes is `E_DERIVE_ATTR` with `#derive(FromTree)`.
     - **`#json(entry)`** above a struct of exactly two fields, a `String` and any other, says that a list of it is an object: each key is a row, in the order of the object (`ImmArray[Row]` from `{"a":1,"b":2}`).
       A row whose value cannot be read is left out, unless the value's type is `Option[_]` (then `None`) or it has a `default`.
@@ -1099,6 +1100,17 @@ bench "bench name" {
       Rows of an `entry` struct are matched by their key in the same way, and one is used again when its value's node is the same.
     - The code of a field is one call of a provider function, and `read_tree` is compiled once for each tree type that is used.
       A `pub` struct with `#derive(FromTree)` makes its package export its internals, like a `pub` generic derived type.
+  - **ToTree**: `#derive(ToTree)` writes a `struct` or `enum` (generic or not) to any tree implementing `json::TreeBuild` (8 static methods: `tree_null`, `tree_bool`, `tree_int`, `tree_int64`, `tree_double`, `tree_string`, `tree_array`, `tree_object`;
+    `JsonValue` implements it).
+    A non-generic type `T` gets `fn T::to_tree[B : TreeBuild](self : T) -> B`;
+    a generic type `T[A0, ...]` gets `fn T::to_tree[A0, ..., B : TreeBuild](self : T[A0, ...], f0 : (A0) -> B, ...) -> B`.
+    Nested named types (generic or not) call `.to_tree(...)`, so `#derive(ToTree)` types interoperate with hand-written `to_tree` wrappers.
+    Supported types: `Bool`, `Int`, `Int64`, `Double`, `Float` (widened via `to_double`), `String`, `Int8`, `Byte`, `UInt`, `Char`, `Option[T]`, `Array[T]`, `ImmArray[T]`, `Map[String, T]` (keys in byte order), and named types;
+    `UInt64`, tuples, `FixedArray`, non-`String` `Map` keys, `Bytes` views, `Unit`, functions and `dyn` values are `E_DERIVE_UNSUPPORTED`.
+    Structs support `rename_all`, `rename`, `skip`, `default`, `omit_default` and `keep_default`;
+    with `#derive(ToTree)` alone, `omit_default` accepts `Option[_]` without `default`, empty literals (`[]`, `Map([])`), and types with exact `==` (`E_DERIVE_ATTR` otherwise).
+    Enums support external tagging (default) and adjacent tagging (`tag` + `content`);
+    internal tagging (`tag` without `content`) is `E_DERIVE_ATTR`.
   - **Show shape**: one line, `Name { f: v, ... }` (`Name {}`), `Variant(a, b)` / `Variant`, `[a, b]`, `Some(v)` / `None`, `{"k": v}` (keys in byte order), `(a, b)`;
     strings and characters as Pion literals (`"a\n\""`, `'c'`, malformed UTF-8 bytes as `\xHH`), `Double` with a `.0` when integral.
   - **Positions and tooling**: synthesized nodes carry spans on the line of the field / variant / attribute they come from, with column `1073741824 + (origin column << 12) + n`, so every checker table keyed by span stays unique;

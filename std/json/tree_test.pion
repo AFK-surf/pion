@@ -150,3 +150,177 @@ test "tree_opt_rows reuses unchanged element nodes when invalid element is inser
   }
   assert(got.length() == 2 && got[0] == 1 && got[1] == 2, "JsonValue array skips non-int")
 }
+
+// ---- TreeBuild tests -----------------------------------------------------------
+
+test "TreeBuild impl for JsonValue builds every JSON variant" {
+  let n = JsonValue::tree_null()
+  assert(stringify(n) == "null", "null")
+  let b = JsonValue::tree_bool(true)
+  assert(stringify(b) == "true", "bool")
+  let i = JsonValue::tree_int(42)
+  assert(stringify(i) == "42", "int")
+  let i64 = JsonValue::tree_int64(-9000000000L)
+  assert(stringify(i64) == "-9000000000", "int64")
+  let d = JsonValue::tree_double(1.5)
+  assert(stringify(d) == "1.5", "double")
+  let s = JsonValue::tree_string("hi")
+  assert(stringify(s) == "\"hi\"", "string")
+  let arr = JsonValue::tree_array([i, s])
+  assert(stringify(arr) == "[42,\"hi\"]", "array")
+  let obj = JsonValue::tree_object([("k", b), ("v", n)])
+  assert(stringify(obj) == "{\"k\":true,\"v\":null}", "object")
+}
+
+/// Custom compact tree implementing both `TreeBuild` and `TreeNode`.
+enum BaseJson {
+  BNull
+  BBool(Bool)
+  BInt(Int64)
+  BDouble(Double)
+  BStr(String)
+  BArr(Array[BaseJson])
+  BObj(Array[(String, BaseJson)])
+}
+
+impl TreeBuild for BaseJson {
+  fn tree_null() -> BaseJson {
+    BNull
+  }
+  fn tree_bool(v : Bool) -> BaseJson {
+    BBool(v)
+  }
+  fn tree_int(v : Int) -> BaseJson {
+    BInt(v.to_int64())
+  }
+  fn tree_int64(v : Int64) -> BaseJson {
+    BInt(v)
+  }
+  fn tree_double(v : Double) -> BaseJson {
+    BDouble(v)
+  }
+  fn tree_string(v : String) -> BaseJson {
+    BStr(v)
+  }
+  fn tree_array(items : Array[BaseJson]) -> BaseJson {
+    BArr(items)
+  }
+  fn tree_object(fields : Array[(String, BaseJson)]) -> BaseJson {
+    BObj(fields)
+  }
+}
+
+impl TreeNode for BaseJson {
+  fn is_object(self : BaseJson) -> Bool {
+    self is BObj(_)
+  }
+  fn is_array(self : BaseJson) -> Bool {
+    self is BArr(_)
+  }
+  fn places(self : BaseJson) -> Int {
+    match self {
+      BObj(fs) => fs.length()
+      BArr(xs) => xs.length()
+      _ => 0
+    }
+  }
+  fn keys_unique(self : BaseJson) -> Bool {
+    false
+  }
+  fn has_place(self : BaseJson, i : Int) -> Bool {
+    match self {
+      BObj(fs) => i >= 0 && i < fs.length()
+      _ => false
+    }
+  }
+  fn key_at(self : BaseJson, i : Int) -> String {
+    match self {
+      BObj(fs) => fs[i].0
+      _ => ""
+    }
+  }
+  fn node_at(self : BaseJson, i : Int) -> BaseJson {
+    match self {
+      BObj(fs) => fs[i].1
+      BArr(xs) => xs[i]
+      _ => BNull
+    }
+  }
+  fn child(self : BaseJson, key : String) -> Option[BaseJson] {
+    match self {
+      BObj(fs) => {
+        let mut i = fs.length()
+        while i > 0 {
+          i = i - 1
+          if fs[i].0 == key {
+            return Some(fs[i].1)
+          }
+        }
+        None
+      }
+      _ => None
+    }
+  }
+  fn as_string(self : BaseJson) -> Option[String] {
+    match self {
+      BStr(s) => Some(s)
+      _ => None
+    }
+  }
+  fn as_bool(self : BaseJson) -> Option[Bool] {
+    match self {
+      BBool(b) => Some(b)
+      _ => None
+    }
+  }
+  fn as_int64(self : BaseJson) -> Option[Int64] {
+    match self {
+      BInt(n) => Some(n)
+      BDouble(d) => tree_int64_of(d)
+      _ => None
+    }
+  }
+  fn as_double(self : BaseJson) -> Option[Double] {
+    match self {
+      BInt(n) => Some(n.to_double())
+      BDouble(d) => Some(d)
+      _ => None
+    }
+  }
+  fn is_same(self : BaseJson, other : BaseJson) -> Bool {
+    false
+  }
+}
+
+fn build_sample[B : TreeBuild]() -> B {
+  B::tree_object([
+    ("n", B::tree_null()),
+    ("b", B::tree_bool(false)),
+    ("i", B::tree_int(7)),
+    ("i64", B::tree_int64(9000000000L)),
+    ("d", B::tree_double(1.25)),
+    ("a", B::tree_array([B::tree_string("x")])),
+  ])
+}
+
+test "TreeBuild custom BaseJson tree interoperates with TreeNode" {
+  let b : BaseJson = build_sample()
+  assert(b.is_object() && b.places() == 6, "object shape")
+  let keys = b.child("i")
+  match keys {
+    Some(x) => assert(tree_int(x) == Some(7), "int child")
+    None => panic("missing i")
+  }
+  match b.child("a") {
+    Some(a) => {
+      assert(a.is_array() && a.places() == 1, "array child")
+      assert(a.node_at(0).as_string() == Some("x"), "array elem")
+    }
+    None => panic("missing a")
+  }
+  let j : JsonValue = build_sample()
+  assert(
+    stringify(j) == "{\"n\":null,\"b\":false,\"i\":7,\"i64\":9000000000,\"d\":1.25,\"a\":[\"x\"]}",
+    "generic TreeBuild produces JsonValue: " + stringify(j),
+  )
+}

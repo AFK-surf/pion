@@ -678,6 +678,209 @@ t/42 - /n /42 k:r/421'
 OUT=$(PION_STRICT_STUB=1 PION_CACHE_DIR="$W/cas_strict" "$PIONC" build --release -o "$W/trapp2.exe" "$W/xp/trapp" 2>&1) ||
   fail "FromTree PION_STRICT_STUB=1 --release build: $OUT"
 [ "$(out_of "$W/trapp2.exe")" = "$TR_WANT" ] || fail "FromTree PION_STRICT_STUB=1 --release output"
+
+# `#derive(ToTree)` + `#json(keep_default)` across packages (native and wasm32):
+# A defines pub generic struct, hand-written wrapper interop, adjacent enum,
+# omit_default + keep_default; B imports A and encodes to both `JsonValue` and
+# a custom `TreeBuild` tree, then round-trips through `FromTree`.
+mkdir -p "$W/xp/ttlib" "$W/xp/ttapp/src"
+write_toml ttlib
+put "$W/xp/ttlib/a.pion" <<'EOF'
+import "json"
+
+pub struct Rows[T] {
+  pub items : Array[T]
+}
+
+pub fn Rows::to_tree[T, B : json::TreeBuild](self : Rows[T], f : (T) -> B) -> B {
+  let out : Array[B] = Array::with_capacity(self.items.length())
+  for x in self.items {
+    out.push(f(x))
+  }
+  B::tree_array(out)
+}
+
+pub struct Fields[T] {
+  pub pairs : Array[(String, T)]
+}
+
+pub fn Fields::to_tree[T, B : json::TreeBuild](self : Fields[T], f : (T) -> B) -> B {
+  let out : Array[(String, B)] = Array::with_capacity(self.pairs.length())
+  for p in self.pairs {
+    out.push((p.0, f(p.1)))
+  }
+  B::tree_object(out)
+}
+
+#derive(ToTree, FromTree)
+#json(rename_all = "camelCase", omit_default)
+pub struct Card {
+  pub card_id : Int
+  #json(keep_default)
+  pub opt_keep : Option[String]
+  pub opt_omit : Option[Int]
+  #json(default = 5)
+  pub limit_n : Int
+  #json(default = [])
+  pub tags : ImmArray[String]
+  #json(skip, default = 0UL)
+  pub raw_id : UInt64
+}
+
+#derive(ToTree, FromTree)
+#json(tag = "kind", content = "data", rename_all = "snake_case")
+pub enum Event[T] {
+  Ping
+  One(T)
+}
+
+#derive(ToTree)
+pub struct Boxed[T] {
+  pub rows : Rows[T]
+  pub fields : Fields[T]
+  pub arr : Array[T]
+  pub imm : ImmArray[T]
+  pub map : Map[String, T]
+  pub opt : Option[T]
+  pub ch : Char
+  pub b8 : Byte
+  pub i8 : Int8
+  pub u32 : UInt
+  pub f32 : Float
+}
+
+#derive(ToTree)
+#json(tag = "t", content = "c")
+pub enum AdjMulti {
+  Empty
+  Single(Int)
+  Pair(String, Bool)
+}
+
+#derive(ToTree)
+pub enum Ext {
+  Idle
+  Msg(String)
+  Pos(Int, Int)
+}
+
+#derive(Json, ToTree)
+#json(omit_default)
+pub struct Shared {
+  #json(keep_default)
+  pub keep_me : Option[Int]
+  pub drop_me : Option[Int]
+  #json(default = 0.0)
+  pub ratio : Double
+  #json(default = Map([]))
+  pub meta : Map[String, Int]
+}
+EOF
+write_toml ttapp ttlib
+put "$W/xp/ttapp/src/main.pion" <<'EOF'
+import "json"
+import "ttlib"
+
+enum BaseJson {
+  BNull
+  BBool(Bool)
+  BInt(Int64)
+  BDouble(Double)
+  BStr(String)
+  BArr(Array[BaseJson])
+  BObj(Array[(String, BaseJson)])
+}
+
+impl json::TreeBuild for BaseJson {
+  fn tree_null() -> BaseJson { BNull }
+  fn tree_bool(v : Bool) -> BaseJson { BBool(v) }
+  fn tree_int(v : Int) -> BaseJson { BInt(v.to_int64()) }
+  fn tree_int64(v : Int64) -> BaseJson { BInt(v) }
+  fn tree_double(v : Double) -> BaseJson { BDouble(v) }
+  fn tree_string(v : String) -> BaseJson { BStr(v) }
+  fn tree_array(items : Array[BaseJson]) -> BaseJson { BArr(items) }
+  fn tree_object(fields : Array[(String, BaseJson)]) -> BaseJson { BObj(fields) }
+}
+
+fn b2j(v : BaseJson) -> json::JsonValue {
+  match v {
+    BNull => json::JNull
+    BBool(b) => json::JBool(b)
+    BInt(n) => json::JInt(n)
+    BDouble(d) => json::JFloat(d)
+    BStr(s) => json::JStr(s)
+    BArr(xs) => {
+      let out : Array[json::JsonValue] = Array::with_capacity(xs.length())
+      for x in xs { out.push(b2j(x)) }
+      json::JArr(out)
+    }
+    BObj(fs) => {
+      let out : Array[json::JsonField] = Array::with_capacity(fs.length())
+      for f in fs { out.push(json::JsonField::{ key: f.0, value: b2j(f.1) }) }
+      json::JObj(out)
+    }
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let c0 = ttlib::Card::{ card_id: 7, opt_keep: None, opt_omit: None, limit_n: 5, tags: ImmArray::new(), raw_id: 99UL }
+  let j0 : json::JsonValue = c0.to_tree()
+  let b0 : BaseJson = c0.to_tree()
+  let back0 = ttlib::Card::read_tree(Some(j0), None)
+  let ev : ttlib::Event[ttlib::Card] = ttlib::Event::One(c0)
+  let ej : json::JsonValue = ev.to_tree(fn(c) { c.to_tree() })
+  let eb : BaseJson = ev.to_tree(fn(c) { c.to_tree() })
+  let back_ev : Option[ttlib::Event[ttlib::Card]] = ttlib::Event::read_tree(Some(ej), None, fn(v, p) { Some(ttlib::Card::read_tree(v, p)) })
+  let ok_ev = match back_ev { Some(ttlib::Event::One(x)) => x.card_id == 7 && x.limit_n == 5 && x.opt_keep is None, _ => false }
+  let m : Map[String, Int] = Map()
+  m["z"] = 3
+  m["a"] = 1
+  m["m"] = 2
+  let bx = ttlib::Boxed::{
+    rows: ttlib::Rows::{ items: [1, 2] },
+    fields: ttlib::Fields::{ pairs: [("a", 3)] },
+    arr: [4],
+    imm: [5].take_imm(),
+    map: m,
+    opt: Some(6),
+    ch: 'z',
+    b8: 7.to_byte(),
+    i8: 8.to_int8(),
+    u32: 10U,
+    f32: 0.5.to_float(),
+  }
+  let bxj : json::JsonValue = bx.to_tree(fn(x) { json::JsonValue::tree_int(x) })
+  let am1 : json::JsonValue = ttlib::AdjMulti::Empty.to_tree()
+  let am2 : json::JsonValue = ttlib::AdjMulti::Single(3).to_tree()
+  let am3 : json::JsonValue = ttlib::AdjMulti::Pair("hi", true).to_tree()
+  let ex1 : json::JsonValue = ttlib::Ext::Idle.to_tree()
+  let ex2 : json::JsonValue = ttlib::Ext::Msg("m").to_tree()
+  let ex3 : json::JsonValue = ttlib::Ext::Pos(1, 2).to_tree()
+  let sh = ttlib::Shared::{ keep_me: None, drop_me: None, ratio: 0.0, meta: Map() }
+  let shj : json::JsonValue = sh.to_tree()
+  io_println(world, json::stringify(j0))
+  io_println(world, json::stringify(b2j(b0)) + " " + back0.card_id.to_string() + "/" + back0.limit_n.to_string())
+  io_println(world, json::stringify(ej) + " " + (if json::stringify(b2j(eb)) == json::stringify(ej) && ok_ev { "ok" } else { "bad" }))
+  io_println(world, json::stringify(bxj))
+  io_println(world, json::stringify(am1) + " " + json::stringify(am2) + " " + json::stringify(am3))
+  io_println(world, json::stringify(ex1) + " " + json::stringify(ex2) + " " + json::stringify(ex3))
+  io_println(world, json::stringify(shj) + " " + json::to_string(sh))
+  0
+}
+EOF
+TT_WANT='{"cardId":7,"optKeep":null}
+{"cardId":7,"optKeep":null} 7/5
+{"kind":"one","data":{"cardId":7,"optKeep":null}} ok
+{"rows":[1,2],"fields":{"a":3},"arr":[4],"imm":[5],"map":{"a":1,"m":2,"z":3},"opt":6,"ch":"z","b8":7,"i8":8,"u32":10,"f32":0.5}
+{"t":"Empty"} {"t":"Single","c":3} {"t":"Pair","c":["hi",true]}
+"Idle" {"Msg":"m"} {"Pos":[1,2]}
+{"keep_me":null} {"keep_me":null}'
+"$PIONC" build -o "$W/ttapp.exe" "$W/xp/ttapp" || fail "ToTree dependent build"
+[ "$(out_of "$W/ttapp.exe")" = "$TT_WANT" ] || fail "ToTree dependent output: $(out_of "$W/ttapp.exe")"
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 -o "$W/ttapp.wasm" "$W/xp/ttapp" || fail "ToTree wasm32 build"
+  [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/ttapp.wasm")" = "$TT_WANT" ] || fail "ToTree wasm32 output mismatch"
+fi
 if command -v node >/dev/null 2>&1; then
   "$PIONC" build --target wasm32 -o "$W/trapp.wasm" "$W/xp/trapp" || fail "FromTree dependent wasm32 build"
   [ "$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/trapp.wasm")" = "$TR_WANT" ] || fail "FromTree dependent wasm32 output"
