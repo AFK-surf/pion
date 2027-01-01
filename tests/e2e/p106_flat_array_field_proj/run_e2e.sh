@@ -50,9 +50,8 @@ for fn in [
 
 # Confirm flat array storage is active for Scalar2 (16B) & Record (40B + RC mask) and 8B packed storage for Packed2 (w 0, 0 allocs)
 ms_body = fn_body("make_scalars")
-assert "call $__pion_arr_f0_3(" in ms_body, f"make_scalars must call $__pion_arr_f0_3:\n{ms_body}"
-f0_3_body = fn_body("__pion_arr_f0_3")
-assert "$pion_arr_new(l 3, w 16)" in f0_3_body, f"$__pion_arr_f0_3 must allocate flat 16B Array[Scalar2]:\n{f0_3_body}"
+assert "$pion_arr_new(l 3, w 16)" in ms_body, f"make_scalars must allocate flat 16B Array[Scalar2] directly:\n{ms_body}"
+assert ms_body.count("$pion_box") + ms_body.count("$pion_alloc") + ms_body.count("$pion_rc_dec") == 0, f"make_scalars must not box temporary Scalar2 elements:\n{ms_body}"
 mp_body = fn_body("make_packed2")
 assert "call $__pion_arr_l3(" in mp_body, f"make_packed2 must call $__pion_arr_l3:\n{mp_body}"
 l3_body = fn_body("__pion_arr_l3")

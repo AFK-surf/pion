@@ -20850,3 +20850,101 @@ test "pir_res_opt_wrap: release pass-through inline, forwarded closure, wide sre
   assert_eq(log.length(), 1)
   assert_eq(log[0], "boom")
 }
+
+///|
+test "pir_flat_arrlit_zero_box_direct_store_and_rc" {
+  let src =
+    #|pub val struct FlatRow3 {
+    #|  alias : String
+    #|  has_rid : Bool
+    #|  rid : Option[Int64]
+    #|}
+    #|pub val struct FlatArr2 {
+    #|  tag : String
+    #|  nums : ImmArray[Int]
+    #|}
+    #|pub fn tup3_lit(s1 : String, s2 : String, rid : Option[Int64]) -> Array[(String, Bool, Option[Int64])] {
+    #|  [(s1, true, rid), (s2, false, None)]
+    #|}
+    #|pub fn struct3_lit(s1 : String, s2 : String, rid : Option[Int64]) -> Array[FlatRow3] {
+    #|  [FlatRow3::{ alias: s1, has_rid: true, rid }, FlatRow3::{ alias: s2, has_rid: false, rid: None }]
+    #|}
+    #|pub fn tup2_lit(s1 : String, s2 : String) -> Array[(String, Int)] {
+    #|  [(s1, 1), (s2, 2)]
+    #|}
+    #|pub fn mixed_tup3(x : (String, Bool, Option[Int64]), s1 : String, rid : Option[Int64]) -> Array[(String, Bool, Option[Int64])] {
+    #|  [x, (s1, true, rid)]
+    #|}
+    #|pub fn shared_move_arr() -> Array[FlatArr2] {
+    #|  let s = ["a", "b"].join("-")
+    #|  let xs : ImmArray[Int] = [1, 2, 3]
+    #|  [FlatArr2::{ tag: s, nums: xs }, FlatArr2::{ tag: s, nums: xs }]
+    #|}
+    #|pub fn shared_tuple_arr() -> Array[(String, Array[Int])] {
+    #|  let s = ["x", "y"].join("-")
+    #|  let xs : Array[Int] = [4, 5]
+    #|  [(s, xs), (s, xs)]
+    #|}
+    #|pub fn var_tup2_helper(x : (String, Int), y : (String, Int)) -> Array[(String, Int)] {
+    #|  [x, y]
+    #|}
+    #|pub fn tail_move_dup(a : String) -> Array[(String, String, Int)] {
+    #|  let s = a + "-copy"
+    #|  [(s, s, 1), (s, s, 2)]
+    #|}
+    #|pub fn fresh_concat_tup3(a : String, b : String) -> Array[(String, Bool, Option[Int64])] {
+    #|  [(a + "1", true, Some(7L)), (b + "2", false, None)]
+    #|}
+  let cr = check_source_files_full("flatarr", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  qbe_set_pir_enabled(prev)
+  for nm in ["$pion_fn_tup3_lit(", "$pion_fn_struct3_lit(", "$pion_fn_fresh_concat_tup3("] {
+    let b = pir_test_extract_fn_ssa(ssa, nm)
+    assert_true(b.contains("$pion_arr_new(l 2,"), nm + " must call pion_arr_new:\n" + b)
+    assert_true(!b.contains("$pion_box3_r(") && !b.contains("$pion_rc_inc_mask(") && !b.contains("$pion_rc_dec("), nm + " must avoid temp box/mask/dec:\n" + b)
+  }
+  let fc = pir_test_extract_fn_ssa(ssa, "$pion_fn_fresh_concat_tup3(")
+  assert_true(!fc.contains("$pion_rc_inc("), "fresh concat fields should move without rc_inc:\n" + fc)
+  let t2 = pir_test_extract_fn_ssa(ssa, "$pion_fn_tup2_lit(")
+  assert_true(t2.contains("$pion_arr_new(l 2,") && !t2.contains("$pion_box2_r(") && !t2.contains("$pion_rc_inc_mask(") && !t2.contains("$pion_rc_dec(") && !t2.contains("$__pion_arr_f"), t2)
+  let mx = pir_test_extract_fn_ssa(ssa, "$pion_fn_mixed_tup3(")
+  assert_true(mx.contains("$pion_arr_new(l 2,") && !mx.contains("$pion_box3_r(") && !mx.contains("$pion_rc_dec(") && mx.contains("$pion_rc_inc_mask("), mx)
+  let vh = pir_test_extract_fn_ssa(ssa, "$pion_fn_var_tup2_helper(")
+  assert_true(vh.contains("$__pion_arr_f1_2("), "variable-only 2-tuple array must keep outlined helper:\n" + vh)
+  let sm = pir_test_extract_fn_ssa(ssa, "$pion_fn_shared_move_arr(")
+  assert_true(sm.contains("$pion_arr_new(l 2,") && !sm.contains("$pion_box2_r(") && !sm.contains("$pion_rc_inc_mask(") && borrow_oi_test_count(sm, "$pion_rc_inc(") == 1 && borrow_oi_test_count(sm, "$pion_rc_dec(") == 1, sm)
+  let st = pir_test_extract_fn_ssa(ssa, "$pion_fn_shared_tuple_arr(")
+  assert_true(st.contains("$pion_arr_new(l 2,") && !st.contains("$pion_box2_r(") && !st.contains("$pion_rc_inc_mask(") && borrow_oi_test_count(st, "$pion_rc_inc(") == 2 && borrow_oi_test_count(st, "$pion_rc_dec(") == 1, st)
+  let td = pir_test_extract_fn_ssa(ssa, "$pion_fn_tail_move_dup(")
+  assert_true(td.contains("$pion_arr_new(l 2,") && !td.contains("$pion_box3_r(") && !td.contains("$pion_rc_inc_mask(") && !td.contains("$pion_rc_dec(") && borrow_oi_test_count(td, "$pion_rc_inc(") == 3, td)
+  assert_true(emit_wasm_from_ssa(wssa).length() > 8, "wasm32 binary must emit cleanly")
+  // Runtime semantics: direct tuple/struct, mixed, shared var, left-to-right side effects, and `?` early return.
+  let log : Array[String] = []
+  let rec = fn(tag : String, v : String) -> String { log.push(tag); v }
+  let s1 = ["he", "llo"].join("")
+  let s2 = ["wo", "rld"].join("")
+  let r3 : Array[(String, Bool, Option[Int64])] = [(rec("e0f0", s1), true, Some(42L)), (rec("e1f0", s2), false, None)]
+  assert_eq(log.join(","), "e0f0,e1f0")
+  assert_eq(r3.length(), 2)
+  assert_true(r3[0].0 == "hello" && r3[0].1 && r3[0].2 == Some(42L), "r3[0]")
+  assert_true(r3[1].0 == "world" && !r3[1].1 && r3[1].2 == None, "r3[1]")
+  let base = (["ba", "se"].join(""), true, Some(9L))
+  let mx_r : Array[(String, Bool, Option[Int64])] = [base, (s1 + "!", false, None)]
+  assert_true(mx_r[0].0 == "base" && mx_r[0].2 == Some(9L) && mx_r[1].0 == "hello!" && mx_r[1].2 == None, "mixed [x, (...)]")
+  let mx_r2 : Array[(String, Bool, Option[Int64])] = [(s2 + "?", false, Some(3L)), base]
+  assert_true(mx_r2[0].0 == "world?" && mx_r2[0].2 == Some(3L) && mx_r2[1].0 == "base", "mixed [(...), x]")
+  let shared = [10, 20]
+  let dup_r : Array[(String, Array[Int])] = [(s1, shared), (s1, shared)]
+  assert_true(dup_r[0].0 == "hello" && dup_r[1].0 == "hello" && dup_r[0].1.length() == 2 && dup_r[1].1[1] == 20, "dup RC fields")
+  let mk_fallible = fn(fail : Bool) -> Result[Array[(String, Bool, Option[Int64])], String] {
+    let part : String = if fail { return Err("boom") } else { rec("ok", s1) }
+    Ok([(part, true, Some(1L)), (s2, false, None)])
+  }
+  assert_true(mk_fallible(true) is Err("boom"), "early return")
+  assert_true(match mk_fallible(false) { Ok(a) => a.length() == 2 && a[0].0 == "hello" && a[1].0 == "world"; Err(_) => false }, "ok path")
+  assert_eq(log.join(","), "e0f0,e1f0,ok")
+}
