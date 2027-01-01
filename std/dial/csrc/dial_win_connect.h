@@ -22,9 +22,21 @@
 #ifndef DIAL_WIN_CONNECT_LINKAGE
 #define DIAL_WIN_CONNECT_LINKAGE
 #endif
+#ifndef DIAL_WIN_CONNECT_CANCEL_NAME
+#define DIAL_WIN_CONNECT_CANCEL_NAME pion_dial_connect_targets_cancel
+#endif
 #ifndef DIAL_WIN_CONNECT_NAME
 #define DIAL_WIN_CONNECT_NAME pion_dial_connect_targets
 #endif
+
+static int dial_woken(int wake_fd) {
+    if (wake_fd < 0) return 0;
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET((SOCKET)wake_fd, &set);
+    struct timeval zero = {0, 0};
+    return select(0, &set, NULL, NULL, &zero) != 0;
+}
 
 static SOCKET dial_win_new_socket(int family) {
     return WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
@@ -120,6 +132,7 @@ static int dial_win_start_attempt(const DialTarget *t, SOCKET *out, DWORD *err, 
             DIAL_WIN_CLOSE_SOCK(s);
             return -1;
         }
+        if (t->begun) t->begun((int64_t)s);
         *out = s;
         return 0;
     }
@@ -184,8 +197,8 @@ static int dial_win_attempt_connected(SOCKET s, DWORD *err, int *from_soerr) {
     return 1;
 }
 
-DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_NAME(
-    const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r) {
+DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_CANCEL_NAME(
+    const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r, int wake_fd) {
     r->timed_out = 0;
     r->err = 0;
     r->started = 0;
@@ -213,9 +226,10 @@ DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_NAME(
          * must not outlive the deadline, and one that is under way has its
          * whole delay from then on. So the wait below asks it before the next
          * one may start, however long this thread was held up meanwhile. */
+        if (dial_woken(wake_fd)) break;
         int64_t now = DIAL_WIN_NOW_US();
         while (winner == INVALID_SOCKET && next < n && active < DIAL_MAX_INFLIGHT && (active == 0 || now >= next_start)) {
-            if (deadline && now >= deadline) break;
+            if (dial_woken(wake_fd) || (deadline && now >= deadline)) break;
             SOCKET s = INVALID_SOCKET;
             DWORD e = 0;
             int from_connect = 0;
@@ -224,7 +238,7 @@ DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_NAME(
             now = DIAL_WIN_NOW_US();
             uint8_t did_retry = 0;
             if (st == -1 && from_connect && e == WSAEADDRINUSE) {
-                if (deadline && now >= deadline) break;
+                if (dial_woken(wake_fd) || (deadline && now >= deadline)) break;
                 did_retry = 1;
                 from_connect = 0;
                 e = 0;
@@ -265,7 +279,9 @@ DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_NAME(
             int64_t w = deadline > now ? deadline - now : 0;
             if (wait_us < 0 || w < wait_us) wait_us = w;
         }
-        fd_set wfds, efds;
+        fd_set wfds, efds, rfds;
+        FD_ZERO(&rfds);
+        if (wake_fd >= 0) FD_SET((SOCKET)wake_fd, &rfds);
         FD_ZERO(&wfds);
         FD_ZERO(&efds);
         for (size_t k = 0; k < active; k++) {
@@ -279,7 +295,8 @@ DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_NAME(
             tv.tv_usec = (long)(wait_us % 1000000);
             tvp = &tv;
         }
-        int sr = DIAL_WIN_HOOK_SELECT(0, NULL, &wfds, &efds, tvp);
+        int sr = DIAL_WIN_HOOK_SELECT(0, wake_fd >= 0 ? &rfds : NULL, &wfds, &efds, tvp);
+        if (sr > 0 && wake_fd >= 0 && FD_ISSET((SOCKET)wake_fd, &rfds)) break;
         if (sr == SOCKET_ERROR) {
             DWORD e = (DWORD)WSAGetLastError();
             if (e == WSAEINTR) continue;
@@ -304,7 +321,7 @@ DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_NAME(
                     continue;
                 }
                 DIAL_WIN_CLOSE_SOCK(socks[k]);
-                if (from_soerr && e == WSAEADDRINUSE && !retried[k]) {
+                if (from_soerr && e == WSAEADDRINUSE && !retried[k] && !dial_woken(wake_fd)) {
                     now = DIAL_WIN_NOW_US();
                     if (deadline && now >= deadline) {
                         retry_timed_out = 1;
@@ -355,6 +372,11 @@ DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_NAME(
     }
     r->err = (long)(first_err ? first_err : WSAECONNREFUSED);
     return -1;
+}
+
+DIAL_WIN_CONNECT_LINKAGE int64_t DIAL_WIN_CONNECT_NAME(
+    const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r) {
+    return DIAL_WIN_CONNECT_CANCEL_NAME(t, n, deadline_us, r, -1);
 }
 
 #endif /* PION_DIAL_WIN_CONNECT_H */

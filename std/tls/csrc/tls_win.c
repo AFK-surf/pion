@@ -111,6 +111,8 @@ typedef struct {
   WSAEVENT sock_ev;
   WSAEVENT wake_ev;
   volatile LONG wake_pending;
+  volatile LONG io_cancelled;
+  int cancel_write;
   int64_t wake_token;
   CredHandle cred;
   CtxtHandle ctxt;
@@ -187,7 +189,8 @@ static int win_wait_sock_ex(PionWinConn *c, int for_write, int allow_wake, ULONG
     return win_wait_sock(c->sock, for_write, deadline);
   }
   for (;;) {
-    if (InterlockedExchange(&c->wake_pending, 0) != 0) {
+    if (InterlockedCompareExchange(&c->io_cancelled, 0, 0)) return -3;
+    if (allow_wake == 1 && InterlockedExchange(&c->wake_pending, 0) != 0) {
       WSAResetEvent(c->wake_ev);
       return -3;
     }
@@ -206,7 +209,8 @@ static int win_wait_sock_ex(PionWinConn *c, int for_write, int allow_wake, ULONG
     DWORD wr = WSAWaitForMultipleEvents(2, evs, FALSE, wait_ms, FALSE);
     if (wr == WSA_WAIT_EVENT_0) {
       WSAResetEvent(c->wake_ev);
-      if (InterlockedExchange(&c->wake_pending, 0) != 0) {
+      if (InterlockedCompareExchange(&c->io_cancelled, 0, 0)) return -3;
+      if (allow_wake == 1 && InterlockedExchange(&c->wake_pending, 0) != 0) {
         return -3;
       }
       /* Stale event from a wake already consumed at read entry. */
@@ -343,11 +347,12 @@ static int win_send_or_queue(
 /* Non-blocking send_all bounded by monotonic deadline (0 = infinite).
  * Returns 0 on success, -2 on timeout, -1 on error. */
 static int win_send_all_timed(
-    SOCKET sock, const uint8_t *buf, size_t len, ULONGLONG deadline, int *out_wsa) {
+    PionWinConn *c, const uint8_t *buf, size_t len, ULONGLONG deadline, int allow_wake, int *out_wsa) {
   size_t off = 0;
   while (off < len) {
+    if (allow_wake && InterlockedCompareExchange(&c->io_cancelled, 0, 0)) return -3;
     int chunk = (len - off > 65536) ? 65536 : (int)(len - off);
-    int n = send(sock, (const char *)(buf + off), chunk, 0);
+    int n = send(c->sock, (const char *)(buf + off), chunk, 0);
     if (n > 0) {
       off += (size_t)n;
       continue;
@@ -357,10 +362,15 @@ static int win_send_all_timed(
       continue;
     }
     if (werr == WSAEWOULDBLOCK) {
-      int pr = win_wait_sock(sock, 1, deadline);
+#ifdef PION_TLS_TEST_WRITE_WAIT
+    extern void pion_tls_e2e_note_write_wait(void);
+    pion_tls_e2e_note_write_wait();
+#endif
+      int pr = win_wait_sock_ex(c, 1, allow_wake, deadline);
       if (pr == 0) {
         return -2;
       }
+      if (pr == -3) return -3;
       if (pr < 0) {
         if (out_wsa) *out_wsa = WSAGetLastError();
         return -1;
@@ -949,6 +959,14 @@ static int win_resume_renegotiate(
   return 0;
 }
 
+#include "tls_cancel.h"
+
+static void win_cancel_io(void *target) {
+  PionWinConn *c = target;
+  InterlockedExchange(&c->io_cancelled, 1);
+  WSASetEvent(c->wake_ev);
+}
+
 static void *win_client_handshake(
     SOCKET sock,
     const char *host,
@@ -957,7 +975,8 @@ static void *win_client_handshake(
     ULONGLONG hs_deadline,
     const char *alpn_csv,
     char *err_buf,
-    int32_t err_cap) {
+    int32_t err_cap, int64_t cancel_token) {
+  int attached = 0;
   /* Fail closed, before the socket is touched: verification needs the name
    * to verify the peer against (the policy check below refuses an empty one
    * too). (Pion checks first; this holds whoever the caller.) */
@@ -989,7 +1008,18 @@ static void *win_client_handshake(
    * (including pion_tls_wrap_fd), leave the caller's socket mode untouched until
    * ownership transfers on success so failures preserve both blocking and
    * non-blocking sockets cleanly. */
-  if (hs_deadline > 0) {
+  if (cancel_token) {
+    if (WSAEventSelect(sock, c->sock_ev, FD_READ | FD_WRITE | FD_CLOSE) == SOCKET_ERROR) {
+      set_err(err_buf, err_cap, "TLS wake event bind failed (WSA %d)", WSAGetLastError());
+      goto fail;
+    }
+    c->nb_set = 1;
+    attached = tls_cancel_attach((void *)(intptr_t)cancel_token, win_cancel_io, c);
+    if (!attached) {
+      set_err(err_buf, err_cap, "TLS handshake cancelled");
+      goto fail;
+    }
+  } else if (hs_deadline > 0) {
     if (win_set_nonblocking(sock, 1) != 0) {
       set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
       free_win_conn(c);
@@ -1086,7 +1116,7 @@ static void *win_client_handshake(
     int werr = 0;
     if (out_bufs[0].cbBuffer > 0) {
       sr = win_send_all_timed(
-          c->sock, (const uint8_t *)out_bufs[0].pvBuffer, out_bufs[0].cbBuffer, hs_deadline, &werr);
+          c, (const uint8_t *)out_bufs[0].pvBuffer, out_bufs[0].cbBuffer, hs_deadline, attached ? 2 : 0, &werr);
     }
     FreeContextBuffer(out_bufs[0].pvBuffer);
     if (sr != 0) {
@@ -1099,7 +1129,7 @@ static void *win_client_handshake(
     }
   }
 
-  int hlr = win_handshake_loop(c, ss, host, port, hs_deadline, 0, err_buf, err_cap);
+  int hlr = win_handshake_loop(c, ss, host, port, hs_deadline, attached ? 2 : 0, err_buf, err_cap);
   if (hlr != 1) {
     if (hlr == -2) {
       set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
@@ -1175,7 +1205,7 @@ static void *win_client_handshake(
     set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
     goto fail;
   }
-  if (hs_deadline == 0) {
+  if (hs_deadline == 0 && !attached) {
     if (win_set_nonblocking(sock, 1) != 0) {
       set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
       goto fail;
@@ -1187,15 +1217,21 @@ static void *win_client_handshake(
     set_err(err_buf, err_cap, "out of memory");
     goto fail;
   }
-  if (WSAEventSelect(sock, c->sock_ev, FD_READ | FD_WRITE | FD_CLOSE) == SOCKET_ERROR) {
+  if (!attached && WSAEventSelect(sock, c->sock_ev, FD_READ | FD_WRITE | FD_CLOSE) == SOCKET_ERROR) {
     set_err(err_buf, err_cap, "TLS wake event bind failed (WSA %d)", WSAGetLastError());
     goto fail;
   }
 
+  if (attached && pion_tls_cancel_finish(cancel_token)) {
+    attached = 0;
+    set_err(err_buf, err_cap, "TLS handshake cancelled");
+    goto fail;
+  }
   c->owns_sock = 1;
   return c;
 
 fail:
+  if (attached) pion_tls_cancel_finish(cancel_token);
   /* The socket stays the caller's: give it back in blocking mode (an event
    * selection forces non-blocking, so drop it first). */
   if (!c->owns_sock && c->nb_set && c->sock != INVALID_SOCKET) {
@@ -1265,7 +1301,7 @@ void *pion_tls_connect_ex(
     return NULL;
   }
 
-  void *h = win_client_handshake(sock, host, port, verify_cert, deadline, alpn_csv, err_buf, err_cap);
+  void *h = win_client_handshake(sock, host, port, verify_cert, deadline, alpn_csv, err_buf, err_cap, 0);
   if (!h) {
     closesocket(sock);
     return NULL;
@@ -1296,7 +1332,7 @@ void *pion_tls_wrap_fd(
     set_err(err_buf, err_cap, "TLS handshake with %s failed: invalid fd %d", host ? host : "", (int)fd);
     return NULL;
   }
-  return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap);
+  return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap, 0);
 }
 
 void *pion_tls_wrap_fd_ex(
@@ -1314,7 +1350,38 @@ void *pion_tls_wrap_fd_ex(
   }
   ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
   return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", port > 0 ? port : -1, verify_cert,
-                              deadline, alpn_csv, err_buf, err_cap);
+                              deadline, alpn_csv, err_buf, err_cap, 0);
+}
+
+static void win_cancel_write_detach(void *target) {
+  ((PionWinConn *)target)->cancel_write = 0;
+}
+
+int32_t pion_tls_cancel_write_start(int64_t token, void *h) {
+  PionWinConn *c = h;
+  if (!c || !tls_cancel_attach((void *)(intptr_t)token, win_cancel_io, c)) return 0;
+  ((TlsCancel *)(intptr_t)token)->detach = win_cancel_write_detach;
+  c->cancel_write = 1;
+  return 1;
+}
+
+void *pion_tls_wrap_fd_cancel(
+    int32_t fd, const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, char *err_buf, int32_t err_cap, int64_t token) {
+  if (fd < 0 || !token) return NULL;
+  ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
+  return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", port > 0 ? port : -1,
+                              verify_cert, deadline, alpn_csv, err_buf, err_cap, token);
+}
+
+void *pion_tls_native_connect_cancel(
+    const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, int32_t *out_fd, char *err_buf, int32_t err_cap, int64_t token) {
+  (void)host; (void)port; (void)verify_cert; (void)timeout_ms;
+  (void)alpn_csv; (void)token;
+  if (out_fd) *out_fd = -1;
+  set_err(err_buf, err_cap, "native TLS connect unsupported");
+  return NULL;
 }
 
 int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
@@ -1405,7 +1472,7 @@ int32_t pion_tls_write_ex(
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->write_timeout_ms : 0);
   ULONGLONG deadline = eff > 0 ? GetTickCount64() + (ULONGLONG)eff : 0;
   if (c->in_renegotiate) {
-    int rr = win_resume_renegotiate(c, deadline, 0, err_buf, err_cap);
+    int rr = win_resume_renegotiate(c, deadline, c->cancel_write ? 2 : 0, err_buf, err_cap);
     if (rr == -2) {
       set_err(err_buf, err_cap, "TLS write timed out");
       return -1;
@@ -1416,7 +1483,7 @@ int32_t pion_tls_write_ex(
   }
   if (c->tx_off < c->tx_len) {
     int werr = 0;
-    int fr = win_flush_tx_timed(c, deadline, 0, &werr);
+    int fr = win_flush_tx_timed(c, deadline, c->cancel_write ? 2 : 0, &werr);
     if (fr != 0) {
       if (fr == -2) {
         set_err(err_buf, err_cap, "TLS write timed out");
@@ -1470,7 +1537,7 @@ int32_t pion_tls_write_ex(
     }
     size_t total_out = (size_t)bufs[0].cbBuffer + (size_t)bufs[1].cbBuffer + (size_t)bufs[2].cbBuffer;
     int werr = 0;
-    int sr = win_send_all_timed(c->sock, msg, total_out, deadline, &werr);
+    int sr = win_send_all_timed(c, msg, total_out, deadline, c->cancel_write ? 2 : 0, &werr);
     if (sr != 0) {
       free(msg);
       if (sr == -2) {
@@ -1694,8 +1761,8 @@ void pion_tls_close(void *h) {
     c->wake_token = 0;
   }
   ULONGLONG linger_until = GetTickCount64() + 500ULL;
-  int linger = c->owns_sock && c->sock != INVALID_SOCKET && !c->io_err && win_linger_needed(c->sock);
-  if (c->has_ctxt && c->sock != INVALID_SOCKET) {
+  int linger = c->owns_sock && c->sock != INVALID_SOCKET && !c->io_err && !c->io_cancelled && win_linger_needed(c->sock);
+  if (!c->io_cancelled && c->has_ctxt && c->sock != INVALID_SOCKET) {
     DWORD shutdown_type = SCHANNEL_SHUTDOWN;
     SecBuffer sb;
     sb.pvBuffer = &shutdown_type;
@@ -1721,7 +1788,7 @@ void pion_tls_close(void *h) {
           &c->cred, &c->ctxt, NULL, req_flags, 0, 0, NULL, 0, &c->ctxt, &out_d, &out_flags, NULL);
       if ((sh_ss == SEC_E_OK || sh_ss == SEC_I_CONTEXT_EXPIRED) && out_b.pvBuffer && out_b.cbBuffer > 0) {
         (void)win_send_all_timed(
-            c->sock, (const uint8_t *)out_b.pvBuffer, (size_t)out_b.cbBuffer, linger_until, NULL);
+            c, (const uint8_t *)out_b.pvBuffer, (size_t)out_b.cbBuffer, linger_until, 0, NULL);
       }
       if (out_b.pvBuffer) {
         FreeContextBuffer(out_b.pvBuffer);

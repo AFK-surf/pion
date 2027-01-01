@@ -2132,60 +2132,37 @@ fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : S
   }
   check(fs_read(w, path) == Ok("old"), "old target untouched by a cancelled download")
   check(fs_read(w, dir + "/abort-new.bin") is Err(_), "no new target from a cancelled download")
-  // Cancelled while the TLS handshake is under way (the server got the
-  // ClientHello and hangs up only after the cancel): Aborted, not Tls, and
-  // no cause. Its own counters: `hheld` moves only once this server holds
-  // the ClientHello; `hdone` and a short connection wake an accept the
-  // client never reached (it failed before connecting).
+  // The peer sees ClientHello, then stays open and silent until send returns.
   let lh = listen_ipv4_free_v6(w)
   let hport = tcp_local_port(w, lh)
   let ha = fetch::abort_new()
-  let hheld = AtomicInt::new(0)
-  let haccepted = AtomicInt::new(0)
-  let hdone = AtomicInt::new(0)
+  let handshake_done : Channel[Bool] = Channel::new(1)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       let fd = tcp_accept(w, lh)
-      let _ = haccepted.fetch_add(1)
-      if fd >= 0 && hdone.load() != 0 {
-        tcp_close(w, fd)
-      } else if fd >= 0 {
-        let _ = tcp_read(w, fd, 65536)
-        let _ = hheld.fetch_add(1)
-        let deadline = clock_monotonic_us() + 10000000L
-        while !fetch::abort_is_cancelled(ha) && hdone.load() == 0 && clock_monotonic_us() < deadline {
-          sleep_ms(w, 1)
-        }
-        tcp_close(w, fd)
-      }
-    })
-    spawn(s, fn() -> Unit {
-      cancel_when(w, ha, hheld, 0)
+      if fd < 0 { return }
+      let hello = tcp_read(w, fd, 65536)
+      check(hello.length() > 0, "TLS client sent ClientHello")
+      fetch::abort_cancel(w, ha)
+      let _ = handshake_done.recv()
+      tcp_close(w, fd)
     })
     let hr = direct("GET", "https://localhost:" + hport.to_string() + "/")
-    hr.connect_timeout_ms = 30000
+    hr.connect_timeout_ms = 5000
     fetch::set_abort(hr, ha)
+    let started = clock_monotonic_us()
     let hres = fetch::send(w, hr)
-    hdone.store(1)
-    if haccepted.load() == 0 {
-      let wake = tcp_connect(w, "127.0.0.1", hport)
-      if wake >= 0 {
-        tcp_close(w, wake)
-      }
-    }
+    let _ = handshake_done.send(true)
     let he = fails_cause(hres, fetch::ErrorKind::Aborted, None, "cancel during a TLS handshake")
     check(he == "fetch aborted: request aborted", "handshake cancel: " + he)
+    check(clock_monotonic_us() - started < 4000000L, "handshake returned before its deadline")
   })
   tcp_close(w, lh)
-  // Cancelled while an 8 MiB HTTPS body is being written to a server that
-  // finished the handshake but reads nothing (it hangs up after the
-  // cancel): Aborted without a cause, and no rest of the body is sent
-  // after the cancel (the large body is checked before and after).
+  // Read into the POST body, then stop. The peer holds its connection until the
+  // client finishes, and the same Keep must dial again for the next request.
   if tls_port > 0 {
     let wa2 = fetch::abort_new()
-    let wheld = AtomicInt::new(0)
-    let waccepted = AtomicInt::new(0)
-    let wdone = AtomicInt::new(0)
+    let write_done : Channel[Bool] = Channel::new(1)
     let ready : Channel[Int] = Channel::new(1)
     scope(w, fn(s : Scope) -> Unit {
       spawn(s, fn() -> Unit {
@@ -2197,47 +2174,60 @@ fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : S
           }
         }
         let _ = ready.send(tl.port)
-        // (a wake-up connection is no TLS client: its handshake fails)
         match tls::tls_accept(w, tl) {
           Ok(c) => {
-            let _ = waccepted.fetch_add(1)
-            let _ = wheld.fetch_add(1)
-            let deadline = clock_monotonic_us() + 10000000L
-            while !fetch::abort_is_cancelled(wa2) && wdone.load() == 0 && clock_monotonic_us() < deadline {
-              sleep_ms(w, 1)
+            let mut request = ""
+            while !request.contains("\r\n\r\n") || request.ends_with("\r\n\r\n") {
+              match tls::tls_read_result(w, c, 4096, 5000) {
+                tls::TlsTextReadResult::Data(chunk) => { request = request + chunk }
+                _ => break
+              }
             }
+            check(request.starts_with("POST ") && request.contains("\r\n\r\n") && !request.ends_with("\r\n\r\n"),
+              "the server received part of the POST body")
+            fetch::abort_cancel(w, wa2)
+            let _ = write_done.recv()
             tls::tls_close(w, c)
           }
-          Err(_) => {
-            let _ = waccepted.fetch_add(1)
+          Err(e) => check(false, "TLS accept: " + e)
+        }
+        match tls::tls_accept(w, tl) {
+          Ok(c) => {
+            match tls::tls_read_result(w, c, 4096, 5000) {
+              tls::TlsTextReadResult::Data(data) => check(data.starts_with("GET /after "), "only the new request arrived")
+              _ => check(false, "the fresh connection carried no request")
+            }
+            let _ = tls::tls_write(w, c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            tls::tls_close(w, c)
           }
+          Err(e) => check(false, "fresh TLS accept: " + e)
         }
         tls::tls_listener_close(w, tl)
       })
       let lport = ready.recv().unwrap_or(-1)
       check(lport > 0, "TLS listener for the large-body cancel")
       if lport > 0 {
-        spawn(s, fn() -> Unit {
-          // (the head is written by then and the body fills the buffers; a
-          // cancel before either is Aborted too)
-          cancel_when(w, wa2, wheld, 0)
-        })
-        let pr = direct("POST", "https://localhost:" + lport.to_string() + "/")
-        fetch::set_body(pr, Bytes::new(8 * 1048576))
-        pr.timeout_ms = 30000
+        let url = "https://localhost:" + lport.to_string()
+        let keep = fetch::keep_new(5000)
+        let pr = direct("POST", url + "/")
+        fetch::set_body(pr, Bytes::new(32 * 1048576))
+        pr.timeout_ms = 5000
         fetch::set_abort(pr, wa2)
+        fetch::set_keep(pr, keep)
         let t0 = clock_monotonic_us()
         let pres = fetch::send(w, pr)
-        wdone.store(1)
-        if waccepted.load() == 0 {
-          let wake = tcp_connect(w, "127.0.0.1", lport)
-          if wake >= 0 {
-            tcp_close(w, wake)
-          }
-        }
+        let _ = write_done.send(true)
         let pe = fails_cause(pres, fetch::ErrorKind::Aborted, None, "cancel a large HTTPS body write")
         check(pe == "fetch aborted: request aborted", "large TLS write cancel: " + pe)
-        check((clock_monotonic_us() - t0) / 1000L < 15000L, "large TLS write cancel took too long")
+        check(clock_monotonic_us() - t0 < 4000000L, "write returned before its deadline")
+        let next = direct("GET", url + "/after")
+        next.timeout_ms = 5000
+        fetch::set_keep(next, keep)
+        match fetch::send(w, next) {
+          Ok(r) => check(r.body.to_string() == "ok", "fresh connection answered")
+          Err(e) => check(false, e.to_string())
+        }
+        fetch::keep_close(keep)
       }
     })
   }

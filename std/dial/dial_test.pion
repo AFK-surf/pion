@@ -518,6 +518,65 @@ test "two reachable targets: one winner, the loser closed, no descriptor leaked"
   unsafe { c_test_close(l) }
 }
 
+extern "C" fn c_test_cancel_blackhole(wake_fd : Int) -> Int = "pion_dial_test_cancel_blackhole"
+
+extern "C" fn c_test_cancel_begun(reset : Int) -> Int = "pion_dial_test_cancel_begun"
+
+test "a different thread cancels an in-flight black-holed connect" (w : World) {
+  warm_up()
+  let wake = match net::waker_new(w) {
+    Ok(h) => h
+    Err(e) => { assert(false, e); return }
+  }
+  let before = unsafe { c_test_open_fds() }
+  let _ = unsafe { c_test_cancel_begun(1) }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      assert(unsafe { c_test_cancel_blackhole(wake.read_fd) } == 1, "cancelled before deadline")
+    })
+    let deadline = clock_monotonic_us() + 4000000L
+    while (unsafe { c_test_cancel_begun(0) }) == 0 && clock_monotonic_us() < deadline {
+    }
+    assert((unsafe { c_test_cancel_begun(0) }) == 1, "black-holed attempt started")
+    assert(net::waker_wake(w, wake), "signal cancellation")
+  })
+  if before >= 0 {
+    assert(unsafe { c_test_open_fds() } == before, "closed the black-holed attempt")
+  }
+  net::waker_close_unattached(w, wake)
+}
+
+test "racing TCP readiness and cancellation leaves no client descriptor" (w : World) {
+  warm_up()
+  let (l, port) = listen_on(false)
+  let before = unsafe { c_test_open_fds() }
+  let mut i = 0
+  while i < 16 {
+    let wake = match net::waker_new(w) {
+      Ok(h) => h
+      Err(e) => { assert(false, e); return }
+    }
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let peer = tcp_accept(w, l)
+        assert(peer >= 0, "accepted connection")
+        assert(net::waker_wake(w, wake), "signal cancellation after accept")
+        tcp_close(w, peer)
+      })
+      match tcp_connect_cancel(w, "127.0.0.1", port, 5000, wake) {
+        Ok(fd) => tcp_close(w, fd)
+        Err(e) => assert(ioerr::is_interrupted(e), e.message)
+      }
+    })
+    net::waker_close_unattached(w, wake)
+    i = i + 1
+  }
+  if before >= 0 {
+    assert(unsafe { c_test_open_fds() } == before, "no descriptor leaked")
+  }
+  tcp_close(w, l)
+}
+
 test "held up past the delay, a thread asks its first attempt before it starts another" {
   let (l, port) = listen_on(false)
   let target = "127.0.0.1:" + port.to_string()

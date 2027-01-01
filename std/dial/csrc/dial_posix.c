@@ -103,6 +103,7 @@ static int start_attempt(const DialTarget *t, int *fd, int *err) {
             close(s);
             return -1;
         }
+        if (t->begun) t->begun(s);
         *fd = s;
         return 0;
     }
@@ -186,7 +187,15 @@ int64_t pion_dial_now_us(void) {
     return net_now_us();
 }
 
-int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r) {
+static int dial_woken(int wake_fd) {
+    if (wake_fd < 0) return 0;
+    struct pollfd p = {wake_fd, POLLIN, 0};
+    int rc;
+    do { rc = poll(&p, 1, 0); } while (rc < 0 && errno == EINTR);
+    return rc != 0;
+}
+
+int64_t pion_dial_connect_targets_cancel(const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r, int wake_fd) {
     r->timed_out = 0;
     r->err = 0;
     r->started = 0;
@@ -213,9 +222,10 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
          * must not outlive the deadline, and one that is under way has its
          * whole delay from then on. So the wait below asks it before the next
          * one may start, however long this thread was held up meanwhile. */
+        if (dial_woken(wake_fd)) break;
         int64_t now = net_now_us();
         while (winner < 0 && next < n && active < DIAL_MAX_INFLIGHT && (active == 0 || now >= next_start)) {
-            if (deadline && now >= deadline) break;
+            if (dial_woken(wake_fd) || (deadline && now >= deadline)) break;
             int s = -1;
             int e = 0;
             int st = start_attempt(&t[next], &s, &e);
@@ -250,16 +260,19 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
             int w = dial_wait_ms_ceil(deadline - now);
             if (wait_ms < 0 || w < wait_ms) wait_ms = w;
         }
-        struct pollfd pfd[DIAL_MAX_INFLIGHT];
+        struct pollfd pfd[DIAL_MAX_INFLIGHT + 1];
         for (size_t k = 0; k < active; k++) {
             pfd[k].fd = fds[k];
             pfd[k].events = POLLOUT;
             pfd[k].revents = 0;
         }
-        int pr = poll(pfd, (nfds_t)active, wait_ms);
+        pfd[active] = (struct pollfd){wake_fd, POLLIN, 0};
+        nfds_t count = (nfds_t)active + (wake_fd >= 0);
+        int pr = poll(pfd, count, wait_ms);
         /* A signal, whose handler may have taken its time: ask once more, before
          * the clock is read. */
-        while (pr < 0 && errno == EINTR) pr = poll(pfd, (nfds_t)active, 0);
+        while (pr < 0 && errno == EINTR) pr = poll(pfd, count, 0);
+        if (pfd[active].revents) break;
         if (pr < 0) {
             /* The wait itself failed: no attempt can be judged. */
             NOTE_FAIL(idx[0], errno);
@@ -311,6 +324,10 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
     }
     r->err = first_err ? first_err : ECONNREFUSED;
     return -1;
+}
+
+int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r) {
+    return pion_dial_connect_targets_cancel(t, n, deadline_us, r, -1);
 }
 
 /* One target uses the same nonblocking connect, poll deadline and SO_ERROR
@@ -850,14 +867,18 @@ char *pion_dial_resolve_host(const char *host, int32_t host_len, int32_t *len_ou
  * with an error record in `err_buf`. The addresses `getaddrinfo` returns are
  * tried Happy Eyeballs style (pion_dial_connect_targets) under one deadline;
  * `timeout_ms <= 0` waits as long as the OS does. */
-int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
-                             char *err_buf, int32_t err_cap) {
+static int32_t dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
+                             int32_t wake_fd, char *err_buf, int32_t err_cap) {
     if (!host || host_len <= 0 || strlen(host) != (size_t)host_len) {
         set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect: empty host or host with NUL");
         return -1;
     }
     if (port < 1 || port > 65535) {
         set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: invalid port", host, (int)port);
+        return -1;
+    }
+    if (dial_woken(wake_fd)) {
+        set_errk(err_buf, err_cap, PION_IOERR_INTERRUPTED, 0, "connect cancelled");
         return -1;
     }
     /* The deadline counts from the call: name resolution cannot be
@@ -898,9 +919,14 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     }
     pion_dial_interleave(in, n, in + n);
     DialResult r;
-    int64_t fd = pion_dial_connect_targets(in + n, n, deadline, &r);
+    int64_t fd = pion_dial_connect_targets_cancel(in + n, n, deadline, &r, wake_fd);
     free(in);
     freeaddrinfo(res);
+    if (dial_woken(wake_fd)) {
+        if (fd >= 0) close((int)fd);
+        set_errk(err_buf, err_cap, PION_IOERR_INTERRUPTED, 0, "connect cancelled");
+        return -1;
+    }
     if (fd >= 0) return (int32_t)fd;
     if (r.timed_out) {
         set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, ETIMEDOUT, "connect to %s:%d timed out after %d ms", host,
@@ -910,4 +936,14 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno((int)r.err), r.err, "connect to %s:%d failed: %s", host,
              (int)port, strerror((int)r.err));
     return -1;
+}
+
+int32_t pion_dial_tcp_connect_cancel(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
+                                    int32_t wake_fd, char *err_buf, int32_t err_cap) {
+    return dial_tcp_connect(host, host_len, port, timeout_ms, wake_fd, err_buf, err_cap);
+}
+
+int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
+                             char *err_buf, int32_t err_cap) {
+    return dial_tcp_connect(host, host_len, port, timeout_ms, -1, err_buf, err_cap);
 }

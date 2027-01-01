@@ -174,6 +174,28 @@ int64_t pion_dial_test_connect_spec(const char *spec, int32_t timeout_ms, int32_
     return r.timed_out ? -2 : -1;
 }
 
+static volatile LONG cancel_begun;
+
+static void test_cancel_begun(int64_t fd) {
+    (void)fd;
+    InterlockedExchange(&cancel_begun, 1);
+}
+
+int32_t pion_dial_test_cancel_begun(int32_t reset) {
+    if (reset) InterlockedExchange(&cancel_begun, 0);
+    return InterlockedCompareExchange(&cancel_begun, 0, 0);
+}
+
+int32_t pion_dial_test_cancel_blackhole(int32_t wake_fd) {
+    DialTarget t = {0};
+    t.begun = test_cancel_begun;
+    t.blackhole = 1;
+    t.family = AF_INET;
+    DialResult r;
+    int64_t fd = pion_dial_connect_targets_cancel(&t, 1, pion_dial_now_us() + 5000000, &r, wake_fd);
+    return fd == -1 && r.started == 1 && !r.timed_out;
+}
+
 /* `n` targets whose connect fails at once (a zero-length address), bounded by
  * `timeout_ms`: the deadline contract (no attempt after it; every target
  * failed -> the first error). Returns -1 (never connects). */
@@ -316,6 +338,7 @@ static int dial_hook_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, 
 
 #define DIAL_WIN_CONNECT_LINKAGE static
 #define DIAL_WIN_CONNECT_NAME dial_win_connect_targets_test
+#define DIAL_WIN_CONNECT_CANCEL_NAME dial_win_connect_targets_cancel_test
 #define DIAL_WIN_NOW_US() dial_hook_now_us()
 #define DIAL_WIN_CLOSE_SOCK(s) dial_hook_close_sock(s)
 #define DIAL_WIN_HOOK_CONNECT_ATTEMPT(werr_out) dial_hook_connect_attempt(werr_out)

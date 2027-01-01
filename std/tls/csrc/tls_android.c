@@ -1394,6 +1394,43 @@ void *pion_tls_wrap_fd_ex(
   return android_wrap_fd_port(fd, host, port > 0 ? port : 443, verify_cert, deadline, alpn_csv, err_buf, err_cap);
 }
 
+#include "tls_cancel.h"
+
+static void tls_cancel_socket(void *target) {
+  int fd = *(int *)target;
+  (void)shutdown(fd, SHUT_RDWR);
+}
+
+int32_t pion_tls_cancel_write_start(int64_t token, void *h) {
+  return h && tls_cancel_attach((void *)(intptr_t)token, tls_cancel_socket, &((AConn *)h)->fd);
+}
+
+void *pion_tls_wrap_fd_cancel(
+    int32_t fd, const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, char *err_buf, int32_t err_cap, int64_t token) {
+  if (fd < 0) return NULL;
+  int target = (int)fd;
+  if (!tls_cancel_attach((void *)(intptr_t)token, tls_cancel_socket, &target)) {
+    set_err(err_buf, err_cap, "TLS handshake cancelled");
+    return NULL;
+  }
+  void *h = pion_tls_wrap_fd_ex(fd, host, port, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
+  /* The caller owns fd on failure and h on success. Unbind before either
+   * can be closed. The owner makes the final cancellation check. */
+  pion_tls_cancel_finish(token);
+  return h;
+}
+
+void *pion_tls_native_connect_cancel(
+    const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, int32_t *out_fd, char *err_buf, int32_t err_cap, int64_t token) {
+  (void)host; (void)port; (void)verify_cert; (void)timeout_ms;
+  (void)alpn_csv; (void)token;
+  if (out_fd) *out_fd = -1;
+  set_err(err_buf, err_cap, "native TLS connect unsupported");
+  return NULL;
+}
+
 int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
   if (!verify_cert) {
     set_err(err_buf, err_cap, "unsupported: Android TLS always verifies the server");

@@ -83,3 +83,15 @@ int32_t tls_e2e_check_defer_order(int32_t need_ready) {
   return 0;
 }
 #endif
+
+/* Only this E2E client links the writer's test hook. */
+#ifdef _WIN32
+#include <windows.h>
+static volatile LONG write_waiting;
+void pion_tls_e2e_note_write_wait(void) { InterlockedExchange(&write_waiting, 1); }
+int32_t pion_tls_e2e_write_waiting(void) { return InterlockedCompareExchange(&write_waiting, 0, 0); }
+#else
+static int write_waiting;
+void pion_tls_e2e_note_write_wait(void) { __atomic_store_n(&write_waiting, 1, __ATOMIC_RELEASE); }
+int32_t pion_tls_e2e_write_waiting(void) { return __atomic_load_n(&write_waiting, __ATOMIC_ACQUIRE); }
+#endif

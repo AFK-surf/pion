@@ -6394,6 +6394,10 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
   every attempt may run until the shared deadline.
   `timeout_ms <= 0` waits as long as the OS connect does.
   The deadline runs from the call: name resolution cannot be interrupted and may run past it, but the time it takes counts against it, and no attempt starts at or after the deadline.
+  `tcp_connect_cancel(w, host, port, timeout_ms, wake)` additionally checks the dedicated `std/net` `WakeHandle` while waiting for TCP connect.
+  The caller keeps the handle open and unread throughout the call.
+  A pending wake returns `Interrupted` and closes all attempts, including a socket whose success raced the wake.
+  A wake does not interrupt the system resolver.
   The returned socket is blocking, close-on-exec (POSIX `SOCK_CLOEXEC` / `FD_CLOEXEC`) or non-inheritable (Windows `WSA_FLAG_NO_HANDLE_INHERIT`), with `TCP_NODELAY` (and `SO_NOSIGPIPE` on Apple), and works with the runtime `tcp_read` / `tcp_write` / `tcp_close` / `tcp_set_nonblock`, `Poller` and `std/tls` `tls_wrap_fd`. Errors (`std/ioerr`;
   `message` is `connect to <host>:<port> failed: <OS error>`, `... cannot resolve host: <resolver error>` or `connect to <host>:<port> timed out after <n> ms`): an empty host, a host with NUL, a port outside `1..65535` and (Windows) a host that is not valid UTF-8 are `InvalidInput` without a system call;
   a resolver failure has the kind `pion_ioerr_kind_from_gai` gives (`HostNotFound` for a name that does not exist, `HostLookupTemporary` for `EAI_AGAIN` / `WSATRY_AGAIN`, `code` the `EAI_*` / WSA value, or `errno` for `EAI_SYSTEM`);
@@ -7766,6 +7770,11 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     `tls_waker(conn) -> TlsWaker`, `tls_waker_wake(w, waker) -> Bool`, `tls_wake(w, conn) -> Bool` — interrupts a blocked or upcoming `tls_read*` with `Woken` via Linux/Android `eventfd` (`EFD_NONBLOCK | EFD_CLOEXEC`, POSIX `pipe` fallback on non-Linux Host-JVM) / Apple `pthread_cond` / Windows `WSAEventSelect` + `WSAEVENT` without closing or corrupting the TLS session or interrupting `tls_write*`;
     checked at `tls_read*` entry before draining buffered/socket bytes as well as during waits so continuous inbound streams cannot starve outbound wakeups while losing zero bytes;
     synchronized via a global generation-tagged wake registry against concurrent `tls_close` so `TlsWaker` requires no manual close, cannot UAF/ABA, and `tls_waker(conn)` preserves `conn`'s unique ownership for `move conn` into `spawn`;
+    `tls_with_cancel(w, f)` gives `f` a scoped, one-shot `TlsCancel` (`Send`), and `tls_cancel(w, cancel)` signals it from another thread.
+    At most one handshake or write uses the handle, and that operation must return before `f` returns.
+    `tls_connect_native_cancel` covers the Apple native client.
+    On other platforms a caller can pair `dial::tcp_connect_cancel` with `tls_wrap_fd_cancel`, which handshakes over a connected socket on any backend and owns the descriptor from entry, closing it on every failure.
+    `tls_write_cancel` and `tls_write_bytes_cancel` cancel a blocking write and close the connection because some bytes may already have been sent.
     per-connection wake footprint is `+1` fd on Linux/Android, `+0` fds on macOS/iOS, and `+2` `WSAEVENT` handles + `WSAEventSelect` on Windows;
     `tls_last_io_error(w, conn, msg) -> Option[ioerr::IoError]` reads a classified transport cause from the last backend read or write on that connection, before the next such call clears it.
     The cause carries the native code when available (POSIX, Winsock or Network.framework) and code zero for truncation.
@@ -7946,11 +7955,12 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     The decoder is pure Pion in `std/fetch`, written for size (canonical Huffman codes decoded a bit at a time, no tables at top level, a 32 KiB window, header fields skipped as they arrive so a peer sending a byte at a time costs no quadratic re-reading) and about 4–8 times slower than the registry's `flate`: it is meant for API-sized responses, and large data is better fetched with an `Accept-Encoding` of one's own and decoded with `flate`.
   - **Cancellation**: `abort_new() -> Abort` makes a handle (`Send`: an `AtomicInt` flag and a `Mutex` of the wakers of the waits blocked right now), `set_abort(req, a)` attaches it and `abort_cancel(w, a)` cancels, from any thread, every request using it (idempotent, any number of calls and threads);
     `abort_is_cancelled(a)` reads the flag without a lock.
-    A cancelled request fails with `Aborted` (`request aborted`, no `cause`) at its next check: before connecting (each redirect included), before each read and write and each round of a plain-socket read or write, before and after each piece handed to `send_stream`'s callback or `download`'s file, at the end of the body, and between closing `download`'s file and renaming it into place (it removes its temporary instead);
-    and at once out of a blocked TLS read or a blocked plain-socket poll.
-    For each such wait the request binds a waker to the handle under its lock and reads the flag after it (a cancel either sees the waker or was seen first): the connection's `tls::TlsWaker` around a TLS read, a `net::WakeHandle` attached to the socket's `Poller` around a poll (opened for the wait, unbound under the lock, then detached and closed before the wait returns), so `abort_cancel` never wakes a closed or reused descriptor.
-    Not interrupted: a TCP connect or TLS handshake in progress and a blocking TLS write, which end within their timeouts;
-    whatever they return then (a connection, a refusal, a handshake or write error), the request is `Aborted` without a `cause`, the socket closed.
+    A cancelled request fails with `Aborted` (`request aborted`, no `cause`) at its next check: before connecting (each redirect included), before each read and write and each round of a plain-socket read or write, before and after each piece handed to `send_stream`'s callback or `download`'s file, at the end of the body, and between closing `download`'s file and renaming it into place (it removes its temporary instead).
+    A blocked TCP connect, TLS handshake, TLS read or write, or plain-socket poll is interrupted by its waker.
+    The system DNS resolver can run to completion.
+    Each operation binds its waker under the handle's lock, then reads the flag to see any earlier signal.
+    It unbinds before closing the waker, so cancellation cannot signal a closed or reused descriptor.
+    Cancellation closes the socket and discards any partially written TLS connection from `Keep`.
     A handle stays cancelled, so a request given it later fails before connecting;
     one handle may serve several requests at once.
     `set_abort` registers the waits as function values: a program that never calls it links none of the cancellation code (`std/fetch/size/check_size.py` gates their absence).

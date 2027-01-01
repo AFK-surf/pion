@@ -50,6 +50,21 @@ void *pion_tls_wrap_fd_ex(
     char *err_buf,
     int32_t err_cap);
 
+/* A one-operation cancellation token. Finish detaches the operation and
+ * reports whether the token has been signalled. The owner releases it after
+ * the operation finishes and once no thread can signal it. */
+int64_t pion_tls_cancel_open(void);
+void pion_tls_cancel_close(int64_t token);
+void pion_tls_cancel_signal(int64_t token);
+int32_t pion_tls_cancel_finish(int64_t token);
+int32_t pion_tls_cancel_write_start(int64_t token, void *h);
+void *pion_tls_native_connect_cancel(
+    const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, int32_t *out_fd, char *err_buf, int32_t err_cap, int64_t token);
+void *pion_tls_wrap_fd_cancel(
+    int32_t fd, const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, char *err_buf, int32_t err_cap, int64_t token);
+
 /* 1 when the backend's own connect (pion_tls_connect_ex) uses the platform's
  * connection establishment and pion_tls_wrap_fd relays through a loopback
  * thread (Apple Network.framework); 0 when both run over a plain socket. */

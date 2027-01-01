@@ -1207,6 +1207,43 @@ void *pion_tls_wrap_fd_ex(
       (int)fd, host ? host : "", port > 0 ? port : -1, verify_cert, deadline, alpn_csv, err_buf, err_cap);
 }
 
+#include "tls_cancel.h"
+
+static void tls_cancel_socket(void *target) {
+  int fd = *(int *)target;
+  (void)shutdown(fd, SHUT_RDWR);
+}
+
+int32_t pion_tls_cancel_write_start(int64_t token, void *h) {
+  return h && tls_cancel_attach((void *)(intptr_t)token, tls_cancel_socket, &((PionTlsConn *)h)->fd);
+}
+
+void *pion_tls_wrap_fd_cancel(
+    int32_t fd, const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, char *err_buf, int32_t err_cap, int64_t token) {
+  if (fd < 0) return NULL;
+  int target = (int)fd;
+  if (!tls_cancel_attach((void *)(intptr_t)token, tls_cancel_socket, &target)) {
+    set_err(err_buf, err_cap, "TLS handshake cancelled");
+    return NULL;
+  }
+  void *h = pion_tls_wrap_fd_ex(fd, host, port, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
+  /* The caller owns fd on failure and h on success. Unbind before either
+   * can be closed. The owner makes the final cancellation check. */
+  pion_tls_cancel_finish(token);
+  return h;
+}
+
+void *pion_tls_native_connect_cancel(
+    const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
+    const char *alpn_csv, int32_t *out_fd, char *err_buf, int32_t err_cap, int64_t token) {
+  (void)host; (void)port; (void)verify_cert; (void)timeout_ms;
+  (void)alpn_csv; (void)token;
+  if (out_fd) *out_fd = -1;
+  set_err(err_buf, err_cap, "native TLS connect unsupported");
+  return NULL;
+}
+
 int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
   (void)verify_cert;
   return ossl_ready(err_buf, err_cap) ? 0 : -1;
@@ -1339,6 +1376,10 @@ int32_t pion_tls_write_ex(
     int saved_errno = errno;
     int ssl_err = SSL_get_error(c->ssl, rc);
     if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+#ifdef PION_TLS_TEST_WRITE_WAIT
+    extern void pion_tls_e2e_note_write_wait(void);
+    pion_tls_e2e_note_write_wait();
+#endif
       int pr = wait_fd_deadline(
           c->fd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, deadline);
       if (pr == 0) {
