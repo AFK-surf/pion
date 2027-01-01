@@ -1416,7 +1416,8 @@ fn borrow_oi_ptr_path(
 ) -> Bool {
   match e {
     LVar(r, _) => {
-      if pe.flat_elem_ptrs.contains(r) || pe.borrowed_mut_vars.contains(r) ||
+      if pe.flat_elem_ptrs.contains(r) || pe_is_cold_pod(pe, r) ||
+      pe.borrowed_mut_vars.contains(r) ||
       pe.g.boxed_mut_vars.contains(r) || pe.str_spans.contains(r) {
         return false
       }
@@ -1747,7 +1748,8 @@ fn pir_mut_arg_direct_slot(
 fn bo_var_held(pe : PirEmit, x : String, args : Array[LArg], mut_outs : Array[String], depth : Int) -> Bool {
   let g = pe.g
   if depth > 8 || bo_mut_root_count(args, mut_outs, x) != 0 || g.boxed_mut_vars.contains(x) ||
-    pe.borrowed_mut_vars.contains(x) || pe.ephemeral_borrows.contains(x) || pe.flat_elem_ptrs.contains(x) ||
+    pe.borrowed_mut_vars.contains(x) || pe.ephemeral_borrows.contains(x) ||
+    pe.flat_elem_ptrs.contains(x) || pe_is_cold_pod(pe, x) ||
     pe.str_spans.contains(x) {
     return false
   }
@@ -2013,7 +2015,8 @@ fn bo_match_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], dest : Strin
     _ => return None
   }
   if r == dest || pe.mut_param_set.contains(r) || pe.g.boxed_mut_vars.contains(r) ||
-    pe.borrowed_mut_vars.contains(r) || pe.flat_elem_ptrs.contains(r) || pe.str_spans.contains(r) ||
+    pe.borrowed_mut_vars.contains(r) || pe.flat_elem_ptrs.contains(r) ||
+    pe_is_cold_pod(pe, r) || pe.str_spans.contains(r) ||
     pe.borrow_anchors.contains(r) {
     return None
   }
@@ -2300,4 +2303,210 @@ fn bo_mark_cursor(pe : PirEmit, ss : Array[LStmt], i : Int, tail : Option[LExpr]
   if pe.borrowed_mut_vars.length() == 0 { pe.borrowed_mut_vars = Map([]) }
   pe.borrowed_mut_vars.set(cur, true)
   for d in ctx.joins { pe.borrowed_mut_vars.set(d, true) }
+}
+
+///|
+/// True iff `v` is a cold-escaping pure POD flat array element kept on a fixed
+/// stack slot. Guards the `"~" + v` lookup behind the sentinel `"~"` so functions
+/// without cold-escaping POD elements allocate nothing.
+fn pe_is_cold_pod(pe : PirEmit, v : String) -> Bool {
+  pe.noescape_local_aggs.contains("~") && pe.noescape_local_aggs.contains("~" + v)
+}
+
+///|
+/// True iff every `AMut` argument in a non-generic `CItem` call is a plain `LVar`
+/// of non-RC scalar type on both caller and callee sides (matching `has_rc_mut_arg`
+/// in `pir_emit_citem_args`), so sibling immutable aggregate arguments are not RC-pinned.
+fn bo_args_pod_mut_only(g : QbeGen, lg : LG, key : String, args : Array[LArg]) -> Bool {
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((cpkg, _, _, cfi)) => {
+      for j, a in args {
+        if a is AMut(ae_m) {
+          match ae_m {
+            LVar(_, mty) if j < cfi.param_tys.length() => {
+              let pty = if cpkg != g.tc.pkg_name { qualify_imported_ty(cpkg, cfi.param_tys[j]) } else { cfi.param_tys[j] }
+              if pir_needs_rc(g, pty) || pir_needs_rc(g, mty) { return false }
+            }
+            _ => return false
+          }
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///|
+fn bo_cold_esc_find_def(blk : LBlock, name : String) -> Option[(LBlock, Int, Ty, Array[LArg], String)] {
+  let wl : Array[LBlock] = [blk]
+  while wl.length() > 0 {
+    match wl.pop() {
+      Some(cur) => {
+        for i, st in cur.stmts {
+          match st {
+            LSCall(dest, ty, CBuiltin(bn), args, _, false, _) if dest == name &&
+              (bn == "Pion.Array.get" || bn == "Pion.FixedArray.get" || bn == "Pion.ImmArray.get") && args.length() >= 2 =>
+              return Some((cur, i, ty, args, bn))
+            LSIf(_, tb, eb, _, _) => { wl.push(tb); wl.push(eb) }
+            LSMatch(_, _, arms, _, _) => { for arm in arms { wl.push(arm.body) } }
+            LSLoop(body) => wl.push(body)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+fn bo_cold_esc_scan_expr(
+  g : QbeGen, e : LExpr, name : String, in_ite : Bool, flags : Array[Bool],
+) -> Bool {
+  match e {
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => true
+    LField(LVar(v, vty), _, _, _) if v == name => {
+      if pir_flat_elem_tys(g, subst_ty(vty, g.cur_type_subst)) is None { return false }
+      flags[0] = true
+      true
+    }
+    LTupleGet(LVar(v, vty), _, _) if v == name => {
+      if pir_flat_elem_tys(g, subst_ty(vty, g.cur_type_subst)) is None { return false }
+      flags[0] = true
+      true
+    }
+    LVar(v, vty) if v == name => {
+      if in_ite || pir_flat_elem_tys(g, subst_ty(vty, g.cur_type_subst)) is None { return false }
+      flags[1] = true
+      true
+    }
+    LVar(_, _) => true
+    LField(obj, _, _, _) | LTupleGet(obj, _, _) | LUn(_, obj, _) =>
+      bo_cold_esc_scan_expr(g, obj, name, in_ite, flags)
+    LBin(_, l, r, _) =>
+      bo_cold_esc_scan_expr(g, l, name, in_ite, flags) && bo_cold_esc_scan_expr(g, r, name, in_ite, flags)
+    LIte(c, t, el, _) =>
+      bo_cold_esc_scan_expr(g, c, name, in_ite, flags) &&
+      bo_cold_esc_scan_expr(g, t, name, true, flags) &&
+      bo_cold_esc_scan_expr(g, el, name, true, flags)
+    LPure(pname, args, _) => {
+      if pname == "Pion.physical_equal" && l_expr_mentions(e, name) { return false }
+      for a in args { if !bo_cold_esc_scan_expr(g, a, name, in_ite, flags) { return false } }
+      true
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      for x in es { if !bo_cold_esc_scan_expr(g, x, name, in_ite, flags) { return false } }
+      true
+    }
+    LClosure(_, _, caps, _, _, _) => {
+      for cap in caps { if cap.0 == name { return false } }
+      true
+    }
+  }
+}
+
+///|
+/// True iff an escaping flat `Array.get` binding `name` of an immutable pure POD
+/// `val struct` or `tuple` (0 RC fields, no `mut` fields, no `physical_equal` or
+/// closure capture) has at least one non-escaping use and no unconditional escape
+/// before its first branch or non-escaping use, so keeping it on a fixed stack slot
+/// and materializing a heap box only at cold escaping sites is sound and profitable.
+fn bo_cold_esc_pod_ok(
+  g : QbeGen, lg : LG, blk : LBlock, name : String, mut_vars : Map[String, Bool],
+) -> Bool {
+  if mut_vars.contains(name) { return false }
+  let (def_blk, def_idx, ty, args, _) = match bo_cold_esc_find_def(blk, name) {
+    Some(x) => x
+    None => return false
+  }
+  let elem = subst_ty(l_elem_ty(l_expr_ty(pir_arg_expr(args[0]))), g.cur_type_subst)
+  let sty = subst_ty(ty, g.cur_type_subst)
+  if !(sty is TStruct(_, _) || sty is TTuple(_)) || !ty_compat_eq(sty, elem) ||
+    pir_is_mut_pod_struct_ty(g, elem) || qbe_abi_ty(sty) != "l" { return false }
+  let ftys = match pir_flat_elem_tys(g, elem) { Some(fs) if fs.length() > 0 => fs; _ => return false }
+  for ft in ftys { if pir_needs_rc(g, ft) || qbe_is_obj_ty(g, ft) { return false } }
+  // flags: [has_noesc, saw_esc_in_cur, saw_branch_top, uncond_esc_before_noesc]
+  let flags : Array[Bool] = [false, false, false, false]
+  let wl : Array[(LBlock, Int, Bool)] = [(def_blk, def_idx + 1, true)]
+  while wl.length() > 0 {
+    match wl.pop() {
+      Some((cur, start, is_top)) => {
+        let mut si = start
+        while si < cur.stmts.length() {
+          flags[1] = false
+          let st = cur.stmts[si]
+          let ok = match st {
+            LSLet(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) | LSLetTuple(_, _, e) =>
+              bo_cold_esc_scan_expr(g, e, name, false, flags)
+            LSSetField(root, _, _, _, e) =>
+              root != name && bo_cold_esc_scan_expr(g, e, name, false, flags)
+            LSCall(_, _, callee, cargs, mut_outs, _, _) => {
+              if str_arr_contains(mut_outs, name) { false }
+              else {
+                let mut cok = match callee {
+                  CClosure(ce) => bo_cold_esc_scan_expr(g, ce, name, false, flags)
+                  _ => true
+                }
+                let mut mask : Int64 = 0L
+                let mut mask_loaded = false
+                for ai, a in cargs {
+                  if !cok { break }
+                  match a {
+                    AMut(ae) => if l_expr_mentions(ae, name) { cok = false }
+                    AVal(LVar(v, vty)) if v == name => {
+                      if pir_flat_elem_tys(g, subst_ty(vty, g.cur_type_subst)) is None { cok = false }
+                      else if pir_call_arg_is_flat_copy(g, callee, cargs, ai) { flags[0] = true }
+                      else {
+                        let is_ne = match callee {
+                          CItem(key, targs, dicts) if targs.length() == 0 && dicts.length() == 0 && ai < 62 => {
+                            if !mask_loaded { mask = pir_get_agg_noescape_mask(g, lg, key); mask_loaded = true }
+                            ((mask >> ai.to_int64()) & 1L) != 0L
+                          }
+                          _ => false
+                        }
+                        if is_ne { flags[0] = true } else { flags[1] = true }
+                      }
+                    }
+                    AVal(ae) => if !bo_cold_esc_scan_expr(g, ae, name, false, flags) { cok = false }
+                  }
+                }
+                cok
+              }
+            }
+            LSIf(c, tb, eb, _, _) => {
+              wl.push((tb, 0, false)); wl.push((eb, 0, false))
+              let cok = bo_cold_esc_scan_expr(g, c, name, false, flags)
+              if is_top && !flags[2] && flags[1] { flags[3] = true }
+              if is_top { flags[2] = true }
+              cok
+            }
+            LSMatch(sc, _, arms, _, _) => {
+              for arm in arms { wl.push((arm.body, 0, false)) }
+              let cok = bo_cold_esc_scan_expr(g, sc, name, false, flags)
+              if is_top && !flags[2] && flags[1] { flags[3] = true }
+              if is_top { flags[2] = true }
+              cok
+            }
+            LSLoop(body) => { wl.push((body, 0, false)); true }
+            LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => true
+          }
+          if !ok { return false }
+          if is_top && !flags[2] && flags[1] { flags[3] = true }
+          si = si + 1
+        }
+        match cur.tail {
+          Some(te) => {
+            flags[1] = false
+            if !bo_cold_esc_scan_expr(g, te, name, false, flags) { return false }
+            if is_top && !flags[2] && flags[1] { flags[3] = true }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  flags[0] && !flags[3]
 }
