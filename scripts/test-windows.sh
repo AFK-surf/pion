@@ -889,6 +889,46 @@ else
   mkdir -p "$PION_CACHE_DIR"
 fi
 
+# Warm immutable compiler/linker probes (`ccver/`) once per run so core-test.sh,
+# embed_build_info, and isolated E2E caches skip redundant cold `gcc.exe` probes.
+# Defined at top level for both full and --e2e-only modes; called after pacman
+# finishes so MSYS2 gcc is already installed on CI runners.
+_tw_ccver_nonempty() {
+  [ -n "${1:-}" ] && [ -d "$1" ] || return 1
+  for _tw_cf in "$1"/*; do
+    [ -f "$_tw_cf" ] && return 0
+  done
+  return 1
+}
+_tw_path_m() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+_tw_ensure_ccver_seed() {
+  [ -z "${TOOLCHAINS:-}" ] || return 0
+  ! _tw_ccver_nonempty "${PION_E2E_CCVER_SEED:-}" || return 0
+  if [ -n "${PION_CACHE_DIR:-}" ] && _tw_ccver_nonempty "$PION_CACHE_DIR/ccver"; then
+    export PION_E2E_CCVER_SEED="$(_tw_path_m "$PION_CACHE_DIR/ccver")"
+    return 0
+  fi
+  [ -x "$PIONC" ] || return 0
+  _tw_cs_dir="$TMP_DIR/ccver_seed"
+  mkdir -p "$_tw_cs_dir/pkg/src" "$_tw_cs_dir/cas"
+  printf '[package]\nname = "ccseed"\nversion = "0.1.0"\n[link]\nc_sources = ["s.c"]\n' > "$_tw_cs_dir/pkg/pion.toml"
+  printf 'int ccseed_val(void) { return 1; }\n' > "$_tw_cs_dir/pkg/s.c"
+  printf 'extern "C" fn ccseed_val() -> Int = "ccseed_val"\npub fn main() -> Int { unsafe { ccseed_val() } }\n' > "$_tw_cs_dir/pkg/src/main.pion"
+  _tw_cs_cas_m="$(_tw_path_m "$_tw_cs_dir/cas")"
+  _tw_cs_bin_m="$(_tw_path_m "$_tw_cs_dir/bin.exe")"
+  _tw_cs_pkg_m="$(_tw_path_m "$_tw_cs_dir/pkg")"
+  if PION_CACHE_DIR="$_tw_cs_cas_m" "$PIONC" build -o "$_tw_cs_bin_m" "$_tw_cs_pkg_m" >/dev/null 2>&1 && _tw_ccver_nonempty "$_tw_cs_dir/cas/ccver"; then
+    export PION_E2E_CCVER_SEED="$_tw_cs_cas_m/ccver"
+  fi
+  rm -rf "$_tw_cs_dir/pkg" "$_tw_cs_dir/bin.exe"
+}
+
 seg_mark "before [5/5]"
 echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Checksums ==="
 # In GitHub Actions (180s hard cap), GitHub's Ctrl+C cancellation on Windows
@@ -936,6 +976,7 @@ if [ -n "${PION_WAIT_PACMAN_DIR:-}" ]; then
   sh "$ROOT_DIR/scripts/ci-join-pacman.sh" "$PION_WAIT_PACMAN_DIR" "after Wave 0 start"
   seg_mark "[5/5] join background pacman"
 fi
+_tw_ensure_ccver_seed
 # Stress loops (std/os, std/term, std/proc, std/thread) only on a pull request
 # or MQ run whose diff/branch names the package: scripts/e2e-stress-env.sh.
 . "$ROOT_DIR/scripts/e2e-stress-env.sh"

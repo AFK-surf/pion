@@ -10,6 +10,7 @@
 # (network) registry out of reach, so nothing here goes online.
 # usage: sh tests/e2e/pkg_cli/run_e2e.sh <pionc>
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 PIONC=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 export PION_QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
@@ -35,6 +36,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 unset PION_GIT_CACHE_DIR PION_DEP_CACHE_DIR
 export PION_CACHE_DIR="$W/cache"
+e2e_seed_ccver "$PION_CACHE_DIR"
 export PION_REGISTRY=off
 G="git -c user.name=pion-e2e -c user.email=e2e@pion.invalid -c init.defaultBranch=main -c commit.gpgsign=false -c tag.gpgsign=false"
 
@@ -96,6 +98,7 @@ REG_URL="file://$W/index.git"
 # cache each); they run concurrently, and every group must pass.
 (
 export PION_CACHE_DIR="$W/cache_g1"
+e2e_seed_ccver "$PION_CACHE_DIR"
 # --- pionc init + add from the registry ---------------------------------------
 "$PIONC" init --json "$W/app" > /dev/null
 printf 'import "mylib"\n\n///|\ntest "mylib answer" {\n  debug_assert(mylib::answer() == 1, "v1 answer")\n}\n' > "$W/app/dep_test.pion"
@@ -195,6 +198,7 @@ GROUP_PIDS="$GROUP_PIDS $!"
 
 (
 export PION_CACHE_DIR="$W/cache_g2"
+e2e_seed_ccver "$PION_CACHE_DIR"
 # --- pionc search over a catalog.json registry --------------------------------
 mkdir -p "$W/src/cat/index"
 : > "$W/src/cat/index/.gitkeep"
@@ -534,6 +538,7 @@ GROUP_PIDS="$GROUP_PIDS $!"
 
 (
 export PION_CACHE_DIR="$W/cache_g3"
+e2e_seed_ccver "$PION_CACHE_DIR"
 # The next two scenarios hold for both kinds of mirror: a registry given as a path
 # is mirrored whole, one given as a URL thin (its newest commit, of it the index).
 for KIND in whole thin; do
@@ -914,6 +919,7 @@ cat > "$W/exws/heavy_ui/src/lib.pion" <<'PION'
 pub fn ui_stub() -> Int { 1 }
 PION
 C_EX="$W/cache_ex_cold"
+e2e_seed_ccver "$C_EX"
 OUT=$(PION_CACHE_DIR="$C_EX" "$PIONC" extract-lean --out "$W/ex_out1" --pkg pure_core --json "$W/exws")
 expect "$OUT" '"ok":true' "extract-lean --pkg pure_core skips unrelated member and [workspace.dependencies] git deps"
 [ -f "$W/ex_out1/Px/PureCore.lean" ] || fail "extract-lean --pkg pure_core did not write Px/PureCore.lean"
@@ -1186,6 +1192,7 @@ UPREV=$(git -C "$UPREPO" rev-parse HEAD)
 # 1. Pure-Pion packages/a @ REV1 lands in sparse/<rev> (leaving checkouts/<rev> untouched for old pionc!),
 #    excludes packages/b & packages/unused, includes workspace pion.toml + packages/base + .gitattributes (CRLF!).
 C_SP="$W/cache_sparse"
+e2e_seed_ccver "$C_SP"
 mkdir -p "$W/sp_app1/src"
 cat > "$W/sp_app1/pion.toml" <<TOML
 [package]
@@ -1283,6 +1290,7 @@ pub fn main(world : World) -> Int {
 }
 PION
 C_CNAT="$W/cache_cnative"
+e2e_seed_ccver "$C_CNAT"
 OUT=$(PION_CACHE_DIR="$C_CNAT" "$PIONC" run "$W/sp_cnative")
 [ "$OUT" = "18" ] || fail "cnative sparse expected 18, got: $OUT"
 SP_CNAT="$C_CNAT/git/sparse/$REV1"
@@ -1348,6 +1356,7 @@ pub fn main(world : World) -> Int {
 }
 PION
 C_CIMP="$W/cache_cimport"
+e2e_seed_ccver "$C_CIMP"
 OUT=$(PION_CACHE_DIR="$C_CIMP" "$PIONC" run "$W/sp_cimport")
 [ "$OUT" = "19" ] || fail "cimport sparse expected 19, got: $OUT"
 SP_CIMP="$C_CIMP/git/sparse/$REV1"
@@ -1555,6 +1564,7 @@ nat_sparse_flush() {
 }
 nat_run() { # nat_run <pkg>
   nat_app "$1"
+  e2e_seed_ccver "$W/cache_$1"
   PION_CACHE_DIR="$W/cache_$1" "$PIONC" run "$W/nat_$1" > "$W/nat_$1.out" 2> "$W/nat_$1.err" || echo "$1: $(cat "$W/nat_$1.err")" >> "$W/nat.bad"
 }
 nat_fetch() { # nat_fetch <pkg>
@@ -1712,6 +1722,7 @@ older() { # older <cache> <pkg>: turn sparse/<rev>.ro into what an older compile
 if [ -n "$NAT_ASM" ]; then
   # The package's own directory, without the file its `.incbin` reads.
   C_OLD="$W/cache_older_incbin"
+  e2e_seed_ccver "$C_OLD"
   mkdir -p "$C_OLD/git/sparse/$NATREV/pk"
   cp -R "$W/cache_n_incbin/git/repos-v2" "$C_OLD/git/"
   cp -R "$NATREPO/pk/n_incbin" "$C_OLD/git/sparse/$NATREV/pk/"
@@ -1720,6 +1731,7 @@ if [ -n "$NAT_ASM" ]; then
   [ "$OUT" = 7 ] || fail "older sparse checkout expected 7, got: $OUT"
 fi
 C_OLD="$W/cache_n_macro_old"
+e2e_seed_ccver "$C_OLD"
 nat_app n_macro
 PION_CACHE_DIR="$C_OLD" "$PIONC" fetch "$W/nat_n_macro" > /dev/null || fail "n_macro: fetch failed"
 SP_OLD="$C_OLD/git/sparse/$NATREV"
@@ -1771,6 +1783,7 @@ for GIT_DIR_NAME in git sparse; do
   C_OLD="$W/cache_older_probe_$GIT_DIR_NAME"
   SP_OLD="$C_OLD/$GIT_DIR_NAME/sparse/$NATREV"
   mkdir -p "$C_OLD"
+  e2e_seed_ccver "$C_OLD"
   cp -R "$W/cache_n_walk/git" "$C_OLD/$GIT_DIR_NAME"
   rm -f "$SP_OLD/pk/shared/flag.h"
   printf 'sub:pk/n_walk\n' > "$SP_OLD.ro"
@@ -1895,6 +1908,7 @@ $G -C "$DUALREPO" commit -q -m "dual1"
 DUALREV=$(git -C "$DUALREPO" rev-parse HEAD)
 
 C_DUAL="$W/cache_dual"
+e2e_seed_ccver "$C_DUAL"
 mkdir -p "$W/app_d1/src" "$W/app_d2/src"
 cat > "$W/app_d1/pion.toml" <<TOML
 [package]
@@ -1964,6 +1978,7 @@ grep -qx 'sub:packages/d2' "$SPDUAL.ro" || fail "dual merge missing sub:packages
 
 # Same-plan fresh-cache regression: one `pionc run` simultaneously locking both d1 and d2
 C_DUAL12="$W/cache_dual12"
+e2e_seed_ccver "$C_DUAL12"
 mkdir -p "$W/app_d12/src"
 cat > "$W/app_d12/pion.toml" <<TOML
 [package]
@@ -2030,6 +2045,7 @@ pub fn main(world : World) -> Int {
 }
 PION
 C_SYM="$W/cache_sym"
+e2e_seed_ccver "$C_SYM"
 OUT=$(PION_CACHE_DIR="$C_SYM" "$PIONC" run "$W/sp_sym")
 [ "$OUT" = "10" ] || fail "symlink fallback app expected 10, got: $OUT"
 grep -qx '1' "$C_SYM/git/checkouts/$REV1.ro" || fail "expected full seal '1' after symlink fallback"
@@ -2135,6 +2151,7 @@ exec "$REAL_GIT" "\$@"
 WRAP
 chmod +x "$MBAR/bin/git"
 C_BATCH="$W/cache_batch"
+e2e_seed_ccver "$C_BATCH"
 # Two restored seals but neither locked manifest. Both revisions still
 # belong in one fetch, even if the second one also has a stale sparse seal.
 mkdir -p "$C_BATCH/git/sparse/$REV2" "$C_BATCH/git/checkouts/$REV2"
@@ -2167,6 +2184,7 @@ exec "$REAL_GIT" "\$@"
 WRAP
 chmod +x "$FBAR2/bin/git"
 C_FB="$W/cache_fallback"
+e2e_seed_ccver "$C_FB"
 OUT=$(PATH="$FBAR2/bin:$PATH" PION_CACHE_DIR="$C_FB" "$PIONC" run --locked "$W/batch_app")
 [ "$OUT" = "46" ] || fail "shallow-reject fallback expected 46, got: $OUT"
 grep -qx 'reject-shallow' "$FBAR2/fetches.log" || fail "fallback test never exercised --depth=1 rejection"

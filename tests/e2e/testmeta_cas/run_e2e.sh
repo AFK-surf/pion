@@ -58,6 +58,7 @@ run_groups() {
       (
         TMP_DIR="$BASE_TMP/g_$_rg_fn"
         mkdir -p "$TMP_DIR/cas"
+        e2e_seed_ccver "$TMP_DIR/cas"
         export PION_CACHE_DIR="$TMP_DIR/cas"
         "$_rg_fn"
       ) || _rg_rc=1
@@ -72,6 +73,7 @@ run_groups() {
     _rg_dir="$BASE_TMP/g_$_rg_fn"
     _rg_log="$BASE_TMP/g_$_rg_fn.log"
     mkdir -p "$_rg_dir/cas"
+    e2e_seed_ccver "$_rg_dir/cas"
     (
       TMP_DIR="$_rg_dir"
       export PION_CACHE_DIR="$_rg_dir/cas"
@@ -183,6 +185,7 @@ EOF
 
 CAS="$TMP_DIR/cas"
 mkdir -p "$CAS"
+e2e_seed_ccver "$CAS"
 
 # ----------------------------------------------------------------------------
 # 1. Cold run -> populates testmeta (incl. NONE for `notests`) + testbin, 0 tmp SSA
@@ -383,6 +386,7 @@ echo "(3a-3f) soundness invalidation matrix -> OK"
 # ----------------------------------------------------------------------------
 CAS_ERR="$TMP_DIR/cas_err"
 mkdir -p "$CAS_ERR"
+e2e_seed_ccver "$CAS_ERR"
 wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app_bad_type" {
   let x : Int = "not_an_int"
@@ -474,6 +478,7 @@ EOF
 for J in 1 4; do
   CAS_V="$TMP_DIR/cas_verify_j${J}"
   mkdir -p "$CAS_V"
+  e2e_seed_ccver "$CAS_V"
   if PION_CACHE_DIR="$CAS_V" "$PIONC" test --deps --jobs "$J" --json "$WS_V/vapp" > "$TMP_DIR/v_j${J}.json" 2>&1; then
     fail "(6) expected a type error to fail under --jobs $J"
   fi
@@ -492,6 +497,7 @@ echo "(6) a type error fails under --jobs 1 & 4 with 0 testmeta -> OK"
 # ----------------------------------------------------------------------------
 CAS_TOCTOU="$TMP_DIR/cas_toctou"
 mkdir -p "$CAS_TOCTOU"
+e2e_seed_ccver "$CAS_TOCTOU"
 REAL_CC="$(command -v "${CC:-cc}")"
 MUTATE_FLAG="$TMP_DIR/toctou_mutated"
 WRAP_CC="$TMP_DIR/wrap_cc.sh"
@@ -556,6 +562,7 @@ echo "(8) corrupted testmeta (garbage, ../escape, NONE+extra) safely misses and 
 # ----------------------------------------------------------------------------
 CAS_LERR="$TMP_DIR/cas_link_err"
 mkdir -p "$CAS_LERR"
+e2e_seed_ccver "$CAS_LERR"
 if PION_CACHE_DIR="$CAS_LERR" "$PIONC" test --deps --jobs 4 -l nonexistent_pion_testmeta_lib_xyz --json "$WS/app" \
   > "$TMP_DIR/lerr.json" 2>&1; then
   fail "(9) expected link failure with nonexistent -l library"
@@ -589,6 +596,7 @@ test "plain_other" { debug_assert(one() == 1, "sp2") }
 EOF
 CAS_SP="$TMP_DIR/cas_sp"
 mkdir -p "$CAS_SP"
+e2e_seed_ccver "$CAS_SP"
 PION_CACHE_DIR="$CAS_SP" "$PIONC" test --deps --jobs 4 --json "$WS_SP/sp" > "$TMP_DIR/sp_cold.json"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_SP" "$PIONC" test --deps --jobs 4 --json "$WS_SP/sp" \
   > "$TMP_DIR/sp_hot.json" 2> "$TMP_DIR/sp_hot.trace"
@@ -611,6 +619,8 @@ echo "(10) special characters in test names round-trip through testmeta + --filt
 CAS_P1="$TMP_DIR/cas_p1"
 CAS_P4="$TMP_DIR/cas_p4"
 mkdir -p "$CAS_P1" "$CAS_P4"
+e2e_seed_ccver "$CAS_P1"
+e2e_seed_ccver "$CAS_P4"
 PION_CACHE_DIR="$CAS_P1" "$PIONC" test --deps --jobs 1 --json "$WS/app" > "$TMP_DIR/p1_cold.json"
 PION_CACHE_DIR="$CAS_P1" "$PIONC" test --deps --jobs 1 --json "$WS/app" > "$TMP_DIR/p1_hot.json"
 PION_CACHE_DIR="$CAS_P4" "$PIONC" test --deps --jobs 4 --json "$WS/app" > "$TMP_DIR/p4_cold.json"
@@ -714,6 +724,8 @@ EOF
 CAS_Z1="$TMP_DIR/cas_z1"
 CAS_Z4="$TMP_DIR/cas_z4"
 mkdir -p "$CAS_Z1" "$CAS_Z4"
+e2e_seed_ccver "$CAS_Z1"
+e2e_seed_ccver "$CAS_Z4"
 PION_CACHE_DIR="$CAS_Z1" "$PIONC" test --deps --jobs 1 --json "$WS_Z/root" > "$TMP_DIR/z_j1.json"
 PION_CACHE_DIR="$CAS_Z4" "$PIONC" test --deps --jobs 4 --json "$WS_Z/root" > "$TMP_DIR/z_j4_cold.json"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Z4" "$PIONC" test --deps --jobs 4 --json "$WS_Z/root" \
@@ -794,6 +806,7 @@ chmod +x "$CC_DOT_WRAP"
 
 CAS_DOT="$TMP_DIR/cas_dot"
 mkdir -p "$CAS_DOT"
+e2e_seed_ccver "$CAS_DOT"
 CC="$CC_DOT_WRAP" PION_CACHE_DIR="$CAS_DOT" "$PIONC" test --json "$DOT_WS/ok_pkg" > "$TMP_DIR/dot_ok1.json"
 CC="$CC_DOT_WRAP" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DOT" "$PIONC" test --json "$DOT_WS/ok_pkg" \
   > "$TMP_DIR/dot_ok2.json" 2> "$TMP_DIR/dot_ok2.trace"
@@ -1124,6 +1137,7 @@ fi
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   XL="$TMP_DIR/extlink"
   mkdir -p "$XL/lp/src" "$XL/sp/src" "$XL/sp/extlib" "$XL/cs/src" "$XL/libdir" "$XL/shadow" "$XL/cas"
+  e2e_seed_ccver "$XL/cas"
   mk_lib22() { # <dir> <name> <fn> <value>
     printf '#include <stdint.h>\nint64_t %s(void) { return %s; }\n' "$3" "$4" > "$XL/$2.c"
     ${CC:-cc} -c -o "$XL/$2.o" "$XL/$2.c"
@@ -1221,6 +1235,7 @@ fi
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   NR="$TMP_DIR/nr_bin_cache"
   mkdir -p "$NR/cas" "$NR/m_pkg/src" "$NR/obj_pkg/src" "$NR/sp_pkg/src" "$NR/sp_pkg/extlib" "$NR/badlib_pkg/src" "$NR/badflag_pkg/src"
+  e2e_seed_ccver "$NR/cas"
   nr_mk_ar() { # <out_a> <val>
     printf '#include <stdint.h>\nint64_t nr23_val(void) { return %s; }\n' "$2" > "$NR/nr23.c"
     ${CC:-cc} -c -o "$NR/nr23.o" "$NR/nr23.c"
@@ -1776,6 +1791,7 @@ test "small_alpha" {
 EOF
 SMCAS="$QC/cas_small"
 mkdir -p "$SMCAS"
+e2e_seed_ccver "$SMCAS"
 PION_CACHE_DIR="$SMCAS" "$PIONC" test --jobs 4 --json --write-reach "$QC/small_r1.json" "$SM" > "$QC/j0.out" 2> "$QC/j0.trace" || fail "(21j) cold smalltest failed: $(cat "$QC/j0.out" "$QC/j0.trace")"
 grep -q '"passed":1' "$QC/j0.out" && grep -q '"failed":0' "$QC/j0.out" || fail "(21j) expected 1 passing test: $(cat "$QC/j0.out")"
 # Seed unadoptable / transient files in testbin/ and ssa/ to verify they are still swept
@@ -1814,6 +1830,7 @@ _P21J=$!
 # 21f: Bad pins path (pins is a regular file) -> succeeds and writes 0 files to shared obj/testbin/testmeta
 QCAS_BAD="$QC/cas_badpins"
 mkdir -p "$QCAS_BAD/obj" "$QCAS_BAD/testbin" "$QCAS_BAD/testmeta"
+e2e_seed_ccver "$QCAS_BAD"
 printf 'not-a-dir\n' > "$QCAS_BAD/pins"
 PION_CACHE_DIR="$QCAS_BAD" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/f.out" 2> "$QC/f.trace" || fail "(21f) bad-pins chunked test failed: $(cat "$QC/f.trace")"
 python3 -S - "$QCAS_BAD" <<'PY'

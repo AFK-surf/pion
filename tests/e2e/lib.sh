@@ -9,6 +9,27 @@ wf() {
   while IFS= read -r _wf_line; do printf '%s\n' "$_wf_line"; done
 }
 
+# e2e_seed_ccver <cas_dir>: copy pre-warmed immutable compiler/linker probe
+# files from $PION_E2E_CCVER_SEED into <cas_dir>/ccver so isolated caches skip
+# cold `cc --version` / `-dumpmachine` / libSystem probes.
+# Copies rather than hardlinks so suites that copy one seeded CAS onto another
+# never hit `cp: are the same file`.
+# Never call on caches that assert empty or exact `ccver/` counts.
+e2e_seed_ccver() {
+  [ -z "${TOOLCHAINS:-}" ] || return 0
+  [ -n "${PION_E2E_CCVER_SEED:-}" ] && [ -d "$PION_E2E_CCVER_SEED" ] || return 0
+  [ ! -e "$1/ccver" ] || return 0
+  _e2e_cv_dst="$1/ccver"
+  _e2e_cv_src="$PION_E2E_CCVER_SEED"
+  set --
+  for _e2e_cvf in "$_e2e_cv_src"/*; do
+    [ -f "$_e2e_cvf" ] && [ ! -L "$_e2e_cvf" ] && set -- "$@" "$_e2e_cvf"
+  done
+  [ "$#" -gt 0 ] || return 0
+  mkdir -p "$_e2e_cv_dst" 2>/dev/null || return 0
+  cp -f "$@" "$_e2e_cv_dst/" 2>/dev/null || true
+}
+
 # unit_recs_open <cas>: the records of its `usig/*.rec` as files in `<cas>.recs`
 # (`<source sha256>.sig`, `<unit key>.objs`, ... see unit_recs.py).
 # unit_recs_close <cas>: put the files of `<cas>.recs` back.

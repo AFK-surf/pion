@@ -34,6 +34,7 @@
 # synchronizes only through FIFOs and `wait` (never `sleep`).
 # Usage: sh tests/e2e/p93_cli_link_symlink/run_e2e.sh <pionc>
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -83,6 +84,7 @@ ln -s ../l2/pionc "$W/l3/pc"              # relative, 3 hops, renamed
 (
   unset PION_QBE PION_RT_LIB PION_WASM_RT PION_SRC PION_TARGET PION_REGISTRY || true
   export PION_CACHE_DIR="$W/cas_sym"
+  e2e_seed_ccver "$PION_CACHE_DIR"
   VER=$("$W/l2/pionc" --version --json)
   expect "$VER" '"version":' "--version via absolute 2-hop symlink"
   DOC=$(PATH="$W/l3:$PATH" pc doctor --json)
@@ -215,6 +217,7 @@ finish_stalled() {
 
 # 2a) An explicit -o is invisible until the link succeeded.
 export PION_CACHE_DIR="$W/cas_a"
+e2e_seed_ccver "$PION_CACHE_DIR"
 start_stalled build -o "$W/out/app" "$PROG"
 [ ! -e "$W/out/app" ] || fail "-o binary visible while its link is still running"
 TMP_OUT=$STALL_TMP
@@ -230,6 +233,7 @@ echo "p93 atomic -o link (no partial binary while linking): OK"
 # 2b) Two cold `pionc run` of one CAS binary: the second one finishes while the
 # first is stalled mid-link, and neither sees a partial binary.
 export PION_CACHE_DIR="$W/cas_b"
+e2e_seed_ccver "$PION_CACHE_DIR"
 start_stalled run "$PROG"
 B_OUT=$("$PIONC" run "$PROG") || fail "second cold pionc run while the first links"
 [ "$B_OUT" = "p93 ok" ] || fail "second cold pionc run output '$B_OUT'"
@@ -242,6 +246,7 @@ echo "p93 concurrent cold pionc run (stalled link + racing run): OK"
 
 # 2c) A failed CAS link leaves no binary and no temp file.
 export PION_CACHE_DIR="$W/cas_c"
+e2e_seed_ccver "$PION_CACHE_DIR"
 if FAKE_LD_MODE=fail CC="$W/fakecc" "$PIONC" build "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build succeeded with a failing linker"
 fi
@@ -272,6 +277,8 @@ echo "p93 failed links (CAS, -o over an old file, -o over a directory): OK"
 # 2f) Identical cold links from separate processes are byte-identical (the
 # linker sees the final basename, never a pid-tagged temp name).
 mkdir -p "$W/o1" "$W/o2"
+e2e_seed_ccver "$W/cas_f1"
+e2e_seed_ccver "$W/cas_f2"
 PION_CACHE_DIR="$W/cas_f1" "$PIONC" build -o "$W/o1/same_name" "$PROG"
 PION_CACHE_DIR="$W/cas_f2" "$PIONC" build -o "$W/o2/same_name" "$PROG"
 cmp "$W/o1/same_name" "$W/o2/same_name" || fail "two cold -o links of one program differ"
@@ -294,6 +301,8 @@ no_tmp "$W/out" "long -o name"
 echo "p93 byte-identical cold links + 240-byte basename: OK"
 
 # 2g) A directory or 0-byte file at the CAS binary path is never a hit.
+e2e_seed_ccver "$W/cas_g1"
+e2e_seed_ccver "$W/cas_g3"
 PION_CACHE_DIR="$W/cas_g1" "$PIONC" build "$PROG"
 GBIN=$(ls "$W/cas_g1/bin")
 mkdir -p "$W/cas_g2/bin/$GBIN"
@@ -311,6 +320,8 @@ echo "p93 CAS hits need a non-empty regular file: OK"
 # 2h) Concurrent CAS index updates (index.tsv under index.tsv.lock) keep every key.
 mkdir -p "$W/app2"
 sed 's/p93 ok/p93 two/' "$PROG" > "$W/app2/main.pion"
+e2e_seed_ccver "$W/cas_h1"
+e2e_seed_ccver "$W/cas_h2"
 PION_CACHE_DIR="$W/cas_h1" "$PIONC" build "$PROG"
 PION_CACHE_DIR="$W/cas_h2" "$PIONC" build "$W/app2/main.pion"
 K1=$(cut -f1 "$W/cas_h1/index.tsv" | sort)
@@ -318,6 +329,7 @@ K2=$(cut -f1 "$W/cas_h2/index.tsv" | sort)
 [ -n "$K1" ] && [ -n "$K2" ] || fail "CAS index empty after a build"
 for round in 1 2 3 4; do
   HC="$W/cas_h_$round"
+  e2e_seed_ccver "$HC"
   PION_CACHE_DIR="$HC" "$PIONC" build "$PROG" > "$W/h1.out" 2>&1 &
   HP1=$!
   PION_CACHE_DIR="$HC" "$PIONC" build "$W/app2/main.pion" > "$W/h2.out" 2>&1 &
@@ -344,6 +356,7 @@ echo "p93 concurrent CAS index updates + cache prune failure: OK"
 # build runs more than the 2 s racy window later: it hashes them for the
 # link-level cutoff key but must not record an (unindexed) `obj/<key>.osha`.
 export PION_CACHE_DIR="$W/cas_i"
+e2e_seed_ccver "$PION_CACHE_DIR"
 "$PIONC" build "$PROG"
 [ -s "$W/cas_i/index.tsv" ] || fail "no CAS index after a build"
 rm -f "$W/cas_i/index.tsv.lock"
@@ -364,6 +377,7 @@ echo "p93 unlockable CAS index left intact (build, prune, clean): OK"
 # directory, a dangling symlink) makes prune / clear / clean fail and leaves
 # the index and every cached file alone.
 export PION_CACHE_DIR="$W/cas_i2"
+e2e_seed_ccver "$PION_CACHE_DIR"
 "$PIONC" build "$PROG"
 cp "$W/cas_i2/index.tsv" "$W/index_saved.tsv"
 snap2() { (cd "$W/cas_i2" && find . -type f | LC_ALL=C sort | while read -r f; do cksum "$f"; done); }
@@ -398,6 +412,7 @@ echo "p93 non-regular index.tsv left intact (prune, clear, clean): OK"
 # that hashes its (non-racy) objects for the link cutoff key still adds no
 # `.osha` (sidecars are written only after the index was read under the lock).
 export PION_CACHE_DIR="$W/cas_i3"
+e2e_seed_ccver "$PION_CACHE_DIR"
 "$PIONC" build "$PROG"
 mv "$W/cas_i3/index.tsv" "$W/index_i3.tsv"
 mkdir -p "$W/cas_i3/index.tsv"
@@ -418,6 +433,7 @@ done
 # non-root user): the sidecars written under the lock are removed again.
 if [ "$(id -u)" != 0 ]; then
   export PION_CACHE_DIR="$W/cas_i4"
+  e2e_seed_ccver "$PION_CACHE_DIR"
   "$PIONC" build "$PROG"
   OSHA_BEFORE=$(find "$W/cas_i4/obj" -name '*.osha' | LC_ALL=C sort)
   chmod 0555 "$W/cas_i4"
@@ -428,6 +444,7 @@ if [ "$(id -u)" != 0 ]; then
   # An .osha that already existed (and is indexed) is restored, not removed:
   # a touched object refreshes its sidecar, then the write-back fails.
   export PION_CACHE_DIR="$W/cas_i5"
+  e2e_seed_ccver "$PION_CACHE_DIR"
   "$PIONC" build "$PROG"
   PION_TEST_STAT_RACY_MS=0 "$PIONC" build "$PROG"
   snap5() { (cd "$W/cas_i5" && for f in index.tsv obj/*.osha; do [ -f "$f" ] && cksum "$f"; done); }
@@ -488,6 +505,7 @@ int lstat64(const char *p, struct stat64 *st) {
 EOF
   "$REAL_CC" -shared -fPIC -O1 -o "$W/lstat_shim.so" "$W/lstat_shim.c" -ldl
   export PION_CACHE_DIR="$W/cas_ls"
+  e2e_seed_ccver "$PION_CACHE_DIR"
   "$PIONC" build "$PROG"
   ISUM=$(cksum < "$W/cas_ls/index.tsv")
   # A build still succeeds (its LRU update is skipped) and leaves the index.
@@ -522,6 +540,7 @@ fi
 # CAS entry; nested side files and symlinks in the staging dir are removed
 # without touching what the links point to.
 export PION_CACHE_DIR="$W/cas_j"
+e2e_seed_ccver "$PION_CACHE_DIR"
 KEEP_SUM=$(cksum < "$W/out/keep")
 if FAKE_LD_MODE=empty CC="$W/fakecc" "$PIONC" build -o "$W/out/keep" "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build -o succeeded although the linker wrote an empty file"
@@ -580,6 +599,7 @@ fi
 
 # 2k) On POSIX a backslash is an ordinary file-name character.
 export PION_CACHE_DIR="$W/cas_k"
+e2e_seed_ccver "$PION_CACHE_DIR"
 # Even with OS=Windows_NT in the environment (the host is a compile-time
 # fact, pion_cli_is_windows): build for the real host target.
 HOST_T=$("$PIONC" --version --json | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
@@ -600,6 +620,7 @@ echo "p93 POSIX backslash file name: OK"
 
 # --- 3) Wasm32 -o ------------------------------------------------------------------
 export PION_CACHE_DIR="$W/cas_w"
+e2e_seed_ccver "$PION_CACHE_DIR"
 "$PIONC" build --target wasm32 -o "$W/out/app.wasm" "$PROG"
 [ -s "$W/out/app.wasm" ] || fail "wasm32 -o output missing"
 no_tmp "$W/out" "wasm32 -o"
@@ -629,6 +650,7 @@ cp "$in" "$out"
 EOF
 chmod +x "$W/wopt/wasm-opt"
 export PION_CACHE_DIR="$W/cas_wo"
+e2e_seed_ccver "$PION_CACHE_DIR"
 PATH="$W/wopt:$PATH" "$PIONC" build --release --target wasm32 "$PROG"
 N1=$(ls "$W/cas_wo/bin" | grep -c '\.wasm$')
 PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 "$PROG"
@@ -638,6 +660,7 @@ PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 -o "$W/out/keep.wasm
 WSUM=$(cksum < "$W/out/keep.wasm")
 # Force publication: changing only a fake tool's environment leaves its CAS key intact.
 export PION_CACHE_DIR="$W/cas_we"
+e2e_seed_ccver "$PION_CACHE_DIR"
 if FAKE_WOPT_FAIL=1 PATH="$W/wopt:$PATH" "$PIONC" build --release --target wasm32 -o "$W/out/keep.wasm" "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build succeeded with a failing wasm-opt"
 fi
@@ -686,6 +709,7 @@ exit 42
 EOF
 chmod +x "$W/fakeqbe"
 export PION_CACHE_DIR="$W/cas_tj"
+e2e_seed_ccver "$PION_CACHE_DIR"
 if PION_QBE="$W/fakeqbe" "$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err"; then
   fail "pionc test --json succeeded with a failing qbe"
 fi
@@ -807,6 +831,7 @@ EOF
   chmod +x "$W/argcc"
   has_sec() { LC_ALL=C readelf -SW "$1" | grep -q " $2 "; }
   export PION_CACHE_DIR="$W/cas_hs"
+  e2e_seed_ccver "$PION_CACHE_DIR"
   : > "$W/hs.args"
   FAKE_ARGS_LOG="$W/hs.args" CC="$W/argcc" "$PIONC" build -o "$W/out/hs_gnu" "$PROG"
   [ "$("$W/out/hs_gnu")" = "p93 ok" ] || fail "binary linked with --hash-style=gnu"

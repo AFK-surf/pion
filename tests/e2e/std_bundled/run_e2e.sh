@@ -18,6 +18,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'chmod -R u+w "$TMP_DIR" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
 unset PION_SRC PION_REGISTRY || true
 export PION_CACHE_DIR="$TMP_DIR/cas"
+e2e_seed_ccver "$PION_CACHE_DIR"
 export PION_GIT_CACHE_DIR="$TMP_DIR/git"
 
 fail() { echo "FAIL (std_bundled): $*" >&2; exit 1; }
@@ -133,6 +134,7 @@ test "std os exit code" {
 }
 EOF
 export PION_CACHE_DIR="$W/cas3"
+e2e_seed_ccver "$PION_CACHE_DIR"
 PION_SRC="$W/srcA" "$PIONC" build --locked --offline --diag-compile="$W/d1.json" -o "$W/c1" "$APP"
 # Six package objects (std/os now depends on std/ioerr: one more than before).
 set -- $(cas_counts "$W/d1.json"); [ "$1" = 0 ] && [ "$2" = 6 ] || fail "cold build: expected 0 hit / 6 miss, got $1/$2"

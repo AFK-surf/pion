@@ -159,6 +159,8 @@ EOF
 CAS_A1_J1="$TMP_DIR/cas_a1_j1"
 CAS_B2="$TMP_DIR/cas_base2"
 mkdir -p "$CAS_A1_J1" "$CAS_B2"
+e2e_seed_ccver "$CAS_A1_J1"
+e2e_seed_ccver "$CAS_B2"
 PION_CACHE_DIR="$CAS_A1_J1" "$PIONC" build --jobs 1 -o "$TMP_DIR/a1_j1" "$WS_D/app"
 PION_CACHE_DIR="$CAS_B2" "$PIONC" build --jobs 1 -o "$TMP_DIR/bin_b2" "$WS_D/app"
 LINKER_DET=0
@@ -172,6 +174,7 @@ echo "ws_parallel_build: host linker 1/1 determinism=$LINKER_DET"
 # --- Contract A.1: Cold empty CAS build (Native + Wasm32) ---
 CAS_A1_J4="$TMP_DIR/cas_a1_j4"
 mkdir -p "$CAS_A1_J4"
+e2e_seed_ccver "$CAS_A1_J4"
 PION_CACHE_DIR="$CAS_A1_J4" "$PIONC" build --jobs 4 -o "$TMP_DIR/a1_j4" "$WS_D/app"
 assert_cas_parity "A.1-native-cold" "$CAS_A1_J1" "$CAS_A1_J4"
 if [ "$LINKER_DET" -eq 1 ]; then
@@ -184,6 +187,8 @@ if command -v node >/dev/null 2>&1; then
   CAS_W1="$TMP_DIR/cas_w1"
   CAS_W4="$TMP_DIR/cas_w4"
   mkdir -p "$CAS_W1" "$CAS_W4"
+  e2e_seed_ccver "$CAS_W1"
+  e2e_seed_ccver "$CAS_W4"
   PION_CACHE_DIR="$CAS_W1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/a1_j1.wasm" "$WS_D/app"
   PION_CACHE_DIR="$CAS_W4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/a1_j4.wasm" "$WS_D/app"
   assert_cas_parity "A.1-wasm-cold" "$CAS_W1" "$CAS_W4"
@@ -285,6 +290,8 @@ if command -v node >/dev/null 2>&1; then
   CAS_WM1="$TMP_DIR/cas_wmax1_j1"
   CAS_WM4="$TMP_DIR/cas_wmax1_j4"
   mkdir -p "$CAS_WM1" "$CAS_WM4"
+  e2e_seed_ccver "$CAS_WM1"
+  e2e_seed_ccver "$CAS_WM4"
   PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/wm1_cold.wasm" "$WS_D/app"
   PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/wm4_cold.wasm" "$WS_D/app"
   cmp "$TMP_DIR/wm1_cold.wasm" "$TMP_DIR/wm4_cold.wasm"
@@ -301,6 +308,8 @@ fi
 CAS_U1="$TMP_DIR/同一目录/cas_utf8_1"
 CAS_U4="$TMP_DIR/同一目录/cas_utf8_4"
 mkdir -p "$CAS_U1" "$CAS_U4"
+e2e_seed_ccver "$CAS_U1"
+e2e_seed_ccver "$CAS_U4"
 PION_CACHE_DIR="$CAS_U1" "$PIONC" build --jobs 1 -o "$TMP_DIR/u_j1" "$WS_D/app"
 PION_CACHE_DIR="$CAS_U4" "$PIONC" build --jobs 4 -o "$TMP_DIR/u_j4" "$WS_D/app"
 assert_cas_parity "A.11-utf8-cache-dir" "$CAS_U1" "$CAS_U4"
@@ -312,6 +321,7 @@ echo "Contract A.11 (UTF-8 non-ASCII cache dir parity): OK"
 if command -v node >/dev/null 2>&1; then
   CAS_SIG4="$TMP_DIR/cas_sigchld_4"
   mkdir -p "$CAS_SIG4"
+  e2e_seed_ccver "$CAS_SIG4"
   # Reuse wm1_cold.wasm from A.10 (same mutated WS_D/app, --jobs 1 --target wasm32).
   python3 -S - "$PIONC" "$CAS_SIG4" "$TMP_DIR/sig4.wasm" "$WS_D/app" <<'PY'
 import os, signal, subprocess, sys
@@ -331,6 +341,7 @@ fi
 # Reuse CAS_U1 (read-only) from A.11 (same mutated WS_D/app, cold --jobs 1).
 CAS_FC4="$TMP_DIR/cas_gc_fc4"
 mkdir -p "$CAS_FC4/ws_stage/.gc.lock" "$CAS_FC4/ws_stage/.pion_ws.999999.0"
+e2e_seed_ccver "$CAS_FC4"
 : > "$CAS_FC4/ws_stage/.pion_ws.999999.0/.lock"
 printf 'preserve_me\n' > "$CAS_FC4/ws_stage/.pion_ws.999999.0/keep.txt"
 PION_CACHE_DIR="$CAS_FC4" "$PIONC" build --jobs 4 -o "$TMP_DIR/fc_j4" "$WS_D/app"
@@ -344,6 +355,7 @@ echo "Contract B.3 (.gc.lock fail-closed on stage create & GC, serial fallback p
 # C.1: Native workspace cold build leaves 0 bytes in cas/ssa/ and hot rebuild hits 100% obj/
 CAS_C1="$TMP_DIR/cas_c1_nat"
 mkdir -p "$CAS_C1"
+e2e_seed_ccver "$CAS_C1"
 PION_CACHE_DIR="$CAS_C1" "$PIONC" build --jobs 4 -o "$TMP_DIR/c1_cold" "$WS_D/app"
 assert_ssa_empty "C.1-native-ws-cold" "$CAS_C1"
 test "$(ls -1 "$CAS_C1/obj/"*.o | wc -l | tr -d ' ')" -ge 4
@@ -360,6 +372,7 @@ test "$("$TMP_DIR/c1_cold")" = "$("$TMP_DIR/c1_hot")"
 # C.2: Single-package single-file & multi-file Native builds leave 0 bytes in cas/ssa/
 CAS_C2S="$TMP_DIR/cas_c2_single"
 mkdir -p "$CAS_C2S"
+e2e_seed_ccver "$CAS_C2S"
 wf > "$TMP_DIR/c2_single.pion" <<'EOF'
 pub fn main(w : World) -> Int {
   io_println(w, "c2_single_ok")
@@ -374,6 +387,7 @@ test "$("$TMP_DIR/c2_single_bin2")" = "c2_single_ok"
 
 CAS_C2M="$TMP_DIR/cas_c2_multi"
 mkdir -p "$CAS_C2M" "$TMP_DIR/c2_multi"
+e2e_seed_ccver "$CAS_C2M"
 wf > "$TMP_DIR/c2_multi/a.pion" <<'EOF'
 pub fn helper_a(x : Int) -> Int { x + 40 }
 EOF
@@ -392,6 +406,7 @@ test "$("$TMP_DIR/c2_multi_bin2")" = "c2_multi=42"
 # C.3: PION_KEEP_NATIVE_SSA=1 retains .ssa in cas/ssa/
 CAS_C3="$TMP_DIR/cas_c3_keep"
 mkdir -p "$CAS_C3"
+e2e_seed_ccver "$CAS_C3"
 PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_C3" "$PIONC" build --jobs 4 -o "$TMP_DIR/c3_bin" "$WS_D/app"
 test "$(ls -1 "$CAS_C3/ssa/"*.ssa | wc -l | tr -d ' ')" -ge 4
 
@@ -399,6 +414,7 @@ test "$(ls -1 "$CAS_C3/ssa/"*.ssa | wc -l | tr -d ' ')" -ge 4
 if command -v node >/dev/null 2>&1; then
   CAS_C4="$TMP_DIR/cas_c4_wasm"
   mkdir -p "$CAS_C4"
+  e2e_seed_ccver "$CAS_C4"
   PION_CACHE_DIR="$CAS_C4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/c4_cold.wasm" "$WS_D/app"
   test "$(ls -1 "$CAS_C4/ssa/"*.ssa | wc -l | tr -d ' ')" -ge 4
   PION_TRACE_CAS=1 PION_CACHE_DIR="$CAS_C4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/c4_hot.wasm" "$WS_D/app" 2>"$TMP_DIR/c4_hot.trace"
@@ -409,6 +425,7 @@ fi
 # C.5: Two concurrent cold Native builds on the same shared CAS never delete each other's temp .ssa
 CAS_C5="$TMP_DIR/cas_c5_race"
 mkdir -p "$CAS_C5"
+e2e_seed_ccver "$CAS_C5"
 PION_CACHE_DIR="$CAS_C5" "$PIONC" build --jobs 4 -o "$TMP_DIR/c5_p1" "$WS_D/app" &
 PID_C5_1=$!
 PION_CACHE_DIR="$CAS_C5" "$PIONC" build --jobs 4 -o "$TMP_DIR/c5_p2" "$WS_D/app" &
@@ -424,6 +441,8 @@ echo "Contract C.1-C.5 (Native zero-byte ssa/ cleanup, PION_KEEP_NATIVE_SSA=1, W
 CAS_QOV1="$TMP_DIR/cas_qov_1"
 CAS_QOV4="$TMP_DIR/cas_qov_4"
 mkdir -p "$CAS_QOV1" "$CAS_QOV4"
+e2e_seed_ccver "$CAS_QOV1"
+e2e_seed_ccver "$CAS_QOV4"
 PION_CACHE_DIR="$CAS_QOV1" "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_j1" "$WS_D/app"
 PION_CACHE_DIR="$CAS_QOV4" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/qov_j4" "$WS_D/app"
 assert_cas_parity "D.1-qbe-overlap-build" "$CAS_QOV1" "$CAS_QOV4"
@@ -497,6 +516,8 @@ EOF
 CAS_E1="$TMP_DIR/cas_e1"
 CAS_E4="$TMP_DIR/cas_e4"
 mkdir -p "$CAS_E1" "$CAS_E4"
+e2e_seed_ccver "$CAS_E1"
+e2e_seed_ccver "$CAS_E4"
 PION_CACHE_DIR="$CAS_E1" "$PIONC" build --jobs 1 -o "$TMP_DIR/e_j1" "$WS_E/app"
 PION_CACHE_DIR="$CAS_E4" "$PIONC" build --jobs 4 -o "$TMP_DIR/e_j4" "$WS_E/app"
 assert_cas_parity "A.5-empty-stub-and-sig" "$CAS_E1" "$CAS_E4"
@@ -514,6 +535,7 @@ PY
 # where an empty .pionsig already exists in CAS) and verify --jobs 4 overwrites/succeeds cleanly.
 CAS_E_PRE="$TMP_DIR/cas_e_prezero"
 mkdir -p "$CAS_E_PRE/sig"
+e2e_seed_ccver "$CAS_E_PRE"
 for f in "$CAS_E4/sig/"*.pionsig; do
   : > "$CAS_E_PRE/sig/$(basename "$f")"
 done
@@ -606,6 +628,8 @@ EOF
 CAS_P1="$TMP_DIR/cas_p96_1"
 CAS_P4="$TMP_DIR/cas_p96_4"
 mkdir -p "$CAS_P1" "$CAS_P4"
+e2e_seed_ccver "$CAS_P1"
+e2e_seed_ccver "$CAS_P4"
 PION_CACHE_DIR="$CAS_P1" "$PIONC" build --release --jobs 1 -o "$TMP_DIR/p96_j1" "$WS_P96/app"
 PION_CACHE_DIR="$CAS_P4" "$PIONC" build --release --jobs 4 -o "$TMP_DIR/p96_j4" "$WS_P96/app"
 assert_cas_parity "A.6-p96-cold" "$CAS_P1" "$CAS_P4"
@@ -617,6 +641,8 @@ test "$("$TMP_DIR/p96_j4")" = "p96c6=alias-bridge-999"
 CAS_F1="$TMP_DIR/cas_p96_forced_1"
 CAS_F4="$TMP_DIR/cas_p96_forced_4"
 mkdir -p "$CAS_F1" "$CAS_F4"
+e2e_seed_ccver "$CAS_F1"
+e2e_seed_ccver "$CAS_F4"
 # Build keep_helper standalone into CAS_F1 and copy to CAS_F4 as identical initial cache.
 PION_CACHE_DIR="$CAS_F1" "$PIONC" build --release --jobs 1 --emit-staticlib "$TMP_DIR/kh.a" "$WS_P96/keep_helper"
 cp -R "$CAS_F1/." "$CAS_F4/"
@@ -682,6 +708,8 @@ EOF
 CAS_ERR1="$TMP_DIR/cas_err1"
 CAS_ERR4="$TMP_DIR/cas_err4"
 mkdir -p "$CAS_ERR1" "$CAS_ERR4"
+e2e_seed_ccver "$CAS_ERR1"
+e2e_seed_ccver "$CAS_ERR4"
 set +e
 ERR_J1=$(PION_CACHE_DIR="$CAS_ERR1" "$PIONC" build --jobs 1 -o "$TMP_DIR/err_j1" "$WS_ERR/app" 2>&1)
 RC_E1=$?
@@ -704,6 +732,7 @@ echo "Contract A.9 (dual error minimum topo-index arbitration): OK"
 # --- Contract B.1: Dual external processes racing on shared CAS (FIFO start gate, zero sleep) ---
 CAS_RACE="$TMP_DIR/cas_race"
 mkdir -p "$CAS_RACE"
+e2e_seed_ccver "$CAS_RACE"
 RACE_F1="$TMP_DIR/race_go1.fifo"
 RACE_F2="$TMP_DIR/race_go2.fifo"
 mkfifo "$RACE_F1" "$RACE_F2"
@@ -732,6 +761,7 @@ echo "Contract B.1 (dual external process shared CAS race incl. empty sig/stub):
 CAS_KILL="$TMP_DIR/cas_kill"
 BDIR="$TMP_DIR/barrier"
 mkdir -p "$CAS_KILL/ws_stage" "$BDIR"
+e2e_seed_ccver "$CAS_KILL"
 mkfifo "$BDIR/ready.fifo" "$BDIR/release.fifo" "$BDIR/lock_ready.fifo" "$BDIR/lock_stop.fifo"
 # Plant an active stage dir with a live flock on .lock, plus an unlocked stale stage dir
 # sharing our live shell PID $$ (proving GC uses advisory .lock, not PID-namespace PID).
@@ -886,6 +916,8 @@ echo "Contract B.2 (parent SIGKILL barrier, zero partial CAS, .lock-based stale 
 CAS_DEF1="$TMP_DIR/cas_def1"
 CAS_DEF4="$TMP_DIR/cas_def4"
 mkdir -p "$CAS_DEF1" "$CAS_DEF4"
+e2e_seed_ccver "$CAS_DEF1"
+e2e_seed_ccver "$CAS_DEF4"
 env -u PION_WS_PAR_MIN_PKG_BYTES PION_CACHE_DIR="$CAS_DEF1" "$PIONC" build --jobs 1 -o "$TMP_DIR/def_j1" "$WS_E/app"
 env -u PION_WS_PAR_MIN_PKG_BYTES PION_CACHE_DIR="$CAS_DEF4" "$PIONC" build --jobs 4 -o "$TMP_DIR/def_j4" "$WS_E/app"
 assert_cas_parity "default-threshold-small-pkgs" "$CAS_DEF1" "$CAS_DEF4"
@@ -1009,6 +1041,7 @@ pub fn main(w : World) -> Int {
 EOF
 CAS_STUB="$TMP_DIR/cas_stub_fidelity"
 mkdir -p "$CAS_STUB"
+e2e_seed_ccver "$CAS_STUB"
 PION_CACHE_DIR="$CAS_STUB" "$PIONC" build --jobs 1 -o "$TMP_DIR/stub_cold" "$WS_STUB/app"
 STUB_COLD_OUT="$("$TMP_DIR/stub_cold")"
 echo "Contract A.13 cold=$STUB_COLD_OUT"
@@ -1108,6 +1141,8 @@ EOF
 CAS_C10_1="$TMP_DIR/cas_c10_j1"
 CAS_C10_4="$TMP_DIR/cas_c10_j4"
 mkdir -p "$CAS_C10_1" "$CAS_C10_4"
+e2e_seed_ccver "$CAS_C10_1"
+e2e_seed_ccver "$CAS_C10_4"
 T10_J1="$(PION_CACHE_DIR="$CAS_C10_1" "$PIONC" test --deps --release --json --jobs 1 "$WS_TP/tapp")"
 T10_J4="$(PION_CACHE_DIR="$CAS_C10_4" "$PIONC" test --deps --release --json --jobs 4 "$WS_TP/tapp")"
 printf '%s' "$T10_J1" | grep -q '"ok":true'
@@ -1134,6 +1169,7 @@ pub fn bad() -> Int { "not_int" }
 EOF
 CAS_C10_ERR="$TMP_DIR/cas_c10_err"
 mkdir -p "$CAS_C10_ERR"
+e2e_seed_ccver "$CAS_C10_ERR"
 if PION_CACHE_DIR="$CAS_C10_ERR" "$PIONC" test --release --json --jobs 4 "$WS_TERR/leaf" >/dev/null 2>&1; then
   echo "FAIL [C.10]: expected 0-test leaf package type error to fail pionc test" >&2
   exit 1
@@ -1190,6 +1226,10 @@ CAS_PRIV_HOT="$TMP_DIR/cas_priv_hot"
 CAS_PRIV_T1="$TMP_DIR/cas_priv_t1"
 CAS_PRIV_T4="$TMP_DIR/cas_priv_t4"
 mkdir -p "$CAS_PRIV_COLD" "$CAS_PRIV_HOT" "$CAS_PRIV_T1" "$CAS_PRIV_T4"
+e2e_seed_ccver "$CAS_PRIV_COLD"
+e2e_seed_ccver "$CAS_PRIV_HOT"
+e2e_seed_ccver "$CAS_PRIV_T1"
+e2e_seed_ccver "$CAS_PRIV_T4"
 # Warm pdep into CAS_PRIV_HOT first so papp build hits pdep's .pionstub
 PION_CACHE_DIR="$CAS_PRIV_HOT" "$PIONC" build --release -o "$TMP_DIR/pwarm_bin" "$WS_PRIV/pwarm" >/dev/null
 test "$(ls "$CAS_PRIV_HOT"/sig/*.pionstub 2>/dev/null | wc -l)" -ge 1
@@ -1241,6 +1281,7 @@ pub fn main() -> Int {
 EOF
 CAS_POISON="$TMP_DIR/cas_poison"
 mkdir -p "$CAS_POISON"
+e2e_seed_ccver "$CAS_POISON"
 PION_CACHE_DIR="$CAS_POISON" "$PIONC" test --release --jobs 1 "$WS_TP/tleft" >/dev/null
 POISON_CNT=0
 for sf in "$CAS_POISON"/sig/*.pionstub; do
@@ -1264,6 +1305,8 @@ echo "Contract C.10 (test-dag/priv-diag/stub-fallback parity + orphan reap): OK"
 CAS_QOV_T1="$TMP_DIR/cas_qov_t1"
 CAS_QOV_T4="$TMP_DIR/cas_qov_t4"
 mkdir -p "$CAS_QOV_T1" "$CAS_QOV_T4"
+e2e_seed_ccver "$CAS_QOV_T1"
+e2e_seed_ccver "$CAS_QOV_T4"
 T_QOV1="$(PION_CACHE_DIR="$CAS_QOV_T1" "$PIONC" test --deps --release --json --jobs 1 "$WS_TP/tapp")"
 T_QOV4="$(PION_CACHE_DIR="$CAS_QOV_T4" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" test --deps --release --json --jobs 4 "$WS_TP/tapp")"
 printf '%s' "$T_QOV1" | grep -q '"ok":true'
@@ -1299,6 +1342,7 @@ pub fn main(w : World) -> Int {
 EOF
 CAS_QOV_ERR="$TMP_DIR/cas_qov_err"
 mkdir -p "$CAS_QOV_ERR"
+e2e_seed_ccver "$CAS_QOV_ERR"
 if QOV_ERR_OUT=$(PION_CACHE_DIR="$CAS_QOV_ERR" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/qov_err" "$WS_QOV_ERR/bad_app" 2>&1); then
   echo "ERROR: Contract D.3 expected compile error" >&2
   exit 1
@@ -1415,6 +1459,10 @@ CAS_HERM_WARM="$TMP_DIR/cas_herm_warm"
 CAS_PROF_COLD="$TMP_DIR/cas_prof_cold"
 CAS_PROF_WARM="$TMP_DIR/cas_prof_warm"
 mkdir -p "$CAS_HERM_COLD" "$CAS_HERM_WARM" "$CAS_PROF_COLD" "$CAS_PROF_WARM" "$TMP_DIR/d5_cold" "$TMP_DIR/d5_base" "$TMP_DIR/d5_warm" "$TMP_DIR/d5_shift_cold" "$TMP_DIR/d5_shift_warm"
+e2e_seed_ccver "$CAS_HERM_COLD"
+e2e_seed_ccver "$CAS_HERM_WARM"
+e2e_seed_ccver "$CAS_PROF_COLD"
+e2e_seed_ccver "$CAS_PROF_WARM"
 PION_CACHE_DIR="$CAS_HERM_COLD" PION_NO_WASM_OPT=1 \
   "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/app.wasm" >/dev/null
 PION_CACHE_DIR="$CAS_HERM_COLD" \
@@ -1502,6 +1550,7 @@ printf '\n\n\n\n' | cat - "$HERM_WS/ulib/src/lib.pion" > "$HERM_WS/ulib/src/lib.
 mv "$HERM_WS/ulib/src/lib.pion.shifted" "$HERM_WS/ulib/src/lib.pion"
 CAS_HERM_SHIFT_COLD="$TMP_DIR/cas_herm_shift_cold"
 mkdir -p "$CAS_HERM_SHIFT_COLD"
+e2e_seed_ccver "$CAS_HERM_SHIFT_COLD"
 PION_CACHE_DIR="$CAS_HERM_SHIFT_COLD" "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_shift_cold/app" >/dev/null
 PION_CACHE_DIR="$CAS_HERM_WARM" "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_shift_warm/app" >/dev/null
 SHIFT_LINE=$((WANT_PANIC_LINE + 4))
@@ -1546,6 +1595,8 @@ EOF
 CAS_REN_WARM="$TMP_DIR/cas_ren_warm"
 CAS_REN_COLD="$TMP_DIR/cas_ren_cold"
 mkdir -p "$CAS_REN_WARM" "$CAS_REN_COLD"
+e2e_seed_ccver "$CAS_REN_WARM"
+e2e_seed_ccver "$CAS_REN_COLD"
 PION_CACHE_DIR="$CAS_REN_WARM" "$PIONC" build --release --jobs 2 "$RENAME_WS/app" -o "$TMP_DIR/d5_ren_warm/app" >/dev/null
 mv "$RENAME_WS/tiny/src/old.pion" "$RENAME_WS/tiny/src/new.pion"
 PION_CACHE_DIR="$CAS_REN_WARM" "$PIONC" build --release --jobs 2 "$RENAME_WS/app" -o "$TMP_DIR/d5_ren_warm/app" >/dev/null
@@ -1716,6 +1767,9 @@ CAS_D6_EMPTY="$TMP_DIR/cas_d6_empty"
 CAS_D6_REORD="$TMP_DIR/cas_d6_reord"
 mkdir -p "$CAS_D6_SHARED" "$CAS_D6_EMPTY" "$CAS_D6_REORD" \
   "$TMP_DIR/d6_shared" "$TMP_DIR/d6_empty" "$TMP_DIR/d6_reord" "$TMP_DIR/d6_out"
+e2e_seed_ccver "$CAS_D6_SHARED"
+e2e_seed_ccver "$CAS_D6_EMPTY"
+e2e_seed_ccver "$CAS_D6_REORD"
 
 # 1. Warm shared CAS via root `pionc test --release` (compiles deps + `app` as lib with workspace member order)
 PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" test --release --jobs 4 "$TOPO_WS" >/dev/null
@@ -1785,6 +1839,7 @@ D7_CAS="$D7_DIR/cas"
 D7_DONE="$D7_DIR/done"
 D7_FIFO="$D7_DIR/release.fifo"
 mkdir -p "$D7_WS/slow_pkg/src" "$D7_WS/fast1/src" "$D7_WS/fast2/src" "$D7_WS/fast3/src" "$D7_WS/app/src" "$D7_CAS" "$D7_DONE"
+e2e_seed_ccver "$D7_CAS"
 mkfifo "$D7_FIFO"
 
 wf > "$D7_WS/slow_pkg/pion.toml" <<'EOF'
@@ -1912,6 +1967,7 @@ fi
 # Also exercise drv_build_multi_pkg_native's multi-file non-direct-obj pool path.
 D7_MULTI="$D7_DIR/multi"
 mkdir -p "$D7_MULTI" "$D7_DIR/cas_multi"
+e2e_seed_ccver "$D7_DIR/cas_multi"
 wf > "$D7_MULTI/a.pion" <<'EOF'
 pub fn fa() -> Int { 10 }
 EOF
@@ -2087,6 +2143,8 @@ EOF
 CAS_C6_1="$TMP_DIR/cas_c6_j1"
 CAS_C6_4="$TMP_DIR/cas_c6_j4"
 mkdir -p "$CAS_C6_1" "$CAS_C6_4"
+e2e_seed_ccver "$CAS_C6_1"
+e2e_seed_ccver "$CAS_C6_4"
 PION_CACHE_DIR="$CAS_C6_1" "$PIONC" build --jobs 1 -o "$TMP_DIR/c6_j1" "$WS_CS/app"
 PION_CACHE_DIR="$CAS_C6_4" "$PIONC" build --jobs 4 -o "$TMP_DIR/c6_j4" "$WS_CS/app"
 assert_ssa_empty "C.6-cstub-j1" "$CAS_C6_1"
@@ -2121,6 +2179,7 @@ pub fn main(w : World) -> Int {
 EOF
 CAS_C7="$TMP_DIR/cas_c7_err"
 mkdir -p "$CAS_C7"
+e2e_seed_ccver "$CAS_C7"
 if PION_CACHE_DIR="$CAS_C7" "$PIONC" build --jobs 4 -o "$TMP_DIR/c7_bad" "$WS_ERR/bad_app" >/dev/null 2>&1; then
   echo "FAIL [C.7]: expected downstream type error to fail build" >&2
   exit 1
@@ -2156,6 +2215,7 @@ test "quad_ok" {
 EOF
 CAS_C8="$TMP_DIR/cas_c8_test"
 mkdir -p "$CAS_C8"
+e2e_seed_ccver "$CAS_C8"
 T_JSON="$(PION_CACHE_DIR="$CAS_C8" "$PIONC" test --json --jobs 4 "$WS_T/tapp")"
 printf '%s' "$T_JSON" | grep -q '"ok":true'
 printf '%s' "$T_JSON" | grep -q '"failed":0'
@@ -2192,6 +2252,8 @@ PYBIG
 CAS_C9_1="$TMP_DIR/cas_c9_j1"
 CAS_C9_4="$TMP_DIR/cas_c9_j4"
 mkdir -p "$CAS_C9_1" "$CAS_C9_4/ssa_tmp/.pion_ws.999999.1"
+e2e_seed_ccver "$CAS_C9_1"
+e2e_seed_ccver "$CAS_C9_4"
 : > "$CAS_C9_4/ssa_tmp/.pion_ws.999999.1/.lock"
 printf 'stale orphan ssa\n' > "$CAS_C9_4/ssa_tmp/.pion_ws.999999.1/orphan.ssa"
 PION_CACHE_DIR="$CAS_C9_1" "$PIONC" build --jobs 1 -o "$TMP_DIR/c9_j1" "$WS_BIG/app"
@@ -2265,6 +2327,8 @@ CAS_FP_J1="$TMP_DIR/cas_fp_j1"
 CAS_FP_J4="$TMP_DIR/cas_fp_j4"
 METRICS_FP_J4="$TMP_DIR/fp_j4.jsonl"
 mkdir -p "$CAS_FP_J1" "$CAS_FP_J4" "$TMP_DIR/fp_j1" "$TMP_DIR/fp_j4"
+e2e_seed_ccver "$CAS_FP_J1"
+e2e_seed_ccver "$CAS_FP_J4"
 
 env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
     -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
@@ -2322,6 +2386,8 @@ printf 'pub fn broken_m5() -> Int { "also_not_an_int" }\n' >> "$WS_FP_ERR/fp_m5/
 CAS_FP_E1="$TMP_DIR/cas_fp_err1"
 CAS_FP_E4="$TMP_DIR/cas_fp_err4"
 mkdir -p "$CAS_FP_E1" "$CAS_FP_E4"
+e2e_seed_ccver "$CAS_FP_E1"
+e2e_seed_ccver "$CAS_FP_E4"
 set +e
 env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
     -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
@@ -2353,6 +2419,8 @@ CAS_FP_W1="$TMP_DIR/cas_fp_wasm1"
 CAS_FP_W4="$TMP_DIR/cas_fp_wasm4"
 METRICS_FP_W4="$TMP_DIR/fp_wasm4.jsonl"
 mkdir -p "$CAS_FP_W1" "$CAS_FP_W4"
+e2e_seed_ccver "$CAS_FP_W1"
+e2e_seed_ccver "$CAS_FP_W4"
 env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
     -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
     PION_NO_WASM_OPT=1 PION_CACHE_DIR="$CAS_FP_W1" \
@@ -2414,6 +2482,8 @@ PY
 CAS_PRIV1="$TMP_DIR/cas_fp_priv1"
 CAS_PRIV4="$TMP_DIR/cas_fp_priv4"
 mkdir -p "$CAS_PRIV1" "$CAS_PRIV4"
+e2e_seed_ccver "$CAS_PRIV1"
+e2e_seed_ccver "$CAS_PRIV4"
 set +e
 env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
     -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
@@ -2652,6 +2722,7 @@ if [ "$(uname -s)" = Linux ] && command -v unshare >/dev/null 2>&1 \
   CAS_PID1="$TMP_DIR/cas_pid1"
   METRICS_PID1="$TMP_DIR/pid1_ws.jsonl"
   mkdir -p "$CAS_PID1" "$TMP_DIR/pid1_bin"
+  e2e_seed_ccver "$CAS_PID1"
   env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
       -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
       PION_CACHE_DIR="$CAS_PID1" PION_SCALE_METRICS_OUT="$METRICS_PID1" \
@@ -2670,6 +2741,7 @@ if (os.cpu_count() or 1) >= 2:
 PY
   WS_PID1_T="$TMP_DIR/ws_pid1_slices"
   mkdir -p "$WS_PID1_T/src" "$TMP_DIR/cas_pid1_t"
+  e2e_seed_ccver "$TMP_DIR/cas_pid1_t"
   wf > "$WS_PID1_T/pion.toml" <<'EOF'
 [package]
 name = "pid1_slices"
@@ -2769,6 +2841,7 @@ PY
 
 CAS_QOV_LL1="$TMP_DIR/cas_qov_ll1"
 mkdir -p "$CAS_QOV_LL1"
+e2e_seed_ccver "$CAS_QOV_LL1"
 env -u LIBRARY_PATH PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
 QOV_LL_REF="$("$TMP_DIR/qov_ll_j1")"
 
@@ -2874,6 +2947,8 @@ EOF
   CAS_MAC_N1="$TMP_DIR/cas_mac_nodir_nolib"
   CAS_MAC_N2="$TMP_DIR/cas_mac_nodir_lib"
   mkdir -p "$CAS_MAC_N1" "$CAS_MAC_N2"
+  e2e_seed_ccver "$CAS_MAC_N1"
+  e2e_seed_ccver "$CAS_MAC_N2"
   env -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N1" \
     "$PIONC" build --release --jobs 1 -o "$TMP_DIR/mac_nodir_1" "$WS_QOV_LL/app"
   env LIBRARY_PATH=/usr/local/lib MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N2" \
@@ -2889,6 +2964,8 @@ EOF
   CAS_MAC_OBJ_DIR="$TMP_DIR/cas_mac_obj_dir"
   CAS_MAC_OBJ_ASM="$TMP_DIR/cas_mac_obj_asm"
   mkdir -p "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM"
+  e2e_seed_ccver "$CAS_MAC_OBJ_DIR"
+  e2e_seed_ccver "$CAS_MAC_OBJ_ASM"
   env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_DIR" \
     "$PIONC" build --release --emit-obj "$TMP_DIR/mac_dir.o" "$MAC_SF"
   env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
@@ -2911,6 +2988,7 @@ PY
   # R2 P2: MACOSX_DEPLOYMENT_TARGET < 11.0 clamps uniformly to 11.0 on arm64_apple across QBE and cc1as/cc.
   CAS_MAC_FLOOR="$TMP_DIR/cas_mac_floor"
   mkdir -p "$CAS_MAC_FLOOR"
+  e2e_seed_ccver "$CAS_MAC_FLOOR"
   env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
     "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_qbe.o" "$MAC_SF"
   env PION_NO_DIRECT_OBJ=1 MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
@@ -2929,6 +3007,9 @@ PY
   CAS_MAC_PATCH_CC="$TMP_DIR/cas_mac_patch_cc"
   CAS_MAC_PATCH_CC_COLD="$TMP_DIR/cas_mac_patch_cc_cold"
   mkdir -p "$CAS_MAC_PATCH_LD" "$CAS_MAC_PATCH_CC" "$CAS_MAC_PATCH_CC_COLD"
+  e2e_seed_ccver "$CAS_MAC_PATCH_LD"
+  e2e_seed_ccver "$CAS_MAC_PATCH_CC"
+  e2e_seed_ccver "$CAS_MAC_PATCH_CC_COLD"
   env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_LD" \
     "$PIONC" build --release -o "$TMP_DIR/mac_p1351_ld" "$MAC_SF"
   env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
@@ -2959,6 +3040,7 @@ PY
   HOST_MIN_VER="$(sw_vers -productVersion | awk -F. '{maj=$1+0; min=($2==""?0:$2+0); if (maj < 11) print "11.0"; else printf "%d.%d\n", maj, min}')"
   CAS_MAC_DEF="$TMP_DIR/cas_mac_default"
   mkdir -p "$CAS_MAC_DEF"
+  e2e_seed_ccver "$CAS_MAC_DEF"
   env -u MACOSX_DEPLOYMENT_TARGET -u CC -u LIBRARY_PATH PION_CACHE_DIR="$CAS_MAC_DEF" \
     "$PIONC" build --release -o "$TMP_DIR/mac_default_bin" "$MAC_SF"
   if ! otool -l "$TMP_DIR/mac_default_bin" | grep -Eq "minos ${HOST_MIN_VER}($|[[:space:]])"; then
@@ -3003,6 +3085,7 @@ PY
   fi
   CAS_MAC14_RT="$TMP_DIR/cas_mac14_rt"
   mkdir -p "$CAS_MAC14_RT"
+  e2e_seed_ccver "$CAS_MAC14_RT"
   MAC14_WARN_LOG="$TMP_DIR/mac14_link.log"
   env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=14.0 PION_RT_LIB="$RT_MAC14" PION_CACHE_DIR="$CAS_MAC14_RT" \
     "$PIONC" build --release -o "$TMP_DIR/mac14_rt_bin" "$MAC_SF" >"$MAC14_WARN_LOG" 2>&1
@@ -3053,6 +3136,7 @@ run_groups() {
     for _rg_fn in "$@"; do
       _rg_dir="$TMP_DIR/grp_${_rg_fn}"
       mkdir -p "$_rg_dir/cas"
+      e2e_seed_ccver "$_rg_dir/cas"
       (
         TMP_DIR="$_rg_dir"
         export PION_CACHE_DIR="$_rg_dir/cas"
@@ -3102,6 +3186,7 @@ run_groups() {
     done
     _rg_dir="$TMP_DIR/grp_${_rg_fn}"
     mkdir -p "$_rg_dir/cas"
+    e2e_seed_ccver "$_rg_dir/cas"
     (
       set -eu
       TMP_DIR="$_rg_dir"

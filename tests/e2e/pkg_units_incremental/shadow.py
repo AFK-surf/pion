@@ -216,7 +216,31 @@ def manifest(name, *deps):
           + "".join(f'{d} = {{ path = "../{d}" }}\n' for d in deps))
 
 
+def _seed_ccver(cache_dir):
+    if os.environ.get("TOOLCHAINS"):
+        return
+    seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+    if not seed or not os.path.isdir(seed):
+        return
+    dst = os.path.join(cache_dir, "ccver")
+    if os.path.exists(dst):
+        return
+    try:
+        os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(seed):
+            sp = os.path.join(seed, name)
+            dp = os.path.join(dst, name)
+            if not os.path.isfile(sp) or os.path.islink(sp) or os.path.exists(dp):
+                continue
+            tmp = dp + f".tmp.{os.getpid()}"
+            shutil.copyfile(sp, tmp)
+            os.replace(tmp, dp)
+    except OSError:
+        pass
+
+
 def build(tree, cache, out, jobs):
+    _seed_ccver(cache)
     env = dict(os.environ, PION_CACHE_DIR=cache, PION_CAS_TRACE="1", PION_NO_PROVENANCE="1")
     done = subprocess.run([PIONC, "build", "--release", "--jobs", str(jobs), "-o", out, "app"], cwd=tree, env=env, capture_output=True, text=True)
     if done.returncode:

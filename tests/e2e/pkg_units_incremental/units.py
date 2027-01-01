@@ -91,9 +91,34 @@ def copytree_hl(src, dst):
                 shutil.copyfile(s, t)
 
 
+def _seed_ccver(cache_dir):
+    if os.environ.get("TOOLCHAINS"):
+        return
+    seed = os.environ.get("PION_E2E_CCVER_SEED", "")
+    if not seed or not os.path.isdir(seed):
+        return
+    dst = os.path.join(cache_dir, "ccver")
+    if os.path.exists(dst):
+        return
+    try:
+        os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(seed):
+            sp = os.path.join(seed, name)
+            dp = os.path.join(dst, name)
+            if not os.path.isfile(sp) or os.path.islink(sp) or os.path.exists(dp):
+                continue
+            tmp = dp + f".tmp.{os.getpid()}"
+            shutil.copyfile(sp, tmp)
+            os.replace(tmp, dp)
+    except OSError:
+        pass
+
+
 def build_in(tree, cache, out, jobs):
     """(the program's bytes, units made of the package, units, files checked, slices)"""
-    env = dict(os.environ, PION_CACHE_DIR=os.path.join(TMP, cache))
+    cache_dir = os.path.join(TMP, cache)
+    _seed_ccver(cache_dir)
+    env = dict(os.environ, PION_CACHE_DIR=cache_dir)
     out_path = os.path.join(TMP, out)
     done = subprocess.run([PIONC, "build", "--release", "--jobs", str(jobs), "-o", out_path, "app"],
                           cwd=tree, env=env, capture_output=True, text=True)
