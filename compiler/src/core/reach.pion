@@ -15,36 +15,17 @@ pub struct ReachSha256 {
 
 ///|
 pub fn reach_sha256_new() -> ReachSha256 {
-  let buf : Array[Int] = Array::with_capacity(64)
-  let mut i = 0
-  while i < 64 {
-    buf.push(0)
-    i = i + 1
-  }
-  let w : Array[Int] = Array::with_capacity(64)
-  i = 0
-  while i < 64 {
-    w.push(0)
-    i = i + 1
-  }
-  ReachSha256::{
-    st: [
-      0x6a09e667L.to_int(),
-      0xbb67ae85L.to_int(),
-      0x3c6ef372L.to_int(),
-      0xa54ff53aL.to_int(),
-      0x510e527fL.to_int(),
-      0x9b05688cL.to_int(),
-      0x1f83d9abL.to_int(),
-      0x5be0cd19L.to_int(),
-    ],
-    buf: buf,
+  let h = ReachSha256::{
+    st: Array::make(8, 0),
+    buf: Array::make(64, 0),
     buf_len: 0,
     total_bytes: 0L,
-    w: w,
+    w: Array::make(64, 0),
     k: sha256_k_table(),
     utf8_mode: 0,
   }
+  reach_sha256_reset(h)
+  h
 }
 
 ///|
@@ -404,36 +385,76 @@ fn reach_slice_ends_with(
 ///|
 fn reach_skip_ws(s : String, pos : Int, end_pos : Int) -> Int {
   let mut i = pos
-  while i < end_pos {
-    let c = s.code_unit_at(i)
-    if c == 32 || c == 9 {
-      i = i + 1
-    } else {
-      break
-    }
+  while i < end_pos && (s.code_unit_at(i) == 32 || s.code_unit_at(i) == 9) {
+    i = i + 1
   }
   i
 }
 
 ///|
+fn reach_skip_non_ws(s : String, pos : Int, end_pos : Int) -> Int {
+  let mut i = pos
+  while i < end_pos && s.code_unit_at(i) != 32 && s.code_unit_at(i) != 9 {
+    i = i + 1
+  }
+  i
+}
+
+///|
+fn reach_read_ident_end(s : String, pos : Int, end_pos : Int) -> Int {
+  let mut i = pos
+  while i < end_pos && reach_is_sym_char(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  i
+}
+
+///|
+fn reach_find_line_end(s : String, pos : Int, slen : Int) -> Int {
+  let mut i = pos
+  while i < slen && s.code_unit_at(i) != 10 {
+    i = i + 1
+  }
+  i
+}
+
+///|
+fn reach_skip_kw(s : String, pos : Int, end_pos : Int, kw : String) -> Int {
+  let n = kw.length()
+  if pos + n >= end_pos || !reach_slice_starts_with(s, pos, end_pos, kw) {
+    return -1
+  }
+  let c = s.code_unit_at(pos + n)
+  if c == 32 || c == 9 {
+    reach_skip_ws(s, pos + n + 1, end_pos)
+  } else {
+    -1
+  }
+}
+
+///|
 fn reach_trim_end_ws(s : String, start : Int, end_pos : Int) -> Int {
   let mut e = end_pos
-  while e > start {
-    let c = s.code_unit_at(e - 1)
-    if c == 32 || c == 9 {
-      e = e - 1
-    } else {
-      break
-    }
+  while e > start && (s.code_unit_at(e - 1) == 32 || s.code_unit_at(e - 1) == 9) {
+    e = e - 1
   }
   e
 }
 
 ///|
+fn reach_test_fn_sym_occ(name : String, occ : Int) -> String {
+  "pion_test_fn_h" +
+  slice_str(
+    cas_sha256_hex("pion_test_fn_v1\x00" + name + "\x00" + occ.to_string()),
+    0,
+    16,
+  )
+}
+
+///|
 /// Returns the content-stable symbol name (without `$`) for a single test (`occ == 0`).
 pub fn reach_test_fn_sym_single(name : String) -> String {
-  "pion_test_fn_h" +
-  slice_str(cas_sha256_hex("pion_test_fn_v1\x00" + name + "\x000"), 0, 16)
+  reach_test_fn_sym_occ(name, 0)
 }
 
 ///|
@@ -445,21 +466,10 @@ pub fn reach_test_fn_syms_with_used(
 ) -> Array[String] {
   let seen : Map[String, Int] = Map::new()
   let out : Array[String] = Array::with_capacity(test_names.length())
-  let mut i = 0
-  while i < test_names.length() {
-    let name = test_names[i]
+  for name in test_names {
     let occ = seen.get(name).unwrap_or(0)
     seen.set(name, occ + 1)
-    let base = if occ == 0 {
-      reach_test_fn_sym_single(name)
-    } else {
-      "pion_test_fn_h" +
-      slice_str(
-        cas_sha256_hex("pion_test_fn_v1\x00" + name + "\x00" + occ.to_string()),
-        0,
-        16,
-      )
-    }
+    let base = reach_test_fn_sym_occ(name, occ)
     let mut sym = base
     let mut suffix = 1
     while used.contains(sym) {
@@ -468,7 +478,6 @@ pub fn reach_test_fn_syms_with_used(
     }
     used.set(sym, true)
     out.push(sym)
-    i = i + 1
   }
   out
 }
@@ -508,17 +517,10 @@ pub fn reach_is_test_fn_sym(sym : String) -> Bool {
   }
   let mut i = pfx.length()
   if sym.code_unit_at(i) == 104 {
-    if n < i + 17 {
+    if n < i + 17 || !cas_is_lower_hex_slice(sym, i + 1, i + 17) {
       return false
     }
-    let hex_end = i + 17
-    i = i + 1
-    while i < hex_end {
-      if !reach_is_lower_hex(sym.code_unit_at(i)) {
-        return false
-      }
-      i = i + 1
-    }
+    i = i + 17
     if i == n {
       return true
     }
@@ -550,17 +552,9 @@ pub fn reach_is_test_framework_data(sym : String) -> Bool {
 ///| not public FFI exports, so they must not become opaque-native export data roots
 ///| (they remain in `export_map` for normal cross-chunk edge propagation).
 pub fn reach_is_chunk_promoted_sym(sym : String) -> Bool {
-  if sym.length() <= 19 ||
-    !reach_slice_starts_with(sym, 0, sym.length(), "pion_pkg_u") {
-    return false
-  }
-  let mut k = 0
-  while k < 8 {
-    if !reach_is_lower_hex(sym.code_unit_at(10 + k)) {
-      return false
-    }
-    k = k + 1
-  }
+  sym.length() > 19 &&
+  reach_slice_starts_with(sym, 0, sym.length(), "pion_pkg_u") &&
+  cas_is_lower_hex_slice(sym, 10, 18) &&
   sym.code_unit_at(18) == 95
 }
 
@@ -856,14 +850,20 @@ fn reach_read_sigil_tok(s : String, p : Int, line_end : Int) -> (Int, Int, Int) 
   if sig != 36 && sig != 37 {
     return (0, p, p)
   }
-  let mut j = p + 1
-  while j < line_end && reach_is_sym_char(s.code_unit_at(j)) {
-    j = j + 1
-  }
+  let j = reach_read_ident_end(s, p + 1, line_end)
   if j == p + 1 {
     return (0, p, p)
   }
   (sig, p + 1, j)
+}
+
+///|
+fn reach_tok_sigil_name(tok : String, sig : Int) -> String {
+  if tok.length() > 1 && tok.code_unit_at(0) == sig {
+    slice_str(tok, 1, tok.length())
+  } else {
+    ""
+  }
 }
 
 ///|
@@ -963,16 +963,19 @@ fn reach_check_line_write(
     }
   }
   let is_fresh_tok = fn(tok : String) -> Bool {
-    tok.length() > 1 && tok.code_unit_at(0) == 37 && reach_map_has_true(fresh_regs, slice_str(tok, 1, tok.length()))
+    let name = reach_tok_sigil_name(tok, 37)
+    name.length() > 0 && reach_map_has_true(fresh_regs, name)
   }
   let is_self_tok = fn(tok : String) -> Bool {
     if !in_seg {
       return false
     }
-    if tok.length() > 1 && tok.code_unit_at(0) == 36 {
-      return pin_self(slice_str(tok, 1, tok.length()))
+    let g = reach_tok_sigil_name(tok, 36)
+    if g.length() > 0 {
+      return pin_self(g)
     }
-    tok.length() > 1 && tok.code_unit_at(0) == 37 && reach_map_has_true(self_regs, slice_str(tok, 1, tok.length()))
+    let r = reach_tok_sigil_name(tok, 37)
+    r.length() > 0 && reach_map_has_true(self_regs, r)
   }
 
   let mut op0 = t0
@@ -987,19 +990,42 @@ fn reach_check_line_write(
       fresh_arr_dp_regs.set(lhs, false)
       self_regs.set(lhs, false)
       let after_eq = reach_skip_ws(ssa, eq + 1, t1)
-      let mut ty_end = after_eq
-      while ty_end < t1 && ssa.code_unit_at(ty_end) != 32 && ssa.code_unit_at(ty_end) != 9 {
-        ty_end = ty_end + 1
-      }
-      op0 = reach_skip_ws(ssa, ty_end, t1)
+      op0 = reach_skip_ws(ssa, reach_skip_non_ws(ssa, after_eq, t1), t1)
     }
   }
-  let mut op1 = op0
-  while op1 < t1 && ssa.code_unit_at(op1) != 32 && ssa.code_unit_at(op1) != 9 {
-    op1 = op1 + 1
-  }
+  let op1 = reach_skip_non_ws(ssa, op0, t1)
   let op = slice_str(ssa, op0, op1)
   let rest0 = reach_skip_ws(ssa, op1, t1)
+  let prop_reg = fn(sig : Int, s0 : Int, s1 : Int, off_is_24 : Bool) -> Unit {
+    if sig == 37 {
+      let src = slice_str(ssa, s0, s1)
+      if reach_map_has_true(fresh_regs, src) {
+        fresh_regs.set(lhs, true)
+        if off_is_24 && reach_map_has_true(fresh_arr_regs, src) {
+          fresh_arr_dp_regs.set(lhs, true)
+        }
+      } else if in_seg && reach_map_has_true(self_regs, src) {
+        self_regs.set(lhs, true)
+      }
+    } else if sig == 36 && in_seg && pin_self(slice_str(ssa, s0, s1)) {
+      self_regs.set(lhs, true)
+    }
+  }
+  let check_dst = fn(dst : String, clear_dp : Bool) -> Unit {
+    if is_self_tok(dst) {
+      self_written = true
+    } else if !is_fresh_tok(dst) {
+      bad = true
+    } else if clear_dp {
+      // `blit` may overwrite an array's `+24` backing pointer field.
+      fresh_arr_dp_regs.clear()
+    } else {
+      let dname = reach_tok_sigil_name(dst, 37)
+      if dname.length() > 0 && reach_map_has_true(fresh_arr_dp_regs, dname) {
+        fresh_arr_dp_regs.set(dname, false)
+      }
+    }
+  }
 
   match op {
     "alloc4" | "alloc8" | "alloc16" =>
@@ -1009,18 +1035,7 @@ fn reach_check_line_write(
     "copy" =>
       if lhs.length() > 0 {
         let (sig, s0, s1) = reach_read_sigil_tok(ssa, rest0, t1)
-        if sig == 37 {
-          let src = slice_str(ssa, s0, s1)
-          if reach_map_has_true(fresh_regs, src) {
-            fresh_regs.set(lhs, true)
-          } else if in_seg && reach_map_has_true(self_regs, src) {
-            self_regs.set(lhs, true)
-          }
-        } else if sig == 36 && in_seg {
-          if pin_self(slice_str(ssa, s0, s1)) {
-            self_regs.set(lhs, true)
-          }
-        }
+        prop_reg(sig, s0, s1, false)
       }
     "add" =>
       if lhs.length() > 0 {
@@ -1030,22 +1045,10 @@ fn reach_check_line_write(
           let off0 = reach_skip_ws(ssa, comma + 1, t1)
           let off1 = reach_trim_end_ws(ssa, off0, t1)
           if reach_is_nonneg_dec(ssa, off0, off1) {
-            if sig == 37 {
-              let base = slice_str(ssa, s0, s1)
-              if reach_map_has_true(fresh_regs, base) {
-                fresh_regs.set(lhs, true)
-                if reach_map_has_true(fresh_arr_regs, base) &&
-                  slice_str(ssa, off0, off1) == "24" {
-                  fresh_arr_dp_regs.set(lhs, true)
-                }
-              } else if in_seg && reach_map_has_true(self_regs, base) {
-                self_regs.set(lhs, true)
-              }
-            } else if sig == 36 && in_seg {
-              if pin_self(slice_str(ssa, s0, s1)) {
-                self_regs.set(lhs, true)
-              }
-            }
+            let is_24 = off1 - off0 == 2 &&
+              ssa.code_unit_at(off0) == 50 &&
+              ssa.code_unit_at(off0 + 1) == 52
+            prop_reg(sig, s0, s1, is_24)
           }
         }
       }
@@ -1055,60 +1058,31 @@ fn reach_check_line_write(
         bad = true
       } else {
         let d0 = reach_skip_ws(ssa, comma + 1, t1)
-        let d1 = reach_trim_end_ws(ssa, d0, t1)
-        let dst = slice_str(ssa, d0, d1)
-        if is_self_tok(dst) {
-          self_written = true
-        } else if !is_fresh_tok(dst) {
-          bad = true
-        } else if dst.length() > 1 && dst.code_unit_at(0) == 37 {
-          let dname = slice_str(dst, 1, dst.length())
-          if reach_map_has_true(fresh_arr_dp_regs, dname) {
-            fresh_arr_dp_regs.set(dname, false)
-          }
-        }
+        check_dst(slice_str(ssa, d0, reach_trim_end_ws(ssa, d0, t1)), false)
       }
     }
     "blit" => {
       let c1 = reach_find_byte(ssa, rest0, t1, 44)
-      if c1 < 0 {
+      let d0 = if c1 >= 0 { reach_skip_ws(ssa, c1 + 1, t1) } else { -1 }
+      let c2 = if d0 >= 0 { reach_find_byte(ssa, d0, t1, 44) } else { -1 }
+      if c2 < 0 {
         bad = true
       } else {
-        let d0 = reach_skip_ws(ssa, c1 + 1, t1)
-        let c2 = reach_find_byte(ssa, d0, t1, 44)
-        if c2 < 0 {
-          bad = true
-        } else {
-          let d1 = reach_trim_end_ws(ssa, d0, c2)
-          let dst = slice_str(ssa, d0, d1)
-          if is_self_tok(dst) {
-            self_written = true
-          } else if !is_fresh_tok(dst) {
-            bad = true
-          } else {
-            // `blit` may overwrite an array's `+24` backing pointer field.
-            fresh_arr_dp_regs.clear()
-          }
-        }
+        check_dst(slice_str(ssa, d0, reach_trim_end_ws(ssa, d0, c2)), true)
       }
     }
     "loadb" | "loadub" | "loadsb" | "loadh" | "loaduh" | "loadsh" | "loadw" | "loaduw" | "loadsw" | "loadl" | "loads" | "loadd" => {
       let src = slice_str(ssa, rest0, t1)
-      if op == "loadl" && lhs.length() > 0 && src.length() > 1 && src.code_unit_at(0) == 37 {
-        if reach_map_has_true(fresh_arr_dp_regs, slice_str(src, 1, src.length())) {
-          fresh_regs.set(lhs, true)
-        }
+      let r = reach_tok_sigil_name(src, 37)
+      if op == "loadl" && lhs.length() > 0 && r.length() > 0 &&
+        reach_map_has_true(fresh_arr_dp_regs, r) {
+        fresh_regs.set(lhs, true)
       }
       if in_seg {
-        if src.length() > 1 && src.code_unit_at(0) == 36 {
-          let g = slice_str(src, 1, src.length())
-          if reach_match_self_sym(g, marker_sym) {
-            bad = true
-          }
-        } else if src.length() > 1 && src.code_unit_at(0) == 37 {
-          if reach_map_has_true(self_regs, slice_str(src, 1, src.length())) {
-            bad = true
-          }
+        let g = reach_tok_sigil_name(src, 36)
+        if (g.length() > 0 && reach_match_self_sym(g, marker_sym)) ||
+          (r.length() > 0 && reach_map_has_true(self_regs, r)) {
+          bad = true
         }
       }
     }
@@ -1220,19 +1194,12 @@ fn reach_parse_zero_arg_call(line : String) -> Option[String] {
     !reach_slice_ends_with(line, 0, line.length(), "()") {
     return None
   }
-  let cs = 6
   let ce = line.length() - 2
-  if ce <= cs {
-    return None
+  if ce > 6 && reach_read_ident_end(line, 6, ce) == ce {
+    Some(slice_str(line, 6, ce))
+  } else {
+    None
   }
-  let mut i = cs
-  while i < ce {
-    if !reach_is_sym_char(line.code_unit_at(i)) {
-      return None
-    }
-    i = i + 1
-  }
-  Some(slice_str(line, cs, ce))
 }
 
 ///|
@@ -1300,10 +1267,7 @@ fn reach_hash_seg_line_alpha(
     }
     if c == 37 || c == 64 {
       let s0 = i + 1
-      let mut s1 = s0
-      while s1 < n && reach_is_sym_char(line.code_unit_at(s1)) {
-        s1 = s1 + 1
-      }
+      let s1 = reach_read_ident_end(line, s0, n)
       if s1 > s0 {
         if i > seg_start {
           reach_sha256_update_slice(h, line, seg_start, i)
@@ -1380,10 +1344,7 @@ fn reach_scan_line_edges(
     }
     if c == 36 {
       let sym_start = i + 1
-      let mut j = sym_start
-      while j < end_pos && reach_is_sym_char(s.code_unit_at(j)) {
-        j = j + 1
-      }
+      let j = reach_read_ident_end(s, sym_start, end_pos)
       if j > sym_start {
         let sym = slice_str(s, sym_start, j)
         if !seen.contains(sym) {
@@ -1434,18 +1395,10 @@ fn reach_match_noline_cstr_end(ssa : String, p : Int, line_end : Int) -> Int {
     return p + 15
   }
   if p + 34 <= line_end &&
-    reach_slice_starts_with(ssa, p, line_end, ", l $pion_pkg_u") {
-    let hex_start = p + 15
-    let mut k = 0
-    while k < 8 {
-      if !reach_is_lower_hex(ssa.code_unit_at(hex_start + k)) {
-        return -1
-      }
-      k = k + 1
-    }
-    if reach_slice_starts_with(ssa, hex_start + 8, line_end, "_pion_cstr_") {
-      return hex_start + 19
-    }
+    reach_slice_starts_with(ssa, p, line_end, ", l $pion_pkg_u") &&
+    cas_is_lower_hex_slice(ssa, p + 15, p + 23) &&
+    reach_slice_starts_with(ssa, p + 23, line_end, "_pion_cstr_") {
+    return p + 34
   }
   -1
 }
@@ -1456,18 +1409,7 @@ fn reach_match_noline_cstr_end(ssa : String, p : Int, line_end : Int) -> Int {
 ///| neither matches.
 fn reach_cstr_key_end(ssa : String, p : Int, line_end : Int) -> Int {
   if p < line_end && ssa.code_unit_at(p) == 104 {
-    let e = p + 33
-    if e > line_end {
-      return p
-    }
-    let mut k = p + 1
-    while k < e {
-      if !reach_is_lower_hex(ssa.code_unit_at(k)) {
-        return p
-      }
-      k = k + 1
-    }
-    return e
+    return if p + 33 <= line_end && cas_is_lower_hex_slice(ssa, p + 1, p + 33) { p + 33 } else { p }
   }
   let mut q = p
   while q < line_end && reach_is_digit(ssa.code_unit_at(q)) {
@@ -1506,6 +1448,27 @@ fn reach_find_noline_num_start(ssa : String, t0 : Int, line_end : Int) -> Int {
 }
 
 ///|
+fn reach_noline_num_span(ssa : String, line_start : Int, line_end : Int) -> (Int, Int) {
+  let t0 = reach_skip_ws(ssa, line_start, line_end)
+  if t0 >= line_end || ssa.code_unit_at(t0) != 99 {
+    return (-1, -1)
+  }
+  if !reach_slice_starts_with(ssa, t0, line_end, "call $pion_panic(") &&
+    !reach_slice_starts_with(ssa, t0, line_end, "call $pion_debug_assert(") {
+    return (-1, -1)
+  }
+  let ns = reach_find_noline_num_start(ssa, t0, line_end)
+  if ns < 0 {
+    return (-1, -1)
+  }
+  let mut ne = ns
+  while ne < line_end && reach_is_digit(ssa.code_unit_at(ne)) {
+    ne = ne + 1
+  }
+  (ns, ne)
+}
+
+///|
 /// Strict `noline` hash feeder for function body lines:
 ///| ONLY on `call $pion_panic(` or `call $pion_debug_assert(` lines, replaces the
 ///| `w <line>` immediate immediately following `, l $pion_cstr_<id>` (or its
@@ -1517,30 +1480,15 @@ fn reach_hash_fn_line_noline(
   line_start : Int,
   line_end : Int,
 ) -> Unit {
-  let t0 = reach_skip_ws(ssa, line_start, line_end)
-  let is_panic = reach_slice_starts_with(ssa, t0, line_end, "call $pion_panic(")
-  let is_assert = !is_panic &&
-    reach_slice_starts_with(ssa, t0, line_end, "call $pion_debug_assert(")
-  if !is_panic && !is_assert {
-    reach_sha256_update_slice(h, ssa, line_start, line_end)
-    reach_sha256_push_byte(h, 10)
-    return
-  }
-  let match_num_start = reach_find_noline_num_start(ssa, t0, line_end)
-  if match_num_start >= 0 {
-    let mut match_num_end = match_num_start
-    while match_num_end < line_end &&
-      reach_is_digit(ssa.code_unit_at(match_num_end)) {
-      match_num_end = match_num_end + 1
-    }
-    reach_sha256_update_slice(h, ssa, line_start, match_num_start)
+  let (ns, ne) = reach_noline_num_span(ssa, line_start, line_end)
+  if ns >= 0 {
+    reach_sha256_update_slice(h, ssa, line_start, ns)
     reach_sha256_push_byte(h, 76) // 'L'
-    reach_sha256_update_slice(h, ssa, match_num_end, line_end)
-    reach_sha256_push_byte(h, 10)
+    reach_sha256_update_slice(h, ssa, ne, line_end)
   } else {
     reach_sha256_update_slice(h, ssa, line_start, line_end)
-    reach_sha256_push_byte(h, 10)
   }
+  reach_sha256_push_byte(h, 10)
 }
 
 ///|
@@ -1587,47 +1535,52 @@ fn reach_sb_flush(sb : StringBuilder, ssa : String, from : Int, upto : Int) -> U
 }
 
 ///|
-/// True when `reach_sb_fn_line_noline` would rewrite this function body line.
-fn reach_fn_line_needs_noline(ssa : String, line_start : Int, line_end : Int) -> Bool {
-  let t0 = reach_skip_ws(ssa, line_start, line_end)
-  if t0 >= line_end || ssa.code_unit_at(t0) != 99 {
-    return false
-  }
-  (reach_slice_starts_with(ssa, t0, line_end, "call $pion_panic(") ||
-  reach_slice_starts_with(ssa, t0, line_end, "call $pion_debug_assert(")) &&
-  reach_find_noline_num_start(ssa, t0, line_end) >= 0
-}
-
-///|
 fn reach_sb_fn_line_noline(
   sb : StringBuilder,
   ssa : String,
   line_start : Int,
   line_end : Int,
 ) -> Unit {
-  let t0 = reach_skip_ws(ssa, line_start, line_end)
-  let is_panic = reach_slice_starts_with(ssa, t0, line_end, "call $pion_panic(")
-  let is_assert = !is_panic &&
-    reach_slice_starts_with(ssa, t0, line_end, "call $pion_debug_assert(")
-  if !is_panic && !is_assert {
-    sb.write_string(slice_str(ssa, line_start, line_end))
-    sb.write_char('\n')
-    return
-  }
-  let match_num_start = reach_find_noline_num_start(ssa, t0, line_end)
-  if match_num_start >= 0 {
-    let mut match_num_end = match_num_start
-    while match_num_end < line_end &&
-      reach_is_digit(ssa.code_unit_at(match_num_end)) {
-      match_num_end = match_num_end + 1
-    }
-    sb.write_string(slice_str(ssa, line_start, match_num_start))
+  let (ns, ne) = reach_noline_num_span(ssa, line_start, line_end)
+  if ns >= 0 {
+    sb.write_string(slice_str(ssa, line_start, ns))
     sb.write_char('L')
-    sb.write_string(slice_str(ssa, match_num_end, line_end))
-    sb.write_char('\n')
+    sb.write_string(slice_str(ssa, ne, line_end))
   } else {
     sb.write_string(slice_str(ssa, line_start, line_end))
-    sb.write_char('\n')
+  }
+  sb.write_char('\n')
+}
+
+///|
+fn reach_parse_def_sym(ssa : String, p : Int, line_end : Int, stop_ch : Int) -> Option[(Int, Int)] {
+  let mut dpos = p
+  while dpos < line_end && ssa.code_unit_at(dpos) != 36 && ssa.code_unit_at(dpos) != stop_ch {
+    dpos = dpos + 1
+  }
+  if dpos >= line_end || ssa.code_unit_at(dpos) != 36 {
+    return None
+  }
+  let s0 = dpos + 1
+  let s1 = reach_read_ident_end(ssa, s0, line_end)
+  if s1 > s0 { Some((s0, s1)) } else { None }
+}
+
+///|
+fn reach_finish_body_hash(
+  fast_hash_str : Option[(String) -> String],
+  h : ReachSha256,
+  body_sb : StringBuilder,
+  ssa : String,
+  seg_from : Int,
+  pos : Int,
+) -> String {
+  match fast_hash_str {
+    Some(hf) => {
+      reach_sb_flush(body_sb, ssa, seg_from, pos)
+      hf(body_sb.to_string())
+    }
+    None => reach_sha256_finish(h)
   }
 }
 
@@ -1687,10 +1640,7 @@ pub fn reach_scan_ssa(
   let mut pos = 0
   while pos < slen {
     let line_start = pos
-    let mut line_end = pos
-    while line_end < slen && ssa.code_unit_at(line_end) != 10 {
-      line_end = line_end + 1
-    }
+    let mut line_end = reach_find_line_end(ssa, pos, slen)
     pos = if line_end < slen { line_end + 1 } else { slen }
     if line_end > line_start && ssa.code_unit_at(line_end - 1) == 13 {
       line_end = line_end - 1
@@ -1703,61 +1653,44 @@ pub fn reach_scan_ssa(
       if p >= line_end || ssa.code_unit_at(p) == 35 {
         continue
       }
-      // Optional linkage prefixes in any order: `export`, `thread`, `common`,
-      // `section "<name>" ["<flags>"]`.
+      // Optional linkage prefixes in any order: `export`, `weak`, `thread`,
+      // `common`, `section "<name>" ["<flags>"]`.
       let mut is_exp = false
       let mut is_wk = false
       while p < line_end {
-        if reach_slice_starts_with(ssa, p, line_end, "export ") ||
-          reach_slice_starts_with(ssa, p, line_end, "export\t") {
-          is_exp = true
-          p = reach_skip_ws(ssa, p + 7, line_end)
-        } else if reach_slice_starts_with(ssa, p, line_end, "weak ") ||
-          reach_slice_starts_with(ssa, p, line_end, "weak\t") {
-          is_wk = true
-          p = reach_skip_ws(ssa, p + 5, line_end)
-        } else if reach_slice_starts_with(ssa, p, line_end, "thread ") ||
-          reach_slice_starts_with(ssa, p, line_end, "thread\t") {
-          p = reach_skip_ws(ssa, p + 7, line_end)
-        } else if reach_slice_starts_with(ssa, p, line_end, "common ") ||
-          reach_slice_starts_with(ssa, p, line_end, "common\t") {
-          p = reach_skip_ws(ssa, p + 7, line_end)
-        } else if reach_slice_starts_with(ssa, p, line_end, "section ") ||
-          reach_slice_starts_with(ssa, p, line_end, "section\t") {
-          p = reach_skip_ws(ssa, p + 8, line_end)
-          let after_name = reach_skip_qbe_str(ssa, p, line_end)
-          if after_name == p {
-            break
-          }
+        let pe = reach_skip_kw(ssa, p, line_end, "export")
+        let pw = if pe < 0 { reach_skip_kw(ssa, p, line_end, "weak") } else { -1 }
+        let pt = if pe < 0 && pw < 0 { reach_skip_kw(ssa, p, line_end, "thread") } else { -1 }
+        let pc = if pe < 0 && pw < 0 && pt < 0 { reach_skip_kw(ssa, p, line_end, "common") } else { -1 }
+        let ps = if pe < 0 && pw < 0 && pt < 0 && pc < 0 { reach_skip_kw(ssa, p, line_end, "section") } else { -1 }
+        if pe >= 0 {
+          is_exp = true; p = pe
+        } else if pw >= 0 {
+          is_wk = true; p = pw
+        } else if pt >= 0 {
+          p = pt
+        } else if pc >= 0 {
+          p = pc
+        } else if ps >= 0 {
+          let after_name = reach_skip_qbe_str(ssa, ps, line_end)
+          if after_name == ps { break }
           p = reach_skip_ws(ssa, after_name, line_end)
           let after_flags = reach_skip_qbe_str(ssa, p, line_end)
-          if after_flags > p {
-            p = reach_skip_ws(ssa, after_flags, line_end)
-          }
+          if after_flags > p { p = reach_skip_ws(ssa, after_flags, line_end) }
         } else {
           break
         }
       }
-      if reach_slice_starts_with(ssa, p, line_end, "function ") ||
-        reach_slice_starts_with(ssa, p, line_end, "function\t") {
-        // Find `$sym` before `(`.
-        let mut dpos = p + 9
-        while dpos < line_end &&
-          ssa.code_unit_at(dpos) != 36 &&
-          ssa.code_unit_at(dpos) != 40 {
-          dpos = dpos + 1
-        }
-        if dpos < line_end && ssa.code_unit_at(dpos) == 36 {
-          let s0 = dpos + 1
-          let mut s1 = s0
-          while s1 < line_end && reach_is_sym_char(ssa.code_unit_at(s1)) {
-            s1 = s1 + 1
-          }
-          if s1 > s0 {
+      let fn_p = reach_skip_kw(ssa, p, line_end, "function")
+      let data_p = if fn_p < 0 { reach_skip_kw(ssa, p, line_end, "data") } else { -1 }
+      if fn_p >= 0 {
+        match reach_parse_def_sym(ssa, fn_p, line_end, 40) {
+          Some((s0, s1)) => {
             let sym = slice_str(ssa, s0, s1)
+            let is_tfn = reach_is_test_fn_sym(sym)
             if use_fast {
               body_sb = StringBuilder()
-              if reach_is_test_fn_sym(sym) {
+              if is_tfn {
                 body_sb.write_string(slice_str(ssa, line_start, s0))
                 body_sb.write_string("pion_test_fn_N")
                 body_sb.write_string(slice_str(ssa, s1, line_end))
@@ -1775,15 +1708,14 @@ pub fn reach_scan_ssa(
               // Normalize `pion_test_fn_h<16hex>` (optional `_<digits>`) and
               // legacy `pion_test_fn_<digits>` headers so inserting a test
               // above does not change existing tests' hashes.
-              if reach_is_test_fn_sym(sym) {
+              if is_tfn {
                 reach_sha256_update_slice(h, ssa, line_start, s0)
                 reach_sha256_update_str(h, "pion_test_fn_N")
                 reach_sha256_update_slice(h, ssa, s1, line_end)
-                reach_sha256_push_byte(h, 10)
               } else {
                 reach_sha256_update_slice(h, ssa, line_start, line_end)
-                reach_sha256_push_byte(h, 10)
               }
+              reach_sha256_push_byte(h, 10)
             }
             in_def = true
             in_fn = true
@@ -1816,22 +1748,11 @@ pub fn reach_scan_ssa(
               defined_exports.set(sym, true)
             }
           }
+          None => ()
         }
-      } else if reach_slice_starts_with(ssa, p, line_end, "data ") ||
-        reach_slice_starts_with(ssa, p, line_end, "data\t") {
-        let mut dpos = p + 5
-        while dpos < line_end &&
-          ssa.code_unit_at(dpos) != 36 &&
-          ssa.code_unit_at(dpos) != 61 {
-          dpos = dpos + 1
-        }
-        if dpos < line_end && ssa.code_unit_at(dpos) == 36 {
-          let s0 = dpos + 1
-          let mut s1 = s0
-          while s1 < line_end && reach_is_sym_char(ssa.code_unit_at(s1)) {
-            s1 = s1 + 1
-          }
-          if s1 > s0 {
+      } else if data_p >= 0 {
+        match reach_parse_def_sym(ssa, data_p, line_end, 61) {
+          Some((s0, s1)) => {
             let sym = slice_str(ssa, s0, s1)
             if use_fast {
               body_sb = StringBuilder()
@@ -1861,19 +1782,12 @@ pub fn reach_scan_ssa(
             }
             if reach_data_closes_on_line(ssa, eqp, line_end) {
               sig_sort_strs_fast(edges)
-              if use_fast {
-                reach_sb_flush(body_sb, ssa, seg_from, pos)
-              }
-              let bh = match fast_hash_str {
-                Some(hf) => hf(body_sb.to_string())
-                None => reach_sha256_finish(h)
-              }
               nodes.push(ReachNode::{
                 kind: "D",
                 is_export: is_exp,
                 is_weak: is_wk && !is_exp,
                 sym: sym,
-                body_hash: bh,
+                body_hash: reach_finish_body_hash(fast_hash_str, h, body_sb, ssa, seg_from, pos),
                 edges: edges,
                 may_write_global: false,
                 is_mg_imm: false,
@@ -1892,13 +1806,14 @@ pub fn reach_scan_ssa(
               cur_seen = seen
             }
           }
+          None => ()
         }
       }
     } else {
       let closes = line_end > line_start && ssa.code_unit_at(line_start) == 125
       if in_fn {
         if use_fast {
-          if !raw_clean || reach_fn_line_needs_noline(ssa, line_start, line_end) {
+          if !raw_clean || reach_noline_num_span(ssa, line_start, line_end).0 >= 0 {
             reach_sb_flush(body_sb, ssa, seg_from, line_start)
             reach_sb_fn_line_noline(body_sb, ssa, line_start, line_end)
             seg_from = pos
@@ -1909,6 +1824,22 @@ pub fn reach_scan_ssa(
         if !closes {
           let t0 = reach_skip_ws(ssa, line_start, line_end)
           let t1 = reach_trim_end_ws(ssa, t0, line_end)
+          let push_init_call = fn(csym : String) -> Unit {
+            cur_init_items.push(ReachInitItem::{
+              kind: "C", sym: csym, self_sym: "", body_hash: "", only_writes_self: false, edges: [],
+            })
+          }
+          let handle_init_call = fn(line_s : String) -> Unit {
+            match reach_parse_zero_arg_call(line_s) {
+              Some(csym) =>
+                if reach_classify_init_fn(csym) != 0 {
+                  push_init_call(csym)
+                } else {
+                  cur_init_valid = false
+                }
+              None => cur_init_valid = false
+            }
+          }
           if cur_init_cls == 2 {
             if reach_slice_starts_with(ssa, t0, t1, "# pion-init-begin $") {
               if in_seg {
@@ -1916,10 +1847,7 @@ pub fn reach_scan_ssa(
                 seg_bad = true
               } else {
                 let m0 = t0 + 19
-                let mut m1 = m0
-                while m1 < t1 && reach_is_sym_char(ssa.code_unit_at(m1)) {
-                  m1 = m1 + 1
-                }
+                let m1 = reach_read_ident_end(ssa, m0, t1)
                 if m1 == m0 || reach_skip_ws(ssa, m1, t1) != t1 {
                   cur_init_valid = false
                 } else {
@@ -1952,12 +1880,8 @@ pub fn reach_scan_ssa(
               } else {
                 let mut filtered_edges : Array[String] = []
                 if seg_self_sym.length() > 0 && !seg_bad {
-                  let mut ei = 0
-                  while ei < seg_edges.length() {
-                    if seg_edges[ei] != seg_self_sym {
-                      filtered_edges.push(seg_edges[ei])
-                    }
-                    ei = ei + 1
+                  for se in seg_edges {
+                    if se != seg_self_sym { filtered_edges.push(se) }
                   }
                 } else {
                   filtered_edges = seg_edges
@@ -1998,61 +1922,18 @@ pub fn reach_scan_ssa(
                 let (w_bad, _, _) = reach_check_line_write(
                   ssa, line_start, line_end, false, "", "", cur_stack_fresh, cur_fresh_arr, cur_fresh_arr_dp, cur_self_regs,
                 )
-                if w_bad {
-                  cur_may_write = true
-                }
+                if w_bad { cur_may_write = true }
               } else {
-                match reach_parse_zero_arg_call(line_s) {
-                  Some(csym) =>
-                    if reach_classify_init_fn(csym) != 0 {
-                      cur_init_items.push(ReachInitItem::{
-                        kind: "C",
-                        sym: csym,
-                        self_sym: "",
-                        body_hash: "",
-                        only_writes_self: false,
-                        edges: [],
-                      })
-                    } else {
-                      cur_init_valid = false
-                    }
-                  None => cur_init_valid = false
-                }
+                handle_init_call(line_s)
               }
             }
           } else if cur_init_cls == 1 {
             if t0 < t1 && ssa.code_unit_at(t0) != 35 {
               let line_s = slice_str(ssa, t0, t1)
-              if line_s == "@start" || line_s == "ret" {
-                ()
-              } else {
+              if line_s != "@start" && line_s != "ret" {
                 match reach_parse_init_once_call(line_s) {
-                  Some(bsym) =>
-                    cur_init_items.push(ReachInitItem::{
-                      kind: "C",
-                      sym: bsym,
-                      self_sym: "",
-                      body_hash: "",
-                      only_writes_self: false,
-                      edges: [],
-                    })
-                  None =>
-                    match reach_parse_zero_arg_call(line_s) {
-                      Some(csym) =>
-                        if reach_classify_init_fn(csym) != 0 {
-                          cur_init_items.push(ReachInitItem::{
-                            kind: "C",
-                            sym: csym,
-                            self_sym: "",
-                            body_hash: "",
-                            only_writes_self: false,
-                            edges: [],
-                          })
-                        } else {
-                          cur_init_valid = false
-                        }
-                      None => cur_init_valid = false
-                    }
+                  Some(bsym) => push_init_call(bsym)
+                  None => handle_init_call(line_s)
                 }
               }
             }
@@ -2060,22 +1941,17 @@ pub fn reach_scan_ssa(
             let (w_bad, _, _) = reach_check_line_write(
               ssa, line_start, line_end, false, "", "", cur_fresh, cur_fresh_arr, cur_fresh_arr_dp, cur_self_regs,
             )
-            if w_bad {
-              cur_may_write = true
-            }
+            if w_bad { cur_may_write = true }
           }
-          if cur_mg_imm_ok && t0 < t1 && ssa.code_unit_at(t0) != 35 {
-            if !reach_is_valid_mg_imm_line(slice_str(ssa, t0, t1)) {
-              cur_mg_imm_ok = false
-            }
+          if cur_mg_imm_ok && t0 < t1 && ssa.code_unit_at(t0) != 35 &&
+            !reach_is_valid_mg_imm_line(slice_str(ssa, t0, t1)) {
+            cur_mg_imm_ok = false
           }
           reach_scan_line_edges(ssa, line_start, line_end, cur_edges, cur_seen)
-          if in_main {
-            if reach_slice_starts_with(ssa, t0, t1, "call $pion_") &&
-              reach_slice_ends_with(ssa, t0, t1, "init_consts()") {
-              let isym = slice_str(ssa, t0 + 6, t1 - 2)
-              init_roots.push(isym)
-            }
+          if in_main &&
+            reach_slice_starts_with(ssa, t0, t1, "call $pion_") &&
+            reach_slice_ends_with(ssa, t0, t1, "init_consts()") {
+            init_roots.push(slice_str(ssa, t0 + 6, t1 - 2))
           }
         }
       } else {
@@ -2100,20 +1976,13 @@ pub fn reach_scan_ssa(
           in_seg = false
         }
         sig_sort_strs_fast(cur_edges)
-        if use_fast {
-          reach_sb_flush(body_sb, ssa, seg_from, pos)
-        }
-        let bh = match fast_hash_str {
-          Some(hf) => hf(body_sb.to_string())
-          None => reach_sha256_finish(h)
-        }
         let final_init_valid = cur_kind == "F" && cur_init_valid
         nodes.push(ReachNode::{
           kind: cur_kind,
           is_export: cur_export,
           is_weak: cur_weak,
           sym: cur_sym,
-          body_hash: bh,
+          body_hash: reach_finish_body_hash(fast_hash_str, h, body_sb, ssa, seg_from, pos),
           edges: cur_edges,
           may_write_global: if cur_kind == "F" { cur_may_write || cur_is_mg_imm } else { false },
           is_mg_imm: cur_kind == "F" && cur_mg_imm_ok,
@@ -2129,14 +1998,11 @@ pub fn reach_scan_ssa(
 
   let kept_c : Array[String] = []
   let kept_c_seen : Map[String, Bool] = Map::new()
-  let mut ci = 0
-  while ci < exported_c_syms.length() {
-    let cs = exported_c_syms[ci]
+  for cs in exported_c_syms {
     if cs.length() > 0 && defined_exports.contains(cs) && !kept_c_seen.contains(cs) {
       kept_c_seen.set(cs, true)
       kept_c.push(cs)
     }
-    ci = ci + 1
   }
   sig_sort_strs_fast(kept_c)
 
@@ -2148,6 +2014,12 @@ pub fn reach_scan_ssa(
   }
 }
 
+fn reach_write_tag(sb : StringBuilder, pfx : String, v : String) -> Unit {
+  sb.write_string(pfx)
+  sb.write_string(v)
+  sb.write_char('\n')
+}
+
 ///|
 /// Encodes a `ReachUnit` into `reach-v2` text with a full payload SHA-256 checksum.
 pub fn reach_encode_unit(
@@ -2155,89 +2027,40 @@ pub fn reach_encode_unit(
   hash_str~ : (String) -> String = reach_sha256_hex,
 ) -> String {
   let pb = StringBuilder()
-  let mut ni = 0
-  while ni < unit.nodes.length() {
-    let nd = unit.nodes[ni]
-    pb.write_string("N\t")
-    pb.write_string(nd.kind)
-    pb.write_char('\t')
+  for nd in unit.nodes {
+    pb.write_string("N\t"); pb.write_string(nd.kind); pb.write_char('\t')
     pb.write_string(if nd.is_export { "E" } else if nd.is_weak { "W" } else { "L" })
-    pb.write_char('\t')
-    pb.write_string(nd.sym)
-    pb.write_char('\t')
-    pb.write_string(nd.body_hash)
-    pb.write_char('\t')
-    pb.write_string(nd.edges.length().to_string())
-    pb.write_char('\t')
-    pb.write_string(if nd.may_write_global { "G" } else { "P" })
-    pb.write_char('\t')
-    pb.write_string(if nd.is_mg_imm { "M" } else { "-" })
-    pb.write_char('\t')
-    pb.write_string(if nd.has_init_items { nd.init_items.length().to_string() } else { "-" })
+    pb.write_char('\t'); pb.write_string(nd.sym)
+    pb.write_char('\t'); pb.write_string(nd.body_hash)
+    pb.write_char('\t'); pb.write_string(nd.edges.length().to_string())
+    pb.write_char('\t'); pb.write_string(if nd.may_write_global { "G" } else { "P" })
+    pb.write_char('\t'); pb.write_string(if nd.is_mg_imm { "M" } else { "-" })
+    pb.write_char('\t'); pb.write_string(if nd.has_init_items { nd.init_items.length().to_string() } else { "-" })
     pb.write_char('\n')
-    let mut ei = 0
-    while ei < nd.edges.length() {
-      pb.write_string("E\t")
-      pb.write_string(nd.edges[ei])
-      pb.write_char('\n')
-      ei = ei + 1
-    }
+    for e in nd.edges { reach_write_tag(pb, "E\t", e) }
     if nd.has_init_items {
-      let mut ji = 0
-      while ji < nd.init_items.length() {
-        let it = nd.init_items[ji]
+      for it in nd.init_items {
         if it.kind == "C" {
-          pb.write_string("C\t")
-          pb.write_string(it.sym)
-          pb.write_char('\n')
+          reach_write_tag(pb, "C\t", it.sym)
         } else {
-          pb.write_string("S\t")
-          pb.write_string(it.sym)
-          pb.write_char('\t')
-          pb.write_string(it.self_sym)
-          pb.write_char('\t')
-          pb.write_string(if it.only_writes_self { "1" } else { "0" })
-          pb.write_char('\t')
-          pb.write_string(it.body_hash)
-          pb.write_char('\t')
-          pb.write_string(it.edges.length().to_string())
+          pb.write_string("S\t"); pb.write_string(it.sym)
+          pb.write_char('\t'); pb.write_string(it.self_sym)
+          pb.write_char('\t'); pb.write_string(if it.only_writes_self { "1" } else { "0" })
+          pb.write_char('\t'); pb.write_string(it.body_hash)
+          pb.write_char('\t'); pb.write_string(it.edges.length().to_string())
           pb.write_char('\n')
-          let mut ki = 0
-          while ki < it.edges.length() {
-            pb.write_string("K\t")
-            pb.write_string(it.edges[ki])
-            pb.write_char('\n')
-            ki = ki + 1
-          }
+          for ke in it.edges { reach_write_tag(pb, "K\t", ke) }
         }
-        ji = ji + 1
       }
     }
-    ni = ni + 1
   }
-  let mut ii = 0
-  while ii < unit.init_roots.length() {
-    pb.write_string("I\t")
-    pb.write_string(unit.init_roots[ii])
-    pb.write_char('\n')
-    ii = ii + 1
-  }
-  let mut xi = 0
-  while xi < unit.exported_c_syms.length() {
-    pb.write_string("X\t")
-    pb.write_string(unit.exported_c_syms[xi])
-    pb.write_char('\n')
-    xi = xi + 1
-  }
+  for r in unit.init_roots { reach_write_tag(pb, "I\t", r) }
+  for x in unit.exported_c_syms { reach_write_tag(pb, "X\t", x) }
   let payload = pb.to_string()
-  let psha = hash_str(payload)
   let out = StringBuilder()
-  out.write_string("reach-v2\nobj\t")
-  out.write_string(unit.obj_key)
-  out.write_string("\nsha\t")
-  out.write_string(psha)
-  out.write_string("\n---\n")
-  out.write_string(payload)
+  out.write_string("reach-v2\nobj\t"); out.write_string(unit.obj_key)
+  out.write_string("\nsha\t"); out.write_string(hash_str(payload))
+  out.write_string("\n---\n"); out.write_string(payload)
   out.to_string()
 }
 
@@ -2263,6 +2086,24 @@ fn reach_next_tab(s : String, pos : Int, end_pos : Int) -> Int {
 }
 
 ///|
+fn reach_read_lf_line(text : String, slen : Int, cur : Array[Int]) -> Option[(Int, Int)] {
+  let s0 = cur[0]
+  let s1 = reach_find_line_end(text, s0, slen)
+  if s1 >= slen { return None }
+  cur[0] = s1 + 1
+  Some((s0, s1))
+}
+
+///|
+fn reach_read_tagged_slice(text : String, slen : Int, cur : Array[Int], tag_c : Int) -> Option[String] {
+  let (s0, s1) = reach_read_lf_line(text, slen, cur)?
+  if s0 + 2 >= s1 || text.code_unit_at(s0) != tag_c || text.code_unit_at(s0 + 1) != 9 {
+    return None
+  }
+  Some(slice_str(text, s0 + 2, s1))
+}
+
+///|
 /// Decodes and verifies a `reach-v2` sidecar.
 ///| Returns `Err("reach_corrupt")` on any truncation, syntax error, or SHA-256 mismatch,
 ///| and `Err("reach_mismatch")` when `expected_obj_key` is non-empty and differs.
@@ -2274,33 +2115,20 @@ pub fn reach_decode_unit(
 ) -> Result[ReachUnit, String] {
   let slen = text.length()
   if slen == 0 { return Err("reach_corrupt") }
-  let mut pos = 0
-  // Line 1: reach-v2
-  let mut s0 = pos
-  let mut s1 = pos
-  while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
-  if s1 >= slen || s1 - s0 != 8 || !reach_slice_starts_with(text, s0, s1, "reach-v2") { return Err("reach_corrupt") }
-  pos = s1 + 1
-  // Line 2: obj\t<key>
-  s0 = pos; s1 = pos
-  while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
-  if s1 >= slen || !reach_slice_starts_with(text, s0, s1, "obj\t") { return Err("reach_corrupt") }
-  let obj_key = slice_str(text, s0 + 4, s1)
-  pos = s1 + 1
-  // Line 3: sha\t<64-hex>
-  s0 = pos; s1 = pos
-  while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
-  if s1 >= slen || s1 - s0 != 68 || !reach_slice_starts_with(text, s0, s1, "sha\t") { return Err("reach_corrupt") }
-  let expected_sha = slice_str(text, s0 + 4, s1)
-  pos = s1 + 1
-  // Line 4: ---
-  s0 = pos; s1 = pos
-  while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
-  if s1 >= slen || s1 - s0 != 3 || !reach_slice_starts_with(text, s0, s1, "---") { return Err("reach_corrupt") }
-  pos = s1 + 1
+  let cur = [0]
+  let (l1a, l1b) = match reach_read_lf_line(text, slen, cur) { Some(v) => v; None => return Err("reach_corrupt") }
+  if l1b - l1a != 8 || !reach_slice_starts_with(text, l1a, l1b, "reach-v2") { return Err("reach_corrupt") }
+  let (l2a, l2b) = match reach_read_lf_line(text, slen, cur) { Some(v) => v; None => return Err("reach_corrupt") }
+  if !reach_slice_starts_with(text, l2a, l2b, "obj\t") { return Err("reach_corrupt") }
+  let obj_key = slice_str(text, l2a + 4, l2b)
+  let (l3a, l3b) = match reach_read_lf_line(text, slen, cur) { Some(v) => v; None => return Err("reach_corrupt") }
+  if l3b - l3a != 68 || !reach_slice_starts_with(text, l3a, l3b, "sha\t") { return Err("reach_corrupt") }
+  let expected_sha = slice_str(text, l3a + 4, l3b)
+  let (l4a, l4b) = match reach_read_lf_line(text, slen, cur) { Some(v) => v; None => return Err("reach_corrupt") }
+  if l4b - l4a != 3 || !reach_slice_starts_with(text, l4a, l4b, "---") { return Err("reach_corrupt") }
   let actual_sha = match hash_slice {
-    Some(hf) => hf(text, pos, slen)
-    None => hash_str(slice_str(text, pos, slen))
+    Some(hf) => hf(text, cur[0], slen)
+    None => hash_str(slice_str(text, cur[0], slen))
   }
   if actual_sha != expected_sha { return Err("reach_corrupt") }
   if expected_obj_key.length() > 0 && obj_key != expected_obj_key { return Err("reach_mismatch") }
@@ -2308,80 +2136,68 @@ pub fn reach_decode_unit(
   let nodes : Array[ReachNode] = []
   let init_roots : Array[String] = []
   let exported_c_syms : Array[String] = []
-  while pos < slen {
-    s0 = pos; s1 = pos
-    while s1 < slen && text.code_unit_at(s1) != 10 { s1 = s1 + 1 }
-    if s1 >= slen || s1 - s0 < 3 || text.code_unit_at(s0 + 1) != 9 { return Err("reach_corrupt") }
-    pos = s1 + 1
+  while cur[0] < slen {
+    let (s0, s1) = match reach_read_lf_line(text, slen, cur) { Some(v) => v; None => return Err("reach_corrupt") }
+    if s1 - s0 < 3 || text.code_unit_at(s0 + 1) != 9 { return Err("reach_corrupt") }
     let tag_c = text.code_unit_at(s0)
     if tag_c == 78 {
       // N\t<F|D>\t<E|W|L>\t<sym>\t<64-hex>\t<ecnt>\t<G|P>\t<M|->\t<-|icnt>
       let p1 = s0 + 2
       if p1 + 3 >= s1 || text.code_unit_at(p1 + 1) != 9 || text.code_unit_at(p1 + 3) != 9 { return Err("reach_corrupt") }
       let kc = text.code_unit_at(p1)
-      if kc != 70 && kc != 68 { return Err("reach_corrupt") }
       let ec = text.code_unit_at(p1 + 2)
-      if ec != 69 && ec != 87 && ec != 76 { return Err("reach_corrupt") }
+      if (kc != 70 && kc != 68) || (ec != 69 && ec != 87 && ec != 76) { return Err("reach_corrupt") }
       let sym_a = p1 + 4
       let sym_b = reach_next_tab(text, sym_a, s1)
-      if sym_b == sym_a || sym_b >= s1 { return Err("reach_corrupt") }
       let bh_a = sym_b + 1
       let bh_b = bh_a + 64
-      if bh_b >= s1 || text.code_unit_at(bh_b) != 9 { return Err("reach_corrupt") }
+      if sym_b == sym_a || sym_b >= s1 || bh_b >= s1 || text.code_unit_at(bh_b) != 9 { return Err("reach_corrupt") }
       let ec_a = bh_b + 1
       let ec_b = reach_next_tab(text, ec_a, s1)
       if ec_b + 4 >= s1 { return Err("reach_corrupt") }
       let ecnt = match reach_parse_nonneg_int_slice(text, ec_a, ec_b) { Some(v) => v; None => return Err("reach_corrupt") }
       let mwgc = text.code_unit_at(ec_b + 1)
-      if (mwgc != 71 && mwgc != 80) || text.code_unit_at(ec_b + 2) != 9 { return Err("reach_corrupt") }
       let mgc = text.code_unit_at(ec_b + 3)
-      if (mgc != 77 && mgc != 45) || text.code_unit_at(ec_b + 4) != 9 { return Err("reach_corrupt") }
+      if (mwgc != 71 && mwgc != 80) || text.code_unit_at(ec_b + 2) != 9 ||
+        (mgc != 77 && mgc != 45) || text.code_unit_at(ec_b + 4) != 9 { return Err("reach_corrupt") }
       let im_a = ec_b + 5
       if im_a >= s1 { return Err("reach_corrupt") }
       let has_init = !(im_a + 1 == s1 && text.code_unit_at(im_a) == 45)
       let icnt = if has_init {
         match reach_parse_nonneg_int_slice(text, im_a, s1) { Some(v) => v; None => return Err("reach_corrupt") }
       } else { 0 }
-      let sym = slice_str(text, sym_a, sym_b)
-      let bhash = slice_str(text, bh_a, bh_b)
       let edges : Array[String] = if ecnt > 0 { Array::with_capacity(ecnt) } else { [] }
       let mut ei = 0
       while ei < ecnt {
-        let es0 = pos; let mut es1 = pos
-        while es1 < slen && text.code_unit_at(es1) != 10 { es1 = es1 + 1 }
-        if es1 >= slen || es0 + 2 >= es1 || text.code_unit_at(es0) != 69 || text.code_unit_at(es0 + 1) != 9 { return Err("reach_corrupt") }
-        pos = es1 + 1
-        edges.push(slice_str(text, es0 + 2, es1))
+        match reach_read_tagged_slice(text, slen, cur, 69) {
+          Some(es) => edges.push(es)
+          None => return Err("reach_corrupt")
+        }
         ei = ei + 1
       }
       let init_items : Array[ReachInitItem] = if icnt > 0 { Array::with_capacity(icnt) } else { [] }
       let mut ji = 0
       while ji < icnt {
-        let is0 = pos; let mut is1 = pos
-        while is1 < slen && text.code_unit_at(is1) != 10 { is1 = is1 + 1 }
-        if is1 >= slen || is0 + 2 >= is1 || text.code_unit_at(is0 + 1) != 9 { return Err("reach_corrupt") }
-        pos = is1 + 1
+        let (is0, is1) = match reach_read_lf_line(text, slen, cur) { Some(v) => v; None => return Err("reach_corrupt") }
+        if is0 + 2 >= is1 || text.code_unit_at(is0 + 1) != 9 { return Err("reach_corrupt") }
         let itc = text.code_unit_at(is0)
         if itc == 67 {
           if reach_next_tab(text, is0 + 2, is1) != is1 { return Err("reach_corrupt") }
           init_items.push(ReachInitItem::{ kind: "C", sym: slice_str(text, is0 + 2, is1), self_sym: "", body_hash: "", only_writes_self: false, edges: [] })
         } else if itc == 83 {
           let ia = is0 + 2; let ib = reach_next_tab(text, ia, is1)
-          if ib == ia || ib >= is1 { return Err("reach_corrupt") }
           let sa = ib + 1; let sb = reach_next_tab(text, sa, is1)
-          if sb + 68 >= is1 || text.code_unit_at(sb + 2) != 9 || text.code_unit_at(sb + 67) != 9 { return Err("reach_corrupt") }
+          if ib == ia || ib >= is1 || sb + 68 >= is1 || text.code_unit_at(sb + 2) != 9 || text.code_unit_at(sb + 67) != 9 { return Err("reach_corrupt") }
           let owc = text.code_unit_at(sb + 1)
           if owc != 48 && owc != 49 { return Err("reach_corrupt") }
-          let kc_a = sb + 68
-          let kcnt = match reach_parse_nonneg_int_slice(text, kc_a, is1) { Some(v) => v; None => return Err("reach_corrupt") }
+          let kcnt = match reach_parse_nonneg_int_slice(text, sb + 68, is1) { Some(v) => v; None => return Err("reach_corrupt") }
           let kedges : Array[String] = if kcnt > 0 { Array::with_capacity(kcnt) } else { [] }
           let mut ki = 0
           while ki < kcnt {
-            let ks0 = pos; let mut ks1 = pos
-            while ks1 < slen && text.code_unit_at(ks1) != 10 { ks1 = ks1 + 1 }
-            if ks1 >= slen || ks0 + 2 >= ks1 || text.code_unit_at(ks0) != 75 || text.code_unit_at(ks0 + 1) != 9 { return Err("reach_corrupt") }
-            pos = ks1 + 1
-            kedges.push(slice_str(text, ks0 + 2, ks1))
+            match reach_read_tagged_slice(text, slen, cur, 75) {
+              Some(ks) => kedges.push(ks)
+              None => return Err("reach_corrupt")
+            }
             ki = ki + 1
           }
           init_items.push(ReachInitItem::{
@@ -2393,7 +2209,7 @@ pub fn reach_decode_unit(
       }
       nodes.push(ReachNode::{
         kind: if kc == 70 { "F" } else { "D" }, is_export: ec == 69, is_weak: ec == 87,
-        sym: sym, body_hash: bhash, edges: edges,
+        sym: slice_str(text, sym_a, sym_b), body_hash: slice_str(text, bh_a, bh_b), edges: edges,
         may_write_global: mwgc == 71, is_mg_imm: mgc == 77, has_init_items: has_init, init_items: init_items,
       })
     } else if tag_c == 73 {
@@ -2594,11 +2410,7 @@ fn reach_all_digits_from(s : String, from : Int) -> Bool {
 /// `pion_box<1-5>`, `pion_box<1-5>_r` and `pion_box<1-5>_m<4 lowercase hex>`.
 fn reach_is_box_sym(sym : String) -> Bool {
   let n = sym.length()
-  if n < 9 {
-    return false
-  }
-  let d = sym.code_unit_at(8)
-  if d < 49 || d > 53 {
+  if n < 9 || sym.code_unit_at(8) < 49 || sym.code_unit_at(8) > 53 {
     return false
   }
   if n == 9 {
@@ -2607,20 +2419,8 @@ fn reach_is_box_sym(sym : String) -> Bool {
   if sym.code_unit_at(9) != 95 {
     return false
   }
-  if n == 11 && sym.code_unit_at(10) == 114 {
-    return true
-  }
-  if n == 15 && sym.code_unit_at(10) == 109 {
-    let mut k = 11
-    while k < 15 {
-      if !reach_is_lower_hex(sym.code_unit_at(k)) {
-        return false
-      }
-      k = k + 1
-    }
-    return true
-  }
-  false
+  (n == 11 && sym.code_unit_at(10) == 114) ||
+  (n == 15 && sym.code_unit_at(10) == 109 && cas_is_lower_hex_slice(sym, 11, 15))
 }
 
 ///|
@@ -2814,65 +2614,45 @@ pub fn reach_compute_pkg_fingerprints(
     unit_lpfx_f.push(lpfx + "F\t")
     unit_lpfx_d.push(lpfx + "D\t")
     if has_opaque_native {
-      let mut xi = 0
-      while xi < bu.unit.exported_c_syms.length() {
-        let cs = bu.unit.exported_c_syms[xi]
+      for cs in bu.unit.exported_c_syms {
         if cs.length() > 0 && !c_export_seen.contains(cs) {
           c_export_seen.set(cs, true)
           c_export_syms.push(cs)
         }
-        xi = xi + 1
       }
     }
     ui = ui + 1
   }
   if has_opaque_native {
-    let mut exi = 0
-    while exi < extra_exported_c_syms.length() {
-      let cs = extra_exported_c_syms[exi]
+    for cs in extra_exported_c_syms {
       if cs.length() > 0 && !c_export_seen.contains(cs) {
         c_export_seen.set(cs, true)
         c_export_syms.push(cs)
       }
-      exi = exi + 1
     }
   }
 
+  let resolve_in = fn(u : Int, sym : String) -> Option[Int] {
+    match local_maps[u].get(sym) {
+      Some(n) => Some(n)
+      None => get_exp(sym)
+    }
+  }
   let base_v_cnt = node_unit.length()
-  let test_unit = units[test_unit_idx].unit
   let test_lmap = local_maps[test_unit_idx]
   let init_root_units : Array[Int] = []
   let init_root_syms : Array[String] = []
+  let add_init_roots = fn(u_idx : Int) -> Unit {
+    for ir in units[u_idx].unit.init_roots {
+      init_root_units.push(u_idx)
+      init_root_syms.push(ir)
+    }
+  }
   if is_grouped {
-    let mut tui = 0
-    while tui < test_unit_idxs.length() {
-      let u_idx = test_unit_idxs[tui]
-      let irs = units[u_idx].unit.init_roots
-      let mut iri = 0
-      while iri < irs.length() {
-        init_root_units.push(u_idx)
-        init_root_syms.push(irs[iri])
-        iri = iri + 1
-      }
-      tui = tui + 1
-    }
-    if !test_unit_idxs.contains(test_unit_idx) {
-      let irs = test_unit.init_roots
-      let mut iri = 0
-      while iri < irs.length() {
-        init_root_units.push(test_unit_idx)
-        init_root_syms.push(irs[iri])
-        iri = iri + 1
-      }
-    }
+    for u_idx in test_unit_idxs { add_init_roots(u_idx) }
+    if !test_unit_idxs.contains(test_unit_idx) { add_init_roots(test_unit_idx) }
   } else {
-    let irs = test_unit.init_roots
-    let mut iri = 0
-    while iri < irs.length() {
-      init_root_units.push(test_unit_idx)
-      init_root_syms.push(irs[iri])
-      iri = iri + 1
-    }
+    add_init_roots(test_unit_idx)
   }
 
   // Expand `test_unit.init_roots` through clean compiler init wrappers / bodies /
@@ -2894,6 +2674,9 @@ pub fn reach_compute_pkg_fingerprints(
     let init_state : Map[Int, Int] = Map::new() // 1 = on stack, 2 = done
     let dfs_fn : Array[Int] = []
     let dfs_idx : Array[Int] = []
+    let push_ie = fn(kind : Int, u : Int, nid : Int, sym : String, si : Int) -> Unit {
+      ie_kind.push(kind); ie_unit.push(u); ie_nid.push(nid); ie_sym.push(sym); ie_seg_idx.push(si)
+    }
     let push_init_fn = fn(fn_nid : Int) -> Unit {
       let st = init_state.get(fn_nid).unwrap_or(0)
       if st == 2 {
@@ -2910,22 +2693,14 @@ pub fn reach_compute_pkg_fingerprints(
         dfs_idx.push(0)
       } else {
         init_state.set(fn_nid, 2)
-        ie_kind.push(1)
-        ie_unit.push(node_unit[fn_nid])
-        ie_nid.push(fn_nid)
-        ie_sym.push(fn_nd.sym)
-        ie_seg_idx.push(-1)
+        push_ie(1, node_unit[fn_nid], fn_nid, fn_nd.sym, -1)
       }
     }
     let mut rii = 0
     while rii < init_root_syms.length() && !init_cycle {
       let ru = init_root_units[rii]
       let ir = init_root_syms[rii]
-      let resolved = match local_maps[ru].get(ir) {
-        Some(n) => Some(n)
-        None => get_exp(ir)
-      }
-      match resolved {
+      match resolve_in(ru, ir) {
         Some(fn_nid) => {
           push_init_fn(fn_nid)
           while dfs_fn.length() > 0 && !init_cycle {
@@ -2936,46 +2711,26 @@ pub fn reach_compute_pkg_fingerprints(
             let ci = dfs_idx[top]
             if ci >= cnd.init_items.length() {
               init_state.set(cur_nid, 2)
-              let _ = dfs_fn.pop()
+              dfs_fn.pop()
               let _ = dfs_idx.pop()
             } else {
               dfs_idx[top] = ci + 1
               let it = cnd.init_items[ci]
               if it.kind == "C" {
-                let cal_opt = match local_maps[cu].get(it.sym) {
-                  Some(n) => Some(n)
-                  None => get_exp(it.sym)
-                }
-                match cal_opt {
+                match resolve_in(cu, it.sym) {
                   Some(cal_nid) => push_init_fn(cal_nid)
-                  None => {
-                    ie_kind.push(2)
-                    ie_unit.push(cu)
-                    ie_nid.push(-1)
-                    ie_sym.push(it.sym)
-                    ie_seg_idx.push(-1)
-                  }
+                  None => push_ie(2, cu, -1, it.sym, -1)
                 }
               } else {
                 let si = seg_items.length()
                 seg_items.push(it)
                 seg_units.push(cu)
-                ie_kind.push(0)
-                ie_unit.push(cu)
-                ie_nid.push(-1)
-                ie_sym.push(it.sym)
-                ie_seg_idx.push(si)
+                push_ie(0, cu, -1, it.sym, si)
               }
             }
           }
         }
-        None => {
-          ie_kind.push(2)
-          ie_unit.push(ru)
-          ie_nid.push(-1)
-          ie_sym.push(ir)
-          ie_seg_idx.push(-1)
-        }
+        None => push_ie(2, ru, -1, ir, -1)
       }
       rii = rii + 1
     }
@@ -2993,18 +2748,13 @@ pub fn reach_compute_pkg_fingerprints(
     let su = seg_units[si0]
     let mut tdnid = -1
     if it.self_sym.length() > 0 {
-      let cand = match local_maps[su].get(it.self_sym) {
-        Some(n) => Some(n)
-        None => get_exp(it.self_sym)
-      }
-      match cand {
+      match resolve_in(su, it.self_sym) {
         Some(dnid) => {
           let tu = node_unit[dnid]
           let same_owner = tu == su || (is_grouped && is_test_unit[su] && is_test_unit[tu])
           if same_owner && units[tu].unit.nodes[node_orig_idx[dnid]].kind == "D" {
             tdnid = dnid
-            let prev = target_counts.get(dnid).unwrap_or(0)
-            target_counts.set(dnid, prev + 1)
+            target_counts.set(dnid, target_counts.get(dnid).unwrap_or(0) + 1)
           }
         }
         None => ()
@@ -3031,70 +2781,73 @@ pub fn reach_compute_pkg_fingerprints(
         let seen_n : Map[Int, Bool] = Map::new()
         let work : Array[Int] = []
         let deps = seg_dep_datas[si1]
-        let lmap0 = local_maps[su]
-        let mut ei0 = 0
-        while ei0 < it.edges.length() && ok {
-          let esym = it.edges[ei0]
-          match lmap0.get(esym) {
-            Some(target) => {
-              let tnd = units[node_unit[target]].unit.nodes[node_orig_idx[target]]
+        let check_edge = fn(
+          lmap : Map[String, Int],
+          esym : String,
+          is_direct : Bool,
+          cnd_opt : Option[ReachNode],
+        ) -> Bool {
+          let check_node = fn(target : Int, is_weak : Bool) -> Bool {
+            let tnd = units[node_unit[target]].unit.nodes[node_orig_idx[target]]
+            if is_direct && !is_weak {
               if tnd.kind == "F" {
                 if tnd.may_write_global && !tnd.is_mg_imm {
-                  ok = false
-                } else if !tnd.is_mg_imm && !seen_n.contains(target) {
-                  seen_n.set(target, true)
-                  work.push(target)
+                  false
+                } else {
+                  if !tnd.is_mg_imm && !seen_n.contains(target) {
+                    seen_n.set(target, true)
+                    work.push(target)
+                  }
+                  true
                 }
-              } else if target != tdnid {
-                deps.push(target)
-                if !seen_n.contains(target) {
-                  seen_n.set(target, true)
-                  work.push(target)
+              } else {
+                if target != tdnid {
+                  deps.push(target)
+                  if !seen_n.contains(target) {
+                    seen_n.set(target, true)
+                    work.push(target)
+                  }
                 }
+                true
               }
+            } else if tnd.kind == "F" && tnd.may_write_global {
+              false
+            } else if target == tdnid {
+              is_direct
+            } else {
+              if !seen_n.contains(target) {
+                if tnd.kind == "D" { deps.push(target) }
+                seen_n.set(target, true)
+                work.push(target)
+              }
+              true
             }
+          }
+          match lmap.get(esym) {
+            Some(target) => check_node(target, false)
             None =>
               match export_map.get(esym) {
-                Some(target) if target >= 0 => {
-                  let tnd = units[node_unit[target]].unit.nodes[node_orig_idx[target]]
-                  if tnd.kind == "F" {
-                    if tnd.may_write_global && !tnd.is_mg_imm {
-                      ok = false
-                    } else if !tnd.is_mg_imm && !seen_n.contains(target) {
-                      seen_n.set(target, true)
-                      work.push(target)
-                    }
-                  } else if target != tdnid {
-                    deps.push(target)
-                    if !seen_n.contains(target) {
-                      seen_n.set(target, true)
-                      work.push(target)
-                    }
-                  }
-                }
+                Some(target) if target >= 0 => check_node(target, false)
                 Some(neg) => {
-                  let targets = weak_lists[-neg - 1]
-                  let mut ti2 = 0
-                  while ti2 < targets.length() && ok {
-                    let tw = targets[ti2]
-                    let tnd = units[node_unit[tw]].unit.nodes[node_orig_idx[tw]]
-                    if tnd.kind == "F" && tnd.may_write_global {
-                      ok = false
-                    } else if tw != tdnid && !seen_n.contains(tw) {
-                      if tnd.kind == "D" { deps.push(tw) }
-                      seen_n.set(tw, true)
-                      work.push(tw)
-                    }
-                    ti2 = ti2 + 1
+                  let mut w_ok = true
+                  for tw in weak_lists[-neg - 1] {
+                    if !w_ok { break }
+                    if !check_node(tw, true) { w_ok = false }
                   }
+                  w_ok
                 }
                 None =>
-                  if !reach_is_pure_init_ext_sym(esym) {
-                    ok = false
+                  match cnd_opt {
+                    Some(cnd) => reach_is_pure_init_ext_for_node(cnd, esym)
+                    None => reach_is_pure_init_ext_sym(esym)
                   }
               }
           }
-          ei0 = ei0 + 1
+        }
+        let lmap0 = local_maps[su]
+        for esym in it.edges {
+          if !ok { break }
+          if !check_edge(lmap0, esym, true, None) { ok = false }
         }
         let mut wi = 0
         while wi < work.length() && ok {
@@ -3103,55 +2856,9 @@ pub fn reach_compute_pkg_fingerprints(
           let cu = node_unit[cur]
           let cnd = units[cu].unit.nodes[node_orig_idx[cur]]
           let clmap = local_maps[cu]
-          let mut ei = 0
-          while ei < cnd.edges.length() && ok {
-            let esym = cnd.edges[ei]
-            match clmap.get(esym) {
-              Some(target) => {
-                let tnd = units[node_unit[target]].unit.nodes[node_orig_idx[target]]
-                if (tnd.kind == "F" && tnd.may_write_global) || target == tdnid {
-                  ok = false
-                } else if !seen_n.contains(target) {
-                  if tnd.kind == "D" { deps.push(target) }
-                  seen_n.set(target, true)
-                  work.push(target)
-                }
-              }
-              None =>
-                match export_map.get(esym) {
-                  Some(target) if target >= 0 => {
-                    let tnd = units[node_unit[target]].unit.nodes[node_orig_idx[target]]
-                    if (tnd.kind == "F" && tnd.may_write_global) || target == tdnid {
-                      ok = false
-                    } else if !seen_n.contains(target) {
-                      if tnd.kind == "D" { deps.push(target) }
-                      seen_n.set(target, true)
-                      work.push(target)
-                    }
-                  }
-                  Some(neg) => {
-                    let targets = weak_lists[-neg - 1]
-                    let mut ti2 = 0
-                    while ti2 < targets.length() && ok {
-                      let tw = targets[ti2]
-                      let tnd = units[node_unit[tw]].unit.nodes[node_orig_idx[tw]]
-                      if (tnd.kind == "F" && tnd.may_write_global) || tw == tdnid {
-                        ok = false
-                      } else if !seen_n.contains(tw) {
-                        if tnd.kind == "D" { deps.push(tw) }
-                        seen_n.set(tw, true)
-                        work.push(tw)
-                      }
-                      ti2 = ti2 + 1
-                    }
-                  }
-                  None =>
-                    if !reach_is_pure_init_ext_for_node(cnd, esym) {
-                      ok = false
-                    }
-                }
-            }
-            ei = ei + 1
+          for esym in cnd.edges {
+            if !ok { break }
+            if !check_edge(clmap, esym, false, Some(cnd)) { ok = false }
           }
         }
         seg_detached[si1] = ok
@@ -3227,69 +2934,40 @@ pub fn reach_compute_pkg_fingerprints(
     }
   } else {
     while ii < init_root_syms.length() {
-      let ru = init_root_units[ii]
-      let ir = init_root_syms[ii]
-      match local_maps[ru].get(ir) {
+      match resolve_in(init_root_units[ii], init_root_syms[ii]) {
         Some(nid) => roots.push(nid)
-        None =>
-          match get_exp(ir) {
-            Some(nid) => roots.push(nid)
-            None => ()
-          }
+        None => ()
       }
       ii = ii + 1
     }
   }
   let test_syms = reach_test_fn_syms(test_names)
   let test_nids : Array[Int] = Array::with_capacity(test_names.length())
-  ti = 0
-  while ti < test_names.length() {
-    let tsym = test_syms[ti]
+  for tsym in test_syms {
     let tnid = if is_grouped {
-      if test_sym_dup.contains(tsym) {
-        return Err("reach_corrupt")
-      }
+      if test_sym_dup.contains(tsym) { return Err("reach_corrupt") }
       match get_exp(tsym) {
-        Some(nid) => {
-          let tu = node_unit[nid]
-          if !is_test_unit[tu] || units[tu].unit.nodes[node_orig_idx[nid]].kind != "F" {
-            return Err("reach_corrupt")
-          }
-          nid
-        }
-        None => return Err("reach_corrupt")
+        Some(nid) if is_test_unit[node_unit[nid]] => nid
+        _ => return Err("reach_corrupt")
       }
     } else {
       match test_lmap.get(tsym) {
-        Some(nid) => {
-          if test_unit.nodes[node_orig_idx[nid]].kind != "F" {
-            return Err("reach_corrupt")
-          }
-          nid
-        }
+        Some(nid) => nid
         None => return Err("reach_corrupt")
       }
     }
+    if units[node_unit[tnid]].unit.nodes[node_orig_idx[tnid]].kind != "F" {
+      return Err("reach_corrupt")
+    }
     test_nids.push(tnid)
     roots.push(tnid)
-    ti = ti + 1
   }
   if has_opaque_native {
-    let mut ci = 0
-    while ci < c_export_syms.length() {
-      match get_exp(c_export_syms[ci]) {
-        Some(nid) => roots.push(nid)
-        None => ()
-      }
-      ci = ci + 1
+    for cs in c_export_syms {
+      match get_exp(cs) { Some(nid) => roots.push(nid); None => () }
     }
-    let mut di = 0
-    while di < export_data_syms.length() {
-      match get_exp(export_data_syms[di]) {
-        Some(nid) => roots.push(nid)
-        None => ()
-      }
-      di = di + 1
+    for ds in export_data_syms {
+      match get_exp(ds) { Some(nid) => roots.push(nid); None => () }
     }
   }
 
@@ -3376,8 +3054,8 @@ pub fn reach_compute_pkg_fingerprints(
             }
           }
         } else {
-          let _ = call_v.pop()
-          let _ = call_ei.pop()
+          call_v.pop()
+          call_ei.pop()
           if call_v.length() > 0 {
             let parent = call_v[call_v.length() - 1]
             if lowlink[u] < lowlink[parent] {
@@ -3576,13 +3254,17 @@ pub fn reach_compute_pkg_fingerprints(
   // detached pure runtime const initializers in order, for canary fallback & `testres`).
   let mut init_pure = true
   let mut init_imp = ""
+  let record_init_imp = fn(msg : String) -> Unit {
+    init_pure = false
+    if init_imp.length() == 0 {
+      init_imp = msg
+    }
+  }
   let pure_inits_fp = if use_structured_init {
     let mut dcnt = 0
     let mut pi = 0
     while pi < ie_kind.length() {
-      if ie_kind[pi] == 0 && seg_detached[ie_seg_idx[pi]] {
-        dcnt = dcnt + 1
-      }
+      if ie_kind[pi] == 0 && seg_detached[ie_seg_idx[pi]] { dcnt = dcnt + 1 }
       pi = pi + 1
     }
     h.reset()
@@ -3598,10 +3280,7 @@ pub fn reach_compute_pkg_fingerprints(
           reach_fp_lp(h, h_scc[sc])
         }
         if !scc_pure[sc] {
-          init_pure = false
-          if init_imp.length() == 0 {
-            init_imp = "init:" + seg_items[si].sym + "->" + scc_impure[sc]
-          }
+          record_init_imp("init:" + seg_items[si].sym + "->" + scc_impure[sc])
         }
       }
       pi = pi + 1
@@ -3618,9 +3297,7 @@ pub fn reach_compute_pkg_fingerprints(
     let mut rcnt = 0
     let mut pi = 0
     while pi < ie_kind.length() {
-      if !(ie_kind[pi] == 0 && seg_detached[ie_seg_idx[pi]]) {
-        rcnt = rcnt + 1
-      }
+      if !(ie_kind[pi] == 0 && seg_detached[ie_seg_idx[pi]]) { rcnt = rcnt + 1 }
       pi = pi + 1
     }
     h.reset()
@@ -3632,28 +3309,20 @@ pub fn reach_compute_pkg_fingerprints(
       if k == 0 {
         let si = ie_seg_idx[pi]
         if !seg_detached[si] {
-          let sc = comp_id[seg_vnid[si]]
           reach_fp_lp(h, "S")
-          reach_fp_lp(h, h_scc[sc])
+          reach_fp_lp(h, h_scc[comp_id[seg_vnid[si]]])
         }
       } else if k == 1 {
-        let nid = ie_nid[pi]
-        let sc = comp_id[nid]
+        let sc = comp_id[ie_nid[pi]]
         reach_fp_lp(h, "O")
         reach_fp_lp(h, h_scc[sc])
         if !scc_pure[sc] {
-          init_pure = false
-          if init_imp.length() == 0 {
-            init_imp = "init:" + ie_sym[pi] + "->" + scc_impure[sc]
-          }
+          record_init_imp("init:" + ie_sym[pi] + "->" + scc_impure[sc])
         }
       } else {
         reach_fp_lp(h, "X")
         reach_fp_lp(h, ie_sym[pi])
-        init_pure = false
-        if init_imp.length() == 0 {
-          init_imp = "init_missing:" + ie_sym[pi]
-        }
+        record_init_imp("init_missing:" + ie_sym[pi])
       }
       pi = pi + 1
     }
@@ -3664,42 +3333,21 @@ pub fn reach_compute_pkg_fingerprints(
     reach_fp_u32(h, init_root_syms.length())
     ii = 0
     while ii < init_root_syms.length() {
-      let ru = init_root_units[ii]
       let ir = init_root_syms[ii]
-      match local_maps[ru].get(ir) {
+      match resolve_in(init_root_units[ii], ir) {
         Some(nid) => {
           let sc = comp_id[nid]
           reach_fp_lp(h, "N")
           reach_fp_lp(h, h_scc[sc])
           if !scc_pure[sc] {
-            init_pure = false
-            if init_imp.length() == 0 {
-              init_imp = "init:" + ir + "->" + scc_impure[sc]
-            }
+            record_init_imp("init:" + ir + "->" + scc_impure[sc])
           }
         }
-        None =>
-          match get_exp(ir) {
-            Some(nid) => {
-              let sc = comp_id[nid]
-              reach_fp_lp(h, "N")
-              reach_fp_lp(h, h_scc[sc])
-              if !scc_pure[sc] {
-                init_pure = false
-                if init_imp.length() == 0 {
-                  init_imp = "init:" + ir + "->" + scc_impure[sc]
-                }
-              }
-            }
-            None => {
-              reach_fp_lp(h, "X")
-              reach_fp_lp(h, ir)
-              init_pure = false
-              if init_imp.length() == 0 {
-                init_imp = "init_missing:" + ir
-              }
-            }
-          }
+        None => {
+          reach_fp_lp(h, "X")
+          reach_fp_lp(h, ir)
+          record_init_imp("init_missing:" + ir)
+        }
       }
       ii = ii + 1
     }
@@ -3815,203 +3463,99 @@ pub fn reach_snap_without(pkgs : Array[ReachSnapPkg], left_out : Map[String, Boo
 /// would reject as `baseline_corrupt`.
 pub fn reach_snap_has_dup_stable_id(pkgs : Array[ReachSnapPkg]) -> Bool {
   let seen : Map[String, Bool] = Map::new()
-  let mut i = 0
-  while i < pkgs.length() {
-    let sid = pkgs[i].stable_id
-    if sid.length() == 0 || seen.contains(sid) {
+  for p in pkgs {
+    if p.stable_id.length() == 0 || seen.contains(p.stable_id) {
       return true
     }
-    seen.set(sid, true)
-    i = i + 1
+    seen.set(p.stable_id, true)
   }
   false
+}
+
+///|
+fn reach_sb_jkv(sb : StringBuilder, pfx : String, v : String) -> Unit {
+  sb.write_string(pfx)
+  sb.write_string(json_quote(v))
 }
 
 ///|
 /// Encodes a `reach-snap-v2` baseline snapshot as deterministic JSON.
 pub fn reach_encode_snap_json(snap : ReachSnap) -> String {
   let sb = StringBuilder()
-  sb.write_string("{\"format\":")
-  sb.write_string(json_quote(snap.format))
-  sb.write_string(",\"hash_mode\":")
-  sb.write_string(json_quote(snap.hash_mode))
-  sb.write_string(",\"verified\":")
-  sb.write_string(if snap.verified { "true" } else { "false" })
-  sb.write_string(",\"packages\":[")
+  reach_sb_jkv(sb, "{\"format\":", snap.format)
+  reach_sb_jkv(sb, ",\"hash_mode\":", snap.hash_mode)
+  sb.write_string(if snap.verified { ",\"verified\":true,\"packages\":[" } else { ",\"verified\":false,\"packages\":[" })
   let mut pi = 0
-  while pi < snap.packages.length() {
-    if pi > 0 {
-      sb.write_char(',')
-    }
-    let p = snap.packages[pi]
-    sb.write_string("{\"package\":")
-    sb.write_string(json_quote(p.pkg))
-    sb.write_string(",\"stable_id\":")
-    sb.write_string(json_quote(p.stable_id))
-    sb.write_string(",\"env_fp\":")
-    sb.write_string(json_quote(p.env_fp))
-    sb.write_string(",\"pure_inits_fp\":")
-    sb.write_string(json_quote(p.pure_inits_fp))
+  for p in snap.packages {
+    if pi > 0 { sb.write_char(',') }
+    pi = pi + 1
+    reach_sb_jkv(sb, "{\"package\":", p.pkg)
+    reach_sb_jkv(sb, ",\"stable_id\":", p.stable_id)
+    reach_sb_jkv(sb, ",\"env_fp\":", p.env_fp)
+    reach_sb_jkv(sb, ",\"pure_inits_fp\":", p.pure_inits_fp)
     sb.write_string(",\"tests\":[")
     let mut ti = 0
-    while ti < p.tests.length() {
-      if ti > 0 {
-        sb.write_char(',')
-      }
-      sb.write_string("{\"name\":")
-      sb.write_string(json_quote(p.tests[ti].name))
-      sb.write_string(",\"fp\":")
-      sb.write_string(json_quote(p.tests[ti].fp))
-      sb.write_char('}')
+    for t in p.tests {
+      if ti > 0 { sb.write_char(',') }
       ti = ti + 1
+      reach_sb_jkv(sb, "{\"name\":", t.name)
+      reach_sb_jkv(sb, ",\"fp\":", t.fp)
+      sb.write_char('}')
     }
     sb.write_string("]}")
-    pi = pi + 1
   }
   sb.write_string("]}\n")
   sb.to_string()
 }
 
 ///|
-struct ReachJsonCur {
-  s : String
-  len : Int
-  mut pos : Int
-}
-
-///|
-fn reach_j_skip_ws(c : ReachJsonCur) -> Unit {
-  while c.pos < c.len {
-    let ch = c.s.code_unit_at(c.pos)
-    if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
-      c.pos = c.pos + 1
-    } else {
-      break
-    }
-  }
-}
-
-///|
-fn reach_j_expect(c : ReachJsonCur, ch : Int) -> Bool {
-  reach_j_skip_ws(c)
-  if c.pos < c.len && c.s.code_unit_at(c.pos) == ch {
-    c.pos = c.pos + 1
+fn reach_j_expect(s : String, pos : Array[Int], n : Int, ch : Int) -> Bool {
+  cas_json_skip_ws(s, pos, n)
+  if pos[0] < n && s.code_unit_at(pos[0]) == ch {
+    pos[0] = pos[0] + 1
     true
   } else {
     false
   }
 }
 
-///|
-fn reach_hex_val(ch : Int) -> Int {
-  if ch >= 48 && ch <= 57 {
-    ch - 48
-  } else if ch >= 97 && ch <= 102 {
-    ch - 87
-  } else if ch >= 65 && ch <= 70 {
-    ch - 55
-  } else {
-    -1
+///| Returns `1` on `,`, `2` on `close_ch`, `0` otherwise.
+fn reach_j_sep(s : String, pos : Array[Int], n : Int, close_ch : Int) -> Int {
+  cas_json_skip_ws(s, pos, n)
+  if pos[0] < n {
+    let ch = s.code_unit_at(pos[0])
+    if ch == 44 {
+      pos[0] = pos[0] + 1
+      return 1
+    }
+    if ch == close_ch {
+      pos[0] = pos[0] + 1
+      return 2
+    }
   }
+  0
 }
 
 ///|
-fn reach_j_parse_str(c : ReachJsonCur) -> Option[String] {
-  reach_j_skip_ws(c)
-  if c.pos >= c.len || c.s.code_unit_at(c.pos) != 34 {
-    return None
-  }
-  c.pos = c.pos + 1
-  let sb = StringBuilder()
-  let mut seg_start = c.pos
-  while c.pos < c.len {
-    let ch = c.s.code_unit_at(c.pos)
-    if ch == 34 {
-      if c.pos > seg_start {
-        sb.write_string(slice_str(c.s, seg_start, c.pos))
-      }
-      c.pos = c.pos + 1
-      return Some(sb.to_string())
-    }
-    if ch < 32 {
-      return None
-    }
-    if ch == 92 {
-      if c.pos > seg_start {
-        sb.write_string(slice_str(c.s, seg_start, c.pos))
-      }
-      c.pos = c.pos + 1
-      if c.pos >= c.len {
-        return None
-      }
-      let esc = c.s.code_unit_at(c.pos)
-      c.pos = c.pos + 1
-      match esc {
-        34 => sb.write_char('"')
-        92 => sb.write_char('\\')
-        47 => sb.write_char('/')
-        98 => sb.write_char((8).unsafe_to_char())
-        102 => sb.write_char((12).unsafe_to_char())
-        110 => sb.write_char('\n')
-        114 => sb.write_char('\r')
-        116 => sb.write_char('\t')
-        117 => {
-        if c.pos + 4 > c.len {
-          return None
-        }
-        let d0 = reach_hex_val(c.s.code_unit_at(c.pos))
-        let d1 = reach_hex_val(c.s.code_unit_at(c.pos + 1))
-        let d2 = reach_hex_val(c.s.code_unit_at(c.pos + 2))
-        let d3 = reach_hex_val(c.s.code_unit_at(c.pos + 3))
-        if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
-          return None
-        }
-        c.pos = c.pos + 4
-        let u1 = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
-        let cp = if u1 >= 0xD800 && u1 <= 0xDBFF {
-          if c.pos + 6 > c.len ||
-            c.s.code_unit_at(c.pos) != 92 ||
-            c.s.code_unit_at(c.pos + 1) != 117 {
-            return None
-          }
-          let l0 = reach_hex_val(c.s.code_unit_at(c.pos + 2))
-          let l1 = reach_hex_val(c.s.code_unit_at(c.pos + 3))
-          let l2 = reach_hex_val(c.s.code_unit_at(c.pos + 4))
-          let l3 = reach_hex_val(c.s.code_unit_at(c.pos + 5))
-          if l0 < 0 || l1 < 0 || l2 < 0 || l3 < 0 {
-            return None
-          }
-          let u2 = (l0 << 12) | (l1 << 8) | (l2 << 4) | l3
-          if u2 < 0xDC00 || u2 > 0xDFFF {
-            return None
-          }
-          c.pos = c.pos + 6
-          0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
-        } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
-          return None
-        } else {
-          u1
-        }
-        sb.write_char(cp.unsafe_to_char())
-        }
-        _ => { return None }
-      }
-      seg_start = c.pos
-    } else {
-      c.pos = c.pos + 1
-    }
-  }
-  None
+fn reach_j_str(s : String, pos : Array[Int], n : Int) -> Option[String] {
+  cas_json_skip_ws(s, pos, n)
+  cas_json_parse_string(s, pos, n)
 }
 
 ///|
-fn reach_j_parse_bool(c : ReachJsonCur) -> Option[Bool] {
-  reach_j_skip_ws(c)
-  if reach_slice_starts_with(c.s, c.pos, c.len, "true") {
-    c.pos = c.pos + 4
+fn reach_j_key(s : String, pos : Array[Int], n : Int) -> Option[String] {
+  let k = reach_j_str(s, pos, n)?
+  if reach_j_expect(s, pos, n, 58) { Some(k) } else { None }
+}
+
+///|
+fn reach_j_parse_bool(s : String, pos : Array[Int], n : Int) -> Option[Bool] {
+  cas_json_skip_ws(s, pos, n)
+  if reach_slice_starts_with(s, pos[0], n, "true") {
+    pos[0] = pos[0] + 4
     Some(true)
-  } else if reach_slice_starts_with(c.s, c.pos, c.len, "false") {
-    c.pos = c.pos + 5
+  } else if reach_slice_starts_with(s, pos[0], n, "false") {
+    pos[0] = pos[0] + 5
     Some(false)
   } else {
     None
@@ -4019,47 +3563,27 @@ fn reach_j_parse_bool(c : ReachJsonCur) -> Option[Bool] {
 }
 
 ///|
-fn reach_j_parse_test_obj(c : ReachJsonCur) -> Option[ReachSnapTest] {
-  if !reach_j_expect(c, 123) {
+fn reach_j_parse_test_obj(s : String, pos : Array[Int], n : Int) -> Option[ReachSnapTest] {
+  if !reach_j_expect(s, pos, n, 123) {
     return None
   }
   let mut name = ""
   let mut fp = ""
   let mut got_name = false
   let mut got_fp = false
-  reach_j_skip_ws(c)
-  if c.pos < c.len && c.s.code_unit_at(c.pos) == 125 {
+  cas_json_skip_ws(s, pos, n)
+  if pos[0] < n && s.code_unit_at(pos[0]) == 125 {
     return None
   }
   while true {
-    let k = reach_j_parse_str(c)?
-    if !reach_j_expect(c, 58) {
-      return None
+    let k = reach_j_key(s, pos, n)?
+    match k {
+      "name" => { if got_name { return None }; name = reach_j_str(s, pos, n)?; got_name = true }
+      "fp" => { if got_fp { return None }; fp = reach_j_str(s, pos, n)?; got_fp = true }
+      _ => return None
     }
-    if k == "name" {
-      if got_name {
-        return None
-      }
-      name = reach_j_parse_str(c)?
-      got_name = true
-    } else if k == "fp" {
-      if got_fp {
-        return None
-      }
-      fp = reach_j_parse_str(c)?
-      got_fp = true
-    } else {
-      return None
-    }
-    reach_j_skip_ws(c)
-    if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
-      c.pos = c.pos + 1
-    } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 125 {
-      c.pos = c.pos + 1
-      break
-    } else {
-      return None
-    }
+    let sep = reach_j_sep(s, pos, n, 125)
+    if sep == 2 { break } else if sep == 0 { return None }
   }
   if !got_name || !got_fp || fp.length() != 64 {
     return None
@@ -4068,8 +3592,8 @@ fn reach_j_parse_test_obj(c : ReachJsonCur) -> Option[ReachSnapTest] {
 }
 
 ///|
-fn reach_j_parse_pkg_obj(c : ReachJsonCur) -> Option[ReachSnapPkg] {
-  if !reach_j_expect(c, 123) {
+fn reach_j_parse_pkg_obj(s : String, pos : Array[Int], n : Int) -> Option[ReachSnapPkg] {
+  if !reach_j_expect(s, pos, n, 123) {
     return None
   }
   let mut pkg = ""
@@ -4085,97 +3609,38 @@ fn reach_j_parse_pkg_obj(c : ReachJsonCur) -> Option[ReachSnapPkg] {
   let mut has_dup = false
   let seen_names : Map[String, Bool] = Map::new()
   while true {
-    let k = reach_j_parse_str(c)?
-    if !reach_j_expect(c, 58) {
-      return None
-    }
+    let k = reach_j_key(s, pos, n)?
     match k {
-      "package" => {
-        if got_pkg {
-          return None
-        }
-        pkg = reach_j_parse_str(c)?
-        got_pkg = true
-      }
-      "stable_id" => {
-        if got_sid {
-          return None
-        }
-        stable_id = reach_j_parse_str(c)?
-        got_sid = true
-      }
-      "env_fp" => {
-        if got_env {
-          return None
-        }
-        env_fp = reach_j_parse_str(c)?
-        got_env = true
-      }
-      "pure_inits_fp" => {
-        if got_pi {
-          return None
-        }
-        pure_inits_fp = reach_j_parse_str(c)?
-        got_pi = true
-      }
+      "package" => { if got_pkg { return None }; pkg = reach_j_str(s, pos, n)?; got_pkg = true }
+      "stable_id" => { if got_sid { return None }; stable_id = reach_j_str(s, pos, n)?; got_sid = true }
+      "env_fp" => { if got_env { return None }; env_fp = reach_j_str(s, pos, n)?; got_env = true }
+      "pure_inits_fp" => { if got_pi { return None }; pure_inits_fp = reach_j_str(s, pos, n)?; got_pi = true }
       "tests" => {
-        if got_tests {
-          return None
-        }
-        if !reach_j_expect(c, 91) {
-          return None
-        }
-        reach_j_skip_ws(c)
-        if c.pos < c.len && c.s.code_unit_at(c.pos) == 93 {
-          c.pos = c.pos + 1
+        if got_tests || !reach_j_expect(s, pos, n, 91) { return None }
+        cas_json_skip_ws(s, pos, n)
+        if pos[0] < n && s.code_unit_at(pos[0]) == 93 {
+          pos[0] = pos[0] + 1
         } else {
           while true {
-            let t = reach_j_parse_test_obj(c)?
-            if seen_names.contains(t.name) {
-              has_dup = true
-            } else {
-              seen_names.set(t.name, true)
-            }
+            let t = reach_j_parse_test_obj(s, pos, n)?
+            if seen_names.contains(t.name) { has_dup = true } else { seen_names.set(t.name, true) }
             tests.push(t)
-            reach_j_skip_ws(c)
-            if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
-              c.pos = c.pos + 1
-            } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 93 {
-              c.pos = c.pos + 1
-              break
-            } else {
-              return None
-            }
+            let sep = reach_j_sep(s, pos, n, 93)
+            if sep == 2 { break } else if sep == 0 { return None }
           }
         }
         got_tests = true
       }
       _ => return None
     }
-    reach_j_skip_ws(c)
-    if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
-      c.pos = c.pos + 1
-    } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 125 {
-      c.pos = c.pos + 1
-      break
-    } else {
-      return None
-    }
+    let sep = reach_j_sep(s, pos, n, 125)
+    if sep == 2 { break } else if sep == 0 { return None }
   }
   if !got_pkg || !got_sid || !got_env || !got_pi || !got_tests ||
     stable_id.length() == 0 ||
     (pure_inits_fp.length() == 0 && tests.length() > 0) ||
-    (pure_inits_fp.length() > 0 && pure_inits_fp.length() != 64) {
+    (pure_inits_fp.length() > 0 && (pure_inits_fp.length() != 64 || !cas_is_lower_hex_slice(pure_inits_fp, 0, 64))) {
     return None
-  }
-  if pure_inits_fp.length() == 64 {
-    let mut pii = 0
-    while pii < 64 {
-      if !reach_is_lower_hex(pure_inits_fp.code_unit_at(pii)) {
-        return None
-      }
-      pii = pii + 1
-    }
   }
   Some(ReachSnapPkg::{
     pkg: pkg,
@@ -4188,14 +3653,11 @@ fn reach_j_parse_pkg_obj(c : ReachJsonCur) -> Option[ReachSnapPkg] {
 }
 
 ///|
-/// Strictly decodes a `reach-snap-v2` baseline snapshot JSON.
-///| Returns `Err("baseline_corrupt")` on any malformed JSON, unknown field,
-///| wrong format/hash_mode, duplicate `stable_id`, missing/bad `pure_inits_fp`,
-///| or trailing content.
-pub fn reach_decode_snap_json(text : String) -> Result[ReachSnap, String] {
-  let c = ReachJsonCur::{ s: text, len: text.length(), pos: 0 }
-  if !reach_j_expect(c, 123) {
-    return Err("baseline_corrupt")
+fn reach_j_parse_snap(text : String) -> Option[ReachSnap] {
+  let n = text.length()
+  let pos = [0]
+  if !reach_j_expect(text, pos, n, 123) {
+    return None
   }
   let mut format = ""
   let mut hash_mode = ""
@@ -4207,102 +3669,51 @@ pub fn reach_decode_snap_json(text : String) -> Result[ReachSnap, String] {
   let mut got_pkgs = false
   let seen_sids : Map[String, Bool] = Map::new()
   while true {
-    let k = match reach_j_parse_str(c) {
-      Some(v) => v
-      None => return Err("baseline_corrupt")
-    }
-    if !reach_j_expect(c, 58) {
-      return Err("baseline_corrupt")
-    }
-    if k == "format" {
-      if got_fmt {
-        return Err("baseline_corrupt")
-      }
-      format = match reach_j_parse_str(c) {
-        Some(v) => v
-        None => return Err("baseline_corrupt")
-      }
-      got_fmt = true
-    } else if k == "hash_mode" {
-      if got_hm {
-        return Err("baseline_corrupt")
-      }
-      hash_mode = match reach_j_parse_str(c) {
-        Some(v) => v
-        None => return Err("baseline_corrupt")
-      }
-      got_hm = true
-    } else if k == "verified" {
-      if got_ver {
-        return Err("baseline_corrupt")
-      }
-      verified = match reach_j_parse_bool(c) {
-        Some(v) => v
-        None => return Err("baseline_corrupt")
-      }
-      got_ver = true
-    } else if k == "packages" {
-      if got_pkgs {
-        return Err("baseline_corrupt")
-      }
-      if !reach_j_expect(c, 91) {
-        return Err("baseline_corrupt")
-      }
-      reach_j_skip_ws(c)
-      if c.pos < c.len && c.s.code_unit_at(c.pos) == 93 {
-        c.pos = c.pos + 1
-      } else {
-        while true {
-          let p = match reach_j_parse_pkg_obj(c) {
-            Some(v) => v
-            None => return Err("baseline_corrupt")
-          }
-          if seen_sids.contains(p.stable_id) {
-            return Err("baseline_corrupt")
-          }
-          seen_sids.set(p.stable_id, true)
-          packages.push(p)
-          reach_j_skip_ws(c)
-          if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
-            c.pos = c.pos + 1
-          } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 93 {
-            c.pos = c.pos + 1
-            break
-          } else {
-            return Err("baseline_corrupt")
+    let k = reach_j_key(text, pos, n)?
+    match k {
+      "format" => { if got_fmt { return None }; format = reach_j_str(text, pos, n)?; got_fmt = true }
+      "hash_mode" => { if got_hm { return None }; hash_mode = reach_j_str(text, pos, n)?; got_hm = true }
+      "verified" => { if got_ver { return None }; verified = reach_j_parse_bool(text, pos, n)?; got_ver = true }
+      "packages" => {
+        if got_pkgs || !reach_j_expect(text, pos, n, 91) { return None }
+        cas_json_skip_ws(text, pos, n)
+        if pos[0] < n && text.code_unit_at(pos[0]) == 93 {
+          pos[0] = pos[0] + 1
+        } else {
+          while true {
+            let p = reach_j_parse_pkg_obj(text, pos, n)?
+            if seen_sids.contains(p.stable_id) { return None }
+            seen_sids.set(p.stable_id, true)
+            packages.push(p)
+            let sep = reach_j_sep(text, pos, n, 93)
+            if sep == 2 { break } else if sep == 0 { return None }
           }
         }
+        got_pkgs = true
       }
-      got_pkgs = true
-    } else {
-      return Err("baseline_corrupt")
+      _ => return None
     }
-    reach_j_skip_ws(c)
-    if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
-      c.pos = c.pos + 1
-    } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 125 {
-      c.pos = c.pos + 1
-      break
-    } else {
-      return Err("baseline_corrupt")
-    }
+    let sep = reach_j_sep(text, pos, n, 125)
+    if sep == 2 { break } else if sep == 0 { return None }
   }
-  reach_j_skip_ws(c)
-  if c.pos != c.len {
-    return Err("baseline_corrupt")
+  cas_json_skip_ws(text, pos, n)
+  if pos[0] != n || !got_fmt || !got_hm || !got_ver || !got_pkgs ||
+    format != "reach-snap-v2" || hash_mode != "noline-v1" {
+    return None
   }
-  if !got_fmt || !got_hm || !got_ver || !got_pkgs {
-    return Err("baseline_corrupt")
+  Some(ReachSnap::{ format: format, hash_mode: hash_mode, verified: verified, packages: packages })
+}
+
+///|
+/// Strictly decodes a `reach-snap-v2` baseline snapshot JSON.
+///| Returns `Err("baseline_corrupt")` on any malformed JSON, unknown field,
+///| wrong format/hash_mode, duplicate `stable_id`, missing/bad `pure_inits_fp`,
+///| or trailing content.
+pub fn reach_decode_snap_json(text : String) -> Result[ReachSnap, String] {
+  match reach_j_parse_snap(text) {
+    Some(s) => Ok(s)
+    None => Err("baseline_corrupt")
   }
-  if format != "reach-snap-v2" || hash_mode != "noline-v1" {
-    return Err("baseline_corrupt")
-  }
-  Ok(ReachSnap::{
-    format: format,
-    hash_mode: hash_mode,
-    verified: verified,
-    packages: packages,
-  })
 }
 
 ///|
@@ -4312,31 +3723,25 @@ fn reach_fallback_result(
   all_test_names : Array[String],
   candidate_indices : Array[Int],
 ) -> ReachDiffPkgResult {
-  let sel : Array[Int] = Array::with_capacity(candidate_indices.length())
-  let w_names : Array[String] = Array::with_capacity(candidate_indices.length())
-  let w_reasons : Array[String] = Array::with_capacity(candidate_indices.length())
-  let mut i = 0
-  while i < candidate_indices.length() {
-    let idx = candidate_indices[i]
+  let n = candidate_indices.length()
+  let sel : Array[Int] = Array::with_capacity(n)
+  let w_names : Array[String] = Array::with_capacity(n)
+  let w_reasons : Array[String] = Array::with_capacity(n)
+  for idx in candidate_indices {
     sel.push(idx)
-    if idx >= 0 && idx < all_test_names.length() {
-      w_names.push(all_test_names[idx])
-    } else {
-      w_names.push("")
-    }
+    w_names.push(if idx >= 0 && idx < all_test_names.length() { all_test_names[idx] } else { "" })
     w_reasons.push("fallback")
-    i = i + 1
   }
   ReachDiffPkgResult::{
     pkg: pkg_name,
     fallback_reason: reason,
-    candidates: candidate_indices.length(),
-    selected: sel.length(),
+    candidates: n,
+    selected: n,
     skipped: 0,
     skipped_unverified: 0,
     changed: 0,
     added: 0,
-    fallback: sel.length(),
+    fallback: n,
     always_filter: 0,
     canary: 0,
     selected_indices: sel,
@@ -4431,24 +3836,15 @@ pub fn reach_baselines_pkg_err(
 /// Builds an O(1) lookup map from `stable_id` -> `ReachSnapPkg` for a baseline snapshot.
 pub fn reach_index_snap_pkgs(snap : ReachSnap) -> Map[String, ReachSnapPkg] {
   let m : Map[String, ReachSnapPkg] = Map::new()
-  let mut i = 0
-  while i < snap.packages.length() {
-    m.set(snap.packages[i].stable_id, snap.packages[i])
-    i = i + 1
-  }
+  for p in snap.packages { m.set(p.stable_id, p) }
   m
 }
 
 ///|
 /// Matches a test name against literal case-sensitive substring filters (an empty filter matches every name).
 pub fn reach_name_matches_any_filter(name : String, filters : Array[String]) -> Bool {
-  let mut i = 0
-  while i < filters.length() {
-    let f = filters[i]
-    if f.length() == 0 || name.contains(f) {
-      return true
-    }
-    i = i + 1
+  for f in filters {
+    if f.length() == 0 || name.contains(f) { return true }
   }
   false
 }
@@ -4601,90 +3997,61 @@ pub fn reach_format_selection_json(
   has_always_filter~ : Bool = false,
 ) -> String {
   let sb = StringBuilder()
-  sb.write_string("{\"mode\":\"affected\",\"rules\":\"affected-v2\",\"hash_mode\":\"noline-v1\",\"baseline\":")
-  sb.write_string(json_quote(if baselines.length() > 0 { baselines[0].path } else { "" }))
+  reach_sb_jkv(sb, "{\"mode\":\"affected\",\"rules\":\"affected-v2\",\"hash_mode\":\"noline-v1\",\"baseline\":", if baselines.length() > 0 { baselines[0].path } else { "" })
   if baselines.length() > 1 {
     sb.write_string(",\"baselines\":[")
     let mut bi = 0
-    while bi < baselines.length() {
-      if bi > 0 {
-        sb.write_char(',')
-      }
-      let e = reach_baseline_file_err(baselines[bi], allow_unverified)
-      sb.write_string("{\"path\":")
-      sb.write_string(json_quote(baselines[bi].path))
+    for b in baselines {
+      if bi > 0 { sb.write_char(',') }
+      bi = bi + 1
+      let e = reach_baseline_file_err(b, allow_unverified)
+      reach_sb_jkv(sb, "{\"path\":", b.path)
       sb.write_string(",\"ignored\":")
       sb.write_string(if e.length() > 0 { json_quote(e) } else { "null" })
       sb.write_char('}')
-      bi = bi + 1
     }
     sb.write_char(']')
   }
   sb.write_string(",\"packages\":[")
   let mut pi = 0
-  while pi < pkg_results.length() {
-    if pi > 0 {
-      sb.write_char(',')
-    }
-    let r = pkg_results[pi]
-    sb.write_string("{\"package\":")
-    sb.write_string(json_quote(r.pkg))
+  for r in pkg_results {
+    if pi > 0 { sb.write_char(',') }
+    pi = pi + 1
+    reach_sb_jkv(sb, "{\"package\":", r.pkg)
     sb.write_string(",\"fallback_reason\":")
-    if r.fallback_reason.length() > 0 {
-      sb.write_string(json_quote(r.fallback_reason))
-    } else {
-      sb.write_string("null")
-    }
-    sb.write_string(",\"candidates\":")
-    sb.write_string(r.candidates.to_string())
-    sb.write_string(",\"selected\":")
-    sb.write_string(r.selected.to_string())
-    sb.write_string(",\"skipped\":")
-    sb.write_string(r.skipped.to_string())
-    sb.write_string(",\"reasons\":{\"changed\":")
-    sb.write_string(r.changed.to_string())
-    sb.write_string(",\"added\":")
-    sb.write_string(r.added.to_string())
-    sb.write_string(",\"fallback\":")
-    sb.write_string(r.fallback.to_string())
+    sb.write_string(if r.fallback_reason.length() > 0 { json_quote(r.fallback_reason) } else { "null" })
+    sb.write_string(",\"candidates\":"); sb.write_string(r.candidates.to_string())
+    sb.write_string(",\"selected\":"); sb.write_string(r.selected.to_string())
+    sb.write_string(",\"skipped\":"); sb.write_string(r.skipped.to_string())
+    sb.write_string(",\"reasons\":{\"changed\":"); sb.write_string(r.changed.to_string())
+    sb.write_string(",\"added\":"); sb.write_string(r.added.to_string())
+    sb.write_string(",\"fallback\":"); sb.write_string(r.fallback.to_string())
     if has_always_filter {
-      sb.write_string(",\"always_filter\":")
-      sb.write_string(r.always_filter.to_string())
+      sb.write_string(",\"always_filter\":"); sb.write_string(r.always_filter.to_string())
     }
     if r.canary > 0 {
-      sb.write_string(",\"canary\":")
-      sb.write_string(r.canary.to_string())
+      sb.write_string(",\"canary\":"); sb.write_string(r.canary.to_string())
     }
     sb.write_string("}}")
-    pi = pi + 1
   }
   sb.write_char(']')
   if explain {
     sb.write_string(",\"why\":[")
     let mut first_why = true
-    pi = 0
-    while pi < pkg_results.length() {
-      let r = pkg_results[pi]
+    for r in pkg_results {
       let mut wi = 0
       while wi < r.why_names.length() {
-        if !first_why {
-          sb.write_char(',')
-        }
+        if !first_why { sb.write_char(',') }
         first_why = false
-        sb.write_string("{\"pkg\":")
-        sb.write_string(json_quote(r.pkg))
-        sb.write_string(",\"name\":")
-        sb.write_string(json_quote(r.why_names[wi]))
-        sb.write_string(",\"reason\":")
-        sb.write_string(json_quote(r.why_reasons[wi]))
+        reach_sb_jkv(sb, "{\"pkg\":", r.pkg)
+        reach_sb_jkv(sb, ",\"name\":", r.why_names[wi])
+        reach_sb_jkv(sb, ",\"reason\":", r.why_reasons[wi])
         if r.fallback_reason.length() > 0 {
-          sb.write_string(",\"fallback_reason\":")
-          sb.write_string(json_quote(r.fallback_reason))
+          reach_sb_jkv(sb, ",\"fallback_reason\":", r.fallback_reason)
         }
         sb.write_char('}')
         wi = wi + 1
       }
-      pi = pi + 1
     }
     sb.write_char(']')
   }
