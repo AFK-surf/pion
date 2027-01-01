@@ -2765,6 +2765,11 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)], 
           }
           None => {
             match pe.flat_elem_ptrs.get(name) { Some(ep) => return qval(ep, ty); None => () }
+            if pe_is_cold_pod(pe, name) {
+              let bp = qbe_emit_flat_materialize(g, pe.ssa_vals.get(name).unwrap_or("0"), pir_flat_elem_tys(g, subst_ty(ty, g.cur_type_subst)).unwrap_or([]), false)
+              temps.push((bp, ty))
+              return qval(bp, ty)
+            }
             match pe.ssa_vals.get(name) {
               Some(reg) => qval(reg, ty)
               None => {
@@ -2884,6 +2889,9 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)], 
             }
             None => ()
           }
+          if pe_is_cold_pod(pe, vname) {
+            return qval(qbe_load_heap_slot(g, pir_off_ptr(g, pe.ssa_vals.get(vname).unwrap_or("0"), fidx * 8), fty), fty)
+          }
           if !g.boxed_mut_vars.contains(vname) && !pe.ssa_vals.contains(vname) && !pe.slots.contains(vname) {
             panic("pir internal error: unbound LField receiver `" + vname + "." + fname + "`")
           }
@@ -2931,6 +2939,7 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)], 
         (LVar(vname, _), TTuple(es)) => {
           match pe.flat_field_vals.get(vname + "." + idx.to_string()) { Some(freg) => return qval(freg, es[idx]); None => () }
           match pe.flat_elem_ptrs.get(vname) { Some(ep) => return qval(qbe_load_heap_slot(g, pir_off_ptr(g, ep, idx * 8), es[idx]), es[idx]); None => () }
+          if pe_is_cold_pod(pe, vname) { return qval(qbe_load_heap_slot(g, pir_off_ptr(g, pe.ssa_vals.get(vname).unwrap_or("0"), idx * 8), es[idx]), es[idx]) }
         }
         _ => ()
       }
@@ -2998,6 +3007,9 @@ fn pir_emit_expr_moving(pe : PirEmit, e : LExpr, min_depth : Int, moved : Array[
               return qval(s, ty)
             }
             None => ()
+          }
+          if pe_is_cold_pod(pe, name) {
+            return qval(qbe_emit_flat_materialize(g, pe.ssa_vals.get(name).unwrap_or("0"), pir_flat_elem_tys(g, subst_ty(ty, g.cur_type_subst)).unwrap_or([]), false), ty)
           }
           if pir_try_move_rc_var(pe, name, ty, min_depth, moved) is Some(reg) { return qval(reg, ty) }
         }
@@ -3773,9 +3785,10 @@ fn pir_emit_citem_args(
           LClosure(ps, rt, caps, body, csp, fty) if arg_noesc =>
             pir_emit_closure_val_sym(pe, ps, rt, caps, body, csp, fty, true).0
           _ =>
-            if allow_noesc && targs.length() == 0 && dicts.length() == 0 && i < 62 && pir_can_stack_alloc_agg(g, ae) &&
+            if allow_noesc && targs.length() == 0 && dicts.length() == 0 && i < 62 &&
+              (pir_can_stack_alloc_agg(g, ae) || (ae is LVar(vn, _) && pe_is_cold_pod(pe, vn))) &&
               ((pir_get_agg_noescape_mask(g, pe.lg, key) >> i.to_int64()) & 1L) != 0L {
-              pir_emit_stack_agg_val(pe, ae, true, call_temps)
+              match ae { LVar(vn, _) => qval(pe.ssa_vals.get(vn).unwrap_or("0"), l_expr_ty(ae)); _ => pir_emit_stack_agg_val(pe, ae, true, call_temps) }
             } else if has_rc_mut_arg && pir_needs_rc(g, spec.param_tys[i]) && pir_aval_needs_mut_pin(pe, ae, args, mut_outs) {
               let ov = pir_emit_expr_owned(pe, ae)
               pir_push_temp(pe, call_temps, ov.reg, ov.ty)
@@ -4148,7 +4161,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
           qbe_pir_flat_set_fields(pe, e0, e0_ty, areg, e1, il, elem, direct, fields, ftys, mv, temps)
         _ => {
           if pir_expr_has_user_eq(g, e2) { qbe_pir_flat_pin_arr(pe, e0, e0_ty, areg, temps) }
-          let vv = pir_emit_expr_borrowed(pe, e2, temps)
+          let vv = match e2 { LVar(vn, vty) if pe_is_cold_pod(pe, vn) => qval(pe.ssa_vals.get(vn).unwrap_or("0"), vty); _ => pir_emit_expr_borrowed(pe, e2, temps) }
           let vl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem))
           let ep = if g.target_wasm && !direct { qbe_emit_wasm_arr_ep(g, areg, il, elem, ftys.length() * 8) } else { qbe_emit_arr_elem_addr(g, pir_emit_container_checked_dp(pe, e0, areg, e1, il), il, ftys.length() * 8) }
           qbe_emit_flat_copy_slots_rc(g, ep, vl, ftys, true, true, areg)
@@ -4235,7 +4248,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
             qbe_emit_flat_push(g, av.reg, ftys, fregs, "")
           }
           _ => {
-            let vv = pir_emit_expr_borrowed(pe, e1, temps)
+            let vv = match e1 { LVar(vn, vty) if pe_is_cold_pod(pe, vn) => qval(pe.ssa_vals.get(vn).unwrap_or("0"), vty); _ => pir_emit_expr_borrowed(pe, e1, temps) }
             qbe_emit_flat_push(g, av.reg, ftys, [], qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem)))
           }
         }
@@ -5449,6 +5462,7 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
       } else if !pe.mut_vars.contains(v) &&
         !pe.mut_param_set.contains(v) &&
         !pe.flat_elem_ptrs.contains(v) &&
+        !pe_is_cold_pod(pe, v) &&
         !pe.ephemeral_borrows.contains(v) &&
         pe.ssa_vals.contains(v) {
         Some(pe.borrow_anchors.get(v).unwrap_or(v))
@@ -6186,7 +6200,7 @@ fn pir_expr_can_defer_rc_inc(pe : PirEmit, e : LExpr, ty : Ty, pat : LPat, root~
       pir_expr_can_defer_rc_inc(pe, t, inner, pat, depth=depth + 1) &&
       pir_expr_can_defer_rc_inc(pe, el, inner, pat, depth=depth + 1)
     LVar(n, _) => {
-      if pe.str_spans.contains(n) || pe.flat_elem_ptrs.contains(n) || g.boxed_mut_vars.contains(n) { return false }
+      if pe.str_spans.contains(n) || pe.flat_elem_ptrs.contains(n) || pe_is_cold_pod(pe, n) || g.boxed_mut_vars.contains(n) { return false }
       match pe.ssa_vals.get(n) {
         Some(r) => r != "0" && !g.immortal_regs.contains(r)
         None => pe.slots.contains(n) || pir_pat_binds_var(pat, n)

@@ -831,7 +831,8 @@ fn pir_agg_var_noescape_in_block(
                   AVal(LVar(an, _)) if an == v => {
                     if !pir_call_arg_is_flat_copy(g, callee, args, ai) {
                       match callee {
-                        CItem(key, targs, dicts) if mut_outs.length() == 0 && targs.length() == 0 && dicts.length() == 0 && ai < 62 =>
+                        CItem(key, targs, dicts) if targs.length() == 0 && dicts.length() == 0 && ai < 62 &&
+                          (mut_outs.length() == 0 || bo_args_pod_mut_only(g, lg, key, args)) =>
                           if self_pi >= 0 && key == self_key && ai == self_pi { () }
                           else if lg.agg_trace is Some(asked) { asked.push(key + "#" + ai.to_string()) }
                           else {
@@ -907,13 +908,13 @@ fn pir_agg_param_body(g : QbeGen, lfn : LFnDef, name : String, ret_copy : Int) -
 /// parameter bitmask for a single same-package or cross-package PIR callee.
 /// Never scans unrelated functions in the package; direct same-slot
 /// self-recursion is proven co-inductively, while swapped/duplicate slots,
-/// mutual-recursion cycles, and chains deeper than 3 conservatively return 0
+/// mutual-recursion cycles, and chains deeper than 6 conservatively return 0
 /// without poisoning the cache.
 fn pir_get_agg_noescape_mask_in(
   g : QbeGen, lg : LG, key : String, depth : Int, visiting : Array[String], incomplete : Array[Bool],
 ) -> Int64 {
   match lg.pir_agg_noescape_cache.get(key) { Some(m) => return m; None => () }
-  if depth > 3 || str_arr_contains(visiting, key) { incomplete[0] = true; return 0L }
+  if depth > 6 || str_arr_contains(visiting, key) { incomplete[0] = true; return 0L }
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, finfo)) => {
       let fd = finfo.decl
@@ -1365,6 +1366,9 @@ fn pir_collect_noescape_local_aggs(
       if !escaped.contains(aname) {
         if out.length() == 0 { out = Map([]) }
         out.set(aname, !escaped.contains(" " + aname)) // `false`: a wide sret buffer narrowed (`qbe_wide_narrow`)
+      } else if bo_cold_esc_pod_ok(g, lg, blk, aname, mut_vars) {
+        if out.length() == 0 { out = Map([]) }
+        out.set(aname, true); out.set("~", true); out.set("~" + aname, true)
       }
       i = i + 1
     }

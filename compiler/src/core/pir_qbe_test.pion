@@ -21168,10 +21168,10 @@ test "pir flat for-in 9-field val struct: long callee, method, mut-local, xpkg, 
     let b = pir_test_extract_fn_ssa(ssa, nm)
     assert_true(b.length() > 0 && !b.contains("$pion_alloc") && !b.contains("alloc8 72"), nm + " must borrow slot directly (0 alloc, 0 stack copy):\n" + b)
   }
-  // Callee forwarding `ev` into a `mut`-arg sub-call RC-pins `ev` via `pir_aval_needs_mut_pin`,
-  // so caller must still heap-box instead of passing a headerless slot pointer.
+  // Callee forwarding `ev` into a pure-scalar `mut`-arg sub-call no longer RC-pins `ev`,
+  // so caller borrows the flat slot directly (0 alloc, 0 stack copy).
   let ml_b = pir_test_extract_fn_ssa(ssa, "$pion_fn_loop_big_mut_local(")
-  assert_true(ml_b.length() > 0 && ml_b.contains("$pion_alloc_uninit(w 72, w 4, l 0)"), "loop_big_mut_local must heap-box:\n" + ml_b)
+  assert_true(ml_b.length() > 0 && !ml_b.contains("$pion_alloc") && !ml_b.contains("alloc8 72"), "loop_big_mut_local must borrow slot directly:\n" + ml_b)
   for nm in ["$pion_fn_loop_big_idx(", "$pion_fn_loop_big_cond(", "$pion_fn_loop_big_push_mut("] {
     let b = pir_test_extract_fn_ssa(ssa, nm)
     let split_wh = b.split("@wh_")
@@ -21208,6 +21208,189 @@ test "pir flat for-in 9-field val struct: long callee, method, mut-local, xpkg, 
   // Wasm32 target emits cleanly for both single-package and cross-package builds.
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   assert_true(emit_wasm_from_ssa(wssa).length() > 8, "wasm32 binary must emit cleanly")
+}
+
+///|
+test "pir flat POD cold-escape materialization, depth-6 noescape chain, and scalar/RC mut guards" {
+  let dep_src =
+    #|pub val struct Ev9 {
+    #|  pub fd : Int64
+    #|  pub gen : UInt64
+    #|  pub rid : UInt64
+    #|  pub tok : UInt64
+    #|  pub r : Bool
+    #|  pub w : Bool
+    #|  pub eof : Bool
+    #|  pub hup : Bool
+    #|  pub flt : Bool
+    #|}
+    #|pub val struct NonPod { pub id : Int64, pub tag : String }
+    #|pub struct MutPod { pub mut x : Int64, pub y : Int64 }
+    #|pub struct Eng { pub mut acc : UInt64, pub mut cold : Option[Ev9], pub mask : UInt64 }
+    #|fn d4(ev : Ev9, mut h : UInt64) -> Bool {
+    #|  h = h ^ ev.gen ^ ev.tok ^ ev.rid ^ ev.fd.to_uint64()
+    #|  if ev.r { h = h ^ 1UL }
+    #|  if ev.w { h = h ^ 2UL }
+    #|  if ev.eof { h = h ^ 4UL }
+    #|  if ev.hup { h = h ^ 8UL }
+    #|  if ev.flt { h = h ^ 16UL }
+    #|  ev.fd > 0L
+    #|}
+    #|fn d3(ev : Ev9, mut h : UInt64) -> Bool { h = h ^ ev.tok; d4(ev, mut h) }
+    #|fn d2(e : Eng, ev : Ev9, mut h : UInt64) -> Bool { h = h ^ e.mask; d3(ev, mut h) }
+    #|fn d1(e : Eng, ev : Ev9, mut h : UInt64) -> Bool { if ev.fd < 0L { return false }; d2(e, ev, mut h) }
+    #|pub fn Eng::hot_dispatch(self : Eng, ev : Ev9) -> Bool {
+    #|  let mut h = self.mask
+    #|  let ok = d1(self, ev, mut h)
+    #|  self.acc = self.acc ^ h
+    #|  ok && ev.r
+    #|}
+    #|pub fn Eng::cold_escape(self : Eng, ev : Ev9) -> Bool {
+    #|  self.acc = self.acc ^ ev.tok
+    #|  self.cold = Some(ev)
+    #|  true
+    #|}
+    #|pub fn ev_cur(rid : UInt64, ev : Ev9) -> Bool {
+    #|  ev.rid == rid && (ev.r || ev.w || ev.fd == 0L || (ev.gen & 0x8000000000000000UL) != 0UL)
+    #|}
+    #|fn rc_mut_sub(ev : Ev9, mut out : Array[Int64]) -> Bool {
+    #|  out.push(ev.fd)
+    #|  ev.r
+    #|}
+    #|pub fn Eng::calls_rc_mut(self : Eng, ev : Ev9, out : Array[Int64]) -> Bool {
+    #|  let mut a = out
+    #|  let ok = rc_mut_sub(ev, mut a)
+    #|  self.acc = self.acc ^ ev.tok
+    #|  ok
+    #|}
+    #|pub fn cold_box_np(np : NonPod, out : Array[Option[NonPod]]) -> Unit { out.push(Some(np)) }
+    #|pub fn cold_box_mp(mp : MutPod, out : Array[Option[MutPod]]) -> Unit { out.push(Some(mp)) }
+    #|pub fn read_np(np : NonPod) -> Int64 { np.id }
+    #|pub fn read_mp(mp : MutPod) -> Int64 { mp.y }
+  let dep_cr = check_source_files_with_imports("evd", ["evd.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  let stub_cr = check_source_files_with_imports("evd", ["evd.pionstub"], [stub], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  assert_eq(sig_xpkg_agg_noescape_mask(stub_cr.tc, "Eng::hot_dispatch"), 2L)
+  assert_eq(sig_xpkg_agg_noescape_mask(stub_cr.tc, "Eng::cold_escape"), 0L)
+  assert_eq(sig_xpkg_agg_noescape_mask(stub_cr.tc, "Eng::calls_rc_mut"), 0L)
+  let app_src =
+    #|import "evd"
+    #|pub struct Host { pub rid : UInt64, pub eng : evd::Eng, pub mut stop : Bool }
+    #|pub fn Host::run_hot_cold(self : Host, evs : Array[evd::Ev9], relay : Array[evd::Ev9]) -> Unit {
+    #|  for ev in evs {
+    #|    if !evd::ev_cur(self.rid, ev) { continue }
+    #|    if ev.gen != 0UL && (ev.gen & 0x8000000000000000UL) == 0UL {
+    #|      if self.eng.hot_dispatch(ev) { continue }
+    #|    }
+    #|    if ev.fd == 0L { self.stop = true; continue }
+    #|    if (ev.gen & 0x8000000000000000UL) != 0UL { relay.push(ev); continue }
+    #|    if ev.flt { let _ = self.eng.cold_escape(ev); continue }
+    #|  }
+    #|}
+    #|pub fn neg_rc_mut(e : evd::Eng, evs : Array[evd::Ev9], out : Array[Int64]) -> Unit {
+    #|  for ev in evs { let _ = e.calls_rc_mut(ev, out) }
+    #|}
+    #|pub fn neg_uncond_esc(e : evd::Eng, evs : Array[evd::Ev9]) -> Unit {
+    #|  let mut i = 0
+    #|  while i < evs.length() {
+    #|    let ev = evs[i]
+    #|    let _ = e.cold_escape(ev)
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn neg_clo_cap(evs : Array[evd::Ev9]) -> () -> UInt64 {
+    #|  for ev in evs {
+    #|    if ev.r { return fn() -> UInt64 { ev.tok } }
+    #|  }
+    #|  fn() -> UInt64 { 0UL }
+    #|}
+    #|pub fn neg_nonpod(nps : Array[evd::NonPod], out : Array[Option[evd::NonPod]]) -> Int64 {
+    #|  let mut s = 0L
+    #|  for np in nps {
+    #|    s = s + evd::read_np(np)
+    #|    if np.id == 0L { evd::cold_box_np(np, out) }
+    #|  }
+    #|  s
+    #|}
+    #|pub fn neg_mutpod(mps : Array[evd::MutPod], out : Array[Option[evd::MutPod]]) -> Int64 {
+    #|  let mut s = 0L
+    #|  for mp in mps {
+    #|    s = s + evd::read_mp(mp)
+    #|    if mp.y == 0L { evd::cold_box_mp(mp, out) }
+    #|  }
+    #|  s
+    #|}
+    #|pub fn neg_ite_esc(evs : Array[evd::Ev9], c : Bool) -> Int64 {
+    #|  let mut s = 0L
+    #|  for ev in evs {
+    #|    let chosen = if c { ev } else { ev }
+    #|    s = s + chosen.fd
+    #|  }
+    #|  s
+    #|}
+    #|pub fn cold_alias_ret(self : Host, evs : Array[evd::Ev9]) -> Option[evd::Ev9] {
+    #|  for ev in evs {
+    #|    if !evd::ev_cur(self.rid, ev) { continue }
+    #|    if ev.flt {
+    #|      let alias = ev
+    #|      return Some(alias)
+    #|    }
+    #|  }
+    #|  None
+    #|}
+    #|pub fn cold_alias_store(self : Host, evs : Array[evd::Ev9]) -> Int64 {
+    #|  for ev in evs {
+    #|    if !evd::ev_cur(self.rid, ev) { continue }
+    #|    if ev.flt {
+    #|      let alias = ev
+    #|      let _ = self.eng.cold_escape(alias)
+    #|      return alias.fd
+    #|    }
+    #|  }
+    #|  0L
+    #|}
+    #|pub fn cold_tup_esc(ts : Array[(Int64, Int64, Int64, Int64)], out : Array[Option[(Int64, Int64, Int64, Int64)]]) -> Int64 {
+    #|  let mut acc = 0L
+    #|  for t in ts {
+    #|    acc = acc + t.0 + t.1
+    #|    if t.2 == 7L { out.push(Some(t)) }
+    #|  }
+    #|  acc
+    #|}
+  let app_cr = check_source_files_with_imports("evapp", ["app.pion"], [app_src], [imported_pkg_new("evd", stub_cr.tc)], true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["evd"], false).ssa
+  let hb = pir_test_extract_fn_ssa(ssa, "$pion_pkg_evapp_m_Host__run_hot_cold(")
+  let hparts = hb.split("@wh_")
+  let hpro = if hparts.length() > 0 { hparts[0] } else { hb }
+  assert_true(hb.length() > 0 && hpro.contains("alloc8 72") && borrow_oi_test_count(hb, "alloc8 72") == 1, "single prologue alloc8 72:\n" + hb)
+  assert_true(borrow_oi_test_count(hb, "$pion_alloc_uninit(w 72, w 4, l 0)") == 1, "exactly one cold heap box:\n" + hb)
+  assert_true(borrow_oi_test_count(hb, "$pion_rc_dec(") == 0 && hb.contains("call $pion_rc_slot_set("), "inlined cold box moves straight into slot with 0 rc_dec:\n" + hb)
+  // Negative checks: RC mut arg keeps heap box, unconditional escape avoids extra stack slot,
+  // closure capture / non-POD / mut-POD do not use cold-escape stack unbox.
+  for nm in ["$pion_pkg_evapp_fn_neg_rc_mut(", "$pion_pkg_evapp_fn_neg_uncond_esc(", "$pion_pkg_evapp_fn_neg_clo_cap(", "$pion_pkg_evapp_fn_neg_ite_esc("] {
+    let b = pir_test_extract_fn_ssa(ssa, nm)
+    assert_true(b.length() > 0 && b.contains("$pion_alloc_uninit(w 72, w 4, l 0)") && !b.contains("alloc8 72"), nm + " must heap-box directly:\n" + b)
+  }
+  let np_b = pir_test_extract_fn_ssa(ssa, "$pion_pkg_evapp_fn_neg_nonpod(")
+  assert_true(np_b.length() > 0 && (np_b.contains("$pion_box2_r(") || np_b.contains("$pion_alloc_uninit(w 16, w 4,")) && !np_b.contains("alloc8 16"), "neg_nonpod must heap-box directly:\n" + np_b)
+  // Cold alias regression: wide `Some(alias)` copies straight into `%__sret` (0 alloc, 0 rc_dec),
+  // and `let alias = ev; self.eng.cold_escape(alias); return alias.fd` MUST own-materialize
+  // a live heap box (no premature `rc_dec` before `alias` is used).
+  let ca_b = pir_test_extract_fn_ssa(ssa, "$pion_pkg_evapp_fn_cold_alias_ret(")
+  assert_true(ca_b.length() > 0 && ca_b.contains("alloc8 72") && ca_b.contains("%__sret") && !ca_b.contains("$pion_alloc") && !ca_b.contains("$pion_rc_dec("), "cold_alias_ret copies straight into sret:\n" + ca_b)
+  let cas_b = pir_test_extract_fn_ssa(ssa, "$pion_pkg_evapp_fn_cold_alias_store(")
+  assert_true(cas_b.length() > 0 && cas_b.contains("alloc8 72") && cas_b.contains("$pion_alloc_uninit(w 72, w 4, l 0)") && !cas_b.contains("$pion_rc_dec("), "cold_alias_store must own-materialize without premature rc_dec:\n" + cas_b)
+  // Pure POD TTuple hot reads + cold escape: single prologue alloc8 32 and cold heap box.
+  let tp_b = pir_test_extract_fn_ssa(ssa, "$pion_pkg_evapp_fn_cold_tup_esc(")
+  let tp_parts = tp_b.split("@wh_")
+  let tp_pro = if tp_parts.length() > 0 { tp_parts[0] } else { tp_b }
+  assert_true(tp_b.length() > 0 && tp_pro.contains("alloc8 32") && borrow_oi_test_count(tp_b, "alloc8 32") == 1 && (tp_b.contains("$pion_box4") || tp_b.contains("$pion_alloc_uninit(w 32, w 4, l 0)")), "cold_tup_esc must stack-unbox and cold-materialize tuple:\n" + tp_b)
+  // Wasm32 target emits cleanly.
+  let wssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["evd"], true).ssa
+  assert_true(emit_wasm_from_ssa(wssa).length() > 8, "wasm32 cold-escape binary must emit cleanly")
 }
 
 ///|
