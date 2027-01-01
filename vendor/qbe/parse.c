@@ -166,7 +166,8 @@ enum {
 	M = 22,
 };
 
-static uchar lexh[1 << (32-M)];
+static uchar lexh[1 << (32-M)], kwlen[1 << (32-M)];
+static uint64_t kwu64[1 << (32-M)];
 static uchar cclass[256];
 static FILE *inf;
 static uchar inbuf[65536];
@@ -229,8 +230,10 @@ lexinit()
 	for (i=0; i<Ntok; ++i)
 		if (kwmap[i]) {
 			h = hash(kwmap[i])*K >> M;
-			assert(lexh[h] == Txxx);
+			assert(lexh[h] == Txxx && strlen(kwmap[i]) <= 8);
 			lexh[h] = i;
+			kwlen[h] = (uchar)strlen(kwmap[i]);
+			memcpy(&kwu64[h], kwmap[i], kwlen[h]);
 		}
 	for (i='a'; i<='z'; ++i)
 		cclass[i] = CC_ID0 | CC_ID;
@@ -449,182 +452,176 @@ getint(int c)
 	return *(int64_t *)&n;
 }
 
+static inline int
+lex_kw(uint32_t h, int len)
+{
+	uint32_t kh = (h * K) >> M;
+	int t = lexh[kh];
+	if (t != Txxx && kwlen[kh] == (size_t)len) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+		uint64_t w;
+		memcpy(&w, tokval.str, 8);
+		if ((len == 8 ? w : (w & ((1ULL << (len * 8)) - 1))) == kwu64[kh]) return t;
+#else
+		if (memcmp(kwmap[t], tokval.str, (size_t)len) == 0) return t;
+#endif
+	}
+	err("unknown keyword %s", tokval.str);
+	return Txxx;
+}
+
+static int
+lex_comment(void)
+{
+	for (;;) {
+		if (incur < inend) {
+			uchar *p = memchr(incur, '\n', (size_t)(inend - incur));
+			if (p) { incur = p + 1; break; }
+			incur = inend;
+		}
+		int c = refill();
+		if (c == '\n' || c == EOF) break;
+	}
+	lnum++;
+	return Tnl;
+}
+
+static int
+lex_str(int t, int c)
+{
+	int i, esc = 0;
+	tokval.str[0] = (char)c;
+	for (i = 1;; i++) {
+		if ((c = nextbyte()) == EOF) err("unterminated string");
+		if (i >= 127) vgrow(&tokval.str, i + 2);
+		tokval.str[i] = (char)c;
+		if (c == '"' && !esc) { tokval.str[i + 1] = 0; tokval.len = (size_t)(i + 1); return t; }
+		esc = (c == '\\' && !esc);
+	}
+}
+
+static int
+lex_ident_tail(int t, int i, uint32_t h, int c)
+{
+	for (;;) {
+		if (c != EOF) {
+			if (!(cclass[(uchar)c] & CC_ID)) break;
+			if (i >= 127) vgrow(&tokval.str, i + 2);
+			tokval.str[i++] = (char)c;
+			h = (uint32_t)(uchar)c + 17u * h;
+		}
+		uchar *p = incur, *e = inend;
+		char *s = tokval.str;
+		while (p < e && (cclass[*p] & CC_ID)) {
+			if (i >= 127) { vgrow(&tokval.str, i + 2); s = tokval.str; }
+			s[i++] = (char)*p;
+			h = (uint32_t)*p++ + 17u * h;
+		}
+		incur = p;
+		if (p < e) { c = EOF; break; }
+		if ((c = refill()) == EOF) break;
+	}
+	tokval.str[i] = 0; tokval.len = (size_t)i; tokval.hash = h; lookbyte = c;
+	return t != Txxx ? t : lex_kw(h, i);
+}
+
+static int
+lex_sd(int prev_c)
+{
+	int fr = parseflt(prev_c == 'd'), c;
+	if (fr > 0) return prev_c == 's' ? Tflts : Tfltd;
+	if (fr < 0) err("invalid floating-point literal");
+	tokval.str[0] = (char)prev_c;
+	c = lookbyte; lookbyte = EOF;
+	return lex_ident_tail(Txxx, 1, (uint32_t)(uchar)prev_c, c);
+}
+
+#define NEXTB(dst) do { \
+	if (p < e) (dst) = *p++; \
+	else { incur = p; (dst) = refill(); p = incur; e = inend; } \
+} while (0)
+
 static int
 lex()
 {
-	int c, i, esc;
-	int t;
+	int c, i, t;
 	uint32_t h;
+	uchar *p = incur, *e = inend;
 
-	c = lookbyte == EOF ? nextbyte() : lookbyte;
-	lookbyte = EOF;
-	if (c == ' ' || c == '\t') {
-		for (;;) {
-			while (incur < inend && (*incur == ' ' || *incur == '\t'))
-				incur++;
-			c = nextbyte();
-			if (c != ' ' && c != '\t')
-				break;
-		}
+	if ((c = lookbyte) != EOF) lookbyte = EOF;
+	else NEXTB(c);
+	while (c == ' ' || c == '\t') {
+		while (p < e && (*p == ' ' || *p == '\t')) p++;
+		NEXTB(c);
 	}
 	t = Txxx;
-	tokval.chr = c;
+	tokval.chr = (char)c;
 	switch (c) {
-	case EOF:
-		return Teof;
-	case ',':
-		return Tcomma;
-	case '(':
-		return Tlparen;
-	case ')':
-		return Trparen;
-	case '{':
-		return Tlbrace;
-	case '}':
-		return Trbrace;
-	case '=':
-		return Teq;
-	case '+':
-		return Tplus;
+	case EOF: incur = p; return Teof;
+	case ',': incur = p; return Tcomma;
+	case '(': incur = p; return Tlparen;
+	case ')': incur = p; return Trparen;
+	case '{': incur = p; return Tlbrace;
+	case '}': incur = p; return Trbrace;
+	case '=': incur = p; return Teq;
+	case '+': incur = p; return Tplus;
+	case '\n': incur = p; lnum++; return Tnl;
+	case '#': incur = p; return lex_comment();
+	case '"': incur = p; return lex_str(Tstr, c);
 	case 's':
-	case 'd':
-		i = nextbyte();
-		if (i != '_') {
-			tokval.str[0] = c;
-			h = (uint32_t)(uchar)c;
-			c = i;
-			i = 1;
-			goto More;
+	case 'd': {
+		int nxt;
+		NEXTB(nxt);
+		if (nxt == '_') { incur = p; return lex_sd(c); }
+		tokval.str[0] = (char)c;
+		h = (uint32_t)(uchar)c;
+		if (nxt != EOF && (cclass[(uchar)nxt] & CC_ID)) {
+			tokval.str[1] = (char)nxt;
+			h = (uint32_t)(uchar)nxt + 17u * h;
+			i = 2;
+			goto MoreFast;
 		}
-		{
-			int prev_c = c;
-			int fr = parseflt(prev_c == 'd');
-			if (fr > 0)
-				return prev_c == 's' ? Tflts : Tfltd;
-			if (fr < 0)
-				err("invalid floating-point literal");
-			tokval.str[0] = prev_c;
-			h = (uint32_t)(uchar)prev_c;
-			i = 1;
-			c = lookbyte;
-			lookbyte = EOF;
-			goto More;
-		}
-	case '%':
-		t = Ttmp;
-		c = nextbyte();
-		goto Alpha;
-	case '@':
-		t = Tlbl;
-		c = nextbyte();
-		goto Alpha;
+		incur = p; lookbyte = nxt;
+		tokval.str[1] = 0; tokval.len = 1; tokval.hash = h;
+		return lex_kw(h, 1);
+	}
+	case '%': t = Ttmp; NEXTB(c); goto Alpha;
+	case '@': t = Tlbl; NEXTB(c); goto Alpha;
+	case ':': t = Ttyp; NEXTB(c); goto Alpha;
 	case '$':
-		t = Tglo;
-		if ((c = nextbyte()) == '"')
-			goto Quoted;
+		t = Tglo; NEXTB(c);
+		if (c == '"') { incur = p; return lex_str(Tglo, c); }
 		goto Alpha;
-	case ':':
-		t = Ttyp;
-		c = nextbyte();
-		goto Alpha;
-	case '#':
-		for (;;) {
-			if (incur < inend) {
-				uchar *p = memchr(incur, '\n', (size_t)(inend - incur));
-				if (p) {
-					incur = p + 1;
-					break;
-				}
-				incur = inend;
-			}
-			c = refill();
-			if (c == '\n' || c == EOF)
-				break;
-		}
-		/* fall through */
-	case '\n':
-		lnum++;
-		return Tnl;
 	}
 	if ((unsigned)(c - '0') < 10u || c == '-') {
-		tokval.num = getint(c);
-		return Tint;
-	}
-	if (c == '"') {
-		t = Tstr;
-	Quoted:
-		tokval.str[0] = c;
-		esc = 0;
-		for (i=1;; i++) {
-			c = nextbyte();
-			if (c == EOF)
-				err("unterminated string");
-			if (i >= 127) /* parse() reserves 128 bytes for every token. */
-				vgrow(&tokval.str, i+2);
-			tokval.str[i] = c;
-			if (c == '"' && !esc) {
-				tokval.str[i+1] = 0;
-				tokval.len = (size_t)(i + 1);
-				return t;
-			}
-			esc = (c == '\\' && !esc);
-		}
+		incur = p; tokval.num = getint(c); return Tint;
 	}
 Alpha:
-	if (c == EOF || !(cclass[(uchar)c] & CC_ID0))
-		err("invalid character %c (%d)", c, c);
-	tokval.str[0] = c;
+	if (c == EOF || !(cclass[(uchar)c] & CC_ID0)) {
+		incur = p; err("invalid character %c (%d)", c, c);
+	}
+	tokval.str[0] = (char)c;
 	h = (uint32_t)(uchar)c;
 	i = 1;
-	goto MoreBuf;
-More:
-	if (c != EOF && (cclass[(uchar)c] & CC_ID)) {
-		if (i >= 127)
-			vgrow(&tokval.str, i+2);
-		tokval.str[i++] = c;
-		h = (uint32_t)(uchar)c + 17u * h;
-	MoreBuf:
-		for (;;) {
-			uchar *p = incur;
-			uchar *e = inend;
-			char *s = tokval.str;
-			while (p < e && (cclass[*p] & CC_ID)) {
-				if (i >= 127) {
-					vgrow(&tokval.str, i+2);
-					s = tokval.str;
-				}
-				s[i++] = (char)*p;
-				h = (uint32_t)*p + 17u * h;
-				p++;
-			}
-			incur = p;
-			if (p < e) {
-				c = EOF;
-				break;
-			}
-			c = refill();
-			if (c == EOF || !(cclass[(uchar)c] & CC_ID))
-				break;
-			if (i >= 127)
-				vgrow(&tokval.str, i+2);
-			tokval.str[i++] = c;
-			h = (uint32_t)(uchar)c + 17u * h;
-		}
+MoreFast: {
+	char *s = tokval.str, *d = s + i;
+	size_t avail = (size_t)(e - p), rem = (size_t)(127 - i);
+	uchar *lim = p + (avail < rem ? avail : rem);
+	while (p < lim && (cclass[*p] & CC_ID)) {
+		uint ch = *p++;
+		*d++ = (char)ch;
+		h = ch + 17u * h;
 	}
-	tokval.str[i] = 0;
-	tokval.len = (size_t)i;
-	tokval.hash = h;
-	lookbyte = c;
-	if (t != Txxx) {
-		return t;
+	i = (int)(d - s);
+	incur = p;
+	if (p < e && !(cclass[*p] & CC_ID)) {
+		s[i] = 0; tokval.len = (size_t)i; tokval.hash = h;
+		return t != Txxx ? t : lex_kw(h, i);
 	}
-	t = lexh[h*K >> M];
-	if (t == Txxx || strcmp(kwmap[t], tokval.str) != 0) {
-		err("unknown keyword %s", tokval.str);
-		return Txxx;
-	}
-	return t;
+	return lex_ident_tail(t, i, h, EOF);
 }
+}
+#undef NEXTB
 
 static int
 peek()
@@ -1366,7 +1363,7 @@ parsefn(Lnk *lnk)
 	curf->mem = vnew(0, sizeof curf->mem[0], PFn);
 	curf->nmem = 0;
 	curf->nblk = nblk;
-	curf->rpo = vnew(nblk, sizeof curf->rpo[0], PFn);
+	curf->rpo = vnew_raw(nblk, sizeof curf->rpo[0]);
 	for (b=curf->start; b; b=b->link)
 		b->dlink = 0; /* was trashed by findblk() */
 	typecheck(curf);

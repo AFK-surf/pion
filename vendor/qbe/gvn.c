@@ -41,10 +41,12 @@ typedef struct GvnEnt GvnEnt;
 struct GvnEnt {
 	Ins *ins;
 	Ins *loc;
+	uint32_t gen;
 };
 
 static GvnEnt *gvntbl;
 static uint gvntbln;
+static uint32_t gvngen;
 
 static int
 gvnmergeok(Fn *fn, Blk *b, Blk *b1)
@@ -67,9 +69,10 @@ gvndup(Fn *fn, Blk *b, Ins *i)
 	idx = ihash(i) & (gvntbln - 1);
 	for (;;) {
 		e = &gvntbl[idx];
-		if (!e->ins) {
+		if (e->gen != gvngen) {
 			e->ins = i;
 			e->loc = 0;
+			e->gen = gvngen;
 			fn->tmp[i->to.val].visit = 1;
 			return 0;
 		}
@@ -627,11 +630,15 @@ gvn(Fn *fn)
 		if (sz > gvn_sc_cap) {
 			gvn_sc_tbl = realloc(gvn_sc_tbl, sz * sizeof gvn_sc_tbl[0]);
 			if (!gvn_sc_tbl) die("gvn, out of memory");
+			memset(gvn_sc_tbl + gvn_sc_cap, 0, (sz - gvn_sc_cap) * sizeof gvn_sc_tbl[0]);
 			gvn_sc_cap = sz;
 		}
 		gvntbln = sz;
 		gvntbl = gvn_sc_tbl;
-		memset(gvntbl, 0, sz * sizeof gvntbl[0]);
+		if (++gvngen == 0) {
+			memset(gvntbl, 0, gvn_sc_cap * sizeof gvntbl[0]);
+			gvngen = 1;
+		}
 	}
 	{
 		int jmp_changed = 0;

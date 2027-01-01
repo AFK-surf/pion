@@ -233,6 +233,17 @@ recompute_nlive(Fn *f, Blk *b, BSet *u, BSet *fp_mask)
 	}
 }
 
+static bits *sc_bpool;
+static size_t sc_bpool_cap;
+
+void
+live_free_scratch(void)
+{
+	free(sc_bpool);
+	sc_bpool = 0;
+	sc_bpool_cap = 0;
+}
+
 /* liveness analysis
  * requires rpo computation
  */
@@ -265,7 +276,18 @@ filllive(Fn *f)
 			die("filllive: bitset pool overflow");
 		pool_words = (size_t)f->nblk * 3 * (size_t)bnt;
 	}
-	bits *bpool = pool_words ? alloc(pool_words * sizeof *bpool) : 0;
+	bits *bpool = 0;
+	if (pool_words) {
+		if (pool_words > sc_bpool_cap) {
+			size_t nc = sc_bpool_cap ? sc_bpool_cap : 1024;
+			while (nc < pool_words) nc *= 2;
+			sc_bpool = realloc(sc_bpool, nc * sizeof *sc_bpool);
+			if (!sc_bpool) die("filllive: out of memory");
+			sc_bpool_cap = nc;
+		}
+		bpool = sc_bpool;
+		memset(bpool, 0, pool_words * sizeof *bpool);
+	}
 	bits *bp = bpool;
 	for (b=f->start; b; b=b->link) {
 		b->in->nt = bnt;

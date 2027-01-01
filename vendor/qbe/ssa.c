@@ -48,40 +48,43 @@ pushuse_phi(Tmp *tmp, Blk *b, Phi *p)
 }
 
 static inline void
-pushuse_ins(Tmp *tmp, Blk *b, Ins *i)
+pushuse_at(Tmp *tmp, int ty, uint bid, Ins *i)
 {
-	Use *u;
-	uint n;
-
-	if (!tmp->use)
-		return;
-	n = tmp->nuse;
-	vgrow(&tmp->use, ++tmp->nuse);
-	u = &tmp->use[n];
-	u->type = UIns;
-	u->bid = b->id;
+	uint n = tmp->nuse;
+	tmp->nuse = n + 1;
+	if (n == ((Vec *)tmp->use - 1)->cap)
+		vgrow_slow(&tmp->use, n + 1);
+	Use *u = &tmp->use[n];
+	u->type = ty;
+	u->bid = bid;
 	u->u.ins = i;
 }
 
-static inline void
-pushuse_jmp(Tmp *tmp, Blk *b)
+static inline Tmp *
+vtmp_at(Tmp *tmp, Ref r)
 {
-	Use *u;
-	uint n;
-
-	if (!tmp->use)
-		return;
-	n = tmp->nuse;
-	vgrow(&tmp->use, ++tmp->nuse);
-	u = &tmp->use[n];
-	u->type = UJmp;
-	u->bid = b->id;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	uint32_t u = ref_bits(r);
+	return ((u & 7u) == 0 && u >= (Tmp0 << 3))
+		? (Tmp *)((char *)tmp + ((size_t)u << 4)) : 0;
+#else
+	return (r.type == RTmp && r.val >= Tmp0) ? &tmp[r.val] : 0;
+#endif
 }
 
-static inline int
-isvtmp(Ref r)
+MAKESURE(tmp_size_128, sizeof(Tmp) == 128);
+static uchar opwidth[NOp];
+
+static void
+init_opwidth(void)
 {
-	return r.type == RTmp && r.val >= Tmp0;
+	int op, x;
+	for (op = 0; op < NOp; op++) {
+		if (isload(op)) opwidth[op] = (uchar)(op == Oload ? WFull : Wsb + (op - Oloadsb));
+		else if (isext(op)) opwidth[op] = (uchar)(Wsb + (op - Oextsb));
+		else if (iscmp(op, &x, &x)) opwidth[op] = (uchar)Wub;
+		else if (isparbh(op)) opwidth[op] = (uchar)(Wsb + (op - Oparsb));
+	}
 }
 
 /* fill usage, width, phi, and class information
@@ -90,13 +93,15 @@ isvtmp(Ref r)
 void
 filluse(Fn *fn)
 {
+	static int ow_init;
 	Blk *b;
 	Phi *p;
 	Ins *i;
-	int t, tp, w, x;
-	uint a;
-	Tmp *tmp;
+	int t, tp, w;
+	uint a, bid;
+	Tmp *tmp, *vt;
 
+	if (!ow_init) { init_opwidth(); ow_init = 1; }
 	tmp = fn->tmp;
 	for (t=Tmp0; t<fn->ntmp; t++) {
 		tmp[t].def = 0;
@@ -107,13 +112,14 @@ filluse(Fn *fn)
 		tmp[t].phi = 0;
 		tmp[t].width = WFull;
 		if (tmp[t].use == 0)
-			tmp[t].use = vnew_raw(0, sizeof(Use));
+			tmp[t].use = vnew_raw(4, sizeof(Use));
 	}
 	for (b=fn->start; b; b=b->link) {
+		bid = b->id;
 		for (p=b->phi; p; p=p->link) {
 			assert(rtype(p->to) == RTmp);
 			tp = p->to.val;
-			tmp[tp].bid = b->id;
+			tmp[tp].bid = bid;
 			tmp[tp].ndef++;
 			tmp[tp].cls = p->cls;
 			tp = phicls(tp, fn->tmp);
@@ -129,33 +135,20 @@ filluse(Fn *fn)
 		for (i=b->ins; i<&b->ins[b->nins]; i++) {
 			if (!req(i->to, R)) {
 				assert(rtype(i->to) == RTmp);
-				w = WFull;
-				if (isload(i->op)) {
-					if (i->op != Oload)
-						w = Wsb + (i->op - Oloadsb);
-				} else if (isext(i->op)) {
-					w = Wsb + (i->op - Oextsb);
-				} else if (iscmp(i->op, &x, &x)) {
-					w = Wub;
-				} else if (isparbh(i->op)) {
-					w = Wsb + (i->op - Oparsb);
-				}
+				w = opwidth[i->op];
 				if ((w == Wsw || w == Wuw) && i->cls == Kw)
 					w = WFull;
 				t = i->to.val;
 				tmp[t].width = w;
 				tmp[t].def = i;
-				tmp[t].bid = b->id;
+				tmp[t].bid = bid;
 				tmp[t].ndef++;
 				tmp[t].cls = i->cls;
 			}
-			if (isvtmp(i->arg[0]))
-				pushuse_ins(&tmp[i->arg[0].val], b, i);
-			if (isvtmp(i->arg[1]))
-				pushuse_ins(&tmp[i->arg[1].val], b, i);
+			if ((vt = vtmp_at(tmp, i->arg[0]))) pushuse_at(vt, UIns, bid, i);
+			if ((vt = vtmp_at(tmp, i->arg[1]))) pushuse_at(vt, UIns, bid, i);
 		}
-		if (isvtmp(b->jmp.arg))
-			pushuse_jmp(&tmp[b->jmp.arg.val], b);
+		if ((vt = vtmp_at(tmp, b->jmp.arg))) pushuse_at(vt, UJmp, bid, 0);
 	}
 }
 
@@ -333,7 +326,7 @@ phiins(Fn *fn, int *ti)
 
 	bsinit(u, fn->nblk);
 	bsinit(defs, fn->nblk);
-	blist = emalloc(fn->nblk * sizeof blist[0]);
+	blist = alloc_raw(fn->nblk * sizeof blist[0]);
 	be = &blist[fn->nblk];
 	nt = fn->ntmp;
 	index = alloc(nt * sizeof *index);
@@ -342,7 +335,7 @@ phiins(Fn *fn, int *ti)
 	for (t=Tmp0; t<nt; t++)
 		if (fn->tmp[t].ndef > 1)
 			cap += fn->tmp[t].ndef;
-	storage = alloc(cap * sizeof *storage);
+	storage = alloc_raw(cap * sizeof *storage);
 	for (t=Tmp0; t<nt; t++)
 		if (fn->tmp[t].ndef > 1) {
 			index[t].blocks = storage;
@@ -436,7 +429,6 @@ phiins(Fn *fn, int *ti)
 			}
 		}
 	}
-	free(blist);
 }
 
 typedef struct Name Name;

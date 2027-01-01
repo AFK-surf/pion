@@ -2540,6 +2540,9 @@ sysv_epilogue(Fn *fn, EF *e)
 	}
 }
 
+static LayoutBlock *sc_layout;
+static uint sc_layout_cap;
+
 void
 amd64_elf_fn(Fn *fn)
 {
@@ -2589,7 +2592,16 @@ amd64_elf_fn(Fn *fn)
 	int exclusive_sec = (fn->lnk.sec == NULL
 		&& (E0.is_coff || E0.cur_text_sec != SEC_TEXT)
 		&& fn_start == 0 && E0.secs[E0.cur_text_sec].nrelocs == 0);
-	LayoutBlock *layout = emalloc((fn->nblk ? fn->nblk : 1) * sizeof *layout);
+	uint lb_need = fn->nblk ? fn->nblk : 1;
+	if (lb_need > sc_layout_cap) {
+		uint nc = sc_layout_cap ? sc_layout_cap : 64;
+		while (nc < lb_need) nc *= 2;
+		sc_layout = realloc(sc_layout, nc * sizeof *sc_layout);
+		if (!sc_layout) die("amd64_elf_fn: out of memory");
+		sc_layout_cap = nc;
+	}
+	LayoutBlock *layout = sc_layout;
+	memset(layout, 0, lb_need * sizeof *layout);
 	uint32_t fn_sym;
 	if (fn->lnk.priv > 0) {
 		fn_sym = sym_priv_get(fn->lnk.priv - 1, fn->name);
@@ -2900,7 +2912,6 @@ amd64_elf_fn(Fn *fn)
 	if (E0.is_coff && e.framed && win_seh)
 		coff_emit_fn_seh(&e, E0.cur_text_sec, fn_start, fn_size);
 
-	free(layout);
 	free(blk_off);
 	free(e.fixups);
 	free(e.jtfixups);
@@ -3354,6 +3365,7 @@ amd64_elf_finish(FILE *outf)
 {
 	ObjSec *osecs;
 	ObjSym *osyms;
+	free(sc_layout); sc_layout = 0; sc_layout_cap = 0;
 	iterstash(emit_stash_cb, 0);
 	x64_pack_obj(&osecs, &osyms, 0);
 	obj_elf_finish(outf, EM_X86_64, SEC_TEXT, 0, R_X86_64_PLT32, UINT32_MAX,
@@ -3368,6 +3380,7 @@ amd64_coff_finish(FILE *outf)
 {
 	ObjSec *osecs;
 	ObjSym *osyms;
+	free(sc_layout); sc_layout = 0; sc_layout_cap = 0;
 	iterstash(emit_stash_cb, 0);
 	if (E0.nsecs == 0)
 		coff_add_sec(".text", IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, 16, 0);

@@ -6,7 +6,7 @@ newblk()
 	static Blk z;
 	Blk *b;
 
-	b = alloc(sizeof *b);
+	b = alloc_raw(sizeof *b);
 	*b = z;
 	b->ins = vnew_raw(0, sizeof b->ins[0]);
 	b->pred = vnew_raw(0, sizeof b->pred[0]);
@@ -220,7 +220,7 @@ addfron(Blk *a, Blk *b)
 		if (a->fron[n] == b)
 			return;
 	if (!a->nfron)
-		a->fron = vnew(++a->nfron, sizeof a->fron[0], PFn);
+		a->fron = vnew_raw(++a->nfron, sizeof a->fron[0]);
 	else
 		vgrow(&a->fron, ++a->nfron);
 	a->fron[a->nfron-1] = b;

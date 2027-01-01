@@ -364,7 +364,7 @@ save_compact_v(BSet *v, int **out_t, int *out_n, bits *out_r)
 	*out_r = v->t[0];
 	*out_n = v_n;
 	if (v_n > 0) {
-		int *arr = alloc((size_t)v_n * sizeof *arr);
+		int *arr = alloc_raw((size_t)v_n * sizeof *arr);
 		memcpy(arr, v_list, (size_t)v_n * sizeof *arr);
 		sort_ints_asc(arr, v_n);
 		*out_t = arr;
@@ -615,14 +615,28 @@ spill(Fn *fn)
 	mask0_w0 = mask[0]->t[0];
 	mask1_w0 = mask[1]->t[0];
 
-	v_list = alloc((size_t)(ntmp ? ntmp : 1) * sizeof *v_list);
-	v_pos = alloc((size_t)(ntmp ? ntmp : 1) * sizeof *v_pos);
+	v_list = alloc_raw((size_t)(ntmp ? ntmp : 1) * sizeof *v_list);
+	v_pos = alloc_raw((size_t)(ntmp ? ntmp : 1) * sizeof *v_pos);
 	memset(v_pos, -1, (size_t)(ntmp ? ntmp : 1) * sizeof *v_pos);
 	v_n = 0;
 	v_tcnt[0] = 0;
 	v_tcnt[1] = 0;
-	fav_mark = alloc((size_t)(ntmp ? ntmp : 1) * sizeof *fav_mark);
-	fav_gen = 0;
+	static uint32_t *sc_fav;
+	static size_t sc_fav_cap;
+	size_t fneed = ntmp ? (size_t)ntmp : 1;
+	if (fneed > sc_fav_cap) {
+		size_t nc = sc_fav_cap ? sc_fav_cap : 256;
+		while (nc < fneed) nc *= 2;
+		sc_fav = realloc(sc_fav, nc * sizeof *sc_fav);
+		if (!sc_fav) die("spill: out of memory");
+		memset(sc_fav + sc_fav_cap, 0, (nc - sc_fav_cap) * sizeof *sc_fav);
+		sc_fav_cap = nc;
+	}
+	if (fav_gen > 0xf0000000u) {
+		memset(sc_fav, 0, sc_fav_cap * sizeof *sc_fav);
+		fav_gen = 0;
+	}
+	fav_mark = sc_fav;
 	nu_pos = 0;   /* allocated on the first eviction that needs it */
 	nu_stamp = 0;
 	nu_gen = 0;

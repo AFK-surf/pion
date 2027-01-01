@@ -536,6 +536,7 @@ void rv64_check_abi(void);
 typedef enum {
 	PHeap, /* free() necessary */
 	PFn, /* discarded after processing the function */
+	PFnRaw, /* PFn vector whose tail is never read zeroed */
 } Pool;
 
 typedef struct Vec Vec;
@@ -642,8 +643,23 @@ iscmp(int op, int *pk, int *pc)
 	return 1;
 }
 void igroup(Blk *, Ins *, Ins **, Ins **);
-void emit(int, int, Ref, Ref, Ref);
-void emiti(Ins);
+static inline void
+emit(int op, int k, Ref to, Ref arg0, Ref arg1)
+{
+	if (curi == insb)
+		die("emit, too many instructions");
+	*--curi = (Ins){
+		.op = op, .cls = k,
+		.to = to, .arg = {arg0, arg1}
+	};
+}
+static inline void
+emiti(Ins i)
+{
+	if (curi == insb)
+		die("emit, too many instructions");
+	*--curi = i;
+}
 void idup(Blk *, Ins *, ulong);
 Ins *icpy(Ins *, Ins *, ulong);
 int cmpop(int);
@@ -653,9 +669,10 @@ int phicls_slow(int, Tmp *);
 static inline int
 phicls(int t, Tmp *tmp)
 {
-	if (!tmp[t].phi)
+	int p = tmp[t].phi;
+	if (!p)
 		return t;
-	return phicls_slow(t, tmp);
+	return tmp[p].phi ? phicls_slow(t, tmp) : p;
 }
 uint phiargn(Phi *, Blk *);
 Ref phiarg(Phi *, Blk *);
@@ -928,6 +945,7 @@ void simpl(Fn *);
 /* live.c */
 void liveon(BSet *, Blk *, Blk *);
 void filllive(Fn *);
+void live_free_scratch(void);
 
 /* spill.c */
 void fillcost(Fn *);
@@ -935,6 +953,7 @@ void spill(Fn *);
 
 /* postopt.c */
 void compact_spill_slots(Fn *);
+void postopt_free_scratch(void);
 void sort_slot_runs(Fn *);
 
 /* rega.c */
