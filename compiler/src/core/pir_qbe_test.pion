@@ -19825,7 +19825,7 @@ test "scalar_leaf_inline_cost_and_neg_lit" {
   }
   let mk_cand = fn(ty : Ty, cost : Int, has_call : Bool) -> PirInlineCand {
     let lfn = LFnDef::{ key: "sc_inl::leaf", pkg: "sc_inl", params: [LParam::{ name: "x", ty: ty, is_mut: false }], ret_ty: TInt, body: empty_blk, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None }
-    PirInlineCand::{ lfn: lfn, body: empty_blk, cost: cost, has_call: has_call, has_loop: false, has_inl_work: false, is_xpkg: false, is_pub: false, trait_leaf: false, table_wrapper: false }
+    PirInlineCand::{ lfn: lfn, body: empty_blk, cost: cost, has_call: has_call, has_loop: false, has_inl_work: false, is_xpkg: false, is_pub: false, trait_leaf: false, table_wrapper: false, res_wrap: 0 }
   }
   assert_true(pir_should_inline_cand(ctx, mk_cand(TInt64, 31, false), 1), "scalar cost 31 in loop")
   assert_true(pir_should_inline_cand(ctx, mk_cand(TInt64, 36, false), 1), "scalar cost 36 in loop")
@@ -20101,7 +20101,7 @@ test "small_leaf_loop_inline_semantics_and_gates" {
     }
   }
   let empty_lfn = LFnDef::{ key: "lci::loop", pkg: "lci", params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None }
-  let loop_cand = PirInlineCand::{ lfn: empty_lfn, body: empty_lfn.body, cost: 48, has_call: false, has_loop: true, has_inl_work: false, is_xpkg: false, is_pub: false, trait_leaf: false, table_wrapper: false }
+  let loop_cand = PirInlineCand::{ lfn: empty_lfn, body: empty_lfn.body, cost: 48, has_call: false, has_loop: true, has_inl_work: false, is_xpkg: false, is_pub: false, trait_leaf: false, table_wrapper: false, res_wrap: 0 }
   assert_true(pir_should_inline_cand(mk_ctx(g, ["caller"]), loop_cand, 1), "release native hot loop must accept loop_cand")
   assert_true(!pir_should_inline_cand(mk_ctx(g, ["caller"]), loop_cand, 0), "cold call site must reject loop_cand")
   assert_true(!pir_should_inline_cand(mk_ctx(g, ["caller", "mid"]), loop_cand, 1), "stack depth > 1 must reject loop_cand")
@@ -20732,4 +20732,121 @@ test "int switch else-block tail value and alias bindings" {
   assert_eq(f_clo_byte(1.to_byte()), 11)
   assert_eq(f_clo_byte(4.to_byte()), 54)
   assert_eq(f_clo_byte(5.to_byte()), 20)
+}
+
+///|
+test "pir_res_opt_wrap: release pass-through inline, forwarded closure, wide sret, Option, RC and negatives" {
+  // 1) Cross-package generic calling private `map_err` with forwarded closure `f`
+  //    on a wide Result[(UInt64, Int), _] must inline in release (0 box2_m, 0 wide_tup2,
+  //    0 map_err call) while staying un-inlined in dev.
+  let dep_src =
+    #|pub enum DepErr { Bad; Msg(String) }
+    #|fn map_dep[T, E](r : Result[T, DepErr], f : (DepErr) -> E) -> Result[T, E] {
+    #|  match r { Ok(v) => Ok(v); Err(e) => Err(f(e)) }
+    #|}
+    #|fn pair_step(n : Int) -> Result[(UInt64, Int), DepErr] {
+    #|  if n < 0 { Err(Msg("neg")) } else { Ok((n.to_int64().to_uint64() + 1UL, n + 2)) }
+    #|}
+    #|pub fn scan_pairs[E](n : Int, map_e : (DepErr) -> E) -> Result[Int, E] {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    let (a, b) = map_dep(pair_step(i), map_e)?
+    #|    acc = acc + a.to_int() + b
+    #|    i = i + 1
+    #|  }
+    #|  Ok(acc)
+    #|}
+    #|fn opt_wrap[T](o : Option[T], fallback : () -> Option[T]) -> Option[T] {
+    #|  match o { Some(v) => Some(v); None => fallback() }
+    #|}
+    #|pub fn use_opt(n : Int) -> Option[Int] {
+    #|  let mut i = 0
+    #|  let mut out : Option[Int] = None
+    #|  while i < n {
+    #|    let cur : Option[Int] = if i == 2 { Some(i) } else { None }
+    #|    out = opt_wrap(cur, fn() { Some(9) })
+    #|    i = i + 1
+    #|  }
+    #|  out
+    #|}
+    #|pub fn wrap_unwrap[T](r : Result[T, DepErr], dflt : T) -> T {
+    #|  match r { Ok(v) => v; Err(_) => dflt }
+    #|}
+    #|pub enum MyRes { Ok(Int); Err(Int) }
+    #|pub fn user_enum_wrap(r : MyRes) -> MyRes {
+    #|  match r { MyRes::Ok(v) => MyRes::Ok(v); MyRes::Err(e) => MyRes::Err(e + 1) }
+    #|}
+    #|pub fn guarded_wrap(r : Result[Int, DepErr], f : (DepErr) -> String) -> Result[Int, String] {
+    #|  match r { Ok(v) if v > 0 => Ok(v); Ok(_) => Err("zero"); Err(e) => Err(f(e)) }
+    #|}
+    #|pub fn big_err_wrap[T](r : Result[T, DepErr]) -> Result[T, String] {
+    #|  match r {
+    #|    Ok(v) => Ok(v)
+    #|    Err(Bad) => Err("bad")
+    #|    Err(Msg("a")) => Err("A")
+    #|    Err(Msg("b")) => Err("B")
+    #|    Err(Msg(m)) => Err(m)
+    #|  }
+    #|}
+  let app_src =
+    #|import "rwdep"
+    #|pub fn run_scan(n : Int) -> Result[Int, String] {
+    #|  rwdep::scan_pairs(n, fn(e) { match e { Bad => "bad"; Msg(m) => "err:" + m } })
+    #|}
+    #|pub fn run_opt(n : Int) -> Option[Int] { rwdep::use_opt(n) }
+  let dep_cr = check_source_files_with_imports("rwdep", ["rwdep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let app_cr = check_source_files_with_imports("rwapp", ["rwapp.pion"], [app_src], [imported_pkg_new("rwdep", dep_cr.tc)], true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let ssa_rel = emit_qbe_package_with_tc_target(app_cr.pkg, app_cr.tc, true, "").ssa
+  let sp_start0 = ssa_rel.index_of("m_scan_pairs__mono_")
+  let sp_start = if sp_start0 >= 0 { sp_start0 } else { ssa_rel.index_of("fn_scan_pairs__mono_") }
+  assert_true(sp_start >= 0, "missing scan_pairs mono in release SSA")
+  let sp_tail = slice_str(ssa_rel, sp_start, ssa_rel.length())
+  let sp_end = sp_tail.index_of("\n}")
+  let sp_ssa = if sp_end >= 0 { slice_str(sp_tail, 0, sp_end) } else { sp_tail }
+  assert_true(!sp_ssa.contains("fn_map_dep"), "map_dep must be inlined in scan_pairs:\n" + sp_ssa)
+  assert_true(!sp_ssa.contains("wide_tup2"), "wide_tup2 must be eliminated in scan_pairs:\n" + sp_ssa)
+  assert_true(!sp_ssa.contains("pion_box2_m"), "pion_box2_m must be eliminated in scan_pairs:\n" + sp_ssa)
+  let ssa_dev = emit_qbe_package_with_tc_target(app_cr.pkg, app_cr.tc, false, "").ssa
+  assert_true(ssa_dev.contains("fn_map_dep"), "dev build must keep generic map_dep un-inlined")
+  let ssa_dep = emit_qbe_package_with_tc_target(dep_cr.pkg, dep_cr.tc, true, "").ssa
+  let uo_start = ssa_dep.index_of("fn_use_opt(")
+  assert_true(uo_start >= 0, "missing fn_use_opt in dep release SSA")
+  let uo_tail = slice_str(ssa_dep, uo_start, ssa_dep.length())
+  let uo_end = uo_tail.index_of("\n}")
+  let uo_ssa = if uo_end >= 0 { slice_str(uo_tail, 0, uo_end) } else { uo_tail }
+  assert_true(!uo_ssa.contains("fn_opt_wrap"), "opt_wrap must be inlined in use_opt:\n" + uo_ssa)
+  // Unit-level predicate checks (positive and negative).
+  let lg = pir_lg_new(dep_cr.tc, true)
+  let lfn_of = fn(nm : String) -> LFnDef {
+    match dep_cr.tc.fns.get(nm) {
+      Some(fi) => match pir_lower_fn_subst(lg, dep_cr.tc, fi.decl, fi, Map([]), "fn:rwdep::" + nm) {
+        Some(lf) => lf
+        None => panic("failed to lower " + nm)
+      }
+      None => panic("missing fn " + nm)
+    }
+  }
+  assert_eq(pir_is_res_opt_wrap(lfn_of("map_dep").body, lfn_of("map_dep").params, lfn_of("map_dep").ret_ty), 2)
+  assert_eq(pir_is_res_opt_wrap(lfn_of("opt_wrap").body, lfn_of("opt_wrap").params, lfn_of("opt_wrap").ret_ty), 2)
+  assert_eq(pir_is_res_opt_wrap(lfn_of("wrap_unwrap").body, lfn_of("wrap_unwrap").params, lfn_of("wrap_unwrap").ret_ty), 2)
+  assert_eq(pir_is_res_opt_wrap(lfn_of("user_enum_wrap").body, lfn_of("user_enum_wrap").params, lfn_of("user_enum_wrap").ret_ty), 0)
+  assert_eq(pir_is_res_opt_wrap(lfn_of("guarded_wrap").body, lfn_of("guarded_wrap").params, lfn_of("guarded_wrap").ret_ty), 0)
+  assert_true(pir_block_cost(lfn_of("big_err_wrap").body) > 24, "big_err_wrap should exceed tight cost cap of 24")
+  // Runtime semantics + forwarded closure call count + RC payload drop order.
+  let log : Array[String] = []
+  let pfx = ["pre", "xxxx"].join("-") + ":"
+  let wrap_rc = fn(r : Result[Array[String], String], f : (String) -> String) -> Result[Array[String], String] {
+    match r { Ok(v) => Ok(v); Err(e) => Err(f(e)) }
+  }
+  let f_err = fn(e : String) -> String { log.push(e); pfx + e }
+  let ok_res = wrap_rc(Ok(["alpha", "beta"]), f_err)
+  assert_true(match ok_res { Ok(a) => a.length() == 2 && a[0] == "alpha" && a[1] == "beta"; Err(_) => false }, "Ok rc payload")
+  assert_eq(log.length(), 0)
+  let err_res = wrap_rc(Err("boom"), f_err)
+  assert_true(match err_res { Ok(_) => false; Err(m) => m == "pre-xxxx:boom" }, "Err closure mapping")
+  assert_eq(log.length(), 1)
+  assert_eq(log[0], "boom")
 }

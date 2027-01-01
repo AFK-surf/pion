@@ -793,6 +793,7 @@ struct PirInlineCand {
   trait_leaf : Bool
   table_wrapper : Bool
   is_pub : Bool
+  res_wrap : Int
 }
 
 ///|
@@ -1103,6 +1104,47 @@ fn pir_ast_single_loop_ok(stmts : Array[Stmt], self_name : String) -> Bool {
   pir_ast_loop_check_stmts(stmts, self_name, false, st) && st[0] == 1
 }
 
+///| Returns arm count (>= 2) when `body` is a pure `Result`/`Option` pass-through
+///| `match` on an immutable param (`Ok(v)`/`Some(v)` returns `Ok(v)`/`Some(v)` or `v`
+///| with zero calls; all calls/error mapping live in cold `Err`/`None` arms), else 0.
+fn pir_is_res_opt_wrap(body : LBlock, params : Array[LParam], ret_ty : Ty) -> Int {
+  if body.stmts.length() != 1 { return 0 }
+  let (sn, sty, arms) = match (body.stmts[0], body.tail) {
+    (LSMatch(LVar(sn, _), sty, arms, dest, _), Some(LVar(rv, _))) if dest.length() > 0 && dest == rv && arms.length() >= 2 && arms.length() <= 6 =>
+      (sn, sty, arms)
+    _ => return 0
+  }
+  let mut p_ok = false
+  for p in params { if p.name == sn && !p.is_mut { p_ok = true; break } }
+  if !p_ok { return 0 }
+  let (ok_enum, ok_tag, cold_tag, ret_ok) = match sty {
+    TResult(_, _) => ("Result", "Ok", "Err", ret_ty is TResult(_, _))
+    TOption(_) => ("Option", "Some", "None", ret_ty is TOption(_))
+    _ => return 0
+  }
+  let mut ok_cnt = 0
+  for arm in arms {
+    match arm.pat {
+      LPCtor(_, vn, subs) if vn == ok_tag => {
+        if ok_cnt != 0 || subs.length() != 1 || arm.body.stmts.length() != 0 { return 0 }
+        let bind = match subs[0] { LPVar(v, _) => v; _ => return 0 }
+        let ok_tail = match arm.body.tail {
+          Some(LVar(rv, _)) => rv == bind
+          Some(LCtor(cen, cv, cargs, _)) if ret_ok && (cen == "" || cen == ok_enum) && cv == ok_tag && cargs.length() == 1 =>
+            match cargs[0] { LVar(rv, _) => rv == bind; _ => false }
+          _ => false
+        }
+        if !ok_tail { return 0 }
+        ok_cnt = 1
+      }
+      LPCtor(_, vn, _) if vn == cold_tag => ()
+      LPWild if ok_cnt == 1 => ()
+      _ => return 0
+    }
+  }
+  if ok_cnt == 1 { arms.length() } else { 0 }
+}
+
 ///|
 fn pir_get_inline_cand_in(
   ctx : PirInlineCtx, key : String, targs : Array[Ty], norm_active : Map[String, Bool],
@@ -1201,7 +1243,7 @@ fn pir_get_inline_cand_in(
         let mut xi = 0
         while xi < cfd.params.length() { xlocals.push(cfd.params[xi].name); xi = xi + 1 }
         let xsaved = xlocals.length()
-        let link_ok = xpkg_stmts_link_safe_ex(XpkgSymView::{ pkg_syms: None, tc: Some(ctc) }, checked_body, xlocals, false)
+        let link_ok = xpkg_stmts_link_safe_ex(XpkgSymView::{ pkg_syms: None, tc: Some(ctc) }, checked_body, xlocals, false, allow_local_call=xg)
         xpkg_locals_pop_to(xlocals, xsaved)
         link_ok && (ctc.consts.length() == 0 || !pir_ast_stmts_has_const(ctc, body_at(cfd), xlocals))
       } else { false }
@@ -1283,6 +1325,9 @@ fn pir_get_inline_cand_in(
                   // Two tiny method calls may expand to two struct constructors.
                   // Charge the full normalized cost against the caller budget.
                   let trait_leaf = !has_loop && bounded && cost0 <= 4 && !has_call && cost <= 20
+                  let res_wrap = if ctx.g.release && !has_loop && !bounded && !is_impl && cost <= 24 {
+                    pir_is_res_opt_wrap(norm_body, clfn.params, clfn.ret_ty)
+                  } else { 0 }
                   let cand_ok = if has_loop {
                     let lbs = [0, 0, -1]
                     let _ = pir_check_single_loop_blk(norm_body, false, lbs)
@@ -1294,7 +1339,7 @@ fn pir_get_inline_cand_in(
                       // Release: a hot-loop body with cold calls (`grow`, see above).
                       (!has_call && cost <= 8) || (xg && cost <= PIR_XG_MAX_COST)
                     } else {
-                      trait_leaf || (!has_call && cost <= 14) || (!bounded && !cfd.is_pub && has_call && cost <= 6)
+                      trait_leaf || (!has_call && cost <= 14) || (!bounded && !cfd.is_pub && has_call && cost <= 6) || (res_wrap > 0 && cost <= 24)
                     }
                   } else {
                     cost <= 36
@@ -1309,6 +1354,7 @@ fn pir_get_inline_cand_in(
                       // `xg` bodies are capped by `PIR_XG_MAX_COST`, not the xpkg loop cap of 24.
                       table_wrapper: xg || is_xpkg && has_call && ctc.xpkg_helpers.length() > 0 &&
                         (cfd.ret_ty is TyName("Option", _, _) || cfd.ret_ty is TyName("Result", _, _)),
+                      res_wrap: res_wrap,
                     })
                   } else { None }
                 }
@@ -1373,6 +1419,7 @@ fn pir_should_inline_cand(ctx : PirInlineCtx, cand : PirInlineCand, loop_depth :
   let cold_budget = if ctx.g.target_wasm { 160 } else { 180 }
   let cold_total = if ctx.g.target_wasm { 320 } else { 420 }
   if ctx.budget_used + cand.cost > cold_budget || total_cost + cand.cost > cold_total { return false }
+  if cand.res_wrap == 2 && cand.cost <= 14 { return true }
   if cand.has_call { return !cand.is_xpkg && !cand.is_pub && cand.cost <= 6 }
   if cand.trait_leaf { return true }
   if cand.is_xpkg || cand.is_pub { cand.cost <= 8 } else { cand.cost <= 14 }

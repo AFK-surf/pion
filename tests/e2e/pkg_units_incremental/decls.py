@@ -356,4 +356,57 @@ if dpw2 != dpc2:
 if dpm2 < 2:
     sys.exit(f"FAIL decls (dp2 array): expected a_blob and z_holder units made (>=2/{dpt2}), got {dpm2}/{dpt2}")
 
-print(f"PASS decls: lib({base_total}u) {', '.join(spared_report)}; dh=ok; tpkg({tt}u) leaf={tm}/{tt} world={tm2}/{tt2} dup={tm3}/{tt3}; dp({dpt1}u) scalar={dpm1}/{dpt1} array={dpm2}/{dpt2}")
+# --- Part 5: modifying Result/Option pass-through wrappers invalidates callers (0 B diff vs cold) ---
+def rw_src(tag):
+    return f"""pub fn wrap_ng_err(e : String) -> String {{ "{tag}:" + e }}
+pub fn wrap_ng(r : Result[Int, String]) -> Result[Int, String] {{
+  match r {{ Ok(v) => Ok(v); Err(e) => Err(wrap_ng_err(e)) }}
+}}
+fn wrap_gen[T](r : Result[T, String]) -> Result[T, String] {{
+  match r {{ Ok(v) => Ok(v); Err(e) => Err("{tag}g:" + e) }}
+}}
+fn wrap_opt[T](o : Option[T], f : () -> Option[T]) -> Option[T] {{
+  match o {{ Some(v) => Some(v); None => f() }}
+}}
+pub fn run_wrap_gen(n : Int) -> Result[Int, String] {{
+  let r : Result[Int, String] = if n < 0 {{ Err("neg") }} else {{ Ok(n) }}
+  wrap_gen(r)
+}}
+pub fn run_wrap_opt(n : Int) -> Option[Int] {{
+  let o : Option[Int] = if n < 0 {{ None }} else {{ Some(n) }}
+  wrap_opt(o, fn() {{ Some({1 if tag == "a" else 2}) }})
+}}
+"""
+
+write("rwlib/pion.toml", '[package]\nname = "rwlib"\nversion = "0.1.0"\n')
+write("rwlib/src/a_wrap.pion", rw_src("a"))
+write("rwlib/src/z_call.pion", """pub fn call_all(n : Int) -> String {
+  let mut i = 0
+  let mut out = ""
+  while i < 2 {
+    let r0 : Result[Int, String] = if n < 0 { Err("e") } else { Ok(n + i) }
+    match wrap_ng(r0) { Ok(v) => out = out + v.to_string(); Err(e) => out = out + e }
+    match run_wrap_gen(n) { Ok(v) => out = out + v.to_string(); Err(e) => out = out + e }
+    match run_wrap_opt(n) { Some(v) => out = out + v.to_string(); None => out = out + "x" }
+    i = i + 1
+  }
+  out
+}
+""")
+for i in range(PADS):
+    write(f"rwlib/src/p{i:02}.pion", f"pub fn p{i:02}(n : Int) -> Int {{ n + {i} }}\n")
+write("rwapp/pion.toml", '[package]\nname = "rwapp"\nversion = "0.1.0"\n[dependencies]\nrwlib = { path = "../rwlib" }\n')
+write("rwapp/src/main.pion", 'import "rwlib"\nfn main(w : World) -> Unit { io_println(w, rwlib::call_all(-1) + "|" + rwlib::call_all(3) + "|" + rwlib::p00(0).to_string()) }\n')
+rw_d0, rw_o0, _, rw_t0 = run_build("rwapp", "warm_rw", "rw_w0")
+rw_cd0, rw_co0, _, _ = run_build("rwapp", "cold_rw0", "rw_c0", jobs=1)
+if rw_t0 < 4 or rw_o0.strip() != "a:eag:neg1a:eag:neg1|333433|0" or rw_d0 != rw_cd0:
+    sys.exit(f"FAIL decls (rw0): out={rw_o0!r} total={rw_t0} bytes_eq={rw_d0 == rw_cd0}")
+write("rwlib/src/a_wrap.pion", rw_src("b"))
+rw_d1, rw_o1, rw_m1, rw_t1 = run_build("rwapp", "warm_rw", "rw_w1")
+rw_cd1, rw_co1, _, _ = run_build("rwapp", "cold_rw1", "rw_c1", jobs=1)
+if rw_o1.strip() != "b:ebg:neg2b:ebg:neg2|333433|0" or rw_d1 != rw_cd1:
+    sys.exit(f"FAIL decls (rw1): out={rw_o1!r} bytes_eq={rw_d1 == rw_cd1}")
+if rw_m1 < 2:
+    sys.exit(f"FAIL decls (rw1): expected a_wrap and z_call units re-emitted (>=2/{rw_t1}), got {rw_m1}/{rw_t1}")
+
+print(f"PASS decls: lib({base_total}u) {', '.join(spared_report)}; dh=ok; tpkg({tt}u) leaf={tm}/{tt} world={tm2}/{tt2} dup={tm3}/{tt3}; dp({dpt1}u) scalar={dpm1}/{dpt1} array={dpm2}/{dpt2}; rw({rw_t1}u) edit={rw_m1}/{rw_t1} out={rw_o1.strip()}")
