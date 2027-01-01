@@ -13,42 +13,16 @@
 /// What there is to do is taken from one list, whose steps are counted (`steps`).
 
 ///|
-/// A function value: the unit `a`, seen from the variables of `b`.
-let IV_FN : Int = 0
-
-///|
-/// The object that the operation `a` makes in `b`, for each kind of `IR_NEW`: of a type that every package knows, of a
-/// struct of this one, which no other can look into, of one of another package.
-let IV_ANYONES : Int = 1
-
-///|
-let IV_OWN : Int = 2
-
-///|
-let IV_THEIRS : Int = 3
-
-///|
-/// What another package has given: anything that is in the store `a`, or something that holds it.
-let IV_THING : Int = 4
-
-///|
-/// This package takes the field `b` of what is in the store `a`, all fields if it is -1. This and the next are uses of a
-/// variable beside those that are operations.
-let IU_TAKE : Int = 20
-
-///|
-/// This package puts something of the store `a` in the field `b` of what is in there.
-let IU_LEAVE : Int = 21
-
-///|
-/// The frame `a` gives it to another package, which calls it, or only may if `b` is 1.
-let IU_GIVE : Int = 22
-
-///|
-/// How much is done before it is given up: where all callers share a frame, and where each has its own.
+/// Value kinds, extra use tags (beside operation tags), and step caps for shared vs per-caller frames.
+let IV_FN : Int = 0              // A function value: the unit `a`, seen from the variables of `b`.
+let IV_ANYONES : Int = 1         // Object from `IR_NEW`: of a type every package knows.
+let IV_OWN : Int = 2             // Object from `IR_NEW`: of a struct of this package.
+let IV_THEIRS : Int = 3          // Object from `IR_NEW`: of another package.
+let IV_THING : Int = 4           // Anything in store `a`, or something that holds it.
+let IU_TAKE : Int = 20           // Takes field `b` of what is in store `a` (all fields if -1).
+let IU_LEAVE : Int = 21          // Puts something of store `a` in field `b` of what is in there.
+let IU_GIVE : Int = 22           // Frame `a` gives it to another package (may-call if `b == 1`).
 let IF_STEPS_SHARED : Int = 4000000
-
-///|
 let IF_STEPS_APART : Int = 1000000
 
 ///|
@@ -310,7 +284,7 @@ fn flow_lend(w : InitFlow, f : Int, x : Int) -> Unit {
     flow_put(w, y, flow_thing(w, x))
     if row.muts[u][i] { flow_edge(w, y, x) }
   }
-  flow_edge(w, flow_slot(w, f, row.ret[u]), x)
+  flow_edge(w, flow_result(w, f), x)
 }
 
 ///|
@@ -518,7 +492,7 @@ fn flow_call(w : InitFlow, from : Int, at : Int, v : Int, sure : Bool, args : In
     flow_edge(w, y, z)
     if row.muts[u][i] { flow_edge(w, z, y) }
   }
-  flow_edge(w, flow_slot(w, f, row.ret[u]), x)
+  flow_edge(w, flow_result(w, f), x)
 }
 
 ///|
@@ -528,16 +502,18 @@ fn flow_apply(w : InitFlow, u : Int, given : Int) -> Unit {
   let v = flow_now(w, given)
   let kind = w.v_kind[v]
   let object = kind > IV_FN && kind < IV_THING
-  if what == IR_LOAD {
+  if object && (what == IR_INSIDE || what == IR_SPREAD || what == IR_LOAD && b == IR_ALL && kind != IV_OWN) {
+    flow_follow(w, v, u)
+  } else if what == IR_LOAD {
     // `a` gets the field `b`.
-    if kind == IV_THING { flow_put(w, a, v); if b != IR_ALL { flow_within(w, w.v_a[v], IU_TAKE, b) } } else if object {
-      if b != IR_ALL { flow_load(w, v, b, a) } else if kind != IV_OWN { flow_follow(w, v, u) }
+    if kind == IV_THING { flow_put(w, a, v); if b != IR_ALL { flow_within(w, w.v_a[v], IU_TAKE, b) } } else if object && b != IR_ALL {
+      flow_load(w, v, b, a)
     }
   } else if what == IR_STORE {
     if object { flow_save(w, v, b, a) } else if kind == IV_THING { flow_edge(w, a, w.v_a[v]); flow_within(w, w.v_a[v], IU_LEAVE, b) }
   } else if what == IR_SPREAD {
     // `a` is the new object. One of another package may have any field.
-    if object { flow_follow(w, v, u) } else if kind == IV_THING { flow_follow(w, a, flow_use_new(w, IR_FOREIGN, w.v_a[v], b, c)); flow_within(w, w.v_a[v], IU_TAKE, -1) }
+    if kind == IV_THING { flow_follow(w, a, flow_use_new(w, IR_FOREIGN, w.v_a[v], b, c)); flow_within(w, w.v_a[v], IU_TAKE, -1) }
   } else if what == IR_VALUE || what == IR_MAY {
     // The frame `a` calls it in its operation `b`; the result goes to `c`.
     let r = w.unit_row[w.f_unit[a]]
@@ -550,8 +526,6 @@ fn flow_apply(w : InitFlow, u : Int, given : Int) -> Unit {
       flow_may(w, a, w.v_a[v])
       flow_put(w, c, v)
     }
-  } else if what == IR_INSIDE {
-    if object { flow_follow(w, v, u) }
   } else if what == IU_TAKE {
     if b < 0 { flow_follow(w, v, u) } else if flow_fits(w, v, b) { flow_edge(w, flow_field(w, v, b), a) }
   } else if what == IU_LEAVE {
@@ -563,7 +537,7 @@ fn flow_apply(w : InitFlow, u : Int, given : Int) -> Unit {
       // It may call what that gives back, too.
       let r = w.unit_row[w.v_a[v]]
       let (row, u) = (w.rows[r], w.v_a[v] - w.first[r])
-      flow_give_back(w, a, flow_slot(w, f, row.ret[u]))
+      flow_give_back(w, a, flow_result(w, f))
       for i, p in row.params[u] { if row.muts[u][i] { flow_give_back(w, a, flow_slot(w, f, p)) } }
     } else if kind == IV_THING {
       flow_may(w, a, w.v_a[v])
@@ -615,21 +589,16 @@ fn flow_run(w : InitFlow, f : Int) -> Unit {
   for i in 0..<(ops.length() / 4) {
     let (what, x, a, b) = (ops[i * 4], flow_slot(w, f, ops[i * 4 + 1]), ops[i * 4 + 2], ops[i * 4 + 3])
     w.steps = w.steps + 1
-    if what == IR_COPY {
-      flow_edge(w, flow_slot(w, f, a), x)
-    } else if what == IR_LOAD {
-      flow_use(w, flow_slot(w, f, a), IR_LOAD, x, b, 0)
-    } else if what == IR_STORE {
-      flow_use(w, x, IR_STORE, flow_slot(w, f, a), b, 0)
-    } else if what == IR_NEW {
-      flow_put(w, x, flow_object(w, ops, i, f))
-    } else if what == IR_SPREAD {
+    if what == IR_COPY { flow_edge(w, flow_slot(w, f, a), x) }
+    else if what == IR_LOAD { flow_use(w, flow_slot(w, f, a), IR_LOAD, x, b, 0) }
+    else if what == IR_STORE { flow_use(w, x, IR_STORE, flow_slot(w, f, a), b, 0) }
+    else if what == IR_NEW { flow_put(w, x, flow_object(w, ops, i, f)) }
+    else if what == IR_SPREAD {
       let mut made = i - 1
       while ops[made * 4] != IR_NEW || ops[made * 4 + 1] != ops[i * 4 + 1] { made = made - 1 }
       flow_use(w, flow_slot(w, f, a), IR_SPREAD, flow_object(w, ops, made, f), b, r)
-    } else if what == IR_CLOSURE {
-      flow_put(w, x, flow_value(w, IV_FN, w.first[r] + a, f))
-    } else if what == IR_GET {
+    } else if what == IR_CLOSURE { flow_put(w, x, flow_value(w, IV_FN, w.first[r] + a, f)) }
+    else if what == IR_GET {
       let name = w.pk.names[a]
       if w.pk.const_at.get(name) is Some(k) {
         w.f_reads[f].push(k)
@@ -641,15 +610,11 @@ fn flow_run(w : InitFlow, f : Int) -> Unit {
         flow_edge(w, flow_result(w, w.tl_frame[k]), x)
       }
     } else if what == IR_PUT {
-      let name = w.pk.names[a]
-      if w.pk.const_at.get(name) is Some(k) { flow_edge(w, flow_slot(w, f, b), flow_const_var(w, k)) }
-    } else if what == IR_FN {
-      flow_put(w, x, flow_fn(w, a))
-    } else if what == IR_CALL {
-      flow_call(w, f, i, flow_fn(w, a), true, b, x)
-    } else if what == IR_VALUE || what == IR_MAY {
-      flow_use(w, flow_slot(w, f, a), what, f, i, x)
-    } else if what == IR_UNKNOWN {
+      if w.pk.const_at.get(w.pk.names[a]) is Some(k) { flow_edge(w, flow_slot(w, f, b), flow_const_var(w, k)) }
+    } else if what == IR_FN { flow_put(w, x, flow_fn(w, a)) }
+    else if what == IR_CALL { flow_call(w, f, i, flow_fn(w, a), true, b, x) }
+    else if what == IR_VALUE || what == IR_MAY { flow_use(w, flow_slot(w, f, a), what, f, i, x) }
+    else if what == IR_UNKNOWN {
       let s = flow_store(w)
       for j in 1..=lists[b] { flow_give(w, f, flow_slot(w, f, lists[b + j]), s, a) }
       if x >= 0 { flow_put(w, x, flow_thing(w, s)) }
