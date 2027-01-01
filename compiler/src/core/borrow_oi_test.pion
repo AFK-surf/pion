@@ -2739,3 +2739,85 @@ test "PIR: fresh local array dyn-call borrow and header hoisting" {
     }
   }
 }
+
+///|
+test "borrow_oi: zero-alloc builtin dispatch parity across edge cases and namespaces" {
+  let cr = check_source_files_full("bo_disp", ["bo_disp.pion"], ["pub fn id(x : Int) -> Int { x }"])
+  let g = qbe_new(cr.tc, false, false)
+  let ref_nc = fn(b : String) -> Bool {
+    let (ns, m) = builtin_split_ns_m(b)
+    if ns == "" {
+      if m == "Cast" { return true }
+    } else if ba_in("String|StrView|StringBuilder|ImmBytes|BytesView|ImmBytesView|Bool|Char|Double|Float|I32|I64|U32|U64|U8|I8|Math|", ns) ||
+    (ns == "Bytes" && m != "take_imm") ||
+    (ns == "Dyn" && starts_with_str(m, "box:")) ||
+    (ns == "Ptr" && m == "addr") ||
+    (ns == "RtPrim" && (starts_with_str(m, "simd_find_") ||
+      ba_in("simd_crc32_ieee_bytes|simd_crc32_ieee_imm_bytes|simd_crc32c_bytes|simd_crc32c_imm_bytes|simd_mismatch_bytes|simd_cmp_bytes|simd_count_chars_bytes|simd_count_ones_u64|simd_teddy_find1_bytes|simd_teddy_find2_bytes|", m))) {
+      return true
+    }
+    pir_is_data_ptr_builtin(b)
+  }
+  let ref_kind = fn(b : String) -> Int {
+    let (ns, m0) = builtin_split_ns_m(b)
+    if ns == "" { return 0 }
+    if ns == "Dyn" { return if starts_with_str(m0, "call:") { 16 } else { 0 } }
+    if pir_is_data_ptr_builtin(b) { return 0 }
+    let m = borrow_oi_after_dot(m0)
+    let is_arr = ns == "Array"
+    let is_farr = ns == "FixedArray"
+    let mut bits = 0
+    if is_arr {
+      if ba_in("new|with_capacity|make|copy|", m) { bits = 1 }
+      else if ba_in("get|length|is_empty|push|insert|extend|swap|reverse|sort|set|pop|remove|clear|truncate|contains|index_of|", m) { bits = 2 }
+    } else if is_farr {
+      if ba_in("make|copy|from_array|", m) { bits = 1 }
+      else if ba_in("get|length|set|reverse|fill|swap|contains|index_of|", m) { bits = 2 }
+    }
+    let ro_arr = ((builtin_attr_flags(b) & BA_RO_ARR) != 0) ||
+    ((is_arr || is_farr || ns == "ImmArray") && (m == "contains" || m == "index_of"))
+    if ro_arr { bits = bits | 4 }
+    if !starts_with_str(m, "take") && (
+      (ro_arr && m != "make") || ref_nc(b) ||
+      (ns == "Map" && m == "get") ||
+      (ns == "Option" && (m == "is_some" || m == "is_none")) ||
+      (ns == "Res" && (m == "is_ok" || m == "is_err"))
+    ) { bits = bits | 8 }
+    bits
+  }
+  let cases = [
+    "", "Pion", "Pion.", "Pion..", "Pion..Cast", "Pion.Cast", "Pion.NotCast",
+    "Pion.BlackBox", "Pion.DebugAssert", "Pion.Panic", "Pion.Sha256Hex",
+    "Pion.PhysicalEqual", "Pion.Bench.mark", "Other.Array.new", "Pion.Unknown.fn",
+    "Pion.Array.new", "Pion.Array.with_capacity", "Pion.Array.make", "Pion.Array.copy",
+    "Pion.Array.get", "Pion.Array.set", "Pion.Array.push", "Pion.Array.pop",
+    "Pion.Array.contains", "Pion.Array.index_of", "Pion.Array.take_imm", "Pion.Array.sub.get",
+    "Pion.FixedArray.make", "Pion.FixedArray.from_array", "Pion.FixedArray.fill",
+    "Pion.FixedArray.set", "Pion.FixedArray.contains", "Pion.ImmArray.index_of",
+    "Pion.Bytes.length", "Pion.Bytes.take_imm", "Pion.ImmBytes.length",
+    "Pion.BytesView.length", "Pion.ImmBytesView.length",
+    "Pion.String.length", "Pion.StrView.length", "Pion.StringBuilder.write_string",
+    "Pion.Bool.not", "Pion.Char.to_int", "Pion.Double.abs", "Pion.Float.abs",
+    "Pion.I32.abs", "Pion.I64.abs", "Pion.I8.abs", "Pion.U32.abs", "Pion.U64.abs", "Pion.U8.abs",
+    "Pion.Math.sin", "Pion.Dyn.call:f", "Pion.Dyn.box:f", "Pion.Dyn.other",
+    "Pion.Ptr.addr", "Pion.Ptr.other", "Pion.Map.get", "Pion.Map.set", "Pion.Map.clear",
+    "Pion.Map.contains", "Pion.Map.keys", "Pion.Option.is_some", "Pion.Option.is_none",
+    "Pion.Option.unwrap", "Pion.Option.other", "Pion.Res.is_ok", "Pion.Res.is_err",
+    "Pion.Res.unwrap_or", "Pion.Res.other",
+    "Pion.RtPrim.simd_find_str", "Pion.RtPrim.simd_crc32_ieee_bytes",
+    "Pion.RtPrim.simd_crc32c_imm_bytes", "Pion.RtPrim.simd_teddy_find2_bytes",
+    "Pion.RtPrim.other",
+  ]
+  for b in cases {
+    assert_true(bo_non_container_builtin(b) == ref_nc(b), "bo_non_container_builtin: " + b)
+    assert_true(borrow_oi_fresh_arr_builtin_kind(b) == ref_kind(b), "borrow_oi_fresh_arr_builtin_kind: " + b)
+    let got_eff : Array[String] = []
+    let args : Array[LExpr] = if starts_with_str(b, "Pion.Map.") { [LVar("m", TMap(TString, TInt))] } else if starts_with_str(b, "Pion.Array.") { [LVar("a", TArray(TInt))] } else { [] }
+    borrow_oi_builtin_eff(g, b, args, got_eff, None)
+    if b == "Pion.Array.new" || b == "Pion.PhysicalEqual" || b == "Pion.BlackBox" || b == "Pion.String.length" || b == "Pion.Map.get" || b == "Pion.Option.is_none" || b == "Pion.Res.is_err" {
+      assert_true(got_eff.length() == 0, "expected pure eff for " + b)
+    } else if b == "Pion.Array.take_imm" || b == "Pion.Bytes.take_imm" || b == "Other.Array.new" || b == "Pion.Option.other" || b == "Pion.Res.other" {
+      assert_true(borrow_oi_is_top(got_eff), "expected top eff for " + b)
+    }
+  }
+}

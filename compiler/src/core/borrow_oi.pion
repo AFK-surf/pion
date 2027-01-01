@@ -247,30 +247,51 @@ fn borrow_oi_fresh_mark_non_var(ctx : BorrowOiFreshCtx, e : LExpr, depth : Int) 
 }
 
 ///|
+fn bo_after_dot_idx(b : String, lo : Int, hi : Int) -> Int {
+  let mut i = hi - 1
+  while i >= lo {
+    if b.code_unit_at(i) == 46 { return i + 1 }
+    i = i - 1
+  }
+  lo
+}
+
+fn bo_slice_starts(s : String, lo : Int, hi : Int, pfx : String) -> Bool {
+  let n = pfx.length()
+  if hi - lo < n { return false }
+  for i in 0..<n { if s.code_unit_at(lo + i) != pfx.code_unit_at(i) { return false } }
+  true
+}
+
 fn borrow_oi_fresh_arr_builtin_kind(b : String) -> Int {
-  let (ns, m0) = builtin_split_ns_m(b)
-  if ns == "" { return 0 }
-  if ns == "Dyn" { return if starts_with_str(m0, "call:") { 16 } else { 0 } }
+  let n = b.length()
+  if !starts_with_str(b, BA_PFX) { return 0 }
+  let dot = ba_dot(b)
+  if dot == n || dot == 5 { return 0 }
+  let m0_lo = dot + 1
+  if ba_slice_eq(b, 5, dot, "Dyn") {
+    return if bo_slice_starts(b, m0_lo, n, "call:") { 16 } else { 0 }
+  }
   if pir_is_data_ptr_builtin(b) { return 0 }
-  let m = borrow_oi_after_dot(m0)
-  let is_arr = ns == "Array"
-  let is_farr = ns == "FixedArray"
+  let m_lo = bo_after_dot_idx(b, m0_lo, n)
+  let is_arr = ba_slice_eq(b, 5, dot, "Array")
+  let is_farr = !is_arr && ba_slice_eq(b, 5, dot, "FixedArray")
   let mut bits = 0
   if is_arr {
-    if ba_in("new|with_capacity|make|copy|", m) { bits = 1 }
-    else if ba_in("get|length|is_empty|push|insert|extend|swap|reverse|sort|set|pop|remove|clear|truncate|contains|index_of|", m) { bits = 2 }
+    if ba_find_slice("copy|make|new|with_capacity|", b, m_lo, n, 124) >= 0 { bits = 1 }
+    else if ba_find_slice("clear|contains|extend|get|index_of|insert|is_empty|length|pop|push|remove|reverse|set|sort|swap|truncate|", b, m_lo, n, 124) >= 0 { bits = 2 }
   } else if is_farr {
-    if ba_in("make|copy|from_array|", m) { bits = 1 }
-    else if ba_in("get|length|set|reverse|fill|swap|contains|index_of|", m) { bits = 2 }
+    if ba_find_slice("copy|from_array|make|", b, m_lo, n, 124) >= 0 { bits = 1 }
+    else if ba_find_slice("contains|fill|get|index_of|length|reverse|set|swap|", b, m_lo, n, 124) >= 0 { bits = 2 }
   }
   let ro_arr = ((builtin_attr_flags(b) & BA_RO_ARR) != 0) ||
-    ((is_arr || is_farr || ns == "ImmArray") && (m == "contains" || m == "index_of"))
+  ((is_arr || is_farr || ba_slice_eq(b, 5, dot, "ImmArray")) && (ba_slice_eq(b, m_lo, n, "contains") || ba_slice_eq(b, m_lo, n, "index_of")))
   if ro_arr { bits = bits | 4 }
-  if !starts_with_str(m, "take") && (
-    (ro_arr && m != "make") || bo_non_container_builtin(b) ||
-    (ns == "Map" && m == "get") ||
-    (ns == "Option" && (m == "is_some" || m == "is_none")) ||
-    (ns == "Res" && (m == "is_ok" || m == "is_err"))
+  if !bo_slice_starts(b, m_lo, n, "take") && (
+    (ro_arr && !ba_slice_eq(b, m_lo, n, "make")) || bo_non_container_at(b, dot, n) ||
+    (ba_slice_eq(b, 5, dot, "Map") && ba_slice_eq(b, m_lo, n, "get")) ||
+    (ba_slice_eq(b, 5, dot, "Option") && (ba_slice_eq(b, m_lo, n, "is_some") || ba_slice_eq(b, m_lo, n, "is_none"))) ||
+    (ba_slice_eq(b, 5, dot, "Res") && (ba_slice_eq(b, m_lo, n, "is_ok") || ba_slice_eq(b, m_lo, n, "is_err")))
   ) { bits = bits | 8 }
   bits
 }
@@ -565,19 +586,38 @@ fn bo_fresh_arr_stmts_ok(
 ///|
 /// Common builtins that do not invalidate array-element or field borrows.
 /// Both callers separately handle containers, callbacks and `take*` operations.
-fn bo_non_container_builtin(bname : String) -> Bool {
-  let (ns, m) = builtin_split_ns_m(bname)
-  if ns == "" {
-    if m == "Cast" { return true }
-  } else if ba_in("String|StrView|StringBuilder|ImmBytes|BytesView|ImmBytesView|Bool|Char|Double|Float|I32|I64|U32|U64|U8|I8|Math|", ns) ||
-    (ns == "Bytes" && m != "take_imm") ||
-    (ns == "Dyn" && starts_with_str(m, "box:")) ||
-    (ns == "Ptr" && m == "addr") ||
-    (ns == "RtPrim" && (starts_with_str(m, "simd_find_") ||
-      ba_in("simd_crc32_ieee_bytes|simd_crc32_ieee_imm_bytes|simd_crc32c_bytes|simd_crc32c_imm_bytes|simd_mismatch_bytes|simd_cmp_bytes|simd_count_chars_bytes|simd_count_ones_u64|simd_teddy_find1_bytes|simd_teddy_find2_bytes|", m))) {
-    return true
+fn bo_non_container_at(bname : String, dot : Int, n : Int) -> Bool {
+  if dot == n {
+    if ba_slice_eq(bname, 5, n, "Cast") { return true }
+  } else if dot > 5 {
+    let m_lo = dot + 1
+    let ns_hit = match bname.code_unit_at(5) {
+      66 => ba_slice_eq(bname, 5, dot, "Bool") || ba_slice_eq(bname, 5, dot, "BytesView")
+      67 => ba_slice_eq(bname, 5, dot, "Char")
+      68 => ba_slice_eq(bname, 5, dot, "Double")
+      70 => ba_slice_eq(bname, 5, dot, "Float")
+      73 => ba_slice_eq(bname, 5, dot, "I32") || ba_slice_eq(bname, 5, dot, "I64") || ba_slice_eq(bname, 5, dot, "I8") || ba_slice_eq(bname, 5, dot, "ImmBytes") || ba_slice_eq(bname, 5, dot, "ImmBytesView")
+      77 => ba_slice_eq(bname, 5, dot, "Math")
+      83 => ba_slice_eq(bname, 5, dot, "String") || ba_slice_eq(bname, 5, dot, "StrView") || ba_slice_eq(bname, 5, dot, "StringBuilder")
+      85 => ba_slice_eq(bname, 5, dot, "U32") || ba_slice_eq(bname, 5, dot, "U64") || ba_slice_eq(bname, 5, dot, "U8")
+      _ => false
+    }
+    if ns_hit ||
+    (ba_slice_eq(bname, 5, dot, "Bytes") && !ba_slice_eq(bname, m_lo, n, "take_imm")) ||
+    (ba_slice_eq(bname, 5, dot, "Dyn") && bo_slice_starts(bname, m_lo, n, "box:")) ||
+    (ba_slice_eq(bname, 5, dot, "Ptr") && ba_slice_eq(bname, m_lo, n, "addr")) ||
+    (ba_slice_eq(bname, 5, dot, "RtPrim") && (bo_slice_starts(bname, m_lo, n, "simd_find_") ||
+      ba_find_slice("simd_cmp_bytes|simd_count_chars_bytes|simd_count_ones_u64|simd_crc32_ieee_bytes|simd_crc32_ieee_imm_bytes|simd_crc32c_bytes|simd_crc32c_imm_bytes|simd_mismatch_bytes|simd_teddy_find1_bytes|simd_teddy_find2_bytes|", bname, m_lo, n, 124) >= 0)) {
+      return true
+    }
   }
   pir_is_data_ptr_builtin(bname)
+}
+
+fn bo_non_container_builtin(bname : String) -> Bool {
+  let n = bname.length()
+  if !starts_with_str(bname, BA_PFX) { return pir_is_data_ptr_builtin(bname) }
+  bo_non_container_at(bname, ba_dot(bname), n)
 }
 
 ///|
@@ -586,17 +626,24 @@ fn borrow_oi_builtin_eff(
   g : QbeGen, b : String, args : Array[LExpr], out : Array[String], fresh_arrs : Option[Map[String, Bool]],
 ) -> Unit {
   if b == "Pion.PhysicalEqual" { return }
-  let (ns, m0) = builtin_split_ns_m(b)
-  let m = borrow_oi_after_dot(m0)
+  let n = b.length()
+  let has_pfx = starts_with_str(b, BA_PFX)
+  let dot = if has_pfx { ba_dot(b) } else { n }
+  let ns_hi = if has_pfx && dot < n && dot > 5 { dot } else { 5 }
+  let m0_lo = if !has_pfx { 0 } else if dot == n { 5 } else if dot == 5 { 0 } else { dot + 1 }
+  let m0_hi = if !has_pfx || dot == 5 { 0 } else { n }
+  let m_lo = bo_after_dot_idx(b, m0_lo, m0_hi)
   // Uniqueness-sensitive `take*` builtins and HOF callbacks fail closed.
-  if borrow_oi_has_fn_arg(args) || starts_with_str(m, "take") {
+  if borrow_oi_has_fn_arg(args) || bo_slice_starts(b, m_lo, m0_hi, "take") {
     borrow_oi_add(out, BORROW_OI_TOP)
     return
   }
   let a0 = if args.length() > 0 { l_expr_ty(args[0]) } else { TUnit }
-  if ns == "Array" || ns == "FixedArray" || ns == "ImmArray" {
-    if ba_in("get|length|is_empty|copy|join|new|with_capacity|make|from_array|to_array|to_imm|", m) { return }
-    if m == "contains" || m == "index_of" {
+  let is_arr = ba_slice_eq(b, 5, ns_hi, "Array")
+  let is_farr = !is_arr && ba_slice_eq(b, 5, ns_hi, "FixedArray")
+  if is_arr || is_farr || ba_slice_eq(b, 5, ns_hi, "ImmArray") {
+    if ba_find_slice("copy|from_array|get|is_empty|join|length|make|new|to_array|to_imm|with_capacity|", b, m_lo, m0_hi, 124) >= 0 { return }
+    if ba_slice_eq(b, m_lo, m0_hi, "contains") || ba_slice_eq(b, m_lo, m0_hi, "index_of") {
       match borrow_oi_elem_ty(a0) {
         Some(t) if !qbe_ty_has_param(t) && !qbe_ty_has_custom_eq_fast(g, t, 0) => ()
         _ => borrow_oi_add(out, BORROW_OI_TOP)
@@ -605,15 +652,15 @@ fn borrow_oi_builtin_eff(
     }
     let e = match borrow_oi_elem_ty(a0) { Some(t) => borrow_oi_tn(g, t); None => "*" }
     let is_fresh_a0 = args.length() > 0 && (match (fresh_arrs, args[0]) { (Some(fm), LVar(v, _)) => fm.contains(v); _ => false })
-    if ba_in("push|insert|extend|swap|reverse|sort|", m) {
+    if ba_find_slice("extend|insert|push|reverse|sort|swap|", b, m_lo, m0_hi, 124) >= 0 {
       if !is_fresh_a0 { borrow_oi_add(out, "G:" + e) }
       return
     }
-    if ba_in("set|pop|remove|clear|truncate|", m) || (m == "fill" && ns == "FixedArray") {
+    if ba_find_slice("clear|pop|remove|set|truncate|", b, m_lo, m0_hi, 124) >= 0 || (ba_slice_eq(b, m_lo, m0_hi, "fill") && is_farr) {
       if !is_fresh_a0 { borrow_oi_add(out, "A:" + e); borrow_oi_add(out, "G:" + e) }
       return
     }
-    if m == "blit_to" {
+    if ba_slice_eq(b, m_lo, m0_hi, "blit_to") {
       let d = if args.length() > 1 {
         match borrow_oi_elem_ty(l_expr_ty(args[1])) { Some(t) => borrow_oi_tn(g, t); None => "*" }
       } else { "*" }
@@ -623,26 +670,26 @@ fn borrow_oi_builtin_eff(
     borrow_oi_add(out, BORROW_OI_TOP)
     return
   }
-  if ns == "Map" {
-    if ba_in("length|is_empty|new|keys|copy|", m) { return }
-    if m == "clear" { borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0)); return }
+  if ba_slice_eq(b, 5, ns_hi, "Map") {
+    if ba_find_slice("copy|is_empty|keys|length|new|", b, m_lo, m0_hi, 124) >= 0 { return }
+    if ba_slice_eq(b, m_lo, m0_hi, "clear") { borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0)); return }
     let key_safe = match a0 { TMap(k, _) => !qbe_ty_has_param(k) && !qbe_ty_has_custom_eq_fast(g, k, 0); _ => false }
     if !key_safe { borrow_oi_add(out, BORROW_OI_TOP); return }
-    if m == "get" || m == "contains" { return }
-    if m == "set" || m == "remove" { borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0)); return }
+    if ba_slice_eq(b, m_lo, m0_hi, "get") || ba_slice_eq(b, m_lo, m0_hi, "contains") { return }
+    if ba_slice_eq(b, m_lo, m0_hi, "set") || ba_slice_eq(b, m_lo, m0_hi, "remove") { borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0)); return }
     borrow_oi_add(out, BORROW_OI_TOP)
     return
   }
-  if ns == "Option" {
-    if !ba_in("is_some|is_none|unwrap|unwrap_or|", m) { borrow_oi_add(out, BORROW_OI_TOP) }
+  if ba_slice_eq(b, 5, ns_hi, "Option") {
+    if ba_find_slice("is_none|is_some|unwrap|unwrap_or|", b, m_lo, m0_hi, 124) < 0 { borrow_oi_add(out, BORROW_OI_TOP) }
     return
   }
-  if ns == "Res" {
-    if !ba_in("is_ok|is_err|unwrap|unwrap_or|", m) { borrow_oi_add(out, BORROW_OI_TOP) }
+  if ba_slice_eq(b, 5, ns_hi, "Res") {
+    if ba_find_slice("is_err|is_ok|unwrap|unwrap_or|", b, m_lo, m0_hi, 124) < 0 { borrow_oi_add(out, BORROW_OI_TOP) }
     return
   }
-  if bo_non_container_builtin(b) || ns == "Bench" ||
-    (ns == "" && ba_in("BlackBox|DebugAssert|Panic|Sha256Hex|", m)) {
+  if (has_pfx && bo_non_container_at(b, dot, n)) || (!has_pfx && pir_is_data_ptr_builtin(b)) || ba_slice_eq(b, 5, ns_hi, "Bench") ||
+  (ns_hi == 5 && ba_find_slice("BlackBox|DebugAssert|Panic|Sha256Hex|", b, m_lo, m0_hi, 124) >= 0) {
     return
   }
   borrow_oi_add(out, BORROW_OI_TOP)

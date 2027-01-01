@@ -7879,7 +7879,8 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
   let mutated_flds : Map[String, Bool] = Map([])
   let scalar_cands : Array[String] = []
   let scalar_flds : Map[String, (String, String, Ty, Ty)] = Map([])
-  pir_loop_scan_block(pe, body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 16, true)
+  let wt : Array[Int] = [16]
+  pir_loop_scan_block(pe, body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 16, true, QHasUserEq(g), WLoopFlds(g, scalar_cands, scalar_flds, used_counts, wt), wt)
   // Prioritize most-frequently indexed containers (e.g. `stack`, `ops`, `args`
   // ahead of cold `frame_pc`) and cap at 3 to avoid x86-64 register spills.
   if used_arrs.length() > 3 { pir_sort_loop_uses(used_arrs, used_counts, "") }
@@ -8880,7 +8881,12 @@ fn pir_emit_loop_stmt(pe : PirEmit, body : LBlock, outer_stmts : Array[LStmt], o
               match cur.tail { Some(te) => if pir_expr_has_user_eq(g, te) { kills = true }; None => () } }; None => () } }
             if kills { w_dom.push(LSCall("", TUnit, CBuiltin("__bce_kill"), [], [], false, EMPTY_SPAN)) }
             let (written, odefs) : (Map[String, Int], Map[String, Int]) = (Map([]), Map([])); pir_count_defs_block(body, written, g.empty_str_bool, false); pir_count_defs_block(LBlock::{ stmts: w_dom, tail: None }, odefs, g.empty_str_bool, false)
-            let o_len = w_dom.length(); for wv in written.keys() { let mut used = odefs.contains(wv); let mut oi = 0; while !used && oi < o_len { if pir_block_mentions_from(w_dom, oi, None, wv, limit=oi + 1) { used = true }; oi = oi + 1 }; if used { w_dom.push(LSAssign(wv, LLit("null", "0", TUnit))) } }
+            let o_len = w_dom.length()
+            if o_len > 0 && written.length() > 0 {
+              let o_used : Map[String, Int] = Map([])
+              pir_collect_block_mentions(w_dom, 0, o_len, None, 0, o_used)
+              for wv in written.keys() { if odefs.contains(wv) || o_used.contains(wv) { w_dom.push(LSAssign(wv, LLit("null", "0", TUnit))) } }
+            }
             w_dom.extend(wm.prefix); let (empty_b, exit_b) = (LBlock::{ stmts: [], tail: None }, LBlock::{ stmts: [LSPanic("", EMPTY_SPAN)], tail: None }); w_dom.push(LSIf(wm.cond, empty_b, exit_b, "", TUnit))
             match wm.extra_cond_blk {
               Some(tb2) => { w_dom.extend(tb2.stmts); match tb2.tail { Some(te) if !pir_expr_has_user_eq(g, te) => w_dom.push(LSIf(te, empty_b, exit_b, "", TUnit)); Some(_) => w_dom.clear(); None => () } }
