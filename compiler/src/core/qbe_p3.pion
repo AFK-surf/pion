@@ -1152,6 +1152,7 @@ fn qbe_probe_expr_ty_with(
         }
       }
       if g.mono_pkg == "" && !g.tc.in_imported_default_arg && !tc_is_imported_pkg_alias(g.tc, qual) {
+        if !has_qual_sep(qual) { pkg_asks_decl(g, "e", qual, match g.tc.enums.get(qual) { Some(e) => e.decl.span.file; None => "" }) }
         if qbe_probe_unit_enum_ty(g.tc.enums, "", qual, mem) is Some(t) {
           return Some(t)
         }
@@ -1335,6 +1336,7 @@ fn qbe_probe_expr_ty_with(
               }
             }
             if g.mono_pkg == "" {
+              pkg_asks_const(g, g.tc.pkg_name, name)
               match g.tc.consts.get(name) {
                 Some(TFn(_, rt)) =>
                   if !ty_has_unresolved(rt) {
@@ -1342,7 +1344,9 @@ fn qbe_probe_expr_ty_with(
                   }
                 _ => ()
               }
-              match g.tc.fns.get(name) {
+              let fhit = g.tc.fns.get(name)
+              pkg_asks_decl(g, "f", name, match fhit { Some(f) if f.decl.type_params.length() == 0 => f.decl.span.file; _ => "" })
+              match fhit {
                 Some(finfo) => qbe_probe_call_ret_ty(g, finfo, args, hints)
                 None => None
               }
@@ -1890,6 +1894,12 @@ fn qbe_mono_pkg_struct_name(g : QbeGen, name : String) -> String {
 /// being monomorphized first) from one inferred from a spread base or the expected
 /// type. Emitting and probing a literal must agree on this name: method symbols
 /// are derived from it.
+fn qbe_has_local_struct(g : QbeGen, name : String) -> Bool {
+  let hit = g.tc.structs.get(name)
+  if !has_qual_sep(name) { pkg_asks_decl(g, "s", name, match hit { Some(x) => x.decl.span.file; None => "" }) }
+  hit is Some(_)
+}
+
 fn qbe_resolve_struct_lit_name(
   g : QbeGen,
   sname : String,
@@ -1900,7 +1910,7 @@ fn qbe_resolve_struct_lit_name(
     let (q_prefix, q_name) = qual_pair(raw)
     return if q_prefix != "" &&
       q_prefix == g.tc.pkg_name &&
-      g.tc.structs.contains(q_name) {
+      qbe_has_local_struct(g, q_name) {
       q_name
     } else {
       raw
@@ -1910,7 +1920,7 @@ fn qbe_resolve_struct_lit_name(
     return sname
   }
   if !has_qual_sep(sname) {
-    return if g.mono_pkg != "" && (explicit_name || !g.tc.structs.contains(sname)) {
+    return if g.mono_pkg != "" && (explicit_name || !qbe_has_local_struct(g, sname)) {
       qbe_mono_pkg_struct_name(g, sname)
     } else {
       sname
@@ -2086,6 +2096,7 @@ pub fn tc_check_init_symbol_conflict(tc : TypeChecker, init_symbol : String) -> 
 /// `--entry-symbol` entry point). Generated private data must not take one of
 /// these names.
 fn qbe_extern_c_syms(g : QbeGen) -> Map[String, Bool] {
+  pkg_asks_decl(g, "X", "", "")
   match g.extern_c_syms {
     Some(m) => return m
     None => ()
@@ -2387,6 +2398,7 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
       if fd.type_params.length() > 0 {
         // Whether there is code at all follows from its body and what it calls.
         pkg_asks_body(pir_get_lg(g), g.tc.pkg_name, fd)
+        pkg_asks_fn_decl(g, g.tc, fd)
         if qbe_fn_uses_map(g, finfo, "") || qbe_fn_has_op_tparams(g, finfo, "") { return }
       }
       let sym = if fd.receiver_type != "" {
@@ -2558,6 +2570,7 @@ fn qbe_emit_impl_method(g : QbeGen, id : ImplDecl, md : FnDecl, out : StringBuil
   let c_trait = canon_trait_name(g.tc, id.trait_name)
   let c_target = canon_target_type_name(g.tc, id.target_type)
   let impl_key = impl_key_of(c_trait, c_target)
+  pkg_asks_decl(g, "i", c_target, "")
   match g.tc.impls.get(impl_key) {
     None => ()
     Some(iinfo) =>
@@ -6787,6 +6800,12 @@ pub fn emit_qbe_test_unit(
   if pkg_unit_void(pir_get_lg(g)) { return void_unit }
   qbe_scan_pkg_decls(g, pkg, tc, const_decls, tl_decls, test_decls, 1, scalars=false)
   let (_, test_syms, world_sig, sym_err) = qbe_prepare_test_syms(g, test_decls)
+  if is_owner { pkg_asks_decl(g, "T", "", "") }
+  else if unit < groups.files.length() {
+    for fi in group {
+      for d in pkg.files[fi].decls { if d is DTest(td) && !td.is_bench { pkg_asks_decl(g, "y", fi.to_string(), ""); break } }
+    }
+  }
   if sym_err != "" {
     qbe_release_pools(g)
     return QbeEmitResult::{ ..void_unit, error_json: sym_err }

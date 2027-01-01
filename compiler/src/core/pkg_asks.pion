@@ -45,6 +45,8 @@ struct PkgJudge {
   bodies : Map[String, String]
   /// `pkg_ask_line` of each question written so far.
   lines : Map[String, String]
+  /// Lazily computed `(world_sig, test_syms_csv_by_file, all_tests_digest)`.
+  mut test_meta : Option[(Bool, Array[String], String)]
 }
 
 ///|
@@ -67,12 +69,18 @@ struct PkgAsks {
   bodies : Array[FnDecl]
   /// Set when the bodies of some files are not checked yet.
   rest : Option[PkgRest]
+  /// Per-key `D` asks captured during `pir_lower_fn_cached`, shared across units.
+  mut fn_decls : Map[String, Array[String]]
+  mut fn_cap : Option[(Array[String], Map[String, Bool])]
 }
-
-///|
 fn pkg_asks_new(home : String, judge : Option[PkgJudge], rest~ : Option[PkgRest] = None) -> PkgAsks {
-  PkgAsks::{
-    judge, home, own: Map([]), own_fns: Map([]), asked: Map([]), order: [], files: Map([]), consts: Map([]), bodies: [], rest,
+  PkgAsks::{ judge, home, own: Map([]), own_fns: Map([]), asked: Map([]), order: [], files: Map([]), consts: Map([]), bodies: [], rest, fn_decls: Map([]), fn_cap: None }
+}
+fn pkg_asks_replay_decls(a : PkgAsks, ds : Array[String]) -> Unit {
+  for entry in ds {
+    let (file, q) = (pkg_req_field(entry, 0), pkg_req_field(entry, 1))
+    if a.fn_cap is Some((cap, seen)) && !seen.contains(q) { seen.set(q, true); cap.push(entry) }
+    if a.judge is None { if !a.files.contains(file) { a.files.set(file, true) } } else if !a.asked.contains(q) { pkg_asks_note(a, q) }
   }
 }
 
@@ -88,7 +96,7 @@ fn pkg_judge_new(g : QbeGen, pkg : Package, hash : (String) -> String, rest~ : O
       if d is DImpl(id) { for fd in id.methods { traits.set(span_key(fd.span), id.trait_name) } }
     }
   }
-  PkgJudge::{ g, pkg, hash, scratch, files, traits, answers: Map([]), masks: Map([]), effs: Map([]), cands: Map([]), bodies: Map([]), lines: Map([]) }
+  PkgJudge::{ g, pkg, hash, scratch, files, traits, answers: Map([]), masks: Map([]), effs: Map([]), cands: Map([]), bodies: Map([]), lines: Map([]), test_meta: None }
 }
 
 ///|
@@ -153,6 +161,15 @@ fn pkg_judge_forget(j : PkgJudge, lg : LG) -> Unit {
   if g.own_rel.length() > 0 { g.own_rel.clear() }
   if g.no_arr_mut_cache.length() > 0 { g.no_arr_mut_cache.clear() }
   if g.immortal_str_ret_cache.length() > 0 { g.immortal_str_ret_cache.clear() }
+  if g.layouts.length() > 0 { g.layouts.clear(); g.cur_layouts_pkg = "-" }
+  if g.enum_layout_cache.length() > 0 { g.enum_layout_cache.clear() }
+  if g.custom_eq_cache.length() > 0 { g.custom_eq_cache.clear() }
+  if g.may_float_cache.length() > 0 { g.may_float_cache.clear() }
+  if g.ty_has_map_cache.length() > 0 { g.ty_has_map_cache.clear() }
+  if g.ty_has_array_cache.length() > 0 { g.ty_has_array_cache.clear() }
+  if g.unit_mono_flags.length() > 0 { g.unit_mono_flags.clear() }
+  if g.unit_canon_unsafe.length() > 0 { g.unit_canon_unsafe.clear() }
+  if g.unit_canon_sites.length() > 0 { g.unit_canon_sites.clear() }
   g.no_arr_mut_tent.clear()
   if lg.pir_inline_cand_cache.length() > 0 { lg.pir_inline_cand_cache.clear() }
   if lg.pir_noescape_cache.length() > 0 { lg.pir_noescape_cache.clear() }
@@ -387,17 +404,23 @@ fn pkg_asks_const(g : QbeGen, cpkg : String, cname : String) -> Unit {
 ///|
 /// What generated code knows of a constant without reading it.
 fn pkg_const_digest(g : QbeGen, name : String) -> String {
-  let class = mg_const_class_of(g.tc, name).to_string()
-  if g.const_int_vals.get(name) is Some(v) { return class + "i" + v.to_string() }
-  if g.const_u32_vals.get(name) is Some(v) { return class + "u" + v.to_string() }
-  if g.const_i64_vals.get(name) is Some(v) { return class + "l" + v.to_string() }
-  if g.const_u64_vals.get(name) is Some(v) { return class + "g" + v.to_string() }
-  if g.const_f32_bits.get(name) is Some(v) { return class + "f" + v.to_string() }
-  if g.const_f32_lits.get(name) is Some(v) { return class + "F" + v }
-  if g.const_f64_bits.get(name) is Some(v) { return class + "d" + v.to_string() }
-  if g.const_f64_lits.get(name) is Some(v) { return class + "D" + v }
-  if g.const_bool_vals.get(name) is Some(v) { return class + (if v { "t" } else { "n" }) }
-  class
+  let cty = match g.tc.consts.get(name) { Some(t) => t; None => return "-" }
+  let sb = StringBuilder()
+  sb.write_string(mg_const_class_of(g.tc, name).to_string())
+  sb.write_string(if g.tc.const_pub.get(name) == Some(true) { "p" } else { "_" })
+  sb.write_string(if g.tc.thread_local_consts.contains(name) { "t" } else { "_" })
+  sb.write_string(if g.tc.xpkg_tables.get(name) == Some(true) { "X" } else if g.tc.xpkg_tables.contains(name) { "x" } else { "_" })
+  ty_code_write(sb, cty); sb.write_char(' ')
+  if g.const_int_vals.get(name) is Some(v) { sb.write_char('i'); sb.write_string(v.to_string()) }
+  else if g.const_u32_vals.get(name) is Some(v) { sb.write_char('u'); sb.write_string(v.to_string()) }
+  else if g.const_i64_vals.get(name) is Some(v) { sb.write_char('l'); sb.write_string(v.to_string()) }
+  else if g.const_u64_vals.get(name) is Some(v) { sb.write_char('g'); sb.write_string(v.to_string()) }
+  else if g.const_f32_bits.get(name) is Some(v) { sb.write_char('f'); sb.write_string(v.to_string()) }
+  else if g.const_f32_lits.get(name) is Some(v) { sb.write_char('F'); sb.write_string(v) }
+  else if g.const_f64_bits.get(name) is Some(v) { sb.write_char('d'); sb.write_string(v.to_string()) }
+  else if g.const_f64_lits.get(name) is Some(v) { sb.write_char('D'); sb.write_string(v) }
+  else if g.const_bool_vals.get(name) is Some(v) { sb.write_char(if v { 't' } else { 'n' }) }
+  sb.to_string()
 }
 
 ///|
@@ -423,6 +446,8 @@ fn pkg_ask_line(j : PkgJudge, q : String) -> String {
     sb.write_string(pkg_const_digest(j.g, slice_str(q, 1, q.length()))); sb.write_string("\t\t")
   } else if q == "P" {
     sb.write_string(pkg_digest(j, j.g.tc.const_init_order.join(" "))); sb.write_string("\t\t")
+  } else if q.starts_with("D") {
+    return pkg_decl_line(j, q)
   } else if j.answers.get(q) is Some(r) {
     sb.write_string(r.digest); sb.write_char('\t')
     for i, f in r.files { if i > 0 { sb.write_char(',') }; sb.write_string(f.to_string()) }
@@ -468,7 +493,8 @@ fn pkg_ask_again(j : PkgJudge, q : String) -> String {
       Some(fd) => if !j.answers.contains(q) { pkg_answer_body(j, q, fd) }
       None => return ""
     }
-    "C" => if !j.g.tc.consts.contains(key) { return "" }
+    "C" => ()
+    "D" => return pkg_decl_line(j, q)
     "P" => if key != "" { return "" }
     _ => return ""
   }
@@ -477,4 +503,18 @@ fn pkg_ask_again(j : PkgJudge, q : String) -> String {
   if a.order.length() > 0 && a.order[0] != q { return "" }
   j.lines.set(q, line)
   line
+}
+
+fn pkg_write_fn_decl(sb : StringBuilder, tc : TypeChecker, fd : FnDecl, fi : FnInfo, loc : StubLocCtx, force_gen : Bool) -> Unit {
+  sb.write_string(if fd.is_pub { "1" } else { "0" }); sb.write_string(if fd.no_io { "1 " } else { "0 " })
+  sb.write_string(format_fn_sig(fd))
+  for p in fd.params { if p.default_expr is Some(e) { sb.write_string("\n= "); stub_write_expr_loc(sb, loc, e) } }
+  sb.write_char('\n'); ty_code_write(sb, fi.ret_ty); sb.write_char(' ')
+  for pt in fi.param_tys { ty_code_write(sb, pt) }
+  if force_gen || fd.type_params.length() > 0 {
+    let fk = span_key(fd.span)
+    let eqs = tc.eq_tparams.get(fk).unwrap_or([]).copy(); eqs.sort()
+    let ops = tc.op_tparams.get(fk).unwrap_or([]).copy(); ops.sort()
+    sb.write_string("\nq"); sb.write_string(eqs.join(",")); sb.write_char('|'); sb.write_string(ops.join(","))
+  }
 }

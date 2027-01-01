@@ -12,6 +12,8 @@
 pub struct PkgUnitKeys {
   /// What all units share.
   all : String
+  /// Full declaration digest (used by `.pack` so slice layout caches stay sound).
+  decls : String
   /// SHA-256 of each source file.
   sources : Array[String]
   /// Digest of the initializers.
@@ -35,14 +37,38 @@ pub fn qbe_pkg_unit_keys(
   hash~ : (String) -> String = cas_sha256_hex,
 ) -> PkgUnitKeys {
   let sb = StringBuilder()
-  sb.write_string("pkg-unit-v1\n"); sb.write_string(env); sb.write_char('\n'); sb.write_string(digests.decls); sb.write_char('\n')
+  sb.write_string("pkg-unit-v2\n"); sb.write_string(env); sb.write_char('\n')
   for flag in [tc.multi_pkg, tc.exports_internals, tc.pkg_no_runtime_init, embed.inline_blobs] { sb.write_char(if flag { '1' } else { '0' }) }
+  let xhelpers = tc.xpkg_helpers.keys()
+  xhelpers.sort()
+  if xhelpers.length() > 0 { sb.write_char('\n'); sb.write_string(xhelpers.join(" ")) }
   pkg_write_embeds(sb, embed)
-  // A body anywhere that writes to a table changes how all code reads it.
+  // The owner unit alone owns const storage, initializers, imports init order and `main`.
   let consts = StringBuilder()
   consts.write_string(digests.inits)
-  for f in pkg.files { for d in f.decls { if d is DConst(cd) { consts.write_string(" "); consts.write_string(mg_const_class_of(tc, cd.name).to_string()) } } }
-  PkgUnitKeys::{ all: hash(sb.to_string()), sources: digests.sources, consts: hash(consts.to_string()) }
+  for f in pkg.files {
+    for im in f.imports { consts.write_string("\nI"); consts.write_string(im.alias_name); consts.write_char(' '); consts.write_string(im.path) }
+    for d in f.decls {
+      match d {
+        DConst(cd) => {
+          consts.write_string("\nC"); consts.write_string(if cd.is_pub { "1" } else { "0" })
+          consts.write_string(mg_const_class_of(tc, cd.name).to_string())
+          consts.write_string(if tc.xpkg_tables.get(cd.name) == Some(true) { "X" } else if tc.xpkg_tables.contains(cd.name) { "x" } else { "_" })
+          consts.write_string(format_const_sig(cd))
+          if tc.consts.get(cd.name) is Some(cty) { consts.write_char(' '); ty_code_write(consts, cty) }
+        }
+        DFn(fd) if fd.receiver_type == "" && fd.name == "main" => {
+          consts.write_string("\nM"); consts.write_string(if fd.is_pub { "1" } else { "0" }); consts.write_string(format_fn_sig(fd))
+          if tc.fns.get("main") is Some(mi) {
+            consts.write_char(' '); ty_code_write(consts, mi.ret_ty)
+            for pt in mi.param_tys { ty_code_write(consts, pt) }
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  PkgUnitKeys::{ all: hash(sb.to_string()), decls: digests.decls, sources: digests.sources, consts: hash(consts.to_string()) }
 }
 
 ///|
