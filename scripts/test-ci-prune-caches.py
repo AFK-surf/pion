@@ -90,18 +90,20 @@ class Protection(unittest.TestCase):
         self.assertFalse(self.fake.deleted)
 
     def test_windows_qbe_producer(self):
-        # The Windows save must use the prefix `changes` hashed, never its own hashFiles.
+        # Both Windows saves must use the prefixes `changes` hashed, never their own hashFiles.
         git = p.git
-        ref = p.QBE_WIN_X64_OUTPUT + "${{ steps.qbe_key.outputs.h }}"
         ci = git("show", "HEAD:.github/workflows/ci.yml").decode()
-        self.assertEqual(ci.count("key: " + ref), 2)
-        for old, new in ((ref, p.QBE_WIN_X64_PRODUCER + "${{ steps.qbe_key.outputs.h }}"),
-                         ("            " + p.QBE_WIN_X64_PRODUCER + "\n", "")):
-            bad = ci.replace(old, new)
-            self.assertNotEqual(bad, ci)
-            with patch.object(p, "git", side_effect=lambda *a: bad.encode() if a[-1].endswith("/ci.yml") else git(*a)), \
-                    self.assertRaises(ValueError):
-                p.production_keys()
+        for output, producer in ((p.QBE_WIN_X64_OUTPUT, p.QBE_WIN_X64_PRODUCER),
+                                 (p.QBE_WIN_ARM64_OUTPUT, p.QBE_WIN_ARM64_PRODUCER)):
+            ref = output + "${{ steps.qbe_key.outputs.h }}"
+            self.assertEqual(ci.count("key: " + ref), 2)
+            for old, new in ((ref, producer + "${{ steps.qbe_key.outputs.h }}"),
+                             ("            " + producer + "\n", "")):
+                bad = ci.replace(old, new)
+                self.assertNotEqual(bad, ci)
+                with patch.object(p, "git", side_effect=lambda *a: bad.encode() if a[-1].endswith("/ci.yml") else git(*a)), \
+                        self.assertRaises(ValueError):
+                    p.production_keys()
 
     def test_formal_proofs_producer(self):
         git = p.git
@@ -241,6 +243,23 @@ class Protection(unittest.TestCase):
         self.rows[14] = entry(14, p.QBE_WIN_X64 + f"{8:064x}-" + "4" * 16, ref="refs/pull/1/merge")
         self.rows[15] = entry(15, p.QBE_WIN_X64 + "e" * 63 + "-" + "1" * 16)
         self.rows[16] = entry(16, "qbe-windows-x86_64-v2-" + "e" * 64 + "-" + "1" * 16)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
+        self.assertEqual(set(candidates), {7, 8, 9, 12})
+        self.assertTrue({10, 11, 13, 14, 15, 16} <= keep.keys())
+        self.assertEqual(keep[13], "recent")
+        self.assertEqual(keep[14], "other ref")
+        self.assertEqual(keep[15], "outside allowlist")
+        self.assertEqual(keep[16], "outside allowlist")
+
+    def test_qbe_windows_arm64_generations(self):
+        for i in range(8, 12):
+            self.rows[i] = entry(i, p.QBE_WIN_ARM64 + f"{i:064x}-" + "1" * 16,
+                                 created_at=f"2026-12-{i:02d}T00:00:00Z")
+        self.rows[12] = entry(12, p.QBE_WIN_ARM64 + f"{11:064x}-" + "2" * 16, created_at="2026-12-10T00:00:00Z")
+        self.rows[13] = entry(13, p.QBE_WIN_ARM64 + f"{8:064x}-" + "3" * 16, last_accessed_at=NEW)
+        self.rows[14] = entry(14, p.QBE_WIN_ARM64 + f"{8:064x}-" + "4" * 16, ref="refs/pull/1/merge")
+        self.rows[15] = entry(15, p.QBE_WIN_ARM64 + "e" * 63 + "-" + "1" * 16)
+        self.rows[16] = entry(16, "qbe-windows-arm64-v2-" + "e" * 64 + "-" + "1" * 16)
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
         self.assertEqual(set(candidates), {7, 8, 9, 12})
         self.assertTrue({10, 11, 13, 14, 15, 16} <= keep.keys())

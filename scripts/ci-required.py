@@ -81,6 +81,7 @@ CACHE_GROUP_JOBS = {
     "msys2-clangarm64": ("windows-arm64",),
     "qbe-darwin-arm64": ("macos",),
     "qbe-windows-x86_64": ("windows-x86_64-bootstrap",),
+    "qbe-windows-arm64": ("windows-arm64",),
     "qbe-san-linux-x86_64": ("linux-x86_64-bootstrap",),
     "qbe-san-linux-arm64": ("linux-arm64-bootstrap",),
 }
@@ -438,6 +439,12 @@ def self_test():
     off_qbe_win_skip["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-x86_64"
     off_qbe_win_extra = reused(arts={}, over={"windows-x86_64-bootstrap": "success", "windows-x86_64-e2e": "success"})
     off_qbe_win_extra["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-x86_64"
+    off_qbe_win_arm64 = reused(arts={}, over={"windows-arm64": "success"})
+    off_qbe_win_arm64["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-arm64"
+    off_qbe_win_arm64_skip = reused(arts={})
+    off_qbe_win_arm64_skip["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-arm64"
+    off_qbe_win_arm64_extra = reused(arts={}, over={"windows-arm64": "success", "windows-x86_64-bootstrap": "success"})
+    off_qbe_win_arm64_extra["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-arm64"
     off_san = {}
     for arch in ("x86_64", "arm64"):
         for kind, ran in (("run", (arch,)), ("skip", ()), ("extra", ("x86_64", "arm64"))):
@@ -458,6 +465,9 @@ def self_test():
         ("reuse, publishing off, qbe-windows-x86_64 miss runs windows-x86_64-bootstrap", off_qbe_win, True),
         ("reuse, publishing off, qbe-windows-x86_64 miss skipping bootstrap -> red", off_qbe_win_skip, False),
         ("reuse, publishing off, qbe-windows-x86_64 miss extra e2e -> red", off_qbe_win_extra, False),
+        ("reuse, publishing off, qbe-windows-arm64 miss runs windows-arm64", off_qbe_win_arm64, True),
+        ("reuse, publishing off, qbe-windows-arm64 miss skipping windows-arm64 -> red", off_qbe_win_arm64_skip, False),
+        ("reuse, publishing off, qbe-windows-arm64 miss extra job -> red", off_qbe_win_arm64_extra, False),
     ] + [
         ("reuse, publishing off, qbe-san-linux-%s miss: %s" % (arch, kind), c, kind == "run")
         for (arch, kind), c in off_san.items()

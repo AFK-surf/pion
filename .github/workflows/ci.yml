@@ -66,9 +66,11 @@ jobs:
       win_sensitive: ${{ steps.decide.outputs.win_sensitive }}
       arm64_sensitive: ${{ steps.decide.outputs.arm64_sensitive }}
       stress_pkgs: ${{ steps.decide.outputs.stress_pkgs }}
-      # The qbe-windows-x86_64 line of PION_CACHE_PREFIXES, hashed here once: on Windows the same
-      # hashFiles() differs (CRLF checkout, case-insensitive file order), so that job must not hash it.
+      # The qbe-windows-{x86_64,arm64} lines of PION_CACHE_PREFIXES, hashed here once: on Windows
+      # the same hashFiles() differs (CRLF checkout, case-insensitive file order), so those jobs
+      # must not hash them.
       qbe_windows_x86_64_prefix: ${{ steps.decide.outputs.qbe_windows_x86_64_prefix }}
+      qbe_windows_arm64_prefix: ${{ steps.decide.outputs.qbe_windows_arm64_prefix }}
       seed_cache_prefix: ${{ steps.decide.outputs.seed_cache_prefix }}
       reuse_run_id: ${{ steps.decide.outputs.reuse_run_id }}
       reuse_miss_caches: ${{ steps.decide.outputs.reuse_miss_caches }}
@@ -120,6 +122,7 @@ jobs:
             msys2-clangarm64-v2-clang
             qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/build-qbe-san.sh', 'scripts/macos-version.sh') }}-
             qbe-windows-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-
+            qbe-windows-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-
             qbe-san-linux-x86_64-v2-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-
             qbe-san-linux-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-
           REPO: ${{ github.repository }}
@@ -131,7 +134,12 @@ jobs:
             echo "::error title=Windows QBE cache key::PION_CACHE_PREFIXES has no hashed qbe-windows-x86_64 prefix"
             exit 1
           fi
+          if ! WIN_ARM64_QBE=$(printf '%s\n' "$PION_CACHE_PREFIXES" | grep -xE 'qbe-windows-arm64-v[0-9]+-[0-9a-f]{64}-'); then
+            echo "::error title=Windows ARM64 QBE cache key::PION_CACHE_PREFIXES has no hashed qbe-windows-arm64 prefix"
+            exit 1
+          fi
           echo "qbe_windows_x86_64_prefix=$WIN_QBE" >> "$GITHUB_OUTPUT"
+          echo "qbe_windows_arm64_prefix=$WIN_ARM64_QBE" >> "$GITHUB_OUTPUT"
           no_reuse() {
             printf '%s=\n' reuse_run_id reuse_miss_caches reuse_art_darwin_arm64 reuse_art_linux_x86_64 reuse_art_linux_arm64 \
               reuse_art_windows_x86_64 reuse_art_windows_arm64 >> "$GITHUB_OUTPUT"
@@ -887,6 +895,7 @@ jobs:
         with:
           name: toolchain-linux-x86_64
           path: ${{ runner.temp }}/pion-ci-toolchain/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
           overwrite: true # a re-run of this job replaces its earlier attempt's package
@@ -1638,6 +1647,7 @@ jobs:
         with:
           name: toolchain-linux-arm64
           path: ${{ runner.temp }}/pion-ci-toolchain/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
           overwrite: true # a re-run of this job replaces its earlier attempt's package
@@ -2408,6 +2418,7 @@ jobs:
         with:
           name: toolchain-windows-x86_64
           path: ${{ runner.temp }}/pion-ci-toolchain/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
           overwrite: true # a re-run of this job replaces its earlier attempt's package
@@ -2923,6 +2934,7 @@ jobs:
        (needs.changes.outputs.reuse_run_id != '' &&
         (contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,') ||
          contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',msys2-clangarm64,') ||
+         contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-windows-arm64,') ||
          (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_windows_arm64 == ''))))
     timeout-minutes: 3
     env:
@@ -3268,6 +3280,49 @@ jobs:
           if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
           "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
 
+      - name: Compute Windows ARM64 QBE cache key
+        id: qbe_key
+        run: |
+          h="$(
+            {
+              uname -s -m
+              printf 'MSYSTEM=%s\n' "${MSYSTEM:-}"
+              . ./scripts/win-arch.sh
+              printf 'WIN_ARCH=%s\n' "$(pion_win_arch "${CC:-clang}")"
+              "${CC:-clang}" --version
+            } | sha256sum | cut -c1-16
+          )"
+          echo "h=$h" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Windows ARM64 QBE cache
+        id: qbecache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe.exe
+            out/qbe-build
+          key: ${{ needs.changes.outputs.qbe_windows_arm64_prefix }}${{ steps.qbe_key.outputs.h }}
+
+      - name: Validate restored Windows ARM64 QBE cache
+        env:
+          CACHE_HIT: ${{ steps.qbecache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ] &&
+             [ -x out/qbe.exe ] &&
+             [ -s out/qbe-build/config.h ] &&
+             [ -s out/qbe-build/main.o ] &&
+             [ -s out/qbe-build/arm64/isel.o ] &&
+             [ -s out/qbe-build/arm64/abi.o ]; then
+            echo "QBE cache hit validated; skipping build-qbe.sh"
+            echo "PION_SKIP_QBE_BUILD=1" >> "$GITHUB_ENV"
+          else
+            if [ "$CACHE_HIT" = true ]; then
+              echo "::warning title=Invalid QBE cache::restored out/qbe.exe or out/qbe-build incomplete; rebuilding"
+              rm -rf out/qbe.exe out/qbe-build
+            fi
+            echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
+          fi
+
       - name: Restore bootstrap seed cache
         id: seedcache
         if: needs.changes.outputs.seed_cache_prefix != ''
@@ -3362,6 +3417,15 @@ jobs:
           path: C:\msys64\clangarm64
           key: msys2-clangarm64-v2-clang
 
+      - name: Save Windows ARM64 QBE cache (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe.exe
+            out/qbe-build
+          key: ${{ needs.changes.outputs.qbe_windows_arm64_prefix }}${{ steps.qbe_key.outputs.h }}
+
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
       # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
@@ -3391,6 +3455,7 @@ jobs:
         with:
           name: toolchain-windows-arm64
           path: ${{ runner.temp }}/pion-ci-toolchain/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
           overwrite: true # a re-run of this job replaces its earlier attempt's package

@@ -28,9 +28,13 @@ QBE_PRODUCER = QBE + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'sc
 QBE_KEY = re.compile(re.escape(QBE) + "(" + HEX + r")-[0-9a-f]{16}")
 QBE_WIN_X64 = "qbe-windows-x86_64-v1-"
 QBE_WIN_X64_PRODUCER = QBE_WIN_X64 + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-"
-# Windows hashes other bytes in another order: its job takes the prefix `changes` hashed.
+# Windows hashes other bytes in another order: its jobs take the prefixes `changes` hashed.
 QBE_WIN_X64_OUTPUT = "${{ needs.changes.outputs.qbe_windows_x86_64_prefix }}"
 QBE_WIN_X64_KEY = re.compile(re.escape(QBE_WIN_X64) + "(" + HEX + r")-[0-9a-f]{16}")
+QBE_WIN_ARM64 = "qbe-windows-arm64-v1-"
+QBE_WIN_ARM64_PRODUCER = QBE_WIN_ARM64 + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-"
+QBE_WIN_ARM64_OUTPUT = "${{ needs.changes.outputs.qbe_windows_arm64_prefix }}"
+QBE_WIN_ARM64_KEY = re.compile(re.escape(QBE_WIN_ARM64) + "(" + HEX + r")-[0-9a-f]{16}")
 QBE_LINUX = "qbe-linux-x86_64-v1-"
 QBE_LINUX_KEY = re.compile(re.escape(QBE_LINUX) + "(" + HEX + r")-[0-9a-f]{16}")
 QBE_SAN = "qbe-san-linux-"
@@ -89,20 +93,21 @@ def production_keys():
     require(len(block) == 2, "missing or duplicate producer list")
     lines = re.findall(r"^            (\S.*)$", block[1].split("          REPO:", 1)[0], re.M)
     win_end = len(LANES) + 1 + len(WINDOWS)
-    require(len(lines) == win_end + 4
+    require(len(lines) == win_end + 5
             and tuple(lines[len(LANES) + 1:win_end]) == WINDOWS
-            and tuple(lines[win_end:]) == (QBE_PRODUCER, QBE_WIN_X64_PRODUCER) + QBE_SAN_PRODUCERS,
+            and tuple(lines[win_end:]) == (QBE_PRODUCER, QBE_WIN_X64_PRODUCER, QBE_WIN_ARM64_PRODUCER) + QBE_SAN_PRODUCERS,
             "unexpected producers")
     qbe_save = re.search(
         r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
         + re.escape(QBE_PRODUCER + "${{ steps.qbe_key.outputs.h }}"),
         macos, re.S)
     require(qbe_save is not None, "unknown macOS QBE producer")
-    qbe_win_save = re.search(
-        r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
-        + re.escape(QBE_WIN_X64_OUTPUT + "${{ steps.qbe_key.outputs.h }}"),
-        ci, re.S)
-    require(qbe_win_save is not None, "unknown Windows QBE producer")
+    for label, output in (("Windows x86_64", QBE_WIN_X64_OUTPUT), ("Windows ARM64", QBE_WIN_ARM64_OUTPUT)):
+        qbe_win_save = re.search(
+            r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
+            + re.escape(output + "${{ steps.qbe_key.outputs.h }}"),
+            ci, re.S)
+        require(qbe_win_save is not None, f"unknown {label} QBE producer")
     for producer in QBE_SAN_PRODUCERS:
         require(re.search(r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
                           + re.escape(producer + "${{ steps.qbe_san_key.outputs.h }}"), ci, re.S) is not None,
@@ -223,6 +228,8 @@ def plan(rows, producers, cutoff, now=None):
             lane, generation, state = "qbe-darwin-arm64", qmatch[1], "full"
         elif (qwmatch := QBE_WIN_X64_KEY.fullmatch(key)):
             lane, generation, state = "qbe-windows-x86_64", qwmatch[1], "full"
+        elif (qwamatch := QBE_WIN_ARM64_KEY.fullmatch(key)):
+            lane, generation, state = "qbe-windows-arm64", qwamatch[1], "full"
         elif (qlmatch := QBE_LINUX_KEY.fullmatch(key)):
             lane, generation, state = "qbe-linux-x86_64", qlmatch[1], "full"
         elif (qsmatch := QBE_SAN_KEY.fullmatch(key)):
