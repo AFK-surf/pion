@@ -1545,13 +1545,27 @@ fn lb_ctor_of(b : LB, ty : Ty, vname : String) -> Option[String] {
 }
 
 ///|
-fn lb_expr(b : LB, e : Expr) -> LExpr {
+fn lb_expr_raw(b : LB, e : Expr) -> LExpr {
   let v = lb_expr_at(b, e)
   if !(l_expr_ty(v) is TUnit) || !lb_diverged(b) { return v }
   // Never read: it only gives the code that is lowered after it the type the checker saw.
   match lb_expr_ty(b, e) {
     TUnit | TNever | TError => v
     t => LVar(lb_temp(b, t), t)
+  }
+}
+
+///|
+/// Holds a freshly produced `LPure` temporary that may keep a `Strong` alive
+/// in `b.temps` so it lives to the end of the enclosing statement / condition
+/// (`SPEC.md` §3.3) instead of being dropped early by a sub-expression emitter.
+fn lb_expr(b : LB, e : Expr) -> LExpr {
+  let v = lb_expr_raw(b, e)
+  if b.is_async || !lb_handles(b) { return v }
+  match v {
+    LPure(pn, _, t) if pn != "Pion.Map.set" && !ty_has_unresolved(t) && lg_ty_holds_strong(b.g, t) =>
+      lb_snapshot(b, v)
+    _ => v
   }
 }
 
@@ -4965,7 +4979,7 @@ fn lb_try_lower_lit_or_group(
   }
   let pre_binds : Array[LStmt] = []
   let root_expr : LExpr = match sv {
-    LVar(sn, _) if !b.mut_locals.contains(sn) => sv
+    LVar(sn, _) if !b.mut_locals.contains(sn) || (lb_handles(b) && !b.is_async && lg_ty_holds_strong(b.g, st)) => sv
     LLit(_, _, _) | LConstRef(_, _) => sv
     _ => {
       let rv = lb_temp(b, st)
@@ -5624,10 +5638,10 @@ fn lb_stmts(b : LB, stmts : Array[Stmt], from : Int, want : Bool) -> Option[LExp
     match stmts[i] {
       SExpr(e, _) =>
         if is_last && want {
-          let v = lb_expr(b, e)
+          let v = lb_expr_raw(b, e)
           return if lb_diverged(b) { None } else { Some(v) }
         } else {
-          lb_discard(b, lb_expr(b, e))
+          lb_discard(b, lb_expr_raw(b, e))
         }
       SGuard(cond, else_body, _) =>
         if l_cond_has_is(cond) {
@@ -5682,7 +5696,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
           None => lb_expr_ty(b, init)
         }
       }
-      let v0 = lb_expr(b, init)
+      let v0 = lb_expr_raw(b, init)
       if lb_diverged(b) { return }
       let ty = if !ty_has_unresolved(ty0) { ty0 } else { l_expr_ty(v0) }
       let v = lb_refine_empty_init(v0, ty)
@@ -5692,7 +5706,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       lb_bind(b, n, ty, v)
     }
     SLetTuple(names, ty_ann, init, sp) => {
-      let v0 = lb_expr(b, init)
+      let v0 = lb_expr_raw(b, init)
       if lb_diverged(b) || names.length() == 0 {
         return
       }
@@ -5724,7 +5738,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         EIdent(n, _) =>
           match lb_lookup(b, n) {
             Some(ln) => {
-              let v0 = lb_expr(b, rhs)
+              let v0 = lb_expr_raw(b, rhs)
               if lb_diverged(b) { return }
               let v = match b.var_tys.get(ln) {
                 Some(lt) => lb_refine_empty_init(v0, lt)
@@ -5741,7 +5755,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
               // normalized to `SLet` by the parser, and bare assignments to
               // undefined names are rejected by the type checker.
               let ty0 = lb_expr_ty(b, rhs)
-              let v = lb_expr(b, rhs)
+              let v = lb_expr_raw(b, rhs)
               if lb_diverged(b) { return }
               let ty = match ty0 {
                 TError => l_expr_ty(v)
@@ -5755,7 +5769,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
           match lb_place(b, lhs) {
             Some(pl0) => {
               let pl = lb_snap_place_for(b, pl0, rhs, false)
-              let v = lb_refine_empty_init(lb_expr(b, rhs), l_place_ty(pl))
+              let v = lb_refine_empty_init(lb_expr_raw(b, rhs), l_place_ty(pl))
               if lb_diverged(b) { return }
               lb_place_write(b, pl, v)
             }
@@ -5880,7 +5894,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       }
     SReturn(e, _) => {
       let v = match e {
-        Some(x) => lb_refine_empty_init(lb_expr(b, x), b.ret_ty)
+        Some(x) => lb_refine_empty_init(lb_expr_raw(b, x), b.ret_ty)
         None => l_unit()
       }
       if !lb_diverged(b) {
@@ -5901,7 +5915,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       }
       lb_debug_assert(b, cond, msg, sp)
     }
-    SExpr(e, _) => lb_discard(b, lb_expr(b, e))
+    SExpr(e, _) => lb_discard(b, lb_expr_raw(b, e))
     SGuard(_, _, _) => ()
   }
 }
