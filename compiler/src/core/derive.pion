@@ -1,12 +1,13 @@
 ///|
 // =============================================================================
-// `#derive(Json)` / `#derive(Show)` / `#derive(FromTree)` (SPEC.md §3.2
-// "Derives").
+// `#derive(Json)` / `#derive(Show)` / `#derive(FromTree)` / `#derive(ToTree)`
+// (SPEC.md §3.2 "Derives").
 //
 // Expansion happens once per type-check, after import aliases are resolved and
 // `pub use` references are rewritten (`tc_rewrite_reexport_refs`), and before
 // Pass 1 registers any declaration: every `struct` / `enum` carrying
-// `derive_json` / `derive_show` / `derive_tree` gets ordinary `impl` / method declarations
+// `derive_json` / `derive_show` / `derive_tree` / `derive_to_tree` gets ordinary
+// `impl` / method declarations
 // appended to its file's `decls`, which then go through exactly the same type
 // checking, monomorphization, native / Wasm32 code generation and `.pionstub`
 // handling as hand-written ones. Nothing here touches PIR, QBE or LLBC.
@@ -14,7 +15,8 @@
 // - The compiler knows only the contract names: a file's import whose package
 //   exports `pub trait WriteJson` + `pub trait FromJson` provides `Json`, one
 //   exporting `pub trait Show` provides `Show`, one exporting `pub trait
-//   TreeNode` provides `FromTree` (std/json and std/fmt ship them); generated code calls the provider functions listed in SPEC §7.
+//   TreeNode` provides `FromTree`, one exporting `pub trait TreeBuild` provides
+//   `ToTree` (std/json and std/fmt ship them); generated code calls the provider functions listed in SPEC §7.
 // - Non-generic types get trait impls. Generic types get bounded generic
 //   inherent methods instead (user traits have no generic impls yet), with the
 //   same method names, so `v.write_json(sb)` / `T::read_json(r)` read the same.
@@ -33,6 +35,7 @@ struct DvCtx {
   /// Provider import aliases (`""` = none).
   json : String
   fmt : String
+  build : String
   out : Array[Decl]
   mut overflow : Bool
   /// Per-type state.
@@ -344,12 +347,29 @@ fn dv_ty_name(t : TypeExpr) -> String {
 }
 
 ///|
-/// Field / payload types `#derive(Json)` cannot represent (`E_DERIVE_UNSUPPORTED`),
-/// with the reason; `""` when supported.
-fn dv_json_unsupported(t : TypeExpr) -> String {
+/// Field / payload types `#derive(Json)` (`c_opt` is `None`) or `#derive(ToTree)`
+/// (`c_opt` is `Some(c)`) cannot represent (`E_DERIVE_UNSUPPORTED`), with the
+/// reason; `""` when supported.
+fn dv_json_unsupported(t : TypeExpr, c_opt : Option[DvCtx]) -> String {
+  let to_tree = c_opt is Some(_)
+  match c_opt {
+    Some(c) if dv_tree_tparam_idx(c.tparams, t) >= 0 => return ""
+    _ => ()
+  }
   match t {
     TyName(n, args, _) => {
-      if n == "Float" || n == "Float32" {
+      if to_tree {
+        if c_opt is Some(c) && c.tparams.contains(n) {
+          return "higher-kinded type parameter `" + n + "` is not supported"
+        }
+        if n == "UInt64" {
+          return "`TreeBuild` has no unsigned 64-bit integer; store as `Int64` or `String`"
+        }
+        if n == "Unit" || n == "StrView" {
+          return "use a scalar, `String`, container or `#derive(ToTree)` type"
+        }
+      }
+      if (!to_tree && n == "Float") || n == "Float32" {
         return "`Float` has no shortest round-trip JSON form yet; store the value as `Double`"
       }
       if n == "Bytes" || n == "ImmBytes" || n == "BytesView" || n == "ImmBytesView" {
@@ -362,7 +382,7 @@ fn dv_json_unsupported(t : TypeExpr) -> String {
         return "`FixedArray` cannot be decoded without a length; use `Array[T]` or `ImmArray[T]`"
       }
       for a in args {
-        let r = dv_json_unsupported(a)
+        let r = dv_json_unsupported(a, c_opt)
         if r.length() > 0 {
           return r
         }
@@ -370,8 +390,11 @@ fn dv_json_unsupported(t : TypeExpr) -> String {
       ""
     }
     TyTuple(es, _) => {
+      if to_tree {
+        return "declare a struct with `#derive(ToTree)`"
+      }
       for a in es {
-        let r = dv_json_unsupported(a)
+        let r = dv_json_unsupported(a, c_opt)
         if r.length() > 0 {
           return r
         }
@@ -775,14 +798,18 @@ fn dv_field_default(f : FieldDecl) -> Option[Expr] {
 ///|
 /// Whether the field's key is left out while its value is the one a missing
 /// key decodes to: `omit_default` on the field, or on the type for a field
-/// that has such a value (`Option[_]`, or `default = <expr>`).
+/// that has such a value (`Option[_]`, or `default = <expr>`), unless the field
+/// carries `#json(keep_default)`.
 fn dv_field_omit(ca : Option[JsonContainerAttr], f : FieldDecl) -> Bool {
   if dv_field_skip(f) || (!p_type_expr_is_option(f.ty) && dv_field_default(f) is None) {
     return false
   }
-  let own = match f.json {
-    Some(a) => a.omit_default
-    None => false
+  let (own, keep) = match f.json {
+    Some(a) => (a.omit_default, a.keep_default)
+    None => (false, false)
+  }
+  if keep {
+    return false
   }
   own || (match ca {
     Some(a) => a.omit_default
@@ -827,6 +854,40 @@ fn dv_is_empty_lit(e : Expr) -> Bool {
 }
 
 ///|
+/// Whether `e` is `None` or `Option::None`.
+fn dv_is_none_lit(e : Expr) -> Bool {
+  match e {
+    EIdent("None", _) | EPath("Option", "None", _) => true
+    _ => false
+  }
+}
+
+///|
+/// Writes `v_expr` and `d_expr` into scratch `StringBuilder`s via `dv_enc` and
+/// returns `(diff_expr, first_buf_name)`.
+fn dv_json_diff(c : DvCtx, t : TypeExpr, v_expr : Expr, d_expr : Expr, out : Array[Stmt]) -> (Expr, String) {
+  let dn = dv_local(c, "d")
+  out.push(dv_let(c, dn, false, t, d_expr))
+  let saved = c.sbv
+  let b0 = dv_local(c, "sb")
+  out.push(dv_let(c, b0, false, TyMissing(dv_s(c)), dv_call(c, "StringBuilder", [])))
+  c.sbv = b0
+  dv_enc(c, t, v_expr, out)
+  let b1 = dv_local(c, "sb")
+  out.push(dv_let(c, b1, false, TyMissing(dv_s(c)), dv_call(c, "StringBuilder", [])))
+  c.sbv = b1
+  dv_enc(c, t, dv_id(c, dn), out)
+  c.sbv = saved
+  let diff = dv_bin(
+    c,
+    "||",
+    dv_bin(c, "!=", dv_m(c, dv_id(c, b0), "length", []), dv_m(c, dv_id(c, b1), "length", [])),
+    dv_bin(c, "!=", dv_m(c, dv_id(c, b0), "to_string", []), dv_m(c, dv_id(c, b1), "to_string", [])),
+  )
+  (diff, b0)
+}
+
+///|
 /// Writes the field `v` (of type `t`) unless its JSON is that of its default
 /// `e`; `key` are the statements that write what stands before the value.
 /// Three cases need no JSON to tell: an empty literal (a length), a `Double`
@@ -852,23 +913,9 @@ fn dv_enc_unless_default(c : DvCtx, f : FieldDecl, t : TypeExpr, v : () -> Expr,
     out.push(dv_x(c, dv_if(c, dv_not(c, same), body, None)))
     return
   }
-  let dn = dv_local(c, "d")
-  out.push(dv_let(c, dn, false, t, d))
   let saved = c.sbv
-  let bufs : Array[String] = []
-  for x in [v(), dv_id(c, dn)] {
-    let b = dv_local(c, "sb")
-    out.push(dv_let(c, b, false, TyMissing(dv_s(c)), dv_call(c, "StringBuilder", [])))
-    c.sbv = b
-    dv_enc(c, t, x, out)
-    bufs.push(b)
-  }
-  c.sbv = saved
-  // Texts are only built where the lengths agree.
-  let len = fn(b : String) { dv_m(c, dv_id(c, b), "length", []) }
-  let text = fn(b : String) { dv_m(c, dv_id(c, b), "to_string", []) }
-  let differ = dv_bin(c, "||", dv_bin(c, "!=", len(bufs[0]), len(bufs[1])), dv_bin(c, "!=", text(bufs[0]), text(bufs[1])))
-  body.push(dv_x(c, dv_m(c, dv_id(c, saved), "write_builder", [dv_id(c, bufs[0])])))
+  let (differ, b0) = dv_json_diff(c, t, v(), d, out)
+  body.push(dv_x(c, dv_m(c, dv_id(c, saved), "write_builder", [dv_id(c, b0)])))
   out.push(dv_x(c, dv_if(c, differ, body, None)))
 }
 
@@ -2497,6 +2544,281 @@ fn dv_tree_enum(c : DvCtx, ed : EnumDecl) -> Unit {
   dv_tree_fn(c, ed.is_pub, "read_tree", self_ty, dv_tree_opt(c, self_ty), body)
 }
 
+// ---- ToTree --------------------------------------------------------------------
+
+///|
+let DV_BUILD : String = "d__B"
+
+///|
+/// Writes template `s` to `sb`, substituting `~1`, `~2`, `~3` with `a`, `b`, `d`
+/// verbatim (never rescanning the substituted strings).
+fn dv_tt_w(sb : StringBuilder, s : String, a : String, b : String, d : String) -> Unit {
+  let n = s.length()
+  let mut st = 0
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(i) == 126 && i + 1 < n {
+      if i > st { sb.write_substring(s, st, i) }
+      let w = s.code_unit_at(i + 1)
+      sb.write_string(if w == 49 { a } else if w == 50 { b } else { d })
+      i = i + 2
+      st = i
+    } else {
+      i = i + 1
+    }
+  }
+  if n > st { sb.write_substring(s, st, n) }
+}
+
+///|
+fn dv_tt_enc(c : DvCtx, t : TypeExpr, v : String, sb : StringBuilder) -> Unit {
+  let idx = dv_tree_tparam_idx(c.tparams, t)
+  if idx >= 0 {
+    dv_tt_w(sb, "d__r~1(~2)", idx.to_string(), v, "")
+    return
+  }
+  let (k, args) = dv_container(t)
+  if k == "Option" {
+    let x = dv_local(c, "x")
+    dv_tt_w(sb, "match ~1 { Some(~2) => ", v, x, "")
+    dv_tt_enc(c, args[0], x, sb)
+    sb.write_string(", None => d__B::tree_null() }")
+    return
+  }
+  if k == "Array" || k == "ImmArray" || k == "Map" {
+    let (s, o, x) = (dv_local(c, "s"), dv_local(c, "o"), dv_local(c, "x"))
+    dv_tt_w(sb, "{ let ~1 = ~2", s, v, "")
+    if k == "Map" {
+      let (ks, xv) = (dv_local(c, "k"), dv_local(c, "v"))
+      dv_tt_w(sb, "; let ~1 = ~2.keys(); ~1.sort(); let ~3 : Array[(String, d__B)] = Array::with_capacity(~1.length())", ks, s, o)
+      dv_tt_w(sb, "; for ~1 in ~2 { match ~3.get(~1)", x, ks, s)
+      dv_tt_w(sb, " { Some(~1) => ~2.push((~3, ", xv, o, x)
+      dv_tt_enc(c, args[1], xv, sb)
+      sb.write_string(")), None => () } }; d__B::tree_object(")
+    } else {
+      dv_tt_w(sb, "; let ~1 : Array[d__B] = Array::with_capacity(~2.length()); for ~3 in ~2 { ~1.push(", o, s, x)
+      dv_tt_enc(c, args[0], x, sb)
+      sb.write_string(") }; d__B::tree_array(")
+    }
+    dv_tt_w(sb, "~1) }", o, "", "")
+    return
+  }
+  if dv_argless(t) && !c.tparams.contains(dv_ty_name(t)) {
+    let (bm, conv) = match dv_ty_name(t) {
+      "Bool" => ("tree_bool", "")
+      "Int" => ("tree_int", "")
+      "Int64" => ("tree_int64", "")
+      "Double" => ("tree_double", "")
+      "Float" => ("tree_double", ".to_double()")
+      "String" => ("tree_string", "")
+      "Int8" | "Byte" => ("tree_int", ".to_int()")
+      "UInt" => ("tree_int64", ".to_int64()")
+      "Char" => ("tree_string", ".to_string()")
+      _ => ("", "")
+    }
+    if bm.length() > 0 {
+      dv_tt_w(sb, "d__B::~1(~2~3)", bm, v, conv)
+      return
+    }
+  }
+  dv_tt_w(sb, "~1.to_tree(", v, "", "")
+  if t is TyName(_, targs, _) {
+    for i, a in targs {
+      if i > 0 { sb.write_string(", ") }
+      let aidx = dv_tree_tparam_idx(c.tparams, a)
+      if aidx >= 0 {
+        dv_tt_w(sb, "d__r~1", aidx.to_string(), "", "")
+      } else {
+        let x = dv_local(c, "x")
+        dv_tt_w(sb, "fn(~1) { ", x, "", "")
+        dv_tt_enc(c, a, x, sb)
+        sb.write_string(" }")
+      }
+    }
+  }
+  sb.write_string(")")
+}
+
+///|
+/// Generates `fn T::d__jdiff_<f>(d__v : t) -> Bool` comparing `d__v` and
+/// `T::d__default_<f>()` via JSON text for `#derive(Json, ToTree)`.
+fn dv_jdiff_fn(c : DvCtx, f : FieldDecl, t : TypeExpr, d : Expr) -> String {
+  let name = "d__jdiff_" + f.name
+  let body : Array[Stmt] = []
+  let diff = dv_json_diff(c, t, dv_id(c, "d__v"), d, body).0
+  body.push(dv_x(c, diff))
+  let saved = c.tparams
+  c.tparams = dv_used_tparams(saved, t)
+  let bound = if c.tparams.length() > 0 { c.json + "::WriteJson" } else { "" }
+  c.out.push(DFn(dv_fn(c, false, c.ty_name, name, bound, [dv_param(c, "d__v", t)], dv_ty(c, "Bool", []), body)))
+  c.tparams = saved
+  name
+}
+
+///|
+/// Parses synthesized `ToTree` source, remapping every token span to its
+/// origin line in `origins` with `DERIVE_COL_BASE`, and sets the `TreeBuild`
+/// provider bound (supporting aliased and `@canon:` imports).
+fn dv_tt_emit(c : DvCtx, is_pub : Bool, origins : Array[Span], body : String) -> Unit {
+  let sb = StringBuilder()
+  if is_pub { sb.write_string("pub ") }
+  dv_tt_w(sb, "fn ~1::to_tree[", c.ty_name, "", "")
+  for tp in c.tparams { dv_tt_w(sb, "~1, ", tp, "", "") }
+  dv_tt_w(sb, "d__B : TreeBuild](self : ~1", c.ty_name, "", "")
+  if c.tparams.length() > 0 {
+    dv_tt_w(sb, "[~1]", c.tparams.join(", "), "", "")
+  }
+  for i, tp in c.tparams { dv_tt_w(sb, ", d__r~1 : (~2) -> d__B", i.to_string(), tp, "") }
+  dv_tt_w(sb, ") -> d__B {\n~1\n}\n", body, "", "")
+  let src = sb.to_string()
+  let lexed = lex_raw_impl(c.file, src, false)
+  let saved = c.origin
+  let toks = lexed.tokens
+  let mut ti = 0
+  while ti < toks.length() {
+    let t = toks[ti]
+    let ln = raw_tok_line(t.pos_nl) - 1
+    c.origin = if ln >= 0 && ln < origins.length() { origins[ln] } else { saved }
+    let sp = dv_s(c)
+    toks[ti] = RawTok::{ ..t, pos_nl: raw_pack_pos(sp.line, sp.col, raw_tok_nl(t.pos_nl)) }
+    ti = ti + 1
+  }
+  c.origin = saved
+  let read = parse_tokens(c.file, src, lexed, PARSE_NEST_LIMIT, [], None, None)
+  if read.file.decls.length() == 1 && read.file.decls[0] is DFn(fd) {
+    c.out.push(DFn(FnDecl::{ ..fd, type_bounds: [TypeBound::{ param: "d__B", traits: [c.build + "::TreeBuild"] }] }))
+  }
+}
+
+///|
+fn dv_lit(s : String) -> String {
+  let b = StringBuilder()
+  stub_write_str_lit(b, s)
+  b.to_string()
+}
+
+///|
+fn dv_to_tree_struct(c : DvCtx, sd : StructDecl, has_json : Bool) -> Unit {
+  let sb = StringBuilder()
+  let origins : Array[Span] = [sd.derive_span, sd.derive_span]
+  let mut cap = 0
+  for f in sd.fields {
+    if !dv_field_skip(f) { cap = cap + 1 }
+  }
+  dv_tt_w(sb, "let d__fs : Array[(String, d__B)] = Array::with_capacity(~1)", cap.to_string(), "", "")
+  for f in sd.fields {
+    if dv_field_skip(f) { continue }
+    c.origin = f.span
+    sb.write_string("\n")
+    origins.push(f.span)
+    let ks = dv_lit(dv_field_key(sd.json, f))
+    if !dv_field_omit(sd.json, f) {
+      dv_tt_w(sb, "d__fs.push((~1, ", ks, "", "")
+      dv_tt_enc(c, f.ty, "self." + f.name, sb)
+      sb.write_string("))")
+      continue
+    }
+    let opt_none = match dv_field_default(f) {
+      None => true
+      Some(e) => p_type_expr_is_option(f.ty) && dv_is_none_lit(e)
+    }
+    if opt_none {
+      let x = dv_local(c, "x")
+      dv_tt_w(sb, "match self.~1 { Some(~2) => d__fs.push((~3, ", f.name, x, ks)
+      dv_tt_enc(c, dv_container(f.ty).1[0], x, sb)
+      sb.write_string(")), None => () }")
+      continue
+    }
+    match dv_field_default(f) {
+      None => ()
+      Some(e) => {
+        let fv = dv_local(c, "v")
+        let (k, _) = dv_container(f.ty)
+        let cond = if (k == "Array" || k == "ImmArray" || k == "Map") && dv_is_empty_lit(e) {
+          fv + ".length() > 0"
+        } else {
+          dv_default_fn(c, f.name, f.ty, e)
+          let dfn = c.ty_name + "::d__default_" + f.name + "()"
+          let j_ok = has_json && c.json.length() > 0
+          if dv_eq_is_exact(c, f.ty) {
+            "!(" + fv + " == " + dfn + ")"
+          } else if j_ok && dv_argless(f.ty) && dv_ty_name(f.ty) == "Double" && !c.tparams.contains("Double") {
+            "!(" + fv + ".to_bits() == " + dfn + ".to_bits())"
+          } else if j_ok {
+            let jn = dv_jdiff_fn(c, f, dv_rty(c, f.ty), dv_path(c, c.ty_name, "d__default_" + f.name, []))
+            c.ty_name + "::" + jn + "(" + fv + ")"
+          } else {
+            continue
+          }
+        }
+        dv_tt_w(sb, "let ~1 = self.~2; if ~3 { d__fs.push((", fv, f.name, cond)
+        dv_tt_w(sb, "~1, ", ks, "", "")
+        dv_tt_enc(c, f.ty, fv, sb)
+        sb.write_string(")) }")
+      }
+    }
+  }
+  sb.write_string("\nd__B::tree_object(d__fs)")
+  origins.push(sd.derive_span)
+  c.origin = sd.derive_span
+  dv_tt_emit(c, sd.is_pub, origins, sb.to_string())
+}
+
+///|
+fn dv_to_tree_enum(c : DvCtx, ed : EnumDecl) -> Unit {
+  let (tag, content) = dv_enum_tagging(ed)
+  let sb = StringBuilder()
+  let origins : Array[Span] = [ed.derive_span, ed.derive_span]
+  let tks = dv_lit(tag)
+  let cks = dv_lit(content)
+  sb.write_string("match self {")
+  let vars : Array[String] = []
+  for v in ed.variants {
+    c.origin = v.span
+    origins.push(v.span)
+    let n = v.fields.length()
+    vars.clear()
+    dv_tt_w(sb, "\n~1::~2", c.ty_name, v.name, "")
+    if n > 0 {
+      sb.write_string("(")
+      for i in 0..<n {
+        if i > 0 { sb.write_string(", ") }
+        let a = dv_local(c, "a")
+        vars.push(a)
+        sb.write_string(a)
+      }
+      sb.write_string(")")
+    }
+    let ks = dv_lit(dv_variant_key(ed.json, v))
+    if n == 0 && tag.length() == 0 {
+      dv_tt_w(sb, " => d__B::tree_string(~1)", ks, "", "")
+      continue
+    }
+    if tag.length() > 0 {
+      dv_tt_w(sb, " => d__B::tree_object([(~1, d__B::tree_string(~2))", tks, ks, "")
+      if n > 0 { dv_tt_w(sb, ", (~1, ", cks, "", "") }
+    } else {
+      dv_tt_w(sb, " => d__B::tree_object([(~1, ", ks, "", "")
+    }
+    if n == 1 {
+      dv_tt_enc(c, v.fields[0], vars[0], sb)
+      sb.write_string(")")
+    } else if n > 1 {
+      sb.write_string("d__B::tree_array([")
+      for i in 0..<n {
+        if i > 0 { sb.write_string(", ") }
+        dv_tt_enc(c, v.fields[i], vars[i], sb)
+      }
+      sb.write_string("]))")
+    }
+    sb.write_string("])")
+  }
+  sb.write_string("\n}")
+  origins.push(ed.derive_span)
+  c.origin = ed.derive_span
+  dv_tt_emit(c, ed.is_pub, origins, sb.to_string())
+}
+
 // ---- driver --------------------------------------------------------------------
 
 ///|
@@ -2717,12 +3039,12 @@ pub fn derive_provider_mark_lines(pkg : Package, tc : TypeChecker) -> String {
       continue
     }
     for d in f.decls {
-      let (name, is_pub, dj, ds, dt) = match d {
-        DStruct(sd) => (sd.name, sd.is_pub, sd.derive_json, sd.derive_show, sd.derive_tree)
-        DEnum(ed) => (ed.name, ed.is_pub, ed.derive_json, ed.derive_show, ed.derive_tree)
-        _ => ("", false, false, false, false)
+      let (name, is_pub, dj, ds, dt, dtt) = match d {
+        DStruct(sd) => (sd.name, sd.is_pub, sd.derive_json, sd.derive_show, sd.derive_tree, sd.derive_to_tree)
+        DEnum(ed) => (ed.name, ed.is_pub, ed.derive_json, ed.derive_show, ed.derive_tree, ed.derive_to_tree)
+        _ => ("", false, false, false, false, false)
       }
-      if !is_pub || !(dj || ds || dt) {
+      if !is_pub || !(dj || ds || dt || dtt) {
         continue
       }
       let only = dv_stub_file_imports(f, name)
@@ -2742,6 +3064,12 @@ pub fn derive_provider_mark_lines(pkg : Package, tc : TypeChecker) -> String {
         let (_, canons) = dv_provider_scan(tc, f, only, ["TreeNode"])
         if canons.length() == 1 {
           lines.push(name + "|FromTree=" + canons[0])
+        }
+      }
+      if dtt {
+        let (_, canons) = dv_provider_scan(tc, f, only, ["TreeBuild"])
+        if canons.length() == 1 {
+          lines.push(name + "|ToTree=" + canons[0])
         }
       }
     }
@@ -2770,17 +3098,39 @@ fn dv_truncate(pkg : Package) -> Unit {
 }
 
 ///|
-fn dv_check_unsupported(tc : TypeChecker, name : String, tys : Array[TypeExpr]) -> Bool {
+fn dv_collect_member_tys(d : Decl) -> Array[TypeExpr] {
+  let tys : Array[TypeExpr] = []
+  match d {
+    DStruct(sd) => {
+      for fl in sd.fields {
+        if !dv_field_skip(fl) {
+          tys.push(fl.ty)
+        }
+      }
+    }
+    DEnum(ed) => {
+      for v in ed.variants {
+        tys.extend(v.fields)
+      }
+    }
+    _ => ()
+  }
+  tys
+}
+
+///|
+fn dv_check_unsupported(tc : TypeChecker, name : String, tys : Array[TypeExpr], c_opt : Option[DvCtx]) -> Bool {
   let mut ok = true
+  let drv = if c_opt is Some(_) { "ToTree" } else { "Json" }
   for t in tys {
-    let why = dv_json_unsupported(t)
+    let why = dv_json_unsupported(t, c_opt)
     if why.length() > 0 {
       ok = false
       tc_err(
         tc,
         type_expr_span(t),
         "E_DERIVE_UNSUPPORTED",
-        "`#derive(Json)` on `" + name + "` cannot encode `" + type_expr_to_string(t) + "`: " + why,
+        "`#derive(" + drv + ")` on `" + name + "` cannot encode `" + type_expr_to_string(t) + "`: " + why,
         "a JSON-representable type",
         type_expr_to_string(t),
         why,
@@ -2835,17 +3185,22 @@ fn dv_has_nested_option(t : TypeExpr) -> Bool {
 /// `omit_default` compares the JSON of the value and of the default
 /// (`dv_enc_unless_default`), so the type must not write two values alike
 /// where that can be seen from here.
-fn dv_check_omit(c : DvCtx, sd : StructDecl) -> Unit {
+fn dv_check_omit(c : DvCtx, sd : StructDecl, has_json : Bool, has_to_tree : Bool) -> Bool {
+  let mut ok = true
   for f in sd.fields {
+    let is_opt_none = p_type_expr_is_option(f.ty) && (match dv_field_default(f) {
+      None => true
+      Some(e) => dv_is_none_lit(e)
+    })
     let json_decides = dv_field_omit(sd.json, f) && (match dv_field_default(f) {
       Some(e) => !dv_is_empty_lit(e) && !dv_eq_is_exact(c, f.ty)
       None => false
     })
-    if json_decides && dv_has_nested_option(f.ty) {
-      let own = match f.json {
-        Some(a) => a.omit_default
-        None => false
-      }
+    let own = match f.json {
+      Some(a) => a.omit_default
+      None => false
+    }
+    if json_decides && has_json && dv_has_nested_option(f.ty) {
       tc_err(
         c.tc,
         type_expr_span(f.ty),
@@ -2857,11 +3212,30 @@ fn dv_check_omit(c : DvCtx, sd : StructDecl) -> Unit {
         if own {
           "use one `Option[_]` in the field's type, or remove `omit_default`"
         } else {
-          "a field cannot opt out of the struct's `omit_default`: remove it there and write `#json(omit_default)` on the other fields, or use one `Option[_]` in this field's type"
+          "add `#json(keep_default)` on this field, or use one `Option[_]` in its type"
         },
+      )
+    } else if json_decides && !is_opt_none && has_to_tree && (!has_json || dv_used_tparams(c.tparams, f.ty).length() > 0) {
+      ok = false
+      let hint = if has_json {
+        if own { "remove `omit_default`" } else { "add `#json(keep_default)` on this field" }
+      } else if own {
+        "remove `omit_default`, or add `Json` to `#derive(...)`"
+      } else {
+        "add `#json(keep_default)` on this field, or add `Json` to `#derive(...)`"
+      }
+      tc_err(
+        c.tc,
+        type_expr_span(f.ty),
+        "E_DERIVE_ATTR",
+        "`omit_default` on field `" + f.name + "` with `#derive(ToTree)` requires `Option[_]` without `default` or with `default = None`, an empty literal (`[]`, `Map([])`), or an exact built-in type (`Bool`, integers, `Char`, `String`)",
+        "a field whose default needs no JSON comparison",
+        type_expr_to_string(f.ty),
+        hint,
       )
     }
   }
+  ok
 }
 
 ///|
@@ -2889,7 +3263,7 @@ fn dv_check_tagged(tc : TypeChecker, name : String, ed : EnumDecl) -> Bool {
         "`" + v.name + "(...)` with " + v.fields.length().to_string() + " payloads",
         "give the variant one struct payload, or add `content = \"...\"` to the enum's `#json(...)` (adjacent tagging)",
       )
-    } else if v.fields.length() == 1 && dv_json_unsupported(v.fields[0]).length() == 0 {
+    } else if v.fields.length() == 1 && dv_json_unsupported(v.fields[0], None).length() == 0 {
       // (A type `#derive(Json)` cannot encode at all is reported once, by
       // `dv_check_unsupported`.)
       let why = dv_internal_payload_unsupported(v.fields[0])
@@ -3042,12 +3416,14 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package, lost_types : Map[String, B
     let mut json_provider : Option[(String, Bool)] = None
     let mut fmt_alias : Option[String] = None
     let mut tree_alias : Option[String] = None
+    let mut build_alias : Option[String] = None
     let c = DvCtx::{
       tc,
       file: f.path,
       seqs: Map([]),
       json: "",
       fmt: "",
+      build: "",
       out,
       overflow: false,
       ty_name: "",
@@ -3063,12 +3439,12 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package, lost_types : Map[String, B
     while di < user {
       let d = dv_as_if(c, f.decls[di])
       di = di + 1
-      let (name, tps, dj, ds, dt, dsp) = match d {
-        DStruct(sd) => (sd.name, sd.type_params, sd.derive_json, sd.derive_show, sd.derive_tree, sd.derive_span)
-        DEnum(ed) => (ed.name, ed.type_params, ed.derive_json, ed.derive_show, ed.derive_tree, ed.derive_span)
-        _ => ("", [], false, false, false, EMPTY_SPAN)
+      let (name, tps, dj, ds, dt, dtt, dsp) = match d {
+        DStruct(sd) => (sd.name, sd.type_params, sd.derive_json, sd.derive_show, sd.derive_tree, sd.derive_to_tree, sd.derive_span)
+        DEnum(ed) => (ed.name, ed.type_params, ed.derive_json, ed.derive_show, ed.derive_tree, ed.derive_to_tree, ed.derive_span)
+        _ => ("", [], false, false, false, false, EMPTY_SPAN)
       }
-      if !dj && !ds && !dt {
+      if !dj && !ds && !dt && !dtt {
         continue
       }
       // A declaration that lost its name to an earlier type (`E_DUP_DEF`)
@@ -3123,42 +3499,44 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package, lost_types : Map[String, B
       } else {
         ""
       }
+      let bal = if dtt && only.length() > 0 {
+        dv_provider(tc, f, only, ["TreeBuild"], "ToTree", "json", dsp)
+      } else if dtt {
+        match build_alias {
+          Some(a) => a
+          None => {
+            let a = dv_provider(tc, f, [], ["TreeBuild"], "ToTree", "json", dsp)
+            build_alias = Some(a)
+            a
+          }
+        }
+      } else {
+        ""
+      }
       let c2 = DvCtx::{
         ..c,
         json: dv_code_prefix(tc, f, jal),
         fmt: dv_code_prefix(tc, f, fal),
+        build: dv_code_prefix(tc, f, bal),
         helpers: Map([]),
         defaults: Map([]),
       }
       c2.ty_name = name
       c2.tparams = tps
       c2.origin = dsp
+      let mut omit_checked = false
+      let mut omit_ok = true
       if dj && jal.length() > 0 {
-        let tys : Array[TypeExpr] = []
-        match d {
-          DStruct(sd) => {
-            for fl in sd.fields {
-              // A `skip` field is never encoded or decoded: any type is fine.
-              if !dv_field_skip(fl) {
-                tys.push(fl.ty)
-              }
-            }
-          }
-          DEnum(ed) => {
-            for v in ed.variants {
-              tys.extend(v.fields)
-            }
-          }
-          _ => ()
-        }
+        let tys = dv_collect_member_tys(d)
         let tagged_ok = match d {
           DEnum(ed) => dv_check_tagged(tc, name, ed)
           _ => true
         }
-        if dv_check_unsupported(tc, name, tys) && tagged_ok {
+        if dv_check_unsupported(tc, name, tys, None) && tagged_ok {
           match d {
             DStruct(sd) => {
-              dv_check_omit(c2, sd)
+              omit_checked = true
+              omit_ok = dv_check_omit(c2, sd, true, dtt)
               dv_json_struct(c2, sd, field_helpers)
             }
             DEnum(ed) => dv_json_enum(c2, ed)
@@ -3196,6 +3574,25 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package, lost_types : Map[String, B
         }
         c2.overflow = c2.overflow || c3.overflow
         c2.n_local = c3.n_local
+      }
+      if dtt && bal.length() > 0 {
+        c2.origin = dsp
+        if dv_check_unsupported(tc, name, dv_collect_member_tys(d), Some(c2)) {
+          match d {
+            DStruct(sd) => {
+              let has_j = dj && jal.length() > 0
+              if (if omit_checked { omit_ok } else { dv_check_omit(c2, sd, has_j, true) }) {
+                dv_to_tree_struct(c2, sd, has_j)
+              }
+            }
+            DEnum(ed) =>
+              match ed.json {
+                Some(ca) if ca.tag.length() > 0 && ca.content.length() == 0 => ()
+                _ => dv_to_tree_enum(c2, ed)
+              }
+            _ => ()
+          }
+        }
       }
       if c2.overflow {
         c.overflow = true
@@ -3269,6 +3666,8 @@ fn dv_err(tc : TypeChecker, span : Span, code : String, message : String, expect
   let mut fx = fixit
   if message.contains("`write_json`") || message.contains("::read_json`") || message.contains("`read_json`") {
     fx = "the field's type needs `WriteJson` / `FromJson`: add `#derive(Json)` to its declaration or implement both traits for it"
+  } else if message.contains("to_tree") {
+    fx = "the field's type needs `to_tree`: add `#derive(ToTree)` to its declaration or implement `to_tree[B : TreeBuild](self : Self) -> B` for it"
   } else if message.contains("read_tree") {
     fx = "a struct read from a tree needs `#derive(FromTree)` on its declaration; a `#json(entry)` struct is only read as the rows of an `ImmArray[_]` field"
   } else if message.contains("`show`") {
@@ -3288,17 +3687,20 @@ fn dv_used_provider_imports(tc : TypeChecker, f : SourceFile) -> Array[ImportDec
   let mut want_json = false
   let mut want_show = false
   let mut want_tree = false
+  let mut want_to_tree = false
   for d in f.decls {
     match d {
       DStruct(sd) => {
         want_json = want_json || sd.derive_json
         want_show = want_show || sd.derive_show
         want_tree = want_tree || sd.derive_tree
+        want_to_tree = want_to_tree || sd.derive_to_tree
       }
       DEnum(ed) => {
         want_json = want_json || ed.derive_json
         want_show = want_show || ed.derive_show
         want_tree = want_tree || ed.derive_tree
+        want_to_tree = want_to_tree || ed.derive_to_tree
       }
       _ => ()
     }
@@ -3316,7 +3718,7 @@ fn dv_used_provider_imports(tc : TypeChecker, f : SourceFile) -> Array[ImportDec
                   None => false
                 }
               }
-              if (want_json && has("WriteJson") && has("FromJson")) || (want_show && has("Show")) || (want_tree && has("TreeNode")) {
+              if (want_json && has("WriteJson") && has("FromJson")) || (want_show && has("Show")) || (want_tree && has("TreeNode")) || (want_to_tree && has("TreeBuild")) {
                 out.push(imp)
               }
             }

@@ -1154,9 +1154,9 @@ pub fn add(x : Int, y : Int) -> Int {
 
 ### E_DERIVE_UNKNOWN
 
-`#derive(...)` names an unsupported derive (not `Eq`, `Json`, `Show`, `FromTree`) or targets a non-`struct`/`enum`.
+`#derive(...)` names an unsupported derive (not `Eq`, `Json`, `Show`, `FromTree`, `ToTree`) or targets a non-`struct`/`enum`.
 
-A near miss carries a did-you-mean hint, and `#derive(Json)` / `#derive(Show)` only apply to `struct` or `enum` (`#derive(FromTree)` to `struct` alone). Unknown derive names used to be ignored; they are errors now so a typo never compiles silently. `Clone`, `Copy` and `Debug`, and a name for a derive the list already has, are to be removed: the compiler ignored them before, so the program behaves as it did. Their fix-it says so and they carry no edit (in some layouts a removal glues the tokens around it, `true#derive(Clone)pub struct` becoming `truepub struct`). `Debug` is written out of habit and nothing reads it; to format the type, write `Show` (and import `fmt`). A name that most likely means one derive (a near miss such as `Jsn`, or `PartialEq` / `Display` / `Serialize`) carries a `"maybe"` edit writing it: the guess can be wrong (`Neq`, `Lt`), and the derive can fail to compile where the name was ignored (`#derive(Eq)` on a type with a field without `Eq`, or with a hand-written `impl Eq`). Other names (`Hash` below) carry none, and that edit is given only for an attribute written on one line with nothing but names, commas and blanks between its parentheses (none for one across lines, with a comment, or unclosed).
+A near miss carries a did-you-mean hint, and `#derive(Json)` / `#derive(Show)` / `#derive(ToTree)` only apply to `struct` or `enum` (`#derive(FromTree)` to `struct` or an adjacently tagged `enum`). Unknown derive names used to be ignored; they are errors now so a typo never compiles silently. `Clone`, `Copy` and `Debug`, and a name for a derive the list already has, are to be removed: the compiler ignored them before, so the program behaves as it did. Their fix-it says so and they carry no edit (in some layouts a removal glues the tokens around it, `true#derive(Clone)pub struct` becoming `truepub struct`). `Debug` is written out of habit and nothing reads it; to format the type, write `Show` (and import `fmt`). A name that most likely means one derive (a near miss such as `Jsn`, or `PartialEq` / `Display` / `Serialize`) carries a `"maybe"` edit writing it: the guess can be wrong (`Neq`, `Lt`), and the derive can fail to compile where the name was ignored (`#derive(Eq)` on a type with a field without `Eq`, or with a hand-written `impl Eq`). Other names (`Hash` below) carry none, and that edit is given only for an attribute written on one line with nothing but names, commas and blanks between its parentheses (none for one across lines, with a comment, or unclosed).
 
 ```pion before
 #derive(Eq, Hash)
@@ -1174,7 +1174,7 @@ pub struct Point {
 
 ### E_DERIVE_NO_PROVIDER
 
-`#derive(Json | FromTree | Show)` needs an import of the package with its traits (`json`, `fmt`) in the same file.
+`#derive(Json | FromTree | ToTree | Show)` needs an import of the package with its traits (`json`, `fmt`) in the same file.
 
 `#derive(Json)` needs an import of a package exporting `pub trait WriteJson` and `pub trait FromJson` (the standard library's `json`), `#derive(FromTree)` one exporting `pub trait TreeNode` (`json` too), and `#derive(Show)` one exporting `pub trait Show` (`fmt`), in the same file. Add `json = { std = true }` / `fmt = { std = true }` under `[dependencies]` in `pion.toml` and the `import`. The diagnostic's edit inserts the `import` on a line of its own after the file's last `import`, or with none after its shebang and file-level `#![...]` attributes, unless something else follows them on their line (`"machine"` when a dependency already in `pion.toml` provides the traits, `"maybe"` when the `pion.toml` line is still to add).
 
@@ -1280,7 +1280,7 @@ pub struct Point {
 
 ### E_DERIVE_UNSUPPORTED
 
-`#derive(Json | FromTree)` cannot represent a field or payload type (`Float`, `Bytes`, a `Map` with non-`String` keys, ...).
+`#derive(Json | FromTree | ToTree)` cannot represent a field or payload type (`Float`, `Bytes`, a `Map` with non-`String` keys, ...).
 
 Unsupported types include `Float` (store a `Double`), `Bytes` and its views (store an `Array[Int]` or a base64 `String`), `FixedArray` (use `Array[T]` or `ImmArray[T]`), a `Map` with non-`String` keys (JSON keys are strings), a function or a `dyn` value.
 Under `#json(tag = "...")` without `content` (internally tagged), the single payload of a variant must encode as a JSON object the tag goes into: a primitive, `String`, `Option[_]`, an array or a tuple is rejected (wrap it in a `#derive(Json)` struct or a `Map[String, V]`, or add `content = "..."` for adjacent tagging).

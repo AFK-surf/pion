@@ -117,12 +117,12 @@ No `mut` fields, all `Send`; flat in arrays (no per-elem alloc). Plain `struct` 
 Static (no `self`): `trait FromArg { fn parse_arg(s : String) -> Option[Self] }`; call via `[T : FromArg]` or impl target; not values (wrap in closure) or `dyn`-safe.
 Impl repeats trait labels/`opt?` (`fn fmt(self : Self, width~ : Int, pre? : String)`); trait calls use named args; omitted `opt?` is `None`. No default args on trait methods (`E_TRAIT_METHOD_SIGNATURE`): use `opt?` + `unwrap_or`.
 
-### derive | json,show,fromtree,serialize,deserialize,debug,#json | §3.2 | `#derive(Json, Show, FromTree)`
+### derive | json,show,fromtree,totree,serialize,deserialize,debug,#json | §3.2 | `#derive(Json, Show, FromTree, ToTree)`
   import "json" // { std = true }; Show: "fmt"
   #derive(Json, Show)
   pub struct Conf { #json(rename = "listen-addr") addr : String  #json(default = 8080) port : Int  verbose : Option[Bool] }
-`json::to_string(c)`, `let c : Conf = json::from_str(text)?` (`$.port: expected integer (Int), found string`), `fmt::show(c)`. Field: `rename`, `default = <expr>`, `skip`, `omit_default`; type: `rename_all`, `tag`, `content`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic: `v.to_json_string()`, `T::from_json_str(text)`, `v.show_string()`; arrays: `json::array_to_string`, `array_from_str`.
-`FromTree`: `T::read_tree(Some(node), prev)` (`json::TreeNode`), reuses `prev`.
+`json::to_string(c)`, `let c : Conf = json::from_str(text)?` (`$.port: expected integer (Int), found string`), `fmt::show(c)`. Field: `rename`, `default = <expr>`, `skip`, `omit_default`, `keep_default`; type: `rename_all`, `tag`, `content`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic: `v.to_json_string()`, `T::from_json_str(text)`, `v.show_string()`; arrays: `json::array_to_string`, `array_from_str`.
+`FromTree`: `T::read_tree(Some(node), prev)` (`TreeNode`). `ToTree`: `v.to_tree()` (`TreeBuild`).
 
 ### dyn | dyn_trait | §3.2 | `dyn Trait`
 Trait objects; `x as dyn T`; object-safe only; `!Send`.
