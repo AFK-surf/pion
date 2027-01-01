@@ -1565,6 +1565,144 @@ static int run_sub_lvm_trim(void) {
     return 0;
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+static void snap_in_dir(const char *dir, const char *name) {
+    char pbuf[256];
+    int n = snprintf(pbuf, sizeof(pbuf), "%s/%s", dir, name);
+    assert(n > 0 && (size_t)n < sizeof(pbuf));
+    assert(pion_prof_snapshot(pbuf) == 0);
+}
+
+/* Sparse pinned 32-page (2 MiB) slab cycle on top of a 3 MiB live LVM anchor
+ * (so any double-sub underflow cannot clamp to 0):
+ *   s0: anchor only
+ *   s1: 32 full 1024-byte slab pages (63 slots/page = 2016 live objs)
+ *   s2: 1 pinned slot/page + pion_rt_trim() -> madvise sub exact advised_bytes
+ *   s3: refill exact 1984 slots -> unhide add back exact advised_bytes
+ *   s4: free 1984 slots + pion_rt_trim() -> madvise again
+ *   s5: free 32 pins without unhide + pion_rt_trim() -> munmap subtracts bytes - run_advised
+ *   out: free anchor + pion_rt_trim() -> reserved_bytes == 0. */
+static const uint32_t g_adv_anchor_payload = 3u * 1024u * 1024u;
+
+static int run_sub_slab_advised_reserved(void) {
+    const char *dir = getenv("PION_TEST_SNAP_DIR");
+    assert(dir && dir[0]);
+    const int n_pages = 32;
+    const int cap = 63;
+    const int total = n_pages * cap;
+    const int refill_n = n_pages * (cap - 1);
+    long os_pg = sysconf(_SC_PAGESIZE);
+    uint64_t gran = os_pg > 4096 ? (uint64_t)os_pg : 4096u;
+    uint64_t exp_adv = gran < 65536u ? (uint64_t)n_pages * (65536u - gran) : 0u;
+
+    pion_rt_trim();
+    void *anchor = pion_alloc(g_adv_anchor_payload, PION_TAG_STRUCT, NULL);
+    int64_t st0[15] = {0};
+    pion_rt_allocator_stats(st0, 15);
+    assert(st0[1] == 65536 && st0[0] == 0 && st0[7] == 0);
+    snap_in_dir(dir, "adv_s0");
+
+    void **objs = (void **)malloc((size_t)total * sizeof(void *));
+    void **pins = (void **)malloc((size_t)n_pages * sizeof(void *));
+    uintptr_t *pages = (uintptr_t *)calloc((size_t)n_pages, sizeof(uintptr_t));
+    uint32_t *pin_off = (uint32_t *)malloc((size_t)n_pages * sizeof(uint32_t));
+    assert(objs && pins && pages && pin_off);
+    int n_seen = 0;
+    for (int i = 0; i < total; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(960u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)(0x41d00000u + (uint32_t)i);
+        objs[i] = p;
+        uintptr_t pg = (uintptr_t)p & ~(uintptr_t)65535u;
+        uint32_t off = (uint32_t)((uintptr_t)p - pg);
+        int idx = -1;
+        for (int k = 0; k < n_seen; k++) {
+            if (pages[k] == pg) { idx = k; break; }
+        }
+        if (idx < 0) {
+            assert(n_seen < n_pages);
+            idx = n_seen++;
+            pages[idx] = pg;
+            pins[idx] = p;
+            pin_off[idx] = off;
+        } else if (off < pin_off[idx]) {
+            pins[idx] = p;
+            pin_off[idx] = off;
+        }
+    }
+    assert(n_seen == n_pages);
+    int64_t st1[15] = {0};
+    pion_rt_allocator_stats(st1, 15);
+    assert(st1[0] == n_pages && st1[7] == 0);
+    snap_in_dir(dir, "adv_s1");
+
+    int freed = 0;
+    for (int i = 0; i < total; i++) {
+        int is_pin = 0;
+        for (int k = 0; k < n_pages; k++) {
+            if (objs[i] == pins[k]) { is_pin = 1; break; }
+        }
+        if (!is_pin) {
+            pion_rc_dec(objs[i]);
+            objs[i] = NULL;
+            freed++;
+        }
+    }
+    assert(freed == refill_n);
+    pion_rt_trim();
+    int64_t st2[15] = {0};
+    pion_rt_allocator_stats(st2, 15);
+    assert(st2[0] == n_pages && (uint64_t)st2[7] == exp_adv);
+    snap_in_dir(dir, "adv_s2");
+    for (int k = 0; k < n_pages; k++) {
+        uint64_t v = ((uint64_t *)pins[k])[0];
+        assert(v >= 0x41d00000u && v < 0x41d00000u + (uint32_t)total);
+    }
+
+    void **refill = (void **)malloc((size_t)refill_n * sizeof(void *));
+    assert(refill);
+    for (int i = 0; i < refill_n; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(960u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)(0x42e00000u + (uint32_t)i);
+        refill[i] = p;
+    }
+    int64_t st3[15] = {0};
+    pion_rt_allocator_stats(st3, 15);
+    assert(st3[0] == n_pages && st3[7] == 0);
+    snap_in_dir(dir, "adv_s3");
+    for (int k = 0; k < n_pages; k++) {
+        uint64_t v = ((uint64_t *)pins[k])[0];
+        assert(v >= 0x41d00000u && v < 0x41d00000u + (uint32_t)total);
+    }
+
+    for (int i = 0; i < refill_n; i++) {
+        assert(((uint64_t *)refill[i])[0] == (uint64_t)(0x42e00000u + (uint32_t)i));
+        pion_rc_dec(refill[i]);
+    }
+    free(refill);
+    pion_rt_trim();
+    int64_t st4[15] = {0};
+    pion_rt_allocator_stats(st4, 15);
+    assert(st4[0] == n_pages && (uint64_t)st4[7] == exp_adv);
+    snap_in_dir(dir, "adv_s4");
+
+    /* Free all pinned slots without unhiding so Phase A/D must preserve advised_mask. */
+    for (int k = 0; k < n_pages; k++) pion_rc_dec(pins[k]);
+    free(objs);
+    free(pins);
+    free(pages);
+    free(pin_off);
+    pion_rt_trim();
+    int64_t st5[15] = {0};
+    pion_rt_allocator_stats(st5, 15);
+    assert(st5[0] == 0 && st5[7] == 0);
+    snap_in_dir(dir, "adv_s5");
+
+    pion_rc_dec(anchor);
+    pion_rt_trim();
+    return 0;
+}
+#endif
+
 /* CPU-only (PION_PROF_MODES=1) against CPU + alloc (3) and CPU + RC (5) on
  * the same work: pion_rt.c does not call the alloc / RC hooks of a mode that
  * is off (pion_prof_hook_entries counts every call it makes), large blocks
@@ -2391,6 +2529,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-lvm-cached") == 0) return run_sub_lvm_cached();
         if (strcmp(argv[1], "--sub-lvm-evict") == 0) return run_sub_lvm_evict();
         if (strcmp(argv[1], "--sub-lvm-trim") == 0) return run_sub_lvm_trim();
+#if defined(__linux__) || defined(__APPLE__)
+        if (strcmp(argv[1], "--sub-slab-advised") == 0) return run_sub_slab_advised_reserved();
+#endif
         if (strcmp(argv[1], "--sub-env") == 0) return run_sub_env();
         if (strcmp(argv[1], "--sub-panic") == 0) return run_sub_panic();
         if (strcmp(argv[1], "--sub-sites") == 0) return run_sub_sites();
@@ -2955,8 +3096,49 @@ int main(int argc, char **argv) {
            CHAIN_PATHS, chain_lim.dropped_alloc);
     run_child_no_out(argv[0], "--sub-budget-only", "6");
     run_child_no_out(argv[0], "--sub-budget-off", NULL);
-    printf("[26/26] in-process pion_rt_budget_counters without PION_PROF_OUT (active=6 and inactive): PASS\n");
-    printf("ALL 26/26 test_prof CHECKS PASSED\n");
+    printf("[26/27] in-process pion_rt_budget_counters without PION_PROF_OUT (active=6 and inactive): PASS\n");
+#if defined(__linux__) || defined(__APPLE__)
+    {
+        char dir[] = "/tmp/pion_adv_XXXXXX";
+        assert(mkdtemp(dir));
+        char outp[256];
+        snprintf(outp, sizeof(outp), "%s/out", dir);
+        setenv("PION_TEST_SNAP_DIR", dir, 1);
+        run_child(argv[0], "--sub-slab-advised", outp, "2", "997", "1", "1", 0);
+        unsetenv("PION_TEST_SNAP_DIR");
+
+        uint64_t anchor_res = lvm_reserved_for(g_adv_anchor_payload);
+        uint64_t slab_res = 32u * 65536u;
+        long os_pg = sysconf(_SC_PAGESIZE);
+        uint64_t gran = os_pg > 4096 ? (uint64_t)os_pg : 4096u;
+        uint64_t exp_adv = gran < 65536u ? 32u * (65536u - gran) : 0u;
+        const char *snaps[6] = {"adv_s0", "adv_s1", "adv_s2", "adv_s3", "adv_s4", "adv_s5"};
+        ParsedProf sp[6];
+        for (int i = 0; i < 6; i++) {
+            char spath[256];
+            snprintf(spath, sizeof(spath), "%s/%s", dir, snaps[i]);
+            parse_prof_file(spath, &sp[i]);
+            unlink(spath);
+        }
+        parse_prof_file(outp, &p);
+        unlink(outp);
+        assert(rmdir(dir) == 0);
+
+        uint64_t peak = anchor_res + slab_res;
+        assert(sp[0].reserved_bytes == anchor_res && sp[0].peak_reserved_bytes == anchor_res);
+        assert(sp[1].reserved_bytes == peak && sp[1].peak_reserved_bytes == peak);
+        assert(sp[2].reserved_bytes == peak - exp_adv && sp[2].peak_reserved_bytes == peak);
+        if (gran < 65536u) assert(sp[2].reserved_bytes < peak);
+        assert(sp[3].reserved_bytes == peak && sp[3].peak_reserved_bytes == peak);
+        assert(sp[4].reserved_bytes == peak - exp_adv && sp[4].peak_reserved_bytes == peak);
+        assert(sp[5].reserved_bytes == anchor_res && sp[5].peak_reserved_bytes == peak);
+        assert(p.reserved_bytes == 0 && p.peak_reserved_bytes == peak);
+        printf("[27/27] slab advised reserved_bytes: madvise -%" PRIu64 " -> unhide +%" PRIu64
+               " -> unmap back to anchor %" PRIu64 " -> 0 (peak=%" PRIu64 "): PASS\n",
+               exp_adv, exp_adv, anchor_res, peak);
+    }
+#endif
+    printf("ALL 27/27 test_prof CHECKS PASSED\n");
     return 0;
 }
 

@@ -16954,6 +16954,163 @@ static void test_auto_trim_live_heap_geometric_backoff(void) {
            has_slab_vm, st_live[0], trim_delta, st_reclaimed[0]);
 }
 
+#define SPARSE_PIN_WAVES 24
+#define SPARSE_PIN_WAVE  (2u * 1024u * 1024u)
+
+typedef struct {
+    _Atomic(int64_t) peak_mapped;
+    _Atomic(int64_t) peak_advised;
+    _Atomic(int) cls_idx;
+    int has_slab_vm;
+} SparsePinAutoTrimCtx;
+
+static SparsePinAutoTrimCtx g_sparse_pin_ctx;
+
+static void sparse_pin_sample_peaks(void) {
+    int64_t st[15] = {0};
+    pion_rt_allocator_stats(st, 15);
+    int64_t pm = atomic_load_explicit(&g_sparse_pin_ctx.peak_mapped, memory_order_relaxed);
+    while (st[0] > pm &&
+           !atomic_compare_exchange_weak_explicit(&g_sparse_pin_ctx.peak_mapped, &pm, st[0],
+                                                   memory_order_relaxed, memory_order_relaxed)) {
+    }
+    int64_t pa = atomic_load_explicit(&g_sparse_pin_ctx.peak_advised, memory_order_relaxed);
+    while (st[7] > pa &&
+           !atomic_compare_exchange_weak_explicit(&g_sparse_pin_ctx.peak_advised, &pa, st[7],
+                                                   memory_order_relaxed, memory_order_relaxed)) {
+    }
+}
+
+static void sparse_pin_churn_worker(void *arg) {
+    (void)arg;
+    SparsePinAutoTrimCtx *ctx = &g_sparse_pin_ctx;
+    static const uint32_t payloads[11] = {
+        40u, 56u, 72u, 88u, 100u, 136u, 160u, 224u, 296u, 360u, 480u
+    };
+    static const uint32_t slots[11] = {
+        64u, 80u, 96u, 112u, 128u, 160u, 192u, 256u, 320u, 384u, 512u
+    };
+    int c = atomic_load_explicit(&ctx->cls_idx, memory_order_relaxed);
+    int n = (int)(SPARSE_PIN_WAVE / slots[c]);
+    void **ptrs = (void **)malloc((size_t)n * sizeof(void *));
+    assert(ptrs != NULL);
+    for (int i = 0; i < n; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)(c * 100000 + i);
+        ptrs[i] = p;
+        if (ctx->has_slab_vm && (i & 511) == 511) sparse_pin_sample_peaks();
+    }
+    if (ctx->has_slab_vm) sparse_pin_sample_peaks();
+    for (int i = 0; i < n; i++) {
+        assert(((uint64_t *)ptrs[i])[0] == (uint64_t)(c * 100000 + i));
+        pion_rc_dec(ptrs[i]);
+    }
+    free(ptrs);
+}
+
+static void test_auto_trim_sparse_pinned_bounded(void) {
+    pion_rt_trim();
+    int64_t st_base[15] = {0};
+    pion_rt_allocator_stats(st_base, 15);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    /* Pin 300 distinct sparse 64 KiB pages (1 live 1024-byte slot per page),
+     * then churn 48 MiB (24 x 2 MiB waves) across 11 small classes (64..512 B)
+     * with zero manual pion_rt_trim(). Dead pages of exiting workers sit on
+     * vm->pages until auto-trim unmaps them, exposing the 2x vs 1.25x ceiling. */
+    const int pin_pages = has_slab_vm ? 300 : 8;
+    const int slots_per_page = 63;
+    const int total_alloc = pin_pages * slots_per_page;
+    void **all = (void **)malloc((size_t)total_alloc * sizeof(void *));
+    void **pins = (void **)malloc((size_t)pin_pages * sizeof(void *));
+    uintptr_t *seen = (uintptr_t *)calloc((size_t)pin_pages, sizeof(uintptr_t));
+    assert(all && pins && seen);
+    int n_pins = 0;
+    uintptr_t last_pg = 0;
+    for (int i = 0; i < total_alloc; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(960u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)(0x51a00000u + (uint32_t)i);
+        if (!has_slab_vm) {
+            if (i < pin_pages) {
+                pins[n_pins++] = p;
+                all[i] = NULL;
+            } else {
+                all[i] = p;
+            }
+            continue;
+        }
+        uintptr_t pg = (uintptr_t)p & ~(uintptr_t)65535u;
+        int found = (pg == last_pg && n_pins > 0);
+        if (!found) {
+            for (int k = 0; k < n_pins; k++) {
+                if (seen[k] == pg) { found = 1; break; }
+            }
+        }
+        last_pg = pg;
+        if (!found && n_pins < pin_pages) {
+            seen[n_pins] = pg;
+            pins[n_pins++] = p;
+            all[i] = NULL;
+        } else {
+            all[i] = p;
+        }
+    }
+    assert(n_pins == pin_pages);
+    for (int i = 0; i < total_alloc; i++) {
+        if (all[i]) pion_rc_dec(all[i]);
+    }
+    free(all);
+    free(seen);
+
+    SparsePinAutoTrimCtx *ctx = &g_sparse_pin_ctx;
+    atomic_store(&ctx->peak_mapped, 0);
+    atomic_store(&ctx->peak_advised, 0);
+    ctx->has_slab_vm = has_slab_vm;
+    if (has_slab_vm) sparse_pin_sample_peaks();
+
+    for (int w = 0; w < SPARSE_PIN_WAVES; w++) {
+        atomic_store_explicit(&ctx->cls_idx, w % 11, memory_order_relaxed);
+        void *sc = pion_scope_begin();
+        pion_scope_spawn(sc, sparse_pin_churn_worker, NULL);
+        pion_scope_end(sc);
+        if (has_slab_vm) sparse_pin_sample_peaks();
+    }
+    int64_t st_end[15] = {0};
+    pion_rt_allocator_stats(st_end, 15);
+    if (has_slab_vm) sparse_pin_sample_peaks();
+    int64_t peak_mapped = atomic_load(&ctx->peak_mapped);
+    int64_t peak_advised = atomic_load(&ctx->peak_advised);
+    if (has_slab_vm) {
+        assert(st_end[6] > st_base[6]);
+        /* 1.25x geometric backoff bounds 300 sparse pinned pages + 48 MiB churn well below
+         * base + 460 pages (old 2x backoff grew past base + 600 pages). */
+        assert(peak_mapped < st_base[0] + 460);
+        assert(st_end[0] < st_base[0] + 460);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        assert(pion_test_slab_vm_page_count() == (size_t)st_end[0]);
+#endif
+    }
+
+    for (int i = 0; i < n_pins; i++) {
+        uint64_t v = ((uint64_t *)pins[i])[0];
+        assert(v >= 0x51a00000u && v < 0x51a00000u + (uint32_t)total_alloc);
+        pion_rc_dec(pins[i]);
+    }
+    free(pins);
+    pion_rt_trim();
+
+    int64_t st_reclaimed[15] = {0};
+    pion_rt_allocator_stats(st_reclaimed, 15);
+    if (has_slab_vm) {
+        assert(st_reclaimed[0] <= st_base[0] + 1);
+    }
+    HOOK_ONLY("auto_trim_sparse_pinned_bounded: page count against allocator_stats");
+    printf("[PASS] auto_trim_sparse_pinned_bounded (vm=%d base=%" PRId64 " peak=%" PRId64 " end=%" PRId64
+           " peak_advised=%" PRId64 " epoch_delta=%" PRId64 " reclaimed=%" PRId64 ")\n",
+           has_slab_vm, st_base[0], peak_mapped, st_end[0], peak_advised,
+           st_end[6] - st_base[6], st_reclaimed[0]);
+}
+
 typedef struct {
     void *trim_req_ch;
 } MainDoorbellCtx;
@@ -20352,6 +20509,7 @@ int main(int argc, char **argv) {
             test_mt_destroy_free_slow_epoch_flush();
             test_mt_auto_trim_bounded_without_manual_trim();
             test_auto_trim_live_heap_geometric_backoff();
+            test_auto_trim_sparse_pinned_bounded();
             test_mt_trim_unlocked_syscalls_stress();
             test_mt_slab_trim_adversarial_stress();
             return 0;
@@ -20493,6 +20651,7 @@ int main(int argc, char **argv) {
     test_mt_destroy_free_slow_epoch_flush();
     test_mt_auto_trim_bounded_without_manual_trim();
     test_auto_trim_live_heap_geometric_backoff();
+    test_auto_trim_sparse_pinned_bounded();
     test_mt_main_thread_doorbell_flush();
     test_mt_doorbell_concurrent_trim_stress();
     test_mt_parent_drop_concurrent_trim();

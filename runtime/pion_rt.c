@@ -1899,6 +1899,13 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM uint32_t pion_slab_adv
 
 /* Under slab_pages_lock(): the hidden slots of an advised page go back on
  * its head (free_seen already counts them). */
+#ifdef PION_PROF
+static PION_COLD size_t pion_slab_mask_bytes(uint32_t mask) {
+    uint32_t n = 0;
+    for (uint32_t m = mask & ~(uint32_t)PION_SLAB_ADVISING; m; m &= m - 1u) ++n;
+    return (size_t)n << PION_SLAB_GRAN_SHIFT;
+}
+#endif
 /* Single caller (pion_slab_pop_remote_cold); GCC folds smaller inline, Clang keeps out of line. */
 #if defined(__clang__)
 static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_unhide(PionSlabPage *page) {
@@ -1908,6 +1915,10 @@ static PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_unhide(PionSlabPage *
     uint32_t old = page->advised_mask;
     if (!old) return;
     uint32_t cls = pion_page_cls(page), size = pion_slab_sizes[cls];
+#ifdef PION_PROF
+    size_t adv = pion_slab_mask_bytes(old);
+    if (adv) pion_prof_on_reserved_add(adv);
+#endif
     page->advised_mask = 0;
 #if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
     pion_slab_madvise(page, old, MADV_FREE_REUSE);
@@ -2518,7 +2529,7 @@ __typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
                 vm->mapped_pages--;
                 cur->head = NULL;
                 cur->capacity = 0;
-                cur->advised_mask = PION_SLAB_ADVISING;
+                cur->advised_mask |= PION_SLAB_ADVISING;
                 /* Preserve the links until Phase B scrubs dead pages;
                  * head-insert reverses descending order to ascending. */
                 cur->next = unmap_head;
@@ -2529,7 +2540,15 @@ __typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
             pion_slab_add_live(live, cur);
             if (pion_page_flags(cur) & PION_SLAB_DIRTY) {
                 pion_page_clr_flag(cur, PION_SLAB_DIRTY);
-                if (cur->head && pion_slab_advise_page(cur)) adv_batch[adv_n++] = cur;
+                if (cur->head) {
+                    uint32_t newly = pion_slab_advise_page(cur);
+                    if (newly) {
+#ifdef PION_PROF
+                        pion_prof_on_reserved_sub(pion_slab_mask_bytes(newly));
+#endif
+                        adv_batch[adv_n++] = cur;
+                    }
+                }
             }
             link = &cur->next;
         }
@@ -2577,7 +2596,7 @@ __typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
         g_lvm[i].p = NULL;
     }
 #endif
-    size_t next_at = 2u * vm->mapped_pages;
+    size_t next_at = vm->mapped_pages + (vm->mapped_pages >> 2);
     if (next_at < PION_SLAB_AUTO_TRIM_MIN) next_at = PION_SLAB_AUTO_TRIM_MIN;
     vm->auto_trim_at = next_at;
     uint64_t new_ep = atomic_load_explicit(&vm->trim_epoch, memory_order_relaxed) + 1u;
@@ -2595,17 +2614,31 @@ __typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
     while (unmap_head) {
         PionSlabPage *first = unmap_head, *next = first->next;
         size_t bytes = PION_SLAB_CHUNK_BYTES;
+#ifdef PION_PROF
+        size_t run_advised = 0;
+#endif
 #ifdef PION_LARGE_VM
         if (first->capacity) bytes = (size_t)(uintptr_t)first->link[1];
         else
 #endif
-#ifndef _WIN32
-        while (next && !next->capacity && (uintptr_t)first + bytes == (uintptr_t)next) {
-            next = next->next;
-            bytes += PION_SLAB_CHUNK_BYTES;
-        }
+#if defined(PION_PROF) || !defined(_WIN32)
+        {
+#ifdef PION_PROF
+            run_advised = pion_slab_mask_bytes(first->advised_mask);
 #endif
+#ifndef _WIN32
+            while (next && !next->capacity && (uintptr_t)first + bytes == (uintptr_t)next) {
+#ifdef PION_PROF
+                run_advised += pion_slab_mask_bytes(next->advised_mask);
+#endif
+                next = next->next;
+                bytes += PION_SLAB_CHUNK_BYTES;
+            }
+#endif
+        }
+#else
         (void)0;
+#endif
         unmap_head = next;
 #ifdef _WIN32
         if (!VirtualFree(first, 0, MEM_RELEASE)) {
@@ -2617,7 +2650,7 @@ __typeof__(g_slab_vm) *vm = &g_slab_vm; PION_PIN_PTR(vm);
         }
         pion_heap_uncharge(bytes);
 #ifdef PION_PROF
-        pion_prof_on_reserved_sub(bytes);
+        pion_prof_on_reserved_sub(bytes > run_advised ? bytes - run_advised : 0);
 #endif
     }
 #ifdef _WIN32
