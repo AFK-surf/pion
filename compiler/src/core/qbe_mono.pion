@@ -354,7 +354,7 @@ fn qbe_cached_nominal_walk(
   }
   let mut sub_cycle = false
   let found = if is_struct {
-    match qbe_lookup_struct_info_with_pkg(g, name) {
+    match qbe_lookup_struct_info_with_pkg(g, name, prop=true) {
       Some((sinfo, sub_pkg)) => {
         seen.set(ckey, true)
         seen_list.push(ckey)
@@ -609,7 +609,7 @@ fn qbe_ty_has_bound_eq(
       if ty_seen.contains(sk) { return false }
       ty_seen.set(sk, true)
       let (tps, ftys, sp) = match ty {
-        TStruct(_, _) => match qbe_lookup_struct_info_with_pkg(g, name) { Some((si, p)) => (si.decl.type_params, si.field_tys, p); None => return false }
+        TStruct(_, _) => match qbe_lookup_struct_info_with_pkg(g, name, prop=true) { Some((si, p)) => (si.decl.type_params, si.field_tys, p); None => return false }
         _ => match qbe_lookup_enum_info_with_pkg(g, name) {
           Some((ei, p)) => { let fs : Array[Ty] = []; for v in ei.variants { fs.extend(v.field_tys) }; (ei.decl.type_params, fs, p) }
           None => return false
@@ -677,7 +677,7 @@ fn qbe_stmts_have_map(
         ECall(callee, args, sp) => {
           if into_uses(args, sp) { return 1 }
           match callee {
-            EIdent(cname, _) => if cur_tc.fns.get(cname) is Some(fi) && call_uses(fi, g.mono_pkg, args, sp, 0) { return 1 }
+            EIdent(cname, _) => if qbe_ask_tc_fn(g, cur_tc, cname) is Some(fi) && call_uses(fi, g.mono_pkg, args, sp, 0) { return 1 }
             EPath(qual, mem, _) => match resolve_alias_pkg(cur_tc, qual) {
               Some(ipkg) => if ipkg.tc.fns.get(mem) is Some(fi) && call_uses(fi, qbe_norm_mono_pkg(g, ipkg.name), args, sp, 0) { return 1 }
               None => if qbe_method_key_fn(g, cur_tc, canon_target_type_name(cur_tc, qual) + "::" + mem) is Some((fi, fp)) && call_uses(fi, fp, args, sp, 0) { return 1 }
@@ -688,7 +688,7 @@ fn qbe_stmts_have_map(
         }
         EIdent(cname, _) => {
           if cname == "Map" { return 1 }
-          match cur_tc.fns.get(cname) {
+          match qbe_ask_tc_fn(g, cur_tc, cname) {
             Some(cf) =>
               if cf.decl.type_params.length() > 0 && qbe_fn_uses_map_inner(g, cf, g.mono_pkg, visited, visited_list, cycle_flag) { 1 } else { -1 }
             None => -1
@@ -831,8 +831,7 @@ fn qbe_fn_uses_map(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
   let saved_subst = g.cur_type_subst; g.cur_type_subst = Map([])
   let res = qbe_fn_uses_map_inner(g, finfo, mpkg, visited, visited_list, cycle_flag)
   g.cur_type_subst = saved_subst
-  let cur = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
-  ctc.emit_cache.fn_mono_flags.set(k, cur | 4096 | (if res { 8192 } else { 0 }))
+  qbe_fn_mono_flag_set(g, ctc, k, 4096 | (if res { 8192 } else { 0 }))
   if !res {
     let mut i = 0
     while i < visited_list.length() {
@@ -864,7 +863,7 @@ fn qbe_array_elem_layout_depends_on_param(g : QbeGen, e : Ty) -> Bool {
     TTuple(es) => es.length() >= 2 && es.length() <= 8 && qbe_ty_has_param(e)
     TStruct(name, _) =>
       qbe_ty_has_param(e) &&
-      match qbe_lookup_struct_info(g, name) {
+      match qbe_lookup_struct_info(g, name, prop=true) {
         Some(si) => si.decl.is_val
         None => true
       }
@@ -899,7 +898,7 @@ fn qbe_ty_has_tparam_array(g : QbeGen, ty : Ty, seen : Map[String, Bool]) -> Boo
       let fields : Array[Ty] = []
       let mut found = false
       let mut sub_pkg = g.mono_pkg
-      match qbe_lookup_struct_info_with_pkg(g, name) {
+      match qbe_lookup_struct_info_with_pkg(g, name, prop=true) {
         Some((si, sp)) => {
           found = true
           sub_pkg = sp
@@ -1425,6 +1424,7 @@ fn qbe_tparam_has_eq_or_op(
     return qbe_fn_body_has_eq(g, finfo, norm_decl_pkg) ||
       qbe_fn_body_has_arith(g, finfo, norm_decl_pkg)
   }
+  if norm_decl_pkg == "" || norm_decl_pkg == g.tc.pkg_name { pkg_asks_fn_decl(g, g.tc, finfo.decl) }
   let fk = span_key(finfo.decl.span)
   if qbe_tparam_in_tc_eq_or_op(g.tc, fk, tp) {
     return true
@@ -1521,7 +1521,7 @@ fn qbe_canon_ty_scan(
       seen.set(sk, true)
       let (tparams, ftys, sub_pkg) = match ty {
         TStruct(_, _) =>
-          match qbe_lookup_struct_info_with_pkg(g, sname) {
+          match qbe_lookup_struct_info_with_pkg(g, sname, prop=true) {
             Some((sinfo, sp)) => (sinfo.decl.type_params, sinfo.field_tys, sp)
             None => return sargs.length() > 0
           }
@@ -1869,7 +1869,7 @@ fn qbe_canon_strip_escapes_stmts(stmts : Array[Stmt], fresh : Map[String, Bool])
 fn qbe_canon_user_method(g : QbeGen, cur_tc : TypeChecker, mk : String) -> Bool {
   let qp = split_qual_name(mk)
   if qp.prefix != "" && has_qual_sep(qp.name) {
-    if g.tc.pkg_name != "" && qp.prefix == g.tc.pkg_name && g.tc.methods.contains(qp.name) {
+    if g.tc.pkg_name != "" && qp.prefix == g.tc.pkg_name && qbe_ask_tc_meth(g, g.tc, qp.name) is Some(_) {
       return true
     }
     match lookup_imported_pkg_transitive(g.tc, qp.prefix) {
@@ -1877,7 +1877,7 @@ fn qbe_canon_user_method(g : QbeGen, cur_tc : TypeChecker, mk : String) -> Bool 
       None => ()
     }
   }
-  cur_tc.methods.contains(mk)
+  qbe_ask_tc_meth(g, cur_tc, mk) is Some(_)
 }
 
 ///|
@@ -2253,9 +2253,11 @@ fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Boo
   let key = qbe_generic_decl_key(g, finfo, norm_pkg)
   let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let ec_key = if g.target_wasm { "W|" + key } else { key }
-  match cur_tc.emit_cache.canon_unsafe.get(ec_key) {
-    Some(u) => return u
-    None => ()
+  let ask_mode = pir_get_lg(g).asks is Some(_)
+  if ask_mode {
+    match g.unit_canon_unsafe.get(ec_key) { Some(u) => return u; None => () }
+  } else {
+    match cur_tc.emit_cache.canon_unsafe.get(ec_key) { Some(u) => return u; None => () }
   }
   let fd = finfo.decl
   let saved_pkg = g.mono_pkg
@@ -2297,7 +2299,7 @@ fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Boo
       acc.local_unsafe = true
     }
   }
-  cur_tc.emit_cache.canon_unsafe.set(ec_key, acc.local_unsafe)
+  if ask_mode { g.unit_canon_unsafe.set(ec_key, acc.local_unsafe) } else { cur_tc.emit_cache.canon_unsafe.set(ec_key, acc.local_unsafe) }
   if acc.key_tps.length() > 0 {
     cur_tc.emit_cache.canon_key_tps.set(ec_key, acc.key_tps)
   }
@@ -2455,12 +2457,15 @@ fn qbe_canon_sites(
 ) -> Option[Array[QbeCanonSite]] {
   let decl_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let ck = (if g.release { "R|" } else { "D|" }) + qbe_generic_decl_key(g, finfo, norm_pkg) + "|" + eq_slots.join(",")
-  match decl_tc.emit_cache.canon_sites.get(ck) {
-    Some(r) => return r
-    None => ()
-  }
-  decl_tc.emit_cache.canon_sites.set(ck, None)
   let lg = pir_get_lg(g)
+  let ask_mode = lg.asks is Some(_)
+  if ask_mode {
+    match g.unit_canon_sites.get(ck) { Some(r) => return r; None => () }
+    g.unit_canon_sites.set(ck, None)
+  } else {
+    match decl_tc.emit_cache.canon_sites.get(ck) { Some(r) => return r; None => () }
+    decl_tc.emit_cache.canon_sites.set(ck, None)
+  }
   let fd = finfo.decl
   let res = if fd.params.length() != finfo.param_tys.length() {
     None
@@ -2478,7 +2483,7 @@ fn qbe_canon_sites(
       None => None
     }
   }
-  decl_tc.emit_cache.canon_sites.set(ck, res)
+  if ask_mode { g.unit_canon_sites.set(ck, res) } else { decl_tc.emit_cache.canon_sites.set(ck, res) }
   res
 }
 

@@ -50,7 +50,7 @@ if [ -z "${TOOLCHAINS:-}" ] && ! _pu_ccver_nonempty "${PION_E2E_CCVER_SEED:-}"; 
 fi
 
 export PION_NO_PROVENANCE=1 PION_CAS_TRACE=1
-mkdir "$TMP_DIR/units" "$TMP_DIR/errors" "$TMP_DIR/shadow" "$TMP_DIR/shadow_dyn" "$TMP_DIR/waves"
+mkdir "$TMP_DIR/units" "$TMP_DIR/errors" "$TMP_DIR/shadow" "$TMP_DIR/shadow_dyn" "$TMP_DIR/waves" "$TMP_DIR/decls"
 python3 -SI "$HERE/errors.py" "$PIONC" "$TMP_DIR/errors" > "$TMP_DIR/errors.log" 2>&1 &
 errors=$!
 python3 -SI "$HERE/shadow.py" "$PIONC" "$TMP_DIR/shadow" 16 "$BASE_SHADOW_SEED" > "$TMP_DIR/shadow.log" 2>&1 &
@@ -59,9 +59,12 @@ python3 -SI "$HERE/shadow.py" "$PIONC" "$TMP_DIR/shadow_dyn" 8 "$SHADOW_SEED" > 
 shadow_dyn=$!
 python3 -SI "$HERE/waves.py" "$PIONC" "$TMP_DIR/waves" > "$TMP_DIR/waves.log" 2>&1 &
 waves=$!
+python3 -SI "$HERE/decls.py" "$PIONC" "$TMP_DIR/decls" > "$TMP_DIR/decls.log" 2>&1 &
+decls=$!
 python3 -SI "$HERE/units.py" "$PIONC" "$TMP_DIR/units"
 wait "$errors" || { cat "$TMP_DIR/errors.log" >&2; exit 1; }
 wait "$shadow" || { cat "$TMP_DIR/shadow.log" >&2; echo "FAIL (pkg_units_incremental): reproduce with PION_SHADOW_SEED=$BASE_SHADOW_SEED" >&2; exit 1; }
 wait "$shadow_dyn" || { cat "$TMP_DIR/shadow_dyn.log" >&2; echo "FAIL (pkg_units_incremental): dynamic shadow failed; reproduce with PION_SHADOW_SEED=$SHADOW_SEED" >&2; exit 1; }
 wait "$waves" || { cat "$TMP_DIR/waves.log" >&2; exit 1; }
-cat "$TMP_DIR/errors.log" "$TMP_DIR/shadow.log" "$TMP_DIR/shadow_dyn.log" "$TMP_DIR/waves.log"
+wait "$decls" || { cat "$TMP_DIR/decls.log" >&2; exit 1; }
+cat "$TMP_DIR/errors.log" "$TMP_DIR/shadow.log" "$TMP_DIR/shadow_dyn.log" "$TMP_DIR/waves.log" "$TMP_DIR/decls.log"

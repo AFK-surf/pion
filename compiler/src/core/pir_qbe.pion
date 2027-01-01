@@ -246,7 +246,7 @@ fn pir_lookup_imported_tc(g : QbeGen, name : String) -> Option[(TypeChecker, Str
 /// Fast local-first `StructInfo` lookup that avoids `qbe_qualify_struct_info`
 /// deep-cloning for current-package structs (`llbc.pion` qualifies local types
 /// as `<pkg>::Name`, while `g.tc.structs` already stores them in local scope).
-fn pir_lookup_struct_info(g : QbeGen, name : String, layout~ : Bool = false) -> Option[StructInfo] {
+fn pir_lookup_struct_info(g : QbeGen, name : String, layout~ : Bool = false, prop~ : Bool = false) -> Option[StructInfo] {
   if g.mono_pkg == "" {
     let norm = if starts_with_str(name, "@canon:") {
       slice_str(name, 7, name.length())
@@ -254,22 +254,24 @@ fn pir_lookup_struct_info(g : QbeGen, name : String, layout~ : Bool = false) -> 
       name
     }
     let local_n = pir_strip_local_pkg_name(g, norm)
-    if g.tc.structs.get(local_n) is Some(si) { return Some(si) }
-    if !layout { return qbe_lookup_struct_info(g, name) }
+    let hit = g.tc.structs.get(local_n)
+    if !has_qual_sep(local_n) { pkg_asks_decl(g, if prop { "p" } else { "s" }, local_n, match hit { Some(si) => si.decl.span.file; None => "" }) }
+    if hit is Some(si) { return Some(si) }
+    if !layout { return qbe_lookup_struct_info(g, name, prop=prop) }
     match pir_lookup_imported_tc(g, norm) {
       Some((itc, q_name)) => match itc.structs.get(q_name) { Some(si) => return Some(si); None => () }
       None => ()
     }
   }
-  qbe_lookup_struct_info(g, name)
+  qbe_lookup_struct_info(g, name, prop=prop)
 }
 
 ///|
 /// Fast `StructInfo` layout lookup when callers only need `field_names` /
 /// `field_muts` / `is_val` (avoids `qbe_qualify_struct_info` for both local and
 /// imported structs).
-fn pir_lookup_struct_layout(g : QbeGen, name : String) -> Option[StructInfo] {
-  pir_lookup_struct_info(g, name, layout=true)
+fn pir_lookup_struct_layout(g : QbeGen, name : String, prop~ : Bool = false) -> Option[StructInfo] {
+  pir_lookup_struct_info(g, name, layout=true, prop=prop)
 }
 
 ///|
@@ -278,7 +280,9 @@ fn pir_lookup_struct_layout(g : QbeGen, name : String) -> Option[StructInfo] {
 fn pir_lookup_enum_info(g : QbeGen, name : String, layout~ : Bool = false) -> Option[EnumInfo] {
   if g.mono_pkg == "" {
     let local_n = pir_strip_local_pkg_name(g, name)
-    if g.tc.enums.get(local_n) is Some(ei) { return Some(ei) }
+    let hit = g.tc.enums.get(local_n)
+    if !has_qual_sep(local_n) { pkg_asks_decl(g, "e", local_n, match hit { Some(ei) => ei.decl.span.file; None => "" }) }
+    if hit is Some(ei) { return Some(ei) }
     if !layout { return qbe_lookup_enum_info(g, name) }
     match pir_lookup_imported_tc(g, name) {
       Some((itc, q_name)) => match itc.enums.get(q_name) { Some(ei) => return Some(ei); None => () }
@@ -299,7 +303,7 @@ fn pir_unqual_val_ty(g : QbeGen, ty : Ty, unqual_tuple : Bool) -> Option[Ty] {
   match ty {
     TStruct(n, targs) =>
       if targs.length() == 0 {
-        match pir_lookup_struct_layout(g, n) {
+        match pir_lookup_struct_layout(g, n, prop=true) {
           Some(si) => if !si.decl.is_val { return None }
           None => ()
         }
@@ -375,7 +379,7 @@ fn pir_needs_rc(g : QbeGen, ty : Ty) -> Bool {
     | TMap(_, _) => true
     TStruct(n, targs) =>
       if targs.length() == 0 {
-        match pir_lookup_struct_layout(g, n) {
+        match pir_lookup_struct_layout(g, n, prop=true) {
           Some(si) => if !si.decl.is_val { true } else { !pir_is_packed_val_ty(g, ty) }
           None => qbe_is_obj_ty(g, ty)
         }
@@ -557,6 +561,7 @@ fn pir_lookup_citem_fn(g : QbeGen, lg : LG, key : String) -> Option[(String, Str
       match pir_lookup_impl_fn(g, lg, key) {
         Some((tc, ii, fi)) => {
           pkg_asks_read(lg, tc, fi.decl)
+          pkg_asks_decl_lg(lg, tc, "i", ii.target_type, "")
           let item = "impl:" + ii.decl.trait_name + "::" + ii.decl.target_type + "::" + fi.decl.name
           return Some((tc.pkg_name, item, tc, fi))
         }
@@ -576,6 +581,7 @@ fn pir_lookup_citem_fn(g : QbeGen, lg : LG, key : String) -> Option[(String, Str
     }
   }
   pkg_asks_read(lg, hit.2, hit.3.decl)
+  pkg_asks_decl_lg(lg, hit.2, if has_qual_sep(hit.1) { "m" } else { "f" }, hit.1, if hit.3.decl.type_params.length() > 0 { "" } else { hit.3.decl.span.file })
   Some(hit)
 }
 
@@ -658,10 +664,15 @@ fn pir_expr_immortal_returns_only(e : Expr) -> Bool {
 fn pir_lower_fn_cached(lg : LG, tc : TypeChecker, fd : FnDecl, fi : FnInfo, key : String) -> Option[LFnDef] {
   if !pkg_body_read(lg, tc, fd) { return None }
   match lg.pir_fn_cache.get(key) {
-    Some(cached) => cached
+    Some(cached) => {
+      if lg.asks is Some(a) && a.fn_decls.get(key) is Some(ds) { pkg_asks_replay_decls(a, ds) }
+      cached
+    }
     None => {
-      if tc.stub_pir_fn_cache.get(key) is Some(seed) { return seed }
+      if lg.asks is None && tc.stub_pir_fn_cache.get(key) is Some(seed) { return seed }
+      let (saved_cap, cap) : (Option[(Array[String], Map[String, Bool])], Array[String]) = match lg.asks { Some(a) => { let s = a.fn_cap; let c : Array[String] = []; a.fn_cap = Some((c, Map([]))); (s, c) }; None => (None, []) }
       let res = pir_lower_fn_subst(lg, tc, fd, fi, Map([]), key)
+      if lg.asks is Some(a) { a.fn_cap = saved_cap; a.fn_decls.set(key, cap); if saved_cap is Some(_) { pkg_asks_replay_decls(a, cap) } }
       lg.pir_fn_cache.set(key, res)
       if lg.asks is Some(_) && body_size(fd) > PKG_KEEP_STMTS && !lg.pir_fn_gone.contains(key) { lg.pir_fn_long.push(key) }
       res
