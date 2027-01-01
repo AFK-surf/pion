@@ -747,3 +747,119 @@ test "stub: the repository's default expressions keep their nodes" {
     assert_true(n > 0 && diff == "", path + " " + diff)
   }
 }
+
+///|
+test "stub: prune unreachable private struct/enum while keeping reachable and shadowing contracts" {
+  // 1. exports_internals=true (via pub generic `id`) still prunes unreachable
+  //    private struct/enum (including #derive(Eq)) and leaves codegen text invariant.
+  let make_src = fn(dead_s : String, dead_e : String) -> String {
+    "pub fn id[T](x : T) -> T { x }\n" +
+    "#derive(Eq)\nstruct DeadS { " + dead_s + " }\n" +
+    "#derive(Eq)\nenum DeadE { " + dead_e + " }\n" +
+    "pub fn DeadS() -> Int { 9 }\n" +
+    "struct DeadOwner { v : Int }\n" +
+    "fn DeadOwner::dead_m(self : DeadOwner) -> Int { self.v }\n" +
+    "pub struct PubWrap { priv inner : PrivField }\n" +
+    "struct PrivField { mid : PrivMid }\n" +
+    "struct PrivMid { leaf : PrivLeaf }\n" +
+    "enum PrivLeaf { LeafA(Int); LeafB }\n" +
+    "struct PrivSig { s : Int }\n" +
+    "pub fn take_sig(x : PrivSig) -> Int { x.s }\n" +
+    "struct PrivDef { d : Int }\n" +
+    "pub fn use_def(x~ : Int = PrivDef::{ d: 3 }.d) -> Int { x }\n" +
+    "struct PrivLit { l : Int }\n" +
+    "struct PrivLet { z : Int }\n" +
+    "enum PrivPat { PatV(Int); PatW }\n" +
+    "enum PrivDot { DotA }\n" +
+    "fn take_dot(x : PrivDot) -> Int { 1 }\n" +
+    "struct PrivPath { p : Int }\n" +
+    "fn PrivPath::mk() -> PrivPath { PrivPath::{ p: 5 } }\n" +
+    "struct PrivClo { c : Int }\n" +
+    "struct PrivRecv { r : Int }\n" +
+    "pub fn PrivRecv::get(self : PrivRecv) -> Int { self.r }\n" +
+    "struct PrivTr { t : Int }\n" +
+    "trait PrivT { fn f(self : Self, x : PrivTr) -> Int }\n" +
+    "struct PrivImp { m : Int }\n" +
+    "struct PrivImpBody { b : Int }\n" +
+    "impl PrivT for PrivImp { fn f(self : PrivImp, x : PrivTr) -> Int { let _ = PrivImpBody::{ b: x.t }; self.m } }\n" +
+    "struct PrivConst { k : Int }\n" +
+    "let PK : PrivConst = PrivConst::{ k: 7 }\n" +
+    "pub fn gen_all[T](x : T, p : PrivPat) -> Int {\n" +
+    "  let _ : PrivLet = PrivLet::{ z: 1 }\n" +
+    "  let _ = fn(a : PrivClo) -> Int { a.c }\n" +
+    "  let _ = PrivLit::{ l: 2 }\n" +
+    "  let _ = PrivPath::mk()\n" +
+    "  let _ = take_dot(.DotA)\n" +
+    "  let _ = PK.k\n" +
+    "  match p { PatV(n) => n; PatW => 0 }\n" +
+    "}\n"
+  }
+  let s1 = make_src("a : Int", "DeadVar(Int)")
+  let s2 = make_src("a : Int; b : Double; c : String", "DeadVar(Int, Double); DeadExtra(Double)")
+  let c1 = ie_check("dep", "dep.pion", s1, [])
+  let c2 = ie_check("dep", "dep.pion", s2, [])
+  assert_true(c1.diagnostics.length() == 0 && c2.diagnostics.length() == 0, check_result_to_json(c1.diagnostics) + check_result_to_json(c2.diagnostics))
+  assert_true(c1.tc.exports_internals, "test expects exports_internals=true")
+  let st1 = emit_pion_stub_ex_tc(c1.pkg, c1.tc, "", "")
+  let st2 = emit_pion_stub_ex_tc(c2.pkg, c2.tc, "", "")
+  assert_eq(stub_codegen_text(st2), stub_codegen_text(st1))
+  for gone in ["struct DeadS", "enum DeadE", "struct DeadOwner", "DeadVar("] {
+    assert_true(!st1.contains(gone), gone + "\n" + st1)
+  }
+  for tok in ["s:DeadS", "s:DeadOwner", "e:DeadE", "v:DeadVar=DeadE"] {
+    assert_true(st1.contains(tok), tok + "\n" + st1)
+  }
+  assert_true(stub_has_top_level_name(st1, "a", "DeadVar") && stub_has_top_level_name(st1, "v", "DeadVar"), st1)
+  assert_true(!stub_has_top_level_name(st1, "a", "DeadOwner") && !stub_has_top_level_name(st1, "v", "DeadOwner"), st1)
+  assert_true(stub_has_top_level_name(st1, "a", "DeadS") && !stub_has_top_level_name(st1, "v", "DeadS"), st1)
+  assert_true(stub_has_top_level_name("// @pion-hidden v:=E\npub fn ok() -> Int { 1 }\n", "v", "X"), "malformed v: fails closed")
+  assert_true(stub_has_top_level_name("// @pion-hidden v:A=\npub fn ok() -> Int { 1 }\n", "a", "X"), "trailing = fails closed")
+  for kept in [
+    "struct PrivField", "struct PrivMid", "enum PrivLeaf", "struct PrivSig",
+    "struct PrivDef", "struct PrivLit", "struct PrivLet", "enum PrivPat",
+    "enum PrivDot", "struct PrivPath", "struct PrivClo", "struct PrivRecv",
+    "struct PrivTr", "struct PrivImp", "struct PrivConst",
+  ] {
+    assert_true(stub_codegen_text(st1).contains(kept), kept + "\n" + st1)
+  }
+  // Changing a field on a reachable private struct MUST change stub_codegen_text.
+  let c_mod = ie_check("dep", "dep.pion", s1.replace("struct PrivMid { leaf : PrivLeaf }", "struct PrivMid { leaf : PrivLeaf; extra : Double }"), [])
+  assert_true(stub_codegen_text(emit_pion_stub_ex_tc(c_mod.pkg, c_mod.tc, "", "")) != stub_codegen_text(st1), "reachable field edit must invalidate")
+  // prune_priv=false keeps unreachable private struct/enum definitions in full.
+  let unpruned = emit_file_stub(c1.pkg.files[0])
+  assert_true(unpruned.contains("struct DeadS") && unpruned.contains("enum DeadE"), unpruned)
+  // Stub round-trip preserves s:/e:/v:, keeps pub fn DeadS(), and still emits E_PRIVATE_SYMBOL.
+  let parsed = ie_check("dep", "dep.pionstub", st1, [])
+  assert_true(parsed.diagnostics.length() == 0, check_result_to_json(parsed.diagnostics))
+  assert_true(parsed.tc.fns.contains("DeadS") && parsed.tc.structs.contains("DeadS") && parsed.tc.enums.contains("DeadE"), "s:/e: must not clobber fn DeadS")
+  assert_true(emit_pion_stub_ex_tc(parsed.pkg, parsed.tc, "", "").contains("v:DeadVar=DeadE"), "round-trip keeps v:")
+  let call_pub = sp_check(parsed, "import \"dep\"\npub fn ok() -> Int { dep::DeadS() }\n")
+  assert_true(call_pub.diagnostics.length() == 0, check_result_to_json(call_pub.diagnostics))
+  for bad in [
+    "pub fn f(x : dep::DeadS) -> Unit { () }",
+    "pub fn f(x : dep::DeadE) -> Unit { () }",
+    "pub fn f() -> Int { let _ = dep::DeadE::DeadVar(1); 0 }",
+    "pub fn f() -> Int { let _ = dep::DeadVar(1); 0 }",
+  ] {
+    let r = sp_check(parsed, "import \"dep\"\n" + bad + "\n")
+    assert_true(r.diagnostics.length() >= 1 && r.diagnostics[0].code == "E_PRIVATE_SYMBOL", bad + ": " + check_result_to_json(r.diagnostics))
+  }
+  // 2. Variant shadowing: later pruned private enum wins variant_to_enum via NAMES_MARK;
+  //    earlier pruned private enum does not clobber later pub enum.
+  let sh_after = ie_check("dep", "dep.pion", "pub enum PubE { Shared }\nenum PrivAfter { Shared; Solo }\npub fn a() -> Int { 1 }\npub fn b() -> Int { 2 }\npub fn c() -> Int { 3 }\npub fn d() -> Int { 4 }\n", [])
+  let sh_after_stub = emit_pion_stub_ex_tc(sh_after.pkg, sh_after.tc, "", "")
+  assert_true(sh_after_stub.contains(NAMES_MARK) && sh_after_stub.contains("v:Shared=PrivAfter") && stub_codegen_text(sh_after_stub).contains("v:Shared=PrivAfter"), sh_after_stub)
+  assert_true(!stub_codegen_text(sh_after_stub).contains("Solo"), sh_after_stub)
+  let sh_after_parsed = ie_check("dep", "dep.pionstub", sh_after_stub, [])
+  assert_eq(sh_after_parsed.tc.variant_to_enum.get("Shared"), Some("PrivAfter"))
+  let sh_before = ie_check("dep", "dep.pion", "enum PrivBefore { Shared; SoloB }\npub enum PubE { Shared }\npub fn a() -> Int { 1 }\npub fn b() -> Int { 2 }\npub fn c() -> Int { 3 }\npub fn d() -> Int { 4 }\n", [])
+  let sh_before_stub = emit_pion_stub_ex_tc(sh_before.pkg, sh_before.tc, "", "")
+  assert_true(!sh_before_stub.contains("v:Shared=PrivBefore") && sh_before_stub.contains("e:PrivBefore"), sh_before_stub)
+  let sh_before_parsed = ie_check("dep", "dep.pionstub", sh_before_stub, [])
+  assert_eq(sh_before_parsed.tc.variant_to_enum.get("Shared"), Some("PubE"))
+  // 3. Re-exported enum variant collision puts pruned private variant in NAMES_MARK.
+  let rex = ie_check("rex", "rex.pion", "pub enum ReE { ReV }", [])
+  let rx_dep = ie_check("dep", "dep.pion", "import \"rex\" as r\npub use r::ReE as ReE\nenum PrivRx { ReV; Uniq }\npub fn a() -> Int { 1 }\npub fn b() -> Int { 2 }\npub fn c() -> Int { 3 }\npub fn d() -> Int { 4 }\n", [imported_pkg_new("rex", rex.tc)])
+  let rx_stub = emit_pion_stub_ex_tc(rx_dep.pkg, rx_dep.tc, "", "")
+  assert_true(stub_codegen_text(rx_stub).contains("v:ReV=PrivRx") && !stub_codegen_text(rx_stub).contains("Uniq"), rx_stub)
+}

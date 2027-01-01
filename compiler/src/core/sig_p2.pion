@@ -5554,110 +5554,102 @@ fn stub_write_stmts_loc(sb : StringBuilder, loc : StubLocCtx, stmts : Array[Stmt
 }
 
 ///|
+fn stub_collect_refs_ty(ty : TypeExpr, ts : Array[String]) -> Unit {
+  match ty {
+    TyName(n, args, _) => { ts.push(n); for a in args { stub_collect_refs_ty(a, ts) } }
+    TyFn(ps, r, _) => { for p in ps { stub_collect_refs_ty(p, ts) }; stub_collect_refs_ty(r, ts) }
+    TyTuple(es, _) => { for e in es { stub_collect_refs_ty(e, ts) } }
+    _ => ()
+  }
+}
+
+///|
 /// Collect identifiers/method names referenced inside `e` for private-helper
 /// reachability from generic fns/impls and complex pub default args.
 fn stub_collect_refs_expr(
   e : Expr,
   out_names : Array[String],
   out_methods : Array[String],
+  out_types~ : Option[Array[String]] = None,
 ) -> Unit {
   match e {
     EIdent(name, _) => out_names.push(name)
     EPath(q, m, _) => {
       out_names.push(q + "::" + m)
       out_names.push(m)
+      if out_types is Some(ts) { ts.push(q) }
     }
-    EDotVariant(_, args, _) => stub_collect_refs_exprs(args, out_names, out_methods)
-    EUnary(_, inner, _) | EMutArg(inner, _) | EMove(inner, _) | EAs(inner, _, _) | ETry(inner, _) =>
-      stub_collect_refs_expr(inner, out_names, out_methods)
+    EDotVariant(vn, args, _) => {
+      if out_types is Some(ts) { ts.push(vn) }
+      stub_collect_refs_exprs(args, out_names, out_methods, out_types=out_types)
+    }
+    EAs(inner, ty, _) => {
+      if out_types is Some(ts) { stub_collect_refs_ty(ty, ts) }
+      stub_collect_refs_expr(inner, out_names, out_methods, out_types=out_types)
+    }
+    EUnary(_, inner, _) | EMutArg(inner, _) | EMove(inner, _) | ETry(inner, _) =>
+      stub_collect_refs_expr(inner, out_names, out_methods, out_types=out_types)
     EIs(inner, pat, _) => {
-      stub_collect_refs_expr(inner, out_names, out_methods)
-      stub_collect_refs_pat(pat, out_names)
+      stub_collect_refs_expr(inner, out_names, out_methods, out_types=out_types)
+      stub_collect_refs_pat(pat, out_names, out_types=out_types)
     }
-    EBinary(_, lhs, rhs, _) => {
-      stub_collect_refs_expr(lhs, out_names, out_methods)
-      stub_collect_refs_expr(rhs, out_names, out_methods)
+    EBinary(_, lhs, rhs, _) | EIndex(lhs, rhs, _) | EScope(lhs, rhs, _) | ESpawn(lhs, rhs, _) => {
+      stub_collect_refs_expr(lhs, out_names, out_methods, out_types=out_types)
+      stub_collect_refs_expr(rhs, out_names, out_methods, out_types=out_types)
     }
     ECall(callee, args, _) => {
-      stub_collect_refs_expr(callee, out_names, out_methods)
-      stub_collect_refs_exprs(args, out_names, out_methods)
+      stub_collect_refs_expr(callee, out_names, out_methods, out_types=out_types)
+      stub_collect_refs_exprs(args, out_names, out_methods, out_types=out_types)
     }
-    EField(obj, _, _) => stub_collect_refs_expr(obj, out_names, out_methods)
+    EField(obj, _, _) | ENamedArg(_, _, obj, _) =>
+      stub_collect_refs_expr(obj, out_names, out_methods, out_types=out_types)
     EMethodCall(recv, mname, args, _) => {
       out_methods.push(mname)
-      stub_collect_refs_expr(recv, out_names, out_methods)
-      stub_collect_refs_exprs(args, out_names, out_methods)
-    }
-    EIndex(obj, idx, _) => {
-      stub_collect_refs_expr(obj, out_names, out_methods)
-      stub_collect_refs_expr(idx, out_names, out_methods)
+      stub_collect_refs_expr(recv, out_names, out_methods, out_types=out_types)
+      stub_collect_refs_exprs(args, out_names, out_methods, out_types=out_types)
     }
     EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) =>
-      stub_collect_refs_exprs(elems, out_names, out_methods)
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(base) => stub_collect_refs_expr(base, out_names, out_methods)
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        stub_collect_refs_expr(fields[i].value, out_names, out_methods)
-        i = i + 1
-      }
+      stub_collect_refs_exprs(elems, out_names, out_methods, out_types=out_types)
+    EStructLit(sn, spread_opt, fields, _) => {
+      if out_types is Some(ts) { ts.push(sn) }
+      if spread_opt is Some(base) { stub_collect_refs_expr(base, out_names, out_methods, out_types=out_types) }
+      for fld in fields { stub_collect_refs_expr(fld.value, out_names, out_methods, out_types=out_types) }
     }
-    EBlock(stmts, _) => stub_collect_refs_stmts(stmts, out_names, out_methods)
+    EBlock(stmts, _) => stub_collect_refs_stmts(stmts, out_names, out_methods, out_types=out_types)
     EIf(cond, then_stmts, else_opt, _) => {
-      stub_collect_refs_expr(cond, out_names, out_methods)
-      stub_collect_refs_stmts(then_stmts, out_names, out_methods)
-      match else_opt {
-        Some(el) => stub_collect_refs_expr(el, out_names, out_methods)
-        None => ()
-      }
+      stub_collect_refs_expr(cond, out_names, out_methods, out_types=out_types)
+      stub_collect_refs_stmts(then_stmts, out_names, out_methods, out_types=out_types)
+      if else_opt is Some(el) { stub_collect_refs_expr(el, out_names, out_methods, out_types=out_types) }
     }
     EMatch(scrut, arms, _) => {
-      stub_collect_refs_expr(scrut, out_names, out_methods)
-      let mut i = 0
-      while i < arms.length() {
-        stub_collect_refs_pat(arms[i].pat, out_names)
-        match arms[i].guard_expr {
-          Some(g) => stub_collect_refs_expr(g, out_names, out_methods)
-          None => ()
-        }
-        stub_collect_refs_expr(arms[i].body, out_names, out_methods)
-        i = i + 1
+      stub_collect_refs_expr(scrut, out_names, out_methods, out_types=out_types)
+      for arm in arms {
+        stub_collect_refs_pat(arm.pat, out_names, out_types=out_types)
+        if arm.guard_expr is Some(g) { stub_collect_refs_expr(g, out_names, out_methods, out_types=out_types) }
+        stub_collect_refs_expr(arm.body, out_names, out_methods, out_types=out_types)
       }
     }
-    EClosure(_, _, body, _) => stub_collect_refs_stmts(body, out_names, out_methods)
-    EScope(a, b, _) | ESpawn(a, b, _) => {
-      stub_collect_refs_expr(a, out_names, out_methods)
-      stub_collect_refs_expr(b, out_names, out_methods)
+    EClosure(ps, rty, body, _) => {
+      if out_types is Some(ts) { for p in ps { stub_collect_refs_ty(p.ty, ts) }; stub_collect_refs_ty(rty, ts) }
+      stub_collect_refs_stmts(body, out_names, out_methods, out_types=out_types)
     }
-    ENamedArg(_, _, inner, _) => stub_collect_refs_expr(inner, out_names, out_methods)
     _ => ()
   }
 }
 
 ///|
-fn stub_collect_refs_pat(pat : Pattern, out_names : Array[String]) -> Unit {
+fn stub_collect_refs_pat(
+  pat : Pattern,
+  out_names : Array[String],
+  out_types~ : Option[Array[String]] = None,
+) -> Unit {
   match pat {
     PIdent(name, _) => out_names.push(name)
     PVariant(q, vname, subpats, _, _) => {
-      if q == "" {
-        out_names.push(vname)
-      }
-      let mut i = 0
-      while i < subpats.length() {
-        stub_collect_refs_pat(subpats[i], out_names)
-        i = i + 1
-      }
+      if q == "" { out_names.push(vname) } else if out_types is Some(ts) { ts.push(q) }
+      for sp in subpats { stub_collect_refs_pat(sp, out_names, out_types=out_types) }
     }
-    PTuple(subpats, _) => {
-      let mut i = 0
-      while i < subpats.length() {
-        stub_collect_refs_pat(subpats[i], out_names)
-        i = i + 1
-      }
-    }
+    PTuple(subpats, _) => { for sp in subpats { stub_collect_refs_pat(sp, out_names, out_types=out_types) } }
     _ => ()
   }
 }
@@ -5667,12 +5659,9 @@ fn stub_collect_refs_exprs(
   es : Array[Expr],
   out_names : Array[String],
   out_methods : Array[String],
+  out_types~ : Option[Array[String]] = None,
 ) -> Unit {
-  let mut i = 0
-  while i < es.length() {
-    stub_collect_refs_expr(es[i], out_names, out_methods)
-    i = i + 1
-  }
+  for e in es { stub_collect_refs_expr(e, out_names, out_methods, out_types=out_types) }
 }
 
 ///|
@@ -5680,45 +5669,38 @@ fn stub_collect_refs_stmts(
   stmts : Array[Stmt],
   out_names : Array[String],
   out_methods : Array[String],
+  out_types~ : Option[Array[String]] = None,
 ) -> Unit {
-  let mut i = 0
-  while i < stmts.length() {
-    match stmts[i] {
-      SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
-        stub_collect_refs_expr(init, out_names, out_methods)
-      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
-        stub_collect_refs_expr(lhs, out_names, out_methods)
-        stub_collect_refs_expr(rhs, out_names, out_methods)
+  for st in stmts {
+    match st {
+      SLet(_, _, ty, init, _) | SLetTuple(_, ty, init, _) => {
+        if out_types is Some(ts) { stub_collect_refs_ty(ty, ts) }
+        stub_collect_refs_expr(init, out_names, out_methods, out_types=out_types)
       }
-      SGuard(cond, body, _) | SWhile(cond, body, _) => {
-        stub_collect_refs_expr(cond, out_names, out_methods)
-        stub_collect_refs_stmts(body, out_names, out_methods)
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) | SDebugAssert(lhs, rhs, _) => {
+        stub_collect_refs_expr(lhs, out_names, out_methods, out_types=out_types)
+        stub_collect_refs_expr(rhs, out_names, out_methods, out_types=out_types)
+      }
+      SGuard(cond, body, _) | SWhile(cond, body, _) | SForIn(_, _, cond, body, _) => {
+        stub_collect_refs_expr(cond, out_names, out_methods, out_types=out_types)
+        stub_collect_refs_stmts(body, out_names, out_methods, out_types=out_types)
       }
       SSkipped(_) => panic(BODY_LEFT_OUT)
-      SBenchLoop(body, _) => stub_collect_refs_stmts(body, out_names, out_methods)
+      SBenchLoop(body, _) => stub_collect_refs_stmts(body, out_names, out_methods, out_types=out_types)
       SFor(init_st, cond, step_st, body, _) => {
-        stub_collect_refs_stmts([init_st], out_names, out_methods)
-        stub_collect_refs_expr(cond, out_names, out_methods)
-        stub_collect_refs_stmts([step_st], out_names, out_methods)
-        stub_collect_refs_stmts(body, out_names, out_methods)
+        stub_collect_refs_stmts([init_st], out_names, out_methods, out_types=out_types)
+        stub_collect_refs_expr(cond, out_names, out_methods, out_types=out_types)
+        stub_collect_refs_stmts([step_st], out_names, out_methods, out_types=out_types)
+        stub_collect_refs_stmts(body, out_names, out_methods, out_types=out_types)
       }
       SForRange(_, s, e, _, body, _) => {
-        stub_collect_refs_expr(s, out_names, out_methods)
-        stub_collect_refs_expr(e, out_names, out_methods)
-        stub_collect_refs_stmts(body, out_names, out_methods)
+        stub_collect_refs_expr(s, out_names, out_methods, out_types=out_types)
+        stub_collect_refs_expr(e, out_names, out_methods, out_types=out_types)
+        stub_collect_refs_stmts(body, out_names, out_methods, out_types=out_types)
       }
-      SForIn(_, _, it, body, _) => {
-        stub_collect_refs_expr(it, out_names, out_methods)
-        stub_collect_refs_stmts(body, out_names, out_methods)
-      }
-      SReturn(Some(e), _) | SExpr(e, _) => stub_collect_refs_expr(e, out_names, out_methods)
-      SDebugAssert(c, m, _) => {
-        stub_collect_refs_expr(c, out_names, out_methods)
-        stub_collect_refs_expr(m, out_names, out_methods)
-      }
+      SReturn(Some(e), _) | SExpr(e, _) => stub_collect_refs_expr(e, out_names, out_methods, out_types=out_types)
       _ => ()
     }
-    i = i + 1
   }
 }
 
@@ -5777,171 +5759,149 @@ fn stub_priv_needs_body(
 }
 
 ///|
+fn stub_seed_params(ps : Array[Param], q_names : Array[String], q_methods : Array[String], q_types : Array[String]) -> Unit {
+  let ot = Some(q_types)
+  for p in ps {
+    stub_collect_refs_ty(p.ty, q_types)
+    if p.default_expr is Some(def) { stub_collect_refs_expr(def, q_names, q_methods, out_types=ot) }
+  }
+}
+
+///|
+fn stub_seed_struct_defaults(sd : StructDecl, q_names : Array[String], q_methods : Array[String], q_types : Array[String]) -> Unit {
+  if !(sd.derive_json || sd.derive_tree || sd.derive_to_tree) { return }
+  let ot = Some(q_types)
+  for fld in sd.fields {
+    if fld.json is Some(a) && a.default_expr is Some(def) { stub_collect_refs_expr(def, q_names, q_methods, out_types=ot) }
+  }
+}
+
+///|
 /// Follow private references from retained bodies and default expressions.
 /// Defaults expand at the call site even when the callee links out of line.
 fn stub_collect_reachable_priv_deps(
   pkg : Package,
   xpkg_syms : Option[XpkgPubSyms],
   exports_internals~ : Bool = false,
+  keep_types~ : Map[String, Bool] = Map([]),
+  dup_vars~ : Map[String, Bool] = Map([]),
 ) -> (Map[String, Bool], Map[String, Bool]) {
   let priv_fns : Map[String, FnDecl] = Map([])
   let priv_methods_by_name : Map[String, Array[String]] = Map([])
-  let priv_consts : Map[String, Expr] = Map([])
+  let priv_consts : Map[String, ConstDecl] = Map([])
+  let priv_structs : Map[String, StructDecl] = Map([])
+  let priv_enums : Map[String, EnumDecl] = Map([])
+  let priv_var_enums : Map[String, Array[String]] = Map([])
+  let v_seen : Map[String, String] = Map([])
   let q_names : Array[String] = []
   let q_methods : Array[String] = []
+  let q_types : Array[String] = []
+  let ot = Some(q_types)
   let keep_fns : Map[String, Bool] = Map([])
   let keep_consts : Map[String, Bool] = Map([])
 
-  let mut fi = 0
-  while fi < pkg.files.length() {
-    let f = pkg.files[fi]
-    let mut di = 0
-    while di < f.decls.length() {
-      match f.decls[di] {
+  for f in pkg.files {
+    for d in f.decls {
+      match d {
         DFn(fd) => {
           let fk = stub_fn_key(fd)
           if !fd.is_pub {
             priv_fns.set(fk, fd)
-            if fd.receiver_type != "" {
-              sig_map_push_unique(priv_methods_by_name, fd.name, fk)
-            }
+            if fd.receiver_type != "" { sig_map_push_unique(priv_methods_by_name, fd.name, fk) }
           }
           let seed_body = if fd.is_pub {
-            fd.type_params.length() > 0 ||
-              match xpkg_syms {
-                Some(syms) => xpkg_fn_is_inlinable(syms, fd)
-                None => false
-              }
+            fd.type_params.length() > 0 || (match xpkg_syms { Some(syms) => xpkg_fn_is_inlinable(syms, fd); None => false })
           } else {
             fd.is_into && fd.type_params.length() > 0
           }
           if seed_body {
-            if !fd.is_pub {
-              keep_fns.set(fk, true)
-            }
-            stub_collect_refs_stmts(body_at(fd), q_names, q_methods)
+            if !fd.is_pub { keep_fns.set(fk, true) }
+            stub_collect_refs_stmts(body_at(fd), q_names, q_methods, out_types=ot)
           }
           if fd.is_pub || fd.is_into {
-            let mut pi = 0
-            while pi < fd.params.length() {
-              match fd.params[pi].default_expr {
-                Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
-                None => ()
-              }
-              pi = pi + 1
-            }
+            if fd.receiver_type != "" { q_types.push(fd.receiver_type) }
+            stub_seed_params(fd.params, q_names, q_methods, q_types)
+            stub_collect_refs_ty(fd.ret_ty, q_types)
           }
         }
-        DTrait(td) => {
-          let mut mi = 0
-          while mi < td.methods.length() {
-            let m = td.methods[mi]
-            let mut pi = 0
-            while pi < m.params.length() {
-              match m.params[pi].default_expr {
-                Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
-                None => ()
-              }
-              pi = pi + 1
-            }
-            mi = mi + 1
-          }
+        DExternFn(ed) => {
+          stub_seed_params(ed.params, q_names, q_methods, q_types)
+          stub_collect_refs_ty(ed.ret_ty, q_types)
         }
+        DTrait(td) => { for m in td.methods {
+          stub_seed_params(m.params, q_names, q_methods, q_types)
+          stub_collect_refs_ty(m.ret_ty, q_types)
+        } }
         DImpl(id) => {
-          let mut mi = 0
-          while mi < id.methods.length() {
-            let m = id.methods[mi]
-            let mut pi = 0
-            while pi < m.params.length() {
-              match m.params[pi].default_expr {
-                Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
-                None => ()
-              }
-              pi = pi + 1
-            }
-            if stub_keep_impl_body(id, m, xpkg_syms) {
-              stub_collect_refs_stmts(body_at(m), q_names, q_methods)
-            }
-            mi = mi + 1
+          q_types.push(id.target_type)
+          for ta in id.target_type_args { stub_collect_refs_ty(ta, q_types) }
+          for m in id.methods {
+            stub_seed_params(m.params, q_names, q_methods, q_types)
+            stub_collect_refs_ty(m.ret_ty, q_types)
+            if stub_keep_impl_body(id, m, xpkg_syms) { stub_collect_refs_stmts(body_at(m), q_names, q_methods, out_types=ot) }
           }
         }
         DStruct(sd) =>
-          // `#derive(Json | FromTree)` re-expands from the stub into `Name::d__default_<f>`
-          // bodies that evaluate each `#json(default = <expr>)`: keep what they
-          // reach with real signatures and bodies, like a pub default argument.
-          if sd.derive_json || sd.derive_tree || sd.derive_to_tree {
-            let mut fi2 = 0
-            while fi2 < sd.fields.length() {
-              match sd.fields[fi2].json {
-                Some(a) =>
-                  match a.default_expr {
-                    Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
-                    None => ()
-                  }
-                None => ()
-              }
-              fi2 = fi2 + 1
+          if sd.is_pub {
+            for fld in sd.fields { stub_collect_refs_ty(fld.ty, q_types) }
+            stub_seed_struct_defaults(sd, q_names, q_methods, q_types)
+          } else { priv_structs.set(sd.name, sd) }
+        DEnum(ed) => {
+          for v in ed.variants {
+            match v_seen.get(v.name) {
+              Some(prev) if prev != ed.name => dup_vars.set(v.name, true)
+              None => v_seen.set(v.name, ed.name)
+              _ => ()
             }
+            if ed.is_pub { for vt in v.fields { stub_collect_refs_ty(vt, q_types) } }
+            else { sig_map_push_unique(priv_var_enums, v.name, ed.name) }
           }
-        DConst(cd) =>
-          if !cd.is_pub {
-            // A kept `#thread_local` stub carries only its type (no initializer).
-            priv_consts.set(cd.name, if cd.is_thread_local { EUnit(cd.span) } else { cd.value })
-          }
+          if !ed.is_pub { priv_enums.set(ed.name, ed) }
+        }
+        DConst(cd) => if cd.is_pub { stub_collect_refs_ty(cd.ty, q_types) } else { priv_consts.set(cd.name, cd) }
         _ => ()
       }
-      di = di + 1
     }
-    fi = fi + 1
   }
 
   let mut ni = 0
   let mut mi = 0
-  while ni < q_names.length() || mi < q_methods.length() {
+  let mut ti = 0
+  while ni < q_names.length() || mi < q_methods.length() || ti < q_types.length() {
     while ni < q_names.length() {
       let nm = q_names[ni]
       ni = ni + 1
-      if !keep_fns.contains(nm) {
-        match priv_fns.get(nm) {
-          Some(fd) => {
-            keep_fns.set(nm, true)
-            let mut pi = 0
-            while pi < fd.params.length() {
-              match fd.params[pi].default_expr {
-                Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
-                None => ()
-              }
-              pi = pi + 1
-            }
-            if stub_priv_needs_body(fd, xpkg_syms, exports_internals) {
-              stub_collect_refs_stmts(body_at(fd), q_names, q_methods)
-            }
-          }
-          None => ()
-        }
+      if !keep_fns.contains(nm) && priv_fns.get(nm) is Some(fd) {
+        keep_fns.set(nm, true)
+        if fd.receiver_type != "" { q_types.push(fd.receiver_type) }
+        stub_seed_params(fd.params, q_names, q_methods, q_types)
+        stub_collect_refs_ty(fd.ret_ty, q_types)
+        if stub_priv_needs_body(fd, xpkg_syms, exports_internals) { stub_collect_refs_stmts(body_at(fd), q_names, q_methods, out_types=ot) }
       }
-      if !keep_consts.contains(nm) {
-        match priv_consts.get(nm) {
-          Some(val_e) => {
-            keep_consts.set(nm, true)
-            stub_collect_refs_expr(val_e, q_names, q_methods)
-          }
-          None => ()
-        }
+      if !keep_consts.contains(nm) && priv_consts.get(nm) is Some(cd) {
+        keep_consts.set(nm, true)
+        stub_collect_refs_ty(cd.ty, q_types)
+        if !cd.is_thread_local { stub_collect_refs_expr(cd.value, q_names, q_methods, out_types=ot) }
       }
+      if priv_var_enums.get(nm) is Some(ens) { q_types.extend(ens) }
     }
     while mi < q_methods.length() {
       let mn = q_methods[mi]
       mi = mi + 1
-      match priv_methods_by_name.get(mn) {
-        Some(fks) => {
-          let mut ki = 0
-          while ki < fks.length() {
-            q_names.push(fks[ki])
-            ki = ki + 1
-          }
-        }
-        None => ()
+      if priv_methods_by_name.get(mn) is Some(fks) { q_names.extend(fks) }
+    }
+    while ti < q_types.length() {
+      let tn = q_types[ti]
+      ti = ti + 1
+      if priv_var_enums.get(tn) is Some(ens) { q_types.extend(ens) }
+      if keep_types.contains(tn) { continue }
+      if priv_structs.get(tn) is Some(sd) {
+        keep_types.set(tn, true)
+        for fld in sd.fields { stub_collect_refs_ty(fld.ty, q_types) }
+        stub_seed_struct_defaults(sd, q_names, q_methods, q_types)
+      } else if priv_enums.get(tn) is Some(ed) {
+        keep_types.set(tn, true)
+        for v in ed.variants { for vt in v.fields { stub_collect_refs_ty(vt, q_types) } }
       }
     }
   }
@@ -6101,7 +6061,13 @@ pub fn stub_has_top_level_name(stub_text : String, kind : String, mem : String) 
   for items in [h.names, h.hidden] {
     for item in items {
       let (ik, key) = stub_name_decode(item)
-      if item.length() > 0 && (ik <= 0 || (kind == "a" && key == mem)) { return true }
+      if item.length() == 0 { continue }
+      if ik <= 0 { return true }
+      if ik == 118 {
+        let eq = key.index_of("=")
+        let vn = if eq < 0 { key } else { slice_str(key, 0, eq) }
+        if eq == 0 || eq + 1 == key.length() || vn == mem { return true }
+      } else if ik != 115 && ik != 101 && kind == "a" && key == mem { return true }
     }
   }
   let pr = parse_source("x.pionstub", stub_text)
@@ -6162,6 +6128,8 @@ fn emit_file_stub_with_syms(
   lookup : Option[(TypeChecker, Map[String, String])],
   exports_internals~ : Bool = false,
   names~ : StringBuilder = StringBuilder(),
+  keep_priv_types~ : Map[String, Bool] = Map([]),
+  dup_vars~ : Map[String, Bool] = Map([]),
 ) -> String {
   loc.unsafe_blocks = f.unsafe_blocks
   let sb = StringBuilder()
@@ -6169,6 +6137,15 @@ fn emit_file_stub_with_syms(
   while di < f.decls.length() {
     match f.decls[di] {
       DStruct(sd) => {
+        if prune_priv && !sd.is_pub && !keep_priv_types.contains(sd.name) {
+          let sh = match lookup {
+            Some((tc, _)) => tc.enums.contains(sd.name) || tc.traits.contains(sd.name) || tc.import_aliases.contains(sd.name) || tc.reexports.contains(sd.name) || tc_is_reserved_type_name(sd.name)
+            None => true
+          }
+          stub_names_add(if sh { names } else { hidden }, "s:", sd.name)
+          di = di + 1
+          continue
+        }
         if sd.derive_eq {
           sb.write_string("#derive(Eq)\n")
         }
@@ -6219,6 +6196,26 @@ fn emit_file_stub_with_syms(
         sb.write_string("}\n")
       }
       DEnum(ed) => {
+        if prune_priv && !ed.is_pub && !keep_priv_types.contains(ed.name) {
+          let sh = match lookup {
+            Some((tc, _)) => tc.structs.contains(ed.name) || tc.traits.contains(ed.name) || tc.import_aliases.contains(ed.name) || tc.reexports.contains(ed.name) || tc_is_reserved_type_name(ed.name)
+            None => true
+          }
+          stub_names_add(if sh { names } else { hidden }, "e:", ed.name)
+          for v in ed.variants {
+            match lookup {
+              Some((tc, variants)) =>
+                if tc.variant_to_enum.get(v.name) == Some(ed.name) {
+                  let rsh = tc.reexport_names.length() > 0 && (match variants.get(v.name) { Some(t) => t != ""; None => false })
+                  let vsh = dup_vars.contains(v.name) || rsh || tc.fns.contains(v.name) || tc.consts.contains(v.name) || tc.extern_fns.contains(v.name) || stub_name_reserved(tc, v.name)
+                  stub_names_add(if vsh { names } else { hidden }, "v:", v.name + "=" + ed.name)
+                }
+              None => stub_names_add(names, "v:", v.name + "=" + ed.name)
+            }
+          }
+          di = di + 1
+          continue
+        }
         if ed.derive_eq {
           sb.write_string("#derive(Eq)\n")
         }
@@ -6775,7 +6772,9 @@ fn stub_pre_mg(
   }
   let syms = xpkg_pub_syms_from_pkg(pkg)
   let exp_int = pkg_exports_internals(pkg, true)
-  let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms), exports_internals=exp_int)
+  let keep_priv_types : Map[String, Bool] = Map([])
+  let dup_vars : Map[String, Bool] = Map([])
+  let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms), exports_internals=exp_int, keep_types=keep_priv_types, dup_vars=dup_vars)
   let (feff_map, feff_pir_trusted) = sig_resolve_xpkg_feff_with_priv(pkg, tc_opt, keep_priv_fns, true)
   match tc_opt {
     Some(tc) if !tc.from_stub => {
@@ -6966,7 +6965,7 @@ fn stub_pre_mg(
   fi = 0
   while fi < pkg.files.length() {
     let sf = rx_rewrite_file_aliases(pkg.files[fi], file_stub_renames[fi])
-    body.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc, hidden, lookup, exports_internals=exp_int, names=names))
+    body.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc, hidden, lookup, exports_internals=exp_int, names=names, keep_priv_types=keep_priv_types, dup_vars=dup_vars))
     sb.write_string(stub_imports_line(loc, sf.path, file_aliases[fi]))
     fi = fi + 1
   }

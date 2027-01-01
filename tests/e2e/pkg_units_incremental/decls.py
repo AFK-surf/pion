@@ -409,4 +409,80 @@ if rw_o1.strip() != "b:ebg:neg2b:ebg:neg2|333433|0" or rw_d1 != rw_cd1:
 if rw_m1 < 2:
     sys.exit(f"FAIL decls (rw1): expected a_wrap and z_call units re-emitted (>=2/{rw_t1}), got {rw_m1}/{rw_t1}")
 
-print(f"PASS decls: lib({base_total}u) {', '.join(spared_report)}; dh=ok; tpkg({tt}u) leaf={tm}/{tt} world={tm2}/{tt2} dup={tm3}/{tt3}; dp({dpt1}u) scalar={dpm1}/{dpt1} array={dpm2}/{dpt2}; rw({rw_t1}u) edit={rw_m1}/{rw_t1} out={rw_o1.strip()}")
+# --- Part 6: unreachable private struct/enum edits leave stub codegen key & downstream HIT ---
+def pt_src(dead_s, dead_e, live_extra="", live_init=""):
+    return f"""struct DeadBox {{ {dead_s} }}
+enum DeadTag {{ {dead_e} }}
+struct LiveInner {{ x : Int{live_extra} }}
+pub struct LiveOuter {{ priv inner : LiveInner }}
+pub fn id[T](x : T) -> T {{ x }}
+pub fn make_live(v : Int) -> LiveOuter {{ LiveOuter::{{ inner: LiveInner::{{ x: v{live_init} }} }} }}
+pub fn read_live(o : LiveOuter) -> Int {{ o.inner.x }}
+"""
+
+write("ptlib/pion.toml", '[package]\nname = "ptlib"\nversion = "0.1.0"\n')
+write("ptlib/src/a_types.pion", pt_src("k : Int", "DeadA(Int)"))
+for i in range(PADS):
+    write(f"ptlib/src/p{i:02}.pion", f"pub fn p{i:02}(n : Int) -> Int {{ n + {i} }}\n")
+write("ptapp/pion.toml", '[package]\nname = "ptapp"\nversion = "0.1.0"\n[dependencies]\nptlib = { path = "../ptlib" }\n')
+write("ptapp/src/main.pion", 'import "ptlib"\nfn main(w : World) -> Unit { let o = ptlib::make_live(ptlib::id(42)); io_println(w, ptlib::read_live(o).to_string()) }\n')
+
+pt_d0, pt_o0, _, pt_t0 = run_build("ptapp", "warm_pt", "pt_w0")
+if pt_t0 < 4 or pt_o0.strip() != "42":
+    sys.exit(f"FAIL decls (pt0): out={pt_o0!r} total={pt_t0}")
+def _stub_codegen(s):
+    lines = s.splitlines(True)
+    i = 0
+    out = []
+    while i < len(lines) and lines[i].startswith("// @pion-"):
+        if not lines[i].startswith(("// @pion-pure ", "// @pion-fresh ", "// @pion-pos ", "// @pion-hidden ")):
+            out.append(lines[i])
+        i += 1
+    out.extend(lines[i:])
+    return "".join(out)
+
+def _find_pt_stubs(cache_dir):
+    found = []
+    for root, _, files in os.walk(cache_dir):
+        for fn in files:
+            if fn.endswith(".pionstub"):
+                t = open(os.path.join(root, fn), encoding="utf-8").read()
+                if "LiveOuter" in t:
+                    found.append(t)
+    return found
+
+pt_chk_env = dict(os.environ, PION_NO_PROVENANCE="1", PION_CAS_TRACE="1", PION_CACHE_DIR=os.path.join(TMP, "warm_pt"))
+pt_chk0 = subprocess.run([PIONC, "check", "--json", "ptapp"], cwd=TMP, env=pt_chk_env, capture_output=True, text=True)
+if pt_chk0.returncode:
+    sys.exit(f"FAIL decls (pt0 check):\n{pt_chk0.stdout}\n{pt_chk0.stderr}")
+
+pt_stubs = _find_pt_stubs(os.path.join(TMP, "warm_pt"))
+if not pt_stubs or any("struct DeadBox" in t or "enum DeadTag" in t for t in pt_stubs):
+    sys.exit(f"FAIL decls (pt0): dead private type leaked into stub (found={len(pt_stubs)})")
+if any("struct LiveInner" not in t for t in pt_stubs):
+    sys.exit("FAIL decls (pt0): reachable private struct LiveInner missing from stub")
+pt_cg0 = sorted(set(_stub_codegen(t) for t in pt_stubs))
+
+# Edit only unreachable private struct/enum (add Double field + variant payload).
+write("ptlib/src/a_types.pion", pt_src("k : Int; extra : Double", "DeadA(Int, Double); DeadB(Double)"))
+pt_chk = subprocess.run([PIONC, "check", "--json", "ptapp"], cwd=TMP, env=pt_chk_env, capture_output=True, text=True)
+if pt_chk.returncode or "pkg=ptapp HIT" not in pt_chk.stderr or "pkg=ptapp MISS" in pt_chk.stderr:
+    sys.exit(f"FAIL decls (pt1 check): expected ptapp HIT after dead private type edit:\n{pt_chk.stdout}\n{pt_chk.stderr}")
+pt_d1, pt_o1, pt_m1, pt_t1 = run_build("ptapp", "warm_pt", "pt_w1")
+pt_cd1, _, _, _ = run_build("ptapp", "cold_pt1", "pt_c1", jobs=1)
+if pt_o1.strip() != "42" or pt_d1 != pt_cd1:
+    sys.exit(f"FAIL decls (pt1): out={pt_o1!r} bytes_eq={pt_d1 == pt_cd1}")
+pt_stubs1 = _find_pt_stubs(os.path.join(TMP, "warm_pt"))
+if sorted(set(_stub_codegen(t) for t in pt_stubs1)) != sorted(set(pt_cg0)):
+    sys.exit("FAIL decls (pt1): stub_codegen_text changed after dead private type edit")
+
+# Edit reachable private struct LiveInner (add Double field) -> stub MUST change and ptapp build MUST MISS!
+write("ptlib/src/a_types.pion", pt_src("k : Int; extra : Double", "DeadA(Int, Double); DeadB(Double)", "; pad : Double", ", pad: 0.0"))
+pt_b2 = subprocess.run([PIONC, "build", "--release", "--jobs", "2", "-o", os.path.join(TMP, "pt_w2")], cwd=os.path.join(TMP, "ptapp"), env=pt_chk_env, capture_output=True, text=True)
+if pt_b2.returncode or "pkg=ptapp MISS" not in pt_b2.stderr:
+    sys.exit(f"FAIL decls (pt2 build): expected ptapp MISS after LiveInner edit:\n{pt_b2.stdout}\n{pt_b2.stderr}")
+pt_stubs2 = _find_pt_stubs(os.path.join(TMP, "warm_pt"))
+if not any("pad : Double" in _stub_codegen(t) for t in pt_stubs2):
+    sys.exit("FAIL decls (pt2): updated LiveInner field missing from new stub")
+
+print(f"PASS decls: lib({base_total}u) {', '.join(spared_report)}; dh=ok; tpkg({tt}u) leaf={tm}/{tt} world={tm2}/{tt2} dup={tm3}/{tt3}; dp({dpt1}u) scalar={dpm1}/{dpt1} array={dpm2}/{dpt2}; rw({rw_t1}u) edit={rw_m1}/{rw_t1} out={rw_o1.strip()}; pt({pt_t1}u) dead_hit=ok live_miss=ok")
