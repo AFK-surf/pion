@@ -306,6 +306,74 @@ fn drv_test_full_check_kept(
   (cr, res, out)
 }
 
+///| Shared grouped-unit emit, stage, pin, and object-key loop.
+fn drv_test_run_grouped_units(
+  world : World, cache_dir : String, pin : DrvCasPinSession, cr : CheckedPackage,
+  groups : QbePkgGroups, units : Option[PkgUnits], dep_names : Array[String], embed_table : EmbedTable,
+  kept_rest : Option[PkgRest], tsources : Array[String], label : String, tag_key : String,
+  compiler_fp : String, chunk_fp : String, qbe_target : String, qbe_macos_ver : String,
+  release : Bool, nat_j2_mask : Int, nw_max : Int, need_reach : Bool,
+  bad_chunks : Map[String, Bool],
+) -> Result[(String, DrvUnitChunks, Bool, Int, Int, Array[String]), String] {
+  let count = qbe_pkg_unit_count(groups)
+  let fork_slices = count > 1 && nw_max > 1
+  let stage = drv_open_temp_ssa_stage(world, cache_dir)
+  let prefix = if stage.dir != "" { stage.dir + "/tgrp_" } else { cache_dir + "/ssa/" + drv_tmp_path("tgrp", drv_tmp_tag(world, tag_key)) + "_" }
+  let (taken, sha_memo, osha_upd) : (Map[Int, Bool], Map[String, String], Array[String]) = (Map::new(), Map::new(), [])
+  let stage_one = fn(si : Int, _m : Array[Int64]) -> Result[(DrvUnitChunks, Bool), String] {
+    let stage_reqs = if fork_slices { Some(fn(gs : QbePkgGroups, reqs : Array[String]) -> Result[Unit, String] { if drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), qbe_pkg_unit_text(gs, si, reqs)) { Ok(()) } else { Err("ERR\nfailed to stage instance requests") } }) } else { None }
+    let make = fn(slice : Option[PkgSlice]) -> Result[QbeEmitResult, String] {
+      let res = emit_qbe_test_unit(cr.pkg, cr.tc, dep_names, qbe_target, release, nat_j2_mask, groups, si, embed=embed_table, slice=slice)
+      if kept_rest is Some(r) && !pkg_rest_ok(r) { return Err(PKG_RECHECK) }
+      if res.error_json != "" { return Err(if kept_rest is Some(_) { PKG_RECHECK } else { "DIAG\n" + res.error_json }) }
+      Ok(res)
+    }
+    let finish = fn(ssa : String, slice : Bool) -> String { if release { inline_pion_native_rc_ssa_opts_metrics(ssa, nat_j2_mask, [], slice=slice) } else { drv_cleanup_ssa(world, ssa, nat_j2_mask, if si == count - 1 && units is None { nw_max } else { 1 }) } }
+    let (res, _, _) = pkg_unit_emit(world, Some(groups), units, si, count, false, cache_dir, tsources, true, make, finish, stage_reqs=stage_reqs)?
+    match drv_stage_unit_chunks(world, cache_dir, chunk_fp, drv_chunk_prefix("test:" + label, si), res.ssa, true, false, stage_dir="", only_if_split=false, bad_chunks=bad_chunks, sha_memo=sha_memo, osha_updated_keys=osha_upd, want_reach=need_reach, exported_c_syms=cr.tc.exported_c_sym_names, pin=if fork_slices { None } else { Some(pin) }) { Err(e) => Err("ERR\n" + e); Ok(st) => Ok((st, res.used_ext_simd)) }
+  }
+  let usable = fn(key : String) -> Bool { !bad_chunks.contains(key) && drv_verify_cached_chunk_obj(world, cache_dir, key, sha_memo, osha_upd) && (!need_reach || drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + key + ".reach")) }
+  let reuse = fn(si : Int) -> Option[(DrvUnitChunks, Bool)] {
+    let u = units?
+    let (keys, simd) = pkg_unit_reuse(u, si, usable)?
+    taken.set(si, true)
+    Some((DrvUnitChunks::{ ..drv_ws_empty_chunks(), keys }, simd))
+  }
+  let made = fn(si : Int, st : DrvUnitChunks, simd : Bool) -> Unit { if units is Some(u) { pkg_unit_made(u, si, st.keys, simd) } }
+  let join = fn(lo : Int, hi : Int, tell : Bool) -> Bool {
+    let mut ok = true
+    if fork_slices {
+      for si in lo..<hi {
+        let path = drv_ws_requests_path(prefix, si)
+        if taken.contains(si) { if tell && !drv_write_text_atomic(world, path, qbe_pkg_unit_text(groups, si, groups.sent.get(si).unwrap_or([]))) { ok = false }; continue }
+        match fs_read(world, path) { Ok(txt) => qbe_pkg_unit_read(groups, si, txt); _ => ok = false }
+        if !tell { let _ = fs_remove(world, path) }
+      }
+    }
+    ok
+  }
+  let learn = fn(lo : Int, hi : Int) -> Bool {
+    for si in lo..<hi { match fs_read(world, drv_ws_requests_path(prefix, si)) { Ok(txt) => qbe_pkg_unit_read(groups, si, txt); _ => return false } }
+    true
+  }
+  let staged = drv_ws_run_slices(world, qbe_pkg_unit_waves(groups), if fork_slices { nw_max } else { 1 }, cache_dir, "", prefix, 0L, -1L, -1L, -1, 0, "", [], join, learn, reuse, made, stage_one)
+  drv_close_temp_ssa_stage(world, cache_dir, stage)
+  let failed_recheck = match staged { Err(e) => e == PKG_RECHECK; Ok(_) => kept_rest is Some(r) && !pkg_rest_ok(r) }
+  if failed_recheck { if staged is Ok((st, _)) { drv_remove_files(world, st.ssas, 0) }; return Err(PKG_RECHECK) }
+  let (st, used_simd) = staged?
+  for ck in st.keys { drv_cas_pin_add(pin, ck) }
+  let (hkeys, hobjs) = drv_test_grp_pin_targets(cache_dir, st.keys, st.objs, need_reach)
+  let pin_ok = if hkeys.length() > 0 { drv_cas_pin_and_verify(world, cache_dir, pin, hkeys, hobjs) } else if st.keys.length() > 0 && pin.lock_handle >= 0L { drv_cas_pin_flush(world, pin) } else { true }
+  if !pin_ok {
+    drv_remove_files(world, st.ssas, 0)
+    for hk in hkeys {
+      if !drv_is_plausible_cached_obj(world, cache_dir + "/obj/" + hk + ".o") || (need_reach && !drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + hk + ".reach")) { bad_chunks.set(hk, true) }
+    }
+    return Err("RETRY_PIN")
+  }
+  Ok((drv_test_grp_okey(compiler_fp, qbe_target, qbe_macos_ver, release, st.keys), st, used_simd, taken.length(), count, osha_upd))
+}
+
 fn drv_test_emit_grouped(
   world : World, cache_dir : String, pin : DrvCasPinSession, nodes : Array[PkgNodeInput],
   node : PkgNodeInput, tview : PkgNodeInput, tpaths : Array[String], tsources : Array[String],
@@ -344,81 +412,21 @@ fn drv_test_emit_grouped(
   let bad_chunks : Map[String, Bool] = Map::new()
   while attempt < 2 {
     let groups = qbe_pkg_groups(cr.pkg, cr.tc, release, qbe_target, t_res.table, hash=drv_sha256_str, rest=kept.rest, tests=true)
-    let count = qbe_pkg_unit_count(groups)
     let units = pkg_units_new(world, cache_dir, test_rec_fp, test_env, tnode, cr, groups, t_res.table, kept.digests)
-    let fork_slices = count > 1 && nw_max > 1
-    let stage = drv_open_temp_ssa_stage(world, cache_dir)
-    let prefix = if stage.dir != "" { stage.dir + "/tgrp_" } else { cache_dir + "/ssa/" + drv_tmp_path("tgrp", drv_tmp_tag(world, t_key)) + "_" }
-    let (taken, sha_memo, osha_upd) : (Map[Int, Bool], Map[String, String], Array[String]) = (Map::new(), Map::new(), [])
-    let stage_one = fn(si : Int, _m : Array[Int64]) -> Result[(DrvUnitChunks, Bool), String] {
-      let stage_reqs = if fork_slices { Some(fn(gs : QbePkgGroups, reqs : Array[String]) -> Result[Unit, String] { if drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), qbe_pkg_unit_text(gs, si, reqs)) { Ok(()) } else { Err("ERR\nfailed to stage instance requests") } }) } else { None }
-      let make = fn(slice : Option[PkgSlice]) -> Result[QbeEmitResult, String] {
-        let res = emit_qbe_test_unit(cr.pkg, cr.tc, dep_names, qbe_target, release, nat_j2_mask, groups, si, embed=t_res.table, slice=slice)
-        if kept.rest is Some(r) && !pkg_rest_ok(r) { return Err(PKG_RECHECK) }
-        if res.error_json != "" { return Err(if kept.rest is Some(_) { PKG_RECHECK } else { "DIAG\n" + res.error_json }) }
-        Ok(res)
+    match drv_test_run_grouped_units(world, cache_dir, pin, cr, groups, Some(units), dep_names, t_res.table, kept.rest, tsources, node.name, t_key, compiler_fp, chunk_fp, qbe_target, qbe_macos_ver, release, nat_j2_mask, nw_max, need_reach, bad_chunks) {
+      Err(e) if e == PKG_RECHECK && attempt == 0 && kept.rest is Some(_) => {
+        kept = pkg_kept_new()
+        let (cr1, _, stub1) = drv_test_full_check_kept(world, tnode, imports, pkg_cwd, embed_env, pre_embed, test_env, kept)
+        if cr1.diagnostics.length() > 0 { let _ = wait_pjob(); return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr1.diagnostics))) }
+        cr = cr1; stub_out = stub1; attempt = attempt + 1; continue
       }
-      let finish = fn(ssa : String, slice : Bool) -> String { if release { inline_pion_native_rc_ssa_opts_metrics(ssa, nat_j2_mask, [], slice=slice) } else { drv_cleanup_ssa(world, ssa, nat_j2_mask, 1) } }
-      let (res, _, _) = pkg_unit_emit(world, Some(groups), Some(units), si, count, false, cache_dir, tsources, true, make, finish, stage_reqs=stage_reqs)?
-      match drv_stage_unit_chunks(world, cache_dir, chunk_fp, drv_chunk_prefix("test:" + node.name, si), res.ssa, true, false, stage_dir="", only_if_split=false, bad_chunks=bad_chunks, sha_memo=sha_memo, osha_updated_keys=osha_upd, want_reach=need_reach, exported_c_syms=cr.tc.exported_c_sym_names, pin=if fork_slices { None } else { Some(pin) }) { Err(e) => Err("ERR\n" + e); Ok(st) => Ok((st, res.used_ext_simd)) }
-    }
-    let usable = fn(key : String) -> Bool { !bad_chunks.contains(key) && drv_verify_cached_chunk_obj(world, cache_dir, key, sha_memo, osha_upd) && (!need_reach || drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + key + ".reach")) }
-    let reuse = fn(si : Int) -> Option[(DrvUnitChunks, Bool)] {
-      let (keys, simd) = pkg_unit_reuse(units, si, usable)?
-      taken.set(si, true)
-      Some((DrvUnitChunks::{ ..drv_ws_empty_chunks(), keys }, simd))
-    }
-    let made = fn(si : Int, st : DrvUnitChunks, simd : Bool) -> Unit { pkg_unit_made(units, si, st.keys, simd) }
-    let join = fn(lo : Int, hi : Int, tell : Bool) -> Bool {
-      let mut ok = true
-      if fork_slices {
-        for si in lo..<hi {
-          let path = drv_ws_requests_path(prefix, si)
-          if taken.contains(si) {
-            if tell && !drv_write_text_atomic(world, path, qbe_pkg_unit_text(groups, si, groups.sent.get(si).unwrap_or([]))) { ok = false }
-            continue
-          }
-          match fs_read(world, path) { Ok(txt) => qbe_pkg_unit_read(groups, si, txt); _ => ok = false }
-          if !tell { let _ = fs_remove(world, path) }
-        }
-      }
-      ok
-    }
-    let learn = fn(lo : Int, hi : Int) -> Bool {
-      for si in lo..<hi { match fs_read(world, drv_ws_requests_path(prefix, si)) { Ok(txt) => qbe_pkg_unit_read(groups, si, txt); _ => return false } }
-      true
-    }
-    let staged = drv_ws_run_slices(world, qbe_pkg_unit_waves(groups), if fork_slices { nw_max } else { 1 }, cache_dir, "", prefix, 0L, -1L, -1L, -1, 0, "", [], join, learn, reuse, made, stage_one)
-    drv_close_temp_ssa_stage(world, cache_dir, stage)
-    let failed_recheck = match staged { Err(e) => e == PKG_RECHECK; Ok(_) => kept.rest is Some(r) && !pkg_rest_ok(r) }
-    if failed_recheck && attempt == 0 && kept.rest is Some(_) {
-      if staged is Ok((st, _)) { drv_remove_files(world, st.ssas, 0) }
-      kept = pkg_kept_new()
-      let (cr1, _, stub1) = drv_test_full_check_kept(world, tnode, imports, pkg_cwd, embed_env, pre_embed, test_env, kept)
-      if cr1.diagnostics.length() > 0 { let _ = wait_pjob(); return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr1.diagnostics))) }
-      cr = cr1; stub_out = stub1; attempt = attempt + 1; continue
-    }
-    match staged {
+      Err(e) if e == "RETRY_PIN" && attempt == 0 => { attempt = attempt + 1; continue }
+      Err(e) if e == "RETRY_PIN" => { let _ = wait_pjob(); return Err("grouped test chunk evicted before compile") }
       Err(e) => { let _ = wait_pjob(); return Err(if drv_starts_with(e, "DIAG\n") { slice_str(e, 5, e.length()) } else if drv_starts_with(e, "ERR\n") { slice_str(e, 4, e.length()) } else { e }) }
-      Ok((st, _)) => {
-        for ck in st.keys { drv_cas_pin_add(pin, ck) }
-        let (hkeys, hobjs) = drv_test_grp_pin_targets(cache_dir, st.keys, st.objs, need_reach)
-        let pin_ok = if hkeys.length() > 0 { drv_cas_pin_and_verify(world, cache_dir, pin, hkeys, hobjs) } else if st.keys.length() > 0 && pin.lock_handle >= 0L { drv_cas_pin_flush(world, pin) } else { true }
-        if !pin_ok {
-          drv_remove_files(world, st.ssas, 0)
-          if attempt == 0 {
-            for hk in hkeys {
-              if !drv_is_plausible_cached_obj(world, cache_dir + "/obj/" + hk + ".o") || (need_reach && !drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + hk + ".reach")) { bad_chunks.set(hk, true) }
-            }
-            attempt = attempt + 1; continue
-          }
-          let _ = wait_pjob()
-          return Err("grouped test chunk evicted before compile")
-        }
+      Ok((okey, st, _, taken_n, count, osha_upd)) => {
         let (p_err, dev_prod_absents) = wait_pjob()
         if p_err.length() > 0 { drv_remove_files(world, st.ssas, 0); return Err(p_err) }
         let merged_abs = sig_absent_pairs_from_keys(drv_merge_absent_keys(sig_absent_keys(cr.tc), drv_merge_absent_keys(prod_absents, dev_prod_absents)))
-        let okey = drv_test_grp_okey(compiler_fp, qbe_target, qbe_macos_ver, release, st.keys)
         if kept.lines.length() > 0 && stub_out is Ok(stub) && stub != "" && cr.tc.pkg_absent_deps.length() == 0 {
           let tsk = sha256_hex("testsig-v1|" + t_key)
           let _ = fs_mkdir_p(world, cache_dir + "/sig")
@@ -431,7 +439,7 @@ fn drv_test_emit_grouped(
             drv_cas_record_batch_and_evict_pinned(world, cache_dir, nk, ns, pin, osha=osha_upd)
           }
         }
-        pkg_units_trace(world, node.declared_name, taken.length(), count)
+        pkg_units_trace(world, node.declared_name, taken_n, count)
         return Ok(DrvTestGroupedOut::{ t_key, embed: t_res, names: tnames, files: tfiles, run_idx, absents: merged_abs, okey, chunks: Some(st) })
       }
     }
