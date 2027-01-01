@@ -21251,3 +21251,148 @@ test "W5A: non-lvalue AMut keeps LG empty sentinels clean and flat-get early ret
   assert_eq(lg.dom_kind.length(), 0)
   pir_pop_rc_scope_skip(pe, [])
 }
+
+///|
+test "1B: scalar mut direct slot passing and pure POD mut skips RC pin" {
+  let src =
+  #|enum TJson {
+  #|  Num(Int)
+  #|  Str(String)
+  #|  Arr(Array[TJson])
+  #|  Obj(Array[(String, TJson)])
+  #|}
+  #|val struct RcBox { tag : Int, text : String }
+  #|pub fn size_mut(j : TJson, mut n : Int) -> Unit {
+  #|  match j {
+  #|    Num(_) => n = n + 6
+  #|    Str(s) => n = n + s.length() + 2
+  #|    Arr(items) => { n = n + 2; for x in items { size_mut(x, mut n) } }
+  #|    Obj(fields) => { n = n + 2; for f in fields { n = n + f.0.length() + 3; size_mut(f.1, mut n) } }
+  #|  }
+  #|}
+  #|pub fn run_local(items : Array[TJson]) -> Int {
+  #|  let mut n = 0
+  #|  for x in items { size_mut(x, mut n) }
+  #|  n
+  #|}
+  #|pub fn inc_u(mut x : UInt, d : UInt) -> Unit { x = x + d }
+  #|pub fn inc_f(mut x : Float, d : Float) -> Unit { x = x + d }
+  #|pub fn inc_d(mut x : Double, d : Double) -> Unit { x = x + d }
+  #|pub fn use_scalars() -> Int {
+  #|  let mut u : UInt = 1U
+  #|  let mut f : Float = 1.5f
+  #|  let mut d : Double = 2.5
+  #|  inc_u(mut u, 2U)
+  #|  inc_f(mut f, 0.5f)
+  #|  inc_d(mut d, 1.5)
+  #|  u.to_int() + f.to_int() + d.to_int()
+  #|}
+  #|pub fn ro_mut(mut x : Int, mut u : UInt, mut f : Float, mut d : Double) -> Double {
+  #|  x.to_double() + u.to_double() + f.to_double() + d
+  #|}
+  #|pub fn touch_boxed(j : TJson, mut n : Int, f : () -> Int) -> Int {
+  #|  n = n + 1
+  #|  match j { Str(s) => s.length() + f(); _ => f() }
+  #|}
+  #|pub fn use_boxed(fields : Array[(String, TJson)]) -> Int {
+  #|  let mut n = 0
+  #|  let clo = fn() -> Int { n }
+  #|  let mut s = 0
+  #|  for kv in fields { s = s + touch_boxed(kv.1, mut n, clo) }
+  #|  s + n
+  #|}
+  #|pub fn mut_arr(mut xs : Array[TJson], j : TJson) -> Int {
+  #|  xs.clear()
+  #|  match j { Str(s) => s.length(); _ => 1 }
+  #|}
+  #|pub fn use_mut_arr(mut xs : Array[TJson], fields : Array[(String, TJson)]) -> Int {
+  #|  let mut s = 0
+  #|  for kv in fields { s = s + mut_arr(mut xs, kv.1) }
+  #|  s
+  #|}
+  #|pub fn mut_rc_struct(mut b : RcBox, j : TJson) -> Int {
+  #|  b = RcBox::{ tag: 2, text: "next" }
+  #|  match j { Str(s) => s.length() + b.tag; _ => b.tag }
+  #|}
+  #|pub fn use_mut_rc_struct(mut b : RcBox, fields : Array[(String, TJson)]) -> Int {
+  #|  let mut s = 0
+  #|  for kv in fields { s = s + mut_rc_struct(mut b, kv.1) }
+  #|  s
+  #|}
+  #|pub fn gen_mut[T](mut x : T, j : TJson, v : T) -> Int {
+  #|  x = v
+  #|  match j { Str(s) => s.length(); _ => 1 }
+  #|}
+  #|pub fn use_gen_mut[T](mut x : T, fields : Array[(String, TJson)], v : T) -> Int {
+  #|  let mut s = 0
+  #|  for kv in fields { s = s + gen_mut(mut x, kv.1, v) }
+  #|  s
+  #|}
+  #|pub fn use_gen_int(fields : Array[(String, TJson)]) -> Int {
+  #|  let mut x = 0
+  #|  let mut s = 0
+  #|  for kv in fields { s = s + gen_mut(mut x, kv.1, 7) }
+  #|  s + x
+  #|}
+  #|pub fn use_gen_str(fields : Array[(String, TJson)]) -> Int {
+  #|  let mut x = "a"
+  #|  let mut s = 0
+  #|  for kv in fields { s = s + gen_mut(mut x, kv.1, "b") }
+  #|  s + x.length()
+  #|}
+  #|pub fn mk_wrap(f : (Array[(String, TJson)]) -> Int) -> (Array[(String, TJson)]) -> Int { f }
+  #|pub fn use_wrap(fields : Array[(String, TJson)]) -> Int {
+  #|  let wf = mk_wrap(use_boxed)
+  #|  wf(fields)
+  #|}
+  let cr = check_source_files_full("m1b_mut", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  // 1. Direct scalar mut slot binding & passing (0 extra alloc8, 0 copy-in/copy-out, 0 RC on f.1).
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  let sm = pir_test_extract_fn_ssa(ssa, "$pion_fn_size_mut(")
+  assert_true(
+    sm.length() > 0 && borrow_oi_test_count(sm, " =l alloc8 8") == 2 &&
+    borrow_oi_test_count(sm, "extsw") == 2 && !sm.contains("storel ") && !sm.contains("pion_rc_inc") &&
+    !sm.contains("pion_rc_dec") && borrow_oi_test_count(sm, "call $pion_fn_size_mut(") == 2 &&
+    borrow_oi_test_count(sm, ", l %p1)") == 3,
+    "size_mut must pass %p1 directly with 0 RC on f.1:\n" + sm,
+  )
+  let rl = pir_test_extract_fn_ssa(ssa, "$pion_fn_run_local(")
+  assert_true(rl.length() > 0 && borrow_oi_test_count(rl, "extsw") == 1 && !rl.contains("storel "), "run_local must pass local mut Int slot directly:\n" + rl)
+  for nm in ["$pion_fn_inc_u(", "$pion_fn_inc_f(", "$pion_fn_inc_d(", "$pion_fn_ro_mut("] {
+    let b = pir_test_extract_fn_ssa(ssa, nm)
+    assert_true(b.length() > 0 && !b.contains(" =l alloc"), nm + " must bind scalar mut param directly:\n" + b)
+  }
+  let us = pir_test_extract_fn_ssa(ssa, "$pion_fn_use_scalars(")
+  assert_true(us.length() > 0 && borrow_oi_test_count(us, " =l alloc8 8") == 3 && !us.contains("storel "), "use_scalars must pass local w/s/d slots directly (alloc8 8):\n" + us)
+  // 2. Boxed closure-captured pure POD mut Int skips RC pin on kv.1.
+  let ub = pir_test_extract_fn_ssa(ssa, "$pion_fn_use_boxed(")
+  assert_true(ub.length() > 0 && !ub.contains("pion_rc_inc"), "boxed POD mut Int must not RC-pin kv.1:\n" + ub)
+  // 3. RC mut args (Array, val struct with RC field, live generic T) must keep RC pin on kv.1.
+  for nm in ["$pion_fn_use_mut_arr(", "$pion_fn_use_mut_rc_struct(", "$pion_fn_use_gen_mut(", "$pion_fn_use_gen_str("] {
+    let b = pir_test_extract_fn_ssa(ssa, nm)
+    assert_true(b.length() > 0 && b.contains("pion_rc_inc"), nm + " must keep RC pin on kv.1:\n" + b)
+  }
+  // 4. Generic erased call with concrete Int keeps copy-in/copy-out (pty != pabi) and skips RC pin on kv.1.
+  let ugi = pir_test_extract_fn_ssa(ssa, "$pion_fn_use_gen_int(")
+  assert_true(ugi.length() > 0 && ugi.contains("storel ") && !ugi.contains("pion_rc_inc"), "erased generic mut T with Int must copy-in/out and skip RC pin:\n" + ugi)
+  // 5. pir_alloc_slot emits alloc8 8 for scalar w/s/d so non-direct 8B write-back never overflows.
+  let g = qbe_new(cr.tc, false, false)
+  let _ = (pir_alloc_slot(g, TInt), pir_alloc_slot(g, TUInt), pir_alloc_slot(g, TFloat), pir_alloc_slot(g, TDouble))
+  let allocs = g.fn_allocs.to_string()
+  assert_true(borrow_oi_test_count(allocs, " =l alloc8 8") == 4 && !allocs.contains("alloc4"), allocs)
+  // 6. Non-direct fallback (boxed_mut_vars) returns false cleanly in pir_bind_mut_param_direct.
+  let lf = LFnDef::{
+    key: "fn:m1b_mut::inc_u", pkg: "m1b_mut",
+    params: [LParam::{ name: "x", ty: TUInt, is_mut: true }], ret_ty: TUnit,
+    body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None,
+  }
+  let pe = pir_new_emit(g, pir_lg_new(g.tc, false), lf, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [PirMutParam::{ name: "x", preg: "%p0", ty: TUInt }])
+  g.boxed_mut_vars.set("x", true)
+  assert_true(!pir_bind_mut_param_direct(pe, lf.body, "x", TUInt, "%p0"), "boxed mut param must fall back to non-direct")
+  // 7. Release mode and Wasm32 emit cleanly.
+  let rssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  assert_true(rssa.contains("pion_wrap_"), "wrapper path emitted cleanly:\n")
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(emit_wasm_from_ssa(wssa).length() > 8, "wasm32 binary must emit cleanly")
+}
