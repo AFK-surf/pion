@@ -215,6 +215,16 @@ struct LG {
   empty_mentions : Array[Map[String, Int]]
   empty_targs : Array[Ty]
   empty_subst : Map[String, Ty]
+  empty_stmts : Array[LStmt]
+  empty_i2 : Array[(Int, Int)]
+  empty_strs : Array[String]
+  empty_str_str : Map[String, String]
+  empty_cond : LExpr
+  dom_kind : Array[Int]
+  dom_arr : Array[Array[LStmt]]
+  dom_end : Array[Int]
+  dom_cap : Array[Int]
+  dom_cond : Array[LExpr]
   mut pir_fn_cache : Map[String, Option[LFnDef]]
   /// Keys that `pkg_judge_let_go` drops from `pir_fn_cache` next, and those it did.
   mut pir_fn_long : Array[String]
@@ -234,6 +244,110 @@ struct LG {
 }
 
 ///|
+fn l_cmp3_atom_eq(a : LExpr, b : LExpr) -> Bool {
+  match (a, b) {
+    (LVar(n1, t1), LVar(n2, t2)) => n1 == n2 && ty_compat_eq(t1, t2)
+    (LLit(k1, v1, t1), LLit(k2, v2, t2)) => k1 == k2 && v1 == v2 && ty_compat_eq(t1, t2)
+    (LConstRef(k1, t1), LConstRef(k2, t2)) => k1 == k2 && ty_compat_eq(t1, t2)
+    _ => false
+  }
+}
+
+fn lg_dom_mark(lg : LG) -> Int { lg.dom_kind.length() }
+
+fn lg_dom_trunc(lg : LG, mark : Int) -> Unit {
+  if lg.dom_kind.length() > mark {
+    lg.dom_kind.truncate(mark)
+    lg.dom_arr.truncate(mark)
+    lg.dom_end.truncate(mark)
+    lg.dom_cap.truncate(mark)
+    lg.dom_cond.truncate(mark)
+  }
+}
+
+fn lg_dom_push_reset(lg : LG) -> Unit {
+  lg.dom_kind.push(3)
+  lg.dom_arr.push(lg.empty_stmts)
+  lg.dom_end.push(0)
+  lg.dom_cap.push(0)
+  lg.dom_cond.push(lg.empty_cond)
+}
+
+fn lg_dom_push_slice(lg : LG, arr : Array[LStmt], end : Int, cap : Int) -> Unit {
+  lg.dom_kind.push(0)
+  lg.dom_arr.push(arr)
+  lg.dom_end.push(end)
+  lg.dom_cap.push(cap)
+  lg.dom_cond.push(lg.empty_cond)
+}
+
+fn lg_dom_push_lit(lg : LG, arr : Array[LStmt]) -> Unit {
+  lg.dom_kind.push(4)
+  lg.dom_arr.push(arr)
+  lg.dom_end.push(arr.length())
+  lg.dom_cap.push(32)
+  lg.dom_cond.push(lg.empty_cond)
+}
+
+fn lg_dom_push_cond(lg : LG, cond : LExpr, want : Bool, cap : Int) -> Unit {
+  lg.dom_kind.push(if want { 1 } else { 2 })
+  lg.dom_arr.push(lg.empty_stmts)
+  lg.dom_end.push(0)
+  lg.dom_cap.push(cap)
+  lg.dom_cond.push(cond)
+}
+
+fn lg_dom_materialize(lg : LG) -> Array[LStmt] {
+  let n = lg.dom_kind.length()
+  if n == 0 { return lg.empty_stmts }
+  let mut start = n
+  let mut i = n - 1
+  while i >= 0 {
+    let k = lg.dom_kind[i]
+    if k == 3 {
+      if i == n - 1 { return lg.empty_stmts }
+      start = i + 1
+      break
+    }
+    if k == 4 { start = i; break }
+    if i == 0 { start = 0 }
+    i = i - 1
+  }
+  let mut cur : Array[LStmt] = []
+  let empty_b = LBlock::{ stmts: lg.empty_stmts, tail: None }
+  let exit_b = LBlock::{ stmts: [LSPanic("", EMPTY_SPAN)], tail: None }
+  let mut j = start
+  while j < n {
+    let k = lg.dom_kind[j]
+    if k == 4 {
+      cur = lg.dom_arr[j].copy()
+    } else if k == 0 {
+      let arr = lg.dom_arr[j]
+      let end = lg.dom_end[j]
+      let cap = lg.dom_cap[j]
+      let st0 = if end <= cap { 0 } else { end - cap }
+      let out : Array[LStmt] = []
+      if st0 == 0 {
+        let mut di = if cur.length() + end > cap { cur.length() + end - cap } else { 0 }
+        while di < cur.length() { out.push(cur[di]); di = di + 1 }
+      }
+      let mut si = st0
+      while si < end { out.push(arr[si]); si = si + 1 }
+      cur = out
+    } else {
+      let cap = lg.dom_cap[j]
+      let out : Array[LStmt] = []
+      let mut di = if cur.length() > cap { cur.length() - cap } else { 0 }
+      while di < cur.length() { out.push(cur[di]); di = di + 1 }
+      let c = lg.dom_cond[j]
+      out.push(if k == 1 { LSIf(c, empty_b, exit_b, "", TUnit) } else { LSIf(c, exit_b, empty_b, "", TUnit) })
+      cur = out
+    }
+    j = j + 1
+  }
+  cur
+}
+
 fn lg_err(g : LG, sp : Span, msg : String, found : String) -> Unit {
   g.diags.push(
     diag_new(

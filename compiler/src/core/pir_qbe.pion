@@ -5677,9 +5677,11 @@ fn pir_preload_imm_scalar_flds(
 /// emits them (or `tail`, which then stands for the last one) before it ends what these borrow.
 fn pir_emit_stmts_seq(
   pe : PirEmit, stmts : Array[LStmt], tail : Option[LExpr], flat_cleanup : Array[String], eph_cleanup : Array[String],
-  emit_limit~ : Int = -1, dom_stmts~ : Array[LStmt] = [],
+  emit_limit~ : Int = -1, keep_dom~ : Bool = false,
 ) -> Option[(String, Array[(String, Ty)])] {
   let g = pe.g
+  let dmark = lg_dom_mark(pe.lg)
+  if !keep_dom && !g.target_wasm { lg_dom_push_reset(pe.lg) }
   let limit = if emit_limit >= 0 && emit_limit < stmts.length() {
     emit_limit
   } else {
@@ -5695,19 +5697,13 @@ fn pir_emit_stmts_seq(
   let tl_mark = g.tl_regs.length() // `#thread_local` / class-2 reads reused in this sequence and its tail
   let mut mg_unpromoted = tl_mark // entries above it may still carry a block key
   let pir_borrow_enabled = (g.j2_disable_mask & 512) == 0
-  let mk_dom = fn(idx : Int) -> Array[LStmt] {
-    if g.target_wasm { return [] }
-    if idx == 0 { return dom_stmts }
-    let out : Array[LStmt] = []; let st0 = if idx <= 31 { 0 } else { idx - 31 }
-    if st0 == 0 { let mut di = if dom_stmts.length() + idx > 31 { dom_stmts.length() + idx - 31 } else { 0 }; while di < dom_stmts.length() { out.push(dom_stmts[di]); di = di + 1 } }
-    let mut si = st0; while si < idx { out.push(stmts[si]); si = si + 1 }; out
-  }
   let mut i = 0
   while i < limit {
     match sret_pod_deaths { Some(ds) => qbe_release_sret_pod_deaths(g, ds, sret_pod_next, i); None => () }
     sret_pod_next = i + 1
     if g.block_term {
       pir_tl_trunc(g, tl_mark)
+      lg_dom_trunc(pe.lg, dmark)
       return None
     }
     pir_mg_promote(g, mg_unpromoted)
@@ -5732,11 +5728,14 @@ fn pir_emit_stmts_seq(
               match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=true) {
                 Some(spec) => {
                   let sret_buf = qbe_alloc_raw_stack_buf(g, etys.length() * 8)
-                  let (call_temps, mut_slots, mut_slot_tys) : (Array[(String, Ty)], Array[String], Array[Ty]) = ([], [], [])
+                  let mut has_mut = mut_outs.length() > 0
+                  if !has_mut {
+                    for a in args { if a is AMut(_) { has_mut = true; break } }
+                  }
+                  let (call_temps, mut_slots, mut_slot_tys) : (Array[(String, Ty)], Array[String], Array[Ty]) = ([], if has_mut { [] } else { pe.lg.empty_strs }, if has_mut { [] } else { pe.lg.empty_targs })
                   let (arg_abis, arg_regs) = (["l"], [sret_buf])
-                  let _ = pir_emit_citem_args(pe, spec, key, targs, dicts, args, mut_outs, call_temps, arg_abis, arg_regs, mut_slots, mut_slot_tys, [], use_abi=false, allow_noesc=false)
-                  pir_clear_oob_cache(pe)
-                  pir_emit_direct_call_insn(g, "", "", spec.sym, arg_abis, arg_regs)
+                  let _ = pir_emit_citem_args(pe, spec, key, targs, dicts, args, mut_outs, call_temps, arg_abis, arg_regs, mut_slots, mut_slot_tys, if has_mut { [] } else { pe.lg.empty_targs }, use_abi=false, allow_noesc=false)
+                  pir_clear_oob_cache(pe); pir_emit_direct_call_insn(g, "", "", spec.sym, arg_abis, arg_regs)
                   pir_drop_temps(pe, call_temps)
                   pir_writeback_call_mut_outs_abi(pe, mut_slots, mut_slot_tys, mut_slot_tys, mut_outs)
                   let mut fi = 0
@@ -5815,7 +5814,7 @@ fn pir_emit_stmts_seq(
           // Zero-RC element swap / cyclic shift-insert starting at a mutable-array `get`.
           let sw_n = if outs.length() > 0 || bname.code_unit_at(5) == 73 { 0 } else {
             let n_sw = pir_try_emit_array_swap(pe, stmts, i, limit, tail, mention_cache)
-            if n_sw > 0 { n_sw } else { pir_try_emit_array_shift(pe, stmts, i, limit, tail, mention_cache, dom_stmts=dom_stmts) }
+            if n_sw > 0 { n_sw } else { pir_try_emit_array_shift(pe, stmts, i, limit, tail, mention_cache) }
           }
           if sw_n > 0 { i = i + sw_n; continue }
           match pir_flat_elem_tys(g, l_elem_ty(l_expr_ty(pir_arg_expr(args[0])))) {
@@ -5949,6 +5948,7 @@ fn pir_emit_stmts_seq(
                       borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve => {
                       let arr_temps : Array[(String, Ty)] = []
                       pe.flat_elem_ptrs.set(tmp, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps))
+                      lg_dom_trunc(pe.lg, dmark)
                       return Some((tmp, arr_temps))
                     }
                     _ => ()
@@ -6097,8 +6097,11 @@ fn pir_emit_stmts_seq(
         (LSIf(_, _, _, _, _), _) | (LSMatch(_, _, _, _, _), _) if g.inline_ret_lbl.length() == 0 =>
           match l_ret_pair_at(stmts, i, limit) {
             Some((tn, _, rty)) => {
-              let r_dom = match stmts[i] { LSIf(_, _, _, _, _) => mk_dom(i); _ => [] }
-              pir_emit_block_returning(pe, LBlock::{ stmts: [stmts[i]], tail: Some(LVar(tn, rty)) }, dom_stmts=r_dom)
+              let dm_r = lg_dom_mark(pe.lg)
+              let r_if = stmts[i] is LSIf(_, _, _, _, _)
+              if r_if && !g.target_wasm && i > 0 { lg_dom_push_slice(pe.lg, stmts, i, 31) }
+              pir_emit_block_returning(pe, LBlock::{ stmts: [stmts[i]], tail: Some(LVar(tn, rty)) }, keep_dom=r_if && !g.target_wasm)
+              lg_dom_trunc(pe.lg, dm_r)
               i = i + 2; continue
             }
             None => ()
@@ -6120,7 +6123,7 @@ fn pir_emit_stmts_seq(
       }
     }
     match stmts[i] {
-      LSLoop(body) => pir_emit_loop_stmt(pe, body, stmts, i, dom_stmts=dom_stmts)
+      LSLoop(body) => pir_emit_loop_stmt(pe, body, stmts, i, keep_dom=true)
       _ => {
         let st = match stmts[i] {
           LSCall(dest, ty, callee, args, mut_outs, false, sp) if dest.length() > 0 &&
@@ -6138,8 +6141,11 @@ fn pir_emit_stmts_seq(
         }
         let mv = qbe_let_move_plan(pe, st, stmts, i + 1, tail, mention_cache)
         let pre_unlock_drops = qbe_mutex_pre_unlock_plan(pe, st, stmts, i + 1, tail, mention_cache)
-        let st_dom = match st { LSIf(_, _, _, _, _) => mk_dom(i); _ => [] }
-        pir_emit_stmt(pe, st, mv=mv, pre_unlock_drops=pre_unlock_drops, dom_stmts=st_dom)
+        let dm_s = lg_dom_mark(pe.lg)
+        let s_if = st is LSIf(_, _, _, _, _)
+        if s_if && !g.target_wasm && i > 0 { lg_dom_push_slice(pe.lg, stmts, i, 31) }
+        pir_emit_stmt(pe, st, mv=mv, pre_unlock_drops=pre_unlock_drops, keep_dom=s_if && !g.target_wasm)
+        lg_dom_trunc(pe.lg, dm_s)
         qbe_prune_moved(pe, mv)
         qbe_drop_dead_match_scrutinee(pe, st, stmts, i + 1, tail, mention_cache)
         match st {
@@ -6154,6 +6160,7 @@ fn pir_emit_stmts_seq(
   }
   match sret_pod_deaths { Some(ds) => qbe_release_sret_pod_deaths(g, ds, sret_pod_next, limit); None => () }
   // The tail is still to come: every caller truncates after it (`pir_emit_block`, ...).
+  lg_dom_trunc(pe.lg, dmark)
   None
 }
 
@@ -6214,9 +6221,11 @@ fn pir_emit_block(
   dest_ty : Ty,
   want_owned : Bool,
   stack_enum_obj~ : String = "", pod_stk~ : String = "", pod_bytes~ : Int = 0,
-  push_scope~ : Bool = true, defer_rc_inc~ : Bool = false, dom_stmts~ : Array[LStmt] = [],
+  push_scope~ : Bool = true, defer_rc_inc~ : Bool = false, keep_dom~ : Bool = false,
 ) -> Option[QbeVal] {
   let g = pe.g
+  let dmark = lg_dom_mark(pe.lg)
+  if !keep_dom && !g.target_wasm { lg_dom_push_reset(pe.lg) }
   let (has_lin, saved_lin) = pir_enter_lin_scope(pe)
   if push_scope { pir_push_rc_scope(pe) }
   let stack_pod_enum = stack_enum_obj.length() > 0
@@ -6233,58 +6242,42 @@ fn pir_emit_block(
     }
   } else { None }
   let eff_tail = match tail_let_rhs { Some(rhs) => Some(rhs); None => blk.tail }
-  let flat_cleanup : Array[String] = []
-  let eph_cleanup : Array[String] = []
+  let (flat_cleanup, eph_cleanup) : (Array[String], Array[String]) = ([], [])
   let tl_mark = g.tl_regs.length()
-  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, eff_tail, flat_cleanup, eph_cleanup, emit_limit=if tail_is_shared_if || tail_let_rhs is Some(_) { blk.stmts.length() - 1 } else { -1 }, dom_stmts=dom_stmts)
+  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, eff_tail, flat_cleanup, eph_cleanup, emit_limit=if tail_is_shared_if || tail_let_rhs is Some(_) { blk.stmts.length() - 1 } else { -1 }, keep_dom=true)
   if tail_is_shared_if {
     if !g.block_term {
-      let last_i = blk.stmts.length() - 1
-      let t_dom = match blk.stmts[last_i] {
-        LSIf(_, _, _, _, _) if !g.target_wasm && last_i == 0 => dom_stmts
-        LSIf(_, _, _, _, _) if !g.target_wasm => {
-          let out : Array[LStmt] = []; let st0 = if last_i <= 31 { 0 } else { last_i - 31 }
-          if st0 == 0 { let mut di = if dom_stmts.length() + last_i > 31 { dom_stmts.length() + last_i - 31 } else { 0 }; while di < dom_stmts.length() { out.push(dom_stmts[di]); di = di + 1 } }
-          let mut si = st0; while si < last_i { out.push(blk.stmts[si]); si = si + 1 }; out
-        }; _ => [] }
-      pir_emit_stmt(pe, blk.stmts[last_i], stack_enum_obj=stack_enum_obj, defer_rc_inc=defer_rc_inc, dom_stmts=t_dom)
+      let last_i = blk.stmts.length() - 1; let t_if = blk.stmts[last_i] is LSIf(_, _, _, _, _) && !g.target_wasm; let dm_t = lg_dom_mark(pe.lg)
+      if t_if && last_i > 0 { lg_dom_push_slice(pe.lg, blk.stmts, last_i, 31) }
+      pir_emit_stmt(pe, blk.stmts[last_i], stack_enum_obj=stack_enum_obj, defer_rc_inc=defer_rc_inc, keep_dom=t_if)
+      lg_dom_trunc(pe.lg, dm_t)
     }
     pir_tl_trunc(g, tl_mark)
   }
+  lg_dom_trunc(pe.lg, dmark)
   if g.block_term {
-    pir_leave_block_scope(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false, [], tl_mark, has_lin, saved_lin, true)
+    pir_leave_block_scope(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false, pe.lg.empty_i2, tl_mark, has_lin, saved_lin, true)
     return None
   }
   let top_depth = pe.rc_scopes.length() - 1
-  let moved : Array[(Int, Int)] = []
+  let moved : Array[(Int, Int)] = if eff_tail is Some(_) && want_owned && !defer_rc_inc && pod_stk.length() == 0 { [] } else { pe.lg.empty_i2 }
   let res_opt : Option[QbeVal] = match eff_tail {
     Some(e) =>
       if pod_stk.length() > 0 { qbe_emit_pod_slot_store(pe, pod_stk, pod_bytes, dest_ty, e); None } else if want_owned && !defer_rc_inc {
         if stack_pod_enum && !tail_is_shared_if {
           let so = if stack_enum_obj == "*" { "" } else { stack_enum_obj }
           if so.length() > 0 && qbe_sret_wide_reg(g, so) {
-            if qbe_emit_wide_ctor_into(pe, so, dest_ty, Some(e), moved) {
-              Some(qval(so, dest_ty))
-            } else {
-              panic("pir internal error: invalid wide branch tail")
-            }
-          } else {
-            Some(pir_emit_stack_agg_val(pe, e, false, [], shared_obj=so, in_branch=true))
-          }
-        } else {
-          Some(pir_emit_expr_moving(pe, e, top_depth, moved))
-        }
+            if qbe_emit_wide_ctor_into(pe, so, dest_ty, Some(e), moved) { Some(qval(so, dest_ty)) } else { panic("pir internal error: invalid wide branch tail") }
+          } else { Some(pir_emit_stack_agg_val(pe, e, false, [], shared_obj=so, in_branch=true)) }
+        } else { Some(pir_emit_expr_moving(pe, e, top_depth, moved)) }
       } else {
-        let t : Array[(String, Ty)] = []
-        let v = pir_emit_expr_borrowed(pe, e, t)
-        pir_drop_temps(pe, t)
+        let t : Array[(String, Ty)] = []; let v = pir_emit_expr_borrowed(pe, e, t); pir_drop_temps(pe, t)
         if defer_rc_inc { Some(v) } else { None }
       }
     None => None
   }
   pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, true)
-  pir_clear_oob_cache(pe)
-  pir_pop_rc_scope_skip(pe, moved)
+  pir_clear_oob_cache(pe); pir_pop_rc_scope_skip(pe, moved)
   pir_tl_trunc(g, tl_mark) // the tail's reads stay in the block (it may not dominate the join)
   let res_out : Option[QbeVal] = match res_opt {
     Some(v) => {
@@ -6308,7 +6301,7 @@ fn pir_emit_block(
 }
 
 ///|
-fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_rc_inc~ : Bool = false, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None, pre_unlock_drops~ : Option[Array[String]] = None, dom_stmts~ : Array[LStmt] = []) -> Unit {
+fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_rc_inc~ : Bool = false, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None, pre_unlock_drops~ : Option[Array[String]] = None, keep_dom~ : Bool = false) -> Unit {
   let g = pe.g
   if g.block_term { return }
   match s {
@@ -6324,10 +6317,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         if pir_borrowable_let_anchor(pe, e) is Some(anchor) { borrowed_anchor = anchor }
       }
       if borrowed_anchor.length() > 0 {
-        let btemps : Array[(String, Ty)] = []
-        let bv = pir_emit_expr_borrowed_pin(pe, e, btemps, false)
-        let reg = qbe_coerce_val(g, bv, ty)
-        pir_drop_temps(pe, btemps)
+        let btemps : Array[(String, Ty)] = []; let bv = pir_emit_expr_borrowed_pin(pe, e, btemps, false); let reg = qbe_coerce_val(g, bv, ty); pir_drop_temps(pe, btemps)
         pir_bind_var(pe, name, ty, reg)
         pe.borrow_anchors.set(name, borrowed_anchor)
         if borrowed_anchor != "<const>" && borrowed_anchor != "<mutex_borrow>" && !pe.ephemeral_borrows.contains(borrowed_anchor) {
@@ -6467,10 +6457,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         Some(info) => {
           let mut i = 0
           while i < names.length() && i < info.field_tys.length() {
-            let fty = info.field_tys[i]
-            let fval = qbe_unpack_val_field(g, v.reg, info.field_offs[i], info.field_sizes[i], fty)
-            pir_bind_var(pe, names[i], tys[i], qbe_coerce_val(g, qval(fval, fty), tys[i]))
-            i = i + 1
+            let fty = info.field_tys[i]; let fval = qbe_unpack_val_field(g, v.reg, info.field_offs[i], info.field_sizes[i], fty)
+            pir_bind_var(pe, names[i], tys[i], qbe_coerce_val(g, qval(fval, fty), tys[i])); i = i + 1
           }
           pir_drop_temps(pe, temps)
         }
@@ -6487,8 +6475,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
             TNever | TUnit => {
               let mut i = 0
               while i < names.length() && i < tys.length() {
-                pir_bind_var(pe, names[i], tys[i], qbe_zero_reg(tys[i]))
-                i = i + 1
+                pir_bind_var(pe, names[i], tys[i], qbe_zero_reg(tys[i])); i = i + 1
               }
               pir_drop_temps(pe, temps)
             }
@@ -6517,12 +6504,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         pir_store_boxed_cell(pe, name, ty, qbe_coerce_val(g, v, ty))
       } else if qbe_is_mut_pod_var(pe, name) { qbe_emit_mut_pod_store(pe, name, ty, e)
       } else if pe.borrowed_mut_vars.contains(name) {
-        let btemps : Array[(String, Ty)] = []
-        let v = pir_emit_expr_borrowed(pe, e, btemps)
-        let reg = qbe_coerce_val(g, v, ty)
-        let slot = pir_get_slot(pe, name, ty)
-        pir_store_slot(g, slot, ty, reg)
-        pir_drop_temps(pe, btemps)
+        let btemps : Array[(String, Ty)] = []; let v = pir_emit_expr_borrowed(pe, e, btemps)
+        let reg = qbe_coerce_val(g, v, ty); let slot = pir_get_slot(pe, name, ty)
+        pir_store_slot(g, slot, ty, reg); pir_drop_temps(pe, btemps)
       } else {
         let v = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e, d, m); None => pir_emit_expr_owned(pe, e) }
         let reg = qbe_coerce_val(g, v, ty)
@@ -6610,9 +6594,13 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         if pe.bce_lin_env.length() > 0 { pe.bce_lin_env.remove(dest) }
         return
       }
-      let mut_slots : Array[String] = []
-      let mut_slot_tys : Array[Ty] = []
-      let mut_slot_abi_tys : Array[Ty] = []
+      let mut has_mo = mut_outs.length() > 0
+      if !has_mo {
+        for a in args { if a is AMut(_) { has_mo = true; break } }
+      }
+      let mut_slots : Array[String] = if has_mo { [] } else { pe.lg.empty_strs }
+      let mut_slot_tys : Array[Ty] = if has_mo { [] } else { pe.lg.empty_targs }
+      let mut_slot_abi_tys : Array[Ty] = if has_mo { [] } else { pe.lg.empty_targs }
       let res = match callee {
         CBuiltin("__pir_tco_continue") => {
           if pe.loops.length() > 0 {
@@ -6636,9 +6624,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           } else {
             match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=true) {
             Some(spec) => {
-              let call_temps : Array[(String, Ty)] = []
-              let arg_abis : Array[String] = []
-              let arg_regs : Array[String] = []
+              let (call_temps, arg_abis, arg_regs) : (Array[(String, Ty)], Array[String], Array[String]) = ([], [], [])
               let mut sret_target = ""
               let mut sret_is_result = false
               let mut sret_res_stack = false
@@ -6846,28 +6832,21 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       let cur_stack_obj = if !stack_pod_enum { "" } else if stack_enum_obj.length() > 0 { stack_enum_obj } else if wide_branch {
         qbe_alloc_wide_pool_buf(pe, qbe_sret_wide_payload_words(g, ty))
       } else if g.target_wasm { "*" } else { qbe_alloc_shared_stack_enum_obj(g, ty) }
-      let l_then = qbe_lbl(g, "pir_then")
-      let l_else = qbe_lbl(g, "pir_else")
-      let l_end = qbe_lbl(g, "pir_endif")
-      let (empty_b, exit_b) = (LBlock::{ stmts: [], tail: None }, LBlock::{ stmts: [LSPanic("", EMPTY_SPAN)], tail: None })
-      let mk_br_dom = fn(want : Bool) -> Array[LStmt] {
-        if g.target_wasm { return [] }
-        if cond is LLit("else", _, _) { return if want { dom_stmts } else { [] } }
-        let out : Array[LStmt] = []; let mut di = if dom_stmts.length() >= 32 { dom_stmts.length() - 31 } else { 0 }
-        while di < dom_stmts.length() { out.push(dom_stmts[di]); di = di + 1 }
-        out.push(if want { LSIf(cond, empty_b, exit_b, "", TUnit) } else { LSIf(cond, exit_b, empty_b, "", TUnit) }); out
-      }
+      let (l_then, l_else, l_end) = (qbe_lbl(g, "pir_then"), qbe_lbl(g, "pir_else"), qbe_lbl(g, "pir_endif"))
+      let is_el = cond is LLit("else", _, _)
       pir_emit_cond_branch(pe, cond, l_then, l_else)
       qbe_emit_lbl(g, l_then)
-      let tv_opt = pir_emit_block(pe, tb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes, defer_rc_inc=child_defer, dom_stmts=mk_br_dom(true))
-      let then_fell = !g.block_term
-      let then_reg = if use_phi && then_fell {
-        match tv_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
-      } else { "" }
-      let then_pred = g.cur_lbl
+      let dm_t = lg_dom_mark(pe.lg)
+      if !g.target_wasm { if !keep_dom { lg_dom_push_reset(pe.lg) }; if !is_el { lg_dom_push_cond(pe.lg, cond, true, 31) } }
+      let tv_opt = pir_emit_block(pe, tb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes, defer_rc_inc=child_defer, keep_dom=!g.target_wasm)
+      lg_dom_trunc(pe.lg, dm_t)
+      let then_fell = !g.block_term; let then_reg = if use_phi && then_fell { match tv_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) } } else { "" }; let then_pred = g.cur_lbl
       if then_fell { qbe_emit_term2(g, "jmp ", l_end) }
       qbe_emit_lbl(g, l_else)
-      let ev_opt = pir_emit_block(pe, eb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes, defer_rc_inc=child_defer, dom_stmts=mk_br_dom(false))
+      let dm_e = lg_dom_mark(pe.lg)
+      if !g.target_wasm { if is_el { lg_dom_push_reset(pe.lg) } else { if !keep_dom { lg_dom_push_reset(pe.lg) }; lg_dom_push_cond(pe.lg, cond, false, 31) } }
+      let ev_opt = pir_emit_block(pe, eb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes, defer_rc_inc=child_defer, keep_dom=!g.target_wasm)
+      lg_dom_trunc(pe.lg, dm_e)
       let else_fell = !g.block_term
       let else_reg = if use_phi && else_fell {
         match ev_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
@@ -6974,17 +6953,17 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         qbe_register_stack_sum_release(pe, pe.ssa_vals.get(dest).unwrap_or(""), ty)
       }
     }
-    LSLoop(body) => pir_emit_loop_stmt(pe, body, [], 0, dom_stmts=dom_stmts)
+    LSLoop(body) => pir_emit_loop_stmt(pe, body, pe.lg.empty_stmts, 0, keep_dom=keep_dom)
     LSBreak =>
       if pe.loops.length() > 0 {
         let lf = pe.loops[pe.loops.length() - 1]
-        pir_emit_rc_drops_down_to_skip(pe, lf.scope_depth, true, [])
+        pir_emit_rc_drops_down_to_skip(pe, lf.scope_depth, true, pe.lg.empty_i2)
         qbe_emit_term2(g, "jmp ", lf.brk)
       }
     LSContinue =>
       if pe.loops.length() > 0 {
         let lf = pe.loops[pe.loops.length() - 1]
-        pir_emit_rc_drops_down_to_skip(pe, lf.scope_depth, true, [])
+        pir_emit_rc_drops_down_to_skip(pe, lf.scope_depth, true, pe.lg.empty_i2)
         qbe_emit_term2(g, "jmp ", lf.cont)
       }
     LSReturn(e) =>
@@ -7011,7 +6990,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           let rtemps : Array[(String, Ty)] = []
           let _ = pir_emit_expr_borrowed(pe, e, rtemps)
           pir_drop_temps(pe, rtemps)
-          pir_emit_rc_drops_down_to_skip(pe, g.inline_ret_scope_depth, true, [])
+          pir_emit_rc_drops_down_to_skip(pe, g.inline_ret_scope_depth, true, pe.lg.empty_i2)
           qbe_emit_term2(g, "jmp ", g.inline_ret_lbl)
         }
       } else {
@@ -7160,6 +7139,15 @@ fn pir_try_emit_int_switch_with_alias(
   init_alias_v : String,
 ) -> Bool {
   let g = pe.g
+  match cond {
+    LBin("==", _, _, _) => {
+      if init_alias_k.length() == 0 {
+        if pir_match_eq_int_const2(g, cond, pe.var_aliases, pe.lg.empty_str_str) is None { return false }
+      }
+    }
+    LBin("||", _, _, _) => ()
+    _ => return false
+  }
   let extra_aliases : Map[String, String] = Map([])
   if init_alias_k.length() > 0 && init_alias_v.length() > 0 {
     extra_aliases.set(init_alias_k, init_alias_v)
@@ -8150,7 +8138,7 @@ fn pir_restore_bce_state(pe : PirEmit, key_snaps : Array[PirBceKeySnap], pre_pin
 /// loop (`@wh_fast`) or the exact checked slow loop (`@wh_slow`).
 /// Native-only (skipped on `wasm32`), non-nested (never re-versioned inside an
 /// already-versioned loop), and capped by `PIR_BCE_FN_BUDGET` per function.
-fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[LStmt], outer_idx : Int, dom_stmts~ : Array[LStmt] = []) -> Bool {
+fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[LStmt], outer_idx : Int, keep_dom~ : Bool = false) -> Bool {
   let g = pe.g
   if pe.bce_iv != "" || pe.hoisted_arr_hdrs.length() == 0 { return false }
   let has_ecb = wm.extra_cond_blk.is_some()
@@ -8388,6 +8376,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
   }
   if !static_proven {
     let bound_var = match rhs_e { LVar(bn, TInt) => bn; _ => "" }
+    let dom_stmts = if keep_dom { lg_dom_materialize(pe.lg) } else { pe.lg.empty_stmts }
     let (eff_stmts, eff_idx) = if dom_stmts.length() == 0 { (outer_stmts, outer_idx) } else {
       let cs : Array[LStmt] = []; let mut di = 0; while di < dom_stmts.length() { cs.push(dom_stmts[di]); di = di + 1 }
       let mut oi = 0; while oi < outer_idx { cs.push(outer_stmts[oi]); oi = oi + 1 }; (cs, cs.length())
@@ -8837,7 +8826,7 @@ fn pir_try_emit_pair_read_loop(pe : PirEmit, body : LBlock) -> Bool {
   true
 }
 
-fn pir_emit_loop_stmt(pe : PirEmit, body : LBlock, outer_stmts : Array[LStmt], outer_idx : Int, dom_stmts~ : Array[LStmt] = []) -> Unit {
+fn pir_emit_loop_stmt(pe : PirEmit, body : LBlock, outer_stmts : Array[LStmt], outer_idx : Int, keep_dom~ : Bool = false) -> Unit {
   let g = pe.g
   let (has_lin, saved_lin) = pir_enter_lin_scope(pe)
   let hoisted = pir_hoist_loop_arr_hdrs(pe, body)
@@ -8865,11 +8854,13 @@ fn pir_emit_loop_stmt(pe : PirEmit, body : LBlock, outer_stmts : Array[LStmt], o
       Some(wm) if wm.and_tmp.length() == 0 || (!pe.mut_vars.contains(wm.and_tmp) && !pe.ssa_vals.contains(wm.and_tmp) && !pe.slots.contains(wm.and_tmp)) => {
         if wm.prefix.length() == 0 && wm.extra_cond_blk.is_none() && (wm.cond is LLit("bool", "true", _)) && pir_try_emit_pair_read_loop(pe, wm.wbody) {
           handled_loop = true
-        } else if pir_try_emit_while_bce(pe, wm, outer_stmts, outer_idx, dom_stmts=dom_stmts) {
+        } else if pir_try_emit_while_bce(pe, wm, outer_stmts, outer_idx, keep_dom=keep_dom) {
           handled_loop = true
         } else {
           let w_dom : Array[LStmt] = []
-          if !g.target_wasm && pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_LOOP, "") {
+          let has_w_dom = !g.target_wasm && pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_LOOP, "")
+          if has_w_dom {
+            let dom_stmts = if keep_dom { lg_dom_materialize(pe.lg) } else { pe.lg.empty_stmts }
             let start = if outer_idx <= 31 { 0 } else { outer_idx - 31 }
             if start == 0 { let mut di = if dom_stmts.length() + outer_idx > 31 { dom_stmts.length() + outer_idx - 31 } else { 0 }; while di < dom_stmts.length() { w_dom.push(dom_stmts[di]); di = di + 1 } }
             let mut si = start; while si < outer_idx { w_dom.push(outer_stmts[si]); si = si + 1 }; let mut kills = false; let stk : Array[LBlock] = [body]
@@ -8909,7 +8900,10 @@ fn pir_emit_loop_stmt(pe : PirEmit, body : LBlock, outer_stmts : Array[LStmt], o
               qbe_emit_lbl(g, l_c2)
               pir_emit_jnz_bool_opt(g, pir_emit_block(pe, tb, "", TBool, true), l_body, l_exit)
               qbe_emit_lbl(g, l_body)
-              let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false, dom_stmts=w_dom)
+              let dm_w = lg_dom_mark(pe.lg)
+              if has_w_dom { lg_dom_push_lit(pe.lg, w_dom) }
+              let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false, keep_dom=has_w_dom)
+              lg_dom_trunc(pe.lg, dm_w)
               if !g.block_term { qbe_emit_term2(g, "jmp ", l_cond) }
               let _ = pe.loops.pop()
               if is_hot { pe.hot_loop_depth = pe.hot_loop_depth - 1 }
@@ -8921,7 +8915,10 @@ fn pir_emit_loop_stmt(pe : PirEmit, body : LBlock, outer_stmts : Array[LStmt], o
                 qbe_emit_lbl(g, l_body)
                 if is_hot { pe.hot_loop_depth = pe.hot_loop_depth + 1 }
                 pe.loops.push(PirLoopFrame::{ brk: l_exit, cont: l_cond, scope_depth: pe.rc_scopes.length() })
-                let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false, dom_stmts=w_dom)
+                let dm_w = lg_dom_mark(pe.lg)
+                if has_w_dom { lg_dom_push_lit(pe.lg, w_dom) }
+                let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false, keep_dom=has_w_dom)
+                lg_dom_trunc(pe.lg, dm_w)
                 let _ = pe.loops.pop()
                 if is_hot { pe.hot_loop_depth = pe.hot_loop_depth - 1 }
                 if !g.block_term { qbe_emit_term2(g, "jmp ", l_cond) }
