@@ -31,11 +31,7 @@ fn qbe_ensure_sblocks_native_helper(g : QbeGen, sym : String) -> Unit {
       g.rgba8_emitted.set("__pion_b3_g", true)
       g.extra_fns.push(qbe_simd_b3_g_ssa())
     }
-    if sym == "pion_simd_blake3_hash4_chunks" {
-      g.extra_fns.push(qbe_simd_blake3_hash4_ssa())
-    } else {
-      g.extra_fns.push(qbe_simd_blake3_hash4_batch_ssa())
-    }
+    g.extra_fns.push(qbe_simd_blake3_hash4_ssa_impl(sym != "pion_simd_blake3_hash4_chunks"))
   } else if sym == "pion_simd_teddy_find1_bytes" {
     g.extra_fns.push(qbe_simd_teddy_find1_ssa())
   } else if sym == "pion_simd_teddy_find2_bytes" {
@@ -43,6 +39,72 @@ fn qbe_ensure_sblocks_native_helper(g : QbeGen, sym : String) -> Unit {
   } else {
     g.extra_fns.push(qbe_simd_csv_masks_ssa())
   }
+}
+
+fn qbe_b3_copy_words(sb : StringBuilder, n : Int, sp : String, vp : String, dp : String, src : String, dst : String) -> Unit {
+  let tpl =
+    #|    <SP><I> =l add <S>, <B>
+    #|    <VP><I> =w loadw <SP><I>
+    #|    <DP><I> =l add <D>, <B>
+    #|    storew <VP><I>, <DP><I>
+    #|
+  let row = tpl.replace("<SP>", sp).replace("<VP>", vp).replace("<DP>", dp).replace("<S>", src).replace("<D>", dst)
+  for i in 0..<n {
+    sb.write_string(row.replace("<I>", i.to_string()).replace("<B>", (i * 4).to_string()))
+  }
+}
+
+fn qbe_sblocks_slice_chk(buf : String, pfx : String, next : String) -> String {
+  let tpl =
+    #|@entry
+    #|    %<P>null =w ceql %<B>, 0
+    #|    jnz %<P>null, @oob_<P>null, @chk_<P>
+    #|@oob_<P>null
+    #|    %s0 =l extsw %start
+    #|    call $pion_panic_oob(l %s0, l 0)
+    #|    hlt
+    #|@chk_<P>
+    #|    %<P>len =l loadl %<B>
+    #|    %s64 =l extsw %start
+    #|    %e64 =l extsw %end
+    #|    %sneg =w csltw %start, 0
+    #|    jnz %sneg, @oob_s, @chk_s2
+    #|@chk_s2
+    #|    %sgt =w csgtl %s64, %<P>len
+    #|    jnz %sgt, @oob_s, @chk_e
+    #|@oob_s
+    #|    call $pion_panic_oob(l %s64, l %<P>len)
+    #|    hlt
+    #|@chk_e
+    #|    %elt =w csltw %end, %start
+    #|    jnz %elt, @oob_e, @chk_e2
+    #|@chk_e2
+    #|    %egt =w csgtl %e64, %<P>len
+    #|    jnz %egt, @oob_e, @<N>
+    #|@oob_e
+    #|    call $pion_panic_oob(l %e64, l %<P>len)
+    #|    hlt
+    #|
+  tpl.replace("<B>", buf).replace("<P>", pfx).replace("<N>", next)
+}
+
+fn qbe_sblocks_masks_chk(name : String, n : String) -> String {
+  let tpl =
+    #|@chk_mnull
+    #|    %mnull =w ceql %<M>, 0
+    #|    jnz %mnull, @oob_mnull, @chk_mlen
+    #|@oob_mnull
+    #|    call $pion_panic_oob(l <N>, l 0)
+    #|    hlt
+    #|@chk_mlen
+    #|    %mlen =l loadl %<M>
+    #|    %mbad =w csltl %mlen, <N>
+    #|    jnz %mbad, @oob_mlen, @setup
+    #|@oob_mlen
+    #|    call $pion_panic_oob(l <N>, l %mlen)
+    #|    hlt
+    #|
+  tpl.replace("<M>", name).replace("<N>", n)
 }
 
 ///|
@@ -125,12 +187,7 @@ fn qbe_simd_blake3_hash4_ssa_impl(is_batch : Bool) -> String {
   }
   sb.write_string("@setup\n    %kdp =l add %key, 24\n    %kp =l loadl %kdp\n    %odp =l add %out_cvs, 24\n    %op0 =l loadl %odp\n    %ddp =l add %data, 16\n    %db =l loadl %ddp\n    %dp0 =l add %db, %off64\n")
   sb.write_string("    %cv =l alloc8 32\n    %s =l alloc8 64\n    %m =l alloc8 64\n    %kc =l alloc8 32\n")
-  let mut i = 0
-  while i < 8 {
-    let bo = (i * 4).to_string()
-    sb.write_string("    %kp"); sb.write_string(i.to_string()); sb.write_string(" =l add %kp, "); sb.write_string(bo); sb.write_string("\n    %kw"); sb.write_string(i.to_string()); sb.write_string(" =w loadw %kp"); sb.write_string(i.to_string()); sb.write_string("\n    %kcp"); sb.write_string(i.to_string()); sb.write_string(" =l add %kc, "); sb.write_string(bo); sb.write_string("\n    storew %kw"); sb.write_string(i.to_string()); sb.write_string(", %kcp"); sb.write_string(i.to_string()); sb.write_string("\n")
-    i = i + 1
-  }
+  qbe_b3_copy_words(sb, 8, "%kp", "%kw", "%kcp", "%kp", "%kc")
   if is_batch {
     sb.write_string("    jmp @grp_loop\n")
     sb.write_string("@grp_loop\n")
@@ -153,12 +210,7 @@ fn qbe_simd_blake3_hash4_ssa_impl(is_batch : Bool) -> String {
     sb.write_string("    %cmore =w csltw %c, 4\n    jnz %cmore, @chunk_init, @done\n")
   }
   sb.write_string("@chunk_init\n")
-  i = 0
-  while i < 8 {
-    let bo = (i * 4).to_string()
-    sb.write_string("    %ckp"); sb.write_string(i.to_string()); sb.write_string(" =l add %kc, "); sb.write_string(bo); sb.write_string("\n    %ckv"); sb.write_string(i.to_string()); sb.write_string(" =w loadw %ckp"); sb.write_string(i.to_string()); sb.write_string("\n    %cvp"); sb.write_string(i.to_string()); sb.write_string(" =l add %cv, "); sb.write_string(bo); sb.write_string("\n    storew %ckv"); sb.write_string(i.to_string()); sb.write_string(", %cvp"); sb.write_string(i.to_string()); sb.write_string("\n")
-    i = i + 1
-  }
+  qbe_b3_copy_words(sb, 8, "%ckp", "%ckv", "%cvp", "%kc", "%cv")
   sb.write_string("    %c64 =l extuw %c\n")
   sb.write_string("    %t =l add %gctr, %c64\n")
   sb.write_string("    %tlo =w copy %t\n")
@@ -170,18 +222,8 @@ fn qbe_simd_blake3_hash4_ssa_impl(is_batch : Bool) -> String {
   sb.write_string("    %bmore =w csltw %blk, 16\n    jnz %bmore, @blk_body, @chunk_store\n")
   sb.write_string("@blk_body\n")
   sb.write_string("    %blk64 =l extuw %blk\n    %boff =l shl %blk64, 6\n    %bp =l add %cp, %boff\n")
-  i = 0
-  while i < 16 {
-    let bo = (i * 4).to_string()
-    sb.write_string("    %mb"); sb.write_string(i.to_string()); sb.write_string(" =l add %bp, "); sb.write_string(bo); sb.write_string("\n    %mw"); sb.write_string(i.to_string()); sb.write_string(" =w loadw %mb"); sb.write_string(i.to_string()); sb.write_string("\n    %mp"); sb.write_string(i.to_string()); sb.write_string(" =l add %m, "); sb.write_string(bo); sb.write_string("\n    storew %mw"); sb.write_string(i.to_string()); sb.write_string(", %mp"); sb.write_string(i.to_string()); sb.write_string("\n")
-    i = i + 1
-  }
-  i = 0
-  while i < 8 {
-    let bo = (i * 4).to_string()
-    sb.write_string("    %scvp"); sb.write_string(i.to_string()); sb.write_string(" =l add %cv, "); sb.write_string(bo); sb.write_string("\n    %scvv"); sb.write_string(i.to_string()); sb.write_string(" =w loadw %scvp"); sb.write_string(i.to_string()); sb.write_string("\n    %ssp"); sb.write_string(i.to_string()); sb.write_string(" =l add %s, "); sb.write_string(bo); sb.write_string("\n    storew %scvv"); sb.write_string(i.to_string()); sb.write_string(", %ssp"); sb.write_string(i.to_string()); sb.write_string("\n")
-    i = i + 1
-  }
+  qbe_b3_copy_words(sb, 16, "%mb", "%mw", "%mp", "%bp", "%m")
+  qbe_b3_copy_words(sb, 8, "%scvp", "%scvv", "%ssp", "%cv", "%s")
   sb.write_string("    %sp8 =l add %s, 32\n    storew 1779033703, %sp8\n    %sp9 =l add %s, 36\n    storew -1150833019, %sp9\n    %sp10 =l add %s, 40\n    storew 1013904242, %sp10\n    %sp11 =l add %s, 44\n    storew -1521486534, %sp11\n    %sp12 =l add %s, 48\n    storew %tlo, %sp12\n    %sp13 =l add %s, 52\n    storew %thi, %sp13\n    %sp14 =l add %s, 56\n    storew 64, %sp14\n")
   sb.write_string("    %is_s =w ceqw %blk, 0\n    %is_e =w ceqw %blk, 15\n")
   sb.write_string("    %ef =w shl %is_e, 1\n    %bf0 =w or %flags, %is_s\n    %bf =w or %bf0, %ef\n")
@@ -213,22 +255,22 @@ fn qbe_simd_blake3_hash4_ssa_impl(is_batch : Bool) -> String {
     }
     r = r + 1
   }
-  i = 0
-  while i < 8 {
+  for i in 0..<8 {
     let bo = (i * 4).to_string()
     let ho = ((i + 8) * 4).to_string()
-    sb.write_string("    %flp"); sb.write_string(i.to_string()); sb.write_string(" =l add %s, "); sb.write_string(bo); sb.write_string("\n    %flv"); sb.write_string(i.to_string()); sb.write_string(" =w loadw %flp"); sb.write_string(i.to_string()); sb.write_string("\n    %fhp"); sb.write_string(i.to_string()); sb.write_string(" =l add %s, "); sb.write_string(ho); sb.write_string("\n    %fhv"); sb.write_string(i.to_string()); sb.write_string(" =w loadw %fhp"); sb.write_string(i.to_string()); sb.write_string("\n    %fxv"); sb.write_string(i.to_string()); sb.write_string(" =w xor %flv"); sb.write_string(i.to_string()); sb.write_string(", %fhv"); sb.write_string(i.to_string()); sb.write_string("\n    %fcp"); sb.write_string(i.to_string()); sb.write_string(" =l add %cv, "); sb.write_string(bo); sb.write_string("\n    storew %fxv"); sb.write_string(i.to_string()); sb.write_string(", %fcp"); sb.write_string(i.to_string()); sb.write_string("\n")
-    i = i + 1
+    let ix = i.to_string()
+    sb.write_string("    %flp"); sb.write_string(ix); sb.write_string(" =l add %s, "); sb.write_string(bo)
+    sb.write_string("\n    %flv"); sb.write_string(ix); sb.write_string(" =w loadw %flp"); sb.write_string(ix)
+    sb.write_string("\n    %fhp"); sb.write_string(ix); sb.write_string(" =l add %s, "); sb.write_string(ho)
+    sb.write_string("\n    %fhv"); sb.write_string(ix); sb.write_string(" =w loadw %fhp"); sb.write_string(ix)
+    sb.write_string("\n    %fxv"); sb.write_string(ix); sb.write_string(" =w xor %flv"); sb.write_string(ix); sb.write_string(", %fhv"); sb.write_string(ix)
+    sb.write_string("\n    %fcp"); sb.write_string(ix); sb.write_string(" =l add %cv, "); sb.write_string(bo)
+    sb.write_string("\n    storew %fxv"); sb.write_string(ix); sb.write_string(", %fcp"); sb.write_string(ix); sb.write_string("\n")
   }
   sb.write_string("@blk_next\n    %blk1 =w add %blk, 1\n    jmp @blk_loop\n")
   sb.write_string("@chunk_store\n")
   sb.write_string("    %ocoff =l shl %c64, 5\n    %ocp =l add %op, %ocoff\n")
-  i = 0
-  while i < 8 {
-    let bo = (i * 4).to_string()
-    sb.write_string("    %ocvp"); sb.write_string(i.to_string()); sb.write_string(" =l add %cv, "); sb.write_string(bo); sb.write_string("\n    %ocvv"); sb.write_string(i.to_string()); sb.write_string(" =w loadw %ocvp"); sb.write_string(i.to_string()); sb.write_string("\n    %odst"); sb.write_string(i.to_string()); sb.write_string(" =l add %ocp, "); sb.write_string(bo); sb.write_string("\n    storew %ocvv"); sb.write_string(i.to_string()); sb.write_string(", %odst"); sb.write_string(i.to_string()); sb.write_string("\n")
-    i = i + 1
-  }
+  qbe_b3_copy_words(sb, 8, "%ocvp", "%ocvv", "%odst", "%cv", "%ocp")
   sb.write_string("@chunk_next\n    %c1 =w add %c, 1\n    jmp @chunk_loop\n")
   if is_batch {
     sb.write_string("@grp_next\n    %gr1 =w add %gr, 1\n    jmp @grp_loop\n")
@@ -237,60 +279,10 @@ fn qbe_simd_blake3_hash4_ssa_impl(is_batch : Bool) -> String {
   sb.to_string()
 }
 
-///|
-fn qbe_simd_blake3_hash4_ssa() -> String {
-  qbe_simd_blake3_hash4_ssa_impl(false)
-}
-
-///|
-fn qbe_simd_blake3_hash4_batch_ssa() -> String {
-  qbe_simd_blake3_hash4_ssa_impl(true)
-}
-
-///|
 fn qbe_simd_teddy_find1_ssa() -> String {
-  #|function w $pion_simd_teddy_find1_bytes(l %hay, w %start, w %end, l %masks32) {
-  #|@entry
-  #|    %hnull =w ceql %hay, 0
-  #|    jnz %hnull, @oob_hnull, @chk_h
-  #|@oob_hnull
-  #|    %s0 =l extsw %start
-  #|    call $pion_panic_oob(l %s0, l 0)
-  #|    hlt
-  #|@chk_h
-  #|    %hlen =l loadl %hay
-  #|    %s64 =l extsw %start
-  #|    %e64 =l extsw %end
-  #|    %sneg =w csltw %start, 0
-  #|    jnz %sneg, @oob_s, @chk_s2
-  #|@chk_s2
-  #|    %sgt =w csgtl %s64, %hlen
-  #|    jnz %sgt, @oob_s, @chk_e
-  #|@oob_s
-  #|    call $pion_panic_oob(l %s64, l %hlen)
-  #|    hlt
-  #|@chk_e
-  #|    %elt =w csltw %end, %start
-  #|    jnz %elt, @oob_e, @chk_e2
-  #|@chk_e2
-  #|    %egt =w csgtl %e64, %hlen
-  #|    jnz %egt, @oob_e, @chk_mnull
-  #|@oob_e
-  #|    call $pion_panic_oob(l %e64, l %hlen)
-  #|    hlt
-  #|@chk_mnull
-  #|    %mnull =w ceql %masks32, 0
-  #|    jnz %mnull, @oob_mnull, @chk_mlen
-  #|@oob_mnull
-  #|    call $pion_panic_oob(l 32, l 0)
-  #|    hlt
-  #|@chk_mlen
-  #|    %mlen =l loadl %masks32
-  #|    %mbad =w csltl %mlen, 32
-  #|    jnz %mbad, @oob_mlen, @setup
-  #|@oob_mlen
-  #|    call $pion_panic_oob(l 32, l %mlen)
-  #|    hlt
+  "function w $pion_simd_teddy_find1_bytes(l %hay, w %start, w %end, l %masks32) {\n" +
+  qbe_sblocks_slice_chk("hay", "h", "chk_mnull") +
+  qbe_sblocks_masks_chk("masks32", "32") +
   #|@setup
   #|    %hdp =l add %hay, 16
   #|    %hp =l loadl %hdp
@@ -328,50 +320,10 @@ fn qbe_simd_teddy_find1_ssa() -> String {
   #|
 }
 
-///|
 fn qbe_simd_teddy_find2_ssa() -> String {
-  #|function w $pion_simd_teddy_find2_bytes(l %hay, w %start, w %end, l %masks64) {
-  #|@entry
-  #|    %hnull =w ceql %hay, 0
-  #|    jnz %hnull, @oob_hnull, @chk_h
-  #|@oob_hnull
-  #|    %s0 =l extsw %start
-  #|    call $pion_panic_oob(l %s0, l 0)
-  #|    hlt
-  #|@chk_h
-  #|    %hlen =l loadl %hay
-  #|    %s64 =l extsw %start
-  #|    %e64 =l extsw %end
-  #|    %sneg =w csltw %start, 0
-  #|    jnz %sneg, @oob_s, @chk_s2
-  #|@chk_s2
-  #|    %sgt =w csgtl %s64, %hlen
-  #|    jnz %sgt, @oob_s, @chk_e
-  #|@oob_s
-  #|    call $pion_panic_oob(l %s64, l %hlen)
-  #|    hlt
-  #|@chk_e
-  #|    %elt =w csltw %end, %start
-  #|    jnz %elt, @oob_e, @chk_e2
-  #|@chk_e2
-  #|    %egt =w csgtl %e64, %hlen
-  #|    jnz %egt, @oob_e, @chk_mnull
-  #|@oob_e
-  #|    call $pion_panic_oob(l %e64, l %hlen)
-  #|    hlt
-  #|@chk_mnull
-  #|    %mnull =w ceql %masks64, 0
-  #|    jnz %mnull, @oob_mnull, @chk_mlen
-  #|@oob_mnull
-  #|    call $pion_panic_oob(l 64, l 0)
-  #|    hlt
-  #|@chk_mlen
-  #|    %mlen =l loadl %masks64
-  #|    %mbad =w csltl %mlen, 64
-  #|    jnz %mbad, @oob_mlen, @setup
-  #|@oob_mlen
-  #|    call $pion_panic_oob(l 64, l %mlen)
-  #|    hlt
+  "function w $pion_simd_teddy_find2_bytes(l %hay, w %start, w %end, l %masks64) {\n" +
+  qbe_sblocks_slice_chk("hay", "h", "chk_mnull") +
+  qbe_sblocks_masks_chk("masks64", "64") +
   #|@setup
   #|    %n =w sub %end, %start
   #|    %short =w csltw %n, 2
@@ -426,37 +378,9 @@ fn qbe_simd_teddy_find2_ssa() -> String {
   #|
 }
 
-///|
 fn qbe_simd_csv_masks_ssa() -> String {
-  #|function w $pion_simd_csv_masks_bytes(l %data, w %start, w %end, w %delim, w %quote, l %od, l %oq, l %ol, l %oc) {
-  #|@entry
-  #|    %dnull =w ceql %data, 0
-  #|    jnz %dnull, @oob_dnull, @chk_d
-  #|@oob_dnull
-  #|    %s0 =l extsw %start
-  #|    call $pion_panic_oob(l %s0, l 0)
-  #|    hlt
-  #|@chk_d
-  #|    %dlen =l loadl %data
-  #|    %s64 =l extsw %start
-  #|    %e64 =l extsw %end
-  #|    %sneg =w csltw %start, 0
-  #|    jnz %sneg, @oob_s, @chk_s2
-  #|@chk_s2
-  #|    %sgt =w csgtl %s64, %dlen
-  #|    jnz %sgt, @oob_s, @chk_e
-  #|@oob_s
-  #|    call $pion_panic_oob(l %s64, l %dlen)
-  #|    hlt
-  #|@chk_e
-  #|    %elt =w csltw %end, %start
-  #|    jnz %elt, @oob_e, @chk_e2
-  #|@chk_e2
-  #|    %egt =w csgtl %e64, %dlen
-  #|    jnz %egt, @oob_e, @chk_onull
-  #|@oob_e
-  #|    call $pion_panic_oob(l %e64, l %dlen)
-  #|    hlt
+  "function w $pion_simd_csv_masks_bytes(l %data, w %start, w %end, w %delim, w %quote, l %od, l %oq, l %ol, l %oc) {\n" +
+  qbe_sblocks_slice_chk("data", "d", "chk_onull") +
   #|@chk_onull
   #|    %n1 =w ceql %od, 0
   #|    %n2 =w ceql %oq, 0
