@@ -74,8 +74,22 @@ def usable_cpus():
     return max(1, n)
 
 
+def _is_mutable_cache_file(name):
+    return name.endswith(".lock") or name in ("index.tsv", ".last_orphan_sweep")
+
+
+def _link_or_copy2(src, dst):
+    if _is_mutable_cache_file(os.path.basename(src)):
+        shutil.copy2(src, dst)
+        return
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 def copytree_hl(src, dst):
-    """Copy a directory tree using hard links when possible."""
+    """Copy a directory tree using hard links for immutable files (fallback: copy2)."""
     os.makedirs(dst, exist_ok=True)
     for root, dirs, files in os.walk(src):
         rel = os.path.relpath(root, src)
@@ -83,12 +97,7 @@ def copytree_hl(src, dst):
         for d in dirs:
             os.makedirs(os.path.join(target_root, d), exist_ok=True)
         for name in files:
-            s = os.path.join(root, name)
-            t = os.path.join(target_root, name)
-            try:
-                os.link(s, t)
-            except OSError:
-                shutil.copyfile(s, t)
+            _link_or_copy2(os.path.join(root, name), os.path.join(target_root, name))
 
 
 def _seed_ccver(cache_dir):
@@ -284,8 +293,12 @@ def main():
     cut = []
     spared = few = 0
     ncpus = usable_cpus()
-    workers = max(1, min(4, ncpus // 2))
-    cold_jobs = 2 if ncpus >= 4 else 1
+    env_workers = os.environ.get("PION_PKG_UNITS_WORKERS", "").strip()
+    if env_workers.isdigit() and int(env_workers) >= 1:
+        workers = int(env_workers)
+    else:
+        workers = max(1, min(4, ncpus // 2))
+    cold_jobs = 1 if workers == 1 else (2 if ncpus >= 4 else 1)
     pending = []
     with ThreadPoolExecutor(workers) as pool:
         for step in range(13):
@@ -381,7 +394,7 @@ def main():
         if few < 8:
             sys.exit(f"FAIL (seed {SEED}): only {few} edits of a body spared the check of other files")
         # Edits that are undone, all in other units: each costs what it does in a cache that has not seen the others.
-        shutil.copytree(os.path.join(TMP, "warm"), os.path.join(TMP, "before"))
+        copytree_hl(os.path.join(TMP, "warm"), os.path.join(TMP, "before"))
         costs = []
         for step in range(12):
             i = step * FILES // 12
@@ -390,7 +403,7 @@ def main():
             alone_fut = None
             if step in (0, 8, 11):
                 atree = snapshot_tree(f"alone{step}")
-                shutil.copytree(os.path.join(TMP, "before"), os.path.join(TMP, f"alone{step}"))
+                copytree_hl(os.path.join(TMP, "before"), os.path.join(TMP, f"alone{step}"))
 
                 def run_alone(t=atree, cache=f"alone{step}", out=f"alone{step}_out"):
                     made_a = build_in(t, cache, out, cold_jobs)[1]

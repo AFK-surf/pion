@@ -39,24 +39,37 @@ expect() {
 }
 
 # --- 7) Start scripts/package-release.sh archive + self-check early -----------
-# Independent of sections 1-6: writes only to $W/dist and its own temp dir.
-# Reuse prebuilt out/std-c-obj when cc and as match built-with (same check as
-# prebuilt_std_c_obj); standalone runs without built-with still compile them.
-PKG_STD_C_OBJS=""
-if [ -s "$OUT_DIR/std-c-obj/built-with" ] &&
-   { cc --version; as --version; } 2>/dev/null | cmp -s - "$OUT_DIR/std-c-obj/built-with"; then
-  for _d in "$OUT_DIR"/std-c-obj/*/; do
-    [ -d "$_d" ] && PKG_STD_C_OBJS="${_d%/}" && break
-  done
-fi
-(
-  export PIONC="$PIONC_ABS"
-  if [ -n "$PKG_STD_C_OBJS" ]; then
-    export PION_STD_C_OBJS="$PKG_STD_C_OBJS"
+# Reuse a shared archive produced by scripts/test-linux.sh when present (same
+# archive + log checks below); standalone runs still execute package-release.sh.
+SHARED_REL_DIR="${PION_E2E_RELEASE_DIR:-}"
+SHARED_REL_ARCHIVE="${PION_E2E_RELEASE_ARCHIVE:-}"
+SHARED_REL_LOG="${PION_E2E_RELEASE_LOG:-}"
+SHARED_REL_READY="${PION_E2E_RELEASE_READY:-}"
+USE_SHARED_REL=0
+if [ -n "$SHARED_REL_LOG" ] &&
+   { { [ -n "$SHARED_REL_ARCHIVE" ] && { [ -n "$SHARED_REL_READY" ] || { [ -s "$SHARED_REL_ARCHIVE" ] && [ -s "$SHARED_REL_LOG" ]; }; }; } ||
+     { [ -n "$SHARED_REL_DIR" ] && { [ -n "$SHARED_REL_READY" ] || { [ -d "$SHARED_REL_DIR" ] && [ -s "$SHARED_REL_LOG" ]; }; }; }; }; then
+  USE_SHARED_REL=1
+else
+  # Independent of sections 1-6: writes only to $W/dist and its own temp dir.
+  # Reuse prebuilt out/std-c-obj when cc and as match built-with (same check as
+  # prebuilt_std_c_obj); standalone runs without built-with still compile them.
+  PKG_STD_C_OBJS=""
+  if [ -s "$OUT_DIR/std-c-obj/built-with" ] &&
+     { cc --version; as --version; } 2>/dev/null | cmp -s - "$OUT_DIR/std-c-obj/built-with"; then
+    for _d in "$OUT_DIR"/std-c-obj/*/; do
+      [ -d "$_d" ] && PKG_STD_C_OBJS="${_d%/}" && break
+    done
   fi
-  sh "$ROOT_DIR/scripts/package-release.sh" "$W/dist"
-) > "$W/pkg.log" 2>&1 &
-PKG_PID=$!
+  (
+    export PIONC="$PIONC_ABS"
+    if [ -n "$PKG_STD_C_OBJS" ]; then
+      export PION_STD_C_OBJS="$PKG_STD_C_OBJS"
+    fi
+    sh "$ROOT_DIR/scripts/package-release.sh" "$W/dist"
+  ) > "$W/pkg.log" 2>&1 &
+  PKG_PID=$!
+fi
 
 # --- 1) Assemble relocatable prefix in /tmp -----------------------------------
 PREFIX="$W/prefix"
@@ -308,20 +321,59 @@ EOF
 
 # --- 7) Join scripts/package-release.sh archive + self-check ----------------
 _pkg_rc=0
-wait "$PKG_PID" || _pkg_rc=$?
-PKG_PID=""
-cat "$W/pkg.log"
-[ "$_pkg_rc" -eq 0 ] || fail "package-release.sh failed (exit $_pkg_rc)"
-# The archive ships the standard library (`{ std = true }`, resolved from
-# share/pion/std by the self-check's `pionc init` + `run`) with each package's
-# pion.toml and csrc/, and without e2e/ or *_test.pion.
-ARCHIVE_LIST=""
-for A in "$W"/dist/pion-*.tar.gz; do
-  [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(tar -tzf "$A")"
-done
-for A in "$W"/dist/pion-*.zip; do
-  [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(python3 -S -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$A")"
-done
+if [ "$USE_SHARED_REL" -eq 1 ]; then
+  if [ -n "$SHARED_REL_READY" ]; then
+    _deadline=$(( $(date +%s) + 180 ))
+    while [ ! -s "$SHARED_REL_READY" ]; do
+      if [ "$(date +%s)" -ge "$_deadline" ]; then
+        [ -s "$SHARED_REL_LOG" ] && cat "$SHARED_REL_LOG" >&2 || true
+        fail "timed out waiting for shared release sentinel $SHARED_REL_READY"
+      fi
+      sleep 0.05 2>/dev/null || sleep 1
+    done
+    _pkg_rc="$(tr -d '[:space:]' < "$SHARED_REL_READY")"
+  fi
+  [ -s "$SHARED_REL_LOG" ] && cat "$SHARED_REL_LOG"
+  case "$_pkg_rc" in 0) ;; *) fail "shared package-release.sh failed (exit $_pkg_rc)" ;; esac
+  ARCHIVE_LIST=""
+  _reused_arch=""
+  if [ -n "$SHARED_REL_ARCHIVE" ]; then
+    [ -s "$SHARED_REL_ARCHIVE" ] || fail "missing shared release archive $SHARED_REL_ARCHIVE"
+    _reused_arch="$SHARED_REL_ARCHIVE"
+    case "$SHARED_REL_ARCHIVE" in
+      *.zip) ARCHIVE_LIST="$(python3 -S -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$SHARED_REL_ARCHIVE")" ;;
+      *) ARCHIVE_LIST="$(tar -tzf "$SHARED_REL_ARCHIVE")" ;;
+    esac
+  else
+    for A in "$SHARED_REL_DIR"/pion-*.tar.gz; do
+      [ -s "$A" ] || continue
+      _reused_arch="$A"
+      ARCHIVE_LIST="$ARCHIVE_LIST$(tar -tzf "$A")"
+    done
+    for A in "$SHARED_REL_DIR"/pion-*.zip; do
+      [ -s "$A" ] || continue
+      _reused_arch="$A"
+      ARCHIVE_LIST="$ARCHIVE_LIST$(python3 -S -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$A")"
+    done
+    [ -n "$_reused_arch" ] || fail "missing shared release archive in $SHARED_REL_DIR"
+  fi
+  echo "p32a_toolchain: reused shared release archive $_reused_arch"
+else
+  wait "$PKG_PID" || _pkg_rc=$?
+  PKG_PID=""
+  cat "$W/pkg.log"
+  [ "$_pkg_rc" -eq 0 ] || fail "package-release.sh failed (exit $_pkg_rc)"
+  # The archive ships the standard library (`{ std = true }`, resolved from
+  # share/pion/std by the self-check's `pionc init` + `run`) with each package's
+  # pion.toml and csrc/, and without e2e/ or *_test.pion.
+  ARCHIVE_LIST=""
+  for A in "$W"/dist/pion-*.tar.gz; do
+    [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(tar -tzf "$A")"
+  done
+  for A in "$W"/dist/pion-*.zip; do
+    [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(python3 -S -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$A")"
+  done
+fi
 for F in share/pion/std/os/pion.toml share/pion/std/os/target_native.pion share/pion/std/os/target_wasm.pion share/pion/std/os/csrc/os_posix.c share/pion/std/tls/csrc/tls_openssl.c share/pion/std/http/http.pion; do
   printf '%s\n' "$ARCHIVE_LIST" | grep -q "/$F\$" || fail "release archive misses $F"
 done

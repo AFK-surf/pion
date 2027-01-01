@@ -39,37 +39,76 @@ fail() {
 
 echo "=== E2E: prebuilt std C objects ==="
 
-# Package using the given pionc and its sibling qbe / runtime archives.
-OUT_DIR="$(dirname -- "$PIONC")"
-if [ ! -s "$OUT_DIR/qbe" ] && [ -s "$ROOT_DIR/out/qbe" ]; then OUT_DIR="$ROOT_DIR/out"; fi
-# The objects scripts/test-linux.sh built once for every suite, if cc and as are still the
-# ones that made them: package those, so (4) compares the very objects the suites link.
-# Otherwise the package compiles its own, as p32a_toolchain's always does.
-STD_C_OBJS=""
-if [ -s "$OUT_DIR/std-c-obj/built-with" ] &&
-   { cc --version; as --version; } 2>/dev/null | cmp -s - "$OUT_DIR/std-c-obj/built-with"; then
-  STD_C_OBJS="$(ls -d "$OUT_DIR"/std-c-obj/*/)"
-fi
-PKG_PIONC="$PIONC"
-PKG_UNSTRIPPED_PIONC=""
+# Package using the given pionc and its sibling qbe / runtime archives, or reuse
+# the shared archive produced by scripts/test-linux.sh when configured.
+SHARED_REL_DIR="${PION_E2E_RELEASE_DIR:-}"
+SHARED_REL_ARCHIVE="${PION_E2E_RELEASE_ARCHIVE:-}"
+SHARED_REL_LOG="${PION_E2E_RELEASE_LOG:-}"
+SHARED_REL_READY="${PION_E2E_RELEASE_READY:-}"
+ARCHIVE=""
+PKG_LOG="$TMP_DIR/pkg.log"
 EXPECT_STRIPPED_PAIR=0
-if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && command -v strip >/dev/null 2>&1 &&
-   LC_ALL=C readelf -sW "$PIONC" 2>/dev/null | grep -q "Symbol table '\.symtab'"; then
-  # Exercise the release path where bin/pionc is stripped and paired with its unstripped copy.
-  PKG_PIONC="$TMP_DIR/pionc_stripped"
-  cp "$PIONC" "$PKG_PIONC"
-  strip "$PKG_PIONC"
-  PKG_UNSTRIPPED_PIONC="$PIONC"
-  EXPECT_STRIPPED_PAIR=1
+if [ -n "$SHARED_REL_LOG" ] &&
+   { { [ -n "$SHARED_REL_ARCHIVE" ] && { [ -n "$SHARED_REL_READY" ] || { [ -s "$SHARED_REL_ARCHIVE" ] && [ -s "$SHARED_REL_LOG" ]; }; }; } ||
+     { [ -n "$SHARED_REL_DIR" ] && { [ -n "$SHARED_REL_READY" ] || { [ -d "$SHARED_REL_DIR" ] && [ -s "$SHARED_REL_LOG" ]; }; }; }; }; then
+  _pkg_rc=0
+  if [ -n "$SHARED_REL_READY" ]; then
+    _deadline=$(( $(date +%s) + 180 ))
+    while [ ! -s "$SHARED_REL_READY" ]; do
+      if [ "$(date +%s)" -ge "$_deadline" ]; then
+        [ -s "$SHARED_REL_LOG" ] && cat "$SHARED_REL_LOG" >&2 || true
+        fail "timed out waiting for shared release sentinel $SHARED_REL_READY"
+      fi
+      sleep 0.05 2>/dev/null || sleep 1
+    done
+    _pkg_rc="$(tr -d '[:space:]' < "$SHARED_REL_READY")"
+  fi
+  case "$_pkg_rc" in 0) ;; *) [ -s "$SHARED_REL_LOG" ] && cat "$SHARED_REL_LOG" >&2 || true; fail "shared package-release.sh failed (exit $_pkg_rc)" ;; esac
+  if [ -n "$SHARED_REL_ARCHIVE" ]; then
+    ARCHIVE="$SHARED_REL_ARCHIVE"
+  else
+    for _a in "$SHARED_REL_DIR"/pion-*.tar.gz "$SHARED_REL_DIR"/pion-*.zip; do
+      if [ -s "$_a" ]; then
+        ARCHIVE="$_a"
+        break
+      fi
+    done
+  fi
+  [ -s "$ARCHIVE" ] || fail "missing shared release archive (${SHARED_REL_ARCHIVE:-$SHARED_REL_DIR})"
+  [ -s "$SHARED_REL_LOG" ] || fail "missing shared release log $SHARED_REL_LOG"
+  PKG_LOG="$SHARED_REL_LOG"
+  EXPECT_STRIPPED_PAIR="${PION_E2E_RELEASE_STRIPPED_PAIR:-0}"
+  echo "(1) reused shared release archive $ARCHIVE"
+else
+  OUT_DIR="$(dirname -- "$PIONC")"
+  if [ ! -s "$OUT_DIR/qbe" ] && [ -s "$ROOT_DIR/out/qbe" ]; then OUT_DIR="$ROOT_DIR/out"; fi
+  # The objects scripts/test-linux.sh built once for every suite, if cc and as are still the
+  # ones that made them: package those, so (4) compares the very objects the suites link.
+  # Otherwise the package compiles its own, as p32a_toolchain's always does.
+  STD_C_OBJS=""
+  if [ -s "$OUT_DIR/std-c-obj/built-with" ] &&
+     { cc --version; as --version; } 2>/dev/null | cmp -s - "$OUT_DIR/std-c-obj/built-with"; then
+    STD_C_OBJS="$(ls -d "$OUT_DIR"/std-c-obj/*/)"
+  fi
+  PKG_PIONC="$PIONC"
+  PKG_UNSTRIPPED_PIONC=""
+  if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && command -v strip >/dev/null 2>&1 &&
+     LC_ALL=C readelf -sW "$PIONC" 2>/dev/null | grep -q "Symbol table '\.symtab'"; then
+    # Exercise the release path where bin/pionc is stripped and paired with its unstripped copy.
+    PKG_PIONC="$TMP_DIR/pionc_stripped"
+    cp "$PIONC" "$PKG_PIONC"
+    strip "$PKG_PIONC"
+    PKG_UNSTRIPPED_PIONC="$PIONC"
+    EXPECT_STRIPPED_PAIR=1
+  fi
+  PIONC="$PKG_PIONC" PION_UNSTRIPPED_PIONC="$PKG_UNSTRIPPED_PIONC" PION_QBE="$OUT_DIR/qbe" PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_STD_C_OBJS="${STD_C_OBJS%/}" \
+    PION_RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a" PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a" \
+    sh "$ROOT_DIR/scripts/package-release.sh" "$TMP_DIR/dist" > "$PKG_LOG" 2>&1 || {
+      cat "$PKG_LOG" >&2
+      fail "package-release.sh failed"
+    }
+  ARCHIVE="$(ls "$TMP_DIR/dist"/pion-*.tar.gz "$TMP_DIR/dist"/pion-*.zip 2>/dev/null | head -n 1)"
 fi
-PIONC="$PKG_PIONC" PION_UNSTRIPPED_PIONC="$PKG_UNSTRIPPED_PIONC" PION_QBE="$OUT_DIR/qbe" PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_STD_C_OBJS="${STD_C_OBJS%/}" \
-  PION_RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a" PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a" \
-  sh "$ROOT_DIR/scripts/package-release.sh" "$TMP_DIR/dist" > "$TMP_DIR/pkg.log" 2>&1 || {
-    cat "$TMP_DIR/pkg.log" >&2
-    fail "package-release.sh failed"
-  }
-
-ARCHIVE="$(ls "$TMP_DIR/dist"/pion-*.tar.gz "$TMP_DIR/dist"/pion-*.zip 2>/dev/null | head -n 1)"
 [ -s "$ARCHIVE" ] || fail "missing packaged archive"
 mkdir -p "$TMP_DIR/unpack"
 case "$ARCHIVE" in
@@ -79,8 +118,8 @@ esac
 TC="$(ls -d "$TMP_DIR/unpack"/pion-* | head -n 1)"
 [ -x "$TC/bin/pionc" ] || fail "missing packaged pionc in $TC"
 if [ "$EXPECT_STRIPPED_PAIR" -eq 1 ]; then
-  grep -q 'baseline x86-64 OK' "$TMP_DIR/pkg.log" || {
-    cat "$TMP_DIR/pkg.log" >&2
+  grep -q 'baseline x86-64 OK' "$PKG_LOG" || {
+    cat "$PKG_LOG" >&2
     fail "package-release.sh did not record baseline x86-64 OK for stripped pionc pair"
   }
   if LC_ALL=C readelf -sW "$TC/bin/pionc" 2>/dev/null | grep -q "Symbol table '\.symtab'"; then

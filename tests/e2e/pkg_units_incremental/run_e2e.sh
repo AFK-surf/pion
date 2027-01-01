@@ -51,23 +51,75 @@ fi
 
 export PION_NO_PROVENANCE=1 PION_CAS_TRACE=1
 mkdir "$TMP_DIR/units" "$TMP_DIR/errors" "$TMP_DIR/shadow" "$TMP_DIR/shadow_dyn" "$TMP_DIR/waves" "$TMP_DIR/decls" "$TMP_DIR/xpkg_asks"
-python3 -SI "$HERE/errors.py" "$PIONC" "$TMP_DIR/errors" > "$TMP_DIR/errors.log" 2>&1 &
-errors=$!
-python3 -SI "$HERE/shadow.py" "$PIONC" "$TMP_DIR/shadow" 16 "$BASE_SHADOW_SEED" > "$TMP_DIR/shadow.log" 2>&1 &
-shadow=$!
-python3 -SI "$HERE/shadow.py" "$PIONC" "$TMP_DIR/shadow_dyn" 8 "$SHADOW_SEED" > "$TMP_DIR/shadow_dyn.log" 2>&1 &
-shadow_dyn=$!
-python3 -SI "$HERE/waves.py" "$PIONC" "$TMP_DIR/waves" > "$TMP_DIR/waves.log" 2>&1 &
-waves=$!
-python3 -SI "$HERE/decls.py" "$PIONC" "$TMP_DIR/decls" > "$TMP_DIR/decls.log" 2>&1 &
-decls=$!
-python3 -SI "$HERE/xpkg_asks.py" "$PIONC" "$TMP_DIR/xpkg_asks" > "$TMP_DIR/xpkg_asks.log" 2>&1 &
-xpkg_asks=$!
-python3 -SI "$HERE/units.py" "$PIONC" "$TMP_DIR/units"
-wait "$errors" || { cat "$TMP_DIR/errors.log" >&2; exit 1; }
-wait "$shadow" || { cat "$TMP_DIR/shadow.log" >&2; echo "FAIL (pkg_units_incremental): reproduce with PION_SHADOW_SEED=$BASE_SHADOW_SEED" >&2; exit 1; }
-wait "$shadow_dyn" || { cat "$TMP_DIR/shadow_dyn.log" >&2; echo "FAIL (pkg_units_incremental): dynamic shadow failed; reproduce with PION_SHADOW_SEED=$SHADOW_SEED" >&2; exit 1; }
-wait "$waves" || { cat "$TMP_DIR/waves.log" >&2; exit 1; }
-wait "$decls" || { cat "$TMP_DIR/decls.log" >&2; exit 1; }
-wait "$xpkg_asks" || { cat "$TMP_DIR/xpkg_asks.log" >&2; exit 1; }
-cat "$TMP_DIR/errors.log" "$TMP_DIR/shadow.log" "$TMP_DIR/shadow_dyn.log" "$TMP_DIR/waves.log" "$TMP_DIR/decls.log" "$TMP_DIR/xpkg_asks.log"
+# Coordinate outer script concurrency with usable cores (and PION_E2E_JOBS) so
+# inner ThreadPoolExecutors and tested --jobs 1/2/4/8 builds do not thrash 4 cores.
+python3 -SI - "$HERE" "$PIONC" "$TMP_DIR" "$BASE_SHADOW_SEED" "$SHADOW_SEED" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os, subprocess, sys
+
+here, pionc, tmp, base_seed, dyn_seed = sys.argv[1:6]
+
+def usable_cpus():
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:
+        n = os.cpu_count() or 1
+    try:
+        q, p = open("/sys/fs/cgroup/cpu.max").read().split()[:2]
+        if q != "max":
+            n = min(n, max(1, int(q) // int(p)))
+    except (OSError, ValueError):
+        pass
+    return max(1, n)
+
+raw_jobs = os.environ.get("PION_E2E_JOBS", "").strip()
+cap = int(raw_jobs) if raw_jobs.isdigit() and int(raw_jobs) >= 1 else 4
+budget = max(1, min(usable_cpus(), cap))
+outer_override = os.environ.get("PION_PKG_UNITS_OUTER_JOBS", "").strip()
+if outer_override.isdigit() and int(outer_override) >= 1:
+    outer_jobs = int(outer_override)
+else:
+    outer_jobs = max(1, min(4, budget))
+inner_workers = max(1, budget // outer_jobs)
+env = dict(os.environ)
+env.setdefault("PION_PKG_UNITS_WORKERS", str(inner_workers))
+
+# LPT order so the heaviest suites start first.
+tasks = [
+    ("units", [sys.executable, "-SI", os.path.join(here, "units.py"), pionc, os.path.join(tmp, "units")], ""),
+    ("shadow", [sys.executable, "-SI", os.path.join(here, "shadow.py"), pionc, os.path.join(tmp, "shadow"), "16", base_seed],
+     f"FAIL (pkg_units_incremental): reproduce with PION_SHADOW_SEED={base_seed}\n"),
+    ("shadow_dyn", [sys.executable, "-SI", os.path.join(here, "shadow.py"), pionc, os.path.join(tmp, "shadow_dyn"), "8", dyn_seed],
+     f"FAIL (pkg_units_incremental): dynamic shadow failed; reproduce with PION_SHADOW_SEED={dyn_seed}\n"),
+    ("errors", [sys.executable, "-SI", os.path.join(here, "errors.py"), pionc, os.path.join(tmp, "errors")], ""),
+    ("xpkg_asks", [sys.executable, "-SI", os.path.join(here, "xpkg_asks.py"), pionc, os.path.join(tmp, "xpkg_asks")], ""),
+    ("decls", [sys.executable, "-SI", os.path.join(here, "decls.py"), pionc, os.path.join(tmp, "decls")], ""),
+    ("waves", [sys.executable, "-SI", os.path.join(here, "waves.py"), pionc, os.path.join(tmp, "waves")], ""),
+]
+
+def run_one(item):
+    name, cmd, hint = item
+    log_path = os.path.join(tmp, f"{name}.log")
+    with open(log_path, "wb") as lf:
+        rc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT).returncode
+    return name, rc, log_path, hint
+
+with ThreadPoolExecutor(max_workers=outer_jobs) as pool:
+    results = list(pool.map(run_one, tasks))
+
+by_name = {r[0]: r for r in results}
+for name in ("errors", "shadow", "shadow_dyn", "waves", "decls", "xpkg_asks"):
+    _, rc, log_path, hint = by_name[name]
+    if rc != 0:
+        sys.stderr.write(open(log_path, "r", encoding="utf-8", errors="replace").read())
+        if hint:
+            sys.stderr.write(hint)
+        sys.exit(1)
+_, urc, ulog, _ = by_name["units"]
+if urc != 0:
+    sys.stderr.write(open(ulog, "r", encoding="utf-8", errors="replace").read())
+    sys.exit(1)
+sys.stdout.write(open(ulog, "r", encoding="utf-8", errors="replace").read())
+for name in ("errors", "shadow", "shadow_dyn", "waves", "decls", "xpkg_asks"):
+    sys.stdout.write(open(by_name[name][2], "r", encoding="utf-8", errors="replace").read())
+PY

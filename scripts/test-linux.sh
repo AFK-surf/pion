@@ -290,10 +290,11 @@ S6_LEAN_PID=""
 S6_NET_PID=""
 S6_HTTP_PID=""
 S6_FMT_PID=""
+E2E_REL_PID=""
 cleanup() {
   bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$BASELINE_PID" "$BASELINE_STD_PID" "$CORE_PID" "$SAN_BG_PID" "$STD_C_PID" \
     "$QBE_PID" "$CONTRACT_PID" "$PROF_BUILD_PID" "$RT_POST_PID" \
-    "$S6_REPRO_PID" "$S6_PROV_PID" "$S6_LEAN_PID" "$S6_NET_PID" "$S6_HTTP_PID" "$S6_FMT_PID"
+    "$S6_REPRO_PID" "$S6_PROV_PID" "$S6_LEAN_PID" "$S6_NET_PID" "$S6_HTTP_PID" "$S6_FMT_PID" "$E2E_REL_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -1283,6 +1284,11 @@ if [ "$MODE" = "e2e" ] && [ "${PION_SKIP_CORE_TEST:-0}" != "1" ]; then
 fi
 cat >> "$E2E_CMDS" <<'E2E'
 # `# shard K` at the end of a line is its CI shard among the 2 Linux x86_64 E2E shards (Linux ARM64 runs the whole list): `python3 scripts/e2e-shards.py check` (CI policy step) balances them by predicted wall time, `rebalance` fixes them. A new line needs one; a line generated below goes by a hash of its name.
+# Heavy shard 1 suites hoisted first so the pool packs them at t=0 rather than tail-stalling.
+# A package above the group threshold: after each edit, warm == cold (program, objects, record), and only the units it reaches are made.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_units_incremental/run_e2e.sh" "$PIONC"  # shard 1
+# P32-A: relocatable zero-env toolchain, default ".", --help/--version, check --fix, doctor, cache/clean, remove, package-release.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32a_toolchain/run_e2e.sh" "$PIONC"  # shard 1
 # CAS keys follow the semantic compiler identity: same sources built by other host toolchains HIT every front key, another compiler / QBE / runtime misses exactly its keys.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_semantic_fp/run_e2e.sh" "$PIONC"  # shard 0
 # PR-3: multi-package workspace topological parallel build (Contract A parity & Contract B FIFO race / SIGKILL barrier).
@@ -1294,6 +1300,10 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$P
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p29c_wasm32/run_e2e.sh" "$PIONC"  # shard 1
 # P32-D: external path/git deps inherit `{ workspace = true }` from their own enclosing [workspace], never the consumer's.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32d_external_ws_dep/run_e2e.sh" "$PIONC"  # shard 1
+# Toolchain-bundled precompiled std C objects: empty-cache PREBUILT hit (0 cc -c) and silent fallback on env/flag/source/header/object mismatch.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/prebuilt_std_c_obj/run_e2e.sh" "$PIONC"  # shard 1
+# Non-escaping empty Array 64 B stack header (native, zero heap alloc, MT + ASan/LSan + profile=alloc).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/stack_empty_array/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=2/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC"  # shard 0
@@ -1456,8 +1466,6 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/profile_ws_slice/run_e2e.sh" "$PIONC" 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/extsimd_pkg_cas/run_e2e.sh" "$PIONC"  # shard 0
 # P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors match a variable divisor), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p132_mod_pow2_loop_break/run_e2e.sh" "$PIONC"  # shard 0
-# P32-A: relocatable zero-env toolchain, default ".", --help/--version, check --fix, doctor, cache/clean, remove, package-release.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32a_toolchain/run_e2e.sh" "$PIONC"  # shard 1
 # P121: constants whose initializers call functions through variables (fan-out mut slots, const-init calls / cycles / type errors, functions moved on by 5 loop kinds, QBE >64-copy parallel move; checked ConstInitPlan reuse, cold SSA + binary parity).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p121_frontend_cold_speed_opts/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/flat_array_tuples/run_e2e.sh" "$PIONC"  # shard 0
@@ -1473,8 +1481,6 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/check_stub_parity/run_e2e.sh" "$PIONC"  # shard 1
 # Seeded single-edit differential oracle: warm `check --server` vs cold `check --json`, warm vs empty CAS native + wasm32 builds (8 edit classes).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_incremental_oracle/run_e2e.sh" "$PIONC"  # shard 1
-# A package above the group threshold: after each edit, warm == cold (program, objects, record), and only the units it reaches are made.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_units_incremental/run_e2e.sh" "$PIONC"  # shard 1
 E2E
 # Every std/<pkg>/e2e/run_e2e.sh except the tls_client / fetch groups' own
 # (scripts/std-pkgs.sh): std/fs, std/os, std/proc, std/term today. Their
@@ -1556,8 +1562,6 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/dep_cc_flags/run_e2e.sh" "$PIONC"  # s
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/c_stack_guard/run_e2e.sh" "$PIONC"  # shard 1
 # C of packages under `--profile`: callers behind a C function, a stack that C switches to (with all its callers if C tells of it, else counted as incomplete), and C objects with cache keys of their own.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/profile_c_stacks/run_e2e.sh" "$PIONC"  # shard 1
-# Toolchain-bundled precompiled std C objects: empty-cache PREBUILT hit (0 cc -c) and silent fallback on env/flag/source/header/object mismatch.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/prebuilt_std_c_obj/run_e2e.sh" "$PIONC"  # shard 1
 # Prebuilt native libraries (`[prebuilt.*]`, `[link.dep.<pkg>] prebuilt`): selection, placing beside the program, `objects`, failures, shared cache and `cache prune`, authorization (local `file://` archives).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/prebuilt/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p107_qbe_codegen_fixes/run_e2e.sh" "$PIONC"  # shard 1
@@ -1759,14 +1763,82 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/extern_fn_value/run_e2e.sh" "$PIONC"  
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p49b_hash_seed/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p50c_xpkg_inline/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p54b_container_overflow/run_e2e.sh" "$PIONC"  # shard 1
-# Non-escaping empty Array 64 B stack header (native, zero heap alloc, MT + ASan/LSan + profile=alloc).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/stack_empty_array/run_e2e.sh" "$PIONC"  # shard 1
 E2E
 export ROOT_DIR PIONC ORIG_PATH OUT_DIR STATION_LIB_PATH
+# Build the release archive once when both p32a_toolchain and prebuilt_std_c_obj
+# run in this invocation, overlapped with the E2E pool.
+_rel_s_p32a="$(sed -n 's|.*tests/e2e/p32a_toolchain/run_e2e\.sh.*# shard \([0-9][0-9]*\).*|\1|p' "$E2E_CMDS" | head -n 1)"
+_rel_s_pb="$(sed -n 's|.*tests/e2e/prebuilt_std_c_obj/run_e2e\.sh.*# shard \([0-9][0-9]*\).*|\1|p' "$E2E_CMDS" | head -n 1)"
+_rel_max_s="$(sed -n 's|.*# shard \([0-9][0-9]*\).*|\1|p' "$E2E_CMDS" | sort -n | tail -n 1)"
+_rel_nshards=$(( ${_rel_max_s:-0} + 1 ))
+_run_shared_rel=0
+if [ -z "$E2E_SHARD" ]; then
+  _run_shared_rel=1
+elif [ -n "$_rel_s_p32a" ] && [ "$_rel_s_p32a" = "$_rel_s_pb" ] && [ "$E2E_SHARD" = "${_rel_s_p32a}/${_rel_nshards}" ]; then
+  _run_shared_rel=1
+fi
+_rel_dir=""
+if [ "$_run_shared_rel" -eq 1 ]; then
+  _rel_dir="$TMP_DIR/shared_release"
+  mkdir -p "$_rel_dir/dist"
+  _rel_std_c_objs=""
+  if [ -s "$OUT_DIR/std-c-obj/built-with" ] &&
+     { cc --version; as --version; } 2>/dev/null | cmp -s - "$OUT_DIR/std-c-obj/built-with"; then
+    for _d in "$OUT_DIR"/std-c-obj/*/; do
+      [ -d "$_d" ] && _rel_std_c_objs="${_d%/}" && break
+    done
+  fi
+  _rel_pionc="$PIONC"
+  _rel_unstripped=""
+  _rel_stripped_pair=0
+  if [ "$LINUX_ARCH_LABEL" = "x86_64" ] && command -v strip >/dev/null 2>&1 &&
+     LC_ALL=C readelf -sW "$PIONC" 2>/dev/null | grep -q "Symbol table '\.symtab'"; then
+    _rel_pionc="$_rel_dir/pionc_stripped"
+    cp "$PIONC" "$_rel_pionc"
+    strip "$_rel_pionc"
+    _rel_unstripped="$PIONC"
+    _rel_stripped_pair=1
+  fi
+  export PION_E2E_RELEASE_DIR="$_rel_dir/dist"
+  export PION_E2E_RELEASE_LOG="$_rel_dir/pkg.log"
+  export PION_E2E_RELEASE_READY="$_rel_dir/pkg.rc"
+  export PION_E2E_RELEASE_STRIPPED_PAIR="$_rel_stripped_pair"
+  bg_start "$_rel_dir/pkg.runner.log" env \
+    PATH="$ORIG_PATH" \
+    PIONC="$_rel_pionc" \
+    PION_UNSTRIPPED_PIONC="$_rel_unstripped" \
+    PION_QBE="$OUT_DIR/qbe" \
+    PION_RT_LIB="$OUT_DIR/libpionrt.a" \
+    PION_RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a" \
+    PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a" \
+    PION_STD_C_OBJS="$_rel_std_c_objs" \
+    sh -eu -c '
+      _rel_out="$1"; _rel_root="$2"; _rel_log="$3"; _rel_ready="$4"
+      _rc=1
+      trap '\''printf "%s\n" "$_rc" > "${_rel_ready}.tmp" && mv -f "${_rel_ready}.tmp" "$_rel_ready"'\'' EXIT
+      if sh "$_rel_root/scripts/package-release.sh" "$_rel_out" > "$_rel_log" 2>&1; then
+        _rc=0
+      else
+        _rc=$?
+      fi
+      exit "$_rc"
+    ' shared_rel "$_rel_dir/dist" "$ROOT_DIR" "$PION_E2E_RELEASE_LOG" "$PION_E2E_RELEASE_READY"
+  E2E_REL_PID="$BG_PID"
+fi
 if [ -n "$E2E_SHARD" ]; then
   sh "$ROOT_DIR/scripts/run-e2e-parallel.sh" --shard "$E2E_SHARD" < "$E2E_CMDS"
 else
   sh "$ROOT_DIR/scripts/run-e2e-parallel.sh" < "$E2E_CMDS"
+fi
+if [ -n "$E2E_REL_PID" ]; then
+  _rel_join_rc=0
+  bg_join "$E2E_REL_PID" "$_rel_dir/pkg.runner.log" || _rel_join_rc=$?
+  E2E_REL_PID=""
+  if [ "$_rel_join_rc" -ne 0 ]; then
+    [ -s "$PION_E2E_RELEASE_LOG" ] && cat "$PION_E2E_RELEASE_LOG" >&2 || true
+    echo "FAIL: shared scripts/package-release.sh failed (exit $_rel_join_rc)" >&2
+    exit 1
+  fi
 fi
 if [ "$MODE" = "full" ]; then
   # Join p98 (started before [6/6]); reap any straggling descendants in its session.
