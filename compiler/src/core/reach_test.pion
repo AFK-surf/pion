@@ -3792,3 +3792,256 @@ test "reach: weak vmap_ops and ops_slots stay weak-closed across multi-unit and 
     Ok(_) => panic("expected weak_to_local error for fn")
   }
 }
+
+///|
+test "reach: weak dyn vtable, dyn_wrap, clo_env_fn, wrap_w, and wide_tup stay weak-closed across packages and units" {
+  let dep_src =
+    #|pub trait Showable {
+    #|  fn show(self) -> Int
+    #|}
+    #|pub struct Obj {
+    #|  pub x : Int
+    #|}
+    #|impl Showable for Obj {
+    #|  fn show(self) -> Int { self.x }
+    #|}
+    #|impl Showable for Int {
+    #|  fn show(self) -> Int { self }
+    #|}
+    #|pub fn foo(a : Int) -> Int { a + 1 }
+    #|fn priv_foo(a : Int) -> Int { a + 2 }
+    #|pub fn wide_fn(a : Int) -> Result[(Int, Int, Int), String] { Ok((a, a + 1, a + 2)) }
+    #|pub fn gen_dyn[T](v : T) -> Int {
+    #|  let _ = v
+    #|  let o : dyn Showable = Obj::{ x: 7 }
+    #|  let i : dyn Showable = 3
+    #|  o.show() + i.show()
+    #|}
+    #|pub fn gen_fn_arr[T](xs : Array[T]) -> (Int) -> Int {
+    #|  if xs.length() > 0 { foo } else { priv_foo }
+    #|}
+    #|pub fn gen_fn_wide[T](xs : Array[T]) -> (Int) -> Result[(Int, Int, Int), String] {
+    #|  let _ = xs
+    #|  wide_fn
+    #|}
+    #|pub fn use_dyn() -> Int { gen_dyn(Obj::{ x: 1 }) }
+    #|pub fn use_fn() -> Int { gen_fn_arr([Obj::{ x: 1 }])(1) + gen_fn_arr([1])(1) }
+    #|pub fn use_wide() -> Int {
+    #|  match gen_fn_wide([Obj::{ x: 1 }])(1) { Ok((a, b, c)) => a + b + c; Err(_) => 0 }
+    #|}
+    #|pub fn unrelated(x : Int) -> Int { x + 1 }
+  let dep_main = dep_src + "\npub fn main() -> Int { use_dyn() + use_fn() + use_wide() }\n"
+  let dep2_src =
+    #|import "wd_dep" as d
+    #|pub struct SubObj {
+    #|  pub y : Int
+    #|}
+    #|impl d::Showable for SubObj {
+    #|  fn show(self) -> Int { self.y }
+    #|}
+    #|pub fn gen_dyn2[T](v : T) -> Int {
+    #|  let _ = v
+    #|  let o : dyn d::Showable = d::Obj::{ x: 7 }
+    #|  let s : dyn d::Showable = SubObj::{ y: 9 }
+    #|  let i : dyn d::Showable = 3
+    #|  o.show() + s.show() + i.show()
+    #|}
+    #|pub fn main() -> Int {
+    #|  let eq1 = physical_equal(d::foo, d::gen_fn_arr([d::Obj::{ x: 2 }]))
+    #|  let eq2 = physical_equal(d::wide_fn, d::gen_fn_wide([d::Obj::{ x: 2 }]))
+    #|  let _ = gen_dyn2(d::Obj::{ x: 2 })
+    #|  let _ = d::gen_dyn(d::Obj::{ x: 2 })
+    #|  if eq1 && eq2 { 1 } else { 0 }
+    #|}
+
+  // 1. Single-package native keeps local vtable, dyn_wrap, clo_env_fn, wrap, and wide_tup.
+  let cr_s = check_source_files_full("wd_s", ["main.pion"], [dep_main])
+  assert_true(cr_s.diagnostics.length() == 0, check_result_to_json(cr_s.diagnostics))
+  let s_s = emit_qbe_package_with_tc(cr_s.pkg, cr_s.tc, false).ssa
+  assert_true(s_s.contains("\ndata $pion_vtable_Showable__Obj =") && s_s.contains("\ndata $pion_vtable_Showable__Int ="), s_s)
+  assert_true(s_s.contains("\nfunction w $pion_dyn_wrap_Showable__Obj_M4_show(") && s_s.contains("\nfunction w $pion_dyn_wrap_Showable__Int_M4_show("), s_s)
+  assert_true(s_s.contains("\ndata $__pion_clo_env_fn_") && s_s.contains("\nfunction l $pion_wrap_"), s_s)
+  assert_true(s_s.contains("\nfunction l $pion_wide_tup3("), s_s)
+  assert_true(
+    !s_s.contains("weak data $pion_vtable_") &&
+    !s_s.contains("weak function w $pion_dyn_wrap_") &&
+    !s_s.contains("weak data $__pion_clo_env_fn_") &&
+    !s_s.contains("wrap_w_") &&
+    !s_s.contains("weak function l $pion_wide_tup3("),
+    "single-pkg must stay local",
+  )
+
+  // 2. Multi-package native (with alias `as d`): canonical weak vtables/dyn_wrap/clo_env_fn/wrap_w/wide_tup3
+  //    match verbatim across dep and dep2 (and builtin Int stays unqualified).
+  let cr_d = check_source_files_with_imports("wd_dep", ["dep.pion"], [dep_main], [], true)
+  assert_true(cr_d.diagnostics.length() == 0, check_result_to_json(cr_d.diagnostics))
+  let s_d = emit_qbe_package_multi(cr_d.pkg, cr_d.tc, false, false, []).ssa
+  let cr_d2 = check_source_files_with_imports("wd_dep2", ["dep2.pion"], [dep2_src], [imported_pkg_new("wd_dep", cr_d.tc)], true)
+  assert_true(cr_d2.diagnostics.length() == 0, check_result_to_json(cr_d2.diagnostics))
+  let s_d2 = emit_qbe_package_multi(cr_d2.pkg, cr_d2.tc, false, true, ["wd_dep"]).ssa
+  let vt_obj = "$pion_vtable_" + qbe_mangle_pair("wd_dep::Showable", "wd_dep::Obj")
+  let vt_int = "$pion_vtable_" + qbe_mangle_pair("wd_dep::Showable", "Int")
+  let vt_sub = "$pion_vtable_" + qbe_mangle_pair("wd_dep::Showable", "wd_dep2::SubObj")
+  let dw_obj = "$pion_dyn_wrap_" + qbe_mangle_pair("wd_dep::Showable", "wd_dep::Obj") + qbe_mangle_member_suffix("show")
+  let dw_int = "$pion_dyn_wrap_" + qbe_mangle_pair("wd_dep::Showable", "Int") + qbe_mangle_member_suffix("show")
+  let dw_sub = "$pion_dyn_wrap_" + qbe_mangle_pair("wd_dep::Showable", "wd_dep2::SubObj") + qbe_mangle_member_suffix("show")
+  let dep_pfx = qbe_pkg_prefix_for("wd_dep", true)
+  let foo_w = "$pion_" + dep_pfx + "wrap_w_fn_foo"
+  let pfoo_w = "$pion_" + dep_pfx + "wrap_w_fn_priv_foo"
+  let wide_w = "$pion_" + dep_pfx + "wrap_w_fn_wide_fn"
+  for ssa in [s_d, s_d2] {
+    assert_true(ssa.contains("weak data " + vt_obj + " = align 8 {"), ssa)
+    assert_true(ssa.contains("weak data " + vt_int + " = align 8 {"), ssa)
+    assert_true(ssa.contains("weak function w " + dw_obj + "("), ssa)
+    assert_true(ssa.contains("weak function w " + dw_int + "("), ssa)
+    assert_true(ssa.contains("weak data $__pion_clo_env_fn_pion_" + dep_pfx + "wrap_w_fn_foo_hdr = align 8 {"), ssa)
+    assert_true(ssa.contains("weak data $__pion_clo_env_fn_pion_" + dep_pfx + "wrap_w_fn_priv_foo_hdr = align 8 {"), ssa)
+    assert_true(ssa.contains("weak data $__pion_clo_env_fn_pion_" + dep_pfx + "wrap_w_fn_wide_fn_hdr = align 8 {"), ssa)
+    assert_true(ssa.contains("weak function l " + foo_w + "("), ssa)
+    assert_true(ssa.contains("weak function l " + pfoo_w + "("), ssa)
+    assert_true(ssa.contains("weak function l " + wide_w + "("), ssa)
+    assert_true(ssa.contains("weak function l $pion_wide_tup3("), ssa)
+    assert_true(
+      !ssa.contains("\ndata $pion_vtable_") &&
+      !ssa.contains("\nfunction w $pion_dyn_wrap_") &&
+      !ssa.contains("\ndata $__pion_clo_env_fn_") &&
+      !ssa.contains("\nfunction l $pion_wide_tup3("),
+      "multi-pkg must not emit TU-local vtable/dyn_wrap/clo_env_fn/wide_tup3",
+    )
+    assert_true(!ssa.contains("wd_dep_x3a_x3aInt") && !ssa.contains("wd_dep2_x3a_x3aInt"), "builtin Int must stay unqualified")
+  }
+  assert_true(s_d2.contains("weak data " + vt_sub + " = align 8 {") && s_d2.contains("weak function w " + dw_sub + "("), s_d2)
+
+  // 3. Wasm32, --profile=rc, unit_mode, and non-exported private fn target matrix.
+  let s_wasm = emit_qbe_package_multi_for_target(cr_d.pkg, cr_d.tc, false, false, [], true).ssa
+  assert_true(
+    !s_wasm.contains("weak data $pion_vtable_") &&
+    !s_wasm.contains("weak function w $pion_dyn_wrap_") &&
+    !s_wasm.contains("weak data $__pion_clo_env_fn_") &&
+    !s_wasm.contains("wrap_w_") &&
+    !s_wasm.contains("weak function l $pion_wide_tup3("),
+    "wasm32 must not emit weak vtable/dyn_wrap/clo_env_fn/wrap_w/wide_tup3",
+  )
+  let s_prof = emit_qbe_package_multi_entry_target_opts_syms(cr_d.pkg, cr_d.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  assert_true(
+    !s_prof.contains("weak data $pion_vtable_") &&
+    !s_prof.contains("weak function w $pion_dyn_wrap_") &&
+    !s_prof.contains("weak data $__pion_clo_env_fn_") &&
+    !s_prof.contains("wrap_w_") &&
+    !s_prof.contains("weak function l $pion_wide_tup3("),
+    "--profile=rc must not emit weak vtable/dyn_wrap/clo_env_fn/wrap_w/wide_tup3",
+  )
+  let uprep = match cli_prepare_qbe_units("wd_u", ["u0.pion"], [dep_main]) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let s_u = emit_qbe_unit(uprep, 0, false)
+  assert_true(
+    s_u.contains("weak data $pion_vtable_") &&
+    s_u.contains("weak function w $pion_dyn_wrap_") &&
+    s_u.contains("weak data $__pion_clo_env_fn_pion_wrap_w_") &&
+    s_u.contains("weak function l $pion_wrap_w_") &&
+    s_u.contains("weak function l $pion_wide_tup3("),
+    "unit_mode must emit weak vtable/dyn_wrap/clo_env_fn/wrap_w/wide_tup3",
+  )
+  let cr_priv = check_source_files_with_imports(
+    "wd_priv", ["p.pion"],
+    ["fn priv_only(a : Int) -> Int { a + 1 }\npub fn get_priv() -> (Int) -> Int { priv_only }\n"],
+    [], true,
+  )
+  assert_true(cr_priv.diagnostics.length() == 0, check_result_to_json(cr_priv.diagnostics))
+  assert_true(!cr_priv.tc.exports_internals, "test expects exports_internals=false")
+  let s_priv = emit_qbe_package_multi(cr_priv.pkg, cr_priv.tc, false, false, []).ssa
+  let priv_pfx = qbe_pkg_prefix_for("wd_priv", true)
+  assert_true(s_priv.contains("\ndata $__pion_clo_env_fn_") && s_priv.contains("\nfunction l $pion_" + priv_pfx + "wrap_lf_priv_only("), s_priv)
+  assert_true(!s_priv.contains("weak data $__pion_clo_env_fn_") && !s_priv.contains("wrap_w_"), s_priv)
+
+  // 4. Multi-unit reach verification (1 unit vs dep2+dep weak units vs reversed order) with verify_weak=true:
+  //    0 weak_to_local, 0 h_scc split, byte-identical pure_inits_fp/init_order_fp/test_fps.
+  let cr_t = check_source_files_with_imports(
+    "wd_dep", ["dep.pion"],
+    [dep_src +
+      "\ntest \"t_dyn\" { assert(use_dyn() == 10, \"ok\") }\n" +
+      "test \"t_fn\" { assert(use_fn() == 4, \"ok\") }\n" +
+      "test \"t_wide\" { assert(use_wide() == 6, \"ok\") }\n" +
+      "test \"t_unrel\" { assert(unrelated(1) == 2, \"ok\") }\n"],
+    [], true,
+  )
+  assert_true(cr_t.diagnostics.length() == 0, check_result_to_json(cr_t.diagnostics))
+  let qt = emit_qbe_test_package(cr_t.pkg, cr_t.tc, [])
+  let tu = reach_scan_ssa(qt.ssa, "wt")
+  let extract_weak = fn(ssa : String, tag : String) -> ReachUnit {
+    let sb = StringBuilder()
+    let mut keep = false
+    for ln in ssa.split("\n") {
+      if ln.starts_with("weak function ") || ln.starts_with("weak data ") || ln.starts_with("weak section ") {
+        sb.write_string(ln); sb.write_char('\n'); keep = !ln.contains(" = ")
+      } else if keep {
+        sb.write_string(ln); sb.write_char('\n')
+        if ln == "}" { keep = false }
+      }
+    }
+    reach_scan_ssa(sb.to_string(), tag)
+  }
+  let d2_wu = extract_weak(s_d2, "wd2")
+  let d_wu = extract_weak(s_d, "wd1")
+  let fp_1 = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: tu }],
+    0, qt.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic("1-unit verify_weak failed: " + e) }
+  let bu_multi = [
+    ReachBoundUnit::{ stable_pkg_id: "d2", logical_unit_id: "dep2", chunk_idx: 0, unit: d2_wu },
+    ReachBoundUnit::{ stable_pkg_id: "d1", logical_unit_id: "dep1", chunk_idx: 0, unit: d_wu },
+    ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: tu },
+  ]
+  let fp_multi = match reach_compute_pkg_fingerprints(
+    bu_multi, 2, qt.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic("multi-unit verify_weak failed: " + e) }
+  let bu_rev = [
+    ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: tu },
+    ReachBoundUnit::{ stable_pkg_id: "d1", logical_unit_id: "dep1", chunk_idx: 0, unit: d_wu },
+    ReachBoundUnit::{ stable_pkg_id: "d2", logical_unit_id: "dep2", chunk_idx: 0, unit: d2_wu },
+  ]
+  let fp_rev = match reach_compute_pkg_fingerprints(
+    bu_rev, 0, qt.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic("rev-unit verify_weak failed: " + e) }
+  assert_eq(fp_multi.pure_inits_fp, fp_1.pure_inits_fp)
+  assert_eq(fp_multi.init_order_fp, fp_1.init_order_fp)
+  assert_eq(fp_rev.pure_inits_fp, fp_1.pure_inits_fp)
+  assert_eq(fp_rev.init_order_fp, fp_1.init_order_fp)
+  let mut ti = 0
+  while ti < qt.test_names.length() {
+    assert_eq(fp_multi.test_fps[ti], fp_1.test_fps[ti])
+    assert_eq(fp_rev.test_fps[ti], fp_1.test_fps[ti])
+    ti = ti + 1
+  }
+  let cr_u = check_source_files_with_imports(
+    "wd_dep", ["dep.pion"],
+    [dep_src.replace("x + 1", "x + 2") +
+      "\ntest \"t_dyn\" { assert(use_dyn() == 10, \"ok\") }\n" +
+      "test \"t_fn\" { assert(use_fn() == 4, \"ok\") }\n" +
+      "test \"t_wide\" { assert(use_wide() == 6, \"ok\") }\n" +
+      "test \"t_unrel\" { assert(unrelated(1) == 2, \"ok\") }\n"],
+    [], true,
+  )
+  let q_u = emit_qbe_test_package(cr_u.pkg, cr_u.tc, [])
+  let fp_u = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "t", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(q_u.ssa, "wu") }],
+    0, q_u.test_names, false, [], false, verify_weak=true,
+  ) { Ok(v) => v; Err(e) => panic(e) }
+  let snap_tests : Array[ReachSnapTest] = []
+  ti = 0
+  while ti < qt.test_names.length() {
+    snap_tests.push(ReachSnapTest::{ name: qt.test_names[ti], fp: fp_1.test_fps[ti] })
+    ti = ti + 1
+  }
+  let env64 = "0000000000000000000000000000000000000000000000000000000000000000"
+  let base_snap = ReachBaseline::{
+    path: "base.json", err: "", verified: true,
+    pkgs: Map([("wd_dep", ReachSnapPkg::{ pkg: "wd_dep", stable_id: "wd_dep", env_fp: env64, pure_inits_fp: fp_1.pure_inits_fp, tests: snap_tests, has_dup_test_name: false })]),
+  }
+  let diff_u = reach_diff_package("wd_dep", "wd_dep", env64, "", q_u.test_names, [0, 1, 2, 3], Ok(fp_u), [base_snap], false)
+  assert_eq(diff_u.selected, 1)
+  assert_eq(diff_u.changed, 1)
+  assert_eq(diff_u.why_names[0], "t_unrel")
+}
