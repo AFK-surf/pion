@@ -117,22 +117,10 @@ fn is_weak_static_path(qual : String, mem : String) -> Bool {
 
 ///|
 /// Resolves `Strong[T]` / `Weak[T]` in type position.
-fn resolve_weak_type(
-  tc : TypeChecker,
-  name : String,
-  args : Array[Ty],
-  sp : Span,
-) -> Ty {
+fn resolve_weak_type(tc : TypeChecker, name : String, args : Array[Ty], sp : Span) -> Ty {
   if args.length() != 1 {
-    tc_err(
-      tc,
-      sp,
-      "E_ARITY_MISMATCH",
-      "`" + name + "` expects 1 type argument, found " + args.length().to_string(),
-      "1 type arg",
-      args.length().to_string() + " type args",
-      "write `" + name + "[T]` with 1 type argument",
-    )
+    tc_err(tc, sp, "E_ARITY_MISMATCH", "`" + name + "` expects 1 type argument, found " + args.length().to_string(),
+      "1 type arg", args.length().to_string() + " type args", "write `" + name + "[T]` with 1 type argument")
     return TError
   }
   if name == "Strong" { TStrong(args[0]) } else { TWeak(args[0]) }
@@ -322,6 +310,20 @@ fn tc_record_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty,
 }
 
 ///|
+fn tc_decl_subst_fields(tc : TypeChecker, name : String, args : Array[Ty], derive_eq_only~ : Bool = false) -> Array[Ty] {
+  let out : Array[Ty] = []
+  if tc_lookup_struct_info(tc, name) is Some(si) && (!derive_eq_only || si.decl.derive_eq) {
+    let subst = make_subst(si.decl.type_params, args)
+    for f in si.field_tys { out.push(subst_ty(f, subst)) }
+  }
+  if tc_lookup_enum_info_qualified(tc, name) is Some(ei) && (!derive_eq_only || ei.decl.derive_eq) {
+    let subst = make_subst(ei.decl.type_params, args)
+    for v in ei.variants { for f in v.field_tys { out.push(subst_ty(f, subst)) } }
+  }
+  out
+}
+
+///|
 fn tc_push_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, sp : Span, at : Span, visited : Map[String, Bool]) -> Unit {
   match t {
     TOption(e) | TArray(e) | TFixedArray(e) | TImmArray(e) =>
@@ -356,25 +358,8 @@ fn tc_push_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, s
         }
         return
       }
-      match tc_lookup_struct_info(tc, name) {
-        Some(si) if si.decl.derive_eq => {
-          let subst = make_subst(si.decl.type_params, args)
-          for field in si.field_tys {
-            tc_push_custom_eq_cross_uses(tc, caller_key, subst_ty(field, subst), sp, at, visited)
-          }
-        }
-        _ => ()
-      }
-      match tc_lookup_enum_info_qualified(tc, name) {
-        Some(ei) if ei.decl.derive_eq => {
-          let subst = make_subst(ei.decl.type_params, args)
-          for variant in ei.variants {
-            for field in variant.field_tys {
-              tc_push_custom_eq_cross_uses(tc, caller_key, subst_ty(field, subst), sp, at, visited)
-            }
-          }
-        }
-        _ => ()
+      for f in tc_decl_subst_fields(tc, name, args, derive_eq_only=true) {
+        tc_push_custom_eq_cross_uses(tc, caller_key, f, sp, at, visited)
       }
     }
     _ => ()
@@ -484,22 +469,7 @@ fn check_shared_containers_in_ty(tc : TypeChecker, t : Ty, sp : Span, seen : Map
       if active.contains(name) { return }
       seen.set(key, true)
       active.set(name, true)
-      match tc_lookup_struct_info(tc, name) {
-        Some(si) => {
-          let subst = make_subst(si.decl.type_params, args)
-          for f in si.field_tys { check_shared_containers_in_ty(tc, subst_ty(f, subst), sp, seen, active=active) }
-        }
-        None => ()
-      }
-      match tc_lookup_enum_info_qualified(tc, name) {
-        Some(ei) => {
-          let subst = make_subst(ei.decl.type_params, args)
-          for variant in ei.variants {
-            for f in variant.field_tys { check_shared_containers_in_ty(tc, subst_ty(f, subst), sp, seen, active=active) }
-          }
-        }
-        None => ()
-      }
+      for f in tc_decl_subst_fields(tc, name, args) { check_shared_containers_in_ty(tc, f, sp, seen, active=active) }
       active.remove(name)
     }
     _ => ()
@@ -605,41 +575,19 @@ fn expr_is_named_thread_fn(tc : TypeChecker, q : String, m : String) -> Bool {
   }
 }
 
-///|
-/// Reports `E_NOT_SEND` and returns true when a value of class `c` must not reach
+///| Reports `E_NOT_SEND` and returns true when a value of class `c` must not reach
 /// another thread: it holds a handle, or it may hide one and the package graph uses
 /// handles. `what` describes the attempt.
 fn check_cross_class(tc : TypeChecker, c : Int, t : Ty, sp : Span, what : String) -> Bool {
-  if c == CROSS_PLAIN || (c == CROSS_OPAQUE && !tc_graph_uses_handles(tc)) {
-    return false
-  }
+  if c == CROSS_PLAIN || (c == CROSS_OPAQUE && !tc_graph_uses_handles(tc)) { return false }
   if c == CROSS_HANDLE && ty_holds_scope(t) {
     if !tc_scope_escape_reported(tc, sp) { tc_err_scope_escape(tc, sp, what, ty_to_string(t), SCOPE_ESCAPE_CARRY_FIX) }
   } else if c == CROSS_HANDLE {
-    tc_err(
-      tc,
-      sp,
-      "E_NOT_SEND",
-      what + ": `Strong` / `Weak` handles belong to one thread, even with `move`",
-      "Send",
-      ty_to_string(t),
-      tc_not_send_hint(
-        tc,
-        t,
-        "keep `Strong` / `Weak` on the thread that created them and share plain `Send` data (e.g. an id) instead",
-        handles=true,
-      ),
-    )
+    let hint = tc_not_send_hint(tc, t, "keep `Strong` / `Weak` on the thread that created them and share plain `Send` data (e.g. an id) instead", handles=true)
+    tc_err(tc, sp, "E_NOT_SEND", what + ": `Strong` / `Weak` handles belong to one thread, even with `move`", "Send", ty_to_string(t), hint)
   } else {
-    tc_err(
-      tc,
-      sp,
-      "E_NOT_SEND",
-      what + ": its type may hide a `Strong` / `Weak` handle, which belongs to one thread",
-      "Send",
-      ty_to_string(t),
-      "pass a closure literal (or an immutable local bound to one) or a named function, or share plain `Send` data instead",
-    )
+    tc_err(tc, sp, "E_NOT_SEND", what + ": its type may hide a `Strong` / `Weak` handle, which belongs to one thread", "Send", ty_to_string(t),
+      "pass a closure literal (or an immutable local bound to one) or a named function, or share plain `Send` data instead")
   }
   true
 }
@@ -657,17 +605,9 @@ fn check_weak_stays_local(tc : TypeChecker, t : Ty, sp : Span, what : String) ->
 /// handles exist it must be written out.
 fn check_shared_new(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Unit {
   if !check_weak_stays_local(tc, t, sp, "`" + what + "` cannot hold this value") &&
-    ty_has_unresolved(t) &&
-    tc_graph_uses_handles(tc) {
-    tc_err(
-      tc,
-      sp,
-      "E_MISSING_TYPE",
-      "cannot infer the element type of this `" + what + "`, which must not hold `Strong` / `Weak`",
-      what + "[T]",
-      what + "[?]",
-      "annotate the binding, e.g. `let x : " + what + "[T] = " + what + "::new(...)`",
-    )
+    ty_has_unresolved(t) && tc_graph_uses_handles(tc) {
+    tc_err(tc, sp, "E_MISSING_TYPE", "cannot infer the element type of this `" + what + "`, which must not hold `Strong` / `Weak`",
+      what + "[T]", what + "[?]", "annotate the binding, e.g. `let x : " + what + "[T] = " + what + "::new(...)`")
   }
 }
 
@@ -696,19 +636,11 @@ fn check_mutex_value(
   if !(t is TError) && !is_send_ty(tc, t, []) &&
     !(env.track_unique && (uc_settle_expr(tc, env) || env.last_expr_send_clo)) {
     note_wait_reason(tc, env, e)
-    tc_err(
-      tc,
-      expr_span(e),
-      "E_NOT_SEND",
-      if by_call { MUTEX_CALL_DIAG + ", but the value may be aliased" } else { MUTEX_ALIAS_DIAG },
-      "uniquely owned value or Send",
-      ty_to_string(t),
-      if by_call {
-        "do not give this call a part of the guarded value together with it, pass a freshly created value, or do the work in the callback itself"
-      } else {
-        "pass a freshly created value or transfer an unaliased local with `move`"
-      },
-    )
+    let msg = if by_call { MUTEX_CALL_DIAG + ", but the value may be aliased" } else { MUTEX_ALIAS_DIAG }
+    let fixit = if by_call {
+      "do not give this call a part of the guarded value together with it, pass a freshly created value, or do the work in the callback itself"
+    } else { "pass a freshly created value or transfer an unaliased local with `move`" }
+    tc_err(tc, expr_span(e), "E_NOT_SEND", msg, "uniquely owned value or Send", ty_to_string(t), fixit)
     if !by_call { tc_note_missing_move(tc, env, e) }
     return true
   }
@@ -719,12 +651,8 @@ fn check_mutex_value(
 /// `lock` / `with_lock` hand out the guarded value itself. A `Mutex` made by a package
 /// without handles may guard something a handle could be hidden in from here.
 fn check_mutex_access(tc : TypeChecker, elem : Ty, sp : Span) -> Bool {
-  if ty_has_unresolved(elem) {
-    // Reported where the `Mutex` was made.
-    return false
-  }
-  let c = boundary_ty_cross_class(tc, elem)
-  check_cross_class(tc, c, elem, sp, "cannot access the value of this `Mutex`")
+  if ty_has_unresolved(elem) { return false }
+  check_cross_class(tc, boundary_ty_cross_class(tc, elem), elem, sp, "cannot access the value of this `Mutex`")
 }
 
 ///|
@@ -733,15 +661,9 @@ fn check_mutex_access(tc : TypeChecker, elem : Ty, sp : Span) -> Bool {
 /// `replace_with(f)`, `with_lock(f)`).
 fn check_mutex_arity(tc : TypeChecker, env : Env, m : String, args : Array[Expr], sp : Span) -> Unit {
   let want = if m == "lock" { "0" } else if m == "unlock" { "0 or 1" } else { "1" }
-  tc_err(
-    tc,
-    sp,
-    "E_ARITY_MISMATCH",
-    "`Mutex::" + m + "` expects " + want + " argument(s), found " + args.length().to_string(),
-    want + " args",
-    args.length().to_string() + " args",
-    "call `m.lock()`, `m.unlock()` / `m.unlock(v)`, `m.set(v)`, `m.update(f)`, `m.replace(v)`, `m.replace_with(f)` or `m.with_lock(f)`",
-  )
+  tc_err(tc, sp, "E_ARITY_MISMATCH", "`Mutex::" + m + "` expects " + want + " argument(s), found " + args.length().to_string(),
+    want + " args", args.length().to_string() + " args",
+    "call `m.lock()`, `m.unlock()` / `m.unlock(v)`, `m.set(v)`, `m.update(f)`, `m.replace(v)`, `m.replace_with(f)` or `m.with_lock(f)`")
   tc_check_arg_values(tc, env, args, 0)
 }
 
@@ -1025,22 +947,12 @@ fn ty_nonsend_parts_id(tc : TypeChecker, intern : TyIntern, id : Int, out : Map[
   opaque
 }
 
-///|
-/// Which lock callback stores what it returns: none (`with_lock`), its whole result
+///| Which lock callback stores what it returns: none (`with_lock`), its whole result
 /// (`update`), or the first item of the pair it returns (`replace_with`).
 enum MutexStore {
   MsNone
   MsUpdate
   MsReplace
-}
-
-///|
-fn mutex_store_name(store : MutexStore) -> String {
-  match store {
-    MsNone => "with_lock"
-    MsUpdate => "update"
-    MsReplace => "replace_with"
-  }
 }
 
 ///|
@@ -1093,17 +1005,13 @@ fn check_mutex_callback(
       _ => elem
     }
     if !is_send_ty(tc, elem, []) || (ty_has_unresolved(elem) && !(elem is TError)) {
-      tc_err(
-        tc, expr_span(e), "E_NOT_SEND",
-        "`Mutex::" + mutex_store_name(store) + "` on a non-Send payload requires a closure literal",
-        "a closure literal, checked against the guarded value", ty_to_string(elem),
-        match store {
-          MsNone => "write the callback in place, `fn(v) { ... }`, and call a named function from it if needed"
-          MsUpdate => "return the guarded parameter or a fresh or uniquely moved value from a closure literal"
-          MsReplace =>
-            "return `(new_value, result)` from a closure literal, where `new_value` is the guarded parameter or a fresh or uniquely moved value"
-        },
-      )
+      let (sname, fixit) = match store {
+        MsNone => ("with_lock", "write the callback in place, `fn(v) { ... }`, and call a named function from it if needed")
+        MsUpdate => ("update", "return the guarded parameter or a fresh or uniquely moved value from a closure literal")
+        MsReplace => ("replace_with", "return `(new_value, result)` from a closure literal, where `new_value` is the guarded parameter or a fresh or uniquely moved value")
+      }
+      tc_err(tc, expr_span(e), "E_NOT_SEND", "`Mutex::" + sname + "` on a non-Send payload requires a closure literal",
+        "a closure literal, checked against the guarded value", ty_to_string(elem), fixit)
     }
   }
   ty
@@ -1185,10 +1093,8 @@ fn check_mutex_store_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, rets
           if !(rets.leaves.get(span_key(expr_span(v))) is Some(MlParam)) { return }
           keeps = true
           if escaped {
-            tc_err(
-              tc, expr_span(v), "E_NOT_SEND", MUTEX_ALIAS_DIAG, "uniquely owned value or Send", "guarded value captured by a closure",
-              "do not capture the guarded value in a closure that can outlive the callback, or return a fresh value",
-            )
+            tc_err(tc, expr_span(v), "E_NOT_SEND", MUTEX_ALIAS_DIAG, "uniquely owned value or Send", "guarded value captured by a closure",
+              "do not capture the guarded value in a closure that can outlive the callback, or return a fresh value")
           }
         })
         if env.region_st is Some(st) && !(escaped && keeps) {
@@ -1202,11 +1108,9 @@ fn check_mutex_store_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, rets
       }
     MlOpaque =>
       if ty is TTuple(ts) && ts.length() == 2 {
-        tc_err(
-          tc, expr_span(e), "E_NOT_SEND", "`Mutex::replace_with` on a non-Send payload must return a pair literal",
+        tc_err(tc, expr_span(e), "E_NOT_SEND", "`Mutex::replace_with` on a non-Send payload must return a pair literal",
           "`(new_value, result)`", ty_to_string(ty),
-          "write the pair where it is returned, so that its new value can be checked for unique ownership",
-        )
+          "write the pair where it is returned, so that its new value can be checked for unique ownership")
       }
   }
 }
@@ -1463,7 +1367,7 @@ fn reg_settle(st : RegionState, work : Array[Int], edge~ : Bool = false) -> Bool
     if n.param_mask != 0L && owners != 0 { st.shared.push((n.param_mask, owners)) }
     // Calling a closure calls none of those it captures, unless it returns one.
     let fed = if n.clo >= 0 && !st.clos[n.clo].ret_holds { 0 } else { n.fed }
-    let depth = reg_depth(n)
+    let depth = if n.link && n.escaped_below_depth >= n.param_depth { REG_INF } else { n.escaped_below_depth }
     // What a closure captured, only that gets at (`reg_runs`).
     let reached = n.reached && n.clo < 0
     for c in (if n.detached { [] } else { down }) {
@@ -1546,13 +1450,6 @@ fn reg_min(a : Int, b : Int) -> Int {
 }
 
 ///|
-/// `escaped_below_depth` of what a node holds: what a function parameter is lives longer than
-/// the scope of that.
-fn reg_depth(n : RegNode) -> Int {
-  if n.link && n.escaped_below_depth >= n.param_depth { REG_INF } else { n.escaped_below_depth }
-}
-
-///|
 /// Whether node `t` holds part of a guarded value that `n`, declared at `depth`, must not get. What a
 /// function had that ran (`RegNode.loose`), that may have left anywhere outside.
 fn reg_lets_out(st : RegionState, n : RegNode, depth : Int, t : Int) -> Bool {
@@ -1590,7 +1487,7 @@ fn reg_edge(st : RegionState, from : Int, to : Int, as_param~ : Int64 = 0L) -> B
   if f == t { return true }
   let mut ok = true
   if !n.children.contains(t) {
-    if reg_lets_out(st, n, reg_depth(n), t) { return false }
+    if reg_lets_out(st, n, if n.link && n.escaped_below_depth >= n.param_depth { REG_INF } else { n.escaped_below_depth }, t) { return false }
     n.children.push(t)
     st.nodes[t].parents.push(f)
     st.ver = st.ver + 1
@@ -2398,17 +2295,22 @@ fn region_try(tc : TypeChecker, env : Env, st : RegionState, x : Expr, e : Expr)
 
 ///|
 /// Records the region of `e`, right after its check.
+fn region_record_call(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty, fresh : Bool) -> Option[Int] {
+  match e {
+    EMethodCall(obj, m, args, sp) => region_method(tc, env, st, obj, m, args, sp, e, t, fresh)
+    ECall(callee, args, sp) => region_call(tc, env, st, callee, args, sp, e, t, fresh)
+    EScope(_, f, _) => region_run(tc, env, st, f, e, t, fresh)
+    _ => None
+  }
+}
+
+///|
 fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty) -> Unit {
   let key = span_idx_intern_base(tc.span_idx, expr_span(e))
   let from = st.nodes.length()
   if e is ETry(x, _) { region_try(tc, env, st, x, e) }
   if reg_is_send(tc, st, t) {
-    match e {
-      EMethodCall(obj, m, args, sp) => { let _ = region_method(tc, env, st, obj, m, args, sp, e, t, true) }
-      ECall(callee, args, sp) => { let _ = region_call(tc, env, st, callee, args, sp, e, t, true) }
-      EScope(_, f, _) => { let _ = region_run(tc, env, st, f, e, t, true) }
-      _ => ()
-    }
+    let _ = region_record_call(tc, env, st, e, t, true)
     st.exprs.set(key, ReSend)
     return
   }
@@ -2436,7 +2338,16 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
         reg_top_level(st, q + "::" + m)
       }
     // A moved value from outside the lock that nobody else holds leaves its binding.
-    EMove(x, _) if fresh && reg_from_outside(st, of(x)) && (reg_holds(st, of(x) / 8) & st.active_locks) == 0 => {
+    EMove(x, _) if fresh && {
+      let ox = of(x)
+      let mut i = st.lock_stack.length()
+      let mut outside = true
+      while i > 0 {
+        i = i - 1
+        if st.lock_stack[i] >= 0 { outside = st.nodes[ox / 8].escaped_below_depth < st.lock_depths[st.lock_stack[i]]; break }
+      }
+      outside && (reg_holds(st, ox / 8) & st.active_locks) == 0
+    } => {
       let r = reg_new(st)
       st.moved.set(r / 8, (of(x) / 8, e))
       r
@@ -2483,9 +2394,7 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
       }
       c
     }
-    EMethodCall(obj, m, args, sp) => reg_held(st, region_method(tc, env, st, obj, m, args, sp, e, t, fresh))
-    ECall(callee, args, sp) => reg_held(st, region_call(tc, env, st, callee, args, sp, e, t, fresh))
-    EScope(_, f, _) => reg_held(st, region_run(tc, env, st, f, e, t, fresh))
+    EMethodCall(_, _, _, _) | ECall(_, _, _) | EScope(_, _, _) => reg_held(st, region_record_call(tc, env, st, e, t, fresh))
     // Every other expression is `Send`, or not known here.
     _ => reg_outside(st)
   }
@@ -2596,12 +2505,9 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
   } else {
     let new_shares = match reg_of(tc, env, st, es[0]) { Some(v) => reg_shares(st, v, lock); None => false }
     // The stored leaf's freshness was checked when it was visited.
-    if reg_check_replace_with_leaf(false, new_shares, true, false) != 0 &&
-      !tc_has_diag_at_span_since(tc, 0, expr_span(es[0])) {
-      tc_err(
-        tc, expr_span(es[0]), "E_NOT_SEND", MUTEX_ALIAS_DIAG, "uniquely owned value or Send", "part of the guarded value",
-        "return a fresh value, or keep the guarded parameter itself as the new value",
-      )
+    if reg_check_replace_with_leaf(false, new_shares, true, false) != 0 && !tc_has_diag_at_span_since(tc, 0, expr_span(es[0])) {
+      tc_err(tc, expr_span(es[0]), "E_NOT_SEND", MUTEX_ALIAS_DIAG, "uniquely owned value or Send", "part of the guarded value",
+        "return a fresh value, or keep the guarded parameter itself as the new value")
     }
     reg_each(st, r, true, fn(id) {
       let n = st.nodes[id]
@@ -2619,22 +2525,12 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
 }
 
 ///|
-/// Whether the value `r` was there before the innermost lock was taken.
-fn reg_from_outside(st : RegionState, r : Int) -> Bool {
-  let mut i = st.lock_stack.length()
-  while i > 0 {
-    i = i - 1
-    if st.lock_stack[i] >= 0 { return st.nodes[r / 8].escaped_below_depth < st.lock_depths[st.lock_stack[i]] }
-  }
-  true
-}
-
-///|
 /// `e`, which the innermost lock callback returns, is what that lock guards from then on.
 fn region_new_value(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Unit {
   let top = st.lock_stack[st.lock_stack.length() - 1]
   if top >= 0 && reg_val(tc, env, st, e) is Some(v) && !reg_own(st, v.at, 1 << top) && !tc_has_diag_at_span_since(tc, 0, expr_span(e)) {
-    tc_err(tc, expr_span(e), "E_NOT_SEND", MUTEX_ALIAS_DIAG, "uniquely owned value or Send", ty_to_string(v.ty), "return an object that nothing outside the lock has: `move x` for a local made before the callback, or one made here and filled with `Send` data; a function given to the call that makes it must neither keep it nor return one from outside")
+    tc_err(tc, expr_span(e), "E_NOT_SEND", MUTEX_ALIAS_DIAG, "uniquely owned value or Send", ty_to_string(v.ty),
+      "return an object that nothing outside the lock has: `move x` for a local made before the callback, or one made here and filled with `Send` data; a function given to the call that makes it must neither keep it nor return one from outside")
   }
 }
 
@@ -2668,26 +2564,17 @@ fn check_with_lock_ret(
 
 ///|
 fn mutex_ret_err(tc : TypeChecker, sp : Span, method_name : String, shared : String, captures : Bool, found : String) -> Unit {
-  tc_err(
-    tc, sp, "E_NOT_SEND",
-    "`Mutex::" + method_name + "` returns a non-`Send` value that may be " + (if captures { "or capture " } else { "" }) +
-      "part of the locked value" + (if shared != "" { " (`" + shared + "`)" } else { "" }) + ", which would escape the lock",
-    "Send", found,
-    "return only `Send` data from `" + method_name + "`: a scalar or `Send` field (e.g. `v.length()`), or an immutable snapshot such as `v.to_imm()`; a `.copy()` keeps the container's type and is rejected too" +
-      (if method_name == "replace_with" { "; to take the whole value out, put a new one in its place: `(new_value, v)`" } else { "" }),
-  )
+  let msg = "`Mutex::" + method_name + "` returns a non-`Send` value that may be " + (if captures { "or capture " } else { "" }) +
+    "part of the locked value" + (if shared != "" { " (`" + shared + "`)" } else { "" }) + ", which would escape the lock"
+  let extra = if method_name == "replace_with" { "; to take the whole value out, put a new one in its place: `(new_value, v)`" } else { "" }
+  tc_err(tc, sp, "E_NOT_SEND", msg, "Send", found,
+    "return only `Send` data from `" + method_name + "`: a scalar or `Send` field (e.g. `v.length()`), or an immutable snapshot such as `v.to_imm()`; a `.copy()` keeps the container's type and is rejected too" + extra)
 }
 
 ///|
 /// Checks `Strong::new(v)` / `Weak::empty()`.
 fn check_weak_static(
-  tc : TypeChecker,
-  env : Env,
-  qual : String,
-  mem : String,
-  args : Array[Expr],
-  expected : Option[Ty],
-  sp : Span,
+  tc : TypeChecker, env : Env, qual : String, mem : String, args : Array[Expr], expected : Option[Ty], sp : Span,
 ) -> Ty {
   let path = qual + "::" + mem
   let is_strong = qual == "Strong"
@@ -2701,26 +2588,10 @@ fn check_weak_static(
   let mut inner = exp_inner.unwrap_or(TError)
   if args.length() != want {
     let want_s = if is_strong { "1 argument" } else { "0 arguments" }
-    tc_err(
-      tc,
-      sp,
-      "E_ARITY_MISMATCH",
-      "`" + path + "` expects " + want_s + ", found " + args.length().to_string(),
-      if is_strong { "1 arg" } else { "0 args" },
-      args.length().to_string() + " args",
-      if is_strong {
-        "call `Strong::new(value)` with 1 argument"
-      } else {
-        "call `Weak::empty()` with no arguments"
-      },
-    )
-    if !had_named {
-      let mut i = 0
-      while i < args.length() {
-        let _ = check_expr(tc, env, args[i], None)
-        i = i + 1
-      }
-    }
+    let fixit = if is_strong { "call `Strong::new(value)` with 1 argument" } else { "call `Weak::empty()` with no arguments" }
+    tc_err(tc, sp, "E_ARITY_MISMATCH", "`" + path + "` expects " + want_s + ", found " + args.length().to_string(),
+      if is_strong { "1 arg" } else { "0 args" }, args.length().to_string() + " args", fixit)
+    if !had_named { for a in args { let _ = check_expr(tc, env, a, None) } }
   } else if is_strong && !had_named {
     let vty = check_expr(tc, env, args[0], exp_inner)
     inner = match exp_inner {
@@ -2806,12 +2677,9 @@ fn qbe_ensure_strong_drop_fn(g : QbeGen, val_is_rc : Bool) -> String {
 fn qbe_strong_drop_val(g : QbeGen, elem : Ty) -> String {
   match subst_ty(elem, g.cur_type_subst) {
     TParam(tn) if qbe_tp_live(g, tn) => {
-      let rc_sym = qbe_ensure_strong_drop_fn(g, true)
-      let val_sym = qbe_ensure_strong_drop_fn(g, false)
+      let (rc_sym, val_sym) = (qbe_ensure_strong_drop_fn(g, true), qbe_ensure_strong_drop_fn(g, false))
       let slot = qbe_alloc_slot(g)
-      let l_rc = qbe_lbl(g, "strong_rc")
-      let l_val = qbe_lbl(g, "strong_val")
-      let l_end = qbe_lbl(g, "strong_end")
+      let (l_rc, l_val, l_end) = (qbe_lbl(g, "strong_rc"), qbe_lbl(g, "strong_val"), qbe_lbl(g, "strong_end"))
       qbe_emit_jnz_l(g, "%tp_" + tn, l_rc, l_val)
       qbe_emit_lbl(g, l_rc)
       qbe_emit(g, "storel " + rc_sym + ", " + slot)
@@ -2893,9 +2761,7 @@ fn pir_emit_weak_builtin(
         qval(w0, TBool)
       } else {
         let slot = qbe_alloc_slot(g)
-        let l_some = qbe_lbl(g, "weak_some")
-        let l_none = qbe_lbl(g, "weak_none")
-        let l_end = qbe_lbl(g, "weak_end")
+        let (l_some, l_none, l_end) = (qbe_lbl(g, "weak_some"), qbe_lbl(g, "weak_none"), qbe_lbl(g, "weak_end"))
         qbe_emit_jnz_l(g, w0, l_some, l_none)
         qbe_emit_lbl(g, l_some)
         let some_v = qbe_emit_some(g, qbe_emit_weak_load_val(g, obj.reg, elem), elem)
@@ -3000,19 +2866,8 @@ fn l_ty_scan_strong(t : Ty, pkg : String, in_decl : Bool, decls : Array[String])
 }
 
 ///|
-fn l_tys_scan_strong(
-  ts : Array[Ty],
-  pkg : String,
-  in_decl : Bool,
-  decls : Array[String],
-) -> Bool {
-  let mut i = 0
-  while i < ts.length() {
-    if l_ty_scan_strong(ts[i], pkg, in_decl, decls) {
-      return true
-    }
-    i = i + 1
-  }
+fn l_tys_scan_strong(ts : Array[Ty], pkg : String, in_decl : Bool, decls : Array[String]) -> Bool {
+  for t in ts { if l_ty_scan_strong(t, pkg, in_decl, decls) { return true } }
   false
 }
 
@@ -3025,50 +2880,26 @@ fn lg_decl_holds_strong(g : LG, gname : String) -> Bool {
   let work : Array[String] = [gname]
   let mut found = false
   while !found {
-    let n = match work.pop() {
-      Some(n) => n
-      None => break
-    }
-    if seen.contains(n) {
-      continue
-    }
+    let n = match work.pop() { Some(n) => n; None => break }
+    if seen.contains(n) { continue }
     seen.set(n, true)
     let qp = split_qual_name(n)
-    match lg_tc(g, qp.prefix) {
-      Some(tc) =>
-        match tc.holds_strong.get(qp.name) {
-          Some(r) => found = r
-          None => {
-            order.push(n)
-            match tc.structs.get(qp.name) {
-              Some(si) => found = l_tys_scan_strong(si.field_tys, qp.prefix, true, work)
-              None => ()
-            }
-            match tc.enums.get(qp.name) {
-              Some(ei) => {
-                let mut i = 0
-                while i < ei.variants.length() && !found {
-                  found = l_tys_scan_strong(ei.variants[i].field_tys, qp.prefix, true, work)
-                  i = i + 1
-                }
-              }
-              None => ()
-            }
-          }
-        }
-      None => ()
+    let tc = match lg_tc(g, qp.prefix) { Some(tc) => tc; None => continue }
+    if tc.holds_strong.get(qp.name) is Some(r) { found = r; continue }
+    order.push(n)
+    if tc.structs.get(qp.name) is Some(si) { found = l_tys_scan_strong(si.field_tys, qp.prefix, true, work) }
+    if tc.enums.get(qp.name) is Some(ei) {
+      for v in ei.variants {
+        if found { break }
+        found = l_tys_scan_strong(v.field_tys, qp.prefix, true, work)
+      }
     }
   }
   // Nothing reachable holds one: that also settles every declaration visited.
   let settled = if found { 1 } else { order.length() }
-  let mut i = 0
-  while i < settled && i < order.length() {
+  for i in 0..<reg_min(settled, order.length()) {
     let qp = split_qual_name(order[i])
-    match lg_tc(g, qp.prefix) {
-      Some(tc) => tc.holds_strong.set(qp.name, found)
-      None => ()
-    }
-    i = i + 1
+    if lg_tc(g, qp.prefix) is Some(tc) { tc.holds_strong.set(qp.name, found) }
   }
   found
 }
@@ -3079,16 +2910,8 @@ fn lg_ty_holds_strong(g : LG, t : Ty) -> Bool {
   match t {
     TStruct(_, _) | TEnum(_, _) | TTuple(_) | TOption(_) | TResult(_, _) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TChannel(_) | TMutex(_) => {
       let decls : Array[String] = []
-      if l_ty_scan_strong(t, "", false, decls) {
-        return true
-      }
-      let mut i = 0
-      while i < decls.length() {
-        if lg_decl_holds_strong(g, decls[i]) {
-          return true
-        }
-        i = i + 1
-      }
+      if l_ty_scan_strong(t, "", false, decls) { return true }
+      for d in decls { if lg_decl_holds_strong(g, d) { return true } }
       false
     }
     TStrong(_) | TFn(_, _) | TDynTrait(_) | TParam(_) => true
@@ -3112,10 +2935,8 @@ fn lg_strong_bindings(g : LG, s : LStmt, temps : Option[Map[String, Bool]], all~
       } }
     }
     LSLetTuple(ns, ts, _) => {
-      let mut i = 0
-      while i < ns.length() && i < ts.length() {
+      for i in 0..<reg_min(ns.length(), ts.length()) {
         if all || lg_ty_holds_strong(g, ts[i]) { out.push((ns[i], ts[i])) }
-        i = i + 1
       }
     }
     _ => ()
@@ -3127,25 +2948,17 @@ fn lg_strong_bindings(g : LG, s : LStmt, temps : Option[Map[String, Bool]], all~
 /// Temporaries (and `_` bindings) bound since `mark` that may keep a `Strong` alive.
 fn lb_strong_temps(b : LB, mark : Int) -> Array[(String, Ty)] {
   let out : Array[(String, Ty)] = []
-  if !lb_handles(b) {
-    return out
-  }
+  if !lb_handles(b) { return out }
   let cur = lb_cur(b)
-  let mut i = mark
-  while i < cur.length() {
+  for i in mark..<cur.length() {
     for x in lg_strong_bindings(b.g, cur[i], Some(b.temps)) { if b.temps.contains(x.0) { out.push(x) } }
-    i = i + 1
   }
   out
 }
 
 ///|
 fn lb_emit_releases(b : LB, rel : Array[(String, Ty)]) -> Unit {
-  let mut i = 0
-  while i < rel.length() {
-    lb_emit(b, LSAssign(rel[i].0, LLit("null", "0", rel[i].1)))
-    i = i + 1
-  }
+  for x in rel { lb_emit(b, LSAssign(x.0, LLit("null", "0", x.1))) }
 }
 
 ///|
@@ -3155,11 +2968,7 @@ fn lb_release_temps(b : LB, mark : Int) -> Unit {
   if b.is_async || lb_diverged(b) { return }
   let rel = lb_strong_temps(b, mark)
   lb_emit_releases(b, rel)
-  let mut i = 0
-  while i < rel.length() {
-    b.temps.remove(rel[i].0)
-    i = i + 1
-  }
+  for x in rel { b.temps.remove(x.0) }
 }
 
 ///|
@@ -3207,43 +3016,24 @@ fn l_then_releasing(b : LB, code : LCode, rel : Array[(String, Ty)], depth : Int
 }
 
 ///|
-fn lb_released_code(
-  b : LB,
-  rel : Array[(String, Ty)],
-  depth : Int,
-  inner : LCode,
-  ty : Ty,
-) -> Option[LExpr] {
+fn lb_released_code(b : LB, rel : Array[(String, Ty)], depth : Int, inner : LCode, ty : Ty) -> Option[LExpr] {
   lb_emit_releases(b, rel)
   if lb_handles(b) {
-    let mut d = depth
-    while d < b.scopes.length() {
+    for d in depth..<b.scopes.length() {
       let names = b.scopes[d].keys()
       sig_sort_strs_fast(names)
-      let mut i = 0
-      while i < names.length() {
-        match b.scopes[d].get(names[i]) {
-          Some(n) => {
-            let t = lb_var_ty(b, n)
-            if lg_ty_holds_strong(b.g, t) {
-              lb_emit(b, LSAssign(n, LLit("null", "0", t)))
-            }
-          }
-          None => ()
+      for name in names {
+        if b.scopes[d].get(name) is Some(n) {
+          let t = lb_var_ty(b, n)
+          if lg_ty_holds_strong(b.g, t) { lb_emit(b, LSAssign(n, LLit("null", "0", t))) }
         }
-        i = i + 1
       }
-      d = d + 1
     }
   }
   let left = lb_leave_scopes(b, depth)
   let blk = lb_code_block(b, inner, ty)
   lb_reenter_scopes(b, left)
-  let mut i = 0
-  while i < blk.stmts.length() {
-    lb_emit(b, blk.stmts[i])
-    i = i + 1
-  }
+  for s in blk.stmts { lb_emit(b, s) }
   blk.tail
 }
 
@@ -3263,72 +3053,41 @@ fn lb_block_expr(b : LB, stmts : Array[Stmt], ty : Ty) -> Option[LExpr] {
 /// something that may keep a `Strong` alive they move into an `if true { ... }`,
 /// which has its own RC scope; otherwise they stay flattened.
 fn lb_scoped(b : LB, mark : Int, tail : Option[LExpr], ty : Ty) -> Option[LExpr] {
-  if b.aborted || !lb_handles(b) || lb_diverged(b) {
-    return tail
-  }
-  let tail_var = match tail {
-    Some(LVar(n, _)) => n
-    _ => ""
-  }
+  if b.aborted || !lb_handles(b) || lb_diverged(b) { return tail }
+  let tail_var = match tail { Some(LVar(n, _)) => n; _ => "" }
   let cur = lb_cur(b)
   let mut scoped = false
-  let mut i = mark
-  while i < cur.length() && !scoped {
-    let bs = lg_strong_bindings(b.g, cur[i], Some(b.temps))
-    let mut j = 0
-    while j < bs.length() && !scoped {
+  for i in mark..<cur.length() {
+    if scoped { break }
+    for bs in lg_strong_bindings(b.g, cur[i], Some(b.temps)) {
       // The value itself may stay: from here on it is a temporary of the outer
       // statement, provided nothing after its definition touches it. In an `async`
       // body only names are kept for a wait (`async_lower.pion`): there it needs its own.
-      scoped = bs[j].0 != tail_var ||
-        b.mut_locals.contains(tail_var) ||
-        !l_is_single_def(cur[i]) || b.is_async && !b.temps.contains(tail_var) ||
-        l_stmts_touch(cur, i + 1, tail_var)
-      j = j + 1
+      if bs.0 != tail_var || b.mut_locals.contains(tail_var) ||
+        cur[i] is LSLetTuple(_, _, _) || (b.is_async && !b.temps.contains(tail_var)) ||
+        l_stmts_touch(cur, i + 1, tail_var) {
+        scoped = true
+        break
+      }
     }
-    i = i + 1
   }
   if !scoped {
     if tail_var.length() > 0 {
-      i = mark
-      while i < cur.length() {
-        if lg_strong_bindings(b.g, cur[i], Some(b.temps)).length() > 0 {
-          b.temps.set(tail_var, true)
-        }
-        i = i + 1
+      for i in mark..<cur.length() {
+        if lg_strong_bindings(b.g, cur[i], Some(b.temps)).length() > 0 { b.temps.set(tail_var, true) }
       }
     }
     return tail
   }
   let moved : Array[LStmt] = []
-  i = mark
-  while i < cur.length() {
-    moved.push(cur[i])
-    i = i + 1
-  }
-  while cur.length() > mark {
-    let _ = cur.pop()
-  }
+  for i in mark..<cur.length() { moved.push(cur[i]) }
+  while cur.length() > mark { let _ = cur.pop() }
   let want = l_wants_value(ty)
   let dest = if want { lb_temp(b, ty) } else { "" }
-  let body = LBlock::{
-    stmts: moved,
-    tail: match tail {
-      Some(v) => Some(lb_refine_empty_init(v, ty))
-      None => None
-    },
-  }
+  let body = LBlock::{ stmts: moved, tail: match tail { Some(v) => Some(lb_refine_empty_init(v, ty)); None => None } }
   let dead = LBlock::{ stmts: [LSPanic("unreachable", EMPTY_SPAN)], tail: None }
   lb_emit(b, LSIf(l_bool(true), body, dead, dest, ty))
   if want { Some(LVar(dest, ty)) } else { None }
-}
-
-///|
-fn l_is_single_def(s : LStmt) -> Bool {
-  match s {
-    LSLetTuple(_, _, _) => false
-    _ => true
-  }
 }
 
 ///|
@@ -3336,11 +3095,7 @@ fn l_is_single_def(s : LStmt) -> Bool {
 fn l_stmts_touch(stmts : Array[LStmt], from : Int, n : String) -> Bool {
   pir_block_mentions_from(stmts, from, None, n) || {
     let rest : Array[LStmt] = []
-    let mut i = from
-    while i < stmts.length() {
-      rest.push(stmts[i])
-      i = i + 1
-    }
+    for i in from..<stmts.length() { rest.push(stmts[i]) }
     pir_count_var_defs_block(LBlock::{ stmts: rest, tail: None }, n) != 0
   }
 }
@@ -3348,31 +3103,23 @@ fn l_stmts_touch(stmts : Array[LStmt], from : Int, n : String) -> Bool {
 ///|
 /// Whether `blk` (at any depth) binds a value that keeps a `Strong` alive.
 fn lg_block_binds_strong(g : LG, blk : LBlock) -> Bool {
-  let mut i = 0
-  while i < blk.stmts.length() {
-    let s = blk.stmts[i]
-    if lg_strong_bindings(g, s, None).length() > 0 {
-      return true
-    }
+  for s in blk.stmts {
+    if lg_strong_bindings(g, s, None).length() > 0 { return true }
     let nested = match s {
       LSIf(_, tb, eb, _, _) => lg_block_binds_strong(g, tb) || lg_block_binds_strong(g, eb)
       LSLoop(body) => lg_block_binds_strong(g, body)
       LSMatch(_, st, arms, _, _) => {
         // Pattern variables take their types from the scrutinee.
         let mut hit = lg_ty_holds_strong(g, st)
-        let mut j = 0
-        while j < arms.length() && !hit {
-          hit = lg_block_binds_strong(g, arms[j].body)
-          j = j + 1
+        for arm in arms {
+          if hit { break }
+          hit = lg_block_binds_strong(g, arm.body)
         }
         hit
       }
       _ => false
     }
-    if nested {
-      return true
-    }
-    i = i + 1
+    if nested { return true }
   }
   false
 }

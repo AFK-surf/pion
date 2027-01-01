@@ -26,22 +26,13 @@ fn reg_outside(st : RegionState) -> Int {
   reg_top_level(st, "?")
 }
 
-///|
-/// The locks that the parameters of the closure `q` were checked for, by type.
-fn reg_checked(st : RegionState, q : Int) -> Int {
-  if st.clos[q].node < 0 { -1 } else { st.nodes[st.clos[q].node].clo_locks }
-}
-
-///|
-/// A call may pass `r` for parameter `i` of the closure `q`. A function parameter is a link to
-/// each. Another one is taken for part of the value of any lock there was when the closure was
-/// written, so only later ones count here: with part of such a value, the closure must store
-/// nothing in the parameter. False if this lets a guarded value out of its lock, or another in.
+///| Records a call passing `r` for parameter `i` of closure `q`; false on outward/inward escape.
 fn reg_pass(st : RegionState, q : Int, i : Int, r : Int) -> Bool {
   let p = st.clos[q].params[i]
   let n = st.nodes[p]
   if n.link { return reg_edge(st, p * 8, reg_strip(r)) }
-  let later = st.active_locks & reg_checked(st, q).lnot()
+  let checked = if st.clos[q].node < 0 { -1 } else { st.nodes[st.clos[q].node].clo_locks }
+  let later = st.active_locks & checked.lnot()
   if later == 0 || p == r / 8 { return true }
   let kept = n.escaped_below_depth < n.param_depth && reg_lets_out(st, n, n.escaped_below_depth, r / 8)
   if kept || ((reg_holds(st, r / 8) & later) != 0 && n.children.length() > 0) { return false }
@@ -52,10 +43,7 @@ fn reg_pass(st : RegionState, q : Int, i : Int, r : Int) -> Bool {
   reg_settle(st, [p, r / 8])
 }
 
-///|
-/// A call may pass the new object `made` for `p`, a parameter of a closure that is no function:
-/// what holds the one may hold the other, and that what this does (also `reg_edge`). False if this
-/// lets a guarded value out of its lock.
+///| Records a call passing new object `made` for non-function closure parameter `p`.
 fn reg_pass_made(st : RegionState, p : Int, made : Int) -> Bool {
   let was = st.made_for.get(p).unwrap_or([])
   if was.contains(made) { return true }
@@ -69,10 +57,7 @@ fn reg_pass_made(st : RegionState, p : Int, made : Int) -> Bool {
   ok
 }
 
-///|
-/// The new object `made`, passed for the parameter `p` of a closure, may hold `to`, which that
-/// left in `p`. If only a type says that this may be part of a guarded value (of another
-/// parameter), or it is a copy, what else gets in there decides (`region_debts`).
+///| Propagates `to` (stored in closure parameter `p`) to new object `made`, or marks `REG_FED_NEW`.
 fn reg_made_edge(st : RegionState, p : Int, made : Int, to : Int) -> Bool {
   let mut left = [to]
   for q, clo in st.clos { if clo.node >= 0 && clo.params.contains(p) { left = reg_left(st, [q], reg_kept(st, [q]), to) } }
@@ -92,12 +77,7 @@ fn reg_made_edge(st : RegionState, p : Int, made : Int, to : Int) -> Bool {
   ok
 }
 
-///|
-/// The closures `clos` get their parameters from code that has what `call` reaches (`seen`), new
-/// objects and top-level state, and with `open` any other. `bad`: the locks for which those are
-/// not all part of its value or new (top-level state is left to `region_ask_calls`). Makes them
-/// hold what the closures store; for new objects, see `reg_pass_made`. No type counts as
-/// evidence. `roots`: what the closures are in. `direct`: see `region_pass_all`.
+///| Feeds `call`'s reachable objects, new objects, and `bad` mask into closures `clos`.
 fn region_feed(
   tc : TypeChecker, st : RegionState, call : RegCall, roots : Array[Int], clos : Array[Int], bad : Int, open : Bool, direct : Bool,
 ) -> Unit {
@@ -137,7 +117,7 @@ fn region_feed(
     let targets : Array[Int] = []
     for s in call.seen {
       if s.by < 0 || targets.contains(s.at / 8) || !(s.slots.opaque || s.slots.ids.length() > 0) || !reg_parts_meet(s.parts, parts) { continue }
-      if match call.refs[s.by] { Some(v) => !call.objs.contains(v.at / 8); None => false } { targets.push(s.at / 8) }
+      if call.refs[s.by] is Some(v) && !call.objs.contains(v.at / 8) { targets.push(s.at / 8) }
     }
     for id in targets {
       if bad == REG_FED_OUTSIDE && st.nodes[id].escaped_below_depth < lock_depth { continue }
@@ -180,9 +160,7 @@ fn region_call_text(e : Expr) -> String {
   "the call of " + name + " on line " + expr_span(e).line.to_string()
 }
 
-///|
-/// Takes up what `reg_settle` found: a store at `at` that left part of a lock's value in the
-/// parameter of a closure, and closures that turned out to be called from elsewhere.
+///| Reports pending outward debts recorded by `reg_settle` when a closure is called from elsewhere.
 fn region_debts(tc : TypeChecker, st : RegionState, at : Span) -> Unit {
   let mut last = (0L, 0)
   while st.shared.pop() is Some((params, owners)) {
@@ -223,9 +201,7 @@ fn region_outward_err(tc : TypeChecker, at : Span, what : String) -> Unit {
   )
 }
 
-///|
-/// Whether `st.ret` of a `with_lock` callback is newly created inside the callback and shares
-/// no non-`Send` object with lock `bit`.
+///| Whether `st.ret` is newly created in the callback and shares no non-`Send` object with lock `bit`.
 fn region_ret_is_fresh_copy(st : RegionState, bit : Int, lock_depth : Int) -> Bool {
   let r = match st.ret { Some(r) if !st.stopped && !reg_shares(st, r, bit) => r; _ => return false }
   let seen : Map[Int, Bool] = Map([])
