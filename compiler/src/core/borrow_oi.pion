@@ -123,54 +123,38 @@ fn borrow_oi_union_seen(dst : Array[String], seen : Map[String, Bool], src : Arr
 }
 
 ///|
+fn borrow_oi_field_star_hit(star : String, concrete : String) -> Bool {
+  let sf = star.slice(2, star.length())
+  let mut dot = concrete.length() - 1
+  while dot >= 0 && concrete.code_unit_at(dot) != 46 { dot = dot - 1 }
+  if dot < 0 || dot + 1 >= concrete.length() { return true }
+  let cf = concrete.slice(dot + 1, concrete.length())
+  sf == "*" || cf == "*" || sf == cf
+}
+
+///|
 fn borrow_oi_hits(e : String, k : String) -> Bool {
-  if e == BORROW_OI_TOP || k == BORROW_OI_TOP || e == k {
-    return true
-  }
-  if e.length() < 3 || k.length() < 3 {
-    return false
-  }
+  if e == BORROW_OI_TOP || k == BORROW_OI_TOP || e == k { return true }
+  if e.length() < 3 || k.length() < 3 { return false }
   let ek = e.code_unit_at(0)
-  if ek != k.code_unit_at(0) {
-    return false
-  }
-  if ek == 82 {
-    return false
-  } // 'R': local reassignment, names must match exactly
+  if ek != k.code_unit_at(0) || ek == 82 { return false } // 'R': exact name match
   let es = e.slice(2, e.length())
   let ks = k.slice(2, k.length())
-  if es == "*" || ks == "*" {
-    return true
-  }
+  if es == "*" || ks == "*" { return true }
+  // 'F': cross-package `F:*.<field>` matches `F:<Type>.<field>` symmetrically.
   if ek == 70 {
-    // 'F': cross-package conservative field atoms use `F:*.<field>`;
-    // match symmetrically against `F:<Type>.<field>`, fail-closed on missing `.` or `*`.
-    if starts_with_str(es, "*.") {
-      let ef = es.slice(2, es.length())
-      let mut dot = ks.length() - 1
-      while dot >= 0 && ks.code_unit_at(dot) != 46 {
-        dot = dot - 1
-      }
-      if dot < 0 || dot + 1 >= ks.length() {
-        return true
-      }
-      let kf = ks.slice(dot + 1, ks.length())
-      return ef == "*" || kf == "*" || ef == kf
-    }
-    if starts_with_str(ks, "*.") {
-      let kf = ks.slice(2, ks.length())
-      let mut dot = es.length() - 1
-      while dot >= 0 && es.code_unit_at(dot) != 46 {
-        dot = dot - 1
-      }
-      if dot < 0 || dot + 1 >= es.length() {
-        return true
-      }
-      let ef = es.slice(dot + 1, es.length())
-      return ef == "*" || kf == "*" || ef == kf
-    }
+    if starts_with_str(es, "*.") { return borrow_oi_field_star_hit(es, ks) }
+    if starts_with_str(ks, "*.") { return borrow_oi_field_star_hit(ks, es) }
   }
   false
+}
+
+///|
+fn borrow_oi_callee_is_take(callee : LCallee) -> Bool {
+  match callee {
+    CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take")
+    _ => false
+  }
 }
 
 ///|
@@ -235,90 +219,97 @@ fn borrow_oi_has_fn_arg(args : Array[LExpr]) -> Bool {
 ///|   4 = read-only Array/FixedArray/ImmArray method (`ro_arr`)
 ///|   8 = read-only non-escaping element builtin in `LPure`/`LSCall`
 ///|  16 = `Pion.Dyn.call:*` (non-escaping element call in `LSCall` only)
+fn borrow_oi_is_mut_arr_ty(ty : Ty) -> Bool {
+  match ty { TArray(_) | TFixedArray(_) => true; _ => false }
+}
+
+///|
+fn borrow_oi_is_fresh_arr_expr(ty : Ty, init : LExpr) -> Bool {
+  borrow_oi_is_mut_arr_ty(ty) && match init {
+    LArrayLit(_, _) => true
+    LPure(b, _, _) => (borrow_oi_fresh_arr_builtin_kind(b) & 1) != 0
+    _ => false
+  }
+}
+
+///|
+struct BorrowOiFreshCtx {
+  cand : Map[String, Bool]
+  seen : Map[String, Bool]
+  bad : Map[String, Bool]
+  aborted : Array[Bool]
+  mark_only : Bool
+}
+
+///|
+fn borrow_oi_fresh_mark_non_var(ctx : BorrowOiFreshCtx, e : LExpr, depth : Int) -> Unit {
+  if !(e is LVar(_, _)) { borrow_oi_fresh_mark_bad_expr(ctx, e, depth) }
+}
+
+///|
 fn borrow_oi_fresh_arr_builtin_kind(b : String) -> Int {
-  if !starts_with_str(b, "Pion.") { return 0 }
-  let tail_s = slice_str(b, 5, b.length())
-  if starts_with_str(tail_s, "Dyn.call:") { return 16 }
-  if starts_with_str(tail_s, "Dyn.box:") || pir_is_data_ptr_builtin(b) { return 0 }
-  let m = borrow_oi_after_dot(b)
-  let is_arr_ns = starts_with_str(tail_s, "Array.")
-  let is_farr_ns = starts_with_str(tail_s, "FixedArray.")
-  let is_iarr_ns = starts_with_str(tail_s, "ImmArray.")
+  let (ns, m0) = builtin_split_ns_m(b)
+  if ns == "" { return 0 }
+  if ns == "Dyn" { return if starts_with_str(m0, "call:") { 16 } else { 0 } }
+  if pir_is_data_ptr_builtin(b) { return 0 }
+  let m = borrow_oi_after_dot(m0)
+  let is_arr = ns == "Array"
+  let is_farr = ns == "FixedArray"
   let mut bits = 0
-  if is_arr_ns {
-    if m == "new" || m == "with_capacity" || m == "make" || m == "copy" { bits = bits | 1 }
-    else if m == "get" || m == "length" || m == "is_empty" ||
-      m == "push" || m == "insert" || m == "extend" || m == "swap" ||
-      m == "reverse" || m == "sort" || m == "set" || m == "pop" || m == "remove" ||
-      m == "clear" || m == "truncate" || m == "contains" || m == "index_of" { bits = bits | 2 }
-  } else if is_farr_ns {
-    if m == "make" || m == "copy" || m == "from_array" { bits = bits | 1 }
-    else if m == "get" || m == "length" || m == "set" || m == "reverse" || m == "fill" ||
-      m == "swap" || m == "contains" || m == "index_of" { bits = bits | 2 }
+  if is_arr {
+    if ba_in("new|with_capacity|make|copy|", m) { bits = 1 }
+    else if ba_in("get|length|is_empty|push|insert|extend|swap|reverse|sort|set|pop|remove|clear|truncate|contains|index_of|", m) { bits = 2 }
+  } else if is_farr {
+    if ba_in("make|copy|from_array|", m) { bits = 1 }
+    else if ba_in("get|length|set|reverse|fill|swap|contains|index_of|", m) { bits = 2 }
   }
   let ro_arr = ((builtin_attr_flags(b) & BA_RO_ARR) != 0) ||
-    ((is_arr_ns || is_farr_ns || is_iarr_ns) && (m == "contains" || m == "index_of"))
+    ((is_arr || is_farr || ns == "ImmArray") && (m == "contains" || m == "index_of"))
   if ro_arr { bits = bits | 4 }
   if !starts_with_str(m, "take") && (
-    (ro_arr && m != "make") ||
-    bo_non_container_builtin(b) ||
-    (starts_with_str(tail_s, "Map.") && m == "get") ||
-    (starts_with_str(tail_s, "Option.") && (m == "is_some" || m == "is_none")) ||
-    (starts_with_str(tail_s, "Res.") && (m == "is_ok" || m == "is_err"))
-  ) {
-    bits = bits | 8
-  }
+    (ro_arr && m != "make") || bo_non_container_builtin(b) ||
+    (ns == "Map" && m == "get") ||
+    (ns == "Option" && (m == "is_some" || m == "is_none")) ||
+    (ns == "Res" && (m == "is_ok" || m == "is_err"))
+  ) { bits = bits | 8 }
   bits
 }
 
 ///|
-fn borrow_oi_fresh_mark_bad_expr(
-  e : LExpr,
-  bad : Map[String, Bool],
-  aborted : Array[Bool],
-  depth : Int,
-  mark_only : Bool,
-) -> Unit {
-  if aborted[0] || depth > BORROW_OI_MAX_SUMMARY_DEPTH {
-    aborted[0] = true
+fn borrow_oi_fresh_mark_bad_expr(ctx : BorrowOiFreshCtx, e : LExpr, depth : Int) -> Unit {
+  if ctx.aborted[0] || depth > BORROW_OI_MAX_SUMMARY_DEPTH {
+    ctx.aborted[0] = true
     return
   }
+  let d = depth + 1
   match e {
-    LVar(v, _) => bad.set(v, true)
+    LVar(v, _) => ctx.bad.set(v, true)
     LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
-    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_oi_fresh_mark_bad_expr(x, bad, aborted, depth + 1, mark_only)
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_oi_fresh_mark_bad_expr(ctx, x, d)
     LBin(_, l, r, _) => {
-      borrow_oi_fresh_mark_bad_expr(l, bad, aborted, depth + 1, mark_only)
-      borrow_oi_fresh_mark_bad_expr(r, bad, aborted, depth + 1, mark_only)
+      borrow_oi_fresh_mark_bad_expr(ctx, l, d)
+      borrow_oi_fresh_mark_bad_expr(ctx, r, d)
     }
     LIte(c, t, el, _) => {
-      borrow_oi_fresh_mark_bad_expr(c, bad, aborted, depth + 1, mark_only)
-      borrow_oi_fresh_mark_bad_expr(t, bad, aborted, depth + 1, mark_only)
-      borrow_oi_fresh_mark_bad_expr(el, bad, aborted, depth + 1, mark_only)
+      borrow_oi_fresh_mark_bad_expr(ctx, c, d)
+      borrow_oi_fresh_mark_bad_expr(ctx, t, d)
+      borrow_oi_fresh_mark_bad_expr(ctx, el, d)
     }
     LPure(b, args, _) => {
-      let start = if !mark_only && (borrow_oi_fresh_arr_builtin_kind(b) & 2) != 0 && args.length() > 0 {
-        match args[0] {
-          LVar(_, _) => 1
-          _ => 0
-        }
-      } else {
-        0
-      }
+      let start = if !ctx.mark_only && (borrow_oi_fresh_arr_builtin_kind(b) & 2) != 0 && args.length() > 0 && args[0] is LVar(_, _) { 1 } else { 0 }
       let mut i = start
       while i < args.length() {
-        borrow_oi_fresh_mark_bad_expr(args[i], bad, aborted, depth + 1, mark_only)
+        borrow_oi_fresh_mark_bad_expr(ctx, args[i], d)
         i = i + 1
       }
     }
     LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
-      for a in es {
-        borrow_oi_fresh_mark_bad_expr(a, bad, aborted, depth + 1, mark_only)
-      }
+      for a in es { borrow_oi_fresh_mark_bad_expr(ctx, a, d) }
     }
     LClosure(_, _, caps, body, _, _) => {
-      for c in caps { bad.set(c.0, true) }
-      borrow_oi_fresh_scan_block(body, bad, bad, bad, aborted, false, depth + 1, mark_only=true)
+      for c in caps { ctx.bad.set(c.0, true) }
+      let mctx = BorrowOiFreshCtx::{ cand: ctx.bad, seen: ctx.bad, bad: ctx.bad, aborted: ctx.aborted, mark_only: true }
+      borrow_oi_fresh_scan_block(mctx, body, false, d)
     }
   }
 }
@@ -327,197 +318,101 @@ fn borrow_oi_fresh_mark_bad_expr(
 fn borrow_oi_fresh_mark_pat(p : LPat, bad : Map[String, Bool]) -> Unit {
   match p {
     LPVar(v, _) => bad.set(v, true)
-    LPCtor(_, _, ps) | LPTuple(ps) | LPOr(ps) => {
-      for sp in ps {
-        borrow_oi_fresh_mark_pat(sp, bad)
-      }
-    }
+    LPCtor(_, _, ps) | LPTuple(ps) | LPOr(ps) => { for sp in ps { borrow_oi_fresh_mark_pat(sp, bad) } }
     _ => ()
   }
 }
 
 ///|
-fn borrow_oi_fresh_scan_block(
-  blk : LBlock,
-  cand : Map[String, Bool],
-  seen : Map[String, Bool],
-  bad : Map[String, Bool],
-  aborted : Array[Bool],
-  allow_ret : Bool,
-  depth : Int,
-  mark_only~ : Bool = false,
-) -> Unit {
-  if aborted[0] || depth > BORROW_OI_MAX_SUMMARY_DEPTH {
-    aborted[0] = true
+fn borrow_oi_fresh_record_def(ctx : BorrowOiFreshCtx, v : String, is_fresh : Bool) -> Unit {
+  if v.length() == 0 { return }
+  if is_fresh && !ctx.seen.contains(v) && !ctx.bad.contains(v) { ctx.cand.set(v, true) } else { ctx.bad.set(v, true) }
+  ctx.seen.set(v, true)
+}
+
+///|
+fn borrow_oi_fresh_scan_block(ctx : BorrowOiFreshCtx, blk : LBlock, allow_ret : Bool, depth : Int) -> Unit {
+  if ctx.aborted[0] || depth > BORROW_OI_MAX_SUMMARY_DEPTH {
+    ctx.aborted[0] = true
     return
   }
+  let d = depth + 1
   for s in blk.stmts {
     match s {
       LSLet(v, ty, init) => {
-        let is_arr = match ty {
-          TArray(_) | TFixedArray(_) => true
-          _ => false
-        }
-        let is_fresh_init = !mark_only && is_arr && match init {
-          LArrayLit(_, _) => true
-          LPure(b, _, _) => (borrow_oi_fresh_arr_builtin_kind(b) & 1) != 0
-          _ => false
-        }
-        if is_fresh_init && !seen.contains(v) && !bad.contains(v) {
-          seen.set(v, true)
-          cand.set(v, true)
-        } else {
-          seen.set(v, true)
-          bad.set(v, true)
-        }
-        borrow_oi_fresh_mark_bad_expr(init, bad, aborted, depth, mark_only)
+        borrow_oi_fresh_record_def(ctx, v, !ctx.mark_only && borrow_oi_is_fresh_arr_expr(ty, init))
+        borrow_oi_fresh_mark_bad_expr(ctx, init, depth)
       }
       LSLetTuple(vs, _, e) => {
-        for v in vs {
-          seen.set(v, true)
-          bad.set(v, true)
-        }
-        borrow_oi_fresh_mark_bad_expr(e, bad, aborted, depth, mark_only)
+        for v in vs { ctx.seen.set(v, true); ctx.bad.set(v, true) }
+        borrow_oi_fresh_mark_bad_expr(ctx, e, depth)
       }
-      LSAssign(v, e) => {
-        bad.set(v, true)
-        borrow_oi_fresh_mark_bad_expr(e, bad, aborted, depth, mark_only)
+      LSAssign(v, e) | LSSetField(v, _, _, _, e) => {
+        ctx.bad.set(v, true)
+        borrow_oi_fresh_mark_bad_expr(ctx, e, depth)
       }
-      LSSetField(root, _, _, _, e) => {
-        bad.set(root, true)
-        borrow_oi_fresh_mark_bad_expr(e, bad, aborted, depth, mark_only)
-      }
-      LSAssert(e, _, _) => borrow_oi_fresh_mark_bad_expr(e, bad, aborted, depth, mark_only)
+      LSAssert(e, _, _) => borrow_oi_fresh_mark_bad_expr(ctx, e, depth)
       LSReturn(e) =>
-        if mark_only {
-          borrow_oi_fresh_mark_bad_expr(e, bad, aborted, depth, mark_only)
-        } else {
-          match e {
-            LVar(_, _) => ()
-            _ => borrow_oi_fresh_mark_bad_expr(e, bad, aborted, depth, mark_only)
-          }
-        }
+        if ctx.mark_only { borrow_oi_fresh_mark_bad_expr(ctx, e, depth) }
+        else { borrow_oi_fresh_mark_non_var(ctx, e, depth) }
       LSCall(dest, ty, callee, args, mut_outs, is_assign, _) => {
-        let is_fresh_call = !mark_only && !is_assign && dest.length() > 0 && (match ty {
-          TArray(_) | TFixedArray(_) => true
-          _ => false
-        }) && (match callee {
-          CBuiltin(b) => (borrow_oi_fresh_arr_builtin_kind(b) & 1) != 0
-          _ => false
-        })
-        if is_fresh_call && !seen.contains(dest) && !bad.contains(dest) {
-          seen.set(dest, true)
-          cand.set(dest, true)
-        } else if dest.length() > 0 {
-          seen.set(dest, true)
-          bad.set(dest, true)
-        }
-        for m in mut_outs {
-          if m.length() > 0 {
-            bad.set(m, true)
-          }
-        }
-        let allow_arg0 = !mark_only && match callee {
+        let is_fresh_call = !ctx.mark_only && !is_assign && dest.length() > 0 && borrow_oi_is_mut_arr_ty(ty) &&
+          (match callee { CBuiltin(b) => (borrow_oi_fresh_arr_builtin_kind(b) & 1) != 0; _ => false })
+        borrow_oi_fresh_record_def(ctx, dest, is_fresh_call)
+        for m in mut_outs { if m.length() > 0 { ctx.bad.set(m, true) } }
+        let allow_arg0 = !ctx.mark_only && match callee {
           CBuiltin(b) => (borrow_oi_fresh_arr_builtin_kind(b) & 2) != 0
           _ => false
         }
-        let mut ai = 0
-        while ai < args.length() {
-          match args[ai] {
-            AVal(x) =>
-              if ai == 0 && allow_arg0 {
-                match x {
-                  LVar(_, _) => ()
-                  _ => borrow_oi_fresh_mark_bad_expr(x, bad, aborted, depth, mark_only)
-                }
-              } else {
-                borrow_oi_fresh_mark_bad_expr(x, bad, aborted, depth, mark_only)
-              }
-            AMut(x) => borrow_oi_fresh_mark_bad_expr(x, bad, aborted, depth, mark_only)
+        for ai, arg in args {
+          match arg {
+            AVal(x) if ai == 0 && allow_arg0 => borrow_oi_fresh_mark_non_var(ctx, x, depth)
+            AVal(x) | AMut(x) => borrow_oi_fresh_mark_bad_expr(ctx, x, depth)
           }
-          ai = ai + 1
         }
-        match callee {
-          CClosure(ce) => borrow_oi_fresh_mark_bad_expr(ce, bad, aborted, depth, mark_only)
-          _ => ()
-        }
+        match callee { CClosure(ce) => borrow_oi_fresh_mark_bad_expr(ctx, ce, depth); _ => () }
       }
       LSIf(c, tb, eb, dest, _) => {
-        if dest.length() > 0 {
-          seen.set(dest, true)
-          bad.set(dest, true)
-        }
-        borrow_oi_fresh_mark_bad_expr(c, bad, aborted, depth, mark_only)
-        borrow_oi_fresh_scan_block(tb, cand, seen, bad, aborted, false, depth + 1, mark_only=mark_only)
-        borrow_oi_fresh_scan_block(eb, cand, seen, bad, aborted, false, depth + 1, mark_only=mark_only)
+        borrow_oi_fresh_record_def(ctx, dest, false)
+        borrow_oi_fresh_mark_bad_expr(ctx, c, depth)
+        borrow_oi_fresh_scan_block(ctx, tb, false, d)
+        borrow_oi_fresh_scan_block(ctx, eb, false, d)
       }
       LSMatch(sc, _, arms, dest, _) => {
-        if dest.length() > 0 {
-          seen.set(dest, true)
-          bad.set(dest, true)
-        }
-        borrow_oi_fresh_mark_bad_expr(sc, bad, aborted, depth, mark_only)
+        borrow_oi_fresh_record_def(ctx, dest, false)
+        borrow_oi_fresh_mark_bad_expr(ctx, sc, depth)
         for a in arms {
-          borrow_oi_fresh_mark_pat(a.pat, bad)
-          borrow_oi_fresh_scan_block(a.body, cand, seen, bad, aborted, false, depth + 1, mark_only=mark_only)
+          borrow_oi_fresh_mark_pat(a.pat, ctx.bad)
+          borrow_oi_fresh_scan_block(ctx, a.body, false, d)
         }
       }
-      LSLoop(body) => borrow_oi_fresh_scan_block(body, cand, seen, bad, aborted, false, depth + 1, mark_only=mark_only)
+      LSLoop(body) => borrow_oi_fresh_scan_block(ctx, body, false, d)
       LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
   }
   match blk.tail {
     Some(t) =>
-      if allow_ret && !mark_only {
-        match t {
-          LVar(_, _) => ()
-          _ => borrow_oi_fresh_mark_bad_expr(t, bad, aborted, depth, mark_only)
-        }
-      } else {
-        borrow_oi_fresh_mark_bad_expr(t, bad, aborted, depth, mark_only)
-      }
+      if allow_ret && !ctx.mark_only { borrow_oi_fresh_mark_non_var(ctx, t, depth) }
+      else { borrow_oi_fresh_mark_bad_expr(ctx, t, depth) }
     None => ()
   }
 }
 
+///|
 fn borrow_oi_block_has_fresh_arr_cand(blk : LBlock, depth : Int) -> Bool {
-  if depth > BORROW_OI_MAX_SUMMARY_DEPTH {
-    return false
-  }
+  if depth > BORROW_OI_MAX_SUMMARY_DEPTH { return false }
+  let d = depth + 1
   for s in blk.stmts {
     match s {
-      LSLet(_, ty, init) => {
-        let is_arr = match ty {
-          TArray(_) | TFixedArray(_) => true
-          _ => false
-        }
-        if is_arr {
-          match init {
-            LArrayLit(_, _) => return true
-            LPure(b, _, _) if (borrow_oi_fresh_arr_builtin_kind(b) & 1) != 0 => return true
-            _ => ()
-          }
-        }
-      }
-      LSCall(dest, ty, CBuiltin(b), _, _, false, _) =>
-        if dest.length() > 0 && (borrow_oi_fresh_arr_builtin_kind(b) & 1) != 0 {
-          match ty {
-            TArray(_) | TFixedArray(_) => return true
-            _ => ()
-          }
-        }
+      LSLet(_, ty, init) if borrow_oi_is_fresh_arr_expr(ty, init) => return true
+      LSCall(dest, ty, CBuiltin(b), _, _, false, _) if dest.length() > 0 &&
+        borrow_oi_is_mut_arr_ty(ty) && (borrow_oi_fresh_arr_builtin_kind(b) & 1) != 0 => return true
       LSIf(_, tb, eb, _, _) =>
-        if borrow_oi_block_has_fresh_arr_cand(tb, depth + 1) || borrow_oi_block_has_fresh_arr_cand(eb, depth + 1) {
-          return true
-        }
+        if borrow_oi_block_has_fresh_arr_cand(tb, d) || borrow_oi_block_has_fresh_arr_cand(eb, d) { return true }
       LSMatch(_, _, arms, _, _) => {
-        for a in arms {
-          if borrow_oi_block_has_fresh_arr_cand(a.body, depth + 1) {
-            return true
-          }
-        }
+        for a in arms { if borrow_oi_block_has_fresh_arr_cand(a.body, d) { return true } }
       }
-      LSLoop(body) => if borrow_oi_block_has_fresh_arr_cand(body, depth + 1) { return true }
+      LSLoop(body) => if borrow_oi_block_has_fresh_arr_cand(body, d) { return true }
       _ => ()
     }
   }
@@ -531,31 +426,45 @@ fn borrow_oi_fresh_local_arrs(
   blk : LBlock, params : Array[LParam], mut_vars : Map[String, Bool], excl~ : Array[String] = [],
 ) -> Option[Map[String, Bool]] {
   if !borrow_oi_block_has_fresh_arr_cand(blk, 0) { return None }
-  let cand : Map[String, Bool] = Map([])
-  let seen : Map[String, Bool] = Map([])
-  let bad : Map[String, Bool] = Map([])
-  for p in params { seen.set(p.name, true); bad.set(p.name, true) }
-  for e in excl { seen.set(e, true); bad.set(e, true) }
-  let aborted : Array[Bool] = [false]
-  borrow_oi_fresh_scan_block(blk, cand, seen, bad, aborted, true, 0)
-  if aborted[0] || cand.length() == 0 { return None }
+  let ctx = BorrowOiFreshCtx::{ cand: Map([]), seen: Map([]), bad: Map([]), aborted: [false], mark_only: false }
+  for p in params { ctx.seen.set(p.name, true); ctx.bad.set(p.name, true) }
+  for e in excl { ctx.seen.set(e, true); ctx.bad.set(e, true) }
+  borrow_oi_fresh_scan_block(ctx, blk, true, 0)
+  if ctx.aborted[0] || ctx.cand.length() == 0 { return None }
   let out : Map[String, Bool] = Map([])
-  for k in cand.keys() {
-    if !bad.contains(k) && !mut_vars.contains(k) { out.set(k, true) }
+  for k in ctx.cand.keys() {
+    if !ctx.bad.contains(k) && !mut_vars.contains(k) { out.set(k, true) }
   }
   if out.length() == 0 { None } else { Some(out) }
 }
 
 ///|
-fn bo_fresh_arr_stmts_ok(
-  g : QbeGen, lg : LG, stmts : Array[LStmt], from : Int, to_excl : Int, tail : Option[LExpr],
-  arr_name : String, elem_tn : String, tmp : String, out : Array[String], budget : Array[Int],
-) -> Bool {
+struct BoFreshCtx {
+  g : QbeGen
+  lg : LG
+  arr_name : String
+  elem_tn : String
+  tmp : String
+  out : Array[String]
+  budget : Array[Int]
+}
+
+///|
+fn bo_fresh_arr_blk_ok(ctx : BoFreshCtx, blk : LBlock) -> Unit {
+  bo_fresh_arr_stmts_ctx(ctx, blk.stmts, 0, blk.stmts.length(), blk.tail)
+}
+
+///|
+fn bo_fresh_arr_stmts_ctx(ctx : BoFreshCtx, stmts : Array[LStmt], from : Int, to_excl : Int, tail : Option[LExpr]) -> Unit {
+  let g = ctx.g
+  let arr_name = ctx.arr_name
+  let tmp = ctx.tmp
+  let out = ctx.out
   let chk_t = tmp.length() > 0
   let mut k = from
   while k < to_excl && !borrow_oi_is_top(out) {
-    if budget[0] <= 0 { borrow_oi_set_top(out); break }
-    budget[0] = budget[0] - 1
+    if ctx.budget[0] <= 0 { borrow_oi_set_top(out); break }
+    ctx.budget[0] = ctx.budget[0] - 1
     match stmts[k] {
       LSLet(n, ty, e) => {
         if n == arr_name { borrow_oi_add(out, "R:" + arr_name) }
@@ -574,37 +483,28 @@ fn bo_fresh_arr_stmts_ok(
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
         if dest == arr_name || str_arr_contains(mut_outs, arr_name) { borrow_oi_add(out, "R:" + arr_name) }
         let (is_b, is_ro_b, is_tmp_ro_b) = match callee {
-          CBuiltin(b) => {
-            let k = borrow_oi_fresh_arr_builtin_kind(b)
-            (true, (k & 4) != 0, (k & 24) != 0)
-          }
+          CBuiltin(b) => { let bk = borrow_oi_fresh_arr_builtin_kind(b); (true, (bk & 4) != 0, (bk & 24) != 0) }
           _ => (false, false, true)
         }
         match callee {
           CConst(_) => borrow_oi_set_top(out)
           CClosure(ce) => if l_expr_mentions(ce, arr_name) || (chk_t && borrow_oi_cap_expr(ce, tmp, strict=true)) { borrow_oi_set_top(out) }
-          CItem(key, _, _) if chk_t =>
-            match pir_lookup_citem_fn(g, lg, key) {
-              Some((_, _, _, cfi)) => {
-                let ps = cfi.decl.params
-                for ai, arg in args {
-                  match arg {
-                    AVal(x) if l_expr_mentions(x, tmp) && (ai >= ps.length() || ps[ai].is_mut || ps[ai].is_into || ps[ai].is_move) => {
+          CItem(key, _, _) if chk_t => {
+            let ps = match pir_lookup_citem_fn(g, ctx.lg, key) { Some((_, _, _, cfi)) => Some(cfi.decl.params); None => None }
+            for ai, arg in args {
+              match arg {
+                AVal(x) if l_expr_mentions(x, tmp) =>
+                  match ps {
+                    None => { borrow_oi_set_top(out); break }
+                    Some(params) if ai >= params.length() || params[ai].is_mut || params[ai].is_into || params[ai].is_move => {
                       borrow_oi_set_top(out); break
                     }
                     _ => ()
                   }
-                }
-              }
-              None => {
-                for arg in args {
-                  match arg {
-                    AVal(x) if l_expr_mentions(x, tmp) => { borrow_oi_set_top(out); break }
-                    _ => ()
-                  }
-                }
+                _ => ()
               }
             }
+          }
           _ => ()
         }
         if !borrow_oi_is_top(out) {
@@ -616,10 +516,8 @@ fn bo_fresh_arr_stmts_ok(
               }
               AVal(x) => {
                 if ai == 0 && is_b && (match x { LVar(v, _) => v == arr_name; _ => false }) {
-                  if !is_ro_b { borrow_oi_add(out, "A:" + elem_tn); borrow_oi_add(out, "G:" + elem_tn) }
-                } else if l_expr_mentions(x, arr_name) {
-                  borrow_oi_set_top(out); break
-                }
+                  if !is_ro_b { borrow_oi_add(out, "A:" + ctx.elem_tn); borrow_oi_add(out, "G:" + ctx.elem_tn) }
+                } else if l_expr_mentions(x, arr_name) { borrow_oi_set_top(out); break }
                 if chk_t && ((!is_tmp_ro_b && l_expr_mentions(x, tmp)) || borrow_oi_cap_expr(x, tmp, strict=true)) {
                   borrow_oi_set_top(out); break
                 }
@@ -630,25 +528,20 @@ fn bo_fresh_arr_stmts_ok(
       }
       LSIf(c, tb, eb, dest, _) => {
         if dest == arr_name { borrow_oi_add(out, "R:" + arr_name) }
-        if chk_t && borrow_oi_cap_expr(c, tmp, strict=true) {
-          borrow_oi_set_top(out)
-        } else {
-          let _ = bo_fresh_arr_stmts_ok(g, lg, tb.stmts, 0, tb.stmts.length(), tb.tail, arr_name, elem_tn, tmp, out, budget)
-          let _ = bo_fresh_arr_stmts_ok(g, lg, eb.stmts, 0, eb.stmts.length(), eb.tail, arr_name, elem_tn, tmp, out, budget)
-        }
+        if chk_t && borrow_oi_cap_expr(c, tmp, strict=true) { borrow_oi_set_top(out) }
+        else { bo_fresh_arr_blk_ok(ctx, tb); bo_fresh_arr_blk_ok(ctx, eb) }
       }
       LSMatch(sc, _, arms, dest, _) => {
         if dest == arr_name { borrow_oi_add(out, "R:" + arr_name) }
-        if chk_t && borrow_oi_cap_expr(sc, tmp, strict=true) {
-          borrow_oi_set_top(out)
-        } else {
+        if chk_t && borrow_oi_cap_expr(sc, tmp, strict=true) { borrow_oi_set_top(out) }
+        else {
           for a in arms {
             if pir_pat_binds_var(a.pat, arr_name) { borrow_oi_add(out, "R:" + arr_name) }
-            let _ = bo_fresh_arr_stmts_ok(g, lg, a.body.stmts, 0, a.body.stmts.length(), a.body.tail, arr_name, elem_tn, tmp, out, budget)
+            bo_fresh_arr_blk_ok(ctx, a.body)
           }
         }
       }
-      LSLoop(body) => { let _ = bo_fresh_arr_stmts_ok(g, lg, body.stmts, 0, body.stmts.length(), body.tail, arr_name, elem_tn, tmp, out, budget) }
+      LSLoop(body) => bo_fresh_arr_blk_ok(ctx, body)
       LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
     k = k + 1
@@ -657,6 +550,15 @@ fn bo_fresh_arr_stmts_ok(
     Some(te) if (chk_t && l_expr_mentions(te, tmp)) || l_expr_mentions(te, arr_name) => borrow_oi_set_top(out)
     _ => ()
   }
+}
+
+///|
+fn bo_fresh_arr_stmts_ok(
+  g : QbeGen, lg : LG, stmts : Array[LStmt], from : Int, to_excl : Int, tail : Option[LExpr],
+  arr_name : String, elem_tn : String, tmp : String, out : Array[String], budget : Array[Int],
+) -> Bool {
+  let ctx = BoFreshCtx::{ g, lg, arr_name, elem_tn, tmp, out, budget }
+  bo_fresh_arr_stmts_ctx(ctx, stmts, from, to_excl, tail)
   out.length() == 0
 }
 
@@ -664,133 +566,83 @@ fn bo_fresh_arr_stmts_ok(
 /// Common builtins that do not invalidate array-element or field borrows.
 /// Both callers separately handle containers, callbacks and `take*` operations.
 fn bo_non_container_builtin(bname : String) -> Bool {
-  starts_with_str(bname, "Pion.String.") || starts_with_str(bname, "Pion.StrView.") ||
-    starts_with_str(bname, "Pion.StringBuilder.") || (starts_with_str(bname, "Pion.Bytes.") && bname != "Pion.Bytes.take_imm") ||
-    starts_with_str(bname, "Pion.ImmBytes.") || starts_with_str(bname, "Pion.BytesView.") || starts_with_str(bname, "Pion.ImmBytesView.") ||
-    starts_with_str(bname, "Pion.Bool.") || starts_with_str(bname, "Pion.Char.") || starts_with_str(bname, "Pion.Double.") ||
-    starts_with_str(bname, "Pion.Float.") || starts_with_str(bname, "Pion.I32.") || starts_with_str(bname, "Pion.I64.") ||
-    starts_with_str(bname, "Pion.U32.") || starts_with_str(bname, "Pion.U64.") || starts_with_str(bname, "Pion.U8.") ||
-    starts_with_str(bname, "Pion.I8.") || starts_with_str(bname, "Pion.Math.") || starts_with_str(bname, "Pion.Dyn.box:") ||
-    bname == "Pion.RtPrim.simd_crc32_ieee_bytes" || bname == "Pion.RtPrim.simd_crc32_ieee_imm_bytes" ||
-    bname == "Pion.RtPrim.simd_crc32c_bytes" || bname == "Pion.RtPrim.simd_crc32c_imm_bytes" ||
-    starts_with_str(bname, "Pion.RtPrim.simd_find_") ||
-    bname == "Pion.RtPrim.simd_mismatch_bytes" || bname == "Pion.RtPrim.simd_cmp_bytes" ||
-    bname == "Pion.RtPrim.simd_count_chars_bytes" || bname == "Pion.RtPrim.simd_count_ones_u64" ||
-    bname == "Pion.RtPrim.simd_teddy_find1_bytes" || bname == "Pion.RtPrim.simd_teddy_find2_bytes" || bname == "Pion.Cast" || bname == "Pion.Ptr.addr" || pir_is_data_ptr_builtin(bname)
+  let (ns, m) = builtin_split_ns_m(bname)
+  if ns == "" {
+    if m == "Cast" { return true }
+  } else if ba_in("String|StrView|StringBuilder|ImmBytes|BytesView|ImmBytesView|Bool|Char|Double|Float|I32|I64|U32|U64|U8|I8|Math|", ns) ||
+    (ns == "Bytes" && m != "take_imm") ||
+    (ns == "Dyn" && starts_with_str(m, "box:")) ||
+    (ns == "Ptr" && m == "addr") ||
+    (ns == "RtPrim" && (starts_with_str(m, "simd_find_") ||
+      ba_in("simd_crc32_ieee_bytes|simd_crc32_ieee_imm_bytes|simd_crc32c_bytes|simd_crc32c_imm_bytes|simd_mismatch_bytes|simd_cmp_bytes|simd_count_chars_bytes|simd_count_ones_u64|simd_teddy_find1_bytes|simd_teddy_find2_bytes|", m))) {
+    return true
+  }
+  pir_is_data_ptr_builtin(bname)
 }
 
 ///|
 /// Effects of a builtin; anything not explicitly whitelisted is `!T` (fail-closed).
 fn borrow_oi_builtin_eff(
-  g : QbeGen,
-  b : String,
-  args : Array[LExpr],
-  out : Array[String],
-  fresh_arrs : Option[Map[String, Bool]],
+  g : QbeGen, b : String, args : Array[LExpr], out : Array[String], fresh_arrs : Option[Map[String, Bool]],
 ) -> Unit {
-  if b == "Pion.PhysicalEqual" {
-    return
-  }
-  if borrow_oi_has_fn_arg(args) {
-    borrow_oi_add(out, BORROW_OI_TOP)
-    return
-  }
-  let m = borrow_oi_after_dot(b)
-  // Uniqueness-sensitive `take*` builtins (e.g. `take_imm`, `take_bytes`, `take_imm_bytes`).
-  if starts_with_str(m, "take") {
+  if b == "Pion.PhysicalEqual" { return }
+  let (ns, m0) = builtin_split_ns_m(b)
+  let m = borrow_oi_after_dot(m0)
+  // Uniqueness-sensitive `take*` builtins and HOF callbacks fail closed.
+  if borrow_oi_has_fn_arg(args) || starts_with_str(m, "take") {
     borrow_oi_add(out, BORROW_OI_TOP)
     return
   }
   let a0 = if args.length() > 0 { l_expr_ty(args[0]) } else { TUnit }
-  if starts_with_str(b, "Pion.Array.") || starts_with_str(b, "Pion.FixedArray.") || starts_with_str(b, "Pion.ImmArray.") {
-    let e = match borrow_oi_elem_ty(a0) {
-      Some(t) => borrow_oi_tn(g, t)
-      None => "*"
-    }
-    if m == "get" || m == "length" || m == "is_empty" || m == "copy" ||
-    m == "join" || m == "new" || m == "with_capacity" || m == "make" || m == "from_array" ||
-    m == "to_array" || m == "to_imm" {
-      return
-    }
+  if ns == "Array" || ns == "FixedArray" || ns == "ImmArray" {
+    if ba_in("get|length|is_empty|copy|join|new|with_capacity|make|from_array|to_array|to_imm|", m) { return }
     if m == "contains" || m == "index_of" {
       match borrow_oi_elem_ty(a0) {
-        Some(t) => if qbe_ty_has_param(t) || qbe_ty_has_custom_eq_fast(g, t, 0) { borrow_oi_add(out, BORROW_OI_TOP) }
-        None => borrow_oi_add(out, BORROW_OI_TOP)
+        Some(t) if !qbe_ty_has_param(t) && !qbe_ty_has_custom_eq_fast(g, t, 0) => ()
+        _ => borrow_oi_add(out, BORROW_OI_TOP)
       }
       return
     }
-    let is_fresh_a0 = args.length() > 0 && (match (fresh_arrs, args[0]) {
-      (Some(fm), LVar(v, _)) => fm.contains(v)
-      _ => false
-    })
-    if m == "push" || m == "insert" || m == "extend" || m == "swap" || m == "reverse" || m == "sort" {
-      if is_fresh_a0 { return }
-      borrow_oi_add(out, "G:" + e)
+    let e = match borrow_oi_elem_ty(a0) { Some(t) => borrow_oi_tn(g, t); None => "*" }
+    let is_fresh_a0 = args.length() > 0 && (match (fresh_arrs, args[0]) { (Some(fm), LVar(v, _)) => fm.contains(v); _ => false })
+    if ba_in("push|insert|extend|swap|reverse|sort|", m) {
+      if !is_fresh_a0 { borrow_oi_add(out, "G:" + e) }
       return
     }
-    if m == "set" || m == "pop" || m == "remove" || m == "clear" || m == "truncate" || (m == "fill" && starts_with_str(b, "Pion.FixedArray.")) {
-      if is_fresh_a0 { return }
-      borrow_oi_add(out, "A:" + e)
-      borrow_oi_add(out, "G:" + e)
+    if ba_in("set|pop|remove|clear|truncate|", m) || (m == "fill" && ns == "FixedArray") {
+      if !is_fresh_a0 { borrow_oi_add(out, "A:" + e); borrow_oi_add(out, "G:" + e) }
       return
     }
     if m == "blit_to" {
       let d = if args.length() > 1 {
-        match borrow_oi_elem_ty(l_expr_ty(args[1])) {
-          Some(t) => borrow_oi_tn(g, t)
-          None => "*"
-        }
-      } else {
-        "*"
-      }
+        match borrow_oi_elem_ty(l_expr_ty(args[1])) { Some(t) => borrow_oi_tn(g, t); None => "*" }
+      } else { "*" }
       borrow_oi_add(out, "A:" + d)
       return
     }
     borrow_oi_add(out, BORROW_OI_TOP)
     return
   }
-  if starts_with_str(b, "Pion.Map.") {
-    if m == "length" || m == "is_empty" || m == "new" || m == "keys" || m == "copy" {
-      return
-    }
-    if m == "clear" {
-      borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0))
-      return
-    }
-    let key_safe = match a0 {
-      TMap(k, _) => !qbe_ty_has_param(k) && !qbe_ty_has_custom_eq_fast(g, k, 0)
-      _ => false
-    }
-    if !key_safe {
-      borrow_oi_add(out, BORROW_OI_TOP)
-      return
-    }
-    if m == "get" || m == "contains" {
-      return
-    }
-    if m == "set" || m == "remove" {
-      borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0))
-      return
-    }
+  if ns == "Map" {
+    if ba_in("length|is_empty|new|keys|copy|", m) { return }
+    if m == "clear" { borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0)); return }
+    let key_safe = match a0 { TMap(k, _) => !qbe_ty_has_param(k) && !qbe_ty_has_custom_eq_fast(g, k, 0); _ => false }
+    if !key_safe { borrow_oi_add(out, BORROW_OI_TOP); return }
+    if m == "get" || m == "contains" { return }
+    if m == "set" || m == "remove" { borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0)); return }
     borrow_oi_add(out, BORROW_OI_TOP)
     return
   }
-  if starts_with_str(b, "Pion.Option.") {
-    if m == "is_some" || m == "is_none" || m == "unwrap" || m == "unwrap_or" {
-      return
-    }
-    borrow_oi_add(out, BORROW_OI_TOP)
+  if ns == "Option" {
+    if !ba_in("is_some|is_none|unwrap|unwrap_or|", m) { borrow_oi_add(out, BORROW_OI_TOP) }
     return
   }
-  if starts_with_str(b, "Pion.Res.") {
-    if m == "is_ok" || m == "is_err" || m == "unwrap" || m == "unwrap_or" {
-      return
-    }
-    borrow_oi_add(out, BORROW_OI_TOP)
+  if ns == "Res" {
+    if !ba_in("is_ok|is_err|unwrap|unwrap_or|", m) { borrow_oi_add(out, BORROW_OI_TOP) }
     return
   }
-  if bo_non_container_builtin(b) || starts_with_str(b, "Pion.Bench.") || b == "Pion.BlackBox" ||
-    b == "Pion.DebugAssert" || b == "Pion.Panic" || b == "Pion.PhysicalEqual" || b == "Pion.Sha256Hex" {
+  if bo_non_container_builtin(b) || ns == "Bench" ||
+    (ns == "" && ba_in("BlackBox|DebugAssert|Panic|Sha256Hex|", m)) {
     return
   }
   borrow_oi_add(out, BORROW_OI_TOP)
@@ -861,225 +713,156 @@ struct BorrowOiScanCtx {
 }
 
 ///|
-fn borrow_oi_clos_bad(name : String, out : Map[String, LBlock], bad : Map[String, Bool]) -> Unit {
+struct BorrowOiClosCtx {
+  out : Map[String, LBlock]
+  bad : Map[String, Bool]
+  truncated : Array[Bool]
+}
+
+///|
+fn borrow_oi_clos_bad(ctx : BorrowOiClosCtx, name : String) -> Unit {
   if name.length() > 0 {
-    bad.set(name, true)
-    out.remove(name)
+    ctx.bad.set(name, true)
+    ctx.out.remove(name)
   }
 }
 
 ///|
-fn borrow_oi_collect_local_clos_expr(
-  e : LExpr,
-  out : Map[String, LBlock],
-  bad : Map[String, Bool],
-  truncated : Array[Bool],
-  bdepth : Int,
-  edepth : Int,
-) -> Unit {
-  if truncated[0] {
-    return
-  }
-  if edepth > 24 {
-    truncated[0] = true
-    return
-  }
+fn borrow_oi_collect_local_clos_expr(ctx : BorrowOiClosCtx, e : LExpr, bdepth : Int, edepth : Int) -> Unit {
+  if ctx.truncated[0] { return }
+  if edepth > 24 { ctx.truncated[0] = true; return }
+  let ed = edepth + 1
   match e {
     LClosure(ps, _, _, cb, _, _) => {
-      for p in ps {
-        borrow_oi_clos_bad(p.0, out, bad)
-      }
-      borrow_oi_collect_local_clos_block(cb, out, bad, truncated, bdepth + 1)
+      for p in ps { borrow_oi_clos_bad(ctx, p.0) }
+      borrow_oi_collect_local_clos_block(ctx, cb, bdepth + 1)
     }
     LIte(c, t, el, _) => {
-      borrow_oi_collect_local_clos_expr(c, out, bad, truncated, bdepth, edepth + 1)
-      borrow_oi_collect_local_clos_expr(t, out, bad, truncated, bdepth, edepth + 1)
-      borrow_oi_collect_local_clos_expr(el, out, bad, truncated, bdepth, edepth + 1)
+      borrow_oi_collect_local_clos_expr(ctx, c, bdepth, ed)
+      borrow_oi_collect_local_clos_expr(ctx, t, bdepth, ed)
+      borrow_oi_collect_local_clos_expr(ctx, el, bdepth, ed)
     }
     LStruct(_, es, _) | LCtor(_, _, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
-      for x in es {
-        borrow_oi_collect_local_clos_expr(x, out, bad, truncated, bdepth, edepth + 1)
-      }
+      for x in es { borrow_oi_collect_local_clos_expr(ctx, x, bdepth, ed) }
     }
     LField(x, _, _, _) | LTupleGet(x, _, _) | LUn(_, x, _) =>
-      borrow_oi_collect_local_clos_expr(x, out, bad, truncated, bdepth, edepth + 1)
+      borrow_oi_collect_local_clos_expr(ctx, x, bdepth, ed)
     LBin(_, l, r, _) => {
-      borrow_oi_collect_local_clos_expr(l, out, bad, truncated, bdepth, edepth + 1)
-      borrow_oi_collect_local_clos_expr(r, out, bad, truncated, bdepth, edepth + 1)
+      borrow_oi_collect_local_clos_expr(ctx, l, bdepth, ed)
+      borrow_oi_collect_local_clos_expr(ctx, r, bdepth, ed)
     }
     LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
   }
 }
 
 ///|
-fn borrow_oi_collect_local_clos_block(
-  blk : LBlock,
-  out : Map[String, LBlock],
-  bad : Map[String, Bool],
-  truncated : Array[Bool],
-  depth : Int,
-) -> Unit {
-  if truncated[0] {
-    return
-  }
-  if depth > 12 {
-    truncated[0] = true
-    return
-  }
+fn borrow_oi_collect_local_clos_block(ctx : BorrowOiClosCtx, blk : LBlock, depth : Int) -> Unit {
+  if ctx.truncated[0] { return }
+  if depth > 12 { ctx.truncated[0] = true; return }
+  let bd = depth + 1
   for s in blk.stmts {
-    if truncated[0] {
-      return
-    }
+    if ctx.truncated[0] { return }
     match s {
       LSLet(v, _, LClosure(ps, _, _, cb, _, _)) => {
-        if v.length() > 0 && !bad.contains(v) && !out.contains(v) {
-          out.set(v, cb)
-        } else {
-          borrow_oi_clos_bad(v, out, bad)
-        }
-        for p in ps {
-          borrow_oi_clos_bad(p.0, out, bad)
-        }
-        borrow_oi_collect_local_clos_block(cb, out, bad, truncated, depth + 1)
+        if v.length() > 0 && !ctx.bad.contains(v) && !ctx.out.contains(v) { ctx.out.set(v, cb) }
+        else { borrow_oi_clos_bad(ctx, v) }
+        for p in ps { borrow_oi_clos_bad(ctx, p.0) }
+        borrow_oi_collect_local_clos_block(ctx, cb, bd)
       }
       LSLet(v, _, e) | LSAssign(v, e) => {
-        borrow_oi_clos_bad(v, out, bad)
-        borrow_oi_collect_local_clos_expr(e, out, bad, truncated, depth, 0)
+        borrow_oi_clos_bad(ctx, v)
+        borrow_oi_collect_local_clos_expr(ctx, e, depth, 0)
       }
       LSLetTuple(vs, _, e) => {
-        for v in vs {
-          borrow_oi_clos_bad(v, out, bad)
-        }
-        borrow_oi_collect_local_clos_expr(e, out, bad, truncated, depth, 0)
+        for v in vs { borrow_oi_clos_bad(ctx, v) }
+        borrow_oi_collect_local_clos_expr(ctx, e, depth, 0)
       }
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
-        borrow_oi_clos_bad(dest, out, bad)
-        for m in mut_outs {
-          borrow_oi_clos_bad(m, out, bad)
-        }
-        match callee {
-          CClosure(ce) => borrow_oi_collect_local_clos_expr(ce, out, bad, truncated, depth, 0)
-          _ => ()
-        }
-        for a in args {
-          match a {
-            AVal(x) | AMut(x) => borrow_oi_collect_local_clos_expr(x, out, bad, truncated, depth, 0)
-          }
-        }
+        borrow_oi_clos_bad(ctx, dest)
+        for m in mut_outs { borrow_oi_clos_bad(ctx, m) }
+        match callee { CClosure(ce) => borrow_oi_collect_local_clos_expr(ctx, ce, depth, 0); _ => () }
+        for a in args { borrow_oi_collect_local_clos_expr(ctx, pir_arg_expr(a), depth, 0) }
       }
       LSIf(c, tb, eb, dest, _) => {
-        borrow_oi_clos_bad(dest, out, bad)
-        borrow_oi_collect_local_clos_expr(c, out, bad, truncated, depth, 0)
-        borrow_oi_collect_local_clos_block(tb, out, bad, truncated, depth + 1)
-        borrow_oi_collect_local_clos_block(eb, out, bad, truncated, depth + 1)
+        borrow_oi_clos_bad(ctx, dest)
+        borrow_oi_collect_local_clos_expr(ctx, c, depth, 0)
+        borrow_oi_collect_local_clos_block(ctx, tb, bd)
+        borrow_oi_collect_local_clos_block(ctx, eb, bd)
       }
       LSMatch(sc, _, arms, dest, _) => {
-        borrow_oi_clos_bad(dest, out, bad)
-        borrow_oi_collect_local_clos_expr(sc, out, bad, truncated, depth, 0)
+        borrow_oi_clos_bad(ctx, dest)
+        borrow_oi_collect_local_clos_expr(ctx, sc, depth, 0)
         for a in arms {
           let pvs : Array[String] = []
           pir_collect_pat_vars(a.pat, pvs)
-          for pv in pvs {
-            borrow_oi_clos_bad(pv, out, bad)
-          }
-          borrow_oi_collect_local_clos_block(a.body, out, bad, truncated, depth + 1)
+          for pv in pvs { borrow_oi_clos_bad(ctx, pv) }
+          borrow_oi_collect_local_clos_block(ctx, a.body, bd)
         }
       }
-      LSLoop(b) => borrow_oi_collect_local_clos_block(b, out, bad, truncated, depth + 1)
+      LSLoop(b) => borrow_oi_collect_local_clos_block(ctx, b, bd)
       LSAssert(e, _, _) | LSReturn(e) | LSSetField(_, _, _, _, e) =>
-        borrow_oi_collect_local_clos_expr(e, out, bad, truncated, depth, 0)
+        borrow_oi_collect_local_clos_expr(ctx, e, depth, 0)
       LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
   }
-  match blk.tail {
-    Some(te) => borrow_oi_collect_local_clos_expr(te, out, bad, truncated, depth, 0)
-    None => ()
-  }
+  match blk.tail { Some(te) => borrow_oi_collect_local_clos_expr(ctx, te, depth, 0); None => () }
 }
 
 ///|
 /// Collects function-unique immutable local closure bindings (`let f = fn(...) { ... }`).
 /// Fails closed (`None`) if traversal exceeds depth 12 or finds no unique bindings.
 fn borrow_oi_local_clos(lfn : LFnDef) -> Option[Map[String, LBlock]] {
-  let out : Map[String, LBlock] = Map([])
-  let bad : Map[String, Bool] = Map([])
-  let truncated : Array[Bool] = [false]
-  for p in lfn.params {
-    bad.set(p.name, true)
-  }
-  borrow_oi_collect_local_clos_block(lfn.body, out, bad, truncated, 0)
-  if truncated[0] || out.length() == 0 { None } else { Some(out) }
+  let ctx = BorrowOiClosCtx::{ out: Map([]), bad: Map([]), truncated: [false] }
+  for p in lfn.params { ctx.bad.set(p.name, true) }
+  borrow_oi_collect_local_clos_block(ctx, lfn.body, 0)
+  if ctx.truncated[0] || ctx.out.length() == 0 { None } else { Some(ctx.out) }
+}
+
+///|
+fn borrow_oi_fail_top(out : Array[String], ctx : BorrowOiScanCtx) -> Unit {
+  borrow_oi_set_top(out)
+  match ctx.callees { Some(cs) => cs.clear(); None => () }
 }
 
 ///|
 fn borrow_oi_stmt_eff(
-  g : QbeGen,
-  lg : LG,
-  s : LStmt,
-  out : Array[String],
-  ctx : BorrowOiScanCtx,
-  depth : Int,
+  g : QbeGen, lg : LG, s : LStmt, out : Array[String], ctx : BorrowOiScanCtx, depth : Int,
 ) -> Unit {
-  if borrow_oi_is_top(out) {
-    return
-  }
+  if borrow_oi_is_top(out) { return }
   if depth > BORROW_OI_MAX_SUMMARY_DEPTH || ctx.budget[0] <= 0 {
-    borrow_oi_set_top(out)
-    match ctx.callees {
-      Some(cs) => cs.clear()
-      None => ()
-    }
+    borrow_oi_fail_top(out, ctx)
     return
   }
   ctx.budget[0] = ctx.budget[0] - 1
   let want_local = ctx.callees is None
+  let d = depth + 1
   match s {
     LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssert(e, _, _) | LSReturn(e) => borrow_oi_expr_eff(g, e, out)
     LSAssign(x, e) => {
-      if want_local {
-        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + x)
-      }
+      if want_local { borrow_oi_add_seen(out, ctx.eff_seen, "R:" + x) }
       borrow_oi_expr_eff(g, e, out)
     }
     LSSetField(root, _, path, tys, e) => {
       if path.length() == 0 || tys.length() == 0 {
-        if want_local {
-          borrow_oi_add_seen(out, ctx.eff_seen, "R:" + root)
-        }
+        if want_local { borrow_oi_add_seen(out, ctx.eff_seen, "R:" + root) }
       } else {
         let tn = borrow_oi_tn(g, tys[tys.length() - 1])
-        if tn == "*" {
-          borrow_oi_set_top(out)
-        } else {
-          borrow_oi_add_seen(out, ctx.eff_seen, "F:" + tn + "." + path[path.length() - 1])
-        }
+        if tn == "*" { borrow_oi_set_top(out) }
+        else { borrow_oi_add_seen(out, ctx.eff_seen, "F:" + tn + "." + path[path.length() - 1]) }
       }
       borrow_oi_expr_eff(g, e, out)
     }
     LSCall(dest, _, callee, args, mut_outs, is_assign, _) => {
-      if want_local && is_assign && dest.length() > 0 {
-        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
-      }
       if want_local {
-        for m in mut_outs {
-          if m.length() > 0 {
-            borrow_oi_add_seen(out, ctx.eff_seen, "R:" + m)
-          }
-        }
+        if is_assign && dest.length() > 0 { borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest) }
+        for m in mut_outs { if m.length() > 0 { borrow_oi_add_seen(out, ctx.eff_seen, "R:" + m) } }
       }
       let plain : Array[LExpr] = []
       for a in args {
-        match a {
-          AVal(x) => {
-            plain.push(x)
-            borrow_oi_expr_eff(g, x, out)
-          }
-          AMut(x) => {
-            plain.push(x)
-            borrow_oi_place_field(g, x, out, want_local)
-            borrow_oi_expr_eff(g, x, out)
-          }
-        }
+        let x = pir_arg_expr(a)
+        plain.push(x)
+        if a is AMut(_) { borrow_oi_place_field(g, x, out, want_local) }
+        borrow_oi_expr_eff(g, x, out)
       }
       match callee {
         CBuiltin(b) => borrow_oi_builtin_eff(g, b, plain, out, ctx.fresh_arrs)
@@ -1089,36 +872,23 @@ fn borrow_oi_stmt_eff(
         } else {
           match (ctx.callees, ctx.callee_seen) {
             (Some(cs), Some(cseen)) => {
-              let same_pkg = if ctx.allow_xpkg {
-                true
-              } else {
-                match pir_lookup_citem_fn(g, lg, key) {
-                  Some((cpkg, _, _, _)) => cpkg == g.tc.pkg_name
-                  None => false
-                }
-              }
-              if !ctx.allow_xpkg && !same_pkg {
-                borrow_oi_set_top(out)
-                cs.clear()
+              let same_pkg = ctx.allow_xpkg || (match pir_lookup_citem_fn(g, lg, key) {
+                Some((cpkg, _, _, _)) => cpkg == g.tc.pkg_name
+                None => false
+              })
+              if !same_pkg || (!cseen.contains(key) && cs.length() >= BORROW_OI_MAX_SUMMARY_CALLEES) {
+                borrow_oi_fail_top(out, ctx)
               } else if !cseen.contains(key) {
-                if cs.length() >= BORROW_OI_MAX_SUMMARY_CALLEES {
-                  borrow_oi_set_top(out)
-                  cs.clear()
-                } else {
-                  cseen.set(key, true)
-                  cs.push(key)
-                }
+                cseen.set(key, true)
+                cs.push(key)
               }
             }
             _ =>
               match pir_lookup_citem_fn(g, lg, key) {
                 Some((cpkg, item, ctc, cfi)) =>
                   if cpkg != g.tc.pkg_name {
-                    if cfi.decl.type_bounds.length() != 0 {
-                      borrow_oi_set_top(out)
-                    } else {
-                      borrow_oi_union_seen(out, ctx.eff_seen, borrow_oi_xpkg_eff(ctc, item))
-                    }
+                    if cfi.decl.type_bounds.length() != 0 { borrow_oi_set_top(out) }
+                    else { borrow_oi_union_seen(out, ctx.eff_seen, borrow_oi_xpkg_eff(ctc, item)) }
                   } else {
                     borrow_oi_union_seen(out, ctx.eff_seen, borrow_oi_rel(g, lg, key))
                   }
@@ -1130,25 +900,13 @@ fn borrow_oi_stmt_eff(
           borrow_oi_expr_eff(g, ce, out)
           let cbody = match ce {
             LClosure(_, _, _, cb, _, _) => Some(cb)
-            LVar(vn, _) =>
-              match ctx.local_clos {
-                Some(m) => m.get(vn)
-                None => None
-              }
+            LVar(vn, _) => match ctx.local_clos { Some(m) => m.get(vn); None => None }
             _ => None
           }
           match cbody {
             Some(cb) => {
-              let cctx = BorrowOiScanCtx::{
-                callees: ctx.callees,
-                callee_seen: ctx.callee_seen,
-                eff_seen: ctx.eff_seen,
-                budget: ctx.budget,
-                fresh_arrs: None,
-                allow_xpkg: ctx.allow_xpkg,
-                local_clos: ctx.local_clos,
-              }
-              borrow_oi_block_eff(g, lg, cb, out, cctx, depth + 1)
+              let cctx = BorrowOiScanCtx::{ ..ctx, fresh_arrs: None }
+              borrow_oi_block_eff(g, lg, cb, out, cctx, d)
             }
             None => borrow_oi_set_top(out)
           }
@@ -1157,55 +915,32 @@ fn borrow_oi_stmt_eff(
       }
     }
     LSIf(c, tb, eb, dest, _) => {
-      if want_local && dest.length() > 0 {
-        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
-      }
+      if want_local && dest.length() > 0 { borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest) }
       borrow_oi_expr_eff(g, c, out)
-      borrow_oi_block_eff(g, lg, tb, out, ctx, depth + 1)
-      borrow_oi_block_eff(g, lg, eb, out, ctx, depth + 1)
+      borrow_oi_block_eff(g, lg, tb, out, ctx, d)
+      borrow_oi_block_eff(g, lg, eb, out, ctx, d)
     }
     LSMatch(sc, _, arms, dest, _) => {
-      if want_local && dest.length() > 0 {
-        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
-      }
+      if want_local && dest.length() > 0 { borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest) }
       borrow_oi_expr_eff(g, sc, out)
-      for a in arms {
-        borrow_oi_block_eff(g, lg, a.body, out, ctx, depth + 1)
-      }
+      for a in arms { borrow_oi_block_eff(g, lg, a.body, out, ctx, d) }
     }
-    LSLoop(body) => borrow_oi_block_eff(g, lg, body, out, ctx, depth + 1)
+    LSLoop(body) => borrow_oi_block_eff(g, lg, body, out, ctx, d)
     LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
   }
 }
 
 ///|
 fn borrow_oi_block_eff(
-  g : QbeGen,
-  lg : LG,
-  blk : LBlock,
-  out : Array[String],
-  ctx : BorrowOiScanCtx,
-  depth : Int,
+  g : QbeGen, lg : LG, blk : LBlock, out : Array[String], ctx : BorrowOiScanCtx, depth : Int,
 ) -> Unit {
-  if depth > BORROW_OI_MAX_SUMMARY_DEPTH {
-    borrow_oi_set_top(out)
-    match ctx.callees {
-      Some(cs) => cs.clear()
-      None => ()
-    }
-    return
-  }
+  if depth > BORROW_OI_MAX_SUMMARY_DEPTH { borrow_oi_fail_top(out, ctx); return }
   for s in blk.stmts {
-    if borrow_oi_is_top(out) {
-      return
-    }
+    if borrow_oi_is_top(out) { return }
     borrow_oi_stmt_eff(g, lg, s, out, ctx, depth)
   }
   if !borrow_oi_is_top(out) {
-    match blk.tail {
-      Some(t) => borrow_oi_expr_eff(g, t, out)
-      None => ()
-    }
+    match blk.tail { Some(t) => borrow_oi_expr_eff(g, t, out); None => () }
   }
 }
 
@@ -1487,17 +1222,10 @@ pub fn borrow_oi_xpkg_eff(ctc : TypeChecker, item : String) -> Array[String] {
         borrow_oi_add(out, "A:*")
         borrow_oi_add(out, "G:*")
       }
-      let mut i = 0
-      while i < eff.written_fields.length() {
-        let f = eff.written_fields[i]
-        if f.length() == 0 || f == "*" {
-          return [BORROW_OI_TOP]
-        }
+      for f in eff.written_fields {
+        if f.length() == 0 || f == "*" { return [BORROW_OI_TOP] }
         borrow_oi_add(out, "F:*." + f)
-        if borrow_oi_is_top(out) {
-          return out
-        }
-        i = i + 1
+        if borrow_oi_is_top(out) { return out }
       }
       out
     }
@@ -1581,27 +1309,15 @@ fn borrow_oi_is_real_var(pe : PirEmit, v : String) -> Bool {
 
 ///|
 fn borrow_oi_def_map(stmts : Array[LStmt], def_cache : Array[Map[String, Int]]) -> Map[String, Int] {
-  if def_cache.length() > 0 {
-    return def_cache[0]
-  }
+  if def_cache.length() > 0 { return def_cache[0] }
   let m : Map[String, Int] = Map([])
-  let mut k = 0
-  while k < stmts.length() {
-    match stmts[k] {
+  for k, s in stmts {
+    match s {
       LSLet(x, _, _) | LSCall(x, _, _, _, _, _, _) | LSIf(_, _, _, x, _) | LSMatch(_, _, _, x, _) =>
-      if x.length() > 0 && !m.contains(x) {
-        m.set(x, k)
-      }
-      LSLetTuple(xs, _, _) => {
-        for x in xs {
-          if x.length() > 0 && !m.contains(x) {
-            m.set(x, k)
-          }
-        }
-      }
+        if x.length() > 0 && !m.contains(x) { m.set(x, k) }
+      LSLetTuple(xs, _, _) => { for x in xs { if x.length() > 0 && !m.contains(x) { m.set(x, k) } } }
       _ => ()
     }
-    k = k + 1
   }
   def_cache.push(m)
   m
@@ -1819,27 +1535,16 @@ fn borrow_oi_ptr_region(
   } else {
     ""
   }
-  if array_element {
-    let e = borrow_oi_tn(g, ety)
-    if e == "*" {
-      if fresh_arr_name.length() > 0 {
-        return if bo_fresh_arr_stmts_ok(g, pe.lg, stmts, i + 1, to_excl, ttail, fresh_arr_name, "*", t, [], [BORROW_OI_MAX_TU_NODES]) { j } else { -1 }
-      }
-      return -1
-    }
-    borrow_oi_add(kill, "A:" + e)
-  }
-  if borrow_oi_is_top(kill) {
-    return -1
-  }
   let mut hit = false
+  let mut et = "*"
+  if array_element {
+    et = borrow_oi_tn(g, ety)
+    if et == "*" { hit = true } else { borrow_oi_add(kill, "A:" + et) }
+  }
+  if !hit && borrow_oi_is_top(kill) { return -1 }
   let mut k = i + 1
-  while k < to_excl {
-    let eff = borrow_oi_stmt_eff_cached(g, pe.lg, stmts, k, eff_cache)
-    if borrow_oi_set_hits(eff, kill) {
-      hit = true
-      break
-    }
+  while !hit && k < to_excl {
+    if borrow_oi_set_hits(borrow_oi_stmt_eff_cached(g, pe.lg, stmts, k, eff_cache), kill) { hit = true }
     k = k + 1
   }
   if !hit {
@@ -1847,20 +1552,15 @@ fn borrow_oi_ptr_region(
       Some(te) => {
         let eff : Array[String] = []
         borrow_oi_expr_eff(g, te, eff)
-        if borrow_oi_set_hits(eff, kill) {
-          hit = true
-        }
+        if borrow_oi_set_hits(eff, kill) { hit = true }
       }
       None => ()
     }
   }
-  if hit {
-    if fresh_arr_name.length() > 0 {
-      return if bo_fresh_arr_stmts_ok(g, pe.lg, stmts, i + 1, to_excl, ttail, fresh_arr_name, borrow_oi_tn(g, ety), t, [], [BORROW_OI_MAX_TU_NODES]) { j } else { -1 }
-    }
-    return -1
-  }
-  j
+  if !hit { return j }
+  if fresh_arr_name.length() > 0 &&
+    bo_fresh_arr_stmts_ok(g, pe.lg, stmts, i + 1, to_excl, ttail, fresh_arr_name, et, t, [], [BORROW_OI_MAX_TU_NODES]) { j }
+  else { -1 }
 }
 
 // ---------------------------------------------------------------------------
@@ -2116,11 +1816,19 @@ fn bo_mut_args_plain_locals(pe : PirEmit, args : Array[LArg], ae : LExpr) -> Boo
 /// builtins), or `None` when any is unknown (`!T`): same-package summaries via
 /// `borrow_oi_rel`, cross-package via trusted `@pir-v1` facts
 /// (`borrow_oi_xpkg_eff`), fail-closed otherwise.
+fn bo_args_eff_finish(g : QbeGen, args : Array[LArg], i : Int, out : Array[String]) -> Option[Array[String]] {
+  let mut j = i
+  while j < args.length() {
+    borrow_oi_expr_eff(g, pir_arg_expr(args[j]), out)
+    j = j + 1
+  }
+  if borrow_oi_is_top(out) { None } else { Some(out) }
+}
+
+///|
 fn bo_direct_call_eff(pe : PirEmit, key : String, args : Array[LArg], i : Int) -> Option[Array[String]] {
   let g = pe.g
-  if starts_with_str(key, "ext:") {
-    return None
-  }
+  if starts_with_str(key, "ext:") { return None }
   let out = match pir_lookup_citem_fn(g, pe.lg, key) {
     Some((cpkg, item, ctc, cfi)) =>
       if cpkg != g.tc.pkg_name {
@@ -2131,14 +1839,7 @@ fn bo_direct_call_eff(pe : PirEmit, key : String, args : Array[LArg], i : Int) -
       }
     None => return None
   }
-  let mut j = i
-  while j < args.length() {
-    match args[j] {
-      AVal(x) | AMut(x) => borrow_oi_expr_eff(g, x, out)
-    }
-    j = j + 1
-  }
-  if borrow_oi_is_top(out) { None } else { Some(out) }
+  bo_args_eff_finish(g, args, i, out)
 }
 
 ///|
@@ -2153,19 +1854,11 @@ fn bo_builtin_call_eff(pe : PirEmit, bname : String, args : Array[LArg], i : Int
   let g = pe.g
   let arg_exprs : Array[LExpr] = []
   for a in args {
-    match a {
-      AVal(x) => arg_exprs.push(x)
-      AMut(_) => return None
-    }
+    match a { AVal(x) => arg_exprs.push(x); AMut(_) => return None }
   }
   let out : Array[String] = []
   borrow_oi_builtin_eff(g, bname, arg_exprs, out, None)
-  let mut j = i
-  while j < arg_exprs.length() {
-    borrow_oi_expr_eff(g, arg_exprs[j], out)
-    j = j + 1
-  }
-  if borrow_oi_is_top(out) { None } else { Some(out) }
+  bo_args_eff_finish(g, args, i, out)
 }
 
 ///|
@@ -2175,17 +1868,14 @@ fn bo_builtin_call_eff(pe : PirEmit, bname : String, args : Array[LArg], i : Int
 /// later argument may release it (`bo_pin_field_hit`); unknown effects keep
 /// every pin.
 fn bo_emit_builtin_pinned_args(
-  pe : PirEmit,
-  bname : String,
-  args : Array[LArg],
+  pe : PirEmit, bname : String, args : Array[LArg],
 ) -> (Array[(String, Ty)], Array[String], Array[Ty], Int) {
   let call_temps : Array[(String, Ty)] = []
   let arg_vals : Array[String] = []
   let arg_tys : Array[Ty] = []
   let mut arg0_temps = 0
-  let mut i = 0
-  while i < args.length() {
-    let ae = pir_arg_expr(args[i])
+  for i, a in args {
+    let ae = pir_arg_expr(a)
     if borrow_oi_enabled() && bo_reads_mut_rc_field(pe.g, ae) {
       pe.g.pin_call_eff = bo_builtin_call_eff(pe, bname, args, i)
     }
@@ -2193,34 +1883,33 @@ fn bo_emit_builtin_pinned_args(
     arg_vals.push(av.reg)
     arg_tys.push(av.ty)
     if i == 0 { arg0_temps = call_temps.length() }
-    i = i + 1
   }
   (call_temps, arg_vals, arg_tys, arg0_temps)
+}
+
+///|
+fn bo_is_mut_struct_field(g : QbeGen, sty : Ty, f : String) -> Bool {
+  match sty {
+    TStruct(sn, _) =>
+      match pir_lookup_struct_layout(g, sn) {
+        Some(si) => { let i = l_field_index(si, f); i >= 0 && si.field_muts[i] }
+        None => false
+      }
+    _ => false
+  }
 }
 
 ///|
 /// Whether `e` reads a `mut` RC struct field (the only reads a call pins).
 fn bo_reads_mut_rc_field(g : QbeGen, e : LExpr) -> Bool {
   match e {
-    LField(x, f, TStruct(sn, _), fty) => {
-      let is_mut = match pir_lookup_struct_layout(g, sn) {
-        Some(si) => {
-          let i = l_field_index(si, f)
-          i >= 0 && si.field_muts[i]
-        }
-        None => false
-      }
-      (is_mut && pir_needs_rc(g, fty)) || bo_reads_mut_rc_field(g, x)
-    }
-    LField(x, _, _, _) | LTupleGet(x, _, _) | LUn(_, x, _) => bo_reads_mut_rc_field(g, x)
+    LField(x, f, sty, fty) =>
+      (bo_is_mut_struct_field(g, sty, f) && pir_needs_rc(g, fty)) || bo_reads_mut_rc_field(g, x)
+    LTupleGet(x, _, _) | LUn(_, x, _) => bo_reads_mut_rc_field(g, x)
     LBin(_, l, r, _) => bo_reads_mut_rc_field(g, l) || bo_reads_mut_rc_field(g, r)
     LIte(c, a, b, _) => bo_reads_mut_rc_field(g, c) || bo_reads_mut_rc_field(g, a) || bo_reads_mut_rc_field(g, b)
     LPure(_, es, _) | LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
-      for x in es {
-        if bo_reads_mut_rc_field(g, x) {
-          return true
-        }
-      }
+      for x in es { if bo_reads_mut_rc_field(g, x) { return true } }
       false
     }
     _ => false
@@ -2323,21 +2012,7 @@ fn bo_match_mut_field_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], de
       }
     _ => ()
   }
-  if pir_field_is_reboxed(g, sty, f, fty) || !pir_needs_rc(g, fty) {
-    return None
-  }
-  let is_mut = match sty {
-    TStruct(sn, _) =>
-      match pir_lookup_struct_layout(g, sn) {
-        Some(si) => {
-          let fi = l_field_index(si, f)
-          fi >= 0 && si.field_muts[fi]
-        }
-        None => false
-      }
-    _ => false
-  }
-  if !is_mut {
+  if pir_field_is_reboxed(g, sty, f, fty) || !pir_needs_rc(g, fty) || !bo_is_mut_struct_field(g, sty, f) {
     return None
   }
   let anc = pir_borrowable_let_anchor(pe, obj)?
@@ -2411,10 +2086,7 @@ fn bo_block_writes_root(blk : LBlock, r : String, fields : Bool, budget : Array[
       LSSetField(n, _, path, _, _) => n == r && (fields || path.length() == 0)
       LSLetTuple(ns, _, _) => str_arr_contains(ns, r)
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
-        let is_take = match callee {
-          CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take")
-          _ => false
-        }
+        let is_take = borrow_oi_callee_is_take(callee)
         let mut w = dest == r || str_arr_contains(mut_outs, r)
         for a in args {
           match a {
@@ -2462,35 +2134,45 @@ fn bo_cursor_child(g : QbeGen, e : LExpr, node : String, base : Ty) -> Bool {
   }
 }
 
+struct BoCursorCtx {
+  pe : PirEmit
+  cur : String
+  root : String
+  ty : Ty
+  base : Ty
+  joins : Array[String]
+  budget : Array[Int]
+}
+
 ///|
 /// Follow a single walk, with an optional projected child and an identity
 /// unwrap (Some(x) => x, other paths exit). Don't publish any borrow until
 /// *all* paths, including the rest of the enclosing block, have been checked.
-fn bo_cursor_scan(
-  pe : PirEmit, b : LBlock, cur : String, root : String, node : String, ty : Ty,
-  joins : Array[String], budget : Array[Int], start~ : Int = 0,
-) -> Bool {
+fn bo_cursor_scan(ctx : BoCursorCtx, b : LBlock, node : String, start~ : Int = 0) -> Bool {
+  let pe = ctx.pe
   let g = pe.g
-  let base = match ty { TOption(t) => t; _ => ty }
+  let cur = ctx.cur
+  let ty = ctx.ty
+  let base = ctx.base
   let mut child = ""
   let mut i = start
   while i < b.stmts.length() {
-    budget[0] = budget[0] - 1
-    if budget[0] < 0 { return false }
+    ctx.budget[0] = ctx.budget[0] - 1
+    if ctx.budget[0] < 0 { return false }
     match b.stmts[i] {
       // Only the enclosing block has a positive start. Reject nested walks
       // and all subsequent accesses, including write-only reassignments.
       LSLoop(body) if start > 0 =>
-        return bo_cursor_scan(pe, body, cur, root, node, ty, joins, budget) &&
-          !bo_block_writes_root(b, cur, true, budget, from=i + 1) &&
+        return bo_cursor_scan(ctx, body, node) &&
+          !bo_block_writes_root(b, cur, true, ctx.budget, from=i + 1) &&
           !pir_block_mentions_from(b.stmts, i + 1, b.tail, cur)
       LSAssign(d, e) if d == cur && start == 0 => {
         if !ty_exact_eq(ty, l_expr_ty(e)) { return false }
         match e {
-          LVar(v, _) if v == root || v == node => ()
+          LVar(v, _) if v == ctx.root || v == node => ()
           _ => if !bo_cursor_child(g, e, node, base) { return false }
         }
-        budget[1] = 1
+        ctx.budget[1] = 1
       }
       LSLet(d, TOption(_), e) if start == 0 && !pe.mut_vars.contains(d) && bo_cursor_child(g, e, node, base) => child = d
       LSLet(_, _, e) | LSAssign(_, e) | LSReturn(e) => if !bo_cursor_scalar(g, e) { return false }
@@ -2505,8 +2187,7 @@ fn bo_cursor_scan(
         }
       }
       LSIf(c, a, z, _, t) if start == 0 && (t is TUnit || qbe_is_prim_scalar_ty(t)) =>
-        if !bo_cursor_scalar(g, c) || !bo_cursor_scan(pe, a, cur, root, node, ty, joins, budget) ||
-          !bo_cursor_scan(pe, z, cur, root, node, ty, joins, budget) { return false }
+        if !bo_cursor_scalar(g, c) || !bo_cursor_scan(ctx, a, node) || !bo_cursor_scan(ctx, z, node) { return false }
       LSMatch(sc, TOption(inner), arms, d, t) if start == 0 && arms.length() == 2 => {
         if !ty_exact_eq(inner, base) ||
           !((sc is LVar(v, _) && (v == cur || v == child)) || bo_cursor_child(g, sc, node, base)) { return false }
@@ -2516,10 +2197,10 @@ fn bo_cursor_scan(
           match pir_opt_dispatch_of(b.stmts[i]) {
             Some((_, _, rest)) if !pe.mut_vars.contains(d) && ty_exact_eq(t, ty) && ty_exact_eq(t, inner) &&
               i + 1 < b.stmts.length() && b.stmts[i + 1] is LSAssign(dst, LVar(src, _)) && dst == cur && src == d &&
-              l_block_diverges(rest) && bo_cursor_scan(pe, rest, cur, root, node, ty, joins, budget) => {
-              joins.push(d)
+              l_block_diverges(rest) && bo_cursor_scan(ctx, rest, node) => {
+              ctx.joins.push(d)
               i = i + 1
-              budget[1] = 1
+              ctx.budget[1] = 1
             }
             _ => return false
           }
@@ -2531,7 +2212,7 @@ fn bo_cursor_scan(
               LPCtor("Option", "Some", ps) if ps.length() == 1 && ps[0] is LPWild => node
               _ => return false
             }
-            if !bo_cursor_scan(pe, arm.body, cur, root, n, ty, joins, budget) { return false }
+            if !bo_cursor_scan(ctx, arm.body, n) { return false }
           }
         }
       }
@@ -2564,11 +2245,10 @@ fn bo_mark_cursor(pe : PirEmit, ss : Array[LStmt], i : Int, tail : Option[LExpr]
   if si.field_muts.length() > BORROW_OI_MAX_REGION_STMTS { return }
   for m in si.field_muts { if m { return } }
   // The shared counter bounds all paths together. Slot 1 records a step.
-  let joins : Array[String] = []
-  let budget = [BORROW_OI_MAX_REGION_STMTS, 0]
-  if !bo_cursor_scan(pe, LBlock::{ stmts: ss, tail: tail }, cur, root, if ty is TOption(_) { "" } else { cur }, ty, joins, budget, start=i + 1) || budget[1] == 0 { return }
+  let ctx = BoCursorCtx::{ pe, cur, root, ty, base, joins: [], budget: [BORROW_OI_MAX_REGION_STMTS, 0] }
+  if !bo_cursor_scan(ctx, LBlock::{ stmts: ss, tail }, if ty is TOption(_) { "" } else { cur }, start=i + 1) || ctx.budget[1] == 0 { return }
   // The empty map is shared. Publish only after the entire proof succeeds.
   if pe.borrowed_mut_vars.length() == 0 { pe.borrowed_mut_vars = Map([]) }
   pe.borrowed_mut_vars.set(cur, true)
-  for d in joins { pe.borrowed_mut_vars.set(d, true) }
+  for d in ctx.joins { pe.borrowed_mut_vars.set(d, true) }
 }

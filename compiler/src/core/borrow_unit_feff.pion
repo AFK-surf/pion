@@ -44,29 +44,30 @@ fn unit_typed_feff_pir_is_stub_panic(lfn : LFnDef) -> Bool {
 /// Converts local PIR `borrow_oi_block_eff` outputs into a canonical `SigFnEffect`.
 /// Returns `None` for top (`!T`), unrepresentable effects (e.g. `M:*`), unknown /
 /// cross-package / generic callees, or overflowed field lists (all fail-closed).
+fn unit_typed_feff_fn_key(fd : FnDecl) -> String {
+  if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }
+}
+
+///|
+fn unit_typed_feff_file_selected(include_file : Array[Bool], i : Int) -> Bool {
+  include_file.length() == 0 || (i < include_file.length() && include_file[i])
+}
+
+///|
 fn unit_typed_feff_from_oi(
-  g : QbeGen,
-  lg : LG,
-  raw_eff : Array[String],
-  raw_callees : Array[String],
+  g : QbeGen, lg : LG, raw_eff : Array[String], raw_callees : Array[String],
 ) -> Option[SigFnEffect] {
   // Same heap-effect mapping and field cap as the cross-package summaries; an
   // opaque result (`!T`, `M:`, malformed or over 12 fields) is never trusted.
   let base = sig_feff_from_borrow_oi_heap(borrow_oi_heap_only(raw_eff))
-  if base.writes_any {
-    return None
-  }
+  if base.writes_any { return None }
   let callees : Array[String] = []
   let callee_seen : Map[String, Bool] = Map([])
-  let mut ci = 0
-  while ci < raw_callees.length() {
-    let ck = raw_callees[ci]
+  for ck in raw_callees {
     match pir_lookup_citem_fn(g, lg, ck) {
       Some((cpkg, item, _ctc, cfi)) => {
-        if cpkg != g.tc.pkg_name ||
-        cfi.decl.type_params.length() != 0 ||
-        cfi.decl.type_bounds.length() != 0 ||
-        item.length() == 0 {
+        if cpkg != g.tc.pkg_name || cfi.decl.type_params.length() != 0 ||
+          cfi.decl.type_bounds.length() != 0 || item.length() == 0 {
           return None
         }
         if !callee_seen.contains(item) {
@@ -76,87 +77,60 @@ fn unit_typed_feff_from_oi(
       }
       None => return None
     }
-    ci = ci + 1
   }
-  if callees.length() > 1 {
-    sig_sort_strs_fast(callees)
-  }
+  if callees.length() > 1 { sig_sort_strs_fast(callees) }
   Some(SigFnEffect::{ ..base, callees: callees })
 }
 
 ///|
 fn collect_file_typed_feff_lines_ctx(
-  g : QbeGen,
-  lg : LG,
-  tc : TypeChecker,
-  f : SourceFile,
-  wanted : Map[String, Bool],
+  g : QbeGen, lg : LG, tc : TypeChecker, f : SourceFile, wanted : Map[String, Bool],
 ) -> Array[String] {
-  if cas_ends_with(f.path, ".stub") || cas_ends_with(f.path, ".pionstub") {
-    return []
-  }
+  if cas_ends_with(f.path, ".stub") || cas_ends_with(f.path, ".pionstub") { return [] }
   let out : Array[String] = []
-  let mut di = 0
-  while di < f.decls.length() {
-    match f.decls[di] {
-      DFn(fd) =>
-      if wanted.contains(if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }) &&
-      fd.type_params.length() == 0 &&
-      fd.type_bounds.length() == 0 &&
-      fd.body.length() <= UNIT_TYPED_FEFF_MAX_AST_STMTS &&
-      tc_pir_checked_fn_contains(tc, fd.span) &&
-      !unit_typed_feff_ast_is_stub_panic(fd) {
-        let fkey = if fd.receiver_type.length() > 0 {
-          fd.receiver_type + "::" + fd.name
-        } else {
-          fd.name
-        }
-        match lg_find_fn(lg, tc.pkg_name, fkey) {
-          Some(fi) =>
-          if fi.decl.span.line == fd.span.line &&
-          fi.decl.span.col == fd.span.col &&
-          fi.decl.span.file == fd.span.file {
-            // Emission lowers this body again unless it finds it here.
-            let lfn_opt = if fd.body.length() <= PIR_LOWER_CACHE_MAX_AST_STMTS {
-              pir_lower_fn_cached(lg, tc, fd, fi, sig_feff_auth_key(tc, fkey))
-            } else {
-              pir_lower_fn(lg, tc, fd, fi)
-            }
-            match lfn_opt {
-              Some(lfn) =>
-              if !unit_typed_feff_pir_is_stub_panic(lfn) {
-                let raw_eff : Array[String] = []
-                let eff_seen : Map[String, Bool] = Map([])
-                let cs : Array[String] = []
-                let cseen : Map[String, Bool] = Map([])
-                let ctx = BorrowOiScanCtx::{
-                  callees: Some(cs),
-                  callee_seen: Some(cseen),
-                  eff_seen: eff_seen,
-                  budget: [BORROW_OI_MAX_SUMMARY_NODES],
-                  fresh_arrs: borrow_oi_fresh_local_arrs(lfn.body, lfn.params, g.empty_str_bool),
-                  allow_xpkg: false,
-                  local_clos: borrow_oi_local_clos(lfn),
-                }
-                borrow_oi_block_eff(g, lg, lfn.body, raw_eff, ctx, 0)
-                match unit_typed_feff_from_oi(g, lg, raw_eff, cs) {
-                  Some(eff) => out.push(format_feff_effect_line(fkey, eff))
-                  None => ()
-                }
+  for decl in f.decls {
+    match decl {
+      DFn(fd) => {
+        let fkey = unit_typed_feff_fn_key(fd)
+        if wanted.contains(fkey) && fd.type_params.length() == 0 && fd.type_bounds.length() == 0 &&
+          fd.body.length() <= UNIT_TYPED_FEFF_MAX_AST_STMTS &&
+          tc_pir_checked_fn_contains(tc, fd.span) && !unit_typed_feff_ast_is_stub_panic(fd) {
+          match lg_find_fn(lg, tc.pkg_name, fkey) {
+            Some(fi) if fi.decl.span.line == fd.span.line && fi.decl.span.col == fd.span.col &&
+              fi.decl.span.file == fd.span.file => {
+              // Emission lowers this body again unless it finds it here.
+              let lfn_opt = if fd.body.length() <= PIR_LOWER_CACHE_MAX_AST_STMTS {
+                pir_lower_fn_cached(lg, tc, fd, fi, sig_feff_auth_key(tc, fkey))
+              } else {
+                pir_lower_fn(lg, tc, fd, fi)
               }
-              None => ()
+              match lfn_opt {
+                Some(lfn) if !unit_typed_feff_pir_is_stub_panic(lfn) => {
+                  let raw_eff : Array[String] = []
+                  let cs : Array[String] = []
+                  let ctx = BorrowOiScanCtx::{
+                    callees: Some(cs), callee_seen: Some(Map([])), eff_seen: Map([]),
+                    budget: [BORROW_OI_MAX_SUMMARY_NODES],
+                    fresh_arrs: borrow_oi_fresh_local_arrs(lfn.body, lfn.params, g.empty_str_bool),
+                    allow_xpkg: false, local_clos: borrow_oi_local_clos(lfn),
+                  }
+                  borrow_oi_block_eff(g, lg, lfn.body, raw_eff, ctx, 0)
+                  match unit_typed_feff_from_oi(g, lg, raw_eff, cs) {
+                    Some(eff) => out.push(format_feff_effect_line(fkey, eff))
+                    None => ()
+                  }
+                }
+                _ => ()
+              }
             }
+            _ => ()
           }
-          None => ()
         }
       }
       _ => ()
     }
-    di = di + 1
   }
-  if out.length() > 1 {
-    sig_sort_strs_fast(out)
-  }
+  if out.length() > 1 { sig_sort_strs_fast(out) }
   out
 }
 
@@ -169,30 +143,22 @@ fn collect_file_typed_feff_lines_ctx(
 /// summaries and declarations, which the declaration-environment `sigs_hash`
 /// binds, so per-file results stay cacheable under that hash.
 fn unit_typed_feff_wanted(
-  pkg : Package,
-  tc : TypeChecker,
-  old_effects : Map[String, SigFnEffect],
+  pkg : Package, tc : TypeChecker, old_effects : Map[String, SigFnEffect],
 ) -> Map[String, Bool] {
   let wanted : Map[String, Bool] = Map([])
   let cache : Map[String, Bool] = Map([])
-  let mut fi = 0
-  while fi < pkg.files.length() {
-    let f = pkg.files[fi]
-    let mut di = 0
-    while di < f.decls.length() {
-      match f.decls[di] {
-        DFn(fd) =>
-        if fd.type_params.length() == 0 && fd.type_bounds.length() == 0 {
-          let fkey = if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }
+  for f in pkg.files {
+    for decl in f.decls {
+      match decl {
+        DFn(fd) if fd.type_params.length() == 0 && fd.type_bounds.length() == 0 => {
+          let fkey = unit_typed_feff_fn_key(fd)
           if sig_feff_borrow_safe_vis(old_effects, tc, cache, fkey, 16, "", [], [0]) {
             wanted.set(fkey, true)
           }
         }
         _ => ()
       }
-      di = di + 1
     }
-    fi = fi + 1
   }
   wanted
 }
@@ -206,34 +172,26 @@ fn unit_typed_feff_wanted(
 /// `cached` are the rows recorded before, for `collect_pkg_fact_rows`.
 /// Never recurses into `pir_get_lg`.
 pub fn collect_pkg_typed_feff_per_file(
-  pkg : Package,
-  tc : TypeChecker,
-  include_file : Array[Bool],
-  old_effects : Map[String, SigFnEffect],
-  cached~ : Array[Array[String]] = [],
+  pkg : Package, tc : TypeChecker, include_file : Array[Bool],
+  old_effects : Map[String, SigFnEffect], cached~ : Array[Array[String]] = [],
 ) -> Array[Array[String]] {
   let n = pkg.files.length()
   let out : Array[Array[String]] = []
   let mut any = false
   let mut i = 0
   while i < n {
-    let want = include_file.length() == 0 || (i < include_file.length() && include_file[i])
-    if want {
-      any = true
-    }
+    if unit_typed_feff_file_selected(include_file, i) { any = true }
     out.push([])
     i = i + 1
   }
-  if !any || n < 2 {
-    return out
-  }
+  if !any || n < 2 { return out }
   let wanted = unit_typed_feff_wanted(pkg, tc, old_effects)
   if wanted.length() > 0 {
     let g = qbe_new_for_target_name(tc, false, false, false, "")
     let lg = pir_lg_new(tc, false)
     i = 0
     while i < n {
-      if include_file.length() == 0 || (i < include_file.length() && include_file[i]) {
+      if unit_typed_feff_file_selected(include_file, i) {
         out[i] = collect_file_typed_feff_lines_ctx(g, lg, tc, pkg.files[i], wanted)
       }
       i = i + 1
@@ -249,17 +207,12 @@ pub fn collect_pkg_typed_feff_per_file(
 /// With them the rows of files not selected: the answers the selected ones
 /// asked of those (`fn_facts_merge`).
 fn peff_append_fact_rows(
-  pkg : Package,
-  tc : TypeChecker,
-  include_file : Array[Bool],
-  out : Array[Array[String]],
-  cached : Array[Array[String]],
+  pkg : Package, tc : TypeChecker, include_file : Array[Bool],
+  out : Array[Array[String]], cached : Array[Array[String]],
 ) -> Unit {
   let rows = collect_pkg_fact_rows(pkg, tc, include_file, cached)
-  let mut i = 0
-  while i < rows.length() {
-    for l in rows[i] { out[i].push(l) }
-    i = i + 1
+  for i, rs in rows {
+    for l in rs { out[i].push(l) }
   }
 }
 
@@ -269,40 +222,24 @@ fn peff_append_fact_rows(
 /// `MUT_GLOBAL_MARK + name` row per mutable global the file writes, the
 /// suffix `mg_find_mut_globals` reads back from a cached `.peff`.
 fn mg_peff_append_rows(
-  pkg : Package,
-  tc : TypeChecker,
-  include_file : Array[Bool],
-  out : Array[Array[String]],
+  pkg : Package, tc : TypeChecker, include_file : Array[Bool], out : Array[Array[String]],
 ) -> Unit {
   let n = pkg.files.length()
   // These local facts also matter in files without eligible PIR functions.
   // B: a checked thread boundary. D: a declaration always in class 2.
   let boundary = Array::make(n, false)
-  for key in tc.mg_boundary_decls.keys() {
-    boundary[mg_decl_file(key)] = true
-  }
+  for key in tc.mg_boundary_decls.keys() { boundary[mg_decl_file(key)] = true }
   let mut i = 0
   while i < n {
-    if include_file.length() == 0 || (i < include_file.length() && include_file[i]) {
+    if unit_typed_feff_file_selected(include_file, i) {
       let mut declared = false
       for decl in pkg.files[i].decls {
-        match decl {
-          DConst(cd) if mg_decl_class(tc, cd.name) == 2 => {
-            declared = true
-            break
-          }
-          _ => ()
-        }
+        match decl { DConst(cd) if mg_decl_class(tc, cd.name) == 2 => { declared = true; break }; _ => () }
       }
-      if boundary[i] {
-        out[i].push(if declared { "#mg BD" } else { "#mg B" })
-      } else if declared {
-        out[i].push("#mg D")
-      }
+      if boundary[i] { out[i].push(if declared { "#mg BD" } else { "#mg B" }) }
+      else if declared { out[i].push("#mg D") }
       match tc.mg_unit_hits.get(i) {
-        Some(names) => {
-          for name in names { out[i].push(MUT_GLOBAL_MARK + name) }
-        }
+        Some(names) => { for name in names { out[i].push(MUT_GLOBAL_MARK + name) } }
         None => ()
       }
     }
@@ -376,23 +313,17 @@ pub fn merge_typed_feff_per_file(
 pub fn typed_feff_digest(per_file : Array[Array[String]]) -> String {
   let sb = StringBuilder()
   sb.write_string("tfeff1\n")
-  let mut fi = 0
-  while fi < per_file.length() {
+  for fi, lines in per_file {
     sb.write_string("u:")
     sb.write_string(fi.to_string())
     sb.write_string("\n")
-    let lines = per_file[fi]
-    let mut li = 0
-    while li < lines.length() {
-      let line = lines[li]
-      // Keep private writes bound to their file, excluding diagnostic bits.
+    // Keep private writes bound to their file, excluding diagnostic bits.
+    for line in lines {
       if !starts_with_str(line, "#mg ") && !peff_row_is_fact(line) {
         sb.write_string(line)
         sb.write_string("\n")
       }
-      li = li + 1
     }
-    fi = fi + 1
   }
   cas_sha256_hex(sb.to_string())
 }
@@ -424,41 +355,23 @@ pub fn collect_pkg_typed_feff_map(
 /// PIR local effects (`g.unit_typed_fn_effects`). Missing entries, cycles,
 /// depth >= 16, or conflicting effects all fail-closed (`false`).
 fn unit_typed_feff_borrow_safe_vis(
-  effects : Map[String, SigFnEffect],
-  tc : TypeChecker,
-  cache : Map[String, Bool],
-  item : String,
-  req_kind : Int,
-  mut_field : String,
-  vis : Array[String],
-  st : Array[Int],
+  effects : Map[String, SigFnEffect], tc : TypeChecker, cache : Map[String, Bool],
+  item : String, req_kind : Int, mut_field : String, vis : Array[String], st : Array[Int],
 ) -> Bool {
-  if effects.length() == 0 {
-    return false
-  }
+  if effects.length() == 0 { return false }
   if vis.length() >= UNIT_TYPED_FEFF_MAX_DEPTH {
     st[0] = st[0] | 2
     return false
   }
   let base_key = "@tfeff:fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + item } else { item })
   let key = sig_feff_borrow_cache_key(base_key, req_kind, mut_field)
-  let mut vi = 0
-  while vi < vis.length() {
-    if vis[vi] == key {
-      st[0] = st[0] | 1
-      return false
-    }
-    vi = vi + 1
+  if str_arr_contains(vis, key) {
+    st[0] = st[0] | 1
+    return false
   }
-  match cache.get(key) {
-    Some(v) => return v
-    None => ()
-  }
+  match cache.get(key) { Some(v) => return v; None => () }
   match effects.get(item) {
-    None => {
-      cache.set(key, false)
-      false
-    }
+    None => { cache.set(key, false); false }
     Some(eff) => {
       let need_no_arr = (req_kind & 16) == 0
       let need_no_field = (req_kind & 4) != 0
@@ -475,15 +388,13 @@ fn unit_typed_feff_borrow_safe_vis(
       st[0] = 0
       vis.push(key)
       let mut ok = true
-      let mut ci = 0
-      while ci < eff.callees.length() {
-        if !unit_typed_feff_borrow_safe_vis(effects, tc, cache, eff.callees[ci], req_kind, mut_field, vis, st) {
+      for ck in eff.callees {
+        if !unit_typed_feff_borrow_safe_vis(effects, tc, cache, ck, req_kind, mut_field, vis, st) {
           ok = false
           break
         }
-        ci = ci + 1
       }
-      let _ = vis.pop()
+      vis.pop()
       let sub_cyc = st[0]
       if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) {
         cache.set(key, ok)
@@ -496,73 +407,37 @@ fn unit_typed_feff_borrow_safe_vis(
 
 ///|
 fn unit_typed_feff_collect_oi_dfs(
-  effects : Map[String, SigFnEffect],
-  item : String,
-  depth : Int,
-  vis : Array[String],
-  nodes : Array[Int],
-  out_mut_arr : Array[Bool],
-  out_fields : Array[String],
-  field_seen : Map[String, Bool],
-  skip_missing : Bool,
+  effects : Map[String, SigFnEffect], item : String, depth : Int, vis : Array[String],
+  nodes : Array[Int], out_mut_arr : Array[Bool], out_fields : Array[String],
+  field_seen : Map[String, Bool], skip_missing : Bool,
 ) -> Bool {
-  if depth >= UNIT_TYPED_FEFF_MAX_DEPTH || nodes[0] >= BORROW_OI_MAX_TARJAN_NODES {
+  if depth >= UNIT_TYPED_FEFF_MAX_DEPTH || nodes[0] >= BORROW_OI_MAX_TARJAN_NODES || str_arr_contains(vis, item) {
     return false
-  }
-  let mut vi = 0
-  while vi < vis.length() {
-    if vis[vi] == item {
-      return false
-    }
-    vi = vi + 1
   }
   match effects.get(item) {
     // `skip_missing`: only after `sig_feff_borrow_safe_vis` accepted the whole
     // chain, so a callee absent here is a builtin / `cpat?:` / `tl?:` it vetted.
     None => skip_missing && depth > 0
     Some(eff) => {
-      if eff.writes_any || eff.has_custom_eq_risk {
-        return false
-      }
-      if eff.mutates_any_array {
-        out_mut_arr[0] = true
-      }
-      let mut fi = 0
-      while fi < eff.written_fields.length() {
-        let fld = eff.written_fields[fi]
-        if fld.length() == 0 || fld == "*" {
-          return false
-        }
+      if eff.writes_any || eff.has_custom_eq_risk { return false }
+      if eff.mutates_any_array { out_mut_arr[0] = true }
+      for fld in eff.written_fields {
+        if fld.length() == 0 || fld == "*" { return false }
         if !field_seen.contains(fld) {
-          if out_fields.length() >= UNIT_TYPED_FEFF_MAX_FIELDS {
-            return false
-          }
+          if out_fields.length() >= UNIT_TYPED_FEFF_MAX_FIELDS { return false }
           field_seen.set(fld, true)
           out_fields.push(fld)
         }
-        fi = fi + 1
       }
       nodes[0] = nodes[0] + 1
       vis.push(item)
-      let mut ci = 0
-      while ci < eff.callees.length() {
-        if !unit_typed_feff_collect_oi_dfs(
-          effects,
-          eff.callees[ci],
-          depth + 1,
-          vis,
-          nodes,
-          out_mut_arr,
-          out_fields,
-          field_seen,
-          skip_missing,
-        ) {
-          let _ = vis.pop()
+      for ck in eff.callees {
+        if !unit_typed_feff_collect_oi_dfs(effects, ck, depth + 1, vis, nodes, out_mut_arr, out_fields, field_seen, skip_missing) {
+          vis.pop()
           return false
         }
-        ci = ci + 1
       }
-      let _ = vis.pop()
+      vis.pop()
       true
     }
   }
@@ -573,29 +448,12 @@ fn unit_typed_feff_collect_oi_dfs(
 /// Emits both `A:*` and `G:*` when array mutation occurs, `F:*.<field>` for each
 /// written field, and `[!T]` on missing entries, cycles, or budget overflow, in
 /// either the type-checked map or the syntactic `#feff` map (which only vetoes).
-fn unit_typed_feff_resolve_oi(
-  g : QbeGen,
-  item : String,
-) -> Array[String] {
-  if g.unit_typed_fn_effects.length() == 0 {
-    return [BORROW_OI_TOP]
-  }
-  let vis : Array[String] = []
-  let nodes : Array[Int] = [0]
+fn unit_typed_feff_resolve_oi(g : QbeGen, item : String) -> Array[String] {
+  if g.unit_typed_fn_effects.length() == 0 { return [BORROW_OI_TOP] }
   let out_mut_arr : Array[Bool] = [false]
   let out_fields : Array[String] = []
   let field_seen : Map[String, Bool] = Map([])
-  if !unit_typed_feff_collect_oi_dfs(
-    g.unit_typed_fn_effects,
-    item,
-    0,
-    vis,
-    nodes,
-    out_mut_arr,
-    out_fields,
-    field_seen,
-    false,
-  ) {
+  if !unit_typed_feff_collect_oi_dfs(g.unit_typed_fn_effects, item, 0, [], [0], out_mut_arr, out_fields, field_seen, false) {
     return [BORROW_OI_TOP]
   }
   // The syntactic `#feff` summary (`unit_fn_effects`) may only veto or widen:
@@ -606,33 +464,12 @@ fn unit_typed_feff_resolve_oi(
   if !sig_feff_borrow_safe_vis(g.unit_fn_effects, g.tc, Map([]), item, 16, "", [], [0]) {
     return [BORROW_OI_TOP]
   }
-  let old_vis : Array[String] = []
-  let old_nodes : Array[Int] = [0]
-  if !unit_typed_feff_collect_oi_dfs(
-    g.unit_fn_effects,
-    item,
-    0,
-    old_vis,
-    old_nodes,
-    out_mut_arr,
-    out_fields,
-    field_seen,
-    true,
-  ) {
+  if !unit_typed_feff_collect_oi_dfs(g.unit_fn_effects, item, 0, [], [0], out_mut_arr, out_fields, field_seen, true) {
     return [BORROW_OI_TOP]
   }
   let res : Array[String] = []
-  if out_mut_arr[0] {
-    res.push("A:*")
-    res.push("G:*")
-  }
-  if out_fields.length() > 1 {
-    sig_sort_strs_fast(out_fields)
-  }
-  let mut fi = 0
-  while fi < out_fields.length() {
-    res.push("F:*." + out_fields[fi])
-    fi = fi + 1
-  }
+  if out_mut_arr[0] { res.push("A:*"); res.push("G:*") }
+  if out_fields.length() > 1 { sig_sort_strs_fast(out_fields) }
+  for fld in out_fields { res.push("F:*." + fld) }
   res
 }
