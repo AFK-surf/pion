@@ -3147,19 +3147,43 @@ fn pir_emit_expr_moving(pe : PirEmit, e : LExpr, min_depth : Int, moved : Array[
           let eo = qbe_arr_new_flags_w(g, elem_ty)
           let n_elems = elems.length()
           let vals : Array[String] = []
+          let flat_fields : Array[Array[String]] = []
           let temps : Array[(String, Ty)] = []
           let transfer_owned = match flat_opt { Some(_) => false; None => pir_needs_rc(g, elem_ty) }
+          let mut has_direct = false
           let mut i = 0
           while i < n_elems {
-            if transfer_owned {
-              vals.push(qbe_coerce_val(g, pir_emit_expr_moving(pe, elems[i], min_depth, moved), elem_ty))
-            } else {
-              vals.push(pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, elems[i], temps), elem_ty, temps))
+            match flat_opt {
+              Some(ftys) => match elems[i] {
+                LStruct(_, fs, _) | LTuple(fs, _) if fs.length() == ftys.length() => {
+                  let fregs : Array[String] = []
+                  let mut fi = 0
+                  while fi < fs.length() {
+                    let fty = ftys[fi]
+                    let fv = pir_emit_expr_moving(pe, fs[fi], min_depth, moved)
+                    fregs.push(qbe_as_l(g, qval(qbe_coerce_val(g, fv, fty), fty)))
+                    fi = fi + 1
+                  }
+                  flat_fields.push(fregs)
+                  vals.push("")
+                  has_direct = true
+                }
+                _ => {
+                  flat_fields.push([])
+                  vals.push(pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, elems[i], temps), elem_ty, temps))
+                }
+              }
+              None =>
+                if transfer_owned {
+                  vals.push(qbe_coerce_val(g, pir_emit_expr_moving(pe, elems[i], min_depth, moved), elem_ty))
+                } else {
+                  vals.push(pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, elems[i], temps), elem_ty, temps))
+                }
             }
             i = i + 1
           }
           let arr = qbe_tmp(g)
-          if !qbe_try_emit_arr_lit_helper(g, arr, flat_opt, is_u8, eo, elem_ty, vals) {
+          if has_direct || !qbe_try_emit_arr_lit_helper(g, arr, flat_opt, is_u8, eo, elem_ty, vals) {
             pir_emit6(g, arr, " =l call $pion_arr_new(l ", n_elems.to_string(), ", w ", eo, ")")
             if n_elems > 0 {
               let dp_p = qbe_tmp(g); let dp = qbe_tmp(g)
@@ -3169,7 +3193,12 @@ fn pir_emit_expr_moving(pe : PirEmit, e : LExpr, min_depth : Int, moved : Array[
                 Some(ftys) => {
                   i = 0
                   while i < n_elems {
-                    qbe_emit_flat_copy_slots_rc(g, pir_off_ptr(g, dp, i * flat_stride), vals[i], ftys, true, false, "")
+                    let ep = pir_off_ptr(g, dp, i * flat_stride)
+                    if flat_fields[i].length() > 0 {
+                      pir_emit_flat_store_fields(g, ep, flat_fields[i], ftys, false)
+                    } else {
+                      qbe_emit_flat_copy_slots_rc(g, ep, vals[i], ftys, true, false, "")
+                    }
                     i = i + 1
                   }
                 }
