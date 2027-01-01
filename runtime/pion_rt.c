@@ -9030,15 +9030,41 @@ static PION_NOINLINE PION_IO_FN void pion_wfree(wchar_t *w, const wchar_t *buf) 
     if (w != buf) pion_rt_free(w);
 }
 
-/* An existing file, open to others too; INVALID_HANDLE_VALUE when it cannot be. */
-static PION_NOINLINE PION_IO_FN HANDLE pion_win_open_read(void *path_str, DWORD flags) {
+/* Open a file sharing read/write/delete so concurrent atomic renames are not
+ * blocked by sharing violations; NULL security attributes keeps it non-inheritable.
+ * `wp` must be non-NULL. */
+static PION_NOINLINE PION_IO_FN HANDLE pion_win_open_shared(
+    const wchar_t *wp, DWORD access, DWORD disp, DWORD flags) {
+    return CreateFileW(wp, access,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, disp, flags, NULL);
+}
+
+/* Shared open by UTF-8 path; mode: 0 = read existing, 1 = write truncate, 2 = append create. */
+static PION_NOINLINE PION_IO_FN HANDLE pion_win_open_path(void *path_str, int mode, DWORD flags) {
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
-    HANDLE h = wp ? CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                NULL, OPEN_EXISTING, flags, NULL)
-                  : INVALID_HANDLE_VALUE;
+    DWORD acc = GENERIC_READ, disp = OPEN_EXISTING;
+    if (mode == 1) { acc = GENERIC_WRITE; disp = CREATE_ALWAYS; }
+    else if (mode == 2) { acc = FILE_APPEND_DATA; disp = OPEN_ALWAYS; }
+    HANDLE h = wp ? pion_win_open_shared(wp, acc, disp, flags) : INVALID_HANDLE_VALUE;
     pion_wfree(wp, wb);
     return h;
+}
+
+static PION_NOINLINE PION_IO_FN int pion_win_write_close(
+    HANDLE h, const char *p, int64_t len, int do_flush) {
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int ok = 1;
+    while (len > 0) {
+        DWORD chunk = len > 0x7fffffffLL ? 0x7fffffffu : (DWORD)len, n = 0;
+        if (!WriteFile(h, p, chunk, &n, NULL) || n == 0) { ok = 0; break; }
+        p += n;
+        len -= n;
+    }
+    if (ok && do_flush) ok = FlushFileBuffers(h) != 0;
+    if (!CloseHandle(h)) ok = 0;
+    return len < 0 ? 0 : ok;
 }
 
 /* Strict NUL-terminated UTF-16 -> owned UTF-8 String; NULL on an unpaired
@@ -9057,6 +9083,9 @@ static PION_NOINLINE PION_IO_FN void *pion_wide_to_str(const wchar_t *w) {
 #endif
 
 static PION_NOINLINE PION_IO_FN void *pion_errno_str(int err);
+#ifdef _WIN32
+PION_IO_FN int32_t pion_world_fs_is_dir(void *w_ptr, void *path_str);
+#endif
 
 /* Share the EINTR retry test on POSIX. ELF/COFF also benefit from a
  * single relocation for errno and close (see pion_rt_free). Mach-O
@@ -9085,7 +9114,7 @@ static PION_NOINLINE PION_IO_FN int pion_eintr(intptr_t r) {
 #ifdef _WIN32
 /* Distinguish true ENOENT (missing leaf or missing parent directory) from
  * ENOTDIR (an ancestor component exists as a non-directory file) or EACCES/EIO
- * on a blocked ancestor lookup when CRT _wopen/_wunlink reports ENOENT. */
+ * on a blocked ancestor lookup when CreateFileW/_wunlink reports ENOENT. */
 static PION_NOINLINE PION_IO_FN int pion_win_check_enoent(const wchar_t *wp) {
     size_t n = wcslen(wp);
     wchar_t *tmp = (wchar_t *)PION_RT_MALLOC((n + 1) * sizeof(wchar_t));
@@ -9176,10 +9205,19 @@ static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
     if (wp) {
-        fd = _wopen(wp, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
-        if (fd < 0) {
-            err = errno;
-            if (strict_tri && err == ENOENT) err = pion_win_check_enoent(wp);
+        HANDLE h = pion_win_open_shared(wp, GENERIC_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+        if (h != INVALID_HANDLE_VALUE) {
+            fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+            if (fd < 0) { err = pion_errno(); CloseHandle(h); }
+        } else if (strict_tri) {
+            DWORD gle = GetLastError();
+            if (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND)
+                err = pion_win_check_enoent(wp);
+            else if (gle == ERROR_ACCESS_DENIED || gle == ERROR_SHARING_VIOLATION)
+                err = (gle == ERROR_ACCESS_DENIED && pion_world_fs_is_dir(NULL, path_str))
+                          ? EISDIR : EACCES;
+            else if (gle != ERROR_INVALID_NAME && gle != ERROR_FILENAME_EXCED_RANGE)
+                err = EIO;
         }
         pion_wfree(wp, wb);
     }
@@ -9305,17 +9343,15 @@ PION_IO_FN void *pion_world_fs_read_strict(void *w_ptr, void *path_str, int32_t 
 static PION_NOINLINE PION_IO_FN int32_t pion_write_file_raw(void *path_str, int append,
                                                 const void *data, int64_t len) {
 #ifdef _WIN32
-    wchar_t wb[PION_WBUF];
-    wchar_t *wp = pion_wpath(path_str, wb);
-    FILE *f = wp ? _wfopen(wp, append ? L"abN" : L"wbN") : NULL;
-    pion_wfree(wp, wb);
+    HANDLE h = pion_win_open_path(path_str, (append != 0) + 1, FILE_ATTRIBUTE_NORMAL);
+    return pion_win_write_close(h, (const char *)data, len, 0);
 #else
     const char *cpath = pion_path_cstr(path_str);
     FILE *f = cpath ? fopen(cpath, append ? "abe" : "wbe") : NULL;
-#endif
     if (!f) return 0;
     size_t written = len > 0 ? fwrite(data, 1, (size_t)len, f) : 0;
     return (fclose(f) == 0 && written == (size_t)len) ? 1 : 0;
+#endif
 }
 
 PION_IO_FN int32_t pion_world_fs_write(void *w_ptr, void *path_str, void *content_str) {
@@ -9585,15 +9621,48 @@ PION_IO_FN int32_t pion_world_fs_remove(void *w_ptr, void *path_str) {
 }
 
 #ifdef _WIN32
+/* FILE_RENAME_INFO with the Windows 10 1607+ `Flags` member (older MinGW-w64
+ * headers only expose `BOOLEAN ReplaceIfExists`); same layout. */
+typedef struct {
+    DWORD Flags;
+    HANDLE RootDirectory;
+    DWORD FileNameLength;
+    wchar_t FileName[1];
+} PionWinRenameEx;
+
 /* Retry transient Windows sharing/access violations on rename (e.g. AV scanners
- * briefly inspecting a newly closed temp file). Runtime file opens also pass
- * `_O_NOINHERIT` / `N`, and `pion_world_exec*` spawns restrict handle inheritance
- * via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. */
+ * briefly inspecting a newly closed temp file). On ERROR_ACCESS_DENIED, try
+ * FileRenameInfoEx with POSIX semantics immediately so open FILE_SHARE_DELETE
+ * handles keep reading the old file while `wn` switches atomically. */
 static PION_NOINLINE PION_IO_FN int pion_win_move_replace(const wchar_t *wo, const wchar_t *wn) {
     if (!wo || !wn) return 0;
     for (int tries = 0; tries < 5; tries++) {
         if (MoveFileExW(wo, wn, MOVEFILE_REPLACE_EXISTING)) return 1;
         DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+            DWORD cap = GetFullPathNameW(wn, 0, NULL, NULL);
+            PionWinRenameEx *ri = (cap && cap <= 0x3fffffffu)
+                ? (PionWinRenameEx *)PION_RT_CALLOC(1, offsetof(PionWinRenameEx, FileName) + (size_t)cap * sizeof(wchar_t))
+                : NULL;
+            if (ri) {
+                DWORD n = GetFullPathNameW(wn, cap, ri->FileName, NULL);
+                HANDLE h = (n && n < cap)
+                    ? pion_win_open_shared(wo, DELETE, OPEN_EXISTING,
+                                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                    : INVALID_HANDLE_VALUE;
+                int ok = 0;
+                if (h != INVALID_HANDLE_VALUE) {
+                    ri->Flags = 0x1u | 0x2u; /* REPLACE_IF_EXISTS | POSIX_SEMANTICS */
+                    ri->FileNameLength = (DWORD)((size_t)n * sizeof(wchar_t));
+                    ok = SetFileInformationByHandle(
+                             h, (FILE_INFO_BY_HANDLE_CLASS)22, ri,
+                             (DWORD)(offsetof(PionWinRenameEx, FileName) + ((size_t)n + 1u) * sizeof(wchar_t))) != 0;
+                    CloseHandle(h);
+                }
+                pion_rt_free(ri);
+                if (ok) return 1;
+            }
+        }
         if (tries == 4 || (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)) return 0;
         Sleep(tries ? (DWORD)(tries * 5) : 1);
     }
@@ -9716,9 +9785,7 @@ PION_IO_FN void *pion_world_fs_readlink(void *w_ptr, void *path_str, int32_t *ok
     DWORD attr = GetFileAttributesW(wp);
     if (attr == INVALID_FILE_ATTRIBUTES) { err = ENOENT; goto fail; }
     if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT)) goto fail;
-    h = CreateFileW(wp, 0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    h = pion_win_open_shared(wp, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
     if (h == INVALID_HANDLE_VALUE) { err = ENOENT; goto fail; }
     DWORD cap = 260;
     DWORD n = 0;
@@ -9833,7 +9900,7 @@ PION_IO_FN void *pion_world_fs_read_range_nofollow(void *w_ptr, void *path_str,
 #ifdef _WIN32
     /* Open the link itself (never its target), then check the opened object:
      * no TOCTOU window between the check and the read. */
-    h = pion_win_open_read(path_str, FILE_FLAG_OPEN_REPARSE_POINT);
+    h = pion_win_open_path(path_str, 0, FILE_FLAG_OPEN_REPARSE_POINT);
     if (h == INVALID_HANDLE_VALUE) goto changed;
     BY_HANDLE_FILE_INFORMATION bhfi;
     LARGE_INTEGER li_off;
@@ -9953,7 +10020,7 @@ PION_IO_FN static void pion_bytes_mmap_drop(void *payload) {
 PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
     if (ok_out) *ok_out = 0;
 #ifdef _WIN32
-    HANDLE h = pion_win_open_read(path_str, FILE_ATTRIBUTE_NORMAL);
+    HANDLE h = pion_win_open_path(path_str, 0, FILE_ATTRIBUTE_NORMAL);
     if (h == INVALID_HANDLE_VALUE) goto fail;
     LARGE_INTEGER li;
     if (GetFileType(h) != FILE_TYPE_DISK || !GetFileSizeEx(h, &li) ||
@@ -10029,15 +10096,7 @@ PION_IO_FN int32_t pion_fs_write_atomic_bytes(void *path_str, void *bytes_obj) {
     pion_rt_free(tmp);
     int ok = 0;
     if (h != INVALID_HANDLE_VALUE) {
-        ok = 1;
-        for (int64_t off = 0; ok && off < b->len; ) {
-            DWORD chunk = (b->len - off) > 0x7fffffffLL ? 0x7fffffffu : (DWORD)(b->len - off);
-            DWORD n = 0;
-            if (!WriteFile(h, b->data + off, chunk, &n, NULL) || n == 0) ok = 0;
-            off += (int64_t)n;
-        }
-        if (ok) ok = FlushFileBuffers(h) != 0;
-        ok &= CloseHandle(h) != 0;
+        ok = pion_win_write_close(h, (const char *)b->data, b->len, 1);
         if (ok) ok = pion_win_move_replace(wt, wp) != 0;
         if (!ok) DeleteFileW(wt);
     }
