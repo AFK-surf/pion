@@ -107,16 +107,23 @@ enum {
 #define MEM(x)   (Ref){RMem, x}
 #define INT(x)   (Ref){RInt, (x)&0x1fffffff}
 
+MAKESURE(ref_is_u32, sizeof(Ref) == sizeof(uint32_t));
+
+static inline uint32_t ref_bits(Ref r)
+{
+	uint32_t u;
+	memcpy(&u, &r, sizeof u);
+	return u;
+}
+
 static inline int req(Ref a, Ref b)
 {
-	return a.type == b.type && a.val == b.val;
+	return ref_bits(a) == ref_bits(b);
 }
 
 static inline int rtype(Ref r)
 {
-	if (req(r, R))
-		return -1;
-	return r.type;
+	return ref_bits(r) == 0 ? -1 : (int)r.type;
 }
 
 static inline int rsval(Ref r)
@@ -561,9 +568,12 @@ static inline Ref mkslot(int s)
 }
 void *emalloc(size_t);
 void *alloc(size_t);
+void *alloc_raw(size_t);
 void freeall(void);
 void util_reset(void);
 void *vnew(ulong, size_t, Pool);
+void *vnew_raw(ulong, size_t);
+void *fntmp_buf(void);
 void vfree(void *);
 void vgrow_slow(void *, ulong);
 static inline void

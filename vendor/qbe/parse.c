@@ -185,8 +185,9 @@ static struct {
 } tokval;
 static int lnum;
 
+typedef struct { uint32_t h; int t; } TmpH;
 static Fn *curf;
-static int *tmph;
+static TmpH *tmph;
 static int cur_tmphcap;
 static int tmph_alloc;
 static Phi **plink;
@@ -683,9 +684,12 @@ static Ref
 tmpref()
 {
 	int t;
-	uint32_t i, mask;
+	uint32_t i, mask, h = tokval.hash;
 
 	if (cur_tmphcap/2 <= curf->ntmp-Tmp0) {
+		int oldcap = cur_tmphcap;
+		TmpH *old = alloc_raw((size_t)oldcap * sizeof *old);
+		memcpy(old, tmph, (size_t)oldcap * sizeof *old);
 		cur_tmphcap *= 2;
 		if (cur_tmphcap > tmph_alloc) {
 			free(tmph);
@@ -695,24 +699,29 @@ tmpref()
 			memset(tmph, 0, (size_t)cur_tmphcap * sizeof tmph[0]);
 		}
 		mask = (uint32_t)(cur_tmphcap - 1);
-		for (t=Tmp0; t<curf->ntmp; t++) {
-			i = hash(curf->tmp[t].name) & mask;
-			for (; tmph[i]; i=(i+1) & mask)
+		for (int k=0; k<oldcap; k++) {
+			if (!old[k].t)
+				continue;
+			i = (old[k].h * 2654435761u) & mask;
+			for (; tmph[i].t; i=(i+1) & mask)
 				;
-			tmph[i] = t;
+			tmph[i] = old[k];
 		}
 	}
 	mask = (uint32_t)(cur_tmphcap - 1);
-	i = tokval.hash & mask;
-	for (; tmph[i]; i=(i+1) & mask) {
-		t = tmph[i];
-		if (strcmp(curf->tmp[t].name, tokval.str) == 0)
-			return TMP(t);
+	i = (h * 2654435761u) & mask;
+	for (; tmph[i].t; i=(i+1) & mask) {
+		if (tmph[i].h == h) {
+			t = tmph[i].t;
+			if (strcmp(curf->tmp[t].name, tokval.str) == 0)
+				return TMP(t);
+		}
 	}
 	t = curf->ntmp;
-	tmph[i] = t;
+	tmph[i].h = h;
+	tmph[i].t = t;
 	newtmp(0, Kx, curf);
-	curf->tmp[t].name = memcpy(alloc(tokval.len + 1), tokval.str, tokval.len + 1);
+	curf->tmp[t].name = memcpy(alloc_raw(tokval.len + 1), tokval.str, tokval.len + 1);
 	return TMP(t);
 }
 
@@ -891,7 +900,7 @@ findblk()
 				Blk *p = blkh[k], *nx;
 				while (p) {
 					nx = p->dlink;
-					uint32_t bh = hash(p->name) & nmask;
+					uint32_t bh = (hash(p->name) * 2654435761u) & nmask;
 					p->dlink = nb[bh];
 					nb[bh] = p;
 					p = nx;
@@ -906,7 +915,7 @@ findblk()
 				Blk *p = blkh[k], *nx, *lo = 0, *hi = 0;
 				while (p) {
 					nx = p->dlink;
-					if (hash(p->name) & (uint32_t)oldcap) {
+					if ((hash(p->name) * 2654435761u) & (uint32_t)oldcap) {
 						p->dlink = hi;
 						hi = p;
 					} else {
@@ -921,13 +930,13 @@ findblk()
 		}
 		cur_blkhcap = newcap;
 	}
-	h = tokval.hash & (uint32_t)(cur_blkhcap - 1);
+	h = (tokval.hash * 2654435761u) & (uint32_t)(cur_blkhcap - 1);
 	for (b=blkh[h]; b; b=b->dlink)
 		if (strcmp(b->name, tokval.str) == 0)
 			return b;
 	b = newblk();
 	b->id = nblk++;
-	b->name = memcpy(alloc(tokval.len + 1), tokval.str, tokval.len + 1);
+	b->name = memcpy(alloc_raw(tokval.len + 1), tokval.str, tokval.len + 1);
 	b->dlink = blkh[h];
 	blkh[h] = b;
 	return b;
@@ -1318,7 +1327,7 @@ parsefn(Lnk *lnk)
 	curf = alloc(sizeof *curf);
 	curf->ntmp = 0;
 	curf->ncon = 2;
-	curf->tmp = vnew(Tmp0 * 2, sizeof curf->tmp[0], PFn);
+	curf->tmp = fntmp_buf();
 	curf->con = vnew(curf->ncon, sizeof curf->con[0], PFn);
 	for (i=0; i<Tmp0; ++i)
 		if (T.fpr0 <= i && i < T.fpr0 + T.nfpr)

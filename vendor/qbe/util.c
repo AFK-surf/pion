@@ -32,11 +32,22 @@ struct Chunk {
 	size_t used;
 	Align data[];
 };
-static Chunk *chunks;
-static Align *cursor;
-static size_t left;
-static Chunk *free_chunks;
-static int nfree_chunks;
+typedef struct Arena Arena;
+struct Arena {
+	Chunk *chunks;
+	Align *cursor;
+	size_t left;
+	Chunk *free_chunks;
+	int nfree_chunks;
+};
+typedef struct Retired Retired;
+struct Retired {
+	Retired *next;
+	void *p;
+};
+static Arena arena[2]; /* 0: zeroed (alloc), 1: raw (alloc_raw) */
+static Tmp *fntmp_pool;
+static Retired *fntmp_old;
 
 static Bucket itbl[IMask+1]; /* string interning table */
 static int newtmp_n;
@@ -45,15 +56,22 @@ void
 util_reset(void)
 {
 	uint i, j;
+	int raw;
 	Chunk *c, *next;
 
 	freeall();
-	for (c = free_chunks; c; c = next) {
-		next = c->next;
-		free(c);
+	for (raw = 0; raw < 2; raw++) {
+		for (c = arena[raw].free_chunks; c; c = next) {
+			next = c->next;
+			free(c);
+		}
+		arena[raw].free_chunks = 0;
+		arena[raw].nfree_chunks = 0;
 	}
-	free_chunks = 0;
-	nfree_chunks = 0;
+	if (fntmp_pool) {
+		vfree(fntmp_pool);
+		fntmp_pool = 0;
+	}
 	newtmp_n = 0;
 	for (i = 0; i <= IMask; i++) {
 		if (itbl[i].nstr > 0) {
@@ -102,55 +120,85 @@ emalloc(size_t n)
 	return p;
 }
 
-void *
-alloc(size_t n)
+static void *
+alloc_refill(Arena *a, size_t units, int raw)
 {
 	Chunk *c;
-	size_t units, stdcap;
+	size_t stdcap = ChunkBytes / sizeof(Align);
+
+	if (units > stdcap) {
+		if (units > (SIZE_MAX - sizeof *c) / sizeof(Align))
+			die("alloc, size overflow");
+		if (raw) {
+			c = malloc(sizeof *c + units * sizeof(Align));
+			if (!c)
+				die("alloc, out of memory");
+		} else
+			c = emalloc(sizeof *c + units * sizeof(Align));
+		c->cap = units;
+		c->used = units;
+		if (a->chunks) {
+			c->next = a->chunks->next;
+			a->chunks->next = c;
+		} else {
+			c->next = 0;
+			a->chunks = c;
+			a->cursor = c->data + units;
+			a->left = 0;
+		}
+		return c->data;
+	}
+	if (a->chunks)
+		a->chunks->used = (size_t)(a->cursor - a->chunks->data);
+	if (a->free_chunks) {
+		c = a->free_chunks;
+		a->free_chunks = c->next;
+		a->nfree_chunks--;
+	} else {
+		if (raw) {
+			c = malloc(sizeof *c + stdcap * sizeof(Align));
+			if (!c)
+				die("alloc, out of memory");
+		} else
+			c = emalloc(sizeof *c + stdcap * sizeof(Align));
+		c->cap = stdcap;
+	}
+	c->used = 0;
+	c->next = a->chunks;
+	a->chunks = c;
+	a->cursor = c->data + units;
+	a->left = stdcap - units;
+	return c->data;
+}
+
+static inline void *
+alloc_in(size_t n, int raw)
+{
+	Arena *a = &arena[raw];
+	size_t units;
 	Align *p;
 
 	if (n == 0)
 		return 0;
 	units = 1 + (n-1) / sizeof(Align);
-	if (units > left) {
-		stdcap = ChunkBytes / sizeof(Align);
-		if (units > stdcap) {
-			if (units > (SIZE_MAX - sizeof *c) / sizeof(Align))
-				die("alloc, size overflow");
-			c = emalloc(sizeof *c + units * sizeof(Align));
-			c->cap = units;
-			c->used = units;
-			if (chunks) {
-				c->next = chunks->next;
-				chunks->next = c;
-			} else {
-				c->next = 0;
-				chunks = c;
-				cursor = c->data + units;
-				left = 0;
-			}
-			return c->data;
-		}
-		if (chunks)
-			chunks->used = (size_t)(cursor - chunks->data);
-		if (free_chunks) {
-			c = free_chunks;
-			free_chunks = c->next;
-			nfree_chunks--;
-		} else {
-			c = emalloc(sizeof *c + stdcap * sizeof(Align));
-			c->cap = stdcap;
-		}
-		c->used = 0;
-		c->next = chunks;
-		chunks = c;
-		cursor = c->data;
-		left = stdcap;
-	}
-	p = cursor;
-	cursor += units;
-	left -= units;
+	if (units > a->left)
+		return alloc_refill(a, units, raw);
+	p = a->cursor;
+	a->cursor += units;
+	a->left -= units;
 	return p;
+}
+
+void *
+alloc(size_t n)
+{
+	return alloc_in(n, 0);
+}
+
+void *
+alloc_raw(size_t n)
+{
+	return alloc_in(n, 1);
 }
 
 void
@@ -158,43 +206,71 @@ freeall()
 {
 	Chunk *c, *next;
 	size_t stdcap = ChunkBytes / sizeof(Align);
+	int raw;
 
-	if (chunks)
-		chunks->used = (size_t)(cursor - chunks->data);
-	for (c = chunks; c; c = next) {
-		next = c->next;
-		if (c->cap == stdcap && nfree_chunks < FreeChunkMax) {
-			if (c->used)
-				memset(c->data, 0, c->used * sizeof(Align));
-			c->used = 0;
-			c->next = free_chunks;
-			free_chunks = c;
-			nfree_chunks++;
-		} else {
-			free(c);
+	for (Retired *r = fntmp_old; r; r = r->next)
+		free(r->p);
+	fntmp_old = 0;
+	for (raw = 0; raw < 2; raw++) {
+		Arena *a = &arena[raw];
+		if (a->chunks)
+			a->chunks->used = (size_t)(a->cursor - a->chunks->data);
+		for (c = a->chunks; c; c = next) {
+			next = c->next;
+			if (c->cap == stdcap && a->nfree_chunks < FreeChunkMax) {
+				if (!raw && c->used)
+					memset(c->data, 0, c->used * sizeof(Align));
+				c->used = 0;
+				c->next = a->free_chunks;
+				a->free_chunks = c;
+				a->nfree_chunks++;
+			} else {
+				free(c);
+			}
 		}
+		a->chunks = 0;
+		a->cursor = 0;
+		a->left = 0;
 	}
-	chunks = 0;
-	cursor = 0;
-	left = 0;
 }
 
-void *
-vnew(ulong len, size_t esz, Pool pool)
+static void *
+vnew_in(ulong len, size_t esz, Pool pool, int raw)
 {
-	void *(*f)(size_t);
 	ulong cap;
 	Vec *v;
 
 	for (cap=VMin; cap<len; cap*=2)
 		;
-	f = pool == PHeap ? emalloc : alloc;
-	v = f(cap * esz + sizeof(Vec));
+	if (pool == PHeap)
+		v = emalloc(cap * esz + sizeof(Vec));
+	else
+		v = alloc_in(cap * esz + sizeof(Vec), raw);
 	v->mag = VMag;
 	v->cap = cap;
 	v->esz = esz;
 	v->pool = pool;
 	return v + 1;
+}
+
+void *
+vnew(ulong len, size_t esz, Pool pool)
+{
+	return vnew_in(len, esz, pool, 0);
+}
+
+void *
+vnew_raw(ulong len, size_t esz)
+{
+	return vnew_in(len, esz, PFn, 1);
+}
+
+void *
+fntmp_buf(void)
+{
+	if (!fntmp_pool)
+		fntmp_pool = vnew(Tmp0 * 2, sizeof(Tmp), PHeap);
+	return fntmp_pool;
 }
 
 void
@@ -215,11 +291,50 @@ vgrow_slow(void *vp, ulong len)
 {
 	Vec *v;
 	void *v1;
+	size_t oldb, newb;
 
 	v = *(Vec **)vp - 1;
 	assert(v+1 && v->mag == VMag);
-	v1 = vnew(len, v->esz, v->pool);
-	memcpy(v1, v+1, v->cap * v->esz);
+	oldb = v->cap * v->esz;
+	if (v->pool == PHeap) {
+		ulong cap;
+		int is_fntmp = ((void *)(v + 1) == (void *)fntmp_pool);
+		for (cap=VMin; cap<len; cap*=2)
+			;
+		newb = cap * v->esz;
+		if (is_fntmp) {
+			/* Keep retired fn->tmp alive until freeall() so in-flight
+			 * Alias.slot pointers stay valid until loadopt() returns. */
+			Vec *nv = malloc(newb + sizeof(Vec));
+			Retired *r;
+			if (!nv)
+				die("vgrow, out of memory");
+			nv->mag = VMag;
+			nv->pool = PHeap;
+			nv->esz = v->esz;
+			nv->cap = cap;
+			memcpy(nv + 1, v + 1, oldb);
+			memset((char *)(nv + 1) + oldb, 0, newb - oldb);
+			r = alloc_raw(sizeof *r);
+			r->p = v;
+			r->next = fntmp_old;
+			fntmp_old = r;
+			fntmp_pool = (Tmp *)(nv + 1);
+			*(Vec **)vp = nv + 1;
+			return;
+		}
+		v1 = realloc(v, newb + sizeof(Vec));
+		if (!v1)
+			die("vgrow, out of memory");
+		memset((char *)((Vec *)v1 + 1) + oldb, 0, newb - oldb);
+		((Vec *)v1)->cap = cap;
+		*(Vec **)vp = (Vec *)v1 + 1;
+		return;
+	}
+	v1 = vnew_in(len, v->esz, PFn, 1);
+	newb = ((Vec *)v1 - 1)->cap * v->esz;
+	memcpy(v1, v+1, oldb);
+	memset((char *)v1 + oldb, 0, newb - oldb);
 	vfree(v+1);
 	*(Vec **)vp = v1;
 }
@@ -246,7 +361,7 @@ char *
 pstrdup(Pool pool, const char *s)
 {
 	size_t n = strlen(s) + 1;
-	char *p = (pool == PFn ? alloc : emalloc)(n);
+	char *p = (pool == PFn ? alloc_raw : emalloc)(n);
 	return memcpy(p, s, n);
 }
 
@@ -264,7 +379,7 @@ tmpname(const char *prefix, unsigned id)
 		id /= 10;
 	} while (id);
 	len = (size_t)(end - d);
-	p = alloc(n + 2 + len);
+	p = alloc_raw(n + 2 + len);
 	memcpy(p, prefix, n);
 	p[n++] = '.';
 	memcpy(p + n, d, len);
@@ -282,7 +397,7 @@ strf(Pool pool, char *s, ...)
 	va_start(ap, s);
 	n = vsnprintf(NULL, 0, s, ap);
 	va_end(ap);
-	p = (pool == PFn ? alloc : emalloc)(n + 1);
+	p = (pool == PFn ? alloc_raw : emalloc)(n + 1);
 	va_start(ap, s);
 	vsnprintf(p, n + 1, s, ap);
 	va_end(ap);
