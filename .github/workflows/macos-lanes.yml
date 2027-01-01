@@ -11,9 +11,9 @@ name: macos-lanes
 # as an artifact on main pushes and their queue runs and outputs its ID (toolchain-artifact-id);
 # ci.yml's toolchain-publish job (the workflow's only write job) takes it by
 # that ID and uploads it.
-# The cross-host SSA parity check runs in ci.yml (stage-ssa-cross-host-parity)
-# from the `stage-ssa-macos-arm64` artifact uploaded here, so this lane never
-# waits for the Linux bootstrap.
+# The cross-host SSA parity check runs in ci.yml's `CI required` job by
+# comparing the `stage-ssa-sha256` output emitted here with Linux x86_64's,
+# so this lane neither uploads the SSA artifact nor waits for Linux.
 on:
   workflow_call:
     inputs:
@@ -36,6 +36,9 @@ on:
       toolchain-stage:
         description: "What became of the bootstrap job's toolchain stage step (main and its queue), for ci.yml's toolchain-publish"
         value: ${{ jobs.macos-arm64-bootstrap.outputs.toolchain-stage }}
+      stage-ssa-sha256:
+        description: "SHA-256 (lowercase 64-hex) of the macOS ARM64 fixed-point SSA (out/stage2.ssa), for cross-host parity in ci.yml's CI required job"
+        value: ${{ jobs.macos-arm64-bootstrap.outputs.stage-ssa-sha256 }}
 
 permissions:
   contents: read
@@ -54,6 +57,8 @@ jobs:
       # What became of its stage step (scripts/ci-toolchain.py `reason`, else the step's outcome),
       # for toolchain-publish's summary of the five platforms.
       toolchain-stage: ${{ steps.stage_toolchain.outputs.reason || steps.stage_toolchain.outcome }}
+      # SHA-256 of out/stage2.ssa (lowercase 64-hex), checked against Linux x86_64 in CI required.
+      stage-ssa-sha256: ${{ steps.ssa_sha.outputs.sha256 }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -205,11 +210,8 @@ jobs:
           . scripts/ci-overlap-stage.sh
           start_stage out/pionc2
           rc=0
-          gzip_pid=""
           pack_pid=""
           if [ "$PACK_E2E" = true ]; then
-            gzip -1 -c out/stage2.ssa > out/stage2.ssa.gz &
-            gzip_pid=$!
             sh scripts/ci-pack-out.sh macos out-macos.tar out &
             pack_pid=$!
           fi
@@ -219,9 +221,6 @@ jobs:
           fi
           if [ "$rc" != 0 ] && [ "$PACK_E2E" = true ]; then
             rm -f out-macos.tar
-          fi
-          if [ -n "$gzip_pid" ]; then
-            wait "$gzip_pid" || rc=1
           fi
           join_stage
           exit "$rc"
@@ -245,15 +244,18 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload macOS ARM64 fixed-point SSA for the cross-host parity check
-        if: inputs.e2e
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: stage-ssa-macos-arm64
-          path: out/stage2.ssa.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
+      - name: Compute macOS ARM64 fixed-point SSA SHA-256
+        id: ssa_sha
+        run: |
+          set -eu
+          [ -s out/stage2.ssa ] || { echo "::error title=Missing fixed-point SSA::out/stage2.ssa missing or empty"; exit 1; }
+          sha="$(shasum -a 256 out/stage2.ssa | awk '{print tolower($1)}')"
+          case "$sha" in
+            *[!0-9a-f]*|'') echo "::error title=Invalid fixed-point SSA SHA-256::got '$sha'"; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 64 ] || { echo "::error title=Invalid fixed-point SSA SHA-256::length ${#sha} != 64"; exit 1; }
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "macOS ARM64 fixed-point SSA SHA-256: $sha"
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and

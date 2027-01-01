@@ -508,44 +508,6 @@ jobs:
       stress_pkgs: ${{ needs.changes.outputs.stress_pkgs }}
       seed_cache_prefix: ${{ needs.changes.outputs.seed_cache_prefix }}
 
-  stage-ssa-cross-host-parity:
-    name: Self-hosting SSA macOS ARM64 == Linux x86_64 (byte-for-byte)
-    runs-on: ubuntu-latest
-    needs: [changes, macos, linux-x86_64-bootstrap]
-    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == '' && !(github.event_name != 'merge_group' && vars.PION_MERGE_QUEUE == 'on')
-    timeout-minutes: 3
-    steps:
-      - name: Record job start
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
-      - name: Download macOS ARM64 fixed-point SSA
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: stage-ssa-macos-arm64
-          path: macos-ssa
-
-      - name: Download Linux x86_64 fixed-point SSA
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: stage-ssa-linux-x64
-          path: linux-ssa
-
-      - name: Enforce macOS ARM64 == Linux x86_64 fixed-point SSA parity
-        run: |
-          gzip -dc macos-ssa/stage2.ssa.gz > macos-ssa/stage2.ssa
-          sha256sum macos-ssa/stage2.ssa linux-ssa/linux_stage.ssa
-          cmp macos-ssa/stage2.ssa linux-ssa/linux_stage.ssa
-          echo "PASS: macOS ARM64 == Linux x86_64 self-hosting SSA (byte-for-byte)"
-
-      - name: Check 60s duration target
-        if: always()
-        run: |
-          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job stage-ssa-cross-host-parity duration: ${ELAPSED}s"
-          if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::stage-ssa-cross-host-parity took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
-          fi
-
   linux-x86_64-bootstrap:
     name: Linux x86_64 bootstrap (zero-as ELF64, Stage 3 == Stage 4, core tests)
     # Pin to Ubuntu 24.04 so system Scrt1.o stays on baseline x86-64 (Ubuntu 26.04's
@@ -569,6 +531,8 @@ jobs:
       # What became of its stage step (scripts/ci-toolchain.py `reason`, else the step's outcome),
       # for toolchain-publish's summary of the five platforms.
       toolchain-stage: ${{ steps.stage_toolchain.outputs.reason || steps.stage_toolchain.outcome }}
+      # SHA-256 of out/linux_stage.ssa (lowercase 64-hex), checked against macOS ARM64 in CI required.
+      stage-ssa-sha256: ${{ steps.ssa_sha.outputs.sha256 }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -810,13 +774,18 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload Linux x86_64 fixed-point SSA for the cross-host parity check
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: stage-ssa-linux-x64
-          path: out/linux_stage.ssa
-          if-no-files-found: error
-          retention-days: 7
+      - name: Compute Linux x86_64 fixed-point SSA SHA-256
+        id: ssa_sha
+        run: |
+          set -eu
+          [ -s out/linux_stage.ssa ] || { echo "::error title=Missing fixed-point SSA::out/linux_stage.ssa missing or empty"; exit 1; }
+          sha="$(sha256sum out/linux_stage.ssa | awk '{print tolower($1)}')"
+          case "$sha" in
+            *[!0-9a-f]*|'') echo "::error title=Invalid fixed-point SSA SHA-256::got '$sha'"; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 64 ] || { echo "::error title=Invalid fixed-point SSA SHA-256::length ${#sha} != 64"; exit 1; }
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "Linux x86_64 fixed-point SSA SHA-256: $sha"
 
       - name: Prepare bootstrap seed cache (stale or miss only)
         id: seed_save_prep
@@ -3514,7 +3483,7 @@ jobs:
   ci-required:
     name: CI required
     runs-on: ubuntu-latest
-    needs: [changes, macos, stage-ssa-cross-host-parity, linux-x86_64-bootstrap, linux-x86_64-e2e, linux-arm64-bootstrap, linux-arm64-e2e, windows-x86_64-bootstrap, windows-x86_64-e2e, windows-arm64, toolchain-publish]
+    needs: [changes, macos, linux-x86_64-bootstrap, linux-x86_64-e2e, linux-arm64-bootstrap, linux-arm64-e2e, windows-x86_64-bootstrap, windows-x86_64-e2e, windows-arm64, toolchain-publish]
     if: always()
     timeout-minutes: 3
     env:
@@ -3549,6 +3518,8 @@ jobs:
           CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
           REUSE_RUN_ID: ${{ needs.changes.outputs.reuse_run_id }}
           REUSE_MISS_CACHES: ${{ needs.changes.outputs.reuse_miss_caches }}
+          LINUX_SSA_SHA256: ${{ needs.linux-x86_64-bootstrap.outputs.stage-ssa-sha256 }}
+          MACOS_SSA_SHA256: ${{ needs.macos.outputs.stage-ssa-sha256 }}
         run: python3 scripts/ci-required.py verdict
 
       # The one check of README.md / benchmarks/README.md / benchmarks/results/**, which

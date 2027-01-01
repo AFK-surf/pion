@@ -15,24 +15,27 @@ Rules (fail-closed: anything not explicitly allowed is red):
   * code_changed=false (only scripts/ci-ignored-paths.txt paths changed): every
     other job must be `skipped`.
   * A reuse_run_id is legal only on a queue-enabled main push with code_changed=true.
-    Parity and Linux ARM64 E2E must then be `skipped`. Each cache group listed in
+    Linux ARM64 E2E must then be `skipped`. Each cache group listed in
     `reuse_miss_caches` (sorted, unique comma-separated names) requires its exact
     producer jobs (and `cross-win` consumers when `arm64-prep` is cold) to succeed;
     each bootstrap job must also succeed when publishing is on and its `reuse_art_<plat>`
     is empty. Every other job must be `skipped`; toolchain-publish must be `skipped`
     when publishing is off, else `success` or `skipped`.
   * Otherwise, code_changed=true: every other job must be `success`, except
-      - with MERGE_QUEUE=on on pull_request: the macOS lane (`macos`) and the
-        cross-host SSA parity job that needs it may be `skipped` (macOS runs in
-        the merge queue, or on demand: ci-macos.yml); the three Windows jobs may
-        be `skipped` only when `win_sensitive == "false"`, and the two Linux
-        ARM64 jobs may be `skipped` only when `arm64_sensitive == "false"`;
-      - with MERGE_QUEUE=on on push (main): parity and Linux ARM64 E2E may be
-        `skipped` (the merge queue ran them on this very commit; Linux x64 and
+      - with MERGE_QUEUE=on on pull_request: the macOS lane (`macos`) may be
+        `skipped` (macOS runs in the merge queue, or on demand: ci-macos.yml);
+        the three Windows jobs may be `skipped` only when `win_sensitive == "false"`,
+        and the two Linux ARM64 jobs may be `skipped` only when
+        `arm64_sensitive == "false"`;
+      - with MERGE_QUEUE=on on push (main): Linux ARM64 E2E may be
+        `skipped` (the merge queue ran it on this very commit; Linux x64 and
         Windows x64 E2E run reduced: cache producers, native run of the
         Zig-cross-compiled executable).
       - `toolchain-publish` (main pushes only, fail-open) may be `skipped` on
         any event; it must never be `failure` or `cancelled`.
+    When both `linux-x86_64-bootstrap` and `macos` succeeded (code_changed=true,
+    no reuse_run_id), their `stage-ssa-sha256` outputs must both match
+    `^[0-9a-f]{64}$` and be equal (fail-closed cross-host fixed-point SSA parity).
     On merge_group nothing else may be skipped.
   * merge_group with RUN_ATTEMPT != 1 is red: a queue run is never re-run to
     green (a re-run cannot put a pull request back into the queue anyway); a
@@ -48,7 +51,6 @@ import json, os, re, sys
 # "push-queue" (push, MERGE_QUEUE=on).
 JOBS = {
     "macos": {"pr-queue"},
-    "stage-ssa-cross-host-parity": {"pr-queue", "push-queue"},
     "linux-x86_64-bootstrap": set(),
     "linux-x86_64-e2e": set(),
     "linux-arm64-bootstrap": {"pr-arm64-defer"},
@@ -84,6 +86,29 @@ CACHE_GROUP_JOBS = {
 }
 
 ID_RE = re.compile(r"[1-9][0-9]{0,18}")
+SSA_SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def ssa_parity_errors(needs):
+    """Fail-closed cross-host fixed-point SSA SHA-256 parity check when both
+    linux-x86_64-bootstrap and macos succeeded."""
+    linux = needs.get("linux-x86_64-bootstrap")
+    macos = needs.get("macos")
+    if not (isinstance(linux, dict) and linux.get("result") == "success"
+            and isinstance(macos, dict) and macos.get("result") == "success"):
+        return []
+    linux_out = linux.get("outputs") if isinstance(linux.get("outputs"), dict) else {}
+    macos_out = macos.get("outputs") if isinstance(macos.get("outputs"), dict) else {}
+    linux_sha = linux_out.get("stage-ssa-sha256")
+    macos_sha = macos_out.get("stage-ssa-sha256")
+    errs = []
+    if not (isinstance(linux_sha, str) and SSA_SHA256_RE.fullmatch(linux_sha)):
+        errs.append("cross-host SSA parity: linux-x86_64-bootstrap invalid or missing stage-ssa-sha256=%r" % (linux_sha,))
+    if not (isinstance(macos_sha, str) and SSA_SHA256_RE.fullmatch(macos_sha)):
+        errs.append("cross-host SSA parity: macos invalid or missing stage-ssa-sha256=%r" % (macos_sha,))
+    if not errs and linux_sha != macos_sha:
+        errs.append("cross-host SSA parity mismatch: linux-x86_64-bootstrap=%s != macos=%s" % (linux_sha, macos_sha))
+    return errs
 
 
 def parse_miss_caches(raw, reuse):
@@ -185,6 +210,8 @@ def verdict(needs, event, merge_queue, run_attempt, ref="", toolchain_publish=""
     missing = sorted(set(JOBS) - set(needs))
     if missing:
         errs.append("`CI required` does not need: %s" % ", ".join(missing))
+    if cc == "true" and not reuse:
+        errs.extend(ssa_parity_errors(needs))
     return errs
 
 
@@ -199,24 +226,34 @@ def wiring_errors(needs, env_vars):
                      ("REUSE_MISS_CACHES", outputs.get("reuse_miss_caches") or None)):
         if env in env_vars and (env_vars[env] or None) != got:
             errs.append("%s=%r disagrees with needs.changes (%r)" % (env, env_vars[env], got))
+    for env, job in (("LINUX_SSA_SHA256", "linux-x86_64-bootstrap"), ("MACOS_SSA_SHA256", "macos")):
+        info = needs.get(job) if isinstance(needs.get(job), dict) else {}
+        jout = info.get("outputs") if isinstance(info.get("outputs"), dict) else {}
+        got = jout.get("stage-ssa-sha256") or None
+        if env in env_vars and (env_vars[env] or None) != got:
+            errs.append("%s=%r disagrees with needs.%s.outputs.stage-ssa-sha256 (%r)" % (env, env_vars[env], job, got))
     return errs
 
 
 def self_test():
+    ssa_a = "0123456789abcdef" * 4
+    ssa_b = "fedcba9876543210" * 4
+
     def needs(cc="true", over=None):
         n = {"changes": {"result": "success", "outputs": {"code_changed": cc}}}
         for j in JOBS:
-            n[j] = {"result": "success" if cc == "true" else "skipped", "outputs": {}}
+            out = {"stage-ssa-sha256": ssa_a} if cc == "true" and j in ("macos", "linux-x86_64-bootstrap") else {}
+            n[j] = {"result": "success" if cc == "true" else "skipped", "outputs": out}
         for j, r in (over or {}).items():
             if r is None:
                 n.pop(j, None)
-            elif j == "changes":
+            elif j == "changes" or isinstance(r, dict):
                 n[j] = r
             else:
                 n[j] = {"result": r, "outputs": {}}
         return n
-    mac_skip = {"macos": "skipped", "stage-ssa-cross-host-parity": "skipped"}
-    push_skip = {"stage-ssa-cross-host-parity": "skipped", "linux-arm64-e2e": "skipped"}
+    mac_skip = {"macos": "skipped"}
+    push_skip = {"linux-arm64-e2e": "skipped"}
     cases = [
         ("all green, PR, queue off", needs(), "pull_request", "", 1, True),
         ("all green, merge_group", needs(), "merge_group", "on", 1, True),
@@ -345,6 +382,37 @@ def self_test():
         ("merge_group ignores defer flags (arm64) -> red", pr_needs("false", "false", dict(arm64_jobs)), "merge_group", "on", 1, False),
     ])
 
+    # Cross-host fixed-point SSA SHA-256 parity (fail-closed)
+    cases.extend([
+        ("SSA parity match on merge_group", needs(), "merge_group", "on", 1, True),
+        ("SSA parity match on PR queue off", needs(), "pull_request", "", 1, True),
+        ("SSA parity match on push queue on (no reuse)", needs(over=push_skip), "push", "on", 1, True),
+        ("SSA parity mismatch -> red", needs(over={"macos": {"result": "success", "outputs": {"stage-ssa-sha256": ssa_b}}}), "merge_group", "on", 1, False),
+        ("SSA parity linux outputs missing -> red", needs(over={"linux-x86_64-bootstrap": {"result": "success", "outputs": {}}}), "merge_group", "on", 1, False),
+        ("SSA parity macos outputs missing -> red", needs(over={"macos": {"result": "success", "outputs": {}}}), "merge_group", "on", 1, False),
+        ("SSA parity both outputs missing -> red", needs(over={"linux-x86_64-bootstrap": {"result": "success", "outputs": {}}, "macos": {"result": "success", "outputs": {}}}), "merge_group", "on", 1, False),
+        ("SSA parity linux outputs null -> red", needs(over={"linux-x86_64-bootstrap": {"result": "success", "outputs": None}}), "merge_group", "on", 1, False),
+        ("SSA parity macos outputs null -> red", needs(over={"macos": {"result": "success", "outputs": None}}), "merge_group", "on", 1, False),
+        ("SSA parity PR macOS skipped with missing linux sha -> pass", needs(over={"macos": "skipped", "linux-x86_64-bootstrap": {"result": "success", "outputs": {}}}), "pull_request", "on", 1, True),
+        ("SSA parity code_changed=false skipped -> pass", needs("false"), "merge_group", "on", 1, True),
+        ("SSA parity skipped on reuse_run_id partial rerun", reused(arts={}, over={j: "success" for j in BOOTSTRAP_REUSE_ART}), "push", "on", 1, True),
+    ])
+    for label, bad_sha in (
+        ("empty", ""),
+        ("uppercase", ssa_a.upper()),
+        ("short-63", ssa_a[:-1]),
+        ("long-65", ssa_a + "0"),
+        ("non-hex", "g" + ssa_a[1:]),
+        ("trailing-newline", ssa_a + "\n"),
+        ("whitespace", ssa_a + " "),
+        ("int", 123),
+        ("none", None),
+        ("bool", True),
+        ("list", [ssa_a]),
+    ):
+        cases.append(("SSA parity bad linux %s -> red" % label, needs(over={"linux-x86_64-bootstrap": {"result": "success", "outputs": {"stage-ssa-sha256": bad_sha}}}), "merge_group", "on", 1, False))
+        cases.append(("SSA parity bad macos %s -> red" % label, needs(over={"macos": {"result": "success", "outputs": {"stage-ssa-sha256": bad_sha}}}), "merge_group", "on", 1, False))
+
     bad = 0
     for name, n, ev, q, att, want in cases:
         got = not verdict(n, ev, q, att, "refs/heads/main")
@@ -430,8 +498,27 @@ def self_test():
             print("FAIL: ci-required miss wiring: %s vs %r" % (n["changes"], explicit))
     if bad:
         sys.exit(1)
+    mac_fail_errs = verdict(needs(over={"macos": "failure"}), "merge_group", "on", 1, "refs/heads/main")
+    if not mac_fail_errs or any("cross-host SSA parity" in e for e in mac_fail_errs):
+        print("FAIL: ci-required emitted spurious SSA parity error on macOS failure: %r" % (mac_fail_errs,))
+        sys.exit(1)
+    ssa_wiring_cases = (
+        (needs(), {"LINUX_SSA_SHA256": ssa_a, "MACOS_SSA_SHA256": ssa_a}, True),
+        (needs(), {}, True),
+        (needs(), {"LINUX_SSA_SHA256": "", "MACOS_SSA_SHA256": ssa_a}, False),
+        (needs(), {"LINUX_SSA_SHA256": ssa_a, "MACOS_SSA_SHA256": ssa_b}, False),
+        (needs(over={"macos": "skipped"}), {"LINUX_SSA_SHA256": ssa_a, "MACOS_SSA_SHA256": ""}, True),
+        (needs(over={"macos": "skipped"}), {"LINUX_SSA_SHA256": ssa_a, "MACOS_SSA_SHA256": ssa_a}, False),
+        (needs(over={"linux-x86_64-bootstrap": {"result": "success", "outputs": {}}}), {"LINUX_SSA_SHA256": ""}, True),
+    )
+    for n, env_map, want in ssa_wiring_cases:
+        if (not wiring_errors(n, env_map)) != want:
+            bad += 1
+            print("FAIL: ci-required SSA wiring: %s vs %r (%s)" % (n, env_map, wiring_errors(n, env_map)))
+    if bad:
+        sys.exit(1)
     print("[PASS] ci-required self-test (%d verdicts, %d publish-off, 3 ref guards, %d wiring cases)" % (
-        len(cases), len(pub_off_cases), len(wiring_cases) + len(miss_wiring_cases)))
+        len(cases), len(pub_off_cases), len(wiring_cases) + len(miss_wiring_cases) + len(ssa_wiring_cases)))
 
 
 def main(argv):
