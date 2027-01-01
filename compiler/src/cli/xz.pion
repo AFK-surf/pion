@@ -5,12 +5,16 @@
 /// here the whole file is there. Filters beside LZMA2 and dictionaries above
 /// 512 MB it does not know, and says so.
 
+fn xz_has_magic(src : Bytes, at : Int) -> Bool {
+  src.length() - at >= 6 && src.read_u32_be(at) == 0xFD377A58U && src.read_u16_be(at + 4) == 0x5A00
+}
+
 ///|
 /// Unpacks `from` to `to`, `most` bytes at most. Unless the answer is `XZ_OK`
 /// there is no `to`. `XZ_OPTIONS_ERROR` too when `from` is no `.xz`.
 fn drv_xz_unpack(world : World, from : String, to : String, most : Int64) -> Int {
   let st = match fs_mmap_ro(from) {
-    Ok(src) if src.length() >= 6 && src.read_u32_be(0) == 0xFD377A58U && src.read_u16_be(4) == 0x5A00 => {
+    Ok(src) if xz_has_magic(src, 0) => {
       let put = fn(buf : Bytes, start : Int, end : Int) -> Bool {
         fs_append(world, to, buf.view(start, end).to_string()) is Ok(_)
       }
@@ -18,72 +22,30 @@ fn drv_xz_unpack(world : World, from : String, to : String, most : Int64) -> Int
     }
     _ => XZ_OPTIONS_ERROR
   }
-  if st != XZ_OK {
-    let _ = fs_remove(world, to)
-  }
+  if st != XZ_OK { let _ = fs_remove(world, to) }
   st
 }
 
-///|
-/// The file is whole, and `put` has had all of it.
-let XZ_OK : Int = 0
+let XZ_OK : Int = 0            // whole file unpacked and delivered to `put`
+let XZ_DATA_ERROR : Int = 1    // malformed stream
+let XZ_OPTIONS_ERROR : Int = 2 // unsupported `.xz` options (or damage)
+let XZ_MEMLIMIT_ERROR : Int = 3 // exceeds `most` bytes
+let XZ_PUT_ERROR : Int = 4     // `put` rejected more output
 
-///|
-/// Not what `xz` wrote.
-let XZ_DATA_ERROR : Int = 1
-
-///|
-/// A kind of `.xz` that this does not know, damage not ruled out.
-let XZ_OPTIONS_ERROR : Int = 2
-
-///|
-/// More than the `most` bytes there may be.
-let XZ_MEMLIMIT_ERROR : Int = 3
-
-///|
-/// `put` took no more.
-let XZ_PUT_ERROR : Int = 4
-
-///|
 /// Where in `probs` each array of `struct lzma_dec` begins, by its number of
-/// probabilities. A `lzma_len_dec` is 2 choices, 16 * 8 low, 16 * 8 mid and 256
-/// high ones.
+/// probabilities. A `lzma_len_dec` is 2 choices, 16 * 8 low, 16 * 8 mid and 256 high.
 let XZ_IS_MATCH : Int = 0
-
-///|
 let XZ_IS_REP : Int = 192
-
-///|
 let XZ_IS_REP0 : Int = 204
-
-///|
 let XZ_IS_REP1 : Int = 216
-
-///|
 let XZ_IS_REP2 : Int = 228
-
-///|
 let XZ_IS_REP0_LONG : Int = 240
-
-///|
 let XZ_DIST_SLOT : Int = 432
-
-///|
 let XZ_DIST_SPECIAL : Int = 688
-
-///|
 let XZ_DIST_ALIGN : Int = 802
-
-///|
 let XZ_MATCH_LEN : Int = 818
-
-///|
 let XZ_REP_LEN : Int = 1332
-
-///|
 let XZ_LITERAL : Int = 1846
-
-///|
 let XZ_PROBS_TOTAL : Int = 14134
 
 ///|
@@ -159,16 +121,12 @@ fn xz_dec(src : Bytes, most : Int64, put : (Bytes, Int, Int) -> Bool) -> Int {
   // `xz_dec_catrun`: one stream or several, zeros behind each, four by four.
   while true {
     let st = xz_dec_stream(s)
-    if st != XZ_OK {
-      return st
-    }
+    if st != XZ_OK { return st }
     let from = s.in_pos
     while s.in_pos < src.length() && src[s.in_pos].to_int() == 0 {
       s.in_pos = s.in_pos + 1
     }
-    if ((s.in_pos - from) & 3) != 0 {
-      return XZ_DATA_ERROR
-    }
+    if ((s.in_pos - from) & 3) != 0 { return XZ_DATA_ERROR }
     if s.in_pos == src.length() {
       return if xz_dict_flush(s) { XZ_OK } else { XZ_PUT_ERROR }
     }
@@ -235,44 +193,28 @@ fn xz_vli(s : XzDec, end : Int) -> Int64 {
 fn xz_dec_stream(s : XzDec) -> Int {
   let src = s.src
   let head = s.in_pos
-  if src.length() - head < 12 || src.read_u32_be(head) != 0xFD377A58U || src.read_u16_be(head + 4) != 0x5A00 {
-    return XZ_DATA_ERROR
-  }
-  if xz_crc32(s, head + 6, head + 8) != src.read_i32_le(head + 8) {
-    return XZ_DATA_ERROR
-  }
+  if src.length() - head < 12 || !xz_has_magic(src, head) { return XZ_DATA_ERROR }
+  if xz_crc32(s, head + 6, head + 8) != src.read_i32_le(head + 8) { return XZ_DATA_ERROR }
   s.check_type = src[head + 7].to_int()
-  if src[head + 6].to_int() != 0 || ![0, 1, 4, 10].contains(s.check_type) {
-    return XZ_OPTIONS_ERROR
-  }
+  if src[head + 6].to_int() != 0 || ![0, 1, 4, 10].contains(s.check_type) { return XZ_OPTIONS_ERROR }
   s.in_pos = head + 12
   // The sizes of the blocks, two and two, as the index has to say them.
   let sizes : Array[Int64] = []
   while s.in_pos < src.length() && src[s.in_pos].to_int() != 0 {
     let st = xz_dec_block(s, sizes)
-    if st != XZ_OK {
-      return st
-    }
+    if st != XZ_OK { return st }
   }
   let index = s.in_pos
   s.in_pos = index + 1
-  if xz_vli(s, src.length()) != (sizes.length() / 2).to_int64() {
-    return XZ_DATA_ERROR
-  }
+  if xz_vli(s, src.length()) != (sizes.length() / 2).to_int64() { return XZ_DATA_ERROR }
   for size in sizes {
-    if xz_vli(s, src.length()) != size {
-      return XZ_DATA_ERROR
-    }
+    if xz_vli(s, src.length()) != size { return XZ_DATA_ERROR }
   }
   while ((s.in_pos - index) & 3) != 0 {
-    if xz_next(s) != 0 {
-      return XZ_DATA_ERROR
-    }
+    if xz_next(s) != 0 { return XZ_DATA_ERROR }
   }
   let foot = s.in_pos + 4
-  if src.length() - foot < 12 || xz_crc32(s, index, foot - 4) != src.read_i32_le(foot - 4) {
-    return XZ_DATA_ERROR
-  }
+  if src.length() - foot < 12 || xz_crc32(s, index, foot - 4) != src.read_i32_le(foot - 4) { return XZ_DATA_ERROR }
   if src.read_u16_be(foot + 10) != 0x595A ||
   xz_crc32(s, foot + 4, foot + 10) != src.read_i32_le(foot) ||
   src.read_i32_le(foot + 4) != (foot - index) / 4 - 1 ||
@@ -290,93 +232,60 @@ fn xz_dec_block(s : XzDec, sizes : Array[Int64]) -> Int {
   let from = s.in_pos
   let size = (src[from].to_int() + 1) * 4
   let end = from + size - 4
-  if src.length() - from < size || xz_crc32(s, from, end) != src.read_i32_le(end) {
-    return XZ_DATA_ERROR
-  }
+  if src.length() - from < size || xz_crc32(s, from, end) != src.read_i32_le(end) { return XZ_DATA_ERROR }
   let flags = src[from + 1].to_int()
-  if (flags & 0x3F) != 0 {
-    return XZ_OPTIONS_ERROR
-  }
+  if (flags & 0x3F) != 0 { return XZ_OPTIONS_ERROR }
   s.in_pos = from + 2
   let compressed = if (flags & 0x40) != 0 { xz_vli(s, end) } else { 0L }
   let uncompressed = if (flags & 0x80) != 0 { xz_vli(s, end) } else { 0L }
-  if compressed < 0L || uncompressed < 0L || end - s.in_pos < 3 {
-    return XZ_DATA_ERROR
-  }
+  if compressed < 0L || uncompressed < 0L || end - s.in_pos < 3 { return XZ_DATA_ERROR }
   // The one filter, LZMA2, with one byte that says how large its dictionary is.
-  if xz_next(s) != 0x21 || xz_next(s) != 1 {
-    return XZ_OPTIONS_ERROR
-  }
+  if xz_next(s) != 0x21 || xz_next(s) != 1 { return XZ_OPTIONS_ERROR }
   let props = xz_next(s)
-  if props > 34 {
-    return XZ_OPTIONS_ERROR
-  }
+  if props > 34 { return XZ_OPTIONS_ERROR }
   s.dict_size = (2 + (props & 1)) << (props / 2 + 11)
   while s.in_pos < end {
-    if xz_next(s) != 0 {
-      return XZ_OPTIONS_ERROR
-    }
+    if xz_next(s) != 0 { return XZ_OPTIONS_ERROR }
   }
   s.crc = 0UL
-  if s.check_type == 10 {
-    reach_sha256_reset(s.sha256)
-  }
+  if s.check_type == 10 { reach_sha256_reset(s.sha256) }
   let data = end + 4
   s.in_pos = data
   let given = s.given + s.pos.to_int64()
   let st = xz_dec_lzma2(s)
-  if st != XZ_OK {
-    return st
-  }
+  if st != XZ_OK { return st }
   let used = (s.in_pos - data).to_int64()
   let made = s.given + s.pos.to_int64() - given
-  if (flags & 0x40) != 0 && used != compressed || (flags & 0x80) != 0 && made != uncompressed {
-    return XZ_DATA_ERROR
-  }
+  if (flags & 0x40) != 0 && used != compressed || (flags & 0x80) != 0 && made != uncompressed { return XZ_DATA_ERROR }
   while ((s.in_pos - data) & 3) != 0 {
-    if xz_next(s) != 0 {
-      return XZ_DATA_ERROR
-    }
+    if xz_next(s) != 0 { return XZ_DATA_ERROR }
   }
   let check = s.in_pos
-  let check_size = match s.check_type {
-    0 => 0
-    1 => 4
-    4 => 8
-    _ => 32
-  }
+  let check_size = match s.check_type { 0 => 0; 1 => 4; 4 => 8; _ => 32 }
   s.in_pos = check + check_size
-  if s.in_pos > src.length() {
-    return XZ_DATA_ERROR
-  }
+  if s.in_pos > src.length() { return XZ_DATA_ERROR }
   let right = match s.check_type {
     0 => true
     1 => src.read_u32_le(check).to_uint64() == s.crc
     4 => src.read_u64_le(check) == s.crc
     _ => xz_hex(src, check, check + 32) == reach_sha256_finish(s.sha256)
   }
-  if !right {
-    return XZ_DATA_ERROR
-  }
+  if !right { return XZ_DATA_ERROR }
   sizes.push((size + check_size).to_int64() + used)
   sizes.push(made)
   XZ_OK
 }
 
-///|
 fn xz_hex(b : Bytes, from : Int, to : Int) -> String {
   let sb = StringBuilder()
   for i in from..<to {
     let c = b[i].to_int()
-    if c < 16 {
-      sb.write_string("0")
-    }
+    if c < 16 { sb.write_string("0") }
     sb.write_string(c.to_string(radix=16))
   }
   sb.to_string()
 }
 
-///|
 /// `xz_dec_lzma2_run`: the chunks of a block, up to and with the 0 that ends them.
 fn xz_dec_lzma2(s : XzDec) -> Int {
   let src = s.src
@@ -390,15 +299,11 @@ fn xz_dec_lzma2(s : XzDec) -> Int {
     if control >= 0xE0 || control == 1 {
       need_props = true
       need_dict_reset = false
-      if !xz_dict_flush(s) {
-        return XZ_PUT_ERROR
-      }
+      if !xz_dict_flush(s) { return XZ_PUT_ERROR }
     } else if need_dict_reset {
       return XZ_DATA_ERROR
     }
-    if control > 2 && control < 0x80 {
-      return XZ_DATA_ERROR
-    }
+    if control > 2 && control < 0x80 { return XZ_DATA_ERROR }
     let mut uncompressed = 0
     if control >= 0x80 {
       uncompressed = (control & 0x1F) << 16
@@ -409,26 +314,16 @@ fn xz_dec_lzma2(s : XzDec) -> Int {
     compressed = compressed + xz_next(s) + 1
     if control >= 0xC0 {
       need_props = false
-      if !xz_lzma_props(s, xz_next(s)) {
-        return XZ_DATA_ERROR
-      }
+      if !xz_lzma_props(s, xz_next(s)) { return XZ_DATA_ERROR }
     } else if control >= 0x80 {
-      if need_props {
-        return XZ_DATA_ERROR
-      }
-      if control >= 0xA0 {
-        xz_lzma_reset(s)
-      }
+      if need_props { return XZ_DATA_ERROR }
+      if control >= 0xA0 { xz_lzma_reset(s) }
     } else {
       uncompressed = compressed
     }
-    if compressed > src.length() - s.in_pos {
-      return XZ_DATA_ERROR
-    }
+    if compressed > src.length() - s.in_pos { return XZ_DATA_ERROR }
     let st = xz_dict_room(s, uncompressed)
-    if st != XZ_OK {
-      return st
-    }
+    if st != XZ_OK { return st }
     let from = s.pos
     if control < 0x80 {
       src.blit_to(s.buf, s.in_pos, from, compressed)
@@ -472,25 +367,17 @@ fn xz_dict_flush(s : XzDec) -> Bool {
 /// grows with what comes out, to twice the dictionary and a chunk of 2 MB; then
 /// all but the dictionary is given away.
 fn xz_dict_room(s : XzDec, n : Int) -> Int {
-  if s.given + s.pos.to_int64() + n.to_int64() > s.most {
-    return XZ_MEMLIMIT_ERROR
-  }
+  if s.given + s.pos.to_int64() + n.to_int64() > s.most { return XZ_MEMLIMIT_ERROR }
   let need = s.pos + n + 8
-  if need <= s.buf.length() {
-    return XZ_OK
-  }
+  if need <= s.buf.length() { return XZ_OK }
   let full = s.dict_size * 2 + 2097152 + 8
   let mut drop = 0
   if need > full {
     drop = (s.pos - s.dict_size) & -16
-    if !(s.put)(s.buf, s.start, s.pos) {
-      return XZ_PUT_ERROR
-    }
+    if !(s.put)(s.buf, s.start, s.pos) { return XZ_PUT_ERROR }
   }
   let old = s.buf
-  if old.length() < full {
-    s.buf = Bytes::new(xz_dict_grown(old.length(), need, full))
-  }
+  if old.length() < full { s.buf = Bytes::new(xz_dict_grown(old.length(), need, full)) }
   old.blit_to(s.buf, drop, 0, s.pos - drop)
   s.pos = s.pos - drop
   s.given = s.given + drop.to_int64()
@@ -498,26 +385,16 @@ fn xz_dict_room(s : XzDec, n : Int) -> Int {
   XZ_OK
 }
 
-///|
 /// How large `buf` gets that has `size` bytes, less than `full`, where `need` do
 /// not fit: twice as large, or what is needed, and never above `full`. Twice 1 GB
 /// is more than an `Int` holds.
 fn xz_dict_grown(size : Int, need : Int, full : Int) -> Int {
-  if need > full || size > full / 2 {
-    full
-  } else if need > size * 2 {
-    need
-  } else {
-    size * 2
-  }
+  if need > full || size > full / 2 { full } else if need > size * 2 { need } else { size * 2 }
 }
 
-///|
 /// `lzma_props`: how the chunks from here on are written, `lzma_reset` with it.
 fn xz_lzma_props(s : XzDec, props : Int) -> Bool {
-  if props > (4 * 5 + 4) * 9 + 8 {
-    return false
-  }
+  if props > (4 * 5 + 4) * 9 + 8 { return false }
   let lp = props / 9 % 5
   s.pos_mask = (1 << (props / 45)) - 1
   s.literal_pos_mask = (1 << lp) - 1
@@ -526,19 +403,11 @@ fn xz_lzma_props(s : XzDec, props : Int) -> Bool {
   s.lc + lp <= 4
 }
 
-///|
 fn xz_lzma_reset(s : XzDec) -> Unit {
-  s.state = 0
-  s.rep0 = 0
-  s.rep1 = 0
-  s.rep2 = 0
-  s.rep3 = 0
-  for i in 0..<XZ_PROBS_TOTAL {
-    s.probs.write_u16_le(i * 2, 1024)
-  }
+  s.state = 0; s.rep0 = 0; s.rep1 = 0; s.rep2 = 0; s.rep3 = 0
+  for i in 0..<XZ_PROBS_TOTAL { s.probs.write_u16_le(i * 2, 1024) }
 }
 
-///|
 /// `rc_normalize` takes this in once `range` is below 2^24. Behind the chunk
 /// come zeros, and `in_pos` tells.
 fn xz_rc_in(s : XzDec) -> UInt {
@@ -547,13 +416,16 @@ fn xz_rc_in(s : XzDec) -> UInt {
   if at < s.in_end { s.src[at].to_int().to_uint() } else { 0U }
 }
 
-///|
-/// `rc_bit`: the next bit, by the probability number `prob`.
-fn xz_rc_bit(s : XzDec, prob : Int) -> Int {
+fn xz_rc_norm(s : XzDec) -> Unit {
   if s.range < 0x1000000U {
     s.range = s.range << 8
     s.code = (s.code << 8) | xz_rc_in(s)
   }
+}
+
+/// `rc_bit`: the next bit, by the probability number `prob`.
+fn xz_rc_bit(s : XzDec, prob : Int) -> Int {
+  xz_rc_norm(s)
   let p = s.probs.read_u16_le(prob * 2)
   let bound = (s.range >> 11) * p.to_uint()
   if s.code < bound {
@@ -597,15 +469,10 @@ fn xz_rc_bittree_reverse(s : XzDec, probs : Int, limit : Int) -> Int {
 fn xz_rc_direct(s : XzDec, dest : Int, limit : Int) -> Int {
   let mut out = dest
   for _i in 0..<limit {
-    if s.range < 0x1000000U {
-      s.range = s.range << 8
-      s.code = (s.code << 8) | xz_rc_in(s)
-    }
+    xz_rc_norm(s)
     s.range = s.range >> 1
     let bit = if s.code >= s.range { 1 } else { 0 }
-    if bit == 1 {
-      s.code = s.code - s.range
-    }
+    if bit == 1 { s.code = s.code - s.range }
     out = out * 2 + bit
   }
   out
@@ -728,15 +595,10 @@ fn xz_lzma_main(s : XzDec, limit : Int) -> Bool {
     } else {
       let len = if xz_rc_bit(s, XZ_IS_REP + s.state) == 1 { xz_lzma_rep_match(s, pos_state) } else { xz_lzma_match(s, pos_state) }
       let dist = s.rep0
-      if dist < 0 || dist >= s.pos || dist >= s.dict_size || len > limit - s.pos {
-        return false
-      }
+      if dist < 0 || dist >= s.pos || dist >= s.dict_size || len > limit - s.pos { return false }
       xz_dict_repeat(s, len, dist)
     }
   }
-  if s.range < 0x1000000U {
-    s.range = s.range << 8
-    s.code = (s.code << 8) | xz_rc_in(s)
-  }
+  xz_rc_norm(s)
   true
 }
