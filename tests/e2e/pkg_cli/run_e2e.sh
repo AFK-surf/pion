@@ -60,7 +60,15 @@ run_fail() { # run_fail <cmd...>: the command must exit exactly 1; prints its st
   [ "$RF_EC" = 1 ] || fail "expected exit 1, got $RF_EC: $* -> $RF_OUT"
   printf '%s' "$RF_OUT"
 }
+git_no_maint() {
+  printf '[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n' >> "$1"
+}
+JCHECK_Q=""
 jcheck() { # jcheck <json> <python expr over d (output) and C (catalog fixture)> <what>
+  if [ -n "$JCHECK_Q" ]; then
+    printf '%s\0%s\0%s\0%s\0' "${CATF:-}" "$2" "$3" "$1" >> "$JCHECK_Q"
+    return 0
+  fi
   printf '%s' "$1" | CATF="${CATF:-}" python3 -S -c '
 import json, os, sys
 d = json.loads(sys.stdin.buffer.read().decode("utf-8"))
@@ -69,6 +77,30 @@ names = [p["name"] for p in d.get("packages", [])]
 if not eval(sys.argv[1]):
     sys.exit("assertion failed: %s\n%s" % (sys.argv[1], json.dumps(d, ensure_ascii=False)))
 ' "$2" || fail "$3"
+}
+jcheck_flush() {
+  [ -n "$JCHECK_Q" ] && [ -s "$JCHECK_Q" ] || return 0
+  python3 -S - "$JCHECK_Q" <<'PYEOF' || fail "jcheck batch failed"
+import json, os, sys
+raw = open(sys.argv[1], "rb").read().split(b"\0")
+assert raw[-1] == b"" and len(raw[:-1]) % 4 == 0
+items = raw[:-1]
+cat_cache = {}
+for i in range(0, len(items), 4):
+    catf, expr, what, body = (x.decode("utf-8") for x in items[i:i+4])
+    d = json.loads(body)
+    if catf:
+        C = cat_cache.get(catf)
+        if C is None:
+            C = json.load(open(catf, encoding="utf-8"))
+            cat_cache[catf] = C
+    else:
+        C = None
+    names = [p["name"] for p in d.get("packages", [])]
+    if not eval(expr):
+        sys.exit("%s: assertion failed: %s\n%s" % (what, expr, json.dumps(d, ensure_ascii=False)))
+PYEOF
+  : > "$JCHECK_Q"
 }
 
 # --- a library with two releases ---------------------------------------------
@@ -80,6 +112,7 @@ version = "1.0.0"
 T
 printf 'pub fn answer() -> Int {\n  1\n}\n' > "$W/src/mylib/src/lib.pion"
 (cd "$W/src/mylib" && $G init -q && $G add -A && $G commit -q -m v1 && $G tag v1)
+git_no_maint "$W/src/mylib/.git/config"
 V1=$(git -C "$W/src/mylib" rev-parse HEAD)
 printf 'pub fn answer() -> Int {\n  2\n}\n' > "$W/src/mylib/src/lib.pion"
 (cd "$W/src/mylib" && $G commit -q -am v2 && $G tag v2)
@@ -91,6 +124,7 @@ LIB_URL="file://$W/mylib.git"
 mkdir -p "$W/src/index/index"
 printf 'name = "mylib"\nversion = "1.0.0"\ngit = "%s"\ntag = "v1"\n' "$LIB_URL" > "$W/src/index/index/mylib.toml"
 (cd "$W/src/index" && $G init -q && $G add -A && $G commit -q -m "mylib 1.0.0")
+git_no_maint "$W/src/index/.git/config"
 git clone -q --bare "$W/src/index" "$W/index.git"
 REG_URL="file://$W/index.git"
 
@@ -199,6 +233,8 @@ GROUP_PIDS="$GROUP_PIDS $!"
 (
 export PION_CACHE_DIR="$W/cache_g2"
 e2e_seed_ccver "$PION_CACHE_DIR"
+JCHECK_Q="$W/jcheck_g2.q"
+: > "$JCHECK_Q"
 # --- pionc search over a catalog.json registry --------------------------------
 mkdir -p "$W/src/cat/index"
 : > "$W/src/cat/index/.gitkeep"
@@ -223,6 +259,7 @@ text = json.dumps(cat, ensure_ascii=False, indent=2).replace("\U0001f600", "\\ud
 open(sys.argv[1], "w", encoding="utf-8").write(text + "\n")
 PY
 (cd "$W/src/cat" && $G init -q && $G add -A && $G commit -q -m catalog)
+git_no_maint "$W/src/cat/.git/config"
 git clone -q --bare "$W/src/cat" "$W/cat.git"
 export CAT_URL="file://$W/cat.git"
 export CATF="$W/src/cat/catalog.json"
@@ -315,6 +352,7 @@ OUT=$(run_fail env PION_CACHE_DIR="$W/cache3" "$PIONC" search --json --registry 
 expect "$OUT" '"code":"E_REGISTRY_UNREACHABLE"' "unreachable registry without a mirror"
 mv "$W/cat.git.away" "$W/cat.git"
 git init -q --bare "$W/empty.git"
+git_no_maint "$W/empty.git/config"
 OUT=$(run_fail env PION_CACHE_DIR="$W/cache3" "$PIONC" search --json --registry "$W/empty.git")
 expect "$OUT" '"code":"E_REGISTRY_UNREACHABLE"' "a registry without commits is unreachable, not an invalid catalog"
 OUT=$(run_fail env PION_CACHE_DIR="$W/cache3" "$PIONC" search --json --offline --registry "$W/empty.git")
@@ -331,6 +369,7 @@ git --git-dir "$C8/registry/$EMPTY_KEY.git" symbolic-ref HEAD refs/heads/main
 mkdir -p "$W/src/emp"
 printf '{"schema_version": 1, "packages": [{"name": "leak"}]}\n' > "$W/src/emp/catalog.json"
 (cd "$W/src/emp" && $G init -q && $G add -A && $G commit -q -m B && $G push -q "$W/empty.git" main)
+git_no_maint "$W/src/emp/.git/config"
 git --git-dir "$W/empty.git" symbolic-ref HEAD refs/heads/gone
 # Neither a fresh cache nor that legacy empty mirror may leak B.
 for CD in "$W/cache3" "$C8"; do
@@ -352,6 +391,7 @@ detached_at "$C8/registry/$EMPTY_KEY.git" "$EMPTY_B" || fail "the replacement mi
 # barrier right after detaching its verified clone of B, before replacing) must
 # not overwrite the fast one's repair to C.
 git init -q --bare "$W/empty2.git"
+git_no_maint "$W/empty2.git/config"
 C10="$W/cache10"
 E2_KEY=$(python3 -S -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$W/empty2.git")
 mkdir -p "$C10/registry"
@@ -360,6 +400,7 @@ git --git-dir "$C10/registry/$E2_KEY.git" symbolic-ref HEAD refs/heads/main
 mkdir -p "$W/src/emp2"
 printf '{"schema_version": 1, "packages": [{"name": "rb"}]}\n' > "$W/src/emp2/catalog.json"
 (cd "$W/src/emp2" && $G init -q && $G add -A && $G commit -q -m B && $G push -q "$W/empty2.git" main)
+git_no_maint "$W/src/emp2/.git/config"
 git --git-dir "$W/empty2.git" symbolic-ref HEAD refs/heads/main
 BAR2="$W/barrier2"
 mkdir -p "$BAR2/bin"
@@ -398,6 +439,7 @@ detached_at "$C10/registry/$E2_KEY.git" "$REPAIR_C" || fail "HEAD stays detached
 # The process holding the replace lock is killed (-9) mid-repair, under the
 # lock: the kernel drops the lock, so the next repair proceeds and publishes C.
 git init -q --bare "$W/empty3.git"
+git_no_maint "$W/empty3.git/config"
 C11="$W/cache11"
 E3_KEY=$(python3 -S -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$W/empty3.git")
 M11="$C11/registry/$E3_KEY.git"
@@ -408,6 +450,7 @@ mkdir -p "$M11.replace.lock"  # a lock directory left by an earlier pionc must n
 mkdir -p "$W/src/emp3"
 printf '{"schema_version": 1, "packages": [{"name": "rk"}]}\n' > "$W/src/emp3/catalog.json"
 (cd "$W/src/emp3" && $G init -q && $G add -A && $G commit -q -m C && $G push -q "$W/empty3.git" main)
+git_no_maint "$W/src/emp3/.git/config"
 git --git-dir "$W/empty3.git" symbolic-ref HEAD refs/heads/main
 export KILL_C=$(git -C "$W/src/emp3" rev-parse HEAD)
 BAR3="$W/barrier3"
@@ -500,6 +543,7 @@ printf 'version = "9.9.9"\ngit = "x"\n' > "$W/src/legacy/index/9bad.toml"
 printf 'version = "9.9.9"\ngit = "x"\n' > "$W/src/legacy/index/nested/gamma.toml"
 : > "$W/src/legacy/index/.gitkeep"
 (cd "$W/src/legacy" && $G init -q && $G add -A && $G commit -q -m legacy)
+git_no_maint "$W/src/legacy/.git/config"
 git clone -q --bare "$W/src/legacy" "$W/legacy.git"
 CATF=
 OUT=$("$PIONC" search --json --registry "$W/legacy.git")
@@ -521,6 +565,7 @@ for CASE in broken schema2 nullsum nullwasm badname; do
     badname) printf '{"schema_version": 1, "packages": [{"name": "bad name"}]}\n' ;;
   esac > "$W/src/$CASE/catalog.json"
   (cd "$W/src/$CASE" && $G init -q && $G add -A && $G commit -q -m "$CASE")
+  git_no_maint "$W/src/$CASE/.git/config"
   git clone -q --bare "$W/src/$CASE" "$W/$CASE.git"
   OUT=$(run_fail "$PIONC" search --json --registry "$W/$CASE.git")
   echo "search ($CASE catalog) -> $OUT"
@@ -533,6 +578,7 @@ for CASE in broken schema2 nullsum nullwasm badname; do
     badname) expect "$OUT" 'invalid package name' "invalid catalog package name" ;;
   esac
 done
+jcheck_flush
 ) > "$W/group2.log" 2>&1 &
 GROUP_PIDS="$GROUP_PIDS $!"
 
@@ -544,12 +590,16 @@ e2e_seed_ccver "$PION_CACHE_DIR"
 for KIND in whole thin; do
 (
 W="$W/$KIND"
+mkdir -p "$W"
+JCHECK_Q="$W/jcheck_g3.q"
+: > "$JCHECK_Q"
 mkdir -p "$W/src"
 if [ "$KIND" = thin ]; then R="file://$W"; else R="$W"; fi
 # --- the upstream default branch moves ----------------------------------------
 mkdir -p "$W/src/br"
 printf '{"schema_version": 1, "packages": [{"name": "first"}]}\n' > "$W/src/br/catalog.json"
 (cd "$W/src/br" && $G init -q && $G add -A && $G commit -q -m first)
+git_no_maint "$W/src/br/.git/config"
 git clone -q --bare "$W/src/br" "$W/br.git"
 C7="$W/cache7"
 OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --registry "$R/br.git")
@@ -613,6 +663,7 @@ detached_at "$M7" "$TRUNK_A" || fail "the legacy symbolic HEAD was detached at A
 mkdir -p "$W/src/cc"
 printf '{"schema_version": 1, "packages": [{"name": "ca"}]}\n' > "$W/src/cc/catalog.json"
 (cd "$W/src/cc" && $G init -q && $G add -A && $G commit -q -m A)
+git_no_maint "$W/src/cc/.git/config"
 git clone -q --bare "$W/src/cc" "$W/cc.git"
 C9="$W/cache9"
 PION_CACHE_DIR="$C9" "$PIONC" search --json --registry "$R/cc.git" > /dev/null
@@ -797,6 +848,8 @@ OUT=$(PATH="$W/tbin:$PATH" PION_CACHE_DIR="$C12" PION_GIT_RETRY_BACKOFF_MS=0 run
 expect "$OUT" '"code":"E_REGISTRY_UNREACHABLE"' "a registry that is not there"
 [ "$(sent ' clone ')" = 1 ] || fail "a registry that is not there is asked for once: $(cat "$TLOG")"
 
+jcheck_flush
+
 # --- Windows drive roots are local paths, `g:repo.git` is an scp remote -------
 OUT=$(run_fail "$PIONC" search --json --offline --registry C:)
 expect "$OUT" '"code":"E_REGISTRY_UNREACHABLE"' "--registry C: offline"
@@ -813,6 +866,7 @@ mkdir -p "$W/src/flocklib/src" "$W/flockapp/src"
 printf '[package]\nname = "flocklib"\nversion = "0.1.0"\n' > "$W/src/flocklib/pion.toml"
 printf 'pub fn answer() -> Int { 42 }\n' > "$W/src/flocklib/src/lib.pion"
 (cd "$W/src/flocklib" && $G init -q && $G add -A && $G commit -q -m init)
+git_no_maint "$W/src/flocklib/.git/config"
 git clone -q --bare "$W/src/flocklib" "$W/flocklib.git"
 FLOCK_REV=$(git --git-dir "$W/flocklib.git" rev-parse HEAD)
 cat > "$W/flockapp/pion.toml" <<TOML
@@ -924,6 +978,7 @@ OUT=$(PION_CACHE_DIR="$C_EX" "$PIONC" extract-lean --out "$W/ex_out1" --pkg pure
 expect "$OUT" '"ok":true' "extract-lean --pkg pure_core skips unrelated member and [workspace.dependencies] git deps"
 [ -f "$W/ex_out1/Px/PureCore.lean" ] || fail "extract-lean --pkg pure_core did not write Px/PureCore.lean"
 cmp -s "$W/exws/pion.lock" "$W/exws_lock.orig" || fail "extract-lean --pkg pure_core modified workspace pion.lock"
+e2e_seed_ccver "$C_EX"
 OUT=$(PION_CACHE_DIR="$C_EX" "$PIONC" extract-lean --out "$W/ex_out2" --pkg=pure_core --locked --offline --json "$W/exws")
 expect "$OUT" '"ok":true' "extract-lean --pkg=pure_core --locked --offline succeeds offline with workspace pion.lock"
 cmp -s "$W/exws/pion.lock" "$W/exws_lock.orig" || fail "extract-lean --pkg=pure_core --locked --offline modified workspace pion.lock"
@@ -1139,6 +1194,7 @@ TOML
 ln -s ../../base/src/lib.pion "$MREPO/packages/sympkg/src/lib.pion"
 
 git -C "$MREPO" init -q -b main
+git_no_maint "$MREPO/.git/config"
 git -C "$MREPO" config user.email "ci@example.com"
 git -C "$MREPO" config user.name "ci"
 git -C "$MREPO" add .
@@ -1183,6 +1239,7 @@ cat > "$UPREPO/other/src/lib.pion" <<'PION'
 pub fn upother_val() -> Int { 66 }
 PION
 git -C "$UPREPO" init -q -b main
+git_no_maint "$UPREPO/.git/config"
 git -C "$UPREPO" config user.email "ci@example.com"
 git -C "$UPREPO" config user.name "ci"
 git -C "$UPREPO" add .
@@ -1209,6 +1266,7 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
+e2e_seed_ccver "$C_SP"
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/sp_app1")
 [ "$OUT" = "17" ] || fail "sparse app1 expected 17, got: $OUT"
 SP1="$C_SP/git/sparse/$REV1"
@@ -1228,6 +1286,7 @@ grep -qx 'sub:packages/a' "$SP1.ro" || fail "expected sub:packages/a in $SP1.ro,
 # 2. Deleting sparse/<rev>.ro must NEVER promote sparse/<rev> to full "1": re-running a seals only sub:packages/a,
 #    and then packages/b at the SAME REV1 under --locked --offline merges cleanly!
 rm -f "$SP1.ro"
+e2e_seed_ccver "$C_SP"
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run --locked --offline "$W/sp_app1")
 [ "$OUT" = "17" ] || fail "unsealed sparse recovery app1 expected 17, got: $OUT"
 ! grep -qx '1' "$SP1.ro" || fail "unsealed sparse/<rev> was wrongly promoted to full '1'"
@@ -1259,6 +1318,7 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
+e2e_seed_ccver "$C_SP"
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run --locked --offline "$W/sp_app2")
 [ "$OUT" = "23" ] || fail "incremental offline sparse app2 expected 23, got: $OUT"
 [ -f "$SP1/packages/a/pion.toml" ] || fail "incremental merge disturbed packages/a"
@@ -1327,6 +1387,7 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
+e2e_seed_ccver "$C_CNAT"
 OUT=$(PION_CACHE_DIR="$C_CNAT" "$PIONC" run --locked --offline "$W/sp_cnat_merge_a")
 [ "$OUT" = "17" ] || fail "incremental merge a onto cnative expected 17, got: $OUT"
 [ ! -e "$C_CNAT/git/checkouts/$REV1" ] || fail "incremental merge promoted cnative to checkouts/<rev>"
@@ -1468,6 +1529,7 @@ nat_pkg w_link_pion '[link.windows]\nobjects = ["n/x.o"]' < /dev/null
 nat_pkg w_link_pure '' < /dev/null
 
 $G -C "$NATREPO" init -q
+git_no_maint "$NATREPO/.git/config"
 git -C "$NATREPO" config core.ignorecase false
 $G -C "$NATREPO" add .
 nat_entry() { git -C "$NATREPO" update-index --add --cacheinfo "$1,$2,$3"; } # <mode> <oid> <path>
@@ -1654,6 +1716,7 @@ printf 'pub fn r() -> Int { 1 }\n' > "$ROOTREPO/src/lib.pion"
 printf '[package]\nname = "w_root"\nversion = "0.1.0"\n[dependencies]\n# "../.."\nrootp = { path = "../.." }\n' > "$ROOTREPO/pk/w_root/pion.toml"
 printf 'pub fn pkg_val() -> Int { 1 }\n' > "$ROOTREPO/pk/w_root/src/lib.pion"
 $G -C "$ROOTREPO" init -q
+git_no_maint "$ROOTREPO/.git/config"
 $G -C "$ROOTREPO" add .
 $G -C "$ROOTREPO" commit -q -m root1
 ROOTREV=$(git -C "$ROOTREPO" rev-parse HEAD)
@@ -1727,6 +1790,7 @@ if [ -n "$NAT_ASM" ]; then
   cp -R "$W/cache_n_incbin/git/repos-v2" "$C_OLD/git/"
   cp -R "$NATREPO/pk/n_incbin" "$C_OLD/git/sparse/$NATREV/pk/"
   older "$C_OLD" n_incbin
+  e2e_seed_ccver "$C_OLD"
   OUT=$(PION_CACHE_DIR="$C_OLD" "$PIONC" run --locked --offline "$W/nat_n_incbin") || fail "older sparse checkout without its .incbin file still does not build"
   [ "$OUT" = 7 ] || fail "older sparse checkout expected 7, got: $OUT"
 fi
@@ -1754,12 +1818,14 @@ older "$C_OLD" n_macro
 cp "$SP_OLD.ro" "$W/seal.old"
 PATH="$W/no_git:$PATH" PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked "$W/nat_n_macro" > /dev/null || fail "older sparse checkout unusable when git fails"
 mv "$C_OLD/git/repos-v2" "$W/older_mirrors"
+e2e_seed_ccver "$C_OLD"
 OUT=$(PION_CACHE_DIR="$C_OLD" "$PIONC" run --locked --offline "$W/nat_n_macro" -- --json 2> "$W/older.err") || fail "older sparse checkout unusable offline without a mirror"
 [ "$(grep -c "note: commit $(printf %.12s "$NATREV") of .*PION_GIT_REPLAN_RETRY_MS=0" "$W/older.err")" = 1 ] || fail "expected one note about the older checkout: $(cat "$W/older.err")"
 PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --json --locked --offline "$W/nat_n_macro" 2> "$W/older.err" > /dev/null || fail "older sparse checkout unusable under --json"
 [ ! -s "$W/older.err" ] || fail "--json wrote to stderr: $(cat "$W/older.err")"
 [ "$OUT" = 1 ] || fail "older sparse checkout offline expected 1, got: $OUT"
 mv "$NATREPO" "$NATREPO.away"
+e2e_seed_ccver "$C_OLD"
 OUT=$(PION_CACHE_DIR="$C_OLD" "$PIONC" run --locked "$W/nat_n_macro") || fail "older sparse checkout unusable without its remote"
 [ "$OUT" = 1 ] || fail "older sparse checkout without its remote expected 1, got: $OUT"
 cmp "$SP_OLD.ro" "$W/seal.old" || fail "a checkout that was not planned again got a new seal"
@@ -1788,6 +1854,7 @@ for GIT_DIR_NAME in git sparse; do
   rm -f "$SP_OLD/pk/shared/flag.h"
   printf 'sub:pk/n_walk\n' > "$SP_OLD.ro"
   mv "$C_OLD/$GIT_DIR_NAME/repos-v2" "$W/probe_mirrors"
+  e2e_seed_ccver "$C_OLD"
   OUT=$(PION_CACHE_DIR="$C_OLD" PION_GIT_CACHE_DIR="$C_OLD/$GIT_DIR_NAME" "$PIONC" run --locked --offline "$W/nat_n_walk") || fail "older checkout without a header does not build"
   [ "$OUT" = 0 ] || fail "older checkout without the header expected 0, got: $OUT"
   ! PION_CACHE_DIR="$C_OLD" PION_GIT_CACHE_DIR="$C_OLD/$GIT_DIR_NAME" "$PIONC" test --locked --offline "$W/nat_n_walk" > "$W/probe.out" 2>&1 || fail "the test passes without the header"
@@ -1795,8 +1862,10 @@ for GIT_DIR_NAME in git sparse; do
   [ -n "$(ls "$C_OLD/obj" | grep '^cstub_dep_')" ] || fail "the object made without the header was not cached: this tests nothing"
   rm -rf "$C_OLD/$GIT_DIR_NAME/repos-v2" # holds a lock file by now
   mv "$W/probe_mirrors" "$C_OLD/$GIT_DIR_NAME/repos-v2"
+  e2e_seed_ccver "$C_OLD"
   OUT=$(PION_CACHE_DIR="$C_OLD" PION_GIT_CACHE_DIR="$C_OLD/$GIT_DIR_NAME" "$PIONC" run --locked --offline "$W/nat_n_walk") || fail "build after the header was added failed"
   [ "$OUT" = 1 ] || fail "the header is there, the program still has the object made without it: $OUT"
+  e2e_seed_ccver "$C_OLD"
   PION_CACHE_DIR="$C_OLD" PION_GIT_CACHE_DIR="$C_OLD/$GIT_DIR_NAME" "$PIONC" test --locked --offline "$W/nat_n_walk" > "$W/probe.out" 2>&1 || fail "the header is there, the test still has the object made without it: $(cat "$W/probe.out")"
   python3 "$W/nat_same.py" "$W/nat_whole" "$SP_OLD" pk/n_walk || fail "n_walk: the header was not added"
 done
@@ -1903,6 +1972,7 @@ printf '#include "../../shared/common.h"\nint64_t d2_c(int64_t x) { return dual_
 printf 'extern "C" fn d2_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { d2_c(2) } }\n' > "$DUALREPO/packages/d2/src/lib.pion"
 
 $G -C "$DUALREPO" init -q
+git_no_maint "$DUALREPO/.git/config"
 $G -C "$DUALREPO" add .
 $G -C "$DUALREPO" commit -q -m "dual1"
 DUALREV=$(git -C "$DUALREPO" rev-parse HEAD)
@@ -1922,6 +1992,7 @@ d1 = { git = "$DUALREPO", rev = "$DUALREV", subdir = "packages/d1" }
 allow_deps = ["d1"]
 TOML
 printf 'import "d1"\npub fn main(world : World) -> Int {\n  io_println(world, d1::pkg_val().to_string())\n  0\n}\n' > "$W/app_d1/src/main.pion"
+e2e_seed_ccver "$C_DUAL"
 OUT=$(PION_CACHE_DIR="$C_DUAL" "$PIONC" run "$W/app_d1")
 [ "$OUT" = "101" ] || fail "dual d1 expected 101, got: $OUT"
 SPDUAL="$C_DUAL/git/sparse/$DUALREV"
@@ -1957,6 +2028,7 @@ rev = "$DUALREV"
 subdir = "packages/d2"
 TOML
 printf 'import "d2"\npub fn main(world : World) -> Int {\n  io_println(world, d2::pkg_val().to_string())\n  0\n}\n' > "$W/app_d2/src/main.pion"
+e2e_seed_ccver "$C_DUAL"
 OUT=$(PION_CACHE_DIR="$C_DUAL" "$PIONC" run --locked --offline "$W/app_d2")
 [ "$OUT" = "202" ] || fail "dual d2 expected 202, got: $OUT"
 [ ! -e "$C_DUAL/git/checkouts/$DUALREV" ] || fail "dual d2 merge promoted to full checkout"
@@ -2017,6 +2089,7 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
+e2e_seed_ccver "$C_DUAL12"
 OUT=$(PION_CACHE_DIR="$C_DUAL12" "$PIONC" run --locked "$W/app_d12")
 [ "$OUT" = "303" ] || fail "dual same-plan d1+d2 expected 303, got: $OUT"
 SPDUAL12="$C_DUAL12/git/sparse/$DUALREV"
@@ -2070,6 +2143,7 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
+e2e_seed_ccver "$C_SP"
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/up_sub_app")
 [ "$OUT" = "44" ] || fail "up_sub_app expected 44, got: $OUT"
 SPUP="$C_SP/git/sparse/$UPREV"
@@ -2093,6 +2167,7 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
+e2e_seed_ccver "$C_SP"
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/up_root_app")
 [ "$OUT" = "55" ] || fail "up_root_app expected 55, got: $OUT"
 [ -f "$FULLUP/other/pion.toml" ] || fail "full checkout missing other/"
@@ -2101,6 +2176,7 @@ grep -qx '1' "$FULLUP.ro" || fail "expected full seal '1' in checkouts/<rev>.ro"
 
 # A missing root manifest must be restored in the full tree, even offline.
 rm -f "$FULLUP/pion.toml"
+e2e_seed_ccver "$C_SP"
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run --locked --offline "$W/up_root_app")
 [ "$OUT" = 55 ] && [ -f "$FULLUP/pion.toml" ] || fail "missing root manifest after repair"
 
@@ -2157,6 +2233,7 @@ e2e_seed_ccver "$C_BATCH"
 mkdir -p "$C_BATCH/git/sparse/$REV2" "$C_BATCH/git/checkouts/$REV2"
 printf '1\n' > "$C_BATCH/git/checkouts/$REV2.ro"
 printf 'sub:packages/b\n' > "$C_BATCH/git/sparse/$REV2.ro"
+e2e_seed_ccver "$C_BATCH"
 OUT=$(PATH="$MBAR/bin:$PATH" PION_CACHE_DIR="$C_BATCH" "$PIONC" run --locked "$W/batch_app")
 [ "$OUT" = "46" ] || fail "batch_app expected 46, got: $OUT"
 N_BFETCH=$(wc -l < "$MBAR/fetches.log" | tr -d ' ')
@@ -2225,6 +2302,7 @@ cat > "$PR_REPO/packages/p/src/lib.pion" <<'PION'
 pub fn p_val() -> Int { 10 }
 PION
 git -C "$PR_REPO" init -q -b main
+git_no_maint "$PR_REPO/.git/config"
 git -C "$PR_REPO" config user.email "ci@example.com"
 git -C "$PR_REPO" config user.name "ci"
 git -C "$PR_REPO" add .
@@ -2547,6 +2625,8 @@ GROUP_PIDS="$GROUP_PIDS $!"
 set -eu
 G6="$W/g6"
 mkdir -p "$G6"
+JCHECK_Q="$W/jcheck_g6.q"
+: > "$JCHECK_Q"
 G6_GIT_LOG="$G6/git.log"
 mkdir -p "$G6/shim"
 cat > "$G6/shim/git" <<SH
@@ -2607,6 +2687,7 @@ mkdir -p "$R6/indirect/src"
 cp "$R6/libs/l6b/src/lib.pion" "$R6/indirect/src/"
 ln -s ../libs/l6b/pion.toml "$R6/indirect/pion.toml"
 $G -C "$R6" init -q
+git_no_maint "$R6/.git/config"
 $G -C "$R6" add .
 $G -C "$R6" commit -q -m g6v1
 $G -C "$R6" tag g6-v1
@@ -2731,6 +2812,7 @@ printf '1\n' > "$FC6.ro"
 KEY6=$(basename "$C6A"/git/repos-v2/*.git)
 for bucket in repos repos-v2; do
   $G init -q --bare "$GC6/$bucket/$KEY6"
+  git_no_maint "$GC6/$bucket/$KEY6/config"
 done
 for source in PION_GIT_CACHE_DIR PION_DEP_CACHE_DIR PION_CACHE_DIR; do
   root="$G6/restore"
@@ -2859,6 +2941,7 @@ cmp "$G6/partial/pion.lock" "$G6/saved.lock"
   cp "$R6/pion.toml" "$N/subrepo/"
   R6="$N"
   $G -C "$N" init -q
+  git_no_maint "$N/.git/config"
   $G -C "$N" add .
   $G -C "$N" commit -q -m nested
   $G -C "$N" tag g6-v1
@@ -2893,6 +2976,7 @@ cmp "$G6/partial/pion.lock" "$G6/saved.lock"
   cp -R "$R6/libs/l6a" "$N/subrepo/libs/"
   R6="$N"
   $G -C "$N" init -q
+  git_no_maint "$N/.git/config"
   $G -C "$N" add .
   $G -C "$N" commit -q -m no-workspace
   $G -C "$N" tag g6-v1
@@ -2969,6 +3053,7 @@ version = "0.1.0"
 TOML
 printf 'pub fn l6a_val() -> Int { 62 }\n' > "$R6S/pkg/src/lib.pion"
 $G -C "$R6S" init -q
+git_no_maint "$R6S/.git/config"
 $G -C "$R6S" add .
 $G -C "$R6S" commit -q -m symroot
 R6SV=$(git -C "$R6S" rev-parse HEAD)
@@ -3104,6 +3189,7 @@ printf 'import "n6c"\npub fn l6a_val() -> Int { n6c::n6c_val() + 1 }\n' > "$R6N/
 printf '[package]\nname = "n6c"\nversion = "0.1.0"\n' > "$R6N/libs/n6p/child/pion.toml"
 printf 'pub fn n6c_val() -> Int { 70 }\n' > "$R6N/libs/n6p/child/src/lib.pion"
 $G -C "$R6N" init -q
+git_no_maint "$R6N/.git/config"
 $G -C "$R6N" add .
 $G -C "$R6N" commit -q -m nest
 $G -C "$R6N" tag n6-v1
@@ -3128,6 +3214,7 @@ while [ "$J" -le 512 ]; do
   J=$((J + 1))
 done
 $G init -q --object-format=sha256 "$R6R"
+git_no_maint "$R6R/config"
 $G -C "$R6R" add .
 $G -C "$R6R" commit -q -m reg
 G6_BIG_ENV=$(python3 -S -c 'print("x" * (112 * 1024))')
@@ -3146,6 +3233,7 @@ printf 'pub fn l6a_val() -> Int { 80 }\n' > "$R6K/pkgs/g*x/src/lib.pion"
 printf '[package]\nname = "decoy"\nversion = "0.1.0"\n' > "$R6K/pkgs/gYx/pion.toml"
 printf 'pub fn d() -> Int { 0 }\n' > "$R6K/pkgs/gYx/src/lib.pion"
 $G -C "$R6K" init -q
+git_no_maint "$R6K/.git/config"
 $G -C "$R6K" add .
 $G -C "$R6K" commit -q -m glob
 $G -C "$R6K" tag k1
@@ -3181,6 +3269,7 @@ while [ "$J" -le 500 ]; do
   J=$((J + 1))
 done
 $G -C "$R6L" init -q
+git_no_maint "$R6L/.git/config"
 $G -C "$R6L" add .
 $G -C "$R6L" commit -q -m deep
 mkdir -p "$G6/shim_bytes"
@@ -3202,6 +3291,7 @@ jcheck "$L_OUT" 'names == ["l6p"] and d["format"] == "index"' "g6 L: index/ with
 L_MAX=$(sed -n 's/^LSBYTES //p' "$G6_GIT_LOG" | sort -n | tail -1)
 [ -n "$L_MAX" ] && [ "$L_MAX" -lt 2048 ] || fail "g6 L: registry listing read $L_MAX bytes (nested index/archive must not be listed)"
 echo "git dep planning (9-run cold sparse budget, 0-run warm, symlinked ancestor/manifest/level-2 fallback, missing subdir, concurrent pin, corrupt objects fail closed, keep anchors after full fetch incl. failing --batch-check, nested package 8 runs, 512-entry SHA-256 index under 512 KiB stack + 112 KiB env, GIT_{LITERAL,NOGLOB,GLOB,ICASE}_PATHSPECS=1 + glob-named dirs, non-recursive index/ listing) -> OK"
+jcheck_flush
 ) > "$W/group6.log" 2>&1 &
 GROUP_PIDS="$GROUP_PIDS $!"
 

@@ -76,10 +76,9 @@ main_inits() {
 # step <name> <mid body> <expected output> <mid called: yes|no>
 step() {
   printf '%s\n' "$2" > "$WS/mid/src/lib.pion"
-  "$PIONC" build --release -o "$TMP_DIR/$1.bin" "$WS/app" > "$TMP_DIR/$1.log" 2>&1 || { cat "$TMP_DIR/$1.log" >&2; fail "$1: build"; }
+  "$PIONC" build --release --emit-ssa "$TMP_DIR/$1.ssa" -o "$TMP_DIR/$1.bin" "$WS/app" > "$TMP_DIR/$1.log" 2>&1 || { cat "$TMP_DIR/$1.log" >&2; fail "$1: build"; }
   OUT="$("$TMP_DIR/$1.bin" | tr -d '\r')"
   [ "$OUT" = "$3" ] || fail "$1: printed '$OUT', expected '$3'"
-  "$PIONC" build --release --emit-ssa "$TMP_DIR/$1.ssa" "$WS/app" > "$TMP_DIR/$1.ssa.log" 2>&1 || { cat "$TMP_DIR/$1.ssa.log" >&2; fail "$1: emit-ssa"; }
   INITS="$(main_inits "$TMP_DIR/$1.ssa")"
   printf '%s\n' "$INITS" | grep -q '_leaf_' || fail "$1: main does not initialize leaf: $INITS"
   if [ "$4" = yes ]; then

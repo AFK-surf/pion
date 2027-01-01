@@ -17,6 +17,8 @@ if [ "${1:-}" = "--group" ]; then
   trap 'rm -rf "$G_TMP"' EXIT
   export PION_CACHE_DIR="$G_TMP/cas"
   mkdir -p "$PION_CACHE_DIR"
+  . "$ROOT_DIR/tests/e2e/lib.sh"
+  e2e_seed_ccver "$PION_CACHE_DIR"
   case "$GROUP" in
     strict_stub)
       STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC" check --json "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
@@ -1277,7 +1279,7 @@ E2E_CMDS="$TMP_DIR/e2e_cmds.txt"
 if [ "$MODE" = "e2e" ] && [ "${PION_SKIP_CORE_TEST:-0}" != "1" ]; then
   # Hoist core-test.sh ahead of static suites so shard 0 starts its heaviest task at t=0
   # (aligned with verify-all.sh). The cli unit tests build C with the host cc, which may run `as`: ORIG_PATH.
-  printf '%s\n' 'PATH="$ORIG_PATH" PION_CACHE_DIR="$OUT_DIR/cas_core_e2e" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"; RC=$?; rm -rf "$OUT_DIR/cas_core_e2e"; exit $RC' >> "$E2E_CMDS"
+  printf '%s\n' '. "$ROOT_DIR/tests/e2e/lib.sh"; e2e_seed_ccver "$OUT_DIR/cas_core_e2e"; PATH="$ORIG_PATH" PION_CACHE_DIR="$OUT_DIR/cas_core_e2e" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"; RC=$?; rm -rf "$OUT_DIR/cas_core_e2e"; exit $RC' >> "$E2E_CMDS"
 fi
 cat >> "$E2E_CMDS" <<'E2E'
 # `# shard K` at the end of a line is its CI shard among the 2 Linux x86_64 E2E shards (Linux ARM64 runs the whole list): `python3 scripts/e2e-shards.py check` (CI policy step) balances them by predicted wall time, `rebalance` fixes them. A new line needs one; a line generated below goes by a hash of its name.
@@ -1290,6 +1292,8 @@ PION_P116_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$PIONC"  # shard 1
 # P29-C: zero-toolchain WebAssembly (--target wasm32 + runtime/pion_wasm_rt.mjs + 4 V1 benchmarks in Node.js).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p29c_wasm32/run_e2e.sh" "$PIONC"  # shard 1
+# P32-D: external path/git deps inherit `{ workspace = true }` from their own enclosing [workspace], never the consumer's.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32d_external_ws_dep/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=2/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC"  # shard 0
@@ -1652,8 +1656,6 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p33b_incremental_cas/run_e2e.sh" "$PIO
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/xpkg_generic_hot_inline/run_e2e.sh" "$PIONC"  # shard 1
 # `--diag-compile` on a manifest workspace with c_sources: ws_* stages, package wave and compiled packages as units (cold --jobs 1 / 4, warm).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile_workspace/run_e2e.sh" "$PIONC"  # shard 1
-# P32-D: external path/git deps inherit `{ workspace = true }` from their own enclosing [workspace], never the consumer's.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32d_external_ws_dep/run_e2e.sh" "$PIONC"  # shard 1
 # P1D-2: caller-stack sret for concrete small tuples (2..=8) & boxed Result[T, E] (Native dev/release, Wasm32, ASan/LSan, 0 allocs / 0 RC).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p1d2_sret_tuple_res/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p73_deep_rc_drop/run_e2e.sh" "$PIONC"  # shard 1
