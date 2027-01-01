@@ -1226,3 +1226,297 @@ test "derive: ToTree supports generics, enums, interop, fail-closed checks, and 
   let bad_gen_js = check_result_to_json(bad_gen.diagnostics)
   assert_true(str_contains(bad_gen_js, "E_DERIVE_ATTR") && str_contains(bad_gen_js, "ToTree"), "BadGen: " + bad_gen_js)
 }
+
+///|
+test "derive: FromTree interoperates with hand-written read_tree and read_tree_opt" {
+  let jsrc =
+    #|pub trait TreeNode {
+    #|  fn is_object(self : Self) -> Bool
+    #|  fn is_array(self : Self) -> Bool
+    #|  fn places(self : Self) -> Int
+    #|  fn keys_unique(self : Self) -> Bool
+    #|  fn has_place(self : Self, i : Int) -> Bool
+    #|  fn key_at(self : Self, i : Int) -> String
+    #|  fn node_at(self : Self, i : Int) -> Self
+    #|  fn child(self : Self, key : String) -> Option[Self]
+    #|  fn as_string(self : Self) -> Option[String]
+    #|  fn as_bool(self : Self) -> Option[Bool]
+    #|  fn as_int64(self : Self) -> Option[Int64]
+    #|  fn as_double(self : Self) -> Option[Double]
+    #|  fn is_same(self : Self, other : Self) -> Bool
+    #|}
+    #|pub fn tree_same[N : TreeNode, T](v : Option[N], prev : Option[(N, T)]) -> Option[T] { None }
+    #|pub fn tree_prev[N, T](prev : Option[(N, T)]) -> (Option[N], Option[T]) { (None, None) }
+    #|pub fn tree_pair[N, T, F](prev : Option[(N, T)], old : Option[F]) -> Option[(N, F)] { None }
+    #|pub fn tree_enum_tag[N : TreeNode](v : Option[N], keys : String, n : Int) -> Option[(FixedArray[Int], String)] { None }
+    #|pub fn tree_places[N : TreeNode](v : Option[N], keys : String, n : Int) -> FixedArray[Int] { FixedArray::make(n, -1) }
+    #|pub fn tree_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[N] { None }
+    #|pub fn tree_object_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[N] { None }
+    #|pub fn tree_string_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[String] { None }
+    #|pub fn tree_bool_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Bool] { None }
+    #|pub fn tree_int_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Int] { None }
+    #|pub fn tree_int64_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Int64] { None }
+    #|pub fn tree_double_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Double] { None }
+    #|pub fn tree_int[N : TreeNode](x : N) -> Option[Int] { None }
+    #|pub fn tree_was[N : TreeNode, F](v : Option[N], at : FixedArray[Int], j : Int, was : Option[N], old : Option[F]) -> Option[(N, F)] { None }
+    #|pub fn tree_still_lacks[N : TreeNode](at : FixedArray[Int], j : Int, was : Option[N], key : String) -> Bool { false }
+    #|pub fn tree_list[T](got : Option[ImmArray[T]], old : Option[ImmArray[T]]) -> ImmArray[T] { ImmArray::new() }
+    #|pub fn tree_items[N : TreeNode, T](v : Option[N], prev : Option[(N, ImmArray[T])], one : (N) -> Option[T]) -> Option[ImmArray[T]] { None }
+    #|pub fn tree_rows[N : TreeNode, T](v : Option[N], prev : Option[(N, ImmArray[T])], one : (N, Option[(N, T)]) -> T) -> Option[ImmArray[T]] { None }
+    #|pub fn tree_opt_rows[N : TreeNode, T](v : Option[N], prev : Option[(N, ImmArray[T])], one : (N, Option[(N, T)]) -> Option[T]) -> Option[ImmArray[T]] { None }
+    #|pub fn tree_entries[N : TreeNode, T](v : Option[N], prev : Option[(N, ImmArray[T])], key : (T) -> String, one : (String, N, Option[(N, T)]) -> Option[T]) -> Option[ImmArray[T]] { None }
+  let jprov = check_source_files_with_imports("json", ["tree.pion"], [jsrc], [], true)
+  assert_true(jprov.diagnostics.length() == 0, check_result_to_json(jprov.diagnostics))
+  // Cross-file same-package: custom types live in `custom.pion` (derive_count == 0).
+  let custom_src =
+    #|import "json"
+    #|pub trait TreeField {
+    #|  fn from_str(s : String) -> Option[Self]
+    #|}
+    #|pub struct Entry {
+    #|  pub raw : String
+    #|}
+    #|impl TreeField for Entry {
+    #|  fn from_str(s : String) -> Option[Entry] {
+    #|    Some(Entry::{ raw: s })
+    #|  }
+    #|}
+    #|pub struct Rows[T] {
+    #|  pub items : ImmArray[T]
+    #|}
+    #|pub fn Rows::empty[T]() -> Rows[T] {
+    #|  Rows::{ items: ImmArray::new() }
+    #|}
+    #|pub fn Rows::read_tree[T, N : json::TreeNode](v : Option[N], prev : Option[(N, Rows[T])], r0 : (Option[N], Option[(N, T)]) -> Option[T]) -> Rows[T] {
+    #|  Rows::empty()
+    #|}
+    #|pub fn Rows::read_tree_opt[T, N : json::TreeNode](v : Option[N], prev : Option[(N, Rows[T])], r0 : (Option[N], Option[(N, T)]) -> Option[T]) -> Option[Rows[T]] {
+    #|  None
+    #|}
+    #|pub struct RowsOnlyRt[T] {
+    #|  pub items : ImmArray[T]
+    #|}
+    #|pub fn RowsOnlyRt::read_tree[T, N : json::TreeNode](v : Option[N], prev : Option[(N, RowsOnlyRt[T])], r0 : (Option[N], Option[(N, T)]) -> Option[T]) -> RowsOnlyRt[T] {
+    #|  RowsOnlyRt::{ items: ImmArray::new() }
+    #|}
+    #|pub struct Fields[T] {
+    #|  pub pairs : ImmArray[(String, T)]
+    #|}
+    #|pub fn Fields::empty[T]() -> Fields[T] {
+    #|  Fields::{ pairs: ImmArray::new() }
+    #|}
+    #|pub fn Fields::read_tree_opt[T : TreeField, N : json::TreeNode](v : Option[N], prev : Option[(N, Fields[T])]) -> Option[Fields[T]] {
+    #|  None
+    #|}
+    #|pub struct FieldsBoth[T] {
+    #|  pub pairs : ImmArray[(String, T)]
+    #|}
+    #|pub fn FieldsBoth::read_tree[T : TreeField, N : json::TreeNode](v : Option[N], prev : Option[(N, FieldsBoth[T])]) -> FieldsBoth[T] {
+    #|  FieldsBoth::{ pairs: ImmArray::new() }
+    #|}
+    #|pub fn FieldsBoth::read_tree_opt[T : TreeField, N : json::TreeNode](v : Option[N], prev : Option[(N, FieldsBoth[T])]) -> Option[FieldsBoth[T]] {
+    #|  None
+    #|}
+    #|pub struct OptFields[T] {
+    #|  pub count : Int
+    #|}
+    #|pub fn OptFields::read_tree_opt[T, N : json::TreeNode](v : Option[N], prev : Option[(N, OptFields[T])]) -> Option[OptFields[T]] {
+    #|  None
+    #|}
+    #|pub struct Tag {
+    #|  pub text : String
+    #|}
+    #|pub fn Tag::empty() -> Tag {
+    #|  Tag::{ text: "" }
+    #|}
+    #|pub fn Tag::read_tree_opt[N : json::TreeNode](v : Option[N], prev : Option[(N, Tag)]) -> Option[Tag] {
+    #|  None
+    #|}
+    #|pub struct BareTag {
+    #|  pub text : String
+    #|}
+    #|pub fn BareTag::read_tree[N : json::TreeNode](v : Option[N], prev : Option[(N, BareTag)]) -> BareTag {
+    #|  BareTag::{ text: "" }
+    #|}
+    #|pub struct PrivRows[T] {
+    #|  pub items : ImmArray[T]
+    #|}
+    #|fn PrivRows::read_tree[T, N : json::TreeNode](v : Option[N], prev : Option[(N, PrivRows[T])], r0 : (Option[N], Option[(N, T)]) -> Option[T]) -> PrivRows[T] {
+    #|  PrivRows::{ items: ImmArray::new() }
+    #|}
+    #|pub struct BadCb[T] {
+    #|  pub x : Int
+    #|}
+    #|pub fn BadCb::read_tree[T, N : json::TreeNode](v : Option[N], prev : Option[(N, BadCb[T])], r0 : Int, r1 : Int) -> BadCb[T] {
+    #|  BadCb::{ x: 0 }
+    #|}
+    #|pub struct BadCbOpt[T] {
+    #|  pub x : Int
+    #|}
+    #|pub fn BadCbOpt::read_tree[T, N : json::TreeNode](v : Option[N], prev : Option[(N, BadCbOpt[T])], r0 : (Option[N], Option[(N, T)]) -> Option[T]) -> BadCbOpt[T] {
+    #|  BadCbOpt::{ x: 0 }
+    #|}
+    #|pub fn BadCbOpt::read_tree_opt[T, N : json::TreeNode](v : Option[N], prev : Option[(N, BadCbOpt[T])], r0 : Int, r1 : Int) -> Option[BadCbOpt[T]] {
+    #|  None
+    #|}
+    #|pub struct BadCb0 {
+    #|  pub x : Int
+    #|}
+    #|pub fn BadCb0::read_tree[N : json::TreeNode](v : Option[N], prev : Option[(N, BadCb0)], r0 : Int) -> BadCb0 {
+    #|  BadCb0::{ x: 0 }
+    #|}
+    #|pub struct UnsafeRows[T] {
+    #|  pub items : ImmArray[T]
+    #|}
+    #|pub unsafe fn UnsafeRows::read_tree[T, N : json::TreeNode](v : Option[N], prev : Option[(N, UnsafeRows[T])], r0 : (Option[N], Option[(N, T)]) -> Option[T]) -> UnsafeRows[T] {
+    #|  UnsafeRows::{ items: ImmArray::new() }
+    #|}
+    #|pub struct Raw[T] {
+    #|  pub a : Option[T]
+    #|}
+    #|pub fn pad1() -> Int { 1 }
+    #|pub fn pad2() -> Int { 2 }
+    #|pub fn pad3() -> Int { 3 }
+    #|pub fn pad4() -> Int { 4 }
+  let local_doc_src =
+    #|import "json"
+    #|#derive(FromTree)
+    #|pub struct Item {
+    #|  pub name : String
+    #|}
+    #|#derive(FromTree)
+    #|#json(entry)
+    #|pub struct EntryRow {
+    #|  pub key : String
+    #|  pub value : Fields[Entry]
+    #|}
+    #|#derive(FromTree)
+    #|#json(tag = "t", content = "c")
+    #|pub enum Ev {
+    #|  None
+    #|  List(Rows[Item])
+    #|  MapOpt(Option[Fields[Entry]])
+    #|  Label(Tag)
+    #|}
+    #|#derive(FromTree)
+    #|pub struct LocalDoc[A] {
+    #|  pub rows : Rows[Item]
+    #|  pub opt_rows : Option[Rows[Item]]
+    #|  #json(default = Rows::empty())
+    #|  pub def_rows : Rows[Item]
+    #|  pub only_rt_opt : Option[RowsOnlyRt[Item]]
+    #|  pub only_rt_bare : RowsOnlyRt[Item]
+    #|  pub opt_fields : Option[Fields[Entry]]
+    #|  #json(default = Fields::empty())
+    #|  pub def_fields : Fields[Entry]
+    #|  pub bare_fields : FieldsBoth[Entry]
+    #|  pub opt_tag : Option[Tag]
+    #|  #json(default = Tag::empty())
+    #|  pub def_tag : Tag
+    #|  pub bare_tag : BareTag
+    #|  pub gen_rows : Rows[A]
+    #|  pub nested : Rows[Fields[Entry]]
+    #|  pub entry_rows : ImmArray[EntryRow]
+    #|  pub ev : Option[Ev]
+    #|  pub priv_rows : PrivRows[Item]
+    #|}
+  let same_pkg = check_source_files_with_imports("lib", ["custom.pion", "doc.pion"], [custom_src, local_doc_src], [imported_pkg_new("json", jprov.tc)], true)
+  assert_true(same_pkg.diagnostics.length() == 0, "same_pkg: " + check_result_to_json(same_pkg.diagnostics))
+  // Cross-package via `.pionstub`.
+  let lib = check_source_files_with_imports("lib", ["lib.pion"], [custom_src], [imported_pkg_new("json", jprov.tc)], true)
+  assert_true(lib.diagnostics.length() == 0, "lib: " + check_result_to_json(lib.diagnostics))
+  let lib_stub = match emit_pion_stub_checked(lib.pkg, "", "") {
+    Ok(s) => s
+    Err(e) => {
+      assert_true(false, "emit_pion_stub_checked failed: " + e)
+      ""
+    }
+  }
+  let lib_from_stub = check_source_files_with_imports("lib", ["lib.pionstub"], [lib_stub], [imported_pkg_new("json", jprov.tc)], true)
+  assert_true(lib_from_stub.diagnostics.length() == 0, "lib_from_stub: " + check_result_to_json(lib_from_stub.diagnostics))
+  assert_true(str_contains(lib_stub, "pub struct Rows"), "lib_stub missing Rows: " + lib_stub)
+  let app_src =
+    #|import "json"
+    #|import "lib"
+    #|#derive(FromTree)
+    #|pub struct Item {
+    #|  pub name : String
+    #|}
+    #|#derive(FromTree)
+    #|pub struct AppDoc[A] {
+    #|  pub rows : lib::Rows[Item]
+    #|  pub opt_rows : Option[lib::Rows[Item]]
+    #|  #json(default = lib::Rows::empty())
+    #|  pub def_rows : lib::Rows[Item]
+    #|  pub opt_fields : Option[lib::Fields[lib::Entry]]
+    #|  #json(default = lib::Fields::empty())
+    #|  pub def_fields : lib::Fields[lib::Entry]
+    #|  pub bare_fields : lib::FieldsBoth[lib::Entry]
+    #|  pub opt_tag : Option[lib::Tag]
+    #|  #json(default = lib::Tag::empty())
+    #|  pub def_tag : lib::Tag
+    #|  pub bare_tag : lib::BareTag
+    #|  pub gen_rows : lib::Rows[A]
+    #|  pub nested : lib::Rows[lib::Fields[lib::Entry]]
+    #|  pub opt_targ : Option[lib::OptFields[Option[String]]]
+    #|}
+  let app = check_source_files_with_imports(
+    "app",
+    ["app.pion"],
+    [app_src],
+    [imported_pkg_new("json", jprov.tc), imported_pkg_new("lib", lib_from_stub.tc)],
+    true,
+  )
+  assert_true(app.diagnostics.length() == 0, "app: " + check_result_to_json(app.diagnostics))
+  // Negative regressions (same-package and cross-package).
+  let bad_same = fn(label : String, field : String, needle : String) {
+    let r = check_source_files_with_imports(
+      "lib",
+      ["custom.pion", "bad.pion"],
+      [custom_src, "import \"json\"\n#derive(FromTree)\nstruct BadDoc {\n  " + field + "\n}\n"],
+      [imported_pkg_new("json", jprov.tc)],
+      true,
+    )
+    let js = check_result_to_json(r.diagnostics)
+    assert_true(str_contains(js, "E_DERIVE_UNSUPPORTED") && str_contains(js, needle), label + ": " + js)
+  }
+  bad_same("same raw generic", "r : Raw[Int]", "does not derive `FromTree`")
+  bad_same("same bare opt-only generic", "f : Fields[Entry]", "defines `read_tree_opt` without `read_tree`")
+  bad_same("same bare opt-only scalar", "t : Tag", "defines `read_tree_opt` without `read_tree`")
+  bad_same("same bad cb count", "b : BadCb[Int]", "reader callbacks")
+  bad_same("same bad cb0 count", "b : BadCb0", "reader callbacks")
+  bad_same("same bad opt cb count", "b : Option[BadCbOpt[Int]]", "reader callbacks")
+  bad_same("same unsafe reader", "u : UnsafeRows[Int]", "does not derive `FromTree`")
+  bad_same("same Option arg to cb reader", "r : Rows[Option[Int]]", "cannot be passed as a type argument")
+  bad_same("same bad type arity", "r : Rows[Int, Int]", "expects 1 type arguments")
+  let bad_xpkg = fn(label : String, field : String, needle : String) {
+    let r = check_source_files_with_imports(
+      "app",
+      ["bad.pion"],
+      ["import \"json\"\nimport \"lib\"\n#derive(FromTree)\nstruct BadDoc {\n  " + field + "\n}\n"],
+      [imported_pkg_new("json", jprov.tc), imported_pkg_new("lib", lib_from_stub.tc)],
+      true,
+    )
+    let js = check_result_to_json(r.diagnostics)
+    assert_true(str_contains(js, "E_DERIVE_UNSUPPORTED") && str_contains(js, needle), label + ": " + js)
+  }
+  bad_xpkg("xpkg raw generic", "r : lib::Raw[Int]", "does not derive `FromTree`")
+  bad_xpkg("xpkg bare opt-only generic", "f : lib::Fields[lib::Entry]", "defines `read_tree_opt` without `read_tree`")
+  bad_xpkg("xpkg bare opt-only scalar", "t : lib::Tag", "defines `read_tree_opt` without `read_tree`")
+  bad_xpkg("xpkg private reader", "p : lib::PrivRows[Int]", "does not derive `FromTree`")
+  bad_xpkg("xpkg bad cb count", "b : lib::BadCb[Int]", "reader callbacks")
+  bad_xpkg("xpkg bad cb0 count", "b : lib::BadCb0", "reader callbacks")
+  bad_xpkg("xpkg bad opt cb count", "b : Option[lib::BadCbOpt[Int]]", "reader callbacks")
+  bad_xpkg("xpkg unsafe reader", "u : lib::UnsafeRows[Int]", "does not derive `FromTree`")
+  bad_xpkg("xpkg Option arg to cb reader", "r : lib::Rows[Option[Int]]", "cannot be passed as a type argument")
+  bad_xpkg("xpkg bad type arity", "r : lib::Rows[Int, Int]", "expects 1 type arguments")
+  // 0-callback generic custom type skips recursive validation of type arguments.
+  let opt_targ_ok = check_source_files_with_imports(
+    "lib",
+    ["custom.pion", "ok_opt.pion"],
+    [custom_src, "import \"json\"\n#derive(FromTree)\nstruct OkOpt {\n  f : Option[OptFields[Option[String]]]\n}\n"],
+    [imported_pkg_new("json", jprov.tc)],
+    true,
+  )
+  assert_true(opt_targ_ok.diagnostics.length() == 0, "opt_targ_ok: " + check_result_to_json(opt_targ_ok.diagnostics))
+}
