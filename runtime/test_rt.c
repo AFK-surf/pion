@@ -14830,6 +14830,11 @@ static int heap_limit_child(const char *mode) {
             }
             for (size_t i = 0; i < sizeof(medium) / sizeof(medium[0]); i++) pion_rc_dec(medium[i]);
             pion_rt_trim();
+            for (size_t i = 0; i < sizeof(medium) / sizeof(medium[0]); i++) {
+                medium[i] = pion_bytes_new(192u << 10);
+            }
+            for (size_t i = 0; i < sizeof(medium) / sizeof(medium[0]); i++) pion_rc_dec(medium[i]);
+            pion_rt_trim();
             void *large = pion_alloc_uninit(3u << 20, PION_TAG_STRUCT, NULL);
             pion_rc_dec(large);
             pion_rt_trim();
@@ -15954,6 +15959,10 @@ static void test_st_med32k_cache_cap(void) {
 #endif
 }
 
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
+extern void *mi_malloc(size_t) __attribute__((weak));
+#endif
+
 static void test_st_med_mmap_tiers(void) {
 #if PION_TEST_LS_SLAB
     /* Cover all medium tiers >= 32 KiB (mcls 3..6: 32K/64K/128K/256K).
@@ -15981,8 +15990,8 @@ static void test_st_med_mmap_tiers(void) {
         for (uint32_t i = 0; i < cnt; i++) {
             bptrs[i] = pion_bytes_new((int64_t)sz);
             uint8_t *bd = ((PionBytes *)bptrs[i])->data;
-#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
-            if (st0[1] == 65536) assert(((uintptr_t)bd & 4095u) == 0u);
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__) && (!defined(PION_MUSL_MED_MMAP) || PION_MUSL_MED_MMAP)
+            if (st0[1] == 65536 && mi_malloc == NULL) assert(((uintptr_t)bd & 4095u) == 0u);
 #endif
             bd[0] = (uint8_t)(0x10u + i);
             bd[sz / 2u] = (uint8_t)(0x40u + i);
@@ -16007,8 +16016,8 @@ static void test_st_med_mmap_tiers(void) {
         /* Also exercise PION_FLAG_MED_CACHE headers across the same tiers. */
         for (uint32_t i = 0; i < cnt; i++) {
             optrs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
-#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
-            if (st0[1] == 65536) assert(((uintptr_t)(((PionHeader *)optrs[i]) - 1) & 4095u) == 0u);
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__) && (!defined(PION_MUSL_MED_MMAP) || PION_MUSL_MED_MMAP)
+            if (st0[1] == 65536 && mi_malloc == NULL) assert(((uintptr_t)(((PionHeader *)optrs[i]) - 1) & 4095u) == 0u);
 #endif
             ((uint8_t *)optrs[i])[0] = (uint8_t)(0x20u + i);
             ((uint8_t *)optrs[i])[payload - 1u] = (uint8_t)(0x70u + i);
@@ -16054,8 +16063,8 @@ static void test_st_med_chunk_tiers(void) {
         for (uint32_t i = 0; i < cnt; i++) {
             bptrs[i] = pion_bytes_new((int64_t)sz);
             uint8_t *bd = ((PionBytes *)bptrs[i])->data;
-#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
-            if (st0[1] == 65536) assert(((uintptr_t)bd & (sz - 1u)) == 0u);
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__) && (!defined(PION_MUSL_MED_MMAP) || PION_MUSL_MED_MMAP)
+            if (st0[1] == 65536 && mi_malloc == NULL) assert(((uintptr_t)bd & (sz - 1u)) == 0u);
 #endif
             bd[0] = (uint8_t)(0x10u + i);
             bd[sz / 2u] = (uint8_t)(0x50u + i);
@@ -16084,8 +16093,8 @@ static void test_st_med_chunk_tiers(void) {
         for (uint32_t i = 0; i < free_n; i++) {
             bptrs[i] = pion_bytes_new((int64_t)sz);
             uint8_t *bd = ((PionBytes *)bptrs[i])->data;
-#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
-            if (st0[1] == 65536) assert(((uintptr_t)bd & (sz - 1u)) == 0u);
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__) && (!defined(PION_MUSL_MED_MMAP) || PION_MUSL_MED_MMAP)
+            if (st0[1] == 65536 && mi_malloc == NULL) assert(((uintptr_t)bd & (sz - 1u)) == 0u);
 #endif
             bd[0] = (uint8_t)(0x30u + i);
             bd[sz - 1u] = (uint8_t)(0xC0u + i);
@@ -16108,8 +16117,8 @@ static void test_st_med_chunk_tiers(void) {
         /* Also exercise PION_FLAG_MED_CACHE headers across mcls 0..2. */
         for (uint32_t i = 0; i < cnt; i++) {
             bptrs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
-#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
-            if (st0[1] == 65536) assert(((uintptr_t)(((PionHeader *)bptrs[i]) - 1) & (sz - 1u)) == 0u);
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__) && (!defined(PION_MUSL_MED_MMAP) || PION_MUSL_MED_MMAP)
+            if (st0[1] == 65536 && mi_malloc == NULL) assert(((uintptr_t)(((PionHeader *)bptrs[i]) - 1) & (sz - 1u)) == 0u);
 #endif
             ((uint8_t *)bptrs[i])[0] = (uint8_t)(0x20u + i);
             ((uint8_t *)bptrs[i])[payload - 1u] = (uint8_t)(0x70u + i);
@@ -16129,6 +16138,128 @@ static void test_st_med_chunk_tiers(void) {
     printf("[PASS] st_med_chunk_tiers (4K/8K/16K align/relink/reuse/trim)\n");
 #else
     printf("[SKIP] st_med_chunk_tiers (non-slab build)\n");
+#endif
+}
+
+static void test_st_med_zero_reuse(void) {
+#if PION_TEST_LS_SLAB
+    /* Regression test for medium-tier zero-initialization across every reuse
+     * path: TLS med_free hits, partial chunk-pool slot reuse (mcls 0..2:
+     * 4/8/16 KiB), fresh anonymous mmap pages (mcls 3..6: 32/64/128/256 KiB),
+     * and non-power-of-two lengths sharing a larger tier slot. */
+    static const struct { uint32_t sz; uint32_t slots; } chunk_tiers[] = {
+        {  4096u, 63u },
+        {  8192u, 31u },
+        { 16384u, 15u },
+    };
+    int64_t st0[15] = {0}, st[15] = {0};
+    pion_rt_trim();
+    pion_rt_allocator_stats(st0, 15);
+
+    /* 1. mcls 0..2: exercise both TLS med_free dirty hits and partial chunk
+     *    pool dirty reuse (keep slot 0 pinned so the chunk stays partial across
+     *    pion_rt_trim() instead of unmapping, then re-acquire and check all bytes). */
+    for (size_t t = 0; t < sizeof(chunk_tiers) / sizeof(chunk_tiers[0]); t++) {
+        uint32_t sz = chunk_tiers[t].sz;
+        uint32_t cnt = chunk_tiers[t].slots + 20u;
+        void *ptrs[96];
+
+        /* 1a. TLS med_free hit reuse */
+        for (uint32_t i = 0; i < 8u; i++) {
+            ptrs[i] = pion_bytes_new((int64_t)sz);
+            assert_all_zero_bytes(((PionBytes *)ptrs[i])->data, sz);
+            memset(((PionBytes *)ptrs[i])->data, 0xA5, sz);
+        }
+        for (uint32_t i = 0; i < 8u; i++) pion_rc_dec(ptrs[i]);
+        for (uint32_t i = 0; i < 8u; i++) {
+            ptrs[i] = pion_bytes_new((int64_t)sz);
+            assert_all_zero_bytes(((PionBytes *)ptrs[i])->data, sz);
+            memset(((PionBytes *)ptrs[i])->data, 0x5A, sz);
+        }
+        for (uint32_t i = 0; i < 8u; i++) pion_rc_dec(ptrs[i]);
+        pion_rt_trim();
+
+        /* 1b. Partial chunk pool dirty reuse across trim */
+        for (uint32_t i = 0; i < cnt; i++) {
+            ptrs[i] = pion_bytes_new((int64_t)sz);
+            assert_all_zero_bytes(((PionBytes *)ptrs[i])->data, sz);
+            memset(((PionBytes *)ptrs[i])->data, 0xA5, sz);
+        }
+        /* Keep indices 0 and chunk_tiers[t].slots live so both chunks remain partial. */
+        uint32_t pin2 = chunk_tiers[t].slots;
+        for (uint32_t i = 1u; i < cnt; i++) {
+            if (i == pin2) continue;
+            pion_rc_dec(ptrs[i]);
+            ptrs[i] = NULL;
+        }
+        pion_rt_trim();
+        for (uint32_t i = 1u; i < cnt; i++) {
+            if (i == pin2) continue;
+            ptrs[i] = pion_bytes_new((int64_t)sz);
+            assert_all_zero_bytes(((PionBytes *)ptrs[i])->data, sz);
+            memset(((PionBytes *)ptrs[i])->data, 0xA5, sz);
+        }
+        for (uint32_t i = 0; i < cnt; i++) pion_rc_dec(ptrs[i]);
+        pion_rt_trim();
+    }
+
+    /* 2. mcls 3..6 (32K/64K/128K/256K): mix of TLS med_free dirty reuse and
+     *    fresh OS allocation (fresh MAP_ANONYMOUS on musl, calloc on heap). */
+    static const uint32_t mmap_sizes[] = { 32768u, 65536u, 131072u, 262144u };
+    for (size_t t = 0; t < sizeof(mmap_sizes) / sizeof(mmap_sizes[0]); t++) {
+        uint32_t sz = mmap_sizes[t];
+        void *ptrs[20];
+        for (uint32_t i = 0; i < 20u; i++) {
+            ptrs[i] = pion_bytes_new((int64_t)sz);
+            assert_all_zero_bytes(((PionBytes *)ptrs[i])->data, sz);
+            memset(((PionBytes *)ptrs[i])->data, 0xA5, sz);
+        }
+        /* Free without trim: first cap blocks stay in TLS med_free, rest go to OS. */
+        for (uint32_t i = 0; i < 20u; i++) pion_rc_dec(ptrs[i]);
+        for (uint32_t i = 0; i < 20u; i++) {
+            ptrs[i] = pion_bytes_new((int64_t)sz);
+            assert_all_zero_bytes(((PionBytes *)ptrs[i])->data, sz);
+            memset(((PionBytes *)ptrs[i])->data, 0xA5, sz);
+        }
+        for (uint32_t i = 0; i < 20u; i++) pion_rc_dec(ptrs[i]);
+        pion_rt_trim();
+        /* Re-allocate after trim: every block comes from fresh OS/allocator backing. */
+        for (uint32_t i = 0; i < 8u; i++) {
+            ptrs[i] = pion_bytes_new((int64_t)sz);
+            assert_all_zero_bytes(((PionBytes *)ptrs[i])->data, sz);
+        }
+        for (uint32_t i = 0; i < 8u; i++) pion_rc_dec(ptrs[i]);
+        pion_rt_trim();
+    }
+
+    /* 3. Non-power-of-two lengths reusing full-tier dirty slots (and tail safety). */
+    static const struct { uint32_t full; uint32_t part; } sub_cases[] = {
+        {   8192u,   5000u },
+        {  65536u,  40000u },
+        { 131072u,  70000u },
+    };
+    for (size_t t = 0; t < sizeof(sub_cases) / sizeof(sub_cases[0]); t++) {
+        void *a = pion_bytes_new((int64_t)sub_cases[t].full);
+        memset(((PionBytes *)a)->data, 0xA5, sub_cases[t].full);
+        pion_rc_dec(a);
+
+        void *b = pion_bytes_new((int64_t)sub_cases[t].part);
+        assert_all_zero_bytes(((PionBytes *)b)->data, sub_cases[t].part);
+        memset(((PionBytes *)b)->data, 0x3C, sub_cases[t].part);
+        pion_rc_dec(b);
+
+        void *c = pion_bytes_new((int64_t)sub_cases[t].full);
+        assert_all_zero_bytes(((PionBytes *)c)->data, sub_cases[t].full);
+        pion_rc_dec(c);
+        pion_rt_trim();
+    }
+
+    pion_rt_allocator_stats(st, 15);
+    assert(st[4] == 0);
+    assert(st[10] == st0[10]);
+    printf("[PASS] st_med_zero_reuse (4K..256K dirty med_free/partial/fresh/sub-tier zeroing)\n");
+#else
+    printf("[SKIP] st_med_zero_reuse (non-slab build)\n");
 #endif
 }
 
@@ -21068,6 +21199,7 @@ int main(int argc, char **argv) {
     test_st_med32k_cache_cap();
     test_st_med_mmap_tiers();
     test_st_med_chunk_tiers();
+    test_st_med_zero_reuse();
     test_mutex_try_lock("st");
 #ifdef __APPLE__
     test_darwin_sleep_ms_no_fd_leak();
