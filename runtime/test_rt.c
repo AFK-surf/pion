@@ -16030,6 +16030,189 @@ static void test_st_med_mmap_tiers(void) {
 #endif
 }
 
+static void test_st_med_chunk_tiers(void) {
+#if PION_TEST_LS_SLAB
+    /* Cover mcls 0..2 (4K/8K/16K: 63/31/15 slots per 256 KiB-aligned chunk).
+     * Exercises alignment (on non-glibc Linux), multi-chunk overflow, full ->
+     * partial relink, empty chunk reclaim, reuse without overlap, PION_FLAG_MED_CACHE,
+     * and exact accounting conservation across pion_rt_trim(). */
+    static const struct { uint32_t sz; uint32_t slots; } tiers[] = {
+        {  4096u, 63u },
+        {  8192u, 31u },
+        { 16384u, 15u },
+    };
+    for (size_t t = 0; t < sizeof(tiers) / sizeof(tiers[0]); t++) {
+        uint32_t sz = tiers[t].sz;
+        uint32_t slots = tiers[t].slots;
+        uint32_t cnt = slots * 2u + 5u;
+        uint32_t payload = sz - (uint32_t)sizeof(PionHeader);
+        void *bptrs[140];
+        int64_t st0[15] = {0}, st[15] = {0};
+
+        pion_rt_trim();
+        pion_rt_allocator_stats(st0, 15);
+        for (uint32_t i = 0; i < cnt; i++) {
+            bptrs[i] = pion_bytes_new((int64_t)sz);
+            uint8_t *bd = ((PionBytes *)bptrs[i])->data;
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
+            if (st0[1] == 65536) assert(((uintptr_t)bd & (sz - 1u)) == 0u);
+#endif
+            bd[0] = (uint8_t)(0x10u + i);
+            bd[sz / 2u] = (uint8_t)(0x50u + i);
+            bd[sz - 1u] = (uint8_t)(0xA0u + i);
+        }
+        pion_rt_allocator_stats(st, 15);
+        assert(st[10] - st0[10] == (int64_t)cnt * (int64_t)sz);
+
+        /* Free first chunk's worth (forces full -> partial relink after TLS fills)
+         * plus a slice of the second chunk, trim so TLS drains and chunk 0 hits
+         * empty -> munmap while chunks 1..2 stay live, then reallocate to test reuse. */
+        uint32_t free_n = slots + 17u;
+        if (free_n > cnt) free_n = cnt;
+        for (uint32_t i = 0; i < free_n; i++) {
+            uint8_t *bd = ((PionBytes *)bptrs[i])->data;
+            assert(bd[0] == (uint8_t)(0x10u + i));
+            assert(bd[sz / 2u] == (uint8_t)(0x50u + i));
+            assert(bd[sz - 1u] == (uint8_t)(0xA0u + i));
+            pion_rc_dec(bptrs[i]);
+            bptrs[i] = NULL;
+        }
+        pion_rt_trim();
+        pion_rt_allocator_stats(st, 15);
+        assert(st[4] == 0);
+        assert(st[10] - st0[10] == (int64_t)(cnt - free_n) * (int64_t)sz);
+        for (uint32_t i = 0; i < free_n; i++) {
+            bptrs[i] = pion_bytes_new((int64_t)sz);
+            uint8_t *bd = ((PionBytes *)bptrs[i])->data;
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
+            if (st0[1] == 65536) assert(((uintptr_t)bd & (sz - 1u)) == 0u);
+#endif
+            bd[0] = (uint8_t)(0x30u + i);
+            bd[sz - 1u] = (uint8_t)(0xC0u + i);
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint8_t *bd = ((PionBytes *)bptrs[i])->data;
+            uint8_t want0 = (uint8_t)((i < free_n ? 0x30u : 0x10u) + i);
+            uint8_t want1 = (uint8_t)((i < free_n ? 0xC0u : 0xA0u) + i);
+            assert(bd[0] == want0);
+            assert(bd[sz - 1u] == want1);
+            pion_rc_dec(bptrs[i]);
+        }
+        pion_rt_allocator_stats(st, 15);
+        assert(st[10] == st0[10]);
+        assert(st[4] == (int64_t)(16u * sz));
+        pion_rt_trim();
+        pion_rt_allocator_stats(st, 15);
+        assert(st[4] == 0);
+
+        /* Also exercise PION_FLAG_MED_CACHE headers across mcls 0..2. */
+        for (uint32_t i = 0; i < cnt; i++) {
+            bptrs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
+            if (st0[1] == 65536) assert(((uintptr_t)(((PionHeader *)bptrs[i]) - 1) & (sz - 1u)) == 0u);
+#endif
+            ((uint8_t *)bptrs[i])[0] = (uint8_t)(0x20u + i);
+            ((uint8_t *)bptrs[i])[payload - 1u] = (uint8_t)(0x70u + i);
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
+            assert(((uint8_t *)bptrs[i])[0] == (uint8_t)(0x20u + i));
+            assert(((uint8_t *)bptrs[i])[payload - 1u] == (uint8_t)(0x70u + i));
+            pion_rc_dec(bptrs[i]);
+        }
+        pion_rt_allocator_stats(st, 15);
+        assert(st[10] == st0[10]);
+        assert(st[4] == (int64_t)(16u * sz));
+        pion_rt_trim();
+        pion_rt_allocator_stats(st, 15);
+        assert(st[4] == 0);
+    }
+    printf("[PASS] st_med_chunk_tiers (4K/8K/16K align/relink/reuse/trim)\n");
+#else
+    printf("[SKIP] st_med_chunk_tiers (non-slab build)\n");
+#endif
+}
+
+#if PION_TEST_LS_SLAB
+typedef struct MedChunkXferEnv {
+    void *ch;
+    uint32_t sz;
+    uint32_t count;
+    uint32_t id;
+    int role; /* 0 = producer, 1 = consumer */
+} MedChunkXferEnv;
+
+static void med_chunk_xfer_worker(void *arg) {
+    MedChunkXferEnv *e = (MedChunkXferEnv *)arg;
+    if (e->role == 0) {
+        for (uint32_t i = 0; i < e->count; i++) {
+            void *b = pion_bytes_new((int64_t)e->sz);
+            uint8_t *d = ((PionBytes *)b)->data;
+            uint8_t tag = (uint8_t)((i + e->id * 37u) & 0xFFu);
+            d[0] = tag;
+            d[e->sz / 2u] = (uint8_t)(tag ^ 0x5Au);
+            d[e->sz - 1u] = (uint8_t)((tag * 7u + e->sz) & 0xFFu);
+            pion_rc_freeze(b);
+            int32_t ok = pion_chan_send(e->ch, (int64_t)(uintptr_t)b);
+            assert(ok == 1);
+            pion_rc_dec(b);
+        }
+    } else {
+        for (uint32_t i = 0; i < e->count; i++) {
+            int64_t v = 0;
+            int32_t ok = pion_chan_recv(e->ch, &v);
+            assert(ok == 1);
+            void *b = (void *)(uintptr_t)v;
+            uint8_t *d = ((PionBytes *)b)->data;
+            uint8_t tag = d[0];
+            assert(d[e->sz / 2u] == (uint8_t)(tag ^ 0x5Au));
+            assert(d[e->sz - 1u] == (uint8_t)((tag * 7u + e->sz) & 0xFFu));
+            pion_rc_dec(b);
+        }
+    }
+    pion_rc_dec(e->ch);
+}
+#endif
+
+static void test_mt_med_chunk_cross_free(void) {
+#if PION_TEST_LS_SLAB
+    /* Producers allocate >1 full 256 KiB chunk of 4K/8K/16K blocks, freeze them,
+     * and hand them over a Channel so separate consumers free them cross-thread
+     * back into the originating chunks (exercising full -> partial relink and
+     * chunk munmap under concurrent access). */
+    static const uint32_t sizes[3] = { 4096u, 8192u, 16384u };
+    int64_t st0[15] = {0}, st[15] = {0};
+    pion_rt_trim();
+    pion_rt_allocator_stats(st0, 15);
+    for (size_t s = 0; s < 3; s++) {
+        void *ch = pion_chan_new(64, 1);
+        void *scope = pion_scope_begin();
+        uint32_t cnt = 200u;
+        MedChunkXferEnv *envs[4];
+        for (int i = 0; i < 4; i++) {
+            envs[i] = (MedChunkXferEnv *)pion_alloc_uninit((uint32_t)sizeof(MedChunkXferEnv), PION_TAG_STRUCT, NULL);
+            envs[i]->ch = ch;
+            envs[i]->sz = sizes[s];
+            envs[i]->count = cnt;
+            envs[i]->id = (uint32_t)i;
+            envs[i]->role = i & 1;
+            pion_rc_inc(ch);
+            pion_rc_freeze(envs[i]);
+            pion_scope_spawn(scope, med_chunk_xfer_worker, envs[i]);
+            pion_rc_dec(envs[i]);
+        }
+        pion_scope_end(scope);
+        pion_rc_dec(ch);
+    }
+    pion_rt_trim();
+    pion_rt_allocator_stats(st, 15);
+    assert(st[4] == 0);
+    assert(st[10] == st0[10]);
+    printf("[PASS] mt_med_chunk_cross_free (4K/8K/16K cross-thread frozen free + trim)\n");
+#else
+    printf("[SKIP] mt_med_chunk_cross_free (non-slab build)\n");
+#endif
+}
+
 /* ============================================================================
  * TP Cache: ST -> MT transition, 80-thread concurrent overflow (>64 slots),
  * multi-round thread churn (TCB reuse), and pion_cur_tid() during exit drops.
@@ -20884,6 +21067,7 @@ int main(int argc, char **argv) {
     test_st_frozen_array_med_trim_drop();
     test_st_med32k_cache_cap();
     test_st_med_mmap_tiers();
+    test_st_med_chunk_tiers();
     test_mutex_try_lock("st");
 #ifdef __APPLE__
     test_darwin_sleep_ms_no_fd_leak();
@@ -20915,6 +21099,7 @@ int main(int argc, char **argv) {
     test_mt_cli_next_seq();
     test_mt_slab_stress();
     test_med_cache_and_mt_frozen();
+    test_mt_med_chunk_cross_free();
     test_mt_mixed_slab_recycle();
     test_mt_world_exec(argc, argv);
 #ifndef _WIN32

@@ -986,12 +986,13 @@ PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_rc_in_drop(void) {
 #if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__) && defined(PION_SLAB_VM)
 /* Non-glibc Linux static builds (Zig's SmpAllocator adding a 16-byte header
  * before every malloc, or musl's mallocng missing 2^k - 16 slots on exact
- * powers of two) bump 32..256 KiB medium blocks past a page boundary (+4 KiB
- * waste per block: +12.5% at 32 KiB, +6.25% at 64 KiB) or retain freed groups.
- * Back mcls >= 3 (32/64/128/256 KiB) with anonymous mmap/munmap on TLS
- * med_free cache miss, overflow, and pion_rt_trim(). */
+ * powers of two) bump 4..256 KiB medium blocks to the next tier or retain
+ * freed memory without malloc_trim(). Back mcls >= 3 (32/64/128/256 KiB) with
+ * direct anonymous mmap/munmap, and mcls 0..2 (4/8/16 KiB) with 256 KiB-aligned
+ * chunk pools (63/31/15 slots) that unmap immediately when empty. */
 #define PION_MUSL_MED_MMAP         1
 #define PION_MUSL_MED_MMAP_MIN_CLS 3u
+#define PION_MUSL_MED_CHUNK        262144u
 #endif
 
 static PION_SIZE_SHARED uint32_t pion_med_cls_for(size_t total) {
@@ -1369,6 +1370,22 @@ typedef struct PionLvmHdr {
 } PionLvmHdr;
 _Static_assert(sizeof(PionLvmHdr) <= PION_LVM_PREFIX, "lvm hdr fits prefix");
 
+#ifdef PION_MUSL_MED_MMAP
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_musl_mmap_anon(size_t sz) {
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (__builtin_expect(p == MAP_FAILED, 0)) pion_oom();
+    return p;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE char *pion_musl_mmap_aligned(size_t len, size_t align) {
+    char *raw = (char *)pion_musl_mmap_anon(len + align);
+    size_t pre = (-(uintptr_t)raw) & (align - 1u);
+    char *al = raw + pre;
+    if ((pre && munmap(raw, pre)) || munmap(al + len, align - pre)) pion_oom();
+    return al;
+}
+#endif
+
 /* Unified large-VM helper:
  *   bytes > 0, ptr == 0 : allocate `bytes` (64-byte size prefix, 4-slot 64 MiB best-fit <=1.5x LRU cache)
  *   bytes > 0, ptr != 0 : same, guaranteed zero-filled (fresh mmap skips memset; cache hit zeroes `bytes`)
@@ -1458,8 +1475,12 @@ unlock:
     }
     if (!need) return NULL;
     pion_heap_charge(need);
+#ifdef PION_MUSL_MED_MMAP
+    void *p = pion_musl_mmap_anon(need);
+#else
     void *p = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) pion_oom();
+#endif
     char *base = (char *)p;
     ((PionLvmHdr *)base)->sz = need;
     atomic_fetch_add_explicit(ll, (int64_t)need, memory_order_relaxed);
@@ -1547,6 +1568,10 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE PionSlabPage *pion_sla
 #endif
 #else
     if (vm->map_cur == vm->map_end) {
+#ifdef PION_MUSL_MED_MMAP
+        char *aligned = pion_musl_mmap_aligned(PION_SLAB_MAP_BYTES, PION_SLAB_CHUNK_BYTES);
+        char *end = aligned + PION_SLAB_MAP_BYTES;
+#else
         char *base = mmap(NULL, PION_SLAB_MAP_BYTES + PION_SLAB_CHUNK_BYTES,
                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (base == MAP_FAILED) pion_oom();
@@ -1557,6 +1582,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE PionSlabPage *pion_sla
             munmap(end, PION_SLAB_CHUNK_BYTES - prefix)) {
             pion_oom();
         }
+#endif
 #ifdef MADV_NOHUGEPAGE
         (void)madvise(aligned, PION_SLAB_MAP_BYTES, MADV_NOHUGEPAGE);
 #endif
@@ -2128,22 +2154,98 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_arm(voi
 #endif
 
 #ifdef PION_MUSL_MED_MMAP
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_med_os_free(void *ptr, uint32_t mcls) {
-    size_t sz = (size_t)PION_MED_BASE_BYTES << mcls;
+typedef struct PionMuslMedNode {
+    struct PionMuslMedNode *prev;
+    struct PionMuslMedNode *next;
+} PionMuslMedNode;
+
+typedef struct PionMuslMedChunk {
+    PionMuslMedNode node;
+    uint64_t free_mask;
+} PionMuslMedChunk;
+_Static_assert(PION_MED_BASE_BYTES == 4096u && PION_MUSL_MED_MMAP_MIN_CLS == 3u &&
+               PION_MUSL_MED_CHUNK == 64u * PION_MED_BASE_BYTES &&
+               sizeof(PionMuslMedChunk) <= PION_MED_BASE_BYTES &&
+               offsetof(PionMuslMedChunk, node) == 0u,
+               "musl med chunk geometry");
+
+/* Sentinel heads for circular doubly-linked partial chunk lists (mcls 0..2). */
+static PionMuslMedNode g_musl_med_partial[PION_MUSL_MED_MMAP_MIN_CLS] = {
+    { &g_musl_med_partial[0], &g_musl_med_partial[0] },
+    { &g_musl_med_partial[1], &g_musl_med_partial[1] },
+    { &g_musl_med_partial[2], &g_musl_med_partial[2] },
+};
+
+/* ptr == NULL: allocate one block of mcls (0..6); mcls >= 3 mmap directly,
+ *   mcls 0..2 take a slot from 256 KiB-aligned chunk pools (63/31/15 slots).
+ * ptr != NULL: free one block; returns non-NULL when the caller should uncharge
+ *   (always for mcls 0..2; only on munmap == 0 for mcls >= 3).
+ * Reuses slab_pages_lock (leaf lock, same pattern as pion_large_vm_op). */
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_musl_med_op(void *ptr, uint32_t mcls) {
+    uint32_t shift = 12u + mcls;
     if (mcls >= PION_MUSL_MED_MMAP_MIN_CLS) {
-        if (munmap(ptr, sz) == 0) {
-            pion_heap_uncharge(sz);
-#ifdef PION_PROF
-            pion_prof_on_reserved_sub(sz);
-#endif
-        }
-        return;
+        size_t sz = (size_t)1u << shift;
+        if (!ptr) ptr = pion_musl_mmap_anon(sz);
+        else if (munmap(ptr, sz)) ptr = NULL;
+        return ptr;
     }
+    uint64_t full = (1ULL << (63u >> mcls)) - 1ULL;
+    PionMuslMedNode *h = &g_musl_med_partial[mcls], *n;
+    PionMuslMedChunk *c;
+    slab_pages_lock();
+    if (ptr) {
+        c = (PionMuslMedChunk *)((uintptr_t)ptr & ~(uintptr_t)(PION_MUSL_MED_CHUNK - 1u));
+        uint64_t old = c->free_mask;
+        uint64_t cur = old | (1ULL << ((((uintptr_t)ptr - (uintptr_t)c) >> shift) - 1u));
+        c->free_mask = cur;
+        if (cur == full) {
+            c->node.prev->next = c->node.next;
+            c->node.next->prev = c->node.prev;
+            slab_pages_unlock();
+            (void)munmap(c, PION_MUSL_MED_CHUNK);
+            return ptr;
+        }
+        if (!old) goto link;
+        slab_pages_unlock();
+        return ptr;
+    }
+    n = h->next;
+    if (n != h) {
+        c = (PionMuslMedChunk *)n;
+        uint64_t m = c->free_mask;
+        ptr = (char *)c + ((size_t)((uint32_t)__builtin_ctzll(m) + 1u) << shift);
+        if (!(c->free_mask = m & (m - 1ULL))) {
+            h->next = n->next;
+            n->next->prev = h;
+        }
+        slab_pages_unlock();
+        return ptr;
+    }
+    slab_pages_unlock();
+    /* Over-map 512 KiB and trim prefix/suffix for 256 KiB alignment; both are
+     * multiples of the OS page size even on 64 KiB-page kernels. */
+    char *al = pion_musl_mmap_aligned(PION_MUSL_MED_CHUNK, PION_MUSL_MED_CHUNK);
+    c = (PionMuslMedChunk *)al;
+    c->free_mask = full - 1ULL;
+    ptr = al + ((size_t)1u << shift);
+    slab_pages_lock();
+link:
+    n = &c->node;
+    n->prev = h;
+    n->next = h->next;
+    h->next->prev = n;
+    h->next = n;
+    slab_pages_unlock();
+    return ptr;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_med_os_free(void *ptr, uint32_t mcls) {
+    if (!pion_musl_med_op(ptr, mcls)) return;
+    size_t sz = (size_t)PION_MED_BASE_BYTES << mcls;
+    pion_heap_uncharge(sz);
 #ifdef PION_PROF
     pion_prof_on_reserved_sub(sz);
 #endif
-    pion_rt_free(ptr);
-    pion_heap_uncharge(sz);
 }
 #endif
 
@@ -2451,15 +2553,11 @@ static PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
     } else {
         size_t sz = (size_t)PION_MED_BASE_BYTES << mcls;
 #ifdef PION_MUSL_MED_MMAP
-        if (mcls >= PION_MUSL_MED_MMAP_MIN_CLS) {
-            pion_heap_charge(sz);
-            mp = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (__builtin_expect(mp == MAP_FAILED, 0)) pion_oom();
-        } else
+        pion_heap_charge(sz);
+        mp = pion_musl_med_op(NULL, mcls);
+#else
+        mp = pion_heap_alloc(sz, 0);
 #endif
-        {
-            mp = pion_heap_alloc(sz, 0);
-        }
 #ifdef PION_PROF
         pion_prof_on_reserved_add(sz);
 #endif
