@@ -15954,6 +15954,82 @@ static void test_st_med32k_cache_cap(void) {
 #endif
 }
 
+static void test_st_med_mmap_tiers(void) {
+#if PION_TEST_LS_SLAB
+    /* Cover all medium tiers >= 32 KiB (mcls 3..6: 32K/64K/128K/256K).
+     * On non-glibc Linux static builds (PION_MUSL_MED_MMAP), each block must
+     * be page-aligned from anonymous mmap rather than offset by an allocator
+     * header; TLS med_free retains up to max_c blocks, overflows directly to
+     * munmap/free, and pion_rt_trim() drains med_cached_bytes back to 0. */
+    static const struct { uint32_t sz; uint32_t cap; } tiers[] = {
+        {  32768u, 16u },
+        {  65536u,  4u },
+        { 131072u,  4u },
+        { 262144u,  2u },
+    };
+    for (size_t t = 0; t < sizeof(tiers) / sizeof(tiers[0]); t++) {
+        uint32_t sz = tiers[t].sz;
+        uint32_t cap = tiers[t].cap;
+        uint32_t cnt = cap + 4u;
+        uint32_t payload = sz - (uint32_t)sizeof(PionHeader);
+        void *bptrs[20];
+        void *optrs[20];
+        int64_t st0[15] = {0}, st[15] = {0};
+
+        pion_rt_trim();
+        pion_rt_allocator_stats(st0, 15);
+        for (uint32_t i = 0; i < cnt; i++) {
+            bptrs[i] = pion_bytes_new((int64_t)sz);
+            uint8_t *bd = ((PionBytes *)bptrs[i])->data;
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
+            if (st0[1] == 65536) assert(((uintptr_t)bd & 4095u) == 0u);
+#endif
+            bd[0] = (uint8_t)(0x10u + i);
+            bd[sz / 2u] = (uint8_t)(0x40u + i);
+            bd[sz - 1u] = (uint8_t)(0x90u + i);
+        }
+        pion_rt_allocator_stats(st, 15);
+        assert(st[10] - st0[10] == (int64_t)cnt * (int64_t)sz);
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint8_t *bd = ((PionBytes *)bptrs[i])->data;
+            assert(bd[0] == (uint8_t)(0x10u + i));
+            assert(bd[sz / 2u] == (uint8_t)(0x40u + i));
+            assert(bd[sz - 1u] == (uint8_t)(0x90u + i));
+            pion_rc_dec(bptrs[i]);
+        }
+        pion_rt_allocator_stats(st, 15);
+        assert(st[10] == st0[10]);
+        assert(st[4] == (int64_t)cap * (int64_t)sz);
+        pion_rt_trim();
+        pion_rt_allocator_stats(st, 15);
+        assert(st[4] == 0);
+
+        /* Also exercise PION_FLAG_MED_CACHE headers across the same tiers. */
+        for (uint32_t i = 0; i < cnt; i++) {
+            optrs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)
+            if (st0[1] == 65536) assert(((uintptr_t)(((PionHeader *)optrs[i]) - 1) & 4095u) == 0u);
+#endif
+            ((uint8_t *)optrs[i])[0] = (uint8_t)(0x20u + i);
+            ((uint8_t *)optrs[i])[payload - 1u] = (uint8_t)(0x70u + i);
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
+            assert(((uint8_t *)optrs[i])[0] == (uint8_t)(0x20u + i));
+            assert(((uint8_t *)optrs[i])[payload - 1u] == (uint8_t)(0x70u + i));
+            pion_rc_dec(optrs[i]);
+        }
+        pion_rt_allocator_stats(st, 15);
+        assert(st[4] == (int64_t)cap * (int64_t)sz);
+        pion_rt_trim();
+        pion_rt_allocator_stats(st, 15);
+        assert(st[4] == 0);
+    }
+    printf("[PASS] st_med_mmap_tiers (32K/64K/128K/256K align/cap/overflow/trim)\n");
+#else
+    printf("[SKIP] st_med_mmap_tiers (non-slab build)\n");
+#endif
+}
+
 /* ============================================================================
  * TP Cache: ST -> MT transition, 80-thread concurrent overflow (>64 slots),
  * multi-round thread churn (TCB reuse), and pion_cur_tid() during exit drops.
@@ -20807,6 +20883,7 @@ int main(int argc, char **argv) {
     test_st_rc_in_drop();
     test_st_frozen_array_med_trim_drop();
     test_st_med32k_cache_cap();
+    test_st_med_mmap_tiers();
     test_mutex_try_lock("st");
 #ifdef __APPLE__
     test_darwin_sleep_ms_no_fd_leak();
