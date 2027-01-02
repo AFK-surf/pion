@@ -143,13 +143,16 @@ fn drv_objs_have_cstub(obj_paths : Array[String]) -> Bool {
   false
 }
 
-fn drv_elf_link_x64_ctx_ok(world : World, qbe_target : String, sysroot : String, opts : DrvLinkOpts, simd_rt~ : String = "", has_cstub~ : Bool = false) -> Bool {
+fn drv_elf_link_x64_ctx_ok(world : World, qbe_target : String, sysroot : String, opts : DrvLinkOpts, simd_rt~ : String = "", has_cstub~ : Bool = false, rt_lib~ : String = "") -> Bool {
+  let rb = if rt_lib.length() > 0 { drv_path_basename(rt_lib) } else { "" }
   !has_cstub &&
+  (rb.length() == 0 || (!drv_ends_with(rb, "_prof.a") && !drv_ends_with(rb, "_asan.a") && !drv_ends_with(rb, "_tsan.a"))) &&
   qbe_target == "amd64_sysv" && sysroot.length() == 0 &&
   drv_target_libc(world, qbe_target).length() == 0 &&
   (simd_rt.length() == 0 || drv_ends_with(simd_rt, ".a")) &&
   (unsafe { c_cli_linux_host_arch() }) == 1 &&
   drv_env_str(world, "PION_NO_ELF_LINK") != "1" &&
+  drv_env_str(world, "CC").length() == 0 &&
   drv_env_str(world, "COMPILER_PATH").length() == 0 &&
   drv_env_str(world, "LD_RUN_PATH").length() == 0 &&
   drv_env_str(world, "LIBRARY_PATH").length() == 0 &&
@@ -160,7 +163,7 @@ fn drv_elf_link_x64_ctx_ok(world : World, qbe_target : String, sysroot : String,
 }
 
 fn drv_use_elf_link_x64(world : World, qbe_target : String, sysroot : String, opts : DrvLinkOpts, simd_rt : String, obj_paths : Array[String], rt_lib : String) -> Bool {
-  if !drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt) || obj_paths.length() == 0 || !drv_ends_with(rt_lib, ".a") || drv_objs_have_cstub(obj_paths) {
+  if !drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt, rt_lib=rt_lib) || obj_paths.length() == 0 || !drv_ends_with(rt_lib, ".a") || drv_objs_have_cstub(obj_paths) {
     return false
   }
   for p in obj_paths {
@@ -179,14 +182,12 @@ fn el_parse_archive(blob : Bytes) -> Result[ElfAr, String] {
   let member_pos : Array[Int] = []
   let member_len : Array[Int] = []
   while pos + 60 <= total {
-    if blob.read_u8(pos + 58) != 96 || blob.read_u8(pos + 59) != 10 { return Err("bad ar hdr") }
-    let m_sz = drv_rt_lib_parse_dec(blob, pos + 48, 10)
-    let m_start = pos + 60
-    if m_sz < 0 || !el_in_range(m_start.to_int64(), m_sz.to_int64(), total.to_int64()) { return Err("bad ar sz") }
-    let c0 = blob.read_u8(pos)
-    let c1 = blob.read_u8(pos + 1)
-    if c0 == 47 && pos + 7 <= total && blob.view(pos, pos + 7).to_string() == "/SYM64/" { return Err("unsupported /SYM64/") }
-    if c0 == 47 && c1 == 32 {
+    let (m_start, m_sz, meta) = match drv_ar_member(blob, pos, total - pos) {
+      Some(m) => m
+      None => return Err("bad ar hdr")
+    }
+    if drv_ar_name_is(blob, pos, 7, "/SYM64/") { return Err("unsupported /SYM64/") }
+    if drv_ar_name_is(blob, pos, 2, "/ ") {
       if m_sz < 4 { return Err("bad ar symtab") }
       let nsyms_u = el_u32_be(blob, m_start)
       if nsyms_u > ((m_sz - 4) / 4).to_int64() { return Err("bad ar symtab") }
@@ -199,14 +200,10 @@ fn el_parse_archive(blob : Bytes) -> Result[ElfAr, String] {
         let s_start = cur
         while cur < end && blob.read_u8(cur) != 0 { cur = cur + 1 }
         if cur >= end { return Err("bad ar sym name") }
-        sym_names.push(blob.view(s_start, cur).to_string())
-        sym_offs.push(moff_u.to_int())
-        cur = cur + 1
+        sym_names.push(blob.view(s_start, cur).to_string()); sym_offs.push(moff_u.to_int()); cur = cur + 1
       }
-    } else if !(c0 == 47 && c1 == 47 && blob.read_u8(pos + 2) == 32) {
-      member_offs.set(pos, member_pos.length())
-      member_pos.push(m_start)
-      member_len.push(m_sz)
+    } else if !meta {
+      member_offs.set(pos, member_pos.length()); member_pos.push(m_start); member_len.push(m_sz)
     }
     pos = m_start + m_sz + ((m_start + m_sz) & 1)
   }
@@ -228,34 +225,23 @@ fn el_parse_obj(obj_idx : Int, blob : Bytes, base : Int, len : Int) -> Result[El
   el_u16(blob, base + 16) != 1 || el_u16(blob, base + 18) != 62 || el_u32(blob, base + 20) != 1L {
     return Err("not ELF64 ET_REL EM_X86_64")
   }
-  let e_shoff = el_u64(blob, base + 40)
-  let e_shent = el_u16(blob, base + 58)
-  let e_shnum = el_u16(blob, base + 60)
-  let e_shstr = el_u16(blob, base + 62)
+  let e_shoff = el_u64(blob, base + 40); let e_shent = el_u16(blob, base + 58)
+  let e_shnum = el_u16(blob, base + 60); let e_shstr = el_u16(blob, base + 62)
   if e_shent < 64 || e_shnum == 0 || e_shnum >= 0xFF00 || e_shstr >= e_shnum ||
   !el_in_range(e_shoff, e_shnum.to_int64() * e_shent.to_int64(), len64) {
     return Err("bad ELF shdr")
   }
-  let sh_base = base + e_shoff.to_int()
-  let shstr_h = sh_base + e_shstr * e_shent
-  let shstr_off = el_u64(blob, shstr_h + 24)
-  let shstr_sz = el_u64(blob, shstr_h + 32)
+  let sh_base = base + e_shoff.to_int(); let shstr_h = sh_base + e_shstr * e_shent
+  let shstr_off = el_u64(blob, shstr_h + 24); let shstr_sz = el_u64(blob, shstr_h + 32)
   if !el_in_range(shstr_off, shstr_sz, len64) { return Err("bad shstrtab") }
-  let sections : Array[ElfSec] = []
-  let init_secs : Array[Int] = []
-  let mut symtab_idx = -1
-  let mut sym_off = 0L
-  let mut sym_sz = 0L
-  let mut sym_link = 0
-  let mut sym_entsz = 0L
+  let sections : Array[ElfSec] = []; let init_secs : Array[Int] = []
+  let mut symtab_idx = -1; let mut sym_link = 0
+  let mut sym_off = 0L; let mut sym_sz = 0L; let mut sym_entsz = 0L
   for i in 0..<e_shnum {
     let ho = sh_base + i * e_shent
-    let sh_type = el_u32(blob, ho + 4).to_int()
-    let sh_flags = el_u64(blob, ho + 8)
-    let sh_off = el_u64(blob, ho + 24)
-    let sh_sz = el_u64(blob, ho + 32)
-    let raw_al = el_u64(blob, ho + 48)
-    let s_al = if raw_al == 0L { 1L } else { raw_al }
+    let sh_type = el_u32(blob, ho + 4).to_int(); let sh_flags = el_u64(blob, ho + 8)
+    let sh_off = el_u64(blob, ho + 24); let sh_sz = el_u64(blob, ho + 32)
+    let raw_al = el_u64(blob, ho + 48); let s_al = if raw_al == 0L { 1L } else { raw_al }
     if (sh_flags & 0x800L) != 0L { return Err("compressed sec") }
     if (sh_flags & 2L) != 0L && ((sh_flags & 5L) == 5L || s_al <= 0L || (s_al & (s_al - 1L)) != 0L || ((sh_flags & 0x400L) != 0L && s_al > 4096L)) {
       return Err("bad sec flags/align")
@@ -290,22 +276,17 @@ fn el_parse_obj(obj_idx : Int, blob : Bytes, base : Int, len : Int) -> Result[El
       rela_off: 0, rela_cnt: 0, alive: false, bucket, out_off: 0L, vaddr: 0L, tls_off: 0L,
     })
   }
-  let syms : Array[ElfSym] = []
-  let globals_def : Array[Int] = []
+  let syms : Array[ElfSym] = []; let globals_def : Array[Int] = []
   if symtab_idx >= 0 {
     if sym_entsz != 24L || (sym_sz % 24L) != 0L || sym_link < 0 || sym_link >= e_shnum { return Err("bad symtab") }
     let str_h = sh_base + sym_link * e_shent
-    let str_o64 = el_u64(blob, str_h + 24)
-    let str_s64 = el_u64(blob, str_h + 32)
+    let str_o64 = el_u64(blob, str_h + 24); let str_s64 = el_u64(blob, str_h + 32)
     if el_u32(blob, str_h + 4) != 3L || !el_in_range(str_o64, str_s64, len64) { return Err("bad strtab") }
     let nsyms = (sym_sz / 24L).to_int()
     for j in 0..<nsyms {
       let so = base + sym_off.to_int() + j * 24
-      let st_name = el_u32(blob, so).to_int()
-      let st_info = blob.read_u8(so + 4)
-      let st_bind = st_info >> 4
-      let st_shndx = el_u16(blob, so + 6)
-      let st_type = st_info & 0xF
+      let st_name = el_u32(blob, so).to_int(); let st_info = blob.read_u8(so + 4)
+      let st_bind = st_info >> 4; let st_shndx = el_u16(blob, so + 6); let st_type = st_info & 0xF
       if st_type == 10 || st_shndx == 0xFFF2 || st_shndx == 0xFFFF || (st_shndx != 0 && st_shndx != 0xFFF1 && st_shndx >= e_shnum) { return Err("unsupported sym") }
       let sname = if st_name != 0 && (st_shndx == 0 || st_bind == 1 || st_bind == 2 || (st_bind == 0 && st_type != 3 && st_type != 4)) {
         el_read_cstr(blob, base + str_o64.to_int(), str_s64.to_int(), st_name)?
@@ -496,13 +477,10 @@ fn el_hash_chunk(b : Bytes, off : Int, len : Int) -> Int64 {
 }
 
 fn el_build_merge_pool(st : ElfState, ro_secs : Array[Int64]) -> (Array[Int], Array[Int], Array[Int], Array[Int64], Int64, Int64) {
-  let e_oid : Array[Int] = []
-  let e_off : Array[Int] = []
-  let e_len : Array[Int] = []
-  let e_dst : Array[Int64] = []
+  let e_oid : Array[Int] = []; let e_off : Array[Int] = []
+  let e_len : Array[Int] = []; let e_dst : Array[Int64] = []
   let hmap : Map[Int64, Array[Int]] = Map()
-  let mut pool_al = 1L
-  let mut cur = 0L
+  let mut pool_al = 1L; let mut cur = 0L
   for sk in ro_secs {
     let sec = el_sec(st, sk)
     if !sec.merge_ok { continue }
@@ -519,25 +497,18 @@ fn el_build_merge_pool(st : ElfState, ro_secs : Array[Int64]) -> (Array[Int], Ar
         Some(cands) => {
           for ci in cands {
             if e_len[ci] == esz && (e_dst[ci] & (sec.align - 1L)) == 0L && el_bytes_eq(st.objs[e_oid[ci]].blob, e_off[ci], blob, src_off, esz) {
-              found = e_dst[ci]
-              break
+              found = e_dst[ci]; break
             }
           }
-          if found < 0L {
-            cur = el_align(cur, sec.align)
-            found = cur
-            cands.push(e_oid.length())
-            e_oid.push(sec.obj_idx); e_off.push(src_off); e_len.push(esz); e_dst.push(cur)
-            cur = cur + esz.to_int64()
-          }
         }
-        None => {
-          cur = el_align(cur, sec.align)
-          found = cur
-          hmap.set(h, [e_oid.length()])
-          e_oid.push(sec.obj_idx); e_off.push(src_off); e_len.push(esz); e_dst.push(cur)
-          cur = cur + esz.to_int64()
-        }
+        None => ()
+      }
+      if found < 0L {
+        cur = el_align(cur, sec.align); found = cur
+        let idx = e_oid.length()
+        match hmap.get(h) { Some(cands) => cands.push(idx) None => hmap.set(h, [idx]) }
+        e_oid.push(sec.obj_idx); e_off.push(src_off); e_len.push(esz); e_dst.push(cur)
+        cur = cur + esz.to_int64()
       }
       offs.push(found)
     }
@@ -606,15 +577,12 @@ fn el_apply_relocs(st : ElfState, sec : ElfSec, out : Bytes, got_va : Int64, stu
   let obj = st.objs[sec.obj_idx]
   for k in 0..<sec.rela_cnt {
     let ro = sec.rela_off + k * 24
-    let r_off = el_u64(obj.blob, ro)
-    let r_info = el_u64(obj.blob, ro + 8)
-    let r_add = el_u64(obj.blob, ro + 16)
+    let r_off = el_u64(obj.blob, ro); let r_info = el_u64(obj.blob, ro + 8); let r_add = el_u64(obj.blob, ro + 16)
     let rt = (r_info & 0xFFFFFFFFL).to_int()
     if rt == 0 || rt == 35 { continue }
     let sym = obj.syms[((r_info >> 32) & 0xFFFFFFFFL).to_int()]
     let (kind, payload) = el_resolve_sym(st, sym, false)?
-    let p_va = sec.vaddr + r_off
-    let fout = (sec.out_off + r_off).to_int()
+    let p_va = sec.vaddr + r_off; let fout = (sec.out_off + r_off).to_int()
     if kind == 3 {
       let s_va = if rt == 2 || rt == 4 { stub_vas.get(sym.name).unwrap_or(0L) } else { got_va + st.got_ext_idx.get(sym.name).unwrap_or(0).to_int64() }
       el_wi32(out, fout, s_va + r_add - p_va)?
@@ -683,8 +651,7 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
     for sk in bvec { all_live.push(sk); rel_64_cnt = rel_64_cnt + el_collect_sec_refs(st, el_sec(st, sk))? }
   }
 
-  let mut need_libm = false
-  let mut need_pthread = false
+  let mut need_libm = false; let mut need_pthread = false
   for en in st.ext_syms {
     if el_is_libm_sym(en) { need_libm = true }
     if el_is_pthread_sym(en) { need_pthread = true }
@@ -694,10 +661,8 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
   if need_libm { needed.push("libm.so.6") }
   needed.push("libc.so.6")
 
-  let interp = "/lib64/ld-linux-x86-64.so.2"
-  let interp_sz = interp.length() + 1
-  let mut dynstr_sz = 1
-  let needed_offs : Array[Int] = []
+  let interp = "/lib64/ld-linux-x86-64.so.2"; let interp_sz = interp.length() + 1
+  let mut dynstr_sz = 1; let needed_offs : Array[Int] = []
   for lib in needed { needed_offs.push(dynstr_sz); dynstr_sz = dynstr_sz + lib.length() + 1 }
   let sym_name_offs : Array[Int] = []
   for en in st.ext_syms { sym_name_offs.push(dynstr_sz); dynstr_sz = dynstr_sz + en.length() + 1 }
@@ -707,10 +672,8 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
   if libm_vmask < 0 && need_libm && world_opt is Some(w) {
     for en in st.ext_syms { if el_ext_sym_ver(en, 15).0 == 2 { eff_libm = el_probe_libm_vmask(w); break } }
   }
-  let versyms : Array[Int] = [0]
-  let ver_idx_map : Map[String, Int] = Map()
-  let ver_order : Array[String] = []
-  let ver_buckets : Array[Array[String]] = [[], [], []]
+  let versyms : Array[Int] = [0]; let ver_idx_map : Map[String, Int] = Map()
+  let ver_order : Array[String] = []; let ver_buckets : Array[Array[String]] = [[], [], []]
   let ver_name_offs : Map[String, Int] = Map()
   for en in st.ext_syms {
     let (vg, vn) = el_ext_sym_ver(en, eff_libm)
@@ -778,13 +741,10 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
   let seg1_va = el_align(seg0_filesz, page) + (seg1_off & 4095L)
   let seg1_d = seg1_va - seg1_off
   let mut cur = seg1_off + 33L
-  let mut tlsdesc_off = 0L
-  let mut tlsdesc_va = 0L
+  let mut tlsdesc_off = 0L; let mut tlsdesc_va = 0L
   if st.need_tlsdesc { cur = el_align(cur, 16L); tlsdesc_off = cur; tlsdesc_va = cur + seg1_d; cur = cur + 5L }
-  let stub_names = st.stub_idx.keys()
-  drv_sort_strings(stub_names)
-  let stub_offs : Map[String, Int64] = Map()
-  let stub_vas : Map[String, Int64] = Map()
+  let stub_names = st.stub_idx.keys(); drv_sort_strings(stub_names)
+  let stub_offs : Map[String, Int64] = Map(); let stub_vas : Map[String, Int64] = Map()
   if stub_names.length() > 0 {
     cur = el_align(cur, 8L)
     for sn in stub_names { stub_offs.set(sn, cur); stub_vas.set(sn, cur + seg1_d); cur = cur + 6L }
@@ -796,10 +756,7 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
   let seg2_va = el_align(seg1_va + seg1_filesz, page) + (seg2_off & 4095L)
   let seg2_d = seg2_va - seg2_off
   cur = seg2_off
-  let mut tls_off = 0L
-  let mut tls_va = 0L
-  let mut tls_filesz = 0L
-  let mut tls_memsz = 0L
+  let mut tls_off = 0L; let mut tls_va = 0L; let mut tls_filesz = 0L; let mut tls_memsz = 0L
   if has_tls {
     cur = el_align(cur, tls_al); tls_off = cur; tls_va = cur + seg2_d
     tls_filesz = el_place(st, buckets[2], 0L, seg2_d, true, cur)
@@ -867,18 +824,15 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
       }
     }
   }
-  let mut symtab_sh = 0
-  let mut strtab_sh = 0
+  let mut symtab_sh = 0; let mut strtab_sh = 0
   let symtab_off = el_align(prov_off + prov_sz, 8L)
   let symtab_sz = if emit_symtab { (1 + loc_syms.length() + glb_syms.length()).to_int64() * 24L } else { 0L }
   let strtab_off = symtab_off + symtab_sz
   let shstr_off = if emit_symtab { symtab_sh = add_sh(".symtab"); strtab_sh = add_sh(".strtab"); strtab_off + strtab_sz } else { prov_off + prov_sz }
   let _ = add_sh(".shstrtab")
-  let sh_name_offs : Array[Int] = [0]
-  let mut shstr_sz = 1
+  let sh_name_offs : Array[Int] = [0]; let mut shstr_sz = 1
   for sni in 1..<sh_names.length() { sh_name_offs.push(shstr_sz); shstr_sz = shstr_sz + sh_names[sni].length() + 1 }
-  let shoff = el_align(shstr_off + shstr_sz.to_int64(), 8L)
-  let shnum = sh_names.length()
+  let shoff = el_align(shstr_off + shstr_sz.to_int64(), 8L); let shnum = sh_names.length()
   let total_sz = shoff + shnum.to_int64() * 64L
   if total_sz > 0x7FFFFFFFL { return Err("ELF > 2 GiB") }
   let out = Bytes::new(total_sz.to_int())
@@ -907,8 +861,7 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
     el_wi32(out, so + 2, (got_va + st.got_ext_idx.get(sn).unwrap_or(0).to_int64()) - (stub_vas.get(sn).unwrap_or(0L) + 6L))?
   }
 
-  let roffs : Array[Int64] = []
-  let radds : Array[Int64] = []
+  let roffs : Array[Int64] = []; let radds : Array[Int64] = []
   for gk in got_int_keys { roffs.push(got_va + st.got_int_idx.get(gk).unwrap_or(0).to_int64()); radds.push(el_sym_va(st, gk)) }
   for gk in got_tpoff_keys { out.write_i64_le(got_off.to_int() + st.got_tpoff_idx.get(gk).unwrap_or(0), el_sym_tpoff(st, gk, tls_tcb_off)) }
   for gk in got_tlsdesc_keys {
@@ -955,8 +908,7 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
   }
   let h_base = hash_off.to_int()
   out.write_u32_le(h_base, n_buckets.to_uint()); out.write_u32_le(h_base + 4, n_dynsyms.to_uint())
-  let b_off = h_base + 8
-  let c_off = b_off + n_buckets * 4
+  let b_off = h_base + 8; let c_off = b_off + n_buckets * 4
   for ei in 0..<st.ext_syms.length() {
     let en = st.ext_syms[ei]
     let dso = dynsym_off.to_int() + (ei + 1) * 24

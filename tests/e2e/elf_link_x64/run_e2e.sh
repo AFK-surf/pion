@@ -104,11 +104,22 @@ env -u CC -u LD -u AR PATH="$NOCC_BIN" PION_CACHE_DIR="$CAS_NOCC" PION_QBE="$NOC
   exit 1
 }
 
-# Ensure even an invalid CC env var is never invoked on the pure-Pion path.
-RUN_OUT="$(PATH="$NOCC_BIN" CC=/nonexistent/cc PION_CACHE_DIR="$CAS_NOCC" PION_QBE="$NOCC_BIN/qbe" PION_RT_LIB="$RT_LIB" \
+# Pure-Pion `run` without any cc on PATH uses elf_link_x64.
+RUN_OUT="$(env -u CC -u LD -u AR PATH="$NOCC_BIN" PION_CACHE_DIR="$CAS_NOCC" PION_QBE="$NOCC_BIN/qbe" PION_RT_LIB="$RT_LIB" \
   "$PIONC" run "$HELLO_PKG")"
 [ "$RUN_OUT" = "hello elf_link 42" ] || {
   echo "FAIL 1c: unexpected hello run output: $RUN_OUT" >&2
+  exit 1
+}
+
+# Explicit CC must opt out of elf_link_x64 and invoke the user's CC driver.
+if CC_ERR="$(PATH="$NOCC_BIN" CC=/nonexistent/cc PION_CACHE_DIR="$CAS_NOCC" PION_QBE="$NOCC_BIN/qbe" PION_RT_LIB="$RT_LIB" \
+  "$PIONC" run "$HELLO_PKG" 2>&1)"; then
+  echo "FAIL 1c-cc: expected explicit CC=/nonexistent/cc to fail, got ok: $CC_ERR" >&2
+  exit 1
+fi
+printf '%s\n' "$CC_ERR" | grep -q 'linker failed with exit code 127' || {
+  echo "FAIL 1c-cc: expected exit code 127 from CC=/nonexistent/cc, got: $CC_ERR" >&2
   exit 1
 }
 
