@@ -1,0 +1,1084 @@
+///|
+/// Built-in Linux x86_64 ELF64 PIE dynamic linker for pure Pion executables.
+/// Links QBE ELF64 `ET_REL` (`EM_X86_64`) objects and static GNU `ar` archives
+/// directly into a 4-LOAD PIE executable without `cc`/`gcc`/`ld`/`crt1.o`.
+/// Any unsupported input returns `Err(reason)` so callers fail open to `cc`.
+
+struct ElfSec {
+  obj_idx : Int; name : String; sh_type : Int; flags : Int64; data_off : Int
+  size : Int64; align : Int64; entsize : Int64; mut merge_ok : Bool; mut merge_offs : Array[Int64]
+  mut rela_off : Int; mut rela_cnt : Int; mut alive : Bool; bucket : Int
+  mut out_off : Int64; mut vaddr : Int64; mut tls_off : Int64
+}
+
+struct ElfSym { obj_idx : Int; idx : Int; name : String; bind : Int; info : Int; is_sec : Bool; shndx : Int; value : Int64; size : Int64 }
+struct ElfObj { blob : Bytes; sections : Array[ElfSec]; syms : Array[ElfSym]; globals_def : Array[Int]; init_secs : Array[Int] }
+struct ElfAr { blob : Bytes; sym_map : Map[String, Int]; member_pos : Array[Int]; member_len : Array[Int] }
+
+struct ElfState {
+  objs : Array[ElfObj]; ars : Array[ElfAr]; global_defs : Map[String, Int64]; pulled : Map[Int64, Int]
+  work_secs : Array[Int64]; mut work_head : Int; ext_syms : Array[String]; ext_idx : Map[String, Int]
+  stub_idx : Map[String, Int]; got_ext_idx : Map[String, Int]; got_int_idx : Map[Int64, Int]
+  got_tpoff_idx : Map[Int64, Int]; got_tlsdesc_idx : Map[Int64, Int]; mut need_tlsdesc : Bool
+}
+
+fn el_pack(a : Int, b : Int) -> Int64 { (a.to_int64() << 32) | (b.to_int64() & 0xFFFFFFFFL) }
+fn el_hi(k : Int64) -> Int { (k >> 32).to_int() }
+fn el_lo(k : Int64) -> Int { (k & 0xFFFFFFFFL).to_int() }
+fn el_sec(st : ElfState, sk : Int64) -> ElfSec { st.objs[el_hi(sk)].sections[el_lo(sk)] }
+fn el_sym(st : ElfState, sk : Int64) -> ElfSym { st.objs[el_hi(sk)].syms[el_lo(sk)] }
+fn el_align(v : Int64, a : Int64) -> Int64 { if a <= 1L { v } else { (v + a - 1L) & (0L - a) } }
+fn el_in_range(off : Int64, sz : Int64, total : Int64) -> Bool { off >= 0L && sz >= 0L && off <= total && sz <= total - off }
+fn el_fit_i32(v : Int64) -> Bool { v >= -2147483648L && v <= 2147483647L }
+fn el_u16(b : Bytes, off : Int) -> Int { b.read_u16_le(off) }
+fn el_u32(b : Bytes, off : Int) -> Int64 { b.read_u32_le(off).to_int64() & 0xFFFFFFFFL }
+fn el_u32_be(b : Bytes, off : Int) -> Int64 { b.read_u32_be(off).to_int64() & 0xFFFFFFFFL }
+fn el_u64(b : Bytes, off : Int) -> Int64 { b.read_i64_le(off) }
+fn el_is_got(rt : Int) -> Bool { rt == 9 || rt == 41 || rt == 42 }
+fn el_reloc_ok(rt : Int) -> Bool {
+  rt == 0 || rt == 1 || rt == 2 || rt == 4 || rt == 9 || rt == 10 ||
+  rt == 11 || rt == 22 || rt == 23 || rt == 34 || rt == 35 || rt == 41 || rt == 42
+}
+
+fn el_read_cstr(b : Bytes, base : Int, len : Int, rel : Int) -> Result[String, String] {
+  if rel < 0 || rel >= len { return Err("bad str off") }
+  let start = base + rel; let limit = base + len; let mut p = start
+  while p < limit && b.read_u8(p) != 0 { p = p + 1 }
+  if p >= limit { return Err("bad str") }
+  Ok(b.view(start, p).to_string())
+}
+
+fn el_write_cstr(out : Bytes, off : Int, s : String) -> Int {
+  out.copy_from_string(off, s, 0, s.length()); out.write_u8(off + s.length(), 0); off + s.length() + 1
+}
+
+fn el_sysv_hash(s : String) -> Int64 {
+  let mut h = 0L
+  for i in 0..<s.length() {
+    h = ((h << 4) + (str_code_at(s, i).to_int64() & 0xFFL)) & 0xFFFFFFFFL
+    let g = h & 0xF0000000L
+    if g != 0L { h = h ^ (g >> 24) }
+    h = h & (0xFFFFFFFFL ^ g)
+  }
+  h
+}
+
+fn el_is_libm_sym(n : String) -> Bool {
+  drv_in_tok_set(n, "|acos|acosf|acosh|acoshf|asin|asinf|asinh|asinhf|atan|atan2|atan2f|atanf|atanh|atanhf|cbrt|cbrtf|ceil|ceilf|copysign|copysignf|cos|cosf|cosh|coshf|exp|exp2|exp2f|expf|expm1|expm1f|fabs|fabsf|floor|floorf|fma|fmaf|fmax|fmaxf|fmin|fminf|fmod|fmodf|frexp|frexpf|hypot|hypotf|ldexp|ldexpf|log|log10|log10f|log1p|log1pf|log2|log2f|logf|modf|modff|nearbyint|nearbyintf|pow|powf|remainder|remainderf|rint|rintf|round|roundf|sin|sinf|sinh|sinhf|sqrt|sqrtf|tan|tanf|tanh|tanhf|trunc|truncf|")
+}
+
+fn el_is_pthread_sym(n : String) -> Bool {
+  drv_in_tok_set(n, "|pthread_attr_getstack|pthread_attr_setdetachstate|pthread_attr_setstacksize|pthread_cond_broadcast|pthread_cond_destroy|pthread_cond_init|pthread_cond_signal|pthread_cond_timedwait|pthread_cond_wait|pthread_condattr_setclock|pthread_create|pthread_detach|pthread_getattr_np|pthread_getspecific|pthread_join|pthread_key_create|pthread_key_delete|pthread_mutex_trylock|pthread_once|pthread_rwlock_destroy|pthread_rwlock_init|pthread_rwlock_rdlock|pthread_rwlock_unlock|pthread_rwlock_wrlock|pthread_setspecific|pthread_sigmask|")
+}
+
+fn el_ext_sym_ver(n : String, libm_vmask : Int) -> (Int, String) {
+  if n == "realpath" { (0, "GLIBC_2.3") }
+  else if n == "memcpy" { (0, "GLIBC_2.14") }
+  else if n == "posix_spawn" || n == "posix_spawnp" { (0, "GLIBC_2.15") }
+  else if drv_in_tok_set(n, "|pthread_cond_broadcast|pthread_cond_destroy|pthread_cond_init|pthread_cond_signal|pthread_cond_timedwait|pthread_cond_wait|") { (1, "GLIBC_2.3.2") }
+  else if (libm_vmask & 1) != 0 && drv_in_tok_set(n, "|expf|exp2f|logf|log2f|powf|") { (2, "GLIBC_2.27") }
+  else if (libm_vmask & 2) != 0 && drv_in_tok_set(n, "|exp|exp2|log|log2|pow|") { (2, "GLIBC_2.29") }
+  else if (libm_vmask & 4) != 0 && (n == "hypot" || n == "hypotf") { (2, "GLIBC_2.35") }
+  else if (libm_vmask & 8) != 0 && (n == "fmod" || n == "fmodf") { (2, "GLIBC_2.38") }
+  else { (0, "") }
+}
+
+fn el_bytes_has_cstr(b : Bytes, s : String) -> Bool {
+  let n = b.length(); let m = s.length()
+  let mut i = 1
+  while i + m < n {
+    if b.read_u8(i - 1) == 0 && b.read_u8(i) == 71 && b.read_u8(i + m) == 0 {
+      let mut ok = true
+      for j in 0..<m { if b.read_u8(i + j) != str_code_at(s, j) { ok = false; break } }
+      if ok { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn el_probe_libm_vmask(world : World) -> Int {
+  let cands : Array[String] = []
+  if fs_read_bytes(world, "/proc/self/maps") is Ok(mb) {
+    let maps = mb.to_string(); let mut pos = 0
+    while pos < maps.length() {
+      let nl = drv_find_substr(maps, "\n", pos); let end = if nl < 0 { maps.length() } else { nl }
+      let li = drv_find_substr(maps, "/libc.so.6", pos)
+      if li >= pos && li < end {
+        let sp = drv_find_substr(maps, "/", pos)
+        if sp >= pos && sp <= li { cands.push(slice_str(maps, sp, li) + "/libm.so.6"); break }
+      }
+      pos = end + 1
+    }
+  }
+  cands.push("/lib/x86_64-linux-gnu/libm.so.6"); cands.push("/lib64/libm.so.6")
+  for p in cands {
+    if fs_read_bytes(world, p) is Ok(b) {
+      let mut m = 0
+      if el_bytes_has_cstr(b, "GLIBC_2.27") { m = m | 1 }
+      if el_bytes_has_cstr(b, "GLIBC_2.29") { m = m | 2 }
+      if el_bytes_has_cstr(b, "GLIBC_2.35") { m = m | 4 }
+      if el_bytes_has_cstr(b, "GLIBC_2.38") { m = m | 8 }
+      return m
+    }
+  }
+  0
+}
+
+fn el_is_ext_data_sym(n : String) -> Bool {
+  drv_in_tok_set(n, "|stderr|stdout|stdin|environ|__environ|optarg|optind|opterr|optopt|tzname|timezone|daylight|program_invocation_name|program_invocation_short_name|")
+}
+
+fn el_is_allowed_ext_sym(n : String) -> Bool {
+  if el_is_libm_sym(n) || el_is_pthread_sym(n) || el_is_ext_data_sym(n) { return true }
+  if drv_starts_with(n, "__") && drv_ends_with(n, "_chk") && drv_in_tok_set(n, "|__asprintf_chk|__confstr_chk|__dprintf_chk|__explicit_bzero_chk|__fdelt_chk|__fgets_chk|__fgets_unlocked_chk|__fprintf_chk|__fread_chk|__fread_unlocked_chk|__getcwd_chk|__getgroups_chk|__gethostname_chk|__getlogin_r_chk|__longjmp_chk|__memcpy_chk|__memmove_chk|__mempcpy_chk|__memset_chk|__poll_chk|__ppoll_chk|__pread_chk|__printf_chk|__ptsname_r_chk|__read_chk|__readlink_chk|__readlinkat_chk|__realpath_chk|__recv_chk|__recvfrom_chk|__snprintf_chk|__sprintf_chk|__stpcpy_chk|__stpncpy_chk|__strcat_chk|__strcpy_chk|__strlcat_chk|__strlcpy_chk|__strncat_chk|__strncpy_chk|__syslog_chk|__ttyname_r_chk|__vasprintf_chk|__vdprintf_chk|__vfprintf_chk|__vprintf_chk|__vsnprintf_chk|__vsprintf_chk|__vsyslog_chk|") { return true }
+  drv_in_tok_set(n, "|__cxa_atexit|__errno_location|__libc_start_main|__stack_chk_fail|__uflow|__xpg_strerror_r|_exit|abort|accept|accept4|access|aligned_alloc|arc4random_buf|atof|atoi|atol|atoll|bcmp|bind|bsearch|bzero|calloc|chdir|chmod|chown|clearerr|clock_getres|clock_gettime|close|closedir|connect|dirfd|dl_iterate_phdr|dup|dup2|dup3|epoll_create|epoll_create1|epoll_ctl|epoll_pwait|epoll_wait|eventfd|execve|execvp|exit|faccessat|fchdir|fchmod|fchown|fclose|fcntl|fdatasync|fdopen|fdopendir|feof|ferror|fflush|fgetc|fgets|fileno|flock|fopen|fork|fprintf|fputc|fputs|fread|free|freeaddrinfo|freopen|fseek|fseeko|fstat|fstatat|fsync|ftell|ftello|ftruncate|fwrite|gai_strerror|getaddrinfo|getcwd|getegid|getentropy|getenv|geteuid|getgid|getitimer|getpeername|getpgrp|getpid|getppid|getrandom|getrlimit|getrusage|getsockname|getsockopt|gettimeofday|getuid|gmtime_r|inet_ntop|inet_pton|ioctl|isalnum|isalpha|isdigit|islower|isspace|isupper|kill|link|listen|localtime_r|lseek|lstat|madvise|malloc|memchr|memcmp|memcpy|memmove|memrchr|memset|mkdir|mkdirat|mkdtemp|mkostemp|mkstemp|mktime|mmap|mprotect|msync|munmap|nanosleep|open|openat|opendir|pipe|pipe2|poll|posix_memalign|posix_spawn|posix_spawn_file_actions_adddup2|posix_spawn_file_actions_addopen|posix_spawn_file_actions_destroy|posix_spawn_file_actions_init|posix_spawnattr_destroy|posix_spawnattr_init|posix_spawnattr_setflags|posix_spawnattr_setpgroup|posix_spawnp|ppoll|prctl|pread|printf|pselect|pthread_attr_destroy|pthread_attr_init|pthread_condattr_destroy|pthread_condattr_init|pthread_mutex_destroy|pthread_mutex_init|pthread_mutex_lock|pthread_mutex_unlock|pthread_self|putchar|puts|pwrite|qsort|raise|read|readdir|readlink|readv|realloc|realpath|recv|recvfrom|recvmsg|rename|renameat|rewinddir|rmdir|sched_yield|select|send|sendmsg|sendto|setenv|setitimer|setpgid|setrlimit|setsid|setsockopt|setvbuf|shutdown|sigaction|sigaddset|sigdelset|sigemptyset|sigfillset|sigismember|signal|sigpending|sigprocmask|sigtimedwait|sigwait|sleep|snprintf|socket|socketpair|sprintf|stat|strcat|strchr|strcmp|strcpy|strdup|strerror|strerror_r|strftime|strlen|strncmp|strncpy|strndup|strnlen|strrchr|strstr|strtod|strtof|strtol|strtoll|strtoul|strtoull|symlink|syscall|sysconf|sysinfo|system|time|timerfd_create|timerfd_settime|tolower|toupper|truncate|tzset|uname|ungetc|unlink|unlinkat|unsetenv|usleep|vfork|vsnprintf|wait|waitid|waitpid|write|writev|")
+}
+
+fn drv_objs_have_cstub(obj_paths : Array[String]) -> Bool {
+  for p in obj_paths {
+    let b = drv_path_basename(p)
+    if drv_starts_with(b, "cstub_") || drv_starts_with(b, "rc_") { return true }
+  }
+  false
+}
+
+fn drv_elf_link_x64_ctx_ok(world : World, qbe_target : String, sysroot : String, opts : DrvLinkOpts, simd_rt~ : String = "", has_cstub~ : Bool = false) -> Bool {
+  !has_cstub &&
+  qbe_target == "amd64_sysv" && sysroot.length() == 0 &&
+  drv_target_libc(world, qbe_target).length() == 0 &&
+  (simd_rt.length() == 0 || drv_ends_with(simd_rt, ".a")) &&
+  (unsafe { c_cli_linux_host_arch() }) == 1 &&
+  drv_env_str(world, "PION_NO_ELF_LINK") != "1" &&
+  drv_env_str(world, "COMPILER_PATH").length() == 0 &&
+  drv_env_str(world, "LD_RUN_PATH").length() == 0 &&
+  drv_env_str(world, "LIBRARY_PATH").length() == 0 &&
+  !opts.has_cxx && !opts.autolink_unsafe &&
+  opts.libs.length() == 0 && opts.frameworks.length() == 0 &&
+  opts.search_paths.length() == 0 && opts.rpaths.length() == 0 &&
+  opts.objects.length() == 0 && opts.flags.length() == 0
+}
+
+fn drv_use_elf_link_x64(world : World, qbe_target : String, sysroot : String, opts : DrvLinkOpts, simd_rt : String, obj_paths : Array[String], rt_lib : String) -> Bool {
+  if !drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt) || obj_paths.length() == 0 || !drv_ends_with(rt_lib, ".a") || drv_objs_have_cstub(obj_paths) {
+    return false
+  }
+  for p in obj_paths {
+    if !drv_ends_with(p, ".o") { return false }
+  }
+  true
+}
+
+fn el_parse_archive(blob : Bytes) -> Result[ElfAr, String] {
+  if !drv_ar_magic(blob) { return Err("bad ar magic") }
+  let total = blob.length()
+  let mut pos = 8
+  let sym_names : Array[String] = []
+  let sym_offs : Array[Int] = []
+  let member_offs : Map[Int, Int] = Map()
+  let member_pos : Array[Int] = []
+  let member_len : Array[Int] = []
+  while pos + 60 <= total {
+    if blob.read_u8(pos + 58) != 96 || blob.read_u8(pos + 59) != 10 { return Err("bad ar hdr") }
+    let m_sz = drv_rt_lib_parse_dec(blob, pos + 48, 10)
+    let m_start = pos + 60
+    if m_sz < 0 || !el_in_range(m_start.to_int64(), m_sz.to_int64(), total.to_int64()) { return Err("bad ar sz") }
+    let c0 = blob.read_u8(pos)
+    let c1 = blob.read_u8(pos + 1)
+    if c0 == 47 && pos + 7 <= total && blob.view(pos, pos + 7).to_string() == "/SYM64/" { return Err("unsupported /SYM64/") }
+    if c0 == 47 && c1 == 32 {
+      if m_sz < 4 { return Err("bad ar symtab") }
+      let nsyms_u = el_u32_be(blob, m_start)
+      if nsyms_u > ((m_sz - 4) / 4).to_int64() { return Err("bad ar symtab") }
+      let nsyms = nsyms_u.to_int()
+      let mut cur = m_start + 4 + nsyms * 4
+      let end = m_start + m_sz
+      for i in 0..<nsyms {
+        let moff_u = el_u32_be(blob, m_start + 4 + i * 4)
+        if moff_u < 8L || moff_u >= total.to_int64() { return Err("bad ar sym off") }
+        let s_start = cur
+        while cur < end && blob.read_u8(cur) != 0 { cur = cur + 1 }
+        if cur >= end { return Err("bad ar sym name") }
+        sym_names.push(blob.view(s_start, cur).to_string())
+        sym_offs.push(moff_u.to_int())
+        cur = cur + 1
+      }
+    } else if !(c0 == 47 && c1 == 47 && blob.read_u8(pos + 2) == 32) {
+      member_offs.set(pos, member_pos.length())
+      member_pos.push(m_start)
+      member_len.push(m_sz)
+    }
+    pos = m_start + m_sz + ((m_start + m_sz) & 1)
+  }
+  if pos < total { return Err("truncated ar") }
+  let sym_map : Map[String, Int] = Map()
+  for si in 0..<sym_names.length() {
+    match member_offs.get(sym_offs[si]) {
+      Some(midx) => if !sym_map.contains(sym_names[si]) { sym_map.set(sym_names[si], midx) }
+      None => return Err("missing ar member")
+    }
+  }
+  Ok(ElfAr::{ blob, sym_map, member_pos, member_len })
+}
+
+fn el_parse_obj(obj_idx : Int, blob : Bytes, base : Int, len : Int) -> Result[ElfObj, String] {
+  let len64 = len.to_int64()
+  if len < 64 || blob.read_u32_le(base) != 0x464C457FU || blob.read_u8(base + 4) != 2 ||
+  blob.read_u8(base + 5) != 1 || blob.read_u8(base + 6) != 1 ||
+  el_u16(blob, base + 16) != 1 || el_u16(blob, base + 18) != 62 || el_u32(blob, base + 20) != 1L {
+    return Err("not ELF64 ET_REL EM_X86_64")
+  }
+  let e_shoff = el_u64(blob, base + 40)
+  let e_shent = el_u16(blob, base + 58)
+  let e_shnum = el_u16(blob, base + 60)
+  let e_shstr = el_u16(blob, base + 62)
+  if e_shent < 64 || e_shnum == 0 || e_shnum >= 0xFF00 || e_shstr >= e_shnum ||
+  !el_in_range(e_shoff, e_shnum.to_int64() * e_shent.to_int64(), len64) {
+    return Err("bad ELF shdr")
+  }
+  let sh_base = base + e_shoff.to_int()
+  let shstr_h = sh_base + e_shstr * e_shent
+  let shstr_off = el_u64(blob, shstr_h + 24)
+  let shstr_sz = el_u64(blob, shstr_h + 32)
+  if !el_in_range(shstr_off, shstr_sz, len64) { return Err("bad shstrtab") }
+  let sections : Array[ElfSec] = []
+  let init_secs : Array[Int] = []
+  let mut symtab_idx = -1
+  let mut sym_off = 0L
+  let mut sym_sz = 0L
+  let mut sym_link = 0
+  let mut sym_entsz = 0L
+  for i in 0..<e_shnum {
+    let ho = sh_base + i * e_shent
+    let sh_type = el_u32(blob, ho + 4).to_int()
+    let sh_flags = el_u64(blob, ho + 8)
+    let sh_off = el_u64(blob, ho + 24)
+    let sh_sz = el_u64(blob, ho + 32)
+    let raw_al = el_u64(blob, ho + 48)
+    let s_al = if raw_al == 0L { 1L } else { raw_al }
+    if (sh_flags & 0x800L) != 0L { return Err("compressed sec") }
+    if (sh_flags & 2L) != 0L && ((sh_flags & 5L) == 5L || s_al <= 0L || (s_al & (s_al - 1L)) != 0L || ((sh_flags & 0x400L) != 0L && s_al > 4096L)) {
+      return Err("bad sec flags/align")
+    }
+    // Ignore 0x6FFF4C03 (SHT_LLVM_ADDRSIG) ICF hint like GNU ld.
+    if sh_type == 9 || sh_type == 17 || sh_type == 18 || sh_type == 0x6FFF4C04 || sh_type == 0x6FFF4C0C || ((sh_type == 15 || sh_type == 16) && sh_sz > 0L) {
+      return Err("unsupported sec type " + sh_type.to_string())
+    }
+    if sh_type != 8 && !el_in_range(sh_off, sh_sz, len64) { return Err("sec OOB") }
+    let sname = el_read_cstr(blob, base + shstr_off.to_int(), shstr_sz.to_int(), el_u32(blob, ho).to_int())?
+    if sh_type == 2 {
+      if symtab_idx >= 0 { return Err("multi symtab") }
+      symtab_idx = i; sym_off = sh_off; sym_sz = sh_sz; sym_link = el_u32(blob, ho + 40).to_int(); sym_entsz = el_u64(blob, ho + 56)
+    }
+    let bucket = if (sh_flags & 0x400L) != 0L {
+      if sh_type == 8 { 3 } else { 2 }
+    } else if sh_type == 14 || drv_starts_with(sname, ".init_array") {
+      if (sh_flags & 2L) != 0L && sh_sz > 0L {
+        if (sh_sz & 7L) != 0L || s_al > 8L { return Err("bad init_array") }
+        init_secs.push(i)
+      }
+      4
+    } else if (sh_flags & 4L) != 0L { 1 }
+    else if (sh_flags & 1L) != 0L {
+      if sh_type == 8 { 7 } else if sname == ".data.rel.ro" || drv_starts_with(sname, ".data.rel.ro.") { 5 } else { 6 }
+    } else { 0 }
+    let s_entsz = el_u64(blob, ho + 56)
+    let m_ok = bucket == 0 && sh_type == 1 && (sh_flags & 0x32L) == 0x12L && s_entsz > 0L && sh_sz > 0L && (sh_sz % s_entsz) == 0L
+    sections.push(ElfSec::{
+      obj_idx, name: sname, sh_type, flags: sh_flags, data_off: if sh_type == 8 { 0 } else { base + sh_off.to_int() },
+      size: sh_sz, align: s_al, entsize: s_entsz, merge_ok: m_ok, merge_offs: [],
+      rela_off: 0, rela_cnt: 0, alive: false, bucket, out_off: 0L, vaddr: 0L, tls_off: 0L,
+    })
+  }
+  let syms : Array[ElfSym] = []
+  let globals_def : Array[Int] = []
+  if symtab_idx >= 0 {
+    if sym_entsz != 24L || (sym_sz % 24L) != 0L || sym_link < 0 || sym_link >= e_shnum { return Err("bad symtab") }
+    let str_h = sh_base + sym_link * e_shent
+    let str_o64 = el_u64(blob, str_h + 24)
+    let str_s64 = el_u64(blob, str_h + 32)
+    if el_u32(blob, str_h + 4) != 3L || !el_in_range(str_o64, str_s64, len64) { return Err("bad strtab") }
+    let nsyms = (sym_sz / 24L).to_int()
+    for j in 0..<nsyms {
+      let so = base + sym_off.to_int() + j * 24
+      let st_name = el_u32(blob, so).to_int()
+      let st_info = blob.read_u8(so + 4)
+      let st_bind = st_info >> 4
+      let st_shndx = el_u16(blob, so + 6)
+      let st_type = st_info & 0xF
+      if st_type == 10 || st_shndx == 0xFFF2 || st_shndx == 0xFFFF || (st_shndx != 0 && st_shndx != 0xFFF1 && st_shndx >= e_shnum) { return Err("unsupported sym") }
+      let sname = if st_name != 0 && (st_shndx == 0 || st_bind == 1 || st_bind == 2 || (st_bind == 0 && st_type != 3 && st_type != 4)) {
+        el_read_cstr(blob, base + str_o64.to_int(), str_s64.to_int(), st_name)?
+      } else { "" }
+      syms.push(ElfSym::{ obj_idx, idx: j, name: sname, bind: st_bind, info: st_info, is_sec: st_type == 3, shndx: st_shndx, value: el_u64(blob, so + 8), size: el_u64(blob, so + 16) })
+      if (st_bind == 1 || st_bind == 2) && st_shndx != 0 && sname.length() > 0 { globals_def.push(j) }
+    }
+  }
+  for ri in 0..<e_shnum {
+    let ho = sh_base + ri * e_shent
+    if el_u32(blob, ho + 4) == 4L {
+      let r_sz = el_u64(blob, ho + 32)
+      if r_sz > 0L {
+        let r_info = el_u32(blob, ho + 44).to_int()
+        if r_info < 0 || r_info >= sections.length() || el_u64(blob, ho + 56) != 24L || (r_sz % 24L) != 0L || el_u32(blob, ho + 40).to_int() != symtab_idx {
+          return Err("bad rela")
+        }
+        let tgt = sections[r_info]
+        if tgt.rela_cnt > 0 { return Err("dup rela") }
+        tgt.rela_off = base + el_u64(blob, ho + 24).to_int()
+        tgt.rela_cnt = (r_sz / 24L).to_int()
+        tgt.merge_ok = false
+      }
+    }
+  }
+  Ok(ElfObj::{ blob, sections, syms, globals_def, init_secs })
+}
+
+fn el_mark_alive(st : ElfState, oid : Int, sidx : Int) -> Unit {
+  if sidx <= 0 || sidx >= st.objs[oid].sections.length() { return }
+  let sec = st.objs[oid].sections[sidx]
+  if !sec.alive && (sec.flags & 2L) != 0L && sec.sh_type != 0 {
+    sec.alive = true
+    st.work_secs.push(el_pack(oid, sidx))
+  }
+}
+
+fn el_add_obj(st : ElfState, obj : ElfObj) -> Result[Unit, String] {
+  let oid = st.objs.length()
+  st.objs.push(obj)
+  for sidx in obj.globals_def {
+    let sym = obj.syms[sidx]
+    let key = el_pack(oid, sidx)
+    match st.global_defs.get(sym.name) {
+      None => st.global_defs.set(sym.name, key)
+      Some(prev_k) => {
+        let prev = el_sym(st, prev_k)
+        if prev.bind == 1 && sym.bind == 1 { return Err("dup sym: " + sym.name) }
+        if prev.bind == 2 && sym.bind == 1 {
+          st.global_defs.set(sym.name, key)
+          if prev.shndx != 0xFFF1 && st.objs[prev.obj_idx].sections[prev.shndx].alive && sym.shndx != 0xFFF1 {
+            el_mark_alive(st, oid, sym.shndx)
+          }
+        }
+      }
+    }
+  }
+  for isec in obj.init_secs { el_mark_alive(st, oid, isec) }
+  Ok(())
+}
+
+fn el_try_pull(st : ElfState, name : String) -> Result[Option[Int64], String] {
+  if st.global_defs.get(name) is Some(k) { return Ok(Some(k)) }
+  for ai in 0..<st.ars.length() {
+    let ar = st.ars[ai]
+    if ar.sym_map.get(name) is Some(midx) {
+      let pk = el_pack(ai, midx)
+      if !st.pulled.contains(pk) {
+        st.pulled.set(pk, 1)
+        el_add_obj(st, el_parse_obj(st.objs.length(), ar.blob, ar.member_pos[midx], ar.member_len[midx])?)?
+        return Ok(st.global_defs.get(name))
+      }
+    }
+  }
+  Ok(None)
+}
+
+fn el_resolve_sym(st : ElfState, sym : ElfSym, pull : Bool) -> Result[(Int, Int64), String] {
+  if sym.shndx == 0 {
+    if sym.name.length() == 0 { return Ok((0, 0L)) }
+    let found = if pull { el_try_pull(st, sym.name)? } else { st.global_defs.get(sym.name) }
+    return match found {
+      Some(k) => Ok((1, k))
+      None => if sym.bind == 2 { Err("weak undef: " + sym.name) } else { Ok((3, 0L)) }
+    }
+  }
+  if sym.shndx == 0xFFF1 { return Ok((2, sym.value)) }
+  if (sym.bind == 1 || sym.bind == 2) && sym.name.length() > 0 {
+    if st.global_defs.get(sym.name) is Some(k) { return Ok((1, k)) }
+  }
+  Ok((1, el_pack(sym.obj_idx, sym.idx)))
+}
+
+fn el_collect_sec_refs(st : ElfState, sec : ElfSec) -> Result[Int, String] {
+  let obj = st.objs[sec.obj_idx]
+  if sec.sh_type == 8 && sec.rela_cnt > 0 { return Err("nobits reloc") }
+  let mut rel64 = 0
+  for k in 0..<sec.rela_cnt {
+    let ro = sec.rela_off + k * 24
+    let r_off = el_u64(obj.blob, ro)
+    let r_info = el_u64(obj.blob, ro + 8)
+    let r_add = el_u64(obj.blob, ro + 16)
+    let rt = (r_info & 0xFFFFFFFFL).to_int()
+    let rsym = (r_info >> 32) & 0xFFFFFFFFL
+    if !el_reloc_ok(rt) { return Err("unsupported reloc " + rt.to_string()) }
+    if rt == 0 || rt == 35 {
+      if r_off < 0L || r_off > sec.size { return Err("reloc OOB") }
+      continue
+    }
+    if !el_in_range(r_off, if rt == 1 { 8L } else { 4L }, sec.size) || rsym >= obj.syms.length().to_int64() {
+      return Err("reloc OOB")
+    }
+    let sym = obj.syms[rsym.to_int()]
+    let (kind, payload) = el_resolve_sym(st, sym, false)?
+    if kind == 0 { return Err("null sym reloc") }
+    if kind == 3 {
+      let en = sym.name
+      if !el_is_allowed_ext_sym(en) { return Err("ext sym: " + en) }
+      if !st.ext_idx.contains(en) { st.ext_idx.set(en, st.ext_syms.length() + 1); st.ext_syms.push(en) }
+      if rt == 2 || rt == 4 {
+        if el_is_ext_data_sym(en) { return Err("data call: " + en) }
+        if !st.stub_idx.contains(en) { st.stub_idx.set(en, -1) }
+        if !st.got_ext_idx.contains(en) { st.got_ext_idx.set(en, -1) }
+      } else if el_is_got(rt) {
+        if !st.got_ext_idx.contains(en) { st.got_ext_idx.set(en, -1) }
+      } else { return Err("bad ext reloc") }
+    } else if kind == 2 || el_sym(st, payload).shndx == 0xFFF1 {
+      if rt != 1 && rt != 10 && rt != 11 { return Err("bad abs reloc") }
+    } else {
+      let ts = el_sym(st, payload)
+      let tsec = st.objs[ts.obj_idx].sections[ts.shndx]
+      if !tsec.alive { return Err("dead sec ref") }
+      if rt == 10 || rt == 11 { return Err("non-PIE 32-bit reloc") }
+      if (tsec.flags & 0x400L) != 0L && rt != 22 && rt != 23 && rt != 34 { return Err("non-TLS reloc on TLS sec") }
+      if tsec.merge_ok {
+        let eff_ok = if rt == 1 { r_add >= 0L && r_add < tsec.entsize }
+        else if rt == 2 || rt == 4 { r_add >= -4L && r_add < tsec.entsize - 4L }
+        else { el_is_got(rt) && r_add == -4L }
+        if ts.is_sec || ts.value < 0L || ts.value >= tsec.size || (ts.value % tsec.entsize) != 0L || !eff_ok {
+          tsec.merge_ok = false
+        }
+      }
+      if rt == 1 {
+        if sec.bucket < 4 || sec.bucket > 6 { return Err("ro R_X86_64_64") }
+        rel64 = rel64 + 1
+      } else if rt == 34 {
+        if (tsec.flags & 0x400L) == 0L { return Err("non-TLS reloc") }
+        st.need_tlsdesc = true
+        if !st.got_tlsdesc_idx.contains(payload) { st.got_tlsdesc_idx.set(payload, -1) }
+      } else if rt == 22 || rt == 23 {
+        if (tsec.flags & 0x400L) == 0L { return Err("non-TLS reloc") }
+        if rt == 22 && !st.got_tpoff_idx.contains(payload) { st.got_tpoff_idx.set(payload, -1) }
+      } else if el_is_got(rt) {
+        if !st.got_int_idx.contains(payload) { st.got_int_idx.set(payload, -1) }
+      }
+    }
+  }
+  Ok(rel64)
+}
+
+fn el_sym_va(st : ElfState, key : Int64) -> Int64 {
+  let sym = el_sym(st, key)
+  if sym.shndx == 0xFFF1 { return sym.value }
+  let sec = st.objs[sym.obj_idx].sections[sym.shndx]
+  if sec.merge_offs.length() > 0 { sec.vaddr + sec.merge_offs[(sym.value / sec.entsize).to_int()] }
+  else { sec.vaddr + sym.value }
+}
+
+fn el_bytes_eq(b1 : Bytes, o1 : Int, b2 : Bytes, o2 : Int, len : Int) -> Bool {
+  let mut i = 0
+  while i + 8 <= len {
+    if b1.read_i64_le(o1 + i) != b2.read_i64_le(o2 + i) { return false }
+    i = i + 8
+  }
+  while i < len {
+    if b1.read_u8(o1 + i) != b2.read_u8(o2 + i) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn el_hash_chunk(b : Bytes, off : Int, len : Int) -> Int64 {
+  let mut h = (len.to_int64() * 1099511628211L) ^ -3750763034362895579L
+  let mut i = 0
+  while i + 8 <= len { h = (h ^ b.read_i64_le(off + i)) * 1099511628211L; i = i + 8 }
+  while i < len { h = (h ^ b.read_u8(off + i).to_int64()) * 1099511628211L; i = i + 1 }
+  h
+}
+
+fn el_build_merge_pool(st : ElfState, ro_secs : Array[Int64]) -> (Array[Int], Array[Int], Array[Int], Array[Int64], Int64, Int64) {
+  let e_oid : Array[Int] = []
+  let e_off : Array[Int] = []
+  let e_len : Array[Int] = []
+  let e_dst : Array[Int64] = []
+  let hmap : Map[Int64, Array[Int]] = Map()
+  let mut pool_al = 1L
+  let mut cur = 0L
+  for sk in ro_secs {
+    let sec = el_sec(st, sk)
+    if !sec.merge_ok { continue }
+    let esz = sec.entsize.to_int()
+    let nent = (sec.size / sec.entsize).to_int()
+    let blob = st.objs[sec.obj_idx].blob
+    if sec.align > pool_al { pool_al = sec.align }
+    let offs : Array[Int64] = []
+    for ei in 0..<nent {
+      let src_off = sec.data_off + ei * esz
+      let h = el_hash_chunk(blob, src_off, esz)
+      let mut found = -1L
+      match hmap.get(h) {
+        Some(cands) => {
+          for ci in cands {
+            if e_len[ci] == esz && (e_dst[ci] & (sec.align - 1L)) == 0L && el_bytes_eq(st.objs[e_oid[ci]].blob, e_off[ci], blob, src_off, esz) {
+              found = e_dst[ci]
+              break
+            }
+          }
+          if found < 0L {
+            cur = el_align(cur, sec.align)
+            found = cur
+            cands.push(e_oid.length())
+            e_oid.push(sec.obj_idx); e_off.push(src_off); e_len.push(esz); e_dst.push(cur)
+            cur = cur + esz.to_int64()
+          }
+        }
+        None => {
+          cur = el_align(cur, sec.align)
+          found = cur
+          hmap.set(h, [e_oid.length()])
+          e_oid.push(sec.obj_idx); e_off.push(src_off); e_len.push(esz); e_dst.push(cur)
+          cur = cur + esz.to_int64()
+        }
+      }
+      offs.push(found)
+    }
+    sec.merge_offs = offs
+  }
+  (e_oid, e_off, e_len, e_dst, cur, pool_al)
+}
+
+fn el_sym_tpoff(st : ElfState, key : Int64, tls_tcb_off : Int64) -> Int64 {
+  let sym = el_sym(st, key)
+  (st.objs[sym.obj_idx].sections[sym.shndx].tls_off + sym.value) - tls_tcb_off
+}
+
+fn el_max_align(st : ElfState, secs : Array[Int64], init : Int64) -> Int64 {
+  let mut m = init
+  for sk in secs {
+    let a = el_sec(st, sk).align
+    if a > m { m = a }
+  }
+  m
+}
+
+fn el_place(st : ElfState, secs : Array[Int64], start_off : Int64, delta : Int64, is_tls : Bool, base_off : Int64) -> Int64 {
+  let mut cur = start_off
+  for sk in secs {
+    let sec = el_sec(st, sk)
+    cur = el_align(cur, sec.align)
+    if is_tls { sec.tls_off = cur; sec.out_off = base_off + cur; sec.vaddr = base_off + cur + delta }
+    else { sec.out_off = cur; sec.vaddr = cur + delta }
+    cur = cur + sec.size
+  }
+  cur
+}
+
+fn el_assign_got(m : Map[Int64, Int], start : Int64, step : Int64, align : Int64) -> (Array[Int64], Int64) {
+  let keys = m.keys()
+  let mut cur = start
+  for k in keys {
+    cur = el_align(cur, align)
+    m.set(k, cur.to_int())
+    cur = cur + step
+  }
+  (keys, cur)
+}
+
+fn el_wi32(out : Bytes, off : Int, v : Int64) -> Result[Unit, String] {
+  if !el_fit_i32(v) { return Err("reloc overflow") }
+  out.write_i32_le(off, v.to_int())
+  Ok(())
+}
+
+fn el_phdr(out : Bytes, off : Int, pt : Int, pf : Int, po : Int64, pv : Int64, pfs : Int64, pms : Int64, pa : Int64) -> Unit {
+  out.write_u32_le(off, pt.to_uint()); out.write_u32_le(off + 4, pf.to_uint())
+  out.write_i64_le(off + 8, po); out.write_i64_le(off + 16, pv); out.write_i64_le(off + 24, pv)
+  out.write_i64_le(off + 32, pfs); out.write_i64_le(off + 40, pms); out.write_i64_le(off + 48, pa)
+}
+
+fn el_shdr(out : Bytes, off : Int, nm : Int, stt : Int, fl : Int64, ad : Int64, fo : Int64, sz : Int64, lk : Int, inf : Int, al : Int64, es : Int64) -> Unit {
+  out.write_u32_le(off, nm.to_uint()); out.write_u32_le(off + 4, stt.to_uint())
+  out.write_i64_le(off + 8, fl); out.write_i64_le(off + 16, ad); out.write_i64_le(off + 24, fo); out.write_i64_le(off + 32, sz)
+  out.write_u32_le(off + 40, lk.to_uint()); out.write_u32_le(off + 44, inf.to_uint())
+  out.write_i64_le(off + 48, al); out.write_i64_le(off + 56, es)
+}
+
+fn el_apply_relocs(st : ElfState, sec : ElfSec, out : Bytes, got_va : Int64, stub_vas : Map[String, Int64], tls_tcb_off : Int64, roffs : Array[Int64], radds : Array[Int64]) -> Result[Unit, String] {
+  let obj = st.objs[sec.obj_idx]
+  for k in 0..<sec.rela_cnt {
+    let ro = sec.rela_off + k * 24
+    let r_off = el_u64(obj.blob, ro)
+    let r_info = el_u64(obj.blob, ro + 8)
+    let r_add = el_u64(obj.blob, ro + 16)
+    let rt = (r_info & 0xFFFFFFFFL).to_int()
+    if rt == 0 || rt == 35 { continue }
+    let sym = obj.syms[((r_info >> 32) & 0xFFFFFFFFL).to_int()]
+    let (kind, payload) = el_resolve_sym(st, sym, false)?
+    let p_va = sec.vaddr + r_off
+    let fout = (sec.out_off + r_off).to_int()
+    if kind == 3 {
+      let s_va = if rt == 2 || rt == 4 { stub_vas.get(sym.name).unwrap_or(0L) } else { got_va + st.got_ext_idx.get(sym.name).unwrap_or(0).to_int64() }
+      el_wi32(out, fout, s_va + r_add - p_va)?
+    } else if kind == 2 || el_sym(st, payload).shndx == 0xFFF1 {
+      let v = (if kind == 2 { payload } else { el_sym_va(st, payload) }) + r_add
+      if rt == 1 { out.write_i64_le(fout, v) }
+      else if rt == 10 {
+        if v < 0L || v > 4294967295L { return Err("u32 overflow") }
+        out.write_u32_le(fout, v.to_uint64().to_uint())
+      } else { el_wi32(out, fout, v)? }
+    } else if rt == 1 {
+      let v = el_sym_va(st, payload) + r_add
+      out.write_i64_le(fout, v); roffs.push(p_va); radds.push(v)
+    } else if rt == 2 || rt == 4 { el_wi32(out, fout, el_sym_va(st, payload) + r_add - p_va)? }
+    else if el_is_got(rt) { el_wi32(out, fout, got_va + st.got_int_idx.get(payload).unwrap_or(0).to_int64() + r_add - p_va)? }
+    else if rt == 22 { el_wi32(out, fout, got_va + st.got_tpoff_idx.get(payload).unwrap_or(0).to_int64() + r_add - p_va)? }
+    else if rt == 34 { el_wi32(out, fout, got_va + st.got_tlsdesc_idx.get(payload).unwrap_or(0).to_int64() + r_add - p_va)? }
+    else if rt == 23 { el_wi32(out, fout, el_sym_tpoff(st, payload, tls_tcb_off) + r_add)? }
+    else { return Err("non-PIE 32-bit reloc") }
+  }
+  Ok(())
+}
+
+fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes], prov_text~ : String = "", emit_symtab~ : Bool = false, libm_vmask~ : Int = -1, world_opt~ : Option[World] = None) -> Result[Bytes, String] {
+  let st = ElfState::{
+    objs: [], ars: [], global_defs: Map(), pulled: Map(), work_secs: [], work_head: 0,
+    ext_syms: ["__libc_start_main"], ext_idx: Map([("__libc_start_main", 1)]),
+    stub_idx: Map(), got_ext_idx: Map([("__libc_start_main", -1)]),
+    got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false,
+  }
+  for ab in ar_blobs { st.ars.push(el_parse_archive(ab)?) }
+  for ob in obj_blobs { el_add_obj(st, el_parse_obj(st.objs.length(), ob.1, 0, ob.1.length())?)? }
+  let main_key = match el_try_pull(st, "main")? { Some(k) => k None => return Err("undef main") }
+  let main_sym = el_sym(st, main_key)
+  if main_sym.shndx == 0xFFF1 { return Err("abs main") }
+  el_mark_alive(st, main_sym.obj_idx, main_sym.shndx)
+
+  while st.work_head < st.work_secs.length() {
+    let sec = el_sec(st, st.work_secs[st.work_head])
+    st.work_head = st.work_head + 1
+    let obj = st.objs[sec.obj_idx]
+    for k in 0..<sec.rela_cnt {
+      let r_info = el_u64(obj.blob, sec.rela_off + k * 24 + 8)
+      let rt = (r_info & 0xFFFFFFFFL).to_int()
+      let rsym = (r_info >> 32) & 0xFFFFFFFFL
+      if !el_reloc_ok(rt) { return Err("unsupported reloc " + rt.to_string()) }
+      if rt != 0 && rt != 35 {
+        if rsym >= obj.syms.length().to_int64() { return Err("reloc sym OOB") }
+        let (kind, payload) = el_resolve_sym(st, obj.syms[rsym.to_int()], true)?
+        if kind == 1 && el_sym(st, payload).shndx != 0xFFF1 { el_mark_alive(st, el_sym(st, payload).obj_idx, el_sym(st, payload).shndx) }
+      }
+    }
+  }
+
+  let buckets : Array[Array[Int64]] = [[], [], [], [], [], [], [], []]
+  for oid in 0..<st.objs.length() {
+    let obj = st.objs[oid]
+    for si in 0..<obj.sections.length() {
+      let sec = obj.sections[si]
+      if sec.alive { buckets[sec.bucket].push(el_pack(oid, si)) }
+    }
+  }
+  let all_live : Array[Int64] = []
+  let mut rel_64_cnt = 0
+  for bvec in buckets {
+    for sk in bvec { all_live.push(sk); rel_64_cnt = rel_64_cnt + el_collect_sec_refs(st, el_sec(st, sk))? }
+  }
+
+  let mut need_libm = false
+  let mut need_pthread = false
+  for en in st.ext_syms {
+    if el_is_libm_sym(en) { need_libm = true }
+    if el_is_pthread_sym(en) { need_pthread = true }
+  }
+  let needed : Array[String] = []
+  if need_pthread { needed.push("libpthread.so.0") }
+  if need_libm { needed.push("libm.so.6") }
+  needed.push("libc.so.6")
+
+  let interp = "/lib64/ld-linux-x86-64.so.2"
+  let interp_sz = interp.length() + 1
+  let mut dynstr_sz = 1
+  let needed_offs : Array[Int] = []
+  for lib in needed { needed_offs.push(dynstr_sz); dynstr_sz = dynstr_sz + lib.length() + 1 }
+  let sym_name_offs : Array[Int] = []
+  for en in st.ext_syms { sym_name_offs.push(dynstr_sz); dynstr_sz = dynstr_sz + en.length() + 1 }
+  // Emit DT_VERSYM/DT_VERNEED for symbols whose oldest (GLIBC_2.2.5) compat
+  // definition differs in behavior or ABI from the modern default.
+  let mut eff_libm = if libm_vmask >= 0 { libm_vmask } else { 0 }
+  if libm_vmask < 0 && need_libm && world_opt is Some(w) {
+    for en in st.ext_syms { if el_ext_sym_ver(en, 15).0 == 2 { eff_libm = el_probe_libm_vmask(w); break } }
+  }
+  let versyms : Array[Int] = [0]
+  let ver_idx_map : Map[String, Int] = Map()
+  let ver_order : Array[String] = []
+  let ver_buckets : Array[Array[String]] = [[], [], []]
+  let ver_name_offs : Map[String, Int] = Map()
+  for en in st.ext_syms {
+    let (vg, vn) = el_ext_sym_ver(en, eff_libm)
+    if vn.length() == 0 { versyms.push(1) }
+    else {
+      let vi = match ver_idx_map.get(vn) {
+        Some(v) => v
+        None => {
+          let v = ver_idx_map.length() + 2
+          ver_idx_map.set(vn, v); ver_order.push(vn); ver_name_offs.set(vn, dynstr_sz)
+          dynstr_sz = dynstr_sz + vn.length() + 1; ver_buckets[vg].push(vn); v
+        }
+      }
+      versyms.push(vi)
+    }
+  }
+  let ver_groups : Array[(Int, Array[String])] = []
+  if ver_buckets[0].length() > 0 { ver_groups.push((needed_offs[needed.length() - 1], ver_buckets[0])) }
+  if ver_buckets[1].length() > 0 { ver_groups.push((needed_offs[0], ver_buckets[1])) }
+  if ver_buckets[2].length() > 0 { ver_groups.push((needed_offs[if need_pthread { 1 } else { 0 }], ver_buckets[2])) }
+  let verneed_num = ver_groups.length()
+  let n_dynsyms = st.ext_syms.length() + 1
+  let versym_sz = if verneed_num > 0 { n_dynsyms * 2 } else { 0 }
+  let verneed_sz = (verneed_num + ver_idx_map.length()) * 16
+  let n_buckets = if (n_dynsyms | 1) < 1 { 1 } else { n_dynsyms | 1 }
+  let hash_sz = (2 + n_buckets + n_dynsyms) * 4
+  let dynsym_sz = n_dynsyms * 24
+
+  let got_ext_keys = st.got_ext_idx.keys()
+  drv_sort_strings(got_ext_keys)
+  let mut got_cur = 0L
+  for gk in got_ext_keys { st.got_ext_idx.set(gk, got_cur.to_int()); got_cur = got_cur + 8L }
+  let (got_int_keys, gc1) = el_assign_got(st.got_int_idx, got_cur, 8L, 8L)
+  let (got_tpoff_keys, gc2) = el_assign_got(st.got_tpoff_idx, gc1, 8L, 8L)
+  let (got_tlsdesc_keys, got_sz) = el_assign_got(st.got_tlsdesc_idx, gc2, 16L, 16L)
+  let n_rel_expected = got_int_keys.length() + got_tlsdesc_keys.length() + rel_64_cnt
+  let rela_dyn_sz = (n_rel_expected + got_ext_keys.length()).to_int64() * 24L
+  let dyn_sz = (needed.length() + 15 + (if verneed_num > 0 { 3 } else { 0 })).to_int64() * 16L
+  let has_tls = buckets[2].length() > 0 || buckets[3].length() > 0
+  let phnum = 10 + (if has_tls { 1 } else { 0 })
+  let phdr_sz = phnum.to_int64() * 56L
+  let page = 4096L
+
+  // 4-LOAD layout: seg0(R), seg1(RX), seg2(RW RELRO), seg3(RW writable).
+  let interp_off = 64L + phdr_sz
+  let note_off = el_align(interp_off + interp_sz.to_int64(), 4L)
+  let note_sz = 36L
+  let hash_off = el_align(note_off + note_sz, 4L)
+  let dynsym_off = el_align(hash_off + hash_sz.to_int64(), 8L)
+  let dynstr_off = dynsym_off + dynsym_sz.to_int64()
+  let versym_off = el_align(dynstr_off + dynstr_sz.to_int64(), 2L)
+  let verneed_off = el_align(versym_off + versym_sz.to_int64(), 4L)
+  let rela_off = el_align(verneed_off + verneed_sz.to_int64(), 8L)
+  let rodata_off = rela_off + rela_dyn_sz
+  let (m_oid, m_off, m_len, m_dst, m_sz, m_al) = el_build_merge_pool(st, buckets[0])
+  let ro_unmerged : Array[Int64] = []
+  for sk in buckets[0] { if el_sec(st, sk).merge_offs.length() == 0 { ro_unmerged.push(sk) } }
+  let after_ro = el_place(st, ro_unmerged, rodata_off, 0L, false, 0L)
+  let m_va = el_align(after_ro, m_al)
+  for sk in buckets[0] { let s = el_sec(st, sk); if s.merge_offs.length() > 0 { s.vaddr = m_va } }
+  let seg0_filesz = if m_sz > 0L { m_va + m_sz } else { after_ro }
+  let rodata_sz = seg0_filesz - rodata_off
+
+  let seg1_off = el_align(seg0_filesz, 16L)
+  let seg1_va = el_align(seg0_filesz, page) + (seg1_off & 4095L)
+  let seg1_d = seg1_va - seg1_off
+  let mut cur = seg1_off + 33L
+  let mut tlsdesc_off = 0L
+  let mut tlsdesc_va = 0L
+  if st.need_tlsdesc { cur = el_align(cur, 16L); tlsdesc_off = cur; tlsdesc_va = cur + seg1_d; cur = cur + 5L }
+  let stub_names = st.stub_idx.keys()
+  drv_sort_strings(stub_names)
+  let stub_offs : Map[String, Int64] = Map()
+  let stub_vas : Map[String, Int64] = Map()
+  if stub_names.length() > 0 {
+    cur = el_align(cur, 8L)
+    for sn in stub_names { stub_offs.set(sn, cur); stub_vas.set(sn, cur + seg1_d); cur = cur + 6L }
+  }
+  let seg1_filesz = el_place(st, buckets[1], cur, seg1_d, false, 0L) - seg1_off
+
+  let tls_al = el_max_align(st, buckets[3], el_max_align(st, buckets[2], 1L))
+  let seg2_off = el_align(seg1_off + seg1_filesz, if tls_al > 16L { tls_al } else { 16L })
+  let seg2_va = el_align(seg1_va + seg1_filesz, page) + (seg2_off & 4095L)
+  let seg2_d = seg2_va - seg2_off
+  cur = seg2_off
+  let mut tls_off = 0L
+  let mut tls_va = 0L
+  let mut tls_filesz = 0L
+  let mut tls_memsz = 0L
+  if has_tls {
+    cur = el_align(cur, tls_al); tls_off = cur; tls_va = cur + seg2_d
+    tls_filesz = el_place(st, buckets[2], 0L, seg2_d, true, cur)
+    tls_memsz = el_place(st, buckets[3], tls_filesz, seg2_d, true, cur)
+    cur = cur + tls_filesz
+  }
+  let init_off = el_align(cur, 8L)
+  let datarel_off = el_place(st, buckets[4], init_off, seg2_d, false, 0L)
+  let init_sz = datarel_off - init_off
+  let after_datarel = el_place(st, buckets[5], datarel_off, seg2_d, false, 0L)
+  let datarel_sz = after_datarel - datarel_off
+  let dyn_off = el_align(after_datarel, 8L)
+  let got_off = el_align(dyn_off + dyn_sz, 16L)
+  let got_va = got_off + seg2_d
+  let relro_filesz = (got_off + got_sz) - seg2_off
+  let relro_end_va = el_align(seg2_va + relro_filesz, page)
+  let relro_memsz = relro_end_va - seg2_va
+
+  let data_al = el_max_align(st, buckets[7], el_max_align(st, buckets[6], 16L))
+  let seg3_off = el_align(got_off + got_sz, data_al)
+  let seg3_va = el_align(relro_end_va, page) + (seg3_off & 4095L)
+  let seg3_d = seg3_va - seg3_off
+  let seg3_data_end = el_place(st, buckets[6], seg3_off, seg3_d, false, 0L)
+  let seg3_filesz = seg3_data_end - seg3_off
+  let seg3_memsz = el_place(st, buckets[7], seg3_data_end, seg3_d, false, 0L) - seg3_off
+  let tls_tcb_off = el_align(tls_memsz, tls_al)
+
+  // Trailing sections (outside PT_LOAD) for `size -B`, `readelf`, `.pion.prov`, and optional `.symtab`.
+  let prov_sz = prov_text.length().to_int64()
+  let prov_off = seg3_off + seg3_filesz
+  let sh_names : Array[String] = ["", ".interp", ".note.gnu.build-id", ".hash"]
+  let add_sh = fn(nm : String) -> Int { let idx = sh_names.length(); sh_names.push(nm); idx }
+  let dynsym_sh = add_sh(".dynsym")
+  let dynstr_sh = add_sh(".dynstr")
+  if verneed_num > 0 { let _ = add_sh(".gnu.version"); let _ = add_sh(".gnu.version_r") }
+  let _ = add_sh(".rela.dyn")
+  let b_sh : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  if rodata_sz > 0L { b_sh[0] = add_sh(".rodata") }
+  b_sh[1] = add_sh(".text")
+  if tls_filesz > 0L { b_sh[2] = add_sh(".tdata") }
+  if tls_memsz > tls_filesz { b_sh[3] = add_sh(".tbss") }
+  if init_sz > 0L { b_sh[4] = add_sh(".init_array") }
+  if datarel_sz > 0L { b_sh[5] = add_sh(".data.rel.ro") }
+  let _ = add_sh(".dynamic")
+  if got_sz > 0L { let _ = add_sh(".got") }
+  if seg3_filesz > 0L { b_sh[6] = add_sh(".data") }
+  if seg3_memsz > seg3_filesz { b_sh[7] = add_sh(".bss") }
+  if prov_sz > 0L { let _ = add_sh(".pion.prov") }
+  let loc_syms : Array[Int64] = []
+  let glb_syms : Array[Int64] = []
+  let mut strtab_sz = 1L
+  if emit_symtab {
+    for oid in 0..<st.objs.length() {
+      let obj = st.objs[oid]
+      for j in 0..<obj.syms.length() {
+        let sym = obj.syms[j]
+        if sym.shndx == 0 || sym.shndx == 0xFFF1 || sym.is_sec || sym.name.length() == 0 { continue }
+        let sec = obj.sections[sym.shndx]
+        if !sec.alive || b_sh[sec.bucket] == 0 { continue }
+        let sk = el_pack(oid, j)
+        if sym.bind == 0 { loc_syms.push(sk); strtab_sz = strtab_sz + sym.name.length().to_int64() + 1L }
+        else if (sym.bind == 1 || sym.bind == 2) && st.global_defs.get(sym.name) == Some(sk) {
+          glb_syms.push(sk); strtab_sz = strtab_sz + sym.name.length().to_int64() + 1L
+        }
+      }
+    }
+  }
+  let mut symtab_sh = 0
+  let mut strtab_sh = 0
+  let symtab_off = el_align(prov_off + prov_sz, 8L)
+  let symtab_sz = if emit_symtab { (1 + loc_syms.length() + glb_syms.length()).to_int64() * 24L } else { 0L }
+  let strtab_off = symtab_off + symtab_sz
+  let shstr_off = if emit_symtab { symtab_sh = add_sh(".symtab"); strtab_sh = add_sh(".strtab"); strtab_off + strtab_sz } else { prov_off + prov_sz }
+  let _ = add_sh(".shstrtab")
+  let sh_name_offs : Array[Int] = [0]
+  let mut shstr_sz = 1
+  for sni in 1..<sh_names.length() { sh_name_offs.push(shstr_sz); shstr_sz = shstr_sz + sh_names[sni].length() + 1 }
+  let shoff = el_align(shstr_off + shstr_sz.to_int64(), 8L)
+  let shnum = sh_names.length()
+  let total_sz = shoff + shnum.to_int64() * 64L
+  if total_sz > 0x7FFFFFFFL { return Err("ELF > 2 GiB") }
+  let out = Bytes::new(total_sz.to_int())
+
+  for sk in all_live {
+    let sec = el_sec(st, sk)
+    if sec.sh_type != 8 && sec.size > 0L && sec.merge_offs.length() == 0 {
+      st.objs[sec.obj_idx].blob.blit_to(out, sec.data_off, sec.out_off.to_int(), sec.size.to_int())
+    }
+  }
+  for mi in 0..<m_oid.length() {
+    st.objs[m_oid[mi]].blob.blit_to(out, m_off[mi], (m_va + m_dst[mi]).to_int(), m_len[mi])
+  }
+
+  let s0 = seg1_off.to_int()
+  out.write_u32_le(s0, 0x8949ED31U); out.write_u32_le(s0 + 4, 0x89485ED1U)
+  out.write_u32_le(s0 + 8, 0xE48348E2U); out.write_u32_le(s0 + 12, 0x455450F0U)
+  out.write_u32_le(s0 + 16, 0xC931C031U); out.write_u16_le(s0 + 20, 0x8D48); out.write_u8(s0 + 22, 0x3D)
+  el_wi32(out, s0 + 23, el_sym_va(st, main_key) - (seg1_va + 27L))?
+  out.write_u16_le(s0 + 27, 0x15FF)
+  el_wi32(out, s0 + 29, (got_va + st.got_ext_idx.get("__libc_start_main").unwrap_or(0).to_int64()) - (seg1_va + 33L))?
+  if st.need_tlsdesc { out.write_u32_le(tlsdesc_off.to_int(), 0x08408B48U); out.write_u8(tlsdesc_off.to_int() + 4, 0xC3) }
+  for sn in stub_names {
+    let so = stub_offs.get(sn).unwrap_or(0L).to_int()
+    out.write_u16_le(so, 0x25FF)
+    el_wi32(out, so + 2, (got_va + st.got_ext_idx.get(sn).unwrap_or(0).to_int64()) - (stub_vas.get(sn).unwrap_or(0L) + 6L))?
+  }
+
+  let roffs : Array[Int64] = []
+  let radds : Array[Int64] = []
+  for gk in got_int_keys { roffs.push(got_va + st.got_int_idx.get(gk).unwrap_or(0).to_int64()); radds.push(el_sym_va(st, gk)) }
+  for gk in got_tpoff_keys { out.write_i64_le(got_off.to_int() + st.got_tpoff_idx.get(gk).unwrap_or(0), el_sym_tpoff(st, gk, tls_tcb_off)) }
+  for gk in got_tlsdesc_keys {
+    let goff = st.got_tlsdesc_idx.get(gk).unwrap_or(0)
+    roffs.push(got_va + goff.to_int64()); radds.push(tlsdesc_va)
+    out.write_i64_le(got_off.to_int() + goff + 8, el_sym_tpoff(st, gk, tls_tcb_off))
+  }
+  for sk in all_live { el_apply_relocs(st, el_sec(st, sk), out, got_va, stub_vas, tls_tcb_off, roffs, radds)? }
+  if roffs.length() != n_rel_expected { return Err("rel count mismatch") }
+
+  let mut rcur = rela_off.to_int()
+  for ri in 0..<roffs.length() {
+    out.write_i64_le(rcur, roffs[ri]); out.write_i64_le(rcur + 8, 8L); out.write_i64_le(rcur + 16, radds[ri]); rcur = rcur + 24
+  }
+  for en in got_ext_keys {
+    out.write_i64_le(rcur, got_va + st.got_ext_idx.get(en).unwrap_or(0).to_int64())
+    out.write_i64_le(rcur + 8, (st.ext_idx.get(en).unwrap_or(0).to_int64() << 32) | 6L)
+    out.write_i64_le(rcur + 16, 0L); rcur = rcur + 24
+  }
+
+  let _ = el_write_cstr(out, interp_off.to_int(), interp)
+  let mut dcur = dynstr_off.to_int() + 1
+  for lib in needed { dcur = el_write_cstr(out, dcur, lib) }
+  for en in st.ext_syms { dcur = el_write_cstr(out, dcur, en) }
+  if verneed_num > 0 {
+    for vn in ver_order { dcur = el_write_cstr(out, dcur, vn) }
+    for vi in 0..<versyms.length() { out.write_u16_le(versym_off.to_int() + vi * 2, versyms[vi]) }
+    let mut vno = verneed_off.to_int()
+    for gi in 0..<ver_groups.length() {
+      let (file_off, vlist) = ver_groups[gi]
+      out.write_u16_le(vno, 1); out.write_u16_le(vno + 2, vlist.length())
+      out.write_u32_le(vno + 4, file_off.to_uint()); out.write_u32_le(vno + 8, 16U)
+      out.write_u32_le(vno + 12, (if gi + 1 < ver_groups.length() { (1 + vlist.length()) * 16 } else { 0 }).to_uint())
+      vno = vno + 16
+      for vi in 0..<vlist.length() {
+        let vn = vlist[vi]
+        out.write_u32_le(vno, el_sysv_hash(vn).to_uint64().to_uint())
+        out.write_u16_le(vno + 4, 0); out.write_u16_le(vno + 6, ver_idx_map.get(vn).unwrap_or(1))
+        out.write_u32_le(vno + 8, ver_name_offs.get(vn).unwrap_or(0).to_uint())
+        out.write_u32_le(vno + 12, (if vi + 1 < vlist.length() { 16 } else { 0 }).to_uint())
+        vno = vno + 16
+      }
+    }
+  }
+  let h_base = hash_off.to_int()
+  out.write_u32_le(h_base, n_buckets.to_uint()); out.write_u32_le(h_base + 4, n_dynsyms.to_uint())
+  let b_off = h_base + 8
+  let c_off = b_off + n_buckets * 4
+  for ei in 0..<st.ext_syms.length() {
+    let en = st.ext_syms[ei]
+    let dso = dynsym_off.to_int() + (ei + 1) * 24
+    out.write_u32_le(dso, sym_name_offs[ei].to_uint())
+    out.write_u8(dso + 4, 16 | (if el_is_ext_data_sym(en) { 1 } else { 2 }))
+    let b = (el_sysv_hash(en) % n_buckets.to_int64()).to_int()
+    let mut hcur = out.read_u32_le(b_off + b * 4).to_int()
+    if hcur == 0 { out.write_u32_le(b_off + b * 4, (ei + 1).to_uint()) }
+    else {
+      while out.read_u32_le(c_off + hcur * 4).to_int() != 0 { hcur = out.read_u32_le(c_off + hcur * 4).to_int() }
+      out.write_u32_le(c_off + hcur * 4, (ei + 1).to_uint())
+    }
+  }
+
+  let mut di = 0
+  let wd = fn(tag : Int64, dval : Int64) -> Unit {
+    out.write_i64_le(dyn_off.to_int() + di * 16, tag); out.write_i64_le(dyn_off.to_int() + di * 16 + 8, dval); di = di + 1
+  }
+  for noff in needed_offs { wd(1L, noff.to_int64()) }
+  wd(25L, init_off + seg2_d); wd(27L, init_sz); wd(4L, hash_off); wd(5L, dynstr_off)
+  wd(10L, dynstr_sz.to_int64()); wd(6L, dynsym_off); wd(11L, 24L); wd(7L, rela_off)
+  wd(8L, rela_dyn_sz); wd(9L, 24L); wd(0x6FFFFFF9L, roffs.length().to_int64())
+  wd(24L, 0L); wd(30L, 8L); wd(0x6FFFFFFBL, 0x08000001L)
+  if verneed_num > 0 {
+    wd(0x6FFFFFF0L, versym_off); wd(0x6FFFFFFEL, verneed_off); wd(0x6FFFFFFFL, verneed_num.to_int64())
+  }
+  wd(0L, 0L)
+
+  let mut pi = 0
+  let wp = fn(pt : Int, pf : Int, po : Int64, pv : Int64, pfs : Int64, pms : Int64, pa : Int64) -> Unit {
+    el_phdr(out, 64 + pi * 56, pt, pf, po, pv, pfs, pms, pa); pi = pi + 1
+  }
+  wp(6, 4, 64L, 64L, phdr_sz, phdr_sz, 8L)
+  wp(3, 4, interp_off, interp_off, interp_sz.to_int64(), interp_sz.to_int64(), 1L)
+  wp(1, 4, 0L, 0L, seg0_filesz, seg0_filesz, page)
+  wp(1, 5, seg1_off, seg1_va, seg1_filesz, seg1_filesz, page)
+  wp(1, 6, seg2_off, seg2_va, relro_filesz, relro_memsz, page)
+  wp(1, 6, seg3_off, seg3_va, seg3_filesz, seg3_memsz, page)
+  wp(2, 6, dyn_off, dyn_off + seg2_d, dyn_sz, dyn_sz, 8L)
+  wp(4, 4, note_off, note_off, note_sz, note_sz, 4L)
+  if has_tls { wp(7, 4, tls_off, tls_va, tls_filesz, tls_memsz, tls_al) }
+  wp(0x6474E551, 6, 0L, 0L, 0L, 0L, 16L)
+  wp(0x6474E552, 4, seg2_off, seg2_va, relro_filesz, relro_memsz, 1L)
+
+  if prov_sz > 0L { out.copy_from_string(prov_off.to_int(), prov_text, 0, prov_text.length()) }
+  if emit_symtab {
+    let mut sy_o = symtab_off.to_int() + 24
+    let mut st_o = strtab_off.to_int() + 1
+    let st_base = strtab_off.to_int()
+    for group in [loc_syms, glb_syms] {
+      for sk in group {
+        let sym = el_sym(st, sk); let sec = st.objs[sym.obj_idx].sections[sym.shndx]
+        out.write_u32_le(sy_o, (st_o - st_base).to_uint()); out.write_u8(sy_o + 4, sym.info)
+        out.write_u16_le(sy_o + 6, b_sh[sec.bucket])
+        out.write_i64_le(sy_o + 8, if (sym.info & 0xF) == 6 { sec.tls_off + sym.value } else { el_sym_va(st, sk) })
+        out.write_i64_le(sy_o + 16, sym.size)
+        st_o = el_write_cstr(out, st_o, sym.name); sy_o = sy_o + 24
+      }
+    }
+  }
+  let mut shsc = shstr_off.to_int() + 1
+  for sni in 1..<sh_names.length() { shsc = el_write_cstr(out, shsc, sh_names[sni]) }
+  let mut shi = 1
+  let ws = fn(stt : Int, fl : Int64, ad : Int64, fo : Int64, sz : Int64, lk : Int, inf : Int, al : Int64, es : Int64) -> Unit {
+    el_shdr(out, shoff.to_int() + shi * 64, sh_name_offs[shi], stt, fl, ad, fo, sz, lk, inf, al, es); shi = shi + 1
+  }
+  ws(1, 2L, interp_off, interp_off, interp_sz.to_int64(), 0, 0, 1L, 0L)
+  ws(7, 2L, note_off, note_off, note_sz, 0, 0, 4L, 0L)
+  ws(5, 2L, hash_off, hash_off, hash_sz.to_int64(), dynsym_sh, 0, 4L, 4L)
+  ws(11, 2L, dynsym_off, dynsym_off, dynsym_sz.to_int64(), dynstr_sh, 1, 8L, 24L)
+  ws(3, 2L, dynstr_off, dynstr_off, dynstr_sz.to_int64(), 0, 0, 1L, 0L)
+  if verneed_num > 0 {
+    ws(0x6FFFFFFF, 2L, versym_off, versym_off, versym_sz.to_int64(), dynsym_sh, 0, 2L, 2L)
+    ws(0x6FFFFFFE, 2L, verneed_off, verneed_off, verneed_sz.to_int64(), dynstr_sh, verneed_num, 4L, 0L)
+  }
+  ws(4, 2L, rela_off, rela_off, rela_dyn_sz, dynsym_sh, 0, 8L, 24L)
+  if rodata_sz > 0L { ws(1, 2L, rodata_off, rodata_off, rodata_sz, 0, 0, 16L, 0L) }
+  ws(1, 6L, seg1_va, seg1_off, seg1_filesz, 0, 0, 16L, 0L)
+  if tls_filesz > 0L { ws(1, 0x403L, tls_va, tls_off, tls_filesz, 0, 0, tls_al, 0L) }
+  if tls_memsz > tls_filesz { ws(8, 0x403L, tls_va + tls_filesz, tls_off + tls_filesz, tls_memsz - tls_filesz, 0, 0, tls_al, 0L) }
+  if init_sz > 0L { ws(14, 3L, init_off + seg2_d, init_off, init_sz, 0, 0, 8L, 8L) }
+  if datarel_sz > 0L { ws(1, 3L, datarel_off + seg2_d, datarel_off, datarel_sz, 0, 0, 16L, 0L) }
+  ws(6, 3L, dyn_off + seg2_d, dyn_off, dyn_sz, dynstr_sh, 0, 8L, 16L)
+  if got_sz > 0L { ws(1, 3L, got_va, got_off, got_sz, 0, 0, 16L, 0L) }
+  if seg3_filesz > 0L { ws(1, 3L, seg3_va, seg3_off, seg3_filesz, 0, 0, 16L, 0L) }
+  if seg3_memsz > seg3_filesz { ws(8, 3L, seg3_va + seg3_filesz, seg3_off + seg3_filesz, seg3_memsz - seg3_filesz, 0, 0, 16L, 0L) }
+  if prov_sz > 0L { ws(1, 0L, 0L, prov_off, prov_sz, 0, 0, 1L, 0L) }
+  if emit_symtab {
+    ws(2, 0L, 0L, symtab_off, symtab_sz, strtab_sh, 1 + loc_syms.length(), 8L, 24L)
+    ws(3, 0L, 0L, strtab_off, strtab_sz, 0, 0, 1L, 0L)
+  }
+  ws(3, 0L, 0L, shstr_off, shstr_sz.to_int64(), 0, 0, 1L, 0L)
+
+  out.write_u32_le(0, 0x464C457FU); out.write_u32_le(4, 0x00010102U)
+  out.write_u16_le(16, 3); out.write_u16_le(18, 62); out.write_u32_le(20, 1U)
+  out.write_i64_le(24, seg1_va); out.write_i64_le(32, 64L); out.write_i64_le(40, shoff)
+  out.write_u16_le(52, 64); out.write_u16_le(54, 56); out.write_u16_le(56, phnum)
+  out.write_u16_le(58, 64); out.write_u16_le(60, shnum); out.write_u16_le(62, shnum - 1)
+  let no = note_off.to_int()
+  out.write_u32_le(no, 4U); out.write_u32_le(no + 4, 20U); out.write_u32_le(no + 8, 3U); out.write_u32_le(no + 12, 0x00554E47U)
+  let bid = rcas_sha256_bytes(out)
+  for bi in 0..<20 {
+    out.write_u8(no + 16 + bi, (drv_hex_val(str_code_at(bid, bi * 2)) << 4) | drv_hex_val(str_code_at(bid, bi * 2 + 1)))
+  }
+  Ok(out)
+}
+
+fn drv_elf_link_x64(world : World, obj_paths : Array[String], archive_paths : Array[String], out_path : String, prov_text~ : String = "") -> Result[Unit, String] {
+  let obj_blobs : Array[(String, Bytes)] = []
+  for p in obj_paths {
+    match fs_read_bytes(world, p) { Ok(v) => obj_blobs.push((p, v)) Err(e) => return Err(e) }
+  }
+  let ar_blobs : Array[Bytes] = []
+  for p in archive_paths {
+    match fs_read_bytes(world, p) { Ok(v) => ar_blobs.push(v) Err(e) => return Err(e) }
+  }
+  let out = el_build_pie_bytes(obj_blobs, ar_blobs, prov_text=prov_text, emit_symtab=!drv_link_strip(world), world_opt=Some(world))?
+  let tmp = drv_tmp_path(out_path, drv_tmp_tag(world, out_path))
+  if fs_write_bytes(world, tmp, out) is Err(e) { let _ = fs_remove(world, tmp); return Err(e) }
+  if !fs_chmod(world, tmp, 493) || !fs_rename(world, tmp, out_path) {
+    let _ = fs_remove(world, tmp)
+    return Err("publish failed")
+  }
+  Ok(())
+}

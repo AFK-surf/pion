@@ -643,7 +643,7 @@ if [ "$UNAME_S" = "Darwin" ]; then
   nocr "$OUT_A"
   OUT_A=$NOCR
 else
-  OUT_A=$(PION_CACHE_DIR="$CAS_AB" "$PIONC" run --release "$PURE_AB") || :
+  OUT_A=$(PION_NO_ELF_LINK=1 PION_CACHE_DIR="$CAS_AB" "$PIONC" run --release "$PURE_AB") || :
   nocr "$OUT_A"
   OUT_A=$NOCR
 fi
@@ -653,7 +653,7 @@ if [ "$OUT_A" != "pure_ab_ok" ]; then
 fi
 n_entries "$CAS_AB/bin"
 N_BIN_A=$N_ENTRIES
-OUT_B1=$(PION_CACHE_DIR="$CAS_AB" P98_REAL_CC="$ORIG_CC" P98_WRAP_LOG="$CC_WRAP_LOG" CC="$CC_WRAP" "$PIONC" run --release "$PURE_AB") || :
+OUT_B1=$(PION_NO_ELF_LINK=1 PION_CACHE_DIR="$CAS_AB" P98_REAL_CC="$ORIG_CC" P98_WRAP_LOG="$CC_WRAP_LOG" CC="$CC_WRAP" "$PIONC" run --release "$PURE_AB") || :
 nocr "$OUT_B1"
 OUT_B1=$NOCR
 if [ "$OUT_B1" != "pure_ab_ok" ]; then
@@ -664,7 +664,7 @@ n_entries "$CAS_AB/bin"
 N_BIN_B1=$N_ENTRIES
 n_lines "$CC_WRAP_LOG"
 WLOG_B1=$N_LINES
-OUT_B2=$(PION_CACHE_DIR="$CAS_AB" P98_REAL_CC="$ORIG_CC" P98_WRAP_LOG="$CC_WRAP_LOG" CC="$CC_WRAP" "$PIONC" run --release "$PURE_AB") || :
+OUT_B2=$(PION_NO_ELF_LINK=1 PION_CACHE_DIR="$CAS_AB" P98_REAL_CC="$ORIG_CC" P98_WRAP_LOG="$CC_WRAP_LOG" CC="$CC_WRAP" "$PIONC" run --release "$PURE_AB") || :
 nocr "$OUT_B2"
 OUT_B2=$NOCR
 if [ "$OUT_B2" != "pure_ab_ok" ]; then
@@ -1456,7 +1456,7 @@ if [ "$IS_NATIVE_WIN" -eq 1 ]; then
   WMONO_ASM="$WMONO_ASM.exe"
 fi
 
-PION_CACHE_DIR="$WMONO_CAS" "$PIONC" build "$WMONO_WS/app" -o "$WMONO_DEV"
+PION_NO_ELF_LINK=1 PION_CACHE_DIR="$WMONO_CAS" "$PIONC" build "$WMONO_WS/app" -o "$WMONO_DEV"
 WMONO_GOT_DEV=$("$WMONO_DEV") || :
 nocr "$WMONO_GOT_DEV"
 WMONO_GOT_DEV=$NOCR
@@ -1465,7 +1465,7 @@ if [ "$WMONO_GOT_DEV" != "$WMONO_EXPECT" ]; then
   exit 1
 fi
 
-PION_CACHE_DIR="$WMONO_CAS" "$PIONC" build --release "$WMONO_WS/app" -o "$WMONO_REL"
+PION_NO_ELF_LINK=1 PION_CACHE_DIR="$WMONO_CAS" "$PIONC" build --release "$WMONO_WS/app" -o "$WMONO_REL"
 WMONO_GOT_REL=$("$WMONO_REL") || :
 nocr "$WMONO_GOT_REL"
 WMONO_GOT_REL=$NOCR
@@ -1474,7 +1474,7 @@ if [ "$WMONO_GOT_REL" != "$WMONO_EXPECT" ]; then
   exit 1
 fi
 
-PION_CACHE_DIR="$WMONO_CAS_ASM" PION_NO_DIRECT_OBJ=1 "$PIONC" build "$WMONO_WS/app" -o "$WMONO_ASM"
+PION_NO_ELF_LINK=1 PION_CACHE_DIR="$WMONO_CAS_ASM" PION_NO_DIRECT_OBJ=1 "$PIONC" build "$WMONO_WS/app" -o "$WMONO_ASM"
 WMONO_GOT_ASM=$("$WMONO_ASM") || :
 nocr "$WMONO_GOT_ASM"
 WMONO_GOT_ASM=$NOCR

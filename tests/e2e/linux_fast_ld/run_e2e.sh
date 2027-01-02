@@ -5,6 +5,10 @@
 # hermetic CAS link-context key isolation.
 set -eu
 
+# This suite explicitly tests host cc + ld.mold/ld.lld probing and invocation;
+# disable the built-in ELF64 x86_64 linker so pure-Pion links stay on cc/ld.
+export PION_NO_ELF_LINK=1
+
 if [ "$(uname -s)" != "Linux" ]; then
   echo "[PASS] linux_fast_ld skipped on non-Linux host ($(uname -s))"
   exit 0

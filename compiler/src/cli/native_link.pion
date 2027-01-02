@@ -4791,8 +4791,11 @@ fn drv_effective_link_context_key(
   qbe_target : String,
   sysroot : String,
   opts : DrvLinkOpts,
-  cc_ver_cache : Map[String, String],
+  cc_ver_cache : Map[String, String], simd_rt~ : String = "", has_cstub~ : Bool = false,
 ) -> String {
+  if drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt, has_cstub=has_cstub) {
+    return "|linkctx:k1a-v6|tgt:amd64_sysv|linkmode:elf_link_x64" + (if drv_link_strip(world) { "|strip:1" } else { "" })
+  }
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   if drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts) {
     let ver = if apple_tools.macos_ver.length() > 0 {
@@ -6419,7 +6422,7 @@ fn drv_bin_key(
   key : String,
   opts : DrvLinkOpts,
   cc_ver_cache : Map[String, String],
-  file_hash_memo : Map[String, String], simd_rt~ : String = "",
+  file_hash_memo : Map[String, String], simd_rt~ : String = "", has_cstub~ : Bool = false,
 ) -> String {
   let rt_hash = match drv_sha256_file(rt_lib, file_hash_memo) {
     Some(h) => h
@@ -6441,6 +6444,8 @@ fn drv_bin_key(
     sysroot,
     opts,
     cc_ver_cache,
+    simd_rt=simd_rt,
+    has_cstub=has_cstub,
   )
   // Both the early object hit and the post-link-content cutoff use this key.
   let ident = drv_sign_id(world, qbe_target, root_pkg)
@@ -6757,11 +6762,12 @@ fn drv_try_hit_native_bin(
   cc_ver_cache : Map[String, String],
   file_hash_memo : Map[String, String],
   pin : DrvCasPinSession,
-  bg_post~ : Option[() -> Result[Unit, String]] = None, simd_rt~ : String = "",
+  bg_post~ : Option[() -> Result[Unit, String]] = None, simd_rt~ : String = "", has_cstub~ : Bool = false,
 ) -> Option[Result[String, String]] {
   let bin_key16 = drv_prefix16(drv_bin_key(
     world, root_pkg, cache_dir, qbe_target, sysroot, rt_lib,
     link_key, link_opts, cc_ver_cache, file_hash_memo, simd_rt=simd_rt,
+    has_cstub=has_local_cstub || has_cstub,
   ))
   let bin_name = drv_linked_exe_path(qbe_target, root_pkg + "_" + bin_key16)
   let cached_bin = cache_dir + "/bin/" + bin_name
@@ -7172,10 +7178,11 @@ fn drv_link_native_bin_cached(
   } else {
     drv_link_content_key(world, cache_dir, input_link_key, obj_paths, file_hash_memo, pin)
   }
+  let eff_has_cstub = has_local_cstub || drv_objs_have_cstub(obj_paths)
   match drv_try_hit_native_bin(
     world, cache_dir, qbe_target, sysroot, root_pkg, link_key, rt_lib,
     link_opts, out_bin_arg, has_local_cstub, cc_ver_cache, file_hash_memo, pin,
-    bg_post=bg_post, simd_rt=simd_rt,
+    bg_post=bg_post, simd_rt=simd_rt, has_cstub=eff_has_cstub,
   ) {
     Some(res) => return res
     None => ()
@@ -7183,7 +7190,7 @@ fn drv_link_native_bin_cached(
   let out_dst = if out_bin_arg != "" { drv_linked_exe_path(qbe_target, out_bin_arg) } else { "" }
   let bin_key16 = drv_prefix16(drv_bin_key(
     world, root_pkg, cache_dir, qbe_target, sysroot, rt_lib,
-    link_key, link_opts, cc_ver_cache, file_hash_memo, simd_rt=simd_rt,
+    link_key, link_opts, cc_ver_cache, file_hash_memo, simd_rt=simd_rt, has_cstub=eff_has_cstub,
   ))
   let bin_name = drv_linked_exe_path(qbe_target, root_pkg + "_" + bin_key16)
   let cached_bin = cache_dir + "/bin/" + bin_name
@@ -7191,10 +7198,14 @@ fn drv_link_native_bin_cached(
   let eligible = drv_bin_cache_eligible(world, qbe_target, link_opts) &&
     !has_local_cstub &&
     cas_is_safe_key(bin_cas_key)
-  let link_driver = drv_resolve_cc_driver(world, qbe_target, link_opts.has_cxx)
-  let (fast_ld_flag, _) = drv_probe_linux_fast_ld(
-    world, cache_dir, qbe_target, sysroot, link_driver, link_opts, cc_ver_cache,
-  )
+  let (fast_ld_flag, _) = if drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, link_opts, simd_rt=simd_rt, has_cstub=eff_has_cstub) {
+    ("", "")
+  } else {
+    let link_driver = drv_resolve_cc_driver(world, qbe_target, link_opts.has_cxx)
+    drv_probe_linux_fast_ld(
+      world, cache_dir, qbe_target, sysroot, link_driver, link_opts, cc_ver_cache,
+    )
+  }
   if eligible {
     if drv_env_str(world, "PION_CAS_TRACE") == "1" || drv_env_str(world, "PION_TRACE_CAS") == "1" {
       io_eprintln(world, "[cas] bin=" + root_pkg + " MISS key=" + bin_key16)
@@ -8453,11 +8464,35 @@ fn drv_link_objects_to(
   } else {
     obj_paths
   }
+  let mut elf_fallback_err = ""
+  if drv_use_elf_link_x64(world, qbe_target, sysroot, opts, simd_rt, obj_paths, rt_lib) {
+    let ars = if simd_rt.length() > 0 { [simd_rt, rt_lib] } else { [rt_lib] }
+    match drv_elf_link_x64(world, obj_paths, ars, final_bin, prov_text=opts.provenance.unwrap_or("")) {
+      Ok(_) => return Ok(true)
+      Err(reason) => elf_fallback_err = reason
+    }
+  }
   let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
+  if elf_fallback_err.length() > 0 && drv_find_tool_path(world, drv_cc_exe(world, driver)).length() == 0 {
+    return Err("built-in ELF64 linker failed (" + elf_fallback_err + ") and no C compiler/linker (" + driver + ") was found on PATH")
+  }
   let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
   let cache_dir = drv_resolve_cache_dir(world)
   let cc_ver_cache : Map[String, String] = Map()
+  let eff_fast_ld = if fast_ld_flag.length() > 0 {
+    fast_ld_flag
+  } else if elf_fallback_err.length() > 0 || drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt, has_cstub=drv_objs_have_cstub(obj_paths)) {
+    drv_probe_linux_fast_ld(world, cache_dir, qbe_target, sysroot, driver, opts, cc_ver_cache).0
+  } else {
+    ""
+  }
   let oso_prefix = drv_cstub_oso_prefix(world, cache_dir, obj_paths, opts.objects)
+  if elf_fallback_err.length() > 0 {
+    if opts.provenance is Some(pt) {
+      let real_k = drv_linker_kind(qbe_target, is_win_msvc, drv_is_zig_cc(world, driver), eff_fast_ld, opts.flags)
+      opts.provenance = Some(pt.replace("},\"link\":{\"linker_kind\":\"elf_link_x64\"", "},\"link\":{\"linker_kind\":\"" + real_k + "\""))
+    }
+  }
   let prov_path = drv_prov_link_input(world, qbe_target, opts, is_win_msvc)?
   let direct = drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts)
   let (has_objc, has_repro, probe_ok) = drv_probe_apple_ld_repro_flags(
@@ -8490,7 +8525,7 @@ fn drv_link_objects_to(
   } else {
     let (ld_argv, ld_rsp) = drv_build_cc_link_argv(
       world, qbe_target, driver, is_win_msvc, sysroot, obj_paths, rt_lib, opts,
-      fast_ld_flag, prov_path, final_bin, sign_id, has_objc, has_repro, oso_prefix,
+      eff_fast_ld, prov_path, final_bin, sign_id, has_objc, has_repro, oso_prefix,
       win_static_rt=drv_win_static_rt(world, cache_dir, qbe_target, sysroot, driver, opts), simd_rt=simd_rt,
     )
     if is_win_msvc { drv_warn_msvc_unwrapped(world, qbe_target, driver, opts.flags) }
@@ -8502,7 +8537,7 @@ fn drv_link_objects_to(
   if rc_ld != 0 {
     Err(drv_tool_err("linker failed with exit code " + drv_exit_code_text(rc_ld), ld_detail))
   } else {
-    Ok(probe_ok)
+    Ok(if elf_fallback_err.length() > 0 { false } else { probe_ok })
   }
 }
 

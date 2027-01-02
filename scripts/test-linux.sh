@@ -1561,6 +1561,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/query_analyze/run_e2e.sh" "$PIONC"  # 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pir_diff_oracle/run_e2e.sh" "$PIONC"  # shard 1
 # E2E: Native host Linux fast linker (`ld.mold` / `ld.lld`) auto-probe, gating, opt-outs & CAS isolation.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/linux_fast_ld/run_e2e.sh" "$PIONC"  # shard 0
+# E2E: Built-in Linux x86_64 ELF64 PIE linker without cc/gcc/clang/ld + fail-open fallback.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/elf_link_x64/run_e2e.sh" "$PIONC"  # shard 0
 # P75-A: Signed Int8 + compact 1B/4B arrays + Float32 alias + Bytes::read_i8/read_f32_le (native + ASan + Wasm32 + SSA + RSS).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p75a_compact_i8_f32/run_e2e.sh" "$PIONC"  # shard 0
 # P103: Wave L0 — nested tuple patterns, Array::is_empty/truncate, Double::is_nan/compare/reinterpret_as_int64 + Hash -0.0, Int::lnot.
