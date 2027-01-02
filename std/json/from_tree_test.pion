@@ -1,0 +1,538 @@
+///| Tests for `JsonTree`, `reader_from_tree`, `reader_from_tree_with_depth`,
+///| `from_tree`, and `from_tree_with_depth` inside package `json` (note:
+///| `#derive(Json)` is tested in `std/json/e2e/run_e2e.sh` from a package
+///| that imports `json`).
+
+fn ft_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ft_parse_ok(s : String) -> JsonValue {
+  match parse(s) {
+    Ok(v) => v
+    Err(e) => panic("parse failed for " + s + ": " + e)
+  }
+}
+
+fn ft_same_err(label : String, got : DecodeError, want : DecodeError) -> Unit {
+  ft_assert(
+    got.kind == want.kind && got.path() == want.path() && got.reason == want.reason,
+    label + ": got (" + got.to_string() + "), want (" + want.to_string() + ")",
+  )
+}
+
+fn ft_kind_text(k : ValueKind) -> String {
+  match k {
+    Null => "Null"
+    Bool => "Bool"
+    Number => "Number"
+    String => "String"
+    Array => "Array"
+    Object => "Object"
+  }
+}
+
+// Concrete struct mirroring `#derive(Json)` (`next_derived_key` +
+// `read_derived_field` + `read_derived_option`).
+struct FtDerivedLike {
+  item_id : Int
+  label : String
+  opt_note : Option[String]
+}
+
+impl FromJson for FtDerivedLike {
+  fn read_json(r : Reader) -> Result[FtDerivedLike, DecodeError] {
+    let keys = "\x00\x06itemId\x00\x05label\x00\x07optNote"
+    let mut item_id = 0
+    let mut label = ""
+    let mut opt_note : Option[String] = None
+    let mut prev = -1
+    let mut cursor = 0
+    let mut seen = 0UL
+    let mut err : Option[DecodeError] = None
+    while true {
+      let i = r.next_derived_key(keys, 3UL, prev, mut cursor, mut seen, mut err)
+      if i < 0 {
+        break
+      }
+      prev = i
+      if i == 0 {
+        item_id = r.read_derived_field(mut err, 0)
+      } else if i == 1 {
+        label = r.read_derived_field(mut err, "")
+      } else if i == 2 {
+        opt_note = r.read_derived_option(mut err, "optNote")
+      }
+    }
+    match err {
+      Some(e) => Err(e)
+      None => Ok(FtDerivedLike::{ item_id: item_id, label: label, opt_note: opt_note })
+    }
+  }
+}
+
+test "from_tree(parse(s)) matches from_str(s) via next_derived_key" {
+  let ok_doc = "{\"optNote\":\"hi\",\"extra\":[1,true,null],\"itemId\":42,\"label\":\"ok\"}"
+  let rs : Result[FtDerivedLike, DecodeError] = from_str(ok_doc)
+  let rt : Result[FtDerivedLike, DecodeError] = from_tree(ft_parse_ok(ok_doc))
+  match (rs, rt) {
+    (Ok(a), Ok(b)) => ft_assert(a.item_id == b.item_id && a.label == b.label && a.opt_note == b.opt_note, "derived-like ok")
+    _ => panic("expected both Ok")
+  }
+  let opt_null = "{\"itemId\":1,\"label\":\"x\",\"optNote\":null}"
+  let rn : Result[FtDerivedLike, DecodeError] = from_tree(ft_parse_ok(opt_null))
+  ft_assert(rn is Ok(v) && v.opt_note is None, "optNote null")
+
+  let bad_cases = [
+    "{\"itemId\":1}",
+    "{\"itemId\":1,\"itemId\":2,\"label\":\"x\"}",
+    "{\"itemId\":1.5,\"label\":\"x\"}",
+    "{\"itemId\":1,\"label\":99}",
+    "{\"itemId\":1,\"label\":\"x\",\"optNote\":12}",
+    "{\"itemId\":9999999999999,\"label\":\"x\"}",
+    "{\"itemId\":null,\"label\":\"x\"}",
+    "[]",
+    "null",
+  ]
+  for doc in bad_cases {
+    let es_r : Result[FtDerivedLike, DecodeError] = from_str(doc)
+    let et_r : Result[FtDerivedLike, DecodeError] = from_tree(ft_parse_ok(doc))
+    match (es_r, et_r) {
+      (Err(es), Err(et)) => ft_same_err("derived-like " + doc, et, es)
+      _ => panic("expected both Err for " + doc)
+    }
+  }
+  // Depth limit matches from_str.
+  let deep = "[[[1]]]"
+  let v_deep = ft_parse_ok(deep)
+  let r_ok : Result[JsonValue, DecodeError] = from_tree_with_depth(v_deep, 3)
+  ft_assert(r_ok.is_ok(), "depth 3 ok")
+  let r_err : Result[JsonValue, DecodeError] = from_tree_with_depth(v_deep, 2)
+  let s_r = reader_with_depth(deep, 2)
+  let s_err : Result[JsonValue, DecodeError] = finish(s_r, JsonValue::read_json(s_r))
+  match (s_err, r_err) {
+    (Err(es), Err(et)) => ft_same_err("depth 2", et, es)
+    _ => panic("expected depth error")
+  }
+  // Depth limit inside unknown field skipped by next_derived_key.
+  let unk_deep = "{\"itemId\":1,\"label\":\"ok\",\"extra\":[[[1]]]}"
+  let u_err : Result[FtDerivedLike, DecodeError] = from_tree_with_depth(ft_parse_ok(unk_deep), 3)
+  ft_assert(u_err is Err(e) && e.kind == Depth, "unknown field depth error")
+}
+
+test "JsonValue JFloat non-finite behaves as null and JFloat(1.0) is not integer" {
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  let ninf = -1.0 / 0.0
+  for bad in [nan, inf, ninf] {
+    let v = JsonValue::JFloat(bad)
+    let rk : Result[JsonValue, DecodeError] = from_tree(v)
+    ft_assert(rk is Ok(JNull), "non-finite JFloat decodes as JNull")
+    let ro : Result[Option[Double], DecodeError] = read_option(reader_from_tree(v))
+    ft_assert(ro is Ok(None), "non-finite JFloat decodes as Option None")
+    let rd : Result[Double, DecodeError] = from_tree(v)
+    ft_assert(rd is Err(e) && e.kind == Type && e.reason == "expected number, found null", "non-finite Double error")
+  }
+  let f1 = JsonValue::JFloat(1.0)
+  let ri : Result[Int, DecodeError] = from_tree(f1)
+  ft_assert(ri is Err(e) && e.kind == Type && e.reason == "expected integer (Int), found number `1.0`", "JFloat(1.0) as Int")
+  let ri64 : Result[Int64, DecodeError] = from_tree(f1)
+  ft_assert(ri64 is Err(e) && e.kind == Type && e.reason == "expected integer (Int64), found number `1.0`", "JFloat(1.0) as Int64")
+  let rd1 : Result[Double, DecodeError] = from_tree(f1)
+  ft_assert(rd1 is Ok(d) && d == 1.0, "JFloat(1.0) as Double")
+  let n_big = JsonValue::JInt(-9223372036854775807L - 1L)
+  let ru : Result[UInt64, DecodeError] = from_tree(n_big)
+  ft_assert(ru is Err(e) && e.kind == Range && e.reason == "number `-9223372036854775808` is out of range for UInt64", "INT64_MIN as UInt64")
+  let rb : Result[Byte, DecodeError] = from_tree(JsonValue::JInt(256L))
+  ft_assert(rb is Err(e) && e.kind == Range && e.reason == "number `256` is out of range for Byte", "256 as Byte")
+  let ri8 : Result[Int8, DecodeError] = from_tree(JsonValue::JInt(-129L))
+  ft_assert(ri8 is Err(e) && e.kind == Range && e.reason == "number `-129` is out of range for Int8", "-129 as Int8")
+  let rui : Result[UInt, DecodeError] = from_tree(JsonValue::JInt(4294967296L))
+  ft_assert(rui is Err(e) && e.kind == Range && e.reason == "number `4294967296` is out of range for UInt", "2^32 as UInt")
+  let rch : Result[Char, DecodeError] = from_tree(JsonValue::JStr("😀"))
+  ft_assert(rch is Ok('😀'), "Char emoji")
+  let rch_bad : Result[Char, DecodeError] = from_tree(JsonValue::JStr("ab"))
+  ft_assert(rch_bad is Err(e) && e.kind == Type, "Char multi-char rejected")
+  let rch_empty : Result[Char, DecodeError] = from_tree(JsonValue::JStr(""))
+  ft_assert(rch_empty is Err(e) && e.kind == Type, "Char empty rejected")
+}
+
+// Custom JsonTree carrying raw numeric text and object slot gaps.
+enum RawSlot {
+  Gap
+  Entry(String, RawTree)
+}
+
+enum RawTree {
+  RNull
+  RBool(Bool)
+  RNum(String)
+  RStr(String)
+  RArr(Array[RawTree])
+  RObj(Array[RawSlot])
+}
+
+impl JsonTree for RawTree {
+  fn kind(self : RawTree) -> ValueKind {
+    match self {
+      RNull => ValueKind::Null
+      RBool(_) => ValueKind::Bool
+      RNum(_) => ValueKind::Number
+      RStr(_) => ValueKind::String
+      RArr(_) => ValueKind::Array
+      RObj(_) => ValueKind::Object
+    }
+  }
+  fn places(self : RawTree) -> Int {
+    match self {
+      RObj(slots) => slots.length()
+      RArr(items) => items.length()
+      _ => 0
+    }
+  }
+  fn has_place(self : RawTree, i : Int) -> Bool {
+    match self {
+      RObj(slots) => i >= 0 && i < slots.length() && (slots[i] is Entry(_, _))
+      _ => false
+    }
+  }
+  fn key_at(self : RawTree, i : Int) -> String {
+    match self {
+      RObj(slots) =>
+      match slots[i] {
+        Entry(k, _) => k
+        Gap => ""
+      }
+      _ => ""
+    }
+  }
+  fn node_at(self : RawTree, i : Int) -> RawTree {
+    match self {
+      RObj(slots) =>
+      match slots[i] {
+        Entry(_, v) => v
+        Gap => RNull
+      }
+      RArr(items) => items[i]
+      _ => RNull
+    }
+  }
+  fn as_str(self : RawTree) -> String {
+    match self {
+      RStr(s) => s
+      _ => ""
+    }
+  }
+  fn as_bool(self : RawTree) -> Bool {
+    match self {
+      RBool(b) => b
+      _ => false
+    }
+  }
+  fn as_int64(self : RawTree) -> Option[Int64] {
+    None
+  }
+  fn as_double(self : RawTree) -> Option[Double] {
+    None
+  }
+  fn as_number_raw(self : RawTree) -> Option[String] {
+    match self {
+      RNum(raw) => Some(raw)
+      _ => None
+    }
+  }
+}
+
+test "RawTree preserves exact numeric text, parity, errors, and object gaps" {
+  // Floats and exponents rejected by Int/Int64/UInt64 with exact from_str message, accepted by Double.
+  for raw in ["1.0", "1e5", "1.9", "-0.0"] {
+    let node = RawTree::RNum(raw)
+    let rs_i : Result[Int, DecodeError] = from_str(raw)
+    let rt_i : Result[Int, DecodeError] = from_tree(node)
+    match (rs_i, rt_i) {
+      (Err(es), Err(et)) => ft_same_err("raw Int " + raw, et, es)
+      _ => panic("expected Int error for " + raw)
+    }
+    let rs_64 : Result[Int64, DecodeError] = from_str(raw)
+    let rt_64 : Result[Int64, DecodeError] = from_tree(node)
+    match (rs_64, rt_64) {
+      (Err(es), Err(et)) => ft_same_err("raw Int64 " + raw, et, es)
+      _ => panic("expected Int64 error for " + raw)
+    }
+    let rs_u : Result[UInt64, DecodeError] = from_str(raw)
+    let rt_u : Result[UInt64, DecodeError] = from_tree(node)
+    match (rs_u, rt_u) {
+      (Err(es), Err(et)) => ft_same_err("raw UInt64 " + raw, et, es)
+      _ => panic("expected UInt64 error for " + raw)
+    }
+    let rs_d : Result[Double, DecodeError] = from_str(raw)
+    let rt_d : Result[Double, DecodeError] = from_tree(node)
+    match (rs_d, rt_d) {
+      (Ok(a), Ok(b)) => ft_assert(a.to_bits() == b.to_bits(), "raw Double bits for " + raw)
+      _ => panic("expected Double ok for " + raw)
+    }
+  }
+  // UInt64 > INT64_MAX, -0, INT64_MIN, and overflow Range.
+  let umax_raw = "18446744073709551615"
+  let ru_max : Result[UInt64, DecodeError] = from_tree(RawTree::RNum(umax_raw))
+  ft_assert(ru_max is Ok(u) && u == 18446744073709551615UL, "UINT64_MAX")
+  let ri_umax : Result[Int64, DecodeError] = from_tree(RawTree::RNum(umax_raw))
+  let si_umax : Result[Int64, DecodeError] = from_str(umax_raw)
+  match (si_umax, ri_umax) {
+    (Err(es), Err(et)) => ft_same_err("UINT64_MAX as Int64", et, es)
+    _ => panic("expected Int64 range error")
+  }
+  let ru_ovf : Result[UInt64, DecodeError] = from_tree(RawTree::RNum("18446744073709551616"))
+  ft_assert(ru_ovf is Err(e) && e.kind == Range && e.reason == "number `18446744073709551616` is out of range for UInt64", "UINT64_MAX+1")
+  let ru_neg0 : Result[UInt64, DecodeError] = from_tree(RawTree::RNum("-0"))
+  ft_assert(ru_neg0 is Ok(u) && u == 0UL, "-0 as UInt64")
+  let ri_min : Result[Int64, DecodeError] = from_tree(RawTree::RNum("-9223372036854775808"))
+  ft_assert(ri_min is Ok(v) && v == -9223372036854775807L - 1L, "INT64_MIN raw")
+  let rd_ovf : Result[Double, DecodeError] = from_tree(RawTree::RNum("1e400"))
+  ft_assert(rd_ovf is Err(e) && e.kind == Range && e.reason == "number `1e400` is out of range for Double", "1e400 overflow")
+  // Long decimal (> 64 bytes) exercises num_plain fallback on raw text.
+  let long_raw = "1.23456789012345678901234567890123456789012345678901234567890123456789"
+  let rd_long : Result[Double, DecodeError] = from_tree(RawTree::RNum(long_raw))
+  let sd_long : Result[Double, DecodeError] = from_str(long_raw)
+  match (sd_long, rd_long) {
+    (Ok(a), Ok(b)) => ft_assert(a.to_bits() == b.to_bits(), "long raw Double")
+    _ => panic("long raw Double failed")
+  }
+  // Invalid raw numeric texts report Syntax.
+  for bad in ["", "01", "+1", "1.", "1e", "1e+", "12x", "12 ", " 12", "NaN", "Infinity"] {
+    let ri : Result[Int64, DecodeError] = from_tree(RawTree::RNum(bad))
+    ft_assert(ri is Err(e) && e.kind == Syntax, "bad raw Int64 " + bad)
+    let ru : Result[UInt64, DecodeError] = from_tree(RawTree::RNum(bad))
+    ft_assert(ru is Err(e) && e.kind == Syntax, "bad raw UInt64 " + bad)
+    let rd : Result[Double, DecodeError] = from_tree(RawTree::RNum(bad))
+    ft_assert(rd is Err(e) && e.kind == Syntax, "bad raw Double " + bad)
+  }
+  // Object with gaps (has_place == false), duplicate key, non-object, non-Option null.
+  let gapped = RawTree::RObj([
+    RawSlot::Gap,
+    RawSlot::Entry("itemId", RawTree::RNum("11")),
+    RawSlot::Gap,
+    RawSlot::Entry("extra", RawTree::RNum("1.0")),
+    RawSlot::Entry("label", RawTree::RStr("gap-ok")),
+    RawSlot::Gap,
+  ])
+  let gi : Result[FtDerivedLike, DecodeError] = from_tree(gapped)
+  ft_assert(gi is Ok(v) && v.item_id == 11 && v.label == "gap-ok", "gapped struct decode")
+  // Duplicate key in RawTree object.
+  let dup_obj = RawTree::RObj([
+    RawSlot::Gap,
+    RawSlot::Entry("itemId", RawTree::RNum("1")),
+    RawSlot::Entry("itemId", RawTree::RNum("2")),
+    RawSlot::Entry("label", RawTree::RStr("x")),
+  ])
+  let gd : Result[FtDerivedLike, DecodeError] = from_tree(dup_obj)
+  ft_assert(gd is Err(e) && e.kind == Duplicate && e.reason == "duplicate key `itemId`", "dup in RawTree")
+  // Non-object rejected and non-Option null rejected.
+  let no_obj : Result[FtDerivedLike, DecodeError] = from_tree(RawTree::RArr([]))
+  ft_assert(no_obj is Err(e) && e.kind == Type && e.reason == "expected object, found array", "non-object")
+  let null_int : Result[Int, DecodeError] = from_tree(RawTree::RNull)
+  ft_assert(null_int is Err(e) && e.kind == Type && e.reason == "expected integer (Int), found null", "null as Int")
+  // Invalid raw number inside an unknown field is rejected by skip_value.
+  let bad_skip = RawTree::RObj([
+    RawSlot::Entry("itemId", RawTree::RNum("1")),
+    RawSlot::Entry("label", RawTree::RStr("x")),
+    RawSlot::Entry("bad", RawTree::RNum("01")),
+  ])
+  let bs : Result[FtDerivedLike, DecodeError] = from_tree(bad_skip)
+  ft_assert(bs is Err(e) && e.kind == Syntax, "skip bad raw number")
+}
+
+// Custom FromJson verifying errors do not consume the current node.
+enum IntOrDouble {
+  PosInt(Int64)
+  AsDouble(Double)
+}
+
+impl FromJson for IntOrDouble {
+  fn read_json(r : Reader) -> Result[IntOrDouble, DecodeError] {
+    match r.read_int_in(1L, 9223372036854775807L, "Int64") {
+      Ok(n) => Ok(PosInt(n))
+      Err(e) => {
+        if e.kind == Type || e.kind == Range {
+          let d = r.read_double()?
+          Ok(AsDouble(d))
+        } else {
+          Err(e)
+        }
+      }
+    }
+  }
+}
+
+test "failed reads never consume the current node (read_int_in -> read_double fallback)" {
+  let cases = [
+    ("42", true, 42.0),
+    ("1.5", false, 1.5),
+    ("-7", false, -7.0),
+    ("1e5", false, 100000.0),
+    ("99999999999999999999", false, 1e20),
+    ("0", false, 0.0),
+  ]
+  for c in cases {
+    let (raw, want_int, want_d) = c
+    let res : Result[IntOrDouble, DecodeError] = from_tree(RawTree::RNum(raw))
+    match res {
+      Ok(PosInt(n)) => ft_assert(want_int && n.to_double() == want_d, "PosInt " + raw)
+      Ok(AsDouble(d)) => ft_assert(!want_int && d == want_d, "AsDouble " + raw)
+      Err(e) => panic("fallback failed for " + raw + ": " + e.to_string())
+    }
+  }
+  // Exact reason before fallback and non-consumption on every other reader method.
+  let r1 = reader_from_tree(RawTree::RNum("1.5"))
+  match r1.read_int_in(1L, 9223372036854775807L, "Int64") {
+    Ok(_) => panic("1.5 accepted as Int64")
+    Err(e) => ft_assert(e.kind == Type && e.reason == "expected integer (Int64), found number `1.5`", e.to_string())
+  }
+  ft_assert(r1.read_double().unwrap_or(0.0) == 1.5 && r1.at_end(), "1.5 fallback consumed")
+
+  let r2 = reader_from_tree(RawTree::RStr("hello"))
+  ft_assert(r2.read_int_in(0L, 10L, "Int").is_err(), "str as int")
+  ft_assert(r2.read_uint64().is_err(), "str as uint64")
+  ft_assert(r2.read_double().is_err(), "str as double")
+  ft_assert(r2.read_bool().is_err(), "str as bool")
+  ft_assert(r2.begin_object().is_err(), "str as obj")
+  ft_assert(r2.begin_array().is_err(), "str as arr")
+  ft_assert(r2.expect_null().is_err(), "str as null")
+  ft_assert(r2.peek_string() && r2.string_is("hello"), "string_is non-consuming")
+  ft_assert(r2.unknown_variant("`a`").reason.contains("unknown variant `hello`"), "unknown_variant non-consuming")
+  ft_assert(r2.read_string().unwrap_or("") == "hello" && r2.at_end(), "final read_string")
+
+  let r3 = reader_from_tree(RawTree::RNum("1e400"))
+  ft_assert(r3.read_double() is Err(e) && e.kind == Range, "1e400 range")
+  ft_assert(!r3.at_end() && (r3.peek() is Ok(ValueKind::Number)), "1e400 still present")
+  ft_assert(r3.skip_value().is_ok() && r3.at_end(), "skip_value consumes 1e400")
+}
+
+// Generic container helpers + concrete `FromJson` wrappers + nested `JsonValue`.
+struct FtBoxList[T] {
+  items : Array[T]
+}
+
+fn FtBoxList::read_json[T : FromJson](r : Reader) -> Result[FtBoxList[T], DecodeError] {
+  let items : Array[T] = read_array(r)?
+  Ok(FtBoxList::{ items: items })
+}
+
+struct FtDict[T] {
+  entries : Map[String, T]
+}
+
+fn FtDict::read_json[T : FromJson](r : Reader) -> Result[FtDict[T], DecodeError] {
+  let entries : Map[String, T] = read_map(r)?
+  Ok(FtDict::{ entries: entries })
+}
+
+struct FtIntList {
+  items : Array[Int]
+}
+
+impl FromJson for FtIntList {
+  fn read_json(r : Reader) -> Result[FtIntList, DecodeError] {
+    let items : Array[Int] = read_array(r)?
+    Ok(FtIntList::{ items: items })
+  }
+}
+
+struct FtJsonDict {
+  entries : Map[String, JsonValue]
+}
+
+impl FromJson for FtJsonDict {
+  fn read_json(r : Reader) -> Result[FtJsonDict, DecodeError] {
+    let entries : Map[String, JsonValue] = read_map(r)?
+    Ok(FtJsonDict::{ entries: entries })
+  }
+}
+
+test "custom generic containers, concrete wrappers, and JsonValue round-trip" {
+  let arr_node = RawTree::RArr([RawTree::RNum("10"), RawTree::RNum("20"), RawTree::RNum("30")])
+  let glist : Result[FtBoxList[Int], DecodeError] = FtBoxList::read_json(reader_from_tree(arr_node))
+  match glist {
+    Ok(l) => ft_assert(l.items.length() == 3 && l.items[0] == 10 && l.items[2] == 30, "FtBoxList")
+    Err(e) => panic("FtBoxList failed: " + e.to_string())
+  }
+  let clist : Result[FtIntList, DecodeError] = from_tree(arr_node)
+  ft_assert(clist is Ok(l) && l.items.length() == 3 && l.items[1] == 20, "FtIntList")
+
+  let map_node = RawTree::RObj([
+    RawSlot::Gap,
+    RawSlot::Entry("a", RawTree::RNum("1.0")),
+    RawSlot::Gap,
+    RawSlot::Entry("b", RawTree::RNum("18446744073709551615")),
+    RawSlot::Entry("c", RawTree::RNull),
+    RawSlot::Entry("d", RawTree::RBool(false)),
+  ])
+  let gdict : Result[FtDict[JsonValue], DecodeError] = FtDict::read_json(reader_from_tree(map_node))
+  match gdict {
+    Ok(d) => {
+      ft_assert(d.entries.get("a") is Some(JFloat(x)) && x == 1.0, "1.0 stays JFloat")
+      ft_assert(d.entries.get("b") is Some(JFloat(_)), "UINT64_MAX becomes JFloat in JsonValue")
+      ft_assert(d.entries.get("c") is Some(JNull), "null stays JNull")
+      ft_assert(d.entries.get("d") is Some(JBool(false)), "false stays JBool(false)")
+    }
+    Err(e) => panic("FtDict failed: " + e.to_string())
+  }
+  let cdict : Result[FtJsonDict, DecodeError] = from_tree(map_node)
+  ft_assert(cdict is Ok(d) && (d.entries.get("a") is Some(JFloat(x)) && x == 1.0), "FtJsonDict")
+
+  // Map duplicate key & jq path quoting.
+  let dup_map = RawTree::RObj([RawSlot::Entry("k", RawTree::RNum("1")), RawSlot::Entry("k", RawTree::RNum("2"))])
+  let dmr : Result[FtJsonDict, DecodeError] = from_tree(dup_map)
+  ft_assert(dmr is Err(e) && e.kind == Duplicate, "map dup in RawTree")
+  let bad_map = RawTree::RObj([RawSlot::Entry("k v", RawTree::RStr("bad"))])
+  let bmr : Result[Map[String, Int], DecodeError] = read_map(reader_from_tree(bad_map))
+  ft_assert(bmr is Err(e) && e.path() == "$[\"k v\"]" && e.kind == Type, "map quoted path")
+
+  // Reader peek / peek_object_tag keeps enclosing object key intact.
+  let outer = RawTree::RObj([
+    RawSlot::Entry("ev", RawTree::RObj([RawSlot::Gap, RawSlot::Entry("x", RawTree::RNum("1")), RawSlot::Entry("t", RawTree::RStr("Go"))])),
+  ])
+  let r = reader_from_tree(outer)
+  ft_assert(r.begin_object().is_ok() && r.next_key().unwrap_or(false) && r.key_is("ev"), "outer key")
+  ft_assert(r.peek_object_tag("t").unwrap_or("") == "Go", "tag ok")
+  ft_assert(r.key() == "ev" && r.key_is("ev"), "enclosing key preserved on ok")
+  ft_assert(r.peek_object_tag("missing").is_err(), "missing tag err")
+  ft_assert(r.key() == "ev" && r.key_is("ev"), "enclosing key preserved on err")
+  ft_assert((r.peek() is Ok(ValueKind::Object)) && ft_kind_text(r.peek().unwrap_or(ValueKind::Null)) == "Object", "peek kind")
+  ft_assert(r.skip_value().is_ok() && !r.next_key().unwrap_or(true) && r.at_end(), "close outer")
+
+  // peek_object_tag depth error inside non-tag field and duplicate/type errors.
+  let deep_tag = RawTree::RArr([
+    RawTree::RObj([
+      RawSlot::Entry("x", RawTree::RArr([RawTree::RArr([RawTree::RNum("1")])])),
+      RawSlot::Entry("k", RawTree::RStr("v")),
+    ]),
+  ])
+  let rd = reader_from_tree_with_depth(deep_tag, 3)
+  ft_assert(rd.begin_array().is_ok() && rd.next_element().unwrap_or(false), "enter array")
+  ft_assert(rd.peek_object_tag("k") is Err(e) && e.kind == Depth, "peek_object_tag depth")
+  let bad_tag_type = RawTree::RObj([RawSlot::Entry("t", RawTree::RNum("1"))])
+  ft_assert(
+    reader_from_tree(bad_tag_type).peek_object_tag("t") is Err(e) && e.path() == "$.t" && e.kind == Type && e.reason == "expected string, found number",
+    "peek_object_tag non-string",
+  )
+  let dup_tag = RawTree::RObj([RawSlot::Entry("t", RawTree::RStr("A")), RawSlot::Entry("t", RawTree::RStr("B"))])
+  ft_assert(
+    reader_from_tree(dup_tag).peek_object_tag("t") is Err(e) && e.kind == Duplicate && e.reason == "duplicate key `t`",
+    "peek_object_tag duplicate",
+  )
+
+  // Tuple helpers (end_array / tuple_elem) in tree mode.
+  let tr = reader_from_tree(RawTree::RArr([RawTree::RNum("7"), RawTree::RStr("ok")]))
+  ft_assert(tr.begin_array().is_ok(), "tuple begin")
+  let t0 : Result[Int, DecodeError] = tuple_elem(tr, 0, 2)
+  let t1 : Result[String, DecodeError] = tuple_elem(tr, 1, 2)
+  ft_assert(t0 is Ok(7) && t1 is Ok("ok") && tr.end_array(2).is_ok() && tr.at_end(), "tuple ok")
+  let tr_short = reader_from_tree(RawTree::RArr([RawTree::RNum("7")]))
+  ft_assert(tr_short.begin_array().is_ok(), "short begin")
+  let _ : Result[Int, DecodeError] = tuple_elem(tr_short, 0, 2)
+  let s1 : Result[String, DecodeError] = tuple_elem(tr_short, 1, 2)
+  ft_assert(s1 is Err(e) && e.kind == Type, "tuple short")
+}
