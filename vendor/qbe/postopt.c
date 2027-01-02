@@ -1597,6 +1597,27 @@ pr_bwd_op_ok(const Ins *p, int rB, int is_amd64, const uint8_t *opf)
 	return 1;
 }
 
+static inline void
+pr_kill_copy(bits wmask, bits *has_copy, bits *copy_src_mask, const int8_t *copy_src)
+{
+	bits hc = *has_copy & ~wmask;
+	if (hc && (wmask & *copy_src_mask)) {
+		bits m = hc, nsm = 0;
+		while (m) {
+			int r = bs_firstbit(m);
+			m &= m - 1;
+			if (wmask & BIT(copy_src[r]))
+				hc &= ~BIT(r);
+			else
+				nsm |= BIT(copy_src[r]);
+		}
+		*copy_src_mask = nsm;
+	}
+	*has_copy = hc;
+	if (!hc)
+		*copy_src_mask = 0;
+}
+
 static void
 post_rega_copy_opt(Fn *fn)
 {
@@ -1848,23 +1869,8 @@ post_rega_copy_opt(Fn *fn)
 			if ((f & PRF_BARRIER) || is_tls) {
 				if (has_copy) {
 					wmask = pr_ins_may_write_slow(fn, i, fn_has_tls, f, call_clob, all_regs);
-					if (wmask) {
-						has_copy &= ~wmask;
-						if (has_copy && (wmask & copy_src_mask)) {
-							bits m = has_copy, nsm = 0;
-							while (m) {
-								int r = bs_firstbit(m);
-								m &= m - 1;
-								if (wmask & BIT(copy_src[r]))
-									has_copy &= ~BIT(r);
-								else
-									nsm |= BIT(copy_src[r]);
-							}
-							copy_src_mask = nsm;
-						}
-						if (!has_copy)
-							copy_src_mask = 0;
-					}
+					if (wmask)
+						pr_kill_copy(wmask, &has_copy, &copy_src_mask, copy_src);
 				}
 				if (rv_valid) {
 					if (is_tls || i->op == Ocall || i->op == Osalloc
@@ -1939,23 +1945,8 @@ post_rega_copy_opt(Fn *fn)
 				bits to_bit = isreg(to) ? BIT(to.val) : 0;
 				if (to_bit) {
 					rv_valid &= ~to_bit;
-					if (has_copy) {
-						has_copy &= ~to_bit;
-						if (has_copy && (to_bit & copy_src_mask)) {
-							bits m = has_copy, nsm = 0;
-							while (m) {
-								int r = bs_firstbit(m);
-								m &= m - 1;
-								if (to_bit & BIT(copy_src[r]))
-									has_copy &= ~BIT(r);
-								else
-									nsm |= BIT(copy_src[r]);
-							}
-							copy_src_mask = nsm;
-						}
-						if (!has_copy)
-							copy_src_mask = 0;
-					}
+					if (has_copy)
+						pr_kill_copy(to_bit, &has_copy, &copy_src_mask, copy_src);
 				}
 				g |= rd_fast & ~kl;
 				kl |= to_bit;
@@ -2095,23 +2086,8 @@ post_rega_copy_opt(Fn *fn)
 				wmask = (f & PRF_SAFE_WRITE)
 					? (isreg(i->to) ? BIT(i->to.val) : 0)
 					: pr_ins_may_write_slow(fn, i, fn_has_tls, f, call_clob, all_regs);
-				if (wmask) {
-					has_copy &= ~wmask;
-					if (has_copy && (wmask & copy_src_mask)) {
-						bits m = has_copy, nsm = 0;
-						while (m) {
-							int r = bs_firstbit(m);
-							m &= m - 1;
-							if (wmask & BIT(copy_src[r]))
-								has_copy &= ~BIT(r);
-							else
-								nsm |= BIT(copy_src[r]);
-						}
-						copy_src_mask = nsm;
-					}
-					if (!has_copy)
-						copy_src_mask = 0;
-				}
+				if (wmask)
+					pr_kill_copy(wmask, &has_copy, &copy_src_mask, copy_src);
 			}
 
 			if (i->op == Ocopy && isreg(i->to)) {

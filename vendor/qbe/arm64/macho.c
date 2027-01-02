@@ -2222,39 +2222,46 @@ me_emit_jtbl_dispatch(Blk *b, ME *e, int is_owner)
 
 /* Restore the callee-saved registers and pop the frame (no ret). */
 static void
+me_saved_regs(ME *e, int load)
+{
+	int s = (int)((e->frame - e->padding) / 4);
+	int saved[NCLR], nsaved = 0;
+	for (int *r = arm64_rclob; *r >= 0; r++)
+		if (e->fn->reg & BIT(*r))
+			saved[nsaved++] = *r;
+	for (int k = 0; k < nsaved; ) {
+		int r0 = saved[k];
+		if (k + 1 < nsaved && (r0 >= V0) == (saved[k + 1] >= V0)) {
+			int r1 = saved[k + 1];
+			int s1 = s - 4;
+			uint64_t lo = me_slot(SLOT(s1), e);
+			if ((lo & 7) == 0 && lo <= 504) {
+				uint32_t imm7 = (uint32_t)(lo / 8) & 0x7fu;
+				uint32_t lbit = load ? 0x00400000u : 0u;
+				if (r0 >= V0)
+					emit_u32(0x6d000000u | lbit | (imm7 << 15) | (freg(r0) << 10) | (29u << 5) | freg(r1));
+				else
+					emit_u32(0xa9000000u | lbit | (imm7 << 15) | (greg(r0) << 10) | (29u << 5) | greg(r1));
+				s = s1;
+				k += 2;
+				continue;
+			}
+		}
+		s -= 2;
+		Ins ins = load
+			? (Ins){ .op = Oload, .cls = r0 >= V0 ? Kd : Kl, .to = TMP(r0), .arg = { SLOT(s), R } }
+			: (Ins){ .op = r0 >= V0 ? Ostored : Ostorel, .cls = Kw, .to = R, .arg = { TMP(r0), SLOT(s) } };
+		me_emitins(&ins, e);
+		k++;
+	}
+}
+
+static void
 me_epilogue(ME *e)
 {
 	if (e->frameless)
 		return;
-	int rs = (int)((e->frame - e->padding) / 4);
-	{
-		int saved[NCLR], nsaved = 0;
-		for (int *r = arm64_rclob; *r >= 0; r++)
-			if (e->fn->reg & BIT(*r))
-				saved[nsaved++] = *r;
-		for (int k = 0; k < nsaved; ) {
-			int r0 = saved[k];
-			if (k + 1 < nsaved && (r0 >= V0) == (saved[k + 1] >= V0)) {
-				int r1 = saved[k + 1];
-				int s1 = rs - 4;
-				uint64_t lo = me_slot(SLOT(s1), e);
-				if ((lo & 7) == 0 && lo <= 504) {
-					uint32_t imm7 = (uint32_t)(lo / 8) & 0x7fu;
-					if (r0 >= V0)
-						emit_u32(0x6d400000u | (imm7 << 15) | (freg(r0) << 10) | (29u << 5) | freg(r1));
-					else
-						emit_u32(0xa9400000u | (imm7 << 15) | (greg(r0) << 10) | (29u << 5) | greg(r1));
-					rs = s1;
-					k += 2;
-					continue;
-				}
-			}
-			rs -= 2;
-			Ins ins = { .op = Oload, .cls = r0 >= V0 ? Kd : Kl, .to = TMP(r0), .arg = { SLOT(rs), R } };
-			me_emitins(&ins, e);
-			k++;
-		}
-	}
+	me_saved_regs(e, 1);
 	if (e->fn->dynalloc)
 		enc_mov_reg(1, SP, FP);
 	uint64_t o = e->frame + 16;
@@ -2350,34 +2357,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			enc_stp_pre(29, 30, 31, -16);
 		}
 		enc_mov_reg(1, FP, SP);
-
-		int s = (int)((e.frame - e.padding) / 4);
-		int saved[NCLR], nsaved = 0;
-		for (int *r = arm64_rclob; *r >= 0; r++)
-			if (fn->reg & BIT(*r))
-				saved[nsaved++] = *r;
-		for (int k = 0; k < nsaved; ) {
-			int r0 = saved[k];
-			if (k + 1 < nsaved && (r0 >= V0) == (saved[k + 1] >= V0)) {
-				int r1 = saved[k + 1];
-				int s1 = s - 4;
-				uint64_t lo = me_slot(SLOT(s1), &e);
-				if ((lo & 7) == 0 && lo <= 504) {
-					uint32_t imm7 = (uint32_t)(lo / 8) & 0x7fu;
-					if (r0 >= V0)
-						emit_u32(0x6d000000u | (imm7 << 15) | (freg(r0) << 10) | (29u << 5) | freg(r1));
-					else
-						emit_u32(0xa9000000u | (imm7 << 15) | (greg(r0) << 10) | (29u << 5) | greg(r1));
-					s = s1;
-					k += 2;
-					continue;
-				}
-			}
-			s -= 2;
-			Ins ins = { .op = r0 >= V0 ? Ostored : Ostorel, .cls = Kw, .to = R, .arg = { TMP(r0), SLOT(s) } };
-			me_emitins(&ins, &e);
-			k++;
-		}
+		me_saved_regs(&e, 0);
 	}
 
 	uint32_t *blk_off = emalloc((size_t)(fn->nblk + 1) * sizeof *blk_off);
@@ -2552,158 +2532,52 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			}
 			/* Pair adjacent 64-bit or 32-bit loads/stores into ldp/stp */
 			if (i + 1 < &b->ins[b->nins] && i + 1 != cbz_ins && i + 1 != flag_ins) {
-				Ins *i1 = i + 1;
-				int b0, b1;
-				int64_t o0, o1;
-				int c0 = i->op == Oloaduw ? Kw : (i->op == Oload ? i->cls : -1);
-				int c1 = i1->op == Oloaduw ? Kw : (i1->op == Oload ? i1->cls : -1);
-				if (c0 >= 0 && c0 == c1
-				&& (c0 == Kl || c0 == Kd || c0 == Kw || c0 == Ks)
-				&& isreg(i->to) && isreg(i1->to)
-				&& i->to.val != SP && i1->to.val != SP
-				&& i->to.val != i1->to.val
-				&& arm64_mem_base_off(i->arg[0], fn, &b0, &o0)
-				&& arm64_mem_base_off(i1->arg[0], fn, &b1, &o1)
-				&& b0 == b1 && i->to.val != b0) {
-					int64_t step = (c0 == Kl || c0 == Kd) ? 8 : 4;
-					int64_t mino = (step == 8) ? -512 : -256;
-					int64_t maxo = (step == 8) ? 504 : 252;
-					int asc = (o0 >= mino && o0 <= maxo && o1 == o0 + step);
-					int desc = (o1 >= mino && o1 <= maxo && o0 == o1 + step);
-					if (asc || desc) {
-						int64_t lo_off = desc ? o1 : o0;
-						if ((lo_off & (step - 1)) == 0) {
-							int r_lo = desc ? i1->to.val : i->to.val;
-							int r_hi = desc ? i->to.val : i1->to.val;
-							uint32_t imm7 = (uint32_t)(lo_off / step) & 0x7fu;
-							if (c0 == Kl)
-								emit_u32(0xa9400000u | (imm7 << 15)
-									| (greg(r_hi) << 10)
-									| (greg(b0) << 5)
-									| greg(r_lo));
-							else if (c0 == Kw)
-								emit_u32(0x29400000u | (imm7 << 15)
-									| (greg(r_hi) << 10)
-									| (greg(b0) << 5)
-									| greg(r_lo));
-							else if (c0 == Kd)
-								emit_u32(0x6d400000u | (imm7 << 15)
-									| (freg(r_hi) << 10)
-									| (greg(b0) << 5)
-									| freg(r_lo));
-							else
-								emit_u32(0x2d400000u | (imm7 << 15)
-									| (freg(r_hi) << 10)
-									| (greg(b0) << 5)
-									| freg(r_lo));
-							w32_mask = arm64_w32_mask(i+1, arm64_w32_mask(i, w32_mask));
-							i++;
-							continue;
-						}
-					}
+				int pc, pb, prlo, prhi;
+				int64_t poff;
+				if ((i->op == Oload || i->op == Oloaduw)
+				&& arm64_match_pair(1, i, i + 1, fn, &pc, &pb, &poff, &prlo, &prhi)) {
+					int64_t step = (pc == Kl || pc == Kd) ? 8 : 4;
+					uint32_t imm7 = (uint32_t)(poff / step) & 0x7fu;
+					uint32_t op = pc == Kl ? 0xa9400000u : pc == Kw ? 0x29400000u
+						: pc == Kd ? 0x6d400000u : 0x2d400000u;
+					int fp = (pc == Kd || pc == Ks);
+					emit_u32(op | (imm7 << 15) | ((fp ? freg(prhi) : greg(prhi)) << 10)
+						| (greg(pb) << 5) | (fp ? freg(prlo) : greg(prlo)));
+					w32_mask = arm64_w32_mask(i+1, arm64_w32_mask(i, w32_mask));
+					i++;
+					continue;
 				}
 				if ((i->op == Ostorel || i->op == Ostored || i->op == Ostorew || i->op == Ostores)
-				&& i1->op == i->op
-				&& arm64_mem_base_off(i->arg[1], fn, &b0, &o0)
-				&& arm64_mem_base_off(i1->arg[1], fn, &b1, &o1)
-				&& b0 == b1) {
-					int is_int = (i->op == Ostorel || i->op == Ostorew);
-					int r0 = -2, r1 = -2;
-					if (isreg(i->arg[0]) && i->arg[0].val != SP)
-						r0 = i->arg[0].val;
-					else if (is_int && arm64_is_zcon(fn, i->arg[0]))
-						r0 = -1;
-					if (isreg(i1->arg[0]) && i1->arg[0].val != SP)
-						r1 = i1->arg[0].val;
-					else if (is_int && arm64_is_zcon(fn, i1->arg[0]))
-						r1 = -1;
-					if (r0 != -2 && r1 != -2) {
-						int64_t step = (i->op == Ostorel || i->op == Ostored) ? 8 : 4;
-						int64_t mino = (step == 8) ? -512 : -256;
-						int64_t maxo = (step == 8) ? 504 : 252;
-						int asc = (o0 >= mino && o0 <= maxo && o1 == o0 + step);
-						int desc = (o1 >= mino && o1 <= maxo && o0 == o1 + step);
-						if (asc || desc) {
-							int64_t lo_off = desc ? o1 : o0;
-							if ((lo_off & (step - 1)) == 0) {
-								int r_lo = desc ? r1 : r0;
-								int r_hi = desc ? r0 : r1;
-								uint32_t imm7 = (uint32_t)(lo_off / step) & 0x7fu;
-								if (i->op == Ostorel)
-									emit_u32(0xa9000000u | (imm7 << 15)
-										| ((r_hi < 0 ? 31u : greg(r_hi)) << 10)
-										| (greg(b0) << 5)
-										| (r_lo < 0 ? 31u : greg(r_lo)));
-								else if (i->op == Ostorew)
-									emit_u32(0x29000000u | (imm7 << 15)
-										| ((r_hi < 0 ? 31u : greg(r_hi)) << 10)
-										| (greg(b0) << 5)
-										| (r_lo < 0 ? 31u : greg(r_lo)));
-								else if (i->op == Ostored)
-									emit_u32(0x6d000000u | (imm7 << 15)
-										| (freg(r_hi) << 10)
-										| (greg(b0) << 5)
-										| freg(r_lo));
-								else
-									emit_u32(0x2d000000u | (imm7 << 15)
-										| (freg(r_hi) << 10)
-										| (greg(b0) << 5)
-										| freg(r_lo));
-								i++;
-								continue;
-							}
-						}
-					}
+				&& i[1].op == i->op
+				&& arm64_match_pair(0, i, i + 1, fn, &pc, &pb, &poff, &prlo, &prhi)) {
+					int64_t step = (pc == Kl || pc == Kd) ? 8 : 4;
+					uint32_t imm7 = (uint32_t)(poff / step) & 0x7fu;
+					uint32_t op = pc == Kl ? 0xa9000000u : pc == Kw ? 0x29000000u
+						: pc == Kd ? 0x6d000000u : 0x2d000000u;
+					uint32_t rlo = (pc == Kd || pc == Ks) ? freg(prlo) : (prlo < 0 ? 31u : greg(prlo));
+					uint32_t rhi = (pc == Kd || pc == Ks) ? freg(prhi) : (prhi < 0 ? 31u : greg(prhi));
+					emit_u32(op | (imm7 << 15) | (rhi << 10) | (greg(pb) << 5) | rlo);
+					i++;
+					continue;
 				}
 			}
-			if (i + 2 < &b->ins[b->nins] && i + 1 != cbz_ins && i + 2 != cbz_ins
+			Ref cinc_ra;
+			int cinc_inv;
+			if (i->op == Oadd && i + 2 < &b->ins[b->nins]
+			&& i + 1 != cbz_ins && i + 2 != cbz_ins
 			&& i + 1 != flag_ins && i + 2 != flag_ins
-			&& i->op == Oadd && KBASE(i->cls) == 0
-			&& isreg(i->to) && i->to.val != SP) {
-				Ref ra = R;
-				int is_inc1 = 0;
-				if (isreg(i->arg[0]) && i->arg[0].val != SP && !req(i->arg[0], i->to)
-				&& rtype(i->arg[1]) == RCon) {
-					Con *ac = &fn->con[i->arg[1].val];
-					if (ac->type == CBits && ac->bits.i == 1) {
-						ra = i->arg[0];
-						is_inc1 = 1;
-					}
-				} else if (isreg(i->arg[1]) && i->arg[1].val != SP && !req(i->arg[1], i->to)
-				&& rtype(i->arg[0]) == RCon) {
-					Con *ac = &fn->con[i->arg[0].val];
-					if (ac->type == CBits && ac->bits.i == 1) {
-						ra = i->arg[1];
-						is_inc1 = 1;
-					}
-				}
-				if (is_inc1) {
-					Ins *i1 = i + 1;
-					Ins *i2 = i + 2;
-					if ((i1->op == Oacmp || i1->op == Oacmpsx || i1->op == Oacmpux || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
-					&& !req(i1->arg[0], i->to) && !req(i1->arg[1], i->to)
-					&& isxsel(i2->op) && i2->cls == i->cls && req(i2->to, ra)
-					&& arm64_reg_dead_after(fn, i2 + 1, &b->ins[b->nins], i->to, live_out)) {
-						int inv = -1;
-						if (req(i2->arg[0], i->to) && req(i2->arg[1], ra))
-							inv = 0;
-						else if (req(i2->arg[0], ra) && req(i2->arg[1], i->to))
-							inv = 1;
-						if (inv >= 0) {
-							uint32_t sf = (i2->cls == Kl) ? 1u : 0u;
-							uint32_t r = greg(ra.val);
-							uint32_t cc = cmp_cc[(int)i2->op - Oxsel][0];
-							uint32_t cond = inv == 0 ? ((cc ^ 1u) & 0xfu) : (cc & 0xfu);
-							Ins tmp1 = *i1;
-							me_emitins(&tmp1, &e);
-							/* csinc rd, ra, ra, cond (alias: cinc rd, ra, inv(cond)) */
-							emit_u32(0x1a800400u | (sf << 31) | (r << 16) | (cond << 12) | (r << 5) | r);
-							w32_mask = arm64_w32_mask(i2, w32_mask);
-							i += 2;
-							continue;
-						}
-					}
-				}
+			&& arm64_match_cinc(i, i + 1, i + 2, fn, &b->ins[b->nins], live_out, &cinc_ra, &cinc_inv)) {
+				uint32_t sf = (i[2].cls == Kl) ? 1u : 0u;
+				uint32_t r = greg(cinc_ra.val);
+				uint32_t cc = cmp_cc[(int)i[2].op - Oxsel][0];
+				uint32_t cond = cinc_inv == 0 ? ((cc ^ 1u) & 0xfu) : (cc & 0xfu);
+				Ins tmp1 = i[1];
+				me_emitins(&tmp1, &e);
+				/* csinc rd, ra, ra, cond (alias: cinc rd, ra, inv(cond)) */
+				emit_u32(0x1a800400u | (sf << 31) | (r << 16) | (cond << 12) | (r << 5) | r);
+				w32_mask = arm64_w32_mask(i + 2, w32_mask);
+				i += 2;
+				continue;
 			}
 			uint32_t next_w32 = arm64_w32_mask(i, w32_mask);
 			Ins tmp = *i;
