@@ -104,6 +104,27 @@ CLEOF
     chmod +x "$OL/drv/cc" "$OL/drv/cl" "$OL/drv/clang-cl"
 }
 
+ct_setup_natproj() {
+  NAT="$TMP_DIR/natproj"
+  rm -rf "$NAT"
+  mkdir -p "$NAT/csrc"
+  cat > "$NAT/pion.toml" <<EOF
+[package]
+name = "natproj"
+version = "0.1.0"
+
+[link.linux]
+libs = ["xnosuchlib_e2e"]
+c_sources = ["csrc/glue.c"]
+
+[link.windows]
+libs = ["xnosuchlib_e2e"]
+c_sources = ["csrc/glue.c"]
+EOF
+  printf '#include <xnosuch_e2e_header.h>\nint nat_glue(void) { return 1; }\n' > "$NAT/csrc/glue.c"
+  printf 'fn main(w : World) -> Unit {\n  io_println(w, "nat")\n}\n' > "$NAT/main.pion"
+}
+
 cross_core_cases() {
 e2e_seed_ccver "$PION_CACHE_DIR"
 # ---------------------------------------------------------------- 1. specs
@@ -281,23 +302,7 @@ echo "[PASS] build option errors and --strip"
 
 # 3b. A project's native inputs (doctor --target <spec> <project>), link-only
 # flags, and C driver values with arguments (CC="cc -O0", a path with spaces).
-NAT="$TMP_DIR/natproj"
-mkdir -p "$NAT/csrc"
-cat > "$NAT/pion.toml" <<EOF
-[package]
-name = "natproj"
-version = "0.1.0"
-
-[link.linux]
-libs = ["xnosuchlib_e2e"]
-c_sources = ["csrc/glue.c"]
-
-[link.windows]
-libs = ["xnosuchlib_e2e"]
-c_sources = ["csrc/glue.c"]
-EOF
-printf '#include <xnosuch_e2e_header.h>\nint nat_glue(void) { return 1; }\n' > "$NAT/csrc/glue.c"
-printf 'fn main(w : World) -> Unit {\n  io_println(w, "nat")\n}\n' > "$NAT/main.pion"
+ct_setup_natproj
 DJ="$(env -u CC -u CXX "$PIONC" doctor --target "$FOREIGN" --json "$NAT" || true)"
 printf '%s' "$DJ" | python3 -S -c '
 import json, sys
@@ -818,6 +823,7 @@ esac
 
 # 4a'. A cross build that fails in a package's c_sources or at the link names
 # the package and its [link.<os>] libs with a stable code.
+ct_setup_natproj
 set +e
 OUT="$("$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/nat" "$NAT" 2>&1)"
 RC=$?

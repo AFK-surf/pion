@@ -412,23 +412,38 @@ fn drv_push_strip_flags(out : Array[String], qbe_target : String) -> Unit {
 }
 
 ///|
-/// Whether a `zig cc` link strips by default: every Zig target except Linux
-/// glibc, which links no Zig-built libc and keeps `.symtab` for
-/// `diag native-size` and `--profile` without needing `-g`.
+/// Optimization flag for a `zig cc` link: `-O2` (ReleaseFast) only on static
+/// Linux musl targets (avoiding the byte-at-a-time
+/// `compiler_rt.memcpy.memcpySmall` selected under `-Os`), and `-Os`
+/// (ReleaseSmall) on every other Zig target (Windows MinGW, Linux glibc,
+/// Apple, ...) to keep linked binaries small.
+fn drv_zig_opt_flag(world : World, qbe_target : String) -> String {
+  if drv_target_libc(world, qbe_target) == "musl" { "-O2" } else { "-Os" }
+}
+
+///|
+/// Whether a `zig cc` link adds strip flags by default: `-O2` (musl) does not
+/// strip on its own, so it adds `-s` to omit ~1.4 MB of Zig-built libc DWARF.
+/// `-Os` already strips every other Zig target unless `-g` is passed (which
+/// Linux glibc executables add to keep `.symtab` for `diag native-size` and
+/// `--profile`).
 fn drv_zig_link_strips(world : World, qbe_target : String) -> Bool {
-  !(drv_target_is_linux(qbe_target) && drv_target_libc(world, qbe_target) != "musl")
+  drv_zig_opt_flag(world, qbe_target) == "-O2"
 }
 
 ///|
 /// Extra link flags for a driver / libc variant / `--strip` (empty unless one
 /// of those applies, so other links are unchanged):
 /// - `zig` builds the parts of libc it links statically (musl, MinGW CRT,
-///   compiler-rt) in the mode the link flags pick; `-O2` selects ReleaseFast
-///   (avoiding byte-at-a-time `compiler_rt.memcpy.memcpySmall` under `-Os`)
-///   instead of the Debug default;
-/// - unlike `-Os`, `-O2` does not strip by default, so Linux glibc links keep
-///   `.symtab` without `-g`, while musl, MinGW and other non-Linux Zig links
-///   add strip flags (unless `--strip` is already set) to omit libc DWARF;
+///   compiler-rt) in the mode `drv_zig_opt_flag` picks: `-O2` (ReleaseFast)
+///   on musl (avoiding `compiler_rt.memcpy.memcpySmall` under `-Os`), and
+///   `-Os` (ReleaseSmall) on all other Zig targets for smallest binaries;
+/// - under `-O2`, Zig does not strip by default, so musl links add strip
+///   flags (unless `--strip` is already set) to omit libc DWARF;
+/// - under `-Os`, Zig strips every link unless `-g` is present, so Linux
+///   glibc links (which build no Zig libc) add `-g` unless `--strip` is set
+///   to keep `.symtab` for `diag native-size` and `--profile`, while Windows
+///   MinGW and other non-Linux `-Os` links stay stripped with 0 DWARF;
 /// - musl executables are fully static.
 fn drv_target_libc_link_flags(
   world : World,
@@ -438,7 +453,14 @@ fn drv_target_libc_link_flags(
   let out : Array[String] = []
   let is_zig = drv_is_zig_cc(world, driver)
   if is_zig {
-    out.push("-O2")
+    let opt = drv_zig_opt_flag(world, qbe_target)
+    out.push(opt)
+    if opt == "-Os" &&
+      !drv_link_strip(world) &&
+      drv_target_is_linux(qbe_target) &&
+      drv_target_libc(world, qbe_target) != "musl" {
+      out.push("-g")
+    }
   }
   if drv_target_libc(world, qbe_target) == "musl" {
     out.push("-static")
@@ -1187,8 +1209,9 @@ fn drv_run_doctor_targets(
     }
     let version = if ready && driver.length() > 0 { drv_cc_version_line(world, driver) } else { "" }
     let head = if driver.length() > 0 { drv_cc_head(world, base, driver, false) } else { [] }
-    // Link-only flags (`zig` ReleaseFast / `-s`, musl `-static`): the link
-    // runs `head` + these + the target flags; compiles run `head` alone.
+    // Link-only flags (`zig` `-O2`/`-s` on musl, `-Os` elsewhere, glibc `-g`;
+    // musl `-static`): the link runs `head` + these + the target flags;
+    // compiles run `head` alone.
     let link_flags = if driver.length() > 0 { drv_target_libc_link_flags(world, base, driver) } else { [] }
     let natives : Array[DrvPkgNative] = if project.length() > 0 && !drv_target_is_wasm(base) {
       match drv_pkg_natives_load(world, project, base) {
