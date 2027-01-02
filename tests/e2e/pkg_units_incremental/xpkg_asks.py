@@ -352,3 +352,247 @@ print(
     f"PASS xpkg_asks: dn({b0_total}u) b0_miss_to_hit={b0_miss_made}/{b0_total} b0_hit={b0_hit_made}/{b0_total} "
     f"spare=({sp1},{sp2},{sp3})/{b0_total} inv=({iv1},{iv2},{iv3},{iv4},{iv5},{iv6},{iv7},{iv8})/{b0_total}"
 )
+
+
+def run_debug(args, cwd, cache, expect_ok=True):
+    cache_dir = os.path.join(TMP, cache)
+    seed_ccver(cache_dir)
+    env = dict(
+        os.environ,
+        PION_NO_PROVENANCE="1",
+        PION_CAS_TRACE="1",
+        PION_NO_TEST_CACHE="1",
+        PION_CACHE_DIR=cache_dir,
+    )
+    done = subprocess.run([PIONC, *args], cwd=cwd, env=env, capture_output=True, text=True)
+    if expect_ok and done.returncode:
+        sys.exit(f"FAIL xpkg_asks debug {args} ({cache}):\n{done.stdout}{done.stderr}")
+    return done
+
+
+def pad_fn(idx, lines=200):
+    body = "\n".join(f"  acc = acc + {k % 7}" for k in range(lines))
+    return f"pub fn pad_{idx:03}(x : Int) -> Int {{\n  let mut acc = x + {idx}\n{body}\n  acc\n}}\n"
+
+
+# --- Debug hot-CAS regression 1: cross-pkg method appends trailing default param ---
+# Non-inlined method on a val struct returning Result[Option[Int64], String],
+# called without closure args from untouched DTest and DFn slices in debug mode.
+def write_dbg_xpkg_def(with_opt, def_val):
+    sig_g = ", extra_cb~ : Option[() -> Bool] = None" if with_opt else ""
+    chk_g = '  match extra_cb { Some(g) => if !g() { return Err("blk") }; None => () }\n' if with_opt else ""
+    write("dbg_up/pion.toml", '[package]\nname = "dbg_up"\nversion = "0.1.0"\n')
+    write(
+        "dbg_up/src/api.pion",
+        f"""pub val struct Box {{
+  pub base : Int64
+}}
+pub fn Box::fetch(self : Box, a : Int64, b : Int64, c : Int64{sig_g}) -> Result[Option[Int64], String] {{
+{chk_g}  let mut acc = self.base + a + b + c
+  let mut i = 0L
+  while i < 4L {{ acc = acc + i; i = i + 1L }}
+  Ok(Some(acc))
+}}
+pub fn add_def(a : Int64, b : Int64 = {def_val}L) -> Int64 {{
+  let mut acc = a + b
+  let mut i = 0L
+  while i < 4L {{ acc = acc + i; i = i + 1L }}
+  acc
+}}
+""",
+    )
+    write(
+        "dbg_dn/pion.toml",
+        '[package]\nname = "dbg_dn"\nversion = "0.1.0"\n[dependencies]\ndbg_up = { path = "../dbg_up" }\n',
+    )
+    write(
+        "dbg_dn/src/t_fetch.pion",
+        """import "dbg_up"
+test "fetch_default" {
+  let s = dbg_up::Box::{ base: 1L }
+  match s.fetch(1L, 2L, 3L) {
+    Ok(Some(r)) => if r != 13L { panic("fetch:" + r.to_string()) }
+    _ => panic("bad")
+  }
+}
+""",
+    )
+    write(
+        "dbg_dn/src/def_call.pion",
+        """import "dbg_up"
+pub fn call_def() -> Int64 { dbg_up::add_def(5L) }
+pub fn call_fetch() -> Int64 {
+  let s = dbg_up::Box::{ base: 1L }
+  match s.fetch(1L, 2L, 3L) { Ok(Some(r)) => r; _ => -1L }
+}
+""",
+    )
+    for i in range(20):
+        write(f"dbg_dn/src/pad_{i:02}.pion", pad_fn(i, 40))
+    write(
+        "dbg_dn/src/z_main.pion",
+        'fn main(w : World) -> Unit { io_println(w, call_fetch().to_string() + ":" + call_def().to_string()) }\n',
+    )
+
+
+write_dbg_xpkg_def(False, 10)
+run_debug(["test", "dbg_dn"], TMP, "dbg_warm")
+run_debug(["build", "-o", "dbg_b1", "dbg_dn"], TMP, "dbg_warm")
+
+# Debug regression 1a + 2: append trailing default Option[() -> Bool] = None AND change default expr 10 -> 20
+write_dbg_xpkg_def(True, 20)
+dt2 = run_debug(["test", "dbg_dn"], TMP, "dbg_warm")
+if "1 passed; 0 failed" not in dt2.stdout:
+    sys.exit(f"FAIL xpkg_asks debug test after default-arg change:\n{dt2.stdout}{dt2.stderr}")
+run_debug(["build", "-o", "dbg_bw", "dbg_dn"], TMP, "dbg_warm")
+run_debug(["build", "-o", "dbg_bc", "dbg_dn"], TMP, "dbg_cold")
+shutil.rmtree(os.path.join(TMP, "dbg_cold"), ignore_errors=True)
+with open(os.path.join(TMP, "dbg_bw"), "rb") as fw, open(os.path.join(TMP, "dbg_bc"), "rb") as fc:
+    if fw.read() != fc.read():
+        sys.exit("FAIL xpkg_asks debug warm != cold after default-arg change")
+drun = subprocess.run([os.path.join(TMP, "dbg_bw")], capture_output=True, text=True)
+if drun.returncode != 0 or drun.stdout.strip() != "13:31":
+    sys.exit(f"FAIL xpkg_asks debug run mismatch: rc={drun.returncode} out={drun.stdout!r} err={drun.stderr!r}")
+
+# --- Debug hot-CAS regression 1b: isolated DTest unit calling ONLY Box::fetch ---
+def write_dbg_only_test(with_opt):
+    sig_g = ", extra_cb~ : Option[() -> Bool] = None" if with_opt else ""
+    chk_g = '  match extra_cb { Some(g) => if !g() { return Err("blk") }; None => () }\n' if with_opt else ""
+    write("dbgt_up/pion.toml", '[package]\nname = "dbgt_up"\nversion = "0.1.0"\n')
+    write(
+        "dbgt_up/src/api.pion",
+        f"""pub val struct Box {{
+  pub base : Int64
+}}
+pub fn Box::fetch(self : Box, a : Int64, b : Int64, c : Int64{sig_g}) -> Result[Option[Int64], String] {{
+{chk_g}  let mut acc = self.base + a + b + c
+  let mut i = 0L
+  while i < 4L {{ acc = acc + i; i = i + 1L }}
+  Ok(Some(acc))
+}}
+""",
+    )
+    write(
+        "dbgt_dn/pion.toml",
+        '[package]\nname = "dbgt_dn"\nversion = "0.1.0"\n[dependencies]\ndbgt_up = { path = "../dbgt_up" }\n',
+    )
+    write(
+        "dbgt_dn/src/t_only.pion",
+        """import "dbgt_up"
+test "only_fetch" {
+  let s = dbgt_up::Box::{ base: 1L }
+  match s.fetch(1L, 2L, 3L) {
+    Ok(Some(r)) => if r != 13L { panic("fetch:" + r.to_string()) }
+    _ => panic("bad")
+  }
+}
+""",
+    )
+    for i in range(25):
+        write(f"dbgt_dn/src/pad_{i:02}.pion", pad_fn(i, 60))
+    write("dbgt_dn/src/z_main.pion", 'fn main(w : World) -> Unit { io_println(w, "ok") }\n')
+
+
+write_dbg_only_test(False)
+run_debug(["test", "dbgt_dn"], TMP, "dbgt_warm")
+write_dbg_only_test(True)
+dt_only = run_debug(["test", "dbgt_dn"], TMP, "dbgt_warm")
+if "1 passed; 0 failed" not in dt_only.stdout:
+    sys.exit(f"FAIL xpkg_asks isolated DTest debug hot-CAS:\n{dt_only.stdout}{dt_only.stderr}")
+
+# --- Debug hot-CAS regression 3: same-pkg large-slice method appends default param ---
+def write_dbg_slice(with_opt):
+    sig_g = ", extra_cb~ : Option[() -> Bool] = None" if with_opt else ""
+    chk_g = '  match extra_cb { Some(g) => if !g() { return Err("blk") }; None => () }\n' if with_opt else ""
+    write("dbgs/pion.toml", '[package]\nname = "dbgs"\nversion = "0.1.0"\n')
+    write(
+        "dbgs/src/aa_def.pion",
+        f"""pub val struct SBox {{
+  pub base : Int64
+}}
+pub fn SBox::fetch(self : SBox, a : Int64, b : Int64, c : Int64{sig_g}) -> Result[Option[Int64], String] {{
+{chk_g}  let mut acc = self.base + a + b + c
+  let mut i = 0L
+  while i < 4L {{ acc = acc + i; i = i + 1L }}
+  Ok(Some(acc))
+}}
+""",
+    )
+    parts = [
+        """pub fn s0_call() -> Int64 {
+  let s = SBox::{ base: 1L }
+  match s.fetch(1L, 2L, 3L) { Ok(Some(r)) => r; _ => -1L }
+}"""
+    ]
+    for i in range(45):
+        parts.append(pad_fn(i, 200))
+    parts.append(
+        """pub fn late_call() -> Int64 {
+  let s = SBox::{ base: 2L }
+  match s.fetch(1L, 2L, 3L) { Ok(Some(r)) => r; _ => -1L }
+}
+test "late_fetch" {
+  let s = SBox::{ base: 2L }
+  match s.fetch(1L, 2L, 3L) {
+    Ok(Some(r)) => if r != 14L { panic("late:" + r.to_string()) }
+    _ => panic("bad")
+  }
+}"""
+    )
+    write("dbgs/src/big.pion", "\n".join(parts) + "\n")
+    for i in range(18):
+        write(f"dbgs/src/p_{i:02}.pion", f"pub fn p_{i:02}(x : Int) -> Int {{ x + {i} }}\n")
+    write(
+        "dbgs/src/z_main.pion",
+        'fn main(w : World) -> Unit { io_println(w, s0_call().to_string() + ":" + late_call().to_string()) }\n',
+    )
+
+
+write_dbg_slice(False)
+ds1 = run_debug(["build", "-o", "dbgs_b1", "dbgs"], TMP, "dbgs_warm")
+if "slices=dbgs." not in ds1.stderr:
+    sys.exit(f"FAIL xpkg_asks expected sliced unit in dbgs:\n{ds1.stderr}")
+run_debug(["test", "dbgs"], TMP, "dbgs_warm")
+write_dbg_slice(True)
+ds2 = run_debug(["build", "-o", "dbgs_bw", "dbgs"], TMP, "dbgs_warm")
+run_debug(["build", "-o", "dbgs_bc", "dbgs"], TMP, "dbgs_cold")
+shutil.rmtree(os.path.join(TMP, "dbgs_cold"), ignore_errors=True)
+with open(os.path.join(TMP, "dbgs_bw"), "rb") as fw, open(os.path.join(TMP, "dbgs_bc"), "rb") as fc:
+    if fw.read() != fc.read():
+        sys.exit("FAIL xpkg_asks sliced debug warm != cold")
+dsrun = subprocess.run([os.path.join(TMP, "dbgs_bw")], capture_output=True, text=True)
+if dsrun.returncode != 0 or dsrun.stdout.strip() != "13:14":
+    sys.exit(f"FAIL xpkg_asks sliced debug run mismatch: rc={dsrun.returncode} out={dsrun.stdout!r}")
+dst = run_debug(["test", "dbgs"], TMP, "dbgs_warm")
+if "1 passed; 0 failed" not in dst.stdout:
+    sys.exit(f"FAIL xpkg_asks sliced debug test:\n{dst.stdout}{dst.stderr}")
+
+# --- Debug hot-CAS regression 4: c_fn_ptr extern "C" changes c_symbol ---
+def write_cfp(sym):
+    write("cfp_up/pion.toml", '[package]\nname = "cfp_up"\nversion = "0.1.0"\n[link]\nc_sources = ["s.c"]\n')
+    write("cfp_up/s.c", "#include <stdint.h>\nint64_t cfp_a(void) { return 11; }\nint64_t cfp_b(void) { return 22; }\n")
+    write("cfp_up/src/ext.pion", f'pub extern "C" fn target() -> Int64 = "{sym}"\n')
+    write(
+        "cfp_dn/pion.toml",
+        '[package]\nname = "cfp_dn"\nversion = "0.1.0"\n[dependencies]\ncfp_up = { path = "../cfp_up" }\n',
+    )
+    write(
+        "cfp_dn/src/use.pion",
+        'import "cfp_up"\npub fn get_addr() -> Int64 { ptr_addr(unsafe { c_fn_ptr(cfp_up::target) }) }\n',
+    )
+    for i in range(25):
+        write(f"cfp_dn/src/pad_{i:02}.pion", pad_fn(i, 60))
+    write("cfp_dn/src/z_main.pion", 'fn main(w : World) -> Unit { io_println(w, get_addr().to_string()) }\n')
+
+
+write_cfp("cfp_a")
+run_debug(["build", "-o", "cfp_b1", "cfp_dn"], TMP, "cfp_warm")
+write_cfp("cfp_b")
+run_debug(["build", "-o", "cfp_bw", "cfp_dn"], TMP, "cfp_warm")
+run_debug(["build", "-o", "cfp_bc", "cfp_dn"], TMP, "cfp_cold")
+shutil.rmtree(os.path.join(TMP, "cfp_cold"), ignore_errors=True)
+with open(os.path.join(TMP, "cfp_bw"), "rb") as fw, open(os.path.join(TMP, "cfp_bc"), "rb") as fc:
+    if fw.read() != fc.read():
+        sys.exit("FAIL xpkg_asks c_fn_ptr warm != cold after c_symbol change")
+
+print("PASS xpkg_asks_debug: xpkg_def + isolated_dtest + same_pkg_slice + c_fn_ptr")

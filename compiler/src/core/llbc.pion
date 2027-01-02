@@ -400,10 +400,17 @@ pub fn l_gq_ty(pkg : String, t : Ty) -> Ty {
 
 ///|
 /// Looks up a struct by its global name `pkg::Name`.
-fn lg_struct(g : LG, gname : String) -> Option[StructInfo] {
+fn lg_struct(g : LG, gname : String, prop~ : Bool = false) -> Option[StructInfo] {
   let (q_prefix, q_name) = qual_pair(gname)
   match lg_tc(g, q_prefix) {
-    Some(tc) => tc.structs.get(q_name)
+    Some(tc) => {
+      let hit = tc.structs.get(q_name)
+      if g.asks is Some(a) {
+        let file = match hit { Some(si) if tc.pkg_name == a.home => si.decl.span.file; _ => "" }
+        pkg_asks_decl_lg(g, tc, if prop { "p" } else { "s" }, q_name, file)
+      }
+      hit
+    }
     None => None
   }
 }
@@ -411,12 +418,27 @@ fn lg_struct(g : LG, gname : String) -> Option[StructInfo] {
 ///|
 fn lg_enum(g : LG, gname : String) -> Option[EnumInfo] {
   match g.enum_by_global_name.get(gname) {
-    Some(ei) => return Some(ei)
+    Some(ei) => {
+      if g.asks is Some(a) {
+        let (pkg, name) = qual_pair(gname)
+        if lg_tc(g, pkg) is Some(tc) {
+          pkg_asks_decl_lg(g, tc, "e", name, if tc.pkg_name == a.home { ei.decl.span.file } else { "" })
+        }
+      }
+      return Some(ei)
+    }
     None => ()
   }
   let (pkg, name) = qual_pair(gname)
   let info = match lg_tc(g, pkg) {
-    Some(tc) => tc.enums.get(name)
+    Some(tc) => {
+      let hit = tc.enums.get(name)
+      if g.asks is Some(a) {
+        let file = match hit { Some(ei) if tc.pkg_name == a.home => ei.decl.span.file; _ => "" }
+        pkg_asks_decl_lg(g, tc, "e", name, file)
+      }
+      hit
+    }
     None => None
   }
   match info { Some(ei) => g.enum_by_global_name.set(gname, ei); None => () }
@@ -427,9 +449,26 @@ fn lg_enum(g : LG, gname : String) -> Option[EnumInfo] {
 fn lg_trait(g : LG, gname : String) -> Option[TraitInfo] {
   let (q_prefix, q_name) = qual_pair(gname)
   match lg_tc(g, q_prefix) {
-    Some(tc) => tc.traits.get(q_name)
+    Some(tc) => {
+      let hit = tc.traits.get(q_name)
+      if g.asks is Some(a) {
+        let file = match hit { Some(ti) if tc.pkg_name == a.home && !has_qual_sep(q_name) => ti.decl.span.file; _ => "" }
+        pkg_asks_decl_lg(g, tc, "t", q_name, file)
+      }
+      hit
+    }
     None => None
   }
+}
+
+///|
+fn lg_extern_fn(g : LG, tc : TypeChecker, name : String) -> Option[ExternFnInfo] {
+  let hit = tc.extern_fns.get(name)
+  if g.asks is Some(a) {
+    let file = match hit { Some(ei) if tc.pkg_name == a.home => ei.decl.span.file; _ => "" }
+    pkg_asks_decl_lg(g, tc, "x", name, file)
+  }
+  hit
 }
 
 ///|
@@ -1356,7 +1395,7 @@ fn l_ty_has_user_eq(b : LB, t : Ty, seen : Map[String, Bool], depth : Int) -> Bo
         return true
       }
       for ta in targs { if l_ty_has_user_eq(b, ta, seen, depth + 1) { return true } }
-      if lg_struct(b.g, gn) is Some(si) {
+      if lg_struct(b.g, gn, prop=true) is Some(si) {
         let q_prefix = qual_prefix(gn)
         for ft in si.field_tys {
           if l_ty_has_user_eq(b, l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, ft)), seen, depth + 1) {
@@ -1942,7 +1981,7 @@ fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> O
     _ => return None
   }
   let (pkg, item_n, fi_opt) = if q.length() == 0 {
-    (b.pkg, n, b.tc.fns.get(n))
+    (b.pkg, n, lg_find_fn(b.g, b.pkg, n))
   } else {
     let (q_prefix, q_name) = qual_pair(q)
     let mut found : (String, String, Option[FnInfo]) = (b.pkg, q + "::" + n, None)
@@ -1957,7 +1996,7 @@ fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> O
       None =>
         match resolve_pkg_for_lookup(b.tc, q, false) {
           Some(ip) =>
-            match ip.tc.fns.get(n) {
+            match lg_find_fn(b.g, ip.name, n) {
               Some(fi) => found = (ip.name, n, Some(fi))
               None => ()
             }
@@ -2170,6 +2209,19 @@ fn lb_const_item(b : LB, q : String, n : String) -> Option[LExpr] {
 }
 
 ///|
+fn lg_ask_const(g : LG, tc : TypeChecker, n : String) -> Unit {
+  if g.asks is Some(a) {
+    if tc.pkg_name != a.home {
+      pkg_asks_decl_lg(g, tc, "c", n, "")
+    } else {
+      let q = "C" + n
+      if a.fn_cap is Some((cap, seen)) && !seen.contains(q) { seen.set(q, true); cap.push("@const\t" + q) }
+      if a.judge is None { a.consts.set(n, true) } else { pkg_asks_note(a, q) }
+    }
+  }
+}
+
+///|
 /// A reference to a top-level constant whose package name is already canonical
 /// (e.g. from `pat_const:` or `@canon:`), bypassing `resolve_alias_pkg`.
 fn lb_const_item_canon(b : LB, canon_pkg : String, n : String) -> Option[LExpr] {
@@ -2179,8 +2231,10 @@ fn lb_const_item_canon(b : LB, canon_pkg : String, n : String) -> Option[LExpr] 
     canon_pkg
   }
   match lg_tc(b.g, pkg) {
-    Some(tc) =>
-      match tc.consts.get(n) {
+    Some(tc) => {
+      let hit = tc.consts.get(n)
+      lg_ask_const(b.g, tc, n)
+      match hit {
         Some(cty) => {
           let key = "const:" + pkg + "::" + n
           let ty = lb_ty_of(b, l_gq_ty(pkg, cty))
@@ -2196,6 +2250,7 @@ fn lb_const_item_canon(b : LB, canon_pkg : String, n : String) -> Option[LExpr] 
         }
         None => None
       }
+    }
     None => None
   }
 }
@@ -2659,8 +2714,9 @@ fn lb_index_get_fn(b : LB, t : Ty) -> String {
 ///|
 fn lg_find_fn(g : LG, pkg : String, rest : String) -> Option[FnInfo] {
   match lg_tc(g, pkg) {
-    Some(tc) =>
-      if has_qual_sep(rest) {
+    Some(tc) => {
+      let is_m = has_qual_sep(rest)
+      let res = if is_m {
         match tc.methods.get(rest) {
           Some(fi) => Some(fi)
           None => tc.fns.get(rest)
@@ -2668,6 +2724,15 @@ fn lg_find_fn(g : LG, pkg : String, rest : String) -> Option[FnInfo] {
       } else {
         tc.fns.get(rest)
       }
+      if g.asks is Some(a) {
+        let file = match res {
+          Some(fi) if tc.pkg_name == a.home && fi.decl.type_params.length() == 0 => fi.decl.span.file
+          _ => ""
+        }
+        pkg_asks_decl_lg(g, tc, if is_m { "m" } else { "f" }, rest, file)
+      }
+      res
+    }
     None => None
   }
 }
@@ -3505,14 +3570,14 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
         if n == "c_fn_ptr" && raw_args.length() >= 1 {
           let c_sym = match raw_args[0] {
             EIdent(tname, _) =>
-              match b.tc.extern_fns.get(tname) {
+              match lg_extern_fn(b.g, b.tc, tname) {
                 Some(ei) => ei.decl.c_symbol
                 None => tname
               }
             EPath(alias_name, mem, _) =>
               match resolve_alias_pkg(b.tc, alias_name) {
                 Some(ipkg) =>
-                  match ipkg.tc.extern_fns.get(mem) {
+                  match lg_extern_fn(b.g, ipkg.tc, mem) {
                     Some(ei) => ei.decl.c_symbol
                     None => mem
                   }
@@ -3586,13 +3651,13 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
   // `extern "C"` functions.
   let ext : Option[(String, ExternFnInfo)] = match callee {
     EIdent(n, _) =>
-      match b.tc.extern_fns.get(n) {
-        Some(ei) if !call_is_let(b.tc, n) => Some((b.pkg, ei))
+      match (if call_is_let(b.tc, n) { None } else { lg_extern_fn(b.g, b.tc, n) }) {
+        Some(ei) => Some((b.pkg, ei))
         _ =>
           if q_prefix.length() > 0 {
             match lookup_imported_pkg_transitive(b.tc, q_prefix) {
               Some(ip) =>
-                match ip.tc.extern_fns.get(q_name) {
+                match lg_extern_fn(b.g, ip.tc, q_name) {
                   Some(ei) => Some((ip.name, ei))
                   None => None
                 }
@@ -3605,7 +3670,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     EPath(q, m, _) if lb_tc_trait_at(b.tc, sp) == "" =>
       match resolve_alias_pkg(b.tc, q) {
         Some(ip) =>
-          match ip.tc.extern_fns.get(m) {
+          match lg_extern_fn(b.g, ip.tc, m) {
             Some(ei) => Some((ip.name, ei))
             None => None
           }
@@ -4584,7 +4649,10 @@ fn l_const_exists_canon(b : LB, canon_pkg : String, n : String) -> Bool {
     canon_pkg
   }
   match lg_tc(b.g, pkg) {
-    Some(tc) => tc.consts.contains(n)
+    Some(tc) => {
+      lg_ask_const(b.g, tc, n)
+      tc.consts.contains(n)
+    }
     None => false
   }
 }
