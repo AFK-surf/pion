@@ -869,3 +869,144 @@ test "C: write_bytes, write_builder, contains and index_of leave their argument 
   let _ = cf_expect_not_send("contains with an own equal: argument", src(q, "t"))
   let _ = cf_expect_not_send("contains with an own equal: receiver", src(q, "xs"))
 }
+
+///|
+fn cf_expect_spawn_move_param_maybe(label : String, src : String, param_name : String) -> Unit {
+  let (ds, js) = cf_check(src)
+  assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND", label + ": expected single E_NOT_SEND, got " + js)
+  assert_true(
+    str_contains(ds[0].fixit, "mark parameter `" + param_name + "` as `move " + param_name + "`"),
+    label + ": fixit missing move param hint: " + ds[0].fixit,
+  )
+  assert_true(
+    ds[0].edits.length() == 1 &&
+    ds[0].edits[0].applicability == "maybe" &&
+    ds[0].edits[0].replacement == "move ",
+    label + ": expected single maybe edit inserting `move `, got " + js,
+  )
+  let patched = apply_edits(src, "cf.pion", all_edits(ds))
+  let (ds2, js2) = cf_check(patched)
+  assert_true(ds2.length() == 0, label + ": patched code failed to check:\n" + patched + "\n" + js2)
+}
+
+///|
+fn cf_expect_no_move_param_hint(label : String, src : String, param_name : String) -> Unit {
+  let (ds, js) = cf_check(src)
+  let mut has = false
+  for d in ds {
+    if d.code == "E_NOT_SEND" {
+      has = true
+      assert_true(!str_contains(d.fixit, "move " + param_name), label + ": unexpected move param hint: " + js)
+      assert_true(!str_contains(d.fixit, "mark parameter"), label + ": unexpected mark parameter hint: " + js)
+      for e in d.edits {
+        assert_true(e.replacement != "move ", label + ": unexpected `move ` edit: " + js)
+      }
+    }
+  }
+  assert_true(has, label + ": expected E_NOT_SEND, got " + js)
+}
+
+///|
+test "spawn: non-move fn param suggests maybe `move f` only when safe" {
+  // Positive: direct closure capture, direct spawn(s, f), labeled/optional without default, inherent method.
+  cf_expect_spawn_move_param_maybe(
+    "spawn closure captures f()",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  scope(w, fn(s) { spawn(s, fn() { f() }) })\n}\n",
+    "f",
+  )
+  cf_expect_spawn_move_param_maybe(
+    "spawn takes f directly",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  scope(w, fn(s) { spawn(s, f) })\n}\n",
+    "f",
+  )
+  cf_expect_spawn_move_param_maybe(
+    "spawn closure captures labeled f~",
+    "pub fn run(w : World, f~ : () -> Unit) -> Unit {\n  scope(w, fn(s) { spawn(s, fn() { f() }) })\n}\n",
+    "f",
+  )
+  cf_expect_spawn_move_param_maybe(
+    "spawn closure captures in inherent method",
+    "pub struct Runner { id : Int }\n" +
+    "pub fn Runner::run(self : Runner, w : World, f : () -> Unit) -> Unit {\n" +
+    "  ignore(self.id)\n" +
+    "  scope(w, fn(s) { spawn(s, fn() { f() }) })\n" +
+    "}\n",
+    "f",
+  )
+  // Negative: Mutex[() -> Unit] is not spawn.
+  cf_expect_no_move_param_hint(
+    "Mutex::new(f)",
+    "pub fn store(f : () -> Unit) -> Mutex[() -> Unit] {\n  Mutex::new(f)\n}\n",
+    "f",
+  )
+  // Negative: f referenced across multiple spawns, twice in one spawn, or before spawn.
+  cf_expect_no_move_param_hint(
+    "two spawns using f",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  scope(w, fn(s) { spawn(s, fn() { f() }); spawn(s, fn() { f() }) })\n}\n",
+    "f",
+  )
+  cf_expect_no_move_param_hint(
+    "twice in one spawn",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  scope(w, fn(s) { spawn(s, fn() { f(); f() }) })\n}\n",
+    "f",
+  )
+  cf_expect_no_move_param_hint(
+    "called before spawn",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  f()\n  scope(w, fn(s) { spawn(s, fn() { f() }) })\n}\n",
+    "f",
+  )
+  // Negative: spawn inside a loop or inside a general (non-scope/non-spawn) closure.
+  cf_expect_no_move_param_hint(
+    "spawn in for loop",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  scope(w, fn(s) { for _ in 0..2 { spawn(s, fn() { f() }) } })\n}\n",
+    "f",
+  )
+  cf_expect_no_move_param_hint(
+    "scope in for loop",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  for _ in 0..2 { scope(w, fn(s) { spawn(s, fn() { f() }) }) }\n}\n",
+    "f",
+  )
+  cf_expect_no_move_param_hint(
+    "spawn in non-spawn closure",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  let go = fn() { scope(w, fn(s) { spawn(s, fn() { f() }) }) }\n  go()\n}\n",
+    "f",
+  )
+  // Negative: non-fn param Array[Int], struct field holding closure, shadowed closure param, trait impl, default arg.
+  let (arr_ds, arr_js) = cf_check(
+    "pub fn run(w : World, xs : Array[Int]) -> Unit {\n  scope(w, fn(s) { spawn(s, fn() { ignore(xs.length()) }) })\n}\n",
+  )
+  assert_true(arr_ds.length() == 1 && arr_ds[0].code == "E_NOT_SEND", "Array[Int] expected E_NOT_SEND: " + arr_js)
+  assert_true(!str_contains(arr_ds[0].fixit, "mark parameter"), "Array[Int] unexpected mark parameter hint: " + arr_js)
+  let (st_ds, st_js) = cf_check(
+    "pub struct Box { f : () -> Unit }\n" +
+    "pub fn run(w : World, bx : Box) -> Unit {\n  scope(w, fn(s) { spawn(s, fn() { (bx.f)() }) })\n}\n",
+  )
+  assert_true(st_ds.length() == 1 && st_ds[0].code == "E_NOT_SEND", "struct field expected E_NOT_SEND: " + st_js)
+  assert_true(!str_contains(st_ds[0].fixit, "mark parameter"), "struct field unexpected mark parameter hint: " + st_js)
+  cf_expect_no_move_param_hint(
+    "shadowed closure param f",
+    "pub fn run(w : World, f : () -> Unit) -> Unit {\n  ignore(f)\n  let g = fn(f : () -> Unit) { scope(w, fn(s) { spawn(s, fn() { f() }) }) }\n  g(fn() { () })\n}\n",
+    "f",
+  )
+  cf_expect_no_move_param_hint(
+    "trait impl method",
+    "pub trait Run { go(self : Self, w : World, f : () -> Unit) -> Unit }\n" +
+    "pub struct R {}\n" +
+    "impl Run for R { fn go(self : R, w : World, f : () -> Unit) -> Unit { ignore(self); scope(w, fn(s) { spawn(s, fn() { f() }) }) } }\n",
+    "f",
+  )
+  cf_expect_no_move_param_hint(
+    "param with default value",
+    "fn noop() -> Unit { () }\n" +
+    "pub fn run(w : World, f : () -> Unit = noop) -> Unit {\n  scope(w, fn(s) { spawn(s, fn() { f() }) })\n}\n",
+    "f",
+  )
+  // Negative: `#any_thread` keeps edits empty and does not suggest `move f`.
+  let (at_ds, at_js) = cf_check(
+    "#any_thread\n" +
+    "pub extern \"C\" fn cb(f : () -> Unit) -> Int { let _ = f; 1 }\n",
+  )
+  assert_true(at_ds.length() >= 1 && at_ds[0].code == "E_NOT_SEND", "#any_thread expected E_NOT_SEND: " + at_js)
+  assert_eq(at_ds[0].edits.length(), 0)
+  assert_true(!str_contains(at_ds[0].fixit, "move f"), "#any_thread unexpected move f hint: " + at_js)
+}

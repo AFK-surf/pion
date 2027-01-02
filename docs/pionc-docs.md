@@ -168,7 +168,7 @@ Immutable, `Send`: `ImmArray::from_array(a)` / `a.to_imm()`.
 `Bytes::new(len)`, zero-copy views. `Bytes` only: `write_*(off, v)` mirrors `read_*(off)`. Bounds trap.
 
 ### Channel | chan | §3.3 | Channel[T]
-`Channel::new(cap)`, `send(v)->Bool`, `try_send(v)->Result[Bool,Unit]` (`Ok(true)` sent/`Ok(false)` closed/`Err(())` full; `move x` dropped on fail), `recv()->Option[T]`, `try_recv()->Result[Option[T],Unit]`, `try_drain(dst,max)->Result[Int,Unit]` (1 lock; `Ok(0)` empty/`Err(())` closed).
+`Channel::new(cap)` (`<=0` unbounded/`INT64_MAX`, NOT Go sync; `>=1` bounded backpressure, `1` single-slot), `send(v)->Bool`, `try_send(v)->Result[Bool,Unit]` (`Ok(true)` sent/`Ok(false)` closed/`Err(())` full; `move x` dropped on fail), `recv()->Option[T]`, `try_recv()->Result[Option[T],Unit]`, `try_drain(dst,max)->Result[Int,Unit]` (1 lock; `Ok(0)` empty/`Err(())` closed).
 
 ### Mutex | lock | §3.3 | Mutex[T]
 `Mutex::new(v)`; `with_lock(f)` (ret !escape `v`), `update(f)`, `replace(v)->T` (old), `replace_with(f)->R` (`(new_v, r)`, `r` may be `v`), `lock()`/`set(v)`/`unlock([v])`; guards `mut` structs w/ `Send`/shareable fields.

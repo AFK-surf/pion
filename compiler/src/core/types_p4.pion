@@ -4237,21 +4237,48 @@ fn check_spawn_expr(
                 )
               }
             } else if !is_send_ty(tc, b.ty, []) && !b.is_send_clo {
-              tc_err(
-                tc,
-                cap.span,
-                "E_NOT_SEND",
-                "cannot capture non-Send value `" + cap.name + "` inside `spawn`",
-                "Send",
-                ty_to_string(b.ty),
-                tc_not_send_hint(
-                  tc,
-                  b.ty,
-                  "wrap `" + cap.name + "` in `Mutex::new(...)` or transfer ownership with `move " + cap.name + "`",
-                ),
-              )
-              if b.init_span.line > 0 && is_send_ty(tc, TMutex(b.ty), []) { tc_edit_mutex(tc, b) } else if cap.span.line > 0 {
-                tc_add_edit(tc, text_edit_insert_maybe(cap.span, 0, "move "))
+              match spawn_move_fn_param(env, b, cap.span) {
+                Some(p) => {
+                  tc_err(
+                    tc,
+                    cap.span,
+                    "E_NOT_SEND",
+                    "cannot capture non-Send value `" + cap.name + "` inside `spawn`",
+                    "Send",
+                    ty_to_string(b.ty),
+                    tc_not_send_hint(
+                      tc,
+                      b.ty,
+                      "mark parameter `" + p.name + "` as `move " + p.name + "` (callers must pass a named function or closure capturing only `Send` values)",
+                    ),
+                  )
+                  tc_add_edit(tc, text_edit_insert_maybe(p.span, 0, "move "))
+                }
+                None => {
+                  let is_fn_param = b.is_param && b.ty is TFn(_, _)
+                  tc_err(
+                    tc,
+                    cap.span,
+                    "E_NOT_SEND",
+                    "cannot capture non-Send value `" + cap.name + "` inside `spawn`",
+                    "Send",
+                    ty_to_string(b.ty),
+                    tc_not_send_hint(
+                      tc,
+                      b.ty,
+                      if is_fn_param {
+                        "pass a named function or closure capturing only `Send` values"
+                      } else {
+                        "wrap `" + cap.name + "` in `Mutex::new(...)` or transfer ownership with `move " + cap.name + "`"
+                      },
+                    ),
+                  )
+                  if !is_fn_param {
+                    if b.init_span.line > 0 && is_send_ty(tc, TMutex(b.ty), []) { tc_edit_mutex(tc, b) } else if cap.span.line > 0 {
+                      tc_add_edit(tc, text_edit_insert_maybe(cap.span, 0, "move "))
+                    }
+                  }
+                }
               }
             }
           }
@@ -4292,19 +4319,44 @@ fn check_spawn_expr(
             match env_lookup(env, fname) {
               Some(fb) =>
                 if !is_send_ty(tc, fb.ty, []) && !fb.is_send_clo {
-                  tc_err(
-                    tc,
-                    fsp,
-                    "E_NOT_SEND",
-                    "cannot run non-Send closure `" + fname + "` inside `spawn`",
-                    "Send",
-                    ty_to_string(fb.ty),
-                    tc_not_send_hint(
-                      tc,
-                      fb.ty,
-                      "capture only `Send` values or transfer a uniquely owned closure with `move " + fname + "`",
-                    ),
-                  )
+                  match spawn_move_fn_param(env, fb, fsp) {
+                    Some(p) => {
+                      tc_err(
+                        tc,
+                        fsp,
+                        "E_NOT_SEND",
+                        "cannot run non-Send closure `" + fname + "` inside `spawn`",
+                        "Send",
+                        ty_to_string(fb.ty),
+                        tc_not_send_hint(
+                          tc,
+                          fb.ty,
+                          "mark parameter `" + p.name + "` as `move " + p.name + "` (callers must pass a named function or closure capturing only `Send` values)",
+                        ),
+                      )
+                      tc_add_edit(tc, text_edit_insert_maybe(p.span, 0, "move "))
+                    }
+                    None => {
+                      let is_fn_param = fb.is_param && fb.ty is TFn(_, _)
+                      tc_err(
+                        tc,
+                        fsp,
+                        "E_NOT_SEND",
+                        "cannot run non-Send closure `" + fname + "` inside `spawn`",
+                        "Send",
+                        ty_to_string(fb.ty),
+                        tc_not_send_hint(
+                          tc,
+                          fb.ty,
+                          if is_fn_param {
+                            "pass a named function or closure capturing only `Send` values"
+                          } else {
+                            "capture only `Send` values or transfer a uniquely owned closure with `move " + fname + "`"
+                          },
+                        ),
+                      )
+                    }
+                  }
                 }
               None =>
                 if tc.consts.contains(fname) && !tc_is_named_thread_fn(tc, fname) {
@@ -4344,6 +4396,240 @@ fn tc_spawn_unverified(tc : TypeChecker, f_expr : Expr) -> Unit {
     "unverified function value",
     "pass a named function, a closure with only Send captures, or move a uniquely owned closure",
   )
+}
+
+///|
+struct SpawnUseScan {
+  target : String
+  target_sp : Span
+  mut uses : Int
+  mut hit : Bool
+  mut bad : Bool
+}
+
+///|
+fn spawn_use_mark(st : SpawnUseScan, name : String, sp : Span, locals : Map[String, Bool], repeated : Bool, in_spawn : Bool) -> Unit {
+  if name != st.target || locals.contains(name) { return }
+  st.uses = st.uses + 1
+  if sp.file == st.target_sp.file && sp.line == st.target_sp.line && sp.col == st.target_sp.col {
+    st.hit = true
+    if repeated || !in_spawn { st.bad = true }
+  }
+}
+
+///|
+fn spawn_scan_cond_is(st : SpawnUseScan, cond : Expr, locals : Map[String, Bool], repeated : Bool, in_spawn : Bool) -> Unit {
+  match cond {
+    EIs(scrut, pat, _) => {
+      spawn_scan_expr(st, scrut, locals, repeated, in_spawn)
+      collect_pat_bindings(pat, locals)
+    }
+    EBinary("&&", lhs, rhs, _) => {
+      spawn_scan_cond_is(st, lhs, locals, repeated, in_spawn)
+      spawn_scan_cond_is(st, rhs, locals, repeated, in_spawn)
+    }
+    _ => spawn_scan_expr(st, cond, locals, repeated, in_spawn)
+  }
+}
+
+///|
+fn spawn_scan_stmts(st : SpawnUseScan, stmts : Array[Stmt], locals : Map[String, Bool], repeated : Bool, in_spawn : Bool) -> Unit {
+  for s in stmts {
+    match s {
+      SSkipped(_) => { st.bad = true }
+      SLet(name, _, _, init, _) => {
+        spawn_scan_expr(st, init, locals, repeated, in_spawn)
+        locals.set(name, true)
+      }
+      SLetTuple(names, _, init, _) => {
+        spawn_scan_expr(st, init, locals, repeated, in_spawn)
+        for n in names {
+          if n != "_" { locals.set(n, true) }
+        }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        spawn_scan_expr(st, lhs, locals, repeated, in_spawn)
+        spawn_scan_expr(st, rhs, locals, repeated, in_spawn)
+      }
+      SGuard(cond, else_body, _) => {
+        let else_locals = locals.copy()
+        spawn_scan_cond_is(st, cond, locals, repeated, in_spawn)
+        spawn_scan_stmts(st, else_body, else_locals, repeated, in_spawn)
+      }
+      SWhile(cond, body, _) => {
+        let body_locals = locals.copy()
+        spawn_scan_cond_is(st, cond, body_locals, true, in_spawn)
+        spawn_scan_stmts(st, body, body_locals, true, in_spawn)
+      }
+      SBenchLoop(body, _) => {
+        let body_locals = locals.copy()
+        spawn_scan_stmts(st, body, body_locals, true, in_spawn)
+      }
+      SFor(init_s, cond, step_s, body, _) => {
+        let for_locals = locals.copy()
+        spawn_scan_stmts(st, [init_s], for_locals, repeated, in_spawn)
+        spawn_scan_expr(st, cond, for_locals, true, in_spawn)
+        spawn_scan_stmts(st, [step_s], for_locals, true, in_spawn)
+        let body_locals = for_locals.copy()
+        spawn_scan_stmts(st, body, body_locals, true, in_spawn)
+      }
+      SForRange(vname, start_e, end_e, _, body, _) => {
+        spawn_scan_expr(st, start_e, locals, repeated, in_spawn)
+        spawn_scan_expr(st, end_e, locals, repeated, in_spawn)
+        let inner = locals.copy()
+        inner.set(vname, true)
+        spawn_scan_stmts(st, body, inner, true, in_spawn)
+      }
+      SForIn(idx_name, vname, iter_e, body, _) => {
+        spawn_scan_expr(st, iter_e, locals, repeated, in_spawn)
+        let inner = locals.copy()
+        if idx_name != "" && idx_name != "_" { inner.set(idx_name, true) }
+        inner.set(vname, true)
+        spawn_scan_stmts(st, body, inner, true, in_spawn)
+      }
+      SReturn(opt, _) =>
+        match opt {
+          Some(e) => spawn_scan_expr(st, e, locals, repeated, in_spawn)
+          None => ()
+        }
+      SBreak(_) | SContinue(_) => ()
+      SDebugAssert(c, m, _) => {
+        spawn_scan_expr(st, c, locals, repeated, in_spawn)
+        spawn_scan_expr(st, m, locals, repeated, in_spawn)
+      }
+      SExpr(e, _) => spawn_scan_expr(st, e, locals, repeated, in_spawn)
+    }
+  }
+}
+
+///|
+fn spawn_scan_expr(st : SpawnUseScan, e : Expr, locals : Map[String, Bool], repeated : Bool, in_spawn : Bool) -> Unit {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) => ()
+    EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) | EPath(_, _, _) => ()
+    EIdent(name, sp) => spawn_use_mark(st, name, sp, locals, repeated, in_spawn)
+    EMove(inner, msp) =>
+      match inner {
+        EIdent(name, isp) => {
+          let sp = if isp.line > 0 { isp } else { msp }
+          spawn_use_mark(st, name, sp, locals, repeated, in_spawn)
+        }
+        _ => spawn_scan_expr(st, inner, locals, repeated, in_spawn)
+      }
+    EUnary(_, inner, _) | EField(inner, _, _) | EAs(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) | EIs(inner, _, _) =>
+      spawn_scan_expr(st, inner, locals, repeated, in_spawn)
+    EBinary(op, l, r, _) =>
+      if op == "&&" && expr_has_is(l) {
+        let and_locals = locals.copy()
+        spawn_scan_cond_is(st, l, and_locals, repeated, in_spawn)
+        spawn_scan_expr(st, r, and_locals, repeated, in_spawn)
+      } else {
+        spawn_scan_expr(st, l, locals, repeated, in_spawn)
+        spawn_scan_expr(st, r, locals, repeated, in_spawn)
+      }
+    ECall(callee, args, _) => {
+      spawn_scan_expr(st, callee, locals, repeated, in_spawn)
+      for a in args { spawn_scan_expr(st, a, locals, repeated, in_spawn) }
+    }
+    EMethodCall(obj, _, args, _) => {
+      spawn_scan_expr(st, obj, locals, repeated, in_spawn)
+      for a in args { spawn_scan_expr(st, a, locals, repeated, in_spawn) }
+    }
+    EIndex(obj, idx, _) => {
+      spawn_scan_expr(st, obj, locals, repeated, in_spawn)
+      spawn_scan_expr(st, idx, locals, repeated, in_spawn)
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
+      for el in elems { spawn_scan_expr(st, el, locals, repeated, in_spawn) }
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(base) => spawn_scan_expr(st, base, locals, repeated, in_spawn)
+        None => ()
+      }
+      for fi in fields { spawn_scan_expr(st, fi.value, locals, repeated, in_spawn) }
+    }
+    EBlock(stmts, _) => {
+      let inner = locals.copy()
+      spawn_scan_stmts(st, stmts, inner, repeated, in_spawn)
+    }
+    EIf(cond, then_s, else_opt, _) => {
+      let then_locals = locals.copy()
+      spawn_scan_cond_is(st, cond, then_locals, repeated, in_spawn)
+      spawn_scan_stmts(st, then_s, then_locals, repeated, in_spawn)
+      match else_opt {
+        Some(el) => spawn_scan_expr(st, el, locals, repeated, in_spawn)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      spawn_scan_expr(st, scrut, locals, repeated, in_spawn)
+      for arm in arms {
+        let arm_locals = locals.copy()
+        collect_pat_bindings(arm.pat, arm_locals)
+        match arm.guard_expr {
+          Some(ge) => spawn_scan_cond_is(st, ge, arm_locals, repeated, in_spawn)
+          None => ()
+        }
+        spawn_scan_expr(st, arm.body, arm_locals, repeated, in_spawn)
+      }
+    }
+    EClosure(params, _, body, _) => {
+      let inner = locals.copy()
+      for cp in params { inner.set(cp.name, true) }
+      spawn_scan_stmts(st, body, inner, true, in_spawn)
+    }
+    EScope(w, f, _) => {
+      spawn_scan_expr(st, w, locals, repeated, in_spawn)
+      match f {
+        EClosure(params, _, body, _) => {
+          let inner = locals.copy()
+          for cp in params { inner.set(cp.name, true) }
+          spawn_scan_stmts(st, body, inner, repeated, in_spawn)
+        }
+        _ => spawn_scan_expr(st, f, locals, repeated, in_spawn)
+      }
+    }
+    ESpawn(s, f, _) => {
+      spawn_scan_expr(st, s, locals, repeated, in_spawn)
+      match f {
+        EClosure(params, _, body, _) => {
+          let inner = locals.copy()
+          for cp in params { inner.set(cp.name, true) }
+          spawn_scan_stmts(st, body, inner, repeated, true)
+        }
+        _ => spawn_scan_expr(st, f, locals, repeated, true)
+      }
+    }
+  }
+}
+
+///|
+/// Returns the enclosing `fn` parameter when `b` is a plain (non-`move`) function-type
+/// parameter referenced solely at `target_sp` inside a single non-repeating `spawn`.
+fn spawn_move_fn_param(env : Env, b : VarBinding, target_sp : Span) -> Option[Param] {
+  if env.in_default_expr || env.in_loop_depth != 0 || env.cur_fn_params.length() == 0 { return None }
+  if !b.is_param || b.is_mut || b.decl_span.line != 0 || !(b.ty is TFn(_, _)) { return None }
+  if env_lookup_depth(env, b.name) != 0 { return None }
+  let mut found : Option[Param] = None
+  for p in env.cur_fn_params {
+    if p.name == b.name {
+      found = Some(p)
+      break
+    }
+  }
+  let p = found?
+  if p.is_move || p.is_mut || p.is_into || p.name == "self" || p.async_k != 0 || p.default_expr.is_some() { return None }
+  if p.span.line <= 0 || p.span.col <= 0 || p.span.col >= DERIVE_COL_BASE { return None }
+  for q in env.cur_fn_params {
+    match q.default_expr {
+      Some(d) => if uniq_expr_mentions_ident(d, p.name) { return None }
+      None => ()
+    }
+  }
+  let st = SpawnUseScan::{ target: p.name, target_sp: target_sp, uses: 0, hit: false, bad: false }
+  spawn_scan_stmts(st, env.cur_fn_body, Map([]), false, false)
+  if st.uses == 1 && st.hit && !st.bad { Some(p) } else { None }
 }
 
 ///|
@@ -7905,6 +8191,8 @@ fn tc_check_pass3_and_finish(
                 pi = pi + 1
               }
               let fd_stmts = body_at(fd)
+              env.cur_fn_params = fd.params
+              env.cur_fn_body = fd_stmts
               let body_has_move = (f.has_move_or_spawn && params_have_move(fd.params)) ||
                 body_track_owner(tc, f.has_move_or_spawn, fd_stmts, finfo.param_tys, finfo.ret_ty, track_all)
               env.track_unique = body_has_move || tc.late_pass
