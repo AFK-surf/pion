@@ -6225,6 +6225,10 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
 
     `ToJson` / `encode` are the earlier tree interface, kept with the same signatures: they build a `JsonValue` first;
     `WriteJson` writes straight into the builder (no tree, no per-node allocation). `JsonValue` implements both `WriteJson` and `FromJson`, so a field can hold arbitrary JSON.
+    `from_tree(node)` / `from_tree_with_depth(node, n)` / `reader_from_tree(node)` / `reader_from_tree_with_depth(node, n)` decode any `FromJson` type (including `#derive(Json)` types) strictly from an in-memory `JsonTree` without a stringify/parse round-trip.
+    `pub trait JsonTree` is implemented for `JsonValue` and can be implemented by custom trees (with `has_place(i)` gaps and optional `as_number_raw()` RFC 8259 numeric text);
+    `JsonValue` reports non-finite `JFloat` values as `Null` (matching `stringify`), finite `JFloat` as `Number` with `as_int64() == None`, and `JInt` with `as_int64() == Some(n)` and `as_number_raw() == None`.
+    Failed reads on a tree-backed `Reader` do not consume the current node, so fallback decoders can inspect the error and re-read the same node.
     `reader(text)` / `reader_with_depth(text, n)` / `reader_from_bytes(data)` / `reader_from_bytes_with_depth(data, n)` / `reader_from_bytes_slice(data, start, end)` / `reader_from_bytes_slice_with_depth(data, start, end, n)` / `finish(r, res)` build a decode by hand;
     `from_bytes(data)` / `from_bytes_slice(data, start, end)` decode from `Bytes` via a single raw-byte `String` copy
     (streaming NDJSON with `reader_from_bytes` + `at_end()` performs no per-line copies; slice bounds clamp to `[0, data.length()]`,

@@ -153,6 +153,8 @@ pub struct Reader {
   priv mut ns_dot : Int
   priv mut ns_mend : Int
   priv mut ns_exp : Int64
+  /// Optional cursor for tree-backed readers (`None` on all text readers).
+  priv tree : Option[TreeCursor]
 }
 
 /// The default nesting limit (the same as serde_json's).
@@ -194,6 +196,7 @@ pub fn reader_with_depth(text : String, max_depth : Int) -> Reader {
     ns_dot: -1,
     ns_mend: 0,
     ns_exp: 0L,
+    tree: None,
   }
 }
 
@@ -279,24 +282,26 @@ fn rd_next(r : Reader) -> Int {
     }
   }
   r.pos = i
-  -1
+  match r.tree {
+    Some(t) => t.cur_byte()
+    None => -1
+  }
 }
 
 fn rd_skip_ws(r : Reader) -> Unit {
   let _ = rd_next(r)
 }
 
-fn rd_peek(r : Reader) -> Int {
-  if r.pos < r.src.length() {
-    r.src.code_unit_at(r.pos)
-  } else {
-    -1
-  }
-}
-
 /// What the next value is, for `expected X, found Y` messages.
 fn rd_found(r : Reader) -> String {
-  let c = rd_peek(r)
+  let c = if r.pos < r.src.length() {
+    r.src.code_unit_at(r.pos)
+  } else {
+    match r.tree {
+      Some(t) => (t.cur_byte)()
+      None => -1
+    }
+  }
   if c < 0 {
     "end of input"
   } else {
@@ -558,7 +563,10 @@ pub fn Reader::read_string(self : Reader) -> Result[String, DecodeError] {
     let b0 = src.code_unit_at(p)
     if b0 > 32 { b0 } else { rd_next(self) }
   } else {
-    rd_next(self)
+    match self.tree {
+      Some(t) => return (t.read_string)(self)
+      None => rd_next(self)
+    }
   }
   if c != 34 {
     return Err(self.type_error("string"))
@@ -594,6 +602,10 @@ pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
     self.state = 3
     return Ok(())
   }
+  match self.tree {
+    Some(t) => return (t.enter)(self, true)
+    None => ()
+  }
   if rd_next(self) != 123 {
     return Err(self.type_error("object"))
   }
@@ -614,7 +626,10 @@ pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
     let b0 = src.code_unit_at(p)
     if b0 > 32 { b0 } else { rd_next(self) }
   } else {
-    rd_next(self)
+    match self.tree {
+      Some(t) => return Ok((t.next_key)(self))
+      None => rd_next(self)
+    }
   }
   if c == 125 {
     rd_leave(self)
@@ -713,6 +728,10 @@ pub fn Reader::begin_array(self : Reader) -> Result[Unit, DecodeError] {
     self.state = 1
     return Ok(())
   }
+  match self.tree {
+    Some(t) => return (t.enter)(self, false)
+    None => ()
+  }
   if rd_next(self) != 91 {
     return Err(self.type_error("array"))
   }
@@ -725,6 +744,10 @@ pub fn Reader::next_element(self : Reader) -> Result[Bool, DecodeError] {
   let st = self.state
   if st != 1 && st != 2 {
     return Err(rd_err(self, Syntax, "next_element outside an array (call begin_array first)"))
+  }
+  match self.tree {
+    Some(t) => return Ok((t.next_elem)(self))
+    None => ()
   }
   let c = rd_next(self)
   if c == 93 {
@@ -845,7 +868,10 @@ pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
     let b0 = src.code_unit_at(p)
     if b0 > 32 { b0 } else { rd_next(self) }
   } else {
-    rd_next(self)
+    match self.tree {
+      Some(t) => return t.cur_byte() == 34 && t.cur_str() == lit
+      None => rd_next(self)
+    }
   }
   if c != 34 {
     return false
@@ -881,6 +907,13 @@ pub fn Reader::take_null(self : Reader) -> Bool {
   if rd_next(self) != 110 {
     return false
   }
+  match self.tree {
+    Some(t) => {
+      t.advance()
+      return true
+    }
+    None => ()
+  }
   let src = self.src
   let i = self.pos
   if src.length() - i >= 4 && src.code_unit_at(i + 1) == 117 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 108 {
@@ -901,6 +934,10 @@ pub fn Reader::expect_null(self : Reader) -> Result[Unit, DecodeError] {
 
 /// Skips one complete, valid value (nesting counts against the limit).
 pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
+  match self.tree {
+    Some(t) => return t.skip(self)
+    None => ()
+  }
   let src = self.src
   let n = src.length()
   let c = rd_next(self)
@@ -958,6 +995,10 @@ pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
 /// (`Type`, at `.tag_key`) or no such key (`Missing`); after an error the
 /// reader is not to be used any further, as after any other.
 pub fn Reader::peek_object_tag(self : Reader, tag_key : String) -> Result[String, DecodeError] {
+  match self.tree {
+    Some(t) => return t.peek_object_tag(self, tag_key)
+    None => ()
+  }
   rd_skip_ws(self)
   let start = self.pos
   let depth = self.depth
@@ -1054,10 +1095,15 @@ pub fn Reader::unknown_variant(self : Reader, names : String) -> DecodeError {
   let found = if self.state == 2 || self.state == 4 {
     self.key()
   } else {
-    let save = self.pos
-    let r = self.read_string()
-    self.pos = save
-    r.unwrap_or("?")
+    match self.tree {
+      Some(t) => if t.cur_byte() == 34 { t.cur_str() } else { "?" }
+      None => {
+        let save = self.pos
+        let r = self.read_string()
+        self.pos = save
+        r.unwrap_or("?")
+      }
+    }
   }
   rd_err(self, UnknownVariant, "unknown variant `" + found + "`, expected one of " + names)
 }
@@ -1104,7 +1150,10 @@ fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> O
     let b0 = src.code_unit_at(p)
     if b0 > 32 { b0 } else { rd_next(self) }
   } else {
-    rd_next(self)
+    match self.tree {
+      Some(t) => return t.read_int_in(self, min, max, ty)
+      None => rd_next(self)
+    }
   }
   if c != 45 && (c - 48).to_uint() > 9U {
     return Some(self.type_error("integer (" + ty + ")"))
@@ -1184,7 +1233,10 @@ pub fn Reader::read_uint64(self : Reader) -> Result[UInt64, DecodeError] {
     let b0 = src.code_unit_at(p)
     if b0 > 32 { b0 } else { rd_next(self) }
   } else {
-    rd_next(self)
+    match self.tree {
+      Some(t) => return t.read_uint64(self)
+      None => rd_next(self)
+    }
   }
   if c != 45 && (c - 48).to_uint() > 9U {
     return Err(self.type_error("integer (UInt64)"))
@@ -1242,7 +1294,10 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
     let b0 = src.code_unit_at(p)
     if b0 > 32 { b0 } else { rd_next(self) }
   } else {
-    rd_next(self)
+    match self.tree {
+      Some(t) => return t.read_double(self)
+      None => rd_next(self)
+    }
   }
   if c != 45 && (c - 48).to_uint() > 9U {
     return Err(self.type_error("number"))
@@ -1384,6 +1439,10 @@ fn rd_double_slow(r : Reader, start : Int, end : Int) -> Result[Double, DecodeEr
 
 /// Reads `true` / `false`.
 pub fn Reader::read_bool(self : Reader) -> Result[Bool, DecodeError] {
+  match self.tree {
+    Some(t) => return (t.read_bool)(self)
+    None => ()
+  }
   let c = rd_next(self)
   if c == 116 && rd_word_after_first(self, "true") {
     Ok(true)
@@ -2136,13 +2195,23 @@ impl FromJson for JsonValue {
         Ok(JBool(b))
       }
       110 => {
-        if rd_word_after_first(r, "null") {
-          Ok(JNull)
-        } else {
-          Err(rd_err(r, Syntax, "invalid literal"))
+        match r.tree {
+          Some(t) => {
+            t.advance()
+            Ok(JNull)
+          }
+          None => if rd_word_after_first(r, "null") {
+            Ok(JNull)
+          } else {
+            Err(rd_err(r, Syntax, "invalid literal"))
+          }
         }
       }
       _ => if c == 45 || (c >= 48 && c <= 57) {
+        match r.tree {
+          Some(t) => return t.read_json_number(r)
+          None => ()
+        }
         let start = r.pos
         num_scan(r, r.src, start)
         r.pos = r.ns_end

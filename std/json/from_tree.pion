@@ -1,0 +1,596 @@
+///| Strict `FromJson` decoding directly from an in-memory JSON tree (no
+///| stringify/parse round-trip). Implements `JsonTree` for `JsonValue` and
+///| exposes `reader_from_tree`, `reader_from_tree_with_depth`, `from_tree`,
+///| and `from_tree_with_depth`. Does not modify `TreeNode` or `#derive`.
+
+/// One node of an in-memory JSON tree decoded strictly through `FromJson`
+/// (unlike `TreeNode`, which is lenient and incremental for `#derive(FromTree)`).
+///
+/// Objects and arrays expose `0 ..< places()`. Arrays hold one node per place.
+/// Objects hold a key and node at each place where `has_place(i)` is true;
+/// other places are skipped as gaps (for hash-map-backed trees).
+///
+/// For `Number` nodes, `as_int64()` returns `Some(n)` only when the node is an
+/// exact `Int64` integer (floats, exponents and out-of-range integers return
+/// `None`). `as_double()` returns a finite `Double`, or `None` when non-finite.
+/// `as_number_raw()` optionally supplies the exact RFC 8259 numeric text (such
+/// as `"1.0"`, `"1e5"`, or `"18446744073709551615"`), which `Reader` validates
+/// with `num_scan` for exact parity with `from_str`.
+pub trait JsonTree {
+  fn kind(self : Self) -> ValueKind
+  fn places(self : Self) -> Int
+  fn has_place(self : Self, i : Int) -> Bool
+  fn key_at(self : Self, i : Int) -> String
+  fn node_at(self : Self, i : Int) -> Self
+  fn as_str(self : Self) -> String
+  fn as_bool(self : Self) -> Bool
+  fn as_int64(self : Self) -> Option[Int64]
+  fn as_double(self : Self) -> Option[Double]
+  fn as_number_raw(self : Self) -> Option[String]
+}
+
+impl JsonTree for JsonValue {
+  fn kind(self : JsonValue) -> ValueKind {
+    match self {
+      JNull => ValueKind::Null
+      JBool(_) => ValueKind::Bool
+      JInt(_) => ValueKind::Number
+      JFloat(d) => if num_is_finite(d) { ValueKind::Number } else { ValueKind::Null }
+      JStr(_) => ValueKind::String
+      JArr(_) => ValueKind::Array
+      JObj(_) => ValueKind::Object
+    }
+  }
+  fn places(self : JsonValue) -> Int {
+    match self {
+      JObj(fields) => fields.length()
+      JArr(items) => items.length()
+      _ => 0
+    }
+  }
+  fn has_place(self : JsonValue, i : Int) -> Bool {
+    match self {
+      JObj(fields) => i >= 0 && i < fields.length()
+      _ => false
+    }
+  }
+  fn key_at(self : JsonValue, i : Int) -> String {
+    match self {
+      JObj(fields) => fields[i].key
+      _ => ""
+    }
+  }
+  fn node_at(self : JsonValue, i : Int) -> JsonValue {
+    match self {
+      JObj(fields) => fields[i].value
+      JArr(items) => items[i]
+      _ => JNull
+    }
+  }
+  fn as_str(self : JsonValue) -> String {
+    match self {
+      JStr(s) => s
+      _ => ""
+    }
+  }
+  fn as_bool(self : JsonValue) -> Bool {
+    match self {
+      JBool(b) => b
+      _ => false
+    }
+  }
+  fn as_int64(self : JsonValue) -> Option[Int64] {
+    match self {
+      JInt(n) => Some(n)
+      _ => None
+    }
+  }
+  fn as_double(self : JsonValue) -> Option[Double] {
+    match self {
+      JInt(n) => Some(n.to_double())
+      JFloat(d) => if num_is_finite(d) { Some(d) } else { None }
+      _ => None
+    }
+  }
+  fn as_number_raw(self : JsonValue) -> Option[String] {
+    None
+  }
+}
+
+/// Package-private cursor stored inside `Reader.tree` so programs that never
+/// call `reader_from_tree` / `from_tree` dead-code-eliminate the entire tree
+/// adapter implementation. Uses closure fields because generic user-trait
+/// `impl[N] Trait for State[N]` blocks are not supported yet.
+struct TreeCursor {
+  cur_byte : () -> Int
+  advance : () -> Unit
+  cur_str : () -> String
+  enter : (Reader, Bool) -> Result[Unit, DecodeError]
+  next_key : (Reader) -> Bool
+  next_elem : (Reader) -> Bool
+  read_string : (Reader) -> Result[String, DecodeError]
+  read_bool : (Reader) -> Result[Bool, DecodeError]
+  skip : (Reader) -> Result[Unit, DecodeError]
+  peek_object_tag : (Reader, String) -> Result[String, DecodeError]
+  read_int_in : (Reader, Int64, Int64, String) -> Option[DecodeError]
+  read_uint64 : (Reader) -> Result[UInt64, DecodeError]
+  read_double : (Reader) -> Result[Double, DecodeError]
+  read_json_number : (Reader) -> Result[JsonValue, DecodeError]
+}
+
+struct TreeFrame[N] {
+  node : N
+  len : Int
+  mut idx : Int
+}
+
+struct TreeState[N] {
+  mut cur : N
+  mut has_cur : Bool
+  frames : Array[TreeFrame[N]]
+}
+
+fn tree_kind_name(k : ValueKind) -> String {
+  match k {
+    Null => "null"
+    Bool => "boolean"
+    Number => "number"
+    String => "string"
+    Array => "array"
+    Object => "object"
+  }
+}
+
+fn tree_format_double(d : Double) -> String {
+  let sb = StringBuilder()
+  write_json_double(sb, d)
+  sb.to_string()
+}
+
+fn tree_scan_raw(r : Reader, raw : String) -> Option[DecodeError] {
+  num_scan(r, raw, 0)
+  if r.ns_err.length() != 0 {
+    return Some(rd_err(r, Syntax, r.ns_err))
+  }
+  if r.ns_end != raw.length() {
+    return Some(rd_err(r, Syntax, "trailing characters in number `" + raw + "`"))
+  }
+  None
+}
+
+fn tree_double_raw(r : Reader, raw : String) -> Result[Double, DecodeError] {
+  let fast = num_fast_double(r)
+  if fast == fast {
+    return Ok(fast)
+  }
+  let parsed = if raw.length() <= 64 {
+    raw.view(0, raw.length()).to_double()
+  } else {
+    num_plain(r, raw).to_double()
+  }
+  match parsed {
+    Some(d) => if num_is_finite(d) {
+      return Ok(d)
+    }
+    None => ()
+  }
+  Err(rd_err(r, Range, "number `" + raw + "` is out of range for Double"))
+}
+
+fn tree_skip_node[N : JsonTree](r : Reader, node : N, depth : Int) -> Result[Unit, DecodeError] {
+  match node.kind() {
+    Object => {
+      if depth >= r.max_depth {
+        return Err(rd_err(r, Depth, "nesting deeper than " + r.max_depth.to_string() + " levels"))
+      }
+      let len = node.places()
+      let mut i = 0
+      while i < len {
+        if node.has_place(i) {
+          tree_skip_node(r, node.node_at(i), depth + 1)?
+        }
+        i = i + 1
+      }
+      Ok(())
+    }
+    Array => {
+      if depth >= r.max_depth {
+        return Err(rd_err(r, Depth, "nesting deeper than " + r.max_depth.to_string() + " levels"))
+      }
+      let len = node.places()
+      let mut i = 0
+      while i < len {
+        tree_skip_node(r, node.node_at(i), depth + 1)?
+        i = i + 1
+      }
+      Ok(())
+    }
+    Number =>
+    match node.as_number_raw() {
+      Some(raw) =>
+      match tree_scan_raw(r, raw) {
+        Some(e) => Err(e)
+        None => Ok(())
+      }
+      None => Ok(())
+    }
+    _ => Ok(())
+  }
+}
+
+fn ts_cur_byte[N : JsonTree](s : TreeState[N]) -> Int {
+  if !s.has_cur {
+    return -1
+  }
+  match s.cur.kind() {
+    Null => 110
+    Bool => if s.cur.as_bool() { 116 } else { 102 }
+    Number => 48
+    String => 34
+    Array => 91
+    Object => 123
+  }
+}
+
+fn ts_enter[N : JsonTree](s : TreeState[N], r : Reader, object : Bool) -> Result[Unit, DecodeError] {
+  if ts_cur_byte(s) != (if object { 123 } else { 91 }) {
+    return Err(r.type_error(if object { "object" } else { "array" }))
+  }
+  rd_enter(r, object)?
+  r.pos = 0
+  let n = s.cur
+  s.frames.push(TreeFrame::{ node: n, len: n.places(), idx: 0 })
+  s.has_cur = false
+  Ok(())
+}
+
+fn ts_next_key[N : JsonTree](s : TreeState[N], r : Reader) -> Bool {
+  let last = s.frames.length() - 1
+  if last >= 0 {
+    let f = s.frames[last]
+    let mut i = f.idx
+    while i < f.len {
+      if f.node.has_place(i) {
+        s.cur = f.node.node_at(i)
+        s.has_cur = true
+        f.idx = i + 1
+        r.kbuf = f.node.key_at(i)
+        r.kesc = true
+        r.state = 4
+        return true
+      }
+      i = i + 1
+    }
+    let _ = s.frames.pop()
+  }
+  s.has_cur = false
+  rd_leave(r)
+  r.pos = 0
+  false
+}
+
+fn ts_next_elem[N : JsonTree](s : TreeState[N], r : Reader) -> Bool {
+  let last = s.frames.length() - 1
+  if last >= 0 {
+    let f = s.frames[last]
+    let i = f.idx
+    if i < f.len {
+      s.cur = f.node.node_at(i)
+      s.has_cur = true
+      f.idx = i + 1
+      r.state = 2
+      return true
+    }
+    let _ = s.frames.pop()
+  }
+  s.has_cur = false
+  rd_leave(r)
+  r.pos = 0
+  false
+}
+
+fn ts_read_string[N : JsonTree](s : TreeState[N], r : Reader) -> Result[String, DecodeError] {
+  if ts_cur_byte(s) != 34 {
+    return Err(r.type_error("string"))
+  }
+  let out = s.cur.as_str()
+  s.has_cur = false
+  Ok(out)
+}
+
+fn ts_read_bool[N : JsonTree](s : TreeState[N], r : Reader) -> Result[Bool, DecodeError] {
+  let c = ts_cur_byte(s)
+  if c != 116 && c != 102 {
+    return Err(r.type_error("boolean"))
+  }
+  s.has_cur = false
+  Ok(c == 116)
+}
+
+fn ts_skip[N : JsonTree](s : TreeState[N], r : Reader) -> Result[Unit, DecodeError] {
+  if !s.has_cur {
+    return Err(rd_err(r, Syntax, "unexpected end of input"))
+  }
+  tree_skip_node(r, s.cur, r.depth)?
+  s.has_cur = false
+  Ok(())
+}
+
+fn ts_peek_object_tag[N : JsonTree](s : TreeState[N], r : Reader, tag_key : String) -> Result[String, DecodeError] {
+  if ts_cur_byte(s) != 123 {
+    return Err(r.type_error("object"))
+  }
+  if r.depth >= r.max_depth {
+    return Err(rd_err(r, Depth, "nesting deeper than " + r.max_depth.to_string() + " levels"))
+  }
+  let obj = s.cur
+  let len = obj.places()
+  let mut tag : Option[String] = None
+  let mut i = 0
+  while i < len {
+    if obj.has_place(i) {
+      let k = obj.key_at(i)
+      let child = obj.node_at(i)
+      if k == tag_key {
+        if tag is Some(_) {
+          return Err(rd_err(r, Duplicate, "duplicate key `" + k + "`"))
+        }
+        let ck = child.kind()
+        if ck is String {
+          tag = Some(child.as_str())
+        } else {
+          return Err(key_error(rd_err(r, Type, "expected string, found " + tree_kind_name(ck)), tag_key))
+        }
+      } else {
+        tree_skip_node(r, child, r.depth + 1)?
+      }
+    }
+    i = i + 1
+  }
+  match tag {
+    Some(t) => Ok(t)
+    None => Err(r.missing_key(tag_key))
+  }
+}
+
+fn ts_read_int_in[N : JsonTree](s : TreeState[N], r : Reader, min : Int64, max : Int64, ty : String) -> Option[DecodeError] {
+  if ts_cur_byte(s) != 48 {
+    return Some(r.type_error("integer (" + ty + ")"))
+  }
+  match s.cur.as_number_raw() {
+    Some(raw) => {
+      match tree_scan_raw(r, raw) {
+        Some(e) => return Some(e)
+        None => ()
+      }
+      if !r.ns_is_int {
+        return Some(rd_err(r, Type, "expected integer (" + ty + "), found number `" + raw + "`"))
+      }
+      let fits = !r.ns_mag_overflow &&
+      (if r.ns_neg { r.ns_mag <= 9223372036854775808UL } else { r.ns_mag <= 9223372036854775807UL })
+      let v = if !fits {
+        0L
+      } else if r.ns_neg {
+        0L - r.ns_mag.reinterpret_as_int64()
+      } else {
+        r.ns_mag.reinterpret_as_int64()
+      }
+      if !fits || v < min || v > max {
+        return Some(rd_err(r, Range, "number `" + raw + "` is out of range for " + ty))
+      }
+      s.has_cur = false
+      r.integer = v
+      None
+    }
+    None =>
+    match s.cur.as_int64() {
+      Some(v) => {
+        if v < min || v > max {
+          return Some(rd_err(r, Range, "number `" + v.to_string() + "` is out of range for " + ty))
+        }
+        s.has_cur = false
+        r.integer = v
+        None
+      }
+      None =>
+      match s.cur.as_double() {
+        Some(d) => if num_is_finite(d) {
+          Some(rd_err(r, Type, "expected integer (" + ty + "), found number `" + tree_format_double(d) + "`"))
+        } else {
+          Some(r.type_error("integer (" + ty + ")"))
+        }
+        None => Some(r.type_error("integer (" + ty + ")"))
+      }
+    }
+  }
+}
+
+fn ts_read_uint64[N : JsonTree](s : TreeState[N], r : Reader) -> Result[UInt64, DecodeError] {
+  if ts_cur_byte(s) != 48 {
+    return Err(r.type_error("integer (UInt64)"))
+  }
+  match s.cur.as_number_raw() {
+    Some(raw) => {
+      match tree_scan_raw(r, raw) {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      if !r.ns_is_int {
+        return Err(rd_err(r, Type, "expected integer (UInt64), found number `" + raw + "`"))
+      }
+      if r.ns_mag_overflow || (r.ns_neg && r.ns_mag != 0UL) {
+        return Err(rd_err(r, Range, "number `" + raw + "` is out of range for UInt64"))
+      }
+      s.has_cur = false
+      Ok(r.ns_mag)
+    }
+    None =>
+    match s.cur.as_int64() {
+      Some(v) => {
+        if v < 0L {
+          return Err(rd_err(r, Range, "number `" + v.to_string() + "` is out of range for UInt64"))
+        }
+        s.has_cur = false
+        Ok(v.to_uint64())
+      }
+      None =>
+      match s.cur.as_double() {
+        Some(d) => if num_is_finite(d) {
+          Err(rd_err(r, Type, "expected integer (UInt64), found number `" + tree_format_double(d) + "`"))
+        } else {
+          Err(r.type_error("integer (UInt64)"))
+        }
+        None => Err(r.type_error("integer (UInt64)"))
+      }
+    }
+  }
+}
+
+fn ts_read_double[N : JsonTree](s : TreeState[N], r : Reader) -> Result[Double, DecodeError] {
+  if ts_cur_byte(s) != 48 {
+    return Err(r.type_error("number"))
+  }
+  match s.cur.as_number_raw() {
+    Some(raw) => {
+      match tree_scan_raw(r, raw) {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      let d = tree_double_raw(r, raw)?
+      s.has_cur = false
+      Ok(d)
+    }
+    None =>
+    match s.cur.as_double() {
+      Some(d) => if num_is_finite(d) {
+        s.has_cur = false
+        Ok(d)
+      } else {
+        Err(rd_err(r, Range, "number is out of range for Double"))
+      }
+      None =>
+      match s.cur.as_int64() {
+        Some(n) => {
+          s.has_cur = false
+          Ok(n.to_double())
+        }
+        None => Err(rd_err(r, Range, "number is out of range for Double"))
+      }
+    }
+  }
+}
+
+fn ts_read_json_number[N : JsonTree](s : TreeState[N], r : Reader) -> Result[JsonValue, DecodeError] {
+  if ts_cur_byte(s) != 48 {
+    return Err(r.type_error("number"))
+  }
+  match s.cur.as_number_raw() {
+    Some(raw) => {
+      match tree_scan_raw(r, raw) {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      if r.ns_is_int && !r.ns_mag_overflow {
+        if !r.ns_neg && r.ns_mag <= 9223372036854775807UL {
+          s.has_cur = false
+          return Ok(JInt(r.ns_mag.reinterpret_as_int64()))
+        }
+        if r.ns_neg && r.ns_mag <= 9223372036854775808UL {
+          s.has_cur = false
+          return Ok(JInt(0L - r.ns_mag.reinterpret_as_int64()))
+        }
+      }
+      let d = tree_double_raw(r, raw)?
+      s.has_cur = false
+      Ok(JFloat(d))
+    }
+    None =>
+    match s.cur.as_int64() {
+      Some(n) => {
+        s.has_cur = false
+        Ok(JInt(n))
+      }
+      None =>
+      match s.cur.as_double() {
+        Some(d) => if num_is_finite(d) {
+          s.has_cur = false
+          Ok(JFloat(d))
+        } else {
+          Err(rd_err(r, Range, "number is out of range for Double"))
+        }
+        None => Err(rd_err(r, Range, "number is out of range for Double"))
+      }
+    }
+  }
+}
+
+/// A `Reader` backed by an in-memory `JsonTree` with the default nesting limit.
+pub fn reader_from_tree[N : JsonTree](node : N) -> Reader {
+  reader_from_tree_with_depth(node, DEFAULT_MAX_DEPTH)
+}
+
+/// A `Reader` backed by an in-memory `JsonTree` that accepts at most
+/// `max_depth` nested arrays/objects.
+pub fn reader_from_tree_with_depth[N : JsonTree](node : N, max_depth : Int) -> Reader {
+  let s = TreeState::{ cur: node, has_cur: true, frames: [] }
+  let cursor = TreeCursor::{
+    cur_byte: fn() { ts_cur_byte(s) },
+    advance: fn() { s.has_cur = false },
+    cur_str: fn() { s.cur.as_str() },
+    enter: fn(r, obj) { ts_enter(s, r, obj) },
+    next_key: fn(r) { ts_next_key(s, r) },
+    next_elem: fn(r) { ts_next_elem(s, r) },
+    read_string: fn(r) { ts_read_string(s, r) },
+    read_bool: fn(r) { ts_read_bool(s, r) },
+    skip: fn(r) { ts_skip(s, r) },
+    peek_object_tag: fn(r, k) { ts_peek_object_tag(s, r, k) },
+    read_int_in: fn(r, lo, hi, ty) { ts_read_int_in(s, r, lo, hi, ty) },
+    read_uint64: fn(r) { ts_read_uint64(s, r) },
+    read_double: fn(r) { ts_read_double(s, r) },
+    read_json_number: fn(r) { ts_read_json_number(s, r) },
+  }
+  Reader::{
+    src: "",
+    pos: 0,
+    depth: 0,
+    max_depth,
+    state: 0,
+    stack_lo: 0UL,
+    stack_hi: None,
+    kstart: 0,
+    kend: 0,
+    kesc: true,
+    kbuf: "",
+    ubuf: None,
+    sstart: 0,
+    send: 0,
+    sesc: false,
+    svalid_pos: -1,
+    svalid_end: 0,
+    integer: 0L,
+    ns_err: "",
+    ns_end: 0,
+    ns_neg: false,
+    ns_is_int: false,
+    ns_mag: 0UL,
+    ns_mag_overflow: false,
+    ns_digits: 0,
+    ns_dot: -1,
+    ns_mend: 0,
+    ns_exp: 0L,
+    tree: Some(cursor),
+  }
+}
+
+/// Decodes one `FromJson` value strictly from an in-memory `JsonTree` with the
+/// default nesting limit.
+pub fn from_tree[N : JsonTree, T : FromJson](node : N) -> Result[T, DecodeError] {
+  from_tree_with_depth(node, DEFAULT_MAX_DEPTH)
+}
+
+/// Decodes one `FromJson` value strictly from an in-memory `JsonTree` that
+/// accepts at most `max_depth` nested arrays/objects.
+pub fn from_tree_with_depth[N : JsonTree, T : FromJson](node : N, max_depth : Int) -> Result[T, DecodeError] {
+  let r = reader_from_tree_with_depth(node, max_depth)
+  T::read_json(r)
+}

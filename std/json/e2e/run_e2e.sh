@@ -1984,6 +1984,258 @@ else
   echo "NOTE: std/json e2e: python3 not found; skipping the type-shape / attribute matrix"
 fi
 
+# --- 3b) #derive(Json) via from_tree (native and wasm32) ----------------------
+mkdir -p "$W/ft_e2e/src"
+put "$W/ft_e2e/pion.toml" <<'EOF'
+[package]
+name = "ft_e2e"
+version = "0.1.0"
+
+[dependencies]
+json = { std = true }
+EOF
+put "$W/ft_e2e/src/main.pion" <<'EOF'
+import "json"
+
+fn ft_check(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ft_parse(s : String) -> json::JsonValue {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(e) => panic("parse failed: " + e)
+  }
+}
+
+fn ft_same_err(label : String, got : json::DecodeError, want : json::DecodeError) -> Unit {
+  ft_check(
+    got.kind == want.kind && got.path() == want.path() && got.reason == want.reason,
+    label + ": got (" + got.to_string() + "), want (" + want.to_string() + ")",
+  )
+}
+
+#derive(Json)
+#json(rename_all = "camelCase")
+pub struct Inner {
+  pub item_id : Int
+  pub label : String
+}
+
+#derive(Json)
+#json(rename_all = "snake_case")
+pub struct Profile {
+  pub display_name : String
+  #json(default = 7)
+  pub retry_count : Int
+  #json(skip, default = "kept")
+  pub note : String
+  pub opt_tag : Option[String]
+  pub scores : Array[Double]
+  pub flags : ImmArray[Bool]
+  pub meta : Map[String, Int]
+  pub pair : (String, Int)
+  pub inner : Inner
+  pub extra : json::JsonValue
+}
+
+#derive(Json)
+pub enum UnitE {
+  Alpha
+  Beta
+}
+
+#derive(Json)
+pub enum ExtE {
+  Ping
+  Count(Int)
+  Pair(String, Bool)
+}
+
+#derive(Json)
+#json(tag = "kind", rename_all = "snake_case")
+pub enum IntE {
+  Idle
+  Loaded(Inner)
+}
+
+#derive(Json)
+#json(tag = "t", content = "c", rename_all = "snake_case")
+pub enum AdjE {
+  Empty
+  Num(Int64)
+  Detail(Inner)
+}
+
+enum Slot {
+  Gap
+  Entry(String, RNode)
+}
+
+enum RNode {
+  RNull
+  RNum(String)
+  RStr(String)
+  RArr(Array[RNode])
+  RObj(Array[Slot])
+}
+
+impl json::JsonTree for RNode {
+  fn kind(self : RNode) -> json::ValueKind {
+    match self {
+      RNull => json::ValueKind::Null
+      RNum(_) => json::ValueKind::Number
+      RStr(_) => json::ValueKind::String
+      RArr(_) => json::ValueKind::Array
+      RObj(_) => json::ValueKind::Object
+    }
+  }
+  fn places(self : RNode) -> Int {
+    match self {
+      RObj(xs) => xs.length()
+      RArr(xs) => xs.length()
+      _ => 0
+    }
+  }
+  fn has_place(self : RNode, i : Int) -> Bool {
+    match self {
+      RObj(xs) => i >= 0 && i < xs.length() && (xs[i] is Entry(_, _))
+      _ => false
+    }
+  }
+  fn key_at(self : RNode, i : Int) -> String {
+    match self {
+      RObj(xs) =>
+      match xs[i] {
+        Entry(k, _) => k
+        Gap => ""
+      }
+      _ => ""
+    }
+  }
+  fn node_at(self : RNode, i : Int) -> RNode {
+    match self {
+      RObj(xs) =>
+      match xs[i] {
+        Entry(_, v) => v
+        Gap => RNull
+      }
+      RArr(xs) => xs[i]
+      _ => RNull
+    }
+  }
+  fn as_str(self : RNode) -> String {
+    match self {
+      RStr(s) => s
+      _ => ""
+    }
+  }
+  fn as_bool(self : RNode) -> Bool {
+    false
+  }
+  fn as_int64(self : RNode) -> Option[Int64] {
+    None
+  }
+  fn as_double(self : RNode) -> Option[Double] {
+    None
+  }
+  fn as_number_raw(self : RNode) -> Option[String] {
+    match self {
+      RNum(s) => Some(s)
+      _ => None
+    }
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let doc = "{\"display_name\":\"Lin\",\"opt_tag\":\"vip\",\"scores\":[1.5,-2.0],\"flags\":[true,false],\"meta\":{\"a\":1,\"b\":2},\"pair\":[\"hi\",9],\"inner\":{\"itemId\":42,\"label\":\"ok\"},\"extra\":{\"x\":[1,null,true,2.5,\"s\"]},\"unknown\":[1,2]}"
+  let ps : Result[Profile, json::DecodeError] = json::from_str(doc)
+  let pt : Result[Profile, json::DecodeError] = json::from_tree(ft_parse(doc))
+  match (ps, pt) {
+    (Ok(a), Ok(b)) => ft_check(json::to_string(a) == json::to_string(b) && b.note == "kept" && b.retry_count == 7, "profile")
+    _ => panic("profile decode failed")
+  }
+  let bad_docs = [
+    "{\"display_name\":\"a\",\"opt_tag\":null,\"scores\":[1.0,\"x\"],\"flags\":[],\"meta\":{},\"pair\":[\"a\",1],\"inner\":{\"itemId\":1,\"label\":\"l\"},\"extra\":null}",
+    "{\"display_name\":\"a\",\"opt_tag\":null,\"scores\":[],\"flags\":[],\"meta\":{\"k v\":\"x\"},\"pair\":[\"a\",1],\"inner\":{\"itemId\":1,\"label\":\"l\"},\"extra\":null}",
+    "{\"display_name\":\"a\",\"opt_tag\":null,\"scores\":[],\"flags\":[],\"meta\":{\"k\":1,\"k\":2},\"pair\":[\"a\",1],\"inner\":{\"itemId\":1,\"label\":\"l\"},\"extra\":null}",
+    "{\"display_name\":\"a\",\"opt_tag\":null,\"scores\":[],\"flags\":[],\"meta\":{},\"pair\":[\"a\",1],\"inner\":{\"itemId\":1},\"extra\":null}",
+    "{\"display_name\":\"a\",\"opt_tag\":null,\"scores\":[],\"flags\":[],\"meta\":{},\"pair\":[\"a\",9999999999999],\"inner\":{\"itemId\":1,\"label\":\"l\"},\"extra\":null}",
+    "{\"display_name\":\"a\",\"opt_tag\":null,\"scores\":[],\"flags\":[],\"meta\":{},\"pair\":[\"a\",1],\"inner\":{\"itemId\":1,\"label\":\"l\"},\"extra\":null,\"display_name\":\"b\"}",
+  ]
+  for d in bad_docs {
+    let rs : Result[Profile, json::DecodeError] = json::from_str(d)
+    let rt : Result[Profile, json::DecodeError] = json::from_tree(ft_parse(d))
+    match (rs, rt) {
+      (Err(es), Err(et)) => ft_same_err("profile err " + d, et, es)
+      _ => panic("profile err mismatch")
+    }
+  }
+  for s in ["\"Alpha\"", "\"Gamma\"", "1"] {
+    let rs : Result[UnitE, json::DecodeError] = json::from_str(s)
+    let rt : Result[UnitE, json::DecodeError] = json::from_tree(ft_parse(s))
+    match (rs, rt) {
+      (Ok(a), Ok(b)) => ft_check(json::to_string(a) == json::to_string(b), "unit ok")
+      (Err(es), Err(et)) => ft_same_err("unit " + s, et, es)
+      _ => panic("unit mismatch")
+    }
+  }
+  for s in ["\"Ping\"", "{\"Count\":5}", "{\"Pair\":[\"x\",true]}", "{}", "{\"Count\":1,\"z\":2}", "{\"Bad\":1}"] {
+    let rs : Result[ExtE, json::DecodeError] = json::from_str(s)
+    let rt : Result[ExtE, json::DecodeError] = json::from_tree(ft_parse(s))
+    match (rs, rt) {
+      (Ok(a), Ok(b)) => ft_check(json::to_string(a) == json::to_string(b), "ext ok")
+      (Err(es), Err(et)) => ft_same_err("ext " + s, et, es)
+      _ => panic("ext mismatch")
+    }
+  }
+  for s in ["{\"kind\":\"idle\"}", "{\"itemId\":3,\"kind\":\"loaded\",\"label\":\"z\"}", "{\"label\":\"z\"}", "{\"kind\":1}", "{\"kind\":\"idle\",\"kind\":\"idle\"}", "{\"kind\":\"ghost\"}"] {
+    let rs : Result[IntE, json::DecodeError] = json::from_str(s)
+    let rt : Result[IntE, json::DecodeError] = json::from_tree(ft_parse(s))
+    match (rs, rt) {
+      (Ok(a), Ok(b)) => ft_check(json::to_string(a) == json::to_string(b), "int ok")
+      (Err(es), Err(et)) => ft_same_err("int " + s, et, es)
+      _ => panic("int mismatch")
+    }
+  }
+  for s in ["{\"t\":\"empty\"}", "{\"c\":null,\"t\":\"empty\"}", "{\"c\":99,\"t\":\"num\"}", "{\"t\":\"detail\",\"c\":{\"itemId\":7,\"label\":\"d\"}}", "{\"t\":\"num\"}", "{\"t\":\"num\",\"c\":1,\"c\":2}", "{\"t\":\"bad\",\"c\":1}"] {
+    let rs : Result[AdjE, json::DecodeError] = json::from_str(s)
+    let rt : Result[AdjE, json::DecodeError] = json::from_tree(ft_parse(s))
+    match (rs, rt) {
+      (Ok(a), Ok(b)) => ft_check(json::to_string(a) == json::to_string(b), "adj ok")
+      (Err(es), Err(et)) => ft_same_err("adj " + s, et, es)
+      _ => panic("adj mismatch")
+    }
+  }
+  // Gapped RawTree into #derive(Json) struct and internally tagged enum.
+  let gapped = RNode::RObj([
+    Slot::Gap,
+    Slot::Entry("itemId", RNode::RNum("9")),
+    Slot::Gap,
+    Slot::Entry("kind", RNode::RStr("loaded")),
+    Slot::Entry("label", RNode::RStr("g")),
+  ])
+  let ge : Result[IntE, json::DecodeError] = json::from_tree(gapped)
+  ft_check(ge is Ok(v) && json::to_string(v) == "{\"kind\":\"loaded\",\"itemId\":9,\"label\":\"g\"}", "gapped IntE")
+  let bad_num = RNode::RObj([Slot::Entry("itemId", RNode::RNum("1.0")), Slot::Entry("label", RNode::RStr("x"))])
+  let bn : Result[Inner, json::DecodeError] = json::from_tree(bad_num)
+  ft_check(bn is Err(e) && e.kind == json::DecodeErrorKind::Type && e.path() == "$.itemId" && e.reason == "expected integer (Int), found number `1.0`", "bad num path")
+  let u_deep = json::from_tree_with_depth(ft_parse("{\"itemId\":1,\"label\":\"x\",\"extra\":[[[1]]]}"), 3)
+  let _ : Result[Inner, json::DecodeError] = u_deep
+  ft_check(u_deep is Err(e) && e.kind == json::DecodeErrorKind::Depth, "depth")
+  io_println(world, "from_tree ok")
+  0
+}
+EOF
+"$PIONC" build -o "$W/ft_e2e.exe" "$W/ft_e2e" || fail "build ft_e2e"
+[ "$(out_of "$W/ft_e2e.exe")" = "from_tree ok" ] || fail "run ft_e2e"
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 -o "$W/ft_e2e.wasm" "$W/ft_e2e" || fail "build ft_e2e wasm32"
+  [ "$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/ft_e2e.wasm")" = "from_tree ok" ] || fail "run ft_e2e wasm32"
+fi
+
 # --- 4) code size budget: started before section 1, joined here ---------------
 if [ -n "$SIZE_PID" ]; then
   rc=0; wait "$SIZE_PID" || rc=$?
