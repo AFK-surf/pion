@@ -14,13 +14,15 @@
  *     go of the job without waiting; a lookup still running is cancelled.
  * Only Windows has a job that runs on; elsewhere the job is the text itself.
  *
- * No system framework or library is linked: macOS opens CFNetwork and
- * CoreFoundation by absolute path with dlopen on first use (the symbols are
- * looked up once, all or nothing), Windows loads winhttp.dll from System32
- * on first use (InitOnceExecuteOnce) and keeps it, every function through
- * GetProcAddress, every buffer WinHTTP returned freed. Elsewhere there is
- * no system setting: NULL. Programs that call `use_system_proxy` or
- * `resolve_system_proxy` keep this code through dead stripping.
+ * No system framework or library is linked: Apple platforms (macOS, iOS) open
+ * CFNetwork and CoreFoundation by absolute path with dlopen on first use
+ * (required functions are looked up once, all or nothing; proxy dictionary
+ * keys fall back to literal CFString values when a symbol is not exported, as
+ * on iOS), Windows loads winhttp.dll from System32 on first use
+ * (InitOnceExecuteOnce) and keeps it, every function through GetProcAddress,
+ * every buffer WinHTTP returned freed. Elsewhere there is no system setting:
+ * NULL. Programs that call `use_system_proxy` or `resolve_system_proxy` keep
+ * this code through dead stripping.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -101,9 +103,12 @@ typedef unsigned char (*SpStringGet)(SpCFTypeRef, char *, SpCFIndex, uint32_t);
 typedef SpCFIndex (*SpArrayCount)(SpCFTypeRef);
 typedef SpCFTypeRef (*SpArrayAt)(SpCFTypeRef, SpCFIndex);
 typedef void (*SpRelease)(SpCFTypeRef);
+typedef SpCFTypeRef (*SpStringCreate)(const void *, const char *, uint32_t);
+typedef void *(*SpSymFn)(void *, const char *);
 
 #define SP_CF_NUMBER_SINT32 3
 #define SP_CF_UTF8 0x08000100u
+#define SP_KEY_PREFIX_LEN (sizeof("kCFNetworkProxies") - 1)
 
 enum {
   K_HTTP_ENABLE,
@@ -145,8 +150,26 @@ static pthread_once_t sp_cf_once = PTHREAD_ONCE_INIT;
 
 static void *sp_sym(void *h, const char *name) { return h ? dlsym(h, name) : NULL; }
 
-/* All or nothing: on any failure both handles are closed again and the
- * table stays empty (`ready == 0`), so no loader reference is kept. */
+/* Prefer CFNetwork's exported CFStringRef constant (zero allocation); when
+ * absent (iOS omits non-HTTP keys even though CFNetworkCopySystemProxySettings
+ * still populates those entries by string name), construct the literal CFString
+ * once for the process's life. */
+static void sp_resolve_keys(SpSymFn lookup, void *net, SpStringCreate str_create) {
+  for (int i = 0; i < K_COUNT; i++) {
+    SpCFTypeRef *k = (SpCFTypeRef *)lookup(net, sp_key_names[i]);
+    if (k && *k) {
+      sp_cf.keys[i] = *k;
+    } else if (str_create) {
+      sp_cf.keys[i] = str_create(NULL, sp_key_names[i] + SP_KEY_PREFIX_LEN, SP_CF_UTF8);
+    } else {
+      sp_cf.keys[i] = NULL;
+    }
+  }
+}
+
+/* Required functions are all or nothing: on any failure both handles are
+ * closed again and the table stays empty (`ready == 0`), so no loader
+ * reference is kept. Individual proxy keys may fall back to literal CFStrings. */
 static void sp_cf_load(void) {
   void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
   void *net = dlopen("/System/Library/Frameworks/CFNetwork.framework/CFNetwork", RTLD_LAZY | RTLD_LOCAL);
@@ -168,12 +191,17 @@ static void sp_cf_load(void) {
       !sp_cf.array_count || !sp_cf.array_at || !sp_cf.release) {
     goto fail;
   }
-  /* The dictionary keys are CFStringRef constants exported by CFNetwork. */
+  SpStringCreate str_create = NULL;
+  *(void **)&str_create = sp_sym(cf, "CFStringCreateWithCString");
+  sp_resolve_keys(sp_sym, net, str_create);
+  int have_any = 0;
   for (int i = 0; i < K_COUNT; i++) {
-    SpCFTypeRef *k = (SpCFTypeRef *)sp_sym(net, sp_key_names[i]);
-    if (!k || !*k) goto fail;
-    sp_cf.keys[i] = *k;
+    if (sp_cf.keys[i]) {
+      have_any = 1;
+      break;
+    }
   }
+  if (!have_any) goto fail;
   /* Kept open for the process's life (the table points into both). */
   sp_cf.ready = 1;
   return;
@@ -184,6 +212,7 @@ fail:
 }
 
 static SpCFTypeRef sp_get(SpCFTypeRef dict, int key, SpTypeID want) {
+  if (!sp_cf.keys[key]) return NULL;
   SpCFTypeRef v = sp_cf.dict_get(dict, sp_cf.keys[key]);
   return (v && sp_cf.get_type_id(v) == want()) ? v : NULL;
 }
@@ -228,11 +257,7 @@ static void sp_proxy(SpBuf *b, SpCFTypeRef dict, const char *scheme, int enable,
   sp_puts(b, ";");
 }
 
-static char *sp_settings(void) {
-  pthread_once(&sp_cf_once, sp_cf_load);
-  if (!sp_cf.ready) return NULL;
-  SpCFTypeRef dict = sp_cf.copy_settings();
-  if (!dict) return NULL;
+static char *sp_settings_from_dict(SpCFTypeRef dict) {
   SpBuf b = {NULL, 0, 0, 1};
   sp_proxy(&b, dict, "http", K_HTTP_ENABLE, K_HTTP_PROXY, K_HTTP_PORT);
   sp_proxy(&b, dict, "https", K_HTTPS_ENABLE, K_HTTPS_PROXY, K_HTTPS_PORT);
@@ -250,14 +275,23 @@ static char *sp_settings(void) {
       }
     }
   }
-  /* Values from CFDictionaryGetValue / CFArrayGetValueAtIndex are borrowed:
-   * the copied dictionary is the one reference to release. */
-  sp_cf.release(dict);
   return sp_finish(&b);
 }
 
+static char *sp_settings(void) {
+  pthread_once(&sp_cf_once, sp_cf_load);
+  if (!sp_cf.ready) return NULL;
+  SpCFTypeRef dict = sp_cf.copy_settings();
+  if (!dict) return NULL;
+  char *out = sp_settings_from_dict(dict);
+  /* Values from CFDictionaryGetValue / CFArrayGetValueAtIndex are borrowed:
+   * the copied dictionary is the one reference to release. */
+  sp_cf.release(dict);
+  return out;
+}
 
-/* macOS reads its settings at once: the job is the text. */
+
+/* Apple platforms (macOS, iOS) read settings at once: the job is the text. */
 void *pion_fetch_sysproxy_start(const char *url) {
   (void)url;
   return sp_settings();

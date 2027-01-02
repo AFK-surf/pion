@@ -257,6 +257,163 @@ PYEOF
     echo "std/fetch 100 MiB $MODE download: ${LINE#big ok $BIG bytes in }, peak RSS ${RSS_KB} KiB"
   fi
 done
+# Darwin: verify CFNetwork proxy key literals match exported constants and that
+# simulated iOS resolution (only HTTP* symbols exported) parses identically.
+if [ "$(uname -s)" = Darwin ]; then
+  cat > "$TMP/sysproxy_cfkeys_test.c" <<'CEOF'
+#include <stdio.h>
+#include "sysproxy.c"
+
+typedef unsigned char (*SpEqual)(SpCFTypeRef, SpCFTypeRef);
+typedef void *(*SpDictCreateMutable)(const void *, SpCFIndex, const void *, const void *);
+typedef void (*SpDictSet)(void *, const void *, const void *);
+typedef SpCFTypeRef (*SpNumberCreate)(const void *, SpCFIndex, const void *);
+typedef void *(*SpArrayCreateMutable)(const void *, SpCFIndex, const void *);
+typedef void (*SpArrayAppend)(void *, const void *);
+
+static void *lookup_ios_only_http(void *h, const char *name) {
+  for (int i = 0; i < K_HTTPS_ENABLE; i++) {
+    if (strcmp(name, sp_key_names[i]) == 0) return sp_sym(h, name);
+  }
+  return NULL;
+}
+
+static void *lookup_none(void *h, const char *name) {
+  (void)h;
+  (void)name;
+  return NULL;
+}
+
+static void must(int cond, const char *msg) {
+  if (!cond) {
+    fprintf(stderr, "FAIL: sysproxy cfkeys: %s\n", msg);
+    exit(1);
+  }
+}
+
+int main(void) {
+  void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
+  void *net = dlopen("/System/Library/Frameworks/CFNetwork.framework/CFNetwork", RTLD_LAZY | RTLD_LOCAL);
+  must(cf && net, "dlopen CoreFoundation/CFNetwork");
+
+  SpStringCreate str_create = NULL;
+  SpEqual cf_equal = NULL;
+  SpDictCreateMutable dict_create = NULL;
+  SpDictSet dict_set = NULL;
+  SpNumberCreate num_create = NULL;
+  SpArrayCreateMutable arr_create = NULL;
+  SpArrayAppend arr_append = NULL;
+  *(void **)&str_create = sp_sym(cf, "CFStringCreateWithCString");
+  *(void **)&cf_equal = sp_sym(cf, "CFEqual");
+  *(void **)&dict_create = sp_sym(cf, "CFDictionaryCreateMutable");
+  *(void **)&dict_set = sp_sym(cf, "CFDictionarySetValue");
+  *(void **)&num_create = sp_sym(cf, "CFNumberCreate");
+  *(void **)&arr_create = sp_sym(cf, "CFArrayCreateMutable");
+  *(void **)&arr_append = sp_sym(cf, "CFArrayAppendValue");
+  const void *key_cb = sp_sym(cf, "kCFTypeDictionaryKeyCallBacks");
+  const void *val_cb = sp_sym(cf, "kCFTypeDictionaryValueCallBacks");
+  const void *arr_cb = sp_sym(cf, "kCFTypeArrayCallBacks");
+  must(str_create && cf_equal && dict_create && dict_set && num_create && arr_create && arr_append &&
+           key_cb && val_cb && arr_cb,
+       "dlsym CoreFoundation test helpers");
+
+  sp_cf_load();
+  must(sp_cf.ready == 1, "sp_cf_load ready");
+
+  /* 1. Every literal suffix matches CFNetwork's exported constant via CFEqual. */
+  SpCFTypeRef exported[K_COUNT];
+  for (int i = 0; i < K_COUNT; i++) {
+    SpCFTypeRef *sym = (SpCFTypeRef *)sp_sym(net, sp_key_names[i]);
+    must(sym && *sym, "macOS exported key missing");
+    exported[i] = *sym;
+    SpCFTypeRef lit = str_create(NULL, sp_key_names[i] + SP_KEY_PREFIX_LEN, SP_CF_UTF8);
+    must(lit != NULL, "CFStringCreateWithCString returned NULL");
+    must(cf_equal(lit, exported[i]) != 0, sp_key_names[i]);
+    sp_cf.release(lit);
+  }
+
+  /* 2. Build a CFDictionary keyed with the real exported constants covering all 11 keys. */
+  void *dict = dict_create(NULL, 0, key_cb, val_cb);
+  must(dict != NULL, "CFDictionaryCreateMutable");
+  int32_t one = 1, p_http = 8080, p_https = 8443, p_socks = 1080;
+  SpCFTypeRef v_one = num_create(NULL, SP_CF_NUMBER_SINT32, &one);
+  SpCFTypeRef v_ph = num_create(NULL, SP_CF_NUMBER_SINT32, &p_http);
+  SpCFTypeRef v_ps = num_create(NULL, SP_CF_NUMBER_SINT32, &p_https);
+  SpCFTypeRef v_pk = num_create(NULL, SP_CF_NUMBER_SINT32, &p_socks);
+  SpCFTypeRef v_hh = str_create(NULL, "http.example", SP_CF_UTF8);
+  SpCFTypeRef v_hs = str_create(NULL, "https.example", SP_CF_UTF8);
+  SpCFTypeRef v_hk = str_create(NULL, "socks.example", SP_CF_UTF8);
+  SpCFTypeRef v_e1 = str_create(NULL, "*.local", SP_CF_UTF8);
+  SpCFTypeRef v_e2 = str_create(NULL, "169.254/16", SP_CF_UTF8);
+  void *ex = arr_create(NULL, 0, arr_cb);
+  must(v_one && v_ph && v_ps && v_pk && v_hh && v_hs && v_hk && v_e1 && v_e2 && ex, "test CF values");
+  arr_append(ex, v_e1);
+  arr_append(ex, v_e2);
+  dict_set(dict, exported[K_HTTP_ENABLE], v_one);
+  dict_set(dict, exported[K_HTTP_PROXY], v_hh);
+  dict_set(dict, exported[K_HTTP_PORT], v_ph);
+  dict_set(dict, exported[K_HTTPS_ENABLE], v_one);
+  dict_set(dict, exported[K_HTTPS_PROXY], v_hs);
+  dict_set(dict, exported[K_HTTPS_PORT], v_ps);
+  dict_set(dict, exported[K_SOCKS_ENABLE], v_one);
+  dict_set(dict, exported[K_SOCKS_PROXY], v_hk);
+  dict_set(dict, exported[K_SOCKS_PORT], v_pk);
+  dict_set(dict, exported[K_EXCEPTIONS], ex);
+  dict_set(dict, exported[K_EXCLUDE_SIMPLE], v_one);
+
+  /* 3. Full-symbol resolution output. */
+  sp_resolve_keys(sp_sym, net, str_create);
+  for (int i = 0; i < K_COUNT; i++) {
+    must(sp_cf.keys[i] == exported[i], "full path must reuse exported constant");
+  }
+  char *full = sp_settings_from_dict(dict);
+  const char *want =
+      "http=http.example:8080;https=https.example:8443;socks=socks.example:1080;\n"
+      "<local>;*.local;169.254/16;";
+  must(full && strcmp(full, want) == 0, full ? full : "full path returned NULL");
+
+  /* 4. Simulated iOS: only first 3 HTTP* symbols exported; remaining 8 fall back. */
+  sp_resolve_keys(lookup_ios_only_http, net, str_create);
+  for (int i = 0; i < K_HTTPS_ENABLE; i++) {
+    must(sp_cf.keys[i] == exported[i], "iOS HTTP* key must reuse exported constant");
+  }
+  for (int i = K_HTTPS_ENABLE; i < K_COUNT; i++) {
+    must(sp_cf.keys[i] != NULL && cf_equal(sp_cf.keys[i], exported[i]) != 0,
+         "iOS fallback key must equal exported constant");
+  }
+  char *ios = sp_settings_from_dict(dict);
+  must(ios && strcmp(ios, full) == 0, ios ? ios : "iOS path returned NULL");
+  for (int i = K_HTTPS_ENABLE; i < K_COUNT; i++) sp_cf.release(sp_cf.keys[i]);
+
+  /* 5. NULL keys: sp_get() safely returns NULL without crashing. */
+  sp_resolve_keys(lookup_none, net, NULL);
+  for (int i = 0; i < K_COUNT; i++) {
+    must(sp_cf.keys[i] == NULL, "expected NULL key without str_create");
+    must(sp_get(dict, i, sp_cf.string_type_id) == NULL, "sp_get must return NULL for NULL key");
+  }
+  char *empty = sp_settings_from_dict(dict);
+  must(empty == NULL, "all-NULL keys must return NULL");
+
+  free(full);
+  free(ios);
+  sp_cf.release(v_one);
+  sp_cf.release(v_ph);
+  sp_cf.release(v_ps);
+  sp_cf.release(v_pk);
+  sp_cf.release(v_hh);
+  sp_cf.release(v_hs);
+  sp_cf.release(v_hk);
+  sp_cf.release(v_e1);
+  sp_cf.release(v_e2);
+  sp_cf.release(ex);
+  sp_cf.release(dict);
+  printf("std/fetch sysproxy cfkeys: ok (11 constants matched, iOS fallback == full, NULL keys safe)\n");
+  return 0;
+}
+CEOF
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$HERE/../csrc" "$TMP/sysproxy_cfkeys_test.c" -ldl -o "$TMP/sysproxy_cfkeys_test"
+  "$TMP/sysproxy_cfkeys_test"
+fi
 # Code-size gate: the optional paths stay out of programs that never turn them
 # on, and fetch stays within its budget (macOS / Linux; budgets per format).
 case "$(uname -s)" in
