@@ -218,7 +218,7 @@ PY
 
   VER_JSON=$(pionc --version --json)
   echo "p32a --version --json -> $VER_JSON"
-  expect "$VER_JSON" '"version":"0.4.11"' "version json"
+  expect "$VER_JSON" '"version":"0.4.12"' "version json"
   expect "$VER_JSON" '"target":' "version target"
 
   DOC_JSON=$(pionc doctor --json)
