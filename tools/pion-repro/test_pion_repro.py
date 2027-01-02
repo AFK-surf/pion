@@ -57,7 +57,7 @@ class Schema(unittest.TestCase):
             if target == "wasm32":
                 m["link"] = dict(linker_kind=None, rt_sha256=None, env_image=None)
             repro.parse_manifest(encode(m))
-        for linker in ("bfd", "ld64", "lld", "mold", "lld-link", "link"):
+        for linker in ("bfd", "ld64", "lld", "mold", "lld-link", "link", "elf_link_x64"):
             m = manifest()
             m["link"].update(linker_kind=linker, env_image=IMAGE)
             m["packages"][0]["source"] = dict(kind="git", url=URL, rev=H, subdir="")

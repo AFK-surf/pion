@@ -272,7 +272,7 @@ for arg in sys.argv[1:]:
 sys.exit(subprocess.call([os.environ["REAL_CC"], *sys.argv[1:]]))
 """)
     env = dict(os.environ, CC=("python.exe" if windows else "python3") + " record.py", REAL_CC=cc, PION_WIN_ABI="mingw",
-               PION_CACHE_DIR=str(root / "capture"), PION_NO_FAST_LD="1")
+               PION_CACHE_DIR=str(root / "capture"), PION_NO_FAST_LD="1", PION_NO_ELF_LINK="1")
     exe = root / ("sample.exe" if windows else "sample")
     run(compiler, "build", "--release", "-o", exe, hello, cwd=root, env=env)
     obj = root / "prov.o"

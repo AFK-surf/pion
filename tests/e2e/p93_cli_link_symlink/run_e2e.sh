@@ -193,7 +193,7 @@ exec 3<>"$W/ready"
 start_stalled() {
   (
     set +e
-    FAKE_LD_MODE=block FAKE_LD_READY="$W/ready" FAKE_LD_GO="$W/go" CC="$W/fakecc" \
+    PION_NO_ELF_LINK=1 FAKE_LD_MODE=block FAKE_LD_READY="$W/ready" FAKE_LD_GO="$W/go" CC="$W/fakecc" \
       "$PIONC" "$@" > "$W/stalled.out" 2>&1
     echo "exit $?" > "$W/ready"
   ) &
@@ -247,7 +247,7 @@ echo "p93 concurrent cold pionc run (stalled link + racing run): OK"
 # 2c) A failed CAS link leaves no binary and no temp file.
 export PION_CACHE_DIR="$W/cas_c"
 e2e_seed_ccver "$PION_CACHE_DIR"
-if FAKE_LD_MODE=fail CC="$W/fakecc" "$PIONC" build "$PROG" > "$W/fail.out" 2>&1; then
+if PION_NO_ELF_LINK=1 FAKE_LD_MODE=fail CC="$W/fakecc" "$PIONC" build "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build succeeded with a failing linker"
 fi
 no_tmp "$W/cas_c" "failed CAS link"
@@ -260,7 +260,7 @@ fi
 # 2d) A failed -o link never reuses (or touches) an older -o file.
 "$PIONC" build -o "$W/out/keep" "$PROG"
 KEEP_SUM=$(cksum < "$W/out/keep")
-if FAKE_LD_MODE=fail CC="$W/fakecc" "$PIONC" build -o "$W/out/keep" "$PROG" > "$W/fail.out" 2>&1; then
+if PION_NO_ELF_LINK=1 FAKE_LD_MODE=fail CC="$W/fakecc" "$PIONC" build -o "$W/out/keep" "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build -o succeeded with a failing linker although an old -o file exists"
 fi
 [ "$(cksum < "$W/out/keep")" = "$KEEP_SUM" ] || fail "failed -o link modified the old -o file"
@@ -542,11 +542,11 @@ fi
 export PION_CACHE_DIR="$W/cas_j"
 e2e_seed_ccver "$PION_CACHE_DIR"
 KEEP_SUM=$(cksum < "$W/out/keep")
-if FAKE_LD_MODE=empty CC="$W/fakecc" "$PIONC" build -o "$W/out/keep" "$PROG" > "$W/fail.out" 2>&1; then
+if PION_NO_ELF_LINK=1 FAKE_LD_MODE=empty CC="$W/fakecc" "$PIONC" build -o "$W/out/keep" "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build -o succeeded although the linker wrote an empty file"
 fi
 [ "$(cksum < "$W/out/keep")" = "$KEEP_SUM" ] || fail "empty link output replaced the old -o file"
-if FAKE_LD_MODE=empty CC="$W/fakecc" "$PIONC" build "$PROG" > "$W/fail.out" 2>&1; then
+if PION_NO_ELF_LINK=1 FAKE_LD_MODE=empty CC="$W/fakecc" "$PIONC" build "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build succeeded although the linker wrote an empty CAS binary"
 fi
 if [ -d "$W/cas_j/bin" ] && [ -n "$(find "$W/cas_j/bin" -type f -size 0)" ]; then
@@ -556,7 +556,7 @@ no_tmp "$W/out" "empty link output"
 no_tmp "$W/cas_j" "empty CAS link output"
 mkdir -p "$W/outside"
 echo sentinel > "$W/outside/sentinel"
-FAKE_SENTINEL="$W/outside/sentinel" FAKE_LD_MODE=nest CC="$W/fakecc" "$PIONC" build -o "$W/out/nested" "$PROG"
+PION_NO_ELF_LINK=1 FAKE_SENTINEL="$W/outside/sentinel" FAKE_LD_MODE=nest CC="$W/fakecc" "$PIONC" build -o "$W/out/nested" "$PROG"
 [ "$("$W/out/nested")" = "p93 ok" ] || fail "binary linked next to nested side files"
 [ "$(cat "$W/outside/sentinel")" = sentinel ] || fail "staging cleanup touched a symlink target"
 [ -d "$W/outside" ] || fail "staging cleanup followed a directory symlink"
@@ -582,7 +582,7 @@ fi
 if [ -n "$RO_RUN" ]; then
   set +e
   $RO_RUN env PION_CACHE_DIR="$RO/cas" PION_QBE="$RO/tools/qbe" PION_RT_LIB="$RO/tools/libpionrt.a" \
-    FAKE_REAL_CC="$REAL_CC" FAKE_LD_MODE=rostage CC="$RO/tools/fakecc" TMPDIR="$RO" \
+    PION_NO_ELF_LINK=1 FAKE_REAL_CC="$REAL_CC" FAKE_LD_MODE=rostage CC="$RO/tools/fakecc" TMPDIR="$RO" \
     "$RO/tools/pionc" build -o "$RO/out/roapp" "$RO/main.pion" > "$W/ro.out" 2>&1
   RO_RC=$?
   set -e
@@ -751,7 +751,7 @@ fi
 exec "$FAKE_REAL_CC" "$@"
 EOF
 chmod +x "$W/fakeld"
-if CC="$W/fakeld" "$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err"; then
+if PION_NO_ELF_LINK=1 CC="$W/fakeld" "$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err"; then
   fail "pionc test --json succeeded with a failing linker"
 fi
 json_err "$W/tj.out" "building the test binary of \`$W/tj/main.pion\`: linker failed with exit code 42: p93-fake-ld: undefined reference to boom"
@@ -786,12 +786,12 @@ for MUTE_HOW in exit signal; do
   MUTE_WANT="building the test binary of package \`p93_mute\`: linker failed with exit code $MUTE_RC"
   export MUTE_HOW
   rc=0
-  CC="$W/muteld" "$PIONC" test --no-run --only-pkg --jobs 3 "$W/mute" --write-reach "$W/mute.reach" \
+  PION_NO_ELF_LINK=1 CC="$W/muteld" "$PIONC" test --no-run --only-pkg --jobs 3 "$W/mute" --write-reach "$W/mute.reach" \
     > "$W/mute.out" 2> "$W/mute.err" || rc=$?
   [ "$rc" = 1 ] || fail "mute linker ($MUTE_HOW): exit code $rc, expected 1"
   grep -qxF "error: $MUTE_WANT" "$W/mute.err" ||
     fail "mute linker ($MUTE_HOW): no reason in stderr: $(cat "$W/mute.err")"
-  if CC="$W/muteld" "$PIONC" test --json "$W/mute" > "$W/tj.out" 2> "$W/tj.err"; then
+  if PION_NO_ELF_LINK=1 CC="$W/muteld" "$PIONC" test --json "$W/mute" > "$W/tj.out" 2> "$W/tj.err"; then
     fail "pionc test --json succeeded with a mute failing linker ($MUTE_HOW)"
   fi
   json_err "$W/tj.out" "$MUTE_WANT"
@@ -833,7 +833,7 @@ EOF
   export PION_CACHE_DIR="$W/cas_hs"
   e2e_seed_ccver "$PION_CACHE_DIR"
   : > "$W/hs.args"
-  FAKE_ARGS_LOG="$W/hs.args" CC="$W/argcc" "$PIONC" build -o "$W/out/hs_gnu" "$PROG"
+  PION_NO_ELF_LINK=1 FAKE_ARGS_LOG="$W/hs.args" CC="$W/argcc" "$PIONC" build -o "$W/out/hs_gnu" "$PROG"
   [ "$("$W/out/hs_gnu")" = "p93 ok" ] || fail "binary linked with --hash-style=gnu"
   grep -qx -- '-Wl,--hash-style=gnu' "$W/hs.args" || fail "Linux link without -Wl,--hash-style=gnu"
   if command -v readelf > /dev/null 2>&1; then

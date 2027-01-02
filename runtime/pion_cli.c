@@ -4329,7 +4329,16 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
                     if (dup2(err_fd, STDERR_FILENO) < 0) _exit(127);
                 }
                 if (timeout_ms > 0) (void)setpgid(0, 0);
+#ifdef __linux__
+                for (int tries = 0; ; tries++) {
+                    execve(prog, argv, envp);
+                    if (errno != ETXTBSY || tries >= 50) break;
+                    struct timespec ts = {0, (long)(tries < 8 ? 100000 : 1000000)};
+                    nanosleep(&ts, NULL);
+                }
+#else
                 execve(prog, argv, envp);
+#endif
                 _exit(127);
             } else if (pid < 0) {
                 rc = -1;
@@ -4338,7 +4347,16 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
                 rc = 0;
             }
         } else if (frc == 0) {
+#ifdef __linux__
+            for (int tries = 0; ; tries++) {
+                rc = posix_spawnp(&pid, prog, &fa, &attr, argv, envp);
+                if (rc != ETXTBSY || tries >= 50) break;
+                struct timespec ts = {0, (long)(tries < 8 ? 100000 : 1000000)};
+                nanosleep(&ts, NULL);
+            }
+#else
             rc = posix_spawnp(&pid, prog, &fa, &attr, argv, envp);
+#endif
             if (rc != 0) spawn_err = rc;
         } else {
             spawn_err = frc;

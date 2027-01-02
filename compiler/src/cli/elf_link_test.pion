@@ -1,0 +1,396 @@
+///|
+/// Unit tests for the built-in Linux x86_64 ELF64 PIE dynamic linker.
+
+fn elt_put_shdr(
+  b : Bytes,
+  off : Int,
+  sh_name : Int,
+  sh_type : Int,
+  sh_flags : Int64,
+  sh_off : Int64,
+  sh_sz : Int64,
+  sh_link : Int,
+  sh_info : Int,
+  sh_align : Int64,
+  sh_entsz : Int64,
+) -> Unit {
+  el_shdr(b, off, sh_name, sh_type, sh_flags, 0L, sh_off, sh_sz, sh_link, sh_info, sh_align, sh_entsz)
+}
+
+fn elt_put_sym(b : Bytes, off : Int, name : Int, info : Int, shndx : Int, val64 : Int64) -> Unit {
+  b.write_u32_le(off, name.to_uint())
+  b.write_u8(off + 4, info)
+  b.write_u16_le(off + 6, shndx)
+  b.write_i64_le(off + 8, val64)
+}
+
+fn elt_put_rela(b : Bytes, off : Int, r_off : Int64, r_sym : Int, r_type : Int, r_add : Int64) -> Unit {
+  b.write_i64_le(off, r_off)
+  b.write_i64_le(off + 8, (r_sym.to_int64() << 32) | (r_type.to_int64() & 0xFFFFFFFFL))
+  b.write_i64_le(off + 16, r_add)
+}
+
+fn elt_cstr_buf(parts : Array[String]) -> (Bytes, Array[Int]) {
+  let offs : Array[Int] = []
+  let mut sz = 1
+  for s in parts {
+    offs.push(sz)
+    sz = sz + s.length() + 1
+  }
+  let b = Bytes::new(sz)
+  let mut cur = 1
+  for s in parts {
+    cur = el_write_cstr(b, cur, s)
+  }
+  (b, offs)
+}
+
+fn elt_make_ar(member_bytes : Bytes, sym_name : String, bad_sym64~ : Bool = false, bad_mem_off~ : Bool = false) -> Bytes {
+  let hdr_name = if bad_sym64 { "/SYM64/         " } else { "/               " }
+  let sym_sz = 4 + 4 + sym_name.length() + 1
+  let sym_pad = sym_sz & 1
+  let mem_pos = 8 + 60 + sym_sz + sym_pad
+  let total = mem_pos + 60 + member_bytes.length() + (member_bytes.length() & 1)
+  let b = Bytes::new(total)
+  b.copy_from_string(0, "!<arch>\n", 0, 8)
+  b.copy_from_string(8, hdr_name, 0, 16)
+  let s_str = sym_sz.to_string()
+  b.copy_from_string(8 + 48, s_str, 0, s_str.length())
+  b.write_u8(8 + 58, 96)
+  b.write_u8(8 + 59, 10)
+  b.write_u32_be(68, 1U)
+  b.write_u32_be(72, (if bad_mem_off { mem_pos + 2 } else { mem_pos }).to_uint())
+  let _ = el_write_cstr(b, 76, sym_name)
+  b.copy_from_string(mem_pos, "m.o/            ", 0, 16)
+  let m_str = member_bytes.length().to_string()
+  b.copy_from_string(mem_pos + 48, m_str, 0, m_str.length())
+  b.write_u8(mem_pos + 58, 96)
+  b.write_u8(mem_pos + 59, 10)
+  member_bytes.blit_to(b, 0, mem_pos + 60, member_bytes.length())
+  b
+}
+
+///|
+/// Builds a compact ELF64 ET_REL EM_X86_64 object with:
+/// 1=.text, 2=.rodata (optional), 3=extra/data/rel, 4=.rela.text (optional),
+/// 5=.symtab, 6=.strtab, 7=.shstrtab.
+fn elt_make_obj(
+  text_sz~ : Int = 8,
+  sym_name~ : String = "main",
+  sym_bind~ : Int = 1,
+  sym_shndx~ : Int = 1,
+  sym_val~ : Int64 = 0L,
+  ext_name~ : String = "",
+  ext_bind~ : Int = 1,
+  rel_type~ : Int = 0,
+  rel_on_rodata~ : Bool = false,
+  extra_sec_name~ : String = ".data",
+  extra_sec_type~ : Int = 1,
+  extra_sec_flags~ : Int64 = 3L,
+  extra_sec_sz~ : Int = 0,
+  extra_sec_entsz~ : Int64 = 0L,
+  extra_sec_fill~ : Int = 0,
+  extra_sec_val_sym~ : String = "",
+  extra_sec_val_shndx~ : Int = 3,
+  rel_add~ : Int64 = 0L,
+  rel_tgt_sym~ : Int = 0,
+  bad_e_type~ : Int = 1,
+  bad_e_machine~ : Int = 62,
+  bad_e_shnum~ : Int = 0,
+  sym_info_type~ : Int = 2,
+  ro_merge_bytes~ : Int = 0,
+  ro_merge_fill~ : Int = 65,
+) -> Bytes {
+  let (shstr, sh_offs) = elt_cstr_buf([".text", ".rodata", extra_sec_name, ".rela.text", ".rela.rodata", ".symtab", ".strtab", ".shstrtab"])
+  let str_list : Array[String] = [sym_name]
+  if ext_name.length() > 0 { str_list.push(ext_name) }
+  if extra_sec_val_sym.length() > 0 { str_list.push(extra_sec_val_sym) }
+  let (strtab, st_offs) = elt_cstr_buf(str_list)
+  let n_syms = 1 + str_list.length()
+  let has_rela_text = rel_type > 0 && !rel_on_rodata
+  let has_rela_ro = rel_type > 0 && rel_on_rodata
+  let ro_sz = if ro_merge_bytes > 0 { ro_merge_bytes } else if has_rela_ro { 8 } else { 0 }
+  let ro_flags = if ro_merge_bytes > 0 { 0x12L } else { 2L }
+  let ro_entsz = if ro_merge_bytes > 0 { ro_merge_bytes.to_int64() } else { 0L }
+  let off_text = 64
+  let off_ro = off_text + text_sz
+  let off_ex = off_ro + ro_sz
+  let off_rt = off_ex + extra_sec_sz
+  let off_rr = off_rt + (if has_rela_text { 24 } else { 0 })
+  let off_sym = off_rr + (if has_rela_ro { 24 } else { 0 })
+  let off_str = off_sym + n_syms * 24
+  let off_shstr = off_str + strtab.length()
+  let off_sh = el_align((off_shstr + shstr.length()).to_int64(), 8L).to_int()
+  let n_sh = 9
+  let total = off_sh + n_sh * 64
+  let b = Bytes::new(total)
+  b.write_u32_le(0, 0x464C457FU)
+  b.write_u32_le(4, 0x00010102U)
+  b.write_u16_le(16, bad_e_type)
+  b.write_u16_le(18, bad_e_machine)
+  b.write_u32_le(20, 1U)
+  b.write_i64_le(40, off_sh.to_int64())
+  b.write_u16_le(52, 64)
+  b.write_u16_le(58, 64)
+  b.write_u16_le(60, if bad_e_shnum > 0 { bad_e_shnum } else { n_sh })
+  b.write_u16_le(62, 8)
+  if ro_merge_bytes > 0 {
+    for i in 0..<ro_merge_bytes { b.write_u8(off_ro + i, ro_merge_fill) }
+  }
+  if extra_sec_sz > 0 && extra_sec_fill > 0 {
+    for i in 0..<extra_sec_sz { b.write_u8(off_ex + i, extra_sec_fill) }
+  }
+  // Primary symbol (index 1).
+  elt_put_sym(b, off_sym + 24, st_offs[0], (sym_bind << 4) | sym_info_type, sym_shndx, sym_val)
+  let mut rel_sym_idx = 1
+  if ext_name.length() > 0 {
+    elt_put_sym(b, off_sym + 48, st_offs[1], (ext_bind << 4) | 0, 0, 0L)
+    rel_sym_idx = 2
+  }
+  if extra_sec_val_sym.length() > 0 {
+    let idx = if ext_name.length() > 0 { 2 } else { 1 }
+    elt_put_sym(b, off_sym + (idx + 1) * 24, st_offs[idx], (1 << 4) | 1, extra_sec_val_shndx, 0L)
+  }
+  if has_rela_text { elt_put_rela(b, off_rt, 0L, if rel_tgt_sym > 0 { rel_tgt_sym } else { rel_sym_idx }, rel_type, rel_add) }
+  if has_rela_ro {
+    elt_put_rela(b, off_rr, 0L, 1, rel_type, 0L)
+  }
+  strtab.blit_to(b, 0, off_str, strtab.length())
+  shstr.blit_to(b, 0, off_shstr, shstr.length())
+  elt_put_shdr(b, off_sh + 64, sh_offs[0], 1, 6L, off_text.to_int64(), text_sz.to_int64(), 0, 0, 16L, 0L)
+  elt_put_shdr(b, off_sh + 128, sh_offs[1], 1, ro_flags, off_ro.to_int64(), ro_sz.to_int64(), 0, 0, 8L, ro_entsz)
+  elt_put_shdr(b, off_sh + 192, sh_offs[2], extra_sec_type, extra_sec_flags, off_ex.to_int64(), extra_sec_sz.to_int64(), 0, 0, 8L, extra_sec_entsz)
+  elt_put_shdr(b, off_sh + 256, sh_offs[3], 4, 0L, off_rt.to_int64(), if has_rela_text { 24L } else { 0L }, 6, 1, 8L, 24L)
+  elt_put_shdr(b, off_sh + 320, sh_offs[4], 4, 0L, off_rr.to_int64(), if has_rela_ro { 24L } else { 0L }, 6, 2, 8L, 24L)
+  elt_put_shdr(b, off_sh + 384, sh_offs[5], 2, 0L, off_sym.to_int64(), (n_syms * 24).to_int64(), 7, 1, 8L, 24L)
+  elt_put_shdr(b, off_sh + 448, sh_offs[6], 3, 0L, off_str.to_int64(), strtab.length().to_int64(), 0, 0, 1L, 0L)
+  elt_put_shdr(b, off_sh + 512, sh_offs[7], 3, 0L, off_shstr.to_int64(), shstr.length().to_int64(), 0, 0, 1L, 0L)
+  b
+}
+
+fn elt_find_shdr_names(elf : Bytes) -> Array[String] {
+  let shoff = el_u64(elf, 40).to_int()
+  let shnum = el_u16(elf, 60)
+  let shstrndx = el_u16(elf, 62)
+  let str_off = el_u64(elf, shoff + shstrndx * 64 + 24).to_int()
+  let str_sz = el_u64(elf, shoff + shstrndx * 64 + 32).to_int()
+  let out : Array[String] = []
+  for i in 0..<shnum {
+    let nm_off = el_u32(elf, shoff + i * 64).to_int()
+    if let Ok(nm) = el_read_cstr(elf, str_off, str_sz, nm_off) {
+      out.push(nm)
+    }
+  }
+  out
+}
+
+///|
+test "elf_link rejects malformed archives and unsupported ELF objects" {
+  let thin = Bytes::new(8)
+  thin.copy_from_string(0, "!<thin>\n", 0, 8)
+  if el_parse_archive(thin) is Ok(_) { panic("expected thin archive rejection") }
+  let good_obj = elt_make_obj()
+  if el_parse_archive(elt_make_ar(good_obj, "main")) is Err(e) { panic("valid ar failed: " + e) }
+  if el_parse_archive(elt_make_ar(good_obj, "main", bad_sym64=true)) is Ok(_) { panic("expected /SYM64/ rejection") }
+  if el_parse_archive(elt_make_ar(good_obj, "main", bad_mem_off=true)) is Ok(_) { panic("expected bad member offset rejection") }
+
+  if el_parse_obj(0, elt_make_obj(bad_e_type=2), 0, elt_make_obj(bad_e_type=2).length()) is Ok(_) { panic("expected ET_EXEC rejection") }
+  if el_parse_obj(0, elt_make_obj(bad_e_machine=183), 0, elt_make_obj(bad_e_machine=183).length()) is Ok(_) { panic("expected EM_AARCH64 rejection") }
+  let xidx = elt_make_obj(bad_e_shnum=0xFFFF)
+  if el_parse_obj(0, xidx, 0, xidx.length()) is Ok(_) { panic("expected SHN_XINDEX rejection") }
+  let comp = elt_make_obj(extra_sec_flags=0x802L, extra_sec_sz=8)
+  if el_parse_obj(0, comp, 0, comp.length()) is Ok(_) { panic("expected SHF_COMPRESSED rejection") }
+  let rwe = elt_make_obj(extra_sec_flags=7L, extra_sec_sz=8)
+  if el_parse_obj(0, rwe, 0, rwe.length()) is Ok(_) { panic("expected RWE rejection") }
+  let ifunc = elt_make_obj(sym_info_type=10)
+  if el_parse_obj(0, ifunc, 0, ifunc.length()) is Ok(_) { panic("expected STT_GNU_IFUNC rejection") }
+  let common = elt_make_obj(sym_shndx=0xFFF2)
+  if el_parse_obj(0, common, 0, common.length()) is Ok(_) { panic("expected SHN_COMMON rejection") }
+  let addrsig = elt_make_obj(extra_sec_name=".llvm_addrsig", extra_sec_type=0x6FFF4C03, extra_sec_flags=0L, extra_sec_sz=4)
+  if el_parse_obj(0, addrsig, 0, addrsig.length()) is Err(e) { panic("SHT_LLVM_ADDRSIG must be ignored: " + e) }
+  let lopts = elt_make_obj(extra_sec_name=".llvm.linker.options", extra_sec_type=0x6FFF4C04, extra_sec_flags=0L, extra_sec_sz=4)
+  if el_parse_obj(0, lopts, 0, lopts.length()) is Ok(_) { panic("expected SHT_LLVM_LINKER_OPTIONS rejection") }
+  let deplibs = elt_make_obj(extra_sec_name=".deplibs", extra_sec_type=0x6FFF4C0C, extra_sec_flags=0L, extra_sec_sz=4)
+  if el_parse_obj(0, deplibs, 0, deplibs.length()) is Ok(_) { panic("expected SHT_LLVM_DEPENDENT_LIBRARIES rejection") }
+}
+
+///|
+test "elf_link enforces fail-open guards, weak overrides, segments, SHF_MERGE, and .pion.prov" {
+  // Weak main overridden by strong main + .data.rel.local in writable .data (seg3) + .data.rel.ro in seg2 + .pion.prov.
+  let weak_m = elt_make_obj(text_sz=16, sym_name="main", sym_bind=2, extra_sec_name=".data.rel.local.x", extra_sec_sz=8, extra_sec_val_sym="w_data")
+  let strong_m = elt_make_obj(text_sz=8, sym_name="main", sym_bind=1, extra_sec_name=".data.rel.ro.y", extra_sec_sz=8, extra_sec_val_sym="ro_data")
+  let pie = match el_build_pie_bytes([("w.o", weak_m), ("s.o", strong_m)], [], prov_text="{\"ok\":true}") {
+    Ok(b) => b
+    Err(e) => panic("expected weak->strong PIE link: " + e)
+  }
+  let names = elt_find_shdr_names(pie)
+  if !names.contains(".pion.prov") || !names.contains(".text") || !names.contains(".dynamic") || !names.contains(".note.gnu.build-id") {
+    panic("missing expected section headers")
+  }
+  let o_w = match el_parse_obj(0, weak_m, 0, weak_m.length()) { Ok(o) => o Err(e) => panic(e) }
+  let o_s = match el_parse_obj(1, strong_m, 0, strong_m.length()) { Ok(o) => o Err(e) => panic(e) }
+  if o_w.sections[3].bucket != 6 || o_s.sections[3].bucket != 5 {
+    panic("expected .data.rel.local in bucket 6 (seg3) and .data.rel.ro in bucket 5 (seg2)")
+  }
+  // Duplicate strong main fails open.
+  if el_build_pie_bytes([("a.o", strong_m), ("b.o", strong_m)], []) is Ok(_) { panic("expected duplicate strong rejection") }
+  // Weak undefined external symbol fails open.
+  let wundef = elt_make_obj(ext_name="printf", ext_bind=2, rel_type=4)
+  if el_build_pie_bytes([("wu.o", wundef)], []) is Ok(_) { panic("expected weak undef rejection") }
+  // Unknown external symbol outside system whitelist fails open.
+  let unk = elt_make_obj(ext_name="custom_third_party_fn", rel_type=4)
+  if el_build_pie_bytes([("u.o", unk)], []) is Ok(_) { panic("expected unknown ext sym rejection") }
+  // Data symbol referenced via PLT32 fails open.
+  let data_call = elt_make_obj(ext_name="stderr", rel_type=4)
+  if el_build_pie_bytes([("dc.o", data_call)], []) is Ok(_) { panic("expected data PLT32 rejection") }
+  // R_X86_64_64 in a non-writable alive section (.text, bucket 1) fails open.
+  let ro64 = elt_make_obj(rel_type=1)
+  if el_build_pie_bytes([("r64.o", ro64)], []) is Ok(_) { panic("expected non-writable R_X86_64_64 rejection") }
+  // Unsupported relocation type (R_X86_64_16 = 12) fails open.
+  let bad_rel = elt_make_obj(ext_name="puts", rel_type=12)
+  if el_build_pie_bytes([("br.o", bad_rel)], []) is Ok(_) { panic("expected reloc 12 rejection") }
+  // Internal non-SHN_ABS symbols reject non-PIE 32-bit relocs (R_X86_64_32 / 32S).
+  let abs32 = elt_make_obj(ext_name="", sym_name="main", sym_shndx=1)
+  if el_build_pie_bytes([("a.o", abs32)], []) is Err(e) { panic("basic main link failed: " + e) }
+  let int32 = elt_make_obj(sym_name="main", rel_type=10)
+  if el_build_pie_bytes([("i32.o", int32)], []) is Ok(_) { panic("expected internal R_X86_64_32 rejection") }
+  let int32s = elt_make_obj(sym_name="main", rel_type=11)
+  if el_build_pie_bytes([("i32s.o", int32s)], []) is Ok(_) { panic("expected internal R_X86_64_32S rejection") }
+  // SHN_ABS accepts R_X86_64_32 and R_X86_64_32S; overflow fails open.
+  let o_abs_ok = elt_make_obj(sym_name="ok_abs", sym_shndx=0xFFF1, sym_val=4096L)
+  let o_abs_use10 = elt_make_obj(sym_name="main", ext_name="ok_abs", rel_type=10)
+  if el_build_pie_bytes([("s.o", o_abs_ok), ("u.o", o_abs_use10)], []) is Err(e) { panic("SHN_ABS R_X86_64_32 failed: " + e) }
+  let o_abs_neg = elt_make_obj(sym_name="neg_abs", sym_shndx=0xFFF1, sym_val=-16L)
+  let o_abs_use11 = elt_make_obj(sym_name="main", ext_name="neg_abs", rel_type=11)
+  if el_build_pie_bytes([("s.o", o_abs_neg), ("u.o", o_abs_use11)], []) is Err(e) { panic("SHN_ABS R_X86_64_32S failed: " + e) }
+  let o_abs_src = elt_make_obj(sym_name="big_abs", sym_shndx=0xFFF1, sym_val=0x100000000L)
+  let o_abs_use = elt_make_obj(sym_name="main", ext_name="big_abs", rel_type=10)
+  if el_build_pie_bytes([("s.o", o_abs_src), ("u.o", o_abs_use)], []) is Ok(_) { panic("expected R_X86_64_32 overflow rejection") }
+  // Non-TLS relocation targeting a TLS section fails open.
+  let tls_bad = elt_make_obj(sym_name="main", extra_sec_name=".tdata", extra_sec_flags=0x403L, extra_sec_sz=8, extra_sec_val_sym="tvar", rel_type=2, rel_add=-4L, rel_tgt_sym=2)
+  if el_build_pie_bytes([("tb.o", tls_bad)], []) is Ok(_) { panic("expected non-TLS reloc on TLS section rejection") }
+  if !el_is_pthread_sym("pthread_condattr_setclock") { panic("pthread_condattr_setclock must trigger libpthread.so.0") }
+  if !el_is_allowed_ext_sym("__fprintf_chk") || !el_is_allowed_ext_sym("__snprintf_chk") || el_is_allowed_ext_sym("__unknown_fortify_chk") || el_is_allowed_ext_sym("atexit") {
+    panic("unexpected ext sym whitelist result")
+  }
+  // Interior SHF_MERGE addend (eff = 16 < 32, matching .rodata.pion_str payload refs) stays mergeable,
+  // while an addend crossing outside [0, entsize) (eff = 32 >= 32) disables merge_ok.
+  let m_in = elt_make_obj(sym_name="main", ro_merge_bytes=32, ro_merge_fill=65, extra_sec_val_sym="rstr", extra_sec_val_shndx=2, rel_type=2, rel_add=12L, rel_tgt_sym=2)
+  let m_out_add = elt_make_obj(sym_name="main", ro_merge_bytes=32, ro_merge_fill=65, extra_sec_val_sym="rstr", extra_sec_val_shndx=2, rel_type=2, rel_add=28L, rel_tgt_sym=2)
+  let mk_st = fn() -> ElfState {
+    ElfState::{
+      objs: [], ars: [], global_defs: Map(), pulled: Map(), work_secs: [], work_head: 0,
+      ext_syms: [], ext_idx: Map(), stub_idx: Map(), got_ext_idx: Map(),
+      got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false,
+    }
+  }
+  let st_mi = mk_st()
+  let oi = match el_parse_obj(0, m_in, 0, m_in.length()) { Ok(o) => o Err(e) => panic(e) }
+  let _ = el_add_obj(st_mi, oi)
+  el_mark_alive(st_mi, 0, 1)
+  el_mark_alive(st_mi, 0, 2)
+  let _ = match el_collect_sec_refs(st_mi, oi.sections[1]) { Ok(v) => v Err(e) => panic("interior addend check failed: " + e) }
+  if !oi.sections[2].merge_ok { panic("expected interior SHF_MERGE addend (eff=16 < 32) to stay merge_ok") }
+  let st_ma = mk_st()
+  let oa = match el_parse_obj(0, m_out_add, 0, m_out_add.length()) { Ok(o) => o Err(e) => panic(e) }
+  let _ = el_add_obj(st_ma, oa)
+  el_mark_alive(st_ma, 0, 1)
+  el_mark_alive(st_ma, 0, 2)
+  let _ = match el_collect_sec_refs(st_ma, oa.sections[1]) { Ok(v) => v Err(e) => panic("oob addend check failed: " + e) }
+  if oa.sections[2].merge_ok { panic("expected out-of-entry SHF_MERGE addend (eff=32 >= 32) to disable merge_ok") }
+  // Fixed-size SHF_MERGE deduplicates identical 32-byte entries when both are alive via .text -> rodata ref.
+  let m1 = elt_make_obj(sym_name="main", ro_merge_bytes=32, ro_merge_fill=65)
+  let m2 = elt_make_obj(sym_name="helper", ro_merge_bytes=32, ro_merge_fill=65, extra_sec_sz=0)
+  // Verify m1/m2 parse as merge_ok and produce a single merged .rodata size of 32 bytes when both marked alive.
+  let st_m = ElfState::{
+    objs: [], ars: [], global_defs: Map(), pulled: Map(), work_secs: [], work_head: 0,
+    ext_syms: [], ext_idx: Map(), stub_idx: Map(), got_ext_idx: Map(),
+    got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false,
+  }
+  let o1 = match el_parse_obj(0, m1, 0, m1.length()) { Ok(o) => o Err(e) => panic(e) }
+  let o2 = match el_parse_obj(1, m2, 0, m2.length()) { Ok(o) => o Err(e) => panic(e) }
+  let _ = el_add_obj(st_m, o1)
+  let _ = el_add_obj(st_m, o2)
+  let (_, _, _, _, merged_sz, _) = el_build_merge_pool(st_m, [el_pack(0, 2), el_pack(1, 2)])
+  if merged_sz != 32L { panic("expected two identical 32B SHF_MERGE entries to fold to 32B, got " + merged_sz.to_string()) }
+  let m_out = match el_build_pie_bytes([("m1.o", m1), ("m2.o", m2)], []) {
+    Ok(b) => b
+    Err(e) => panic("SHF_MERGE link failed: " + e)
+  }
+  if el_u16(m_out, 56) != 10 { panic("expected 10 phdrs without TLS") }
+  // Versioned glibc symbols (realpath -> GLIBC_2.3, pthread_cond_wait -> GLIBC_2.3.2) emit DT_VERSYM/DT_VERNEED.
+  let v_obj = elt_make_obj(sym_name="main", ext_name="realpath", rel_type=4)
+  let v_out = match el_build_pie_bytes([("v.o", v_obj)], [], emit_symtab=true) {
+    Ok(b) => b
+    Err(e) => panic("versioned realpath link failed: " + e)
+  }
+  let v_names = elt_find_shdr_names(v_out)
+  if !v_names.contains(".gnu.version") || !v_names.contains(".gnu.version_r") || !v_names.contains(".symtab") || !v_names.contains(".strtab") {
+    panic("missing .gnu.version/.gnu.version_r/.symtab/.strtab")
+  }
+  // Verify dynamic sh_link indices after .note.gnu.build-id (dynsym=4, dynstr=5).
+  let v_shoff = el_u64(v_out, 40).to_int()
+  let v_shnum = el_u16(v_out, 60)
+  for si in 1..<v_shnum {
+    let sh_o = v_shoff + si * 64
+    let stt = el_u32(v_out, sh_o + 4).to_int()
+    let lk = el_u32(v_out, sh_o + 40).to_int()
+    if (stt == 5 || stt == 4 || stt == 0x6FFFFFFF) && lk != 4 { panic("bad dynsym sh_link=" + lk.to_string()) }
+    if (stt == 11 || stt == 6 || stt == 0x6FFFFFFE) && lk != 5 { panic("bad dynstr sh_link=" + lk.to_string()) }
+    if stt == 2 && (lk != v_shnum - 2 || el_u32(v_out, sh_o + 44).to_int() != 1) { panic("bad symtab link/info") }
+  }
+  // libm.so.6 version probing: libm_vmask=0 leaves pow unversioned; libm_vmask=15 adds DT_VERNEED libm.so.6.
+  let lm_obj = elt_make_obj(sym_name="main", ext_name="pow", rel_type=4)
+  let lm_old = match el_build_pie_bytes([("m.o", lm_obj)], [], libm_vmask=0) { Ok(b) => b Err(e) => panic(e) }
+  if elt_find_shdr_names(lm_old).contains(".gnu.version_r") { panic("libm_vmask=0 must stay unversioned") }
+  let lm_new = match el_build_pie_bytes([("m.o", lm_obj)], [], libm_vmask=15) { Ok(b) => b Err(e) => panic(e) }
+  if !elt_find_shdr_names(lm_new).contains(".gnu.version_r") { panic("libm_vmask=15 must emit .gnu.version_r") }
+}
+
+///|
+test "drv_use_elf_link_x64 and link context key gating" (w : World) {
+  if (unsafe { c_cli_linux_host_arch() }) != 1 { return }
+  let empty = drv_link_opts_empty()
+  nl_test_with_env(w, ["PION_NO_ELF_LINK", "PION_TARGET_LIBC", "PION_LINK_STRIP", "COMPILER_PATH", "LD_RUN_PATH", "LIBRARY_PATH", "CC"], [], fn() {
+    drv_unsetenv("PION_NO_ELF_LINK")
+    drv_unsetenv("PION_TARGET_LIBC")
+    drv_unsetenv("PION_LINK_STRIP")
+    drv_unsetenv("COMPILER_PATH")
+    drv_unsetenv("LD_RUN_PATH")
+    drv_unsetenv("LIBRARY_PATH")
+    if !drv_use_elf_link_x64(w, "amd64_sysv", "", empty, "/lib/libpionrt_simd.a", ["/tmp/a.o"], "/lib/libpionrt.a") {
+      panic("expected pure Pion link to use elf_link_x64")
+    }
+    if drv_use_elf_link_x64(w, "amd64_sysv", "", empty, "", ["/tmp/cstub_1.o"], "/lib/libpionrt.a") {
+      panic("expected cstub object to bypass elf_link_x64")
+    }
+    if drv_use_elf_link_x64(w, "amd64_sysv", "", empty, "", ["/tmp/rc_1.o"], "/lib/libpionrt.a") {
+      panic("expected rc object to bypass elf_link_x64")
+    }
+    let with_lib = drv_link_opts_from_libs(["m"])
+    if drv_use_elf_link_x64(w, "amd64_sysv", "", with_lib, "", ["/tmp/a.o"], "/lib/libpionrt.a") {
+      panic("expected external lib to bypass elf_link_x64")
+    }
+    let k_elf = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
+    drv_setenv("PION_LINK_STRIP", "1")
+    let k_strip = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
+    drv_unsetenv("PION_LINK_STRIP")
+    drv_setenv("CC", "cc")
+    let k_cstub = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]), has_cstub=true)
+    drv_setenv("PION_TARGET_LIBC", "gnu.2.31")
+    let k_glibc = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
+    drv_setenv("PION_TARGET_LIBC", "musl")
+    let k_musl = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
+    drv_unsetenv("PION_TARGET_LIBC")
+    drv_setenv("PION_NO_ELF_LINK", "1")
+    let k_cc = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
+    if drv_find_substr(k_elf, "elf_link_x64", 0) < 0 ||
+    k_strip == k_elf || drv_find_substr(k_strip, "|strip:1", 0) < 0 ||
+    drv_find_substr(k_cstub, "elf_link_x64", 0) >= 0 ||
+    drv_find_substr(k_glibc, "elf_link_x64", 0) >= 0 ||
+    drv_find_substr(k_musl, "elf_link_x64", 0) >= 0 ||
+    drv_find_substr(k_cc, "elf_link_x64", 0) >= 0 {
+      panic("unexpected context keys: " + k_elf + " / " + k_strip + " / " + k_cstub + " / " + k_glibc + " / " + k_musl + " / " + k_cc)
+    }
+  })
+}

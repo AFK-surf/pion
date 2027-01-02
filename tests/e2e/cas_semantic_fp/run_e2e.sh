@@ -357,7 +357,7 @@ if [ "$SELF_OK" = 1 ]; then
   [ "$_self_rc" = 0 ] || fail "cold pionc build (exit $_self_rc): $(tail -n 20 "$TMP_DIR/self_k.log")"
   (
     cd "$ROOT_DIR"
-    PION_CAS_TRACE=1 CC="$T/ccl/cc" PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
+    PION_NO_ELF_LINK=1 PION_CAS_TRACE=1 CC="$T/ccl/cc" PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
       "$PIONC" build -o "$T/pionc_l" compiler/src/core compiler/src/cli 2> "$TMP_DIR/out_self/trace"
   ) > "$TMP_DIR/self.log" 2>&1 || fail "relink pionc: $(tail -n 20 "$TMP_DIR/self.log" "$TMP_DIR/out_self/trace" 2>/dev/null)"
   # A cold compiler build must seed the package summary for the first unchanged rebuild.

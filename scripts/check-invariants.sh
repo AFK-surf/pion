@@ -101,6 +101,7 @@ def check_orphan_e2e(repo_root: str) -> list[str]:
 # Match within one directory so splits stay charged to their family.
 HOTSPOT_LIMITS = {
     "cli/diag_native.pion": 2050,
+    "cli/elf_link.pion": 1100,
     "cli/libsystem_stub.pion": 350,
     "cli/native_link*.pion": 9654,
     "cli/pkg_check_drv.pion": 360,
