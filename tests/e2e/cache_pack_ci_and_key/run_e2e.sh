@@ -956,7 +956,7 @@ PION_TEST_REAP_PAUSE="$S6/reap" PION_CACHE_DIR="$CAS6" "$PIONC" cache pack-ci --
 RPID=$!
 wait_fifo "$S6/reap.ready" "$RPID" || { cat "$TMP_DIR/r6.out" >&2; fail "reap race: pack-ci did not pause"; }
 [ ! -e "$CAS6/leftover.tmp.1796000000000_0123456789ab" ] || fail "reap race: pack-ci paused before reaping the root"
-PION_NO_ELF_LINK=1 T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" > "$TMP_DIR/t6.out" 2>&1 &
+T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" > "$TMP_DIR/t6.out" 2>&1 &
 TPID=$!
 wait_fifo "$S6/ready" "$TPID" || {
   kill -9 "$TPID" 2>/dev/null || true
@@ -999,7 +999,7 @@ done
 [ "$(grep -c '^testmeta:' "$CAS6/index.tsv")" = 2 ] || fail "killed run: testmeta rows: $(grep '^testmeta:' "$CAS6/index.tsv")"
 age_all "$CAS6"
 # Same `CC` (the binaries' keys carry the linker's identity); link 3 is past.
-TR6="$(PION_NO_ELF_LINK=1 T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" 2>&1)"
+TR6="$(T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" 2>&1)"
 printf '%s\n' "$TR6" | grep -q '"passed":3' || fail "rerun after kill: $TR6"
 [ "$(printf '%s\n' "$TR6" | grep -c '^\[cas\] testmeta=t[0-9]* HIT')" = 2 ] || fail "rerun after kill: testmeta hits: $TR6"
 [ "$(printf '%s\n' "$TR6" | grep -c '^\[cas\] test=t[0-9]* MISS')" = 1 ] || fail "rerun after kill: job 3 alone builds: $TR6"
@@ -1015,7 +1015,7 @@ echo "killed run: 2 of 3 jobs kept (binary + testmeta), live temporaries kept (a
 rm -f "$CAS6"/testmeta/*.tsv
 printf 'pub fn f() -> Int {\n  3 + 0\n}\n' > "$W6/t3/src/lib.pion"
 echo 2 > "$S6/links"
-PION_NO_ELF_LINK=1 T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" > "$TMP_DIR/t6b.out" 2>&1 &
+T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" > "$TMP_DIR/t6b.out" 2>&1 &
 TPID=$!
 wait_fifo "$S6/ready" "$TPID" || {
   kill -9 "$TPID" 2>/dev/null || true

@@ -4791,9 +4791,9 @@ fn drv_effective_link_context_key(
   qbe_target : String,
   sysroot : String,
   opts : DrvLinkOpts,
-  cc_ver_cache : Map[String, String], simd_rt~ : String = "", has_cstub~ : Bool = false,
+  cc_ver_cache : Map[String, String], simd_rt~ : String = "", has_cstub~ : Bool = false, rt_lib~ : String = "",
 ) -> String {
-  if drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt, has_cstub=has_cstub) {
+  if drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt, has_cstub=has_cstub, rt_lib=rt_lib) {
     return "|linkctx:k1a-v6|tgt:amd64_sysv|linkmode:elf_link_x64" + (if drv_link_strip(world) { "|strip:1" } else { "" })
   }
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
@@ -6446,6 +6446,7 @@ fn drv_bin_key(
     cc_ver_cache,
     simd_rt=simd_rt,
     has_cstub=has_cstub,
+    rt_lib=rt_lib,
   )
   // Both the early object hit and the post-link-content cutoff use this key.
   let ident = drv_sign_id(world, qbe_target, root_pkg)
@@ -7198,7 +7199,7 @@ fn drv_link_native_bin_cached(
   let eligible = drv_bin_cache_eligible(world, qbe_target, link_opts) &&
     !has_local_cstub &&
     cas_is_safe_key(bin_cas_key)
-  let (fast_ld_flag, _) = if drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, link_opts, simd_rt=simd_rt, has_cstub=eff_has_cstub) {
+  let (fast_ld_flag, _) = if drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, link_opts, simd_rt=simd_rt, has_cstub=eff_has_cstub, rt_lib=rt_lib) {
     ("", "")
   } else {
     let link_driver = drv_resolve_cc_driver(world, qbe_target, link_opts.has_cxx)
@@ -7317,7 +7318,7 @@ fn drv_link_native_bin_cached(
   let final_bin = if out_bin_arg != "" { out_bin_arg } else { default_bin }
   let res : Result[String, String] = if out_bin_arg != "" {
     drv_ensure_parent_dir(world, out_bin_arg)
-    drv_link_objects(
+    match drv_link_objects(
       world,
       qbe_target,
       apple_tools,
@@ -7331,7 +7332,10 @@ fn drv_link_native_bin_cached(
       false,
       false,
       sign_id=sign_id, simd_rt=simd_rt,
-    )
+    ) {
+      Ok((p, _)) => Ok(p)
+      Err(e) => Err(e)
+    }
   } else {
     let (_, out_bname) = drv_split_dir_base(world, default_exe)
     let ukey = "nativebin:" + out_bname
@@ -8228,6 +8232,23 @@ fn drv_publish_tool_output(
   }
 }
 
+fn drv_publish_linked_obj(
+  world : World,
+  tmp : String,
+  out_bin : String,
+  shared : Bool,
+  cacheable : Bool,
+) -> Result[(String, Bool), String] {
+  if shared && !cacheable {
+    let _ = fs_remove(world, tmp)
+    return Ok(("", false))
+  }
+  match drv_publish_tool_output(world, tmp, out_bin, shared, "linker") {
+    Ok(p) => Ok((p, cacheable))
+    Err(e) => Err(e)
+  }
+}
+
 ///|
 /// Links `obj_paths` into the executable `final_bin` atomically: the linker
 /// writes `<dir>/.pion_ld.<pid>.<seq>/<basename>` (a private staging
@@ -8237,8 +8258,10 @@ fn drv_publish_tool_output(
 /// staging directory is removed on every path, so a concurrent
 /// `pionc run`/`build` never sees a half-written binary. `shared` marks a
 /// content-addressed CAS `final_bin` (see `drv_publish_tmp`); an explicit
-/// `-o` path is never `shared`. Returns the published path
-/// (`drv_linked_exe_path`).
+/// `-o` path is never `shared`. When `shared` is true and the linker reports
+/// `Ok(false)` (e.g. `elf_link_x64` fail-open fallback to `cc` or an uncached
+/// linker probe), `tmp` is dropped without publishing into `final_bin` and
+/// `Ok(("", false))` is returned. Returns `(published_path, cacheable)`.
 fn drv_link_objects(
   world : World,
   qbe_target : String,
@@ -8253,7 +8276,7 @@ fn drv_link_objects(
   shared : Bool,
   quiet : Bool,
   sign_id~ : String = "", simd_rt~ : String = "",
-) -> Result[String, String] {
+) -> Result[(String, Bool), String] {
   let out_bin = drv_linked_exe_path(qbe_target, final_bin)
   let (out_dir, out_base) = drv_split_dir_base(world, out_bin)
   let stage = drv_make_out_stage(world, out_dir)?
@@ -8272,11 +8295,21 @@ fn drv_link_objects(
     quiet,
     sign_id=sign_id, simd_rt=simd_rt,
   )
+  let mut cacheable = true
   let res : Result[String, String] = match linked {
     Err(e) => Err(e)
-    Ok(_) => drv_publish_tool_output(world, tmp, out_bin, shared, "linker")
+    Ok(ok) => {
+      cacheable = ok
+      match drv_publish_linked_obj(world, tmp, out_bin, shared, ok) {
+        Ok((p, _)) => Ok(p)
+        Err(e) => Err(e)
+      }
+    }
   }
-  drv_staged_result(res, drv_drop_out_stage(world, stage))
+  match drv_staged_result(res, drv_drop_out_stage(world, stage)) {
+    Ok(p) => Ok((p, cacheable))
+    Err(e) => Err(e)
+  }
 }
 
 ///|
@@ -8481,7 +8514,7 @@ fn drv_link_objects_to(
   let cc_ver_cache : Map[String, String] = Map()
   let eff_fast_ld = if fast_ld_flag.length() > 0 {
     fast_ld_flag
-  } else if elf_fallback_err.length() > 0 || drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt, has_cstub=drv_objs_have_cstub(obj_paths)) {
+  } else if elf_fallback_err.length() > 0 || drv_elf_link_x64_ctx_ok(world, qbe_target, sysroot, opts, simd_rt=simd_rt, has_cstub=drv_objs_have_cstub(obj_paths), rt_lib=rt_lib) {
     drv_probe_linux_fast_ld(world, cache_dir, qbe_target, sysroot, driver, opts, cc_ver_cache).0
   } else {
     ""

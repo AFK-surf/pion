@@ -358,6 +358,7 @@ test "drv_use_elf_link_x64 and link context key gating" (w : World) {
     drv_unsetenv("COMPILER_PATH")
     drv_unsetenv("LD_RUN_PATH")
     drv_unsetenv("LIBRARY_PATH")
+    drv_unsetenv("CC")
     if !drv_use_elf_link_x64(w, "amd64_sysv", "", empty, "/lib/libpionrt_simd.a", ["/tmp/a.o"], "/lib/libpionrt.a") {
       panic("expected pure Pion link to use elf_link_x64")
     }
@@ -371,26 +372,76 @@ test "drv_use_elf_link_x64 and link context key gating" (w : World) {
     if drv_use_elf_link_x64(w, "amd64_sysv", "", with_lib, "", ["/tmp/a.o"], "/lib/libpionrt.a") {
       panic("expected external lib to bypass elf_link_x64")
     }
+    if drv_use_elf_link_x64(w, "amd64_sysv", "", empty, "", ["/tmp/a.o"], "/lib/libpionrt_prof.a") ||
+    drv_use_elf_link_x64(w, "amd64_sysv", "", empty, "", ["/tmp/a.o"], "/lib/libpionrt_asan.a") ||
+    drv_use_elf_link_x64(w, "amd64_sysv", "", empty, "", ["/tmp/a.o"], "/lib/libpionrt_tsan.a") {
+      panic("expected prof/asan/tsan runtimes to bypass elf_link_x64")
+    }
+    let k_prof = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]), rt_lib="/lib/libpionrt_prof.a")
+    let k_asan = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]), rt_lib="/lib/libpionrt_asan.a")
+    let k_tsan = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]), rt_lib="/lib/libpionrt_tsan.a")
     let k_elf = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
     drv_setenv("PION_LINK_STRIP", "1")
     let k_strip = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
     drv_unsetenv("PION_LINK_STRIP")
     drv_setenv("CC", "cc")
+    if drv_use_elf_link_x64(w, "amd64_sysv", "", empty, "", ["/tmp/a.o"], "/lib/libpionrt.a") {
+      panic("expected explicit CC=cc to bypass elf_link_x64")
+    }
+    let k_env_cc = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
     let k_cstub = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]), has_cstub=true)
     drv_setenv("PION_TARGET_LIBC", "gnu.2.31")
     let k_glibc = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
     drv_setenv("PION_TARGET_LIBC", "musl")
     let k_musl = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
     drv_unsetenv("PION_TARGET_LIBC")
+    drv_unsetenv("CC")
     drv_setenv("PION_NO_ELF_LINK", "1")
     let k_cc = drv_effective_link_context_key(w, "/tmp/cas", "amd64_sysv", "", empty, Map([]))
     if drv_find_substr(k_elf, "elf_link_x64", 0) < 0 ||
     k_strip == k_elf || drv_find_substr(k_strip, "|strip:1", 0) < 0 ||
+    drv_find_substr(k_prof, "elf_link_x64", 0) >= 0 ||
+    drv_find_substr(k_asan, "elf_link_x64", 0) >= 0 ||
+    drv_find_substr(k_tsan, "elf_link_x64", 0) >= 0 ||
+    drv_find_substr(k_env_cc, "elf_link_x64", 0) >= 0 ||
     drv_find_substr(k_cstub, "elf_link_x64", 0) >= 0 ||
     drv_find_substr(k_glibc, "elf_link_x64", 0) >= 0 ||
     drv_find_substr(k_musl, "elf_link_x64", 0) >= 0 ||
     drv_find_substr(k_cc, "elf_link_x64", 0) >= 0 {
-      panic("unexpected context keys: " + k_elf + " / " + k_strip + " / " + k_cstub + " / " + k_glibc + " / " + k_musl + " / " + k_cc)
+      panic("unexpected context keys: " + k_elf + " / " + k_strip + " / " + k_env_cc + " / " + k_cstub + " / " + k_glibc + " / " + k_musl + " / " + k_cc)
     }
   })
+}
+
+///|
+test "drv_publish_linked_obj isolates uncacheable fallback from shared CAS" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let tmp_s = d + "/tmp_shared"
+  let out_s = d + "/out_shared"
+  let tmp_p = d + "/tmp_priv"
+  let out_p = d + "/out_priv"
+  let tmp_c = d + "/tmp_cached"
+  let out_c = d + "/out_cached"
+  let _ = drv_write_text_atomic(w, tmp_s, "cc-fallback")
+  let _ = drv_write_text_atomic(w, tmp_p, "cc-private")
+  let _ = drv_write_text_atomic(w, tmp_c, "elf-cached")
+  match drv_publish_linked_obj(w, tmp_s, out_s, true, false) {
+    Ok(("", false)) => ()
+    other => { drv_rm_rf(w, d); panic("expected Ok((\"\", false)) for shared uncacheable fallback") }
+  }
+  if fs_exists(w, out_s) || fs_exists(w, tmp_s) {
+    drv_rm_rf(w, d)
+    panic("shared uncacheable fallback must drop tmp and never publish out_bin")
+  }
+  match drv_publish_linked_obj(w, tmp_p, out_p, false, false) {
+    Ok((p, false)) if p == out_p => ()
+    _ => { drv_rm_rf(w, d); panic("expected private uncacheable link to publish") }
+  }
+  if !fs_exists(w, out_p) { drv_rm_rf(w, d); panic("missing private published output") }
+  match drv_publish_linked_obj(w, tmp_c, out_c, true, true) {
+    Ok((p, true)) if p == out_c => ()
+    _ => { drv_rm_rf(w, d); panic("expected shared cacheable link to publish") }
+  }
+  if !fs_exists(w, out_c) { drv_rm_rf(w, d); panic("missing shared cached output") }
+  drv_rm_rf(w, d)
 }

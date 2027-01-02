@@ -741,7 +741,7 @@ s0_pin_case() {
   UNIT_BAR="$TMP_DIR/unit_bar"
   mkdir -p "$UNIT_PIN_CAS" "$UNIT_BAR"
   mkfifo "$UNIT_BAR/ready.fifo" "$UNIT_BAR/release.fifo"
-  PION_NO_ELF_LINK=1 UNIT_CC_CAS="$UNIT_PIN_CAS" UNIT_CC_BARRIER="$UNIT_BAR" CC="$CC_BARRIER" PION_CACHE_DIR="$UNIT_PIN_CAS" \
+  UNIT_CC_CAS="$UNIT_PIN_CAS" UNIT_CC_BARRIER="$UNIT_BAR" CC="$CC_BARRIER" PION_CACHE_DIR="$UNIT_PIN_CAS" \
     "$PIONC" build --jobs 4 -o "$TMP_DIR/unit_pin_a" "$FIX_DIR/app" >"$TMP_DIR/unit_pin_a.out" 2>"$TMP_DIR/unit_pin_a.err" &
   UNIT_A_PID="$!"
   ACTIVE_FIFO_RELEASE="$UNIT_BAR/release.fifo"
@@ -1883,14 +1883,14 @@ PY
   # already-indexed bit-flipped chunk), run 6 deterministic low-quota prunes
   # asserting every prune exits 0, then release link and verify output.
   if [ -n "$SEED_QBE_WRAP" ]; then
-    PION_NO_ELF_LINK=1 PION_QBE="$SEED_QBE_WRAP" \
+    PION_QBE="$SEED_QBE_WRAP" \
     UNIT_CC_CAS="$RACE_CAS" \
     UNIT_CC_BARRIER="$RACE_BAR" \
     CC="$CC_BARRIER" \
     PION_CACHE_DIR="$RACE_CAS" \
       "$PIONC" build --jobs 4 -o "$TMP_DIR/race_healed" "$WS_DIR/app" >"$TMP_DIR/race_healed.out" 2>"$TMP_DIR/race_healed.err" &
   else
-    PION_NO_ELF_LINK=1 UNIT_CC_CAS="$RACE_CAS" \
+    UNIT_CC_CAS="$RACE_CAS" \
     UNIT_CC_BARRIER="$RACE_BAR" \
     CC="$CC_BARRIER" \
     PION_CACHE_DIR="$RACE_CAS" \
