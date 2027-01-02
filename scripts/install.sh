@@ -148,6 +148,9 @@ cp "$ROOT_DIR/runtime/pion_wasm_rt_web.mjs" "$PREFIX/share/pion/pion_wasm_rt_web
 cp "$ROOT_DIR/runtime/pion_rt.c" "$PREFIX/share/pion/runtime/pion_rt.c"
 cp "$ROOT_DIR/runtime/pion_math.c" "$PREFIX/share/pion/runtime/pion_math.c"
 cp "$ROOT_DIR/runtime/pion_budget_stub.c" "$PREFIX/share/pion/runtime/pion_budget_stub.c"
+if [ -f "$ROOT_DIR/runtime/pion_musl_x64_mem.c" ]; then
+  cp "$ROOT_DIR/runtime/pion_musl_x64_mem.c" "$PREFIX/share/pion/runtime/pion_musl_x64_mem.c"
+fi
 cp "$ROOT_DIR/runtime/pion_rt.h" "$PREFIX/share/pion/runtime/pion_rt.h"
 cp "$ROOT_DIR/runtime/pion_prof.c" "$PREFIX/share/pion/runtime/pion_prof.c"
 cp "$ROOT_DIR/runtime/pion_prof.h" "$PREFIX/share/pion/runtime/pion_prof.h"

@@ -1062,4 +1062,27 @@ PYEOF
     echo "[PASS] std/fetch over std/tls: $HOST_TARGET-gnu.2.28 builds without OpenSSL, NEEDs glibc only, https:// 200 via run-time libssl; $HOST_TARGET-musl static: http:// 200, https:// unsupported ($(( $(date +%s) - T4E0 ))s)"
     ;;
 esac
+# 4f. x86_64-linux-musl runtime-dispatched AVX2/ERMS memcpy/memmove/memset:
+#     verify exhaustive correctness (0..512 KiB, overlaps 1..256 B, alignments 0..63,
+#     SSE2/AVX2/ERMS modes) and confirm the musl archive includes pion_musl_x64_mem.o.
+if [ "$HOST_TARGET" = "amd64_sysv" ] && [ -f "$ROOT_DIR/runtime/pion_musl_x64_mem.c" ] && [ -f "$ROOT_DIR/runtime/test_musl_x64_mem.c" ]; then
+  "$ZIG" cc -target x86_64-linux-musl -std=c11 -O2 -fno-builtin -fno-unwind-tables -fno-asynchronous-unwind-tables \
+    -Wall -Wextra -Werror -c "$ROOT_DIR/runtime/pion_musl_x64_mem.c" -o "$TMP_DIR/pion_musl_x64_mem.o" ||
+    fail "compile runtime/pion_musl_x64_mem.c for x86_64-linux-musl"
+  "$ZIG" cc -target x86_64-linux-musl -std=c11 -O2 -fno-builtin -static -Wall -Wextra -Werror \
+    "$ROOT_DIR/runtime/test_musl_x64_mem.c" "$TMP_DIR/pion_musl_x64_mem.o" -o "$TMP_DIR/test_musl_x64_mem" ||
+    fail "link runtime/test_musl_x64_mem.c for x86_64-linux-musl"
+  "$TMP_DIR/test_musl_x64_mem" || fail "runtime/test_musl_x64_mem failed"
+  # Confirm pionc's cached amd64_sysv-musl runtime archive contains pion_musl_x64_mem.o.
+  MUSL_HAS_MEM=0
+  for _ar in "$PION_CACHE_DIR"/obj/pion_rt_amd64_sysv_*.a; do
+    [ -f "$_ar" ] || continue
+    if "$ZIG" ar t "$_ar" | grep -q '^pion_musl_x64_mem\.o$'; then
+      MUSL_HAS_MEM=1
+      break
+    fi
+  done
+  [ "$MUSL_HAS_MEM" -eq 1 ] || fail "cached amd64_sysv-musl libpionrt.a missing pion_musl_x64_mem.o"
+  echo "[PASS] x86_64-linux-musl AVX2/ERMS memops exhaustive test and archive membership"
+fi
 echo "[SUMMARY] cross_toolchain: all sections PASS"
