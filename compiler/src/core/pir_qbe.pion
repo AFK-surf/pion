@@ -4852,7 +4852,7 @@ fn pir_match_anchor(
 ///|
 /// Evaluates the scrutinee into a new scope, which holds its temporaries for the arms: an early
 /// `return` / `break` / `continue` in one drops them.
-fn pir_match_enter_scrutinee(pe : PirEmit, scrut : LExpr, sty : Ty, arms : Array[LArm], dest : String) -> PirScrut {
+fn pir_match_enter_scrutinee(pe : PirEmit, scrut : LExpr, sty : Ty, arms : Array[LArm], dest : String, no_anchor~ : Bool = false) -> PirScrut {
   let g = pe.g
   pir_push_rc_scope(pe)
   let scrut_temps : Array[(String, Ty)] = []
@@ -4908,7 +4908,7 @@ fn pir_match_enter_scrutinee(pe : PirEmit, scrut : LExpr, sty : Ty, arms : Array
     }
     None => ()
   }
-  let borrow_anchor = if match_binds_any { bo_match_anchor(pe, scrut, arms, dest) } else { None }
+  let borrow_anchor = if match_binds_any && !no_anchor { bo_match_anchor(pe, scrut, arms, dest) } else { None }
   let pin_scrut = match_binds_any &&
     !(borrow_anchor is None &&
       (scrut is LField(_, _, _, _) || scrut is LTupleGet(_, _, _)) &&
@@ -4931,7 +4931,7 @@ fn pir_match_hold_temps(pe : PirEmit, temps : Array[(String, Ty)]) -> Unit {
 
 ///|
 /// `body` of each arm, behind the arm's test and in a scope of its own that holds what the arm binds.
-fn pir_emit_match_arms(pe : PirEmit, s : PirScrut, sty : Ty, arms : Array[LArm], body : (LBlock) -> Unit) -> Unit {
+fn pir_emit_match_arms(pe : PirEmit, s : PirScrut, sty : Ty, arms : Array[LArm], body : (LBlock) -> Unit, move_plan~ : Option[(Bool, Ty, Ty, Array[Int])] = None) -> Unit {
   let g = pe.g
   for i, arm in arms {
     let is_last = i == arms.length() - 1
@@ -4952,7 +4952,21 @@ fn pir_emit_match_arms(pe : PirEmit, s : PirScrut, sty : Ty, arms : Array[LArm],
       }
       _ => pir_emit_pat_test(pe, arm.pat, s.reg, sty, next_lbl, binds)
     }
-    let borrowed_names = pir_match_bind_arm_vars(pe, binds, s.anchor, anchors)
+    let amode = match move_plan { Some((_, _, _, ms)) if i < ms.length() => ms[i]; _ => 0 }
+    let borrowed_names = pir_match_bind_arm_vars(pe, binds, s.anchor, anchors, move_bind=amode == 1)
+    if amode == 2 || amode == 3 {
+      match move_plan {
+        Some((is_niche, ok_ty, err_ty, _)) => {
+          let is_err = amode == 3
+          let aty = if is_err { err_ty } else { ok_ty }
+          let preg = if is_niche { s.reg } else { qbe_sret_sum_payload(g, s.reg, aty, !is_err) }
+          if preg != "0" && !g.immortal_regs.contains(preg) {
+            pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sres_arm", ty: aty, is_slot: false, reg_or_slot: preg })
+          }
+        }
+        None => ()
+      }
+    }
     let none_mark = match (arm.pat, sty) {
       (LPCtor("Option", "None", _), TOption(inner)) if s.reg != "0" && !g.immortal_regs.contains(s.reg) &&
         (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner)) && !qbe_sret_wide_reg(g, s.reg) => {
@@ -5052,6 +5066,7 @@ fn pir_match_last_arm_guaranteed(g : QbeGen, arms : Array[LArm], sty : Ty) -> Bo
 ///|
 fn pir_match_bind_arm_vars(
   pe : PirEmit, arm_binds : Array[(String, Ty, String)], single_anchor : String, bind_anchors : Array[String],
+  move_bind~ : Bool = false,
 ) -> Array[String] {
   let g = pe.g
   pir_push_rc_scope(pe)
@@ -5067,6 +5082,9 @@ fn pir_match_bind_arm_vars(
       pir_bind_var(pe, bname, bty, breg)
       pe.borrow_anchors.set(bname, banc)
       borrowed_names.push(bname)
+    } else if move_bind && arm_binds.length() == 1 && !pe.mut_vars.contains(bname) && !g.boxed_mut_vars.contains(bname) {
+      pir_bind_var(pe, bname, bty, breg)
+      pir_register_rc_local(pe, bname, bty, breg)
     } else {
       if pir_needs_rc(g, bty) {
         qbe_rc_inc(g, breg, bty)
@@ -6111,13 +6129,25 @@ fn pir_emit_stmts_seq(
             LSCall("", ty, callee, args, mut_outs, false, sp)
           s => s
         }
+        let skip_sres_plan = if i + 1 < limit {
+          qbe_is_skip_sres_pair(pe, st, stmts[i + 1], stmts, i + 2, limit, tail, mention_cache)
+        } else { None }
+        let skip_sres_out : Array[Bool] = if skip_sres_plan is Some(_) { [false] } else { [] }
+        let res_mv = if skip_sres_plan is None && st is LSMatch(_, _, _, _, _) {
+          qbe_take_res_match_plan(pe, st, stmts, i + 1, tail, mention_cache)
+        } else { None }
         let mv = qbe_let_move_plan(pe, st, stmts, i + 1, tail, mention_cache)
         let pre_unlock_drops = qbe_mutex_pre_unlock_plan(pe, st, stmts, i + 1, tail, mention_cache)
         let dm_s = lg_dom_mark(pe.lg)
         let s_if = st is LSIf(_, _, _, _, _)
         if s_if && !g.target_wasm && i > 0 { lg_dom_push_slice(pe.lg, stmts, i, 31) }
-        pir_emit_stmt(pe, st, mv=mv, pre_unlock_drops=pre_unlock_drops, keep_dom=s_if && !g.target_wasm)
+        pir_emit_stmt(pe, st, mv=mv, pre_unlock_drops=pre_unlock_drops, keep_dom=s_if && !g.target_wasm, skip_sres_out=skip_sres_out, res_mv=res_mv)
         lg_dom_trunc(pe.lg, dm_s)
+        if skip_sres_out.length() > 0 && skip_sres_out[0] {
+          if !g.block_term { pir_emit_stmt(pe, stmts[i + 1], res_mv=skip_sres_plan) }
+          i = i + 2
+          continue
+        }
         qbe_prune_moved(pe, mv)
         qbe_drop_dead_match_scrutinee(pe, st, stmts, i + 1, tail, mention_cache)
         match st {
@@ -6273,7 +6303,7 @@ fn pir_emit_block(
 }
 
 ///|
-fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_rc_inc~ : Bool = false, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None, pre_unlock_drops~ : Option[Array[String]] = None, keep_dom~ : Bool = false) -> Unit {
+fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_rc_inc~ : Bool = false, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None, pre_unlock_drops~ : Option[Array[String]] = None, keep_dom~ : Bool = false, skip_sres_out~ : Array[Bool] = [], res_mv~ : Option[(Bool, Ty, Ty, Array[Int])] = None) -> Unit {
   let g = pe.g
   if g.block_term { return }
   match s {
@@ -6690,6 +6720,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
                     Some((ok_ty, err_ty)) =>
                       if dest.length() > 0 && !sret_res_stack {
                         qval(qbe_box_sret_result(g, sret_target, spec.ret_ty), spec.ret_ty)
+                      } else if sret_res_stack && skip_sres_out.length() > 0 {
+                        skip_sres_out[0] = true
+                        qval(sret_target, spec.ret_ty)
                       } else {
                         match pir_sret_result_rc_payload(g, sret_target, ok_ty, err_ty) {
                           Some((pr, pt)) =>
@@ -6873,7 +6906,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       } else if g.target_wasm { "*" } else { qbe_alloc_shared_stack_enum_obj(g, ty) }
       let use_phi = stk_dst.length() == 0 && immut_dest && arms.length() <= 62 && (!stack_pod_enum || cur_stack_obj == "*")
       if dest.length() > 0 && !use_phi && stk_dst.length() == 0 && !stack_pod_enum { pir_ensure_dest_slot(pe, dest, ty) }
-      let sc = pir_match_enter_scrutinee(pe, scrut, sty, arms, dest)
+      let sc = pir_match_enter_scrutinee(pe, scrut, sty, arms, dest, no_anchor=res_mv is Some(_))
       // The only immutable entries are proved identity unwraps. The root
       // still owns their payload, so neither the arm nor the phi takes a +1.
       let cursor_join = use_phi && pe.borrowed_mut_vars.contains(dest)
@@ -6910,7 +6943,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         }
         qbe_emit_term2(g, "jmp ", l_end)
         any_fell = true
-      })
+      }, move_plan=res_mv)
       pir_match_finish_join(pe, any_fell, l_end, dest, ty, immut_dest, use_phi, phi_preds, phi_regs, stk_dst=stk_dst, defer_rc_inc=defer_match_inc, stack_enum_obj=cur_stack_obj)
       if any_fell && dest.length() > 0 && qbe_sret_wide_reg(g, sc.reg) {
         let dr = pe.ssa_vals.get(dest).unwrap_or("")

@@ -17036,18 +17036,32 @@ test "match_dead_scrutinee: early drop before take_imm across Result/sret/wide/t
   let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
   // Confirm `Payload` actually lowers through the wide enum sret path (`$__pion_wide_enum_rc_ptr` + `@ssp_`).
   assert_true(ssa.contains("$__pion_wide_enum_rc_ptr("), "expected $__pion_wide_enum_rc_ptr( in SSA")
-  // Positive cases: scrutinee `pion_rc_dec` appears inside `@pir_mend_` before `$pion_bytes_take_imm`.
+  // Positive cases: non-moved scrutinees drop between join and `take_imm`; direct-move `Result`
+  // unwraps transfer ownership into `data` (zero `rc_inc` before `take_imm`, dropped after);
+  // nested `Ok(WideOk::Buf(b))` drops its outer `WideOk` payload inside each `Ok` arm before join.
   for nm in [
     "pos_boxed_match", "pos_try_str", "pos_sret_int", "pos_sret_wide",
     "pos_sret_wide_ok", "pos_wide_enum_buf", "pos_named_try", "pos_tuple_match", "pos_pattern3",
   ] {
     let body = j2_extract_fn(ssa, "$pion_fn_" + nm + "(")
-    let join_lbl = if nm == "pos_pattern3" { "\n@pir_endif_" } else { "\n@pir_mend_" }
+    let join_lbl = "\n@pir_mend_"
     let mend_i = body.index_of(join_lbl)
     let take_i = body.index_of("$pion_bytes_take_imm(")
     assert_true(body.length() > 0 && mend_i >= 0 && take_i > mend_i, nm + " missing join/take_imm:\n" + body)
     let between = body.slice(mend_i, take_i)
-    assert_true(between.contains("call $pion_rc_dec("), nm + " must drop dead scrutinee before take_imm:\n" + body)
+    if nm == "pos_boxed_match" || nm == "pos_wide_enum_buf" || nm == "pos_tuple_match" {
+      assert_true(between.contains("call $pion_rc_dec("), nm + " must drop dead scrutinee before take_imm:\n" + body)
+    } else if nm == "pos_sret_wide_ok" {
+      assert_true(p58_count_substr(body.slice(0, mend_i), "call $pion_rc_dec(") == 2 &&
+        !between.contains("call $pion_rc_dec(") &&
+        body.slice(take_i, body.length()).contains("call $pion_rc_dec("),
+        nm + " must drop outer WideOk inside Ok arms before join:\n" + body)
+    } else {
+      assert_true(!body.slice(0, take_i).contains("call $pion_rc_inc(") &&
+        !between.contains("call $pion_rc_dec(") &&
+        body.slice(take_i, body.length()).contains("call $pion_rc_dec("),
+        nm + " must move payload without rc_inc and drop after take_imm:\n" + body)
+    }
   }
   assert_true(j2_extract_fn(ssa, "$pion_fn_pos_wide_enum_buf(").contains("@ssp_"), "pos_wide_enum_buf must hit @ssp_ wide enum path")
   // Negative wide enum cases: `item` borrows the wide buffer via `@ssp_`, so must NOT drop before `match item`.
@@ -18791,7 +18805,14 @@ test "pir_map_get_borrow_rc_elision_and_negative_guards" {
   assert_true(pir_t_extract_fn(ssa, "pos_vmap_push").contains("$pion_vmap_try_get_"), "vmap try_get")
   for neg in ["neg_remove", "neg_set", "neg_call", "neg_escape_assign", "neg_return", "neg_rc_push", "neg_opt_live"] {
     let b = pir_t_extract_fn(ssa, neg)
-    assert_true(b.contains("call $pion_rc_inc(") && b.contains("call $pion_rc_dec("), neg + " must keep RC:\n" + b)
+    if neg == "neg_return" {
+      let mend_i = b.index_of("@pir_mend_")
+      assert_true(b.contains("call $pion_rc_inc(") && mend_i >= 0 &&
+        !b.slice(mend_i, b.length()).contains("call $pion_rc_dec("),
+        neg + " must keep rc_inc on Some return and elide dead rc_dec(0) on None:\n" + b)
+    } else {
+      assert_true(b.contains("call $pion_rc_inc(") && b.contains("call $pion_rc_dec("), neg + " must keep RC:\n" + b)
+    }
   }
   let m : Map[String, Array[Int64]] = Map([])
   match m.get("a") {
@@ -21577,5 +21598,187 @@ test "1B: scalar mut direct slot passing and pure POD mut skips RC pin" {
   let rssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
   assert_true(rssa.contains("pion_wrap_"), "wrapper path emitted cleanly:\n")
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(emit_wasm_from_ssa(wssa).length() > 8, "wasm32 binary must emit cleanly")
+}
+
+///|
+test "pir_res_opt_unwrap_move_elides_rc" {
+  let src =
+  #|struct RcBox { num : Int, tag : String }
+  #|struct RcErr { code : Int, msg : String }
+  #|fn make_res_big(flag : Bool, n : Int) -> Result[RcBox, Int] {
+  #|  let mut acc = n
+  #|  let mut i = 0
+  #|  while i < 8 { acc = acc + i * 3; if acc % 7 == 0 { acc = acc + 1 }; i = i + 1 }
+  #|  if flag { Ok(RcBox::{ num: acc, tag: "ok" }) } else { Err(acc) }
+  #|}
+  #|fn make_rc_rc(flag : Bool, n : Int) -> Result[RcBox, RcErr] {
+  #|  let mut acc = n
+  #|  let mut i = 0
+  #|  while i < 8 { acc = acc + i * 5; if acc % 7 == 0 { acc = acc + 1 }; i = i + 1 }
+  #|  if flag { Ok(RcBox::{ num: acc, tag: "ok" }) } else { Err(RcErr::{ code: acc, msg: "er" }) }
+  #|}
+  #|fn make_opt_big(flag : Bool, n : Int) -> Option[RcBox] {
+  #|  let mut acc = n
+  #|  let mut i = 0
+  #|  while i < 8 { acc = acc + i * 3; if acc % 7 == 0 { acc = acc + 1 }; i = i + 1 }
+  #|  if flag { Some(RcBox::{ num: acc, tag: "op" }) } else { None }
+  #|}
+  #|fn make_pair_big(flag : Bool, n : Int) -> Result[(RcBox, RcBox), Int] {
+  #|  let mut acc = n
+  #|  let mut i = 0
+  #|  while i < 8 { acc = acc + i * 7; if acc % 7 == 0 { acc = acc + 1 }; i = i + 1 }
+  #|  if flag { Ok((RcBox::{ num: acc, tag: "l" }, RcBox::{ num: acc + 1, tag: "r" })) } else { Err(acc) }
+  #|}
+  #|fn consume_box(b : RcBox) -> Int { b.num }
+  #|pub fn pos_match_res_ret(flag : Bool, n : Int) -> Result[Int, Int] {
+  #|  let p = match make_res_big(flag, n) { Ok(v) => v; Err(e) => return Err(e) }
+  #|  Ok(p.num)
+  #|}
+  #|pub fn pos_match_res_fb(flag : Bool, n : Int) -> Int {
+  #|  let p = match make_res_big(flag, n) { Ok(v) => v; Err(_) => RcBox::{ num: 0, tag: "fb" } }
+  #|  p.num
+  #|}
+  #|pub fn pos_match_res_wild(flag : Bool, n : Int) -> Int {
+  #|  let p = match make_res_big(flag, n) { Ok(v) => v; _ => RcBox::{ num: 1, tag: "w" } }
+  #|  p.num
+  #|}
+  #|pub fn pos_try_res(flag : Bool, n : Int) -> Result[Int, Int] {
+  #|  let p = make_res_big(flag, n)?
+  #|  Ok(p.num)
+  #|}
+  #|pub fn pos_intervening(flag : Bool, n : Int) -> Result[Int, Int] {
+  #|  let r = make_res_big(flag, n)
+  #|  let x = n + 1
+  #|  let p = match r { Ok(v) => v; Err(e) => return Err(e + x) }
+  #|  Ok(p.num)
+  #|}
+  #|pub fn pos_rc_rc_ret(flag : Bool, n : Int) -> Result[Int, RcErr] {
+  #|  let p = match make_rc_rc(flag, n) { Ok(v) => v; Err(e) => return Err(e) }
+  #|  Ok(p.num)
+  #|}
+  #|pub fn pos_rc_rc_fb(flag : Bool, n : Int) -> Int {
+  #|  let p = match make_rc_rc(flag, n) { Ok(v) => v; Err(_) => RcBox::{ num: 0, tag: "fb" } }
+  #|  p.num
+  #|}
+  #|pub fn pos_rc_rc_wild(flag : Bool, n : Int) -> Int {
+  #|  let p = match make_rc_rc(flag, n) { Ok(v) => v; _ => RcBox::{ num: 2, tag: "w" } }
+  #|  p.num
+  #|}
+  #|pub fn pos_opt_fb(flag : Bool, n : Int) -> Int {
+  #|  let p = match make_opt_big(flag, n) { Some(v) => v; None => RcBox::{ num: 0, tag: "n" } }
+  #|  p.num
+  #|}
+  #|pub fn pos_pair_whole(flag : Bool, n : Int) -> Result[Int, Int] {
+  #|  let (a, b) = match make_pair_big(flag, n) { Ok(pair) => pair; Err(e) => return Err(e) }
+  #|  Ok(a.num + b.num)
+  #|}
+  #|pub fn pos_loop(n : Int) -> Result[Int, Int] {
+  #|  let mut s = 0
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    let p = match make_res_big(true, i) { Ok(v) => v; Err(e) => return Err(e) }
+  #|    s = s + p.num
+  #|    i = i + 1
+  #|  }
+  #|  Ok(s)
+  #|}
+  #|pub fn neg_live_after(flag : Bool, n : Int) -> Int {
+  #|  let r = make_res_big(flag, n)
+  #|  let p = match r { Ok(v) => v; Err(_) => RcBox::{ num: 0, tag: "fb" } }
+  #|  let q = match r { Ok(v) => v; Err(_) => RcBox::{ num: 1, tag: "fb2" } }
+  #|  consume_box(p) + consume_box(q)
+  #|}
+  #|pub fn neg_used_in_arm(flag : Bool, n : Int) -> Int {
+  #|  let r = make_res_big(flag, n)
+  #|  let p = match r {
+  #|    Ok(v) => {
+  #|      let k = match r { Ok(z) => z.num; Err(_) => -1 }
+  #|      if k > 0 { v } else { RcBox::{ num: 0, tag: "z" } }
+  #|    }
+  #|    Err(_) => RcBox::{ num: 0, tag: "fb" }
+  #|  }
+  #|  consume_box(p)
+  #|}
+  #|pub fn neg_destruct(flag : Bool, n : Int) -> Result[Int, Int] {
+  #|  let (a, b) = match make_pair_big(flag, n) { Ok((x, y)) => (x, y); Err(e) => return Err(e) }
+  #|  Ok(a.num + b.num)
+  #|}
+  #|pub fn neg_whole_bind(flag : Bool, n : Int) -> Int {
+  #|  let r = make_res_big(flag, n)
+  #|  let p = match r { Ok(v) => v; other => match other { Err(_) => RcBox::{ num: 3, tag: "o" }; Ok(z) => z } }
+  #|  consume_box(p)
+  #|}
+  let cr = check_source_files_full("res_mv_rc", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let dssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  for pair in [
+    ("$pion_fn_pos_match_res_ret(", 0, 1, false),
+    ("$pion_fn_pos_match_res_fb(", 0, 1, false),
+    ("$pion_fn_pos_match_res_wild(", 0, 1, false),
+    ("$pion_fn_pos_try_res(", 0, 1, false),
+    ("$pion_fn_pos_intervening(", 0, 1, true),
+    ("$pion_fn_pos_rc_rc_ret(", 0, 1, false),
+    ("$pion_fn_pos_rc_rc_fb(", 0, 2, false),
+    ("$pion_fn_pos_rc_rc_wild(", 0, 2, false),
+    ("$pion_fn_pos_opt_fb(", 0, 1, false),
+    ("$pion_fn_pos_pair_whole(", 0, 1, false),
+    ("$pion_fn_pos_loop(", 0, 1, false),
+  ] {
+    let b = pir_test_extract_fn_ssa(dssa, pair.0)
+    assert_true(
+      b.length() > 0 &&
+      borrow_oi_test_count(b, "call $pion_rc_inc(") == pair.1 &&
+      borrow_oi_test_count(b, "call $pion_rc_inc_mask(") == 0 &&
+      borrow_oi_test_count(b, "call $pion_rc_dec(") == pair.2 &&
+      (pair.3 || !b.contains(" =l sub 0, ")),
+      pair.0 + " unexpected RC ops:\n" + b,
+    )
+  }
+  // Negative cases must preserve rc_inc on live / referenced / destructured / whole-bound scrutinees.
+  for nm in ["$pion_fn_neg_live_after(", "$pion_fn_neg_used_in_arm(", "$pion_fn_neg_destruct(", "$pion_fn_neg_whole_bind("] {
+    let b = pir_test_extract_fn_ssa(dssa, nm)
+    assert_true(b.length() > 0 && b.contains("call $pion_rc_inc("), nm + " must keep rc_inc:\n" + b)
+  }
+  // Direct guard matrix on qbe_res_match_scrut_ok / qbe_res_match_arm_modes.
+  let g = qbe_new(cr.tc, false, false)
+  let rty = TResult(TString, TInt)
+  let ok_arms = [
+    LArm::{ pat: LPCtor("Result", "Ok", [LPVar("v", TString)]), body: LBlock::{ stmts: [], tail: Some(LVar("v", TString)) } },
+    LArm::{ pat: LPCtor("Result", "Err", [LPWild]), body: LBlock::{ stmts: [], tail: Some(LLit("string", "x", TString)) } },
+  ]
+  let mk_pe = fn() -> PirEmit {
+    let lf = LFnDef::{
+      key: "fn:res_mv_rc::guard", pkg: "res_mv_rc", params: [], ret_ty: TString,
+      body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), has_debug_assert: false, async_temps: None,
+    }
+    pir_new_emit(g, pir_lg_new(g.tc, false), lf, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  }
+  assert_true(qbe_res_match_scrut_ok(mk_pe(), "r", rty, ok_arms, "d", [], 0, None, []), "clean dead scrutinee must pass")
+  let pe_mut = mk_pe(); pe_mut.mut_vars.set("r", true)
+  assert_true(!qbe_res_match_scrut_ok(pe_mut, "r", rty, ok_arms, "d", [], 0, None, []), "mut scrutinee must reject")
+  let pe_mp = mk_pe(); pe_mp.mut_param_set.set("r", true)
+  assert_true(!qbe_res_match_scrut_ok(pe_mp, "r", rty, ok_arms, "d", [], 0, None, []), "mut_param scrutinee must reject")
+  let pe_bmv = mk_pe(); pe_bmv.borrowed_mut_vars.set("r", true)
+  assert_true(!qbe_res_match_scrut_ok(pe_bmv, "r", rty, ok_arms, "d", [], 0, None, []), "borrowed_mut scrutinee must reject")
+  let pe_bmd = mk_pe(); pe_bmd.borrowed_mut_vars.set("d", true)
+  assert_true(!qbe_res_match_scrut_ok(pe_bmd, "r", rty, ok_arms, "d", [], 0, None, []), "borrowed_mut dest must reject")
+  let pe_pin = mk_pe(); pe_pin.pinned_borrow_anchors.set("r", true)
+  assert_true(!qbe_res_match_scrut_ok(pe_pin, "r", rty, ok_arms, "d", [], 0, None, []), "pinned scrutinee must reject")
+  let pe_ba = mk_pe(); pe_ba.borrow_anchors.set("x", "r")
+  assert_true(!qbe_res_match_scrut_ok(pe_ba, "r", rty, ok_arms, "d", [], 0, None, []), "anchored scrutinee must reject")
+  let pe_ss = mk_pe(); pe_ss.str_spans.set("r", PirStrSpan::{ owner_reg: "%p0", lo_reg: "0", hi_reg: "%p1", ptr_reg: "%p0", len_reg: "%p1" })
+  assert_true(!qbe_res_match_scrut_ok(pe_ss, "r", rty, ok_arms, "d", [], 0, None, []), "str_span scrutinee must reject")
+  assert_true(!qbe_res_match_scrut_ok(mk_pe(), "r", rty, ok_arms, "r", [], 0, None, []), "sv == dest must reject")
+  let pe_bm = mk_pe(); pe_bm.mut_vars.set("v", true)
+  assert_true(qbe_res_match_arm_modes(pe_bm, rty, ok_arms) is None, "mut arm binding must reject")
+  let pe_bx = mk_pe(); pe_bx.g.boxed_mut_vars.set("v", true)
+  assert_true(qbe_res_match_arm_modes(pe_bx, rty, ok_arms) is None, "boxed mut arm binding must reject")
+  // Wasm32 parity: zero rc_inc and zero mask, valid wasm output.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  for nm in ["$pion_fn_pos_match_res_ret(", "$pion_fn_pos_rc_rc_ret(", "$pion_fn_pos_opt_fb("] {
+    let b = pir_test_extract_fn_ssa(wssa, nm)
+    assert_true(b.length() > 0 && !b.contains("call $pion_rc_inc(") && !b.contains(" =l sub 0, "), "wasm32 " + nm + ":\n" + b)
+  }
   assert_true(emit_wasm_from_ssa(wssa).length() > 8, "wasm32 binary must emit cleanly")
 }
