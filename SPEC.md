@@ -1342,6 +1342,8 @@ bench "bench name" {
         The closure literal of `spawn(s, fn() { ... })` may use `s` itself (named by an identifier, and no other `Scope`), because `scope` waits for that task, so `s` stays valid while it runs.
       - in `async` code, a parameter, result or callback value that holds one, and a local that does at a `.await` (§3.8).
   - `Channel::new(cap)`, `ch.send(v)`, `ch.recv() -> Option[T]`, `ch.close()`
+    - `Channel::new(cap)` is bounded with backpressure for `cap >= 1`, and **unbounded** (capacity `INT64_MAX`) for `cap <= 0`.
+      `Channel::new(0)` is **not** a Go-style synchronous unbuffered rendezvous channel; pass `Channel::new(1)` for single-slot handoff or backpressure.
     - Without an element type from context, `Channel::new(cap)` defaults to `Channel[Int]`.
       The type checker decides it at the first `send`, `try_send`, `recv`, `try_recv` or `recv_timeout`, unless a use at a known type came before (a `Channel[String]` parameter, or `try_drain` into an `Array[String]`).
       From then on a use at another type is an error.

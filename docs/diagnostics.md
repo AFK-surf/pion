@@ -494,6 +494,7 @@ A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` 
 Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a callback of `with_lock` / `update` / `replace_with` that lets a `!Send` part of the guarded payload out, or puts a `!Send` value in that something outside still holds. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
 
 - For a computed `spawn` target, pass a named function or a closure whose captures the compiler can check.
+- For a plain function-type parameter `f : (...) -> R` used once inside `spawn`, mark it `move f` so callers must pass a named function or a closure capturing only `Send` values.
 - For `Mutex::new`, `set` or `unlock(v)`, construct the payload at the call site or use `move` on a uniquely owned local.
   Create an independent payload when the original thread still needs a mutable copy.
 - When the message ends in "`x` may be reachable elsewhere: ...", the rest names the call after which `x` is no longer known to have one owner, and why (`SPEC.md` §1, unique ownership after a call):
