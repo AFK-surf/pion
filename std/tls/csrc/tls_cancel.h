@@ -42,7 +42,7 @@ void pion_tls_cancel_signal(int64_t token) {
 }
 
 #ifdef __APPLE__
-static int tls_cancel_pending(TlsCancel *c) {
+static inline int tls_cancel_pending(TlsCancel *c) {
   if (!c) return 1;
   CANCEL_LOCK();
   int cancelled = c->cancelled;
