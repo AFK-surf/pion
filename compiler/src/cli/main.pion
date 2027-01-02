@@ -1120,6 +1120,21 @@ fn drv_find_pion_budget_stub_c(world : World, rt_c : String) -> (String, String)
 }
 
 ///|
+/// `pion_musl_x64_mem.c` beside `rt_c` (runtime-dispatched AVX2/ERMS
+/// `memcpy`/`memmove`/`memset` archived into static `x86_64-linux-musl`
+/// `libpionrt.a` only) and its SHA-256, or `("", "")`.
+fn drv_find_pion_musl_x64_mem_c(world : World, rt_c : String) -> (String, String) {
+  let mem_c = drv_join_path(drv_file_dir(world, rt_c), "pion_musl_x64_mem.c")
+  if !fs_exists(world, mem_c) {
+    return ("", "")
+  }
+  match fs_read(world, mem_c) {
+    Ok(t) => (mem_c, sha256_hex(t))
+    Err(_) => ("", "")
+  }
+}
+
+///|
 /// The standard library root `{ std = true }` dependencies resolve in, searched
 /// in the same order as `drv_find_pion_rt_c`: `$PION_SRC/std` (a source
 /// checkout), `<exe>/../share/pion/std` (an installed prefix or release
@@ -1376,6 +1391,12 @@ fn drv_ensure_cross_rt_lib(
   let (rt_base_fl, rt_probe_fl) = drv_rt_target_cflags(qbe_target)
   let (math_c, math_hash) = drv_find_pion_math_c(world, rt_c)
   let (budget_c, budget_hash) = drv_find_pion_budget_stub_c(world, rt_c)
+  let is_musl_x64 = qbe_target == "amd64_sysv" && drv_target_libc(world, qbe_target) == "musl"
+  let (musl_mem_c, musl_mem_hash) = if is_musl_x64 {
+    drv_find_pion_musl_x64_mem_c(world, rt_c)
+  } else {
+    ("", "")
+  }
   let ar = drv_resolve_ar_tool(world, qbe_target)
   let ver_cache : Map[String, String] = Map()
   let key = sha256_hex(
@@ -1404,7 +1425,8 @@ fn drv_ensure_cross_rt_lib(
     "|" +
     math_hash +
     "|" +
-    budget_hash,
+    budget_hash +
+    (if musl_mem_hash.length() > 0 { "|" + musl_mem_hash } else { "" }),
   )
   let cas_key = "pion_rt_" + qbe_target + "_" + key
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
@@ -1424,7 +1446,7 @@ fn drv_ensure_cross_rt_lib(
   let ar_tmp = drv_tmp_path(ar_path, stamp)
   let rt_flags = drv_rt_resolve_cflags(world, qbe_target, cc_head, tflags, tmp_dir)
   // The same flags for all members (`-ffp-contract=off -g0` included).
-  let compile_one = fn(src : String, dst : String, extra_def : String) -> Int {
+  let compile_one = fn(src : String, dst : String, extra_flags : Array[String]) -> Int {
     let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
     let mut fi = 0
     while fi < tflags.length() {
@@ -1436,8 +1458,10 @@ fn drv_ensure_cross_rt_lib(
       argv.push(rt_flags[fi])
       fi = fi + 1
     }
-    if extra_def.length() > 0 {
-      argv.push(extra_def)
+    fi = 0
+    while fi < extra_flags.length() {
+      argv.push(extra_flags[fi])
+      fi = fi + 1
     }
     if drv_target_is_windows(qbe_target) && drv_is_zig_cc(world, cc_bin) {
       let (_, obj_name) = drv_split_dir_base(world, dst)
@@ -1451,19 +1475,24 @@ fn drv_ensure_cross_rt_lib(
     drv_exec_quiet(world, argv, quiet)
   }
   let objs = [obj_tmp, io_obj_tmp]
-  let mut rc = compile_one(rt_c, obj_tmp, "-DPION_RT_CORE_ONLY")
+  let mut rc = compile_one(rt_c, obj_tmp, ["-DPION_RT_CORE_ONLY"])
   if rc == 0 {
-    rc = compile_one(rt_c, io_obj_tmp, "-DPION_RT_IO_ONLY")
+    rc = compile_one(rt_c, io_obj_tmp, ["-DPION_RT_IO_ONLY"])
   }
   if rc == 0 && math_c.length() > 0 {
     let math_obj = tmp_dir + "/pion_math.o"
-    rc = compile_one(math_c, math_obj, "")
+    rc = compile_one(math_c, math_obj, [])
     objs.push(math_obj)
   }
   if rc == 0 && budget_c.length() > 0 {
     let budget_obj = tmp_dir + "/pion_budget_stub.o"
-    rc = compile_one(budget_c, budget_obj, "")
+    rc = compile_one(budget_c, budget_obj, [])
     objs.push(budget_obj)
+  }
+  if rc == 0 && musl_mem_c.length() > 0 {
+    let musl_mem_obj = tmp_dir + "/pion_musl_x64_mem.o"
+    rc = compile_one(musl_mem_c, musl_mem_obj, ["-O2", "-fno-builtin"])
+    objs.push(musl_mem_obj)
   }
   if rc != 0 {
     // No usable cross compiler: fall back, but only after a clean stage.

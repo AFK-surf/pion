@@ -117,6 +117,9 @@ cp "$WASM_WEB_RT" "$STAGE/share/pion/pion_wasm_rt_web.mjs"
 cp "$RT_C" "$STAGE/share/pion/runtime/pion_rt.c"
 cp "$MATH_C" "$STAGE/share/pion/runtime/pion_math.c"
 cp "$BUDGET_C" "$STAGE/share/pion/runtime/pion_budget_stub.c"
+if [ -f "$ROOT_DIR/runtime/pion_musl_x64_mem.c" ]; then
+  cp "$ROOT_DIR/runtime/pion_musl_x64_mem.c" "$STAGE/share/pion/runtime/pion_musl_x64_mem.c"
+fi
 cp "$RT_H" "$STAGE/share/pion/runtime/pion_rt.h"
 cp "$PROF_C" "$STAGE/share/pion/runtime/pion_prof.c"
 cp "$PROF_H" "$STAGE/share/pion/runtime/pion_prof.h"

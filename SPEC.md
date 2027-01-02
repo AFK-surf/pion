@@ -5942,6 +5942,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Windows targets compiled via Zig pass `-Xclang -object-file-name=<member>` so COFF `.debug$S` `S_OBJNAME` records the archive member basename instead of Zig's temporary source-path hash.
   iOS, Android and OpenHarmony keep `-std=c11 -O2 -ffp-contract=off -g0 -fPIC -fno-asynchronous-unwind-tables`.
   The `pion-rt-cross-v10` key hashes the archiver identity and invocation mode, target, C driver argv prefix and toolchain identity (§6), target C flags, canonical flags, probe flags (including early probes), `PION_RT_EXTRA_CFLAGS` and the hashes of `pion_rt.c`, `pion_rt.h`, `pion_math.c` and `pion_budget_stub.c` (archived as members `pion_rt.o`, `pion_io.o`, `pion_math.o` and `pion_budget_stub.o`, built with the same flags).
+  On `amd64_sysv-musl`, the key also hashes `pion_musl_x64_mem.c` and archives `pion_musl_x64_mem.o` compiled with `-O2 -fno-builtin`.
   The archiver identity includes its resolved and canonical paths.
   Native Zig, GNU and LLVM archiver modes use the version fingerprint (`zig version` or `--version`, falling back to size and mtime).
   Native Apple archivers and unrecognized native tools on Darwin use size and mtime directly because Apple `ar` prints usage on `--version`.

@@ -733,6 +733,16 @@ MATH_OBJ="$WORK_DIR/pion_math.o"
 # Cold stub for `pion_rt_budget_counters`, linked only by programs that call it
 # (`+0 B` in `hello` and all other callers). `libpionrt_prof.a` replaces it via `pion_prof.c`.
 BUDGET_OBJ="$WORK_DIR/pion_budget_stub.o"
+# Runtime-dispatched AVX2/ERMS memcpy/memmove/memset for static x86_64-linux-musl
+# only (+0 B on glibc Linux, macOS, Linux ARM64, and Windows).
+BUILD_MUSL_X64_MEM=0
+MUSL_MEM_OBJ=""
+if [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "x86_64" ] || [ "$UNAME_M" = "amd64" ]; } && [ -f "$RT_DIR/pion_musl_x64_mem.c" ]; then
+  if printf '#include <limits.h>\n#if defined(__x86_64__) && defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__OHOS__)\nint ok;\n#else\n#error not musl x64\n#endif\n' | "$CC" -E -x c - >/dev/null 2>&1; then
+    BUILD_MUSL_X64_MEM=1
+    MUSL_MEM_OBJ="$WORK_DIR/pion_musl_x64_mem.o"
+  fi
+fi
 # SHA-256 of stdin as 64 lowercase hex ("" without a hashing tool).
 pion_sha256_stdin() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -780,6 +790,9 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_SRC_ID=""
   if [ -z "$PION_RT_EXTRA_CFLAGS" ]; then
     _cli_srcs="pion_rt.h pion_prof.h pion_rt.c pion_math.c pion_budget_stub.c pion_cli.c"
+    if [ "$BUILD_MUSL_X64_MEM" -eq 1 ]; then
+      _cli_srcs="$_cli_srcs pion_musl_x64_mem.c"
+    fi
     if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
       _cli_srcs="$_cli_srcs pion_simd.c"
       for _simd_member in $SIMD_MEMBERS; do
@@ -905,6 +918,10 @@ compile_unit_src pion_io pion_rt $RT_FLAGS -DPION_RT_IO_ONLY $PION_RT_EXTRA_CFLA
 compile_unit pion_math $RT_FLAGS $PION_RT_EXTRA_CFLAGS
 # shellcheck disable=SC2086
 compile_unit pion_budget_stub $RT_FLAGS $PION_RT_EXTRA_CFLAGS
+if [ "$BUILD_MUSL_X64_MEM" -eq 1 ]; then
+  # shellcheck disable=SC2086
+  compile_unit pion_musl_x64_mem $RT_FLAGS -O2 -fno-builtin $PION_RT_EXTRA_CFLAGS
+fi
 if [ "$BUILD_CLI" -eq 1 ]; then
   # shellcheck disable=SC2086
   case "$UNAME_S" in
@@ -944,21 +961,32 @@ done
 [ "$compile_failed" -eq 0 ] || exit 1
 
 STEP="archiving libpionrt.a"
-for _rt_member in "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"; do
+set -- "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"
+if [ "$BUILD_MUSL_X64_MEM" -eq 1 ]; then
+  set -- "$@" "$MUSL_MEM_OBJ"
+fi
+for _rt_member in "$@"; do
   if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
     strip -x "$_rt_member"
   elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
-    strip --strip-unneeded "$_rt_member"
+    if [ "$_rt_member" = "$MUSL_MEM_OBJ" ]; then
+      strip --strip-unneeded \
+        -K pion_musl_memset_avx2 -K pion_musl_copy_fwd_avx2 \
+        -K pion_musl_memmove_bwd_avx2 \
+        "$_rt_member"
+    else
+      strip --strip-unneeded "$_rt_member"
+    fi
   fi
 done
 # Normalize archive member permissions inside private 0700 WORK_DIR so Darwin `ar`
 # headers are deterministic regardless of the caller's umask, while output files
 # still respect the caller's umask.
-chmod 0644 "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"
+chmod 0644 "$@"
 
 RT_LIB_TMP="${RT_LIB}.rt.tmp.$$"
 rm -f "$RT_LIB_TMP"
-pion_ar "$RT_LIB_TMP" "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"
+pion_ar "$RT_LIB_TMP" "$@"
 
 LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
 # The archive size is printed, not gated: its section headers, symbol table and
@@ -966,10 +994,17 @@ LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
 # below (the runtime's code + read-only data: all three members) and by the `hello` row.
 echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
 if [ "$SIZE_GATE" -eq 1 ]; then
-  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" || {
-    rm -f "$RT_LIB_TMP"
-    exit 1
-  }
+  if [ "$BUILD_MUSL_X64_MEM" -eq 1 ]; then
+    CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$MUSL_MEM_OBJ" || {
+      rm -f "$RT_LIB_TMP"
+      exit 1
+    }
+  else
+    CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" || {
+      rm -f "$RT_LIB_TMP"
+      exit 1
+    }
+  fi
 fi
 
 STEP="archiving the CLI and SIMD libraries"
@@ -1019,6 +1054,9 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
   rm -f "$CLI_LIB_TMP"
   set -- "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ" "$CLI_OBJ"
+  if [ "$BUILD_MUSL_X64_MEM" -eq 1 ]; then
+    set -- "$@" "$MUSL_MEM_OBJ"
+  fi
   if [ -f "$WORK_DIR/pion_cli_link_id.o" ]; then
     set -- "$@" "$WORK_DIR/pion_cli_link_id.o"
   fi
