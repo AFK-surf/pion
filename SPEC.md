@@ -5345,7 +5345,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   When `check`, `build`, `run`, `test`, `fmt`,
   or `doc` is invoked without a path argument and the current directory contains `pion.toml` or `src/`,
   the target defaults to `"."`. `pionc --help` / `-h` / `help` prints full usage to stdout and exits `0`;
-  `pionc --version` / `-V` / `version` prints `pionc 0.4.11 (<host_target>, abi <abi_rev>, self-hosted) git_rev=... compiler_id=... qbe_src_id=...` (or `{"version":"0.4.11","target":"...","abi_rev":"...","git_rev":"...","compiler_id":"...","qbe_src_id":"..."}` with `--json`, where `abi_rev` comes from `pion_compiler_abi_rev()`).
+  `pionc --version` / `-V` / `version` prints `pionc 0.4.12 (<host_target>, abi <abi_rev>, self-hosted) git_rev=... compiler_id=... qbe_src_id=...` (or `{"version":"0.4.12","target":"...","abi_rev":"...","git_rev":"...","compiler_id":"...","qbe_src_id":"..."}` with `--json`, where `abi_rev` comes from `pion_compiler_abi_rev()`).
   `git_rev` defaults to the empty string so unrelated commits leave the compiler image and its `host_fp` cache entries unchanged.
   `.github/workflows/release.yml` passes `PION_EMBED_GIT_REV=1` to `scripts/build-release.sh` to embed a clean checkout's full lowercase Git HEAD (40 or 64 hexadecimal digits).
   For a manual release, run `PION_EMBED_GIT_REV=1 sh scripts/build-release.sh`.
