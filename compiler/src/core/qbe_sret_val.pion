@@ -3279,3 +3279,167 @@ fn qbe_drop_dead_match_scrutinee(
   while m >= 0 { keep.push(keep_rev[m]); m = m - 1 }
   pe.rc_scopes[d] = keep
 }
+
+///|
+/// Shared eligibility check for transferring ownership out of a dead `Result` / `Option`
+/// match scrutinee `sv` directly into its arms (eliminates `rc_inc` + `rc_dec` and mask).
+fn qbe_res_match_scrut_ok(
+  pe : PirEmit, sv : String, sty : Ty, arms : Array[LArm], dest : String,
+  stmts : Array[LStmt], next_i : Int, tail : Option[LExpr], mc : Array[Map[String, Int]],
+) -> Bool {
+  if sv.length() == 0 || sv == dest ||
+    pe.mut_vars.contains(sv) || pe.mut_param_set.contains(sv) || pe.g.boxed_mut_vars.contains(sv) ||
+    pe.borrowed_mut_vars.contains(sv) || (dest.length() > 0 && pe.borrowed_mut_vars.contains(dest)) ||
+    pir_is_pinned_owner(pe, sv) || pe.ephemeral_borrows.contains(sv) || pe.str_spans.contains(sv) ||
+    pir_block_last_mention_cached(stmts, next_i, tail, sv, mc) >= 0 {
+    return false
+  }
+  if pe.borrow_anchors.length() > 0 {
+    for k in pe.borrow_anchors.keys() {
+      if pe.borrow_anchors.get(k).unwrap_or("") == sv { return false }
+    }
+  }
+  if lg_uses_handles(pe.lg) && lg_ty_holds_strong(pe.lg, l_gq_ty(pe.g.tc.pkg_name, subst_ty(sty, pe.g.cur_type_subst))) {
+    return false
+  }
+  for arm in arms {
+    if pir_block_mentions_from(arm.body.stmts, 0, arm.body.tail, sv) { return false }
+  }
+  true
+}
+
+///|
+/// Per-arm ownership mode for moving out of a dead `Result` / `Option`:
+/// `0` = no-op, `1` = move single `LPVar` binding (skip `rc_inc`),
+/// `2` = drop `Ok` payload in arm scope, `3` = drop `Err`/`Some` payload in arm scope.
+fn qbe_res_match_arm_modes(pe : PirEmit, sty : Ty, arms : Array[LArm]) -> Option[(Bool, Ty, Ty, Array[Int])] {
+  let g = pe.g
+  let msty = subst_ty(sty, g.cur_type_subst)
+  let (is_niche, ok_ty, err_ty) = match msty {
+    TOption(inner) if qbe_is_niche_opt_inner(g, inner) && pir_needs_rc(g, inner) => (true, TUnit, inner)
+    TResult(_, _) | TOption(_) if qbe_sret_wide_payload_words(g, msty) == 0 && qbe_sret_wide_enum_info(g, msty) is None =>
+      match qbe_sret_result_tys(g, msty) {
+        Some((o, e)) if pir_needs_rc(g, o) || pir_needs_rc(g, e) => (false, o, e)
+        _ => return None
+      }
+    _ => return None
+  }
+  if (pir_needs_rc(g, ok_ty) && qbe_abi_ty(ok_ty) != "l") || (pir_needs_rc(g, err_ty) && qbe_abi_ty(err_ty) != "l") {
+    return None
+  }
+  let modes : Array[Int] = []
+  let mut moved_any = false
+  let mut first_whole = -1
+  let expect_ek = if msty is TResult(_, _) { "Result" } else { "Option" }
+  for i, arm in arms {
+    let mode = match arm.pat {
+      LPCtor(ek, vn, subs) if ek == expect_ek &&
+        ((ek == "Result" && (vn == "Ok" || vn == "Err") && subs.length() == 1) ||
+          (ek == "Option" && ((vn == "None" && subs.length() == 0) || (vn == "Some" && subs.length() == 1)))) => {
+        let is_err = vn == "Err" || vn == "Some"
+        if i == 0 && (subs.length() == 0 || pir_pat_is_irrefutable(subs[0])) {
+          first_whole = if is_err { 1 } else { 0 }
+        }
+        let aty = if is_err { err_ty } else { ok_ty }
+        if !pir_needs_rc(g, aty) {
+          0
+        } else if subs.length() == 1 {
+          match subs[0] {
+            LPVar(vn2, vty) if ty_compat_eq(subst_ty(vty, g.cur_type_subst), aty) &&
+              !pe.mut_vars.contains(vn2) && !g.boxed_mut_vars.contains(vn2) => {
+              moved_any = true
+              1
+            }
+            _ => if is_err { 3 } else { 2 }
+          }
+        } else {
+          if is_err { 3 } else { 2 }
+        }
+      }
+      LPWild if i == arms.length() - 1 && arms.length() == 2 && first_whole >= 0 => {
+        let is_err = first_whole == 0
+        let aty = if is_err { err_ty } else { ok_ty }
+        if !pir_needs_rc(g, aty) { 0 } else if is_err { 3 } else { 2 }
+      }
+      _ => return None
+    }
+    modes.push(mode)
+  }
+  if moved_any { Some((is_niche, ok_ty, err_ty, modes)) } else { None }
+}
+
+///|
+fn qbe_is_skip_sres_pair(
+  pe : PirEmit, call_s : LStmt, match_s : LStmt, stmts : Array[LStmt],
+  after_i : Int, limit : Int, tail : Option[LExpr], mc : Array[Map[String, Int]],
+) -> Option[(Bool, Ty, Ty, Array[Int])] {
+  let g = pe.g
+  if pe.rc_scopes.length() == 0 || (g.inline_ret_lbl.length() == 0 && (l_ret_pair_at(stmts, after_i - 1, limit) is Some(_))) {
+    return None
+  }
+  match (call_s, match_s) {
+    (LSCall(sv, cty, CItem(key, _, _), _, _, false, _), LSMatch(LVar(sv2, _), sty, arms, dest, _)) if sv.length() > 0 &&
+      sv2 == sv && !starts_with_str(key, "ext:") && pe.noescape_local_aggs.contains(sv) &&
+      !pe.mut_vars.contains(sv) && !g.boxed_mut_vars.contains(sv) => {
+      let mcty = subst_ty(cty, g.cur_type_subst)
+      if !ty_compat_eq(mcty, subst_ty(sty, g.cur_type_subst)) ||
+        qbe_sret_wide_payload_words(g, mcty) > 0 ||
+        qbe_sret_result_tys(g, mcty) is None ||
+        !qbe_res_match_scrut_ok(pe, sv, sty, arms, dest, stmts, after_i, tail, mc) {
+        return None
+      }
+      match qbe_res_match_arm_modes(pe, sty, arms) {
+        Some((false, ok_ty, err_ty, modes)) => Some((false, ok_ty, err_ty, modes))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// Claims ownership of a dead `Result`/`Option` scrutinee (`__sres:sv` or niche `Option` `sv`)
+/// from the innermost RC scope so each arm owns or drops its active payload directly.
+fn qbe_take_res_match_plan(
+  pe : PirEmit, match_s : LStmt, stmts : Array[LStmt], next_i : Int,
+  tail : Option[LExpr], mc : Array[Map[String, Int]],
+) -> Option[(Bool, Ty, Ty, Array[Int])] {
+  let d = pe.rc_scopes.length() - 1
+  if d < 0 || pe.rc_scopes[d].length() == 0 { return None }
+  let (sv, sty, arms, dest) = match match_s {
+    LSMatch(LVar(sv, _), sty, arms, dest, _) => (sv, sty, arms, dest)
+    _ => return None
+  }
+  let sv_reg = pe.ssa_vals.get(sv).unwrap_or("")
+  if sv_reg.length() == 0 || qbe_sret_wide_reg(pe.g, sv_reg) ||
+    !qbe_res_match_scrut_ok(pe, sv, sty, arms, dest, stmts, next_i, tail, mc) {
+    return None
+  }
+  let plan = qbe_res_match_arm_modes(pe, sty, arms)?
+  let is_niche = plan.0
+  let sres_name = "__sres:" + sv
+  let sc = pe.rc_scopes[d]
+  let mut hit = -1
+  let mut i = 0
+  while i < sc.length() {
+    let rv = sc[i]
+    if qbe_rc_var_matches_scrut(pe, rv, sv, sres_name) {
+      let kind_ok = if is_niche { rv.name == sv && !rv.is_slot } else { rv.name == sres_name }
+      if !kind_ok || hit >= 0 ||
+        (lg_uses_handles(pe.lg) && lg_ty_holds_strong(pe.lg, l_gq_ty(pe.g.tc.pkg_name, subst_ty(rv.ty, pe.g.cur_type_subst)))) {
+        return None
+      }
+      hit = i
+    }
+    i = i + 1
+  }
+  if hit < 0 { return None }
+  let keep : Array[PirRcVar] = []
+  i = 0
+  while i < sc.length() {
+    if i != hit { keep.push(sc[i]) }
+    i = i + 1
+  }
+  pe.rc_scopes[d] = keep
+  Some(plan)
+}
