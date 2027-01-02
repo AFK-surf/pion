@@ -231,6 +231,8 @@ int amd64_gpcopy(Ins *);
 Ins *amd64_lastcopy(Ins *, Ins *, Ins *);
 int amd64_moveback(Ins *, Ins *, Ins *);
 Ins *amd64_rcstub(Fn *, Ins *, Ins *, Ins *, char *);
+int amd64_flags_dead_before(Ins *, int);
+int amd64_winabi_uses_xmm15(Fn *);
 
 /* Does the SysV function keep %rbp as its frame pointer? emit.c and
  * elf.c must agree byte for byte. Besides a leaf, a function whose

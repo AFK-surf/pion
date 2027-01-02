@@ -745,10 +745,9 @@ emitins(Ins i, E *e)
 	}
 }
 
-/* Intrablock arithmetic-FLAGS liveness matching amd64/elf.c and
- * tests/lean/proofs/QbeX86ZeroLea.lean. */
-static int
-flags_dead_before(Ins *i, int after)
+/* Intrablock arithmetic-FLAGS liveness matching tests/lean/proofs/QbeX86ZeroLea.lean. */
+int
+amd64_flags_dead_before(Ins *i, int after)
 {
 	switch (i->op) {
 	case Ocall: case Oxcmp: case Oxtest:
@@ -957,7 +956,7 @@ emitblk(Blk *b, E *e, Ins *skip, Ins *mov64, int rcstubs, char *tailstub)
 	dead[b->nins] = (b->jmp.type == Jret0 || b->jmp.type == Jhlt
 		|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl);
 	for (n = b->nins; n > 0; n--)
-		dead[n-1] = flags_dead_before(&b->ins[n-1], dead[n]);
+		dead[n-1] = amd64_flags_dead_before(&b->ins[n-1], dead[n]);
 	uint32_t w32 = 0;
 	rccall = 0;
 	tailstub[0] = 0;
@@ -1102,18 +1101,81 @@ sysv_epilogue(E *e)
 			e->fsz);
 }
 
-void
-amd64_sysv_emitfn(Fn *fn, FILE *f)
+static void winabi_epilogue(Fn *, E *);
+
+static void
+emit_blk_jmp(Blk *b, Fn *fn, int id0, int is_win, E *e, Ins *mov64, int *lbl, Ins **carry)
 {
 	static char *ctoa[][2] = {
 	#define X(c, s, n) [c] = {s, n},
 		CMP(X)
 	#undef X
 	};
+	FILE *f = e->f;
+	Blk *s;
+	int c, n;
+
+	switch (b->jmp.type) {
+	case Jhlt:
+		fprintf(f, "\tud2\n");
+		break;
+	case Jret0:
+		if (is_win)
+			winabi_epilogue(fn, e);
+		else {
+			sysv_epilogue(e);
+			fputs("\tret\n", f);
+		}
+		break;
+	case Jjmp: {
+		Blk *ht = qbe_threaded_jtbl_target(b, fn);
+		if (ht) {
+			for (uint hn = 0; hn < ht->nins; hn++) {
+				if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
+					continue;
+				emitins(ht->ins[hn], e);
+			}
+			emitjtbl(ht, id0, e, 0);
+			break;
+		}
+	}
+	Jmp:
+		if (b->s1 != b->link)
+			fprintf(f, "\tjmp %sbb%d\n", T.asloc, id0+b->s1->id);
+		else {
+			*lbl = 0;
+			if (b->jmp.type == Jjmp)
+				*carry = amd64_lastcopy(b->ins, &b->ins[b->nins], mov64);
+		}
+		break;
+	case Jjtbl:
+		emitjtbl(b, id0, e, !b->jtbl_owner);
+		break;
+	default:
+		c = b->jmp.type - Jjf;
+		if (0 <= c && c <= NCmp) {
+			if (b->link == b->s2 || (is_win && c >= NCmpI)
+			|| (b->link != b->s1 && b->s1->id <= b->id && b->s2->id > b->id)) {
+				s = b->s1;
+				b->s1 = b->s2;
+				b->s2 = s;
+				n = 0;
+			} else
+				n = 1;
+			fprintf(f, "\tj%s %sbb%d\n", ctoa[c][n], T.asloc, id0+b->s2->id);
+			goto Jmp;
+		}
+		die("unhandled jump %d", b->jmp.type);
+	}
+}
+
+void
+amd64_sysv_emitfn(Fn *fn, FILE *f)
+{
 	static int id0;
-	Blk *b, *s;
+	Blk *b;
 	Ins itmp;
-	int *r, c, o, n, lbl;
+	int *r, o, n, lbl;
 	uint p;
 	E *e;
 	TailPlan tp;
@@ -1185,56 +1247,7 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 			fprintf(f, "\n");
 			continue;
 		}
-		switch (b->jmp.type) {
-		case Jhlt:
-			fprintf(f, "\tud2\n");
-			break;
-		case Jret0:
-			sysv_epilogue(e);
-			fputs("\tret\n", f);
-			break;
-		case Jjmp: {
-			Blk *ht = qbe_threaded_jtbl_target(b, fn);
-			if (ht) {
-				for (uint hn = 0; hn < ht->nins; hn++) {
-					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
-						continue;
-					emitins(ht->ins[hn], e);
-				}
-				emitjtbl(ht, id0, e, 0);
-				break;
-			}
-		}
-		Jmp:
-			if (b->s1 != b->link)
-				fprintf(f, "\tjmp %sbb%d\n",
-					T.asloc, id0+b->s1->id);
-			else {
-				lbl = 0;
-				if (b->jmp.type == Jjmp)
-					carry = amd64_lastcopy(b->ins, &b->ins[b->nins], mov64);
-			}
-			break;
-		case Jjtbl:
-			emitjtbl(b, id0, e, !b->jtbl_owner);
-			break;
-		default:
-			c = b->jmp.type - Jjf;
-			if (0 <= c && c <= NCmp) {
-				if (b->link == b->s2
-				|| (b->link != b->s1 && b->s1->id <= b->id && b->s2->id > b->id)) {
-					s = b->s1;
-					b->s1 = b->s2;
-					b->s2 = s;
-					n = 0;
-				} else
-					n = 1;
-				fprintf(f, "\tj%s %sbb%d\n", ctoa[c][n],
-					T.asloc, id0+b->s2->id);
-				goto Jmp;
-			}
-			die("unhandled jump %d", b->jmp.type);
-		}
+		emit_blk_jmp(b, fn, id0, 0, e, mov64, &lbl, &carry);
 	}
 	id0 += fn->nblk;
 	if (!T.apple && !fn->lnk.priv)
@@ -1247,8 +1260,8 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
  * Any other instruction whose 2-address conversion (emitf '+'/'-')
  * copies a slot or memory operand into a slot destination is counted
  * too, which over-approximates (isel never emits one). */
-static int
-winabi_uses_xmm15(Fn *fn)
+int
+amd64_winabi_uses_xmm15(Fn *fn)
 {
 	Blk *b;
 	Ins *i;
@@ -1312,7 +1325,7 @@ winabi_framesz(E *e)
 	/* Nonvolatile xmm6..xmm14 the allocator used, plus the xmm15
 	 * scratch when the emitter writes it. */
 	e->xmm_save = e->fn->reg & (BIT(XMM15) - BIT(XMM6));
-	if (winabi_uses_xmm15(e->fn))
+	if (amd64_winabi_uses_xmm15(e->fn))
 		e->xmm_save |= BIT(XMM15);
 	e->nxmm = 0;
 	for (r=amd64_winabi_xclob; *r>=0; r++)
@@ -1521,14 +1534,9 @@ winabi_epilogue(Fn *fn, E *e)
 void
 amd64_winabi_emitfn(Fn *fn, FILE *f)
 {
-	static char *ctoa[][2] = {
-	#define X(c, s, n) [c] = {s, n},
-		CMP(X)
-	#undef X
-	};
 	static int id0;
-	Blk *b, *s;
-	int c, n, lbl;
+	Blk *b;
+	int lbl;
 	E *e;
 	Ins *carry = 0, *mov64;
 	char tailstub[24];
@@ -1548,55 +1556,7 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 		 * conversions unchanged. */
 		mov64 = emitblk(b, e, 0, mov64, 1, tailstub);
 		lbl = 1;
-		switch (b->jmp.type) {
-		case Jhlt:
-			fprintf(f, "\tud2\n");
-			break;
-		case Jret0:
-			winabi_epilogue(fn, e);
-			break;
-		case Jjmp: {
-			Blk *ht = qbe_threaded_jtbl_target(b, fn);
-			if (ht) {
-				for (uint hn = 0; hn < ht->nins; hn++) {
-					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
-						continue;
-					emitins(ht->ins[hn], e);
-				}
-				emitjtbl(ht, id0, e, 0);
-				break;
-			}
-		}
-		Jmp:
-			if (b->s1 != b->link)
-				fprintf(f, "\tjmp %sbb%d\n",
-					T.asloc, id0+b->s1->id);
-			else {
-				lbl = 0;
-				if (b->jmp.type == Jjmp)
-					carry = amd64_lastcopy(b->ins, &b->ins[b->nins], mov64);
-			}
-			break;
-		case Jjtbl:
-			emitjtbl(b, id0, e, !b->jtbl_owner);
-			break;
-		default:
-			c = b->jmp.type - Jjf;
-			if (0 <= c && c <= NCmp) {
-				if (b->link == b->s2 || c >= NCmpI
-				|| (b->link != b->s1 && b->s1->id <= b->id && b->s2->id > b->id)) {
-					s = b->s1;
-					b->s1 = b->s2;
-					b->s2 = s;
-					n = 0;
-				} else
-					n = 1;
-				fprintf(f, "\tj%s %sbb%d\n", ctoa[c][n],
-					T.asloc, id0+b->s2->id);
-				goto Jmp;
-			}
-			die("unhandled jump %d", b->jmp.type);
-		}
+		emit_blk_jmp(b, fn, id0, 1, e, mov64, &lbl, &carry);
 	}
 	id0 += fn->nblk;
 	if (e->framed && win_seh)
@@ -1867,7 +1827,7 @@ amd64_share_zero_stores(Fn *fn)
 		dead[b->nins] = (uint8_t)(b->jmp.type == Jret0 || b->jmp.type == Jhlt
 			|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl);
 		for (n = b->nins; n > 0; n--)
-			dead[n-1] = (uint8_t)flags_dead_before(&b->ins[n-1], dead[n]);
+			dead[n-1] = (uint8_t)amd64_flags_dead_before(&b->ins[n-1], dead[n]);
 
 		ZInsert sins[32];
 		ZInsert *ins_list = sins;

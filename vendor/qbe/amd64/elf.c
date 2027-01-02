@@ -306,6 +306,27 @@ sym_ht_rehash(size_t ncap)
 }
 
 static uint32_t
+sym_alloc(const char *name, uint32_t hash)
+{
+	if (E0.nsyms == E0.cap_syms) {
+		E0.cap_syms = E0.cap_syms ? E0.cap_syms * 2 : 1024;
+		E0.syms = realloc(E0.syms, E0.cap_syms * sizeof *E0.syms);
+		if (!E0.syms)
+			die("elf: out of memory");
+	}
+	uint32_t idx = (uint32_t)E0.nsyms++;
+	SymEnt *e = &E0.syms[idx];
+	memset(e, 0, sizeof *e);
+	size_t nlen = strlen(name) + 1;
+	e->name = emalloc(nlen);
+	memcpy(e->name, name, nlen);
+	e->hash = hash;
+	e->sec_idx = -1;
+	e->st_type = STT_NOTYPE;
+	return idx;
+}
+
+static uint32_t
 sym_intern(const char *name)
 {
 	if (E0.sym_ht_cap == 0)
@@ -323,21 +344,7 @@ sym_intern(const char *name)
 		sl = (sl + 1) & mask;
 	}
 
-	if (E0.nsyms == E0.cap_syms) {
-		E0.cap_syms = E0.cap_syms ? E0.cap_syms * 2 : 1024;
-		E0.syms = realloc(E0.syms, E0.cap_syms * sizeof *E0.syms);
-		if (!E0.syms)
-			die("elf: out of memory");
-	}
-	uint32_t idx = (uint32_t)E0.nsyms++;
-	SymEnt *e = &E0.syms[idx];
-	memset(e, 0, sizeof *e);
-	size_t nlen = strlen(name) + 1;
-	e->name = emalloc(nlen);
-	memcpy(e->name, name, nlen);
-	e->hash = h;
-	e->sec_idx = -1;
-	e->st_type = STT_NOTYPE;
+	uint32_t idx = sym_alloc(name, h);
 	E0.sym_ht[sl] = idx + 1;
 	return idx;
 }
@@ -378,21 +385,8 @@ sym_priv_get(int hid, const char *raw)
 		return E0.priv_syms[hid] - 1;
 	char buf[1024];
 	const char *name = format_elf_sym(raw, buf, sizeof buf);
-	if (E0.nsyms == E0.cap_syms) {
-		E0.cap_syms = E0.cap_syms ? E0.cap_syms * 2 : 1024;
-		E0.syms = realloc(E0.syms, E0.cap_syms * sizeof *E0.syms);
-		if (!E0.syms)
-			die("elf: out of memory");
-	}
-	uint32_t idx = (uint32_t)E0.nsyms++;
-	SymEnt *e = &E0.syms[idx];
-	memset(e, 0, sizeof *e);
-	size_t nlen = strlen(name) + 1;
-	e->name = emalloc(nlen);
-	memcpy(e->name, name, nlen);
-	e->sec_idx = -1;
-	e->st_type = STT_NOTYPE;
-	e->is_priv = 1;
+	uint32_t idx = sym_alloc(name, 0);
+	E0.syms[idx].is_priv = 1;
 	E0.priv_syms[hid] = idx + 1;
 	return idx;
 }
@@ -806,6 +800,29 @@ scale_bits(int sc)
  * force_rex: set 1 when an 8-bit register operand is SPL/BPL/SIL/DIL (4..7).
  */
 static void
+emit_rm_disp(RmOp rm, int imm_bytes, int is_rip)
+{
+	uint32_t disp_off = text_pos();
+	if (rm.sym != SYM_NONE) {
+		if (E0.is_coff) {
+			int64_t inp = is_rip ? rm.disp - imm_bytes : rm.disp;
+			if (inp < INT32_MIN || inp > INT32_MAX)
+				die(is_rip ? "coff: rip-relative displacement out of range" : "coff: disp32 overflow");
+			sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
+			emit_u32((uint32_t)(int32_t)inp);
+		} else {
+			sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type,
+				is_rip ? rm.disp - 4 - imm_bytes : rm.disp);
+			emit_u32(0);
+		}
+	} else {
+		if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
+			die("elf: disp32 overflow");
+		emit_u32((uint32_t)(int32_t)rm.disp);
+	}
+}
+
+static void
 emit_modrm(uint8_t pfx, int rex_w, int force_rex,
            uint8_t op0, int op1, uint8_t reg_field, RmOp rm,
            int imm_bytes, uint64_t imm_val)
@@ -853,65 +870,18 @@ emit_modrm(uint8_t pfx, int rex_w, int force_rex,
 		emit_u8((uint8_t)(0xc0u | (reg_lo << 3) | (rm.reg & 7u)));
 	} else if (rm.is_rip) {
 		emit_u8((uint8_t)((reg_lo << 3) | 5u));
-		uint32_t disp_off = text_pos();
-		if (rm.sym != SYM_NONE) {
-			if (E0.is_coff) {
-				int64_t inp = rm.disp - imm_bytes;
-				if (inp < INT32_MIN || inp > INT32_MAX)
-					die("coff: rip-relative displacement out of range");
-				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
-				emit_u32((uint32_t)(int32_t)inp);
-			} else {
-				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type,
-					rm.disp - 4 - imm_bytes);
-				emit_u32(0);
-			}
-		} else {
-			if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
-				die("elf: disp32 overflow");
-			emit_u32((uint32_t)(int32_t)rm.disp);
-		}
+		emit_rm_disp(rm, imm_bytes, 1);
 	} else if (rm.base < 0 && rm.index < 0) {
 		/* Absolute [disp32] via SIB 0x25 */
 		emit_u8((uint8_t)((reg_lo << 3) | 4u));
 		emit_u8(0x25);
-		uint32_t disp_off = text_pos();
-		if (rm.sym != SYM_NONE) {
-			if (E0.is_coff) {
-				if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
-					die("coff: disp32 overflow");
-				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
-				emit_u32((uint32_t)(int32_t)rm.disp);
-			} else {
-				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
-				emit_u32(0);
-			}
-		} else {
-			if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
-				die("elf: disp32 overflow");
-			emit_u32((uint32_t)(int32_t)rm.disp);
-		}
+		emit_rm_disp(rm, imm_bytes, 0);
 	} else if (rm.base < 0 && rm.index >= 0) {
 		/* [index*scale + disp32] */
 		assert((rm.index & 7) != 4 || (rm.index >= 8));
 		emit_u8((uint8_t)((reg_lo << 3) | 4u));
 		emit_u8((uint8_t)((scale_bits(rm.scale) << 6) | ((rm.index & 7) << 3) | 5u));
-		uint32_t disp_off = text_pos();
-		if (rm.sym != SYM_NONE) {
-			if (E0.is_coff) {
-				if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
-					die("coff: disp32 overflow");
-				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
-				emit_u32((uint32_t)(int32_t)rm.disp);
-			} else {
-				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
-				emit_u32(0);
-			}
-		} else {
-			if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
-				die("elf: disp32 overflow");
-			emit_u32((uint32_t)(int32_t)rm.disp);
-		}
+		emit_rm_disp(rm, imm_bytes, 0);
 	} else {
 		/* base >= 0 */
 		uint8_t base_lo = (uint8_t)(rm.base & 7);
@@ -930,26 +900,10 @@ emit_modrm(uint8_t pfx, int rex_w, int force_rex,
 			uint8_t ss = (rm.index >= 0) ? scale_bits(rm.scale) : 0u;
 			emit_u8((uint8_t)((ss << 6) | (idx_lo << 3) | base_lo));
 		}
-		if (mod == 1) {
+		if (mod == 1)
 			emit_u8((uint8_t)(int8_t)rm.disp);
-		} else if (mod == 2) {
-			uint32_t disp_off = text_pos();
-			if (rm.sym != SYM_NONE) {
-				if (E0.is_coff) {
-					if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
-						die("coff: disp32 overflow");
-					sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
-					emit_u32((uint32_t)(int32_t)rm.disp);
-				} else {
-					sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
-					emit_u32(0);
-				}
-			} else {
-				if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
-					die("elf: disp32 overflow");
-				emit_u32((uint32_t)(int32_t)rm.disp);
-			}
-		}
+		else if (mod == 2)
+			emit_rm_disp(rm, imm_bytes, 0);
 	}
 
 	switch (imm_bytes) {
@@ -1991,23 +1945,8 @@ emitjtbl(Blk *b, EF *e, LayoutBlock *l, int emit_table)
  *  - Everything else (setcc, cmov, shifts, ...) is unknown: live.
  * Block exits: only Jjf* conditional jumps read arithmetic flags; Jret0,
  * Jhlt, Jjmp (QBE never carries CPU flags across blocks), and Jjtbl
- * (starts with cmpl) all kill flags. */
-static int
-flags_dead_before(Ins *i, int after)
-{
-	switch (i->op) {
-	case Ocall: case Oxcmp: case Oxtest:
-		return 1;
-	case Oadd: case Osub: case Oand: case Oor: case Oxor:
-		return !KBASE(i->cls) || after;
-	case Onop: case Odbgloc: case Ocopy: case Oaddr:
-	case Ocast: case Oswap: case Oswtof: case Osltof:
-	case Ostosi: case Odtosi: case Oexts: case Otruncd: case Osqrt:
-		return after;
-	default:
-		return (isload(i->op) || isstore(i->op) || isvload(i->op) || isvstore(i->op) || isext(i->op)) ? after : 0;
-	}
-}
+ * (starts with cmpl) all kill flags.
+ * Uses amd64_flags_dead_before() from amd64/emit.c. */
 
 /* `copy 0` into a GPR, flags dead after: xor %r32, %r32 (2-3 bytes, also
  * zero-extends to 64 bits) instead of mov $0, %r32 (5-6 bytes). */
@@ -2074,25 +2013,6 @@ static int coff_resolve_custom_sec(const char *sec_str, const char *secf_str, in
 
 /* ---- Win64 (amd64_win) frame, prologue, epilogue & x64 SEH ---- */
 
-static int
-winabi_uses_xmm15(Fn *fn)
-{
-	for (Blk *b = fn->start; b; b = b->link) {
-		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++) {
-			if (i->op == Odiv && req(i->to, i->arg[1]))
-				return 1;
-			if (i->op == Oswap && KBASE(i->cls))
-				return 1;
-			if (req(i->to, R) || req(i->arg[0], R) || req(i->to, i->arg[0]))
-				continue;
-			int t0 = rtype(i->arg[0]);
-			if (rtype(i->to) == RSlot && (t0 == RSlot || t0 == RMem))
-				return 1;
-		}
-	}
-	return 0;
-}
-
 static void
 winabi_layout(EF *e, int fp)
 {
@@ -2113,7 +2033,7 @@ static void
 winabi_framesz(EF *e)
 {
 	e->xmm_save = e->fn->reg & (BIT(XMM15) - BIT(XMM6));
-	if (winabi_uses_xmm15(e->fn))
+	if (amd64_winabi_uses_xmm15(e->fn))
 		e->xmm_save |= BIT(XMM15);
 	e->nxmm = 0;
 	for (int *r = amd64_winabi_xclob; *r >= 0; r++)
@@ -2721,7 +2641,7 @@ amd64_elf_fn(Fn *fn)
 		dead[b->nins] = b->jmp.type == Jret0 || b->jmp.type == Jhlt
 			|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl;
 		for (uint n = b->nins; n > 0; n--)
-			dead[n-1] = flags_dead_before(&b->ins[n-1], dead[n]);
+			dead[n-1] = amd64_flags_dead_before(&b->ins[n-1], dead[n]);
 		uint32_t w32 = 0;
 		for (uint n = 0; n < b->nins; n++) {
 			Ins *i = &b->ins[n];
