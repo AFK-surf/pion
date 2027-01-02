@@ -234,6 +234,55 @@ if command -v readelf >/dev/null 2>&1; then
     echo "FAIL 2j: pthread_cond_wait must be versioned to GLIBC_2.3.2" >&2
     exit 1
   fi
+  if command -v objdump >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then
+    python3 -S - "$TMP_DIR/mt_rel" <<'PY'
+import re, subprocess, sys
+path = sys.argv[1]
+sec_out = subprocess.check_output(["readelf", "-SW", path], text=True)
+got_lo = got_hi = None
+for line in sec_out.splitlines():
+    m = re.search(r"\]\s+\.got\s+\S+\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)", line)
+    if m:
+        got_lo = int(m.group(1), 16)
+        got_hi = got_lo + int(m.group(2), 16)
+        break
+assert got_lo is not None, "missing .got section"
+nm_out = subprocess.check_output(["nm", "-S", "-n", path], text=True)
+targets = ("pion_rc_inc", "pion_rc_dec", "pion_cur_tid", "pion_rc_param_owner", "pion_set_cur_tid", "pion_destroy_obj")
+syms = {}
+lines = nm_out.splitlines()
+for idx, line in enumerate(lines):
+    p = line.split()
+    if len(p) >= 3 and p[-1] in targets:
+        addr = int(p[0], 16)
+        sz = int(p[1], 16) if len(p) == 4 else (int(lines[idx + 1].split()[0], 16) - addr if idx + 1 < len(lines) else 0)
+        syms[p[-1]] = (addr, sz)
+if "pion_destroy_obj" not in syms:
+    sys.exit("FAIL 2k: missing pion_destroy_obj in mt_rel")
+checked = 0
+for name in targets:
+    if name not in syms:
+        continue
+    addr, sz = syms[name]
+    dis = subprocess.check_output(["objdump", "-d", f"--start-address={addr}", f"--stop-address={addr + sz}", path], text=True)
+    saw_le = False
+    for dl in dis.splitlines():
+        hm = re.search(r"#\s*([0-9a-fA-F]+)\b", dl)
+        if hm and "(%rip)" in dl:
+            target = int(hm.group(1), 16)
+            if got_lo <= target < got_hi:
+                sys.exit(f"FAIL 2k: {name} still loads from .got ({hex(target)} in [{hex(got_lo)}, {hex(got_hi)})): {dl}")
+        if re.search(r"\bcall\s+\*\(%rax\)", dl):
+            sys.exit(f"FAIL 2k: {name} still has unrelaxed TLSDESC call *(%rax): {dl}")
+        if re.search(r"\bmov\s+\$0xffffffff[0-9a-f]{8},%r", dl):
+            saw_le = True
+    if not saw_le:
+        sys.exit(f"FAIL 2k: {name} missing relaxed LE tpoff immediate:\n{dis}")
+    checked += 1
+if checked == 0:
+    sys.exit("FAIL 2k: found none of the hot RC/TLS functions in mt_rel")
+PY
+  fi
 fi
 if command -v ldd >/dev/null 2>&1; then
   LDD_OUT="$(ldd "$TMP_DIR/mt_rel")"

@@ -19,7 +19,7 @@ struct ElfState {
   objs : Array[ElfObj]; ars : Array[ElfAr]; global_defs : Map[String, Int64]; pulled : Map[Int64, Int]
   work_secs : Array[Int64]; mut work_head : Int; ext_syms : Array[String]; ext_idx : Map[String, Int]
   stub_idx : Map[String, Int]; got_ext_idx : Map[String, Int]; got_int_idx : Map[Int64, Int]
-  got_tpoff_idx : Map[Int64, Int]; got_tlsdesc_idx : Map[Int64, Int]; mut need_tlsdesc : Bool
+  got_tpoff_idx : Map[Int64, Int]; got_tlsdesc_idx : Map[Int64, Int]; mut need_tlsdesc : Bool; mut tlsdesc_all_got : Bool
 }
 
 fn el_pack(a : Int, b : Int) -> Int64 { (a.to_int64() << 32) | (b.to_int64() & 0xFFFFFFFFL) }
@@ -35,6 +35,13 @@ fn el_u32(b : Bytes, off : Int) -> Int64 { b.read_u32_le(off).to_int64() & 0xFFF
 fn el_u32_be(b : Bytes, off : Int) -> Int64 { b.read_u32_be(off).to_int64() & 0xFFFFFFFFL }
 fn el_u64(b : Bytes, off : Int) -> Int64 { b.read_i64_le(off) }
 fn el_is_got(rt : Int) -> Bool { rt == 9 || rt == 41 || rt == 42 }
+fn el_tls_le(sec : ElfSec, b : Bytes, r_off : Int64, r_add : Int64, rt : Int) -> Int {
+  if sec.bucket != 1 || r_off < 3L || r_add != -4L { return 0 }
+  let p = sec.data_off + r_off.to_int()
+  let rex = b.read_u8(p - 3); let op = b.read_u8(p - 2); let modrm = b.read_u8(p - 1)
+  if (rex != 0x48 && rex != 0x4C) || (modrm & 0xC7) != 0x05 { return 0 }
+  if rt == 34 { if op == 0x8D { 1 } else { 0 } } else if op == 0x8B { 1 } else if op == 0x03 { 2 } else { 0 }
+}
 fn el_reloc_ok(rt : Int) -> Bool {
   rt == 0 || rt == 1 || rt == 2 || rt == 4 || rt == 9 || rt == 10 ||
   rt == 11 || rt == 22 || rt == 23 || rt == 34 || rt == 35 || rt == 41 || rt == 42
@@ -392,8 +399,17 @@ fn el_collect_sec_refs(st : ElfState, sec : ElfSec) -> Result[Int, String] {
     let rt = (r_info & 0xFFFFFFFFL).to_int()
     let rsym = (r_info >> 32) & 0xFFFFFFFFL
     if !el_reloc_ok(rt) { return Err("unsupported reloc " + rt.to_string()) }
-    if rt == 0 || rt == 35 {
-      if r_off < 0L || r_off > sec.size { return Err("reloc OOB") }
+    if rt == 0 { if r_off < 0L || r_off > sec.size { return Err("reloc OOB") }; continue }
+    if rt == 35 {
+      if !el_in_range(r_off, 2L, sec.size) || rsym >= obj.syms.length().to_int64() { return Err("reloc OOB") }
+      if rsym == 0L { st.tlsdesc_all_got = true; continue }
+      let (k35, p35) = el_resolve_sym(st, obj.syms[rsym.to_int()], false)?
+      if k35 != 1 || el_sym(st, p35).shndx == 0xFFF1 { st.tlsdesc_all_got = true; continue }
+      let ts35 = st.objs[el_sym(st, p35).obj_idx].sections[el_sym(st, p35).shndx]
+      if !ts35.alive { return Err("dead sec ref") }
+      let cp = sec.data_off + r_off.to_int()
+      if (ts35.flags & 0x400L) == 0L { st.tlsdesc_all_got = true }
+      else if sec.bucket != 1 || r_add != 0L || obj.blob.read_u8(cp) != 0xFF || obj.blob.read_u8(cp + 1) != 0x10 { st.got_tlsdesc_idx.set(p35, -1) }
       continue
     }
     if !el_in_range(r_off, if rt == 1 { 8L } else { 4L }, sec.size) || rsym >= obj.syms.length().to_int64() {
@@ -434,11 +450,11 @@ fn el_collect_sec_refs(st : ElfState, sec : ElfSec) -> Result[Int, String] {
         rel64 = rel64 + 1
       } else if rt == 34 {
         if (tsec.flags & 0x400L) == 0L { return Err("non-TLS reloc") }
-        st.need_tlsdesc = true
-        if !st.got_tlsdesc_idx.contains(payload) { st.got_tlsdesc_idx.set(payload, -1) }
+        if el_tls_le(sec, obj.blob, r_off, r_add, 34) == 0 { st.got_tlsdesc_idx.set(payload, -1) }
+        else if !st.got_tlsdesc_idx.contains(payload) { st.got_tlsdesc_idx.set(payload, -2) }
       } else if rt == 22 || rt == 23 {
         if (tsec.flags & 0x400L) == 0L { return Err("non-TLS reloc") }
-        if rt == 22 && !st.got_tpoff_idx.contains(payload) { st.got_tpoff_idx.set(payload, -1) }
+        if rt == 22 && el_tls_le(sec, obj.blob, r_off, r_add, 22) == 0 && !st.got_tpoff_idx.contains(payload) { st.got_tpoff_idx.set(payload, -1) }
       } else if el_is_got(rt) {
         if !st.got_int_idx.contains(payload) { st.got_int_idx.set(payload, -1) }
       }
@@ -579,12 +595,19 @@ fn el_apply_relocs(st : ElfState, sec : ElfSec, out : Bytes, got_va : Int64, stu
     let ro = sec.rela_off + k * 24
     let r_off = el_u64(obj.blob, ro); let r_info = el_u64(obj.blob, ro + 8); let r_add = el_u64(obj.blob, ro + 16)
     let rt = (r_info & 0xFFFFFFFFL).to_int()
-    if rt == 0 || rt == 35 { continue }
-    let sym = obj.syms[((r_info >> 32) & 0xFFFFFFFFL).to_int()]
-    let (kind, payload) = el_resolve_sym(st, sym, false)?
-    let p_va = sec.vaddr + r_off; let fout = (sec.out_off + r_off).to_int()
+    if rt == 0 { continue }
+    let rsym = (r_info >> 32) & 0xFFFFFFFFL; let fout = (sec.out_off + r_off).to_int()
+    if rt == 35 {
+      if !st.tlsdesc_all_got && rsym > 0L {
+        let (k35, p35) = el_resolve_sym(st, obj.syms[rsym.to_int()], false)?
+        if k35 == 1 && st.got_tlsdesc_idx.get(p35) == Some(-2) { out.write_u8(fout, 0x66); out.write_u8(fout + 1, 0x90) }
+      }
+      continue
+    }
+    let (kind, payload) = el_resolve_sym(st, obj.syms[rsym.to_int()], false)?
+    let p_va = sec.vaddr + r_off
     if kind == 3 {
-      let s_va = if rt == 2 || rt == 4 { stub_vas.get(sym.name).unwrap_or(0L) } else { got_va + st.got_ext_idx.get(sym.name).unwrap_or(0).to_int64() }
+      let s_va = if rt == 2 || rt == 4 { stub_vas.get(obj.syms[rsym.to_int()].name).unwrap_or(0L) } else { got_va + st.got_ext_idx.get(obj.syms[rsym.to_int()].name).unwrap_or(0).to_int64() }
       el_wi32(out, fout, s_va + r_add - p_va)?
     } else if kind == 2 || el_sym(st, payload).shndx == 0xFFF1 {
       let v = (if kind == 2 { payload } else { el_sym_va(st, payload) }) + r_add
@@ -598,8 +621,16 @@ fn el_apply_relocs(st : ElfState, sec : ElfSec, out : Bytes, got_va : Int64, stu
       out.write_i64_le(fout, v); roffs.push(p_va); radds.push(v)
     } else if rt == 2 || rt == 4 { el_wi32(out, fout, el_sym_va(st, payload) + r_add - p_va)? }
     else if el_is_got(rt) { el_wi32(out, fout, got_va + st.got_int_idx.get(payload).unwrap_or(0).to_int64() + r_add - p_va)? }
-    else if rt == 22 { el_wi32(out, fout, got_va + st.got_tpoff_idx.get(payload).unwrap_or(0).to_int64() + r_add - p_va)? }
-    else if rt == 34 { el_wi32(out, fout, got_va + st.got_tlsdesc_idx.get(payload).unwrap_or(0).to_int64() + r_add - p_va)? }
+    else if rt == 22 || rt == 34 {
+      let rk = if rt == 34 { if !st.tlsdesc_all_got && st.got_tlsdesc_idx.get(payload) == Some(-2) { 1 } else { 0 } } else { el_tls_le(sec, obj.blob, r_off, r_add, 22) }
+      if rk != 0 {
+        let p = sec.data_off + r_off.to_int()
+        out.write_u8(fout - 3, 0x48 | ((obj.blob.read_u8(p - 3) >> 2) & 1))
+        out.write_u8(fout - 2, if rk == 1 { 0xC7 } else { 0x81 })
+        out.write_u8(fout - 1, 0xC0 | ((obj.blob.read_u8(p - 1) >> 3) & 7))
+        el_wi32(out, fout, el_sym_tpoff(st, payload, tls_tcb_off))?
+      } else { el_wi32(out, fout, got_va + (if rt == 22 { st.got_tpoff_idx } else { st.got_tlsdesc_idx }).get(payload).unwrap_or(0).to_int64() + r_add - p_va)? }
+    }
     else if rt == 23 { el_wi32(out, fout, el_sym_tpoff(st, payload, tls_tcb_off) + r_add)? }
     else { return Err("non-PIE 32-bit reloc") }
   }
@@ -611,7 +642,7 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
     objs: [], ars: [], global_defs: Map(), pulled: Map(), work_secs: [], work_head: 0,
     ext_syms: ["__libc_start_main"], ext_idx: Map([("__libc_start_main", 1)]),
     stub_idx: Map(), got_ext_idx: Map([("__libc_start_main", -1)]),
-    got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false,
+    got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false, tlsdesc_all_got: false,
   }
   for ab in ar_blobs { st.ars.push(el_parse_archive(ab)?) }
   for ob in obj_blobs { el_add_obj(st, el_parse_obj(st.objs.length(), ob.1, 0, ob.1.length())?)? }
@@ -708,7 +739,13 @@ fn el_build_pie_bytes(obj_blobs : Array[(String, Bytes)], ar_blobs : Array[Bytes
   for gk in got_ext_keys { st.got_ext_idx.set(gk, got_cur.to_int()); got_cur = got_cur + 8L }
   let (got_int_keys, gc1) = el_assign_got(st.got_int_idx, got_cur, 8L, 8L)
   let (got_tpoff_keys, gc2) = el_assign_got(st.got_tpoff_idx, gc1, 8L, 8L)
-  let (got_tlsdesc_keys, got_sz) = el_assign_got(st.got_tlsdesc_idx, gc2, 16L, 16L)
+  let got_tlsdesc_keys : Array[Int64] = []; let mut got_sz = gc2
+  for gk in st.got_tlsdesc_idx.keys() {
+    if st.tlsdesc_all_got || st.got_tlsdesc_idx.get(gk).unwrap_or(-1) != -2 {
+      got_sz = el_align(got_sz, 16L); st.got_tlsdesc_idx.set(gk, got_sz.to_int()); got_tlsdesc_keys.push(gk); got_sz = got_sz + 16L
+    }
+  }
+  st.need_tlsdesc = got_tlsdesc_keys.length() > 0
   let n_rel_expected = got_int_keys.length() + got_tlsdesc_keys.length() + rel_64_cnt
   let rela_dyn_sz = (n_rel_expected + got_ext_keys.length()).to_int64() * 24L
   let dyn_sz = (needed.length() + 15 + (if verneed_num > 0 { 3 } else { 0 })).to_int64() * 16L

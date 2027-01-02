@@ -281,7 +281,7 @@ test "elf_link enforces fail-open guards, weak overrides, segments, SHF_MERGE, a
     ElfState::{
       objs: [], ars: [], global_defs: Map(), pulled: Map(), work_secs: [], work_head: 0,
       ext_syms: [], ext_idx: Map(), stub_idx: Map(), got_ext_idx: Map(),
-      got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false,
+      got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false, tlsdesc_all_got: false,
     }
   }
   let st_mi = mk_st()
@@ -305,7 +305,7 @@ test "elf_link enforces fail-open guards, weak overrides, segments, SHF_MERGE, a
   let st_m = ElfState::{
     objs: [], ars: [], global_defs: Map(), pulled: Map(), work_secs: [], work_head: 0,
     ext_syms: [], ext_idx: Map(), stub_idx: Map(), got_ext_idx: Map(),
-    got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false,
+    got_int_idx: Map(), got_tpoff_idx: Map(), got_tlsdesc_idx: Map(), need_tlsdesc: false, tlsdesc_all_got: false,
   }
   let o1 = match el_parse_obj(0, m1, 0, m1.length()) { Ok(o) => o Err(e) => panic(e) }
   let o2 = match el_parse_obj(1, m2, 0, m2.length()) { Ok(o) => o Err(e) => panic(e) }
@@ -444,4 +444,256 @@ test "drv_publish_linked_obj isolates uncacheable fallback from shared CAS" (w :
   }
   if !fs_exists(w, out_c) { drv_rm_rf(w, d); panic("missing shared cached output") }
   drv_rm_rf(w, d)
+}
+
+fn elt_find_shdr_size(elf : Bytes, target : String) -> Int64 {
+  let shoff = el_u64(elf, 40).to_int()
+  let shnum = el_u16(elf, 60)
+  let shstrndx = el_u16(elf, 62)
+  let str_off = el_u64(elf, shoff + shstrndx * 64 + 24).to_int()
+  let str_sz = el_u64(elf, shoff + shstrndx * 64 + 32).to_int()
+  for i in 0..<shnum {
+    let ho = shoff + i * 64
+    if el_read_cstr(elf, str_off, str_sz, el_u32(elf, ho).to_int()) == Ok(target) {
+      return el_u64(elf, ho + 32)
+    }
+  }
+  -1L
+}
+
+fn elt_find_shdr_off_addr(elf : Bytes, target : String) -> (Int, Int64) {
+  let shoff = el_u64(elf, 40).to_int()
+  let shnum = el_u16(elf, 60)
+  let shstrndx = el_u16(elf, 62)
+  let str_off = el_u64(elf, shoff + shstrndx * 64 + 24).to_int()
+  let str_sz = el_u64(elf, shoff + shstrndx * 64 + 32).to_int()
+  for i in 0..<shnum {
+    let ho = shoff + i * 64
+    if el_read_cstr(elf, str_off, str_sz, el_u32(elf, ho).to_int()) == Ok(target) {
+      return (el_u64(elf, ho + 24).to_int(), el_u64(elf, ho + 16))
+    }
+  }
+  (-1, 0L)
+}
+
+fn elt_make_gottpoff_obj(insns : Array[(Int, Int, Int, Int, Int64)], sec_pad~ : Int = 0) -> Bytes {
+  // 1=.text, 2=.tbss (8B aligned, size 8, sym idx 2 = tvar), 3=.rela.text, 4=.symtab, 5=.strtab, 6=.shstrtab
+  let (shstr, sh_offs) = elt_cstr_buf([".text", ".tbss", ".rela.text", ".symtab", ".strtab", ".shstrtab"])
+  let (strtab, st_offs) = elt_cstr_buf(["main", "tvar"])
+  let text_sz = sec_pad + insns.length() * 7 + 1
+  let rela_sz = insns.length() * 24
+  let off_text = 64
+  let off_rela = off_text + text_sz
+  let off_sym = off_rela + rela_sz
+  let off_str = off_sym + 3 * 24
+  let off_shstr = off_str + strtab.length()
+  let off_sh = el_align((off_shstr + shstr.length()).to_int64(), 8L).to_int()
+  let b = Bytes::new(off_sh + 7 * 64)
+  b.write_u32_le(0, 0x464C457FU); b.write_u32_le(4, 0x00010102U)
+  b.write_u16_le(16, 1); b.write_u16_le(18, 62); b.write_u32_le(20, 1U)
+  b.write_i64_le(40, off_sh.to_int64()); b.write_u16_le(52, 64); b.write_u16_le(58, 64)
+  b.write_u16_le(60, 7); b.write_u16_le(62, 6)
+  for i in 0..<insns.length() {
+    let (rex, op, modrm, r_off_delta, r_add) = insns[i]
+    let p = off_text + sec_pad + i * 7
+    if rex >= 0 { b.write_u8(p, rex) }
+    b.write_u8(p + 1, op)
+    b.write_u8(p + 2, modrm)
+    let ro = (sec_pad + i * 7 + r_off_delta).to_int64()
+    elt_put_rela(b, off_rela + i * 24, ro, 2, 22, r_add)
+  }
+  b.write_u8(off_text + text_sz - 1, 0xC3)
+  elt_put_sym(b, off_sym + 24, st_offs[0], (1 << 4) | 2, 1, 0L)
+  elt_put_sym(b, off_sym + 48, st_offs[1], (1 << 4) | 6, 2, 0L)
+  strtab.blit_to(b, 0, off_str, strtab.length())
+  shstr.blit_to(b, 0, off_shstr, shstr.length())
+  elt_put_shdr(b, off_sh + 64, sh_offs[0], 1, 6L, off_text.to_int64(), text_sz.to_int64(), 0, 0, 16L, 0L)
+  elt_put_shdr(b, off_sh + 128, sh_offs[1], 8, 0x403L, 0L, 8L, 0, 0, 8L, 0L)
+  elt_put_shdr(b, off_sh + 192, sh_offs[2], 4, 0L, off_rela.to_int64(), rela_sz.to_int64(), 4, 1, 8L, 24L)
+  elt_put_shdr(b, off_sh + 256, sh_offs[3], 2, 0L, off_sym.to_int64(), 72L, 5, 1, 8L, 24L)
+  elt_put_shdr(b, off_sh + 320, sh_offs[4], 3, 0L, off_str.to_int64(), strtab.length().to_int64(), 0, 0, 1L, 0L)
+  elt_put_shdr(b, off_sh + 384, sh_offs[5], 3, 0L, off_shstr.to_int64(), shstr.length().to_int64(), 0, 0, 1L, 0L)
+  b
+}
+
+///|
+test "elf_link relaxes R_X86_64_GOTTPOFF movq/addq to LE and falls back safely" {
+  // All 4 relaxable forms: movq (%rax, %r12), addq (%rdx, %r15). No .got slot allocated for tvar.
+  let relax_obj = elt_make_gottpoff_obj([
+    (0x48, 0x8B, 0x05, 3, -4L),
+    (0x4C, 0x8B, 0x25, 3, -4L),
+    (0x48, 0x03, 0x15, 3, -4L),
+    (0x4C, 0x03, 0x3D, 3, -4L),
+  ])
+  let r_pie = match el_build_pie_bytes([("g.o", relax_obj)], []) {
+    Ok(b) => b
+    Err(e) => panic("relaxable GOTTPOFF link failed: " + e)
+  }
+  if elt_find_shdr_size(r_pie, ".got") != 8L {
+    panic("expected .got size 8B (__libc_start_main only), got " + elt_find_shdr_size(r_pie, ".got").to_string())
+  }
+  let (text_off, _) = elt_find_shdr_off_addr(r_pie, ".text")
+  let m0 = text_off + 48
+  let want : Array[(Int, Int, Int)] = [
+    (0x48, 0xC7, 0xC0),
+    (0x49, 0xC7, 0xC4),
+    (0x48, 0x81, 0xC2),
+    (0x49, 0x81, 0xC7),
+  ]
+  for i in 0..<want.length() {
+    let p = m0 + i * 7
+    let (wr, wo, wm) = want[i]
+    if r_pie.read_u8(p) != wr || r_pie.read_u8(p + 1) != wo || r_pie.read_u8(p + 2) != wm || r_pie.read_i32_le(p + 3) != -8 {
+      panic("bad relaxed insn " + i.to_string() + ": " + r_pie.read_u8(p).to_string() + "," + r_pie.read_u8(p + 1).to_string() + "," + r_pie.read_u8(p + 2).to_string() + "," + r_pie.read_i32_le(p + 3).to_string())
+    }
+  }
+  // Mixed same-symbol: 1 relaxable movq + 1 unrelaxable lea keeps GOT slot (16B total) and only rewrites movq.
+  let mix_obj = elt_make_gottpoff_obj([
+    (0x48, 0x8B, 0x05, 3, -4L),
+    (0x48, 0x8D, 0x05, 3, -4L),
+  ])
+  let m_pie = match el_build_pie_bytes([("m.o", mix_obj)], []) {
+    Ok(b) => b
+    Err(e) => panic("mixed GOTTPOFF link failed: " + e)
+  }
+  if elt_find_shdr_size(m_pie, ".got") != 16L {
+    panic("expected .got size 16B for mixed fallback, got " + elt_find_shdr_size(m_pie, ".got").to_string())
+  }
+  let (mt_off, mt_va) = elt_find_shdr_off_addr(m_pie, ".text")
+  let (mg_off, mg_va) = elt_find_shdr_off_addr(m_pie, ".got")
+  let mp0 = mt_off + 48
+  let mp1 = mp0 + 7
+  if m_pie.read_u8(mp0) != 0x48 || m_pie.read_u8(mp0 + 1) != 0xC7 || m_pie.read_u8(mp0 + 2) != 0xC0 || m_pie.read_i32_le(mp0 + 3) != -8 {
+    panic("mixed relaxable movq was not rewritten to LE")
+  }
+  let got_slot_va = mg_va + 8L
+  let want_disp = (got_slot_va - 4L - (mt_va + 48L + 10L)).to_int()
+  if m_pie.read_u8(mp1) != 0x48 || m_pie.read_u8(mp1 + 1) != 0x8D || m_pie.read_u8(mp1 + 2) != 0x05 || m_pie.read_i32_le(mp1 + 3) != want_disp || m_pie.read_i64_le(mg_off + 8) != -8L {
+    panic("mixed unrelaxable lea did not safely fall back to GOT")
+  }
+  // Unrelaxable patterns: r_off < 3, r_add != -4, bad REX (0x4A), bad ModRM (0x85), bad opcode (0x39).
+  let bad_cases : Array[Bytes] = [
+    elt_make_gottpoff_obj([(0x48, 0x8B, 0x05, 0, -4L)]),
+    elt_make_gottpoff_obj([(0x48, 0x8B, 0x05, 3, 0L)]),
+    elt_make_gottpoff_obj([(0x4A, 0x8B, 0x05, 3, -4L)]),
+    elt_make_gottpoff_obj([(0x48, 0x8B, 0x85, 3, -4L)]),
+    elt_make_gottpoff_obj([(0x48, 0x39, 0x05, 3, -4L)]),
+  ]
+  for ci in 0..<bad_cases.length() {
+    let bp = match el_build_pie_bytes([("b.o", bad_cases[ci])], []) {
+      Ok(b) => b
+      Err(e) => panic("fallback case " + ci.to_string() + " failed: " + e)
+    }
+    if elt_find_shdr_size(bp, ".got") != 16L {
+      panic("fallback case " + ci.to_string() + " must retain 8B TLS GOT slot")
+    }
+    if ci >= 1 {
+      let (bt_off, _) = elt_find_shdr_off_addr(bp, ".text")
+      let q = bt_off + 48
+      if bp.read_u8(q + 1) == 0xC7 || bp.read_u8(q + 1) == 0x81 {
+        panic("fallback case " + ci.to_string() + " unexpectedly rewrote opcode")
+      }
+    }
+  }
+}
+
+fn elt_make_tlsdesc_obj(items : Array[(Int, Int, Int, Int, Int, Int64)]) -> Bytes {
+  // item = (rt, b0, b1, b2, rsym, r_add): rt==34 emits 7B (b0 b1 b2 0 0 0 0, r_off=+3), rt==35 emits 2B (b0 b1, r_off=+0).
+  let (shstr, sh_offs) = elt_cstr_buf([".text", ".tbss", ".rela.text", ".symtab", ".strtab", ".shstrtab"])
+  let (strtab, st_offs) = elt_cstr_buf(["main", "tvar"])
+  let mut text_sz = 1
+  for it in items { text_sz = text_sz + (if it.0 == 34 { 7 } else { 2 }) }
+  let rela_sz = items.length() * 24
+  let off_text = 64
+  let off_rela = off_text + text_sz
+  let off_sym = off_rela + rela_sz
+  let off_str = off_sym + 3 * 24
+  let off_shstr = off_str + strtab.length()
+  let off_sh = el_align((off_shstr + shstr.length()).to_int64(), 8L).to_int()
+  let b = Bytes::new(off_sh + 7 * 64)
+  b.write_u32_le(0, 0x464C457FU); b.write_u32_le(4, 0x00010102U)
+  b.write_u16_le(16, 1); b.write_u16_le(18, 62); b.write_u32_le(20, 1U)
+  b.write_i64_le(40, off_sh.to_int64()); b.write_u16_le(52, 64); b.write_u16_le(58, 64)
+  b.write_u16_le(60, 7); b.write_u16_le(62, 6)
+  let mut cur = 0
+  for i in 0..<items.length() {
+    let (rt, b0, b1, b2, rsym, r_add) = items[i]
+    let p = off_text + cur
+    if rt == 34 {
+      b.write_u8(p, b0); b.write_u8(p + 1, b1); b.write_u8(p + 2, b2)
+      elt_put_rela(b, off_rela + i * 24, (cur + 3).to_int64(), rsym, 34, r_add)
+      cur = cur + 7
+    } else {
+      b.write_u8(p, b0); b.write_u8(p + 1, b1)
+      elt_put_rela(b, off_rela + i * 24, cur.to_int64(), rsym, 35, r_add)
+      cur = cur + 2
+    }
+  }
+  b.write_u8(off_text + text_sz - 1, 0xC3)
+  elt_put_sym(b, off_sym + 24, st_offs[0], (1 << 4) | 2, 1, 0L)
+  elt_put_sym(b, off_sym + 48, st_offs[1], (1 << 4) | 6, 2, 0L)
+  strtab.blit_to(b, 0, off_str, strtab.length())
+  shstr.blit_to(b, 0, off_shstr, shstr.length())
+  elt_put_shdr(b, off_sh + 64, sh_offs[0], 1, 6L, off_text.to_int64(), text_sz.to_int64(), 0, 0, 16L, 0L)
+  elt_put_shdr(b, off_sh + 128, sh_offs[1], 8, 0x403L, 0L, 8L, 0, 0, 8L, 0L)
+  elt_put_shdr(b, off_sh + 192, sh_offs[2], 4, 0L, off_rela.to_int64(), rela_sz.to_int64(), 4, 1, 8L, 24L)
+  elt_put_shdr(b, off_sh + 256, sh_offs[3], 2, 0L, off_sym.to_int64(), 72L, 5, 1, 8L, 24L)
+  elt_put_shdr(b, off_sh + 320, sh_offs[4], 3, 0L, off_str.to_int64(), strtab.length().to_int64(), 0, 0, 1L, 0L)
+  elt_put_shdr(b, off_sh + 384, sh_offs[5], 3, 0L, off_shstr.to_int64(), shstr.length().to_int64(), 0, 0, 1L, 0L)
+  b
+}
+
+///|
+test "elf_link relaxes R_X86_64_TLSDESC 34+35 to LE and falls back atomically" {
+  // 1. Canonical 34+35 for %rax and %r15: zero GOT TLS slot, zero stub, zero RELATIVE relocs.
+  let ok_obj = elt_make_tlsdesc_obj([
+    (34, 0x48, 0x8D, 0x05, 2, -4L),
+    (35, 0xFF, 0x10, 0, 2, 0L),
+    (34, 0x4C, 0x8D, 0x3D, 2, -4L),
+    (35, 0xFF, 0x10, 0, 2, 0L),
+  ])
+  let ok_pie = match el_build_pie_bytes([("t.o", ok_obj)], []) {
+    Ok(b) => b
+    Err(e) => panic("relaxable TLSDESC link failed: " + e)
+  }
+  if elt_find_shdr_size(ok_pie, ".got") != 8L {
+    panic("expected .got 8B after full TLSDESC relax, got " + elt_find_shdr_size(ok_pie, ".got").to_string())
+  }
+  if elt_find_shdr_size(ok_pie, ".rela.dyn") != 24L {
+    panic("expected .rela.dyn 24B (0 RELATIVE), got " + elt_find_shdr_size(ok_pie, ".rela.dyn").to_string())
+  }
+  let (ot, _) = elt_find_shdr_off_addr(ok_pie, ".text")
+  let p0 = ot + 48
+  if ok_pie.read_u8(p0) != 0x48 || ok_pie.read_u8(p0 + 1) != 0xC7 || ok_pie.read_u8(p0 + 2) != 0xC0 || ok_pie.read_i32_le(p0 + 3) != -8 || ok_pie.read_u8(p0 + 7) != 0x66 || ok_pie.read_u8(p0 + 8) != 0x90 {
+    panic("TLSDESC %rax pair was not relaxed to movq+nop")
+  }
+  let p1 = p0 + 9
+  if ok_pie.read_u8(p1) != 0x49 || ok_pie.read_u8(p1 + 1) != 0xC7 || ok_pie.read_u8(p1 + 2) != 0xC7 || ok_pie.read_i32_le(p1 + 3) != -8 || ok_pie.read_u8(p1 + 7) != 0x66 || ok_pie.read_u8(p1 + 8) != 0x90 {
+    panic("TLSDESC %r15 pair was not relaxed to movq+nop")
+  }
+  // 2. Atomic fallback per symbol (bad 34, bad 35 addend, bad 35 opcode) & global fallback (rsym==0 on 35).
+  let fb_cases : Array[Bytes] = [
+    elt_make_tlsdesc_obj([(34, 0x48, 0x8D, 0x05, 2, -4L), (35, 0xFF, 0x10, 0, 2, 0L), (34, 0x48, 0x8B, 0x05, 2, -4L)]),
+    elt_make_tlsdesc_obj([(34, 0x48, 0x8D, 0x05, 2, -4L), (35, 0xFF, 0x10, 0, 2, 0L), (35, 0xFF, 0x10, 0, 2, 1L)]),
+    elt_make_tlsdesc_obj([(34, 0x48, 0x8D, 0x05, 2, -4L), (35, 0xFF, 0x10, 0, 2, 0L), (35, 0xFF, 0x11, 0, 2, 0L)]),
+    elt_make_tlsdesc_obj([(34, 0x48, 0x8D, 0x05, 2, -4L), (35, 0xFF, 0x10, 0, 2, 0L), (35, 0xFF, 0x10, 0, 0, 0L)]),
+  ]
+  for ci in 0..<fb_cases.length() {
+    let fp = match el_build_pie_bytes([("f.o", fb_cases[ci])], []) {
+      Ok(b) => b
+      Err(e) => panic("TLSDESC fallback case " + ci.to_string() + " failed: " + e)
+    }
+    if elt_find_shdr_size(fp, ".got") != 32L || elt_find_shdr_size(fp, ".rela.dyn") != 48L {
+      panic("TLSDESC fallback case " + ci.to_string() + " did not retain GOT slot + RELATIVE")
+    }
+    let (ft, _) = elt_find_shdr_off_addr(fp, ".text")
+    // With 5B tlsdesc stub at ft+48, main starts at ft+64.
+    if fp.read_u32_le(ft + 48) != 0x08408B48U || fp.read_u8(ft + 52) != 0xC3 {
+      panic("TLSDESC fallback case " + ci.to_string() + " missing tlsdesc stub")
+    }
+    let q = ft + 64
+    if fp.read_u8(q) != 0x48 || fp.read_u8(q + 1) != 0x8D || fp.read_u8(q + 2) != 0x05 || fp.read_u8(q + 7) != 0xFF || fp.read_u8(q + 8) != 0x10 {
+      panic("TLSDESC fallback case " + ci.to_string() + " partially relaxed valid 34+35 pair")
+    }
+  }
 }
