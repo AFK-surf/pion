@@ -58,7 +58,7 @@ def check_stub(root, suffix, value):
 
 
 v = json.loads(subprocess.check_output([pionc, "--version", "--json"]))
-if not (v["version"] == "0.4.10" and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})?", v["git_rev"])
+if not (v["version"] == "0.4.11" and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})?", v["git_rev"])
         and re.fullmatch(r"v1:[a-f0-9]{64}:[a-f0-9]{64}", v["compiler_id"])
         and re.fullmatch(r"[a-f0-9]{64}", v["qbe_src_id"])):
     sys.exit(f"invalid compiler identity: {v}")
