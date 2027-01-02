@@ -637,3 +637,51 @@ test "send_stream_head: the content coding still applies after the head" {
   let (o2, e2, _, _) = head_run(minimal("GET", "https://a.example/x"), [coded], "")
   head_check(o2 == "ok 3 abc" && e2 == "HC3", o2 + " " + e2)
 }
+
+test "read_final_head: EOF preserves UnexpectedEof cause while malformed HTTP has None" {
+  let d = deadline_new(0, 0, None)
+  match read_final_head(fake_conn([], AtomicInt::new(0)), d) {
+    Ok(_) => panic("0-byte EOF succeeded")
+    Err(e) => {
+      head_check(e.kind == ErrorKind::Protocol, "0-byte EOF kind: " + e.to_string())
+      head_check(e.message == "connection closed before the response", "0-byte EOF msg: " + e.message)
+      head_check(cause_kind(e) == Some(ioerr::ErrorKind::UnexpectedEof), "0-byte EOF cause")
+      head_check(e.cause == Some(ioerr::new(ioerr::ErrorKind::UnexpectedEof, e.message)), "0-byte EOF IoError")
+      head_check(e.to_io_error().kind == ioerr::ErrorKind::UnexpectedEof, "0-byte EOF to_io_error")
+    }
+  }
+  match read_final_head(fake_conn(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"], AtomicInt::new(0)), d) {
+    Ok(_) => panic("partial head EOF succeeded")
+    Err(e) => {
+      head_check(e.kind == ErrorKind::Protocol, "partial head EOF kind: " + e.to_string())
+      head_check(e.message == "connection closed inside the response head", "partial head EOF msg: " + e.message)
+      head_check(cause_kind(e) == Some(ioerr::ErrorKind::UnexpectedEof), "partial head EOF cause")
+      head_check(e.cause == Some(ioerr::new(ioerr::ErrorKind::UnexpectedEof, e.message)), "partial head EOF IoError")
+      head_check(e.to_io_error().kind == ioerr::ErrorKind::UnexpectedEof, "partial head EOF to_io_error")
+    }
+  }
+  match read_final_head(fake_conn(["HTTP/1.1 100 Continue\r\n\r\n"], AtomicInt::new(0)), d) {
+    Ok(_) => panic("EOF after 100 Continue succeeded")
+    Err(e) => {
+      head_check(e.kind == ErrorKind::Protocol && e.message == "connection closed before the response", "post-100 EOF: " + e.to_string())
+      head_check(cause_kind(e) == Some(ioerr::ErrorKind::UnexpectedEof), "post-100 EOF cause")
+    }
+  }
+  for raw in ["garbage\r\n\r\n", "HTTP/1.1 2x0 OK\r\n\r\n", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n"] {
+    match read_final_head(fake_conn([raw], AtomicInt::new(0)), d) {
+      Ok(_) => panic("malformed head succeeded: " + raw)
+      Err(e) => {
+        head_check(e.kind == ErrorKind::Protocol, "malformed kind: " + e.to_string())
+        head_check(cause_kind(e) is None && e.cause is None, "malformed cause must be None: " + e.to_string())
+        head_check(e.to_io_error().kind == ioerr::ErrorKind::Other, "malformed to_io_error")
+      }
+    }
+  }
+  match http_connect(fake_conn([], AtomicInt::new(0)), url_of("https://a.example/x"), url_of("http://proxy:8080"), d) {
+    Ok(_) => panic("CONNECT 0-byte EOF succeeded")
+    Err(e) => {
+      head_check(e.kind == ErrorKind::Proxy && e.message.starts_with("CONNECT: "), "CONNECT EOF kind: " + e.to_string())
+      head_check(cause_kind(e) == Some(ioerr::ErrorKind::UnexpectedEof), "CONNECT EOF keeps cause")
+    }
+  }
+}

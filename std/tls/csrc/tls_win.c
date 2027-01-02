@@ -1368,7 +1368,15 @@ int32_t pion_tls_cancel_write_start(int64_t token, void *h) {
 void *pion_tls_wrap_fd_cancel(
     int32_t fd, const char *host, int32_t port, int32_t verify_cert, int32_t timeout_ms,
     const char *alpn_csv, char *err_buf, int32_t err_cap, int64_t token) {
-  if (fd < 0 || !token) return NULL;
+  if (err_buf && err_cap > 0) err_buf[0] = '\0';
+  if (fd < 0) {
+    set_err(err_buf, err_cap, "invalid socket descriptor");
+    return NULL;
+  }
+  if (!token) {
+    set_err(err_buf, err_cap, "TLS handshake cancelled");
+    return NULL;
+  }
   ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
   return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", port > 0 ? port : -1,
                               verify_cert, deadline, alpn_csv, err_buf, err_cap, token);
