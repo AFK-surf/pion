@@ -42,6 +42,7 @@ void pion_tls_test_diag_dump(int32_t code);
 int32_t pion_tls_test_wait_relay_eof(int32_t timeout_ms);
 void pion_tls_test_arm_ready_hold(void);
 int32_t pion_tls_test_check_defer_order(int32_t need_ready);
+int32_t pion_tls_test_macos_resilience(void);
 void tls_e2e_diag_enable(void) {
   pion_tls_test_diag_enable();
 }
@@ -56,6 +57,9 @@ void tls_e2e_arm_ready_hold(void) {
 }
 int32_t tls_e2e_check_defer_order(int32_t need_ready) {
   return pion_tls_test_check_defer_order(need_ready);
+}
+int32_t tls_e2e_macos_resilience(void) {
+  return pion_tls_test_macos_resilience();
 }
 #else
 int32_t tls_e2e_close_limit(int32_t ms) {
@@ -80,6 +84,9 @@ int32_t tls_e2e_wait_relay_eof(int32_t timeout_ms) {
 void tls_e2e_arm_ready_hold(void) {}
 int32_t tls_e2e_check_defer_order(int32_t need_ready) {
   (void)need_ready;
+  return 0;
+}
+int32_t tls_e2e_macos_resilience(void) {
   return 0;
 }
 #endif

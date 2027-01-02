@@ -825,13 +825,17 @@ if [ "$(uname -s)" = Darwin ]; then
     cat "$work/deps.txt" >&2
     exit 1
   }
-  for SYM in nw_connection_create kSecAttrKeyType CFRelease _nw_parameters_configure_protocol_disable; do
+  for SYM in nw_connection_create nw_parameters_set_prefer_no_proxy kSecAttrKeyType CFRelease _nw_parameters_configure_protocol_disable; do
     "$TMP/tls_e2e" loadfail $SYM || {
       echo "FAIL: std/tls macOS load failure ($SYM)" >&2
       exit 1
     }
   done
-  echo "std/tls macOS: only libSystem linked; framework load failure handled (4 symbols: a function, a data constant, a CoreFoundation function, a global block)"
+  "$TMP/tls_e2e" macresilience || {
+    echo "FAIL: std/tls macOS waiting transient / prefer_no_proxy checks" >&2
+    exit 1
+  }
+  echo "std/tls macOS: only libSystem linked; framework load failure handled (5 symbols: two functions, a data constant, a CoreFoundation function, a global block); waiting transient matrix and prefer_no_proxy ok"
 fi
 
 }

@@ -286,6 +286,7 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_parameters_copy_default_protocol_stack) \
   X(NW, nw_parameters_create_secure_tcp) \
   X(NW, nw_parameters_set_local_endpoint) \
+  X(NW, nw_parameters_set_prefer_no_proxy) \
   X(NW, nw_parameters_set_reuse_local_address) \
   X(NW, nw_path_copy_effective_local_endpoint) \
   X(NW, nw_protocol_copy_tcp_definition) \
@@ -475,6 +476,7 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_parameters_copy_default_protocol_stack (*p_nw_parameters_copy_default_protocol_stack)
 #define nw_parameters_create_secure_tcp (*p_nw_parameters_create_secure_tcp)
 #define nw_parameters_set_local_endpoint (*p_nw_parameters_set_local_endpoint)
+#define nw_parameters_set_prefer_no_proxy (*p_nw_parameters_set_prefer_no_proxy)
 #define nw_parameters_set_reuse_local_address (*p_nw_parameters_set_reuse_local_address)
 #define nw_path_copy_effective_local_endpoint (*p_nw_path_copy_effective_local_endpoint)
 #define nw_protocol_copy_tcp_definition (*p_nw_protocol_copy_tcp_definition)
@@ -1148,6 +1150,7 @@ typedef struct PionMacConn {
   int hs_stop;                 /* its listener was closed during the handshake */
   struct PionMacConn *hs_next; /* in the listener's list of handshakes */
   int hs_ok;
+  int wait_transient_ok;
   int cancelled;
   int eof;
   int verify_failed;
@@ -1859,6 +1862,7 @@ static uint64_t fr_next_lid(void);
 struct PionMacTuple;
 static struct PionMacFrState *fr_map_add(uint64_t lid, const struct PionMacTuple *t);
 static nw_parameters_t mac_tls_params(uint64_t lid, nw_protocol_options_t tls_opts);
+static nw_parameters_t mac_client_tls_params(uint64_t lid, nw_protocol_options_t tls_opts);
 
 /* Frees what is left once the connection and its relay have ended. */
 static void free_conn(PionMacConn *c) {
@@ -2248,6 +2252,15 @@ static void destroy_conn(PionMacConn *c) {
   }
 }
 
+static int mac_wait_transient_ok(int32_t connect_timeout_ms, const FdRelay *hs_relay) {
+  return connect_timeout_ms > 0 && hs_relay == NULL;
+}
+
+static int mac_waiting_is_transient(int domain, int code, int wait_transient_ok) {
+  return wait_transient_ok && domain == (int)nw_error_domain_posix &&
+         (code == ENETDOWN || code == ENETUNREACH || code == EADDRNOTAVAIL);
+}
+
 static void attach_state_handler(PionMacConn *c) {
   nw_connection_set_queue(c->conn, c->queue);
   nw_connection_set_state_changed_handler(c->conn, ^(nw_connection_state_t state, nw_error_t error) {
@@ -2307,18 +2320,19 @@ static void attach_state_handler(PionMacConn *c) {
       }
     } else if (state == nw_connection_state_waiting) {
       if (!c->hs_done) {
-        c->hs_done = 1;
-        c->hs_ok = 0;
         if (error) {
-          snprintf(
-              c->hs_err,
-              sizeof(c->hs_err),
-              "domain=%d code=%d",
-              (int)nw_error_get_error_domain(error),
-              (int)nw_error_get_error_code(error));
+          int dom = (int)nw_error_get_error_domain(error);
+          int code = (int)nw_error_get_error_code(error);
+          snprintf(c->hs_err, sizeof(c->hs_err), "domain=%d code=%d", dom, code);
+          if (!c->closing && mac_waiting_is_transient(dom, code, c->wait_transient_ok)) {
+            pthread_mutex_unlock(&c->mu);
+            return;
+          }
         } else {
           copy_cstr("connection waiting/refused", c->hs_err, (int32_t)sizeof(c->hs_err));
         }
+        c->hs_done = 1;
+        c->hs_ok = 0;
       } else if (!c->rx_err) {
         c->rx_err = 1;
         if (error) {
@@ -2528,7 +2542,7 @@ static PionMacConn *macos_client_connect_endpoint(
 
   uint64_t lid = fr_next_lid();
   c->fr = fr_map_add(lid, NULL);
-  nw_parameters_t params = mac_tls_params(lid, tls_options);
+  nw_parameters_t params = mac_client_tls_params(lid, tls_options);
   nw_release(tls_options);
 
   char port_str[16];
@@ -2539,6 +2553,7 @@ static PionMacConn *macos_client_connect_endpoint(
   nw_release(params);
 
   pthread_mutex_lock(&c->mu);
+  c->wait_transient_ok = mac_wait_transient_ok(connect_timeout_ms, hs_relay);
   c->relay = hs_relay; /* has_relay stays 0 until macos_wrap_fd takes ownership */
   pthread_mutex_unlock(&c->mu);
   attach_state_handler(c);
@@ -2582,10 +2597,14 @@ static PionMacConn *macos_client_connect_endpoint(
   }
   if (!ok) {
     if (timed_out) {
-      if (display_port >= 0) {
-        set_err(err_buf, err_cap, "TLS handshake with %s:%d timed out", tls_host ? tls_host : "", (int)display_port);
+      const char *h = tls_host ? tls_host : "";
+      const char *psep = display_port >= 0 ? ":" : "";
+      char pbuf[16] = "";
+      if (display_port >= 0) snprintf(pbuf, sizeof(pbuf), "%d", (int)display_port);
+      if (herr[0]) {
+        set_err(err_buf, err_cap, "TLS handshake with %s%s%s timed out (last waiting: %s)", h, psep, pbuf, herr);
       } else {
-        set_err(err_buf, err_cap, "TLS handshake with %s timed out", tls_host ? tls_host : "");
+        set_err(err_buf, err_cap, "TLS handshake with %s%s%s timed out", h, psep, pbuf);
       }
     } else if (display_port >= 0) {
       if (vfail) {
@@ -3741,6 +3760,14 @@ static nw_parameters_t mac_tls_params(uint64_t lid, nw_protocol_options_t tls_op
   return params;
 }
 
+static nw_parameters_t mac_client_tls_params(uint64_t lid, nw_protocol_options_t tls_opts) {
+  nw_parameters_t params = mac_tls_params(lid, tls_opts);
+  if (params) {
+    nw_parameters_set_prefer_no_proxy(params, true);
+  }
+  return params;
+}
+
 #if TARGET_OS_IPHONE
 /* Server side: not on iOS (SecIdentityCreate is macOS-only); clients only.   */
 
@@ -4284,3 +4311,43 @@ void pion_tls_listener_close(int64_t id) {
 void pion_tls_android_set_vm(void *vm) {
   (void)vm;
 }
+
+#if defined(PION_TLS_TEST) && TARGET_OS_OSX
+int32_t pion_tls_test_macos_resilience(void) {
+  const int trans[] = {ENETDOWN, ENETUNREACH, EADDRNOTAVAIL};
+  const int term[] = {ECONNREFUSED, EHOSTUNREACH, EHOSTDOWN, ECONNRESET, ECONNABORTED, EPERM, EACCES};
+  const int dns[] = {-65538, -65554, -65570, -65571};
+  FdRelay dummy = {0};
+  if (!mac_wait_transient_ok(1000, NULL) || mac_wait_transient_ok(0, NULL) ||
+      mac_wait_transient_ok(-1, NULL) || mac_wait_transient_ok(1000, &dummy) ||
+      mac_wait_transient_ok(0, &dummy)) return 1;
+  for (size_t i = 0; i < sizeof(trans) / sizeof(trans[0]); i++) {
+    if (!mac_waiting_is_transient((int)nw_error_domain_posix, trans[i], mac_wait_transient_ok(1000, NULL))) return 2;
+    if (mac_waiting_is_transient((int)nw_error_domain_posix, trans[i], mac_wait_transient_ok(0, NULL))) return 3;
+    if (mac_waiting_is_transient((int)nw_error_domain_posix, trans[i], mac_wait_transient_ok(1000, &dummy))) return 4;
+    if (mac_waiting_is_transient((int)nw_error_domain_posix, trans[i], mac_wait_transient_ok(0, &dummy))) return 5;
+  }
+  for (size_t i = 0; i < sizeof(term) / sizeof(term[0]); i++)
+    if (mac_waiting_is_transient((int)nw_error_domain_posix, term[i], 1)) return 6;
+  for (size_t i = 0; i < sizeof(dns) / sizeof(dns[0]); i++)
+    if (mac_waiting_is_transient((int)nw_error_domain_dns, dns[i], 1)) return 7;
+  if (mac_waiting_is_transient((int)nw_error_domain_tls, -9808, 1) ||
+      mac_waiting_is_transient(0, ENETDOWN, 1) || mac_waiting_is_transient(0, 0, 1)) return 8;
+  char err[320] = {0};
+  if (!fw_ready(err, (int32_t)sizeof(err))) return 9;
+  void *h = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_NOW | RTLD_LOCAL);
+  typedef bool (*get_no_proxy_fn)(nw_parameters_t);
+  get_no_proxy_fn get_no_proxy = h ? (get_no_proxy_fn)dlsym(h, "nw_parameters_get_prefer_no_proxy") : NULL;
+  if (!get_no_proxy) return 10;
+  nw_protocol_options_t c_opts = nw_tls_create_options();
+  nw_protocol_options_t l_opts = nw_tls_create_options();
+  nw_parameters_t cp = mac_client_tls_params(0, c_opts);
+  nw_parameters_t lp = mac_tls_params(0, l_opts);
+  int ok = cp && lp && get_no_proxy(cp) && !get_no_proxy(lp);
+  if (lp) nw_release(lp);
+  if (cp) nw_release(cp);
+  nw_release(l_opts);
+  nw_release(c_opts);
+  return ok ? 0 : 11;
+}
+#endif
